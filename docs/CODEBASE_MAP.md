@@ -215,6 +215,7 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | OpenCode setup, bounded tool hook, verified rounds                | `tools/setup_opencode.mjs`                                                            |
 | CPU OpenCode protocol and lifecycle                               | `tools/validate_opencode_harness.mjs`                                                 |
 | OpenCode preview CLI regressions                                  | `tools/setup_opencode_preview.test.ts`                                                |
+| Hermes Agent project setup and tool protocol                      | `tools/setup_hermes.mjs`, `tools/setup_hermes.test.ts`                                |
 | Optimization harnesses                                            | `loops/`                                                                              |
 | Binary release policy, packaging, GPU certification and promotion | `config/release/targets.json`, `tools/release*.py`, `docs/RELEASING.md`               |
 | Verified installation and rollback                                | `scripts/install.sh`, `tools/release_test.py`                                         |

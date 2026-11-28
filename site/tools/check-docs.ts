@@ -79,6 +79,7 @@ try {
         'running-zinc',
         'openclaw',
         'opencode',
+        'hermes',
         'api',
         'hardware-requirements',
         'rocm',

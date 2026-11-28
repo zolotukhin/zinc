@@ -11,7 +11,9 @@ function nonCanonicalPageUrls(source: string): string[] {
     const pathname = new URL(url).pathname;
     // These generated downloads are files, including when pasted into a shell
     // example. Adding a slash would break the copyable setup command.
-    const harnessDownload = /^\/zinc\/harnesses\/setup-(?:opencode|openclaw)\.mjs$/.test(pathname);
+    const harnessDownload = /^\/zinc\/harnesses\/setup-(?:opencode|openclaw|hermes)\.mjs$/.test(
+      pathname,
+    );
     return !harnessDownload && !pathname.endsWith('/');
   });
 }
@@ -38,6 +40,7 @@ describe('crawlable internal links', () => {
     const downloads = [
       'https://zolotukhin.ai/zinc/harnesses/setup-openclaw.mjs',
       'https://zolotukhin.ai/zinc/harnesses/setup-opencode.mjs',
+      'https://zolotukhin.ai/zinc/harnesses/setup-hermes.mjs',
     ];
     expect(
       nonCanonicalPageUrls([...downloads, ...pages, ...pages.map((url) => url + '/')].join('\n')),

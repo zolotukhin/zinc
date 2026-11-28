@@ -111,6 +111,11 @@ refuses device creation, so an unguarded test cannot silently use the GPU.
 enables them together with the model/API smoke tests. Hosted macOS virtual GPUs
 do not qualify as supported Apple Silicon hardware.
 
+The Hermes protocol job installs the locked Hermes Agent v0.23.5 client and
+exercises a real file tool over a loopback HTTP fixture. To rerun it, set
+`ZINC_HERMES_BIN` to that client's executable and run
+`bun test tools/setup_hermes.test.ts`.
+
 The test suite covers:
 
 - Zig unit tests across all modules (tokenizer, routes, catalog, forward pass, etc.)

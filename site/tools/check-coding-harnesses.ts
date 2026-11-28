@@ -16,6 +16,7 @@ const dist = resolve(import.meta.dir, '../dist');
 const compilerVersion = (
   await Bun.file(resolve(import.meta.dir, '../../.zig-version')).text()
 ).trim();
+const harnesses = { openclaw: 'node', opencode: 'bun', hermes: 'node' };
 // Loopback-only fixture server for this browser check; not a production server.
 const server = Bun.serve({
   hostname: '127.0.0.1',
@@ -34,7 +35,7 @@ let views = 0;
 try {
   browser = await chromium.launch();
   // Downloads must remain the tested source, not a hand-maintained website copy.
-  for (const client of ['openclaw', 'opencode']) {
+  for (const client of Object.keys(harnesses)) {
     const download = await fetch(`${base}/zinc/harnesses/setup-${client}.mjs`);
     assert.equal(download.status, 200);
     assert.equal(
@@ -98,7 +99,7 @@ try {
         assert.doesNotMatch(installCode, /zig-out|git clone|scripts\/zig\.sh/);
 
         const section = page.locator('[data-coding-harnesses]');
-        assert.match(await section.innerText(), /OpenClaw or OpenCode/);
+        assert.match(await section.innerText(), /OpenClaw, OpenCode, or Hermes Agent/);
         assert.match(await section.innerText(), /existing project/);
         assert.match(await section.innerText(), /Stop the earlier chat server/);
         assert.match(
@@ -130,14 +131,15 @@ try {
           (await code.locator('pre code').innerText()).includes(`@opencode/cli@${clientPins[0]}`),
         );
 
-        for (const client of ['openclaw', 'opencode']) {
+        const hermes = section.locator('[data-coding-harness="hermes"]');
+        assert.match(await hermes.innerText(), /at least 64,000 tokens per slot/);
+        assert.match(await hermes.locator('pre code').innerText(), /setup-hermes\.mjs check/);
+        for (const [client, runtime] of Object.entries(harnesses)) {
           const card = section.locator(`[data-coding-harness="${client}"]`);
           assert.equal(await card.locator(`a[href="/zinc/docs/${client}/"]`).isVisible(), true);
           const commands = await card.locator('pre code').innerText();
           assert.ok(commands.includes(`https://zolotukhin.ai/zinc/harnesses/setup-${client}.mjs`));
-          assert.ok(
-            commands.includes(`${client === 'openclaw' ? 'node' : 'bun'} setup-${client}.mjs`),
-          );
+          assert.ok(commands.includes(`${runtime} setup-${client}.mjs`));
           assert.doesNotMatch(commands, /tools\/setup_|zig-out|git clone/);
           const download = card.locator('a[download]');
           assert.equal(await download.getAttribute('download'), `setup-${client}.mjs`);

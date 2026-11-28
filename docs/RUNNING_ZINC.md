@@ -138,17 +138,17 @@ ZINC generates responses; the client runs file and shell tools on the client
 machine. Start with a small task and verify the files and project tests yourself.
 The 0.6B installation-test model is not suitable for these agent workflows.
 
-| Client   | Follow this guide                   | What its check proves                                          |
-| -------- | ----------------------------------- | -------------------------------------------------------------- |
-| OpenClaw | [Setup, check and run](OPENCLAW.md) | Client configuration, server health and context; no generation |
-| OpenCode | [Setup, check and run](OPENCODE.md) | Live text, tool-call and streaming protocol requests           |
+| Client       | Follow this guide                   | What its check proves                                           |
+| ------------ | ----------------------------------- | --------------------------------------------------------------- |
+| OpenClaw     | [Setup, check and run](OPENCLAW.md) | Client configuration, server health and context; no generation  |
+| OpenCode     | [Setup, check and run](OPENCODE.md) | Live text, tool-call and streaming protocol requests            |
+| Hermes Agent | [Install and connect](HERMES.md)    | Hermes config, live model and context of at least 64,000 tokens |
 
-Both guides use standalone helpers and an existing project directory; neither
-requires a ZINC checkout. OpenClaw discovers the model and context; OpenCode uses an explicit model ID
-and can discover its context. Repeat
-setup when changing the server model or context, and check the client guide's
-recorded model results before choosing a larger configuration. A successful
-protocol check alone does not prove that a task was completed correctly.
+The guides use standalone helpers and an existing project directory.
+OpenClaw and Hermes discover the loaded model and context. OpenCode takes
+an explicit model ID and can discover its context. Repeat setup when the
+server model or context changes, and use the client's guide to check recorded
+model and hardware results. Verify the outcome of each task independently.
 
 ## Models and cache
 

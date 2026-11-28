@@ -20,6 +20,12 @@ export function docsReleaseStatus(slug: string) {
       description:
         'Use the pinned client recipe; model-specific evidence is linked under Tested scope.',
     };
+  if (slug === 'hermes')
+    return {
+      channel: 'stable',
+      label: `Client setup for ZINC ${STABLE_RELEASE}`,
+      description: 'Use the 64K server recipe and check the recorded client and GPU setup.',
+    };
   if (['running-zinc', 'api', 'hardware-requirements', 'rocm'].includes(slug)) {
     return {
       channel: 'mixed',

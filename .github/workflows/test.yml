@@ -12,6 +12,39 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  hermes-harness:
+    name: Hermes Agent protocol (0.23.5)
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24.22.2'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: '.bun-version'
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14.7'
+      - uses: actions/checkout@v5
+        with:
+          repository: NousResearch/hermes-agent
+          ref: a428f5344f777ccafe389c79d5b09384abef1437 # v0.23.5
+          path: hermes-client
+          persist-credentials: false
+      - name: Install the pinned Hermes client
+        working-directory: hermes-client
+        run: |
+          python -m pip install uv==0.13.10
+          uv sync --locked --no-dev --python 3.14
+      - name: Check actual Hermes streaming and tool replay without a model
+        run: ZINC_HERMES_BIN="$GITHUB_WORKSPACE/hermes-client/.venv/bin/hermes" bun test tools/setup_hermes.test.ts
+
   openclaw-harness:
     name: OpenClaw protocol (2026.11.1)
     permissions:

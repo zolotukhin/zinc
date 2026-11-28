@@ -164,6 +164,19 @@ trials, review findings, and incomplete deliveries. The
 [technical write-up](https://zolotukhin.ai/blog/2026-10-26-from-fast-tokens-to-a-verified-coding-task-on-rdna4/)
 explains the failures, fixes, and reviewed feature result.
 
+Connect **Hermes Agent** to a running ZINC server with at least 64,000 tokens
+per slot. Install Hermes first, then configure and start a project session.
+
+```bash
+curl -fL https://zolotukhin.ai/zinc/harnesses/setup-hermes.mjs -o setup-hermes.mjs
+node setup-hermes.mjs setup --project ../my-project
+node setup-hermes.mjs check --project ../my-project
+node setup-hermes.mjs run --project ../my-project
+```
+
+See the [Hermes Agent guide](docs/HERMES.md) for the upstream installer, a 64K
+ROCm server example, and the streamed tool-call test.
+
 Qwen 3.8 27B supports a **262,144-token** window. Its separate ROCm repository
 trials use 32K context; the [native-context guide](docs/ROCM_NATIVE_CONTEXT.md)
 explains the opt-in Q8 cache, precision choices and larger-context validation

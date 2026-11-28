@@ -30,6 +30,11 @@ export const docNavSections = [
         label: 'OpenCode',
         description: 'Set up local coding with bounded tools and independent project checks.',
       },
+      {
+        slug: 'hermes',
+        label: 'Hermes Agent',
+        description: 'Connect a project to a local model served with a 64K context.',
+      },
     ],
   },
   {

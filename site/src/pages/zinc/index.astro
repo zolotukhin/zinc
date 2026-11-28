@@ -157,9 +157,9 @@ zinc serve --model-id inkling-2-mini-q4-0 -c 4096 --parallel 1`} />
   <section class="page-section coding-harnesses" aria-labelledby="harness-heading" data-coding-harnesses>
     <div class="section-copy">
       <p class="eyebrow">Connect harnesses</p>
-      <h2 id="harness-heading">Use OpenClaw or OpenCode.</h2>
-      <p>Connect OpenClaw or OpenCode to a model served by ZINC. Start the server on your GPU machine, then run the client in a second terminal.</p>
-      <p>Stop the earlier chat server before starting this one. This HIP / ROCm example gives Qwen 3.5 9B a 16K context; follow the <a href="/zinc/docs/rocm/">HIP guide</a> for runtime prerequisites and GPU selection. Context is a memory choice, not the model's maximum window.</p>
+      <h2 id="harness-heading">Use OpenClaw, OpenCode, or Hermes Agent.</h2>
+      <p>Start ZINC on your GPU machine, then run the agent in a second terminal.</p>
+      <p>Stop the earlier chat server before starting this one. The HIP / ROCm example serves Qwen 3.5 9B with a 16K context for OpenClaw and OpenCode. Hermes has its own 64K setup below. Follow the <a href="/zinc/docs/rocm/">HIP guide</a> for runtime prerequisites and GPU selection.</p>
     </div>
     <div class="terminal-wrap" data-harness-server>
       <TerminalWindow title="1. Start a model server" density="compact" code={`zinc serve --model-id qwen35-9b-q4k-m \\
@@ -193,6 +193,15 @@ bun setup-opencode.mjs run --project ../my-project \\
         <p class="caption">Setup discovers the server's context; it does not allocate more GPU memory. Replace <code>bun test</code> with your project's acceptance command and review the diff after each run.</p>
         <p class="harness-links"><a href="/zinc/docs/opencode/">OpenCode setup guide →</a> <a href="/zinc/harnesses/setup-opencode.mjs" download="setup-opencode.mjs">Download helper ↓</a></p>
       </article>
+      <article class="harness-client terminal-wrap" aria-labelledby="hermes-heading" data-coding-harness="hermes">
+        <h3 id="hermes-heading">Hermes Agent</h3>
+        <p class="harness-intro">Use the Nous Research CLI with a dedicated profile for your project's sessions and memory. Hermes requires at least 64,000 tokens per slot. Start a 64K server and install Hermes using the guide.</p>
+        <TerminalWindow title="Connect an installed Hermes client" density="compact" code={`curl -fL https://zolotukhin.ai/zinc/harnesses/setup-hermes.mjs -o setup-hermes.mjs
+node setup-hermes.mjs setup --project ../my-project
+node setup-hermes.mjs check --project ../my-project
+node setup-hermes.mjs run --project ../my-project`} />
+        <p class="harness-links"><a href="/zinc/docs/hermes/">Hermes Agent install and setup →</a> <a href="/zinc/harnesses/setup-hermes.mjs" download="setup-hermes.mjs">Download helper ↓</a></p>
+      </article>
     </div>
   </section>
 
@@ -223,6 +232,7 @@ bun setup-opencode.mjs run --project ../my-project \\
       <a href="/zinc/docs/api/">Connect an API client <span aria-hidden="true">→</span></a>
       <a href="/zinc/docs/openclaw/">Set up OpenClaw <span aria-hidden="true">→</span></a>
       <a href="/zinc/docs/opencode/">Set up OpenCode <span aria-hidden="true">→</span></a>
+      <a href="/zinc/docs/hermes/">Set up Hermes Agent <span aria-hidden="true">→</span></a>
       <a href="/zinc/docs/development/">Build and contribute <span aria-hidden="true">→</span></a>
       <a href={discordInvite}>Join Discord <span aria-hidden="true">↗</span></a>
     </nav>
@@ -290,6 +300,7 @@ bun setup-opencode.mjs run --project ../my-project \\
   .coding-harnesses { row-gap: 2rem; }
   .harness-grid { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 2rem; }
   .harness-client { padding-top: 1.5rem; border-top: 1px solid var(--color-border); }
+  .harness-client[data-coding-harness="hermes"] { grid-column: 1 / -1; }
   .harness-client h3 { margin: 0 0 0.6rem; font-size: 1.1rem; }
   .harness-intro { color: var(--color-text-muted); font-size: 0.82rem; }
   .harness-links { display: flex; flex-wrap: wrap; gap: 0.6rem 1.5rem; margin: 1rem 0 0; font-size: 0.8rem; }

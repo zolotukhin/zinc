@@ -83,7 +83,7 @@ test('both agent indexes put installed client setup before implementation refere
 });
 
 test('release notices distinguish stable installation, mixed guides and current source', () => {
-  for (const slug of ['getting-started', 'openclaw', 'opencode']) {
+  for (const slug of ['getting-started', 'openclaw', 'opencode', 'hermes']) {
     expect(docsReleaseStatus(slug).channel).toBe('stable');
   }
   for (const slug of ['api', 'running-zinc', 'hardware-requirements', 'rocm']) {
