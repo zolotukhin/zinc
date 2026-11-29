@@ -104,7 +104,7 @@ class ReviewContextTests(unittest.TestCase):
 
     def test_privileged_workflow_loads_helper_from_trusted_base_only(self):
         workflow = (Path(__file__).resolve().parent.parent / ".github/workflows/pr-review.yml").read_text()
-        checkout = workflow.split("- name: Review PR with GLM-5.2", 1)[0]
+        checkout = workflow.split("- name: Review PR with GLM\n", 1)[0]
         self.assertIn("repository: " + "$" + "{{ github.repository }}", checkout)
         self.assertIn("ref: " + "$" + "{{ github.event.repository.default_branch }}", checkout)
         self.assertIn("path: review-base", checkout)
