@@ -1,0 +1,35 @@
+#version 460
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Routes { uint route_ids[]; };
+layout(set = 0, binding = 1, std430) buffer Groups { uint groups[]; };
+layout(push_constant) uniform Params { uint entries; uint experts; uint capacity; } p;
+
+const uint missing = 0xffffffffu;
+shared uint cursors[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    for (uint i = tid; i < p.experts; i += 64u) cursors[i] = 0u;
+    for (uint i = tid; i < p.capacity * 5u; i += 64u) groups[i] = missing;
+    memoryBarrierBuffer();
+    barrier();
+
+    for (uint i = tid; i < p.entries; i += 64u) atomicAdd(cursors[route_ids[i]], 1u);
+    barrier();
+    if (tid == 0u) {
+        uint offset = 0u;
+        for (uint i = 0u; i < p.experts; ++i) {
+            uint count = (cursors[i] + 3u) / 4u;
+            cursors[i] = offset * 4u;
+            for (uint n = 0u; n < count; ++n) groups[(offset + n) * 5u] = i;
+            offset += count;
+        }
+    }
+    barrier();
+
+    for (uint i = tid; i < p.entries; i += 64u) {
+        uint index = atomicAdd(cursors[route_ids[i]], 1u);
+        groups[(index / 4u) * 5u + 1u + index % 4u] = i;
+    }
+}

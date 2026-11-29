@@ -28,6 +28,7 @@ const empty = Buffer{ .handle = null, .memory = null, .size = 0, .mapped = null,
 
 const Embed = extern struct { width: u32, kind: u32 };
 const Quantize = extern struct { width: u32 };
+const ExpertGroups = extern struct { entries: u32, experts: u32, capacity: u32 };
 const Matrix = extern struct { rows: u32, cols: u32, routes: u32, per_route: u32, blocked: u32 };
 const Repack = extern struct { blocks: u32, groups: u32 };
 const Output = extern struct { rows: u32, cols: u32 };
@@ -69,6 +70,7 @@ const Kernel = enum {
     mat_bf16,
     mat_q4_0,
     mat_q4_0_q8,
+    mat_q4_0_q8_grouped,
     mat_q8_0,
     mat_q4_k,
     mat_q5_k,
@@ -87,6 +89,7 @@ const Kernel = enum {
     attention,
     attention_merge,
     route,
+    expert_groups,
     situ,
     combine,
     combine_conv,
@@ -100,6 +103,12 @@ const Kernel = enum {
             .mat_bf16 => Shader.matrix(.bf16),
             .mat_q4_0 => Shader.matrix(.q4_0),
             .mat_q4_0_q8 => Shader.of("inkling_q4_0_q8", 4, Matrix),
+            .mat_q4_0_q8_grouped => .{
+                .name = "inkling_q4_0_q8",
+                .bindings = 4,
+                .push_size = @sizeOf(Matrix),
+                .quant = .{ .id = 0, .value = 1 },
+            },
             .mat_q8_0 => Shader.matrix(.q8_0),
             .mat_q4_k => Shader.matrix(.q4_k),
             .mat_q5_k => Shader.matrix(.q5_k),
@@ -118,6 +127,7 @@ const Kernel = enum {
             .attention => Shader.of("inkling_attention", 10, Attention),
             .attention_merge => Shader.of("inkling_attention_merge", 4, Attention),
             .route => Shader.of("inkling_route", 4, Route),
+            .expert_groups => Shader.of("inkling_expert_groups", 2, ExpertGroups),
             .situ => Shader.of("inkling_situ", 2, Situ),
             .combine => Shader.of("inkling_combine", 3, Combine),
             .combine_conv => Shader.of("inkling_combine_conv", 7, CombineConv),
@@ -212,6 +222,7 @@ const Scratch = struct {
     route_logits: Buffer = empty,
     route_ids: Buffer = empty,
     route_weights: Buffer = empty,
+    route_groups: Buffer = empty,
     gate_up: Buffer = empty,
     expert_hidden: Buffer = empty,
     expert_result: Buffer = empty,
@@ -256,6 +267,7 @@ const Scratch = struct {
             .route_logits = @as(u64, batch) * d.experts * @sizeOf(f32),
             .route_ids = route,
             .route_weights = route,
+            .route_groups = @as(u64, expertGroupCapacity(batch, d.active, d.experts)) * 5 * @sizeOf(u32),
             .gate_up = route * 2 * d.expert_width,
             .expert_hidden = route * d.expert_width,
             .expert_result = route * d.hidden,
@@ -421,9 +433,13 @@ pub const Forward = struct {
             std.mem.eql(u8, host_io.getenv("ZINC_INKLING_Q8") orelse "1", "1");
         const repack = use_q8 and limits.maxComputeSharedMemorySize >= 4608 * @sizeOf(u32) and
             std.mem.eql(u8, host_io.getenv("ZINC_INKLING_BLOCK_Q4") orelse "1", "1");
-        const fuse_decode = @import("../vulkan/gpu_detect.zig").detect(instance).vendor == .amd_rdna4 and
+        const rdna4 = @import("../vulkan/gpu_detect.zig").detect(instance).vendor == .amd_rdna4;
+        const fuse_decode = rdna4 and
             std.mem.eql(u8, host_io.getenv("ZINC_INKLING_VULKAN_FUSED") orelse "1", "1");
+        const use_expert_groups = rdna4 and use_q8 and d.experts <= 256 and
+            std.mem.eql(u8, host_io.getenv("ZINC_INKLING_VULKAN_GROUPED") orelse "1", "1");
         for (std.enums.values(Kernel)) |kernel| {
+            if (!use_expert_groups and (kernel == .expert_groups or kernel == .mat_q4_0_q8_grouped)) continue;
             if (!fuse_decode and (kernel == .control_rows or kernel == .combine_conv)) continue;
             if (!use_q8 and (kernel == .quantize or kernel == .mat_q4_0_q8)) continue;
             if (!repack and kernel == .repack_q4_0) continue;
@@ -623,9 +639,15 @@ pub const Forward = struct {
     fn recordMatrix(self: *const Forward, cmd: *command.CommandBuffer, w: Weight, input: Binding, out: Binding, rows: u32, count: u32, routes: u32, per_route: bool, use_packed: bool) !void {
         const workgroups = groups(rows, 4);
         const x = @min(workgroups, self.instance.device_props.limits.maxComputeWorkGroupCount[0]);
-        const kernel = if (use_packed) Kernel.mat_q4_0_q8 else Kernel.forMatrix(w.info.type_);
-        try self.dispatchIndependent(cmd, kernel, .{ x, count * @max(routes, 1), groups(workgroups, x) }, &.{
-            weight(w), if (use_packed) bind(&self.scratch.quantized_input) else input, bind(&self.scratch.route_ids), out,
+        const grouped = use_packed and routes != 0 and self.groupExperts(count);
+        const entries = if (grouped)
+            expertGroupCapacity(count, routes, self.d.experts)
+        else
+            count * @max(routes, 1);
+        const kernel: Kernel = if (grouped) .mat_q4_0_q8_grouped else if (use_packed) .mat_q4_0_q8 else Kernel.forMatrix(w.info.type_);
+        const indices = if (grouped) &self.scratch.route_groups else &self.scratch.route_ids;
+        try self.dispatchIndependent(cmd, kernel, .{ x, entries, groups(workgroups, x) }, &.{
+            weight(w), if (use_packed) bind(&self.scratch.quantized_input) else input, bind(indices), out,
         }, Matrix{
             .rows = rows,
             .cols = @intCast(w.info.dims[0]),
@@ -822,6 +844,15 @@ pub const Forward = struct {
             bind(&s.route_logits), if (layer.router_bias) |bias| weight(bias) else bind(&s.route_logits),
             bind(&s.route_ids),    bind(&s.route_weights),
         }, Route{ .experts = d.experts, .active = d.active, .biased = @intFromBool(layer.router_bias != null), .scale = d.router_scale });
+        if (self.groupExperts(count) and (layer.gate_up.info.type_ == .q4_0 or layer.down.info.type_ == .q4_0)) {
+            try self.dispatch(cmd, .expert_groups, .{ 1, 1, 1 }, &.{
+                bind(&s.route_ids), bind(&s.route_groups),
+            }, ExpertGroups{
+                .entries = count * d.active,
+                .experts = d.experts,
+                .capacity = expertGroupCapacity(count, d.active, d.experts),
+            });
+        }
         try self.matrix(cmd, layer.gate_up, input, bind(&s.gate_up), 2 * d.expert_width, count, d.active, false);
         try self.dispatch(cmd, .situ, .{ groups(d.expert_width, threads), count * d.active, 1 }, &.{ bind(&s.gate_up), bind(&s.expert_hidden) }, Situ{
             .width = d.expert_width,
@@ -847,6 +878,10 @@ pub const Forward = struct {
             bind(&s.expert_result), bind(&s.route_weights), bind(&s.ffn_raw),
         }, Combine{ .width = d.hidden, .active = d.active });
         try self.conv(cmd, cache, &s.ffn_raw, layer.ffn_post, null, &s.attn_hidden, &s.cur, offset, count);
+    }
+
+    fn groupExperts(self: *const Forward, count: u32) bool {
+        return count >= 16 and self.pipes.get(.expert_groups) != null;
     }
 
     fn dispatch(self: *const Forward, cmd: *command.CommandBuffer, kernel: Kernel, grid: [3]u32, buffers: []const Binding, params: anytype) !void {
@@ -926,6 +961,11 @@ fn weight(w: Weight) Binding {
 fn rowSlice(buf: *const Buffer, width: u32, index: u32) Binding {
     const size = @as(u64, batch) * width * @sizeOf(f32);
     return .{ .buffer = buf.handle, .offset = index * size, .range = size };
+}
+
+fn expertGroupCapacity(count: u32, active: u32, experts: u32) u32 {
+    const entries = count * active;
+    return (entries + 3 * @min(entries, experts)) / 4;
 }
 
 fn groups(n: u32, width: u32) u32 {

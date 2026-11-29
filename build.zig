@@ -355,6 +355,7 @@ pub fn build(b: *std.Build) void {
         "inkling_attention",
         "inkling_attention_merge",
         "inkling_route",
+        "inkling_expert_groups",
         "inkling_situ",
         "inkling_combine",
         "inkling_combine_conv",

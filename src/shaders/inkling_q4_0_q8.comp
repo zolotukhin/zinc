@@ -18,6 +18,7 @@ int signed_dot(int a, int b, int format) {
 #endif
 
 layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint grouped = 0u;
 layout(set = 0, binding = 0, std430) readonly buffer Weights { uint weights[]; };
 layout(set = 0, binding = 1, std430) readonly buffer Input { uint x[]; };
 layout(set = 0, binding = 2, std430) readonly buffer Indices { uint experts[]; };
@@ -32,7 +33,8 @@ layout(push_constant) uniform Params {
 
 #include "inkling_lanes.glsl"
 
-shared float dots[64];
+shared vec4 dots[64];
+const uint missing = 0xffffffffu;
 
 uint read_word(uint at) {
     uint low = weights[at >> 2u];
@@ -44,6 +46,58 @@ int signed_nibbles(uint bits) {
     return int(xored | ((xored & 0x08080808u) * 30u));
 }
 
+void grouped_matvec(uint tid, bool shuffle_rows, uint row, uint entry) {
+    uint first = entry * 5u;
+    uint expert = experts[first];
+    if (expert == missing) return;
+    uint lane = tid & 15u;
+    uint word = lane & 3u;
+    uint blocks = p.cols / 32u;
+    uint weight_row = expert * p.rows + row;
+    uint base = weight_row * blocks * 18u;
+    uvec4 ids = uvec4(experts[first + 1u], experts[first + 2u],
+                      experts[first + 3u], experts[first + 4u]);
+    uvec4 token = p.per_route != 0u ? ids : ids / p.routes;
+    vec4 sums = vec4(0.0);
+    if (row < p.rows) {
+        for (uint b = lane / 4u; b < blocks; b += 4u) {
+            float scale;
+            uint bits;
+            if (p.blocked != 0u) {
+                uint tile = (weight_row / 4u * blocks + (b & ~3u)) * 18u;
+                uint slot = (weight_row & 3u) * 4u + (b & 3u);
+                bits = weights[tile + slot * 4u + word];
+                scale = unpackHalf2x16(weights[tile + 64u + slot / 2u])[slot & 1u];
+            } else {
+                uint at = base + b * 18u;
+                scale = unpackHalf2x16(weights[at >> 2u])[(at >> 1u) & 1u];
+                bits = read_word(at + 2u + word * 4u);
+            }
+            int lo = signed_nibbles(bits), hi = signed_nibbles(bits >> 4u);
+            for (uint i = 0u; i < 4u; ++i) {
+                if (ids[i] == missing) continue;
+                uint src = (token[i] * blocks + b) * 9u;
+                int dp = signed_dot(lo, int(x[src + word]), 0) +
+                         signed_dot(hi, int(x[src + 4u + word]), 0);
+                sums[i] = fma(scale * uintBitsToFloat(x[src + 8u]), float(dp), sums[i]);
+            }
+        }
+    }
+    if (shuffle_rows) {
+        for (uint delta = 8u; delta != 0u; delta >>= 1u) sums += subgroupShuffleXor(sums, delta);
+    } else {
+        dots[tid] = sums;
+        barrier();
+        if (lane == 0u) {
+            for (uint i = 1u; i < 16u; ++i) sums += dots[tid + i];
+        }
+    }
+    if (lane == 0u && row < p.rows) {
+        for (uint i = 0u; i < 4u; ++i)
+            if (ids[i] != missing) y[ids[i] * p.rows + row] = sums[i];
+    }
+}
+
 void main() {
     bool shuffle_rows = can_shuffle(16u);
     uint tid = shuffle_rows ? shuffle_lane() : gl_LocalInvocationID.x;
@@ -52,6 +106,10 @@ void main() {
     uint workgroup = gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x;
     uint row = workgroup * 4u + tid / 16u;
     uint entry = gl_WorkGroupID.y;
+    if (grouped != 0u) {
+        grouped_matvec(tid, shuffle_rows, row, entry);
+        return;
+    }
     uint expert = p.routes != 0u ? experts[entry] : 0u;
     uint token = p.routes != 0u && p.per_route == 0u ? entry / p.routes : entry;
     uint blocks = p.cols / 32u;
@@ -81,10 +139,10 @@ void main() {
     if (shuffle_rows) {
         for (uint delta = 8u; delta != 0u; delta >>= 1u) sum += subgroupShuffleXor(sum, delta);
     } else {
-        dots[tid] = sum;
+        dots[tid].x = sum;
         barrier();
         if (lane == 0u) {
-            for (uint i = 1u; i < 16u; ++i) sum += dots[tid + i];
+            for (uint i = 1u; i < 16u; ++i) sum += dots[tid + i].x;
         }
     }
     if (lane == 0u && row < p.rows) y[entry * p.rows + row] = sum;
