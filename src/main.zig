@@ -989,7 +989,8 @@ fn resolveManagedGpuSupport(device_index: u32, allocator: std.mem.Allocator) !Ma
         var device = try cuda_device_mod.CudaDevice.initBest(allocator);
         defer device.deinit();
 
-        const profile = nativeGpuProfile(&device);
+        var arch_buf: [64]u8 = undefined;
+        const profile = nativeGpuProfile(&device, &arch_buf);
         const vram_budget_bytes = blk: {
             const free = device.freeMemory();
             break :blk if (free > 0) free else device.totalMemory();
@@ -1568,8 +1569,11 @@ fn runModelCommand(config: Config, allocator: std.mem.Allocator) !void {
                 return;
             }
 
-            if (!managed_mod.isInstalled(model_id, allocator)) return error.ModelNotInstalled;
-            const fit = try managed_mod.describeFitForGpu(entry.*, support.profile, support.vram_budget_bytes, allocator);
+            const installed_fit = try managed_mod.verifyActiveSelectionFits(model_id, support.vram_budget_bytes, allocator);
+            const fit = if (catalog_mod.rocm16GbContext(entry.*, support.profile, managed_mod.catalog_backend) != null)
+                try managed_mod.describeFitForGpu(entry.*, support.profile, support.vram_budget_bytes, allocator)
+            else
+                installed_fit;
             if (fit.fit_state == .does_not_fit) return error.ModelDoesNotFit;
             try managed_mod.writeActiveSelection(model_id, allocator);
 
@@ -2272,10 +2276,9 @@ fn cudaServeSlotCount(requested: u32, single_sequence: bool) u32 {
 }
 
 // The catalog returns a static profile name after matching the temporary architecture string.
-fn nativeGpuProfile(device: *const cuda_device_mod.CudaDevice) []const u8 {
-    var arch_buf: [64]u8 = undefined;
+fn nativeGpuProfile(device: *const cuda_device_mod.CudaDevice, arch_buf: *[64]u8) []const u8 {
     return if (comptime gpu.is_rocm)
-        catalog_mod.profileForRocm(device.arch(&arch_buf), device.totalMemory())
+        catalog_mod.profileForRocm(device.arch(arch_buf), device.totalMemory())
     else
         catalog_mod.profileForCuda();
 }
@@ -2284,7 +2287,8 @@ fn nativeRocmBudget(device: *const cuda_device_mod.CudaDevice) u64 {
     if (comptime !gpu.is_rocm) return 0;
     // Placement must agree before and after unloading the current model during a switch.
     const budget = device.totalMemory();
-    const profile = nativeGpuProfile(device);
+    var arch_buf: [64]u8 = undefined;
+    const profile = nativeGpuProfile(device, &arch_buf);
     return if (budget >= catalog_mod.rocm_16gb_board_min_bytes and std.mem.eql(u8, profile, "amd-rdna4-16gb")) budget else 0;
 }
 
@@ -2293,6 +2297,7 @@ fn acceleratorSingleSlot(cfg: @import("model/config.zig").ModelConfig, reduced_m
 }
 
 fn runCudaServe(device: *cuda_device_mod.CudaDevice, initial_path: []const u8, config: Config, max_ctx: u32, allocator: std.mem.Allocator) !void {
+    var arch_buf: [64]u8 = undefined;
     var manager = AcceleratorManager{
         .allocator = allocator,
         .device = device,
@@ -2300,7 +2305,7 @@ fn runCudaServe(device: *cuda_device_mod.CudaDevice, initial_path: []const u8, c
         .max_ctx = max_ctx,
         .inventory = try accelerator_catalog.Inventory.init(allocator, initial_path, .{
             .bytes = device.totalMemory(),
-            .profile = nativeGpuProfile(device),
+            .profile = nativeGpuProfile(device, &arch_buf),
         }),
     };
     defer manager.deinit();

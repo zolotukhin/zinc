@@ -114,7 +114,18 @@ pub const Model = struct {
         var arena: ?cuda_buffer.CudaBuffer = null;
         errdefer if (arena) |*allocation| cuda_buffer.freeBuffer(allocation);
         if (config.architecture == .inkling2_loop or placement.host_embeddings) {
-            arena = try cuda_buffer.createBuffer(ctx, @intCast(try residentWeightBytes(&gf, placement, true)));
+            const resident_bytes = try residentWeightBytes(gf.tensors.items, placement, true);
+            if (placement.host_embeddings) {
+                const free_bytes = shim.cuda_free_memory(ctx);
+                if (resident_bytes > free_bytes) {
+                    log.err("ROCm weights need {d} MiB of VRAM, but only {d} MiB is free. Free GPU memory and retry.", .{
+                        resident_bytes / (1024 * 1024),
+                        free_bytes / (1024 * 1024),
+                    });
+                    return error.ModelDoesNotFit;
+                }
+            }
+            arena = try cuda_buffer.createBuffer(ctx, @intCast(resident_bytes));
         }
 
         // Pre-size the tensor list so its backing buffer never reallocates while
@@ -276,14 +287,26 @@ fn modelPlacement(file: *const gguf.GGUFFile, config: ModelConfig, file_size: u6
     return RocmWeightPlacement.choose(config, file_size, rocm_budget, file.findTensor("output.weight") != null);
 }
 
-fn residentWeightBytes(file: *const gguf.GGUFFile, placement: RocmWeightPlacement, use_arena: bool) !u64 {
+fn residentWeightBytes(tensors: []const gguf.TensorInfo, placement: RocmWeightPlacement, use_arena: bool) !u64 {
     var bytes: u64 = 0;
-    for (file.tensors.items) |tensor| {
+    for (tensors) |tensor| {
         if (placement.inputEmbeddingOnHost(tensor.name) or placement.omitNextnTensor(tensor.name)) continue;
         if (use_arena) bytes = try std.math.add(u64, bytes, (weight_alignment - bytes % weight_alignment) % weight_alignment);
         bytes = try std.math.add(u64, bytes, tensor.sizeBytes());
     }
     return bytes;
+}
+
+test "reduced-memory arena aligns resident tensors and excludes host weights" {
+    const tensors = [_]gguf.TensorInfo{
+        .{ .name = "token_embd.weight", .n_dims = 1, .dims = .{ 32, 1, 1, 1 }, .type_ = .f32, .offset = 0 },
+        .{ .name = "blk.0.attn_q.weight", .n_dims = 1, .dims = .{ 1, 1, 1, 1 }, .type_ = .f32, .offset = 128 },
+        .{ .name = "blk.2.nextn.eh_proj.weight", .n_dims = 1, .dims = .{ 16, 1, 1, 1 }, .type_ = .f32, .offset = 160 },
+        .{ .name = "output.weight", .n_dims = 1, .dims = .{ 3, 1, 1, 1 }, .type_ = .f32, .offset = 224 },
+    };
+    const placement: RocmWeightPlacement = .{ .host_embeddings = true, .omitted_nextn_layer = 2 };
+    try std.testing.expectEqual(@as(u64, weight_alignment + 12), try residentWeightBytes(&tensors, placement, true));
+    try std.testing.expectEqual(@as(u64, 208), try residentWeightBytes(&tensors, .{}, false));
 }
 
 /// Inspect native tensor payload sizes without uploading any model data.
@@ -311,7 +334,7 @@ pub fn inspectModel(path: []const u8, allocator: std.mem.Allocator, rocm_budget:
     return .{
         .config = config,
         .placement = placement,
-        .weights_bytes = try residentWeightBytes(&gf, placement, config.architecture == .inkling2_loop or placement.host_embeddings),
+        .weights_bytes = try residentWeightBytes(gf.tensors.items, placement, config.architecture == .inkling2_loop or placement.host_embeddings),
     };
 }
 
