@@ -26,10 +26,10 @@ void main() {
     uint position = step[0];
     uint length = p.taps - 1u;
     uint old = (p.history_offset + c) * length;
-    uint filter = c * p.taps + length;
-    float accum = fma(raw, weights[filter], raw);
+    uint coefficient = c * p.taps + length;
+    float accum = fma(raw, weights[coefficient], raw);
     for (uint lag = 1u; lag <= length && lag <= position; ++lag)
-        accum = fma(history[old + length - lag], weights[filter - lag], accum);
+        accum = fma(history[old + length - lag], weights[coefficient - lag], accum);
     result[c] = accum * p.scale + residual[c];
 
     for (uint i = 0u; i < length; ++i) {
