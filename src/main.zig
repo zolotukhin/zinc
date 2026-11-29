@@ -2913,6 +2913,8 @@ fn handleServeConn(ctx: *ServeConnCtx) void {
     manager.lifecycle.lockShared();
     defer manager.lifecycle.unlockShared();
     const current = manager.current;
+    const active_id = if (current) |resource| resource.entry.id else null;
+    const active_context = if (current) |resource| resource.slot_ctx else 0;
     const capability = manager.capability();
     if (req.method == .GET and std.mem.eql(u8, req.path, "/health")) {
         if (current) |resource| {
@@ -2921,7 +2923,7 @@ fn handleServeConn(ctx: *ServeConnCtx) void {
                 return;
             }
         }
-        const body = buildCudaServeHealthJson(ctx.allocator, if (current) |r| r.entry.id else null, if (current != null) manager.max_ctx else 0, capability) catch {
+        const body = buildCudaServeHealthJson(ctx.allocator, active_id, active_context, capability) catch {
             conn.sendError(500, "server_error", "Failed to describe runtime capability") catch {};
             return;
         };
@@ -2930,14 +2932,14 @@ fn handleServeConn(ctx: *ServeConnCtx) void {
         return;
     }
     if (req.method == .GET and std.mem.eql(u8, req.path, "/v1/capabilities")) {
-        const info = acceleratorInfo(if (current) |resource| resource.entry.id else null, manager.max_ctx) catch return;
+        const info = acceleratorInfo(active_id, active_context) catch return;
         const body = std.json.Stringify.valueAlloc(ctx.allocator, info, .{}) catch return;
         defer ctx.allocator.free(body);
         conn.sendJson(200, body) catch {};
         return;
     }
     if (req.method == .GET and std.mem.eql(u8, req.path, "/v1/models")) {
-        const body = buildAcceleratorModelsJson(ctx.allocator, manager.inventory.entries.items, if (current) |r| r.entry.id else null, if (current) |r| r.slot_ctx else 0, if (current) |r| r.tokenizer.?.supportsThinkingToggle() else false, capability) catch {
+        const body = buildAcceleratorModelsJson(ctx.allocator, manager.inventory.entries.items, active_id, active_context, if (current) |r| r.tokenizer.?.supportsThinkingToggle() else false, capability) catch {
             conn.sendError(500, "server_error", "Failed to describe installed models") catch {};
             return;
         };
