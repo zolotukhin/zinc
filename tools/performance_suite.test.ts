@@ -17,6 +17,7 @@ import {
   splitLoadavgProbe,
   benchmarkStatisticsNote,
   benchmarkFailureReason,
+  benchmarkIncludesModel,
   canonicalModelIdFromPath,
   collectRemoteZincTuningEnv,
   compareModelsByName,
@@ -603,7 +604,29 @@ test('default Metal cases use managed cache ids and replace Qwen 3.6 27B with Qw
   expect(cases.some((entry) => entry.id === 'qwen36-27b-q4k-m')).toBe(false);
 });
 
-test('default RDNA cases include Muse, Gemma, and current Qwen rows', () => {
+test('the default benchmark selection includes Inkling on RDNA and skips Gemma on every backend', () => {
+  for (const casesFor of [
+    defaultMetalCases,
+    defaultRdnaCases,
+    defaultIntelCases,
+    defaultCudaCases,
+  ]) {
+    const cases = casesFor('/models');
+    expect(cases.some((entry) => entry.id.startsWith('gemma'))).toBe(true);
+    expect(
+      cases
+        .filter((entry) => benchmarkIncludesModel(entry.id))
+        .some((entry) => entry.id.startsWith('gemma')),
+    ).toBe(false);
+  }
+  const inkling = defaultRdnaCases('/models').find((entry) => entry.id === 'inkling-2-mini-q4-0')!;
+  expect(benchmarkIncludesModel(inkling.id)).toBe(true);
+  expect(inkling.context_tokens).toBe(4096);
+  expect(benchmarkIncludesModel('gemma4-31b-q4k-m', new Set(['gemma4-31b-q4k-m']))).toBe(true);
+  expect(benchmarkIncludesModel(inkling.id, new Set(['gemma4-31b-q4k-m']))).toBe(false);
+});
+
+test('RDNA case definitions include Muse, Gemma, and current Qwen rows', () => {
   const cases = defaultRdnaCases('/root/models');
   const muse = cases.find((entry) => entry.id === 'muse-glimmer-30b-q4k-m');
   const gemma26 = cases.find((entry) => entry.id === 'gemma4-26b-a4b-q4k-m');
