@@ -16,6 +16,17 @@ test('mismatched or missing MTP settings cannot establish a comparison', () => {
   expect(speculationPair(off, off).matched).toBe(true);
 });
 
+test('DSpark is labeled and compares decode only with the same drafting method', () => {
+  const dspark = { speculative_decoding: { enabled: true, method: 'dspark' } };
+  const mtp = { speculative_decoding: { enabled: true } };
+  expect(speculationPair(dspark, dspark)).toEqual({
+    matched: true,
+    label: 'ZINC DSpark on · llama.cpp DSpark on',
+    note: null,
+  });
+  expect(speculationPair(dspark, mtp).matched).toBe(false);
+});
+
 test('a stale or unidentified reference is rejected before benchmarking', () => {
   const expected = '785322d17f2d51e5185cf996a1f4e46d87640841';
   const current = { commit: expected.slice(0, 9), sha256: 'a'.repeat(64) };

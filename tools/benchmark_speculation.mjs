@@ -7,15 +7,17 @@ export function speculationMode(engine) {
 export function speculationPair(zinc, baseline) {
   const a = speculationMode(zinc);
   const b = speculationMode(baseline);
-  const matched = a !== 'unknown' && a === b;
+  const zincMethod = zinc?.speculative_decoding?.method === 'dspark' ? 'DSpark' : 'MTP';
+  const baselineMethod = baseline?.speculative_decoding?.method === 'dspark' ? 'DSpark' : 'MTP';
+  const matched = a !== 'unknown' && a === b && (a === 'off' || zincMethod === baselineMethod);
   return {
     matched,
-    label: `ZINC MTP ${a} · llama.cpp MTP ${b === 'unknown' ? 'not recorded' : b}`,
+    label: `ZINC ${zincMethod} ${a} · llama.cpp ${baselineMethod} ${b === 'unknown' ? 'not recorded' : b}`,
     note: matched
       ? null
       : a === 'unknown' || b === 'unknown'
-        ? 'MTP settings were not recorded for both engines. Excluded from comparisons.'
-        : 'The engines used different MTP settings. Excluded from comparisons.',
+        ? 'Speculative decoding settings were not recorded for both engines. Excluded from comparisons.'
+        : 'The engines used different speculative decoding settings. Excluded from comparisons.',
   };
 }
 

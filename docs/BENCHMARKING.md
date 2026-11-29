@@ -6,6 +6,12 @@ How to reproduce ZINC's published numbers, run an ad-hoc llama.cpp baseline, and
 
 The [benchmark dashboard](https://zolotukhin.ai/zinc/benchmarks/) renders the measurements in `site/src/data/zinc-performance.json`, collected by `tools/performance_suite.mjs`. Runs pair ZINC against llama.cpp on the same hardware and model file across four workloads: quick chat (`core`), coding review (`context-medium`), incident context (`context-long`), and long coding draft (`decode-extended`). Production is published with a manual Cloudflare Pages upload after validation; a push to `main` does not deploy it.
 
+The Inkling 2 Mini rows cover the Radeon RX 9070 XT and Radeon AI PRO R9700.
+Both cards have same-backend ROCm and Vulkan comparisons. The ROCm tabs include
+the recorded DSpark runs. The underlying samples include the alternate
+llama.cpp backend and the tuned RX 9070 XT repeats.
+[Inkling benchmark samples](https://zolotukhin.ai/blog/inkling-2-mini-amd/benchmark-results.json)
+
 ### Inspect a published result
 
 1. Select a platform and read **both backend labels**. AMD Vulkan and ROCm are separate targets. Open **Exact configuration & methodology** for the recorded build, llama.cpp device, linked source commits, binary checksum when available, and run policy.
