@@ -840,8 +840,12 @@ pub const ForwardInkling = struct {
             const logits = if (verify) |v| &v.logits else &s.logits;
             const candidates = if (verify) |v| &v.candidates else &s.candidates;
             const next = if (verify) |v| &v.next else &s.next;
-            self.mix(cmd, &s.cur, self.output_query, &s.inputs, active, rows, 1, count - rows);
-            self.norm(cmd, &self.in[0], self.output_norm, &self.in[0], rows, 0);
+            // DSpark already captured these normalized target rows when the
+            // head evaluates the entire chunk.
+            if (!self.draft_active or rows != count) {
+                self.mix(cmd, &s.cur, self.output_query, &s.inputs, active, rows, 1, count - rows);
+                self.norm(cmd, &self.in[0], self.output_norm, &self.in[0], rows, 0);
+            }
             if (self.output.info.type_ == .q6_k) {
                 const shared = verify != null and verify.?.mode != .rowwise;
                 const kernel: Kernel = if (shared) switch (rows) {
