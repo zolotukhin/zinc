@@ -1,0 +1,11 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#define Sample vec4
+const uint sample_width = 4u;
+float sum_parts(vec4 x) { return (x.x + x.y) + (x.z + x.w); }
+
+#include "inkling_mix.glsl"

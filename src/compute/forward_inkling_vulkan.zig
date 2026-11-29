@@ -85,6 +85,7 @@ const Argmax = extern struct { n: u32, phase: u32 };
 const Kernel = enum {
     embed,
     mat_f32,
+    mat_f32_decode,
     mat_f16,
     mat_bf16,
     mat_q4_0,
@@ -98,7 +99,9 @@ const Kernel = enum {
     quantize,
     repack_q4_0,
     norm,
+    norm_mini,
     mix,
+    mix_vec4,
     copy,
     control,
     control_rows,
@@ -120,6 +123,7 @@ const Kernel = enum {
         return switch (self) {
             .embed => Shader.of("inkling_embed", 3, Embed),
             .mat_f32 => Shader.matrix(.f32),
+            .mat_f32_decode => Shader.of("inkling_f32_decode", 3, Output),
             .mat_f16 => Shader.matrix(.f16),
             .mat_bf16 => Shader.matrix(.bf16),
             .mat_q4_0 => Shader.matrix(.q4_0),
@@ -138,7 +142,9 @@ const Kernel = enum {
             .quantize => Shader.of("inkling_quantize", 2, Quantize),
             .repack_q4_0 => Shader.of("inkling_repack_q4_0", 1, Repack),
             .norm => Shader.of("inkling_norm", 3, Norm),
+            .norm_mini => Shader.of("inkling_norm_mini", 3, Norm),
             .mix => Shader.of("inkling_mix", 4, Mix),
+            .mix_vec4 => Shader.of("inkling_mix_vec4", 4, Mix),
             .copy => Shader.of("inkling_copy", 2, Count),
             .control => Shader.of("inkling_control", 4, Count),
             .control_rows => Shader.of("inkling_control_rows", 5, ControlRows),
@@ -461,8 +467,14 @@ pub const Forward = struct {
             std.mem.eql(u8, host_io.getenv("ZINC_INKLING_VULKAN_FUSED") orelse "1", "1");
         const use_expert_groups = rdna4 and use_q8 and d.experts <= 256 and
             std.mem.eql(u8, host_io.getenv("ZINC_INKLING_VULKAN_GROUPED") orelse "1", "1");
+        const use_vectors = rdna4 and d.hidden == 2304 and
+            std.mem.eql(u8, host_io.getenv("ZINC_INKLING_VULKAN_VECTORS") orelse "1", "1");
         for (std.enums.values(Kernel)) |kernel| {
             if (!use_expert_groups and (kernel == .expert_groups or kernel == .mat_q4_0_q8_grouped)) continue;
+            if (!use_vectors and switch (kernel) {
+                .mat_f32_decode, .norm_mini, .mix_vec4 => true,
+                else => false,
+            }) continue;
             if (!fuse_decode and switch (kernel) {
                 .control_rows, .combine_conv, .clip_decode, .kv_decode => true,
                 else => false,
@@ -663,6 +675,15 @@ pub const Forward = struct {
     }
 
     fn recordMatrix(self: *const Forward, cmd: *command.CommandBuffer, w: Weight, input: Binding, out: Binding, rows: u32, count: u32, routes: u32, per_route: bool, use_packed: bool) !void {
+        if (count == 1 and routes == 0 and w.info.type_ == .f32 and w.info.dims[0] % 4 == 0 and self.pipes.get(.mat_f32_decode) != null) {
+            const workgroups = groups(rows, 2);
+            const x = @min(workgroups, self.instance.device_props.limits.maxComputeWorkGroupCount[0]);
+            try self.dispatchIndependent(cmd, .mat_f32_decode, .{ x, 1, groups(workgroups, x) }, &.{ weight(w), input, out }, Output{
+                .rows = rows,
+                .cols = @intCast(w.info.dims[0]),
+            });
+            return;
+        }
         const workgroups = groups(rows, 4);
         const x = @min(workgroups, self.instance.device_props.limits.maxComputeWorkGroupCount[0]);
         const grouped = use_packed and routes != 0 and self.groupExperts(count);
@@ -711,7 +732,8 @@ pub const Forward = struct {
     }
 
     fn norm(self: *const Forward, cmd: *command.CommandBuffer, input: Binding, w: ?Weight, out: Binding, count: u32, stride: u32, offset: u32) !void {
-        try self.dispatch(cmd, .norm, .{ count, 1, 1 }, &.{ input, if (w) |v| weight(v) else input, out }, Norm{
+        const kernel: Kernel = if (self.pipes.get(.norm_mini) != null) .norm_mini else .norm;
+        try self.dispatch(cmd, kernel, .{ count, 1, 1 }, &.{ input, if (w) |v| weight(v) else input, out }, Norm{
             .width = self.d.hidden,
             .out_stride = stride,
             .out_offset = offset,
@@ -721,7 +743,8 @@ pub const Forward = struct {
     }
 
     fn mix(self: *const Forward, cmd: *command.CommandBuffer, current: *const Buffer, query: Weight, out: *const Buffer, depth: inkling.Depth, count: u32, queries: u32, first_token: u32) !void {
-        try self.dispatch(cmd, .mix, .{ count, queries, 1 }, &.{ bind(current), bind(&self.scratch.saved), weight(query), bind(out) }, Mix{
+        const kernel: Kernel = if (self.pipes.get(.mix_vec4) != null) .mix_vec4 else .mix;
+        try self.dispatch(cmd, kernel, .{ count, queries, 1 }, &.{ bind(current), bind(&self.scratch.saved), weight(query), bind(out) }, Mix{
             .hidden = self.d.hidden,
             .capacity = batch,
             .first_token = first_token,

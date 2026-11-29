@@ -340,12 +340,15 @@ pub fn build(b: *std.Build) void {
         "argmax",
         "inkling_embed",
         "inkling_matvec",
+        "inkling_f32_decode",
         "inkling_quantize",
         "inkling_q4_0_q8",
         "inkling_repack_q4_0",
         "inkling_q6_k_head",
         "inkling_norm",
+        "inkling_norm_mini",
         "inkling_mix",
+        "inkling_mix_vec4",
         "inkling_copy",
         "inkling_control",
         "inkling_control_rows",
@@ -570,6 +573,8 @@ pub fn build(b: *std.Build) void {
                 compile_cmd.addFileInput(b.path(shader_dir ++ "/inkling_lanes.glsl"));
                 compile_cmd.addFileInput(b.path(shader_dir ++ "/inkling_weights.glsl"));
                 compile_cmd.addFileInput(b.path(shader_dir ++ "/inkling_reduce.glsl"));
+                if (std.mem.eql(u8, name, "inkling_mix") or std.mem.eql(u8, name, "inkling_mix_vec4"))
+                    compile_cmd.addFileInput(b.path(shader_dir ++ "/inkling_mix.glsl"));
             }
 
             const install_shader = b.addInstallFile(spv_output, "share/zinc/shaders/" ++ spv_file);

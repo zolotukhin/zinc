@@ -1,0 +1,26 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Weights { vec4 weights[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Input { vec4 x[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Params { uint rows; uint cols; } p;
+
+#include "inkling_lanes.glsl"
+
+void main() {
+    uint lane = shuffle_lane() & 31u;
+    uint group = gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x;
+    uint row = group * 2u + shuffle_lane() / 32u;
+    if (row >= p.rows) return;
+    uint columns = p.cols / 4u;
+    uint base = row * columns;
+    vec4 sums = vec4(0.0);
+    for (uint i = lane; i < columns; i += 32u) sums = fma(weights[base + i], x[i], sums);
+    float result = (sums.x + sums.y) + (sums.z + sums.w);
+    for (uint delta = 16u; delta != 0u; delta >>= 1u) result += subgroupShuffleXor(result, delta);
+    if (lane == 0u) y[row] = result;
+}
