@@ -44,12 +44,12 @@ In the November 26 measurements, ZINC ROCm decoded at **59.7–62.4 tok/s** on t
 
 The RX 9070 XT follow-up used the same Q4_0 file, a 4,096-token window with FP16 KV, one active request, and one warmup plus three timed requests per workload. Both engines used the same reasoning effort. The timed requests reached their generation limits during reasoning. Complete-answer checks below measured whether users got the requested output.
 
-| Workload | ZINC ROCm | llama.cpp Vulkan | ZINC ROCm with DSpark | llama.cpp Vulkan with DSpark |
-| -------- | --------: | ---------------: | --------------------: | ---------------------------: |
-| Quick Chat | 784.1 / 62.0 | 222.3 / 48.2 | 779.9 / 101.2 | 228.7 / 48.7 |
-| Coding Review | 761.6 / 59.8 | 564.1 / 47.7 | 758.9 / 136.5 | 584.0 / 67.4 |
-| Incident Context | 759.0 / 59.8 | 729.7 / 48.1 | 756.2 / 96.1 | 574.1 / 44.8 |
-| Long Coding Draft | 623.6 / 60.1 | 277.4 / 48.5 | 621.1 / 85.3 | 274.7 / 41.4 |
+| Workload          |    ZINC ROCm | llama.cpp Vulkan | ZINC ROCm with DSpark | llama.cpp Vulkan with DSpark |
+| ----------------- | -----------: | ---------------: | --------------------: | ---------------------------: |
+| Quick Chat        | 784.1 / 62.0 |     222.3 / 48.2 |         779.9 / 101.2 |                 228.7 / 48.7 |
+| Coding Review     | 761.6 / 59.8 |     564.1 / 47.7 |         758.9 / 136.5 |                 584.0 / 67.4 |
+| Incident Context  | 759.0 / 59.8 |     729.7 / 48.1 |          756.2 / 96.1 |                 574.1 / 44.8 |
+| Long Coding Draft | 623.6 / 60.1 |     277.4 / 48.5 |          621.1 / 85.3 |                 274.7 / 41.4 |
 
 Each cell shows **prefill / decode in tok/s**. The DSpark servers used the same Q8_0 drafter. ZINC used a five-token draft window. For llama.cpp v1.1.0, each row uses the faster decode median from five and seven drafts and the prefill measured alongside it. The earlier Incident Context runs reached **50.7 tok/s** in llama.cpp Vulkan without drafting and **80.7 tok/s** with DSpark under different request settings. The earlier no-draft lead was **17.6%**. [November 29 samples and build hashes](/blog/inkling-2-mini-amd/rx-9070-xt-validation-2026-11-29.json) · [November 26 samples](/blog/inkling-2-mini-amd/benchmark-results.json)
 
