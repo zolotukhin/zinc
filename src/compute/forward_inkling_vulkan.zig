@@ -46,7 +46,26 @@ const Conv = extern struct {
     scale: f32,
 };
 const Clip = extern struct { dim: u32, heads: u32, scale_floor: u32, limit: f32, alpha: f32 };
+const ClipDecode = extern struct {
+    q_dim: u32,
+    rel_dim: u32,
+    heads: u32,
+    scale_floor: u32,
+    q_limit: f32,
+    rel_limit: f32,
+    alpha: f32,
+};
 const KvWrite = extern struct { dim: u32, heads: u32, capacity: u32, clip: f32, eps: f32 };
+const KvDecode = extern struct {
+    dim: u32,
+    heads: u32,
+    capacity: u32,
+    taps: u32,
+    dynamic_taps: u32,
+    clip: f32,
+    eps: f32,
+    conv_scale: f32,
+};
 const Attention = extern struct {
     dim: u32,
     heads: u32,
@@ -85,7 +104,9 @@ const Kernel = enum {
     control_rows,
     conv,
     clip,
+    clip_decode,
     kv,
+    kv_decode,
     attention,
     attention_merge,
     route,
@@ -123,7 +144,9 @@ const Kernel = enum {
             .control_rows => Shader.of("inkling_control_rows", 5, ControlRows),
             .conv => Shader.of("inkling_conv", 7, Conv),
             .clip => Shader.of("inkling_clip", 3, Clip),
+            .clip_decode => Shader.of("inkling_clip_decode", 5, ClipDecode),
             .kv => Shader.of("inkling_kv", 5, KvWrite),
+            .kv_decode => Shader.of("inkling_kv_decode", 10, KvDecode),
             .attention => Shader.of("inkling_attention", 10, Attention),
             .attention_merge => Shader.of("inkling_attention_merge", 4, Attention),
             .route => Shader.of("inkling_route", 4, Route),
@@ -440,7 +463,10 @@ pub const Forward = struct {
             std.mem.eql(u8, host_io.getenv("ZINC_INKLING_VULKAN_GROUPED") orelse "1", "1");
         for (std.enums.values(Kernel)) |kernel| {
             if (!use_expert_groups and (kernel == .expert_groups or kernel == .mat_q4_0_q8_grouped)) continue;
-            if (!fuse_decode and (kernel == .control_rows or kernel == .combine_conv)) continue;
+            if (!fuse_decode and switch (kernel) {
+                .control_rows, .combine_conv, .clip_decode, .kv_decode => true,
+                else => false,
+            }) continue;
             if (!use_q8 and (kernel == .quantize or kernel == .mat_q4_0_q8)) continue;
             if (!repack and kernel == .repack_q4_0) continue;
             const program = kernel.program();
@@ -789,26 +815,7 @@ pub const Forward = struct {
             const all = query ++ [_]Projection{ key, value };
             try self.projectShared(cmd, q_in, &all, count);
         }
-        try self.conv(cmd, cache, &s.k_raw, layer.k_conv, if (local) null else &s.k_taps, null, &s.k, 0, count);
-        try self.conv(cmd, cache, &s.v_raw, layer.v_conv, if (local) null else &s.v_taps, null, &s.v, kv, count);
-        const alpha = if (local) 0 else d.scale_alpha;
-        try self.dispatch(cmd, .clip, .{ d.heads, count, 1 }, &.{ bind(&s.q), weight(layer.q_clip), bind(&s.tokens) }, Clip{
-            .dim = d.head_dim,
-            .heads = d.heads,
-            .scale_floor = d.scale_floor,
-            .limit = d.qk_clip,
-            .alpha = alpha,
-        });
-        try self.dispatch(cmd, .clip, .{ d.heads, count, 1 }, &.{ bind(&s.relative), weight(layer.rel_clip), bind(&s.tokens) }, Clip{
-            .dim = d.relative_dim,
-            .heads = d.heads,
-            .scale_floor = d.scale_floor,
-            .limit = d.relative_clip,
-            .alpha = alpha,
-        });
-        try self.dispatch(cmd, .kv, .{ d.kv_heads, count, 1 }, &.{
-            bind(&s.k), bind(&s.v), bind(&cache.k), bind(&cache.v), bind(&s.tokens),
-        }, KvWrite{ .dim = d.head_dim, .heads = d.kv_heads, .capacity = cache.capacity, .clip = d.qk_clip, .eps = d.eps });
+        try self.finishAttentionInputs(cmd, layer, cache, local, count);
 
         const tiles = if (local) @min(tile_budget, groups(d.window, attention_tile)) else tile_budget;
         const params = Attention{
@@ -830,6 +837,58 @@ pub const Forward = struct {
         }, params);
         try self.project(cmd, layer.output, bind(&s.attention), bind(&s.attn_raw), count);
         try self.conv(cmd, cache, &s.attn_raw, layer.attn_post, null, if (visit.save_block != null) null else &s.cur, &s.attn_hidden, 2 * kv, count);
+    }
+
+    fn finishAttentionInputs(self: *const Forward, cmd: *command.CommandBuffer, layer: *const tensors.Layer, cache: *const Cache, local: bool, count: u32) !void {
+        const d = self.d;
+        const s = &self.scratch;
+        const alpha = if (local) 0 else d.scale_alpha;
+        if (count == 1 and self.pipes.get(.kv_decode) != null) {
+            try self.dispatchIndependent(cmd, .clip_decode, .{ 2 * d.heads, 1, 1 }, &.{
+                bind(&s.q), bind(&s.relative), weight(layer.q_clip), weight(layer.rel_clip), bind(&s.tokens),
+            }, ClipDecode{
+                .q_dim = d.head_dim,
+                .rel_dim = d.relative_dim,
+                .heads = d.heads,
+                .scale_floor = d.scale_floor,
+                .q_limit = d.qk_clip,
+                .rel_limit = d.relative_clip,
+                .alpha = alpha,
+            });
+            try self.dispatch(cmd, .kv_decode, .{ d.kv_heads, 1, 1 }, &.{
+                bind(&s.k_raw),  bind(&s.v_raw),           weight(layer.k_conv), weight(layer.v_conv), bind(&s.k_taps),
+                bind(&s.v_taps), bind(&cache.convolution), bind(&cache.k),       bind(&cache.v),       bind(&s.tokens),
+            }, KvDecode{
+                .dim = d.head_dim,
+                .heads = d.kv_heads,
+                .capacity = cache.capacity,
+                .taps = d.taps,
+                .dynamic_taps = @intFromBool(!local),
+                .clip = d.qk_clip,
+                .eps = d.eps,
+                .conv_scale = 1.0 / @sqrt(@as(f32, @floatFromInt((if (local) d.taps else 2 * d.taps) + 1))),
+            });
+            return;
+        }
+        try self.conv(cmd, cache, &s.k_raw, layer.k_conv, if (local) null else &s.k_taps, null, &s.k, 0, count);
+        try self.conv(cmd, cache, &s.v_raw, layer.v_conv, if (local) null else &s.v_taps, null, &s.v, d.kv_heads * d.head_dim, count);
+        try self.dispatchIndependent(cmd, .clip, .{ d.heads, count, 1 }, &.{ bind(&s.q), weight(layer.q_clip), bind(&s.tokens) }, Clip{
+            .dim = d.head_dim,
+            .heads = d.heads,
+            .scale_floor = d.scale_floor,
+            .limit = d.qk_clip,
+            .alpha = alpha,
+        });
+        try self.dispatchIndependent(cmd, .clip, .{ d.heads, count, 1 }, &.{ bind(&s.relative), weight(layer.rel_clip), bind(&s.tokens) }, Clip{
+            .dim = d.relative_dim,
+            .heads = d.heads,
+            .scale_floor = d.scale_floor,
+            .limit = d.relative_clip,
+            .alpha = alpha,
+        });
+        try self.dispatch(cmd, .kv, .{ d.kv_heads, count, 1 }, &.{
+            bind(&s.k), bind(&s.v), bind(&cache.k), bind(&cache.v), bind(&s.tokens),
+        }, KvWrite{ .dim = d.head_dim, .heads = d.kv_heads, .capacity = cache.capacity, .clip = d.qk_clip, .eps = d.eps });
     }
 
     fn ffn(self: *const Forward, cmd: *command.CommandBuffer, layer: *const tensors.Layer, cache: *const Cache, depth: inkling.Depth, message: bool, count: u32) !void {

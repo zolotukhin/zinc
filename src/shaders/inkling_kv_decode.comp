@@ -1,0 +1,74 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer RawKey { float key_raw[]; };
+layout(set = 0, binding = 1, std430) readonly buffer RawValue { float value_raw[]; };
+layout(set = 0, binding = 2, std430) readonly buffer KeyTaps { float key_taps[]; };
+layout(set = 0, binding = 3, std430) readonly buffer ValueTaps { float value_taps[]; };
+layout(set = 0, binding = 4, std430) readonly buffer KeyDynamic { float key_dynamic[]; };
+layout(set = 0, binding = 5, std430) readonly buffer ValueDynamic { float value_dynamic[]; };
+layout(set = 0, binding = 6, std430) buffer History { float history[]; };
+layout(set = 0, binding = 7, std430) writeonly buffer KeyCache { uint key_cache[]; };
+layout(set = 0, binding = 8, std430) writeonly buffer ValueCache { uint value_cache[]; };
+layout(set = 0, binding = 9, std430) readonly buffer Step { uint step[]; };
+layout(push_constant) uniform Params {
+    uint dim;
+    uint heads;
+    uint capacity;
+    uint taps;
+    uint dynamic_taps;
+    float clip;
+    float eps;
+    float conv_scale;
+} p;
+
+#include "inkling_reduce.glsl"
+
+vec2 convolve(uint head, uint i, uint position) {
+    uint channel = head * p.dim + i;
+    uint count = p.taps - 1u;
+    uint key_start = channel * count;
+    uint value_start = (p.heads * p.dim + channel) * count;
+    vec2 raw = vec2(key_raw[channel], value_raw[channel]);
+    vec2 accum = raw;
+    for (uint lag = 0u; lag < p.taps && lag <= position; ++lag) {
+        vec2 sample_value = raw;
+        if (lag != 0u) sample_value = vec2(history[key_start + count - lag], history[value_start + count - lag]);
+        uint tap = channel * p.taps + count - lag;
+        vec2 coefficient = vec2(key_taps[tap], value_taps[tap]);
+        if (p.dynamic_taps != 0u) {
+            uint dynamic_tap = head * p.taps + lag;
+            coefficient += vec2(key_dynamic[dynamic_tap], value_dynamic[dynamic_tap]);
+        }
+        accum = fma(sample_value, coefficient, accum);
+    }
+    for (uint j = 0u; j + 1u < count; ++j) {
+        bool has_history = position + j + 1u >= count;
+        history[key_start + j] = has_history ? history[key_start + j + 1u] : 0.0;
+        history[value_start + j] = has_history ? history[value_start + j + 1u] : 0.0;
+    }
+    history[key_start + count - 1u] = raw.x;
+    history[value_start + count - 1u] = raw.y;
+    return accum * p.conv_scale;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.x;
+    uint position = step[0];
+    uint pairs = (p.dim + 1u) / 2u;
+    uint dst = ((position % p.capacity) * p.heads + head) * pairs;
+    vec2 first = 2u * lane < p.dim ? convolve(head, 2u * lane, position) : vec2(0.0);
+    vec2 second = 2u * lane + 1u < p.dim ? convolve(head, 2u * lane + 1u, position) : vec2(0.0);
+    vec2 k = vec2(first.x, second.x);
+    vec2 v = vec2(first.y, second.y);
+    float k_scale = p.clip / max(p.clip, sqrt(reduce_sum(dot(k, k))));
+    float v_scale = inversesqrt(reduce_sum(dot(v, v)) / float(p.dim) + p.eps);
+    if (lane < pairs) {
+        key_cache[dst + lane] = packHalf2x16(k * k_scale);
+        value_cache[dst + lane] = packHalf2x16(v * v_scale);
+    }
+}
