@@ -489,6 +489,14 @@ fn makeModelFit(required: u64, offloadable: u64, with_offload: u64, budget: u64,
     };
 }
 
+/// Match the tested ROCm profile before using its reduced-memory catalog
+/// estimate. An installed model still gets an exact native preflight at load.
+pub fn describeFitForGpu(entry: catalog.CatalogEntry, profile: []const u8, budget: u64, allocator: std.mem.Allocator) !ModelFit {
+    if (catalog.rocm16GbContext(entry, profile, catalog_backend) != null)
+        return makeModelFit(catalog.rocm_16gb_required_free_bytes, 0, 0, budget, false);
+    return describeFit(entry, budget, allocator);
+}
+
 /// Verifies that the named model is installed and fits in the given VRAM budget.
 ///
 /// Returns `error.UnknownManagedModel` if `model_id` is not in the catalog, or

@@ -7,6 +7,39 @@ const ModelConfig = @import("../model/config.zig").ModelConfig;
 const kv_storage = @import("../compute/kv_storage.zig");
 const memory_plan = @import("memory_plan.zig");
 
+/// Placement for the reduced-memory ROCm path. The caller supplies a nonzero
+/// budget on eligible RDNA4 devices. Full-vocabulary output weights stay on
+/// the device, so a checkpoint with tied embeddings uses ordinary placement.
+pub const RocmWeightPlacement = struct {
+    host_embeddings: bool = false,
+    omitted_nextn_layer: ?u32 = null,
+
+    pub fn choose(config: ModelConfig, file_bytes: u64, budget: u64, separate_output: bool) RocmWeightPlacement {
+        const supported = config.architecture == .muse_glimmer or
+            (config.architecture == .qwen35 and config.n_experts == 0);
+        if (!supported or !separate_output or budget == 0 or budget -| file_bytes >= 1024 * 1024 * 1024)
+            return .{};
+        return .{
+            .host_embeddings = true,
+            .omitted_nextn_layer = if (config.architecture == .qwen35 and config.n_nextn_layers == 1)
+                config.n_layers
+            else
+                null,
+        };
+    }
+
+    pub fn inputEmbeddingOnHost(self: RocmWeightPlacement, name: []const u8) bool {
+        return self.host_embeddings and std.mem.eql(u8, name, "token_embd.weight");
+    }
+
+    pub fn omitNextnTensor(self: RocmWeightPlacement, name: []const u8) bool {
+        const layer = self.omitted_nextn_layer orelse return false;
+        var buf: [24]u8 = undefined;
+        const prefix = std.fmt.bufPrint(&buf, "blk.{d}.", .{layer}) catch unreachable;
+        return std.mem.startsWith(u8, name, prefix);
+    }
+};
+
 pub const Estimate = struct {
     weights_bytes: u64,
     kv_bytes: u64,
@@ -52,6 +85,29 @@ fn mul(values: []const u64) !u64 {
     var product: u64 = 1;
     for (values) |value| product = try std.math.mul(u64, product, value);
     return product;
+}
+
+test "ROCm placement keeps tied embeddings and full-memory drafting resident" {
+    const gib = 1024 * 1024 * 1024;
+    var config = std.mem.zeroes(ModelConfig);
+    config.architecture = .qwen35;
+    config.n_layers = 64;
+    config.n_nextn_layers = 1;
+    const low = RocmWeightPlacement.choose(config, 16 * gib, 16 * gib, true);
+    try std.testing.expect(low.inputEmbeddingOnHost("token_embd.weight"));
+    try std.testing.expect(!low.inputEmbeddingOnHost("output.weight"));
+    try std.testing.expect(low.omitNextnTensor("blk.64.nextn.eh_proj.weight"));
+    try std.testing.expect(!low.omitNextnTensor("blk.6.attn_q.weight"));
+    try std.testing.expect(!low.omitNextnTensor("blk.640.attn_q.weight"));
+    for ([_]u64{ 0, 32 * gib }) |budget|
+        try std.testing.expect(!RocmWeightPlacement.choose(config, 16 * gib, budget, true).host_embeddings);
+    try std.testing.expect(!RocmWeightPlacement.choose(config, 16 * gib, 16 * gib, false).host_embeddings);
+    config.n_experts = 64;
+    try std.testing.expect(!RocmWeightPlacement.choose(config, 16 * gib, 16 * gib, true).host_embeddings);
+    config.architecture = .muse_glimmer;
+    const muse = RocmWeightPlacement.choose(config, 16 * gib, 16 * gib, true);
+    try std.testing.expect(muse.host_embeddings);
+    try std.testing.expectEqual(null, muse.omitted_nextn_layer);
 }
 
 test "native memory includes context, additive serving slots and Q8 scales" {

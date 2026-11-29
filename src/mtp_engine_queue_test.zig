@@ -89,6 +89,7 @@ test "MTP model compatibility and execution preference do not conflate a CUDA de
     const loader = @import("model/loader_cuda.zig");
     const build_options = @import("build_options");
     var model: loader.Model = undefined;
+    model.placement = .{};
     model.config.n_nextn_layers = 0;
     model.tensor_map = std.StringHashMap(*loader.LoadedTensor).init(std.testing.allocator);
     defer model.tensor_map.deinit();
@@ -113,6 +114,9 @@ test "MTP model compatibility and execution preference do not conflate a CUDA de
         "blk.2.ffn_gate.weight",
     }) |name| try model.tensor_map.put(name, &tensor);
     try std.testing.expect(forward.mtpModelUnavailableReason() == null);
+    model.placement.omitted_nextn_layer = forward.d.n_layers;
+    try std.testing.expect(std.mem.indexOf(u8, forward.mtpModelUnavailableReason().?, "host memory") != null);
+    model.placement = .{};
     if (host_io.getenv("ZINC_MTP") == null) {
         try std.testing.expect(forward.mtpSupported());
         try std.testing.expectEqual(std.mem.eql(u8, build_options.backend, "rocm"), forward.mtpDefaultEnabled());

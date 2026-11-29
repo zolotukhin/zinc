@@ -28,6 +28,7 @@ const gguf = @import("../model/gguf.zig");
 const loader = @import("../model/loader_cuda.zig");
 const memory_plan = @import("../gpu/memory_plan.zig");
 const bounded_prefill = @import("bounded_prefill.zig");
+const rocm_memory_chunk = 224;
 
 const log = std.log.scoped(.cuda_fwd_gemma);
 const CudaBuffer = buffer.CudaBuffer;
@@ -981,7 +982,7 @@ pub const ForwardGemma = struct {
             self.use_decode_q8_q4_pair = envFlag("ZINC_ROCM_DECODE_Q8_Q4_PAIR", packed_q8_default);
             self.use_rocm_rms_q8 = envFlag("ZINC_ROCM_RMS_Q8", packed_q8_default);
             self.use_argmax_v2 = envFlag("ZINC_ROCM_ARGMAX_V2", true);
-            self.use_muse_attn_blas = envFlag("ZINC_ROCM_MUSE_ATTN_BLAS", is_muse);
+            self.use_muse_attn_blas = !model.placement.host_embeddings and envFlag("ZINC_ROCM_MUSE_ATTN_BLAS", is_muse);
             self.use_muse_norm_chain = envFlag("ZINC_ROCM_MUSE_NORM_CHAIN", is_muse);
             self.muse_attn_blas_min = envU32("ZINC_ROCM_MUSE_ATTN_BLAS_MIN", 0);
             if (host_io.getenv("ZINC_PREFILL_PROFILE") != null) {
@@ -1194,12 +1195,13 @@ pub const ForwardGemma = struct {
             }
             return self.decodeStep(tokens[tokens.len - 1], @intCast(tokens.len - 1), true);
         }
-        // Keep existing CUDA/MoE/Muse routing. On memory-limited ROCm dense
-        // Gemma, find scratch that fits BEFORE executing a layer. Each chunk
-        // keeps absolute RoPE positions and attends to the full preceding KV.
-        if (!is_rocm or self.d.n_experts > 0 or self.d.is_muse)
+        // Use the absolute-position chunked path when the model needs a smaller
+        // scratch allocation. Allocate and retry before writing any KV.
+        const constrained = self.model.placement.host_embeddings;
+        if (!constrained and (!is_rocm or self.d.n_experts > 0 or self.d.is_muse))
             return self.prefillBatchedRange(tokens, 0, false, true);
-        const requested = bounded_prefill.limit(@intCast(tokens.len), host_io.getenv("ZINC_PREFILL_CHUNK"));
+        const limit = if (constrained) @min(tokens.len, rocm_memory_chunk) else tokens.len;
+        const requested = bounded_prefill.limit(@intCast(limit), host_io.getenv("ZINC_PREFILL_CHUNK"));
         const capacity = try bounded_prefill.fit(self, requested, ensureBatch);
         const chunked = capacity < tokens.len;
         if (chunked) log.info("Gemma prefill scratch: {d} tokens per chunk for {d} prompt tokens", .{ capacity, tokens.len });
@@ -1247,7 +1249,7 @@ pub const ForwardGemma = struct {
         // and +76% on gemma-31b dense prefill @T=512 (the effort's #1 gap row),
         // neutral on gemma-26b. Gated on T >= cublas_min_t in gemmDispatchA so
         // short prompts keep the proven gemm_q4k_tc path.
-        self.use_cublas = cublasDefaultOn();
+        self.use_cublas = !self.model.placement.host_embeddings and cublasDefaultOn();
         // Effort 26 cycle 10: extend the cuBLAS prefill GEMM to Q6_K dense weights
         // (gemma-31b ffn_down — ~1/7 of the dense GEMM, still on gemm_q6k_tc_f16a
         // after cycle 9). DEFAULT-ON when cuBLAS is on; ZINC_BATCHED_CUBLAS_NOQ6
@@ -1877,8 +1879,9 @@ pub const ForwardGemma = struct {
         var v_dest = try buffer.aliasBuffer(&self.kv_v[L], @as(usize, base_position) * g.kv_dim * f4, @as(usize, T) * g.kv_dim * f4);
         defer buffer.freeBuffer(&v_dest);
         if (d.is_muse) {
+            // The kernel uses base_position for RoPE and indexes KV relative to these aliases.
             const qkv = MuseQkvBatchPush{ .head_dim = g.head_dim, .eps = d.rms_eps, .rope_dim = g.rope_dim, .base_position = base_position, .n_head = d.n_head, .n_kv_head = g.n_kv_head, .use_rope = @intFromBool(g.is_swa) };
-            cmd.dispatch(&self.pipes.muse_norm_qkv_batched, .{ d.n_head + 2 * g.n_kv_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &b.k, v_base, &wqn.gpu_buffer, &wkn.gpu_buffer, inv_freq, &b.q, &self.kv_k[L], &self.kv_v[L] }, &qkv, @sizeOf(MuseQkvBatchPush), nr_sh);
+            cmd.dispatch(&self.pipes.muse_norm_qkv_batched, .{ d.n_head + 2 * g.n_kv_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &b.k, v_base, &wqn.gpu_buffer, &wkn.gpu_buffer, inv_freq, &b.q, &k_dest, &v_dest }, &qkv, @sizeOf(MuseQkvBatchPush), nr_sh);
         } else {
             // V per-head plain-normalize fused with the V KV-cache write.
             const kvw = RmsKvWriteBatchPush{ .head_dim = g.head_dim, .eps = d.rms_eps, .src_stride = g.kv_dim, .dst_stride = g.kv_dim };
@@ -2114,7 +2117,7 @@ pub const ForwardGemma = struct {
         // the same kernel path. cuBLAS self-gates on T >= cublas_min_t (128), so a
         // small decode batch keeps the hand TC / f32 GEMM; the env A/B knobs apply.
         self.use_tc = !is_rocm and tcDefaultOn();
-        self.use_cublas = cublasDefaultOn();
+        self.use_cublas = !self.model.placement.host_embeddings and cublasDefaultOn();
         self.use_cublas_q6 = self.use_cublas and host_io.getenv("ZINC_BATCHED_CUBLAS_NOQ6") == null;
         self.use_tc_plain = host_io.getenv("ZINC_BATCHED_TC_PLAIN") != null;
         self.use_tc_q6 = host_io.getenv("ZINC_BATCHED_TC_NOQ6") == null;
@@ -2911,7 +2914,8 @@ pub const ForwardGemma = struct {
         // weight-staging branch. Reserving its unused 220.5 MiB prevents even
         // small batches from fitting beside Gemma 31B's 8K KV cache. Keep it for
         // CUDA and explicit BLAS thresholds below the MMQ boundary.
-        batch.w_f16 = try buffer.createBuffer(ctx, if (is_rocm and d.n_experts == 0 and !d.is_muse and self.cublas_min_t >= 16) 1 else memory_plan.densePrefillWeightScratchBytes(d.n_embd, d.q_dim_max, ff));
+        if (!self.model.placement.host_embeddings)
+            batch.w_f16 = try buffer.createBuffer(ctx, if (is_rocm and d.n_experts == 0 and !d.is_muse and self.cublas_min_t >= 16) 1 else memory_plan.densePrefillWeightScratchBytes(d.n_embd, d.q_dim_max, ff));
         self.batch = batch;
         return &self.batch.?;
     }

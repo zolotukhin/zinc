@@ -61,6 +61,29 @@ completions, health, and installed-model switching. Sampling is greedy. Set
 `stream` explicitly because ROCm defaults to SSE. The
 [API matrix](API.md#backend-coverage) lists endpoint coverage.
 
+## Larger models on the RX 9070 XT
+
+Current source builds have a reduced-memory path for the RX 9070 XT. Start
+with a **2,048-token context and one request slot** for the managed Q4_K_M
+checkpoints.
+
+```bash
+zinc model list
+zinc model pull qwen38-27b-q4k-m
+zinc serve --model-id qwen38-27b-q4k-m -c 2048 --parallel 1
+```
+
+Use `muse-glimmer-30b-q4k-m` to run Muse. Both models read input embeddings
+from the memory-mapped GGUF and keep decoder and output weights on the card.
+Bounded prefill batches keep later chunks at their absolute token positions.
+Qwen uses ordinary decoding on this path. Its optional NextN draft weights
+remain in the file mapping.
+
+Close other GPU workloads before loading these models. With the server context
+left at its default, switching to either of these models selects the reduced
+context. `/health`, `/v1/capabilities`, and `/v1/models` report the active
+window after a switch. Check it before configuring a client.
+
 ## Browser chat on HIP
 
 The stable 0.1.3 archive serves browser chat at `/` and `/chat`. Start with an
