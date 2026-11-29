@@ -7152,7 +7152,9 @@ __device__ __forceinline__ void zinc_gemm_q6k_wmma_i8(
             __syncthreads();
 
             const unsigned row_base = wid * 16u;
-            #pragma unroll
+            // Rolling the Q6 K-group loop avoids register spills on gfx12
+            // when the kernel keeps seven token fragments live.
+            #pragma unroll 1
             for (int kg = 0; kg < 8; ++kg) {
                 const unsigned g16 = (unsigned)ah * 8u + (unsigned)kg;
                 const unsigned ag = (unsigned)kg >> 1;

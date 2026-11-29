@@ -3144,12 +3144,13 @@ pub const ForwardCuda = struct {
         if (ssm_profile) cmd = try command.beginCommand(ctx);
         const use_chunked = !self.capture_spec_state and host_io.getenv("ZINC_SSM_CHUNKED") != null and
             std.mem.eql(u8, host_io.getenv("ZINC_SSM_CHUNKED").?, "1");
-        // Delta-net scan: warp-level kernel (no __syncthreads in hot loop).
-        // FIXED (2026-06-30): warp kernel now computes S@k (row-wise) matching
-        // the block kernel. Safe for all T values.
-        // A/B toggle: ZINC_SSM_WARP=0 falls back to the block-reduce kernel.
-        const use_warp = (self.capture_spec_state and !is_rocm) or
-            (!self.capture_spec_state and !self.force_block_ssm and !use_chunked and
+        // The prepared column scan shares Q/K normalization across ROCm rows.
+        // ZINC_SSM_WARP=1 selects the old row scan for comparison.
+        const prepared_column = d.d_state == d.head_v_dim and d.d_state <= 128 and ssmPreparedOn() and ssmColWarpOn();
+        const use_warp = if (comptime is_rocm)
+            !self.capture_spec_state and !self.force_block_ssm and !use_chunked and envFlag("ZINC_SSM_WARP", !prepared_column)
+        else
+            self.capture_spec_state or (!self.force_block_ssm and !use_chunked and
                 (host_io.getenv("ZINC_SSM_WARP") == null or
                     !std.mem.eql(u8, host_io.getenv("ZINC_SSM_WARP").?, "0")));
         const use_preprocessed = !use_chunked and !use_warp and d.d_state == d.head_v_dim and d.d_state <= 128 and ssmPreparedOn();
