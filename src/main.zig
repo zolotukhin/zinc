@@ -2271,6 +2271,7 @@ fn cudaServeSlotCount(requested: u32, single_sequence: bool) u32 {
     return if (single_sequence) 1 else clamped;
 }
 
+// The catalog returns a static profile name after matching the temporary architecture string.
 fn nativeGpuProfile(device: *const cuda_device_mod.CudaDevice) []const u8 {
     var arch_buf: [64]u8 = undefined;
     return if (comptime gpu.is_rocm)
@@ -2281,6 +2282,7 @@ fn nativeGpuProfile(device: *const cuda_device_mod.CudaDevice) []const u8 {
 
 fn nativeRocmBudget(device: *const cuda_device_mod.CudaDevice) u64 {
     if (comptime !gpu.is_rocm) return 0;
+    // Placement must agree before and after unloading the current model during a switch.
     const budget = device.totalMemory();
     const profile = nativeGpuProfile(device);
     return if (budget >= catalog_mod.rocm_16gb_board_min_bytes and std.mem.eql(u8, profile, "amd-rdna4-16gb")) budget else 0;
