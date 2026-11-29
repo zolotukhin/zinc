@@ -1879,8 +1879,9 @@ pub const ForwardGemma = struct {
         var v_dest = try buffer.aliasBuffer(&self.kv_v[L], @as(usize, base_position) * g.kv_dim * f4, @as(usize, T) * g.kv_dim * f4);
         defer buffer.freeBuffer(&v_dest);
         if (d.is_muse) {
+            // The kernel uses base_position for RoPE and indexes KV relative to these aliases.
             const qkv = MuseQkvBatchPush{ .head_dim = g.head_dim, .eps = d.rms_eps, .rope_dim = g.rope_dim, .base_position = base_position, .n_head = d.n_head, .n_kv_head = g.n_kv_head, .use_rope = @intFromBool(g.is_swa) };
-            cmd.dispatch(&self.pipes.muse_norm_qkv_batched, .{ d.n_head + 2 * g.n_kv_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &b.k, v_base, &wqn.gpu_buffer, &wkn.gpu_buffer, inv_freq, &b.q, &self.kv_k[L], &self.kv_v[L] }, &qkv, @sizeOf(MuseQkvBatchPush), nr_sh);
+            cmd.dispatch(&self.pipes.muse_norm_qkv_batched, .{ d.n_head + 2 * g.n_kv_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &b.k, v_base, &wqn.gpu_buffer, &wkn.gpu_buffer, inv_freq, &b.q, &k_dest, &v_dest }, &qkv, @sizeOf(MuseQkvBatchPush), nr_sh);
         } else {
             // V per-head plain-normalize fused with the V KV-cache write.
             const kvw = RmsKvWriteBatchPush{ .head_dim = g.head_dim, .eps = d.rms_eps, .src_stride = g.kv_dim, .dst_stride = g.kv_dim };
