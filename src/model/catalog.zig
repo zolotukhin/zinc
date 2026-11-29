@@ -642,8 +642,8 @@ test "the existing release matrix remains selectable on an Intel Vulkan 32 GB bo
     // Iterate the catalog so newly added models cannot evade this contract by
     // being absent from a second, independently maintained list of model IDs.
     for (entries) |entry| {
-        // Inkling's initial qualification is scoped to AMD RDNA4.
-        if (std.mem.eql(u8, entry.family, "inkling2")) continue;
+        // Inkling is AMD-qualified and Muse's managed build is ROCm-qualified.
+        if (std.mem.eql(u8, entry.family, "inkling2") or entry.tested_backend == .rocm) continue;
         if (!supportsProfileForBackend(entry, "intel-arc", .vulkan)) {
             std.debug.print("FAIL: managed Intel Vulkan model '{s}' is unavailable in the catalog\n", .{entry.id});
             return error.TestExpectedEqual;
@@ -651,6 +651,19 @@ test "the existing release matrix remains selectable on an Intel Vulkan 32 GB bo
         try std.testing.expect(entry.status != .hidden and entry.status != .deprecated);
         try std.testing.expect(fitState(entry, 32 * 1024 * 1024 * 1024) == .fits);
     }
+}
+
+test "16 GB qualification is scoped to ROCm and the two tested checkpoints" {
+    const qwen = find("qwen38-27b-q4k-m").?.*;
+    const muse = find("muse-glimmer-30b-q4k-m").?.*;
+    const small = find("qwen35-9b-q4k-m").?.*;
+    for ([_]CatalogEntry{ qwen, muse }) |entry| {
+        try std.testing.expect(supportsProfileForBackend(entry, "amd-rdna4-16gb", .rocm));
+        try std.testing.expect(!supportsProfileForBackend(entry, "amd-rdna4-16gb", .vulkan));
+        try std.testing.expectEqual(@as(?u32, 2048), rocm16GbContext(entry, "amd-rdna4-16gb", .rocm));
+        try std.testing.expect(rocm16GbContext(entry, "amd-rdna4-32gb", .rocm) == null);
+    }
+    try std.testing.expect(rocm16GbContext(small, "amd-rdna4-16gb", .rocm) == null);
 }
 
 test "qwen3.6 family reuses qwen35 gguf architecture mapping" {
