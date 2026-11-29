@@ -38,6 +38,10 @@ Use the suite's server-vs-server path for any headline "ZINC vs baseline" claim 
 
 Both engines must read the same prompt. Chat requests therefore carry an explicit system turn and `enable_thinking: false` (top level for ZINC, `chat_template_kwargs` for llama.cpp). Without them the two servers render different prompts from the same request: ZINC injects its own short system turn and closes the think block, while the GGUF Jinja that llama.cpp runs can add a long reasoning directive and open one (Qwen 3.8 read 47–66 prompt tokens in ZINC against 87 in llama.cpp). Every comparison records both prompt token counts and a `prompt_parity` flag, and the dashboard shows how many rows matched.
 
+Inkling 2 Mini also needs `reasoning_effort: "none"` in the llama.cpp request.
+Its GGUF template reads that field to render effort zero, matching ZINC's
+`enable_thinking: false`.
+
 `prompt_parity` holds only when the two token counts differ by at most one (BOS accounting). A looser allowance once hid a Gemma 4 tokenizer bug that turned a 353-token prompt into 357.
 
 ### Check the output against llama.cpp before publishing

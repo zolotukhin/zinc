@@ -1897,8 +1897,8 @@ async function httpJson(url, payload, timeoutMs) {
   return JSON.parse(text);
 }
 
-// Both servers get the same explicit system turn and the same explicit
-// thinking switch. Left to their defaults they render different prompts:
+// Both servers get the same explicit system turn and reasoning effort.
+// Left to their defaults they render different prompts:
 // ZINC's server injects its own short system turn and closes the think block,
 // while the GGUF Jinja that llama.cpp runs adds a long "Reasoning effort"
 // directive and opens one (Qwen 3.8: 47-66 prompt tokens vs 87).
@@ -1918,6 +1918,8 @@ export function buildOpenAiPayload(caseDef) {
       // ZINC reads the top-level flag, llama.cpp the template kwargs.
       enable_thinking: false,
       chat_template_kwargs: { enable_thinking: false },
+      // The Inkling GGUF template defaults to 0.9 and reads reasoning_effort.
+      ...(caseDef.id?.startsWith('inkling-2-mini') ? { reasoning_effort: 'none' } : {}),
     };
   }
   return {
@@ -1934,6 +1936,7 @@ export function buildZincOpenAiPayload(caseDef) {
   // ZINC's server benchmark measures the GGUF loaded at process start; a
   // request-level model id can activate managed-model routing instead.
   delete payload.model;
+  delete payload.reasoning_effort;
   return payload;
 }
 
