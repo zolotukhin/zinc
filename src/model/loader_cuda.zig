@@ -62,13 +62,18 @@ pub const Model = struct {
     inkling_expert_layout: enum { original, blocked, invalid } = .original,
     placement: RocmWeightPlacement = .{},
 
+    /// Map the GGUF and upload its weights for the standard native load path.
+    pub fn load(allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx, path: []const u8) !Model {
+        return loadWithRocmBudget(allocator, ctx, path, 0);
+    }
+
     /// Map the GGUF and upload the selected resident weights to `ctx`.
     /// @param allocator Owns the GGUF metadata, the tensor list, and the name map.
     /// @param ctx Live CUDA context that will own every uploaded weight buffer.
     /// @param path Filesystem path to the GGUF model.
     /// @param rocm_budget Total VRAM on an eligible RDNA4 device, otherwise zero.
     /// @returns A loaded `Model`; call `deinit` to release device and host memory.
-    pub fn load(allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx, path: []const u8, rocm_budget: u64) !Model {
+    pub fn loadWithRocmBudget(allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx, path: []const u8, rocm_budget: u64) !Model {
         log.info("Loading model (CUDA): {s}", .{path});
 
         // Open and memory-map the file (read-only, private). The mapping stays

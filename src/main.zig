@@ -1788,7 +1788,7 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
     if (config.prompt == null) return runCudaServe(&device, model_path, config, max_ctx, allocator);
 
     // Load the model onto the GPU (weights uploaded verbatim-quantized).
-    var model = loader_cuda_mod.Model.load(allocator, device.ctx, model_path, nativeRocmBudget(&device)) catch |err| {
+    var model = loader_cuda_mod.Model.loadWithRocmBudget(allocator, device.ctx, model_path, nativeRocmBudget(&device)) catch |err| {
         log.err("Failed to load model: {s}", .{@errorName(err)});
         return err;
     };
@@ -2080,7 +2080,7 @@ const AcceleratorResources = struct {
         self.* = .{ .allocator = allocator, .entry = entry, .debug_ids = envIsOn("ZINC_SERVE_DEBUG_IDS"), .slot_ctx = slot_ctx };
         errdefer self.destroy(device);
         const model = try allocator.create(loader_cuda_mod.Model);
-        model.* = loader_cuda_mod.Model.load(allocator, device.ctx, entry.path, nativeRocmBudget(device)) catch |err| {
+        model.* = loader_cuda_mod.Model.loadWithRocmBudget(allocator, device.ctx, entry.path, nativeRocmBudget(device)) catch |err| {
             allocator.destroy(model);
             return err;
         };
