@@ -502,14 +502,13 @@ pub fn describeFitForGpu(entry: catalog.CatalogEntry, profile: []const u8, budge
 /// Returns `error.UnknownManagedModel` if `model_id` is not in the catalog, or
 /// `error.ModelNotInstalled` if the GGUF file is absent from the local cache.
 /// @param model_id Catalog model identifier to check.
-/// @param profile Catalog profile of the detected device.
 /// @param vram_budget_bytes Available VRAM in bytes on the target device.
-/// @param allocator Forwarded to `describeFitForGpu` for path and manifest I/O.
+/// @param allocator Forwarded to `describeFit` for path and manifest I/O.
 /// @returns `ModelFit` describing the exact VRAM requirement and fit state.
-pub fn verifyActiveSelectionFits(model_id: []const u8, profile: []const u8, vram_budget_bytes: u64, allocator: std.mem.Allocator) !ModelFit {
+pub fn verifyActiveSelectionFits(model_id: []const u8, vram_budget_bytes: u64, allocator: std.mem.Allocator) !ModelFit {
     const entry = catalog.find(model_id) orelse return error.UnknownManagedModel;
     if (!isInstalled(model_id, allocator)) return error.ModelNotInstalled;
-    return describeFitForGpu(entry.*, profile, vram_budget_bytes, allocator);
+    return describeFit(entry.*, vram_budget_bytes, allocator);
 }
 
 /// Deletes an installed model's GGUF, manifest, and (if empty) its directory.

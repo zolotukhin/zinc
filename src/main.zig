@@ -1243,18 +1243,18 @@ fn printManagedModelListJson(
         const status_str = @tagName(entry.status);
 
         // Compute fits_gpu when GPU support is available.
-        const device_fit: ?managed_mod.ModelFit = if (support) |s|
-            managed_mod.describeFitForGpu(entry, s.profile, s.vram_budget_bytes, allocator) catch managed_mod.ModelFit{
+        const fits_gpu: ?bool = if (support) |s| blk: {
+            const fit = managed_mod.describeFitForGpu(entry, s.profile, s.vram_budget_bytes, allocator) catch managed_mod.ModelFit{
                 .required_vram_bytes = entry.required_vram_bytes,
                 .fits_current_gpu = catalog_mod.fitsGpu(entry, s.vram_budget_bytes),
                 .exact = false,
                 .required_vram_with_offload_bytes = catalog_mod.requiredVramWithOffload(entry),
                 .fit_state = catalog_mod.fitState(entry, s.vram_budget_bytes),
-            }
-        else
-            null;
-        const fits_gpu: ?bool = if (device_fit) |fit| fit.fits_current_gpu else null;
+            };
+            break :blk fit.fits_current_gpu;
+        } else null;
         const supported_on_current_gpu = modelListSupport(entry, support, fits_gpu);
+        const tested_context = if (support) |s| catalog_mod.rocm16GbContext(entry, s.profile, managed_mod.catalog_backend) else null;
 
         try w.writeAll("  {\n");
 
@@ -1297,24 +1297,23 @@ fn printManagedModelListJson(
         try w.writeAll(",\n");
 
         var vram_str_buf: [24]u8 = undefined;
-        const vram_str = std.fmt.bufPrint(&vram_str_buf, "{d}", .{if (device_fit) |fit| fit.required_vram_bytes else entry.required_vram_bytes}) catch "0";
+        const vram_str = std.fmt.bufPrint(&vram_str_buf, "{d}", .{if (tested_context != null) catalog_mod.rocm_16gb_required_free_bytes else entry.required_vram_bytes}) catch "0";
         try w.writeAll("    \"required_vram_bytes\": ");
         try w.writeAll(vram_str);
         try w.writeAll(",\n");
 
         var vram_off_str_buf: [24]u8 = undefined;
-        const vram_off_str = std.fmt.bufPrint(&vram_off_str_buf, "{d}", .{if (device_fit) |fit| fit.required_vram_with_offload_bytes else catalog_mod.requiredVramWithOffload(entry)}) catch "0";
+        const vram_off_str = std.fmt.bufPrint(&vram_off_str_buf, "{d}", .{if (tested_context != null) catalog_mod.rocm_16gb_required_free_bytes else catalog_mod.requiredVramWithOffload(entry)}) catch "0";
         try w.writeAll("    \"required_vram_with_offload_bytes\": ");
         try w.writeAll(vram_off_str);
         try w.writeAll(",\n");
 
-        const requires_offload = if (device_fit) |fit| fit.fit_state == .fits_with_offload else false;
+        const requires_offload = if (support) |s| catalog_mod.requiresOffloadToFit(entry, s.vram_budget_bytes) else false;
         try w.writeAll("    \"requires_offload_to_fit\": ");
         try w.writeAll(if (requires_offload) "true" else "false");
         try w.writeAll(",\n");
 
         var ctx_str_buf: [12]u8 = undefined;
-        const tested_context = if (support) |s| catalog_mod.rocm16GbContext(entry, s.profile, managed_mod.catalog_backend) else null;
         const ctx_str = std.fmt.bufPrint(&ctx_str_buf, "{d}", .{tested_context orelse entry.default_context_length}) catch "0";
         try w.writeAll("    \"default_context_length\": ");
         try w.writeAll(ctx_str);
@@ -1570,7 +1569,7 @@ fn runModelCommand(config: Config, allocator: std.mem.Allocator) !void {
             }
 
             if (!managed_mod.isInstalled(model_id, allocator)) return error.ModelNotInstalled;
-            const fit = try managed_mod.verifyActiveSelectionFits(model_id, support.profile, support.vram_budget_bytes, allocator);
+            const fit = try managed_mod.describeFitForGpu(entry.*, support.profile, support.vram_budget_bytes, allocator);
             if (fit.fit_state == .does_not_fit) return error.ModelDoesNotFit;
             try managed_mod.writeActiveSelection(model_id, allocator);
 
