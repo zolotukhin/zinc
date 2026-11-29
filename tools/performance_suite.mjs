@@ -44,6 +44,10 @@ const DEFAULT_RDNA_MODEL_ROOT = '/root/models';
 const TARGET_ORDER = ['rdna', 'rdna-rocm', 'rdna-zinc-rt', 'cuda', 'intel', 'metal'];
 const MAX_CAPTURE_CHARS = 256_000;
 
+export function benchmarkIncludesModel(id, selected = null) {
+  return selected ? selected.has(id) : !id.toLowerCase().startsWith('gemma');
+}
+
 function modelPath(root, dir) {
   return path.join(root, dir, 'model.gguf');
 }
@@ -3208,7 +3212,7 @@ async function prepareLocalBuild(args) {
 async function ensureManagedMetalModels(args, cases) {
   if (!args.metalPullMissing) return;
   for (const entry of cases) {
-    if (args.models && !args.models.has(entry.id)) continue;
+    if (!benchmarkIncludesModel(entry.id, args.models)) continue;
     if (!entry.model_id) continue;
     if (await pathExists(entry.model_path)) continue;
     console.log(
@@ -3396,7 +3400,7 @@ async function runMetalTarget(args) {
   await ensureManagedMetalModels(args, cases);
   const filtered = [];
   for (const entry of cases) {
-    if (args.models && !args.models.has(entry.id)) continue;
+    if (!benchmarkIncludesModel(entry.id, args.models)) continue;
     if (await pathExists(entry.model_path)) {
       filtered.push(entry);
       continue;
@@ -3914,7 +3918,7 @@ async function runRdnaTarget(args) {
   }
   const cases = [];
   for (const entry of mergedCases.values()) {
-    if (args.models && !args.models.has(entry.id)) continue;
+    if (!benchmarkIncludesModel(entry.id, args.models)) continue;
     if (!(await rdnaPathExists(entry.model_path, creds))) {
       console.log(`[rdna] skipping ${entry.id}: missing GGUF at ${entry.model_path}`);
       continue;
@@ -4343,7 +4347,7 @@ async function runCudaTarget(args) {
   }
   const cases = [];
   for (const entry of mergedCases.values()) {
-    if (args.models && !args.models.has(entry.id)) continue;
+    if (!benchmarkIncludesModel(entry.id, args.models)) continue;
     if (!(await rdnaPathExists(entry.model_path, creds))) {
       console.log(`[cuda] skipping ${entry.id}: missing GGUF at ${entry.model_path}`);
       continue;
@@ -4583,7 +4587,7 @@ async function runIntelTarget(args) {
   }
   const cases = [];
   for (const entry of mergedCases.values()) {
-    if (args.models && !args.models.has(entry.id)) continue;
+    if (!benchmarkIncludesModel(entry.id, args.models)) continue;
     if (!(await rdnaPathExists(entry.model_path, creds))) {
       console.log(`[intel] skipping ${entry.id}: missing GGUF at ${entry.model_path}`);
       continue;
@@ -4883,24 +4887,33 @@ async function main() {
 
   const outputArtifact = buildArtifact(incoming);
   await writeJson(args.output, outputArtifact);
-  if (args.writeSiteData) {
-    const existing = await loadExistingArtifact(args.siteData);
-    const merged = mergeArtifacts(existing, incoming, {
-      // A filtered run is a partial target snapshot even when it measures both
-      // engines. Keep models/scenarios outside the filter while replacing the
-      // selected rows with the new measurements.
-      preserveMissingPhases: args.phase !== 'all' || args.models != null || args.scenarios != null,
-    });
-    assertPublicArtifact(merged, {
-      ...(await readDotEnv(path.join(ROOT, '.env'))),
-      ...process.env,
-    });
-    await writeJson(args.siteData, merged);
-  }
-
   console.log(`\nWrote benchmark artifact: ${args.output}`);
   if (args.writeSiteData) {
-    console.log(`Updated site data: ${args.siteData}`);
+    const publicTargets = incoming
+      .map((target) => ({
+        ...target,
+        models: target.models.filter((model) => benchmarkIncludesModel(model.id)),
+      }))
+      .filter((target) => target.models.length > 0);
+    if (
+      incoming.some((target) => target.models.some((model) => !benchmarkIncludesModel(model.id)))
+    ) {
+      console.log('Gemma results are available in the diagnostic artifact.');
+    }
+    if (publicTargets.length) {
+      const existing = await loadExistingArtifact(args.siteData);
+      const merged = mergeArtifacts(existing, publicTargets, {
+        // Keep the rest of the target when a run requests fewer phases, models, or scenarios.
+        preserveMissingPhases:
+          args.phase !== 'all' || args.models != null || args.scenarios != null,
+      });
+      assertPublicArtifact(merged, {
+        ...(await readDotEnv(path.join(ROOT, '.env'))),
+        ...process.env,
+      });
+      await writeJson(args.siteData, merged);
+      console.log(`Updated site data: ${args.siteData}`);
+    }
   }
   for (const target of incoming) {
     console.log(

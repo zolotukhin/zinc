@@ -199,76 +199,64 @@ test('unavailable measurements retain their correctness note and investigation l
   ).toBe('caution');
 });
 
-test('published ROCm Gemma uses the complete passing replacement and archives its old caution', () => {
-  const target = data.targets.find((target) => target.id === 'rdna-rocm')!;
-  const model = target.models.find((model) => model.id === 'gemma4-26b-a4b-q4k-m') as any;
+test('the active dashboard lists Inkling on both Radeon cards and retires Gemma rows', () => {
   const report = JSON.parse(
     readFileSync(
-      new URL('../../public' + model.revalidation_evidence.url, import.meta.url),
+      new URL('../../public/blog/inkling-2-mini-amd/benchmark-results.json', import.meta.url),
       'utf8',
     ),
   );
-  expect(report.passed).toBe(true);
-  expect(report.samples).toHaveLength(96);
-  expect(report.correctness.reference_agreement.exact_tokens).toBe(96);
-  expect(report.correctness.http_full_continuations).toBe(18);
-  expect(model.provenance.zinc.sha256).toBe(report.zinc.sha256);
-  expect(model.provenance.llama_cpp.sha256).toBe(report.reference.server_sha256);
-  expect(model.correctness_review).toBeNull();
   expect(
-    model.measurement_history.some((record: any) => record.correctness_review?.tone === 'caution'),
-  ).toBe(true);
-  for (const scenario of scenarioOrder) {
-    const row = rowsFor(target, scenario, 'off').find((row) => row.model.id === model.id)!;
-    expect(qualityStatus(row).tone).not.toBe('caution');
-    expect(overallRatio(row)).not.toBeNull();
-    expect(rateRatio(row, 'prefill_tps')).not.toBeNull();
-    expect(row.zinc.decode_tps.samples).toHaveLength(9);
-    expect(row.baseline.decode_tps.samples).toHaveLength(9);
+    data.targets.flatMap((target) => target.models).some((model) => model.id.startsWith('gemma')),
+  ).toBe(false);
+  for (const [vulkanId, rocmId, gpuName] of [
+    ['rdna', 'rdna-rocm', 'Radeon AI PRO R9700'],
+    ['rdna-rx9070xt', 'rdna-rx9070xt-rocm', 'Radeon RX 9070 XT'],
+  ]) {
+    const gpu = report.gpus.find((entry: any) => entry.gpu === gpuName);
+    expect(gpu).toBeDefined();
+    const vulkan = data.targets.find((target) => target.id === vulkanId)!;
+    const rocm = data.targets.find((target) => target.id === rocmId)!;
+    expect(vulkan.machine.gpu).toContain(gpuName);
+    expect(rocm.machine.gpu).toContain(gpuName);
+    for (const id of scenarioOrder) {
+      const published = (target: any, mode: 'off' | 'on') =>
+        rowsFor(target, id, mode).find((row) => row.model.id === 'inkling-2-mini-q4-0')!;
+      const withoutDrafts = published(rocm, 'off');
+      const withDrafts = published(rocm, 'on');
+      const vulkanRow = published(vulkan, 'off');
+      const rocmSource = gpu.rocm_same_backend.scenarios.find((row: any) => row.id === id);
+      const draftSource = gpu.rocm_dspark_v1_1_0.scenarios.find((row: any) => row.id === id);
+      const vulkanSource = gpu.vulkan.scenarios.find((row: any) => row.id === id);
+      const tuned = gpu.decode_tuning_confirmation?.scenarios.find((row: any) => row.id === id);
+      for (const metric of ['prefill_tps', 'decode_tps']) {
+        expect(withoutDrafts.zinc[metric]).toEqual(
+          (tuned?.drafting_off.zinc ?? rocmSource.zinc)[metric],
+        );
+        expect(withDrafts.zinc[metric]).toEqual(
+          (tuned?.dspark_on.zinc ?? draftSource.zinc_rocm)[metric],
+        );
+        expect(withoutDrafts.baseline[metric]).toEqual(rocmSource.llama_cpp[metric]);
+        expect(withDrafts.baseline[metric]).toEqual(draftSource.llama_cpp_rocm[metric]);
+        expect(vulkanRow.zinc[metric]).toEqual(vulkanSource.zinc[metric]);
+        expect(vulkanRow.baseline[metric]).toEqual(vulkanSource.llama_cpp[metric]);
+      }
+      expect(withDrafts.model.server_context_tokens).toBe(4096);
+      expect(withDrafts.zinc.speculative_decoding.method).toBe('dspark');
+      expect(withDrafts.baseline.speculative_decoding.enabled).toBe(true);
+      expect(withoutDrafts.zinc.speculative_decoding.enabled).toBe(false);
+      expect(withoutDrafts.baseline.speculative_decoding.enabled).toBe(false);
+      expect(vulkanRow.zinc.speculative_decoding.enabled).toBe(false);
+      expect(vulkanRow.zinc.decode_tps.samples).toHaveLength(3);
+      expect(withoutDrafts.zinc.decode_tps.samples).toHaveLength(3);
+      expect(withDrafts.zinc.decode_tps.samples).toHaveLength(3);
+      if (id === 'decode-extended') {
+        expect(qualityStatus(vulkanRow).tone).toBe('caution');
+        expect(overallRatio(vulkanRow)).toBeNull();
+      }
+    }
   }
 });
-
-for (const targetId of ['rdna', 'intel']) {
-  for (const modelId of ['gemma4-26b-a4b-q4k-m', 'gemma4-31b-q4k-m']) {
-    test(`published Vulkan ${targetId} ${modelId} is backed by a fresh complete campaign`, () => {
-      const target = data.targets.find((target) => target.id === targetId)!;
-      const model = target.models.find((model) => model.id === modelId) as any;
-      const report = JSON.parse(
-        readFileSync(
-          new URL('../../public' + model.revalidation_evidence.url, import.meta.url),
-          'utf8',
-        ),
-      );
-      expect(report.passed).toBe(true);
-      expect(report.target).toBe(targetId);
-      expect(report.model.id).toBe(modelId);
-      expect(report.kernel_reference).toEqual({ passed: true, cases: 376 });
-      expect(report.samples).toHaveLength(96);
-      expect(report.correctness.reference_agreement.exact_tokens).toBe(96);
-      expect(report.correctness.tokenizer_cases).toBe(12);
-      expect(report.correctness.http_full_continuations).toBe(18);
-      expect(model.generated_at).toBe(report.completed_at);
-      expect(model.provenance.zinc.sha256).toBe(report.zinc.sha256);
-      expect(model.provenance.llama_cpp.sha256).toBe(report.reference.server_sha256);
-      expect(model.revalidation_evidence.correctness_reference.commit).toBe(report.oracle.commit);
-      expect(model.server_kv_cache).toEqual({ zinc: 'f16', llama_cpp: 'f16' });
-      expect(model.correctness_review).toBeNull();
-      expect(
-        model.measurement_history.some(
-          (record: any) => record.correctness_review?.tone === 'caution',
-        ),
-      ).toBe(true);
-      for (const scenario of scenarioOrder) {
-        const row = rowsFor(target, scenario, 'off').find((row) => row.model.id === model.id)!;
-        expect(qualityStatus(row).tone).not.toBe('caution');
-        expect(overallRatio(row)).not.toBeNull();
-        expect(rateRatio(row, 'prefill_tps')).not.toBeNull();
-        expect(row.zinc.decode_tps.samples).toHaveLength(9);
-        expect(row.baseline.decode_tps.samples).toHaveLength(9);
-      }
-    });
-  }
-}
 
 test('MTP off never silently displays an unpaired speculative measurement', () => {
   const target = {

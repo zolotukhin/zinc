@@ -16,7 +16,7 @@ interface Props { pagePath?: string; canonicalPath?: string; }
 const { canonicalPath = '/zinc/benchmarks/' } = Astro.props;
 const siteUrl = Astro.site?.toString().replace(/\/$/, '') ?? 'https://zolotukhin.ai';
 const breadcrumbItems = [{ name: 'Home', href: '/' }, { name: 'ZINC', href: '/zinc/' }, { name: 'Benchmarks' }];
-const order = ['rdna-rocm', 'rdna', 'intel', 'metal', 'cuda'];
+const order = ['rdna-rocm', 'rdna-rx9070xt-rocm', 'rdna', 'rdna-rx9070xt', 'intel', 'metal', 'cuda'];
 const rank = (id: string) => order.includes(id) ? order.indexOf(id) : order.length;
 const targets = ([...benchmarkData.targets] as BenchmarkRecord[]).sort((a, b) => rank(a.id) - rank(b.id));
 const measurementDates = targets.flatMap((target) => [target.generated_at, ...target.models.flatMap((model) => [model.generated_at, ...scenarios(model).flatMap((scenario) => [scenario.measured_at, ...Object.values(scenario.variants ?? {}).map((variant: any) => variant.measured_at)])])]).filter((value) => value && Number.isFinite(Date.parse(value))).sort((a, b) => Date.parse(b) - Date.parse(a));
@@ -105,7 +105,7 @@ const jsonLd = {
             <span class="tab-identity">{platformLabel(target)} <b class={`backend-badge ${target.id}`}>{backendLabel(target)}</b></span>
             <span class="tab-gpu">{target.machine?.gpu ?? 'GPU not recorded'}</span>
             <span class="tab-date">{formatDate(target.generated_at)}</span>
-            <span class="tab-coverage">Quick chat: {coverage.comparable}/{coverage.total} comparable{hasMtpVariants(target) ? ' · MTP off' : ''}</span>
+            <span class="tab-coverage">Quick chat: {coverage.comparable}/{coverage.total} comparable{hasMtpVariants(target) ? ' · Drafting off' : ''}</span>
           </button>
         );})}
       </div>
@@ -124,7 +124,7 @@ const jsonLd = {
       const modes = supportsMtp ? ['off', 'on'] as const : ['off'] as const;
       const modelSpecific = /model-specific/i.test(methodology.runner ?? '');
       const historicalCli = /ZINC CLI/i.test(methodology.runner ?? '');
-      const protocol = modelSpecific ? 'Protocols recorded per model' : historicalCli ? 'ZINC CLI vs llama.cpp (historical)' : /no CLI fallback/i.test(methodology.runner ?? '') ? 'Persistent server protocol (27B refresh)' : /server/i.test(methodology.runner ?? '') ? 'Server protocol (CLI fallback allowed)' : 'Protocol not recorded';
+      const protocol = modelSpecific ? 'Protocols recorded per model' : historicalCli ? 'ZINC CLI vs llama.cpp (historical)' : /no CLI fallback/i.test(methodology.runner ?? '') ? 'Persistent server protocol' : /server/i.test(methodology.runner ?? '') ? 'Server protocol (CLI fallback allowed)' : 'Protocol not recorded';
       return (
         <section id={target.id} class="target-panel" role="tabpanel" aria-labelledby={`tab-${target.id}`}
           tabindex="0" data-bench-target-panel={target.id} data-default-scenario={scenarioIds[0]}>
@@ -167,8 +167,8 @@ const jsonLd = {
           </details>
 
           {supportsMtp && <div class="mtp-control">
-            <div><strong>Speculative decoding (MTP)</strong><p>Switch between recorded MTP variants. Each row shows both engines’ settings. Different or unrecorded settings are excluded from ratios.</p></div>
-            <div class="segmented" role="group" aria-label="MTP variant">
+            <div><strong>Speculative decoding</strong><p>Switch between recorded drafting modes. Each row names the method and engine settings.</p></div>
+            <div class="segmented" role="group" aria-label="Speculative decoding mode">
               <button type="button" data-mtp-mode="off" aria-pressed="true">Off</button>
               <button type="button" data-mtp-mode="on" aria-pressed="false">On</button>
             </div>
@@ -187,10 +187,10 @@ const jsonLd = {
               const summary = aggregate(rows);
               const phaseMax = (phase: string) => Math.max(0, ...rows.flatMap((row) => [metric(row.zinc?.[phase]) ?? 0, metric(row.baseline?.[phase]) ?? 0]));
               return (
-                <section class="scenario-panel" data-bench-scenario-panel={scenarioId} aria-label={`${scenarioNames[scenarioId]}, MTP ${mode}`}>
+                <section class="scenario-panel" data-bench-scenario-panel={scenarioId} aria-label={`${scenarioNames[scenarioId]}, drafting ${mode}`}>
                   <header class="results-heading">
                     <h3>{scenarioNames[scenarioId]}</h3>
-                    <p>{supportsMtp ? `MTP ${mode} view · engine settings shown below` : 'Engine settings shown per model'} · {summary.completed}/{summary.total} included in summaries</p>
+                    <p>{supportsMtp ? `Drafting ${mode} · engine settings shown below` : 'Engine settings shown per model'} · {summary.completed}/{summary.total} included in summaries</p>
                   </header>
                   <div class="summary-grid" aria-label="Workload summary">
                     <div><span>Average prefill</span><strong data-summary="prefill">{formatNumber(summary.prefill)} <small>tok/s</small></strong><p>Mean of ZINC model medians</p></div>
@@ -249,6 +249,7 @@ const jsonLd = {
                               {[['ZINC', spec], ['llama.cpp', llamaSpec]].map(([engineName, stats]) => stats?.enabled && metric(stats.acceptance_pct) != null && <p class="config-note">{engineName} MTP median draft acceptance: {formatNumber(metric(stats.acceptance_pct))}%.</p>)}
                               <h5>Recorded user prompt</h5><pre class="prompt" tabindex="0" role="region" aria-label="Recorded user prompt"><code>{row.prompt ?? 'Not recorded'}</code></pre>
                               <p class="config-note">Chat mode also applies the engine’s chat template and harness system message. <a href={sourceUrl(harnessProvenance?.commit ?? zincProvenance?.commit, harnessProvenance?.path ?? 'tools/performance_suite.mjs')}>{zincProvenance?.commit ? 'Read the runner at this revision' : 'Read the current runner (historical revision not recorded)'}</a> for the full request, flags, and warmup policy. Token counts allow a one-token BOS accounting difference.</p>
+                              {row.model.benchmark_evidence_url && <p class="config-note"><a href={row.model.benchmark_evidence_url}>Full Inkling run data</a>, with both llama.cpp backends, exact checkpoint, and binary hashes.</p>}
                               {row.model.matched_mtp_evidence?.url && <p class="config-note"><a href={row.model.matched_mtp_evidence.url}>Download the complete matched MTP campaign</a>, including output controls and binary/library hashes.</p>}
                               {row.model.revalidation_evidence?.url && <p class="config-note">{row.model.benchmark_protocol === 'persistent-server' && <>Persistent server vs persistent server. </>}{row.model.revalidation_evidence.prefill === 'serial' ? 'Default serial prefill.' : 'Default Vulkan prefill.'} {row.model.server_kv_cache?.zinc && <>Both engines use {row.model.server_kv_cache.zinc.toUpperCase()} K/V. </>}<a href={row.model.revalidation_evidence.url}>Reference checks and all benchmark samples</a>: {row.model.revalidation_evidence.exact_cli_tokens} exact CLI token choices and {row.model.revalidation_evidence.http_full_continuations} complete HTTP continuations, including request recovery. {row.model.revalidation_evidence.correctness_reference?.commit && <>Correctness reference: <a href={`https://github.com/ggml-org/llama.cpp/commit/${row.model.revalidation_evidence.correctness_reference.commit}`}>{row.model.revalidation_evidence.correctness_reference.commit.slice(0, 12)}</a>.</>}</p>}
                               <details class="preview"><summary>Captured ZINC output preview</summary><pre tabindex="0" role="region" aria-label="Captured ZINC output preview"><code>{row.zinc?.output_preview ?? 'Not recorded'}</code></pre></details>

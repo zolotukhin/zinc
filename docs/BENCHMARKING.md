@@ -6,6 +6,16 @@ How to reproduce ZINC's published numbers, run an ad-hoc llama.cpp baseline, and
 
 The [benchmark dashboard](https://zolotukhin.ai/zinc/benchmarks/) renders the measurements in `site/src/data/zinc-performance.json`, collected by `tools/performance_suite.mjs`. Runs pair ZINC against llama.cpp on the same hardware and model file across four workloads: quick chat (`core`), coding review (`context-medium`), incident context (`context-long`), and long coding draft (`decode-extended`). Production is published with a manual Cloudflare Pages upload after validation; a push to `main` does not deploy it.
 
+The Inkling 2 Mini rows cover the Radeon RX 9070 XT and Radeon AI PRO R9700.
+Both cards have same-backend ROCm and Vulkan comparisons. For each workload,
+the suite discards one warmup and reports the median of three measured requests.
+The ROCm tabs include the recorded DSpark runs. ZINC’s Vulkan development build
+had lower decode throughput than llama.cpp Vulkan on both cards. Repetitive
+Vulkan previews are flagged in the long coding workload.
+The underlying samples cover the alternate llama.cpp backend and the tuned
+RX 9070 XT repeats.
+[Inkling benchmark samples](https://zolotukhin.ai/blog/inkling-2-mini-amd/benchmark-results.json)
+
 ### Inspect a published result
 
 1. Select a platform and read **both backend labels**. AMD Vulkan and ROCm are separate targets. Open **Exact configuration & methodology** for the recorded build, llama.cpp device, linked source commits, binary checksum when available, and run policy.
@@ -95,7 +105,11 @@ RDNA suite runs sync into `/root/zinc-bench` by default. Keep that checkout isol
 
 For password-auth Intel nodes, the suite reads `ZINC_INTEL_SSH_PASSWORD`, `ZINC_INTEL_SSH_PASSWORD_ENV`, or `ZINC_INTEL_SSH_PASSWORD_FILE` and drives `ssh`/`rsync` through `SSH_ASKPASS`. The generic `loops/optimize_gpu.ts` loop accepts the same variables, plus the `ZINC_GPU_*` equivalents. The generated benchmark commands reference only the env-var name or file path, not the password itself. Remove the temporary secret after the node is converted to key-based SSH.
 
-The default RDNA suite covers Gemma 4 26B-A4B Q4_K_M, Gemma 4 31B Q4_K_M, Qwen 3.5 9B Q4_K_M, Qwen 3.6 35B-A3B UD Q4_K_XL, and Qwen 3.8 27B Q4_K_M. The small-Qwen row is `Qwen3.5-9B-Q4_K_M.gguf`, not the older Qwen 3 8B GGUF.
+The default RDNA suite covers Inkling 2 Mini Q4_0, Muse Glimmer 30B Q4_K_M,
+Qwen 3.5 9B Q4_K_M, Qwen 3.6 35B-A3B UD Q4_K_XL, and Qwen 3.8 27B Q4_K_M.
+To run Inkling alone, pass `--models inkling-2-mini-q4-0`. Its default context is
+4,096 tokens. Choose an explicit Gemma model ID with `--models` for a local
+diagnostic, and use `--no-site-write` to write only the diagnostic artifact.
 
 ## Latest llama.cpp and matched MTP pairs
 
