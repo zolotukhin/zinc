@@ -29,7 +29,7 @@ const empty = Buffer{ .handle = null, .memory = null, .size = 0, .mapped = null,
 const Embed = extern struct { width: u32, kind: u32 };
 const Quantize = extern struct { width: u32 };
 const ExpertGroups = extern struct { entries: u32, experts: u32, capacity: u32 };
-const Matrix = extern struct { rows: u32, cols: u32, routes: u32, per_route: u32, blocked: u32 };
+const Matrix = extern struct { rows: u32, cols: u32, routes: u32, per_route: u32, blocked: u32, count: u32 };
 const Repack = extern struct { blocks: u32, groups: u32 };
 const Output = extern struct { rows: u32, cols: u32 };
 const Norm = extern struct { width: u32, out_stride: u32, out_offset: u32, eps: f32, weighted: u32 };
@@ -91,6 +91,7 @@ const Kernel = enum {
     mat_q4_0,
     mat_q4_0_q8,
     mat_q4_0_q8_grouped,
+    mat_q4_0_q8_dense,
     mat_q8_0,
     mat_q4_k,
     mat_q5_k,
@@ -128,11 +129,11 @@ const Kernel = enum {
             .mat_bf16 => Shader.matrix(.bf16),
             .mat_q4_0 => Shader.matrix(.q4_0),
             .mat_q4_0_q8 => Shader.of("inkling_q4_0_q8", 4, Matrix),
-            .mat_q4_0_q8_grouped => .{
+            .mat_q4_0_q8_grouped, .mat_q4_0_q8_dense => .{
                 .name = "inkling_q4_0_q8",
                 .bindings = 4,
                 .push_size = @sizeOf(Matrix),
-                .quant = .{ .id = 0, .value = 1 },
+                .quant = .{ .id = 0, .value = if (self == .mat_q4_0_q8_dense) 2 else 1 },
             },
             .mat_q8_0 => Shader.matrix(.q8_0),
             .mat_q4_k => Shader.matrix(.q4_k),
@@ -470,7 +471,10 @@ pub const Forward = struct {
         const use_vectors = rdna4 and d.hidden == 2304 and
             std.mem.eql(u8, host_io.getenv("ZINC_INKLING_VULKAN_VECTORS") orelse "1", "1");
         for (std.enums.values(Kernel)) |kernel| {
-            if (!use_expert_groups and (kernel == .expert_groups or kernel == .mat_q4_0_q8_grouped)) continue;
+            if (!use_expert_groups and switch (kernel) {
+                .expert_groups, .mat_q4_0_q8_grouped, .mat_q4_0_q8_dense => true,
+                else => false,
+            }) continue;
             if (!use_vectors and switch (kernel) {
                 .mat_f32_decode, .norm_mini, .mix_vec4 => true,
                 else => false,
@@ -687,11 +691,13 @@ pub const Forward = struct {
         const workgroups = groups(rows, 4);
         const x = @min(workgroups, self.instance.device_props.limits.maxComputeWorkGroupCount[0]);
         const grouped = use_packed and routes != 0 and self.groupExperts(count);
-        const entries = if (grouped)
-            expertGroupCapacity(count, routes, self.d.experts)
-        else
-            count * @max(routes, 1);
-        const kernel: Kernel = if (grouped) .mat_q4_0_q8_grouped else if (use_packed) .mat_q4_0_q8 else Kernel.forMatrix(w.info.type_);
+        const dense = use_packed and routes == 0 and count >= 16 and self.pipes.get(.mat_q4_0_q8_dense) != null;
+        const kernel: Kernel = if (grouped) .mat_q4_0_q8_grouped else if (dense) .mat_q4_0_q8_dense else if (use_packed) .mat_q4_0_q8 else Kernel.forMatrix(w.info.type_);
+        const entries = switch (kernel) {
+            .mat_q4_0_q8_grouped => expertGroupCapacity(count, routes, self.d.experts),
+            .mat_q4_0_q8_dense => groups(count, 4),
+            else => count * @max(routes, 1),
+        };
         const indices = if (grouped) &self.scratch.route_groups else &self.scratch.route_ids;
         try self.dispatchIndependent(cmd, kernel, .{ x, entries, groups(workgroups, x) }, &.{
             weight(w), if (use_packed) bind(&self.scratch.quantized_input) else input, bind(indices), out,
@@ -701,6 +707,7 @@ pub const Forward = struct {
             .routes = routes,
             .per_route = @intFromBool(per_route),
             .blocked = @intFromBool(routes != 0 and self.repacked(w)),
+            .count = count,
         });
     }
 

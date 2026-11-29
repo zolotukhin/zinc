@@ -15,6 +15,7 @@ layout(push_constant) uniform Params {
     uint routes;
     uint per_route;
     uint blocked;
+    uint count;
 } p;
 
 #include "inkling_weights.glsl"

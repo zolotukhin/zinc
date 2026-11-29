@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_spirv_intrinsics : enable
 
 // OpSDot with PackedVectorFormat4x8Bit (SPIR-V 1.6). This also works
@@ -18,7 +19,9 @@ int signed_dot(int a, int b, int format) {
 #endif
 
 layout(local_size_x = 64) in;
-layout(constant_id = 0) const uint grouped = 0u;
+layout(constant_id = 0) const uint grouping = 0u;
+const uint expert_groups = 1u;
+const uint dense_groups = 2u;
 layout(set = 0, binding = 0, std430) readonly buffer Weights { uint weights[]; };
 layout(set = 0, binding = 1, std430) readonly buffer Input { uint x[]; };
 layout(set = 0, binding = 2, std430) readonly buffer Indices { uint experts[]; };
@@ -29,6 +32,7 @@ layout(push_constant) uniform Params {
     uint routes;
     uint per_route;
     uint blocked;
+    uint count;
 } p;
 
 #include "inkling_lanes.glsl"
@@ -48,16 +52,22 @@ int signed_nibbles(uint bits) {
 
 void grouped_matvec(uint tid, bool shuffle_rows, uint row, uint entry) {
     uint first = entry * 5u;
-    uint expert = experts[first];
+    uint expert = grouping == expert_groups ? experts[first] : 0u;
     if (expert == missing) return;
     uint lane = tid & 15u;
     uint word = lane & 3u;
     uint blocks = p.cols / 32u;
     uint weight_row = expert * p.rows + row;
     uint base = weight_row * blocks * 18u;
-    uvec4 ids = uvec4(experts[first + 1u], experts[first + 2u],
-                      experts[first + 3u], experts[first + 4u]);
-    uvec4 token = p.per_route != 0u ? ids : ids / p.routes;
+    uvec4 ids;
+    if (grouping == dense_groups) {
+        ids = entry * 4u + uvec4(0u, 1u, 2u, 3u);
+        ids = mix(uvec4(missing), ids, lessThan(ids, uvec4(p.count)));
+    } else {
+        ids = uvec4(experts[first + 1u], experts[first + 2u],
+                    experts[first + 3u], experts[first + 4u]);
+    }
+    uvec4 token = grouping == dense_groups || p.per_route != 0u ? ids : ids / p.routes;
     vec4 sums = vec4(0.0);
     if (row < p.rows) {
         for (uint b = lane / 4u; b < blocks; b += 4u) {
@@ -74,6 +84,7 @@ void grouped_matvec(uint tid, bool shuffle_rows, uint row, uint entry) {
                 bits = read_word(at + 2u + word * 4u);
             }
             int lo = signed_nibbles(bits), hi = signed_nibbles(bits >> 4u);
+            [[unroll]]
             for (uint i = 0u; i < 4u; ++i) {
                 if (ids[i] == missing) continue;
                 uint src = (token[i] * blocks + b) * 9u;
@@ -93,6 +104,7 @@ void grouped_matvec(uint tid, bool shuffle_rows, uint row, uint entry) {
         }
     }
     if (lane == 0u && row < p.rows) {
+        [[unroll]]
         for (uint i = 0u; i < 4u; ++i)
             if (ids[i] != missing) y[ids[i] * p.rows + row] = sums[i];
     }
@@ -106,7 +118,7 @@ void main() {
     uint workgroup = gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x;
     uint row = workgroup * 4u + tid / 16u;
     uint entry = gl_WorkGroupID.y;
-    if (grouped != 0u) {
+    if (grouping != 0u) {
         grouped_matvec(tid, shuffle_rows, row, entry);
         return;
     }
