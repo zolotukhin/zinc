@@ -1154,6 +1154,16 @@ test('both engines get the same chat prompt apart from the model id', () => {
   expect(buildZincOpenAiPayload(caseDef)).toEqual(llama);
 });
 
+test('Inkling benchmark requests zero reasoning effort through each server', () => {
+  const [entry] = defaultRdnaCases('/models');
+  const reference = buildOpenAiPayload(entry);
+  const zinc = buildZincOpenAiPayload(entry);
+  expect(reference.reasoning_effort).toBe('none');
+  expect(zinc.enable_thinking).toBe(false);
+  expect(zinc).not.toHaveProperty('reasoning_effort');
+  expect(zinc.messages).toEqual(reference.messages);
+});
+
 test('prompt parity tolerates a BOS but flags a different template', () => {
   expect(promptTokensMatch(46, 47)).toBe(true);
   expect(promptTokensMatch(60, 60)).toBe(true);
