@@ -24,10 +24,12 @@ keywords:
   - Inkling 2 Mini llama.cpp
   - Inkling 2 Mini DSpark AMD
 excerpt: 'Inkling 2 Mini runs on the 16 GB RX 9070 XT and 32 GB Radeon AI PRO R9700. See the same-checkpoint results against llama.cpp ROCm and Vulkan and what a verified DSpark prototype changed.'
-seoDescription: 'Inkling 2 Mini Q4_0 benchmarks on AMD RX 9070 XT and Radeon AI PRO R9700, with ZINC ROCm, Vulkan, llama.cpp, VRAM and DSpark results.'
+seoDescription: 'Inkling 2 Mini Q4_0 on AMD RX 9070 XT and Radeon AI PRO R9700. Compare ZINC and llama.cpp prefill, decode, DSpark, VRAM, and 16K context.'
 faqs:
   - question: 'Can an AMD Radeon RX 9070 XT run Inkling 2 Mini?'
-    answer: 'Yes. A 16 GB RX 9070 XT ran the 14.9 GB Inkling 2 Mini Q4_0 GGUF in ZINC on both ROCm and Vulkan with a 4,096-token context.'
+    answer: 'Yes. A 16 GB RX 9070 XT passed the ROCm answer checks with the 14.9 GB Inkling 2 Mini Q4_0 GGUF. The Vulkan build also loaded the model, and several exact-answer checks failed.'
+  - question: 'How much Inkling 2 Mini context fits on the RX 9070 XT?'
+    answer: 'A ZINC ROCm development build recovered three tags from a 10,929-token prompt in a 16,384-token window. With DSpark, peak device memory was 16,289 MiB, about 15 MiB below the reported capacity.'
   - question: 'How fast is Inkling 2 Mini on the Radeon AI PRO R9700?'
     answer: 'ZINC ROCm decoded at 63.8 to 66.9 tokens per second across four single-sequence workloads. An experimental DSpark run reached 143.5 tokens per second on the Coding Review prompt.'
   - question: 'Which Inkling 2 Mini download works with ZINC?'
@@ -36,7 +38,28 @@ faqs:
 
 Inkling 2 Mini has 24 stored layers, but it visits 48 layers to generate each token. The middle 12 layers run three times. That means the 16 GB Radeon RX 9070 XT can hold the Q4_0 checkpoint while the GPU still does substantially more work than a single pass through the weights. Getting the model to fit was the easy part. Getting those repeated visits to keep their own history was where the port got interesting.
 
-Across four single-sequence workloads, ZINC ROCm decoded at **59.7–62.4 tok/s** on the RX 9070 XT and **63.8–66.9 tok/s** on the Radeon AI PRO R9700. Against the llama.cpp v1.1.0 Vulkan build, ZINC ROCm led both prefill and decode in all eight comparisons. ZINC Vulkan ran at **33.7–35.9 tok/s** and **34.7–36.0 tok/s** respectively. The experimental DSpark verifier reached **142.1 tok/s** on the RX 9070 XT and **143.5 tok/s** on the R9700 on the Coding Review workload.
+In the November 26 measurements, ZINC ROCm decoded at **59.7–62.4 tok/s** on the RX 9070 XT and **63.8–66.9 tok/s** on the Radeon AI PRO R9700. It led both prefill and decode against llama.cpp v1.1.0 Vulkan in all eight comparisons. ZINC Vulkan decoded at **33.7–35.9 tok/s** and **34.7–36.0 tok/s**, respectively. The experimental DSpark verifier reached **142.1 tok/s** on the RX 9070 XT and **143.5 tok/s** on the R9700 on Coding Review.
+
+## November 29 RX 9070 XT follow-up
+
+The RX 9070 XT follow-up used the same Q4_0 file, a 4,096-token window with FP16 KV, one active request, and one warmup plus three timed requests per workload. Both engines used the same reasoning effort. The timed requests reached their generation limits during reasoning. Complete-answer checks below measured whether users got the requested output.
+
+| Workload | ZINC ROCm | llama.cpp Vulkan | ZINC ROCm with DSpark | llama.cpp Vulkan with DSpark |
+| -------- | --------: | ---------------: | --------------------: | ---------------------------: |
+| Quick Chat | 784.1 / 62.0 | 222.3 / 48.2 | 779.9 / 101.2 | 228.7 / 48.7 |
+| Coding Review | 761.6 / 59.8 | 564.1 / 47.7 | 758.9 / 136.5 | 584.0 / 67.4 |
+| Incident Context | 759.0 / 59.8 | 729.7 / 48.1 | 756.2 / 96.1 | 574.1 / 44.8 |
+| Long Coding Draft | 623.6 / 60.1 | 277.4 / 48.5 | 621.1 / 85.3 | 274.7 / 41.4 |
+
+Each cell shows **prefill / decode in tok/s**. The DSpark servers used the same Q8_0 drafter. ZINC used a five-token draft window. For llama.cpp v1.1.0, each row uses the faster decode median from five and seven drafts and the prefill measured alongside it. The earlier Incident Context runs reached **50.7 tok/s** in llama.cpp Vulkan without drafting and **80.7 tok/s** with DSpark under different request settings. The earlier no-draft lead was **17.6%**. [November 29 samples and build hashes](/blog/inkling-2-mini-amd/rx-9070-xt-validation-2026-11-29.json) · [November 26 samples](/blog/inkling-2-mini-amd/benchmark-results.json)
+
+Vectorizing the residual mixing, normalization, and FP32 projections raised ZINC's incident decode from about **36 to 67 tok/s**. Reusing projection weights across prompt rows brought prefill to **617 tok/s**, with llama.cpp at **730 tok/s**. The vectorized Vulkan build missed all three of its short answer checks. A separate FP32 expert run passed one of five checks. Both ROCm draft modes passed all five buffered answer checks, and their streamed answers matched on the four short requests. Peak VRAM in the 4K timing runs was **15,358 MiB** for ZINC ROCm and **16,045 MiB** for llama.cpp Vulkan without DSpark. Draft window affected peak VRAM, and estimated GPU energy per request varied by workload. [Vulkan development source](https://github.com/zolotukhin/zinc/commit/ab8cd4f7014912a969ba1e5e2acdc6c920124abf) · [Timing and answer checks](/blog/inkling-2-mini-amd/rx-9070-xt-validation-2026-11-29.json)
+
+### How much context fits on the RX 9070 XT?
+
+We put three tags near the beginning, middle, and end of a synthetic warehouse ledger and asked the model to return them in order. Both engines recovered all three tags in the 8,192-token window. ZINC ROCm took **13.5 seconds** without drafting and **11.6 seconds** with DSpark. The corresponding llama.cpp Vulkan requests took **85.3** and **188.2 seconds**. These were individual requests with about 5,400 input tokens.
+
+ZINC ROCm also recovered all three tags from **10,929 input tokens** in a **16,384-token window**, taking **27.5 seconds** without drafting and **25.3 seconds** with DSpark. The draft run peaked at **16,289 MiB** out of the card's reported **16,304 MiB**. The R9700 results later in this article are from the earlier campaign. [Context timings and answer checks](/blog/inkling-2-mini-amd/rx-9070-xt-validation-2026-11-29.json)
 
 ## Why Inkling 2 Mini is interesting locally
 

@@ -16,6 +16,10 @@ The underlying samples cover the alternate llama.cpp backend and the tuned
 RX 9070 XT repeats.
 [Inkling benchmark samples](https://zolotukhin.ai/blog/inkling-2-mini-amd/benchmark-results.json)
 
+The November 29 RX 9070 XT development runs cover matching reasoning effort,
+Vulkan kernel timings, exact answers, and an 8K and 16K context check.
+[Results and source](https://zolotukhin.ai/blog/2026-11-26-inkling-2-mini-amd-rx-9070-xt-radeon-ai-pro-r9700-benchmarks/#november-29-rx-9070-xt-follow-up)
+
 ### Inspect a published result
 
 1. Select a platform and read **both backend labels**. AMD Vulkan and ROCm are separate targets. Open **Exact configuration & methodology** for the recorded build, llama.cpp device, linked source commits, binary checksum when available, and run policy.

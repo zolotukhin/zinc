@@ -19,6 +19,7 @@ const base = `http://127.0.0.1:${server.port}`;
 const posts = [
   '2026-03-26-building-a-local-ai-rig',
   '2026-04-22-why-rdna4-prefill-wants-a-32-column-dmmv-before-a-gemm',
+  '2026-11-26-inkling-2-mini-amd-rx-9070-xt-radeon-ai-pro-r9700-benchmarks',
 ];
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
 let views = 0;
