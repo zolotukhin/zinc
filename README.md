@@ -50,6 +50,10 @@ server is running. [API guide](https://zolotukhin.ai/zinc/docs/api/).
 
 [Vulkan and optional ROCm DSpark setup](docs/RUNNING_ZINC.md#inkling-2-mini-on-amd-rdna4).
 
+Development ROCm builds can serve **Qwen 3.8 27B** and **Muse Glimmer 30B**
+on the 16 GB RX 9070 XT with a 2,048-token context and one request slot.
+[RX 9070 XT setup](docs/ROCM.md#larger-models-on-the-rx-9070-xt)
+
 ## Install stable Linux
 
 For published archives, runtime requirements and verified installation/rollback,

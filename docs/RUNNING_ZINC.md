@@ -18,6 +18,9 @@ browser does not open automatically. Press Ctrl-C in the server terminal to
 stop it.
 Stop this server before starting another ZINC command on the same GPU or port.
 
+In current source builds the composer shows the active context limit and,
+after a completed reply, the server-reported tokens used and percentage.
+
 ### HIP browser chat
 
 HIP supports switching among installed models and unloading or reloading them.
@@ -177,6 +180,10 @@ zinc -m /path/to/model.gguf -c 4096 --chat --prompt "Hello" -n 64
 
 A GGUF outside the catalog still needs a supported architecture, quantization
 and enough memory. A framework checkpoint or model directory is not a GGUF file.
+
+Development ROCm builds offer a [2K, single-slot path for Qwen 3.8 27B and
+Muse Glimmer 30B](ROCM.md#larger-models-on-the-rx-9070-xt) on the
+16 GB RX 9070 XT.
 
 To remove cached weights after stopping the process that uses them:
 
