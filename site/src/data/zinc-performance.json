@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-11-29T07:01:17.766Z",
+  "generated_at": "2026-11-29T07:06:59.823Z",
   "targets": [
     {
       "id": "rdna",
@@ -82,7 +82,7 @@
         "average_end_to_end_tps": 83.29485563969854,
         "average_total_latency_ms": 2106.679182810316,
         "compared_models": 4,
-        "average_pct_of_llama": 107.14016491202693
+        "average_pct_of_llama": 112.26032208477315
       },
       "models": [
         {
@@ -93,7 +93,9 @@
           "prompt_mode": "chat",
           "max_tokens": 96,
           "notes": [
-            "Same Q4_0 GGUF, 4,096-token context, one request slot, and reusable servers."
+            "Same Q4_0 GGUF, 4,096-token context, one request slot, and reusable servers.",
+            "Each workload reports the median of three measured requests after one warmup.",
+            "The recorded ZINC Vulkan development build decoded more slowly than llama.cpp Vulkan on this card."
           ],
           "generated_at": "2026-11-27T04:28:42.066Z",
           "server_context_tokens": 4096,
@@ -1109,9 +1111,9 @@
                 "overall_delta_tps": -12.614617655857757
               },
               "output_quality": {
-                "tone": "positive",
-                "label": "Preview OK",
-                "note": "The captured preview does not show an obvious stop-token, control-token, or repetition failure."
+                "tone": "caution",
+                "label": "Preview flagged",
+                "note": "ZINC completed numerically, but the preview shows a repeated pattern."
               }
             }
           ],
@@ -11136,7 +11138,8 @@
           "prompt": "A teammate sent two local LLM benchmark screenshots with different tok/s numbers for the same model. Explain the likely causes in two short paragraphs, then give one concrete measurement rule.",
           "max_tokens": 96,
           "notes": [
-            "Same Q4_0 GGUF, 4,096-token context, one request slot, and reusable servers."
+            "Same Q4_0 GGUF, 4,096-token context, one request slot, and reusable servers.",
+            "Each workload reports the median of three measured requests after one warmup."
           ],
           "generated_at": "2026-11-28T01:16:01.003Z",
           "server_context_tokens": 4096,
@@ -31290,6 +31293,7 @@
           "max_tokens": 96,
           "notes": [
             "Same Q4_0 GGUF, 4,096-token context, one request slot, and reusable servers.",
+            "Each workload reports the median of three measured requests after one warmup.",
             "ZINC uses the tuned RX 9070 XT repeats. The llama.cpp ROCm timings use the matched workload from the same report."
           ],
           "generated_at": "2026-11-28T01:30:15.656Z",
@@ -33655,7 +33659,9 @@
           "prompt_mode": "chat",
           "max_tokens": 96,
           "notes": [
-            "Same Q4_0 GGUF, 4,096-token context, one request slot, and reusable servers."
+            "Same Q4_0 GGUF, 4,096-token context, one request slot, and reusable servers.",
+            "Each workload reports the median of three measured requests after one warmup.",
+            "The recorded ZINC Vulkan development build decoded more slowly than llama.cpp Vulkan on this card."
           ],
           "generated_at": "2026-11-27T04:30:59.653Z",
           "server_context_tokens": 4096,
@@ -34671,9 +34677,9 @@
                 "overall_delta_tps": -16.022237635573553
               },
               "output_quality": {
-                "tone": "positive",
-                "label": "Preview OK",
-                "note": "The captured preview does not show an obvious stop-token, control-token, or repetition failure."
+                "tone": "caution",
+                "label": "Preview flagged",
+                "note": "ZINC completed numerically, but the preview shows a repeated pattern."
               }
             }
           ],
@@ -34927,7 +34933,7 @@
         "average_end_to_end_tps": 46.6760419078468,
         "average_total_latency_ms": 3192.2158329999984,
         "compared_models": 1,
-        "average_pct_of_llama": 71.57803566013379
+        "average_pct_of_llama": 70.43671732489504
       }
     }
   ],

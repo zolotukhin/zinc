@@ -8,5 +8,7 @@ const commit = provenance?.commit;
   <span><code>{commit.slice(0, 12)}</code><small>Revision unavailable upstream</small></span>
 ) : (
   <a href={commitUrl(project, commit)} title={commit}><code>{commit.slice(0, 12)}</code></a>
+) : provenance?.source_archive_sha256 ? (
+  <span><code title={provenance.source_archive_sha256}>{provenance.source_archive_sha256.slice(0, 12)}</code><small>Source archive SHA-256</small></span>
 ) : <span>Not recorded</span>}
 <style>small { display: block; font-size: .7rem; color: var(--color-text-muted); margin-top: .25rem; }</style>

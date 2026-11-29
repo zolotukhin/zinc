@@ -214,6 +214,7 @@ test('the active dashboard lists Inkling on both Radeon cards and retires Gemma 
     ['rdna-rx9070xt', 'rdna-rx9070xt-rocm', 'Radeon RX 9070 XT'],
   ]) {
     const gpu = report.gpus.find((entry: any) => entry.gpu === gpuName);
+    expect(gpu).toBeDefined();
     const vulkan = data.targets.find((target) => target.id === vulkanId)!;
     const rocm = data.targets.find((target) => target.id === rocmId)!;
     expect(vulkan.machine.gpu).toContain(gpuName);
@@ -246,6 +247,13 @@ test('the active dashboard lists Inkling on both Radeon cards and retires Gemma 
       expect(withoutDrafts.zinc.speculative_decoding.enabled).toBe(false);
       expect(withoutDrafts.baseline.speculative_decoding.enabled).toBe(false);
       expect(vulkanRow.zinc.speculative_decoding.enabled).toBe(false);
+      expect(vulkanRow.zinc.decode_tps.samples).toHaveLength(3);
+      expect(withoutDrafts.zinc.decode_tps.samples).toHaveLength(3);
+      expect(withDrafts.zinc.decode_tps.samples).toHaveLength(3);
+      if (id === 'decode-extended') {
+        expect(qualityStatus(vulkanRow).tone).toBe('caution');
+        expect(overallRatio(vulkanRow)).toBeNull();
+      }
     }
   }
 });

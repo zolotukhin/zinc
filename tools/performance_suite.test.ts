@@ -1874,6 +1874,18 @@ test('output quality status flags malformed benchmark previews', () => {
   ).toBe('positive');
 });
 
+test('the output preview flags a sentence repeated three times in succession', () => {
+  const sentence = 'LM Studio has a "Developer" tab with tokens/sec.';
+  expect(
+    outputQualityStatus(
+      `The user asks about local benchmarks. ${[sentence, sentence, sentence].join(' ')}`,
+    ).tone,
+  ).toBe('caution');
+  expect(outputQualityStatus(`The user asks about local benchmarks. ${sentence}`).tone).toBe(
+    'positive',
+  );
+});
+
 test('artifact target summary excludes preview-flagged rows from headline stats', () => {
   const artifact = buildArtifact([
     {

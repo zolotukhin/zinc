@@ -4887,30 +4887,33 @@ async function main() {
 
   const outputArtifact = buildArtifact(incoming);
   await writeJson(args.output, outputArtifact);
+  console.log(`\nWrote benchmark artifact: ${args.output}`);
   if (args.writeSiteData) {
-    const existing = await loadExistingArtifact(args.siteData);
     const publicTargets = incoming
       .map((target) => ({
         ...target,
         models: target.models.filter((model) => benchmarkIncludesModel(model.id)),
       }))
       .filter((target) => target.models.length > 0);
-    const merged = mergeArtifacts(existing, publicTargets, {
-      // A filtered run is a partial target snapshot even when it measures both
-      // engines. Keep models/scenarios outside the filter while replacing the
-      // selected rows with the new measurements.
-      preserveMissingPhases: args.phase !== 'all' || args.models != null || args.scenarios != null,
-    });
-    assertPublicArtifact(merged, {
-      ...(await readDotEnv(path.join(ROOT, '.env'))),
-      ...process.env,
-    });
-    await writeJson(args.siteData, merged);
-  }
-
-  console.log(`\nWrote benchmark artifact: ${args.output}`);
-  if (args.writeSiteData) {
-    console.log(`Updated site data: ${args.siteData}`);
+    if (
+      incoming.some((target) => target.models.some((model) => !benchmarkIncludesModel(model.id)))
+    ) {
+      console.log('Gemma results are available in the diagnostic artifact.');
+    }
+    if (publicTargets.length) {
+      const existing = await loadExistingArtifact(args.siteData);
+      const merged = mergeArtifacts(existing, publicTargets, {
+        // Keep the rest of the target when a run requests fewer phases, models, or scenarios.
+        preserveMissingPhases:
+          args.phase !== 'all' || args.models != null || args.scenarios != null,
+      });
+      assertPublicArtifact(merged, {
+        ...(await readDotEnv(path.join(ROOT, '.env'))),
+        ...process.env,
+      });
+      await writeJson(args.siteData, merged);
+      console.log(`Updated site data: ${args.siteData}`);
+    }
   }
   for (const target of incoming) {
     console.log(

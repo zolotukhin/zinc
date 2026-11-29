@@ -100,9 +100,10 @@ function hasRepeatedTokenPattern(text) {
     })
     .join('\n');
   const tokens = prose.toLowerCase().match(/[\p{L}\p{N}]+|[^\s\p{L}\p{N}]/gu) ?? [];
-  for (let width = 1; width <= 8; width += 1) {
-    if (tokens.length < width * 6) continue;
-    for (let start = 0; start + width * 6 <= tokens.length; start += 1) {
+  for (let width = 1; width <= 16; width += 1) {
+    const repeatsNeeded = width >= 9 ? 3 : 6;
+    if (tokens.length < width * repeatsNeeded) continue;
+    for (let start = 0; start + width * repeatsNeeded <= tokens.length; start += 1) {
       const pattern = tokens.slice(start, start + width).join('\u0000');
       let repeats = 1;
       while (
@@ -111,7 +112,7 @@ function hasRepeatedTokenPattern(text) {
           pattern
       )
         repeats += 1;
-      if (repeats >= 6) return true;
+      if (repeats >= repeatsNeeded) return true;
     }
   }
   return false;
