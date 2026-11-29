@@ -1,0 +1,40 @@
+#version 460
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Values { float values[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Routes { float routes[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Taps { float weights[]; };
+layout(set = 0, binding = 3, std430) buffer History { float history[]; };
+layout(set = 0, binding = 4, std430) readonly buffer Residual { float residual[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer Output { float result[]; };
+layout(set = 0, binding = 6, std430) readonly buffer Step { uint step[]; };
+layout(push_constant) uniform Params {
+    uint width;
+    uint used;
+    uint taps;
+    uint history_offset;
+    float scale;
+} p;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= p.width) return;
+    float raw = 0.0;
+    for (uint route = 0u; route < p.used; ++route)
+        raw = fma(values[route * p.width + c], routes[route], raw);
+
+    uint position = step[0];
+    uint length = p.taps - 1u;
+    uint old = (p.history_offset + c) * length;
+    uint filter = c * p.taps + length;
+    float accum = fma(raw, weights[filter], raw);
+    for (uint lag = 1u; lag <= length && lag <= position; ++lag)
+        accum = fma(history[old + length - lag], weights[filter - lag], accum);
+    result[c] = accum * p.scale + residual[c];
+
+    for (uint i = 0u; i < length; ++i) {
+        uint lag = length - 1u - i;
+        if (lag == 0u) history[old + i] = raw;
+        else history[old + i] = lag <= position ? history[old + i + 1u] : 0.0;
+    }
+}

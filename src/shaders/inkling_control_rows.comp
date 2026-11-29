@@ -1,0 +1,39 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Input { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Message { float message[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Rank { float low_rank[]; };
+layout(set = 0, binding = 3, std430) readonly buffer Gain { float gain[]; };
+layout(set = 0, binding = 4, std430) readonly buffer Forget { float forget[]; };
+layout(push_constant) uniform Params { uint width; uint rank; } p;
+
+#include "inkling_lanes.glsl"
+
+shared vec2 dots[64];
+
+void main() {
+    bool shuffle_rows = can_shuffle(16u);
+    uint tid = shuffle_rows ? shuffle_lane() : gl_LocalInvocationID.x;
+    uint lane = tid & 15u;
+    uint row = gl_WorkGroupID.x * 4u + tid / 16u;
+    vec2 sum = vec2(0.0);
+    if (row < p.width) {
+        uint offset = row * p.rank;
+        for (uint i = lane; i < p.rank; i += 16u)
+            sum = fma(vec2(gain[offset + i], forget[offset + i]), vec2(low_rank[i]), sum);
+    }
+    if (shuffle_rows) {
+        for (uint delta = 8u; delta != 0u; delta >>= 1u) sum += subgroupShuffleXor(sum, delta);
+    } else {
+        dots[tid] = sum;
+        barrier();
+        if (lane == 0u)
+            for (uint i = 1u; i < 16u; ++i) sum += dots[tid + i];
+    }
+    if (lane == 0u && row < p.width)
+        x[row] = fma(tanh(sum.x), message[row], (1.0 - tanh(sum.y)) * x[row]);
+}

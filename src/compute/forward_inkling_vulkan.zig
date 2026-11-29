@@ -34,6 +34,7 @@ const Output = extern struct { rows: u32, cols: u32 };
 const Norm = extern struct { width: u32, out_stride: u32, out_offset: u32, eps: f32, weighted: u32 };
 const Mix = extern struct { hidden: u32, capacity: u32, first_token: u32, blocks: u32, block_ids: [inkling.max_depth_blocks]u32 };
 const Count = extern struct { n: u32 };
+const ControlRows = extern struct { width: u32, rank: u32 };
 const Conv = extern struct {
     channels: u32,
     taps: u32,
@@ -58,6 +59,7 @@ const Attention = extern struct {
 const Route = extern struct { experts: u32, active: u32, biased: u32, scale: f32 };
 const Situ = extern struct { width: u32, beta: f32, linear_beta: f32 };
 const Combine = extern struct { width: u32, active: u32 };
+const CombineConv = extern struct { width: u32, active: u32, taps: u32, history_offset: u32, scale: f32 };
 const Argmax = extern struct { n: u32, phase: u32 };
 
 const Kernel = enum {
@@ -78,6 +80,7 @@ const Kernel = enum {
     mix,
     copy,
     control,
+    control_rows,
     conv,
     clip,
     kv,
@@ -86,6 +89,7 @@ const Kernel = enum {
     route,
     situ,
     combine,
+    combine_conv,
     argmax,
 
     fn program(self: Kernel) Shader {
@@ -107,6 +111,7 @@ const Kernel = enum {
             .mix => Shader.of("inkling_mix", 4, Mix),
             .copy => Shader.of("inkling_copy", 2, Count),
             .control => Shader.of("inkling_control", 4, Count),
+            .control_rows => Shader.of("inkling_control_rows", 5, ControlRows),
             .conv => Shader.of("inkling_conv", 7, Conv),
             .clip => Shader.of("inkling_clip", 3, Clip),
             .kv => Shader.of("inkling_kv", 5, KvWrite),
@@ -115,6 +120,7 @@ const Kernel = enum {
             .route => Shader.of("inkling_route", 4, Route),
             .situ => Shader.of("inkling_situ", 2, Situ),
             .combine => Shader.of("inkling_combine", 3, Combine),
+            .combine_conv => Shader.of("inkling_combine_conv", 7, CombineConv),
             .argmax => Shader.of("argmax", 3, Argmax),
         };
     }
@@ -415,7 +421,10 @@ pub const Forward = struct {
             std.mem.eql(u8, host_io.getenv("ZINC_INKLING_Q8") orelse "1", "1");
         const repack = use_q8 and limits.maxComputeSharedMemorySize >= 4608 * @sizeOf(u32) and
             std.mem.eql(u8, host_io.getenv("ZINC_INKLING_BLOCK_Q4") orelse "1", "1");
+        const fuse_decode = @import("../vulkan/gpu_detect.zig").detect(instance).vendor == .amd_rdna4 and
+            std.mem.eql(u8, host_io.getenv("ZINC_INKLING_VULKAN_FUSED") orelse "1", "1");
         for (std.enums.values(Kernel)) |kernel| {
+            if (!fuse_decode and (kernel == .control_rows or kernel == .combine_conv)) continue;
             if (!use_q8 and (kernel == .quantize or kernel == .mat_q4_0_q8)) continue;
             if (!repack and kernel == .repack_q4_0) continue;
             const program = kernel.program();
@@ -681,6 +690,14 @@ pub const Forward = struct {
         try self.norm(cmd, input, null, pair, count, 2 * h, 0);
         try self.norm(cmd, msg, null, pair, count, 2 * h, h);
         try self.project(cmd, w.down, pair, bind(&s.rank), count);
+        if (count == 1 and self.pipes.get(.control_rows) != null and
+            w.gain.info.type_ == .f32 and w.forget.info.type_ == .f32)
+        {
+            try self.dispatch(cmd, .control_rows, .{ groups(h, 4), 1, 1 }, &.{
+                input, msg, bind(&s.rank), weight(w.gain), weight(w.forget),
+            }, ControlRows{ .width = h, .rank = self.d.gate_rank });
+            return;
+        }
         try self.project(cmd, w.gain, bind(&s.rank), bind(&s.gain), count);
         try self.project(cmd, w.forget, bind(&s.rank), bind(&s.forget), count);
         try self.dispatch(cmd, .control, .{ groups(count * h, threads), 1, 1 }, &.{
@@ -812,10 +829,23 @@ pub const Forward = struct {
             .linear_beta = d.situ_linear_beta,
         });
         try self.matrix(cmd, layer.down, bind(&s.expert_hidden), bind(&s.expert_result), d.hidden, count, d.active, true);
+        const offset = 2 * d.kv_heads * d.head_dim + d.hidden;
+        if (count == 1 and self.pipes.get(.combine_conv) != null) {
+            try self.dispatch(cmd, .combine_conv, .{ groups(d.hidden, threads), 1, 1 }, &.{
+                bind(&s.expert_result), bind(&s.route_weights), weight(layer.ffn_post), bind(&cache.convolution),
+                bind(&s.attn_hidden),   bind(&s.cur),           bind(&s.tokens),
+            }, CombineConv{
+                .width = d.hidden,
+                .active = d.active,
+                .taps = d.taps,
+                .history_offset = offset,
+                .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(d.taps + 1))),
+            });
+            return;
+        }
         try self.dispatch(cmd, .combine, .{ groups(d.hidden, threads), count, 1 }, &.{
             bind(&s.expert_result), bind(&s.route_weights), bind(&s.ffn_raw),
         }, Combine{ .width = d.hidden, .active = d.active });
-        const offset = 2 * d.kv_heads * d.head_dim + d.hidden;
         try self.conv(cmd, cache, &s.ffn_raw, layer.ffn_post, null, &s.attn_hidden, &s.cur, offset, count);
     }
 
