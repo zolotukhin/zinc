@@ -55,6 +55,7 @@ const Kernel = enum {
     inkling_attention_merge,
     inkling_route,
     inkling_situ,
+    inkling_situ_q8,
     inkling_combine,
     inkling_combine_conv,
     inkling_argmax_partial,
@@ -1166,12 +1167,26 @@ pub const ForwardInkling = struct {
             });
         }
         self.matrix(cmd, l.gate_up, &self.in[0], &s.gate_up, 2 * d.expert_width, count, d.active, false, tile);
-        self.dispatch(cmd, .inkling_situ, .{ groups(d.expert_width, threads), count * d.active, 1 }, &.{ &s.gate_up, &s.expert_hidden }, Situ{
+        const activation = Situ{
             .width = d.expert_width,
             .beta = d.situ_beta,
             .linear_beta = d.situ_linear_beta,
-        });
-        self.matrix(cmd, l.down, &s.expert_hidden, &s.expert_result, d.hidden, count, d.active, true, tile);
+        };
+        const activation_grid = .{ groups(d.expert_width, threads), count * d.active, @as(u32, 1) };
+        if (count == 1 and self.use_q8 and l.down.info.type_ == .q4_0) {
+            self.dispatch(cmd, .inkling_situ_q8, activation_grid, &.{ &s.gate_up, &s.q8 }, activation);
+            self.packedQ4(cmd, l.down, &s.expert_result, .{
+                .rows = d.hidden,
+                .cols = d.expert_width,
+                .kind = @backingInt(gguf.GGMLType.q4_0),
+                .routes = d.active,
+                .per_route = 1,
+                .blocked = @intFromBool(self.blocked_experts),
+            }, count, false);
+        } else {
+            self.dispatch(cmd, .inkling_situ, activation_grid, &.{ &s.gate_up, &s.expert_hidden }, activation);
+            self.matrix(cmd, l.down, &s.expert_hidden, &s.expert_result, d.hidden, count, d.active, true, tile);
+        }
         const combine = Combine{ .hidden = d.hidden, .active = d.active };
         const offset = 2 * d.kv_heads * d.head_dim + d.hidden;
         if (count == 1) {

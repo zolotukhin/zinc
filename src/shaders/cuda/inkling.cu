@@ -181,17 +181,21 @@ extern "C" __global__ void inkling_f32_decode(
 // scale, so dot4 accumulation preserves the weight block's scale boundaries.
 struct Q8Block { float scale; int words[8]; };
 struct Quantize { unsigned cols; };
+__device__ __forceinline__ void pack_q8(float value, Q8Block* output) {
+    const unsigned lane = threadIdx.x & 31;
+    float maximum = fabsf(value);
+    for (unsigned step = 16; step; step >>= 1) maximum = fmaxf(maximum, __shfl_xor(maximum, step, 32));
+    if (lane == 0) output->scale = maximum / 127.0f;
+    reinterpret_cast<signed char*>(output->words)[lane] =
+        static_cast<signed char>(maximum > 0 ? __float2int_rn(value * (127.0f / maximum)) : 0);
+}
+
 extern "C" __global__ void inkling_quantize(const float* x, Q8Block* y, Quantize p) {
     const unsigned chunk = blockIdx.x * 2 + threadIdx.x / 32;
     if (chunk >= p.cols / 32) return;
     const unsigned lane = threadIdx.x & 31;
     const float value = x[size_t(blockIdx.y) * p.cols + chunk * 32 + lane];
-    float maximum = fabsf(value);
-    for (unsigned step = 16; step; step >>= 1) maximum = fmaxf(maximum, __shfl_xor(maximum, step, 32));
-    auto* output = y + size_t(blockIdx.y) * (p.cols / 32) + chunk;
-    if (lane == 0) output->scale = maximum / 127.0f;
-    reinterpret_cast<signed char*>(output->words)[lane] =
-        static_cast<signed char>(maximum > 0 ? __float2int_rn(value * (127.0f / maximum)) : 0);
+    pack_q8(value, y + size_t(blockIdx.y) * (p.cols / 32) + chunk);
 }
 
 __device__ __forceinline__ int inkling_signed_nibbles(unsigned packed) {
@@ -898,14 +902,26 @@ extern "C" __global__ void inkling_route(
 }
 
 struct Situ { unsigned width; float beta, linear_beta; };
+__device__ __forceinline__ float situ(const float* gate_up, size_t base, unsigned i, Situ p) {
+    const float gate = gate_up[2 * base + i];
+    const float up = gate_up[2 * base + p.width + i];
+    return (p.beta * tanhf(gate / p.beta) * sigmoid(gate)) *
+           (p.linear_beta * tanhf(up / p.linear_beta));
+}
+
 extern "C" __global__ void inkling_situ(const float* gate_up, float* out, Situ p) {
     const unsigned i = blockIdx.x * 64 + threadIdx.x;
     if (i >= p.width) return;
     const size_t base = size_t(blockIdx.y) * p.width;
-    const float gate = gate_up[2 * base + i];
-    const float up = gate_up[2 * base + p.width + i];
-    out[base + i] = (p.beta * tanhf(gate / p.beta) * sigmoid(gate)) *
-                    (p.linear_beta * tanhf(up / p.linear_beta));
+    out[base + i] = situ(gate_up, base, i, p);
+}
+
+extern "C" __global__ void inkling_situ_q8(const float* gate_up, Q8Block* y, Situ p) {
+    const unsigned chunk = blockIdx.x * 2 + threadIdx.x / 32;
+    if (chunk >= p.width / 32) return;
+    const unsigned i = blockIdx.x * 64 + threadIdx.x;
+    const size_t base = size_t(blockIdx.y) * p.width;
+    pack_q8(situ(gate_up, base, i, p), y + base / 32 + chunk);
 }
 
 struct Combine { unsigned hidden, active; };
