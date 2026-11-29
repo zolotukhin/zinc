@@ -989,11 +989,7 @@ fn resolveManagedGpuSupport(device_index: u32, allocator: std.mem.Allocator) !Ma
         var device = try cuda_device_mod.CudaDevice.initBest(allocator);
         defer device.deinit();
 
-        var arch_buf: [64]u8 = undefined;
-        const profile = if (comptime gpu.is_rocm)
-            catalog_mod.profileForRocm(device.arch(&arch_buf), device.totalMemory())
-        else
-            catalog_mod.profileForCuda();
+        const profile = nativeGpuProfile(&device);
         const vram_budget_bytes = blk: {
             const free = device.freeMemory();
             break :blk if (free > 0) free else device.totalMemory();
@@ -1085,7 +1081,7 @@ fn printManagedModelList(config: Config, allocator: std.mem.Allocator) !void {
         const backend_qualified = catalog_mod.supportsBackend(entry, managed_mod.catalog_backend);
         const tested_profile_match = catalog_mod.supportsProfileForBackend(entry, support.profile, managed_mod.catalog_backend);
         const installed = managed_mod.isInstalled(entry.id, allocator);
-        const fit = managed_mod.describeFit(entry, support.vram_budget_bytes, allocator) catch managed_mod.ModelFit{
+        const fit = managed_mod.describeFitForGpu(entry, support.profile, support.vram_budget_bytes, allocator) catch managed_mod.ModelFit{
             .required_vram_bytes = entry.required_vram_bytes,
             .fits_current_gpu = catalog_mod.fitsGpu(entry, support.vram_budget_bytes),
             .exact = false,
@@ -1120,12 +1116,16 @@ fn printManagedModelList(config: Config, allocator: std.mem.Allocator) !void {
             .fits_with_offload => "offload",
             .does_not_fit => "no",
         };
+        var notes_buf: [80]u8 = undefined;
+        const tested_context = catalog_mod.rocm16GbContext(entry, support.profile, managed_mod.catalog_backend);
         const notes = if (!backend_qualified)
             "qualified for another backend"
         else if (!tested_profile_match)
             "GPU profile is unqualified"
         else if (supported_with_offload)
             "auto: MoE experts → host RAM (slower)"
+        else if (tested_context != null and supported_now)
+            try std.fmt.bufPrint(&notes_buf, "ROCm · {d} context tokens · one request slot", .{tested_context.?})
         else if (fit.exact)
             "tested + exact fit"
         else
@@ -1243,16 +1243,17 @@ fn printManagedModelListJson(
         const status_str = @tagName(entry.status);
 
         // Compute fits_gpu when GPU support is available.
-        const fits_gpu: ?bool = if (support) |s| blk: {
-            const fit = managed_mod.describeFit(entry, s.vram_budget_bytes, allocator) catch managed_mod.ModelFit{
+        const device_fit: ?managed_mod.ModelFit = if (support) |s|
+            managed_mod.describeFitForGpu(entry, s.profile, s.vram_budget_bytes, allocator) catch managed_mod.ModelFit{
                 .required_vram_bytes = entry.required_vram_bytes,
                 .fits_current_gpu = catalog_mod.fitsGpu(entry, s.vram_budget_bytes),
                 .exact = false,
                 .required_vram_with_offload_bytes = catalog_mod.requiredVramWithOffload(entry),
                 .fit_state = catalog_mod.fitState(entry, s.vram_budget_bytes),
-            };
-            break :blk fit.fits_current_gpu;
-        } else null;
+            }
+        else
+            null;
+        const fits_gpu: ?bool = if (device_fit) |fit| fit.fits_current_gpu else null;
         const supported_on_current_gpu = modelListSupport(entry, support, fits_gpu);
 
         try w.writeAll("  {\n");
@@ -1296,24 +1297,25 @@ fn printManagedModelListJson(
         try w.writeAll(",\n");
 
         var vram_str_buf: [24]u8 = undefined;
-        const vram_str = std.fmt.bufPrint(&vram_str_buf, "{d}", .{entry.required_vram_bytes}) catch "0";
+        const vram_str = std.fmt.bufPrint(&vram_str_buf, "{d}", .{if (device_fit) |fit| fit.required_vram_bytes else entry.required_vram_bytes}) catch "0";
         try w.writeAll("    \"required_vram_bytes\": ");
         try w.writeAll(vram_str);
         try w.writeAll(",\n");
 
         var vram_off_str_buf: [24]u8 = undefined;
-        const vram_off_str = std.fmt.bufPrint(&vram_off_str_buf, "{d}", .{catalog_mod.requiredVramWithOffload(entry)}) catch "0";
+        const vram_off_str = std.fmt.bufPrint(&vram_off_str_buf, "{d}", .{if (device_fit) |fit| fit.required_vram_with_offload_bytes else catalog_mod.requiredVramWithOffload(entry)}) catch "0";
         try w.writeAll("    \"required_vram_with_offload_bytes\": ");
         try w.writeAll(vram_off_str);
         try w.writeAll(",\n");
 
-        const requires_offload = if (support) |s| catalog_mod.requiresOffloadToFit(entry, s.vram_budget_bytes) else false;
+        const requires_offload = if (device_fit) |fit| fit.fit_state == .fits_with_offload else false;
         try w.writeAll("    \"requires_offload_to_fit\": ");
         try w.writeAll(if (requires_offload) "true" else "false");
         try w.writeAll(",\n");
 
         var ctx_str_buf: [12]u8 = undefined;
-        const ctx_str = std.fmt.bufPrint(&ctx_str_buf, "{d}", .{entry.default_context_length}) catch "0";
+        const tested_context = if (support) |s| catalog_mod.rocm16GbContext(entry, s.profile, managed_mod.catalog_backend) else null;
+        const ctx_str = std.fmt.bufPrint(&ctx_str_buf, "{d}", .{tested_context orelse entry.default_context_length}) catch "0";
         try w.writeAll("    \"default_context_length\": ");
         try w.writeAll(ctx_str);
         try w.writeAll(",\n");
@@ -1568,7 +1570,7 @@ fn runModelCommand(config: Config, allocator: std.mem.Allocator) !void {
             }
 
             if (!managed_mod.isInstalled(model_id, allocator)) return error.ModelNotInstalled;
-            const fit = try managed_mod.verifyActiveSelectionFits(model_id, support.vram_budget_bytes, allocator);
+            const fit = try managed_mod.verifyActiveSelectionFits(model_id, support.profile, support.vram_budget_bytes, allocator);
             if (fit.fit_state == .does_not_fit) return error.ModelDoesNotFit;
             try managed_mod.writeActiveSelection(model_id, allocator);
 
@@ -1787,7 +1789,7 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
     if (config.prompt == null) return runCudaServe(&device, model_path, config, max_ctx, allocator);
 
     // Load the model onto the GPU (weights uploaded verbatim-quantized).
-    var model = loader_cuda_mod.Model.load(allocator, device.ctx, model_path) catch |err| {
+    var model = loader_cuda_mod.Model.load(allocator, device.ctx, model_path, nativeRocmBudget(&device)) catch |err| {
         log.err("Failed to load model: {s}", .{@errorName(err)});
         return err;
     };
@@ -2079,7 +2081,7 @@ const AcceleratorResources = struct {
         self.* = .{ .allocator = allocator, .entry = entry, .debug_ids = envIsOn("ZINC_SERVE_DEBUG_IDS"), .slot_ctx = slot_ctx };
         errdefer self.destroy(device);
         const model = try allocator.create(loader_cuda_mod.Model);
-        model.* = loader_cuda_mod.Model.load(allocator, device.ctx, entry.path) catch |err| {
+        model.* = loader_cuda_mod.Model.load(allocator, device.ctx, entry.path, nativeRocmBudget(device)) catch |err| {
             allocator.destroy(model);
             return err;
         };
@@ -2115,8 +2117,7 @@ const AcceleratorResources = struct {
         var eos = tokenizer.eosId();
         if (host_io.getenv("ZINC_SCHED_EOS")) |v| eos = std.fmt.parseInt(u32, std.mem.trim(u8, v, " \n\r\t"), 10) catch eos;
         const eot = if (self.debug_ids) null else if (tool_format_mod.forTokenizer(tokenizer).native_gemma) tokenizer.token_to_id.get("<|tool_response>") else if (tokenizer.detectTemplateKind() == .atem) tokenizer.eot_id else null;
-        const gemma_moe = model.config.architecture == .gemma and model.config.n_experts > 0;
-        const single_sequence = gemma_moe or model.config.architecture == .inkling2_loop;
+        const single_sequence = acceleratorSingleSlot(model.config, model.placement.host_embeddings);
         const nslots = cudaServeSlotCount(config.max_parallel, single_sequence);
         if (single_sequence and config.max_parallel != 1)
             log.warn("{s} serving uses one request slot, ignoring --parallel {d}", .{ @tagName(model.config.architecture), config.max_parallel });
@@ -2193,7 +2194,7 @@ const AcceleratorManager = struct {
     /// Metadata-only validation runs before replacement releases a working
     /// model. Allocation and inference retain their own rollback handling.
     pub fn validate(self: *AcceleratorManager, entry: *const accelerator_catalog.Entry) !void {
-        const inspection = loader_cuda_mod.inspectModel(entry.path, self.allocator) catch |err| switch (err) {
+        const inspection = loader_cuda_mod.inspectModel(entry.path, self.allocator, nativeRocmBudget(self.device)) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidModel,
         };
@@ -2204,14 +2205,18 @@ const AcceleratorManager = struct {
             else => return error.UnsupportedModelArchitecture,
         }
         const format = @import("compute/kv_storage.zig").Format.parse(host_io.getenv("ZINC_KV_CACHE")) catch return error.UnsupportedKvCacheConfiguration;
-        const slots = cudaServeSlotCount(self.config.max_parallel, (cfg.architecture == .gemma and cfg.n_experts > 0) or cfg.architecture == .inkling2_loop);
+        const slots = cudaServeSlotCount(self.config.max_parallel, acceleratorSingleSlot(cfg, inspection.placement.host_embeddings));
         if (format == .q8 and (!gpu.is_rocm or (cfg.architecture != .qwen35 and cfg.architecture != .qwen2_moe) or slots != 1)) return error.UnsupportedKvCacheConfiguration;
-        const estimate = @import("gpu/native_memory_estimate.zig").estimate(cfg, inspection.weights_bytes, self.max_ctx, slots, format) catch return error.InvalidModel;
+        const estimate = @import("gpu/native_memory_estimate.zig").estimate(cfg, inspection.weights_bytes, self.slotContext(entry), slots, format) catch return error.InvalidModel;
         try validateAcceleratorMemoryBudget(estimate, self.device.totalMemory());
     }
 
     pub fn load(self: *AcceleratorManager, entry: *const accelerator_catalog.Entry) !*AcceleratorResources {
-        return AcceleratorResources.load(self.allocator, self.device, entry, self.config, self.max_ctx);
+        return AcceleratorResources.load(self.allocator, self.device, entry, self.config, self.slotContext(entry));
+    }
+
+    fn slotContext(self: *const AcceleratorManager, entry: *const accelerator_catalog.Entry) u32 {
+        return self.config.context_length orelse entry.preferred_context_length orelse self.max_ctx;
     }
 
     fn activate(self: *AcceleratorManager, entry: *const accelerator_catalog.Entry) !void {
@@ -2267,13 +2272,35 @@ fn cudaServeSlotCount(requested: u32, single_sequence: bool) u32 {
     return if (single_sequence) 1 else clamped;
 }
 
+fn nativeGpuProfile(device: *const cuda_device_mod.CudaDevice) []const u8 {
+    var arch_buf: [64]u8 = undefined;
+    return if (comptime gpu.is_rocm)
+        catalog_mod.profileForRocm(device.arch(&arch_buf), device.totalMemory())
+    else
+        catalog_mod.profileForCuda();
+}
+
+fn nativeRocmBudget(device: *const cuda_device_mod.CudaDevice) u64 {
+    if (comptime !gpu.is_rocm) return 0;
+    const budget = device.totalMemory();
+    const profile = nativeGpuProfile(device);
+    return if (budget >= catalog_mod.rocm_16gb_board_min_bytes and std.mem.eql(u8, profile, "amd-rdna4-16gb")) budget else 0;
+}
+
+fn acceleratorSingleSlot(cfg: @import("model/config.zig").ModelConfig, reduced_memory: bool) bool {
+    return reduced_memory or (cfg.architecture == .gemma and cfg.n_experts > 0) or cfg.architecture == .inkling2_loop;
+}
+
 fn runCudaServe(device: *cuda_device_mod.CudaDevice, initial_path: []const u8, config: Config, max_ctx: u32, allocator: std.mem.Allocator) !void {
     var manager = AcceleratorManager{
         .allocator = allocator,
         .device = device,
         .config = config,
         .max_ctx = max_ctx,
-        .inventory = try accelerator_catalog.Inventory.init(allocator, initial_path, device.totalMemory()),
+        .inventory = try accelerator_catalog.Inventory.init(allocator, initial_path, .{
+            .bytes = device.totalMemory(),
+            .profile = nativeGpuProfile(device),
+        }),
     };
     defer manager.deinit();
     const initial_entry = manager.inventory.find(manager.inventory.initial_model_id) orelse return error.InitialModelMissing;
@@ -2284,7 +2311,7 @@ fn runCudaServe(device: *cuda_device_mod.CudaDevice, initial_path: []const u8, c
         return err;
     };
     defer server.deinit();
-    log.info("ZINC {s} server listening on :{d} (ctx={d}, model lifecycle enabled)", .{ accelerator_name, config.port, max_ctx });
+    log.info("ZINC {s} server listening on :{d} (ctx={d}, model lifecycle enabled)", .{ accelerator_name, config.port, manager.slotContext(initial_entry) });
     log.info("API base URL: http://localhost:{d}/v1", .{config.port});
     log.info("Health: http://localhost:{d}/health", .{config.port});
     maybeLaunchChatUi(config, capabilities_mod.currentBackend(), launchChatUi);
@@ -3514,7 +3541,7 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
         // An explicit model selection is part of the requested preflight:
         // unreadable/unsupported GGUFs must not produce a successful readiness
         // check. This intentionally corrects the earlier unconditional READY.
-        const inspection = loader_cuda_mod.inspectModel(path, allocator) catch |err| {
+        const inspection = loader_cuda_mod.inspectModel(path, allocator, nativeRocmBudget(&device)) catch |err| {
             const status = modelInspectionFailureStatus(config);
             try printDiagnosticCheck(writer, report, status, "Model", "Inspection failed: {s}", .{@errorName(err)});
             if (status == .fail) return error.DiagnosticsFailed;
@@ -3532,7 +3559,7 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
             try printDiagnosticCheck(writer, report, .fail, "KV format", "{s}", .{@errorName(err)});
             return error.DiagnosticsFailed;
         };
-        const slots = if (config.prompt != null) 1 else cudaServeSlotCount(config.max_parallel, (cfg.architecture == .gemma and cfg.n_experts > 0) or cfg.architecture == .inkling2_loop);
+        const slots = if (config.prompt != null) 1 else cudaServeSlotCount(config.max_parallel, acceleratorSingleSlot(cfg, inspection.placement.host_embeddings));
         if (format == .q8 and (!gpu.is_rocm or (cfg.architecture != .qwen35 and cfg.architecture != .qwen2_moe) or slots != 1)) {
             try printDiagnosticCheck(writer, report, .fail, "KV format", "Q8 requires a supported ROCm Qwen model and --parallel 1", .{});
             return error.DiagnosticsFailed;

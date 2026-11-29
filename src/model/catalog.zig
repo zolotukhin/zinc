@@ -39,6 +39,8 @@ pub const CatalogEntry = struct {
     /// the model is installed.
     offloadable_vram_bytes: u64 = 0,
     default_context_length: u32,
+    /// Tested per-slot context for the reduced-memory ROCm path.
+    rocm_16gb_context_length: ?u32 = null,
     recommended_for_chat: bool,
     /// Whether the model produces stable, useful output when thinking is enabled.
     /// Small models may loop or fail to separate reasoning from answers.
@@ -64,6 +66,10 @@ pub const FitState = enum {
 
 /// Shared GPU profile string used for all Apple Silicon (Metal) devices.
 pub const apple_silicon_profile = "apple-silicon";
+/// Nominal 16 GiB RDNA4 VRAM after the device's firmware reservation.
+pub const rocm_16gb_board_min_bytes: u64 = (16 * 1024 - 128) * 1024 * 1024;
+/// Catalog fit budget for the tested single-slot reduced-memory path.
+pub const rocm_16gb_required_free_bytes: u64 = 15_900 * 1024 * 1024;
 
 /// Managed downloads, with per-entry validation status and hardware profiles.
 pub const entries = [_]CatalogEntry{
@@ -108,6 +114,7 @@ pub const entries = [_]CatalogEntry{
         // have enough headroom for weights, the capped context, and scratch.
         .required_vram_bytes = 20 * 1024 * 1024 * 1024,
         .default_context_length = 4096,
+        .rocm_16gb_context_length = 2048,
         .recommended_for_chat = true,
         .thinking_stable = true,
         .status = .supported,
@@ -118,6 +125,27 @@ pub const entries = [_]CatalogEntry{
             // pass with ordinary decode; MTP remains disabled by default.
             "intel-arc",
         },
+    },
+    .{
+        .id = "muse-glimmer-30b-q4k-m",
+        .display_name = "Muse Glimmer 30B Q4_K_M",
+        .release_date = "2026-08-09",
+        .family = "muse-glimmer",
+        .format = "gguf",
+        .quantization = "Q4_K_M",
+        .file_name = "Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf",
+        .homepage_url = "https://huggingface.co/meta-models/Muse-Glimmer-30B-GGUF",
+        .download_url = "https://huggingface.co/meta-models/Muse-Glimmer-30B-GGUF/resolve/b44f1072cf75e918a1b82a3a17b45c4389b076e7/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf?download=true",
+        .sha256 = "4cc57c0f51040a226e5a72cc47b7613f7772950e460a665f7083de89f183f60e",
+        .size_bytes = 16_756_683_904,
+        .required_vram_bytes = 20 * 1024 * 1024 * 1024,
+        .default_context_length = 2048,
+        .rocm_16gb_context_length = 2048,
+        .recommended_for_chat = true,
+        .thinking_stable = true,
+        .status = .supported,
+        .tested_profiles = &.{"amd-rdna4-16gb"},
+        .tested_backend = .rocm,
     },
     .{
         .id = "qwen36-35b-a3b-q4k-xl",
@@ -407,7 +435,13 @@ pub fn supportsBackend(entry: CatalogEntry, backend: CatalogBackend) bool {
 
 /// Require both the GPU profile and the backend of its qualification evidence.
 pub fn supportsProfileForBackend(entry: CatalogEntry, profile: []const u8, backend: CatalogBackend) bool {
-    return supportsBackend(entry, backend) and supportsProfile(entry, profile);
+    return supportsBackend(entry, backend) and
+        (supportsProfile(entry, profile) or rocm16GbContext(entry, profile, backend) != null);
+}
+
+pub fn rocm16GbContext(entry: CatalogEntry, profile: []const u8, backend: CatalogBackend) ?u32 {
+    if (backend != .rocm or !std.mem.eql(u8, profile, "amd-rdna4-16gb")) return null;
+    return entry.rocm_16gb_context_length;
 }
 
 /// Return whether the model's VRAM requirement fits within the given budget
@@ -459,6 +493,7 @@ pub fn supportedOnCurrentGpu(entry: CatalogEntry, profile: []const u8, vram_budg
 pub fn ggufArchForFamily(family: []const u8) ?[]const u8 {
     const families = .{
         .{ "qwen3.8", "qwen35" },
+        .{ "muse-glimmer", "muse-glimmer" },
         .{ "qwen3.6", "qwen35" },
         // Qwen 3.5 is a dense SSM+attention hybrid (the GGUF declares the
         // "qwen35" architecture), the same family ZINC drives for Qwen 3.6 —

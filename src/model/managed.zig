@@ -489,18 +489,27 @@ fn makeModelFit(required: u64, offloadable: u64, with_offload: u64, budget: u64,
     };
 }
 
+/// Match the tested ROCm profile before using its reduced-memory catalog
+/// estimate. An installed model still gets an exact native preflight at load.
+pub fn describeFitForGpu(entry: catalog.CatalogEntry, profile: []const u8, budget: u64, allocator: std.mem.Allocator) !ModelFit {
+    if (catalog.rocm16GbContext(entry, profile, catalog_backend) != null)
+        return makeModelFit(catalog.rocm_16gb_required_free_bytes, 0, 0, budget, false);
+    return describeFit(entry, budget, allocator);
+}
+
 /// Verifies that the named model is installed and fits in the given VRAM budget.
 ///
 /// Returns `error.UnknownManagedModel` if `model_id` is not in the catalog, or
 /// `error.ModelNotInstalled` if the GGUF file is absent from the local cache.
 /// @param model_id Catalog model identifier to check.
+/// @param profile Catalog profile of the detected device.
 /// @param vram_budget_bytes Available VRAM in bytes on the target device.
-/// @param allocator Forwarded to `describeFit` for path and manifest I/O.
+/// @param allocator Forwarded to `describeFitForGpu` for path and manifest I/O.
 /// @returns `ModelFit` describing the exact VRAM requirement and fit state.
-pub fn verifyActiveSelectionFits(model_id: []const u8, vram_budget_bytes: u64, allocator: std.mem.Allocator) !ModelFit {
+pub fn verifyActiveSelectionFits(model_id: []const u8, profile: []const u8, vram_budget_bytes: u64, allocator: std.mem.Allocator) !ModelFit {
     const entry = catalog.find(model_id) orelse return error.UnknownManagedModel;
     if (!isInstalled(model_id, allocator)) return error.ModelNotInstalled;
-    return describeFit(entry.*, vram_budget_bytes, allocator);
+    return describeFitForGpu(entry.*, profile, vram_budget_bytes, allocator);
 }
 
 /// Deletes an installed model's GGUF, manifest, and (if empty) its directory.

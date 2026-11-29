@@ -25,6 +25,8 @@ const CudaBuffer = buffer.CudaBuffer;
 const CudaPipeline = pipeline.CudaPipeline;
 const LoadedTensor = loader.LoadedTensor;
 const is_rocm = std.mem.eql(u8, build_options.backend, "rocm");
+const bounded_prefill = @import("bounded_prefill.zig");
+const rocm_memory_chunk = 224;
 // Kept as one constant because all decode call sites must use the same launch
 // geometry; the dequantizing matvec is measured fastest with two wave32 warps.
 const dmmv_fast_block: u32 = 64;
@@ -1486,7 +1488,7 @@ pub const ForwardCuda = struct {
         // dequant path. The device buffer pointer is stable for the model's life.
         if (model.get("token_embd.weight")) |t| {
             self.embed_weight = &t.gpu_buffer;
-            self.embed_gpu = (t.info.type_ == .q4_k) and (d.n_embd % 256 == 0);
+            self.embed_gpu = t.gpu_buffer.handle != null and t.info.type_ == .q4_k and d.n_embd % 256 == 0;
         }
 
         // Per-layer KV / SSM state, sized only for the layer type. We still
@@ -2035,7 +2037,11 @@ pub const ForwardCuda = struct {
         if (self.mtp) |*state| state.primed = false;
         // Bound activations independently of the KV capacity. Chunk boundaries
         // retain SSM/conv state and use absolute RoPE/KV/causal positions.
-        const chunk: usize = @max(@as(u32, 1), envU32("ZINC_PREFILL_CHUNK", 4096));
+        const requested = @max(@as(u32, 1), envU32("ZINC_PREFILL_CHUNK", 4096));
+        const chunk: usize = if (self.model.placement.host_embeddings)
+            try bounded_prefill.fit(self, @min(@as(u32, @intCast(tokens.len)), requested, rocm_memory_chunk), ensureBatch)
+        else
+            requested;
         const cache_on = self.n_slots == 1 and envFlag("ZINC_PROMPT_CACHE", false);
         self.last_prefill_cached = if (cache_on) try self.restorePromptPrefix(tokens) else 0;
         // Leave the changing assistant/template suffix outside the checkpoint.
@@ -2162,7 +2168,7 @@ pub const ForwardCuda = struct {
         self.use_cublas_q4 = self.use_cublas and !is_rocm and host_io.getenv("ZINC_BATCHED_CUBLAS_NOQ4") == null;
         self.use_cublas_q5 = self.use_cublas and !is_rocm and host_io.getenv("ZINC_BATCHED_CUBLAS_NOQ5") == null;
         self.use_cublas_q6 = self.use_cublas and !is_rocm and host_io.getenv("ZINC_BATCHED_CUBLAS_NOQ6") == null;
-        self.use_cublas_q8 = self.use_cublas and host_io.getenv("ZINC_BATCHED_CUBLAS_NOQ8") == null;
+        self.use_cublas_q8 = self.use_cublas and !self.model.placement.host_embeddings and host_io.getenv("ZINC_BATCHED_CUBLAS_NOQ8") == null;
         // ROCm initializes this threshold to 1 because hipBLAS F32 projection
         // batching wins even on short prompts; CUDA retains its existing gate.
         if (host_io.getenv("ZINC_CUBLAS_MIN_T")) |mt| {
@@ -2290,6 +2296,8 @@ pub const ForwardCuda = struct {
     /// operator policy with the weights supplied by the model.
     pub fn mtpModelUnavailableReason(self: *const ForwardCuda) ?[]const u8 {
         if (self.d.n_experts != 0) return "MTP serving currently requires a dense model.";
+        if (self.model.placement.omitted_nextn_layer != null)
+            return "The optional NextN block is in host memory to fit the decoder on this GPU.";
         if (self.model.config.n_nextn_layers != 1)
             return "This model does not contain exactly one compatible NextN/MTP layer.";
         const L = self.d.n_layers;
@@ -3965,7 +3973,8 @@ pub const ForwardCuda = struct {
         scratch.up_ff = try buffer.createBuffer(ctx, T * max_ff * f4);
         scratch.swiglu_ff = try buffer.createBuffer(ctx, T * max_ff * f4);
         scratch.act_f16 = try buffer.createBuffer(ctx, T * max_k * @sizeOf(u16));
-        scratch.w_f16 = try buffer.createBuffer(ctx, max_w * @sizeOf(u16));
+        if (!self.model.placement.host_embeddings)
+            scratch.w_f16 = try buffer.createBuffer(ctx, max_w * @sizeOf(u16));
         scratch.act_q8 = try buffer.createBuffer(ctx, T * (@max(max_k, nu * d.n_ff) / 32) * 36);
         scratch.router_logits_e = try buffer.createBuffer(ctx, if (moe) T * d.n_experts * f4 else f4);
         scratch.router_table_e = try buffer.createBuffer(ctx, if (moe) T * 2 * nu * f4 else f4);

@@ -25,6 +25,7 @@ const cuda_buffer = @import("../cuda/buffer.zig");
 const inkling = @import("inkling.zig");
 const is_rocm = std.mem.eql(u8, @import("build_options").backend, "rocm");
 const weight_alignment = 256;
+const RocmWeightPlacement = @import("../gpu/native_memory_estimate.zig").RocmWeightPlacement;
 
 const log = std.log.scoped(.loader_cuda);
 
@@ -36,9 +37,8 @@ pub const LoadedTensor = struct {
     gpu_buffer: cuda_buffer.CudaBuffer,
 };
 
-/// Runtime model state: parsed config, the live CUDA context, every weight
-/// tensor resident on the GPU, and the still-mapped GGUF file (kept alive for
-/// CPU-side embedding dequantization).
+/// Runtime model state: parsed config, CUDA context, resident weights and the
+/// GGUF mapping used for CPU-side embedding lookup.
 pub const Model = struct {
     config: ModelConfig,
     /// CUDA context that owns all device buffers (borrowed; not destroyed here).
@@ -60,14 +60,15 @@ pub const Model = struct {
     mmap_file: ?std.Io.File,
     weight_arena: ?cuda_buffer.CudaBuffer = null,
     inkling_expert_layout: enum { original, blocked, invalid } = .original,
+    placement: RocmWeightPlacement = .{},
 
-    /// Open + mmap the GGUF at `path`, parse it, extract the config, and upload
-    /// every tensor to `ctx`. The mapping is retained for embedding lookups.
+    /// Map the GGUF and upload the selected resident weights to `ctx`.
     /// @param allocator Owns the GGUF metadata, the tensor list, and the name map.
     /// @param ctx Live CUDA context that will own every uploaded weight buffer.
     /// @param path Filesystem path to the GGUF model.
-    /// @returns A fully resident `Model`; call `deinit` to release device + host memory.
-    pub fn load(allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx, path: []const u8) !Model {
+    /// @param rocm_budget Total VRAM on an eligible RDNA4 device, otherwise zero.
+    /// @returns A loaded `Model`; call `deinit` to release device and host memory.
+    pub fn load(allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx, path: []const u8, rocm_budget: u64) !Model {
         log.info("Loading model (CUDA): {s}", .{path});
 
         // Open and memory-map the file (read-only, private). The mapping stays
@@ -94,20 +95,21 @@ pub const Model = struct {
         var gf = try gguf.parse(mmap_data, allocator);
         errdefer gf.deinit();
 
-        const config = try inspectParsedConfig(&gf, true);
+        var config = try inspectParsedConfig(&gf, true);
         if (config.architecture == .unknown) {
             log.err("Unsupported model architecture in {s}", .{path});
             return error.UnsupportedArchitecture;
         }
 
+        const placement = modelPlacement(&gf, config, file_size, rocm_budget);
+        if (placement.omitted_nextn_layer != null) {
+            config.n_nextn_layers = 0;
+            log.info("Keeping the optional NextN block in the GGUF mapping for ordinary decode", .{});
+        }
         var arena: ?cuda_buffer.CudaBuffer = null;
         errdefer if (arena) |*allocation| cuda_buffer.freeBuffer(allocation);
-        if (config.architecture == .inkling2_loop) {
-            var bytes: usize = 0;
-            for (gf.tensors.items) |info| {
-                bytes = try std.math.add(usize, std.mem.alignForward(usize, bytes, weight_alignment), @intCast(info.sizeBytes()));
-            }
-            arena = try cuda_buffer.createBuffer(ctx, bytes);
+        if (config.architecture == .inkling2_loop or placement.host_embeddings) {
+            arena = try cuda_buffer.createBuffer(ctx, @intCast(try residentWeightBytes(&gf, placement, true)));
         }
 
         // Pre-size the tensor list so its backing buffer never reallocates while
@@ -123,17 +125,23 @@ pub const Model = struct {
         errdefer tensor_map.deinit();
         try tensor_map.ensureTotalCapacity(@intCast(gf.tensors.items.len));
 
-        // Upload every tensor host->device. uploadMmap is a single H2D copy from
-        // the mapped file region into a fresh device-local allocation.
+        // Keep the input embedding descriptor for CPU lookup when its weights
+        // remain in the mapping. The decoder never looks up omitted draft tensors.
         var uploaded_bytes: u64 = 0;
+        var uploaded_count: usize = 0;
         var arena_offset: usize = 0;
         for (gf.tensors.items) |info| {
             const src_off: usize = @intCast(try std.math.add(u64, gf.tensor_data_offset, info.offset));
             const sz: usize = @intCast(info.sizeBytes());
             if (sz == 0 or src_off > mmap_data.len or sz > mmap_data.len - src_off)
                 return error.InvalidTensorRange;
+            if (placement.omitNextnTensor(info.name)) continue;
+            const host_embedding = placement.inputEmbeddingOnHost(info.name);
             const source = mmap_data.ptr + src_off;
-            const buf = if (arena) |*allocation| blk: {
+            const buf: cuda_buffer.CudaBuffer = if (host_embedding) blk: {
+                log.info("Keeping input embeddings in the GGUF mapping ({d} MiB)", .{sz / (1024 * 1024)});
+                break :blk .{ .handle = null, .size = 0 };
+            } else if (arena) |*allocation| blk: {
                 arena_offset = std.mem.alignForward(usize, arena_offset, weight_alignment);
                 var view = try cuda_buffer.aliasBuffer(allocation, arena_offset, sz);
                 errdefer cuda_buffer.freeBuffer(&view);
@@ -148,11 +156,14 @@ pub const Model = struct {
             // info.name is owned by the GGUF file (alive for the model lifetime),
             // so it is safe to use directly as the map key.
             tensor_map.putAssumeCapacity(slot.info.name, slot);
-            uploaded_bytes += sz;
+            if (!host_embedding) {
+                uploaded_bytes += sz;
+                uploaded_count += 1;
+            }
         }
 
         log.info("Uploaded {d} tensors ({d} MB) to GPU", .{
-            tensors.items.len, uploaded_bytes / (1024 * 1024),
+            uploaded_count, uploaded_bytes / (1024 * 1024),
         });
 
         return Model{
@@ -165,6 +176,7 @@ pub const Model = struct {
             .mmap_data = mmap_data,
             .mmap_file = file,
             .weight_arena = arena,
+            .placement = placement,
         };
     }
 
@@ -245,13 +257,32 @@ pub const Model = struct {
 /// @param allocator Owns the transient GGUF metadata (freed before returning).
 /// @returns The parsed `ModelConfig`.
 pub fn inspectConfig(path: []const u8, allocator: std.mem.Allocator) !ModelConfig {
-    return (try inspectModel(path, allocator)).config;
+    return (try inspectModel(path, allocator, 0)).config;
 }
 
-pub const ModelInspection = struct { config: ModelConfig, weights_bytes: u64 };
+pub const ModelInspection = struct {
+    config: ModelConfig,
+    weights_bytes: u64,
+    placement: RocmWeightPlacement,
+};
+
+fn modelPlacement(file: *const gguf.GGUFFile, config: ModelConfig, file_size: u64, rocm_budget: u64) RocmWeightPlacement {
+    if (!is_rocm or file.findTensor("token_embd.weight") == null) return .{};
+    return RocmWeightPlacement.choose(config, file_size, rocm_budget, file.findTensor("output.weight") != null);
+}
+
+fn residentWeightBytes(file: *const gguf.GGUFFile, placement: RocmWeightPlacement, use_arena: bool) !u64 {
+    var bytes: u64 = 0;
+    for (file.tensors.items) |tensor| {
+        if (placement.inputEmbeddingOnHost(tensor.name) or placement.omitNextnTensor(tensor.name)) continue;
+        if (use_arena) bytes = try std.math.add(u64, bytes, (weight_alignment - bytes % weight_alignment) % weight_alignment);
+        bytes = try std.math.add(u64, bytes, tensor.sizeBytes());
+    }
+    return bytes;
+}
 
 /// Inspect native tensor payload sizes without uploading any model data.
-pub fn inspectModel(path: []const u8, allocator: std.mem.Allocator) !ModelInspection {
+pub fn inspectModel(path: []const u8, allocator: std.mem.Allocator, rocm_budget: u64) !ModelInspection {
     const file = try std.Io.Dir.cwd().openFile(host_io.io, path, .{});
     defer file.close(host_io.io);
 
@@ -269,9 +300,14 @@ pub fn inspectModel(path: []const u8, allocator: std.mem.Allocator) !ModelInspec
     var gf = try gguf.parse(mmap_data, allocator);
     defer gf.deinit();
 
-    var weights_bytes: u64 = 0;
-    for (gf.tensors.items) |tensor| weights_bytes = try std.math.add(u64, weights_bytes, tensor.sizeBytes());
-    return .{ .config = try inspectParsedConfig(&gf, false), .weights_bytes = weights_bytes };
+    var config = try inspectParsedConfig(&gf, false);
+    const placement = modelPlacement(&gf, config, stat.size, rocm_budget);
+    if (placement.omitted_nextn_layer != null) config.n_nextn_layers = 0;
+    return .{
+        .config = config,
+        .placement = placement,
+        .weights_bytes = try residentWeightBytes(&gf, placement, config.architecture == .inkling2_loop or placement.host_embeddings),
+    };
 }
 
 // ===========================================================================
