@@ -117,8 +117,8 @@ void cuda_barrier(CudaCmd* cmd);
 void cuda_commit_and_wait(CudaCmd* cmd);
 // ROCm-only checked submission. Returns zero for a failed launch or sync.
 int rocm_commit_and_wait_checked(CudaCmd* cmd);
-// ROCm FP32 prefill projection. Returns zero if the caller needs the portable kernel.
-int rocm_try_sgemm(CudaCtx* ctx, unsigned rows, unsigned cols, unsigned count,
+// ROCm FP32 prefill projection in column panels. Returns zero if the caller needs the portable kernel.
+int rocm_try_sgemm(CudaCtx* ctx, unsigned rows, unsigned cols, unsigned count, unsigned panel,
                    CudaBuf* weights, CudaBuf* input, CudaBuf* output);
 void cuda_commit_async(CudaCmd* cmd);
 void cuda_wait(CudaCmd* cmd);

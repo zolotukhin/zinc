@@ -21,8 +21,10 @@ const Weight = *const loader.LoadedTensor;
 const Layout = inkling.Layout;
 const empty_buffer = Buffer{ .handle = null, .size = 0 };
 const threads = 64;
+const mini_width = 2304;
 const q8_block_bytes = 36;
-const batch = 64;
+const prefill_panel = 64;
+const max_prefill_batch = 2 * prefill_panel;
 const attn_tile = 128;
 const logit_partials = 128;
 const verify_rows = 8;
@@ -32,6 +34,7 @@ const Kernel = enum {
     inkling_embed,
     inkling_norm,
     inkling_mix,
+    inkling_mix_norm,
     inkling_pair_norm,
     inkling_control,
     inkling_control_rows,
@@ -88,6 +91,7 @@ const Dmmv = extern struct { rows: u32, cols: u32, weights_offset: u32 = 0, inpu
 const Embed = extern struct { hidden: u32, kind: u32 };
 const Norm = extern struct { width: u32, offset: u32, eps: f32, weighted: u32 };
 const Mix = extern struct { hidden: u32, capacity: u32, first_token: u32, blocks: u32, block_ids: [inkling.max_depth_blocks]u32 };
+const MixNorm = extern struct { mix: Mix, eps: f32 };
 const PairNorm = extern struct { hidden: u32 };
 const ControlRows = extern struct { width: u32, rank: u32 };
 const Count = extern struct { n: u32 };
@@ -104,7 +108,7 @@ const Conv = extern struct {
 };
 const RestoreConv = extern struct { channels: u32, history_rows: u32, offset: u32, committed: u32 };
 const Clip = extern struct { dim: u32, heads: u32, scale_floor: u32, limit: f32, alpha: f32 };
-const KvWrite = extern struct { dim: u32, heads: u32, capacity: u32, clip: f32, eps: f32 };
+const KvWrite = extern struct { dim: u32, heads: u32, capacity: u32, clip: f32, eps: f32, first_row: u32 };
 const DecodeKv = extern struct {
     dim: u32,
     heads: u32,
@@ -129,6 +133,7 @@ const Attention = extern struct {
     rel_dim: u32,
     rel_extent: u32,
     tiles: u32,
+    first_row: u32 = 0,
 };
 const Route = extern struct { experts: u32, active: u32, biased: u32, scale: f32 };
 const Situ = extern struct { width: u32, beta: f32, linear_beta: f32 };
@@ -143,6 +148,7 @@ const Controller = struct {
 };
 const Loop = struct { query: Weight, controls: [4]Controller };
 const Projection = struct { weight: Weight, out: *const Buffer };
+const MixOutput = union(enum) { raw: *const Buffer, normalized_inputs: [3]Weight };
 
 const Layer = struct {
     q: Weight,
@@ -323,7 +329,7 @@ const Scratch = struct {
     next: Buffer = empty_buffer,
     q8: Buffer = empty_buffer,
 
-    fn init(ctx: ?*shim.CudaCtx, d: Layout, max_ctx: u32, q8: bool) !Scratch {
+    fn init(ctx: ?*shim.CudaCtx, d: Layout, max_ctx: u32, q8: bool, batch: u32) !Scratch {
         const h = @as(usize, batch) * d.hidden * 4;
         const q = @as(usize, batch) * d.heads * d.head_dim * 4;
         const kv = @as(usize, batch) * d.kv_heads * d.head_dim * 4;
@@ -352,7 +358,7 @@ const Scratch = struct {
             .gate = q,
             .k_taps = @as(usize, batch) * d.kv_heads * d.taps * 4,
             .v_taps = @as(usize, batch) * d.kv_heads * d.taps * 4,
-            .attn_partial = @as(usize, batch) * d.heads * groups(max_ctx, attn_tile) * (d.head_dim + 2) * 4,
+            .attn_partial = @as(usize, prefill_panel) * d.heads * groups(max_ctx, attn_tile) * (d.head_dim + 2) * 4,
             .attention = q,
             .attn_raw = h,
             .attn_hidden = h,
@@ -442,6 +448,7 @@ pub const ForwardInkling = struct {
     ctx: ?*shim.CudaCtx,
     d: Layout,
     max_ctx: u32,
+    prefill_batch: u32,
     layers: []Layer,
     visits: []Cache,
     embed: Weight,
@@ -489,7 +496,7 @@ pub const ForwardInkling = struct {
         for (visits, 0..) |*visit, i| {
             visit.index = @intCast(i);
             const is_local = d.sliding[d.physicalLayer(@intCast(i))];
-            visit.capacity = if (is_local) @min(max_ctx, d.window + batch - 1) else max_ctx;
+            visit.capacity = if (is_local) @min(max_ctx, d.window + prefill_panel - 1) else max_ctx;
             const bytes = @as(usize, visit.capacity) * kv * @sizeOf(f16);
             visit.k = try buffer.createBuffer(model.ctx, bytes);
             visit.v = try buffer.createBuffer(model.ctx, bytes);
@@ -498,7 +505,15 @@ pub const ForwardInkling = struct {
 
         const use_q8 = model.inkling_expert_layout == .blocked or tuningEnabled("ZINC_INKLING_Q8");
         const use_graphs = tuningEnabled("ZINC_INKLING_GRAPH") and host_io.getenv("ZINC_ROCM_TIME_KERNEL") == null;
-        var scratch = try Scratch.init(model.ctx, d, max_ctx, use_q8);
+        const wide = use_q8 and max_ctx >= max_prefill_batch and
+            std.mem.eql(u8, host_io.getenv("ZINC_INKLING_PREFILL_BATCH") orelse "", "128");
+        var prefill_batch: u32 = if (wide) max_prefill_batch else prefill_panel;
+        var scratch = Scratch.init(model.ctx, d, max_ctx, use_q8, prefill_batch) catch |err| blk: {
+            if (!wide) return err;
+            prefill_batch = prefill_panel;
+            log.info("Inkling 128-token prefill scratch allocation failed, retrying with {d} rows", .{prefill_batch});
+            break :blk try Scratch.init(model.ctx, d, max_ctx, use_q8, prefill_batch);
+        };
         errdefer scratch.deinit();
 
         var self: ForwardInkling = .{
@@ -506,6 +521,7 @@ pub const ForwardInkling = struct {
             .ctx = model.ctx,
             .d = d,
             .max_ctx = max_ctx,
+            .prefill_batch = prefill_batch,
             .layers = layers,
             .visits = visits,
             .embed = embed,
@@ -518,7 +534,7 @@ pub const ForwardInkling = struct {
             .use_graphs = use_graphs,
         };
         errdefer self.freeViewsAndPipelines();
-        const row_size = @as(usize, d.hidden) * batch * @sizeOf(f32);
+        const row_size = @as(usize, d.hidden) * prefill_batch * @sizeOf(f32);
         for (&self.in, 0..) |*view, i| view.* = try buffer.aliasBuffer(&self.scratch.inputs, i * row_size, row_size);
         for (&self.messages, 0..) |*view, i| view.* = try buffer.aliasBuffer(&self.scratch.messages, i * row_size, row_size);
         inline for (kernel_fields, 0..) |field, i| {
@@ -527,7 +543,7 @@ pub const ForwardInkling = struct {
         if (use_q8 and tuningEnabled("ZINC_INKLING_BLOCK_Q4") and model.inkling_expert_layout == .original)
             try self.repackExperts(model);
         self.blocked_experts = model.inkling_expert_layout == .blocked;
-        log.info("Inkling 2 Mini: {d} stored layers, {d} layer visits, {d} context", .{ d.layers, d.visitCount(), max_ctx });
+        log.info("Inkling 2 Mini: {d} stored layers, {d} layer visits, {d} context, {d} prefill rows", .{ d.layers, d.visitCount(), max_ctx, prefill_batch });
         return self;
     }
 
@@ -612,7 +628,7 @@ pub const ForwardInkling = struct {
         }
         var verify = try Verification.init(self.ctx, self.d);
         errdefer verify.deinit();
-        self.draft = try dspark.Draft.init(self.allocator, self.ctx, host_io.getenv("ZINC_INKLING_DRAFT_MODEL").?, self.max_ctx, self.d.vocab, self.embed, self.output);
+        self.draft = try dspark.Draft.init(self.allocator, self.ctx, host_io.getenv("ZINC_INKLING_DRAFT_MODEL").?, self.max_ctx, self.d.vocab, self.embed, self.output, self.prefill_batch);
         self.verification = verify;
         self.draft_active = self.draft_active or self.mtpDefaultEnabled();
         if (std.mem.eql(u8, host_io.getenv("ZINC_INKLING_DRAFT_ADAPTIVE") orelse "", "1"))
@@ -661,7 +677,10 @@ pub const ForwardInkling = struct {
         if (ids.len == 0 or ids.len > self.max_ctx) return error.InvalidInklingBatch;
         var start: usize = 0;
         while (start < ids.len) {
-            const end = @min(ids.len, start + batch);
+            const remaining = ids.len - start;
+            // Keep the same smaller tail chunks, including single-row decode kernels.
+            const count: usize = if (remaining >= self.prefill_batch) self.prefill_batch else @min(remaining, prefill_panel);
+            const end = start + count;
             const result = try self.runChunk(ids[start..end], @intCast(start), end == ids.len);
             if (end == ids.len) return result;
             start = end;
@@ -734,13 +753,13 @@ pub const ForwardInkling = struct {
 
     fn executeInput(self: *ForwardInkling, ids: []const u32, position: u32, sample: bool) !void {
         if (self.verification) |v| if (v.pending_rows != 0) return error.UncommittedVerificationBatch;
-        if (ids.len == 0 or ids.len > batch or position >= self.max_ctx or ids.len > self.max_ctx - position)
+        if (ids.len == 0 or ids.len > self.prefill_batch or position >= self.max_ctx or ids.len > self.max_ctx - position)
             return error.InvalidInklingBatch;
         if (position != 0 and position != self.next_position) return error.NonContiguousInklingPosition;
         for (ids) |id| if (id >= self.d.vocab) return error.InvalidInklingToken;
 
         const count: u32 = @intCast(ids.len);
-        var input: [batch + 1]u32 = undefined;
+        var input: [max_prefill_batch + 1]u32 = undefined;
         input[0] = position;
         @memcpy(input[1..][0..count], ids);
         buffer.upload(self.ctx, &self.scratch.tokens, std.mem.sliceAsBytes(input[0 .. count + 1]));
@@ -823,7 +842,7 @@ pub const ForwardInkling = struct {
             if (self.draft_active) self.draft.?.capture(cmd, &s.cur, count, visit);
             const layer = &self.layers[physical];
             if (uses_message) {
-                self.mix(cmd, &s.previous_pass, layer.loop.?.query, &s.messages, bank, count, 4, 0);
+                self.mix(cmd, &s.previous_pass, layer.loop.?.query, .{ .raw = &s.messages }, bank, count, 4, 0);
             }
 
             const at_block_start = physical % d.block_size == 0;
@@ -831,15 +850,14 @@ pub const ForwardInkling = struct {
             self.attention(cmd, layer, cache, active, local, uses_message, at_block_start, tiles, count);
             if (at_block_start) {
                 const id = visit / d.block_size;
-                self.norm(cmd, &s.cur, null, &s.saved, count, id * batch);
+                self.norm(cmd, &s.cur, null, &s.saved, count, id * self.prefill_batch);
                 active.append(id);
             }
             self.ffn(cmd, layer, cache, active, uses_message, count);
         }
 
         if (self.draft_active) {
-            self.mix(cmd, &s.cur, self.output_query, &s.inputs, active, count, 1, 0);
-            self.norm(cmd, &self.in[0], self.output_norm, &self.in[0], count, 0);
+            self.mix(cmd, &s.cur, self.output_query, .{ .normalized_inputs = @splat(self.output_norm) }, active, count, 1, 0);
             self.draft.?.capture(cmd, &self.in[0], count, d.visitCount());
         }
         if (sample) {
@@ -851,8 +869,7 @@ pub const ForwardInkling = struct {
             // DSpark already captured these normalized target rows when the
             // head evaluates the entire chunk.
             if (!self.draft_active or rows != count) {
-                self.mix(cmd, &s.cur, self.output_query, &s.inputs, active, rows, 1, count - rows);
-                self.norm(cmd, &self.in[0], self.output_norm, &self.in[0], rows, 0);
+                self.mix(cmd, &s.cur, self.output_query, .{ .normalized_inputs = @splat(self.output_norm) }, active, rows, 1, count - rows);
             }
             if (self.output.info.type_ == .q6_k) {
                 const shared = verify != null and verify.?.mode != .rowwise;
@@ -892,7 +909,7 @@ pub const ForwardInkling = struct {
             return;
         }
         if (self.use_q8 and count >= 8 and routes == 0 and w.info.type_ == .f32 and
-            shim.rocm_try_sgemm(self.ctx, rows, params.cols, count, w.gpu_buffer.handle, x.handle, y.handle) != 0)
+            shim.rocm_try_sgemm(self.ctx, rows, params.cols, count, prefill_panel, w.gpu_buffer.handle, x.handle, y.handle) != 0)
             return;
 
         const use_wmma = tile == 16 or (routes == 0 and self.useMatrixTiles(count));
@@ -999,7 +1016,7 @@ pub const ForwardInkling = struct {
         } else {
             self.dispatch(cmd, .inkling_quantize_inputs, .{ groups(params.cols, threads), count, @intCast(input_groups.len) }, &.{
                 &self.scratch.inputs, &self.scratch.q8,
-            }, QuantizeInputs{ .cols = params.cols, .tokens = count, .stride = batch * self.d.hidden, .first_input = @intCast(first_input) });
+            }, QuantizeInputs{ .cols = params.cols, .tokens = count, .stride = self.prefill_batch * self.d.hidden, .first_input = @intCast(first_input) });
         }
         const kernel: Kernel = if (grouped) .inkling_q4_verify_shared_input else .inkling_q4_shared_input;
         self.dispatch(cmd, kernel, .{ end_group, if (grouped) groups(count, 4) else 1, 1 }, &.{&self.scratch.q8}, params);
@@ -1019,16 +1036,37 @@ pub const ForwardInkling = struct {
         self.dispatch(cmd, .inkling_copy, .{ groups(len, threads), 1, 1 }, &.{ x, y }, Count{ .n = len });
     }
 
-    fn mix(self: *const ForwardInkling, cmd: *command.CudaCommand, cur: *const Buffer, query: Weight, out: *const Buffer, depth: Depth, count: u32, queries: u32, first_token: u32) void {
+    fn mix(self: *const ForwardInkling, cmd: *command.CudaCommand, cur: *const Buffer, query: Weight, target: MixOutput, depth: Depth, count: u32, queries: u32, first_token: u32) void {
         var params = Mix{
             .hidden = self.d.hidden,
-            .capacity = batch,
+            .capacity = self.prefill_batch,
             .first_token = first_token,
             .blocks = depth.len,
             .block_ids = @splat(0),
         };
         @memcpy(params.block_ids[0..depth.len], depth.slice());
-        self.dispatch(cmd, .inkling_mix, .{ count, queries, 1 }, &.{ cur, &self.scratch.saved, &query.gpu_buffer, out }, params);
+        const grid: [3]u32 = .{ count, queries, 1 };
+        const out = switch (target) {
+            .raw => |out| out,
+            .normalized_inputs => |weights| blk: {
+                const inputs = &self.scratch.inputs;
+                if (self.d.hidden == mini_width) {
+                    self.dispatch(cmd, .inkling_mix_norm, grid, &.{
+                        cur,                    &self.scratch.saved,    &query.gpu_buffer,      inputs,
+                        &weights[0].gpu_buffer, &weights[1].gpu_buffer, &weights[2].gpu_buffer,
+                    }, MixNorm{ .mix = params, .eps = self.d.eps });
+                    return;
+                }
+                break :blk inputs;
+            },
+        };
+        self.dispatch(cmd, .inkling_mix, grid, &.{ cur, &self.scratch.saved, &query.gpu_buffer, out }, params);
+        if (target == .normalized_inputs) {
+            for (target.normalized_inputs[0..queries], 0..) |weight, index| {
+                const input = &self.in[index];
+                self.norm(cmd, input, weight, input, count, 0);
+            }
+        }
     }
 
     fn control(self: *const ForwardInkling, cmd: *command.CudaCommand, weights: Controller, x: *const Buffer, index: usize, count: u32) void {
@@ -1073,7 +1111,8 @@ pub const ForwardInkling = struct {
         const kv = d.kv_heads * d.head_dim;
         const queries: u32 = if (local) 1 else 3;
         if (l.attn_query) |query| {
-            self.mix(cmd, &s.cur, query, &s.inputs, depth, count, queries, 0);
+            const target: MixOutput = if (with_message) .{ .raw = &s.inputs } else .{ .normalized_inputs = l.input_norms };
+            self.mix(cmd, &s.cur, query, target, depth, count, queries, 0);
         } else {
             self.copy(cmd, &s.cur, &self.in[0], count * d.hidden);
             if (!local) {
@@ -1086,9 +1125,11 @@ pub const ForwardInkling = struct {
             self.copy(cmd, &self.in[0], &self.in[2], count * d.hidden);
         }
         const distinct = !local or with_message;
-        for (0..if (distinct) @as(usize, 3) else 1) |i| {
-            if (with_message) self.control(cmd, l.loop.?.controls[i], &self.in[i], i, count);
-            self.norm(cmd, &self.in[i], l.input_norms[i], &self.in[i], count, 0);
+        if (with_message or l.attn_query == null) {
+            for (0..if (distinct) @as(usize, 3) else 1) |i| {
+                if (with_message) self.control(cmd, l.loop.?.controls[i], &self.in[i], i, count);
+                self.norm(cmd, &self.in[i], l.input_norms[i], &self.in[i], count, 0);
+            }
         }
         const query = [_]Projection{
             .{ .weight = l.q, .out = &s.q },
@@ -1112,7 +1153,7 @@ pub const ForwardInkling = struct {
         }
         self.finishAttentionInputs(cmd, l, cache, local, count);
         const tiles = if (local) @min(tile_budget, groups(d.window, attn_tile)) else tile_budget;
-        const params = Attention{
+        var params = Attention{
             .dim = d.head_dim,
             .heads = d.heads,
             .kv_heads = d.kv_heads,
@@ -1122,13 +1163,29 @@ pub const ForwardInkling = struct {
             .rel_extent = if (local) d.window else d.relative_extent,
             .tiles = tiles,
         };
-        self.dispatch(cmd, .inkling_attention, .{ d.heads, count, tiles }, &.{
-            &s.q,            &s.relative, &l.rel_bias.gpu_buffer, &cache.k, &cache.v,
-            &s.attn_partial, &s.tokens,   &s.sink,                &s.gate,  &s.attention,
-        }, params);
-        if (tiles > 1) self.dispatch(cmd, .inkling_attention_merge, .{ d.heads, count, 1 }, &.{
-            &s.attn_partial, &s.sink, &s.gate, &s.attention,
-        }, params);
+        // Consume one panel before storing the next panel's keys and values.
+        // This keeps both the sliding cache and the partials sized for 64 rows.
+        var first: u32 = 0;
+        while (first < count) {
+            const rows = @min(prefill_panel, count - first);
+            if (count != 1) self.dispatch(cmd, .inkling_kv, .{ d.kv_heads, rows, 1 }, &.{ &s.k, &s.v, &cache.k, &cache.v, &s.tokens }, KvWrite{
+                .dim = d.head_dim,
+                .heads = d.kv_heads,
+                .capacity = cache.capacity,
+                .clip = d.qk_clip,
+                .eps = d.eps,
+                .first_row = first,
+            });
+            params.first_row = first;
+            self.dispatch(cmd, .inkling_attention, .{ d.heads, rows, tiles }, &.{
+                &s.q,            &s.relative, &l.rel_bias.gpu_buffer, &cache.k, &cache.v,
+                &s.attn_partial, &s.tokens,   &s.sink,                &s.gate,  &s.attention,
+            }, params);
+            if (tiles > 1) self.dispatch(cmd, .inkling_attention_merge, .{ d.heads, rows, 1 }, &.{
+                &s.attn_partial, &s.sink, &s.gate, &s.attention,
+            }, params);
+            first += rows;
+        }
         self.project(cmd, l.output, &s.attention, &s.attn_raw, count);
         self.conv(cmd, cache, &s.attn_raw, l.attn_post, null, if (block_start) null else &s.cur, &s.attn_hidden, 2 * kv, count);
     }
@@ -1175,21 +1232,17 @@ pub const ForwardInkling = struct {
             .limit = d.relative_clip,
             .alpha = alpha,
         });
-        self.dispatch(cmd, .inkling_kv, .{ d.kv_heads, count, 1 }, &.{ &s.k, &s.v, &cache.k, &cache.v, &s.tokens }, KvWrite{
-            .dim = d.head_dim,
-            .heads = d.kv_heads,
-            .capacity = cache.capacity,
-            .clip = d.qk_clip,
-            .eps = d.eps,
-        });
     }
 
     fn ffn(self: *const ForwardInkling, cmd: *command.CudaCommand, l: *const Layer, cache: *const Cache, depth: Depth, with_message: bool, count: u32) void {
         const d = self.d;
         const s = &self.scratch;
-        self.mix(cmd, &s.attn_hidden, l.ffn_query, &s.inputs, depth, count, 1, 0);
-        if (with_message) self.control(cmd, l.loop.?.controls[3], &self.in[0], 3, count);
-        self.norm(cmd, &self.in[0], l.ffn_norm, &self.in[0], count, 0);
+        const target: MixOutput = if (with_message) .{ .raw = &s.inputs } else .{ .normalized_inputs = @splat(l.ffn_norm) };
+        self.mix(cmd, &s.attn_hidden, l.ffn_query, target, depth, count, 1, 0);
+        if (with_message) {
+            self.control(cmd, l.loop.?.controls[3], &self.in[0], 3, count);
+            self.norm(cmd, &self.in[0], l.ffn_norm, &self.in[0], count, 0);
+        }
         self.project(cmd, l.router, &self.in[0], &s.route_logits, count);
         self.dispatch(cmd, .inkling_route, .{ count, 1, 1 }, &.{
             &s.route_logits, if (l.router_bias) |bias| &bias.gpu_buffer else &s.route_logits, &s.route_ids, &s.route_weights,

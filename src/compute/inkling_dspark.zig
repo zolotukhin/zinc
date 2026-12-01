@@ -22,7 +22,6 @@ const d_kv = d_kv_heads * d_head;
 const d_rank = 256;
 const draft_layers = 3;
 const target_taps = [_]u32{ 5, 23, 41, 48 };
-const target_batch = 64;
 const block_rows = 8;
 pub const max_drafts = block_rows - 1;
 const attn_tile = 128;
@@ -236,7 +235,7 @@ const Scratch = struct {
     candidates: Buffer = empty,
     tokens: Buffer = empty,
 
-    fn init(ctx: ?*shim.CudaCtx, max_ctx: u32, vocab: u32) !Scratch {
+    fn init(ctx: ?*shim.CudaCtx, max_ctx: u32, vocab: u32, target_batch: u32) !Scratch {
         const fp = @sizeOf(f32);
         const u = @sizeOf(u32);
         const sizes = .{
@@ -287,20 +286,21 @@ pub const Draft = struct {
     output: *const loader.LoadedTensor,
     vocab: u32,
     max_ctx: u32,
+    target_batch: u32,
     weights: Weights,
     scratch: Scratch,
     cache: [draft_layers]Cache = @splat(.{}),
     pipes: [kernel_fields.len]pipeline.CudaPipeline = @splat(empty_pipeline),
     position: u32 = 0,
 
-    pub fn init(allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx, path: []const u8, max_ctx: u32, vocab: u32, embed: *const loader.LoadedTensor, output: *const loader.LoadedTensor) !Draft {
+    pub fn init(allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx, path: []const u8, max_ctx: u32, vocab: u32, embed: *const loader.LoadedTensor, output: *const loader.LoadedTensor, target_batch: u32) !Draft {
         if (output.info.type_ != .q6_k or output.info.dims[0] != d_hidden or embed.info.dims[0] != d_hidden)
             return error.UnsupportedInklingDraftTarget;
         var weights = try Weights.load(allocator, ctx, path, vocab);
         errdefer weights.deinit();
-        var scratch = try Scratch.init(ctx, max_ctx, vocab);
+        var scratch = try Scratch.init(ctx, max_ctx, vocab, target_batch);
         errdefer scratch.deinit();
-        var self: Draft = .{ .ctx = ctx, .embed = embed, .output = output, .vocab = vocab, .max_ctx = max_ctx, .weights = weights, .scratch = scratch };
+        var self: Draft = .{ .ctx = ctx, .embed = embed, .output = output, .vocab = vocab, .max_ctx = max_ctx, .target_batch = target_batch, .weights = weights, .scratch = scratch };
         errdefer self.freePipesAndCache();
 
         for (&self.cache, 0..) |*cache, i| {
@@ -337,7 +337,7 @@ pub const Draft = struct {
         inline for (target_taps, 0..) |tap, i| {
             if (tap == visit) self.dispatch(cmd, .dspark_capture, .{ divCeil(d_hidden, 64), count, 1 }, &.{ source, &self.scratch.features }, Feature{
                 .width = d_hidden,
-                .stride = target_batch * d_hidden,
+                .stride = self.target_batch * d_hidden,
                 .index = i,
             });
         }
@@ -346,7 +346,7 @@ pub const Draft = struct {
     fn mix(self: *const Draft, cmd: *command.CudaCommand, w: *const Buffer, scale: *const Buffer, out: *const Buffer, first: u32, n: u32) void {
         self.dispatch(cmd, .dspark_feature_mix, .{ n, 1, 1 }, &.{ &self.scratch.features, w, scale, out }, FeatureMix{
             .width = d_hidden,
-            .stride = target_batch * d_hidden,
+            .stride = self.target_batch * d_hidden,
             .first = first,
             .eps = eps,
         });
@@ -386,7 +386,7 @@ pub const Draft = struct {
     }
 
     pub fn inject(self: *Draft, pos: u32, count: u32) !void {
-        if (count == 0 or count > target_batch or pos + count > self.max_ctx or (pos != 0 and pos != self.position))
+        if (count == 0 or count > self.target_batch or pos + count > self.max_ctx or (pos != 0 and pos != self.position))
             return error.NonContiguousDraftContext;
         const s = &self.scratch;
         var cmd = try command.beginCommand(self.ctx);

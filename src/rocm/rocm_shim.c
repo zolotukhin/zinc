@@ -655,14 +655,23 @@ void cuda_cublas_sgemm_strided_batched(CudaCtx* ctx, unsigned trans_a, unsigned 
     if (status != HIPBLAS_STATUS_SUCCESS) { ctx->execution_failed = 1; set_err("hipblasSgemmStridedBatched", "failed"); }
 }
 
-int rocm_try_sgemm(CudaCtx* ctx, unsigned rows, unsigned cols, unsigned count,
+int rocm_try_sgemm(CudaCtx* ctx, unsigned rows, unsigned cols, unsigned count, unsigned panel,
                    CudaBuf* weights, CudaBuf* input, CudaBuf* output) {
-    if (!ctx || !ctx->hipblas || !weights || !input || !output) return 0;
+    if (!ctx || !ctx->hipblas || !weights || !input || !output || !panel) return 0;
     const float one = 1.0f, zero = 0.0f;
-    return hipblasSgemm(ctx->hipblas, HIPBLAS_OP_T, HIPBLAS_OP_N, (int)rows, (int)count, (int)cols,
-                       &one, (const float*)weights->dptr, (int)cols,
-                       (const float*)input->dptr, (int)cols, &zero, (float*)output->dptr,
-                       (int)rows) == HIPBLAS_STATUS_SUCCESS;
+    // Keep the GEMM shape for each panel. The selected hipBLAS kernel and
+    // the order of FP32 accumulation can change with the number of columns.
+    unsigned first = 0;
+    while (first < count) {
+        const unsigned n = count - first < panel ? count - first : panel;
+        const float* x = (const float*)input->dptr + (size_t)first * cols;
+        float* y = (float*)output->dptr + (size_t)first * rows;
+        if (hipblasSgemm(ctx->hipblas, HIPBLAS_OP_T, HIPBLAS_OP_N, (int)rows, (int)n, (int)cols,
+                        &one, (const float*)weights->dptr, (int)cols, x, (int)cols, &zero, y,
+                        (int)rows) != HIPBLAS_STATUS_SUCCESS) return 0;
+        first += n;
+    }
+    return 1;
 }
 
 // ---- HIP graphs (decode capture/replay) -------------------------------------

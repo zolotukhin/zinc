@@ -493,27 +493,32 @@ struct Norm { unsigned width, offset; float eps; unsigned weighted; };
 // Inkling 2 Mini's normalizations share one native width. Keep the input
 // vectors in registers through the reduction to avoid re-reading the row.
 constexpr unsigned mini_width = 2304;
-__device__ __forceinline__ void norm_mini(const float* x, const float* weight, float* y, float eps) {
-    constexpr unsigned vectors = mini_width / 256;
-    const auto* in4 = reinterpret_cast<const float4*>(x);
+constexpr unsigned mini_vectors = mini_width / 256;
+__device__ __forceinline__ void store_norm_mini(const float4 (&values)[mini_vectors], float4 sum,
+                                                const float* weight, float* y, float eps) {
     const auto* w4 = reinterpret_cast<const float4*>(weight);
     auto* out4 = reinterpret_cast<float4*>(y);
-    float4 values[vectors];
-    float4 sum = {};
-    #pragma unroll
-    for (unsigned j = 0; j < vectors; ++j) {
-        values[j] = in4[threadIdx.x + j * 64];
-        accumulate4(values[j], values[j], sum);
-    }
     const float inv = rsqrtf(zinc_block_reduce_sum_all(sum4(sum)) / mini_width + eps);
     #pragma unroll
-    for (unsigned j = 0; j < vectors; ++j) {
+    for (unsigned j = 0; j < mini_vectors; ++j) {
         const unsigned i = threadIdx.x + j * 64;
         const float4 value = values[j];
         const float4 scale = weight ? w4[i] : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
         out4[i] = make_float4(value.x * inv * scale.x, value.y * inv * scale.y,
                               value.z * inv * scale.z, value.w * inv * scale.w);
     }
+}
+
+__device__ __forceinline__ void norm_mini(const float* x, const float* weight, float* y, float eps) {
+    const auto* in4 = reinterpret_cast<const float4*>(x);
+    float4 values[mini_vectors];
+    float4 sum = {};
+    #pragma unroll
+    for (unsigned j = 0; j < mini_vectors; ++j) {
+        values[j] = in4[threadIdx.x + j * 64];
+        accumulate4(values[j], values[j], sum);
+    }
+    store_norm_mini(values, sum, weight, y, eps);
 }
 
 extern "C" __global__ void inkling_norm(const float* x, const float* weight, float* y, Norm p) {
@@ -532,8 +537,27 @@ extern "C" __global__ void inkling_norm(const float* x, const float* weight, flo
 }
 
 struct Mix { unsigned hidden, capacity, first_token, blocks; unsigned block_ids[16]; };
+struct MixNorm { Mix mix; float eps; };
 
-extern "C" __global__ void inkling_mix(const float* current, const float* saved, const float* query, float* out, Mix p) {
+__device__ __forceinline__ float4 weighted_partial(float4 value, float inv, float weight) {
+    return make_float4(value.x * inv * weight, value.y * inv * weight,
+                       value.z * inv * weight, value.w * inv * weight);
+}
+
+__device__ __forceinline__ float4 mix_vector(const float4* current, const float4* saved, const float* weights,
+                                             unsigned token, unsigned width, unsigned i, float inv, const Mix& p) {
+    float4 result = weighted_partial(current[i], inv, weights[p.blocks]);
+    for (unsigned b = 0; b < p.blocks; ++b) {
+        const auto* bank = saved + (size_t(p.block_ids[b]) * p.capacity + token) * width;
+        const float w = weights[b];
+        accumulate4(bank[i], make_float4(w, w, w, w), result);
+    }
+    return result;
+}
+
+template<bool Normalize>
+__device__ __forceinline__ void mix_rows(const float* current, const float* saved, const float* query, float* out,
+                                        Mix p, const float* norm_weight, float eps) {
     const unsigned token = p.first_token + blockIdx.x;
     current += size_t(token) * p.hidden;
     query += size_t(blockIdx.y) * p.hidden;
@@ -588,22 +612,36 @@ extern "C" __global__ void inkling_mix(const float* current, const float* saved,
         for (unsigned b = 0; b <= p.blocks; ++b) weights[b] /= sum;
     }
     __syncthreads();
+    if constexpr (Normalize) {
+        const auto* current4 = reinterpret_cast<const float4*>(current);
+        const auto* saved4 = reinterpret_cast<const float4*>(saved);
+        constexpr unsigned width = mini_width / 4;
+        float4 values[mini_vectors];
+        #pragma unroll
+        for (unsigned j = 0; j < mini_vectors; ++j)
+            values[j] = weighted_partial(current4[threadIdx.x + j * 64], inv, weights[p.blocks]);
+        // Reuse each bank's address and weight across the thread's vectors.
+        for (unsigned b = 0; b < p.blocks; ++b) {
+            const auto* bank = saved4 + (size_t(p.block_ids[b]) * p.capacity + token) * width;
+            const float w = weights[b];
+            #pragma unroll
+            for (unsigned j = 0; j < mini_vectors; ++j)
+                accumulate4(bank[threadIdx.x + j * 64], make_float4(w, w, w, w), values[j]);
+        }
+        // Match the standalone RMSNorm's accumulation and reduction order.
+        float4 sum = {};
+        #pragma unroll
+        for (unsigned j = 0; j < mini_vectors; ++j) accumulate4(values[j], values[j], sum);
+        store_norm_mini(values, sum, norm_weight, out, eps);
+        return;
+    }
     if (p.hidden % 4 == 0) {
         const unsigned width = p.hidden / 4;
         const auto* current4 = reinterpret_cast<const float4*>(current);
+        const auto* saved4 = reinterpret_cast<const float4*>(saved);
         auto* output4 = reinterpret_cast<float4*>(out);
-        for (unsigned i = threadIdx.x; i < width; i += 64) {
-            const float4 v = current4[i];
-            float4 result = make_float4(v.x * inv * weights[p.blocks], v.y * inv * weights[p.blocks],
-                                        v.z * inv * weights[p.blocks], v.w * inv * weights[p.blocks]);
-            for (unsigned b = 0; b < p.blocks; ++b) {
-                const auto* bank = reinterpret_cast<const float4*>(saved) +
-                    (size_t(p.block_ids[b]) * p.capacity + token) * width;
-                const float w = weights[b];
-                accumulate4(bank[i], make_float4(w, w, w, w), result);
-            }
-            output4[i] = result;
-        }
+        for (unsigned i = threadIdx.x; i < width; i += 64)
+            output4[i] = mix_vector(current4, saved4, weights, token, width, i, inv, p);
         return;
     }
     for (unsigned i = threadIdx.x; i < p.hidden; i += 64) {
@@ -613,6 +651,16 @@ extern "C" __global__ void inkling_mix(const float* current, const float* saved,
         }
         out[i] = val;
     }
+}
+
+extern "C" __global__ void inkling_mix(const float* current, const float* saved, const float* query, float* out, Mix p) {
+    mix_rows<false>(current, saved, query, out, p, nullptr, 0.0f);
+}
+
+extern "C" __global__ void inkling_mix_norm(const float* current, const float* saved, const float* query, float* out,
+        const float* weight0, const float* weight1, const float* weight2, MixNorm p) {
+    const float* weight = blockIdx.y == 0 ? weight0 : blockIdx.y == 1 ? weight1 : weight2;
+    mix_rows<true>(current, saved, query, out, p.mix, weight, p.eps);
 }
 
 struct PairNorm { unsigned hidden; };
@@ -746,13 +794,15 @@ extern "C" __global__ void inkling_clip(float* x, const float* weights, const un
 struct KvWrite {
     unsigned dim, heads, capacity;
     float clip, eps;
+    unsigned first_row;
 };
 extern "C" __global__ void inkling_kv(
         const float* k, const float* v, __half* key_cache, __half* val_cache,
         const unsigned* step, KvWrite p) {
     const unsigned width = p.dim * p.heads;
-    const size_t input = size_t(blockIdx.y) * width + blockIdx.x * p.dim;
-    const size_t output = size_t((step[0] + blockIdx.y) % p.capacity) * width + blockIdx.x * p.dim;
+    const unsigned row = p.first_row + blockIdx.y;
+    const size_t input = size_t(row) * width + blockIdx.x * p.dim;
+    const size_t output = size_t((step[0] + row) % p.capacity) * width + blockIdx.x * p.dim;
     float sum_k = 0.0f, sum_v = 0.0f;
     for (unsigned i = threadIdx.x; i < p.dim; i += 64) {
         sum_k = fmaf(k[input + i], k[input + i], sum_k);
@@ -833,24 +883,26 @@ extern "C" __global__ void inkling_qkv_decode(
 
 constexpr unsigned attention_tile = 128;
 struct Attention {
-    unsigned dim, heads, kv_heads, capacity, window, rel_dim, rel_extent, tiles;
+    unsigned dim, heads, kv_heads, capacity, window, rel_dim, rel_extent, tiles, first_row;
 };
 
 extern "C" __global__ void inkling_attention(
         const float* q, const float* rel, const float* bias, const __half* keys, const __half* values,
         float* partial, const unsigned* step, const float* sink, const float* gate, float* output, Attention p) {
     const unsigned head = blockIdx.x;
-    const unsigned query_pos = step[0] + blockIdx.y;
+    const unsigned row = p.first_row + blockIdx.y;
+    const unsigned query_pos = step[0] + row;
     const unsigned history = p.window ? min(p.window, query_pos + 1) : query_pos + 1;
     const unsigned first = query_pos + 1 - history + blockIdx.z * attention_tile;
     const unsigned len = first <= query_pos ? min(attention_tile, query_pos + 1 - first) : 0;
     const unsigned kv_head = head / (p.heads / p.kv_heads);
     const unsigned kv_width = p.dim * p.kv_heads;
-    const size_t query_idx = size_t(blockIdx.y) * p.heads + head;
+    const size_t query_idx = size_t(row) * p.heads + head;
+    const size_t partial_idx = size_t(blockIdx.y) * p.heads + head;
     const unsigned lane = threadIdx.x & 15;
     q += query_idx * p.dim;
     rel += query_idx * p.rel_dim;
-    partial += (query_idx * p.tiles + blockIdx.z) * (p.dim + 2);
+    partial += (partial_idx * p.tiles + blockIdx.z) * (p.dim + 2);
     if (!len) {
         if (threadIdx.x == 0) { partial[p.dim] = negative_infinity; partial[p.dim + 1] = 0.0f; }
         return;
@@ -938,8 +990,9 @@ extern "C" __global__ void inkling_attention(
 
 extern "C" __global__ void inkling_attention_merge(
         const float* partial, const float* sink, const float* gate, float* out, Attention p) {
-    const size_t query_idx = size_t(blockIdx.y) * p.heads + blockIdx.x;
-    partial += query_idx * p.tiles * (p.dim + 2);
+    const size_t partial_idx = size_t(blockIdx.y) * p.heads + blockIdx.x;
+    const size_t query_idx = size_t(p.first_row + blockIdx.y) * p.heads + blockIdx.x;
+    partial += partial_idx * p.tiles * (p.dim + 2);
     unsigned stride = p.dim + 2;
     __shared__ float maximum, inv_mass;
     if (threadIdx.x == 0) {

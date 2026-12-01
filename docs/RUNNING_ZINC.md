@@ -57,6 +57,17 @@ Select MTP in browser chat or set `enable_mtp: true` on an API request.
 Use `ZINC_INKLING_DSPARK_DEFAULT=1` to enable it by default or to use it for
 terminal prompts. [Comparison with llama.cpp and long-context measurements](/blog/2026-11-26-inkling-2-mini-amd-rx-9070-xt-radeon-ai-pro-r9700-benchmarks/).
 
+### Use larger prefill batches on ROCm
+
+In a current source build, set `ZINC_INKLING_PREFILL_BATCH=128` to process long
+prompts in 128-token batches. The default batch is 64. The option uses packed
+Q8 activations and allocates additional projection scratch space.
+
+```bash
+ZINC_INKLING_PREFILL_BATCH=128 \
+  zinc chat --model-id inkling-2-mini-q4-0 --context 8192 --parallel 1
+```
+
 ## Terminal prompts
 
 Run one prompt and exit:
