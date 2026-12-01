@@ -198,6 +198,18 @@ extern "C" __global__ void inkling_quantize(const float* x, Q8Block* y, Quantize
     pack_q8(value, y + size_t(blockIdx.y) * (p.cols / 32) + chunk);
 }
 
+struct QuantizeInputs { unsigned cols, tokens, stride, first_input; };
+
+extern "C" __global__ void inkling_quantize_inputs(const float* x, Q8Block* y, QuantizeInputs p) {
+    const unsigned chunk = blockIdx.x * 2 + threadIdx.x / 32;
+    const unsigned blocks = p.cols / 32;
+    if (chunk >= blocks) return;
+    const unsigned lane = threadIdx.x & 31;
+    const auto* input = x + size_t(p.first_input + blockIdx.z) * p.stride;
+    const float value = input[size_t(blockIdx.y) * p.cols + chunk * 32 + lane];
+    pack_q8(value, y + (size_t(blockIdx.z) * p.tokens + blockIdx.y) * blocks + chunk);
+}
+
 __device__ __forceinline__ int inkling_signed_nibbles(unsigned packed) {
     const unsigned x = (packed & 0x0f0f0f0fu) ^ 0x08080808u;
     return static_cast<int>(x | (x & 0x08080808u) * 30u);
@@ -361,11 +373,11 @@ extern "C" __global__ void inkling_q4_0_q8_shared4(
 struct ProjectionRegion {
     const unsigned char* weights;
     float* output;
-    unsigned rows, end_group;
+    unsigned rows, end_group, input_block_offset;
 };
 
 struct SharedQ4 {
-    ProjectionRegion regions[6];
+    ProjectionRegion regions[8];
     unsigned cols, count, tokens;
 };
 
@@ -378,11 +390,12 @@ __device__ __forceinline__ void shared_q4_projections(const Q8Block* x, const Sh
         if (blockIdx.x < projection.end_group) {
             const unsigned row = (blockIdx.x - start) * 4 + threadIdx.x / 16;
             if (row >= projection.rows) return;
+            const auto* input = x + projection.input_block_offset;
             if constexpr (Verify) {
-                packed_q4_rows4<false>(projection.weights, x, nullptr, nullptr, projection.output,
+                packed_q4_rows4<false>(projection.weights, input, nullptr, nullptr, projection.output,
                                        MatrixTile{projection.rows, p.cols, p.tokens, 0, 0, 0}, row);
             } else {
-                const float sum = packed_q4_dot<false>(projection.weights, x, row, p.cols / 32);
+                const float sum = packed_q4_dot<false>(projection.weights, input, row, p.cols / 32);
                 if ((threadIdx.x & 15) == 0) projection.output[row] = sum;
             }
             return;

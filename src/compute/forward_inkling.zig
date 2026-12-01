@@ -21,6 +21,7 @@ const Weight = *const loader.LoadedTensor;
 const Layout = inkling.Layout;
 const empty_buffer = Buffer{ .handle = null, .size = 0 };
 const threads = 64;
+const q8_block_bytes = 36;
 const batch = 64;
 const attn_tile = 128;
 const logit_partials = 128;
@@ -40,6 +41,7 @@ const Kernel = enum {
     inkling_experts4,
     inkling_f32_decode,
     inkling_quantize,
+    inkling_quantize_inputs,
     inkling_repack_q4,
     inkling_q4_0_q8,
     inkling_q4_shared_input,
@@ -75,12 +77,13 @@ const kernel_fields = @typeInfo(Kernel).@"enum".field_names;
 const empty_pipeline = pipeline.CudaPipeline{ .handle = null, .max_threads = 0, .shared_mem = 0 };
 
 const Matrix = extern struct { rows: u32, cols: u32, kind: u32, routes: u32, per_route: u32, blocked: u32 = 0 };
-const ProjectionRegion = extern struct { weights: u64, output: u64, rows: u32, end_group: u32 };
-const SharedQ4 = extern struct { regions: [6]ProjectionRegion, cols: u32, count: u32, tokens: u32 };
+const ProjectionRegion = extern struct { weights: u64, output: u64, rows: u32, end_group: u32, input_block_offset: u32 };
+const SharedQ4 = extern struct { regions: [8]ProjectionRegion, cols: u32, count: u32, tokens: u32 };
 const MatrixTile = extern struct { rows: u32, cols: u32, count: u32, routes: u32, per_route: u32, blocked: u32 };
 const Repack = extern struct { blocks: u32 };
 const ExpertOrder = extern struct { count: u32, used: u32, experts: u32, stride: u32, padded: u32 };
 const Quantize = extern struct { cols: u32 };
+const QuantizeInputs = extern struct { cols: u32, tokens: u32, stride: u32, first_input: u32 };
 const Dmmv = extern struct { rows: u32, cols: u32, weights_offset: u32 = 0, input_offset: u32 = 0, output_offset: u32 = 0, accum: u32 = 0 };
 const Embed = extern struct { hidden: u32, kind: u32 };
 const Norm = extern struct { width: u32, offset: u32, eps: f32, weighted: u32 };
@@ -365,7 +368,7 @@ const Scratch = struct {
             .logits = @as(usize, d.vocab) * 4,
             .candidates = logit_partials * 2 * 4,
             .next = 4,
-            .q8 = if (q8) @as(usize, batch) * @max(d.hidden, d.heads * d.head_dim, d.active * d.expert_width) / 32 * 36 else 0,
+            .q8 = if (q8) @as(usize, batch) * @max(d.hidden, d.heads * d.head_dim, d.active * d.expert_width) / 32 * q8_block_bytes else 0,
         };
         var self: Scratch = .{};
         errdefer self.deinit();
@@ -937,11 +940,10 @@ pub const ForwardInkling = struct {
         self.matrix(cmd, w, x, y, @intCast(w.info.dims[1]), count, 0, false, 0);
     }
 
-    fn projectSharedInput(self: *const ForwardInkling, cmd: *command.CudaCommand, x: *const Buffer, projects: []const Projection, count: u32) void {
-        const grouped = self.verifying and self.verification.?.mode == .grouped;
-        if (self.use_q8 and (grouped or (count == 1 and !self.verifying)) and
-            self.projectSharedQ4(cmd, x, projects, count, grouped)) return;
+    fn projectSharedInput(self: *const ForwardInkling, cmd: *command.CudaCommand, input: usize, projects: []const Projection, count: u32) void {
+        if (self.projectSharedQ4(cmd, input, &.{projects}, count)) return;
 
+        const x = &self.in[input];
         var prepared = false;
         for (projects) |p| {
             if (self.use_q8 and (count == 1 or count >= 8 or self.verifying) and p.weight.info.type_ == .q4_0) {
@@ -963,28 +965,42 @@ pub const ForwardInkling = struct {
         }
     }
 
-    fn projectSharedQ4(self: *const ForwardInkling, cmd: *command.CudaCommand, x: *const Buffer, projects: []const Projection, count: u32, grouped: bool) bool {
+    fn projectSharedQ4(self: *const ForwardInkling, cmd: *command.CudaCommand, first_input: usize, input_groups: []const []const Projection, count: u32) bool {
+        const grouped = self.verifying and self.verification.?.mode == .grouped;
+        if (!self.use_q8 or (!grouped and (count != 1 or self.verifying))) return false;
+
         var params: SharedQ4 = std.mem.zeroes(SharedQ4);
-        if (projects.len < 2 or projects.len > params.regions.len) return false;
-        params.cols = @intCast(projects[0].weight.info.dims[0]);
-        params.count = @intCast(projects.len);
+        params.cols = self.d.hidden;
         params.tokens = count;
+        const input_blocks = count * (params.cols / 32);
+        if (input_groups.len * input_blocks * q8_block_bytes > self.scratch.q8.size) return false;
 
         var end_group: u32 = 0;
-        for (projects, params.regions[0..projects.len]) |projection, *region| {
-            const info = projection.weight.info;
-            if (info.type_ != .q4_0 or info.dims[0] != params.cols) return false;
-            const rows: u32 = @intCast(info.dims[1]);
-            end_group += groups(rows, 4);
-            region.* = .{
-                .weights = projection.weight.gpu_buffer.devicePtr(),
-                .output = projection.out.devicePtr(),
-                .rows = rows,
-                .end_group = end_group,
-            };
+        for (input_groups, 0..) |projects, input_index| {
+            for (projects) |projection| {
+                const info = projection.weight.info;
+                if (info.type_ != .q4_0 or info.dims[0] != params.cols or params.count == params.regions.len) return false;
+                const rows: u32 = @intCast(info.dims[1]);
+                end_group += groups(rows, 4);
+                params.regions[params.count] = .{
+                    .weights = projection.weight.gpu_buffer.devicePtr(),
+                    .output = projection.out.devicePtr(),
+                    .rows = rows,
+                    .end_group = end_group,
+                    .input_block_offset = @as(u32, @intCast(input_index)) * input_blocks,
+                };
+                params.count += 1;
+            }
         }
+        if (params.count < 2) return false;
 
-        self.packQ8(cmd, x, params.cols, count);
+        if (input_groups.len == 1) {
+            self.packQ8(cmd, &self.in[first_input], params.cols, count);
+        } else {
+            self.dispatch(cmd, .inkling_quantize_inputs, .{ groups(params.cols, threads), count, @intCast(input_groups.len) }, &.{
+                &self.scratch.inputs, &self.scratch.q8,
+            }, QuantizeInputs{ .cols = params.cols, .tokens = count, .stride = batch * self.d.hidden, .first_input = @intCast(first_input) });
+        }
         const kernel: Kernel = if (grouped) .inkling_q4_verify_shared_input else .inkling_q4_shared_input;
         self.dispatch(cmd, kernel, .{ end_group, if (grouped) groups(count, 4) else 1, 1 }, &.{&self.scratch.q8}, params);
         return true;
@@ -1083,14 +1099,16 @@ pub const ForwardInkling = struct {
         const key_projection: Projection = .{ .weight = l.k, .out = &s.k_raw };
         const value_projection: Projection = .{ .weight = l.v, .out = &s.v_raw };
         if (distinct) {
-            self.projectSharedInput(cmd, &self.in[0], &query, count);
             const key = [_]Projection{ key_projection, .{ .weight = l.k_conv_proj orelse l.k, .out = &s.k_taps } };
             const value = [_]Projection{ value_projection, .{ .weight = l.v_conv_proj orelse l.v, .out = &s.v_taps } };
-            self.projectSharedInput(cmd, &self.in[1], key[0..if (local) 1 else 2], count);
-            self.projectSharedInput(cmd, &self.in[2], value[0..if (local) 1 else 2], count);
+            const projection_count = if (local) @as(usize, 1) else 2;
+            const input_groups = [_][]const Projection{ &query, key[0..projection_count], value[0..projection_count] };
+            if (!self.projectSharedQ4(cmd, 0, &input_groups, count)) {
+                for (input_groups, 0..) |projections, input| self.projectSharedInput(cmd, input, projections, count);
+            }
         } else {
             const all = query ++ [_]Projection{ key_projection, value_projection };
-            self.projectSharedInput(cmd, &self.in[0], &all, count);
+            self.projectSharedInput(cmd, 0, &all, count);
         }
         self.finishAttentionInputs(cmd, l, cache, local, count);
         const tiles = if (local) @min(tile_budget, groups(d.window, attn_tile)) else tile_budget;
