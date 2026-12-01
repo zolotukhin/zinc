@@ -21,7 +21,8 @@
     "prefill_panels": "d55a408bfe188e966f1cccd513e9ccda7604d5a0",
     "parallel_short_convolution": "fe0b4615dde6e572d0a5d4d979f7407821cf9963",
     "compiler": "Zig 0.17.1",
-    "optimize": "ReleaseFast"
+    "optimize": "ReleaseFast",
+    "batched_loop_controllers": "e8a3bd1b12d34833b6335a7e436f165fcc54ccf8"
   },
   "protocol": {
     "engines": [
@@ -39,7 +40,9 @@
   },
   "validation": {
     "convolution_response_pairs_identical": 84,
-    "convolution_kernel_cases_passed": 22
+    "convolution_kernel_cases_passed": 22,
+    "controller_response_pairs_identical": 56,
+    "controller_kernel_cases_passed": 11
   },
   "experiments": [
     {
@@ -373,6 +376,140 @@
           "decode_tps": [
             75.95,
             75.89
+          ]
+        }
+      ]
+    },
+    {
+      "change": "Batched loop controllers",
+      "dspark": false,
+      "context_tokens": 16384,
+      "prefill_batch": [
+        64,
+        64
+      ],
+      "binary_sha256": [
+        "e83898d336d8ff79726b3f364175bd40c71d969602b84ff9a7c805801c7eceba",
+        "99de44b79875268d132d0d794fb75fd5dd7b43570ddbf3e8edeba518c193c3d3"
+      ],
+      "workloads": [
+        {
+          "id": "short",
+          "prompt": "Short explanation",
+          "prompt_tokens": 35,
+          "prefill_tps": [
+            575.17,
+            569.01
+          ],
+          "decode_tps": [
+            71.75,
+            79.52
+          ]
+        },
+        {
+          "id": "code-review",
+          "prompt": "Code review",
+          "prompt_tokens": 187,
+          "prefill_tps": [
+            906.93,
+            908.8
+          ],
+          "decode_tps": [
+            68.77,
+            76.53
+          ]
+        },
+        {
+          "id": "incident-1k",
+          "prompt": "Incident analysis",
+          "prompt_tokens": 1241,
+          "prefill_tps": [
+            813.9,
+            820.1
+          ],
+          "decode_tps": [
+            65.35,
+            71.97
+          ]
+        },
+        {
+          "id": "incident-long",
+          "prompt": "Long incident analysis",
+          "prompt_tokens": 5676,
+          "prefill_tps": [
+            744.06,
+            746.11
+          ],
+          "decode_tps": [
+            62.54,
+            68.62
+          ]
+        }
+      ]
+    },
+    {
+      "change": "Batched loop controllers",
+      "dspark": true,
+      "context_tokens": 8192,
+      "prefill_batch": [
+        64,
+        64
+      ],
+      "binary_sha256": [
+        "e83898d336d8ff79726b3f364175bd40c71d969602b84ff9a7c805801c7eceba",
+        "99de44b79875268d132d0d794fb75fd5dd7b43570ddbf3e8edeba518c193c3d3"
+      ],
+      "workloads": [
+        {
+          "id": "short",
+          "prompt": "Short explanation",
+          "prompt_tokens": 35,
+          "prefill_tps": [
+            579.68,
+            564.47
+          ],
+          "decode_tps": [
+            75.64,
+            77.98
+          ]
+        },
+        {
+          "id": "code-review",
+          "prompt": "Code review",
+          "prompt_tokens": 187,
+          "prefill_tps": [
+            911.22,
+            906.48
+          ],
+          "decode_tps": [
+            90.97,
+            93.95
+          ]
+        },
+        {
+          "id": "incident-1k",
+          "prompt": "Incident analysis",
+          "prompt_tokens": 1241,
+          "prefill_tps": [
+            814.36,
+            814.51
+          ],
+          "decode_tps": [
+            87.22,
+            90.03
+          ]
+        },
+        {
+          "id": "incident-long",
+          "prompt": "Long incident analysis",
+          "prompt_tokens": 5676,
+          "prefill_tps": [
+            741.94,
+            740.39
+          ],
+          "decode_tps": [
+            75.73,
+            78.12
           ]
         }
       ]

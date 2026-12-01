@@ -69,12 +69,21 @@ try {
   assert.equal(new URL(dataset.distribution.contentUrl).pathname, '/zinc/benchmarks.json');
 
   await page.getByRole('link', { name: 'Inkling 2 Mini RX 9070 XT follow-up' }).click();
-  await page.getByRole('heading', { name: 'Inkling 2 Mini prefill follow-up' }).waitFor();
+  await page.getByRole('heading', { name: 'Inkling 2 Mini ROCm follow-up' }).waitFor();
   const followUp = page.getByRole('region', {
-    name: 'Inkling 2 Mini prefill follow-up',
+    name: 'Inkling 2 Mini ROCm follow-up',
     exact: true,
   });
-  assert.match(await followUp.innerText(), /925\.37 tok\/s.*915\.74 tok\/s/s);
+  const followUpText = await followUp.innerText();
+  assert.match(followUpText, /925\.37 tok\/s.*915\.74 tok\/s/s);
+  const controllerRuns = inklingPrefill.experiments.filter(
+    ({ change }) => change === 'Batched loop controllers',
+  );
+  assert.equal(controllerRuns.length, 2);
+  for (const run of controllerRuns) {
+    const incident = run.workloads.find(({ id }) => id === 'incident-long')!;
+    assert.ok(followUpText.includes(`${formatNumber(incident.decode_tps[1], 2)} tok/s`));
+  }
   const rawLink = await followUp
     .getByRole('link', { name: 'All four prompts, build IDs and GGUF hashes' })
     .getAttribute('href');
