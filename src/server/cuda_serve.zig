@@ -163,6 +163,7 @@ pub const ReqChannel = struct {
     /// completion; the HTTP handler reads them after `finished` is observed.
     prefill_tokens: u64 = 0,
     prefill_wall_ns: u64 = 0,
+    prefill_includes_draft_priming: bool = false,
     decode_tokens: u64 = 0,
     decode_wall_ns: u64 = 0,
 };
@@ -373,11 +374,12 @@ pub const ServeEngine = struct {
         self.cond.broadcast();
     }
 
-    fn recordPrefillTiming(self: *ServeEngine, id: u64, tokens: usize, wall_ns: u64) void {
+    fn recordPrefillTiming(self: *ServeEngine, id: u64, tokens: usize, wall_ns: u64, includes_draft_priming: bool) void {
         self.mutex.lock();
         if (self.registry.get(id)) |chan| {
             chan.prefill_tokens += @intCast(tokens);
             chan.prefill_wall_ns += wall_ns;
+            chan.prefill_includes_draft_priming = includes_draft_priming;
         }
         self.mutex.unlock();
     }
@@ -511,7 +513,8 @@ pub const ServeEngine = struct {
             _ = self.prefill_wall_ns.fetchAdd(elapsed, .monotonic);
             const computed_tokens = self.fwd.computedPrefillTokens(req.prompt_tokens.len);
             _ = self.prefill_tokens.fetchAdd(computed_tokens, .monotonic);
-            self.recordPrefillTiming(id, computed_tokens, elapsed);
+            // The timer covers both the target prompt and the completed draft priming.
+            self.recordPrefillTiming(id, computed_tokens, elapsed, true);
         }
         req.transition(.decoding) catch {};
         var context = MtpDecodeContext(@TypeOf(q.*)){ .engine = self, .q = q, .slot_id = slot_id, .timer = timer_opt };
@@ -653,7 +656,7 @@ pub const ServeEngine = struct {
                         const elapsed = tm.read() - pf_t0;
                         _ = self.prefill_wall_ns.fetchAdd(elapsed, .monotonic);
                         _ = self.prefill_tokens.fetchAdd(computed_tokens, .monotonic);
-                        self.recordPrefillTiming(req.id, computed_tokens, elapsed);
+                        self.recordPrefillTiming(req.id, computed_tokens, elapsed, false);
                     }
                     req.appendToken(tok) catch {
                         self.failSlot(slot_id);
@@ -684,7 +687,7 @@ pub const ServeEngine = struct {
                             const elapsed = tm.read() - pf_t0;
                             _ = self.prefill_wall_ns.fetchAdd(elapsed, .monotonic);
                             _ = self.prefill_tokens.fetchAdd(np, .monotonic);
-                            self.recordPrefillTiming(req.id, np, elapsed);
+                            self.recordPrefillTiming(req.id, np, elapsed, false);
                         }
                         req.appendToken(tok) catch {
                             self.failSlot(slot_id);

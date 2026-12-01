@@ -7686,7 +7686,8 @@
           "max_tokens": 96,
           "notes": [
             "DSpark uses the same Q8_0 drafter and a fixed five-token limit.",
-            "Both engines received the same pre-rendered Inkling final-answer prompt at thinking effort zero."
+            "Both engines received the same pre-rendered Inkling final-answer prompt at thinking effort zero.",
+            "Both ROCm prefill timers include prompt processing and DSpark draft priming."
           ],
           "prompt_mode": "raw",
           "quant": "Q4_0",
@@ -7700,8 +7701,9 @@
               ],
               "output_review": {
                 "on": {
-                  "note": "Drafting changed the greedy output in llama.cpp.",
-                  "tone": "caution"
+                  "note": "Greedy token IDs changed with DSpark in the recorded llama.cpp ROCm build.",
+                  "tone": "caution",
+                  "source_url": "/zinc/docs/benchmarking/#inkling-dspark-output-check"
                 }
               },
               "prompt": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>A teammate sent two local LLM benchmark screenshots with different tok/s numbers for the same model. Explain the likely causes in two short paragraphs, then give one concrete measurement rule.<|end_message|><|message_model|><|content_text|>",
@@ -7826,7 +7828,7 @@
                     81.7002768097323
                   ]
                 },
-                "prefill_timing_scope": "target-prefill"
+                "prefill_timing_scope": "target-and-draft-prefill"
               },
               "baseline": {
                 "name": "llama.cpp",
@@ -7956,8 +7958,9 @@
                 "note": "The captured preview does not show an obvious stop-token, control-token, or repetition failure."
               },
               "correctness_review": {
-                "note": "Drafting changed the greedy output in llama.cpp.",
-                "tone": "caution"
+                "note": "Greedy token IDs changed with DSpark in the recorded llama.cpp ROCm build.",
+                "tone": "caution",
+                "source_url": "/zinc/docs/benchmarking/#inkling-dspark-output-check"
               },
               "variants": {
                 "mtp_off": {
@@ -8343,8 +8346,9 @@
               ],
               "output_review": {
                 "on": {
-                  "note": "Drafting changed the greedy output in llama.cpp.",
-                  "tone": "caution"
+                  "note": "Greedy token IDs changed with DSpark in the recorded llama.cpp ROCm build.",
+                  "tone": "caution",
+                  "source_url": "/zinc/docs/benchmarking/#inkling-dspark-output-check"
                 }
               },
               "prompt": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>You are reviewing a small TypeScript helper in a production service.\nIdentify the bug, explain why it appears under concurrent requests, and provide a corrected version.\n\nFile: src/cache.ts\n```ts\nconst cache = new Map<string, string>();\nconst pending = new Map<string, Promise<string>>();\n\nexport async function getValue(key: string, load: () => Promise<string>) {\n  if (cache.has(key)) return cache.get(key)!;\n  if (pending.has(key)) return cache.get(key)!;\n\n  const task = load().then((value) => {\n    cache.set(key, value);\n    pending.delete(key);\n    return value;\n  });\n  pending.set(key, task);\n  return task;\n}\n```<|end_message|><|message_model|><|content_text|>",
@@ -8469,7 +8473,7 @@
                     159.84889694128807
                   ]
                 },
-                "prefill_timing_scope": "target-prefill"
+                "prefill_timing_scope": "target-and-draft-prefill"
               },
               "baseline": {
                 "name": "llama.cpp",
@@ -8599,8 +8603,9 @@
                 "note": "The captured preview does not show an obvious stop-token, control-token, or repetition failure."
               },
               "correctness_review": {
-                "note": "Drafting changed the greedy output in llama.cpp.",
-                "tone": "caution"
+                "note": "Greedy token IDs changed with DSpark in the recorded llama.cpp ROCm build.",
+                "tone": "caution",
+                "source_url": "/zinc/docs/benchmarking/#inkling-dspark-output-check"
               },
               "variants": {
                 "mtp_off": {
@@ -9107,7 +9112,7 @@
                     222.00935491500647
                   ]
                 },
-                "prefill_timing_scope": "target-prefill"
+                "prefill_timing_scope": "target-and-draft-prefill"
               },
               "baseline": {
                 "name": "llama.cpp",
@@ -9249,19 +9254,19 @@
                 "zinc_overall_seconds": 2.088865573325545,
                 "baseline_overall_seconds": 5.059605496062993,
                 "overall_basis": "phase_wall_time_v2",
-                "overall_comparable": false,
-                "overall_unavailable_reason": "MTP prefill timers cover different or unrecorded work; compare full HTTP latency.",
+                "overall_comparable": true,
+                "overall_unavailable_reason": null,
                 "pct_of_baseline": 162.02367647244097,
                 "delta_tps": 29.68279685031775,
                 "delta_pct": 62.02367647244097,
                 "leader": "zinc",
-                "prompt_pct_of_baseline": null,
+                "prompt_pct_of_baseline": 544.3863378214286,
                 "latency_pct_of_baseline": 41.638694468911005,
                 "latency_delta_ms": -2929.372497019358,
                 "end_to_end_pct_of_baseline": 240.16122809677358,
                 "end_to_end_delta_tps": 129.56755792954667,
-                "overall_pct_of_baseline": null,
-                "overall_delta_tps": null
+                "overall_pct_of_baseline": 242.21786029092956,
+                "overall_delta_tps": 130.42338424673443
               },
               "output_quality": {
                 "tone": "positive",
@@ -9652,8 +9657,9 @@
               ],
               "output_review": {
                 "on": {
-                  "note": "Drafting changed the greedy output in llama.cpp.",
-                  "tone": "caution"
+                  "note": "Greedy token IDs changed with DSpark in the recorded llama.cpp ROCm build.",
+                  "tone": "caution",
+                  "source_url": "/zinc/docs/benchmarking/#inkling-dspark-output-check"
                 }
               },
               "prompt": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Write an implementation plan for adding a stable benchmark preset to a local LLM CLI. Include the command shape, warmup policy, metrics to collect, failure handling, llama.cpp comparison, and how the site should display prefill, decode, latency, and overall prompt+decode throughput.<|end_message|><|message_model|><|content_text|>",
@@ -9778,7 +9784,7 @@
                     99.51371684656411
                   ]
                 },
-                "prefill_timing_scope": "target-prefill"
+                "prefill_timing_scope": "target-and-draft-prefill"
               },
               "baseline": {
                 "name": "llama.cpp",
@@ -9908,8 +9914,9 @@
                 "note": "The captured preview does not show an obvious stop-token, control-token, or repetition failure."
               },
               "correctness_review": {
-                "note": "Drafting changed the greedy output in llama.cpp.",
-                "tone": "caution"
+                "note": "Greedy token IDs changed with DSpark in the recorded llama.cpp ROCm build.",
+                "tone": "caution",
+                "source_url": "/zinc/docs/benchmarking/#inkling-dspark-output-check"
               },
               "variants": {
                 "mtp_off": {
@@ -10411,7 +10418,7 @@
                 81.7002768097323
               ]
             },
-            "prefill_timing_scope": "target-prefill"
+            "prefill_timing_scope": "target-and-draft-prefill"
           },
           "baseline": {
             "name": "llama.cpp",
@@ -15481,8 +15488,8 @@
         "average_prompt_tps": 1081.3133333333333,
         "average_end_to_end_tps": 140.1920564803784,
         "average_total_latency_ms": 2041.819521303599,
-        "compared_models": 2,
-        "average_pct_of_llama": 106.8628610803814
+        "compared_models": 3,
+        "average_pct_of_llama": 116.47615526541861
       }
     },
     {
@@ -23925,7 +23932,8 @@
           "max_tokens": 96,
           "notes": [
             "DSpark uses the same Q8_0 drafter and a fixed five-token limit.",
-            "Both engines received the same pre-rendered Inkling final-answer prompt at thinking effort zero."
+            "Both engines received the same pre-rendered Inkling final-answer prompt at thinking effort zero.",
+            "Both ROCm prefill timers include prompt processing and DSpark draft priming."
           ],
           "prompt_mode": "raw",
           "quant": "Q4_0",
@@ -23939,8 +23947,9 @@
               ],
               "output_review": {
                 "on": {
-                  "note": "Drafting changed the greedy output in llama.cpp.",
-                  "tone": "caution"
+                  "note": "Greedy token IDs changed with DSpark in the recorded llama.cpp ROCm build.",
+                  "tone": "caution",
+                  "source_url": "/zinc/docs/benchmarking/#inkling-dspark-output-check"
                 }
               },
               "prompt": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>A teammate sent two local LLM benchmark screenshots with different tok/s numbers for the same model. Explain the likely causes in two short paragraphs, then give one concrete measurement rule.<|end_message|><|message_model|><|content_text|>",
@@ -24065,7 +24074,7 @@
                     83.6091113437626
                   ]
                 },
-                "prefill_timing_scope": "target-prefill"
+                "prefill_timing_scope": "target-and-draft-prefill"
               },
               "baseline": {
                 "name": "llama.cpp",
@@ -24195,8 +24204,9 @@
                 "note": "The captured preview does not show an obvious stop-token, control-token, or repetition failure."
               },
               "correctness_review": {
-                "note": "Drafting changed the greedy output in llama.cpp.",
-                "tone": "caution"
+                "note": "Greedy token IDs changed with DSpark in the recorded llama.cpp ROCm build.",
+                "tone": "caution",
+                "source_url": "/zinc/docs/benchmarking/#inkling-dspark-output-check"
               },
               "variants": {
                 "mtp_off": {
@@ -24578,8 +24588,9 @@
               ],
               "output_review": {
                 "on": {
-                  "note": "Drafting changed the greedy output in llama.cpp.",
-                  "tone": "caution"
+                  "note": "Greedy token IDs changed with DSpark in the recorded llama.cpp ROCm build.",
+                  "tone": "caution",
+                  "source_url": "/zinc/docs/benchmarking/#inkling-dspark-output-check"
                 }
               },
               "prompt": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>You are reviewing a small TypeScript helper in a production service.\nIdentify the bug, explain why it appears under concurrent requests, and provide a corrected version.\n\nFile: src/cache.ts\n```ts\nconst cache = new Map<string, string>();\nconst pending = new Map<string, Promise<string>>();\n\nexport async function getValue(key: string, load: () => Promise<string>) {\n  if (cache.has(key)) return cache.get(key)!;\n  if (pending.has(key)) return cache.get(key)!;\n\n  const task = load().then((value) => {\n    cache.set(key, value);\n    pending.delete(key);\n    return value;\n  });\n  pending.set(key, task);\n  return task;\n}\n```<|end_message|><|message_model|><|content_text|>",
@@ -24704,7 +24715,7 @@
                     162.97838697598513
                   ]
                 },
-                "prefill_timing_scope": "target-prefill"
+                "prefill_timing_scope": "target-and-draft-prefill"
               },
               "baseline": {
                 "name": "llama.cpp",
@@ -24834,8 +24845,9 @@
                 "note": "The captured preview does not show an obvious stop-token, control-token, or repetition failure."
               },
               "correctness_review": {
-                "note": "Drafting changed the greedy output in llama.cpp.",
-                "tone": "caution"
+                "note": "Greedy token IDs changed with DSpark in the recorded llama.cpp ROCm build.",
+                "tone": "caution",
+                "source_url": "/zinc/docs/benchmarking/#inkling-dspark-output-check"
               },
               "variants": {
                 "mtp_off": {
@@ -25342,7 +25354,7 @@
                     225.7703179273484
                   ]
                 },
-                "prefill_timing_scope": "target-prefill"
+                "prefill_timing_scope": "target-and-draft-prefill"
               },
               "baseline": {
                 "name": "llama.cpp",
@@ -25484,19 +25496,19 @@
                 "zinc_overall_seconds": 2.052181279252896,
                 "baseline_overall_seconds": 8.65444362992126,
                 "overall_basis": "phase_wall_time_v2",
-                "overall_comparable": false,
-                "overall_unavailable_reason": "MTP prefill timers cover different or unrecorded work; compare full HTTP latency.",
+                "overall_comparable": true,
+                "overall_unavailable_reason": null,
                 "pct_of_baseline": 274.4896617952756,
                 "delta_tps": 50.43545056047515,
                 "delta_pct": 174.4896617952756,
                 "leader": "zinc",
-                "prompt_pct_of_baseline": null,
+                "prompt_pct_of_baseline": 962.9413750000001,
                 "latency_pct_of_baseline": 23.814547139753948,
                 "latency_delta_ms": -6571.061899070628,
                 "end_to_end_pct_of_baseline": 419.91140714604904,
                 "end_to_end_delta_tps": 172.10132019089218,
-                "overall_pct_of_baseline": null,
-                "overall_delta_tps": null
+                "overall_pct_of_baseline": 421.7192563549719,
+                "overall_delta_tps": 172.4868071618199
               },
               "output_quality": {
                 "tone": "positive",
@@ -25887,8 +25899,9 @@
               ],
               "output_review": {
                 "on": {
-                  "note": "Drafting changed the greedy output in llama.cpp.",
-                  "tone": "caution"
+                  "note": "Greedy token IDs changed with DSpark in the recorded llama.cpp ROCm build.",
+                  "tone": "caution",
+                  "source_url": "/zinc/docs/benchmarking/#inkling-dspark-output-check"
                 }
               },
               "prompt": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Write an implementation plan for adding a stable benchmark preset to a local LLM CLI. Include the command shape, warmup policy, metrics to collect, failure handling, llama.cpp comparison, and how the site should display prefill, decode, latency, and overall prompt+decode throughput.<|end_message|><|message_model|><|content_text|>",
@@ -26013,7 +26026,7 @@
                     101.57460871958097
                   ]
                 },
-                "prefill_timing_scope": "target-prefill"
+                "prefill_timing_scope": "target-and-draft-prefill"
               },
               "baseline": {
                 "name": "llama.cpp",
@@ -26143,8 +26156,9 @@
                 "note": "The captured preview does not show an obvious stop-token, control-token, or repetition failure."
               },
               "correctness_review": {
-                "note": "Drafting changed the greedy output in llama.cpp.",
-                "tone": "caution"
+                "note": "Greedy token IDs changed with DSpark in the recorded llama.cpp ROCm build.",
+                "tone": "caution",
+                "source_url": "/zinc/docs/benchmarking/#inkling-dspark-output-check"
               },
               "variants": {
                 "mtp_off": {
@@ -26646,7 +26660,7 @@
                 83.6091113437626
               ]
             },
-            "prefill_timing_scope": "target-prefill"
+            "prefill_timing_scope": "target-and-draft-prefill"
           },
           "baseline": {
             "name": "llama.cpp",
@@ -30665,8 +30679,8 @@
         "average_prompt_tps": 851.7325,
         "average_end_to_end_tps": 116.65301715237067,
         "average_total_latency_ms": 2327.2777547244914,
-        "compared_models": 3,
-        "average_pct_of_llama": 111.24642804390159
+        "compared_models": 4,
+        "average_pct_of_llama": 123.31728811524299
       }
     },
     {
@@ -36550,6 +36564,12 @@
   },
   "comparison_policy_review": {
     "reviewed_at": "2026-11-02T03:19:09.266037+00:00",
-    "note": "Comparison ratios require explicit matched MTP modes, compatible phase timing coverage, and passing recorded output controls. Raw historical measurements and dates remain unchanged; derived comparisons and aggregates are recalculated."
+    "note": "Comparison ratios require explicit matched MTP modes, compatible phase timing coverage, and passing recorded output controls. Raw historical measurements and dates remain unchanged; derived comparisons and aggregates are recalculated.",
+    "inkling_rocm_prefill": {
+      "reviewed_at": "2026-12-01T17:07:32.259Z",
+      "note": "The recorded Inkling DSpark prefill timers include target prompt processing and draft priming on both ROCm engines. The original timing samples were preserved.",
+      "zinc_source": "https://github.com/zolotukhin/zinc/blob/1b8673963937961095aee290d02a160e5049910c/src/server/cuda_serve.zig#L467-L516",
+      "llama_cpp_source": "https://github.com/ggml-org/llama.cpp/blob/5b1ba66b59ef0e53d614ef525e6c1541855d3ca2/tools/server/server-context.cpp#L4726-L4860"
+    }
   }
 }

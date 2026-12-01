@@ -5,6 +5,7 @@ import CommitReference from './CommitReference.astro';
 import type { BenchmarkRecord } from '../../lib/benchmark-view';
 import { buildBreadcrumbList } from '../../lib/structured-data';
 import benchmarkData from '../../data/zinc-performance.json';
+import inklingPrefill from '../../data/inkling-rx9070xt-prefill.json';
 import {
   aggregate, backendLabel, barWidth, formatDate, formatNumber, formatRatio,
   hasMtpVariants, metric, overallRatio, phaseSeconds, platformLabel, promptParity,
@@ -21,7 +22,7 @@ const rank = (id: string) => order.includes(id) ? order.indexOf(id) : order.leng
 const targets = ([...benchmarkData.targets] as BenchmarkRecord[]).sort((a, b) => rank(a.id) - rank(b.id));
 const measurementDates = targets.flatMap((target) => [target.generated_at, ...target.models.flatMap((model) => [model.generated_at, ...scenarios(model).flatMap((scenario) => [scenario.measured_at, ...Object.values(scenario.variants ?? {}).map((variant: any) => variant.measured_at)])])]).filter((value) => value && Number.isFinite(Date.parse(value))).sort((a, b) => Date.parse(b) - Date.parse(a));
 const latestMeasurement = measurementDates[0];
-const modifiedAt = [benchmarkData.generated_at, benchmarkData.correctness_review?.reviewed_at].filter((value) => value && Number.isFinite(Date.parse(value))).sort((a, b) => Date.parse(b) - Date.parse(a))[0];
+const modifiedAt = [benchmarkData.generated_at, benchmarkData.correctness_review?.reviewed_at, benchmarkData.comparison_policy_review?.inkling_rocm_prefill?.reviewed_at].filter((value) => value && Number.isFinite(Date.parse(value))).sort((a, b) => Date.parse(b) - Date.parse(a))[0];
 const modelCount = new Set(targets.flatMap((target) => target.models.map((model) => model.id))).size;
 // Ratios use a unit scale: 1.00 means parity. Keep CSS tone selection with the view.
 function ratioTone(value: number | null) {
@@ -34,6 +35,21 @@ function measuredRuns(methodology: BenchmarkRecord) {
 }
 const keywords = 'ZINC benchmarks, llama.cpp comparison, ROCm, Vulkan, Metal, CUDA, Intel Arc, local LLM, prefill throughput, decode throughput, inference latency';
 const dataUrl = '/zinc/benchmarks.json';
+const inklingPrefillUrl = '/zinc/benchmarks/inkling-rx9070xt-prefill.json';
+const inklingLongPrefill = inklingPrefill.experiments.map((experiment) => ({
+  ...experiment,
+  workload: experiment.workloads.find((workload) => workload.id === 'incident-long')!,
+}));
+const convolution128 = inklingLongPrefill.filter(
+  ({ change, prefill_batch }) => change === 'Parallel short convolution' && prefill_batch[1] === 128,
+);
+const convolutionOff = convolution128.find(({ dspark }) => !dspark)!.workload;
+const convolutionOn = convolution128.find(({ dspark }) => dspark)!.workload;
+function prefillScopeLabel(scope?: string) {
+  if (scope === 'target-and-draft-prefill') return 'Target prompt and draft priming';
+  if (scope === 'target-prefill') return 'Target prompt';
+  return 'Not recorded';
+}
 const guideUrl = '/zinc/docs/benchmarking/';
 const rx9070xtSpec = 'https://www.amd.com/en/products/graphics/desktops/radeon/9000-series/amd-radeon-rx-9070xt.html';
 const r9700Spec = 'https://www.amd.com/content/dam/amd/en/documents/partner-hub/radeon-pro/radeon-ai-pro-r9700-datasheet.pdf';
@@ -82,7 +98,7 @@ const jsonLd = {
         <a href={guideUrl}>How to reproduce <span aria-hidden="true">↗</span></a>
         <a href={dataUrl} download="zinc-benchmarks.json">Download JSON <span aria-hidden="true">↓</span></a>
         <a href={sourceUrl(null, 'tools/performance_suite.mjs')}>Benchmark runner <span aria-hidden="true">↗</span></a>
-        <a href="/blog/2026-11-26-inkling-2-mini-amd-rx-9070-xt-radeon-ai-pro-r9700-benchmarks/#november-29-rx-9070-xt-follow-up">Inkling 2 Mini RX 9070 XT follow-up <span aria-hidden="true">↗</span></a>
+        <a href="/zinc/benchmarks/#rdna-rx9070xt-rocm">Inkling 2 Mini RX 9070 XT follow-up <span aria-hidden="true">↘</span></a>
       </nav>
     </header>
 
@@ -169,6 +185,33 @@ const jsonLd = {
             </div>
           </details>
 
+          {target.id === 'rdna-rx9070xt-rocm' && <section class="prefill-study" aria-labelledby="inkling-prefill-heading">
+            <h3 id="inkling-prefill-heading">Inkling 2 Mini prefill follow-up</h3>
+            <p class="config-note"><time datetime={inklingPrefill.measured_on}>{formatDate(inklingPrefill.measured_on)}</time> · ZINC ROCm {inklingPrefill.rocm} on the RX 9070 XT</p>
+            <p>On a {convolutionOn.prompt_tokens.toLocaleString('en-US')}-token prompt, the parallel convolution reached <strong>{formatNumber(convolutionOff.prefill_tps[1], 2)} tok/s</strong> with DSpark off and <strong>{formatNumber(convolutionOn.prefill_tps[1], 2)} tok/s</strong> with DSpark on at a prefill batch of 128. We observed identical greedy responses in all {inklingPrefill.validation.convolution_response_pairs_identical} paired requests for the convolution change.</p>
+            <details>
+              <summary>Prefill and decode before and after each change</summary>
+              <div class="table-scroll" role="region" aria-label="Inkling prefill follow-up timings" tabindex="0">
+                <table>
+                  <caption>{convolutionOn.prompt_tokens.toLocaleString('en-US')} input tokens, {inklingPrefill.protocol.output_tokens} output tokens. Median of three requests after one warmup. Set <code>ZINC_INKLING_PREFILL_BATCH=128</code> to test the larger batch.</caption>
+                  <thead><tr><th scope="col">ZINC change</th><th scope="col">DSpark</th><th scope="col">Prefill (tok/s)</th><th scope="col">Decode (tok/s)</th></tr></thead>
+                  <tbody>
+                    {inklingLongPrefill.map(({ change, dspark, prefill_batch, workload }) => <tr>
+                      <th scope="row">{change}{prefill_batch[0] === prefill_batch[1] && ` · batch ${prefill_batch[0]}`}</th>
+                      <td>{dspark ? 'On' : 'Off'}</td>
+                      <td>{workload.prefill_tps.map((value) => formatNumber(value, 2)).join(' → ')}</td>
+                      <td>{workload.decode_tps.map((value) => formatNumber(value, 2)).join(' → ')}</td>
+                    </tr>)}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+            <nav class="resource-links" aria-label="Inkling prefill follow-up">
+              <a href={inklingPrefillUrl}>All four prompts, build IDs and GGUF hashes</a>
+              <a href="/blog/2026-11-26-inkling-2-mini-amd-rx-9070-xt-radeon-ai-pro-r9700-benchmarks/#november-29-rx-9070-xt-follow-up">Earlier Inkling benchmarks</a>
+            </nav>
+          </section>}
+
           {supportsMtp && <div class="mtp-control">
             <div><strong>Speculative decoding</strong><p>Switch between recorded drafting modes. Each row names the method and engine settings.</p></div>
             <div class="segmented" role="group" aria-label="Speculative decoding mode">
@@ -245,6 +288,7 @@ const jsonLd = {
                                   {row.model.server_kv_cache && <tr><th scope="row">K/V cache</th><td>{row.model.server_kv_cache.zinc ?? 'Not recorded'}</td><td>{row.model.server_kv_cache.llama_cpp ?? 'Not recorded'}</td></tr>}
                                   {(row.zinc?.offloaded_layers != null || row.baseline?.offloaded_layers != null) && <tr><th scope="row">GPU layers</th><td>{row.zinc?.offloaded_layers ?? 'Not recorded'}</td><td>{row.baseline?.offloaded_layers ?? 'Not recorded'}{row.baseline?.total_layers != null && ` / ${row.baseline.total_layers}`}</td></tr>}
                                   <tr><th scope="row">Prefill time (ms)</th><td>{formatNumber(metric(row.zinc?.prefill_ms))}</td><td>{formatNumber(metric(row.baseline?.prefill_ms))}</td></tr>
+                                  {(row.zinc?.prefill_timing_scope || row.baseline?.prefill_timing_scope) && <tr><th scope="row">Prefill timing includes</th><td>{prefillScopeLabel(row.zinc?.prefill_timing_scope)}</td><td>{prefillScopeLabel(row.baseline?.prefill_timing_scope)}</td></tr>}
                                   <tr><th scope="row">Decode time per token (ms)</th><td>{formatNumber(metric(row.zinc?.ms_per_token))}</td><td>{formatNumber(metric(row.baseline?.ms_per_token))}</td></tr>
                                   <tr><th scope="row">Combined phase time (s, derived)</th><td>{formatNumber(phaseSeconds(row.zinc), 3)}</td><td>{formatNumber(phaseSeconds(row.baseline), 3)}</td></tr>
                                   <tr><th scope="row">Request latency (ms)</th><td>{formatNumber(metric(row.zinc?.total_latency_ms), 0)}</td><td>{formatNumber(metric(row.baseline?.total_latency_ms), 0)}</td></tr>
@@ -324,6 +368,12 @@ const jsonLd = {
   .share-button { flex: 0 0 auto; padding: .5rem .75rem; border: 1px solid var(--color-border); border-radius: 5px; background: var(--color-bg); font-size: .75rem; }
   .notice, .row-note { margin: 1rem 0; padding: .7rem .85rem; border-left: 3px solid var(--color-accent); background: var(--color-bg-alt); font-size: .8rem; line-height: 1.65; }
   .configuration { margin-top: 1.25rem; border-top: 1px solid var(--color-border); border-bottom: 1px solid var(--color-border); }
+  .prefill-study { margin: 1.4rem 0; padding-bottom: 1.1rem; border-bottom: 1px solid var(--color-border); }
+  .prefill-study h3 { margin: 0 0 .2rem; font-size: 1rem; }
+  .prefill-study p { margin: .45rem 0; font-size: .83rem; }
+  .prefill-study .config-note, .prefill-study summary { font-size: .76rem; }
+  .prefill-study .table-scroll { margin: .4rem 0 .7rem; }
+  .prefill-study .resource-links { margin-top: .45rem; }
   .configuration-body { padding-bottom: 1.2rem; }
   .config-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem 1.4rem; margin: .5rem 0 1rem; }
   .config-grid dt { font-size: .7rem; color: var(--muted); margin-bottom: .2rem; }

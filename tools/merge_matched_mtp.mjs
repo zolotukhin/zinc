@@ -280,22 +280,23 @@ export function mergeMatchedReports(
     };
     const scenarios = mtpWorkloads.map(({ body, ...scenario }) => {
       const measurement = (mode) => {
-        const rawStats = (engine) =>
-          createStats(
-            engine === 'zinc' ? 'ZINC' : 'llama.cpp',
-            report.samples.filter(
-              (sample) =>
-                !sample.warmup &&
-                sample.engine === engine &&
-                sample.mtp === mode &&
-                sample.scenario === scenario.id,
-            ),
+        const stats = (engine) => {
+          const samples = report.samples.filter(
+            (sample) =>
+              !sample.warmup &&
+              sample.engine === engine &&
+              sample.mtp === mode &&
+              sample.scenario === scenario.id,
           );
-        const stats = (engine) => ({
-          ...rawStats(engine),
-          prefill_timing_scope:
-            mode === 'on' && engine === 'llama' ? 'target-and-draft-prefill' : 'target-prefill',
-        });
+          const summary = createStats(engine === 'zinc' ? 'ZINC' : 'llama.cpp', samples);
+          if (samples.some((sample) => sample.prefillTimingScope != null)) return summary;
+          if (mode === 'off') summary.prefill_timing_scope = 'target-prefill';
+          else if (engine === 'llama') summary.prefill_timing_scope = 'target-and-draft-prefill';
+          // This historical ZINC campaign finalized its timer before explicit priming.
+          else if (report.zinc.commit.startsWith('34f33b900969'))
+            summary.prefill_timing_scope = 'target-prefill';
+          return summary;
+        };
         const drift =
           mode === 'on' && report.output_drift.some((entry) => entry.scenario === scenario.id);
         return {

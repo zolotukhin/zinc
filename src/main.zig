@@ -2495,16 +2495,18 @@ const ServeTimings = struct {
     prompt_n: usize,
     prompt_ms: f64,
     prompt_per_second: f64,
+    prefill_timing_scope: []const u8,
     predicted_n: usize,
     predicted_ms: f64,
     predicted_per_second: f64,
 };
 
-fn cudaServeTimings(prompt_tokens: usize, generated_tokens: usize, prefill_ns: u64, decode_ns: u64) ServeTimings {
+fn cudaServeTimings(prompt_tokens: usize, generated_tokens: usize, prefill_ns: u64, decode_ns: u64, includes_draft_priming: bool) ServeTimings {
     return .{
         .prompt_n = prompt_tokens,
         .prompt_ms = @as(f64, @floatFromInt(prefill_ns)) / 1_000_000.0,
         .prompt_per_second = if (prefill_ns == 0) 0 else @as(f64, @floatFromInt(prompt_tokens)) * 1_000_000_000.0 / @as(f64, @floatFromInt(prefill_ns)),
+        .prefill_timing_scope = if (includes_draft_priming) "target-and-draft-prefill" else "target-prefill",
         .predicted_n = generated_tokens,
         .predicted_ms = @as(f64, @floatFromInt(decode_ns)) / 1_000_000.0,
         .predicted_per_second = if (decode_ns == 0) 0 else @as(f64, @floatFromInt(generated_tokens)) * 1_000_000_000.0 / @as(f64, @floatFromInt(decode_ns)),
@@ -2693,7 +2695,7 @@ test "MTP terminal stream metadata preserves effective mode and actual fallback"
     const result = .{ .requested = @as(?bool, null), .enabled = true, .used = false, .drafted = @as(u64, 0), .accepted = @as(u64, 0), .cycles = @as(u64, 0), .fallback_reason = @as(?[]const u8, "NextN priming failed") };
     for ([_]bool{ true, false }) |is_chat| {
         const usage = ServeUsage{ .prompt_tokens = 3, .completion_tokens = 2, .total_tokens = 5 };
-        const json = try buildCudaServeFinishJson(allocator, is_chat, "stop", result, usage, cudaServeTimings(3, 2, 30_000_000, 20_000_000));
+        const json = try buildCudaServeFinishJson(allocator, is_chat, "stop", result, usage, cudaServeTimings(3, 2, 30_000_000, 20_000_000, false));
         defer allocator.free(json);
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
         defer parsed.deinit();
@@ -2708,7 +2710,9 @@ test "MTP terminal stream metadata preserves effective mode and actual fallback"
         const choice = parsed.value.object.get("choices").?.array.items[0];
         try std.testing.expectEqualStrings("stop", choice.object.get("finish_reason").?.string);
         try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("usage").?.object.get("completion_tokens").?.integer);
-        const rate = parsed.value.object.get("timings").?.object.get("predicted_per_second").?;
+        const timings = parsed.value.object.get("timings").?.object;
+        try std.testing.expectEqualStrings("target-prefill", timings.get("prefill_timing_scope").?.string);
+        const rate = timings.get("predicted_per_second").?;
         try std.testing.expectApproxEqAbs(@as(f64, 100), switch (rate) {
             .float => |value| value,
             .integer => |value| @as(f64, @floatFromInt(value)),
@@ -2720,20 +2724,22 @@ test "MTP terminal stream metadata preserves effective mode and actual fallback"
 test "MTP serving response metadata describes emitted tokens and exact content" {
     const allocator = std.testing.allocator;
     const content = "Zig \"code\"\nline\t<&>";
-    const result = .{ .requested = @as(?bool, false), .enabled = false, .used = false, .drafted = @as(u64, 0), .accepted = @as(u64, 0), .cycles = @as(u64, 0), .fallback_reason = @as(?[]const u8, null) };
-    const usage = ServeUsage{ .prompt_tokens = 3, .completion_tokens = 2, .total_tokens = 5 };
+    // A request can prime the drafter and finish without entering verification.
+    const result = .{ .requested = @as(?bool, true), .enabled = true, .used = false, .drafted = @as(u64, 0), .accepted = @as(u64, 0), .cycles = @as(u64, 0), .fallback_reason = @as(?[]const u8, null) };
+    const usage = ServeUsage{ .prompt_tokens = 3, .completion_tokens = 1, .total_tokens = 4 };
     for ([_]bool{ true, false }) |is_chat| {
-        const json = try buildCudaServeResponseJson(allocator, is_chat, content, "length", result, usage, cudaServeTimings(3, 2, 0, 0));
+        const json = try buildCudaServeResponseJson(allocator, is_chat, content, "length", result, usage, cudaServeTimings(3, 1, 30_000_000, 0, true));
         defer allocator.free(json);
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
         defer parsed.deinit();
         const choice = parsed.value.object.get("choices").?.array.items[0].object;
         const actual = if (is_chat) choice.get("message").?.object.get("content").?.string else choice.get("text").?.string;
         try std.testing.expectEqualStrings(content, actual);
-        try std.testing.expect(!parsed.value.object.get("mtp").?.object.get("enabled").?.bool);
-        try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("usage").?.object.get("completion_tokens").?.integer);
+        try std.testing.expect(!parsed.value.object.get("mtp").?.object.get("used").?.bool);
+        try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("usage").?.object.get("completion_tokens").?.integer);
         const timings = parsed.value.object.get("timings").?.object;
-        try std.testing.expectEqual(@as(i64, 2), timings.get("predicted_n").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), timings.get("predicted_n").?.integer);
+        try std.testing.expectEqualStrings("target-and-draft-prefill", timings.get("prefill_timing_scope").?.string);
         const rate = timings.get("predicted_per_second").?;
         try std.testing.expectEqual(@as(f64, 0), switch (rate) {
             .float => |value| value,
@@ -3263,7 +3269,7 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
     const usage = ServeUsage{ .prompt_tokens = prompt_tokens.len, .completion_tokens = generated_tokens, .total_tokens = prompt_tokens.len + generated_tokens };
     // Usage counts the canonical prompt; timing counts only rows actually
     // computed, preserving prompt-cache benchmark semantics.
-    const timings = cudaServeTimings(@intCast(chan.prefill_tokens), generated_tokens, chan.prefill_wall_ns, chan.decode_wall_ns);
+    const timings = cudaServeTimings(@intCast(chan.prefill_tokens), generated_tokens, chan.prefill_wall_ns, chan.decode_wall_ns, chan.prefill_includes_draft_priming);
     logServeTimings(@intCast(chan.prefill_tokens), generated_tokens, chan.prefill_wall_ns, chan.decode_wall_ns);
     if (generation_failed) {
         log.warn("request {d} failed during GPU generation", .{id});

@@ -4,6 +4,7 @@ import { resolve, sep } from 'node:path';
 import { chromium } from 'playwright';
 import axe from 'axe-core';
 import data from '../src/data/zinc-performance.json';
+import inklingPrefill from '../src/data/inkling-rx9070xt-prefill.json';
 import {
   aggregate,
   formatNumber,
@@ -66,6 +67,15 @@ try {
     .flatMap((script) => JSON.parse(script)['@graph'] ?? [])
     .find((item) => item['@type'] === 'Dataset');
   assert.equal(new URL(dataset.distribution.contentUrl).pathname, '/zinc/benchmarks.json');
+
+  await page.getByRole('link', { name: 'Inkling 2 Mini RX 9070 XT follow-up' }).click();
+  await page.getByRole('heading', { name: 'Inkling 2 Mini prefill follow-up' }).waitFor();
+  const followUp = page.getByRole('region', { name: 'Inkling 2 Mini prefill follow-up', exact: true });
+  assert.match(await followUp.innerText(), /925\.37 tok\/s.*915\.74 tok\/s/s);
+  const rawLink = await followUp.getByRole('link', { name: 'All four prompts, build IDs and GGUF hashes' }).getAttribute('href');
+  const raw = await context.request.get(new URL(rawLink!, base).href);
+  assert.equal(raw.status(), 200);
+  assert.deepEqual(await raw.json(), inklingPrefill);
 
   for (const target of data.targets) {
     await page.locator(`[data-bench-target-tab="${target.id}"]`).click();

@@ -21,16 +21,17 @@ export function speculationPair(zinc, baseline) {
   };
 }
 
+export function isPrefillTimingScope(value) {
+  return value === 'target-prefill' || value === 'target-and-draft-prefill';
+}
+
 // With MTP, some engines exclude draft priming from their prefill timer.
 // Equal mode flags alone cannot make those phase totals comparable.
 export function prefillTimingsMatch(zinc, baseline) {
   if (!speculationPair(zinc, baseline).matched) return false;
   if (speculationMode(zinc) === 'off') return true;
   const scope = zinc?.prefill_timing_scope;
-  return (
-    ['target-prefill', 'target-and-draft-prefill'].includes(scope) &&
-    scope === baseline?.prefill_timing_scope
-  );
+  return isPrefillTimingScope(scope) && scope === baseline?.prefill_timing_scope;
 }
 
 export function requireBenchmarkReference(observed, expected) {

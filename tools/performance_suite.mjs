@@ -2,6 +2,7 @@ import { assertPublicArtifact } from './public_artifact_privacy.mjs';
 import { outputQualityStatus } from './benchmark_quality.mjs';
 import { checkBenchmarkReference } from './benchmark_reference.mjs';
 import {
+  isPrefillTimingScope,
   prefillTimingsMatch,
   requireBenchmarkReference,
   speculationPair,
@@ -586,6 +587,12 @@ export function parseZincServerOutput(text) {
     ) ?? '';
   const promptTokens = body.usage?.prompt_tokens ?? parsed.promptTokens;
   const generatedTokens = body.usage?.completion_tokens ?? parsed.generatedTokens;
+  const timings = body.timings ?? {};
+  const prefillScope = timings.prefill_timing_scope;
+  const hasServerPrefill =
+    finiteTokenCount(timings.prompt_n) > 0 &&
+    finiteMetric(timings.prompt_ms) > 0 &&
+    finiteMetric(timings.prompt_per_second) > 0;
   if (!Number.isFinite(generatedTokens) || generatedTokens <= 0) {
     throw new Error('ZINC server returned no generated tokens');
   }
@@ -595,7 +602,12 @@ export function parseZincServerOutput(text) {
   return {
     ...parsed,
     promptTokens,
-    prefillTokens: parsed.prefillTokens ?? promptTokens,
+    prefillTokens: hasServerPrefill ? timings.prompt_n : (parsed.prefillTokens ?? promptTokens),
+    prefillMs: hasServerPrefill ? timings.prompt_ms : parsed.prefillMs,
+    prefillTps: hasServerPrefill ? timings.prompt_per_second : parsed.prefillTps,
+    ...(hasServerPrefill && isPrefillTimingScope(prefillScope)
+      ? { prefillTimingScope: prefillScope }
+      : {}),
     generatedTokens,
     outputPreview:
       typeof content === 'string' && content.trim() ? content.trim() : parsed.outputPreview,
@@ -1328,6 +1340,9 @@ export function createStats(name, rows) {
   const totalLatencyValues = rows.map((row) => row.totalLatencyMs).filter((value) => value != null);
   const totalTpsValues = rows.map((row) => row.totalTps).filter((value) => value != null);
   const hostLoadValues = rows.map((row) => row.hostLoad1m).filter((value) => value != null);
+  const scope = rows[0]?.prefillTimingScope;
+  const sharedScope =
+    isPrefillTimingScope(scope) && rows.every((row) => row.prefillTimingScope === scope);
   const speculativeRows = rows.filter((row) => row.speculative != null);
   const speculativeDecoding =
     speculativeRows.length > 0
@@ -1349,6 +1364,7 @@ export function createStats(name, rows) {
   return {
     name,
     speculative_decoding: speculativeDecoding,
+    ...(sharedScope ? { prefill_timing_scope: scope } : {}),
     prompt_tokens: rows[0]?.promptTokens ?? null,
     prefill_tokens: rows[0]?.prefillTokens ?? null,
     generated_tokens: rows[0]?.generatedTokens ?? null,

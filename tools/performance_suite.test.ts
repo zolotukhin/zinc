@@ -1091,6 +1091,37 @@ info(forward): Generated 32 tokens in 977.9 ms — 32.72 tok/s (30.6 ms/tok)
   expect(parsed.generatedTokens).toBe(32);
   expect(parsed.decodeTps).toBe(32.72);
   expect(parsed.outputPreview).toBe('Command shape');
+  expect(parsed.prefillTimingScope).toBeUndefined();
+});
+
+test('a recorded server prefill scope applies only to the corresponding request timers', () => {
+  const scoped = (scope: string, promptMs = 200) =>
+    parseZincServerOutput(`${JSON.stringify({
+      usage: { prompt_tokens: 64, completion_tokens: 32 },
+      timings: {
+        prompt_n: 56,
+        prompt_ms: promptMs,
+        prompt_per_second: 280,
+        prefill_timing_scope: scope,
+      },
+    })}
+__ZINC_TIMING__
+info(forward): Prefill: 64 tokens in 183.1 ms (349.62 tok/s)
+info(forward): Generated 32 tokens in 977.9 ms — 32.72 tok/s (30.6 ms/tok)
+`);
+  const scope = 'target-and-draft-prefill';
+  const sample = scoped(scope);
+  expect(sample).toMatchObject({
+    promptTokens: 64,
+    prefillTokens: 56,
+    prefillMs: 200,
+    prefillTps: 280,
+    prefillTimingScope: scope,
+  });
+  expect(createStats('ZINC', [sample, sample]).prefill_timing_scope).toBe(scope);
+  for (const other of [scoped('target-prefill'), scoped('unrecognized'), scoped(scope, 0)]) {
+    expect(createStats('ZINC', [sample, other]).prefill_timing_scope).toBeUndefined();
+  }
 });
 
 test('parseZincServerOutput captures reasoning-only chat responses', () => {
