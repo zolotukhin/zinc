@@ -39,6 +39,10 @@ const Kernel = enum {
     inkling_pair_norm,
     inkling_control,
     inkling_control_rows,
+    inkling_attention_pair_norm,
+    inkling_attention_control_down,
+    inkling_attention_control_rows,
+    inkling_attention_control_norm,
     inkling_copy,
     inkling_matvec,
     inkling_matvec4,
@@ -96,6 +100,7 @@ const Mix = extern struct { hidden: u32, capacity: u32, first_token: u32, blocks
 const MixNorm = extern struct { mix: Mix, eps: f32 };
 const PairNorm = extern struct { hidden: u32 };
 const ControlRows = extern struct { width: u32, rank: u32 };
+const AttentionControls = extern struct { rank: u32, count: u32, stride: u32, eps: f32 };
 const Count = extern struct { n: u32 };
 const Conv = extern struct {
     channels: u32,
@@ -1088,6 +1093,43 @@ pub const ForwardInkling = struct {
         self.dispatch(cmd, .inkling_control, .{ groups(elems, threads), 1, 1 }, &.{ x, msg, &s.gain, &s.forget }, Count{ .n = elems });
     }
 
+    fn controlAttentionInputs(self: *const ForwardInkling, cmd: *command.CudaCommand, layer: *const Layer, count: u32) bool {
+        if (self.d.hidden != mini_width or (count != 1 and !self.verifying) or count > self.prefill_batch / 3)
+            return false;
+        const controls = layer.loop.?.controls[0..3];
+        for (controls) |weights| {
+            if (weights.down.info.type_ != .f32 or weights.gain.info.type_ != .f32 or weights.forget.info.type_ != .f32)
+                return false;
+        }
+
+        const s = &self.scratch;
+        const p = AttentionControls{
+            .rank = self.d.gate_rank,
+            .count = count,
+            .stride = self.prefill_batch * self.d.hidden,
+            .eps = self.d.eps,
+        };
+        // The active Q, K and V rows fit together in the existing pair and rank
+        // buffers. Bulk prefill keeps its original matrix multiplication path.
+        self.dispatch(cmd, .inkling_attention_pair_norm, .{ count, 2, 3 }, &.{
+            &s.inputs, &s.messages, &s.paired,
+        }, p);
+        self.dispatch(cmd, .inkling_attention_control_down, .{ groups(p.rank, 2), count, 3 }, &.{
+            &s.paired,                    &s.rank,                      &controls[0].down.gpu_buffer,
+            &controls[1].down.gpu_buffer, &controls[2].down.gpu_buffer,
+        }, p);
+        self.dispatch(cmd, .inkling_attention_control_rows, .{ groups(self.d.hidden, 4), count, 3 }, &.{
+            &s.inputs,                      &s.messages,                    &s.rank,
+            &controls[0].gain.gpu_buffer,   &controls[1].gain.gpu_buffer,   &controls[2].gain.gpu_buffer,
+            &controls[0].forget.gpu_buffer, &controls[1].forget.gpu_buffer, &controls[2].forget.gpu_buffer,
+        }, p);
+        self.dispatch(cmd, .inkling_attention_control_norm, .{ count, 1, 3 }, &.{
+            &s.inputs,                        &layer.input_norms[0].gpu_buffer,
+            &layer.input_norms[1].gpu_buffer, &layer.input_norms[2].gpu_buffer,
+        }, p);
+        return true;
+    }
+
     fn conv(self: *const ForwardInkling, cmd: *command.CudaCommand, cache: *const Cache, x: *const Buffer, w: Weight, dynamic: ?*const Buffer, residual: ?*const Buffer, y: *const Buffer, offset: u32, count: u32) void {
         const taps = self.d.taps;
         const n: u32 = @intCast(w.info.dims[1]);
@@ -1130,7 +1172,8 @@ pub const ForwardInkling = struct {
             self.copy(cmd, &self.in[0], &self.in[2], count * d.hidden);
         }
         const distinct = !local or with_message;
-        if (with_message or l.attn_query == null) {
+        const grouped_controls = with_message and self.controlAttentionInputs(cmd, l, count);
+        if (!grouped_controls and (with_message or l.attn_query == null)) {
             for (0..if (distinct) @as(usize, 3) else 1) |i| {
                 if (with_message) self.control(cmd, l.loop.?.controls[i], &self.in[i], i, count);
                 self.norm(cmd, &self.in[i], l.input_norms[i], &self.in[i], count, 0);

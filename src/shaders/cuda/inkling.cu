@@ -159,22 +159,25 @@ __device__ __forceinline__ void accumulate4(float4 a, float4 b, float4& sum) {
 
 __device__ __forceinline__ float sum4(float4 v) { return (v.x + v.y) + (v.z + v.w); }
 
-// The router and loop controllers project to a small number of rows. Give
-// each row a wave and load aligned vectors to expose more memory parallelism.
-extern "C" __global__ void inkling_f32_decode(
-        const float4* w, const float4* x, float* y, Matrix p) {
+__device__ __forceinline__ void project_f32_rows(
+        const float4* w, const float4* x, float* y, unsigned rows, unsigned cols) {
     const unsigned row = blockIdx.x * 2 + threadIdx.x / 32;
-    if (row >= p.rows) return;
+    if (row >= rows) return;
     const unsigned lane = threadIdx.x & 31;
-    const unsigned cols = p.cols / 4;
     w += size_t(row) * cols;
-    x += size_t(blockIdx.y) * cols;
-    y += size_t(blockIdx.y) * p.rows;
     float4 dot = {};
     for (unsigned i = lane; i < cols; i += 32) accumulate4(w[i], x[i], dot);
     float result = sum4(dot);
     for (unsigned step = 16; step; step >>= 1) result += __shfl_down(result, step, 32);
     if (lane == 0) y[row] = result;
+}
+
+// The router and loop controllers project to a small number of rows. Give
+// each row a wave and load aligned vectors to expose more memory parallelism.
+extern "C" __global__ void inkling_f32_decode(
+        const float4* w, const float4* x, float* y, Matrix p) {
+    const unsigned cols = p.cols / 4;
+    project_f32_rows(w, x + size_t(blockIdx.y) * cols, y + size_t(blockIdx.y) * p.rows, p.rows, cols);
 }
 
 // Packed activations for Q4_0 decode. Each group of 32 channels has its own
@@ -686,7 +689,7 @@ extern "C" __global__ void inkling_control(
 }
 
 struct ControlRows { unsigned width, rank; };
-extern "C" __global__ void inkling_control_rows(
+__device__ __forceinline__ void control_rows(
         float* input, const float* message, const float* low_rank, const float* gain,
         const float* forget, ControlRows p) {
     const unsigned row = blockIdx.x * 4 + threadIdx.x / 16;
@@ -706,6 +709,51 @@ extern "C" __global__ void inkling_control_rows(
         f += __shfl_down(f, step, 16);
     }
     if (lane == 0) input[row] = fmaf(tanhf(g), message[row], (1.0f - tanhf(f)) * input[row]);
+}
+
+extern "C" __global__ void inkling_control_rows(
+        float* input, const float* message, const float* low_rank, const float* gain,
+        const float* forget, ControlRows p) {
+    control_rows(input, message, low_rank, gain, forget, p);
+}
+
+struct AttentionControls { unsigned rank, count, stride; float eps; };
+
+template<typename T>
+__device__ __forceinline__ const T* attention_weights(const T* q, const T* k, const T* v) {
+    return blockIdx.z == 0 ? q : blockIdx.z == 1 ? k : v;
+}
+
+extern "C" __global__ void inkling_attention_pair_norm(
+        const float* inputs, const float* messages, float* pairs, AttentionControls p) {
+    const size_t offset = size_t(blockIdx.z) * p.stride + blockIdx.x * mini_width;
+    const size_t dst = (2 * (size_t(blockIdx.z) * p.count + blockIdx.x) + blockIdx.y) * mini_width;
+    norm_mini((blockIdx.y == 0 ? inputs : messages) + offset, nullptr, pairs + dst, 1e-6f);
+}
+
+extern "C" __global__ void inkling_attention_control_down(
+        const float4* pairs, float* ranks, const float4* q, const float4* k, const float4* v,
+        AttentionControls p) {
+    const size_t row = size_t(blockIdx.z) * p.count + blockIdx.y;
+    const unsigned cols = 2 * mini_width / 4;
+    project_f32_rows(attention_weights(q, k, v), pairs + row * cols, ranks + row * p.rank, p.rank, cols);
+}
+
+extern "C" __global__ void inkling_attention_control_rows(
+        float* inputs, const float* messages, const float* ranks,
+        const float* gain_q, const float* gain_k, const float* gain_v,
+        const float* forget_q, const float* forget_k, const float* forget_v, AttentionControls p) {
+    const size_t offset = size_t(blockIdx.z) * p.stride;
+    const size_t rank_offset = size_t(blockIdx.z) * p.count * p.rank;
+    control_rows(inputs + offset, messages + offset, ranks + rank_offset,
+                 attention_weights(gain_q, gain_k, gain_v), attention_weights(forget_q, forget_k, forget_v),
+                 {mini_width, p.rank});
+}
+
+extern "C" __global__ void inkling_attention_control_norm(
+        float* inputs, const float* q, const float* k, const float* v, AttentionControls p) {
+    float* row = inputs + size_t(blockIdx.z) * p.stride + blockIdx.x * mini_width;
+    norm_mini(row, attention_weights(q, k, v), row, p.eps);
 }
 
 extern "C" __global__ void inkling_copy(const float* input, float* out, Count p) {
