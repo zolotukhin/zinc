@@ -13,6 +13,12 @@ qualification model. The table records the configured context and shows the
 failure reason when a model or workload cannot run. Each completed measurement
 is the median of three requests after one warmup.
 
+The December 1 RX 9070 XT Vulkan rerun completed all four Muse Glimmer
+workloads with the original Q4_K_M weights and a 1,024-token F16 K/V context
+on both engines. ZINC used serial prefill with `ZINC_BATCHED_PREFILL=0`,
+`ZINC_MUSE_BATCHED=0`, and `ZINC_PREFILL_SCRATCH_MB=96`. The RX 9070 XT ROCm
+run used a 2,048-token context for the same model.
+
 The refreshed Inkling rows use the same pre-rendered final-answer prompt for
 both servers. The prompt sets thinking effort to zero and ends at the start of
 the model’s text response. Muse Glimmer uses the same direct comparison with
@@ -289,7 +295,9 @@ reproduced the same divergence points. [Published prompts and model hashes](http
 | Long coding draft |                            9 | 149887 → 150665   |
 
 The two highest target scores reversed order at each first difference.
-A one-token draft window still differed on three prompts. Disabling
+A one-token draft window still differed on three prompts. The December 1
+rerun reproduced the same three first token differences at draft windows of
+two, three, and four, with one request per prompt at each window. Disabling
 Flash Attention on both runs also left three differences. Without DSpark,
 reducing the microbatch size from 256 to one changed the long coding draft
 by itself. The exact-output gate keeps the affected DSpark rows out of

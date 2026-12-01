@@ -246,8 +246,9 @@ test('the dashboard covers every current RX 9070 XT model and workload', () => {
       const rows = rowsFor(target, workload, 'off');
       expect(rows.map((row) => row.model.id).sort()).toEqual([...expected].sort());
       for (const row of rows) {
+        expect(rowNotes(row)).toEqual([]);
+        expect(overallRatio(row)).toBeGreaterThan(0);
         for (const engine of [row.zinc, row.baseline]) {
-          if (engine?.unavailable_reason) continue;
           expect(engine?.speculative_decoding?.enabled).toBe(false);
           expect(engine?.prefill_tps?.samples).toHaveLength(3);
           expect(engine?.decode_tps?.samples).toHaveLength(3);
