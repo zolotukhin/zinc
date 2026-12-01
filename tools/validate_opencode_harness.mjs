@@ -490,6 +490,7 @@ new output directory; result.json contains no paths, endpoints, or credentials.`
     ZINC_API_KEY: 'local',
     OPENCODE_DISABLE_AUTOUPDATE: 'true',
     OPENCODE_DISABLE_MODELS_FETCH: 'true',
+    OPENCODE_TEST_HOME: path.join(root, 'home'),
     XDG_CONFIG_HOME: path.join(root, 'config'),
     XDG_DATA_HOME: path.join(root, 'data'),
     XDG_STATE_HOME: path.join(root, 'state'),
@@ -501,6 +502,25 @@ new output directory; result.json contains no paths, endpoints, or credentials.`
   if (opts.expectedVersion && version !== opts.expectedVersion)
     throw new Error('OpenCode returned a different version than requested');
   opts.runFlags = openCodeRunFlags({ env: { ...env, OPENCODE_BIN: opts.opencode } });
+  if (version.startsWith('1.')) {
+    // The legacy client waits for the plugin SDK install before running its
+    // first request. Prepare its npm lock and modules before timing a round.
+    const configDir = path.join(env.XDG_CONFIG_HOME, 'opencode');
+    await mkdir(configDir, { recursive: true, mode: 0o700 });
+    await exec(
+      'npm',
+      [
+        'install',
+        '--prefix',
+        configDir,
+        '--ignore-scripts',
+        '--no-audit',
+        '--no-fund',
+        `@opencode-ai/plugin@${version}`,
+      ],
+      { env, timeout: 90000 },
+    );
+  }
   const cases = [];
   for (const name of ['timeout-repair', 'api-error', 'bounded-tools']) {
     const result = await fixture(name, root, opts, env);

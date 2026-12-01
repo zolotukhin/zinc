@@ -98,8 +98,6 @@ jobs:
         include:
           - version: '1.19.4'
             package: 'opencode-ai@1.19.4'
-            # A cold start can exceed the usual 15-second round budget.
-            round_timeout_ms: '60000'
           - version: '2.0.21'
             package: '@opencode/cli@2.0.21'
           - version: '2.2.6'
@@ -119,8 +117,7 @@ jobs:
       - name: Check actual OpenCode protocol and lifecycle without a model
         env:
           OPENCODE_EXPECT_VERSION: ${{ matrix.version }}
-          OPENCODE_ROUND_TIMEOUT_MS: ${{ matrix.round_timeout_ms || '15000' }}
-        run: bun tools/validate_opencode_harness.mjs --expect-version "$OPENCODE_EXPECT_VERSION" --round-timeout-ms "$OPENCODE_ROUND_TIMEOUT_MS" --output "$RUNNER_TEMP/zinc harness ✓"
+        run: bun tools/validate_opencode_harness.mjs --expect-version "$OPENCODE_EXPECT_VERSION" --output "$RUNNER_TEMP/zinc harness ✓"
 
   # Preserve the required check name while requiring both real clients.
   opencode-harness:
