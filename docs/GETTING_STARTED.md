@@ -5,6 +5,7 @@ Python environment, or source checkout is needed for the stable release.
 GPU drivers and model weights are installed separately.
 
 Already installed? Continue to [Run models and connect apps](RUNNING_ZINC.md).
+Using a terminal agent? Start with [headless installation and verification](#install-with-a-terminal-agent).
 Returning to maintain an installation? Jump to [upgrade and rollback](#upgrade-or-roll-back)
 or [manual verification](#verify-a-manual-download).
 
@@ -60,12 +61,11 @@ The installer needs Bash, curl, tar and standard system utilities. It checks
 file integrity, architecture and runtime compatibility before activating the
 installation. The version output identifies the selected backend.
 
-Use the explicit backend above with the published 0.1.3 installer. The current
-source installer selects HIP on AMD-only Linux machines and checks
-runtime-compilation headers before every HIP install. It selects Vulkan on Intel or
-GPU-less hosts and requires a choice on mixed-vendor machines. Rollback uses
-the saved installation receipt. This selection does not install drivers or
-qualify additional GPU models.
+Pass the chosen backend explicitly for reproducible installs. The published
+installer can also select HIP on AMD-only Linux machines or Vulkan on Intel.
+It requires an explicit choice when it detects AMD and another GPU vendor.
+Every HIP install checks for runtime-compilation headers. Install the GPU
+driver and runtime separately. Rollback uses the saved installation receipt.
 
 The default command is `~/.local/bin/zinc`; its matching runtime assets live
 under `~/.local/share/zinc`. `ZINC_BIN_DIR` and `ZINC_INSTALL_DIR` override these
@@ -127,6 +127,62 @@ zinc --model-id qwen35-9b-q4k-m -c 4096 \
 Expect a response identifying Paris and a normal process exit. If output is
 missing or corrupt, preserve the version, check output and command for
 [troubleshooting](RUNNING_ZINC.md#troubleshooting).
+
+## Install with a terminal agent
+
+Run these steps on the GPU host. This flow targets the published Linux build.
+
+1. Run `uname -s` and `uname -m`. On Linux `x86_64`, compare
+   `getconf GNU_LIBC_VERSION` to the backend's minimum and check the intended
+   GPU's driver/runtime. Use `rocm` on supported AMD RDNA and `vulkan`
+   on Intel Arc or when the AMD Vulkan path is intended. On mixed-GPU hosts,
+   check the actual device selected by the runtime. If a prerequisite is
+   missing, report it before downloading model weights. For Apple Silicon use
+   the [preview or source guide](#build-from-source). [Backend table](#choose-your-backend) ·
+   [Driver checks](HARDWARE_REQUIREMENTS.md#driver-checks).
+2. [Install the pinned release](#install-zinc) with the selected `ZINC_BACKEND`.
+   Run the installed binary by its absolute path so commands also work in
+   fresh shell sessions. Check that `build.version` and `build.backend` match
+   the intended release and backend. Set `RADV_PERFTEST=coop_matrix` on AMD
+   RDNA4 Vulkan and use the same environment for all later commands.
+
+   ```bash
+   zinc_cli="${ZINC_BIN_DIR:-$HOME/.local/bin}/zinc"
+   "$zinc_cli" --version --json
+   "$zinc_cli" --check --json
+   "$zinc_cli" model list --json
+   ```
+
+3. Check the diagnostics exit code and `result`. Continue on `ready`. On
+   `ready_with_warnings`, inspect the warnings before proceeding. Resolve a
+   failed check with the [troubleshooting table](RUNNING_ZINC.md#troubleshooting).
+   The JSON catalog can return rows even if GPU detection fails. Choose a
+   model only when both `supported_on_current_gpu` and `fits_gpu` are `true`.
+   Use `size_bytes` to check space for the download. For a first chat on the
+   RX 9070 XT or R9700, prefer `inkling-2-mini-q4-0`. On other compatible
+   setups or with less free memory, try `qwen35-9b-q4k-m`.
+4. Set `model_id` to the chosen ID. Pull it, then recheck fit for the context
+   and slot count you intend to use. Start with 4K context and one slot for
+   either of the chat models above. Run the commands in order and stop if one
+   fails. Expect a completed answer of `4` and a zero exit code.
+
+   ```bash
+   "$zinc_cli" model pull "$model_id"
+   "$zinc_cli" --check --json --model-id "$model_id" -c 4096 --parallel 1
+   "$zinc_cli" --model-id "$model_id" -c 4096 --parallel 1 --chat \
+     --prompt "What is 2 + 2? Reply with just the number." -n 256
+   ```
+
+5. If the user wants an API, start the checked configuration.
+
+   ```bash
+   "$zinc_cli" serve --model-id "$model_id" -c 4096 --parallel 1 --port 9090
+   ```
+
+   Verify the intended `active_model` and live `context_length` via
+   `/v1/capabilities`, then verify the answer from a non-streaming chat
+   request. Report the version, backend, selected GPU, model, context and
+   result. [Server and request examples](RUNNING_ZINC.md#start-the-api).
 
 ## What to do next
 

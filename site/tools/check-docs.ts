@@ -80,6 +80,7 @@ try {
         'openclaw',
         'opencode',
         'hermes',
+        'pi',
         'api',
         'hardware-requirements',
         'rocm',

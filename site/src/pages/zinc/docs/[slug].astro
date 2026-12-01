@@ -172,6 +172,11 @@ export async function getStaticPaths() {
       description: 'Run Nous Research Hermes Agent with a local ZINC server. Install the client, configure a project, and check the 64K context requirement for streaming tool calls.',
       keywords: 'Hermes Agent ZINC, Hermes Agent local model, Hermes Agent AMD ROCm, Hermes Agent Qwen, Hermes Agent 64K context',
     },
+    'pi': {
+      title: 'Configure the Pi Coding Agent with ZINC',
+      description: 'Connect Pi to a local ZINC server, discover its model and context, and start a project session with streaming tool calls.',
+      keywords: 'Pi coding agent ZINC, Pi local model, Pi OpenAI-compatible provider, Pi AMD ROCm, Pi Qwen setup',
+    },
   };
 
   const docs = await loadDocs();

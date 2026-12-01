@@ -45,6 +45,27 @@ jobs:
       - name: Check actual Hermes streaming and tool replay without a model
         run: ZINC_HERMES_BIN="$GITHUB_WORKSPACE/hermes-client/.venv/bin/hermes" bun test tools/setup_hermes.test.ts
 
+  pi-harness:
+    name: Pi protocol (1.7.0)
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24.22.2'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: '.bun-version'
+      - name: Install the tested Pi client
+        run: npm install --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/pi-client" @earendil-works/pi-coding-agent@1.7.0
+      - name: Check actual Pi streaming and tool replay without a model
+        run: ZINC_PI_BIN="$RUNNER_TEMP/pi-client/node_modules/.bin/pi" bun test tools/setup_pi.test.ts
+
   openclaw-harness:
     name: OpenClaw protocol (2026.11.1)
     permissions:

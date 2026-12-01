@@ -56,6 +56,8 @@ on the 16 GB RX 9070 XT with a 2,048-token context and one request slot.
 
 ## Install stable Linux
 
+Setting up through a terminal agent? Use the [headless install and verification steps](https://zolotukhin.ai/zinc/docs/getting-started/#install-with-a-terminal-agent).
+
 For published archives, runtime requirements and verified installation/rollback,
 see [binary releases](https://zolotukhin.ai/zinc/docs/getting-started/) and
 [GitHub Releases](https://github.com/zolotukhin/zinc/releases).
@@ -121,70 +123,10 @@ validated cards, operating systems, drivers, and current limitations.
 
 ## Connect harnesses
 
-The [agent and app workflow](https://zolotukhin.ai/zinc/docs/running-zinc/) covers
-server startup, model discovery, context sizing, and client checks.
-
-Connect **OpenClaw** with the [dedicated setup helper](tools/setup_openclaw.mjs):
-
-```bash
-npm install --global openclaw@2026.11.1
-curl -fL https://zolotukhin.ai/zinc/harnesses/setup-openclaw.mjs -o setup-openclaw.mjs
-node setup-openclaw.mjs setup --project ../my-project
-node setup-openclaw.mjs check --project ../my-project
-node setup-openclaw.mjs run --project ../my-project -- "Fix the failing tests and run them."
-```
-
-Use Node 24.16+ in the 24.x line, or Node 26.1+, and start ZINC first. The
-[OpenClaw guide](https://zolotukhin.ai/zinc/docs/openclaw/) covers server contexts,
-isolated task state, endpoint discovery, and independent verification.
-
-Connect **OpenCode** to a running ZINC server with the
-[setup script](tools/setup_opencode.mjs). It creates a portable config, checks
-chat and streaming tool calls, and runs headless tasks:
-
-```bash
-bun add --global --trust @opencode/cli@2.2.6
-curl -fL https://zolotukhin.ai/zinc/harnesses/setup-opencode.mjs -o setup-opencode.mjs
-bun setup-opencode.mjs --project ../my-project --model qwen35-9b-q4k-m \
-  --context auto --output 2048 --steps 16
-bun setup-opencode.mjs check --project ../my-project
-bun setup-opencode.mjs run --project ../my-project --auto \
-  --verify 'bun test' -- "Fix the failing tests and run them."
-```
-
-Start Qwen 3.5 9B with `-c 16384 --parallel 1` for this example. Setup-only
-`--context auto` discovers the running server's capacity; it does not allocate
-more GPU memory. The [Intel model matrix](docs/INTEL_OPENCODE_VALIDATION.md)
-records each model's tested context, task outcomes and limits. Replace `bun test`
-with the project's acceptance command. Failed checks feed real diagnostics
-back into short editing rounds; a failed check cannot produce a successful
-harness exit. The config uses localhost; custom endpoints
-and API keys come from environment variables at runtime.
-[Setup, worktrees, and task evaluation](https://zolotukhin.ai/zinc/docs/opencode/) ·
-[Download the standalone script](https://zolotukhin.ai/zinc/harnesses/setup-opencode.mjs)
-
-The [end-to-end report](docs/OPENCODE_E2E_REPORT.md) records real repository
-trials, review findings, and incomplete deliveries. The
-[technical write-up](https://zolotukhin.ai/blog/2026-10-26-from-fast-tokens-to-a-verified-coding-task-on-rdna4/)
-explains the failures, fixes, and reviewed feature result.
-
-Connect **Hermes Agent** to a running ZINC server with at least 64,000 tokens
-per slot. Install Hermes first, then configure and start a project session.
-
-```bash
-curl -fL https://zolotukhin.ai/zinc/harnesses/setup-hermes.mjs -o setup-hermes.mjs
-node setup-hermes.mjs setup --project ../my-project
-node setup-hermes.mjs check --project ../my-project
-node setup-hermes.mjs run --project ../my-project
-```
-
-See the [Hermes Agent guide](docs/HERMES.md) for the upstream installer, a 64K
-ROCm server example, and the streamed tool-call test.
-
-Qwen 3.8 27B supports a **262,144-token** window. Its separate ROCm repository
-trials use 32K context; the [native-context guide](docs/ROCM_NATIVE_CONTEXT.md)
-explains the opt-in Q8 cache, precision choices and larger-context validation
-on a 32GB ROCm card. Match the harness context to the server when changing it.
+- [Configure OpenClaw](https://zolotukhin.ai/zinc/docs/openclaw/)
+- [Configure OpenCode](https://zolotukhin.ai/zinc/docs/opencode/)
+- [Configure Hermes Agent](https://zolotukhin.ai/zinc/docs/hermes/)
+- [Configure Pi](https://zolotukhin.ai/zinc/docs/pi/)
 
 ## Inspect the performance
 

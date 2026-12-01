@@ -16,7 +16,7 @@ const dist = resolve(import.meta.dir, '../dist');
 const compilerVersion = (
   await Bun.file(resolve(import.meta.dir, '../../.zig-version')).text()
 ).trim();
-const harnesses = { openclaw: 'node', opencode: 'bun', hermes: 'node' };
+const harnesses = { openclaw: 'node', opencode: 'bun', hermes: 'node', pi: 'node' };
 // Loopback-only fixture server for this browser check; not a production server.
 const server = Bun.serve({
   hostname: '127.0.0.1',
@@ -99,7 +99,7 @@ try {
         assert.doesNotMatch(installCode, /zig-out|git clone|scripts\/zig\.sh/);
 
         const section = page.locator('[data-coding-harnesses]');
-        assert.match(await section.innerText(), /OpenClaw, OpenCode, or Hermes Agent/);
+        assert.match(await section.innerText(), /OpenClaw, OpenCode, Hermes Agent, or Pi/);
         assert.match(await section.innerText(), /existing project/);
         assert.match(await section.innerText(), /Stop the earlier chat server/);
         assert.match(
@@ -134,6 +134,9 @@ try {
         const hermes = section.locator('[data-coding-harness="hermes"]');
         assert.match(await hermes.innerText(), /at least 64,000 tokens per slot/);
         assert.match(await hermes.locator('pre code').innerText(), /setup-hermes\.mjs check/);
+        const pi = section.locator('[data-coding-harness="pi"]');
+        assert.match(await pi.locator('pre code').innerText(), /pi-coding-agent@1\.7\.0/);
+        assert.match(await pi.locator('pre code').innerText(), /setup-pi\.mjs check/);
         for (const [client, runtime] of Object.entries(harnesses)) {
           const card = section.locator(`[data-coding-harness="${client}"]`);
           assert.equal(await card.locator(`a[href="/zinc/docs/${client}/"]`).isVisible(), true);

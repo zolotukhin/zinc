@@ -116,6 +116,10 @@ exercises a real file tool over a loopback HTTP fixture. To rerun it, set
 `ZINC_HERMES_BIN` to that client's executable and run
 `bun test tools/setup_hermes.test.ts`.
 
+The Pi protocol job uses Pi 1.7.0 to stream a file-read tool and replay its
+result through a loopback fixture. To rerun it, set `ZINC_PI_BIN` to that
+client's executable and run `bun test tools/setup_pi.test.ts`.
+
 The test suite covers:
 
 - Zig unit tests across all modules (tokenizer, routes, catalog, forward pass, etc.)

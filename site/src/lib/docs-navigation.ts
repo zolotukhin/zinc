@@ -35,6 +35,11 @@ export const docNavSections = [
         label: 'Hermes Agent',
         description: 'Connect a project to a local model served with a 64K context.',
       },
+      {
+        slug: 'pi',
+        label: 'Pi',
+        description: 'Configure a project profile from the running ZINC server.',
+      },
     ],
   },
   {

@@ -15,6 +15,7 @@ on:
       - 'tools/setup_opencode.mjs'
       - 'tools/setup_openclaw.mjs'
       - 'tools/setup_hermes.mjs'
+      - 'tools/setup_pi.mjs'
       - 'tools/benchmark_quality.mjs'
       - '.github/workflows/site-check.yml'
   pull_request:
@@ -30,6 +31,7 @@ on:
       - 'tools/setup_opencode.mjs'
       - 'tools/setup_openclaw.mjs'
       - 'tools/setup_hermes.mjs'
+      - 'tools/setup_pi.mjs'
       - 'tools/benchmark_quality.mjs'
       - '.github/workflows/site-check.yml'
 
@@ -112,4 +114,5 @@ jobs:
           test -f dist/zinc/harnesses/setup-openclaw.mjs
           cmp ../tools/setup_openclaw.mjs dist/zinc/harnesses/setup-openclaw.mjs
           cmp ../tools/setup_hermes.mjs dist/zinc/harnesses/setup-hermes.mjs
+          cmp ../tools/setup_pi.mjs dist/zinc/harnesses/setup-pi.mjs
           echo "All checks passed."

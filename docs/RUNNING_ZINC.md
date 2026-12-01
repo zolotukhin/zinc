@@ -2,8 +2,8 @@
 
 After [installing ZINC and running a first prompt](GETTING_STARTED.md), choose
 [browser chat](#browser-chat), a [terminal prompt](#terminal-prompts), or the
-[HTTP API](#start-the-api). These commands work with stable Linux 0.1.2,
-including [structured discovery](#structured-discovery).
+[HTTP API](#start-the-api). Use [structured discovery](#structured-discovery)
+to check the installed build and the features available on your running server.
 
 ## Browser chat
 
@@ -90,14 +90,12 @@ In another terminal, check readiness and discover the loaded model:
 
 ```bash
 curl --fail http://localhost:9090/health
-curl --fail http://localhost:9090/v1/models
+curl --fail http://localhost:9090/v1/capabilities
 ```
 
-Expect HTTP 200 and a loaded model with a positive `context_length`.
-Vulkan/Metal list catalog entries: select the row with `active: true`.
-ROCm/CUDA list only the loaded model, with its GGUF filename as the `id`.
-A healthy but idle Vulkan/Metal server is not ready to generate until a model
-is loaded.
+Expect HTTP 200, the intended `active_model`, and the live `context_length`
+for one request slot. The `active_model` value is the request ID and matches
+its row in `/v1/models`. A healthy idle server can return `null` for both fields.
 
 ## Connect an app
 
@@ -113,22 +111,23 @@ The server listens on all interfaces and has no built-in API authentication.
 Keep its port private; for remote access, use an [SSH tunnel](OPENCODE.md#use-your-own-endpoint)
 or an authenticated gateway. A placeholder API key does not protect the server.
 
-To try a request directly, replace `LOADED_MODEL_ID` with that exact discovery
-ID. The other fields work across backends:
+To try a request directly, replace `LOADED_MODEL_ID` with `active_model` from
+discovery. The other fields work across backends.
 
 ```bash
 curl --fail-with-body http://localhost:9090/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
     "model": "LOADED_MODEL_ID",
-    "messages": [{"role": "user", "content": "What is 2+2?"}],
+    "messages": [{"role": "user", "content": "What is 2 + 2? Reply with just the number."}],
     "enable_thinking": false,
     "max_tokens": 64,
     "stream": false
   }'
 ```
 
-Expect a JSON response with `choices[0].message.content`. For streaming, set
+Expect `choices[0].message.content` to answer `4` and `choices[0].finish_reason`
+to be `stop`. For streaming, set
 `"stream": true` and add `-N` to curl. Always set `stream`: Vulkan/Metal default
 to JSON, while ROCm/CUDA default to SSE. The [HTTP API reference](API.md) covers
 request fields, tool calls, error responses and backend differences. An
@@ -146,9 +145,10 @@ The 0.6B installation-test model is not suitable for these agent workflows.
 | OpenClaw     | [Setup, check and run](OPENCLAW.md) | Client configuration, server health and context; no generation  |
 | OpenCode     | [Setup, check and run](OPENCODE.md) | Live text, tool-call and streaming protocol requests            |
 | Hermes Agent | [Install and connect](HERMES.md)    | Hermes config, live model and context of at least 64,000 tokens |
+| Pi           | [Install and connect](PI.md)        | Pi model registration, server health, model ID and live context |
 
 The guides use standalone helpers and an existing project directory.
-OpenClaw and Hermes discover the loaded model and context. OpenCode takes
+OpenClaw, Hermes and Pi discover the loaded model and context. OpenCode takes
 an explicit model ID and can discover its context. Repeat setup when the
 server model or context changes, and use the client's guide to check recorded
 model and hardware results. Verify the outcome of each task independently.

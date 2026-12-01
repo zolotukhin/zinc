@@ -43,7 +43,7 @@ test('active OpenCode install recipes match the final-archive client cohort', as
     ...new Set(clientValidation.supplementary.actual_clients.map((row: any) => row.opencode)),
   ];
   expect(pins).toHaveLength(1);
-  for (const name of ['README.md', 'docs/OPENCODE.md', 'site/src/pages/zinc/index.astro']) {
+  for (const name of ['docs/OPENCODE.md', 'site/src/pages/zinc/index.astro']) {
     const source = await readFile(resolve(import.meta.dir, '../..', name), 'utf8');
     const recipes = [...source.matchAll(/@opencode\/cli@(\d+\.\d+\.\d+)/g)].map(
       (match) => match[1],
@@ -53,10 +53,34 @@ test('active OpenCode install recipes match the final-archive client cohort', as
   }
 });
 
-test('both agent indexes put installed client setup before implementation references', () => {
+test('the README harness section links to the website setup guides', async () => {
+  const readme = await readFile(resolve(import.meta.dir, '../../README.md'), 'utf8');
+  const section = readme.split('## Connect harnesses\n')[1]?.split('\n## ')[0] ?? '';
+  for (const slug of ['openclaw', 'opencode', 'hermes', 'pi']) {
+    expect(section).toContain(`https://zolotukhin.ai/zinc/docs/${slug}/`);
+  }
+  expect(section.trim().split('\n')).toHaveLength(4);
+  expect(section).not.toContain('```');
+});
+
+test('both agent indexes lead from a clean install to a verified answer and client setup', async () => {
+  const installGuide = await readFile(
+    resolve(import.meta.dir, '../../docs/GETTING_STARTED.md'),
+    'utf8',
+  );
+  const runbook = installGuide.split('## Install with a terminal agent\n')[1]?.split('\n## ')[0];
+  expect(runbook).toContain(
+    '"$zinc_cli" --check --json --model-id "$model_id" -c 4096 --parallel 1',
+  );
+  expect(runbook).toContain('Expect a completed answer of `4` and a zero exit code.');
   for (const render of [renderLlmsTxt, renderLlmsFullTxt]) {
     const text = render(index, [], 'https://example.test/');
+    const runbookLink =
+      'https://example.test/zinc/docs/getting-started/#install-with-a-terminal-agent';
+    expect(text).toContain(runbookLink);
+    expect(text.indexOf(runbookLink)).toBeLessThan(text.indexOf('OpenClaw setup'));
     expect(text).toContain('https://example.test/zinc/docs/running-zinc/');
+    expect(text).toContain('https://example.test/zinc/docs/pi/');
     expect(text).not.toContain('/zinc/docs/agent-setup/');
     expect(text).not.toContain('/zinc/docs/binary-releases/');
     expect(text.indexOf('## Run ZINC or connect a client')).toBeLessThan(
@@ -64,10 +88,10 @@ test('both agent indexes put installed client setup before implementation refere
         ? text.indexOf('Zig API root:')
         : text.indexOf('ZINC Zig API:'),
     );
-    expect(text).toContain(
-      'zinc serve --model-id qwen35-9b-q4k-m -c 16384 --parallel 1 --port 9090',
-    );
-    expect(text).toContain('http://localhost:9090/v1/models');
+    expect(text).toContain('supported_on_current_gpu and fits_gpu are true');
+    expect(text).toContain('first chat, start at 4,096 tokens and one slot');
+    expect(text).toContain('http://localhost:9090/v1/capabilities');
+    expect(text).toContain('successful non-streaming chat request');
     expect(text).toContain('standalone helper');
     expect(text).toContain(`Stable Linux release: ${STABLE_RELEASE}`);
     expect(text).toContain('AMD RDNA: prefer HIP / ROCm');
@@ -83,7 +107,7 @@ test('both agent indexes put installed client setup before implementation refere
 });
 
 test('release notices distinguish stable installation, mixed guides and current source', () => {
-  for (const slug of ['getting-started', 'openclaw', 'opencode', 'hermes']) {
+  for (const slug of ['getting-started', 'openclaw', 'opencode', 'hermes', 'pi']) {
     expect(docsReleaseStatus(slug).channel).toBe('stable');
   }
   for (const slug of ['api', 'running-zinc', 'hardware-requirements', 'rocm']) {

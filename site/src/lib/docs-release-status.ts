@@ -13,12 +13,11 @@ export function docsReleaseStatus(slug: string) {
       label: `Install stable Linux ${STABLE_RELEASE}`,
       description: 'Preview and source-build options are listed separately.',
     };
-  if (['openclaw', 'opencode'].includes(slug))
+  if (['openclaw', 'opencode', 'pi'].includes(slug))
     return {
       channel: 'stable',
       label: `Client setup for ZINC ${STABLE_RELEASE}`,
-      description:
-        'Use the pinned client recipe; model-specific evidence is linked under Tested scope.',
+      description: 'Use the pinned client recipe and see Tested scope for the recorded checks.',
     };
   if (slug === 'hermes')
     return {
