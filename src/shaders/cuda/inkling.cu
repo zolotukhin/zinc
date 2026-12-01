@@ -233,25 +233,18 @@ __device__ __forceinline__ const unsigned char* blocked_q4_tile(
     return weights + ((row / 4) * blocks + (block & ~3u)) * (4 * 18);
 }
 
-extern "C" __global__ void inkling_q4_0_q8(
-        const unsigned char* weights, const Q8Block* x, const unsigned* ids, float* y, Matrix p) {
-    const unsigned row = blockIdx.x * 4 + threadIdx.x / 16;
-    if (row >= p.rows) return;
+template<bool Blocked>
+__device__ __forceinline__ float packed_q4_dot(
+        const unsigned char* weights, const Q8Block* x, size_t row, unsigned blocks) {
     const unsigned lane = threadIdx.x & 15;
     const unsigned word = lane & 3;
-    const unsigned route = blockIdx.y;
-    const unsigned expert = p.routes ? ids[route] : 0;
-    const unsigned input = p.routes && !p.per_route ? route / p.routes : route;
-    const unsigned blocks = p.cols / 32;
-    const size_t weight_row = size_t(expert) * p.rows + row;
-    const auto* weight_data = weights + weight_row * blocks * 18;
-    x += size_t(input) * blocks;
+    const auto* weight_data = weights + row * blocks * 18;
     float sum = 0;
     for (unsigned i = lane / 4; i < blocks; i += 4) {
         unsigned packed;
         float scale;
-        if (p.blocked) {
-            const auto* tile = blocked_q4_tile(weights, weight_row, blocks, i);
+        if constexpr (Blocked) {
+            const auto* tile = blocked_q4_tile(weights, row, blocks, i);
             const unsigned slot = (row & 3) * 4 + (i & 3);
             packed = reinterpret_cast<const unsigned*>(tile)[slot * 4 + word];
             scale = zinc_half_to_float(reinterpret_cast<const unsigned short*>(tile + 256)[slot]);
@@ -267,34 +260,62 @@ extern "C" __global__ void inkling_q4_0_q8(
         sum = fmaf(scale * x[i].scale, float(dot), sum);
     }
     for (unsigned step = 8; step; step >>= 1) sum += __shfl_down(sum, step, 16);
-    if (lane == 0) y[size_t(route) * p.rows + row] = sum;
+    return sum;
+}
+
+extern "C" __global__ void inkling_q4_0_q8(
+        const unsigned char* weights, const Q8Block* x, const unsigned* ids, float* y, Matrix p) {
+    const unsigned row = blockIdx.x * 4 + threadIdx.x / 16;
+    if (row >= p.rows) return;
+    const unsigned route = blockIdx.y;
+    const unsigned expert = p.routes ? ids[route] : 0;
+    const unsigned input = p.routes && !p.per_route ? route / p.routes : route;
+    const unsigned blocks = p.cols / 32;
+    const size_t weight_row = size_t(expert) * p.rows + row;
+    x += size_t(input) * blocks;
+    const float sum = p.blocked ? packed_q4_dot<true>(weights, x, weight_row, blocks)
+                                : packed_q4_dot<false>(weights, x, weight_row, blocks);
+    if ((threadIdx.x & 15) == 0) y[size_t(route) * p.rows + row] = sum;
 }
 
 struct MatrixTile { unsigned rows, cols, count, routes, per_route, blocked; };
 
 // Map four draft rows to one weight row. Sparse rows are grouped by expert;
 // padding is skipped so weights and their scales are loaded just once.
-extern "C" __global__ void inkling_q4_0_q8_shared4(
+template<bool Routed>
+__device__ __forceinline__ void packed_q4_rows4(
         const unsigned char* weights, const Q8Block* x, const unsigned* order,
-        const unsigned* groups, float* output, MatrixTile p) {
+        const unsigned* groups, float* output, MatrixTile p, unsigned row) {
     constexpr unsigned missing = 0xffffffffu;
-    const unsigned row = blockIdx.x * 4 + threadIdx.x / 16;
-    const unsigned expert = p.routes ? groups[blockIdx.y] : 0;
+    const bool routed = Routed && p.routes;
+    const unsigned expert = routed ? groups[blockIdx.y] : 0;
     if (row >= p.rows || expert == missing) return;
     const unsigned lane = threadIdx.x & 15;
     const unsigned word = lane & 3;
     const unsigned blocks = p.cols / 32;
     const size_t weight_row = size_t(expert) * p.rows + row;
+    // A padded expert tile often contains one route in verification. Use the
+    // same dot and reduction as rowwise decode for that route.
+    if (routed && order[blockIdx.y * 4 + 1] == missing) {
+        const unsigned packed = order[blockIdx.y * 4];
+        const unsigned token = packed >> 16;
+        const unsigned route = token * p.routes + (packed & 0xffffu);
+        const auto* activation = x + size_t(p.per_route ? route : token) * blocks;
+        const float sum = p.blocked ? packed_q4_dot<true>(weights, activation, weight_row, blocks)
+                                    : packed_q4_dot<false>(weights, activation, weight_row, blocks);
+        if (lane == 0) output[size_t(route) * p.rows + row] = sum;
+        return;
+    }
     const auto* weight_data = weights + weight_row * blocks * 18;
     const Q8Block* activations[4];
     unsigned offsets[4];
     #pragma unroll
     for (unsigned j = 0; j < 4; ++j) {
         const unsigned slot = blockIdx.y * 4 + j;
-        const unsigned packed = p.routes ? order[slot] : slot;
-        const unsigned token = p.routes ? packed >> 16 : slot;
-        const bool valid = p.routes ? packed != missing : slot < p.count;
-        const unsigned route = p.routes ? token * p.routes + (packed & 0xffffu) : token;
+        const unsigned packed = routed ? order[slot] : slot;
+        const unsigned token = routed ? packed >> 16 : slot;
+        const bool valid = routed ? packed != missing : slot < p.count;
+        const unsigned route = routed ? token * p.routes + (packed & 0xffffu) : token;
         offsets[j] = valid ? route : missing;
         activations[j] = x + size_t(valid ? (p.per_route ? route : token) : 0) * blocks;
     }
@@ -328,6 +349,54 @@ extern "C" __global__ void inkling_q4_0_q8_shared4(
         for (unsigned step = 8; step; step >>= 1) sums[j] += __shfl_down(sums[j], step, 16);
         if (lane == 0) output[size_t(offsets[j]) * p.rows + row] = sums[j];
     }
+}
+
+extern "C" __global__ void inkling_q4_0_q8_shared4(
+        const unsigned char* weights, const Q8Block* x, const unsigned* order,
+        const unsigned* groups, float* output, MatrixTile p) {
+    packed_q4_rows4<true>(weights, x, order, groups, output, p,
+                         blockIdx.x * 4 + threadIdx.x / 16);
+}
+
+struct ProjectionRegion {
+    const unsigned char* weights;
+    float* output;
+    unsigned rows, end_group;
+};
+
+struct SharedQ4 {
+    ProjectionRegion regions[6];
+    unsigned cols, count, tokens;
+};
+
+// Give each projection the same groups of four rows as a separate GEMV.
+template<bool Verify>
+__device__ __forceinline__ void shared_q4_projections(const Q8Block* x, const SharedQ4& p) {
+    unsigned start = 0;
+    for (unsigned i = 0; i < p.count; ++i) {
+        const auto& projection = p.regions[i];
+        if (blockIdx.x < projection.end_group) {
+            const unsigned row = (blockIdx.x - start) * 4 + threadIdx.x / 16;
+            if (row >= projection.rows) return;
+            if constexpr (Verify) {
+                packed_q4_rows4<false>(projection.weights, x, nullptr, nullptr, projection.output,
+                                       MatrixTile{projection.rows, p.cols, p.tokens, 0, 0, 0}, row);
+            } else {
+                const float sum = packed_q4_dot<false>(projection.weights, x, row, p.cols / 32);
+                if ((threadIdx.x & 15) == 0) projection.output[row] = sum;
+            }
+            return;
+        }
+        start = projection.end_group;
+    }
+}
+
+extern "C" __global__ void inkling_q4_shared_input(const Q8Block* x, SharedQ4 p) {
+    shared_q4_projections<false>(x, p);
+}
+
+extern "C" __global__ void inkling_q4_verify_shared_input(const Q8Block* x, SharedQ4 p) {
+    shared_q4_projections<true>(x, p);
 }
 
 // Each wave computes 16 weight rows by 16 activation rows, sharing an
@@ -774,14 +843,36 @@ extern "C" __global__ void inkling_attention(
         return;
     }
 
+    // A tile visits consecutive cache rows and can cross the ring end once.
+    const unsigned first_slot = first < p.capacity ? first : first % p.capacity;
+    const unsigned contiguous = min(len, p.capacity - first_slot);
+    const size_t head_offset = kv_head * p.dim;
+    const size_t first_row = size_t(first_slot) * kv_width + head_offset;
+
+    // Each lane reuses the same query elements across all keys in the tile.
+    const bool full_head = p.dim == 128;
+    float query_fragment[8];
+    if (full_head) {
+        #pragma unroll
+        for (unsigned i = 0; i < 8; ++i) query_fragment[i] = q[lane + 16 * i];
+    }
+
     __shared__ float scores[attention_tile];
     const float scale = rsqrtf(float(p.dim));
     for (unsigned i = threadIdx.x / 16; i < len; i += 4) {
         const unsigned pos = first + i;
         const unsigned distance = query_pos - pos;
-        const __half* key = keys + size_t(pos % p.capacity) * kv_width + kv_head * p.dim;
+        const size_t row = i < contiguous ? first_row + size_t(i) * kv_width
+                                          : head_offset + size_t(i - contiguous) * kv_width;
+        const __half* key = keys + row;
         float dot = 0.0f, offset = 0.0f;
-        for (unsigned d = lane; d < p.dim; d += 16) dot = fmaf(q[d], __half2float(key[d]), dot);
+        if (full_head) {
+            #pragma unroll
+            for (unsigned j = 0; j < 8; ++j)
+                dot = fmaf(query_fragment[j], __half2float(key[lane + 16 * j]), dot);
+        } else {
+            for (unsigned d = lane; d < p.dim; d += 16) dot = fmaf(q[d], __half2float(key[d]), dot);
+        }
         if (distance < p.rel_extent) {
             const float* tap = bias + size_t(distance) * p.rel_dim;
             for (unsigned d = lane; d < p.rel_dim; d += 16) offset = fmaf(rel[d], tap[d], offset);
@@ -813,9 +904,11 @@ extern "C" __global__ void inkling_attention(
     __syncthreads();
     for (unsigned d = threadIdx.x; d < p.dim; d += 64) {
         float out = 0.0f;
-        for (unsigned i = 0; i < len; ++i) {
-            const size_t row = size_t((first + i) % p.capacity) * kv_width + kv_head * p.dim;
-            out = fmaf(scores[i], __half2float(values[row + d]), out);
+        for (unsigned i = 0; i < contiguous; ++i) {
+            out = fmaf(scores[i], __half2float(values[first_row + size_t(i) * kv_width + d]), out);
+        }
+        for (unsigned i = contiguous; i < len; ++i) {
+            out = fmaf(scores[i], __half2float(values[head_offset + size_t(i - contiguous) * kv_width + d]), out);
         }
         if (p.tiles == 1) {
             const size_t idx = query_idx * p.dim + d;

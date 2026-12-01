@@ -42,6 +42,8 @@ const Kernel = enum {
     inkling_quantize,
     inkling_repack_q4,
     inkling_q4_0_q8,
+    inkling_q4_shared_input,
+    inkling_q4_verify_shared_input,
     inkling_q4_0_q8_shared4,
     inkling_q4_0_wmma,
     build_expert_order_padded_4,
@@ -73,6 +75,8 @@ const kernel_fields = @typeInfo(Kernel).@"enum".field_names;
 const empty_pipeline = pipeline.CudaPipeline{ .handle = null, .max_threads = 0, .shared_mem = 0 };
 
 const Matrix = extern struct { rows: u32, cols: u32, kind: u32, routes: u32, per_route: u32, blocked: u32 = 0 };
+const ProjectionRegion = extern struct { weights: u64, output: u64, rows: u32, end_group: u32 };
+const SharedQ4 = extern struct { regions: [6]ProjectionRegion, cols: u32, count: u32, tokens: u32 };
 const MatrixTile = extern struct { rows: u32, cols: u32, count: u32, routes: u32, per_route: u32, blocked: u32 };
 const Repack = extern struct { blocks: u32 };
 const ExpertOrder = extern struct { count: u32, used: u32, experts: u32, stride: u32, padded: u32 };
@@ -934,6 +938,10 @@ pub const ForwardInkling = struct {
     }
 
     fn projectSharedInput(self: *const ForwardInkling, cmd: *command.CudaCommand, x: *const Buffer, projects: []const Projection, count: u32) void {
+        const grouped = self.verifying and self.verification.?.mode == .grouped;
+        if (self.use_q8 and (grouped or (count == 1 and !self.verifying)) and
+            self.projectSharedQ4(cmd, x, projects, count, grouped)) return;
+
         var prepared = false;
         for (projects) |p| {
             if (self.use_q8 and (count == 1 or count >= 8 or self.verifying) and p.weight.info.type_ == .q4_0) {
@@ -953,6 +961,33 @@ pub const ForwardInkling = struct {
                 self.project(cmd, p.weight, x, p.out, count);
             }
         }
+    }
+
+    fn projectSharedQ4(self: *const ForwardInkling, cmd: *command.CudaCommand, x: *const Buffer, projects: []const Projection, count: u32, grouped: bool) bool {
+        var params: SharedQ4 = std.mem.zeroes(SharedQ4);
+        if (projects.len < 2 or projects.len > params.regions.len) return false;
+        params.cols = @intCast(projects[0].weight.info.dims[0]);
+        params.count = @intCast(projects.len);
+        params.tokens = count;
+
+        var end_group: u32 = 0;
+        for (projects, params.regions[0..projects.len]) |projection, *region| {
+            const info = projection.weight.info;
+            if (info.type_ != .q4_0 or info.dims[0] != params.cols) return false;
+            const rows: u32 = @intCast(info.dims[1]);
+            end_group += groups(rows, 4);
+            region.* = .{
+                .weights = projection.weight.gpu_buffer.devicePtr(),
+                .output = projection.out.devicePtr(),
+                .rows = rows,
+                .end_group = end_group,
+            };
+        }
+
+        self.packQ8(cmd, x, params.cols, count);
+        const kernel: Kernel = if (grouped) .inkling_q4_verify_shared_input else .inkling_q4_shared_input;
+        self.dispatch(cmd, kernel, .{ end_group, if (grouped) groups(count, 4) else 1, 1 }, &.{&self.scratch.q8}, params);
+        return true;
     }
 
     fn norm(self: *const ForwardInkling, cmd: *command.CudaCommand, x: *const Buffer, w: ?Weight, y: *const Buffer, count: u32, offset: u32) void {
@@ -1173,7 +1208,7 @@ pub const ForwardInkling = struct {
             .linear_beta = d.situ_linear_beta,
         };
         const activation_grid = .{ groups(d.expert_width, threads), count * d.active, @as(u32, 1) };
-        if (count == 1 and self.use_q8 and l.down.info.type_ == .q4_0) {
+        if ((count == 1 or self.verifying) and self.use_q8 and l.down.info.type_ == .q4_0) {
             self.dispatch(cmd, .inkling_situ_q8, activation_grid, &.{ &s.gate_up, &s.q8 }, activation);
             self.packedQ4(cmd, l.down, &s.expert_result, .{
                 .rows = d.hidden,
@@ -1182,7 +1217,7 @@ pub const ForwardInkling = struct {
                 .routes = d.active,
                 .per_route = 1,
                 .blocked = @intFromBool(self.blocked_experts),
-            }, count, false);
+            }, count, tile == 16);
         } else {
             self.dispatch(cmd, .inkling_situ, activation_grid, &.{ &s.gate_up, &s.expert_hidden }, activation);
             self.matrix(cmd, l.down, &s.expert_hidden, &s.expert_result, d.hidden, count, d.active, true, tile);
