@@ -281,12 +281,12 @@ with `return_tokens: true`, temperature zero, seed zero, and a cleared slot
 before each request. Three consecutive requests at a five-token draft window
 reproduced the same divergence points. [Published prompts and model hashes](https://zolotukhin.ai/zinc/benchmarks.json)
 
-| Prompt | First differing output token | Token ID off → on |
-| --- | ---: | --- |
-| Quick chat | 82 | 149876 → 165407 |
-| Coding review | 113 | 152103 → 196997 |
-| Incident context | All 128 tokens matched | — |
-| Long coding draft | 9 | 149887 → 150665 |
+| Prompt            | First differing output token | Token ID off → on |
+| ----------------- | ---------------------------: | ----------------- |
+| Quick chat        |                           82 | 149876 → 165407   |
+| Coding review     |                          113 | 152103 → 196997   |
+| Incident context  |       All 128 tokens matched | —                 |
+| Long coding draft |                            9 | 149887 → 150665   |
 
 The two highest target scores reversed order at each first difference.
 A one-token draft window still differed on three prompts. Disabling

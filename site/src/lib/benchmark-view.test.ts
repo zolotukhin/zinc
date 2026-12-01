@@ -24,9 +24,13 @@ test('MTP off selects the entire measured variant without changing the artifact'
   const off = rowsFor(target, 'core', 'off').find((row) => row.model.id === selected.id)!;
   const on = rowsFor(target, 'core', 'on').find((row) => row.model.id === selected.id)!;
   expect(off.zinc).toEqual(original.variants!.mtp_off.zinc);
-  expect(off.measured_at).toBe(original.variants!.mtp_off.measured_at ?? selected.generated_at ?? target.generated_at);
+  expect(off.measured_at).toBe(
+    original.variants!.mtp_off.measured_at ?? selected.generated_at ?? target.generated_at,
+  );
   expect(off.provenance.zinc).toEqual(
-    original.variants!.mtp_off.provenance?.zinc ?? original.variants!.mtp_off.provenance ?? on.provenance.zinc,
+    original.variants!.mtp_off.provenance?.zinc ??
+      original.variants!.mtp_off.provenance ??
+      on.provenance.zinc,
   );
   expect(off.baseline).toEqual(original.variants!.mtp_off.baseline ?? on.baseline);
   expect(metric(off.zinc.decode_tps)).toBe(metric(original.variants!.mtp_off.zinc.decode_tps));
@@ -62,9 +66,13 @@ test('displayed phase times agree with the harness across every published target
 });
 
 test('the Inkling ROCm scope correction only qualifies workloads with passing output controls', () => {
-  for (const target of data.targets.filter(({ id }) => ['rdna-rocm', 'rdna-rx9070xt-rocm'].includes(id))) {
+  for (const target of data.targets.filter(({ id }) =>
+    ['rdna-rocm', 'rdna-rx9070xt-rocm'].includes(id),
+  )) {
     for (const scenarioId of scenarioOrder) {
-      const row = rowsFor(target, scenarioId, 'on').find(({ model }) => model.id === 'inkling-2-mini-q4-0')!;
+      const row = rowsFor(target, scenarioId, 'on').find(
+        ({ model }) => model.id === 'inkling-2-mini-q4-0',
+      )!;
       expect(row.zinc.prefill_timing_scope).toBe('target-and-draft-prefill');
       expect(row.baseline.prefill_timing_scope).toBe(row.zinc.prefill_timing_scope);
       expect(rowNotes(row).some(({ text }) => text.includes('timers cover different'))).toBe(false);
@@ -251,7 +259,9 @@ test('the dashboard covers every current RX 9070 XT model and workload', () => {
     const target = data.targets.find((entry) => entry.id === id)!;
     expect(target.machine.gpu).toContain('Radeon AI PRO R9700');
     for (const workload of scenarioOrder) {
-      expect(rowsFor(target, workload, 'off').some((row) => row.model.id === currentModels[0])).toBe(true);
+      expect(
+        rowsFor(target, workload, 'off').some((row) => row.model.id === currentModels[0]),
+      ).toBe(true);
     }
   }
 });
@@ -261,13 +271,15 @@ test('the drafting-on view includes only recorded speculative runs', () => {
   const paired = {
     id: 'paired',
     label: 'Paired',
-    scenarios: [{
-      ...row(),
-      id: 'core',
-      zinc: { ...engine(10), speculative_decoding: { enabled: true } },
-      baseline: { ...engine(20), speculative_decoding: { enabled: true } },
-      variants: { mtp_off: row() },
-    }],
+    scenarios: [
+      {
+        ...row(),
+        id: 'core',
+        zinc: { ...engine(10), speculative_decoding: { enabled: true } },
+        baseline: { ...engine(20), speculative_decoding: { enabled: true } },
+        variants: { mtp_off: row() },
+      },
+    ],
   };
   const target = { models: [offOnly, paired] };
   expect(rowsFor(target, 'core', 'on').map((item) => item.model.id)).toEqual(['paired']);

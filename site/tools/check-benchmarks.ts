@@ -70,9 +70,14 @@ try {
 
   await page.getByRole('link', { name: 'Inkling 2 Mini RX 9070 XT follow-up' }).click();
   await page.getByRole('heading', { name: 'Inkling 2 Mini prefill follow-up' }).waitFor();
-  const followUp = page.getByRole('region', { name: 'Inkling 2 Mini prefill follow-up', exact: true });
+  const followUp = page.getByRole('region', {
+    name: 'Inkling 2 Mini prefill follow-up',
+    exact: true,
+  });
   assert.match(await followUp.innerText(), /925\.37 tok\/s.*915\.74 tok\/s/s);
-  const rawLink = await followUp.getByRole('link', { name: 'All four prompts, build IDs and GGUF hashes' }).getAttribute('href');
+  const rawLink = await followUp
+    .getByRole('link', { name: 'All four prompts, build IDs and GGUF hashes' })
+    .getAttribute('href');
   const raw = await context.request.get(new URL(rawLink!, base).href);
   assert.equal(raw.status(), 200);
   assert.deepEqual(await raw.json(), inklingPrefill);
@@ -122,9 +127,14 @@ try {
             overall == null ? 'neutral' : overall >= 1 ? 'ahead' : 'behind',
           );
           await card.locator('.row-evidence > summary').click();
-          const zincEvidence = (label: string) => card.locator('tbody tr').filter({
-            has: page.getByRole('rowheader', { name: label, exact: true }),
-          }).locator('td').first();
+          const zincEvidence = (label: string) =>
+            card
+              .locator('tbody tr')
+              .filter({
+                has: page.getByRole('rowheader', { name: label, exact: true }),
+              })
+              .locator('td')
+              .first();
           const measured = await zincEvidence('Measured runs').innerText();
           assert.equal(measured, String(row.zinc?.decode_tps?.samples?.length ?? 'Not recorded'));
           const ms = row.zinc?.ms_per_token?.median ?? row.zinc?.ms_per_token?.avg;
@@ -133,7 +143,10 @@ try {
             ms == null ? 'Not recorded' : ms.toFixed(1),
           );
           if (row.model.server_kv_cache) {
-            assert.equal(await zincEvidence('K/V cache').innerText(), row.model.server_kv_cache.zinc ?? 'Not recorded');
+            assert.equal(
+              await zincEvidence('K/V cache').innerText(),
+              row.model.server_kv_cache.zinc ?? 'Not recorded',
+            );
           }
           assert.equal(
             await card.locator('.prompt code').textContent(),
