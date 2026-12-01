@@ -67,7 +67,9 @@ export function hasMtpVariants(target: BenchmarkRecord) {
 export function backendLabel(target: BenchmarkRecord) {
   const labels: Record<string, string> = {
     'rdna-rocm': 'HIP / ROCm',
+    'rdna-rx9070xt-rocm': 'HIP / ROCm',
     rdna: 'Vulkan',
+    'rdna-rx9070xt': 'Vulkan',
     'rdna-zinc-rt': 'ZINC_RT',
     intel: 'Vulkan',
     metal: 'Metal',
@@ -90,6 +92,8 @@ export function rowsFor(target: BenchmarkRecord, scenarioId: string, mode: MtpMo
     .flatMap((model: BenchmarkRecord) => {
       const original = scenarios(model).find((scenario) => scenario.id === scenarioId);
       if (!original) return [];
+      if (mode === 'on' && !original.zinc?.speculative_decoding?.enabled &&
+          !original.baseline?.speculative_decoding?.enabled) return [];
       const variant =
         mode === 'off' && original.zinc?.speculative_decoding?.enabled
           ? original.variants?.mtp_off

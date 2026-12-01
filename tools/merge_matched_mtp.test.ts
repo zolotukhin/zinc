@@ -146,8 +146,9 @@ test('matched publication switches both engines and preserves other models sourc
   const retained = result.targets[0].models.find((model) => model.id === 'retained');
   expect(retained.generated_at).toBe('2026-09-01T00:00:00Z');
   expect(retained.provenance.llama_cpp.commit).toBe('old-llama');
-  const old = rowsFor(result.targets[0], 'core', 'on').find((row) => row.model.id === 'retained')!;
+  const old = rowsFor(result.targets[0], 'core', 'off').find((row) => row.model.id === 'retained')!;
   expect(old.provenance.harness).toBeNull();
+  expect(rowsFor(result.targets[0], 'core', 'on').some((row) => row.model.id === 'retained')).toBe(false);
   expect(on.provenance.harness.path).toBe('tools/benchmark_matched_mtp.py');
   expect(on.model.measurement_history[0].provenance.llama_cpp.commit).toBe('old-llama');
   const again = mergeMatchedReports(result, [fixture()]);

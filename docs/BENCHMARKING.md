@@ -6,15 +6,19 @@ How to reproduce ZINC's published numbers, run an ad-hoc llama.cpp baseline, and
 
 The [benchmark dashboard](https://zolotukhin.ai/zinc/benchmarks/) renders the measurements in `site/src/data/zinc-performance.json`, collected by `tools/performance_suite.mjs`. Runs pair ZINC against llama.cpp on the same hardware and model file across four workloads: quick chat (`core`), coding review (`context-medium`), incident context (`context-long`), and long coding draft (`decode-extended`). Production is published with a manual Cloudflare Pages upload after validation; a push to `main` does not deploy it.
 
-The Inkling 2 Mini rows cover the Radeon RX 9070 XT and Radeon AI PRO R9700.
-Both cards have same-backend ROCm and Vulkan comparisons. For each workload,
-the suite discards one warmup and reports the median of three measured requests.
-The ROCm tabs include the recorded DSpark runs. ZINC’s Vulkan development build
-had lower decode throughput than llama.cpp Vulkan on both cards. Repetitive
-Vulkan previews are flagged in the long coding workload.
-The underlying samples cover the alternate llama.cpp backend and the tuned
-RX 9070 XT repeats.
-[Inkling benchmark samples](https://zolotukhin.ai/blog/inkling-2-mini-amd/benchmark-results.json)
+The dashboard has separate ROCm and Vulkan views for the RX 9070 XT and Radeon
+AI PRO R9700. The RX 9070 XT rows cover Inkling 2 Mini, Qwen 3.5 9B, Qwen 3.8 27B,
+and Muse Glimmer 30B. The Vulkan view also includes the Qwen3 0.6B release
+qualification model. The table records the configured context and shows the
+failure reason when a model or workload cannot run. Each completed measurement
+is the median of three requests after one warmup.
+
+The refreshed Inkling rows use the same pre-rendered final-answer prompt for
+both servers. The prompt sets thinking effort to zero and ends at the start of
+the model’s text response. Muse Glimmer uses the same direct comparison with
+its low-reasoning user channel. The original Inkling chat-based runs and
+alternate-backend comparisons are available in the dated article evidence.
+[Inkling benchmark archive](https://zolotukhin.ai/blog/inkling-2-mini-amd/benchmark-results.json)
 
 The November 29 RX 9070 XT development runs cover matching reasoning effort,
 Vulkan kernel timings, exact answers, and an 8K and 16K context check.
@@ -42,9 +46,12 @@ Use the suite's server-vs-server path for any headline "ZINC vs baseline" claim 
 
 Both engines must read the same prompt. Chat requests therefore carry an explicit system turn and `enable_thinking: false` (top level for ZINC, `chat_template_kwargs` for llama.cpp). Without them the two servers render different prompts from the same request: ZINC injects its own short system turn and closes the think block, while the GGUF Jinja that llama.cpp runs can add a long reasoning directive and open one (Qwen 3.8 read 47–66 prompt tokens in ZINC against 87 in llama.cpp). Every comparison records both prompt token counts and a `prompt_parity` flag, and the dashboard shows how many rows matched.
 
-Inkling 2 Mini also needs `reasoning_effort: "none"` in the llama.cpp request.
-Its GGUF template reads that field to render effort zero, matching ZINC's
-`enable_thinking: false`.
+For pre-rendered Inkling 2 Mini and Muse Glimmer runs, send the dashboard’s
+full recorded prompt as `prompt` to `/v1/completions` on each server. Keep its
+model-native role and channel markers intact. For llama.cpp in this campaign,
+we disabled the RAM prompt cache and cleared the single slot before each
+request using `POST /slots/0?action=erase` with `--slot-save-path` set to a temporary
+directory. Clearing the slot occurs outside the timed request.
 
 `prompt_parity` holds only when the two token counts differ by at most one (BOS accounting). A looser allowance once hid a Gemma 4 tokenizer bug that turned a 353-token prompt into 357.
 

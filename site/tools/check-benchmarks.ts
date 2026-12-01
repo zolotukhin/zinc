@@ -112,13 +112,19 @@ try {
             overall == null ? 'neutral' : overall >= 1 ? 'ahead' : 'behind',
           );
           await card.locator('.row-evidence > summary').click();
-          const measured = await card.locator('tbody tr').nth(3).locator('td').first().innerText();
+          const zincEvidence = (label: string) => card.locator('tbody tr').filter({
+            has: page.getByRole('rowheader', { name: label, exact: true }),
+          }).locator('td').first();
+          const measured = await zincEvidence('Measured runs').innerText();
           assert.equal(measured, String(row.zinc?.decode_tps?.samples?.length ?? 'Not recorded'));
           const ms = row.zinc?.ms_per_token?.median ?? row.zinc?.ms_per_token?.avg;
           assert.equal(
-            await card.locator('tbody tr').nth(5).locator('td').first().innerText(),
+            await zincEvidence('Decode time per token (ms)').innerText(),
             ms == null ? 'Not recorded' : ms.toFixed(1),
           );
+          if (row.model.server_kv_cache) {
+            assert.equal(await zincEvidence('K/V cache').innerText(), row.model.server_kv_cache.zinc ?? 'Not recorded');
+          }
           assert.equal(
             await card.locator('.prompt code').textContent(),
             row.prompt ?? 'Not recorded',
@@ -139,9 +145,15 @@ try {
   }
 
   // Shared URLs, history, invalid parameters, and the original #rdna links.
-  await page.goto(`${base}/zinc/benchmarks/?workload=context-long&mtp=on#rdna`);
+  await page.goto(`${base}/zinc/benchmarks/#rdna`);
   await page.waitForSelector('[data-benchmarks][data-initialized="true"]');
-  const amd = page.locator('[data-bench-target-panel="rdna"]');
+  assert.equal(await page.locator('[data-bench-target-panel="rdna"]').isVisible(), true);
+
+  const draftingTarget = data.targets.find(hasMtpVariants);
+  assert.ok(draftingTarget, 'at least one published target has drafting measurements');
+  await page.goto(`${base}/zinc/benchmarks/?workload=context-long&mtp=on#${draftingTarget.id}`);
+  await page.waitForSelector('[data-benchmarks][data-initialized="true"]');
+  const amd = page.locator(`[data-bench-target-panel="${draftingTarget.id}"]`);
   assert.equal(await amd.locator('[data-mtp-mode="on"]').getAttribute('aria-pressed'), 'true');
   assert.equal(
     await amd.locator('[data-bench-scenario="context-long"]').getAttribute('aria-pressed'),

@@ -35,6 +35,8 @@ function measuredRuns(methodology: BenchmarkRecord) {
 const keywords = 'ZINC benchmarks, llama.cpp comparison, ROCm, Vulkan, Metal, CUDA, Intel Arc, local LLM, prefill throughput, decode throughput, inference latency';
 const dataUrl = '/zinc/benchmarks.json';
 const guideUrl = '/zinc/docs/benchmarking/';
+const rx9070xtSpec = 'https://www.amd.com/en/products/graphics/desktops/radeon/9000-series/amd-radeon-rx-9070xt.html';
+const r9700Spec = 'https://www.amd.com/content/dam/amd/en/documents/partner-hub/radeon-pro/radeon-ai-pro-r9700-datasheet.pdf';
 const jsonLd = {
   '@context': 'https://schema.org',
   '@graph': [
@@ -159,7 +161,7 @@ const jsonLd = {
               <nav class="resource-links" aria-label={`${backendLabel(target)} reproducibility sources`}>
                 <a href={zincSource}>{provenance.zinc?.commit ? 'Runner at recorded revision' : 'Current runner (revision not recorded)'}</a>
                 <a href={sourceUrl(provenance.zinc?.commit, 'src/model/catalog.zig')}>{provenance.zinc?.commit ? 'Model catalog at revision' : 'Current model catalog'}</a>
-                {target.id.startsWith('rdna') && <a href="https://www.amd.com/content/dam/amd/en/documents/partner-hub/radeon-pro/radeon-ai-pro-r9700-datasheet.pdf">AMD GPU specification</a>}
+                {target.id.startsWith('rdna') && <a href={target.id.startsWith('rdna-rx9070xt') ? rx9070xtSpec : r9700Spec}>AMD GPU specification</a>}
                 <a href={guideUrl}>Reproduction guide</a>
                 <a href={dataUrl}>Published data &amp; samples</a>
               </nav>
@@ -216,7 +218,7 @@ const jsonLd = {
                       return (
                         <article class="model-card" data-bench-model={row.model.id}>
                           <div class="model-chart">
-                            <header class="model-heading"><h4>{row.model.label}</h4><p><code>{row.model.quant}</code> · {formatDate(row.measured_at)}</p><span class="mtp-badge">{pairing.label}</span></header>
+                            <header class="model-heading"><h4>{row.model.label}</h4><p><code>{row.model.quant}</code>{row.model.server_context_tokens && <> · {row.model.server_context_tokens.toLocaleString('en-US')}-token context</>} · {formatDate(row.measured_at)}</p><span class="mtp-badge">{pairing.label}</span></header>
                             {(['prefill_tps', 'decode_tps'] as const).map((phase) => {
                               const zinc = metric(row.zinc?.[phase]);
                               const llama = metric(row.baseline?.[phase]);
@@ -240,6 +242,8 @@ const jsonLd = {
                                   <tr><th scope="row">Prefill tokens</th><td>{formatNumber(row.zinc?.prefill_tokens ?? row.zinc?.prompt_tokens, 0)}</td><td>{formatNumber(row.baseline?.prefill_tokens ?? row.baseline?.prompt_tokens, 0)}</td></tr>
                                   <tr><th scope="row">Output tokens / requested cap</th><td>{formatNumber(row.zinc?.generated_tokens, 0)} / {row.max_tokens}</td><td>{formatNumber(row.baseline?.generated_tokens, 0)} / {row.max_tokens}</td></tr>
                                   <tr><th scope="row">Measured runs</th><td>{zincCount ?? 'Not recorded'}</td><td>{llamaCount ?? 'Not recorded'}</td></tr>
+                                  {row.model.server_kv_cache && <tr><th scope="row">K/V cache</th><td>{row.model.server_kv_cache.zinc ?? 'Not recorded'}</td><td>{row.model.server_kv_cache.llama_cpp ?? 'Not recorded'}</td></tr>}
+                                  {(row.zinc?.offloaded_layers != null || row.baseline?.offloaded_layers != null) && <tr><th scope="row">GPU layers</th><td>{row.zinc?.offloaded_layers ?? 'Not recorded'}</td><td>{row.baseline?.offloaded_layers ?? 'Not recorded'}{row.baseline?.total_layers != null && ` / ${row.baseline.total_layers}`}</td></tr>}
                                   <tr><th scope="row">Prefill time (ms)</th><td>{formatNumber(metric(row.zinc?.prefill_ms))}</td><td>{formatNumber(metric(row.baseline?.prefill_ms))}</td></tr>
                                   <tr><th scope="row">Decode time per token (ms)</th><td>{formatNumber(metric(row.zinc?.ms_per_token))}</td><td>{formatNumber(metric(row.baseline?.ms_per_token))}</td></tr>
                                   <tr><th scope="row">Combined phase time (s, derived)</th><td>{formatNumber(phaseSeconds(row.zinc), 3)}</td><td>{formatNumber(phaseSeconds(row.baseline), 3)}</td></tr>
@@ -247,9 +251,13 @@ const jsonLd = {
                                   <tr><th scope="row">Source commit</th><td><CommitReference project="zinc" provenance={zincProvenance} /></td><td><CommitReference project="llama.cpp" provenance={llamaProvenance} /></td></tr>
                                 </tbody></table>
                               </div>
-                              {[['ZINC', spec], ['llama.cpp', llamaSpec]].map(([engineName, stats]) => stats?.enabled && metric(stats.acceptance_pct) != null && <p class="config-note">{engineName} MTP median draft acceptance: {formatNumber(metric(stats.acceptance_pct))}%.</p>)}
+                              {Array.isArray(row.model.notes) && row.model.notes.length > 0 && <ul class="method-notes">{row.model.notes.map((note: string) => <li>{note}</li>)}</ul>}
+                              {row.zinc?.unavailable_reason && <p class="config-note"><strong>ZINC</strong> · {row.zinc.unavailable_reason}</p>}
+                              {row.baseline?.unavailable_reason && <p class="config-note"><strong>llama.cpp</strong> · {row.baseline.unavailable_reason}</p>}
+                              {[['ZINC', spec], ['llama.cpp', llamaSpec]].map(([engineName, stats]) => stats?.enabled && metric(stats.acceptance_pct) != null && <p class="config-note">Median {stats.method === 'dspark' ? 'DSpark' : 'MTP'} draft acceptance for {engineName} was {formatNumber(metric(stats.acceptance_pct))}%.</p>)}
+                              {spec?.enabled && row.alternate_baseline && <p class="config-note">llama.cpp {row.alternate_baseline.backend} with DSpark measured {formatNumber(metric(row.alternate_baseline.measurement.prefill_tps))} tok/s prefill and {formatNumber(metric(row.alternate_baseline.measurement.decode_tps))} tok/s decode. {row.alternate_baseline.review?.note}</p>}
                               <h5>Recorded user prompt</h5><pre class="prompt" tabindex="0" role="region" aria-label="Recorded user prompt"><code>{row.prompt ?? 'Not recorded'}</code></pre>
-                              <p class="config-note">Chat mode also applies the engine’s chat template and harness system message. <a href={sourceUrl(harnessProvenance?.commit ?? zincProvenance?.commit, harnessProvenance?.path ?? 'tools/performance_suite.mjs')}>{zincProvenance?.commit ? 'Read the runner at this revision' : 'Read the current runner (historical revision not recorded)'}</a> for the full request, flags, and warmup policy. Token counts allow a one-token BOS accounting difference.</p>
+                              <p class="config-note">{row.prompt_mode === 'raw' ? 'The servers received the recorded text as a raw completion prompt.' : 'Chat mode applies the engine’s chat template and the harness system message.'} <a href={sourceUrl(harnessProvenance?.commit ?? zincProvenance?.commit, harnessProvenance?.path ?? 'tools/performance_suite.mjs')}>{zincProvenance?.commit ? 'Read the runner at this revision' : 'Read the current runner (historical revision not recorded)'}</a> for the request and timing policy. Token counts allow a one-token BOS accounting difference.</p>
                               {row.model.benchmark_evidence_url && <p class="config-note"><a href={row.model.benchmark_evidence_url}>Full Inkling run data</a>, with both llama.cpp backends, exact checkpoint, and binary hashes.</p>}
                               {row.model.matched_mtp_evidence?.url && <p class="config-note"><a href={row.model.matched_mtp_evidence.url}>Download the complete matched MTP campaign</a>, including output controls and binary/library hashes.</p>}
                               {row.model.revalidation_evidence?.url && <p class="config-note">{row.model.benchmark_protocol === 'persistent-server' && <>Persistent server vs persistent server. </>}{row.model.revalidation_evidence.prefill === 'serial' ? 'Default serial prefill.' : 'Default Vulkan prefill.'} {row.model.server_kv_cache?.zinc && <>Both engines use {row.model.server_kv_cache.zinc.toUpperCase()} K/V. </>}<a href={row.model.revalidation_evidence.url}>Reference checks and all benchmark samples</a>: {row.model.revalidation_evidence.exact_cli_tokens} exact CLI token choices and {row.model.revalidation_evidence.http_full_continuations} complete HTTP continuations, including request recovery. {row.model.revalidation_evidence.correctness_reference?.commit && <>Correctness reference: <a href={`https://github.com/ggml-org/llama.cpp/commit/${row.model.revalidation_evidence.correctness_reference.commit}`}>{row.model.revalidation_evidence.correctness_reference.commit.slice(0, 12)}</a>.</>}</p>}

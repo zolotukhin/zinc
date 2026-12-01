@@ -1,5 +1,4 @@
 import { expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
 import data from '../data/zinc-performance.json';
 import { buildComparison } from '../../../tools/performance_suite.mjs';
 import {
@@ -19,22 +18,21 @@ import {
 
 test('MTP off selects the entire measured variant without changing the artifact', () => {
   const target = data.targets.find((target) => target.id === 'rdna-rocm')!;
-  const original = target.models.find((model) => model.id === 'qwen38-27b-q4k-m')!.scenarios[0];
+  const selected = target.models.find((model) => model.scenarios[0].variants?.mtp_off)!;
+  const original = selected.scenarios[0];
   const snapshot = JSON.stringify(target);
-  const off = rowsFor(target, 'core', 'off').find((row) => row.model.id === 'qwen38-27b-q4k-m')!;
-  const on = rowsFor(target, 'core', 'on').find((row) => row.model.id === 'qwen38-27b-q4k-m')!;
+  const off = rowsFor(target, 'core', 'off').find((row) => row.model.id === selected.id)!;
+  const on = rowsFor(target, 'core', 'on').find((row) => row.model.id === selected.id)!;
   expect(off.zinc).toEqual(original.variants!.mtp_off.zinc);
-  expect(off.measured_at).toBe(original.variants!.mtp_off.measured_at);
+  expect(off.measured_at).toBe(original.variants!.mtp_off.measured_at ?? selected.generated_at ?? target.generated_at);
   expect(off.provenance.zinc).toEqual(
-    original.variants!.mtp_off.provenance.zinc ?? original.variants!.mtp_off.provenance,
+    original.variants!.mtp_off.provenance?.zinc ?? original.variants!.mtp_off.provenance ?? on.provenance.zinc,
   );
   expect(off.baseline).toEqual(original.variants!.mtp_off.baseline ?? on.baseline);
   expect(metric(off.zinc.decode_tps)).toBe(metric(original.variants!.mtp_off.zinc.decode_tps));
   expect(metric(on.zinc.decode_tps)).toBe(metric(original.zinc.decode_tps));
-  expect(metric(off.zinc.prefill_tps)).not.toBe(metric(on.zinc.prefill_tps));
-  expect(aggregate(rowsFor(target, 'core', 'off')).decode).not.toBe(
-    aggregate(rowsFor(target, 'core', 'on')).decode,
-  );
+  expect(off.zinc.speculative_decoding.enabled).toBe(false);
+  expect(on.zinc.speculative_decoding.enabled).toBe(true);
   expect(JSON.stringify(target)).toBe(snapshot);
 });
 
@@ -199,63 +197,60 @@ test('unavailable measurements retain their correctness note and investigation l
   ).toBe('caution');
 });
 
-test('the active dashboard lists Inkling on both Radeon cards and retires Gemma rows', () => {
-  const report = JSON.parse(
-    readFileSync(
-      new URL('../../public/blog/inkling-2-mini-amd/benchmark-results.json', import.meta.url),
-      'utf8',
-    ),
-  );
+test('the dashboard covers every current RX 9070 XT model and workload', () => {
+  const currentModels = [
+    'inkling-2-mini-q4-0',
+    'muse-glimmer-30b-q4k-m',
+    'qwen35-9b-q4k-m',
+    'qwen38-27b-q4k-m',
+  ];
   expect(
     data.targets.flatMap((target) => target.models).some((model) => model.id.startsWith('gemma')),
   ).toBe(false);
-  for (const [vulkanId, rocmId, gpuName] of [
-    ['rdna', 'rdna-rocm', 'Radeon AI PRO R9700'],
-    ['rdna-rx9070xt', 'rdna-rx9070xt-rocm', 'Radeon RX 9070 XT'],
-  ]) {
-    const gpu = report.gpus.find((entry: any) => entry.gpu === gpuName);
-    expect(gpu).toBeDefined();
-    const vulkan = data.targets.find((target) => target.id === vulkanId)!;
-    const rocm = data.targets.find((target) => target.id === rocmId)!;
-    expect(vulkan.machine.gpu).toContain(gpuName);
-    expect(rocm.machine.gpu).toContain(gpuName);
-    for (const id of scenarioOrder) {
-      const published = (target: any, mode: 'off' | 'on') =>
-        rowsFor(target, id, mode).find((row) => row.model.id === 'inkling-2-mini-q4-0')!;
-      const withoutDrafts = published(rocm, 'off');
-      const withDrafts = published(rocm, 'on');
-      const vulkanRow = published(vulkan, 'off');
-      const rocmSource = gpu.rocm_same_backend.scenarios.find((row: any) => row.id === id);
-      const draftSource = gpu.rocm_dspark_v1_1_0.scenarios.find((row: any) => row.id === id);
-      const vulkanSource = gpu.vulkan.scenarios.find((row: any) => row.id === id);
-      const tuned = gpu.decode_tuning_confirmation?.scenarios.find((row: any) => row.id === id);
-      for (const metric of ['prefill_tps', 'decode_tps']) {
-        expect(withoutDrafts.zinc[metric]).toEqual(
-          (tuned?.drafting_off.zinc ?? rocmSource.zinc)[metric],
-        );
-        expect(withDrafts.zinc[metric]).toEqual(
-          (tuned?.dspark_on.zinc ?? draftSource.zinc_rocm)[metric],
-        );
-        expect(withoutDrafts.baseline[metric]).toEqual(rocmSource.llama_cpp[metric]);
-        expect(withDrafts.baseline[metric]).toEqual(draftSource.llama_cpp_rocm[metric]);
-        expect(vulkanRow.zinc[metric]).toEqual(vulkanSource.zinc[metric]);
-        expect(vulkanRow.baseline[metric]).toEqual(vulkanSource.llama_cpp[metric]);
-      }
-      expect(withDrafts.model.server_context_tokens).toBe(4096);
-      expect(withDrafts.zinc.speculative_decoding.method).toBe('dspark');
-      expect(withDrafts.baseline.speculative_decoding.enabled).toBe(true);
-      expect(withoutDrafts.zinc.speculative_decoding.enabled).toBe(false);
-      expect(withoutDrafts.baseline.speculative_decoding.enabled).toBe(false);
-      expect(vulkanRow.zinc.speculative_decoding.enabled).toBe(false);
-      expect(vulkanRow.zinc.decode_tps.samples).toHaveLength(3);
-      expect(withoutDrafts.zinc.decode_tps.samples).toHaveLength(3);
-      expect(withDrafts.zinc.decode_tps.samples).toHaveLength(3);
-      if (id === 'decode-extended') {
-        expect(qualityStatus(vulkanRow).tone).toBe('caution');
-        expect(overallRatio(vulkanRow)).toBeNull();
+  for (const [id, expected] of [
+    ['rdna-rx9070xt-rocm', currentModels],
+    ['rdna-rx9070xt', [...currentModels, 'qwen3-0.6b-q8-0']],
+  ] as const) {
+    const target = data.targets.find((entry) => entry.id === id)!;
+    expect(target.machine.gpu).toContain('RX 9070 XT');
+    for (const workload of scenarioOrder) {
+      const rows = rowsFor(target, workload, 'off');
+      expect(rows.map((row) => row.model.id).sort()).toEqual([...expected].sort());
+      for (const row of rows) {
+        for (const engine of [row.zinc, row.baseline]) {
+          if (engine?.unavailable_reason) continue;
+          expect(engine?.speculative_decoding?.enabled).toBe(false);
+          expect(engine?.prefill_tps?.samples).toHaveLength(3);
+          expect(engine?.decode_tps?.samples).toHaveLength(3);
+        }
       }
     }
   }
+  for (const id of ['rdna', 'rdna-rocm']) {
+    const target = data.targets.find((entry) => entry.id === id)!;
+    expect(target.machine.gpu).toContain('Radeon AI PRO R9700');
+    for (const workload of scenarioOrder) {
+      expect(rowsFor(target, workload, 'off').some((row) => row.model.id === currentModels[0])).toBe(true);
+    }
+  }
+});
+
+test('the drafting-on view includes only recorded speculative runs', () => {
+  const offOnly = { id: 'off', label: 'Off', scenarios: [{ ...row(), id: 'core' }] };
+  const paired = {
+    id: 'paired',
+    label: 'Paired',
+    scenarios: [{
+      ...row(),
+      id: 'core',
+      zinc: { ...engine(10), speculative_decoding: { enabled: true } },
+      baseline: { ...engine(20), speculative_decoding: { enabled: true } },
+      variants: { mtp_off: row() },
+    }],
+  };
+  const target = { models: [offOnly, paired] };
+  expect(rowsFor(target, 'core', 'on').map((item) => item.model.id)).toEqual(['paired']);
+  expect(rowsFor(target, 'core', 'off').map((item) => item.model.id)).toEqual(['off', 'paired']);
 });
 
 test('MTP off never silently displays an unpaired speculative measurement', () => {
