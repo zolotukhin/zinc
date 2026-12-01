@@ -759,6 +759,44 @@ extern "C" __global__ void inkling_conv(
     }
 }
 
+extern "C" __global__ void inkling_conv_prefill(
+        const float* raw, const float* taps, const float* dynamic_taps, float* history,
+        const float* residual, float* output, const unsigned* step, float*, Convolution p) {
+    // The host launches full groups of eight channels. Eight workers per
+    // channel can read the same input and previous history independently.
+    constexpr unsigned channels_per_group = 8;
+    constexpr unsigned workers = 64 / channels_per_group;
+    const unsigned c = blockIdx.x * channels_per_group + threadIdx.x % channels_per_group;
+    const unsigned worker = threadIdx.x / channels_per_group;
+    history += (size_t(p.history_offset) + c) * (p.taps - 1);
+    const unsigned dynamic_stride = p.dynamic_head_dim ? (p.channels / p.dynamic_head_dim) * p.taps : 0;
+    const unsigned dynamic_channel = p.dynamic_head_dim ? (c / p.dynamic_head_dim) * p.taps : 0;
+    const float* kernel = taps + c * p.taps;
+    const unsigned position = step[0];
+    for (int t = int(worker); t < int(p.count); t += workers) {
+        const size_t idx = size_t(t) * p.channels + c;
+        float out = raw[idx];
+        for (unsigned lag = 0; lag < p.taps && lag <= position + t; ++lag) {
+            const int src = t - int(lag);
+            const float x = src >= 0 ? raw[size_t(src) * p.channels + c] : history[int(p.taps - 1) + src];
+            const float tap = kernel[p.taps - 1 - lag] +
+                (dynamic_stride ? dynamic_taps[size_t(t) * dynamic_stride + dynamic_channel + lag] : 0.0f);
+            out = fmaf(x, tap, out);
+        }
+        output[idx] = out * p.scale + (p.residual ? residual[idx] : 0.0f);
+    }
+
+    // Finish every history read before one worker per channel rolls it forward.
+    __syncthreads();
+    if (worker != 0) return;
+    for (unsigned i = 0; i + 1 < p.taps; ++i) {
+        const int src = int(p.count + i) - int(p.taps - 1);
+        if (src >= 0) history[i] = raw[size_t(src) * p.channels + c];
+        else if (int(position) + src >= 0) history[i] = history[p.count + i];
+        else history[i] = 0.0f;
+    }
+}
+
 struct RestoreConv { unsigned channels, history_rows, offset, committed; };
 extern "C" __global__ void inkling_restore_conv(float* history, const float* trace, RestoreConv p) {
     const unsigned c = blockIdx.x * 64 + threadIdx.x;

@@ -21,6 +21,7 @@ const Weight = *const loader.LoadedTensor;
 const Layout = inkling.Layout;
 const empty_buffer = Buffer{ .handle = null, .size = 0 };
 const threads = 64;
+const conv_prefill_channels = 8;
 const mini_width = 2304;
 const q8_block_bytes = 36;
 const prefill_panel = 64;
@@ -54,6 +55,7 @@ const Kernel = enum {
     build_expert_order_padded_4,
     build_expert_order_padded_16,
     inkling_conv,
+    inkling_conv_prefill,
     inkling_restore_conv,
     inkling_clip,
     inkling_kv,
@@ -1090,7 +1092,10 @@ pub const ForwardInkling = struct {
         const taps = self.d.taps;
         const n: u32 = @intCast(w.info.dims[1]);
         const trace = if (self.verifying) &self.verification.?.convolution else &cache.convolution;
-        self.dispatch(cmd, .inkling_conv, .{ groups(n, threads), 1, 1 }, &.{
+        const parallel = !self.verifying and count >= 32 and n % conv_prefill_channels == 0;
+        const kernel: Kernel = if (parallel) .inkling_conv_prefill else .inkling_conv;
+        const columns: u32 = if (parallel) conv_prefill_channels else threads;
+        self.dispatch(cmd, kernel, .{ groups(n, columns), 1, 1 }, &.{
             x, &w.gpu_buffer, dynamic orelse x, &cache.convolution, residual orelse x, y, &self.scratch.tokens, trace,
         }, Conv{
             .channels = n,
