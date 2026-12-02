@@ -226,22 +226,24 @@ test('unavailable measurements retain their correctness note and investigation l
   ).toBe('caution');
 });
 
-test('the dashboard covers every current RX 9070 XT model and workload', () => {
-  const currentModels = [
+test('the dashboard covers every current RX 9070 XT and Intel Arc model and workload', () => {
+  const radeonModels = [
     'inkling-2-mini-q4-0',
     'muse-glimmer-30b-q4k-m',
     'qwen35-9b-q4k-m',
     'qwen38-27b-q4k-m',
   ];
+  const intelModels = ['qwen3-0.6b-q8-0', 'qwen35-9b-q4k-m', 'qwen38-27b-q4k-m'];
   expect(
     data.targets.flatMap((target) => target.models).some((model) => model.id.startsWith('gemma')),
   ).toBe(false);
-  for (const [id, expected] of [
-    ['rdna-rx9070xt-rocm', currentModels],
-    ['rdna-rx9070xt', [...currentModels, 'qwen3-0.6b-q8-0']],
+  for (const [id, gpu, expected] of [
+    ['rdna-rx9070xt-rocm', 'RX 9070 XT', radeonModels],
+    ['rdna-rx9070xt', 'RX 9070 XT', [...radeonModels, 'qwen3-0.6b-q8-0']],
+    ['intel', 'Intel Arc Pro B70', intelModels],
   ] as const) {
     const target = data.targets.find((entry) => entry.id === id)!;
-    expect(target.machine.gpu).toContain('RX 9070 XT');
+    expect(target.machine.gpu).toContain(gpu);
     for (const workload of scenarioOrder) {
       const rows = rowsFor(target, workload, 'off');
       expect(rows.map((row) => row.model.id).sort()).toEqual([...expected].sort());
@@ -260,9 +262,9 @@ test('the dashboard covers every current RX 9070 XT model and workload', () => {
     const target = data.targets.find((entry) => entry.id === id)!;
     expect(target.machine.gpu).toContain('Radeon AI PRO R9700');
     for (const workload of scenarioOrder) {
-      expect(
-        rowsFor(target, workload, 'off').some((row) => row.model.id === currentModels[0]),
-      ).toBe(true);
+      expect(rowsFor(target, workload, 'off').some((row) => row.model.id === radeonModels[0])).toBe(
+        true,
+      );
     }
   }
 });
