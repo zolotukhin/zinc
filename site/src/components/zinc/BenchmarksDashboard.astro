@@ -264,8 +264,13 @@ const jsonLd = {
                       const evidenceNotes = rowNotes(row);
                       return (
                         <article class="model-card" data-bench-model={row.model.id}>
-                          <div class="model-chart">
+                          <div class:list={['model-chart', { 'has-comparison-notes': evidenceNotes.length > 0 }]}>
                             <header class="model-heading"><h4>{row.model.label}</h4><p><code>{row.model.quant}</code>{row.model.server_context_tokens && <> · {row.model.server_context_tokens.toLocaleString('en-US')}-token context</>} · {formatDate(row.measured_at)}</p><span class="mtp-badge">{pairing.label}</span></header>
+                            {evidenceNotes.length > 0 && (
+                              <div class="comparison-notes" data-comparison-notes>
+                                {evidenceNotes.map((note) => <p class="row-note">{note.text}{note.href && <> <a href={note.href}>Correctness investigation</a></>}</p>)}
+                              </div>
+                            )}
                             {(['prefill_tps', 'decode_tps'] as const).map((phase) => {
                               const zinc = metric(row.zinc?.[phase]);
                               const llama = metric(row.baseline?.[phase]);
@@ -279,7 +284,6 @@ const jsonLd = {
                             })}
                             <div class="overall-result"><span>Overall</span><strong class={ratioTone(ratio)} data-overall>{formatRatio(ratio)}</strong></div>
                           </div>
-                          {evidenceNotes.map((note) => <p class="row-note">{note.text}{note.href && <> <a href={note.href}>Correctness investigation</a></>}</p>)}
                           <details class="row-evidence">
                             <summary>Prompt, timings &amp; source</summary>
                             <div class="evidence-body">
@@ -414,6 +418,8 @@ const jsonLd = {
   .zinc { background: var(--zinc); } .llama { background: var(--llama); }
   .model-card { padding: 1.15rem 0 .5rem; border-bottom: 1px solid var(--color-border); }
   .model-chart { display: grid; grid-template-columns: minmax(0, 1.1fr) repeat(2, minmax(0, 1.2fr)) minmax(100px, .55fr); align-items: center; gap: 1.3rem; }
+  .model-chart.has-comparison-notes { grid-template-columns: repeat(2, minmax(0, 1fr)) minmax(100px, .55fr); row-gap: .7rem; }
+  .has-comparison-notes .model-heading, .comparison-notes { grid-column: 1 / -1; }
   .model-heading h4 { margin: 0 0 .25rem; font-size: .83rem; line-height: 1.55; }
   .model-heading p { margin: 0; font-size: .66rem; color: var(--muted); }
   .model-heading code { padding: 0; background: none; font-size: .65rem; }
@@ -431,7 +437,8 @@ const jsonLd = {
   .ahead { color: #1a7347; } .behind { color: #a84820; } .neutral { color: var(--muted); }
   .overall-result .neutral { font-size: .72rem; font-weight: 400; }
   .mtp-badge { display: inline-block; margin-top: .35rem; font-size: .62rem; color: var(--color-accent); }
-  .row-note { margin: .7rem 0 .3rem; padding: .45rem .65rem; font-size: .72rem; }
+  .row-note { margin: 0; padding: .45rem .65rem; font-size: .78rem; }
+  .row-note + .row-note { margin-top: .35rem; }
   .row-evidence > summary { color: var(--muted); font-size: .7rem; padding: .45rem 0; }
   .evidence-body { padding: .6rem 0 1rem; }
   .table-scroll { overflow-x: auto; max-width: 100%; }
@@ -454,6 +461,7 @@ const jsonLd = {
   @media (max-width: 1100px) {
     .target-tabs { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .model-chart { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1.2fr); gap: 1rem; }
+    .model-chart.has-comparison-notes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .overall-result { grid-column: 1 / -1; display: flex; gap: .6rem; align-items: baseline; justify-content: end; }
     .overall-result span { margin: 0; }
   }
