@@ -127,14 +127,16 @@ try {
           if (notes.length) {
             const text = await comparisonNotes.innerText();
             for (const note of notes) assert.ok(text.includes(note.text));
-            const chartTop = await card
-              .locator('[data-phase]')
-              .first()
-              .evaluate((phase) => phase.getBoundingClientRect().top);
-            const notesBottom = await comparisonNotes.evaluate(
-              (note) => note.getBoundingClientRect().bottom,
-            );
-            assert.ok(notesBottom <= chartTop + 1, 'comparison notes must appear above rates');
+            const notesAboveRates = await card.evaluate((model) => {
+              const note = model.querySelector('[data-comparison-notes]');
+              const phase = model.querySelector('[data-phase]');
+              return (
+                note != null &&
+                phase != null &&
+                note.getBoundingClientRect().bottom <= phase.getBoundingClientRect().top + 1
+              );
+            });
+            assert.ok(notesAboveRates, 'comparison notes must appear above rates');
           }
           for (const phase of ['prefill_tps', 'decode_tps']) {
             for (const engine of ['zinc', 'baseline']) {
