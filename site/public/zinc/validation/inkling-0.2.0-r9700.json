@@ -1,0 +1,74 @@
+{
+  "candidate_run": 47032469968,
+  "commit": "46d254fbf18187fb5b280136e6196df837a071ba",
+  "context_length": 4096,
+  "draft_gguf_sha256": "3da00cf7c31bbe5662b3c0d373ecf782d74d32ef43990acc158ce60c2add72e0",
+  "gguf_sha256": "105a8cac3cc74f772484f105e49da2717bfa040735f2bfd69b72f09d94b4a76e",
+  "method": {
+    "chat_question": "What is the capital of France? Answer with the city name only.",
+    "checkpoint": "Inkling 2 Mini Q4_0",
+    "context_prompt": "Repeated text counted by the tokenizer included in each archive.",
+    "dspark_question": "Explain why a database flushes its write-ahead log before writing a dirty data page.",
+    "dspark_window": 5,
+    "parallel_requests": 1,
+    "sampling": "greedy"
+  },
+  "results": [
+    {
+      "archive_sha256": "e3334073cd6a6111de80a88d60ebd5d4be90d2c4d01633611f414e1a1c0febb1",
+      "backend": "rocm",
+      "binary_sha256": "286ff42436918d1fbae864be33f6280b93f54cea3a098876d265ffb8410dc8a0",
+      "chat": {
+        "browser_context_indicator": true,
+        "dspark": {
+          "accepted_tokens": 234,
+          "completion_tokens": 409,
+          "drafted_tokens": 880,
+          "greedy_match": true
+        },
+        "known_answer": "Paris",
+        "output_budget": 512,
+        "short_32_token_probe": {
+          "complete_visible_answer": false,
+          "completion_tokens": 32,
+          "finish_reason": "length"
+        },
+        "stream_matches_buffered": true
+      },
+      "context": {
+        "chat_recovered": true,
+        "completion_tokens": 16,
+        "over_limit_http_status": 400,
+        "prompt_tokens": 4064
+      },
+      "driver": "ROCm 7.2.4",
+      "gpu": "AMD Radeon AI PRO R9700"
+    },
+    {
+      "archive_sha256": "cd9d4612789b2daf3f89bf9a63775c34518b894d54516c3edeeb4d9de01b3a13",
+      "backend": "vulkan",
+      "binary_sha256": "1d1412c7fdc375ab3e084b440ab4d312239c50a3df664cf99fe354e4cf6d2aa3",
+      "chat": {
+        "browser_context_indicator": true,
+        "known_answer": "Paris",
+        "output_budget": 512,
+        "short_32_token_probe": {
+          "complete_visible_answer": false,
+          "completion_tokens": 32,
+          "finish_reason": "length"
+        },
+        "stream_matches_buffered": true
+      },
+      "context": {
+        "chat_recovered": true,
+        "completion_tokens": 16,
+        "over_limit_http_status": 400,
+        "prompt_tokens": 4064
+      },
+      "driver": "1.4.305 / radv / Mesa 25.0.7-0ubuntu0.24.04.2",
+      "gpu": "AMD Radeon AI PRO R9700"
+    }
+  ],
+  "schema_version": 1,
+  "version": "0.2.0"
+}

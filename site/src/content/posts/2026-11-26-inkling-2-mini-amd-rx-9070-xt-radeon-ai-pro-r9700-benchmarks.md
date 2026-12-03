@@ -40,6 +40,8 @@ Inkling 2 Mini has 24 stored layers, but it visits 48 layers to generate each to
 
 In the November 26 measurements, ZINC ROCm decoded at **59.7–62.4 tok/s** on the RX 9070 XT and **63.8–66.9 tok/s** on the Radeon AI PRO R9700. It led both prefill and decode against llama.cpp v1.1.0 Vulkan in all eight comparisons. ZINC Vulkan decoded at **33.7–35.9 tok/s** and **34.7–36.0 tok/s**, respectively. The experimental DSpark verifier reached **142.1 tok/s** on the RX 9070 XT and **143.5 tok/s** on the R9700 on Coding Review.
 
+The [ZINC 0.2.0 release guide](/blog/2026-12-02-zinc-0-2-0-inkling-2-mini-amd-radeon/) has the pinned Linux installer and the Inkling checks on the published packages.
+
 ## November 29 RX 9070 XT follow-up
 
 The RX 9070 XT follow-up used the same Q4_0 file, a 4,096-token window with FP16 KV, one active request, and one warmup plus three timed requests per workload. Both engines used the same reasoning effort. The timed requests reached their generation limits during reasoning. Complete-answer checks below measured whether users got the requested output.
