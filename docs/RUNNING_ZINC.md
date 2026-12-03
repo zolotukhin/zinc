@@ -18,7 +18,7 @@ browser does not open automatically. Press Ctrl-C in the server terminal to
 stop it.
 Stop this server before starting another ZINC command on the same GPU or port.
 
-In current source builds the composer shows the active context limit and,
+The ZINC 0.2.0 composer shows the active context limit and,
 after a completed reply, the server-reported tokens used and percentage.
 
 ### HIP browser chat
@@ -30,9 +30,15 @@ before increasing the window. Over SSH, use `--no-browser` and forward port 9090
 
 ## Inkling 2 Mini on AMD RDNA4
 
-Inkling is available in ZINC v0.1.3 for Linux ROCm and Vulkan. The
+Inkling is available in stable ZINC for Linux ROCm and Vulkan. The
 16 GB Radeon RX 9070 XT and 32 GB Radeon AI PRO R9700 both ran the Q4_0 text
 checkpoint at 4,096 tokens. Start with one request slot.
+
+The final v0.2.0 archives completed chat and processed a 4,064-token prompt on
+the R9700 with both backends. ROCm DSpark kept the same greedy answer and token
+count on the write-ahead log probe. The 32-token chat probe reached its limit
+before either backend produced a visible answer. Both returned the expected
+answer with a 512-token budget. [R9700 archive checks](/zinc/validation/inkling-0.2.0-r9700.json).
 
 ### Run the managed checkpoint
 
@@ -59,7 +65,7 @@ terminal prompts. [Comparison with llama.cpp and long-context measurements](/blo
 
 ### Use larger prefill batches on ROCm
 
-In a current source build, set `ZINC_INKLING_PREFILL_BATCH=128` to process long
+With ZINC 0.2.0 on ROCm, set `ZINC_INKLING_PREFILL_BATCH=128` to process long
 prompts in 128-token batches. The default batch is 64. The option uses packed
 Q8 activations and allocates additional projection scratch space.
 
@@ -192,7 +198,7 @@ zinc -m /path/to/model.gguf -c 4096 --chat --prompt "Hello" -n 64
 A GGUF outside the catalog still needs a supported architecture, quantization
 and enough memory. A framework checkpoint or model directory is not a GGUF file.
 
-Development ROCm builds offer a [2K, single-slot path for Qwen 3.8 27B and
+ZINC 0.2.0 for ROCm offers a [2K, single-slot path for Qwen 3.8 27B and
 Muse Glimmer 30B](ROCM.md#larger-models-on-the-rx-9070-xt) on the
 16 GB RX 9070 XT.
 

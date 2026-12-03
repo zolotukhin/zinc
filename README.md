@@ -26,7 +26,7 @@ Start with **Inkling 2 Mini Q4_0** on the Radeon RX 9070 XT or Radeon AI PRO
 R9700. Both cards were tested at 4,096 tokens on ROCm and Vulkan. ROCm had
 higher decode throughput on both cards. [AMD benchmarks and setup](https://zolotukhin.ai/blog/2026-11-26-inkling-2-mini-amd-rx-9070-xt-radeon-ai-pro-r9700-benchmarks/).
 
-Install [ZINC v0.1.3 for Linux](#install-stable-linux) and pull the managed checkpoint.
+Install [ZINC v0.2.0 for Linux](#install-stable-linux) and pull the managed checkpoint.
 
 ```bash
 zinc model pull inkling-2-mini-q4-0
@@ -42,7 +42,7 @@ zinc chat --model-id inkling-2-mini-q4-0 --context 4096 --parallel 1
 
 ```bash
 zinc --model-id inkling-2-mini-q4-0 --context 4096 \
-  --chat --prompt "Explain a ring buffer." -n 256
+  --chat --prompt "Explain a ring buffer." -n 512
 ```
 
 **An existing app** can connect to `http://127.0.0.1:9090/v1` while the chat
@@ -50,7 +50,7 @@ server is running. [API guide](https://zolotukhin.ai/zinc/docs/api/).
 
 [Vulkan and optional ROCm DSpark setup](docs/RUNNING_ZINC.md#inkling-2-mini-on-amd-rdna4).
 
-Development ROCm builds can serve **Qwen 3.8 27B** and **Muse Glimmer 30B**
+ZINC 0.2.0 for ROCm can serve **Qwen 3.8 27B** and **Muse Glimmer 30B**
 on the 16 GB RX 9070 XT with a 2,048-token context and one request slot.
 [RX 9070 XT setup](docs/ROCM.md#larger-models-on-the-rx-9070-xt)
 
@@ -61,21 +61,21 @@ Setting up through a terminal agent? Use the [headless install and verification 
 For published archives, runtime requirements and verified installation/rollback,
 see [binary releases](https://zolotukhin.ai/zinc/docs/getting-started/) and
 [GitHub Releases](https://github.com/zolotukhin/zinc/releases).
-[Linux 0.1.3](https://github.com/zolotukhin/zinc/releases/tag/v0.1.3)
+[Linux 0.2.0](https://github.com/zolotukhin/zinc/releases/tag/v0.2.0)
 is available for HIP/ROCm on AMD and Vulkan on Intel or as an AMD alternative.
-The exact published binaries pass all three GPU profiles and public installation checks; see the
-[release validation](https://github.com/zolotukhin/zinc/releases/download/v0.1.3/validation.json).
+The published binaries passed all three GPU profiles and both clean-install checks.
+[Release validation](https://github.com/zolotukhin/zinc/releases/download/v0.2.0/validation.json).
 For AMD RDNA, use HIP/ROCm as the default path. Install the published Linux
 release without a source checkout:
 
 ```bash
-curl -fL https://github.com/zolotukhin/zinc/releases/download/v0.1.3/install.sh -o install.sh
+curl -fL https://github.com/zolotukhin/zinc/releases/download/v0.2.0/install.sh -o install.sh
 ```
 
 Inspect the downloaded script, then install and add the command to PATH:
 
 ```bash
-ZINC_VERSION=v0.1.3 ZINC_BACKEND=rocm bash install.sh
+ZINC_VERSION=v0.2.0 ZINC_BACKEND=rocm bash install.sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
@@ -113,7 +113,7 @@ fallback between HIP/ROCm and Vulkan. Other RDNA cards need their own runtime,
 model and memory checks. On Intel, or when choosing AMD Vulkan, install explicitly:
 
 ```bash
-ZINC_VERSION=v0.1.3 ZINC_BACKEND=vulkan bash install.sh
+ZINC_VERSION=v0.2.0 ZINC_BACKEND=vulkan bash install.sh
 zinc --check
 ```
 

@@ -31,15 +31,14 @@ const target = benchmarkData.targets.find((target: any) => target.id === 'rdna-r
 const median = (metric: any) => metric?.median ?? metric?.avg ?? null;
 const rate = (value: number | null) => value == null ? '—' : value.toFixed(2);
 const examples = [
-  { id: 'qwen35-9b-q4k-m', label: 'Qwen 3.5 9B' },
-  { id: 'qwen38-27b-q4k-m', label: 'Qwen 3.8 27B' },
-  { id: 'gemma4-31b-q4k-m', label: 'Gemma 4 31B' },
+  { id: 'inkling-2-mini-q4-0', label: 'Inkling 2 Mini Q4_0' },
+  { id: 'qwen35-9b-q4k-m', label: 'Qwen 3.5 9B Q4_K_M' },
+  { id: 'qwen38-27b-q4k-m', label: 'Qwen 3.8 27B Q4_K_M' },
 ].map(({ id, label }) => {
   const model = target?.models?.find((model: any) => model.id === id);
-  const scenario = model?.scenarios?.find((scenario: any) => scenario.id === 'core');
-  // Keep this cross-engine comparison non-speculative on both sides.
-  const zinc = scenario?.variants?.mtp_off?.zinc ?? scenario?.zinc;
-  return { label, zinc: median(zinc?.decode_tps), baseline: median(scenario?.baseline?.decode_tps) };
+  const scenario = model?.scenarios?.find((scenario: any) => scenario.id === 'context-long');
+  const pair = scenario?.variants?.mtp_off ?? scenario;
+  return { label, zinc: median(pair?.zinc?.decode_tps), baseline: median(pair?.baseline?.decode_tps) };
 });
 const platforms = [
   { name: 'AMD Radeon', backend: 'HIP / ROCm · preferred', note: 'Linux · RDNA · R9700 / gfx1201 qualified', href: '/zinc/docs/rocm/', link: 'HIP setup' },
@@ -120,7 +119,7 @@ const description = 'Run GGUF language models with native HIP / ROCm on AMD RDNA
     <div class="section-copy">
       <p class="eyebrow">Get running</p>
       <h2 id="start-heading">Start with one model.</h2>
-      <p><a href="/zinc/docs/getting-started/">Install Linux {STABLE_RELEASE}</a>, then download a model and start the API. Published HIP / ROCm and Vulkan archives include the executable and its runtime assets.</p>
+      <p><a href="/zinc/docs/getting-started/">Install Linux {STABLE_RELEASE}</a>, then download a model and start the API. Published HIP / ROCm and Vulkan archives include the executable and its runtime assets. <a href="/blog/2026-12-02-zinc-0-2-0-inkling-2-mini-amd-radeon/">Read the ZINC 0.2.0 release article</a>.</p>
       <p>Install your GPU driver/runtime first. You can run the release without Zig or a source checkout. Apple Silicon is an unsigned preview; see the <a href="/zinc/docs/getting-started/#build-from-source">source-build instructions</a> for development and experimental backends.</p>
       <p class="setup-note">For AMD RDNA, start with <a href="/zinc/docs/rocm/">native HIP / ROCm</a> and its runtime prerequisites. Intel Arc uses Vulkan; AMD Vulkan is an alternative and needs <code>RADV_PERFTEST=coop_matrix</code> on RDNA4.</p>
     </div>
@@ -230,7 +229,7 @@ node setup-pi.mjs run --project ../my-project`} />
           <tr><th scope="row">{row.label}</th><td><strong>{rate(row.zinc)}</strong></td><td>{rate(row.baseline)}</td></tr>
         ))}</tbody>
       </table>
-      <p class="caption">Radeon AI PRO R9700 · ROCm · Q4_K_M · Quick Chat median · {target?.generated_at?.slice(0, 10)}. Speculative decoding is off for both engines. <a href="/zinc/benchmarks/#rdna-rocm">Method and samples →</a></p>
+      <p class="caption">Radeon AI PRO R9700 · ROCm · Incident Context median · {target?.generated_at?.slice(0, 10)}. Speculative decoding is off for both engines. <a href="/zinc/benchmarks/#rdna-rocm">Method and samples →</a></p>
       <p class="engineering-note"><a href={`${inklingArticle}#november-29-rx-9070-xt-follow-up`}>Inkling 2 Mini on RX 9070 XT · DSpark and 16K context results →</a></p>
     </div>
   </section>

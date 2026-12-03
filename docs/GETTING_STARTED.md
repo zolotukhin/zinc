@@ -11,7 +11,7 @@ or [manual verification](#verify-a-manual-download).
 
 ## Choose your backend
 
-[Stable 0.1.3](https://github.com/zolotukhin/zinc/releases/tag/v0.1.3)
+[Stable 0.2.0](https://github.com/zolotukhin/zinc/releases/tag/v0.2.0)
 provides two **Linux x86_64** downloads. Each executable contains one backend.
 
 | Choose                                  | Qualified release hardware                       | Runtime requirements                                                      | Interfaces                  |
@@ -26,7 +26,6 @@ headers; use the [ROCm prerequisites](ROCM.md#runtime-prerequisites).
 These are the release's tested GPU profiles, not a promise for every card with
 the same architecture. Other AMD GPUs, Metal previews and experimental CUDA
 have separate [hardware and release limits](HARDWARE_REQUIREMENTS.md).
-There is no stable 0.1.3 archive for macOS, Linux ARM64, musl/Alpine or Windows.
 Apple Silicon users should follow [preview or source installation](#build-from-source).
 
 ## Install ZINC
@@ -34,19 +33,19 @@ Apple Silicon users should follow [preview or source installation](#build-from-s
 Download the release installer and review it:
 
 ```bash
-curl -fL https://github.com/zolotukhin/zinc/releases/download/v0.1.3/install.sh -o install.sh
+curl -fL https://github.com/zolotukhin/zinc/releases/download/v0.2.0/install.sh -o install.sh
 ```
 
 For **AMD RDNA**, select the native **HIP / ROCm** archive:
 
 ```bash
-ZINC_VERSION=v0.1.3 ZINC_BACKEND=rocm bash install.sh
+ZINC_VERSION=v0.2.0 ZINC_BACKEND=rocm bash install.sh
 ```
 
 For **Intel Arc**, or the alternative **AMD Vulkan** path:
 
 ```bash
-ZINC_VERSION=v0.1.3 ZINC_BACKEND=vulkan bash install.sh
+ZINC_VERSION=v0.2.0 ZINC_BACKEND=vulkan bash install.sh
 ```
 
 Then make the command available in this shell:
@@ -100,12 +99,25 @@ This lists models tested for the detected GPU profile and estimated to fit its
 memory. For the full catalog, use `zinc model list --all`; for scripts, use
 `zinc model list --json`.
 
-**Qwen3.5 9B Q4_K_M** is the starting chat model in this guide. If it appears in
-your supported list, download it and check its fit at a modest 4K context:
+For a first chat on the RX 9070 XT or Radeon AI PRO R9700, choose
+**Inkling 2 Mini Q4_0** when it appears in your supported list.
 
 ```bash
-zinc model pull qwen35-9b-q4k-m
-zinc --check --model-id qwen35-9b-q4k-m -c 4096
+model_id=inkling-2-mini-q4-0
+```
+
+For Intel Arc or a setup with less free memory, choose **Qwen 3.5 9B Q4_K_M**
+when it appears in that list.
+
+```bash
+model_id=qwen35-9b-q4k-m
+```
+
+Pull the model you chose and check its fit at 4,096 tokens.
+
+```bash
+zinc model pull "$model_id"
+zinc --check --model-id "$model_id" -c 4096
 ```
 
 Downloads use pinned upstream revisions and SHA256 checks and stay in ZINC's
@@ -120,8 +132,8 @@ do not establish coding ability.
 ## Run your first prompt
 
 ```bash
-zinc --model-id qwen35-9b-q4k-m -c 4096 \
-  --chat --prompt "What is the capital of France? Answer in one sentence." -n 64
+zinc --model-id "$model_id" -c 4096 \
+  --chat --prompt "What is the capital of France? Answer with the city name only." -n 512
 ```
 
 Expect a response identifying Paris and a normal process exit. If output is
@@ -170,7 +182,7 @@ Run these steps on the GPU host. This flow targets the published Linux build.
    "$zinc_cli" model pull "$model_id"
    "$zinc_cli" --check --json --model-id "$model_id" -c 4096 --parallel 1
    "$zinc_cli" --model-id "$model_id" -c 4096 --parallel 1 --chat \
-     --prompt "What is 2 + 2? Reply with just the number." -n 256
+     --prompt "What is 2 + 2? Reply with just the number." -n 512
    ```
 
 5. If the user wants an API, start the checked configuration.
@@ -206,13 +218,13 @@ bash install.sh --rollback
 ```
 
 The installer switches the executable and matching runtime assets together and
-keeps cached models. The v0.1.3 publication workflow tests a clean install of
-each [certified archive](/zinc/validation/release-candidate-0.1.3.json).
+keeps cached models. The v0.2.0 publication workflow verified a clean install
+from each [certified archive](/zinc/validation/release-candidate-0.2.0.json).
 
 ## Verify a manual download
 
 Download the chosen archive and `SHA256SUMS.txt` from the
-[same release](https://github.com/zolotukhin/zinc/releases/tag/v0.1.3).
+[same release](https://github.com/zolotukhin/zinc/releases/tag/v0.2.0).
 Compare the archive's `sha256sum` with its entry, then extract it into its own
 directory. Keep `bin/` and `share/` together: the Vulkan executable needs the
 matching `share/zinc/shaders/` assets.
@@ -221,13 +233,13 @@ The release also publishes `release-manifest.json`, `release-policy.json`,
 `validation.json` and `provenance.jsonl`. For independent provenance verification:
 
 ```bash
-gh attestation verify zinc-v0.1.3-linux-x86_64-vulkan.tar.gz \
+gh attestation verify zinc-v0.2.0-linux-x86_64-vulkan.tar.gz \
   --bundle provenance.jsonl --repo zolotukhin/zinc \
   --signer-workflow zolotukhin/zinc/.github/workflows/release-candidate.yml \
   --source-ref refs/heads/main --deny-self-hosted-runners
 ```
 
-The [published validation](/zinc/validation/release-candidate-0.1.3.json)
+The [published validation](/zinc/validation/release-candidate-0.2.0.json)
 records exact GPU, driver, model and context combinations. See
 [release engineering](RELEASING.md) for the publishing process.
 
