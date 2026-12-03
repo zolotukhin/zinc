@@ -28,12 +28,12 @@ On the RX 9070 XT, the Inkling checkpoint takes about 13.9 GiB before allocating
 
 The incident-analysis request had 336 prompt tokens and generated 128. On December 1 we ran the linked development builds of ZINC and llama.cpp as reusable servers on each card, with the same GGUF, a 4,096-token context, F16 KV, and one active request. Each cell is the median **prefill / decode** in tokens per second across three measured requests after a warmup. Drafting was off in all four pairs. [ZINC benchmark source](https://github.com/zolotukhin/zinc/commit/8e4845c8f54ed23f82125a6cb72a17ca5b9e33f7) · [llama.cpp benchmark source](https://github.com/ggml-org/llama.cpp/commit/5b1ba66b59ef0e53d614ef525e6c1541855d3ca2)
 
-| GPU | Backend on both engines | ZINC prefill / decode | llama.cpp prefill / decode |
-| --- | --- | ---: | ---: |
-| RX 9070 XT | ROCm | 843.05 / 76.78 | 92.04 / 47.51 |
-| RX 9070 XT | Vulkan | 322.65 / 35.75 | 467.23 / 51.47 |
-| Radeon AI PRO R9700 | ROCm | 830.95 / 81.62 | 251.70 / 55.21 |
-| Radeon AI PRO R9700 | Vulkan | 297.87 / 34.09 | 622.54 / 46.77 |
+| GPU                 | Backend on both engines | ZINC prefill / decode | llama.cpp prefill / decode |
+| ------------------- | ----------------------- | --------------------: | -------------------------: |
+| RX 9070 XT          | ROCm                    |        843.05 / 76.78 |              92.04 / 47.51 |
+| RX 9070 XT          | Vulkan                  |        322.65 / 35.75 |             467.23 / 51.47 |
+| Radeon AI PRO R9700 | ROCm                    |        830.95 / 81.62 |             251.70 / 55.21 |
+| Radeon AI PRO R9700 | Vulkan                  |        297.87 / 34.09 |             622.54 / 46.77 |
 
 <figure class="diagram-card diagram-wide">
   <img src="/blog/zinc-0-2-0/inkling-2-mini-rocm-benchmarks.png" width="1200" height="840" loading="lazy" decoding="async" alt="Matched Inkling 2 Mini ROCm benchmark bars for the RX 9070 XT and R9700 showing ZINC and llama.cpp prefill and decode with drafting off" />
