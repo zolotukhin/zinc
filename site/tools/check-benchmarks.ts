@@ -11,6 +11,7 @@ import {
   formatRatio,
   hasMtpVariants,
   overallRatio,
+  rowNotes,
   rowsFor,
   scenarioOrder,
   speculationPair,
@@ -120,6 +121,23 @@ try {
         );
         for (const row of rows) {
           const card = visible.locator(`[data-bench-model="${row.model.id}"]`);
+          const notes = rowNotes(row);
+          const comparisonNotes = card.locator('[data-comparison-notes]');
+          assert.equal(await comparisonNotes.count(), notes.length ? 1 : 0);
+          if (notes.length) {
+            const text = await comparisonNotes.innerText();
+            for (const note of notes) assert.ok(text.includes(note.text));
+            const notesAboveRates = await card.evaluate((model) => {
+              const note = model.querySelector('[data-comparison-notes]');
+              const phase = model.querySelector('[data-phase]');
+              return (
+                note != null &&
+                phase != null &&
+                note.getBoundingClientRect().bottom <= phase.getBoundingClientRect().top + 1
+              );
+            });
+            assert.ok(notesAboveRates, 'comparison notes must appear above rates');
+          }
           for (const phase of ['prefill_tps', 'decode_tps']) {
             for (const engine of ['zinc', 'baseline']) {
               const value = row[engine]?.[phase]?.median ?? row[engine]?.[phase]?.avg;

@@ -92,8 +92,12 @@ export function rowsFor(target: BenchmarkRecord, scenarioId: string, mode: MtpMo
     .flatMap((model: BenchmarkRecord) => {
       const original = scenarios(model).find((scenario) => scenario.id === scenarioId);
       if (!original) return [];
-      if (mode === 'on' && !original.zinc?.speculative_decoding?.enabled &&
-          !original.baseline?.speculative_decoding?.enabled) return [];
+      if (
+        mode === 'on' &&
+        !original.zinc?.speculative_decoding?.enabled &&
+        !original.baseline?.speculative_decoding?.enabled
+      )
+        return [];
       const variant =
         mode === 'off' && original.zinc?.speculative_decoding?.enabled
           ? original.variants?.mtp_off
@@ -256,7 +260,7 @@ export function rowNotes(row: BenchmarkRecord): { text: string; href?: string }[
   // Missing telemetry must not hide a later correctness review of the same run.
   if (quality.tone === 'caution')
     notes.push({
-      text: `${quality.note} Excluded from comparison summaries.`,
+      text: `${quality.note} The chart retains the recorded rates. This run is excluded from speed comparisons.`,
       href: quality.source_url,
     });
   else if (!warning && promptParity(row) === false)

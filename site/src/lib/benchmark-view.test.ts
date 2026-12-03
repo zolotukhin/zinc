@@ -213,7 +213,7 @@ test('unavailable measurements retain their correctness note and investigation l
   expect(rowNotes(reviewed)).toHaveLength(2);
   expect(rowNotes(reviewed)[0].text).toContain('unavailable');
   expect(rowNotes(reviewed)[1]).toEqual({
-    text: 'Known incorrect prefill. Excluded from comparison summaries.',
+    text: 'Known incorrect prefill. The chart retains the recorded rates. This run is excluded from speed comparisons.',
     href: '/zinc/docs/vulkan-gemma-sliding-window/',
   });
   // A positive model review must not suppress a separately flagged output.
