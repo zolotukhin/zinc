@@ -136,6 +136,7 @@ pub const Tokenizer = struct {
     const Pretokenizer = enum {
         legacy,
         gpt2_ascii,
+        gpt2,
         gemma4_bpe,
         /// Reference `gpt-4o`/`llama4` pretokenizer regex (GPT-OSS/Muse Glimmer). Differs from
         /// gpt2_ascii in newline-absorbing punctuation runs, 3-digit caps,
@@ -311,6 +312,8 @@ pub const Tokenizer = struct {
             .qwen35
         else if (scores == null and merges_list.items.len > 0 and std.mem.eql(u8, pre_name, "qwen2"))
             .qwen2
+        else if (scores == null and merges_list.items.len > 0 and std.mem.eql(u8, pre_name, "gpt-2"))
+            .gpt2
         else if (scores == null and merges_list.items.len > 0 and
             (std.mem.eql(u8, model_type, "gpt2") or
                 std.mem.eql(u8, pre_name, "qwen2") or
@@ -521,11 +524,12 @@ pub const Tokenizer = struct {
         return byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r';
     }
 
+    const contractions = [_][]const u8{ "'re", "'ve", "'ll", "'s", "'t", "'m", "'d" };
+
     fn matchAsciiContraction(text: []const u8, start: usize) usize {
         if (start >= text.len or text[start] != '\'') return 0;
         const rest = text[start..];
-        const candidates = [_][]const u8{ "'re", "'ve", "'ll", "'s", "'t", "'m", "'d" };
-        for (candidates) |candidate| {
+        for (contractions) |candidate| {
             if (rest.len >= candidate.len and std.ascii.eqlIgnoreCase(rest[0..candidate.len], candidate)) {
                 return candidate.len;
             }
@@ -636,7 +640,7 @@ pub const Tokenizer = struct {
         return text[start..pos.*];
     }
 
-    fn nextGpt2PretokenChunk(text: []const u8, pos: *usize) []const u8 {
+    fn nextAsciiPretokenChunk(text: []const u8, pos: *usize) []const u8 {
         if (pos.* >= text.len) return text[text.len..text.len];
 
         const start = pos.*;
@@ -728,6 +732,51 @@ pub const Tokenizer = struct {
     fn qwenIsNumber(cp: u32) bool {
         if (cp < 0x80) return cp >= '0' and cp <= '9';
         return cp != qwen_invalid_cp and unicode_classes.isNumber(cp);
+    }
+
+    const Gpt2Class = enum { letter, number, symbol, space };
+
+    fn gpt2Class(cp: u32) Gpt2Class {
+        if (qwenIsLetter(cp)) return .letter;
+        if (qwenIsNumber(cp)) return .number;
+        if (qwenIsSpace(cp)) return .space;
+        return .symbol;
+    }
+
+    /// GPT-2 matches lowercase contractions first, then a single optional ASCII
+    /// space followed by a run of Unicode letters, numbers or symbols.
+    fn nextGpt2PretokenChunk(text: []const u8, pos: *usize) []const u8 {
+        const start = pos.*;
+        if (start >= text.len) return text[text.len..];
+        if (text[start] == '\'') {
+            for (contractions) |candidate| {
+                if (std.mem.startsWith(u8, text[start..], candidate)) {
+                    pos.* += candidate.len;
+                    return text[start..pos.*];
+                }
+            }
+        }
+
+        var first = qwenDecode(text, start);
+        var end = start + first.len;
+        if (first.cp == ' ' and end < text.len) {
+            const next = qwenDecode(text, end);
+            if (!qwenIsSpace(next.cp)) {
+                first = next;
+                end += next.len;
+            }
+        }
+        const class = gpt2Class(first.cp);
+        var last = start;
+        while (end < text.len) {
+            const next = qwenDecode(text, end);
+            if (gpt2Class(next.cp) != class) break;
+            last = end;
+            end += next.len;
+        }
+        // \s+(?!\S) backtracks one whole code point before non-whitespace.
+        pos.* = if (class == .space and end < text.len and last > start) last else end;
+        return text[start..pos.*];
     }
 
     fn qwenIsMark(cp: u32) bool {
@@ -893,7 +942,8 @@ pub const Tokenizer = struct {
                 .llama4, .inkling2 => nextLlama4PretokenChunk(text, &pos),
                 .qwen35 => nextQwenPretokenChunk(text, &pos, true),
                 .qwen2 => nextQwenPretokenChunk(text, &pos, false),
-                else => nextGpt2PretokenChunk(text, &pos),
+                .gpt2 => nextGpt2PretokenChunk(text, &pos),
+                else => nextAsciiPretokenChunk(text, &pos),
             };
             if (chunk.len == 0) break;
             const chunk_tokens = try self.encodeChunk(chunk);
@@ -2600,9 +2650,15 @@ test "GPT4o and Llama4 Unicode chunks match the reference regex" {
     }
 }
 
-test "initFromGGUF selects the shared GPT4o splitter for both pretokenizer names" {
+test "initFromGGUF selects the named GPT pretokenizer and preserves the ASCII fallback" {
     const allocator = std.testing.allocator;
-    for ([_][]const u8{ "gpt-4o", "llama4" }) |pre| {
+    const cases = [_]struct { name: []const u8, expected: Tokenizer.Pretokenizer }{
+        .{ .name = "gpt-4o", .expected = .llama4 },
+        .{ .name = "llama4", .expected = .llama4 },
+        .{ .name = "gpt-2", .expected = .gpt2 },
+        .{ .name = "unknown", .expected = .gpt2_ascii },
+    };
+    for (cases) |case| {
         var gf = gguf.GGUFFile{
             .version = .v3,
             .tensor_count = 0,
@@ -2620,10 +2676,10 @@ test "initFromGGUF selects the shared GPT4o splitter for both pretokenizer names
         merges[0] = .{ .string = try allocator.dupe(u8, "a b") };
         try gf.metadata.put(allocator, try allocator.dupe(u8, "tokenizer.ggml.merges"), .{ .array = merges });
         try gf.metadata.put(allocator, try allocator.dupe(u8, "tokenizer.ggml.model"), .{ .string = try allocator.dupe(u8, "gpt2") });
-        try gf.metadata.put(allocator, try allocator.dupe(u8, "tokenizer.ggml.pre"), .{ .string = try allocator.dupe(u8, pre) });
+        try gf.metadata.put(allocator, try allocator.dupe(u8, "tokenizer.ggml.pre"), .{ .string = try allocator.dupe(u8, case.name) });
         var tok = try Tokenizer.initFromGGUF(&gf, allocator);
         defer tok.deinit();
-        try std.testing.expectEqual(Tokenizer.Pretokenizer.llama4, tok.pretokenizer);
+        try std.testing.expectEqual(case.expected, tok.pretokenizer);
     }
 }
 
@@ -3567,6 +3623,22 @@ test "applyChatTemplateWithOptions chatml renders tool result messages aggregate
         search_pos = p + 1;
     }
     try std.testing.expectEqual(@as(usize, 2), user_turn_count);
+}
+
+test "GPT-2 pretokenizer matches reference chunk boundaries" {
+    const cases = [_]struct { input: []const u8, chunks: []const []const u8 }{
+        .{ .input = "  Hello", .chunks = &.{ " ", " Hello" } },
+        .{ .input = " café１２ ☕!", .chunks = &.{ " café", "１２", " ☕!" } },
+        .{ .input = "I'm I'M you'll", .chunks = &.{ "I", "'m", " I", "'", "M", " you", "'ll" } },
+        .{ .input = "a\t\u{a0}b  ", .chunks = &.{ "a", "\t", "\u{a0}", "b", "  " } },
+    };
+    for (cases) |case| {
+        var pos: usize = 0;
+        for (case.chunks) |expected| {
+            try std.testing.expectEqualStrings(expected, Tokenizer.nextGpt2PretokenChunk(case.input, &pos));
+        }
+        try std.testing.expectEqual(case.input.len, pos);
+    }
 }
 
 test "qwen35 pretokenizer matches the reference chunk boundaries" {
