@@ -1878,6 +1878,17 @@ test "Q5_0 shader reads qh via byte assembly, not unaligned uint32 cast" {
     try expectContains(src, "uint(block[5])");
 }
 
+test "native loader reads a little-endian BF16 embedding row" {
+    const loader = @import("model/loader_cuda.zig");
+    const raw = [_]u8{
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xc0, 0x3f, 0x00, 0xc0, 0x80, 0x3e,
+    };
+    var output: [3]f32 = undefined;
+    loader.dequantRow(&raw, 1, output.len, .bf16, &output);
+    try std.testing.expectEqualSlices(f32, &.{ 1.5, -2, 0.25 }, &output);
+}
+
 test "Q5_0 dequantRow matches expected values for known block" {
     // Runs on every backend instead of skipping off macOS: each backend's CPU
     // row dequantizer must read qh from byte offset 2 correctly.
