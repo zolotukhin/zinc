@@ -684,6 +684,50 @@ int main(void) {
         free(q); free(k); free(v); free(sinks); free(ref); free(gpu);
     }
 
+    // Q8 prefill32: 33 queries cross the CUDA 96-key tile with a partial query block.
+    {
+        enum { T = 33, base = 95, keys = base + T, hd = 256, blocks = hd / 32 };
+        struct KvQ8 { float scale; int8_t values[32]; };
+        _Static_assert(sizeof(struct KvQ8) == 36, "Q8 cache block ABI");
+        struct KvQ8 k[keys][blocks] = {0}, v[keys][blocks];
+        float q[T][hd] = {0}, output[T][hd], sink = NAN;
+        for (int i = 0; i < keys; ++i) {
+            for (int j = 0; j < blocks; ++j) {
+                v[i][j].scale = 0.25f;
+                for (int n = 0; n < 32; ++n)
+                    v[i][j].values[n] = (int8_t)((i < 96 ? 1 : -1) * ((j*32+n)%17-8));
+            }
+        }
+        for (int t = 0; t < T; ++t)
+            for (int d = 0; d < hd; ++d) output[t][d] = NAN;
+        const size_t sizes[] = {sizeof q, sizeof k, sizeof v, sizeof sink, sizeof output};
+        const void *inputs[] = {q, k, v, &sink, output};
+        CudaBuf *bufs[5];
+        for (int i = 0; i < 5; ++i) {
+            bufs[i] = cuda_create_buffer(c, sizes[i]);
+            cuda_upload(c, bufs[i], inputs[i], sizes[i]);
+        }
+        CudaPipe *p = cuda_create_pipeline(c, src, "attention_causal_q8_prefill32", NULL, 0);
+        if (!p) { printf("FAIL Q8 prefill32 compile: %s\n", cuda_last_error()); return 2; }
+        uint32_t push[] = {hd, 1, 1, T, 0, 0, base}, grid[] = {1, (T+31)/32, 1}, block[] = {256, 1, 1};
+        CudaCmd *cmd = cuda_begin_command(c);
+        cuda_dispatch(cmd, p, grid, block, bufs, 5, push, sizeof push, 0);
+        cuda_commit_and_wait(cmd);
+        cuda_download(c, bufs[4], output, sizeof output);
+        int ok = 1;
+        for (int t = 0; t < T; ++t) {
+            // Q=K=0: the causal softmax averages the first 96 positive-sign rows
+            // and the following t negative-sign rows.
+            double mean_sign = (96.0 - t) / (96.0 + t);
+            for (int d = 0; d < hd; ++d)
+                if (!(fabs(output[t][d] - mean_sign * (d%17-8) * 0.25) < 1e-5)) ok = 0;
+        }
+        printf("attention_causal_q8_prefill32 [T=33 base=95 hd=256]: %s\n", ok ? "PASS" : "FAIL");
+        all_ok &= ok;
+        for (int i = 0; i < 5; ++i) cuda_free_buffer(bufs[i]);
+        cuda_free_pipeline(p);
+    }
+
     // ===== Test 18: ssm_delta_net (autoregressive selective scan, multi-token) =====
     {
         const unsigned dt_rank = 4, hv = 64, d_state = 64, n_group = 2, n_tok = 3;
