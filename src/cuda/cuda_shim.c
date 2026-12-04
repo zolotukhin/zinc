@@ -258,15 +258,25 @@ CudaPipe* cuda_create_pipeline(CudaCtx* c, const char* src, const char* fn_name,
     // Default arch = the running device's cc (e.g. sm_120 / sm_89).
     char arch[32];
     snprintf(arch, sizeof arch, "--gpu-architecture=sm_%u", cuda_compute_capability(c));
-    // -I the CUDA toolkit headers so kernels may #include <cuda_fp16.h> / <mma.h>
-    // (Blackwell tensor-core / fp16 prefill GEMMs). NVRTC ignores the flag for
-    // kernels that don't include them, so this is additive for the existing set.
-    const char* base_opts[3] = { arch, "--std=c++17", "-I/usr/local/cuda/include" };
+    // Match the toolkit root used by the CUDA build when NVRTC loads <mma.h>.
+    const char* cuda_home = getenv("CUDA_HOME");
+#ifdef _WIN32
+    if (!cuda_home || !*cuda_home) cuda_home = getenv("CUDA_PATH");
+#endif
+    if (!cuda_home || !*cuda_home) cuda_home = "/usr/local/cuda";
+    size_t include_size = strlen(cuda_home) + sizeof("-I/include");
+    char* include_opt = malloc(include_size);
     uint32_t total = 3 + n_opts;
     const char** all = (const char**)malloc(sizeof(char*) * total);
-    all[0] = base_opts[0]; all[1] = base_opts[1]; all[2] = base_opts[2];
+    if (!include_opt || !all) {
+        free(include_opt); free(all); nvrtcDestroyProgram(&prog);
+        set_err("cuda_create_pipeline", "oom"); return NULL;
+    }
+    snprintf(include_opt, include_size, "-I%s/include", cuda_home);
+    all[0] = arch; all[1] = "--std=c++17"; all[2] = include_opt;
     for (uint32_t i = 0; i < n_opts; i++) all[3 + i] = opts[i];
     nvrtcResult cr = nvrtcCompileProgram(prog, (int)total, all);
+    free(include_opt);
     free(all);
     if (cr != NVRTC_SUCCESS) {
         size_t logsz = 0; nvrtcGetProgramLogSize(prog, &logsz);

@@ -14,6 +14,7 @@
 // Kernels authored to the ZINC dispatch ABI: bound buffers first (as device
 // pointers), then a single by-value push-constant struct.
 static const char* KSRC =
+    "#include <mma.h>\n"
     "struct Push { int n; };\n"
     "extern \"C\" __global__ void vadd(const float* a, const float* b, float* c, struct Push pc){\n"
     "  int i = blockIdx.x*blockDim.x + threadIdx.x; if (i < pc.n) c[i] = a[i] + b[i];\n"

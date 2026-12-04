@@ -8,8 +8,8 @@
 // numerically against an independent CPU reference (see src/cuda/kernels_test.c).
 
 // Tensor-core (wmma) support for the fp16 prefill GEMMs (Effort 24 cycle 11).
-// NVRTC resolves <mma.h> (and its cuda_fp16.h) from the -I/usr/local/cuda/include
-// path passed in cuda_shim.c. Pulls in `half` / `__float2half`. Only used by the
+// NVRTC resolves <mma.h> (and its cuda_fp16.h) from the toolkit include path
+// passed in cuda_shim.c. Pulls in `half` / `__float2half`. Only used by the
 // gemm_*_tc kernels below; the rest of the library is unaffected.
 #ifdef ZINC_ROCM
 #include <hip/hip_runtime.h>
