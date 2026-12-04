@@ -12014,8 +12014,15 @@ extern "C" __global__ void attention_causal_q8_prefill32(const float* q, const Z
     const unsigned head=blockIdx.x, kv_head=head/(pc.n_heads/pc.n_kv_heads);
     const size_t stride_words=(size_t)pc.n_kv_heads*72u;
     const float scale=pc.attn_scale_bits?__uint_as_float(pc.attn_scale_bits):rsqrtf(256.0f);
-    __shared__ unsigned words[128*72];
-    __shared__ float scores[32*128];
+    // Compressed K/V and all 32 score rows are live together. CUDA limits
+    // static shared memory to 48 KiB; three warp-sized key groups fit.
+#ifdef ZINC_ROCM
+    constexpr unsigned tile_keys = 128;
+#else
+    constexpr unsigned tile_keys = 96;
+#endif
+    __shared__ unsigned words[tile_keys*72];
+    __shared__ float scores[32*tile_keys];
     const ZincKvQ8* tile=(const ZincKvQ8*)words;
     const unsigned* kw=(const unsigned*)k;
     const unsigned* vw=(const unsigned*)v;
@@ -12028,8 +12035,8 @@ extern "C" __global__ void attention_causal_q8_prefill32(const float* q, const Z
         #pragma unroll
         for(unsigned d=0;d<8;d++) { qr[r][d]=query<pc.T?q[off+lane+d*32u]:0.0f;acc[r][d]=0.0f; }
     }
-    for(unsigned start=0;start<end;start+=128u) {
-        const unsigned count=end-start<128u?end-start:128u;
+    for(unsigned start=0;start<end;start+=tile_keys) {
+        const unsigned count=end-start<tile_keys?end-start:tile_keys;
         for(unsigned i=threadIdx.x;i<count*72u;i+=blockDim.x)
             words[i]=kw[((size_t)start+i/72u)*stride_words+kv_head*72u+i%72u];
         __syncthreads();
@@ -12046,7 +12053,7 @@ extern "C" __global__ void attention_causal_q8_prefill32(const float* q, const Z
                 #pragma unroll
                 for(int offset=16;offset>0;offset>>=1) dot[r]+=__shfl_down_sync(0xffffffffu,dot[r],offset);
                 unsigned query=first+r*8u+warp;
-                if(lane==0) scores[(r*8u+warp)*128u+j]=query<pc.T && start+j<=pc.base_position+query?dot[r]*scale:-3.4e38f;
+                if(lane==0) scores[(r*8u+warp)*tile_keys+j]=query<pc.T && start+j<=pc.base_position+query?dot[r]*scale:-3.4e38f;
             }
         }
         __syncthreads();
@@ -12056,14 +12063,14 @@ extern "C" __global__ void attention_causal_q8_prefill32(const float* q, const Z
         for(unsigned r=0;r<4;r++) {
             unsigned query=first+r*8u+warp;
             float m=-3.4e38f;
-            for(unsigned j=lane;j<count;j+=32u) m=fmaxf(m,scores[(r*8u+warp)*128u+j]);
+            for(unsigned j=lane;j<count;j+=32u) m=fmaxf(m,scores[(r*8u+warp)*tile_keys+j]);
             #pragma unroll
             for(int offset=16;offset>0;offset>>=1) m=fmaxf(m,__shfl_xor_sync(0xffffffffu,m,offset));
             float next=fmaxf(maximum[r],m),sum=0.0f;
             rescale[r]=expf(maximum[r]-next);maximum[r]=next;
             for(unsigned j=lane;j<count;j+=32u) {
-                float weight=query<pc.T && start+j<=pc.base_position+query?expf(scores[(r*8u+warp)*128u+j]-next):0.0f;
-                scores[(r*8u+warp)*128u+j]=weight;sum+=weight;
+                float weight=query<pc.T && start+j<=pc.base_position+query?expf(scores[(r*8u+warp)*tile_keys+j]-next):0.0f;
+                scores[(r*8u+warp)*tile_keys+j]=weight;sum+=weight;
             }
             #pragma unroll
             for(int offset=16;offset>0;offset>>=1) sum+=__shfl_xor_sync(0xffffffffu,sum,offset);
@@ -12077,7 +12084,7 @@ extern "C" __global__ void attention_causal_q8_prefill32(const float* q, const Z
             for(unsigned j=0;j<count;j++) {
                 float value=zinc_kv_read(tile,j*256u+lane+d*32u);
                 #pragma unroll
-                for(unsigned r=0;r<4;r++) acc[r][d]+=scores[(r*8u+warp)*128u+j]*value;
+                for(unsigned r=0;r<4;r++) acc[r][d]+=scores[(r*8u+warp)*tile_keys+j]*value;
             }
         }
         __syncthreads();
