@@ -21255,7 +21255,7 @@ fn getScaleMinK4(j: usize, scales: []const u8) struct { sc: u8, m: u8 } {
 }
 
 /// Dequantize one row of quantized weight data to f32 values.
-/// Supports f32, f16, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, and MXFP4.
+/// Supports f32, f16, bf16, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, and MXFP4.
 /// Unsupported types log a warning and zero the output slice.
 /// @param raw_data Raw GGUF tensor bytes for the full matrix.
 /// @param row Zero-based row index to dequantize.
@@ -21270,12 +21270,15 @@ pub fn dequantRow(raw_data: []const u8, row: u32, cols: u32, quant_type: GGMLTyp
             const src: [*]const f32 = @ptrCast(@alignCast(raw_data[offset..].ptr));
             @memcpy(output, src[0..cols]);
         },
-        .f16 => {
+        inline .f16, .bf16 => |dtype| {
             const offset = @as(usize, row) * @as(usize, cols) * 2;
             for (0..cols) |i| {
                 const byte_off = offset + i * 2;
                 const bits = std.mem.readInt(u16, raw_data[byte_off..][0..2], .little);
-                output[i] = @floatCast(@as(f16, @bitCast(bits)));
+                output[i] = if (dtype == .bf16)
+                    @bitCast(@as(u32, bits) << 16)
+                else
+                    @floatCast(@as(f16, @bitCast(bits)));
             }
         },
         .q5_0 => {
