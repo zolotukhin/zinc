@@ -1889,6 +1889,25 @@ test "native loader reads a little-endian BF16 embedding row" {
     try std.testing.expectEqualSlices(f32, &.{ 1.5, -2, 0.25 }, &output);
 }
 
+test "backend row decoder reads a little-endian BF16 embedding row" {
+    // Metal and Vulkan keep their own dequantRow; the test above covers only the
+    // CUDA/ROCm loader. Same fixture, selected per backend like the Q5_0 test.
+    const backend = @import("build_options").backend;
+    const dequant = if (builtin.os.tag == .macos)
+        @import("compute/forward_metal.zig")
+    else if (comptime std.mem.eql(u8, backend, "cuda") or std.mem.eql(u8, backend, "rocm"))
+        @import("model/loader_cuda.zig")
+    else
+        @import("compute/forward.zig");
+    const raw = [_]u8{
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xc0, 0x3f, 0x00, 0xc0, 0x80, 0x3e,
+    };
+    var output: [3]f32 = undefined;
+    dequant.dequantRow(&raw, 1, output.len, .bf16, &output);
+    try std.testing.expectEqualSlices(f32, &.{ 1.5, -2, 0.25 }, &output);
+}
+
 test "Q5_0 dequantRow matches expected values for known block" {
     // Runs on every backend instead of skipping off macOS: each backend's CPU
     // row dequantizer must read qh from byte offset 2 correctly.

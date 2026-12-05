@@ -423,7 +423,7 @@ fn getScaleMinK4(j: usize, scales: []const u8) struct { sc: u8, m: u8 } {
 }
 
 /// Dequantize a single row from a quantized tensor to f32.
-/// Supports F32, F16, Q8_0, Q6_K, Q5_K, Q4_K, Q5_0, and MXFP4 formats.
+/// Supports F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q5_0, and MXFP4 formats.
 pub fn dequantRow(raw_data: []const u8, row: u32, cols: u32, quant_type: GGMLType, output: []f32) void {
     switch (quant_type) {
         .f32 => {
@@ -432,12 +432,15 @@ pub fn dequantRow(raw_data: []const u8, row: u32, cols: u32, quant_type: GGMLTyp
             const src: [*]const f32 = @ptrCast(@alignCast(raw_data[offset..].ptr));
             @memcpy(output, src[0..cols]);
         },
-        .f16 => {
+        inline .f16, .bf16 => |dtype| {
             const offset = @as(usize, row) * @as(usize, cols) * 2;
             for (0..cols) |i| {
                 const byte_off = offset + i * 2;
                 const bits = std.mem.readInt(u16, raw_data[byte_off..][0..2], .little);
-                output[i] = @floatCast(@as(f16, @bitCast(bits)));
+                output[i] = if (dtype == .bf16)
+                    @bitCast(@as(u32, bits) << 16)
+                else
+                    @floatCast(@as(f16, @bitCast(bits)));
             }
         },
         .q8_0 => {
