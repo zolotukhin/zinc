@@ -264,9 +264,19 @@ CudaPipe* cuda_create_pipeline(CudaCtx* c, const char* src, const char* fn_name,
     if (!cuda_home || !*cuda_home) cuda_home = getenv("CUDA_PATH");
 #endif
     if (!cuda_home || !*cuda_home) cuda_home = "/usr/local/cuda";
+    // NVRTC searches -I directories in order: the configured toolkit wins, and the
+    // default install stays a fallback when CUDA_HOME is stale or has no
+    // include/mma.h, so a machine that compiled before keeps compiling.
+#ifdef _WIN32
+    const char* fallback_include = NULL;
+#else
+    const char* fallback_include =
+        strcmp(cuda_home, "/usr/local/cuda") != 0 ? "-I/usr/local/cuda/include" : NULL;
+#endif
     size_t include_size = strlen(cuda_home) + sizeof("-I/include");
     char* include_opt = malloc(include_size);
-    uint32_t total = 3 + n_opts;
+    uint32_t fixed = fallback_include ? 4 : 3;
+    uint32_t total = fixed + n_opts;
     const char** all = (const char**)malloc(sizeof(char*) * total);
     if (!include_opt || !all) {
         free(include_opt); free(all); nvrtcDestroyProgram(&prog);
@@ -274,7 +284,8 @@ CudaPipe* cuda_create_pipeline(CudaCtx* c, const char* src, const char* fn_name,
     }
     snprintf(include_opt, include_size, "-I%s/include", cuda_home);
     all[0] = arch; all[1] = "--std=c++17"; all[2] = include_opt;
-    for (uint32_t i = 0; i < n_opts; i++) all[3 + i] = opts[i];
+    if (fallback_include) all[3] = fallback_include;
+    for (uint32_t i = 0; i < n_opts; i++) all[fixed + i] = opts[i];
     nvrtcResult cr = nvrtcCompileProgram(prog, (int)total, all);
     free(include_opt);
     free(all);
