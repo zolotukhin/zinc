@@ -778,8 +778,10 @@ int main(void) {
         cuda_upload(c, dbe, be, ab_n * 4); cuda_upload(c, dsa, sa, (size_t)dt_rank * 4); cuda_upload(c, dst, st0, state_n * 4);
         CudaPipe* p = cuda_create_pipeline(c, src, "ssm_delta_net", NULL, 0);
         if (!p) { printf("FAIL ssm_delta_net compile: %s\n", cuda_last_error()); return 2; }
-        struct { unsigned d_inner, dt_rank, hv, d_state, n_group, saf16, dbf16, has_dtb, has_sa, n_tok, conv_st, ab_st, y_st; } push =
-            { d_inner, dt_rank, hv, d_state, n_group, 0, 0, 1, 1, n_tok, conv_stride, ab_stride, y_stride };
+        // Mirrors DeltaNetPush in kernels.cu. cuLaunchKernel copies the kernel's full
+        // parameter size, so a missing trailing field reads whatever follows this struct.
+        struct { unsigned d_inner, dt_rank, hv, d_state, n_group, saf16, dbf16, has_dtb, has_sa, n_tok, conv_st, ab_st, y_st, preprocessed; } push =
+            { d_inner, dt_rank, hv, d_state, n_group, 0, 0, 1, 1, n_tok, conv_stride, ab_stride, y_stride, 0 };
         uint32_t grid[3] = { dt_rank, hv, 1 }, block[3] = { hv, 1, 1 };
         CudaBuf* bufs[7] = { dconv, ddtb, dal, dbe, dsa, dst, dout };
         CudaCmd* cmd = cuda_begin_command(c); cuda_dispatch(cmd, p, grid, block, bufs, 7, &push, sizeof push, 0); cuda_commit_and_wait(cmd);
