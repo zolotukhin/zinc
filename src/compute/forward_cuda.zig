@@ -1038,6 +1038,8 @@ fn specHistoryRows(rows: *const [spec_history_rows][]CudaBuffer, L: usize) [spec
 
 /// Tokens per Qwen4 MTP catch-up pass (prompt priming runs several).
 const q4_mtp_catchup_rows: u32 = 256;
+/// Rows of `host_rows`: a speculative verify's at most.
+const host_rows_cap: u32 = mtp_max_verify;
 
 pub const MtpCycleResult = struct {
     next_token: u32,
@@ -1267,7 +1269,13 @@ pub const ForwardCuda = struct {
     /// routed slots' then the shared expert's SwiGLU rows.
     moe_verify_act: CudaBuffer,
     host_embed: []f32, // PINNED: async embed H2D source (graph-capturable)
+    /// PINNED, lazily allocated: embedding rows of a Qwen4 verify or prefill
+    /// (first half) and of an MTP catch-up (second half), up to
+    /// `host_rows_cap` tokens each, copied asynchronously.
+    host_rows: []f32 = &.{},
     host_tok: []u32, // PINNED: async argmax D2H dest (graph-capturable), len 1
+    /// PINNED, lazily allocated: a Qwen4 verify's per-row argmax.
+    host_preds: []u32 = &.{},
     host_tok_in: []u32, // PINNED: token-id H2D source for the GPU embed lookup, len 1
     host_router_ids: []u32, // [n_experts_used] downloaded expert ids
 
@@ -2082,6 +2090,7 @@ pub const ForwardCuda = struct {
         }
 
         init_guard.commit();
+        if (self.q4) |*state| state.startPrefault(allocator, model);
         return self;
     }
 
@@ -2124,7 +2133,9 @@ pub const ForwardCuda = struct {
         a.free(self.conv_off);
         a.free(self.layer_is_attn);
         buffer.freeHost(self.host_embed);
+        if (self.host_rows.len != 0) buffer.freeHost(self.host_rows);
         buffer.freeHost(self.host_tok);
+        if (self.host_preds.len != 0) buffer.freeHost(self.host_preds);
         buffer.freeHost(self.host_tok_in);
         a.free(self.host_router_ids);
         inline for (@typeInfo(Pipelines).@"struct".field_names) |f| {
@@ -2396,11 +2407,15 @@ pub const ForwardCuda = struct {
             self.model.dequantEmbeddingRow(token, self.host_embed);
             // Non-graph path uploads (sync) here. The graph path defers the H2D into
             // decodeStepGraph so it is CAPTURED as the graph's first node — pinned.
-            if (!use_graph) buffer.upload(ctx, &self.hidden, std.mem.sliceAsBytes(self.host_embed));
+            // Qwen4 copies asynchronously: the step ends in a stream sync before
+            // the pinned sources are written again.
+            if (!use_graph) {
+                if (self.q4 != null) buffer.uploadAsync(ctx, &self.hidden, std.mem.sliceAsBytes(self.host_embed)) else buffer.upload(ctx, &self.hidden, std.mem.sliceAsBytes(self.host_embed));
+            }
         }
         if (self.q4) |*state| if (run_layers) {
             try state.stagePle(self.model, &state.one, &.{token}, pos);
-            if (!use_graph) state.uploadPle(ctx, &state.one, 1, false);
+            if (!use_graph) state.uploadPle(ctx, &state.one, 1, true);
         };
 
         // TAIL tensors (resolved up-front so the graph and async paths share them).
@@ -2588,7 +2603,7 @@ pub const ForwardCuda = struct {
         const ctx = self.ctx;
         const T: u32 = @intCast(tokens.len);
         const f4 = @sizeOf(f32);
-        try self.prefillLayersBatched(tokens, base_position);
+        try self.prefillLayersBatched(tokens, base_position, true);
         const b = &self.batch.?;
 
         // TAIL on the last token only: rms_norm → LM head → argmax.
@@ -2614,7 +2629,10 @@ pub const ForwardCuda = struct {
 
     /// Run every decoder layer over `tokens` at `base_position` and leave
     /// their final residual rows in the batch scratch (Qwen4: its streams).
-    fn prefillLayersBatched(self: *ForwardCuda, tokens: []const u32, base_position: u32) !void {
+    /// Run every layer over `tokens`. With `drain` it returns once the GPU is
+    /// done; without, the caller syncs the stream before reading anything or
+    /// reusing the staged embeddings (a verify's tail does).
+    fn prefillLayersBatched(self: *ForwardCuda, tokens: []const u32, base_position: u32, drain: bool) !void {
         const d = self.d;
         const ctx = self.ctx;
         const T: u32 = @intCast(tokens.len);
@@ -2657,17 +2675,21 @@ pub const ForwardCuda = struct {
         const b = try self.ensureBatch(T);
 
         // EMBED all T tokens → hidden [T, n_embd] (qwen has no embedding scale).
-        const host = try self.allocator.alloc(f32, T * d.n_embd);
-        defer self.allocator.free(host);
-        for (0..T) |t| self.model.dequantEmbeddingRow(tokens[t], host[t * d.n_embd ..][0..d.n_embd]);
-        buffer.upload(ctx, &b.hidden, std.mem.sliceAsBytes(host));
         if (self.q4) |*state| {
+            // Both copies run behind the host's PLE gather; the submit below
+            // orders the next write of their pinned sources after them.
+            try self.uploadEmbeddings(tokens, &b.hidden, .synced);
             const sc = try state.batchScratch(ctx, T);
             try state.stagePle(self.model, sc, tokens, base_position);
-            state.uploadPle(ctx, sc, T, false);
+            state.uploadPle(ctx, sc, T, true);
             var cmd = try command.beginCommand(ctx);
             state.initDispatch(&cmd, sc, T, &b.hidden);
             self.submit(cmd);
+        } else {
+            const host = try self.allocator.alloc(f32, T * d.n_embd);
+            defer self.allocator.free(host);
+            for (0..T) |t| self.model.dequantEmbeddingRow(tokens[t], host[t * d.n_embd ..][0..d.n_embd]);
+            buffer.upload(ctx, &b.hidden, std.mem.sliceAsBytes(host));
         }
 
         var L: u32 = 0;
@@ -2736,7 +2758,7 @@ pub const ForwardCuda = struct {
                 }
             }
         }
-        self.waitPending(); // drain every layer's async commands before the tail.
+        if (drain) self.waitPending(); // drain every layer's async commands before the tail.
 
         if (profile) {
             const total = prof_attn + prof_ssm + prof_ffn;
@@ -3412,6 +3434,33 @@ pub const ForwardCuda = struct {
         self.copyDispatch(cmd, &s, &t, n);
     }
 
+    /// Which half of `host_rows` an upload stages in.
+    const RowsUse = enum(u1) {
+        /// A verify or prefill: its caller syncs the stream before returning.
+        synced,
+        /// An MTP cycle's catch-up, left queued; the verify between two
+        /// catch-ups syncs.
+        catchup,
+    };
+
+    /// Copy the embedding rows of `tokens` into `dst`. Up to `host_rows_cap`
+    /// tokens stage in pinned memory and copy asynchronously (see RowsUse).
+    fn uploadEmbeddings(self: *ForwardCuda, tokens: []const u32, dst: *const CudaBuffer, use: RowsUse) !void {
+        const width: usize = self.d.n_embd;
+        const n = tokens.len * width;
+        if (tokens.len <= host_rows_cap) {
+            if (self.host_rows.len == 0) self.host_rows = try buffer.allocHost(f32, 2 * host_rows_cap * width);
+            const rows = self.host_rows[@as(usize, @backingInt(use)) * host_rows_cap * width ..][0..n];
+            for (tokens, 0..) |tok, t| self.model.dequantEmbeddingRow(tok, rows[t * width ..][0..width]);
+            buffer.uploadAsync(self.ctx, dst, std.mem.sliceAsBytes(rows));
+            return;
+        }
+        const host = try self.allocator.alloc(f32, n);
+        defer self.allocator.free(host);
+        for (tokens, 0..) |tok, t| self.model.dequantEmbeddingRow(tok, host[t * width ..][0..width]);
+        buffer.upload(self.ctx, dst, std.mem.sliceAsBytes(host));
+    }
+
     fn q4MtpWidth(self: *const ForwardCuda) u32 {
         const st = &self.q4.?;
         return st.layout.hc * st.n;
@@ -3429,7 +3478,8 @@ pub const ForwardCuda = struct {
         _ = try self.ensureBatch(st.layout.hc);
 
         self.model.dequantEmbeddingRow(token, self.host_embed);
-        buffer.upload(self.ctx, &self.hidden, std.mem.sliceAsBytes(self.host_embed));
+        // The draft ends in a stream sync before host_embed is written again.
+        buffer.uploadAsync(self.ctx, &self.hidden, std.mem.sliceAsBytes(self.host_embed));
         var cmd = try command.beginCommand(self.ctx);
         st.mtpInputDispatch(&cmd, &self.hidden, &m.h_input, 0, &m.h_input, 0, &self.layer(L, "nextn.enorm.weight").gpu_buffer, &self.layer(L, "nextn.hnorm.weight").gpu_buffer, &q.ehin, 1);
         {
@@ -3451,10 +3501,13 @@ pub const ForwardCuda = struct {
         const rows = mtpDraftVocabFor(d.vocab, q4_mtp_draft_vocab);
         self.lmHeadDispatchRows(&cmd, &head.gpu_buffer, head.info.type_, false, rows);
         self.argmaxDispatchFromN(&cmd, &self.logits_buf, &self.argmax_buf, rows);
+        // One sync: the token comes back in the same stream wait (on the
+        // R9700 this beats a sync and a separate copy after a draft and a
+        // verify, though not after a full decode step).
+        buffer.downloadAsync(self.ctx, &self.argmax_buf, std.mem.sliceAsBytes(self.host_tok[0..1]));
         cmd.commitAndWait();
         self.drainPending();
-        var tok: u32 = 0;
-        buffer.download(self.ctx, &self.argmax_buf, std.mem.asBytes(&tok));
+        const tok = self.host_tok[0];
         try self.checkExecution();
         return tok;
     }
@@ -3491,7 +3544,8 @@ pub const ForwardCuda = struct {
         }
         self.use_spec_btok = !long;
         self.capture_spec_state = !long;
-        try self.prefillLayersBatched(tokens, pos);
+        // The tail below is stream-ordered behind the layers; its sync covers them.
+        try self.prefillLayersBatched(tokens, pos, false);
 
         const b = &self.batch.?;
         const sc = &st.batch.?;
@@ -3512,8 +3566,12 @@ pub const ForwardCuda = struct {
             n_alias += 1;
             self.argmaxDispatchFrom(&cmd, &logits_rows[t], &argmax_rows[t]);
         }
+        // One sync: the predictions come back in the same stream wait.
+        if (self.host_preds.len == 0) self.host_preds = try buffer.allocHost(u32, mtp_max_verify);
+        buffer.downloadAsync(self.ctx, &m.verify_argmax, std.mem.sliceAsBytes(self.host_preds[0..T]));
         cmd.commitAndWait();
-        buffer.download(self.ctx, &m.verify_argmax, std.mem.sliceAsBytes(predictions[0..T]));
+        self.drainPending();
+        @memcpy(predictions[0..T], self.host_preds[0..T]);
         try self.checkExecution();
     }
 
@@ -3552,7 +3610,7 @@ pub const ForwardCuda = struct {
         }
         self.use_spec_btok = tokens.len <= q4_verify_btok_max_rows;
         self.capture_spec_state = false;
-        try self.prefillLayersBatched(tokens, pos);
+        try self.prefillLayersBatched(tokens, pos, true);
         self.waitPending();
         try self.checkExecution();
     }
@@ -3560,8 +3618,9 @@ pub const ForwardCuda = struct {
     /// Run the MTP block's attention over committed `tokens` at `base`,
     /// pairing token t with h row t - 1 (`h0` row `h0_row` for the first,
     /// then `h` from row `h_row`), to write its K/V and indexer keys. At most
-    /// `q4_mtp_catchup_rows` tokens.
-    fn q4MtpCatchup(self: *ForwardCuda, tokens: []const u32, h0: *const CudaBuffer, h0_row: u32, h: *const CudaBuffer, h_row: u32, base: u32) !void {
+    /// `q4_mtp_catchup_rows` tokens. Without `sync` the work is only queued:
+    /// the caller syncs the stream before reusing the staged embeddings.
+    fn q4MtpCatchup(self: *ForwardCuda, tokens: []const u32, h0: *const CudaBuffer, h0_row: u32, h: *const CudaBuffer, h_row: u32, base: u32, sync: bool) !void {
         const d = self.d;
         const T: u32 = @intCast(tokens.len);
         if (T == 0) return;
@@ -3571,15 +3630,14 @@ pub const ForwardCuda = struct {
         std.debug.assert(T <= q.cap);
         // eh_proj runs one row per token and stream. Growing the batch also
         // replaces the target's scratch, so the prime sizes its passes to fit.
-        if (self.batch == null or self.batch.?.t_cap < T * st.layout.hc) _ = try self.ensureBatch(T * st.layout.hc);
+        // Growing frees buffers that queued work may still read.
+        if (self.batch == null or self.batch.?.t_cap < T * st.layout.hc) {
+            self.waitPending();
+            _ = try self.ensureBatch(T * st.layout.hc);
+        }
         const b = &self.batch.?;
-        const rows: usize = T;
-        const width: usize = d.n_embd;
-        const host = try self.allocator.alloc(f32, rows * width);
-        defer self.allocator.free(host);
-        for (0..rows) |t| self.model.dequantEmbeddingRow(tokens[t], host[t * width ..][0..width]);
-        self.waitPending();
-        buffer.upload(self.ctx, &b.hidden, std.mem.sliceAsBytes(host));
+        if (sync) self.waitPending();
+        try self.uploadEmbeddings(tokens, &b.hidden, if (sync) .synced else .catchup);
 
         // The block runs on its own scratch; the target's stays readable.
         std.mem.swap(?qwen4_cuda.Scratch, &st.batch, &q.sc);
@@ -3598,7 +3656,7 @@ pub const ForwardCuda = struct {
         self.attn_kv_only = envFlag("ZINC_MTP_CATCHUP_KV_ONLY", true);
         defer self.attn_kv_only = false;
         try self.attentionLayerBatched(L, T, b, base);
-        self.waitPending();
+        if (sync) self.waitPending();
     }
 
     /// Prime the MTP block over prompt positions [base, base + len) from the
@@ -3620,9 +3678,9 @@ pub const ForwardCuda = struct {
             // Token t pairs with the residual of t - 1; the prompt's first with zeros.
             if (start == 0) {
                 const h0 = if (base == 0) &q.zero else &q.pending;
-                try self.q4MtpCatchup(tokens[start..end], h0, 0, res, 0, base);
+                try self.q4MtpCatchup(tokens[start..end], h0, 0, res, 0, base, true);
             } else {
-                try self.q4MtpCatchup(tokens[start..end], res, start - 1, res, start, base + start);
+                try self.q4MtpCatchup(tokens[start..end], res, start - 1, res, start, base + start, true);
             }
             start = end;
         }
@@ -3712,16 +3770,18 @@ pub const ForwardCuda = struct {
             try self.mtpRestoreTarget(committed);
             cmd = try command.beginCommand(self.ctx);
             st.pleRewind(&cmd, &st.batch.?, &q.ple_snap, committed);
-            cmd.commitAndWait();
+            self.submit(cmd);
         }
         m.restore_ns += timer.lap();
 
         // The committed tokens pair with the previous pending residual, then
-        // with the verify rows before them.
-        try self.q4MtpCatchup(tokens[0..committed], &q.pending, 0, &q.target, 0, pos);
+        // with the verify rows before them. Nothing here is read back: the
+        // next draft's or verify's stream sync covers it, so the host moves on
+        // (restore and catch-up times count host work only).
+        try self.q4MtpCatchup(tokens[0..committed], &q.pending, 0, &q.target, 0, pos, false);
         cmd = try command.beginCommand(self.ctx);
         try self.copyRangeDispatch(&cmd, &q.target, @as(usize, committed - 1) * width, &q.pending, 0, width);
-        cmd.commitAndWait();
+        self.submit(cmd);
         m.catchup_ns += timer.lap();
 
         q.commitDrafts(self.allocator, tokens[1..committed], lookup);
