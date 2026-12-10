@@ -151,6 +151,58 @@ const Ple = struct {
     tokens: []u32,
     conv_state: CudaBuffer,
     conv_state_len: u32,
+    /// Background thread mapping the table's pages; null when not running.
+    prefault: ?*Prefault = null,
+};
+
+/// Maps every page of the PLE table into the process in a background thread
+/// by reading a byte of each. Each token gathers 16 rows from random pages of
+/// the 11.5 GB table; without this, each first touch is a page fault in the
+/// decode path, 100-700 us per speculative verify. The page cache keeps the
+/// pages reclaimable; only the page tables (about 22 MB) stay. Faults take
+/// per-VMA locks, so unlike MADV_POPULATE_READ, which holds the mmap lock,
+/// this does not stall allocations while the model loads (a 67-token prefill
+/// lost 120 ms to that). ZINC_PLE_PREFAULT=0 leaves the faults lazy.
+const Prefault = struct {
+    stop: std.atomic.Value(bool) = .init(false),
+    ptr: [*]const u8,
+    len: usize,
+    thread: std.Thread = undefined,
+
+    fn start(allocator: std.mem.Allocator, model: *const loader.Model, table: *const LoadedTensor) ?*Prefault {
+        if (comptime @import("builtin").os.tag != .linux) return null;
+        if (!envOn("ZINC_PLE_PREFAULT")) return null;
+        const data = model.mmap_data orelse return null;
+        const begin: usize = @intCast(model.gguf_file.tensor_data_offset + table.info.offset);
+        const self = allocator.create(Prefault) catch return null;
+        self.* = .{ .ptr = data.ptr + begin, .len = @intCast(table.info.sizeBytes()) };
+        self.thread = std.Thread.spawn(.{}, run, .{self}) catch {
+            allocator.destroy(self);
+            return null;
+        };
+        return self;
+    }
+
+    fn run(self: *Prefault) void {
+        const page = std.heap.page_size_min;
+        const chunk: usize = 4 << 20;
+        const t0 = host_io.milliTimestamp();
+        var off: usize = 0;
+        var sum: u8 = 0;
+        while (off < self.len and !self.stop.load(.acquire)) : (off += chunk) {
+            var at = off;
+            const end = @min(self.len, off + chunk);
+            while (at < end) : (at += page) sum +%= @as(*const volatile u8, @ptrCast(self.ptr + at)).*;
+        }
+        std.mem.doNotOptimizeAway(sum);
+        log.debug("PLE table pages mapped in {d} ms", .{host_io.milliTimestamp() - t0});
+    }
+
+    fn finish(self: *Prefault, allocator: std.mem.Allocator) void {
+        self.stop.store(true, .release);
+        self.thread.join();
+        allocator.destroy(self);
+    }
 };
 
 /// Activations of the mixers and of the PLE block for up to `cap` tokens,
@@ -357,6 +409,15 @@ pub const State = struct {
         };
     }
 
+    /// Start mapping the PLE table's pages (see Prefault). Call once the
+    /// owner can no longer fail to initialize: deinit stops the thread, which
+    /// must end before the model is unmapped.
+    pub fn startPrefault(self: *State, allocator: std.mem.Allocator, model: *const loader.Model) void {
+        if (self.ple) |*p| {
+            if (p.prefault == null) p.prefault = Prefault.start(allocator, model, p.table);
+        }
+    }
+
     /// Resolve the indexer of every QSA layer and allocate its key caches,
     /// or return null when no position within `max_ctx` selects blocks.
     fn initQsa(guard: anytype, model: *const loader.Model, layout: qwen4.Layout, max_ctx: u32) !?Qsa {
@@ -494,6 +555,7 @@ pub const State = struct {
         buffer.freeBuffer(&self.wide);
         allocator.free(self.mixers);
         if (self.ple) |*p| {
+            if (p.prefault) |pf| pf.finish(allocator);
             buffer.freeBuffer(&p.conv_state);
             allocator.free(p.tokens);
         }
