@@ -2405,9 +2405,13 @@ __device__ __forceinline__ void zinc_naive_attention(const float* q, const float
     }
 }
 
+// blockIdx.y selects a row of consecutive queries (a speculative verify):
+// row r attends to pc.seq_len + r keys, exactly as decode at that position.
+// Dynamic shared memory: (pc.seq_len + rows - 1) floats.
 extern "C" __global__ void naive_attention(const float* q, const float* k, const float* v,
                                            const float* sinks, float* out, AttnPush pc) {
-    zinc_naive_attention<false>(q, k, v, sinks, out, pc, pc.seq_len, nullptr);
+    const size_t row = (size_t)blockIdx.y * pc.n_heads * pc.head_dim;
+    zinc_naive_attention<false>(q + row, k, v, sinks, out + row, pc, pc.seq_len + blockIdx.y, nullptr);
 }
 
 // Decode attention over the cache positions list[1 .. 1 + list[0]] (Qwen4
@@ -2424,7 +2428,23 @@ extern "C" __global__ void naive_attention_list(const float* q, const float* k, 
 // keys with an online softmax and writes, per query head, an unnormalized
 // partial: head_dim accumulators, then its max and sum. Block = 256 threads;
 // head_dim <= 256 and a multiple of 4; at most 8 query heads per KV head.
-struct AttnSplitPush { unsigned head_dim, n_heads, n_kv_heads, seq_len, attn_scale_bits, sink_offset, chunk, splits; };
+// Rows of consecutive queries (a speculative verify, row_block_keys != 0):
+// blockIdx.z (attention_split) or blockIdx.y (attention_split_combine) is the
+// row, which attends to seq_len + row keys and splits them as decode would,
+// min(row_max_splits, ceil(keys / row_block_keys)) ways; `splits` is then the
+// partials' stride, the most any row uses.
+struct AttnSplitPush {
+    unsigned head_dim, n_heads, n_kv_heads, seq_len, attn_scale_bits, sink_offset, chunk, splits;
+    unsigned row_block_keys, row_max_splits;
+};
+__device__ __forceinline__ void zinc_attention_split_row(AttnSplitPush& pc, unsigned row, unsigned& used) {
+    used = pc.splits;
+    if (pc.row_block_keys == 0u) return;
+    const unsigned n = pc.seq_len + row;
+    used = min(pc.row_max_splits, (n + pc.row_block_keys - 1u) / pc.row_block_keys);
+    pc.seq_len = n;
+    pc.chunk = (n + used - 1u) / used;
+}
 template <bool List>
 __device__ __forceinline__ void zinc_attention_split(const float* q, const float* k, const float* v,
                                                      const unsigned* list, float* part, AttnSplitPush pc) {
@@ -2432,6 +2452,10 @@ __device__ __forceinline__ void zinc_attention_split(const float* q, const float
     __shared__ float s_p[8][32];
     __shared__ unsigned s_key[32];
     __shared__ float s_max[8], s_sum[8], s_rescale[8];
+    unsigned used;
+    zinc_attention_split_row(pc, blockIdx.z, used);
+    q += (size_t)blockIdx.z * pc.n_heads * pc.head_dim;
+    part += (size_t)blockIdx.z * pc.n_heads * pc.splits * (pc.head_dim + 2u);
     const unsigned kv_head = blockIdx.x, split = blockIdx.y, tid = threadIdx.x;
     const unsigned lane = tid & 31u, warp = tid >> 5;
     const unsigned hd = pc.head_dim, nd4 = hd >> 2, group = pc.n_heads / pc.n_kv_heads, h0 = kv_head * group;
@@ -2525,8 +2549,14 @@ extern "C" __global__ void attention_split_list(const float* q, const float* k, 
 // splits <= 256) and apply the sink like naive_attention.
 extern "C" __global__ void attention_split_combine(const float* part, const float* sinks, float* out, AttnSplitPush pc) {
     __shared__ float s_w[256], s_l[256];
+    unsigned used;
+    zinc_attention_split_row(pc, blockIdx.y, used);
+    part += (size_t)blockIdx.y * pc.n_heads * pc.splits * (pc.head_dim + 2u);
+    out += (size_t)blockIdx.y * pc.n_heads * pc.head_dim;
+    const unsigned stride = pc.splits;
+    pc.splits = used;
     const unsigned head = blockIdx.x, tid = threadIdx.x, hd = pc.head_dim, row = hd + 2u;
-    const float* ph = part + (size_t)head * pc.splits * row;
+    const float* ph = part + (size_t)head * stride * row;
     if (tid < pc.splits) s_w[tid] = ph[(size_t)tid * row + hd];
     __syncthreads();
     float m = -3.4e38f;

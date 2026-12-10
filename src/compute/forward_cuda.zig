@@ -75,7 +75,27 @@ const ExpertsWavePush = extern struct { M: u32, K: u32, slice_a: u32, slice_b: u
 const RouterTopkPush = extern struct { n_experts: u32, K: u32, k: u32 };
 /// Byte-matches `DmmvMultiPush` in kernels.cu; types: 0 = Q8_0, 1 = BF16.
 const DmmvMultiPush = extern struct { K: u32, rows: [4]u32, types: [4]u32 };
-const AttnSplitPush = extern struct { head_dim: u32, n_heads: u32, n_kv_heads: u32, seq_len: u32, attn_scale_bits: u32, sink_offset: u32, chunk: u32, splits: u32 };
+const AttnSplitPush = extern struct {
+    head_dim: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    seq_len: u32,
+    attn_scale_bits: u32,
+    sink_offset: u32,
+    chunk: u32,
+    splits: u32,
+    /// Nonzero for rows of consecutive queries: each row splits its keys as
+    /// decode would (see attention_split in kernels.cu).
+    row_block_keys: u32 = 0,
+    row_max_splits: u32 = 0,
+};
+/// Most rows of a verify that attend with decode's kernels (the verifies
+/// that record per-row state).
+const verify_attn_max_rows: u32 = 8;
+/// Key splits decode attention uses at `keys` keys.
+fn attnSplits(keys: u32) u32 {
+    return @min(attn_max_splits, ceilDiv(keys, attn_split_block_keys));
+}
 /// Most key splits of one head in split decode attention (attention_split_combine takes 256).
 const attn_max_splits: u32 = 256;
 /// Split decode attention runs from this many keys (or whenever QSA selects).
@@ -1111,6 +1131,11 @@ pub const ForwardCuda = struct {
     /// Split decode attention partials (Qwen4): per head and split, head_dim
     /// accumulators, a max and a sum. Empty when split attention is off.
     attn_split: CudaBuffer = .{ .handle = null, .size = 0 },
+    /// attn_split's partials for the rows of a speculative verify.
+    attn_split_rows: CudaBuffer = .{ .handle = null, .size = 0 },
+    /// attentionLayerBatched writes the K/V cache only (an MTP catch-up,
+    /// whose block output nothing reads).
+    attn_kv_only: bool = false,
 
     // KV cache per attention layer (indexed by layer; only attn layers populated)
     kv_k: []CudaBuffer,
@@ -1925,6 +1950,7 @@ pub const ForwardCuda = struct {
         if (self.q4) |*state| state.deinit(a);
         if (self.graph) |g| shim.cuda_graph_free(g);
         buffer.freeBuffer(&self.attn_split);
+        buffer.freeBuffer(&self.attn_split_rows);
         for (&self.batch_graph) |*bg| if (bg.*) |g| shim.cuda_graph_free(g);
         inline for (.{ &self.hidden, &self.norm_buf, &self.qfull_buf, &self.q_buf, &self.k_buf, &self.v_buf, &self.gate_buf, &self.attn_out_buf, &self.ffn_norm_buf, &self.up_buf, &self.swiglu_buf, &self.router_buf, &self.down_buf, &self.logits_buf, &self.argmax_buf, &self.argmax_partial_buf, &self.tok_in_buf, &self.router_logits_buf, &self.router_out_buf, &self.gate_scalar_buf, &self.router_done_buf, &self.moe_verify_act, &self.inv_freq, &self.sinks }) |b| {
             buffer.freeBuffer(b);
@@ -3377,7 +3403,9 @@ pub const ForwardCuda = struct {
         self.gemmDispatchPrefill(&cmd, self.layer(L, "nextn.eh_proj.weight"), &q.ehin, &sc.res, d.n_embd, 2 * d.n_embd, T * st.layout.hc);
         qwen4_cuda.State.resetScratch(sc);
         self.submit(cmd);
-        // Only the K/V and indexer keys persist; the block output is dropped.
+        // Only the K/V and indexer keys persist, so the pass stops there.
+        self.attn_kv_only = envFlag("ZINC_MTP_CATCHUP_KV_ONLY", true);
+        defer self.attn_kv_only = false;
         try self.attentionLayerBatched(L, T, b, base);
         self.waitPending();
     }
@@ -3631,9 +3659,12 @@ pub const ForwardCuda = struct {
         const wq_uses_q8 = self.prefillUsesQ8(wq, 2 * d.q_dim, T);
         const norm_q8_ready = self.blockInputPrefill(&cmd, L, "attn_norm.weight", .attn, T, b, &b.norm, wq_uses_q8);
         self.beginAct16Scope();
-        self.gemmDispatchPrefillImpl(&cmd, wq, &b.norm, &b.qfull, 2 * d.q_dim, d.n_embd, T, norm_q8_ready);
+        const kv_only = self.attn_kv_only;
+        if (!kv_only) self.gemmDispatchPrefillImpl(&cmd, wq, &b.norm, &b.qfull, 2 * d.q_dim, d.n_embd, T, norm_q8_ready);
+        // Without the Q projection the K one quantizes the activations itself,
+        // unless the norm already did.
         const reuse_q8_qk = prefillQ8ReuseOn() and
-            wq_uses_q8 and self.prefillUsesQ8(wk, d.kv_dim, T);
+            (if (kv_only) norm_q8_ready else wq_uses_q8) and self.prefillUsesQ8(wk, d.kv_dim, T);
         const use_spec_kv_pair = self.use_spec_btok and T >= 2 and T <= mtp_qwen3_max_verify and mtpQ8TypeOn(0) and reuse_q8_qk and
             wk.info.type_ == .q4_k and wv.info.type_ == .q4_k;
         if (use_spec_kv_pair) {
@@ -3656,7 +3687,7 @@ pub const ForwardCuda = struct {
         // Verification has only 2..4 rows: reuse decode's fused front-end,
         // with grid.y selecting consecutive tokens and absolute KV positions.
         // Keep the separate launches as an exact A/B reference.
-        if (self.kv_format == .f32 and self.capture_spec_state and self.use_fused_attn_frontend and envFlag("ZINC_MTP_FUSED_ATTN", true)) {
+        if (!kv_only and self.kv_format == .f32 and self.capture_spec_state and self.use_fused_attn_frontend and envFlag("ZINC_MTP_FUSED_ATTN", true)) {
             const qkv = QwenQkvPush{
                 .head_dim = d.head_dim,
                 .eps = d.rms_eps,
@@ -3668,25 +3699,36 @@ pub const ForwardCuda = struct {
             };
             cmd.dispatch(&self.pipes.qwen_norm_rope_qkv, .{ d.n_head + 2 * d.n_kv_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.qfull, &b.k, &b.v, &wqn.gpu_buffer, &wkn.gpu_buffer, &self.inv_freq, &b.q, &b.attn_gate, &self.kv_k[L], &self.kv_v[L] }, &qkv, @sizeOf(QwenQkvPush), d.head_dim * @sizeOf(f32));
         } else {
-            // Deinterleave the packed [Q|gate] projection for all T tokens.
-            const deint = DeintBatchPush{ .head_dim = d.head_dim, .n_head = d.n_head, .T = T };
-            cmd.dispatch(&self.pipes.deinterleave_batched, .{ ceilDiv(d.q_dim, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &b.qfull, &b.q, &b.attn_gate }, &deint, @sizeOf(DeintBatchPush), 0);
-            // Per-head q/k RMS norm: one block per (token, head) row of head_dim.
             const rms_h = RmsPush{ .N = d.head_dim, .eps = d.rms_eps };
-            cmd.dispatch(&self.pipes.rms_norm, .{ d.n_head * T, 1, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &wqn.gpu_buffer, &b.q }, &rms_h, @sizeOf(RmsPush), 0);
+            if (!kv_only) {
+                // Deinterleave the packed [Q|gate] projection for all T tokens.
+                const deint = DeintBatchPush{ .head_dim = d.head_dim, .n_head = d.n_head, .T = T };
+                cmd.dispatch(&self.pipes.deinterleave_batched, .{ ceilDiv(d.q_dim, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &b.qfull, &b.q, &b.attn_gate }, &deint, @sizeOf(DeintBatchPush), 0);
+                // Per-head q/k RMS norm: one block per (token, head) row of head_dim.
+                cmd.dispatch(&self.pipes.rms_norm, .{ d.n_head * T, 1, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &wqn.gpu_buffer, &b.q }, &rms_h, @sizeOf(RmsPush), 0);
+            }
             cmd.dispatch(&self.pipes.rms_norm, .{ d.n_kv_head * T, 1, 1 }, .{ 256, 1, 1 }, &.{ &b.k, &wkn.gpu_buffer, &b.k }, &rms_h, @sizeOf(RmsPush), 0);
             // RoPE q/k over all T at their absolute positions.
-            const rope_q = RopeBatchPush{ .stride = d.head_dim, .rope_dim = d.rope_dim, .n_heads = d.n_head, .base_position = base_position, .freq_base_bits = 0, .attn_scale_bits = 0 };
-            cmd.dispatch(&self.pipes.rope_batched, .{ d.n_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &b.q, &self.inv_freq }, &rope_q, @sizeOf(RopeBatchPush), 0);
+            if (!kv_only) {
+                const rope_q = RopeBatchPush{ .stride = d.head_dim, .rope_dim = d.rope_dim, .n_heads = d.n_head, .base_position = base_position, .freq_base_bits = 0, .attn_scale_bits = 0 };
+                cmd.dispatch(&self.pipes.rope_batched, .{ d.n_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &b.q, &self.inv_freq }, &rope_q, @sizeOf(RopeBatchPush), 0);
+            }
             const rope_k = RopeBatchPush{ .stride = d.head_dim, .rope_dim = d.rope_dim, .n_heads = d.n_kv_head, .base_position = base_position, .freq_base_bits = 0, .attn_scale_bits = 0 };
             cmd.dispatch(&self.pipes.rope_batched, .{ d.n_kv_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.k, &b.k, &self.inv_freq }, &rope_k, @sizeOf(RopeBatchPush), 0);
             // Write all T tokens' K/V into the cache at positions 0..T-1.
             const kvw = KvWriteBatchPush{ .kv_dim = d.kv_dim, .dst_base = base_position, .T = T };
             cmd.dispatch(&self.pipes.kv_cache_write_batched, .{ ceilDiv(d.kv_dim, 64), T, 1 }, .{ 64, 1, 1 }, &.{ &b.k, &self.kv_k[L], &b.v, &self.kv_v[L] }, &kvw, @sizeOf(KvWriteBatchPush), 0);
         }
+        if (kv_only) {
+            // The cache (and QSA's indexer keys) is all this pass keeps.
+            self.submit(cmd);
+            return;
+        }
         // Causal attention for all T queries (block (head, t), seq_len = t+1).
         const attn = AttnBatchPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .T = T, .attn_scale_bits = 0, .sink_offset = L * d.n_head, .base_position = base_position };
-        if (qsa) {
+        if (!qsa and try self.verifyRowsAttention(&cmd, L, T, b, base_position)) {
+            // Decode's attention, one row per verified token.
+        } else if (qsa) {
             // Only the BLAS path applies the selection (init requires F32 KV and BLAS).
             if (!self.f32BlasAttention(&cmd, &b.q, &self.kv_k[L], &self.kv_v[L], &b.attn_out, attn, true)) {
                 cmd.commitAndWait();
@@ -6214,7 +6256,7 @@ pub const ForwardCuda = struct {
         // Beyond that, online softmax keeps shared memory independent of ctx.
         const split_keys: u32 = if (qsa) self.q4.?.qsa.?.maxKeys() else seq_len;
         if (self.attn_split.size != 0 and !self.capturing and (qsa or split_keys >= attn_split_min_keys)) {
-            const splits = @min(attn_max_splits, ceilDiv(split_keys, attn_split_block_keys));
+            const splits = attnSplits(split_keys);
             const sp = AttnSplitPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = seq_len, .attn_scale_bits = 0, .sink_offset = L * d.n_head, .chunk = ceilDiv(split_keys, splits), .splits = splits };
             if (qsa) {
                 cmd.dispatch(&self.pipes.attention_split_list, .{ d.n_kv_head, splits, 1 }, .{ 256, 1, 1 }, &.{ &self.q_buf, &self.kv_k[L], &self.kv_v[L], &self.q4.?.qsa.?.list, &self.attn_split }, &sp, @sizeOf(AttnSplitPush), 0);
@@ -7085,6 +7127,34 @@ pub const ForwardCuda = struct {
     }
 
     /// Flags for the SSM gated-norm kernels; see `GatedNormPush.flags`.
+    /// Attend a speculative verify's T rows with decode's attention: row t, at
+    /// position base + t, gets the kernel decode would run over base + t + 1
+    /// keys and its exact arithmetic, so a verified row matches decode and
+    /// long contexts keep decode's split-key speed. False (the rows keep the
+    /// batched kernel) outside a verify, or when the rows straddle decode's
+    /// naive/split boundary. ZINC_VERIFY_ROW_ATTN=0 turns it off.
+    fn verifyRowsAttention(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, T: u32, b: *BatchScratch, base: u32) !bool {
+        const d = self.d;
+        if (!is_rocm or self.q4 == null or !self.capture_spec_state or T > verify_attn_max_rows) return false;
+        if (self.kv_format != .f32 or self.capturing or !envFlag("ZINC_VERIFY_ROW_ATTN", true)) return false;
+        const first = base + 1;
+        const last = base + T;
+        if (self.attn_split.size != 0 and first >= attn_split_min_keys) {
+            if (self.attn_split_rows.size == 0)
+                self.attn_split_rows = try buffer.createBuffer(self.ctx, @as(usize, verify_attn_max_rows) * self.attn_split.size);
+            const splits = attnSplits(last);
+            const sp = AttnSplitPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = first, .attn_scale_bits = 0, .sink_offset = L * d.n_head, .chunk = 0, .splits = splits, .row_block_keys = attn_split_block_keys, .row_max_splits = attn_max_splits };
+            cmd.dispatch(&self.pipes.attention_split, .{ d.n_kv_head, splits, T }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &self.attn_split_rows }, &sp, @sizeOf(AttnSplitPush), 0);
+            cmd.dispatch(&self.pipes.attention_split_combine, .{ d.n_head, T, 1 }, .{ 256, 1, 1 }, &.{ &self.attn_split_rows, &self.sinks, &b.attn_out }, &sp, @sizeOf(AttnSplitPush), 0);
+            return true;
+        }
+        const naive = if (self.attn_split.size != 0) last < attn_split_min_keys else last <= 8192;
+        if (!naive) return false;
+        const attn = AttnPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = first, .attn_scale_bits = 0, .sink_offset = L * d.n_head };
+        cmd.dispatch(&self.pipes.naive_attention, .{ d.n_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &self.sinks, &b.attn_out }, &attn, @sizeOf(AttnPush), last * 4);
+        return true;
+    }
+
     /// Whether Qwen4's SSM core (convolution, scan, gated norm) runs as one
     /// ssm_decode_fused launch: the layout it was written for (two 128-wide
     /// heads per Q/K group) on ROCm. ZINC_SSM_FUSED=0 keeps the separate
