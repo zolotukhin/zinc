@@ -1805,8 +1805,9 @@ test "ROCm dense Qwen decode keeps the measured Q4 and attention fast paths" {
     try expectContainsNear(kernels, "void dmmv_q4k_gate_up_swiglu_q8(", "const unsigned gate_qs0 = gate[blk + q_word];", 1800);
     try expectContainsNear(kernels, "void dmmv_q4k_gate_up_swiglu_q8(", "const unsigned* scale_matrix = (itid & 4u) != 0u ? up : gate;", 2300);
     try expectContainsNear(forward, "var gu_silu = gu;", "gu_silu.acc_mode = 0;", 120);
-    try expectContainsNear(kernels, "void naive_attention(", "float acc4[8] = {};", 1800);
-    try expectContainsNear(kernels, "void naive_attention(", "acc7 = 0.0f;", 4200);
+    try expectContainsNear(kernels, "void naive_attention(", "zinc_naive_attention<false>", 300);
+    try expectContainsNear(kernels, "void zinc_naive_attention(", "float acc4[8] = {};", 2200);
+    try expectContainsNear(kernels, "void zinc_naive_attention(", "acc7 = 0.0f;", 4600);
 
     // Dense ROCm decode keeps normalized activations packed across compatible
     // projections, and folds attention/SSM activation work into those packs.

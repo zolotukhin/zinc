@@ -1,0 +1,758 @@
+//! Qwen4 additions to the shared ROCm/CUDA forward pass.
+//!
+//! Qwen4 keeps the Qwen 3.6 token mixers and MoE, but its residual is `hc`
+//! parallel streams. Before each token mixer and each MoE block a mixer
+//! normalizes the streams, gates them through a low-rank projection and
+//! averages them into the block input. After the block, a combine step adds the
+//! block output back into every stream with its own weight. One layer also
+//! adds a PLE n-gram embedding, hashed on the host and gathered from a table
+//! that stays in the GGUF mapping.
+//!
+//! `ForwardCuda` owns one `State` for a Qwen4 model. It clears `hidden` in the
+//! mixer, lets the unchanged block code accumulate its output there, and then
+//! combines `hidden` into the streams.
+//! @section Inference Runtime
+const std = @import("std");
+const buffer = @import("../cuda/buffer.zig");
+const pipeline = @import("../cuda/pipeline.zig");
+const command = @import("../cuda/command.zig");
+const shim = @import("../cuda/c.zig").shim;
+const gguf = @import("../model/gguf.zig");
+const loader = @import("../model/loader_cuda.zig");
+const qwen4 = @import("../model/qwen4.zig");
+const host_io = @import("host_io");
+
+const log = std.log.scoped(.qwen4);
+const CudaBuffer = buffer.CudaBuffer;
+const CudaPipeline = pipeline.CudaPipeline;
+const LoadedTensor = loader.LoadedTensor;
+const f4: usize = @sizeOf(f32);
+const no_buffer: CudaBuffer = .{ .handle = null, .size = 0 };
+
+// Must byte-match kernels.cu.
+const HcPush = extern struct { n: u32, hc: u32, rank: u32, stride: u32, eps: f32, f16_out: u32 = 0 };
+const PlePush = extern struct { n: u32, hc: u32, T: u32, kern: u32, dil: u32, eps: f32 };
+const CountPush = extern struct { n: u32 };
+const UpMixPush = extern struct { n: u32, hc: u32, rank: u32, stride: u32, wtype: u32 };
+const HcUpMixWmmaPush = extern struct { n: u32, T: u32, rank: u32 };
+const QsaKeyPush = extern struct { dim: u32, base: u32, T: u32, g0: u32, kpool: u32, rope_half: u32, eps: f32 };
+const QsaQPush = extern struct { dim: u32, base: u32, rope_half: u32, eps: f32 };
+const QsaScorePush = extern struct { t0: u32, base: u32, heads: u32, stride: u32, kpool: u32, n_top: u32, scale: f32 };
+const QsaSelectPush = extern struct { t0: u32, base: u32, kpool: u32, n_top: u32, stride: u32, words: u32, with_list: u32 };
+
+/// Bound on the block scores one selection pass holds; longer contexts score
+/// fewer tokens per pass.
+const qsa_score_bytes: usize = 32 << 20;
+
+/// Largest token count that takes the fused lo/up/mix kernel; wider batches
+/// read the up weight once per GEMM instead of once per token.
+const up_mix_max_t: u32 = 8;
+
+/// Which hyper-connection mixer to run.
+pub const Mixer = enum { attn, ffn, head };
+
+/// One layer mixer, or the head mixer (layer 0).
+const MixerRef = struct { L: u32, mixer: Mixer };
+
+const Pipes = struct {
+    hc_init: CudaPipeline,
+    hc_norm: CudaPipeline,
+    hc_lo: CudaPipeline,
+    hc_mix: CudaPipeline,
+    hc_combine: CudaPipeline,
+    ple_gate: CudaPipeline,
+    ple_norm: CudaPipeline,
+    ple_conv: CudaPipeline,
+    bf16_to_f32: CudaPipeline,
+    hc_up_mix: CudaPipeline,
+    hc_up_mix_wmma: CudaPipeline,
+    hc_combine_norm: CudaPipeline,
+    qsa_store: CudaPipeline,
+    qsa_pool: CudaPipeline,
+    qsa_q: CudaPipeline,
+    qsa_score: CudaPipeline,
+    qsa_select: CudaPipeline,
+};
+
+/// The QSA indexer of one full-attention layer and its key caches.
+const QsaLayer = struct {
+    q_proj: *const LoadedTensor,
+    k_proj: *const LoadedTensor,
+    q_norm: *const LoadedTensor,
+    k_norm: *const LoadedTensor,
+    /// F16 raw indexer key of every cache position, `dim` values each.
+    raw: CudaBuffer,
+    /// F16 pooled key of every complete block of `kpool` positions.
+    pooled: CudaBuffer,
+};
+
+/// QSA block selection (llama.cpp's `qwen4exp` k-pool indexer). A token at
+/// position p sees the (p + 1) / kpool complete blocks before it and its
+/// incomplete tail. Once it sees more than `n_top` blocks, it attends only to
+/// the `n_top` that score highest, plus the tail. Allocated only when the
+/// context is long enough for selection to start.
+pub const Qsa = struct {
+    kpool: u32,
+    heads: u32,
+    dim: u32,
+    n_top: u32,
+    /// Blocks the context holds: the row stride of `scores`.
+    max_blocks: u32,
+    /// u32 words per `mask` row, one bit per block.
+    words: u32,
+    /// Indexed by layer; null for a layer that attends to every key.
+    layers: []?QsaLayer,
+    /// Token rows `q`, `k` and `mask` hold.
+    cap: u32 = 0,
+    /// Indexer queries, `heads * dim` per token.
+    q: CudaBuffer = no_buffer,
+    /// Raw indexer keys, `dim` per token.
+    k: CudaBuffer = no_buffer,
+    /// Selected blocks per token of a chunk, `words` per token.
+    mask: CudaBuffer = no_buffer,
+    /// Block scores of up to `score_rows` tokens.
+    scores: CudaBuffer,
+    score_rows: u32,
+    /// Decode keys: their count, then their cache positions in order.
+    list: CudaBuffer,
+
+    /// First position whose token selects blocks.
+    pub fn firstSparse(self: *const Qsa) u32 {
+        return (self.n_top + 1) * self.kpool - 1;
+    }
+
+    /// Most keys a selecting token attends to: its blocks and its tail.
+    pub fn maxKeys(self: *const Qsa) u32 {
+        return self.n_top * self.kpool + self.kpool - 1;
+    }
+
+    fn destroyTokens(self: *Qsa) void {
+        inline for (.{ &self.q, &self.k, &self.mask }) |b| buffer.freeBuffer(b);
+        self.cap = 0;
+    }
+};
+
+/// The PLE n-gram embedding of one layer and its per-sequence state.
+const Ple = struct {
+    layer: u32,
+    table: *const LoadedTensor,
+    key_w: *const LoadedTensor,
+    value_w: *const LoadedTensor,
+    norm_key: *const LoadedTensor,
+    norm_query: *const LoadedTensor,
+    norm_conv: *const LoadedTensor,
+    conv_w: *const LoadedTensor,
+    /// Token of each position seen so far; the hash reads the predecessors.
+    tokens: []u32,
+    conv_state: CudaBuffer,
+    conv_state_len: u32,
+};
+
+/// Activations of the mixers and of the PLE block for up to `cap` tokens,
+/// token-major. Decode uses a one-token set; prefill sizes a second one to
+/// its chunk.
+pub const Scratch = struct {
+    cap: u32,
+    /// Residual streams, `hc * n` values per token, stream-major.
+    res: CudaBuffer,
+    xn: CudaBuffer,
+    /// 1/rms of each (token, stream) row, written instead of an F32 `xn`
+    /// when the mixer recomputes it (see `xn32`).
+    rinv: CudaBuffer = no_buffer,
+    gate: CudaBuffer,
+    /// Down projection output: `rank` low-rank values, then `hc` inject values.
+    lo: CudaBuffer,
+    /// SiLU of the low-rank values, packed `rank` per token for the up projection.
+    lo_act: CudaBuffer,
+    /// Pinned host staging for the gathered PLE rows, the source of the H2D copy.
+    ple_host: []f32 = &.{},
+    ple_emb: CudaBuffer = no_buffer,
+    ple_key: CudaBuffer = no_buffer,
+    ple_value: CudaBuffer = no_buffer,
+    ple_gate: CudaBuffer = no_buffer,
+    ple_normed: CudaBuffer = no_buffer,
+    /// The mixer that fed the block now accumulating into `hidden`.
+    last: ?MixerRef = null,
+    /// Set by a fused combine: `xn` already holds this mixer's normalized input.
+    xn_for: ?MixerRef = null,
+    /// The last grouped norm also wrote `xn` to the forward pass's F16
+    /// activation buffer.
+    xn16: bool = false,
+    /// The last grouped norm wrote the F32 `xn`; otherwise only `rinv`, and
+    /// the mixer must read its input from F16 copies and recompute `xn`.
+    xn32: bool = true,
+
+    /// Allocate through `maker.createBuffer`. With `owned`, a partial set is
+    /// released on failure; otherwise `maker` (the init guard) owns that cleanup.
+    fn create(maker: anytype, owned: bool, layout: qwen4.Layout, n: u32, cap: u32, with_ple: bool) !Scratch {
+        const hn: usize = @as(usize, layout.hc) * n;
+        const c: usize = cap;
+        var sc: Scratch = .{ .cap = cap, .res = no_buffer, .xn = no_buffer, .gate = no_buffer, .lo = no_buffer, .lo_act = no_buffer };
+        errdefer if (owned) sc.destroy() else if (sc.ple_host.len != 0) buffer.freeHost(sc.ple_host);
+        sc.res = try maker.createBuffer(c * hn * f4);
+        sc.xn = try maker.createBuffer(c * hn * f4);
+        sc.rinv = try maker.createBuffer(c * layout.hc * f4);
+        sc.gate = try maker.createBuffer(c * hn * f4);
+        sc.lo = try maker.createBuffer(c * (layout.hc_rank + layout.hc) * f4);
+        sc.lo_act = try maker.createBuffer(c * layout.hc_rank * f4);
+        if (with_ple) {
+            sc.ple_host = try buffer.allocHost(f32, c * n);
+            sc.ple_emb = try maker.createBuffer(c * n * f4);
+            sc.ple_key = try maker.createBuffer(c * hn * f4);
+            sc.ple_value = try maker.createBuffer(c * n * f4);
+            sc.ple_gate = try maker.createBuffer(c * layout.hc * f4);
+            sc.ple_normed = try maker.createBuffer(c * hn * f4);
+        }
+        return sc;
+    }
+
+    fn destroy(self: *Scratch) void {
+        inline for (.{ &self.res, &self.xn, &self.rinv, &self.gate, &self.lo, &self.lo_act, &self.ple_emb, &self.ple_key, &self.ple_value, &self.ple_gate, &self.ple_normed }) |b| buffer.freeBuffer(b);
+        if (self.ple_host.len != 0) buffer.freeHost(self.ple_host);
+        self.ple_host = &.{};
+    }
+};
+
+pub const State = struct {
+    layout: qwen4.Layout,
+    n: u32,
+    eps: f32,
+    pipes: Pipes,
+    /// Decode activations (one token).
+    one: Scratch,
+    /// Prefill activations, sized to the largest chunk so far.
+    batch: ?Scratch = null,
+    /// F32 copy of a BF16 weight, so a prefill projection can run as an SGEMM.
+    wide: CudaBuffer,
+    /// Per layer: the token-mixer mixer at 2L and the FFN mixer at 2L + 1.
+    mixers: []MixerTensors,
+    head: MixerTensors,
+    ple: ?Ple,
+    /// Decode and short batches fold lo/up/mix into one kernel
+    /// (ZINC_QWEN4_FUSED_MIX=0 restores the three-step path).
+    fused_up_mix: bool,
+    /// A block's combine also runs the next mixer's grouped norm
+    /// (ZINC_QWEN4_FUSED_COMBINE=0 keeps them apart).
+    fused_combine: bool,
+    qsa: ?Qsa,
+
+    /// Compile the Qwen4 kernels and allocate the decode buffers through `guard`,
+    /// which releases them if a later step of the forward setup fails.
+    /// @param guard The forward pass's native init guard.
+    /// @param src NUL-terminated kernel source shared with the forward pass.
+    pub fn init(allocator: std.mem.Allocator, guard: anytype, model: *const loader.Model, src: [*:0]const u8, max_ctx: u32) !State {
+        const layout = try qwen4.Layout.read(&model.gguf_file);
+        const n = model.config.hidden_dim;
+        const hn = layout.hc * n;
+        const pipes: Pipes = .{
+            .hc_init = try guard.createPipeline(src, "qwen4_hc_init"),
+            .hc_norm = try guard.createPipeline(src, "qwen4_hc_norm"),
+            .hc_lo = try guard.createPipeline(src, "qwen4_hc_lo"),
+            .hc_mix = try guard.createPipeline(src, "qwen4_hc_mix"),
+            .hc_combine = try guard.createPipeline(src, "qwen4_hc_combine"),
+            .ple_gate = try guard.createPipeline(src, "qwen4_ple_gate"),
+            .ple_norm = try guard.createPipeline(src, "qwen4_ple_norm"),
+            .ple_conv = try guard.createPipeline(src, "qwen4_ple_conv"),
+            .bf16_to_f32 = try guard.createPipeline(src, "bf16_to_f32"),
+            .hc_up_mix = try guard.createPipeline(src, "qwen4_hc_up_mix"),
+            .hc_up_mix_wmma = try guard.createPipeline(src, "qwen4_hc_up_mix_wmma"),
+            .hc_combine_norm = try guard.createPipeline(src, "qwen4_hc_combine_norm"),
+            .qsa_store = try guard.createPipeline(src, "qwen4_qsa_store_keys"),
+            .qsa_pool = try guard.createPipeline(src, "qwen4_qsa_pool"),
+            .qsa_q = try guard.createPipeline(src, "qwen4_qsa_q"),
+            .qsa_score = try guard.createPipeline(src, "qwen4_qsa_score"),
+            .qsa_select = try guard.createPipeline(src, "qwen4_qsa_select"),
+        };
+        const mixers = try guard.alloc(MixerTensors, 2 * model.config.n_layers);
+        for (0..model.config.n_layers) |li| {
+            var buf: [32]u8 = undefined;
+            mixers[2 * li] = try resolveMixer(model, layout, n, try std.fmt.bufPrint(&buf, "blk.{d}.hc_attn", .{li}), true);
+            mixers[2 * li + 1] = try resolveMixer(model, layout, n, try std.fmt.bufPrint(&buf, "blk.{d}.hc_ffn", .{li}), true);
+        }
+        const head = try resolveMixer(model, layout, n, "output_hc", false);
+
+        // The widest BF16 projection a prefill chunk runs: the mixers and the
+        // SSM beta/alpha views.
+        var wide_elems: u64 = 2 * @as(u64, model.config.ssm_dt_rank) * n;
+        for (mixers) |m| inline for (.{ m.down, m.up }) |t| {
+            if (t.info.type_ == .bf16) wide_elems = @max(wide_elems, t.info.numElements());
+        };
+
+        var ple: ?Ple = null;
+        if (layout.ple_layer) |ple_layer| {
+            const table = model.get("per_layer_token_embd.weight") orelse return error.MissingTensor;
+            if (table.info.dims[0] != layout.ple_dim or table.info.dims[1] < layout.pleRowsRequired()) return error.InvalidQwen4Metadata;
+            if (layout.ple_heads * layout.ple_dim != n) return error.InvalidQwen4Metadata;
+            if (model.get("per_layer_token_embd.scale") != null) {
+                log.err("Qwen4 PLE tables with a separate scale (FP8) are not supported", .{});
+                return error.UnsupportedModel;
+            }
+            const L = ple_layer;
+            const conv_w = try layerTensor(model, L, "ple_conv1d.weight");
+            const norms = [_]*const LoadedTensor{
+                try layerTensor(model, L, "ple_norm_key.weight"),
+                try layerTensor(model, L, "ple_norm_query.weight"),
+                try layerTensor(model, L, "ple_norm_conv.weight"),
+            };
+            for (norms) |t| if (t.info.type_ != .f32 or t.info.numElements() != hn) return error.InvalidQwen4Metadata;
+            if (conv_w.info.type_ != .bf16 or conv_w.info.numElements() != @as(u64, layout.ple_conv) * hn) {
+                log.err("Qwen4: ple_conv1d must be BF16 [{d}, {d}]", .{ layout.ple_conv, hn });
+                return error.UnsupportedModel;
+            }
+            const conv_state_len = (layout.ple_conv - 1) * layout.ngram * hn;
+            ple = .{
+                .layer = ple_layer,
+                .table = table,
+                .key_w = try layerTensor(model, L, "ple_key.weight"),
+                .value_w = try layerTensor(model, L, "ple_value.weight"),
+                .norm_key = norms[0],
+                .norm_query = norms[1],
+                .norm_conv = norms[2],
+                .conv_w = conv_w,
+                .tokens = try guard.alloc(u32, max_ctx),
+                .conv_state = try guard.createBuffer(conv_state_len * f4),
+                .conv_state_len = conv_state_len,
+            };
+            adviseWillNeed(model, table);
+        }
+        _ = allocator;
+        const qsa = try initQsa(guard, model, layout, max_ctx);
+        return .{
+            .layout = layout,
+            .n = n,
+            .eps = model.config.rms_norm_eps,
+            .pipes = pipes,
+            .one = try Scratch.create(guard, false, layout, n, 1, ple != null),
+            .wide = try guard.createBuffer(@intCast(wide_elems * f4)),
+            .mixers = mixers,
+            .head = head,
+            .ple = ple,
+            .fused_up_mix = envOn("ZINC_QWEN4_FUSED_MIX"),
+            .fused_combine = envOn("ZINC_QWEN4_FUSED_COMBINE"),
+            .qsa = qsa,
+        };
+    }
+
+    /// Resolve the indexer of every QSA layer and allocate its key caches,
+    /// or return null when no position within `max_ctx` selects blocks.
+    fn initQsa(guard: anytype, model: *const loader.Model, layout: qwen4.Layout, max_ctx: u32) !?Qsa {
+        const kpool = layout.compress_ratio;
+        // ZINC_QWEN4_QSA=0 attends to every key (a diagnostic, not the model).
+        if (kpool == 0 or !envOn("ZINC_QWEN4_QSA")) return null;
+        // ZINC_QWEN4_QSA_TOP_K overrides the key budget, for validation against
+        // llama.cpp's --override-kv qwen4exp.attention.indexer.top_k=int:N.
+        const top_k = if (host_io.getenv("ZINC_QWEN4_QSA_TOP_K")) |v| std.fmt.parseInt(u32, v, 10) catch layout.indexer_top_k else layout.indexer_top_k;
+        if (top_k < kpool or top_k % kpool != 0) return error.InvalidQwen4Metadata;
+        const n_top = top_k / kpool;
+        if (max_ctx <= (n_top + 1) * kpool - 1) return null;
+        // The scoring kernel gives each lane four of 128 values; its query tile holds 512.
+        if (layout.indexer_dim != 128 or layout.indexer_heads == 0 or layout.indexer_heads * layout.indexer_dim > 512) {
+            log.err("Qwen4 QSA: indexer of {d} heads x {d} is not supported (needs 128-wide heads, at most 4)", .{ layout.indexer_heads, layout.indexer_dim });
+            return error.UnsupportedModel;
+        }
+        const dim = layout.indexer_dim;
+        const max_blocks = max_ctx / kpool;
+        const layers = try guard.alloc(?QsaLayer, model.config.n_layers);
+        @memset(layers, null);
+        var count: u32 = 0;
+        for (0..model.config.n_layers) |li| {
+            const L: u32 = @intCast(li);
+            if (qwen4.Layout.compressRatio(&model.gguf_file, L) == 0 or model.getLayer(L, "attn_q.weight") == null) continue;
+            const q_proj = try layerTensor(model, L, "indexer.q_proj.weight");
+            const k_proj = try layerTensor(model, L, "indexer.k_proj.weight");
+            const q_norm = try layerTensor(model, L, "indexer.q_norm.weight");
+            const k_norm = try layerTensor(model, L, "indexer.k_norm.weight");
+            if (q_proj.info.dims[1] != layout.indexer_heads * dim or k_proj.info.dims[1] != dim or
+                q_norm.info.type_ != .f32 or q_norm.info.numElements() != dim or
+                k_norm.info.type_ != .f32 or k_norm.info.numElements() != dim)
+                return error.InvalidQwen4Metadata;
+            layers[li] = .{
+                .q_proj = q_proj,
+                .k_proj = k_proj,
+                .q_norm = q_norm,
+                .k_norm = k_norm,
+                .raw = try guard.createBuffer(@as(usize, max_ctx) * dim * 2),
+                .pooled = try guard.createBuffer(@as(usize, max_blocks) * dim * 2),
+            };
+            count += 1;
+        }
+        if (count == 0) return null;
+        const score_rows: u32 = @intCast(std.math.clamp(qsa_score_bytes / (@as(usize, max_blocks) * f4), 1, 256));
+        log.info("QSA: {d} layers keep the top {d} of up to {d} blocks of {d} keys", .{ count, n_top, max_blocks, kpool });
+        return .{
+            .kpool = kpool,
+            .heads = layout.indexer_heads,
+            .dim = dim,
+            .n_top = n_top,
+            .max_blocks = max_blocks,
+            .words = ceilDiv(max_blocks, 32),
+            .layers = layers,
+            // Decode's one-token scratch; prefill grows it with qsaScratch.
+            .cap = 1,
+            .q = try guard.createBuffer(@as(usize, layout.indexer_heads) * dim * f4),
+            .k = try guard.createBuffer(@as(usize, dim) * f4),
+            .mask = try guard.createBuffer(@as(usize, ceilDiv(max_blocks, 32)) * @sizeOf(u32)),
+            .scores = try guard.createBuffer(@as(usize, score_rows) * max_blocks * f4),
+            .score_rows = score_rows,
+            .list = try guard.createBuffer((1 + @as(usize, n_top) * kpool + kpool - 1) * @sizeOf(u32)),
+        };
+    }
+
+    /// Size the QSA token scratch for chunks of `T` tokens. Grows only; the
+    /// caller guarantees no earlier work still reads it.
+    pub fn qsaScratch(self: *State, ctx: ?*shim.CudaCtx, T: u32) !void {
+        const qsa = if (self.qsa) |*q| q else return;
+        if (qsa.cap >= T) return;
+        qsa.destroyTokens();
+        errdefer qsa.destroyTokens();
+        const t: usize = T;
+        qsa.q = try buffer.createBuffer(ctx, t * qsa.heads * qsa.dim * f4);
+        qsa.k = try buffer.createBuffer(ctx, t * qsa.dim * f4);
+        qsa.mask = try buffer.createBuffer(ctx, t * qsa.words * @sizeOf(u32));
+        qsa.cap = T;
+    }
+
+    /// Record the indexer of layer `L` for the `T` tokens at positions
+    /// `base ..` whose attention input is `x`: store their raw keys, pool the
+    /// blocks they complete, and, for tokens that select, score the blocks.
+    /// Prefill marks the selected blocks of token t in `qsa.mask` row t; decode
+    /// (`T` = 1) writes the key list `qsa.list`.
+    /// @returns True when some token selects, so attention must honor the selection.
+    pub fn qsaDispatch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, T: u32, base: u32, inv_freq: *const CudaBuffer, rope_dim: u32) bool {
+        const qsa = if (self.qsa) |*q| q else return false;
+        const ql = if (qsa.layers[L]) |*l| l else return false;
+        std.debug.assert(T <= qsa.cap);
+        const rope_half = @min(rope_dim, qsa.dim) / 2;
+        fwd.projDispatch(cmd, ql.k_proj, x, &qsa.k, qsa.dim, self.n, T);
+        const kp = QsaKeyPush{ .dim = qsa.dim, .base = base, .T = T, .g0 = base / qsa.kpool, .kpool = qsa.kpool, .rope_half = rope_half, .eps = self.eps };
+        cmd.dispatch(&self.pipes.qsa_store, .{ T, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ &qsa.k, &ql.raw }, &kp, @sizeOf(QsaKeyPush), 0);
+        const completed = (base + T) / qsa.kpool - kp.g0;
+        if (completed > 0)
+            cmd.dispatch(&self.pipes.qsa_pool, .{ completed, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ &ql.raw, &ql.pooled, &ql.k_norm.gpu_buffer, inv_freq }, &kp, @sizeOf(QsaKeyPush), 0);
+
+        const first = qsa.firstSparse();
+        if (base + T <= first) return false;
+        fwd.projDispatch(cmd, ql.q_proj, x, &qsa.q, qsa.heads * qsa.dim, self.n, T);
+        const qp = QsaQPush{ .dim = qsa.dim, .base = base, .rope_half = rope_half, .eps = self.eps };
+        cmd.dispatch(&self.pipes.qsa_q, .{ qsa.heads, T, 1 }, .{ qsa.dim, 1, 1 }, &.{ &qsa.q, &ql.q_norm.gpu_buffer, inv_freq }, &qp, @sizeOf(QsaQPush), 0);
+        const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(qsa.dim)));
+        var t0: u32 = if (base >= first) 0 else first - base;
+        while (t0 < T) : (t0 += qsa.score_rows) {
+            const rows = @min(qsa.score_rows, T - t0);
+            const blocks = (base + t0 + rows) / qsa.kpool;
+            const sp = QsaScorePush{ .t0 = t0, .base = base, .heads = qsa.heads, .stride = qsa.max_blocks, .kpool = qsa.kpool, .n_top = qsa.n_top, .scale = scale };
+            cmd.dispatch(&self.pipes.qsa_score, .{ ceilDiv(blocks, 32), rows, 1 }, .{ 256, 1, 1 }, &.{ &qsa.q, &ql.pooled, &qsa.scores }, &sp, @sizeOf(QsaScorePush), 0);
+            const sel = QsaSelectPush{ .t0 = t0, .base = base, .kpool = qsa.kpool, .n_top = qsa.n_top, .stride = qsa.max_blocks, .words = qsa.words, .with_list = @intFromBool(T == 1) };
+            cmd.dispatch(&self.pipes.qsa_select, .{ rows, 1, 1 }, .{ 256, 1, 1 }, &.{ &qsa.scores, &qsa.mask, &qsa.list }, &sel, @sizeOf(QsaSelectPush), 0);
+        }
+        return true;
+    }
+
+    /// Release what `init` allocated once the init guard has committed.
+    pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
+        inline for (@typeInfo(Pipes).@"struct".field_names) |f| pipeline.freePipeline(&@field(self.pipes, f));
+        if (self.qsa) |*qsa| {
+            for (qsa.layers) |*entry| if (entry.*) |*l| {
+                buffer.freeBuffer(&l.raw);
+                buffer.freeBuffer(&l.pooled);
+            };
+            qsa.destroyTokens();
+            buffer.freeBuffer(&qsa.scores);
+            buffer.freeBuffer(&qsa.list);
+            allocator.free(qsa.layers);
+        }
+        self.one.destroy();
+        if (self.batch) |*sc| sc.destroy();
+        buffer.freeBuffer(&self.wide);
+        allocator.free(self.mixers);
+        if (self.ple) |*p| {
+            buffer.freeBuffer(&p.conv_state);
+            allocator.free(p.tokens);
+        }
+        self.* = undefined;
+    }
+
+    /// Clear the per-sequence PLE convolution history.
+    pub fn reset(self: *State, allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx) !void {
+        const p = if (self.ple) |*p| p else return;
+        const zeros = try allocator.alloc(f32, p.conv_state_len);
+        defer allocator.free(zeros);
+        @memset(zeros, 0);
+        buffer.upload(ctx, &p.conv_state, std.mem.sliceAsBytes(zeros));
+    }
+
+    /// Prefill activations for `T` tokens. Reallocates only to grow; the caller
+    /// guarantees no earlier prefill work is still reading them.
+    pub fn batchScratch(self: *State, ctx: ?*shim.CudaCtx, T: u32) !*Scratch {
+        if (self.batch) |*sc| {
+            if (sc.cap >= T) return sc;
+            sc.destroy();
+            self.batch = null;
+        }
+        self.batch = try Scratch.create(DeviceMaker{ .ctx = ctx }, true, self.layout, self.n, T, self.ple != null);
+        return &self.batch.?;
+    }
+
+    /// Hash each token with its predecessors and gather its PLE rows into
+    /// `sc`'s pinned staging. `tokens[t]` sits at position `pos + t`; each one
+    /// is recorded for the later positions.
+    pub fn stagePle(self: *State, model: *const loader.Model, sc: *const Scratch, tokens: []const u32, pos: u32) !void {
+        const p = if (self.ple) |*p| p else return;
+        if (tokens.len > sc.cap) return error.InvalidPromptLength;
+        if (pos + tokens.len > p.tokens.len) return error.ContextOverflow;
+        const dim = self.layout.ple_dim;
+        for (tokens, 0..) |token, t| {
+            const at: u32 = pos + @as(u32, @intCast(t));
+            p.tokens[at] = token;
+            const start = at -| (self.layout.ngram - 1);
+            var rows: [qwen4.max_ple_heads]u32 = undefined;
+            self.layout.pleRows(token, p.tokens[start..at], rows[0..self.layout.ple_heads]);
+            const out = sc.ple_host[t * self.n ..][0..self.n];
+            for (rows[0..self.layout.ple_heads], 0..) |row, h| {
+                try model.dequantMappedRow(p.table, row, out[h * dim ..][0..dim]);
+            }
+        }
+    }
+
+    /// Copy the staged PLE rows of `T` tokens to the device (asynchronously when capturing).
+    pub fn uploadPle(self: *const State, ctx: ?*shim.CudaCtx, sc: *const Scratch, T: u32, capture: bool) void {
+        if (self.ple == null) return;
+        const bytes = std.mem.sliceAsBytes(sc.ple_host[0 .. @as(usize, T) * self.n]);
+        if (capture) buffer.uploadAsync(ctx, &sc.ple_emb, bytes) else buffer.upload(ctx, &sc.ple_emb, bytes);
+    }
+
+    /// Copy each token's embedding in `x` into all of its residual streams.
+    pub fn initDispatch(self: *const State, cmd: *command.CudaCommand, sc: *Scratch, T: u32, x: *const CudaBuffer) void {
+        sc.last = null;
+        sc.xn_for = null;
+        sc.xn16 = false;
+        sc.xn32 = true;
+        const push = self.hcPush(0);
+        cmd.dispatch(&self.pipes.hc_init, .{ ceilDiv(self.n, 256), T, 1 }, .{ 256, 1, 1 }, &.{ x, &sc.res }, &push, @sizeOf(HcPush), 0);
+    }
+
+    /// Run a mixer over the residual streams of `T` tokens and write the block
+    /// inputs to `out`. Layer mixers also clear `acc`, where the block then
+    /// accumulates its output.
+    pub fn mixDispatch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, sc: *Scratch, T: u32, L: u32, mixer: Mixer, out: *const CudaBuffer, acc: *const CudaBuffer) void {
+        const tensors = self.mixerTensors(L, mixer);
+        const hn = self.layout.hc * self.n;
+        const rank = self.layout.hc_rank;
+        const stride: u32 = if (mixer == .head) rank else rank + self.layout.hc;
+        const push = self.hcPush(stride);
+        const wmma = self.upMixWmma(fwd, cmd, T, tensors, stride);
+        // A fused combine already normalized the streams, writing the F32
+        // xn unless this mixer's projections read neither it nor `gate`.
+        const prenormed = if (sc.xn_for) |r| r.L == L and r.mixer == mixer and (sc.xn32 or wmma) else false;
+        if (!prenormed) {
+            const half = fwd.halfActivations(T);
+            var np = push;
+            np.f16_out = self.normOut(half != null, wmma);
+            cmd.dispatch(&self.pipes.hc_norm, .{ self.layout.hc, T, 1 }, .{ hc_norm_threads, 1, 1 }, &.{ &sc.res, &tensors.norm.gpu_buffer, &sc.xn, half orelse &sc.xn, &sc.rinv }, &np, @sizeOf(HcPush), 0);
+            sc.xn16 = half != null;
+            sc.xn32 = np.f16_out & 2 == 0;
+        }
+        sc.xn_for = null;
+        sc.last = .{ .L = L, .mixer = mixer };
+        fwd.act16_ready = sc.xn16;
+        // The up projection below writes `gate`; until then it is free.
+        fwd.splitk_scratch = &sc.gate;
+        fwd.projDispatch(cmd, tensors.down, &sc.xn, &sc.lo, stride, hn, T);
+        fwd.splitk_scratch = null;
+        fwd.act16_ready = false;
+        if (self.fused_up_mix and T <= up_mix_max_t and rank == 256) {
+            const wtype: ?u32 = switch (tensors.up.info.type_) {
+                .q8_0 => 0,
+                .bf16 => 1,
+                else => null,
+            };
+            if (wtype) |wt| {
+                const um = UpMixPush{ .n = self.n, .hc = self.layout.hc, .rank = rank, .stride = stride, .wtype = wt };
+                cmd.dispatch(&self.pipes.hc_up_mix, .{ ceilDiv(self.n, 8), T, 1 }, .{ 256, 1, 1 }, &.{ &tensors.up.gpu_buffer, &sc.lo, &sc.xn, out, acc }, &um, @sizeOf(UpMixPush), 0);
+                return;
+            }
+        }
+        cmd.dispatch(&self.pipes.hc_lo, .{ ceilDiv(stride, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &sc.lo, &sc.lo_act }, &push, @sizeOf(HcPush), 0);
+        // Prefill on the matrix cores: the up GEMM and the mix in one kernel,
+        // from the F16 copies of the weight and the low-rank activations.
+        if (wmma) {
+            // The cache made the copy in upMixWmma; this lookup is a hit.
+            const w16 = fwd.halfWeight(cmd, tensors.up, hn, rank).?;
+            fwd.act16Prepare(cmd, &sc.lo_act, T * rank);
+            const p = HcUpMixWmmaPush{ .n = self.n, .T = T, .rank = rank };
+            cmd.dispatch(&self.pipes.hc_up_mix_wmma, .{ self.n / 128, ceilDiv(T, 32), 1 }, .{ 256, 1, 1 }, &.{ w16, fwd.halfActivations(T).?, &sc.res, &sc.rinv, &tensors.norm.gpu_buffer, out, acc }, &p, @sizeOf(HcUpMixWmmaPush), 0);
+            return;
+        }
+        fwd.projDispatch(cmd, tensors.up, &sc.lo_act, &sc.gate, hn, rank, T);
+        cmd.dispatch(&self.pipes.hc_mix, .{ ceilDiv(self.n, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &sc.xn, &sc.gate, out, acc }, &push, @sizeOf(HcPush), 0);
+    }
+
+    /// Add the block output of `T` tokens, accumulated in `hidden`, into every
+    /// residual stream, weighted by the inject values of the mixer that fed the
+    /// block. When the next mixer is known and nothing else writes the streams
+    /// before it (the PLE layer adds its embedding first), its grouped norm
+    /// runs in the same pass and the mixer skips its own.
+    pub fn combineDispatch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, sc: *Scratch, T: u32, hidden: *const CudaBuffer) void {
+        const n_layers: u32 = @intCast(self.mixers.len / 2);
+        const next: ?MixerRef = if (!self.fused_combine) null else if (sc.last) |l| switch (l.mixer) {
+            .attn => MixerRef{ .L = l.L, .mixer = .ffn },
+            .ffn => if (l.L + 1 < n_layers and !self.isPleLayer(l.L + 1)) MixerRef{ .L = l.L + 1, .mixer = .attn } else null,
+            .head => null,
+        } else null;
+        sc.last = null;
+        var push = self.hcPush(self.layout.hc_rank + self.layout.hc);
+        if (next) |nx| {
+            const tensors = self.mixerTensors(nx.L, nx.mixer);
+            const half = fwd.halfActivations(T);
+            push.f16_out = self.normOut(half != null, self.upMixWmma(fwd, cmd, T, tensors, push.stride));
+            cmd.dispatch(&self.pipes.hc_combine_norm, .{ self.layout.hc, T, 1 }, .{ hc_norm_threads, 1, 1 }, &.{ &sc.res, hidden, &sc.lo, &tensors.norm.gpu_buffer, &sc.xn, half orelse &sc.xn, &sc.rinv }, &push, @sizeOf(HcPush), 0);
+            sc.xn_for = nx;
+            sc.xn16 = half != null;
+            sc.xn32 = push.f16_out & 2 == 0;
+            return;
+        }
+        cmd.dispatch(&self.pipes.hc_combine, .{ ceilDiv(self.n, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &sc.res, hidden, &sc.lo }, &push, @sizeOf(HcPush), 0);
+    }
+
+    /// Whether a mixer of `T` tokens runs qwen4_hc_up_mix_wmma. It does when
+    /// both of its projections read F16 copies (made here if missing) of
+    /// their inputs and weights; then nothing reads the F32 `xn`.
+    /// `stride` is the down projection's width (rank, plus hc inject values
+    /// for a layer mixer).
+    fn upMixWmma(self: *const State, fwd: anytype, cmd: *command.CudaCommand, T: u32, tensors: MixerTensors, stride: u32) bool {
+        const rank = self.layout.hc_rank;
+        if (T <= up_mix_max_t or self.layout.hc != 4 or self.n % 128 != 0 or rank % 64 != 0 or !hcUpMixWmmaOn()) return false;
+        if (fwd.halfActivations(T) == null) return false;
+        const hn = self.layout.hc * self.n;
+        return fwd.projReadsAct16Only(cmd, tensors.down, stride, hn, T) and fwd.halfWeight(cmd, tensors.up, hn, rank) != null;
+    }
+
+    /// The grouped norms' `f16_out` bits (see Qwen4HcPush in kernels.cu).
+    fn normOut(self: *const State, half: bool, wmma: bool) u32 {
+        _ = self;
+        return @as(u32, @intFromBool(half)) | (@as(u32, @intFromBool(half and wmma)) << 1);
+    }
+
+    /// Prefill scratch for split-K partials of `floats` values: the batch
+    /// `gate` buffer, which is free between a mixer and the next one (the
+    /// router GEMM runs in that gap). Null when it is too small.
+    pub fn splitScratch(self: *const State, floats: usize) ?*const CudaBuffer {
+        const sc = if (self.batch) |*sc| sc else return null;
+        return if (floats * f4 <= sc.gate.size) &sc.gate else null;
+    }
+
+    fn mixerTensors(self: *const State, L: u32, mixer: Mixer) MixerTensors {
+        return switch (mixer) {
+            .attn => self.mixers[2 * L],
+            .ffn => self.mixers[2 * L + 1],
+            .head => self.head,
+        };
+    }
+
+    /// True when layer `L` adds the PLE embedding before its token mixer.
+    pub fn isPleLayer(self: *const State, L: u32) bool {
+        const p = self.ple orelse return false;
+        return p.layer == L;
+    }
+
+    /// Add the PLE embedding of `T` staged tokens to their residual streams.
+    /// The convolution walks the tokens in order and carries its history.
+    pub fn pleDispatch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, sc: *const Scratch, T: u32) void {
+        const p = if (self.ple) |*p| p else return;
+        const hn = self.layout.hc * self.n;
+        fwd.projDispatch(cmd, p.key_w, &sc.ple_emb, &sc.ple_key, hn, self.n, T);
+        fwd.projDispatch(cmd, p.value_w, &sc.ple_emb, &sc.ple_value, self.n, self.n, T);
+        const push = PlePush{ .n = self.n, .hc = self.layout.hc, .T = T, .kern = self.layout.ple_conv, .dil = self.layout.ngram, .eps = self.eps };
+        cmd.dispatch(&self.pipes.ple_gate, .{ self.layout.hc, T, 1 }, .{ 256, 1, 1 }, &.{ &sc.ple_key, &sc.res, &p.norm_key.gpu_buffer, &p.norm_query.gpu_buffer, &sc.ple_gate }, &push, @sizeOf(PlePush), 0);
+        cmd.dispatch(&self.pipes.ple_norm, .{ self.layout.hc, T, 1 }, .{ 256, 1, 1 }, &.{ &sc.ple_value, &sc.ple_gate, &p.norm_conv.gpu_buffer, &sc.ple_normed }, &push, @sizeOf(PlePush), 0);
+        cmd.dispatch(&self.pipes.ple_conv, .{ ceilDiv(hn, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &sc.ple_normed, &sc.ple_value, &sc.ple_gate, &p.conv_w.gpu_buffer, &p.conv_state, &sc.res }, &push, @sizeOf(PlePush), 0);
+    }
+
+    /// Widen a BF16 weight of `elems` values into `wide` for an SGEMM.
+    pub fn widenDispatch(self: *const State, cmd: *command.CudaCommand, w: *const CudaBuffer, elems: u32) void {
+        const push = CountPush{ .n = elems };
+        cmd.dispatch(&self.pipes.bf16_to_f32, .{ ceilDiv(elems, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ w, &self.wide }, &push, @sizeOf(CountPush), 0);
+    }
+
+    fn hcPush(self: *const State, stride: u32) HcPush {
+        return .{ .n = self.n, .hc = self.layout.hc, .rank = self.layout.hc_rank, .stride = stride, .eps = self.eps };
+    }
+};
+
+const DeviceMaker = struct {
+    ctx: ?*shim.CudaCtx,
+    fn createBuffer(self: DeviceMaker, size: usize) !CudaBuffer {
+        return buffer.createBuffer(self.ctx, size);
+    }
+};
+
+const MixerTensors = struct { norm: *const LoadedTensor, down: *const LoadedTensor, up: *const LoadedTensor };
+
+fn layerTensor(model: *const loader.Model, L: u32, suffix: []const u8) !*const LoadedTensor {
+    return model.getLayer(L, suffix) orelse {
+        log.err("Qwen4: blk.{d}.{s} is missing", .{ L, suffix });
+        return error.MissingTensor;
+    };
+}
+
+/// Look up and validate one mixer's tensors. Only the merged down+inject
+/// projection that the GGUF converter writes is supported.
+fn resolveMixer(model: *const loader.Model, layout: qwen4.Layout, n: u32, prefix: []const u8, inject: bool) !MixerTensors {
+    var buf: [64]u8 = undefined;
+    const down_suffix = if (inject) "_down_inject.weight" else "_down.weight";
+    const down = model.get(try std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, down_suffix })) orelse {
+        log.err("Qwen4: {s}{s} is missing (separate down/inject projections are not supported)", .{ prefix, down_suffix });
+        return error.MissingTensor;
+    };
+    const up = model.get(try std.fmt.bufPrint(&buf, "{s}_up.weight", .{prefix})) orelse return error.MissingTensor;
+    const norm = model.get(try std.fmt.bufPrint(&buf, "{s}_norm.weight", .{prefix})) orelse return error.MissingTensor;
+    const hn = layout.hc * n;
+    const rows: u32 = layout.hc_rank + if (inject) layout.hc else 0;
+    if (down.info.dims[0] != hn or down.info.dims[1] != rows or up.info.dims[0] != layout.hc_rank or up.info.dims[1] != hn or
+        norm.info.type_ != .f32 or norm.info.numElements() != hn)
+        return error.InvalidQwen4Metadata;
+    inline for (.{ down, up }) |t| switch (t.info.type_) {
+        .q8_0, .bf16, .f32, .q4_k, .q5_k, .q6_k => {},
+        else => {
+            log.err("Qwen4: {s} has unsupported type {s}", .{ t.info.name, @tagName(t.info.type_) });
+            return error.UnsupportedModel;
+        },
+    };
+    return .{ .norm = norm, .down = down, .up = up };
+}
+
+/// Ask the kernel to start reading the PLE table into the page cache; each
+/// token touches 16 random rows of it.
+fn adviseWillNeed(model: *const loader.Model, table: *const LoadedTensor) void {
+    const data = model.mmap_data orelse return;
+    const page = std.heap.page_size_min;
+    const start: usize = @intCast(model.gguf_file.tensor_data_offset + table.info.offset);
+    const aligned = std.mem.alignBackward(usize, start, page);
+    const len: usize = @intCast(table.info.sizeBytes());
+    const ptr: [*]align(page) u8 = @ptrCast(@alignCast(@constCast(data.ptr + aligned)));
+    std.posix.madvise(ptr, start + len - aligned, std.posix.MADV.WILLNEED) catch |err| {
+        log.debug("madvise(WILLNEED) on the PLE table failed: {s}", .{@errorName(err)});
+    };
+}
+
+fn ceilDiv(a: u32, b: u32) u32 {
+    return (a + b - 1) / b;
+}
+
+/// Threads of the grouped-norm kernels (one block per stream and token). Both
+/// use the same count so the fused and separate paths reduce in the same order;
+/// 1024 shortens the decode passes, where only hc blocks run.
+const hc_norm_threads: u32 = 1024;
+
+/// ZINC_QWEN4_UP_MIX_WMMA=0 runs a prefill mixer's up projection as a hipBLAS
+/// GEMM followed by qwen4_hc_mix instead of qwen4_hc_up_mix_wmma (ROCm only:
+/// halfActivations is null elsewhere).
+fn hcUpMixWmmaOn() bool {
+    return envOn("ZINC_QWEN4_UP_MIX_WMMA");
+}
+
+/// Default-on switch: only "0" turns it off.
+fn envOn(name: []const u8) bool {
+    const value = host_io.getenv(name) orelse return true;
+    return !std.mem.eql(u8, value, "0");
+}

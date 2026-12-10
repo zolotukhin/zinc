@@ -80,6 +80,7 @@ pub const GGMLType = enum(u32) {
             .q5_0, .q5_1 => 32,
             .q8_0, .q8_1 => 32,
             .mxfp4 => 32,
+            .iq4_nl => 32,
             .q2_k => 256,
             .q3_k => 256,
             .q4_k => 256,
@@ -117,6 +118,7 @@ pub const GGMLType = enum(u32) {
             .q6_k => 210,
             .q8_k => 292,
             .mxfp4 => 17, // 1 (E8M0 exponent) + 16 (32 × 4-bit packed)
+            .iq4_nl => 18, // f16 scale + 16 bytes of 4-bit codebook indices
             else => 0,
         };
     }
@@ -558,6 +560,9 @@ test "GGMLType block sizes" {
     try std.testing.expectEqual(@as(u32, 34), GGMLType.q8_0.bytesPerBlock());
     try std.testing.expectEqual(@as(u32, 1), GGMLType.f16.blockSize());
     try std.testing.expectEqual(@as(u32, 2), GGMLType.f16.bytesPerBlock());
+    // Qwen4's PLE table: [128, 160003584] IQ4_NL is 11,520,258,048 bytes.
+    try std.testing.expectEqual(@as(u32, 32), GGMLType.iq4_nl.blockSize());
+    try std.testing.expectEqual(@as(u32, 18), GGMLType.iq4_nl.bytesPerBlock());
 }
 
 test "TensorInfo sizeBytes" {

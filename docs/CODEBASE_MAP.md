@@ -166,17 +166,19 @@ The Vulkan/Metal route/model-manager layer and native ROCm/CUDA transport have
 
 ### Models and inference
 
-| Area                               | Start here                                                           |
-| ---------------------------------- | -------------------------------------------------------------------- |
-| GGUF metadata and tensors          | `src/model/gguf.zig`, `src/model/config.zig`                         |
-| Architecture detection             | `src/model/architecture.zig`                                         |
-| Managed model catalog/cache        | `src/model/catalog.zig`, `src/model/managed.zig`                     |
-| Vulkan model loading               | `src/model/loader.zig`                                               |
-| Metal and native ROCm/CUDA loading | `src/model/loader_metal.zig`, `src/model/loader_cuda.zig`            |
-| Vulkan inference                   | `src/compute/forward.zig`                                            |
-| Metal inference                    | `src/compute/forward_metal.zig`                                      |
-| ROCm/CUDA inference                | `src/compute/forward_cuda.zig`, `src/compute/forward_cuda_gemma.zig` |
-| ZINC_RT inference                  | `src/compute/forward_zinc_rt.zig`, `src/zinc_rt/`                    |
+| Area                                | Start here                                                           |
+| ----------------------------------- | -------------------------------------------------------------------- |
+| GGUF metadata and tensors           | `src/model/gguf.zig`, `src/model/config.zig`                         |
+| Architecture detection              | `src/model/architecture.zig`                                         |
+| Managed model catalog/cache         | `src/model/catalog.zig`, `src/model/managed.zig`                     |
+| Vulkan model loading                | `src/model/loader.zig`                                               |
+| Metal and native ROCm/CUDA loading  | `src/model/loader_metal.zig`, `src/model/loader_cuda.zig`            |
+| Vulkan inference                    | `src/compute/forward.zig`                                            |
+| Metal inference                     | `src/compute/forward_metal.zig`                                      |
+| ROCm/CUDA inference                 | `src/compute/forward_cuda.zig`, `src/compute/forward_cuda_gemma.zig` |
+| Qwen4 (`qwen4exp`) metadata and PLE | `src/model/qwen4.zig`                                                |
+| Qwen4 hyper-connections, PLE, QSA   | `src/compute/qwen4_cuda.zig` (state owned by `forward_cuda.zig`)     |
+| ZINC_RT inference                   | `src/compute/forward_zinc_rt.zig`, `src/zinc_rt/`                    |
 
 The conceptual request path is: tokenize → load/activate model → prefill prompt →
 decode tokens → sample → detokenize/stream. Architecture-specific attention, SSM,

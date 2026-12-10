@@ -12,6 +12,7 @@ const unicode_classes = @import("unicode_classes.zig");
 
 fn isQwen35LikeName(name: []const u8) bool {
     return std.mem.eql(u8, name, "qwen35") or
+        std.mem.eql(u8, name, "qwen4") or
         std.mem.eql(u8, name, "qwen3_5") or
         std.mem.eql(u8, name, "qwen3_5_text") or
         std.mem.eql(u8, name, "qwen36") or
@@ -107,6 +108,9 @@ pub const Tokenizer = struct {
     chat_template: ?[]const u8 = null,
     /// Byte-level BPE pretokenizer style for GPT-2/Qwen-family vocabularies.
     pretokenizer: Pretokenizer = .legacy,
+    /// Look a whole pretokenized chunk up in the vocabulary before merging
+    /// (llama.cpp `ignore_merges`), as Qwen4 and Inkling 2 vocabularies expect.
+    ignore_merges: bool = false,
     /// Per-token flag from `tokenizer.ggml.token_type`: true for control,
     /// user-defined and unknown tokens, the only ones the reference tokenizer
     /// matches as special markers. Null when the GGUF has no token types.
@@ -363,6 +367,7 @@ pub const Tokenizer = struct {
             .add_eos_token = add_eos_token,
             .chat_template = chat_template,
             .pretokenizer = pretokenizer,
+            .ignore_merges = pretokenizer == .inkling2 or std.mem.eql(u8, pre_name, "qwen4"),
             .special_token_mask = special_token_mask,
             .eog_ids = eog_ids,
             .eog_ids_owned = true,
@@ -476,7 +481,7 @@ pub const Tokenizer = struct {
             }
         }
 
-        if (self.pretokenizer == .inkling2) {
+        if (self.ignore_merges) {
             if (self.token_to_id.get(initial_bytes[0..initial_end])) |id|
                 return self.allocator.dupe(u32, &.{id});
         }
@@ -1551,6 +1556,14 @@ pub const Tokenizer = struct {
         tool_render_allocator: ?std.mem.Allocator = null,
     };
 
+    const tool_call_required_note = "\nTool choice is required. The assistant response must contain one or more <tool_call>...</tool_call> blocks and no prose outside tool calls.\n";
+
+    fn appendBytes(dst: []u8, pos: *usize, text: []const u8) !void {
+        if (pos.* + text.len > dst.len) return error.BufferTooSmall;
+        @memcpy(dst[pos.*..][0..text.len], text);
+        pos.* += text.len;
+    }
+
     fn appendTrimmed(dst: []u8, pos: *usize, text: []const u8) !void {
         const trimmed = std.mem.trim(u8, text, " \t\r\n");
         if (pos.* + trimmed.len > dst.len) return error.BufferTooSmall;
@@ -1617,6 +1630,71 @@ pub const Tokenizer = struct {
         return self.applyChatTemplateWithOptions(roles, contents, .{}, buf);
     }
 
+    /// Whether the embedded template is Qwen4's (GGUF `qwen4exp`): ChatML turns
+    /// behind a system turn that names the reasoning effort.
+    pub fn isQwen4Template(self: *const Tokenizer) bool {
+        const tmpl = self.chat_template orelse return false;
+        return std.mem.indexOf(u8, tmpl, "Reasoning effort is set to ") != null;
+    }
+
+    /// Qwen4's chat template. Every prompt opens with a system turn that names
+    /// the reasoning effort and carries the tool definitions; a request's own
+    /// system or developer message follows as a second system turn. Assistant
+    /// turns hold their reasoning between `<think>` and `</think>`, which
+    /// stay empty when there is none, and tool results are `tool` turns. The
+    /// API exposes only the thinking switch: on is the template's default
+    /// effort `high`, off (and unset, like the other Qwen templates here) is
+    /// `off`.
+    fn applyQwen4Template(roles: []const []const u8, contents: []const []const u8, options: ChatTemplateOptions, buf: []u8) ![]const u8 {
+        var pos: usize = 0;
+        const thinking = !options.skip_thinking_template and (options.enable_thinking orelse false);
+        try appendBytes(buf, &pos, if (thinking) "<|im_start|>system\nReasoning effort is set to high." else "<|im_start|>system\nReasoning effort is set to off.");
+        if (options.tools.len > 0 and options.tool_format != null) {
+            const a = options.tool_render_allocator orelse return error.MissingToolRenderAllocator;
+            var definitions: std.ArrayList(u8) = .empty;
+            defer definitions.deinit(a);
+            try options.tool_format.?.renderToolDefinitions(options.tools, &definitions, a);
+            try appendBytes(buf, &pos, "\n\n");
+            try appendBytes(buf, &pos, definitions.items);
+            if (options.require_tool_call) try appendBytes(buf, &pos, tool_call_required_note);
+        }
+        try appendBytes(buf, &pos, "<|im_end|>\n");
+        const ws = " \t\r\n";
+        for (roles, contents) |role, content| {
+            if (std.mem.eql(u8, role, "assistant")) {
+                // History arrives with its reasoning, possibly empty, as a
+                // leading think block; the template trims both parts.
+                var reasoning: []const u8 = "";
+                var answer = std.mem.trim(u8, content, ws);
+                if (std.mem.startsWith(u8, answer, "<think>")) {
+                    if (std.mem.indexOf(u8, answer, "</think>")) |close| {
+                        reasoning = std.mem.trim(u8, answer["<think>".len..close], ws);
+                        answer = std.mem.trim(u8, answer[close + "</think>".len ..], ws);
+                    }
+                }
+                try appendBytes(buf, &pos, "<|im_start|>assistant\n<think>");
+                try appendBytes(buf, &pos, reasoning);
+                try appendBytes(buf, &pos, "</think>");
+                try appendBytes(buf, &pos, answer);
+                try appendBytes(buf, &pos, "<|im_end|>\n");
+            } else if (std.mem.eql(u8, role, "tool")) {
+                try appendBytes(buf, &pos, "<|im_start|>tool\n");
+                try appendBytes(buf, &pos, content);
+                try appendBytes(buf, &pos, "\n<|im_end|>\n");
+            } else {
+                try appendBytes(buf, &pos, "<|im_start|>");
+                try appendBytes(buf, &pos, if (std.mem.eql(u8, role, "developer")) "system" else role);
+                try appendBytes(buf, &pos, "\n");
+                try appendBytes(buf, &pos, content);
+                try appendBytes(buf, &pos, "<|im_end|>\n");
+            }
+        }
+        if (options.add_generation_prompt) {
+            try appendBytes(buf, &pos, if (thinking) "<|im_start|>assistant\n<think>" else "<|im_start|>assistant\n<think></think>");
+        }
+        return buf[0..pos];
+    }
+
     fn appendInklingEffort(buf: []u8, effort: []const u8) !usize {
         const rendered = std.fmt.bufPrint(buf, "<|message_system|><|content_text|>Thinking effort level: {s}<|end_message|>", .{effort}) catch return error.BufferTooSmall;
         return rendered.len;
@@ -1638,6 +1716,7 @@ pub const Tokenizer = struct {
         const n = @min(roles.len, contents.len);
         switch (template_kind) {
             .chatml => {
+                if (self.isQwen4Template()) return applyQwen4Template(roles[0..n], contents[0..n], options, buf);
                 if (self.templateStartsWithBos()) {
                     const bos_text = self.vocab[self.bos_id.?];
                     if (pos + bos_text.len > buf.len) return error.BufferTooSmall;
@@ -1699,10 +1778,7 @@ pub const Tokenizer = struct {
                         @memcpy(buf[pos .. pos + tool_buf.items.len], tool_buf.items);
                         pos += tool_buf.items.len;
                         if (options.require_tool_call) {
-                            const required = "\nTool choice is required. The assistant response must contain one or more <tool_call>...</tool_call> blocks and no prose outside tool calls.\n";
-                            if (pos + required.len > buf.len) return error.BufferTooSmall;
-                            @memcpy(buf[pos .. pos + required.len], required);
-                            pos += required.len;
+                            try appendBytes(buf, &pos, tool_call_required_note);
                         }
                         if (prepend_tools) {
                             const tail = std.fmt.bufPrint(buf[pos..], "\n\n{s}", .{contents[i]}) catch return error.BufferTooSmall;
@@ -1725,10 +1801,7 @@ pub const Tokenizer = struct {
                     @memcpy(buf[pos .. pos + tool_buf.items.len], tool_buf.items);
                     pos += tool_buf.items.len;
                     if (options.require_tool_call) {
-                        const required = "\nTool choice is required. The assistant response must contain one or more <tool_call>...</tool_call> blocks and no prose outside tool calls.\n";
-                        if (pos + required.len > buf.len) return error.BufferTooSmall;
-                        @memcpy(buf[pos .. pos + required.len], required);
-                        pos += required.len;
+                        try appendBytes(buf, &pos, tool_call_required_note);
                     }
                     const close = std.fmt.bufPrint(buf[pos..], "<|im_end|>\n", .{}) catch return error.BufferTooSmall;
                     pos += close.len;
@@ -2524,6 +2597,58 @@ test "applyChatTemplate with im_start template uses ChatML" {
     try std.testing.expect(std.mem.indexOf(u8, result, "Hi") != null);
 }
 
+test "Qwen4 chat template matches the GGUF template's Jinja render" {
+    // Expected prompts rendered by Jinja2 from Qwen4-35B-A3B's embedded template.
+    // Detection needs only its reasoning-effort system turn.
+    var tok = Tokenizer{
+        .vocab = &.{},
+        .token_to_id = std.StringHashMap(u32).init(std.testing.allocator),
+        .merges = &.{},
+        .scores = null,
+        .bos_id = null,
+        .eos_id = 2,
+        .prepend_bos = false,
+        .chat_template = "{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}} enable_thinking <think> <function=",
+        .allocator = std.testing.allocator,
+    };
+    defer tok.token_to_id.deinit();
+    try std.testing.expect(tok.isQwen4Template());
+    try std.testing.expect(tok.supportsThinkingToggle());
+    var buf: [4096]u8 = undefined;
+    const Case = struct { roles: []const []const u8, contents: []const []const u8, thinking: bool, expected: []const u8 };
+    const cases = [_]Case{
+        .{ .roles = &.{"user"}, .contents = &.{"Hi"}, .thinking = false, .expected = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>" },
+        .{ .roles = &.{ "system", "user" }, .contents = &.{ "Be brief.", "Hi" }, .thinking = true, .expected = "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>" },
+        // The server sends assistant history inside an empty think envelope.
+        .{ .roles = &.{ "user", "assistant", "user" }, .contents = &.{ "Capital of France?", "<think>\n\n</think>\n\nParis.", "And Spain?" }, .thinking = false, .expected = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nCapital of France?<|im_end|>\n<|im_start|>assistant\n<think></think>Paris.<|im_end|>\n<|im_start|>user\nAnd Spain?<|im_end|>\n<|im_start|>assistant\n<think></think>" },
+        .{ .roles = &.{ "user", "assistant", "user" }, .contents = &.{ "2+2?", "<think>\nAdd them.\n</think>\n\n4", "3+3?" }, .thinking = true, .expected = "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n2+2?<|im_end|>\n<|im_start|>assistant\n<think>Add them.</think>4<|im_end|>\n<|im_start|>user\n3+3?<|im_end|>\n<|im_start|>assistant\n<think>" },
+        .{ .roles = &.{ "developer", "user" }, .contents = &.{ "Use tools.", "Hi" }, .thinking = false, .expected = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nUse tools.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>" },
+    };
+    for (cases) |case| {
+        const got = try tok.applyChatTemplateWithOptions(case.roles, case.contents, .{ .enable_thinking = case.thinking }, &buf);
+        try std.testing.expectEqualStrings(case.expected, got);
+    }
+    // Unset thinking renders like thinking off.
+    const unset = try tok.applyChatTemplateWithOptions(&.{"user"}, &.{"Hi"}, .{}, &buf);
+    try std.testing.expectEqualStrings("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>", unset);
+
+    // Tools: the definitions join the effort turn; calls replay in history
+    // (as routes renders them) and results come back as tool turns.
+    const tools = [_]tool_format_mod.ToolDefinition{.{
+        .name = "get_weather",
+        .description = "Get the weather.",
+        .parameters_json = "{\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}",
+    }};
+    const call = "<think>\n\n</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>\n";
+    const got = try tok.applyChatTemplateWithOptions(&.{ "user", "assistant", "tool" }, &.{ "Weather in Paris?", call, "Sunny" }, .{
+        .enable_thinking = false,
+        .tools = &tools,
+        .tool_format = tool_format_mod.forTokenizer(&tok),
+        .tool_render_allocator = std.testing.allocator,
+    }, &buf);
+    try std.testing.expectEqualStrings("<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nSunny\n<|im_end|>\n<|im_start|>assistant\n<think></think>", got);
+}
+
 test "Inkling renders the effort after system messages and before the user" {
     const tok = Tokenizer{
         .vocab = &.{},
@@ -2562,6 +2687,7 @@ test "Inkling encodes special markers, direct vocabulary entries and merged text
         .eos_id = 0,
         .prepend_bos = false,
         .pretokenizer = .inkling2,
+        .ignore_merges = true,
         .allocator = std.testing.allocator,
     };
     defer tok.token_to_id.deinit();
@@ -2652,10 +2778,13 @@ test "GPT4o and Llama4 Unicode chunks match the reference regex" {
 
 test "initFromGGUF selects the named GPT pretokenizer and preserves the ASCII fallback" {
     const allocator = std.testing.allocator;
-    const cases = [_]struct { name: []const u8, expected: Tokenizer.Pretokenizer }{
+    const cases = [_]struct { name: []const u8, expected: Tokenizer.Pretokenizer, ignore_merges: bool = false }{
         .{ .name = "gpt-4o", .expected = .llama4 },
         .{ .name = "llama4", .expected = .llama4 },
         .{ .name = "gpt-2", .expected = .gpt2 },
+        .{ .name = "qwen35", .expected = .qwen35 },
+        // llama.cpp maps `qwen4` to the Qwen3.5 regex with ignore_merges.
+        .{ .name = "qwen4", .expected = .qwen35, .ignore_merges = true },
         .{ .name = "unknown", .expected = .gpt2_ascii },
     };
     for (cases) |case| {
@@ -2680,6 +2809,7 @@ test "initFromGGUF selects the named GPT pretokenizer and preserves the ASCII fa
         var tok = try Tokenizer.initFromGGUF(&gf, allocator);
         defer tok.deinit();
         try std.testing.expectEqual(case.expected, tok.pretokenizer);
+        try std.testing.expectEqual(case.ignore_merges, tok.ignore_merges);
     }
 }
 

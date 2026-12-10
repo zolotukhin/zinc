@@ -474,6 +474,20 @@ pub fn main(process_init: std.process.Init) !void {
         const K: u32 = std.fmt.parseInt(u32, args.next() orelse "4608", 10) catch 4608;
         const T: u32 = std.fmt.parseInt(u32, args.next() orelse "512", 10) catch 512;
         try gemm8Mode(allocator, M, K, T);
+    } else if (std.mem.eql(u8, first, "pfbench")) {
+        const ids_arg = args.next() orelse return error.TokenIdsRequired;
+        const model_path = args.next() orelse DEFAULT_MODEL;
+        const reps = if (args.next()) |r| try std.fmt.parseInt(u32, r, 10) else 3;
+        try prefillBenchMode(allocator, ids_arg, model_path, reps);
+    } else if (std.mem.eql(u8, first, "pfcheck")) {
+        const ids_arg = args.next() orelse return error.TokenIdsRequired;
+        const model_path = args.next() orelse DEFAULT_MODEL;
+        try prefillCheckMode(allocator, ids_arg, model_path);
+    } else if (std.mem.eql(u8, first, "topk")) {
+        const ids_arg = args.next() orelse return error.TokenIdsRequired;
+        const k: u32 = std.fmt.parseInt(u32, args.next() orelse "5", 10) catch 5;
+        const model_path = args.next() orelse DEFAULT_MODEL;
+        try topkMode(allocator, ids_arg, k, model_path);
     } else if (std.mem.eql(u8, first, "logits")) {
         const token: u32 = std.fmt.parseInt(u32, args.next() orelse "100", 10) catch 100;
         const out_path = args.next() orelse "/tmp/zinc_logits.bin";
@@ -2507,6 +2521,152 @@ fn profMode(allocator: std.mem.Allocator, model_path: []const u8) !void {
     std.debug.print("full       : {d:.3} ms/token  ({d:.2} tok/s)\n", .{ full_ms, 1000.0 / full_ms });
     std.debug.print("~per-commit: {d:.3} ms  ({d:.0} sync round-trips/token)\n", .{ full_ms / commits, commits });
     std.debug.print("(async ring batches these into ~1 submit/token — the headroom to the 97 t/s bar)\n", .{});
+}
+
+/// Teacher-forced logit check: decode every id of a comma-separated list at
+/// its position and print the top-k log-probabilities after each one, for comparison
+/// against a reference implementation's next-token probabilities.
+fn topkMode(allocator: std.mem.Allocator, ids_arg: []const u8, k: u32, model_path: []const u8) !void {
+    const ids = try parseIdList(allocator, ids_arg);
+    defer allocator.free(ids);
+    var dev = try device.CudaDevice.initBest(allocator);
+    defer dev.deinit();
+    var model = try loader.Model.load(allocator, dev.ctx, model_path);
+    defer model.deinit();
+    var fwd = try Engine.init(allocator, &model, @max(512, @as(u32, @intCast(ids.len)) + 16));
+    defer fwd.deinit();
+    const logits = try allocator.alloc(f32, fwd.vocab());
+    defer allocator.free(logits);
+    // TOPK_PREFILL=N: batched-prefill the first N ids, as a server does for a
+    // prompt, then decode the rest one token at a time.
+    const pre = @min(ids.len, std.fmt.parseInt(usize, host_io.getenv("TOPK_PREFILL") orelse "0", 10) catch 0);
+    if (pre > 0) {
+        _ = try fwd.prefillBatched(ids[0..pre]);
+        fwd.readLogits(logits);
+        printTopk("TOPK", @intCast(pre - 1), ids[pre - 1], logits, k);
+    }
+    for (ids[pre..], pre..) |token, pos| {
+        _ = try fwd.decodeStep(token, @intCast(pos), true);
+        fwd.readLogits(logits);
+        printTopk("TOPK", @intCast(pos), token, logits, k);
+    }
+}
+
+/// Compare the last-position top-5 after a batched prefill with the
+/// token-by-token decode of the same ids, and time both.
+fn prefillCheckMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_path: []const u8) !void {
+    const ids = try parseIdList(allocator, ids_arg);
+    defer allocator.free(ids);
+    if (ids.len < 2) return error.TokenIdsRequired;
+    var dev = try device.CudaDevice.initBest(allocator);
+    defer dev.deinit();
+    var model = try loader.Model.load(allocator, dev.ctx, model_path);
+    defer model.deinit();
+    var fwd = try Engine.init(allocator, &model, @max(512, @as(u32, @intCast(ids.len)) + 16));
+    defer fwd.deinit();
+    const logits = try allocator.alloc(f32, fwd.vocab());
+    defer allocator.free(logits);
+    const last: u32 = @intCast(ids.len - 1);
+
+    // PFCHECK_EVERY=N: batched-prefill every N-token prefix and print the top-5
+    // of its last position, to line up with a teacher-forced reference.
+    if (host_io.getenv("PFCHECK_EVERY")) |every_s| {
+        const every = try std.fmt.parseInt(usize, every_s, 10);
+        // PFCHECK_FROM=N starts at the first multiple of N past it.
+        const from = std.fmt.parseInt(usize, host_io.getenv("PFCHECK_FROM") orelse "0", 10) catch 0;
+        var k: usize = @max(every, (from + every - 1) / every * every);
+        while (k <= ids.len) : (k += every) {
+            try fwd.resetState();
+            _ = try fwd.prefillBatched(ids[0..k]);
+            fwd.readLogits(logits);
+            printTopk("BATCHED", @intCast(k - 1), ids[k - 1], logits, 5);
+        }
+        return;
+    }
+
+    // Warm the kernels and the PLE pages once, then time a clean run.
+    _ = try fwd.prefillBatched(ids);
+    try fwd.resetState();
+    var timer = try host_io.Timer.start();
+    const first = try fwd.prefillBatched(ids);
+    const batched_ns = timer.read();
+    fwd.readLogits(logits);
+    printTopk("BATCHED", last, ids[last], logits, 5);
+
+    try fwd.resetState();
+    timer = try host_io.Timer.start();
+    var serial_first: u32 = 0;
+    for (ids, 0..) |token, pos| serial_first = try fwd.decodeStep(token, @intCast(pos), true);
+    const serial_ns = timer.read();
+    fwd.readLogits(logits);
+    printTopk("SERIAL", last, ids[last], logits, 5);
+    const n: f64 = @floatFromInt(ids.len);
+    std.debug.print("PFCHECK tokens={d} first batched={d} serial={d} batched={d:.1} tok/s serial={d:.1} tok/s\n", .{
+        ids.len,                                         first,                                          serial_first,
+        n / (@as(f64, @floatFromInt(batched_ns)) / 1e9), n / (@as(f64, @floatFromInt(serial_ns)) / 1e9),
+    });
+}
+
+/// Time `reps` batched prefills of `ids` after one warm-up run.
+fn prefillBenchMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_path: []const u8, reps: u32) !void {
+    const ids = try parseIdList(allocator, ids_arg);
+    defer allocator.free(ids);
+    var dev = try device.CudaDevice.initBest(allocator);
+    defer dev.deinit();
+    var model = try loader.Model.load(allocator, dev.ctx, model_path);
+    defer model.deinit();
+    var fwd = try Engine.init(allocator, &model, @max(512, @as(u32, @intCast(ids.len)) + 16));
+    defer fwd.deinit();
+    _ = try fwd.prefillBatched(ids);
+    std.debug.print("PFBENCH warmup done\n", .{});
+    var r: u32 = 0;
+    while (r < reps) : (r += 1) {
+        try fwd.resetState();
+        var timer = try host_io.Timer.start();
+        const first = try fwd.prefillBatched(ids);
+        const ns = timer.read();
+        std.debug.print("PFBENCH tokens={d} first={d} {d:.1} ms {d:.1} tok/s\n", .{
+            ids.len, first, @as(f64, @floatFromInt(ns)) / 1e6, @as(f64, @floatFromInt(ids.len)) / (@as(f64, @floatFromInt(ns)) / 1e9),
+        });
+    }
+}
+
+fn parseIdList(allocator: std.mem.Allocator, ids_arg: []const u8) ![]u32 {
+    var ids: std.ArrayList(u32) = .empty;
+    errdefer ids.deinit(allocator);
+    var it = std.mem.splitScalar(u8, ids_arg, ',');
+    while (it.next()) |part| {
+        const trimmed = std.mem.trim(u8, part, " \n\r\t");
+        if (trimmed.len != 0) try ids.append(allocator, try std.fmt.parseInt(u32, trimmed, 10));
+    }
+    return ids.toOwnedSlice(allocator);
+}
+
+/// Print the `k` largest log-softmax values, the scale llama-server reports with n_probs.
+fn printTopk(label: []const u8, pos: u32, token: u32, logits: []const f32, k: u32) void {
+    var top: [16]u32 = undefined;
+    const count = @min(k, top.len);
+    for (top[0..count], 0..) |*slot, j| {
+        var best: u32 = 0;
+        var best_v: f32 = -std.math.inf(f32);
+        for (logits, 0..) |v, i| {
+            const taken = for (top[0..j]) |t| {
+                if (t == i) break true;
+            } else false;
+            if (!taken and v > best_v) {
+                best_v = v;
+                best = @intCast(i);
+            }
+        }
+        slot.* = best;
+    }
+    var lse: f64 = 0;
+    const peak: f64 = logits[top[0]];
+    for (logits) |v| lse += @exp(@as(f64, v) - peak);
+    lse = peak + @log(lse);
+    std.debug.print("{s} pos={d} in={d}:", .{ label, pos, token });
+    for (top[0..count]) |t| std.debug.print(" {d}:{d:.4}", .{ t, @as(f64, logits[t]) - lse });
+    std.debug.print("\n", .{});
 }
 
 /// Dump the full vocab logit vector for `token` at pos 0 to a raw-f32 file,

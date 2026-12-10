@@ -2204,7 +2204,7 @@ const AcceleratorManager = struct {
         const cfg = inspection.config;
         switch (cfg.architecture) {
             .qwen35, .qwen2_moe, .gemma, .muse_glimmer => {},
-            .inkling2_loop => if (comptime !gpu.is_rocm) return error.UnsupportedModelArchitecture,
+            .inkling2_loop, .qwen4 => if (comptime !gpu.is_rocm) return error.UnsupportedModelArchitecture,
             else => return error.UnsupportedModelArchitecture,
         }
         const format = @import("compute/kv_storage.zig").Format.parse(host_io.getenv("ZINC_KV_CACHE")) catch return error.UnsupportedKvCacheConfiguration;
@@ -2293,7 +2293,7 @@ fn nativeRocmBudget(device: *const cuda_device_mod.CudaDevice) u64 {
 }
 
 fn acceleratorSingleSlot(cfg: @import("model/config.zig").ModelConfig, reduced_memory: bool) bool {
-    return reduced_memory or (cfg.architecture == .gemma and cfg.n_experts > 0) or cfg.architecture == .inkling2_loop;
+    return reduced_memory or (cfg.architecture == .gemma and cfg.n_experts > 0) or cfg.architecture == .inkling2_loop or cfg.architecture == .qwen4;
 }
 
 fn runCudaServe(device: *cuda_device_mod.CudaDevice, initial_path: []const u8, config: Config, max_ctx: u32, allocator: std.mem.Allocator) !void {

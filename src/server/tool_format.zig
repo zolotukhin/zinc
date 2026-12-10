@@ -353,7 +353,7 @@ pub fn forTokenizer(tokenizer: *const Tokenizer) ToolFormat {
     }
     if (tokenizer.detectTemplateKind() == .chatml and std.mem.indexOf(u8, tokenizer.chat_template orelse "", "<function=") != null) {
         var format = chatmlToolFormat();
-        format.vtable = &vtable_chatml_xml;
+        format.vtable = if (tokenizer.isQwen4Template()) &vtable_qwen4_xml else &vtable_chatml_xml;
         format.native_xml = true;
         return format;
     }
@@ -559,6 +559,55 @@ fn chatml_xml_render_defs(_: *anyopaque, tools: []const ToolDefinition, buf: *st
     return chatmlRenderDefs(tools, buf, allocator, true);
 }
 
+/// One `{"type": "function", ...}` signature line of a ChatML tools block.
+fn appendChatmlSignature(tool: ToolDefinition, buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
+    const name_json = try std.json.Stringify.valueAlloc(allocator, tool.name, .{});
+    defer allocator.free(name_json);
+    const description_json = try std.json.Stringify.valueAlloc(allocator, tool.description, .{});
+    defer allocator.free(description_json);
+    try buf.appendSlice(allocator, "{\"type\": \"function\", \"function\": {\"name\": ");
+    try buf.appendSlice(allocator, name_json);
+    try buf.appendSlice(allocator, ", \"description\": ");
+    try buf.appendSlice(allocator, description_json);
+    try buf.appendSlice(allocator, ", \"parameters\": ");
+    try buf.appendSlice(allocator, tool.parameters_json);
+    try buf.appendSlice(allocator, "}}\n");
+}
+
+/// Qwen4's tools block, word for word from its template; the chat template
+/// puts it in the reasoning-effort system turn.
+fn qwen4_render_defs(_: *anyopaque, tools: []const ToolDefinition, buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
+    if (tools.len == 0) return;
+    try buf.appendSlice(allocator,
+        \\# Tools
+        \\
+        \\You may call one or more functions to assist with the user query.
+        \\
+        \\You are provided with function signatures within <tools></tools> XML tags:
+        \\<tools>
+        \\
+    );
+    for (tools) |tool| try appendChatmlSignature(tool, buf, allocator);
+    try buf.appendSlice(allocator,
+        \\</tools>
+        \\
+        \\If you choose to call a function, use exactly this format:
+        \\<tool_call>
+        \\<function={function-name}>
+        \\<parameter={parameter-name}>
+        \\{parameter-value}
+        \\</parameter>
+        \\</function>
+        \\</tool_call>
+    );
+}
+
+/// Qwen4 renders a tool result as the body of a `tool` turn, unwrapped.
+fn qwen4_render_result(_: *anyopaque, tool_call_id: []const u8, content: []const u8, buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
+    _ = tool_call_id;
+    try buf.appendSlice(allocator, content);
+}
+
 fn chatmlRenderDefs(tools: []const ToolDefinition, buf: *std.ArrayList(u8), allocator: std.mem.Allocator, native_xml: bool) !void {
     if (tools.len == 0) return;
 
@@ -575,19 +624,7 @@ fn chatmlRenderDefs(tools: []const ToolDefinition, buf: *std.ArrayList(u8), allo
         \\
     );
 
-    for (tools) |tool| {
-        const name_json = try std.json.Stringify.valueAlloc(allocator, tool.name, .{});
-        defer allocator.free(name_json);
-        const description_json = try std.json.Stringify.valueAlloc(allocator, tool.description, .{});
-        defer allocator.free(description_json);
-        try buf.appendSlice(allocator, "{\"type\": \"function\", \"function\": {\"name\": ");
-        try buf.appendSlice(allocator, name_json);
-        try buf.appendSlice(allocator, ", \"description\": ");
-        try buf.appendSlice(allocator, description_json);
-        try buf.appendSlice(allocator, ", \"parameters\": ");
-        try buf.appendSlice(allocator, tool.parameters_json);
-        try buf.appendSlice(allocator, "}}\n");
-    }
+    for (tools) |tool| try appendChatmlSignature(tool, buf, allocator);
 
     if (native_xml) {
         try buf.appendSlice(allocator,
@@ -704,6 +741,13 @@ const vtable_chatml = ToolFormat.VTable{
 const vtable_chatml_xml = ToolFormat.VTable{
     .renderToolDefinitions = chatml_xml_render_defs,
     .renderToolResultMessage = chatml_render_result,
+    .parseAssistantToolCalls = chatml_parse_calls,
+    .newStreamingDetector = chatml_new_detector,
+};
+
+const vtable_qwen4_xml = ToolFormat.VTable{
+    .renderToolDefinitions = qwen4_render_defs,
+    .renderToolResultMessage = qwen4_render_result,
     .parseAssistantToolCalls = chatml_parse_calls,
     .newStreamingDetector = chatml_new_detector,
 };
