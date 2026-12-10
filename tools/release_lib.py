@@ -27,6 +27,10 @@ MAX_UNPACKED_BYTES = 512 * 1024 * 1024
 MAX_MEMBERS = 4096
 GPU_PROFILE_TIMEOUT_MINUTES = 150
 GPU_GROUP_OVERHEAD_MINUTES = 15
+# Vulkan GPU roles prove that a request cancelled mid-prefill frees its slot.
+# The probe needs a 3,000-token prefill that outlasts the server's one-second
+# keepalive, so it runs on the largest dense model both Vulkan roles qualify.
+PREFILL_CANCELLATION_MODEL = "gemma4-31b-q4k-m"
 REFERENCE_LIBRARY_NAME = re.compile(r"lib(?:ggml|llama)[A-Za-z0-9_.+-]*\.(?:so(?:\.[0-9]+)*|dylib|a)")
 # Explicit engine/docs ancestry is reusable. Everything else is a release
 # input by default, including new tooling/workflow names and driver setup.

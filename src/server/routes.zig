@@ -5049,8 +5049,8 @@ test "parseJsonFields extracts enable_thinking flag" {
 test "shouldForceDisableThinking follows qwen catalog stability flags" {
     try std.testing.expect(!shouldForceDisableThinking(
         null,
-        "/Users/test/Library/Caches/zinc/models/models/qwen36-35b-a3b-q4k-xl/model.gguf",
-        "Qwen3.6-35B-A3B-UD-Q4_K_XL",
+        "/Users/test/Library/Caches/zinc/models/models/qwen38-27b-q4k-m/model.gguf",
+        "Qwen3.8-27B-Q4_K_M",
     ));
     try std.testing.expect(!shouldForceDisableThinking(
         "qwen35-9b-q4k-m",
@@ -5819,7 +5819,7 @@ test "formatStreamingToolCallChunk handles large arguments payloads" {
         std.testing.allocator,
         "chatcmpl-test",
         123,
-        "qwen36-35b-a3b-q4k-xl",
+        "qwen4-35b-a3b-q4k-m",
         0,
         "call_0",
         "shell",
@@ -5838,7 +5838,7 @@ test "formatStreamingToolCallChunk emits valid JSON" {
         std.testing.allocator,
         "chatcmpl-test",
         123,
-        "Qwen3.6-35B-A3B",
+        "Qwen4-35B-A3B",
         0,
         "call_0",
         "tree",

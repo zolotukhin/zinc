@@ -69,13 +69,6 @@ export const QWEN_SMOKE_CASES: Array<{
     expectedTextSubstrings: ['Paris'],
   },
   {
-    label: 'Qwen3.6 35B smoke',
-    envName: 'ZINC_QWEN36_35B_MODEL',
-    managedId: 'qwen36-35b-a3b-q4k-xl',
-    expectedFirstToken: 11751,
-    expectedTextSubstrings: ['Paris'],
-  },
-  {
     label: 'Qwen3.8 27B smoke',
     envName: 'ZINC_QWEN38_27B_MODEL',
     managedId: 'qwen38-27b-q4k-m',

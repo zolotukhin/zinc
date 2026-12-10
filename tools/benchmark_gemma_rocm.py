@@ -11,7 +11,7 @@ import tempfile
 
 import release_gpu as gpu
 from benchmark_matched_mtp import idle, interrupted, measure, run_json, text_hash
-from release_lib import install_signal_handlers, policy, reference_agreement, sha256, worker_reservation, write_json
+from release_lib import PREFILL_CANCELLATION_MODEL, install_signal_handlers, policy, reference_agreement, sha256, worker_reservation, write_json
 
 ROOT = Path(__file__).resolve().parent.parent
 MODEL_ID = "gemma4-26b-a4b-q4k-m"
@@ -71,7 +71,7 @@ def correctness(args, work, env, model_pin):
                       "reference_text": expected["content"], "validated_text": expected.get("validated_content"),
                       "comparison": expected["comparison"]})
     print("Correctness: complete HTTP continuations, cancellation and context/error recovery", flush=True)
-    check_prefill = getattr(args, "backend", "vulkan") == "vulkan" and model_pin["id"] == "qwen36-35b-a3b-q4k-xl"
+    check_prefill = getattr(args, "backend", "vulkan") == "vulkan" and model_pin["id"] == PREFILL_CANCELLATION_MODEL
     prefill = gpu.api_checks(args.zinc_tree, args.model, context, device, work, env, False, samples, check_prefill)
     return {"passed": True, "oracle_backend": "Vulkan", "generation": policy()["reference"]["generation"],
             "agreement_policy": policy()["reference"]["agreement"],

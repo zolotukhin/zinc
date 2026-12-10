@@ -691,8 +691,8 @@ test "collectCatalogView exposes validated qwen thinking toggles on Metal" {
         },
         .engine = undefined,
         .model_path = try std.testing.allocator.dupe(u8, "/tmp/model.gguf"),
-        .managed_id = try std.testing.allocator.dupe(u8, "qwen36-35b-a3b-q4k-xl"),
-        .display_name = try std.testing.allocator.dupe(u8, "Qwen3.6 35B-A3B UD Q4_K_XL"),
+        .managed_id = try std.testing.allocator.dupe(u8, "qwen38-27b-q4k-m"),
+        .display_name = try std.testing.allocator.dupe(u8, "Qwen3.8 27B Dense Q4_K_M"),
         .weights_bytes = 0,
         .runtime_device_local_bytes = 0,
         .context_reserved_bytes = 0,
@@ -716,7 +716,7 @@ test "collectCatalogView exposes validated qwen thinking toggles on Metal" {
 
     var saw_active = false;
     for (view.data) |entry| {
-        if (std.mem.eql(u8, entry.id, "qwen36-35b-a3b-q4k-xl")) {
+        if (std.mem.eql(u8, entry.id, "qwen38-27b-q4k-m")) {
             saw_active = true;
             try std.testing.expect(entry.active);
             try std.testing.expect(entry.supports_thinking_toggle);
@@ -756,9 +756,9 @@ test "collectCatalogView enables qwen36 A3B thinking toggle for raw matched path
             .allocator = std.testing.allocator,
         },
         .engine = undefined,
-        .model_path = try std.testing.allocator.dupe(u8, "/Users/test/Library/Caches/zinc/models/models/qwen36-35b-a3b-q4k-xl/model.gguf"),
+        .model_path = try std.testing.allocator.dupe(u8, "/Users/test/Library/Caches/zinc/models/models/qwen38-27b-q4k-m/model.gguf"),
         .managed_id = null,
-        .display_name = try std.testing.allocator.dupe(u8, "Qwen3.6-35B-A3B-UD-Q4_K_XL"),
+        .display_name = try std.testing.allocator.dupe(u8, "Qwen3.8-27B-Q4_K_M"),
         .weights_bytes = 0,
         .runtime_device_local_bytes = 0,
         .context_reserved_bytes = 0,
@@ -779,16 +779,16 @@ test "collectCatalogView enables qwen36 A3B thinking toggle for raw matched path
     var view = try fake.collectCatalogView(std.testing.allocator, false);
     defer view.deinit(std.testing.allocator);
 
-    var qwen36_active = false;
+    var qwen38_active = false;
     for (view.data) |entry| {
-        if (std.mem.eql(u8, entry.id, "qwen36-35b-a3b-q4k-xl")) {
-            qwen36_active = true;
+        if (std.mem.eql(u8, entry.id, "qwen38-27b-q4k-m")) {
+            qwen38_active = true;
             try std.testing.expect(entry.active);
             try std.testing.expect(entry.supports_thinking_toggle);
         }
-        try std.testing.expect(!std.mem.eql(u8, entry.id, "Qwen3.6-35B-A3B-UD-Q4_K_XL"));
+        try std.testing.expect(!std.mem.eql(u8, entry.id, "Qwen3.8-27B-Q4_K_M"));
     }
-    try std.testing.expect(qwen36_active);
+    try std.testing.expect(qwen38_active);
 }
 
 test "discovery snapshots preserve idle state and a raw model's public ID" {

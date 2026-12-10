@@ -10,7 +10,9 @@ const report = read(
 const previous = read(
   '../site/public/zinc/validation/intel-native-sycl-fp32-packed-q8-2026-11-10.json',
 );
-const policy = read('../config/release/targets.json');
+// This evidence predates the 2026-12-10 catalog change; check it against
+// the release policy it was recorded under.
+const policy = read('fixtures/release-targets-2026-12-10.json');
 const hash = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 
 function completeResponses(row) {

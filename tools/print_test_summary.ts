@@ -22,8 +22,8 @@ function managedExists(id: string): boolean {
 const requireFull = process.env.ZINC_REQUIRE_FULL_TESTS === '1';
 
 const qwen8bReady = hasEnv('ZINC_QWEN3_8B_MODEL') || managedExists('qwen35-9b-q4k-m');
-const qwen36bReady = hasEnv('ZINC_QWEN36_35B_MODEL') || managedExists('qwen36-35b-a3b-q4k-xl');
-const hasQwenSmoke = qwen8bReady && qwen36bReady;
+const qwen38Ready = hasEnv('ZINC_QWEN38_27B_MODEL') || managedExists('qwen38-27b-q4k-m');
+const hasQwenSmoke = qwen8bReady && qwen38Ready;
 
 const apiServerReady =
   managedExists('qwen35-9b-q4k-m') ||
@@ -35,11 +35,11 @@ function qwenDetail(): string {
   if (hasQwenSmoke) {
     return hasEnv('ZINC_QWEN3_8B_MODEL')
       ? (process.env.ZINC_QWEN3_8B_MODEL as string)
-      : 'managed:qwen3.5-9b + qwen3.6-35b';
+      : 'managed:qwen3.5-9b + qwen3.8-27b';
   }
   const missing: string[] = [];
   if (!qwen8bReady) missing.push('qwen35-9b-q4k-m');
-  if (!qwen36bReady) missing.push('qwen36-35b-a3b-q4k-xl');
+  if (!qwen38Ready) missing.push('qwen38-27b-q4k-m');
   return `install or set env for: ${missing.join(', ')}`;
 }
 

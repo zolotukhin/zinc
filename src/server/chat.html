@@ -2010,6 +2010,7 @@
 
       function modelHrefForName(name) {
         const n = (name || '').toLowerCase();
+        if (n.includes('qwen4')) return 'https://huggingface.co/Qwen/Qwen4-35B-A3B';
         if (n.includes('qwen3.5') || n.includes('qwen35-9b'))
           return 'https://huggingface.co/unsloth/Qwen3.5-9B-GGUF';
         if (n.includes('qwen3.6-35b') || n.includes('qwen3.6-35b-a3b'))

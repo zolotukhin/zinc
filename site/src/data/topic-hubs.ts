@@ -205,7 +205,7 @@ export const topicHubs: TopicHub[] = [
       },
       {
         label: 'Which Qwen model for local OpenCode',
-        detail: 'Compare Qwen3.6 35B-A3B, Qwen3.6 dense, and smaller Qwen targets for local coding latency, tool-call quality, and context headroom.',
+        detail: 'Compare Qwen4 35B-A3B, Qwen3.8 dense, and smaller Qwen targets for local coding latency, tool-call quality, and context headroom.',
       },
       {
         label: 'Remote GPU, local editor',

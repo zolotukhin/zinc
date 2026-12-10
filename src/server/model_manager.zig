@@ -816,9 +816,9 @@ test "collectCatalogView enables qwen36 A3B thinking toggle for raw matched path
             .allocator = std.testing.allocator,
         },
         .engine = undefined,
-        .model_path = try std.testing.allocator.dupe(u8, "/tmp/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"),
+        .model_path = try std.testing.allocator.dupe(u8, "/tmp/Qwen3.8-27B-Q4_K_M.gguf"),
         .managed_id = null,
-        .display_name = try std.testing.allocator.dupe(u8, "Qwen3.6-35B-A3B-UD-Q4_K_XL"),
+        .display_name = try std.testing.allocator.dupe(u8, "Qwen3.8-27B-Q4_K_M"),
         .weights_bytes = 20 * 1024 * 1024 * 1024,
         .runtime_device_local_bytes = 1024 * 1024 * 1024,
         .context_reserved_bytes = 768 * 1024 * 1024 * 1024,
@@ -839,16 +839,16 @@ test "collectCatalogView enables qwen36 A3B thinking toggle for raw matched path
     var view = try fake.collectCatalogView(std.testing.allocator, false);
     defer view.deinit(std.testing.allocator);
 
-    var qwen36_active = false;
+    var qwen38_active = false;
     for (view.data) |entry| {
-        if (std.mem.eql(u8, entry.id, "qwen36-35b-a3b-q4k-xl")) {
-            qwen36_active = true;
+        if (std.mem.eql(u8, entry.id, "qwen38-27b-q4k-m")) {
+            qwen38_active = true;
             try std.testing.expect(entry.active);
             try std.testing.expect(entry.supports_thinking_toggle);
         }
-        try std.testing.expect(!std.mem.eql(u8, entry.id, "Qwen3.6-35B-A3B-UD-Q4_K_XL"));
+        try std.testing.expect(!std.mem.eql(u8, entry.id, "Qwen3.8-27B-Q4_K_M"));
     }
-    try std.testing.expect(qwen36_active);
+    try std.testing.expect(qwen38_active);
 }
 
 test "currentMemoryUsage reports empty state when no model is loaded" {
@@ -930,8 +930,8 @@ test "removeManagedModel refuses loaded active model without force" {
         },
         .engine = undefined,
         .model_path = try std.testing.allocator.dupe(u8, "/tmp/test.gguf"),
-        .managed_id = try std.testing.allocator.dupe(u8, "qwen36-35b-a3b-q4k-xl"),
-        .display_name = try std.testing.allocator.dupe(u8, "Qwen3.6 35B-A3B UD Q4_K_XL"),
+        .managed_id = try std.testing.allocator.dupe(u8, "qwen38-27b-q4k-m"),
+        .display_name = try std.testing.allocator.dupe(u8, "Qwen3.8 27B Dense Q4_K_M"),
         .weights_bytes = 20 * 1024 * 1024 * 1024,
         .runtime_device_local_bytes = 1024 * 1024 * 1024,
         .context_reserved_bytes = 768 * 1024 * 1024,
@@ -948,7 +948,7 @@ test "removeManagedModel refuses loaded active model without force" {
         std.testing.allocator.free(fake.current.?.display_name);
     }
 
-    try std.testing.expectError(error.ModelLoadedInGpu, fake.removeManagedModel("qwen36-35b-a3b-q4k-xl", false));
+    try std.testing.expectError(error.ModelLoadedInGpu, fake.removeManagedModel("qwen38-27b-q4k-m", false));
     try std.testing.expect(fake.current == &current);
 }
 

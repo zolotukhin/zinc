@@ -7,7 +7,9 @@ const report = read('../site/public/zinc/validation/intel-native-exact-cadence-2
 const previous = read(
   '../site/public/zinc/validation/intel-native-sycl-fp32-packed-q8-2026-11-10.json',
 );
-const policy = read('../config/release/targets.json');
+// This evidence predates the 2026-12-10 catalog change; check it against
+// the release policy it was recorded under.
+const policy = read('fixtures/release-targets-2026-12-10.json');
 const identity = (sample) => ({
   content_sha256: sample.content_sha256,
   promptTokens: sample.promptTokens,

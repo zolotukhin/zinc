@@ -590,12 +590,10 @@ test('Gemma, Muse, and current Qwen models use the chat prompt path', () => {
   expect(prefersChatPrompt('muse-glimmer-30b-q4k-m')).toBe(true);
 });
 
-test('default Metal cases use managed cache ids and replace Qwen 3.6 27B with Qwen 3.8', () => {
+test('default Metal cases use managed cache ids and replace Qwen 3.6 with Qwen 3.8', () => {
   const cases = defaultMetalCases('/tmp/models');
 
-  const qwen36 = cases.find((entry) => entry.id === 'qwen36-35b-a3b-q4k-xl');
-  expect(qwen36?.model_id).toBe('qwen36-35b-a3b-q4k-xl');
-  expect(qwen36?.model_path).toBe('/tmp/models/qwen36-35b-a3b-q4k-xl/model.gguf');
+  expect(cases.some((entry) => entry.id === 'qwen36-35b-a3b-q4k-xl')).toBe(false);
 
   const qwen38Dense = cases.find((entry) => entry.id === 'qwen38-27b-q4k-m');
   expect(qwen38Dense?.model_id).toBe('qwen38-27b-q4k-m');
@@ -670,7 +668,6 @@ test('default Intel cases use the remote managed cache layout', () => {
     'gemma4-26b-a4b-q4k-m',
     'gemma4-31b-q4k-m',
     'qwen35-9b-q4k-m',
-    'qwen36-35b-a3b-q4k-xl',
   ]);
   expect(cases.some((entry) => entry.id === 'qwen38-27b-q4k-m')).toBe(false);
   const qwen = cases.find((entry) => entry.id === 'qwen35-9b-q4k-m');

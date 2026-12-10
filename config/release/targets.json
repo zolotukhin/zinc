@@ -86,7 +86,6 @@
       "models": [
         "qwen3-0.6b-q8-0",
         "qwen38-27b-q4k-m",
-        "qwen36-35b-a3b-q4k-xl",
         "qwen36-27b-q4k-m",
         "qwen35-9b-q4k-m",
         "gemma4-31b-q4k-m",
@@ -114,7 +113,6 @@
       "runner_variable": "ZINC_RUNNER_RDNA4",
       "models": [
         "qwen3-0.6b-q8-0",
-        "qwen36-35b-a3b-q4k-xl",
         "qwen36-27b-q4k-m",
         "qwen35-9b-q4k-m",
         "gemma4-31b-q4k-m",
@@ -136,7 +134,6 @@
       "runner_variable": "ZINC_RUNNER_INTEL_XE2",
       "models": [
         "qwen3-0.6b-q8-0",
-        "qwen36-35b-a3b-q4k-xl",
         "qwen36-27b-q4k-m",
         "qwen35-9b-q4k-m",
         "gemma4-31b-q4k-m",
@@ -151,7 +148,6 @@
       "runner_variable": "ZINC_RUNNER_RDNA4",
       "models": [
         "qwen38-27b-q4k-m",
-        "qwen36-35b-a3b-q4k-xl",
         "qwen36-27b-q4k-m",
         "qwen35-9b-q4k-m",
         "gemma4-31b-q4k-m",
@@ -177,16 +173,6 @@
       "file": "Qwen3.8-27B-Q4_K_M.gguf",
       "size_bytes": 17106775008,
       "sha256": "7e78da5d7e3ae28d178121f58646953305f3e5bd3cb46f4a75584e8b6c6fe169",
-      "context": 4096,
-      "license": "apache-2.0"
-    },
-    {
-      "id": "qwen36-35b-a3b-q4k-xl",
-      "repository": "unsloth/Qwen3.6-35B-A3B-GGUF",
-      "revision": "a483e9e6cbd595906af30beda3187c2663a1118c",
-      "file": "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
-      "size_bytes": 22360456160,
-      "sha256": "707a55a8a4397ecde44de0c499d3e68c1ad1d240d1da65826b4949d1043f4450",
       "context": 4096,
       "license": "apache-2.0"
     },

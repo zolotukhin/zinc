@@ -9,7 +9,9 @@ const support = read(
   '../site/public/zinc/validation/intel-native-sycl-fp32-baseline-2026-11-09.json',
 );
 const gemma = read('../site/public/zinc/validation/intel-gemma-chat-prefix-2026-11-09.json');
-const policy = read('../config/release/targets.json');
+// This evidence predates the 2026-12-10 catalog change; check it against
+// the release policy it was recorded under.
+const policy = read('fixtures/release-targets-2026-12-10.json');
 const fixtures = ['rate-limiter-single', 'cart-multi-file', 'python-log-cli'];
 const hash = (text: string) => createHash('sha256').update(text).digest('hex');
 

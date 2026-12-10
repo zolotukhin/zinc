@@ -166,35 +166,6 @@ pub const entries = [_]CatalogEntry{
         .tested_backend = .rocm,
     },
     .{
-        .id = "qwen36-35b-a3b-q4k-xl",
-        .display_name = "Qwen3.6 35B-A3B UD Q4_K_XL",
-        .release_date = "2026-04-15",
-        .family = "qwen3.6",
-        .format = "gguf",
-        .quantization = "UD-Q4_K_XL",
-        .file_name = "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
-        .homepage_url = "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF",
-        .download_url = "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/a483e9e6cbd595906af30beda3187c2663a1118c/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf?download=true",
-        .sha256 = "707a55a8a4397ecde44de0c499d3e68c1ad1d240d1da65826b4949d1043f4450",
-        .size_bytes = 22_360_456_160,
-        .required_vram_bytes = 23_106_019_926,
-        // 35B-A3B: same architecture as Qwen3.5; ≈ 18 GiB of offloadable experts.
-        .offloadable_vram_bytes = 18 * 1024 * 1024 * 1024,
-        .default_context_length = 4096,
-        // Raw completion is validated on Intel/RDNA/Metal. The model exposes
-        // the Qwen thinking scaffold; chat is still not the recommended default
-        // workflow for this MoE pack because short direct prompts can be brittle.
-        .recommended_for_chat = false,
-        .thinking_stable = true,
-        .status = .supported,
-        .tested_profiles = &.{
-            "amd-rdna4-32gb",
-            apple_silicon_profile,
-            "intel-arc",
-            nvidia_cuda_profile,
-        },
-    },
-    .{
         .id = "qwen36-27b-q4k-m",
         .display_name = "Qwen3.6 27B Dense Q4_K_M",
         .release_date = "2026-04-22",
@@ -627,13 +598,16 @@ test "find returns known entry" {
 }
 
 test "find returns known qwen3.6 entry" {
-    const entry = find("qwen36-35b-a3b-q4k-xl") orelse return error.TestExpectedEqual;
-    try std.testing.expectEqualStrings("Qwen3.6 35B-A3B UD Q4_K_XL", entry.display_name);
-    try std.testing.expectEqualStrings("2026-04-15", entry.release_date);
+    const entry = find("qwen36-27b-q4k-m") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("Qwen3.6 27B Dense Q4_K_M", entry.display_name);
+    try std.testing.expectEqualStrings("2026-04-22", entry.release_date);
     try std.testing.expectEqualStrings("qwen3.6", entry.family);
-    try std.testing.expect(!entry.recommended_for_chat);
     try std.testing.expect(entry.thinking_stable);
-    try std.testing.expect(entry.status == .supported);
+}
+
+test "Qwen4 replaces the retired Qwen3.6 35B-A3B entry" {
+    try std.testing.expect(find("qwen36-35b-a3b-q4k-xl") == null);
+    try std.testing.expect(find("qwen4-35b-a3b-q4k-m") != null);
 }
 
 test "starter inference qualification stays Vulkan-only and is not a chat recommendation" {
@@ -783,22 +757,28 @@ test "qwen3.8 family reuses qwen35 gguf architecture mapping" {
     try std.testing.expectEqualStrings("qwen35", ggufArchForFamily("qwen3.8") orelse return error.TestExpectedEqual);
 }
 
-test "findForLoadedModel matches managed-cache qwen36 path" {
+test "findForLoadedModel matches managed-cache qwen4 path" {
     const entry = findForLoadedModel(
         null,
-        "/Users/test/Library/Caches/zinc/models/models/qwen36-35b-a3b-q4k-xl/model.gguf",
-        "Qwen3.6-35B-A3B-UD-Q4_K_XL",
+        "/Users/test/Library/Caches/zinc/models/models/qwen4-35b-a3b-q4k-m/model.gguf",
+        "model",
     ) orelse return error.TestExpectedEqual;
-    try std.testing.expectEqualStrings("qwen36-35b-a3b-q4k-xl", entry.id);
+    try std.testing.expectEqualStrings("qwen4-35b-a3b-q4k-m", entry.id);
 }
 
 test "findForLoadedModel matches raw filename and loose display name" {
-    const entry = findForLoadedModel(
+    const by_file = findForLoadedModel(
         null,
-        "/tmp/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
-        "Qwen3.6 35B A3B UD Q4 K XL",
+        "/tmp/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf",
+        "gemma-4-26B-A4B-it-UD-Q4_K_M",
     ) orelse return error.TestExpectedEqual;
-    try std.testing.expectEqualStrings("qwen36-35b-a3b-q4k-xl", entry.id);
+    try std.testing.expectEqualStrings("gemma4-26b-a4b-q4k-m", by_file.id);
+    const by_name = findForLoadedModel(
+        null,
+        "/tmp/renamed.gguf",
+        "Gemma 4 26B A4B MoE Q4 K M",
+    ) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("gemma4-26b-a4b-q4k-m", by_name.id);
 }
 
 test "findForLoadedModel matches qwen36 27b dense filename" {
@@ -846,17 +826,17 @@ test "profileForMetal returns apple silicon profile" {
 }
 
 test "fitsGpu compares against required vram" {
-    const entry = find("qwen36-35b-a3b-q4k-xl") orelse return error.TestExpectedEqual;
-    try std.testing.expect(fitsGpu(entry.*, 24 * 1024 * 1024 * 1024));
-    try std.testing.expect(!fitsGpu(entry.*, 20 * 1024 * 1024 * 1024));
+    const entry = find("qwen4-35b-a3b-q4k-m") orelse return error.TestExpectedEqual;
+    try std.testing.expect(fitsGpu(entry.*, 32 * 1024 * 1024 * 1024));
+    try std.testing.expect(!fitsGpu(entry.*, 24 * 1024 * 1024 * 1024));
 }
 
 test "fitState distinguishes fits, fits_with_offload, does_not_fit" {
-    const moe = find("qwen36-35b-a3b-q4k-xl") orelse return error.TestExpectedEqual;
+    const moe = find("gemma4-26b-a4b-q4k-m") orelse return error.TestExpectedEqual;
     // 32 GiB: fits everything, no offload needed.
     try std.testing.expectEqual(FitState.fits, fitState(moe.*, 32 * 1024 * 1024 * 1024));
-    // 16 GiB: doesn't fit straight (needs ~22 GiB) but fits with offload (~3.5 GiB).
-    try std.testing.expectEqual(FitState.fits_with_offload, fitState(moe.*, 16 * 1024 * 1024 * 1024));
+    // 8 GiB: doesn't fit straight (needs 16 GiB) but fits with offload (5 GiB).
+    try std.testing.expectEqual(FitState.fits_with_offload, fitState(moe.*, 8 * 1024 * 1024 * 1024));
     // 2 GiB: too small even with offload.
     try std.testing.expectEqual(FitState.does_not_fit, fitState(moe.*, 2 * 1024 * 1024 * 1024));
 }
@@ -870,14 +850,14 @@ test "fitState for dense model never returns fits_with_offload" {
 }
 
 test "requiresOffloadToFit only true when straight fit fails but offload fits" {
-    const moe = find("qwen36-35b-a3b-q4k-xl") orelse return error.TestExpectedEqual;
+    const moe = find("gemma4-26b-a4b-q4k-m") orelse return error.TestExpectedEqual;
     try std.testing.expect(!requiresOffloadToFit(moe.*, 32 * 1024 * 1024 * 1024)); // straight fit
-    try std.testing.expect(requiresOffloadToFit(moe.*, 16 * 1024 * 1024 * 1024)); // offload-only
+    try std.testing.expect(requiresOffloadToFit(moe.*, 8 * 1024 * 1024 * 1024)); // offload-only
     try std.testing.expect(!requiresOffloadToFit(moe.*, 2 * 1024 * 1024 * 1024)); // too small either way
 }
 
 test "requiredVramWithOffload subtracts offloadable share" {
-    const moe = find("qwen36-35b-a3b-q4k-xl") orelse return error.TestExpectedEqual;
+    const moe = find("gemma4-26b-a4b-q4k-m") orelse return error.TestExpectedEqual;
     const without = moe.required_vram_bytes;
     const with = requiredVramWithOffload(moe.*);
     try std.testing.expect(with < without);
@@ -890,10 +870,10 @@ test "requiredVramWithOffload returns required_vram_bytes for dense models" {
 }
 
 test "supportedOnCurrentGpu requires both tested profile and fit" {
-    const entry = find("qwen36-35b-a3b-q4k-xl") orelse return error.TestExpectedEqual;
-    try std.testing.expect(supportedOnCurrentGpu(entry.*, "amd-rdna4-32gb", 24 * 1024 * 1024 * 1024));
-    try std.testing.expect(!supportedOnCurrentGpu(entry.*, "amd-rdna4-16gb", 24 * 1024 * 1024 * 1024));
-    try std.testing.expect(!supportedOnCurrentGpu(entry.*, "amd-rdna4-32gb", 20 * 1024 * 1024 * 1024));
+    const entry = find("qwen4-35b-a3b-q4k-m") orelse return error.TestExpectedEqual;
+    try std.testing.expect(supportedOnCurrentGpu(entry.*, "amd-rdna4-32gb", 32 * 1024 * 1024 * 1024));
+    try std.testing.expect(!supportedOnCurrentGpu(entry.*, "amd-rdna4-16gb", 32 * 1024 * 1024 * 1024));
+    try std.testing.expect(!supportedOnCurrentGpu(entry.*, "amd-rdna4-32gb", 24 * 1024 * 1024 * 1024));
 }
 
 test "qwen3.8 27b is visible on validated RDNA and Apple Silicon profiles" {
@@ -909,9 +889,9 @@ test "qwen thinking stability flags track validated chat behavior" {
     try std.testing.expect(qwen3.recommended_for_chat);
     try std.testing.expect(qwen3.thinking_stable);
 
-    const qwen36 = find("qwen36-35b-a3b-q4k-xl") orelse return error.TestExpectedEqual;
-    try std.testing.expect(!qwen36.recommended_for_chat);
-    try std.testing.expect(qwen36.thinking_stable);
+    const qwen4 = find("qwen4-35b-a3b-q4k-m") orelse return error.TestExpectedEqual;
+    try std.testing.expect(qwen4.recommended_for_chat);
+    try std.testing.expect(qwen4.thinking_stable);
 
     const qwen36_dense = find("qwen36-27b-q4k-m") orelse return error.TestExpectedEqual;
     try std.testing.expect(qwen36_dense.thinking_stable);

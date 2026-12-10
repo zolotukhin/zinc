@@ -6,7 +6,9 @@ const read = (name: string) => JSON.parse(readFileSync(new URL(name, import.meta
 const report = read(
   '../site/public/zinc/validation/intel-q8-matrix-range-inventory-2026-11-10.json',
 );
-const policy = read('../config/release/targets.json');
+// This evidence predates the 2026-12-10 catalog change; check it against
+// the release policy it was recorded under.
+const policy = read('fixtures/release-targets-2026-12-10.json');
 
 test('the Q8 range inventory covers every immutable managed model without inference claims', () => {
   expect(report.passed).toBe(true);

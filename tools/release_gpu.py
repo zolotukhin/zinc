@@ -19,7 +19,7 @@ import urllib.request
 from pathlib import Path
 
 from release import verify_candidate
-from release_lib import ROOT, REFERENCE_LIBRARY_NAME, extract_archive, install_signal_handlers, policy, probe_binary, read_json, reference_agreement, require, sha256, worker_reservation, write_json
+from release_lib import ROOT, PREFILL_CANCELLATION_MODEL, REFERENCE_LIBRARY_NAME, extract_archive, install_signal_handlers, policy, probe_binary, read_json, reference_agreement, require, sha256, worker_reservation, write_json
 
 CORPUS = [
     "The quick brown fox jumps over the lazy dog.", "def fib(n):\n    return n if n < 2 else fib(n-1) + fib(n-2)\n",
@@ -807,9 +807,9 @@ def main():
                 print(identifier + f": reference choices {agreement['exact_tokens']}/{agreement['total_tokens']} exact, "
                       f"{agreement['near_tie_tokens']} qualified near ties; checking HTTP, cancellation and context", flush=True)
                 browser_chat = next(t for t in policy()["targets"] if t["id"] == profile["target"])["interfaces"]["browser_chat"]
-                # The flagship's serial Intel prefill exposed this failure;
-                # require the same active-work probe on both Vulkan GPU roles.
-                check_prefill = profile["target"].endswith("vulkan") and identifier == "qwen36-35b-a3b-q4k-xl"
+                # A serial Intel prefill first exposed this failure; require
+                # the same active-work probe on both Vulkan GPU roles.
+                check_prefill = profile["target"].endswith("vulkan") and identifier == PREFILL_CANCELLATION_MODEL
                 prefill = api_checks(tree, model, expected["context"], device, work, env, browser_chat, samples, check_prefill)
                 models.append({"id": identifier, "sha256": expected["sha256"], "context": expected["context"], "passed": True,
                                "diagnostics_passed": True,

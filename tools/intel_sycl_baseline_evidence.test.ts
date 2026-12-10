@@ -6,7 +6,9 @@ const read = (name: string) => JSON.parse(readFileSync(new URL(name, import.meta
 const report = read(
   '../site/public/zinc/validation/intel-native-sycl-fp32-baseline-2026-11-09.json',
 );
-const policy = read('../config/release/targets.json');
+// This evidence predates the 2026-12-10 catalog change; check it against
+// the release policy it was recorded under.
+const policy = read('fixtures/release-targets-2026-12-10.json');
 
 test('the final CI package retains all seven native, streaming and recovery support checks', () => {
   const required = policy.gpu_profiles.find((profile) => profile.id === 'vulkan-intel-xe2').models;

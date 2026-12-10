@@ -13,7 +13,7 @@ import {
 import { runSuite } from './test_openai_sdk';
 
 const SERVER_MODEL_IDS = ['qwen35-9b-q4k-m', 'gemma4-26b-a4b-q4k-m', 'gemma4-31b-q4k-m'];
-const QWEN_CHAT_MODEL_IDS = ['qwen36-35b-a3b-q4k-xl', 'qwen38-27b-q4k-m'];
+const QWEN_CHAT_MODEL_IDS = ['qwen38-27b-q4k-m'];
 
 const binary = process.env.ZINC_CLI_BIN ?? './zig-out/bin/zinc';
 const requireFull = process.env.ZINC_REQUIRE_FULL_TESTS === '1';

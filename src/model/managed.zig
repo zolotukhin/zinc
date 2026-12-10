@@ -1693,7 +1693,7 @@ test "writeManifest then readInstalledManifest round-trips offloadable_vram_byte
     const manifest_path = try std.fs.path.join(std.testing.allocator, &.{ dir_path, "manifest.json" });
     defer std.testing.allocator.free(manifest_path);
 
-    const entry = catalog.find("qwen36-35b-a3b-q4k-xl") orelse return error.TestExpectedEqual;
+    const entry = catalog.find("gemma4-26b-a4b-q4k-m") orelse return error.TestExpectedEqual;
     try writeManifest(manifest_path, entry.*, 22_360_456_160, 23_106_019_926, 19_327_352_832, std.testing.allocator);
 
     var manifest = (try readInstalledManifest(manifest_path, std.testing.allocator)) orelse return error.TestExpectedEqual;

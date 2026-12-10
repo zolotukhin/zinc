@@ -230,6 +230,10 @@ Vulkan/Metal can refuse removal while a local server has the model loaded.
 `zinc --port 9090 model rm --force <id>`. On HIP and CUDA, stop the running
 server before removing the model from the local cache.
 
+Qwen4 35B-A3B replaced Qwen3.6 35B-A3B (`qwen36-35b-a3b-q4k-xl`) in the
+catalog. An installed copy keeps loading by its cached path and can still be
+removed with `zinc model rm qwen36-35b-a3b-q4k-xl`, which frees 22 GB.
+
 ## Device, context and KV settings
 
 | Setting                              | Use                                                                                                                                                                        |
