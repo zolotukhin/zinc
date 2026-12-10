@@ -69,6 +69,12 @@ const AttnPush = extern struct {
 const KvWritePush = extern struct { kv_dim: u32, dst_offset: u32 };
 const Q8BlasPush = extern struct { hd: u32, heads: u32, kv_heads: u32, rows: u32, scale: u32, sink: u32, base: u32, start: u32, keys: u32 };
 const QsaBlasPush = extern struct { b: Q8BlasPush, words: u32, kpool: u32, n_top: u32 };
+/// Wave-per-row MoE decode kernels (byte-matches `ExpertsWavePush` in kernels.cu).
+const ExpertsWavePush = extern struct { M: u32, K: u32, slice_a: u32, slice_b: u32, n_used: u32, sh_rows: u32 };
+/// Byte-matches `RouterTopkPush` in kernels.cu.
+const RouterTopkPush = extern struct { n_experts: u32, K: u32, k: u32 };
+/// Byte-matches `DmmvMultiPush` in kernels.cu; types: 0 = Q8_0, 1 = BF16.
+const DmmvMultiPush = extern struct { K: u32, rows: [4]u32, types: [4]u32 };
 const AttnSplitPush = extern struct { head_dim: u32, n_heads: u32, n_kv_heads: u32, seq_len: u32, attn_scale_bits: u32, sink_offset: u32, chunk: u32, splits: u32 };
 /// Most key splits of one head in split decode attention (attention_split_combine takes 256).
 const attn_max_splits: u32 = 256;
@@ -515,6 +521,10 @@ const Pipelines = struct {
     moe_weighted_acc: CudaPipeline,
     sigmoid_scale_acc: CudaPipeline,
     dmmv_q4k_experts: CudaPipeline, // batched gate/up over all experts
+    moe_router_topk: CudaPipeline, // Qwen4 decode: router logits + top-k in one launch
+    dmmv_multi4: CudaPipeline, // Qwen4 decode: up to four same-input matvecs in one launch
+    dmmv_q4k_experts_gu_wave: CudaPipeline, // Qwen4 decode: routed + shared gate/up/SwiGLU, a wave per row
+    dmmv_q4k_experts_down_wave: CudaPipeline, // Qwen4 decode: routed + shared down, summed into hidden
     dmmv_q5k_experts: CudaPipeline, // batched gate/up or down over all experts
     dmmv_q6k_experts: CudaPipeline, // batched down (the 4 Q6_K layers of 35b-a3b)
     // Effort 29 T2: token-batched (grid.y = T) MoE prefill twins.
@@ -968,6 +978,7 @@ pub const ForwardCuda = struct {
     router_logits_buf: CudaBuffer, // [n_experts] f32 router logits
     router_out_buf: CudaBuffer, // [2*n_experts_used] u32: ids then weight-bits
     gate_scalar_buf: CudaBuffer, // [1] f32 shared-expert sigmoid gate logit
+    router_done_buf: CudaBuffer, // [1] u32 block counter of moe_router_topk; 0 between launches
     host_embed: []f32, // PINNED: async embed H2D source (graph-capturable)
     host_tok: []u32, // PINNED: async argmax D2H dest (graph-capturable), len 1
     host_tok_in: []u32, // PINNED: token-id H2D source for the GPU embed lookup, len 1
@@ -1263,6 +1274,10 @@ pub const ForwardCuda = struct {
         pipes.moe_weighted_acc = try init_guard.createPipeline(src.ptr, "moe_weighted_acc");
         pipes.sigmoid_scale_acc = try init_guard.createPipeline(src.ptr, "sigmoid_scale_acc");
         pipes.dmmv_q4k_experts = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts");
+        pipes.moe_router_topk = try init_guard.createPipeline(src.ptr, "moe_router_topk");
+        pipes.dmmv_multi4 = try init_guard.createPipeline(src.ptr, "dmmv_multi4");
+        pipes.dmmv_q4k_experts_gu_wave = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_gu_wave");
+        pipes.dmmv_q4k_experts_down_wave = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_wave");
         pipes.dmmv_q5k_experts = try init_guard.createPipeline(src.ptr, "dmmv_q5k_experts");
         pipes.dmmv_q6k_experts = try init_guard.createPipeline(src.ptr, "dmmv_q6k_experts");
         pipes.dmmv_q4k_experts_batched = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_batched");
@@ -1399,8 +1414,9 @@ pub const ForwardCuda = struct {
 
         const f4 = @sizeOf(f32);
         const max_act = @max(d.n_ff, d.conv_channels); // 12288 vs 8192 → 12288
-        // Batched MoE buffers hold all n_used experts' gate/up/swiglu (slot-major).
-        const moe_act = @max(max_act, d.n_experts_used * d.n_ff);
+        // Batched MoE buffers hold all n_used experts' gate/up/swiglu (slot-major),
+        // plus one more slot for a shared expert that runs with them.
+        const moe_act = @max(max_act, (d.n_experts_used + 1) * d.n_ff);
         // MoE: down_buf is slot-major [n_used * n_embd]; keep ≥64 for the SSM beta reuse.
         const down_elems = @max(@as(u32, 64), d.n_experts_used * d.n_embd);
         // Tiny-but-nonzero stubs so the dense path (n_experts==0) still allocates/free uniformly.
@@ -1439,6 +1455,7 @@ pub const ForwardCuda = struct {
             .router_logits_buf = try init_guard.createBuffer(router_logits_elems * f4),
             .router_out_buf = try init_guard.createBuffer(router_out_elems * @sizeOf(u32)),
             .gate_scalar_buf = try init_guard.createBuffer(f4),
+            .router_done_buf = try init_guard.createBuffer(@sizeOf(u32)),
             .host_embed = try buffer.allocHost(f32, d.n_embd),
             .host_tok = try buffer.allocHost(u32, 1),
             .host_tok_in = try buffer.allocHost(u32, 1),
@@ -1599,6 +1616,9 @@ pub const ForwardCuda = struct {
             buffer.upload(ctx, &self.inv_freq, std.mem.sliceAsBytes(hf));
         }
 
+        // The router's block counter starts at 0; each launch leaves it there.
+        buffer.upload(ctx, &self.router_done_buf, std.mem.asBytes(&@as(u32, 0)));
+
         // sinks: all NaN → attention sink disabled.
         {
             const n = state_layers * d.n_head;
@@ -1724,18 +1744,19 @@ pub const ForwardCuda = struct {
             self.q4 = try qwen4_cuda.State.init(allocator, &init_guard, model, src.ptr, max_ctx);
             try self.q4.?.reset(allocator, ctx);
             if (self.q4.?.qsa != null) {
-                // Selected-key attention reads the F32 cache, and whether a
-                // token selects depends on its position, which a captured
-                // decode graph would freeze.
+                // Selected-key attention reads the F32 cache.
                 if (kv_format != .f32 or !cublasDefaultOn()) {
                     log.err("Qwen4 contexts past {d} tokens need the F32 KV cache and hipBLAS/cuBLAS; pass -c {d} or less", .{ self.q4.?.qsa.?.firstSparse(), self.q4.?.qsa.?.firstSparse() });
                     return error.UnsupportedModel;
                 }
-                if (self.graph) |g| {
-                    shim.cuda_graph_free(g);
-                    self.graph = null;
-                    log.info("CUDA graph: off for Qwen4 QSA contexts", .{});
-                }
+            }
+            // Qwen4 decodes eagerly. A captured graph would freeze QSA's
+            // position-dependent dispatches, and even without QSA its replay
+            // measured slower on the R9700 (76-81 against 87 tok/s at -c 2048).
+            if (self.graph) |g| {
+                shim.cuda_graph_free(g);
+                self.graph = null;
+                log.info("CUDA graph: off for Qwen4", .{});
             }
             log.info("Qwen4: {d} hyper-connection streams, batched prefill in chunks of {d}", .{ self.q4.?.layout.hc, qwen4_prefill_chunk });
             // Long-context decode attention splits each head's keys across blocks.
@@ -1759,7 +1780,7 @@ pub const ForwardCuda = struct {
         if (self.graph) |g| shim.cuda_graph_free(g);
         buffer.freeBuffer(&self.attn_split);
         for (&self.batch_graph) |*bg| if (bg.*) |g| shim.cuda_graph_free(g);
-        inline for (.{ &self.hidden, &self.norm_buf, &self.qfull_buf, &self.q_buf, &self.k_buf, &self.v_buf, &self.gate_buf, &self.attn_out_buf, &self.ffn_norm_buf, &self.up_buf, &self.swiglu_buf, &self.router_buf, &self.down_buf, &self.logits_buf, &self.argmax_buf, &self.argmax_partial_buf, &self.tok_in_buf, &self.router_logits_buf, &self.router_out_buf, &self.gate_scalar_buf, &self.inv_freq, &self.sinks }) |b| {
+        inline for (.{ &self.hidden, &self.norm_buf, &self.qfull_buf, &self.q_buf, &self.k_buf, &self.v_buf, &self.gate_buf, &self.attn_out_buf, &self.ffn_norm_buf, &self.up_buf, &self.swiglu_buf, &self.router_buf, &self.down_buf, &self.logits_buf, &self.argmax_buf, &self.argmax_partial_buf, &self.tok_in_buf, &self.router_logits_buf, &self.router_out_buf, &self.gate_scalar_buf, &self.router_done_buf, &self.inv_freq, &self.sinks }) |b| {
             buffer.freeBuffer(b);
         }
         for (self.kv_k) |*b| buffer.freeBuffer(b);
@@ -5664,15 +5685,24 @@ pub const ForwardCuda = struct {
             self.decodePreparedQ8Eligible(wqkv.info.type_, d.conv_channels, d.n_embd) and
             self.decodePreparedQ8Eligible(wz.info.type_, d.d_inner, d.n_embd);
         const norm_q8_ready = self.blockInputDispatch(&cmd, L, "attn_norm.weight", .attn, &self.norm_buf, want_pair_q8 or want_individual_q8);
+        // Qwen4: qkv, z, alpha and beta in one launch.
+        const multi_in = self.q4 != null and !fused_q4_pair and !want_individual_q8 and wqkv.info.type_ == .q8_0 and
+            wz.info.type_ == .q8_0 and walpha.info.type_ == .bf16 and wbeta.info.type_ == .bf16 and d.n_embd % 32 == 0 and
+            envFlag("ZINC_SSM_IN_MULTI", true);
         // qkv (conv_channels) and z-gate (d_inner)
-        if (fused_q4_pair) {
+        if (multi_in) {
+            const mp = DmmvMultiPush{ .K = d.n_embd, .rows = .{ d.conv_channels, d.d_inner, d.dt_rank, d.dt_rank }, .types = .{ 0, 0, 1, 1 } };
+            cmd.dispatch(&self.pipes.dmmv_multi4, .{ d.conv_channels + d.d_inner + 2 * d.dt_rank, 1, 1 }, .{ 64, 1, 1 }, &.{ &wqkv.gpu_buffer, &wz.gpu_buffer, &walpha.gpu_buffer, &wbeta.gpu_buffer, &self.norm_buf, &self.attn_out_buf, &self.gate_buf, &self.router_buf, &self.down_buf }, &mp, @sizeOf(DmmvMultiPush), 0);
+        } else if (fused_q4_pair) {
             self.dmmvQ4PairDispatch(&cmd, &wqkv.gpu_buffer, &wz.gpu_buffer, &self.norm_buf, &self.attn_out_buf, &self.gate_buf, d.conv_channels, d.d_inner, d.n_embd, norm_q8_ready);
         } else {
             self.dmmvPreparedQ8Dispatch(&cmd, wqkv, &self.norm_buf, &self.attn_out_buf, d.conv_channels, d.n_embd, 0, 0, norm_q8_ready);
             self.dmmvPreparedQ8Dispatch(&cmd, wz, &self.norm_buf, &self.gate_buf, d.d_inner, d.n_embd, 0, 0, norm_q8_ready);
         }
-        // alpha, beta (dt_rank)
-        if (self.use_fused_ssm_f32 and walpha.info.type_ == .f32 and wbeta.info.type_ == .f32) {
+        // alpha, beta (dt_rank), unless dmmv_multi4 did them
+        if (multi_in) {
+            // done above
+        } else if (self.use_fused_ssm_f32 and walpha.info.type_ == .f32 and wbeta.info.type_ == .f32) {
             const ab = DmmvPush{ .M = d.dt_rank, .K = d.n_embd };
             cmd.dispatch(&self.pipes.dmmv_f32_dual, .{ d.dt_rank, 1, 1 }, .{ 256, 1, 1 }, &.{ &walpha.gpu_buffer, &wbeta.gpu_buffer, &self.norm_buf, &self.router_buf, &self.down_buf }, &ab, @sizeOf(DmmvPush), 0);
         } else {
@@ -5834,6 +5864,16 @@ pub const ForwardCuda = struct {
         const up_pipe = self.expertsPipe(wue.info.type_);
         const down_pipe = self.expertsPipe(wde.info.type_);
         const batched_experts = gate_pipe != null and up_pipe != null and down_pipe != null;
+        // Qwen4 decode runs the routed and shared experts in two wave-per-row
+        // launches; see dmmv_q4k_experts_gu_wave. The shared expert must be
+        // Q8_0 and as wide as a routed expert.
+        const wave = batched_experts and self.q4 != null and wge.info.type_ == .q4_k and wue.info.type_ == .q4_k and
+            wde.info.type_ == .q4_k and n_used <= 8 and ef % 256 == 0 and d.n_embd % 256 == 0 and d.shexp_ff == ef and
+            self.layer(L, "ffn_gate_shexp.weight").info.type_ == .q8_0 and self.layer(L, "ffn_up_shexp.weight").info.type_ == .q8_0 and
+            self.layer(L, "ffn_down_shexp.weight").info.type_ == .q8_0 and self.layer(L, "ffn_gate_inp_shexp.weight").info.type_ == .f32 and
+            envFlag("ZINC_MOE_WAVE", true);
+        // ... and, with them, computes the router logits and top-k in one launch.
+        const fused_router = wave and wrouter.info.type_ == .f32 and d.n_experts <= 256 and n_used <= 32 and d.n_embd % 128 == 0;
 
         // --- Router: rms_norm → logits → top-k softmax. -----------------------
         {
@@ -5845,9 +5885,14 @@ pub const ForwardCuda = struct {
                 const rms = RmsPush{ .N = d.n_embd, .eps = d.rms_eps };
                 cmd.dispatch(&self.pipes.rms_norm, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &.{ &self.hidden, &wfn.gpu_buffer, &self.ffn_norm_buf }, &rms, @sizeOf(RmsPush), 0);
             }
-            self.dmmvDispatch(&cmd, wrouter, &self.ffn_norm_buf, &self.router_logits_buf, d.n_experts, d.n_embd, 0, 0);
-            const tk = TopkPush{ .n_experts = d.n_experts, .k = n_used };
-            self.topkDispatch(&cmd, &tk);
+            if (fused_router) {
+                const rp = RouterTopkPush{ .n_experts = d.n_experts, .K = d.n_embd, .k = n_used };
+                cmd.dispatch(&self.pipes.moe_router_topk, .{ ceilDiv(d.n_experts, 4), 1, 1 }, .{ 128, 1, 1 }, &.{ &wrouter.gpu_buffer, &self.ffn_norm_buf, &self.router_logits_buf, &self.router_out_buf, &self.router_done_buf }, &rp, @sizeOf(RouterTopkPush), 0);
+            } else {
+                self.dmmvDispatch(&cmd, wrouter, &self.ffn_norm_buf, &self.router_logits_buf, d.n_experts, d.n_embd, 0, 0);
+                const tk = TopkPush{ .n_experts = d.n_experts, .k = n_used };
+                self.topkDispatch(&cmd, &tk);
+            }
             if (batched_experts) {
                 self.submit(cmd); // async: experts read the ids GPU-side, no readback
             } else {
@@ -5890,7 +5935,15 @@ pub const ForwardCuda = struct {
         // --- Routed experts → SwiGLU → down, slot-major into down_buf.
         {
             var cmd = try command.beginCommand(ctx);
-            if (batched_experts) {
+            // Qwen4: one launch for the routed and shared experts' gate, up and
+            // SwiGLU (and the shared gate scalar), one for their down
+            // projections, routing weights and sigmoid gate, summed into hidden.
+            if (wave) {
+                const gp = ExpertsWavePush{ .M = ef, .K = d.n_embd, .slice_a = gate_slice, .slice_b = up_slice, .n_used = n_used, .sh_rows = ef };
+                cmd.dispatch(&self.pipes.dmmv_q4k_experts_gu_wave, .{ ceilDiv(n_used * ef + ef + 1, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &wge.gpu_buffer, &wue.gpu_buffer, &self.ffn_norm_buf, &self.swiglu_buf, &self.router_out_buf, &self.layer(L, "ffn_gate_shexp.weight").gpu_buffer, &self.layer(L, "ffn_up_shexp.weight").gpu_buffer, &self.layer(L, "ffn_gate_inp_shexp.weight").gpu_buffer, &self.gate_scalar_buf }, &gp, @sizeOf(ExpertsWavePush), 0);
+                const dp = ExpertsWavePush{ .M = d.n_embd, .K = ef, .slice_a = down_slice, .slice_b = 0, .n_used = n_used, .sh_rows = 1 };
+                cmd.dispatch(&self.pipes.dmmv_q4k_experts_down_wave, .{ ceilDiv(d.n_embd, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &wde.gpu_buffer, &self.swiglu_buf, &self.hidden, &self.router_out_buf, &self.layer(L, "ffn_down_shexp.weight").gpu_buffer, &self.gate_scalar_buf }, &dp, @sizeOf(ExpertsWavePush), 0);
+            } else if (batched_experts) {
                 const nrows_gu = n_used * ef;
                 const pg = ExpertsPush{ .M = ef, .K = d.n_embd, .slice = gate_slice, .x_stride = 0, .n_used = n_used };
                 cmd.dispatch(gate_pipe.?, .{ nrows_gu, 1, 1 }, .{ 64, 1, 1 }, &.{ &wge.gpu_buffer, &self.ffn_norm_buf, &self.gate_buf, &self.router_out_buf }, &pg, @sizeOf(ExpertsPush), 0);
@@ -5917,14 +5970,21 @@ pub const ForwardCuda = struct {
                     }
                 }
             }
-            // weighted combine of the k slot outputs into hidden.
-            const ma = MoeAccPush{ .N = d.n_embd, .n_used = n_used, .src_stride = d.n_embd };
-            cmd.dispatch(&self.pipes.moe_weighted_acc, .{ ceilDiv(d.n_embd, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &self.hidden, &self.down_buf, &self.router_out_buf }, &ma, @sizeOf(MoeAccPush), 0);
+            // weighted combine of the k slot outputs into hidden (the wave
+            // path's down launch already did it).
+            if (!wave) {
+                const ma = MoeAccPush{ .N = d.n_embd, .n_used = n_used, .src_stride = d.n_embd };
+                cmd.dispatch(&self.pipes.moe_weighted_acc, .{ ceilDiv(d.n_embd, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &self.hidden, &self.down_buf, &self.router_out_buf }, &ma, @sizeOf(MoeAccPush), 0);
+            }
             self.submit(cmd);
         }
 
         // --- Shared expert: gate/up/SwiGLU/down, scaled by sigmoid(gate logit).
-        {
+        if (wave) {
+            var cmd = try command.beginCommand(ctx);
+            self.blockOutputDispatch(&cmd);
+            self.submit(cmd);
+        } else {
             const wgs = self.layer(L, "ffn_gate_shexp.weight");
             const wus = self.layer(L, "ffn_up_shexp.weight");
             const wds = self.layer(L, "ffn_down_shexp.weight");
@@ -6395,6 +6455,21 @@ pub const ForwardCuda = struct {
                 .y_stride_tok = d.d_inner,
                 .fast_reduce = boolU32(self.use_decode_ssm_fast),
             };
+            // Qwen4 decodes with the register-tiled scan its prefill uses (same
+            // lanes per column, so the same arithmetic): a wave holds several
+            // state columns, so the token's two dot products need one shuffle
+            // instead of full-wave reductions. 1 and 4 lanes measured no faster.
+            const regs_lpc = envU32("ZINC_SSM_REGS_DECODE", if (self.q4 != null) 2 else 0);
+            const regs_idx: ?usize = switch (regs_lpc) {
+                1 => 0,
+                2 => 1,
+                4 => 2,
+                else => null,
+            };
+            if (regs_idx != null and d.d_state == 128 and d.head_v_dim == 128) {
+                cmd.dispatch(&self.pipes.ssm_delta_net_regs[regs_idx.?], .{ d.dt_rank, 4 * regs_lpc, 1 }, .{ 32, 1, 1 }, &.{ &self.swiglu_buf, &self.router_buf, &self.down_buf, state, &self.attn_out_buf }, &scan, @sizeOf(DeltaNetColWarpPush), 0);
+                return;
+            }
             cmd.dispatch(&self.pipes.ssm_delta_net_col_warp, .{ d.dt_rank, ceilDiv(d.head_v_dim, 4), 1 }, .{ 32, 4, 1 }, &.{ &self.swiglu_buf, &self.router_buf, &self.down_buf, state, &self.attn_out_buf }, &scan, @sizeOf(DeltaNetColWarpPush), 0);
             return;
         }

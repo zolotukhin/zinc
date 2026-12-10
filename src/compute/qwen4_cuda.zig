@@ -534,7 +534,7 @@ pub const State = struct {
             const half = fwd.halfActivations(T);
             var np = push;
             np.f16_out = @intFromBool(half != null);
-            cmd.dispatch(&self.pipes.hc_norm, .{ self.layout.hc, T, 1 }, .{ 256, 1, 1 }, &.{ &sc.res, &tensors.norm.gpu_buffer, &sc.xn, half orelse &sc.xn }, &np, @sizeOf(HcPush), 0);
+            cmd.dispatch(&self.pipes.hc_norm, .{ self.layout.hc, T, 1 }, .{ hc_norm_threads, 1, 1 }, &.{ &sc.res, &tensors.norm.gpu_buffer, &sc.xn, half orelse &sc.xn }, &np, @sizeOf(HcPush), 0);
             sc.xn16 = half != null;
         }
         sc.xn_for = null;
@@ -577,7 +577,7 @@ pub const State = struct {
             const norm = self.mixerTensors(nx.L, nx.mixer).norm;
             const half = fwd.halfActivations(T);
             push.f16_out = @intFromBool(half != null);
-            cmd.dispatch(&self.pipes.hc_combine_norm, .{ self.layout.hc, T, 1 }, .{ 256, 1, 1 }, &.{ &sc.res, hidden, &sc.lo, &norm.gpu_buffer, &sc.xn, half orelse &sc.xn }, &push, @sizeOf(HcPush), 0);
+            cmd.dispatch(&self.pipes.hc_combine_norm, .{ self.layout.hc, T, 1 }, .{ hc_norm_threads, 1, 1 }, &.{ &sc.res, hidden, &sc.lo, &norm.gpu_buffer, &sc.xn, half orelse &sc.xn }, &push, @sizeOf(HcPush), 0);
             sc.xn_for = nx;
             sc.xn16 = half != null;
             return;
@@ -690,6 +690,11 @@ fn adviseWillNeed(model: *const loader.Model, table: *const LoadedTensor) void {
 fn ceilDiv(a: u32, b: u32) u32 {
     return (a + b - 1) / b;
 }
+
+/// Threads of the grouped-norm kernels (one block per stream and token). Both
+/// use the same count so the fused and separate paths reduce in the same order;
+/// 1024 shortens the decode passes, where only hc blocks run.
+const hc_norm_threads: u32 = 1024;
 
 /// Default-on switch: only "0" turns it off.
 fn envOn(name: []const u8) bool {

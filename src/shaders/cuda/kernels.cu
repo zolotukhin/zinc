@@ -1161,23 +1161,24 @@ extern "C" __global__ void softmax_topk(const float* logits, unsigned* out, Topk
 // expert id. Same outputs as softmax_topk: ids in selection order, then the
 // softmax of the selected logits. Requires n_experts <= 256 and k <= 32.
 // block = 32.
-extern "C" __global__ void softmax_topk_warp(const float* logits, unsigned* out, TopkPush pc) {
+// Top-k selection and softmax over the k picked logits for one 32-lane wave:
+// out[0..k] = expert ids, out[k..2k] = weights. n_experts <= 256, k <= 32.
+__device__ __forceinline__ void zinc_softmax_topk_wave(const float* logits, unsigned* out, unsigned n_experts, unsigned k, unsigned lane) {
     const float NEG_INF = __int_as_float(0xff800000);
-    const unsigned lane = threadIdx.x;
     float v[8];
 #pragma unroll
     for (unsigned j = 0; j < 8u; ++j) {
         const unsigned e = lane + 32u * j;
-        v[j] = e < pc.n_experts ? logits[e] : NEG_INF;
+        v[j] = e < n_experts ? logits[e] : NEG_INF;
     }
     float picked = NEG_INF; // lane ki keeps the ki-th selected logit
-    for (unsigned ki = 0; ki < pc.k; ++ki) {
+    for (unsigned ki = 0; ki < k; ++ki) {
         float best = NEG_INF;
         unsigned bidx = 0xffffffffu;
 #pragma unroll
         for (unsigned j = 0; j < 8u; ++j) {
             const unsigned e = lane + 32u * j;
-            if (e < pc.n_experts && (v[j] > best || bidx == 0xffffffffu)) { best = v[j]; bidx = e; }
+            if (e < n_experts && (v[j] > best || bidx == 0xffffffffu)) { best = v[j]; bidx = e; }
         }
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
@@ -1195,12 +1196,51 @@ extern "C" __global__ void softmax_topk_warp(const float* logits, unsigned* out,
     }
     // Softmax over the k selected logits; lane 0 holds the largest.
     const float maxl = __shfl_sync(0xffffffffu, picked, 0);
-    float w = lane < pc.k ? expf(picked - maxl) : 0.0f;
+    float w = lane < k ? expf(picked - maxl) : 0.0f;
     float wsum = w;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) wsum += __shfl_xor_sync(0xffffffffu, wsum, o);
     const float inv = (wsum > 0.0f) ? 1.0f / wsum : 0.0f;
-    if (lane < pc.k) out[pc.k + lane] = __float_as_uint(w * inv);
+    if (lane < k) out[k + lane] = __float_as_uint(w * inv);
+}
+
+extern "C" __global__ void softmax_topk_warp(const float* logits, unsigned* out, TopkPush pc) {
+    zinc_softmax_topk_wave(logits, out, pc.n_experts, pc.k, threadIdx.x);
+}
+
+// Router logits and top-k in one launch (Qwen4 decode): each wave computes one
+// expert's logit w[e] . x (F32, K % 128 == 0) into `logits`; the last block to
+// finish, found with a counter that starts and ends at 0, loads all logits and
+// runs zinc_softmax_topk_wave. grid = ceil(n_experts / 4), block = 128.
+struct RouterTopkPush { unsigned n_experts, K, k; };
+extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float* w, const float* x, float* logits, unsigned* out,
+                                                                   unsigned* counter, RouterTopkPush pc) {
+    __shared__ float lg[256];
+    __shared__ unsigned last;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned e = blockIdx.x * 4u + (threadIdx.x >> 5);
+    if (e < pc.n_experts) {
+        const float* wr = w + (size_t)e * pc.K;
+        float sum = 0.0f;
+#pragma unroll 8
+        for (unsigned k = lane * 4u; k < pc.K; k += 128u) {
+            const float4 a = *(const float4*)(wr + k), v = *(const float4*)(x + k);
+            sum += a.x * v.x + a.y * v.y + a.z * v.z + a.w * v.w;
+        }
+        sum = zinc_warp_reduce_sum(sum);
+        if (lane == 0u) logits[e] = sum;
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(counter, 1u) == gridDim.x - 1u;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    const volatile float* vl = logits;
+    for (unsigned i = threadIdx.x; i < pc.n_experts; i += blockDim.x) lg[i] = vl[i];
+    __syncthreads();
+    if (threadIdx.x < 32u) zinc_softmax_topk_wave(lg, out, pc.n_experts, pc.k, threadIdx.x);
+    if (threadIdx.x == 0) *counter = 0u;
 }
 
 // ---- softmax_topk_batched (gemma4-MoE prefill router over all T tokens) ------
@@ -4425,6 +4465,51 @@ extern "C" __global__ void dmmv_q5_1_experts_grouped_q8_t16() {}
 extern "C" __global__ void dmmv_q8_0_q8_fast() {}
 #endif
 
+// ---- dmmv_multi4 — up to four same-input matvecs in one launch ---------------
+// Block b computes row b of the concatenated outputs: segment s owns rows[s]
+// rows of weight w_s, of type types[s] (0 = Q8_0, 1 = BF16 with K % 8 == 0 and
+// 16-byte aligned rows), and writes y_s. Q8_0 rows use dmmv_q8_0_fast's
+// arithmetic, so at 64 threads they match it bit for bit. Qwen4 decode runs an
+// SSM layer's qkv, z, alpha and beta projections this way. grid = sum(rows),
+// block = 64.
+struct DmmvMultiPush { unsigned K; unsigned rows[4]; unsigned types[4]; };
+extern "C" __global__ void dmmv_multi4(const unsigned char* w0, const unsigned char* w1, const unsigned char* w2, const unsigned char* w3,
+                                       const float* x, float* y0, float* y1, float* y2, float* y3, DmmvMultiPush pc) {
+    unsigned row = blockIdx.x, s = 0;
+    while (s < 4u && row >= pc.rows[s]) { row -= pc.rows[s]; ++s; }
+    if (s == 4u) return;
+    const unsigned char* w = s == 0u ? w0 : s == 1u ? w1 : s == 2u ? w2 : w3;
+    float* y = s == 0u ? y0 : s == 1u ? y1 : s == 2u ? y2 : y3;
+    const unsigned tid = threadIdx.x;
+    float sum = 0.0f;
+    if (pc.types[s] == 0u) {
+        const unsigned bpr = pc.K >> 5;
+        const unsigned char* arow = w + (size_t)row * bpr * 34u;
+        for (unsigned b = tid; b < bpr; b += blockDim.x) {
+            const unsigned char* blk = arow + (size_t)b * 34u;
+            float d = zinc_half_to_float((unsigned short)((unsigned)blk[0] | ((unsigned)blk[1] << 8)));
+            const signed char* qs = (const signed char*)(blk + 2);
+            const float4* xb = (const float4*)(x + (size_t)b * 32u);
+            #pragma unroll
+            for (unsigned j = 0; j < 8u; j++) { float4 xx = xb[j]; sum += d * ((float)qs[j*4]*xx.x + (float)qs[j*4+1]*xx.y + (float)qs[j*4+2]*xx.z + (float)qs[j*4+3]*xx.w); }
+        }
+    } else {
+        const uint4* w8 = (const uint4*)(w + (size_t)row * pc.K * 2u);
+        const float4* x4 = (const float4*)x;
+        for (unsigned k = tid; k < (pc.K >> 3); k += blockDim.x) {
+            const uint4 q = w8[k];
+            const float4 a = x4[2u * k];
+            const float4 b = x4[2u * k + 1u];
+            sum += __uint_as_float(q.x << 16) * a.x + __uint_as_float(q.x & 0xffff0000u) * a.y +
+                   __uint_as_float(q.y << 16) * a.z + __uint_as_float(q.y & 0xffff0000u) * a.w +
+                   __uint_as_float(q.z << 16) * b.x + __uint_as_float(q.z & 0xffff0000u) * b.y +
+                   __uint_as_float(q.w << 16) * b.z + __uint_as_float(q.w & 0xffff0000u) * b.w;
+        }
+    }
+    sum = zinc_block_reduce_sum(sum);
+    if (tid == 0) y[row] = sum;
+}
+
 // ---- dmmv_q4k_fast_dual — fuse two same-input Q4_K matvecs into ONE launch ----
 // Both weights (a0,a1) share input x and inner dim K; outputs go to y0,y1. Grid
 // is M0+M1 blocks: block bx<M0 computes row bx of a0→y0, else row bx-M0 of a1→y1.
@@ -5091,6 +5176,155 @@ extern "C" __global__ void dmmv_q4k_experts_dual(const unsigned* a_u32, const fl
             y_up[o] = su;
         }
     }
+}
+
+// One 16-lane share of a Q4_K superblock dot, in the lane layout and
+// arithmetic of dmmv_q4k_experts: `blk` is the superblock's u32 index, by0..by3
+// the lane's activations, q_off and shift from its lane id.
+__device__ __forceinline__ float zinc_q4k_part16(const unsigned* a_u32, unsigned blk, unsigned q_off, unsigned shift,
+                                                 float4 by0, float4 by1, float4 by2, float4 by3) {
+    unsigned dd = a_u32[blk];
+    float d = zinc_half_to_float((unsigned short)(dd & 0xFFFF));
+    float dm = zinc_half_to_float((unsigned short)(dd >> 16));
+    unsigned sc0 = a_u32[blk + 1u], sc1 = a_u32[blk + 2u], sc2 = a_u32[blk + 3u];
+    unsigned qs0 = a_u32[blk + 4u + (q_off >> 2)], qs1 = a_u32[blk + 4u + (q_off >> 2) + 16u];
+    unsigned s0 = sc0 >> shift, s1 = sc1 >> shift, s2 = sc2 >> shift;
+    float f0 = d * (float)(s0 & 0x3Fu), b0 = dm * (float)(s1 & 0x3Fu);
+    float f1 = d * (float)((s0 >> 8) & 0x3Fu), b1 = dm * (float)((s1 >> 8) & 0x3Fu);
+    float f2 = d * (float)((s2 & 0xFu) | ((s0 & 0xC0u) >> 2)), b2 = dm * (float)(((s2 & 0xF0u) >> 4) | ((s1 & 0xC0u) >> 2));
+    float f3 = d * (float)(((s2 >> 8) & 0xFu) | (((s0 >> 8) & 0xC0u) >> 2)), b3 = dm * (float)((((s2 >> 8) & 0xF0u) >> 4) | (((s1 >> 8) & 0xC0u) >> 2));
+    float sum = (f0*(float)(qs0&0xFu)-b0)*by0.x + (f0*(float)((qs0>>8)&0xFu)-b0)*by0.y + (f0*(float)((qs0>>16)&0xFu)-b0)*by0.z + (f0*(float)((qs0>>24)&0xFu)-b0)*by0.w;
+    sum += (f1*(float)((qs0>>4)&0xFu)-b1)*by1.x + (f1*(float)((qs0>>12)&0xFu)-b1)*by1.y + (f1*(float)((qs0>>20)&0xFu)-b1)*by1.z + (f1*(float)((qs0>>28)&0xFu)-b1)*by1.w;
+    sum += (f2*(float)(qs1&0xFu)-b2)*by2.x + (f2*(float)((qs1>>8)&0xFu)-b2)*by2.y + (f2*(float)((qs1>>16)&0xFu)-b2)*by2.z + (f2*(float)((qs1>>24)&0xFu)-b2)*by2.w;
+    sum += (f3*(float)((qs1>>4)&0xFu)-b3)*by3.x + (f3*(float)((qs1>>12)&0xFu)-b3)*by3.y + (f3*(float)((qs1>>20)&0xFu)-b3)*by3.z + (f3*(float)((qs1>>28)&0xFu)-b3)*by3.w;
+    return sum;
+}
+
+// ---- wave-per-row MoE decode (Qwen4) ------------------------------------------
+// The block-per-row kernels above spend a 64-thread block and a shared-memory
+// reduction on each 1-2 KB row; K = 512 down rows leave half its lanes idle.
+// Here one 32-lane wave owns a row (two 16-lane halves split its Q4_K
+// superblocks) and reduces with shuffles; eight waves share a 256-thread block.
+// The Q8_0 shared expert rides along as one more expert of the same width, so
+// a MoE layer takes two launches after the router instead of ten.
+
+// One lane's share of a Q8_0 dot over `nblk` 32-value blocks: four lanes per
+// block, eight values each, eight blocks per pass. `row` must be 2-byte aligned.
+__device__ __forceinline__ float zinc_q8_0_wave_part(const unsigned char* row, const float* x, unsigned nblk, unsigned lane) {
+    const unsigned sub = (lane & 3u) * 8u;
+    float sum = 0.0f;
+    for (unsigned b = lane >> 2; b < nblk; b += 8u) {
+        const unsigned char* blk = row + (size_t)b * 34u;
+        const float d = zinc_half_to_float(*(const unsigned short*)blk);
+        const unsigned short* q = (const unsigned short*)(blk + 2u + sub);
+        const unsigned short h0 = q[0], h1 = q[1], h2 = q[2], h3 = q[3];
+        const float4 x0 = *(const float4*)(x + b * 32u + sub), x1 = *(const float4*)(x + b * 32u + sub + 4u);
+        const float p = (float)(signed char)(h0 & 0xffu) * x0.x + (float)(signed char)(h0 >> 8) * x0.y +
+                        (float)(signed char)(h1 & 0xffu) * x0.z + (float)(signed char)(h1 >> 8) * x0.w +
+                        (float)(signed char)(h2 & 0xffu) * x1.x + (float)(signed char)(h2 >> 8) * x1.y +
+                        (float)(signed char)(h3 & 0xffu) * x1.z + (float)(signed char)(h3 >> 8) * x1.w;
+        sum += d * p;
+    }
+    return sum;
+}
+
+// M rows per expert, K inputs; slice_a/slice_b are the per-expert byte strides
+// of the two stacked weights; sh_rows is the shared expert's row count (0 for
+// none). K % 256 == 0 and n_used <= 8.
+struct ExpertsWavePush { unsigned M, K, slice_a, slice_b, n_used, sh_rows; };
+
+// act[e*M + row] = silu(gate_e[row] . x) * (up_e[row] . x) for each routed slot
+// e (expert ids[e], Q4_K). With sh_rows = M, also act[n_used*M + row] for the
+// Q8_0 shared expert, and gate_scalar[0] = sh_gi . x (F32) from one extra wave.
+// grid = ceil((n_used * M + sh_rows + (sh_rows != 0)) / 8).
+extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_gu_wave(
+    const unsigned* a_gate, const unsigned* a_up, const float* x, float* act, const unsigned* expert_ids,
+    const unsigned char* sh_gate, const unsigned char* sh_up, const float* sh_gi, float* gate_scalar, ExpertsWavePush pc) {
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned g = blockIdx.x * 8u + (threadIdx.x >> 5);
+    const unsigned routed = pc.n_used * pc.M;
+    float sg = 0.0f, su = 0.0f;
+    if (g < routed) {
+        const unsigned e = g / pc.M, row = g - e * pc.M;
+        const unsigned bpr = pc.K >> 8;
+        const unsigned id = expert_ids[e];
+        const unsigned ag = ((id * pc.slice_a) >> 2) + row * bpr * 36u;
+        const unsigned au = ((id * pc.slice_b) >> 2) + row * bpr * 36u;
+        const float4* xv = (const float4*)x;
+        const unsigned itid = lane & 15u, grp = lane >> 4;
+        const unsigned il = itid >> 2, ir = itid & 3u, v_im = il >> 1, v_in = il & 1u;
+        const unsigned l0 = 4u * (2u * ir + v_in);
+        const unsigned q_off = 32u * v_im + l0, y_loc = 64u * v_im + l0, shift = v_im * 16u;
+#pragma unroll 2
+        for (unsigned i = grp; i < bpr; i += 2u) {
+            const unsigned bidx = (i * 256u + y_loc) >> 2, bidx2 = (i * 256u + y_loc + 128u) >> 2;
+            const float4 by0 = xv[bidx], by1 = xv[bidx + 8u], by2 = xv[bidx2], by3 = xv[bidx2 + 8u];
+            sg += zinc_q4k_part16(a_gate, ag + i * 36u, q_off, shift, by0, by1, by2, by3);
+            su += zinc_q4k_part16(a_up, au + i * 36u, q_off, shift, by0, by1, by2, by3);
+        }
+    } else if (g < routed + pc.sh_rows) {
+        const size_t off = (size_t)(g - routed) * (pc.K >> 5) * 34u;
+        sg = zinc_q8_0_wave_part(sh_gate + off, x, pc.K >> 5, lane);
+        su = zinc_q8_0_wave_part(sh_up + off, x, pc.K >> 5, lane);
+    } else if (pc.sh_rows != 0u && g == routed + pc.sh_rows) {
+        for (unsigned k = lane * 4u; k < pc.K; k += 128u) {
+            const float4 w = *(const float4*)(sh_gi + k), v = *(const float4*)(x + k);
+            sg += w.x * v.x + w.y * v.y + w.z * v.z + w.w * v.w;
+        }
+        sg = zinc_warp_reduce_sum(sg);
+        if (lane == 0u) gate_scalar[0] = sg;
+        return;
+    } else {
+        return;
+    }
+    sg = zinc_warp_reduce_sum(sg);
+    su = zinc_warp_reduce_sum(su);
+    if (lane == 0u) act[g] = (sg / (1.0f + expf(-sg))) * su;
+}
+
+// y[row] += sum_e w_e * (down_e[row] . act[e*K ...]) over the routed slots
+// (expert ids[e], Q4_K, byte slice slice_a; w_e the routing weights after the
+// ids), plus sigmoid(gate_scalar[0]) * (sh_down[row] . act[n_used*K ...]) when
+// sh_rows != 0. Each wave owns one output row, so no atomics. grid = ceil(M / 8).
+extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_down_wave(
+    const unsigned* a_down, const float* act, float* y, const unsigned* routing, const unsigned char* sh_down,
+    const float* gate_scalar, ExpertsWavePush pc) {
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned row = blockIdx.x * 8u + (threadIdx.x >> 5);
+    if (row >= pc.M) return;
+    const unsigned bpr = pc.K >> 8;
+    const unsigned itid = lane & 15u, grp = lane >> 4;
+    const unsigned il = itid >> 2, ir = itid & 3u, v_im = il >> 1, v_in = il & 1u;
+    const unsigned l0 = 4u * (2u * ir + v_in);
+    const unsigned q_off = 32u * v_im + l0, y_loc = 64u * v_im + l0, shift = v_im * 16u;
+    // Every slot's loads are issued before any reduction.
+    float part[8];
+#pragma unroll
+    for (unsigned e = 0; e < 8u; ++e) {
+        part[e] = 0.0f;
+        if (e >= pc.n_used) continue;
+        const unsigned base = ((routing[e] * pc.slice_a) >> 2) + row * bpr * 36u;
+        const float4* xv = (const float4*)(act + (size_t)e * pc.K);
+        for (unsigned i = grp; i < bpr; i += 2u) {
+            const unsigned bidx = (i * 256u + y_loc) >> 2, bidx2 = (i * 256u + y_loc + 128u) >> 2;
+            part[e] += zinc_q4k_part16(a_down, base + i * 36u, q_off, shift, xv[bidx], xv[bidx + 8u], xv[bidx2], xv[bidx2 + 8u]);
+        }
+    }
+    float sh = 0.0f;
+    if (pc.sh_rows != 0u)
+        sh = zinc_q8_0_wave_part(sh_down + (size_t)row * (pc.K >> 5) * 34u, act + (size_t)pc.n_used * pc.K, pc.K >> 5, lane);
+    float sum = 0.0f;
+#pragma unroll
+    for (unsigned e = 0; e < 8u; ++e) {
+        if (e >= pc.n_used) break;
+        const float r = zinc_warp_reduce_sum(part[e]);
+        sum += __uint_as_float(routing[pc.n_used + e]) * r;
+    }
+    if (pc.sh_rows != 0u) {
+        sh = zinc_warp_reduce_sum(sh);
+        sum += (1.0f / (1.0f + expf(-gate_scalar[0]))) * sh;
+    }
+    if (lane == 0u) y[row] += sum;
 }
 
 extern "C" __global__ void dmmv_q5k_experts(const unsigned* a_u32, const float* x, float* y, const unsigned* expert_ids, ExpertsPush pc) {
@@ -12956,8 +13190,8 @@ extern "C" __global__ void qwen4_hc_combine(float* res, const float* out, const 
 // The inject values belong to the mixer that fed the block (`stride`, `rank`);
 // `w` is the next mixer's norm. Each block owns one (stream, token) row, so the
 // second pass reads back only its own writes. The arithmetic is that of
-// qwen4_hc_combine then qwen4_hc_norm, so with 256 threads the result is bit
-// for bit the same. grid = (hc, T).
+// qwen4_hc_combine then qwen4_hc_norm, so at the same block size the result
+// is bit for bit the same. grid = (hc, T).
 extern "C" __global__ void qwen4_hc_combine_norm(float* res, const float* out, const float* lo, const float* w, float* xn,
                                                  half* xn16, Qwen4HcPush pc) {
     const unsigned s = blockIdx.x;
