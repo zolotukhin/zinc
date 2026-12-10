@@ -34,6 +34,7 @@ const HcPush = extern struct { n: u32, hc: u32, rank: u32, stride: u32, eps: f32
 const PlePush = extern struct { n: u32, hc: u32, T: u32, kern: u32, dil: u32, eps: f32 };
 const CountPush = extern struct { n: u32 };
 const UpMixPush = extern struct { n: u32, hc: u32, rank: u32, stride: u32, wtype: u32 };
+const HcUpMixWmmaPush = extern struct { n: u32, T: u32, rank: u32 };
 const QsaKeyPush = extern struct { dim: u32, base: u32, T: u32, g0: u32, kpool: u32, rope_half: u32, eps: f32 };
 const QsaQPush = extern struct { dim: u32, base: u32, rope_half: u32, eps: f32 };
 const QsaScorePush = extern struct { t0: u32, base: u32, heads: u32, stride: u32, kpool: u32, n_top: u32, scale: f32 };
@@ -64,6 +65,7 @@ const Pipes = struct {
     ple_conv: CudaPipeline,
     bf16_to_f32: CudaPipeline,
     hc_up_mix: CudaPipeline,
+    hc_up_mix_wmma: CudaPipeline,
     hc_combine_norm: CudaPipeline,
     qsa_store: CudaPipeline,
     qsa_pool: CudaPipeline,
@@ -154,6 +156,9 @@ pub const Scratch = struct {
     /// Residual streams, `hc * n` values per token, stream-major.
     res: CudaBuffer,
     xn: CudaBuffer,
+    /// 1/rms of each (token, stream) row, written instead of an F32 `xn`
+    /// when the mixer recomputes it (see `xn32`).
+    rinv: CudaBuffer = no_buffer,
     gate: CudaBuffer,
     /// Down projection output: `rank` low-rank values, then `hc` inject values.
     lo: CudaBuffer,
@@ -173,6 +178,9 @@ pub const Scratch = struct {
     /// The last grouped norm also wrote `xn` to the forward pass's F16
     /// activation buffer.
     xn16: bool = false,
+    /// The last grouped norm wrote the F32 `xn`; otherwise only `rinv`, and
+    /// the mixer must read its input from F16 copies and recompute `xn`.
+    xn32: bool = true,
 
     /// Allocate through `maker.createBuffer`. With `owned`, a partial set is
     /// released on failure; otherwise `maker` (the init guard) owns that cleanup.
@@ -183,6 +191,7 @@ pub const Scratch = struct {
         errdefer if (owned) sc.destroy() else if (sc.ple_host.len != 0) buffer.freeHost(sc.ple_host);
         sc.res = try maker.createBuffer(c * hn * f4);
         sc.xn = try maker.createBuffer(c * hn * f4);
+        sc.rinv = try maker.createBuffer(c * layout.hc * f4);
         sc.gate = try maker.createBuffer(c * hn * f4);
         sc.lo = try maker.createBuffer(c * (layout.hc_rank + layout.hc) * f4);
         sc.lo_act = try maker.createBuffer(c * layout.hc_rank * f4);
@@ -198,7 +207,7 @@ pub const Scratch = struct {
     }
 
     fn destroy(self: *Scratch) void {
-        inline for (.{ &self.res, &self.xn, &self.gate, &self.lo, &self.lo_act, &self.ple_emb, &self.ple_key, &self.ple_value, &self.ple_gate, &self.ple_normed }) |b| buffer.freeBuffer(b);
+        inline for (.{ &self.res, &self.xn, &self.rinv, &self.gate, &self.lo, &self.lo_act, &self.ple_emb, &self.ple_key, &self.ple_value, &self.ple_gate, &self.ple_normed }) |b| buffer.freeBuffer(b);
         if (self.ple_host.len != 0) buffer.freeHost(self.ple_host);
         self.ple_host = &.{};
     }
@@ -246,6 +255,7 @@ pub const State = struct {
             .ple_conv = try guard.createPipeline(src, "qwen4_ple_conv"),
             .bf16_to_f32 = try guard.createPipeline(src, "bf16_to_f32"),
             .hc_up_mix = try guard.createPipeline(src, "qwen4_hc_up_mix"),
+            .hc_up_mix_wmma = try guard.createPipeline(src, "qwen4_hc_up_mix_wmma"),
             .hc_combine_norm = try guard.createPipeline(src, "qwen4_hc_combine_norm"),
             .qsa_store = try guard.createPipeline(src, "qwen4_qsa_store_keys"),
             .qsa_pool = try guard.createPipeline(src, "qwen4_qsa_pool"),
@@ -516,6 +526,7 @@ pub const State = struct {
         sc.last = null;
         sc.xn_for = null;
         sc.xn16 = false;
+        sc.xn32 = true;
         const push = self.hcPush(0);
         cmd.dispatch(&self.pipes.hc_init, .{ ceilDiv(self.n, 256), T, 1 }, .{ 256, 1, 1 }, &.{ x, &sc.res }, &push, @sizeOf(HcPush), 0);
     }
@@ -529,18 +540,25 @@ pub const State = struct {
         const rank = self.layout.hc_rank;
         const stride: u32 = if (mixer == .head) rank else rank + self.layout.hc;
         const push = self.hcPush(stride);
-        const prenormed = if (sc.xn_for) |r| r.L == L and r.mixer == mixer else false;
+        const wmma = self.upMixWmma(fwd, cmd, T, tensors, stride);
+        // A fused combine already normalized the streams, writing the F32
+        // xn unless this mixer's projections read neither it nor `gate`.
+        const prenormed = if (sc.xn_for) |r| r.L == L and r.mixer == mixer and (sc.xn32 or wmma) else false;
         if (!prenormed) {
             const half = fwd.halfActivations(T);
             var np = push;
-            np.f16_out = @intFromBool(half != null);
-            cmd.dispatch(&self.pipes.hc_norm, .{ self.layout.hc, T, 1 }, .{ hc_norm_threads, 1, 1 }, &.{ &sc.res, &tensors.norm.gpu_buffer, &sc.xn, half orelse &sc.xn }, &np, @sizeOf(HcPush), 0);
+            np.f16_out = self.normOut(half != null, wmma);
+            cmd.dispatch(&self.pipes.hc_norm, .{ self.layout.hc, T, 1 }, .{ hc_norm_threads, 1, 1 }, &.{ &sc.res, &tensors.norm.gpu_buffer, &sc.xn, half orelse &sc.xn, &sc.rinv }, &np, @sizeOf(HcPush), 0);
             sc.xn16 = half != null;
+            sc.xn32 = np.f16_out & 2 == 0;
         }
         sc.xn_for = null;
         sc.last = .{ .L = L, .mixer = mixer };
         fwd.act16_ready = sc.xn16;
+        // The up projection below writes `gate`; until then it is free.
+        fwd.splitk_scratch = &sc.gate;
         fwd.projDispatch(cmd, tensors.down, &sc.xn, &sc.lo, stride, hn, T);
+        fwd.splitk_scratch = null;
         fwd.act16_ready = false;
         if (self.fused_up_mix and T <= up_mix_max_t and rank == 256) {
             const wtype: ?u32 = switch (tensors.up.info.type_) {
@@ -555,6 +573,16 @@ pub const State = struct {
             }
         }
         cmd.dispatch(&self.pipes.hc_lo, .{ ceilDiv(stride, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &sc.lo, &sc.lo_act }, &push, @sizeOf(HcPush), 0);
+        // Prefill on the matrix cores: the up GEMM and the mix in one kernel,
+        // from the F16 copies of the weight and the low-rank activations.
+        if (wmma) {
+            // The cache made the copy in upMixWmma; this lookup is a hit.
+            const w16 = fwd.halfWeight(cmd, tensors.up, hn, rank).?;
+            fwd.act16Prepare(cmd, &sc.lo_act, T * rank);
+            const p = HcUpMixWmmaPush{ .n = self.n, .T = T, .rank = rank };
+            cmd.dispatch(&self.pipes.hc_up_mix_wmma, .{ self.n / 128, ceilDiv(T, 32), 1 }, .{ 256, 1, 1 }, &.{ w16, fwd.halfActivations(T).?, &sc.res, &sc.rinv, &tensors.norm.gpu_buffer, out, acc }, &p, @sizeOf(HcUpMixWmmaPush), 0);
+            return;
+        }
         fwd.projDispatch(cmd, tensors.up, &sc.lo_act, &sc.gate, hn, rank, T);
         cmd.dispatch(&self.pipes.hc_mix, .{ ceilDiv(self.n, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &sc.xn, &sc.gate, out, acc }, &push, @sizeOf(HcPush), 0);
     }
@@ -574,15 +602,35 @@ pub const State = struct {
         sc.last = null;
         var push = self.hcPush(self.layout.hc_rank + self.layout.hc);
         if (next) |nx| {
-            const norm = self.mixerTensors(nx.L, nx.mixer).norm;
+            const tensors = self.mixerTensors(nx.L, nx.mixer);
             const half = fwd.halfActivations(T);
-            push.f16_out = @intFromBool(half != null);
-            cmd.dispatch(&self.pipes.hc_combine_norm, .{ self.layout.hc, T, 1 }, .{ hc_norm_threads, 1, 1 }, &.{ &sc.res, hidden, &sc.lo, &norm.gpu_buffer, &sc.xn, half orelse &sc.xn }, &push, @sizeOf(HcPush), 0);
+            push.f16_out = self.normOut(half != null, self.upMixWmma(fwd, cmd, T, tensors, push.stride));
+            cmd.dispatch(&self.pipes.hc_combine_norm, .{ self.layout.hc, T, 1 }, .{ hc_norm_threads, 1, 1 }, &.{ &sc.res, hidden, &sc.lo, &tensors.norm.gpu_buffer, &sc.xn, half orelse &sc.xn, &sc.rinv }, &push, @sizeOf(HcPush), 0);
             sc.xn_for = nx;
             sc.xn16 = half != null;
+            sc.xn32 = push.f16_out & 2 == 0;
             return;
         }
         cmd.dispatch(&self.pipes.hc_combine, .{ ceilDiv(self.n, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &sc.res, hidden, &sc.lo }, &push, @sizeOf(HcPush), 0);
+    }
+
+    /// Whether a mixer of `T` tokens runs qwen4_hc_up_mix_wmma. It does when
+    /// both of its projections read F16 copies (made here if missing) of
+    /// their inputs and weights; then nothing reads the F32 `xn`.
+    /// `stride` is the down projection's width (rank, plus hc inject values
+    /// for a layer mixer).
+    fn upMixWmma(self: *const State, fwd: anytype, cmd: *command.CudaCommand, T: u32, tensors: MixerTensors, stride: u32) bool {
+        const rank = self.layout.hc_rank;
+        if (T <= up_mix_max_t or self.layout.hc != 4 or self.n % 128 != 0 or rank % 64 != 0 or !hcUpMixWmmaOn()) return false;
+        if (fwd.halfActivations(T) == null) return false;
+        const hn = self.layout.hc * self.n;
+        return fwd.projReadsAct16Only(cmd, tensors.down, stride, hn, T) and fwd.halfWeight(cmd, tensors.up, hn, rank) != null;
+    }
+
+    /// The grouped norms' `f16_out` bits (see Qwen4HcPush in kernels.cu).
+    fn normOut(self: *const State, half: bool, wmma: bool) u32 {
+        _ = self;
+        return @as(u32, @intFromBool(half)) | (@as(u32, @intFromBool(half and wmma)) << 1);
     }
 
     /// Prefill scratch for split-K partials of `floats` values: the batch
@@ -695,6 +743,13 @@ fn ceilDiv(a: u32, b: u32) u32 {
 /// use the same count so the fused and separate paths reduce in the same order;
 /// 1024 shortens the decode passes, where only hc blocks run.
 const hc_norm_threads: u32 = 1024;
+
+/// ZINC_QWEN4_UP_MIX_WMMA=0 runs a prefill mixer's up projection as a hipBLAS
+/// GEMM followed by qwen4_hc_mix instead of qwen4_hc_up_mix_wmma (ROCm only:
+/// halfActivations is null elsewhere).
+fn hcUpMixWmmaOn() bool {
+    return envOn("ZINC_QWEN4_UP_MIX_WMMA");
+}
 
 /// Default-on switch: only "0" turns it off.
 fn envOn(name: []const u8) bool {

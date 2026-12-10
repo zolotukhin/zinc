@@ -8194,7 +8194,18 @@ __device__ __forceinline__ void zinc_gemm_q45k_experts_grouped_i8(
 // shared because every output-row warp consumes it; row scales stay in a small
 // shared tile because WMMA accumulator lanes do not own their input-fragment row.
 // On gfx12 this cuts LDS from about 41 KiB to 6.25 KiB.
-template <unsigned NFRAG>
+// V2 cuts latency, the bound at Qwen4's ~47 routes per expert (Q4_K gate, up
+// and down 292 -> 270 ms of a 1500-token prefill, about -8%):
+// - a superblock's weight words load into registers at its start (two groups
+//   share each 16 bytes, low and high nibbles), overlapping the scale setup
+//   and the activation staging instead of stalling each group's WMMAs;
+// - each thread's activation-staging sources resolve once per block, not
+//   once per K plane;
+// - the min term, the sum over groups of (-dmin * m)[row][g] * s[token][g],
+//   is a product of F16 operands, so it runs as one F16 WMMA per 128 K
+//   instead of an FMA per output and group.
+// Block = 256 threads.
+template <unsigned NFRAG, bool V2 = false>
 __device__ __forceinline__ void zinc_gemm_q4k_experts_grouped_i8_direct(
     const unsigned* __restrict__ a_u32,
     const unsigned char* __restrict__ A_q8,
@@ -8232,8 +8243,39 @@ __device__ __forceinline__ void zinc_gemm_q4k_experts_grouped_i8_direct(
     const unsigned row = m0 + wr;
     const unsigned wk = (lane >> 4) * 4u;
 
+    // V2: each thread's activation-staging sources, the same in every K
+    // plane (word offset within a plane, or INV).
+    constexpr unsigned NST = (NFRAG * 16u * 36u + 255u) / 256u;
+    unsigned soff[V2 ? NST : 1u];
+    if constexpr (V2) {
+        #pragma unroll
+        for (unsigned i = 0; i < NST; ++i) {
+            const unsigned l = i * 256u + tid;
+            soff[i] = INV;
+            if (l < BT * B_STRIDE) {
+                const unsigned local_t = l / B_STRIDE;
+                const unsigned word = l - local_t * B_STRIDE;
+                const unsigned packed = order[t0 + local_t];
+                if (packed != INV) {
+                    const unsigned tok = packed >> 16;
+                    const unsigned slot = packed & 0xFFFFu;
+                    const unsigned src_row = pc.route_stride != 0u ? tok * pc.route_stride + slot : tok;
+                    soff[i] = src_row * B_STRIDE + word;
+                }
+            }
+        }
+    }
+
     for (unsigned sb = 0; sb < nsuper; ++sb) {
         const unsigned blk = a0 + row * bpr * 36u + sb * 36u;
+        uint4 qw[4];
+        if constexpr (V2) {
+            #pragma unroll
+            for (unsigned j = 0; j < 4u; ++j) {
+                qw[j] = make_uint4(0u, 0u, 0u, 0u);
+                if (row < pc.M) qw[j] = *(const uint4*)(a_u32 + blk + 4u + j * 8u + wk);
+            }
+        }
 
         // Two lanes per output row expand the eight (scale,-min) pairs. These
         // are consumed according to accumulator-row ownership after WMMA.
@@ -8268,6 +8310,14 @@ __device__ __forceinline__ void zinc_gemm_q4k_experts_grouped_i8_direct(
 
         #pragma unroll
         for (int ah = 0; ah < 2; ++ah) {
+            if constexpr (V2) {
+                const int* plane = (const int*)A_q8 + (size_t)(sb * 2u + (unsigned)ah) * pc.T * B_STRIDE;
+                #pragma unroll
+                for (unsigned i = 0; i < NST; ++i) {
+                    const unsigned l = i * 256u + tid;
+                    if (l < BT * B_STRIDE) Btile[l] = soff[i] != INV ? plane[soff[i]] : 0;
+                }
+            } else
             #pragma unroll
             for (unsigned l0 = 0u; l0 < BT * B_STRIDE; l0 += blockDim.x) {
                 const unsigned l = l0 + tid;
@@ -8296,7 +8346,10 @@ __device__ __forceinline__ void zinc_gemm_q4k_experts_grouped_i8_direct(
                 const unsigned src_word = (p >> 4) * 8u + (p & 7u);
                 const bool high = (p & 8u) != 0u;
                 unsigned q0 = 0u, q1 = 0u, q2 = 0u, q3 = 0u;
-                if (row < pc.M) {
+                if constexpr (V2) {
+                    const uint4 q = (ag & 2) ? qw[(unsigned)ah * 2u + 1u] : qw[(unsigned)ah * 2u];
+                    q0 = q.x; q1 = q.y; q2 = q.z; q3 = q.w;
+                } else if (row < pc.M) {
                     q0 = a_u32[blk + 4u + src_word];
                     q1 = a_u32[blk + 5u + src_word];
                     q2 = a_u32[blk + 6u + src_word];
@@ -8329,8 +8382,34 @@ __device__ __forceinline__ void zinc_gemm_q4k_experts_grouped_i8_direct(
                         const unsigned ri = wid * 16u + (lane >> 4) * 8u + (unsigned)l;
                         const float2 dmA = __half22float2(Adm[ri * 8u + g]);
                         accum[jt * 8u + (unsigned)l] += dmA.x * dsB.x * (float)cv[l];
-                        accum[jt * 8u + (unsigned)l] += dmA.y * dsB.y;
+                        if constexpr (!V2) accum[jt * 8u + (unsigned)l] += dmA.y * dsB.y;
                     }
+                }
+            }
+            if constexpr (V2) {
+                // K = this half's four groups; lanes 16-31 hold K 8-15, all zero.
+                typedef _Float16 zinc_v2_h8 __attribute__((ext_vector_type(8)));
+                typedef float zinc_v2_f8 __attribute__((ext_vector_type(8)));
+                zinc_v2_h8 am = {};
+                if (lane < 16u) {
+                    #pragma unroll
+                    for (unsigned ag = 0; ag < 4u; ++ag)
+                        am[ag] = (_Float16)__high2float(Adm[(wid * 16u + lane) * 8u + (unsigned)ah * 4u + ag]);
+                }
+                #pragma unroll
+                for (unsigned jt = 0; jt < NFRAG; ++jt) {
+                    zinc_v2_h8 bm = {};
+                    if (lane < 16u) {
+                        #pragma unroll
+                        for (unsigned ag = 0; ag < 4u; ++ag)
+                            bm[ag] = (_Float16)__high2float(Bds[(jt * 16u + lane) * B_STRIDE + ag]);
+                    }
+                    zinc_v2_f8 c;
+                    #pragma unroll
+                    for (unsigned l = 0; l < 8u; ++l) c[l] = accum[jt * 8u + l];
+                    c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(am, bm, c);
+                    #pragma unroll
+                    for (unsigned l = 0; l < 8u; ++l) accum[jt * 8u + l] = c[l];
                 }
             }
             __syncthreads();
@@ -8364,6 +8443,18 @@ extern "C" __global__ __launch_bounds__(256, 2) void gemm_q4k_experts_grouped_i8
     const unsigned* a, const unsigned char* xq, const unsigned* order,
     const unsigned* tile_expert, float* y, GroupedI8Push pc) {
     zinc_gemm_q4k_experts_grouped_i8_direct<4u>(a, xq, order, tile_expert, y, pc);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void gemm_q4k_experts_grouped_i8_direct_v2(
+    const unsigned* a, const unsigned char* xq, const unsigned* order,
+    const unsigned* tile_expert, float* y, GroupedI8Push pc) {
+    zinc_gemm_q4k_experts_grouped_i8_direct<4u, true>(a, xq, order, tile_expert, y, pc);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void gemm_q4k_experts_grouped_i8_t16_direct_v2(
+    const unsigned* a, const unsigned char* xq, const unsigned* order,
+    const unsigned* tile_expert, float* y, GroupedI8Push pc) {
+    zinc_gemm_q4k_experts_grouped_i8_direct<1u, true>(a, xq, order, tile_expert, y, pc);
 }
 
 extern "C" __global__ __launch_bounds__(256, 2) void gemm_q4k_experts_grouped_i8_t16(
@@ -8909,6 +9000,8 @@ extern "C" __global__ void gemm_q4k_experts_grouped_i8() {}
 extern "C" __global__ void gemm_q4k_experts_grouped_i8_direct() {}
 extern "C" __global__ void gemm_q4k_experts_grouped_i8_t16() {}
 extern "C" __global__ void gemm_q4k_experts_grouped_i8_t16_direct() {}
+extern "C" __global__ void gemm_q4k_experts_grouped_i8_direct_v2() {}
+extern "C" __global__ void gemm_q4k_experts_grouped_i8_t16_direct_v2() {}
 extern "C" __global__ void gemm_q4k_experts_grouped_i8_t16_m64() {}
 extern "C" __global__ void gemm_q4k_experts_grouped_i8_t16_m32() {}
 extern "C" __global__ void gemm_q5k_experts_grouped_i8() {}
@@ -13107,6 +13200,9 @@ extern "C" __global__ void bf16_to_f16(const unsigned short* src, half* dst, Qwe
 }
 
 // f16_out: the grouped norms also write xn as F16 for the prefill half GEMM.
+// f16_out bit 0: the grouped norms also write xn as F16 (xn16). Bit 1: they
+// write no F32 xn, only each row's 1/rms to rinv[t * hc + s], from which
+// qwen4_hc_up_mix_wmma recomputes xn bit for bit.
 struct Qwen4HcPush { unsigned n, hc, rank, stride; float eps; unsigned f16_out; };
 
 // The residual streams start as hc copies of the embedding. grid = (ceil(n/256), T).
@@ -13121,7 +13217,7 @@ extern "C" __global__ void qwen4_hc_init(const float* x, float* res, Qwen4HcPush
 
 // Grouped RMSNorm: each stream is normalized on its own and scaled by its own
 // gamma slice (the converter already folded gamma to 1 + w). grid = (hc, T).
-extern "C" __global__ void qwen4_hc_norm(const float* res, const float* w, float* xn, half* xn16, Qwen4HcPush pc) {
+extern "C" __global__ void qwen4_hc_norm(const float* res, const float* w, float* xn, half* xn16, float* rinv_out, Qwen4HcPush pc) {
     const unsigned s = blockIdx.x;
     const size_t base = (size_t)blockIdx.y * pc.hc * pc.n + (size_t)s * pc.n;
     float ss = 0.0f;
@@ -13131,10 +13227,12 @@ extern "C" __global__ void qwen4_hc_norm(const float* res, const float* w, float
     }
     ss = zinc_block_reduce_sum_all(ss);
     const float rinv = rsqrtf(ss / (float)pc.n + pc.eps);
+    const bool f32_out = (pc.f16_out & 2u) == 0u;
+    if (!f32_out && threadIdx.x == 0) rinv_out[(size_t)blockIdx.y * pc.hc + s] = rinv;
     for (unsigned i = threadIdx.x; i < pc.n; i += blockDim.x) {
         const float v = (res[base + i] * rinv) * w[s * pc.n + i];
-        xn[base + i] = v;
-        if (pc.f16_out != 0u) xn16[base + i] = __float2half(v);
+        if (f32_out) xn[base + i] = v;
+        if ((pc.f16_out & 1u) != 0u) xn16[base + i] = __float2half(v);
     }
 }
 
@@ -13193,7 +13291,7 @@ extern "C" __global__ void qwen4_hc_combine(float* res, const float* out, const 
 // qwen4_hc_combine then qwen4_hc_norm, so at the same block size the result
 // is bit for bit the same. grid = (hc, T).
 extern "C" __global__ void qwen4_hc_combine_norm(float* res, const float* out, const float* lo, const float* w, float* xn,
-                                                 half* xn16, Qwen4HcPush pc) {
+                                                 half* xn16, float* rinv_out, Qwen4HcPush pc) {
     const unsigned s = blockIdx.x;
     const size_t t = blockIdx.y;
     const size_t base = t * pc.hc * pc.n + (size_t)s * pc.n;
@@ -13208,12 +13306,104 @@ extern "C" __global__ void qwen4_hc_combine_norm(float* res, const float* out, c
     }
     ss = zinc_block_reduce_sum_all(ss);
     const float rinv = rsqrtf(ss / (float)pc.n + pc.eps);
+    const bool f32_out = (pc.f16_out & 2u) == 0u;
+    if (!f32_out && threadIdx.x == 0) rinv_out[t * pc.hc + s] = rinv;
     for (unsigned i = threadIdx.x; i < pc.n; i += blockDim.x) {
         const float v = (res[base + i] * rinv) * w[s * pc.n + i];
-        xn[base + i] = v;
-        if (pc.f16_out != 0u) xn16[base + i] = __float2half(v);
+        if (f32_out) xn[base + i] = v;
+        if ((pc.f16_out & 1u) != 0u) xn16[base + i] = __float2half(v);
     }
 }
+
+#ifdef ZINC_ROCM
+// Prefill twin of qwen4_hc_up_mix. The up projection runs on the matrix cores
+// (F16 inputs, F32 accumulation, like the hipBLAS GEMM it replaces) and the
+// mix follows in registers, so the hc x n gate values of a token never reach
+// memory:
+//   gate[t][s*n+i] = w16[s*n+i] . act16[t]
+//   mixed[t][i] = mean_s(xn[t][s*n+i] * sigmoid(gate[t][s*n+i])); acc[t][i] = 0
+// w16 = [4*n, rank] F16, act16 = [T, rank] F16 (silu of the low-rank values).
+// xn is not read but recomputed from the residual streams as the grouped norm
+// computed it, (res * rinv[t * 4 + s]) * wn, so its F32 copy is never stored.
+// A wave owns 16 values of i and 32 tokens for all four streams; eight waves
+// share a block. hc == 4, n % 128 == 0, rank % 64 == 0.
+// grid = (n / 128, ceil(T / 32)), block = 256.
+struct HcUpMixWmmaPush { unsigned n, T, rank; };
+extern "C" __global__ __launch_bounds__(256) void qwen4_hc_up_mix_wmma(
+    const half* __restrict__ w16, const half* __restrict__ act16, const float* __restrict__ res,
+    const float* __restrict__ rinv, const float* __restrict__ wn, float* __restrict__ mixed, float* __restrict__ acc,
+    HcUpMixWmmaPush pc) {
+    typedef _Float16 zinc_h8 __attribute__((ext_vector_type(8)));
+    typedef float zinc_f8 __attribute__((ext_vector_type(8)));
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned r = lane & 15u;
+    // Any K order gives the same sum, so each lane takes 32 consecutive K of
+    // every 64 (lanes 16-31 the second 32) and feeds them to four WMMAs:
+    // whole cache lines per row instead of 16 bytes of one per step.
+    const unsigned kh = (lane >> 4) * 32u;
+    const unsigned i0 = blockIdx.x * 128u + (threadIdx.x >> 5) * 16u;
+    const unsigned ta = blockIdx.y * 32u + r, tb = ta + 16u;
+    const bool va = ta < pc.T, vb = tb < pc.T;
+    const _Float16* wr = (const _Float16*)w16 + (size_t)(i0 + r) * pc.rank + kh;
+    const size_t wstream = (size_t)pc.n * pc.rank;
+    const _Float16* aa = (const _Float16*)act16 + (size_t)(va ? ta : 0u) * pc.rank + kh;
+    const _Float16* ab = (const _Float16*)act16 + (size_t)(vb ? tb : 0u) * pc.rank + kh;
+    zinc_f8 c[4][2];
+#pragma unroll
+    for (unsigned s = 0; s < 4u; ++s) { c[s][0] = (zinc_f8){}; c[s][1] = (zinc_f8){}; }
+    const zinc_h8 zero8 = {};
+    for (unsigned k = 0; k < pc.rank; k += 64u) {
+        zinc_h8 b0[4], b1[4];
+#pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) {
+            b0[j] = va ? *(const zinc_h8*)(aa + k + 8u * j) : zero8;
+            b1[j] = vb ? *(const zinc_h8*)(ab + k + 8u * j) : zero8;
+        }
+#pragma unroll
+        for (unsigned s = 0; s < 4u; ++s) {
+            zinc_h8 a[4];
+#pragma unroll
+            for (unsigned j = 0; j < 4u; ++j) a[j] = *(const zinc_h8*)(wr + s * wstream + k + 8u * j);
+#pragma unroll
+            for (unsigned j = 0; j < 4u; ++j) {
+                c[s][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a[j], b0[j], c[s][0]);
+                c[s][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a[j], b1[j], c[s][1]);
+            }
+        }
+    }
+    // A lane holds token column r of each tile and rows (lane >> 4) * 8 + l.
+    const unsigned ib = i0 + (lane >> 4) * 8u;
+#pragma unroll
+    for (unsigned f = 0; f < 2u; ++f) {
+        const unsigned t = f == 0u ? ta : tb;
+        if (t >= pc.T) continue;
+        const float* rr = res + (size_t)t * 4u * pc.n + ib;
+        float sum[8];
+#pragma unroll
+        for (unsigned l = 0; l < 8u; ++l) sum[l] = 0.0f;
+#pragma unroll
+        for (unsigned s = 0; s < 4u; ++s) {
+            const float ri = rinv[(size_t)t * 4u + s];
+            const float4 r0 = *(const float4*)(rr + s * pc.n), r1 = *(const float4*)(rr + s * pc.n + 4u);
+            const float4 w0 = *(const float4*)(wn + s * pc.n + ib), w1 = *(const float4*)(wn + s * pc.n + ib + 4u);
+            const float xv[8] = { (r0.x * ri) * w0.x, (r0.y * ri) * w0.y, (r0.z * ri) * w0.z, (r0.w * ri) * w0.w,
+                                  (r1.x * ri) * w1.x, (r1.y * ri) * w1.y, (r1.z * ri) * w1.z, (r1.w * ri) * w1.w };
+#pragma unroll
+            for (unsigned l = 0; l < 8u; ++l) sum[l] += xv[l] * (1.0f / (1.0f + expf(-c[s][f][l])));
+        }
+        float* mo = mixed + (size_t)t * pc.n + ib;
+        *(float4*)mo = make_float4(sum[0] * 0.25f, sum[1] * 0.25f, sum[2] * 0.25f, sum[3] * 0.25f);
+        *(float4*)(mo + 4u) = make_float4(sum[4] * 0.25f, sum[5] * 0.25f, sum[6] * 0.25f, sum[7] * 0.25f);
+        if (acc) {
+            float* ao = acc + (size_t)t * pc.n + ib;
+            *(float4*)ao = make_float4(0.f, 0.f, 0.f, 0.f);
+            *(float4*)(ao + 4u) = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    }
+}
+#else
+extern "C" __global__ void qwen4_hc_up_mix_wmma() {}
+#endif
 
 // Fused mixer tail for small token counts, replacing qwen4_hc_lo, the up
 // projection and qwen4_hc_mix: act = silu(lo[0:rank] / hc); gate = W_up[s*n + i]

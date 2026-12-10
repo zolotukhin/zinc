@@ -543,6 +543,8 @@ const Pipelines = struct {
     gemm_q4k_experts_grouped_i8_direct: CudaPipeline,
     gemm_q4k_experts_grouped_i8_t16: CudaPipeline,
     gemm_q4k_experts_grouped_i8_t16_direct: CudaPipeline,
+    gemm_q4k_experts_grouped_i8_direct_v2: CudaPipeline, // latency-tuned direct-A (ZINC_MOE_DIRECT_V2)
+    gemm_q4k_experts_grouped_i8_t16_direct_v2: CudaPipeline,
     gemm_q4k_experts_grouped_i8_t16_m64: CudaPipeline,
     gemm_q4k_experts_grouped_i8_t16_m32: CudaPipeline,
     gemm_q5k_experts_grouped_i8: CudaPipeline,
@@ -1100,6 +1102,14 @@ pub const ForwardCuda = struct {
     /// Set by a Qwen4 mixer for its next projection only: the batch `act_f16`
     /// already holds that projection's input, so skip the F16 conversion.
     act16_ready: bool = false,
+    /// Within an act16 scope (see beginAct16Scope), the buffer whose F16
+    /// copy `act_f16` holds, and its length; 0 when none.
+    act16_src: usize = 0,
+    act16_n: u32 = 0,
+    act16_scope: bool = false,
+    /// Set by a Qwen4 mixer around its down projection: free F32 scratch
+    /// that lets a narrow, long-K hipBLAS GEMM split K (hgemmAct16).
+    splitk_scratch: ?*const CudaBuffer = null,
     w_f16_cache_cap: usize = 8 * 1024 * 1024 * 1024,
     serve_wcache_cap: usize = 24 * 1024 * 1024 * 1024,
 
@@ -1294,6 +1304,8 @@ pub const ForwardCuda = struct {
         pipes.gemm_q4k_experts_grouped_i8_direct = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_i8_direct");
         pipes.gemm_q4k_experts_grouped_i8_t16 = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_i8_t16");
         pipes.gemm_q4k_experts_grouped_i8_t16_direct = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_i8_t16_direct");
+        pipes.gemm_q4k_experts_grouped_i8_direct_v2 = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_i8_direct_v2");
+        pipes.gemm_q4k_experts_grouped_i8_t16_direct_v2 = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_i8_t16_direct_v2");
         pipes.gemm_q4k_experts_grouped_i8_t16_m64 = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_i8_t16_m64");
         pipes.gemm_q4k_experts_grouped_i8_t16_m32 = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_i8_t16_m32");
         pipes.gemm_q5k_experts_grouped_i8 = try init_guard.createPipeline(src.ptr, "gemm_q5k_experts_grouped_i8");
@@ -3151,6 +3163,7 @@ pub const ForwardCuda = struct {
         var cmd = try command.beginCommand(ctx);
         const wq_uses_q8 = self.prefillUsesQ8(wq, 2 * d.q_dim, T);
         const norm_q8_ready = self.blockInputPrefill(&cmd, L, "attn_norm.weight", .attn, T, b, &b.norm, wq_uses_q8);
+        self.beginAct16Scope();
         self.gemmDispatchPrefillImpl(&cmd, wq, &b.norm, &b.qfull, 2 * d.q_dim, d.n_embd, T, norm_q8_ready);
         const reuse_q8_qk = prefillQ8ReuseOn() and
             wq_uses_q8 and self.prefillUsesQ8(wk, d.kv_dim, T);
@@ -3163,6 +3176,7 @@ pub const ForwardCuda = struct {
             const reuse_q8_qkv = reuse_q8_qk and self.prefillUsesQ8(wv, d.kv_dim, T);
             self.gemmDispatchPrefillImpl(&cmd, wv, &b.norm, &b.v, d.kv_dim, d.n_embd, T, reuse_q8_qkv);
         }
+        self.endAct16Scope();
         // Qwen4 QSA: index these tokens' keys and select blocks for the
         // tokens past the indexer budget.
         const qsa = if (self.q4) |*state| state.qsaDispatch(self, &cmd, L, &b.norm, T, base_position, &self.inv_freq, d.rope_dim) else false;
@@ -3294,6 +3308,7 @@ pub const ForwardCuda = struct {
             wqkv_uses_q8 and self.prefillUsesQ8(wz, d.d_inner, T);
         const use_spec_qkv_z_pair = self.use_spec_btok and T >= 2 and T <= mtp_max_verify and mtpQ8TypeOn(0) and reuse_q8_qkv_z and
             wqkv.info.type_ == .q4_k and wz.info.type_ == .q4_k;
+        self.beginAct16Scope();
         if (use_spec_qkv_z_pair) {
             self.dmmvQ4PairQ8Spec(&cmd, &wqkv.gpu_buffer, &wz.gpu_buffer, &b.qkv, &b.z, d.conv_channels, d.d_inner, d.n_embd, T);
         } else {
@@ -3315,6 +3330,7 @@ pub const ForwardCuda = struct {
             self.gemmDispatchPrefill(&cmd, walpha, &b.norm, &b.alpha, d.dt_rank, d.n_embd, T);
             self.gemmDispatchPrefill(&cmd, wbeta, &b.norm, &b.beta, d.dt_rank, d.n_embd, T);
         }
+        self.endAct16Scope();
         const conv = ConvBatchPush{ .conv_channels = d.conv_channels, .d_conv = d.d_conv, .kernel_is_f16 = boolU32(wconv.info.type_ == .f16), .n_tok = T, .state_offset = self.conv_off[L] };
         if (self.capture_spec_state) {
             cmd.dispatch(&self.pipes.ssm_conv1d_batched_history, .{ ceilDiv(d.conv_channels, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &b.conv_out, &self.mtp.?.conv_rows[0][L], &self.mtp.?.conv_rows[1][L], &self.mtp.?.conv_rows[2][L] }, &conv, @sizeOf(ConvBatchPush), 0);
@@ -3521,10 +3537,12 @@ pub const ForwardCuda = struct {
             const gp = GateUpSwigluPush{ .M = d.n_ff, .K = d.n_embd, .T = T };
             cmd.dispatch(&self.pipes.gemm_q4k_gate_up_swiglu, .{ ceilDiv(d.n_ff, 64), ceilDiv(T, 64), 1 }, .{ 256, 1, 1 }, &.{ &wgate.gpu_buffer, &wup.gpu_buffer, &b.ffn_norm, &b.swiglu_ff }, &gp, @sizeOf(GateUpSwigluPush), 0);
         } else {
+            self.beginAct16Scope();
             self.gemmDispatchPrefillImpl(&cmd, wgate, &b.ffn_norm, &b.gate_ff, d.n_ff, d.n_embd, T, norm_q8_ready);
             const reuse_q8_gate_up = prefillQ8ReuseOn() and
                 wgate_uses_q8 and self.prefillUsesQ8(wup, d.n_ff, T);
             self.gemmDispatchPrefillImpl(&cmd, wup, &b.ffn_norm, &b.up_ff, d.n_ff, d.n_embd, T, reuse_q8_gate_up);
+            self.endAct16Scope();
             const sg = SwigluPush{ .N = T * d.n_ff };
             cmd.dispatch(&self.pipes.swiglu, .{ ceilDiv(T * d.n_ff, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.gate_ff, &b.up_ff, &b.swiglu_ff }, &sg, @sizeOf(SwigluPush), 0);
         }
@@ -3646,9 +3664,9 @@ pub const ForwardCuda = struct {
                 else if (use_m64)
                     &self.pipes.gemm_q4k_experts_grouped_i8_t16_m64
                 else if (use_direct)
-                    &self.pipes.gemm_q4k_experts_grouped_i8_t16_direct
+                    (if (moeDirectV2On()) &self.pipes.gemm_q4k_experts_grouped_i8_t16_direct_v2 else &self.pipes.gemm_q4k_experts_grouped_i8_t16_direct)
                 else if (envFlag("ZINC_MOE_DIRECT_A", is_rocm))
-                    &self.pipes.gemm_q4k_experts_grouped_i8_direct
+                    (if (moeDirectV2On()) &self.pipes.gemm_q4k_experts_grouped_i8_direct_v2 else &self.pipes.gemm_q4k_experts_grouped_i8_direct)
                 else if (route_tile == 16)
                     &self.pipes.gemm_q4k_experts_grouped_i8_t16
                 else
@@ -3693,9 +3711,12 @@ pub const ForwardCuda = struct {
             .q4_k => if (rocm_down_m32)
                 &self.pipes.gemm_q4k_experts_grouped_i8_t16_m32
             else if (rocm_route16)
-                (if (envFlag("ZINC_MOE_DIRECT_A", true)) &self.pipes.gemm_q4k_experts_grouped_i8_t16_direct else &self.pipes.gemm_q4k_experts_grouped_i8_t16)
+                (if (envFlag("ZINC_MOE_DIRECT_A", true))
+                    (if (moeDirectV2On()) &self.pipes.gemm_q4k_experts_grouped_i8_t16_direct_v2 else &self.pipes.gemm_q4k_experts_grouped_i8_t16_direct)
+                else
+                    &self.pipes.gemm_q4k_experts_grouped_i8_t16)
             else if (envFlag("ZINC_MOE_DIRECT_A", true))
-                &self.pipes.gemm_q4k_experts_grouped_i8_direct
+                (if (moeDirectV2On()) &self.pipes.gemm_q4k_experts_grouped_i8_direct_v2 else &self.pipes.gemm_q4k_experts_grouped_i8_direct)
             else
                 &self.pipes.gemm_q4k_experts_grouped_i8,
             .q5_k => if (rocm_down_m32)
@@ -3755,10 +3776,12 @@ pub const ForwardCuda = struct {
             const gp = GateUpSwigluPush{ .M = sf, .K = d.n_embd, .T = T };
             cmd.dispatch(&self.pipes.gemm_q4k_gate_up_swiglu, .{ ceilDiv(sf, 64), ceilDiv(T, 64), 1 }, .{ 256, 1, 1 }, &.{ &wgs.gpu_buffer, &wus.gpu_buffer, &b.ffn_norm, &b.swiglu_ff }, &gp, @sizeOf(GateUpSwigluPush), 0);
         } else {
+            self.beginAct16Scope();
             self.gemmDispatchPrefill(&cmd, wgs, &b.ffn_norm, &b.gate_ff, sf, d.n_embd, T);
             const reuse_q8_gate_up = prefillQ8ReuseOn() and
                 self.prefillUsesQ8(wgs, sf, T) and self.prefillUsesQ8(wus, sf, T);
             self.gemmDispatchPrefillImpl(&cmd, wus, &b.ffn_norm, &b.up_ff, sf, d.n_embd, T, reuse_q8_gate_up);
+            self.endAct16Scope();
             const ssg = SwigluPush{ .N = T * sf };
             cmd.dispatch(&self.pipes.swiglu, .{ ceilDiv(T * sf, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.gate_ff, &b.up_ff, &b.swiglu_ff }, &ssg, @sizeOf(SwigluPush), 0);
         }
@@ -3995,11 +4018,8 @@ pub const ForwardCuda = struct {
                 w_f16_handle = b.w_f16.handle;
             }
 
-            if (!self.act16_ready) {
-                const cvt = F32ToF16Push{ .N = T * K };
-                cmd.dispatch(&self.pipes.f32_to_f16, .{ ceilDiv(T * K, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ x, &b.act_f16 }, &cvt, @sizeOf(F32ToF16Push), 0);
-            }
-            shim.cuda_cublas_hgemm(self.ctx, @intCast(M), @intCast(T), @intCast(K), w_f16_handle, b.act_f16.handle, y.handle, 0.0);
+            self.act16Prepare(cmd, x, T * K);
+            self.hgemmAct16(cmd, w_f16_handle, y, M, T, K);
             return;
         }
         // Fallback: batched tiled GEMM for T >= 32 (reads weight once per tile
@@ -6274,6 +6294,48 @@ pub const ForwardCuda = struct {
         return &b.act_f16;
     }
 
+    /// Whether a prefill projection of `T` tokens through `w` [M, K] reads its
+    /// input only from the batch `act_f16`: a hipBLAS GEMM on the weight's
+    /// cached F16 copy, which this makes if missing. Then the F32 input need
+    /// not be written. Mirrors the routing of gemmDispatchPrefillImpl.
+    pub fn projReadsAct16Only(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, M: u32, K: u32, T: u32) bool {
+        // Up to 27 tokens may take the speculative-verifier matvecs instead.
+        if (!is_rocm or !self.use_cublas or T < self.cublas_min_t or T <= 27 or self.batch == null) return false;
+        switch (w.info.type_) {
+            .q8_0 => if (!self.use_cublas_q8) return false,
+            .bf16 => if (!envFlag("ZINC_BF16_HGEMM", true)) return false,
+            else => return false,
+        }
+        return self.halfWeight(cmd, w, M, K) != null;
+    }
+
+    /// The cached F16 copy of a Q8_0 or BF16 weight [M, K], made on first use
+    /// (the same copy the hipBLAS projections use). Null for other types, or
+    /// when the cache is off or full. Valid until the next cache insertion.
+    pub fn halfWeight(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, M: u32, K: u32) ?*const CudaBuffer {
+        if (w.info.type_ != .q8_0 and w.info.type_ != .bf16) return null;
+        const cache = if (self.w_f16_cache) |*c| c else return null;
+        const key = @intFromPtr(w.gpu_buffer.handle);
+        if (cache.getPtr(key)) |cached| return cached;
+        const elems = M * K;
+        const bytes = @as(usize, elems) * @sizeOf(u16);
+        const reserve: u64 = 512 * 1024 * 1024;
+        if (self.w_f16_cache_bytes + bytes > self.w_f16_cache_cap or
+            shim.cuda_free_memory(self.ctx) < @as(u64, bytes) + reserve) return null;
+        cache.ensureUnusedCapacity(1) catch return null;
+        const half = buffer.createBuffer(self.ctx, bytes) catch return null;
+        if (w.info.type_ == .bf16) {
+            const push = F32ToF16Push{ .N = elems };
+            cmd.dispatch(&self.pipes.bf16_to_f16, .{ ceilDiv(elems, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, &half }, &push, @sizeOf(F32ToF16Push), 0);
+        } else {
+            const dq = DequantQ8_0Push{ .M = M, .K = K };
+            cmd.dispatch(&self.pipes.dequant_q8_0_to_f16, .{ ceilDiv(elems, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, &half }, &dq, @sizeOf(DequantQ8_0Push), 0);
+        }
+        cache.putAssumeCapacity(key, half);
+        self.w_f16_cache_bytes += bytes;
+        return cache.getPtr(key).?;
+    }
+
     /// The F16 prefill-cache copy of BF16 weight `w`, converted on first use.
     /// Null when the cache is off or full.
     fn bf16HalfWeight(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, elems: u32) ?*shim.CudaBuf {
@@ -6318,6 +6380,55 @@ pub const ForwardCuda = struct {
         return .{ hi.handle.?, lo.handle.? };
     }
 
+    /// Put the F16 copy of `x` (`n` floats) in the batch `act_f16` for a
+    /// hipBLAS projection, unless it is there already: a Qwen4 mixer wrote it
+    /// (act16_ready), or, within an act16 scope, the previous projection
+    /// converted the same buffer.
+    pub fn act16Prepare(self: *ForwardCuda, cmd: *command.CudaCommand, x: *const CudaBuffer, n: u32) void {
+        if (self.act16_ready) return;
+        const key = @intFromPtr(x.handle);
+        if (self.act16_scope and self.act16_src == key and self.act16_n == n) return;
+        const b = &self.batch.?;
+        const cvt = F32ToF16Push{ .N = n };
+        cmd.dispatch(&self.pipes.f32_to_f16, .{ ceilDiv(n, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ x, &b.act_f16 }, &cvt, @sizeOf(F32ToF16Push), 0);
+        if (self.act16_scope) {
+            self.act16_src = key;
+            self.act16_n = n;
+        }
+    }
+
+    /// Open a scope for projections that share one input buffer: between
+    /// begin and end, nothing may write that buffer or `act_f16` other than
+    /// through act16Prepare. ZINC_ACT16_REUSE=0 converts for every projection.
+    fn beginAct16Scope(self: *ForwardCuda) void {
+        self.act16_scope = envFlag("ZINC_ACT16_REUSE", true);
+        self.act16_src = 0;
+    }
+
+    fn endAct16Scope(self: *ForwardCuda) void {
+        self.act16_scope = false;
+        self.act16_src = 0;
+    }
+
+    /// y[T, M] = act_f16[T, K] . w16[M, K]^T. A narrow output with a long K
+    /// (Qwen4's hc down projection, 260 x 8192) leaves most of the GPU idle
+    /// as one GEMM, so with scratch it runs as `parts` K-slices batched into
+    /// partials, then summed in slice order. ZINC_HGEMM_SPLITK sets the parts.
+    fn hgemmAct16(self: *ForwardCuda, cmd: *command.CudaCommand, w16: anytype, y: *const CudaBuffer, M: u32, T: u32, K: u32) void {
+        const b = &self.batch.?;
+        if (self.splitk_scratch) |p| {
+            const parts = envU32("ZINC_HGEMM_SPLITK", 4);
+            if (parts > 1 and M <= 512 and K >= 2048 and K % (parts * 64) == 0 and @as(usize, parts) * T * M * @sizeOf(f32) <= p.size) {
+                const kc = K / parts;
+                shim.cuda_cublas_hgemm_strided_batched(self.ctx, 1, 0, M, T, kc, w16, 0, K, kc, b.act_f16.handle, 0, K, kc, p.handle, 0, M, @as(i64, M) * T, parts, 0.0);
+                const rp = SplitKReducePush{ .n = T * M, .parts = parts };
+                cmd.dispatch(&self.pipes.splitk_reduce, .{ ceilDiv(T * M, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ p, y }, &rp, @sizeOf(SplitKReducePush), 0);
+                return;
+            }
+        }
+        shim.cuda_cublas_hgemm(self.ctx, @intCast(M), @intCast(T), @intCast(K), w16, b.act_f16.handle, y.handle, 0.0);
+    }
+
     /// F32 projection over `T` token rows (Qwen4's router) as three F16 GEMMs
     /// over hi/lo halves of the weight and the activations, accumulated in F32
     /// with the small terms first. Near-F32 accuracy on the matrix cores.
@@ -6346,12 +6457,8 @@ pub const ForwardCuda = struct {
         // copy runs on the matrix cores like the Q8_0 projections.
         if (is_rocm and self.use_cublas and T >= self.cublas_min_t and self.batch != null and envFlag("ZINC_BF16_HGEMM", true)) {
             if (self.bf16HalfWeight(cmd, w, M * K)) |w16| {
-                const b = &self.batch.?;
-                if (!self.act16_ready) {
-                    const cvt = F32ToF16Push{ .N = T * K };
-                    cmd.dispatch(&self.pipes.f32_to_f16, .{ ceilDiv(T * K, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ x, &b.act_f16 }, &cvt, @sizeOf(F32ToF16Push), 0);
-                }
-                shim.cuda_cublas_hgemm(self.ctx, @intCast(M), @intCast(T), @intCast(K), w16, b.act_f16.handle, y.handle, 0.0);
+                self.act16Prepare(cmd, x, T * K);
+                self.hgemmAct16(cmd, w16, y, M, T, K);
                 return;
             }
         }
@@ -6820,6 +6927,13 @@ fn moeTcForced() bool {
 /// eight routes per token an expert averages T/32 rows, so 64-row tiles are
 /// mostly padding below T = 1024: Qwen4 measured 16-row tiles 6.5% faster at
 /// T = 512 and even at 1024. Other models keep their tuned 512.
+/// The direct-A Q4_K expert GEMMs take their V2 form, which preloads weights
+/// and runs the Q4_K min term on the F16 matrix cores (see kernels.cu; ROCm;
+/// ZINC_MOE_DIRECT_V2=0 keeps the first form).
+fn moeDirectV2On() bool {
+    return is_rocm and envFlag("ZINC_MOE_DIRECT_V2", true);
+}
+
 fn moeRoute16MaxT(qwen4_model: bool) u32 {
     return envU32("ZINC_MOE_ROUTE16_MAX_T", if (qwen4_model) 1024 else 512);
 }
