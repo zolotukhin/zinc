@@ -68,6 +68,8 @@ const Pipes = struct {
     mtp_input: CudaPipeline,
     bf16_to_f32: CudaPipeline,
     hc_up_mix: CudaPipeline,
+    /// hc_up_mix over 2..8 tokens per block (bit-identical).
+    hc_up_mix_tok: [7]CudaPipeline,
     hc_up_mix_wmma: CudaPipeline,
     hc_combine_norm: CudaPipeline,
     qsa_store: CudaPipeline,
@@ -265,6 +267,11 @@ pub const State = struct {
             .mtp_input = try guard.createPipeline(src, "qwen4_mtp_input"),
             .bf16_to_f32 = try guard.createPipeline(src, "bf16_to_f32"),
             .hc_up_mix = try guard.createPipeline(src, "qwen4_hc_up_mix"),
+            .hc_up_mix_tok = blk: {
+                var tok: [7]CudaPipeline = undefined;
+                inline for (.{ "2", "3", "4", "5", "6", "7", "8" }, 0..) |suf, i| tok[i] = try guard.createPipeline(src, "qwen4_hc_up_mix_tok" ++ suf);
+                break :blk tok;
+            },
             .hc_up_mix_wmma = try guard.createPipeline(src, "qwen4_hc_up_mix_wmma"),
             .hc_combine_norm = try guard.createPipeline(src, "qwen4_hc_combine_norm"),
             .qsa_store = try guard.createPipeline(src, "qwen4_qsa_store_keys"),
@@ -468,7 +475,10 @@ pub const State = struct {
 
     /// Release what `init` allocated once the init guard has committed.
     pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
-        inline for (@typeInfo(Pipes).@"struct".field_names) |f| pipeline.freePipeline(&@field(self.pipes, f));
+        inline for (@typeInfo(Pipes).@"struct".field_names) |f| {
+            const field = &@field(self.pipes, f);
+            if (comptime @TypeOf(field.*) == CudaPipeline) pipeline.freePipeline(field) else for (field) |*p| pipeline.freePipeline(p);
+        }
         if (self.qsa) |*qsa| {
             for (qsa.layers) |*entry| if (entry.*) |*l| {
                 buffer.freeBuffer(&l.raw);
@@ -586,6 +596,11 @@ pub const State = struct {
             };
             if (wtype) |wt| {
                 const um = UpMixPush{ .n = self.n, .hc = self.layout.hc, .rank = rank, .stride = stride, .wtype = wt };
+                // A few tokens share each weight read (a speculative verify).
+                if (T >= 2 and envOn("ZINC_QWEN4_UP_MIX_TOK")) {
+                    cmd.dispatch(&self.pipes.hc_up_mix_tok[T - 2], .{ ceilDiv(self.n, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &tensors.up.gpu_buffer, &sc.lo, &sc.xn, out, acc }, &um, @sizeOf(UpMixPush), 0);
+                    return;
+                }
                 cmd.dispatch(&self.pipes.hc_up_mix, .{ ceilDiv(self.n, 8), T, 1 }, .{ 256, 1, 1 }, &.{ &tensors.up.gpu_buffer, &sc.lo, &sc.xn, out, acc }, &um, @sizeOf(UpMixPush), 0);
                 return;
             }

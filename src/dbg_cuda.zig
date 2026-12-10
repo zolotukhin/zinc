@@ -2564,6 +2564,8 @@ fn prefillCheckMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_pat
     defer model.deinit();
     var fwd = try Engine.init(allocator, &model, @max(512, @as(u32, @intCast(ids.len)) + 16));
     defer fwd.deinit();
+    // ZINC_PFBENCH_SPEC=1 checks the batch as a speculative verify runs it.
+    applySpecVerifyEnv(&fwd);
     const logits = try allocator.alloc(f32, fwd.vocab());
     defer allocator.free(logits);
     const last: u32 = @intCast(ids.len - 1);
@@ -2617,6 +2619,15 @@ fn prefillCheckMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_pat
 }
 
 /// Time `reps` batched prefills of `ids` after one warm-up run.
+/// ZINC_PFBENCH_SPEC=1 runs batched passes with the small-batch kernels of a
+/// speculative verify (Qwen engines only).
+fn applySpecVerifyEnv(fwd: *Engine) void {
+    if (host_io.getenv("ZINC_PFBENCH_SPEC")) |v| switch (fwd.*) {
+        .qwen => |*e| e.use_spec_btok = std.mem.eql(u8, v, "1"),
+        else => {},
+    };
+}
+
 fn prefillBenchMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_path: []const u8, reps: u32) !void {
     const ids = try parseIdList(allocator, ids_arg);
     defer allocator.free(ids);
@@ -2627,10 +2638,7 @@ fn prefillBenchMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_pat
     var fwd = try Engine.init(allocator, &model, @max(512, @as(u32, @intCast(ids.len)) + 16));
     defer fwd.deinit();
     // ZINC_PFBENCH_SPEC=1 times the pass as a speculative verify would run it.
-    if (host_io.getenv("ZINC_PFBENCH_SPEC")) |v| switch (fwd) {
-        .qwen => |*e| e.use_spec_btok = std.mem.eql(u8, v, "1"),
-        else => {},
-    };
+    applySpecVerifyEnv(&fwd);
     _ = try fwd.prefillBatched(ids);
     std.debug.print("PFBENCH warmup done\n", .{});
     var r: u32 = 0;

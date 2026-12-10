@@ -1877,16 +1877,27 @@ extern "C" __global__ void ssm_conv1d_state_tail(const float* input, float* stat
 // row except the last (that one is the live state itself). Each row is its own
 // buffer so the host can adopt a rejected cycle's boundary state by swapping
 // buffers instead of copying it back.
-__device__ __forceinline__ float* zinc_spec_history_row(float* h0, float* h1, float* h2, unsigned t, unsigned n_tok) {
+#define ZINC_SPEC_HIST_PARAMS float *hist0, float *hist1, float *hist2, float *hist3, float *hist4, float *hist5, float *hist6
+#define ZINC_SPEC_HIST_ARGS hist0, hist1, hist2, hist3, hist4, hist5, hist6
+#define ZINC_SPEC_HIST_NONE nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
+__device__ __forceinline__ float* zinc_spec_history_row(ZINC_SPEC_HIST_PARAMS, unsigned t, unsigned n_tok) {
     if (t + 1u >= n_tok) return nullptr;
-    return t == 0u ? h0 : (t == 1u ? h1 : h2);
+    switch (t) {
+    case 0u: return hist0;
+    case 1u: return hist1;
+    case 2u: return hist2;
+    case 3u: return hist3;
+    case 4u: return hist4;
+    case 5u: return hist5;
+    default: return hist6;
+    }
 }
 
 // Verification twin: in addition to advancing the live ring, retain its exact
 // contents after each candidate row but the last (see zinc_spec_history_row).
 extern "C" __global__ void ssm_conv1d_batched_history(
     const float* input, const unsigned char* conv_kernel, float* state,
-    float* out_data, float* hist0, float* hist1, float* hist2, ConvBatchPush pc) {
+    float* out_data, ZINC_SPEC_HIST_PARAMS, ConvBatchPush pc) {
     unsigned ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= pc.conv_channels) return;
     unsigned d_conv_1 = pc.d_conv - 1u;
@@ -1911,7 +1922,7 @@ extern "C" __global__ void ssm_conv1d_batched_history(
         }
         out_data[(size_t)t * pc.conv_channels + ch] = sum / (1.0f + expf(-sum));
         state[(size_t)off * pc.conv_channels + ch] = ci;
-        if (float* history = zinc_spec_history_row(hist0, hist1, hist2, t, pc.n_tok)) {
+        if (float* history = zinc_spec_history_row(ZINC_SPEC_HIST_ARGS, t, pc.n_tok)) {
             for (unsigned slot = 0; slot < d_conv_1; ++slot) {
                 const size_t i = (size_t)slot * pc.conv_channels + ch;
                 history[i] = state[i];
@@ -2536,7 +2547,7 @@ __device__ __forceinline__ float zinc_warp_reduce_128_exact(float v0, float v1, 
 template <bool SAVE_HISTORY>
 __device__ __forceinline__ void ssm_delta_net_col_warp_impl(
     const float* conv_out, const float* gate, const float* beta,
-    float* state, float* out_data, float* hist0, float* hist1, float* hist2, DeltaNetColWarpPush pc)
+    float* state, float* out_data, ZINC_SPEC_HIST_PARAMS, DeltaNetColWarpPush pc)
 {
     const unsigned h = blockIdx.x;
     const unsigned col = blockIdx.y * 4u + threadIdx.y;
@@ -2584,7 +2595,7 @@ __device__ __forceinline__ void ssm_delta_net_col_warp_impl(
             ? zinc_warp_reduce_sum_all(((s0 * q0 + s1 * q1) + s2 * q2) + s3 * q3)
             : zinc_warp_reduce_128_exact(s0 * q0, s1 * q1, s2 * q2, s3 * q3);
         if (lane == 0) out_data[t * pc.y_stride_tok + h * hv + col] = o;
-        float* history = SAVE_HISTORY ? zinc_spec_history_row(hist0, hist1, hist2, t, pc.n_tok) : nullptr;
+        float* history = SAVE_HISTORY ? zinc_spec_history_row(ZINC_SPEC_HIST_ARGS, t, pc.n_tok) : nullptr;
         if (history != nullptr) {
             const size_t state_base = ((size_t)h * hv + col) * hv;
             history[state_base + lane] = s0;
@@ -2604,14 +2615,14 @@ extern "C" __global__ __launch_bounds__(128, 8) void ssm_delta_net_col_warp(
     const float* conv_out, const float* gate, const float* beta,
     float* state, float* out_data, DeltaNetColWarpPush pc)
 {
-    ssm_delta_net_col_warp_impl<false>(conv_out, gate, beta, state, out_data, nullptr, nullptr, nullptr, pc);
+    ssm_delta_net_col_warp_impl<false>(conv_out, gate, beta, state, out_data, ZINC_SPEC_HIST_NONE, pc);
 }
 
 extern "C" __global__ __launch_bounds__(128, 8) void ssm_delta_net_col_warp_history(
     const float* conv_out, const float* gate, const float* beta,
-    float* state, float* out_data, float* hist0, float* hist1, float* hist2, DeltaNetColWarpPush pc)
+    float* state, float* out_data, ZINC_SPEC_HIST_PARAMS, DeltaNetColWarpPush pc)
 {
-    ssm_delta_net_col_warp_impl<true>(conv_out, gate, beta, state, out_data, hist0, hist1, hist2, pc);
+    ssm_delta_net_col_warp_impl<true>(conv_out, gate, beta, state, out_data, ZINC_SPEC_HIST_ARGS, pc);
 }
 
 // Prefill delta-net scan over prepared inputs (see ssm_delta_net_prepare) with
@@ -2731,7 +2742,7 @@ template <bool SAVE_HISTORY>
 __device__ __forceinline__ void ssm_delta_net_warp_impl(
     const float* conv_out, const unsigned char* dt_bias, const float* alpha,
     const float* beta, const unsigned char* ssm_a, float* state, float* out_data,
-    float* hist0, float* hist1, float* hist2, DeltaNetWarpPush pc)
+    ZINC_SPEC_HIST_PARAMS, DeltaNetWarpPush pc)
 {
     const unsigned h = blockIdx.x;
     const unsigned row = blockIdx.y * DN_N_WARPS + threadIdx.y;
@@ -2850,7 +2861,7 @@ __device__ __forceinline__ void ssm_delta_net_warp_impl(
             // Write output (one value per warp — lane 0 writes)
             if (lane == 0)
                 out_data[t * pc.y_stride_tok + h * hv + row] = o;
-            float* history = SAVE_HISTORY ? zinc_spec_history_row(hist0, hist1, hist2, t, pc.n_tok) : nullptr;
+            float* history = SAVE_HISTORY ? zinc_spec_history_row(ZINC_SPEC_HIST_ARGS, t, pc.n_tok) : nullptr;
             if (history != nullptr) {
                 #pragma unroll
                 for (int r = 0; r < cols_per_lane; r++) {
@@ -2876,15 +2887,15 @@ extern "C" __global__ __launch_bounds__(128, 8) void ssm_delta_net_warp(
     const float* beta, const unsigned char* ssm_a, float* state, float* out_data,
     DeltaNetWarpPush pc)
 {
-    ssm_delta_net_warp_impl<false>(conv_out, dt_bias, alpha, beta, ssm_a, state, out_data, nullptr, nullptr, nullptr, pc);
+    ssm_delta_net_warp_impl<false>(conv_out, dt_bias, alpha, beta, ssm_a, state, out_data, ZINC_SPEC_HIST_NONE, pc);
 }
 
 extern "C" __global__ __launch_bounds__(128, 8) void ssm_delta_net_warp_history(
     const float* conv_out, const unsigned char* dt_bias, const float* alpha,
     const float* beta, const unsigned char* ssm_a, float* state, float* out_data,
-    float* hist0, float* hist1, float* hist2, DeltaNetWarpPush pc)
+    ZINC_SPEC_HIST_PARAMS, DeltaNetWarpPush pc)
 {
-    ssm_delta_net_warp_impl<true>(conv_out, dt_bias, alpha, beta, ssm_a, state, out_data, hist0, hist1, hist2, pc);
+    ssm_delta_net_warp_impl<true>(conv_out, dt_bias, alpha, beta, ssm_a, state, out_data, ZINC_SPEC_HIST_ARGS, pc);
 }
 
 // ---- ssm_conv1d_seq (Effort 28 4c-2b: batched DECODE per-seq conv1d) ---------
@@ -13615,6 +13626,91 @@ extern "C" __global__ void qwen4_hc_up_mix(const unsigned char* w, float* lo, co
         acc[t * pc.n + i] = 0.0f;
     }
 }
+
+// qwen4_hc_up_mix over B tokens in one block, each weight row read once for
+// all of them. Per token the arithmetic and reductions are qwen4_hc_up_mix's,
+// so the results are bit-identical. grid = ceil(n/8), block = 256.
+template<int B>
+__device__ __forceinline__ void qwen4_hc_up_mix_tok_impl(const unsigned char* w, float* lo, const float* xn, float* mixed,
+                                                         float* acc, Qwen4UpMixPush pc) {
+    __shared__ float act[B][256];
+#pragma unroll
+    for (int t = 0; t < B; ++t)
+        for (unsigned j = threadIdx.x; j < pc.rank; j += blockDim.x) {
+            const float v = lo[(size_t)t * pc.stride + j] * (1.0f / (float)pc.hc);
+            act[t][j] = v / (1.0f + expf(-v));
+        }
+    if (blockIdx.x == 0u)
+        for (int t = 0; t < B; ++t)
+            for (unsigned j = pc.rank + threadIdx.x; j < pc.stride; j += blockDim.x)
+                lo[(size_t)t * pc.stride + j] *= 1.0f / (float)pc.hc;
+    __syncthreads();
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned i = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (i >= pc.n) return;
+    const unsigned k0 = lane * 8u;
+    float sum[B];
+#pragma unroll
+    for (int t = 0; t < B; ++t) sum[t] = 0.0f;
+    for (unsigned s = 0; s < pc.hc; ++s) {
+        const size_t row = (size_t)s * pc.n + i;
+        if (pc.wtype == 1u) {
+            const uint4 q = *(const uint4*)(w + row * pc.rank * 2u + k0 * 2u);
+            const unsigned u[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+            for (int t = 0; t < B; ++t) {
+                const float* a = act[t] + k0;
+                float dot = 0.0f;
+#pragma unroll
+                for (unsigned k = 0; k < 4u; ++k)
+                    dot += __uint_as_float(u[k] << 16) * a[2u * k] + __uint_as_float(u[k] & 0xffff0000u) * a[2u * k + 1u];
+                dot = zinc_warp_reduce_sum(dot);
+                sum[t] += xn[((size_t)t * pc.hc) * pc.n + row] * (1.0f / (1.0f + expf(-dot)));
+            }
+        } else {
+            const unsigned char* blk = w + row * (pc.rank / 32u) * 34u + (k0 >> 5) * 34u;
+            const float d = zinc_half_to_float(*(const unsigned short*)blk);
+            const signed char* qs = (const signed char*)(blk + 2u + (k0 & 31u));
+            float qv[8];
+#pragma unroll
+            for (unsigned k = 0; k < 8u; ++k) qv[k] = (float)qs[k];
+#pragma unroll
+            for (int t = 0; t < B; ++t) {
+                const float* a = act[t] + k0;
+                float dot = 0.0f;
+#pragma unroll
+                for (unsigned k = 0; k < 8u; ++k) dot += qv[k] * a[k];
+                {
+                    // Unfused, as qwen4_hc_up_mix compiles it (hipRTC would
+                    // otherwise fold the scale into the reduction's first add).
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+                    dot *= d;
+                }
+                dot = zinc_warp_reduce_sum(dot);
+                sum[t] += xn[((size_t)t * pc.hc) * pc.n + row] * (1.0f / (1.0f + expf(-dot)));
+            }
+        }
+    }
+    if (lane == 0u)
+#pragma unroll
+        for (int t = 0; t < B; ++t) {
+            mixed[(size_t)t * pc.n + i] = sum[t] * (1.0f / (float)pc.hc);
+            acc[(size_t)t * pc.n + i] = 0.0f;
+        }
+}
+#define ZINC_HC_UP_MIX_TOK(B) \
+    extern "C" __global__ void qwen4_hc_up_mix_tok##B(const unsigned char* w, float* lo, const float* xn, float* mixed, \
+                                                      float* acc, Qwen4UpMixPush pc) { qwen4_hc_up_mix_tok_impl<B>(w, lo, xn, mixed, acc, pc); }
+ZINC_HC_UP_MIX_TOK(2)
+ZINC_HC_UP_MIX_TOK(3)
+ZINC_HC_UP_MIX_TOK(4)
+ZINC_HC_UP_MIX_TOK(5)
+ZINC_HC_UP_MIX_TOK(6)
+ZINC_HC_UP_MIX_TOK(7)
+ZINC_HC_UP_MIX_TOK(8)
+#undef ZINC_HC_UP_MIX_TOK
 
 struct Qwen4PlePush { unsigned n, hc, T, kern, dil; float eps; };
 
