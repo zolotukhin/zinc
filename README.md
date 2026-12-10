@@ -12,7 +12,7 @@ and the Metal preview also include browser chat.
 [![Zig 0.17.1](https://img.shields.io/badge/Zig-0.17.1-F7A41D?logo=zig&logoColor=white)](.zig-version)
 [![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-[Try Inkling 2 Mini](#inkling-2-mini-on-amd-rdna4) ·
+[Try Qwen4 35B-A3B](#qwen4-35b-a3b-on-amd-rdna4) ·
 [Install stable ZINC](https://zolotukhin.ai/zinc/docs/getting-started/) ·
 [Documentation](https://zolotukhin.ai/zinc/docs/) ·
 [Benchmarks](https://zolotukhin.ai/zinc/benchmarks/) ·
@@ -20,11 +20,35 @@ and the Metal preview also include browser chat.
 
 ## Use it your way
 
+### Qwen4 35B-A3B on AMD RDNA4
+
+**Qwen4 35B-A3B** is ZINC's main model. On the 32 GB Radeon AI PRO R9700 with
+HIP/ROCm it serves a 64K context, and its own MTP block drafts tokens for
+speculative decoding by default without changing the greedy output. In
+256-token greedy CLI runs on 2026-12-10, it decoded 205 tok/s on a coding
+prompt and 174 tok/s on an explanation, against 115 tok/s with MTP off, with
+identical text.
+
+Qwen4 needs ZINC [built from source](#build-and-contribute) with
+`-Dbackend=rocm` until the next release; the v0.2.0 archives predate it. The
+managed download is 34.9 GB: three upstream parts merged into one GGUF as they
+arrive, plus the 2 GB MTP block.
+
+```bash
+zinc model pull qwen4-35b-a3b-q4k-m
+zinc chat --model-id qwen4-35b-a3b-q4k-m --parallel 1
+```
+
+Browser chat and the API at `http://127.0.0.1:9090/v1` start together. Use
+`zinc serve` instead of `zinc chat` for the API alone.
+[Memory, context and MTP details](docs/ROCM.md#qwen4-35b-a3b).
+
 ### Inkling 2 Mini on AMD RDNA4
 
-Start with **Inkling 2 Mini Q4_0** on the Radeon RX 9070 XT or Radeon AI PRO
-R9700. Both cards were tested at 4,096 tokens on ROCm and Vulkan. ROCm had
-higher decode throughput on both cards. [AMD benchmarks and setup](https://zolotukhin.ai/blog/2026-11-26-inkling-2-mini-amd-rx-9070-xt-radeon-ai-pro-r9700-benchmarks/).
+With the stable v0.2.0 archive, or on the 16 GB Radeon RX 9070 XT, start
+with **Inkling 2 Mini Q4_0**. It was tested on the RX 9070 XT and the Radeon AI
+PRO R9700 at 4,096 tokens on ROCm and Vulkan. ROCm had higher decode throughput
+on both cards. [AMD benchmarks and setup](https://zolotukhin.ai/blog/2026-11-26-inkling-2-mini-amd-rx-9070-xt-radeon-ai-pro-r9700-benchmarks/).
 
 Install [ZINC v0.2.0 for Linux](#install-stable-linux) and pull the managed checkpoint.
 

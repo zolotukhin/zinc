@@ -31,6 +31,7 @@ src/
 │   ├── loader_cuda.zig          # Shared CUDA/ROCm model loader
 │   ├── architecture.zig         # Architecture detection (Qwen, MoE, SSM, etc.)
 │   ├── config.zig               # Model configuration from GGUF metadata
+│   ├── gguf_split.zig           # Merge split GGUF parts while they download
 │   └── managed.zig              # Managed model download, install, activation
 ├── server/
 │   ├── routes.zig               # OpenAI-compatible API, streaming, stop detection
@@ -171,6 +172,7 @@ The Vulkan/Metal route/model-manager layer and native ROCm/CUDA transport have
 | GGUF metadata and tensors           | `src/model/gguf.zig`, `src/model/config.zig`                         |
 | Architecture detection              | `src/model/architecture.zig`                                         |
 | Managed model catalog/cache         | `src/model/catalog.zig`, `src/model/managed.zig`                     |
+| Split GGUF downloads (merged)       | `src/model/gguf_split.zig`, called by `managed.zig`                  |
 | Vulkan model loading                | `src/model/loader.zig`                                               |
 | Metal and native ROCm/CUDA loading  | `src/model/loader_metal.zig`, `src/model/loader_cuda.zig`            |
 | Vulkan inference                    | `src/compute/forward.zig`                                            |

@@ -16,6 +16,13 @@ pub const CatalogStatus = enum {
 /// Runtime backend scope for a catalog model, independent of its GPU profile.
 pub const CatalogBackend = enum { vulkan, metal, cuda, rocm };
 
+/// One pinned upstream file: a split GGUF part or a companion GGUF.
+pub const DownloadArtifact = struct {
+    url: []const u8,
+    sha256: []const u8,
+    size_bytes: u64,
+};
+
 /// A single managed-model entry describing its identity, download location,
 /// hardware requirements, and tested GPU profiles.
 pub const CatalogEntry = struct {
@@ -50,7 +57,18 @@ pub const CatalogEntry = struct {
     /// Scope the recorded GPU qualification to one backend when necessary.
     /// A board's Vulkan qualification does not imply ROCm support.
     tested_backend: ?CatalogBackend = null,
+    /// Upstream split parts (`*-0000i-of-0000N.gguf`), in order. `zinc model
+    /// pull` merges them into one `model.gguf` exactly as `llama-gguf-split
+    /// --merge` writes it, so `sha256` and `size_bytes` describe the merged
+    /// file; `download_url` names the first part. Empty for single files.
+    split_parts: []const DownloadArtifact = &.{},
+    /// A NextN/MTP draft block published as its own GGUF. It is installed
+    /// beside the model as `mtp.gguf` and attached when the model loads.
+    mtp_sidecar: ?DownloadArtifact = null,
 };
+
+/// File name of an installed entry's `mtp_sidecar`, beside `model.gguf`.
+pub const mtp_sidecar_file_name = "mtp.gguf";
 
 /// VRAM-fit assessment for a catalog entry against a specific GPU budget.
 pub const FitState = enum {
@@ -294,6 +312,53 @@ pub const entries = [_]CatalogEntry{
         .status = .supported,
         .tested_profiles = &.{ "amd-rdna4-32gb", "amd-rdna4-16gb" },
     },
+    .{
+        .id = "qwen4-35b-a3b-q4k-m",
+        .display_name = "Qwen4 35B-A3B Q4_K_M",
+        .release_date = "2026-12-03",
+        .family = "qwen4",
+        .format = "gguf",
+        .quantization = "Q4_K_M",
+        .file_name = "Qwen4-35B-A3B-Q4_K_M.gguf",
+        .homepage_url = "https://huggingface.co/Qwen/Qwen4-35B-A3B",
+        .download_url = qwen4_35b_parts[0].url,
+        // The merged file, as llama-gguf-split --merge writes it.
+        .sha256 = "ba9bb68792a0fbe7217234c00dd7b81bd7254da29b19d282a0641cffbbf163a0",
+        .size_bytes = 32_897_838_240,
+        // Peak with the MTP sidecar at the default context, measured on the R9700.
+        .required_vram_bytes = 31 * 1024 * 1024 * 1024,
+        // Hermes Agent needs 64,000 tokens; a 59K-token prompt peaks at 30.5 GiB.
+        .default_context_length = 65536,
+        .recommended_for_chat = true,
+        .thinking_stable = true,
+        .status = .supported,
+        .tested_profiles = &.{"amd-rdna4-32gb"},
+        .tested_backend = .rocm,
+        .split_parts = &qwen4_35b_parts,
+        .mtp_sidecar = .{
+            .url = "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/mtp-Qwen4-35B-A3B-Q8_0.gguf?download=true",
+            .sha256 = "26cf4dec3de9cbca3ed3f5a72278b091f86ab90320d4eaffc2b1557b744f7eb2",
+            .size_bytes = 2_006_806_176,
+        },
+    },
+};
+
+const qwen4_35b_parts = [_]DownloadArtifact{
+    .{
+        .url = "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf?download=true",
+        .sha256 = "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c",
+        .size_bytes = 10_948_032,
+    },
+    .{
+        .url = "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf?download=true",
+        .sha256 = "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634",
+        .size_bytes = 27_989_660_224,
+    },
+    .{
+        .url = "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf?download=true",
+        .sha256 = "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7",
+        .size_bytes = 4_897_230_240,
+    },
 };
 
 /// Look up a catalog entry by its short identifier, returning null if not found.
@@ -439,6 +504,14 @@ pub fn supportsProfileForBackend(entry: CatalogEntry, profile: []const u8, backe
         (supportsProfile(entry, profile) or rocm16GbContext(entry, profile, backend) != null);
 }
 
+/// Context a native (ROCm/CUDA) runtime gives this entry when the operator
+/// sets none: the entry's own default for models qualified with one (Inkling 2
+/// Mini, Qwen4), else null for the runtime's 2,048-token default.
+pub fn nativeDefaultContext(entry: CatalogEntry) ?u32 {
+    if (std.mem.eql(u8, entry.family, "inkling2") or std.mem.eql(u8, entry.family, "qwen4")) return entry.default_context_length;
+    return null;
+}
+
 pub fn rocm16GbContext(entry: CatalogEntry, profile: []const u8, backend: CatalogBackend) ?u32 {
     if (backend != .rocm or !std.mem.eql(u8, profile, "amd-rdna4-16gb")) return null;
     return entry.rocm_16gb_context_length;
@@ -509,6 +582,7 @@ pub fn ggufArchForFamily(family: []const u8) ?[]const u8 {
         .{ "mamba", "mamba" },
         .{ "jamba", "jamba" },
         .{ "inkling2", @import("inkling.zig").architecture },
+        .{ "qwen4", @import("qwen4.zig").architecture },
     };
     inline for (families) |pair| {
         if (std.mem.eql(u8, family, pair[0])) return pair[1];
@@ -664,6 +738,41 @@ test "16 GB qualification is scoped to ROCm and the two tested checkpoints" {
         try std.testing.expect(rocm16GbContext(entry, "amd-rdna4-32gb", .rocm) == null);
     }
     try std.testing.expect(rocm16GbContext(small, "amd-rdna4-16gb", .rocm) == null);
+}
+
+test "Qwen4 35B-A3B is a ROCm-qualified split download with an MTP sidecar" {
+    const entry = find("qwen4-35b-a3b-q4k-m") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("qwen4exp", ggufArchForFamily(entry.family).?);
+    try std.testing.expect(entry.status == .supported and entry.recommended_for_chat);
+    try std.testing.expect(supportsProfileForBackend(entry.*, "amd-rdna4-32gb", .rocm));
+    for ([_]CatalogBackend{ .vulkan, .metal, .cuda }) |backend|
+        try std.testing.expect(!supportsBackend(entry.*, backend));
+    try std.testing.expect(!supportsProfileForBackend(entry.*, "amd-rdna4-16gb", .rocm));
+    try std.testing.expectEqual(@as(?u32, 65536), nativeDefaultContext(entry.*));
+    try std.testing.expectEqual(@as(usize, 3), entry.split_parts.len);
+    try std.testing.expectEqualStrings(entry.split_parts[0].url, entry.download_url);
+    for (entry.split_parts, 1..) |part, i| {
+        var name_buf: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "-{d:0>5}-of-00003.gguf", .{i});
+        try std.testing.expect(std.mem.indexOf(u8, part.url, name) != null);
+        try std.testing.expectEqual(@as(usize, 64), part.sha256.len);
+    }
+    // The merged file holds every part's tensor bytes plus one combined header.
+    var parts_total: u64 = 0;
+    for (entry.split_parts) |part| parts_total += part.size_bytes;
+    try std.testing.expect(entry.size_bytes < parts_total and entry.size_bytes > parts_total - entry.split_parts[0].size_bytes);
+    try std.testing.expect(entry.mtp_sidecar != null);
+    // Installed as <id>/model.gguf; a by-path file with the upstream merged name also matches.
+    try std.testing.expectEqualStrings(entry.id, findForLoadedModel(null, "/cache/models/qwen4-35b-a3b-q4k-m/model.gguf", "").?.id);
+    try std.testing.expectEqualStrings(entry.id, findForLoadedModel(null, "/models/Qwen4-35B-A3B-Q4_K_M.gguf", "").?.id);
+}
+
+test "only Inkling and Qwen4 carry a native default context" {
+    for (entries) |entry| {
+        const native = nativeDefaultContext(entry);
+        const expected = std.mem.eql(u8, entry.family, "inkling2") or std.mem.eql(u8, entry.family, "qwen4");
+        try std.testing.expectEqual(expected, native != null);
+    }
 }
 
 test "qwen3.6 family reuses qwen35 gguf architecture mapping" {

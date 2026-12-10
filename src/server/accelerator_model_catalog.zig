@@ -96,7 +96,7 @@ pub const Inventory = struct {
         defer dir.close(host_io.io);
         var iterator = dir.iterate();
         while (try iterator.next(host_io.io)) |item| {
-            if (item.kind != .file or !isGguf(item.name)) continue;
+            if (item.kind != .file or !isGguf(item.name) or isDraftBlock(item.name)) continue;
             const path = try std.fs.path.join(allocator, &.{ parent, item.name });
             defer allocator.free(path);
             try self.addFile(path, budget, false, false);
@@ -149,13 +149,20 @@ pub const Inventory = struct {
         entry.family = try self.allocator.dupe(u8, if (known) |model| model.family else "");
         entry.quantization = try self.allocator.dupe(u8, if (known) |model| model.quantization else "");
         entry.size_bytes = size;
+        var reduced_memory = false;
         if (known) |model| {
             if (budget.backend) |backend| {
-                if (budget.bytes >= catalog.rocm_16gb_board_min_bytes)
+                if (budget.bytes >= catalog.rocm_16gb_board_min_bytes) {
                     entry.preferred_context_length = catalog.rocm16GbContext(model.*, budget.profile, backend);
+                    reduced_memory = entry.preferred_context_length != null;
+                }
+                // A switch to a model with its own native default (Qwen4's
+                // 64K) uses it rather than the startup model's context.
+                if (entry.preferred_context_length == null and backend == .rocm)
+                    entry.preferred_context_length = catalog.nativeDefaultContext(model.*);
             }
         }
-        entry.required_vram_bytes = if (entry.preferred_context_length != null)
+        entry.required_vram_bytes = if (reduced_memory)
             catalog.rocm_16gb_required_free_bytes
         else if (known) |model|
             model.required_vram_bytes
@@ -180,6 +187,12 @@ fn backendMatches(entry: catalog.CatalogEntry, target: ?catalog.CatalogBackend) 
 
 fn isGguf(name: []const u8) bool {
     return name.len > 5 and std.ascii.eqlIgnoreCase(name[name.len - 5 ..], ".gguf");
+}
+
+/// MTP draft blocks sit beside their model (a managed `mtp.gguf`, upstream's
+/// `mtp-<model>.gguf`) and cannot be loaded on their own.
+fn isDraftBlock(name: []const u8) bool {
+    return std.mem.eql(u8, name, catalog.mtp_sidecar_file_name) or std.ascii.startsWithIgnoreCase(name, "mtp-");
 }
 
 /// Iteration checks the directory entry itself, so a symlink named `*.gguf`
@@ -348,6 +361,42 @@ test "explicit managed startup keeps its catalog id when the cache link targets 
     defer inventory.deinit();
     try std.testing.expectEqualStrings(known.id, inventory.initial_model_id);
     try std.testing.expectEqualStrings(blob, inventory.find(known.id).?.path);
+}
+
+test "MTP draft blocks beside a model are not offered as models" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "model.gguf", "mtp.gguf", "mtp-Qwen4-35B-A3B-Q8_0.gguf", "other.gguf" }) |name|
+        try tmp.dir.writeFile(host_io.io, .{ .sub_path = name, .data = "fixture" });
+    const path = try tmp.dir.realPathFileAlloc(host_io.io, "model.gguf", allocator);
+    defer allocator.free(path);
+    var inventory = try Inventory.collect(allocator, path, .{ .bytes = 0 }, false);
+    defer inventory.deinit();
+    try std.testing.expectEqual(@as(usize, 2), inventory.entries.items.len);
+    for (inventory.entries.items) |entry| try std.testing.expect(!isDraftBlock(std.fs.path.basename(entry.path)));
+}
+
+test "a ROCm switch to Qwen4 uses its own 64K default context" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const qwen4 = catalog.find("qwen4-35b-a3b-q4k-m").?;
+    const other = catalog.find("qwen38-27b-q4k-m").?;
+    for ([_]catalog.CatalogEntry{ qwen4.*, other.* }) |entry|
+        try tmp.dir.writeFile(host_io.io, .{ .sub_path = entry.file_name, .data = "fixture" });
+    const path = try tmp.dir.realPathFileAlloc(host_io.io, other.file_name, allocator);
+    defer allocator.free(path);
+    const board = DeviceBudget{ .bytes = 32 * 1024 * 1024 * 1024, .profile = "amd-rdna4-32gb", .backend = .rocm };
+    var inventory = try Inventory.collect(allocator, path, board, false);
+    defer inventory.deinit();
+    const entry = inventory.find(qwen4.id).?;
+    try std.testing.expectEqual(@as(?u32, 65536), entry.preferred_context_length);
+    try std.testing.expect(entry.fits_current_gpu and entry.supported_on_current_gpu);
+    try std.testing.expectEqual(@as(?u32, null), inventory.find(other.id).?.preferred_context_length);
+    var vulkan = try Inventory.collect(allocator, path, .{ .bytes = board.bytes, .profile = board.profile, .backend = .vulkan }, false);
+    defer vulkan.deinit();
+    try std.testing.expect(!vulkan.find(qwen4.id).?.supported_on_current_gpu);
 }
 
 test "the ROCm inventory advertises the tested context and fit independently of the startup model" {
