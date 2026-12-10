@@ -1657,6 +1657,216 @@ extern "C" __global__ void ssm_conv1d_prepare(
     }
 }
 
+// Qwen4 SSM step for one to a few tokens in one launch: ssm_conv1d_prepare,
+// the ssm_delta_net_regs2 scan and ssm_gated_norm for the two heads that share
+// a Q/K group, token after token. Each launch boundary costs ~3 us on the
+// R9700, more than any of those kernels' own work at decode sizes, and a
+// block owning a whole group also owns every convolution channel it reads,
+// so the ring-buffer update needs no cross-block ordering. Every value is
+// computed with the arithmetic and reduction trees of the kernels it
+// replaces, so the results are bit-identical; the intermediates (conv_out,
+// transformed alpha/beta, the scan output) stay in LDS and the recurrent
+// state stays in registers across the tokens. Token t reads its inputs at
+// rows of conv_channels (qkv), dt_rank (alpha, beta) and d_inner (z, out),
+// and convolves at ring slot (state_offset + t) % (d_conv - 1).
+// grid = n_group, block = 512: threads 0-127 own the group's Q channels,
+// 128-255 its K channels, 256-511 the V channels of heads g and g + n_group.
+// Requires d_state == head_v_dim == 128 and dt_rank == 2 * n_group.
+// ssm_decode_fused_history also keeps, after every token but the last, the
+// convolution ring (conv_hist*) and the recurrent state (state_hist*) for a
+// speculative verify to roll back to, as the *_history kernels do.
+struct SsmDecodeFusedPush {
+    unsigned conv_channels, d_conv, kernel_is_f16, state_offset;
+    unsigned dt_rank, d_inner, d_state, n_group;
+    unsigned ssm_a_is_f16, dt_bias_is_f16, gn_flags, n_tok;
+};
+
+__device__ __forceinline__ float zinc_ssm_gdn_gate(float z, unsigned flags) {
+    return (flags & 2u) != 0u ? 1.0f / (1.0f + expf(-z)) : z / (1.0f + expf(-z));
+}
+
+template <bool HISTORY>
+__device__ __forceinline__ void ssm_decode_fused_impl(
+    const float* __restrict__ current_input, const unsigned char* __restrict__ conv_kernel,
+    float* __restrict__ conv_state, const unsigned char* __restrict__ dt_bias,
+    const float* __restrict__ alpha, const float* __restrict__ beta, const unsigned char* __restrict__ ssm_a,
+    float* __restrict__ state, const float* __restrict__ z, const float* __restrict__ norm_weight,
+    float* __restrict__ out, float* const* conv_hist, float* const* state_hist, SsmDecodeFusedPush pc)
+{
+    constexpr unsigned D = 128u, RPL = 64u;
+    __shared__ __align__(16) float qk[2u * D]; // normalized Q, then K
+    __shared__ float vv[2u * D];
+    __shared__ float ob[2u * D];
+    __shared__ float red[16];
+    __shared__ float tot[4];
+    __shared__ float gb[4];
+    const unsigned g = blockIdx.x, t = threadIdx.x, lane = t & 31u, wid = t >> 5;
+    const unsigned qk_dim = D * pc.n_group;
+    ConvPreparePush cp = {pc.conv_channels, pc.d_conv, pc.kernel_is_f16, pc.state_offset,
+                          pc.dt_rank, pc.d_inner, pc.d_state, pc.n_group, pc.ssm_a_is_f16, pc.dt_bias_is_f16};
+    const unsigned ch = t < 2u * D ? (t < D ? g * D + t : qk_dim + g * D + (t - D))
+                                   : 2u * qk_dim + (t < 3u * D ? g * D + (t - 2u * D) : (g + pc.n_group) * D + (t - 3u * D));
+    // This thread's slice of the recurrent state: two lanes per column.
+    const unsigned hh = t >> 8, col = (t & 255u) >> 1, sub = t & 1u;
+    float* srow = state + ((size_t)(g + hh * pc.n_group) * D + col) * D + sub * RPL;
+    float s[RPL];
+#pragma unroll
+    for (unsigned r = 0; r < RPL; r += 4u) {
+        const float4 v4 = *(const float4*)(srow + r);
+        s[r] = v4.x; s[r + 1u] = v4.y; s[r + 2u] = v4.z; s[r + 3u] = v4.w;
+    }
+
+    for (unsigned tok = 0; tok < pc.n_tok; ++tok) {
+        // ssm_conv1d_prepare: convolution + SiLU of this thread's channel.
+        const float val = zinc_ssm_conv_silu(ch, current_input + (size_t)tok * pc.conv_channels, conv_kernel, conv_state, cp);
+        cp.state_offset = cp.state_offset + 1u == pc.d_conv - 1u ? 0u : cp.state_offset + 1u;
+        const bool keep = HISTORY && tok + 1u < pc.n_tok;
+        if (keep) {
+            float* ring = conv_hist[tok];
+            for (unsigned slot = 0; slot + 1u < pc.d_conv; ++slot) {
+                const size_t i = (size_t)slot * pc.conv_channels + ch;
+                ring[i] = conv_state[i];
+            }
+        }
+        // Q and K sums of squares: zinc_block_reduce_sum_all over each 128-thread half.
+        {
+            const float w = zinc_warp_reduce_sum(val * val);
+            if (lane == 0u) red[wid] = w;
+        }
+        if (t == 0u || t == 32u) {
+            const unsigned h = g + (t == 0u ? 0u : pc.n_group);
+            const size_t ab = (size_t)tok * pc.dt_rank + h;
+            const float dt_bias_val = pc.dt_bias_is_f16 != 0u ? zinc_half_to_float(((const unsigned short*)dt_bias)[h])
+                                                             : ((const float*)dt_bias)[h];
+            const float ssm_a_val = pc.ssm_a_is_f16 != 0u ? zinc_half_to_float(((const unsigned short*)ssm_a)[h])
+                                                         : ((const float*)ssm_a)[h];
+            const float sp = logf(1.0f + expf(alpha[ab] + dt_bias_val));
+            const unsigned o = t == 0u ? 0u : 2u;
+            gb[o] = expf(sp * ssm_a_val);
+            gb[o + 1u] = 1.0f / (1.0f + expf(-beta[ab]));
+        }
+        __syncthreads();
+        if (wid < 2u) {
+            float v = lane < 4u ? red[wid * 4u + lane] : 0.0f;
+            v = zinc_warp_reduce_sum(v);
+            if (lane == 0u) tot[wid] = v;
+        }
+        __syncthreads();
+        if (t < D) qk[t] = val * (rsqrtf(fmaxf(tot[0], 1e-12f)) / sqrtf((float)pc.d_state));
+        else if (t < 2u * D) qk[t] = val * rsqrtf(fmaxf(tot[1], 1e-12f));
+        else vv[t - 2u * D] = val;
+        __syncthreads();
+
+        // ssm_delta_net_regs2, one token.
+        {
+            const float v = vv[hh * D + col], gg = gb[2u * hh], b = gb[2u * hh + 1u];
+            const float* kk = qk + D + sub * RPL;
+            const float* qq = qk + sub * RPL;
+            float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+#pragma unroll
+            for (unsigned r = 0; r < RPL; r += 4u) {
+                const float4 k4 = *(const float4*)(kk + r);
+                a0 = fmaf(s[r], k4.x, a0);
+                a1 = fmaf(s[r + 1u], k4.y, a1);
+                a2 = fmaf(s[r + 2u], k4.z, a2);
+                a3 = fmaf(s[r + 3u], k4.w, a3);
+            }
+            float sk = (a0 + a1) + (a2 + a3);
+            sk += __shfl_xor_sync(0xffffffffu, sk, 1);
+            const float d = b * (v - gg * sk);
+            float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;
+#pragma unroll
+            for (unsigned r = 0; r < RPL; r += 4u) {
+                const float4 k4 = *(const float4*)(kk + r);
+                const float4 q4 = *(const float4*)(qq + r);
+                s[r] = fmaf(gg, s[r], k4.x * d);
+                s[r + 1u] = fmaf(gg, s[r + 1u], k4.y * d);
+                s[r + 2u] = fmaf(gg, s[r + 2u], k4.z * d);
+                s[r + 3u] = fmaf(gg, s[r + 3u], k4.w * d);
+                c0 = fmaf(s[r], q4.x, c0);
+                c1 = fmaf(s[r + 1u], q4.y, c1);
+                c2 = fmaf(s[r + 2u], q4.z, c2);
+                c3 = fmaf(s[r + 3u], q4.w, c3);
+            }
+            float o = (c0 + c1) + (c2 + c3);
+            o += __shfl_xor_sync(0xffffffffu, o, 1);
+            if (sub == 0u) ob[hh * D + col] = o;
+            if (keep) {
+                float* row = state_hist[tok] + (srow - state);
+#pragma unroll
+                for (unsigned r = 0; r < RPL; r += 4u)
+                    *(float4*)(row + r) = make_float4(s[r], s[r + 1u], s[r + 2u], s[r + 3u]);
+            }
+        }
+        __syncthreads();
+
+        // ssm_gated_norm: threads 0-127 normalize head g, 128-255 head g + n_group.
+        float ov = 0.0f;
+        if (t < 2u * D) {
+            ov = ob[t];
+            // The square rounded on its own, as ssm_gated_norm's loop accumulator
+            // leaves it: a bare product would fuse into the reduction's first add.
+            float ss;
+            {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+                ss = ov * ov;
+            }
+            const float w = zinc_warp_reduce_sum(ss);
+            if (lane == 0u) red[wid] = w;
+        }
+        __syncthreads();
+        if (wid < 2u) {
+            float v = lane < 4u ? red[wid * 4u + lane] : 0.0f;
+            v = zinc_warp_reduce_sum(v);
+            // A runtime divisor, as ssm_gated_norm's: a constant 128 would become
+            // a multiply and fuse with the add.
+            if (lane == 0u) tot[2u + wid] = rsqrtf(v / (float)pc.d_state + 1e-6f);
+        }
+        __syncthreads();
+        if (t < 2u * D) {
+            const unsigned oh = t >> 7, i = t & 127u;
+            const unsigned base = (g + oh * pc.n_group) * D;
+            const size_t row = (size_t)tok * pc.d_inner;
+            float nv = ov * tot[2u + oh];
+            const unsigned norm_idx = ((pc.gn_flags & 1u) != 0u) ? (base + i) : (i % pc.d_state);
+            nv *= norm_weight[norm_idx];
+            out[row + base + i] = nv * zinc_ssm_gdn_gate(z[row + base + i], pc.gn_flags);
+        }
+    }
+#pragma unroll
+    for (unsigned r = 0; r < RPL; r += 4u)
+        *(float4*)(srow + r) = make_float4(s[r], s[r + 1u], s[r + 2u], s[r + 3u]);
+}
+
+extern "C" __global__ __launch_bounds__(512) void ssm_decode_fused(
+    const float* __restrict__ current_input, const unsigned char* __restrict__ conv_kernel,
+    float* __restrict__ conv_state, const unsigned char* __restrict__ dt_bias,
+    const float* __restrict__ alpha, const float* __restrict__ beta, const unsigned char* __restrict__ ssm_a,
+    float* __restrict__ state, const float* __restrict__ z, const float* __restrict__ norm_weight,
+    float* __restrict__ out, SsmDecodeFusedPush pc)
+{
+    ssm_decode_fused_impl<false>(current_input, conv_kernel, conv_state, dt_bias, alpha, beta, ssm_a, state, z,
+                                 norm_weight, out, nullptr, nullptr, pc);
+}
+
+extern "C" __global__ __launch_bounds__(512) void ssm_decode_fused_history(
+    const float* __restrict__ current_input, const unsigned char* __restrict__ conv_kernel,
+    float* __restrict__ conv_state, const unsigned char* __restrict__ dt_bias,
+    const float* __restrict__ alpha, const float* __restrict__ beta, const unsigned char* __restrict__ ssm_a,
+    float* __restrict__ state, const float* __restrict__ z, const float* __restrict__ norm_weight,
+    float* __restrict__ out,
+    float* conv_hist0, float* conv_hist1, float* conv_hist2, float* conv_hist3, float* conv_hist4, float* conv_hist5, float* conv_hist6,
+    float* state_hist0, float* state_hist1, float* state_hist2, float* state_hist3, float* state_hist4, float* state_hist5, float* state_hist6,
+    SsmDecodeFusedPush pc)
+{
+    float* const conv_hist[7] = {conv_hist0, conv_hist1, conv_hist2, conv_hist3, conv_hist4, conv_hist5, conv_hist6};
+    float* const state_hist[7] = {state_hist0, state_hist1, state_hist2, state_hist3, state_hist4, state_hist5, state_hist6};
+    ssm_decode_fused_impl<true>(current_input, conv_kernel, conv_state, dt_bias, alpha, beta, ssm_a, state, z,
+                                norm_weight, out, conv_hist, state_hist, pc);
+}
+
 // ---- ssm_gated_norm (port of ssm_gated_norm.comp) ---------------------------
 // Per head: out = (o / rms(o)) * norm_weight * silu(z). One block per head.
 // flags: bit 0 = the norm weight spans every head (d_inner values) rather than
