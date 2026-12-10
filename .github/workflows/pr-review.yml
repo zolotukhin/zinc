@@ -1,6 +1,8 @@
 name: GLM Code Review
+# GitHub blocks pull_request_target on public repositories by default since
+# 2026-12-02. pull_request gives secrets only to branches in this repository.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
@@ -10,7 +12,11 @@ permissions:
 
 jobs:
   review:
-    if: ${{ !github.event.pull_request.draft }}
+    # Fork and Dependabot PRs run without ZAI_API_KEY: skip them instead of failing.
+    if: >-
+      ${{ !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]' }}
     runs-on: ubuntu-latest
     env:
       GITHUB_API_URL: ${{ github.api_url }}
@@ -21,8 +27,8 @@ jobs:
       ZAI_BASE_URL: https://api.z.ai/api/coding/paas/v4
       ZAI_MODEL: glm-5.4
     steps:
-      # pull_request_target has secrets: use this repository's default branch,
-      # including for stacked PRs whose proposed base may be a feature branch.
+      # Load the review helper from the default branch, including for stacked
+      # PRs whose base is a feature branch, so every PR uses the merged helper.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: ${{ github.repository }}
