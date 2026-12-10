@@ -3249,7 +3249,7 @@ pub const ForwardCuda = struct {
         self.copyDispatch(&cmd, &st.one.res, &m.h_input, self.q4MtpWidth());
         st.mixDispatch(self, &cmd, &st.one, 1, L, .nextn_head, &self.norm_buf, &self.hidden);
         // Drafts are only proposals: score the most frequent ids.
-        const rows = mtpDraftVocab(d.vocab);
+        const rows = mtpDraftVocabFor(d.vocab, q4_mtp_draft_vocab);
         self.lmHeadDispatchRows(&cmd, &head.gpu_buffer, head.info.type_, false, rows);
         self.argmaxDispatchFromN(&cmd, &self.logits_buf, &self.argmax_buf, rows);
         cmd.commitAndWait();
@@ -7258,7 +7258,15 @@ fn mtpDraftVocab(vocab: u32) u32 {
     // accept more proposals, offsetting the extra draft-head weight traffic.
     // The target still verifies against the complete vocabulary. CUDA keeps
     // its existing default until measured on NVIDIA hardware.
-    const n = envU32("ZINC_MTP_DRAFT_VOCAB", if (is_rocm) 98304 else 65536);
+    return mtpDraftVocabFor(vocab, if (is_rocm) 98304 else 65536);
+}
+
+/// Qwen4's draft head scores the first 64K tokens: on the R9700 they accept
+/// as many three-draft proposals as 96K at two thirds of the head's traffic.
+const q4_mtp_draft_vocab: u32 = 65536;
+
+fn mtpDraftVocabFor(vocab: u32, default_rows: u32) u32 {
+    const n = envU32("ZINC_MTP_DRAFT_VOCAB", default_rows);
     return if (n == 0 or n >= vocab) vocab else n;
 }
 
