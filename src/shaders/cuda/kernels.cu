@@ -4526,6 +4526,102 @@ extern "C" __global__ void dmmv_multi4(const unsigned char* w0, const unsigned c
     if (tid == 0) y[row] = sum;
 }
 
+// dmmv_multi4 over B tokens, four rows per block: each weight row is read once
+// for every token, and each (row, token) keeps dmmv_multi4's thread mapping,
+// additions and reduction (two wave sums, added in thread 0), so at 64
+// threads the results are bit-identical to it. Every segment's row count must
+// be a multiple of 4. x is token-major [B, K]; y_s is token-major [B, rows[s]].
+// Qwen4 verify batches run an SSM layer's qkv, z, alpha and beta projections
+// this way. grid = sum(rows) / 4, block = 64.
+template<int B>
+__device__ __forceinline__ void dmmv_multi4_btok_impl(const unsigned char* w0, const unsigned char* w1, const unsigned char* w2,
+                                                      const unsigned char* w3, const float* x, float* y0, float* y1, float* y2,
+                                                      float* y3, DmmvMultiPush pc) {
+    constexpr int R = 4;
+    unsigned row0 = blockIdx.x * (unsigned)R, s = 0;
+    while (s < 4u && row0 >= pc.rows[s]) { row0 -= pc.rows[s]; ++s; }
+    if (s == 4u) return;
+    const unsigned char* w = s == 0u ? w0 : s == 1u ? w1 : s == 2u ? w2 : w3;
+    float* y = s == 0u ? y0 : s == 1u ? y1 : s == 2u ? y2 : y3;
+    const unsigned M = pc.rows[s], tid = threadIdx.x;
+    float sum[R][B];
+    #pragma unroll
+    for (int r = 0; r < R; r++) {
+        #pragma unroll
+        for (int t = 0; t < B; t++) sum[r][t] = 0.0f;
+    }
+    if (pc.types[s] == 0u) {
+        const unsigned bpr = pc.K >> 5;
+        for (unsigned bi = tid; bi < bpr; bi += 64u) {
+            float d[R];
+            const signed char* qs[R];
+            #pragma unroll
+            for (int r = 0; r < R; r++) {
+                const unsigned char* blk = w + ((size_t)(row0 + (unsigned)r) * bpr + bi) * 34u;
+                d[r] = zinc_half_to_float((unsigned short)((unsigned)blk[0] | ((unsigned)blk[1] << 8)));
+                qs[r] = (const signed char*)(blk + 2);
+            }
+            #pragma unroll
+            for (unsigned j = 0; j < 8u; j++) {
+                float4 xx[B];
+                #pragma unroll
+                for (int t = 0; t < B; t++) xx[t] = ((const float4*)(x + (size_t)t * pc.K + (size_t)bi * 32u))[j];
+                #pragma unroll
+                for (int r = 0; r < R; r++) {
+                    const float q0 = (float)qs[r][j*4], q1 = (float)qs[r][j*4+1], q2 = (float)qs[r][j*4+2], q3 = (float)qs[r][j*4+3];
+                    #pragma unroll
+                    for (int t = 0; t < B; t++) sum[r][t] += d[r] * (q0*xx[t].x + q1*xx[t].y + q2*xx[t].z + q3*xx[t].w);
+                }
+            }
+        }
+    } else {
+        for (unsigned k = tid; k < (pc.K >> 3); k += 64u) {
+            uint4 q[R];
+            #pragma unroll
+            for (int r = 0; r < R; r++) q[r] = ((const uint4*)(w + (size_t)(row0 + (unsigned)r) * pc.K * 2u))[k];
+            #pragma unroll
+            for (int t = 0; t < B; t++) {
+                const float4* x4 = (const float4*)(x + (size_t)t * pc.K);
+                const float4 a = x4[2u * k];
+                const float4 b = x4[2u * k + 1u];
+                #pragma unroll
+                for (int r = 0; r < R; r++)
+                    sum[r][t] += __uint_as_float(q[r].x << 16) * a.x + __uint_as_float(q[r].x & 0xffff0000u) * a.y +
+                                 __uint_as_float(q[r].y << 16) * a.z + __uint_as_float(q[r].y & 0xffff0000u) * a.w +
+                                 __uint_as_float(q[r].z << 16) * b.x + __uint_as_float(q[r].z & 0xffff0000u) * b.y +
+                                 __uint_as_float(q[r].w << 16) * b.z + __uint_as_float(q[r].w & 0xffff0000u) * b.w;
+            }
+        }
+    }
+    __shared__ float sh[2][R * B];
+    const unsigned lane = tid & 31u, wid = tid >> 5;
+    #pragma unroll
+    for (int r = 0; r < R; r++) {
+        #pragma unroll
+        for (int t = 0; t < B; t++) {
+            const float v = zinc_warp_reduce_sum(sum[r][t]);
+            if (lane == 0) sh[wid][r * B + t] = v;
+        }
+    }
+    __syncthreads();
+    if (tid < (unsigned)(R * B)) {
+        const unsigned r = tid / (unsigned)B, t = tid % (unsigned)B;
+        y[(size_t)t * M + row0 + r] = sh[0][tid] + sh[1][tid];
+    }
+}
+#define ZINC_MULTI4_BTOK(B) \
+    extern "C" __global__ void __launch_bounds__(64) dmmv_multi4_btok##B(const unsigned char* w0, const unsigned char* w1, \
+        const unsigned char* w2, const unsigned char* w3, const float* x, float* y0, float* y1, float* y2, float* y3, \
+        DmmvMultiPush pc) { dmmv_multi4_btok_impl<B>(w0, w1, w2, w3, x, y0, y1, y2, y3, pc); }
+ZINC_MULTI4_BTOK(2)
+ZINC_MULTI4_BTOK(3)
+ZINC_MULTI4_BTOK(4)
+ZINC_MULTI4_BTOK(5)
+ZINC_MULTI4_BTOK(6)
+ZINC_MULTI4_BTOK(7)
+ZINC_MULTI4_BTOK(8)
+#undef ZINC_MULTI4_BTOK
+
 // ---- dmmv_q4k_fast_dual — fuse two same-input Q4_K matvecs into ONE launch ----
 // Both weights (a0,a1) share input x and inner dim K; outputs go to y0,y1. Grid
 // is M0+M1 blocks: block bx<M0 computes row bx of a0→y0, else row bx-M0 of a1→y1.
@@ -5341,6 +5437,84 @@ extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_down_wave(
     float sh = 0.0f;
     if (pc.sh_rows != 0u)
         sh = zinc_q8_0_wave_part(sh_down + (size_t)row * (pc.K >> 5) * 34u, act + (size_t)pc.n_used * pc.K, pc.K >> 5, lane);
+    float sum = 0.0f;
+#pragma unroll
+    for (unsigned e = 0; e < 8u; ++e) {
+        if (e >= pc.n_used) break;
+        const float r = zinc_warp_reduce_sum(part[e]);
+        sum += __uint_as_float(routing[pc.n_used + e]) * r;
+    }
+    if (pc.sh_rows != 0u) {
+        sh = zinc_warp_reduce_sum(sh);
+        sum += (1.0f / (1.0f + expf(-gate_scalar[0]))) * sh;
+    }
+    if (lane == 0u) y[row] += sum;
+}
+
+// dmmv_q4k_experts_gu_wave for Q8_0 routed experts (a NextN block's MoE):
+// the same grid, routing rows, shared expert and gate scalar. slice_a and
+// slice_b are byte strides; K % 256 == 0.
+extern "C" __global__ __launch_bounds__(256) void dmmv_q8_0_experts_gu_wave(
+    const unsigned char* a_gate, const unsigned char* a_up, const float* x, float* act, const unsigned* expert_ids,
+    const unsigned char* sh_gate, const unsigned char* sh_up, const float* sh_gi, float* gate_scalar, ExpertsWavePush pc) {
+    const unsigned tok = blockIdx.y;
+    x += (size_t)tok * pc.K;
+    act += (size_t)tok * (pc.n_used + (pc.sh_rows != 0u ? 1u : 0u)) * pc.M;
+    expert_ids += tok * 2u * pc.n_used;
+    gate_scalar += tok;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned g = blockIdx.x * 8u + (threadIdx.x >> 5);
+    const unsigned routed = pc.n_used * pc.M;
+    const unsigned nblk = pc.K >> 5;
+    float sg = 0.0f, su = 0.0f;
+    if (g < routed) {
+        const unsigned e = g / pc.M, row = g - e * pc.M;
+        const size_t id = expert_ids[e], rowb = (size_t)row * nblk * 34u;
+        sg = zinc_q8_0_wave_part(a_gate + id * pc.slice_a + rowb, x, nblk, lane);
+        su = zinc_q8_0_wave_part(a_up + id * pc.slice_b + rowb, x, nblk, lane);
+    } else if (g < routed + pc.sh_rows) {
+        const size_t off = (size_t)(g - routed) * nblk * 34u;
+        sg = zinc_q8_0_wave_part(sh_gate + off, x, nblk, lane);
+        su = zinc_q8_0_wave_part(sh_up + off, x, nblk, lane);
+    } else if (pc.sh_rows != 0u && g == routed + pc.sh_rows) {
+        for (unsigned k = lane * 4u; k < pc.K; k += 128u) {
+            const float4 w = *(const float4*)(sh_gi + k), v = *(const float4*)(x + k);
+            sg += w.x * v.x + w.y * v.y + w.z * v.z + w.w * v.w;
+        }
+        sg = zinc_warp_reduce_sum(sg);
+        if (lane == 0u) gate_scalar[0] = sg;
+        return;
+    } else {
+        return;
+    }
+    sg = zinc_warp_reduce_sum(sg);
+    su = zinc_warp_reduce_sum(su);
+    if (lane == 0u) act[g] = (sg / (1.0f + expf(-sg))) * su;
+}
+
+// dmmv_q4k_experts_down_wave for Q8_0 routed experts; slice_a is a byte stride.
+extern "C" __global__ __launch_bounds__(256) void dmmv_q8_0_experts_down_wave(
+    const unsigned char* a_down, const float* act, float* y, const unsigned* routing, const unsigned char* sh_down,
+    const float* gate_scalar, ExpertsWavePush pc) {
+    const unsigned tok = blockIdx.y;
+    act += (size_t)tok * (pc.n_used + (pc.sh_rows != 0u ? 1u : 0u)) * pc.K;
+    y += (size_t)tok * pc.M;
+    routing += tok * 2u * pc.n_used;
+    gate_scalar += tok;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned row = blockIdx.x * 8u + (threadIdx.x >> 5);
+    if (row >= pc.M) return;
+    const unsigned nblk = pc.K >> 5;
+    const size_t rowb = (size_t)row * nblk * 34u;
+    float part[8];
+#pragma unroll
+    for (unsigned e = 0; e < 8u; ++e) {
+        part[e] = 0.0f;
+        if (e >= pc.n_used) continue;
+        part[e] = zinc_q8_0_wave_part(a_down + (size_t)routing[e] * pc.slice_a + rowb, act + (size_t)e * pc.K, nblk, lane);
+    }
+    float sh = 0.0f;
+    if (pc.sh_rows != 0u) sh = zinc_q8_0_wave_part(sh_down + rowb, act + (size_t)pc.n_used * pc.K, nblk, lane);
     float sum = 0.0f;
 #pragma unroll
     for (unsigned e = 0; e < 8u; ++e) {
@@ -6783,8 +6957,8 @@ extern "C" __global__ void dmmv_q5k_btok27(const unsigned* a_u32, const float* x
 
 // ---- dmmv_q8_0_btok (Effort 28) — Q8_0 token-BATCH matvec --------------------
 // The Q8_0 analog: read each Q8_0 block (d + 32 int8) ONCE, reuse across B tokens.
-// Same per-element arithmetic as dmmv_q8_0_fast; per-token local sum then
-// sum[t] += s → token-identical to dmmv_q8_0_fast on x[t]. x/y token-major.
+// Each token's sum takes dmmv_q8_0_fast's additions in its order, so at
+// dmmv_q8_0_fast's block size it is token-identical to it. x/y token-major.
 template<int B>
 __device__ __forceinline__ void dmmv_q8_0_btok_impl(const unsigned char* a, const float* x, float* y, DmmvPush pc) {
     unsigned row = blockIdx.x;
@@ -6802,10 +6976,8 @@ __device__ __forceinline__ void dmmv_q8_0_btok_impl(const unsigned char* a, cons
         #pragma unroll
         for (int t = 0; t < B; t++) {
             const float4* xb = (const float4*)(x + (unsigned)t * pc.K + xb0 + (size_t)bi * 32u);
-            float s = 0.0f;
             #pragma unroll
-            for (unsigned j = 0; j < 8u; j++) { float4 xx = xb[j]; s += d * ((float)qs[j*4]*xx.x + (float)qs[j*4+1]*xx.y + (float)qs[j*4+2]*xx.z + (float)qs[j*4+3]*xx.w); }
-            sum[t] += s;
+            for (unsigned j = 0; j < 8u; j++) { float4 xx = xb[j]; sum[t] += d * ((float)qs[j*4]*xx.x + (float)qs[j*4+1]*xx.y + (float)qs[j*4+2]*xx.z + (float)qs[j*4+3]*xx.w); }
         }
     }
     #pragma unroll
@@ -6875,12 +7047,6 @@ __device__ __forceinline__ void dmmv_q8_0_btok_rows_impl(const unsigned char* a,
             d[r] = zinc_half_to_float((unsigned short)((unsigned)blk[0] | ((unsigned)blk[1] << 8)));
             qs[r] = (const signed char*)(blk + 2);
         }
-        float s[R][B];
-        #pragma unroll
-        for (int r = 0; r < R; r++) {
-            #pragma unroll
-            for (int t = 0; t < B; t++) s[r][t] = 0.0f;
-        }
         #pragma unroll
         for (unsigned j = 0; j < 8u; j++) {
             float4 xx[B];
@@ -6890,13 +7056,8 @@ __device__ __forceinline__ void dmmv_q8_0_btok_rows_impl(const unsigned char* a,
             for (int r = 0; r < R; r++) {
                 const float q0 = (float)qs[r][j*4], q1 = (float)qs[r][j*4+1], q2 = (float)qs[r][j*4+2], q3 = (float)qs[r][j*4+3];
                 #pragma unroll
-                for (int t = 0; t < B; t++) s[r][t] += d[r] * (q0*xx[t].x + q1*xx[t].y + q2*xx[t].z + q3*xx[t].w);
+                for (int t = 0; t < B; t++) sum[r][t] += d[r] * (q0*xx[t].x + q1*xx[t].y + q2*xx[t].z + q3*xx[t].w);
             }
-        }
-        #pragma unroll
-        for (int r = 0; r < R; r++) {
-            #pragma unroll
-            for (int t = 0; t < B; t++) sum[r][t] += s[r][t];
         }
     }
     __shared__ float sh[2][R * B];

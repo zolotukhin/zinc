@@ -426,6 +426,7 @@ const Pipelines = struct {
     dmmv_f32_dual: CudaPipeline, // fused SSM alpha/beta projection
     dmmv_bf16: CudaPipeline, // BF16 weights (Qwen4 mixers and SSM beta/alpha)
     dmmv_bf16_btok: [7]CudaPipeline, // 2..8 tokens, bit-identical to dmmv_bf16
+    dmmv_multi4_btok: [7]CudaPipeline, // 2..8 tokens, bit-identical to dmmv_multi4
     dmmv_f32_dual_btok2: CudaPipeline, // packed two-token SSM alpha/beta projection
     dmmv_f32_dual_btok3: CudaPipeline, // packed three-token SSM alpha/beta projection
     dmmv_f32_dual_btok4: CudaPipeline, // packed four-token SSM alpha/beta projection
@@ -527,6 +528,8 @@ const Pipelines = struct {
     dmmv_multi4: CudaPipeline, // Qwen4 decode: up to four same-input matvecs in one launch
     dmmv_q4k_experts_gu_wave: CudaPipeline, // Qwen4 decode: routed + shared gate/up/SwiGLU, a wave per row
     dmmv_q4k_experts_down_wave: CudaPipeline, // Qwen4 decode: routed + shared down, summed into hidden
+    dmmv_q8_0_experts_gu_wave: CudaPipeline, // the same for Q8_0 routed experts (a NextN block)
+    dmmv_q8_0_experts_down_wave: CudaPipeline,
     dmmv_q5k_experts: CudaPipeline, // batched gate/up or down over all experts
     dmmv_q6k_experts: CudaPipeline, // batched down (the 4 Q6_K layers of 35b-a3b)
     // Effort 29 T2: token-batched (grid.y = T) MoE prefill twins.
@@ -1328,6 +1331,7 @@ pub const ForwardCuda = struct {
         pipes.dmmv_bf16 = try init_guard.createPipeline(src.ptr, "dmmv_bf16");
         inline for (.{ "2", "3", "4", "5", "6", "7", "8" }, 0..) |suf, i| {
             pipes.dmmv_bf16_btok[i] = try init_guard.createPipeline(src.ptr, "dmmv_bf16_btok" ++ suf);
+            pipes.dmmv_multi4_btok[i] = try init_guard.createPipeline(src.ptr, "dmmv_multi4_btok" ++ suf);
         }
         pipes.dmmv_f32_dual_btok2 = try init_guard.createPipeline(src.ptr, "dmmv_f32_dual_btok2");
         pipes.dmmv_f32_dual_btok3 = try init_guard.createPipeline(src.ptr, "dmmv_f32_dual_btok3");
@@ -1383,6 +1387,8 @@ pub const ForwardCuda = struct {
         pipes.dmmv_multi4 = try init_guard.createPipeline(src.ptr, "dmmv_multi4");
         pipes.dmmv_q4k_experts_gu_wave = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_gu_wave");
         pipes.dmmv_q4k_experts_down_wave = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_wave");
+        pipes.dmmv_q8_0_experts_gu_wave = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_experts_gu_wave");
+        pipes.dmmv_q8_0_experts_down_wave = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_experts_down_wave");
         pipes.dmmv_q5k_experts = try init_guard.createPipeline(src.ptr, "dmmv_q5k_experts");
         pipes.dmmv_q6k_experts = try init_guard.createPipeline(src.ptr, "dmmv_q6k_experts");
         pipes.dmmv_q4k_experts_batched = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_batched");
@@ -3741,8 +3747,17 @@ pub const ForwardCuda = struct {
             wqkv_uses_q8 and self.prefillUsesQ8(wz, d.d_inner, T);
         const use_spec_qkv_z_pair = self.use_spec_btok and T >= 2 and T <= mtp_qwen3_max_verify and mtpQ8TypeOn(0) and reuse_q8_qkv_z and
             wqkv.info.type_ == .q4_k and wz.info.type_ == .q4_k;
+        // A Qwen4 verify batch runs qkv, z, alpha and beta in one launch, as
+        // decode does (dmmv_multi4), reading each weight row once for its tokens.
+        const multi_in_spec = self.q4 != null and self.use_spec_btok and T >= 2 and T <= 8 and !wqkv_uses_q8 and
+            wqkv.info.type_ == .q8_0 and wz.info.type_ == .q8_0 and walpha.info.type_ == .bf16 and wbeta.info.type_ == .bf16 and
+            d.n_embd % 32 == 0 and d.conv_channels % 4 == 0 and d.d_inner % 4 == 0 and d.dt_rank % 4 == 0 and
+            envFlag("ZINC_SSM_IN_MULTI", true) and envFlag("ZINC_SSM_IN_MULTI_BTOK", true);
         self.beginAct16Scope();
-        if (use_spec_qkv_z_pair) {
+        if (multi_in_spec) {
+            const mp = DmmvMultiPush{ .K = d.n_embd, .rows = .{ d.conv_channels, d.d_inner, d.dt_rank, d.dt_rank }, .types = .{ 0, 0, 1, 1 } };
+            cmd.dispatch(&self.pipes.dmmv_multi4_btok[T - 2], .{ (d.conv_channels + d.d_inner + 2 * d.dt_rank) / 4, 1, 1 }, .{ 64, 1, 1 }, &.{ &wqkv.gpu_buffer, &wz.gpu_buffer, &walpha.gpu_buffer, &wbeta.gpu_buffer, &b.norm, &b.qkv, &b.z, &b.alpha, &b.beta }, &mp, @sizeOf(DmmvMultiPush), 0);
+        } else if (use_spec_qkv_z_pair) {
             self.dmmvQ4PairQ8Spec(&cmd, &wqkv.gpu_buffer, &wz.gpu_buffer, &b.qkv, &b.z, d.conv_channels, d.d_inner, d.n_embd, T);
         } else {
             self.gemmDispatchPrefillImpl(&cmd, wqkv, &b.norm, &b.qkv, d.conv_channels, d.n_embd, T, norm_q8_ready);
@@ -3750,7 +3765,9 @@ pub const ForwardCuda = struct {
         }
         const use_spec_ab_pair = self.use_spec_btok and T >= 2 and T <= mtp_qwen3_max_verify and
             self.use_fused_ssm_f32 and walpha.info.type_ == .f32 and wbeta.info.type_ == .f32;
-        if (use_spec_ab_pair) {
+        if (multi_in_spec) {
+            // done above
+        } else if (use_spec_ab_pair) {
             const pipe: *CudaPipeline = switch (T) {
                 2 => &self.pipes.dmmv_f32_dual_btok2,
                 3 => &self.pipes.dmmv_f32_dual_btok3,
@@ -3999,12 +4016,21 @@ pub const ForwardCuda = struct {
     fn moeWaveOk(self: *ForwardCuda, L: u32) bool {
         const d = self.d;
         const ef = d.n_ff;
+        const gate_t = self.layer(L, "ffn_gate_exps.weight").info.type_;
         return self.q4 != null and d.n_experts_used <= 8 and ef % 256 == 0 and d.n_embd % 256 == 0 and d.shexp_ff == ef and
-            self.layer(L, "ffn_gate_exps.weight").info.type_ == .q4_k and self.layer(L, "ffn_up_exps.weight").info.type_ == .q4_k and
-            self.layer(L, "ffn_down_exps.weight").info.type_ == .q4_k and
+            (gate_t == .q4_k or gate_t == .q8_0) and self.layer(L, "ffn_up_exps.weight").info.type_ == gate_t and
+            self.layer(L, "ffn_down_exps.weight").info.type_ == gate_t and
             self.layer(L, "ffn_gate_shexp.weight").info.type_ == .q8_0 and self.layer(L, "ffn_up_shexp.weight").info.type_ == .q8_0 and
             self.layer(L, "ffn_down_shexp.weight").info.type_ == .q8_0 and self.layer(L, "ffn_gate_inp_shexp.weight").info.type_ == .f32 and
             envFlag("ZINC_MOE_WAVE", true);
+    }
+
+    /// The wave kernels of layer L's routed experts (Q4_K, or a NextN block's Q8_0).
+    fn moeWavePipes(self: *ForwardCuda, L: u32) struct { gu: *CudaPipeline, down: *CudaPipeline } {
+        return if (self.layer(L, "ffn_gate_exps.weight").info.type_ == .q8_0)
+            .{ .gu = &self.pipes.dmmv_q8_0_experts_gu_wave, .down = &self.pipes.dmmv_q8_0_experts_down_wave }
+        else
+            .{ .gu = &self.pipes.dmmv_q4k_experts_gu_wave, .down = &self.pipes.dmmv_q4k_experts_down_wave };
     }
 
     /// With the wave kernels, moe_router_topk computes the router logits and
@@ -4076,9 +4102,10 @@ pub const ForwardCuda = struct {
             const rp = RouterTopkPush{ .n_experts = d.n_experts, .K = d.n_embd, .k = n_used };
             cmd.dispatch(&self.pipes.moe_router_topk, .{ ceilDiv(d.n_experts, 4), T, 1 }, .{ 128, 1, 1 }, &.{ &wrouter.gpu_buffer, &b.ffn_norm, &b.router_logits_e, &b.router_table_e, &self.router_done_buf }, &rp, @sizeOf(RouterTopkPush), 0);
             const gp = ExpertsWavePush{ .M = ef, .K = d.n_embd, .slice_a = gate_slice, .slice_b = up_slice, .n_used = n_used, .sh_rows = sf };
-            cmd.dispatch(&self.pipes.dmmv_q4k_experts_gu_wave, .{ ceilDiv(n_used * ef + sf + 1, 8), T, 1 }, .{ 256, 1, 1 }, &.{ &wge.gpu_buffer, &wue.gpu_buffer, &b.ffn_norm, &self.moe_verify_act, &b.router_table_e, &self.layer(L, "ffn_gate_shexp.weight").gpu_buffer, &self.layer(L, "ffn_up_shexp.weight").gpu_buffer, &self.layer(L, "ffn_gate_inp_shexp.weight").gpu_buffer, &self.gate_scalar_buf }, &gp, @sizeOf(ExpertsWavePush), 0);
+            const wp = self.moeWavePipes(L);
+            cmd.dispatch(wp.gu, .{ ceilDiv(n_used * ef + sf + 1, 8), T, 1 }, .{ 256, 1, 1 }, &.{ &wge.gpu_buffer, &wue.gpu_buffer, &b.ffn_norm, &self.moe_verify_act, &b.router_table_e, &self.layer(L, "ffn_gate_shexp.weight").gpu_buffer, &self.layer(L, "ffn_up_shexp.weight").gpu_buffer, &self.layer(L, "ffn_gate_inp_shexp.weight").gpu_buffer, &self.gate_scalar_buf }, &gp, @sizeOf(ExpertsWavePush), 0);
             const dp = ExpertsWavePush{ .M = d.n_embd, .K = ef, .slice_a = down_slice, .slice_b = 0, .n_used = n_used, .sh_rows = 1 };
-            cmd.dispatch(&self.pipes.dmmv_q4k_experts_down_wave, .{ ceilDiv(d.n_embd, 8), T, 1 }, .{ 256, 1, 1 }, &.{ &wde.gpu_buffer, &self.moe_verify_act, &b.hidden, &b.router_table_e, &self.layer(L, "ffn_down_shexp.weight").gpu_buffer, &self.gate_scalar_buf }, &dp, @sizeOf(ExpertsWavePush), 0);
+            cmd.dispatch(wp.down, .{ ceilDiv(d.n_embd, 8), T, 1 }, .{ 256, 1, 1 }, &.{ &wde.gpu_buffer, &self.moe_verify_act, &b.hidden, &b.router_table_e, &self.layer(L, "ffn_down_shexp.weight").gpu_buffer, &self.gate_scalar_buf }, &dp, @sizeOf(ExpertsWavePush), 0);
             self.blockOutputPrefill(&cmd, T, b);
             self.submit(cmd);
             return;
@@ -6364,8 +6391,9 @@ pub const ForwardCuda = struct {
         const gate_pipe = self.expertsPipe(wge.info.type_);
         const up_pipe = self.expertsPipe(wue.info.type_);
         const down_pipe = self.expertsPipe(wde.info.type_);
-        const batched_experts = gate_pipe != null and up_pipe != null and down_pipe != null;
-        const wave = batched_experts and self.moeWaveOk(L);
+        const wave = self.moeWaveOk(L);
+        // The wave kernels also read the expert ids on the GPU.
+        const batched_experts = wave or (gate_pipe != null and up_pipe != null and down_pipe != null);
         const fused_router = wave and self.moeFusedRouterOk(L);
 
         // --- Router: rms_norm → logits → top-k softmax. -----------------------
@@ -6433,9 +6461,10 @@ pub const ForwardCuda = struct {
             // projections, routing weights and sigmoid gate, summed into hidden.
             if (wave) {
                 const gp = ExpertsWavePush{ .M = ef, .K = d.n_embd, .slice_a = gate_slice, .slice_b = up_slice, .n_used = n_used, .sh_rows = ef };
-                cmd.dispatch(&self.pipes.dmmv_q4k_experts_gu_wave, .{ ceilDiv(n_used * ef + ef + 1, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &wge.gpu_buffer, &wue.gpu_buffer, &self.ffn_norm_buf, &self.swiglu_buf, &self.router_out_buf, &self.layer(L, "ffn_gate_shexp.weight").gpu_buffer, &self.layer(L, "ffn_up_shexp.weight").gpu_buffer, &self.layer(L, "ffn_gate_inp_shexp.weight").gpu_buffer, &self.gate_scalar_buf }, &gp, @sizeOf(ExpertsWavePush), 0);
+                const wp = self.moeWavePipes(L);
+                cmd.dispatch(wp.gu, .{ ceilDiv(n_used * ef + ef + 1, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &wge.gpu_buffer, &wue.gpu_buffer, &self.ffn_norm_buf, &self.swiglu_buf, &self.router_out_buf, &self.layer(L, "ffn_gate_shexp.weight").gpu_buffer, &self.layer(L, "ffn_up_shexp.weight").gpu_buffer, &self.layer(L, "ffn_gate_inp_shexp.weight").gpu_buffer, &self.gate_scalar_buf }, &gp, @sizeOf(ExpertsWavePush), 0);
                 const dp = ExpertsWavePush{ .M = d.n_embd, .K = ef, .slice_a = down_slice, .slice_b = 0, .n_used = n_used, .sh_rows = 1 };
-                cmd.dispatch(&self.pipes.dmmv_q4k_experts_down_wave, .{ ceilDiv(d.n_embd, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &wde.gpu_buffer, &self.swiglu_buf, &self.hidden, &self.router_out_buf, &self.layer(L, "ffn_down_shexp.weight").gpu_buffer, &self.gate_scalar_buf }, &dp, @sizeOf(ExpertsWavePush), 0);
+                cmd.dispatch(wp.down, .{ ceilDiv(d.n_embd, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &wde.gpu_buffer, &self.swiglu_buf, &self.hidden, &self.router_out_buf, &self.layer(L, "ffn_down_shexp.weight").gpu_buffer, &self.gate_scalar_buf }, &dp, @sizeOf(ExpertsWavePush), 0);
             } else if (batched_experts) {
                 const nrows_gu = n_used * ef;
                 const pg = ExpertsPush{ .M = ef, .K = d.n_embd, .slice = gate_slice, .x_stride = 0, .n_used = n_used };
