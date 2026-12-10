@@ -300,6 +300,28 @@ const GemmPush = extern struct {
 };
 const ArgmaxPush = extern struct { N: u32 };
 const ArgmaxV2Push = extern struct { N: u32, partials: u32 };
+const LmQ4Push = extern struct { V: u32, K: u32, T: u32 };
+const LmQ4FinalPush = extern struct { nb: u32 };
+
+/// Exact greedy LM head through a 4-bit copy of a Q8_0 head (lmq4_* in
+/// kernels.cu): the copy scores every row, and only rows within the error
+/// bound of the best are rescored with the Q8_0 head's own arithmetic, so the
+/// argmax is the full head's. `keys` and `done` are launch counters the last
+/// pass-1 block clears.
+const LmQ4 = struct {
+    nib: CudaBuffer, // [ceil(vocab / 32)][K / 32][32] uint4: 32 nibbles per block
+    sc: CudaBuffer, // same layout, (d, m) f16 pairs
+    rowce: CudaBuffer, // [vocab rounded up to 32] float2 error-bound coefficients
+    thr: CudaBuffer, // [lmq4_max_t][4] f32: threshold logit, |h|_2, |h|_1
+    part: CudaBuffer, // [lmq4_max_t][blocks][2] pass-2 partial maxima
+    keys: CudaBuffer, // [lmq4_max_t] u64
+    done: CudaBuffer, // u32
+
+    fn deinit(self: *LmQ4) void {
+        inline for (.{ &self.nib, &self.sc, &self.rowce, &self.thr, &self.part, &self.keys, &self.done }) |b| buffer.freeBuffer(b);
+    }
+};
+const lmq4_max_t: u32 = 8;
 const EmbedPush = extern struct { K: u32, vocab: u32 };
 // MoE router/combine kernels (byte-match kernels.cu).
 const TopkPush = extern struct { n_experts: u32, k: u32 };
@@ -564,6 +586,10 @@ const Pipelines = struct {
     argmax: CudaPipeline,
     argmax_partials: CudaPipeline,
     argmax_finalize: CudaPipeline,
+    lmq4_quantize: CudaPipeline, // one-time 4-bit copy of a Q8_0 LM head
+    lmq4_pass1: [3]CudaPipeline, // 4-bit scores for 1, <=4, <=8 rows
+    lmq4_pass2: CudaPipeline, // exact rescoring of the candidates
+    lmq4_finalize: CudaPipeline,
     embed_q4k: CudaPipeline, // GPU-side Q4_K embedding-row dequant (Effort 25 c5)
     // MoE (qwen2_moe). Compiled unconditionally; only dispatched when n_experts>0.
     softmax_topk: CudaPipeline,
@@ -1164,6 +1190,10 @@ pub const ForwardCuda = struct {
     use_decode_q8_q5: bool = false,
     use_decode_q8_q4_pair: bool = false,
     use_argmax_v2: bool = false,
+    /// The greedy LM head's 4-bit pre-pass (Qwen4), when built.
+    lmq4: ?LmQ4 = null,
+    /// logits_buf holds pre-pass scores, not logits; readLogits recomputes.
+    logits_stale: bool = false,
     use_decode_ssm_col_warp: bool = false,
     use_decode_ssm_fast: bool = false,
     use_fused_ssm_f32: bool = false,
@@ -1596,6 +1626,10 @@ pub const ForwardCuda = struct {
         pipes.argmax = try init_guard.createPipeline(src.ptr, "argmax");
         pipes.argmax_partials = try init_guard.createPipeline(src.ptr, "argmax_partials");
         pipes.argmax_finalize = try init_guard.createPipeline(src.ptr, "argmax_finalize");
+        pipes.lmq4_quantize = try init_guard.createPipeline(src.ptr, "lmq4_quantize");
+        inline for (.{ "lmq4_pass1_t1", "lmq4_pass1_t4", "lmq4_pass1_t8" }, 0..) |name, i| pipes.lmq4_pass1[i] = try init_guard.createPipeline(src.ptr, name);
+        pipes.lmq4_pass2 = try init_guard.createPipeline(src.ptr, "lmq4_pass2");
+        pipes.lmq4_finalize = try init_guard.createPipeline(src.ptr, "lmq4_finalize");
         pipes.embed_q4k = try init_guard.createPipeline(src.ptr, "embed_lookup_q4k");
         pipes.softmax_topk = try init_guard.createPipeline(src.ptr, "softmax_topk");
         pipes.softmax_topk_warp = try init_guard.createPipeline(src.ptr, "softmax_topk_warp");
@@ -2108,6 +2142,7 @@ pub const ForwardCuda = struct {
         }
 
         init_guard.commit();
+        if (self.q4 != null) self.initLmQ4();
         if (self.q4) |*state| state.startPrefault(allocator, model);
         return self;
     }
@@ -2121,6 +2156,7 @@ pub const ForwardCuda = struct {
         if (self.prompt_cache) |*cache| cache.deinit(a);
         if (self.mtp) |*state| state.deinit(a);
         if (self.q4) |*state| state.deinit(a);
+        if (self.lmq4) |*lq| lq.deinit();
         if (self.graph) |g| shim.cuda_graph_free(g);
         buffer.freeBuffer(&self.attn_split);
         buffer.freeBuffer(&self.attn_split_rows);
@@ -2796,8 +2832,12 @@ pub const ForwardCuda = struct {
         defer buffer.freeBuffer(&row.res);
         var cmd = try command.beginCommand(self.ctx);
         state.mixDispatch(self, &cmd, &row, 1, 0, .head, &self.norm_buf, &self.hidden);
-        self.lmHeadDispatch(&cmd, &lm_head.gpu_buffer, lm_head.info.type_, false);
-        self.argmaxDispatch(&cmd, &self.argmax_buf);
+        if (self.lmq4 != null) {
+            self.lmQ4ArgmaxDispatch(&cmd, &self.norm_buf, &self.logits_buf, 1, self.d.vocab, &self.argmax_buf);
+        } else {
+            self.lmHeadDispatch(&cmd, &lm_head.gpu_buffer, lm_head.info.type_, false);
+            self.argmaxDispatch(&cmd, &self.argmax_buf);
+        }
         cmd.commitAndWait();
         var tok: u32 = 0;
         buffer.download(self.ctx, &self.argmax_buf, std.mem.asBytes(&tok));
@@ -3517,8 +3557,12 @@ pub const ForwardCuda = struct {
         st.mixDispatch(self, &cmd, &st.one, 1, L, .nextn_head, &self.norm_buf, &self.hidden);
         // Drafts are only proposals: score the most frequent ids.
         const rows = mtpDraftVocabFor(d.vocab, q4_mtp_draft_vocab);
-        self.lmHeadDispatchRows(&cmd, &head.gpu_buffer, head.info.type_, false, rows);
-        self.argmaxDispatchFromN(&cmd, &self.logits_buf, &self.argmax_buf, rows);
+        if (self.lmq4 != null) {
+            self.lmQ4ArgmaxDispatch(&cmd, &self.norm_buf, &self.logits_buf, 1, rows, &self.argmax_buf);
+        } else {
+            self.lmHeadDispatchRows(&cmd, &head.gpu_buffer, head.info.type_, false, rows);
+            self.argmaxDispatchFromN(&cmd, &self.logits_buf, &self.argmax_buf, rows);
+        }
         // One sync: the token comes back in the same stream wait (on the
         // R9700 this beats a sync and a separate copy after a draft and a
         // verify, though not after a full decode step).
@@ -3577,12 +3621,16 @@ pub const ForwardCuda = struct {
         cmd = try command.beginCommand(self.ctx);
         self.copyDispatch(&cmd, &sc.res, &q.target, T * self.q4MtpWidth());
         st.mixDispatch(self, &cmd, sc, T, 0, .head, &b.norm, &b.hidden);
-        self.gemmDispatchPrefillImpl(&cmd, head, &b.norm, &m.verify_logits, d.vocab, d.n_embd, T, false);
-        for (0..T) |t| {
-            logits_rows[t] = try buffer.aliasBuffer(&m.verify_logits, t * d.vocab * @sizeOf(f32), d.vocab * @sizeOf(f32));
-            argmax_rows[t] = try buffer.aliasBuffer(&m.verify_argmax, t * @sizeOf(u32), @sizeOf(u32));
-            n_alias += 1;
-            self.argmaxDispatchFrom(&cmd, &logits_rows[t], &argmax_rows[t]);
+        if (self.lmq4 != null and T <= lmq4_max_t) {
+            self.lmQ4ArgmaxDispatch(&cmd, &b.norm, &m.verify_logits, T, d.vocab, &m.verify_argmax);
+        } else {
+            self.gemmDispatchPrefillImpl(&cmd, head, &b.norm, &m.verify_logits, d.vocab, d.n_embd, T, false);
+            for (0..T) |t| {
+                logits_rows[t] = try buffer.aliasBuffer(&m.verify_logits, t * d.vocab * @sizeOf(f32), d.vocab * @sizeOf(f32));
+                argmax_rows[t] = try buffer.aliasBuffer(&m.verify_argmax, t * @sizeOf(u32), @sizeOf(u32));
+                n_alias += 1;
+                self.argmaxDispatchFrom(&cmd, &logits_rows[t], &argmax_rows[t]);
+            }
         }
         // One sync: the predictions come back in the same stream wait.
         if (self.host_preds.len == 0) self.host_preds = try buffer.allocHost(u32, mtp_max_verify);
@@ -6494,6 +6542,10 @@ pub const ForwardCuda = struct {
         const want_q8 = self.use_decode_q8_lm and lm_type == .q6_k;
         const norm_q8_ready = if (self.q4) |*state| blk: {
             state.mixDispatch(self, cmd, &state.one, 1, 0, .head, &self.norm_buf, &self.hidden);
+            if (self.lmq4 != null) {
+                self.lmQ4ArgmaxDispatch(cmd, &self.norm_buf, &self.logits_buf, 1, d.vocab, &self.argmax_buf);
+                return;
+            }
             break :blk false;
         } else self.rmsNormDecodeDispatch(cmd, &self.hidden, out_norm, &self.norm_buf, d.n_embd, want_q8);
         self.lmHeadDispatch(cmd, lm_head, lm_type, norm_q8_ready);
@@ -7068,6 +7120,16 @@ pub const ForwardCuda = struct {
 
     /// Download the top of the logits buffer (for top-k reporting).
     pub fn readLogits(self: *ForwardCuda, out: []f32) void {
+        // The greedy head left pre-pass scores; score every row of the last
+        // decode or prefill position (its normalized state is still in norm_buf).
+        if (self.logits_stale) if (self.model.get("output.weight")) |head| {
+            if (command.beginCommand(self.ctx)) |cmd_| {
+                var cmd = cmd_;
+                self.lmHeadDispatch(&cmd, &head.gpu_buffer, head.info.type_, false);
+                cmd.commitAndWait();
+                self.logits_stale = false;
+            } else |_| {}
+        };
         buffer.download(self.ctx, &self.logits_buf, std.mem.sliceAsBytes(out[0..@min(out.len, self.d.vocab)]));
     }
 
@@ -7519,6 +7581,61 @@ pub const ForwardCuda = struct {
         const per_head: u32 = if (wnorm.info.numElements() == self.d.d_inner) 1 else 0;
         const sigmoid_gate: u32 = if (self.q4 != null) 2 else 0;
         return per_head | sigmoid_gate;
+    }
+
+    /// Build the LM head's 4-bit copy (Qwen4 with a Q8_0 head) when the device
+    /// keeps 1 GiB free beyond it; otherwise the full head stays in use.
+    /// ZINC_LM_Q4=0 keeps the full head.
+    fn initLmQ4(self: *ForwardCuda) void {
+        const d = self.d;
+        const head = self.model.get("output.weight") orelse return;
+        if (head.info.type_ != .q8_0 or d.n_embd % 32 != 0 or d.n_embd > 2048 or !envFlag("ZINC_LM_Q4", true)) return;
+        const rows_alloc = (d.vocab + 31) / 32 * 32;
+        const blocks = @as(usize, rows_alloc) * (d.n_embd / 32);
+        const bytes = blocks * 20 + @as(usize, rows_alloc) * 8;
+        const reserve: u64 = 1024 * 1024 * 1024;
+        if (shim.cuda_free_memory(self.ctx) < @as(u64, bytes) + reserve) {
+            log.info("LM head: full Q8_0 head (no room for its {d} MiB 4-bit copy)", .{bytes >> 20});
+            return;
+        }
+        var bufs: [7]CudaBuffer = undefined;
+        const sizes = [7]usize{ blocks * 16, blocks * 4, @as(usize, rows_alloc) * 8, lmq4_max_t * 4 * 4, @as(usize, lmq4_max_t) * ceilDiv(d.vocab, 256) * 8, lmq4_max_t * 8, 64 };
+        var n: usize = 0;
+        while (n < sizes.len) : (n += 1) {
+            bufs[n] = buffer.createBuffer(self.ctx, sizes[n]) catch {
+                for (bufs[0..n]) |*b| buffer.freeBuffer(b);
+                log.info("LM head: full Q8_0 head (4-bit copy allocation failed)", .{});
+                return;
+            };
+        }
+        const zeros: [16]u32 = @splat(0);
+        buffer.upload(self.ctx, &bufs[5], std.mem.sliceAsBytes(zeros[0 .. lmq4_max_t * 2]));
+        buffer.upload(self.ctx, &bufs[6], std.mem.sliceAsBytes(zeros[0..1]));
+        var cmd = command.beginCommand(self.ctx) catch {
+            for (&bufs) |*b| buffer.freeBuffer(b);
+            return;
+        };
+        const push = LmQ4Push{ .V = d.vocab, .K = d.n_embd, .T = 0 };
+        cmd.dispatch(&self.pipes.lmq4_quantize, .{ rows_alloc / 32, 1, 1 }, .{ 32, 1, 1 }, &.{ &head.gpu_buffer, &bufs[0], &bufs[1], &bufs[2] }, &push, @sizeOf(LmQ4Push), 0);
+        cmd.commitAndWait();
+        self.lmq4 = .{ .nib = bufs[0], .sc = bufs[1], .rowce = bufs[2], .thr = bufs[3], .part = bufs[4], .keys = bufs[5], .done = bufs[6] };
+        log.info("LM head: exact greedy argmax through a {d} MiB 4-bit pre-pass (ZINC_LM_Q4=0 for the full Q8_0 head)", .{bytes >> 20});
+    }
+
+    /// Greedy argmax of the LM head for the `T` rows of `x` (stride n_embd)
+    /// over the first `rows` vocabulary rows, into the u32s of `out`; `scores`
+    /// (T * rows floats) receives the 4-bit scores, so it no longer holds logits.
+    fn lmQ4ArgmaxDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, x: *const CudaBuffer, scores: *const CudaBuffer, T: u32, rows: u32, out: *const CudaBuffer) void {
+        const lq = &self.lmq4.?;
+        const head = self.model.get("output.weight").?;
+        const push = LmQ4Push{ .V = rows, .K = self.d.n_embd, .T = T };
+        const nb = ceilDiv(rows, 256);
+        const p1 = &self.pipes.lmq4_pass1[if (T == 1) 0 else if (T <= 4) 1 else 2];
+        cmd.dispatch(p1, .{ nb, 1, 1 }, .{ 256, 1, 1 }, &.{ &lq.nib, &lq.sc, x, &head.gpu_buffer, scores, &lq.keys, &lq.done, &lq.thr }, &push, @sizeOf(LmQ4Push), 0);
+        cmd.dispatch(&self.pipes.lmq4_pass2, .{ nb, 1, 1 }, .{ 256, 1, 1 }, &.{ scores, &lq.rowce, &lq.thr, &head.gpu_buffer, x, &lq.part }, &push, @sizeOf(LmQ4Push), 0);
+        const fp = LmQ4FinalPush{ .nb = nb };
+        cmd.dispatch(&self.pipes.lmq4_finalize, .{ T, 1, 1 }, .{ 256, 1, 1 }, &.{ &lq.part, out }, &fp, @sizeOf(LmQ4FinalPush), 0);
+        if (scores.handle == self.logits_buf.handle) self.logits_stale = true;
     }
 
     fn argmaxDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, out: *const CudaBuffer) void {
