@@ -2592,6 +2592,8 @@ fn prefillCheckMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_pat
     const batched_ns = timer.read();
     fwd.readLogits(logits);
     printTopk("BATCHED", last, ids[last], logits, 5);
+    const batched_logits = try allocator.dupe(f32, logits);
+    defer allocator.free(batched_logits);
 
     try fwd.resetState();
     timer = try host_io.Timer.start();
@@ -2600,6 +2602,13 @@ fn prefillCheckMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_pat
     const serial_ns = timer.read();
     fwd.readLogits(logits);
     printTopk("SERIAL", last, ids[last], logits, 5);
+    var max_diff: f32 = 0;
+    var exact: usize = 0;
+    for (batched_logits, logits) |a, b| {
+        max_diff = @max(max_diff, @abs(a - b));
+        if (@as(u32, @bitCast(a)) == @as(u32, @bitCast(b))) exact += 1;
+    }
+    std.debug.print("PFCHECK logits bit-equal {d}/{d}, max |diff| {e}\n", .{ exact, logits.len, max_diff });
     const n: f64 = @floatFromInt(ids.len);
     std.debug.print("PFCHECK tokens={d} first batched={d} serial={d} batched={d:.1} tok/s serial={d:.1} tok/s\n", .{
         ids.len,                                         first,                                          serial_first,
@@ -2617,6 +2626,11 @@ fn prefillBenchMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_pat
     defer model.deinit();
     var fwd = try Engine.init(allocator, &model, @max(512, @as(u32, @intCast(ids.len)) + 16));
     defer fwd.deinit();
+    // ZINC_PFBENCH_SPEC=1 times the pass as a speculative verify would run it.
+    if (host_io.getenv("ZINC_PFBENCH_SPEC")) |v| switch (fwd) {
+        .qwen => |*e| e.use_spec_btok = std.mem.eql(u8, v, "1"),
+        else => {},
+    };
     _ = try fwd.prefillBatched(ids);
     std.debug.print("PFBENCH warmup done\n", .{});
     var r: u32 = 0;

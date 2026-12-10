@@ -1211,12 +1211,17 @@ extern "C" __global__ void softmax_topk_warp(const float* logits, unsigned* out,
 // Router logits and top-k in one launch (Qwen4 decode): each wave computes one
 // expert's logit w[e] . x (F32, K % 128 == 0) into `logits`; the last block to
 // finish, found with a counter that starts and ends at 0, loads all logits and
-// runs zinc_softmax_topk_wave. grid = ceil(n_experts / 4), block = 128.
+// runs zinc_softmax_topk_wave. grid = (ceil(n_experts / 4), tokens), block =
+// 128; token t reads x[t*K ..] and owns logits, out (2k words) and counter[t].
 struct RouterTopkPush { unsigned n_experts, K, k; };
 extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float* w, const float* x, float* logits, unsigned* out,
                                                                    unsigned* counter, RouterTopkPush pc) {
     __shared__ float lg[256];
     __shared__ unsigned last;
+    x += (size_t)blockIdx.y * pc.K;
+    logits += (size_t)blockIdx.y * pc.n_experts;
+    out += (size_t)blockIdx.y * 2u * pc.k;
+    counter += blockIdx.y;
     const unsigned lane = threadIdx.x & 31u;
     const unsigned e = blockIdx.x * 4u + (threadIdx.x >> 5);
     if (e < pc.n_experts) {
@@ -5236,10 +5241,16 @@ struct ExpertsWavePush { unsigned M, K, slice_a, slice_b, n_used, sh_rows; };
 // act[e*M + row] = silu(gate_e[row] . x) * (up_e[row] . x) for each routed slot
 // e (expert ids[e], Q4_K). With sh_rows = M, also act[n_used*M + row] for the
 // Q8_0 shared expert, and gate_scalar[0] = sh_gi . x (F32) from one extra wave.
-// grid = ceil((n_used * M + sh_rows + (sh_rows != 0)) / 8).
+// grid = (ceil((n_used * M + sh_rows + (sh_rows != 0)) / 8), tokens): token t
+// has its own x, act, routing row (2 * n_used words) and gate scalar.
 extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_gu_wave(
     const unsigned* a_gate, const unsigned* a_up, const float* x, float* act, const unsigned* expert_ids,
     const unsigned char* sh_gate, const unsigned char* sh_up, const float* sh_gi, float* gate_scalar, ExpertsWavePush pc) {
+    const unsigned tok = blockIdx.y;
+    x += (size_t)tok * pc.K;
+    act += (size_t)tok * (pc.n_used + (pc.sh_rows != 0u ? 1u : 0u)) * pc.M;
+    expert_ids += tok * 2u * pc.n_used;
+    gate_scalar += tok;
     const unsigned lane = threadIdx.x & 31u;
     const unsigned g = blockIdx.x * 8u + (threadIdx.x >> 5);
     const unsigned routed = pc.n_used * pc.M;
@@ -5285,10 +5296,16 @@ extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_gu_wave(
 // y[row] += sum_e w_e * (down_e[row] . act[e*K ...]) over the routed slots
 // (expert ids[e], Q4_K, byte slice slice_a; w_e the routing weights after the
 // ids), plus sigmoid(gate_scalar[0]) * (sh_down[row] . act[n_used*K ...]) when
-// sh_rows != 0. Each wave owns one output row, so no atomics. grid = ceil(M / 8).
+// sh_rows != 0. Each wave owns one output row, so no atomics. grid =
+// (ceil(M / 8), tokens), token t's y and act rows following each other.
 extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_down_wave(
     const unsigned* a_down, const float* act, float* y, const unsigned* routing, const unsigned char* sh_down,
     const float* gate_scalar, ExpertsWavePush pc) {
+    const unsigned tok = blockIdx.y;
+    act += (size_t)tok * (pc.n_used + (pc.sh_rows != 0u ? 1u : 0u)) * pc.K;
+    y += (size_t)tok * pc.M;
+    routing += tok * 2u * pc.n_used;
+    gate_scalar += tok;
     const unsigned lane = threadIdx.x & 31u;
     const unsigned row = blockIdx.x * 8u + (threadIdx.x >> 5);
     if (row >= pc.M) return;
@@ -6816,6 +6833,88 @@ extern "C" __global__ void dmmv_q8_0_btok24(const unsigned char* a, const float*
 extern "C" __global__ void dmmv_q8_0_btok25(const unsigned char* a, const float* x, float* y, DmmvPush pc) { dmmv_q8_0_btok_impl<25>(a, x, y, pc); }
 extern "C" __global__ void dmmv_q8_0_btok26(const unsigned char* a, const float* x, float* y, DmmvPush pc) { dmmv_q8_0_btok_impl<26>(a, x, y, pc); }
 extern "C" __global__ void dmmv_q8_0_btok27(const unsigned char* a, const float* x, float* y, DmmvPush pc) { dmmv_q8_0_btok_impl<27>(a, x, y, pc); }
+
+// Several rows per block (R): each thread's activation loads serve all R rows,
+// which divides by R the cache traffic that bounds dmmv_q8_0_btok_impl at a
+// few tokens (it rereads B tokens of activations per row). Each (row, token)
+// keeps dmmv_q8_0_fast's thread mapping, per-block arithmetic and reduction
+// order (two wave sums, added in thread 0), so the results stay bit-identical
+// to it. Block = 64 threads.
+template<int B, int R>
+__device__ __forceinline__ void dmmv_q8_0_btok_rows_impl(const unsigned char* a, const float* x, float* y, DmmvPush pc) {
+    const unsigned row0 = blockIdx.x * (unsigned)R;
+    if (row0 >= pc.M) return;
+    const unsigned bpr = pc.K >> 5;
+    const unsigned xb0 = pc.x_offset >> 2, tid = threadIdx.x;
+    const unsigned char* arow[R];
+    #pragma unroll
+    for (int r = 0; r < R; r++) arow[r] = a + pc.a_offset + (size_t)min(row0 + (unsigned)r, pc.M - 1u) * bpr * 34u;
+    float sum[R][B];
+    #pragma unroll
+    for (int r = 0; r < R; r++) {
+        #pragma unroll
+        for (int t = 0; t < B; t++) sum[r][t] = 0.0f;
+    }
+    for (unsigned bi = tid; bi < bpr; bi += 64u) {
+        float d[R];
+        const signed char* qs[R];
+        #pragma unroll
+        for (int r = 0; r < R; r++) {
+            const unsigned char* blk = arow[r] + (size_t)bi * 34u;
+            d[r] = zinc_half_to_float((unsigned short)((unsigned)blk[0] | ((unsigned)blk[1] << 8)));
+            qs[r] = (const signed char*)(blk + 2);
+        }
+        float s[R][B];
+        #pragma unroll
+        for (int r = 0; r < R; r++) {
+            #pragma unroll
+            for (int t = 0; t < B; t++) s[r][t] = 0.0f;
+        }
+        #pragma unroll
+        for (unsigned j = 0; j < 8u; j++) {
+            float4 xx[B];
+            #pragma unroll
+            for (int t = 0; t < B; t++) xx[t] = ((const float4*)(x + (unsigned)t * pc.K + xb0 + (size_t)bi * 32u))[j];
+            #pragma unroll
+            for (int r = 0; r < R; r++) {
+                const float q0 = (float)qs[r][j*4], q1 = (float)qs[r][j*4+1], q2 = (float)qs[r][j*4+2], q3 = (float)qs[r][j*4+3];
+                #pragma unroll
+                for (int t = 0; t < B; t++) s[r][t] += d[r] * (q0*xx[t].x + q1*xx[t].y + q2*xx[t].z + q3*xx[t].w);
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < R; r++) {
+            #pragma unroll
+            for (int t = 0; t < B; t++) sum[r][t] += s[r][t];
+        }
+    }
+    __shared__ float sh[2][R * B];
+    const unsigned lane = tid & 31u, wid = tid >> 5;
+    #pragma unroll
+    for (int r = 0; r < R; r++) {
+        #pragma unroll
+        for (int t = 0; t < B; t++) {
+            const float v = zinc_warp_reduce_sum(sum[r][t]);
+            if (lane == 0) sh[wid][r * B + t] = v;
+        }
+    }
+    __syncthreads();
+    if (tid < (unsigned)(R * B)) {
+        const unsigned r = tid / (unsigned)B, t = tid % (unsigned)B, row = row0 + r;
+        if (row < pc.M) {
+            const float v = sh[0][tid] + sh[1][tid];
+            const unsigned yi = (pc.y_offset >> 2) + t * pc.M + row;
+            if (pc.acc_mode != 0u) y[yi] += v; else y[yi] = v;
+        }
+    }
+}
+extern "C" __global__ void __launch_bounds__(64) dmmv_q8_0_btok2_r4(const unsigned char* a, const float* x, float* y, DmmvPush pc) { dmmv_q8_0_btok_rows_impl<2, 4>(a, x, y, pc); }
+extern "C" __global__ void __launch_bounds__(64) dmmv_q8_0_btok3_r4(const unsigned char* a, const float* x, float* y, DmmvPush pc) { dmmv_q8_0_btok_rows_impl<3, 4>(a, x, y, pc); }
+extern "C" __global__ void __launch_bounds__(64) dmmv_q8_0_btok4_r4(const unsigned char* a, const float* x, float* y, DmmvPush pc) { dmmv_q8_0_btok_rows_impl<4, 4>(a, x, y, pc); }
+extern "C" __global__ void __launch_bounds__(64) dmmv_q8_0_btok5_r4(const unsigned char* a, const float* x, float* y, DmmvPush pc) { dmmv_q8_0_btok_rows_impl<5, 4>(a, x, y, pc); }
+extern "C" __global__ void __launch_bounds__(64) dmmv_q8_0_btok6_r4(const unsigned char* a, const float* x, float* y, DmmvPush pc) { dmmv_q8_0_btok_rows_impl<6, 4>(a, x, y, pc); }
+extern "C" __global__ void __launch_bounds__(64) dmmv_q8_0_btok7_r4(const unsigned char* a, const float* x, float* y, DmmvPush pc) { dmmv_q8_0_btok_rows_impl<7, 4>(a, x, y, pc); }
+extern "C" __global__ void __launch_bounds__(64) dmmv_q8_0_btok8_r4(const unsigned char* a, const float* x, float* y, DmmvPush pc) { dmmv_q8_0_btok_rows_impl<8, 4>(a, x, y, pc); }
 
 // ---- dmmv_q5k multi-row (perf research, agenda 1: extend mr2 to Q5_K) --------
 // One block computes R=2 output rows; each shared x-superblock loaded once and
@@ -13182,6 +13281,63 @@ extern "C" __global__ void dmmv_bf16(const unsigned short* w, const float* x, fl
     }
 }
 
+// dmmv_bf16 over B tokens (a speculative verify): each weight load serves all
+// B tokens. Per token the arithmetic, thread mapping and reduction are
+// dmmv_bf16's, or, launched with 64 threads, dmmv_multi4's BF16 rows', so the
+// results are bit-identical to decode's. grid = M.
+template<int B>
+__device__ __forceinline__ void dmmv_bf16_btok_impl(const unsigned short* w, const float* x, float* y, DmmvPush pc) {
+    const unsigned row = blockIdx.x;
+    if (row >= pc.M) return;
+    const unsigned short* wr = w + (pc.a_offset >> 1) + (size_t)row * pc.K;
+    const float* xr = x + (pc.x_offset >> 2);
+    float sum[B];
+    #pragma unroll
+    for (int t = 0; t < B; t++) sum[t] = 0.0f;
+    if (((pc.K & 7u) == 0u) && ((((size_t)wr) | ((size_t)xr)) & 15u) == 0u) {
+        const uint4* w8 = (const uint4*)wr;
+        for (unsigned k = threadIdx.x; k < (pc.K >> 3); k += blockDim.x) {
+            const uint4 q = w8[k];
+            #pragma unroll
+            for (int t = 0; t < B; t++) {
+                const float4* x4 = (const float4*)(xr + (size_t)t * pc.K);
+                const float4 a = x4[2u * k];
+                const float4 b = x4[2u * k + 1u];
+                sum[t] += __uint_as_float(q.x << 16) * a.x + __uint_as_float(q.x & 0xffff0000u) * a.y +
+                          __uint_as_float(q.y << 16) * a.z + __uint_as_float(q.y & 0xffff0000u) * a.w +
+                          __uint_as_float(q.z << 16) * b.x + __uint_as_float(q.z & 0xffff0000u) * b.y +
+                          __uint_as_float(q.w << 16) * b.z + __uint_as_float(q.w & 0xffff0000u) * b.w;
+            }
+        }
+    } else {
+        const unsigned* wrow = (const unsigned*)wr;
+        for (unsigned k = threadIdx.x; k < (pc.K >> 1); k += blockDim.x) {
+            const unsigned pair = wrow[k];
+            #pragma unroll
+            for (int t = 0; t < B; t++) {
+                const float2 xv = ((const float2*)(xr + (size_t)t * pc.K))[k];
+                sum[t] += __uint_as_float(pair << 16) * xv.x + __uint_as_float(pair & 0xffff0000u) * xv.y;
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < B; t++) {
+        const float r = zinc_block_reduce_sum(sum[t]);
+        if (threadIdx.x == 0) {
+            const size_t yi = (pc.y_offset >> 2) + (size_t)t * pc.M + row;
+            if (pc.acc_mode != 0u) y[yi] += r; else y[yi] = r;
+        }
+        __syncthreads();
+    }
+}
+extern "C" __global__ void dmmv_bf16_btok2(const unsigned short* w, const float* x, float* y, DmmvPush pc) { dmmv_bf16_btok_impl<2>(w, x, y, pc); }
+extern "C" __global__ void dmmv_bf16_btok3(const unsigned short* w, const float* x, float* y, DmmvPush pc) { dmmv_bf16_btok_impl<3>(w, x, y, pc); }
+extern "C" __global__ void dmmv_bf16_btok4(const unsigned short* w, const float* x, float* y, DmmvPush pc) { dmmv_bf16_btok_impl<4>(w, x, y, pc); }
+extern "C" __global__ void dmmv_bf16_btok5(const unsigned short* w, const float* x, float* y, DmmvPush pc) { dmmv_bf16_btok_impl<5>(w, x, y, pc); }
+extern "C" __global__ void dmmv_bf16_btok6(const unsigned short* w, const float* x, float* y, DmmvPush pc) { dmmv_bf16_btok_impl<6>(w, x, y, pc); }
+extern "C" __global__ void dmmv_bf16_btok7(const unsigned short* w, const float* x, float* y, DmmvPush pc) { dmmv_bf16_btok_impl<7>(w, x, y, pc); }
+extern "C" __global__ void dmmv_bf16_btok8(const unsigned short* w, const float* x, float* y, DmmvPush pc) { dmmv_bf16_btok_impl<8>(w, x, y, pc); }
+
 struct Qwen4CountPush { unsigned n; };
 
 // Widen BF16 to F32, so a BF16 projection over many tokens can run as an SGEMM.
@@ -13538,6 +13694,49 @@ extern "C" __global__ void qwen4_ple_conv(const float* normed, const float* valu
         res[(size_t)t * width + c] += gated + conv;
     }
     for (unsigned j = 0; j < hist; ++j) state[(size_t)j * width + c] = h[j];
+}
+
+// The convolution history after the first T tokens of a batch: the newest
+// (kern-1)*dil of the history before it (`old`) followed by those tokens'
+// inputs (`normed`). Undoes the rejected tail of a speculative batch.
+// grid = ceil(hc*n/256).
+extern "C" __global__ void qwen4_ple_rewind(const float* old, const float* normed, float* state, Qwen4PlePush pc) {
+    const unsigned width = pc.hc * pc.n;
+    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= width) return;
+    const unsigned hist = (pc.kern - 1u) * pc.dil;
+    for (unsigned j = 0; j < hist; ++j) {
+        const unsigned i = pc.T + j;  // index into old ++ normed
+        state[(size_t)j * width + c] = i < hist ? old[(size_t)i * width + c] : normed[(size_t)(i - hist) * width + c];
+    }
+}
+
+// The MTP block's eh_proj input for T tokens (llama.cpp's qwen4exp graph_mtp):
+// row (t, s) is [enorm(emb_t) ; hnorm(h_t)_s], where hnorm is ONE RMS norm
+// over all hc*n values of h_t, the target's residual streams before the
+// token. h_t is row h0_row of `h0` for t = 0 and row h_row + t - 1 of `h`
+// after it. grid = T, block = 256.
+struct Qwen4MtpInPush { unsigned n, hc, h0_row, h_row; float eps; };
+extern "C" __global__ void qwen4_mtp_input(const float* emb, const float* h0, const float* h, const float* we, const float* wh,
+                                           float* out, Qwen4MtpInPush pc) {
+    const unsigned t = blockIdx.x;
+    const unsigned hn = pc.hc * pc.n;
+    const float* e = emb + (size_t)t * pc.n;
+    const float* ht = t == 0 ? h0 + (size_t)pc.h0_row * hn : h + (size_t)(pc.h_row + t - 1u) * hn;
+    float se = 0.0f, sh = 0.0f;
+    for (unsigned i = threadIdx.x; i < pc.n; i += blockDim.x) se += e[i] * e[i];
+    for (unsigned i = threadIdx.x; i < hn; i += blockDim.x) sh += ht[i] * ht[i];
+    se = zinc_block_reduce_sum_all(se);
+    sh = zinc_block_reduce_sum_all(sh);
+    const float re = rsqrtf(se / (float)pc.n + pc.eps);
+    const float rh = rsqrtf(sh / (float)hn + pc.eps);
+    float* o = out + (size_t)t * hn * 2u;
+    for (unsigned i = threadIdx.x; i < hn; i += blockDim.x) {
+        const unsigned s = i / pc.n, j = i - s * pc.n;
+        float* row = o + (size_t)s * 2u * pc.n;
+        row[j] = we[j] * (e[j] * re);
+        row[pc.n + j] = wh[i] * (ht[i] * rh);
+    }
 }
 
 // ---- Qwen4 QSA indexer ------------------------------------------------------
