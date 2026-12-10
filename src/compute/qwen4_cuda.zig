@@ -49,7 +49,8 @@ const qsa_score_bytes: usize = 32 << 20;
 const up_mix_max_t: u32 = 8;
 
 /// Which hyper-connection mixer to run.
-pub const Mixer = enum { attn, ffn, head };
+/// `nextn_head` is the MTP block's own head mixer (see State.nextn_head).
+pub const Mixer = enum { attn, ffn, head, nextn_head };
 
 /// One layer mixer, or the head mixer (layer 0).
 const MixerRef = struct { L: u32, mixer: Mixer };
@@ -63,8 +64,12 @@ const Pipes = struct {
     ple_gate: CudaPipeline,
     ple_norm: CudaPipeline,
     ple_conv: CudaPipeline,
+    ple_rewind: CudaPipeline,
+    mtp_input: CudaPipeline,
     bf16_to_f32: CudaPipeline,
     hc_up_mix: CudaPipeline,
+    /// hc_up_mix over 2..8 tokens per block (bit-identical).
+    hc_up_mix_tok: [7]CudaPipeline,
     hc_up_mix_wmma: CudaPipeline,
     hc_combine_norm: CudaPipeline,
     qsa_store: CudaPipeline,
@@ -224,9 +229,14 @@ pub const State = struct {
     batch: ?Scratch = null,
     /// F32 copy of a BF16 weight, so a prefill projection can run as an SGEMM.
     wide: CudaBuffer,
-    /// Per layer: the token-mixer mixer at 2L and the FFN mixer at 2L + 1.
+    /// Decoder layers, without the MTP (NextN) block.
+    n_layers: u32,
+    /// Per layer, the MTP block's included: the token-mixer mixer at 2L and
+    /// the FFN mixer at 2L + 1.
     mixers: []MixerTensors,
     head: MixerTensors,
+    /// The MTP block's head mixer, which feeds the shared LM head.
+    nextn_head: ?MixerTensors,
     ple: ?Ple,
     /// Decode and short batches fold lo/up/mix into one kernel
     /// (ZINC_QWEN4_FUSED_MIX=0 restores the three-step path).
@@ -253,8 +263,15 @@ pub const State = struct {
             .ple_gate = try guard.createPipeline(src, "qwen4_ple_gate"),
             .ple_norm = try guard.createPipeline(src, "qwen4_ple_norm"),
             .ple_conv = try guard.createPipeline(src, "qwen4_ple_conv"),
+            .ple_rewind = try guard.createPipeline(src, "qwen4_ple_rewind"),
+            .mtp_input = try guard.createPipeline(src, "qwen4_mtp_input"),
             .bf16_to_f32 = try guard.createPipeline(src, "bf16_to_f32"),
             .hc_up_mix = try guard.createPipeline(src, "qwen4_hc_up_mix"),
+            .hc_up_mix_tok = blk: {
+                var tok: [7]CudaPipeline = undefined;
+                inline for (.{ "2", "3", "4", "5", "6", "7", "8" }, 0..) |suf, i| tok[i] = try guard.createPipeline(src, "qwen4_hc_up_mix_tok" ++ suf);
+                break :blk tok;
+            },
             .hc_up_mix_wmma = try guard.createPipeline(src, "qwen4_hc_up_mix_wmma"),
             .hc_combine_norm = try guard.createPipeline(src, "qwen4_hc_combine_norm"),
             .qsa_store = try guard.createPipeline(src, "qwen4_qsa_store_keys"),
@@ -263,13 +280,18 @@ pub const State = struct {
             .qsa_score = try guard.createPipeline(src, "qwen4_qsa_score"),
             .qsa_select = try guard.createPipeline(src, "qwen4_qsa_select"),
         };
-        const mixers = try guard.alloc(MixerTensors, 2 * model.config.n_layers);
-        for (0..model.config.n_layers) |li| {
+        const all_layers = model.config.n_layers + model.config.n_nextn_layers;
+        const mixers = try guard.alloc(MixerTensors, 2 * all_layers);
+        for (0..all_layers) |li| {
             var buf: [32]u8 = undefined;
             mixers[2 * li] = try resolveMixer(model, layout, n, try std.fmt.bufPrint(&buf, "blk.{d}.hc_attn", .{li}), true);
             mixers[2 * li + 1] = try resolveMixer(model, layout, n, try std.fmt.bufPrint(&buf, "blk.{d}.hc_ffn", .{li}), true);
         }
         const head = try resolveMixer(model, layout, n, "output_hc", false);
+        const nextn_head: ?MixerTensors = if (model.config.n_nextn_layers == 0) null else blk: {
+            var buf: [48]u8 = undefined;
+            break :blk try resolveMixer(model, layout, n, try std.fmt.bufPrint(&buf, "blk.{d}.nextn.hc_head", .{model.config.n_layers}), false);
+        };
 
         // The widest BF16 projection a prefill chunk runs: the mixers and the
         // SSM beta/alpha views.
@@ -324,8 +346,10 @@ pub const State = struct {
             .pipes = pipes,
             .one = try Scratch.create(guard, false, layout, n, 1, ple != null),
             .wide = try guard.createBuffer(@intCast(wide_elems * f4)),
+            .n_layers = model.config.n_layers,
             .mixers = mixers,
             .head = head,
+            .nextn_head = nextn_head,
             .ple = ple,
             .fused_up_mix = envOn("ZINC_QWEN4_FUSED_MIX"),
             .fused_combine = envOn("ZINC_QWEN4_FUSED_COMBINE"),
@@ -352,12 +376,13 @@ pub const State = struct {
         }
         const dim = layout.indexer_dim;
         const max_blocks = max_ctx / kpool;
-        const layers = try guard.alloc(?QsaLayer, model.config.n_layers);
+        const all_layers = model.config.n_layers + model.config.n_nextn_layers;
+        const layers = try guard.alloc(?QsaLayer, all_layers);
         @memset(layers, null);
         var count: u32 = 0;
-        for (0..model.config.n_layers) |li| {
+        for (0..all_layers) |li| {
             const L: u32 = @intCast(li);
-            if (qwen4.Layout.compressRatio(&model.gguf_file, L) == 0 or model.getLayer(L, "attn_q.weight") == null) continue;
+            if (qwen4.Layout.compressRatio(model.layerMetadata(L), L) == 0 or model.getLayer(L, "attn_q.weight") == null) continue;
             const q_proj = try layerTensor(model, L, "indexer.q_proj.weight");
             const k_proj = try layerTensor(model, L, "indexer.k_proj.weight");
             const q_norm = try layerTensor(model, L, "indexer.q_norm.weight");
@@ -450,7 +475,10 @@ pub const State = struct {
 
     /// Release what `init` allocated once the init guard has committed.
     pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
-        inline for (@typeInfo(Pipes).@"struct".field_names) |f| pipeline.freePipeline(&@field(self.pipes, f));
+        inline for (@typeInfo(Pipes).@"struct".field_names) |f| {
+            const field = &@field(self.pipes, f);
+            if (comptime @TypeOf(field.*) == CudaPipeline) pipeline.freePipeline(field) else for (field) |*p| pipeline.freePipeline(p);
+        }
         if (self.qsa) |*qsa| {
             for (qsa.layers) |*entry| if (entry.*) |*l| {
                 buffer.freeBuffer(&l.raw);
@@ -538,7 +566,7 @@ pub const State = struct {
         const tensors = self.mixerTensors(L, mixer);
         const hn = self.layout.hc * self.n;
         const rank = self.layout.hc_rank;
-        const stride: u32 = if (mixer == .head) rank else rank + self.layout.hc;
+        const stride: u32 = if (mixer == .head or mixer == .nextn_head) rank else rank + self.layout.hc;
         const push = self.hcPush(stride);
         const wmma = self.upMixWmma(fwd, cmd, T, tensors, stride);
         // A fused combine already normalized the streams, writing the F32
@@ -568,6 +596,11 @@ pub const State = struct {
             };
             if (wtype) |wt| {
                 const um = UpMixPush{ .n = self.n, .hc = self.layout.hc, .rank = rank, .stride = stride, .wtype = wt };
+                // A few tokens share each weight read (a speculative verify).
+                if (T >= 2 and envOn("ZINC_QWEN4_UP_MIX_TOK")) {
+                    cmd.dispatch(&self.pipes.hc_up_mix_tok[T - 2], .{ ceilDiv(self.n, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &tensors.up.gpu_buffer, &sc.lo, &sc.xn, out, acc }, &um, @sizeOf(UpMixPush), 0);
+                    return;
+                }
                 cmd.dispatch(&self.pipes.hc_up_mix, .{ ceilDiv(self.n, 8), T, 1 }, .{ 256, 1, 1 }, &.{ &tensors.up.gpu_buffer, &sc.lo, &sc.xn, out, acc }, &um, @sizeOf(UpMixPush), 0);
                 return;
             }
@@ -593,11 +626,11 @@ pub const State = struct {
     /// before it (the PLE layer adds its embedding first), its grouped norm
     /// runs in the same pass and the mixer skips its own.
     pub fn combineDispatch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, sc: *Scratch, T: u32, hidden: *const CudaBuffer) void {
-        const n_layers: u32 = @intCast(self.mixers.len / 2);
+        // The decoder's last layer and the MTP block feed head mixers.
         const next: ?MixerRef = if (!self.fused_combine) null else if (sc.last) |l| switch (l.mixer) {
             .attn => MixerRef{ .L = l.L, .mixer = .ffn },
-            .ffn => if (l.L + 1 < n_layers and !self.isPleLayer(l.L + 1)) MixerRef{ .L = l.L + 1, .mixer = .attn } else null,
-            .head => null,
+            .ffn => if (l.L + 1 < self.n_layers and !self.isPleLayer(l.L + 1)) MixerRef{ .L = l.L + 1, .mixer = .attn } else null,
+            .head, .nextn_head => null,
         } else null;
         sc.last = null;
         var push = self.hcPush(self.layout.hc_rank + self.layout.hc);
@@ -646,7 +679,60 @@ pub const State = struct {
             .attn => self.mixers[2 * L],
             .ffn => self.mixers[2 * L + 1],
             .head => self.head,
+            .nextn_head => self.nextn_head.?,
         };
+    }
+
+    /// Forget which mixer's norm `sc` holds, for a caller that writes the
+    /// residual streams itself (the MTP block's input projection).
+    pub fn resetScratch(sc: *Scratch) void {
+        sc.last = null;
+        sc.xn_for = null;
+        sc.xn16 = false;
+        sc.xn32 = true;
+    }
+
+    /// Scratch for `cap` tokens that the caller owns; release it with `destroyScratch`.
+    pub fn createScratch(self: *const State, ctx: ?*shim.CudaCtx, cap: u32) !Scratch {
+        return Scratch.create(DeviceMaker{ .ctx = ctx }, true, self.layout, self.n, cap, false);
+    }
+
+    pub fn destroyScratch(sc: *Scratch) void {
+        sc.destroy();
+    }
+
+    /// Copy each of `T` rows of `x` (`n` values) into all `hc` streams of `out`.
+    pub fn replicateDispatch(self: *const State, cmd: *command.CudaCommand, x: *const CudaBuffer, out: *const CudaBuffer, T: u32) void {
+        const push = self.hcPush(0);
+        cmd.dispatch(&self.pipes.hc_init, .{ ceilDiv(self.n, 256), T, 1 }, .{ 256, 1, 1 }, &.{ x, out }, &push, @sizeOf(HcPush), 0);
+    }
+
+    /// Record the MTP block's eh_proj input for `T` tokens: their embeddings
+    /// `emb` (T rows of n) and residual rows `h` (`h0` row `h0_row` for the
+    /// first token, then rows from `h_row` of `h`) into `out` (T * hc rows of 2n).
+    pub fn mtpInputDispatch(self: *const State, cmd: *command.CudaCommand, emb: *const CudaBuffer, h0: *const CudaBuffer, h0_row: u32, h: *const CudaBuffer, h_row: u32, enorm: *const CudaBuffer, hnorm: *const CudaBuffer, out: *const CudaBuffer, T: u32) void {
+        const push = MtpInPush{ .n = self.n, .hc = self.layout.hc, .h0_row = h0_row, .h_row = h_row, .eps = self.eps };
+        cmd.dispatch(&self.pipes.mtp_input, .{ T, 1, 1 }, .{ 256, 1, 1 }, &.{ emb, h0, h, enorm, hnorm, out }, &push, @sizeOf(MtpInPush), 0);
+    }
+
+    /// Values of the PLE convolution history, or zero without PLE.
+    pub fn pleStateLen(self: *const State) u32 {
+        return if (self.ple) |p| p.conv_state_len else 0;
+    }
+
+    /// Copy the PLE convolution history to `dst` before a speculative batch.
+    pub fn pleSnapshot(self: *const State, fwd: anytype, cmd: *command.CudaCommand, dst: *const CudaBuffer) void {
+        const p = if (self.ple) |*p| p else return;
+        fwd.copyDispatch(cmd, &p.conv_state, dst, p.conv_state_len);
+    }
+
+    /// Set the PLE convolution history to what it was after the first
+    /// `kept` tokens of the batch whose inputs are still in `sc`, given the
+    /// history `snapshot` from before it.
+    pub fn pleRewind(self: *const State, cmd: *command.CudaCommand, sc: *const Scratch, snapshot: *const CudaBuffer, kept: u32) void {
+        const p = if (self.ple) |*p| p else return;
+        const push = PlePush{ .n = self.n, .hc = self.layout.hc, .T = kept, .kern = self.layout.ple_conv, .dil = self.layout.ngram, .eps = self.eps };
+        cmd.dispatch(&self.pipes.ple_rewind, .{ ceilDiv(self.layout.hc * self.n, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ snapshot, &sc.ple_normed, &p.conv_state }, &push, @sizeOf(PlePush), 0);
     }
 
     /// True when layer `L` adds the PLE embedding before its token mixer.
@@ -685,6 +771,8 @@ const DeviceMaker = struct {
         return buffer.createBuffer(self.ctx, size);
     }
 };
+
+const MtpInPush = extern struct { n: u32, hc: u32, h0_row: u32, h_row: u32, eps: f32 };
 
 const MixerTensors = struct { norm: *const LoadedTensor, down: *const LoadedTensor, up: *const LoadedTensor };
 

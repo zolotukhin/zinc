@@ -64,6 +64,16 @@ pub const Model = struct {
     view_names: std.ArrayList([]u8) = .empty,
     inkling_expert_layout: enum { original, blocked, invalid } = .original,
     placement: RocmWeightPlacement = .{},
+    /// A NextN block attached from its own GGUF (attachNextnSidecar).
+    sidecar: ?Sidecar = null,
+
+    const Sidecar = struct {
+        /// Owns the names of `tensors`, which are keys of `tensor_map`.
+        gguf_file: gguf.GGUFFile,
+        tensors: std.ArrayList(LoadedTensor),
+        mmap_data: []align(std.heap.page_size_min) const u8,
+        mmap_file: std.Io.File,
+    };
 
     /// Map the GGUF and upload its weights for the standard native load path.
     pub fn load(allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx, path: []const u8) !Model {
@@ -193,7 +203,7 @@ pub const Model = struct {
         }
         if (merged_views > 0) try addMergedViews(allocator, &tensors, &tensor_map, &view_names, config.ssm_d_inner);
 
-        return Model{
+        var model = Model{
             .config = config,
             .ctx = ctx,
             .allocator = allocator,
@@ -206,12 +216,25 @@ pub const Model = struct {
             .view_names = view_names,
             .placement = placement,
         };
+        // ZINC_MTP_SIDECAR names a NextN GGUF to attach (see attachNextnSidecar);
+        // without it, or when it does not fit this model, MTP stays off.
+        if (host_io.getenv("ZINC_MTP_SIDECAR")) |side| model.attachNextnSidecar(side) catch |err| {
+            log.warn("Not attaching the NextN block from {s}: {s}", .{ side, @errorName(err) });
+        };
+        return model;
     }
 
     /// Look up a tensor by its exact GGUF name (e.g. `"blk.3.attn_q.weight"`).
     /// @returns A pointer to the loaded tensor, or null if absent.
     pub fn get(self: *const Model, name: []const u8) ?*const LoadedTensor {
         return self.tensor_map.get(name);
+    }
+
+    /// The GGUF whose per-layer metadata arrays cover layer `L`: an attached
+    /// NextN sidecar for its block, else the main file.
+    pub fn layerMetadata(self: *const Model, L: u32) *const gguf.GGUFFile {
+        if (self.sidecar) |*sc| if (L >= self.config.n_layers) return &sc.gguf_file;
+        return &self.gguf_file;
     }
 
     /// Look up a per-layer tensor by formatting `"blk.{layer}.{suffix}"`.
@@ -266,8 +289,72 @@ pub const Model = struct {
         dequantRow(data[base .. base + sz], row, @intCast(t.info.dims[0]), t.info.type_, out);
     }
 
+    /// Some GGUF releases (ggml-org's Qwen4) ship the MTP (NextN) block as a
+    /// separate one-block GGUF whose block index is the main model's layer
+    /// count. Upload that block and register its tensors under their
+    /// `blk.{n_layers}.*` names, as if the main GGUF had appended it. The
+    /// sidecar's own token_embd and output are skipped: the main model's are
+    /// used. Call before creating the forward pass, which sizes its state by
+    /// `config.n_nextn_layers`.
+    pub fn attachNextnSidecar(self: *Model, path: []const u8) !void {
+        if (self.sidecar != null or self.config.n_nextn_layers != 0) return error.NextnAlreadyPresent;
+        const file = try std.Io.Dir.cwd().openFile(host_io.io, path, .{});
+        errdefer file.close(host_io.io);
+        const stat = try file.stat(host_io.io);
+        const data = try std.posix.mmap(null, stat.size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
+        errdefer std.posix.munmap(data);
+        var gf = try gguf.parse(data, self.allocator);
+        errdefer gf.deinit();
+
+        const arch = gf.getString("general.architecture") orelse return error.IncompatibleSidecar;
+        var key_buf: [128]u8 = undefined;
+        const blocks = gf.getU32(try std.fmt.bufPrint(&key_buf, "{s}.block_count", .{arch})) orelse 0;
+        const nextn = gf.getU32(try std.fmt.bufPrint(&key_buf, "{s}.nextn_predict_layers", .{arch})) orelse 0;
+        if (config_mod.parseArchitecture(arch) != self.config.architecture or nextn != 1 or blocks != self.config.n_layers + 1)
+            return error.IncompatibleSidecar;
+
+        var prefix_buf: [32]u8 = undefined;
+        const prefix = try std.fmt.bufPrint(&prefix_buf, "blk.{d}.", .{self.config.n_layers});
+        var count: usize = 0;
+        for (gf.tensors.items) |info| {
+            if (std.mem.startsWith(u8, info.name, prefix)) count += 1;
+        }
+        if (count == 0) return error.IncompatibleSidecar;
+
+        var tensors: std.ArrayList(LoadedTensor) = .empty;
+        errdefer {
+            for (tensors.items) |*t| cuda_buffer.freeBuffer(&t.gpu_buffer);
+            tensors.deinit(self.allocator);
+        }
+        try tensors.ensureTotalCapacityPrecise(self.allocator, count);
+        try self.tensor_map.ensureUnusedCapacity(@intCast(count));
+        var bytes: u64 = 0;
+        for (gf.tensors.items) |info| {
+            if (!std.mem.startsWith(u8, info.name, prefix)) continue;
+            if (self.tensor_map.contains(info.name)) return error.IncompatibleSidecar;
+            const off: usize = @intCast(try std.math.add(u64, gf.tensor_data_offset, info.offset));
+            const sz: usize = @intCast(info.sizeBytes());
+            if (sz == 0 or off > data.len or sz > data.len - off) return error.InvalidTensorRange;
+            const buf = try cuda_buffer.uploadMmap(self.ctx, data.ptr + off, sz);
+            tensors.appendAssumeCapacity(.{ .info = info, .gpu_buffer = buf });
+            bytes += sz;
+        }
+        for (tensors.items) |*t| self.tensor_map.putAssumeCapacity(t.info.name, t);
+        self.sidecar = .{ .gguf_file = gf, .tensors = tensors, .mmap_data = data, .mmap_file = file };
+        self.config.n_nextn_layers = 1;
+        log.info("Attached the NextN block from {s}: {d} tensors ({d} MB)", .{ path, count, bytes / (1024 * 1024) });
+    }
+
     /// Release device buffers, the GGUF metadata, the name map, and the mapping.
     pub fn deinit(self: *Model) void {
+        if (self.sidecar) |*sc| {
+            for (sc.tensors.items) |*t| cuda_buffer.freeBuffer(&t.gpu_buffer);
+            sc.tensors.deinit(self.allocator);
+            sc.gguf_file.deinit();
+            std.posix.munmap(sc.mmap_data);
+            sc.mmap_file.close(host_io.io);
+            self.sidecar = null;
+        }
         for (self.tensors.items) |*t| {
             cuda_buffer.freeBuffer(&t.gpu_buffer);
         }

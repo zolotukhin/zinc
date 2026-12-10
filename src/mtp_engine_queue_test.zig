@@ -97,6 +97,7 @@ test "MTP model compatibility and execution preference do not conflate a CUDA de
     forward.model = &model;
     forward.d.n_layers = 2;
     forward.d.n_experts = 0;
+    forward.q4 = null;
     forward.mtp_execution_override = null;
     forward.mtp_process_policy = ForwardCuda.readMtpProcessPolicy();
     try std.testing.expect(forward.mtpModelUnavailableReason() != null);
