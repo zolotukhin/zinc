@@ -84,6 +84,23 @@ left at its default, switching to either of these models selects the reduced
 context. `/health`, `/v1/capabilities`, and `/v1/models` report the active
 window after a switch. Check it before configuring a client.
 
+## Qwen4 35B-A3B
+
+ZINC loads Qwen4 GGUFs (architecture `qwen4exp`) by path on HIP only; there is
+no managed model id yet. About 21 GB of the Q4_K_M weights go to the card,
+so use a 32 GB GPU such as the R9700. The 11.5 GB per-layer n-gram table stays
+in the file mapping and is read from host memory.
+
+```bash
+zinc serve -m Qwen4-35B-A3B-Q4_K_M.gguf -c 8192 --parallel 1
+```
+
+Qwen4 serves one slot. Past 2,051 tokens its attention layers switch to QSA
+sparse attention, which ZINC runs on the default F32 KV cache with hipBLAS.
+`enable_thinking: true` sets the template's reasoning effort to `high`;
+false or unset sets it to `off`. On ROCm the reply carries the model's
+reasoning inline, ending at `</think>`, as it does for the other Qwen models.
+
 ## Browser chat on HIP
 
 The stable 0.2.0 archive serves browser chat at `/` and `/chat`. Start with an

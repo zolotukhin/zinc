@@ -26,6 +26,10 @@ pub const Architecture = enum {
     /// GQA 32/2 at head_dim 128. GGUF `general.architecture = "muse-glimmer"`.
     muse_glimmer,
     inkling2_loop,
+    /// Qwen4 (GGUF `qwen4exp`): the Qwen 3.6 hybrid MoE decoder with
+    /// hyper-connection residual streams, a PLE n-gram embedding and QSA
+    /// sparse attention. See `qwen4.zig`. ROCm only.
+    qwen4,
     unknown,
 };
 
@@ -133,6 +137,7 @@ pub fn parseArchitecture(arch_str: []const u8) Architecture {
     if (std.mem.eql(u8, arch_str, "muse_glimmer")) return .muse_glimmer;
     if (std.mem.eql(u8, arch_str, "museglimmer")) return .muse_glimmer;
     if (std.mem.eql(u8, arch_str, @import("inkling.zig").architecture)) return .inkling2_loop;
+    if (std.mem.eql(u8, arch_str, @import("qwen4.zig").architecture)) return .qwen4;
     return .unknown;
 }
 
@@ -151,6 +156,7 @@ test "parseArchitecture" {
     try std.testing.expectEqual(Architecture.qwen35, parseArchitecture("qwen36"));
     try std.testing.expectEqual(Architecture.qwen35, parseArchitecture("qwen3_6"));
     try std.testing.expectEqual(Architecture.qwen35, parseArchitecture("qwen3_6_text"));
+    try std.testing.expectEqual(Architecture.qwen4, parseArchitecture("qwen4exp"));
     try std.testing.expectEqual(Architecture.mamba, parseArchitecture("mamba"));
     try std.testing.expectEqual(Architecture.gemma, parseArchitecture("gemma"));
     try std.testing.expectEqual(Architecture.gemma, parseArchitecture("gemma2"));

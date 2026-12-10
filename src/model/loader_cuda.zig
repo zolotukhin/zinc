@@ -23,6 +23,7 @@ const GGMLType = gguf.GGMLType;
 const shim = @import("../cuda/c.zig").shim;
 const cuda_buffer = @import("../cuda/buffer.zig");
 const inkling = @import("inkling.zig");
+const qwen4 = @import("qwen4.zig");
 const is_rocm = std.mem.eql(u8, @import("build_options").backend, "rocm");
 const weight_alignment = 256;
 const RocmWeightPlacement = @import("../gpu/native_memory_estimate.zig").RocmWeightPlacement;
@@ -59,6 +60,8 @@ pub const Model = struct {
     /// Open file handle backing the mapping; closed in `deinit`.
     mmap_file: ?std.Io.File,
     weight_arena: ?cuda_buffer.CudaBuffer = null,
+    /// Names of the row-range views `addMergedViews` registers; owned here.
+    view_names: std.ArrayList([]u8) = .empty,
     inkling_expert_layout: enum { original, blocked, invalid } = .original,
     placement: RocmWeightPlacement = .{},
 
@@ -135,11 +138,12 @@ pub const Model = struct {
             for (tensors.items) |*t| cuda_buffer.freeBuffer(&t.gpu_buffer);
             tensors.deinit(allocator);
         }
-        try tensors.ensureTotalCapacityPrecise(allocator, gf.tensors.items.len);
+        const merged_views = if (config.architecture == .qwen4) 2 * countMergedQwen4(gf.tensors.items) else 0;
+        try tensors.ensureTotalCapacityPrecise(allocator, gf.tensors.items.len + merged_views);
 
         var tensor_map = std.StringHashMap(*LoadedTensor).init(allocator);
         errdefer tensor_map.deinit();
-        try tensor_map.ensureTotalCapacity(@intCast(gf.tensors.items.len));
+        try tensor_map.ensureTotalCapacity(@intCast(gf.tensors.items.len + merged_views));
 
         // Keep the input embedding descriptor for CPU lookup when its weights
         // remain in the mapping. The decoder never looks up omitted draft tensors.
@@ -152,10 +156,10 @@ pub const Model = struct {
             if (sz == 0 or src_off > mmap_data.len or sz > mmap_data.len - src_off)
                 return error.InvalidTensorRange;
             if (placement.omitNextnTensor(info.name)) continue;
-            const host_embedding = placement.inputEmbeddingOnHost(info.name);
+            const host_embedding = placement.inputEmbeddingOnHost(info.name) or tensorStaysOnHost(info.name);
             const source = mmap_data.ptr + src_off;
             const buf: cuda_buffer.CudaBuffer = if (host_embedding) blk: {
-                log.info("Keeping input embeddings in the GGUF mapping ({d} MiB)", .{sz / (1024 * 1024)});
+                log.info("Keeping {s} in the GGUF mapping ({d} MiB)", .{ info.name, sz / (1024 * 1024) });
                 break :blk .{ .handle = null, .size = 0 };
             } else if (arena) |*allocation| blk: {
                 arena_offset = std.mem.alignForward(usize, arena_offset, weight_alignment);
@@ -182,6 +186,13 @@ pub const Model = struct {
             uploaded_count, uploaded_bytes / (1024 * 1024),
         });
 
+        var view_names: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (view_names.items) |name| allocator.free(name);
+            view_names.deinit(allocator);
+        }
+        if (merged_views > 0) try addMergedViews(allocator, &tensors, &tensor_map, &view_names, config.ssm_d_inner);
+
         return Model{
             .config = config,
             .ctx = ctx,
@@ -192,6 +203,7 @@ pub const Model = struct {
             .mmap_data = mmap_data,
             .mmap_file = file,
             .weight_arena = arena,
+            .view_names = view_names,
             .placement = placement,
         };
     }
@@ -242,6 +254,18 @@ pub const Model = struct {
         dequantRow(raw, row, cols, t.info.type_, out[0..n]);
     }
 
+    /// Dequantize one row of any tensor that is still in the GGUF mapping.
+    /// @param t Tensor from `get`; its rows are `dims[0]` values wide.
+    /// @param row Row index; must be below `dims[1]`.
+    /// @param out Destination of `dims[0]` values.
+    /// @returns `error.TensorNotMapped` when the file mapping is gone.
+    pub fn dequantMappedRow(self: *const Model, t: *const LoadedTensor, row: u32, out: []f32) !void {
+        const data = self.mmap_data orelse return error.TensorNotMapped;
+        const base: usize = @intCast(self.gguf_file.tensor_data_offset + t.info.offset);
+        const sz: usize = @intCast(t.info.sizeBytes());
+        dequantRow(data[base .. base + sz], row, @intCast(t.info.dims[0]), t.info.type_, out);
+    }
+
     /// Release device buffers, the GGUF metadata, the name map, and the mapping.
     pub fn deinit(self: *Model) void {
         for (self.tensors.items) |*t| {
@@ -250,6 +274,8 @@ pub const Model = struct {
         if (self.weight_arena) |*allocation| cuda_buffer.freeBuffer(allocation);
         self.tensors.deinit(self.allocator);
         self.tensor_map.deinit();
+        for (self.view_names.items) |name| self.allocator.free(name);
+        self.view_names.deinit(self.allocator);
 
         if (self.mmap_data) |data| {
             std.posix.munmap(data);
@@ -265,6 +291,64 @@ pub const Model = struct {
         self.* = undefined;
     }
 };
+
+const merged_qwen4 = [_]struct { merged: []const u8, first: []const u8, second: []const u8 }{
+    .{ .merged = "attn_qkv_gate.weight", .first = "attn_qkv.weight", .second = "attn_gate.weight" },
+    .{ .merged = "ssm_beta_alpha.weight", .first = "ssm_beta.weight", .second = "ssm_alpha.weight" },
+};
+
+fn countMergedQwen4(infos: []const gguf.TensorInfo) usize {
+    var count: usize = 0;
+    for (infos) |info| {
+        for (merged_qwen4) |m| {
+            if (std.mem.endsWith(u8, info.name, m.merged)) count += 1;
+        }
+    }
+    return count;
+}
+
+/// Qwen4 GGUFs store [qkv | z] and [beta | alpha] as one matrix each, because
+/// each pair reads the same input. Register both parts under their Qwen 3.6
+/// names as row-range views of the merged weight, so the decode and prefill
+/// paths find the tensors they already use. The z part has `d_inner` rows; beta
+/// and alpha split the rows evenly.
+fn addMergedViews(
+    allocator: std.mem.Allocator,
+    tensors: *std.ArrayList(LoadedTensor),
+    map: *std.StringHashMap(*LoadedTensor),
+    names: *std.ArrayList([]u8),
+    d_inner: u32,
+) !void {
+    const loaded = tensors.items.len;
+    for (0..loaded) |i| {
+        const merged = tensors.items[i];
+        for (merged_qwen4, 0..) |m, kind| {
+            if (!std.mem.endsWith(u8, merged.info.name, m.merged)) continue;
+            if (merged.gpu_buffer.handle == null or merged.info.n_dims != 2) return error.InvalidTensorRange;
+            const rows = merged.info.dims[1];
+            const first_rows: u64 = if (kind == 0) rows -| d_inner else rows / 2;
+            if (first_rows == 0 or first_rows >= rows) return error.InvalidTensorRange;
+            const row_bytes = merged.info.dims[0] / merged.info.type_.blockSize() * merged.info.type_.bytesPerBlock();
+            const prefix = merged.info.name[0 .. merged.info.name.len - m.merged.len];
+            var start: u64 = 0;
+            for ([_][]const u8{ m.first, m.second }, [_]u64{ first_rows, rows - first_rows }) |suffix, part_rows| {
+                const name = try std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, suffix });
+                names.append(allocator, name) catch |err| {
+                    allocator.free(name);
+                    return err;
+                };
+                var info = merged.info;
+                info.name = name;
+                info.dims[1] = part_rows;
+                info.offset += start * row_bytes;
+                const view = try cuda_buffer.aliasBuffer(&merged.gpu_buffer, @intCast(start * row_bytes), @intCast(part_rows * row_bytes));
+                tensors.appendAssumeCapacity(.{ .info = info, .gpu_buffer = view });
+                map.putAssumeCapacity(name, &tensors.items[tensors.items.len - 1]);
+                start += part_rows;
+            }
+        }
+    }
+}
 
 /// Inspect a GGUF model's config without uploading any weights to the GPU.
 /// mmaps the file, parses the header, extracts the `ModelConfig`, then unmaps —
@@ -290,7 +374,7 @@ fn modelPlacement(file: *const gguf.GGUFFile, config: ModelConfig, file_size: u6
 fn residentWeightBytes(tensors: []const gguf.TensorInfo, placement: RocmWeightPlacement, use_arena: bool) !u64 {
     var bytes: u64 = 0;
     for (tensors) |tensor| {
-        if (placement.inputEmbeddingOnHost(tensor.name) or placement.omitNextnTensor(tensor.name)) continue;
+        if (placement.inputEmbeddingOnHost(tensor.name) or placement.omitNextnTensor(tensor.name) or tensorStaysOnHost(tensor.name)) continue;
         if (use_arena) bytes = try std.math.add(u64, bytes, (weight_alignment - bytes % weight_alignment) % weight_alignment);
         bytes = try std.math.add(u64, bytes, tensor.sizeBytes());
     }
@@ -559,8 +643,24 @@ fn extractConfigWithLogging(gf: *const gguf.GGUFFile, log_metadata: bool) ModelC
     };
 }
 
+/// Tables gathered row by row on the host each token. Qwen4's PLE n-gram table
+/// is about 11.5 GB at IQ4_NL and contributes 16 rows per token, so it stays in
+/// the GGUF mapping instead of VRAM.
+fn tensorStaysOnHost(name: []const u8) bool {
+    return std.mem.eql(u8, name, "per_layer_token_embd.weight");
+}
+
 fn inspectParsedConfig(file: *const gguf.GGUFFile, log_metadata: bool) !ModelConfig {
     const arch = file.getString("general.architecture") orelse "unknown";
+    if (std.mem.eql(u8, arch, qwen4.architecture)) {
+        const layout = try qwen4.Layout.read(file);
+        if (log_metadata) {
+            log.info("Qwen4: {d} hyper-connection streams (rank {d}), PLE at layer {?d} ({d} heads x {d}), QSA top-k {d}", .{
+                layout.hc, layout.hc_rank, layout.ple_layer, layout.ple_heads, layout.ple_dim, layout.indexer_top_k,
+            });
+        }
+        return extractConfigWithLogging(file, log_metadata);
+    }
     if (!std.mem.eql(u8, arch, inkling.architecture)) return extractConfigWithLogging(file, log_metadata);
     if (!is_rocm) return error.UnsupportedArchitecture;
     const layout = try inkling.Layout.read(file);
@@ -807,6 +907,7 @@ pub fn dequantRow(raw_data: []const u8, row: u32, cols: u32, quant_type: GGMLTyp
                 }
             }
         },
+        .iq4_nl => qwen4.dequantIq4NlRow(raw_data, row, cols, output),
         .mxfp4 => {
             const bpb: usize = 17;
             const bpr = @as(usize, cols) / 32;

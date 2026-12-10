@@ -4755,6 +4755,7 @@ fn fallbackModelName(model: *const Model) []const u8 {
         .gpt_oss => "gpt-oss-20b",
         .muse_glimmer => "muse-glimmer",
         .inkling2_loop => "inkling-2-mini",
+        .qwen4 => "qwen4",
         .unknown => "zinc-model",
     };
 }
