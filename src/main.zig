@@ -172,6 +172,7 @@ comptime {
     _ = @import("gpu/matrix_bounds.zig");
     _ = prefill_policy;
     _ = @import("compute/bounded_prefill.zig");
+    _ = @import("compute/prompt_lookup.zig");
     _ = @import("server/http.zig");
     _ = @import("server/runtime.zig");
     if (builtin.is_test) {
@@ -2021,6 +2022,11 @@ fn runCudaDecode(fwd: anytype, model: *loader_cuda_mod.Model, config: Config, ma
             log.info("NextN/MTP phases ({d} cycles): draft={d:.1} ms target={d:.1} ms restore={d:.1} ms catch-up={d:.1} ms", .{
                 perf.cycles, perf.draft_ms, perf.target_ms, perf.restore_ms, perf.catchup_ms,
             });
+            if (comptime @hasField(@TypeOf(perf), "lookup_cycles")) {
+                if (perf.lookup_cycles + perf.lookup_vetoed > 0) log.info("NextN/MTP prompt lookup: {d} cycles, accepted {d}/{d} draft tokens, {d} proposals vetoed by the MTP head", .{
+                    perf.lookup_cycles, perf.lookup_accepted, perf.lookup_drafted, perf.lookup_vetoed,
+                });
+            }
         }
     }
     const decode_ms = @as(f64, @floatFromInt(decode_timer.read())) / 1_000_000.0;

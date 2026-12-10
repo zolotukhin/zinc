@@ -37,6 +37,7 @@ const launch_sizes = @import("launch_sizes.zig");
 const kv_storage = @import("kv_storage.zig");
 const prefill_policy = @import("prefill_policy.zig");
 const qwen4_cuda = @import("qwen4_cuda.zig");
+const prompt_lookup = @import("prompt_lookup.zig");
 
 // ---- kernel push-constant structs (must byte-match kernels.cu) --------------
 const RmsPush = extern struct { N: u32, eps: f32 };
@@ -131,7 +132,7 @@ const SsmDecodeFusedPush = extern struct {
 /// ssm_decode_fused_history keeps the state after all but the last of them.
 const ssm_fused_max_tok: u32 = 8;
 comptime {
-    std.debug.assert(ssm_fused_max_tok - 1 <= 7); // the kernel's history rows
+    std.debug.assert(ssm_fused_max_tok - 1 <= spec_history_rows); // the kernel's history rows
 }
 
 const ConvPreparePush = extern struct {
@@ -756,8 +757,19 @@ const DecodeBatch = struct {
 };
 
 /// Drafts per MTP cycle at most (Qwen4; its verify kernels take up to 8 rows).
-const mtp_max_draft: u32 = 7;
-const mtp_max_verify: u32 = mtp_max_draft + 1;
+/// Rows of a verify, seed included: Qwen4's MTP head drafts up to
+/// q4_mtp_head_max_draft tokens, and prompt lookup up to mtp_max_draft.
+const mtp_max_verify: u32 = 64;
+const mtp_max_draft: u32 = mtp_max_verify - 1;
+const q4_mtp_head_max_draft: u32 = 7;
+/// Verify rows whose recurrent state is recorded after each row, so a
+/// rejection restores the accepted row's state directly.
+const spec_history_rows: u32 = 7;
+/// Verify rows that use the bit-identical multi-token decode kernels and
+/// record per-row state. A larger (prompt-lookup) verify runs prefill's
+/// kernels, which cost little more per row, from a state snapshot: after a
+/// rejection it restores the snapshot and replays the accepted tokens.
+const q4_verify_btok_max_rows: u32 = spec_history_rows + 1;
 /// Drafts per Qwen3.x MTP cycle at most: its paired verify kernels take 2..4 rows.
 const mtp_qwen3_max_draft: u32 = 3;
 const mtp_qwen3_max_verify: u32 = mtp_qwen3_max_draft + 1;
@@ -774,8 +786,8 @@ const MtpState = struct {
     // the last). Each is sized like the live state so a rejection can swap it
     // with ssm_state/ssm_conv_state instead of copying. Rows past the model's
     // draft limit stay empty.
-    recurrent_rows: [mtp_max_draft][]CudaBuffer,
-    conv_rows: [mtp_max_draft][]CudaBuffer,
+    recurrent_rows: [spec_history_rows][]CudaBuffer,
+    conv_rows: [spec_history_rows][]CudaBuffer,
     conv_off_snapshot: []u32,
     verify_logits: CudaBuffer, // [mtp_max_verify, vocab]
     verify_argmax: CudaBuffer, // [mtp_max_verify] u32
@@ -818,7 +830,7 @@ const MtpState = struct {
         allocator.free(self.pending_h);
         allocator.free(self.target_h);
         allocator.free(self.pair_h);
-        if (self.q4) |*q| q.deinit();
+        if (self.q4) |*q| q.deinit(allocator);
         self.* = undefined;
     }
 };
@@ -844,12 +856,91 @@ const Q4Mtp = struct {
     ple_snap: CudaBuffer,
     /// Running cost of a cycle with k drafts (ms), index k; seeded from
     /// R9700 verify timings plus about 1 ms per draft.
-    cycle_ms: [mtp_max_draft + 1]f32 = .{ 0, 13.1, 15.6, 17.9, 20.4, 22.9, 25.8, 28.9 },
+    cycle_ms: [q4_mtp_head_max_draft + 1]f32 = .{ 0, 13.1, 15.6, 17.9, 20.4, 22.9, 25.8, 28.9 },
     /// Running acceptance of draft d given drafts before it were accepted.
-    accept: [mtp_max_draft]f32 = .{ 0.8, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5 },
+    accept: [q4_mtp_head_max_draft]f32 = .{ 0.8, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5 },
     /// Cycles that measured accept[d].
-    accept_seen: [mtp_max_draft]u32 = @splat(0),
+    accept_seen: [q4_mtp_head_max_draft]u32 = @splat(0),
     cycles_since_probe: u32 = 0,
+    /// The committed tokens (prompt, then output) while they track the
+    /// cycle positions; prompt lookup drafts from them.
+    history: std.ArrayList(u32) = .empty,
+    history_ok: bool = false,
+    /// Prompt-lookup drafts per cycle, one of q4_lookup_sizes, from the last
+    /// lookup cycle's acceptance.
+    lookup_drafts: u32 = 7,
+    /// Consecutive lookup cycles that accepted nothing, and cycles left
+    /// before lookup is tried again after two of them.
+    lookup_misses: u32 = 0,
+    lookup_cooldown: u32 = 0,
+    lookup_cycles: u32 = 0,
+    lookup_drafted: u32 = 0,
+    lookup_accepted: u32 = 0,
+    /// Lookup proposals dropped because the MTP head's first draft differed.
+    lookup_vetoed: u32 = 0,
+    /// The recurrent and convolution state from before a verify longer than
+    /// q4_verify_btok_max_rows, one buffer per layer.
+    snap_rec: []CudaBuffer = &.{},
+    snap_conv: []CudaBuffer = &.{},
+
+    /// Restart the history at a primed prompt.
+    fn resetHistory(self: *Q4Mtp, allocator: std.mem.Allocator, prompt: []const u32) void {
+        self.history.clearRetainingCapacity();
+        self.history_ok = true;
+        self.history.appendSlice(allocator, prompt) catch {
+            self.history_ok = false;
+        };
+        self.lookup_drafts = 7;
+        self.lookup_misses = 0;
+        self.lookup_cooldown = 0;
+    }
+
+    /// Record `seed` at `pos` and, when the history's suffix occurred
+    /// earlier at least q4_lookup_min_len tokens long, write what followed it
+    /// to `out` (at most `limit` tokens, through the first EOS).
+    /// @returns The number of drafts written; 0 means draft with the MTP head.
+    fn lookupDrafts(self: *Q4Mtp, allocator: std.mem.Allocator, seed: u32, pos: u32, limit: u32, eos_id: u32, out: []u32) u32 {
+        if (!self.history_ok or self.history.items.len != pos) {
+            self.history_ok = false;
+            return 0;
+        }
+        self.history.append(allocator, seed) catch {
+            self.history_ok = false;
+            return 0;
+        };
+        if (!envFlag("ZINC_MTP_LOOKUP", true)) return 0;
+        if (self.lookup_cooldown > 0) {
+            self.lookup_cooldown -= 1;
+            return 0;
+        }
+        const match = prompt_lookup.findSuffixMatch(self.history.items, q4_lookup_min_len, 32, q4_lookup_window) orelse return 0;
+        // ZINC_MTP_LOOKUP_MAX=7 keeps every verify on the bit-identical
+        // multi-token decode kernels; longer ones run prefill's.
+        const cap = @max(@as(u32, 1), envU32("ZINC_MTP_LOOKUP_MAX", mtp_max_draft));
+        const n = @min(limit, self.lookup_drafts, cap, @as(u32, @intCast(out.len)));
+        _ = prompt_lookup.copyContinuation(self.history.items, match, out[0..n]);
+        for (out[0..n], 0..) |t, i| if (t == eos_id) return @intCast(i + 1);
+        return n;
+    }
+
+    /// Commit a cycle's accepted drafts; for a lookup cycle, adjust the next
+    /// lookup's draft count and back off after repeated misses.
+    fn commitDrafts(self: *Q4Mtp, allocator: std.mem.Allocator, accepted: []const u32, lookup: bool) void {
+        if (self.history_ok) self.history.appendSlice(allocator, accepted) catch {
+            self.history_ok = false;
+        };
+        if (!lookup) return;
+        self.lookup_drafts = nextLookupDrafts(self.lookup_drafts, @intCast(accepted.len));
+        if (accepted.len > 0) {
+            self.lookup_misses = 0;
+        } else {
+            self.lookup_misses += 1;
+            if (self.lookup_misses >= 2) {
+                self.lookup_misses = 0;
+                self.lookup_cooldown = 16;
+            }
+        }
+    }
 
     /// Draft count with the most expected tokens per millisecond, from the
     /// running acceptance estimates. A depth seen fewer than 8 times borrows
@@ -880,17 +971,67 @@ const Q4Mtp = struct {
         return best;
     }
 
-    fn deinit(self: *Q4Mtp) void {
+    fn deinit(self: *Q4Mtp, allocator: std.mem.Allocator) void {
         if (self.sc) |*sc| qwen4_cuda.State.destroyScratch(sc);
         inline for (.{ &self.ehin, &self.pending, &self.target, &self.zero, &self.ple_snap }) |b| buffer.freeBuffer(b);
+        self.history.deinit(allocator);
+        freeStateRow(allocator, &self.snap_rec, &self.snap_conv);
     }
 };
+
+/// Prompt-lookup draft counts. Verifies past 8 rows run prefill's kernels,
+/// which on the R9700 cost about the same at 16 and 24 rows, and at 48, but
+/// more at 9-15 and 25-47.
+const q4_lookup_sizes = [_]u32{ 3, 7, 15, 23, 47, 63 };
+
+/// The next lookup draft count: one size up after every draft was accepted,
+/// otherwise the largest size the accepted count reaches (at least 3).
+fn nextLookupDrafts(drafted: u32, accepted: u32) u32 {
+    if (accepted >= drafted) {
+        for (q4_lookup_sizes) |n| if (n > drafted) return n;
+        return q4_lookup_sizes[q4_lookup_sizes.len - 1];
+    }
+    var best: u32 = q4_lookup_sizes[0];
+    for (q4_lookup_sizes) |n| if (n <= accepted) {
+        best = n;
+    };
+    return best;
+}
+
+test "prompt lookup grows its drafts after full acceptance and shrinks to what was accepted" {
+    try std.testing.expectEqual(@as(u32, 15), nextLookupDrafts(7, 7));
+    try std.testing.expectEqual(@as(u32, 63), nextLookupDrafts(47, 47));
+    try std.testing.expectEqual(@as(u32, 63), nextLookupDrafts(63, 63));
+    try std.testing.expectEqual(@as(u32, 23), nextLookupDrafts(63, 30));
+    try std.testing.expectEqual(@as(u32, 7), nextLookupDrafts(15, 7));
+    try std.testing.expectEqual(@as(u32, 3), nextLookupDrafts(15, 1));
+    try std.testing.expectEqual(@as(u32, 7), nextLookupDrafts(5, 5));
+}
+
+/// Free one verify row's per-layer state buffers and empty the slices.
+fn freeStateRow(allocator: std.mem.Allocator, rec: *[]CudaBuffer, conv: *[]CudaBuffer) void {
+    for (rec.*) |*b| buffer.freeBuffer(b);
+    for (conv.*) |*b| buffer.freeBuffer(b);
+    if (rec.len > 0) allocator.free(rec.*);
+    if (conv.len > 0) allocator.free(conv.*);
+    rec.* = &.{};
+    conv.* = &.{};
+}
+
+/// Prompt lookup drafts only from an earlier occurrence of at least this many
+/// of the latest tokens: shorter matches in fresh text mostly mispredict.
+const q4_lookup_min_len: u32 = 8;
+/// Lookup drafts are used without the MTP head's agreement once a lookup
+/// cycle with more drafts than this was fully accepted.
+const q4_lookup_trusted_after: u32 = 7;
+/// How far back (tokens) prompt lookup searches.
+const q4_lookup_window: usize = 1 << 17;
 
 /// A verify batch's state-history buffers of layer `L`, one per row but the
 /// last. Rows past the model's draft limit are never allocated and never
 /// written (a kernel writes row t only below T - 1), so they repeat row 0.
-fn specHistoryRows(rows: *const [mtp_max_draft][]CudaBuffer, L: usize) [mtp_max_draft]*const CudaBuffer {
-    var out: [mtp_max_draft]*const CudaBuffer = undefined;
+fn specHistoryRows(rows: *const [spec_history_rows][]CudaBuffer, L: usize) [spec_history_rows]*const CudaBuffer {
+    var out: [spec_history_rows]*const CudaBuffer = undefined;
     for (&out, rows) |*o, *row| o.* = if (row.len > 0) &row.*[L] else &rows[0][L];
     return out;
 }
@@ -911,6 +1052,11 @@ pub const MtpPerf = struct {
     target_ms: f64,
     restore_ms: f64,
     catchup_ms: f64,
+    /// Cycles whose drafts came from prompt lookup, and their draft counts.
+    lookup_cycles: u32 = 0,
+    lookup_drafted: u32 = 0,
+    lookup_accepted: u32 = 0,
+    lookup_vetoed: u32 = 0,
 };
 
 const PromptCache = struct {
@@ -2675,44 +2821,11 @@ pub const ForwardCuda = struct {
         const f4 = @sizeOf(f32);
         const n_layers: usize = @intCast(d.n_layers);
 
-        var recurrent: [mtp_max_draft][]CudaBuffer = undefined;
-        var conv: [mtp_max_draft][]CudaBuffer = undefined;
-        var n_rows: usize = 0;
-        var n_filled: usize = 0;
-        errdefer {
-            for (0..n_rows) |r| {
-                const filled = if (r + 1 == n_rows) n_filled else n_layers;
-                for (recurrent[r][0..filled], conv[r][0..filled]) |*rb, *cb| {
-                    buffer.freeBuffer(rb);
-                    buffer.freeBuffer(cb);
-                }
-                a.free(recurrent[r]);
-                a.free(conv[r]);
-            }
-        }
-        for (self.draftLimit()..mtp_max_draft) |r| {
-            recurrent[r] = &.{};
-            conv[r] = &.{};
-        }
-        for (0..self.draftLimit()) |r| {
-            recurrent[r] = try a.alloc(CudaBuffer, n_layers);
-            conv[r] = a.alloc(CudaBuffer, n_layers) catch |e| {
-                a.free(recurrent[r]);
-                return e;
-            };
-            n_rows += 1;
-            n_filled = 0;
-            for (0..n_layers) |li| {
-                const rec_elems: u32 = if (self.layer_is_attn[li]) 1 else d.ssm_state_len;
-                const conv_elems: u32 = if (self.layer_is_attn[li]) 1 else d.conv_state_len;
-                recurrent[r][li] = try buffer.createBuffer(self.ctx, @as(usize, rec_elems) * f4);
-                conv[r][li] = buffer.createBuffer(self.ctx, @as(usize, conv_elems) * f4) catch |e| {
-                    buffer.freeBuffer(&recurrent[r][li]);
-                    return e;
-                };
-                n_filled += 1;
-            }
-        }
+        var recurrent: [spec_history_rows][]CudaBuffer = @splat(&.{});
+        var conv: [spec_history_rows][]CudaBuffer = @splat(&.{});
+        errdefer for (&recurrent, &conv) |*rec, *cv| freeStateRow(a, rec, cv);
+        const rows: usize = if (self.q4 != null) spec_history_rows else self.draftLimit();
+        for (recurrent[0..rows], conv[0..rows]) |*rec, *cv| try self.allocStateRow(rec, cv);
 
         const conv_off = try a.alloc(u32, n_layers);
         errdefer a.free(conv_off);
@@ -2743,13 +2856,14 @@ pub const ForwardCuda = struct {
             const cap = q4_mtp_catchup_rows;
             const none = std.mem.zeroes(CudaBuffer);
             var q: Q4Mtp = .{ .sc = null, .cap = cap, .ehin = none, .pending = none, .target = none, .zero = none, .ple_snap = none };
-            errdefer q.deinit();
+            errdefer q.deinit(a);
             q.sc = try st.createScratch(self.ctx, cap);
             q.ehin = try buffer.createBuffer(self.ctx, @as(usize, cap) * h_width * 2 * f4);
             q.pending = try buffer.createBuffer(self.ctx, h_width * f4);
             q.target = try buffer.createBuffer(self.ctx, @as(usize, mtp_max_verify) * h_width * f4);
             q.zero = try buffer.createBuffer(self.ctx, h_width * f4);
             q.ple_snap = try buffer.createBuffer(self.ctx, @max(@as(usize, 1), st.pleStateLen()) * f4);
+            try self.allocStateRow(&q.snap_rec, &q.snap_conv);
             const zeros = try a.alloc(f32, h_width);
             defer a.free(zeros);
             @memset(zeros, 0);
@@ -2757,7 +2871,7 @@ pub const ForwardCuda = struct {
             buffer.upload(self.ctx, &q.pending, std.mem.sliceAsBytes(zeros));
             q4 = q;
         }
-        errdefer if (q4) |*q| q.deinit();
+        errdefer if (q4) |*q| q.deinit(a);
         const pending_h = try a.alloc(f32, d.n_embd);
         errdefer a.free(pending_h);
         const target_h = try a.alloc(f32, @as(usize, mtp_max_verify) * d.n_embd);
@@ -3047,11 +3161,38 @@ pub const ForwardCuda = struct {
         try self.checkExecution();
     }
 
+    /// Allocate one verify row's recurrent and convolution state (one buffer
+    /// per layer; attention layers get a placeholder). On error nothing stays
+    /// allocated and both slices stay empty.
+    fn allocStateRow(self: *ForwardCuda, rec: *[]CudaBuffer, conv: *[]CudaBuffer) !void {
+        const d = self.d;
+        const a = self.allocator;
+        const n_layers: usize = @intCast(d.n_layers);
+        var r = try a.alloc(CudaBuffer, n_layers);
+        @memset(r, std.mem.zeroes(CudaBuffer));
+        var c = a.alloc(CudaBuffer, n_layers) catch |e| {
+            a.free(r);
+            return e;
+        };
+        @memset(c, std.mem.zeroes(CudaBuffer));
+        errdefer freeStateRow(a, &r, &c);
+        for (0..n_layers) |li| {
+            const rec_elems: u32 = if (self.layer_is_attn[li]) 1 else d.ssm_state_len;
+            const conv_elems: u32 = if (self.layer_is_attn[li]) 1 else d.conv_state_len;
+            r[li] = try buffer.createBuffer(self.ctx, @as(usize, rec_elems) * @sizeOf(f32));
+            c[li] = try buffer.createBuffer(self.ctx, @as(usize, conv_elems) * @sizeOf(f32));
+        }
+        rec.* = r;
+        conv.* = c;
+    }
+
     /// Prime the draft head from the target prompt hidden rows left by
     /// prefillBatched. Initialization is charged to prefill, matching the reference runtime.
     pub fn mtpPrime(self: *ForwardCuda, prompt_tokens: []const u32) !bool {
-        if (self.mtp_prefill_tokens == prompt_tokens.len and self.mtp != null and self.mtp.?.primed) return true;
-        return self.mtpPrimeRange(prompt_tokens, 0);
+        const primed = (self.mtp_prefill_tokens == prompt_tokens.len and self.mtp != null and self.mtp.?.primed) or
+            try self.mtpPrimeRange(prompt_tokens, 0);
+        if (primed) if (self.mtp.?.q4) |*q| q.resetHistory(self.allocator, prompt_tokens);
+        return primed;
     }
 
     fn mtpPrimeRange(self: *ForwardCuda, prompt_tokens: []const u32, base_position: u32) !bool {
@@ -3101,6 +3242,10 @@ pub const ForwardCuda = struct {
             .target_ms = @as(f64, @floatFromInt(state.target_ns)) / 1_000_000.0,
             .restore_ms = @as(f64, @floatFromInt(state.restore_ns)) / 1_000_000.0,
             .catchup_ms = @as(f64, @floatFromInt(state.catchup_ns)) / 1_000_000.0,
+            .lookup_cycles = if (state.q4) |q| q.lookup_cycles else 0,
+            .lookup_drafted = if (state.q4) |q| q.lookup_drafted else 0,
+            .lookup_accepted = if (state.q4) |q| q.lookup_accepted else 0,
+            .lookup_vetoed = if (state.q4) |q| q.lookup_vetoed else 0,
         };
     }
 
@@ -3326,10 +3471,16 @@ pub const ForwardCuda = struct {
         const q = &m.q4.?;
         const head = self.model.get("output.weight") orelse return error.MissingTensor;
 
+        const long = T > q4_verify_btok_max_rows;
         self.waitPending();
         @memcpy(m.conv_off_snapshot, self.conv_off[0..d.n_layers]);
         var cmd = try command.beginCommand(self.ctx);
         st.pleSnapshot(self, &cmd, &q.ple_snap);
+        if (long) for (0..d.n_layers) |li| {
+            if (self.layer_is_attn[li]) continue;
+            self.copyDispatch(&cmd, &self.ssm_state[li], &q.snap_rec[li], d.ssm_state_len);
+            self.copyDispatch(&cmd, &self.ssm_conv_state[li], &q.snap_conv[li], d.conv_state_len);
+        };
         self.submit(cmd);
 
         const saved_spec = self.use_spec_btok;
@@ -3338,8 +3489,8 @@ pub const ForwardCuda = struct {
             self.use_spec_btok = saved_spec;
             self.capture_spec_state = saved_capture;
         }
-        self.use_spec_btok = true;
-        self.capture_spec_state = true;
+        self.use_spec_btok = !long;
+        self.capture_spec_state = !long;
         try self.prefillLayersBatched(tokens, pos);
 
         const b = &self.batch.?;
@@ -3363,6 +3514,46 @@ pub const ForwardCuda = struct {
         }
         cmd.commitAndWait();
         buffer.download(self.ctx, &m.verify_argmax, std.mem.sliceAsBytes(predictions[0..T]));
+        try self.checkExecution();
+    }
+
+    /// After a long verify rejected a draft: restore the target's recurrent,
+    /// convolution and PLE state from before it, then run the committed
+    /// `tokens` through the target again to advance that state. Their K/V
+    /// and residual rows from the verify are already final.
+    fn q4MtpReplay(self: *ForwardCuda, tokens: []const u32, pos: u32) !void {
+        const d = self.d;
+        const st = &self.q4.?;
+        const m = &self.mtp.?;
+        const q = &m.q4.?;
+        self.waitPending();
+        // A captured decode graph holds the live state's device pointers, so
+        // it keeps them and takes a copy; otherwise the buffers trade places.
+        const swap = self.graph == null;
+        var cmd = try command.beginCommand(self.ctx);
+        st.pleRestore(self, &cmd, &q.ple_snap);
+        for (0..d.n_layers) |li| {
+            if (self.layer_is_attn[li]) continue;
+            self.conv_off[li] = m.conv_off_snapshot[li];
+            if (swap) {
+                std.mem.swap(CudaBuffer, &q.snap_rec[li], &self.ssm_state[li]);
+                std.mem.swap(CudaBuffer, &q.snap_conv[li], &self.ssm_conv_state[li]);
+            } else {
+                self.copyDispatch(&cmd, &q.snap_rec[li], &self.ssm_state[li], d.ssm_state_len);
+                self.copyDispatch(&cmd, &q.snap_conv[li], &self.ssm_conv_state[li], d.conv_state_len);
+            }
+        }
+        self.submit(cmd);
+        const saved_spec = self.use_spec_btok;
+        const saved_capture = self.capture_spec_state;
+        defer {
+            self.use_spec_btok = saved_spec;
+            self.capture_spec_state = saved_capture;
+        }
+        self.use_spec_btok = tokens.len <= q4_verify_btok_max_rows;
+        self.capture_spec_state = false;
+        try self.prefillLayersBatched(tokens, pos);
+        self.waitPending();
         try self.checkExecution();
     }
 
@@ -3440,7 +3631,7 @@ pub const ForwardCuda = struct {
         cmd.commitAndWait();
         try self.checkExecution();
         m.primed = true;
-        log.info("Qwen4 MTP enabled: {d} prompt rows primed, up to {d} drafts per cycle", .{ T, mtp_max_draft });
+        log.info("Qwen4 MTP enabled: {d} prompt rows primed, up to {d} drafts per cycle", .{ T, q4_mtp_head_max_draft });
         return true;
     }
 
@@ -3452,25 +3643,58 @@ pub const ForwardCuda = struct {
         // A verify row costs more the more distinct experts the rows route to,
         // so the draft count follows the acceptance: ZINC_MTP_DRAFTS fixes it.
         const limit = @min(max_drafts, mtp_max_draft);
-        const n_limit: u32 = if (host_io.getenv("ZINC_MTP_DRAFTS") != null)
-            @min(limit, @max(@as(u32, 1), envU32("ZINC_MTP_DRAFTS", mtp_max_draft)))
-        else
-            q.chooseDrafts(limit);
-        std.debug.assert(n_limit > 0);
         var cycle_timer = try host_io.Timer.start();
-
         var timer = try host_io.Timer.start();
-        var cmd = try command.beginCommand(self.ctx);
-        self.copyDispatch(&cmd, &q.pending, &m.h_input, width);
-        self.submit(cmd);
         var tokens: [mtp_max_verify]u32 = @splat(0);
         tokens[0] = seed;
+        // Text that repeats earlier context (code under edit, quotes) drafts
+        // from the history; otherwise the MTP head drafts. Until a lookup
+        // cycle has had every draft accepted, the head's first draft must
+        // agree with the copy: a stray match then costs one draft step
+        // instead of a verify.
+        var copied: [mtp_max_draft]u32 = undefined;
+        const n_copied = q.lookupDrafts(self.allocator, seed, pos, limit, eos_id, &copied);
         var n_drafted: u32 = 0;
-        while (n_drafted < n_limit) {
-            const draft = try self.q4MtpDraft(tokens[n_drafted], pos + n_drafted);
-            n_drafted += 1;
-            tokens[n_drafted] = draft;
-            if (draft == eos_id) break;
+        var lookup = false;
+        var cmd: command.CudaCommand = undefined;
+        var head_started = false;
+        if (n_copied > 0 and q.lookup_drafts > q4_lookup_trusted_after) {
+            lookup = true;
+        } else if (n_copied > 0) {
+            cmd = try command.beginCommand(self.ctx);
+            self.copyDispatch(&cmd, &q.pending, &m.h_input, width);
+            self.submit(cmd);
+            head_started = true;
+            const first = try self.q4MtpDraft(seed, pos);
+            if (first == copied[0]) {
+                lookup = true;
+            } else {
+                tokens[1] = first;
+                n_drafted = 1;
+                q.lookup_vetoed += 1;
+            }
+        }
+        if (lookup) {
+            @memcpy(tokens[1 .. 1 + n_copied], copied[0..n_copied]);
+            n_drafted = n_copied;
+        } else if (n_drafted == 0 or tokens[n_drafted] != eos_id) {
+            const head_limit = @min(limit, q4_mtp_head_max_draft);
+            const n_limit: u32 = if (host_io.getenv("ZINC_MTP_DRAFTS") != null)
+                @min(head_limit, @max(@as(u32, 1), envU32("ZINC_MTP_DRAFTS", q4_mtp_head_max_draft)))
+            else
+                q.chooseDrafts(head_limit);
+            std.debug.assert(n_limit > 0);
+            if (!head_started) {
+                cmd = try command.beginCommand(self.ctx);
+                self.copyDispatch(&cmd, &q.pending, &m.h_input, width);
+                self.submit(cmd);
+            }
+            while (n_drafted < n_limit) {
+                const draft = try self.q4MtpDraft(tokens[n_drafted], pos + n_drafted);
+                n_drafted += 1;
+                tokens[n_drafted] = draft;
+                if (draft == eos_id) break;
+            }
         }
         m.draft_ns += timer.lap();
 
@@ -3482,7 +3706,9 @@ pub const ForwardCuda = struct {
         var accepted: u32 = 0;
         while (accepted < n_drafted and predictions[accepted] == tokens[accepted + 1]) : (accepted += 1) {}
         const committed = accepted + 1;
-        if (committed < verify_rows) {
+        if (committed < verify_rows and verify_rows > q4_verify_btok_max_rows) {
+            try self.q4MtpReplay(tokens[0..committed], pos);
+        } else if (committed < verify_rows) {
             try self.mtpRestoreTarget(committed);
             cmd = try command.beginCommand(self.ctx);
             st.pleRewind(&cmd, &st.batch.?, &q.ple_snap, committed);
@@ -3498,19 +3724,27 @@ pub const ForwardCuda = struct {
         cmd.commitAndWait();
         m.catchup_ns += timer.lap();
 
-        const alpha: f32 = 0.1;
-        const elapsed_ms = @as(f32, @floatFromInt(cycle_timer.read())) / 1e6;
-        q.cycle_ms[n_drafted] += alpha * (elapsed_ms - q.cycle_ms[n_drafted]);
-        const hit = struct {
-            fn f(c: bool) f32 {
-                return if (c) 1.0 else 0.0;
+        q.commitDrafts(self.allocator, tokens[1..committed], lookup);
+        if (lookup) {
+            q.lookup_cycles += 1;
+            q.lookup_drafted += n_drafted;
+            q.lookup_accepted += accepted;
+        } else {
+            // The MTP head's cost and acceptance estimates see its own cycles only.
+            const alpha: f32 = 0.1;
+            const elapsed_ms = @as(f32, @floatFromInt(cycle_timer.read())) / 1e6;
+            q.cycle_ms[n_drafted] += alpha * (elapsed_ms - q.cycle_ms[n_drafted]);
+            const hit = struct {
+                fn f(c: bool) f32 {
+                    return if (c) 1.0 else 0.0;
+                }
+            }.f;
+            // Draft d was judged when every draft before it was accepted.
+            for (0..@min(n_drafted, accepted + 1)) |dd| {
+                if (q.accept_seen[dd] == 0 and dd > 0) q.accept[dd] = q.accept[dd - 1];
+                q.accept[dd] += alpha * (hit(accepted > dd) - q.accept[dd]);
+                q.accept_seen[dd] += 1;
             }
-        }.f;
-        // Draft d was judged when every draft before it was accepted.
-        for (0..@min(n_drafted, accepted + 1)) |dd| {
-            if (q.accept_seen[dd] == 0 and dd > 0) q.accept[dd] = q.accept[dd - 1];
-            q.accept[dd] += alpha * (hit(accepted > dd) - q.accept[dd]);
-            q.accept_seen[dd] += 1;
         }
         m.cycles += 1;
         m.drafted += n_drafted;
@@ -3873,15 +4107,15 @@ pub const ForwardCuda = struct {
                 .n_tok = T,
             };
             if (self.capture_spec_state) {
-                const hc = specHistoryRows(&self.mtp.?.conv_rows, L);
-                const hs = specHistoryRows(&self.mtp.?.recurrent_rows, L);
-                cmd.dispatch(&self.pipes.ssm_decode_fused_history, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &.{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &self.ssm_state[L], &b.z, &wnorm.gpu_buffer, &b.ssm_gn, hc[0], hc[1], hc[2], hc[3], hc[4], hc[5], hc[6], hs[0], hs[1], hs[2], hs[3], hs[4], hs[5], hs[6] }, &fp, @sizeOf(SsmDecodeFusedPush), 0);
+                const bufs = [_]*const CudaBuffer{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &self.ssm_state[L], &b.z, &wnorm.gpu_buffer, &b.ssm_gn } ++
+                    specHistoryRows(&self.mtp.?.conv_rows, L) ++ specHistoryRows(&self.mtp.?.recurrent_rows, L);
+                cmd.dispatch(&self.pipes.ssm_decode_fused_history, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &bufs, &fp, @sizeOf(SsmDecodeFusedPush), 0);
             } else {
                 cmd.dispatch(&self.pipes.ssm_decode_fused, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &.{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &self.ssm_state[L], &b.z, &wnorm.gpu_buffer, &b.ssm_gn }, &fp, @sizeOf(SsmDecodeFusedPush), 0);
             }
         } else if (self.capture_spec_state) {
-            const h = specHistoryRows(&self.mtp.?.conv_rows, L);
-            cmd.dispatch(&self.pipes.ssm_conv1d_batched_history, .{ ceilDiv(d.conv_channels, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &b.conv_out, h[0], h[1], h[2], h[3], h[4], h[5], h[6] }, &conv, @sizeOf(ConvBatchPush), 0);
+            const bufs = [_]*const CudaBuffer{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &b.conv_out } ++ specHistoryRows(&self.mtp.?.conv_rows, L);
+            cmd.dispatch(&self.pipes.ssm_conv1d_batched_history, .{ ceilDiv(d.conv_channels, 64), 1, 1 }, .{ 64, 1, 1 }, &bufs, &conv, @sizeOf(ConvBatchPush), 0);
         } else if (T >= 2 and envFlag("ZINC_CONV_PAR", self.q4 != null)) {
             // Bit-identical to the sequential kernel; one thread per (channel, token).
             cmd.dispatch(&self.pipes.ssm_conv1d_batched_par, .{ ceilDiv(d.conv_channels, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &b.conv_out }, &conv, @sizeOf(ConvBatchPush), 0);
@@ -3965,8 +4199,8 @@ pub const ForwardCuda = struct {
                 .y_stride_tok = d.d_inner,
             };
             if (self.capture_spec_state) {
-                const h = specHistoryRows(&self.mtp.?.recurrent_rows, L);
-                cmd.dispatch(&self.pipes.ssm_delta_net_warp_history, .{ d.dt_rank, ceilDiv(d.head_v_dim, 4), 1 }, .{ 32, 4, 1 }, &.{ &b.conv_out, &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &self.ssm_state[L], &b.delta_out, h[0], h[1], h[2], h[3], h[4], h[5], h[6] }, &dn_warp, @sizeOf(DeltaNetWarpPush), launch_sizes.ssmWarpSharedBytes(T));
+                const bufs = [_]*const CudaBuffer{ &b.conv_out, &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &self.ssm_state[L], &b.delta_out } ++ specHistoryRows(&self.mtp.?.recurrent_rows, L);
+                cmd.dispatch(&self.pipes.ssm_delta_net_warp_history, .{ d.dt_rank, ceilDiv(d.head_v_dim, 4), 1 }, .{ 32, 4, 1 }, &bufs, &dn_warp, @sizeOf(DeltaNetWarpPush), launch_sizes.ssmWarpSharedBytes(T));
             } else {
                 cmd.dispatch(&self.pipes.ssm_delta_net_warp, .{ d.dt_rank, ceilDiv(d.head_v_dim, 4), 1 }, .{ 32, 4, 1 }, &.{ &b.conv_out, &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &self.ssm_state[L], &b.delta_out }, &dn_warp, @sizeOf(DeltaNetWarpPush), launch_sizes.ssmWarpSharedBytes(T));
             }
@@ -3992,8 +4226,8 @@ pub const ForwardCuda = struct {
                 else => null,
             };
             if (self.capture_spec_state) {
-                const h = specHistoryRows(&self.mtp.?.recurrent_rows, L);
-                cmd.dispatch(&self.pipes.ssm_delta_net_col_warp_history, .{ d.dt_rank, ceilDiv(d.head_v_dim, 4), 1 }, .{ 32, 4, 1 }, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out, h[0], h[1], h[2], h[3], h[4], h[5], h[6] }, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
+                const bufs = [_]*const CudaBuffer{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out } ++ specHistoryRows(&self.mtp.?.recurrent_rows, L);
+                cmd.dispatch(&self.pipes.ssm_delta_net_col_warp_history, .{ d.dt_rank, ceilDiv(d.head_v_dim, 4), 1 }, .{ 32, 4, 1 }, &bufs, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
             } else if (regs_idx != null and d.d_state == 128 and d.head_v_dim == 128) {
                 cmd.dispatch(&self.pipes.ssm_delta_net_regs[regs_idx.?], .{ d.dt_rank, 4 * regs_lpc, 1 }, .{ 32, 1, 1 }, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
             } else {

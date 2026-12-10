@@ -726,6 +726,12 @@ pub const State = struct {
         fwd.copyDispatch(cmd, &p.conv_state, dst, p.conv_state_len);
     }
 
+    /// Put back the PLE convolution history saved by pleSnapshot.
+    pub fn pleRestore(self: *const State, fwd: anytype, cmd: *command.CudaCommand, src: *const CudaBuffer) void {
+        const p = if (self.ple) |*p| p else return;
+        fwd.copyDispatch(cmd, src, &p.conv_state, p.conv_state_len);
+    }
+
     /// Set the PLE convolution history to what it was after the first
     /// `kept` tokens of the batch whose inputs are still in `sc`, given the
     /// history `snapshot` from before it.
