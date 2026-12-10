@@ -1,40 +1,39 @@
-import { afterAll, beforeAll, describe, test } from "bun:test";
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { afterAll, beforeAll, describe, test } from 'bun:test';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 
-import { MANAGED_MODEL_ROOT, QWEN_SMOKE_CASES, resolveSmokeModel, runSmokeCase, smokeTimeoutMs } from "./test_qwen_smoke";
-import { runSuite } from "./test_openai_sdk";
+import {
+  MANAGED_MODEL_ROOT,
+  QWEN_SMOKE_CASES,
+  resolveSmokeModel,
+  runSmokeCase,
+  smokeTimeoutMs,
+} from './test_qwen_smoke';
+import { runSuite } from './test_openai_sdk';
 
-const SERVER_MODEL_IDS = [
-  "qwen35-9b-q4k-m",
-  "gemma4-26b-a4b-q4k-m",
-  "gemma4-31b-q4k-m",
-];
-const QWEN_CHAT_MODEL_IDS = [
-  "qwen36-35b-a3b-q4k-xl",
-  "qwen38-27b-q4k-m",
-];
+const SERVER_MODEL_IDS = ['qwen35-9b-q4k-m', 'gemma4-26b-a4b-q4k-m', 'gemma4-31b-q4k-m'];
+const QWEN_CHAT_MODEL_IDS = ['qwen36-35b-a3b-q4k-xl', 'qwen38-27b-q4k-m'];
 
-const binary = process.env.ZINC_CLI_BIN ?? "./zig-out/bin/zinc";
-const requireFull = process.env.ZINC_REQUIRE_FULL_TESTS === "1";
-const prompt = "The capital of France is";
-const thinkingPrompt = "tell me about zig";
+const binary = process.env.ZINC_CLI_BIN ?? './zig-out/bin/zinc';
+const requireFull = process.env.ZINC_REQUIRE_FULL_TESTS === '1';
+const prompt = 'The capital of France is';
+const thinkingPrompt = 'tell me about zig';
 
 function firstInstalledManagedModel(): string | null {
   for (const id of SERVER_MODEL_IDS) {
-    if (existsSync(join(MANAGED_MODEL_ROOT, id, "model.gguf"))) return id;
+    if (existsSync(join(MANAGED_MODEL_ROOT, id, 'model.gguf'))) return id;
   }
   return null;
 }
 
 function hasManagedModel(id: string): boolean {
-  return existsSync(join(MANAGED_MODEL_ROOT, id, "model.gguf"));
+  return existsSync(join(MANAGED_MODEL_ROOT, id, 'model.gguf'));
 }
 
 async function waitForHealth(baseUrl: string, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  const healthUrl = `${baseUrl.replace(/\/v1\/?$/, "")}/health`;
+  const healthUrl = `${baseUrl.replace(/\/v1\/?$/, '')}/health`;
   let lastError: unknown = null;
   while (Date.now() < deadline) {
     try {
@@ -51,7 +50,7 @@ async function waitForHealth(baseUrl: string, timeoutMs: number): Promise<void> 
 async function pickOpenPort(): Promise<number> {
   return await new Promise((resolve, reject) => {
     const socket = Bun.listen({
-      hostname: "127.0.0.1",
+      hostname: '127.0.0.1',
       port: 0,
       socket: { data() {}, open() {}, close() {} },
     });
@@ -74,19 +73,21 @@ async function pickOpenPort(): Promise<number> {
 const HEALTH_WAIT_MS = 180_000;
 const SERVER_ACQUIRE_MS = 240_000;
 
-async function launchManagedServer(modelId: string): Promise<{ process: Bun.Subprocess; baseUrl: string }> {
+async function launchManagedServer(
+  modelId: string,
+): Promise<{ process: Bun.Subprocess; baseUrl: string }> {
   const deadline = Date.now() + SERVER_ACQUIRE_MS;
   while (Date.now() < deadline) {
     const port = await pickOpenPort();
     const candidateBase = `http://127.0.0.1:${port}/v1`;
     const child = Bun.spawn({
-      cmd: [binary, "--model-id", modelId, "--port", String(port)],
+      cmd: [binary, '--model-id', modelId, '--port', String(port)],
       // "ignore" (not "pipe") because nothing drains the subprocess stdout/stderr,
       // and zinc logs ~10 lines per chat — a 64KB pipe buffer fills after ~20
       // chats and the server blocks on its next write mid-generation, which
       // surfaces to the test as ECONNRESET partway through the suite.
-      stdout: "ignore",
-      stderr: "ignore",
+      stdout: 'ignore',
+      stderr: 'ignore',
       env: process.env,
     });
     try {
@@ -100,7 +101,9 @@ async function launchManagedServer(modelId: string): Promise<{ process: Bun.Subp
       await new Promise((resolve) => setTimeout(resolve, 2_000));
     }
   }
-  throw new Error(`Local server could not acquire GPU for ${modelId} within ${SERVER_ACQUIRE_MS / 1000}s`);
+  throw new Error(
+    `Local server could not acquire GPU for ${modelId} within ${SERVER_ACQUIRE_MS / 1000}s`,
+  );
 }
 
 async function stopManagedServer(process: Bun.Subprocess | null): Promise<void> {
@@ -111,15 +114,15 @@ async function stopManagedServer(process: Bun.Subprocess | null): Promise<void> 
     new Promise<false>((resolve) => setTimeout(() => resolve(false), 5_000)),
   ]);
   if (!reaped) {
-    process.kill("SIGKILL");
+    process.kill('SIGKILL');
     await process.exited.catch(() => {});
   }
 }
 
 async function postJson(baseUrl: string, path: string, body: unknown): Promise<any> {
   const response = await fetch(`${baseUrl}${path}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
     // 35B models with enable_thinking=true can emit up to max_tokens=2048
     // tokens at ~10 tok/s on Apple Silicon decode, so a single POST can
@@ -144,7 +147,7 @@ async function getJson(url: string): Promise<any> {
 }
 
 function assistantContent(body: any): string {
-  return String(body?.choices?.[0]?.message?.content ?? "").trim();
+  return String(body?.choices?.[0]?.message?.content ?? '').trim();
 }
 
 function assistantMessageDebug(body: any): string {
@@ -156,9 +159,9 @@ function assistantMessageDebug(body: any): string {
 }
 
 function extractVisibleAnswer(text: string): string {
-  const closeIdx = text.lastIndexOf("</think>");
+  const closeIdx = text.lastIndexOf('</think>');
   if (closeIdx === -1) return text;
-  return text.slice(closeIdx + "</think>".length).trim();
+  return text.slice(closeIdx + '</think>'.length).trim();
 }
 
 function assertUsefulZigAnswer(label: string, text: string): void {
@@ -168,14 +171,14 @@ function assertUsefulZigAnswer(label: string, text: string): void {
     throw new Error(`${label} returned reasoning but no post-</think> answer:\n${text}`);
   }
   const lower = answer.toLowerCase();
-  if (!lower.includes("zig")) {
+  if (!lower.includes('zig')) {
     throw new Error(`${label} did not mention Zig:\n${answer}`);
   }
   for (const marker of [
     "here's a thinking process",
-    "thinking process:",
-    "analyze the request",
-    "user says:",
+    'thinking process:',
+    'analyze the request',
+    'user says:',
   ]) {
     if (lower.includes(marker)) {
       throw new Error(`${label} leaked meta-planning instead of answering:\n${answer}`);
@@ -187,15 +190,23 @@ for (const entry of QWEN_SMOKE_CASES) {
   const modelPath = resolveSmokeModel(entry.envName, entry.managedId);
 
   if (modelPath) {
-    test(entry.label, async () => {
-      await runSmokeCase(binary, {
-        label: entry.label,
-        modelPath,
-        prompt,
-        expectedFirstToken: entry.expectedFirstToken,
-        expectedTextSubstrings: entry.expectedTextSubstrings,
-      }, smokeTimeoutMs());
-    }, 300_000);
+    test(
+      entry.label,
+      async () => {
+        await runSmokeCase(
+          binary,
+          {
+            label: entry.label,
+            modelPath,
+            prompt,
+            expectedFirstToken: entry.expectedFirstToken,
+            expectedTextSubstrings: entry.expectedTextSubstrings,
+          },
+          smokeTimeoutMs(),
+        );
+      },
+      300_000,
+    );
   } else if (requireFull) {
     test(entry.label, () => {
       throw new Error(`Missing ${entry.envName} and no managed model for ${entry.managedId}`);
@@ -212,9 +223,9 @@ const canRunLocalServer = !externalBase && managedModelId !== null && existsSync
 let managedProcess: Bun.Subprocess | null = null;
 let baseUrl: string | null = externalBase ?? null;
 
-describe("OpenAI API smoke", () => {
+describe('OpenAI API smoke', () => {
   if (externalBase) {
-    test("external server", async () => {
+    test('external server', async () => {
       await runSuite(externalBase);
     }, 300_000);
     return;
@@ -222,11 +233,13 @@ describe("OpenAI API smoke", () => {
 
   if (!canRunLocalServer) {
     if (requireFull) {
-      test("OpenAI API smoke", () => {
-        throw new Error("Missing ZINC_API_BASE_URL and no managed model installed for a local server");
+      test('OpenAI API smoke', () => {
+        throw new Error(
+          'Missing ZINC_API_BASE_URL and no managed model installed for a local server',
+        );
       });
     } else {
-      test.skip("OpenAI API smoke requires ZINC_API_BASE_URL or an installed managed model", () => {});
+      test.skip('OpenAI API smoke requires ZINC_API_BASE_URL or an installed managed model', () => {});
     }
     return;
   }
@@ -237,10 +250,10 @@ describe("OpenAI API smoke", () => {
       const port = await pickOpenPort();
       baseUrl = `http://127.0.0.1:${port}/v1`;
       managedProcess = Bun.spawn({
-        cmd: [binary, "--model-id", managedModelId!, "--port", String(port)],
+        cmd: [binary, '--model-id', managedModelId!, '--port', String(port)],
         // See launchManagedServer — "ignore" avoids pipe-buffer fill hangs.
-        stdout: "ignore",
-        stderr: "ignore",
+        stdout: 'ignore',
+        stderr: 'ignore',
         env: process.env,
       });
       try {
@@ -268,15 +281,15 @@ describe("OpenAI API smoke", () => {
         new Promise<false>((resolve) => setTimeout(() => resolve(false), 3_000)),
       ]);
       if (!reaped) {
-        managedProcess.kill("SIGKILL");
+        managedProcess.kill('SIGKILL');
         await managedProcess.exited.catch(() => {});
       }
       managedProcess = null;
     }
   }, 30_000);
 
-  test("local server", async () => {
-    if (!baseUrl) throw new Error("Local server did not initialize");
+  test('local server', async () => {
+    if (!baseUrl) throw new Error('Local server did not initialize');
     await runSuite(baseUrl);
     // runSuite runs ~10 inference requests including overlapped streams
     // and the queued-health scenario. First request adds ~3s of PSO
@@ -300,37 +313,43 @@ for (const modelId of QWEN_CHAT_MODEL_IDS) {
   test(`${modelId} chat thinking smoke`, async () => {
     const { process, baseUrl } = await launchManagedServer(modelId);
     try {
-      const disabled = await postJson(baseUrl, "/chat/completions", {
+      const disabled = await postJson(baseUrl, '/chat/completions', {
         model: modelId,
-        messages: [{ role: "user", content: thinkingPrompt }],
+        messages: [{ role: 'user', content: thinkingPrompt }],
         max_tokens: 256,
         stream: false,
         enable_thinking: false,
       });
       const disabledText = assistantContent(disabled);
       if (!disabledText) {
-        throw new Error(`${modelId} thinking disabled returned empty content\n${assistantMessageDebug(disabled)}`);
+        throw new Error(
+          `${modelId} thinking disabled returned empty content\n${assistantMessageDebug(disabled)}`,
+        );
       }
       assertUsefulZigAnswer(`${modelId} thinking disabled`, disabledText);
 
-      const enabled = await postJson(baseUrl, "/chat/completions", {
+      const enabled = await postJson(baseUrl, '/chat/completions', {
         model: modelId,
-        messages: [{ role: "user", content: thinkingPrompt }],
+        messages: [{ role: 'user', content: thinkingPrompt }],
         max_tokens: 2048,
         stream: false,
         enable_thinking: true,
       });
       const enabledText = assistantContent(enabled);
       if (!enabledText) {
-        throw new Error(`${modelId} thinking enabled returned empty content\n${assistantMessageDebug(enabled)}`);
+        throw new Error(
+          `${modelId} thinking enabled returned empty content\n${assistantMessageDebug(enabled)}`,
+        );
       }
       assertUsefulZigAnswer(`${modelId} thinking enabled`, enabledText);
 
-      const models = await getJson(`${baseUrl.replace(/\/v1\/?$/, "")}/v1/models`);
+      const models = await getJson(`${baseUrl.replace(/\/v1\/?$/, '')}/v1/models`);
       const active = models?.data?.find((entry: any) => entry?.id === modelId);
       if (!active) throw new Error(`Active model ${modelId} missing from /v1/models`);
       if (active.supports_thinking_toggle !== true) {
-        throw new Error(`${modelId} should expose a thinking toggle once chat thinking is wired correctly`);
+        throw new Error(
+          `${modelId} should expose a thinking toggle once chat thinking is wired correctly`,
+        );
       }
     } finally {
       await stopManagedServer(process);
