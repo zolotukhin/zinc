@@ -1150,6 +1150,7 @@ fn printManagedModelList(config: Config, allocator: std.mem.Allocator) !void {
 
     if (!rendered_any) {
         try stdout.interface.writeAll("No managed models are currently marked supported and fitting for this GPU profile.\n");
+        try stdout.interface.writeAll(empty_model_list_hint);
     }
 
     if (any_requires_offload) {
@@ -1519,6 +1520,60 @@ fn printCommandError(message: []const u8) !void {
     try stderr.interface.flush();
 }
 
+const empty_model_list_hint = "Run 'zinc model list --all' to see the full catalog, or load a local GGUF with -m <file.gguf>.\n";
+
+/// The backend name a user picks a release archive or `-Dbackend` build by.
+fn backendBuildName(backend: catalog_mod.CatalogBackend) []const u8 {
+    return switch (backend) {
+        .rocm => "HIP / ROCm",
+        .vulkan => "Vulkan",
+        .metal => "Metal",
+        .cuda => "CUDA",
+    };
+}
+
+/// Explain an id this build's catalog does not list, with the next step.
+fn writeUnknownManagedModel(w: *std.Io.Writer, model_id: []const u8, command: Command) !void {
+    if (command == .model_rm) {
+        try w.print("error: unknown managed model '{s}': it is not in this build's catalog and is not installed.\n", .{model_id});
+        try w.writeAll("Run 'zinc model list --all' to see this build's catalog.\n");
+    } else {
+        try w.print("error: unknown managed model '{s}'.\n", .{model_id});
+        try w.writeAll("Run 'zinc model list --all' to see this build's catalog; models added after this release need a newer build.\n");
+    }
+}
+
+fn reportUnknownManagedModel(model_id: []const u8, command: Command) error{CommandAlreadyReported} {
+    var stderr_buffer: [1024]u8 = undefined;
+    var stderr = std.Io.File.stderr().writerStreaming(host_io.io, &stderr_buffer);
+    writeUnknownManagedModel(&stderr.interface, model_id, command) catch {};
+    stderr.interface.flush() catch {};
+    return error.CommandAlreadyReported;
+}
+
+/// Name the backend builds that can load `entry`, for a build that cannot.
+/// `forced` reports a `--force` override instead of a refusal.
+fn writeBackendCannotLoad(w: *std.Io.Writer, entry: catalog_mod.CatalogEntry, built_for: catalog_mod.CatalogBackend, command: Command, forced: bool) !void {
+    try w.print("{s}: {s} needs a ", .{ if (forced) "warning" else "error", entry.display_name });
+    var listed = false;
+    for ([_]catalog_mod.CatalogBackend{ .rocm, .vulkan, .metal, .cuda }) |backend| {
+        if (!catalog_mod.backendLoadsEntry(entry, backend)) continue;
+        if (listed) try w.writeAll(" or ");
+        try w.writeAll(backendBuildName(backend));
+        listed = true;
+    }
+    try w.print(" build; this zinc was built for {s}.\n", .{backendBuildName(built_for)});
+    const is_pull = command == .model_pull;
+    if (forced) {
+        try w.writeAll(if (is_pull) "Downloading anyway because of --force.\n" else "Selecting it anyway because of --force.\n");
+    } else {
+        try w.writeAll(if (is_pull)
+            "Nothing was downloaded. Re-run with --force to download it anyway.\n"
+        else
+            "The active model was not changed. Re-run with --force to select it anyway.\n");
+    }
+}
+
 fn runModelCommand(config: Config, allocator: std.mem.Allocator) !void {
     switch (config.command) {
         .model_active => {
@@ -1537,12 +1592,24 @@ fn runModelCommand(config: Config, allocator: std.mem.Allocator) !void {
         .model_list => try printManagedModelList(config, allocator),
         .model_pull, .model_use => {
             const model_id = config.command_model_id orelse return error.MissingArgValue;
-            const entry = catalog_mod.find(model_id) orelse return error.UnknownManagedModel;
+            const entry = catalog_mod.find(model_id) orelse return reportUnknownManagedModel(model_id, config.command);
+
+            // A model this build has no forward path for is a hard
+            // incompatibility, unlike an untested GPU profile below. Decide it
+            // before the GPU probe and before any download.
+            const loadable = catalog_mod.backendLoadsEntry(entry.*, managed_mod.catalog_backend);
+            if (!loadable) {
+                var refusal_buffer: [1024]u8 = undefined;
+                var refusal = std.Io.File.stderr().writerStreaming(host_io.io, &refusal_buffer);
+                try writeBackendCannotLoad(&refusal.interface, entry.*, managed_mod.catalog_backend, config.command, config.command_force);
+                try refusal.interface.flush();
+                if (!config.command_force) return error.CommandAlreadyReported;
+            }
 
             var support = try resolveManagedGpuSupport(config.gpuDevicePreference(), allocator);
             defer support.deinit(allocator);
 
-            if (!catalog_mod.supportsProfileForBackend(entry.*, support.profile, managed_mod.catalog_backend)) {
+            if (loadable and !catalog_mod.supportsProfileForBackend(entry.*, support.profile, managed_mod.catalog_backend)) {
                 // A detected-but-untested GPU profile (e.g. a Strix Halo APU or a
                 // brand-new board) is a soft signal, not a hard incompatibility:
                 // `pull` only downloads weights, and activation is still worth
@@ -1595,7 +1662,7 @@ fn runModelCommand(config: Config, allocator: std.mem.Allocator) !void {
             // entry, so accept any id that is installed on disk and only
             // reject ids that are neither in the catalog nor installed.
             if (catalog_mod.find(model_id) == null and !managed_mod.isInstalled(model_id, allocator)) {
-                return error.UnknownManagedModel;
+                return reportUnknownManagedModel(model_id, config.command);
             }
 
             if (try tryRemoveManagedModelViaLocalServer(config.port, model_id, config.command_force, allocator)) |server_response| {
@@ -2205,11 +2272,8 @@ const AcceleratorManager = struct {
             else => return error.InvalidModel,
         };
         const cfg = inspection.config;
-        switch (cfg.architecture) {
-            .qwen35, .qwen2_moe, .gemma, .muse_glimmer => {},
-            .inkling2_loop, .qwen4 => if (comptime !gpu.is_rocm) return error.UnsupportedModelArchitecture,
-            else => return error.UnsupportedModelArchitecture,
-        }
+        // The same table refuses `zinc model pull` of models this build cannot run.
+        if (!catalog_mod.backendLoadsArchitecture(managed_mod.catalog_backend, cfg.architecture)) return error.UnsupportedModelArchitecture;
         const format = @import("compute/kv_storage.zig").Format.parse(host_io.getenv("ZINC_KV_CACHE")) catch return error.UnsupportedKvCacheConfiguration;
         const slots = cudaServeSlotCount(self.config.max_parallel, acceleratorSingleSlot(cfg, inspection.placement.host_embeddings));
         if (format == .q8 and (!gpu.is_rocm or (cfg.architecture != .qwen35 and cfg.architecture != .qwen2_moe) or slots != 1)) return error.UnsupportedKvCacheConfiguration;
@@ -4385,6 +4449,55 @@ test "model-list support keeps unknown fit nullable without probing a GPU" {
     try std.testing.expectEqual(@as(?bool, null), modelListSupport(starter.*, &support, null));
     try std.testing.expectEqual(@as(?bool, false), modelListSupport(starter.*, &support, false));
     try std.testing.expectEqual(@as(?bool, managed_mod.catalog_backend == .vulkan), modelListSupport(starter.*, &support, true));
+}
+
+test "model commands give a next step for unknown ids and an empty list" {
+    var buf: [512]u8 = undefined;
+    for ([_]Command{ .model_pull, .model_use }) |command| {
+        var w: std.Io.Writer = .fixed(&buf);
+        try writeUnknownManagedModel(&w, "qwen9-future", command);
+        try std.testing.expectEqualStrings(
+            "error: unknown managed model 'qwen9-future'.\n" ++
+                "Run 'zinc model list --all' to see this build's catalog; models added after this release need a newer build.\n",
+            w.buffered(),
+        );
+    }
+    var rm: std.Io.Writer = .fixed(&buf);
+    try writeUnknownManagedModel(&rm, "qwen9-future", .model_rm);
+    try std.testing.expect(std.mem.indexOf(u8, rm.buffered(), "'qwen9-future': it is not in this build's catalog and is not installed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rm.buffered(), "zinc model list --all") != null);
+    try std.testing.expect(std.mem.indexOf(u8, empty_model_list_hint, "zinc model list --all") != null);
+    try std.testing.expect(std.mem.indexOf(u8, empty_model_list_hint, "-m <file.gguf>") != null);
+}
+
+test "pull and use name the build a model needs when this backend cannot load it" {
+    var buf: [512]u8 = undefined;
+    const qwen4 = catalog_mod.find("qwen4-35b-a3b-q4k-m").?.*;
+    for ([_]catalog_mod.CatalogBackend{ .vulkan, .metal, .cuda }) |backend| {
+        try std.testing.expect(!catalog_mod.backendLoadsEntry(qwen4, backend));
+    }
+    try std.testing.expect(catalog_mod.backendLoadsEntry(qwen4, .rocm));
+    var pull: std.Io.Writer = .fixed(&buf);
+    try writeBackendCannotLoad(&pull, qwen4, .vulkan, .model_pull, false);
+    try std.testing.expectEqualStrings(
+        "error: Qwen4 35B-A3B Q4_K_M needs a HIP / ROCm build; this zinc was built for Vulkan.\n" ++
+            "Nothing was downloaded. Re-run with --force to download it anyway.\n",
+        pull.buffered(),
+    );
+
+    const inkling = catalog_mod.find("inkling-2-mini-q4-0").?.*;
+    var use: std.Io.Writer = .fixed(&buf);
+    try writeBackendCannotLoad(&use, inkling, .metal, .model_use, false);
+    try std.testing.expectEqualStrings(
+        "error: Inkling 2 Mini Q4_0 needs a HIP / ROCm or Vulkan build; this zinc was built for Metal.\n" ++
+            "The active model was not changed. Re-run with --force to select it anyway.\n",
+        use.buffered(),
+    );
+
+    var forced: std.Io.Writer = .fixed(&buf);
+    try writeBackendCannotLoad(&forced, qwen4, .cuda, .model_pull, true);
+    try std.testing.expect(std.mem.startsWith(u8, forced.buffered(), "warning: Qwen4 35B-A3B Q4_K_M needs a HIP / ROCm build; this zinc was built for CUDA.\n"));
+    try std.testing.expect(std.mem.endsWith(u8, forced.buffered(), "Downloading anyway because of --force.\n"));
 }
 
 test "model-list JSON serializes backend scope and nullable support without loading a model" {

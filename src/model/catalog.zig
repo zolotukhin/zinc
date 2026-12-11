@@ -4,6 +4,8 @@
 //! included for release qualification without claiming hardware coverage.
 const std = @import("std");
 const gpu_detect = @import("../vulkan/gpu_detect.zig");
+const model_config = @import("config.zig");
+const Architecture = model_config.Architecture;
 
 /// Lifecycle status of a catalog entry, controlling visibility and UI treatment.
 pub const CatalogStatus = enum {
@@ -566,6 +568,39 @@ pub fn ggufArchForFamily(family: []const u8) ?[]const u8 {
     return null;
 }
 
+/// Runtime architecture of a catalog entry, derived from its family through the
+/// same GGUF architecture string the loader parses. Null for an unmapped family.
+pub fn entryArchitecture(entry: CatalogEntry) ?Architecture {
+    const arch = model_config.parseArchitecture(ggufArchForFamily(entry.family) orelse return null);
+    return if (arch == .unknown) null else arch;
+}
+
+/// Whether a build for `backend` has a forward path for `arch` at all. This is
+/// load capability, not GPU qualification (see `supportsProfileForBackend`).
+/// It summarizes the runtime gates and must stay in step with them:
+/// - ROCm/CUDA: `AcceleratorManager.validate` in main.zig calls this. The native
+///   forwards cover the Qwen hybrid family, Gemma and Muse Glimmer; only ROCm
+///   has the Inkling loop and Qwen4 forwards.
+/// - Vulkan: `architecture.buildDecodeGraphDetailed` rejects Qwen4; Inkling has
+///   its own loop engine (`compute/vulkan_inference.zig`).
+/// - Metal: `loader_metal.zig` rejects Inkling, and there is no Metal Qwen4 forward.
+pub fn backendLoadsArchitecture(backend: CatalogBackend, arch: Architecture) bool {
+    return switch (arch) {
+        .unknown => false,
+        .qwen35, .qwen2_moe, .gemma, .muse_glimmer => true,
+        .mistral, .qwen2, .mamba, .jamba, .gpt_oss => backend == .vulkan or backend == .metal,
+        .inkling2_loop => backend == .rocm or backend == .vulkan,
+        .qwen4 => backend == .rocm,
+    };
+}
+
+/// Whether a build for `backend` can load this entry at all, whatever the GPU.
+/// An entry whose architecture is unknown here is left to the loader.
+pub fn backendLoadsEntry(entry: CatalogEntry, backend: CatalogBackend) bool {
+    const arch = entryArchitecture(entry) orelse return true;
+    return backendLoadsArchitecture(backend, arch);
+}
+
 test "every catalog entry maps to a supported architecture" {
     const config_mod = @import("config.zig");
     for (&entries) |entry| {
@@ -579,6 +614,54 @@ test "every catalog entry maps to a supported architecture" {
             return error.TestExpectedEqual;
         }
     }
+}
+
+test "a backend qualified for an entry can always load its architecture" {
+    const backends = [_]CatalogBackend{ .vulkan, .metal, .cuda, .rocm };
+    for (&entries) |entry| {
+        var loadable_somewhere = false;
+        for (backends) |backend| {
+            const loads = backendLoadsEntry(entry, backend);
+            loadable_somewhere = loadable_somewhere or loads;
+            if (supportsBackend(entry, backend) and !loads) {
+                std.debug.print("FAIL: '{s}' is qualified for {s}, which cannot load its architecture\n", .{ entry.id, @tagName(backend) });
+                return error.TestExpectedEqual;
+            }
+        }
+        try std.testing.expect(loadable_somewhere);
+    }
+}
+
+test "backend load capability follows the entry architecture, not its id" {
+    const Case = struct { id: []const u8, vulkan: bool, metal: bool, cuda: bool, rocm: bool };
+    const cases = [_]Case{
+        .{ .id = "qwen4-35b-a3b-q4k-m", .vulkan = false, .metal = false, .cuda = false, .rocm = true },
+        .{ .id = "inkling-2-mini-q4-0", .vulkan = true, .metal = false, .cuda = false, .rocm = true },
+        // Plain Qwen3 (the `qwen2` runtime architecture) has no native forward.
+        .{ .id = "qwen3-0.6b-q8-0", .vulkan = true, .metal = true, .cuda = false, .rocm = false },
+        .{ .id = "qwen35-9b-q4k-m", .vulkan = true, .metal = true, .cuda = true, .rocm = true },
+        .{ .id = "gemma4-26b-a4b-q4k-m", .vulkan = true, .metal = true, .cuda = true, .rocm = true },
+        .{ .id = "muse-glimmer-30b-q4k-m", .vulkan = true, .metal = true, .cuda = true, .rocm = true },
+    };
+    for (cases) |case| {
+        const entry = (find(case.id) orelse return error.TestExpectedEqual).*;
+        try std.testing.expectEqual(case.vulkan, backendLoadsEntry(entry, .vulkan));
+        try std.testing.expectEqual(case.metal, backendLoadsEntry(entry, .metal));
+        try std.testing.expectEqual(case.cuda, backendLoadsEntry(entry, .cuda));
+        try std.testing.expectEqual(case.rocm, backendLoadsEntry(entry, .rocm));
+    }
+    // A future Qwen4 checkpoint inherits the refusal through its family alone.
+    var future = find("qwen35-9b-q4k-m").?.*;
+    future.id = "qwen4-9b-future";
+    future.family = "qwen4";
+    try std.testing.expectEqual(@as(?Architecture, .qwen4), entryArchitecture(future));
+    try std.testing.expect(!backendLoadsEntry(future, .vulkan) and backendLoadsEntry(future, .rocm));
+    // An unmapped family is left to the loader rather than refused.
+    future.family = "not-a-family";
+    try std.testing.expect(entryArchitecture(future) == null);
+    try std.testing.expect(backendLoadsEntry(future, .metal));
+    for ([_]CatalogBackend{ .vulkan, .metal, .cuda, .rocm }) |backend|
+        try std.testing.expect(!backendLoadsArchitecture(backend, .unknown));
 }
 
 test "catalog IDs are unique" {

@@ -22,17 +22,39 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
         .rocm => "  Device selection: set ROCR_VISIBLE_DEVICES before starting ZINC; --device is ignored.\n",
         .cuda => "  Device selection: set CUDA_VISIBLE_DEVICES before starting ZINC; --device is ignored.\n",
     };
-    const context_option = if (accelerator)
-        "  -c, --context <size>     Context tokens per slot (default: 2048; 0 also uses 2048)\n"
+    // Only ROCm runs Qwen4 and Inkling natively; those get the catalog default
+    // context (main.zig nativeDefaultContextFor) and one slot (acceleratorSingleSlot).
+    // Vulkan sizes context to memory except Inkling's fixed default.
+    const context_option = switch (backend) {
+        .rocm =>
+        \\  -c, --context <size>     Context tokens per slot (default: 2048; 0 = default)
+        \\                           Managed Qwen4 defaults to 65536 tokens and Inkling to 4096
+        \\
+        ,
+        .cuda => "  -c, --context <size>     Context tokens per slot (default: 2048; 0 also uses 2048)\n",
+        .vulkan =>
+        \\  -c, --context <size>     Context tokens (default: auto, sized to GPU memory; 0 = default)
+        \\                           Inkling defaults to 4096 tokens
+        \\
+        ,
+        .metal => "  -c, --context <size>     Context tokens (default: auto, sized to GPU memory; 0 = auto)\n",
+    };
+    const native_parallel_option = if (backend == .rocm)
+        \\  --parallel <n>           Request slots (default: 4); supported models batch decode
+        \\                           Gemma MoE, Qwen4 and Inkling use one slot
+        \\                           Single-slot MTP needs --parallel 1
+        \\
     else
-        "  -c, --context <size>     Context tokens (default: auto, sized to GPU memory; 0 = auto)\n";
-    const serving_options = if (accelerator)
         \\  --parallel <n>           Request slots (default: 4); supported models batch decode
         \\                           Gemma MoE uses one slot; single-slot MTP needs --parallel 1
-    ++ "\n" ++ (if (backend == .rocm)
+        \\
+    ;
+    const native_chat_option = if (backend == .rocm)
         "  chat                     Start the built-in browser chat (default port: 9090)\n"
     else
-        "  chat                     Start the HTTP chat API on port 9090; no built-in browser UI\n") ++ "\n"
+        "  chat                     Start the HTTP chat API on port 9090; no built-in browser UI\n";
+    const serving_options = if (accelerator)
+        native_parallel_option ++ native_chat_option ++ "\n"
     else
         \\  --parallel <n>           Requests in flight (default: 4); generation is serialized
         \\  chat                     Start the built-in browser chat (default port: 9090)
@@ -105,7 +127,7 @@ test "help describes each backend without promising another backend's features" 
         inline for (.{ false, true }) |full| {
             const text = render(backend, full);
             if (backend != .cuda) try std.testing.expect(std.mem.indexOf(u8, text, "Start the built-in browser chat") != null);
-            if (backend == .rocm or backend == .cuda) try std.testing.expect(std.mem.indexOf(u8, text, "single-slot MTP needs --parallel 1\n  chat") != null);
+            if (backend == .rocm or backend == .cuda) try std.testing.expect(std.mem.indexOf(u8, text, "MTP needs --parallel 1\n  chat") != null);
             if (backend == .rocm or backend == .cuda) {
                 try std.testing.expectEqual(backend == .cuda, std.mem.indexOf(u8, text, "no built-in browser UI") != null);
                 try std.testing.expect(std.mem.indexOf(u8, text, "default: 2048") != null);
@@ -121,4 +143,39 @@ test "help describes each backend without promising another backend's features" 
             if (full) try std.testing.expect(std.mem.indexOf(u8, text, "no runtime effect") != null);
         }
     }
+}
+
+test "context and slot defaults match the models each backend runs" {
+    const contains = struct {
+        fn f(text: []const u8, needle: []const u8) bool {
+            return std.mem.indexOf(u8, text, needle) != null;
+        }
+    }.f;
+    const catalog = @import("model/catalog.zig");
+    const qwen4 = catalog.find("qwen4-35b-a3b-q4k-m").?.*;
+    const inkling = catalog.find("inkling-2-mini-q4-0").?.*;
+    // The numbers in the help are the catalog's native defaults.
+    try std.testing.expectEqual(@as(?u32, 65536), catalog.nativeDefaultContext(qwen4));
+    try std.testing.expectEqual(@as(?u32, 4096), catalog.nativeDefaultContext(inkling));
+    try std.testing.expectEqual(@as(u32, 4096), @import("model/inkling.zig").default_context_length);
+
+    const rocm = render(.rocm, false);
+    try std.testing.expect(contains(rocm, "Context tokens per slot (default: 2048; 0 = default)\n"));
+    try std.testing.expect(contains(rocm, "Managed Qwen4 defaults to 65536 tokens and Inkling to 4096\n"));
+    try std.testing.expect(contains(rocm, "Gemma MoE, Qwen4 and Inkling use one slot\n"));
+    try std.testing.expect(!contains(rocm, "0 also uses 2048"));
+
+    // CUDA loads neither Qwen4 nor Inkling, so its fixed default holds.
+    const cuda = render(.cuda, false);
+    try std.testing.expect(contains(cuda, "(default: 2048; 0 also uses 2048)\n"));
+    try std.testing.expect(!contains(cuda, "Qwen4") and !contains(cuda, "Inkling"));
+
+    const vulkan = render(.vulkan, false);
+    try std.testing.expect(contains(vulkan, "(default: auto, sized to GPU memory; 0 = default)\n"));
+    try std.testing.expect(contains(vulkan, "Inkling defaults to 4096 tokens\n"));
+    try std.testing.expect(!contains(vulkan, "Qwen4"));
+
+    const metal = render(.metal, false);
+    try std.testing.expect(contains(metal, "(default: auto, sized to GPU memory; 0 = auto)\n"));
+    try std.testing.expect(!contains(metal, "Qwen4") and !contains(metal, "Inkling"));
 }
