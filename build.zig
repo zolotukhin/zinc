@@ -171,20 +171,36 @@ fn rocmHome(b: *std.Build) []const u8 {
 /// True when this host has the HIP, hipRTC, hipBLAS and rocWMMA development
 /// headers that a ROCm build compiles against (the same set install.sh checks).
 fn rocmDevelopmentInstalled(b: *std.Build) bool {
-    // The configure cache does not track ROCM_PATH or ROCM_HOME, so without
-    // this a build would keep its first answer after ROCm is installed or
-    // ROCM_PATH changes. (`dependOnFileMetadata` could watch the headers but
-    // not the environment.) Poisoning re-runs only this configure script on
-    // each build; compile steps keep their own caches. A no-op build on the
-    // R9700 node takes 29 ms this way and 16 ms with -Dbackend=rocm. Only
-    // -Dbackend=auto on x86_64 Linux reaches here: release, CI and benchmark
-    // builds pass -Dbackend and never probe.
-    b.graph.poisonCache();
+    // Configure stays cached until ROCm is installed or removed: each present
+    // header is watched, and each missing one through its closest existing
+    // directory. ROCM_PATH and ROCM_HOME are read when configure runs, like
+    // the -Dbackend=rocm include and library paths; the configure cache does
+    // not track them. Release, CI and benchmark builds pass -Dbackend.
     const include = b.pathJoin(&.{ rocmHome(b), "include" });
+    var found = true;
     for ([_][]const u8{ "hip/hip_runtime_api.h", "hip/hiprtc.h", "hipblas/hipblas.h", "rocwmma/rocwmma.hpp" }) |header| {
-        std.Io.Dir.accessAbsolute(b.graph.io, b.pathJoin(&.{ include, header }), .{}) catch return false;
+        const path = b.pathJoin(&.{ include, header });
+        if (std.Io.Dir.accessAbsolute(b.graph.io, path, .{})) |_| {
+            b.dependOnFileMetadata(.{ .cwd_relative = path });
+        } else |_| {
+            found = false;
+            watchClosestDirectory(b, path);
+        }
     }
-    return true;
+    return found;
+}
+
+/// Re-run configure when the missing `path` may have appeared. Watching the
+/// file itself would re-run configure on every build while it is absent, so
+/// watch its closest existing ancestor, whose entries change when the next
+/// missing component is created.
+fn watchClosestDirectory(b: *std.Build, path: []const u8) void {
+    var dir = std.fs.path.dirname(path);
+    while (dir) |candidate| : (dir = std.fs.path.dirname(candidate)) {
+        std.Io.Dir.accessAbsolute(b.graph.io, candidate, .{}) catch continue;
+        b.dependOnDirectoryMetadata(.{ .cwd_relative = candidate });
+        return;
+    }
 }
 
 fn resolveBunExe(b: *std.Build) []const u8 {
