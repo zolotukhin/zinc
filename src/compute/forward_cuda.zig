@@ -358,6 +358,7 @@ const AddPush = extern struct { N: u32 };
 const CopyPush = extern struct { N: u32, src_offset: u32 = 0, dst_offset: u32 = 0 };
 const ConcatRowsPush = extern struct { N: u32, T: u32 };
 const ConvBatchPush = extern struct { conv_channels: u32, d_conv: u32, kernel_is_f16: u32, n_tok: u32, state_offset: u32 };
+const ConvPrepareParPush = extern struct { conv: ConvBatchPush, dt_rank: u32, d_state: u32, n_group: u32, ssm_a_is_f16: u32, dt_bias_is_f16: u32 };
 const GatedNormBatchPush = extern struct { d_inner: u32, dt_rank: u32, head_v_dim: u32, d_state: u32, flags: u32, n_tok: u32 };
 // Effort 26 T0: batched attention-inner twins (grid.y = T).
 const DeintBatchPush = extern struct { head_dim: u32, n_head: u32, T: u32 };
@@ -645,6 +646,7 @@ const Pipelines = struct {
     dequant_q8_0_to_f16: CudaPipeline, // full Q8_0 weight [M,K] → fp16 for cuBLAS (shexp)
     f32_to_f16: CudaPipeline, // activation downcast [T,K] → fp16 for cuBLAS
     zero_vec: CudaPipeline, // device fill with 0 (recurrent state reset)
+    ssm_conv1d_prepare_par: CudaPipeline, // token-parallel conv + delta-net prepare
     swiglu_quantize_act_q8: CudaPipeline, // routed SwiGLU straight to the down GEMM's Q8 rows (ROCm)
     ssm_delta_net_regs: [3]CudaPipeline, // register-state prefill scan, 1/2/4 lanes per column
     ssm_conv1d_batched_par: CudaPipeline, // token-parallel prefill conv (Qwen4)
@@ -1691,6 +1693,7 @@ pub const ForwardCuda = struct {
         pipes.dequant_q8_0_to_f16 = try init_guard.createPipeline(src.ptr, "dequant_q8_0_to_f16");
         pipes.f32_to_f16 = try init_guard.createPipeline(src.ptr, "f32_to_f16");
         pipes.zero_vec = try init_guard.createPipeline(src.ptr, "zero_vec");
+        pipes.ssm_conv1d_prepare_par = try init_guard.createPipeline(src.ptr, "ssm_conv1d_prepare_par");
         pipes.swiglu_quantize_act_q8 = try init_guard.createPipeline(src.ptr, "swiglu_quantize_act_q8_0");
         pipes.ssm_delta_net_regs = .{
             try init_guard.createPipeline(src.ptr, "ssm_delta_net_regs1"),
@@ -4306,6 +4309,26 @@ pub const ForwardCuda = struct {
         const conv = ConvBatchPush{ .conv_channels = d.conv_channels, .d_conv = d.d_conv, .kernel_is_f16 = boolU32(wconv.info.type_ == .f16), .n_tok = T, .state_offset = self.conv_off[L] };
         // Qwen4 verify: convolution, scan and gated norm in one launch.
         const fused = !ssm_profile and self.ssmBatchFusedOk(T);
+        const use_chunked = !self.capture_spec_state and host_io.getenv("ZINC_SSM_CHUNKED") != null and
+            std.mem.eql(u8, host_io.getenv("ZINC_SSM_CHUNKED").?, "1");
+        // The prepared column scan shares Q/K normalization across ROCm rows.
+        // ZINC_SSM_WARP=1 selects the old row scan for comparison.
+        const prepared_column = d.d_state == d.head_v_dim and d.d_state <= 128 and ssmPreparedOn() and ssmColWarpOn();
+        const use_warp = if (comptime is_rocm)
+            !self.capture_spec_state and !self.force_block_ssm and !use_chunked and envFlag("ZINC_SSM_WARP", !prepared_column)
+        else
+            self.capture_spec_state or (!self.force_block_ssm and !use_chunked and
+                (host_io.getenv("ZINC_SSM_WARP") == null or
+                    !std.mem.eql(u8, host_io.getenv("ZINC_SSM_WARP").?, "0")));
+        const use_preprocessed = !use_chunked and !use_warp and d.d_state == d.head_v_dim and d.d_state <= 128 and ssmPreparedOn();
+        const use_col_warp = use_preprocessed and ssmColWarpOn();
+        // The token-parallel conv also runs the prepared scan's Q/K
+        // normalization and alpha/beta activation (ssm_delta_net_prepare)
+        // in the same pass: one 128-channel group per block.
+        const conv_par = T >= 2 and envFlag("ZINC_CONV_PAR", self.q4 != null);
+        const conv_prep = conv_par and !fused and !self.capture_spec_state and use_preprocessed and
+            d.d_state == 128 and d.d_conv == 4 and d.conv_channels == 2 * d.n_group * d.d_state + d.d_inner and
+            d.d_inner % 128 == 0 and envFlag("ZINC_SSM_CONV_PREP", true);
         if (fused) {
             const fp = SsmDecodeFusedPush{
                 .conv_channels = d.conv_channels,
@@ -4331,9 +4354,21 @@ pub const ForwardCuda = struct {
         } else if (self.capture_spec_state) {
             const bufs = [_]*const CudaBuffer{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &b.conv_out } ++ specHistoryRows(&self.mtp.?.conv_rows, L);
             cmd.dispatch(&self.pipes.ssm_conv1d_batched_history, .{ ceilDiv(d.conv_channels, 64), 1, 1 }, .{ 64, 1, 1 }, &bufs, &conv, @sizeOf(ConvBatchPush), 0);
-        } else if (T >= 2 and envFlag("ZINC_CONV_PAR", self.q4 != null)) {
+        } else if (conv_par) {
             // Bit-identical to the sequential kernel; one thread per (channel, token).
-            cmd.dispatch(&self.pipes.ssm_conv1d_batched_par, .{ ceilDiv(d.conv_channels, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &b.conv_out }, &conv, @sizeOf(ConvBatchPush), 0);
+            if (conv_prep) {
+                const cp = ConvPrepareParPush{
+                    .conv = conv,
+                    .dt_rank = d.dt_rank,
+                    .d_state = d.d_state,
+                    .n_group = d.n_group,
+                    .ssm_a_is_f16 = boolU32(wa.info.type_ == .f16),
+                    .dt_bias_is_f16 = boolU32(wdt.info.type_ == .f16),
+                };
+                cmd.dispatch(&self.pipes.ssm_conv1d_prepare_par, .{ d.conv_channels / 128, ceilDiv(T, 8), 1 }, .{ 128, 1, 1 }, &.{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &b.conv_out, &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer }, &cp, @sizeOf(ConvPrepareParPush), 0);
+            } else {
+                cmd.dispatch(&self.pipes.ssm_conv1d_batched_par, .{ ceilDiv(d.conv_channels, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &b.conv_out }, &conv, @sizeOf(ConvBatchPush), 0);
+            }
             cmd.dispatch(&self.pipes.ssm_conv1d_state_tail, .{ ceilDiv(d.conv_channels, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.qkv, &self.ssm_conv_state[L] }, &conv, @sizeOf(ConvBatchPush), 0);
         } else {
             cmd.dispatch(&self.pipes.ssm_conv1d_batched, .{ ceilDiv(d.conv_channels, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &b.conv_out }, &conv, @sizeOf(ConvBatchPush), 0);
@@ -4349,21 +4384,8 @@ pub const ForwardCuda = struct {
 
         // === Delta-net scan ===
         if (ssm_profile) cmd = try command.beginCommand(ctx);
-        const use_chunked = !self.capture_spec_state and host_io.getenv("ZINC_SSM_CHUNKED") != null and
-            std.mem.eql(u8, host_io.getenv("ZINC_SSM_CHUNKED").?, "1");
-        // The prepared column scan shares Q/K normalization across ROCm rows.
-        // ZINC_SSM_WARP=1 selects the old row scan for comparison.
-        const prepared_column = d.d_state == d.head_v_dim and d.d_state <= 128 and ssmPreparedOn() and ssmColWarpOn();
-        const use_warp = if (comptime is_rocm)
-            !self.capture_spec_state and !self.force_block_ssm and !use_chunked and envFlag("ZINC_SSM_WARP", !prepared_column)
-        else
-            self.capture_spec_state or (!self.force_block_ssm and !use_chunked and
-                (host_io.getenv("ZINC_SSM_WARP") == null or
-                    !std.mem.eql(u8, host_io.getenv("ZINC_SSM_WARP").?, "0")));
-        const use_preprocessed = !use_chunked and !use_warp and d.d_state == d.head_v_dim and d.d_state <= 128 and ssmPreparedOn();
-        const use_col_warp = use_preprocessed and ssmColWarpOn();
         if (ssm_profile and L == 0) log.info("SSM_PROFILE L0: prepared={}", .{use_preprocessed});
-        if (use_preprocessed and !fused) {
+        if (use_preprocessed and !fused and !conv_prep) {
             const prep = DeltaNetPreparePush{
                 .dt_rank = d.dt_rank,
                 .d_state = d.d_state,

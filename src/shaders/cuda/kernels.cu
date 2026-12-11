@@ -2514,6 +2514,95 @@ extern "C" __global__ void ssm_conv1d_batched_par(const float* input, const unsi
     out_data[(size_t)t * pc.conv_channels + ch] = sum / (1.0f + expf(-sum)); // SiLU
 }
 
+// ssm_conv1d_batched_par, then ssm_delta_net_prepare with a dt bias and an
+// A (Qwen4's prepared scan), in one pass. Block x is a 128-channel group of
+// the conv output (the Q groups, then the K groups, then V); block y is a
+// run of 8 tokens, whose inputs a thread reads once into a sliding window.
+// Each channel is computed as the par kernel computes it, and a Q or K group
+// is reduced in zinc_block_reduce_sum_all's order (four 32-lane partials)
+// with prepare's expressions, so both outputs are bit for bit those of the
+// two kernels. Requires d_conv == 4, d_state == 128 and
+// conv_channels == 2 * n_group * 128 + d_inner.
+// grid = (conv_channels / 128, ceil(n_tok / 8)), block = 128.
+struct ConvPrepareParPush {
+    ConvBatchPush conv;
+    unsigned dt_rank, d_state, n_group, ssm_a_is_f16, dt_bias_is_f16;
+};
+extern "C" __global__ __launch_bounds__(128) void ssm_conv1d_prepare_par(
+    const float* input, const unsigned char* conv_kernel, const float* state, float* out_data,
+    const unsigned char* dt_bias, float* alpha, float* beta, const unsigned char* ssm_a, ConvPrepareParPush pc) {
+    constexpr unsigned TB = 8u, DC = 4u, D1 = DC - 1u;
+    const unsigned grp = blockIdx.x;
+    const unsigned ch = grp * 128u + threadIdx.x;
+    const unsigned t0 = blockIdx.y * TB;
+    const unsigned C = pc.conv.conv_channels;
+    float kw[DC];
+    #pragma unroll
+    for (unsigned ki = 0; ki < DC; ki++) {
+        const unsigned k_idx = ch * DC + ki;
+        kw[ki] = (pc.conv.kernel_is_f16 != 0u) ? zinc_half_to_float(((const unsigned short*)conv_kernel)[k_idx])
+                                               : ((const float*)conv_kernel)[k_idx];
+    }
+    // w[m] is the conv input at token t0 + m - D1 (the ring state before 0).
+    float w[TB + D1];
+    #pragma unroll
+    for (unsigned m = 0; m < TB + D1; m++) {
+        const unsigned tm = t0 + m;
+        if (tm >= D1) {
+            w[m] = (tm - D1 < pc.conv.n_tok) ? input[(size_t)(tm - D1) * C + ch] : 0.0f;
+        } else {
+            unsigned slot = pc.conv.state_offset + tm;
+            while (slot >= D1) slot -= D1;
+            w[m] = state[(size_t)slot * C + ch];
+        }
+    }
+    float y[TB];
+    #pragma unroll
+    for (unsigned j = 0; j < TB; j++) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (unsigned ki = 0; ki < DC; ki++) sum += kw[ki] * w[j + ki];
+        y[j] = sum / (1.0f + expf(-sum)); // SiLU
+    }
+    const bool qk = grp < 2u * pc.n_group;
+    if (qk) { // block-uniform
+        __shared__ float part[TB][4];
+        const unsigned lane = threadIdx.x & 31u, wid = threadIdx.x >> 5;
+        #pragma unroll
+        for (unsigned j = 0; j < TB; j++) {
+            const float v = zinc_warp_reduce_sum(y[j] * y[j]);
+            if (lane == 0u) part[j][wid] = v;
+        }
+        __syncthreads();
+        const bool is_q = grp < pc.n_group;
+        #pragma unroll
+        for (unsigned j = 0; j < TB; j++) {
+            float v = lane < 4u ? part[j][lane] : 0.0f;
+            v = __shfl_sync(0xffffffffu, zinc_warp_reduce_sum(v), 0);
+            y[j] *= is_q ? (rsqrtf(fmaxf(v, 1e-12f)) / sqrtf((float)pc.d_state)) : rsqrtf(fmaxf(v, 1e-12f));
+        }
+    }
+    #pragma unroll
+    for (unsigned j = 0; j < TB; j++)
+        if (t0 + j < pc.conv.n_tok) out_data[(size_t)(t0 + j) * C + ch] = y[j];
+    if (grp < pc.n_group) {
+        const unsigned hpg = (pc.dt_rank + pc.n_group - 1u) / pc.n_group;
+        for (unsigned idx = threadIdx.x; idx < TB * hpg; idx += blockDim.x) {
+            const unsigned t = t0 + idx / hpg;
+            const unsigned h = grp + (idx % hpg) * pc.n_group;
+            if (t >= pc.conv.n_tok || h >= pc.dt_rank) continue;
+            const float dt_bias_val = pc.dt_bias_is_f16 ? zinc_half_to_float(((const unsigned short*)dt_bias)[h])
+                                                        : ((const float*)dt_bias)[h];
+            const float ssm_a_val = pc.ssm_a_is_f16 ? zinc_half_to_float(((const unsigned short*)ssm_a)[h])
+                                                    : ((const float*)ssm_a)[h];
+            const size_t ab = (size_t)t * pc.dt_rank + h;
+            const float sp = logf(1.0f + expf(alpha[ab] + dt_bias_val));
+            alpha[ab] = expf(sp * ssm_a_val);
+            beta[ab] = 1.0f / (1.0f + expf(-beta[ab]));
+        }
+    }
+}
+
 // Ring update after ssm_conv1d_batched_par: input t lands in slot
 // (state_offset + t) mod (d_conv - 1); only the last d_conv - 1 survive.
 // grid = ceil(channels/256).
