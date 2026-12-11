@@ -664,13 +664,16 @@ pub const State = struct {
         const p = if (self.ple) |*p| p else return;
         if (tokens.len > sc.cap) return error.InvalidPromptLength;
         if (pos + tokens.len > p.tokens.len) return error.ContextOverflow;
-        if (model.mmap_data == null) return error.TensorNotMapped;
+        const data = model.mmap_data orelse return error.TensorNotMapped;
+        const base: usize = @intCast(model.gguf_file.tensor_data_offset + p.table.info.offset);
+        const table = data[base..][0..@intCast(p.table.info.sizeBytes())];
         // Record the chunk's tokens first: each row hash reads its predecessors.
         @memcpy(p.tokens[pos..][0..tokens.len], tokens);
         const Gather = struct {
             layout: *const qwen4.Layout,
-            model: *const loader.Model,
-            table: *const LoadedTensor,
+            table: []const u8,
+            cols: u32,
+            type_: gguf.GGMLType,
             history: []const u32,
             out: []f32,
             n: usize,
@@ -683,14 +686,12 @@ pub const State = struct {
                     var rows: [qwen4.max_ple_heads]u32 = undefined;
                     g.layout.pleRows(g.history[at], g.history[start..at], rows[0..g.layout.ple_heads]);
                     const out = g.out[t * g.n ..][0..g.n];
-                    for (rows[0..g.layout.ple_heads], 0..) |row, h| {
-                        // Mapped (checked above): the only error is impossible.
-                        g.model.dequantMappedRow(g.table, row, out[h * dim ..][0..dim]) catch unreachable;
-                    }
+                    for (rows[0..g.layout.ple_heads], 0..) |row, h|
+                        loader.dequantRow(g.table, row, g.cols, g.type_, out[h * dim ..][0..dim]);
                 }
             }
         };
-        const gather = Gather{ .layout = &self.layout, .model = model, .table = p.table, .history = p.tokens, .out = sc.ple_host, .n = self.n, .pos = pos };
+        const gather = Gather{ .layout = &self.layout, .table = table, .cols = @intCast(p.table.info.dims[0]), .type_ = p.table.info.type_, .history = p.tokens, .out = sc.ple_host, .n = self.n, .pos = pos };
         host_parallel.forRanges(tokens.len, 128, &gather, Gather.run);
     }
 

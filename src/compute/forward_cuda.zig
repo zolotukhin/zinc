@@ -1467,7 +1467,9 @@ pub const ForwardCuda = struct {
     splitk_scratch: ?*const CudaBuffer = null,
     /// Set by a Qwen4 mixer that sums the split-K partials itself
     /// (qwen4_hc_lo_f16): hgemmAct16 then leaves them in `splitk_scratch`
-    /// and records their count in `splitk_parts`.
+    /// and records their count in `splitk_parts`. Every other projection
+    /// path writes complete sums to its output and leaves `splitk_parts` 0,
+    /// which qwen4_hc_lo_f16 reads as "the output already holds the sums".
     splitk_defer: bool = false,
     splitk_parts: u32 = 0,
     /// Block size of a verify batch's BF16 projections; see bf16ProjectionPrefill.
@@ -2443,14 +2445,16 @@ pub const ForwardCuda = struct {
         return true;
     }
 
-    /// Reset the production single-sequence recurrent state to a fresh-process
-    /// start: zero every ssm layer's conv ring + recurrent state and clear the
-    /// per-layer conv offset. The attention KV cache needs no reset — it is
-    /// position-indexed and each sequence overwrites from pos 0, reading only what
-    /// it wrote. Used by the batch harness to make the per-sequence SERIAL
-    /// reference truly single-sequence (without this, the unindexed SSM recurrent
-    /// state leaks from one reference sequence into the next). Additive — never
-    /// called on the real decode/prefill path; that path runs one sequence/process.
+    /// Reset the single-sequence recurrent state to a fresh-process start:
+    /// zero every ssm layer's conv ring + recurrent state (and Qwen4's PLE
+    /// convolution history) and clear the per-layer conv offset. The attention
+    /// KV cache needs no reset: it is position-indexed and each sequence
+    /// overwrites from pos 0, reading only what it wrote. The server calls it
+    /// before each request without a reusable prefix; the batch harness, to
+    /// make its serial reference single-sequence. The zeroing is queued, not
+    /// waited for: every later dispatch, upload and download (synchronous on
+    /// the same stream) runs after it, and nothing reads these buffers on the
+    /// host.
     pub fn resetState(self: *ForwardCuda) !void {
         try self.checkExecution();
         self.mtp_prefill_tokens = 0;
@@ -2786,8 +2790,10 @@ pub const ForwardCuda = struct {
             if (self.q4) |*state| if (state.isPleLayer(L)) {
                 // The host gathers this chunk's rows while the GPU runs the
                 // layers enqueued before this one (a 2048-token chunk: 5 ms
-                // on one thread). The previous chunk's tail synchronized, so
-                // its copy from the pinned staging is done.
+                // on one thread). Every caller syncs the stream before this
+                // function's previous call returned (`drain`, or the tail it
+                // queues behind the layers), so that call's copy from the
+                // pinned staging is done before the staging is rewritten.
                 try state.stagePle(self.model, &state.batch.?, tokens, base_position);
                 state.uploadPle(ctx, &state.batch.?, T, true);
                 var cmd = try command.beginCommand(ctx);
@@ -3546,7 +3552,7 @@ pub const ForwardCuda = struct {
     /// tokens stage in pinned memory and copy asynchronously (see RowsUse).
     fn uploadEmbeddings(self: *ForwardCuda, tokens: []const u32, dst: *const CudaBuffer, use: RowsUse) !void {
         // One grid row per token.
-        if (tokens.len <= 65535) if (self.embedRowsPipe()) |pipe| return self.gatherEmbeddings(pipe, tokens, dst, use);
+        if (tokens.len <= 65535) if (self.embedRowsGather()) |g| return self.gatherEmbeddings(g, tokens, dst, use);
         const width: usize = self.d.n_embd;
         const n = tokens.len * width;
         if (tokens.len <= host_rows_cap) {
@@ -3562,23 +3568,25 @@ pub const ForwardCuda = struct {
         buffer.upload(self.ctx, dst, std.mem.sliceAsBytes(host));
     }
 
-    /// The kernel that gathers token_embd rows from VRAM, or null to
-    /// dequantize them on the host. ZINC_EMBED_GPU_ROWS=0 forces the host.
-    fn embedRowsPipe(self: *ForwardCuda) ?*CudaPipeline {
+    /// A device gather of embedding rows: its pipeline and the weight it reads.
+    const EmbedGather = struct { pipe: *CudaPipeline, weight: *const CudaBuffer };
+
+    /// The device gather for `token_embd.weight`, or null to dequantize on the
+    /// host: off while capturing, with ZINC_EMBED_GPU_ROWS=0, for a table not
+    /// resident on the device, and for quant types without a gather kernel.
+    fn embedRowsGather(self: *ForwardCuda) ?EmbedGather {
         if (self.capturing or !envFlag("ZINC_EMBED_GPU_ROWS", true)) return null;
         const t = self.model.get("token_embd.weight") orelse return null;
         if (t.gpu_buffer.handle == null or self.d.n_embd % 256 != 0) return null;
-        return switch (t.info.type_) {
+        const pipe = switch (t.info.type_) {
             .q8_0 => &self.pipes.embed_q8_0,
             .q4_k => &self.pipes.embed_q4k,
-            else => null,
+            else => return null,
         };
+        return .{ .pipe = pipe, .weight = &t.gpu_buffer };
     }
 
-    /// Upload the ids of `tokens` and gather their embedding rows into `dst`
-    /// on the stream: 4 bytes per token cross the bus instead of a row, and
-    /// the host does no dequant (a 2048-token prefill chunk: 16 MB and 2 ms).
-    fn gatherEmbeddings(self: *ForwardCuda, pipe: *CudaPipeline, tokens: []const u32, dst: *const CudaBuffer, use: RowsUse) !void {
+    fn gatherEmbeddings(self: *ForwardCuda, g: EmbedGather, tokens: []const u32, dst: *const CudaBuffer, use: RowsUse) !void {
         const T: u32 = @intCast(tokens.len);
         if (T == 0) return;
         if (T > self.embed_tok_cap) {
@@ -3599,7 +3607,7 @@ pub const ForwardCuda = struct {
         buffer.uploadAsync(self.ctx, &self.embed_tok_buf, std.mem.sliceAsBytes(ids));
         const push = EmbedPush{ .K = self.d.n_embd, .vocab = self.d.vocab };
         var cmd = try command.beginCommand(self.ctx);
-        cmd.dispatch(pipe, .{ self.d.n_embd / 256, T, 1 }, .{ 256, 1, 1 }, &.{ self.embed_weight.?, &self.embed_tok_buf, dst }, &push, @sizeOf(EmbedPush), 0);
+        cmd.dispatch(g.pipe, .{ self.d.n_embd / 256, T, 1 }, .{ 256, 1, 1 }, &.{ g.weight, &self.embed_tok_buf, dst }, &push, @sizeOf(EmbedPush), 0);
         self.submit(cmd);
     }
 
