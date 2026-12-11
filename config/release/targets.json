@@ -50,10 +50,10 @@
       "zig_target": "x86_64-linux-gnu.2.39",
       "cpu": "baseline",
       "runner": "ubuntu-24.04",
-      "image": "rocm/dev-ubuntu-24.04@sha256:bdc8e61026cbb844ede93d44d2c50055f51ebb2041906b60182bf3bee3139054",
+      "image": "ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391",
       "minimum_os": "linux",
       "minimum_glibc": "2.39",
-      "runtime": "ROCm 7.2.4: amdhip64, hiprtc, hipblas, HIP and rocWMMA headers",
+      "runtime": "ROCm 10.2.0: amdhip64, hiprtc, hipblas, HIP and rocWMMA headers",
       "signing_required": false,
       "interfaces": {
         "cli": true,
@@ -247,6 +247,19 @@
       "commit": "409c16be502e39fe70dd6fe2d9ad4842ef2c9a53",
       "url": "https://codeload.github.com/KhronosGroup/Vulkan-Headers/tar.gz/409c16be502e39fe70dd6fe2d9ad4842ef2c9a53",
       "sha256": "dc96688e8cf01f2f0a8f31a41fa76a7f8d1e27f022e31bbd3a59ff40a24da9d6"
+    },
+    "rocm": {
+      "version": "10.2.0",
+      "apt_repository": "https://stable.repo.amd.com/rocm/core/packages/ubuntu2404",
+      "apt_suite": "stable",
+      "key_url": "https://stable.repo.amd.com/rocm/gpg/packages.gpg",
+      "key_sha256": "090a4bf906822c5eb450ae8024b728b9281f2fccb0304641eb75018e4ec6a6dd",
+      "packages": [
+        "amdrocm-runtime-dev10.2=10.2.0-2",
+        "amdrocm-blas-dev10.2=10.2.0-2",
+        "amdrocm-blas-host10.2=10.2.0-2",
+        "amdrocm-ccl-dev10.2=10.2.0-2"
+      ]
     }
   },
   "lifecycle_soak": {

@@ -945,6 +945,54 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual([p["id"] for p in scoped["gpu_profiles"]], ["vulkan-intel-xe2", "rocm-rdna4"])
         self.assertFalse(any(t["signing_required"] for t in scoped["targets"]))
 
+    def test_policy_pins_the_rocm_userspace_exactly(self):
+        data = policy()
+        rocm = data["toolchain"]["rocm"]
+        self.assertTrue(all(package.endswith("=" + rocm["version"] + "-2") for package in rocm["packages"]))
+        broken = {
+            "unpinned package": lambda r: r["packages"].append("amdrocm-blas-dev10.2"),
+            "other version": lambda r: r["packages"].__setitem__(0, "amdrocm-runtime-dev10.2=10.1.0-2"),
+            "extra field": lambda r: r.__setitem__("mirror", "https://example.invalid"),
+            "missing field": lambda r: r.pop("key_sha256"),
+            "plain http": lambda r: r.__setitem__("apt_repository", "http://repo.example.invalid"),
+            "short digest": lambda r: r.__setitem__("key_sha256", "090a4bf9"),
+            "no packages": lambda r: r.__setitem__("packages", []),
+            "bad suite": lambda r: r.__setitem__("apt_suite", "stable main"),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, mutate in broken.items():
+                bad = json.loads(json.dumps(data))
+                mutate(bad["toolchain"]["rocm"])
+                path = Path(tmp, name.replace(" ", "-") + ".json")
+                path.write_text(json.dumps(bad))
+                with self.subTest(name), self.assertRaisesRegex(ValueError, "ROCm userspace must pin"):
+                    policy(path)
+            # Frozen policies from before ROCm 10.2 have no entry.
+            frozen = json.loads(json.dumps(data))
+            del frozen["toolchain"]["rocm"]
+            path = Path(tmp, "frozen.json")
+            path.write_text(json.dumps(frozen))
+            self.assertNotIn("rocm", policy(path)["toolchain"])
+
+    def test_rocm_runtime_version_reads_tarball_and_apt_layouts(self):
+        def layout(present):
+            def read_text(path, *args, **kwargs):
+                if str(path) in present:
+                    return present[str(path)]
+                raise FileNotFoundError(path)
+            return read_text
+        cases = [
+            ({"/opt/rocm/.info/version": "10.2.0\n"}, "10.2.0"),
+            ({"/opt/rocm/core-10.2/.info/version": "10.2.0-2\n"}, "10.2.0-2"),
+            ({"/opt/rocm/core/.info/version": "10.2.0\n"}, "10.2.0"),
+        ]
+        for present, expected in cases:
+            with self.subTest(present), patch.object(Path, "read_text", autospec=True, side_effect=layout(present)):
+                self.assertEqual(release_gpu.rocm_runtime_version("10.2.0"), expected)
+        with patch.object(Path, "read_text", autospec=True, side_effect=layout({})), \
+                self.assertRaisesRegex(ValueError, "no readable"):
+            release_gpu.rocm_runtime_version("10.2.0")
+
     def test_amd_releases_gate_on_rocm_and_amd_vulkan_profiles_stay_legacy(self):
         # ROCm is the AMD backend. The AMD Vulkan profiles stay registered so a
         # worker can still run them, but none may gate a release.
@@ -2015,7 +2063,7 @@ class ReleaseTest(unittest.TestCase):
                    "  Compute target: gfx1201; 32 CUs; wave32 [OK]\n"
                    "  Model fit: No model selected; only device readiness was checked [SKIP]\n"
                    "\nVerdict: ready\n")
-        with patch.object(Path, "read_text", return_value="7.2.4"):
+        with patch.object(release_gpu, "rocm_runtime_version", return_value="10.2.0"):
             for diagnostics, name in ((legacy, "AMD Radeon AI PRO R9700"), (current, "AMD Radeon Graphics"),
                                       (current.replace("Verdict: ready", "Verdict: ready_with_warnings"), "AMD Radeon Graphics")):
                 with self.subTest(name=name, diagnostics=diagnostics):
@@ -2033,8 +2081,10 @@ class ReleaseTest(unittest.TestCase):
                                 legacy.replace("(index 7)", "(index 8)") + "log mentions (index 7)\n"):
                 with self.subTest(diagnostics=diagnostics), self.assertRaises(ValueError):
                     release_gpu.hardware_evidence(diagnostics, "gfx1201", 7)
-            with patch.object(Path, "read_text", return_value="7.1.0"), self.assertRaisesRegex(ValueError, "pinned 7.2.4"):
-                release_gpu.hardware_evidence(current, "gfx1201", 7)
+            for stale in ("7.2.4", "10.1.0", "10.2.1"):
+                with self.subTest(runtime=stale), patch.object(release_gpu, "rocm_runtime_version", return_value=stale), \
+                        self.assertRaisesRegex(ValueError, "pinned 10.2.0"):
+                    release_gpu.hardware_evidence(current, "gfx1201", 7)
 
     def test_api_uses_the_loaded_model_instead_of_switching_to_an_unloaded_catalog_entry(self):
         self.assertEqual(release_gpu.active_model_id([{"id": "unloaded", "active": False}, {"id": "loaded", "active": True}]), "loaded")
