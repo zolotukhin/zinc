@@ -37,6 +37,7 @@ const launch_sizes = @import("launch_sizes.zig");
 const kv_storage = @import("kv_storage.zig");
 const prefill_policy = @import("prefill_policy.zig");
 const qwen4_cuda = @import("qwen4_cuda.zig");
+const host_parallel = @import("host_parallel.zig");
 const prompt_lookup = @import("prompt_lookup.zig");
 
 // ---- kernel push-constant structs (must byte-match kernels.cu) --------------
@@ -357,6 +358,7 @@ const AddPush = extern struct { N: u32 };
 const CopyPush = extern struct { N: u32, src_offset: u32 = 0, dst_offset: u32 = 0 };
 const ConcatRowsPush = extern struct { N: u32, T: u32 };
 const ConvBatchPush = extern struct { conv_channels: u32, d_conv: u32, kernel_is_f16: u32, n_tok: u32, state_offset: u32 };
+const ConvPrepareParPush = extern struct { conv: ConvBatchPush, dt_rank: u32, d_state: u32, n_group: u32, ssm_a_is_f16: u32, dt_bias_is_f16: u32 };
 const GatedNormBatchPush = extern struct { d_inner: u32, dt_rank: u32, head_v_dim: u32, d_state: u32, flags: u32, n_tok: u32 };
 // Effort 26 T0: batched attention-inner twins (grid.y = T).
 const DeintBatchPush = extern struct { head_dim: u32, n_head: u32, T: u32 };
@@ -591,6 +593,7 @@ const Pipelines = struct {
     lmq4_pass2: CudaPipeline, // exact rescoring of the candidates
     lmq4_finalize: CudaPipeline,
     embed_q4k: CudaPipeline, // GPU-side Q4_K embedding-row dequant (Effort 25 c5)
+    embed_q8_0: CudaPipeline, // GPU-side Q8_0 embedding-row gather (prefill)
     // MoE (qwen2_moe). Compiled unconditionally; only dispatched when n_experts>0.
     softmax_topk: CudaPipeline,
     softmax_topk_warp: CudaPipeline, // one-warp top-k, no block barriers
@@ -642,7 +645,12 @@ const Pipelines = struct {
     dequant_q6k_to_f16: CudaPipeline, // full Q6_K weight [M,K] → fp16 for cuBLAS
     dequant_q8_0_to_f16: CudaPipeline, // full Q8_0 weight [M,K] → fp16 for cuBLAS (shexp)
     f32_to_f16: CudaPipeline, // activation downcast [T,K] → fp16 for cuBLAS
+    zero_vec: CudaPipeline, // device fill with 0 (recurrent state reset)
+    ssm_conv1d_prepare_par: CudaPipeline, // token-parallel conv + delta-net prepare
+    swiglu_quantize_act_q8: CudaPipeline, // routed SwiGLU straight to the down GEMM's Q8 rows (ROCm)
+    swiglu_f16: CudaPipeline, // swiglu writing the F16 input of a half GEMM
     ssm_delta_net_regs: [3]CudaPipeline, // register-state prefill scan, 1/2/4 lanes per column
+    ssm_delta_net_dpp: CudaPipeline, // the regs2 scan without LDS (DPP row broadcasts; ROCm)
     ssm_conv1d_batched_par: CudaPipeline, // token-parallel prefill conv (Qwen4)
     ssm_conv1d_state_tail: CudaPipeline, // ring update after the parallel conv
     bf16_to_f16: CudaPipeline, // BF16 weight → fp16 prefill cache (Qwen4)
@@ -1316,6 +1324,12 @@ pub const ForwardCuda = struct {
     /// (first half) and of an MTP catch-up (second half), up to
     /// `host_rows_cap` tokens each, copied asynchronously.
     host_rows: []f32 = &.{},
+    /// PINNED, lazily allocated: the token ids of a GPU embedding gather, in
+    /// two halves like `host_rows`, `embed_tok_cap` ids each.
+    host_tok_rows: []u32 = &.{},
+    /// Device copy of the ids the gather reads (`embed_tok_cap` ids).
+    embed_tok_buf: CudaBuffer = .{ .handle = null, .size = 0 },
+    embed_tok_cap: u32 = 0,
     host_tok: []u32, // PINNED: async argmax D2H dest (graph-capturable), len 1
     /// PINNED, lazily allocated: a Qwen4 verify's per-row argmax.
     host_preds: []u32 = &.{},
@@ -1451,6 +1465,13 @@ pub const ForwardCuda = struct {
     /// Set by a Qwen4 mixer around its down projection: free F32 scratch
     /// that lets a narrow, long-K hipBLAS GEMM split K (hgemmAct16).
     splitk_scratch: ?*const CudaBuffer = null,
+    /// Set by a Qwen4 mixer that sums the split-K partials itself
+    /// (qwen4_hc_lo_f16): hgemmAct16 then leaves them in `splitk_scratch`
+    /// and records their count in `splitk_parts`. Every other projection
+    /// path writes complete sums to its output and leaves `splitk_parts` 0,
+    /// which qwen4_hc_lo_f16 reads as "the output already holds the sums".
+    splitk_defer: bool = false,
+    splitk_parts: u32 = 0,
     /// Block size of a verify batch's BF16 projections; see bf16ProjectionPrefill.
     bf16_btok_threads: u32 = 256,
     w_f16_cache_cap: usize = 8 * 1024 * 1024 * 1024,
@@ -1631,6 +1652,7 @@ pub const ForwardCuda = struct {
         pipes.lmq4_pass2 = try init_guard.createPipeline(src.ptr, "lmq4_pass2");
         pipes.lmq4_finalize = try init_guard.createPipeline(src.ptr, "lmq4_finalize");
         pipes.embed_q4k = try init_guard.createPipeline(src.ptr, "embed_lookup_q4k");
+        pipes.embed_q8_0 = try init_guard.createPipeline(src.ptr, "embed_lookup_q8_0");
         pipes.softmax_topk = try init_guard.createPipeline(src.ptr, "softmax_topk");
         pipes.softmax_topk_warp = try init_guard.createPipeline(src.ptr, "softmax_topk_warp");
         pipes.softmax_topk_batched = try init_guard.createPipeline(src.ptr, "softmax_topk_batched");
@@ -1679,12 +1701,17 @@ pub const ForwardCuda = struct {
         pipes.dequant_q6k_to_f16 = try init_guard.createPipeline(src.ptr, "dequant_q6k_to_f16");
         pipes.dequant_q8_0_to_f16 = try init_guard.createPipeline(src.ptr, "dequant_q8_0_to_f16");
         pipes.f32_to_f16 = try init_guard.createPipeline(src.ptr, "f32_to_f16");
+        pipes.zero_vec = try init_guard.createPipeline(src.ptr, "zero_vec");
+        pipes.ssm_conv1d_prepare_par = try init_guard.createPipeline(src.ptr, "ssm_conv1d_prepare_par");
+        pipes.swiglu_quantize_act_q8 = try init_guard.createPipeline(src.ptr, "swiglu_quantize_act_q8_0");
+        pipes.swiglu_f16 = try init_guard.createPipeline(src.ptr, "swiglu_f16");
         pipes.ssm_delta_net_regs = .{
             try init_guard.createPipeline(src.ptr, "ssm_delta_net_regs1"),
             try init_guard.createPipeline(src.ptr, "ssm_delta_net_regs2"),
             try init_guard.createPipeline(src.ptr, "ssm_delta_net_regs4"),
         };
         pipes.ssm_conv1d_batched_par = try init_guard.createPipeline(src.ptr, "ssm_conv1d_batched_par");
+        pipes.ssm_delta_net_dpp = try init_guard.createPipeline(src.ptr, "ssm_delta_net_dpp");
         pipes.ssm_conv1d_state_tail = try init_guard.createPipeline(src.ptr, "ssm_conv1d_state_tail");
         pipes.bf16_to_f16 = try init_guard.createPipeline(src.ptr, "bf16_to_f16");
         pipes.add_inplace = try init_guard.createPipeline(src.ptr, "add_inplace");
@@ -2119,7 +2146,7 @@ pub const ForwardCuda = struct {
 
         if (model.config.architecture == .qwen4) {
             self.q4 = try qwen4_cuda.State.init(allocator, &init_guard, model, src.ptr, max_ctx);
-            try self.q4.?.reset(allocator, ctx);
+            if (self.q4.?.ple) |*p| try zeroBuffer(allocator, ctx, &p.conv_state, p.conv_state_len);
             if (self.q4.?.qsa != null) {
                 // Selected-key attention reads the F32 cache.
                 if (kv_format != .f32 or !cublasDefaultOn()) {
@@ -2188,6 +2215,8 @@ pub const ForwardCuda = struct {
         a.free(self.layer_is_attn);
         buffer.freeHost(self.host_embed);
         if (self.host_rows.len != 0) buffer.freeHost(self.host_rows);
+        if (self.host_tok_rows.len != 0) buffer.freeHost(self.host_tok_rows);
+        buffer.freeBuffer(&self.embed_tok_buf);
         buffer.freeHost(self.host_tok);
         if (self.host_preds.len != 0) buffer.freeHost(self.host_preds);
         buffer.freeHost(self.host_tok_in);
@@ -2416,28 +2445,40 @@ pub const ForwardCuda = struct {
         return true;
     }
 
-    /// Reset the production single-sequence recurrent state to a fresh-process
-    /// start: zero every ssm layer's conv ring + recurrent state and clear the
-    /// per-layer conv offset. The attention KV cache needs no reset — it is
-    /// position-indexed and each sequence overwrites from pos 0, reading only what
-    /// it wrote. Used by the batch harness to make the per-sequence SERIAL
-    /// reference truly single-sequence (without this, the unindexed SSM recurrent
-    /// state leaks from one reference sequence into the next). Additive — never
-    /// called on the real decode/prefill path; that path runs one sequence/process.
+    /// Reset the single-sequence recurrent state to a fresh-process start:
+    /// zero every ssm layer's conv ring + recurrent state (and Qwen4's PLE
+    /// convolution history) and clear the per-layer conv offset. The attention
+    /// KV cache needs no reset: it is position-indexed and each sequence
+    /// overwrites from pos 0, reading only what it wrote. The server calls it
+    /// before each request without a reusable prefix; the batch harness, to
+    /// make its serial reference single-sequence. The zeroing is queued, not
+    /// waited for: every later dispatch, upload and download (synchronous on
+    /// the same stream) runs after it, and nothing reads these buffers on the
+    /// host.
     pub fn resetState(self: *ForwardCuda) !void {
         try self.checkExecution();
         self.mtp_prefill_tokens = 0;
         if (self.mtp) |*state| state.primed = false;
         const d = self.d;
+        // Zero the recurrent state on the stream: the next prefill or decode
+        // is ordered after it. Host zeroing with synchronous uploads took
+        // 12 ms per request for Qwen4's 60 MB.
+        var cmd = try command.beginCommand(self.ctx);
         for (0..d.n_layers) |li| {
             const L: u32 = @intCast(li);
             self.conv_off[li] = 0;
             if (!self.layer_is_attn[L]) {
-                try zeroBuffer(self.allocator, self.ctx, &self.ssm_conv_state[li], d.conv_state_len);
-                try zeroBuffer(self.allocator, self.ctx, &self.ssm_state[li], d.ssm_state_len);
+                self.zeroDevice(&cmd, &self.ssm_conv_state[li], d.conv_state_len);
+                self.zeroDevice(&cmd, &self.ssm_state[li], d.ssm_state_len);
             }
         }
-        if (self.q4) |*state| try state.reset(self.allocator, self.ctx);
+        if (self.q4) |*state| if (state.ple) |*p| self.zeroDevice(&cmd, &p.conv_state, p.conv_state_len);
+        self.submit(cmd);
+    }
+
+    fn zeroDevice(self: *ForwardCuda, cmd: *command.CudaCommand, buf: *const CudaBuffer, n: u32) void {
+        const zp = ZeroPush{ .N = n };
+        cmd.dispatch(&self.pipes.zero_vec, .{ ceilDiv(n, 256), 1, 1 }, .{ 256, 1, 1 }, &.{buf}, &zp, @sizeOf(ZeroPush), 0);
     }
 
     pub fn checkExecution(self: *const ForwardCuda) !void {
@@ -2730,12 +2771,10 @@ pub const ForwardCuda = struct {
 
         // EMBED all T tokens → hidden [T, n_embd] (qwen has no embedding scale).
         if (self.q4) |*state| {
-            // Both copies run behind the host's PLE gather; the submit below
-            // orders the next write of their pinned sources after them.
+            // The PLE rows are gathered later, before the PLE layer, while
+            // the GPU runs the layers ahead of it.
             try self.uploadEmbeddings(tokens, &b.hidden, .synced);
             const sc = try state.batchScratch(ctx, T);
-            try state.stagePle(self.model, sc, tokens, base_position);
-            state.uploadPle(ctx, sc, T, true);
             var cmd = try command.beginCommand(ctx);
             state.initDispatch(&cmd, sc, T, &b.hidden);
             self.submit(cmd);
@@ -2749,6 +2788,14 @@ pub const ForwardCuda = struct {
         var L: u32 = 0;
         while (L < d.n_layers) : (L += 1) {
             if (self.q4) |*state| if (state.isPleLayer(L)) {
+                // The host gathers this chunk's rows while the GPU runs the
+                // layers enqueued before this one (a 2048-token chunk: 5 ms
+                // on one thread). Every caller syncs the stream before this
+                // function's previous call returned (`drain`, or the tail it
+                // queues behind the layers), so that call's copy from the
+                // pinned staging is done before the staging is rewritten.
+                try state.stagePle(self.model, &state.batch.?, tokens, base_position);
+                state.uploadPle(ctx, &state.batch.?, T, true);
                 var cmd = try command.beginCommand(ctx);
                 state.pleDispatch(self, &cmd, &state.batch.?, T);
                 self.submit(cmd);
@@ -3504,19 +3551,80 @@ pub const ForwardCuda = struct {
     /// Copy the embedding rows of `tokens` into `dst`. Up to `host_rows_cap`
     /// tokens stage in pinned memory and copy asynchronously (see RowsUse).
     fn uploadEmbeddings(self: *ForwardCuda, tokens: []const u32, dst: *const CudaBuffer, use: RowsUse) !void {
+        // One grid row per token.
+        if (tokens.len <= 65535) if (self.embedRowsGather()) |g| return self.gatherEmbeddings(g, tokens, dst, use);
         const width: usize = self.d.n_embd;
         const n = tokens.len * width;
         if (tokens.len <= host_rows_cap) {
             if (self.host_rows.len == 0) self.host_rows = try buffer.allocHost(f32, 2 * host_rows_cap * width);
             const rows = self.host_rows[@as(usize, @backingInt(use)) * host_rows_cap * width ..][0..n];
-            for (tokens, 0..) |tok, t| self.model.dequantEmbeddingRow(tok, rows[t * width ..][0..width]);
+            dequantEmbeddingRows(self.model, tokens, rows, width);
             buffer.uploadAsync(self.ctx, dst, std.mem.sliceAsBytes(rows));
             return;
         }
         const host = try self.allocator.alloc(f32, n);
         defer self.allocator.free(host);
-        for (tokens, 0..) |tok, t| self.model.dequantEmbeddingRow(tok, host[t * width ..][0..width]);
+        dequantEmbeddingRows(self.model, tokens, host, width);
         buffer.upload(self.ctx, dst, std.mem.sliceAsBytes(host));
+    }
+
+    /// A device gather of embedding rows: its pipeline and the weight it reads.
+    const EmbedGather = struct { pipe: *CudaPipeline, weight: *const CudaBuffer };
+
+    /// The device gather for `token_embd.weight`, or null to dequantize on the
+    /// host: off while capturing, with ZINC_EMBED_GPU_ROWS=0, for a table not
+    /// resident on the device, and for quant types without a gather kernel.
+    fn embedRowsGather(self: *ForwardCuda) ?EmbedGather {
+        if (self.capturing or !envFlag("ZINC_EMBED_GPU_ROWS", true)) return null;
+        const t = self.model.get("token_embd.weight") orelse return null;
+        if (t.gpu_buffer.handle == null or self.d.n_embd % 256 != 0) return null;
+        const pipe = switch (t.info.type_) {
+            .q8_0 => &self.pipes.embed_q8_0,
+            .q4_k => &self.pipes.embed_q4k,
+            else => return null,
+        };
+        return .{ .pipe = pipe, .weight = &t.gpu_buffer };
+    }
+
+    fn gatherEmbeddings(self: *ForwardCuda, g: EmbedGather, tokens: []const u32, dst: *const CudaBuffer, use: RowsUse) !void {
+        const T: u32 = @intCast(tokens.len);
+        if (T == 0) return;
+        if (T > self.embed_tok_cap) {
+            // Queued copies and gathers may still read the old staging.
+            self.waitPending();
+            const cap = std.mem.alignForward(u32, T, 256);
+            const host = try buffer.allocHost(u32, 2 * @as(usize, cap));
+            errdefer buffer.freeHost(host);
+            const dev = try buffer.createBuffer(self.ctx, @as(usize, cap) * @sizeOf(u32));
+            if (self.host_tok_rows.len != 0) buffer.freeHost(self.host_tok_rows);
+            buffer.freeBuffer(&self.embed_tok_buf);
+            self.host_tok_rows = host;
+            self.embed_tok_buf = dev;
+            self.embed_tok_cap = cap;
+        }
+        const ids = self.host_tok_rows[@as(usize, @backingInt(use)) * self.embed_tok_cap ..][0..T];
+        @memcpy(ids, tokens);
+        buffer.uploadAsync(self.ctx, &self.embed_tok_buf, std.mem.sliceAsBytes(ids));
+        const push = EmbedPush{ .K = self.d.n_embd, .vocab = self.d.vocab };
+        var cmd = try command.beginCommand(self.ctx);
+        cmd.dispatch(g.pipe, .{ self.d.n_embd / 256, T, 1 }, .{ 256, 1, 1 }, &.{ g.weight, &self.embed_tok_buf, dst }, &push, @sizeOf(EmbedPush), 0);
+        self.submit(cmd);
+    }
+
+    /// The embedding rows of `tokens` into `out` (`width` values each), split
+    /// over a few threads for a prefill chunk: the GPU waits for them.
+    fn dequantEmbeddingRows(model: *const loader.Model, tokens: []const u32, out: []f32, width: usize) void {
+        const Rows = struct {
+            model: *const loader.Model,
+            tokens: []const u32,
+            out: []f32,
+            width: usize,
+            fn run(r: *const @This(), begin: usize, end: usize) void {
+                for (begin..end) |t| r.model.dequantEmbeddingRow(r.tokens[t], r.out[t * r.width ..][0..r.width]);
+            }
+        };
+        const rows = Rows{ .model = model, .tokens = tokens, .out = out, .width = width };
+        host_parallel.forRanges(tokens.len, 256, &rows, Rows.run);
     }
 
     fn q4MtpWidth(self: *const ForwardCuda) u32 {
@@ -4120,12 +4228,8 @@ pub const ForwardCuda = struct {
         // Sigmoid attention gate, element-wise over all [T, q_dim].
         const sm = SigmoidMulPush{ .N = T * d.q_dim };
         cmd.dispatch(&self.pipes.sigmoid_mul, .{ ceilDiv(T * d.q_dim, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.attn_out, &b.attn_gate, &b.attn_out }, &sm, @sizeOf(SigmoidMulPush), 0);
-        // O projection → b.o, then fold into the residual stream.
-        if (!self.gemmAccumulateSpec(&cmd, wo, &b.attn_out, &b.hidden, d.n_embd, d.q_dim, T)) {
-            self.gemmDispatchPrefill(&cmd, wo, &b.attn_out, &b.o, d.n_embd, d.q_dim, T);
-            const add = AddPush{ .N = T * d.n_embd };
-            cmd.dispatch(&self.pipes.add_inplace, .{ ceilDiv(T * d.n_embd, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.hidden, &b.o }, &add, @sizeOf(AddPush), 0);
-        }
+        // O projection, folded into the residual stream.
+        self.mixerOutPrefill(&cmd, wo, &b.attn_out, b, d.q_dim, T);
         self.blockOutputPrefill(&cmd, T, b);
         self.submit(cmd);
         if (qsa and host_io.getenv("ZINC_QSA_DIAG") != null) self.qsaDiag(L, T, base_position);
@@ -4222,6 +4326,26 @@ pub const ForwardCuda = struct {
         const conv = ConvBatchPush{ .conv_channels = d.conv_channels, .d_conv = d.d_conv, .kernel_is_f16 = boolU32(wconv.info.type_ == .f16), .n_tok = T, .state_offset = self.conv_off[L] };
         // Qwen4 verify: convolution, scan and gated norm in one launch.
         const fused = !ssm_profile and self.ssmBatchFusedOk(T);
+        const use_chunked = !self.capture_spec_state and host_io.getenv("ZINC_SSM_CHUNKED") != null and
+            std.mem.eql(u8, host_io.getenv("ZINC_SSM_CHUNKED").?, "1");
+        // The prepared column scan shares Q/K normalization across ROCm rows.
+        // ZINC_SSM_WARP=1 selects the old row scan for comparison.
+        const prepared_column = d.d_state == d.head_v_dim and d.d_state <= 128 and ssmPreparedOn() and ssmColWarpOn();
+        const use_warp = if (comptime is_rocm)
+            !self.capture_spec_state and !self.force_block_ssm and !use_chunked and envFlag("ZINC_SSM_WARP", !prepared_column)
+        else
+            self.capture_spec_state or (!self.force_block_ssm and !use_chunked and
+                (host_io.getenv("ZINC_SSM_WARP") == null or
+                    !std.mem.eql(u8, host_io.getenv("ZINC_SSM_WARP").?, "0")));
+        const use_preprocessed = !use_chunked and !use_warp and d.d_state == d.head_v_dim and d.d_state <= 128 and ssmPreparedOn();
+        const use_col_warp = use_preprocessed and ssmColWarpOn();
+        // The token-parallel conv also runs the prepared scan's Q/K
+        // normalization and alpha/beta activation (ssm_delta_net_prepare)
+        // in the same pass: one 128-channel group per block.
+        const conv_par = T >= 2 and envFlag("ZINC_CONV_PAR", self.q4 != null);
+        const conv_prep = conv_par and !fused and !self.capture_spec_state and use_preprocessed and
+            d.d_state == 128 and d.d_conv == 4 and d.conv_channels == 2 * d.n_group * d.d_state + d.d_inner and
+            d.d_inner % 128 == 0 and envFlag("ZINC_SSM_CONV_PREP", true);
         if (fused) {
             const fp = SsmDecodeFusedPush{
                 .conv_channels = d.conv_channels,
@@ -4247,9 +4371,21 @@ pub const ForwardCuda = struct {
         } else if (self.capture_spec_state) {
             const bufs = [_]*const CudaBuffer{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &b.conv_out } ++ specHistoryRows(&self.mtp.?.conv_rows, L);
             cmd.dispatch(&self.pipes.ssm_conv1d_batched_history, .{ ceilDiv(d.conv_channels, 64), 1, 1 }, .{ 64, 1, 1 }, &bufs, &conv, @sizeOf(ConvBatchPush), 0);
-        } else if (T >= 2 and envFlag("ZINC_CONV_PAR", self.q4 != null)) {
+        } else if (conv_par) {
             // Bit-identical to the sequential kernel; one thread per (channel, token).
-            cmd.dispatch(&self.pipes.ssm_conv1d_batched_par, .{ ceilDiv(d.conv_channels, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &b.conv_out }, &conv, @sizeOf(ConvBatchPush), 0);
+            if (conv_prep) {
+                const cp = ConvPrepareParPush{
+                    .conv = conv,
+                    .dt_rank = d.dt_rank,
+                    .d_state = d.d_state,
+                    .n_group = d.n_group,
+                    .ssm_a_is_f16 = boolU32(wa.info.type_ == .f16),
+                    .dt_bias_is_f16 = boolU32(wdt.info.type_ == .f16),
+                };
+                cmd.dispatch(&self.pipes.ssm_conv1d_prepare_par, .{ d.conv_channels / 128, ceilDiv(T, 8), 1 }, .{ 128, 1, 1 }, &.{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &b.conv_out, &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer }, &cp, @sizeOf(ConvPrepareParPush), 0);
+            } else {
+                cmd.dispatch(&self.pipes.ssm_conv1d_batched_par, .{ ceilDiv(d.conv_channels, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &b.conv_out }, &conv, @sizeOf(ConvBatchPush), 0);
+            }
             cmd.dispatch(&self.pipes.ssm_conv1d_state_tail, .{ ceilDiv(d.conv_channels, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.qkv, &self.ssm_conv_state[L] }, &conv, @sizeOf(ConvBatchPush), 0);
         } else {
             cmd.dispatch(&self.pipes.ssm_conv1d_batched, .{ ceilDiv(d.conv_channels, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &b.conv_out }, &conv, @sizeOf(ConvBatchPush), 0);
@@ -4265,21 +4401,8 @@ pub const ForwardCuda = struct {
 
         // === Delta-net scan ===
         if (ssm_profile) cmd = try command.beginCommand(ctx);
-        const use_chunked = !self.capture_spec_state and host_io.getenv("ZINC_SSM_CHUNKED") != null and
-            std.mem.eql(u8, host_io.getenv("ZINC_SSM_CHUNKED").?, "1");
-        // The prepared column scan shares Q/K normalization across ROCm rows.
-        // ZINC_SSM_WARP=1 selects the old row scan for comparison.
-        const prepared_column = d.d_state == d.head_v_dim and d.d_state <= 128 and ssmPreparedOn() and ssmColWarpOn();
-        const use_warp = if (comptime is_rocm)
-            !self.capture_spec_state and !self.force_block_ssm and !use_chunked and envFlag("ZINC_SSM_WARP", !prepared_column)
-        else
-            self.capture_spec_state or (!self.force_block_ssm and !use_chunked and
-                (host_io.getenv("ZINC_SSM_WARP") == null or
-                    !std.mem.eql(u8, host_io.getenv("ZINC_SSM_WARP").?, "0")));
-        const use_preprocessed = !use_chunked and !use_warp and d.d_state == d.head_v_dim and d.d_state <= 128 and ssmPreparedOn();
-        const use_col_warp = use_preprocessed and ssmColWarpOn();
         if (ssm_profile and L == 0) log.info("SSM_PROFILE L0: prepared={}", .{use_preprocessed});
-        if (use_preprocessed and !fused) {
+        if (use_preprocessed and !fused and !conv_prep) {
             const prep = DeltaNetPreparePush{
                 .dt_rank = d.dt_rank,
                 .d_state = d.d_state,
@@ -4359,6 +4482,10 @@ pub const ForwardCuda = struct {
             if (self.capture_spec_state) {
                 const bufs = [_]*const CudaBuffer{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out } ++ specHistoryRows(&self.mtp.?.recurrent_rows, L);
                 cmd.dispatch(&self.pipes.ssm_delta_net_col_warp_history, .{ d.dt_rank, ceilDiv(d.head_v_dim, 4), 1 }, .{ 32, 4, 1 }, &bufs, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
+            } else if (is_rocm and regs_lpc == 2 and d.d_state == 128 and d.head_v_dim == 128 and envFlag("ZINC_SSM_DPP", true)) {
+                // regs2's arithmetic with DPP broadcasts in place of LDS
+                // staging, whose bandwidth bounded it. ZINC_SSM_DPP=0 keeps regs2.
+                cmd.dispatch(&self.pipes.ssm_delta_net_dpp, .{ d.dt_rank, 8, 1 }, .{ 32, 1, 1 }, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
             } else if (regs_idx != null and d.d_state == 128 and d.head_v_dim == 128) {
                 cmd.dispatch(&self.pipes.ssm_delta_net_regs[regs_idx.?], .{ d.dt_rank, 4 * regs_lpc, 1 }, .{ 32, 1, 1 }, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
             } else {
@@ -4393,14 +4520,16 @@ pub const ForwardCuda = struct {
         }
 
         // === Post-scan: gated norm + output GEMM + residual ===
-        const gn_flags = self.gatedNormFlags(wnorm);
+        // When the out projection reads only the F16 activations (hipBLAS),
+        // the norm writes them, not F32 for a separate conversion.
+        const gn16 = !fused and self.q4 != null and envFlag("ZINC_GN_F16", true) and
+            self.projReadsAct16Only(&cmd, wout, d.n_embd, d.d_inner, T);
+        const gn_flags = self.gatedNormFlags(wnorm) | @as(u32, if (gn16) 4 else 0);
         const gn = GatedNormBatchPush{ .d_inner = d.d_inner, .dt_rank = d.dt_rank, .head_v_dim = d.head_v_dim, .d_state = d.d_state, .flags = gn_flags, .n_tok = T };
-        if (!fused) cmd.dispatch(&self.pipes.ssm_gated_norm_batched, .{ d.dt_rank, T, 1 }, .{ d.head_v_dim, 1, 1 }, &.{ &b.delta_out, &b.z, &wnorm.gpu_buffer, &b.ssm_gn }, &gn, @sizeOf(GatedNormBatchPush), 0);
-        if (!self.gemmAccumulateSpec(&cmd, wout, &b.ssm_gn, &b.hidden, d.n_embd, d.d_inner, T)) {
-            self.gemmDispatchPrefill(&cmd, wout, &b.ssm_gn, &b.o, d.n_embd, d.d_inner, T);
-            const add = AddPush{ .N = T * d.n_embd };
-            cmd.dispatch(&self.pipes.add_inplace, .{ ceilDiv(T * d.n_embd, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.hidden, &b.o }, &add, @sizeOf(AddPush), 0);
-        }
+        if (!fused) cmd.dispatch(&self.pipes.ssm_gated_norm_batched, .{ d.dt_rank, T, 1 }, .{ d.head_v_dim, 1, 1 }, &.{ &b.delta_out, &b.z, &wnorm.gpu_buffer, if (gn16) &b.act_f16 else &b.ssm_gn }, &gn, @sizeOf(GatedNormBatchPush), 0);
+        self.act16_ready = gn16;
+        self.mixerOutPrefill(&cmd, wout, &b.ssm_gn, b, d.d_inner, T);
+        self.act16_ready = false;
         self.blockOutputPrefill(&cmd, T, b);
 
         if (ssm_profile) {
@@ -4587,6 +4716,9 @@ pub const ForwardCuda = struct {
             return;
         }
         // F32 router: hipBLAS SGEMM, the batched matvec, or Qwen4's tiled GEMM.
+        // Its split F16 halves include the shared expert's F16 input, which
+        // the act16 scope keeps through the routed experts (they read act_q8).
+        self.beginAct16Scope();
         self.gemmDispatchPrefill(&cmd, wrouter, &b.ffn_norm, &b.router_logits_e, d.n_experts, d.n_embd, T);
         const tk = TopkPush{ .n_experts = d.n_experts, .k = n_used };
         cmd.dispatch(&self.pipes.softmax_topk_batched, .{ T, 1, 1 }, .{ 64, 1, 1 }, &.{ &b.router_logits_e, &b.router_table_e }, &tk, @sizeOf(TopkPush), 0);
@@ -4667,8 +4799,6 @@ pub const ForwardCuda = struct {
             const pu = ExpertsBatchPush{ .M = ef, .K = d.n_embd, .slice = up_slice, .x_stride = 0, .n_used = n_used, .base = 0, .routing_stride = rt_stride, .x_tok_stride = d.n_embd, .y_tok_stride = n_used * ef };
             cmd.dispatch(up_pipe, .{ n_used * ef, T, 1 }, .{ 64, 1, 1 }, &.{ &wue.gpu_buffer, &b.ffn_norm, &b.up_e, &b.router_table_e }, &pu, @sizeOf(ExpertsBatchPush), 0);
         }
-        const sg = SwigluPush{ .N = T * n_used * ef };
-        cmd.dispatch(&self.pipes.swiglu, .{ ceilDiv(T * n_used * ef, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.gate_e, &b.up_e, &b.swiglu_e }, &sg, @sizeOf(SwigluPush), 0);
         // Down projection: when the gate/up grouped-TC path ran (use_tc), put down on
         // TC too — reuse the SAME padded order/tile_expert (same routing) with a
         // grouped-TC GEMM whose A is the per-work-item SwiGLU output. Down is 1/3 of
@@ -4714,6 +4844,13 @@ pub const ForwardCuda = struct {
                 null,
             else => null,
         } else null;
+        // The ROCm down GEMMs read Q8 rows: SwiGLU writes them directly
+        // (ZINC_MOE_SWIGLU_Q8=0 keeps the F32 rows and a separate quantize).
+        const swiglu_q8 = rocm_down_pipe != null and envFlag("ZINC_MOE_SWIGLU_Q8", true);
+        if (!swiglu_q8) {
+            const sg = SwigluPush{ .N = T * n_used * ef };
+            cmd.dispatch(&self.pipes.swiglu, .{ ceilDiv(T * n_used * ef, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.gate_e, &b.up_e, &b.swiglu_e }, &sg, @sizeOf(SwigluPush), 0);
+        }
         if (rocm_down_pipe) |dpipe| {
             const Pd = n_used * T;
             const route_tile: u32 = if (rocm_route16) 16 else 64;
@@ -4722,7 +4859,10 @@ pub const ForwardCuda = struct {
             // Reuse act_q8 after gate/up: each routed SwiGLU row is now its own
             // activation row, addressed through (token,slot) in padded_order.
             const qp = QuantActPush{ .K = ef, .T = Pd };
-            cmd.dispatch(&self.pipes.quantize_act_q8, .{ ceilDiv(ef, 256), Pd, 1 }, .{ 256, 1, 1 }, &.{ &b.swiglu_e, &b.act_q8 }, &qp, @sizeOf(QuantActPush), 0);
+            if (swiglu_q8)
+                cmd.dispatch(&self.pipes.swiglu_quantize_act_q8, .{ ceilDiv(ef, 256), Pd, 1 }, .{ 256, 1, 1 }, &.{ &b.gate_e, &b.up_e, &b.act_q8 }, &qp, @sizeOf(QuantActPush), 0)
+            else
+                cmd.dispatch(&self.pipes.quantize_act_q8, .{ ceilDiv(ef, 256), Pd, 1 }, .{ 256, 1, 1 }, &.{ &b.swiglu_e, &b.act_q8 }, &qp, @sizeOf(QuantActPush), 0);
             const pd = GroupedI8Push{ .M = d.n_embd, .K = ef, .T = Pd, .base = 0, .expert_stride = down_slice, .dst_tok_stride = n_used * d.n_embd, .route_stride = n_used };
             const down_rows: u32 = if (rocm_down_m32) 32 else 128;
             const down_threads: u32 = if (rocm_down_m32) 64 else 256;
@@ -4747,26 +4887,35 @@ pub const ForwardCuda = struct {
         const wds = self.layer(L, "ffn_down_shexp.weight");
         const wgi = self.layer(L, "ffn_gate_inp_shexp.weight"); // [n_embd, 1] F32
         const fuse_gate_up_swiglu = prefillGateUpSwigluOn();
+        var swiglu16 = false;
         const shared_gate_up_uses_cublas = self.use_cublas and T >= self.cublas_min_t;
         const can_fuse_shexp = wgs.info.type_ == .q4_k and wus.info.type_ == .q4_k and
             T >= 32 and sf >= 64 and !shared_gate_up_uses_cublas and fuse_gate_up_swiglu;
         if (can_fuse_shexp) {
+            self.endAct16Scope();
             const gp = GateUpSwigluPush{ .M = sf, .K = d.n_embd, .T = T };
             cmd.dispatch(&self.pipes.gemm_q4k_gate_up_swiglu, .{ ceilDiv(sf, 64), ceilDiv(T, 64), 1 }, .{ 256, 1, 1 }, &.{ &wgs.gpu_buffer, &wus.gpu_buffer, &b.ffn_norm, &b.swiglu_ff }, &gp, @sizeOf(GateUpSwigluPush), 0);
         } else {
-            self.beginAct16Scope();
             self.gemmDispatchPrefill(&cmd, wgs, &b.ffn_norm, &b.gate_ff, sf, d.n_embd, T);
             const reuse_q8_gate_up = prefillQ8ReuseOn() and
                 self.prefillUsesQ8(wgs, sf, T) and self.prefillUsesQ8(wus, sf, T);
             self.gemmDispatchPrefillImpl(&cmd, wus, &b.ffn_norm, &b.up_ff, sf, d.n_embd, T, reuse_q8_gate_up);
             self.endAct16Scope();
             const ssg = SwigluPush{ .N = T * sf };
-            cmd.dispatch(&self.pipes.swiglu, .{ ceilDiv(T * sf, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.gate_ff, &b.up_ff, &b.swiglu_ff }, &ssg, @sizeOf(SwigluPush), 0);
+            // A down projection that reads only F16 gets it from the SwiGLU.
+            swiglu16 = envFlag("ZINC_SHEXP_SWIGLU_F16", true) and self.projReadsAct16Only(&cmd, wds, d.n_embd, sf, T);
+            if (swiglu16) {
+                cmd.dispatch(&self.pipes.swiglu_f16, .{ ceilDiv(T * sf, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.gate_ff, &b.up_ff, &b.act_f16 }, &ssg, @sizeOf(SwigluPush), 0);
+            } else {
+                cmd.dispatch(&self.pipes.swiglu, .{ ceilDiv(T * sf, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.gate_ff, &b.up_ff, &b.swiglu_ff }, &ssg, @sizeOf(SwigluPush), 0);
+            }
         }
         // Shared-expert gate scalar = sigmoid(W_gi · norm) per token (1 row, all T).
         const gs = MatvecBatchPush{ .M = 1, .K = d.n_embd, .x_tok_stride = d.n_embd, .y_tok_stride = 1 };
         cmd.dispatch(&self.pipes.dmmv_f32_batched, .{ 1, T, 1 }, .{ 256, 1, 1 }, &.{ &wgi.gpu_buffer, &b.ffn_norm, &b.gate_scalar_e }, &gs, @sizeOf(MatvecBatchPush), 0);
+        self.act16_ready = swiglu16;
         self.gemmDispatchPrefill(&cmd, wds, &b.swiglu_ff, &b.o, d.n_embd, sf, T);
+        self.act16_ready = false;
         const ssa = MoeAccBatchPush{ .N = d.n_embd, .n_used = n_used, .src_stride = d.n_embd, .a_tok_stride = d.n_embd, .b_tok_stride = d.n_embd, .routing_stride = rt_stride };
         cmd.dispatch(&self.pipes.sigmoid_scale_acc_batched, .{ ceilDiv(d.n_embd, 64), T, 1 }, .{ 64, 1, 1 }, &.{ &b.hidden, &b.o, &b.gate_scalar_e }, &ssa, @sizeOf(MoeAccBatchPush), 0);
         self.blockOutputPrefill(&cmd, T, b);
@@ -4787,6 +4936,22 @@ pub const ForwardCuda = struct {
     /// returns false and does nothing otherwise. Replaces the projection into
     /// a scratch row plus a separate add_inplace launch with the same float
     /// addition. ZINC_SPEC_ACC=0 keeps the separate add.
+    /// Project a mixer's output `x` ([T, K]) and fold it into the residual
+    /// `b.hidden`. A Qwen4 mixer's accumulator there is zero (mixDispatch
+    /// cleared it), so the projection writes it directly instead of through
+    /// `b.o` and an add (ZINC_QWEN4_OUT_DIRECT=0 keeps the add).
+    fn mixerOutPrefill(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, x: *const CudaBuffer, b: *BatchScratch, K: u32, T: u32) void {
+        const M = self.d.n_embd;
+        if (self.q4 != null and envFlag("ZINC_QWEN4_OUT_DIRECT", true)) {
+            self.gemmDispatchPrefill(cmd, w, x, &b.hidden, M, K, T);
+            return;
+        }
+        if (self.gemmAccumulateSpec(cmd, w, x, &b.hidden, M, K, T)) return;
+        self.gemmDispatchPrefill(cmd, w, x, &b.o, M, K, T);
+        const add = AddPush{ .N = T * M };
+        cmd.dispatch(&self.pipes.add_inplace, .{ ceilDiv(T * M, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.hidden, &b.o }, &add, @sizeOf(AddPush), 0);
+    }
+
     fn gemmAccumulateSpec(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, x: *const CudaBuffer, y: *const CudaBuffer, M: u32, K: u32, T: u32) bool {
         if (!self.use_spec_btok or T < 2 or T > mtp_qwen3_max_verify) return false;
         const idx = dmmvIdx(w.info.type_);
@@ -7433,6 +7598,10 @@ pub const ForwardCuda = struct {
             if (parts > 1 and M <= 512 and K >= 2048 and K % (parts * 64) == 0 and @as(usize, parts) * T * M * @sizeOf(f32) <= p.size) {
                 const kc = K / parts;
                 shim.cuda_cublas_hgemm_strided_batched(self.ctx, 1, 0, M, T, kc, w16, 0, K, kc, b.act_f16.handle, 0, K, kc, p.handle, 0, M, @as(i64, M) * T, parts, 0.0);
+                if (self.splitk_defer) {
+                    self.splitk_parts = parts;
+                    return;
+                }
                 const rp = SplitKReducePush{ .n = T * M, .parts = parts };
                 cmd.dispatch(&self.pipes.splitk_reduce, .{ ceilDiv(T * M, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ p, y }, &rp, @sizeOf(SplitKReducePush), 0);
                 return;
@@ -7453,6 +7622,12 @@ pub const ForwardCuda = struct {
         const wp = self.splitHalfWeight(cmd, w, M * K) orelse return false;
         const push = SplitF16Push{ .N = n, .lo_offset = n };
         cmd.dispatch(&self.pipes.f32_split_f16, .{ ceilDiv(n, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ x, &b.act_f16, &b.act_f16 }, &push, @sizeOf(SplitF16Push), 0);
+        // The hi half is f32_to_f16's conversion of x (both round to nearest
+        // even): later projections of x in the scope read it as is.
+        if (self.act16_scope and envFlag("ZINC_SPLIT_ACT16_REUSE", true)) {
+            self.act16_src = @intFromPtr(x.handle);
+            self.act16_n = n;
+        }
         const act = b.act_f16.handle;
         const lo_bytes: usize = @as(usize, n) * @sizeOf(u16);
         shim.cuda_cublas_hgemm_strided_batched(self.ctx, 1, 0, M, T, K, wp[1], 0, K, 0, act, 0, K, 0, y.handle, 0, M, 0, 1, 0.0);
@@ -8078,8 +8253,12 @@ fn moeDirectV2On() bool {
     return is_rocm and envFlag("ZINC_MOE_DIRECT_V2", true);
 }
 
+/// Prompts shorter than this use 16-route expert tiles. The V2 64-route
+/// kernel skips a tile's empty 16-route fragments, so for Qwen4 it wins from
+/// 256 tokens (R9700: +0.5% at 256, +2.7% at 512, +4.3% at 768; 16-route
+/// tiles lead by 0.4-0.6% at 32-128).
 fn moeRoute16MaxT(qwen4_model: bool) u32 {
-    return envU32("ZINC_MOE_ROUTE16_MAX_T", if (qwen4_model) 1024 else 512);
+    return envU32("ZINC_MOE_ROUTE16_MAX_T", if (qwen4_model) 256 else 512);
 }
 
 /// T2 (qwen MoE port): put the Q5_K routed DOWN projection on the grouped TC GEMM
@@ -8113,6 +8292,8 @@ fn expertSliceBytes(q: gguf.GGMLType, rows: u32, cols: u32) u32 {
 }
 
 /// Zero a device buffer by uploading a host-side zero array of `n` f32.
+const ZeroPush = extern struct { N: u32 };
+
 fn zeroBuffer(allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx, buf: *CudaBuffer, n: u32) !void {
     const z = try allocator.alloc(f32, n);
     defer allocator.free(z);

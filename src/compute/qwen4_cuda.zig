@@ -20,6 +20,7 @@ const shim = @import("../cuda/c.zig").shim;
 const gguf = @import("../model/gguf.zig");
 const loader = @import("../model/loader_cuda.zig");
 const qwen4 = @import("../model/qwen4.zig");
+const host_parallel = @import("host_parallel.zig");
 const host_io = @import("host_io");
 const build_options = @import("build_options");
 const is_rocm = std.mem.eql(u8, build_options.backend, "rocm");
@@ -33,6 +34,7 @@ const no_buffer: CudaBuffer = .{ .handle = null, .size = 0 };
 
 // Must byte-match kernels.cu.
 const HcPush = extern struct { n: u32, hc: u32, rank: u32, stride: u32, eps: f32, f16_out: u32 = 0 };
+const HcLoF16Push = extern struct { hc: u32, rank: u32, stride: u32, parts: u32, n_tot: u32 };
 const PlePush = extern struct { n: u32, hc: u32, T: u32, kern: u32, dil: u32, eps: f32 };
 const CountPush = extern struct { n: u32 };
 const UpMixPush = extern struct { n: u32, hc: u32, rank: u32, stride: u32, wtype: u32 };
@@ -66,6 +68,7 @@ const Pipes = struct {
     hc_init: CudaPipeline,
     hc_norm: CudaPipeline,
     hc_lo: CudaPipeline,
+    hc_lo_f16: CudaPipeline,
     hc_mix: CudaPipeline,
     hc_combine: CudaPipeline,
     ple_gate: CudaPipeline,
@@ -331,6 +334,7 @@ pub const State = struct {
             .hc_init = try guard.createPipeline(src, "qwen4_hc_init"),
             .hc_norm = try guard.createPipeline(src, "qwen4_hc_norm"),
             .hc_lo = try guard.createPipeline(src, "qwen4_hc_lo"),
+            .hc_lo_f16 = try guard.createPipeline(src, "qwen4_hc_lo_f16"),
             .hc_mix = try guard.createPipeline(src, "qwen4_hc_mix"),
             .hc_combine = try guard.createPipeline(src, "qwen4_hc_combine"),
             .ple_gate = try guard.createPipeline(src, "qwen4_ple_gate"),
@@ -641,14 +645,6 @@ pub const State = struct {
     }
 
     /// Clear the per-sequence PLE convolution history.
-    pub fn reset(self: *State, allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx) !void {
-        const p = if (self.ple) |*p| p else return;
-        const zeros = try allocator.alloc(f32, p.conv_state_len);
-        defer allocator.free(zeros);
-        @memset(zeros, 0);
-        buffer.upload(ctx, &p.conv_state, std.mem.sliceAsBytes(zeros));
-    }
-
     /// Prefill activations for `T` tokens. Reallocates only to grow; the caller
     /// guarantees no earlier prefill work is still reading them.
     pub fn batchScratch(self: *State, ctx: ?*shim.CudaCtx, T: u32) !*Scratch {
@@ -668,18 +664,35 @@ pub const State = struct {
         const p = if (self.ple) |*p| p else return;
         if (tokens.len > sc.cap) return error.InvalidPromptLength;
         if (pos + tokens.len > p.tokens.len) return error.ContextOverflow;
-        const dim = self.layout.ple_dim;
-        for (tokens, 0..) |token, t| {
-            const at: u32 = pos + @as(u32, @intCast(t));
-            p.tokens[at] = token;
-            const start = at -| (self.layout.ngram - 1);
-            var rows: [qwen4.max_ple_heads]u32 = undefined;
-            self.layout.pleRows(token, p.tokens[start..at], rows[0..self.layout.ple_heads]);
-            const out = sc.ple_host[t * self.n ..][0..self.n];
-            for (rows[0..self.layout.ple_heads], 0..) |row, h| {
-                try model.dequantMappedRow(p.table, row, out[h * dim ..][0..dim]);
+        const data = model.mmap_data orelse return error.TensorNotMapped;
+        const base: usize = @intCast(model.gguf_file.tensor_data_offset + p.table.info.offset);
+        const table = data[base..][0..@intCast(p.table.info.sizeBytes())];
+        // Record the chunk's tokens first: each row hash reads its predecessors.
+        @memcpy(p.tokens[pos..][0..tokens.len], tokens);
+        const Gather = struct {
+            layout: *const qwen4.Layout,
+            table: []const u8,
+            cols: u32,
+            type_: gguf.GGMLType,
+            history: []const u32,
+            out: []f32,
+            n: usize,
+            pos: u32,
+            fn run(g: *const @This(), begin: usize, end: usize) void {
+                const dim = g.layout.ple_dim;
+                for (begin..end) |t| {
+                    const at = g.pos + @as(u32, @intCast(t));
+                    const start = at -| (g.layout.ngram - 1);
+                    var rows: [qwen4.max_ple_heads]u32 = undefined;
+                    g.layout.pleRows(g.history[at], g.history[start..at], rows[0..g.layout.ple_heads]);
+                    const out = g.out[t * g.n ..][0..g.n];
+                    for (rows[0..g.layout.ple_heads], 0..) |row, h|
+                        loader.dequantRow(g.table, row, g.cols, g.type_, out[h * dim ..][0..dim]);
+                }
             }
-        }
+        };
+        const gather = Gather{ .layout = &self.layout, .table = table, .cols = @intCast(p.table.info.dims[0]), .type_ = p.table.info.type_, .history = p.tokens, .out = sc.ple_host, .n = self.n, .pos = pos };
+        host_parallel.forRanges(tokens.len, 128, &gather, Gather.run);
     }
 
     /// Copy the staged PLE rows of `T` tokens to the device (asynchronously when capturing).
@@ -725,7 +738,14 @@ pub const State = struct {
         fwd.act16_ready = sc.xn16;
         // The up projection below writes `gate`; until then it is free.
         fwd.splitk_scratch = &sc.gate;
+        // The matrix-core up mix sums any split-K partials in qwen4_hc_lo_f16.
+        const lo16 = wmma and envOn("ZINC_QWEN4_HC_LO_F16");
+        fwd.splitk_defer = lo16;
+        fwd.splitk_parts = 0;
         fwd.projDispatch(cmd, tensors.down, &sc.xn, &sc.lo, stride, hn, T);
+        const parts = fwd.splitk_parts;
+        fwd.splitk_defer = false;
+        fwd.splitk_parts = 0;
         fwd.splitk_scratch = null;
         fwd.act16_ready = false;
         if (self.fused_up_mix and T <= up_mix_max_t and rank == 256) {
@@ -745,13 +765,18 @@ pub const State = struct {
                 return;
             }
         }
-        cmd.dispatch(&self.pipes.hc_lo, .{ ceilDiv(stride, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &sc.lo, &sc.lo_act }, &push, @sizeOf(HcPush), 0);
+        if (lo16) {
+            const lp = HcLoF16Push{ .hc = self.layout.hc, .rank = rank, .stride = stride, .parts = parts, .n_tot = T * stride };
+            cmd.dispatch(&self.pipes.hc_lo_f16, .{ ceilDiv(stride, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &sc.gate, &sc.lo, &sc.lo_act, fwd.halfActivations(T).? }, &lp, @sizeOf(HcLoF16Push), 0);
+        } else {
+            cmd.dispatch(&self.pipes.hc_lo, .{ ceilDiv(stride, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &sc.lo, &sc.lo_act }, &push, @sizeOf(HcPush), 0);
+        }
         // Prefill on the matrix cores: the up GEMM and the mix in one kernel,
         // from the F16 copies of the weight and the low-rank activations.
         if (wmma) {
             // The cache made the copy in upMixWmma; this lookup is a hit.
             const w16 = fwd.halfWeight(cmd, tensors.up, hn, rank).?;
-            fwd.act16Prepare(cmd, &sc.lo_act, T * rank);
+            if (!lo16) fwd.act16Prepare(cmd, &sc.lo_act, T * rank);
             const p = HcUpMixWmmaPush{ .n = self.n, .T = T, .rank = rank };
             cmd.dispatch(&self.pipes.hc_up_mix_wmma, .{ self.n / 128, ceilDiv(T, 32), 1 }, .{ 256, 1, 1 }, &.{ w16, fwd.halfActivations(T).?, &sc.res, &sc.rinv, &tensors.norm.gpu_buffer, out, acc }, &p, @sizeOf(HcUpMixWmmaPush), 0);
             return;

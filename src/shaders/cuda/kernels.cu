@@ -777,6 +777,24 @@ extern "C" __global__ void swiglu(const float* gate, const float* up, float* y, 
     float silu = g / (1.0f + expf(-g));
     y[idx] = silu * up[idx];
 }
+// The F32 value a kernel would have stored, rounded to F16 as f32_to_f16
+// does. Without the barrier the compiler may fold a final multiply into the
+// conversion (v_fma_mixlo_f16), rounding once instead of twice.
+__device__ __forceinline__ half zinc_f32_stored_to_f16(float v) {
+#ifdef ZINC_ROCM
+    asm volatile("" : "+v"(v));
+#endif
+    return __float2half(v);
+}
+
+// swiglu, then f32_to_f16's conversion: the F16 input of a half GEMM.
+extern "C" __global__ void swiglu_f16(const float* gate, const float* up, half* y, SwigluPush pc) {
+    unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= pc.N) return;
+    float g = gate[idx];
+    float silu = g / (1.0f + expf(-g));
+    y[idx] = zinc_f32_stored_to_f16(silu * up[idx]);
+}
 
 // ---- scale_accumulate (port of scale_accumulate.comp) -----------------------
 // a[i] += scale * b[i]  (residual add). a is read-write.
@@ -1910,6 +1928,22 @@ extern "C" __global__ void embed_lookup_q4k(const unsigned char* W,
     out[sb * 256u + idx] = (d * (float)sc) * (float)nib - (dmin * (float)m);
 }
 
+// Dequantize Q8_0 rows of token_embd.weight: row r embeds tok[r] into
+// out[r * K ..]. The CPU dequantRow math (int8 times the f16 block scale), so
+// the rows are bit-identical. Grid (ceil(K / 256), rows), 256 threads.
+extern "C" __global__ void embed_lookup_q8_0(const unsigned char* W,
+                                             const unsigned* tok, float* out,
+                                             EmbedPush pc) {
+    unsigned t = tok[blockIdx.y];
+    const unsigned vmax = pc.vocab ? pc.vocab - 1u : 0u;
+    if (t > vmax) t = vmax;
+    const unsigned i = blockIdx.x * 256u + threadIdx.x;
+    if (i >= pc.K) return;
+    const unsigned char* blk = W + ((size_t)t * (pc.K >> 5) + (i >> 5)) * 34u;
+    const float d = zinc_half_to_float(*(const unsigned short*)blk);
+    out[(size_t)blockIdx.y * pc.K + i] = (float)(signed char)blk[2u + (i & 31u)] * d;
+}
+
 // ---- moe_weighted_acc (port of moe_weighted_acc.comp) -----------------------
 // a[i] += sum_j weight_j * b[j*src_stride + i]. Weights from the softmax_topk
 // routing buffer (routing[n_used .. 2*n_used-1], as float bits).
@@ -2498,6 +2532,95 @@ extern "C" __global__ void ssm_conv1d_batched_par(const float* input, const unsi
     out_data[(size_t)t * pc.conv_channels + ch] = sum / (1.0f + expf(-sum)); // SiLU
 }
 
+// ssm_conv1d_batched_par, then ssm_delta_net_prepare with a dt bias and an
+// A (Qwen4's prepared scan), in one pass. Block x is a 128-channel group of
+// the conv output (the Q groups, then the K groups, then V); block y is a
+// run of 8 tokens, whose inputs a thread reads once into a sliding window.
+// Each channel is computed as the par kernel computes it, and a Q or K group
+// is reduced in zinc_block_reduce_sum_all's order (four 32-lane partials)
+// with prepare's expressions, so both outputs are bit for bit those of the
+// two kernels. Requires d_conv == 4, d_state == 128 and
+// conv_channels == 2 * n_group * 128 + d_inner.
+// grid = (conv_channels / 128, ceil(n_tok / 8)), block = 128.
+struct ConvPrepareParPush {
+    ConvBatchPush conv;
+    unsigned dt_rank, d_state, n_group, ssm_a_is_f16, dt_bias_is_f16;
+};
+extern "C" __global__ __launch_bounds__(128) void ssm_conv1d_prepare_par(
+    const float* input, const unsigned char* conv_kernel, const float* state, float* out_data,
+    const unsigned char* dt_bias, float* alpha, float* beta, const unsigned char* ssm_a, ConvPrepareParPush pc) {
+    constexpr unsigned TB = 8u, DC = 4u, D1 = DC - 1u;
+    const unsigned grp = blockIdx.x;
+    const unsigned ch = grp * 128u + threadIdx.x;
+    const unsigned t0 = blockIdx.y * TB;
+    const unsigned C = pc.conv.conv_channels;
+    float kw[DC];
+    #pragma unroll
+    for (unsigned ki = 0; ki < DC; ki++) {
+        const unsigned k_idx = ch * DC + ki;
+        kw[ki] = (pc.conv.kernel_is_f16 != 0u) ? zinc_half_to_float(((const unsigned short*)conv_kernel)[k_idx])
+                                               : ((const float*)conv_kernel)[k_idx];
+    }
+    // w[m] is the conv input at token t0 + m - D1 (the ring state before 0).
+    float w[TB + D1];
+    #pragma unroll
+    for (unsigned m = 0; m < TB + D1; m++) {
+        const unsigned tm = t0 + m;
+        if (tm >= D1) {
+            w[m] = (tm - D1 < pc.conv.n_tok) ? input[(size_t)(tm - D1) * C + ch] : 0.0f;
+        } else {
+            unsigned slot = pc.conv.state_offset + tm;
+            while (slot >= D1) slot -= D1;
+            w[m] = state[(size_t)slot * C + ch];
+        }
+    }
+    float y[TB];
+    #pragma unroll
+    for (unsigned j = 0; j < TB; j++) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (unsigned ki = 0; ki < DC; ki++) sum += kw[ki] * w[j + ki];
+        y[j] = sum / (1.0f + expf(-sum)); // SiLU
+    }
+    const bool qk = grp < 2u * pc.n_group;
+    if (qk) { // block-uniform
+        __shared__ float part[TB][4];
+        const unsigned lane = threadIdx.x & 31u, wid = threadIdx.x >> 5;
+        #pragma unroll
+        for (unsigned j = 0; j < TB; j++) {
+            const float v = zinc_warp_reduce_sum(y[j] * y[j]);
+            if (lane == 0u) part[j][wid] = v;
+        }
+        __syncthreads();
+        const bool is_q = grp < pc.n_group;
+        #pragma unroll
+        for (unsigned j = 0; j < TB; j++) {
+            float v = lane < 4u ? part[j][lane] : 0.0f;
+            v = __shfl_sync(0xffffffffu, zinc_warp_reduce_sum(v), 0);
+            y[j] *= is_q ? (rsqrtf(fmaxf(v, 1e-12f)) / sqrtf((float)pc.d_state)) : rsqrtf(fmaxf(v, 1e-12f));
+        }
+    }
+    #pragma unroll
+    for (unsigned j = 0; j < TB; j++)
+        if (t0 + j < pc.conv.n_tok) out_data[(size_t)(t0 + j) * C + ch] = y[j];
+    if (grp < pc.n_group) {
+        const unsigned hpg = (pc.dt_rank + pc.n_group - 1u) / pc.n_group;
+        for (unsigned idx = threadIdx.x; idx < TB * hpg; idx += blockDim.x) {
+            const unsigned t = t0 + idx / hpg;
+            const unsigned h = grp + (idx % hpg) * pc.n_group;
+            if (t >= pc.conv.n_tok || h >= pc.dt_rank) continue;
+            const float dt_bias_val = pc.dt_bias_is_f16 ? zinc_half_to_float(((const unsigned short*)dt_bias)[h])
+                                                        : ((const float*)dt_bias)[h];
+            const float ssm_a_val = pc.ssm_a_is_f16 ? zinc_half_to_float(((const unsigned short*)ssm_a)[h])
+                                                    : ((const float*)ssm_a)[h];
+            const size_t ab = (size_t)t * pc.dt_rank + h;
+            const float sp = logf(1.0f + expf(alpha[ab] + dt_bias_val));
+            alpha[ab] = expf(sp * ssm_a_val);
+            beta[ab] = 1.0f / (1.0f + expf(-beta[ab]));
+        }
+    }
+}
+
 // Ring update after ssm_conv1d_batched_par: input t lands in slot
 // (state_offset + t) mod (d_conv - 1); only the last d_conv - 1 survive.
 // grid = ceil(channels/256).
@@ -2576,6 +2699,7 @@ extern "C" __global__ void ssm_conv1d_batched_history(
 // Batched ssm_gated_norm: grid (dt_rank heads, n_tok). Stateless per (head,token),
 // so a plain grid.y over tokens. Token-major o/z/out [n_tok, d_inner]; the
 // norm-weight index is the WITHIN-token feature index (no token offset).
+// flags bit 2: out is F16 (the conversion f32_to_f16 would make).
 struct GatedNormBatchPush { unsigned d_inner, dt_rank, head_v_dim, d_state, flags, n_tok; };
 extern "C" __global__ void ssm_gated_norm_batched(const float* o, const float* z, const float* norm_weight,
                                                   float* out, GatedNormBatchPush pc) {
@@ -2595,7 +2719,9 @@ extern "C" __global__ void ssm_gated_norm_batched(const float* o, const float* z
         unsigned norm_idx = ((pc.flags & 1u) != 0u) ? feat : (i % pc.d_state);
         nv *= norm_weight[norm_idx];
         float zv = z[base + i];
-        out[base + i] = nv * zinc_gdn_gate(zv, pc.flags);
+        const float v = nv * zinc_gdn_gate(zv, pc.flags);
+        if ((pc.flags & 4u) != 0u) ((half*)out)[base + i] = zinc_f32_stored_to_f16(v);
+        else out[base + i] = v;
     }
 }
 
@@ -3304,6 +3430,24 @@ extern "C" __global__ __launch_bounds__(128, 8) void ssm_delta_net_col_warp_hist
 //   d = beta * (v - g * (S . k));  S = g * S + k * d;  out = S . q
 // One wave32 per block covering 32 / LPC columns of head blockIdx.x.
 // grid = (dt_rank, 4 * LPC). Requires d_state == head_v_dim == 128.
+// Sum of v over the LPC adjacent lanes of a column, in __shfl_xor's order
+// (offset LPC/2 first). On ROCm the exchanges are DPP quad permutes rather
+// than ds_bpermute round trips through LDS; the adds are the same.
+template <unsigned LPC>
+__device__ __forceinline__ float zinc_lane_group_sum(float v) {
+    static_assert(LPC == 1u || LPC == 2u || LPC == 4u, "lanes per column");
+#ifdef ZINC_ROCM
+    if constexpr (LPC >= 4u) // quad_perm(2, 3, 0, 1): lane ^ 2
+        v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4E, 0xF, 0xF, false));
+    if constexpr (LPC >= 2u) // quad_perm(1, 0, 3, 2): lane ^ 1
+        v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xB1, 0xF, 0xF, false));
+#else
+#pragma unroll
+    for (unsigned o = LPC / 2u; o > 0u; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+#endif
+    return v;
+}
+
 template <unsigned LPC>
 __device__ __forceinline__ void ssm_delta_net_regs_impl(
     const float* __restrict__ conv_out, const float* __restrict__ gate, const float* __restrict__ beta,
@@ -3363,9 +3507,7 @@ __device__ __forceinline__ void ssm_delta_net_regs_impl(
             a2 = fmaf(s[r + 2u], k4.z, a2);
             a3 = fmaf(s[r + 3u], k4.w, a3);
         }
-        float sk = (a0 + a1) + (a2 + a3);
-#pragma unroll
-        for (unsigned o = LPC / 2u; o > 0u; o >>= 1) sk += __shfl_xor_sync(0xffffffffu, sk, o);
+        const float sk = zinc_lane_group_sum<LPC>((a0 + a1) + (a2 + a3));
         const float d = b * (v - g * sk);
         float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;
 #pragma unroll
@@ -3381,9 +3523,7 @@ __device__ __forceinline__ void ssm_delta_net_regs_impl(
             c2 = fmaf(s[r + 2u], q4.z, c2);
             c3 = fmaf(s[r + 3u], q4.w, c3);
         }
-        float o = (c0 + c1) + (c2 + c3);
-#pragma unroll
-        for (unsigned m = LPC / 2u; m > 0u; m >>= 1) o += __shfl_xor_sync(0xffffffffu, o, m);
+        const float o = zinc_lane_group_sum<LPC>((c0 + c1) + (c2 + c3));
         if (sub == 0u) out_data[(size_t)t * pc.y_stride_tok + h * D + col] = o;
     }
 
@@ -3391,6 +3531,138 @@ __device__ __forceinline__ void ssm_delta_net_regs_impl(
     for (unsigned r = 0; r < RPL; r += 4u)
         *(float4*)(srow + r) = make_float4(s[r], s[r + 1u], s[r + 2u], s[r + 3u]);
 }
+
+// The scans run two waves per SIMD (256 blocks of one wave), so occupancy
+// buys nothing; let the compiler spend registers on loads in flight.
+#ifdef ZINC_ROCM
+#define ZINC_LOW_OCCUPANCY __attribute__((amdgpu_waves_per_eu(1, 2)))
+#else
+#define ZINC_LOW_OCCUPANCY
+#endif
+#ifdef ZINC_ROCM
+// Lane L of this lane's 16-lane row (DPP row_share).
+template <int L>
+__device__ __forceinline__ float zinc_row_share(float v) {
+    return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x150 + L, 0xF, 0xF, false));
+}
+// The same lane of the wave's other 16-lane row (lane ^ 16).
+__device__ __forceinline__ float zinc_other_row(float v) {
+    const int i = __builtin_bit_cast(int, v);
+    return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(i, i, 0x76543210, 0xfedcba98, false, false));
+}
+
+// ssm_delta_net_regs2's scan without LDS. Lanes c and c + 16 share column c
+// of the block's 16 (rows 0-63 and 64-127). Each lane loads its own float4
+// of the token's q and k (row 64 * half + 4 * c), and the 64 values a lane
+// needs are DPP row_share broadcasts of its row's lanes, so the vectors are
+// never staged through LDS, whose bandwidth bounded regs2. Every value is
+// computed in regs2's order (each half's four accumulators, then the two
+// halves summed), so the results are bit for bit those of regs2.
+// grid = (dt_rank, 8), block = 32. Requires d_state == head_v_dim == 128.
+#define ZINC_DN_DOT(L)                                                              \
+    a0 = fmaf(s[4 * L], zinc_row_share<L>(k4.x), a0);                            \
+    a1 = fmaf(s[4 * L + 1], zinc_row_share<L>(k4.y), a1);                        \
+    a2 = fmaf(s[4 * L + 2], zinc_row_share<L>(k4.z), a2);                        \
+    a3 = fmaf(s[4 * L + 3], zinc_row_share<L>(k4.w), a3);
+#define ZINC_DN_UPD(L)                                                              \
+    s[4 * L] = fmaf(g, s[4 * L], zinc_row_share<L>(k4.x) * d);                   \
+    s[4 * L + 1] = fmaf(g, s[4 * L + 1], zinc_row_share<L>(k4.y) * d);           \
+    s[4 * L + 2] = fmaf(g, s[4 * L + 2], zinc_row_share<L>(k4.z) * d);           \
+    s[4 * L + 3] = fmaf(g, s[4 * L + 3], zinc_row_share<L>(k4.w) * d);           \
+    c0 = fmaf(s[4 * L], zinc_row_share<L>(q4.x), c0);                            \
+    c1 = fmaf(s[4 * L + 1], zinc_row_share<L>(q4.y), c1);                        \
+    c2 = fmaf(s[4 * L + 2], zinc_row_share<L>(q4.z), c2);                        \
+    c3 = fmaf(s[4 * L + 3], zinc_row_share<L>(q4.w), c3);
+extern "C" __global__ __launch_bounds__(32) ZINC_LOW_OCCUPANCY void ssm_delta_net_dpp(
+    const float* __restrict__ conv_out, const float* __restrict__ gate, const float* __restrict__ beta,
+    float* __restrict__ state, float* __restrict__ out_data, DeltaNetColWarpPush pc)
+{
+    constexpr unsigned D = 128u, RPL = 64u;
+    const unsigned h = blockIdx.x;
+    const unsigned lane = threadIdx.x;
+    const unsigned half = lane >> 4;
+    const unsigned col = blockIdx.y * 16u + (lane & 15u);
+    const unsigned qk_dim = D * pc.n_group;
+    const unsigned group = (pc.n_group == pc.dt_rank) ? h : (h % pc.n_group);
+    float* srow = state + ((size_t)h * D + col) * D + half * RPL;
+
+    float s[RPL];
+#pragma unroll
+    for (unsigned r = 0; r < RPL; r += 4u) {
+        const float4 v4 = *(const float4*)(srow + r);
+        s[r] = v4.x; s[r + 1u] = v4.y; s[r + 2u] = v4.z; s[r + 3u] = v4.w;
+    }
+    float4 nq = make_float4(0.f, 0.f, 0.f, 0.f), nk = nq;
+    float nv = 0.0f, ng = 0.0f, nb = 0.0f;
+    if (pc.n_tok > 0u) {
+        nq = ((const float4*)(conv_out + group * D))[lane];
+        nk = ((const float4*)(conv_out + qk_dim + group * D))[lane];
+        nv = conv_out[2u * qk_dim + h * D + col];
+        ng = gate[h];
+        nb = beta[h];
+    }
+    for (unsigned t = 0; t < pc.n_tok; ++t) {
+        const float4 q4 = nq, k4 = nk;
+        const float v = nv, g = ng, b = nb;
+        if (t + 1u < pc.n_tok) {
+            const size_t base = (size_t)(t + 1u) * pc.conv_stride_tok;
+            nq = ((const float4*)(conv_out + base + group * D))[lane];
+            nk = ((const float4*)(conv_out + base + qk_dim + group * D))[lane];
+            nv = conv_out[base + 2u * qk_dim + h * D + col];
+            const size_t ab = (size_t)(t + 1u) * pc.ab_stride_tok + h;
+            ng = gate[ab];
+            nb = beta[ab];
+        }
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+        ZINC_DN_DOT(0)
+        ZINC_DN_DOT(1)
+        ZINC_DN_DOT(2)
+        ZINC_DN_DOT(3)
+        ZINC_DN_DOT(4)
+        ZINC_DN_DOT(5)
+        ZINC_DN_DOT(6)
+        ZINC_DN_DOT(7)
+        ZINC_DN_DOT(8)
+        ZINC_DN_DOT(9)
+        ZINC_DN_DOT(10)
+        ZINC_DN_DOT(11)
+        ZINC_DN_DOT(12)
+        ZINC_DN_DOT(13)
+        ZINC_DN_DOT(14)
+        ZINC_DN_DOT(15)
+        float sk = (a0 + a1) + (a2 + a3);
+        sk += zinc_other_row(sk);
+        const float d = b * (v - g * sk);
+        float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;
+        ZINC_DN_UPD(0)
+        ZINC_DN_UPD(1)
+        ZINC_DN_UPD(2)
+        ZINC_DN_UPD(3)
+        ZINC_DN_UPD(4)
+        ZINC_DN_UPD(5)
+        ZINC_DN_UPD(6)
+        ZINC_DN_UPD(7)
+        ZINC_DN_UPD(8)
+        ZINC_DN_UPD(9)
+        ZINC_DN_UPD(10)
+        ZINC_DN_UPD(11)
+        ZINC_DN_UPD(12)
+        ZINC_DN_UPD(13)
+        ZINC_DN_UPD(14)
+        ZINC_DN_UPD(15)
+        float o = (c0 + c1) + (c2 + c3);
+        o += zinc_other_row(o);
+        if (half == 0u) out_data[(size_t)t * pc.y_stride_tok + h * D + col] = o;
+    }
+#pragma unroll
+    for (unsigned r = 0; r < RPL; r += 4u)
+        *(float4*)(srow + r) = make_float4(s[r], s[r + 1u], s[r + 2u], s[r + 3u]);
+}
+#undef ZINC_DN_DOT
+#undef ZINC_DN_UPD
+#else
+extern "C" __global__ void ssm_delta_net_dpp() {}
+#endif
 
 extern "C" __global__ __launch_bounds__(32) void ssm_delta_net_regs1(
     const float* conv_out, const float* gate, const float* beta, float* state, float* out_data, DeltaNetColWarpPush pc)
@@ -8485,6 +8757,53 @@ extern "C" __global__ void quantize_act_q8_0(const float* __restrict__ act,
 #endif
 }
 
+// swiglu then quantize_act_q8_0 (ROCm layout) in one pass: the routed SwiGLU
+// rows of a MoE layer go straight to the down projection's Q8 activations
+// instead of through an F32 buffer. Each value is computed as swiglu computes
+// it, so the packed output is bit for bit that of the two kernels.
+// gate/up = [T][K]. Grid: (ceil(K / 256), T). Block: 256 threads.
+extern "C" __global__ void swiglu_quantize_act_q8_0(const float* __restrict__ gate,
+    const float* __restrict__ up, unsigned char* __restrict__ out, QuantActPush pc) {
+#ifdef ZINC_ROCM
+    const unsigned tok = blockIdx.y + blockIdx.z * gridDim.y;
+    if (tok >= pc.T) return;
+    const unsigned chunk_base = blockIdx.x * 256u;
+    const unsigned tid = threadIdx.x;
+    const unsigned k_idx = chunk_base + tid;
+    const unsigned wblk = tid >> 5;
+    const unsigned wlane = tid & 31u;
+    const unsigned c = (chunk_base >> 5) + wblk;
+    const unsigned h = c >> 2;
+    const unsigned g = c & 3u;
+    if (h >= (pc.K + 127u) / 128u) return;
+    unsigned char* out_base = out + ((size_t)h * pc.T + tok) * 144u;
+    float val = 0.0f;
+    if (k_idx < pc.K) {
+        const size_t i = (size_t)tok * pc.K + k_idx;
+        const float gv = gate[i];
+        const float silu = gv / (1.0f + expf(-gv));
+        val = silu * up[i];
+    }
+    float av = fabsf(val), sv = val;
+    for (int o = 16; o > 0; o >>= 1) {
+        av = fmaxf(av, __shfl_xor_sync(0xFFFFFFFFu, av, o));
+        sv += __shfl_xor_sync(0xFFFFFFFFu, sv, o);
+    }
+    const float d = av / 127.0f;
+    const float scale = 127.0f / fmaxf(av, 1e-5f);
+    const int q = max(-127, min(127, __float2int_rn(val * scale)));
+    if (wlane == 0) {
+        const unsigned short dh = zinc_float_to_half(d);
+        const unsigned short sh = zinc_float_to_half(sv);
+        out_base[g * 4u] = (unsigned char)(dh & 0xFF);
+        out_base[g * 4u + 1] = (unsigned char)(dh >> 8);
+        out_base[g * 4u + 2] = (unsigned char)(sh & 0xFF);
+        out_base[g * 4u + 3] = (unsigned char)(sh >> 8);
+    }
+    out_base[16u + g * 32u + wlane] = (unsigned char)q;
+#endif
+}
+
 // ---- gemm_q4k_wmma_i8 — gfx12 Q4_K x Q8_1 integer-WMMA GEMM ---------------
 // One 256-thread block computes a 128-row x 112-token output tile. Each wave
 // covers 16 weight rows and seven 16-token columns. Q4_K nibbles
@@ -9381,7 +9700,10 @@ __device__ __forceinline__ void zinc_gemm_q45k_experts_grouped_i8(
 //   once per K plane;
 // - the min term, the sum over groups of (-dmin * m)[row][g] * s[token][g],
 //   is a product of F16 operands, so it runs as one F16 WMMA per 128 K
-//   instead of an FMA per output and group.
+//   instead of an FMA per output and group;
+// - an expert's routes fill a prefix of its last tile (build_expert_order_
+//   padded), so 16-route fragments past the last route are skipped: about a
+//   third of 64-route tiles are padding at Qwen4's 2048-token chunks.
 // Block = 256 threads.
 template <unsigned NFRAG, bool V2 = false>
 __device__ __forceinline__ void zinc_gemm_q4k_experts_grouped_i8_direct(
@@ -9397,6 +9719,9 @@ __device__ __forceinline__ void zinc_gemm_q4k_experts_grouped_i8_direct(
     const unsigned INV = 0xFFFFFFFFu;
     __shared__ __align__(16) int Btile[BT * B_STRIDE];
     __shared__ __align__(16) half2 Adm[BM * 8u];
+    // V2: the scale half of Adm as F32, group-major ([g][row]), so that a
+    // lane's eight accumulator rows are two 16-byte loads, unconverted.
+    __shared__ __align__(16) float AdX[V2 ? 8u * BM : 4u];
 
     const unsigned expert = tile_expert[blockIdx.y];
     if (expert == INV) return;
@@ -9421,24 +9746,35 @@ __device__ __forceinline__ void zinc_gemm_q4k_experts_grouped_i8_direct(
     const unsigned row = m0 + wr;
     const unsigned wk = (lane >> 4) * 4u;
 
+    // Fragments holding at least one route (V2); the rest are skipped.
+    unsigned nf = NFRAG;
+    if constexpr (V2 && NFRAG > 1u) {
+        nf = 1u;
+        #pragma unroll
+        for (unsigned j = 1u; j < NFRAG; ++j) nf += order[t0 + j * 16u] != INV ? 1u : 0u;
+        nf = __builtin_amdgcn_readfirstlane(nf);
+    }
+
     // V2: each thread's activation-staging sources, the same in every K
-    // plane (word offset within a plane, or INV).
-    constexpr unsigned NST = (NFRAG * 16u * 36u + 255u) / 256u;
+    // plane: 16-byte pieces of the 144-byte token rows (piece offset within
+    // a plane, or INV for a padding route or past the tile).
+    constexpr unsigned ROWU = B_STRIDE / 4u;
+    constexpr unsigned NST = (NFRAG * 16u * ROWU + 255u) / 256u;
     unsigned soff[V2 ? NST : 1u];
     if constexpr (V2) {
         #pragma unroll
         for (unsigned i = 0; i < NST; ++i) {
             const unsigned l = i * 256u + tid;
             soff[i] = INV;
-            if (l < BT * B_STRIDE) {
-                const unsigned local_t = l / B_STRIDE;
-                const unsigned word = l - local_t * B_STRIDE;
+            if (l < BT * ROWU) {
+                const unsigned local_t = l / ROWU;
+                const unsigned unit = l - local_t * ROWU;
                 const unsigned packed = order[t0 + local_t];
                 if (packed != INV) {
                     const unsigned tok = packed >> 16;
                     const unsigned slot = packed & 0xFFFFu;
                     const unsigned src_row = pc.route_stride != 0u ? tok * pc.route_stride + slot : tok;
-                    soff[i] = src_row * B_STRIDE + word;
+                    soff[i] = src_row * ROWU + unit;
                 }
             }
         }
@@ -9476,24 +9812,32 @@ __device__ __forceinline__ void zinc_gemm_q4k_experts_grouped_i8_direct(
                 const unsigned char* mn8 = (const unsigned char*)&mn32;
                 #pragma unroll
                 for (unsigned si = 0u; si < 4u; ++si) {
-                    Adm[sr * 8u + ksc * 4u + si] = __hmul2(
-                        dm, __floats2half2_rn((float)sc8[si], -(float)mn8[si]));
+                    const half2 v = __hmul2(dm, __floats2half2_rn((float)sc8[si], -(float)mn8[si]));
+                    Adm[sr * 8u + ksc * 4u + si] = v;
+                    if constexpr (V2) AdX[(ksc * 4u + si) * BM + sr] = __low2float(v);
                 }
             } else {
                 #pragma unroll
-                for (unsigned si = 0u; si < 4u; ++si)
+                for (unsigned si = 0u; si < 4u; ++si) {
                     Adm[sr * 8u + ksc * 4u + si] = __floats2half2_rn(0.0f, 0.0f);
+                    if constexpr (V2) AdX[(ksc * 4u + si) * BM + sr] = 0.0f;
+                }
             }
         }
 
         #pragma unroll
         for (int ah = 0; ah < 2; ++ah) {
             if constexpr (V2) {
-                const int* plane = (const int*)A_q8 + (size_t)(sb * 2u + (unsigned)ah) * pc.T * B_STRIDE;
+                // Every load is issued before the first store. Padding pieces
+                // read the plane's first piece and store zeros.
+                const uint4* plane = (const uint4*)A_q8 + (size_t)(sb * 2u + (unsigned)ah) * pc.T * ROWU;
+                uint4 piece[NST];
+                #pragma unroll
+                for (unsigned i = 0; i < NST; ++i) piece[i] = plane[soff[i] != INV ? soff[i] : 0u];
                 #pragma unroll
                 for (unsigned i = 0; i < NST; ++i) {
                     const unsigned l = i * 256u + tid;
-                    if (l < BT * B_STRIDE) Btile[l] = soff[i] != INV ? plane[soff[i]] : 0;
+                    if (l < BT * ROWU) ((uint4*)Btile)[l] = soff[i] != INV ? piece[i] : make_uint4(0u, 0u, 0u, 0u);
                 }
             } else
             #pragma unroll
@@ -9544,6 +9888,7 @@ __device__ __forceinline__ void zinc_gemm_q4k_experts_grouped_i8_direct(
                 };
                 #pragma unroll
                 for (unsigned jt = 0; jt < NFRAG; ++jt) {
+                    if (jt >= nf) break;
                     const unsigned at = jt * 16u + (lane & 15u);
                     const unsigned ak = (lane >> 4) * 4u;
                     const zinc_direct_i32x2_t* bp = (const zinc_direct_i32x2_t*)(
@@ -9551,15 +9896,29 @@ __device__ __forceinline__ void zinc_gemm_q4k_experts_grouped_i8_direct(
                     const zinc_direct_i32x2_t bv0 = bp[0];
                     const zinc_direct_i32x2_t bv1 = bp[1];
                     const float2 dsB = __half22float2(Bds[at * B_STRIDE + (unsigned)ag]);
+                    // V2: the dot products start from the bits of 1.5 * 2^23, so each
+                    // result reads as that float plus the product (|dot| <= 32 * 15 *
+                    // 128 < 2^22), and an exact subtraction, which dual-issues, takes
+                    // the place of the integer conversion.
+                    constexpr int MAGIC = 0x4B400000;
                     zinc_direct_i32x8_t ci = {};
+                    if constexpr (V2) ci = (zinc_direct_i32x8_t){ MAGIC, MAGIC, MAGIC, MAGIC, MAGIC, MAGIC, MAGIC, MAGIC };
                     ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, av0, true, bv0, ci, true);
                     ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, av1, true, bv1, ci, true);
                     const int* cv = (const int*)&ci;
+                    float ax[8];
+                    if constexpr (V2) {
+                        const float4* axp = (const float4*)(AdX + g * BM + wid * 16u + (lane >> 4) * 8u);
+                        const float4 x0 = axp[0], x1 = axp[1];
+                        ax[0] = x0.x; ax[1] = x0.y; ax[2] = x0.z; ax[3] = x0.w;
+                        ax[4] = x1.x; ax[5] = x1.y; ax[6] = x1.z; ax[7] = x1.w;
+                    }
                     #pragma unroll
                     for (int l = 0; l < 8; ++l) {
                         const unsigned ri = wid * 16u + (lane >> 4) * 8u + (unsigned)l;
-                        const float2 dmA = __half22float2(Adm[ri * 8u + g]);
-                        accum[jt * 8u + (unsigned)l] += dmA.x * dsB.x * (float)cv[l];
+                        const float2 dmA = V2 ? make_float2(ax[l], 0.0f) : __half22float2(Adm[ri * 8u + g]);
+                        const float dot = V2 ? __int_as_float(cv[l]) - 12582912.0f : (float)cv[l];
+                        accum[jt * 8u + (unsigned)l] += dmA.x * dsB.x * dot;
                         if constexpr (!V2) accum[jt * 8u + (unsigned)l] += dmA.y * dsB.y;
                     }
                 }
@@ -9576,6 +9935,7 @@ __device__ __forceinline__ void zinc_gemm_q4k_experts_grouped_i8_direct(
                 }
                 #pragma unroll
                 for (unsigned jt = 0; jt < NFRAG; ++jt) {
+                    if (jt >= nf) break;
                     zinc_v2_h8 bm = {};
                     if (lane < 16u) {
                         #pragma unroll
@@ -14483,6 +14843,35 @@ extern "C" __global__ void qwen4_hc_lo(float* lo, float* act, Qwen4HcPush pc) {
     const float v = *p * (1.0f / (float)pc.hc);
     if (j < pc.rank) act[t * pc.rank + j] = v / (1.0f + expf(-v));
     else *p = v;
+}
+
+// splitk_reduce of the hc down projection's K-slice partials (when parts > 0;
+// otherwise lo already holds the sums), then qwen4_hc_lo, with the low-rank
+// activations also written as F16 (f32_to_f16's conversion) for the up-mix
+// GEMM. lo, act and act16 end bit for bit as the three kernels leave them.
+// P = [parts][T * stride]. grid = (ceil(stride / 256), T), block = 256.
+struct Qwen4HcLoF16Push { unsigned hc, rank, stride, parts, n_tot; };
+extern "C" __global__ void qwen4_hc_lo_f16(const float* P, float* lo, float* act, half* act16, Qwen4HcLoF16Push pc) {
+    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= pc.stride) return;
+    const size_t t = blockIdx.y;
+    float* p = lo + t * pc.stride + j;
+    float sum;
+    if (pc.parts > 0u) {
+        sum = 0.0f;
+        for (unsigned z = 0; z < pc.parts; ++z) sum += P[(size_t)z * pc.n_tot + t * pc.stride + j];
+    } else {
+        sum = *p;
+    }
+    const float v = sum * (1.0f / (float)pc.hc);
+    if (j < pc.rank) {
+        const float a = v / (1.0f + expf(-v));
+        act[t * pc.rank + j] = a;
+        act16[t * pc.rank + j] = zinc_f32_stored_to_f16(a);
+        if (pc.parts > 0u) *p = sum;
+    } else {
+        *p = v;
+    }
 }
 
 // mixed[t][i] = mean_s(xn[t][s*n+i] * sigmoid(gate[t][s*n+i])). Also clears the
