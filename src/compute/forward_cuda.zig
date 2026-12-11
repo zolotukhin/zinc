@@ -2598,7 +2598,10 @@ pub const ForwardCuda = struct {
             try bounded_prefill.fit(self, @min(@as(u32, @intCast(tokens.len)), requested, rocm_memory_chunk), ensureBatch)
         else if (self.q4 != null)
             // Qwen4's activations are large; shrink the chunk when VRAM is short.
-            try bounded_prefill.fit(self, @min(@as(u32, @intCast(tokens.len)), requested), ensureBatch)
+            // Size for the whole chunk even when this prompt is shorter: the fp16
+            // weight caches take free VRAM during the first prefill, and a short
+            // first request would leave a later long prompt a smaller chunk.
+            try bounded_prefill.fit(self, requested, ensureBatch)
         else
             requested;
         // The checkpoint omits Qwen4's PLE convolution history.
@@ -5428,13 +5431,15 @@ pub const ForwardCuda = struct {
         scratch.gate_scalar_e = try buffer.createBuffer(ctx, if (moe) T * f4 else f4);
         scratch.padded_order = try buffer.createBuffer(ctx, if (moe) @max(@as(u32, 1), T * nu + 64 * d.n_experts) * @sizeOf(u32) else f4);
         scratch.tile_expert = try buffer.createBuffer(ctx, if (moe) @max(@as(u32, 1), (T * nu >> 4) + d.n_experts + 2) * @sizeOf(u32) else f4);
-        self.batch = scratch;
         // Qwen4's hyper-connection activations grow with the same chunk, so
-        // bounded_prefill.fit sizes both.
+        // bounded_prefill.fit sizes both. Grow them before publishing the new
+        // scratch: if they run out of memory the errdefer above frees it, and
+        // self.batch must not keep those handles for fit's smaller retry.
         if (self.q4) |*state| {
             _ = try state.batchScratch(ctx, T);
             try state.qsaScratch(ctx, T);
         }
+        self.batch = scratch;
         return &self.batch.?;
     }
 
