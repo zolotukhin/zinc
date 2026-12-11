@@ -2246,6 +2246,9 @@ const AcceleratorManager = struct {
     max_ctx: u32,
     inventory: accelerator_catalog.Inventory,
     current: ?*AcceleratorResources = null,
+    /// UNIX seconds when the server started, for `/health` uptime. No default:
+    /// the one constructor (runCudaServe) must set it.
+    started_at: i64,
     /// Every generation holds a shared lease until its channel has drained.
     /// Exclusive lifecycle operations therefore never release in-use weights.
     lifecycle: host_io.RwLock = .{},
@@ -2335,6 +2338,9 @@ const ServeGenerateCtx = struct {
     slot_ctx: u32,
     /// Model path for /v1/models endpoint (borrows config.model_path, lifetime spans server).
     model_path: ?[]const u8,
+    /// Why the request's `model` does not name the active model, if it does not.
+    /// Reported only after the body validates, as the Vulkan server orders it.
+    model_error: ?[]const u8,
 };
 
 /// Context a ROCm/CUDA run gets without `-c`: the catalog default for models
@@ -2377,6 +2383,7 @@ fn runCudaServe(device: *cuda_device_mod.CudaDevice, initial_path: []const u8, c
         .device = device,
         .config = config,
         .max_ctx = max_ctx,
+        .started_at = host_io.timestamp(),
         .inventory = try accelerator_catalog.Inventory.init(allocator, initial_path, .{
             .bytes = device.totalMemory(),
             .profile = nativeGpuProfile(device, &arch_buf),
@@ -2421,8 +2428,7 @@ const ServeReqBody = struct {
     max_tokens: ?u32 = null,
     max_completion_tokens: ?u32 = null,
     n_predict: ?u32 = null,
-    /// Preserve the original SSE default when omitted; explicit false selects
-    /// the OpenAI-compatible non-streaming response used by benchmark clients.
+    /// Omitted means one JSON response, as in OpenAI's API (see serveStreams).
     stream: ?bool = null,
     /// Expose model reasoning in a `<think>` envelope when the template has a
     /// structured internal channel (including Muse Glimmer's ATEM protocol).
@@ -2463,10 +2469,47 @@ fn acceleratorInfo(model_id: ?[]const u8, context_length: u32) !capabilities_mod
     return value;
 }
 
-fn buildCudaServeHealthJson(allocator: std.mem.Allocator, model_path: ?[]const u8, context_length: u32, capability: anytype) ![]u8 {
+/// OpenAI clients get one JSON response unless they ask for `"stream": true`,
+/// as on the Vulkan server.
+///
+/// Deliberate client-visible change: native servers up to 0.2.0 streamed when
+/// `stream` was omitted. A client written against OpenAI's API (the contract
+/// this endpoint implements) expects JSON then, and the OpenAI API smoke fails
+/// on SSE. Clients that relied on the old default must send `"stream": true`;
+/// the 0.3.0 release notes and the ROCM.md / RUNNING_ZINC.md troubleshooting
+/// rows say so. A compatibility flag would keep the non-standard default alive.
+fn serveStreams(body: ServeReqBody) bool {
+    return body.stream orelse false;
+}
+
+test "native server replies with JSON unless a request asks to stream" {
+    const allocator = std.testing.allocator;
+    for ([_]struct { json: []const u8, streams: bool }{
+        .{ .json = "{\"prompt\":\"hi\"}", .streams = false },
+        .{ .json = "{\"prompt\":\"hi\",\"stream\":false}", .streams = false },
+        .{ .json = "{\"prompt\":\"hi\",\"stream\":true}", .streams = true },
+    }) |case| {
+        const parsed = try std.json.parseFromSlice(ServeReqBody, allocator, case.json, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try std.testing.expectEqual(case.streams, serveStreams(parsed.value));
+    }
+}
+
+/// Request load reported by the native server's `/health`, as the Vulkan
+/// server reports it.
+const ServeHealthLoad = struct {
+    active_requests: u32 = 0,
+    queued_requests: u32 = 0,
+    uptime_seconds: u64 = 0,
+};
+
+fn buildCudaServeHealthJson(allocator: std.mem.Allocator, model_path: ?[]const u8, context_length: u32, capability: anytype, load: ServeHealthLoad) ![]u8 {
     const value = try acceleratorInfo(model_path, context_length);
     return std.json.Stringify.valueAlloc(allocator, .{
         .status = "ok",
+        .active_requests = load.active_requests,
+        .queued_requests = load.queued_requests,
+        .uptime_seconds = load.uptime_seconds,
         .schema_version = value.schema_version,
         .build = value.build,
         .backend = value.backend,
@@ -2685,7 +2728,7 @@ test "MTP serving health and model discovery report the same runtime capability"
         .{ .supports_mtp = true, .default_enabled = false, .unavailable_reason = "" },
         .{ .supports_mtp = false, .default_enabled = false, .unavailable_reason = "MTP requires one request slot" },
     }) |capability| {
-        const health = try buildCudaServeHealthJson(allocator, "/fixtures/Qwen3.8-27B-Q4_K_M.gguf", 8192, capability);
+        const health = try buildCudaServeHealthJson(allocator, "/fixtures/Qwen3.8-27B-Q4_K_M.gguf", 8192, capability, .{ .active_requests = 1, .queued_requests = 2, .uptime_seconds = 3 });
         defer allocator.free(health);
         const models = try buildCudaServeModelsJson(allocator, "/fixtures/Qwen3.8-27B-Q4_K_M.gguf", 8192, true, capability);
         defer allocator.free(models);
@@ -2709,6 +2752,9 @@ test "MTP serving health and model discovery report the same runtime capability"
         try std.testing.expectEqualStrings("zinc", model.object.get("owned_by").?.string);
         try std.testing.expectEqual(@as(i64, 0), model.object.get("created").?.integer);
         try std.testing.expectEqual(@as(i64, 1), parsed_health.value.object.get("schema_version").?.integer);
+        inline for (.{ .{ "active_requests", 1 }, .{ "queued_requests", 2 }, .{ "uptime_seconds", 3 } }) |field| {
+            try std.testing.expectEqual(@as(i64, field[1]), parsed_health.value.object.get(field[0]).?.integer);
+        }
         try std.testing.expect(parsed_health.value.object.get("build") != null);
         try std.testing.expect(parsed_health.value.object.get("capabilities").?.object.get("browser_ui").?.bool == (capabilities_mod.currentBackend() != .cuda));
         try std.testing.expect(std.mem.indexOf(u8, health, "/fixtures/") == null);
@@ -2745,7 +2791,7 @@ test "accelerator model discovery preserves reload candidates after unload and r
             try std.testing.expect(model.get("path") == null);
         }
     }
-    const idle = try buildCudaServeHealthJson(allocator, null, 0, TestServeMtpCapability{ .supports_mtp = false, .default_enabled = false, .unavailable_reason = "No model is loaded." });
+    const idle = try buildCudaServeHealthJson(allocator, null, 0, TestServeMtpCapability{ .supports_mtp = false, .default_enabled = false, .unavailable_reason = "No model is loaded." }, .{});
     defer allocator.free(idle);
     var parsed_idle = try std.json.parseFromSlice(std.json.Value, allocator, idle, .{});
     defer parsed_idle.deinit();
@@ -3009,7 +3055,12 @@ fn handleServeConn(ctx: *ServeConnCtx) void {
                 return;
             }
         }
-        const body = buildCudaServeHealthJson(ctx.allocator, active_id, active_context, capability) catch {
+        const counts: cuda_serve_mod.ServeEngine.RequestCounts = if (current) |resource| resource.engine.?.requestCounts() else .{ .active = 0, .queued = 0 };
+        const body = buildCudaServeHealthJson(ctx.allocator, active_id, active_context, capability, .{
+            .active_requests = counts.active,
+            .queued_requests = counts.queued,
+            .uptime_seconds = @intCast(@max(host_io.timestamp() - manager.started_at, 0)),
+        }) catch {
             conn.sendError(500, "server_error", "Failed to describe runtime capability") catch {};
             return;
         };
@@ -3053,10 +3104,6 @@ fn handleServeConn(ctx: *ServeConnCtx) void {
         return;
     };
     defer parsed_model.deinit();
-    if (acceleratorModelRequestError(parsed_model.value.model, resource.entry.id, resource.entry.path)) |message| {
-        conn.sendError(409, "model_changed", message) catch {};
-        return;
-    }
     var active = ServeGenerateCtx{
         .engine = resource.engine.?,
         .tokenizer = resource.tokenizer.?,
@@ -3065,6 +3112,7 @@ fn handleServeConn(ctx: *ServeConnCtx) void {
         .default_max = manager.config.max_tokens,
         .slot_ctx = resource.slot_ctx,
         .model_path = resource.entry.path,
+        .model_error = acceleratorModelRequestError(parsed_model.value.model, resource.entry.id, resource.entry.path),
     };
     const is_chat = std.mem.eql(u8, req.path, "/v1/chat/completions");
     handleServeGenerate(&active, &conn, req.body, is_chat) catch |err| log.warn("serve request failed: {s}", .{@errorName(err)});
@@ -3090,7 +3138,7 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
     // ── Build the prompt token ids ───────────────────────────────────────────
     var prompt_tokens: []u32 = undefined;
     var owns_tokens = false;
-    const stream_response = parsed.value.stream orelse true;
+    const stream_response = serveStreams(parsed.value);
     var enable_thinking = parsed.value.enable_thinking;
     var tools_active = false;
     var chat_request: ?routes_mod.ParsedChatRequest = null;
@@ -3166,6 +3214,13 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
     }
     defer if (owns_tokens) allocator.free(prompt_tokens);
 
+    // A malformed body has had its 400 above, whatever model it names; only a
+    // valid request learns that its model is not the active one.
+    if (ctx.model_error) |message| {
+        try conn.sendError(409, "model_changed", message);
+        return;
+    }
+
     const template_kind = ctx.tokenizer.detectTemplateKind();
     const structured_chat = is_chat and !ctx.debug_ids and
         (template_kind == .atem or template_kind == .openai_moe or template_kind == .inkling2);
@@ -3212,12 +3267,20 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
     }
 
     if (stream_response) {
+        var opened = true;
         conn.sendSseStart() catch {
+            opened = false;
+        };
+        // OpenAI chat streams open with the assistant role before any content.
+        if (opened and is_chat) conn.writeSseEvent(serve_role_chunk) catch {
+            opened = false;
+        };
+        if (!opened) {
             // Client gone before headers — still drain the engine so it frees the slot.
             ctx.engine.cancel(&chan);
             drainQuietly(ctx.engine, &chan);
             return;
-        };
+        }
     }
 
     var buf: [32]u32 = undefined;
@@ -3477,14 +3540,18 @@ fn parseTokenIdList(allocator: std.mem.Allocator, text: []const u8) ![]u32 {
     return list.toOwnedSlice(allocator);
 }
 
-/// Format one OpenAI-style streaming chunk carrying a single token's text.
+/// First chunk of a native chat stream: the assistant role, as OpenAI sends it.
+const serve_role_chunk = "{\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"zinc\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}";
+
+/// Format one OpenAI-style streaming chunk carrying a single token's text,
+/// with the same identity fields as the final chunk (buildCudaServeFinishJson).
 fn formatChunkJson(buf: []u8, text: []const u8, is_chat: bool) ![]const u8 {
     var esc: [2048]u8 = undefined;
     const escaped = jsonEscape(&esc, text);
     if (is_chat) {
-        return std.fmt.bufPrint(buf, "{{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{s}\"}}}}]}}", .{escaped});
+        return std.fmt.bufPrint(buf, "{{\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"zinc\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{s}\"}},\"finish_reason\":null}}]}}", .{escaped});
     }
-    return std.fmt.bufPrint(buf, "{{\"choices\":[{{\"index\":0,\"text\":\"{s}\"}}]}}", .{escaped});
+    return std.fmt.bufPrint(buf, "{{\"id\":\"cmpl-zinc\",\"object\":\"text_completion\",\"created\":0,\"model\":\"zinc\",\"choices\":[{{\"index\":0,\"text\":\"{s}\",\"finish_reason\":null}}]}}", .{escaped});
 }
 
 fn writeServeContent(conn: *http_mod.Connection, text: []const u8, is_chat: bool) !void {
@@ -3556,6 +3623,18 @@ test "accelerator SSE content preserves control bytes and Unicode through JSON" 
     defer parsed.deinit();
     const content = parsed.value.object.get("choices").?.array.items[0].object.get("delta").?.object.get("content").?.string;
     try std.testing.expectEqualStrings(text, content);
+    // Strict OpenAI clients check every chunk's identity, not just the last.
+    try std.testing.expectEqualStrings("chat.completion.chunk", parsed.value.object.get("object").?.string);
+    try std.testing.expectEqualStrings("chatcmpl-zinc", parsed.value.object.get("id").?.string);
+    var raw_buf: [2048]u8 = undefined;
+    const raw = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, try formatChunkJson(&raw_buf, "x", false), .{});
+    defer raw.deinit();
+    try std.testing.expectEqualStrings("text_completion", raw.value.object.get("object").?.string);
+    const role = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, serve_role_chunk, .{});
+    defer role.deinit();
+    try std.testing.expectEqualStrings("chat.completion.chunk", role.value.object.get("object").?.string);
+    try std.testing.expectEqualStrings("assistant", role.value.object.get("choices").?.array.items[0].object.get("delta").?.object.get("role").?.string);
+    try std.testing.expectEqualStrings("x", raw.value.object.get("choices").?.array.items[0].object.get("text").?.string);
     const escaped = try jsonEscapeAlloc(std.testing.allocator, text);
     defer std.testing.allocator.free(escaped);
     try std.testing.expect(std.mem.indexOf(u8, escaped, "\\u0000") != null);

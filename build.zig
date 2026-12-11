@@ -212,15 +212,34 @@ fn resolveBunExe(b: *std.Build) []const u8 {
     return "bun";
 }
 
-fn addBunDirToPath(b: *std.Build, run: *std.Build.Step.Run, bun_exe: []const u8) void {
-    if (!std.fs.path.isAbsolute(bun_exe)) return;
-    const bun_dir = std.fs.path.dirname(bun_exe) orelse return;
-    const old_path = b.graph.environ_map.get("PATH") orelse "";
-    const path = if (old_path.len == 0)
-        bun_dir
-    else
-        b.fmt("{s}:{s}", .{ bun_dir, old_path });
-    run.setEnvironmentVariable("PATH", path);
+/// Run `argv` from the caller's current environment plus `vars` ("KEY=value").
+///
+/// Zig 0.17 reuses a cached configure phase keyed on `-D` options only, and
+/// `Run.setEnvironmentVariable` copies the environment that configure saw. A
+/// later `ZINC_QWEN38_27B_MODEL=... zig build test` would then run Bun with the
+/// old environment and silently skip the tests that variable enables. A step
+/// without environment overrides inherits the live environment, so the
+/// overrides go through env(1) instead. The Bun directory is prepended to the
+/// live PATH for tests that start `bun` by name.
+///
+/// Every value reaches env(1) as its own argv element through `"$@"`; the
+/// shell never word-splits or expands them. Hosts without /bin/sh keep the
+/// configure-time environment.
+fn addLiveEnvCommand(b: *std.Build, bun_exe: []const u8, vars: []const []const u8, argv: []const []const u8) *std.Build.Step.Run {
+    if (b.graph.host.result.os.tag == .windows) {
+        const run = b.addSystemCommand(argv);
+        for (vars) |pair| {
+            const eq = std.mem.indexOfScalar(u8, pair, '=') orelse @panic("addLiveEnvCommand vars are KEY=value");
+            run.setEnvironmentVariable(pair[0..eq], pair[eq + 1 ..]);
+        }
+        return run;
+    }
+    const bun_dir = if (std.fs.path.isAbsolute(bun_exe)) std.fs.path.dirname(bun_exe) orelse "" else "";
+    const script = "if [ -n \"$1\" ]; then PATH=\"$1${PATH:+:$PATH}\"; export PATH; fi; shift; exec env \"$@\"";
+    const run = b.addSystemCommand(&.{ "/bin/sh", "-c", script, "sh", bun_dir });
+    run.addArgs(vars);
+    run.addArgs(argv);
+    return run;
 }
 
 pub fn build(b: *std.Build) void {
@@ -1273,10 +1292,30 @@ pub fn build(b: *std.Build) void {
     // The default test target is CPU-only. Full mode includes model-loading
     // and live API smoke tests and must run on a dedicated GPU worker.
     const bun_exe = resolveBunExe(b);
+    const full_tests_var = if (full_tests) "ZINC_REQUIRE_FULL_TESTS=1" else "ZINC_REQUIRE_FULL_TESTS=0";
+    const bun_test_vars = [_][]const u8{
+        full_tests_var,
+        "ZINC_REQUIRE_STRUCT_LAYOUTS=1",
+        // Keep implement_metal.ts prompt tests deterministic under the outer
+        // optimization harness. Those tests construct Qwen/Gemma states directly,
+        // so parent-process model and metric env must not decide their branch.
+        "ZINC_MODEL_ID=qwen36-35b-a3b-q4k-xl",
+        "ZINC_MODEL=",
+        "ZINC_METRIC_MODE=decode",
+        // Pin ZINC_TARGET_TOK_PER_SEC to the implement_metal.ts default (50)
+        // so the harness's parent-process value (e.g. 26) does not leak into
+        // the buildPrompt unit tests in loops/implement_metal.test.ts, which
+        // rely on tokPerSec=36 falling under target to render the "below
+        // target" diagnosis (samples list + variance warning). Without this,
+        // two tests ("includes benchmark samples in diagnosis", "warns when
+        // benchmark samples are too noisy for direction") fail with a
+        // "TARGET REACHED" prompt instead.
+        "ZINC_TARGET_TOK_PER_SEC=50",
+    };
     const run_bun_tests = if (full_tests)
-        b.addSystemCommand(&.{ bun_exe, "test" })
+        addLiveEnvCommand(b, bun_exe, &bun_test_vars, &.{ bun_exe, "test" })
     else
-        b.addSystemCommand(&.{
+        addLiveEnvCommand(b, bun_exe, &bun_test_vars, &.{
             bun_exe,                              "test",
             "loops/",                             "tools/",
             "site/src/",                          "tests/chat_ui_markdown.test.ts",
@@ -1284,29 +1323,10 @@ pub fn build(b: *std.Build) void {
             "tests/chat_ui_highlighting.test.ts", "tests/mtp_ui_propagation.test.ts",
         });
     run_bun_tests.setCwd(b.path("."));
-    addBunDirToPath(b, run_bun_tests, bun_exe);
-    run_bun_tests.setEnvironmentVariable("ZINC_REQUIRE_FULL_TESTS", if (full_tests) "1" else "0");
-    run_bun_tests.setEnvironmentVariable("ZINC_REQUIRE_STRUCT_LAYOUTS", "1");
-    // Keep implement_metal.ts prompt tests deterministic under the outer
-    // optimization harness. Those tests construct Qwen/Gemma states directly,
-    // so parent-process model and metric env must not decide their branch.
-    run_bun_tests.setEnvironmentVariable("ZINC_MODEL_ID", "qwen36-35b-a3b-q4k-xl");
-    run_bun_tests.setEnvironmentVariable("ZINC_MODEL", "");
-    run_bun_tests.setEnvironmentVariable("ZINC_METRIC_MODE", "decode");
-    // Pin ZINC_TARGET_TOK_PER_SEC to the implement_metal.ts default (50)
-    // so the harness's parent-process value (e.g. 26) does not leak into
-    // the buildPrompt unit tests in loops/implement_metal.test.ts, which
-    // rely on tokPerSec=36 falling under target to render the "below
-    // target" diagnosis (samples list + variance warning). Without this,
-    // two tests ("includes benchmark samples in diagnosis", "warns when
-    // benchmark samples are too noisy for direction") fail with a
-    // "TARGET REACHED" prompt instead.
-    run_bun_tests.setEnvironmentVariable("ZINC_TARGET_TOK_PER_SEC", "50");
 
-    const print_summary = b.addSystemCommand(&.{ bun_exe, "tools/print_test_summary.ts" });
+    // The summary reads the same live variables to report which smokes ran.
+    const print_summary = addLiveEnvCommand(b, bun_exe, &.{full_tests_var}, &.{ bun_exe, "tools/print_test_summary.ts" });
     print_summary.setCwd(b.path("."));
-    addBunDirToPath(b, print_summary, bun_exe);
-    print_summary.setEnvironmentVariable("ZINC_REQUIRE_FULL_TESTS", if (full_tests) "1" else "0");
     print_summary.step.dependOn(&run_unit_tests.step);
     print_summary.step.dependOn(&run_mtp_queue_tests.step);
     print_summary.step.dependOn(&run_zinc_rt_unit_tests.step);

@@ -331,6 +331,21 @@ pub const ServeEngine = struct {
         };
     }
 
+    pub const RequestCounts = struct { active: u32, queued: u32 };
+
+    /// Requests submitted and not yet finished, split into those still waiting
+    /// for a slot and those admitted. The registry and the scheduler's pending
+    /// FIFO are both guarded by `mutex`; slot state is never read here.
+    pub fn requestCounts(self: *ServeEngine) RequestCounts {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const in_flight: u32 = @intCast(self.registry.count());
+        // Every pending request is registered, so pending <= in_flight; the
+        // clamp keeps `active` from wrapping if that invariant ever breaks.
+        const queued: u32 = @intCast(@min(self.sched.pending.items.len, in_flight));
+        return .{ .active = in_flight - queued, .queued = queued };
+    }
+
     /// Deregister + free a finished request's channel. Call once `done`/`failed`
     /// has been observed and all tokens drained.
     pub fn finish(self: *ServeEngine, id: u64, chan: *ReqChannel) void {

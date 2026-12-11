@@ -105,7 +105,7 @@ const QsaLayer = struct {
     pooled: CudaBuffer,
 };
 
-/// QSA block selection (llama.cpp's `qwen4exp` k-pool indexer). A token at
+/// QSA block selection (the reference implementation's `qwen4exp` k-pool indexer). A token at
 /// position p sees the (p + 1) / kpool complete blocks before it and its
 /// incomplete tail. Once it sees more than `n_top` blocks, it attends only to
 /// the `n_top` that score highest, plus the tail. Allocated only when the
@@ -454,7 +454,7 @@ pub const State = struct {
         // ZINC_QWEN4_QSA=0 attends to every key (a diagnostic, not the model).
         if (kpool == 0 or !envOn("ZINC_QWEN4_QSA")) return null;
         // ZINC_QWEN4_QSA_TOP_K overrides the key budget, for validation against
-        // llama.cpp's --override-kv qwen4exp.attention.indexer.top_k=int:N.
+        // the reference implementation's --override-kv qwen4exp.attention.indexer.top_k=int:N.
         const top_k = if (host_io.getenv("ZINC_QWEN4_QSA_TOP_K")) |v| std.fmt.parseInt(u32, v, 10) catch layout.indexer_top_k else layout.indexer_top_k;
         if (top_k < kpool or top_k % kpool != 0) return error.InvalidQwen4Metadata;
         const n_top = top_k / kpool;

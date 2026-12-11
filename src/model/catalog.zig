@@ -321,7 +321,7 @@ pub const entries = [_]CatalogEntry{
     },
     // Community fine-tunes, kept for users who want them. They run on ROCm
     // only and are not benchmarked or recommended; their greedy output was
-    // checked against llama.cpp on the R9700.
+    // checked against the reference implementation on the R9700.
     .{
         .id = "qwen4-35b-a3b-abliterated-ud-q4k-m",
         .display_name = "Qwen4 35B-A3B Abliterated UD-Q4_K_M",

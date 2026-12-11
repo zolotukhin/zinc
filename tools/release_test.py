@@ -889,9 +889,12 @@ class ReleaseTest(unittest.TestCase):
         return archive
 
     def install(self, release_version="9.8.7", *args, **overrides):
+        # An empty DRM root makes detection independent of the host's GPUs;
+        # tests that exercise vendor detection pass their own.
         env = {**os.environ, "ZINC_VERSION": "v" + release_version,
                "ZINC_BASE_URL": (self.root / "release").as_uri(),
-               "ZINC_INSTALL_DIR": str(self.root / "installation"), "ZINC_BIN_DIR": str(self.root / "commands")}
+               "ZINC_INSTALL_DIR": str(self.root / "installation"), "ZINC_BIN_DIR": str(self.root / "commands"),
+               "ZINC_DRM_SYSFS_ROOT": str(self.root / "no-gpus")}
         env.pop("ZINC_BACKEND", None)
         env.update(overrides)
         return subprocess.run(["bash", str(ROOT / "scripts/install.sh"), *args], cwd=self.root,
@@ -2766,6 +2769,15 @@ class ReleaseSSHTest(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.root.chmod(0o700)
+        # The agent refuses root and checks that its directories belong to its
+        # own account. A root test run plays an unprivileged account by giving
+        # it the work root and log directory.
+        self.uid = os.getuid()
+        if self.uid == 0:
+            self.uid = 65534
+            (self.root / "logs").mkdir(mode=0o700)
+            for owned in (self.root, self.root / "logs"):
+                os.chown(owned, self.uid, -1)
         self.request = {"schema": release_ssh.SCHEMA, "mode": "candidate", "profile": "vulkan-intel-xe2",
                         "controller_run": 42, "controller_attempt": 1, "artifact_id": 7, "artifact_run": 42,
                         "validation_commit": COMMIT, "nonce": "a" * 64, "size_bytes": 10, "exercise_models": True}
@@ -2991,8 +3003,8 @@ class ReleaseSSHTest(unittest.TestCase):
         read_fd, write_fd = os.pipe()
         with os.fdopen(read_fd, "rb", buffering=0) as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
             writer.write(json.dumps(self.request).encode() + b"\n" + payload)
-            with patch.object(release_ssh.sys, "platform", "linux"), patch.object(release_ssh, "github_json", side_effect=self.metadata), \
-                    patch.object(release_ssh, "checkout_source") as checkout, self.assertRaisesRegex(ValueError, "ZIP digest differs"):
+            with patch.object(release_ssh.sys, "platform", "linux"), patch.object(release_ssh.os, "getuid", return_value=self.uid), \
+                    patch.object(release_ssh, "github_json", side_effect=self.metadata), patch.object(release_ssh, "checkout_source") as checkout, self.assertRaisesRegex(ValueError, "ZIP digest differs"):
                 release_ssh.agent(self.config, reader, io.BytesIO())
             checkout.assert_not_called()
 
@@ -3012,8 +3024,8 @@ class ReleaseSSHTest(unittest.TestCase):
         read_fd, write_fd = os.pipe()
         with os.fdopen(read_fd, "rb", buffering=0) as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
             writer.write(json.dumps(self.request).encode() + b"\n" + payload)
-            with patch.object(release_ssh.sys, "platform", "linux"), patch.object(release_ssh, "github_json", side_effect=self.metadata), \
-                    patch.object(release_ssh, "checkout_source", side_effect=checkout), patch.object(release_ssh, "cleanup_session", side_effect=cleanup) as cleaned:
+            with patch.object(release_ssh.sys, "platform", "linux"), patch.object(release_ssh.os, "getuid", return_value=self.uid), \
+                    patch.object(release_ssh, "github_json", side_effect=self.metadata), patch.object(release_ssh, "checkout_source", side_effect=checkout), patch.object(release_ssh, "cleanup_session", side_effect=cleanup) as cleaned:
                 release_ssh.agent(self.config, reader, result)
             cleaned.assert_called_once()
         reply = json.loads(result.getvalue())

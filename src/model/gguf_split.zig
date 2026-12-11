@@ -7,14 +7,14 @@
 //! header, then streams each part's tensor data straight into the merged file.
 //! No second copy of the model is staged on disk.
 //!
-//! llama.cpp's merge keeps the first part's metadata in order, except that it
+//! The reference implementation's merge keeps the first part's metadata in order, except that it
 //! rewrites `split.count` to 0 (so the output is not treated as a split) and
 //! that rewrite moves the key to the end. Tensors follow in part order; their
 //! offsets restart from 0 and each tensor's data is padded with zeros to the
 //! 32-byte alignment.
 const std = @import("std");
 
-/// GGUF data alignment. Splits written by llama.cpp do not set `general.alignment`.
+/// GGUF data alignment. Splits written by the reference implementation do not set `general.alignment`.
 pub const alignment: u64 = 32;
 const max_dims = 4;
 const max_array_depth = 4;
@@ -375,7 +375,7 @@ pub const PartCopier = struct {
 
 const TestTensor = struct { name: []const u8, dims: []const u64, type_id: u32 };
 
-/// Serialize a GGUF part with deterministic payload bytes (llama.cpp layout).
+/// Serialize a GGUF part with deterministic payload bytes (the reference implementation's layout).
 fn buildTestFile(allocator: std.mem.Allocator, kv_bytes: []const u8, n_kv: u64, tensors: []const TestTensor, fill: u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -465,7 +465,7 @@ test "split parts merge into llama-gguf-split's single-file layout" {
         .{ .name = "output_norm.weight", .dims = &.{7}, .type_id = 0 },
     };
 
-    // Part 0: the model metadata with split keys in llama.cpp's order.
+    // Part 0: the model metadata with split keys in the reference implementation's order.
     var kv0: std.ArrayList(u8) = .empty;
     defer kv0.deinit(a);
     try kvString(&kv0, a, "general.architecture", "qwen4exp");

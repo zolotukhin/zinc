@@ -109,7 +109,7 @@ pub const Tokenizer = struct {
     /// Byte-level BPE pretokenizer style for GPT-2/Qwen-family vocabularies.
     pretokenizer: Pretokenizer = .legacy,
     /// Look a whole pretokenized chunk up in the vocabulary before merging
-    /// (llama.cpp `ignore_merges`), as Qwen4 and Inkling 2 vocabularies expect.
+    /// (the reference implementation's `ignore_merges`), as Qwen4 and Inkling 2 vocabularies expect.
     ignore_merges: bool = false,
     /// Per-token flag from `tokenizer.ggml.token_type`: true for control,
     /// user-defined and unknown tokens, the only ones the reference tokenizer
@@ -2783,7 +2783,7 @@ test "initFromGGUF selects the named GPT pretokenizer and preserves the ASCII fa
         .{ .name = "llama4", .expected = .llama4 },
         .{ .name = "gpt-2", .expected = .gpt2 },
         .{ .name = "qwen35", .expected = .qwen35 },
-        // llama.cpp maps `qwen4` to the Qwen3.5 regex with ignore_merges.
+        // The reference implementation maps `qwen4` to the Qwen3.5 regex with ignore_merges.
         .{ .name = "qwen4", .expected = .qwen35, .ignore_merges = true },
         .{ .name = "unknown", .expected = .gpt2_ascii },
     };

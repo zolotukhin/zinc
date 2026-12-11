@@ -96,7 +96,12 @@ async function readStream(stream: ReadableStream<Uint8Array> | null): Promise<st
 }
 
 function parseFirstToken(output: string): number {
-  const match = output.match(/gen\[0\]: id=(\d+)/) ?? output.match(/decode\[0\]: token=(\d+)/);
+  // Vulkan logs gen[0] or decode[0]; the native ROCm/CUDA path logs the
+  // generated ids as one list ("Generated tokens (8): { 11751, 13, ... }").
+  const match =
+    output.match(/gen\[0\]: id=(\d+)/) ??
+    output.match(/decode\[0\]: token=(\d+)/) ??
+    output.match(/Generated tokens \(\d+\): \{ (\d+)/);
   assert(match, `Missing first-token line in output:\n${output.slice(0, 4000)}`);
   return Number(match[1]);
 }
