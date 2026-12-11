@@ -4086,8 +4086,13 @@ pub const ForwardCuda = struct {
         }
         // Causal attention for all T queries (block (head, t), seq_len = t+1).
         const attn = AttnBatchPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .T = T, .attn_scale_bits = 0, .sink_offset = L * d.n_head, .base_position = base_position };
+        const sparse_shape = qwen4_cuda.AttnShape{ .head_dim = d.head_dim, .n_head = d.n_head, .n_kv_head = d.n_kv_head, .scale_bits = attn.attn_scale_bits, .sink_offset = attn.sink_offset };
         if (!qsa and try self.verifyRowsAttention(&cmd, L, T, b, base_position)) {
             // Decode's attention, one row per verified token.
+        } else if (self.q4 != null and self.kv_format == .f32 and T >= envU32("ZINC_QSA_SPARSE_ATTN_MIN_T", 16) and
+            self.q4.?.sparseAttention(&cmd, &b.q, &self.kv_k[L], &self.kv_v[L], &self.sinks, &b.attn_out, sparse_shape, T, base_position, qsa))
+        {
+            // Recorded by sparseAttention: only the key blocks each tile's tokens see.
         } else if (qsa) {
             // Only the BLAS path applies the selection (init requires F32 KV and BLAS).
             if (!self.f32BlasAttention(&cmd, &b.q, &self.kv_k[L], &self.kv_v[L], &b.attn_out, attn, true)) {
