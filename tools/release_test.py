@@ -1258,7 +1258,7 @@ class ReleaseTest(unittest.TestCase):
                         "reference_agreement": release_lib.reference_agreement([{"tokens": 16, "near_ties": []} for _ in range(3)])}
             if profile["target"].endswith("vulkan"):
                 for model in models:
-                    if model["id"] == "qwen36-35b-a3b-q4k-xl":
+                    if model["id"] == release_lib.PREFILL_CANCELLATION_MODEL:
                         model["prefill_cancellation"] = {"passed": True, "recovery_ms": 1}
             report = {"schema_version": 1, "profile": profile["id"], "target": profile["target"], "family": profile["family"],
                       **{key: data[key] for key in ("version", "commit", "policy_sha256")},
@@ -1516,7 +1516,7 @@ class ReleaseTest(unittest.TestCase):
                       {"passed": True, "recovery_ms": True}, {"passed": True, "recovery_ms": -1},
                       {"passed": True, "recovery_ms": 10000}):
             data = json.loads(saved)
-            model = next(m for m in data["models"] if m["id"] == "qwen36-35b-a3b-q4k-xl")
+            model = next(m for m in data["models"] if m["id"] == release_lib.PREFILL_CANCELLATION_MODEL)
             model["prefill_cancellation"] = proof
             write_json(path, data)
             with self.subTest(proof=proof), self.assertRaisesRegex(ValueError, "active-prefill cancellation"):

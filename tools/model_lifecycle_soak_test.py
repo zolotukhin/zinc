@@ -280,7 +280,9 @@ class LifecycleTests(unittest.TestCase):
         from release_lib import policy
         root = Path(__file__).resolve().parent.parent
         data = json.loads((root / 'site/public/zinc/validation/model-lifecycle-development-2026-11-18.json').read_text())
-        frozen = policy()
+        # The evidence predates the 2026-12-10 catalog change; check it
+        # against the release policy it was recorded under.
+        frozen = policy(root / 'tools/fixtures/release-targets-2026-12-10.json')
         self.assertIs(data['candidate_certified'], False)
         self.assertEqual(data['model_sha256'], {m['id']: m['sha256'] for m in frozen['models']})
         before, after, native = data['attempts']

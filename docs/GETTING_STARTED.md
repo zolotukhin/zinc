@@ -99,7 +99,12 @@ This lists models tested for the detected GPU profile and estimated to fit its
 memory. For the full catalog, use `zinc model list --all`; for scripts, use
 `zinc model list --json`.
 
-For a first chat on the RX 9070 XT or Radeon AI PRO R9700, choose
+On a 32 GB Radeon AI PRO R9700 with a HIP build from `main`, choose
+**Qwen4 35B-A3B Q4_K_M** (`qwen4-35b-a3b-q4k-m`), ZINC's main model. It is a
+34.9 GB download and defaults to a 64K context;
+[setup and limits](ROCM.md#qwen4-35b-a3b). The v0.2.0 archives predate it.
+
+With the v0.2.0 archive, or on the 16 GB RX 9070 XT, choose
 **Inkling 2 Mini Q4_0** when it appears in your supported list.
 
 ```bash
@@ -202,6 +207,7 @@ Run these steps on the GPU host. This flow targets the published Linux build.
 - [Start the API and connect an app](RUNNING_ZINC.md#start-the-api) on any backend.
 - Connect [OpenClaw](OPENCLAW.md) or [OpenCode](OPENCODE.md) with their standalone helpers.
 - [Choose another model or use an existing GGUF](RUNNING_ZINC.md#models-and-cache).
+- [Run Qwen4 35B-A3B on AMD RDNA4](RUNNING_ZINC.md#qwen4-35b-a3b-on-amd-rdna4).
 - [Run Inkling 2 Mini on AMD RDNA4](RUNNING_ZINC.md#inkling-2-mini-on-amd-rdna4).
 
 ## Upgrade or roll back

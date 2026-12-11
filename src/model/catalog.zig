@@ -16,6 +16,13 @@ pub const CatalogStatus = enum {
 /// Runtime backend scope for a catalog model, independent of its GPU profile.
 pub const CatalogBackend = enum { vulkan, metal, cuda, rocm };
 
+/// One pinned upstream file: a split GGUF part or a companion GGUF.
+pub const DownloadArtifact = struct {
+    url: []const u8,
+    sha256: []const u8,
+    size_bytes: u64,
+};
+
 /// A single managed-model entry describing its identity, download location,
 /// hardware requirements, and tested GPU profiles.
 pub const CatalogEntry = struct {
@@ -50,7 +57,18 @@ pub const CatalogEntry = struct {
     /// Scope the recorded GPU qualification to one backend when necessary.
     /// A board's Vulkan qualification does not imply ROCm support.
     tested_backend: ?CatalogBackend = null,
+    /// Upstream split parts (`*-0000i-of-0000N.gguf`), in order. `zinc model
+    /// pull` merges them into one `model.gguf` exactly as `llama-gguf-split
+    /// --merge` writes it, so `sha256` and `size_bytes` describe the merged
+    /// file; `download_url` names the first part. Empty for single files.
+    split_parts: []const DownloadArtifact = &.{},
+    /// A NextN/MTP draft block published as its own GGUF. It is installed
+    /// beside the model as `mtp.gguf` and attached when the model loads.
+    mtp_sidecar: ?DownloadArtifact = null,
 };
+
+/// File name of an installed entry's `mtp_sidecar`, beside `model.gguf`.
+pub const mtp_sidecar_file_name = "mtp.gguf";
 
 /// VRAM-fit assessment for a catalog entry against a specific GPU budget.
 pub const FitState = enum {
@@ -146,35 +164,6 @@ pub const entries = [_]CatalogEntry{
         .status = .supported,
         .tested_profiles = &.{"amd-rdna4-16gb"},
         .tested_backend = .rocm,
-    },
-    .{
-        .id = "qwen36-35b-a3b-q4k-xl",
-        .display_name = "Qwen3.6 35B-A3B UD Q4_K_XL",
-        .release_date = "2026-04-15",
-        .family = "qwen3.6",
-        .format = "gguf",
-        .quantization = "UD-Q4_K_XL",
-        .file_name = "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
-        .homepage_url = "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF",
-        .download_url = "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/a483e9e6cbd595906af30beda3187c2663a1118c/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf?download=true",
-        .sha256 = "707a55a8a4397ecde44de0c499d3e68c1ad1d240d1da65826b4949d1043f4450",
-        .size_bytes = 22_360_456_160,
-        .required_vram_bytes = 23_106_019_926,
-        // 35B-A3B: same architecture as Qwen3.5; ≈ 18 GiB of offloadable experts.
-        .offloadable_vram_bytes = 18 * 1024 * 1024 * 1024,
-        .default_context_length = 4096,
-        // Raw completion is validated on Intel/RDNA/Metal. The model exposes
-        // the Qwen thinking scaffold; chat is still not the recommended default
-        // workflow for this MoE pack because short direct prompts can be brittle.
-        .recommended_for_chat = false,
-        .thinking_stable = true,
-        .status = .supported,
-        .tested_profiles = &.{
-            "amd-rdna4-32gb",
-            apple_silicon_profile,
-            "intel-arc",
-            nvidia_cuda_profile,
-        },
     },
     .{
         .id = "qwen36-27b-q4k-m",
@@ -293,6 +282,58 @@ pub const entries = [_]CatalogEntry{
         .thinking_stable = true,
         .status = .supported,
         .tested_profiles = &.{ "amd-rdna4-32gb", "amd-rdna4-16gb" },
+    },
+    // Not in config/release/targets.json: a release policy model pins one
+    // upstream file whose LFS sha256 and size are the qualified bytes
+    // (`release.py upstream_check`), and this model's merged file has no
+    // upstream counterpart. Qualifying it in releases needs policy support
+    // for split parts and a sidecar first.
+    .{
+        .id = "qwen4-35b-a3b-q4k-m",
+        .display_name = "Qwen4 35B-A3B Q4_K_M",
+        .release_date = "2026-12-03",
+        .family = "qwen4",
+        .format = "gguf",
+        .quantization = "Q4_K_M",
+        .file_name = "Qwen4-35B-A3B-Q4_K_M.gguf",
+        .homepage_url = "https://huggingface.co/Qwen/Qwen4-35B-A3B",
+        .download_url = qwen4_35b_parts[0].url,
+        // The merged file, as llama-gguf-split --merge writes it.
+        .sha256 = "ba9bb68792a0fbe7217234c00dd7b81bd7254da29b19d282a0641cffbbf163a0",
+        .size_bytes = 32_897_838_240,
+        // Peak with the MTP sidecar at the default context, measured on the R9700.
+        .required_vram_bytes = 31 * 1024 * 1024 * 1024,
+        // Hermes Agent needs 64,000 tokens; a 59K-token prompt peaks at 30.5 GiB.
+        .default_context_length = 65536,
+        .recommended_for_chat = true,
+        .thinking_stable = true,
+        .status = .supported,
+        .tested_profiles = &.{"amd-rdna4-32gb"},
+        .tested_backend = .rocm,
+        .split_parts = &qwen4_35b_parts,
+        .mtp_sidecar = .{
+            .url = "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/mtp-Qwen4-35B-A3B-Q8_0.gguf?download=true",
+            .sha256 = "26cf4dec3de9cbca3ed3f5a72278b091f86ab90320d4eaffc2b1557b744f7eb2",
+            .size_bytes = 2_006_806_176,
+        },
+    },
+};
+
+const qwen4_35b_parts = [_]DownloadArtifact{
+    .{
+        .url = "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf?download=true",
+        .sha256 = "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c",
+        .size_bytes = 10_948_032,
+    },
+    .{
+        .url = "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf?download=true",
+        .sha256 = "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634",
+        .size_bytes = 27_989_660_224,
+    },
+    .{
+        .url = "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf?download=true",
+        .sha256 = "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7",
+        .size_bytes = 4_897_230_240,
     },
 };
 
@@ -439,6 +480,14 @@ pub fn supportsProfileForBackend(entry: CatalogEntry, profile: []const u8, backe
         (supportsProfile(entry, profile) or rocm16GbContext(entry, profile, backend) != null);
 }
 
+/// Context a native (ROCm/CUDA) runtime gives this entry when the operator
+/// sets none: the entry's own default for models qualified with one (Inkling 2
+/// Mini, Qwen4), else null for the runtime's 2,048-token default.
+pub fn nativeDefaultContext(entry: CatalogEntry) ?u32 {
+    if (std.mem.eql(u8, entry.family, "inkling2") or std.mem.eql(u8, entry.family, "qwen4")) return entry.default_context_length;
+    return null;
+}
+
 pub fn rocm16GbContext(entry: CatalogEntry, profile: []const u8, backend: CatalogBackend) ?u32 {
     if (backend != .rocm or !std.mem.eql(u8, profile, "amd-rdna4-16gb")) return null;
     return entry.rocm_16gb_context_length;
@@ -509,6 +558,7 @@ pub fn ggufArchForFamily(family: []const u8) ?[]const u8 {
         .{ "mamba", "mamba" },
         .{ "jamba", "jamba" },
         .{ "inkling2", @import("inkling.zig").architecture },
+        .{ "qwen4", @import("qwen4.zig").architecture },
     };
     inline for (families) |pair| {
         if (std.mem.eql(u8, family, pair[0])) return pair[1];
@@ -553,13 +603,16 @@ test "find returns known entry" {
 }
 
 test "find returns known qwen3.6 entry" {
-    const entry = find("qwen36-35b-a3b-q4k-xl") orelse return error.TestExpectedEqual;
-    try std.testing.expectEqualStrings("Qwen3.6 35B-A3B UD Q4_K_XL", entry.display_name);
-    try std.testing.expectEqualStrings("2026-04-15", entry.release_date);
+    const entry = find("qwen36-27b-q4k-m") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("Qwen3.6 27B Dense Q4_K_M", entry.display_name);
+    try std.testing.expectEqualStrings("2026-04-22", entry.release_date);
     try std.testing.expectEqualStrings("qwen3.6", entry.family);
-    try std.testing.expect(!entry.recommended_for_chat);
     try std.testing.expect(entry.thinking_stable);
-    try std.testing.expect(entry.status == .supported);
+}
+
+test "Qwen4 replaces the retired Qwen3.6 35B-A3B entry" {
+    try std.testing.expect(find("qwen36-35b-a3b-q4k-xl") == null);
+    try std.testing.expect(find("qwen4-35b-a3b-q4k-m") != null);
 }
 
 test "starter inference qualification stays Vulkan-only and is not a chat recommendation" {
@@ -666,6 +719,41 @@ test "16 GB qualification is scoped to ROCm and the two tested checkpoints" {
     try std.testing.expect(rocm16GbContext(small, "amd-rdna4-16gb", .rocm) == null);
 }
 
+test "Qwen4 35B-A3B is a ROCm-qualified split download with an MTP sidecar" {
+    const entry = find("qwen4-35b-a3b-q4k-m") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("qwen4exp", ggufArchForFamily(entry.family).?);
+    try std.testing.expect(entry.status == .supported and entry.recommended_for_chat);
+    try std.testing.expect(supportsProfileForBackend(entry.*, "amd-rdna4-32gb", .rocm));
+    for ([_]CatalogBackend{ .vulkan, .metal, .cuda }) |backend|
+        try std.testing.expect(!supportsBackend(entry.*, backend));
+    try std.testing.expect(!supportsProfileForBackend(entry.*, "amd-rdna4-16gb", .rocm));
+    try std.testing.expectEqual(@as(?u32, 65536), nativeDefaultContext(entry.*));
+    try std.testing.expectEqual(@as(usize, 3), entry.split_parts.len);
+    try std.testing.expectEqualStrings(entry.split_parts[0].url, entry.download_url);
+    for (entry.split_parts, 1..) |part, i| {
+        var name_buf: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "-{d:0>5}-of-00003.gguf", .{i});
+        try std.testing.expect(std.mem.indexOf(u8, part.url, name) != null);
+        try std.testing.expectEqual(@as(usize, 64), part.sha256.len);
+    }
+    // The merged file holds every part's tensor bytes plus one combined header.
+    var parts_total: u64 = 0;
+    for (entry.split_parts) |part| parts_total += part.size_bytes;
+    try std.testing.expect(entry.size_bytes < parts_total and entry.size_bytes > parts_total - entry.split_parts[0].size_bytes);
+    try std.testing.expect(entry.mtp_sidecar != null);
+    // Installed as <id>/model.gguf; a by-path file with the upstream merged name also matches.
+    try std.testing.expectEqualStrings(entry.id, findForLoadedModel(null, "/cache/models/qwen4-35b-a3b-q4k-m/model.gguf", "").?.id);
+    try std.testing.expectEqualStrings(entry.id, findForLoadedModel(null, "/models/Qwen4-35B-A3B-Q4_K_M.gguf", "").?.id);
+}
+
+test "only Inkling and Qwen4 carry a native default context" {
+    for (entries) |entry| {
+        const native = nativeDefaultContext(entry);
+        const expected = std.mem.eql(u8, entry.family, "inkling2") or std.mem.eql(u8, entry.family, "qwen4");
+        try std.testing.expectEqual(expected, native != null);
+    }
+}
+
 test "qwen3.6 family reuses qwen35 gguf architecture mapping" {
     try std.testing.expectEqualStrings("qwen35", ggufArchForFamily("qwen3.6") orelse return error.TestExpectedEqual);
 }
@@ -674,22 +762,28 @@ test "qwen3.8 family reuses qwen35 gguf architecture mapping" {
     try std.testing.expectEqualStrings("qwen35", ggufArchForFamily("qwen3.8") orelse return error.TestExpectedEqual);
 }
 
-test "findForLoadedModel matches managed-cache qwen36 path" {
+test "findForLoadedModel matches managed-cache qwen4 path" {
     const entry = findForLoadedModel(
         null,
-        "/Users/test/Library/Caches/zinc/models/models/qwen36-35b-a3b-q4k-xl/model.gguf",
-        "Qwen3.6-35B-A3B-UD-Q4_K_XL",
+        "/Users/test/Library/Caches/zinc/models/models/qwen4-35b-a3b-q4k-m/model.gguf",
+        "model",
     ) orelse return error.TestExpectedEqual;
-    try std.testing.expectEqualStrings("qwen36-35b-a3b-q4k-xl", entry.id);
+    try std.testing.expectEqualStrings("qwen4-35b-a3b-q4k-m", entry.id);
 }
 
 test "findForLoadedModel matches raw filename and loose display name" {
-    const entry = findForLoadedModel(
+    const by_file = findForLoadedModel(
         null,
-        "/tmp/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
-        "Qwen3.6 35B A3B UD Q4 K XL",
+        "/tmp/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf",
+        "gemma-4-26B-A4B-it-UD-Q4_K_M",
     ) orelse return error.TestExpectedEqual;
-    try std.testing.expectEqualStrings("qwen36-35b-a3b-q4k-xl", entry.id);
+    try std.testing.expectEqualStrings("gemma4-26b-a4b-q4k-m", by_file.id);
+    const by_name = findForLoadedModel(
+        null,
+        "/tmp/renamed.gguf",
+        "Gemma 4 26B A4B MoE Q4 K M",
+    ) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("gemma4-26b-a4b-q4k-m", by_name.id);
 }
 
 test "findForLoadedModel matches qwen36 27b dense filename" {
@@ -737,17 +831,17 @@ test "profileForMetal returns apple silicon profile" {
 }
 
 test "fitsGpu compares against required vram" {
-    const entry = find("qwen36-35b-a3b-q4k-xl") orelse return error.TestExpectedEqual;
-    try std.testing.expect(fitsGpu(entry.*, 24 * 1024 * 1024 * 1024));
-    try std.testing.expect(!fitsGpu(entry.*, 20 * 1024 * 1024 * 1024));
+    const entry = find("qwen4-35b-a3b-q4k-m") orelse return error.TestExpectedEqual;
+    try std.testing.expect(fitsGpu(entry.*, 32 * 1024 * 1024 * 1024));
+    try std.testing.expect(!fitsGpu(entry.*, 24 * 1024 * 1024 * 1024));
 }
 
 test "fitState distinguishes fits, fits_with_offload, does_not_fit" {
-    const moe = find("qwen36-35b-a3b-q4k-xl") orelse return error.TestExpectedEqual;
+    const moe = find("gemma4-26b-a4b-q4k-m") orelse return error.TestExpectedEqual;
     // 32 GiB: fits everything, no offload needed.
     try std.testing.expectEqual(FitState.fits, fitState(moe.*, 32 * 1024 * 1024 * 1024));
-    // 16 GiB: doesn't fit straight (needs ~22 GiB) but fits with offload (~3.5 GiB).
-    try std.testing.expectEqual(FitState.fits_with_offload, fitState(moe.*, 16 * 1024 * 1024 * 1024));
+    // 8 GiB: doesn't fit straight (needs 16 GiB) but fits with offload (5 GiB).
+    try std.testing.expectEqual(FitState.fits_with_offload, fitState(moe.*, 8 * 1024 * 1024 * 1024));
     // 2 GiB: too small even with offload.
     try std.testing.expectEqual(FitState.does_not_fit, fitState(moe.*, 2 * 1024 * 1024 * 1024));
 }
@@ -761,14 +855,14 @@ test "fitState for dense model never returns fits_with_offload" {
 }
 
 test "requiresOffloadToFit only true when straight fit fails but offload fits" {
-    const moe = find("qwen36-35b-a3b-q4k-xl") orelse return error.TestExpectedEqual;
+    const moe = find("gemma4-26b-a4b-q4k-m") orelse return error.TestExpectedEqual;
     try std.testing.expect(!requiresOffloadToFit(moe.*, 32 * 1024 * 1024 * 1024)); // straight fit
-    try std.testing.expect(requiresOffloadToFit(moe.*, 16 * 1024 * 1024 * 1024)); // offload-only
+    try std.testing.expect(requiresOffloadToFit(moe.*, 8 * 1024 * 1024 * 1024)); // offload-only
     try std.testing.expect(!requiresOffloadToFit(moe.*, 2 * 1024 * 1024 * 1024)); // too small either way
 }
 
 test "requiredVramWithOffload subtracts offloadable share" {
-    const moe = find("qwen36-35b-a3b-q4k-xl") orelse return error.TestExpectedEqual;
+    const moe = find("gemma4-26b-a4b-q4k-m") orelse return error.TestExpectedEqual;
     const without = moe.required_vram_bytes;
     const with = requiredVramWithOffload(moe.*);
     try std.testing.expect(with < without);
@@ -781,10 +875,10 @@ test "requiredVramWithOffload returns required_vram_bytes for dense models" {
 }
 
 test "supportedOnCurrentGpu requires both tested profile and fit" {
-    const entry = find("qwen36-35b-a3b-q4k-xl") orelse return error.TestExpectedEqual;
-    try std.testing.expect(supportedOnCurrentGpu(entry.*, "amd-rdna4-32gb", 24 * 1024 * 1024 * 1024));
-    try std.testing.expect(!supportedOnCurrentGpu(entry.*, "amd-rdna4-16gb", 24 * 1024 * 1024 * 1024));
-    try std.testing.expect(!supportedOnCurrentGpu(entry.*, "amd-rdna4-32gb", 20 * 1024 * 1024 * 1024));
+    const entry = find("qwen4-35b-a3b-q4k-m") orelse return error.TestExpectedEqual;
+    try std.testing.expect(supportedOnCurrentGpu(entry.*, "amd-rdna4-32gb", 32 * 1024 * 1024 * 1024));
+    try std.testing.expect(!supportedOnCurrentGpu(entry.*, "amd-rdna4-16gb", 32 * 1024 * 1024 * 1024));
+    try std.testing.expect(!supportedOnCurrentGpu(entry.*, "amd-rdna4-32gb", 24 * 1024 * 1024 * 1024));
 }
 
 test "qwen3.8 27b is visible on validated RDNA and Apple Silicon profiles" {
@@ -800,9 +894,9 @@ test "qwen thinking stability flags track validated chat behavior" {
     try std.testing.expect(qwen3.recommended_for_chat);
     try std.testing.expect(qwen3.thinking_stable);
 
-    const qwen36 = find("qwen36-35b-a3b-q4k-xl") orelse return error.TestExpectedEqual;
-    try std.testing.expect(!qwen36.recommended_for_chat);
-    try std.testing.expect(qwen36.thinking_stable);
+    const qwen4 = find("qwen4-35b-a3b-q4k-m") orelse return error.TestExpectedEqual;
+    try std.testing.expect(qwen4.recommended_for_chat);
+    try std.testing.expect(qwen4.thinking_stable);
 
     const qwen36_dense = find("qwen36-27b-q4k-m") orelse return error.TestExpectedEqual;
     try std.testing.expect(qwen36_dense.thinking_stable);

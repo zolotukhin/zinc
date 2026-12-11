@@ -4,7 +4,9 @@ import { assertPublicArtifact } from './public_artifact_privacy.mjs';
 
 const read = (name: string) => JSON.parse(readFileSync(new URL(name, import.meta.url), 'utf8'));
 const evidence = read('../site/public/zinc/validation/intel-seven-model-support-2026-11-09.json');
-const policy = read('../config/release/targets.json');
+// This evidence predates the 2026-12-10 catalog change; check it against
+// the release policy it was recorded under.
+const policy = read('fixtures/release-targets-2026-12-10.json');
 
 test('the updated Intel support record covers every qualified model and immutable package', () => {
   const required = policy.gpu_profiles.find((row) => row.id === 'vulkan-intel-xe2').models;

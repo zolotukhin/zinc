@@ -217,8 +217,11 @@ pub const Model = struct {
             .placement = placement,
         };
         // ZINC_MTP_SIDECAR names a NextN GGUF to attach (see attachNextnSidecar);
-        // without it, or when it does not fit this model, MTP stays off.
-        if (host_io.getenv("ZINC_MTP_SIDECAR")) |side| model.attachNextnSidecar(side) catch |err| {
+        // a managed model's `mtp.gguf` beside its `model.gguf` attaches without
+        // it, and ZINC_MTP_SIDECAR=off skips both. Without a sidecar, or when it
+        // does not fit this model, MTP stays off.
+        var sidecar_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        if (sidecarPath(path, host_io.getenv("ZINC_MTP_SIDECAR"), &sidecar_buf)) |side| model.attachNextnSidecar(side) catch |err| {
             log.warn("Not attaching the NextN block from {s}: {s}", .{ side, @errorName(err) });
         };
         return model;
@@ -728,6 +731,44 @@ fn extractConfigWithLogging(gf: *const gguf.GGUFFile, log_metadata: bool) ModelC
         },
         .rope_original_context = gf.getU32(std.fmt.bufPrint(&key_buf, "{s}.rope.scaling.original_context_length", .{prefix}) catch "") orelse 0,
     };
+}
+
+/// The NextN sidecar to attach to the model at `model_path`: the operator's
+/// `ZINC_MTP_SIDECAR`, else an installed `mtp.gguf` beside a managed
+/// `model.gguf`. `off`, `0` or an empty value attaches none.
+fn sidecarPath(model_path: []const u8, configured: ?[]const u8, buf: []u8) ?[]const u8 {
+    if (configured) |value| {
+        const off = [_][]const u8{ "", "0", "off", "false", "no" };
+        for (off) |word| if (std.ascii.eqlIgnoreCase(value, word)) return null;
+        return value;
+    }
+    if (!std.mem.eql(u8, std.fs.path.basename(model_path), "model.gguf")) return null;
+    const dir = std.fs.path.dirname(model_path) orelse ".";
+    const candidate = std.fmt.bufPrint(buf, "{s}" ++ std.fs.path.sep_str ++ "{s}", .{ dir, @import("catalog.zig").mtp_sidecar_file_name }) catch return null;
+    std.Io.Dir.cwd().access(host_io.io, candidate, .{}) catch return null;
+    return candidate;
+}
+
+test "managed models attach an installed mtp.gguf unless the operator overrides it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    try tmp.dir.writeFile(host_io.io, .{ .sub_path = "model.gguf", .data = "m" });
+    const dir = try tmp.dir.realPathFileAlloc(host_io.io, ".", allocator);
+    defer allocator.free(dir);
+    const model = try std.fs.path.join(allocator, &.{ dir, "model.gguf" });
+    defer allocator.free(model);
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try std.testing.expect(sidecarPath(model, null, &buf) == null);
+    try tmp.dir.writeFile(host_io.io, .{ .sub_path = "mtp.gguf", .data = "s" });
+    const found = sidecarPath(model, null, &buf) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("mtp.gguf", std.fs.path.basename(found));
+    try std.testing.expect(sidecarPath(model, "off", &buf) == null);
+    try std.testing.expectEqualStrings("/x/other.gguf", sidecarPath(model, "/x/other.gguf", &buf).?);
+    // A file by path, not the managed layout, needs the variable.
+    const other = try std.fs.path.join(allocator, &.{ dir, "Qwen4.gguf" });
+    defer allocator.free(other);
+    try std.testing.expect(sidecarPath(other, null, &buf) == null);
 }
 
 /// Tables gathered row by row on the host each token. Qwen4's PLE n-gram table

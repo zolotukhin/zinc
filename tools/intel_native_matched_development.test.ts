@@ -10,7 +10,9 @@ const lock = readFileSync(
   new URL('../config/intel/oneapi-2026.2-linux-64.explicit.txt', import.meta.url),
   'utf8',
 );
-const policy = read('../config/release/targets.json');
+// This evidence predates the 2026-12-10 catalog change; check it against
+// the release policy it was recorded under.
+const policy = read('fixtures/release-targets-2026-12-10.json');
 const identity = (s) =>
   Object.fromEntries(
     ['content_sha256', 'content_bytes', 'promptTokens', 'generatedTokens', 'finish_reason'].map(

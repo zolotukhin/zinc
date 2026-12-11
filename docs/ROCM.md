@@ -86,20 +86,46 @@ window after a switch. Check it before configuring a client.
 
 ## Qwen4 35B-A3B
 
-ZINC loads Qwen4 GGUFs (architecture `qwen4exp`) by path on HIP only; there is
-no managed model id yet. About 21 GB of the Q4_K_M weights go to the card,
-so use a 32 GB GPU such as the R9700. The 11.5 GB per-layer n-gram table stays
-in the file mapping and is read from host memory.
+Qwen4 35B-A3B (GGUF architecture `qwen4exp`) is ZINC's main model on HIP. It
+needs a 32 GB card such as the R9700 and runs on HIP only. Builds from `main`
+include the managed checkpoint; the v0.2.0 archives predate it.
 
 ```bash
-zinc serve -m Qwen4-35B-A3B-Q4_K_M.gguf -c 8192 --parallel 1
+zinc model pull qwen4-35b-a3b-q4k-m
+zinc chat --model-id qwen4-35b-a3b-q4k-m --parallel 1
 ```
 
-Qwen4 serves one slot. Past 2,051 tokens its attention layers switch to QSA
-sparse attention, which ZINC runs on the default F32 KV cache with hipBLAS.
-`enable_thinking: true` sets the template's reasoning effort to `high`;
-false or unset sets it to `off`. On ROCm the reply carries the model's
-reasoning inline, ending at `</think>`, as it does for the other Qwen models.
+The upstream Q4_K_M is published as three split parts. `zinc model pull`
+streams them into one `model.gguf`, byte for byte as `llama-gguf-split --merge`
+writes it, and checks the merged file's SHA256. No second copy is staged. It
+also installs the Q8_0 MTP draft block as `mtp.gguf` beside the model. The
+download is 34.9 GB.
+
+- **Memory.** About 21 GB of weights go to the card, plus 2 GB for the MTP
+  block. The 11.5 GB per-layer n-gram table stays in the file mapping and is
+  read from host memory. Leave that much RAM for the page cache.
+- **Context.** The managed id defaults to 65,536 tokens, the minimum Hermes
+  Agent accepts. A 59,236-token prompt in that window recalled a passphrase
+  from its first pages and peaked at 30.5 GiB of the R9700's 31.9 GiB. Larger
+  windows are untested; 262,144 tokens does not fit.
+- **MTP.** Speculative decoding with the model's own MTP block is on by
+  default and keeps greedy output identical. `ZINC_MTP=0` turns drafting off;
+  `ZINC_MTP_SIDECAR=off` skips loading the block. For a GGUF loaded by path,
+  set `ZINC_MTP_SIDECAR` to the downloaded `mtp-Qwen4-35B-A3B-Q8_0.gguf`.
+- **Serving.** Qwen4 serves one slot. Past 2,051 tokens its attention layers
+  switch to QSA sparse attention, which ZINC runs on the default F32 KV cache
+  with hipBLAS.
+- **Thinking.** `enable_thinking: true` sets the template's reasoning effort to
+  `high`; false or unset sets it to `off`. On ROCm the reply carries the
+  model's reasoning inline, ending at `</think>`, as it does for the other
+  Qwen models.
+
+To load a file you already have instead:
+
+```bash
+ZINC_MTP_SIDECAR=mtp-Qwen4-35B-A3B-Q8_0.gguf \
+  zinc serve -m Qwen4-35B-A3B-Q4_K_M.gguf -c 65536 --parallel 1
+```
 
 ## Browser chat on HIP
 

@@ -18,7 +18,7 @@ import urllib.request
 from pathlib import Path
 
 from release_lib import (
-    ROOT, GPU_GROUP_OVERHEAD_MINUTES, GPU_PROFILE_TIMEOUT_MINUTES, REFERENCE_LIBRARY_NAME,
+    ROOT, GPU_GROUP_OVERHEAD_MINUTES, GPU_PROFILE_TIMEOUT_MINUTES, PREFILL_CANCELLATION_MODEL, REFERENCE_LIBRARY_NAME,
     archive_name, check_metadata, extract_archive, inventory, policy,
     probe_binary, read_json, release_policy, require, sha256, source_sha, target, verify_reference_agreement, version, write_json,
     frozen_checkout, git_revision, require_source_ancestor, verify_release_sources,
@@ -342,7 +342,7 @@ def aggregate(args):
                         expected["sliding_window"] < sliding["minimum_prompt_tokens"] <= sliding["maximum_prompt_tokens"] <= expected["context"] - policy()["reference"]["agreement"]["tokens_per_case"],
                         "missing or unexercised sliding-window reference evidence")
                 verify_reference_agreement(sliding.get("reference_agreement"))
-            if spec["target"].endswith("vulkan") and model["id"] == "qwen36-35b-a3b-q4k-xl":
+            if spec["target"].endswith("vulkan") and model["id"] == PREFILL_CANCELLATION_MODEL:
                 prefill = model.get("prefill_cancellation") or {}
                 require(prefill.get("passed") is True and type(prefill.get("recovery_ms")) is int and
                         0 <= prefill["recovery_ms"] < 10000, "missing or failed active-prefill cancellation evidence")

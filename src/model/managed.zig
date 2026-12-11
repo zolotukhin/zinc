@@ -7,6 +7,7 @@ const host_io = @import("host_io");
 const builtin = @import("builtin");
 const gpu = @import("../gpu/interface.zig");
 const catalog = @import("catalog.zig");
+const gguf_split = @import("gguf_split.zig");
 const diagnostics = if (gpu.is_metal) @import("../diagnostics_metal.zig") else @import("../diagnostics.zig");
 const loader_mod = if (gpu.is_metal) @import("loader_metal.zig") else @import("loader.zig");
 
@@ -172,24 +173,33 @@ fn preflightCatalogDrift(
     metadata: UpstreamArtifactMetadata,
     writer: anytype,
 ) !void {
+    return preflightArtifactDrift(entry.sha256, entry.size_bytes, metadata, writer);
+}
+
+fn preflightArtifactDrift(
+    pinned_sha256: []const u8,
+    pinned_size_bytes: u64,
+    metadata: UpstreamArtifactMetadata,
+    writer: anytype,
+) !void {
     if (metadata.size_bytes) |size_bytes| {
         // size_bytes == 0 means the entry carries no pinned size (e.g. `-hf`
         // downloads), so there is no catalog expectation to drift from.
-        if (entry.size_bytes != 0 and size_bytes != entry.size_bytes) {
+        if (pinned_size_bytes != 0 and size_bytes != pinned_size_bytes) {
             try writer.print(
                 "Catalog note: upstream size is {d:.2} GiB but pinned catalog size is {d:.2} GiB; continuing because sha256 pin is authoritative.\n",
-                .{ bytesToGiB(size_bytes), bytesToGiB(entry.size_bytes) },
+                .{ bytesToGiB(size_bytes), bytesToGiB(pinned_size_bytes) },
             );
         }
     }
 
     if (metadata.sha256_hex) |sha256_hex| {
-        if (entry.sha256.len == 0) {
+        if (pinned_sha256.len == 0) {
             // No pinned sha256 — accept whatever the remote provides.
-        } else if (!std.ascii.eqlIgnoreCase(sha256_hex[0..], entry.sha256)) {
+        } else if (!std.ascii.eqlIgnoreCase(sha256_hex[0..], pinned_sha256)) {
             try writer.print(
                 "Catalog stale: upstream sha256 is {s} but pinned catalog sha256 is {s}\n",
-                .{ sha256_hex[0..], entry.sha256 },
+                .{ sha256_hex[0..], pinned_sha256 },
             );
             try writer.writeAll("Refresh src/model/catalog.zig before pulling this managed model.\n");
             return error.CatalogMetadataMismatch;
@@ -519,8 +529,16 @@ pub fn removeInstalledModel(model_id: []const u8, allocator: std.mem.Allocator) 
     defer allocator.free(model_path);
     const manifest_path = try resolveManifestPath(model_id, allocator);
     defer allocator.free(manifest_path);
+    const sidecar_path = try std.fs.path.join(allocator, &.{ model_dir, catalog.mtp_sidecar_file_name });
+    defer allocator.free(sidecar_path);
 
-    return removeInstalledModelAtPaths(model_dir, model_path, manifest_path);
+    const result = try removeInstalledModelAtPaths(model_dir, model_path, manifest_path);
+    if (!result.removed_dir and try deleteFileIfExistsAbsolute(sidecar_path)) {
+        var retried = result;
+        retried.removed_dir = deleteDirIfEmptyAbsolute(model_dir) catch false;
+        return retried;
+    }
+    return result;
 }
 
 /// Downloads and installs a model from the catalog, verifying its sha256 checksum.
@@ -553,6 +571,9 @@ pub fn pullModelWithObserver(
     defer allocator.free(final_path);
     const manifest_path = try std.fs.path.join(allocator, &.{ models_dir, "manifest.json" });
     defer allocator.free(manifest_path);
+
+    if (entry.split_parts.len > 0 or entry.mtp_sidecar != null)
+        return pullCompositeModel(entry, allocator, writer, observer, paths.cache_root, models_dir, final_path, manifest_path);
 
     if (isInstalled(entry.id, allocator)) {
         // No pinned sha256 (e.g. `-hf` downloads): trust the cached file.
@@ -700,6 +721,411 @@ pub fn pullModelWithObserver(
     } else {
         try writer.print("Installed (unverified): {s}\n", .{final_path});
     }
+}
+
+/// Byte counts and progress output shared by every transfer of one pull.
+const PullProgress = struct {
+    observer: ?*const DownloadObserver,
+    total: u64,
+    done: u64 = 0,
+    timer: host_io.Timer,
+    last_ns: u64 = 0,
+
+    fn add(self: *PullProgress, n: u64, writer: anytype) !void {
+        self.done += n;
+        if (self.observer) |obs| {
+            if (obs.on_progress) |cb| cb(obs.context, self.done, self.total);
+        }
+        const elapsed_ns = self.timer.read();
+        if (elapsed_ns - self.last_ns >= progress_update_interval_ns) {
+            try writeDownloadProgress(writer, self.done, self.total, elapsed_ns, false);
+            self.last_ns = elapsed_ns;
+        }
+    }
+
+    fn verifying(self: *PullProgress) void {
+        if (self.observer) |obs| {
+            if (obs.on_verifying) |cb| cb(obs.context, self.done);
+        }
+    }
+};
+
+/// Whether `path` exists with the pinned digest. A mismatched file is deleted.
+fn installedFileMatches(path: []const u8, sha256: []const u8, allocator: std.mem.Allocator, writer: anytype) !bool {
+    std.Io.Dir.accessAbsolute(host_io.io, path, .{}) catch return false;
+    const actual = try computeFileSha256Hex(path, allocator);
+    defer allocator.free(actual);
+    if (std.ascii.eqlIgnoreCase(actual, sha256)) return true;
+    try writer.print("Cached file checksum mismatch, replacing: {s}\n", .{path});
+    std.Io.Dir.deleteFileAbsolute(host_io.io, path) catch {};
+    return false;
+}
+
+const max_resume_attempts = 12;
+
+/// Stream a GET response body into `sink.writeAll`, counting it in `progress`.
+/// A dropped connection resumes with a range request at the first byte not
+/// yet received, so a long transfer survives CDN disconnects. Errors from the
+/// sink (disk, merge) are not retried.
+///
+/// Each attempt uses its own client: a pooled keep-alive connection left idle
+/// during a multi-minute transfer is usually closed by the server already.
+fn streamUrl(allocator: std.mem.Allocator, url: []const u8, sink: anytype, progress: *PullProgress, writer: anytype) !void {
+    var state = StreamState{};
+    var attempt: u32 = 0;
+    var failed_at: u64 = 0;
+    while (true) {
+        var client: std.http.Client = .{ .allocator = allocator, .io = host_io.io };
+        defer client.deinit();
+        streamFrom(&client, url, &state, sink, progress, writer) catch |err| {
+            if (err == error.SinkFailed) {
+                std.log.err("download sink failed after {d} bytes: {s}", .{ state.received, @errorName(state.sink_error.?) });
+                return state.sink_error.?;
+            }
+            // Count consecutive failures without progress only.
+            if (state.received > failed_at) attempt = 0;
+            failed_at = state.received;
+            attempt += 1;
+            if (attempt > max_resume_attempts) return err;
+            writer.print("\nConnection lost after {d:.2} GiB ({s}); resuming, attempt {d} of {d}\n", .{
+                bytesToGiB(state.received), @errorName(err), attempt, max_resume_attempts,
+            }) catch {};
+            if (!builtin.is_test) host_io.sleep(@as(u64, @min(attempt, 5)) * std.time.ns_per_s);
+            continue;
+        };
+        return;
+    }
+}
+
+const StreamState = struct {
+    /// Bytes of the body already delivered to the sink.
+    received: u64 = 0,
+    /// Full body length, once a response has reported it.
+    total: ?u64 = null,
+    sink_error: ?anyerror = null,
+};
+
+fn streamFrom(client: *std.http.Client, url: []const u8, state: *StreamState, sink: anytype, progress: *PullProgress, writer: anytype) !void {
+    var range_buf: [48]u8 = undefined;
+    const range = try std.fmt.bufPrint(&range_buf, "bytes={d}-", .{state.received});
+    const headers: []const std.http.Header = if (state.received > 0) &.{.{ .name = "range", .value = range }} else &.{};
+    var req = try client.request(.GET, try std.Uri.parse(url), .{ .extra_headers = headers });
+    defer req.deinit();
+    try req.sendBodiless();
+    var redirect_buffer: [redirect_buffer_len]u8 = undefined;
+    var response = try req.receiveHead(&redirect_buffer);
+    if (response.head.status.class() != .success) return error.DownloadFailed;
+    // A server that ignores the range resends the body from the start.
+    var skip: u64 = if (state.received > 0 and response.head.status != .partial_content) state.received else 0;
+    const offset = state.received - skip;
+    const remaining = response.head.content_length;
+    if (remaining) |len| {
+        const total = offset + len;
+        if (state.total) |known| {
+            if (known != total) return error.UpstreamChanged;
+        }
+        state.total = total;
+    }
+
+    var transfer_buffer: [64]u8 = undefined;
+    var reader = response.reader(&transfer_buffer);
+    var download_buffer: [64 * 1024]u8 = undefined;
+    var read: u64 = 0;
+    while (true) {
+        // Reading past the content length panics in std.http.
+        if (remaining) |len| {
+            if (read >= len) break;
+        }
+        const n = reader.readSliceShort(&download_buffer) catch |err| switch (err) {
+            error.ReadFailed => return response.bodyErr().?,
+        };
+        if (n == 0) break;
+        read += n;
+        var chunk = download_buffer[0..n];
+        if (skip > 0) {
+            const drop: usize = @intCast(@min(skip, chunk.len));
+            skip -= drop;
+            chunk = chunk[drop..];
+            if (chunk.len == 0) continue;
+        }
+        sink.writeAll(chunk) catch |err| {
+            state.sink_error = err;
+            return error.SinkFailed;
+        };
+        state.received += chunk.len;
+        progress.add(chunk.len, writer) catch {};
+    }
+    if (state.total) |total| {
+        if (state.received != total) return error.DownloadTruncated;
+    }
+}
+
+/// The first `len` bytes of `url` (fewer at end of file), via a range request.
+/// A server that ignores the range still works: only `len` bytes are read.
+fn fetchPrefix(url: []const u8, len: usize, allocator: std.mem.Allocator) ![]u8 {
+    // An HTTP range names its last byte, so an empty prefix has none.
+    if (len == 0) return allocator.alloc(u8, 0);
+    var client: std.http.Client = .{ .allocator = allocator, .io = host_io.io };
+    defer client.deinit();
+    var range_buf: [64]u8 = undefined;
+    const range = try std.fmt.bufPrint(&range_buf, "bytes=0-{d}", .{len - 1});
+    var req = try client.request(.GET, try std.Uri.parse(url), .{
+        .extra_headers = &.{.{ .name = "range", .value = range }},
+    });
+    defer req.deinit();
+    try req.sendBodiless();
+    var redirect_buffer: [redirect_buffer_len]u8 = undefined;
+    var response = try req.receiveHead(&redirect_buffer);
+    if (response.head.status.class() != .success) return error.DownloadFailed;
+    const available: usize = if (response.head.content_length) |cl| @intCast(@min(cl, len)) else len;
+
+    const out = try allocator.alloc(u8, available);
+    errdefer allocator.free(out);
+    var transfer_buffer: [64]u8 = undefined;
+    var reader = response.reader(&transfer_buffer);
+    var got: usize = 0;
+    while (got < available) {
+        const n = reader.readSliceShort(out[got..]) catch |err| switch (err) {
+            error.ReadFailed => return response.bodyErr().?,
+        };
+        if (n == 0) break;
+        got += n;
+    }
+    return allocator.realloc(out, got);
+}
+
+/// Download `url` to `partial_path`, check its digest, then move it to `final_path`.
+fn downloadVerified(
+    url: []const u8,
+    sha256: []const u8,
+    partial_path: []const u8,
+    final_path: []const u8,
+    progress: *PullProgress,
+    writer: anytype,
+    allocator: std.mem.Allocator,
+) !void {
+    std.Io.Dir.deleteFileAbsolute(host_io.io, partial_path) catch {};
+    {
+        const file = try std.Io.Dir.createFileAbsolute(host_io.io, partial_path, .{ .truncate = true });
+        defer {
+            var close_file = file;
+            close_file.close(host_io.io);
+        }
+        errdefer std.Io.Dir.deleteFileAbsolute(host_io.io, partial_path) catch {};
+        var file_buffer: [16 * 1024]u8 = undefined;
+        var file_writer = file.writerStreaming(host_io.io, &file_buffer);
+        streamUrl(allocator, url, &file_writer.interface, progress, writer) catch |err| {
+            if (file_writer.err) |file_err| std.log.err("writing {s}: {s}", .{ partial_path, @errorName(file_err) });
+            return err;
+        };
+        try file_writer.interface.flush();
+    }
+    errdefer std.Io.Dir.deleteFileAbsolute(host_io.io, partial_path) catch {};
+    progress.verifying();
+    const actual = try computeFileSha256Hex(partial_path, allocator);
+    defer allocator.free(actual);
+    if (!std.ascii.eqlIgnoreCase(actual, sha256)) return error.ChecksumMismatch;
+    std.Io.Dir.deleteFileAbsolute(host_io.io, final_path) catch {};
+    try std.Io.Dir.renameAbsolute(partial_path, final_path, host_io.io);
+}
+
+/// Writes merged bytes to the file and the running digest together.
+const MergeSink = struct {
+    out: *std.Io.Writer,
+    hasher: *std.crypto.hash.sha2.Sha256,
+
+    pub fn writeAll(self: *MergeSink, bytes: []const u8) !void {
+        self.hasher.update(bytes);
+        try self.out.writeAll(bytes);
+    }
+};
+
+/// Feeds one part's bytes through its copier into the merged file.
+const PartSink = struct {
+    copier: *gguf_split.PartCopier,
+    merged: *MergeSink,
+
+    pub fn writeAll(self: *PartSink, bytes: []const u8) !void {
+        try self.copier.feed(bytes, self.merged);
+    }
+};
+
+/// Download every split part straight into one merged GGUF (see gguf_split.zig)
+/// and check the merged file against the entry's pinned digest.
+fn downloadMerged(
+    entry: catalog.CatalogEntry,
+    partial_path: []const u8,
+    final_path: []const u8,
+    progress: *PullProgress,
+    writer: anytype,
+    allocator: std.mem.Allocator,
+) !void {
+    var headers: std.ArrayList(gguf_split.Header) = .empty;
+    defer {
+        for (headers.items) |*h| h.deinit();
+        headers.deinit(allocator);
+    }
+    for (entry.split_parts) |part| {
+        var want: usize = 1 << 20;
+        while (true) {
+            const prefix = fetchPrefix(part.url, want, allocator) catch |err| retry: {
+                writer.print("Retrying split header request ({s})\n", .{@errorName(err)}) catch {};
+                host_io.sleep(2 * std.time.ns_per_s);
+                break :retry try fetchPrefix(part.url, want, allocator);
+            };
+            defer allocator.free(prefix);
+            const header = gguf_split.Header.parse(allocator, prefix) catch |err| switch (err) {
+                error.Truncated => {
+                    if (prefix.len < want or want >= 256 << 20) return error.InvalidSplitHeader;
+                    want *= 4;
+                    continue;
+                },
+                else => return err,
+            };
+            try headers.append(allocator, header);
+            break;
+        }
+    }
+    const merged_header = try gguf_split.mergedHeader(allocator, headers.items);
+    defer allocator.free(merged_header);
+    if (gguf_split.mergedSize(merged_header.len, headers.items) != entry.size_bytes) {
+        try writer.writeAll("Catalog stale: the split parts do not merge to the pinned size.\n");
+        return error.CatalogMetadataMismatch;
+    }
+
+    std.Io.Dir.deleteFileAbsolute(host_io.io, partial_path) catch {};
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    {
+        const file = try std.Io.Dir.createFileAbsolute(host_io.io, partial_path, .{ .truncate = true });
+        defer {
+            var close_file = file;
+            close_file.close(host_io.io);
+        }
+        errdefer std.Io.Dir.deleteFileAbsolute(host_io.io, partial_path) catch {};
+        var file_buffer: [256 * 1024]u8 = undefined;
+        var file_writer = file.writerStreaming(host_io.io, &file_buffer);
+        var merged = MergeSink{ .out = &file_writer.interface, .hasher = &hasher };
+        try merged.writeAll(merged_header);
+        for (entry.split_parts, headers.items) |part, *header| {
+            // A metadata-only part was read whole by its header request.
+            if (header.tensors.len == 0) {
+                try progress.add(part.size_bytes, writer);
+                continue;
+            }
+            var copier = gguf_split.PartCopier{ .header = header };
+            var sink = PartSink{ .copier = &copier, .merged = &merged };
+            streamUrl(allocator, part.url, &sink, progress, writer) catch |err| {
+                if (file_writer.err) |file_err| std.log.err("writing {s}: {s}", .{ partial_path, @errorName(file_err) });
+                return err;
+            };
+            try copier.finish();
+        }
+        try file_writer.interface.flush();
+    }
+    errdefer std.Io.Dir.deleteFileAbsolute(host_io.io, partial_path) catch {};
+    progress.verifying();
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    const actual = std.fmt.bytesToHex(digest, .lower);
+    if (!std.ascii.eqlIgnoreCase(&actual, entry.sha256)) return error.ChecksumMismatch;
+    std.Io.Dir.deleteFileAbsolute(host_io.io, final_path) catch {};
+    try std.Io.Dir.renameAbsolute(partial_path, final_path, host_io.io);
+}
+
+/// Compare each file the pull needs against upstream's size and digest.
+fn preflightComposite(client: *std.http.Client, entry: catalog.CatalogEntry, need_sidecar: bool, need_model: bool, total: *u64, writer: anytype) !void {
+    if (need_sidecar) {
+        const sidecar = entry.mtp_sidecar.?;
+        try preflightArtifactDrift(sidecar.sha256, sidecar.size_bytes, try fetchUpstreamArtifactMetadata(client, try std.Uri.parse(sidecar.url)), writer);
+        total.* += sidecar.size_bytes;
+    }
+    if (need_model) {
+        if (entry.split_parts.len == 0) {
+            try preflightCatalogDrift(entry, try fetchUpstreamArtifactMetadata(client, try std.Uri.parse(entry.download_url)), writer);
+            total.* += entry.size_bytes;
+        }
+        for (entry.split_parts) |part| {
+            try preflightArtifactDrift(part.sha256, part.size_bytes, try fetchUpstreamArtifactMetadata(client, try std.Uri.parse(part.url)), writer);
+            total.* += part.size_bytes;
+        }
+    }
+}
+
+/// Pull an entry published as split parts and/or with an MTP sidecar. Every
+/// file is pinned; the sidecar is fetched first so an installed `model.gguf`
+/// always has its companion.
+fn pullCompositeModel(
+    entry: catalog.CatalogEntry,
+    allocator: std.mem.Allocator,
+    writer: anytype,
+    observer: ?*const DownloadObserver,
+    cache_root: []const u8,
+    models_dir: []const u8,
+    final_path: []const u8,
+    manifest_path: []const u8,
+) !void {
+    if (entry.sha256.len == 0) return error.MissingPinnedChecksum;
+    const sidecar_path = try std.fs.path.join(allocator, &.{ models_dir, catalog.mtp_sidecar_file_name });
+    defer allocator.free(sidecar_path);
+
+    const need_sidecar = if (entry.mtp_sidecar) |sidecar| !try installedFileMatches(sidecar_path, sidecar.sha256, allocator, writer) else false;
+    const need_model = !try installedFileMatches(final_path, entry.sha256, allocator, writer);
+    if (!need_sidecar and !need_model) {
+        try writer.print("Already installed: {s}\n", .{final_path});
+        return;
+    }
+
+    try writer.print("Resolving model: {s}\n", .{entry.id});
+    var total: u64 = 0;
+    {
+        // Downloads open their own connections; this one only checks pins.
+        var client: std.http.Client = .{ .allocator = allocator, .io = host_io.io };
+        defer client.deinit();
+        try preflightComposite(&client, entry, need_sidecar, need_model, &total, writer);
+    }
+
+    const downloads_dir = try std.fs.path.join(allocator, &.{ cache_root, "downloads" });
+    defer allocator.free(downloads_dir);
+    try std.Io.Dir.cwd().createDirPath(host_io.io, downloads_dir);
+    try std.Io.Dir.cwd().createDirPath(host_io.io, models_dir);
+
+    try writer.print("Size: {d:.2} GiB\n", .{bytesToGiB(total)});
+    if (observer) |obs| {
+        if (obs.on_start) |cb| cb(obs.context, total);
+    }
+    var progress = PullProgress{ .observer = observer, .total = total, .timer = try host_io.Timer.start() };
+    try writeDownloadProgress(writer, 0, total, 0, false);
+
+    if (need_sidecar) {
+        const name = try std.fmt.allocPrint(allocator, "{s}.mtp.partial", .{entry.id});
+        defer allocator.free(name);
+        const partial = try std.fs.path.join(allocator, &.{ downloads_dir, name });
+        defer allocator.free(partial);
+        try writer.print("\rDownloading MTP draft block: {s}\n", .{entry.mtp_sidecar.?.url});
+        try downloadVerified(entry.mtp_sidecar.?.url, entry.mtp_sidecar.?.sha256, partial, sidecar_path, &progress, writer, allocator);
+    }
+    if (need_model) {
+        const name = try std.fmt.allocPrint(allocator, "{s}.partial", .{entry.id});
+        defer allocator.free(name);
+        const partial = try std.fs.path.join(allocator, &.{ downloads_dir, name });
+        defer allocator.free(partial);
+        if (entry.split_parts.len > 0) {
+            try writer.print("\rDownloading {d} split parts into one GGUF: {s}\n", .{ entry.split_parts.len, entry.download_url });
+            try downloadMerged(entry, partial, final_path, &progress, writer, allocator);
+        } else {
+            try writer.print("\rDownloading: {s}\n", .{entry.download_url});
+            try downloadVerified(entry.download_url, entry.sha256, partial, final_path, &progress, writer, allocator);
+        }
+    }
+    try writeDownloadProgress(writer, progress.done, total, progress.timer.read(), true);
+
+    const inspection = try loader_mod.inspectModel(final_path, allocator);
+    try writeManifest(manifest_path, entry, inspection.file_size, estimateRequiredBytes(inspection), inspection.offloadable_tensor_bytes, allocator);
+    if (observer) |obs| {
+        if (obs.on_complete) |cb| cb(obs.context, progress.done);
+    }
+    try writer.print("sha256 verified\nInstalled: {s}\n", .{final_path});
+    if (entry.mtp_sidecar != null) try writer.print("MTP draft block: {s}\n", .{sidecar_path});
 }
 
 /// Converts a byte count to gibibytes (GiB) as a floating-point value.
@@ -1269,7 +1695,7 @@ test "writeManifest then readInstalledManifest round-trips offloadable_vram_byte
     const manifest_path = try std.fs.path.join(std.testing.allocator, &.{ dir_path, "manifest.json" });
     defer std.testing.allocator.free(manifest_path);
 
-    const entry = catalog.find("qwen36-35b-a3b-q4k-xl") orelse return error.TestExpectedEqual;
+    const entry = catalog.find("gemma4-26b-a4b-q4k-m") orelse return error.TestExpectedEqual;
     try writeManifest(manifest_path, entry.*, 22_360_456_160, 23_106_019_926, 19_327_352_832, std.testing.allocator);
 
     var manifest = (try readInstalledManifest(manifest_path, std.testing.allocator)) orelse return error.TestExpectedEqual;
@@ -1390,4 +1816,89 @@ test "GPU cache metadata rejects legacy and different backends and roundtrips qu
     }) |invalid| {
         try std.testing.expect((try parseGpuProfileCache(invalid, .rocm, std.testing.allocator)) == null);
     }
+}
+
+const TestLogWriter = struct {
+    pub fn print(_: *TestLogWriter, comptime _: []const u8, _: anytype) !void {}
+    pub fn writeAll(_: *TestLogWriter, _: []const u8) !void {}
+    pub fn flush(_: *TestLogWriter) !void {}
+};
+
+const TestCollect = struct {
+    list: std.ArrayList(u8) = .empty,
+    pub fn writeAll(self: *TestCollect, bytes: []const u8) !void {
+        try self.list.appendSlice(std.testing.allocator, bytes);
+    }
+};
+
+/// Serves `body` twice: the first response promises the whole body but closes
+/// after `cut` bytes; the second honors the client's range request.
+const DroppingServer = struct {
+    listener: *std.Io.net.Server,
+    body: []const u8,
+    cut: usize,
+    resumed_at: ?u64 = null,
+    err: ?anyerror = null,
+
+    fn run(self: *DroppingServer) void {
+        self.serve() catch |err| {
+            self.err = err;
+        };
+    }
+
+    fn serve(self: *DroppingServer) !void {
+        for (0..2) |i| {
+            const stream = try self.listener.accept(host_io.io);
+            defer stream.close(host_io.io);
+            var buf: [4096]u8 = undefined;
+            var len: usize = 0;
+            while (std.mem.indexOf(u8, buf[0..len], "\r\n\r\n") == null) {
+                const n = try host_io.readSocket(stream, buf[len..]);
+                if (n == 0) return error.EndOfStream;
+                len += n;
+            }
+            var head: [256]u8 = undefined;
+            if (i == 0) {
+                try host_io.writeSocketAll(stream, try std.fmt.bufPrint(&head, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{self.body.len}));
+                try host_io.writeSocketAll(stream, self.body[0..self.cut]);
+                continue;
+            }
+            const key = "range: bytes=";
+            const at = std.ascii.findIgnoreCase(buf[0..len], key) orelse return error.MissingRange;
+            const digits = buf[at + key.len ..];
+            const start = try std.fmt.parseInt(u64, digits[0 .. std.mem.indexOfScalar(u8, digits, '-') orelse return error.BadRange], 10);
+            self.resumed_at = start;
+            try host_io.writeSocketAll(stream, try std.fmt.bufPrint(&head, "HTTP/1.1 206 Partial Content\r\nContent-Length: {d}\r\nContent-Range: bytes {d}-{d}/{d}\r\nConnection: close\r\n\r\n", .{
+                self.body.len - start, start, self.body.len - 1, self.body.len,
+            }));
+            try host_io.writeSocketAll(stream, self.body[@intCast(start)..]);
+        }
+    }
+};
+
+test "a dropped download resumes from the first byte not yet received" {
+    const allocator = std.testing.allocator;
+    const body = try allocator.alloc(u8, 300_000);
+    defer allocator.free(body);
+    for (body, 0..) |*b, i| b.* = @truncate(i *% 2654435761 >> 7);
+
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(host_io.io, .{ .reuse_address = true });
+    defer listener.deinit(host_io.io);
+    var server = DroppingServer{ .listener = &listener, .body = body, .cut = 123_457 };
+    const thread = try std.Thread.spawn(.{}, DroppingServer.run, .{&server});
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/model.gguf", .{listener.socket.address.getPort()});
+    var sink = TestCollect{};
+    defer sink.list.deinit(allocator);
+    var progress = PullProgress{ .observer = null, .total = body.len, .timer = try host_io.Timer.start() };
+    var log = TestLogWriter{};
+    const result = streamUrl(allocator, url, &sink, &progress, &log);
+    thread.join();
+    try result;
+    if (server.err) |err| return err;
+    try std.testing.expect(server.resumed_at != null and server.resumed_at.? > 0);
+    try std.testing.expectEqual(@as(u64, body.len), progress.done);
+    try std.testing.expectEqualSlices(u8, body, sink.list.items);
 }

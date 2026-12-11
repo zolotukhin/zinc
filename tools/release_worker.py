@@ -16,7 +16,7 @@ from pathlib import Path
 import release_gpu as gpu
 import release_ssh
 from release_lib import (
-    ROOT, archive_name, comparison_proves_ancestor, extract_archive, install_signal_handlers, policy,
+    PREFILL_CANCELLATION_MODEL, ROOT, archive_name, comparison_proves_ancestor, extract_archive, install_signal_handlers, policy,
     probe_binary, read_json, reference_agreement, require, sha256, source_sha,
     worker_reservation, write_json,
 )
@@ -209,7 +209,7 @@ def check(args):
                     if profile["target"] == "linux-x86_64-rocm" and model["id"] == "gemma4-31b-q4k-m":
                         model["bounded_prefill"] = gpu.bounded_prefill_parity(tree, path, model["context"], config["device"], model_work, env, samples)
                     browser_chat = next(t for t in policy()["targets"] if t["id"] == profile["target"])["interfaces"]["browser_chat"]
-                    check_prefill = profile["target"].endswith("vulkan") and model["id"] == "qwen36-35b-a3b-q4k-xl"
+                    check_prefill = profile["target"].endswith("vulkan") and model["id"] == PREFILL_CANCELLATION_MODEL
                     prefill = gpu.api_checks(tree, path, model["context"], config["device"], model_work, env, browser_chat, samples, check_prefill)
                     if check_prefill:
                         require(prefill and prefill.get("passed") is True, "prefill cancellation evidence is missing")

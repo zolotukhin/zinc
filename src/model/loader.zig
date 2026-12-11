@@ -600,6 +600,9 @@ pub fn inspectModel(path: []const u8, allocator: std.mem.Allocator) !ModelInspec
     var tensor_bytes: u64 = 0;
     var offloadable_tensor_bytes: u64 = 0;
     for (gf.tensors.items) |tensor_info| {
+        // Qwen4's PLE n-gram table is read from the file mapping, never VRAM
+        // (loader_cuda.tensorStaysOnHost).
+        if (config.architecture == .qwen4 and std.mem.eql(u8, tensor_info.name, "per_layer_token_embd.weight")) continue;
         const raw_size = tensor_info.sizeBytes();
         const sz = if (inkling_layout != null) std.mem.alignForward(u64, raw_size, 4) else raw_size;
         tensor_bytes += sz;

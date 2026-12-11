@@ -154,6 +154,7 @@ comptime {
     _ = @import("model/inkling.zig");
     _ = @import("model/hf.zig");
     _ = @import("model/gguf.zig");
+    _ = @import("model/gguf_split.zig");
     _ = @import("model/tokenizer.zig");
     _ = @import("compute/graph.zig");
     _ = @import("compute/launch_sizes.zig");
@@ -1784,12 +1785,7 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
 
     // The server owns its model resources so unload and activation can replace
     // them while retaining the same selected device and HTTP listener.
-    const entry = catalog_mod.findForLoadedModel(config.model_id, model_path, "");
-    const default_ctx: u32 = if (entry != null and std.mem.eql(u8, entry.?.family, "inkling2"))
-        entry.?.default_context_length
-    else
-        2048;
-    const max_ctx: u32 = config.context_length orelse default_ctx;
+    const max_ctx: u32 = config.context_length orelse nativeDefaultContextFor(config.model_id, model_path);
     if (config.prompt == null) return runCudaServe(&device, model_path, config, max_ctx, allocator);
 
     // Load the model onto the GPU (weights uploaded verbatim-quantized).
@@ -2275,6 +2271,13 @@ const ServeGenerateCtx = struct {
     /// Model path for /v1/models endpoint (borrows config.model_path, lifetime spans server).
     model_path: ?[]const u8,
 };
+
+/// Context a ROCm/CUDA run gets without `-c`: the catalog default for models
+/// qualified with one (Inkling 2 Mini, Qwen4), else 2,048 tokens per slot.
+fn nativeDefaultContextFor(model_id: ?[]const u8, model_path: []const u8) u32 {
+    const entry = catalog_mod.findForLoadedModel(model_id, model_path, "") orelse return 2048;
+    return catalog_mod.nativeDefaultContext(entry.*) orelse 2048;
+}
 
 fn cudaServeSlotCount(requested: u32, single_sequence: bool) u32 {
     const clamped = std.math.clamp(requested, 1, 64);
@@ -3584,7 +3587,7 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
             try printDiagnosticCheck(writer, report, .fail, "KV format", "Q8 requires a supported ROCm Qwen model and --parallel 1", .{});
             return error.DiagnosticsFailed;
         }
-        const estimate = @import("gpu/native_memory_estimate.zig").estimate(cfg, inspection.weights_bytes, config.context_length orelse 2048, slots, format) catch |err| {
+        const estimate = @import("gpu/native_memory_estimate.zig").estimate(cfg, inspection.weights_bytes, config.context_length orelse nativeDefaultContextFor(config.model_id, path), slots, format) catch |err| {
             try printDiagnosticCheck(writer, report, .fail, "Memory estimate", "{s}", .{@errorName(err)});
             return error.DiagnosticsFailed;
         };

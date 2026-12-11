@@ -28,6 +28,23 @@ It streams responses, uses greedy sampling, and shows thinking and MTP controls
 when the active model advertises them. See [context and KV choices](ROCM.md#context-kv-cache-and-mtp)
 before increasing the window. Over SSH, use `--no-browser` and forward port 9090.
 
+## Qwen4 35B-A3B on AMD RDNA4
+
+Qwen4 35B-A3B is the main model for HIP on a 32 GB card such as the Radeon AI
+PRO R9700. It needs a ROCm build from `main` until the next release; the
+v0.2.0 archives predate it. [Build from source](GETTING_STARTED.md#build-from-source).
+
+```bash
+zinc model pull qwen4-35b-a3b-q4k-m
+zinc chat --model-id qwen4-35b-a3b-q4k-m --parallel 1
+```
+
+The managed id defaults to a 65,536-token context and one request slot, and
+drafts with the model's own MTP block. Greedy output is the same with and
+without drafting. For an API-only server, use `zinc serve` with the same
+arguments. Memory, context and MTP controls are in the
+[HIP guide](ROCM.md#qwen4-35b-a3b).
+
 ## Inkling 2 Mini on AMD RDNA4
 
 Inkling is available in stable ZINC for Linux ROCm and Vulkan. The
@@ -213,16 +230,20 @@ Vulkan/Metal can refuse removal while a local server has the model loaded.
 `zinc --port 9090 model rm --force <id>`. On HIP and CUDA, stop the running
 server before removing the model from the local cache.
 
+Qwen4 35B-A3B replaced Qwen3.6 35B-A3B (`qwen36-35b-a3b-q4k-xl`) in the
+catalog. An installed copy keeps loading by its cached path and can still be
+removed with `zinc model rm qwen36-35b-a3b-q4k-xl`, which frees 22 GB.
+
 ## Device, context and KV settings
 
-| Setting                              | Use                                                                                                                                                                     |
-| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `-d <index>`                         | Override Vulkan GPU selection; inspect `vulkaninfo --summary` and `zinc --check`.                                                                                       |
-| `ROCR_VISIBLE_DEVICES`               | Select visible ROCm devices before launch; native HIP indices differ from Vulkan.                                                                                       |
-| `CUDA_VISIBLE_DEVICES`               | Select visible CUDA devices before launch.                                                                                                                              |
-| `-c <tokens>` / `--context <tokens>` | Explicit context capacity. Vulkan/Metal otherwise auto-size; ROCm/CUDA default to 2,048 per slot, including with `-c 0`.                                                |
-| `--parallel 1`                       | One request slot. Vulkan/Metal serialize generation; a higher value does not multiply decode throughput. Native backends can batch, subject to model and memory limits. |
-| `--port <port>`                      | Explicit port. Plain server mode defaults to 8080; `chat` defaults to 9090.                                                                                             |
+| Setting                              | Use                                                                                                                                                                        |
+| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `-d <index>`                         | Override Vulkan GPU selection; inspect `vulkaninfo --summary` and `zinc --check`.                                                                                          |
+| `ROCR_VISIBLE_DEVICES`               | Select visible ROCm devices before launch; native HIP indices differ from Vulkan.                                                                                          |
+| `CUDA_VISIBLE_DEVICES`               | Select visible CUDA devices before launch.                                                                                                                                 |
+| `-c <tokens>` / `--context <tokens>` | Explicit context capacity. Vulkan/Metal otherwise auto-size; ROCm/CUDA default to 2,048 per slot, including with `-c 0`, except Qwen4 (65,536) and Inkling 2 Mini (4,096). |
+| `--parallel 1`                       | One request slot. Vulkan/Metal serialize generation; a higher value does not multiply decode throughput. Native backends can batch, subject to model and memory limits.    |
+| `--port <port>`                      | Explicit port. Plain server mode defaults to 8080; `chat` defaults to 9090.                                                                                                |
 
 ROCm/CUDA ignore `-d`; confirm the selected native device with `zinc --check`.
 `--kv-quant` is a reserved compatibility option with **no runtime effect**.
