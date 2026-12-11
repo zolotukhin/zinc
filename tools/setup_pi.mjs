@@ -27,7 +27,7 @@ node setup-pi.mjs [setup|check|run] [options] [-- task]
   --pi-bin PATH        Pi executable (default pi on PATH)
   --base-url URL       Setup only, ZINC API base (default ${DEFAULT_BASE_URL})
   --api-key-env NAME   Setup only, environment variable for the endpoint key
-  --output TOKENS      Setup only, Pi's output budget (default up to 2048)
+  --output TOKENS      Setup only, Pi's output budget (default up to 4096)
   --force              Setup only, refresh this project's ZINC provider and context
 
 Start ZINC with a loaded model. Run opens Pi. Pass a task after run -- for a one-shot turn.`;
@@ -181,7 +181,7 @@ async function writeConfig(filename, original, value) {
 
 function outputBudget(input, context) {
   const limit =
-    input === undefined ? Math.min(2048, Math.max(1, Math.floor(context / 4))) : Number(input);
+    input === undefined ? Math.min(4096, Math.max(1, Math.floor(context / 4))) : Number(input);
   if (!Number.isSafeInteger(limit) || limit < 1 || limit >= context)
     throw new Error(`Use an integer --output between 1 and ${context - 1}`);
   return limit;

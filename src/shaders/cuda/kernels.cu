@@ -1204,6 +1204,70 @@ __device__ __forceinline__ void zinc_softmax_topk_wave(const float* logits, unsi
     if (lane < k) out[k + lane] = __float_as_uint(w * inv);
 }
 
+// zinc_softmax_topk_wave for k <= 8 and n_experts <= 256 with the same result:
+// keys (orderable value bits << 32 | ~index) give a total order that matches
+// its selection (largest value, ties to the lowest index, -0 equal to +0).
+// Each lane sorts its eight keys, then five butterfly merges keep the top 8
+// of each pair of lists: five dependent shuffle rounds instead of 5k.
+__device__ __forceinline__ unsigned long long zinc_topk_key(float v, unsigned idx) {
+    unsigned b = __float_as_uint(v + 0.0f);
+    b = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+    return ((unsigned long long)b << 32) | (unsigned long long)(~idx);
+}
+__device__ __forceinline__ float zinc_topk_key_value(unsigned long long key) {
+    unsigned b = (unsigned)(key >> 32);
+    b = (b & 0x80000000u) ? (b & 0x7fffffffu) : ~b;
+    return __uint_as_float(b);
+}
+__device__ __forceinline__ void zinc_topk_ce(unsigned long long& a, unsigned long long& b) {
+    const unsigned long long hi = a > b ? a : b, lo = a > b ? b : a;
+    a = hi;
+    b = lo;
+}
+__device__ __forceinline__ void zinc_softmax_top8_wave(const float* logits, unsigned* out, unsigned n_experts, unsigned k, unsigned lane) {
+    unsigned long long s[8];
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) {
+        const unsigned e = lane + 32u * j;
+        s[j] = e < n_experts ? zinc_topk_key(logits[e], e) : 0ull;
+    }
+    // Batcher's odd-even merge sort of eight, descending.
+    zinc_topk_ce(s[0], s[1]); zinc_topk_ce(s[2], s[3]); zinc_topk_ce(s[4], s[5]); zinc_topk_ce(s[6], s[7]);
+    zinc_topk_ce(s[0], s[2]); zinc_topk_ce(s[1], s[3]); zinc_topk_ce(s[4], s[6]); zinc_topk_ce(s[5], s[7]);
+    zinc_topk_ce(s[1], s[2]); zinc_topk_ce(s[5], s[6]);
+    zinc_topk_ce(s[0], s[4]); zinc_topk_ce(s[1], s[5]); zinc_topk_ce(s[2], s[6]); zinc_topk_ce(s[3], s[7]);
+    zinc_topk_ce(s[2], s[4]); zinc_topk_ce(s[3], s[5]);
+    zinc_topk_ce(s[1], s[2]); zinc_topk_ce(s[3], s[4]); zinc_topk_ce(s[5], s[6]);
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        unsigned long long p[8];
+#pragma unroll
+        for (unsigned j = 0; j < 8u; ++j) p[j] = __shfl_xor_sync(0xffffffffu, s[j], o);
+        // max(s[j], p[7 - j]) is the top eight of both lists, bitonic; three
+        // half-cleaner stages sort it.
+#pragma unroll
+        for (unsigned j = 0; j < 8u; ++j) s[j] = s[j] > p[7u - j] ? s[j] : p[7u - j];
+        zinc_topk_ce(s[0], s[4]); zinc_topk_ce(s[1], s[5]); zinc_topk_ce(s[2], s[6]); zinc_topk_ce(s[3], s[7]);
+        zinc_topk_ce(s[0], s[2]); zinc_topk_ce(s[1], s[3]); zinc_topk_ce(s[4], s[6]); zinc_topk_ce(s[5], s[7]);
+        zinc_topk_ce(s[0], s[1]); zinc_topk_ce(s[2], s[3]); zinc_topk_ce(s[4], s[5]); zinc_topk_ce(s[6], s[7]);
+    }
+    // Every lane holds the same top eight; lane ki keeps the ki-th.
+    unsigned long long mine = s[0];
+#pragma unroll
+    for (unsigned j = 1; j < 8u; ++j)
+        if (lane == j) mine = s[j];
+    const float picked = lane < k ? zinc_topk_key_value(mine) : __int_as_float(0xff800000);
+    if (lane < k) out[lane] = ~(unsigned)mine;
+    // The softmax of zinc_softmax_topk_wave, verbatim.
+    const float maxl = __shfl_sync(0xffffffffu, picked, 0);
+    float w = lane < k ? expf(picked - maxl) : 0.0f;
+    float wsum = w;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) wsum += __shfl_xor_sync(0xffffffffu, wsum, o);
+    const float inv = (wsum > 0.0f) ? 1.0f / wsum : 0.0f;
+    if (lane < k) out[k + lane] = __float_as_uint(w * inv);
+}
+
 extern "C" __global__ void softmax_topk_warp(const float* logits, unsigned* out, TopkPush pc) {
     zinc_softmax_topk_wave(logits, out, pc.n_experts, pc.k, threadIdx.x);
 }
@@ -1213,11 +1277,21 @@ extern "C" __global__ void softmax_topk_warp(const float* logits, unsigned* out,
 // finish, found with a counter that starts and ends at 0, loads all logits and
 // runs zinc_softmax_topk_wave. grid = (ceil(n_experts / 4), tokens), block =
 // 128; token t reads x[t*K ..] and owns logits, out (2k words) and counter[t].
-struct RouterTopkPush { unsigned n_experts, K, k; };
+//
+// With group_t = tokens (2-8, k <= 8, n_experts <= 256), the last token to
+// finish also writes the expert table of dmmv_q4k_experts_gu_grouped to
+// `group`: group[0] = U, the number of distinct experts; for u < U, the four
+// words at group[4 + 4u] are the u-th smallest expert id, the count of
+// (token, slot) pairs routed to it, then up to eight pair indices t * k + s
+// as bytes, in order. group[1] counts finished tokens (0 between launches).
+struct RouterTopkPush { unsigned n_experts, K, k, group_t; };
 extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float* w, const float* x, float* logits, unsigned* out,
-                                                                   unsigned* counter, RouterTopkPush pc) {
+                                                                   unsigned* counter, unsigned* group, RouterTopkPush pc) {
     __shared__ float lg[256];
     __shared__ unsigned last;
+    __shared__ unsigned gids[64];
+    __shared__ unsigned gbm[8];
+    unsigned* const out_all = out;
     x += (size_t)blockIdx.y * pc.K;
     logits += (size_t)blockIdx.y * pc.n_experts;
     out += (size_t)blockIdx.y * 2u * pc.k;
@@ -1244,8 +1318,49 @@ extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float* w
     const volatile float* vl = logits;
     for (unsigned i = threadIdx.x; i < pc.n_experts; i += blockDim.x) lg[i] = vl[i];
     __syncthreads();
-    if (threadIdx.x < 32u) zinc_softmax_topk_wave(lg, out, pc.n_experts, pc.k, threadIdx.x);
+    if (threadIdx.x < 32u) {
+        if (pc.k <= 8u && pc.n_experts <= 256u) zinc_softmax_top8_wave(lg, out, pc.n_experts, pc.k, threadIdx.x);
+        else zinc_softmax_topk_wave(lg, out, pc.n_experts, pc.k, threadIdx.x);
+    }
     if (threadIdx.x == 0) *counter = 0u;
+    if (pc.group_t == 0u) return;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(group + 1, 1u) == pc.group_t - 1u;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    const unsigned P = pc.group_t * pc.k;
+    if (threadIdx.x < 8u) gbm[threadIdx.x] = 0u;
+    __syncthreads();
+    if (threadIdx.x < P) {
+        const unsigned t = threadIdx.x / pc.k, s = threadIdx.x - t * pc.k;
+        const unsigned id = ((const volatile unsigned*)out_all)[t * 2u * pc.k + s] & 255u;
+        gids[threadIdx.x] = id;
+        atomicOr(&gbm[id >> 5], 1u << (id & 31u));
+    }
+    __syncthreads();
+    for (unsigned e = threadIdx.x; e < 256u; e += blockDim.x) {
+        const unsigned word = gbm[e >> 5];
+        if (((word >> (e & 31u)) & 1u) == 0u) continue;
+        unsigned rank = __popc(word & ((1u << (e & 31u)) - 1u));
+        for (unsigned k = 0; k < (e >> 5); ++k) rank += __popc(gbm[k]);
+        unsigned n = 0, p0 = 0, p1 = 0;
+        for (unsigned pi = 0; pi < P; ++pi) {
+            if (gids[pi] != e) continue;
+            if (n < 4u) p0 |= pi << (8u * n);
+            else p1 |= pi << (8u * (n - 4u));
+            ++n;
+        }
+        unsigned* te = group + 4u + 4u * rank;
+        te[0] = e; te[1] = n; te[2] = p0; te[3] = p1;
+    }
+    if (threadIdx.x == 0) {
+        unsigned U = 0;
+        for (unsigned k = 0; k < 8u; ++k) U += __popc(gbm[k]);
+        group[0] = U;
+        group[1] = 0u;
+    }
 }
 
 // ---- softmax_topk_batched (gemma4-MoE prefill router over all T tokens) ------
@@ -1438,6 +1553,321 @@ extern "C" __global__ void argmax_finalize(
             }
         }
         *token_id = gi;
+    }
+}
+
+// ---- Exact greedy LM head through a 4-bit pre-pass ----------------------------
+// The Q8_0 LM head is the largest single read of a decode step (0.54 GB for
+// Qwen4's 248K x 2048 head). For greedy decoding only its argmax is needed, so
+// lmq4_pass1 scores every row from a 4-bit copy of the head (318 MB) and
+// lmq4_pass2 rescores, with dmmv_q8_0_fast's exact arithmetic, only the rows
+// that could still win. Row r of the copy differs from the Q8_0 row by r_r, so
+// for an input h
+//   |L_r - A_r| <= c_r |h|_2 + e_r |h|_1,
+// L_r the logit dmmv_q8_0_fast computes and A_r the pre-pass score: c_r bounds
+// the weight difference (Cauchy-Schwarz, |r_r|_2) plus the float rounding of
+// L_r, e_r the float rounding of A_r, both with a wide margin. With M the exact
+// logit of the pre-pass winner, a row with A_r + bound < M scores strictly below
+// that row, so it cannot be the argmax or tie with it; the exact argmax of the
+// remaining rows (ties to the lower index, as argmax_partials breaks them) is the
+// argmax of the full head. On Qwen4 a median of ~12 rows of 248K are rescored.
+//
+// The copy keeps rows in groups of 32, a lane per row, so a wave's loads are
+// contiguous: entry (g * KB + b) * 32 + lane (KB = K / 32 blocks) holds row
+// g * 32 + lane's K-block b as 32 nibbles (byte j of word w: weight 8w + j in
+// the low nibble, 8w + 4 + j in the high one) and an f16 pair (d, m), weight =
+// d * q + m. rowce[row] = (c_r, e_r).
+struct LmQ4Push { unsigned V, K, T; };
+
+// The logit dmmv_q8_0_fast writes for `row` with a 64-thread block, computed by
+// one wave: lane l plays threads l and l + 32, and the two wave sums are added
+// as zinc_block_reduce_sum adds them. Valid in lane 0.
+__device__ __forceinline__ float zinc_lmq4_exact(const unsigned char* a, const float* x, unsigned row, unsigned K, unsigned lane) {
+    const unsigned bpr = K >> 5;
+    const unsigned char* arow = a + (size_t)row * bpr * 34u;
+    float part[2];
+#pragma unroll
+    for (unsigned h = 0; h < 2u; ++h) {
+        float sum = 0.0f;
+        for (unsigned b = lane + 32u * h; b < bpr; b += 64u) {
+            const unsigned char* blk = arow + (size_t)b * 34u;
+            float d = zinc_half_to_float((unsigned short)((unsigned)blk[0] | ((unsigned)blk[1] << 8)));
+            const signed char* qs = (const signed char*)(blk + 2);
+            const float4* xb = (const float4*)(x + (size_t)b * 32u);
+            #pragma unroll
+            for (unsigned j = 0; j < 8u; j++) { float4 xx = xb[j]; sum += d * ((float)qs[j*4]*xx.x + (float)qs[j*4+1]*xx.y + (float)qs[j*4+2]*xx.z + (float)qs[j*4+3]*xx.w); }
+        }
+        part[h] = zinc_warp_reduce_sum(sum);
+    }
+    return part[0] + part[1];
+}
+
+// float -> unsigned with the same order, for a 64-bit (score, row) atomic max.
+__device__ __forceinline__ unsigned long long zinc_lmq4_key(float v, unsigned row) {
+    unsigned u = __float_as_uint(v);
+    u = (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
+    return ((unsigned long long)u << 32) | (unsigned long long)(0xFFFFFFFFu - row);
+}
+
+// One-time copy of a Q8_0 head [V, K] into the 4-bit layout. grid = ceil(V / 32),
+// block = 32; the rows that pad the last group are written as zeros.
+extern "C" __global__ void lmq4_quantize(const unsigned char* __restrict__ q8, uint4* __restrict__ nib, unsigned* __restrict__ sc,
+                                         float2* __restrict__ rowce, LmQ4Push pc) {
+    const unsigned g = blockIdx.x, lane = threadIdx.x, row = g * 32u + lane;
+    const unsigned KB = pc.K >> 5;
+    float rr = 0.0f, ww = 0.0f, smax = 0.0f;
+    for (unsigned b = 0; b < KB; ++b) {
+        float w[32];
+        if (row < pc.V) {
+            const unsigned char* blk = q8 + ((size_t)row * KB + b) * 34u;
+            const float d = zinc_half_to_float((unsigned short)((unsigned)blk[0] | ((unsigned)blk[1] << 8)));
+#pragma unroll
+            for (unsigned k = 0; k < 32u; ++k) w[k] = d * (float)(signed char)blk[2u + k];
+        } else {
+#pragma unroll
+            for (unsigned k = 0; k < 32u; ++k) w[k] = 0.0f;
+        }
+        float lo = w[0], hi = w[0];
+#pragma unroll
+        for (unsigned k = 1; k < 32u; ++k) { lo = fminf(lo, w[k]); hi = fmaxf(hi, w[k]); }
+        const unsigned short dh = zinc_float_to_half((hi - lo) * (1.0f / 15.0f)), mh = zinc_float_to_half(lo);
+        const float dd = zinc_half_to_float(dh), mm = zinc_half_to_float(mh);
+        unsigned q[32];
+#pragma unroll
+        for (unsigned k = 0; k < 32u; ++k) {
+            const int v = dd > 0.0f ? (int)rintf((w[k] - mm) / dd) : 0;
+            q[k] = (unsigned)min(max(v, 0), 15);
+            const float r = w[k] - fmaf(dd, (float)q[k], mm);
+            rr = fmaf(r, r, rr);
+            ww = fmaf(w[k], w[k], ww);
+        }
+        unsigned wd[4];
+#pragma unroll
+        for (unsigned i = 0; i < 4u; ++i) {
+            unsigned v = 0;
+#pragma unroll
+            for (unsigned j = 0; j < 4u; ++j) v |= (q[8u * i + j] | (q[8u * i + 4u + j] << 4)) << (8u * j);
+            wd[i] = v;
+        }
+        const size_t e = ((size_t)g * KB + b) * 32u + lane;
+        nib[e] = make_uint4(wd[0], wd[1], wd[2], wd[3]);
+        sc[e] = (unsigned)dh | ((unsigned)mh << 16);
+        smax = fmaxf(smax, 15.0f * fabsf(dd) + fabsf(mm));
+    }
+    // c: |r|_2, plus 1e-4 |w|_2 for the rounding of the Q8_0 logit (about 20
+    // roundings deep, < 2e-6 |w|_2 |h|_2). e: 1e-4 of the largest |d| * 15 + |m|
+    // for the rounding of the pre-pass score (~100 roundings deep, < 6e-6 of it
+    // times |h|_1). Both padded by 0.1% for their own rounding.
+    rowce[row] = make_float2((sqrtf(rr) + 1e-4f * sqrtf(ww)) * 1.001f, 1e-4f * smax * 1.001f);
+}
+
+// Pass 1: A[t * V + row] = the 4-bit score of `row` for token t (t < T <= TMAX),
+// and a 64-bit atomic max of (score, row) per token in keys[t]. The block that
+// finishes last rescores each token's winner exactly and writes thr[t * 4] = its
+// logit M, thr[t * 4 + 1] = |h|_2 and thr[t * 4 + 2] = |h|_1 (both padded by
+// 0.1%), then clears keys and the done counter for the next launch.
+// grid = ceil(V / 256), block = 256: each wave scores a 32-row group. Every lane
+// of a wave reads the same inputs, so they load as wave-uniform values rather
+// than through LDS; only each 32-block's input sum is staged.
+template <int TMAX>
+__device__ __forceinline__ void lmq4_pass1_impl(const uint4* __restrict__ nib, const unsigned* __restrict__ sc,
+                                                const float* __restrict__ x, const unsigned char* __restrict__ q8,
+                                                float* __restrict__ A, unsigned long long* __restrict__ keys,
+                                                unsigned* __restrict__ done, float* __restrict__ thr, LmQ4Push pc) {
+    __shared__ float hs[TMAX][64];
+    __shared__ float bv[8][TMAX];
+    __shared__ unsigned bi[8][TMAX];
+    __shared__ bool last;
+    const unsigned tid = threadIdx.x, lane = tid & 31u, wid = tid >> 5;
+    const unsigned g = blockIdx.x * 8u + wid, row = g * 32u + lane;
+    const unsigned KB = pc.K >> 5, T = pc.T;
+    const bool live = g * 32u < pc.V;
+    for (unsigned i = tid; i < T * KB; i += 256u) {
+        const unsigned t = i / KB, b = i % KB;
+        const float4* xp = (const float4*)(x + (size_t)t * pc.K + b * 32u);
+        float s = 0.0f;
+#pragma unroll
+        for (unsigned j = 0; j < 8u; ++j) { const float4 v = xp[j]; s += (v.x + v.y) + (v.z + v.w); }
+        hs[t][b] = s;
+    }
+    __syncthreads();
+    float acc[TMAX];
+#pragma unroll
+    for (int t = 0; t < TMAX; ++t) acc[t] = 0.0f;
+    if (live) {
+        const size_t e0 = (size_t)g * KB * 32u + lane;
+        for (unsigned bb = 0; bb < KB; ++bb) {
+            const uint4 w4 = nib[e0 + (size_t)bb * 32u];
+            const unsigned s2 = sc[e0 + (size_t)bb * 32u];
+            const float d = zinc_half_to_float((unsigned short)(s2 & 0xffffu)), m = zinc_half_to_float((unsigned short)(s2 >> 16));
+            float q[32];
+            const unsigned ws[4] = {w4.x, w4.y, w4.z, w4.w};
+#pragma unroll
+            for (unsigned i = 0; i < 4u; ++i) {
+                const unsigned lo = ws[i] & 0x0F0F0F0Fu, hi = (ws[i] >> 4) & 0x0F0F0F0Fu;
+#pragma unroll
+                for (unsigned j = 0; j < 4u; ++j) {
+                    q[8u * i + j] = (float)((lo >> (8u * j)) & 0xffu);
+                    q[8u * i + 4u + j] = (float)((hi >> (8u * j)) & 0xffu);
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < TMAX; ++t) {
+                if (t < (int)T) {
+                    const float4* xv = (const float4*)(x + (size_t)t * pc.K + bb * 32u);
+                    float s0 = 0.0f, s1 = 0.0f, s2f = 0.0f, s3 = 0.0f;
+#pragma unroll
+                    for (unsigned j = 0; j < 8u; ++j) {
+                        const float4 xx = xv[j];
+                        s0 = fmaf(q[4u * j], xx.x, s0);
+                        s1 = fmaf(q[4u * j + 1u], xx.y, s1);
+                        s2f = fmaf(q[4u * j + 2u], xx.z, s2f);
+                        s3 = fmaf(q[4u * j + 3u], xx.w, s3);
+                    }
+                    acc[t] = fmaf(d, (s0 + s1) + (s2f + s3), fmaf(m, hs[t][bb], acc[t]));
+                }
+            }
+        }
+    }
+    // Scores, and each token's best row in this block.
+#pragma unroll
+    for (int t = 0; t < TMAX; ++t) {
+        if (t >= (int)T) break;
+        float best = (live && row < pc.V) ? acc[t] : -3.4e38f;
+        unsigned bidx = row;
+        if (live && row < pc.V) A[(size_t)t * pc.V + row] = acc[t];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+            const unsigned oi = __shfl_xor_sync(0xffffffffu, bidx, o);
+            if (ov > best || (ov == best && oi < bidx)) { best = ov; bidx = oi; }
+        }
+        if (lane == 0u) { bv[wid][t] = best; bi[wid][t] = bidx; }
+    }
+    __syncthreads();
+    if (tid < T) {
+        float best = bv[0][tid];
+        unsigned bidx = bi[0][tid];
+        for (unsigned w = 1; w < 8u; ++w)
+            if (bv[w][tid] > best || (bv[w][tid] == best && bi[w][tid] < bidx)) { best = bv[w][tid]; bidx = bi[w][tid]; }
+        if (best > -3.4e38f) atomicMax(keys + tid, zinc_lmq4_key(best, bidx));
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0u) last = atomicAdd(done, 1u) == gridDim.x - 1u;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    if (wid < T) {
+        const unsigned t = wid;
+        const unsigned long long key = atomicMax(keys + t, 0ull);
+        const unsigned win = 0xFFFFFFFFu - (unsigned)(key & 0xFFFFFFFFull);
+        const float* xt = x + (size_t)t * pc.K;
+        const float M = zinc_lmq4_exact(q8, xt, win < pc.V ? win : 0u, pc.K, lane);
+        float ss = 0.0f, s1 = 0.0f;
+        for (unsigned i = lane; i < pc.K; i += 32u) { const float v = xt[i]; ss = fmaf(v, v, ss); s1 += fabsf(v); }
+        ss = zinc_warp_reduce_sum(ss);
+        s1 = zinc_warp_reduce_sum(s1);
+        if (lane == 0u) {
+            thr[t * 4u] = M;
+            thr[t * 4u + 1u] = sqrtf(ss) * 1.001f;
+            thr[t * 4u + 2u] = s1 * 1.001f;
+            keys[t] = 0ull;
+        }
+    }
+    if (tid == 0u) *done = 0u;
+}
+#define ZINC_LMQ4_PASS1(NAME, TMAX)                                                                                        \
+    extern "C" __global__ __launch_bounds__(256) void NAME(const uint4* nib, const unsigned* sc, const float* x,               \
+                                                           const unsigned char* q8, float* A, unsigned long long* keys,         \
+                                                           unsigned* done, float* thr, LmQ4Push pc) {                           \
+        lmq4_pass1_impl<TMAX>(nib, sc, x, q8, A, keys, done, thr, pc);                                                        \
+    }
+ZINC_LMQ4_PASS1(lmq4_pass1_t1, 1)
+ZINC_LMQ4_PASS1(lmq4_pass1_t4, 4)
+ZINC_LMQ4_PASS1(lmq4_pass1_t8, 8)
+
+// Pass 2: rows whose score plus bound reaches the token's M are rescored exactly;
+// part[(t * gridDim.x + block) * 2] = (value, row) of the block's best (value
+// -3.4e38, row ~0 when it has none). grid = ceil(V / 256), block = 256: wave w
+// tests 32-row chunk blockIdx.x + gridDim.x * w, then the block's waves share
+// the candidates.
+extern "C" __global__ __launch_bounds__(256) void lmq4_pass2(const float* __restrict__ A, const float2* __restrict__ rowce,
+                                                             const float* __restrict__ thr, const unsigned char* __restrict__ q8,
+                                                             const float* __restrict__ x, float* __restrict__ part, LmQ4Push pc) {
+    __shared__ unsigned list[8 * 32 * 8];
+    __shared__ unsigned n_list;
+    __shared__ float bv[8][8];
+    __shared__ unsigned bi[8][8];
+    const unsigned tid = threadIdx.x, lane = tid & 31u, wid = tid >> 5;
+    if (tid == 0u) n_list = 0u;
+    __syncthreads();
+    const unsigned chunk = blockIdx.x + gridDim.x * wid, row = chunk * 32u + lane;
+    if (row < pc.V) {
+        const float2 ce = rowce[row];
+        for (unsigned t = 0; t < pc.T; ++t) {
+            const float a = A[(size_t)t * pc.V + row];
+            const float B = fmaf(ce.x, thr[t * 4u + 1u], ce.y * thr[t * 4u + 2u]);
+            const float hi = a + B * (1.0f + 0x1p-10f) + (fabsf(a) + B) * 0x1p-20f + 1e-30f;
+            if (hi >= thr[t * 4u]) list[atomicAdd(&n_list, 1u)] = (t << 24) | row;
+        }
+    }
+    __syncthreads();
+    const unsigned n = n_list;
+    float best[8];
+    unsigned bidx[8];
+#pragma unroll
+    for (int t = 0; t < 8; ++t) { best[t] = -3.4e38f; bidx[t] = 0xFFFFFFFFu; }
+    for (unsigned i = wid; i < n; i += 8u) {
+        const unsigned c = list[i], t = c >> 24, r = c & 0xFFFFFFu;
+        const float v = zinc_lmq4_exact(q8, x + (size_t)t * pc.K, r, pc.K, lane);
+#pragma unroll
+        for (int u = 0; u < 8; ++u)
+            if ((unsigned)u == t && (v > best[u] || (v == best[u] && r < bidx[u]))) { best[u] = v; bidx[u] = r; }
+    }
+    if (lane == 0u) {
+#pragma unroll
+        for (int t = 0; t < 8; ++t) { bv[wid][t] = best[t]; bi[wid][t] = bidx[t]; }
+    }
+    __syncthreads();
+    if (tid < pc.T) {
+        float b = bv[0][tid];
+        unsigned bx = bi[0][tid];
+        for (unsigned w = 1; w < 8u; ++w)
+            if (bv[w][tid] > b || (bv[w][tid] == b && bi[w][tid] < bx)) { b = bv[w][tid]; bx = bi[w][tid]; }
+        float* p = part + ((size_t)tid * gridDim.x + blockIdx.x) * 2u;
+        p[0] = b;
+        p[1] = __uint_as_float(bx);
+    }
+}
+
+// The argmax of each token from pass 2's `nb` partials. grid = T, block = 256.
+struct LmQ4FinalPush { unsigned nb; };
+extern "C" __global__ __launch_bounds__(256) void lmq4_finalize(const float* __restrict__ part, unsigned* __restrict__ out, LmQ4FinalPush pc) {
+    __shared__ float sv[8];
+    __shared__ unsigned si[8];
+    const unsigned t = blockIdx.x, tid = threadIdx.x, lane = tid & 31u, wid = tid >> 5;
+    float best = -3.4e38f;
+    unsigned bidx = 0xFFFFFFFFu;
+    for (unsigned i = tid; i < pc.nb; i += 256u) {
+        const float* p = part + ((size_t)t * pc.nb + i) * 2u;
+        const float v = p[0];
+        const unsigned r = __float_as_uint(p[1]);
+        if (v > best || (v == best && r < bidx)) { best = v; bidx = r; }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+        const unsigned oi = __shfl_xor_sync(0xffffffffu, bidx, o);
+        if (ov > best || (ov == best && oi < bidx)) { best = ov; bidx = oi; }
+    }
+    if (lane == 0u) { sv[wid] = best; si[wid] = bidx; }
+    __syncthreads();
+    if (tid == 0u) {
+        for (unsigned w = 1; w < 8u; ++w)
+            if (sv[w] > best || (sv[w] == best && si[w] < bidx)) { best = sv[w]; bidx = si[w]; }
+        // Only reached with no candidate at all (a non-finite logit); 0 as argmax_partials would.
+        out[t] = bidx == 0xFFFFFFFFu ? 0u : bidx;
     }
 }
 
@@ -5552,6 +5982,55 @@ __device__ __forceinline__ float zinc_q4k_part16(const unsigned* a_u32, unsigned
     return sum;
 }
 
+// zinc_q4k_part16 split so several tokens can share one dequantization:
+// the six words a lane reads of a superblock (`p` points at it, `qo` =
+// q_off / 4), the lane's 16 weights (f * q - b), then the dot with by0..by3.
+// The arithmetic is zinc_q4k_part16's, so the result is too. Masking four
+// nibbles at once lets ROCm convert each with one v_cvt_f32_ubyteN (the asm
+// keeps the compiler from folding the mask back into per-nibble bit-field
+// extracts); small integers convert exactly.
+struct ZincQ4kWords { unsigned dd, sc0, sc1, sc2, qs0, qs1; };
+
+#if defined(ZINC_ROCM)
+#define ZINC_OPAQUE_U32(v) asm("" : "+v"(v))
+#else
+#define ZINC_OPAQUE_U32(v) ((void)0)
+#endif
+
+__device__ __forceinline__ ZincQ4kWords zinc_q4k_load16(const unsigned* p, unsigned qo) {
+    ZincQ4kWords w;
+    w.dd = p[0];
+    w.sc0 = p[1]; w.sc1 = p[2]; w.sc2 = p[3];
+    const unsigned* q = p + 4u + qo;
+    w.qs0 = q[0]; w.qs1 = q[16];
+    return w;
+}
+
+__device__ __forceinline__ void zinc_q4k_deq16(ZincQ4kWords w, unsigned shift, float* o) {
+    const float d = zinc_half_to_float((unsigned short)(w.dd & 0xFFFF));
+    const float dm = zinc_half_to_float((unsigned short)(w.dd >> 16));
+    const unsigned s0 = w.sc0 >> shift, s1 = w.sc1 >> shift, s2 = w.sc2 >> shift;
+    const float f0 = d * (float)(s0 & 0x3Fu), b0 = dm * (float)(s1 & 0x3Fu);
+    const float f1 = d * (float)((s0 >> 8) & 0x3Fu), b1 = dm * (float)((s1 >> 8) & 0x3Fu);
+    const float f2 = d * (float)((s2 & 0xFu) | ((s0 & 0xC0u) >> 2)), b2 = dm * (float)(((s2 & 0xF0u) >> 4) | ((s1 & 0xC0u) >> 2));
+    const float f3 = d * (float)(((s2 >> 8) & 0xFu) | (((s0 >> 8) & 0xC0u) >> 2)), b3 = dm * (float)((((s2 >> 8) & 0xF0u) >> 4) | (((s1 >> 8) & 0xC0u) >> 2));
+    unsigned lo0 = w.qs0 & 0x0F0F0F0Fu, hi0 = (w.qs0 >> 4) & 0x0F0F0F0Fu;
+    unsigned lo1 = w.qs1 & 0x0F0F0F0Fu, hi1 = (w.qs1 >> 4) & 0x0F0F0F0Fu;
+    ZINC_OPAQUE_U32(lo0); ZINC_OPAQUE_U32(hi0); ZINC_OPAQUE_U32(lo1); ZINC_OPAQUE_U32(hi1);
+    o[0] = f0*(float)(lo0&0xFFu)-b0; o[1] = f0*(float)((lo0>>8)&0xFFu)-b0; o[2] = f0*(float)((lo0>>16)&0xFFu)-b0; o[3] = f0*(float)(lo0>>24)-b0;
+    o[4] = f1*(float)(hi0&0xFFu)-b1; o[5] = f1*(float)((hi0>>8)&0xFFu)-b1; o[6] = f1*(float)((hi0>>16)&0xFFu)-b1; o[7] = f1*(float)(hi0>>24)-b1;
+    o[8] = f2*(float)(lo1&0xFFu)-b2; o[9] = f2*(float)((lo1>>8)&0xFFu)-b2; o[10] = f2*(float)((lo1>>16)&0xFFu)-b2; o[11] = f2*(float)(lo1>>24)-b2;
+    o[12] = f3*(float)(hi1&0xFFu)-b3; o[13] = f3*(float)((hi1>>8)&0xFFu)-b3; o[14] = f3*(float)((hi1>>16)&0xFFu)-b3; o[15] = f3*(float)(hi1>>24)-b3;
+}
+
+__device__ __forceinline__ float zinc_q4k_dotw16(const float* o, float4 by0, float4 by1, float4 by2, float4 by3) {
+    float sum = o[0]*by0.x + o[1]*by0.y + o[2]*by0.z + o[3]*by0.w;
+    sum += o[4]*by1.x + o[5]*by1.y + o[6]*by1.z + o[7]*by1.w;
+    sum += o[8]*by2.x + o[9]*by2.y + o[10]*by2.z + o[11]*by2.w;
+    sum += o[12]*by3.x + o[13]*by3.y + o[14]*by3.z + o[15]*by3.w;
+    return sum;
+}
+
 // ---- wave-per-row MoE decode (Qwen4) ------------------------------------------
 // The block-per-row kernels above spend a 64-thread block and a shared-memory
 // reduction on each 1-2 KB row; K = 512 down rows leave half its lanes idle.
@@ -5672,6 +6151,194 @@ extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_down_wave(
         for (unsigned i = grp; i < bpr; i += 2u) {
             const unsigned bidx = (i * 256u + y_loc) >> 2, bidx2 = (i * 256u + y_loc + 128u) >> 2;
             part[e] += zinc_q4k_part16(a_down, base + i * 36u, q_off, shift, xv[bidx], xv[bidx + 8u], xv[bidx2], xv[bidx2 + 8u]);
+        }
+    }
+    float sh = 0.0f;
+    if (pc.sh_rows != 0u)
+        sh = zinc_q8_0_wave_part(sh_down + (size_t)row * (pc.K >> 5) * 34u, act + (size_t)pc.n_used * pc.K, pc.K >> 5, lane);
+    float sum = 0.0f;
+#pragma unroll
+    for (unsigned e = 0; e < 8u; ++e) {
+        if (e >= pc.n_used) break;
+        const float r = zinc_warp_reduce_sum(part[e]);
+        sum += __uint_as_float(routing[pc.n_used + e]) * r;
+    }
+    if (pc.sh_rows != 0u) {
+        sh = zinc_warp_reduce_sum(sh);
+        sum += (1.0f / (1.0f + expf(-gate_scalar[0]))) * sh;
+    }
+    if (lane == 0u) y[row] += sum;
+}
+
+// dmmv_q4k_experts_gu_wave for the T tokens of a speculative verify, grouped
+// by expert: a wave owns (distinct expert, row) and dequantizes each weight
+// once for every token routed to that expert; the Q8_0 shared expert's rows
+// serve all T tokens. The expert table comes from moe_router_topk (group_t =
+// T). Per token the lane split, accumulation order and reductions are the
+// per-token kernel's, so act and gate_scalar are bit-identical to it.
+// sh_rows == M, M % 8 == 0, T <= 8, T * n_used <= 64.
+// grid = (sh_rows / 8 + 1 + ceil(T * n_used * M / 8)): shared rows, then the
+// gate scalars (one wave per token), then the routed waves; waves past U * M
+// exit.
+struct ExpertsGroupPush { unsigned M, K, slice_a, slice_b, n_used, sh_rows, T; };
+extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_gu_grouped(
+    const unsigned* a_gate, const unsigned* a_up, const float* x, float* act, const unsigned* group,
+    const unsigned char* sh_gate, const unsigned char* sh_up, const float* sh_gi, float* gate_scalar, ExpertsGroupPush pc) {
+    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    const unsigned NU = pc.n_used, T = pc.T;
+    const unsigned stride = (NU + 1u) * pc.M;
+    const unsigned sh_blocks = pc.sh_rows >> 3;
+    if (blockIdx.x < sh_blocks) {
+        // zinc_q8_0_wave_part for each token, gate and up interleaved.
+        const unsigned row = blockIdx.x * 8u + warp;
+        const unsigned nblk = pc.K >> 5;
+        const size_t off = (size_t)row * nblk * 34u;
+        const unsigned sub = (lane & 3u) * 8u;
+        float sg[8], su[8];
+#pragma unroll
+        for (unsigned j = 0; j < 8u; ++j) { sg[j] = 0.0f; su[j] = 0.0f; }
+        for (unsigned b = lane >> 2; b < nblk; b += 8u) {
+            const unsigned char* bg = sh_gate + off + (size_t)b * 34u;
+            const unsigned char* bu = sh_up + off + (size_t)b * 34u;
+            const float dg = zinc_half_to_float(*(const unsigned short*)bg);
+            const float du = zinc_half_to_float(*(const unsigned short*)bu);
+            const unsigned short* qg = (const unsigned short*)(bg + 2u + sub);
+            const unsigned short* qu = (const unsigned short*)(bu + 2u + sub);
+            const unsigned short g0 = qg[0], g1 = qg[1], g2 = qg[2], g3 = qg[3];
+            const unsigned short u0 = qu[0], u1 = qu[1], u2 = qu[2], u3 = qu[3];
+            const float* xb = x + b * 32u + sub;
+#pragma unroll
+            for (unsigned j = 0; j < 8u; ++j) {
+                if (j >= T) break;
+                const float4 x0 = *(const float4*)(xb + j * pc.K), x1 = *(const float4*)(xb + j * pc.K + 4u);
+                const float pg = (float)(signed char)(g0 & 0xffu) * x0.x + (float)(signed char)(g0 >> 8) * x0.y +
+                                 (float)(signed char)(g1 & 0xffu) * x0.z + (float)(signed char)(g1 >> 8) * x0.w +
+                                 (float)(signed char)(g2 & 0xffu) * x1.x + (float)(signed char)(g2 >> 8) * x1.y +
+                                 (float)(signed char)(g3 & 0xffu) * x1.z + (float)(signed char)(g3 >> 8) * x1.w;
+                sg[j] += dg * pg;
+                const float pu = (float)(signed char)(u0 & 0xffu) * x0.x + (float)(signed char)(u0 >> 8) * x0.y +
+                                 (float)(signed char)(u1 & 0xffu) * x0.z + (float)(signed char)(u1 >> 8) * x0.w +
+                                 (float)(signed char)(u2 & 0xffu) * x1.x + (float)(signed char)(u2 >> 8) * x1.y +
+                                 (float)(signed char)(u3 & 0xffu) * x1.z + (float)(signed char)(u3 >> 8) * x1.w;
+                su[j] += du * pu;
+            }
+        }
+#pragma unroll
+        for (unsigned j = 0; j < 8u; ++j) {
+            if (j >= T) break;
+            const float g = zinc_warp_reduce_sum(sg[j]);
+            const float u = zinc_warp_reduce_sum(su[j]);
+            if (lane == 0u) act[(size_t)j * stride + NU * pc.M + row] = (g / (1.0f + expf(-g))) * u;
+        }
+        return;
+    }
+    if (blockIdx.x == sh_blocks) {
+        if (warp >= T) return;
+        const float* xt = x + (size_t)warp * pc.K;
+        float sg = 0.0f;
+        for (unsigned k = lane * 4u; k < pc.K; k += 128u) {
+            const float4 w = *(const float4*)(sh_gi + k), v = *(const float4*)(xt + k);
+            sg += w.x * v.x + w.y * v.y + w.z * v.z + w.w * v.w;
+        }
+        sg = zinc_warp_reduce_sum(sg);
+        if (lane == 0u) gate_scalar[warp] = sg;
+        return;
+    }
+    const unsigned w = (blockIdx.x - sh_blocks - 1u) * 8u + warp;
+    const unsigned u = w / pc.M, row = w - u * pc.M;
+    if (u >= group[0]) return;
+    const uint4 te = *(const uint4*)(group + 4u + 4u * u);
+    const unsigned E = te.x, n = te.y;
+    const unsigned bpr = pc.K >> 8;
+    const unsigned itid = lane & 15u, grp = lane >> 4;
+    const unsigned il = itid >> 2, ir = itid & 3u, v_im = il >> 1, v_in = il & 1u;
+    const unsigned l0 = 4u * (2u * ir + v_in);
+    const unsigned q_off = 32u * v_im + l0, y_loc = 64u * v_im + l0, shift = v_im * 16u;
+    const unsigned* pg0 = a_gate + ((E * pc.slice_a) >> 2) + (row * bpr + grp) * 36u;
+    const unsigned* pu0 = a_up + ((E * pc.slice_b) >> 2) + (row * bpr + grp) * 36u;
+    const float* xb0 = x + grp * 256u + y_loc;
+    // Four tokens per pass keep the registers of a wave in check; a fifth
+    // token on one expert (rare) re-reads the weights.
+    for (unsigned jc = 0; jc < n; jc += 4u) {
+        const unsigned pk = jc == 0u ? te.z : te.w;  // this pass's pair indices, a byte each
+        unsigned xo[4];
+#pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) xo[j] = (((pk >> (8u * j)) & 255u) / NU) * pc.K;
+        float sg[4], su[4];
+#pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) { sg[j] = 0.0f; su[j] = 0.0f; }
+        const unsigned* pg = pg0;
+        const unsigned* pu = pu0;
+        const float* xb = xb0;
+        for (unsigned i = grp; i < bpr; i += 2u) {
+            float4 a0[4], a1[4], a2[4], a3[4];
+#pragma unroll
+            for (unsigned j = 0; j < 4u; ++j) {
+                if (jc + j >= n) break;
+                const float4* xv = (const float4*)(xb + xo[j]);
+                a0[j] = xv[0]; a1[j] = xv[8]; a2[j] = xv[32]; a3[j] = xv[40];
+            }
+            float wq[16];
+            zinc_q4k_deq16(zinc_q4k_load16(pg, q_off >> 2), shift, wq);
+#pragma unroll
+            for (unsigned j = 0; j < 4u; ++j) {
+                if (jc + j >= n) break;
+                sg[j] += zinc_q4k_dotw16(wq, a0[j], a1[j], a2[j], a3[j]);
+            }
+            zinc_q4k_deq16(zinc_q4k_load16(pu, q_off >> 2), shift, wq);
+#pragma unroll
+            for (unsigned j = 0; j < 4u; ++j) {
+                if (jc + j >= n) break;
+                su[j] += zinc_q4k_dotw16(wq, a0[j], a1[j], a2[j], a3[j]);
+            }
+            pg += 72u; pu += 72u; xb += 512u;
+        }
+#pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) {
+            if (jc + j >= n) break;
+            const float g = zinc_warp_reduce_sum(sg[j]);
+            const float u2 = zinc_warp_reduce_sum(su[j]);
+            const unsigned pj = (pk >> (8u * j)) & 255u;
+            const unsigned t = pj / NU, s = pj - t * NU;
+            if (lane == 0u) act[(size_t)t * stride + s * pc.M + row] = (g / (1.0f + expf(-g))) * u2;
+        }
+    }
+}
+
+// dmmv_q4k_experts_down_wave for a verify's rows: the same grid, lane split
+// and arithmetic (zinc_q4k_deq16 + zinc_q4k_dotw16 = zinc_q4k_part16), so
+// the same bits, with each slot's loads at immediate offsets from one pointer.
+// On the R9700 this is 13% faster than the original at 4 tokens (43.6 -> 37.9
+// us a layer, in place) but 20% slower in single-token decode (17.4 -> 20.8
+// us), so decode keeps the original.
+extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_down_wave_t(
+    const unsigned* a_down, const float* act, float* y, const unsigned* routing, const unsigned char* sh_down,
+    const float* gate_scalar, ExpertsWavePush pc) {
+    const unsigned tok = blockIdx.y;
+    act += (size_t)tok * (pc.n_used + (pc.sh_rows != 0u ? 1u : 0u)) * pc.K;
+    y += (size_t)tok * pc.M;
+    routing += tok * 2u * pc.n_used;
+    gate_scalar += tok;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned row = blockIdx.x * 8u + (threadIdx.x >> 5);
+    if (row >= pc.M) return;
+    const unsigned bpr = pc.K >> 8;
+    const unsigned itid = lane & 15u, grp = lane >> 4;
+    const unsigned il = itid >> 2, ir = itid & 3u, v_im = il >> 1, v_in = il & 1u;
+    const unsigned l0 = 4u * (2u * ir + v_in);
+    const unsigned q_off = 32u * v_im + l0, y_loc = 64u * v_im + l0, shift = v_im * 16u;
+    float part[8];
+#pragma unroll
+    for (unsigned e = 0; e < 8u; ++e) {
+        part[e] = 0.0f;
+        if (e >= pc.n_used) continue;
+        const unsigned* p = a_down + ((routing[e] * pc.slice_a) >> 2) + (row * bpr + grp) * 36u;
+        const float4* xv = (const float4*)(act + (size_t)e * pc.K + grp * 256u + y_loc);
+        for (unsigned i = grp; i < bpr; i += 2u) {
+            float o[16];
+            zinc_q4k_deq16(zinc_q4k_load16(p, q_off >> 2), shift, o);
+            part[e] += zinc_q4k_dotw16(o, xv[0], xv[8], xv[32], xv[40]);
+            p += 72u; xv += 128u;
         }
     }
     float sh = 0.0f;
