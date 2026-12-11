@@ -2246,8 +2246,9 @@ const AcceleratorManager = struct {
     max_ctx: u32,
     inventory: accelerator_catalog.Inventory,
     current: ?*AcceleratorResources = null,
-    /// UNIX seconds when the server started, for `/health` uptime.
-    started_at: i64 = 0,
+    /// UNIX seconds when the server started, for `/health` uptime. No default:
+    /// the one constructor (runCudaServe) must set it.
+    started_at: i64,
     /// Every generation holds a shared lease until its channel has drained.
     /// Exclusive lifecycle operations therefore never release in-use weights.
     lifecycle: host_io.RwLock = .{},
@@ -2466,7 +2467,14 @@ fn acceleratorInfo(model_id: ?[]const u8, context_length: u32) !capabilities_mod
 }
 
 /// OpenAI clients get one JSON response unless they ask for `"stream": true`,
-/// as on the Vulkan server. Releases up to 0.2.0 streamed by default.
+/// as on the Vulkan server.
+///
+/// Deliberate client-visible change: native servers up to 0.2.0 streamed when
+/// `stream` was omitted. A client written against OpenAI's API (the contract
+/// this endpoint implements) expects JSON then, and the OpenAI API smoke fails
+/// on SSE. Clients that relied on the old default must send `"stream": true`;
+/// the 0.3.0 release notes and the ROCM.md / RUNNING_ZINC.md troubleshooting
+/// rows say so. A compatibility flag would keep the non-standard default alive.
 fn serveStreams(body: ServeReqBody) bool {
     return body.stream orelse false;
 }

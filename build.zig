@@ -221,7 +221,19 @@ fn resolveBunExe(b: *std.Build) []const u8 {
 /// without environment overrides inherits the live environment, so the
 /// overrides go through env(1) instead. The Bun directory is prepended to the
 /// live PATH for tests that start `bun` by name.
+///
+/// Every value reaches env(1) as its own argv element through `"$@"`; the
+/// shell never word-splits or expands them. Hosts without /bin/sh keep the
+/// configure-time environment.
 fn addLiveEnvCommand(b: *std.Build, bun_exe: []const u8, vars: []const []const u8, argv: []const []const u8) *std.Build.Step.Run {
+    if (b.graph.host.result.os.tag == .windows) {
+        const run = b.addSystemCommand(argv);
+        for (vars) |pair| {
+            const eq = std.mem.indexOfScalar(u8, pair, '=') orelse @panic("addLiveEnvCommand vars are KEY=value");
+            run.setEnvironmentVariable(pair[0..eq], pair[eq + 1 ..]);
+        }
+        return run;
+    }
     const bun_dir = if (std.fs.path.isAbsolute(bun_exe)) std.fs.path.dirname(bun_exe) orelse "" else "";
     const script = "if [ -n \"$1\" ]; then PATH=\"$1${PATH:+:$PATH}\"; export PATH; fi; shift; exec env \"$@\"";
     const run = b.addSystemCommand(&.{ "/bin/sh", "-c", script, "sh", bun_dir });

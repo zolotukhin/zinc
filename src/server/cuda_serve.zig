@@ -340,6 +340,8 @@ pub const ServeEngine = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         const in_flight: u32 = @intCast(self.registry.count());
+        // Every pending request is registered, so pending <= in_flight; the
+        // clamp keeps `active` from wrapping if that invariant ever breaks.
         const queued: u32 = @intCast(@min(self.sched.pending.items.len, in_flight));
         return .{ .active = in_flight - queued, .queued = queued };
     }
