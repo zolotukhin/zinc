@@ -390,6 +390,20 @@ baseline, passed through `--rdna-llama-server`. A Vulkan device such as
 comparison. Never relabel one as the other. The benchmark artifact records the exact choice, binary checksum, and
 revision.
 
+The December 11, 2026 refresh remeasured all five active ROCm models on the
+R9700 under ROCm 10.2.0: ZINC `10a53dfd` against a llama.cpp HIP build of the
+pinned `2ce91a90`. It repeated the December 1 protocol. Inkling 2 Mini and
+Muse Glimmer received pre-rendered raw prompts and the Qwen models chat
+requests, with prompt caching off in both engines. Models with a draft path
+ran with drafting on and off; Qwen4 ran with drafting off in both engines.
+Two results now favor llama.cpp: Inkling 2 Mini prompt processing on the
+medium and long contexts, and its DSpark decode on three of four prompts.
+Those DSpark rows keep the output caution from the
+[Inkling DSpark output check](#inkling-dspark-output-check) and give no ratio.
+ZINC's Qwen 3.8 decode with drafting off is unchanged. With drafting on it is
+1–8% lower, tracking its draft acceptance, which fell on three of four
+workloads (core prompt 46.2% to 40.3%); llama.cpp's acceptance rose on two.
+
 The current results and raw samples live on the
 [benchmark dashboard](https://zolotukhin.ai/zinc/benchmarks/#rdna-rocm). The
 older `llama-bench` pp/tg microbench archive has been retired so it cannot be
