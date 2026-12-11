@@ -10,24 +10,24 @@ Hardware specifications, SM microarchitecture, PTX/SASS instruction surface, and
 
 Full dies (whitepaper Appendices A–C): GB202 = 192 SM / 24576 CUDA / 768 Tensor / 128 MB L2 / 512-bit; GB203 = 84 SM / 10752 CUDA / 64 MB L2 / 256-bit; GB205 = 50 SM / 6400 CUDA / 48 MB L2 / 192-bit; GB206 = 36 SM / 4608 CUDA / 32 MB L2 / 128-bit.
 
-| | RTX 5090 | RTX 5080 | RTX 5070 Ti | RTX 5070 | RTX 5060 Ti | RTX 5060 |
-|---|---|---|---|---|---|---|
-| **Die** | GB202 | GB203 | GB203 | GB205 | GB206 | GB206 |
-| **SM count** | 170 | 84 | 70 | 48 | 36 | 30 |
-| **CUDA cores** | 21760 | 10752 | 8960 | 6144 | 4608 | 3840 |
-| **Tensor cores (5th gen)** | 680 | 336 | 280 | 192 | 144 | 120 |
-| **RT cores (4th gen)** | 170 | 84 | 70 | 48 | 36 | 30 |
-| **VRAM** | 32 GB GDDR7 | 16 GB GDDR7 | 16 GB GDDR7 | 12 GB GDDR7 | 16/8 GB GDDR7 | 8 GB GDDR7 |
-| **Memory bus** | 512-bit | 256-bit | 256-bit | 192-bit | 128-bit | 128-bit |
-| **Memory speed** | 28 Gbps | 30 Gbps | 28 Gbps | 28 Gbps | 28 Gbps | 28 Gbps |
-| **Memory bandwidth** | 1792 GB/s | 960 GB/s | 896 GB/s | 672 GB/s | 448 GB/s | 448 GB/s |
-| **L2 cache** | 96 MB | 64 MB | 48 MB | 48 MB | 32 MB | 24 MB |
-| **Boost clock** | 2407 MHz | 2617 MHz | 2452 MHz | 2512 MHz | 2572 MHz | 2497 MHz |
-| **TGP** | 575 W | 360 W | 300 W | 250 W | 180 W | 145 W |
-| **PCIe** | Gen 5 | Gen 5 | Gen 5 | Gen 5 | Gen 5 | Gen 5 |
-| **Transistors** | 92.2 B | 45.6 B | 45.6 B | 31.1 B | 21.9 B | 21.9 B |
-| **Die size** | 750 mm² | 378 mm² | 378 mm² | 263 mm² | 181 mm² | 181 mm² |
-| **Process** | TSMC 4N | TSMC 4N | TSMC 4N | TSMC 4N | TSMC 4N | TSMC 4N |
+|                            | RTX 5090    | RTX 5080    | RTX 5070 Ti | RTX 5070    | RTX 5060 Ti   | RTX 5060   |
+| -------------------------- | ----------- | ----------- | ----------- | ----------- | ------------- | ---------- |
+| **Die**                    | GB202       | GB203       | GB203       | GB205       | GB206         | GB206      |
+| **SM count**               | 170         | 84          | 70          | 48          | 36            | 30         |
+| **CUDA cores**             | 21760       | 10752       | 8960        | 6144        | 4608          | 3840       |
+| **Tensor cores (5th gen)** | 680         | 336         | 280         | 192         | 144           | 120        |
+| **RT cores (4th gen)**     | 170         | 84          | 70          | 48          | 36            | 30         |
+| **VRAM**                   | 32 GB GDDR7 | 16 GB GDDR7 | 16 GB GDDR7 | 12 GB GDDR7 | 16/8 GB GDDR7 | 8 GB GDDR7 |
+| **Memory bus**             | 512-bit     | 256-bit     | 256-bit     | 192-bit     | 128-bit       | 128-bit    |
+| **Memory speed**           | 28 Gbps     | 30 Gbps     | 28 Gbps     | 28 Gbps     | 28 Gbps       | 28 Gbps    |
+| **Memory bandwidth**       | 1792 GB/s   | 960 GB/s    | 896 GB/s    | 672 GB/s    | 448 GB/s      | 448 GB/s   |
+| **L2 cache**               | 96 MB       | 64 MB       | 48 MB       | 48 MB       | 32 MB         | 24 MB      |
+| **Boost clock**            | 2407 MHz    | 2617 MHz    | 2452 MHz    | 2512 MHz    | 2572 MHz      | 2497 MHz   |
+| **TGP**                    | 575 W       | 360 W       | 300 W       | 250 W       | 180 W         | 145 W      |
+| **PCIe**                   | Gen 5       | Gen 5       | Gen 5       | Gen 5       | Gen 5         | Gen 5      |
+| **Transistors**            | 92.2 B      | 45.6 B      | 45.6 B      | 31.1 B      | 21.9 B        | 21.9 B     |
+| **Die size**               | 750 mm²     | 378 mm²     | 378 mm²     | 263 mm²     | 181 mm²       | 181 mm²    |
+| **Process**                | TSMC 4N     | TSMC 4N     | TSMC 4N     | TSMC 4N     | TSMC 4N       | TSMC 4N    |
 
 The RTX 5090 is a cut GB202 (170 of 192 SMs, 96 MB of the die's full 128 MB L2). The RTX 5080 is the full GB203. The RTX 5060 is a cut GB206: 30 of 36 SMs and **24 MB L2** — a 25% trim of the full die's 32 MB (the 5060 Ti keeps all 32 MB). The 5060 Ti ships in 16 GB and 8 GB variants — same GPU, same 448 GB/s. Process for every consumer Blackwell die is **TSMC 4N** (a 5 nm-class node, the same one Ada used), not the data-center "4NP". The boost clocks are correct as shown: the **5090's 2407 MHz is genuinely below the 5080's 2617 MHz** — the 575 W 512-bit flagship clocks lower than the 360 W 256-bit part by design, not a transcription error.
 
@@ -35,19 +35,19 @@ The RTX 5090 is a cut GB202 (170 of 192 SMs, 96 MB of the die's full 128 MB L2).
 
 Full dies (TSMC 4N): AD102 = 144 SM / 18432 CUDA / 576 Tensor / 96 MB L2; AD103 = 80 SM / 10240 / 64 MB; AD104 = 60 SM / 7680 / 48 MB; AD106 = 36 SM / 4608 / 32 MB; AD107 = 24 SM / 3072 / 24 MB.
 
-| | RTX 4090 | RTX 4080 Super | RTX 4080 | RTX 4070 Ti Super | RTX 4070 Ti | RTX 4070 Super | RTX 4070 | RTX 4060 Ti | RTX 4060 |
-|---|---|---|---|---|---|---|---|---|---|
-| **Die** | AD102-300 | AD103-400 | AD103-300 | AD103-275 | AD104-400 | AD104-350 | AD104-250 | AD106 | AD107 |
-| **SM count** | 128 | 80 | 76 | 66 | 60 | 56 | 46 | 34 | 24 |
-| **CUDA cores** | 16384 | 10240 | 9728 | 8448 | 7680 | 7168 | 5888 | 4352 | 3072 |
-| **Tensor cores (4th gen)** | 512 | 320 | 304 | 264 | 240 | 224 | 184 | 136 | 96 |
-| **VRAM** | 24 GB G6X | 16 GB G6X | 16 GB G6X | 16 GB G6X | 12 GB G6X | 12 GB G6X | 12 GB G6X | 8/16 GB G6 | 8 GB G6 |
-| **Memory bus** | 384-bit | 256-bit | 256-bit | 256-bit | 192-bit | 192-bit | 192-bit | 128-bit | 128-bit |
-| **Memory speed** | 21 Gbps | 23 Gbps | 22.4 Gbps | 21 Gbps | 21 Gbps | 21 Gbps | 21 Gbps | 18 Gbps | 17 Gbps |
-| **Memory bandwidth** | 1008 GB/s | 736 GB/s | 716.8 GB/s | 672 GB/s | 504 GB/s | 504 GB/s | 504 GB/s | 288 GB/s | 272 GB/s |
-| **L2 cache** | 72 MB | 64 MB | 64 MB | 48 MB | 48 MB | 48 MB | 36 MB | 32 MB | 24 MB |
-| **Boost clock** | 2520 MHz | 2550 MHz | 2505 MHz | 2610 MHz | 2610 MHz | 2475 MHz | 2475 MHz | 2535 MHz | 2460 MHz |
-| **TGP** | 450 W | 320 W | 320 W | 285 W | 285 W | 220 W | 200 W | 160/165 W | 115 W |
+|                            | RTX 4090  | RTX 4080 Super | RTX 4080   | RTX 4070 Ti Super | RTX 4070 Ti | RTX 4070 Super | RTX 4070  | RTX 4060 Ti | RTX 4060 |
+| -------------------------- | --------- | -------------- | ---------- | ----------------- | ----------- | -------------- | --------- | ----------- | -------- |
+| **Die**                    | AD102-300 | AD103-400      | AD103-300  | AD103-275         | AD104-400   | AD104-350      | AD104-250 | AD106       | AD107    |
+| **SM count**               | 128       | 80             | 76         | 66                | 60          | 56             | 46        | 34          | 24       |
+| **CUDA cores**             | 16384     | 10240          | 9728       | 8448              | 7680        | 7168           | 5888      | 4352        | 3072     |
+| **Tensor cores (4th gen)** | 512       | 320            | 304        | 264               | 240         | 224            | 184       | 136         | 96       |
+| **VRAM**                   | 24 GB G6X | 16 GB G6X      | 16 GB G6X  | 16 GB G6X         | 12 GB G6X   | 12 GB G6X      | 12 GB G6X | 8/16 GB G6  | 8 GB G6  |
+| **Memory bus**             | 384-bit   | 256-bit        | 256-bit    | 256-bit           | 192-bit     | 192-bit        | 192-bit   | 128-bit     | 128-bit  |
+| **Memory speed**           | 21 Gbps   | 23 Gbps        | 22.4 Gbps  | 21 Gbps           | 21 Gbps     | 21 Gbps        | 21 Gbps   | 18 Gbps     | 17 Gbps  |
+| **Memory bandwidth**       | 1008 GB/s | 736 GB/s       | 716.8 GB/s | 672 GB/s          | 504 GB/s    | 504 GB/s       | 504 GB/s  | 288 GB/s    | 272 GB/s |
+| **L2 cache**               | 72 MB     | 64 MB          | 64 MB      | 48 MB             | 48 MB       | 48 MB          | 36 MB     | 32 MB       | 24 MB    |
+| **Boost clock**            | 2520 MHz  | 2550 MHz       | 2505 MHz   | 2610 MHz          | 2610 MHz    | 2475 MHz       | 2475 MHz  | 2535 MHz    | 2460 MHz |
+| **TGP**                    | 450 W     | 320 W          | 320 W      | 285 W             | 285 W       | 220 W          | 200 W     | 160/165 W   | 115 W    |
 
 The RTX 4090 ships a cut AD102-300 with **72 MB L2** enabled out of the full die's **96 MB** — "72 MB" is the 4090's enabled cache, not the full die. The non-Super RTX 4070 has 36 MB L2 (cut AD104); the 4070 Super/Ti use the full 48 MB. PCIe Gen 4 across the line. FP8 is the headline 4th-gen feature (table below).
 
@@ -55,19 +55,19 @@ The RTX 4090 ships a cut AD102-300 with **72 MB L2** enabled out of the full die
 
 GA102 (Samsung 8N, 28.3 B, 628.4 mm²) full die: 84 SM / 10752 CUDA / 336 Tensor / 6 MB L2 / 384-bit. GA104 (17.4 B, 392.5 mm²) full die: 48 SM / 6144 / 4 MB / 256-bit. GA106 (~12 B, 276 mm²) full die: 30 SM / 3840 / 192-bit.
 
-| | RTX 3090 Ti | RTX 3090 | RTX 3080 Ti | RTX 3080 12G | RTX 3080 10G | RTX 3070 Ti | RTX 3070 | RTX 3060 Ti | RTX 3060 |
-|---|---|---|---|---|---|---|---|---|---|
-| **Die** | GA102 | GA102 | GA102 | GA102 | GA102 | GA104 | GA104 | GA104 | GA106 |
-| **SM count** | 84 | 82 | 80 | 70 | 68 | 48 | 46 | 38 | 28 |
-| **CUDA cores** | 10752 | 10496 | 10240 | 8960 | 8704 | 6144 | 5888 | 4864 | 3584 |
-| **Tensor cores (3rd gen)** | 336 | 328 | 320 | 280 | 272 | 192 | 184 | 152 | 112 |
-| **VRAM** | 24 GB G6X | 24 GB G6X | 12 GB G6X | 12 GB G6X | 10 GB G6X | 8 GB G6X | 8 GB G6 | 8 GB G6/G6X | 12 GB G6 |
-| **Memory bus** | 384-bit | 384-bit | 384-bit | 384-bit | 320-bit | 256-bit | 256-bit | 256-bit | 192-bit |
-| **Memory speed** | 21 Gbps | 19.5 Gbps | 19 Gbps | 19 Gbps | 19 Gbps | 19 Gbps | 14 Gbps | 14/19 Gbps | 15 Gbps |
-| **Memory bandwidth** | 1008 GB/s | 936 GB/s | 912 GB/s | 912 GB/s | 760 GB/s | 608 GB/s | 448 GB/s | 448/608 GB/s | 360 GB/s |
-| **L2 cache** | 6 MB | 6 MB | 6 MB | 6 MB | 5 MB | 4 MB | 4 MB | 4 MB | 3 MB |
-| **Boost clock** | 1860 MHz | 1695 MHz | 1665 MHz | 1710 MHz | 1710 MHz | 1770 MHz | 1725 MHz | 1665 MHz | 1777 MHz |
-| **TGP** | 450 W | 350 W | 350 W | 350 W | 320 W | 290 W | 220 W | 200 W | 170 W |
+|                            | RTX 3090 Ti | RTX 3090  | RTX 3080 Ti | RTX 3080 12G | RTX 3080 10G | RTX 3070 Ti | RTX 3070 | RTX 3060 Ti  | RTX 3060 |
+| -------------------------- | ----------- | --------- | ----------- | ------------ | ------------ | ----------- | -------- | ------------ | -------- |
+| **Die**                    | GA102       | GA102     | GA102       | GA102        | GA102        | GA104       | GA104    | GA104        | GA106    |
+| **SM count**               | 84          | 82        | 80          | 70           | 68           | 48          | 46       | 38           | 28       |
+| **CUDA cores**             | 10752       | 10496     | 10240       | 8960         | 8704         | 6144        | 5888     | 4864         | 3584     |
+| **Tensor cores (3rd gen)** | 336         | 328       | 320         | 280          | 272          | 192         | 184      | 152          | 112      |
+| **VRAM**                   | 24 GB G6X   | 24 GB G6X | 12 GB G6X   | 12 GB G6X    | 10 GB G6X    | 8 GB G6X    | 8 GB G6  | 8 GB G6/G6X  | 12 GB G6 |
+| **Memory bus**             | 384-bit     | 384-bit   | 384-bit     | 384-bit      | 320-bit      | 256-bit     | 256-bit  | 256-bit      | 192-bit  |
+| **Memory speed**           | 21 Gbps     | 19.5 Gbps | 19 Gbps     | 19 Gbps      | 19 Gbps      | 19 Gbps     | 14 Gbps  | 14/19 Gbps   | 15 Gbps  |
+| **Memory bandwidth**       | 1008 GB/s   | 936 GB/s  | 912 GB/s    | 912 GB/s     | 760 GB/s     | 608 GB/s    | 448 GB/s | 448/608 GB/s | 360 GB/s |
+| **L2 cache**               | 6 MB        | 6 MB      | 6 MB        | 6 MB         | 5 MB         | 4 MB        | 4 MB     | 4 MB         | 3 MB     |
+| **Boost clock**            | 1860 MHz    | 1695 MHz  | 1665 MHz    | 1710 MHz     | 1710 MHz     | 1770 MHz    | 1725 MHz | 1665 MHz     | 1777 MHz |
+| **TGP**                    | 450 W       | 350 W     | 350 W       | 350 W        | 320 W        | 290 W       | 220 W    | 200 W        | 170 W    |
 
 **Ampere L2 is small** — 6 MB on a full 384-bit GA102 (512 KB × twelve 32-bit controllers), trimmed to 5 MB (320-bit RTX 3080 10G) and 3 MB (192-bit GA106) where narrower buses disable memory controllers and their attached L2 slices. A 12 MB figure in some secondary tables is the Ada AD102, not Ampere. The 3060 Ti ships GDDR6 (448 GB/s) and GDDR6X (608 GB/s) variants; both rows are shown. PCIe Gen 4. The GA100 datacenter part (A100) is `sm_80`, a different die, not covered here.
 
@@ -75,22 +75,22 @@ GA102 (Samsung 8N, 28.3 B, 628.4 mm²) full die: 84 SM / 10752 CUDA / 336 Tensor
 
 Pro SKUs binned to the full (or near-full) die — the opposite of the cut-down consumer flagships. Relevant because the extra VRAM lets one card hold a model that needs two consumer cards, and the compute capability matches the consumer twin exactly (dev-on-consumer, deploy-on-pro). The VRAM multiplier vs the consumer twin is **exactly 2× for the Ampere/Ada pros** (A6000 48 GB vs 3090 Ti 24 GB; RTX 6000 Ada 48 GB vs 4090 24 GB) but **3× for the Blackwell pro** (RTX PRO 6000 96 GB vs RTX 5090 32 GB) — the 5090 already carries 32 GB, so the pro card jumps to 96 GB rather than 64.
 
-| | RTX A6000 | RTX 6000 Ada | RTX PRO 6000 Blackwell |
-|---|---|---|---|
-| **Die / arch** | GA102 / Ampere | AD102 / Ada | GB202 / Blackwell |
-| **Consumer die-mate** | RTX 3090 Ti | RTX 4090 | RTX 5090 |
-| **SM count** | 84 (full) | 142 | 188 |
-| **CUDA cores** | 10752 | 18176 | 24064 |
-| **Tensor cores** | 336 (3rd) | 568 (4th) | 752 (5th) |
-| **VRAM (ECC)** | 48 GB GDDR6 | 48 GB GDDR6 | 96 GB GDDR7 |
-| **VRAM vs consumer twin** | 2× (24 → 48) | 2× (24 → 48) | 3× (32 → 96) |
-| **Memory bus** | 384-bit | 384-bit | 512-bit |
-| **Memory bandwidth** | 768 GB/s | 960 GB/s | 1792 GB/s |
-| **L2 cache** | 6 MB | 96 MB | 128 MB |
-| **Boost clock** | 1800 MHz | 2505 MHz | 2617 MHz |
-| **TGP** | 300 W | 300 W | 600 W |
-| **PCIe / NVLink** | Gen 4 / 2-way | Gen 4 / no | Gen 5 / no |
-| **Compute capability** | `sm_86` | `sm_89` | `sm_120` |
+|                           | RTX A6000      | RTX 6000 Ada | RTX PRO 6000 Blackwell |
+| ------------------------- | -------------- | ------------ | ---------------------- |
+| **Die / arch**            | GA102 / Ampere | AD102 / Ada  | GB202 / Blackwell      |
+| **Consumer die-mate**     | RTX 3090 Ti    | RTX 4090     | RTX 5090               |
+| **SM count**              | 84 (full)      | 142          | 188                    |
+| **CUDA cores**            | 10752          | 18176        | 24064                  |
+| **Tensor cores**          | 336 (3rd)      | 568 (4th)    | 752 (5th)              |
+| **VRAM (ECC)**            | 48 GB GDDR6    | 48 GB GDDR6  | 96 GB GDDR7            |
+| **VRAM vs consumer twin** | 2× (24 → 48)   | 2× (24 → 48) | 3× (32 → 96)           |
+| **Memory bus**            | 384-bit        | 384-bit      | 512-bit                |
+| **Memory bandwidth**      | 768 GB/s       | 960 GB/s     | 1792 GB/s              |
+| **L2 cache**              | 6 MB           | 96 MB        | 128 MB                 |
+| **Boost clock**           | 1800 MHz       | 2505 MHz     | 2617 MHz               |
+| **TGP**                   | 300 W          | 300 W        | 600 W                  |
+| **PCIe / NVLink**         | Gen 4 / 2-way  | Gen 4 / no   | Gen 5 / no             |
+| **Compute capability**    | `sm_86`        | `sm_89`      | `sm_120`               |
 
 The RTX PRO 6000 row is the 600 W Workstation Edition (boost 2617 MHz, base 1590 MHz, per the NVIDIA Workstation Edition datasheet); the Max-Q and Server variants share the die and 96 GB but clock lower (~300 W). RTX 6000 Ada memory clock (20 Gbps) is derived from 960 GB/s over 384-bit. ECC is on by default on all three workstation cards; the bandwidth cost is the standard inline-ECC overhead (see "GDDR ECC" under Driver / Toolchain).
 
@@ -100,20 +100,20 @@ The RTX PRO 6000 row is the 600 W Workstation Edition (boost 2617 MHz, base 1590
 
 The SM is NVIDIA's analog of an AMD Compute Unit. At the top level it is structurally constant across Ampere GA10x, Ada AD10x, and Blackwell GB20x **consumer** GPUs: 128 CUDA cores, 4 Tensor cores, 256 KB register file, 128 KB unified L1/shared.
 
-| Per SM | Ampere GA10x (8.6) | Ada AD10x (8.9) | Blackwell GB20x (12.0) |
-|---|---|---|---|
-| CUDA cores (FP32) | 128 | 128 | 128 |
-| INT32 lanes | 64 (shared w/ FP32) | 64 (shared w/ FP32) | 64 (shared w/ FP32) |
-| Tensor cores | 4 (3rd gen) | 4 (4th gen) | 4 (5th gen) |
-| RT cores | 1 (2nd gen) | 1 (3rd gen) | 1 (4th gen) |
-| Processing blocks (sub-partitions) | 4 | 4 | 4 |
-| Register file | 256 KB (65,536 × 32-bit) | 256 KB | 256 KB |
-| Register file / partition | 64 KB | 64 KB | 64 KB |
-| Max registers / thread | 255 | 255 | 255 |
-| Unified L1 + shared (physical) | 128 KB | 128 KB | 128 KB |
-| Max shared memory / SM | 100 KB | 100 KB | 100 KB |
-| Max shared memory / block | 99 KB | 99 KB | 99 KB |
-| Shared carveout options (KB) | 0/8/16/32/64/100 | 0/8/16/32/64/100 | 0/8/16/32/64/100 |
+| Per SM                             | Ampere GA10x (8.6)       | Ada AD10x (8.9)     | Blackwell GB20x (12.0) |
+| ---------------------------------- | ------------------------ | ------------------- | ---------------------- |
+| CUDA cores (FP32)                  | 128                      | 128                 | 128                    |
+| INT32 lanes                        | 64 (shared w/ FP32)      | 64 (shared w/ FP32) | 64 (shared w/ FP32)    |
+| Tensor cores                       | 4 (3rd gen)              | 4 (4th gen)         | 4 (5th gen)            |
+| RT cores                           | 1 (2nd gen)              | 1 (3rd gen)         | 1 (4th gen)            |
+| Processing blocks (sub-partitions) | 4                        | 4                   | 4                      |
+| Register file                      | 256 KB (65,536 × 32-bit) | 256 KB              | 256 KB                 |
+| Register file / partition          | 64 KB                    | 64 KB               | 64 KB                  |
+| Max registers / thread             | 255                      | 255                 | 255                    |
+| Unified L1 + shared (physical)     | 128 KB                   | 128 KB              | 128 KB                 |
+| Max shared memory / SM             | 100 KB                   | 100 KB              | 100 KB                 |
+| Max shared memory / block          | 99 KB                    | 99 KB               | 99 KB                  |
+| Shared carveout options (KB)       | 0/8/16/32/64/100         | 0/8/16/32/64/100    | 0/8/16/32/64/100       |
 
 ```
                          One SM (Ampere / Ada / Blackwell consumer)
@@ -136,15 +136,15 @@ Each SM is split into **four processing blocks (sub-partitions)**, each holding:
 
 Representative SKUs and the resulting memory subsystems (whitepaper spec tables). Note the SM/CUDA/L2/register-file rows below are the **shipping** values for the named card, not the full die:
 
-| | RTX 3090 (GA102) | RTX 4090 (AD102) | RTX 5090 (GB202) |
-|---|---|---|---|
-| SMs (shipping) | 82 | 128 | 170 |
-| CUDA cores | 10,496 | 16,384 | 21,760 |
-| Tensor cores | 328 (3rd) | 512 (4th) | 680 (5th) |
-| Peak FP32 (non-Tensor) | ~35.6 TFLOPS | 82.6 TFLOPS | 104.8 TFLOPS |
-| L2 (shipping / full die) | 6 / 6 MB | 72 / 96 MB | 96 / 128 MB |
-| Register file (shipping / full die) | 20.5 / 21 MB | 32 / 36 MB | 42.5 / 48 MB |
-| Boost clock | 1695 MHz | 2520 MHz | 2407 MHz |
+|                                     | RTX 3090 (GA102) | RTX 4090 (AD102) | RTX 5090 (GB202) |
+| ----------------------------------- | ---------------- | ---------------- | ---------------- |
+| SMs (shipping)                      | 82               | 128              | 170              |
+| CUDA cores                          | 10,496           | 16,384           | 21,760           |
+| Tensor cores                        | 328 (3rd)        | 512 (4th)        | 680 (5th)        |
+| Peak FP32 (non-Tensor)              | ~35.6 TFLOPS     | 82.6 TFLOPS      | 104.8 TFLOPS     |
+| L2 (shipping / full die)            | 6 / 6 MB         | 72 / 96 MB       | 96 / 128 MB      |
+| Register file (shipping / full die) | 20.5 / 21 MB     | 32 / 36 MB       | 42.5 / 48 MB     |
+| Boost clock                         | 1695 MHz         | 2520 MHz         | 2407 MHz         |
 
 CUDA cores = SMs × 128; Tensor cores = SMs × 4. Peak non-Tensor FP32 = 2 × CUDA_cores × boost_clock (the 2× FP32/clk from the dual datapath). **Register file = SM_count × 256 KB** — so the shipping cards carry 82×256 KB = 20.5 MiB (3090), 128×256 KB = 32 MiB (4090), 170×256 KB = 42.5 MiB (5090), while the full dies (84/144/192 SM) carry 21 / 36 / 48 MiB. The shipping figures are the ones a kernel actually allocates against for occupancy; the full-die figures only apply to the un-cut SKU (3090 Ti / RTX 6000 Ada is 142-SM / RTX PRO 6000 is 188-SM, none of which is the consumer flagship).
 
@@ -152,15 +152,15 @@ CUDA cores = SMs × 128; Tensor cores = SMs × 4. Peak non-Tensor FP32 = 2 × CU
 
 **Contrast with an AMD RDNA4 CU:** an SM's 4 partitions ≈ a WGP's pair of CUs each split into 2 SIMDs — both fan a wide vector engine into independently-scheduled sub-units.
 
-| Property | NVIDIA SM | AMD RDNA4 CU (gfx1201) |
-|---|---|---|
-| FP32 ALUs | 128 CUDA cores | 64 stream processors (2× SIMD32) |
-| Sub-units | 4 partitions, 1 scheduler each | 2 SIMD32 + 1 scalar unit |
-| SIMT width | warp = 32 (fixed) | wave32 or wave64 (selectable) |
+| Property      | NVIDIA SM                                       | AMD RDNA4 CU (gfx1201)                                     |
+| ------------- | ----------------------------------------------- | ---------------------------------------------------------- |
+| FP32 ALUs     | 128 CUDA cores                                  | 64 stream processors (2× SIMD32)                           |
+| Sub-units     | 4 partitions, 1 scheduler each                  | 2 SIMD32 + 1 scalar unit                                   |
+| SIMT width    | warp = 32 (fixed)                               | wave32 or wave64 (selectable)                              |
 | Register file | 256 KB/SM, **static**, 256-reg/warp granularity | 192 KB VGPR/SIMD (384 KB/CU), **dynamic** 16/32-reg blocks |
-| Scratchpad | up to 100 KB shared of 128 KB unified L1+shared | 64 KB LDS/CU (128 KB/WGP) |
-| Matrix unit | 4 Tensor cores/SM | 2 AI accelerators (WMMA)/CU |
-| L1 | 128 KB unified L1+shared/SM | 32 KB L0 vector cache/CU |
+| Scratchpad    | up to 100 KB shared of 128 KB unified L1+shared | 64 KB LDS/CU (128 KB/WGP)                                  |
+| Matrix unit   | 4 Tensor cores/SM                               | 2 AI accelerators (WMMA)/CU                                |
+| L1            | 128 KB unified L1+shared/SM                     | 32 KB L0 vector cache/CU                                   |
 
 The decisive differences for inference: NVIDIA's warp is a fixed 32 lanes (RDNA4 can run measured-optimal wave64 for DMMV); AMD's per-SIMD VGPR file is larger and dynamically allocated, so high-register NVIDIA kernels lose occupancy more abruptly; and NVIDIA's bandwidth amplification lives in a very large L2 vs AMD's Infinity Cache.
 
@@ -168,30 +168,30 @@ The decisive differences for inference: NVIDIA's warp is a fixed 32 lanes (RDNA4
 
 The execution unit is the **warp = 32 threads** (fixed across all NVIDIA GPUs; there is no wave64 equivalent). All 32 lanes execute in lockstep (SIMT), one PC per warp. Each partition's warp scheduler picks one ready warp per cycle, so an SM issues up to **4 warp-instructions/clk**. ZINC's wave64 GLSL workgroups map to a **warp32 block** — use the existing Vulkan wave32 fallback (cross-subgroup shared-memory merge) as the porting template (`docs/cuda-backend.md` §4).
 
-| Property | Value |
-|---|---|
-| Threads per warp | 32 (fixed) |
-| Register width per lane | 32 bits |
-| Max registers / thread | 255 |
-| Max threads / block | 1024 |
-| Max warps / SM | 48 (8.6 / 8.9 / 12.0) · 64 (8.0 A100 / 9.0 H100) |
-| Max threads / SM | 1536 (8.6 / 8.9 / 12.0) · 2048 (A100) |
-| Max thread blocks / SM | 16 (8.6 / 8.9) · 24 (12.0) · 32 (A100 / H100) |
+| Property                | Value                                            |
+| ----------------------- | ------------------------------------------------ |
+| Threads per warp        | 32 (fixed)                                       |
+| Register width per lane | 32 bits                                          |
+| Max registers / thread  | 255                                              |
+| Max threads / block     | 1024                                             |
+| Max warps / SM          | 48 (8.6 / 8.9 / 12.0) · 64 (8.0 A100 / 9.0 H100) |
+| Max threads / SM        | 1536 (8.6 / 8.9 / 12.0) · 2048 (A100)            |
+| Max thread blocks / SM  | 16 (8.6 / 8.9) · 24 (12.0) · 32 (A100 / H100)    |
 
-> Note: consumer Blackwell (`sm_120`) matches Ada (`sm_89`) at **48 warps / 1536 threads / SM** — it does *not* inherit the data-center 64-warp/2048-thread limits of A100 (`sm_80`) or Hopper (`sm_90`). The block limit rises to 24 on `sm_120`.
+> Note: consumer Blackwell (`sm_120`) matches Ada (`sm_89`) at **48 warps / 1536 threads / SM** — it does _not_ inherit the data-center 64-warp/2048-thread limits of A100 (`sm_80`) or Hopper (`sm_90`). The block limit rises to 24 on `sm_120`.
 
 **Occupancy vs registers/thread.** Registers are statically allocated per warp at 256-register granularity (8 regs/thread × 32 lanes) out of the SM's whole **65,536-register file** (256 KB), so high register pressure caps resident warps abruptly. On consumer Ampere/Ada/Blackwell the warp cap is 48, so register pressure only bites above ~32 regs/thread; below that the warp/block limit dominates.
 
 | Registers / thread | Warps/SM (cap 48: 8.6/8.9/12.0) | Warps/SM (cap 64: A100/H100) |
-|---|---|---|
-| ≤32 | 48 (max) | 64 (max) |
-| 40 | 48 | 51 |
-| 48 | 42 | 42 |
-| 64 | 32 | 32 |
-| 96 | 21 | 21 |
-| 128 | 16 | 16 |
-| 168 | 12 | 12 |
-| 255 | 8 | 8 |
+| ------------------ | ------------------------------- | ---------------------------- |
+| ≤32                | 48 (max)                        | 64 (max)                     |
+| 40                 | 48                              | 51                           |
+| 48                 | 42                              | 42                           |
+| 64                 | 32                              | 32                           |
+| 96                 | 21                              | 21                           |
+| 128                | 16                              | 16                           |
+| 168                | 12                              | 12                           |
+| 255                | 8                               | 8                            |
 
 Both columns derive from the same 65,536-register file at 256-reg/warp granularity: `warps = floor(65536 / round_up(regs × 32, 256))`, then clamped to the architecture's warp cap (48 or 64). The cap-48 column is the consumer-GPU column to read; the rows at and below 48 regs/thread are identical between the two caps because the register file, not the warp cap, is the binding limit there. Shared memory caps occupancy independently: a block using the 100 KB consumer maximum leaves room for ~1 block/SM out of the 128 KB L1+shared pool. **For decode (DMMV)** the limiter is VRAM bandwidth, not occupancy — keep ≤32 regs/thread and modest shared use so dozens of warps each stream a different weight row and hide GDDR latency. **For prefill** feed full tiles to the 4 Tensor cores/SM.
 
@@ -213,14 +213,14 @@ Host ↔ GPU → PCIe 4.0 / 5.0 x16 (model load, KV/weight offload)
 
 **Cache capacity / latency per generation** (microbenchmark estimates; cycle ↔ ns depends on clock). The "Capacity" column is the size of the level, not a bandwidth — per-level bandwidth is in the separate list below:
 
-| Access | Ampere (A100, measured) | Ada (RTX 4090, measured) | Capacity | Cache line |
-|---|---|---|---|---|
-| Register | 0 | 0 | 256 KB/SM | — |
-| Shared (no conflict) | ~23 cyc | ~30 cyc | ≤100 KB/SM | — |
-| L1 hit | ~33 cyc | ~32 cyc | ≤128 KB/SM | 128 B (4 × 32 B sectors) |
-| L2 hit | ~200 cyc | ~285 cyc | 6 / 72–96 / 96–128 MB | 128 B (4 × 32 B sectors) |
-| Global / DRAM (miss) | ~290 cyc | ~571 cyc | 8–32 GB | 32 B sector |
-| PCIe 4.0 / 5.0 x16 | ~µs | ~µs | host RAM | — |
+| Access               | Ampere (A100, measured) | Ada (RTX 4090, measured) | Capacity              | Cache line               |
+| -------------------- | ----------------------- | ------------------------ | --------------------- | ------------------------ |
+| Register             | 0                       | 0                        | 256 KB/SM             | —                        |
+| Shared (no conflict) | ~23 cyc                 | ~30 cyc                  | ≤100 KB/SM            | —                        |
+| L1 hit               | ~33 cyc                 | ~32 cyc                  | ≤128 KB/SM            | 128 B (4 × 32 B sectors) |
+| L2 hit               | ~200 cyc                | ~285 cyc                 | 6 / 72–96 / 96–128 MB | 128 B (4 × 32 B sectors) |
+| Global / DRAM (miss) | ~290 cyc                | ~571 cyc                 | 8–32 GB               | 32 B sector              |
+| PCIe 4.0 / 5.0 x16   | ~µs                     | ~µs                      | host RAM              | —                        |
 
 > The Ampere latency column is from "Demystifying the Nvidia Ampere Architecture" (arXiv 2208.11174), measured on an **A100 (`sm_80`, data-center die)** — not a consumer GA10x (`sm_86`) part. It is reused here as the Ampere reference; consumer GA10x latencies may differ (the consumer L2 is far smaller, 6 MB vs 40 MB). The Ada column is from Chips and Cheese's RTX 4090 microbenchmark.
 
@@ -259,14 +259,14 @@ Decode tok/s tracks the bandwidth column almost linearly. Ranking across the con
 
 VRAM is the model-size gate. Use `./zig-out/bin/zinc --check --model-id <id>` for exact fit; the table is a planning guide for Q4_K-ish GGUFs plus ZINC temporary buffers and a modest KV budget:
 
-| VRAM | NVIDIA cards | Practical target |
-|---|---|---|
-| 8 GB | 5060, 5060 Ti-8G, 4060, 3070 | 7B–8B at 4-bit, short/moderate context |
-| 10–12 GB | 5070, 4070-family, 3080, 3060 | 8B comfortably; 13B only with tight buffers/context |
-| 16 GB | 5080, 5070 Ti, 4080/Super, 5060 Ti-16G | 13B–14B at 4-bit with usable context |
-| 24 GB | 4090, 3090/Ti | 30B at 4–8-bit, or 70B at 3-bit with care |
-| 32 GB | 5090 | 70B at 3–4-bit, or 30B at 8-bit with long context |
-| 48–96 GB | RTX A6000 / 6000 Ada / PRO 6000 | 70B at Q4 (one card); 96 GB → Q8 or ~120B MoE |
+| VRAM     | NVIDIA cards                           | Practical target                                    |
+| -------- | -------------------------------------- | --------------------------------------------------- |
+| 8 GB     | 5060, 5060 Ti-8G, 4060, 3070           | 7B–8B at 4-bit, short/moderate context              |
+| 10–12 GB | 5070, 4070-family, 3080, 3060          | 8B comfortably; 13B only with tight buffers/context |
+| 16 GB    | 5080, 5070 Ti, 4080/Super, 5060 Ti-16G | 13B–14B at 4-bit with usable context                |
+| 24 GB    | 4090, 3090/Ti                          | 30B at 4–8-bit, or 70B at 3-bit with care           |
+| 32 GB    | 5090                                   | 70B at 3–4-bit, or 30B at 8-bit with long context   |
+| 48–96 GB | RTX A6000 / 6000 Ada / PRO 6000        | 70B at Q4 (one card); 96 GB → Q8 or ~120B MoE       |
 
 KV cache can dominate long-context serving; a backend-independent estimate is `kv_bytes = layers × kv_heads × head_dim × 2 × bytes_per_scalar × context_tokens` (the `2` is K and V; GQA/MLA and KV quantization change the per-token term). On the 8–12 GB cards the KV budget usually decides max useful context before compute does. The large L2 on Ada/Blackwell (72–96 MB) holds the KV cache of several short-context streams resident, pushing effective decode bandwidth above the GDDR spec.
 
@@ -276,46 +276,46 @@ A Tensor core performs a warp-cooperative matrix multiply-accumulate `D = A·B +
 
 ### Supported types per generation (`out` = accumulator; sparse = 2:4 structured, 2× rate)
 
-| Input type | Out | Ampere 3rd | Ada 4th | Blackwell 5th | Min target ISA |
-|---|---|---|---|---|---|
-| FP16 | FP16 / FP32 | Yes | Yes | Yes | `sm_70` |
-| BF16 | FP32 | Yes | Yes | Yes | `sm_80` |
-| TF32 | FP32 | Yes | Yes | Yes | `sm_80` |
-| INT8 (u8/s8) | INT32 | Yes | Yes | Yes | `sm_75` |
-| INT4 (u4/s4) | INT32 | Yes | Yes | **No** (dropped) | `sm_75` |
-| INT1 / binary (b1) | INT32 | Yes | Yes | **No** (dropped) | `sm_75` |
-| FP8 e4m3 / e5m2 | FP16 / FP32 | **No** | Yes | Yes | `sm_89` |
-| FP6 e3m2 / e2m3 | FP32 | No | No | Yes (block-scaled) | `sm_120a` |
-| FP4 e2m1 | FP32 | No | No | Yes (block-scaled, NVFP4) | `sm_120a` |
+| Input type         | Out         | Ampere 3rd | Ada 4th | Blackwell 5th             | Min target ISA |
+| ------------------ | ----------- | ---------- | ------- | ------------------------- | -------------- |
+| FP16               | FP16 / FP32 | Yes        | Yes     | Yes                       | `sm_70`        |
+| BF16               | FP32        | Yes        | Yes     | Yes                       | `sm_80`        |
+| TF32               | FP32        | Yes        | Yes     | Yes                       | `sm_80`        |
+| INT8 (u8/s8)       | INT32       | Yes        | Yes     | Yes                       | `sm_75`        |
+| INT4 (u4/s4)       | INT32       | Yes        | Yes     | **No** (dropped)          | `sm_75`        |
+| INT1 / binary (b1) | INT32       | Yes        | Yes     | **No** (dropped)          | `sm_75`        |
+| FP8 e4m3 / e5m2    | FP16 / FP32 | **No**     | Yes     | Yes                       | `sm_89`        |
+| FP6 e3m2 / e2m3    | FP32        | No         | No      | Yes (block-scaled)        | `sm_120a`      |
+| FP4 e2m1           | FP32        | No         | No      | Yes (block-scaled, NVFP4) | `sm_120a`      |
 
 Key boundaries for inference: **FP8 starts at Ada (`sm_89`)** — Ampere (`sm_86`) cannot run FP8 `mma`, which is why Ada is the entry point for FP8-quantized LLM inference. **Blackwell consumer drops the INT4 and binary Tensor paths** — the RTX 5090 spec table has no INT4 TOPS row; low-bit on Blackwell is FP4 (NVFP4), not INT4. **FP4/FP6 are block-scaled (microscaling)** — the 5th-gen core handles NVFP4 element grouping, per-block scaling, and the 4-bit matmul in hardware via `.kind::mxf4nvf4` / `.block_scale` PTX qualifiers. Per NVIDIA's framing, FP4 doubles dense Tensor throughput vs **FP8** (whitepaper Fig. 8) and halves memory vs **FP16**; FP6 element grouping is supported but the consumer SKU publishes only FP4/FP8 TFLOPS (FP6 runs at roughly the FP8 rate). None of the consumer dies has meaningful FP64 Tensor throughput (Ampere GA10x has none; Ada/Blackwell carry a minimal number purely for FP64 program correctness).
 
 Data-format bit layouts (PTX ISA), the storage formats the dequant path targets:
 
-| Format | Bits | Exp | Mant | Notes |
-|---|---|---|---|---|
-| FP16 (IEEE half) | 16 | 5 | 10 | — |
-| BF16 | 16 | 8 | 7 | FP32 range, FP16 storage |
-| TF32 | 19 used (in FP32 reg) | 8 | 10 | Tensor-only input; 8-bit exp like FP32, 10-bit mantissa like FP16 |
-| FP8 e4m3 | 8 | 4 | 3 | no inf; NaN only `0x7f`/`0xff` |
-| FP8 e5m2 | 8 | 5 | 2 | wider range, less precision |
-| FP6 e3m2 | 6 | 3 | 2 | no inf/NaN; packed |
-| FP6 e2m3 | 6 | 2 | 3 | no inf/NaN; packed |
-| FP4 e2m1 | 4 | 2 | 1 | no inf/NaN; packed; NVFP4 |
+| Format           | Bits                  | Exp | Mant | Notes                                                             |
+| ---------------- | --------------------- | --- | ---- | ----------------------------------------------------------------- |
+| FP16 (IEEE half) | 16                    | 5   | 10   | —                                                                 |
+| BF16             | 16                    | 8   | 7    | FP32 range, FP16 storage                                          |
+| TF32             | 19 used (in FP32 reg) | 8   | 10   | Tensor-only input; 8-bit exp like FP32, 10-bit mantissa like FP16 |
+| FP8 e4m3         | 8                     | 4   | 3    | no inf; NaN only `0x7f`/`0xff`                                    |
+| FP8 e5m2         | 8                     | 5   | 2    | wider range, less precision                                       |
+| FP6 e3m2         | 6                     | 3   | 2    | no inf/NaN; packed                                                |
+| FP6 e2m3         | 6                     | 2   | 3    | no inf/NaN; packed                                                |
+| FP4 e2m1         | 4                     | 2   | 1    | no inf/NaN; packed; NVFP4                                         |
 
 ### Peak Tensor throughput per flagship (`dense / sparse`, whitepaper Appendix A)
 
-| Metric | RTX 3090 | RTX 4090 | RTX 5090 |
-|---|---|---|---|
-| FP16 (FP16 acc) TFLOPS | 142 / 284 | 330.3 / 660.6 | 419 / 838 |
-| FP16 (FP32 acc) TFLOPS | 71 / 142 | 165.2 / 330.4 | 209.5 / 419 |
-| BF16 (FP32 acc) TFLOPS | 71 / 142 | 165.2 / 330.4 | 209.5 / 419 |
-| TF32 TFLOPS | 35.6 / 71 | 82.6 / 165.2 | 104.8 / 209.5 |
-| FP8 (FP16 acc) TFLOPS | — | 660.6 / 1321.2 | 838 / 1676 |
-| FP6 (FP32 acc) TFLOPS | — | — | — (no published consumer TFLOPS; rate ≈ FP8) |
-| FP4 (FP32 acc) TFLOPS | — | — | 1676 / 3352 |
-| INT8 TOPS | 284 / 568 | 660.6 / 1321.2 | 838 / 1676 |
-| INT4 TOPS | 568 / 1136 | 1321.2 / 2642.4 | — (no Tensor path) |
+| Metric                 | RTX 3090   | RTX 4090        | RTX 5090                                     |
+| ---------------------- | ---------- | --------------- | -------------------------------------------- |
+| FP16 (FP16 acc) TFLOPS | 142 / 284  | 330.3 / 660.6   | 419 / 838                                    |
+| FP16 (FP32 acc) TFLOPS | 71 / 142   | 165.2 / 330.4   | 209.5 / 419                                  |
+| BF16 (FP32 acc) TFLOPS | 71 / 142   | 165.2 / 330.4   | 209.5 / 419                                  |
+| TF32 TFLOPS            | 35.6 / 71  | 82.6 / 165.2    | 104.8 / 209.5                                |
+| FP8 (FP16 acc) TFLOPS  | —          | 660.6 / 1321.2  | 838 / 1676                                   |
+| FP6 (FP32 acc) TFLOPS  | —          | —               | — (no published consumer TFLOPS; rate ≈ FP8) |
+| FP4 (FP32 acc) TFLOPS  | —          | —               | 1676 / 3352                                  |
+| INT8 TOPS              | 284 / 568  | 660.6 / 1321.2  | 838 / 1676                                   |
+| INT4 TOPS              | 568 / 1136 | 1321.2 / 2642.4 | — (no Tensor path)                           |
 
 Internal consistency of this table: FP16/FP16-acc = 2× FP16/FP32-acc; INT8 = FP8; INT4 = 2× INT8; FP4 = 2× FP8; sparse = 2× dense throughout. The RTX 5090's headline "3,352 AI TOPS" is exactly the FP4 sparse figure. Each narrower datatype roughly doubles throughput (FP16 → FP8 → FP4), and 2:4 sparsity adds another 2× on top. FP6 has no published consumer TFLOPS row — NVIDIA does not quote one for the 5090 — but it runs at approximately the FP8 rate (838 dense / 1676 sparse); the row is shown with a dash so the table stays exhaustive across every type in the support matrix above.
 
@@ -323,28 +323,28 @@ Internal consistency of this table: FP16/FP16-acc = 2× FP16/FP32-acc; INT8 = FP
 
 Output tile is M×N = 16×8 for the modern `m16n8kK` family; K (contraction depth) grows as the datatype narrows because more elements fit per 32-bit register lane.
 
-| Multiplicand type | Supported shapes | Min target ISA |
-|---|---|---|
-| FP16 `.f16` | m8n8k4 (sm_70), m16n8k8 (sm_75), m16n8k16 (sm_80) | `sm_70` |
-| BF16 `.bf16` | m16n8k8, m16n8k16 | `sm_80` |
-| TF32 `.tf32` | m16n8k4, m16n8k8 | `sm_80` |
-| INT8 `.u8`/`.s8` | m8n8k16 (sm_75), m16n8k16, m16n8k32 (sm_80) | `sm_75` |
-| INT4 `.u4`/`.s4` | m8n8k32 (sm_75), m16n8k32, m16n8k64 (sm_80) | `sm_75` |
-| FP8 `.e4m3`/`.e5m2` | m16n8k32 (m16n8k16 + f16 ctype, PTX 8.7) | `sm_89` |
-| FP6/FP4 `.e3m2`/`.e2m3`/`.e2m1` | m16n8k32 with `.kind::mxf*` / `.block_scale` | `sm_120a` |
+| Multiplicand type               | Supported shapes                                  | Min target ISA |
+| ------------------------------- | ------------------------------------------------- | -------------- |
+| FP16 `.f16`                     | m8n8k4 (sm_70), m16n8k8 (sm_75), m16n8k16 (sm_80) | `sm_70`        |
+| BF16 `.bf16`                    | m16n8k8, m16n8k16                                 | `sm_80`        |
+| TF32 `.tf32`                    | m16n8k4, m16n8k8                                  | `sm_80`        |
+| INT8 `.u8`/`.s8`                | m8n8k16 (sm_75), m16n8k16, m16n8k32 (sm_80)       | `sm_75`        |
+| INT4 `.u4`/`.s4`                | m8n8k32 (sm_75), m16n8k32, m16n8k64 (sm_80)       | `sm_75`        |
+| FP8 `.e4m3`/`.e5m2`             | m16n8k32 (m16n8k16 + f16 ctype, PTX 8.7)          | `sm_89`        |
+| FP6/FP4 `.e3m2`/`.e2m3`/`.e2m1` | m16n8k32 with `.kind::mxf*` / `.block_scale`      | `sm_120a`      |
 
 The canonical inference shapes are **m16n8k16 for FP16/BF16**, **m16n8k8 for TF32**, **m16n8k16/32 for INT8**, and **m16n8k32 for FP8/FP4**. The C++ `nvcuda::wmma` API (CUDA Programming Guide) exposes coarser fixed tiles — 16×16×16 / 32×8×16 / 8×32×16 for FP16/BF16/INT8, 8×8×32 for INT4, 8×8×128 for b1, 16×16×8 for TF32. Sub-byte `wmma` (`u4`/`s4`/`b1`) is **deprecated and removed at `sm_90`**; FP8/FP6/FP4 are not in `wmma` — reach them through `mma.sync` PTX, CUTLASS, or cuBLASLt. `ldmatrix.sync.aligned` stages operands (global → shared via `cp.async`/TMA → `ldmatrix` → `mma`), with `.b6x16_p32`/`.b4x16_p64` packed source formats for FP6/FP4.
 
 ### When to Use Tensor Cores for Inference
 
-| Operation | Use Tensor Cores? | Why |
-|---|---|---|
-| Prefill matmul (QKV/O/MLP, large M) | Yes | Compute-bound, M = seq_len ≫ 1, fills tiles, FLOPS dominates |
-| Prefill attention (QKᵀ, S·V) | Yes | Large M×N×K GEMM; FlashAttention is built on `mma`/`wgmma` |
-| Decode DMMV (single token, M=1) | No | Memory-bandwidth-bound; M=1 fills 1/16 of a 16×8 tile, no BW saved |
-| Batched decode (M = 4–16 tokens) | Maybe | Skinny GEMM; pays off once M ≈ tile M (8/16) and intensity > ridge |
-| KV-cache append / RoPE / dequant | No | Element-wise / gather, not matrix multiply |
-| RMSNorm / softmax / sampling | No | Reductions and transcendentals |
+| Operation                           | Use Tensor Cores? | Why                                                                |
+| ----------------------------------- | ----------------- | ------------------------------------------------------------------ |
+| Prefill matmul (QKV/O/MLP, large M) | Yes               | Compute-bound, M = seq_len ≫ 1, fills tiles, FLOPS dominates       |
+| Prefill attention (QKᵀ, S·V)        | Yes               | Large M×N×K GEMM; FlashAttention is built on `mma`/`wgmma`         |
+| Decode DMMV (single token, M=1)     | No                | Memory-bandwidth-bound; M=1 fills 1/16 of a 16×8 tile, no BW saved |
+| Batched decode (M = 4–16 tokens)    | Maybe             | Skinny GEMM; pays off once M ≈ tile M (8/16) and intensity > ridge |
+| KV-cache append / RoPE / dequant    | No                | Element-wise / gather, not matrix multiply                         |
+| RMSNorm / softmax / sampling        | No                | Reductions and transcendentals                                     |
 
 Rule of thumb: cross over to Tensor Cores when the matmul's free dimension M ≥ ~8–16 **and** arithmetic intensity exceeds the roofline ridge point. Pure single-stream decode never does; all of prefill and large-batch serving do.
 
@@ -352,13 +352,13 @@ Rule of thumb: cross over to Tensor Cores when the matmul's free dimension M ≥
 
 ### Integer dot product — the ZINC int8 GEMM primitive
 
-| Intrinsic | PTX | Computes | Min arch |
-|---|---|---|---|
-| `__dp4a(int,int,int)` | `dp4a.s32.s32 d,a,b,c` | 4× int8 pairwise mul, summed + accumulated into int32 | `sm_61` |
-| `__dp4a(unsigned,…)` | `dp4a.u32.u32` | unsigned 4× uint8 dot + accumulate | `sm_61` |
-| `__dp2a_lo / __dp2a_hi` | `dp2a{.lo\|.hi}.atype.btype` | 2-way dot: one operand as two 16-bit values, the other's low/high 2 bytes as 8-bit, + accumulate int32 | `sm_61` |
+| Intrinsic               | PTX                          | Computes                                                                                               | Min arch |
+| ----------------------- | ---------------------------- | ------------------------------------------------------------------------------------------------------ | -------- |
+| `__dp4a(int,int,int)`   | `dp4a.s32.s32 d,a,b,c`       | 4× int8 pairwise mul, summed + accumulated into int32                                                  | `sm_61`  |
+| `__dp4a(unsigned,…)`    | `dp4a.u32.u32`               | unsigned 4× uint8 dot + accumulate                                                                     | `sm_61`  |
+| `__dp2a_lo / __dp2a_hi` | `dp2a{.lo\|.hi}.atype.btype` | 2-way dot: one operand as two 16-bit values, the other's low/high 2 bytes as 8-bit, + accumulate int32 | `sm_61`  |
 
-PTX semantics, verbatim: dp4a — *"Four pairs of 8-bit values are extracted from the operands, multiplied together pairwise, and the results are accumulated."* **This is the load-bearing mapping for ZINC.** `__dp4a` is the exact CUDA analog of AMD `v_dot4_i32_i8` / `V_DOT4_I32_IU8` and the Vulkan `dotPacked4x8AccSatEXT` path. ZINC's quantized matmul (Q4_K/Q5_K/Q6_K/Q8_0) dequantizes to int8 and reduces with `__dp4a`, identical in structure to the GLSL shaders; the M0 smoke test confirms `1*5+2*6+3*7+4*8 = 70` via `__dp4a` on the RTX 4090. `__dp2a` is the int4×int8 / mixed path analog of AMD's `V_DOT2`. (SASS: `__dp4a` lowers to an `IDP4A`-family instruction on recent arches per community `cuobjdump`, but the exact mnemonic is not contractual — verify with `cuobjdump -sass`.)
+PTX semantics, verbatim: dp4a — _"Four pairs of 8-bit values are extracted from the operands, multiplied together pairwise, and the results are accumulated."_ **This is the load-bearing mapping for ZINC.** `__dp4a` is the exact CUDA analog of AMD `v_dot4_i32_i8` / `V_DOT4_I32_IU8` and the Vulkan `dotPacked4x8AccSatEXT` path. ZINC's quantized matmul (Q4_K/Q5_K/Q6_K/Q8_0) dequantizes to int8 and reduces with `__dp4a`, identical in structure to the GLSL shaders; the M0 smoke test confirms `1*5+2*6+3*7+4*8 = 70` via `__dp4a` on the RTX 4090. `__dp2a` is the int4×int8 / mixed path analog of AMD's `V_DOT2`. (SASS: `__dp4a` lowers to an `IDP4A`-family instruction on recent arches per community `cuobjdump`, but the exact mnemonic is not contractual — verify with `cuobjdump -sass`.)
 
 ### Packed FP16 / BF16, conversion, warp, async, vector
 
@@ -366,7 +366,7 @@ PTX semantics, verbatim: dp4a — *"Four pairs of 8-bit values are extracted fro
 - **`cvt` (`F2F`/`I2F`/`F2I`)** — the dequant hot path: unpack 4-bit/8-bit weight → `cvt` to FP16/FP32, or keep int8 for `__dp4a`. `cvt.rna.tf32.f32` is the Tensor-core input cast (prefill only). Analog of AMD `V_CVT_F32_F16`.
 - **Warp intrinsics** (32-bit lane `mask`, full warp `0xffffffff`; `_sync` family introduced CUDA 9): `__shfl_down_sync` (tree reductions for dot/softmax/RMS sum), `__shfl_sync` (broadcast scale/min), `__ballot_sync`/`__activemask` (top-k/sampling masks), `__any_sync`/`__all_sync`. **`__reduce_add_sync` / `__reduce_max_sync` are hardware-accelerated only on `sm_80+`** — Ampere+ get a one-instruction warp reduce; keep a `__shfl_down_sync` fallback for portability. ZINC's kernels already use `__shfl_down_sync` (`src/shaders/cuda/kernels.cu`).
 - **`cp.async` (`cp.async.{ca,cg}.shared.global`)** — DMA global→shared **without** staging through registers, overlapping compute; **`sm_80+`** (Ampere). The natural prologue for tiled `mul_mm_*` / `*_full_dp4a` prefill GEMMs (overlap weight-tile load with the prior tile's `__dp4a` accumulate) — analog of AMD's split `S_BARRIER_SIGNAL/WAIT` + `GLOBAL_LOAD` overlap. **Decode DMMV does not benefit** (memory-bound, M=1, no tile reuse).
-- **TMA (`cp.async.bulk.tensor`)** — dedicated Tensor Memory Accelerator: one elected thread hands a tensor descriptor to a HW engine that does the whole multi-dim transfer + bounds handling. **`sm_90` (Hopper), carried to `sm_120` (Blackwell)** — *not* on the RTX 4090 (`sm_89`), where only plain `cp.async` is available. A prefill-only optimization (ZINC M3).
+- **TMA (`cp.async.bulk.tensor`)** — dedicated Tensor Memory Accelerator: one elected thread hands a tensor descriptor to a HW engine that does the whole multi-dim transfer + bounds handling. **`sm_90` (Hopper), carried to `sm_120` (Blackwell)** — _not_ on the RTX 4090 (`sm_89`), where only plain `cp.async` is available. A prefill-only optimization (ZINC M3).
 - **128-bit vectorized loads** — `float4`/`int4`/`uint4` → one 16-byte coalesced `LDG.E.128` per thread (analog of AMD `GLOBAL_LOAD_DWORDX4`). For DMMV, vectorize the packed-weight load to `int4` so a warp issues 512 B/load and saturates the GDDR path.
 
 ### Quantized Weight Unpacking (Q4_K, decode DMMV)
@@ -400,18 +400,18 @@ The whole quant-DMMV family (Q4_K/Q5_K/Q6_K/Q8_0/F32) is variations of this: cha
 
 The int8 GEMM core is a literal one-to-one swap; the rest of the port is variations on this table (`docs/cuda-backend.md` §4):
 
-| Vulkan / GLSL (ZINC) | AMD RDNA (`V_*`) | NVIDIA CUDA |
-|---|---|---|
-| `dotPacked4x8AccSatEXT` | `V_DOT4_I32_IU8` | `__dp4a` (`IDP4A`) |
-| `subgroupAdd` / clustered | DPP `row_shr` + `V_ADD` | `__shfl_down_sync` / `__reduce_add_sync` |
-| `subgroupMax` | DPP + `V_MAX_F32` | `__reduce_max_sync` / `__shfl_*` |
-| `subgroupShuffle` / `BroadcastFirst` | `V_READLANE` / `DS_BPERMUTE` | `__shfl_sync` |
-| `subgroupBallot` / `Elect` | `V_CMP` → exec mask | `__ballot_sync` / `__activemask` |
-| `vec4`/`uvec4` SSBO (128-bit) | `GLOBAL_LOAD_DWORDX4` | `float4` / `int4` (`LDG.128`) |
-| packed FP16 dot | `V_DOT2_F32_F16` / `V_PACK_B32_F16` | `__hfma2` (`HFMA2`) / `__half2` |
-| LDS tile + `S_BARRIER` | `DS_WRITE` + `S_BARRIER_SIGNAL/WAIT` | `__shared__` + `cp.async` + `__syncthreads` |
-| wave64 workgroup | wave64 SIMD | warp32 block (wave32 fallback path) |
-| push constants | inline SGPR consts | kernel params / `__constant__` block |
+| Vulkan / GLSL (ZINC)                 | AMD RDNA (`V_*`)                     | NVIDIA CUDA                                 |
+| ------------------------------------ | ------------------------------------ | ------------------------------------------- |
+| `dotPacked4x8AccSatEXT`              | `V_DOT4_I32_IU8`                     | `__dp4a` (`IDP4A`)                          |
+| `subgroupAdd` / clustered            | DPP `row_shr` + `V_ADD`              | `__shfl_down_sync` / `__reduce_add_sync`    |
+| `subgroupMax`                        | DPP + `V_MAX_F32`                    | `__reduce_max_sync` / `__shfl_*`            |
+| `subgroupShuffle` / `BroadcastFirst` | `V_READLANE` / `DS_BPERMUTE`         | `__shfl_sync`                               |
+| `subgroupBallot` / `Elect`           | `V_CMP` → exec mask                  | `__ballot_sync` / `__activemask`            |
+| `vec4`/`uvec4` SSBO (128-bit)        | `GLOBAL_LOAD_DWORDX4`                | `float4` / `int4` (`LDG.128`)               |
+| packed FP16 dot                      | `V_DOT2_F32_F16` / `V_PACK_B32_F16`  | `__hfma2` (`HFMA2`) / `__half2`             |
+| LDS tile + `S_BARRIER`               | `DS_WRITE` + `S_BARRIER_SIGNAL/WAIT` | `__shared__` + `cp.async` + `__syncthreads` |
+| wave64 workgroup                     | wave64 SIMD                          | warp32 block (wave32 fallback path)         |
+| push constants                       | inline SGPR consts                   | kernel params / `__constant__` block        |
 
 ## Cycle Costs
 
@@ -419,18 +419,18 @@ The int8 GEMM core is a literal one-to-one swap; the rest of the port is variati
 
 ### Instruction throughput (per SM, per clock)
 
-| Instruction | Throughput / SM / clk | Latency (cyc) | Notes |
-|---|---|---|---|
-| `FFMA` (fma.f32) | 128 | ~4 | Core of all matmul; 128 FP32 lanes |
-| `FADD` / `FMUL` (f32) | 128 | ~4 | Simple FP ALU |
-| `HFMA2` (packed FP16) | 128 (= 256 FP16 FMAs) | ~4 | 2-wide packed — use for FP16 DMMV |
-| `__dp4a` (`IDP4A`) | 64 (= 256 int8 MACs) | ~4 | INT32 datapath: 64 lanes/clk, 4 MACs each |
-| `IADD3` / `IMAD` (s32) | 64 | ~4 | Shares the FP32-or-INT32 datapath |
-| `cvt` (F2F/I2F) | ~64 | ~4 | Dequant conversions |
-| `MUFU` (`__expf`/rcp/rsqrt/sqrt) | ~16–32 | ~20+ | SFU, shared per partition — softmax/RMS bottleneck |
-| `SHFL` (warp shuffle) | 32 | ~20+ | Cross-lane reductions |
-| `__reduce_*_sync` | 1 warp-reduce / few clk | — | HW reduce, `sm_80+` |
-| Tensor `mma` FP16→FP32 m16n8k16 | (matrix op) | ~33 | Prefill GEMM only; not used by ZINC's `__dp4a` path |
+| Instruction                      | Throughput / SM / clk   | Latency (cyc) | Notes                                               |
+| -------------------------------- | ----------------------- | ------------- | --------------------------------------------------- |
+| `FFMA` (fma.f32)                 | 128                     | ~4            | Core of all matmul; 128 FP32 lanes                  |
+| `FADD` / `FMUL` (f32)            | 128                     | ~4            | Simple FP ALU                                       |
+| `HFMA2` (packed FP16)            | 128 (= 256 FP16 FMAs)   | ~4            | 2-wide packed — use for FP16 DMMV                   |
+| `__dp4a` (`IDP4A`)               | 64 (= 256 int8 MACs)    | ~4            | INT32 datapath: 64 lanes/clk, 4 MACs each           |
+| `IADD3` / `IMAD` (s32)           | 64                      | ~4            | Shares the FP32-or-INT32 datapath                   |
+| `cvt` (F2F/I2F)                  | ~64                     | ~4            | Dequant conversions                                 |
+| `MUFU` (`__expf`/rcp/rsqrt/sqrt) | ~16–32                  | ~20+          | SFU, shared per partition — softmax/RMS bottleneck  |
+| `SHFL` (warp shuffle)            | 32                      | ~20+          | Cross-lane reductions                               |
+| `__reduce_*_sync`                | 1 warp-reduce / few clk | —             | HW reduce, `sm_80+`                                 |
+| Tensor `mma` FP16→FP32 m16n8k16  | (matrix op)             | ~33           | Prefill GEMM only; not used by ZINC's `__dp4a` path |
 
 > FP32 FFMA latency is ~4 cyc on consumer Ampere/Ada microbenchmarks; the A100 paper measured ~2 cyc on the GA100 datapath, so latency is datapath-dependent (treat as ~2–4, an estimate not a spec). SFU and shared latencies are approximate.
 
@@ -440,13 +440,13 @@ The int8 GEMM core is a literal one-to-one swap; the rest of the port is variati
 
 ### Sync / launch costs
 
-| Operation | Cost | Notes |
-|---|---|---|
-| `__syncthreads()` (block barrier) | ~tens of cyc | Full block sync |
-| `__syncwarp(mask)` | ~few cyc | Warp-level reconverge (Volta+ independent thread scheduling) |
-| Single kernel launch (CPU-side) | ~µs-scale | Replaced by one CUDA Graph launch in the decode loop |
-| CUDA Graph launch (whole graph) | one submit | Amortizes N per-token launches into one |
-| Stream-ordered work | 0 (implicit order) | Same stream is ordered; cross-stream → `CUevent` |
+| Operation                         | Cost               | Notes                                                        |
+| --------------------------------- | ------------------ | ------------------------------------------------------------ |
+| `__syncthreads()` (block barrier) | ~tens of cyc       | Full block sync                                              |
+| `__syncwarp(mask)`                | ~few cyc           | Warp-level reconverge (Volta+ independent thread scheduling) |
+| Single kernel launch (CPU-side)   | ~µs-scale          | Replaced by one CUDA Graph launch in the decode loop         |
+| CUDA Graph launch (whole graph)   | one submit         | Amortizes N per-token launches into one                      |
+| Stream-ordered work               | 0 (implicit order) | Same stream is ordered; cross-stream → `CUevent`             |
 
 The standard decode-loop optimization is to record the static per-token kernel sequence once and replay it with one `cudaGraphLaunch`, collapsing N per-launch CPU overheads into a single submit — the direct analog of replaying a pre-recorded Vulkan command buffer.
 
@@ -504,35 +504,35 @@ Fusing RMS_NORM + weight-mul into one kernel saves a full global read+write pass
 
 Decode is a **static graph**: the same kernel sequence runs every token, only data pointers change — the exact case CUDA Graphs and Vulkan pre-recorded command buffers both target.
 
-| | CUDA Graphs | Vulkan command buffer |
-|---|---|---|
-| Capture | `cudaStreamBeginCapture`/`EndCapture`, or explicit graph API | `vkBeginCommandBuffer` / record / `vkEndCommandBuffer` |
-| Instantiate | `cudaGraphInstantiate` → executable graph | (recorded buffer is directly submittable) |
-| Replay | `cudaGraphLaunch` (one CPU call for the whole graph) | `vkQueueSubmit` |
-| Update | `cudaGraphExecUpdate` / node params for changed pointers | descriptor-set updates / push constants |
-| Win | One submit for N kernels; whole-graph view enables driver scheduling | One submit for N dispatches, no re-recording |
+|             | CUDA Graphs                                                          | Vulkan command buffer                                  |
+| ----------- | -------------------------------------------------------------------- | ------------------------------------------------------ |
+| Capture     | `cudaStreamBeginCapture`/`EndCapture`, or explicit graph API         | `vkBeginCommandBuffer` / record / `vkEndCommandBuffer` |
+| Instantiate | `cudaGraphInstantiate` → executable graph                            | (recorded buffer is directly submittable)              |
+| Replay      | `cudaGraphLaunch` (one CPU call for the whole graph)                 | `vkQueueSubmit`                                        |
+| Update      | `cudaGraphExecUpdate` / node params for changed pointers             | descriptor-set updates / push constants                |
+| Win         | One submit for N kernels; whole-graph view enables driver scheduling | One submit for N dispatches, no re-recording           |
 
 Per-individual-launch CPU overhead is ~µs; replacing N launches/token with one graph launch is the standard decode-loop optimization. Use graph-update to swap KV pointers per token without re-capturing.
 
 **Streams and events.** Streams are ordered queues; work in different non-default streams overlaps (compute/copy overlap, multi-stream batching). Use a non-default stream + pinned host memory for async H2D/D2H (`cudaMemcpyAsync`) to overlap weight upload with compute; use `CUevent` (`cudaEventRecord`/`cudaStreamWaitEvent`) for cross-stream sync and GPU timing rather than `cudaDeviceSynchronize`. ZINC mirrors Metal's `commitAsync`/`wait`/`releaseCompleted` onto a `CUstream` + `CUevent` pending-command ring (`docs/cuda-backend.md` §3).
 
-**NVRTC vs offline nvcc.** `nvcc` drives AOT compile; `ptxas` assembles PTX → SASS (cubin) for one specific compute capability. A **cubin** loads instantly but runs only on that arch; **PTX** is a virtual ISA the driver JIT-compiles to SASS at load when no matching cubin is present (forward-compatible, one-time first-launch stall, cached in `~/.nv/ComputeCache`). **NVRTC** compiles a CUDA C++ *string* → PTX (or cubin) in-memory at runtime, loaded via `cuModuleLoadData(Ex)`. ZINC starts with **NVRTC runtime compilation** (mirrors Metal's `createPipeline(msl_source)`; kernels live as `.cu`/string sources, compiled to PTX for the running GPU's arch on load — handles `sm_120` vs `sm_89` transparently); an offline `nvcc → cubin` step is a later optimization (`docs/cuda-backend.md` §4, §6).
+**NVRTC vs offline nvcc.** `nvcc` drives AOT compile; `ptxas` assembles PTX → SASS (cubin) for one specific compute capability. A **cubin** loads instantly but runs only on that arch; **PTX** is a virtual ISA the driver JIT-compiles to SASS at load when no matching cubin is present (forward-compatible, one-time first-launch stall, cached in `~/.nv/ComputeCache`). **NVRTC** compiles a CUDA C++ _string_ → PTX (or cubin) in-memory at runtime, loaded via `cuModuleLoadData(Ex)`. ZINC starts with **NVRTC runtime compilation** (mirrors Metal's `createPipeline(msl_source)`; kernels live as `.cu`/string sources, compiled to PTX for the running GPU's arch on load — handles `sm_120` vs `sm_89` transparently); an offline `nvcc → cubin` step is a later optimization (`docs/cuda-backend.md` §4, §6).
 
 ## Ampere vs Ada vs Blackwell (inference diff)
 
-| Feature | Ampere (RTX 30, `sm_86`) | Ada (RTX 40, `sm_89`) | Blackwell (RTX 50, `sm_120`) | Inference impact |
-|---|---|---|---|---|
-| Tensor core gen | 3rd | 4th | 5th | new low-precision each gen |
-| New low-precision | — (TF32/BF16) | **FP8 (E4M3/E5M2)** | **FP4, FP6 (NVFP4)** | ~2× dense Tensor per gen for quantized prefill |
-| INT4/INT1 Tensor | Yes | Yes | **Dropped** | low-bit on Blackwell is FP4, not INT4 |
-| Top-SKU L2 | 6 MB (3090) | 72 MB (4090) | 96 MB (5090) | KV-cache / weight reuse on-chip; effective-BW amplification |
-| Memory | GDDR6X (PAM4) | GDDR6X (PAM4) | **GDDR7 (PAM3)** | 5090 1792 GB/s vs 4090 1008 (+78%) — lifts decode directly |
-| Top-SKU bandwidth | 1008 GB/s (3090 Ti) | 1008 GB/s (4090) | **1792 GB/s (5090)** | single-stream decode ceiling |
-| `cp.async` / warp HW-reduce | **Yes** (Ampere added) | Yes | Yes | tiled-GEMM prologue; 1-instr softmax/RMS reduce |
-| TMA (`cp.async.bulk`) | No | No | **Yes (`sm_90+`/`sm_120`)** | prefill bulk transfer (M3) — *not* on Ada |
-| PCIe | Gen 4 | Gen 4 | **Gen 5** | 2× host↔device — faster model load/offload |
-| Process | Samsung 8N | TSMC 4N | TSMC 4N | higher clocks (>2.5 GHz), better perf/W |
-| Compute capability | 8.6 | 8.9 | 12.0 | recompile to `sm_120`; FP4 needs CUTLASS 4.2+ |
+| Feature                     | Ampere (RTX 30, `sm_86`) | Ada (RTX 40, `sm_89`) | Blackwell (RTX 50, `sm_120`) | Inference impact                                            |
+| --------------------------- | ------------------------ | --------------------- | ---------------------------- | ----------------------------------------------------------- |
+| Tensor core gen             | 3rd                      | 4th                   | 5th                          | new low-precision each gen                                  |
+| New low-precision           | — (TF32/BF16)            | **FP8 (E4M3/E5M2)**   | **FP4, FP6 (NVFP4)**         | ~2× dense Tensor per gen for quantized prefill              |
+| INT4/INT1 Tensor            | Yes                      | Yes                   | **Dropped**                  | low-bit on Blackwell is FP4, not INT4                       |
+| Top-SKU L2                  | 6 MB (3090)              | 72 MB (4090)          | 96 MB (5090)                 | KV-cache / weight reuse on-chip; effective-BW amplification |
+| Memory                      | GDDR6X (PAM4)            | GDDR6X (PAM4)         | **GDDR7 (PAM3)**             | 5090 1792 GB/s vs 4090 1008 (+78%) — lifts decode directly  |
+| Top-SKU bandwidth           | 1008 GB/s (3090 Ti)      | 1008 GB/s (4090)      | **1792 GB/s (5090)**         | single-stream decode ceiling                                |
+| `cp.async` / warp HW-reduce | **Yes** (Ampere added)   | Yes                   | Yes                          | tiled-GEMM prologue; 1-instr softmax/RMS reduce             |
+| TMA (`cp.async.bulk`)       | No                       | No                    | **Yes (`sm_90+`/`sm_120`)**  | prefill bulk transfer (M3) — _not_ on Ada                   |
+| PCIe                        | Gen 4                    | Gen 4                 | **Gen 5**                    | 2× host↔device — faster model load/offload                  |
+| Process                     | Samsung 8N               | TSMC 4N               | TSMC 4N                      | higher clocks (>2.5 GHz), better perf/W                     |
+| Compute capability          | 8.6                      | 8.9                   | 12.0                         | recompile to `sm_120`; FP4 needs CUTLASS 4.2+               |
 
 For ZINC's two deployment cards: the **RTX 4090 (`sm_89`)** has FP8 Tensor and `cp.async` but no TMA and no FP4; the **RTX 5090 (`sm_120`)** adds FP4/NVFP4 Tensor, TMA, GDDR7, and the optional `mma.sync` Tensor-core GEMM win (M3). Both decode on the `__dp4a` DMMV path regardless of Tensor generation.
 
@@ -589,15 +589,15 @@ sudo nvidia-smi -lgc <min>,<max>       # lock SM clocks ;  -pl <watts> sets the 
 
 Set `CUDA_DEVICE_ORDER=PCI_BUS_ID` so indices match `nvidia-smi` and stay stable across runs (essential for pinning ranks; on ZINC's box `cuda:0`=5090, `cuda:1`=4090, but a non-login SSH does not inherit the export — select by cc/SM count at runtime if needed).
 
-**Persistence mode (`nvidia-smi -pm 1`)** removes the cold-CUDA-context driver-init cost — the exact "cold/warm GPU" regime ZINC tracks on Metal, where the first process pays a one-time init each launch. *Measured impact: not yet benchmarked on ZINC's CUDA box.* The expected shape is a one-time per-process latency reduction (the driver context is already resident), with no steady-state tok/s change once warmed — so it matters for short-lived CLI invocations, not for a long-running server. Either way: **always warm up before measuring** (cuda-backend.md notes the CUDA cold path mirrors Metal's).
+**Persistence mode (`nvidia-smi -pm 1`)** removes the cold-CUDA-context driver-init cost — the exact "cold/warm GPU" regime ZINC tracks on Metal, where the first process pays a one-time init each launch. _Measured impact: not yet benchmarked on ZINC's CUDA box._ The expected shape is a one-time per-process latency reduction (the driver context is already resident), with no steady-state tok/s change once warmed — so it matters for short-lived CLI invocations, not for a long-running server. Either way: **always warm up before measuring** (cuda-backend.md notes the CUDA cold path mirrors Metal's).
 
-**MPS (`nvidia-cuda-mps-control -d`)** enables genuinely concurrent (not time-sliced) kernel execution from co-located processes sharing one card — relevant only when running several inference servers on one GPU. *Measured impact: not yet benchmarked on ZINC.* It does not speed up a single inference stream; the win is aggregate throughput when many small-batch clients would otherwise serialize on the default context.
+**MPS (`nvidia-cuda-mps-control -d`)** enables genuinely concurrent (not time-sliced) kernel execution from co-located processes sharing one card — relevant only when running several inference servers on one GPU. _Measured impact: not yet benchmarked on ZINC._ It does not speed up a single inference stream; the win is aggregate throughput when many small-batch clients would otherwise serialize on the default context.
 
-**Clock/power locking (`-lgc`, `-pl`)** pins SM clocks / power for reproducible benchmarking — the NVIDIA analog of AMD's `RADV_PROFILE_PSTATE`, but note the AMD lesson: on memory-bound RDNA4 work, *forcing peak clocks regressed throughput ~23%* because the power budget got pulled from the memory subsystem to the (idle) shader cores. The same trap can exist on NVIDIA — pinning SM clocks high on a bandwidth-bound decode kernel can shift the power cap away from the memory controllers. *Not yet measured on ZINC's NVIDIA box; benchmark both ways before locking clocks for a decode workload.*
+**Clock/power locking (`-lgc`, `-pl`)** pins SM clocks / power for reproducible benchmarking — the NVIDIA analog of AMD's `RADV_PROFILE_PSTATE`, but note the AMD lesson: on memory-bound RDNA4 work, _forcing peak clocks regressed throughput ~23%_ because the power budget got pulled from the memory subsystem to the (idle) shader cores. The same trap can exist on NVIDIA — pinning SM clocks high on a bandwidth-bound decode kernel can shift the power cap away from the memory controllers. _Not yet measured on ZINC's NVIDIA box; benchmark both ways before locking clocks for a decode workload._
 
 ### GDDR ECC
 
-GDDR6X/GDDR7 carry on-die error detection; **software/inline ECC** (selectable on the workstation cards, on by default there) reserves a fraction of memory and bandwidth for check bits. NVIDIA does not publish a single consumer figure; the standard inline-ECC bandwidth/capacity overhead is in the ~5–12% range depending on the scheme, comparable to the ~10% AMD measured for RDNA4 GECC. *Not yet measured on ZINC's NVIDIA box.* For inference where occasional bit flips are tolerable, leave ECC **off** (the consumer GeForce cards have no user-facing ECC toggle anyway — ECC is a workstation/data-center feature; on the RTX A6000 / 6000 Ada / PRO 6000 toggle it with `sudo nvidia-smi -e 0` then reboot, and re-measure tok/s the way AMD did for GECC: +9% on Qwen3 Q4_K when disabled).
+GDDR6X/GDDR7 carry on-die error detection; **software/inline ECC** (selectable on the workstation cards, on by default there) reserves a fraction of memory and bandwidth for check bits. NVIDIA does not publish a single consumer figure; the standard inline-ECC bandwidth/capacity overhead is in the ~5–12% range depending on the scheme, comparable to the ~10% AMD measured for RDNA4 GECC. _Not yet measured on ZINC's NVIDIA box._ For inference where occasional bit flips are tolerable, leave ECC **off** (the consumer GeForce cards have no user-facing ECC toggle anyway — ECC is a workstation/data-center feature; on the RTX A6000 / 6000 Ada / PRO 6000 toggle it with `sudo nvidia-smi -e 0` then reboot, and re-measure tok/s the way AMD did for GECC: +9% on Qwen3 Q4_K when disabled).
 
 ### WSL2 specifics (the deployment constraint)
 
@@ -613,12 +613,14 @@ Contrast with AMD/RDNA on native Linux, where RADV Vulkan is the primary path; o
 ## Official Documentation Links
 
 ### Architecture whitepapers (primary spec source)
+
 - [NVIDIA Ampere GA102 GPU Architecture Whitepaper (v2.1, PDF)](https://www.nvidia.com/content/PDF/nvidia-ampere-ga-102-gpu-architecture-whitepaper-v2.1.pdf)
 - [NVIDIA Ada GPU Architecture Whitepaper (v2.02, PDF)](https://images.nvidia.com/aem-dam/Solutions/geforce/ada/nvidia-ada-gpu-architecture.pdf)
 - [NVIDIA RTX Blackwell GPU Architecture Whitepaper (v1.1, PDF)](https://images.nvidia.com/aem-dam/Solutions/geforce/blackwell/nvidia-rtx-blackwell-gpu-architecture.pdf)
 - [NVIDIA RTX PRO 6000 Blackwell Workstation Edition Datasheet (PDF)](https://www.nvidia.com/content/dam/en-zz/Solutions/data-center/rtx-pro-6000-blackwell-workstation-edition/workstation-blackwell-rtx-pro-6000-workstation-edition-nvidia-us-3519208-web.pdf)
 
 ### CUDA / PTX programming references
+
 - [CUDA C++ Programming Guide — Compute Capabilities](https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#compute-capabilities)
 - [PTX ISA — `mma`, `wgmma`, `ldmatrix`, `dp4a`, `cp.async`](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html)
 - [CUDA Math API — SIMD Intrinsics (`__dp4a`, `__dp2a`)](https://docs.nvidia.com/cuda/cuda-math-api/cuda_math_api/group__CUDA__MATH__INTRINSIC__SIMD.html)
@@ -627,6 +629,7 @@ Contrast with AMD/RDNA on native Linux, where RADV Vulkan is the primary path; o
 - [Controlling Data Movement on Ampere — `cp.async` (NVIDIA blog)](https://developer.nvidia.com/blog/controlling-data-movement-to-boost-performance-on-ampere-architecture/)
 
 ### Toolchain & deployment
+
 - [NVRTC (Runtime Compilation)](https://docs.nvidia.com/cuda/nvrtc/index.html) · [NVCC](https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/nvcc.html)
 - [CUDA Graphs](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html) · [CUDA Environment Variables](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html)
 - [CUDA Binary Utilities — `cuobjdump` / `nvdisasm` (`-res-usage`, `-sass`)](https://docs.nvidia.com/cuda/cuda-binary-utilities/index.html)
@@ -634,6 +637,7 @@ Contrast with AMD/RDNA on native Linux, where RADV Vulkan is the primary path; o
 - [nvidia-smi](https://docs.nvidia.com/deploy/nvidia-smi/index.html) · [Multi-Process Service (MPS)](https://docs.nvidia.com/deploy/mps/) · [CUDA on WSL User Guide](https://docs.nvidia.com/cuda/wsl-user-guide/index.html)
 
 ### Product pages, per-SKU databases, deep dives
+
 - [GeForce RTX 50 series](https://www.nvidia.com/en-us/geforce/graphics-cards/50-series/) · [RTX 40 series](https://www.nvidia.com/en-us/geforce/graphics-cards/40-series/) · [RTX 30 series](https://www.nvidia.com/en-us/geforce/graphics-cards/30-series/)
 - [CUDA GPUs — Compute Capability list](https://developer.nvidia.com/cuda-gpus) · [TechPowerUp GPU Database](https://www.techpowerup.com/gpu-specs/)
 - [Demystifying the Nvidia Ampere Architecture (arXiv 2208.11174)](https://arxiv.org/abs/2208.11174) · [Dissecting the Nvidia Hopper GPU (arXiv 2402.13499)](https://arxiv.org/abs/2402.13499) · [Microbenchmarking the RTX 4090 — Chips and Cheese](https://chipsandcheese.com/p/microbenchmarking-nvidias-rtx-4090)
