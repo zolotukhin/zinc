@@ -3741,16 +3741,36 @@ pub const ForwardCuda = struct {
         const sc = &st.batch.?;
         var logits_rows: [mtp_max_verify]CudaBuffer = undefined;
         var argmax_rows: [mtp_max_verify]CudaBuffer = undefined;
+        var norm_rows: [mtp_max_verify]CudaBuffer = undefined;
         var n_alias: usize = 0;
+        var n_norm: usize = 0;
         defer for (0..n_alias) |i| {
             buffer.freeBuffer(&logits_rows[i]);
             buffer.freeBuffer(&argmax_rows[i]);
         };
+        defer for (norm_rows[0..n_norm]) |*nr| buffer.freeBuffer(nr);
         cmd = try command.beginCommand(self.ctx);
         self.copyDispatch(&cmd, &sc.res, &q.target, T * self.q4MtpWidth());
         st.mixDispatch(self, &cmd, sc, T, 0, .head, &b.norm, &b.hidden);
         if (self.lmq4 != null and T <= lmq4_max_t) {
             self.lmQ4ArgmaxDispatch(&cmd, &b.norm, &m.verify_logits, T, d.vocab, &m.verify_argmax);
+        } else if (self.lmq4 != null) {
+            // Lookup drafts can verify more rows than one 4-bit launch scores:
+            // score them in blocks. The full head's hipBLAS GEMM would need a
+            // ~1 GB F16 copy of it, which a 128K context leaves no room for.
+            var r: u32 = 0;
+            while (r < T) : (r += lmq4_max_t) {
+                const n = @min(lmq4_max_t, T - r);
+                norm_rows[n_norm] = try buffer.aliasBuffer(&b.norm, @as(usize, r) * d.n_embd * @sizeOf(f32), @as(usize, n) * d.n_embd * @sizeOf(f32));
+                n_norm += 1;
+                logits_rows[n_alias] = try buffer.aliasBuffer(&m.verify_logits, @as(usize, r) * d.vocab * @sizeOf(f32), @as(usize, n) * d.vocab * @sizeOf(f32));
+                argmax_rows[n_alias] = buffer.aliasBuffer(&m.verify_argmax, @as(usize, r) * @sizeOf(u32), @as(usize, n) * @sizeOf(u32)) catch |err| {
+                    buffer.freeBuffer(&logits_rows[n_alias]);
+                    return err;
+                };
+                n_alias += 1;
+                self.lmQ4ArgmaxDispatch(&cmd, &norm_rows[n_norm - 1], &logits_rows[n_alias - 1], n, d.vocab, &argmax_rows[n_alias - 1]);
+            }
         } else {
             self.gemmDispatchPrefillImpl(&cmd, head, &b.norm, &m.verify_logits, d.vocab, d.n_embd, T, false);
             for (0..T) |t| {
@@ -5127,7 +5147,7 @@ pub const ForwardCuda = struct {
             cmd.dispatch(pipe, .{ M, 1, 1 }, .{ dmmv_fast_block, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(DmmvPush), 0);
             return;
         }
-        if (self.use_cublas and T >= self.cublas_min_t and ((idx == 0 and self.use_cublas_q4) or (idx == 1 and self.use_cublas_q5) or (idx == 2 and self.use_cublas_q6) or (idx == 3 and self.use_cublas_q8))) {
+        if (self.use_cublas and T >= self.cublas_min_t and ((idx == 0 and self.use_cublas_q4) or (idx == 1 and self.use_cublas_q5) or (idx == 2 and self.use_cublas_q6) or (idx == 3 and self.use_cublas_q8))) cublas: {
             const b = &self.batch.?;
 
             // Determine fp16 weight source: lazy cache (persistent) or scratch
@@ -5178,6 +5198,9 @@ pub const ForwardCuda = struct {
 
             // Scratch dequant (first call or cache alloc failure)
             if (need_dequant) {
+                // The scratch holds one layer weight. A larger one (an LM head)
+                // with no room for a cached copy takes the quantized GEMM below.
+                if (@as(usize, M) * K * @sizeOf(u16) > b.w_f16.size) break :cublas;
                 if (idx == 0) {
                     const dq = DequantQ4KPush{ .M = M, .K = K };
                     cmd.dispatch(&self.pipes.dequant_q4k_to_f16, .{ ceilDiv(M * K, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, &b.w_f16 }, &dq, @sizeOf(DequantQ4KPush), 0);
@@ -5810,7 +5833,7 @@ pub const ForwardCuda = struct {
         // have no dequant→fp16 kernel → fall through to the tile GEMM.
         if (self.serve_cublas) {
             const ci = dmmvIdx(w.info.type_);
-            if (ci == 0 or ci == 2 or ci == 3) {
+            if (ci == 0 or ci == 2 or ci == 3) serve: {
                 const db = &self.decode_batch.?;
                 // Effort 29 T3 option-b: pick the fp16 weight SOURCE. With the
                 // resident cache on, a HIT reuses the once-dequant'd buffer (skip
@@ -5844,6 +5867,9 @@ pub const ForwardCuda = struct {
                     }
                 }
                 if (need_dequant) {
+                    // The per-step scratch holds one layer weight; a larger one
+                    // without a resident copy takes the tile GEMM below.
+                    if (dq_target == &db.w_f16 and @as(usize, M) * K * @sizeOf(u16) > db.w_f16.size) break :serve;
                     if (ci == 0) {
                         const dq = DequantQ4KPush{ .M = M, .K = K };
                         cmd.dispatch(&self.pipes.dequant_q4k_to_f16, .{ ceilDiv(M * K, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, dq_target }, &dq, @sizeOf(DequantQ4KPush), 0);
