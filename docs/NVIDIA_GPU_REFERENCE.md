@@ -608,7 +608,7 @@ NVIDIA on WSL2 is a **paravirtualized GPU, CUDA-only**:
 - `libcuda.so.1` is a **stub** in `/usr/lib/wsl/lib/` (auto-mounted; `nvidia-smi` lives at `/usr/lib/wsl/lib/nvidia-smi`) that forwards to the real Windows driver. **Do not install a Linux NVIDIA display driver inside WSL** — install only the Windows driver + the CUDA toolkit (without its driver) in WSL.
 - Profiling caveat: `ncu`/Nsight Compute works under WSL2 but needs the matching Windows driver + the WSL CUDA toolkit; `nvidia-smi -pm`/`-lgc`/`-e` (persistence, clock-lock, ECC) are managed by the Windows driver and may be no-ops or unavailable from inside the WSL guest — set them on the Windows host.
 
-Contrast with AMD/RDNA on native Linux, where RADV Vulkan is the primary path; on the WSL2 NVIDIA box a Vulkan inference path is a non-starter.
+Contrast with AMD/RDNA on native Linux, where HIP / ROCm is the primary path and RADV Vulkan the legacy one; on the WSL2 NVIDIA box a Vulkan inference path is a non-starter.
 
 ## Official Documentation Links
 
