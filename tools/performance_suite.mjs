@@ -2845,7 +2845,8 @@ export function prefersChatPrompt(id) {
     id.startsWith('inkling-2-mini') ||
     id.startsWith('muse-glimmer') ||
     id.startsWith('qwen35') ||
-    id.startsWith('qwen38')
+    id.startsWith('qwen38') ||
+    id.startsWith('qwen4')
   );
 }
 
@@ -3125,6 +3126,20 @@ export function defaultRdnaCases(modelRoot) {
       prompt: defaultPromptForModelId('qwen35-9b-q4k-m'),
       max_tokens: defaultMaxTokensForModelId('qwen35-9b-q4k-m'),
       notes: ['RDNA4 small Qwen comparison against llama.cpp server'],
+    },
+    {
+      id: 'qwen4-35b-a3b-q4k-m',
+      label: 'Qwen4 35B-A3B MoE Q4_K_M',
+      family: 'Qwen4',
+      quant: 'Q4_K_M',
+      // The merged upstream split, byte-identical to llama-gguf-split --merge.
+      model_path: path.join(modelRoot, 'qwen4-35b-a3b-q4k-m', 'Qwen4-35B-A3B-Q4_K_M.gguf'),
+      // ZINC supports this architecture on ROCm only.
+      backends: ['rocm'],
+      prompt_mode: 'chat',
+      prompt: defaultPromptForModelId('qwen4-35b-a3b-q4k-m'),
+      max_tokens: defaultMaxTokensForModelId('qwen4-35b-a3b-q4k-m'),
+      notes: ['RDNA4 Qwen4 MoE comparison against llama.cpp server'],
     },
   ];
 }
@@ -3923,6 +3938,10 @@ async function runRdnaTarget(args) {
   const cases = [];
   for (const entry of mergedCases.values()) {
     if (!benchmarkIncludesModel(entry.id, args.models)) continue;
+    if (entry.backends && !entry.backends.includes(args.rdnaBackend)) {
+      console.log(`[rdna] skipping ${entry.id}: not supported on ${args.rdnaBackend}`);
+      continue;
+    }
     if (!(await rdnaPathExists(entry.model_path, creds))) {
       console.log(`[rdna] skipping ${entry.id}: missing GGUF at ${entry.model_path}`);
       continue;

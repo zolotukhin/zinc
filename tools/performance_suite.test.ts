@@ -590,6 +590,7 @@ test('Gemma, Muse, and current Qwen models use the chat prompt path', () => {
   expect(defaultMaxTokensForModelId('qwen35-9b-q4k-m')).toBe(96);
   expect(prefersChatPrompt('qwen38-27b-q4k-m')).toBe(true);
   expect(prefersChatPrompt('muse-glimmer-30b-q4k-m')).toBe(true);
+  expect(prefersChatPrompt('qwen4-35b-a3b-q4k-m')).toBe(true);
 });
 
 test('default Metal cases use managed cache ids and replace Qwen 3.6 with Qwen 3.8', () => {
@@ -1182,6 +1183,22 @@ test('both engines get the same chat prompt apart from the model id', () => {
   const { model, ...llama } = buildOpenAiPayload(caseDef);
   expect(model).toBe('q');
   expect(buildZincOpenAiPayload(caseDef)).toEqual(llama);
+});
+
+test('Qwen4 is an RDNA ROCm-only chat case on the merged upstream GGUF', () => {
+  const qwen4 = defaultRdnaCases('/root/models').find(
+    (entry) => entry.id === 'qwen4-35b-a3b-q4k-m',
+  );
+  expect(qwen4?.model_path).toBe('/root/models/qwen4-35b-a3b-q4k-m/Qwen4-35B-A3B-Q4_K_M.gguf');
+  expect(qwen4?.backends).toEqual(['rocm']);
+  expect(qwen4?.prompt_mode).toBe('chat');
+  expect(benchmarkIncludesModel('qwen4-35b-a3b-q4k-m')).toBe(true);
+  // Every other RDNA case runs on both backends.
+  expect(
+    defaultRdnaCases('/root/models')
+      .filter((entry) => entry.backends)
+      .map((entry) => entry.id),
+  ).toEqual(['qwen4-35b-a3b-q4k-m']);
 });
 
 test('Inkling benchmark requests zero reasoning effort through each server', () => {
