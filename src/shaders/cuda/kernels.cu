@@ -1910,6 +1910,22 @@ extern "C" __global__ void embed_lookup_q4k(const unsigned char* W,
     out[sb * 256u + idx] = (d * (float)sc) * (float)nib - (dmin * (float)m);
 }
 
+// Dequantize Q8_0 rows of token_embd.weight: row r embeds tok[r] into
+// out[r * K ..]. The CPU dequantRow math (int8 times the f16 block scale), so
+// the rows are bit-identical. Grid (ceil(K / 256), rows), 256 threads.
+extern "C" __global__ void embed_lookup_q8_0(const unsigned char* W,
+                                             const unsigned* tok, float* out,
+                                             EmbedPush pc) {
+    unsigned t = tok[blockIdx.y];
+    const unsigned vmax = pc.vocab ? pc.vocab - 1u : 0u;
+    if (t > vmax) t = vmax;
+    const unsigned i = blockIdx.x * 256u + threadIdx.x;
+    if (i >= pc.K) return;
+    const unsigned char* blk = W + ((size_t)t * (pc.K >> 5) + (i >> 5)) * 34u;
+    const float d = zinc_half_to_float(*(const unsigned short*)blk);
+    out[(size_t)blockIdx.y * pc.K + i] = (float)(signed char)blk[2u + (i & 31u)] * d;
+}
+
 // ---- moe_weighted_acc (port of moe_weighted_acc.comp) -----------------------
 // a[i] += sum_j weight_j * b[j*src_stride + i]. Weights from the softmax_topk
 // routing buffer (routing[n_used .. 2*n_used-1], as float bits).
@@ -9381,7 +9397,10 @@ __device__ __forceinline__ void zinc_gemm_q45k_experts_grouped_i8(
 //   once per K plane;
 // - the min term, the sum over groups of (-dmin * m)[row][g] * s[token][g],
 //   is a product of F16 operands, so it runs as one F16 WMMA per 128 K
-//   instead of an FMA per output and group.
+//   instead of an FMA per output and group;
+// - an expert's routes fill a prefix of its last tile (build_expert_order_
+//   padded), so 16-route fragments past the last route are skipped: about a
+//   third of 64-route tiles are padding at Qwen4's 2048-token chunks.
 // Block = 256 threads.
 template <unsigned NFRAG, bool V2 = false>
 __device__ __forceinline__ void zinc_gemm_q4k_experts_grouped_i8_direct(
@@ -9420,6 +9439,15 @@ __device__ __forceinline__ void zinc_gemm_q4k_experts_grouped_i8_direct(
     const unsigned wr = wid * 16u + (lane & 15u);
     const unsigned row = m0 + wr;
     const unsigned wk = (lane >> 4) * 4u;
+
+    // Fragments holding at least one route (V2); the rest are skipped.
+    unsigned nf = NFRAG;
+    if constexpr (V2 && NFRAG > 1u) {
+        nf = 1u;
+        #pragma unroll
+        for (unsigned j = 1u; j < NFRAG; ++j) nf += order[t0 + j * 16u] != INV ? 1u : 0u;
+        nf = __builtin_amdgcn_readfirstlane(nf);
+    }
 
     // V2: each thread's activation-staging sources, the same in every K
     // plane: 16-byte pieces of the 144-byte token rows (piece offset within
@@ -9551,6 +9579,7 @@ __device__ __forceinline__ void zinc_gemm_q4k_experts_grouped_i8_direct(
                 };
                 #pragma unroll
                 for (unsigned jt = 0; jt < NFRAG; ++jt) {
+                    if (jt >= nf) break;
                     const unsigned at = jt * 16u + (lane & 15u);
                     const unsigned ak = (lane >> 4) * 4u;
                     const zinc_direct_i32x2_t* bp = (const zinc_direct_i32x2_t*)(
@@ -9583,6 +9612,7 @@ __device__ __forceinline__ void zinc_gemm_q4k_experts_grouped_i8_direct(
                 }
                 #pragma unroll
                 for (unsigned jt = 0; jt < NFRAG; ++jt) {
+                    if (jt >= nf) break;
                     zinc_v2_h8 bm = {};
                     if (lane < 16u) {
                         #pragma unroll

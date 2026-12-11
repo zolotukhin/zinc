@@ -592,6 +592,7 @@ const Pipelines = struct {
     lmq4_pass2: CudaPipeline, // exact rescoring of the candidates
     lmq4_finalize: CudaPipeline,
     embed_q4k: CudaPipeline, // GPU-side Q4_K embedding-row dequant (Effort 25 c5)
+    embed_q8_0: CudaPipeline, // GPU-side Q8_0 embedding-row gather (prefill)
     // MoE (qwen2_moe). Compiled unconditionally; only dispatched when n_experts>0.
     softmax_topk: CudaPipeline,
     softmax_topk_warp: CudaPipeline, // one-warp top-k, no block barriers
@@ -1318,6 +1319,12 @@ pub const ForwardCuda = struct {
     /// (first half) and of an MTP catch-up (second half), up to
     /// `host_rows_cap` tokens each, copied asynchronously.
     host_rows: []f32 = &.{},
+    /// PINNED, lazily allocated: the token ids of a GPU embedding gather, in
+    /// two halves like `host_rows`, `embed_tok_cap` ids each.
+    host_tok_rows: []u32 = &.{},
+    /// Device copy of the ids the gather reads (`embed_tok_cap` ids).
+    embed_tok_buf: CudaBuffer = .{ .handle = null, .size = 0 },
+    embed_tok_cap: u32 = 0,
     host_tok: []u32, // PINNED: async argmax D2H dest (graph-capturable), len 1
     /// PINNED, lazily allocated: a Qwen4 verify's per-row argmax.
     host_preds: []u32 = &.{},
@@ -1633,6 +1640,7 @@ pub const ForwardCuda = struct {
         pipes.lmq4_pass2 = try init_guard.createPipeline(src.ptr, "lmq4_pass2");
         pipes.lmq4_finalize = try init_guard.createPipeline(src.ptr, "lmq4_finalize");
         pipes.embed_q4k = try init_guard.createPipeline(src.ptr, "embed_lookup_q4k");
+        pipes.embed_q8_0 = try init_guard.createPipeline(src.ptr, "embed_lookup_q8_0");
         pipes.softmax_topk = try init_guard.createPipeline(src.ptr, "softmax_topk");
         pipes.softmax_topk_warp = try init_guard.createPipeline(src.ptr, "softmax_topk_warp");
         pipes.softmax_topk_batched = try init_guard.createPipeline(src.ptr, "softmax_topk_batched");
@@ -2191,6 +2199,8 @@ pub const ForwardCuda = struct {
         a.free(self.layer_is_attn);
         buffer.freeHost(self.host_embed);
         if (self.host_rows.len != 0) buffer.freeHost(self.host_rows);
+        if (self.host_tok_rows.len != 0) buffer.freeHost(self.host_tok_rows);
+        buffer.freeBuffer(&self.embed_tok_buf);
         buffer.freeHost(self.host_tok);
         if (self.host_preds.len != 0) buffer.freeHost(self.host_preds);
         buffer.freeHost(self.host_tok_in);
@@ -3521,6 +3531,8 @@ pub const ForwardCuda = struct {
     /// Copy the embedding rows of `tokens` into `dst`. Up to `host_rows_cap`
     /// tokens stage in pinned memory and copy asynchronously (see RowsUse).
     fn uploadEmbeddings(self: *ForwardCuda, tokens: []const u32, dst: *const CudaBuffer, use: RowsUse) !void {
+        // One grid row per token.
+        if (tokens.len <= 65535) if (self.embedRowsPipe()) |pipe| return self.gatherEmbeddings(pipe, tokens, dst, use);
         const width: usize = self.d.n_embd;
         const n = tokens.len * width;
         if (tokens.len <= host_rows_cap) {
@@ -3534,6 +3546,47 @@ pub const ForwardCuda = struct {
         defer self.allocator.free(host);
         dequantEmbeddingRows(self.model, tokens, host, width);
         buffer.upload(self.ctx, dst, std.mem.sliceAsBytes(host));
+    }
+
+    /// The kernel that gathers token_embd rows from VRAM, or null to
+    /// dequantize them on the host. ZINC_EMBED_GPU_ROWS=0 forces the host.
+    fn embedRowsPipe(self: *ForwardCuda) ?*CudaPipeline {
+        if (self.capturing or !envFlag("ZINC_EMBED_GPU_ROWS", true)) return null;
+        const t = self.model.get("token_embd.weight") orelse return null;
+        if (t.gpu_buffer.handle == null or self.d.n_embd % 256 != 0) return null;
+        return switch (t.info.type_) {
+            .q8_0 => &self.pipes.embed_q8_0,
+            .q4_k => &self.pipes.embed_q4k,
+            else => null,
+        };
+    }
+
+    /// Upload the ids of `tokens` and gather their embedding rows into `dst`
+    /// on the stream: 4 bytes per token cross the bus instead of a row, and
+    /// the host does no dequant (a 2048-token prefill chunk: 16 MB and 2 ms).
+    fn gatherEmbeddings(self: *ForwardCuda, pipe: *CudaPipeline, tokens: []const u32, dst: *const CudaBuffer, use: RowsUse) !void {
+        const T: u32 = @intCast(tokens.len);
+        if (T == 0) return;
+        if (T > self.embed_tok_cap) {
+            // Queued copies and gathers may still read the old staging.
+            self.waitPending();
+            const cap = std.mem.alignForward(u32, T, 256);
+            const host = try buffer.allocHost(u32, 2 * @as(usize, cap));
+            errdefer buffer.freeHost(host);
+            const dev = try buffer.createBuffer(self.ctx, @as(usize, cap) * @sizeOf(u32));
+            if (self.host_tok_rows.len != 0) buffer.freeHost(self.host_tok_rows);
+            buffer.freeBuffer(&self.embed_tok_buf);
+            self.host_tok_rows = host;
+            self.embed_tok_buf = dev;
+            self.embed_tok_cap = cap;
+        }
+        const ids = self.host_tok_rows[@as(usize, @backingInt(use)) * self.embed_tok_cap ..][0..T];
+        @memcpy(ids, tokens);
+        buffer.uploadAsync(self.ctx, &self.embed_tok_buf, std.mem.sliceAsBytes(ids));
+        const push = EmbedPush{ .K = self.d.n_embd, .vocab = self.d.vocab };
+        var cmd = try command.beginCommand(self.ctx);
+        cmd.dispatch(pipe, .{ self.d.n_embd / 256, T, 1 }, .{ 256, 1, 1 }, &.{ self.embed_weight.?, &self.embed_tok_buf, dst }, &push, @sizeOf(EmbedPush), 0);
+        self.submit(cmd);
     }
 
     /// The embedding rows of `tokens` into `out` (`width` values each), split
@@ -8111,8 +8164,12 @@ fn moeDirectV2On() bool {
     return is_rocm and envFlag("ZINC_MOE_DIRECT_V2", true);
 }
 
+/// Prompts shorter than this use 16-route expert tiles. The V2 64-route
+/// kernel skips a tile's empty 16-route fragments, so for Qwen4 it wins from
+/// 256 tokens (R9700: +0.5% at 256, +2.7% at 512, +4.3% at 768; 16-route
+/// tiles lead by 0.4-0.6% at 32-128).
 fn moeRoute16MaxT(qwen4_model: bool) u32 {
-    return envU32("ZINC_MOE_ROUTE16_MAX_T", if (qwen4_model) 1024 else 512);
+    return envU32("ZINC_MOE_ROUTE16_MAX_T", if (qwen4_model) 256 else 512);
 }
 
 /// T2 (qwen MoE port): put the Q5_K routed DOWN projection on the grouped TC GEMM
