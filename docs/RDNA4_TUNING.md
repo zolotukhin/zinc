@@ -6,16 +6,17 @@ Findings from extensive profiling of LLM inference on AMD Radeon AI PRO R9700 (R
 
 ## Current measured peak (Vulkan backend, Qwen3.6-35B-A3B Q4_K_XL)
 
-| Metric | ZINC (Vulkan + RADV) | llama.cpp (Vulkan) | Ratio |
-|---|---:|---:|---:|
-| Decode tok/s | 117.07 | 104.47 | 1.12x |
-| Prefill tok/s | 88.08 | 181.95 | 0.48x |
-| Bandwidth utilization (decode) | 31% of 576 GB/s | ~28% | — |
-| Per-token weight traffic | ~1.57 GiB | ~1.57 GiB | — |
+| Metric                         | ZINC (Vulkan + RADV) | llama.cpp (Vulkan) | Ratio |
+| ------------------------------ | -------------------: | -----------------: | ----: |
+| Decode tok/s                   |               117.07 |             104.47 | 1.12x |
+| Prefill tok/s                  |                88.08 |             181.95 | 0.48x |
+| Bandwidth utilization (decode) |      31% of 576 GB/s |               ~28% |     — |
+| Per-token weight traffic       |            ~1.57 GiB |          ~1.57 GiB |     — |
 
 Decode beats llama.cpp by 12%. Prefill still trails — the hybrid MoE plus SSM architecture exposes more parallelism than the current dispatcher exploits, and the dense-model batched-prefill work is covered in [How ZINC's RDNA4 batched prefill went from 42 to 208 tok/s](/blog/2026-06-05-how-zinc-rdna4-batched-prefill-went-from-42-to-208-tok-s/). The remaining hybrid work lives in the ZINC_RT chunked-prefill plan in `docs/ZINC_RT_DESIGN.md` §18.7. The 31% bandwidth utilization at peak decode is the headroom number to watch — the theoretical ceiling at 100% BW is ~365 tok/s, and the path to closing the gap is no longer one missing fused kernel.
 
 ## Hardware Specifications
+
 - **GPU**: 64 CUs, wave64, 32KB L0 vector cache/CU, 8MB L2
 - **Memory**: 32GB GDDR6, 576 GB/s bandwidth
 - **Vulkan**: VK_KHR_cooperative_matrix 16x16x16
@@ -47,21 +48,23 @@ Without this, all matmul operations fall back to scalar shaders — massive perf
 Profiled with `GGML_VK_PERF_LOGGER=1` on Qwen3.6-35B-A3B (Q4_K_XL, SSM+attention hybrid MoE).
 
 ### Time Breakdown (per token)
-| Component | Time (ms) | % of Total |
-|-----------|----------|------------|
-| Matmul compute | 6.5 | 63% |
-| Non-matmul compute | 3.6 | 35% |
-| Vulkan dispatch overhead | ~0.1 | <1% |
-| **Total** | **~10.2** | |
+
+| Component                | Time (ms) | % of Total |
+| ------------------------ | --------- | ---------- |
+| Matmul compute           | 6.5       | 63%        |
+| Non-matmul compute       | 3.6       | 35%        |
+| Vulkan dispatch overhead | ~0.1      | <1%        |
+| **Total**                | **~10.2** |            |
 
 ### Matmul Bandwidth Utilization
-| Operation | BW Utilization | Time/token |
-|-----------|---------------|------------|
-| Vocab output (m=248320, k=2048) | **93.2%** | 1006 us |
-| Large attention (m=8192, k=2048) | **83.6%** | 1481 us |
-| Medium attention (m=4096, k=2048) | 66.1% | 682 us |
-| MoE experts (q4_K, m=512, k=2048) | 59.6% | 1073 us |
-| Small matmul (m=32, k=2048) | 2.7% | 272 us |
+
+| Operation                         | BW Utilization | Time/token |
+| --------------------------------- | -------------- | ---------- |
+| Vocab output (m=248320, k=2048)   | **93.2%**      | 1006 us    |
+| Large attention (m=8192, k=2048)  | **83.6%**      | 1481 us    |
+| Medium attention (m=4096, k=2048) | 66.1%          | 682 us     |
+| MoE experts (q4_K, m=512, k=2048) | 59.6%          | 1073 us    |
+| Small matmul (m=32, k=2048)       | 2.7%           | 272 us     |
 
 Large matmuls are near bandwidth-optimal. Small matmuls can't saturate the memory subsystem.
 
@@ -70,20 +73,22 @@ Large matmuls are near bandwidth-optimal. Small matmuls can't saturate the memor
 The Q5_K dequantize-matmul-vector shader was rebuilt to pack two output rows per workgroup. On a 32-row Q5_K matmul this halves the workgroup count, doubles the per-WG accumulator footprint, and reuses the same dequantized block across both rows. Net effect on decode is a measurable few percent on Q5_K-heavy models like Qwen3-8B, with no correctness changes. The pattern is documented in `src/shaders/dmmv_q5k.comp`; the same row-packing idea is the next candidate for Q3_K and Q6_K, both of which currently dispatch one row per WG.
 
 ### Non-Matmul Ops (per token)
-| Op | Dispatches | Total Time |
-|----|-----------|------------|
-| RMS_NORM_MUL (fused) | 131 | 593 us |
-| MUL (element-wise) | 110 | 365 us |
-| GET_ROWS | 122 | 338 us |
-| SIGMOID | 80 | 267 us |
-| MULTI_ADD (fused) | 80 | 256 us |
-| GLU (fused) | 80 | 250 us |
-| SILU | 60 | 143 us |
-| L2_NORM | 60 | 125 us |
-| SSM_CONV | 30 | 150 us |
-| GATED_DELTA_NET | 30 | 128 us |
+
+| Op                   | Dispatches | Total Time |
+| -------------------- | ---------- | ---------- |
+| RMS_NORM_MUL (fused) | 131        | 593 us     |
+| MUL (element-wise)   | 110        | 365 us     |
+| GET_ROWS             | 122        | 338 us     |
+| SIGMOID              | 80         | 267 us     |
+| MULTI_ADD (fused)    | 80         | 256 us     |
+| GLU (fused)          | 80         | 250 us     |
+| SILU                 | 60         | 143 us     |
+| L2_NORM              | 60         | 125 us     |
+| SSM_CONV             | 30         | 150 us     |
+| GATED_DELTA_NET      | 30         | 128 us     |
 
 ### Compute Graph Stats
+
 - Total graph nodes: 3728
 - Dispatchable ops: 2356
 - After existing fusions: ~1500 dispatches
@@ -93,45 +98,45 @@ The Q5_K dequantize-matmul-vector shader was rebuilt to pack two output rows per
 
 Raw Vulkan dispatch cost measured on RDNA4:
 
-| Test | Result |
-|------|--------|
-| Single dispatch (record+submit+wait) | 33 us |
-| 1500 empty dispatches (GPU time) | 24 us = **0.016 us/dispatch** |
-| 1500 dispatches (wall time) | 85 us = 0.057 us/dispatch |
-| Pre-recorded command buffer replay | 54 us for 1500 dispatches |
+| Test                                 | Result                        |
+| ------------------------------------ | ----------------------------- |
+| Single dispatch (record+submit+wait) | 33 us                         |
+| 1500 empty dispatches (GPU time)     | 24 us = **0.016 us/dispatch** |
+| 1500 dispatches (wall time)          | 85 us = 0.057 us/dispatch     |
+| Pre-recorded command buffer replay   | 54 us for 1500 dispatches     |
 
 **Key insight**: Dispatch overhead is negligible. The 2-5µs per "dispatch" seen in profiling is real kernel execution time on small memory-bound tensors.
 
 ## Concurrent Request Scaling
 
 | Concurrent Slots | Per-slot tok/s | Aggregate tok/s |
-|-----------------|----------------|-----------------|
-| 1 | 110 | 110 |
-| 4 | 108 | 432 |
+| ---------------- | -------------- | --------------- |
+| 1                | 110            | 110             |
+| 4                | 108            | 432             |
 
 Linear scaling — the GPU is not saturated by a single decode request. Aggregate scaling beyond four slots requires paged KV (the current Vulkan backend's flat KV cache OOMs at sixteen concurrent slots on Qwen3.6-35B-A3B). The paged KV v2 layout in `docs/ZINC_RT_DESIGN.md` §19 targets ~2 100 aggregate tok/s at sixteen slots on the same R9700.
 
 ## What Doesn't Help
 
-| Optimization | Result | Notes |
-|-------------|--------|-------|
-| Wave32 for DMMV | No improvement | Driver's default wave64 is optimal |
-| DMMV_WG_SIZE_LARGE (256 threads) | No improvement | Too many idle threads for small K |
-| rm_kq > 2 (rows per workgroup) | **-75% regression** | Wave64 can't handle 4+ rows |
+| Optimization                     | Result              | Notes                                 |
+| -------------------------------- | ------------------- | ------------------------------------- |
+| Wave32 for DMMV                  | No improvement      | Driver's default wave64 is optimal    |
+| DMMV_WG_SIZE_LARGE (256 threads) | No improvement      | Too many idle threads for small K     |
+| rm_kq > 2 (rows per workgroup)   | **-75% regression** | Wave64 can't handle 4+ rows           |
 | GPU clock forcing (profile_peak) | **-23% regression** | Power throttling on memory-bound work |
-| f16 KV cache (vs q8_0) | No change | KV ops are negligible |
-| Flash attention on/off | No change | Tiny fraction of decode time |
-| CPU thread count (1-16) | No change | Workload is 100% GPU-bound |
-| THP=always (vs madvise) | Marginal | Model weights are in GPU VRAM |
+| f16 KV cache (vs q8_0)           | No change           | KV ops are negligible                 |
+| Flash attention on/off           | No change           | Tiny fraction of decode time          |
+| CPU thread count (1-16)          | No change           | Workload is 100% GPU-bound            |
+| THP=always (vs madvise)          | Marginal            | Model weights are in GPU VRAM         |
 
 ## SPIR-V Toolchain Compatibility
 
 **Critical**: Newer versions of shaderc/spirv-tools produce SPIR-V that RADV (ACO compiler) handles poorly — up to 5x slower.
 
-| glslc Version | RADV Compatibility | Performance |
-|--------------|-------------------|-------------|
-| shaderc 2023.8 (Ubuntu 24.04) | Excellent | 110 tok/s |
-| shaderc v2026.2-dev | **Broken** | 19-25 tok/s |
+| glslc Version                 | RADV Compatibility | Performance |
+| ----------------------------- | ------------------ | ----------- |
+| shaderc 2023.8 (Ubuntu 24.04) | Excellent          | 110 tok/s   |
+| shaderc v2026.2-dev           | **Broken**         | 19-25 tok/s |
 
 The newer glslc adds `NonWritable`/`NonReadable` decorations and different control flow that RADV's ACO optimizer can't handle efficiently.
 
@@ -147,10 +152,10 @@ Kernel 6.14 or earlier may have a compatible SMU driver version.
 
 The RADV ACO compiler in Mesa is the SPIR-V to PM4 path. Two version cliffs are documented:
 
-| Mesa version | Status on R9700 | Notes |
-|---|---|---|
-| 25.0.7 | Recommended | Current bench-node version |
-| 25.2.8 | **~14% RADV regression** | Avoid until upstream ACO regressions are reverted |
+| Mesa version | Status on R9700          | Notes                                             |
+| ------------ | ------------------------ | ------------------------------------------------- |
+| 25.0.7       | Recommended              | Current bench-node version                        |
+| 25.2.8       | **~14% RADV regression** | Avoid until upstream ACO regressions are reverted |
 
 The regression manifests on the Q4_K DMMV path most strongly. We pin Mesa via the system package manager and do not auto-upgrade the bench node.
 
@@ -176,14 +181,14 @@ and one fence wait. Greedy output is bit-identical to ordinary decode.
 R9700, Qwen 3.8 27B Q4_K_M, greedy, CLI with auto context (the perf-suite
 scenarios) and the server path with the same 96-token core prompt:
 
-| | decode tok/s |
-|---|---:|
-| core prompt, 96 tokens, `ZINC_MTP=0` | 32.0 |
-| core prompt, 96 tokens | 54.6 |
-| context-medium, 160 tokens | 60.2 |
-| context-long, 128 tokens | 66.2 |
-| decode-extended, 256 tokens | 66.3 |
-| server, core prompt, 96 tokens | 53.6 |
+|                                      | decode tok/s |
+| ------------------------------------ | -----------: |
+| core prompt, 96 tokens, `ZINC_MTP=0` |         32.0 |
+| core prompt, 96 tokens               |         54.6 |
+| context-medium, 160 tokens           |         60.2 |
+| context-long, 128 tokens             |         66.2 |
+| decode-extended, 256 tokens          |         66.3 |
+| server, core prompt, 96 tokens       |         53.6 |
 
 Acceptance is prompt-dependent (54% of drafts on the core prompt, 65–77% on
 the longer ones), and the 96-token core scenario also pays the prime and the
