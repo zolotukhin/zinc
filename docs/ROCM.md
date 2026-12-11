@@ -17,7 +17,9 @@ The ROCm archive needs Linux x86_64 with **glibc 2.39+** and the validated
 Ubuntu 24.04 is the reference userspace. Even the prebuilt archive compiles
 embedded kernels at runtime, so runtime libraries alone are insufficient. The
 stable 0.2.0 archive was qualified on ROCm 7.2.4; source builds and later
-releases target 10.2.0.
+releases target 10.2.0. The 0.2.0 archive also runs on 10.2.0: on the R9700 it
+passed `zinc --check` and answered short prompts with Qwen3.5 9B and Qwen3.8
+27B, but its full release validation ran only on 7.2.4.
 
 On Ubuntu 24.04, AMD's ROCm 10.2 apt repository provides everything ZINC needs
 in one per-GPU package. For the R9700 and RX 9070 series (`gfx1201`):
