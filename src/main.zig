@@ -3517,14 +3517,15 @@ fn parseTokenIdList(allocator: std.mem.Allocator, text: []const u8) ![]u32 {
     return list.toOwnedSlice(allocator);
 }
 
-/// Format one OpenAI-style streaming chunk carrying a single token's text.
+/// Format one OpenAI-style streaming chunk carrying a single token's text,
+/// with the same identity fields as the final chunk (buildCudaServeFinishJson).
 fn formatChunkJson(buf: []u8, text: []const u8, is_chat: bool) ![]const u8 {
     var esc: [2048]u8 = undefined;
     const escaped = jsonEscape(&esc, text);
     if (is_chat) {
-        return std.fmt.bufPrint(buf, "{{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{s}\"}}}}]}}", .{escaped});
+        return std.fmt.bufPrint(buf, "{{\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"zinc\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{s}\"}},\"finish_reason\":null}}]}}", .{escaped});
     }
-    return std.fmt.bufPrint(buf, "{{\"choices\":[{{\"index\":0,\"text\":\"{s}\"}}]}}", .{escaped});
+    return std.fmt.bufPrint(buf, "{{\"id\":\"cmpl-zinc\",\"object\":\"text_completion\",\"created\":0,\"model\":\"zinc\",\"choices\":[{{\"index\":0,\"text\":\"{s}\",\"finish_reason\":null}}]}}", .{escaped});
 }
 
 fn writeServeContent(conn: *http_mod.Connection, text: []const u8, is_chat: bool) !void {
@@ -3596,6 +3597,14 @@ test "accelerator SSE content preserves control bytes and Unicode through JSON" 
     defer parsed.deinit();
     const content = parsed.value.object.get("choices").?.array.items[0].object.get("delta").?.object.get("content").?.string;
     try std.testing.expectEqualStrings(text, content);
+    // Strict OpenAI clients check every chunk's identity, not just the last.
+    try std.testing.expectEqualStrings("chat.completion.chunk", parsed.value.object.get("object").?.string);
+    try std.testing.expectEqualStrings("chatcmpl-zinc", parsed.value.object.get("id").?.string);
+    var raw_buf: [2048]u8 = undefined;
+    const raw = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, try formatChunkJson(&raw_buf, "x", false), .{});
+    defer raw.deinit();
+    try std.testing.expectEqualStrings("text_completion", raw.value.object.get("object").?.string);
+    try std.testing.expectEqualStrings("x", raw.value.object.get("choices").?.array.items[0].object.get("text").?.string);
     const escaped = try jsonEscapeAlloc(std.testing.allocator, text);
     defer std.testing.allocator.free(escaped);
     try std.testing.expect(std.mem.indexOf(u8, escaped, "\\u0000") != null);
