@@ -32,7 +32,7 @@ excerpt: 'Qwen4 35B-A3B runs on the 32 GB Radeon AI PRO R9700 with the ZINC ROCm
 seoDescription: 'Run Qwen4 35B-A3B Q4_K_M on AMD RDNA4 with ROCm. Radeon AI PRO R9700 results against llama.cpp, MTP speculative decoding, 64K context, and RX 9070 XT limits.'
 faqs:
   - question: 'Can the AMD Radeon RX 9070 XT run Qwen4 35B-A3B?'
-    answer: 'Not in ZINC today. The Q4_K_M puts about 21 GB of weights and a 2 GB MTP block on the GPU, more than the card's 16 GB before any context. On the 16 GB RX 9070 XT, start with Inkling 2 Mini or Qwen 3.5 9B, or run Qwen 3.8 27B with a 2,048-token context on the reduced-memory path.'
+    answer: 'Not in ZINC today. The Q4_K_M puts about 21 GB of weights and a 2 GB MTP block on the GPU, more than the 16 GB card holds before any context. On the 16 GB RX 9070 XT, start with Inkling 2 Mini or Qwen 3.5 9B, or run Qwen 3.8 27B with a 2,048-token context on the reduced-memory path.'
   - question: 'How much VRAM does Qwen4 35B-A3B need?'
     answer: 'Plan for a 32 GB card such as the Radeon AI PRO R9700. ZINC keeps the 11.5 GB n-gram table in the memory-mapped file, so leave that much system RAM for the page cache. At the default 65,536-token context, a 59,236-token prompt peaked at 30.5 GiB of the 31.9 GiB the R9700 reports. With -c 131072, a 126,931-token prompt recalled a passphrase at a 31.6 GiB peak, and prompts processed 15 to 17% slower because less memory is left for cached F16 weights. A 262,144-token window does not fit.'
   - question: 'How fast is Qwen4 35B-A3B on the Radeon AI PRO R9700?'
