@@ -2649,17 +2649,46 @@ fn prefillBenchMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_pat
         try std.Io.Dir.cwd().writeFile(host_io.io, .{ .sub_path = path, .data = std.mem.sliceAsBytes(logits) });
         printTopk("PFBENCH", @intCast(ids.len - 1), ids[ids.len - 1], logits, 5);
     }
+    // PFBENCH_AB=NAME=VALUE: alternate reps between the starting environment
+    // (A) and NAME=VALUE (B), after a warm-up of B, for an interleaved A/B in
+    // one process. Code that reads NAME at dispatch time switches with it.
+    var ab_name: ?[:0]u8 = null;
+    var ab_value: [:0]const u8 = "";
+    var ab_orig: ?[:0]u8 = null;
+    defer if (ab_name) |n| allocator.free(n);
+    defer if (ab_orig) |o| allocator.free(o);
+    if (host_io.getenv("PFBENCH_AB")) |spec| {
+        const eq = std.mem.indexOfScalar(u8, spec, '=') orelse return error.InvalidPfbenchAb;
+        ab_name = try allocator.dupeSentinel(u8, spec[0..eq], 0);
+        ab_value = spec[eq + 1 ..];
+        if (host_io.getenv(spec[0..eq])) |o| ab_orig = try allocator.dupeSentinel(u8, o, 0);
+        _ = setenv(ab_name.?, ab_value, 1);
+        try fwd.resetState();
+        _ = try fwd.prefillBatched(ids);
+    }
     var r: u32 = 0;
-    while (r < reps) : (r += 1) {
+    const total = if (ab_name != null) 2 * reps else reps;
+    while (r < total) : (r += 1) {
+        const side: []const u8 = if (ab_name == null) "" else if (r % 2 == 0) "[A]" else "[B]";
+        if (ab_name) |n| {
+            if (r % 2 == 1) {
+                _ = setenv(n, ab_value, 1);
+            } else if (ab_orig) |o| {
+                _ = setenv(n, o, 1);
+            } else _ = unsetenv(n);
+        }
         try fwd.resetState();
         var timer = try host_io.Timer.start();
         const first = try fwd.prefillBatched(ids);
         const ns = timer.read();
-        std.debug.print("PFBENCH tokens={d} first={d} {d:.1} ms {d:.1} tok/s\n", .{
-            ids.len, first, @as(f64, @floatFromInt(ns)) / 1e6, @as(f64, @floatFromInt(ids.len)) / (@as(f64, @floatFromInt(ns)) / 1e9),
+        std.debug.print("PFBENCH{s} tokens={d} first={d} {d:.1} ms {d:.1} tok/s\n", .{
+            side, ids.len, first, @as(f64, @floatFromInt(ns)) / 1e6, @as(f64, @floatFromInt(ids.len)) / (@as(f64, @floatFromInt(ns)) / 1e9),
         });
     }
 }
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 /// Comma-separated token ids, or `@path` to read them from a file (long prompts
 /// exceed the kernel's 128 KiB limit on one command-line argument).

@@ -37,6 +37,7 @@ const launch_sizes = @import("launch_sizes.zig");
 const kv_storage = @import("kv_storage.zig");
 const prefill_policy = @import("prefill_policy.zig");
 const qwen4_cuda = @import("qwen4_cuda.zig");
+const host_parallel = @import("host_parallel.zig");
 const prompt_lookup = @import("prompt_lookup.zig");
 
 // ---- kernel push-constant structs (must byte-match kernels.cu) --------------
@@ -642,6 +643,7 @@ const Pipelines = struct {
     dequant_q6k_to_f16: CudaPipeline, // full Q6_K weight [M,K] → fp16 for cuBLAS
     dequant_q8_0_to_f16: CudaPipeline, // full Q8_0 weight [M,K] → fp16 for cuBLAS (shexp)
     f32_to_f16: CudaPipeline, // activation downcast [T,K] → fp16 for cuBLAS
+    zero_vec: CudaPipeline, // device fill with 0 (recurrent state reset)
     ssm_delta_net_regs: [3]CudaPipeline, // register-state prefill scan, 1/2/4 lanes per column
     ssm_conv1d_batched_par: CudaPipeline, // token-parallel prefill conv (Qwen4)
     ssm_conv1d_state_tail: CudaPipeline, // ring update after the parallel conv
@@ -1679,6 +1681,7 @@ pub const ForwardCuda = struct {
         pipes.dequant_q6k_to_f16 = try init_guard.createPipeline(src.ptr, "dequant_q6k_to_f16");
         pipes.dequant_q8_0_to_f16 = try init_guard.createPipeline(src.ptr, "dequant_q8_0_to_f16");
         pipes.f32_to_f16 = try init_guard.createPipeline(src.ptr, "f32_to_f16");
+        pipes.zero_vec = try init_guard.createPipeline(src.ptr, "zero_vec");
         pipes.ssm_delta_net_regs = .{
             try init_guard.createPipeline(src.ptr, "ssm_delta_net_regs1"),
             try init_guard.createPipeline(src.ptr, "ssm_delta_net_regs2"),
@@ -2119,7 +2122,7 @@ pub const ForwardCuda = struct {
 
         if (model.config.architecture == .qwen4) {
             self.q4 = try qwen4_cuda.State.init(allocator, &init_guard, model, src.ptr, max_ctx);
-            try self.q4.?.reset(allocator, ctx);
+            if (self.q4.?.ple) |*p| try zeroBuffer(allocator, ctx, &p.conv_state, p.conv_state_len);
             if (self.q4.?.qsa != null) {
                 // Selected-key attention reads the F32 cache.
                 if (kv_format != .f32 or !cublasDefaultOn()) {
@@ -2429,15 +2432,25 @@ pub const ForwardCuda = struct {
         self.mtp_prefill_tokens = 0;
         if (self.mtp) |*state| state.primed = false;
         const d = self.d;
+        // Zero the recurrent state on the stream: the next prefill or decode
+        // is ordered after it. Host zeroing with synchronous uploads took
+        // 12 ms per request for Qwen4's 60 MB.
+        var cmd = try command.beginCommand(self.ctx);
         for (0..d.n_layers) |li| {
             const L: u32 = @intCast(li);
             self.conv_off[li] = 0;
             if (!self.layer_is_attn[L]) {
-                try zeroBuffer(self.allocator, self.ctx, &self.ssm_conv_state[li], d.conv_state_len);
-                try zeroBuffer(self.allocator, self.ctx, &self.ssm_state[li], d.ssm_state_len);
+                self.zeroDevice(&cmd, &self.ssm_conv_state[li], d.conv_state_len);
+                self.zeroDevice(&cmd, &self.ssm_state[li], d.ssm_state_len);
             }
         }
-        if (self.q4) |*state| try state.reset(self.allocator, self.ctx);
+        if (self.q4) |*state| if (state.ple) |*p| self.zeroDevice(&cmd, &p.conv_state, p.conv_state_len);
+        self.submit(cmd);
+    }
+
+    fn zeroDevice(self: *ForwardCuda, cmd: *command.CudaCommand, buf: *const CudaBuffer, n: u32) void {
+        const zp = ZeroPush{ .N = n };
+        cmd.dispatch(&self.pipes.zero_vec, .{ ceilDiv(n, 256), 1, 1 }, .{ 256, 1, 1 }, &.{buf}, &zp, @sizeOf(ZeroPush), 0);
     }
 
     pub fn checkExecution(self: *const ForwardCuda) !void {
@@ -2730,12 +2743,10 @@ pub const ForwardCuda = struct {
 
         // EMBED all T tokens → hidden [T, n_embd] (qwen has no embedding scale).
         if (self.q4) |*state| {
-            // Both copies run behind the host's PLE gather; the submit below
-            // orders the next write of their pinned sources after them.
+            // The PLE rows are gathered later, before the PLE layer, while
+            // the GPU runs the layers ahead of it.
             try self.uploadEmbeddings(tokens, &b.hidden, .synced);
             const sc = try state.batchScratch(ctx, T);
-            try state.stagePle(self.model, sc, tokens, base_position);
-            state.uploadPle(ctx, sc, T, true);
             var cmd = try command.beginCommand(ctx);
             state.initDispatch(&cmd, sc, T, &b.hidden);
             self.submit(cmd);
@@ -2749,6 +2760,12 @@ pub const ForwardCuda = struct {
         var L: u32 = 0;
         while (L < d.n_layers) : (L += 1) {
             if (self.q4) |*state| if (state.isPleLayer(L)) {
+                // The host gathers this chunk's rows while the GPU runs the
+                // layers enqueued before this one (a 2048-token chunk: 5 ms
+                // on one thread). The previous chunk's tail synchronized, so
+                // its copy from the pinned staging is done.
+                try state.stagePle(self.model, &state.batch.?, tokens, base_position);
+                state.uploadPle(ctx, &state.batch.?, T, true);
                 var cmd = try command.beginCommand(ctx);
                 state.pleDispatch(self, &cmd, &state.batch.?, T);
                 self.submit(cmd);
@@ -3509,14 +3526,30 @@ pub const ForwardCuda = struct {
         if (tokens.len <= host_rows_cap) {
             if (self.host_rows.len == 0) self.host_rows = try buffer.allocHost(f32, 2 * host_rows_cap * width);
             const rows = self.host_rows[@as(usize, @backingInt(use)) * host_rows_cap * width ..][0..n];
-            for (tokens, 0..) |tok, t| self.model.dequantEmbeddingRow(tok, rows[t * width ..][0..width]);
+            dequantEmbeddingRows(self.model, tokens, rows, width);
             buffer.uploadAsync(self.ctx, dst, std.mem.sliceAsBytes(rows));
             return;
         }
         const host = try self.allocator.alloc(f32, n);
         defer self.allocator.free(host);
-        for (tokens, 0..) |tok, t| self.model.dequantEmbeddingRow(tok, host[t * width ..][0..width]);
+        dequantEmbeddingRows(self.model, tokens, host, width);
         buffer.upload(self.ctx, dst, std.mem.sliceAsBytes(host));
+    }
+
+    /// The embedding rows of `tokens` into `out` (`width` values each), split
+    /// over a few threads for a prefill chunk: the GPU waits for them.
+    fn dequantEmbeddingRows(model: *const loader.Model, tokens: []const u32, out: []f32, width: usize) void {
+        const Rows = struct {
+            model: *const loader.Model,
+            tokens: []const u32,
+            out: []f32,
+            width: usize,
+            fn run(r: *const @This(), begin: usize, end: usize) void {
+                for (begin..end) |t| r.model.dequantEmbeddingRow(r.tokens[t], r.out[t * r.width ..][0..r.width]);
+            }
+        };
+        const rows = Rows{ .model = model, .tokens = tokens, .out = out, .width = width };
+        host_parallel.forRanges(tokens.len, 256, &rows, Rows.run);
     }
 
     fn q4MtpWidth(self: *const ForwardCuda) u32 {
@@ -8113,6 +8146,8 @@ fn expertSliceBytes(q: gguf.GGMLType, rows: u32, cols: u32) u32 {
 }
 
 /// Zero a device buffer by uploading a host-side zero array of `n` f32.
+const ZeroPush = extern struct { N: u32 };
+
 fn zeroBuffer(allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx, buf: *CudaBuffer, n: u32) !void {
     const z = try allocator.alloc(f32, n);
     defer allocator.free(z);

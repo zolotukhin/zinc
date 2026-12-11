@@ -9422,23 +9422,25 @@ __device__ __forceinline__ void zinc_gemm_q4k_experts_grouped_i8_direct(
     const unsigned wk = (lane >> 4) * 4u;
 
     // V2: each thread's activation-staging sources, the same in every K
-    // plane (word offset within a plane, or INV).
-    constexpr unsigned NST = (NFRAG * 16u * 36u + 255u) / 256u;
+    // plane: 16-byte pieces of the 144-byte token rows (piece offset within
+    // a plane, or INV for a padding route or past the tile).
+    constexpr unsigned ROWU = B_STRIDE / 4u;
+    constexpr unsigned NST = (NFRAG * 16u * ROWU + 255u) / 256u;
     unsigned soff[V2 ? NST : 1u];
     if constexpr (V2) {
         #pragma unroll
         for (unsigned i = 0; i < NST; ++i) {
             const unsigned l = i * 256u + tid;
             soff[i] = INV;
-            if (l < BT * B_STRIDE) {
-                const unsigned local_t = l / B_STRIDE;
-                const unsigned word = l - local_t * B_STRIDE;
+            if (l < BT * ROWU) {
+                const unsigned local_t = l / ROWU;
+                const unsigned unit = l - local_t * ROWU;
                 const unsigned packed = order[t0 + local_t];
                 if (packed != INV) {
                     const unsigned tok = packed >> 16;
                     const unsigned slot = packed & 0xFFFFu;
                     const unsigned src_row = pc.route_stride != 0u ? tok * pc.route_stride + slot : tok;
-                    soff[i] = src_row * B_STRIDE + word;
+                    soff[i] = src_row * ROWU + unit;
                 }
             }
         }
@@ -9489,11 +9491,16 @@ __device__ __forceinline__ void zinc_gemm_q4k_experts_grouped_i8_direct(
         #pragma unroll
         for (int ah = 0; ah < 2; ++ah) {
             if constexpr (V2) {
-                const int* plane = (const int*)A_q8 + (size_t)(sb * 2u + (unsigned)ah) * pc.T * B_STRIDE;
+                // Every load is issued before the first store. Padding pieces
+                // read the plane's first piece and store zeros.
+                const uint4* plane = (const uint4*)A_q8 + (size_t)(sb * 2u + (unsigned)ah) * pc.T * ROWU;
+                uint4 piece[NST];
+                #pragma unroll
+                for (unsigned i = 0; i < NST; ++i) piece[i] = plane[soff[i] != INV ? soff[i] : 0u];
                 #pragma unroll
                 for (unsigned i = 0; i < NST; ++i) {
                     const unsigned l = i * 256u + tid;
-                    if (l < BT * B_STRIDE) Btile[l] = soff[i] != INV ? plane[soff[i]] : 0;
+                    if (l < BT * ROWU) ((uint4*)Btile)[l] = soff[i] != INV ? piece[i] : make_uint4(0u, 0u, 0u, 0u);
                 }
             } else
             #pragma unroll

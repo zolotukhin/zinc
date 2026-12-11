@@ -20,6 +20,7 @@ const shim = @import("../cuda/c.zig").shim;
 const gguf = @import("../model/gguf.zig");
 const loader = @import("../model/loader_cuda.zig");
 const qwen4 = @import("../model/qwen4.zig");
+const host_parallel = @import("host_parallel.zig");
 const host_io = @import("host_io");
 const build_options = @import("build_options");
 const is_rocm = std.mem.eql(u8, build_options.backend, "rocm");
@@ -641,14 +642,6 @@ pub const State = struct {
     }
 
     /// Clear the per-sequence PLE convolution history.
-    pub fn reset(self: *State, allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx) !void {
-        const p = if (self.ple) |*p| p else return;
-        const zeros = try allocator.alloc(f32, p.conv_state_len);
-        defer allocator.free(zeros);
-        @memset(zeros, 0);
-        buffer.upload(ctx, &p.conv_state, std.mem.sliceAsBytes(zeros));
-    }
-
     /// Prefill activations for `T` tokens. Reallocates only to grow; the caller
     /// guarantees no earlier prefill work is still reading them.
     pub fn batchScratch(self: *State, ctx: ?*shim.CudaCtx, T: u32) !*Scratch {
@@ -668,18 +661,34 @@ pub const State = struct {
         const p = if (self.ple) |*p| p else return;
         if (tokens.len > sc.cap) return error.InvalidPromptLength;
         if (pos + tokens.len > p.tokens.len) return error.ContextOverflow;
-        const dim = self.layout.ple_dim;
-        for (tokens, 0..) |token, t| {
-            const at: u32 = pos + @as(u32, @intCast(t));
-            p.tokens[at] = token;
-            const start = at -| (self.layout.ngram - 1);
-            var rows: [qwen4.max_ple_heads]u32 = undefined;
-            self.layout.pleRows(token, p.tokens[start..at], rows[0..self.layout.ple_heads]);
-            const out = sc.ple_host[t * self.n ..][0..self.n];
-            for (rows[0..self.layout.ple_heads], 0..) |row, h| {
-                try model.dequantMappedRow(p.table, row, out[h * dim ..][0..dim]);
+        if (model.mmap_data == null) return error.TensorNotMapped;
+        // Record the chunk's tokens first: each row hash reads its predecessors.
+        @memcpy(p.tokens[pos..][0..tokens.len], tokens);
+        const Gather = struct {
+            layout: *const qwen4.Layout,
+            model: *const loader.Model,
+            table: *const LoadedTensor,
+            history: []const u32,
+            out: []f32,
+            n: usize,
+            pos: u32,
+            fn run(g: *const @This(), begin: usize, end: usize) void {
+                const dim = g.layout.ple_dim;
+                for (begin..end) |t| {
+                    const at = g.pos + @as(u32, @intCast(t));
+                    const start = at -| (g.layout.ngram - 1);
+                    var rows: [qwen4.max_ple_heads]u32 = undefined;
+                    g.layout.pleRows(g.history[at], g.history[start..at], rows[0..g.layout.ple_heads]);
+                    const out = g.out[t * g.n ..][0..g.n];
+                    for (rows[0..g.layout.ple_heads], 0..) |row, h| {
+                        // Mapped (checked above): the only error is impossible.
+                        g.model.dequantMappedRow(g.table, row, out[h * dim ..][0..dim]) catch unreachable;
+                    }
+                }
             }
-        }
+        };
+        const gather = Gather{ .layout = &self.layout, .model = model, .table = p.table, .history = p.tokens, .out = sc.ple_host, .n = self.n, .pos = pos };
+        host_parallel.forRanges(tokens.len, 128, &gather, Gather.run);
     }
 
     /// Copy the staged PLE rows of `T` tokens to the device (asynchronously when capturing).
