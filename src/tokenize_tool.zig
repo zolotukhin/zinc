@@ -51,8 +51,3 @@ pub fn main(process_init: std.process.Init) !void {
     try out.append(allocator, ']');
     std.debug.print("{s}\n", .{out.items});
 }
-
-test {
-    _ = @import("model/tokenizer.zig");
-    _ = @import("model/unicode_classes.zig");
-}

@@ -109,22 +109,26 @@ describe('loadZigApi', () => {
     }
   }, 120000);
 
-  it('extracts struct layout metadata for rendered API docs', async () => {
-    const api = await loadZigApi();
-    const gguf = api.modules.find((module) => module.slug === 'gguf');
-    const tensorInfo = gguf?.symbols.find((symbol) => symbol.qualifiedName === 'TensorInfo');
+  // The struct analyzer compiles backend headers, and the loader only warns
+  // when it cannot. `zig build test` sets ZINC_REQUIRE_STRUCT_LAYOUTS=1 on
+  // every CI host; a direct `bun test` skips this check instead of passing
+  // without layouts.
+  it.skipIf(process.env.ZINC_REQUIRE_STRUCT_LAYOUTS !== '1')(
+    'extracts struct layout metadata for rendered API docs',
+    async () => {
+      const api = await loadZigApi();
+      const gguf = api.modules.find((module) => module.slug === 'gguf');
+      const tensorInfo = gguf?.symbols.find((symbol) => symbol.qualifiedName === 'TensorInfo');
 
-    expect(gguf).toBeDefined();
-    expect(tensorInfo?.symbolKind).toBe('struct');
-    // Struct layout data requires platform-specific compilation (Vulkan/Metal headers).
-    // Skip size/field assertions when the struct analyzer couldn't run (e.g. CI on Linux).
-    if (process.env.ZINC_REQUIRE_STRUCT_LAYOUTS === '1' || tensorInfo?.size != null) {
+      expect(gguf).toBeDefined();
+      expect(tensorInfo?.symbolKind).toBe('struct');
       expect(tensorInfo?.size).toBeGreaterThan(0);
-      expect(tensorInfo.alignment).toBeGreaterThan(0);
-      expect(tensorInfo.fields?.length).toBeGreaterThan(0);
-      expect(tensorInfo.fields?.some((field) => field.name === 'dims')).toBe(true);
-    }
-  }, 120000);
+      expect(tensorInfo?.alignment).toBeGreaterThan(0);
+      expect(tensorInfo?.fields?.length).toBeGreaterThan(0);
+      expect(tensorInfo?.fields?.some((field) => field.name === 'dims')).toBe(true);
+    },
+    120000,
+  );
 
   it('skips struct layout extraction for files that import build-system modules', async () => {
     // forward_zinc_rt.zig and the cpu_zig kernels import `gguf` via the build

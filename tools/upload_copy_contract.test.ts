@@ -11,23 +11,18 @@ test.skipIf(process.platform !== 'linux')(
   () => {
     const prefix = mkdtempSync(join(tmpdir(), 'zinc-upload-contract-'));
     try {
-      const build = spawnSync(
-        './scripts/zig.sh',
-        [
-          'build',
-          'upload-copy-contract',
-          // The fixture only exists in Vulkan builds; a ROCm host would
-          // otherwise auto-select the ROCm backend.
-          '-Dbackend=vulkan',
-          '-Dshaders=false',
-          '-Doptimize=Debug',
-          '--prefix',
-          prefix,
-        ],
-        { cwd: new URL('..', import.meta.url), encoding: 'utf8', timeout: 120_000 },
-      );
-      expect(build.status, build.stdout + build.stderr).toBe(0);
-      const executable = join(prefix, 'bin/zinc-upload-copy-contract');
+      // `zig build test` builds the fixture with the other test binaries and
+      // passes its path. A direct `bun test` builds it here instead.
+      let executable = process.env.ZINC_UPLOAD_COPY_CONTRACT_BIN;
+      if (!executable) {
+        const build = spawnSync(
+          './scripts/zig.sh',
+          ['build', 'upload-copy-contract', '-Dshaders=false', '--prefix', prefix],
+          { cwd: new URL('..', import.meta.url), encoding: 'utf8', timeout: 120_000 },
+        );
+        expect(build.status, build.stdout + build.stderr).toBe(0);
+        executable = join(prefix, 'bin/zinc-upload-copy-contract');
+      }
       const run = (mode: string) => {
         const result = spawnSync(executable, [mode], { encoding: 'utf8', timeout: 5_000 });
         return { ...result, output: result.stdout + result.stderr };

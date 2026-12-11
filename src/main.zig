@@ -125,6 +125,7 @@ comptime {
         _ = @import("model/architecture.zig");
         _ = @import("server/model_manager.zig");
         _ = @import("server/routes.zig");
+        _ = @import("bench_hot_decode.zig");
     }
     if (gpu.is_metal) {
         _ = @import("metal/device.zig");
@@ -168,6 +169,10 @@ comptime {
     _ = @import("gpu/upload_plan.zig");
     _ = @import("gpu/native_memory_estimate.zig");
     _ = @import("compute/native_init_guard.zig");
+    // Reached otherwise only from request handlers and the ROCm Inkling
+    // engine, which the test binary never analyzes.
+    _ = @import("server/prefill_progress.zig");
+    _ = @import("compute/inkling_draft_depth.zig");
     _ = diagnostic_report;
     _ = capabilities_mod;
     _ = @import("gpu/prefill_policy.zig");

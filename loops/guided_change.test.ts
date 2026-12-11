@@ -1,34 +1,12 @@
 import { describe, expect, test } from 'bun:test';
 import { resolve } from 'node:path';
 
-// We can't import non-exported internals, so we test the script's
-// parseTokPerSec, parseOutputText, detectRegressions, formatRegressionTable,
-// discoverModels, and buildAgentPrompt by re-implementing the key logic
-// inline and verifying behavioral contracts.
-
-// Since guided_change.ts doesn't export functions (it's a CLI script),
-// we extract and test the core logic functions here as unit tests
-// by duplicating the pure functions. This validates the algorithms
-// without needing to run the full CLI.
-
-// ── parseTokPerSec ──────────────────────────────────────────────────
-
-function parseTokPerSec(output: string): number | null {
-  const m = output.match(/Generated\s+(\d+)\s+tokens\s+in\s+(\d+\.?\d*)\s*(ms|s)/i);
-  if (m) {
-    const tokens = parseInt(m[1], 10);
-    let seconds = parseFloat(m[2]);
-    if (m[3] === 'ms') seconds /= 1000;
-    if (seconds > 0) return tokens / seconds;
-  }
-  const m2 = output.match(/(\d+\.?\d*)\s*tok\/s/i);
-  return m2 ? parseFloat(m2[1]) : null;
-}
-
-function parseOutputText(output: string): string {
-  const m = output.match(/Output\s*\(\d+\s*tokens?\)\s*:\s*(.+)/i);
-  return m ? m[1].trim().slice(0, 200) : '';
-}
+import {
+  detectRegressions,
+  parseOutputText,
+  parseTokPerSec,
+  type ModelBaseline,
+} from './guided_change';
 
 describe('parseTokPerSec', () => {
   test("parses 'Generated N tokens in Xs' format", () => {
@@ -64,57 +42,14 @@ describe('parseOutputText', () => {
 
 // ── regression detection ────────────────────────────────────────────
 
-type ModelBaseline = {
-  id: string;
-  path: string;
-  tokPerSec: number | null;
-  tokPerSecSamples: number[];
-  correct: boolean;
-  outputPreview: string;
-};
-
-type RegressionReport = {
-  model: ModelBaseline;
-  baselineTps: number;
-  afterTps: number;
-  deltaTps: number;
-  deltaPct: number;
-  regressed: boolean;
-};
-
-const REGRESSION_PCT = 0.03;
-const REGRESSION_FLOOR = 0.5;
-
-function detectRegressions(baselines: ModelBaseline[], after: ModelBaseline[]): RegressionReport[] {
-  const reports: RegressionReport[] = [];
-  for (const baseline of baselines) {
-    const match = after.find((a) => a.id === baseline.id);
-    if (!match || baseline.tokPerSec == null) continue;
-    const baselineTps = baseline.tokPerSec;
-    const afterTps = match.tokPerSec ?? 0;
-    const deltaTps = afterTps - baselineTps;
-    const deltaPct = baselineTps > 0 ? deltaTps / baselineTps : 0;
-    const threshold = Math.max(baselineTps * REGRESSION_PCT, REGRESSION_FLOOR);
-    const regressed = deltaTps < -threshold;
-    const lostCorrectness = baseline.correct && !match.correct;
-    reports.push({
-      model: baseline,
-      baselineTps,
-      afterTps,
-      deltaTps,
-      deltaPct,
-      regressed: regressed || lostCorrectness,
-    });
-  }
-  return reports;
-}
-
 function makeBaseline(overrides: Partial<ModelBaseline> = {}): ModelBaseline {
   return {
     id: 'test-model',
     path: '/tmp/test.gguf',
     tokPerSec: 36,
     tokPerSecSamples: [35.8, 36, 36.2],
+    promptTokens: 6,
+    promptTokenSamples: [6, 6, 6],
     correct: true,
     outputPreview: 'Paris. The capital of France',
     ...overrides,

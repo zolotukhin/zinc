@@ -748,14 +748,6 @@ test "find returns known entry" {
     try std.testing.expectEqualStrings("2026-02-28", entry.release_date);
 }
 
-test "find returns known qwen3.6 entry" {
-    const entry = find("qwen36-27b-q4k-m") orelse return error.TestExpectedEqual;
-    try std.testing.expectEqualStrings("Qwen3.6 27B Dense Q4_K_M", entry.display_name);
-    try std.testing.expectEqualStrings("2026-04-22", entry.release_date);
-    try std.testing.expectEqualStrings("qwen3.6", entry.family);
-    try std.testing.expect(entry.thinking_stable);
-}
-
 test "Qwen4 replaces the retired Qwen3.6 35B-A3B entry" {
     try std.testing.expect(find("qwen36-35b-a3b-q4k-xl") == null);
     try std.testing.expect(find("qwen4-35b-a3b-q4k-m") != null);

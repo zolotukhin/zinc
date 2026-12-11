@@ -363,32 +363,7 @@ test "classifyIntel — Arc A-series (Xe-HPG)" {
     try std.testing.expectEqual(GpuVendor.intel_arc, classifyIntel(0x0000, "Intel Arc A380"));
 }
 
-test "wave_size fallback and DMMV derivation" {
-    // Verify the subgroup size fallback and wave_size → DMMV parameter mapping.
-    // wave64 (AMD): workgroup 64, 2 rows per workgroup
-    {
-        const wave: u32 = 64;
-        const wg = wave;
-        const rows: u32 = if (wave == 64) 2 else 1;
-        try std.testing.expectEqual(@as(u32, 64), wg);
-        try std.testing.expectEqual(@as(u32, 2), rows);
-    }
-    // wave32 (NVIDIA): workgroup 32, 1 row
-    {
-        const wave: u32 = 32;
-        const wg = wave;
-        const rows: u32 = if (wave == 64) 2 else 1;
-        try std.testing.expectEqual(@as(u32, 32), wg);
-        try std.testing.expectEqual(@as(u32, 1), rows);
-    }
-    // wave16 (Intel Xe2): workgroup 16, 1 row
-    {
-        const wave: u32 = 16;
-        const wg = wave;
-        const rows: u32 = if (wave == 64) 2 else 1;
-        try std.testing.expectEqual(@as(u32, 16), wg);
-        try std.testing.expectEqual(@as(u32, 1), rows);
-    }
+test "chooseDefaultSubgroupSize fallbacks" {
     // Intel Battlemage commonly reports min=16/max=32 while the default
     // subgroup width used by ordinary pipelines is 32.
     {

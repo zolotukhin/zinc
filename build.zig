@@ -212,7 +212,12 @@ fn resolveBunExe(b: *std.Build) []const u8 {
     return "bun";
 }
 
-/// Run `argv` from the caller's current environment plus `vars` ("KEY=value").
+/// A built file whose path reaches a command as an environment variable.
+const LiveEnvFile = struct { name: []const u8, path: std.Build.LazyPath };
+
+/// Run `argv` from the caller's current environment plus `vars` ("KEY=value")
+/// and `files` (each a NAME=path variable that also orders the command after
+/// the file is built).
 ///
 /// Zig 0.17 reuses a cached configure phase keyed on `-D` options only, and
 /// `Run.setEnvironmentVariable` copies the environment that configure saw. A
@@ -225,8 +230,10 @@ fn resolveBunExe(b: *std.Build) []const u8 {
 /// Every value reaches env(1) as its own argv element through `"$@"`; the
 /// shell never word-splits or expands them. Hosts without /bin/sh keep the
 /// configure-time environment.
-fn addLiveEnvCommand(b: *std.Build, bun_exe: []const u8, vars: []const []const u8, argv: []const []const u8) *std.Build.Step.Run {
+fn addLiveEnvCommand(b: *std.Build, bun_exe: []const u8, vars: []const []const u8, files: []const LiveEnvFile, argv: []const []const u8) *std.Build.Step.Run {
     if (b.graph.host.result.os.tag == .windows) {
+        // No Windows build defines a LiveEnvFile.
+        std.debug.assert(files.len == 0);
         const run = b.addSystemCommand(argv);
         for (vars) |pair| {
             const eq = std.mem.indexOfScalar(u8, pair, '=') orelse @panic("addLiveEnvCommand vars are KEY=value");
@@ -238,6 +245,8 @@ fn addLiveEnvCommand(b: *std.Build, bun_exe: []const u8, vars: []const []const u
     const script = "if [ -n \"$1\" ]; then PATH=\"$1${PATH:+:$PATH}\"; export PATH; fi; shift; exec env \"$@\"";
     const run = b.addSystemCommand(&.{ "/bin/sh", "-c", script, "sh", bun_dir });
     run.addArgs(vars);
+    // Each path argument also makes the command depend on the file's step.
+    for (files) |file| run.addPrefixedFileArg(b.fmt("{s}=", .{file.name}), file.path);
     run.addArgs(argv);
     return run;
 }
@@ -262,6 +271,9 @@ pub fn build(b: *std.Build) void {
         b.graph.environ_map.get("GITHUB_SHA") orelse
         "unknown";
     const full_tests = b.option(bool, "full-tests", "Require integration smoke tests and fail when their environment is missing") orelse false;
+    // The CPU-only Bun suite does not depend on -Doptimize, so CI runs it in one
+    // optimization mode. Full mode always runs it.
+    const bun_tests = full_tests or (b.option(bool, "bun-tests", "Run the Bun test suite in `zig build test` (default: true)") orelse true);
     const requested_gpu_tests = b.option(bool, "gpu-tests", "Enable hardware unit tests on a dedicated GPU worker") orelse false;
     const gpu_tests = full_tests or requested_gpu_tests;
     const install_hot_bench = b.option(bool, "install-hot-bench", "Install the zinc-hot-bench binary as part of the default install step") orelse false;
@@ -844,19 +856,23 @@ pub fn build(b: *std.Build) void {
     check_tools_step.dependOn(&tokenize_bench.step);
     if (!is_macos) check_tools_step.dependOn(&hot_bench.step);
 
-    if (selected_backend == .vulkan) {
-        // CPU fault injection: exports fake Vulkan entrypoints and never creates
-        // an instance/device. Keep this fixture out of installed release builds.
+    // CPU fault injection: exports fake Vulkan entrypoints and never creates
+    // an instance/device. Keep this fixture out of installed release builds.
+    // Every Linux build defines it, whatever the backend, so `zig build test`
+    // hands it to tools/upload_copy_contract.test.ts instead of the test
+    // starting a nested build. Debug keeps the safety checks the test relies on.
+    var upload_contract_bin: ?std.Build.LazyPath = null;
+    if (is_linux) {
         const upload_contract_mod = createModule(b, .{
             .root_source_file = b.path("tools/vulkan_upload_copy_contract.zig"),
             .target = target,
-            .optimize = optimize,
+            .optimize = .Debug,
             .link_libc = true,
         });
         const upload_vulkan_mod = createModule(b, .{
             .root_source_file = b.path("src/vulkan/mod.zig"),
             .target = target,
-            .optimize = optimize,
+            .optimize = .Debug,
             .link_libc = true,
         });
         configureVulkanModule(b, target, upload_vulkan_mod);
@@ -867,6 +883,7 @@ pub fn build(b: *std.Build) void {
         });
         b.step("upload-copy-contract", "Build the CPU-only Vulkan copy fault-injection fixture")
             .dependOn(&b.addInstallArtifact(upload_contract, .{}).step);
+        upload_contract_bin = upload_contract.getEmittedBin();
     }
 
     // Kernel-level check for the Q5_1 route-packed MoE down projection
@@ -1240,6 +1257,23 @@ pub fn build(b: *std.Build) void {
         .root_module = forward_zinc_rt_mod,
     });
     const run_forward_zinc_rt_tests = b.addRunArtifact(forward_zinc_rt_tests);
+    // The ZINC_RT executable root holds its own argument-parser tests; an
+    // executable build never runs them.
+    const zinc_rt_entry_mod = createModule(b, .{
+        .root_source_file = b.path("src/zinc_rt/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    zinc_rt_entry_mod.addOptions("build_options", build_options);
+    zinc_rt_entry_mod.addImport("gguf", zinc_rt_gguf_mod);
+    zinc_rt_entry_mod.addImport("zinc_rt", zinc_rt_lib_mod);
+    zinc_rt_entry_mod.addImport("forward_zinc_rt", forward_zinc_rt_mod);
+    const zinc_rt_entry_tests = addTest(b, .{
+        .name = "zinc-rt-entrypoint-tests",
+        .root_module = zinc_rt_entry_mod,
+    });
+    const run_zinc_rt_entry_tests = b.addRunArtifact(zinc_rt_entry_tests);
     const host_io_tests = addTest(b, .{
         .name = "host-io-tests",
         .root_module = b.modules.get("host_io").?,
@@ -1285,6 +1319,7 @@ pub fn build(b: *std.Build) void {
     test_build_step.dependOn(&unit_tests.step);
     test_build_step.dependOn(&zinc_rt_unit_tests.step);
     test_build_step.dependOn(&forward_zinc_rt_tests.step);
+    test_build_step.dependOn(&zinc_rt_entry_tests.step);
     test_build_step.dependOn(&host_io_tests.step);
     test_build_step.dependOn(&model_discovery_tests.step);
     test_build_step.dependOn(&host_memory_probe.step);
@@ -1312,29 +1347,35 @@ pub fn build(b: *std.Build) void {
         // "TARGET REACHED" prompt instead.
         "ZINC_TARGET_TOK_PER_SEC=50",
     };
-    const run_bun_tests = if (full_tests)
-        addLiveEnvCommand(b, bun_exe, &bun_test_vars, &.{ bun_exe, "test" })
+    const bun_test_files: []const LiveEnvFile = if (upload_contract_bin) |path|
+        &.{.{ .name = "ZINC_UPLOAD_COPY_CONTRACT_BIN", .path = path }}
     else
-        addLiveEnvCommand(b, bun_exe, &bun_test_vars, &.{
+        &.{};
+    const run_bun_tests = if (full_tests)
+        addLiveEnvCommand(b, bun_exe, &bun_test_vars, bun_test_files, &.{ bun_exe, "test" })
+    else
+        addLiveEnvCommand(b, bun_exe, &bun_test_vars, bun_test_files, &.{
             bun_exe,                              "test",
             "loops/",                             "tools/",
             "site/src/",                          "tests/chat_ui_markdown.test.ts",
             "tests/chat_ui_interactions.test.ts", "tests/chat_ui_models.test.ts",
             "tests/chat_ui_highlighting.test.ts", "tests/mtp_ui_propagation.test.ts",
+            "tests/source_hygiene.test.ts",       "tests/managed_model_root.test.ts",
         });
     run_bun_tests.setCwd(b.path("."));
 
     // The summary reads the same live variables to report which smokes ran.
-    const print_summary = addLiveEnvCommand(b, bun_exe, &.{full_tests_var}, &.{ bun_exe, "tools/print_test_summary.ts" });
+    const print_summary = addLiveEnvCommand(b, bun_exe, &.{full_tests_var}, &.{}, &.{ bun_exe, "tools/print_test_summary.ts" });
     print_summary.setCwd(b.path("."));
     print_summary.step.dependOn(&run_unit_tests.step);
     print_summary.step.dependOn(&run_mtp_queue_tests.step);
     print_summary.step.dependOn(&run_zinc_rt_unit_tests.step);
     print_summary.step.dependOn(&run_forward_zinc_rt_tests.step);
+    print_summary.step.dependOn(&run_zinc_rt_entry_tests.step);
     print_summary.step.dependOn(&run_host_io_tests.step);
     print_summary.step.dependOn(&run_model_discovery_tests.step);
     print_summary.step.dependOn(&run_host_memory_probe.step);
-    print_summary.step.dependOn(&run_bun_tests.step);
+    if (bun_tests) print_summary.step.dependOn(&run_bun_tests.step);
     if (metal_bench_cli_tests) |tests| print_summary.step.dependOn(&b.addRunArtifact(tests).step);
 
     const test_step = b.step("test", "Run unit tests");

@@ -4074,31 +4074,6 @@ inline fn storeFence() void {
     }
 }
 
-test "gfx1201 multi-WG TGID delivery + VRAM residency probe" {
-    // Requires the real amdgpu render node; skips cleanly off-Linux / no GPU.
-    var boundary = TokenBoundary.initDefault() catch |e| {
-        std.debug.print("\n[probe] SKIP (no GPU render node): {s}\n", .{@errorName(e)});
-        return;
-    };
-    defer boundary.deinit();
-
-    var out = @as([8]u32, @splat(0));
-    boundary.sgprTgidProbe(4, out[0..4]) catch |e| {
-        std.debug.print("\n[probe] TGID dispatch FAILED: {s}\n", .{@errorName(e)});
-        return e;
-    };
-    std.debug.print(
-        "\n[probe] TGID out[0..4] = {{ {d}, {d}, {d}, {d} }} (expect 0,1,2,3 = multi-WG OK)\n",
-        .{ out[0], out[1], out[2], out[3] },
-    );
-
-    const vram_ok = boundary.probeVramMappable(400 * 1024 * 1024) catch |e| blk: {
-        std.debug.print("[probe] VRAM probe error: {s}\n", .{@errorName(e)});
-        break :blk false;
-    };
-    std.debug.print("[probe] VRAM 400MB CPU-mappable + roundtrip: {}\n", .{vram_ok});
-}
-
 test "amdgpu cs uapi layout is stable" {
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(DrmAmdgpuCtxIn));
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(DrmAmdgpuCtxOutAlloc));

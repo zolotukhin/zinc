@@ -848,8 +848,11 @@ test "forTemplate returns a usable ToolFormat for every kind" {
     inline for (.{ .chatml, .llama3, .gemma, .openai_moe, .atem, .generic }) |kind| {
         const tf = forTemplate(kind);
         const result = try tf.parseAssistantToolCalls("x", std.testing.allocator);
-        std.testing.allocator.free(result.text_content);
-        std.testing.allocator.free(result.tool_calls);
+        defer std.testing.allocator.free(result.text_content);
+        defer std.testing.allocator.free(result.tool_calls);
+        // Plain text has no tool call and passes through unchanged.
+        try std.testing.expectEqualStrings("x", result.text_content);
+        try std.testing.expectEqual(@as(usize, 0), result.tool_calls.len);
     }
 }
 

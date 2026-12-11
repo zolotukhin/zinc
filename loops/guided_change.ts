@@ -60,7 +60,7 @@ type AgentKind = 'claude' | 'codex';
 
 // ── Types ────────────────────────────────────────────────────────────
 
-type ModelBaseline = {
+export type ModelBaseline = {
   id: string;
   path: string;
   tokPerSec: number | null;
@@ -71,7 +71,7 @@ type ModelBaseline = {
   outputPreview: string;
 };
 
-type RegressionReport = {
+export type RegressionReport = {
   model: ModelBaseline;
   baselineTps: number;
   afterTps: number;
@@ -82,7 +82,7 @@ type RegressionReport = {
 
 // ── Output parsing ──────────────────────────────────────────────────
 
-function parseTokPerSec(output: string): number | null {
+export function parseTokPerSec(output: string): number | null {
   const m = output.match(/Generated\s+(\d+)\s+tokens\s+in\s+(\d+\.?\d*)\s*(ms|s)/i);
   if (m) {
     const tokens = parseInt(m[1], 10);
@@ -101,7 +101,7 @@ function parsePrefillTokenCount(output: string): number | null {
   return m ? parseInt(m[1], 10) : null;
 }
 
-function parseOutputText(output: string): string {
+export function parseOutputText(output: string): string {
   const m = output.match(/Output\s*\(\d+\s*tokens?\)\s*:\s*(.+)/i);
   return m ? m[1].trim().slice(0, 200) : '';
 }
@@ -720,7 +720,10 @@ async function benchmarkAll(models: { id: string; path: string }[]): Promise<Mod
 
 // ── Regression detection ────────────────────────────────────────────
 
-function detectRegressions(baselines: ModelBaseline[], after: ModelBaseline[]): RegressionReport[] {
+export function detectRegressions(
+  baselines: ModelBaseline[],
+  after: ModelBaseline[],
+): RegressionReport[] {
   const reports: RegressionReport[] = [];
   for (const baseline of baselines) {
     const match = after.find((a) => a.id === baseline.id);

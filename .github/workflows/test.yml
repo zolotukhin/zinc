@@ -175,7 +175,8 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Run Zig Tests
-        run: ./scripts/zig.sh build test -Doptimize=${{ matrix.optimize }} --summary all
+        # The Bun suite does not depend on -Doptimize; run it in one mode.
+        run: ./scripts/zig.sh build test -Doptimize=${{ matrix.optimize }} -Dbun-tests=${{ matrix.optimize == 'Debug' }} --summary all
 
       - name: Build
         run: ./scripts/zig.sh build -Doptimize=${{ matrix.optimize }} -Dinstall-hot-bench=true
@@ -193,6 +194,13 @@ jobs:
         run: ./scripts/zig.sh build -Dbackend=zinc_rt -Dshaders=false -Doptimize=${{ matrix.optimize }} --prefix zig-out-rt
 
   macos-build:
+    name: macos-build (${{ matrix.optimize }})
+    # One runner per mode: compiled one after another, the four modes took
+    # about 27 minutes and were the slowest check.
+    strategy:
+      fail-fast: false
+      matrix:
+        optimize: [Debug, ReleaseSafe, ReleaseFast, ReleaseSmall]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
@@ -206,13 +214,14 @@ jobs:
       - name: Install client tooling
         run: bun install --frozen-lockfile
       - name: Compile Metal executables and tests without GPU execution
+        env:
+          MODE: ${{ matrix.optimize }}
         run: |
-          for mode in Debug ReleaseSafe ReleaseFast ReleaseSmall; do
-            ./scripts/zig.sh build -Doptimize="$mode"
-            ./scripts/zig.sh build test-build -Doptimize="$mode"
-            ./scripts/zig.sh build check-tools -Doptimize="$mode"
-          done
+          ./scripts/zig.sh build -Doptimize="$MODE"
+          ./scripts/zig.sh build test-build -Doptimize="$MODE"
+          ./scripts/zig.sh build check-tools -Doptimize="$MODE"
       - name: Run CPU-only tests, including Metal benchmark CLI contracts
+        if: matrix.optimize == 'Debug'
         run: ./scripts/zig.sh build test --summary all
       - name: Exercise the installed CLI outside a checkout without a GPU
         run: bun tools/smoke_installed_cli.mjs --prefix zig-out

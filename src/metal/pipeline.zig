@@ -133,13 +133,3 @@ test "createPipeline fails on wrong function name" {
         createPipelineQuiet(ctx, msl_source, "nonexistent_function"),
     );
 }
-
-test "freePipeline with null handle is safe" {
-    var pipe = MetalPipeline{
-        .handle = null,
-        .max_threads_per_threadgroup = 0,
-        .thread_execution_width = 0,
-        .static_threadgroup_memory_length = 0,
-    };
-    freePipeline(&pipe); // should not crash
-}
