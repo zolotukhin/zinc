@@ -7,11 +7,11 @@ useDefault = true
 id = "generic-api-key"
 
 [[rules.allowlists]]
-description = "Named SHA256 provenance fields and tokenizer reference digests"
+description = "Named SHA256 provenance fields, tokenizer reference digests and the ROCm apt signing key digest"
 regexTarget = "match"
 regexes = [
   '''^token_hash["']\s*:\s*["'][a-fA-F0-9]{16}["']$''',
-  '''^(?:tokenizer_source_sha256|tokenizer_sha256|tokenizer_helper_sha256)["']\s*:\s*["'][a-fA-F0-9]{64}["']$''',
+  '''^(?:tokenizer_source_sha256|tokenizer_sha256|tokenizer_helper_sha256|key_sha256)["']\s*:\s*["'][a-fA-F0-9]{64}["']$''',
   '''^(?:zinc-tokenize(?:-bench)?|tokenize(?:_bench)?|tokenizer\.zig|bench_tokenize\.zig|compare_tokenizers\.py|validate_opencode_api\.mjs)["']\s*:\s*["'][a-fA-F0-9]{64}["']$''',
 ]
 

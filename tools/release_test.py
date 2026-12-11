@@ -945,6 +945,54 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual([p["id"] for p in scoped["gpu_profiles"]], ["vulkan-intel-xe2", "rocm-rdna4"])
         self.assertFalse(any(t["signing_required"] for t in scoped["targets"]))
 
+    def test_policy_pins_the_rocm_userspace_exactly(self):
+        data = policy()
+        rocm = data["toolchain"]["rocm"]
+        self.assertTrue(all(package.endswith("=" + rocm["version"] + "-2") for package in rocm["packages"]))
+        broken = {
+            "unpinned package": lambda r: r["packages"].append("amdrocm-blas-dev10.2"),
+            "other version": lambda r: r["packages"].__setitem__(0, "amdrocm-runtime-dev10.2=10.1.0-2"),
+            "extra field": lambda r: r.__setitem__("mirror", "https://example.invalid"),
+            "missing field": lambda r: r.pop("key_sha256"),
+            "plain http": lambda r: r.__setitem__("apt_repository", "http://repo.example.invalid"),
+            "short digest": lambda r: r.__setitem__("key_sha256", "090a4bf9"),
+            "no packages": lambda r: r.__setitem__("packages", []),
+            "bad suite": lambda r: r.__setitem__("apt_suite", "stable main"),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, mutate in broken.items():
+                bad = json.loads(json.dumps(data))
+                mutate(bad["toolchain"]["rocm"])
+                path = Path(tmp, name.replace(" ", "-") + ".json")
+                path.write_text(json.dumps(bad))
+                with self.subTest(name), self.assertRaisesRegex(ValueError, "ROCm userspace must pin"):
+                    policy(path)
+            # Frozen policies from before ROCm 10.2 have no entry.
+            frozen = json.loads(json.dumps(data))
+            del frozen["toolchain"]["rocm"]
+            path = Path(tmp, "frozen.json")
+            path.write_text(json.dumps(frozen))
+            self.assertNotIn("rocm", policy(path)["toolchain"])
+
+    def test_rocm_runtime_version_reads_tarball_and_apt_layouts(self):
+        def layout(present):
+            def read_text(path, *args, **kwargs):
+                if str(path) in present:
+                    return present[str(path)]
+                raise FileNotFoundError(path)
+            return read_text
+        cases = [
+            ({"/opt/rocm/.info/version": "10.2.0\n"}, "10.2.0"),
+            ({"/opt/rocm/core-10.2/.info/version": "10.2.0-2\n"}, "10.2.0-2"),
+            ({"/opt/rocm/core/.info/version": "10.2.0\n"}, "10.2.0"),
+        ]
+        for present, expected in cases:
+            with self.subTest(present), patch.object(Path, "read_text", autospec=True, side_effect=layout(present)):
+                self.assertEqual(release_gpu.rocm_runtime_version("10.2.0"), expected)
+        with patch.object(Path, "read_text", autospec=True, side_effect=layout({})), \
+                self.assertRaisesRegex(ValueError, "no readable"):
+            release_gpu.rocm_runtime_version("10.2.0")
+
     def test_amd_releases_gate_on_rocm_and_amd_vulkan_profiles_stay_legacy(self):
         # ROCm is the AMD backend. The AMD Vulkan profiles stay registered so a
         # worker can still run them, but none may gate a release.

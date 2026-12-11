@@ -189,13 +189,15 @@ def token_ids(text):
     raise ValueError("tokenizer did not return token IDs")
 
 
-def rocm_runtime_version():
-    """The ROCm release under /opt/rocm. A release tarball records it at the
-    root; AMD's apt packages keep it in the versioned core directory."""
-    try:
-        return Path("/opt/rocm/.info/version").read_text().strip()
-    except OSError:
-        return Path("/opt/rocm/core/.info/version").read_text().strip()
+def rocm_runtime_version(pinned):
+    """The ROCm release under /opt/rocm. Release tarballs and
+    scripts/rocm_userspace.sh record it at the root; AMD's apt packages keep it
+    in the versioned core directory."""
+    major_minor = ".".join(pinned.split(".")[:2])
+    for path in ("/opt/rocm/.info/version", f"/opt/rocm/core-{major_minor}/.info/version", "/opt/rocm/core/.info/version"):
+        with contextlib.suppress(OSError):
+            return Path(path).read_text().strip()
+    raise ValueError("ROCm worker has no readable /opt/rocm .info/version")
 
 
 def hardware_evidence(diagnostics, family, device):
@@ -213,8 +215,8 @@ def hardware_evidence(diagnostics, family, device):
         indices = [selected] if selected is not None else re.findall(
             r"^[ \t]*ROCm init: Initialized best device \(index (\d+)\) \[OK\][ \t]*$", clean, re.M)
         require(indices == [str(device)], "ROCm selected a different device")
-        runtime = rocm_runtime_version()
         pinned = policy()["toolchain"]["rocm"]["version"]
+        runtime = rocm_runtime_version(pinned)
         require(runtime.split("-")[0] == pinned, "ROCm worker must use the pinned " + pinned + " runtime")
         return {"gpu": gpu, "os": platform.system() + " " + platform.release(), "driver": "ROCm " + runtime}
     require(re.search(r"Selected GPU:\s*#" + str(device) + r"\s", diagnostics), "Vulkan selected a different device")

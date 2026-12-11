@@ -11,7 +11,10 @@ set -euo pipefail
 policy=${1:?usage: rocm_userspace.sh <release policy JSON>}
 pin() {
   python3 -c 'import json, sys
-value = json.load(open(sys.argv[1]))["toolchain"]["rocm"][sys.argv[2]]
+try:
+    value = json.load(open(sys.argv[1]))["toolchain"]["rocm"][sys.argv[2]]
+except (OSError, ValueError, KeyError) as error:
+    sys.exit(f"{sys.argv[1]}: no toolchain.rocm.{sys.argv[2]} pin ({error!r})")
 print(" ".join(value) if isinstance(value, list) else value)' "$policy" "$1"
 }
 version=$(pin version)
@@ -32,14 +35,15 @@ apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=30 install -y --no-inst
 
 # The development packages install under /opt/rocm/core-<major.minor>. The
 # archive's RPATH and the default ROCM_PATH use /opt/rocm/{lib,include}, as on
-# a full AMD installation.
+# a full AMD installation; .info/version is where release checks read the
+# installed version.
 core=/opt/rocm/core-${version%.*}
 installed=$(cat "$core/.info/version" 2>/dev/null || true)
-if [ "$installed" != "$version" ]; then
+if [ "${installed%%-*}" != "$version" ]; then
   echo "expected ROCm $version under $core, found '${installed:-nothing}'" >&2
   exit 1
 fi
-for dir in bin include lib libexec share; do
+for dir in .info bin include lib libexec share; do
   ln -sfn "$core/$dir" "/opt/rocm/$dir"
 done
 for header in hip/hip_runtime_api.h hip/hiprtc.h hipblas/hipblas.h rocwmma/rocwmma.hpp; do
