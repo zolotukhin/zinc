@@ -2641,6 +2641,14 @@ fn prefillBenchMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_pat
     applySpecVerifyEnv(&fwd);
     _ = try fwd.prefillBatched(ids);
     std.debug.print("PFBENCH warmup done\n", .{});
+    // PFBENCH_LOGITS=path: write the last position's F32 logits there.
+    if (host_io.getenv("PFBENCH_LOGITS")) |path| {
+        const logits = try allocator.alloc(f32, fwd.vocab());
+        defer allocator.free(logits);
+        fwd.readLogits(logits);
+        try std.Io.Dir.cwd().writeFile(host_io.io, .{ .sub_path = path, .data = std.mem.sliceAsBytes(logits) });
+        printTopk("PFBENCH", @intCast(ids.len - 1), ids[ids.len - 1], logits, 5);
+    }
     var r: u32 = 0;
     while (r < reps) : (r += 1) {
         try fwd.resetState();
@@ -2653,7 +2661,18 @@ fn prefillBenchMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_pat
     }
 }
 
+/// Comma-separated token ids, or `@path` to read them from a file (long prompts
+/// exceed the kernel's 128 KiB limit on one command-line argument).
 fn parseIdList(allocator: std.mem.Allocator, ids_arg: []const u8) ![]u32 {
+    if (ids_arg.len > 1 and ids_arg[0] == '@') {
+        const text = try std.Io.Dir.cwd().readFileAlloc(host_io.io, ids_arg[1..], allocator, .limited(64 * 1024 * 1024));
+        defer allocator.free(text);
+        return parseIdText(allocator, text);
+    }
+    return parseIdText(allocator, ids_arg);
+}
+
+fn parseIdText(allocator: std.mem.Allocator, ids_arg: []const u8) ![]u32 {
     var ids: std.ArrayList(u32) = .empty;
     errdefer ids.deinit(allocator);
     var it = std.mem.splitScalar(u8, ids_arg, ',');

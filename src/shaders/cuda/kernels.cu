@@ -14997,6 +14997,66 @@ extern "C" __global__ void qwen4_qsa_score(const float* q, const half* pooled, f
     }
 }
 
+// qwen4_qsa_score with gfx12 F16 WMMA: a block scores 128 blocks (16 per wave)
+// for 16 tokens. Each query value is split into F16 high and low halves, both
+// multiplied with the F16 pooled keys and accumulated in F32, so a score keeps
+// F32 accuracy (the selection must not drift from the scalar kernel's).
+// heads <= 4. grid = (ceil(blocks of the last row / 128), ceil(rows / 16)), block 256.
+struct QsaScoreWmmaPush { unsigned t0, base, heads, stride, kpool, n_top; float scale; unsigned rows; };
+#ifdef ZINC_ROCM
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_score_wmma(const float* __restrict__ q, const half* __restrict__ pooled, float* __restrict__ scores, QsaScoreWmmaPush pc) {
+    typedef _Float16 h8 __attribute__((ext_vector_type(8)));
+    typedef float f8 __attribute__((ext_vector_type(8)));
+    constexpr unsigned QS = 136u; // halves per token row: 128 + 8 keeps b128 reads conflict-free
+    __shared__ __attribute__((aligned(16))) _Float16 qs[2u * 4u * 16u * QS];
+    const unsigned tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5, c = lane & 15u, hh = lane >> 4;
+    const unsigned tl0 = blockIdx.y * 16u, tn = min(16u, pc.rows - tl0);
+    const unsigned nv_last = (pc.base + pc.t0 + tl0 + tn) / pc.kpool;
+    const unsigned gb = blockIdx.x * 128u;
+    if (nv_last <= pc.n_top || gb >= nv_last) return;
+    const unsigned hd = pc.heads * 128u;
+    for (unsigned i = tid; i < 16u * hd; i += 256u) {
+        const unsigned tok = i / hd, rem = i - tok * hd, h = rem >> 7, d = rem & 127u;
+        const float x = tok < tn ? q[(size_t)(pc.t0 + tl0 + tok) * hd + rem] : 0.0f;
+        const _Float16 hi = (_Float16)x;
+        qs[(h * 16u + tok) * QS + d] = hi;
+        qs[((4u + h) * 16u + tok) * QS + d] = (_Float16)(x - (float)hi);
+    }
+    __syncthreads();
+    const unsigned g0 = gb + wave * 16u;
+    if (g0 >= nv_last) return;
+    h8 a[8];
+    {
+        const unsigned g = g0 + c;
+        const _Float16* kp = (const _Float16*)pooled + (size_t)(g < nv_last ? g : 0u) * 128u + 8u * hh;
+#pragma unroll
+        for (unsigned s = 0; s < 8u; ++s) a[s] = g < nv_last ? *(const h8*)(kp + 16u * s) : (h8){};
+    }
+    f8 total = {};
+    for (unsigned h = 0; h < pc.heads; ++h) {
+        f8 acc = {};
+        const _Float16* bh = qs + (h * 16u + c) * QS + 8u * hh;
+        const _Float16* bl = qs + ((4u + h) * 16u + c) * QS + 8u * hh;
+#pragma unroll
+        for (unsigned s = 0; s < 8u; ++s) {
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a[s], *(const h8*)(bh + 16u * s), acc);
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a[s], *(const h8*)(bl + 16u * s), acc);
+        }
+#pragma unroll
+        for (unsigned e = 0; e < 8u; ++e) total[e] += fmaxf(acc[e], 0.0f);
+    }
+    // Lane (c, hh) holds token c's scores of blocks g0 + 8 hh + e.
+    if (c >= tn) return;
+    const unsigned tl = tl0 + c, nv = (pc.base + pc.t0 + tl + 1u) / pc.kpool;
+    if (nv <= pc.n_top) return;
+    float* row = scores + (size_t)tl * pc.stride + g0 + 8u * hh;
+#pragma unroll
+    for (unsigned e = 0; e < 8u; ++e) if (g0 + 8u * hh + e < nv) row[e] = total[e] * pc.scale;
+}
+#else
+extern "C" __global__ void qwen4_qsa_score_wmma() {}
+#endif
+
 // Exclusive prefix sum of one value per thread over a 256-thread block; also
 // returns the total. Uses (and leaves synchronized) the 256-entry buffer.
 __device__ __forceinline__ unsigned zinc_qsa_scan(unsigned v, unsigned* buf, unsigned& total) {
@@ -15105,3 +15165,214 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_select(const float* 
         list[0] = n - 1u;
     }
 }
+
+// Block-sparse causal attention for Qwen4 prefill. A tile of 16 consecutive
+// tokens visits only the key blocks one of its tokens sees: the blocks the QSA
+// indexer selected for it, every complete block while it has at most n_top
+// (or every block without `use_mask`), and its incomplete tail.
+//
+// qwen4_qsa_tile_list writes, for tile i, list[i * stride ..] = block | bits << 16
+// for each such block in order, bits marking the tile's tokens that see it, and
+// counts[i] = their number. Blocks are kpool keys; the block index needs < 2^16.
+// grid = (ceil(T / 16)), block = 256.
+struct QsaTileListPush { unsigned T, base, kpool, n_top, words, stride, use_mask; };
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_tile_list(const unsigned* mask, unsigned* list, unsigned* counts, QsaTileListPush pc) {
+    __shared__ unsigned scan[256];
+    const unsigned tid = threadIdx.x, t0 = blockIdx.x * 16u;
+    const unsigned tn = min(16u, pc.T - t0);
+    const unsigned end = (pc.base + t0 + tn - 1u) / pc.kpool + 1u;
+    unsigned* out = list + (size_t)blockIdx.x * pc.stride;
+    unsigned running = 0u;
+    for (unsigned g0 = 0u; g0 < end; g0 += 256u) {
+        const unsigned g = g0 + tid;
+        unsigned bits = 0u;
+        if (g < end) {
+            for (unsigned j = 0u; j < tn; ++j) {
+                const unsigned position = pc.base + t0 + j;
+                if (g * pc.kpool > position) continue;
+                const unsigned nv = (position + 1u) / pc.kpool;
+                bool sees = !pc.use_mask || nv <= pc.n_top || g >= nv;
+                if (!sees) sees = (mask[(size_t)(t0 + j) * pc.words + (g >> 5)] >> (g & 31u)) & 1u;
+                if (sees) bits |= 1u << j;
+            }
+        }
+        unsigned total;
+        const unsigned at = zinc_qsa_scan(bits != 0u ? 1u : 0u, scan, total);
+        if (bits != 0u) out[running + at] = g | (bits << 16);
+        running += total;
+    }
+    if (tid == 0u) counts[blockIdx.x] = running;
+}
+
+// F16 staging of a layer's F32 cache for qwen4_qsa_attention, blocks [0, blocks):
+// k16 keeps the cache layout [positions, kv_heads * 256]; vb holds each block's
+// values transposed, [blocks, kv_heads, 256 dims, 4 keys], so one 16-byte load
+// brings two dimensions of a whole block. grid = (ceil(blocks * kv_heads * 128 / 256)), block 256.
+struct QsaStagePush { unsigned blocks, kv_heads; };
+extern "C" __global__ void qwen4_qsa_stage_kv(const float* __restrict__ k, const float* __restrict__ v,
+                                               half* __restrict__ k16, half* __restrict__ vb, QsaStagePush pc) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)pc.blocks * pc.kv_heads * 128u) return;
+    const unsigned dp = (unsigned)(i & 127u), h = (unsigned)((i >> 7) % pc.kv_heads);
+    const size_t b = (i >> 7) / pc.kv_heads;
+    const size_t stride = (size_t)pc.kv_heads * 256u, col = (size_t)h * 256u + 2u * dp;
+    unsigned short lo[4], hi[4];
+#pragma unroll
+    for (unsigned j = 0; j < 4u; ++j) {
+        const size_t row = (b * 4u + j) * stride + col;
+        const float2 kk = *(const float2*)(k + row), vv = *(const float2*)(v + row);
+        *(half2*)(k16 + row) = __floats2half2_rn(kk.x, kk.y);
+        lo[j] = __half_as_ushort(__float2half_rn(vv.x));
+        hi[j] = __half_as_ushort(__float2half_rn(vv.y));
+    }
+    half* dst = vb + ((b * pc.kv_heads + h) * 256u + 2u * dp) * 4u;
+    *(uint4*)dst = make_uint4(lo[0] | (unsigned)lo[1] << 16, lo[2] | (unsigned)lo[3] << 16,
+                              hi[0] | (unsigned)hi[1] << 16, hi[2] | (unsigned)hi[3] << 16);
+}
+
+// Attention over the blocks qwen4_qsa_tile_list chose, with gfx12 F16 WMMA and
+// F32 accumulation (the precision of the hipBLAS path it replaces). One block
+// owns a tile and a KV head; wave w is query head kv * 8 + w, its 16 tokens the
+// columns of every WMMA: S^T = K Q^T, then O^T += V^T P^T, so a score tile is
+// already laid out as the next WMMA's P^T operand and each lane's accumulators
+// belong to one token. 32 keys (8 blocks of 4) per step through LDS: K as rows,
+// V transposed into groups of 8 keys per dimension.
+// q is [T, heads, 256]; k16 and vb come from qwen4_qsa_stage_kv; out is
+// [T, heads, 256]. head_dim == 256, heads == 8 * kv_heads, kpool == 4.
+// grid = (ceil(T / 16), kv_heads), block = 256.
+struct QsaAttnPush { unsigned T, base, heads, kv_heads, stride, scale, sink; };
+#ifdef ZINC_ROCM
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_attention(
+    const float* __restrict__ q, const half* __restrict__ k16, const half* __restrict__ vb,
+    const unsigned* __restrict__ list, const unsigned* __restrict__ counts, const float* __restrict__ sinks,
+    float* __restrict__ out, QsaAttnPush pc) {
+    typedef _Float16 h8 __attribute__((ext_vector_type(8)));
+    typedef float f8 __attribute__((ext_vector_type(8)));
+    constexpr unsigned KS = 264u; // halves per K row: 256 + 8 keeps b128 reads conflict-free
+    __shared__ __attribute__((aligned(16))) _Float16 ks[32u * KS];
+    __shared__ __attribute__((aligned(16))) _Float16 vt[4u * 256u * 8u];
+    __shared__ unsigned entry[8];
+    const unsigned tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5;
+    const unsigned qc = lane & 15u, hh = lane >> 4;
+    const unsigned kvh = blockIdx.y, head = kvh * 8u + wave;
+    const unsigned t = blockIdx.x * 16u + qc;
+    const bool tv = t < pc.T;
+    const unsigned position = pc.base + t;
+    const unsigned last = pc.base + min(pc.T, blockIdx.x * 16u + 16u) - 1u;
+    const size_t kv_stride = (size_t)pc.kv_heads * 256u;
+    const float scale = pc.scale ? __uint_as_float(pc.scale) : 0.0625f;
+
+    h8 qf[16];
+    {
+        const float* qr = q + ((size_t)(tv ? t : 0u) * pc.heads + head) * 256u + 8u * hh;
+#pragma unroll
+        for (unsigned s = 0; s < 16u; ++s) {
+            const float4 a = *(const float4*)(qr + 16u * s), b = *(const float4*)(qr + 16u * s + 4u);
+            const h8 v = { (_Float16)a.x, (_Float16)a.y, (_Float16)a.z, (_Float16)a.w,
+                           (_Float16)b.x, (_Float16)b.y, (_Float16)b.z, (_Float16)b.w };
+            qf[s] = tv ? v : (h8){};
+        }
+    }
+    f8 o[16];
+#pragma unroll
+    for (unsigned r = 0; r < 16u; ++r) o[r] = (f8){};
+    float m = -3.4e38f, l = 0.0f;
+    const unsigned count = counts[blockIdx.x];
+    const unsigned* tl = list + (size_t)blockIdx.x * pc.stride;
+    const _Float16* kh = (const _Float16*)k16 + (size_t)kvh * 256u;
+    for (unsigned c = 0; c < count; c += 8u) {
+        __syncthreads(); // the previous step's readers are done
+        if (tid < 8u) entry[tid] = c + tid < count ? tl[c + tid] : 0u;
+        __syncthreads();
+        // K rows: 32 keys x 32 pieces of 8.
+#pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) {
+            const unsigned i = tid + 256u * j, key = i >> 5, part = i & 31u;
+            const unsigned e = entry[key >> 2];
+            const unsigned kp = (e & 0xFFFFu) * 4u + (key & 3u);
+            h8 x = {};
+            if ((e >> 16) != 0u && kp <= last) x = *(const h8*)(kh + (size_t)kp * kv_stride + part * 8u);
+            *(h8*)&ks[key * KS + part * 8u] = x;
+        }
+        // V^T: a pair of blocks (one LDS group of 8 keys) and two dimensions per item.
+#pragma unroll
+        for (unsigned j = 0; j < 2u; ++j) {
+            const unsigned i = tid + 256u * j, g = i >> 7, dp = i & 127u;
+            h8 x[2];
+#pragma unroll
+            for (unsigned s = 0; s < 2u; ++s) {
+                const unsigned e = entry[2u * g + s], blk = e & 0xFFFFu;
+                x[s] = (e >> 16) != 0u ? *(const h8*)((const _Float16*)vb + (((size_t)blk * pc.kv_heads + kvh) * 256u + 2u * dp) * 4u) : (h8){};
+#pragma unroll
+                for (unsigned k = 0; k < 4u; ++k) if (blk * 4u + k > last) { x[s][k] = 0; x[s][4u + k] = 0; }
+            }
+            const h8 d0 = { x[0][0], x[0][1], x[0][2], x[0][3], x[1][0], x[1][1], x[1][2], x[1][3] };
+            const h8 d1 = { x[0][4], x[0][5], x[0][6], x[0][7], x[1][4], x[1][5], x[1][6], x[1][7] };
+            *(h8*)&vt[(g * 256u + 2u * dp) * 8u] = d0;
+            *(h8*)&vt[(g * 256u + 2u * dp + 1u) * 8u] = d1;
+        }
+        __syncthreads();
+        f8 s0 = {}, s1 = {};
+#pragma unroll
+        for (unsigned s = 0; s < 16u; ++s) {
+            const h8 a0 = *(const h8*)&ks[qc * KS + 16u * s + 8u * hh];
+            const h8 a1 = *(const h8*)&ks[(16u + qc) * KS + 16u * s + 8u * hh];
+            s0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, qf[s], s0);
+            s1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, qf[s], s1);
+        }
+        // Lane (qc, hh) holds keys 8 hh + k of each 16-key half: blocks 2 hh and 2 hh + 1.
+        float x0[8], x1[8];
+        float mx = -3.4e38f;
+#pragma unroll
+        for (unsigned k = 0; k < 8u; ++k) {
+            const unsigned e0 = entry[2u * hh + (k >> 2)], e1 = entry[4u + 2u * hh + (k >> 2)];
+            const unsigned p0 = (e0 & 0xFFFFu) * 4u + (k & 3u), p1 = (e1 & 0xFFFFu) * 4u + (k & 3u);
+            const bool v0 = tv && ((e0 >> (16u + qc)) & 1u) && p0 <= position;
+            const bool v1 = tv && ((e1 >> (16u + qc)) & 1u) && p1 <= position;
+            x0[k] = v0 ? s0[k] * scale : -3.4e38f;
+            x1[k] = v1 ? s1[k] * scale : -3.4e38f;
+            mx = fmaxf(mx, fmaxf(x0[k], x1[k]));
+        }
+        mx = fmaxf(mx, __shfl_xor(mx, 16));
+        const float mn = fmaxf(m, mx);
+        const float r = __expf(m - mn);
+        m = mn;
+        l *= r;
+        h8 p0, p1;
+#pragma unroll
+        for (unsigned k = 0; k < 8u; ++k) {
+            const float a = x0[k] > -3.0e38f ? __expf(x0[k] - m) : 0.0f;
+            const float b = x1[k] > -3.0e38f ? __expf(x1[k] - m) : 0.0f;
+            l += a + b;
+            p0[k] = (_Float16)a;
+            p1[k] = (_Float16)b;
+        }
+#pragma unroll
+        for (unsigned rr = 0; rr < 16u; ++rr) {
+            o[rr] *= r;
+            const h8 v0 = *(const h8*)&vt[(hh * 256u + rr * 16u + qc) * 8u];
+            const h8 v1 = *(const h8*)&vt[((2u + hh) * 256u + rr * 16u + qc) * 8u];
+            o[rr] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(v0, p0, o[rr]);
+            o[rr] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(v1, p1, o[rr]);
+        }
+    }
+    if (!tv) return;
+    float sum = l + __shfl_xor(l, 16);
+    float factor = 1.0f;
+    const float sink = sinks[pc.sink + head];
+    if (sink == sink) {
+        const float mm = fmaxf(m, sink);
+        factor = sum > 0.0f ? __expf(m - mm) : 0.0f;
+        sum = sum * factor + __expf(sink - mm);
+    }
+    factor = sum > 0.0f ? factor / sum : 0.0f;
+    float* dst = out + ((size_t)t * pc.heads + head) * 256u + 8u * hh;
+#pragma unroll
+    for (unsigned rr = 0; rr < 16u; ++rr) {
+        *(float4*)(dst + 16u * rr) = make_float4(o[rr][0] * factor, o[rr][1] * factor, o[rr][2] * factor, o[rr][3] * factor);
+        *(float4*)(dst + 16u * rr + 4u) = make_float4(o[rr][4] * factor, o[rr][5] * factor, o[rr][6] * factor, o[rr][7] * factor);
+    }
+}
+#else
+extern "C" __global__ void qwen4_qsa_attention() {}
+#endif
