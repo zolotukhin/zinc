@@ -283,6 +283,11 @@ pub const entries = [_]CatalogEntry{
         .status = .supported,
         .tested_profiles = &.{ "amd-rdna4-32gb", "amd-rdna4-16gb" },
     },
+    // Not in config/release/targets.json: a release policy model pins one
+    // upstream file whose LFS sha256 and size are the qualified bytes
+    // (`release.py upstream_check`), and this model's merged file has no
+    // upstream counterpart. Qualifying it in releases needs policy support
+    // for split parts and a sidecar first.
     .{
         .id = "qwen4-35b-a3b-q4k-m",
         .display_name = "Qwen4 35B-A3B Q4_K_M",

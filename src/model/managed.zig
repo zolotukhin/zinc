@@ -863,6 +863,8 @@ fn streamFrom(client: *std.http.Client, url: []const u8, state: *StreamState, si
 /// The first `len` bytes of `url` (fewer at end of file), via a range request.
 /// A server that ignores the range still works: only `len` bytes are read.
 fn fetchPrefix(url: []const u8, len: usize, allocator: std.mem.Allocator) ![]u8 {
+    // An HTTP range names its last byte, so an empty prefix has none.
+    if (len == 0) return allocator.alloc(u8, 0);
     var client: std.http.Client = .{ .allocator = allocator, .io = host_io.io };
     defer client.deinit();
     var range_buf: [64]u8 = undefined;

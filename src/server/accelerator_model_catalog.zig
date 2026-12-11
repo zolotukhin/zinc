@@ -157,8 +157,9 @@ pub const Inventory = struct {
                     reduced_memory = entry.preferred_context_length != null;
                 }
                 // A switch to a model with its own native default (Qwen4's
-                // 64K) uses it rather than the startup model's context.
-                if (entry.preferred_context_length == null and backend == .rocm)
+                // 64K) uses it rather than the startup model's context, on
+                // both native runtimes, as `nativeDefaultContextFor` does.
+                if (entry.preferred_context_length == null and (backend == .rocm or backend == .cuda))
                     entry.preferred_context_length = catalog.nativeDefaultContext(model.*);
             }
         }
@@ -377,7 +378,7 @@ test "MTP draft blocks beside a model are not offered as models" {
     for (inventory.entries.items) |entry| try std.testing.expect(!isDraftBlock(std.fs.path.basename(entry.path)));
 }
 
-test "a ROCm switch to Qwen4 uses its own 64K default context" {
+test "a native switch to Qwen4 uses its own 64K default context" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -394,9 +395,14 @@ test "a ROCm switch to Qwen4 uses its own 64K default context" {
     try std.testing.expectEqual(@as(?u32, 65536), entry.preferred_context_length);
     try std.testing.expect(entry.fits_current_gpu and entry.supported_on_current_gpu);
     try std.testing.expectEqual(@as(?u32, null), inventory.find(other.id).?.preferred_context_length);
+    // The CUDA runtime applies the same default (`nativeDefaultContextFor`).
+    var cuda = try Inventory.collect(allocator, path, .{ .bytes = board.bytes, .profile = "nvidia-cuda", .backend = .cuda }, false);
+    defer cuda.deinit();
+    try std.testing.expectEqual(@as(?u32, 65536), cuda.find(qwen4.id).?.preferred_context_length);
     var vulkan = try Inventory.collect(allocator, path, .{ .bytes = board.bytes, .profile = board.profile, .backend = .vulkan }, false);
     defer vulkan.deinit();
     try std.testing.expect(!vulkan.find(qwen4.id).?.supported_on_current_gpu);
+    try std.testing.expectEqual(@as(?u32, null), vulkan.find(qwen4.id).?.preferred_context_length);
 }
 
 test "the ROCm inventory advertises the tested context and fit independently of the startup model" {
