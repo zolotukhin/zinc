@@ -9719,6 +9719,9 @@ __device__ __forceinline__ void zinc_gemm_q4k_experts_grouped_i8_direct(
     const unsigned INV = 0xFFFFFFFFu;
     __shared__ __align__(16) int Btile[BT * B_STRIDE];
     __shared__ __align__(16) half2 Adm[BM * 8u];
+    // V2: the scale half of Adm as F32, group-major ([g][row]), so that a
+    // lane's eight accumulator rows are two 16-byte loads, unconverted.
+    __shared__ __align__(16) float AdX[V2 ? 8u * BM : 4u];
 
     const unsigned expert = tile_expert[blockIdx.y];
     if (expert == INV) return;
@@ -9809,13 +9812,16 @@ __device__ __forceinline__ void zinc_gemm_q4k_experts_grouped_i8_direct(
                 const unsigned char* mn8 = (const unsigned char*)&mn32;
                 #pragma unroll
                 for (unsigned si = 0u; si < 4u; ++si) {
-                    Adm[sr * 8u + ksc * 4u + si] = __hmul2(
-                        dm, __floats2half2_rn((float)sc8[si], -(float)mn8[si]));
+                    const half2 v = __hmul2(dm, __floats2half2_rn((float)sc8[si], -(float)mn8[si]));
+                    Adm[sr * 8u + ksc * 4u + si] = v;
+                    if constexpr (V2) AdX[(ksc * 4u + si) * BM + sr] = __low2float(v);
                 }
             } else {
                 #pragma unroll
-                for (unsigned si = 0u; si < 4u; ++si)
+                for (unsigned si = 0u; si < 4u; ++si) {
                     Adm[sr * 8u + ksc * 4u + si] = __floats2half2_rn(0.0f, 0.0f);
+                    if constexpr (V2) AdX[(ksc * 4u + si) * BM + sr] = 0.0f;
+                }
             }
         }
 
@@ -9890,15 +9896,29 @@ __device__ __forceinline__ void zinc_gemm_q4k_experts_grouped_i8_direct(
                     const zinc_direct_i32x2_t bv0 = bp[0];
                     const zinc_direct_i32x2_t bv1 = bp[1];
                     const float2 dsB = __half22float2(Bds[at * B_STRIDE + (unsigned)ag]);
+                    // V2: the dot products start from the bits of 1.5 * 2^23, so each
+                    // result reads as that float plus the product (|dot| <= 32 * 15 *
+                    // 128 < 2^22), and an exact subtraction, which dual-issues, takes
+                    // the place of the integer conversion.
+                    constexpr int MAGIC = 0x4B400000;
                     zinc_direct_i32x8_t ci = {};
+                    if constexpr (V2) ci = (zinc_direct_i32x8_t){ MAGIC, MAGIC, MAGIC, MAGIC, MAGIC, MAGIC, MAGIC, MAGIC };
                     ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, av0, true, bv0, ci, true);
                     ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, av1, true, bv1, ci, true);
                     const int* cv = (const int*)&ci;
+                    float ax[8];
+                    if constexpr (V2) {
+                        const float4* axp = (const float4*)(AdX + g * BM + wid * 16u + (lane >> 4) * 8u);
+                        const float4 x0 = axp[0], x1 = axp[1];
+                        ax[0] = x0.x; ax[1] = x0.y; ax[2] = x0.z; ax[3] = x0.w;
+                        ax[4] = x1.x; ax[5] = x1.y; ax[6] = x1.z; ax[7] = x1.w;
+                    }
                     #pragma unroll
                     for (int l = 0; l < 8; ++l) {
                         const unsigned ri = wid * 16u + (lane >> 4) * 8u + (unsigned)l;
-                        const float2 dmA = __half22float2(Adm[ri * 8u + g]);
-                        accum[jt * 8u + (unsigned)l] += dmA.x * dsB.x * (float)cv[l];
+                        const float2 dmA = V2 ? make_float2(ax[l], 0.0f) : __half22float2(Adm[ri * 8u + g]);
+                        const float dot = V2 ? __int_as_float(cv[l]) - 12582912.0f : (float)cv[l];
+                        accum[jt * 8u + (unsigned)l] += dmA.x * dsB.x * dot;
                         if constexpr (!V2) accum[jt * 8u + (unsigned)l] += dmA.y * dsB.y;
                     }
                 }
