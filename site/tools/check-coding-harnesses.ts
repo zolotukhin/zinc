@@ -91,8 +91,10 @@ try {
         );
         assert.match(installCode, /zinc serve --model-id inkling-2-mini-q4-0 -c 4096 --parallel 1/);
         const platforms = page.locator('.platform');
-        assert.match(await platforms.first().innerText(), /HIP \/ ROCm.*preferred/);
-        assert.match(await platforms.nth(1).innerText(), /Vulkan.*alternative/);
+        assert.match(await platforms.first().innerText(), /^AMD Radeon[\s\S]*HIP \/ ROCm/);
+        // Vulkan on AMD is the legacy path: no AMD Vulkan platform card.
+        for (const text of await platforms.allInnerTexts())
+          assert.doesNotMatch(text, /^AMD Radeon[\s\S]*Vulkan/);
         assert.ok(installCode.includes(`/releases/download/v${STABLE_RELEASE}/install.sh`));
         assert.match(installCode, /export PATH="\$HOME\/\.local\/bin:\$PATH"/);
         assert.match(installCode, /(?:^|\n)zinc --check/);

@@ -84,12 +84,12 @@ export async function getStaticPaths() {
     },
     'getting-started': {
       title: 'Run Local LLMs with ZINC',
-      description: 'Install ZINC, select Vulkan or ROCm, pull a managed GGUF model, and run local inference. Source builds cover Metal previews and experimental CUDA.',
+      description: 'Install ZINC with HIP / ROCm on AMD or Vulkan on Intel, pull a managed GGUF model, and run local inference. Source builds cover Metal previews and experimental CUDA.',
       keywords: 'run local LLMs, run LLMs on AMD GPUs, ROCm LLM inference, run LLMs on Intel Arc, Apple Silicon local LLM, NVIDIA CUDA GGUF, ZINC getting started, Vulkan LLM inference, ZINC quick start',
     },
     'hardware-requirements': {
       title: 'ZINC Hardware Requirements',
-      description: 'Supported consumer GPUs, Vulkan, ROCm, Metal, and CUDA requirements, operating-system guidance, VRAM sizing, and driver checks for running ZINC locally.',
+      description: 'Supported consumer GPUs, ROCm, Vulkan, Metal, and CUDA requirements, operating-system guidance, VRAM sizing, and driver checks for running ZINC locally.',
       keywords: 'ZINC hardware requirements, ROCm requirements, Vulkan requirements, Metal requirements, CUDA requirements, AMD GPU requirements, Intel Arc inference, Apple Silicon inference, NVIDIA RTX inference, Radeon AI PRO R9700 inference, GGUF hardware guide',
     },
     'rocm': {
@@ -113,7 +113,7 @@ export async function getStaticPaths() {
       keywords: 'TurboQuant, KV cache compression, local LLM KV cache, vector quantization, Lloyd-Max, QJL, quantized attention, LLM memory optimization, Vulkan compute, RDNA4, 3-bit quantization, paged attention, VRAM optimization, RX 9070 XT, inference memory, ICLR 2026',
     },
     'rdna4-tuning': {
-      title: 'RDNA4 GPU Tuning Guide for LLM Inference: Vulkan, ZINC_RT, and Driver Settings',
+      title: 'RDNA4 GPU Tuning Guide for LLM Inference: Legacy Vulkan, ZINC_RT, and Driver Settings',
       description: 'Performance profiling for AMD Radeon AI PRO R9700 and RX 9070 LLM inference: GECC, cooperative matrix, wave64, SPIR-V toolchain pinning, Mesa version sensitivity, Q4_0 re-quantization, Q5_K row packing, paged KV scaling, and how the new ZINC_RT runtime relates to the Vulkan tuning advice.',
       keywords: 'RDNA4 tuning, AMD GPU profiling, Radeon AI PRO R9700, RX 9070, RX 9070 XT, wave64, cooperative matrix, GPU ECC, GECC, RADV, AMDVLK, SPIR-V, glslc, shaderc, bandwidth utilization, LLM inference performance, Vulkan optimization, gfx1201, ZINC_RT, ZINC_RT vs Vulkan, ROCm vs Vulkan inference, AMDGPU user-mode queues, KFD queues, PM4 packets, paged KV cache, continuous batching, Qwen3 RDNA4, Q5_K dmmv, Mesa 25.0.7 regression, kernel 6.14 RDNA4, SMU firmware, AMD consumer GPU LLM',
     },

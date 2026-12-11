@@ -1,11 +1,11 @@
 # ZINC Technical Specification
 
-Last updated: 2026-11-02
+Last updated: 2026-12-10
 
 ZINC is a local-first LLM inference engine written primarily in Zig. It reads GGUF directly, runs single-model inference through a CLI and OpenAI-compatible HTTP API, and targets native consumer-GPU backends:
 
-- **Vulkan** on Linux for AMD RDNA3/RDNA4 and Intel Arc
-- **ROCm/HIP** on Linux for validated AMD targets (R9700 / `gfx1201`)
+- **ROCm/HIP** on Linux for AMD RDNA3/RDNA4 (validated on R9700 / `gfx1201`)
+- **Vulkan** on Linux for Intel Arc; it is also the legacy AMD RDNA path
 - **Metal** on macOS for Apple Silicon (unsigned 0.1.0 preview)
 - **CUDA** on NVIDIA as an experimental opt-in backend
 
@@ -15,7 +15,7 @@ This page is a living architecture document for the **current implementation**. 
 
 | Area                | Current state                                                                                                                                                           |
 | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Backend selection   | One backend per binary: Vulkan by default on Linux, Metal on macOS; explicit `-Dbackend=rocm` or `-Dbackend=cuda` on Linux                                              |
+| Backend selection   | One backend per binary: Metal on macOS; on x86_64 Linux, ROCm when its development headers are installed, else Vulkan; `-Dbackend=` overrides                           |
 | Model format        | Native GGUF parsing and loading                                                                                                                                         |
 | Active model policy | One model loaded into runtime memory at a time                                                                                                                          |
 | Supported serving   | All four backends provide CLI and core HTTP inference. Browser UI and HTTP model management are Vulkan/Metal only; see [API coverage](/zinc/docs/api/#backend-coverage) |
@@ -75,7 +75,7 @@ The shared layers are centered in these files:
 
 The backend switch happens in `src/gpu/interface.zig` at compile time:
 
-- Linux => Vulkan by default; ROCm/HIP with `-Dbackend=rocm`, or experimental CUDA with `-Dbackend=cuda`
+- Linux => ROCm/HIP by default on x86_64 when the ROCm development headers (HIP, hipRTC, hipBLAS, rocWMMA) are installed, otherwise Vulkan; `-Dbackend=rocm`, `-Dbackend=vulkan`, or experimental `-Dbackend=cuda` selects one explicitly
 - macOS => Metal backend
 
 `gpu.is_cuda` denotes the shared CUDA-family orchestration and is also true for
@@ -233,7 +233,7 @@ At the execution-model level, that means ZINC handles:
 GGUFs may append NextN/MTP draft blocks to `block_count`. ZINC retains those
 tensors when loading the model but excludes the declared
 `nextn_predict_layers` from the ordinary target-model layer count. Supported
-AMD Vulkan and ROCm Qwen paths can use those tensors for speculative MTP,
+ROCm Qwen paths, and the legacy AMD Vulkan path, can use those tensors for speculative MTP,
 verified against the full target model. Intel Vulkan defaults to ordinary
 decode after its correctness gate; experimental MTP requires explicit opt-in.
 See the backend validation reports and benchmark rows for the actual settings.

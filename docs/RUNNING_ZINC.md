@@ -47,12 +47,12 @@ arguments. Memory, context and MTP controls are in the
 
 ## Inkling 2 Mini on AMD RDNA4
 
-Inkling is available in stable ZINC for Linux ROCm and Vulkan. The
+Inkling is available in stable ZINC for Linux ROCm, the AMD backend. The
 16 GB Radeon RX 9070 XT and 32 GB Radeon AI PRO R9700 both ran the Q4_0 text
 checkpoint at 4,096 tokens. Start with one request slot.
 
 The final v0.2.0 archives completed chat and processed a 4,064-token prompt on
-the R9700 with both backends. ROCm DSpark kept the same greedy answer and token
+the R9700 with ROCm and with the legacy Vulkan path. ROCm DSpark kept the same greedy answer and token
 count on the write-ahead log probe. The 32-token chat probe reached its limit
 before either backend produced a visible answer. Both returned the expected
 answer with a 512-token budget. [R9700 archive checks](/zinc/validation/inkling-0.2.0-r9700.json).
@@ -64,7 +64,7 @@ zinc model pull inkling-2-mini-q4-0
 zinc chat --model-id inkling-2-mini-q4-0 --context 4096 --parallel 1
 ```
 
-Both Linux archives use these commands. [Installation and prerequisites](GETTING_STARTED.md).
+The same commands work with the legacy Vulkan archive. [Installation and prerequisites](GETTING_STARTED.md).
 
 On ROCm, download the [matching Q8_0 DSpark drafter](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/blob/8078d149286eec7193795413b9e0643da6d11fa1/dspark-Inkling-2-Mini-Q8_0.gguf)
 and set its path before launching the server. A five-token draft window was
@@ -263,7 +263,7 @@ keep default precision for release qualification comparisons.
 | API returns SSE instead of JSON       | Set `"stream": false` explicitly.                                                                                                                  |
 | Client cannot find a model            | Copy the loaded ID from `/v1/models`; native backends use a GGUF filename. Rerun client setup after model changes.                                 |
 | Agent exceeds context                 | Match the live context, shorten instructions/tool output, and use the client helper's bounded settings.                                            |
-| Slow, missing or corrupt output       | Capture version, command and server logs. On AMD RDNA4 Vulkan, confirm `RADV_PERFTEST=coop_matrix`; then check model/backend qualification.        |
+| Slow, missing or corrupt output       | Capture version, command and server logs. On legacy AMD RDNA4 Vulkan, confirm `RADV_PERFTEST=coop_matrix`; then check model/backend qualification. |
 
 If it still fails, [file an issue](https://github.com/zolotukhin/zinc/issues) with
 `zinc --version`, `zinc --check`, GPU/driver, model ID, context and a reproducing

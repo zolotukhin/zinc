@@ -94,7 +94,8 @@ test('both agent indexes lead from a clean install to a verified answer and clie
     expect(text).toContain('successful non-streaming chat request');
     expect(text).toContain('standalone helper');
     expect(text).toContain(`Stable Linux release: ${STABLE_RELEASE}`);
-    expect(text).toContain('AMD RDNA: prefer HIP / ROCm');
+    expect(text).toContain('AMD RDNA: use HIP / ROCm');
+    expect(text).toContain('Vulkan on AMD is the legacy path');
     expect(text).toContain('Intel Arc uses ZINC_BACKEND=vulkan');
     expect(text).toContain('https://example.test' + STABLE_VALIDATION_PATH);
     expect(text).toContain('Structured discovery (0.1.1+)');

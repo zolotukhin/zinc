@@ -79,7 +79,7 @@ function clientGuidance(base: string): string[] {
     `- Published release qualification: ${absoluteUrl(base, STABLE_VALIDATION_PATH)}`,
     '',
     `Stable Linux release: ${STABLE_RELEASE}. Use the installed zinc command; no Zig compiler or source checkout is needed. Each executable contains one backend. Metal is a preview; CUDA is experimental.`,
-    'AMD RDNA: prefer HIP / ROCm and install with ZINC_BACKEND=rocm. Intel Arc uses ZINC_BACKEND=vulkan; Vulkan is also an AMD alternative. Check the HIP runtime prerequisites and exact qualified hardware before installing.',
+    'AMD RDNA: use HIP / ROCm and install with ZINC_BACKEND=rocm. Intel Arc uses ZINC_BACKEND=vulkan; Vulkan on AMD is the legacy path. Check the HIP runtime prerequisites and exact qualified hardware before installing.',
     '1. On the GPU host, follow the headless install guide to pick the backend, check the runtime prerequisites, and install the pinned release.',
     '2. Verify zinc --version --json and zinc --check --json. In zinc model list --json, use a model only if both supported_on_current_gpu and fits_gpu are true. Use size_bytes to check disk space.',
     '3. Pull the selected model, run the model-specific check with the intended context and slot count, and verify a short CLI answer. For first chat, start at 4,096 tokens and one slot with Inkling 2 Mini on supported RDNA4 or Qwen3.5 9B where it fits.',
@@ -101,7 +101,7 @@ export function renderLlmsTxt(zigApi: ZigApiIndex, docs: DocPage[], siteUrl: str
   return [
     '# zolotukhin.ai',
     '',
-    '> Technical writing and documentation for ZINC, local LLM inference on AMD (Vulkan or ROCm/HIP), Intel Arc (Vulkan), Apple Silicon (Metal preview), experimental NVIDIA CUDA, Zig, and systems engineering.',
+    '> Technical writing and documentation for ZINC, local LLM inference on AMD (ROCm/HIP), Intel Arc (Vulkan), Apple Silicon (Metal preview), experimental NVIDIA CUDA, Zig, and systems engineering.',
     '',
     ...clientGuidance(base),
     'For changes to ZINC itself, use the development guide, repository AGENTS.md and generated Zig API.',

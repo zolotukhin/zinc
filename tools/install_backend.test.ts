@@ -112,7 +112,7 @@ test('explicit backend selection and rollback bypass mixed-GPU auto-detection', 
   }
 });
 
-test('automatic and explicit HIP installs check headers before downloading and explain the alternative', () => {
+test('automatic and explicit HIP installs check headers before downloading and name the legacy Vulkan path', () => {
   const root = mkdtempSync(join(tmpdir(), 'zinc-hip-prerequisites-'));
   try {
     const bin = join(root, 'bin');

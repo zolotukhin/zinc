@@ -2,7 +2,7 @@
 
 > This guide mixes general RDNA4 platform findings, driver/toolchain notes, and external baseline measurements. Treat it as tuning context, not as the current ZINC benchmark leaderboard.
 
-Findings from extensive profiling of LLM inference on AMD Radeon AI PRO R9700 (RDNA4, gfx1201). The guide covers two backend paths: the **Vulkan backend** through Mesa RADV (current production, `-Dbackend=vulkan`), and the **ZINC_RT backend** built on direct PM4 submission through `amdgpu` (M0 scaffolding in tree, `-Dbackend=zinc_rt`). Every firmware, kernel, and driver setting documented below applies to both backends, because both sit on top of the same `amdgpu` kernel driver.
+Findings from extensive profiling of LLM inference on AMD Radeon AI PRO R9700 (RDNA4, gfx1201). The guide covers two backend paths: the **Vulkan backend** through Mesa RADV (the legacy AMD path, `-Dbackend=vulkan`; HIP / ROCm is the AMD backend, see [ROCM.md](ROCM.md)), and the **ZINC_RT backend** built on direct PM4 submission through `amdgpu` (M0 scaffolding in tree, `-Dbackend=zinc_rt`). Every firmware, kernel, and driver setting documented below applies to both backends, because both sit on top of the same `amdgpu` kernel driver.
 
 ## Current measured peak (Vulkan backend, Qwen3.6-35B-A3B Q4_K_XL)
 

@@ -8,9 +8,9 @@ published release qualification from broader source support.
 
 | Platform and GPU                      | Backend                                                             | Evidence and limits                                                                            |
 | ------------------------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| Linux x86_64, AMD Radeon AI PRO R9700 | **HIP / ROCm preferred**; Vulkan alternative                        | Both have stable 0.2.0 archives and qualified model/context rows.                              |
+| Linux x86_64, AMD Radeon AI PRO R9700 | **HIP / ROCm**; Vulkan is the legacy path                           | Both have stable 0.2.0 archives and qualified model/context rows.                              |
 | Linux x86_64, Intel Arc Pro B70 / Xe2 | Vulkan                                                              | Stable 0.2.0 qualification covers the Arc Pro B70. Other Arc cards need fit and driver checks. |
-| Other AMD RDNA3/RDNA4 and Strix Halo  | HIP / ROCm where the native target is supported; Vulkan alternative | Outside the stable launch matrix. Check the runtime target and model fit on the actual card.   |
+| Other AMD RDNA3/RDNA4 and Strix Halo  | HIP / ROCm where the native target is supported; Vulkan legacy path | Outside the stable launch matrix. Check the runtime target and model fit on the actual card.   |
 | Apple Silicon M1–M5                   | Metal                                                               | Source backend and unsigned preview.                                                           |
 | NVIDIA RTX 4090/5090, Linux or WSL2   | CUDA                                                                | Experimental source backend; outside stable qualification.                                     |
 
@@ -23,13 +23,13 @@ archive's glibc floor does not establish GPU driver compatibility.
 
 Run the check for your backend, then `zinc --check`:
 
-| Backend       | Check                                | What must be present                                                                             |
-| ------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------ |
-| AMD Vulkan    | `vulkaninfo --summary`               | The intended AMD GPU and Vulkan 1.3 driver; RADV is the primary test path.                       |
-| Intel Vulkan  | `vulkaninfo --summary`               | The intended Intel Arc GPU with ANV/Mesa. Enable Resizable BAR for comparable performance.       |
-| ROCm          | `rocminfo`                           | A supported native `gfx*` target; matching HIP/hipRTC/hipBLAS libraries and HIP/rocWMMA headers. |
-| Metal preview | `system_profiler SPDisplaysDataType` | Native Apple Silicon; preview archives require macOS 15+ and the Mac's factory OS minimum.       |
-| CUDA source   | `nvidia-smi`                         | A working NVIDIA driver plus the CUDA Driver API, NVRTC, cuBLAS and runtime libraries.           |
+| Backend             | Check                                | What must be present                                                                             |
+| ------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------ |
+| ROCm                | `rocminfo`                           | A supported native `gfx*` target; matching HIP/hipRTC/hipBLAS libraries and HIP/rocWMMA headers. |
+| Intel Vulkan        | `vulkaninfo --summary`               | The intended Intel Arc GPU with ANV/Mesa. Enable Resizable BAR for comparable performance.       |
+| AMD Vulkan (legacy) | `vulkaninfo --summary`               | The intended AMD GPU and Vulkan 1.3 driver; the legacy path is tested with RADV.                 |
+| Metal preview       | `system_profiler SPDisplaysDataType` | Native Apple Silicon; preview archives require macOS 15+ and the Mac's factory OS minimum.       |
+| CUDA source         | `nvidia-smi`                         | A working NVIDIA driver plus the CUDA Driver API, NVRTC, cuBLAS and runtime libraries.           |
 
 ```bash
 zinc --version
@@ -37,7 +37,7 @@ zinc --check
 ```
 
 Vulkan and ROCm use independent device lists and driver stacks. Set
-`RADV_PERFTEST=coop_matrix` only for AMD RDNA4 Vulkan. For ROCm runtime setup,
+`RADV_PERFTEST=coop_matrix` only on the legacy AMD RDNA4 Vulkan path. For ROCm runtime setup,
 GPU selection and failures, use the [ROCm guide](ROCM.md). Missing a compiler
 is not a reason to install development tools for a prebuilt Vulkan archive.
 

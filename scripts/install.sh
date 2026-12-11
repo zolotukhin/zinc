@@ -47,7 +47,7 @@ linux_backend() {
     esac
   done
   if [ "$amd" = 1 ] && [ "$other" = 1 ]; then
-    printf '%s\n' 'Multiple GPU vendors detected; set ZINC_BACKEND=rocm for AMD or ZINC_BACKEND=vulkan for Intel/portable Vulkan.' >&2
+    printf '%s\n' 'Multiple GPU vendors detected; set ZINC_BACKEND=rocm for AMD or ZINC_BACKEND=vulkan for Intel.' >&2
     return 1
   fi
   if [ "$amd" = 1 ]; then printf '%s\n' rocm; else printf '%s\n' vulkan; fi
@@ -55,7 +55,7 @@ linux_backend() {
 check_hip_headers() {
   local include="${ROCM_PATH:-/opt/rocm}/include" header
   for header in hip/hip_runtime_api.h hip/hiprtc.h hipblas/hipblas.h rocwmma/rocwmma.hpp; do
-    [ -r "$include/$header" ] || fail "HIP/ROCm selected for AMD, but runtime-compilation headers are missing. Install the matching HIP/hipRTC/hipBLAS and rocWMMA development files: https://zolotukhin.ai/zinc/docs/rocm/ . For the Vulkan alternative, explicitly set ZINC_BACKEND=vulkan."
+    [ -r "$include/$header" ] || fail "HIP/ROCm selected for AMD, but runtime-compilation headers are missing. Install the matching HIP/hipRTC/hipBLAS and rocWMMA development files: https://zolotukhin.ai/zinc/docs/rocm/ . For the legacy Vulkan path on AMD, explicitly set ZINC_BACKEND=vulkan."
   done
 }
 operation=install

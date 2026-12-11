@@ -14,10 +14,10 @@ or [manual verification](#verify-a-manual-download).
 [Stable 0.2.0](https://github.com/zolotukhin/zinc/releases/tag/v0.2.0)
 provides two **Linux x86_64** downloads. Each executable contains one backend.
 
-| Choose                                  | Qualified release hardware                       | Runtime requirements                                                      | Interfaces                  |
-| --------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------- | --------------------------- |
-| **HIP / ROCm** (preferred for AMD RDNA) | AMD Radeon AI PRO R9700 (`gfx1201`)              | glibc 2.39+, ROCm 7.2.4 with HIP, hipRTC, hipBLAS and HIP/rocWMMA headers | CLI, browser chat, HTTP API |
-| **Vulkan** (Intel; AMD alternative)     | Intel Arc Pro B70 / Xe2; AMD Radeon AI PRO R9700 | glibc 2.35+, Vulkan 1.3 loader and compatible GPU driver                  | CLI, browser chat, HTTP API |
+| Choose                            | Qualified release hardware                       | Runtime requirements                                                      | Interfaces                  |
+| --------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------- | --------------------------- |
+| **HIP / ROCm** (AMD RDNA)         | AMD Radeon AI PRO R9700 (`gfx1201`)              | glibc 2.39+, ROCm 7.2.4 with HIP, hipRTC, hipBLAS and HIP/rocWMMA headers | CLI, browser chat, HTTP API |
+| **Vulkan** (Intel; legacy on AMD) | Intel Arc Pro B70 / Xe2; AMD Radeon AI PRO R9700 | glibc 2.35+, Vulkan 1.3 loader and compatible GPU driver                  | CLI, browser chat, HTTP API |
 
 Vulkan archives include compiled shaders, so `glslc` is unnecessary. ROCm
 compiles kernels at runtime and still needs its development libraries and
@@ -42,7 +42,7 @@ For **AMD RDNA**, select the native **HIP / ROCm** archive:
 ZINC_VERSION=v0.2.0 ZINC_BACKEND=rocm bash install.sh
 ```
 
-For **Intel Arc**, or the alternative **AMD Vulkan** path:
+For **Intel Arc**, select the **Vulkan** archive. On AMD it is the legacy path:
 
 ```bash
 ZINC_VERSION=v0.2.0 ZINC_BACKEND=vulkan bash install.sh
@@ -72,7 +72,7 @@ locations. Reinstalling identical bytes is safe.
 
 ## Check your GPU
 
-For **AMD Vulkan on RDNA4**, set this in the shell that will run ZINC:
+On the legacy **AMD Vulkan** path on RDNA4, set this in the shell that will run ZINC:
 
 ```bash
 export RADV_PERFTEST=coop_matrix
@@ -152,7 +152,7 @@ Run these steps on the GPU host. This flow targets the published Linux build.
 1. Run `uname -s` and `uname -m`. On Linux `x86_64`, compare
    `getconf GNU_LIBC_VERSION` to the backend's minimum and check the intended
    GPU's driver/runtime. Use `rocm` on supported AMD RDNA and `vulkan`
-   on Intel Arc or when the AMD Vulkan path is intended. On mixed-GPU hosts,
+   on Intel Arc; `vulkan` on AMD is the legacy path. On mixed-GPU hosts,
    check the actual device selected by the runtime. If a prerequisite is
    missing, report it before downloading model weights. For Apple Silicon use
    the [preview or source guide](#build-from-source). [Backend table](#choose-your-backend) ·
@@ -160,8 +160,8 @@ Run these steps on the GPU host. This flow targets the published Linux build.
 2. [Install the pinned release](#install-zinc) with the selected `ZINC_BACKEND`.
    Run the installed binary by its absolute path so commands also work in
    fresh shell sessions. Check that `build.version` and `build.backend` match
-   the intended release and backend. Set `RADV_PERFTEST=coop_matrix` on AMD
-   RDNA4 Vulkan and use the same environment for all later commands.
+   the intended release and backend. Set `RADV_PERFTEST=coop_matrix` on the
+   legacy AMD RDNA4 Vulkan path and use the same environment for all later commands.
 
    ```bash
    zinc_cli="${ZINC_BIN_DIR:-$HOME/.local/bin}/zinc"
@@ -236,10 +236,11 @@ directory. Keep `bin/` and `share/` together: the Vulkan executable needs the
 matching `share/zinc/shaders/` assets.
 
 The release also publishes `release-manifest.json`, `release-policy.json`,
-`validation.json` and `provenance.jsonl`. For independent provenance verification:
+`validation.json` and `provenance.jsonl`. For independent provenance verification
+(substitute the archive you downloaded):
 
 ```bash
-gh attestation verify zinc-v0.2.0-linux-x86_64-vulkan.tar.gz \
+gh attestation verify zinc-v0.2.0-linux-x86_64-rocm.tar.gz \
   --bundle provenance.jsonl --repo zolotukhin/zinc \
   --signer-workflow zolotukhin/zinc/.github/workflows/release-candidate.yml \
   --source-ref refs/heads/main --deny-self-hosted-runners
