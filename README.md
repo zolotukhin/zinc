@@ -131,13 +131,15 @@ You can also load an existing file with `-m /path/to/model.gguf`.
 | -------------------------- | ------------------- | ------------------------------------------------------------------------------- |
 | AMD Radeon RDNA3 / RDNA4   | **HIP / ROCm**      | [HIP setup; R9700 (`gfx1201`) qualified](https://zolotukhin.ai/zinc/docs/rocm/) |
 | Apple Silicon              | Metal · preview     | [macOS](https://zolotukhin.ai/zinc/docs/getting-started/#macos-apple-silicon)   |
-| Intel Arc Xe2 / Battlemage | Vulkan              | [Intel guide](https://zolotukhin.ai/zinc/docs/intel-gpu-reference/)             |
+| Intel Arc Xe2 / Battlemage | Vulkan              | [Intel setup](https://zolotukhin.ai/zinc/docs/getting-started/#install-zinc)    |
 | NVIDIA RTX                 | CUDA · experimental | [Requirements](https://zolotukhin.ai/zinc/docs/hardware-requirements/)          |
 
 Each binary contains one backend; there is no runtime switch or automatic
-fallback between HIP/ROCm and Vulkan. Other RDNA cards need their own runtime,
-model and memory checks. On Intel, install the Vulkan archive explicitly. On AMD,
-the same archive is the legacy Vulkan path:
+fallback between HIP/ROCm and Vulkan. Catalog models are tested on 16 GB and
+32 GB RDNA4 cards such as the RX 9070 XT and R9700. On RDNA3 and smaller cards
+`zinc model list` is empty: use `zinc model list --all` and check fit with
+`zinc --check` before downloading. On Intel, install the Vulkan archive
+explicitly. On AMD, the same archive is the legacy Vulkan path:
 
 ```bash
 ZINC_VERSION=v0.2.0 ZINC_BACKEND=vulkan bash install.sh
