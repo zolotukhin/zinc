@@ -138,7 +138,7 @@ class ReleasePreflightTest(unittest.TestCase):
         report = release_preflight.audit(github, "owner/repo", policy())
         self.assertTrue(report["configuration_ready"])
         self.assertEqual(report["runner_inventory"]["registered"], 2)
-        self.assertEqual(sum(len(row["profiles"]) for row in report["checks"] if "profiles" in row), 3)
+        self.assertEqual(sum(len(row["profiles"]) for row in report["checks"] if "profiles" in row), 2)
         self.assertTrue(all("release-signing" not in path for path, _ in github.requests))
         github.rows("actions/variables", "variables", [row for row in allowed if row["name"] != "ZINC_RUNNER_INTEL_XE2"])
         self.assertFalse(release_preflight.audit(github, "owner/repo", policy())["configuration_ready"])
@@ -942,14 +942,33 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(len(data["gpu_profiles"]), 9)
         scoped = release_lib.release_policy(data)
         self.assertEqual([t["id"] for t in scoped["targets"]], ["linux-x86_64-vulkan", "linux-x86_64-rocm"])
-        self.assertEqual([p["id"] for p in scoped["gpu_profiles"]], ["vulkan-rdna4", "vulkan-intel-xe2", "rocm-rdna4"])
+        self.assertEqual([p["id"] for p in scoped["gpu_profiles"]], ["vulkan-intel-xe2", "rocm-rdna4"])
         self.assertFalse(any(t["signing_required"] for t in scoped["targets"]))
+
+    def test_amd_releases_gate_on_rocm_and_amd_vulkan_profiles_stay_legacy(self):
+        # ROCm is the AMD backend. The AMD Vulkan profiles stay registered so a
+        # worker can still run them, but none may gate a release.
+        data = policy()
+        legacy = [p for p in data["gpu_profiles"] if p.get("legacy")]
+        self.assertEqual([p["id"] for p in legacy], ["vulkan-rdna3", "vulkan-rdna4", "vulkan-strix-halo"])
+        self.assertTrue(all(p["target"] == "linux-x86_64-vulkan" for p in legacy))
+        scoped = release_lib.release_policy(data)["gpu_profiles"]
+        self.assertFalse(any(p.get("legacy") for p in scoped))
+        self.assertEqual([p["id"] for p in scoped if p["runner_variable"] == "ZINC_RUNNER_RDNA4"], ["rocm-rdna4"])
+        for flag in ("yes", 1, None):
+            bad = json.loads(json.dumps(data))
+            bad["gpu_profiles"][0]["legacy"] = flag
+            write_json(self.root / "policy.json", bad)
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "legacy flag"):
+                release_lib.policy(self.root / "policy.json")
 
     def test_vulkan_release_roles_include_the_nextn_model_that_exposes_verifier_drift(self):
         # The earlier six-model matrix omitted the catalog's NextN-bearing
         # Qwen 3.8. Its default decode must pass the same native reference gate.
         rows = release_lib.release_policy()["gpu_profiles"]
-        for identifier in ("vulkan-rdna4", "vulkan-intel-xe2"):
+        vulkan_roles = [row["id"] for row in rows if row["target"] == "linux-x86_64-vulkan"]
+        self.assertEqual(vulkan_roles, ["vulkan-intel-xe2"])
+        for identifier in vulkan_roles:
             with self.subTest(profile=identifier):
                 profile = next(row for row in rows if row["id"] == identifier)
                 self.assertIn("qwen38-27b-q4k-m", profile["models"])
@@ -984,9 +1003,12 @@ class ReleaseTest(unittest.TestCase):
             self.assertEqual(len(json.loads(values["build_matrix"])["include"]), 3 if include_metal else 2)
             groups = json.loads(values["gpu_matrix"])["include"]
             self.assertEqual(len(groups), 8 if include_metal else 2)
-            self.assertEqual(sum(len(group["profiles"]) for group in groups), 9 if include_metal else 3)
-            self.assertEqual(next(group for group in groups if group["id"] == "rdna4")["profiles"], ["vulkan-rdna4", "rocm-rdna4"])
-            self.assertEqual(next(group for group in groups if group["id"] == "rdna4")["timeout_minutes"], 315)
+            self.assertEqual(sum(len(group["profiles"]) for group in groups), 9 if include_metal else 2)
+            # The launch scope qualifies the RDNA4 card on ROCm only; the full
+            # preview registry still adds its legacy Vulkan profile.
+            self.assertEqual(next(group for group in groups if group["id"] == "rdna4")["profiles"],
+                             ["vulkan-rdna4", "rocm-rdna4"] if include_metal else ["rocm-rdna4"])
+            self.assertEqual(next(group for group in groups if group["id"] == "rdna4")["timeout_minutes"], 315 if include_metal else 165)
             self.assertEqual(next(group for group in groups if group["id"] == "intel-xe2")["timeout_minutes"], 165)
             self.assertTrue(all(group["timeout_minutes"] > 150 * len(group["profiles"]) for group in groups))
         with contextlib.redirect_stdout(io.StringIO()) as preview:
@@ -1019,7 +1041,11 @@ class ReleaseTest(unittest.TestCase):
                     yield SimpleNamespace(wait=wait)
                 finally:
                     active.remove(profile)
-            with self.subTest(fail_at=fail_at), patch.object(release_gpu_group.gpu, "process", side_effect=child), contextlib.redirect_stdout(io.StringIO()):
+            # The preview registry still shares the RDNA4 card between its legacy
+            # Vulkan profile and ROCm, which exercises a two-profile group.
+            preview = release_lib.release_policy({k: v for k, v in policy().items() if k != "release"})
+            with self.subTest(fail_at=fail_at), patch.object(release_gpu_group.gpu, "process", side_effect=child), \
+                    patch.object(release_gpu_group, "release_policy", return_value=preview), contextlib.redirect_stdout(io.StringIO()):
                 if fail_at is None:
                     release_gpu_group.check_group("ZINC_RUNNER_RDNA4", self.root, self.root / "passed")
                 elif fail_at == "interrupt":
@@ -1364,7 +1390,7 @@ class ReleaseTest(unittest.TestCase):
         self.aggregate(directory, reports)
         data = read_json(directory / "validation.json")
         self.assertEqual(data["status"], "passed")
-        self.assertEqual(len(data["profiles"]), 3)
+        self.assertEqual(len(data["profiles"]), 2)
         self.assertEqual(len(read_json(directory / "release-manifest.json")["artifacts"]), 2)
 
     def test_report_cannot_mislabel_backend_default_kv_as_f32(self):
@@ -1441,7 +1467,7 @@ class ReleaseTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "release-scope targets"):
             release.verify_candidate(directory)
         manifest.write_text(saved)
-        preview = read_json(reports / "vulkan-rdna4.json")
+        preview = read_json(reports / "vulkan-intel-xe2.json")
         preview.update(profile="metal-apple7", target="macos-aarch64-metal", family="apple7")
         write_json(reports / "metal-apple7.json", preview)
         with self.assertRaisesRegex(ValueError, "unexpected GPU report"):
@@ -1449,7 +1475,7 @@ class ReleaseTest(unittest.TestCase):
 
     def test_missing_duplicate_or_skipped_gpu_reports_block_a_candidate(self):
         directory, reports = self.candidate()
-        report = reports / "vulkan-rdna4.json"
+        report = reports / "vulkan-intel-xe2.json"
         saved = report.read_text()
         report.unlink()
         with self.assertRaisesRegex(ValueError, "missing"):
@@ -1468,7 +1494,7 @@ class ReleaseTest(unittest.TestCase):
 
     def test_report_cannot_substitute_source_artifact_family_model_context_or_reference(self):
         directory, reports = self.candidate()
-        path = reports / "vulkan-rdna4.json"
+        path = reports / "vulkan-intel-xe2.json"
         saved = path.read_text()
         changes = [lambda d: d.update(commit="2" * 40), lambda d: d.update(archive_sha256="0" * 64),
                    lambda d: d.update(binary_sha256="0" * 64), lambda d: d.update(family="rdna3"),
@@ -1770,7 +1796,9 @@ class ReleaseTest(unittest.TestCase):
         self.assertNotIn("qwen3-0.6b-q8-0 --chat", notes)
         self.assertIn("qwen35-9b-q4k-m --chat", notes)
         self.assertLess(notes.index('ZINC_BACKEND=rocm'), notes.index('ZINC_BACKEND=vulkan'))
-        self.assertIn('prefer native HIP / ROCm', notes)
+        self.assertIn('AMD RDNA: native HIP / ROCm', notes)
+        self.assertIn('legacy AMD path', notes)
+        self.assertNotIn('AMD alternative', notes)
         self.assertIn('ROCm and Vulkan binaries', notes)
         self.assertLess(notes.index('zinc-v9.8.7-linux-x86_64-rocm.tar.gz'),
                         notes.index('zinc-v9.8.7-linux-x86_64-vulkan.tar.gz'))
@@ -1860,7 +1888,7 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn(COMMIT, notes)
 
     def test_stable_starter_coverage_must_match_the_selected_linux_profiles(self):
-        for profiles in ('', '"apple-silicon"', '"amd-rdna4-32gb"', '"intel-arc"', '"unknown-profile"',
+        for profiles in ('', '"apple-silicon"', '"amd-rdna4-32gb"', '"unknown-profile"',
                          '"amd-rdna4-32gb",\n // "intel-arc",\n'):
             for version in ("0.1.0", "0.1.0+build.7"):
                 with self.subTest(profiles=profiles, version=version), self.assertRaisesRegex(ValueError, "coverage is missing selected release profiles"):

@@ -3,7 +3,7 @@
   "optimize": "ReleaseFast",
   "release": {
     "targets": ["linux-x86_64-vulkan", "linux-x86_64-rocm"],
-    "gpu_profiles": ["vulkan-rdna4", "vulkan-intel-xe2", "rocm-rdna4"]
+    "gpu_profiles": ["vulkan-intel-xe2", "rocm-rdna4"]
   },
   "targets": [
     {
@@ -101,6 +101,7 @@
     },
     {
       "id": "vulkan-rdna3",
+      "legacy": true,
       "target": "linux-x86_64-vulkan",
       "family": "rdna3",
       "runner_variable": "ZINC_RUNNER_RDNA3",
@@ -108,6 +109,7 @@
     },
     {
       "id": "vulkan-rdna4",
+      "legacy": true,
       "target": "linux-x86_64-vulkan",
       "family": "rdna4",
       "runner_variable": "ZINC_RUNNER_RDNA4",
@@ -122,6 +124,7 @@
     },
     {
       "id": "vulkan-strix-halo",
+      "legacy": true,
       "target": "linux-x86_64-vulkan",
       "family": "strix-halo",
       "runner_variable": "ZINC_RUNNER_STRIX_HALO",
