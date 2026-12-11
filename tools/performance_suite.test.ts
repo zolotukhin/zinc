@@ -31,6 +31,7 @@ import {
   defaultRdnaCases,
   defaultScenarioDefsForModel,
   guessFamily,
+  llamaBackendLabel,
   llamaDeviceArgs,
   localZincCommand,
   mergeArtifacts,
@@ -694,6 +695,12 @@ test('llama device args support Intel Vulkan0 and no-device modes', () => {
   expect(llamaDeviceArgs('Vulkan0')).toEqual(['--device', 'Vulkan0']);
   expect(llamaDeviceArgs('none')).toEqual([]);
   expect(llamaDeviceArgs(null)).toEqual([]);
+});
+
+test('the llama.cpp baseline is labelled from the device it ran on', () => {
+  expect(llamaBackendLabel('ROCm0')).toBe('HIP / ROCm');
+  expect(llamaBackendLabel('Vulkan1')).toBe('Vulkan');
+  expect(llamaBackendLabel(null)).toBe('Vulkan');
 });
 
 test('performance suite canonicalizes and labels current Qwen GGUFs', () => {
