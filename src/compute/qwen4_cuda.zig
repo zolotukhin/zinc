@@ -34,6 +34,7 @@ const no_buffer: CudaBuffer = .{ .handle = null, .size = 0 };
 
 // Must byte-match kernels.cu.
 const HcPush = extern struct { n: u32, hc: u32, rank: u32, stride: u32, eps: f32, f16_out: u32 = 0 };
+const HcLoF16Push = extern struct { hc: u32, rank: u32, stride: u32, parts: u32, n_tot: u32 };
 const PlePush = extern struct { n: u32, hc: u32, T: u32, kern: u32, dil: u32, eps: f32 };
 const CountPush = extern struct { n: u32 };
 const UpMixPush = extern struct { n: u32, hc: u32, rank: u32, stride: u32, wtype: u32 };
@@ -67,6 +68,7 @@ const Pipes = struct {
     hc_init: CudaPipeline,
     hc_norm: CudaPipeline,
     hc_lo: CudaPipeline,
+    hc_lo_f16: CudaPipeline,
     hc_mix: CudaPipeline,
     hc_combine: CudaPipeline,
     ple_gate: CudaPipeline,
@@ -332,6 +334,7 @@ pub const State = struct {
             .hc_init = try guard.createPipeline(src, "qwen4_hc_init"),
             .hc_norm = try guard.createPipeline(src, "qwen4_hc_norm"),
             .hc_lo = try guard.createPipeline(src, "qwen4_hc_lo"),
+            .hc_lo_f16 = try guard.createPipeline(src, "qwen4_hc_lo_f16"),
             .hc_mix = try guard.createPipeline(src, "qwen4_hc_mix"),
             .hc_combine = try guard.createPipeline(src, "qwen4_hc_combine"),
             .ple_gate = try guard.createPipeline(src, "qwen4_ple_gate"),
@@ -734,7 +737,14 @@ pub const State = struct {
         fwd.act16_ready = sc.xn16;
         // The up projection below writes `gate`; until then it is free.
         fwd.splitk_scratch = &sc.gate;
+        // The matrix-core up mix sums any split-K partials in qwen4_hc_lo_f16.
+        const lo16 = wmma and envOn("ZINC_QWEN4_HC_LO_F16");
+        fwd.splitk_defer = lo16;
+        fwd.splitk_parts = 0;
         fwd.projDispatch(cmd, tensors.down, &sc.xn, &sc.lo, stride, hn, T);
+        const parts = fwd.splitk_parts;
+        fwd.splitk_defer = false;
+        fwd.splitk_parts = 0;
         fwd.splitk_scratch = null;
         fwd.act16_ready = false;
         if (self.fused_up_mix and T <= up_mix_max_t and rank == 256) {
@@ -754,13 +764,18 @@ pub const State = struct {
                 return;
             }
         }
-        cmd.dispatch(&self.pipes.hc_lo, .{ ceilDiv(stride, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &sc.lo, &sc.lo_act }, &push, @sizeOf(HcPush), 0);
+        if (lo16) {
+            const lp = HcLoF16Push{ .hc = self.layout.hc, .rank = rank, .stride = stride, .parts = parts, .n_tot = T * stride };
+            cmd.dispatch(&self.pipes.hc_lo_f16, .{ ceilDiv(stride, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &sc.gate, &sc.lo, &sc.lo_act, fwd.halfActivations(T).? }, &lp, @sizeOf(HcLoF16Push), 0);
+        } else {
+            cmd.dispatch(&self.pipes.hc_lo, .{ ceilDiv(stride, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &sc.lo, &sc.lo_act }, &push, @sizeOf(HcPush), 0);
+        }
         // Prefill on the matrix cores: the up GEMM and the mix in one kernel,
         // from the F16 copies of the weight and the low-rank activations.
         if (wmma) {
             // The cache made the copy in upMixWmma; this lookup is a hit.
             const w16 = fwd.halfWeight(cmd, tensors.up, hn, rank).?;
-            fwd.act16Prepare(cmd, &sc.lo_act, T * rank);
+            if (!lo16) fwd.act16Prepare(cmd, &sc.lo_act, T * rank);
             const p = HcUpMixWmmaPush{ .n = self.n, .T = T, .rank = rank };
             cmd.dispatch(&self.pipes.hc_up_mix_wmma, .{ self.n / 128, ceilDiv(T, 32), 1 }, .{ 256, 1, 1 }, &.{ w16, fwd.halfActivations(T).?, &sc.res, &sc.rinv, &tensors.norm.gpu_buffer, out, acc }, &p, @sizeOf(HcUpMixWmmaPush), 0);
             return;

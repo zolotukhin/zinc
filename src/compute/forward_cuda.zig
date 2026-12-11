@@ -648,6 +648,7 @@ const Pipelines = struct {
     zero_vec: CudaPipeline, // device fill with 0 (recurrent state reset)
     ssm_conv1d_prepare_par: CudaPipeline, // token-parallel conv + delta-net prepare
     swiglu_quantize_act_q8: CudaPipeline, // routed SwiGLU straight to the down GEMM's Q8 rows (ROCm)
+    swiglu_f16: CudaPipeline, // swiglu writing the F16 input of a half GEMM
     ssm_delta_net_regs: [3]CudaPipeline, // register-state prefill scan, 1/2/4 lanes per column
     ssm_conv1d_batched_par: CudaPipeline, // token-parallel prefill conv (Qwen4)
     ssm_conv1d_state_tail: CudaPipeline, // ring update after the parallel conv
@@ -1463,6 +1464,11 @@ pub const ForwardCuda = struct {
     /// Set by a Qwen4 mixer around its down projection: free F32 scratch
     /// that lets a narrow, long-K hipBLAS GEMM split K (hgemmAct16).
     splitk_scratch: ?*const CudaBuffer = null,
+    /// Set by a Qwen4 mixer that sums the split-K partials itself
+    /// (qwen4_hc_lo_f16): hgemmAct16 then leaves them in `splitk_scratch`
+    /// and records their count in `splitk_parts`.
+    splitk_defer: bool = false,
+    splitk_parts: u32 = 0,
     /// Block size of a verify batch's BF16 projections; see bf16ProjectionPrefill.
     bf16_btok_threads: u32 = 256,
     w_f16_cache_cap: usize = 8 * 1024 * 1024 * 1024,
@@ -1695,6 +1701,7 @@ pub const ForwardCuda = struct {
         pipes.zero_vec = try init_guard.createPipeline(src.ptr, "zero_vec");
         pipes.ssm_conv1d_prepare_par = try init_guard.createPipeline(src.ptr, "ssm_conv1d_prepare_par");
         pipes.swiglu_quantize_act_q8 = try init_guard.createPipeline(src.ptr, "swiglu_quantize_act_q8_0");
+        pipes.swiglu_f16 = try init_guard.createPipeline(src.ptr, "swiglu_f16");
         pipes.ssm_delta_net_regs = .{
             try init_guard.createPipeline(src.ptr, "ssm_delta_net_regs1"),
             try init_guard.createPipeline(src.ptr, "ssm_delta_net_regs2"),
@@ -4695,6 +4702,9 @@ pub const ForwardCuda = struct {
             return;
         }
         // F32 router: hipBLAS SGEMM, the batched matvec, or Qwen4's tiled GEMM.
+        // Its split F16 halves include the shared expert's F16 input, which
+        // the act16 scope keeps through the routed experts (they read act_q8).
+        self.beginAct16Scope();
         self.gemmDispatchPrefill(&cmd, wrouter, &b.ffn_norm, &b.router_logits_e, d.n_experts, d.n_embd, T);
         const tk = TopkPush{ .n_experts = d.n_experts, .k = n_used };
         cmd.dispatch(&self.pipes.softmax_topk_batched, .{ T, 1, 1 }, .{ 64, 1, 1 }, &.{ &b.router_logits_e, &b.router_table_e }, &tk, @sizeOf(TopkPush), 0);
@@ -4863,26 +4873,35 @@ pub const ForwardCuda = struct {
         const wds = self.layer(L, "ffn_down_shexp.weight");
         const wgi = self.layer(L, "ffn_gate_inp_shexp.weight"); // [n_embd, 1] F32
         const fuse_gate_up_swiglu = prefillGateUpSwigluOn();
+        var swiglu16 = false;
         const shared_gate_up_uses_cublas = self.use_cublas and T >= self.cublas_min_t;
         const can_fuse_shexp = wgs.info.type_ == .q4_k and wus.info.type_ == .q4_k and
             T >= 32 and sf >= 64 and !shared_gate_up_uses_cublas and fuse_gate_up_swiglu;
         if (can_fuse_shexp) {
+            self.endAct16Scope();
             const gp = GateUpSwigluPush{ .M = sf, .K = d.n_embd, .T = T };
             cmd.dispatch(&self.pipes.gemm_q4k_gate_up_swiglu, .{ ceilDiv(sf, 64), ceilDiv(T, 64), 1 }, .{ 256, 1, 1 }, &.{ &wgs.gpu_buffer, &wus.gpu_buffer, &b.ffn_norm, &b.swiglu_ff }, &gp, @sizeOf(GateUpSwigluPush), 0);
         } else {
-            self.beginAct16Scope();
             self.gemmDispatchPrefill(&cmd, wgs, &b.ffn_norm, &b.gate_ff, sf, d.n_embd, T);
             const reuse_q8_gate_up = prefillQ8ReuseOn() and
                 self.prefillUsesQ8(wgs, sf, T) and self.prefillUsesQ8(wus, sf, T);
             self.gemmDispatchPrefillImpl(&cmd, wus, &b.ffn_norm, &b.up_ff, sf, d.n_embd, T, reuse_q8_gate_up);
             self.endAct16Scope();
             const ssg = SwigluPush{ .N = T * sf };
-            cmd.dispatch(&self.pipes.swiglu, .{ ceilDiv(T * sf, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.gate_ff, &b.up_ff, &b.swiglu_ff }, &ssg, @sizeOf(SwigluPush), 0);
+            // A down projection that reads only F16 gets it from the SwiGLU.
+            swiglu16 = envFlag("ZINC_SHEXP_SWIGLU_F16", true) and self.projReadsAct16Only(&cmd, wds, d.n_embd, sf, T);
+            if (swiglu16) {
+                cmd.dispatch(&self.pipes.swiglu_f16, .{ ceilDiv(T * sf, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.gate_ff, &b.up_ff, &b.act_f16 }, &ssg, @sizeOf(SwigluPush), 0);
+            } else {
+                cmd.dispatch(&self.pipes.swiglu, .{ ceilDiv(T * sf, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.gate_ff, &b.up_ff, &b.swiglu_ff }, &ssg, @sizeOf(SwigluPush), 0);
+            }
         }
         // Shared-expert gate scalar = sigmoid(W_gi · norm) per token (1 row, all T).
         const gs = MatvecBatchPush{ .M = 1, .K = d.n_embd, .x_tok_stride = d.n_embd, .y_tok_stride = 1 };
         cmd.dispatch(&self.pipes.dmmv_f32_batched, .{ 1, T, 1 }, .{ 256, 1, 1 }, &.{ &wgi.gpu_buffer, &b.ffn_norm, &b.gate_scalar_e }, &gs, @sizeOf(MatvecBatchPush), 0);
+        self.act16_ready = swiglu16;
         self.gemmDispatchPrefill(&cmd, wds, &b.swiglu_ff, &b.o, d.n_embd, sf, T);
+        self.act16_ready = false;
         const ssa = MoeAccBatchPush{ .N = d.n_embd, .n_used = n_used, .src_stride = d.n_embd, .a_tok_stride = d.n_embd, .b_tok_stride = d.n_embd, .routing_stride = rt_stride };
         cmd.dispatch(&self.pipes.sigmoid_scale_acc_batched, .{ ceilDiv(d.n_embd, 64), T, 1 }, .{ 64, 1, 1 }, &.{ &b.hidden, &b.o, &b.gate_scalar_e }, &ssa, @sizeOf(MoeAccBatchPush), 0);
         self.blockOutputPrefill(&cmd, T, b);
@@ -7565,6 +7584,10 @@ pub const ForwardCuda = struct {
             if (parts > 1 and M <= 512 and K >= 2048 and K % (parts * 64) == 0 and @as(usize, parts) * T * M * @sizeOf(f32) <= p.size) {
                 const kc = K / parts;
                 shim.cuda_cublas_hgemm_strided_batched(self.ctx, 1, 0, M, T, kc, w16, 0, K, kc, b.act_f16.handle, 0, K, kc, p.handle, 0, M, @as(i64, M) * T, parts, 0.0);
+                if (self.splitk_defer) {
+                    self.splitk_parts = parts;
+                    return;
+                }
                 const rp = SplitKReducePush{ .n = T * M, .parts = parts };
                 cmd.dispatch(&self.pipes.splitk_reduce, .{ ceilDiv(T * M, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ p, y }, &rp, @sizeOf(SplitKReducePush), 0);
                 return;
@@ -7585,6 +7608,12 @@ pub const ForwardCuda = struct {
         const wp = self.splitHalfWeight(cmd, w, M * K) orelse return false;
         const push = SplitF16Push{ .N = n, .lo_offset = n };
         cmd.dispatch(&self.pipes.f32_split_f16, .{ ceilDiv(n, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ x, &b.act_f16, &b.act_f16 }, &push, @sizeOf(SplitF16Push), 0);
+        // The hi half is f32_to_f16's conversion of x (both round to nearest
+        // even): later projections of x in the scope read it as is.
+        if (self.act16_scope and envFlag("ZINC_SPLIT_ACT16_REUSE", true)) {
+            self.act16_src = @intFromPtr(x.handle);
+            self.act16_n = n;
+        }
         const act = b.act_f16.handle;
         const lo_bytes: usize = @as(usize, n) * @sizeOf(u16);
         shim.cuda_cublas_hgemm_strided_batched(self.ctx, 1, 0, M, T, K, wp[1], 0, K, 0, act, 0, K, 0, y.handle, 0, M, 0, 1, 0.0);

@@ -777,6 +777,24 @@ extern "C" __global__ void swiglu(const float* gate, const float* up, float* y, 
     float silu = g / (1.0f + expf(-g));
     y[idx] = silu * up[idx];
 }
+// The F32 value a kernel would have stored, rounded to F16 as f32_to_f16
+// does. Without the barrier the compiler may fold a final multiply into the
+// conversion (v_fma_mixlo_f16), rounding once instead of twice.
+__device__ __forceinline__ half zinc_f32_stored_to_f16(float v) {
+#ifdef ZINC_ROCM
+    asm volatile("" : "+v"(v));
+#endif
+    return __float2half(v);
+}
+
+// swiglu, then f32_to_f16's conversion: the F16 input of a half GEMM.
+extern "C" __global__ void swiglu_f16(const float* gate, const float* up, half* y, SwigluPush pc) {
+    unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= pc.N) return;
+    float g = gate[idx];
+    float silu = g / (1.0f + expf(-g));
+    y[idx] = zinc_f32_stored_to_f16(silu * up[idx]);
+}
 
 // ---- scale_accumulate (port of scale_accumulate.comp) -----------------------
 // a[i] += scale * b[i]  (residual add). a is read-write.
@@ -2702,7 +2720,7 @@ extern "C" __global__ void ssm_gated_norm_batched(const float* o, const float* z
         nv *= norm_weight[norm_idx];
         float zv = z[base + i];
         const float v = nv * zinc_gdn_gate(zv, pc.flags);
-        if ((pc.flags & 4u) != 0u) ((half*)out)[base + i] = __float2half(v);
+        if ((pc.flags & 4u) != 0u) ((half*)out)[base + i] = zinc_f32_stored_to_f16(v);
         else out[base + i] = v;
     }
 }
@@ -3412,6 +3430,24 @@ extern "C" __global__ __launch_bounds__(128, 8) void ssm_delta_net_col_warp_hist
 //   d = beta * (v - g * (S . k));  S = g * S + k * d;  out = S . q
 // One wave32 per block covering 32 / LPC columns of head blockIdx.x.
 // grid = (dt_rank, 4 * LPC). Requires d_state == head_v_dim == 128.
+// Sum of v over the LPC adjacent lanes of a column, in __shfl_xor's order
+// (offset LPC/2 first). On ROCm the exchanges are DPP quad permutes rather
+// than ds_bpermute round trips through LDS; the adds are the same.
+template <unsigned LPC>
+__device__ __forceinline__ float zinc_lane_group_sum(float v) {
+    static_assert(LPC == 1u || LPC == 2u || LPC == 4u, "lanes per column");
+#ifdef ZINC_ROCM
+    if constexpr (LPC >= 4u) // quad_perm(2, 3, 0, 1): lane ^ 2
+        v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4E, 0xF, 0xF, false));
+    if constexpr (LPC >= 2u) // quad_perm(1, 0, 3, 2): lane ^ 1
+        v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xB1, 0xF, 0xF, false));
+#else
+#pragma unroll
+    for (unsigned o = LPC / 2u; o > 0u; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+#endif
+    return v;
+}
+
 template <unsigned LPC>
 __device__ __forceinline__ void ssm_delta_net_regs_impl(
     const float* __restrict__ conv_out, const float* __restrict__ gate, const float* __restrict__ beta,
@@ -3471,9 +3507,7 @@ __device__ __forceinline__ void ssm_delta_net_regs_impl(
             a2 = fmaf(s[r + 2u], k4.z, a2);
             a3 = fmaf(s[r + 3u], k4.w, a3);
         }
-        float sk = (a0 + a1) + (a2 + a3);
-#pragma unroll
-        for (unsigned o = LPC / 2u; o > 0u; o >>= 1) sk += __shfl_xor_sync(0xffffffffu, sk, o);
+        const float sk = zinc_lane_group_sum<LPC>((a0 + a1) + (a2 + a3));
         const float d = b * (v - g * sk);
         float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;
 #pragma unroll
@@ -3489,9 +3523,7 @@ __device__ __forceinline__ void ssm_delta_net_regs_impl(
             c2 = fmaf(s[r + 2u], q4.z, c2);
             c3 = fmaf(s[r + 3u], q4.w, c3);
         }
-        float o = (c0 + c1) + (c2 + c3);
-#pragma unroll
-        for (unsigned m = LPC / 2u; m > 0u; m >>= 1) o += __shfl_xor_sync(0xffffffffu, o, m);
+        const float o = zinc_lane_group_sum<LPC>((c0 + c1) + (c2 + c3));
         if (sub == 0u) out_data[(size_t)t * pc.y_stride_tok + h * D + col] = o;
     }
 
@@ -14659,6 +14691,35 @@ extern "C" __global__ void qwen4_hc_lo(float* lo, float* act, Qwen4HcPush pc) {
     const float v = *p * (1.0f / (float)pc.hc);
     if (j < pc.rank) act[t * pc.rank + j] = v / (1.0f + expf(-v));
     else *p = v;
+}
+
+// splitk_reduce of the hc down projection's K-slice partials (when parts > 0;
+// otherwise lo already holds the sums), then qwen4_hc_lo, with the low-rank
+// activations also written as F16 (f32_to_f16's conversion) for the up-mix
+// GEMM. lo, act and act16 end bit for bit as the three kernels leave them.
+// P = [parts][T * stride]. grid = (ceil(stride / 256), T), block = 256.
+struct Qwen4HcLoF16Push { unsigned hc, rank, stride, parts, n_tot; };
+extern "C" __global__ void qwen4_hc_lo_f16(const float* P, float* lo, float* act, half* act16, Qwen4HcLoF16Push pc) {
+    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= pc.stride) return;
+    const size_t t = blockIdx.y;
+    float* p = lo + t * pc.stride + j;
+    float sum;
+    if (pc.parts > 0u) {
+        sum = 0.0f;
+        for (unsigned z = 0; z < pc.parts; ++z) sum += P[(size_t)z * pc.n_tot + t * pc.stride + j];
+    } else {
+        sum = *p;
+    }
+    const float v = sum * (1.0f / (float)pc.hc);
+    if (j < pc.rank) {
+        const float a = v / (1.0f + expf(-v));
+        act[t * pc.rank + j] = a;
+        act16[t * pc.rank + j] = zinc_f32_stored_to_f16(a);
+        if (pc.parts > 0u) *p = sum;
+    } else {
+        *p = v;
+    }
 }
 
 // mixed[t][i] = mean_s(xn[t][s*n+i] * sigmoid(gate[t][s*n+i])). Also clears the
