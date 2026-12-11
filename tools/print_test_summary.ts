@@ -1,8 +1,14 @@
 #!/usr/bin/env bun
 
 import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
+
+import {
+  MANAGED_MODEL_ROOT,
+  QWEN_SMOKE_CASES,
+  hasSmokeEnv,
+  resolveSmokeModel,
+} from '../tests/test_qwen_smoke';
 
 function hasEnv(name: string): boolean {
   const value = process.env[name];
@@ -13,17 +19,15 @@ function statusLine(label: string, status: string, detail?: string): string {
   return detail ? `  ${label}: ${status} (${detail})` : `  ${label}: ${status}`;
 }
 
-const MANAGED_MODEL_ROOT = join(homedir(), 'Library', 'Caches', 'zinc', 'models', 'models');
-
+// Ask the smoke suite itself: its model root honors XDG_CACHE_HOME, and its
+// case list is the one that runs, so "ran" means the smoke had its models.
 function managedExists(id: string): boolean {
   return existsSync(join(MANAGED_MODEL_ROOT, id, 'model.gguf'));
 }
 
 const requireFull = process.env.ZINC_REQUIRE_FULL_TESTS === '1';
 
-const qwen8bReady = hasEnv('ZINC_QWEN3_8B_MODEL') || managedExists('qwen35-9b-q4k-m');
-const qwen38Ready = hasEnv('ZINC_QWEN38_27B_MODEL') || managedExists('qwen38-27b-q4k-m');
-const hasQwenSmoke = qwen8bReady && qwen38Ready;
+const hasQwenSmoke = hasSmokeEnv();
 
 const apiServerReady =
   managedExists('qwen35-9b-q4k-m') ||
@@ -33,13 +37,13 @@ const hasApiSmoke = hasEnv('ZINC_API_BASE_URL') || apiServerReady;
 
 function qwenDetail(): string {
   if (hasQwenSmoke) {
-    return hasEnv('ZINC_QWEN3_8B_MODEL')
-      ? (process.env.ZINC_QWEN3_8B_MODEL as string)
-      : 'managed:qwen3.5-9b + qwen3.8-27b';
+    return QWEN_SMOKE_CASES.map((entry) =>
+      hasEnv(entry.envName) ? (process.env[entry.envName] as string) : `managed:${entry.managedId}`,
+    ).join(' + ');
   }
-  const missing: string[] = [];
-  if (!qwen8bReady) missing.push('qwen35-9b-q4k-m');
-  if (!qwen38Ready) missing.push('qwen38-27b-q4k-m');
+  const missing = QWEN_SMOKE_CASES.filter(
+    (entry) => resolveSmokeModel(entry.envName, entry.managedId) === null,
+  ).map((entry) => entry.managedId);
   return `install or set env for: ${missing.join(', ')}`;
 }
 
