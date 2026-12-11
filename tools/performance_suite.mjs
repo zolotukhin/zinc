@@ -1691,6 +1691,12 @@ export function llamaDeviceArgs(device) {
   return !device || device === 'none' ? [] : ['--device', device];
 }
 
+// Label the baseline from the device it was started on: a ROCm run passes
+// ROCm0 even when --rdna-llama-device is not given.
+export function llamaBackendLabel(device) {
+  return /^rocm/i.test(device ?? '') ? 'HIP / ROCm' : 'Vulkan';
+}
+
 // Paths that cannot change a measurement. The suite rewrites the site data file
 // itself, so without this every run after the first in a session reads -dirty.
 export const PROVENANCE_IGNORED_PATHS = ['site', 'docs', 'README.md', 'assets'];
@@ -2845,7 +2851,8 @@ export function prefersChatPrompt(id) {
     id.startsWith('inkling-2-mini') ||
     id.startsWith('muse-glimmer') ||
     id.startsWith('qwen35') ||
-    id.startsWith('qwen38')
+    id.startsWith('qwen38') ||
+    id.startsWith('qwen4')
   );
 }
 
@@ -3125,6 +3132,20 @@ export function defaultRdnaCases(modelRoot) {
       prompt: defaultPromptForModelId('qwen35-9b-q4k-m'),
       max_tokens: defaultMaxTokensForModelId('qwen35-9b-q4k-m'),
       notes: ['RDNA4 small Qwen comparison against llama.cpp server'],
+    },
+    {
+      id: 'qwen4-35b-a3b-q4k-m',
+      label: 'Qwen4 35B-A3B MoE Q4_K_M',
+      family: 'Qwen4',
+      quant: 'Q4_K_M',
+      // The merged upstream split, byte-identical to llama-gguf-split --merge.
+      model_path: path.join(modelRoot, 'qwen4-35b-a3b-q4k-m', 'Qwen4-35B-A3B-Q4_K_M.gguf'),
+      // ZINC supports this architecture on ROCm only.
+      backends: ['rocm'],
+      prompt_mode: 'chat',
+      prompt: defaultPromptForModelId('qwen4-35b-a3b-q4k-m'),
+      max_tokens: defaultMaxTokensForModelId('qwen4-35b-a3b-q4k-m'),
+      notes: ['RDNA4 Qwen4 MoE comparison against llama.cpp server'],
     },
   ];
 }
@@ -3923,6 +3944,10 @@ async function runRdnaTarget(args) {
   const cases = [];
   for (const entry of mergedCases.values()) {
     if (!benchmarkIncludesModel(entry.id, args.models)) continue;
+    if (entry.backends && !entry.backends.includes(args.rdnaBackend)) {
+      console.log(`[rdna] skipping ${entry.id}: not supported on ${args.rdnaBackend}`);
+      continue;
+    }
     if (!(await rdnaPathExists(entry.model_path, creds))) {
       console.log(`[rdna] skipping ${entry.id}: missing GGUF at ${entry.model_path}`);
       continue;
@@ -4139,18 +4164,15 @@ async function runRdnaTarget(args) {
     methodology: {
       runner: 'ZINC server vs llama.cpp server on the same RDNA node',
       benchmark_style: 'Four-scenario matrix with same-file baselines',
-      zinc_backend:
-        args.rdnaBackend === 'vulkan'
-          ? 'Vulkan (RADV, coop_matrix)'
-          : args.rdnaBackend.toUpperCase(),
+      zinc_backend: args.rdnaBackend === 'vulkan' ? 'Vulkan (RADV, coop_matrix)' : 'HIP / ROCm',
       zinc_build: `./scripts/zig.sh build -Doptimize=ReleaseFast -Dbackend=${args.rdnaBackend}`,
-      llama_backend: /rocm/i.test(args.rdnaLlamaDevice ?? '') ? 'ROCm' : 'Vulkan',
-      llama_device: args.rdnaLlamaDevice ?? '--device Vulkan1',
+      llama_backend: llamaBackendLabel(baselineDeviceName),
+      llama_device: `--device ${baselineDeviceName}`,
       notes: [
         'Hardware: one AMD Radeon AI PRO R9700 benchmark node with 32 GB VRAM and 576 GB/s memory bandwidth. ZINC and llama.cpp run on the same Ubuntu host and use the same GGUF file for each model.',
         `ZINC path: sync the current source tree to the RDNA node, build ReleaseFast with the selected ${args.rdnaBackend} backend, then measure generation through one reusable single-slot ZINC server per model.`,
         `ZINC RDNA backend: ${args.rdnaBackend}.`,
-        `Baseline backend: llama.cpp ${/rocm/i.test(baselineDeviceName) ? 'ROCm' : 'Vulkan'} (${baselineDeviceName}) on the same node and the same model file.`,
+        `Baseline backend: llama.cpp ${llamaBackendLabel(baselineDeviceName)} (${baselineDeviceName}) on the same node and the same model file.`,
         'Baseline path: launch llama.cpp against the same model file, preferring one reusable single-slot llama-server per model across the full scenario matrix and falling back to llama-cli when the server path is unavailable.',
         'Scenarios: Quick Chat, Coding Review, Incident Context, and Long Coding Draft. The prompts are real-world chat, code-review, support-context, and coding-plan workloads instead of synthetic factual completions.',
         benchmarkStatisticsNote(args.runs, args.warmupRuns),

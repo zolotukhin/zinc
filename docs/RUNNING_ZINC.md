@@ -280,8 +280,8 @@ zinc --check --json --model-id qwen35-9b-q4k-m -c 16384 --parallel 1
 zinc serve --model-id qwen35-9b-q4k-m -c 16384 --parallel 1 --port 9090
 ```
 
-`serve` never opens a browser. `zinc chat --no-browser` keeps the Vulkan/Metal
-browser UI available without opening it automatically. Port defaults remain
+`serve` never opens a browser. `zinc chat --no-browser` keeps the HIP, Vulkan
+or Metal browser UI available without opening it automatically. Port defaults remain
 8080 for `serve` and 9090 for `chat`.
 
 JSON diagnostics write one document to stdout and runtime logs to stderr.

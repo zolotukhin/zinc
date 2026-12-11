@@ -62,10 +62,11 @@ const highlightedCode = code.split('\n').map(highlightShellLine).join('\n');
       </span>
       <span class="terminal-window__title">{title}</span>
     </div>
-    <button type="button" class="terminal-window__copy" data-terminal-copy>
+    <button type="button" class="terminal-window__copy" data-terminal-copy aria-label={`Copy: ${title}`}>
       Copy
     </button>
   </div>
+  <span class="sr-only" role="status" data-terminal-status></span>
 
   <pre><code set:html={highlightedCode}></code></pre>
 </div>
@@ -85,11 +86,18 @@ const highlightedCode = code.split('\n').map(highlightShellLine).join('\n');
       try {
         await navigator.clipboard.writeText(code);
         const original = button.textContent;
+        const label = button.getAttribute('aria-label') ?? '';
+        const status = root.querySelector('[data-terminal-status]');
         button.textContent = 'Copied';
+        // The accessible name must contain the visible text.
+        button.setAttribute('aria-label', label.replace(/^Copy/, 'Copied'));
         button.classList.add('is-copied');
+        if (status) status.textContent = 'Copied to clipboard';
         window.setTimeout(() => {
           button.textContent = original ?? 'Copy';
+          button.setAttribute('aria-label', label);
           button.classList.remove('is-copied');
+          if (status) status.textContent = '';
         }, 1400);
       } catch (error) {
         console.warn('Terminal copy failed', error);

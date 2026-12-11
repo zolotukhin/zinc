@@ -20,6 +20,16 @@ Check [model memory](HARDWARE_REQUIREMENTS.md#model-memory) and
 [tested scope](#tested-scope) before choosing another model. OpenClaw setup
 requires at least 4,000 context tokens; this recipe uses 16,384 for tools and history.
 
+On a 32 GB R9700 with a HIP build from `main`, you can serve ZINC's main model
+[Qwen4 35B-A3B](ROCM.md#qwen4-35b-a3b) instead. It defaults to 65,536 tokens
+on one slot, and setup discovers the model ID and context from the server.
+The 0.2.0 archives predate it.
+
+```bash
+zinc model pull qwen4-35b-a3b-q4k-m
+zinc serve --model-id qwen4-35b-a3b-q4k-m --parallel 1 --port 9090
+```
+
 ## Configure a project
 
 On the client machine, install the pinned client and download the standalone helper:

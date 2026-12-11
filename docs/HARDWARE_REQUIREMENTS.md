@@ -58,10 +58,25 @@ entries that may be unsupported or too large; it is not a list of models you
 can necessarily run. For an exact local file, use `zinc --check -m
 /path/to/model.gguf -c 4096`.
 
-Start at 4K context for chat. Client guides use 16K for tools and history, which
-requires more memory. The 32 GB R9700 and Arc Pro B70 are the recorded large-model
-targets; do not infer the same capacity for a smaller card or a Mac with the
-same total memory. Increase context or request slots only after checking fit
+### Starting points
+
+The memory column is the catalog's fit floor: `zinc model list` hides an entry
+when the GPU has less. It covers the entry's default context only.
+
+| GPU and build                                         | Start with                                                         | Download                    | Memory                                    | Default context |
+| ----------------------------------------------------- | ------------------------------------------------------------------ | --------------------------- | ----------------------------------------- | --------------- |
+| 32 GB Radeon AI PRO R9700, HIP build from `main`      | [Qwen4 35B-A3B Q4_K_M](ROCM.md#qwen4-35b-a3b), ZINC's main model   | 34.9 GB, with its MTP block | 31 GiB VRAM, plus 11.5 GB host page cache | 65,536          |
+| RX 9070 XT or R9700, 0.2.0 HIP archive                | [Inkling 2 Mini Q4_0](RUNNING_ZINC.md#inkling-2-mini-on-amd-rdna4) | 14.9 GB                     | 15 GiB VRAM                               | 4,096           |
+| Intel Arc Pro B70, Apple Silicon, or less free memory | Qwen 3.5 9B Q4_K_M                                                 | 5.7 GB                      | 7 GiB                                     | 4,096           |
+
+RDNA3 and RDNA4 cards under 16 GB have no tested catalog entries, so the
+default list is empty there. Use `zinc model list --all` and check fit with
+`zinc --check` before downloading, or load a GGUF you already have with `-m`.
+
+Start at 4K context for chat. Most client guides use 16K for tools and history,
+and Hermes Agent needs 64K; both require more memory. The 32 GB R9700 and Arc
+Pro B70 are the recorded large-model targets; do not infer the same capacity
+for a smaller card or a Mac with the same total memory. Increase context or request slots only after checking fit
 and successfully running the intended workload. Preflight estimates can omit
 lazy allocations and driver overhead.
 

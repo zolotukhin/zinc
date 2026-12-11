@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-12-02T07:07:54.357Z",
+  "generated_at": "2026-12-11T01:11:50.383Z",
   "targets": [
     {
       "description": "Matched server measurements on AMD Radeon AI PRO R9700.",
@@ -7580,7 +7580,7 @@
     },
     {
       "description": "Matched server measurements on AMD Radeon AI PRO R9700.",
-      "generated_at": "2026-12-01T19:29:01.850763Z",
+      "generated_at": "2026-12-11T01:11:50.225Z",
       "id": "rdna-rocm",
       "label": "AMD RDNA · ROCm",
       "machine": {
@@ -14858,6 +14858,1422 @@
           },
           "comparison": null,
           "prompt": "A teammate sent two local LLM benchmark screenshots with different tok/s numbers for the same model. Explain the likely causes in two short paragraphs, then give one concrete measurement rule."
+        },
+        {
+          "id": "qwen4-35b-a3b-q4k-m",
+          "label": "Qwen4 35B-A3B MoE Q4_K_M",
+          "family": "Qwen4",
+          "quant": "Q4_K_M",
+          "prompt_mode": "chat",
+          "prompt": "A teammate sent two local LLM benchmark screenshots with different tok/s numbers for the same model. Explain the likely causes in two short paragraphs, then give one concrete measurement rule.",
+          "max_tokens": 96,
+          "notes": [
+            "Measured with the standard performance suite, not the matched campaign behind the other ROCm rows: one reusable single-slot server per engine, one warmup and three measured requests per workload, medians.",
+            "Both engines use the same Q4_K_M GGUF, F32 K/V cache, 4,096 context tokens and the HIP backend (llama.cpp on ROCm0). Speculative decoding is off for both engines.",
+            "The llama.cpp baseline is upstream master d3178706, newer than the 5b1ba66 build used for the other ROCm rows."
+          ],
+          "zinc": {
+            "name": "ZINC",
+            "speculative_decoding": {
+              "enabled": false
+            },
+            "prefill_timing_scope": "target-prefill",
+            "prompt_tokens": 69,
+            "prefill_tokens": 69,
+            "generated_tokens": 96,
+            "output_preview": "## Likely Causes of Different tok/s Numbers\n\n**Prompt and output length differences.** Token throughput varies significantly depending on how many tokens are in the prompt versus the generation. Short prompts with long outputs tend to show higher tok/s because the model spends most of its time in the faster decode phase. Conversely, long prompts increase prefill time, which can drag down the reported average if the benchmark doesn't separate prefill from decode speed.\n\n**Hardware state and configuration variance.** Background processes",
+            "prefill_ms": {
+              "min": 50.106354,
+              "max": 50.222862,
+              "avg": 50.16418633333333,
+              "median": 50.163343,
+              "p95": 50.2169101,
+              "stddev": 0.047567929843071836,
+              "samples": [
+                50.222862,
+                50.106354,
+                50.163343
+              ]
+            },
+            "prefill_tps": {
+              "min": 1373.8763035846105,
+              "max": 1377.070860114867,
+              "avg": 1375.4845256062383,
+              "median": 1375.5064131192373,
+              "p95": 1376.914415415304,
+              "stddev": 1.3042640718479366,
+              "samples": [
+                1373.8763035846105,
+                1377.070860114867,
+                1375.5064131192373
+              ]
+            },
+            "decode_ms": {
+              "min": 824.7,
+              "max": 827.1,
+              "avg": 825.7333333333332,
+              "median": 825.4,
+              "p95": 826.9300000000001,
+              "stddev": 1.0077477638553956,
+              "samples": [
+                825.4,
+                827.1,
+                824.7
+              ]
+            },
+            "decode_tps": {
+              "min": 116.07,
+              "max": 116.41,
+              "avg": 116.26333333333332,
+              "median": 116.31,
+              "p95": 116.4,
+              "stddev": 0.14267289706022013,
+              "samples": [
+                116.31,
+                116.07,
+                116.41
+              ]
+            },
+            "ms_per_token": {
+              "min": 8.6,
+              "max": 8.6,
+              "avg": 8.6,
+              "median": 8.6,
+              "p95": 8.6,
+              "stddev": 0,
+              "samples": [
+                8.6,
+                8.6,
+                8.6
+              ]
+            },
+            "total_latency_ms": {
+              "min": 1105.5322500000038,
+              "max": 1153.3729999999923,
+              "avg": 1127.2307636666617,
+              "median": 1122.7870409999887,
+              "p95": 1150.314404099992,
+              "stddev": 19.782051519733344,
+              "samples": [
+                1105.5322500000038,
+                1122.7870409999887,
+                1153.3729999999923
+              ]
+            },
+            "end_to_end_tps": {
+              "min": 143.05866358931684,
+              "max": 149.24937739265357,
+              "avg": 146.42126018702862,
+              "median": 146.9557395791155,
+              "p95": 149.02001361129976,
+              "stddev": 2.5554497991717158,
+              "samples": [
+                149.24937739265357,
+                146.9557395791155,
+                143.05866358931684
+              ]
+            },
+            "host_load_1m": {
+              "min": 8.25,
+              "max": 8.87,
+              "avg": 8.663333333333332,
+              "median": 8.87,
+              "p95": 8.87,
+              "stddev": 0.2922708028904393,
+              "samples": [
+                8.25,
+                8.87,
+                8.87
+              ]
+            }
+          },
+          "baseline": {
+            "name": "llama.cpp",
+            "speculative_decoding": {
+              "enabled": false
+            },
+            "prompt_tokens": 69,
+            "prefill_tokens": 69,
+            "generated_tokens": 96,
+            "output_preview": "## Likely Causes\n\n**Different context lengths and batch sizes.** LLM inference throughput drops significantly as context length grows because attention computation scales with sequence length, and KV-cache memory pressure increases. If one screenshot was taken with a short prompt and the other with a long document, the tok/s numbers will diverge substantially. Similarly, if one run used batched requests (e.g., via vLLM or TGI) and the other was a single-stream chat, the throughput figures",
+            "prefill_ms": {
+              "min": 129.463,
+              "max": 138.884,
+              "avg": 135.657,
+              "median": 138.624,
+              "p95": 138.858,
+              "stddev": 4.381105416064153,
+              "samples": [
+                129.463,
+                138.884,
+                138.624
+              ]
+            },
+            "prefill_tps": {
+              "min": 496.8174879755768,
+              "max": 532.9708101928737,
+              "avg": 509.1792018825583,
+              "median": 497.7493074792244,
+              "p95": 529.4486599215088,
+              "stddev": 16.827508062503824,
+              "samples": [
+                532.9708101928737,
+                496.8174879755768,
+                497.7493074792244
+              ]
+            },
+            "decode_ms": {
+              "min": 1385.0495999999998,
+              "max": 1404.2202947368423,
+              "avg": 1395.424,
+              "median": 1397.002105263158,
+              "p95": 1403.4984757894738,
+              "stddev": 7.905554854636721,
+              "samples": [
+                1404.2202947368423,
+                1397.002105263158,
+                1385.0495999999998
+              ]
+            },
+            "decode_tps": {
+              "min": 68.36534150646987,
+              "max": 69.31159721644626,
+              "avg": 68.79850601890253,
+              "median": 68.71857933379145,
+              "p95": 69.25229542818077,
+              "stddev": 0.39041958063119864,
+              "samples": [
+                68.36534150646987,
+                68.71857933379145,
+                69.31159721644626
+              ]
+            },
+            "ms_per_token": {
+              "min": 14.4276,
+              "max": 14.627294736842106,
+              "avg": 14.535666666666666,
+              "median": 14.552105263157896,
+              "p95": 14.619775789473685,
+              "stddev": 0.082349529735798,
+              "samples": [
+                14.627294736842106,
+                14.552105263157896,
+                14.4276
+              ]
+            },
+            "total_latency_ms": {
+              "min": 1718.2223749999976,
+              "max": 1752.0804580000113,
+              "avg": 1736.020847333338,
+              "median": 1737.7597090000054,
+              "p95": 1750.6483831000107,
+              "stddev": 13.877083652093676,
+              "samples": [
+                1752.0804580000113,
+                1737.7597090000054,
+                1718.2223749999976
+              ]
+            },
+            "end_to_end_tps": {
+              "min": 94.17375740172712,
+              "max": 96.02947930415597,
+              "avg": 95.0510243548049,
+              "median": 94.9498363585316,
+              "p95": 95.92151500959353,
+              "stddev": 0.7609665795249684,
+              "samples": [
+                94.17375740172712,
+                94.9498363585316,
+                96.02947930415597
+              ]
+            },
+            "host_load_1m": {
+              "min": 12.45,
+              "max": 12.45,
+              "avg": 12.449999999999998,
+              "median": 12.45,
+              "p95": 12.45,
+              "stddev": 1.7763568394002505e-15,
+              "samples": [
+                12.45,
+                12.45,
+                12.45
+              ]
+            }
+          },
+          "comparison": {
+            "baseline_name": "llama.cpp",
+            "zinc_prompt_tokens": 69,
+            "baseline_prompt_tokens": 69,
+            "prompt_token_delta": 0,
+            "prompt_parity": true,
+            "zinc_prompt_tps": 1375.5064131192373,
+            "baseline_prompt_tps": 497.7493074792244,
+            "zinc_decode_tps": 116.31,
+            "baseline_decode_tps": 68.71857933379145,
+            "zinc_total_latency_ms": 1122.7870409999887,
+            "baseline_total_latency_ms": 1737.7597090000054,
+            "zinc_end_to_end_tps": 146.9557395791155,
+            "baseline_end_to_end_tps": 94.9498363585316,
+            "zinc_overall_tps": 188.45430867674315,
+            "baseline_overall_tps": 107.44803011259319,
+            "zinc_overall_seconds": 0.875543791800619,
+            "baseline_overall_seconds": 1.5356261052631581,
+            "overall_basis": "phase_wall_time_v2",
+            "overall_comparable": true,
+            "overall_unavailable_reason": null,
+            "pct_of_baseline": 169.2555363157895,
+            "delta_tps": 47.59142066620855,
+            "delta_pct": 69.2555363157895,
+            "leader": "zinc",
+            "prompt_pct_of_baseline": 276.3452188583205,
+            "latency_pct_of_baseline": 64.61117927783565,
+            "latency_delta_ms": -614.9726680000167,
+            "end_to_end_pct_of_baseline": 154.77197772538443,
+            "end_to_end_delta_tps": 52.00590322058389,
+            "overall_pct_of_baseline": 175.3911248808049,
+            "overall_delta_tps": 81.00627856414997
+          },
+          "scenarios": [
+            {
+              "id": "core",
+              "label": "Quick Chat",
+              "short_label": "Core",
+              "prompt_mode": "chat",
+              "prompt": "A teammate sent two local LLM benchmark screenshots with different tok/s numbers for the same model. Explain the likely causes in two short paragraphs, then give one concrete measurement rule.",
+              "max_tokens": 96,
+              "notes": [
+                "Short real-world assistant turn with enough decode budget to avoid one-token rates"
+              ],
+              "zinc": {
+                "name": "ZINC",
+                "speculative_decoding": {
+                  "enabled": false
+                },
+                "prefill_timing_scope": "target-prefill",
+                "prompt_tokens": 69,
+                "prefill_tokens": 69,
+                "generated_tokens": 96,
+                "output_preview": "## Likely Causes of Different tok/s Numbers\n\n**Prompt and output length differences.** Token throughput varies significantly depending on how many tokens are in the prompt versus the generation. Short prompts with long outputs tend to show higher tok/s because the model spends most of its time in the faster decode phase. Conversely, long prompts increase prefill time, which can drag down the reported average if the benchmark doesn't separate prefill from decode speed.\n\n**Hardware state and configuration variance.** Background processes",
+                "prefill_ms": {
+                  "min": 50.106354,
+                  "max": 50.222862,
+                  "avg": 50.16418633333333,
+                  "median": 50.163343,
+                  "p95": 50.2169101,
+                  "stddev": 0.047567929843071836,
+                  "samples": [
+                    50.222862,
+                    50.106354,
+                    50.163343
+                  ]
+                },
+                "prefill_tps": {
+                  "min": 1373.8763035846105,
+                  "max": 1377.070860114867,
+                  "avg": 1375.4845256062383,
+                  "median": 1375.5064131192373,
+                  "p95": 1376.914415415304,
+                  "stddev": 1.3042640718479366,
+                  "samples": [
+                    1373.8763035846105,
+                    1377.070860114867,
+                    1375.5064131192373
+                  ]
+                },
+                "decode_ms": {
+                  "min": 824.7,
+                  "max": 827.1,
+                  "avg": 825.7333333333332,
+                  "median": 825.4,
+                  "p95": 826.9300000000001,
+                  "stddev": 1.0077477638553956,
+                  "samples": [
+                    825.4,
+                    827.1,
+                    824.7
+                  ]
+                },
+                "decode_tps": {
+                  "min": 116.07,
+                  "max": 116.41,
+                  "avg": 116.26333333333332,
+                  "median": 116.31,
+                  "p95": 116.4,
+                  "stddev": 0.14267289706022013,
+                  "samples": [
+                    116.31,
+                    116.07,
+                    116.41
+                  ]
+                },
+                "ms_per_token": {
+                  "min": 8.6,
+                  "max": 8.6,
+                  "avg": 8.6,
+                  "median": 8.6,
+                  "p95": 8.6,
+                  "stddev": 0,
+                  "samples": [
+                    8.6,
+                    8.6,
+                    8.6
+                  ]
+                },
+                "total_latency_ms": {
+                  "min": 1105.5322500000038,
+                  "max": 1153.3729999999923,
+                  "avg": 1127.2307636666617,
+                  "median": 1122.7870409999887,
+                  "p95": 1150.314404099992,
+                  "stddev": 19.782051519733344,
+                  "samples": [
+                    1105.5322500000038,
+                    1122.7870409999887,
+                    1153.3729999999923
+                  ]
+                },
+                "end_to_end_tps": {
+                  "min": 143.05866358931684,
+                  "max": 149.24937739265357,
+                  "avg": 146.42126018702862,
+                  "median": 146.9557395791155,
+                  "p95": 149.02001361129976,
+                  "stddev": 2.5554497991717158,
+                  "samples": [
+                    149.24937739265357,
+                    146.9557395791155,
+                    143.05866358931684
+                  ]
+                },
+                "host_load_1m": {
+                  "min": 8.25,
+                  "max": 8.87,
+                  "avg": 8.663333333333332,
+                  "median": 8.87,
+                  "p95": 8.87,
+                  "stddev": 0.2922708028904393,
+                  "samples": [
+                    8.25,
+                    8.87,
+                    8.87
+                  ]
+                }
+              },
+              "baseline": {
+                "name": "llama.cpp",
+                "speculative_decoding": {
+                  "enabled": false
+                },
+                "prompt_tokens": 69,
+                "prefill_tokens": 69,
+                "generated_tokens": 96,
+                "output_preview": "## Likely Causes\n\n**Different context lengths and batch sizes.** LLM inference throughput drops significantly as context length grows because attention computation scales with sequence length, and KV-cache memory pressure increases. If one screenshot was taken with a short prompt and the other with a long document, the tok/s numbers will diverge substantially. Similarly, if one run used batched requests (e.g., via vLLM or TGI) and the other was a single-stream chat, the throughput figures",
+                "prefill_ms": {
+                  "min": 129.463,
+                  "max": 138.884,
+                  "avg": 135.657,
+                  "median": 138.624,
+                  "p95": 138.858,
+                  "stddev": 4.381105416064153,
+                  "samples": [
+                    129.463,
+                    138.884,
+                    138.624
+                  ]
+                },
+                "prefill_tps": {
+                  "min": 496.8174879755768,
+                  "max": 532.9708101928737,
+                  "avg": 509.1792018825583,
+                  "median": 497.7493074792244,
+                  "p95": 529.4486599215088,
+                  "stddev": 16.827508062503824,
+                  "samples": [
+                    532.9708101928737,
+                    496.8174879755768,
+                    497.7493074792244
+                  ]
+                },
+                "decode_ms": {
+                  "min": 1385.0495999999998,
+                  "max": 1404.2202947368423,
+                  "avg": 1395.424,
+                  "median": 1397.002105263158,
+                  "p95": 1403.4984757894738,
+                  "stddev": 7.905554854636721,
+                  "samples": [
+                    1404.2202947368423,
+                    1397.002105263158,
+                    1385.0495999999998
+                  ]
+                },
+                "decode_tps": {
+                  "min": 68.36534150646987,
+                  "max": 69.31159721644626,
+                  "avg": 68.79850601890253,
+                  "median": 68.71857933379145,
+                  "p95": 69.25229542818077,
+                  "stddev": 0.39041958063119864,
+                  "samples": [
+                    68.36534150646987,
+                    68.71857933379145,
+                    69.31159721644626
+                  ]
+                },
+                "ms_per_token": {
+                  "min": 14.4276,
+                  "max": 14.627294736842106,
+                  "avg": 14.535666666666666,
+                  "median": 14.552105263157896,
+                  "p95": 14.619775789473685,
+                  "stddev": 0.082349529735798,
+                  "samples": [
+                    14.627294736842106,
+                    14.552105263157896,
+                    14.4276
+                  ]
+                },
+                "total_latency_ms": {
+                  "min": 1718.2223749999976,
+                  "max": 1752.0804580000113,
+                  "avg": 1736.020847333338,
+                  "median": 1737.7597090000054,
+                  "p95": 1750.6483831000107,
+                  "stddev": 13.877083652093676,
+                  "samples": [
+                    1752.0804580000113,
+                    1737.7597090000054,
+                    1718.2223749999976
+                  ]
+                },
+                "end_to_end_tps": {
+                  "min": 94.17375740172712,
+                  "max": 96.02947930415597,
+                  "avg": 95.0510243548049,
+                  "median": 94.9498363585316,
+                  "p95": 95.92151500959353,
+                  "stddev": 0.7609665795249684,
+                  "samples": [
+                    94.17375740172712,
+                    94.9498363585316,
+                    96.02947930415597
+                  ]
+                },
+                "host_load_1m": {
+                  "min": 12.45,
+                  "max": 12.45,
+                  "avg": 12.449999999999998,
+                  "median": 12.45,
+                  "p95": 12.45,
+                  "stddev": 1.7763568394002505e-15,
+                  "samples": [
+                    12.45,
+                    12.45,
+                    12.45
+                  ]
+                }
+              },
+              "comparison": {
+                "baseline_name": "llama.cpp",
+                "zinc_prompt_tokens": 69,
+                "baseline_prompt_tokens": 69,
+                "prompt_token_delta": 0,
+                "prompt_parity": true,
+                "zinc_prompt_tps": 1375.5064131192373,
+                "baseline_prompt_tps": 497.7493074792244,
+                "zinc_decode_tps": 116.31,
+                "baseline_decode_tps": 68.71857933379145,
+                "zinc_total_latency_ms": 1122.7870409999887,
+                "baseline_total_latency_ms": 1737.7597090000054,
+                "zinc_end_to_end_tps": 146.9557395791155,
+                "baseline_end_to_end_tps": 94.9498363585316,
+                "zinc_overall_tps": 188.45430867674315,
+                "baseline_overall_tps": 107.44803011259319,
+                "zinc_overall_seconds": 0.875543791800619,
+                "baseline_overall_seconds": 1.5356261052631581,
+                "overall_basis": "phase_wall_time_v2",
+                "overall_comparable": true,
+                "overall_unavailable_reason": null,
+                "pct_of_baseline": 169.2555363157895,
+                "delta_tps": 47.59142066620855,
+                "delta_pct": 69.2555363157895,
+                "leader": "zinc",
+                "prompt_pct_of_baseline": 276.3452188583205,
+                "latency_pct_of_baseline": 64.61117927783565,
+                "latency_delta_ms": -614.9726680000167,
+                "end_to_end_pct_of_baseline": 154.77197772538443,
+                "end_to_end_delta_tps": 52.00590322058389,
+                "overall_pct_of_baseline": 175.3911248808049,
+                "overall_delta_tps": 81.00627856414997
+              },
+              "output_quality": {
+                "tone": "positive",
+                "label": "Preview OK",
+                "note": "The captured preview does not show an obvious stop-token, control-token, or repetition failure."
+              }
+            },
+            {
+              "id": "context-medium",
+              "label": "Coding Review",
+              "short_label": "Coding",
+              "prompt_mode": "chat",
+              "prompt": "You are reviewing a small TypeScript helper in a production service.\nIdentify the bug, explain why it appears under concurrent requests, and provide a corrected version.\n\nFile: src/cache.ts\n```ts\nconst cache = new Map<string, string>();\nconst pending = new Map<string, Promise<string>>();\n\nexport async function getValue(key: string, load: () => Promise<string>) {\n  if (cache.has(key)) return cache.get(key)!;\n  if (pending.has(key)) return cache.get(key)!;\n\n  const task = load().then((value) => {\n    cache.set(key, value);\n    pending.delete(key);\n    return value;\n  });\n  pending.set(key, task);\n  return task;\n}\n```",
+              "max_tokens": 160,
+              "notes": [
+                "Small code-review workload with a realistic TypeScript snippet"
+              ],
+              "zinc": {
+                "name": "ZINC",
+                "speculative_decoding": {
+                  "enabled": false
+                },
+                "prefill_timing_scope": "target-prefill",
+                "prompt_tokens": 194,
+                "prefill_tokens": 194,
+                "generated_tokens": 160,
+                "output_preview": "## The Bug\n\n**Line 6** is the culprit:\n\n```ts\nif (pending.has(key)) return cache.get(key)!;  // ← BUG\n```\n\nWhen a second concurrent request arrives while the first is still loading, this line returns `cache.get(key)` — but the value **hasn't been cached yet** (the first `load()` hasn't resolved). So `cache.get(key)` returns `undefined`, and the `!` non-null assertion silently hides that. The second caller receives `undefined` instead of waiting for the in-flight promise.\n\n### Why it only manifests under concurrency\n\nIn a single-request scenario the flow is always:\n\n1. `cache.has(key)` → false\n2. `pending.has(key)` → false\n3. Start",
+                "prefill_ms": {
+                  "min": 70.642676,
+                  "max": 71.116143,
+                  "avg": 70.82556833333332,
+                  "median": 70.717886,
+                  "p95": 71.0763173,
+                  "stddev": 0.2077488286470521,
+                  "samples": [
+                    71.116143,
+                    70.642676,
+                    70.717886
+                  ]
+                },
+                "prefill_tps": {
+                  "min": 2727.931968976439,
+                  "max": 2746.2153330658084,
+                  "avg": 2739.147325251546,
+                  "median": 2743.2946737123902,
+                  "p95": 2745.9232671304667,
+                  "stddev": 8.019589559234047,
+                  "samples": [
+                    2727.931968976439,
+                    2746.2153330658084,
+                    2743.2946737123902
+                  ]
+                },
+                "decode_ms": {
+                  "min": 1384.3,
+                  "max": 1385.5,
+                  "avg": 1384.7666666666667,
+                  "median": 1384.5,
+                  "p95": 1385.3999999999999,
+                  "stddev": 0.5249338582674675,
+                  "samples": [
+                    1384.5,
+                    1385.5,
+                    1384.3
+                  ]
+                },
+                "decode_tps": {
+                  "min": 115.48,
+                  "max": 115.58,
+                  "avg": 115.54333333333334,
+                  "median": 115.57,
+                  "p95": 115.57900000000001,
+                  "stddev": 0.04496912521076979,
+                  "samples": [
+                    115.57,
+                    115.48,
+                    115.58
+                  ]
+                },
+                "ms_per_token": {
+                  "min": 8.7,
+                  "max": 8.7,
+                  "avg": 8.7,
+                  "median": 8.7,
+                  "p95": 8.7,
+                  "stddev": 0,
+                  "samples": [
+                    8.7,
+                    8.7,
+                    8.7
+                  ]
+                },
+                "total_latency_ms": {
+                  "min": 1655.1570409999986,
+                  "max": 1674.3012499999895,
+                  "avg": 1666.4792496666632,
+                  "median": 1669.9794580000016,
+                  "p95": 1673.8690707999906,
+                  "stddev": 8.198120855473007,
+                  "samples": [
+                    1669.9794580000016,
+                    1674.3012499999895,
+                    1655.1570409999986
+                  ]
+                },
+                "end_to_end_tps": {
+                  "min": 211.43148522406122,
+                  "max": 213.87698643152515,
+                  "avg": 212.42904234139073,
+                  "median": 211.97865536858578,
+                  "p95": 213.6871533252312,
+                  "stddev": 1.0479361805889988,
+                  "samples": [
+                    211.97865536858578,
+                    211.43148522406122,
+                    213.87698643152515
+                  ]
+                },
+                "host_load_1m": {
+                  "min": 8.87,
+                  "max": 9.12,
+                  "avg": 9.036666666666667,
+                  "median": 9.12,
+                  "p95": 9.12,
+                  "stddev": 0.11785113019775792,
+                  "samples": [
+                    8.87,
+                    9.12,
+                    9.12
+                  ]
+                }
+              },
+              "baseline": {
+                "name": "llama.cpp",
+                "speculative_decoding": {
+                  "enabled": false
+                },
+                "prompt_tokens": 194,
+                "prefill_tokens": 194,
+                "generated_tokens": 160,
+                "output_preview": "# Bug Analysis: `src/cache.ts`\n\n## The Bug\n\n**Line 6** returns `cache.get(key)!` when it should return `pending.get(key)!`.\n\n```ts\n// BUGGY\nif (pending.has(key)) return cache.get(key)!;  // ← wrong map!\n```\n\nWhen a second concurrent request arrives while the first is still loading, `pending.has(key)` is `true`, but `cache.get(key)` is `undefined` (the value hasn't been stored yet). The `!` non-null assertion silences the compiler, but at runtime this returns `undefined` cast as `string`.\n\n## Why It Manifests Under Concurrency\n\n```\nTimeline:\n──────────────────────────────────────────────────\nRequest A: getValue(\"k",
+                "prefill_ms": {
+                  "min": 172.766,
+                  "max": 191.109,
+                  "avg": 183.26566666666668,
+                  "median": 185.922,
+                  "p95": 190.5903,
+                  "stddev": 7.72047029367743,
+                  "samples": [
+                    172.766,
+                    185.922,
+                    191.109
+                  ]
+                },
+                "prefill_tps": {
+                  "min": 1015.1274926874192,
+                  "max": 1122.9061273630227,
+                  "avg": 1060.4939826146058,
+                  "median": 1043.4483277933757,
+                  "p95": 1114.960347406058,
+                  "stddev": 45.62144440463421,
+                  "samples": [
+                    1122.9061273630227,
+                    1043.4483277933757,
+                    1015.1274926874192
+                  ]
+                },
+                "decode_ms": {
+                  "min": 2314.125283018868,
+                  "max": 2321.260880503145,
+                  "avg": 2317.51714884696,
+                  "median": 2317.1652830188677,
+                  "p95": 2320.8513207547176,
+                  "stddev": 2.9237014251504667,
+                  "samples": [
+                    2321.260880503145,
+                    2314.125283018868,
+                    2317.1652830188677
+                  ]
+                },
+                "decode_tps": {
+                  "min": 68.92805601640053,
+                  "max": 69.14059544402613,
+                  "avg": 69.03951268308167,
+                  "median": 69.04988658881835,
+                  "p95": 69.13152455850536,
+                  "stddev": 0.08707837662714969,
+                  "samples": [
+                    68.92805601640053,
+                    69.14059544402613,
+                    69.04988658881835
+                  ]
+                },
+                "ms_per_token": {
+                  "min": 14.463283018867923,
+                  "max": 14.507880503144657,
+                  "avg": 14.484482180293499,
+                  "median": 14.482283018867923,
+                  "p95": 14.505320754716983,
+                  "stddev": 0.018273133907190858,
+                  "samples": [
+                    14.507880503144657,
+                    14.463283018867923,
+                    14.482283018867923
+                  ]
+                },
+                "total_latency_ms": {
+                  "min": 2692.010666999995,
+                  "max": 2709.590916999994,
+                  "avg": 2697.889916999998,
+                  "median": 2692.068167000005,
+                  "p95": 2707.838641999995,
+                  "stddev": 8.273889746764878,
+                  "samples": [
+                    2692.068167000005,
+                    2692.010666999995,
+                    2709.590916999994
+                  ]
+                },
+                "end_to_end_tps": {
+                  "min": 130.64702785169573,
+                  "max": 131.500221874864,
+                  "avg": 131.21488762750565,
+                  "median": 131.4974131559572,
+                  "p95": 131.49994100297332,
+                  "stddev": 0.4015391354630638,
+                  "samples": [
+                    131.4974131559572,
+                    131.500221874864,
+                    130.64702785169573
+                  ]
+                },
+                "host_load_1m": {
+                  "min": 12.84,
+                  "max": 13.01,
+                  "avg": 12.896666666666667,
+                  "median": 12.84,
+                  "p95": 12.992999999999999,
+                  "stddev": 0.08013876853447535,
+                  "samples": [
+                    12.84,
+                    12.84,
+                    13.01
+                  ]
+                }
+              },
+              "comparison": {
+                "baseline_name": "llama.cpp",
+                "zinc_prompt_tokens": 194,
+                "baseline_prompt_tokens": 194,
+                "prompt_token_delta": 0,
+                "prompt_parity": true,
+                "zinc_prompt_tps": 2743.2946737123902,
+                "baseline_prompt_tps": 1043.4483277933757,
+                "zinc_decode_tps": 115.57,
+                "baseline_decode_tps": 69.04988658881835,
+                "zinc_total_latency_ms": 1669.9794580000016,
+                "baseline_total_latency_ms": 2692.068167000005,
+                "zinc_end_to_end_tps": 211.97865536858578,
+                "baseline_end_to_end_tps": 131.4974131559572,
+                "zinc_overall_tps": 243.27218149042545,
+                "baseline_overall_tps": 141.42535196497644,
+                "zinc_overall_seconds": 1.4551602153242191,
+                "baseline_overall_seconds": 2.5030872830188677,
+                "overall_basis": "phase_wall_time_v2",
+                "overall_comparable": true,
+                "overall_unavailable_reason": null,
+                "pct_of_baseline": 167.3717448490566,
+                "delta_tps": 46.52011341118164,
+                "delta_pct": 67.3717448490566,
+                "leader": "zinc",
+                "prompt_pct_of_baseline": 262.90661460100773,
+                "latency_pct_of_baseline": 62.03332733067448,
+                "latency_delta_ms": -1022.0887090000033,
+                "end_to_end_pct_of_baseline": 161.2036695483713,
+                "end_to_end_delta_tps": 80.48124221262859,
+                "overall_pct_of_baseline": 172.01454909631127,
+                "overall_delta_tps": 101.84682952544901
+              },
+              "output_quality": {
+                "tone": "positive",
+                "label": "Preview OK",
+                "note": "The captured preview does not show an obvious stop-token, control-token, or repetition failure."
+              }
+            },
+            {
+              "id": "context-long",
+              "label": "Incident Context",
+              "short_label": "Context",
+              "prompt_mode": "chat",
+              "prompt": "Read the incident context and answer the final question with concrete engineering guidance.\n\nIncident notes from a local inference service:\n- 09:14: A developer compared two screenshots and saw 49 tok/s in one run and 37 tok/s in another.\n- 09:18: The faster run generated one token after a short chat prompt. The slower run generated 160 tokens after a pasted support ticket.\n- 09:22: The CLI output reports separate lines for prefill throughput and generated-token throughput.\n- 09:27: The team sometimes runs with --profile, which adds per-dispatch accounting and changes CPU-side overhead.\n- 09:33: The llama.cpp baseline is measured through a persistent server, while some ZINC checks were one-off CLI runs.\n- 09:41: A background video export was active during one Apple Silicon run.\n- 09:48: The benchmark dashboard now computes an overall prompt+decode score from prompt tokens, generated tokens, prefill speed, and decode speed.\n\nRelevant policy:\n- Publish medians from repeated warm runs, not screenshots.\n- Keep the same model file, prompt mode, output cap, and backend residency for both engines.\n- Treat one-token completions as coherence smoke tests, not sustained throughput measurements.\n- Report prefill, decode, total latency, and prompt+decode throughput together.\n\nQuestion: summarize the measurement mistake and propose the benchmark protocol the team should use next.",
+              "max_tokens": 128,
+              "notes": [
+                "Support-style incident context that makes prefill visible"
+              ],
+              "zinc": {
+                "name": "ZINC",
+                "speculative_decoding": {
+                  "enabled": false
+                },
+                "prefill_timing_scope": "target-prefill",
+                "prompt_tokens": 360,
+                "prefill_tokens": 360,
+                "generated_tokens": 128,
+                "output_preview": "## Measurement Mistake\n\nThe developer compared two numbers that measured fundamentally different things:\n\n- **49 tok/s** came from a one-token completion after a short chat prompt — this is effectively a prefill-only measurement with no sustained decode phase. It tells you nothing about steady-state generation throughput.\n- **37 tok/s** came from a 160-token completion after a long pasted support ticket — this includes a heavy prefill phase followed by sustained decode, and the decode rate is almost certainly lower than the prefill rate.\n\nThe comparison is invalid on multiple axes simultaneously: different output lengths, different prompt lengths",
+                "prefill_ms": {
+                  "min": 91.191881,
+                  "max": 91.448759,
+                  "avg": 91.318753,
+                  "median": 91.315619,
+                  "p95": 91.435445,
+                  "stddev": 0.10489341634249515,
+                  "samples": [
+                    91.315619,
+                    91.191881,
+                    91.448759
+                  ]
+                },
+                "prefill_tps": {
+                  "min": 3936.630785771516,
+                  "max": 3947.719863350554,
+                  "avg": 3942.240373787656,
+                  "median": 3942.370472240899,
+                  "p95": 3947.1849242395883,
+                  "stddev": 4.52803155128387,
+                  "samples": [
+                    3942.370472240899,
+                    3947.719863350554,
+                    3936.630785771516
+                  ]
+                },
+                "decode_ms": {
+                  "min": 1110.2,
+                  "max": 1111.7,
+                  "avg": 1110.8999999999999,
+                  "median": 1110.8,
+                  "p95": 1111.6100000000001,
+                  "stddev": 0.6164414002969025,
+                  "samples": [
+                    1111.7,
+                    1110.8,
+                    1110.2
+                  ]
+                },
+                "decode_tps": {
+                  "min": 115.14,
+                  "max": 115.3,
+                  "avg": 115.22666666666667,
+                  "median": 115.24,
+                  "p95": 115.294,
+                  "stddev": 0.06599663291074279,
+                  "samples": [
+                    115.14,
+                    115.24,
+                    115.3
+                  ]
+                },
+                "ms_per_token": {
+                  "min": 8.7,
+                  "max": 8.7,
+                  "avg": 8.7,
+                  "median": 8.7,
+                  "p95": 8.7,
+                  "stddev": 0,
+                  "samples": [
+                    8.7,
+                    8.7,
+                    8.7
+                  ]
+                },
+                "total_latency_ms": {
+                  "min": 1429.677874999994,
+                  "max": 1438.0403749999969,
+                  "avg": 1434.150583333331,
+                  "median": 1434.733500000002,
+                  "p95": 1437.7096874999975,
+                  "stddev": 3.4387687178915654,
+                  "samples": [
+                    1438.0403749999969,
+                    1434.733500000002,
+                    1429.677874999994
+                  ]
+                },
+                "end_to_end_tps": {
+                  "min": 339.35069451718357,
+                  "max": 341.3356312868744,
+                  "avg": 340.27305991507495,
+                  "median": 340.13285394116696,
+                  "p95": 341.21535355230367,
+                  "stddev": 0.816389115253781,
+                  "samples": [
+                    339.35069451718357,
+                    340.13285394116696,
+                    341.3356312868744
+                  ]
+                },
+                "host_load_1m": {
+                  "min": 9.75,
+                  "max": 9.75,
+                  "avg": 9.75,
+                  "median": 9.75,
+                  "p95": 9.75,
+                  "stddev": 0,
+                  "samples": [
+                    9.75,
+                    9.75,
+                    9.75
+                  ]
+                }
+              },
+              "baseline": {
+                "name": "llama.cpp",
+                "speculative_decoding": {
+                  "enabled": false
+                },
+                "prompt_tokens": 360,
+                "prefill_tokens": 360,
+                "generated_tokens": 128,
+                "output_preview": "## Measurement Mistake\n\nThe developer compared two numbers that measured fundamentally different things:\n\n- **49 tok/s** came from a one-token completion after a short chat prompt — this is effectively a prefill-dominated measurement with no sustained decode phase. It tells you nothing about steady-state generation throughput.\n- **37 tok/s** came from a 160-token completion after a long pasted support ticket — this includes a heavy prefill phase followed by a sustained decode phase, and the decode rate is likely lower than the headline number suggests because the prefill tokens drag down the average.\n\nThe comparison is invalid on multiple",
+                "prefill_ms": {
+                  "min": 204.086,
+                  "max": 222.346,
+                  "avg": 213.83966666666666,
+                  "median": 215.087,
+                  "p95": 221.62009999999998,
+                  "stddev": 7.506609546851949,
+                  "samples": [
+                    222.346,
+                    204.086,
+                    215.087
+                  ]
+                },
+                "prefill_tps": {
+                  "min": 1619.0981623235857,
+                  "max": 1763.9622512078242,
+                  "avg": 1685.6005789366325,
+                  "median": 1673.7413232784875,
+                  "p95": 1754.9401584148904,
+                  "stddev": 59.73208250535092,
+                  "samples": [
+                    1619.0981623235857,
+                    1763.9622512078242,
+                    1673.7413232784875
+                  ]
+                },
+                "decode_ms": {
+                  "min": 1845.0061102362206,
+                  "max": 1860.555590551181,
+                  "avg": 1850.5094383202102,
+                  "median": 1845.9666141732284,
+                  "p95": 1859.0966929133858,
+                  "stddev": 7.114516752815311,
+                  "samples": [
+                    1860.555590551181,
+                    1845.9666141732284,
+                    1845.0061102362206
+                  ]
+                },
+                "decode_tps": {
+                  "min": 68.79665442411242,
+                  "max": 69.37646400727196,
+                  "avg": 69.17116135965536,
+                  "median": 69.34036564758168,
+                  "p95": 69.37285417130293,
+                  "stddev": 0.26522613806637046,
+                  "samples": [
+                    68.79665442411242,
+                    69.34036564758168,
+                    69.37646400727196
+                  ]
+                },
+                "ms_per_token": {
+                  "min": 14.414110236220473,
+                  "max": 14.535590551181102,
+                  "avg": 14.457104986876642,
+                  "median": 14.421614173228349,
+                  "p95": 14.524192913385827,
+                  "stddev": 0.05558216213136924,
+                  "samples": [
+                    14.535590551181102,
+                    14.421614173228349,
+                    14.414110236220473
+                  ]
+                },
+                "total_latency_ms": {
+                  "min": 2233.630416,
+                  "max": 2511.0520419999957,
+                  "avg": 2333.674041333332,
+                  "median": 2256.339666,
+                  "p95": 2485.5808043999964,
+                  "stddev": 125.76736155634836,
+                  "samples": [
+                    2511.0520419999957,
+                    2256.339666,
+                    2233.630416
+                  ]
+                },
+                "end_to_end_tps": {
+                  "min": 194.34085468468393,
+                  "max": 218.4784002332461,
+                  "avg": 209.6995827872976,
+                  "median": 216.27949344396274,
+                  "p95": 218.25850955431775,
+                  "stddev": 10.897299190303992,
+                  "samples": [
+                    194.34085468468393,
+                    216.27949344396274,
+                    218.4784002332461
+                  ]
+                },
+                "host_load_1m": {
+                  "min": 13.17,
+                  "max": 13.17,
+                  "avg": 13.17,
+                  "median": 13.17,
+                  "p95": 13.169999999999998,
+                  "stddev": 0,
+                  "samples": [
+                    13.17,
+                    13.17,
+                    13.17
+                  ]
+                }
+              },
+              "comparison": {
+                "baseline_name": "llama.cpp",
+                "zinc_prompt_tokens": 360,
+                "baseline_prompt_tokens": 360,
+                "prompt_token_delta": 0,
+                "prompt_parity": true,
+                "zinc_prompt_tps": 3942.370472240899,
+                "baseline_prompt_tps": 1673.7413232784875,
+                "zinc_decode_tps": 115.24,
+                "baseline_decode_tps": 69.34036564758168,
+                "zinc_total_latency_ms": 1434.733500000002,
+                "baseline_total_latency_ms": 2256.339666,
+                "zinc_end_to_end_tps": 340.13285394116696,
+                "baseline_end_to_end_tps": 216.27949344396274,
+                "zinc_overall_tps": 405.9761480767068,
+                "baseline_overall_tps": 236.77210366784,
+                "zinc_overall_seconds": 1.2020410615546686,
+                "baseline_overall_seconds": 2.0610536141732285,
+                "overall_basis": "phase_wall_time_v2",
+                "overall_comparable": true,
+                "overall_unavailable_reason": null,
+                "pct_of_baseline": 166.1946817322835,
+                "delta_tps": 45.89963435241832,
+                "delta_pct": 66.1946817322835,
+                "leader": "zinc",
+                "prompt_pct_of_baseline": 235.54239937857724,
+                "latency_pct_of_baseline": 63.586769386697576,
+                "latency_delta_ms": -821.6061659999978,
+                "end_to_end_pct_of_baseline": 157.26542009369658,
+                "end_to_end_delta_tps": 123.85336049720422,
+                "overall_pct_of_baseline": 171.46282935688984,
+                "overall_delta_tps": 169.2040444088668
+              },
+              "output_quality": {
+                "tone": "positive",
+                "label": "Preview OK",
+                "note": "The captured preview does not show an obvious stop-token, control-token, or repetition failure."
+              }
+            },
+            {
+              "id": "decode-extended",
+              "label": "Long Coding Draft",
+              "short_label": "Long draft",
+              "prompt_mode": "chat",
+              "prompt": "Write an implementation plan for adding a stable benchmark preset to a local LLM CLI. Include the command shape, warmup policy, metrics to collect, failure handling, llama.cpp comparison, and how the site should display prefill, decode, latency, and overall prompt+decode throughput.",
+              "max_tokens": 256,
+              "notes": [
+                "Longer coding-plan generation to measure sustained decode"
+              ],
+              "zinc": {
+                "name": "ZINC",
+                "speculative_decoding": {
+                  "enabled": false
+                },
+                "prefill_timing_scope": "target-prefill",
+                "prompt_tokens": 91,
+                "prefill_tokens": 91,
+                "generated_tokens": 256,
+                "output_preview": "# Implementation Plan: Stable Benchmark Preset for a Local LLM CLI\n\n## 1. Command Shape\n\nThe benchmark command should be a subcommand of the existing CLI, designed for reproducibility and machine-readable output.\n\n```\nllm bench run [MODEL_PATH] [OPTIONS]\n```\n\n**Required arguments:**\n\n- `MODEL_PATH` — path to a GGUF model file or a HuggingFace model identifier.\n\n**Core options:**\n\n| Flag | Default | Purpose |\n|---|---|---|\n| `--preset <name>` | `stable` | Select a named benchmark preset (see §2) |\n| `--runs <n>` | `5` | Number of timed iterations per measurement |\n| `--warmup <n>` | `2` | Number of discarded warmup iterations |\n| `--prompt-file <path>` | built-in corpus | Path to a JSONL file of prompts |\n| `--max-tokens <n>` | `256` | Upper bound on generated tokens per run |\n| `--output <path>` | stdout | Write results to a JSON file |\n| `--format <fmt>` | `table` | Output format: `",
+                "prefill_ms": {
+                  "min": 53.189416,
+                  "max": 53.370954,
+                  "avg": 53.271905333333336,
+                  "median": 53.255346,
+                  "p95": 53.3593932,
+                  "stddev": 0.07503185990556692,
+                  "samples": [
+                    53.370954,
+                    53.189416,
+                    53.255346
+                  ]
+                },
+                "prefill_tps": {
+                  "min": 1705.047280961101,
+                  "max": 1710.8666882148132,
+                  "avg": 1708.220869410911,
+                  "median": 1708.7486390568188,
+                  "p95": 1710.6548832990138,
+                  "stddev": 2.404895118363876,
+                  "samples": [
+                    1705.047280961101,
+                    1710.8666882148132,
+                    1708.7486390568188
+                  ]
+                },
+                "decode_ms": {
+                  "min": 2215.9,
+                  "max": 2218.3,
+                  "avg": 2217.233333333333,
+                  "median": 2217.5,
+                  "p95": 2218.2200000000003,
+                  "stddev": 0.997775303139742,
+                  "samples": [
+                    2215.9,
+                    2217.5,
+                    2218.3
+                  ]
+                },
+                "decode_tps": {
+                  "min": 115.4,
+                  "max": 115.53,
+                  "avg": 115.46,
+                  "median": 115.45,
+                  "p95": 115.522,
+                  "stddev": 0.05354126134736156,
+                  "samples": [
+                    115.53,
+                    115.45,
+                    115.4
+                  ]
+                },
+                "ms_per_token": {
+                  "min": 8.7,
+                  "max": 8.7,
+                  "avg": 8.7,
+                  "median": 8.7,
+                  "p95": 8.7,
+                  "stddev": 0,
+                  "samples": [
+                    8.7,
+                    8.7,
+                    8.7
+                  ]
+                },
+                "total_latency_ms": {
+                  "min": 2482.370708000002,
+                  "max": 2496.8928339999984,
+                  "avg": 2488.726,
+                  "median": 2486.9144579999993,
+                  "p95": 2495.8949963999985,
+                  "stddev": 6.065437560652779,
+                  "samples": [
+                    2482.370708000002,
+                    2496.8928339999984,
+                    2486.9144579999993
+                  ]
+                },
+                "end_to_end_tps": {
+                  "min": 138.9727245298347,
+                  "max": 139.78572937624259,
+                  "avg": 139.4295953046609,
+                  "median": 139.5303320079054,
+                  "p95": 139.76018963940888,
+                  "stddev": 0.3394653959842438,
+                  "samples": [
+                    139.78572937624259,
+                    138.9727245298347,
+                    139.5303320079054
+                  ]
+                },
+                "host_load_1m": {
+                  "min": 10.09,
+                  "max": 10.33,
+                  "avg": 10.25,
+                  "median": 10.33,
+                  "p95": 10.33,
+                  "stddev": 0.1131370849898477,
+                  "samples": [
+                    10.09,
+                    10.33,
+                    10.33
+                  ]
+                }
+              },
+              "baseline": {
+                "name": "llama.cpp",
+                "speculative_decoding": {
+                  "enabled": false
+                },
+                "prompt_tokens": 91,
+                "prefill_tokens": 91,
+                "generated_tokens": 256,
+                "output_preview": "# Implementation Plan: Stable Benchmark Preset for a Local LLM CLI\n\n## 1. Command Shape\n\nThe benchmark command should be a subcommand of the existing CLI, designed for reproducibility and scripting:\n\n```\nllm bench run --preset stable --model <path-or-id> [--output json|csv|table] [--runs N] [--warmup-runs N] [--seed S] [--max-tokens N] [--prompt-file FILE]\n```\n\n**Preset definitions** live in a versioned TOML or YAML file shipped with the CLI (e.g., `presets/stable.toml`). The `stable` preset pins:\n\n- A fixed set of 5–8 prompts covering short (≤32 tokens), medium (~256 tokens), and long (~2048 tokens) input lengths.\n- `temperature: 0`, `top_k: 1`, `top_p: 1.0` — deterministic decoding to eliminate sampling variance.\n- `seed: 42` — fixed RNG seed for any stochastic backend behavior.\n- `max_tokens: 256` — uniform output length across prompts so decode throughput is comparable.\n- `batch_size: 1` —",
+                "prefill_ms": {
+                  "min": 125.975,
+                  "max": 137.032,
+                  "avg": 132.73800000000003,
+                  "median": 135.207,
+                  "p95": 136.8495,
+                  "stddev": 4.839854198905863,
+                  "samples": [
+                    125.975,
+                    135.207,
+                    137.032
+                  ]
+                },
+                "prefill_tps": {
+                  "min": 664.0784634246015,
+                  "max": 722.3655487199842,
+                  "avg": 686.4953627894832,
+                  "median": 673.0420762238642,
+                  "p95": 717.4332014703722,
+                  "stddev": 25.62666928052758,
+                  "samples": [
+                    722.3655487199842,
+                    673.0420762238642,
+                    664.0784634246015
+                  ]
+                },
+                "decode_ms": {
+                  "min": 3640.2216156862746,
+                  "max": 3642.4904784313726,
+                  "avg": 3641.466478431373,
+                  "median": 3641.687341176471,
+                  "p95": 3642.4101647058824,
+                  "stddev": 0.9393330269053025,
+                  "samples": [
+                    3640.2216156862746,
+                    3642.4904784313726,
+                    3641.687341176471
+                  ]
+                },
+                "decode_tps": {
+                  "min": 70.28158385474919,
+                  "max": 70.32538867877072,
+                  "avg": 70.30135209322543,
+                  "median": 70.2970837461564,
+                  "p95": 70.3225581855093,
+                  "stddev": 0.01813614699829624,
+                  "samples": [
+                    70.32538867877072,
+                    70.28158385474919,
+                    70.2970837461564
+                  ]
+                },
+                "ms_per_token": {
+                  "min": 14.21961568627451,
+                  "max": 14.22847843137255,
+                  "avg": 14.224478431372548,
+                  "median": 14.225341176470588,
+                  "p95": 14.228164705882353,
+                  "stddev": 0.0036692696363486987,
+                  "samples": [
+                    14.21961568627451,
+                    14.22847843137255,
+                    14.225341176470588
+                  ]
+                },
+                "total_latency_ms": {
+                  "min": 3932.939416999987,
+                  "max": 3980.896665999986,
+                  "avg": 3961.7303193333305,
+                  "median": 3971.354875000019,
+                  "p95": 3979.9424868999895,
+                  "stddev": 20.727574013824647,
+                  "samples": [
+                    3932.939416999987,
+                    3971.354875000019,
+                    3980.896665999986
+                  ]
+                },
+                "end_to_end_tps": {
+                  "min": 87.16629169595261,
+                  "max": 88.22917497790716,
+                  "avg": 87.59039626479544,
+                  "median": 87.37572212052652,
+                  "p95": 88.14382969216909,
+                  "stddev": 0.45970567317782346,
+                  "samples": [
+                    88.22917497790716,
+                    87.37572212052652,
+                    87.16629169595261
+                  ]
+                },
+                "host_load_1m": {
+                  "min": 11.35,
+                  "max": 12.6,
+                  "avg": 11.953333333333333,
+                  "median": 11.91,
+                  "p95": 12.530999999999999,
+                  "stddev": 0.5112294548982438,
+                  "samples": [
+                    12.6,
+                    11.91,
+                    11.35
+                  ]
+                }
+              },
+              "comparison": {
+                "baseline_name": "llama.cpp",
+                "zinc_prompt_tokens": 91,
+                "baseline_prompt_tokens": 91,
+                "prompt_token_delta": 0,
+                "prompt_parity": true,
+                "zinc_prompt_tps": 1708.7486390568188,
+                "baseline_prompt_tps": 673.0420762238642,
+                "zinc_decode_tps": 115.45,
+                "baseline_decode_tps": 70.2970837461564,
+                "zinc_total_latency_ms": 2486.9144579999993,
+                "baseline_total_latency_ms": 3971.354875000019,
+                "zinc_end_to_end_tps": 139.5303320079054,
+                "baseline_end_to_end_tps": 87.37572212052652,
+                "zinc_overall_tps": 152.8186353371113,
+                "baseline_overall_tps": 91.874426090488,
+                "zinc_overall_seconds": 2.270665480257254,
+                "baseline_overall_seconds": 3.7768943411764706,
+                "overall_basis": "phase_wall_time_v2",
+                "overall_comparable": true,
+                "overall_unavailable_reason": null,
+                "pct_of_baseline": 164.23156388235293,
+                "delta_tps": 45.1529162538436,
+                "delta_pct": 64.23156388235293,
+                "leader": "zinc",
+                "prompt_pct_of_baseline": 253.88437059445633,
+                "latency_pct_of_baseline": 62.62131026505122,
+                "latency_delta_ms": -1484.4404170000198,
+                "end_to_end_pct_of_baseline": 159.69004732852054,
+                "end_to_end_delta_tps": 52.15460988737888,
+                "overall_pct_of_baseline": 166.33424755937932,
+                "overall_delta_tps": 60.94420924662329
+              },
+              "output_quality": {
+                "tone": "positive",
+                "label": "Preview OK",
+                "note": "The captured preview does not show an obvious stop-token, control-token, or repetition failure."
+              }
+            }
+          ],
+          "server_context_tokens": 4096,
+          "server_kv_cache": {
+            "zinc": "f32",
+            "llama_cpp": "f32"
+          },
+          "zinc_context_options": {
+            "q8_attention_blas": "1",
+            "q8_attention_f16": "0",
+            "prefill_chunk": "4096",
+            "prompt_cache": "backend default"
+          },
+          "provenance": {
+            "zinc": {
+              "version": "v0.2.0-26-g0971d6527c0f",
+              "commit": "0971d6527c0fb99e21ffb70ff46a9ba3b3bb5450"
+            },
+            "llama_cpp": {
+              "binary": "llama-server",
+              "version": "1.1.1-dev",
+              "commit": "d3178706c",
+              "sha256": "4c3cc8ba43bae17803194a8f4f99726f5f367fd85284b8f74aa28edf0c8d876c"
+            }
+          },
+          "generated_at": "2026-12-11T01:11:50.225Z",
+          "gguf_sha256": "ba9bb68792a0fbe7217234c00dd7b81bd7254da29b19d282a0641cffbbf163a0",
+          "gguf_bytes": 32897838240
         }
       ],
       "provenance": {
@@ -14876,17 +16292,17 @@
       },
       "source": "tools/performance_suite.mjs",
       "summary": {
-        "fastest_model_id": "qwen35-9b-q4k-m",
-        "fastest_model_label": "Qwen 3.5 9B Q4_K_M",
-        "fastest_decode_tps": 91.92,
-        "benchmarked_models": 4,
-        "successful_models": 3,
-        "average_decode_tps": 68.89333333333333,
-        "average_prompt_tps": 1104.5552959311908,
-        "average_end_to_end_tps": 144.28959140122495,
-        "average_total_latency_ms": 2007.1635096877192,
-        "compared_models": 3,
-        "average_pct_of_llama": 112.73858014598568
+        "fastest_model_id": "qwen4-35b-a3b-q4k-m",
+        "fastest_model_label": "Qwen4 35B-A3B MoE Q4_K_M",
+        "fastest_decode_tps": 116.31,
+        "benchmarked_models": 5,
+        "successful_models": 4,
+        "average_decode_tps": 80.7475,
+        "average_prompt_tps": 1172.2930752282025,
+        "average_end_to_end_tps": 144.9561284456976,
+        "average_total_latency_ms": 1786.0693925157866,
+        "compared_models": 4,
+        "average_pct_of_llama": 122.2347265618001
       }
     },
     {
