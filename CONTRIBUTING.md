@@ -41,8 +41,10 @@ bun install --frozen-lockfile
 ./scripts/zig.sh build test --summary all
 ```
 
-The wrapper downloads and verifies the pinned compiler if necessary. On Linux,
-the build also compiles shaders. On macOS, it builds the Metal backend.
+The wrapper downloads and verifies the pinned compiler if necessary. Without
+`-Dbackend`, the build picks Metal on macOS, ROCm on x86_64 Linux when the ROCm
+development headers (HIP, hipRTC, hipBLAS, rocWMMA) are installed, and Vulkan
+otherwise. Vulkan builds also compile the GLSL shaders.
 
 ## Making changes
 

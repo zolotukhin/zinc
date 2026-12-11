@@ -72,7 +72,7 @@ zinc --model-id inkling-2-mini-q4-0 --context 4096 \
 **An existing app** can connect to `http://127.0.0.1:9090/v1` while the chat
 server is running. [API guide](https://zolotukhin.ai/zinc/docs/api/).
 
-[Vulkan and optional ROCm DSpark setup](docs/RUNNING_ZINC.md#inkling-2-mini-on-amd-rdna4).
+[ROCm setup and the optional DSpark drafter](docs/RUNNING_ZINC.md#inkling-2-mini-on-amd-rdna4).
 
 ZINC 0.2.0 for ROCm can serve **Qwen 3.8 27B** and **Muse Glimmer 30B**
 on the 16 GB RX 9070 XT with a 2,048-token context and one request slot.
@@ -86,11 +86,14 @@ For published archives, runtime requirements and verified installation/rollback,
 see [binary releases](https://zolotukhin.ai/zinc/docs/getting-started/) and
 [GitHub Releases](https://github.com/zolotukhin/zinc/releases).
 [Linux 0.2.0](https://github.com/zolotukhin/zinc/releases/tag/v0.2.0)
-is available for HIP/ROCm on AMD and Vulkan on Intel or as an AMD alternative.
-The published binaries passed all three GPU profiles and both clean-install checks.
+is available for HIP/ROCm on AMD and Vulkan on Intel. The Vulkan archive
+also runs on AMD as the legacy path.
+The 0.2.0 binaries passed that release's three GPU profiles (the R9700 on HIP
+and on Vulkan, and Intel Arc on Vulkan) and both clean-install checks. Later
+releases gate AMD on HIP only; AMD Vulkan is no longer release-tested.
 [Release validation](https://github.com/zolotukhin/zinc/releases/download/v0.2.0/validation.json).
-For AMD RDNA, use HIP/ROCm as the default path. Install the published Linux
-release without a source checkout:
+For AMD RDNA, use HIP/ROCm. Install the published Linux release without a
+source checkout:
 
 ```bash
 curl -fL https://github.com/zolotukhin/zinc/releases/download/v0.2.0/install.sh -o install.sh
@@ -124,17 +127,17 @@ You can also load an existing file with `-m /path/to/model.gguf`.
 
 ## Choose your GPU path
 
-| Hardware                   | Backend                    | Setup                                                                           |
-| -------------------------- | -------------------------- | ------------------------------------------------------------------------------- |
-| AMD Radeon RDNA3 / RDNA4   | **HIP / ROCm · preferred** | [HIP setup; R9700 (`gfx1201`) qualified](https://zolotukhin.ai/zinc/docs/rocm/) |
-| AMD Radeon                 | Vulkan · alternative       | [Linux Vulkan setup](https://zolotukhin.ai/zinc/docs/getting-started/)          |
-| Apple Silicon              | Metal · preview            | [macOS](https://zolotukhin.ai/zinc/docs/getting-started/#macos-apple-silicon)   |
-| Intel Arc Xe2 / Battlemage | Vulkan                     | [Intel guide](https://zolotukhin.ai/zinc/docs/intel-gpu-reference/)             |
-| NVIDIA RTX                 | CUDA · experimental        | [Requirements](https://zolotukhin.ai/zinc/docs/hardware-requirements/)          |
+| Hardware                   | Backend             | Setup                                                                           |
+| -------------------------- | ------------------- | ------------------------------------------------------------------------------- |
+| AMD Radeon RDNA3 / RDNA4   | **HIP / ROCm**      | [HIP setup; R9700 (`gfx1201`) qualified](https://zolotukhin.ai/zinc/docs/rocm/) |
+| Apple Silicon              | Metal · preview     | [macOS](https://zolotukhin.ai/zinc/docs/getting-started/#macos-apple-silicon)   |
+| Intel Arc Xe2 / Battlemage | Vulkan              | [Intel guide](https://zolotukhin.ai/zinc/docs/intel-gpu-reference/)             |
+| NVIDIA RTX                 | CUDA · experimental | [Requirements](https://zolotukhin.ai/zinc/docs/hardware-requirements/)          |
 
 Each binary contains one backend; there is no runtime switch or automatic
 fallback between HIP/ROCm and Vulkan. Other RDNA cards need their own runtime,
-model and memory checks. On Intel, or when choosing AMD Vulkan, install explicitly:
+model and memory checks. On Intel, install the Vulkan archive explicitly. On AMD,
+the same archive is the legacy Vulkan path:
 
 ```bash
 ZINC_VERSION=v0.2.0 ZINC_BACKEND=vulkan bash install.sh
@@ -206,9 +209,10 @@ cd zinc
 
 The source build writes `zig-out/bin/zinc` and runtime assets under
 `zig-out/share/zinc/`. Run that output directly, or add `"$PWD/zig-out/bin"`
-to PATH to use the `zinc` commands above. Linux source builds default to Vulkan;
-macOS defaults to Metal. See the [ROCm guide](docs/ROCM.md#build-from-source)
-for an explicit HIP build.
+to PATH to use the `zinc` commands above. Without `-Dbackend`, the build picks
+Metal on macOS, ROCm on x86_64 Linux when the ROCm development headers (HIP,
+hipRTC, hipBLAS, rocWMMA) are installed, and Vulkan otherwise. See the
+[ROCm guide](docs/ROCM.md#build-from-source) for ROCm build prerequisites.
 
 JavaScript tooling requires **Bun 1.4.4 or newer**, pinned in [`.bun-version`](.bun-version).
 Use `bun run format` to format changed files with `bun fmt`.

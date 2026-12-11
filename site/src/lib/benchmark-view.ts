@@ -78,6 +78,12 @@ export function backendLabel(target: BenchmarkRecord) {
   return labels[target.id] ?? target.methodology?.zinc_backend ?? 'Not recorded';
 }
 
+// ROCm is the AMD backend. AMD Vulkan results stay published from their last
+// recorded run under a legacy heading and are not re-measured.
+export function isLegacyTarget(target: BenchmarkRecord) {
+  return target.id.startsWith('rdna') && backendLabel(target) === 'Vulkan';
+}
+
 export function platformLabel(target: BenchmarkRecord) {
   if (target.id.startsWith('rdna')) return 'AMD Radeon';
   return (

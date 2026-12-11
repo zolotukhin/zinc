@@ -1,8 +1,8 @@
 # AMD HIP / ROCm setup
 
-HIP / ROCm is the preferred backend for AMD RDNA. Use the separate `rocm`
-archive and verify that the installed runtime supports your GPU target.
-Vulkan remains an alternative. For installation and the
+HIP / ROCm is the backend for AMD RDNA. Use the separate `rocm` archive and
+verify that the installed runtime supports your GPU target. The Vulkan archive
+still runs on AMD as the legacy path. For installation and the
 first prompt, follow [Getting Started](GETTING_STARTED.md). For serving and
 clients, follow [Run models and connect apps](RUNNING_ZINC.md#start-the-api).
 
@@ -214,7 +214,9 @@ installation must make the matching libraries available to the dynamic linker.
 ## Build from source
 
 Follow [Development prerequisites and backend builds](DEVELOPMENT.md#build).
-Set `ROCM_PATH` to the installed toolkit root when building. ZINC's ROCm
+Set `ROCM_PATH` to the installed toolkit root when building (default `/opt/rocm`).
+On x86_64 Linux, a build without `-Dbackend` selects ROCm when the HIP, hipRTC,
+hipBLAS and rocWMMA headers are found there. ZINC's ROCm
 backend shares loader/scheduler interfaces with CUDA but uses HIP, hipRTC and
 hipBLAS implementations. Internal kernels and tuning switches belong in the
 source reference and linked validation reports, not in the installation flow.

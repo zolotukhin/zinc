@@ -234,6 +234,7 @@ def policy(path=None):
     profiles = data["gpu_profiles"]
     require(len(profiles) == len({p["id"] for p in profiles}) > 0, "duplicate or empty GPU policy")
     require(all(p["target"] in ids for p in profiles), "unknown GPU artifact target")
+    require(all(type(p.get("legacy", False)) is bool for p in profiles), "GPU profile legacy flag must be a boolean")
     models = data["models"]
     model_ids = {m["id"] for m in models}
     require(len(model_ids) == len(models) > 0, "duplicate/empty model policy")

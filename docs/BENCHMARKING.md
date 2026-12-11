@@ -6,11 +6,12 @@ How to reproduce ZINC's published numbers, run an ad-hoc llama.cpp baseline, and
 
 The [benchmark dashboard](https://zolotukhin.ai/zinc/benchmarks/) renders the measurements in `site/src/data/zinc-performance.json`, collected by `tools/performance_suite.mjs`. Runs pair ZINC against llama.cpp on the same hardware and model file across four workloads: quick chat (`core`), coding review (`context-medium`), incident context (`context-long`), and long coding draft (`decode-extended`). Production is published with a manual Cloudflare Pages upload after validation; a push to `main` does not deploy it.
 
-The dashboard has separate ROCm and Vulkan views for the RX 9070 XT and Radeon
-AI PRO R9700. The RX 9070 XT rows cover Inkling 2 Mini, Qwen 3.5 9B, Qwen 3.8 27B,
-and Muse Glimmer 30B. The Vulkan view also includes the Qwen3 0.6B release
-qualification model. The table records the configured context and shows the
-failure reason when a model or workload cannot run. Each completed measurement
+The dashboard shows ROCm as the AMD results for the RX 9070 XT and Radeon AI PRO
+R9700; their AMD Vulkan views are kept in a Legacy Vulkan section. The RX 9070 XT
+rows cover Inkling 2 Mini, Qwen 3.5 9B, Qwen 3.8 27B, and Muse Glimmer 30B. The
+legacy Vulkan view also includes the Qwen3 0.6B release qualification model.
+The table records the configured context and shows the failure reason when a
+model or workload cannot run. Each completed measurement
 is the median of three requests after one warmup.
 
 The December 1 RX 9070 XT Vulkan rerun completed all four Muse Glimmer
@@ -32,7 +33,7 @@ Vulkan kernel timings, exact answers, and an 8K and 16K context check.
 
 ### Inspect a published result
 
-1. Select a platform and read **both backend labels**. AMD Vulkan and ROCm are separate targets. Open **Exact configuration & methodology** for the recorded build, llama.cpp device, linked source commits, binary checksum when available, and run policy.
+1. Select a platform and read **both backend labels**. ROCm is the AMD target; AMD Vulkan rows are a separate, legacy target. Open **Exact configuration & methodology** for the recorded build, llama.cpp device, linked source commits, binary checksum when available, and run policy.
 2. Select a workload. Expand a model's **Prompt, timings & source** for its user prompt, both engines' prompt/output counts, requested cap, sample counts, phase times, request latency, and model-specific source revisions. Model dates and revisions can differ within a partially refreshed target.
 3. Download the [published JSON](https://zolotukhin.ai/zinc/benchmarks.json) for individual samples, output previews, provenance, and MTP variants. The JSON is the same artifact used by the page. **Copy link to this view** preserves the backend, workload, and MTP setting.
 
@@ -66,13 +67,13 @@ directory. Clearing the slot occurs outside the timed request.
 Fast is only interesting if it is right, and ZINC agreeing with itself proves nothing: a Gemma 4 tokenizer that merged by score instead of rank, and a Vulkan gate/up kernel that skipped half of every Q4_K block, both stayed "token-identical" from run to run for months while the model read misspelled words and its hidden states drifted from the reference. Before publishing a model's numbers, or after any tokenizer or kernel change, run the parity check on the GPU machine with no server holding the GPU:
 
 ```bash
-zig build -Doptimize=ReleaseFast && zig build tokenize-tool -Doptimize=ReleaseFast
+zig build -Dbackend=vulkan -Doptimize=ReleaseFast && zig build tokenize-tool -Dbackend=vulkan -Doptimize=ReleaseFast
 tools/llama_parity.sh --zinc-dir zig-out --llama-dir <llama.cpp>/build/bin \
   --llama-args "--device <llama-device> -ngl 99" \
   --prompt-file <long prompt> <model.gguf>...
 ```
 
-It compares `zinc-tokenize` with `llama-tokenize --ids` over a built-in multilingual/code corpus, then lets llama-server render each chat prompt and has both engines greedily continue the identical text, comparing the first token and the continuation. Any difference exits non-zero. To localize a numeric difference, dump per-layer residuals with `ZINC_LAYER_DIAG_POS=<position>` (decode and the grouped Gemma prefill both support it) and compare them with `llama-eval-callback` rows (`l_out-N`, and stage tensors such as `attn_out-N`, `ffn_moe_out-N`).
+Build Vulkan explicitly: the script's first-token comparison reads the `ZINC_LOG_TOPK` log, which only the Vulkan backend emits. It compares `zinc-tokenize` with `llama-tokenize --ids` over a built-in multilingual/code corpus, then lets llama-server render each chat prompt and has both engines greedily continue the identical text, comparing the first token and the continuation. Any difference exits non-zero. To localize a numeric difference, dump per-layer residuals with `ZINC_LAYER_DIAG_POS=<position>` (decode and the grouped Gemma prefill both support it) and compare them with `llama-eval-callback` rows (`l_out-N`, and stage tensors such as `attn_out-N`, `ffn_moe_out-N`).
 
 Compare like with like: a ROCm ZINC row is measured against llama.cpp's HIP backend, a Vulkan row against llama.cpp's Vulkan backend, both from the same llama.cpp commit. Speculative decoding (NextN/MTP) is published as a separate variant; the headline bars compare both engines without it.
 
@@ -88,7 +89,7 @@ bun tools/performance_suite.mjs --target rdna --phase all --mtp off \
   --rdna-llama-device "${ZINC_RDNA_LLAMA_DEVICE:?Set the llama.cpp HIP device}" \
   --runs 3 --warmup 1 --no-site-write --output /tmp/zinc-rocm.json
 
-# AMD Vulkan, remote node from .env. Select the baseline device from
+# Legacy AMD Vulkan path, remote node from .env. Select the baseline device from
 # vulkaninfo and set ZINC_RDNA_LLAMA_DEVICE to that device's llama.cpp name.
 bun tools/performance_suite.mjs --target rdna --phase all --mtp off \
   --rdna-sync --rdna-build --rdna-start-llama --rdna-backend vulkan \
@@ -116,7 +117,7 @@ Defaults are 1 warmup + 3 measured runs per scenario; pass `--runs N --warmup M`
 
 The RDNA backend defaults to HIP / ROCm. `ZINC_RDNA_BACKEND` changes that default;
 an explicit `--rdna-backend` takes precedence. Use `--rdna-backend vulkan` for
-Vulkan investigations and pair it with the matching llama.cpp Vulkan backend.
+legacy AMD Vulkan investigations and pair it with the matching llama.cpp Vulkan backend.
 
 The run count, warmup count, timeout and RDNA device-index arguments require complete unsigned decimal safe integers. Leading zeroes are accepted. Fractions, exponents, signs, surrounding whitespace, suffixes and unsafe integers fail before a benchmark starts. Run count must be positive; the other three retain their existing zero behavior. The environment-based RDNA device selector follows the same validation.
 
@@ -407,14 +408,14 @@ rsync -az --delete --exclude '.zig-cache' --exclude 'zig-out' --exclude 'node_mo
   -e "ssh -p $ZINC_PORT" . $ZINC_USER@$ZINC_HOST:/root/zinc/
 
 # Build and run
-ssh -p $ZINC_PORT $ZINC_USER@$ZINC_HOST "cd /root/zinc && zig build -Doptimize=ReleaseFast && \
-  RADV_PERFTEST=coop_matrix ./zig-out/bin/zinc \
+ssh -p $ZINC_PORT $ZINC_USER@$ZINC_HOST "cd /root/zinc && zig build -Dbackend=rocm -Doptimize=ReleaseFast && \
+  ./zig-out/bin/zinc \
   -m /root/models/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf \
   --prompt 'The capital of France is'"
 
 # Key output lines:
-#   info(forward): Prefill complete: N tokens in X ms (Y tok/s)
-#   info(forward): Generated N tokens in X ms — Y tok/s (Z ms/tok)
+#   info(zinc): Prefill complete: N tokens in X ms (Y tok/s)
+#   info(zinc): Generated N tokens in X ms — Y tok/s (Z ms/tok)
 ```
 
 ## Measure ZINC (HTTP)
@@ -426,7 +427,7 @@ Caveats:
 1. Bench a clean node. Other `zinc`, `llama-server`, and `llama-cli` processes on the RDNA4 host contaminate latency and throughput.
 2. `POST /v1/chat/completions` is an end-user latency benchmark, not a pure decode-throughput benchmark. The chat route applies templates and stop handling, so many prompts stop after only a handful of tokens.
 3. Use `POST /v1/completions` for sustained HTTP decode throughput.
-4. ZINC server generation is still serialized. With `concurrency > 1`, aggregate throughput stays roughly flat while per-request latency grows because requests queue behind one active decode.
+4. ROCm batches decode across requests, except Gemma MoE and Inkling, which run one slot. Vulkan and Metal servers serialize generation: with `concurrency > 1`, aggregate throughput stays roughly flat while per-request latency grows because requests queue behind one active decode. Report aggregate throughput and per-request latency separately.
 
 Clean-server setup:
 
@@ -445,8 +446,8 @@ rsync -az --delete --exclude '.zig-cache' --exclude 'zig-out' --exclude 'node_mo
   -e "ssh -p $ZINC_PORT" . $ZINC_USER@$ZINC_HOST:/root/zinc/
 
 ssh -p $ZINC_PORT $ZINC_USER@$ZINC_HOST "\
-  cd /root/zinc && zig build -Doptimize=ReleaseFast && \
-  nohup env RADV_PERFTEST=coop_matrix ./zig-out/bin/zinc \
+  cd /root/zinc && zig build -Dbackend=rocm -Doptimize=ReleaseFast && \
+  nohup ./zig-out/bin/zinc \
     -m /root/models/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf \
     --port 9090 >/tmp/zinc_9090.log 2>&1 < /dev/null &"
 
@@ -484,7 +485,7 @@ Current numbers for every (target, model, scenario) combination live on the dash
 
 ## Hot-bench: per-kernel microbenchmarks
 
-Use the dedicated microbenchmark when whole-model decode says "MoE", "shared expert", or `ssm_delta_net` is hot and you need exact per-kernel numbers plus `RADV_DEBUG=shaderstats` feedback.
+Use the dedicated microbenchmark when whole-model decode says "MoE", "shared expert", or `ssm_delta_net` is hot and you need exact per-kernel numbers plus `RADV_DEBUG=shaderstats` feedback. Hot-bench measures the Vulkan kernels (the legacy AMD path), so build it with `-Dbackend=vulkan`; that build also compiles the SPIR-V shaders it loads.
 
 Caveat: hot-bench rotates across multiple buffer sets to reduce cache-hot bias, but treat its GB/s as a kernel-comparison signal, not a final whole-model DRAM bandwidth number.
 
@@ -493,7 +494,7 @@ source .env
 
 ssh -p $ZINC_PORT $ZINC_USER@$ZINC_HOST "\
   cd /root/zinc && \
-  zig build hot-bench -Doptimize=ReleaseFast -- \
+  zig build hot-bench -Dbackend=vulkan -Doptimize=ReleaseFast -- \
     --model /root/models/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf \
     --iterations 200 --warmup 25"
 ```
@@ -503,7 +504,7 @@ Single case + shader stats:
 ```bash
 ssh -p $ZINC_PORT $ZINC_USER@$ZINC_HOST "\
   cd /root/zinc && \
-  RADV_DEBUG=shaderstats zig build hot-bench -Doptimize=ReleaseFast -- \
+  RADV_DEBUG=shaderstats zig build hot-bench -Dbackend=vulkan -Doptimize=ReleaseFast -- \
     --model /root/models/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf \
     --case ssm_delta"
 ```

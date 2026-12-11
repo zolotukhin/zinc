@@ -5,6 +5,7 @@ import {
   aggregate,
   formatDate,
   hasMtpVariants,
+  isLegacyTarget,
   metric,
   overallRatio,
   phaseSeconds,
@@ -15,6 +16,13 @@ import {
   rowsFor,
   scenarioOrder,
 } from './benchmark-view';
+
+test('AMD Vulkan targets are legacy while ROCm, Intel Vulkan and other backends are current', () => {
+  const legacy = data.targets.filter((target) => isLegacyTarget(target)).map((target) => target.id);
+  expect(legacy.sort()).toEqual(['rdna', 'rdna-rx9070xt']);
+  for (const id of ['rdna-rocm', 'rdna-rx9070xt-rocm', 'intel', 'metal', 'cuda'])
+    expect(isLegacyTarget({ id, models: [] })).toBe(false);
+});
 
 test('MTP off selects the entire measured variant without changing the artifact', () => {
   const target = data.targets.find((target) => target.id === 'rdna-rocm')!;

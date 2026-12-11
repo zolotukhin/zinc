@@ -146,9 +146,7 @@ fn configureRocmModule(
     // ROCm backend — Linux + AMD only. The Zig compute/model layers reuse the
     // mature CUDA-side orchestration through its stable C ABI, while this shim
     // implements that ABI with HIP, hipRTC, and hipBLAS.
-    const rocm_home = b.graph.environ_map.get("ROCM_PATH") orelse
-        b.graph.environ_map.get("ROCM_HOME") orelse
-        "/opt/rocm";
+    const rocm_home = rocmHome(b);
     module.addCSourceFile(.{
         .file = b.path("src/rocm/rocm_shim.c"),
         .flags = &.{ "-std=c11", "-D__HIP_PLATFORM_AMD__=1" },
@@ -162,6 +160,47 @@ fn configureRocmModule(
     module.linkSystemLibrary("amdhip64", .{});
     module.linkSystemLibrary("hiprtc", .{});
     module.linkSystemLibrary("hipblas", .{});
+}
+
+fn rocmHome(b: *std.Build) []const u8 {
+    return b.graph.environ_map.get("ROCM_PATH") orelse
+        b.graph.environ_map.get("ROCM_HOME") orelse
+        "/opt/rocm";
+}
+
+/// True when this host has the HIP, hipRTC, hipBLAS and rocWMMA development
+/// headers that a ROCm build compiles against (the same set install.sh checks).
+fn rocmDevelopmentInstalled(b: *std.Build) bool {
+    // Configure stays cached until ROCm is installed or removed: each present
+    // header is watched, and each missing one through its closest existing
+    // directory. ROCM_PATH and ROCM_HOME are read when configure runs, like
+    // the -Dbackend=rocm include and library paths; the configure cache does
+    // not track them. Release, CI and benchmark builds pass -Dbackend.
+    const include = b.pathJoin(&.{ rocmHome(b), "include" });
+    var found = true;
+    for ([_][]const u8{ "hip/hip_runtime_api.h", "hip/hiprtc.h", "hipblas/hipblas.h", "rocwmma/rocwmma.hpp" }) |header| {
+        const path = b.pathJoin(&.{ include, header });
+        if (std.Io.Dir.accessAbsolute(b.graph.io, path, .{})) |_| {
+            b.dependOnFileMetadata(.{ .cwd_relative = path });
+        } else |_| {
+            found = false;
+            watchClosestDirectory(b, path);
+        }
+    }
+    return found;
+}
+
+/// Re-run configure when the missing `path` may have appeared. Watching the
+/// file itself would re-run configure on every build while it is absent, so
+/// watch its closest existing ancestor, whose entries change when the next
+/// missing component is created.
+fn watchClosestDirectory(b: *std.Build, path: []const u8) void {
+    var dir = std.fs.path.dirname(path);
+    while (dir) |candidate| : (dir = std.fs.path.dirname(candidate)) {
+        std.Io.Dir.accessAbsolute(b.graph.io, candidate, .{}) catch continue;
+        b.dependOnDirectoryMetadata(.{ .cwd_relative = candidate });
+        return;
+    }
 }
 
 fn resolveBunExe(b: *std.Build) []const u8 {
@@ -185,7 +224,7 @@ fn addBunDirToPath(b: *std.Build, run: *std.Build.Step.Run, bun_exe: []const u8)
 }
 
 pub fn build(b: *std.Build) void {
-    const requested_backend = b.option(Backend, "backend", "Select inference backend: auto, vulkan, metal, cuda, rocm, zinc_rt") orelse .auto;
+    const requested_backend = b.option(Backend, "backend", "Select inference backend: auto, vulkan, metal, cuda, rocm, zinc_rt. auto picks Metal on macOS, ROCm on x86_64 Linux with ROCm development headers installed, and Vulkan otherwise") orelse .auto;
     const target = b.standardTargetOptions(.{
         .default_target = if (requested_backend == .zinc_rt)
             .{ .cpu_model = .native }
@@ -211,7 +250,16 @@ pub fn build(b: *std.Build) void {
     const is_linux = target.result.os.tag == .linux;
     const is_macos = target.result.os.tag == .macos;
     const selected_backend: Backend = switch (requested_backend) {
-        .auto => if (is_macos) .metal else .vulkan,
+        // ROCm is the AMD backend; Vulkan remains the Intel path and the AMD
+        // legacy path. A host with ROCm's development headers is an AMD build
+        // machine, so it gets ROCm without a flag.
+        .auto => if (is_macos)
+            .metal
+        else if (is_linux and target.result.cpu.arch == .x86_64 and rocmDevelopmentInstalled(b)) rocm: {
+            // Say so, since the same checkout builds Vulkan on a host without ROCm.
+            std.log.info("-Dbackend=auto selected rocm: ROCm development headers are under {s}. Pass -Dbackend=vulkan to build Vulkan.", .{rocmHome(b)});
+            break :rocm .rocm;
+        } else .vulkan,
         else => requested_backend,
     };
 

@@ -3,15 +3,22 @@ export function initBenchmarks() {
   if (!root || root.dataset.initialized) return;
   root.dataset.initialized = 'true';
   const tabs = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-bench-target-tab]'));
+  // Current and legacy targets are separate tablists: each keeps one tab stop,
+  // and arrow keys move within the focused list.
+  const tabLists = Array.from(root.querySelectorAll<HTMLElement>('[role="tablist"]'))
+    .map((list) => tabs.filter((tab) => list.contains(tab)))
+    .filter((list) => list.length);
   const panels = Array.from(root.querySelectorAll<HTMLElement>('[data-bench-target-panel]'));
   const status = root.querySelector<HTMLElement>('[data-share-status]');
   let state = { target: tabs[0]?.dataset.benchTargetTab ?? '', workload: 'core', mtp: 'off' };
 
   function render() {
-    for (const tab of tabs) {
-      const active = tab.dataset.benchTargetTab === state.target;
-      tab.setAttribute('aria-selected', String(active));
-      tab.tabIndex = active ? 0 : -1;
+    for (const list of tabLists) {
+      const stop = list.find((tab) => tab.dataset.benchTargetTab === state.target) ?? list[0];
+      for (const tab of list) {
+        tab.setAttribute('aria-selected', String(tab.dataset.benchTargetTab === state.target));
+        tab.tabIndex = tab === stop ? 0 : -1;
+      }
     }
     for (const panel of panels) {
       panel.hidden = panel.dataset.benchTargetPanel !== state.target;
@@ -76,33 +83,35 @@ export function initBenchmarks() {
     if (status) status.textContent = '';
   }
 
-  tabs.forEach((tab, index) => {
-    tab.addEventListener('click', () => select({ target: tab.dataset.benchTargetTab! }));
-    tab.addEventListener('keydown', (event) => {
-      let next: number;
-      switch (event.key) {
-        case 'ArrowRight':
-        case 'ArrowDown':
-          next = (index + 1) % tabs.length;
-          break;
-        case 'ArrowLeft':
-        case 'ArrowUp':
-          next = (index + tabs.length - 1) % tabs.length;
-          break;
-        case 'Home':
-          next = 0;
-          break;
-        case 'End':
-          next = tabs.length - 1;
-          break;
-        default:
-          return;
-      }
-      event.preventDefault();
-      tabs[next].focus();
-      select({ target: tabs[next].dataset.benchTargetTab! });
+  for (const list of tabLists) {
+    list.forEach((tab, index) => {
+      tab.addEventListener('click', () => select({ target: tab.dataset.benchTargetTab! }));
+      tab.addEventListener('keydown', (event) => {
+        let next: number;
+        switch (event.key) {
+          case 'ArrowRight':
+          case 'ArrowDown':
+            next = (index + 1) % list.length;
+            break;
+          case 'ArrowLeft':
+          case 'ArrowUp':
+            next = (index + list.length - 1) % list.length;
+            break;
+          case 'Home':
+            next = 0;
+            break;
+          case 'End':
+            next = list.length - 1;
+            break;
+          default:
+            return;
+        }
+        event.preventDefault();
+        list[next].focus();
+        select({ target: list[next].dataset.benchTargetTab! });
+      });
     });
-  });
+  }
 
   for (const panel of panels) {
     for (const button of panel.querySelectorAll<HTMLButtonElement>('[data-bench-scenario]')) {

@@ -17,8 +17,8 @@ and [OpenCode](/zinc/docs/opencode/).
 ## Backend coverage
 
 Each executable contains one backend. Check `zinc --version` before selecting
-an interface or copying server settings. HIP / ROCm is the preferred AMD RDNA
-path; Vulkan serves Intel and provides an AMD alternative. Metal is a macOS
+an interface or copying server settings. HIP / ROCm is the AMD RDNA backend;
+Vulkan serves Intel Arc and remains the legacy AMD path. Metal is a macOS
 preview, and CUDA is experimental. The table describes Linux 0.1.2 and the
 current Metal preview and experimental CUDA builds.
 

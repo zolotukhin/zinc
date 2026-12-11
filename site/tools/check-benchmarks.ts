@@ -220,20 +220,35 @@ try {
   await page.goto(`${base}/zinc/benchmarks/?workload=invalid&mtp=invalid#invalid`);
   await page.waitForSelector('[data-benchmarks][data-initialized="true"]');
   assert.equal(await page.locator('[data-bench-target-panel]:visible').count(), 1);
-  const firstTab = page.locator('[data-bench-target-tab]').first();
-  await firstTab.focus();
+  // Current targets and legacy AMD Vulkan targets are separate tablists: arrow
+  // keys stay inside the focused list, and each list keeps one tab stop.
+  const tabLists = page.locator('[role="tablist"]');
+  assert.equal(await tabLists.count(), 2);
+  const currentTabs = tabLists.first().locator('[data-bench-target-tab]');
+  const legacyTabs = page.locator('.legacy-tabs [data-bench-target-tab]');
+  await currentTabs.first().focus();
   await page.keyboard.press('End');
-  assert.equal(
-    await page.locator('[data-bench-target-tab]').last().getAttribute('aria-selected'),
-    'true',
-  );
+  assert.equal(await currentTabs.last().getAttribute('aria-selected'), 'true');
   await page.keyboard.press('Home');
   await page.keyboard.press('ArrowRight');
-  assert.equal(
-    await page.locator('[data-bench-target-tab]').nth(1).getAttribute('aria-selected'),
-    'true',
+  assert.equal(await currentTabs.nth(1).getAttribute('aria-selected'), 'true');
+  for (const list of await tabLists.all())
+    assert.equal(await list.locator('[data-bench-target-tab][tabindex="0"]').count(), 1);
+  assert.deepEqual(
+    await legacyTabs.evaluateAll((tabs) =>
+      tabs.map((tab) => tab.getAttribute('data-bench-target-tab')),
+    ),
+    ['rdna', 'rdna-rx9070xt'],
   );
-  assert.equal(await page.locator('[data-bench-target-tab][tabindex="0"]').count(), 1);
+  await legacyTabs.first().focus();
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await legacyTabs.nth(1).getAttribute('aria-selected'), 'true');
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await legacyTabs.first().getAttribute('aria-selected'), 'true');
+  assert.match(
+    await page.locator('[data-bench-target-panel="rdna"]').innerText(),
+    /Legacy AMD path/,
+  );
 
   // Every internal resource link resolves, including the rendered guide.
   const localLinks = await page

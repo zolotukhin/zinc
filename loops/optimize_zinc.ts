@@ -5,7 +5,7 @@
  * Iteratively builds, deploys, and improves the ZINC inference engine on an
  * RDNA4 test node. Each cycle:
  *   1. rsync source to remote node
- *   2. Build (./scripts/zig.sh build -Doptimize=ReleaseFast)
+ *   2. Build (./scripts/zig.sh build -Dbackend=vulkan -Doptimize=ReleaseFast)
  *   3. Run (zinc --prompt ...)
  *   4. Analyze output (build errors? runtime crash? tok/s?)
  *   5. Spawn AI agent to make ONE fix or optimization
@@ -573,7 +573,7 @@ async function remoteBuild(): Promise<{ exitCode: number; output: string }> {
       '-o',
       'StrictHostKeyChecking=no',
       `${ZINC_USER}@${ZINC_HOST}`,
-      `cd ${REMOTE_ZINC_DIR} && ./scripts/zig.sh build -Doptimize=ReleaseFast 2>&1`,
+      `cd ${REMOTE_ZINC_DIR} && ./scripts/zig.sh build -Dbackend=vulkan -Doptimize=ReleaseFast 2>&1`,
     ],
     { streamOutput: true, timeout: 300_000 },
   );
@@ -591,7 +591,7 @@ async function remoteTest(): Promise<{ passed: boolean; output: string }> {
       '-o',
       'StrictHostKeyChecking=no',
       `${ZINC_USER}@${ZINC_HOST}`,
-      `cd ${REMOTE_ZINC_DIR} && ./scripts/zig.sh build test --summary all 2>&1`,
+      `cd ${REMOTE_ZINC_DIR} && ./scripts/zig.sh build test -Dbackend=vulkan --summary all 2>&1`,
     ],
     { streamOutput: false, timeout: 120_000 },
   );

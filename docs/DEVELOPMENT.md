@@ -16,7 +16,7 @@ requirements for the published Linux binary.
 | **Bun**             | 1.4.4 minimum         | TypeScript tests, package management, site scripts, and `bun fmt`             |
 | **glslc**           | Current LunarG SDK    | Shader compiler with `GL_EXT_integer_dot_product` support (Linux Vulkan only) |
 | **ROCm**            | Validated 7.2.4 stack | HIP/hipRTC/hipBLAS development files and rocWMMA headers (Linux ROCm only)    |
-| **Vulkan SDK**      | 1.3+                  | Runtime for AMD and Intel Arc GPU dispatch (Linux only)                       |
+| **Vulkan SDK**      | 1.3+                  | Runtime for Intel Arc and legacy AMD GPU dispatch (Linux only)                |
 | **Xcode CLI Tools** | Latest                | Metal compiler and frameworks (macOS only)                                    |
 
 On macOS (Apple Silicon):
@@ -26,7 +26,7 @@ brew install bun
 xcode-select --install
 ```
 
-On Linux with Vulkan (AMD or Intel Arc GPU):
+On Linux with Vulkan (Intel Arc, or the legacy AMD path):
 
 ```bash
 # Zig 0.17.1 is selected and downloaded by scripts/zig.sh when needed.
@@ -51,17 +51,19 @@ cd zinc
 The binary lands at `./zig-out/bin/zinc`. That is the source-build output path;
 published installations expose the `zinc` command and need no compiler or checkout.
 Use `zinc` in user-facing examples, and reserve `./zig-out/bin/zinc` for explicit
-source-build, debugging and benchmark workflows. For AMD RDNA, prefer HIP / ROCm:
-install the [HIP prerequisites](/zinc/docs/rocm/) and select it explicitly:
+source-build, debugging and benchmark workflows. For AMD RDNA, use HIP / ROCm:
+install the [HIP prerequisites](/zinc/docs/rocm/) and build it (on x86_64 Linux
+with those headers installed, an unqualified build also selects ROCm):
 
 ```bash
 ROCM_PATH=/opt/rocm ./scripts/zig.sh build -Dbackend=rocm -Doptimize=ReleaseFast
 ```
 
-For Intel Arc or the AMD Vulkan alternative, use
+For Intel Arc, or the legacy Vulkan path on AMD, use
 `./scripts/zig.sh build -Dbackend=vulkan -Doptimize=ReleaseFast`.
-An unqualified Linux build still selects Vulkan for hardware-independent build
-hosts; it compiles `src/shaders/*.comp` into SPIR-V. macOS uses Metal.
+Without `-Dbackend`, the build picks Metal on macOS, ROCm on x86_64 Linux when
+the ROCm development headers (HIP, hipRTC, hipBLAS, rocWMMA) are installed, and
+Vulkan otherwise. Vulkan builds compile `src/shaders/*.comp` into SPIR-V.
 
 Each executable contains one backend. ROCm/CUDA compile embedded native kernels
 at runtime; they do not use Vulkan shaders, `glslc`, or `RADV_PERFTEST`.
@@ -181,7 +183,7 @@ From `site/`, run `bun install --frozen-lockfile` and `bun run build`.
 | `ZINC_BATCHED_PREFILL=0`    | Disable RDNA batched prefill; useful for isolating regressions    |
 | `ZINC_FA_SPLIT_K=<n>`       | Override the scalar flash-attention split-K count                 |
 | `ZINC_TOOL_CALLING=0`       | Disable OpenAI-compatible tool calling on `/v1/chat/completions`  |
-| `RADV_PERFTEST=coop_matrix` | Enable cooperative matrix on RDNA4 (recommended)                  |
+| `RADV_PERFTEST=coop_matrix` | Enable cooperative matrix on RDNA4 (legacy AMD Vulkan path)       |
 | `RADV_DEBUG=shaders`        | Dump compiled Vulkan shaders                                      |
 | `RADV_DEBUG=shaderstats`    | Show VGPR/occupancy/spill stats                                   |
 
@@ -273,8 +275,9 @@ Use the RDNA suite's server-vs-server path for headline comparisons. One-shot CL
 ### Hot decode kernel microbenchmarks
 
 ```bash
-# Measure individual GPU kernel performance
-./scripts/zig.sh build hot-bench -Doptimize=ReleaseFast
+# Measure individual Vulkan kernel performance (Intel Arc or the legacy AMD path).
+# A Vulkan build also compiles the SPIR-V shaders hot-bench loads.
+./scripts/zig.sh build hot-bench -Dbackend=vulkan -Doptimize=ReleaseFast
 ./zig-out/bin/zinc-hot-bench --shader-dir zig-out/share/zinc/shaders
 ```
 

@@ -58,10 +58,10 @@ bun tools/performance_suite.mjs \
   --runs 3 --warmup 1 --no-site-write --output /tmp/zinc-rdna-suite.json
 ```
 
-HIP / ROCm is the default RDNA comparison. For the historical Vulkan reference
-or a Vulkan investigation, explicitly select `--rdna-backend vulkan` and use
-the matching llama.cpp backend. The source-level Vulkan diagnostics below
-remain specific to that backend.
+HIP / ROCm is the RDNA comparison. Vulkan on AMD is the legacy path: for the
+historical Vulkan reference or a Vulkan investigation, explicitly select
+`--rdna-backend vulkan` and use the matching llama.cpp backend. The source-level
+Vulkan diagnostics below remain specific to that backend.
 
 For HTTP latency diagnostics, run the following as one shell command **on the
 remote node**, with `ZINC_WORKDIR` and `ZINC_MODEL` set to your checkout and GGUF.
@@ -77,7 +77,7 @@ for name in zinc llama-server llama-cli llama-bench; do
   fi
 done
 cd "${ZINC_WORKDIR:?Set your remote checkout}"
-./scripts/zig.sh build -Doptimize=ReleaseFast
+./scripts/zig.sh build -Dbackend=rocm -Doptimize=ReleaseFast
 server_pid=
 cleanup() {
   if [ -n "$server_pid" ]; then
@@ -89,7 +89,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-RADV_PERFTEST=coop_matrix ./zig-out/bin/zinc \
+./zig-out/bin/zinc \
   -m "${ZINC_MODEL:?Set your remote GGUF path}" --port 9090 \
   > /tmp/zinc-api-benchmark.log 2>&1 &
 server_pid=$!
@@ -114,7 +114,9 @@ separately. A one-shot CLI run is a diagnostic, not a server comparison.
 
 Use the dedicated microbenchmark when whole-model decode says “MoE”, “shared
 expert”, or `ssm_delta_net` is hot and you need exact per-kernel numbers plus
-`RADV_DEBUG=shaderstats` feedback.
+`RADV_DEBUG=shaderstats` feedback. Hot-bench measures the Vulkan kernels (the legacy AMD
+path); build it with `-Dbackend=vulkan`, which also compiles the SPIR-V shaders
+it loads.
 
 Important caveat:
 
@@ -128,7 +130,7 @@ source .env
 
 ssh -p $ZINC_PORT $ZINC_USER@$ZINC_HOST "\
   cd \"${ZINC_WORKDIR:?Set ZINC_WORKDIR}\" && \
-  ./scripts/zig.sh build hot-bench -Doptimize=ReleaseFast -- \
+  ./scripts/zig.sh build hot-bench -Dbackend=vulkan -Doptimize=ReleaseFast -- \
     --model model.gguf \
     --iterations 200 --warmup 25"
 ```
@@ -140,19 +142,19 @@ source .env
 
 ssh -p $ZINC_PORT $ZINC_USER@$ZINC_HOST "\
   cd \"${ZINC_WORKDIR:?Set ZINC_WORKDIR}\" && \
-  ./scripts/zig.sh build hot-bench -Doptimize=ReleaseFast -- \
+  ./scripts/zig.sh build hot-bench -Dbackend=vulkan -Doptimize=ReleaseFast -- \
     --model model.gguf \
     --case q8_router"
 
 ssh -p $ZINC_PORT $ZINC_USER@$ZINC_HOST "\
   cd \"${ZINC_WORKDIR:?Set ZINC_WORKDIR}\" && \
-  ./scripts/zig.sh build hot-bench -Doptimize=ReleaseFast -- \
+  ./scripts/zig.sh build hot-bench -Dbackend=vulkan -Doptimize=ReleaseFast -- \
     --model model.gguf \
     --case q8_shared_gate_up"
 
 ssh -p $ZINC_PORT $ZINC_USER@$ZINC_HOST "\
   cd \"${ZINC_WORKDIR:?Set ZINC_WORKDIR}\" && \
-  RADV_DEBUG=shaderstats ./scripts/zig.sh build hot-bench -Doptimize=ReleaseFast -- \
+  RADV_DEBUG=shaderstats ./scripts/zig.sh build hot-bench -Dbackend=vulkan -Doptimize=ReleaseFast -- \
     --model model.gguf \
     --case ssm_delta"
 ```

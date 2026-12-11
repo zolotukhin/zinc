@@ -113,7 +113,7 @@ export const topicHubs: TopicHub[] = [
     faqs: [
       { question: 'Can OpenClaw use a local model served by ZINC?', answer: 'Yes. The OpenClaw setup guide connects a dedicated client configuration to ZINC’s OpenAI-compatible chat API. Run the helper check with your loaded model before submitting a task.' },
       { question: 'Do I need a ZINC source checkout?', answer: 'No. Install the published Linux binary for your backend and download the standalone OpenClaw helper. Features marked Development in the guides require a newer source build.' },
-      { question: 'Can I use an AMD GPU without CUDA?', answer: 'Yes. ZINC provides Vulkan and ROCm backends for AMD. OpenClaw talks to the API; choose the GPU runtime and driver requirements documented for your backend.' },
+      { question: 'Can I use an AMD GPU without CUDA?', answer: 'Yes. ZINC runs on AMD with its native HIP / ROCm backend. OpenClaw talks to the API; follow the ROCm runtime and driver requirements in the setup guide.' },
       { question: 'Does a successful connection prove the model can finish a task?', answer: 'No. Configuration, health and model discovery checks establish a working connection. Use the recorded acceptance results as a starting point and verify your own task outcomes independently.' },
     ],
   },
@@ -299,14 +299,14 @@ export const topicHubs: TopicHub[] = [
     keywords: 'Inkling 2 Mini, Inkling 2 Mini AMD, Inkling 2 Mini RX 9070 XT, Inkling 2 Mini R9700, Inkling 2 Mini GGUF, Inkling 2 Mini ROCm, Inkling 2 Mini Vulkan, Inkling 2 Mini DSpark',
     summary: 'Run Thinking Machines Lab’s Inkling 2 Mini on AMD RDNA4. See same-checkpoint prefill and decode comparisons with llama.cpp, plus context tests on the 16 GB RX 9070 XT and 32 GB Radeon AI PRO R9700.',
     updated: '2026-11-27',
-    practicalAnswer: 'Build ZINC for Linux and pull the managed model inkling-2-mini-q4-0. Start with one request slot and a 4,096-token context on either card. Use ROCm for the fastest measured ZINC decode. The setup guide also covers Vulkan.',
+    practicalAnswer: 'Build ZINC for Linux and pull the managed model inkling-2-mini-q4-0. Start with one request slot and a 4,096-token context on either card. Use ROCm, the AMD backend, which also had the fastest measured ZINC decode.',
     bestUse: 'Start here to choose a context budget, run the pinned GGUF, or compare ZINC and llama.cpp on the same AMD card.',
     status: [
       { label: 'Radeon RX 9070 XT', detail: 'The 16 GB card ran the 13.9 GiB Q4_0 checkpoint and a Q8_0 DSpark drafter at a 4,096-token context. A separate DSpark memory probe left 271 MiB free.' },
       { label: 'Radeon AI PRO R9700', detail: 'The 32 GB card recovered all three planted codes from a 62,591-token prompt in a 65,536-token window. Prefill took about 255 seconds.' },
     ],
     actionPlan: [
-      { label: 'Build ZINC with Inkling support', detail: 'Follow the AMD setup guide to build the ROCm or Vulkan backend and pull the checksum-pinned GGUF.' },
+      { label: 'Build ZINC with Inkling support', detail: 'Follow the AMD setup guide to build the ROCm backend and pull the checksum-pinned GGUF.' },
       { label: 'Start with a 4K window', detail: 'Use one request slot and verify a complete response before increasing context or trying the experimental DSpark path.' },
     ],
     checklist: [
@@ -545,7 +545,7 @@ export const topicHubs: TopicHub[] = [
       {
         title: 'Install ZINC',
         href: '/zinc/docs/getting-started/',
-        description: 'Choose the Linux Vulkan or ROCm package; check driver requirements and the separate Metal preview status.',
+        description: 'Choose the Linux ROCm package for AMD or the Vulkan package for Intel Arc; check driver requirements and the separate Metal preview status.',
       },
       {
         title: 'Connect a coding agent',
@@ -591,15 +591,15 @@ export const topicHubs: TopicHub[] = [
     slug: 'amd-rdna4-llm-inference',
     title: 'AMD RDNA4 LLM Inference',
     shortTitle: 'AMD RDNA4',
-    description: 'A practical guide to local LLM inference on AMD RDNA4 GPUs: R9700, RX 9070 XT, Vulkan, ROCm, llama.cpp comparisons, prefill, decode, and ZINC.',
+    description: 'A practical guide to local LLM inference on AMD RDNA4 GPUs: R9700, RX 9070 XT, HIP / ROCm, llama.cpp comparisons, prefill, decode, and ZINC.',
     keywords: 'AMD RDNA4 LLM inference, Radeon AI PRO R9700 inference, RX 9070 XT LLM, AMD GPU local LLM, Vulkan LLM inference, ROCm HIP inference, llama.cpp RDNA4',
-    summary: 'Start with native HIP / ROCm for AMD RDNA4; Vulkan is an alternative. Stable qualification covers the R9700.',
-    practicalAnswer: 'For local LLM inference on AMD RDNA4, HIP / ROCm is the preferred ZINC path, with native AMD kernels and a qualified R9700 stack. Vulkan remains an alternative. Other cards need their own runtime and model checks. Compare decode and prefill separately: decode is mostly memory and scheduling, while prefill needs batched kernels and model-aware tiling.',
-    bestUse: 'Use this page for readers choosing AMD hardware or validating whether Vulkan local inference is real on RDNA4. The page should answer the hardware, driver, benchmark, and baseline questions before sending them to deep posts.',
+    summary: 'Use native HIP / ROCm for AMD RDNA4; Vulkan is the legacy AMD path. Stable qualification covers the R9700.',
+    practicalAnswer: 'For local LLM inference on AMD RDNA4, HIP / ROCm is the ZINC path, with native AMD kernels and a qualified R9700 stack. Vulkan remains available only as the legacy AMD path. Other cards need their own runtime and model checks. Compare decode and prefill separately: decode is mostly memory and scheduling, while prefill needs batched kernels and model-aware tiling.',
+    bestUse: 'Use this page for readers choosing AMD hardware or validating whether local inference is real on RDNA4. The page should answer the hardware, driver, benchmark, and baseline questions before sending them to deep posts.',
     status: [
       {
         label: 'Best current answer',
-        detail: 'RDNA4 local inference is real through both Vulkan and ROCm. The practical question is which backend, memory class, and driver stack best fit the workload.',
+        detail: 'RDNA4 local inference is real through native HIP / ROCm. The practical question is which memory class and ROCm stack best fit the workload.',
       },
       {
         label: 'Reader problem',
@@ -631,7 +631,7 @@ export const topicHubs: TopicHub[] = [
     checklist: [
       {
         label: 'Record the exact GPU',
-        detail: 'Name the card, VRAM, driver, Mesa version, and Vulkan device. RDNA4 is not a single performance number.',
+        detail: 'Name the card, VRAM, backend, ROCm or driver version, and device. RDNA4 is not a single performance number.',
       },
       {
         label: 'Clean the node',
@@ -693,7 +693,7 @@ export const topicHubs: TopicHub[] = [
       },
     ],
     whatMatters: [
-      'RDNA4 can run useful local LLMs through either ZINC Vulkan or ZINC ROCm, with each backend measured independently.',
+      'RDNA4 can run useful local LLMs through the ZINC HIP / ROCm backend; legacy Vulkan results are measured and reported separately.',
       'The R9700 is the strongest ZINC tuning target because 32 GB VRAM changes which Qwen and Gemma models fit.',
       'Prefill and decode are different workloads; a fast decode loop does not imply fast time-to-first-token.',
       'llama.cpp is the comparison baseline, while ZINC maintains dedicated AMD kernels for its supported backends.',
@@ -727,7 +727,7 @@ export const topicHubs: TopicHub[] = [
     ],
     docs: [
       {
-        title: 'Run LLMs on AMD GPUs with ROCm or Vulkan',
+        title: 'Run LLMs on AMD GPUs with ROCm',
         href: '/zinc/docs/getting-started/',
         description: 'The fastest path from clone to local AMD, Intel Arc, or Apple Silicon inference.',
       },
@@ -751,7 +751,7 @@ export const topicHubs: TopicHub[] = [
     faqs: [
       {
         question: 'Should I use ROCm or Vulkan on AMD RDNA4?',
-        answer: 'Both are supported ZINC backends. ROCm is the primary Radeon path, using HIP with dedicated gfx1201 kernels, and it posts by far the widest prompt-processing margins; Vulkan needs no ROCm install and currently generates tokens faster on several models. Compare the separate backend tabs for the model and phase you care about.',
+        answer: 'Use ROCm. It is the ZINC backend for Radeon GPUs, using HIP with dedicated gfx1201 kernels. Vulkan still runs on AMD as the legacy path, and its AMD results are kept in a separate Legacy Vulkan section of the benchmark page.',
       },
       {
         question: 'Which RDNA4 GPU is the best target for ZINC?',

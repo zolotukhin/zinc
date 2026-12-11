@@ -8,7 +8,7 @@ import benchmarkData from '../../data/zinc-performance.json';
 import inklingPrefill from '../../data/inkling-rx9070xt-prefill.json';
 import {
   aggregate, backendLabel, barWidth, formatDate, formatNumber, formatRatio,
-  hasMtpVariants, metric, overallRatio, phaseSeconds, platformLabel, promptParity,
+  hasMtpVariants, isLegacyTarget, metric, overallRatio, phaseSeconds, platformLabel, promptParity,
   qualityStatus, rateRatio, rowNotes, rowsFor, sampleCount, scenarioNames, scenarioOrder, speculationPair, prefillTimingsMatch,
   scenarios, sourceUrl,
 } from '../../lib/benchmark-view';
@@ -17,9 +17,15 @@ interface Props { pagePath?: string; canonicalPath?: string; }
 const { canonicalPath = '/zinc/benchmarks/' } = Astro.props;
 const siteUrl = Astro.site?.toString().replace(/\/$/, '') ?? 'https://zolotukhin.ai';
 const breadcrumbItems = [{ name: 'Home', href: '/' }, { name: 'ZINC', href: '/zinc/' }, { name: 'Benchmarks' }];
-const order = ['rdna-rocm', 'rdna-rx9070xt-rocm', 'rdna', 'rdna-rx9070xt', 'intel', 'metal', 'cuda'];
+const order = ['rdna-rocm', 'rdna-rx9070xt-rocm', 'intel', 'metal', 'cuda', 'rdna', 'rdna-rx9070xt'];
 const rank = (id: string) => order.includes(id) ? order.indexOf(id) : order.length;
 const targets = ([...benchmarkData.targets] as BenchmarkRecord[]).sort((a, b) => rank(a.id) - rank(b.id));
+// ROCm is the AMD backend; AMD Vulkan tabs sit in their own legacy group.
+const tabGroups = [
+  { legacy: false, list: targets.filter((target) => !isLegacyTarget(target)) },
+  { legacy: true, list: targets.filter((target) => isLegacyTarget(target)) },
+].filter((group) => group.list.length);
+const defaultTarget = tabGroups[0]?.list[0]?.id;
 const measurementDates = targets.flatMap((target) => [target.generated_at, ...target.models.flatMap((model) => [model.generated_at, ...scenarios(model).flatMap((scenario) => [scenario.measured_at, ...Object.values(scenario.variants ?? {}).map((variant: any) => variant.measured_at)])])]).filter((value) => value && Number.isFinite(Date.parse(value))).sort((a, b) => Date.parse(b) - Date.parse(a));
 const latestMeasurement = measurementDates[0];
 const modifiedAt = [benchmarkData.generated_at, benchmarkData.correctness_review?.reviewed_at, benchmarkData.comparison_policy_review?.inkling_rocm_prefill?.reviewed_at].filter((value) => value && Number.isFinite(Date.parse(value))).sort((a, b) => Date.parse(b) - Date.parse(a))[0];
@@ -117,20 +123,34 @@ const jsonLd = {
 
     <section class="platform-picker" aria-labelledby="platform-heading">
       <div class="section-heading"><span class="step">01</span><h2 id="platform-heading">Choose a platform &amp; backend</h2></div>
-      <div class="target-tabs" role="tablist" aria-label="Benchmark platform and backend">
-        {targets.map((target, index) => {
-          const coverage = aggregate(rowsFor(target, 'core', 'off'));
-          return (
-          <button type="button" role="tab" id={`tab-${target.id}`} aria-controls={target.id}
-            aria-selected={index === 0 ? 'true' : 'false'} tabindex={index === 0 ? 0 : -1}
-            class:list={['target-tab', { active: index === 0 }]} data-bench-target-tab={target.id}>
-            <span class="tab-identity">{platformLabel(target)} <b class={`backend-badge ${target.id}`}>{backendLabel(target)}</b></span>
-            <span class="tab-gpu">{target.machine?.gpu ?? 'GPU not recorded'}</span>
-            <span class="tab-date">{formatDate(target.generated_at)}</span>
-            <span class="tab-coverage">Quick chat: {coverage.comparable}/{coverage.total} comparable{hasMtpVariants(target) ? ' · Drafting off' : ''}</span>
-          </button>
-        );})}
-      </div>
+      {tabGroups.map((group) => (
+        <Fragment>
+          {group.legacy && (
+            <div class="legacy-group">
+              <h3 id="legacy-tabs-heading">Legacy Vulkan on AMD</h3>
+              <p>ROCm is the AMD backend. These Vulkan results are kept from their last recorded run and are not re-measured.</p>
+            </div>
+          )}
+          <div class:list={['target-tabs', { 'legacy-tabs': group.legacy }]} role="tablist"
+            {...(group.legacy ? { 'aria-labelledby': 'legacy-tabs-heading' } : { 'aria-label': 'Benchmark platform and backend' })}>
+            {group.list.map((target, index) => {
+              const coverage = aggregate(rowsFor(target, 'core', 'off'));
+              const active = target.id === defaultTarget;
+              // One tab stop per tablist: the selected tab, else the list's first.
+              const stop = active || (index === 0 && !group.list.some((t) => t.id === defaultTarget));
+              return (
+              <button type="button" role="tab" id={`tab-${target.id}`} aria-controls={target.id}
+                aria-selected={active ? 'true' : 'false'} tabindex={stop ? 0 : -1}
+                class:list={['target-tab', { active }]} data-bench-target-tab={target.id}>
+                <span class="tab-identity">{platformLabel(target)} <b class={`backend-badge ${target.id}`}>{backendLabel(target)}</b>{group.legacy && <b class="backend-badge legacy-badge">Legacy</b>}</span>
+                <span class="tab-gpu">{target.machine?.gpu ?? 'GPU not recorded'}</span>
+                <span class="tab-date">{formatDate(target.generated_at)}</span>
+                <span class="tab-coverage">Quick chat: {coverage.comparable}/{coverage.total} comparable{hasMtpVariants(target) ? ' · Drafting off' : ''}</span>
+              </button>
+            );})}
+          </div>
+        </Fragment>
+      ))}
     </section>
 
     <noscript><p class="notice">All platforms and workloads are shown below. Enable JavaScript to filter results or share a selected view.</p></noscript>
@@ -156,6 +176,7 @@ const jsonLd = {
               <h2>{machine.gpu ?? 'GPU not recorded'}</h2>
               <p class="hardware">{machine.memory ?? 'Memory not recorded'} · {machine.os ?? 'OS not recorded'}</p>
               <p class="backend-comparison"><strong>ZINC: {methodology.zinc_backend?.replace(/\bROCM\b/g, 'ROCm') ?? 'Not recorded'}</strong><span aria-hidden="true">/</span><strong>llama.cpp: {methodology.llama_backend ?? 'Not recorded'}</strong></p>
+              {isLegacyTarget(target) && <p class="legacy-note">Legacy AMD path. ROCm is the AMD backend; this Vulkan run is kept for reference and is not re-measured.</p>}
               <p class="run-meta"><time datetime={target.generated_at}>{formatDate(target.generated_at)}</time> · {protocol}{!modelSpecific && <> · {measuredRuns(methodology)} measured · {methodology.warmup_runs ?? 'Not recorded'} warmup</>}</p>
             </div>
             <button type="button" class="share-button" data-bench-share>Copy link to this view</button>
@@ -363,6 +384,11 @@ const jsonLd = {
   .target-tab { text-align: left; padding: .9rem .8rem; background: var(--color-bg); border: 1px solid var(--color-border); border-radius: 7px; min-width: 0; }
   .target-tab[aria-selected='true'] { border-color: var(--color-accent); background: color-mix(in srgb, var(--color-accent) 6%, var(--color-bg)); box-shadow: inset 0 -2px var(--color-accent); }
   .target-tab:hover { border-color: var(--color-accent); }
+  .legacy-group { margin: 1.4rem 0 .6rem; }
+  .legacy-group h3 { margin: 0 0 .25rem; font-size: .82rem; letter-spacing: -.01em; }
+  .legacy-group p, .legacy-note { margin: 0; font-size: .72rem; line-height: 1.6; color: var(--muted); }
+  .legacy-note { margin: .2rem 0 .35rem; }
+  .legacy-badge { color: var(--muted); }
   .tab-identity { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; font-size: .82rem; font-weight: 650; }
   .backend-badge { padding: .06rem .35rem; border: 1px solid var(--color-border); border-radius: 4px; color: var(--color-accent); background: var(--color-bg); font-size: .65rem; }
   .tab-gpu, .tab-date, .tab-coverage { display: block; margin-top: .45rem; font-size: .7rem; line-height: 1.5; color: var(--muted); }

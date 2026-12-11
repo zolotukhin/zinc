@@ -8,17 +8,18 @@ contributing to ZINC itself; user-facing examples use the installed `zinc` comma
 
 ## Commands
 
-For AMD RDNA work, use **HIP / ROCm by default**: select the `rocm` archive
-or build with `-Dbackend=rocm`. Vulkan is the Intel path and an explicit AMD
-alternative. Check the compiled backend with `zinc --version`; each binary
-contains one backend. The portable Linux build-system default of Vulkan is
-not the recommended AMD runtime choice.
+For AMD RDNA work, use **HIP / ROCm**: select the `rocm` archive or build
+with `-Dbackend=rocm`. Vulkan is the Intel Arc backend; on AMD it is the legacy
+path. Check the compiled backend with `zinc --version`; each binary contains one
+backend. Without `-Dbackend`, the build picks Metal on macOS, ROCm on x86_64
+Linux when the ROCm development headers (HIP, hipRTC, hipBLAS, rocWMMA) are
+installed, and Vulkan otherwise.
 
 ```bash
 # AMD RDNA: native HIP / ROCm (Linux; see docs/ROCM.md for prerequisites)
 ROCM_PATH=/opt/rocm ./scripts/zig.sh build -Dbackend=rocm -Doptimize=ReleaseFast
 
-# Intel or the explicit AMD Vulkan alternative (Linux)
+# Intel Arc, or the legacy AMD Vulkan path (Linux)
 ./scripts/zig.sh build -Dbackend=vulkan -Doptimize=ReleaseFast
 
 # Apple Silicon preview (macOS)
@@ -91,7 +92,8 @@ Agent policy:
 - **Bun 1.4.4 minimum** — JavaScript tooling; `.bun-version` pins CI. Use `bun fmt` for supported files, with configuration in `bunfig.toml`. Do not add Prettier.
 - **GLSL 460** — compute shaders compiled to SPIR-V via `glslc` (Vulkan backend)
 - **MSL** — Metal Shading Language compute shaders (Apple Silicon backend)
-- **Vulkan 1.3** — GPU API for AMD RDNA3/RDNA4
+- **HIP / ROCm** — GPU API for AMD RDNA3/RDNA4 (default AMD backend)
+- **Vulkan 1.3** — GPU API for Intel Arc; legacy path for AMD RDNA
 - **Metal** — GPU API for Apple Silicon (M1–M5)
 - **GGUF** — model format (parsed natively in Zig)
 
@@ -146,7 +148,7 @@ Update the map when ownership or major entry points move.
 - Hard-code remote endpoints or machine selectors in scripts, docs, prompts, tests, or generated artifacts; use `.env`, environment variables (`ZINC_HOST`, `ZINC_USER`, `ZINC_PORT`, `ZINC_GPU`, `ZINC_GPU_4090`, etc.), and placeholders such as `<host>` or `<cuda-device>` instead
 - Treat loopback (`127.0.0.1`, `localhost`, `0.0.0.0`) or public project/service URLs as leaks, but do re-check any non-loopback address or private-looking hostname before committing
 - Modify `.spv` binaries directly — always recompile from `.comp` source
-- Add runtime dependencies beyond Vulkan and system libc
+- Add runtime dependencies beyond the existing backend runtimes (Vulkan, HIP/ROCm, Metal, CUDA) and system libc
 - Use wave32 without benchmarking against wave64 first
 
 ## GPU Workload Placement (hard rule)
