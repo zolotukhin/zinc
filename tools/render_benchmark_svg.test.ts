@@ -149,6 +149,18 @@ test('renderSvg names every ZINC build when rows come from more than one run', (
   expect(svg).toContain('Mixed measurement dates and revisions');
 });
 
+test('a source build is labelled by its recorded commit', () => {
+  const data = artifact() as any;
+  data.targets[0].provenance.zinc = {
+    version: 'zinc dev',
+    commit: '10a53dfdb40fb0d625edc467dc644e0828ee4a39',
+  };
+  const { rows } = collectRows(data, 'rdna-rocm');
+  expect(rows.map((r) => r.zincVersion)).toEqual(['10a53dfdb40f', '10a53dfdb40f']);
+  data.targets[0].provenance.zinc = { version: 'zinc 8e4845c8f54e', commit: 'ffffffffffff' };
+  expect(collectRows(data, 'rdna-rocm').rows[0].zincVersion).toBe('8e4845c8f54e');
+});
+
 test('unknown modes, mismatched modes, missing off variants and correctness cautions cannot become bars', () => {
   for (const change of [
     (core: any) => {

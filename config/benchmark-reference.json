@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/ggml-org/llama.cpp",
-  "commit": "d3178706c44cca43ac5f4c37b60715f9aa254938",
-  "checked_at_utc": "2026-12-11T01:09:11.527Z",
+  "commit": "2ce91a907516f72be176f3bd9eb39a578b033060",
+  "checked_at_utc": "2026-12-11T20:54:18.360Z",
   "scope": "Performance benchmarks; release correctness references have a separate policy pin."
 }

@@ -80,6 +80,9 @@ export function collectRows(data, targetId) {
   for (const model of target.models ?? []) {
     const core = (model.scenarios ?? []).find((s) => s.id === 'core');
     if (!core) continue;
+    // Drafting-off rows only: both prefill timers then cover the target prompt
+    // alone, so the drafting-on prefill-scope check (prefillTimingsMatch)
+    // cannot exclude a bar here.
     const selected = core.zinc?.speculative_decoding?.enabled ? core.variants?.mtp_off : core;
     if (!selected) continue;
     const baseline = selected.baseline ?? core.baseline;
@@ -114,12 +117,15 @@ export function collectRows(data, targetId) {
       basePrefill,
       baseDecode,
       comparable: true,
-      zincVersion:
+      zincVersion: zincBuildLabel(
         selected.provenance?.zinc?.version ??
-        selected.provenance?.version ??
-        model.provenance?.zinc?.version ??
-        target.provenance?.zinc?.version ??
-        'unknown',
+          selected.provenance?.version ??
+          model.provenance?.zinc?.version ??
+          target.provenance?.zinc?.version,
+        selected.provenance?.zinc?.commit ??
+          model.provenance?.zinc?.commit ??
+          target.provenance?.zinc?.commit,
+      ),
       llamaCommit:
         selected.provenance?.llama_cpp?.commit ??
         model.provenance?.llama_cpp?.commit ??
@@ -133,6 +139,17 @@ export function collectRows(data, targetId) {
   // each model's generation bar sits directly beneath its own prompt bar.
   rows.sort((a, b) => b.prefillPct - a.prefillPct);
   return { target, rows };
+}
+
+// A source build reports "zinc dev" with its commit on a separate line; label
+// it by that commit, as older builds put it in the version itself.
+function zincBuildLabel(version, commit) {
+  const label = String(version ?? '')
+    .replace(/^zinc\s+/i, '')
+    .trim();
+  if (commit && (!label || /^(dev|development|unknown)$/i.test(label)))
+    return String(commit).slice(0, 12);
+  return label || 'unknown';
 }
 
 function rect(x, y, width, height, fill, radius = 0) {
