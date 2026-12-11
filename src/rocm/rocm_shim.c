@@ -67,6 +67,26 @@ static int hip_ok(hipError_t result, const char* where) {
     return 0;
 }
 
+// ZINC's ROCm builds are qualified on ROCm 10.2.0, whose HIP runtime reports
+// 7.17. The hipBLASLt in ROCm 7.2.x (HIP 7.2) intermittently returns corrupted
+// tiles from split-K GEMMs that prompt processing uses, so an older runtime
+// gets one warning per process. TENSILE_AUTO_GSU_ALGO=1 is the documented
+// workaround; with it set, stay quiet. Warning only: ZINC never sets the
+// variable itself, because hipBLASLt reads it once when it loads.
+static void warn_unqualified_runtime(void) {
+    static atomic_int warned = 0;
+    if (atomic_exchange(&warned, 1)) return;
+    int version = 0;
+    if (hipRuntimeGetVersion(&version) != hipSuccess || version >= 71700000) return;
+    const char* workaround = getenv("TENSILE_AUTO_GSU_ALGO");
+    if (workaround && strcmp(workaround, "1") == 0) return;
+    fprintf(stderr,
+            "warning: HIP runtime %d.%d is older than ROCm 10.2.0 (HIP 7.17), which ZINC is qualified on. "
+            "ROCm 7.2.x hipBLASLt can corrupt prompt processing; upgrade ROCm, or start ZINC with "
+            "TENSILE_AUTO_GSU_ALGO=1. See docs/ROCM.md.\n",
+            version / 10000000, (version / 100000) % 100);
+}
+
 const char* cuda_last_error(void) {
     return g_err;
 }
@@ -90,6 +110,7 @@ CudaCtx* cuda_init(int device_index) {
     if (hipGetDeviceCount(&count) != hipSuccess || device_index < 0 || device_index >= count) {
         return NULL; // callers probe ascending ordinals; out-of-range is normal
     }
+    warn_unqualified_runtime();
     if (!hip_ok(hipSetDevice(device_index), "hipSetDevice")) return NULL;
 
     CudaCtx* ctx = (CudaCtx*)calloc(1, sizeof *ctx);

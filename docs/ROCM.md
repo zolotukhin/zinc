@@ -62,7 +62,9 @@ deterministic from run to run. If you must stay on 7.2.x, start ZINC with
 `TENSILE_AUTO_GSU_ALGO=1`. It selects a reduction without the garbage tiles at no
 measured speed cost, though run-to-run rounding still varies slightly. hipBLASLt
 reads this variable when the library loads, so set it in the launching
-environment, not after start-up.
+environment, not after start-up. From 0.3.0, ZINC prints a warning at start-up
+on a HIP runtime older than ROCm 10.2.0's (HIP 7.17) unless this variable is
+set to `1`.
 
 ## Select a GPU
 
