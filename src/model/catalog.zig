@@ -319,6 +319,55 @@ pub const entries = [_]CatalogEntry{
             .size_bytes = 2_006_806_176,
         },
     },
+    // Community fine-tunes, kept for users who want them. They run on ROCm
+    // only and are not benchmarked or recommended; their greedy output was
+    // checked against llama.cpp on the R9700.
+    .{
+        .id = "qwen4-35b-a3b-abliterated-ud-q4k-m",
+        .display_name = "Qwen4 35B-A3B Abliterated UD-Q4_K_M",
+        .release_date = "2026-12-04",
+        .family = "qwen4",
+        .format = "gguf",
+        .quantization = "UD-Q4_K_M",
+        .file_name = "Qwen4-35B-A3B-abliterated-UD-Q4_K_M.gguf",
+        .homepage_url = "https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+        .download_url = qwen4_35b_abliterated_parts[0].url,
+        // The merged file, as llama-gguf-split --merge writes it. Its MTP
+        // block is inside the model, so there is no sidecar.
+        .sha256 = "4470edc1c0ee69b4be6e529f7a4b11a1e9dc8db9761c2c51a6de0325dd02fde6",
+        .size_bytes = 35_184_586_912,
+        // A 65,299-token prompt at the default context peaked at 31.52 GiB.
+        .required_vram_bytes = 31 * 1024 * 1024 * 1024 + 512 * 1024 * 1024,
+        .default_context_length = 65536,
+        .recommended_for_chat = false,
+        .thinking_stable = true,
+        .status = .supported,
+        .tested_profiles = &.{"amd-rdna4-32gb"},
+        .tested_backend = .rocm,
+        .split_parts = &qwen4_35b_abliterated_parts,
+    },
+    .{
+        .id = "inkling-2-mini-uncensored-ad-q4k",
+        .display_name = "Inkling 2 Mini Uncensored AD-Q4_K",
+        .release_date = "2026-11-20",
+        .family = "inkling2",
+        .format = "gguf",
+        .quantization = "AD-Q4_K",
+        .file_name = "Inkling-2-Mini-Uncensored-AD-Q4_K.gguf",
+        .homepage_url = "https://huggingface.co/AtomicChat/Inkling-2-Mini-Uncensored-GGUF",
+        .download_url = "https://huggingface.co/AtomicChat/Inkling-2-Mini-Uncensored-GGUF/resolve/30af1f5812a3230151f1cf1be93938dc1cb71478/Inkling-2-Mini-Uncensored-AD-Q4_K.gguf?download=true",
+        .sha256 = "36e99f1f56ca33cb356f19d7e3822938f65af1cde978ad13170238928d4c955f",
+        .size_bytes = 16_525_559_776,
+        // Peaked at 16.26 GiB at the default context.
+        .required_vram_bytes = 17 * 1024 * 1024 * 1024,
+        .default_context_length = @import("inkling.zig").default_context_length,
+        .recommended_for_chat = false,
+        .thinking_stable = true,
+        .status = .supported,
+        .tested_profiles = &.{"amd-rdna4-32gb"},
+        // Its routed down experts are Q5_0, which the Vulkan Inkling engine rejects.
+        .tested_backend = .rocm,
+    },
 };
 
 const qwen4_35b_parts = [_]DownloadArtifact{
@@ -336,6 +385,19 @@ const qwen4_35b_parts = [_]DownloadArtifact{
         .url = "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf?download=true",
         .sha256 = "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7",
         .size_bytes = 4_897_230_240,
+    },
+};
+
+const qwen4_35b_abliterated_parts = [_]DownloadArtifact{
+    .{
+        .url = "https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/resolve/8e83888d9935112e126c806a859fa32c17a6cba7/UD-Q4_K_M/Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00001-of-00002.gguf?download=true",
+        .sha256 = "93808e18f16e4b34ed3a40d016f1eaa4464e520ccc4b247cba1d842d71137f4a",
+        .size_bytes = 23_664_328_800,
+    },
+    .{
+        .url = "https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/resolve/8e83888d9935112e126c806a859fa32c17a6cba7/UD-Q4_K_M/Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00002-of-00002.gguf?download=true",
+        .sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+        .size_bytes = 11_520_258_240,
     },
 };
 
@@ -472,8 +534,9 @@ pub fn supportsProfile(entry: CatalogEntry, profile: []const u8) bool {
 /// Whether this entry's recorded qualification covers the selected backend.
 /// Explicit preview model loads still use the runtime's architecture checks.
 pub fn supportsBackend(entry: CatalogEntry, backend: CatalogBackend) bool {
+    if (entry.tested_backend) |tested| return tested == backend;
     if (std.mem.eql(u8, entry.family, "inkling2")) return backend == .rocm or backend == .vulkan;
-    return entry.tested_backend == null or entry.tested_backend.? == backend;
+    return true;
 }
 
 /// Require both the GPU profile and the backend of its qualification evidence.
@@ -827,6 +890,34 @@ test "Qwen4 35B-A3B is a ROCm-qualified split download with an MTP sidecar" {
     // Installed as <id>/model.gguf; a by-path file with the upstream merged name also matches.
     try std.testing.expectEqualStrings(entry.id, findForLoadedModel(null, "/cache/models/qwen4-35b-a3b-q4k-m/model.gguf", "").?.id);
     try std.testing.expectEqualStrings(entry.id, findForLoadedModel(null, "/models/Qwen4-35B-A3B-Q4_K_M.gguf", "").?.id);
+}
+
+test "community Qwen4 and Inkling fine-tunes are ROCm-only and not recommended" {
+    const abliterated = find("qwen4-35b-a3b-abliterated-ud-q4k-m") orelse return error.TestExpectedEqual;
+    const uncensored = find("inkling-2-mini-uncensored-ad-q4k") orelse return error.TestExpectedEqual;
+    for ([_]*const CatalogEntry{ abliterated, uncensored }) |entry| {
+        try std.testing.expect(entry.status == .supported and !entry.recommended_for_chat);
+        try std.testing.expect(supportsProfileForBackend(entry.*, "amd-rdna4-32gb", .rocm));
+        for ([_]CatalogBackend{ .vulkan, .metal, .cuda }) |backend|
+            try std.testing.expect(!supportsBackend(entry.*, backend));
+        try std.testing.expect(fitState(entry.*, 34_208_743_424) == .fits);
+        try std.testing.expect(entry.mtp_sidecar == null);
+    }
+    // The Q4_0 Inkling stays qualified on Vulkan.
+    try std.testing.expect(supportsBackend(find("inkling-2-mini-q4-0").?.*, .vulkan));
+    try std.testing.expectEqual(@as(?u32, 65536), nativeDefaultContext(abliterated.*));
+    try std.testing.expectEqual(@as(usize, 2), abliterated.split_parts.len);
+    try std.testing.expectEqualStrings(abliterated.split_parts[0].url, abliterated.download_url);
+    var parts_total: u64 = 0;
+    for (abliterated.split_parts, 1..) |part, i| {
+        var name_buf: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "-{d:0>5}-of-00002.gguf", .{i});
+        try std.testing.expect(std.mem.indexOf(u8, part.url, name) != null);
+        parts_total += part.size_bytes;
+    }
+    try std.testing.expect(abliterated.size_bytes < parts_total and abliterated.size_bytes > parts_total - abliterated.split_parts[0].size_bytes);
+    try std.testing.expectEqualStrings(abliterated.id, findForLoadedModel(null, "/models/Qwen4-35B-A3B-abliterated-UD-Q4_K_M.gguf", "").?.id);
+    try std.testing.expectEqualStrings(uncensored.id, findForLoadedModel(null, "/models/Inkling-2-Mini-Uncensored-AD-Q4_K.gguf", "").?.id);
 }
 
 test "only Inkling and Qwen4 carry a native default context" {

@@ -255,7 +255,7 @@ fn checkWeight(weight: Weight, shape: []const u32, kind: Kind) !Weight {
     const supported = switch (kind) {
         .float => weight.info.type_ == .f32,
         .matrix => switch (weight.info.type_) {
-            .f32, .f16, .bf16, .q4_0, .q8_0, .q4_k, .q5_k, .q6_k => shape[0] % weight.info.type_.blockSize() == 0,
+            .f32, .f16, .bf16, .q4_0, .q5_0, .q8_0, .q4_k, .q5_k, .q6_k => shape[0] % weight.info.type_.blockSize() == 0,
             else => false,
         },
     };

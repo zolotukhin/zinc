@@ -35,7 +35,7 @@ const no_buffer: CudaBuffer = .{ .handle = null, .size = 0 };
 // Must byte-match kernels.cu.
 const HcPush = extern struct { n: u32, hc: u32, rank: u32, stride: u32, eps: f32, f16_out: u32 = 0 };
 const HcLoF16Push = extern struct { hc: u32, rank: u32, stride: u32, parts: u32, n_tot: u32 };
-const PlePush = extern struct { n: u32, hc: u32, T: u32, kern: u32, dil: u32, eps: f32 };
+const PlePush = extern struct { n: u32, hc: u32, T: u32, kern: u32, dil: u32, eps: f32, w_f16: u32 = 0 };
 const CountPush = extern struct { n: u32 };
 const UpMixPush = extern struct { n: u32, hc: u32, rank: u32, stride: u32, wtype: u32 };
 const HcUpMixWmmaPush = extern struct { n: u32, T: u32, rank: u32 };
@@ -398,8 +398,8 @@ pub const State = struct {
                 try layerTensor(model, L, "ple_norm_conv.weight"),
             };
             for (norms) |t| if (t.info.type_ != .f32 or t.info.numElements() != hn) return error.InvalidQwen4Metadata;
-            if (conv_w.info.type_ != .bf16 or conv_w.info.numElements() != @as(u64, layout.ple_conv) * hn) {
-                log.err("Qwen4: ple_conv1d must be BF16 [{d}, {d}]", .{ layout.ple_conv, hn });
+            if ((conv_w.info.type_ != .bf16 and conv_w.info.type_ != .f16) or conv_w.info.numElements() != @as(u64, layout.ple_conv) * hn) {
+                log.err("Qwen4: ple_conv1d must be BF16 or F16 [{d}, {d}]", .{ layout.ple_conv, hn });
                 return error.UnsupportedModel;
             }
             const conv_state_len = (layout.ple_conv - 1) * layout.ngram * hn;
@@ -919,7 +919,7 @@ pub const State = struct {
         const hn = self.layout.hc * self.n;
         fwd.projDispatch(cmd, p.key_w, &sc.ple_emb, &sc.ple_key, hn, self.n, T);
         fwd.projDispatch(cmd, p.value_w, &sc.ple_emb, &sc.ple_value, self.n, self.n, T);
-        const push = PlePush{ .n = self.n, .hc = self.layout.hc, .T = T, .kern = self.layout.ple_conv, .dil = self.layout.ngram, .eps = self.eps };
+        const push = PlePush{ .n = self.n, .hc = self.layout.hc, .T = T, .kern = self.layout.ple_conv, .dil = self.layout.ngram, .eps = self.eps, .w_f16 = @intFromBool(p.conv_w.info.type_ == .f16) };
         cmd.dispatch(&self.pipes.ple_gate, .{ self.layout.hc, T, 1 }, .{ 256, 1, 1 }, &.{ &sc.ple_key, &sc.res, &p.norm_key.gpu_buffer, &p.norm_query.gpu_buffer, &sc.ple_gate }, &push, @sizeOf(PlePush), 0);
         cmd.dispatch(&self.pipes.ple_norm, .{ self.layout.hc, T, 1 }, .{ 256, 1, 1 }, &.{ &sc.ple_value, &sc.ple_gate, &p.norm_conv.gpu_buffer, &sc.ple_normed }, &push, @sizeOf(PlePush), 0);
         cmd.dispatch(&self.pipes.ple_conv, .{ ceilDiv(hn, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &sc.ple_normed, &sc.ple_value, &sc.ple_gate, &p.conv_w.gpu_buffer, &p.conv_state, &sc.res }, &push, @sizeOf(PlePush), 0);

@@ -13,13 +13,14 @@ __device__ __forceinline__ float sigmoid(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
-enum Weight : unsigned { F32 = 0, F16 = 1, Q4_0 = 2, Q8_0 = 8, Q4_K = 12, Q5_K = 13, Q6_K = 14, BF16 = 30 };
+enum Weight : unsigned { F32 = 0, F16 = 1, Q4_0 = 2, Q5_0 = 6, Q8_0 = 8, Q4_K = 12, Q5_K = 13, Q6_K = 14, BF16 = 30 };
 
 __device__ __forceinline__ unsigned row_bytes(unsigned type, unsigned cols) {
     switch (type) {
         case F32: return cols * 4;
         case F16: case BF16: return cols * 2;
         case Q4_0: return cols / 32 * 18;
+        case Q5_0: return cols / 32 * 22;
         case Q8_0: return cols / 32 * 34;
         case Q4_K: return cols / 256 * 144;
         case Q5_K: return cols / 256 * 176;
@@ -37,6 +38,14 @@ __device__ __forceinline__ float read_weight(const unsigned char* row, unsigned 
             const auto* block = row + (i / 32) * 18;
             const unsigned packed = block[2 + (i & 15)];
             return half_at(block) * (int((packed >> ((i & 16) ? 4 : 0)) & 15) - 8);
+        }
+        case Q5_0: {
+            // f16 d, 32 high bits, then the low nibbles: values 0-15 low, 16-31 high.
+            const auto* block = row + (i / 32) * 22;
+            const unsigned k = i & 31;
+            const unsigned packed = block[6 + (k & 15)];
+            const unsigned q = ((packed >> ((k & 16) ? 4 : 0)) & 15) | (((block[2 + (k >> 3)] >> (k & 7)) & 1) << 4);
+            return half_at(block) * (int(q) - 16);
         }
         case Q8_0: {
             const auto* block = row + (i / 32) * 34;

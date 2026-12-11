@@ -378,6 +378,15 @@ fn dmmvIdx(t: gguf.GGMLType) usize {
     };
 }
 
+/// Whether `dmmvDispatch` has a matvec for this type. `dmmvIdx` maps any
+/// other type to the Q4_K kernel, so callers must check first.
+fn denseMatvecSupported(t: gguf.GGMLType) bool {
+    return switch (t) {
+        .bf16, .q4_k, .q5_k, .q6_k, .q8_0, .f32 => true,
+        else => false,
+    };
+}
+
 /// Effort 28: a stacked-MoE expert weight type that has a GPU-side `dmmv_*_experts`
 /// kernel (reads the chosen expert id from `router_out_buf` GPU-side, no host
 /// readback). The async `batched_experts` path is enabled only when ALL of
@@ -386,7 +395,7 @@ fn dmmvIdx(t: gguf.GGMLType) usize {
 /// 5 mixed-quant Q6_K-expert layers of qwen36-35b-a3b onto the async/collapse path.
 fn expertsSupported(t: gguf.GGMLType) bool {
     return switch (t) {
-        .q4_k, .q5_k, .q6_k => true,
+        .q4_k, .q5_k, .q6_k, .iq4_xs => true,
         else => false,
     };
 }
@@ -611,10 +620,12 @@ const Pipelines = struct {
     dmmv_q8_0_experts_down_wave: CudaPipeline,
     dmmv_q5k_experts: CudaPipeline, // batched gate/up or down over all experts
     dmmv_q6k_experts: CudaPipeline, // batched down (the 4 Q6_K layers of 35b-a3b)
+    dmmv_iq4xs_experts: CudaPipeline, // IQ4_XS gate/up of unsloth dynamic quants
     // Effort 29 T2: token-batched (grid.y = T) MoE prefill twins.
     dmmv_q4k_experts_batched: CudaPipeline,
     dmmv_q5k_experts_batched: CudaPipeline,
     dmmv_q6k_experts_batched: CudaPipeline,
+    dmmv_iq4xs_experts_batched: CudaPipeline,
     dmmv_f32_batched: CudaPipeline, // router logits + shared gate scalar (all T)
     moe_weighted_acc_batched: CudaPipeline, // routed combine (all T)
     sigmoid_scale_acc_batched: CudaPipeline, // shared-expert gating (all T)
@@ -637,6 +648,8 @@ const Pipelines = struct {
     gemm_q6k_experts_grouped_i8: CudaPipeline,
     gemm_q6k_experts_grouped_i8_t16: CudaPipeline,
     gemm_q6k_experts_grouped_i8_t16_m32: CudaPipeline,
+    gemm_iq4xs_experts_grouped_i8: CudaPipeline,
+    gemm_iq4xs_experts_grouped_i8_t16: CudaPipeline,
     gemm_q5k_experts_grouped_tc: CudaPipeline,
     gemm_q6k_experts_grouped_tc: CudaPipeline, // down twin for the 4 Q6_K layers
     // Effort 26 T0: batched-prefill GEMM + SSM kernels (qwen prefillBatched).
@@ -1669,9 +1682,11 @@ pub const ForwardCuda = struct {
         pipes.dmmv_q8_0_experts_down_wave = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_experts_down_wave");
         pipes.dmmv_q5k_experts = try init_guard.createPipeline(src.ptr, "dmmv_q5k_experts");
         pipes.dmmv_q6k_experts = try init_guard.createPipeline(src.ptr, "dmmv_q6k_experts");
+        pipes.dmmv_iq4xs_experts = try init_guard.createPipeline(src.ptr, "dmmv_iq4xs_experts");
         pipes.dmmv_q4k_experts_batched = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_batched");
         pipes.dmmv_q5k_experts_batched = try init_guard.createPipeline(src.ptr, "dmmv_q5k_experts_batched");
         pipes.dmmv_q6k_experts_batched = try init_guard.createPipeline(src.ptr, "dmmv_q6k_experts_batched");
+        pipes.dmmv_iq4xs_experts_batched = try init_guard.createPipeline(src.ptr, "dmmv_iq4xs_experts_batched");
         pipes.dmmv_f32_batched = try init_guard.createPipeline(src.ptr, "dmmv_f32_batched");
         pipes.moe_weighted_acc_batched = try init_guard.createPipeline(src.ptr, "moe_weighted_acc_batched");
         pipes.sigmoid_scale_acc_batched = try init_guard.createPipeline(src.ptr, "sigmoid_scale_acc_batched");
@@ -1693,6 +1708,8 @@ pub const ForwardCuda = struct {
         pipes.gemm_q6k_experts_grouped_i8 = try init_guard.createPipeline(src.ptr, "gemm_q6k_experts_grouped_i8");
         pipes.gemm_q6k_experts_grouped_i8_t16 = try init_guard.createPipeline(src.ptr, "gemm_q6k_experts_grouped_i8_t16");
         pipes.gemm_q6k_experts_grouped_i8_t16_m32 = try init_guard.createPipeline(src.ptr, "gemm_q6k_experts_grouped_i8_t16_m32");
+        pipes.gemm_iq4xs_experts_grouped_i8 = try init_guard.createPipeline(src.ptr, "gemm_iq4xs_experts_grouped_i8");
+        pipes.gemm_iq4xs_experts_grouped_i8_t16 = try init_guard.createPipeline(src.ptr, "gemm_iq4xs_experts_grouped_i8_t16");
         pipes.gemm_q5k_experts_grouped_tc = try init_guard.createPipeline(src.ptr, "gemm_q5k_experts_grouped_tc");
         pipes.gemm_q6k_experts_grouped_tc = try init_guard.createPipeline(src.ptr, "gemm_q6k_experts_grouped_tc");
         // Effort 26 T0: batched-prefill GEMM + SSM kernels.
@@ -4636,6 +4653,7 @@ pub const ForwardCuda = struct {
             .q4_k => &self.pipes.dmmv_q4k_experts_batched,
             .q5_k => &self.pipes.dmmv_q5k_experts_batched,
             .q6_k => &self.pipes.dmmv_q6k_experts_batched,
+            .iq4_xs => &self.pipes.dmmv_iq4xs_experts_batched,
             else => null,
         };
     }
@@ -4735,8 +4753,11 @@ pub const ForwardCuda = struct {
         // fallback made that single layer cost ~14 ms of a 315-token prefill.
         const gate_up_q5k_grouped = is_rocm and wge.info.type_ == .q5_k and wue.info.type_ == .q5_k and
             envFlag("ZINC_MOE_Q5K_GATE_UP_GROUPED", true);
+        // Unsloth's dynamic Qwen4 quants carry IQ4_XS gate/up in some layers.
+        const gate_up_iq4xs_grouped = is_rocm and wge.info.type_ == .iq4_xs and wue.info.type_ == .iq4_xs and
+            envFlag("ZINC_MOE_IQ4XS_GROUPED", true);
         const use_tc = self.use_tc_experts and (self.tc_experts_forced or T >= self.moe_tc_min_t) and
-            ((wge.info.type_ == .q4_k and wue.info.type_ == .q4_k) or gate_up_q5k_grouped);
+            ((wge.info.type_ == .q4_k and wue.info.type_ == .q4_k) or gate_up_q5k_grouped or gate_up_iq4xs_grouped);
         if (host_io.getenv("ZINC_PREFILL_PROFILE") != null and L < 2) {
             log.info("MoE layer {d}: gate={} up={} grouped={}", .{ L, wge.info.type_, wue.info.type_, use_tc });
         }
@@ -4769,6 +4790,8 @@ pub const ForwardCuda = struct {
                 const use_direct = route_tile == 16 and !use_m32 and !use_m64 and envFlag("ZINC_MOE_DIRECT_A", is_rocm);
                 const grouped_pipe = if (gate_up_q5k_grouped)
                     (if (route_tile == 16) &self.pipes.gemm_q5k_experts_grouped_i8_t16 else &self.pipes.gemm_q5k_experts_grouped_i8)
+                else if (gate_up_iq4xs_grouped)
+                    (if (route_tile == 16) &self.pipes.gemm_iq4xs_experts_grouped_i8_t16 else &self.pipes.gemm_iq4xs_experts_grouped_i8)
                 else if (use_m32)
                     &self.pipes.gemm_q4k_experts_grouped_i8_t16_m32
                 else if (use_m64)
@@ -4781,8 +4804,9 @@ pub const ForwardCuda = struct {
                     &self.pipes.gemm_q4k_experts_grouped_i8_t16
                 else
                     &self.pipes.gemm_q4k_experts_grouped_i8;
-                const grouped_rows: u32 = if (gate_up_q5k_grouped) 128 else if (use_m32) 32 else if (use_m64) 64 else 128;
-                const grouped_threads: u32 = if (gate_up_q5k_grouped) 256 else if (use_m32) 64 else if (use_m64) 128 else 256;
+                const own_kernel = gate_up_q5k_grouped or gate_up_iq4xs_grouped;
+                const grouped_rows: u32 = if (own_kernel) 128 else if (use_m32) 32 else if (use_m64) 64 else 128;
+                const grouped_threads: u32 = if (own_kernel) 256 else if (use_m32) 64 else if (use_m64) 128 else 256;
                 const pg = GroupedI8Push{ .M = ef, .K = d.n_embd, .T = T, .base = 0, .expert_stride = gate_slice, .dst_tok_stride = n_used * ef, .route_stride = 0 };
                 cmd.dispatch(grouped_pipe, .{ ceilDiv(ef, grouped_rows), max_tiles, 1 }, .{ grouped_threads, 1, 1 }, &.{ &wge.gpu_buffer, &b.act_q8, &b.padded_order, &b.tile_expert, &b.gate_e }, &pg, @sizeOf(GroupedI8Push), 0);
                 const pu = GroupedI8Push{ .M = ef, .K = d.n_embd, .T = T, .base = 0, .expert_stride = up_slice, .dst_tok_stride = n_used * ef, .route_stride = 0 };
@@ -5215,7 +5239,11 @@ pub const ForwardCuda = struct {
                 // Fall through to normal path if cache alloc failed
             }
         }
-        if (T >= 32 and M >= 64 and idx < 4) {
+        // The ROCm WMMA GEMMs read whole 128-row weight tiles without a row
+        // check; other widths (a Qwen4 UD quant's Q5_K MTP mixer has 260
+        // rows) take the per-row matvec.
+        const tiles_fit = !(comptime is_rocm) or !use_q8 or M % 128 == 0;
+        if (T >= 32 and M >= 64 and idx < 4 and tiles_fit) {
             const push = GemmPush{ .M = M, .K = K, .T = T };
             if (use_mma) {
                 cmd.dispatch(&self.pipes.gemm_q4k_mma_lowsmem, .{ ceilDiv(M, 64), ceilDiv(T, 64), 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(GemmPush), 0);
@@ -6159,6 +6187,8 @@ pub const ForwardCuda = struct {
                 cmd.dispatch(&self.pipes.swiglu, .{ ceilDiv(nrows_gu, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &self.gate_buf, &self.up_buf, &self.swiglu_buf }, &sg, @sizeOf(SwigluPush), 0);
                 self.expertsDispatch(&cmd, wde, &self.swiglu_buf, &self.down_buf, &self.router_out_buf, d.n_embd, ef, down_slice, ef, n_used);
             } else {
+                if (!denseMatvecSupported(wge.info.type_) or !denseMatvecSupported(wue.info.type_) or !denseMatvecSupported(wde.info.type_))
+                    return error.UnsupportedModel;
                 const sg = SwigluPush{ .N = ef };
                 var j: u32 = 0;
                 while (j < n_used) : (j += 1) {
@@ -6211,7 +6241,7 @@ pub const ForwardCuda = struct {
         const gate_slice = expertSliceBytes(wge.info.type_, ef, d.n_embd);
         const up_slice = expertSliceBytes(wue.info.type_, ef, d.n_embd);
         const down_slice = expertSliceBytes(wde.info.type_, d.n_embd, ef);
-        const batched_experts = dmmvIdx(wge.info.type_) == 0 and dmmvIdx(wue.info.type_) == 0 and dmmvIdx(wde.info.type_) == 1;
+        const batched_experts = expertsSupported(wge.info.type_) and expertsSupported(wue.info.type_) and expertsSupported(wde.info.type_);
 
         // --- Router: rms_norm → logits → top-k softmax. -----------------------
         {
@@ -6238,15 +6268,14 @@ pub const ForwardCuda = struct {
             var cmd = try command.beginCommand(ctx);
             if (batched_experts) {
                 const nrows_gu = n_used * ef;
-                const pg = ExpertsPush{ .M = ef, .K = d.n_embd, .slice = gate_slice, .x_stride = 0, .n_used = n_used };
-                cmd.dispatch(&self.pipes.dmmv_q4k_experts, .{ nrows_gu, 1, 1 }, .{ 64, 1, 1 }, &.{ &wge.gpu_buffer, &self.ffn_norm_buf, &self.gate_buf, &self.router_out_buf }, &pg, @sizeOf(ExpertsPush), 0);
-                const pu = ExpertsPush{ .M = ef, .K = d.n_embd, .slice = up_slice, .x_stride = 0, .n_used = n_used };
-                cmd.dispatch(&self.pipes.dmmv_q4k_experts, .{ nrows_gu, 1, 1 }, .{ 64, 1, 1 }, &.{ &wue.gpu_buffer, &self.ffn_norm_buf, &self.up_buf, &self.router_out_buf }, &pu, @sizeOf(ExpertsPush), 0);
+                self.expertsDispatch(&cmd, wge, &self.ffn_norm_buf, &self.gate_buf, &self.router_out_buf, ef, d.n_embd, gate_slice, 0, n_used);
+                self.expertsDispatch(&cmd, wue, &self.ffn_norm_buf, &self.up_buf, &self.router_out_buf, ef, d.n_embd, up_slice, 0, n_used);
                 const sg = SwigluPush{ .N = nrows_gu };
                 cmd.dispatch(&self.pipes.swiglu, .{ ceilDiv(nrows_gu, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &self.gate_buf, &self.up_buf, &self.swiglu_buf }, &sg, @sizeOf(SwigluPush), 0);
-                const pd = ExpertsPush{ .M = d.n_embd, .K = ef, .slice = down_slice, .x_stride = ef, .n_used = n_used };
-                cmd.dispatch(&self.pipes.dmmv_q5k_experts, .{ n_used * d.n_embd, 1, 1 }, .{ 64, 1, 1 }, &.{ &wde.gpu_buffer, &self.swiglu_buf, &self.down_buf, &self.router_out_buf }, &pd, @sizeOf(ExpertsPush), 0);
+                self.expertsDispatch(&cmd, wde, &self.swiglu_buf, &self.down_buf, &self.router_out_buf, d.n_embd, ef, down_slice, ef, n_used);
             } else {
+                if (!denseMatvecSupported(wge.info.type_) or !denseMatvecSupported(wue.info.type_) or !denseMatvecSupported(wde.info.type_))
+                    return error.UnsupportedModel;
                 const sg = SwigluPush{ .N = ef };
                 var j: u32 = 0;
                 while (j < n_used) : (j += 1) {
@@ -7009,6 +7038,7 @@ pub const ForwardCuda = struct {
             .q4_k => &self.pipes.dmmv_q4k_experts,
             .q5_k => &self.pipes.dmmv_q5k_experts,
             .q6_k => &self.pipes.dmmv_q6k_experts,
+            .iq4_xs => &self.pipes.dmmv_iq4xs_experts,
             else => null,
         };
     }
@@ -7141,6 +7171,8 @@ pub const ForwardCuda = struct {
                 const pd = ExpertsPush{ .M = d.n_embd, .K = ef, .slice = down_slice, .x_stride = ef, .n_used = n_used };
                 cmd.dispatch(down_pipe.?, .{ n_used * d.n_embd, 1, 1 }, .{ 64, 1, 1 }, &.{ &wde.gpu_buffer, &self.swiglu_buf, &self.down_buf, &self.router_out_buf }, &pd, @sizeOf(ExpertsPush), 0);
             } else {
+                if (!denseMatvecSupported(wge.info.type_) or !denseMatvecSupported(wue.info.type_) or !denseMatvecSupported(wde.info.type_))
+                    return error.UnsupportedModel;
                 const sg = SwigluPush{ .N = ef };
                 var j: u32 = 0;
                 while (j < n_used) : (j += 1) {
@@ -7970,12 +8002,7 @@ pub const ForwardCuda = struct {
     /// (x_stride=K) for down; output is slot-major y[e*M + row].
     fn expertsDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, x: *const CudaBuffer, y: *const CudaBuffer, ids: *const CudaBuffer, M: u32, K: u32, slice: u32, x_stride: u32, n_used: u32) void {
         const p = ExpertsPush{ .M = M, .K = K, .slice = slice, .x_stride = x_stride, .n_used = n_used };
-        const pipe = switch (dmmvIdx(w.info.type_)) {
-            0 => &self.pipes.dmmv_q4k_experts,
-            1 => &self.pipes.dmmv_q5k_experts,
-            2 => &self.pipes.dmmv_q6k_experts,
-            else => unreachable, // gated by expertsSupported(w.info.type_)
-        };
+        const pipe = self.expertsPipe(w.info.type_) orelse unreachable; // gated by expertsSupported(w.info.type_)
         cmd.dispatch(pipe, .{ n_used * M, 1, 1 }, .{ 64, 1, 1 }, &.{ &w.gpu_buffer, x, y, ids }, &p, @sizeOf(ExpertsPush), 0);
     }
 };
