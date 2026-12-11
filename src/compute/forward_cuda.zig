@@ -650,6 +650,7 @@ const Pipelines = struct {
     swiglu_quantize_act_q8: CudaPipeline, // routed SwiGLU straight to the down GEMM's Q8 rows (ROCm)
     swiglu_f16: CudaPipeline, // swiglu writing the F16 input of a half GEMM
     ssm_delta_net_regs: [3]CudaPipeline, // register-state prefill scan, 1/2/4 lanes per column
+    ssm_delta_net_dpp: CudaPipeline, // the regs2 scan without LDS (DPP row broadcasts; ROCm)
     ssm_conv1d_batched_par: CudaPipeline, // token-parallel prefill conv (Qwen4)
     ssm_conv1d_state_tail: CudaPipeline, // ring update after the parallel conv
     bf16_to_f16: CudaPipeline, // BF16 weight → fp16 prefill cache (Qwen4)
@@ -1708,6 +1709,7 @@ pub const ForwardCuda = struct {
             try init_guard.createPipeline(src.ptr, "ssm_delta_net_regs4"),
         };
         pipes.ssm_conv1d_batched_par = try init_guard.createPipeline(src.ptr, "ssm_conv1d_batched_par");
+        pipes.ssm_delta_net_dpp = try init_guard.createPipeline(src.ptr, "ssm_delta_net_dpp");
         pipes.ssm_conv1d_state_tail = try init_guard.createPipeline(src.ptr, "ssm_conv1d_state_tail");
         pipes.bf16_to_f16 = try init_guard.createPipeline(src.ptr, "bf16_to_f16");
         pipes.add_inplace = try init_guard.createPipeline(src.ptr, "add_inplace");
@@ -4472,6 +4474,10 @@ pub const ForwardCuda = struct {
             if (self.capture_spec_state) {
                 const bufs = [_]*const CudaBuffer{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out } ++ specHistoryRows(&self.mtp.?.recurrent_rows, L);
                 cmd.dispatch(&self.pipes.ssm_delta_net_col_warp_history, .{ d.dt_rank, ceilDiv(d.head_v_dim, 4), 1 }, .{ 32, 4, 1 }, &bufs, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
+            } else if (is_rocm and regs_lpc == 2 and d.d_state == 128 and d.head_v_dim == 128 and envFlag("ZINC_SSM_DPP", true)) {
+                // regs2's arithmetic with DPP broadcasts in place of LDS
+                // staging, whose bandwidth bounded it. ZINC_SSM_DPP=0 keeps regs2.
+                cmd.dispatch(&self.pipes.ssm_delta_net_dpp, .{ d.dt_rank, 8, 1 }, .{ 32, 1, 1 }, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
             } else if (regs_idx != null and d.d_state == 128 and d.head_v_dim == 128) {
                 cmd.dispatch(&self.pipes.ssm_delta_net_regs[regs_idx.?], .{ d.dt_rank, 4 * regs_lpc, 1 }, .{ 32, 1, 1 }, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
             } else {

@@ -3532,6 +3532,138 @@ __device__ __forceinline__ void ssm_delta_net_regs_impl(
         *(float4*)(srow + r) = make_float4(s[r], s[r + 1u], s[r + 2u], s[r + 3u]);
 }
 
+// The scans run two waves per SIMD (256 blocks of one wave), so occupancy
+// buys nothing; let the compiler spend registers on loads in flight.
+#ifdef ZINC_ROCM
+#define ZINC_LOW_OCCUPANCY __attribute__((amdgpu_waves_per_eu(1, 2)))
+#else
+#define ZINC_LOW_OCCUPANCY
+#endif
+#ifdef ZINC_ROCM
+// Lane L of this lane's 16-lane row (DPP row_share).
+template <int L>
+__device__ __forceinline__ float zinc_row_share(float v) {
+    return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x150 + L, 0xF, 0xF, false));
+}
+// The same lane of the wave's other 16-lane row (lane ^ 16).
+__device__ __forceinline__ float zinc_other_row(float v) {
+    const int i = __builtin_bit_cast(int, v);
+    return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(i, i, 0x76543210, 0xfedcba98, false, false));
+}
+
+// ssm_delta_net_regs2's scan without LDS. Lanes c and c + 16 share column c
+// of the block's 16 (rows 0-63 and 64-127). Each lane loads its own float4
+// of the token's q and k (row 64 * half + 4 * c), and the 64 values a lane
+// needs are DPP row_share broadcasts of its row's lanes, so the vectors are
+// never staged through LDS, whose bandwidth bounded regs2. Every value is
+// computed in regs2's order (each half's four accumulators, then the two
+// halves summed), so the results are bit for bit those of regs2.
+// grid = (dt_rank, 8), block = 32. Requires d_state == head_v_dim == 128.
+#define ZINC_DN_DOT(L)                                                              \
+    a0 = fmaf(s[4 * L], zinc_row_share<L>(k4.x), a0);                            \
+    a1 = fmaf(s[4 * L + 1], zinc_row_share<L>(k4.y), a1);                        \
+    a2 = fmaf(s[4 * L + 2], zinc_row_share<L>(k4.z), a2);                        \
+    a3 = fmaf(s[4 * L + 3], zinc_row_share<L>(k4.w), a3);
+#define ZINC_DN_UPD(L)                                                              \
+    s[4 * L] = fmaf(g, s[4 * L], zinc_row_share<L>(k4.x) * d);                   \
+    s[4 * L + 1] = fmaf(g, s[4 * L + 1], zinc_row_share<L>(k4.y) * d);           \
+    s[4 * L + 2] = fmaf(g, s[4 * L + 2], zinc_row_share<L>(k4.z) * d);           \
+    s[4 * L + 3] = fmaf(g, s[4 * L + 3], zinc_row_share<L>(k4.w) * d);           \
+    c0 = fmaf(s[4 * L], zinc_row_share<L>(q4.x), c0);                            \
+    c1 = fmaf(s[4 * L + 1], zinc_row_share<L>(q4.y), c1);                        \
+    c2 = fmaf(s[4 * L + 2], zinc_row_share<L>(q4.z), c2);                        \
+    c3 = fmaf(s[4 * L + 3], zinc_row_share<L>(q4.w), c3);
+extern "C" __global__ __launch_bounds__(32) ZINC_LOW_OCCUPANCY void ssm_delta_net_dpp(
+    const float* __restrict__ conv_out, const float* __restrict__ gate, const float* __restrict__ beta,
+    float* __restrict__ state, float* __restrict__ out_data, DeltaNetColWarpPush pc)
+{
+    constexpr unsigned D = 128u, RPL = 64u;
+    const unsigned h = blockIdx.x;
+    const unsigned lane = threadIdx.x;
+    const unsigned half = lane >> 4;
+    const unsigned col = blockIdx.y * 16u + (lane & 15u);
+    const unsigned qk_dim = D * pc.n_group;
+    const unsigned group = (pc.n_group == pc.dt_rank) ? h : (h % pc.n_group);
+    float* srow = state + ((size_t)h * D + col) * D + half * RPL;
+
+    float s[RPL];
+#pragma unroll
+    for (unsigned r = 0; r < RPL; r += 4u) {
+        const float4 v4 = *(const float4*)(srow + r);
+        s[r] = v4.x; s[r + 1u] = v4.y; s[r + 2u] = v4.z; s[r + 3u] = v4.w;
+    }
+    float4 nq = make_float4(0.f, 0.f, 0.f, 0.f), nk = nq;
+    float nv = 0.0f, ng = 0.0f, nb = 0.0f;
+    if (pc.n_tok > 0u) {
+        nq = ((const float4*)(conv_out + group * D))[lane];
+        nk = ((const float4*)(conv_out + qk_dim + group * D))[lane];
+        nv = conv_out[2u * qk_dim + h * D + col];
+        ng = gate[h];
+        nb = beta[h];
+    }
+    for (unsigned t = 0; t < pc.n_tok; ++t) {
+        const float4 q4 = nq, k4 = nk;
+        const float v = nv, g = ng, b = nb;
+        if (t + 1u < pc.n_tok) {
+            const size_t base = (size_t)(t + 1u) * pc.conv_stride_tok;
+            nq = ((const float4*)(conv_out + base + group * D))[lane];
+            nk = ((const float4*)(conv_out + base + qk_dim + group * D))[lane];
+            nv = conv_out[base + 2u * qk_dim + h * D + col];
+            const size_t ab = (size_t)(t + 1u) * pc.ab_stride_tok + h;
+            ng = gate[ab];
+            nb = beta[ab];
+        }
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+        ZINC_DN_DOT(0)
+        ZINC_DN_DOT(1)
+        ZINC_DN_DOT(2)
+        ZINC_DN_DOT(3)
+        ZINC_DN_DOT(4)
+        ZINC_DN_DOT(5)
+        ZINC_DN_DOT(6)
+        ZINC_DN_DOT(7)
+        ZINC_DN_DOT(8)
+        ZINC_DN_DOT(9)
+        ZINC_DN_DOT(10)
+        ZINC_DN_DOT(11)
+        ZINC_DN_DOT(12)
+        ZINC_DN_DOT(13)
+        ZINC_DN_DOT(14)
+        ZINC_DN_DOT(15)
+        float sk = (a0 + a1) + (a2 + a3);
+        sk += zinc_other_row(sk);
+        const float d = b * (v - g * sk);
+        float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;
+        ZINC_DN_UPD(0)
+        ZINC_DN_UPD(1)
+        ZINC_DN_UPD(2)
+        ZINC_DN_UPD(3)
+        ZINC_DN_UPD(4)
+        ZINC_DN_UPD(5)
+        ZINC_DN_UPD(6)
+        ZINC_DN_UPD(7)
+        ZINC_DN_UPD(8)
+        ZINC_DN_UPD(9)
+        ZINC_DN_UPD(10)
+        ZINC_DN_UPD(11)
+        ZINC_DN_UPD(12)
+        ZINC_DN_UPD(13)
+        ZINC_DN_UPD(14)
+        ZINC_DN_UPD(15)
+        float o = (c0 + c1) + (c2 + c3);
+        o += zinc_other_row(o);
+        if (half == 0u) out_data[(size_t)t * pc.y_stride_tok + h * D + col] = o;
+    }
+#pragma unroll
+    for (unsigned r = 0; r < RPL; r += 4u)
+        *(float4*)(srow + r) = make_float4(s[r], s[r + 1u], s[r + 2u], s[r + 3u]);
+}
+#undef ZINC_DN_DOT
+#undef ZINC_DN_UPD
+#else
+extern "C" __global__ void ssm_delta_net_dpp() {}
+#endif
+
 extern "C" __global__ __launch_bounds__(32) void ssm_delta_net_regs1(
     const float* conv_out, const float* gate, const float* beta, float* state, float* out_data, DeltaNetColWarpPush pc)
 {
