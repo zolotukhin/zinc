@@ -14935,7 +14935,7 @@ extern "C" __global__ void kv_cache_write_batched(const float* k_src, float* k_d
 // ============================================================================
 // Qwen4 (GGUF qwen4exp): BF16 matvec, hyper-connection mixers, PLE embedding.
 // The hyper-connection residual keeps hc streams per token, stream-major:
-// res[t][s * n + i]. Each kernel mirrors the llama.cpp qwen4exp graph op order.
+// res[t][s * n + i]. Each kernel mirrors the reference implementation's qwen4exp graph op order.
 // ============================================================================
 
 // y[row] (+)= sum_k bf16(W[row][k]) * x[k]. grid = (M, T); a_offset is in bytes.
@@ -15522,7 +15522,7 @@ extern "C" __global__ void qwen4_ple_rewind(const float* old, const float* norme
     }
 }
 
-// The MTP block's eh_proj input for T tokens (llama.cpp's qwen4exp graph_mtp):
+// The MTP block's eh_proj input for T tokens (the reference implementation's qwen4exp graph_mtp):
 // row (t, s) is [enorm(emb_t) ; hnorm(h_t)_s], where hnorm is ONE RMS norm
 // over all hc*n values of h_t, the target's residual streams before the
 // token. h_t is row h0_row of `h0` for t = 0 and row h_row + t - 1 of `h`
@@ -15556,7 +15556,7 @@ extern "C" __global__ void qwen4_mtp_input(const float* emb, const float* h0, co
 // keys, RMS-normed and rotated to the block's first position. A token sees the
 // complete blocks that end at or before it; once there are more than n_top, it
 // keeps the n_top blocks with the highest sum over indexer heads of
-// relu(q_h . pooled), plus its own incomplete block (llama.cpp's qwen4exp).
+// relu(q_h . pooled), plus its own incomplete block (the reference implementation's qwen4exp).
 struct QsaKeyPush { unsigned dim, base, T, g0, kpool, rope_half; float eps; };
 
 // raw[base + t] = half(k[t]). grid = T, block = dim.

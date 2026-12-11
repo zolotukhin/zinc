@@ -16,6 +16,9 @@ test.skipIf(process.platform !== 'linux')(
         [
           'build',
           'upload-copy-contract',
+          // The fixture only exists in Vulkan builds; a ROCm host would
+          // otherwise auto-select the ROCm backend.
+          '-Dbackend=vulkan',
           '-Dshaders=false',
           '-Doptimize=Debug',
           '--prefix',

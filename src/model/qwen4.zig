@@ -224,7 +224,7 @@ test "Qwen4 PLE rows follow the reference n-gram hash" {
     const layout = testLayout();
     var rows: [16]u32 = undefined;
     // Computed by a Python port of llm_graph_input_qwen4exp_ple::set_input
-    // (llama.cpp src/models/qwen4exp.cpp) with the Qwen4-35B-A3B GGUF constants.
+    // (the reference implementation's src/models/qwen4exp.cpp) with the Qwen4-35B-A3B GGUF constants.
     layout.pleRows(9707, &.{ 151644, 872 }, &rows);
     const expected = [16]u32{
         5195486,  18112008, 25723113,  30598090,  46901776,  55468242,  67249079,  76351767,

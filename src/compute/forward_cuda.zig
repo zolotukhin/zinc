@@ -3522,7 +3522,7 @@ pub const ForwardCuda = struct {
     }
 
     // ---- Qwen4 MTP ------------------------------------------------------------
-    // The MTP block (llama.cpp's qwen4exp graph_mtp) is one full Qwen4 layer:
+    // The MTP block (the reference implementation's qwen4exp graph_mtp) is one full Qwen4 layer:
     // eh_proj over [enorm(e) ; hnorm(h)_s] for each residual stream s, the
     // attention and MoE blocks with their mixers, then its own head mixer and
     // the shared LM head. h is the target's residual streams before the head

@@ -2246,6 +2246,8 @@ const AcceleratorManager = struct {
     max_ctx: u32,
     inventory: accelerator_catalog.Inventory,
     current: ?*AcceleratorResources = null,
+    /// UNIX seconds when the server started, for `/health` uptime.
+    started_at: i64 = 0,
     /// Every generation holds a shared lease until its channel has drained.
     /// Exclusive lifecycle operations therefore never release in-use weights.
     lifecycle: host_io.RwLock = .{},
@@ -2377,6 +2379,7 @@ fn runCudaServe(device: *cuda_device_mod.CudaDevice, initial_path: []const u8, c
         .device = device,
         .config = config,
         .max_ctx = max_ctx,
+        .started_at = host_io.timestamp(),
         .inventory = try accelerator_catalog.Inventory.init(allocator, initial_path, .{
             .bytes = device.totalMemory(),
             .profile = nativeGpuProfile(device, &arch_buf),
@@ -2463,10 +2466,21 @@ fn acceleratorInfo(model_id: ?[]const u8, context_length: u32) !capabilities_mod
     return value;
 }
 
-fn buildCudaServeHealthJson(allocator: std.mem.Allocator, model_path: ?[]const u8, context_length: u32, capability: anytype) ![]u8 {
+/// Request load reported by the native server's `/health`, as the Vulkan
+/// server reports it.
+const ServeHealthLoad = struct {
+    active_requests: u32 = 0,
+    queued_requests: u32 = 0,
+    uptime_seconds: u64 = 0,
+};
+
+fn buildCudaServeHealthJson(allocator: std.mem.Allocator, model_path: ?[]const u8, context_length: u32, capability: anytype, load: ServeHealthLoad) ![]u8 {
     const value = try acceleratorInfo(model_path, context_length);
     return std.json.Stringify.valueAlloc(allocator, .{
         .status = "ok",
+        .active_requests = load.active_requests,
+        .queued_requests = load.queued_requests,
+        .uptime_seconds = load.uptime_seconds,
         .schema_version = value.schema_version,
         .build = value.build,
         .backend = value.backend,
@@ -2685,7 +2699,7 @@ test "MTP serving health and model discovery report the same runtime capability"
         .{ .supports_mtp = true, .default_enabled = false, .unavailable_reason = "" },
         .{ .supports_mtp = false, .default_enabled = false, .unavailable_reason = "MTP requires one request slot" },
     }) |capability| {
-        const health = try buildCudaServeHealthJson(allocator, "/fixtures/Qwen3.8-27B-Q4_K_M.gguf", 8192, capability);
+        const health = try buildCudaServeHealthJson(allocator, "/fixtures/Qwen3.8-27B-Q4_K_M.gguf", 8192, capability, .{ .active_requests = 1, .queued_requests = 2, .uptime_seconds = 3 });
         defer allocator.free(health);
         const models = try buildCudaServeModelsJson(allocator, "/fixtures/Qwen3.8-27B-Q4_K_M.gguf", 8192, true, capability);
         defer allocator.free(models);
@@ -2709,6 +2723,9 @@ test "MTP serving health and model discovery report the same runtime capability"
         try std.testing.expectEqualStrings("zinc", model.object.get("owned_by").?.string);
         try std.testing.expectEqual(@as(i64, 0), model.object.get("created").?.integer);
         try std.testing.expectEqual(@as(i64, 1), parsed_health.value.object.get("schema_version").?.integer);
+        inline for (.{ .{ "active_requests", 1 }, .{ "queued_requests", 2 }, .{ "uptime_seconds", 3 } }) |field| {
+            try std.testing.expectEqual(@as(i64, field[1]), parsed_health.value.object.get(field[0]).?.integer);
+        }
         try std.testing.expect(parsed_health.value.object.get("build") != null);
         try std.testing.expect(parsed_health.value.object.get("capabilities").?.object.get("browser_ui").?.bool == (capabilities_mod.currentBackend() != .cuda));
         try std.testing.expect(std.mem.indexOf(u8, health, "/fixtures/") == null);
@@ -2745,7 +2762,7 @@ test "accelerator model discovery preserves reload candidates after unload and r
             try std.testing.expect(model.get("path") == null);
         }
     }
-    const idle = try buildCudaServeHealthJson(allocator, null, 0, TestServeMtpCapability{ .supports_mtp = false, .default_enabled = false, .unavailable_reason = "No model is loaded." });
+    const idle = try buildCudaServeHealthJson(allocator, null, 0, TestServeMtpCapability{ .supports_mtp = false, .default_enabled = false, .unavailable_reason = "No model is loaded." }, .{});
     defer allocator.free(idle);
     var parsed_idle = try std.json.parseFromSlice(std.json.Value, allocator, idle, .{});
     defer parsed_idle.deinit();
@@ -3009,7 +3026,12 @@ fn handleServeConn(ctx: *ServeConnCtx) void {
                 return;
             }
         }
-        const body = buildCudaServeHealthJson(ctx.allocator, active_id, active_context, capability) catch {
+        const counts: cuda_serve_mod.ServeEngine.RequestCounts = if (current) |resource| resource.engine.?.requestCounts() else .{ .active = 0, .queued = 0 };
+        const body = buildCudaServeHealthJson(ctx.allocator, active_id, active_context, capability, .{
+            .active_requests = counts.active,
+            .queued_requests = counts.queued,
+            .uptime_seconds = @intCast(@max(host_io.timestamp() - manager.started_at, 0)),
+        }) catch {
             conn.sendError(500, "server_error", "Failed to describe runtime capability") catch {};
             return;
         };

@@ -889,9 +889,12 @@ class ReleaseTest(unittest.TestCase):
         return archive
 
     def install(self, release_version="9.8.7", *args, **overrides):
+        # An empty DRM root makes detection independent of the host's GPUs;
+        # tests that exercise vendor detection pass their own.
         env = {**os.environ, "ZINC_VERSION": "v" + release_version,
                "ZINC_BASE_URL": (self.root / "release").as_uri(),
-               "ZINC_INSTALL_DIR": str(self.root / "installation"), "ZINC_BIN_DIR": str(self.root / "commands")}
+               "ZINC_INSTALL_DIR": str(self.root / "installation"), "ZINC_BIN_DIR": str(self.root / "commands"),
+               "ZINC_DRM_SYSFS_ROOT": str(self.root / "no-gpus")}
         env.pop("ZINC_BACKEND", None)
         env.update(overrides)
         return subprocess.run(["bash", str(ROOT / "scripts/install.sh"), *args], cwd=self.root,
