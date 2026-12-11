@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test";
-import { resolve } from "node:path";
+import { describe, expect, test } from 'bun:test';
+import { resolve } from 'node:path';
 
 // We can't import non-exported internals, so we test the script's
 // parseTokPerSec, parseOutputText, detectRegressions, formatRegressionTable,
@@ -18,7 +18,7 @@ function parseTokPerSec(output: string): number | null {
   if (m) {
     const tokens = parseInt(m[1], 10);
     let seconds = parseFloat(m[2]);
-    if (m[3] === "ms") seconds /= 1000;
+    if (m[3] === 'ms') seconds /= 1000;
     if (seconds > 0) return tokens / seconds;
   }
   const m2 = output.match(/(\d+\.?\d*)\s*tok\/s/i);
@@ -27,38 +27,38 @@ function parseTokPerSec(output: string): number | null {
 
 function parseOutputText(output: string): string {
   const m = output.match(/Output\s*\(\d+\s*tokens?\)\s*:\s*(.+)/i);
-  return m ? m[1].trim().slice(0, 200) : "";
+  return m ? m[1].trim().slice(0, 200) : '';
 }
 
-describe("parseTokPerSec", () => {
+describe('parseTokPerSec', () => {
   test("parses 'Generated N tokens in Xs' format", () => {
-    expect(parseTokPerSec("Generated 32 tokens in 0.88s")).toBeCloseTo(36.36, 1);
+    expect(parseTokPerSec('Generated 32 tokens in 0.88s')).toBeCloseTo(36.36, 1);
   });
 
-  test("parses milliseconds", () => {
-    expect(parseTokPerSec("Generated 32 tokens in 880ms")).toBeCloseTo(36.36, 1);
+  test('parses milliseconds', () => {
+    expect(parseTokPerSec('Generated 32 tokens in 880ms')).toBeCloseTo(36.36, 1);
   });
 
-  test("parses tok/s format", () => {
-    expect(parseTokPerSec("decode: 42.5 tok/s")).toBeCloseTo(42.5, 1);
+  test('parses tok/s format', () => {
+    expect(parseTokPerSec('decode: 42.5 tok/s')).toBeCloseTo(42.5, 1);
   });
 
-  test("returns null for no match", () => {
-    expect(parseTokPerSec("no tokens here")).toBeNull();
+  test('returns null for no match', () => {
+    expect(parseTokPerSec('no tokens here')).toBeNull();
   });
 });
 
-describe("parseOutputText", () => {
-  test("extracts output text", () => {
-    expect(parseOutputText("Output (32 tokens): Paris. The capital")).toBe("Paris. The capital");
+describe('parseOutputText', () => {
+  test('extracts output text', () => {
+    expect(parseOutputText('Output (32 tokens): Paris. The capital')).toBe('Paris. The capital');
   });
 
-  test("handles single token", () => {
-    expect(parseOutputText("Output (1 token): Paris")).toBe("Paris");
+  test('handles single token', () => {
+    expect(parseOutputText('Output (1 token): Paris')).toBe('Paris');
   });
 
-  test("returns empty for no match", () => {
-    expect(parseOutputText("no output line")).toBe("");
+  test('returns empty for no match', () => {
+    expect(parseOutputText('no output line')).toBe('');
   });
 });
 
@@ -88,7 +88,7 @@ const REGRESSION_FLOOR = 0.5;
 function detectRegressions(baselines: ModelBaseline[], after: ModelBaseline[]): RegressionReport[] {
   const reports: RegressionReport[] = [];
   for (const baseline of baselines) {
-    const match = after.find(a => a.id === baseline.id);
+    const match = after.find((a) => a.id === baseline.id);
     if (!match || baseline.tokPerSec == null) continue;
     const baselineTps = baseline.tokPerSec;
     const afterTps = match.tokPerSec ?? 0;
@@ -111,89 +111,89 @@ function detectRegressions(baselines: ModelBaseline[], after: ModelBaseline[]): 
 
 function makeBaseline(overrides: Partial<ModelBaseline> = {}): ModelBaseline {
   return {
-    id: "test-model",
-    path: "/tmp/test.gguf",
+    id: 'test-model',
+    path: '/tmp/test.gguf',
     tokPerSec: 36,
     tokPerSecSamples: [35.8, 36, 36.2],
     correct: true,
-    outputPreview: "Paris. The capital of France",
+    outputPreview: 'Paris. The capital of France',
     ...overrides,
   };
 }
 
-describe("detectRegressions", () => {
-  test("no regression when performance is stable", () => {
-    const baselines = [makeBaseline({ id: "m1", tokPerSec: 36 })];
-    const after = [makeBaseline({ id: "m1", tokPerSec: 35.5 })];
+describe('detectRegressions', () => {
+  test('no regression when performance is stable', () => {
+    const baselines = [makeBaseline({ id: 'm1', tokPerSec: 36 })];
+    const after = [makeBaseline({ id: 'm1', tokPerSec: 35.5 })];
     const reports = detectRegressions(baselines, after);
     expect(reports.length).toBe(1);
     expect(reports[0].regressed).toBe(false);
   });
 
-  test("detects regression beyond threshold", () => {
-    const baselines = [makeBaseline({ id: "m1", tokPerSec: 36 })];
-    const after = [makeBaseline({ id: "m1", tokPerSec: 34 })]; // -2 tok/s = -5.5%
+  test('detects regression beyond threshold', () => {
+    const baselines = [makeBaseline({ id: 'm1', tokPerSec: 36 })];
+    const after = [makeBaseline({ id: 'm1', tokPerSec: 34 })]; // -2 tok/s = -5.5%
     const reports = detectRegressions(baselines, after);
     expect(reports[0].regressed).toBe(true);
     expect(reports[0].deltaTps).toBeCloseTo(-2, 1);
   });
 
-  test("detects correctness regression", () => {
-    const baselines = [makeBaseline({ id: "m1", correct: true })];
-    const after = [makeBaseline({ id: "m1", correct: false, tokPerSec: 40 })];
+  test('detects correctness regression', () => {
+    const baselines = [makeBaseline({ id: 'm1', correct: true })];
+    const after = [makeBaseline({ id: 'm1', correct: false, tokPerSec: 40 })];
     const reports = detectRegressions(baselines, after);
     expect(reports[0].regressed).toBe(true);
   });
 
-  test("handles multiple models independently", () => {
+  test('handles multiple models independently', () => {
     const baselines = [
-      makeBaseline({ id: "small", tokPerSec: 120 }),
-      makeBaseline({ id: "large", tokPerSec: 36 }),
+      makeBaseline({ id: 'small', tokPerSec: 120 }),
+      makeBaseline({ id: 'large', tokPerSec: 36 }),
     ];
     const after = [
-      makeBaseline({ id: "small", tokPerSec: 110 }), // -8.3% → regressed
-      makeBaseline({ id: "large", tokPerSec: 37 }),   // +2.8% → ok
+      makeBaseline({ id: 'small', tokPerSec: 110 }), // -8.3% → regressed
+      makeBaseline({ id: 'large', tokPerSec: 37 }), // +2.8% → ok
     ];
     const reports = detectRegressions(baselines, after);
-    const small = reports.find(r => r.model.id === "small")!;
-    const large = reports.find(r => r.model.id === "large")!;
+    const small = reports.find((r) => r.model.id === 'small')!;
+    const large = reports.find((r) => r.model.id === 'large')!;
     expect(small.regressed).toBe(true);
     expect(large.regressed).toBe(false);
   });
 
-  test("respects floor threshold for slow models", () => {
+  test('respects floor threshold for slow models', () => {
     // At 5 tok/s, 3% = 0.15, but floor is 0.5
-    const baselines = [makeBaseline({ id: "m1", tokPerSec: 5 })];
-    const after = [makeBaseline({ id: "m1", tokPerSec: 4.6 })]; // -0.4 < 0.5 floor
+    const baselines = [makeBaseline({ id: 'm1', tokPerSec: 5 })];
+    const after = [makeBaseline({ id: 'm1', tokPerSec: 4.6 })]; // -0.4 < 0.5 floor
     const reports = detectRegressions(baselines, after);
     expect(reports[0].regressed).toBe(false);
   });
 
-  test("uses floor threshold when it exceeds percentage", () => {
-    const baselines = [makeBaseline({ id: "m1", tokPerSec: 5 })];
-    const after = [makeBaseline({ id: "m1", tokPerSec: 4.4 })]; // -0.6 > 0.5 floor
+  test('uses floor threshold when it exceeds percentage', () => {
+    const baselines = [makeBaseline({ id: 'm1', tokPerSec: 5 })];
+    const after = [makeBaseline({ id: 'm1', tokPerSec: 4.4 })]; // -0.6 > 0.5 floor
     const reports = detectRegressions(baselines, after);
     expect(reports[0].regressed).toBe(true);
   });
 
-  test("skips models with null baseline", () => {
-    const baselines = [makeBaseline({ id: "m1", tokPerSec: null })];
-    const after = [makeBaseline({ id: "m1", tokPerSec: 30 })];
+  test('skips models with null baseline', () => {
+    const baselines = [makeBaseline({ id: 'm1', tokPerSec: null })];
+    const after = [makeBaseline({ id: 'm1', tokPerSec: 30 })];
     const reports = detectRegressions(baselines, after);
     expect(reports.length).toBe(0);
   });
 
-  test("handles missing model in after results", () => {
-    const baselines = [makeBaseline({ id: "m1" }), makeBaseline({ id: "m2" })];
-    const after = [makeBaseline({ id: "m1" })]; // m2 missing
+  test('handles missing model in after results', () => {
+    const baselines = [makeBaseline({ id: 'm1' }), makeBaseline({ id: 'm2' })];
+    const after = [makeBaseline({ id: 'm1' })]; // m2 missing
     const reports = detectRegressions(baselines, after);
     expect(reports.length).toBe(1);
-    expect(reports[0].model.id).toBe("m1");
+    expect(reports[0].model.id).toBe('m1');
   });
 
-  test("improvement is not a regression", () => {
-    const baselines = [makeBaseline({ id: "m1", tokPerSec: 36 })];
-    const after = [makeBaseline({ id: "m1", tokPerSec: 42 })];
+  test('improvement is not a regression', () => {
+    const baselines = [makeBaseline({ id: 'm1', tokPerSec: 36 })];
+    const after = [makeBaseline({ id: 'm1', tokPerSec: 42 })];
     const reports = detectRegressions(baselines, after);
     expect(reports[0].regressed).toBe(false);
     expect(reports[0].deltaTps).toBeCloseTo(6, 1);
@@ -202,25 +202,28 @@ describe("detectRegressions", () => {
 
 // ── script compiles ─────────────────────────────────────────────────
 
-describe("guided_change.ts", () => {
-  test("transpiles without errors", async () => {
-    const result = Bun.spawnSync(["bun", "build", resolve(import.meta.dir, "guided_change.ts"), "--outdir", "/tmp/gc-test"], {
-      cwd: resolve(import.meta.dir, ".."),
-    });
+describe('guided_change.ts', () => {
+  test('transpiles without errors', async () => {
+    const result = Bun.spawnSync(
+      ['bun', 'build', resolve(import.meta.dir, 'guided_change.ts'), '--outdir', '/tmp/gc-test'],
+      {
+        cwd: resolve(import.meta.dir, '..'),
+      },
+    );
     expect(result.exitCode).toBe(0);
   });
 
-  test("--help exits cleanly", async () => {
-    const proc = Bun.spawn(["bun", resolve(import.meta.dir, "guided_change.ts"), "--help"], {
-      cwd: resolve(import.meta.dir, ".."),
-      stdout: "pipe",
-      stderr: "pipe",
+  test('--help exits cleanly', async () => {
+    const proc = Bun.spawn(['bun', resolve(import.meta.dir, 'guided_change.ts'), '--help'], {
+      cwd: resolve(import.meta.dir, '..'),
+      stdout: 'pipe',
+      stderr: 'pipe',
     });
     const exitCode = await proc.exited;
     const stdout = await new Response(proc.stdout).text();
     expect(exitCode).toBe(0);
-    expect(stdout).toContain("--prompt");
-    expect(stdout).toContain("--agent");
-    expect(stdout).toContain("--models");
+    expect(stdout).toContain('--prompt');
+    expect(stdout).toContain('--agent');
+    expect(stdout).toContain('--models');
   });
 });

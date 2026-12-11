@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'bun:test';
-import { createZigApiAgentPayload, loadZigApi, parseZigModule, renderZigApiAgentText } from './zig-api-loader';
+import {
+  createZigApiAgentPayload,
+  loadZigApi,
+  parseZigModule,
+  renderZigApiAgentText,
+} from './zig-api-loader';
 
 describe('parseZigModule', () => {
   it('extracts module docs, symbols, and nested methods', () => {
@@ -31,14 +36,14 @@ pub fn compute(
     return input * 2;
 }
 `,
-      'compute/example.zig'
+      'compute/example.zig',
     );
 
     expect(module).not.toBeNull();
     expect(module?.section).toBe('Shader Dispatch');
     expect(module?.summary).toBe('Example module summary.');
     expect(module?.overview).toEqual(['Example module overview paragraph.']);
-    expect(module?.symbols.map(symbol => symbol.name)).toEqual(['Example', 'compute']);
+    expect(module?.symbols.map((symbol) => symbol.name)).toEqual(['Example', 'compute']);
     expect(module?.codeLineCount).toBe(12);
     expect(module?.symbols[0]?.members).toHaveLength(1);
     expect(module?.symbols[0]?.members[0]?.qualifiedName).toBe('Example.init');
@@ -55,7 +60,7 @@ pub fn compute(
     pub const Nested = struct {};
     fn hidden() void {}
 };`,
-      'model/container.zig'
+      'model/container.zig',
     );
 
     expect(module).not.toBeNull();
@@ -73,33 +78,41 @@ describe('loadZigApi', () => {
     expect(api.codeLineCount).toBeGreaterThan(1000);
     expect(api.exportCount).toBeGreaterThan(10);
     expect(api.memberCount).toBeGreaterThan(10);
-    expect(api.sections.some(section => section.title === 'Vulkan Runtime')).toBe(true);
-    expect(api.modules.some(module => module.href === '/zinc/docs/zig-api/loader/')).toBe(true);
+    expect(api.sections.some((section) => section.title === 'Vulkan Runtime')).toBe(true);
+    expect(api.modules.some((module) => module.href === '/zinc/docs/zig-api/loader/')).toBe(true);
   }, 120000);
 
   it('gives every generated module and symbol a unique stable route', async () => {
     const api = await loadZigApi();
-    const moduleHrefs = api.modules.map(module => module.href);
+    const moduleHrefs = api.modules.map((module) => module.href);
 
     expect(new Set(moduleHrefs).size).toBe(api.moduleCount);
-    expect(api.modules.find(module => module.sourcePath === 'src/cuda/buffer.zig')?.href)
-      .toBe('/zinc/docs/zig-api/buffer/');
-    expect(api.modules.find(module => module.sourcePath === 'src/metal/buffer.zig')?.href)
-      .toBe('/zinc/docs/zig-api/metal-buffer/');
-    expect(api.modules.find(module => module.sourcePath === 'src/vulkan/buffer.zig')?.href)
-      .toBe('/zinc/docs/zig-api/vulkan-buffer/');
+    expect(api.modules.find((module) => module.sourcePath === 'src/cuda/buffer.zig')?.href).toBe(
+      '/zinc/docs/zig-api/buffer/',
+    );
+    expect(api.modules.find((module) => module.sourcePath === 'src/metal/buffer.zig')?.href).toBe(
+      '/zinc/docs/zig-api/metal-buffer/',
+    );
+    expect(api.modules.find((module) => module.sourcePath === 'src/vulkan/buffer.zig')?.href).toBe(
+      '/zinc/docs/zig-api/vulkan-buffer/',
+    );
 
     for (const module of api.modules) {
-      expect(module.symbols.every(symbol => symbol.href.startsWith(`${module.href}#`))).toBe(true);
-      expect(module.symbols.flatMap(symbol => symbol.members)
-        .every(member => member.href.startsWith(`${module.href}#`))).toBe(true);
+      expect(module.symbols.every((symbol) => symbol.href.startsWith(`${module.href}#`))).toBe(
+        true,
+      );
+      expect(
+        module.symbols
+          .flatMap((symbol) => symbol.members)
+          .every((member) => member.href.startsWith(`${module.href}#`)),
+      ).toBe(true);
     }
   }, 120000);
 
   it('extracts struct layout metadata for rendered API docs', async () => {
     const api = await loadZigApi();
-    const gguf = api.modules.find(module => module.slug === 'gguf');
-    const tensorInfo = gguf?.symbols.find(symbol => symbol.qualifiedName === 'TensorInfo');
+    const gguf = api.modules.find((module) => module.slug === 'gguf');
+    const tensorInfo = gguf?.symbols.find((symbol) => symbol.qualifiedName === 'TensorInfo');
 
     expect(gguf).toBeDefined();
     expect(tensorInfo?.symbolKind).toBe('struct');
@@ -109,7 +122,7 @@ describe('loadZigApi', () => {
       expect(tensorInfo?.size).toBeGreaterThan(0);
       expect(tensorInfo.alignment).toBeGreaterThan(0);
       expect(tensorInfo.fields?.length).toBeGreaterThan(0);
-      expect(tensorInfo.fields?.some(field => field.name === 'dims')).toBe(true);
+      expect(tensorInfo.fields?.some((field) => field.name === 'dims')).toBe(true);
     }
   }, 120000);
 
@@ -131,13 +144,16 @@ describe('loadZigApi', () => {
       'src/zinc_rt/isa/cpu_zig/moe_gate_topk.zig',
     ];
     for (const path of knownTaintedSeeds) {
-      const module = api.modules.find(mod => mod.sourcePath === path);
+      const module = api.modules.find((mod) => mod.sourcePath === path);
       expect(module, `module ${path} missing from loaded API`).toBeDefined();
       const summary = module?.summary ?? '';
       expect(summary.length).toBeGreaterThan(0);
       for (const sym of module?.symbols ?? []) {
         if (sym.symbolKind === 'struct') {
-          expect(sym.size, `struct ${path}::${sym.qualifiedName} should have no extracted size`).toBeUndefined();
+          expect(
+            sym.size,
+            `struct ${path}::${sym.qualifiedName} should have no extracted size`,
+          ).toBeUndefined();
         }
       }
     }
@@ -151,25 +167,25 @@ describe('loadZigApi', () => {
     // imports elsewhere sit behind a comptime-dead `if (is_cuda)` branch). The
     // per-file docs still render; only the @sizeOf/@offsetOf numbers are skipped.
     const api = await loadZigApi();
-    const cudaModules = api.modules.filter(mod => mod.sourcePath.startsWith('src/cuda/'));
+    const cudaModules = api.modules.filter((mod) => mod.sourcePath.startsWith('src/cuda/'));
     expect(cudaModules.length, 'expected CUDA backend modules in the API').toBeGreaterThan(0);
     for (const module of cudaModules) {
       expect(
         (module.summary ?? '').length,
-        `cuda module ${module.sourcePath} should still render docs`
+        `cuda module ${module.sourcePath} should still render docs`,
       ).toBeGreaterThan(0);
       for (const sym of module.symbols) {
         if (sym.symbolKind === 'struct') {
           expect(
             sym.size,
-            `struct ${module.sourcePath}::${sym.qualifiedName} should have no extracted size`
+            `struct ${module.sourcePath}::${sym.qualifiedName} should have no extracted size`,
           ).toBeUndefined();
         }
       }
     }
     // The backend abstraction textually imports cuda behind a comptime-dead branch
     // and must stay analyzable — it must not be swept up by the cuda exclusion.
-    const iface = api.modules.find(mod => mod.sourcePath === 'src/gpu/interface.zig');
+    const iface = api.modules.find((mod) => mod.sourcePath === 'src/gpu/interface.zig');
     expect(iface, 'gpu/interface.zig should remain in the analyzable set').toBeDefined();
   }, 120000);
 
@@ -178,12 +194,12 @@ describe('loadZigApi', () => {
     // loader has no entry for `foo` and falls back to an auto-generated meta
     // with description `${title} modules and helpers.`.
     const api = await loadZigApi();
-    const autoGenerated = api.sections.filter(section =>
-      section.description === `${section.title} modules and helpers.`
+    const autoGenerated = api.sections.filter(
+      (section) => section.description === `${section.title} modules and helpers.`,
     );
     expect(
-      autoGenerated.map(section => section.title),
-      `unregistered @section values: ${autoGenerated.map(s => s.title).join(', ')}`
+      autoGenerated.map((section) => section.title),
+      `unregistered @section values: ${autoGenerated.map((s) => s.title).join(', ')}`,
     ).toEqual([]);
   }, 120000);
 
@@ -196,19 +212,27 @@ describe('loadZigApi', () => {
     expect(payload.json_url).toBe('https://zolotukhin.ai/zinc/docs/zig-api.json');
     expect(payload.counts.code_lines).toBeGreaterThan(1000);
     expect(payload.sections.length).toBeGreaterThan(0);
-    expect(payload.sections.some(section => section.modules.some(module => module.symbols.length > 0))).toBe(true);
+    expect(
+      payload.sections.some((section) =>
+        section.modules.some((module) => module.symbols.length > 0),
+      ),
+    ).toBe(true);
     expect(text).toContain('# ZINC Zig API');
     expect(text).toContain('JSON export: https://zolotukhin.ai/zinc/docs/zig-api.json');
     expect(text).toContain('Zig code lines');
-    expect(text).toContain('Guidance: Use the generated Zig API as the canonical internal runtime reference.');
+    expect(text).toContain(
+      'Guidance: Use the generated Zig API as the canonical internal runtime reference.',
+    );
   }, 120000);
 
   it('keeps module-level Zig API docs populated for exported modules', async () => {
     const api = await loadZigApi();
-    const missingOverview = api.modules.filter(module => module.overview.length === 0);
-    const genericSummary = api.modules.filter(module => module.summary.startsWith('Public API surface for '));
+    const missingOverview = api.modules.filter((module) => module.overview.length === 0);
+    const genericSummary = api.modules.filter((module) =>
+      module.summary.startsWith('Public API surface for '),
+    );
 
-    expect(missingOverview.map(module => module.sourcePath)).toEqual([]);
-    expect(genericSummary.map(module => module.sourcePath)).toEqual([]);
+    expect(missingOverview.map((module) => module.sourcePath)).toEqual([]);
+    expect(genericSummary.map((module) => module.sourcePath)).toEqual([]);
   }, 120000);
 });
