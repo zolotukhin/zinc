@@ -14868,7 +14868,7 @@
           "prompt": "A teammate sent two local LLM benchmark screenshots with different tok/s numbers for the same model. Explain the likely causes in two short paragraphs, then give one concrete measurement rule.",
           "max_tokens": 96,
           "notes": [
-            "Measured on December 10, 2026 with the standard performance suite, not the matched campaign behind the other ROCm rows: one reusable single-slot server per engine, one warmup and three measured requests per workload, medians.",
+            "Measured with the standard performance suite, not the matched campaign behind the other ROCm rows: one reusable single-slot server per engine, one warmup and three measured requests per workload, medians.",
             "Both engines use the same Q4_K_M GGUF, F32 K/V cache, 4,096 context tokens and the HIP backend (llama.cpp on ROCm0). Speculative decoding is off for both engines.",
             "The llama.cpp baseline is upstream master d3178706, newer than the 5b1ba66 build used for the other ROCm rows."
           ],

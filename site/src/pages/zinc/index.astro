@@ -26,24 +26,40 @@ const communityLinks = [
   },
 ];
 const inklingArticle = '/blog/2026-11-26-inkling-2-mini-amd-rx-9070-xt-radeon-ai-pro-r9700-benchmarks/';
+const qwen4Setup = '/zinc/docs/running-zinc/#qwen4-35b-a3b-on-amd-rdna4';
 const breadcrumbItems = [{ name: 'Home', href: '/' }, { name: 'ZINC' }];
 const target = benchmarkData.targets.find((target: any) => target.id === 'rdna-rocm');
 const median = (metric: any) => metric?.median ?? metric?.avg ?? null;
 const rate = (value: number | null) => value == null ? '—' : value.toFixed(2);
 const examples = [
-  { id: 'inkling-2-mini-q4-0', label: 'Inkling 2 Mini Q4_0' },
-  { id: 'qwen35-9b-q4k-m', label: 'Qwen 3.5 9B Q4_K_M' },
-  { id: 'qwen38-27b-q4k-m', label: 'Qwen 3.8 27B Q4_K_M' },
-].map(({ id, label }) => {
+  { id: 'qwen4-35b-a3b-q4k-m', label: 'Qwen4 35B-A3B Q4_K_M', short: 'Qwen4' },
+  { id: 'inkling-2-mini-q4-0', label: 'Inkling 2 Mini Q4_0', short: 'Inkling' },
+  { id: 'qwen35-9b-q4k-m', label: 'Qwen 3.5 9B Q4_K_M', short: 'Qwen 3.5' },
+  { id: 'qwen38-27b-q4k-m', label: 'Qwen 3.8 27B Q4_K_M', short: 'Qwen 3.8' },
+].map(({ id, label, short }) => {
   const model = target?.models?.find((model: any) => model.id === id);
   const scenario = model?.scenarios?.find((scenario: any) => scenario.id === 'context-long');
   const pair = scenario?.variants?.mtp_off ?? scenario;
-  return { label, zinc: median(pair?.zinc?.decode_tps), baseline: median(pair?.baseline?.decode_tps) };
+  return {
+    label, short, zinc: median(pair?.zinc?.decode_tps), baseline: median(pair?.baseline?.decode_tps),
+    measured: (model?.generated_at ?? target?.generated_at)?.slice(0, 10),
+    llama: (model?.provenance ?? target?.provenance)?.llama_cpp?.commit?.slice(0, 8),
+  };
 });
+// Rows can come from different runs; name each run's date and llama.cpp build.
+const runs = [...examples.reduce((byRun, row) => {
+  const key = `${row.measured} ${row.llama}`;
+  return byRun.set(key, [...(byRun.get(key) ?? []), row]);
+}, new Map<string, typeof examples>()).values()].sort((a, b) => a.length - b.length);
+const runNote = runs.map((rows, index) => {
+  const who = runs.length === 1 ? 'Measured' : index === runs.length - 1 ? 'other rows' : rows.map((row) => row.short).join(' and ');
+  return `${who} ${rows[0].measured} against llama.cpp ${rows[0].llama}`;
+}).join('; ');
+const qwen4 = examples[0];
 const platforms = [
   { name: 'AMD Radeon', backend: 'HIP / ROCm', note: 'Linux · RDNA · R9700 / gfx1201 qualified', href: '/zinc/docs/rocm/', link: 'HIP setup' },
   { name: 'Apple Silicon', backend: 'Metal · preview', note: 'macOS · M-series', href: '/zinc/docs/getting-started/#macos-apple-silicon', link: 'Mac setup' },
-  { name: 'Intel Arc', backend: 'Vulkan', note: 'Linux · Xe2 / Battlemage', href: '/zinc/docs/intel-gpu-reference/', link: 'Intel setup' },
+  { name: 'Intel Arc', backend: 'Vulkan', note: 'Linux · Xe2 / Battlemage', href: '/zinc/docs/getting-started/#install-zinc', link: 'Intel setup' },
   { name: 'NVIDIA RTX', backend: 'CUDA · experimental', note: 'Linux / WSL2', href: '/zinc/docs/hardware-requirements/', link: 'Requirements' },
 ];
 const description = 'Run GGUF language models with native HIP / ROCm on AMD RDNA or Vulkan on Intel. Use the command line, browser chat or an OpenAI-compatible local API.';
@@ -93,10 +109,11 @@ const description = 'Run GGUF language models with native HIP / ROCm on AMD RDNA
         </div>
       </div>
       <p class="build-note">One native binary · Zig {compilerVersion} · MIT licensed</p>
+      {qwen4.zinc != null && qwen4.baseline != null && <p class="article-note"><a href="/zinc/benchmarks/#rdna-rocm">Qwen4 35B-A3B on the R9700 · ZINC {rate(qwen4.zinc)} tok/s, llama.cpp {rate(qwen4.baseline)} →</a></p>}
       <p class="article-note"><a href={inklingArticle}>Inkling 2 Mini benchmarks on RX 9070 XT and R9700 →</a></p>
     </div>
-    <div class="use-cases" aria-label="Ways to use ZINC">
-      <a href="/zinc/docs/getting-started/#start-the-chat-ui">
+    <nav class="use-cases" aria-label="Ways to use ZINC">
+      <a href="/zinc/docs/running-zinc/#browser-chat">
         <span class="number" aria-hidden="true">01</span>
         <div><h2>Chat in your browser</h2><p>HIP / ROCm, Vulkan and the Metal preview.</p></div>
         <span aria-hidden="true">↗</span>
@@ -111,7 +128,7 @@ const description = 'Run GGUF language models with native HIP / ROCm on AMD RDNA
         <div><h2>Connect your apps</h2><p>Use an OpenAI-compatible local API.</p></div>
         <span aria-hidden="true">↗</span>
       </a>
-    </div>
+    </nav>
   </section>
 
   <section class="page-section quickstart" aria-labelledby="start-heading" data-installed-quickstart>
@@ -132,6 +149,7 @@ zinc --check
 zinc model pull inkling-2-mini-q4-0
 zinc serve --model-id inkling-2-mini-q4-0 -c 4096 --parallel 1`} />
       <p class="caption">This HIP example serves Inkling 2 Mini at 4,096 tokens. See <a href="/zinc/docs/running-zinc/#inkling-2-mini-on-amd-rdna4">browser chat and DSpark</a> or <a href="/zinc/docs/hardware-requirements/">memory requirements</a>.</p>
+      <p class="caption">On a 32 GB R9700, ZINC's main model is <strong>Qwen4 35B-A3B</strong>. It needs a HIP build from <code>main</code> until the next release: <a href={qwen4Setup}>Qwen4 setup →</a></p>
     </div>
   </section>
 
@@ -158,6 +176,7 @@ zinc serve --model-id inkling-2-mini-q4-0 -c 4096 --parallel 1`} />
       <h2 id="harness-heading">Use OpenClaw, OpenCode, Hermes Agent, or Pi.</h2>
       <p>Start ZINC on your GPU machine, then run the agent in a second terminal.</p>
       <p>Stop the earlier chat server before starting this one. The HIP / ROCm example serves Qwen 3.5 9B with a 16K context for OpenClaw, OpenCode, and Pi. The Hermes guide uses a separate 64K setup. Follow the <a href="/zinc/docs/rocm/">HIP guide</a> for runtime prerequisites and GPU selection.</p>
+      <p>On a 32 GB R9700 with a HIP build from <code>main</code>, serve <a href={qwen4Setup}>Qwen4 35B-A3B</a> instead: <code>zinc serve --model-id qwen4-35b-a3b-q4k-m --parallel 1 --port 9090</code>. Its 65,536-token default also meets Hermes Agent's 64K minimum.</p>
     </div>
     <div class="terminal-wrap" data-harness-server>
       <TerminalWindow title="1. Start a model server" density="compact" code={`zinc serve --model-id qwen35-9b-q4k-m \\
@@ -228,7 +247,7 @@ node setup-pi.mjs run --project ../my-project`} />
           <tr><th scope="row">{row.label}</th><td><strong>{rate(row.zinc)}</strong></td><td>{rate(row.baseline)}</td></tr>
         ))}</tbody>
       </table>
-      <p class="caption">Radeon AI PRO R9700 · ROCm · Incident Context median · {target?.generated_at?.slice(0, 10)}. Speculative decoding is off for both engines. <a href="/zinc/benchmarks/#rdna-rocm">Method and samples →</a></p>
+      <p class="caption">Radeon AI PRO R9700 · HIP / ROCm · Incident Context median · {runNote}. Speculative decoding is off for both engines. <a href="/zinc/benchmarks/#rdna-rocm">Method and samples →</a></p>
       <p class="engineering-note"><a href={`${inklingArticle}#november-29-rx-9070-xt-follow-up`}>Inkling 2 Mini on RX 9070 XT · DSpark and 16K context results →</a></p>
     </div>
   </section>
