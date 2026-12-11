@@ -42,7 +42,7 @@ const DEFAULT_DOCKER_LLAMA_SERVER = path.join(
 );
 const DEFAULT_RDNA_WORKDIR = '/root/zinc-bench';
 const DEFAULT_RDNA_MODEL_ROOT = '/root/models';
-const TARGET_ORDER = ['rdna', 'rdna-rocm', 'rdna-zinc-rt', 'cuda', 'intel', 'metal'];
+const TARGET_ORDER = ['rdna-rocm', 'rdna', 'rdna-zinc-rt', 'cuda', 'intel', 'metal'];
 const MAX_CAPTURE_CHARS = 256_000;
 
 export function benchmarkIncludesModel(id, selected = null) {
@@ -419,9 +419,16 @@ export function parseArgs(argv) {
   if (args.mtp === 'on' && args.target !== 'rdna')
     throw new Error('--mtp on currently requires --target rdna');
   if (args.runs === 0) throw new Error('--runs must be at least 1');
-  if (!['auto', 'vulkan', 'rocm', 'zinc_rt'].includes(args.rdnaBackend)) {
+  if (args.rdnaBackend === 'auto')
+    // The build's own default now follows the node: ROCm when its development
+    // headers are installed, Vulkan otherwise. Name the backend so a published
+    // row never carries the wrong label.
     throw new Error(
-      `Invalid --rdna-backend '${args.rdnaBackend}'. Expected auto, vulkan, rocm, or zinc_rt.`,
+      '--rdna-backend auto is no longer accepted; pass rocm, or vulkan for the legacy AMD path.',
+    );
+  if (!['vulkan', 'rocm', 'zinc_rt'].includes(args.rdnaBackend)) {
+    throw new Error(
+      `Invalid --rdna-backend '${args.rdnaBackend}'. Expected rocm, vulkan (legacy AMD path), or zinc_rt.`,
     );
   }
   return args;
@@ -462,7 +469,7 @@ function usage() {
   --rdna-build                Build ReleaseFast on the RDNA node before running
   --rdna-start-llama          Start llama-server on the RDNA node before baseline runs
   --rdna-node <name>          Select node-specific env keys, e.g. rdna2 -> ZINC_RDNA2_HOST/PORT/USER
-  --rdna-backend <backend>    ZINC backend to build on RDNA: auto, vulkan, rocm, zinc_rt (default: rocm/HIP)
+  --rdna-backend <backend>    ZINC backend to build on RDNA: rocm, vulkan (legacy), zinc_rt (default: rocm/HIP)
   --intel-sync                Rsync current repo to the Intel node before running
   --intel-build               Build ReleaseFast on the Intel node before running
   --intel-start-llama         Stop stale llama-server processes on the Intel node before baseline runs
@@ -3247,10 +3254,12 @@ async function prepareRdna(args, creds) {
 
   if (args.rdnaBuild) {
     console.log('Building ReleaseFast on RDNA node...');
-    const buildArgs = ['./scripts/zig.sh', 'build', '-Doptimize=ReleaseFast'];
-    if (args.rdnaBackend !== 'auto') {
-      buildArgs.push(`-Dbackend=${args.rdnaBackend}`);
-    }
+    const buildArgs = [
+      './scripts/zig.sh',
+      'build',
+      '-Doptimize=ReleaseFast',
+      `-Dbackend=${args.rdnaBackend}`,
+    ];
     if (args.rdnaSync) {
       const syncedProvenance = await captureGitProvenance(ROOT);
       if (syncedProvenance.version)
@@ -3282,7 +3291,6 @@ async function prepareRdna(args, creds) {
 }
 
 async function verifyRdnaZincBackend(args, creds, { quiet = false } = {}) {
-  if (args.rdnaBackend === 'auto') return null;
   const remote = `cd ${shellQuote(creds.workdir)} && ./zig-out/bin/zinc --version`;
   const result = await runShell(rdnaRemoteCommand(remote, creds), { cwd: ROOT, timeoutMs: 120000 });
   const parsed = validateZincBackend(result.stdout, args.rdnaBackend);
@@ -3322,7 +3330,7 @@ async function prepareIntel(args, creds, remoteLibcConf) {
   if (args.intelBuild) {
     console.log('Building ReleaseFast on Intel node...');
     const envPrefix = remoteEnvPrefix(creds);
-    const remote = `cd ${shellQuote(creds.workdir)} && ${envPrefix ? `${envPrefix} ` : ''}./scripts/zig.sh build -Doptimize=ReleaseFast`;
+    const remote = `cd ${shellQuote(creds.workdir)} && ${envPrefix ? `${envPrefix} ` : ''}./scripts/zig.sh build -Doptimize=ReleaseFast -Dbackend=vulkan`;
     await runShell(rdnaRemoteCommand(remote, creds), { cwd: ROOT, timeoutMs: 60 * 60 * 1000 });
   }
 
@@ -4135,7 +4143,7 @@ async function runRdnaTarget(args) {
         args.rdnaBackend === 'vulkan'
           ? 'Vulkan (RADV, coop_matrix)'
           : args.rdnaBackend.toUpperCase(),
-      zinc_build: `./scripts/zig.sh build -Doptimize=ReleaseFast${args.rdnaBackend === 'auto' ? '' : ` -Dbackend=${args.rdnaBackend}`}`,
+      zinc_build: `./scripts/zig.sh build -Doptimize=ReleaseFast -Dbackend=${args.rdnaBackend}`,
       llama_backend: /rocm/i.test(args.rdnaLlamaDevice ?? '') ? 'ROCm' : 'Vulkan',
       llama_device: args.rdnaLlamaDevice ?? '--device Vulkan1',
       notes: [
@@ -4768,12 +4776,12 @@ async function runIntelTarget(args) {
       runner: 'ZINC CLI vs llama.cpp on the same Intel Arc node',
       benchmark_style: 'Four-scenario matrix with same-file baselines',
       zinc_backend: 'Vulkan',
-      zinc_build: './scripts/zig.sh build -Doptimize=ReleaseFast',
+      zinc_build: './scripts/zig.sh build -Doptimize=ReleaseFast -Dbackend=vulkan',
       llama_backend: 'Vulkan',
       llama_device: '--device Vulkan0',
       notes: [
         'Hardware: one Intel Arc Vulkan benchmark node. ZINC and llama.cpp run on the same Ubuntu host and use the same GGUF file for each model.',
-        'ZINC path: optionally sync the current source tree to the Intel node, build with ./scripts/zig.sh build -Doptimize=ReleaseFast, then measure generation through the ZINC CLI.',
+        'ZINC path: optionally sync the current source tree to the Intel node, build with ./scripts/zig.sh build -Doptimize=ReleaseFast -Dbackend=vulkan, then measure generation through the ZINC CLI.',
         'Baseline backend: llama.cpp Vulkan (--device Vulkan0) on the same node — the same backend as ZINC.',
         'Baseline path: launch llama.cpp against the same model file, preferring one reusable llama-server per model across the full scenario matrix and falling back to llama-cli when the server path is unavailable or fails to start.',
         'Scenarios: Quick Chat, Coding Review, Incident Context, and Long Coding Draft. The prompts are real-world chat, code-review, support-context, and coding-plan workloads instead of synthetic factual completions.',

@@ -1,6 +1,6 @@
 //! GPU backend abstraction — comptime-resolved, zero runtime overhead.
-//! macOS → Metal. Linux → Vulkan by default, CUDA with `-Dbackend=cuda`,
-//! or ROCm/HIP with `-Dbackend=rocm`.
+//! macOS → Metal. Linux → ROCm/HIP by default on x86_64 when the ROCm development
+//! headers are installed, Vulkan otherwise; `-Dbackend=` selects one explicitly.
 //! @section Inference Runtime
 const builtin = @import("builtin");
 const std = @import("std");
@@ -8,12 +8,12 @@ const build_options = @import("build_options");
 
 /// True when compiling for macOS (Metal backend).
 pub const is_metal = builtin.os.tag == .macos;
-/// True when compiling for Linux with `-Dbackend=rocm` (AMD + HIP).
+/// True when compiling for Linux with the ROCm backend (AMD + HIP).
 pub const is_rocm = builtin.os.tag == .linux and std.mem.eql(u8, build_options.backend, "rocm");
 /// True for the CUDA-family orchestration shared by native CUDA and ROCm/HIP.
 pub const is_cuda = builtin.os.tag == .linux and
     (std.mem.eql(u8, build_options.backend, "cuda") or is_rocm);
-/// True when compiling for Linux with the Vulkan backend (the Linux default).
+/// True when compiling for Linux with the Vulkan backend (Intel Arc; legacy AMD path).
 pub const is_vulkan = builtin.os.tag == .linux and !is_cuda;
 
 // Backend-specific module imports, resolved at comptime.

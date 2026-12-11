@@ -499,6 +499,9 @@ test('RDNA performance script stabilizes PCIe and leaves the AMD DPM governor on
 });
 
 test('parseArgs rejects invalid RDNA backend', () => {
+  expect(() => parseArgs(['--target', 'rdna', '--rdna-backend', 'auto'])).toThrow(
+    'no longer accepted',
+  );
   expect(() => parseArgs(['--target', 'rdna', '--rdna-backend', 'metal'])).toThrow(
     "Invalid --rdna-backend 'metal'",
   );
@@ -525,7 +528,6 @@ test('RDNA benchmarks default to HIP and preserve environment and explicit Vulka
 
 test('RDNA benchmark identities keep Vulkan and ROCm publications separate', () => {
   expect(rdnaTargetIdentity('vulkan')).toEqual({ id: 'rdna', label: 'AMD RDNA · Vulkan' });
-  expect(rdnaTargetIdentity('auto')).toEqual({ id: 'rdna', label: 'AMD RDNA · Vulkan' });
   expect(rdnaTargetIdentity('rocm')).toEqual({ id: 'rdna-rocm', label: 'AMD RDNA · ROCm' });
   expect(rdnaTargetIdentity('zinc_rt')).toEqual({
     id: 'rdna-zinc-rt',

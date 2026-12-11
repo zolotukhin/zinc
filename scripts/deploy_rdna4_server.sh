@@ -49,6 +49,13 @@ REMOTE_DIR="$(rdna_node_var REMOTE_DIR /root/zinc)"
 MODEL_PATH="$(rdna_node_var REMOTE_MODEL /root/models/Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf)"
 PORT="$(rdna_node_var SERVER_PORT 9090)"
 LOG_PATH="$(rdna_node_var REMOTE_LOG /tmp/zinc_${PORT}.log)"
+# ROCm is the AMD backend; ZINC_RDNA_BACKEND=vulkan deploys the legacy Vulkan path.
+BACKEND="${ZINC_RDNA_BACKEND:-rocm}"
+case "$BACKEND" in
+  rocm) SERVER_ENV="" ;;
+  vulkan) SERVER_ENV="RADV_PERFTEST=coop_matrix" ;;
+  *) echo "ZINC_RDNA_BACKEND must be rocm or vulkan" >&2; exit 1 ;;
+esac
 
 if [[ -z "$ZINC_HOST" ]]; then
   echo "Missing RDNA host. Set ZINC_RDNA_NODE=rdna1|rdna2 with ZINC_RDNA1_HOST/ZINC_RDNA2_HOST, or set ZINC_RDNA_HOST/ZINC_HOST." >&2
@@ -66,7 +73,7 @@ Usage: scripts/deploy_rdna4_server.sh [options]
 
 Options:
   --no-sync         Skip rsync to the remote node
-  --no-build        Skip remote ReleaseFast ./scripts/zig.sh build
+  --no-build        Skip the remote ReleaseFast build
   --no-restart      Skip restarting the remote server
   --no-healthcheck  Skip final /health check
   --help            Show this help
@@ -77,6 +84,7 @@ Environment overrides:
   ZINC_REMOTE_MODEL  Remote model path (default: $MODEL_PATH)
   ZINC_SERVER_PORT   Remote server port (default: $PORT)
   ZINC_REMOTE_LOG    Remote log path (default: $LOG_PATH)
+  ZINC_RDNA_BACKEND  rocm (default) or vulkan for the legacy AMD path
 EOF
 }
 
@@ -125,12 +133,12 @@ fi
 
 if (( do_build )); then
   echo "==> Building on remote node"
-  "${ssh_cmd[@]}" "cd '$REMOTE_DIR' && ./scripts/zig.sh build -Doptimize=ReleaseFast"
+  "${ssh_cmd[@]}" "cd '$REMOTE_DIR' && ./scripts/zig.sh build -Dbackend=$BACKEND -Doptimize=ReleaseFast"
 fi
 
 if (( do_restart )); then
   echo "==> Restarting server on port $PORT"
-  "${ssh_cmd[@]}" "pid=\$(ss -ltnp | sed -n 's/.*:${PORT} .*pid=\\([0-9][0-9]*\\).*/\\1/p' | head -n1); if [ -n \"\$pid\" ]; then kill -KILL \"\$pid\" 2>/dev/null || true; sleep 1; fi; cd '$REMOTE_DIR' && nohup env RADV_PERFTEST=coop_matrix ./zig-out/bin/zinc --model '$MODEL_PATH' --port '$PORT' >'$LOG_PATH' 2>&1 </dev/null & echo \$!"
+  "${ssh_cmd[@]}" "pid=\$(ss -ltnp | sed -n 's/.*:${PORT} .*pid=\\([0-9][0-9]*\\).*/\\1/p' | head -n1); if [ -n \"\$pid\" ]; then kill -KILL \"\$pid\" 2>/dev/null || true; sleep 1; fi; cd '$REMOTE_DIR' && nohup env $SERVER_ENV ./zig-out/bin/zinc --model '$MODEL_PATH' --port '$PORT' >'$LOG_PATH' 2>&1 </dev/null & echo \$!"
 fi
 
 if (( do_healthcheck )); then
