@@ -3252,12 +3252,20 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
     }
 
     if (stream_response) {
+        var opened = true;
         conn.sendSseStart() catch {
+            opened = false;
+        };
+        // OpenAI chat streams open with the assistant role before any content.
+        if (opened and is_chat) conn.writeSseEvent(serve_role_chunk) catch {
+            opened = false;
+        };
+        if (!opened) {
             // Client gone before headers — still drain the engine so it frees the slot.
             ctx.engine.cancel(&chan);
             drainQuietly(ctx.engine, &chan);
             return;
-        };
+        }
     }
 
     var buf: [32]u32 = undefined;
@@ -3517,6 +3525,9 @@ fn parseTokenIdList(allocator: std.mem.Allocator, text: []const u8) ![]u32 {
     return list.toOwnedSlice(allocator);
 }
 
+/// First chunk of a native chat stream: the assistant role, as OpenAI sends it.
+const serve_role_chunk = "{\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"zinc\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}";
+
 /// Format one OpenAI-style streaming chunk carrying a single token's text,
 /// with the same identity fields as the final chunk (buildCudaServeFinishJson).
 fn formatChunkJson(buf: []u8, text: []const u8, is_chat: bool) ![]const u8 {
@@ -3604,6 +3615,10 @@ test "accelerator SSE content preserves control bytes and Unicode through JSON" 
     const raw = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, try formatChunkJson(&raw_buf, "x", false), .{});
     defer raw.deinit();
     try std.testing.expectEqualStrings("text_completion", raw.value.object.get("object").?.string);
+    const role = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, serve_role_chunk, .{});
+    defer role.deinit();
+    try std.testing.expectEqualStrings("chat.completion.chunk", role.value.object.get("object").?.string);
+    try std.testing.expectEqualStrings("assistant", role.value.object.get("choices").?.array.items[0].object.get("delta").?.object.get("role").?.string);
     try std.testing.expectEqualStrings("x", raw.value.object.get("choices").?.array.items[0].object.get("text").?.string);
     const escaped = try jsonEscapeAlloc(std.testing.allocator, text);
     defer std.testing.allocator.free(escaped);
