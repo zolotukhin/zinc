@@ -24,7 +24,8 @@ compiles kernels at runtime and still needs its development libraries and
 headers; use the [ROCm prerequisites](ROCM.md#runtime-prerequisites).
 
 These are the release's tested GPU profiles, not a promise for every card with
-the same architecture. Other AMD GPUs, Metal previews and experimental CUDA
+the same architecture. The R9700 Vulkan row is 0.2.0's qualification; later
+releases gate AMD on HIP only, so AMD Vulkan is not release-tested. Other AMD GPUs, Metal previews and experimental CUDA
 have separate [hardware and release limits](HARDWARE_REQUIREMENTS.md).
 Apple Silicon users should follow [preview or source installation](#build-from-source).
 

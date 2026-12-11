@@ -171,9 +171,14 @@ fn rocmHome(b: *std.Build) []const u8 {
 /// True when this host has the HIP, hipRTC, hipBLAS and rocWMMA development
 /// headers that a ROCm build compiles against (the same set install.sh checks).
 fn rocmDevelopmentInstalled(b: *std.Build) bool {
-    // The configure cache cannot track files outside the project, so without
+    // The configure cache does not track ROCM_PATH or ROCM_HOME, so without
     // this a build would keep its first answer after ROCm is installed or
-    // ROCM_PATH changes. Only -Dbackend=auto on x86_64 Linux reaches here.
+    // ROCM_PATH changes. (`dependOnFileMetadata` could watch the headers but
+    // not the environment.) Poisoning re-runs only this configure script on
+    // each build; compile steps keep their own caches. A no-op build on the
+    // R9700 node takes 29 ms this way and 16 ms with -Dbackend=rocm. Only
+    // -Dbackend=auto on x86_64 Linux reaches here: release, CI and benchmark
+    // builds pass -Dbackend and never probe.
     b.graph.poisonCache();
     const include = b.pathJoin(&.{ rocmHome(b), "include" });
     for ([_][]const u8{ "hip/hip_runtime_api.h", "hip/hiprtc.h", "hipblas/hipblas.h", "rocwmma/rocwmma.hpp" }) |header| {
@@ -234,10 +239,11 @@ pub fn build(b: *std.Build) void {
         // machine, so it gets ROCm without a flag.
         .auto => if (is_macos)
             .metal
-        else if (is_linux and target.result.cpu.arch == .x86_64 and rocmDevelopmentInstalled(b))
-            .rocm
-        else
-            .vulkan,
+        else if (is_linux and target.result.cpu.arch == .x86_64 and rocmDevelopmentInstalled(b)) rocm: {
+            // Say so, since the same checkout builds Vulkan on a host without ROCm.
+            std.log.info("-Dbackend=auto selected rocm: ROCm development headers are under {s}. Pass -Dbackend=vulkan to build Vulkan.", .{rocmHome(b)});
+            break :rocm .rocm;
+        } else .vulkan,
         else => requested_backend,
     };
 

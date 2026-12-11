@@ -88,7 +88,9 @@ see [binary releases](https://zolotukhin.ai/zinc/docs/getting-started/) and
 [Linux 0.2.0](https://github.com/zolotukhin/zinc/releases/tag/v0.2.0)
 is available for HIP/ROCm on AMD and Vulkan on Intel. The Vulkan archive
 also runs on AMD as the legacy path.
-The published binaries passed all three GPU profiles and both clean-install checks.
+The 0.2.0 binaries passed that release's three GPU profiles (the R9700 on HIP
+and on Vulkan, and Intel Arc on Vulkan) and both clean-install checks. Later
+releases gate AMD on HIP only; AMD Vulkan is no longer release-tested.
 [Release validation](https://github.com/zolotukhin/zinc/releases/download/v0.2.0/validation.json).
 For AMD RDNA, use HIP/ROCm. Install the published Linux release without a
 source checkout:
