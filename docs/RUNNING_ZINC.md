@@ -260,7 +260,7 @@ keep default precision for release qualification comparisons.
 | Wrong GPU                             | Check the backend and use the device controls above. Vulkan and native device indices are independent.                                             |
 | Out of memory                         | Stop your other model processes, reduce `-c`, use one slot or choose a smaller model. `--check` is an estimate, not proof of successful inference. |
 | Address in use / GPU reserved         | Stop the earlier server you started before launching its replacement.                                                                              |
-| API returns SSE instead of JSON       | Set `"stream": false` explicitly.                                                                                                                  |
+| API returns SSE instead of JSON       | ROCm servers up to 0.2.0 stream when a request omits `stream`; set `"stream": false` explicitly.                                                   |
 | Client cannot find a model            | Copy the loaded ID from `/v1/models`; native backends use a GGUF filename. Rerun client setup after model changes.                                 |
 | Agent exceeds context                 | Match the live context, shorten instructions/tool output, and use the client helper's bounded settings.                                            |
 | Slow, missing or corrupt output       | Capture version, command and server logs. On legacy AMD RDNA4 Vulkan, confirm `RADV_PERFTEST=coop_matrix`; then check model/backend qualification. |

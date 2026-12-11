@@ -2994,7 +2994,8 @@ class ReleaseSSHTest(unittest.TestCase):
         read_fd, write_fd = os.pipe()
         with os.fdopen(read_fd, "rb", buffering=0) as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
             writer.write(json.dumps(self.request).encode() + b"\n" + payload)
-            with patch.object(release_ssh.sys, "platform", "linux"), patch.object(release_ssh, "github_json", side_effect=self.metadata), \
+            with patch.object(release_ssh.sys, "platform", "linux"), patch.object(release_ssh.os, "getuid", return_value=1000), \
+                    patch.object(release_ssh, "github_json", side_effect=self.metadata), \
                     patch.object(release_ssh, "checkout_source") as checkout, self.assertRaisesRegex(ValueError, "ZIP digest differs"):
                 release_ssh.agent(self.config, reader, io.BytesIO())
             checkout.assert_not_called()
@@ -3015,8 +3016,9 @@ class ReleaseSSHTest(unittest.TestCase):
         read_fd, write_fd = os.pipe()
         with os.fdopen(read_fd, "rb", buffering=0) as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
             writer.write(json.dumps(self.request).encode() + b"\n" + payload)
-            with patch.object(release_ssh.sys, "platform", "linux"), patch.object(release_ssh, "github_json", side_effect=self.metadata), \
-                    patch.object(release_ssh, "checkout_source", side_effect=checkout), patch.object(release_ssh, "cleanup_session", side_effect=cleanup) as cleaned:
+            with patch.object(release_ssh.sys, "platform", "linux"), patch.object(release_ssh.os, "getuid", return_value=1000), \
+                    patch.object(release_ssh, "github_json", side_effect=self.metadata), patch.object(release_ssh, "checkout_source", side_effect=checkout), \
+                    patch.object(release_ssh, "cleanup_session", side_effect=cleanup) as cleaned:
                 release_ssh.agent(self.config, reader, result)
             cleaned.assert_called_once()
         reply = json.loads(result.getvalue())

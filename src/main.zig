@@ -2424,8 +2424,7 @@ const ServeReqBody = struct {
     max_tokens: ?u32 = null,
     max_completion_tokens: ?u32 = null,
     n_predict: ?u32 = null,
-    /// Preserve the original SSE default when omitted; explicit false selects
-    /// the OpenAI-compatible non-streaming response used by benchmark clients.
+    /// Omitted means one JSON response, as in OpenAI's API (see serveStreams).
     stream: ?bool = null,
     /// Expose model reasoning in a `<think>` envelope when the template has a
     /// structured internal channel (including Muse Glimmer's ATEM protocol).
@@ -2464,6 +2463,25 @@ fn acceleratorInfo(model_id: ?[]const u8, context_length: u32) !capabilities_mod
     value.capabilities.model_unload = true;
     value.capabilities.model_pull = false;
     return value;
+}
+
+/// OpenAI clients get one JSON response unless they ask for `"stream": true`,
+/// as on the Vulkan server. Releases up to 0.2.0 streamed by default.
+fn serveStreams(body: ServeReqBody) bool {
+    return body.stream orelse false;
+}
+
+test "native server replies with JSON unless a request asks to stream" {
+    const allocator = std.testing.allocator;
+    for ([_]struct { json: []const u8, streams: bool }{
+        .{ .json = "{\"prompt\":\"hi\"}", .streams = false },
+        .{ .json = "{\"prompt\":\"hi\",\"stream\":false}", .streams = false },
+        .{ .json = "{\"prompt\":\"hi\",\"stream\":true}", .streams = true },
+    }) |case| {
+        const parsed = try std.json.parseFromSlice(ServeReqBody, allocator, case.json, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try std.testing.expectEqual(case.streams, serveStreams(parsed.value));
+    }
 }
 
 /// Request load reported by the native server's `/health`, as the Vulkan
@@ -3112,7 +3130,7 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
     // ── Build the prompt token ids ───────────────────────────────────────────
     var prompt_tokens: []u32 = undefined;
     var owns_tokens = false;
-    const stream_response = parsed.value.stream orelse true;
+    const stream_response = serveStreams(parsed.value);
     var enable_thinking = parsed.value.enable_thinking;
     var tools_active = false;
     var chat_request: ?routes_mod.ParsedChatRequest = null;
