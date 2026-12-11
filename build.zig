@@ -171,6 +171,10 @@ fn rocmHome(b: *std.Build) []const u8 {
 /// True when this host has the HIP, hipRTC, hipBLAS and rocWMMA development
 /// headers that a ROCm build compiles against (the same set install.sh checks).
 fn rocmDevelopmentInstalled(b: *std.Build) bool {
+    // The configure cache cannot track files outside the project, so without
+    // this a build would keep its first answer after ROCm is installed or
+    // ROCM_PATH changes. Only -Dbackend=auto on x86_64 Linux reaches here.
+    b.graph.poisonCache();
     const include = b.pathJoin(&.{ rocmHome(b), "include" });
     for ([_][]const u8{ "hip/hip_runtime_api.h", "hip/hiprtc.h", "hipblas/hipblas.h", "rocwmma/rocwmma.hpp" }) |header| {
         std.Io.Dir.accessAbsolute(b.graph.io, b.pathJoin(&.{ include, header }), .{}) catch return false;
