@@ -87,7 +87,7 @@ async function withEndpoint(
         const body = (await request.json()) as Chat;
         expect(body.model).toBe(id);
         expect(body.stream).toBe(true);
-        expect(body.max_tokens).toBe(2048);
+        expect(body.max_tokens).toBe(4096);
         expect(body.tools.map((tool) => tool.function.name)).toContain('read');
         expect(body.messages.some((message) => message.role === 'developer')).toBe(false);
         const callId = 'call_pi_read_receipt';
@@ -192,10 +192,10 @@ test('Pi setup uses the live context and preserves other settings when refreshed
     expect(models.providers.zinc.models[0]).toMatchObject({
       id,
       contextWindow: 16384,
-      maxTokens: 2048,
+      maxTokens: 4096,
     });
     expect(settings.compaction.modelOverrides[`zinc/${id}`]).toEqual({
-      reserveTokens: 2048,
+      reserveTokens: 4096,
       keepRecentTokens: 8192,
     });
     expect((await cli(...setup)).exit).toBe(0);

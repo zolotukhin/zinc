@@ -80,7 +80,7 @@ configuration out of version control. For remote GPUs, an
 
 | Option                                      | Purpose                                                               |
 | ------------------------------------------- | --------------------------------------------------------------------- |
-| `--output <tokens>`                         | Bound output per turn; default 1,024.                                 |
+| `--output <tokens>`                         | Bound output per turn; default a quarter of the context, up to 4,096. |
 | `--timeout <seconds>`                       | Bound the task; default 600.                                          |
 | `--openclaw-bin <path>`                     | Select an existing client executable.                                 |
 | `--dry-run --model <id> --context <tokens>` | Preview setup without writing files; explicit model/context required. |

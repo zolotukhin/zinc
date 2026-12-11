@@ -45,7 +45,7 @@ describe('OpenClaw project setup', () => {
     expect(value.models.providers.zinc.api).toBe('openai-completions');
     expect(value.models.providers.zinc.models[0]).toMatchObject({
       contextWindow: 8192,
-      maxTokens: 1024,
+      maxTokens: 2048,
       reasoning: false,
       compat: {
         supportsDeveloperRole: false,
@@ -221,7 +221,7 @@ describe('OpenClaw per-run session reuse', () => {
     const value = await sessionRuntimeConfig(original, 'loaded', capable());
     expect(value.agents.defaults.models['zinc/loaded'].params).toEqual({
       temperature: 0,
-      maxTokens: 1024,
+      maxTokens: 2048,
       extraBody: { custom: 7, session_id: 'openclaw-test-run' },
     });
     expect(value.models.providers.zinc.apiKey).toBe('${TEST_ZINC_KEY}');
