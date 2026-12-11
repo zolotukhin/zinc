@@ -2338,6 +2338,9 @@ const ServeGenerateCtx = struct {
     slot_ctx: u32,
     /// Model path for /v1/models endpoint (borrows config.model_path, lifetime spans server).
     model_path: ?[]const u8,
+    /// Why the request's `model` does not name the active model, if it does not.
+    /// Reported only after the body validates, as the Vulkan server orders it.
+    model_error: ?[]const u8,
 };
 
 /// Context a ROCm/CUDA run gets without `-c`: the catalog default for models
@@ -3101,10 +3104,6 @@ fn handleServeConn(ctx: *ServeConnCtx) void {
         return;
     };
     defer parsed_model.deinit();
-    if (acceleratorModelRequestError(parsed_model.value.model, resource.entry.id, resource.entry.path)) |message| {
-        conn.sendError(409, "model_changed", message) catch {};
-        return;
-    }
     var active = ServeGenerateCtx{
         .engine = resource.engine.?,
         .tokenizer = resource.tokenizer.?,
@@ -3113,6 +3112,7 @@ fn handleServeConn(ctx: *ServeConnCtx) void {
         .default_max = manager.config.max_tokens,
         .slot_ctx = resource.slot_ctx,
         .model_path = resource.entry.path,
+        .model_error = acceleratorModelRequestError(parsed_model.value.model, resource.entry.id, resource.entry.path),
     };
     const is_chat = std.mem.eql(u8, req.path, "/v1/chat/completions");
     handleServeGenerate(&active, &conn, req.body, is_chat) catch |err| log.warn("serve request failed: {s}", .{@errorName(err)});
@@ -3213,6 +3213,13 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
         owns_tokens = true;
     }
     defer if (owns_tokens) allocator.free(prompt_tokens);
+
+    // A malformed body has had its 400 above, whatever model it names; only a
+    // valid request learns that its model is not the active one.
+    if (ctx.model_error) |message| {
+        try conn.sendError(409, "model_changed", message);
+        return;
+    }
 
     const template_kind = ctx.tokenizer.detectTemplateKind();
     const structured_chat = is_chat and !ctx.debug_ids and
