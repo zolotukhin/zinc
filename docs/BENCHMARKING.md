@@ -398,8 +398,10 @@ requests, with prompt caching off in both engines. Models with a draft path
 ran with drafting on and off; Qwen4 ran with drafting off in both engines.
 Two results now favor llama.cpp: Inkling 2 Mini prompt processing on the
 medium and long contexts, and its DSpark decode on three of four prompts.
-Those DSpark rows keep the output caution from the
+At `2ce91a90`, drafting changed llama.cpp's greedy output on all four
+prompts, so those DSpark rows keep the caution from the
 [Inkling DSpark output check](#inkling-dspark-output-check) and give no ratio.
+Both engines' drafting-on prefill timers include draft priming.
 ZINC's Qwen 3.8 decode with drafting off is unchanged. With drafting on it is
 1–8% lower, tracking its draft acceptance, which fell on three of four
 workloads (core prompt 46.2% to 40.3%); llama.cpp's acceptance rose on two.

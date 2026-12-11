@@ -73,10 +73,15 @@ test('displayed phase times agree with the harness across every published target
   expect(compared).toBeGreaterThan(50);
 });
 
+// At llama.cpp 2ce91a90 (the R9700's December 11 refresh) DSpark changed the
+// greedy output on all four prompts; the RX 9070 XT rows predate it.
+const inklingPassing: Record<string, string[]> = {
+  'rdna-rocm': [],
+  'rdna-rx9070xt-rocm': ['context-long'],
+};
+
 test('the Inkling ROCm scope correction only qualifies workloads with passing output controls', () => {
-  for (const target of data.targets.filter(({ id }) =>
-    ['rdna-rocm', 'rdna-rx9070xt-rocm'].includes(id),
-  )) {
+  for (const target of data.targets.filter(({ id }) => id in inklingPassing)) {
     for (const scenarioId of scenarioOrder) {
       const row = rowsFor(target, scenarioId, 'on').find(
         ({ model }) => model.id === 'inkling-2-mini-q4-0',
@@ -84,7 +89,7 @@ test('the Inkling ROCm scope correction only qualifies workloads with passing ou
       expect(row.zinc.prefill_timing_scope).toBe('target-and-draft-prefill');
       expect(row.baseline.prefill_timing_scope).toBe(row.zinc.prefill_timing_scope);
       expect(rowNotes(row).some(({ text }) => text.includes('timers cover different'))).toBe(false);
-      if (scenarioId === 'context-long') {
+      if (inklingPassing[target.id].includes(scenarioId)) {
         expect(rateRatio(row, 'prefill_tps')).toBeGreaterThan(0);
         expect(overallRatio(row)).toBeGreaterThan(0);
         expect(row.comparison.overall_comparable).toBe(true);

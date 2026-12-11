@@ -7642,7 +7642,8 @@
               "output_review": {
                 "on": {
                   "note": "Drafting changed the greedy output in llama.cpp.",
-                  "tone": "caution"
+                  "tone": "caution",
+                  "source_url": "/zinc/docs/benchmarking/#inkling-dspark-output-check"
                 }
               },
               "prompt": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>A teammate sent two local LLM benchmark screenshots with different tok/s numbers for the same model. Explain the likely causes in two short paragraphs, then give one concrete measurement rule.<|end_message|><|message_model|><|content_text|>",
@@ -7672,7 +7673,7 @@
                   "runs": 3,
                   "method": "dspark"
                 },
-                "prefill_timing_scope": "target-prefill",
+                "prefill_timing_scope": "target-and-draft-prefill",
                 "prompt_tokens": 53,
                 "prefill_tokens": 53,
                 "generated_tokens": 96,
@@ -7898,7 +7899,8 @@
               },
               "correctness_review": {
                 "note": "Drafting changed the greedy output in llama.cpp.",
-                "tone": "caution"
+                "tone": "caution",
+                "source_url": "/zinc/docs/benchmarking/#inkling-dspark-output-check"
               },
               "variants": {
                 "mtp_off": {
@@ -8158,7 +8160,8 @@
               "output_review": {
                 "on": {
                   "note": "Drafting changed the greedy output in llama.cpp.",
-                  "tone": "caution"
+                  "tone": "caution",
+                  "source_url": "/zinc/docs/benchmarking/#inkling-dspark-output-check"
                 }
               },
               "prompt": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>You are reviewing a small TypeScript helper in a production service.\nIdentify the bug, explain why it appears under concurrent requests, and provide a corrected version.\n\nFile: src/cache.ts\n```ts\nconst cache = new Map<string, string>();\nconst pending = new Map<string, Promise<string>>();\n\nexport async function getValue(key: string, load: () => Promise<string>) {\n  if (cache.has(key)) return cache.get(key)!;\n  if (pending.has(key)) return cache.get(key)!;\n\n  const task = load().then((value) => {\n    cache.set(key, value);\n    pending.delete(key);\n    return value;\n  });\n  pending.set(key, task);\n  return task;\n}\n```<|end_message|><|message_model|><|content_text|>",
@@ -8188,7 +8191,7 @@
                   "runs": 3,
                   "method": "dspark"
                 },
-                "prefill_timing_scope": "target-prefill",
+                "prefill_timing_scope": "target-and-draft-prefill",
                 "prompt_tokens": 213,
                 "prefill_tokens": 213,
                 "generated_tokens": 160,
@@ -8414,7 +8417,8 @@
               },
               "correctness_review": {
                 "note": "Drafting changed the greedy output in llama.cpp.",
-                "tone": "caution"
+                "tone": "caution",
+                "source_url": "/zinc/docs/benchmarking/#inkling-dspark-output-check"
               },
               "variants": {
                 "mtp_off": {
@@ -8674,7 +8678,8 @@
               "output_review": {
                 "on": {
                   "note": "Drafting changed the greedy output in llama.cpp.",
-                  "tone": "caution"
+                  "tone": "caution",
+                  "source_url": "/zinc/docs/benchmarking/#inkling-dspark-output-check"
                 }
               },
               "prompt": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Read the incident context and answer the final question with concrete engineering guidance.\n\nIncident notes from a local inference service:\n- 09:14: A developer compared two screenshots and saw 49 tok/s in one run and 37 tok/s in another.\n- 09:18: The faster run generated one token after a short chat prompt. The slower run generated 160 tokens after a pasted support ticket.\n- 09:22: The CLI output reports separate lines for prefill throughput and generated-token throughput.\n- 09:27: The team sometimes runs with --profile, which adds per-dispatch accounting and changes CPU-side overhead.\n- 09:33: The llama.cpp baseline is measured through a persistent server, while some ZINC checks were one-off CLI runs.\n- 09:41: A background video export was active during one Apple Silicon run.\n- 09:48: The benchmark dashboard now computes an overall prompt+decode score from prompt tokens, generated tokens, prefill speed, and decode speed.\n\nRelevant policy:\n- Publish medians from repeated warm runs, not screenshots.\n- Keep the same model file, prompt mode, output cap, and backend residency for both engines.\n- Treat one-token completions as coherence smoke tests, not sustained throughput measurements.\n- Report prefill, decode, total latency, and prompt+decode throughput together.\n\nQuestion: summarize the measurement mistake and propose the benchmark protocol the team should use next.<|end_message|><|message_model|><|content_text|>",
@@ -8704,7 +8709,7 @@
                   "runs": 3,
                   "method": "dspark"
                 },
-                "prefill_timing_scope": "target-prefill",
+                "prefill_timing_scope": "target-and-draft-prefill",
                 "prompt_tokens": 336,
                 "prefill_tokens": 336,
                 "generated_tokens": 128,
@@ -8930,7 +8935,8 @@
               },
               "correctness_review": {
                 "note": "Drafting changed the greedy output in llama.cpp.",
-                "tone": "caution"
+                "tone": "caution",
+                "source_url": "/zinc/docs/benchmarking/#inkling-dspark-output-check"
               },
               "variants": {
                 "mtp_off": {
@@ -9190,7 +9196,8 @@
               "output_review": {
                 "on": {
                   "note": "Drafting changed the greedy output in llama.cpp.",
-                  "tone": "caution"
+                  "tone": "caution",
+                  "source_url": "/zinc/docs/benchmarking/#inkling-dspark-output-check"
                 }
               },
               "prompt": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Write an implementation plan for adding a stable benchmark preset to a local LLM CLI. Include the command shape, warmup policy, metrics to collect, failure handling, llama.cpp comparison, and how the site should display prefill, decode, latency, and overall prompt+decode throughput.<|end_message|><|message_model|><|content_text|>",
@@ -9220,7 +9227,7 @@
                   "runs": 3,
                   "method": "dspark"
                 },
-                "prefill_timing_scope": "target-prefill",
+                "prefill_timing_scope": "target-and-draft-prefill",
                 "prompt_tokens": 73,
                 "prefill_tokens": 73,
                 "generated_tokens": 256,
@@ -9446,7 +9453,8 @@
               },
               "correctness_review": {
                 "note": "Drafting changed the greedy output in llama.cpp.",
-                "tone": "caution"
+                "tone": "caution",
+                "source_url": "/zinc/docs/benchmarking/#inkling-dspark-output-check"
               },
               "variants": {
                 "mtp_off": {
@@ -9726,7 +9734,7 @@
               "runs": 3,
               "method": "dspark"
             },
-            "prefill_timing_scope": "target-prefill",
+            "prefill_timing_scope": "target-and-draft-prefill",
             "prompt_tokens": 53,
             "prefill_tokens": 53,
             "generated_tokens": 96,
@@ -12560,7 +12568,7 @@
                   "runs": 3,
                   "method": "nextn"
                 },
-                "prefill_timing_scope": "target-prefill",
+                "prefill_timing_scope": "target-and-draft-prefill",
                 "prompt_tokens": 69,
                 "prefill_tokens": 69,
                 "generated_tokens": 96,
@@ -13076,7 +13084,7 @@
                   "runs": 3,
                   "method": "nextn"
                 },
-                "prefill_timing_scope": "target-prefill",
+                "prefill_timing_scope": "target-and-draft-prefill",
                 "prompt_tokens": 194,
                 "prefill_tokens": 194,
                 "generated_tokens": 160,
@@ -13592,7 +13600,7 @@
                   "runs": 3,
                   "method": "nextn"
                 },
-                "prefill_timing_scope": "target-prefill",
+                "prefill_timing_scope": "target-and-draft-prefill",
                 "prompt_tokens": 360,
                 "prefill_tokens": 360,
                 "generated_tokens": 128,
@@ -14108,7 +14116,7 @@
                   "runs": 3,
                   "method": "nextn"
                 },
-                "prefill_timing_scope": "target-prefill",
+                "prefill_timing_scope": "target-and-draft-prefill",
                 "prompt_tokens": 91,
                 "prefill_tokens": 91,
                 "generated_tokens": 256,
@@ -14614,7 +14622,7 @@
               "runs": 3,
               "method": "nextn"
             },
-            "prefill_timing_scope": "target-prefill",
+            "prefill_timing_scope": "target-and-draft-prefill",
             "prompt_tokens": 69,
             "prefill_tokens": 69,
             "generated_tokens": 96,

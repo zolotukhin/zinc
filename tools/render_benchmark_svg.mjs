@@ -80,6 +80,9 @@ export function collectRows(data, targetId) {
   for (const model of target.models ?? []) {
     const core = (model.scenarios ?? []).find((s) => s.id === 'core');
     if (!core) continue;
+    // Drafting-off rows only: both prefill timers then cover the target prompt
+    // alone, so the drafting-on prefill-scope check (prefillTimingsMatch)
+    // cannot exclude a bar here.
     const selected = core.zinc?.speculative_decoding?.enabled ? core.variants?.mtp_off : core;
     if (!selected) continue;
     const baseline = selected.baseline ?? core.baseline;
