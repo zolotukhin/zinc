@@ -2592,6 +2592,7 @@ extern "C" __global__ void ssm_conv1d_batched_history(
 // Batched ssm_gated_norm: grid (dt_rank heads, n_tok). Stateless per (head,token),
 // so a plain grid.y over tokens. Token-major o/z/out [n_tok, d_inner]; the
 // norm-weight index is the WITHIN-token feature index (no token offset).
+// flags bit 2: out is F16 (the conversion f32_to_f16 would make).
 struct GatedNormBatchPush { unsigned d_inner, dt_rank, head_v_dim, d_state, flags, n_tok; };
 extern "C" __global__ void ssm_gated_norm_batched(const float* o, const float* z, const float* norm_weight,
                                                   float* out, GatedNormBatchPush pc) {
@@ -2611,7 +2612,9 @@ extern "C" __global__ void ssm_gated_norm_batched(const float* o, const float* z
         unsigned norm_idx = ((pc.flags & 1u) != 0u) ? feat : (i % pc.d_state);
         nv *= norm_weight[norm_idx];
         float zv = z[base + i];
-        out[base + i] = nv * zinc_gdn_gate(zv, pc.flags);
+        const float v = nv * zinc_gdn_gate(zv, pc.flags);
+        if ((pc.flags & 4u) != 0u) ((half*)out)[base + i] = __float2half(v);
+        else out[base + i] = v;
     }
 }
 
@@ -8498,6 +8501,53 @@ extern "C" __global__ void quantize_act_q8_0(const float* __restrict__ act,
     out_base[16u + g * 32u + wlane] = (unsigned char)q;
 #else
     out_base[wblk * 36u + 4u + wlane] = (unsigned char)q;
+#endif
+}
+
+// swiglu then quantize_act_q8_0 (ROCm layout) in one pass: the routed SwiGLU
+// rows of a MoE layer go straight to the down projection's Q8 activations
+// instead of through an F32 buffer. Each value is computed as swiglu computes
+// it, so the packed output is bit for bit that of the two kernels.
+// gate/up = [T][K]. Grid: (ceil(K / 256), T). Block: 256 threads.
+extern "C" __global__ void swiglu_quantize_act_q8_0(const float* __restrict__ gate,
+    const float* __restrict__ up, unsigned char* __restrict__ out, QuantActPush pc) {
+#ifdef ZINC_ROCM
+    const unsigned tok = blockIdx.y + blockIdx.z * gridDim.y;
+    if (tok >= pc.T) return;
+    const unsigned chunk_base = blockIdx.x * 256u;
+    const unsigned tid = threadIdx.x;
+    const unsigned k_idx = chunk_base + tid;
+    const unsigned wblk = tid >> 5;
+    const unsigned wlane = tid & 31u;
+    const unsigned c = (chunk_base >> 5) + wblk;
+    const unsigned h = c >> 2;
+    const unsigned g = c & 3u;
+    if (h >= (pc.K + 127u) / 128u) return;
+    unsigned char* out_base = out + ((size_t)h * pc.T + tok) * 144u;
+    float val = 0.0f;
+    if (k_idx < pc.K) {
+        const size_t i = (size_t)tok * pc.K + k_idx;
+        const float gv = gate[i];
+        const float silu = gv / (1.0f + expf(-gv));
+        val = silu * up[i];
+    }
+    float av = fabsf(val), sv = val;
+    for (int o = 16; o > 0; o >>= 1) {
+        av = fmaxf(av, __shfl_xor_sync(0xFFFFFFFFu, av, o));
+        sv += __shfl_xor_sync(0xFFFFFFFFu, sv, o);
+    }
+    const float d = av / 127.0f;
+    const float scale = 127.0f / fmaxf(av, 1e-5f);
+    const int q = max(-127, min(127, __float2int_rn(val * scale)));
+    if (wlane == 0) {
+        const unsigned short dh = zinc_float_to_half(d);
+        const unsigned short sh = zinc_float_to_half(sv);
+        out_base[g * 4u] = (unsigned char)(dh & 0xFF);
+        out_base[g * 4u + 1] = (unsigned char)(dh >> 8);
+        out_base[g * 4u + 2] = (unsigned char)(sh & 0xFF);
+        out_base[g * 4u + 3] = (unsigned char)(sh >> 8);
+    }
+    out_base[16u + g * 32u + wlane] = (unsigned char)q;
 #endif
 }
 
