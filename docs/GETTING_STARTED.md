@@ -14,10 +14,10 @@ or [manual verification](#verify-a-manual-download).
 [Stable 0.2.0](https://github.com/zolotukhin/zinc/releases/tag/v0.2.0)
 provides two **Linux x86_64** downloads. Each executable contains one backend.
 
-| Choose                            | Qualified release hardware                       | Runtime requirements                                                      | Interfaces                  |
-| --------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------- | --------------------------- |
-| **HIP / ROCm** (AMD RDNA)         | AMD Radeon AI PRO R9700 (`gfx1201`)              | glibc 2.39+, ROCm 7.2.4 with HIP, hipRTC, hipBLAS and HIP/rocWMMA headers | CLI, browser chat, HTTP API |
-| **Vulkan** (Intel; legacy on AMD) | Intel Arc Pro B70 / Xe2; AMD Radeon AI PRO R9700 | glibc 2.35+, Vulkan 1.3 loader and compatible GPU driver                  | CLI, browser chat, HTTP API |
+| Choose                            | Qualified release hardware                       | Runtime requirements                                                                              | Interfaces                  |
+| --------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------- | --------------------------- |
+| **HIP / ROCm** (AMD RDNA)         | AMD Radeon AI PRO R9700 (`gfx1201`)              | glibc 2.39+, ROCm 10.2.0 (0.2.0 archive: 7.2.4) with HIP, hipRTC, hipBLAS and HIP/rocWMMA headers | CLI, browser chat, HTTP API |
+| **Vulkan** (Intel; legacy on AMD) | Intel Arc Pro B70 / Xe2; AMD Radeon AI PRO R9700 | glibc 2.35+, Vulkan 1.3 loader and compatible GPU driver                                          | CLI, browser chat, HTTP API |
 
 Vulkan archives include compiled shaders, so `glslc` is unnecessary. ROCm
 compiles kernels at runtime and still needs its development libraries and

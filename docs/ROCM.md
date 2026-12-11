@@ -12,15 +12,30 @@ Check `zinc --version` before applying backend-specific settings.
 
 ## Runtime prerequisites
 
-The stable 0.2.0 ROCm archive needs Linux x86_64 with **glibc 2.39+** and the
-validated **ROCm 7.2.4** stack: HIP, hipRTC, hipBLAS, HIP headers and rocWMMA
-headers. Ubuntu 24.04 is the reference userspace. Even the prebuilt archive
-compiles embedded kernels at runtime, so runtime libraries alone are insufficient.
+The ROCm archive needs Linux x86_64 with **glibc 2.39+** and the validated
+**ROCm 10.2.0** stack: HIP, hipRTC, hipBLAS, HIP headers and rocWMMA headers.
+Ubuntu 24.04 is the reference userspace. Even the prebuilt archive compiles
+embedded kernels at runtime, so runtime libraries alone are insufficient. The
+stable 0.2.0 archive was qualified on ROCm 7.2.4; source builds and later
+releases target 10.2.0.
 
-Install packages for your GPU and distribution using AMD's
+On Ubuntu 24.04, AMD's ROCm 10.2 apt repository provides everything ZINC needs
+in one per-GPU package. For the R9700 and RX 9070 series (`gfx1201`):
+
+```bash
+sudo mkdir -p /etc/apt/keyrings
+curl -fsSL https://stable.repo.amd.com/rocm/gpg/packages.gpg | sudo tee /etc/apt/keyrings/amdrocm.asc > /dev/null
+echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/amdrocm.asc] https://stable.repo.amd.com/rocm/core/packages/ubuntu2404 stable main" |
+  sudo tee /etc/apt/sources.list.d/amdrocm.list
+sudo apt update
+sudo apt install amdrocm-core-dev10.2-gfx1201
+```
+
+Other GPUs use their own `gfx` suffix. For an existing ROCm installation, other
+distributions, or the release tarball, follow AMD's
 [ROCm installation guide](https://rocm.docs.amd.com/en/latest/install/rocm.html).
-Select the qualified version above; upstream's latest instructions may target
-a newer stack. Then verify that the runtime exposes the intended GPU:
+A toolkit outside `/opt/rocm` needs `ROCM_PATH` (see Troubleshooting). Then
+verify that the runtime exposes the intended GPU:
 
 ```bash
 rocminfo
@@ -29,11 +44,23 @@ zinc --check
 ```
 
 The release reference is the Radeon AI PRO R9700 (`gfx1201`) with Linux kernel
-7.2.2 and ROCm 7.2.4. That kernel version records the measured machine; it is not
-a fixed build requirement. The running `amdgpu` driver, ROCr runtime and ROCm
-userspace must support the same GPU target. This evidence does not qualify
-every RDNA3/RDNA4 card. See the
-[exact release results](/zinc/validation/release-candidate-0.2.0.json).
+7.2.2. That kernel version records the measured machine; it is not a fixed build
+requirement. The running `amdgpu` driver, ROCr runtime and ROCm userspace must
+support the same GPU target. This evidence does not qualify every RDNA3/RDNA4
+card. See the [0.2.0 release results](/zinc/validation/release-candidate-0.2.0.json).
+
+### ROCm 7.2.x
+
+hipBLASLt 1.2.2, shipped with ROCm 7.2.4, sometimes returns garbage tiles from
+the split-K GEMMs it picks for short prompts. This happens when a GEMM of
+another shape ran just before. With Qwen4 35B-A3B on the R9700, about 1 in
+5,000 shared-expert projections at 200–240 tokens was wrong, which can derail a
+response. ROCm 10.2.0's hipBLASLt does not do this, and it makes ZINC's prefill
+deterministic from run to run. If you must stay on 7.2.x, start ZINC with
+`TENSILE_AUTO_GSU_ALGO=1`. It selects a reduction without the garbage tiles at no
+measured speed cost, though run-to-run rounding still varies slightly. hipBLASLt
+reads this variable when the library loads, so set it in the launching
+environment, not after start-up.
 
 ## Select a GPU
 

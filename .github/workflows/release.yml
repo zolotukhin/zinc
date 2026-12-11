@@ -99,7 +99,8 @@ jobs:
           docker run --rm -i --platform linux/amd64 -v "$GITHUB_WORKSPACE:/src:ro" -e RELEASE_VERSION "$RELEASE_IMAGE" bash -seu <<'SCRIPT'
           export DEBIAN_FRONTEND=noninteractive
           apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=30 update
-          apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=30 install -y --no-install-recommends python3 curl ca-certificates hipblas-dev=3.2.0.70204-93~24.04 rocwmma-dev=2.2.0.70204-93~24.04
+          apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=30 install -y --no-install-recommends python3 curl ca-certificates
+          bash /src/scripts/rocm_userspace.sh /src/config/release/targets.json
           export LD_LIBRARY_PATH=/opt/rocm/lib
           cd /tmp
           python3 /src/tools/release.py install-smoke --directory /src/public-release --version "$RELEASE_VERSION" --target linux-x86_64-rocm

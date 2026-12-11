@@ -2015,7 +2015,7 @@ class ReleaseTest(unittest.TestCase):
                    "  Compute target: gfx1201; 32 CUs; wave32 [OK]\n"
                    "  Model fit: No model selected; only device readiness was checked [SKIP]\n"
                    "\nVerdict: ready\n")
-        with patch.object(Path, "read_text", return_value="7.2.4"):
+        with patch.object(release_gpu, "rocm_runtime_version", return_value="10.2.0"):
             for diagnostics, name in ((legacy, "AMD Radeon AI PRO R9700"), (current, "AMD Radeon Graphics"),
                                       (current.replace("Verdict: ready", "Verdict: ready_with_warnings"), "AMD Radeon Graphics")):
                 with self.subTest(name=name, diagnostics=diagnostics):
@@ -2033,8 +2033,10 @@ class ReleaseTest(unittest.TestCase):
                                 legacy.replace("(index 7)", "(index 8)") + "log mentions (index 7)\n"):
                 with self.subTest(diagnostics=diagnostics), self.assertRaises(ValueError):
                     release_gpu.hardware_evidence(diagnostics, "gfx1201", 7)
-            with patch.object(Path, "read_text", return_value="7.1.0"), self.assertRaisesRegex(ValueError, "pinned 7.2.4"):
-                release_gpu.hardware_evidence(current, "gfx1201", 7)
+            for stale in ("7.2.4", "10.1.0", "10.2.1"):
+                with self.subTest(runtime=stale), patch.object(release_gpu, "rocm_runtime_version", return_value=stale), \
+                        self.assertRaisesRegex(ValueError, "pinned 10.2.0"):
+                    release_gpu.hardware_evidence(current, "gfx1201", 7)
 
     def test_api_uses_the_loaded_model_instead_of_switching_to_an_unloaded_catalog_entry(self):
         self.assertEqual(release_gpu.active_model_id([{"id": "unloaded", "active": False}, {"id": "loaded", "active": True}]), "loaded")

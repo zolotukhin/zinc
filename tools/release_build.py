@@ -63,8 +63,11 @@ def main():
 export DEBIAN_FRONTEND=noninteractive
 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends python3 binutils ca-certificates curl
+# Build caches are disposable and source remains read-only.
+mkdir /tmp/source
+tar -xf /input/source.tar -C /tmp/source
 if [ "$ZINC_RELEASE_BACKEND" = rocm ]; then
-  apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=30 install -y --no-install-recommends hipblas-dev=3.2.0.70204-93~24.04 rocwmma-dev=2.2.0.70204-93~24.04
+  bash /tmp/source/scripts/rocm_userspace.sh /tmp/source/config/release/targets.json
   export LD_LIBRARY_PATH=/opt/rocm/lib
 else
   apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends libvulkan-dev
@@ -77,9 +80,6 @@ else
   tar -xzf /tmp/vulkan-headers.tar.gz -C /tmp/vulkan-headers --strip-components=1
   cp -a /tmp/vulkan-headers/include/. /usr/include/
 fi
-# Build caches are disposable and source remains read-only.
-mkdir /tmp/source
-tar -xf /input/source.tar -C /tmp/source
 cd /tmp/source
 export ZIG_GLOBAL_CACHE_DIR=/tmp/zig-global-cache
 ./scripts/zig.sh build -Dtarget="$ZINC_RELEASE_TARGET" -Dcpu=baseline -Dbackend="$ZINC_RELEASE_BACKEND" -Dshaders=false -Doptimize=ReleaseFast -Dversion="$ZINC_RELEASE_VERSION" -Dcommit="$ZINC_RELEASE_COMMIT" --prefix /out

@@ -278,6 +278,16 @@ def policy(path=None):
     require(data["toolchain"]["zig"] == (ROOT / ".zig-version").read_text().strip(), "release compiler differs from repository pin")
     source_sha(data["toolchain"]["vulkan_headers"]["commit"])
     require(DIGEST.fullmatch(data["toolchain"]["vulkan_headers"]["sha256"]), "Vulkan headers must be checksum-pinned")
+    # Frozen policies from before ROCm 10.2 have no entry: their build image pinned ROCm.
+    rocm = data["toolchain"].get("rocm")
+    require(rocm is None or (
+            set(rocm) == {"version", "apt_repository", "apt_suite", "key_url", "key_sha256", "packages"} and
+            re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", rocm["version"]) and
+            all(rocm[key].startswith("https://") for key in ("apt_repository", "key_url")) and
+            DIGEST.fullmatch(rocm["key_sha256"]) and re.fullmatch(r"[a-z0-9]+", rocm["apt_suite"]) and
+            isinstance(rocm["packages"], list) and rocm["packages"] and
+            all(re.fullmatch(r"[a-z0-9.+-]+=" + re.escape(rocm["version"]) + r"-[0-9]+", package) for package in rocm["packages"])),
+            "ROCm userspace must pin its key checksum and exact package versions")
     release_policy(data)
     return data
 

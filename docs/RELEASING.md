@@ -45,7 +45,7 @@ and failed-load recovery results. Metal remains an unsigned preview.
 
 ## Build environments and package format
 
-The repository pins Zig and Bun. Linux builds export the frozen Git tree, excluding untracked files, credentials, models and caches. Vulkan links inside a digest-pinned Ubuntu 22.04 image (glibc 2.35), using commit/hash-pinned Vulkan headers and versioned shaderc. ROCm uses a digest-pinned 7.2.4 Ubuntu 24.04 image and pinned hipBLAS/rocWMMA development packages. Both build for baseline x86_64 with explicit glibc targets.
+The repository pins Zig and Bun. Linux builds export the frozen Git tree, excluding untracked files, credentials, models and caches. Vulkan links inside a digest-pinned Ubuntu 22.04 image (glibc 2.35), using commit/hash-pinned Vulkan headers and versioned shaderc. ROCm uses a digest-pinned Ubuntu 24.04 image; `scripts/rocm_userspace.sh` installs the policy's exact ROCm 10.2.0 HIP, hipRTC, hipBLAS and rocWMMA development packages from AMD's apt repository behind a checksum-pinned key. Both build for baseline x86_64 with explicit glibc targets.
 
 Metal builds for baseline ARM64 with a macOS 15.0 deployment target and the hosted worker's SDK. The hosted image/SDK can change: inspect and retain its build log; the archive does not claim bit-for-bit reproducibility across SDK updates. Mach-O deployment target/system dependencies and ELF architecture/glibc/DT_NEEDED/RPATH are audited. Native `--version` must succeed before packaging and installation.
 
@@ -75,16 +75,16 @@ The group allows 30 seconds for a cancelled profile helper to stop and reap its
 own server groups before escalating; server processes retain their shorter
 termination grace period.
 
-| Variable                    | Required role                                      | Practical allocation for this matrix               |
-| --------------------------- | -------------------------------------------------- | -------------------------------------------------- |
-| `ZINC_RUNNER_METAL_APPLE7`  | M1 / Apple7, macOS 15                              | 8 GB UMA; OS minimum + starter                     |
-| `ZINC_RUNNER_METAL_APPLE8`  | M2 / Apple8                                        | 8 GB UMA; starter                                  |
-| `ZINC_RUNNER_METAL_APPLE9`  | M3 or M4 / Apple9                                  | Large-memory worker, 48 GB+; all listed models     |
-| `ZINC_RUNNER_METAL_APPLE10` | M5 / Apple10                                       | 16 GB+; starter + Qwen3.5 9B                       |
-| `ZINC_RUNNER_RDNA3`         | AMD RDNA3 Vulkan (legacy, non-blocking)            | 12 GB+; starter + Qwen3.5 9B                       |
-| `ZINC_RUNNER_RDNA4`         | AMD `gfx1201`, ROCm; legacy Vulkan (non-blocking)  | 32 GB; Ubuntu 24.04/ROCm 7.2.4; shared reservation |
-| `ZINC_RUNNER_STRIX_HALO`    | RDNA 3.5 / `gfx1151` Vulkan (legacy, non-blocking) | Enough assigned UMA for starter + Qwen3.5 9B       |
-| `ZINC_RUNNER_INTEL_XE2`     | Intel Battlemage Vulkan                            | 32 GB for required dense/MoE matrix                |
+| Variable                    | Required role                                      | Practical allocation for this matrix                |
+| --------------------------- | -------------------------------------------------- | --------------------------------------------------- |
+| `ZINC_RUNNER_METAL_APPLE7`  | M1 / Apple7, macOS 15                              | 8 GB UMA; OS minimum + starter                      |
+| `ZINC_RUNNER_METAL_APPLE8`  | M2 / Apple8                                        | 8 GB UMA; starter                                   |
+| `ZINC_RUNNER_METAL_APPLE9`  | M3 or M4 / Apple9                                  | Large-memory worker, 48 GB+; all listed models      |
+| `ZINC_RUNNER_METAL_APPLE10` | M5 / Apple10                                       | 16 GB+; starter + Qwen3.5 9B                        |
+| `ZINC_RUNNER_RDNA3`         | AMD RDNA3 Vulkan (legacy, non-blocking)            | 12 GB+; starter + Qwen3.5 9B                        |
+| `ZINC_RUNNER_RDNA4`         | AMD `gfx1201`, ROCm; legacy Vulkan (non-blocking)  | 32 GB; Ubuntu 24.04/ROCm 10.2.0; shared reservation |
+| `ZINC_RUNNER_STRIX_HALO`    | RDNA 3.5 / `gfx1151` Vulkan (legacy, non-blocking) | Enough assigned UMA for starter + Qwen3.5 9B        |
+| `ZINC_RUNNER_INTEL_XE2`     | Intel Battlemage Vulkan                            | 32 GB for required dense/MoE matrix                 |
 
 A generic label array is `["self-hosted", "linux", "x64", "zinc-rdna4"]`. Missing/empty assignments fail resolution. The packaged executable verifies the actual selected family; software Vulkan implementations and device-index fallbacks fail.
 
@@ -129,7 +129,7 @@ Populate every model assigned to that profile in the policy. On Metal, use `zinc
 
 For a worker serving multiple profiles, an optional `profiles` object maps profile IDs to overrides for `device`, `reference_args`, `reference_bin`, `reference_source` or `models`. Vulkan and HIP often assign different indices to the same card, so configure each backend's observed index/reference flags separately. Model-path overrides merge with the base model map. The shared `lock_directory` cannot be overridden by profile.
 
-Build the exact llama.cpp commit in the policy. The harness checks clean Git source, executable version and hashes. Workers need Python 3, Git and the supported backend runtime. Vulkan workers also need `cc`, Vulkan headers, `vulkaninfo`, and matching shared `libggml-base` beside the reference tools for the 376 numerical shader cases: 84 cache-boundary, 36 router, and 256 sliding-window cases.
+Build the exact llama.cpp commit in the policy. The harness checks clean Git source, executable version and hashes. Workers need Python 3, Git and the supported backend runtime. A ROCm worker's `/opt/rocm` must be the policy's `toolchain.rocm.version`, read from `.info/version` at its root or under `core/`; rebuild the ROCm reference against that runtime. Vulkan workers also need `cc`, Vulkan headers, `vulkaninfo`, and matching shared `libggml-base` beside the reference tools for the 376 numerical shader cases: 84 cache-boundary, 36 router, and 256 sliding-window cases.
 
 Use a reference build matching the tested backend: Metal for Metal, Vulkan for
 Vulkan, and HIP/ROCm for ROCm. Set one explicit `--device` selector in

@@ -10,14 +10,14 @@ Install Git and Python 3 first; the compiler wrapper uses Python to verify and
 unpack the pinned Zig download. These are source-build dependencies, not
 requirements for the published Linux binary.
 
-| Tool                | Version               | What it does                                                                  |
-| ------------------- | --------------------- | ----------------------------------------------------------------------------- |
-| **Zig**             | 0.17.1                | Host compiler for all Zig source                                              |
-| **Bun**             | 1.4.4 minimum         | TypeScript tests, package management, site scripts, and `bun fmt`             |
-| **glslc**           | Current LunarG SDK    | Shader compiler with `GL_EXT_integer_dot_product` support (Linux Vulkan only) |
-| **ROCm**            | Validated 7.2.4 stack | HIP/hipRTC/hipBLAS development files and rocWMMA headers (Linux ROCm only)    |
-| **Vulkan SDK**      | 1.3+                  | Runtime for Intel Arc and legacy AMD GPU dispatch (Linux only)                |
-| **Xcode CLI Tools** | Latest                | Metal compiler and frameworks (macOS only)                                    |
+| Tool                | Version                | What it does                                                                  |
+| ------------------- | ---------------------- | ----------------------------------------------------------------------------- |
+| **Zig**             | 0.17.1                 | Host compiler for all Zig source                                              |
+| **Bun**             | 1.4.4 minimum          | TypeScript tests, package management, site scripts, and `bun fmt`             |
+| **glslc**           | Current LunarG SDK     | Shader compiler with `GL_EXT_integer_dot_product` support (Linux Vulkan only) |
+| **ROCm**            | Validated 10.2.0 stack | HIP/hipRTC/hipBLAS development files and rocWMMA headers (Linux ROCm only)    |
+| **Vulkan SDK**      | 1.3+                   | Runtime for Intel Arc and legacy AMD GPU dispatch (Linux only)                |
+| **Xcode CLI Tools** | Latest                 | Metal compiler and frameworks (macOS only)                                    |
 
 On macOS (Apple Silicon):
 
