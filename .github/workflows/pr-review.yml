@@ -1,7 +1,18 @@
 name: GLM Code Review
+# GitHub blocks pull_request_target on public repositories by default since
+# 2026-12-02. pull_request gives secrets only to branches in this repository.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  # Fork PRs get no secrets under pull_request. A maintainer reviews one on
+  # demand: Actions -> GLM Code Review -> Run workflow, with its PR number.
+  # Only users with write access can dispatch a run.
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number to review
+        required: true
+        type: number
 
 permissions:
   contents: read
@@ -10,19 +21,25 @@ permissions:
 
 jobs:
   review:
-    if: ${{ !github.event.pull_request.draft }}
+    # Fork and Dependabot PRs run without ZAI_API_KEY: skip them instead of
+    # failing. A manual dispatch always runs.
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' ||
+      (!github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]') }}
     runs-on: ubuntu-latest
     env:
       GITHUB_API_URL: ${{ github.api_url }}
       GITHUB_REPOSITORY: ${{ github.repository }}
       GITHUB_TOKEN: ${{ github.token }}
-      PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
       ZAI_API_KEY: ${{ secrets.ZAI_API_KEY || secrets.ANTHROPIC_AUTH_TOKEN }}
       ZAI_BASE_URL: https://api.z.ai/api/coding/paas/v4
       ZAI_MODEL: glm-5.4
     steps:
-      # pull_request_target has secrets: use this repository's default branch,
-      # including for stacked PRs whose proposed base may be a feature branch.
+      # Load the review helper from the default branch, including for stacked
+      # PRs whose base is a feature branch, so every PR uses the merged helper.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: ${{ github.repository }}
