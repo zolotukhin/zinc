@@ -60,6 +60,9 @@ type AgentKind = 'claude' | 'codex';
 
 // ── Types ────────────────────────────────────────────────────────────
 
+// The types and pure helpers below are exported for guided_change.test.ts.
+// Importing this module has no side effects: the CLI body runs only inside
+// `if (import.meta.main)` at the end of the file.
 export type ModelBaseline = {
   id: string;
   path: string;

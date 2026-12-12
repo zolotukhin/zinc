@@ -111,8 +111,10 @@ describe('loadZigApi', () => {
 
   // The struct analyzer compiles backend headers, and the loader only warns
   // when it cannot. `zig build test` sets ZINC_REQUIRE_STRUCT_LAYOUTS=1 on
-  // every CI host; a direct `bun test` skips this check instead of passing
-  // without layouts.
+  // every host, and the previous version already asserted the layouts
+  // whenever that variable was set, so no host that ran these assertions
+  // before is newly required to pass them. A direct `bun test` (variable
+  // unset) now skips this check instead of passing without layouts.
   it.skipIf(process.env.ZINC_REQUIRE_STRUCT_LAYOUTS !== '1')(
     'extracts struct layout metadata for rendered API docs',
     async () => {

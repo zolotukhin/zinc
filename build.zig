@@ -1351,19 +1351,6 @@ pub fn build(b: *std.Build) void {
         &.{.{ .name = "ZINC_UPLOAD_COPY_CONTRACT_BIN", .path = path }}
     else
         &.{};
-    const run_bun_tests = if (full_tests)
-        addLiveEnvCommand(b, bun_exe, &bun_test_vars, bun_test_files, &.{ bun_exe, "test" })
-    else
-        addLiveEnvCommand(b, bun_exe, &bun_test_vars, bun_test_files, &.{
-            bun_exe,                              "test",
-            "loops/",                             "tools/",
-            "site/src/",                          "tests/chat_ui_markdown.test.ts",
-            "tests/chat_ui_interactions.test.ts", "tests/chat_ui_models.test.ts",
-            "tests/chat_ui_highlighting.test.ts", "tests/mtp_ui_propagation.test.ts",
-            "tests/source_hygiene.test.ts",       "tests/managed_model_root.test.ts",
-        });
-    run_bun_tests.setCwd(b.path("."));
-
     // The summary reads the same live variables to report which smokes ran.
     const print_summary = addLiveEnvCommand(b, bun_exe, &.{full_tests_var}, &.{}, &.{ bun_exe, "tools/print_test_summary.ts" });
     print_summary.setCwd(b.path("."));
@@ -1375,7 +1362,22 @@ pub fn build(b: *std.Build) void {
     print_summary.step.dependOn(&run_host_io_tests.step);
     print_summary.step.dependOn(&run_model_discovery_tests.step);
     print_summary.step.dependOn(&run_host_memory_probe.step);
-    if (bun_tests) print_summary.step.dependOn(&run_bun_tests.step);
+    // `-Dbun-tests=false` creates no Bun step at all.
+    if (bun_tests) {
+        const run_bun_tests = if (full_tests)
+            addLiveEnvCommand(b, bun_exe, &bun_test_vars, bun_test_files, &.{ bun_exe, "test" })
+        else
+            addLiveEnvCommand(b, bun_exe, &bun_test_vars, bun_test_files, &.{
+                bun_exe,                              "test",
+                "loops/",                             "tools/",
+                "site/src/",                          "tests/chat_ui_markdown.test.ts",
+                "tests/chat_ui_interactions.test.ts", "tests/chat_ui_models.test.ts",
+                "tests/chat_ui_highlighting.test.ts", "tests/mtp_ui_propagation.test.ts",
+                "tests/source_hygiene.test.ts",       "tests/managed_model_root.test.ts",
+            });
+        run_bun_tests.setCwd(b.path("."));
+        print_summary.step.dependOn(&run_bun_tests.step);
+    }
     if (metal_bench_cli_tests) |tests| print_summary.step.dependOn(&b.addRunArtifact(tests).step);
 
     const test_step = b.step("test", "Run unit tests");
