@@ -87,7 +87,37 @@ test('displayed phase times agree with the harness across every published target
   expect(compared).toBeGreaterThan(50);
 });
 
-// At llama.cpp 2ce91a90 (the R9700's December 11 refresh) DSpark changed the
+// The R9700's December 12 refresh measured Qwen4 with each engine's MTP head
+// drafting and with drafting off. Drafting left ZINC's greedy text unchanged
+// and changed llama.cpp's on every prompt, so the drafting-on rows carry a
+// caution and no ratio (their top-level `comparison` is null, as for the
+// flagged Inkling rows below); the drafting-off rows compare. Repeated greedy
+// requests draft and accept the same tokens, so acceptance samples agree.
+test('Qwen4 ROCm drafting-on rows give no ratio and its drafting-off rows compare', () => {
+  const target = data.targets.find(({ id }) => id === 'rdna-rocm')!;
+  for (const scenarioId of scenarioOrder) {
+    const pick = (mode: 'on' | 'off') =>
+      rowsFor(target, scenarioId, mode).find(({ model }) => model.id === 'qwen4-35b-a3b-q4k-m')!;
+    const on = pick('on');
+    expect(on.zinc.speculative_decoding.enabled).toBe(true);
+    expect(on.baseline.speculative_decoding.enabled).toBe(true);
+    expect(qualityStatus(on).tone).toBe('caution');
+    expect(on.comparison).toBeNull();
+    expect(rateRatio(on, 'decode_tps')).toBeNull();
+    expect(rateRatio(on, 'prefill_tps')).toBeNull();
+    expect(overallRatio(on)).toBeNull();
+    expect(new Set(on.zinc.speculative_decoding.acceptance_pct.samples).size).toBe(1);
+    const off = pick('off');
+    expect(off.zinc.speculative_decoding.enabled).toBe(false);
+    expect(off.baseline.speculative_decoding?.enabled ?? false).toBe(false);
+    expect(off.zinc.prefill_timing_scope ?? 'target-prefill').toBe('target-prefill');
+    expect(off.baseline.prefill_timing_scope ?? 'target-prefill').toBe('target-prefill');
+    expect(rateRatio(off, 'decode_tps')).toBeGreaterThan(1.5);
+    expect(rateRatio(off, 'prefill_tps')).toBeGreaterThan(2);
+  }
+});
+
+// At llama.cpp 2ce91a90 (the R9700's December 12 refresh) DSpark changed the
 // greedy output on all four prompts; the RX 9070 XT rows predate it.
 const inklingPassing: Record<string, string[]> = {
   'rdna-rocm': [],
