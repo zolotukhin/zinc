@@ -27,10 +27,16 @@ MAX_UNPACKED_BYTES = 512 * 1024 * 1024
 MAX_MEMBERS = 4096
 GPU_PROFILE_TIMEOUT_MINUTES = 150
 GPU_GROUP_OVERHEAD_MINUTES = 15
-# Vulkan GPU roles prove that a request cancelled mid-prefill frees its slot.
-# The probe needs a 3,000-token prefill that outlasts the server's one-second
-# keepalive, so it runs on the largest dense model both Vulkan roles qualify.
-PREFILL_CANCELLATION_MODEL = "gemma4-31b-q4k-m"
+# Vulkan GPU roles prove that a client that disconnects mid-prefill does not
+# poison its generation slot. The probe needs a 3,000-token prompt still in
+# prefill when the server's one-second keepalive fires, so it runs on the
+# slowest-prefilling model the release Vulkan role qualifies (Gemma 4 is still
+# benchmarked on Intel but no longer gates releases). On the Intel B70 Qwen 3.8 27B prefills those tokens in about
+# 1.65 s and the keepalive lands near 1.1 s; the server sees the disconnect
+# only on its next keepalive write, so there the prefill completes and the
+# probe proves slot recovery rather than an early abort. Its recovery bound
+# never distinguished the two: Gemma 4 31B's uncancelled prefill also fit in it.
+PREFILL_CANCELLATION_MODEL = "qwen38-27b-q4k-m"
 REFERENCE_LIBRARY_NAME = re.compile(r"lib(?:ggml|llama)[A-Za-z0-9_.+-]*\.(?:so(?:\.[0-9]+)*|dylib|a)")
 # Explicit engine/docs ancestry is reusable. Everything else is a release
 # input by default, including new tooling/workflow names and driver setup.
@@ -235,6 +241,9 @@ def policy(path=None):
     require(len(profiles) == len({p["id"] for p in profiles}) > 0, "duplicate or empty GPU policy")
     require(all(p["target"] in ids for p in profiles), "unknown GPU artifact target")
     require(all(type(p.get("legacy", False)) is bool for p in profiles), "GPU profile legacy flag must be a boolean")
+    # Optional fields are checked only when present, so a misspelled one must fail here.
+    require(all(set(p) <= {"id", "target", "family", "runner_variable", "models", "benchmark_models", "legacy"} for p in profiles),
+            "unknown GPU profile field")
     models = data["models"]
     model_ids = {m["id"] for m in models}
     require(len(model_ids) == len(models) > 0, "duplicate/empty model policy")
@@ -259,6 +268,12 @@ def policy(path=None):
                     2048 <= case["context"] <= 262144, "invalid allocation failure probe")
     require(all(p.get("models") and set(p["models"]).issubset(model_ids) and len(set(p["models"])) == len(p["models"]) for p in profiles),
             "GPU profile is missing its required model matrix")
+    # A role may benchmark and list more models than gate its release; every
+    # release-qualified model must still be in that wider matrix.
+    require(all("benchmark_models" not in p or (
+                isinstance(p["benchmark_models"], list) and len(set(p["benchmark_models"])) == len(p["benchmark_models"]) and
+                set(p["models"]) <= set(p["benchmark_models"]) <= model_ids) for p in profiles),
+            "GPU profile benchmark matrix must contain its release models")
     source_sha(data["reference"]["commit"])
     generation = data["reference"].get("generation", {})
     require(set(generation) == {"batch_size", "micro_batch", "parallel", "kv_cache", "flash_attention"} and
@@ -307,6 +322,15 @@ def release_policy(data=None):
         selected[key] = [rows[identifier] for identifier in ids]
     require({p["target"] for p in selected["gpu_profiles"]} == {t["id"] for t in selected["targets"]},
             "release profiles must cover exactly the selected archive targets")
+    # Aggregation asks for cancellation evidence only from the probe model, so a
+    # release Vulkan role without it would drop the check silently. Without an
+    # explicit scope this is the full preview registry, whose smaller Vulkan
+    # roles (RDNA3, Strix Halo) legitimately skip the 27B probe.
+    if "release" in data:
+        backends = {t["id"]: t["backend"] for t in data["targets"]}
+        require(all(p["target"] in backends for p in selected["gpu_profiles"]), "unknown GPU artifact target")
+        require(all(PREFILL_CANCELLATION_MODEL in p["models"] for p in selected["gpu_profiles"] if backends[p["target"]] == "vulkan"),
+                "release Vulkan profiles must qualify the prefill-cancellation model")
     return {**data, **selected}
 
 

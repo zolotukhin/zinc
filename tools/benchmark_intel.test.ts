@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
+import policy from '../config/release/targets.json' with { type: 'json' };
 import { intelModelIds, intelWorkloads } from './intel_workloads.mjs';
 
 test('Intel matrix covers the qualified Intel catalog using the four canonical workloads', () => {
@@ -17,6 +18,9 @@ test('Intel matrix covers the qualified Intel catalog using the four canonical w
     .map((entry) => entry.id);
   expect(catalogIds.length).toBeGreaterThan(0);
   expect([...intelModelIds].sort()).toEqual(catalogIds.sort());
+  // Release-qualified Intel models are a subset of the listed, benchmarked ones.
+  const releaseIds = policy.gpu_profiles.find((row) => row.id === 'vulkan-intel-xe2').models;
+  expect(releaseIds.filter((id: string) => !intelModelIds.includes(id))).toEqual([]);
   for (const id of intelModelIds) {
     const scenarios = intelWorkloads(id);
     expect(scenarios.map((row) => row.id)).toEqual([

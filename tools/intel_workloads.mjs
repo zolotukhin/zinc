@@ -5,9 +5,10 @@ import {
   defaultScenarioDefsForModel,
 } from './performance_suite.mjs';
 
-export const intelModelIds = policy.gpu_profiles.find(
-  (row) => row.id === 'vulkan-intel-xe2',
-).models;
+// The benchmark matrix is every Intel-listed model; the release gate
+// (`models`) is the subset whose reference parity blocks a release.
+const intelProfile = policy.gpu_profiles.find((row) => row.id === 'vulkan-intel-xe2');
+export const intelModelIds = intelProfile.benchmark_models ?? intelProfile.models;
 
 export function intelWorkloads(modelId) {
   if (!intelModelIds.includes(modelId)) throw new Error('Unknown Intel qualification model');

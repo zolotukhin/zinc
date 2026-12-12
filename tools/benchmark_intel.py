@@ -511,11 +511,17 @@ def performance_comparison(model, settings):
             "all_dimensions_better": headline and bool(dimensions) and all(d["all_rounds_better"] for d in dimensions)}
 
 
+def intel_benchmark_models():
+    """Every Intel-listed model; release qualification gates only the profile's `models` subset."""
+    profile = next(p for p in policy()["gpu_profiles"] if p["id"] == "vulkan-intel-xe2")
+    return profile.get("benchmark_models", profile["models"])
+
+
 def campaign_outcome(report):
     """Refresh model summaries and derive coverage from completed results."""
     # Neither CLI selection nor a narrowed report declaration can redefine
     # "all models"; the immutable campaign policy is the authority.
-    required = next(profile["models"] for profile in policy()["gpu_profiles"] if profile["id"] == "vulkan-intel-xe2")
+    required = intel_benchmark_models()
     declared, selected, models = report["required_models"], report["selected_models"], report["models"]
     observed = [model.get("id") for model in models]
     complete = (report.get("passed") is True and report.get("error") is None
@@ -553,7 +559,7 @@ def campaign_outcome(report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    required = next(p["models"] for p in policy()["gpu_profiles"] if p["id"] == "vulkan-intel-xe2")
+    required = intel_benchmark_models()
     for name in ("zinc-tree", "zinc-source", "llama-bin", "llama-source", "oracle", "oracle-source", "worker-config", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--models", nargs="+", choices=required, default=required)

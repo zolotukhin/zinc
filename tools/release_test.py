@@ -1484,9 +1484,15 @@ class ReleaseTest(unittest.TestCase):
                 policy(path)
 
     def test_gemma_cannot_qualify_with_only_short_reference_prompts(self):
-        directory, reports = self.candidate()
-        path = reports / "vulkan-intel-xe2.json"
+        # Gemma 4 left the release scope; the full registry still qualifies it on RDNA4 Vulkan.
+        self.assertIn("gemma4-31b-q4k-m", next(p for p in policy()["gpu_profiles"] if p["id"] == "vulkan-rdna4")["models"])
+        directory, reports = self.candidate(all_targets=True)
+        expanded = policy()
+        expanded.pop("release")
+        path = reports / "vulkan-rdna4.json"
         saved = read_json(path)
+        with patch.object(release, "policy", return_value=expanded):
+            self.aggregate(directory, reports)
         changes = [lambda m: m.pop("sliding_window_reference"),
                    lambda m: m.update(sliding_window_reference={}),
                    lambda m: m["sliding_window_reference"].update(passed=False),
@@ -1501,8 +1507,36 @@ class ReleaseTest(unittest.TestCase):
             model = next(m for m in report["models"] if m["id"] == "gemma4-31b-q4k-m")
             change(model)
             write_json(path, report)
-            with self.subTest(case=index), self.assertRaises(ValueError):
+            with self.subTest(case=index), patch.object(release, "policy", return_value=expanded), self.assertRaises(ValueError):
                 self.aggregate(directory, reports)
+
+    def test_release_vulkan_roles_must_qualify_the_prefill_cancellation_model(self):
+        data = copy.deepcopy(policy())
+        profile = next(p for p in data["gpu_profiles"] if p["id"] == "vulkan-intel-xe2")
+        profile["models"].remove(release_lib.PREFILL_CANCELLATION_MODEL)
+        with self.assertRaisesRegex(ValueError, "prefill-cancellation model"):
+            release_lib.release_policy(data)
+        data.pop("release")
+        self.assertIn("vulkan-intel-xe2", [p["id"] for p in release_lib.release_policy(data)["gpu_profiles"]])
+
+    def test_benchmark_matrix_must_contain_the_release_models(self):
+        data = copy.deepcopy(policy())
+        profile = next(p for p in data["gpu_profiles"] if p["id"] == "vulkan-intel-xe2")
+        self.assertTrue(set(profile["models"]) < set(profile["benchmark_models"]))
+        path = self.root / "benchmark-policy.json"
+        for bad in ([m for m in profile["benchmark_models"] if m != profile["models"][0]],
+                    profile["benchmark_models"] + ["unknown-model"], profile["benchmark_models"] + profile["models"][:1], "all"):
+            changed = copy.deepcopy(data)
+            next(p for p in changed["gpu_profiles"] if p["id"] == "vulkan-intel-xe2")["benchmark_models"] = bad
+            write_json(path, changed)
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "benchmark matrix"):
+                policy(path)
+        changed = copy.deepcopy(data)
+        profile = next(p for p in changed["gpu_profiles"] if p["id"] == "vulkan-intel-xe2")
+        profile["benchmark_model"] = profile.pop("benchmark_models")
+        write_json(path, changed)
+        with self.assertRaisesRegex(ValueError, "unknown GPU profile field"):
+            policy(path)
 
     def test_preview_targets_and_hardware_cannot_replace_or_join_the_release_scope(self):
         directory, reports = self.candidate()
