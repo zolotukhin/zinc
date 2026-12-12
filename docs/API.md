@@ -234,7 +234,9 @@ ZINC_TOOL_CALLING=0 zinc --model-id qwen35-9b-q4k-m
 ZINC never executes tools. It only renders tool definitions into the prompt,
 parses model-emitted Qwen or native Gemma tool envelopes, returns structured
 `tool_calls`, and accepts subsequent `role: "tool"` result messages from the
-client. The [JSON-prefill tool guide](JSON_PREFILL_TOOL_CALLS.md) documents
+client. Other chat formats, including Inkling 2 and Muse Glimmer, do not
+support tools yet: ZINC leaves the definitions out of the prompt and the model
+answers in text. The [JSON-prefill tool guide](JSON_PREFILL_TOOL_CALLS.md) documents
 required-single-tool prefixes, their CPU regressions and verified API controls.
 
 Example request:
