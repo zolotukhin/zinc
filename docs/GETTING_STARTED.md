@@ -17,10 +17,10 @@ for Intel Arc, which also runs on AMD as the legacy path, is still
 [0.2.0](https://github.com/zolotukhin/zinc/releases/tag/v0.2.0): 0.3.0 was
 not qualified on Intel. Each executable contains one backend.
 
-| Choose                            | Qualified release hardware                       | Runtime requirements                                                                              | Interfaces                  |
-| --------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------- | --------------------------- |
-| **HIP / ROCm** (AMD RDNA), 0.3.0  | AMD Radeon AI PRO R9700 (`gfx1201`)              | glibc 2.39+, ROCm 10.2.0 with HIP, hipRTC, hipBLAS and HIP/rocWMMA headers | CLI, browser chat, HTTP API |
-| **Vulkan** (Intel; legacy on AMD), 0.2.0 | Intel Arc Pro B70 / Xe2; AMD Radeon AI PRO R9700 | glibc 2.35+, Vulkan 1.3 loader and compatible GPU driver                                          | CLI, browser chat, HTTP API |
+| Choose                                   | Qualified release hardware                       | Runtime requirements                                                       | Interfaces                  |
+| ---------------------------------------- | ------------------------------------------------ | -------------------------------------------------------------------------- | --------------------------- |
+| **HIP / ROCm** (AMD RDNA), 0.3.0         | AMD Radeon AI PRO R9700 (`gfx1201`)              | glibc 2.39+, ROCm 10.2.0 with HIP, hipRTC, hipBLAS and HIP/rocWMMA headers | CLI, browser chat, HTTP API |
+| **Vulkan** (Intel; legacy on AMD), 0.2.0 | Intel Arc Pro B70 / Xe2; AMD Radeon AI PRO R9700 | glibc 2.35+, Vulkan 1.3 loader and compatible GPU driver                   | CLI, browser chat, HTTP API |
 
 Vulkan archives include compiled shaders, so `glslc` is unnecessary. ROCm
 compiles kernels at runtime and still needs its development libraries and

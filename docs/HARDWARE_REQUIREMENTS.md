@@ -6,13 +6,13 @@ published release qualification from broader source support.
 
 ## Supported platforms
 
-| Platform and GPU                      | Backend                                                             | Evidence and limits                                                                            |
-| ------------------------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| Linux x86_64, AMD Radeon AI PRO R9700 | **HIP / ROCm**; Vulkan is the legacy path                           | The stable 0.3.0 HIP archive has qualified model/context rows; AMD Vulkan was last qualified in 0.2.0. |
+| Platform and GPU                      | Backend                                                             | Evidence and limits                                                                                                                        |
+| ------------------------------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Linux x86_64, AMD Radeon AI PRO R9700 | **HIP / ROCm**; Vulkan is the legacy path                           | The stable 0.3.0 HIP archive has qualified model/context rows; AMD Vulkan was last qualified in 0.2.0.                                     |
 | Linux x86_64, Intel Arc Pro B70 / Xe2 | Vulkan                                                              | The stable 0.2.0 Vulkan archive was qualified on the Arc Pro B70; 0.3.0 has no Vulkan archive. Other Arc cards need fit and driver checks. |
-| Other AMD RDNA3/RDNA4 and Strix Halo  | HIP / ROCm where the native target is supported; Vulkan legacy path | Outside the stable launch matrix. Check the runtime target and model fit on the actual card.   |
-| Apple Silicon M1–M5                   | Metal                                                               | Source backend and unsigned preview.                                                           |
-| NVIDIA RTX 4090/5090, Linux or WSL2   | CUDA                                                                | Experimental source backend; outside stable qualification.                                     |
+| Other AMD RDNA3/RDNA4 and Strix Halo  | HIP / ROCm where the native target is supported; Vulkan legacy path | Outside the stable launch matrix. Check the runtime target and model fit on the actual card.                                               |
+| Apple Silicon M1–M5                   | Metal                                                               | Source backend and unsigned preview.                                                                                                       |
+| NVIDIA RTX 4090/5090, Linux or WSL2   | CUDA                                                                | Experimental source backend; outside stable qualification.                                                                                 |
 
 The [release requirements](GETTING_STARTED.md#choose-your-backend) specify OS/ABI
 floors. The [published validation](/zinc/validation/release-candidate-0.3.0.json)

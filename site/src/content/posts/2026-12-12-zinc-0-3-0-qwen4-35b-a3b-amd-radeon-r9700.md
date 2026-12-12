@@ -40,12 +40,12 @@ With drafting on, each engine's MTP head drafted 3 tokens per step from the same
 
 The same session re-measured the other ROCm models. On the Quick Chat request with drafting off:
 
-| Model             | ZINC prefill / decode | llama.cpp prefill / decode |
-| ----------------- | --------------------: | -------------------------: |
-| Qwen 3.5 9B       |          1,849 / 93.9 |                 893 / 93.0 |
-| Qwen 3.8 27B      |            585 / 33.0 |                 308 / 32.0 |
-| Muse Glimmer 30B  |            813 / 33.6 |                 535 / 31.3 |
-| Inkling 2 Mini    |            941 / 85.0 |                 569 / 72.4 |
+| Model            | ZINC prefill / decode | llama.cpp prefill / decode |
+| ---------------- | --------------------: | -------------------------: |
+| Qwen 3.5 9B      |          1,849 / 93.9 |                 893 / 93.0 |
+| Qwen 3.8 27B     |            585 / 33.0 |                 308 / 32.0 |
+| Muse Glimmer 30B |            813 / 33.6 |                 535 / 31.3 |
+| Inkling 2 Mini   |            941 / 85.0 |                 569 / 72.4 |
 
 llama.cpp processes Inkling 2 Mini's medium and long prompts faster than ZINC, and its DSpark drafting decodes faster on three of four Inkling requests, though it changes llama.cpp's greedy output there. These figures replace a December 11 run that shared the test machine's CPU with other jobs. On the quiet machine, llama.cpp processed prompts 13–19% faster on Qwen 3.5 9B and Qwen4, so the December 11 ratios overstated ZINC's lead. Every workload, sample spread and output check is on the dashboard. [Matched ROCm benchmarks](/zinc/benchmarks/#rdna-rocm)
 
