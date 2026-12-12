@@ -281,8 +281,15 @@ describe('parsePrefillPhaseBudget', () => {
     expect(parsePrefillPhaseBudget('no phase data here')).toBeNull();
   });
 
-  test('tolerates ANSI color codes around the log line', () => {
-    const colored = `\x1b[2m${sample}\x1b[0m`;
-    expect(parsePrefillPhaseBudget(colored)).not.toBeNull();
+  test('tolerates ANSI color codes inside the log lines', () => {
+    // Color every key and value, as a colorizing log viewer would.
+    const colored = sample.replace(/([a-z_+]+)=(\d+\.?\d*)/g, '\x1b[36m$1\x1b[0m=\x1b[1m$2\x1b[0m');
+    expect(colored).not.toBe(sample);
+    const budget = parsePrefillPhaseBudget(colored);
+    expect(budget).not.toBeNull();
+    expect(budget!.perTokenMs.attn).toBeCloseTo(4.5, 2);
+    expect(budget!.totalsMs.ssm).toBeCloseTo(1817.2, 1);
+    expect(budget!.moeTotalsMs.gate_up).toBeCloseTo(480.0, 1);
+    expect(budget!.denseTotalsMs?.down).toBeCloseTo(900.0, 1);
   });
 });

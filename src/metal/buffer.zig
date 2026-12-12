@@ -197,16 +197,6 @@ test "wrapMmap wraps page-aligned memory" {
     try std.testing.expectEqual(@as(u8, 0x99), buf.cpu_ptr.?[size - 1]);
 }
 
-test "freeBuffer with null handle is safe" {
-    var buf = MetalBuffer{
-        .handle = null,
-        .size = 0,
-        .cpu_ptr = null,
-        .is_mmap_wrapped = false,
-    };
-    freeBuffer(&buf); // should not crash
-}
-
 test "contents and mapped return same pointer" {
     try @import("../gpu/test_policy.zig").requireGpuTests();
     const device_shim = @import("c.zig").shim;

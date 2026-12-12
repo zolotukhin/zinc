@@ -480,13 +480,15 @@ export async function sessionRuntimeConfig(
 // the runtime /v1/models endpoint. The endpoint and key come from the same
 // validated runtime configuration as check/run, and neither value is ever
 // included in an error message.
+export const AUTO_CONTEXT_LOOKUP_TIMEOUT_MS = 10000;
+
 export async function resolveAutoContext(
   { model = 'qwen38-27b-q4k-m' } = {},
-  { env = process.env, fetchImpl = fetch } = {},
+  { env = process.env, fetchImpl = fetch, timeoutMs = AUTO_CONTEXT_LOOKUP_TIMEOUT_MS } = {},
 ) {
   const live = runtimeConfig({ provider: { zinc: { options: {} } } }, env);
   const base = live.provider.zinc.options.baseURL;
-  const signal = AbortSignal.timeout(10000);
+  const signal = AbortSignal.timeout(timeoutMs);
   let response;
   try {
     response = await fetchImpl(`${base}/models`, {

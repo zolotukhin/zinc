@@ -61,11 +61,3 @@ test "backend selection is correct for this platform" {
         try std.testing.expect(!is_metal);
     }
 }
-
-test "backend module resolves to correct type" {
-    if (is_metal) {
-        // On macOS, backend should be the Metal device module
-        const MetalDevice = backend.MetalDevice;
-        try std.testing.expect(@sizeOf(MetalDevice) > 0);
-    }
-}

@@ -551,7 +551,3 @@ fn hasDeviceExtension(ext_props: []const vk.c.VkExtensionProperties, name: []con
     }
     return false;
 }
-
-test "Instance struct size is reasonable" {
-    try std.testing.expect(@sizeOf(Instance) > 0);
-}

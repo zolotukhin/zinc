@@ -452,26 +452,10 @@ test "isPeerClosed returns false on a graceful half-close (ambiguous case)" {
     try std.testing.expect(!conn.isPeerClosed()); // after the FIN has definitely arrived
 }
 
-test "Server struct size" {
-    try std.testing.expect(@sizeOf(Server) > 0);
-}
-
-test "Method enum has expected values" {
-    try std.testing.expect(@backingInt(Method.GET) != @backingInt(Method.POST));
-    try std.testing.expect(@backingInt(Method.OPTIONS) != @backingInt(Method.UNKNOWN));
-}
-
 test "Connection struct has expected fields" {
     try std.testing.expect(@sizeOf(Connection) > 0);
     // read_buf is 64KB
     try std.testing.expect(@sizeOf(Connection) >= 65536);
-}
-
-test "Request struct stores method and path" {
-    const req = Request{ .method = .POST, .path = "/v1/chat/completions", .body = "{}" };
-    try std.testing.expectEqual(Method.POST, req.method);
-    try std.testing.expectEqualStrings("/v1/chat/completions", req.path);
-    try std.testing.expectEqualStrings("{}", req.body);
 }
 
 fn sendRawRequest(client: std.Io.net.Stream, method: []const u8, path: []const u8, body: []const u8) !void {

@@ -65,4 +65,14 @@ comptime {
     _ = @import("tests/ir_smoke.zig");
     _ = @import("fast_pool.zig");
     _ = @import("batching.zig");
+    // A file's tests compile only when the test root references the file.
+    _ = engine;
+    _ = kmd;
+    _ = ring;
+    _ = cpu_ring;
+    _ = umq;
+    _ = kfd;
+    _ = cs;
+    _ = pm4_packet;
+    _ = kernels;
 }

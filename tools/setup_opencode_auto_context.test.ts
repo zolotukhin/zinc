@@ -243,7 +243,7 @@ test('numeric setup stays offline and auto is rejected before check/run project 
   expect(await readFile(blocked, 'utf8')).toBe('keep');
 });
 
-test('the ten-second lookup deadline also covers a stalled response body', async () => {
+test('the lookup deadline also covers a stalled response body', async () => {
   const base = endpoint(
     () =>
       new Response(
@@ -255,10 +255,12 @@ test('the ten-second lookup deadline also covers a stalled response body', async
         { headers: { 'content-type': 'application/json' } },
       ),
   );
+  // The headers arrive at once; only the body stalls. A short deadline keeps
+  // the test fast and still proves the body read is bounded.
   const start = performance.now();
-  await expect(resolveAutoContext({}, { env: { ZINC_API_BASE_URL: base } })).rejects.toThrow(
-    'ZINC model discovery',
-  );
-  expect(performance.now() - start).toBeGreaterThanOrEqual(9000);
-  expect(performance.now() - start).toBeLessThan(14000);
-}, 15000);
+  await expect(
+    resolveAutoContext({}, { env: { ZINC_API_BASE_URL: base }, timeoutMs: 300 }),
+  ).rejects.toThrow('ZINC model discovery lookup timed out');
+  expect(performance.now() - start).toBeGreaterThanOrEqual(250);
+  expect(performance.now() - start).toBeLessThan(5000);
+});

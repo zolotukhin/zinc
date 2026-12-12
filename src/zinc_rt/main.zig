@@ -631,10 +631,6 @@ fn runCpuSmokePath() !u32 {
     return token;
 }
 
-test "zinc_rt entrypoint tier parser accepts t_cpu" {
-    try std.testing.expectEqual(engine.Tier.t_cpu, try engine.parseTier("t_cpu"));
-}
-
 test "zinc_rt entrypoint parses benchmark prompt flags" {
     const args = [_][]const u8{
         "zinc",

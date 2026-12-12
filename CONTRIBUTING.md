@@ -103,6 +103,13 @@ To run the CPU-only Bun suites by themselves:
 bun test loops/ tools/ site/src/ tests/chat_ui_markdown.test.ts
 ```
 
+The Bun suite does not depend on `-Doptimize`, so CI runs it in one mode.
+Pass `-Dbun-tests=false` to run only the Zig tests:
+
+```bash
+./scripts/zig.sh build test -Doptimize=ReleaseFast -Dbun-tests=false
+```
+
 If you changed build logic, Vulkan setup, shaders, or platform support, include the exact build command and platform you validated.
 
 ## Privacy before publishing
