@@ -193,6 +193,7 @@ Generate a chat completion from a message list.
 | `temperature`           | float            | 0.0           | Sampling temperature. `0` uses greedy decoding. Values are clamped to `0..2`.                                                                                                                                          |
 | `top_p`                 | float            | 1.0           | Nucleus sampling threshold, clamped to `0..1`.                                                                                                                                                                         |
 | `enable_thinking`       | boolean          | model default | Controls reasoning for compatible templates. Vulkan/Metal also apply the managed catalog's stability policy. Tool requests normally suppress thinking unless explicitly enabled; model/template behavior still varies. |
+| `chat_template_kwargs`  | object           | none          | Template switches sent by clients of other OpenAI-compatible servers. `enable_thinking` here applies when the top-level field is unset and the model's template reads it (Qwen); other keys are ignored.               |
 | `stream`                | boolean          | `false`       | Enable Server-Sent Events streaming. Defaults to `false` on every backend; ROCm/CUDA servers up to 0.2.0 defaulted to `true`.                                                                                          |
 | `tools`                 | array            | empty         | OpenAI function-tool definitions. Rendered using the model's supported Qwen/ChatML or native Gemma tool format.                                                                                                        |
 | `tool_choice`           | string or object | `auto`        | `"none"` suppresses tool injection. `"auto"` allows tool selection. `"required"` can prefill a single tool where the template supports it. Function-object choices currently fall back to automatic choice.            |
@@ -215,6 +216,12 @@ Supported message roles:
 | `user`      | User message.                                                                                 |
 | `assistant` | Previous assistant response. May include historical `tool_calls`.                             |
 | `tool`      | Tool result message with `tool_call_id`; rendered in the model's native tool-response format. |
+
+A request with no `system` or `developer` message and thinking not enabled
+gets a default system turn, `You are a helpful assistant. Answer directly. Do
+not show analysis.`, ahead of the first message. Gemma and Inkling skip it,
+since their templates write their own. Send any system message, even a short
+one, to replace it.
 
 ### Tool Calling
 
