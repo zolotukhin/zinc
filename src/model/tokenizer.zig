@@ -1638,10 +1638,14 @@ pub const Tokenizer = struct {
     }
 
     /// Whether the embedded template is Qwen4's (GGUF `qwen4exp`): ChatML turns
-    /// behind a system turn that names the reasoning effort.
+    /// behind a system turn that names the reasoning effort. Detection keys on
+    /// Qwen4's computed `'Reasoning effort is set to ' + effort` expression.
+    /// Qwen 3.8's template also contains "Reasoning effort is set to", but only
+    /// inside literal instructions emitted while thinking is on; matching that
+    /// phrase alone gave Qwen 3.8 prompts Qwen4's extra system turn.
     pub fn isQwen4Template(self: *const Tokenizer) bool {
         const tmpl = self.chat_template orelse return false;
-        return std.mem.indexOf(u8, tmpl, "Reasoning effort is set to ") != null;
+        return std.mem.indexOf(u8, tmpl, "'Reasoning effort is set to ' + ") != null;
     }
 
     /// Qwen4's chat template. Every prompt opens with a system turn that names
@@ -2654,6 +2658,40 @@ test "Qwen4 chat template matches the GGUF template's Jinja render" {
         .tool_render_allocator = std.testing.allocator,
     }, &buf);
     try std.testing.expectEqualStrings("<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nSunny\n<|im_end|>\n<|im_start|>assistant\n<think></think>", got);
+}
+
+test "Qwen 3.8 template is not Qwen4's and renders like its Jinja template" {
+    // Qwen3.8-27B's embedded template names the reasoning effort only inside
+    // literal instructions that it emits while thinking is on. Expected
+    // prompts were rendered by Jinja2 from that template with thinking off.
+    var tok = Tokenizer{
+        .vocab = &.{},
+        .token_to_id = std.StringHashMap(u32).init(std.testing.allocator),
+        .merges = &.{},
+        .scores = null,
+        .bos_id = null,
+        .eos_id = 2,
+        .prepend_bos = false,
+        .chat_template = "{%- if enable_thinking is undefined or enable_thinking is true %}" ++
+            "{%- set reasoning_instructions = 'Reasoning effort is set to xhigh. Please think carefully through the task.' %}" ++
+            "{%- elif resolved_reasoning_effort == 'low' %}" ++
+            "{%- set reasoning_instructions = 'Reasoning effort is set to low. Keep your thinking brief.' %}" ++
+            "{%- endif %}{{- '<|im_start|>system\\n' }} <function= <think>",
+        .allocator = std.testing.allocator,
+    };
+    defer tok.token_to_id.deinit();
+    try std.testing.expect(!tok.isQwen4Template());
+    try std.testing.expect(tok.supportsThinkingToggle());
+    var buf: [4096]u8 = undefined;
+    const Case = struct { roles: []const []const u8, contents: []const []const u8, expected: []const u8 };
+    const cases = [_]Case{
+        .{ .roles = &.{"user"}, .contents = &.{"Hi"}, .expected = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n" },
+        .{ .roles = &.{ "system", "user" }, .contents = &.{ "Be brief.", "Hi" }, .expected = "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n" },
+    };
+    for (cases) |case| {
+        const got = try tok.applyChatTemplateWithOptions(case.roles, case.contents, .{ .enable_thinking = false }, &buf);
+        try std.testing.expectEqualStrings(case.expected, got);
+    }
 }
 
 test "Inkling renders the effort after system messages and before the user" {
