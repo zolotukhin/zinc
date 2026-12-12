@@ -32,6 +32,7 @@ src/
 │   ├── architecture.zig         # Architecture detection (Qwen, MoE, SSM, etc.)
 │   ├── config.zig               # Model configuration from GGUF metadata
 │   ├── gguf_split.zig           # Merge split GGUF parts while they download
+│   ├── fitq.zig                 # FITQ weight files: header checks and exact decoding
 │   └── managed.zig              # Managed model download, install, activation
 ├── server/
 │   ├── routes.zig               # OpenAI-compatible API, streaming, stop detection
@@ -174,6 +175,7 @@ The Vulkan/Metal route/model-manager layer and native ROCm/CUDA transport have
 | Architecture detection              | `src/model/architecture.zig`                                                                                           |
 | Managed model catalog/cache         | `src/model/catalog.zig`, `src/model/managed.zig`                                                                       |
 | Split GGUF downloads (merged)       | `src/model/gguf_split.zig`, called by `managed.zig`                                                                    |
+| FITQ weight files (reader only)     | `src/model/fitq.zig`; fixtures and their licence in `src/model/fixtures/fitq/`                                         |
 | Vulkan model loading                | `src/model/loader.zig`                                                                                                 |
 | Metal and native ROCm/CUDA loading  | `src/model/loader_metal.zig`, `src/model/loader_cuda.zig`                                                              |
 | Vulkan inference                    | `src/compute/vulkan_inference.zig`, `src/compute/forward.zig`, `src/compute/forward_inkling_vulkan.zig`                |

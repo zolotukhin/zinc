@@ -157,6 +157,7 @@ comptime {
     _ = @import("model/hf.zig");
     _ = @import("model/gguf.zig");
     _ = @import("model/gguf_split.zig");
+    _ = @import("model/fitq.zig");
     _ = @import("model/tokenizer.zig");
     _ = @import("compute/graph.zig");
     _ = @import("compute/launch_sizes.zig");
