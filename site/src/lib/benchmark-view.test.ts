@@ -24,6 +24,20 @@ test('AMD Vulkan targets are legacy while ROCm, Intel Vulkan and other backends 
     expect(isLegacyTarget({ id, models: [] })).toBe(false);
 });
 
+test('the main model leads each benchmark table and the rest follow by label', () => {
+  const target = data.targets.find((target) => target.id === 'rdna-rocm')!;
+  for (const scenarioId of scenarioOrder) {
+    const ids = rowsFor(target, scenarioId, 'off').map((row) => row.model.id);
+    expect(ids[0]).toBe('qwen4-35b-a3b-q4k-m');
+    const labels = rowsFor(target, scenarioId, 'off')
+      .slice(1)
+      .map((row) => row.model.label);
+    expect(labels).toEqual(
+      [...labels].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })),
+    );
+  }
+});
+
 test('MTP off selects the entire measured variant without changing the artifact', () => {
   const target = data.targets.find((target) => target.id === 'rdna-rocm')!;
   const selected = target.models.find((model) => model.scenarios[0].variants?.mtp_off)!;
