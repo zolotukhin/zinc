@@ -93,6 +93,14 @@ export function platformLabel(target: BenchmarkRecord) {
   );
 }
 
+// ZINC's main model leads every benchmark table; the others follow by label.
+export const leadModelIds = ['qwen4-35b-a3b-q4k-m'];
+
+function leadRank(id: string) {
+  const index = leadModelIds.indexOf(id);
+  return index === -1 ? leadModelIds.length : index;
+}
+
 export function rowsFor(target: BenchmarkRecord, scenarioId: string, mode: MtpMode) {
   return target.models
     .flatMap((model: BenchmarkRecord) => {
@@ -150,8 +158,10 @@ export function rowsFor(target: BenchmarkRecord, scenarioId: string, mode: MtpMo
         },
       ];
     })
-    .sort((a: BenchmarkRecord, b: BenchmarkRecord) =>
-      a.model.label.localeCompare(b.model.label, undefined, { numeric: true }),
+    .sort(
+      (a: BenchmarkRecord, b: BenchmarkRecord) =>
+        leadRank(a.model.id) - leadRank(b.model.id) ||
+        a.model.label.localeCompare(b.model.label, undefined, { numeric: true }),
     );
 }
 
