@@ -87,7 +87,9 @@ per slot**, even with `-c 0`. Managed Qwen4 35B-A3B defaults to 65,536 tokens an
 managed Inkling to 4,096. Qwen4, Inkling and Gemma 4 26B-A4B use one slot.
 
 The ROCm server provides CLI and browser chat, HTTP chat and raw completions,
-health, and installed-model switching. Sampling is greedy. A request without
+health, and installed-model switching. Qwen4 requests sample with
+`temperature`, `top_p`, `top_k` and `seed`; other models decode greedily
+([sampling](#sampling)). A request without
 `stream` gets one JSON response (servers up to 0.2.0 streamed); send
 `"stream": true` for SSE. The
 [API matrix](API.md#backend-coverage) lists endpoint coverage.
@@ -201,7 +203,7 @@ zinc chat --model-id inkling-2-mini-q4-0 -c 4096 --parallel 1
 
 This interface supports installed-model switching and unload/reload when the
 server advertises them. Install weights with the model CLI first. Thinking and
-MTP controls follow the active model's capabilities; sampling remains greedy.
+MTP controls follow the active model's capabilities, and so does sampling.
 Use `--no-browser` over SSH and forward the server port to your computer.
 The [release record](/zinc/validation/release-candidate-0.3.0.json) includes the R9700 browser and API checks.
 
@@ -240,6 +242,30 @@ advertised capacity do not prove long-task quality.
 Check each report's source version before applying experimental controls to a
 stable archive. Current performance is on the [ROCm benchmark dashboard](/zinc/benchmarks/#rdna-rocm);
 [benchmarking](BENCHMARKING.md) explains the matched reusable-server method.
+
+## Sampling
+
+Qwen4 requests with a `temperature` above 0 sample; `top_p`, `top_k` (default
+64, at most 128) and `repetition_penalty` (default 1.0) apply in that order
+after the temperature, and `seed` repeats a reply. A request without a
+temperature, and every other model on HIP, decodes greedily.
+`GET /v1/capabilities` reports `capabilities.sampling` for the loaded model.
+
+The 4-bit LM-head pre-pass that finds the greedy token also finds the
+candidates. It rescores exactly every vocabulary row that can be among the
+top k, or within `30 × temperature` logits of the best row, and the sampler
+draws from those rows on the host. A row left out is either outside the top k
+or less than e^-30 as likely as the best. A request with
+`ZINC_SAMPLE_CHECK=1` in the server's environment also scores every sampled
+token with the full head and logs any list that differs from it.
+
+MTP drafting does not change sampled text. Drafts are the draft head's most
+likely tokens; a verify row samples from the target and accepts its draft
+only when the sample equals it, which is exact speculative sampling for a
+deterministic draft. Each emitted token takes one draw, so with the same
+`seed`, a reply is the same with drafting on or off. Acceptance is lower than
+when decoding greedily, since a draft must match a sample rather than the most
+likely token.
 
 ## Troubleshooting
 
