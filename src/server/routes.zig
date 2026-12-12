@@ -2170,13 +2170,14 @@ fn applyTemplateThinkingSwitch(parsed: *ParsedChatRequest, tokenizer: *const tok
     if (value) dropInjectedDefaultSystem(parsed, true);
 }
 
-/// The 400 message for a `reasoning_effort` that Qwen4's template would reject:
-/// one it does not name, or one that contradicts the request's thinking
-/// switch. Other templates ignore the field, as before. Call before shaping.
+/// The 400 message for a `reasoning_effort` that Qwen4 cannot honor: one that
+/// is neither a level its template names nor one of OpenAI's names for a level
+/// (`ReasoningEffort.fromRequest`), or one that contradicts the request's
+/// thinking switch. Other templates ignore the field, as before. Call before shaping.
 pub fn checkReasoningEffort(parsed: *const ParsedChatRequest, tokenizer: *const tokenizer_mod.Tokenizer) ?[]const u8 {
     const text = parsed.reasoning_effort_text orelse return null;
     if (!tokenizer.isQwen4Template()) return null;
-    const effort = ReasoningEffort.parse(text) orelse return "reasoning_effort must be xhigh, high, low or off";
+    const effort = ReasoningEffort.fromRequest(text) orelse return "reasoning_effort must be xhigh, high, medium, low, minimal, none or off";
     const thinking = parsed.enable_thinking orelse parsed.template_enable_thinking orelse return null;
     if (thinking != (effort != .off)) return "reasoning_effort conflicts with enable_thinking";
     return null;
@@ -2188,7 +2189,7 @@ pub fn checkReasoningEffort(parsed: *const ParsedChatRequest, tokenizer: *const 
 /// drops the answer-directly turn.
 fn applyReasoningEffort(parsed: *ParsedChatRequest, tokenizer: *const tokenizer_mod.Tokenizer) void {
     if (!tokenizer.isQwen4Template()) return;
-    const effort = ReasoningEffort.parse(parsed.reasoning_effort_text orelse return) orelse return;
+    const effort = ReasoningEffort.fromRequest(parsed.reasoning_effort_text orelse return) orelse return;
     parsed.reasoning_effort = effort;
     if (parsed.enable_thinking != null) return;
     parsed.enable_thinking = effort != .off;
@@ -5628,6 +5629,10 @@ test "Qwen4 reasoning_effort states the effort and sets the thinking switch on b
         .{ .extra = ",\"reasoning_effort\":\"low\"", .effort = "low", .open = true },
         .{ .extra = ",\"reasoning_effort\":\"high\"", .effort = "high", .open = true },
         .{ .extra = ",\"reasoning_effort\":\"off\"", .effort = "off", .open = false },
+        // OpenAI's names map to the nearest level the template names.
+        .{ .extra = ",\"reasoning_effort\":\"medium\"", .effort = "high", .open = true },
+        .{ .extra = ",\"reasoning_effort\":\"minimal\"", .effort = "low", .open = true },
+        .{ .extra = ",\"reasoning_effort\":\"none\"", .effort = "off", .open = false },
         .{ .extra = ",\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}", .effort = "xhigh", .open = true },
         .{ .extra = ",\"enable_thinking\":true,\"reasoning_effort\":\"xhigh\"", .effort = "xhigh", .open = true },
         .{ .extra = ",\"chat_template_kwargs\":{\"enable_thinking\":false,\"reasoning_effort\":\"off\"}", .effort = "off", .open = false },
@@ -5677,8 +5682,9 @@ test "reasoning_effort that Qwen4 would reject is a 400 there and ignored elsewh
     const user = "{\"messages\":[{\"role\":\"user\",\"content\":\"u\"}]";
     const Case = struct { body: []const u8, message: []const u8 };
     const cases = [_]Case{
-        .{ .body = user ++ ",\"reasoning_effort\":\"medium\"}", .message = "reasoning_effort must be xhigh, high, low or off" },
-        .{ .body = user ++ ",\"chat_template_kwargs\":{\"reasoning_effort\":\"max\"}}", .message = "reasoning_effort must be xhigh, high, low or off" },
+        .{ .body = user ++ ",\"reasoning_effort\":\"maximum\"}", .message = "reasoning_effort must be xhigh, high, medium, low, minimal, none or off" },
+        .{ .body = user ++ ",\"chat_template_kwargs\":{\"reasoning_effort\":\"max\"}}", .message = "reasoning_effort must be xhigh, high, medium, low, minimal, none or off" },
+        .{ .body = user ++ ",\"enable_thinking\":true,\"reasoning_effort\":\"none\"}", .message = "reasoning_effort conflicts with enable_thinking" },
         .{ .body = user ++ ",\"enable_thinking\":false,\"reasoning_effort\":\"high\"}", .message = "reasoning_effort conflicts with enable_thinking" },
         .{ .body = user ++ ",\"enable_thinking\":true,\"reasoning_effort\":\"off\"}", .message = "reasoning_effort conflicts with enable_thinking" },
         .{ .body = user ++ ",\"chat_template_kwargs\":{\"enable_thinking\":false},\"reasoning_effort\":\"xhigh\"}", .message = "reasoning_effort conflicts with enable_thinking" },

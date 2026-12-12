@@ -1546,6 +1546,17 @@ pub const Tokenizer = struct {
         pub fn parse(text: []const u8) ?ReasoningEffort {
             return std.meta.stringToEnum(ReasoningEffort, text);
         }
+
+        /// A request's `reasoning_effort`: one of these levels, or one of
+        /// OpenAI's names mapped to the nearest level, so clients that send
+        /// those keep working (none: off, minimal: low, medium: high).
+        pub fn fromRequest(text: []const u8) ?ReasoningEffort {
+            if (parse(text)) |effort| return effort;
+            if (std.mem.eql(u8, text, "none")) return .off;
+            if (std.mem.eql(u8, text, "minimal")) return .low;
+            if (std.mem.eql(u8, text, "medium")) return .high;
+            return null;
+        }
     };
 
     pub const ChatTemplateOptions = struct {
