@@ -41,6 +41,35 @@ _launcher_spec = importlib.util.spec_from_file_location("release_worker_launcher
 worker_launcher = importlib.util.module_from_spec(_launcher_spec)
 _launcher_spec.loader.exec_module(worker_launcher)
 
+# The contract tests exercise the two-archive Linux launch (ROCm plus Intel
+# Vulkan) whatever scope the next release selects; LiveReleaseScopeTest checks
+# the live config itself. The copy keeps the live models, pins and profiles.
+# Release code reads the scope only through release_lib.policy(); its direct
+# reads of config/release/targets.json hash or copy the file's bytes, which
+# the tests compare against the same live file.
+LAUNCH_SCOPE = {"targets": ["linux-x86_64-vulkan", "linux-x86_64-rocm"],
+                "gpu_profiles": ["vulkan-intel-xe2", "rocm-rdna4"]}
+_scope_patch = None
+_scope_directory = None
+
+
+def setUpModule():
+    global _scope_patch, _scope_directory
+    _scope_directory = tempfile.TemporaryDirectory(prefix="zinc-release-scope-")
+    data = read_json(ROOT / "config/release/targets.json")
+    data["release"] = LAUNCH_SCOPE
+    path = Path(_scope_directory.name) / "targets.json"
+    write_json(path, data)
+    _scope_patch = patch.object(release_lib, "POLICY_PATH", path)
+    _scope_patch.start()
+
+
+def tearDownModule():
+    if _scope_patch is not None:
+        _scope_patch.stop()
+    if _scope_directory is not None:
+        _scope_directory.cleanup()
+
 
 class PreflightGitHub(release_preflight.GitHub):
     """Exercise real parsing/matching with synthetic, deliberately private data."""
@@ -1894,6 +1923,30 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn("https://github.com/zolotukhin/zinc/blob/" + COMMIT + "/docs/INTEL_PERFORMANCE.md", notes)
         self.assertNotIn("native Windows have no 0.1.0 archive", notes)
 
+    def test_rocm_only_launch_certifies_and_notes_leave_out_vulkan(self):
+        data = read_json(release_lib.POLICY_PATH)
+        data["release"] = {"targets": ["linux-x86_64-rocm"], "gpu_profiles": ["rocm-rdna4"]}
+        path = self.root / "rocm-only-targets.json"
+        write_json(path, data)
+        with patch.object(release_lib, "POLICY_PATH", path):
+            directory, reports = self.candidate()
+            self.assertEqual(sorted(p.name for p in reports.iterdir()), ["rocm-rdna4.json"])
+            self.aggregate(directory, reports)
+            with contextlib.redirect_stdout(io.StringIO()):
+                release.finalize(SimpleNamespace(directory=directory))
+            # No selected profile runs the Vulkan-only starter, so a stable
+            # catalog check has no starter coverage to require.
+            release_publish.validate_catalog((ROOT / "src/model/catalog.zig").read_text(), "9.8.7")
+        notes = (directory / "release-notes.md").read_text()
+        self.assertIn("ROCm binaries built from", notes)
+        self.assertIn("zinc-v9.8.7-linux-x86_64-rocm.tar.gz", notes)
+        self.assertIn("It has no Vulkan archive", notes)
+        self.assertIn("For chat:", notes)
+        for absent in ("ROCm and Vulkan", "linux-x86_64-vulkan", "ZINC_BACKEND=vulkan", "qwen3-0.6b-q8-0",
+                       "INTEL_PERFORMANCE.md", "starter is scoped to Vulkan"):
+            with self.subTest(absent=absent):
+                self.assertNotIn(absent, notes)
+
     def test_release_changes_use_the_same_reviewed_scope_for_rc_and_final(self):
         directory = self.root / "reviewed-changes"
         directory.mkdir()
@@ -3143,6 +3196,18 @@ class PackagedModelDiagnosticsTests(unittest.TestCase):
                     release_gpu.model_diagnostics(work, Path("models/tiny.gguf"), 4096, 3, "vulkan", work, dict(os.environ))
                     self.assertNotIn("driver log", (work / "model-diagnostics.json").read_text())
                     self.assertIn("driver log stays private", (work / "model-diagnostics-private.log").read_text())
+
+
+class LiveReleaseScopeTest(unittest.TestCase):
+    def test_live_scope_is_the_reviewed_rocm_only_launch(self):
+        # 0.3.0 ships ROCm only: the Intel host that qualifies the Vulkan
+        # archive was offline. Pinned on purpose: a scope change is a release
+        # decision, so it must edit this test in the same reviewed change.
+        live = policy(ROOT / "config/release/targets.json")
+        scoped = release_lib.release_policy(live)
+        self.assertEqual([t["id"] for t in scoped["targets"]], ["linux-x86_64-rocm"])
+        self.assertEqual([p["id"] for p in scoped["gpu_profiles"]], ["rocm-rdna4"])
+        self.assertIn("vulkan-intel-xe2", [p["id"] for p in live["gpu_profiles"]])
 
 
 if __name__ == "__main__":

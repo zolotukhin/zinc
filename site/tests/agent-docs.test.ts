@@ -30,10 +30,9 @@ const index = {
 test('stable installation guidance follows the published GPU certificate', () => {
   expect(publishedRelease.status).toBe('passed');
   expect(STABLE_RELEASE).toBe(publishedRelease.version);
+  // 0.3.0 shipped the ROCm archive alone; Intel stays on 0.2.0's Vulkan archive.
   expect(publishedRelease.profiles.map((row: { profile: string }) => row.profile).sort()).toEqual([
     'rocm-rdna4',
-    'vulkan-intel-xe2',
-    'vulkan-rdna4',
   ]);
 });
 

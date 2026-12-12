@@ -6,16 +6,16 @@ published release qualification from broader source support.
 
 ## Supported platforms
 
-| Platform and GPU                      | Backend                                                             | Evidence and limits                                                                            |
-| ------------------------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| Linux x86_64, AMD Radeon AI PRO R9700 | **HIP / ROCm**; Vulkan is the legacy path                           | Both have stable 0.2.0 archives and qualified model/context rows.                              |
-| Linux x86_64, Intel Arc Pro B70 / Xe2 | Vulkan                                                              | Stable 0.2.0 qualification covers the Arc Pro B70. Other Arc cards need fit and driver checks. |
-| Other AMD RDNA3/RDNA4 and Strix Halo  | HIP / ROCm where the native target is supported; Vulkan legacy path | Outside the stable launch matrix. Check the runtime target and model fit on the actual card.   |
-| Apple Silicon M1–M5                   | Metal                                                               | Source backend and unsigned preview.                                                           |
-| NVIDIA RTX 4090/5090, Linux or WSL2   | CUDA                                                                | Experimental source backend; outside stable qualification.                                     |
+| Platform and GPU                      | Backend                                                             | Evidence and limits                                                                                                                        |
+| ------------------------------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Linux x86_64, AMD Radeon AI PRO R9700 | **HIP / ROCm**; Vulkan is the legacy path                           | The stable 0.3.0 HIP archive has qualified model/context rows; AMD Vulkan was last qualified in 0.2.0.                                     |
+| Linux x86_64, Intel Arc Pro B70 / Xe2 | Vulkan                                                              | The stable 0.2.0 Vulkan archive was qualified on the Arc Pro B70; 0.3.0 has no Vulkan archive. Other Arc cards need fit and driver checks. |
+| Other AMD RDNA3/RDNA4 and Strix Halo  | HIP / ROCm where the native target is supported; Vulkan legacy path | Outside the stable launch matrix. Check the runtime target and model fit on the actual card.                                               |
+| Apple Silicon M1–M5                   | Metal                                                               | Source backend and unsigned preview.                                                                                                       |
+| NVIDIA RTX 4090/5090, Linux or WSL2   | CUDA                                                                | Experimental source backend; outside stable qualification.                                                                                 |
 
 The [release requirements](GETTING_STARTED.md#choose-your-backend) specify OS/ABI
-floors. The [published validation](/zinc/validation/release-candidate-0.2.0.json)
+floors. The [published validation](/zinc/validation/release-candidate-0.3.0.json)
 records tested drivers, model files, contexts and precision. An OS meeting an
 archive's glibc floor does not establish GPU driver compatibility.
 
@@ -65,8 +65,8 @@ when the GPU has less. It covers the entry's default context only.
 
 | GPU and build                                         | Start with                                                         | Download                    | Memory                                    | Default context |
 | ----------------------------------------------------- | ------------------------------------------------------------------ | --------------------------- | ----------------------------------------- | --------------- |
-| 32 GB Radeon AI PRO R9700, HIP build from `main`      | [Qwen4 35B-A3B Q4_K_M](ROCM.md#qwen4-35b-a3b), ZINC's main model   | 34.9 GB, with its MTP block | 31 GiB VRAM, plus 11.5 GB host page cache | 65,536          |
-| RX 9070 XT or R9700, 0.2.0 HIP archive                | [Inkling 2 Mini Q4_0](RUNNING_ZINC.md#inkling-2-mini-on-amd-rdna4) | 14.9 GB                     | 15 GiB VRAM                               | 4,096           |
+| 32 GB Radeon AI PRO R9700, 0.3.0 HIP archive          | [Qwen4 35B-A3B Q4_K_M](ROCM.md#qwen4-35b-a3b), ZINC's main model   | 34.9 GB, with its MTP block | 31 GiB VRAM, plus 11.5 GB host page cache | 65,536          |
+| RX 9070 XT or R9700, HIP archive                      | [Inkling 2 Mini Q4_0](RUNNING_ZINC.md#inkling-2-mini-on-amd-rdna4) | 14.9 GB                     | 15 GiB VRAM                               | 4,096           |
 | Intel Arc Pro B70, Apple Silicon, or less free memory | Qwen 3.5 9B Q4_K_M                                                 | 5.7 GB                      | 7 GiB                                     | 4,096           |
 
 RDNA3 and RDNA4 cards under 16 GB have no tested catalog entries, so the

@@ -392,21 +392,33 @@ baseline, passed through `--rdna-llama-server`. A Vulkan device such as
 comparison. Never relabel one as the other. The benchmark artifact records the exact choice, binary checksum, and
 revision.
 
-The December 11, 2026 refresh remeasured all five active ROCm models on the
-R9700 under ROCm 10.2.0: ZINC `10a53dfd` against a llama.cpp HIP build of the
-pinned `2ce91a90`. It repeated the December 1 protocol. Inkling 2 Mini and
-Muse Glimmer received pre-rendered raw prompts and the Qwen models chat
-requests, with prompt caching off in both engines. Models with a draft path
-ran with drafting on and off; Qwen4 ran with drafting off in both engines.
-Two results now favor llama.cpp: Inkling 2 Mini prompt processing on the
-medium and long contexts, and its DSpark decode on three of four prompts.
-At `2ce91a90`, drafting changed llama.cpp's greedy output on all four
-prompts, so those DSpark rows keep the caution from the
+The December 12, 2026 refresh remeasured all five active ROCm models on the
+R9700 under ROCm 10.2.0 in one session: ZINC 0.3.0 (`40933f72`) against a
+llama.cpp HIP build of the pinned `2ce91a90`, with the December 1 protocol.
+It replaces the December 11 run, which shared the host's CPU with other jobs.
+On the quiet host, the same llama.cpp binary processed prompts 13–19% faster
+on Qwen 3.5 9B and Qwen4, and decoded about 3% faster. This refresh sampled
+host load, GPU clocks and temperature every 2 seconds; load averaged 1.2 on
+16 threads.
+
+Inkling 2 Mini and Muse Glimmer received pre-rendered raw prompts and the Qwen
+models chat requests, with prompt caching off in both engines. Models with a
+draft path ran with drafting on and off. For Qwen4, each engine's MTP head
+drafted 3 tokens per step from the model's Q8_0 MTP block, which llama.cpp
+loads as its draft model (`-md`). ZINC also drafts by copying earlier context
+when the output repeats it, as it does by default. Drafting left ZINC's Qwen4
+text byte-identical on all four prompts and changed llama.cpp's on all four,
+so those rows give no ratio. With drafting off, ZINC decoded Qwen4 at
+121–122 tok/s to llama.cpp's 70–71; with drafting on, at 171–198 to 116–129.
+
+Two results favor llama.cpp: Inkling 2 Mini prompt processing on the medium
+and long contexts, and its DSpark decode on three of four prompts. Drafting
+changed llama.cpp's greedy Inkling output on all four prompts, so those DSpark
+rows keep the caution from the
 [Inkling DSpark output check](#inkling-dspark-output-check) and give no ratio.
+ZINC's Qwen 3.8 drafting changed its own greedy output on three of four
+prompts (all four on December 11), and those rows carry the same caution.
 Both engines' drafting-on prefill timers include draft priming.
-ZINC's Qwen 3.8 decode with drafting off is unchanged. With drafting on it is
-1–8% lower, tracking its draft acceptance, which fell on three of four
-workloads (core prompt 46.2% to 40.3%); llama.cpp's acceptance rose on two.
 
 The current results and raw samples live on the
 [benchmark dashboard](https://zolotukhin.ai/zinc/benchmarks/#rdna-rocm). The

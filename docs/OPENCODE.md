@@ -17,10 +17,9 @@ Use Qwen3.5 9B as a smaller starting point. Check
 [recorded client results](#tested-scope) before choosing a larger model. The
 0.6B installation-test model is unsuitable for these coding tasks.
 
-On a 32 GB R9700 with a HIP build from `main`, you can serve ZINC's main model
+On a 32 GB R9700 with the HIP archive, you can serve ZINC's main model
 [Qwen4 35B-A3B](ROCM.md#qwen4-35b-a3b) instead, with its 65,536-token default
 context, and pass `--model qwen4-35b-a3b-q4k-m` to the setup command below.
-The 0.2.0 archives predate it.
 
 ```bash
 zinc model pull qwen4-35b-a3b-q4k-m

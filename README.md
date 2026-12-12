@@ -27,12 +27,16 @@ HIP/ROCm it serves a 64K context, and its own MTP block drafts tokens for
 speculative decoding by default without changing the greedy output. In
 256-token greedy CLI runs on 2026-12-10, it decoded 205 tok/s on a coding
 prompt and 174 tok/s on an explanation, against 115 tok/s with MTP off, with
-identical text.
+identical text. In the matched server benchmark on 2026-12-12, ZINC 0.3.0
+decoded 121–122 tok/s with drafting off to 70–71 for llama.cpp's HIP build,
+and 171–198 tok/s with each engine's MTP head drafting 3 tokens to llama.cpp's
+116–129. Drafting left ZINC's text unchanged on all four prompts; it changed
+llama.cpp's, so the [benchmarks](https://zolotukhin.ai/zinc/benchmarks/#rdna-rocm)
+give those drafting-on rows no ratio.
 
-Qwen4 needs ZINC [built from source](#build-and-contribute) with
-`-Dbackend=rocm` until the next release; the v0.2.0 archives predate it. The
-managed download is 34.9 GB: three upstream parts merged into one GGUF as they
-arrive, plus the 2 GB MTP block.
+Qwen4 runs on the [ZINC 0.3.0 ROCm archive](#install-stable-linux) and on
+source builds with `-Dbackend=rocm`. The managed download is 34.9 GB: three
+upstream parts merged into one GGUF as they arrive, plus the 2 GB MTP block.
 
 ```bash
 zinc model pull qwen4-35b-a3b-q4k-m
@@ -45,12 +49,12 @@ Browser chat and the API at `http://127.0.0.1:9090/v1` start together. Use
 
 ### Inkling 2 Mini on AMD RDNA4
 
-With the stable v0.2.0 archive, or on the 16 GB Radeon RX 9070 XT, start
+On the 16 GB Radeon RX 9070 XT, start
 with **Inkling 2 Mini Q4_0**. It was tested on the RX 9070 XT and the Radeon AI
 PRO R9700 at 4,096 tokens on ROCm and Vulkan. ROCm had higher decode throughput
 on both cards. [AMD benchmarks and setup](https://zolotukhin.ai/blog/2026-11-26-inkling-2-mini-amd-rx-9070-xt-radeon-ai-pro-r9700-benchmarks/).
 
-Install [ZINC v0.2.0 for Linux](#install-stable-linux) and pull the managed checkpoint.
+Install [ZINC v0.3.0 for Linux](#install-stable-linux) and pull the managed checkpoint.
 
 ```bash
 zinc model pull inkling-2-mini-q4-0
@@ -74,7 +78,7 @@ server is running. [API guide](https://zolotukhin.ai/zinc/docs/api/).
 
 [ROCm setup and the optional DSpark drafter](docs/RUNNING_ZINC.md#inkling-2-mini-on-amd-rdna4).
 
-ZINC 0.2.0 for ROCm can serve **Qwen 3.8 27B** and **Muse Glimmer 30B**
+ZINC for ROCm can also serve **Qwen 3.8 27B** and **Muse Glimmer 30B**
 on the 16 GB RX 9070 XT with a 2,048-token context and one request slot.
 [RX 9070 XT setup](docs/ROCM.md#larger-models-on-the-rx-9070-xt)
 
@@ -85,24 +89,23 @@ Setting up through a terminal agent? Use the [headless install and verification 
 For published archives, runtime requirements and verified installation/rollback,
 see [binary releases](https://zolotukhin.ai/zinc/docs/getting-started/) and
 [GitHub Releases](https://github.com/zolotukhin/zinc/releases).
-[Linux 0.2.0](https://github.com/zolotukhin/zinc/releases/tag/v0.2.0)
-is available for HIP/ROCm on AMD and Vulkan on Intel. The Vulkan archive
-also runs on AMD as the legacy path.
-The 0.2.0 binaries passed that release's three GPU profiles (the R9700 on HIP
-and on Vulkan, and Intel Arc on Vulkan) and both clean-install checks. Later
-releases gate AMD on HIP only; AMD Vulkan is no longer release-tested.
-[Release validation](https://github.com/zolotukhin/zinc/releases/download/v0.2.0/validation.json).
+[Linux 0.3.0](https://github.com/zolotukhin/zinc/releases/tag/v0.3.0)
+is available for HIP/ROCm on AMD. It has no Vulkan archive: on Intel Arc, and
+for the legacy Vulkan path on AMD, install 0.2.0 (below).
+The 0.3.0 binary passed the R9700 HIP profile on ROCm 10.2.0 and a clean
+install from the published release.
+[Release validation](https://github.com/zolotukhin/zinc/releases/download/v0.3.0/validation.json).
 For AMD RDNA, use HIP/ROCm. Install the published Linux release without a
 source checkout:
 
 ```bash
-curl -fL https://github.com/zolotukhin/zinc/releases/download/v0.2.0/install.sh -o install.sh
+curl -fL https://github.com/zolotukhin/zinc/releases/download/v0.3.0/install.sh -o install.sh
 ```
 
 Inspect the downloaded script, then install and add the command to PATH:
 
 ```bash
-ZINC_VERSION=v0.2.0 ZINC_BACKEND=rocm bash install.sh
+ZINC_VERSION=v0.3.0 ZINC_BACKEND=rocm bash install.sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
@@ -139,7 +142,8 @@ fallback between HIP/ROCm and Vulkan. Catalog models are tested on 16 GB and
 32 GB RDNA4 cards such as the RX 9070 XT and R9700. On RDNA3 and smaller cards
 `zinc model list` is empty: use `zinc model list --all` and check fit with
 `zinc --check` before downloading. On Intel, install the Vulkan archive
-explicitly. On AMD, the same archive is the legacy Vulkan path:
+explicitly; 0.3.0 has none, so pin 0.2.0, which was qualified on the Intel Arc
+Pro B70. On AMD, the same archive is the legacy Vulkan path:
 
 ```bash
 ZINC_VERSION=v0.2.0 ZINC_BACKEND=vulkan bash install.sh
@@ -168,7 +172,7 @@ tokens per second, and each badge shows ZINC speed divided by llama.cpp speed.
     <source media="(max-width: 767px) and (prefers-color-scheme: dark)" srcset="assets/rocm-r9700-benchmark-mobile-dark.svg">
     <source media="(max-width: 767px)" srcset="assets/rocm-r9700-benchmark-mobile.svg">
     <source media="(prefers-color-scheme: dark)" srcset="assets/rocm-r9700-benchmark-dark.svg">
-    <img src="assets/rocm-r9700-benchmark.svg" alt="Inkling 2 Mini and the other active models on Radeon AI PRO R9700 with ROCm and drafting off. Paired bars show ZINC and llama.cpp prefill and decode rates, with per-model dates and builds." width="100%">
+    <img src="assets/rocm-r9700-benchmark.svg" alt="Qwen4 35B-A3B and the other active models on Radeon AI PRO R9700 with ROCm and drafting off. Paired bars show ZINC and llama.cpp prefill and decode rates, with per-model dates and builds." width="100%">
   </picture>
 </a>
 

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="420" height="1508" viewBox="0 0 420 1508" role="img" aria-labelledby="title desc">
 <title id="title">ZINC vs llama.cpp · AMD Radeon AI PRO R9700 · ROCm / HIP</title>
-<desc id="desc">Quick-chat medians in tokens per second; higher is faster. Orange bars are ZINC, blue bars are llama.cpp. Both engines use the same GGUF and prompt with MTP off. Each phase uses one absolute scale across all models. A badge is ZINC speed divided by llama.cpp speed, not an end-to-end speedup. Mixed measurement dates and revisions are shown per model. Qwen4 35B-A3B MoE: Dec 11, 2026; ZINC 10a53dfdb40f; llama.cpp 2ce91a907516f72be176f3bd9eb39a578b033060. Qwen 3.8 27B Dense: Dec 11, 2026; ZINC 10a53dfdb40f; llama.cpp 2ce91a907516f72be176f3bd9eb39a578b033060. Qwen 3.5 9B: Dec 11, 2026; ZINC 10a53dfdb40f; llama.cpp 2ce91a907516f72be176f3bd9eb39a578b033060. Inkling 2 Mini Q4_0: Dec 11, 2026; ZINC 10a53dfdb40f; llama.cpp 2ce91a907516f72be176f3bd9eb39a578b033060. Muse Glimmer 30B: Dec 11, 2026; ZINC 10a53dfdb40f; llama.cpp 2ce91a907516f72be176f3bd9eb39a578b033060.</desc>
+<desc id="desc">Quick-chat medians in tokens per second; higher is faster. Orange bars are ZINC, blue bars are llama.cpp. Both engines use the same GGUF and prompt with MTP off. Each phase uses one absolute scale across all models. A badge is ZINC speed divided by llama.cpp speed, not an end-to-end speedup. Mixed measurement dates and revisions are shown per model. Qwen4 35B-A3B MoE: Dec 12, 2026; ZINC 40933f72c49b; llama.cpp 2ce91a907516f72be176f3bd9eb39a578b033060. Qwen 3.5 9B: Dec 12, 2026; ZINC 40933f72c49b; llama.cpp 2ce91a907516f72be176f3bd9eb39a578b033060. Qwen 3.8 27B Dense: Dec 12, 2026; ZINC 40933f72c49b; llama.cpp 2ce91a907516f72be176f3bd9eb39a578b033060. Inkling 2 Mini Q4_0: Dec 12, 2026; ZINC 40933f72c49b; llama.cpp 2ce91a907516f72be176f3bd9eb39a578b033060. Muse Glimmer 30B: Dec 12, 2026; ZINC 40933f72c49b; llama.cpp 2ce91a907516f72be176f3bd9eb39a578b033060.</desc>
 <rect x="0.5" y="0.5" width="419" height="1507" rx="16" fill="#ffffff" stroke="#d1d9e0"/>
 <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" fill="#1f2328" style="font-variant-numeric:tabular-nums">
 <text x="24" y="35" font-size="11" fill="#bc4c00" font-weight="700" letter-spacing="1.6">ZINC  /  BENCHMARKS</text>
@@ -11,132 +11,132 @@
 <path d="M24 176H396" stroke="#d1d9e0"/>
 <rect x="12" y="177" width="396" height="226" rx="8" fill="#f6f8fa"/>
 <text x="24" y="206" font-size="19" fill="#1f2328" font-weight="600">Qwen4 35B-A3B MoE</text>
-<text x="24" y="228" font-size="12" fill="#59636e" >Q4_K_M · Dec 11, 2026 · [1]</text>
+<text x="24" y="228" font-size="12" fill="#59636e" >Q4_K_M · Dec 12, 2026 · [1]</text>
 <text x="24" y="260" font-size="14" fill="#1f2328" font-weight="600">Prompt processing</text>
 <rect x="324" y="246" width="72" height="24" rx="6" fill="#fff1e5"/>
-<text x="360" y="263" font-size="15" fill="#bc4c00" font-weight="700" text-anchor="middle">3.26×</text>
+<text x="360" y="263" font-size="15" fill="#bc4c00" font-weight="700" text-anchor="middle">2.76×</text>
 <text x="24" y="289" font-size="12" fill="#bc4c00" font-weight="600">ZINC</text>
 <rect x="89" y="279" width="245" height="10" rx="3" fill="#e5eaf0"/>
-<rect x="89" y="279" width="245" height="10" rx="3" fill="#bc4c00"/>
-<text x="396" y="290" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">1805.9</text>
+<rect x="89" y="279" width="239.92" height="10" rx="3" fill="#bc4c00"/>
+<text x="396" y="290" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">1811.0</text>
 <text x="24" y="314" font-size="12" fill="#2864b4" font-weight="600">llama.cpp</text>
 <rect x="89" y="304" width="245" height="10" rx="3" fill="#e5eaf0"/>
-<rect x="89" y="304" width="75.21" height="10" rx="3" fill="#2864b4"/>
-<text x="396" y="315" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">554.4</text>
+<rect x="89" y="304" width="86.97" height="10" rx="3" fill="#2864b4"/>
+<text x="396" y="315" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">656.5</text>
 <text x="24" y="338" font-size="14" fill="#1f2328" font-weight="600">Token generation</text>
 <rect x="324" y="324" width="72" height="24" rx="6" fill="#fff1e5"/>
-<text x="360" y="341" font-size="15" fill="#bc4c00" font-weight="700" text-anchor="middle">1.76×</text>
+<text x="360" y="341" font-size="15" fill="#bc4c00" font-weight="700" text-anchor="middle">1.72×</text>
 <text x="24" y="367" font-size="12" fill="#bc4c00" font-weight="600">ZINC</text>
 <rect x="89" y="357" width="245" height="10" rx="3" fill="#e5eaf0"/>
 <rect x="89" y="357" width="245" height="10" rx="3" fill="#bc4c00"/>
-<text x="396" y="368" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">121.2</text>
+<text x="396" y="368" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">121.5</text>
 <text x="24" y="392" font-size="12" fill="#2864b4" font-weight="600">llama.cpp</text>
 <rect x="89" y="382" width="245" height="10" rx="3" fill="#e5eaf0"/>
-<rect x="89" y="382" width="139.22" height="10" rx="3" fill="#2864b4"/>
-<text x="396" y="393" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">68.9</text>
-<text x="24" y="434" font-size="19" fill="#1f2328" font-weight="600">Qwen 3.8 27B Dense</text>
-<text x="24" y="456" font-size="12" fill="#59636e" >Q4_K_M · Dec 11, 2026 · [1]</text>
+<rect x="89" y="382" width="142.72" height="10" rx="3" fill="#2864b4"/>
+<text x="396" y="393" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">70.8</text>
+<text x="24" y="434" font-size="19" fill="#1f2328" font-weight="600">Qwen 3.5 9B</text>
+<text x="24" y="456" font-size="12" fill="#59636e" >Q4_K_M · Dec 12, 2026 · [1]</text>
 <text x="24" y="488" font-size="14" fill="#1f2328" font-weight="600">Prompt processing</text>
 <rect x="324" y="474" width="72" height="24" rx="6" fill="#fff1e5"/>
-<text x="360" y="491" font-size="15" fill="#bc4c00" font-weight="700" text-anchor="middle">2.29×</text>
+<text x="360" y="491" font-size="15" fill="#bc4c00" font-weight="700" text-anchor="middle">2.07×</text>
 <text x="24" y="517" font-size="12" fill="#bc4c00" font-weight="600">ZINC</text>
 <rect x="89" y="507" width="245" height="10" rx="3" fill="#e5eaf0"/>
-<rect x="89" y="507" width="82.83" height="10" rx="3" fill="#bc4c00"/>
-<text x="396" y="518" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">610.5</text>
+<rect x="89" y="507" width="245" height="10" rx="3" fill="#bc4c00"/>
+<text x="396" y="518" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">1849.4</text>
 <text x="24" y="542" font-size="12" fill="#2864b4" font-weight="600">llama.cpp</text>
 <rect x="89" y="532" width="245" height="10" rx="3" fill="#e5eaf0"/>
-<rect x="89" y="532" width="36.2" height="10" rx="3" fill="#2864b4"/>
-<text x="396" y="543" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">266.8</text>
+<rect x="89" y="532" width="118.31" height="10" rx="3" fill="#2864b4"/>
+<text x="396" y="543" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">893.1</text>
 <text x="24" y="566" font-size="14" fill="#1f2328" font-weight="600">Token generation</text>
 <rect x="324" y="552" width="72" height="24" rx="6" fill="#fff1e5"/>
-<text x="360" y="569" font-size="15" fill="#bc4c00" font-weight="700" text-anchor="middle">1.04×</text>
+<text x="360" y="569" font-size="15" fill="#bc4c00" font-weight="700" text-anchor="middle">1.01×</text>
 <text x="24" y="595" font-size="12" fill="#bc4c00" font-weight="600">ZINC</text>
 <rect x="89" y="585" width="245" height="10" rx="3" fill="#e5eaf0"/>
-<rect x="89" y="585" width="66.44" height="10" rx="3" fill="#bc4c00"/>
-<text x="396" y="596" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">32.9</text>
+<rect x="89" y="585" width="189.36" height="10" rx="3" fill="#bc4c00"/>
+<text x="396" y="596" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">93.9</text>
 <text x="24" y="620" font-size="12" fill="#2864b4" font-weight="600">llama.cpp</text>
 <rect x="89" y="610" width="245" height="10" rx="3" fill="#e5eaf0"/>
-<rect x="89" y="610" width="63.94" height="10" rx="3" fill="#2864b4"/>
-<text x="396" y="621" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">31.6</text>
+<rect x="89" y="610" width="187.45" height="10" rx="3" fill="#2864b4"/>
+<text x="396" y="621" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">93.0</text>
 <rect x="12" y="633" width="396" height="226" rx="8" fill="#f6f8fa"/>
-<text x="24" y="662" font-size="19" fill="#1f2328" font-weight="600">Qwen 3.5 9B</text>
-<text x="24" y="684" font-size="12" fill="#59636e" >Q4_K_M · Dec 11, 2026 · [1]</text>
+<text x="24" y="662" font-size="19" fill="#1f2328" font-weight="600">Qwen 3.8 27B Dense</text>
+<text x="24" y="684" font-size="12" fill="#59636e" >Q4_K_M · Dec 12, 2026 · [1]</text>
 <text x="24" y="716" font-size="14" fill="#1f2328" font-weight="600">Prompt processing</text>
 <rect x="324" y="702" width="72" height="24" rx="6" fill="#fff1e5"/>
-<text x="360" y="719" font-size="15" fill="#bc4c00" font-weight="700" text-anchor="middle">2.24×</text>
+<text x="360" y="719" font-size="15" fill="#bc4c00" font-weight="700" text-anchor="middle">1.90×</text>
 <text x="24" y="745" font-size="12" fill="#bc4c00" font-weight="600">ZINC</text>
 <rect x="89" y="735" width="245" height="10" rx="3" fill="#e5eaf0"/>
-<rect x="89" y="735" width="230.19" height="10" rx="3" fill="#bc4c00"/>
-<text x="396" y="746" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">1696.8</text>
+<rect x="89" y="735" width="77.53" height="10" rx="3" fill="#bc4c00"/>
+<text x="396" y="746" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">585.3</text>
 <text x="24" y="770" font-size="12" fill="#2864b4" font-weight="600">llama.cpp</text>
 <rect x="89" y="760" width="245" height="10" rx="3" fill="#e5eaf0"/>
-<rect x="89" y="760" width="102.6" height="10" rx="3" fill="#2864b4"/>
-<text x="396" y="771" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">756.2</text>
+<rect x="89" y="760" width="40.83" height="10" rx="3" fill="#2864b4"/>
+<text x="396" y="771" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">308.2</text>
 <text x="24" y="794" font-size="14" fill="#1f2328" font-weight="600">Token generation</text>
 <rect x="324" y="780" width="72" height="24" rx="6" fill="#fff1e5"/>
 <text x="360" y="797" font-size="15" fill="#bc4c00" font-weight="700" text-anchor="middle">1.03×</text>
 <text x="24" y="823" font-size="12" fill="#bc4c00" font-weight="600">ZINC</text>
 <rect x="89" y="813" width="245" height="10" rx="3" fill="#e5eaf0"/>
-<rect x="89" y="813" width="187.37" height="10" rx="3" fill="#bc4c00"/>
-<text x="396" y="824" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">92.7</text>
+<rect x="89" y="813" width="66.51" height="10" rx="3" fill="#bc4c00"/>
+<text x="396" y="824" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">33.0</text>
 <text x="24" y="848" font-size="12" fill="#2864b4" font-weight="600">llama.cpp</text>
 <rect x="89" y="838" width="245" height="10" rx="3" fill="#e5eaf0"/>
-<rect x="89" y="838" width="182.17" height="10" rx="3" fill="#2864b4"/>
-<text x="396" y="849" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">90.1</text>
+<rect x="89" y="838" width="64.58" height="10" rx="3" fill="#2864b4"/>
+<text x="396" y="849" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">32.0</text>
 <text x="24" y="890" font-size="19" fill="#1f2328" font-weight="600">Inkling 2 Mini Q4_0</text>
-<text x="24" y="912" font-size="12" fill="#59636e" >Q4_0 · Dec 11, 2026 · [1]</text>
+<text x="24" y="912" font-size="12" fill="#59636e" >Q4_0 · Dec 12, 2026 · [1]</text>
 <text x="24" y="944" font-size="14" fill="#1f2328" font-weight="600">Prompt processing</text>
 <rect x="324" y="930" width="72" height="24" rx="6" fill="#fff1e5"/>
-<text x="360" y="947" font-size="15" fill="#bc4c00" font-weight="700" text-anchor="middle">1.86×</text>
+<text x="360" y="947" font-size="15" fill="#bc4c00" font-weight="700" text-anchor="middle">1.65×</text>
 <text x="24" y="973" font-size="12" fill="#bc4c00" font-weight="600">ZINC</text>
 <rect x="89" y="963" width="245" height="10" rx="3" fill="#e5eaf0"/>
-<rect x="89" y="963" width="127.03" height="10" rx="3" fill="#bc4c00"/>
-<text x="396" y="974" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">936.4</text>
+<rect x="89" y="963" width="124.62" height="10" rx="3" fill="#bc4c00"/>
+<text x="396" y="974" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">940.7</text>
 <text x="24" y="998" font-size="12" fill="#2864b4" font-weight="600">llama.cpp</text>
 <rect x="89" y="988" width="245" height="10" rx="3" fill="#e5eaf0"/>
-<rect x="89" y="988" width="68.44" height="10" rx="3" fill="#2864b4"/>
-<text x="396" y="999" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">504.5</text>
+<rect x="89" y="988" width="75.32" height="10" rx="3" fill="#2864b4"/>
+<text x="396" y="999" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">568.6</text>
 <text x="24" y="1022" font-size="14" fill="#1f2328" font-weight="600">Token generation</text>
 <rect x="324" y="1008" width="72" height="24" rx="6" fill="#fff1e5"/>
-<text x="360" y="1025" font-size="15" fill="#bc4c00" font-weight="700" text-anchor="middle">1.21×</text>
+<text x="360" y="1025" font-size="15" fill="#bc4c00" font-weight="700" text-anchor="middle">1.17×</text>
 <text x="24" y="1051" font-size="12" fill="#bc4c00" font-weight="600">ZINC</text>
 <rect x="89" y="1041" width="245" height="10" rx="3" fill="#e5eaf0"/>
-<rect x="89" y="1041" width="171.76" height="10" rx="3" fill="#bc4c00"/>
+<rect x="89" y="1041" width="171.26" height="10" rx="3" fill="#bc4c00"/>
 <text x="396" y="1052" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">85.0</text>
 <text x="24" y="1076" font-size="12" fill="#2864b4" font-weight="600">llama.cpp</text>
 <rect x="89" y="1066" width="245" height="10" rx="3" fill="#e5eaf0"/>
-<rect x="89" y="1066" width="142.29" height="10" rx="3" fill="#2864b4"/>
-<text x="396" y="1077" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">70.4</text>
+<rect x="89" y="1066" width="145.89" height="10" rx="3" fill="#2864b4"/>
+<text x="396" y="1077" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">72.4</text>
 <rect x="12" y="1089" width="396" height="226" rx="8" fill="#f6f8fa"/>
 <text x="24" y="1118" font-size="19" fill="#1f2328" font-weight="600">Muse Glimmer 30B</text>
-<text x="24" y="1140" font-size="12" fill="#59636e" >Q4_K_M · Dec 11, 2026 · [1]</text>
+<text x="24" y="1140" font-size="12" fill="#59636e" >Q4_K_M · Dec 12, 2026 · [1]</text>
 <text x="24" y="1172" font-size="14" fill="#1f2328" font-weight="600">Prompt processing</text>
 <rect x="324" y="1158" width="72" height="24" rx="6" fill="#fff1e5"/>
 <text x="360" y="1175" font-size="15" fill="#bc4c00" font-weight="700" text-anchor="middle">1.52×</text>
 <text x="24" y="1201" font-size="12" fill="#bc4c00" font-weight="600">ZINC</text>
 <rect x="89" y="1191" width="245" height="10" rx="3" fill="#e5eaf0"/>
-<rect x="89" y="1191" width="106.92" height="10" rx="3" fill="#bc4c00"/>
-<text x="396" y="1202" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">788.1</text>
+<rect x="89" y="1191" width="107.64" height="10" rx="3" fill="#bc4c00"/>
+<text x="396" y="1202" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">812.5</text>
 <text x="24" y="1226" font-size="12" fill="#2864b4" font-weight="600">llama.cpp</text>
 <rect x="89" y="1216" width="245" height="10" rx="3" fill="#e5eaf0"/>
-<rect x="89" y="1216" width="70.46" height="10" rx="3" fill="#2864b4"/>
-<text x="396" y="1227" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">519.3</text>
+<rect x="89" y="1216" width="70.89" height="10" rx="3" fill="#2864b4"/>
+<text x="396" y="1227" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">535.1</text>
 <text x="24" y="1250" font-size="14" fill="#1f2328" font-weight="600">Token generation</text>
 <rect x="324" y="1236" width="72" height="24" rx="6" fill="#fff1e5"/>
-<text x="360" y="1253" font-size="15" fill="#bc4c00" font-weight="700" text-anchor="middle">1.08×</text>
+<text x="360" y="1253" font-size="15" fill="#bc4c00" font-weight="700" text-anchor="middle">1.07×</text>
 <text x="24" y="1279" font-size="12" fill="#bc4c00" font-weight="600">ZINC</text>
 <rect x="89" y="1269" width="245" height="10" rx="3" fill="#e5eaf0"/>
-<rect x="89" y="1269" width="67.37" height="10" rx="3" fill="#bc4c00"/>
-<text x="396" y="1280" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">33.3</text>
+<rect x="89" y="1269" width="67.64" height="10" rx="3" fill="#bc4c00"/>
+<text x="396" y="1280" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">33.5</text>
 <text x="24" y="1304" font-size="12" fill="#2864b4" font-weight="600">llama.cpp</text>
 <rect x="89" y="1294" width="245" height="10" rx="3" fill="#e5eaf0"/>
-<rect x="89" y="1294" width="62.33" height="10" rx="3" fill="#2864b4"/>
-<text x="396" y="1305" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">30.8</text>
+<rect x="89" y="1294" width="63.03" height="10" rx="3" fill="#2864b4"/>
+<text x="396" y="1305" font-size="16" fill="#1f2328" text-anchor="end" font-weight="600">31.3</text>
 <path d="M24 1316H396" stroke="#d1d9e0"/>
 <text x="24" y="1346" font-size="12" fill="#1f2328" font-weight="600">× = ZINC speed ÷ llama.cpp speed</text>
 <text x="24" y="1368" font-size="11.5" fill="#59636e" >Shared scale within each phase; medians after warmup.</text>
 <text x="24" y="1390" font-size="11.5" fill="#59636e" >Mixed measurement dates and revisions; sources by row:</text>
-<text x="24" y="1417" font-size="11.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Consolas, monospace">[1] ZINC 10a53dfdb / llama.cpp 2ce91a907</text>
+<text x="24" y="1417" font-size="11.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Consolas, monospace">[1] ZINC 40933f72c / llama.cpp 2ce91a907</text>
 <text x="24" y="1447" font-size="13" fill="#1f2328" font-weight="600">All workloads, settings &amp; raw samples →</text>
 <text x="24" y="1470" font-size="13" fill="#bc4c00" >zolotukhin.ai/zinc/benchmarks</text>
 </g></svg>

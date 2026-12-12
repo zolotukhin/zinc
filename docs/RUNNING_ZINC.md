@@ -18,7 +18,7 @@ browser does not open automatically. Press Ctrl-C in the server terminal to
 stop it.
 Stop this server before starting another ZINC command on the same GPU or port.
 
-The ZINC 0.2.0 composer shows the active context limit and,
+Since 0.2.0, the composer shows the active context limit and,
 after a completed reply, the server-reported tokens used and percentage.
 
 ### HIP browser chat
@@ -31,8 +31,8 @@ before increasing the window. Over SSH, use `--no-browser` and forward port 9090
 ## Qwen4 35B-A3B on AMD RDNA4
 
 Qwen4 35B-A3B is the main model for HIP on a 32 GB card such as the Radeon AI
-PRO R9700. It needs a ROCm build from `main` until the next release; the
-v0.2.0 archives predate it. [Build from source](GETTING_STARTED.md#build-from-source).
+PRO R9700. It runs on the 0.3.0 ROCm archive and on source builds with
+`-Dbackend=rocm`. [Install ZINC](GETTING_STARTED.md#install-zinc).
 
 ```bash
 zinc model pull qwen4-35b-a3b-q4k-m
@@ -82,7 +82,7 @@ terminal prompts. [Comparison with llama.cpp and long-context measurements](/blo
 
 ### Use larger prefill batches on ROCm
 
-With ZINC 0.2.0 on ROCm, set `ZINC_INKLING_PREFILL_BATCH=128` to process long
+On ROCm (0.2.0 and later), set `ZINC_INKLING_PREFILL_BATCH=128` to process long
 prompts in 128-token batches. The default batch is 64. The option uses packed
 Q8 activations and allocates additional projection scratch space.
 
@@ -216,7 +216,7 @@ zinc -m /path/to/model.gguf -c 4096 --chat --prompt "Hello" -n 64
 A GGUF outside the catalog still needs a supported architecture, quantization
 and enough memory. A framework checkpoint or model directory is not a GGUF file.
 
-ZINC 0.2.0 for ROCm offers a [2K, single-slot path for Qwen 3.8 27B and
+ZINC for ROCm (0.2.0 and later) offers a [2K, single-slot path for Qwen 3.8 27B and
 Muse Glimmer 30B](ROCM.md#larger-models-on-the-rx-9070-xt) on the
 16 GB RX 9070 XT.
 

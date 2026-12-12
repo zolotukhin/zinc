@@ -135,9 +135,9 @@ const description = 'Run GGUF language models with native HIP / ROCm on AMD RDNA
     <div class="section-copy">
       <p class="eyebrow">Get running</p>
       <h2 id="start-heading">Start with one model.</h2>
-      <p><a href="/zinc/docs/getting-started/">Install Linux {STABLE_RELEASE}</a>, then download a model and start the API. Published HIP / ROCm and Vulkan archives include the executable and its runtime assets. <a href="/blog/2026-12-02-zinc-0-2-0-inkling-2-mini-amd-radeon/">Read the ZINC 0.2.0 release article</a>.</p>
+      <p><a href="/zinc/docs/getting-started/">Install Linux {STABLE_RELEASE}</a>, then download a model and start the API. The published HIP / ROCm archive includes the executable and its runtime assets. <a href="/blog/2026-12-12-zinc-0-3-0-qwen4-35b-a3b-amd-radeon-r9700/">Read the ZINC 0.3.0 release article</a>.</p>
       <p>Install your GPU driver/runtime first. You can run the release without Zig or a source checkout. Apple Silicon is an unsigned preview; see the <a href="/zinc/docs/getting-started/#build-from-source">source-build instructions</a> for development and experimental backends.</p>
-      <p class="setup-note">For AMD RDNA, start with <a href="/zinc/docs/rocm/">native HIP / ROCm</a> and its runtime prerequisites. Intel Arc uses Vulkan. The Vulkan archive still runs on AMD as the legacy path.</p>
+      <p class="setup-note">For AMD RDNA, start with <a href="/zinc/docs/rocm/">native HIP / ROCm</a> and its runtime prerequisites. Intel Arc uses the Vulkan archive from <a href="https://github.com/zolotukhin/zinc/releases/tag/v0.2.0">0.2.0</a>, which also runs on AMD as the legacy path; 0.3.0 has no Vulkan archive.</p>
     </div>
     <div class="terminal-wrap">
       <TerminalWindow title="Install and serve · AMD HIP / ROCm" density="compact" code={`curl -fL https://github.com/zolotukhin/zinc/releases/download/v${STABLE_RELEASE}/install.sh -o install.sh
@@ -149,7 +149,7 @@ zinc --check
 zinc model pull inkling-2-mini-q4-0
 zinc serve --model-id inkling-2-mini-q4-0 -c 4096 --parallel 1`} />
       <p class="caption">This HIP example serves Inkling 2 Mini at 4,096 tokens. See <a href="/zinc/docs/running-zinc/#inkling-2-mini-on-amd-rdna4">browser chat and DSpark</a> or <a href="/zinc/docs/hardware-requirements/">memory requirements</a>.</p>
-      <p class="caption">On a 32 GB R9700, ZINC's main model is <strong>Qwen4 35B-A3B</strong>. It needs a HIP build from <code>main</code> until the next release: <a href={qwen4Setup}>Qwen4 setup →</a></p>
+      <p class="caption">On a 32 GB R9700, ZINC's main model is <strong>Qwen4 35B-A3B</strong>. It runs on the {STABLE_RELEASE} HIP archive: <a href={qwen4Setup}>Qwen4 setup →</a></p>
     </div>
   </section>
 

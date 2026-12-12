@@ -2,8 +2,8 @@
   "schema_version": 1,
   "optimize": "ReleaseFast",
   "release": {
-    "targets": ["linux-x86_64-vulkan", "linux-x86_64-rocm"],
-    "gpu_profiles": ["vulkan-intel-xe2", "rocm-rdna4"]
+    "targets": ["linux-x86_64-rocm"],
+    "gpu_profiles": ["rocm-rdna4"]
   },
   "targets": [
     {

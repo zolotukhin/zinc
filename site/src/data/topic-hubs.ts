@@ -279,7 +279,7 @@ export const topicHubs: TopicHub[] = [
       },
       {
         question: 'Which Qwen model should I use for OpenCode local coding?',
-        answer: 'Start with a Qwen/ChatML-family model because ZINC validates thinking and tool calling on that template family. Use Qwen3.5 9B for setup tests. On a 32 GB Radeon AI PRO R9700 with a HIP build from main, serve Qwen4 35B-A3B, ZINC\'s main model, with its 65,536-token default context.',
+        answer: 'Start with a Qwen/ChatML-family model because ZINC validates thinking and tool calling on that template family. Use Qwen3.5 9B for setup tests. On a 32 GB Radeon AI PRO R9700 with the 0.3.0 HIP archive, serve Qwen4 35B-A3B, ZINC\'s main model, with its 65,536-token default context.',
       },
       {
         question: 'Should I expose the GPU server directly to OpenCode?',

@@ -16,10 +16,9 @@ The ROCm archive needs Linux x86_64 with **glibc 2.39+** and the validated
 **ROCm 10.2.0** stack: HIP, hipRTC, hipBLAS, HIP headers and rocWMMA headers.
 Ubuntu 24.04 is the reference userspace. Even the prebuilt archive compiles
 embedded kernels at runtime, so runtime libraries alone are insufficient. The
-stable 0.2.0 archive was qualified on ROCm 7.2.4; source builds and later
-releases target 10.2.0. The 0.2.0 archive also runs on 10.2.0: on the R9700 it
-passed `zinc --check` and answered short prompts with Qwen3.5 9B and Qwen3.8
-27B, but its full release validation ran only on 7.2.4.
+stable 0.3.0 archive was qualified on ROCm 10.2.0. The older 0.2.0 archive was
+qualified on ROCm 7.2.4; it also loads on 10.2.0, but its release validation ran
+only on 7.2.4.
 
 On Ubuntu 24.04, AMD's ROCm 10.2 apt repository provides everything ZINC needs
 in one per-GPU package. For the R9700 and RX 9070 series (`gfx1201`):
@@ -49,7 +48,7 @@ The release reference is the Radeon AI PRO R9700 (`gfx1201`) with Linux kernel
 7.2.2. That kernel version records the measured machine; it is not a fixed build
 requirement. The running `amdgpu` driver, ROCr runtime and ROCm userspace must
 support the same GPU target. This evidence does not qualify every RDNA3/RDNA4
-card. See the [0.2.0 release results](/zinc/validation/release-candidate-0.2.0.json).
+card. See the [0.3.0 release results](/zinc/validation/release-candidate-0.3.0.json).
 
 ### ROCm 7.2.x
 
@@ -95,7 +94,7 @@ health, and installed-model switching. Sampling is greedy. A request without
 
 ## Larger models on the RX 9070 XT
 
-ZINC 0.2.0 adds a reduced-memory path for the RX 9070 XT. Start
+Since 0.2.0, ZINC has a reduced-memory path for the RX 9070 XT. Start
 with a **2,048-token context and one request slot** for the managed Q4_K_M
 checkpoints.
 
@@ -119,8 +118,9 @@ window after a switch. Check it before configuring a client.
 ## Qwen4 35B-A3B
 
 Qwen4 35B-A3B (GGUF architecture `qwen4exp`) is ZINC's main model on HIP. It
-needs a 32 GB card such as the R9700 and runs on HIP only. Builds from `main`
-include the managed checkpoint; the v0.2.0 archives predate it.
+needs a 32 GB card such as the R9700 and runs on HIP only. The 0.3.0 ROCm
+archive and source builds include the managed checkpoint; the v0.2.0 archives
+predate it.
 
 ```bash
 zinc model pull qwen4-35b-a3b-q4k-m
@@ -191,7 +191,7 @@ slowly than the Q4_0 Inkling.
 
 ## Browser chat on HIP
 
-The stable 0.2.0 archive serves browser chat at `/` and `/chat`. Start with an
+The stable 0.3.0 archive serves browser chat at `/` and `/chat`. Start with an
 installed model. On the RX 9070 XT or R9700, start with Inkling 2 Mini when
 it appears in your supported model list.
 
@@ -203,7 +203,7 @@ This interface supports installed-model switching and unload/reload when the
 server advertises them. Install weights with the model CLI first. Thinking and
 MTP controls follow the active model's capabilities; sampling remains greedy.
 Use `--no-browser` over SSH and forward the server port to your computer.
-The [release record](/zinc/validation/release-candidate-0.2.0.json) includes the R9700 browser and API checks.
+The [release record](/zinc/validation/release-candidate-0.3.0.json) includes the R9700 browser and API checks.
 
 The [R9700 browser/API preview check](/zinc/validation/rocm-browser-chat-2026-11-17.json)
 records 64K F32 capacity, a 21,040-token synthetic retrieval and a fresh request
