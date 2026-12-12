@@ -1484,9 +1484,14 @@ class ReleaseTest(unittest.TestCase):
                 policy(path)
 
     def test_gemma_cannot_qualify_with_only_short_reference_prompts(self):
-        directory, reports = self.candidate()
-        path = reports / "vulkan-intel-xe2.json"
+        # Gemma 4 left the release scope; the full registry still qualifies it on RDNA4 Vulkan.
+        directory, reports = self.candidate(all_targets=True)
+        expanded = policy()
+        expanded.pop("release")
+        path = reports / "vulkan-rdna4.json"
         saved = read_json(path)
+        with patch.object(release, "policy", return_value=expanded):
+            self.aggregate(directory, reports)
         changes = [lambda m: m.pop("sliding_window_reference"),
                    lambda m: m.update(sliding_window_reference={}),
                    lambda m: m["sliding_window_reference"].update(passed=False),
@@ -1501,8 +1506,17 @@ class ReleaseTest(unittest.TestCase):
             model = next(m for m in report["models"] if m["id"] == "gemma4-31b-q4k-m")
             change(model)
             write_json(path, report)
-            with self.subTest(case=index), self.assertRaises(ValueError):
+            with self.subTest(case=index), patch.object(release, "policy", return_value=expanded), self.assertRaises(ValueError):
                 self.aggregate(directory, reports)
+
+    def test_release_vulkan_roles_must_qualify_the_prefill_cancellation_model(self):
+        data = copy.deepcopy(policy())
+        profile = next(p for p in data["gpu_profiles"] if p["id"] == "vulkan-intel-xe2")
+        profile["models"].remove(release_lib.PREFILL_CANCELLATION_MODEL)
+        with self.assertRaisesRegex(ValueError, "prefill-cancellation model"):
+            release_lib.release_policy(data)
+        data.pop("release")
+        self.assertIn("vulkan-intel-xe2", [p["id"] for p in release_lib.release_policy(data)["gpu_profiles"]])
 
     def test_preview_targets_and_hardware_cannot_replace_or_join_the_release_scope(self):
         directory, reports = self.candidate()

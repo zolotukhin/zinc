@@ -27,10 +27,15 @@ MAX_UNPACKED_BYTES = 512 * 1024 * 1024
 MAX_MEMBERS = 4096
 GPU_PROFILE_TIMEOUT_MINUTES = 150
 GPU_GROUP_OVERHEAD_MINUTES = 15
-# Vulkan GPU roles prove that a request cancelled mid-prefill frees its slot.
-# The probe needs a 3,000-token prefill that outlasts the server's one-second
-# keepalive, so it runs on the largest dense model both Vulkan roles qualify.
-PREFILL_CANCELLATION_MODEL = "gemma4-31b-q4k-m"
+# Vulkan GPU roles prove that a client that disconnects mid-prefill does not
+# poison its generation slot. The probe needs a 3,000-token prompt still in
+# prefill when the server's one-second keepalive fires, so it runs on the
+# slowest-prefilling model the release Vulkan role qualifies (Gemma 4 left the
+# release gate). On the Intel B70 Qwen 3.8 27B prefills those tokens in about
+# 1.65 s and the keepalive lands near 1.1 s; the server sees the disconnect
+# only on its next keepalive write, so there the prefill completes and the
+# probe proves slot recovery rather than an early abort.
+PREFILL_CANCELLATION_MODEL = "qwen38-27b-q4k-m"
 REFERENCE_LIBRARY_NAME = re.compile(r"lib(?:ggml|llama)[A-Za-z0-9_.+-]*\.(?:so(?:\.[0-9]+)*|dylib|a)")
 # Explicit engine/docs ancestry is reusable. Everything else is a release
 # input by default, including new tooling/workflow names and driver setup.
@@ -307,6 +312,13 @@ def release_policy(data=None):
         selected[key] = [rows[identifier] for identifier in ids]
     require({p["target"] for p in selected["gpu_profiles"]} == {t["id"] for t in selected["targets"]},
             "release profiles must cover exactly the selected archive targets")
+    # Aggregation asks for cancellation evidence only from the probe model, so a
+    # release Vulkan role without it would drop the check silently. Without an
+    # explicit scope this is the full preview registry, whose smaller Vulkan
+    # roles (RDNA3, Strix Halo) legitimately skip the 27B probe.
+    if "release" in data:
+        require(all(PREFILL_CANCELLATION_MODEL in p["models"] for p in selected["gpu_profiles"] if p["target"].endswith("vulkan")),
+                "release Vulkan profiles must qualify the prefill-cancellation model")
     return {**data, **selected}
 
 
