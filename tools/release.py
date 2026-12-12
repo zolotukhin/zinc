@@ -442,6 +442,11 @@ def finalize(args):
     backends = [target(a["target"])["backend"].capitalize() if target(a["target"])["backend"] != "rocm" else "ROCm" for a in downloads]
     label = " and ".join(backends)
     metal = any(a["target"] == "macos-aarch64-metal" for a in data["artifacts"])
+    # A launch can leave the Vulkan archive out (0.3.0 shipped ROCm only while
+    # the Intel qualification host was offline); its install, starter and
+    # Intel notes then point Vulkan users to an earlier release instead.
+    vulkan = any(target(a["target"])["backend"] == "vulkan" for a in data["artifacts"])
+    rocm_version = policy()["toolchain"]["rocm"]["version"]
     notes = [f"# ZINC v{data['version']}", "", label + " binaries built from [" + data["commit"] + "](https://github.com/zolotukhin/zinc/commit/" + data["commit"] + ").", "",
              "Download the backend for your hardware. Models and GPU drivers are installed separately. CUDA remains experimental and source-only.", ""]
     changes = release_changes(data["version"])
@@ -452,24 +457,27 @@ def finalize(args):
         url = "https://github.com/zolotukhin/zinc/releases/download/v" + data["version"] + "/" + artifact["filename"]
         notes.append(f"| [{artifact['filename']}]({url}) | {target(artifact['target'])['runtime']} |")
     notes.extend(["", "Verify archive hashes with `SHA256SUMS.txt`. The signed provenance in `provenance.jsonl` covers the archives, installer and validation report.", "",
-                  "```bash", "# Download and inspect install.sh from this release, then:", "# AMD RDNA: native HIP / ROCm", f"ZINC_VERSION=v{data['version']} ZINC_BACKEND=rocm bash install.sh", "# Intel Arc (Vulkan; the legacy path on AMD):", f"ZINC_VERSION=v{data['version']} ZINC_BACKEND=vulkan bash install.sh", "zinc --check", "zinc model list --all", "```", "",
-                  ("Native ARM64 macOS 15+ uses Metal. Linux AMD uses HIP / ROCm (glibc 2.39+, ROCm " + policy()["toolchain"]["rocm"]["version"] + "); Intel uses Vulkan (glibc 2.35+), which also runs on AMD as the legacy path. Select ZINC_BACKEND explicitly on mixed-vendor machines." if metal else
-                   "This release is Linux x86_64 only: HIP / ROCm is the AMD backend (glibc 2.39+, ROCm " + policy()["toolchain"]["rocm"]["version"] + "); Vulkan serves Intel and remains the legacy AMD path (glibc 2.35+). Select ZINC_BACKEND explicitly on mixed-vendor machines. Metal remains an unsigned preview, available through CPU packaging artifacts or source builds. RDNA3 and Strix Halo remain outside the qualified launch matrix."), "",
-                  "The installer verifies and executes the new binary before atomic activation. To restore the previous install: `bash install.sh --rollback`. Models remain in their existing cache.", "",
-                  "For a small Vulkan installation check:", "", "```bash", "zinc model pull qwen3-0.6b-q8-0", 'zinc --model-id qwen3-0.6b-q8-0 --prompt "The capital of France is"', "```", "",
-                  "The 0.6B starter is qualified for Vulkan inference at 2,048 context tokens. It is not recommended for chat, reasoning or coding. Qwen3.5 9B is the smallest model that passed the recorded Intel coding tasks; those client checks are separate from this candidate's inference qualification.", "",
-                  "For chat on either Linux backend:", "", "```bash", "zinc model pull qwen35-9b-q4k-m", 'zinc --model-id qwen35-9b-q4k-m --chat --prompt "Explain a ring buffer."', "```", "",
+                  "```bash", "# Download and inspect install.sh from this release, then:", "# AMD RDNA: native HIP / ROCm", f"ZINC_VERSION=v{data['version']} ZINC_BACKEND=rocm bash install.sh"]
+                 + (["# Intel Arc (Vulkan; the legacy path on AMD):", f"ZINC_VERSION=v{data['version']} ZINC_BACKEND=vulkan bash install.sh"] if vulkan else [])
+                 + ["zinc --check", "zinc model list --all", "```", "",
+                  ("Native ARM64 macOS 15+ uses Metal. Linux AMD uses HIP / ROCm (glibc 2.39+, ROCm " + rocm_version + "); Intel uses Vulkan (glibc 2.35+), which also runs on AMD as the legacy path. Select ZINC_BACKEND explicitly on mixed-vendor machines." if metal else
+                   "This release is Linux x86_64 only: HIP / ROCm is the AMD backend (glibc 2.39+, ROCm " + rocm_version + "); Vulkan serves Intel and remains the legacy AMD path (glibc 2.35+). Select ZINC_BACKEND explicitly on mixed-vendor machines. Metal remains an unsigned preview, available through CPU packaging artifacts or source builds. RDNA3 and Strix Halo remain outside the qualified launch matrix." if vulkan else
+                   "This release ships one archive, Linux x86_64 HIP / ROCm for AMD (glibc 2.39+, ROCm " + rocm_version + "). It has no Vulkan archive: on Intel Arc, or for the legacy Vulkan path on AMD, install the latest earlier release that lists one (set ZINC_VERSION) or build Vulkan from source. Metal remains an unsigned preview, available through CPU packaging artifacts or source builds. RDNA3 and Strix Halo remain outside the qualified launch matrix."), "",
+                  "The installer verifies and executes the new binary before atomic activation. To restore the previous install: `bash install.sh --rollback`. Models remain in their existing cache.", ""]
+                 + (["For a small Vulkan installation check:", "", "```bash", "zinc model pull qwen3-0.6b-q8-0", 'zinc --model-id qwen3-0.6b-q8-0 --prompt "The capital of France is"', "```", "",
+                     "The 0.6B starter is qualified for Vulkan inference at 2,048 context tokens. It is not recommended for chat, reasoning or coding. Qwen3.5 9B is the smallest model that passed the recorded Intel coding tasks; those client checks are separate from this candidate's inference qualification.", ""] if vulkan else [])
+                 + ["For chat on either Linux backend:" if vulkan else "For chat:", "", "```bash", "zinc model pull qwen35-9b-q4k-m", 'zinc --model-id qwen35-9b-q4k-m --chat --prompt "Explain a ring buffer."', "```", "",
                   "On builds advertising `capabilities.browser_ui`, `zinc chat --model-id qwen35-9b-q4k-m` launches browser chat. Check the installed version's help and capability discovery; the older 0.1.0/0.1.1 HIP archives have no browser UI.", "",
                   "## Validated hardware and models", "", "Each row ran the exact archive bytes against the pinned llama.cpp reference, including tokenization, generation, streaming/cancellation, and the listed context limit.", "",
                   "| Profile | Hardware | Models (context tokens) |", "| --- | --- | --- |"])
     for report in validation["profiles"]:
         models = ", ".join("`" + m["id"] + "` (" + str(m["context"]) + ")" for m in report["models"])
         notes.append(f"| {report['profile']} | {report['hardware']['gpu']} | {models} |")
-    notes.extend(["", "Only the combinations in `validation.json` are certified. The small Qwen3 starter is scoped to Vulkan; ROCm starts with Qwen3.5 9B. Larger models require sufficient GPU memory. Intel Macs, musl, Linux ARM64 and native Windows have no archive in this release.", "",
+    notes.extend(["", "Only the combinations in `validation.json` are certified. " + ("The small Qwen3 starter is scoped to Vulkan; ROCm starts with Qwen3.5 9B. " if vulkan else "ROCm starts with Qwen3.5 9B. ") + "Larger models require sufficient GPU memory. Intel Macs, musl, Linux ARM64 and native Windows have no archive in this release.", "",
                   model_lifecycle_notes(validation), "",
                   "Release checks use greedy decoding, one slot and each backend's default KV/MTP settings. The pinned native reference uses F32 K/V. Reference choice measurements are listed per model in `validation.json`: at least 97.5% exact, with at most one qualified top-two near tie per case within 0.05 log probability. Every suffix after that choice and the complete detokenized text must match. Performance and optional MTP/context/concurrency configurations require their own measurements.", "",
-                  "## Known performance limits", "",
-                  "Earlier Intel GPU diagnostics show slower decode than llama.cpp on all seven models and mixed prefill results. Loading-time and temporary-memory improvements do not establish inference-throughput parity. These source-specific measurements are separate from this candidate's correctness certification. See the [Intel performance report](https://github.com/zolotukhin/zinc/blob/" + data["commit"] + "/docs/INTEL_PERFORMANCE.md) for the tested archive, settings and remaining gaps.", "",
+                  ] + (["## Known performance limits", "",
+                  "Earlier Intel GPU diagnostics show slower decode than llama.cpp on all seven models and mixed prefill results. Loading-time and temporary-memory improvements do not establish inference-throughput parity. These source-specific measurements are separate from this candidate's correctness certification. See the [Intel performance report](https://github.com/zolotukhin/zinc/blob/" + data["commit"] + "/docs/INTEL_PERFORMANCE.md) for the tested archive, settings and remaining gaps.", ""] if vulkan else []) + [
                   "Source-only experimental backends and development features are outside this binary support promise. See `release-policy.json` for model revisions, hashes, the pinned reference commit and mandatory profiles.", ""])
     (directory / "release-notes.md").write_text("\n".join(notes))
     print("Validated installer, policy and release notes frozen for attestation")
