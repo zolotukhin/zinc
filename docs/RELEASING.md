@@ -290,12 +290,16 @@ python3 -I tools/chat_template_parity.py \
   --out out/release-vs-previous.json id=path/to/model.gguf [...]
 ```
 
-Run it once against the previous release's `zinc-chat-render`, which must
-match for every model that release served, and once with
+It renders each request as both servers do: the Vulkan/Metal API and the
+ROCm/CUDA serve path shape chat requests differently. Run it once against the
+previous release's `zinc-chat-render` (build one from that release's source
+with this tool added if it predates it), which must match for every model
+that release served, and once with
 `--reference-server` (a CPU-only `llama-server` built with GPU backends off)
 to see where ZINC still differs from each GGUF's own template. Known
-differences are ZINC's documented defaults: thinking off unless enabled, a
-default system turn when a request has none, and no `reasoning_effort`.
+differences are ZINC's documented defaults: thinking off unless enabled, the
+[default system turn](API.md#post-v1-chat-completions), and no
+`reasoning_effort`.
 
 The same published candidate can be rechecked without writes. Different bytes or another candidate under an existing version fail. A partially uploaded draft for this candidate can resume. An orphan tag without its candidate draft requires manual inspection. Failed public checks remain visible; the workflow does not delete or silently replace a release.
 

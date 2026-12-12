@@ -217,11 +217,12 @@ Supported message roles:
 | `assistant` | Previous assistant response. May include historical `tool_calls`.                             |
 | `tool`      | Tool result message with `tool_call_id`; rendered in the model's native tool-response format. |
 
-A request with no `system` or `developer` message and thinking not enabled
-gets a default system turn, `You are a helpful assistant. Answer directly. Do
-not show analysis.`, ahead of the first message. Gemma and Inkling skip it,
-since their templates write their own. Send any system message, even a short
-one, to replace it.
+On Vulkan and Metal, a request with no `system` or `developer` message and
+thinking not enabled gets a default system turn, `You are a helpful
+assistant. Answer directly. Do not show analysis.`, ahead of the first
+message. ROCm and CUDA add it only to tool requests. Gemma and Inkling skip
+it, since their templates write their own. Send any system message, even a
+short one, to replace it.
 
 ### Tool Calling
 

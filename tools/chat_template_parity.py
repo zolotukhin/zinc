@@ -3,15 +3,18 @@
 
 Runs a fixed matrix of OpenAI chat requests (system or not, multi-turn, tools,
 tool history, thinking unset/false/true, reasoning efforts) through
-`zinc-chat-render`, which uses the server's request handling and chat template
-without loading tensors or opening a GPU. Each prompt is compared, as text and
-as token ids, with a reference:
+`zinc-chat-render`, which uses a server's request handling and chat template
+without loading tensors or opening a GPU. The Vulkan/Metal API and the
+ROCm/CUDA serve path shape requests differently, so each request is rendered
+as each selected server would (`--server`). Each prompt is compared, as text
+and as token ids, with a reference:
 
   --reference-server PATH   a CPU-only llama-server build; its /apply-template
                             and /tokenize render the GGUF's Jinja template.
                             It runs with --no-warmup and never generates.
   --baseline-render PATH    another zinc-chat-render build, to check that a
                             release candidate renders like the last release.
+                            It must accept `--server`.
 
 Build the tool with `zig build chat-render-tool`. Run this where model files
 live (the test node), never on a workstation that must not open GGUFs.
@@ -144,11 +147,11 @@ def free_port():
         return s.getsockname()[1]
 
 
-def render(binary, gguf, body, workdir):
+def render(binary, server, gguf, body, workdir):
     with tempfile.NamedTemporaryFile("w", suffix=".json", dir=workdir, delete=False) as f:
         json.dump(body, f)
     try:
-        result = subprocess.run([binary, gguf, f.name], capture_output=True, text=True, timeout=300)
+        result = subprocess.run([binary, "--server", server, gguf, f.name], capture_output=True, text=True, timeout=300)
     finally:
         os.unlink(f.name)
     if result.returncode != 0:
@@ -221,12 +224,15 @@ def main():
     source.add_argument("--reference-server", help="CPU-only llama-server binary")
     source.add_argument("--baseline-render", help="zinc-chat-render from the baseline release")
     parser.add_argument("--out", required=True, help="JSON results file")
+    parser.add_argument("--server", choices=("vulkan", "rocm", "both"), default="both",
+                        help="whose request handling to render (default: both)")
     parser.add_argument("--top-level-thinking", action="store_true",
                         help="also send ZINC's top-level enable_thinking")
     parser.add_argument("--cases", default="", help="comma-separated case names to run")
     parser.add_argument("models", nargs="+", metavar="id=path")
     args = parser.parse_args()
     only = set(filter(None, args.cases.split(",")))
+    servers = ("vulkan", "rocm") if args.server == "both" else (args.server,)
     workdir = os.path.dirname(os.path.abspath(args.out))
     os.makedirs(workdir, exist_ok=True)
 
@@ -239,11 +245,14 @@ def main():
             for case, body in cases(args.top_level_thinking):
                 if only and case not in only:
                     continue
-                reference = server.render(body) if server else render(args.baseline_render, gguf, body, workdir)
-                row = compare({"model": model_id, "case": case}, reference, render(args.zinc_render, gguf, body, workdir))
-                results.append(row)
-                print(f"{model_id:26s} {case:30s} {'match' if row['match'] else 'DIFF '} tokens={row.get('tokens')}",
-                      flush=True)
+                for path in servers:
+                    reference = server.render(body) if server else \
+                        render(args.baseline_render, path, gguf, body, workdir)
+                    row = compare({"model": model_id, "server": path, "case": case}, reference,
+                                  render(args.zinc_render, path, gguf, body, workdir))
+                    results.append(row)
+                    print(f"{model_id:26s} {path:6s} {case:30s} {'match' if row['match'] else 'DIFF '} "
+                          f"tokens={row.get('tokens')}", flush=True)
         finally:
             if server:
                 server.close()
