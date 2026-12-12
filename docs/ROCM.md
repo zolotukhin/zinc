@@ -152,8 +152,9 @@ download is 34.9 GB.
   tokens) to save LM-head traffic. A request whose prompt, or first 16
   generated tokens, is at least one-eighth other text (Chinese, Japanese,
   Korean or Cyrillic, for example) drafts with the full vocabulary instead;
-  chat-template tokens are not counted. `ZINC_MTP_DRAFT_FALLBACK=0` keeps the
-  restricted head for every request.
+  chat-template tokens are not counted (this needs the GGUF's token types; a
+  GGUF without them keeps the restricted head). `ZINC_MTP_DRAFT_FALLBACK=0`
+  keeps the restricted head for every request.
 - **Serving.** Qwen4 serves one slot. Past 2,051 tokens its attention layers
   switch to QSA sparse attention, which ZINC runs on the default F32 KV cache
   with hipBLAS.

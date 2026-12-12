@@ -3034,8 +3034,13 @@ pub const ForwardCuda = struct {
         errdefer a.free(pair_h);
 
         @memset(pending_h, 0);
-        const special_tokens = try tokenizer.Tokenizer.specialTokenMask(&self.model.gguf_file, d.vocab, a);
+        // The fallback is an optimization: without a mask it stays off rather
+        // than failing MTP setup.
+        const special_tokens = tokenizer.Tokenizer.specialTokenMask(&self.model.gguf_file, d.vocab, a) catch null;
         errdefer if (special_tokens) |m| a.free(m);
+        if (special_tokens == null and envFlag("ZINC_MTP_DRAFT_FALLBACK", true)) {
+            log.info("MTP draft-vocabulary fallback off: the GGUF has no usable token types", .{});
+        }
         self.mtp = .{
             .draft_vocab = .{
                 .rows = mtpDraftVocabFor(d.vocab, if (self.q4 != null) q4_mtp_draft_vocab else mtpDraftVocabDefault()),
@@ -3357,6 +3362,9 @@ pub const ForwardCuda = struct {
     pub fn mtpPrime(self: *ForwardCuda, prompt_tokens: []const u32) !bool {
         const primed = (self.mtp_prefill_tokens == prompt_tokens.len and self.mtp != null and self.mtp.?.primed) or
             try self.mtpPrimeRange(prompt_tokens, 0);
+        // The CLI and the server call this once per request, after prefill
+        // (chunked prefill primes as it goes and takes the short-circuit), so
+        // it is the request boundary for the per-request draft state.
         if (primed) {
             if (self.mtp.?.q4) |*q| q.resetHistory(self.allocator, prompt_tokens);
             self.mtp.?.draft_vocab.begin(prompt_tokens);
