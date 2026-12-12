@@ -162,8 +162,9 @@ curl --fail-with-body http://localhost:9090/v1/chat/completions \
 
 Expect `choices[0].message.content` to answer `4` and `choices[0].finish_reason`
 to be `stop`. For streaming, set
-`"stream": true` and add `-N` to curl. Always set `stream`: Vulkan/Metal default
-to JSON, while ROCm/CUDA default to SSE. The [HTTP API reference](API.md) covers
+`"stream": true` and add `-N` to curl. Every backend replies with one JSON
+response when `stream` is omitted; ROCm and CUDA servers up to 0.2.0 streamed
+instead, so set `stream` explicitly if a client may reach an older server. The [HTTP API reference](API.md) covers
 request fields, tool calls, error responses and backend differences. An
 OpenAI-compatible client must support Chat Completions; compatibility with
 other OpenAI endpoints is not implied.

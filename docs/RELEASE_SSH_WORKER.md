@@ -7,8 +7,8 @@ the same packaged tests as a directly attached GPU worker.
 
 This transport requires an online Intel endpoint and a registered controller.
 Implementing it does not qualify a candidate or make an offline endpoint ready.
-The release still requires R9700 Vulkan, R9700 ROCm, and Intel Vulkan reports
-for the exact selected archives. See [RELEASING.md](RELEASING.md).
+The release still requires R9700 ROCm and Intel Vulkan reports for the exact
+selected archives. See [RELEASING.md](RELEASING.md).
 
 ## Trust and authentication
 

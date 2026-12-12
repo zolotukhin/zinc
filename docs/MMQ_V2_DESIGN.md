@@ -1,5 +1,9 @@
 # ZINC MMQ v2 — Fused Q4_K×Q8_1 Tensor-Core GEMM (beat llama.cpp)
 
+> **Status: paused CUDA experiment (June 2026).** The kernel lives only under
+> `benchmarks/cuda` and was never integrated into ZINC. CUDA remains an
+> experimental, source-build backend.
+
 **Goal:** a custom CUDA kernel for Q4_K (and Q6_K/Q5_K/Q8_0) prefill GEMMs that
 **beats llama.cpp's MMQ by ≥20%** on RTX 4090 (sm_89) and RTX 5090 (sm_120).
 

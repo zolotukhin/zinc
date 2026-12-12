@@ -1,5 +1,9 @@
 # GPU Memory Scaling Plan
 
+> **Status: April 2026 plan.** Phases 0–1 shipped (`src/gpu/memory_plan.zig`,
+> auto-sized Vulkan/Metal context, f16 Vulkan KV). The "current state" it
+> describes (f32 KV, a 4,096-token cap) is April 2026, not today.
+
 Date: 2026-04-06
 
 ## Why this exists

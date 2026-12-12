@@ -4,7 +4,11 @@
 
 Findings from extensive profiling of LLM inference on AMD Radeon AI PRO R9700 (RDNA4, gfx1201). The guide covers two backend paths: the **Vulkan backend** through Mesa RADV (the legacy AMD path, `-Dbackend=vulkan`; HIP / ROCm is the AMD backend, see [ROCM.md](ROCM.md)), and the **ZINC_RT backend** built on direct PM4 submission through `amdgpu` (M0 scaffolding in tree, `-Dbackend=zinc_rt`). Every firmware, kernel, and driver setting documented below applies to both backends, because both sit on top of the same `amdgpu` kernel driver.
 
-## Current measured peak (Vulkan backend, Qwen3.6-35B-A3B Q4_K_XL)
+## Historical Vulkan peak (Qwen3.6-35B-A3B Q4_K_XL)
+
+These Vulkan-era numbers predate HIP / ROCm as the AMD backend, and Qwen3.6
+35B-A3B has since left the catalog. Current results are on the
+[benchmarks page](/zinc/benchmarks/).
 
 | Metric                         | ZINC (Vulkan + RADV) | llama.cpp (Vulkan) | Ratio |
 | ------------------------------ | -------------------: | -----------------: | ----: |
@@ -242,13 +246,13 @@ sets `auto` and forces PCIe ASPM to `performance`).
 
 ## ZINC_RT, this guide, and what changes
 
-The Vulkan-specific advice above is about driver, firmware, and toolchain. **All of it still applies under ZINC_RT** because ZINC_RT uses the same `amdgpu` kernel driver. Disable GECC. Stay on Mesa 25.0.7 (when running anything that links libvulkan, including dev tooling and CI shader compilation). Stay on kernel 6.14 if you can. Pin shaderc 2023.8.
+The Vulkan-specific advice above is about driver, firmware, and toolchain. **All of it still applies under ZINC_RT** because ZINC_RT uses the same `amdgpu` kernel driver. Disable GECC. Stay on Mesa 25.0.7 (when running anything that links libvulkan, including dev tooling and CI shader compilation). Kernel 6.14 measured best in the Vulkan-era runs above; the ROCm release reference runs kernel 7.2.2 ([ROCM.md](ROCM.md)). Pin shaderc 2023.8.
 
-What ZINC_RT changes is the userspace layer above the kernel driver. The Vulkan tax this guide measures — 33 µs per `vkQueueSubmit` plus fence, 80 µs command-buffer re-record on a 1500-node graph, the 5x glslc regression risk — does not apply to ZINC_RT's PM4-direct path. ZINC_RT submits via a ring-buffer write plus a doorbell MMIO store, total CPU-to-CP latency around 150-500 ns. The trade is that ZINC_RT is at M0 today (T1 KFD smoke dispatch verified on R9700; full IR lowering is M2). The Vulkan path is the production target until ZINC_RT clears its M1 gate at 140 tok/s decode.
+What ZINC_RT changes is the userspace layer above the kernel driver. The Vulkan tax this guide measures — 33 µs per `vkQueueSubmit` plus fence, 80 µs command-buffer re-record on a 1500-node graph, the 5x glslc regression risk — does not apply to ZINC_RT's PM4-direct path. ZINC_RT submits via a ring-buffer write plus a doorbell MMIO store, total CPU-to-CP latency around 150-500 ns. The trade is that ZINC_RT is at M0 today (T1 KFD smoke dispatch verified on R9700; full IR lowering is M2). HIP / ROCm is the production AMD backend, Vulkan is the legacy AMD path, and ZINC_RT remains experimental (its M1 gate at 140 tok/s decode is not met).
 
 For the long-form story of why ZINC_RT exists at all, the head-to-head architectural comparison vs ROCm and Vulkan, the multitenant batching architecture, and the falsification criteria, see:
 
 - `docs/ZINC_RT_DESIGN.md` — the canonical ZINC_RT design
 - The blog post "ROCm vs Vulkan vs ZINC_RT: inside the decision to write our own GPU runtime for local LLM inference on AMD RDNA4" at `/blog/inside-the-decision-to-write-our-own-gpu-runtime-for-local-llm-inference`
 
-The two backends will both ship indefinitely. The cross-backend logit-equality test in CI is what keeps them honest.
+ZINC_RT does not ship in release archives; CI checks only that it builds.

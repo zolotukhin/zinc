@@ -25,7 +25,7 @@ record the exact package, model pins and native-reference identities. The
 default-package checks separate from coding outcomes.
 
 CPU regressions cover absent/empty/disabled overrides, explicit opt-in and
-ineligible models. Both Linux Vulkan release roles now include the pinned
+ineligible models. The Intel Vulkan release role includes the pinned
 NextN-bearing Qwen 3.8 model, so their normal CLI/HTTP reference gates exercise
 its actual default. The failed package and precision controls remain evidence;
 corrected-default package validation and real OpenCode results are separate

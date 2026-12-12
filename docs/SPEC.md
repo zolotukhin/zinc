@@ -6,25 +6,25 @@ ZINC is a local-first LLM inference engine written primarily in Zig. It reads GG
 
 - **ROCm/HIP** on Linux for AMD RDNA3/RDNA4 (validated on R9700 / `gfx1201`)
 - **Vulkan** on Linux for Intel Arc; it is also the legacy AMD RDNA path
-- **Metal** on macOS for Apple Silicon (unsigned 0.1.0 preview)
+- **Metal** on macOS for Apple Silicon (build-from-source preview)
 - **CUDA** on NVIDIA as an experimental opt-in backend
 
 This page is a living architecture document for the **current implementation**. Where the repository contains prototype code or forward-looking work, that is called out explicitly instead of being presented as already shipped behavior.
 
 ## 1. Current State At A Glance
 
-| Area                | Current state                                                                                                                                                           |
-| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Backend selection   | One backend per binary: Metal on macOS; on x86_64 Linux, ROCm when its development headers are installed, else Vulkan; `-Dbackend=` overrides                           |
-| Model format        | Native GGUF parsing and loading                                                                                                                                         |
-| Active model policy | One model loaded into runtime memory at a time                                                                                                                          |
-| Supported serving   | All four backends provide CLI and core HTTP inference. Browser UI and HTTP model management are Vulkan/Metal only; see [API coverage](/zinc/docs/api/#backend-coverage) |
-| Concurrency model   | Vulkan/Metal serialize generation; ROCm/CUDA batch decode on supported models, with a single-slot Gemma MoE path                                                        |
-| Scheduler status    | `src/server/cuda_serve.zig` uses the scheduler for native ROCm/CUDA serving; Vulkan/Metal retain their serialized model manager                                         |
-| KV cache            | Vulkan uses a paged 16-token layout; Metal currently favors a contiguous fast path with the same conceptual interface                                                   |
-| Context planning    | Vulkan/Metal size context from model and memory limits; ROCm/CUDA default to 2,048 tokens per slot. Exact qualified contexts are recorded per backend/model             |
-| KV compression      | Backend-specific storage; ROCm offers opt-in Q8 under documented constraints. The parsed `--kv-quant` compatibility flag does not enable TurboQuant                     |
-| Graph tooling       | Decode graphs can be exported as JSON and DOT with per-op cost annotations                                                                                              |
+| Area                | Current state                                                                                                                                                                                                          |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Backend selection   | One backend per binary: Metal on macOS; on x86_64 Linux, ROCm when its development headers are installed, else Vulkan; `-Dbackend=` overrides                                                                          |
+| Model format        | Native GGUF parsing and loading                                                                                                                                                                                        |
+| Active model policy | One model loaded into runtime memory at a time                                                                                                                                                                         |
+| Supported serving   | All four backends provide CLI and core HTTP inference. Browser UI on Vulkan, Metal and ROCm; HTTP model pulls on Vulkan/Metal; ROCm/CUDA switch installed models; see [API coverage](/zinc/docs/api/#backend-coverage) |
+| Concurrency model   | Vulkan/Metal serialize generation; ROCm/CUDA batch decode on supported models, with single-slot Gemma MoE, Inkling and Qwen4 paths                                                                                     |
+| Scheduler status    | `src/server/cuda_serve.zig` uses the scheduler for native ROCm/CUDA serving; Vulkan/Metal retain their serialized model manager                                                                                        |
+| KV cache            | Vulkan uses a paged 16-token layout; Metal currently favors a contiguous fast path with the same conceptual interface                                                                                                  |
+| Context planning    | Vulkan/Metal size context from model and memory limits; ROCm/CUDA default to 2,048 tokens per slot (managed Qwen4 65,536, Inkling 4,096). Exact qualified contexts are recorded per backend/model                      |
+| KV compression      | Backend-specific storage; ROCm offers opt-in Q8 under documented constraints. The parsed `--kv-quant` compatibility flag does not enable TurboQuant                                                                    |
+| Graph tooling       | Decode graphs can be exported as JSON and DOT with per-op cost annotations                                                                                                                                             |
 
 ## 2. Design Goals
 
@@ -147,8 +147,8 @@ validated model, KV, prefill, MTP and concurrency settings.
 
 The backends share a CLI entrypoint, GGUF metadata, tokenizer, catalog and
 high-level prefill/decode concepts. They have different memory planners and
-serving features. Vulkan/Metal provide browser chat and hot model management;
-ROCm/CUDA load one model at startup and expose core chat/completion endpoints.
+serving features. Vulkan/Metal provide browser chat, model pulls and hot model
+management; ROCm adds browser chat, and ROCm/CUDA switch between installed models.
 Use the [API matrix](/zinc/docs/api/#backend-coverage) for the contract.
 
 ## 5. Model Loading And Managed Models
@@ -213,15 +213,18 @@ The runtime model manager (`src/server/model_manager.zig` and `src/server/model_
 - inference engine
 - memory-usage accounting
 
-Vulkan/Metal hot model swaps are serialized with generation. ROCm/CUDA load
-their model at startup; the request `model` field does not hot-switch it.
+Vulkan/Metal hot model swaps are serialized with generation. ROCm/CUDA switch
+installed models only through `/v1/models/activate`; a request whose `model` is
+not active is rejected rather than hot-switched.
 
 ## 6. Supported Model Families
 
 The current runtime is designed around the model families ZINC is actively validating:
 
 - **Qwen3 / Qwen3.5 / Qwen3.6 / Qwen3.8**
+- **Qwen4** (35B-A3B, ROCm only)
 - **Gemma 4**
+- **Inkling 2 Mini** and **Muse Glimmer**
 
 At the execution-model level, that means ZINC handles:
 
@@ -503,7 +506,7 @@ This matters because the numbers shown by the CLI and server are intended to com
 
 Context is a backend/model/memory decision, not a universal 4K cap.
 Vulkan/Metal auto-size it when `-c` is omitted or zero. ROCm/CUDA use 2,048 per
-slot in that case; larger windows require an explicit `-c` and sufficient
+slot in that case (managed Qwen4 65,536, Inkling 4,096); larger windows require an explicit `-c` and sufficient
 memory for all slots. The [Intel validation report](/zinc/docs/intel-opencode-validation/)
 and [ROCm context guide](/zinc/docs/rocm-native-context/) record checked windows.
 A model's theoretical window is not a claim that every GPU/configuration fits it.

@@ -1,5 +1,8 @@
 # OpenClaw on AMD: model acceptance
 
+> **Status: historical record** of the 0.1.0–0.1.2 OpenClaw client checks.
+> Current setup is in [OPENCLAW.md](OPENCLAW.md).
+
 The latest [published 0.1.1 checks](releases/0.1.1-plan.md#final-archive-client-checks)
 record the exact archive identities and **35/36 OpenClaw tasks passed** across
 six larger models on AMD Vulkan and ROCm. Qwen3.6 35B-A3B Vulkan wrote an

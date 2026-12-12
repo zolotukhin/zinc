@@ -1,5 +1,8 @@
 # Multi-Hour Effort — Muse Glimmer 30B Metal Perf
 
+> **Status: agent effort log, August 2026.** An internal record of a Metal
+> optimization effort, not user guidance.
+
 **Goal:** close ZINC's Muse Glimmer prefill+decode throughput gap vs a locally-built
 llama.cpp with merged muse-glimmer support (PR #26841). Apple Silicon Metal, Q4_K_M.
 

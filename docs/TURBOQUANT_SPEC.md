@@ -1,6 +1,6 @@
 # TurboQuant KV Cache Compression — ZINC Implementation Spec
 
-> This is a forward-looking implementation spec. Capacity and concurrency examples in this document describe the intended effect of TurboQuant, not the current public ZINC throughput baseline.
+> **Not implemented:** `--kv-quant` is parsed but has no effect. This is a forward-looking implementation spec. Capacity and concurrency examples in this document describe the intended effect of TurboQuant, not the current public ZINC throughput baseline.
 
 Quick answer: TurboQuant is the candidate path for making long-context local LLM inference fit on 16 GB and 32 GB GPUs without leaving the KV cache in FP16. It compresses K/V pages to roughly 2-4 bits per coordinate, keeps attention inner products unbiased with QJL correction, and is most relevant when context length or concurrent sessions make KV memory the limiting factor.
 

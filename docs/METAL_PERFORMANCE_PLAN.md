@@ -1,5 +1,9 @@
 # Metal Performance Plan
 
+> **Status: April 2026 M4 Max plan, not current guidance.** Its model, Qwen3.6
+> 35B-A3B (`qwen36-35b-a3b-q4k-xl`), has left the managed catalog. Metal is a
+> build-from-source preview.
+
 Date: 2026-04-02
 Model: `Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf`
 Target GPU: local `Apple M4 Max` (`MTLGPUFamilyApple9`, 64 GiB RAM, 48 GiB recommended working set)

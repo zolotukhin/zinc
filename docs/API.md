@@ -26,8 +26,8 @@ release, confirm with `zinc --help` and `GET /v1/capabilities`.
 
 | Feature           | Vulkan / Metal                  | ROCm / CUDA                                            |
 | ----------------- | ------------------------------- | ------------------------------------------------------ |
-| Chat responses    | JSON default; SSE optional      | SSE default; JSON optional                             |
-| Raw responses     | JSON default; SSE optional      | SSE default; JSON optional                             |
+| Chat responses    | JSON default; SSE optional      | JSON default; SSE optional (SSE default up to 0.2.0)   |
+| Raw responses     | JSON default; SSE optional      | JSON default; SSE optional (SSE default up to 0.2.0)   |
 | Chat sampling     | Supported                       | Greedy                                                 |
 | Serving           | Serialized; requests queue      | Batched; Gemma MoE, Inkling and Qwen4 use one slot     |
 | Default context   | Auto-sized                      | 2,048 per slot; managed Qwen4 65,536 and Inkling 4,096 |
@@ -35,12 +35,13 @@ release, confirm with `zinc --help` and `GET /v1/capabilities`.
 | Browser chat      | Included                        | HIP only                                               |
 | Prefix reuse      | Eligible Vulkan models          | Unavailable                                            |
 | Chat stop strings | Applied                         | Ignored                                                |
-| Health details    | Model, queue, uptime and memory | Status, backend and context                            |
+| Health details    | Model, queue, uptime and memory | Status, backend, context, queue and uptime             |
 
 Both chat APIs accept `max_completion_tokens` and `max_tokens`; tools depend on
 the model template. Vulkan/Metal default to 256 output tokens. ROCm/CUDA default
-to the CLI `-n` value (256 unless overridden), and `-c 0` still means a
-2,048-token context per slot. Native health returns 503 after GPU execution
+to the CLI `-n` value (256 unless overridden), and `-c 0` selects the default
+context: 2,048 tokens per slot, or 65,536 for managed Qwen4 and 4,096 for
+managed Inkling. Native health returns 503 after GPU execution
 failure. On ROCm/CUDA, a zero output
 limit uses the remaining context budget; send a positive limit for bounded
 portable requests.
@@ -182,19 +183,19 @@ Generate a chat completion from a message list.
 }
 ```
 
-| Field                   | Type             | Default          | Description                                                                                                                                                                                                            |
-| ----------------------- | ---------------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `model`                 | string           | current model    | Activates an installed model if different, when the server advertises model switching.                                                                                                                                 |
-| `session_id`            | string           | empty            | Optional prompt-reuse key only when `/health` advertises `capabilities.chat_session_reuse`; other backends ignore it.                                                                                                  |
-| `messages`              | array            | required         | OpenAI-style messages. `content` may be a string, `null`, or an array of text content blocks. Non-text blocks are ignored.                                                                                             |
-| `max_completion_tokens` | integer or null  | 256              | Maximum generated tokens before context-budget clamping. Supported by modern OpenAI-compatible clients, including OpenCode 2.                                                                                          |
-| `max_tokens`            | integer or null  | 256              | Legacy alias of `max_completion_tokens`.                                                                                                                                                                               |
-| `temperature`           | float            | 0.0              | Sampling temperature. `0` uses greedy decoding. Values are clamped to `0..2`.                                                                                                                                          |
-| `top_p`                 | float            | 1.0              | Nucleus sampling threshold, clamped to `0..1`.                                                                                                                                                                         |
-| `enable_thinking`       | boolean          | model default    | Controls reasoning for compatible templates. Vulkan/Metal also apply the managed catalog's stability policy. Tool requests normally suppress thinking unless explicitly enabled; model/template behavior still varies. |
-| `stream`                | boolean          | backend-specific | Enable Server-Sent Events streaming. Set explicitly: Vulkan/Metal default to `false`, ROCm/CUDA to `true`.                                                                                                             |
-| `tools`                 | array            | empty            | OpenAI function-tool definitions. Rendered using the model's supported Qwen/ChatML or native Gemma tool format.                                                                                                        |
-| `tool_choice`           | string or object | `auto`           | `"none"` suppresses tool injection. `"auto"` allows tool selection. `"required"` can prefill a single tool where the template supports it. Function-object choices currently fall back to automatic choice.            |
+| Field                   | Type             | Default       | Description                                                                                                                                                                                                            |
+| ----------------------- | ---------------- | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`                 | string           | current model | Activates an installed model if different, when the server advertises model switching.                                                                                                                                 |
+| `session_id`            | string           | empty         | Optional prompt-reuse key only when `/health` advertises `capabilities.chat_session_reuse`; other backends ignore it.                                                                                                  |
+| `messages`              | array            | required      | OpenAI-style messages. `content` may be a string, `null`, or an array of text content blocks. Non-text blocks are ignored.                                                                                             |
+| `max_completion_tokens` | integer or null  | 256           | Maximum generated tokens before context-budget clamping. Supported by modern OpenAI-compatible clients, including OpenCode 2.                                                                                          |
+| `max_tokens`            | integer or null  | 256           | Legacy alias of `max_completion_tokens`.                                                                                                                                                                               |
+| `temperature`           | float            | 0.0           | Sampling temperature. `0` uses greedy decoding. Values are clamped to `0..2`.                                                                                                                                          |
+| `top_p`                 | float            | 1.0           | Nucleus sampling threshold, clamped to `0..1`.                                                                                                                                                                         |
+| `enable_thinking`       | boolean          | model default | Controls reasoning for compatible templates. Vulkan/Metal also apply the managed catalog's stability policy. Tool requests normally suppress thinking unless explicitly enabled; model/template behavior still varies. |
+| `stream`                | boolean          | `false`       | Enable Server-Sent Events streaming. Defaults to `false` on every backend; ROCm/CUDA servers up to 0.2.0 defaulted to `true`.                                                                                          |
+| `tools`                 | array            | empty         | OpenAI function-tool definitions. Rendered using the model's supported Qwen/ChatML or native Gemma tool format.                                                                                                        |
+| `tool_choice`           | string or object | `auto`        | `"none"` suppresses tool injection. `"auto"` allows tool selection. `"required"` can prefill a single tool where the template supports it. Function-object choices currently fall back to automatic choice.            |
 
 Both chat token-limit names use the same budget. If both are non-null, their
 values must agree; conflicting limits return HTTP 400 before inference. Omitting
@@ -368,8 +369,8 @@ and current experimental CUDA.
 
 Native HIP/ROCm and experimental CUDA serving report `supports_mtp`,
 `mtp_default_enabled`, `mtp_request_control`, and `mtp_unavailable_reason` on
-`/health` and the active `/v1/models` entry. Support requires a compatible dense
-NextN model, one request slot, and successfully prepared GPU state. ROCm defaults
+`/health` and the active `/v1/models` entry. Support requires a model with a
+compatible NextN/MTP block (Qwen 3.8 27B, Qwen4 35B-A3B), one request slot, and successfully prepared GPU state. ROCm defaults
 on; CUDA defaults off. An explicit `ZINC_MTP=0` remains an operator kill switch.
 
 ROCm builds from ZINC 0.1.3 onward also expose this control for
@@ -413,8 +414,8 @@ support, activation, or draft acceptance alone.
 
 ## POST /v1/completions
 
-The request/JSON example below applies to all backends. Set `stream` explicitly:
-Vulkan/Metal default to JSON; ROCm/CUDA default to SSE. Linux Vulkan 0.1.1 and
+The request/JSON example below applies to all backends. Every backend replies
+with JSON unless `stream` is `true`; ROCm/CUDA up to 0.2.0 defaulted to SSE. Linux Vulkan 0.1.1 and
 current Metal source support raw SSE; the 0.1.0 Vulkan archives return JSON there.
 
 Generate from a raw text prompt without applying a chat template.
@@ -430,14 +431,14 @@ Generate from a raw text prompt without applying a chat template.
 }
 ```
 
-| Field                          | Type    | Default          | Description                                                                    |
-| ------------------------------ | ------- | ---------------- | ------------------------------------------------------------------------------ |
-| `model`                        | string  | current model    | May activate an installed model when the server advertises model switching.    |
-| `prompt`                       | string  | required         | Raw text prompt.                                                               |
-| `max_tokens`                   | integer | 256              | Maximum generated tokens before context-budget clamping.                       |
-| `temperature`                  | float   | accepted         | Parsed for compatibility but not applied by this endpoint yet.                 |
-| `stream`                       | boolean | backend-specific | Enable SSE text chunks. Vulkan/Metal default to `false`; ROCm/CUDA to `true`.  |
-| `stream_options.include_usage` | boolean | `false`          | On Vulkan/Metal, append a separate usage event before `[DONE]` when streaming. |
+| Field                          | Type    | Default       | Description                                                                    |
+| ------------------------------ | ------- | ------------- | ------------------------------------------------------------------------------ |
+| `model`                        | string  | current model | May activate an installed model when the server advertises model switching.    |
+| `prompt`                       | string  | required      | Raw text prompt.                                                               |
+| `max_tokens`                   | integer | 256           | Maximum generated tokens before context-budget clamping.                       |
+| `temperature`                  | float   | accepted      | Parsed for compatibility but not applied by this endpoint yet.                 |
+| `stream`                       | boolean | `false`       | Enable SSE text chunks. ROCm/CUDA up to 0.2.0 defaulted to `true`.             |
+| `stream_options.include_usage` | boolean | `false`       | On Vulkan/Metal, append a separate usage event before `[DONE]` when streaming. |
 
 ### Response
 
@@ -803,6 +804,9 @@ managed catalog:
 | Q6_K   | Yes       | K-quant path                         |
 | Q8_0   | Yes       | Common attention and projection path |
 | F16    | Yes       | Small tensors and some model data    |
+| BF16   | Yes       | Token embeddings                     |
+| Q5_0   | Yes       | Uncensored Inkling experts (ROCm)    |
+| IQ4_XS | Yes       | Abliterated Qwen4 experts (ROCm)     |
 | F32    | Yes       | Baseline/scalar tensor path          |
 
 Run `zinc model list` for catalog entries and fit checks. Vulkan/Metal

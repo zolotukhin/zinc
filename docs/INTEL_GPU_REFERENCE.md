@@ -47,16 +47,17 @@ The important inference split is not "gaming card versus pro card"; it is memory
 
 ## ZINC Support Status
 
-The stable [0.1.0 Linux release](https://github.com/zolotukhin/zinc/releases/tag/v0.1.0)
-passed Intel Vulkan qualification for all seven pinned catalog models:
+The Intel release gate (Arc Pro B70, Linux Vulkan archive) qualifies:
 
 - Qwen 3 0.6B Q8_0
 - Qwen 3.5 9B Q4_K_M
 - Qwen 3.6 27B Q4_K_M
-- Qwen 3.6 35B-A3B UD Q4_K_XL
 - Qwen 3.8 27B Q4_K_M
-- Gemma 4 26B-A4B MoE Q4_K_M
-- Gemma 4 31B Q4_K_M
+
+Gemma 4 26B-A4B MoE and Gemma 4 31B Q4_K_M stay in the Intel catalog and
+benchmarks but no longer gate releases. The
+[0.1.0 release](https://github.com/zolotukhin/zinc/releases/tag/v0.1.0) also
+qualified Qwen 3.6 35B-A3B UD Q4_K_XL, which has since left the catalog.
 
 The [published validation](https://github.com/zolotukhin/zinc/releases/download/v0.1.0/validation.json)
 records the exact packaged bytes and all three qualified GPU profiles. The

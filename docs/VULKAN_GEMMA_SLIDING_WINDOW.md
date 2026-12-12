@@ -44,12 +44,13 @@ F32/F16/Q8 cache storage, regular and split attention, batched queries, output
 guards and replay. The old shipped shaders fail the negative control on the
 R9700; the corrected shaders pass all 256 cases on that board.
 
-Both Vulkan release roles must run those cases in addition to the existing
+The Vulkan release role must run those cases in addition to the existing
 84 cache-boundary and 36 Gemma-router cases: **376 numerical cases** in total.
 
-Model qualification also includes three frozen reference continuations with
-prompts beyond each Gemma's policy window, through both CLI and HTTP. Reports
-retain measured prompt-token bounds and the existing reference-agreement
+Through 0.2.0, model qualification also included three frozen reference
+continuations with prompts beyond each Gemma's policy window, through both CLI
+and HTTP. Gemma 4 no longer gates releases; the full registry still checks it
+on R9700 Vulkan. Reports retain measured prompt-token bounds and the existing reference-agreement
 policy. Aggregation rejects missing, failed or shorter-than-window evidence.
 These checks supplement the short continuations and request-recovery checks.
 
