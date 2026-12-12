@@ -156,6 +156,33 @@ pub const Tokenizer = struct {
         qwen2,
     };
 
+    /// Read `tokenizer.ggml.token_type` into a per-token flag: true for
+    /// unknown (2), control (3) and user-defined (4) tokens.
+    /// @param gf Parsed GGUF file.
+    /// @param vocab_size Expected entry count; a differently sized array is ignored.
+    /// @param allocator Owns the returned mask.
+    /// @returns The mask, or null when the GGUF has no usable token types.
+    pub fn specialTokenMask(gf: *const gguf.GGUFFile, vocab_size: usize, allocator: std.mem.Allocator) !?[]bool {
+        const types_val = gf.metadata.get("tokenizer.ggml.token_type") orelse return null;
+        const a = switch (types_val) {
+            .array => |a| a,
+            else => return null,
+        };
+        if (a.len != vocab_size) return null;
+        const mask = try allocator.alloc(bool, a.len);
+        for (a, 0..) |v, i| {
+            const t: i64 = switch (v) {
+                .int32 => |x| x,
+                .uint32 => |x| x,
+                .int8 => |x| x,
+                .uint8 => |x| x,
+                else => 1,
+            };
+            mask[i] = t == 2 or t == 3 or t == 4;
+        }
+        return mask;
+    }
+
     /// Initialize a Tokenizer from an open GGUF file.
     /// Reads `tokenizer.ggml.tokens`, `tokenizer.ggml.merges`, token scores, and
     /// special token IDs (BOS, EOS, add-BOS flag) from GGUF metadata.  Also builds
@@ -216,28 +243,8 @@ pub const Tokenizer = struct {
         var merges_list: std.ArrayListAligned(Merge, null) = .empty;
         errdefer merges_list.deinit(allocator);
 
-        var special_token_mask: ?[]bool = null;
+        const special_token_mask = try specialTokenMask(gf, vocab_size, allocator);
         errdefer if (special_token_mask) |m| allocator.free(m);
-        if (gf.metadata.get("tokenizer.ggml.token_type")) |types_val| {
-            switch (types_val) {
-                .array => |a| if (a.len == vocab_size) {
-                    const mask = try allocator.alloc(bool, a.len);
-                    for (a, 0..) |v, i| {
-                        const t: i64 = switch (v) {
-                            .int32 => |x| x,
-                            .uint32 => |x| x,
-                            .int8 => |x| x,
-                            .uint8 => |x| x,
-                            else => 1,
-                        };
-                        // 2 = unknown, 3 = control, 4 = user-defined.
-                        mask[i] = t == 2 or t == 3 or t == 4;
-                    }
-                    special_token_mask = mask;
-                },
-                else => {},
-            }
-        }
 
         if (gf.metadata.get("tokenizer.ggml.merges")) |merges_val| {
             switch (merges_val) {

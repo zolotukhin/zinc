@@ -36,6 +36,8 @@ const KERNELS_CU = @import("cuda_kernels.zig").source;
 const launch_sizes = @import("launch_sizes.zig");
 const kv_storage = @import("kv_storage.zig");
 const prefill_policy = @import("prefill_policy.zig");
+const mtp_draft_vocab = @import("mtp_draft_vocab.zig");
+const tokenizer = @import("../model/tokenizer.zig");
 const qwen4_cuda = @import("qwen4_cuda.zig");
 const host_parallel = @import("host_parallel.zig");
 const prompt_lookup = @import("prompt_lookup.zig");
@@ -857,6 +859,10 @@ const MtpState = struct {
     pair_h: []f32, // shifted h rows paired with accepted target tokens
     /// Qwen4's MTP block keeps its h rows on the device.
     q4: ?Q4Mtp = null,
+    /// Draft LM-head rows for the current request (restricted prefix or all).
+    draft_vocab: mtp_draft_vocab.DraftVocab,
+    /// Owned control/user-defined token flags that `draft_vocab` borrows.
+    special_tokens: ?[]bool = null,
     primed: bool = false,
     cycles: u32 = 0,
     drafted: u32 = 0,
@@ -888,6 +894,7 @@ const MtpState = struct {
         allocator.free(self.target_h);
         allocator.free(self.pair_h);
         if (self.q4) |*q| q.deinit(allocator);
+        if (self.special_tokens) |m| allocator.free(m);
         self.* = undefined;
     }
 };
@@ -3027,7 +3034,18 @@ pub const ForwardCuda = struct {
         errdefer a.free(pair_h);
 
         @memset(pending_h, 0);
+        const special_tokens = try tokenizer.Tokenizer.specialTokenMask(&self.model.gguf_file, d.vocab, a);
+        errdefer if (special_tokens) |m| a.free(m);
         self.mtp = .{
+            .draft_vocab = .{
+                .rows = mtpDraftVocabFor(d.vocab, if (self.q4 != null) q4_mtp_draft_vocab else mtpDraftVocabDefault()),
+                .vocab = d.vocab,
+                .special = special_tokens orelse &.{},
+                // Without token types, chat-template tokens would count as text
+                // outside the prefix and switch every request.
+                .fallback = special_tokens != null and envFlag("ZINC_MTP_DRAFT_FALLBACK", true),
+            },
+            .special_tokens = special_tokens,
             .recurrent_rows = recurrent,
             .conv_rows = conv,
             .conv_off_snapshot = conv_off,
@@ -3217,8 +3235,9 @@ pub const ForwardCuda = struct {
         cmd.dispatch(&self.pipes.copy_f32, .{ ceilDiv(d.n_embd, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &self.norm_buf, &state.h_input }, &save_h, @sizeOf(CopyPush), 0);
         // Drafts are only proposals; the target verifies every token. Scoring
         // just the first ZINC_MTP_DRAFT_VOCAB rows (BPE ids run roughly from
-        // frequent to rare) skips most of the 1 GB LM head per draft.
-        const draft_rows = mtpDraftVocab(d.vocab);
+        // frequent to rare) skips most of the 1 GB LM head per draft, unless
+        // this request's text lies outside them (see mtp_draft_vocab.zig).
+        const draft_rows = state.draft_vocab.draftRows();
         self.lmHeadDispatchRows(&cmd, &head.gpu_buffer, head.info.type_, norm_q8_ready, draft_rows);
         self.argmaxDispatchFromN(&cmd, &self.logits_buf, out, draft_rows);
         if (wait) {
@@ -3338,7 +3357,10 @@ pub const ForwardCuda = struct {
     pub fn mtpPrime(self: *ForwardCuda, prompt_tokens: []const u32) !bool {
         const primed = (self.mtp_prefill_tokens == prompt_tokens.len and self.mtp != null and self.mtp.?.primed) or
             try self.mtpPrimeRange(prompt_tokens, 0);
-        if (primed) if (self.mtp.?.q4) |*q| q.resetHistory(self.allocator, prompt_tokens);
+        if (primed) {
+            if (self.mtp.?.q4) |*q| q.resetHistory(self.allocator, prompt_tokens);
+            self.mtp.?.draft_vocab.begin(prompt_tokens);
+        }
         return primed;
     }
 
@@ -3512,6 +3534,7 @@ pub const ForwardCuda = struct {
                 m.p3_observed += 1;
             }
         }
+        self.mtp.?.draft_vocab.observe(target_tokens[0..committed]);
         self.mtp.?.cycles += 1;
         self.mtp.?.drafted += n_drafted;
         self.mtp.?.accepted += accepted;
@@ -3683,8 +3706,9 @@ pub const ForwardCuda = struct {
         cmd = try command.beginCommand(self.ctx);
         self.copyDispatch(&cmd, &st.one.res, &m.h_input, self.q4MtpWidth());
         st.mixDispatch(self, &cmd, &st.one, 1, L, .nextn_head, &self.norm_buf, &self.hidden);
-        // Drafts are only proposals: score the most frequent ids.
-        const rows = mtpDraftVocabFor(d.vocab, q4_mtp_draft_vocab);
+        // Drafts are only proposals: score the most frequent ids, or all of
+        // them for a request whose text lies outside those.
+        const rows = m.draft_vocab.draftRows();
         if (self.lmq4 != null) {
             self.lmQ4ArgmaxDispatch(&cmd, &self.norm_buf, &self.logits_buf, 1, rows, &self.argmax_buf);
         } else {
@@ -3999,6 +4023,7 @@ pub const ForwardCuda = struct {
         m.catchup_ns += timer.lap();
 
         q.commitDrafts(self.allocator, tokens[1..committed], lookup);
+        m.draft_vocab.observe(tokens[0..committed]);
         if (lookup) {
             q.lookup_cycles += 1;
             q.lookup_drafted += n_drafted;
@@ -8112,12 +8137,12 @@ fn mtpQ8On() bool {
 }
 
 /// Vocabulary rows the NextN draft head scores (0 or >= vocab = all of them).
-fn mtpDraftVocab(vocab: u32) u32 {
+fn mtpDraftVocabDefault() u32 {
     // The Zig 0.17 R9700 server matrix favors 96K: longer coding drafts
     // accept more proposals, offsetting the extra draft-head weight traffic.
     // The target still verifies against the complete vocabulary. CUDA keeps
     // its existing default until measured on NVIDIA hardware.
-    return mtpDraftVocabFor(vocab, if (is_rocm) 98304 else 65536);
+    return if (is_rocm) 98304 else 65536;
 }
 
 /// Qwen4's draft head scores the first 64K tokens: on the R9700 they accept
