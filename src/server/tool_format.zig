@@ -506,7 +506,10 @@ pub fn appendAssistantCall(buf: *std.ArrayList(u8), allocator: std.mem.Allocator
         try buf.print(allocator, "<tool_call>\n{{\"name\":{s},\"arguments\":{s}}}\n</tool_call>\n", .{ escaped_name, arguments });
         return;
     }
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, arguments, .{});
+    // Numbers stay as the client wrote them; the templates print non-string
+    // values with `tojson` (Qwen 3.5's `| string` differs only for booleans
+    // and null, which it prints as Python's True/False/None).
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, arguments, .{ .parse_numbers = false });
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidToolArguments;
     try buf.print(allocator, "<tool_call>\n<function={s}>\n", .{name});
@@ -516,13 +519,48 @@ pub fn appendAssistantCall(buf: *std.ArrayList(u8), allocator: std.mem.Allocator
         if (entry.value_ptr.* == .string) {
             try buf.appendSlice(allocator, entry.value_ptr.string);
         } else {
-            const json = try std.json.Stringify.valueAlloc(allocator, entry.value_ptr.*, .{});
-            defer allocator.free(json);
-            try buf.appendSlice(allocator, json);
+            try appendTojson(entry.value_ptr.*, buf, allocator);
         }
         try buf.appendSlice(allocator, "\n</parameter>\n");
     }
     try buf.appendSlice(allocator, "</function>\n</tool_call>\n");
+}
+
+test "native XML history prints non-string arguments with tojson and keeps number text" {
+    const allocator = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+    try appendAssistantCall(&buf, allocator, "read_file",
+        \\{"path":"a.txt","limit":10,"ratio":2.0,"tags":["a","b"],"opts":{"follow":true,"depth":1.5},"dry_run":false,"note":null}
+    , true);
+    try std.testing.expectEqualStrings(
+        \\<tool_call>
+        \\<function=read_file>
+        \\<parameter=path>
+        \\a.txt
+        \\</parameter>
+        \\<parameter=limit>
+        \\10
+        \\</parameter>
+        \\<parameter=ratio>
+        \\2.0
+        \\</parameter>
+        \\<parameter=tags>
+        \\["a", "b"]
+        \\</parameter>
+        \\<parameter=opts>
+        \\{"follow": true, "depth": 1.5}
+        \\</parameter>
+        \\<parameter=dry_run>
+        \\false
+        \\</parameter>
+        \\<parameter=note>
+        \\null
+        \\</parameter>
+        \\</function>
+        \\</tool_call>
+        \\
+    , buf.items);
 }
 
 test "ChatML signatures print the parameters schema like the template's tojson" {
