@@ -2,9 +2,9 @@
 //! logits.
 //!
 //! The ROCm Qwen4 head does not read back the whole vocabulary to sample. Its
-//! 4-bit pre-pass bounds every row's logit, and the GPU rescores exactly the
-//! rows that can matter (see `lmq4_sample_*` in kernels.cu): every row that
-//! can be among the exact top `top_k`, and every row whose logit is within
+//! 4-bit pre-pass bounds every row's logit, the GPU rescores exactly the rows
+//! that can matter, and then lists the rows `listRanks` describes (see
+//! `lmq4_sample_*` in kernels.cu): the exact top `top_k` within
 //! `margin(temperature)` of the best. A row left out is either outside the
 //! top `top_k`, which the sampler drops anyway, or less likely than the best
 //! row by a factor above e^`margin_units`. `sample` picks from that list.
@@ -61,12 +61,25 @@ pub const Params = struct {
     }
 };
 
+/// The GPU lists every row at or above max(v_k, v_anchor - margin), with v_j
+/// the j-th largest exact logit. A penalty lowers only seen rows, so with at
+/// most `seen` of them the penalized top k lies within the top k + seen, and
+/// the penalized best is at least the (seen + 1)-th logit.
+pub const ListRanks = struct { k: u32, anchor: u32 };
+
+pub fn listRanks(params: Params, seen: u32) ListRanks {
+    const n: u32 = if (params.usesPenalty()) seen else 0;
+    return .{ .k = params.effectiveTopK() +| n, .anchor = 1 +| n };
+}
+
 /// Per-request sampling state: the parameters, a seeded generator, and the
 /// tokens generated so far when a repetition penalty needs them.
 pub const Sampler = struct {
     params: Params,
     prng: std.Random.DefaultPrng,
     seen: std.DynamicBitSetUnmanaged = .{},
+    /// Rows set in `seen`.
+    seen_count: u32 = 0,
 
     pub fn init(allocator: std.mem.Allocator, vocab: u32, params: Params, seed: u64) !Sampler {
         var self = Sampler{ .params = params, .prng = std.Random.DefaultPrng.init(seed) };
@@ -87,7 +100,10 @@ pub const Sampler = struct {
     pub fn draw(self: *Sampler, candidates: []const Candidate) u32 {
         const seen: ?*const std.DynamicBitSetUnmanaged = if (self.params.usesPenalty()) &self.seen else null;
         const token = sample(candidates, seen, self.params, self.prng.random());
-        if (self.params.usesPenalty() and token < self.seen.bit_length) self.seen.set(token);
+        if (self.params.usesPenalty() and token < self.seen.bit_length and !self.seen.isSet(token)) {
+            self.seen.set(token);
+            self.seen_count += 1;
+        }
         return token;
     }
 };
@@ -269,6 +285,57 @@ test "accepting a deterministic draft when the target sample equals it emits the
     }
     // About 60% of first drafts are accepted.
     try std.testing.expect(accepted > 1100 and accepted < 1300);
+}
+
+test "the listed rows sample exactly as the whole vocabulary, with or without a penalty" {
+    const V = 300;
+    var prng = std.Random.DefaultPrng.init(99);
+    const r = prng.random();
+    var full: [V]Candidate = undefined;
+    var sorted: [V]f32 = undefined;
+    var listed: [V]Candidate = undefined;
+    const temps = [_]f32{ 0.3, 0.7, 1.5 };
+    const ks = [_]u32{ 1, 8, 20, 0 };
+    const penalties = [_]f32{ 1.0, 1.3, 2.0 };
+    for (0..600) |trial| {
+        // Spread 3 keeps most rows within the margin; spread 20 cuts by it.
+        const spread: f32 = if (trial % 2 == 0) 3.0 else 20.0;
+        for (&full, 0..) |*c, i| c.* = .{ .value = @floatCast(r.floatNorm(f64) * spread), .row = @intCast(i) };
+        const params = Params{
+            .temperature = temps[trial % 3],
+            .top_k = ks[(trial / 3) % 4],
+            .top_p = if (trial % 5 == 0) 0.9 else 1.0,
+            .repetition_penalty = penalties[(trial / 12) % 3],
+        };
+        var a = try Sampler.init(std.testing.allocator, V, params, trial);
+        defer a.deinit(std.testing.allocator);
+        var b = try Sampler.init(std.testing.allocator, V, params, trial);
+        defer b.deinit(std.testing.allocator);
+        // Seen rows: on odd trials the best ones, so the penalty reorders the top.
+        for (full) |c| sorted[c.row] = c.value;
+        std.mem.sort(f32, &sorted, {}, std.sort.desc(f32));
+        var seen: u32 = 0;
+        if (params.usesPenalty()) for (full) |c| {
+            const pick = if (trial % 2 == 1) c.value >= sorted[25] else r.uintLessThan(u32, 8) == 0;
+            if (!pick) continue;
+            for ([_]*Sampler{ &a, &b }) |sm| {
+                sm.seen.set(c.row);
+                sm.seen_count += 1;
+            }
+            seen += 1;
+        };
+        const ranks = listRanks(params, seen);
+        const vk = sorted[@min(ranks.k, V) - 1];
+        const va = sorted[@min(ranks.anchor, V) - 1];
+        const floor = @max(vk, va - margin(params.temperature));
+        var n: usize = 0;
+        for (full) |c| if (c.value >= floor) {
+            listed[n] = c;
+            n += 1;
+        };
+        if (!params.usesPenalty() and params.top_k != 0) try std.testing.expect(n <= params.top_k);
+        try std.testing.expectEqual(a.draw(&full), b.draw(listed[0..n]));
+    }
 }
 
 test "the margin scales with temperature" {

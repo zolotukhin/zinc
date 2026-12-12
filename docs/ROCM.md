@@ -245,19 +245,21 @@ stable archive. Current performance is on the [ROCm benchmark dashboard](/zinc/b
 
 ## Sampling
 
-Qwen4 requests with a `temperature` above 0 sample; `top_p`, `top_k` (default
-64, at most 128) and `repetition_penalty` (default 1.0) apply in that order
-after the temperature, and `seed` repeats a reply. A request without a
+Qwen4 requests with a `temperature` above 0 sample. The `repetition_penalty`
+(default 1.0) applies first, then `top_k` (default 64, at most 128), the
+temperature and `top_p`; `seed` repeats a reply. A request without a
 temperature, and every other model on HIP, decodes greedily.
 `GET /v1/capabilities` reports `capabilities.sampling` for the loaded model.
 
 The 4-bit LM-head pre-pass that finds the greedy token also finds the
-candidates. It rescores exactly every vocabulary row that can be among the
-top k, or within `30 × temperature` logits of the best row, and the sampler
-draws from those rows on the host. A row left out is either outside the top k
-or less than e^-30 as likely as the best. A request with
-`ZINC_SAMPLE_CHECK=1` in the server's environment also scores every sampled
-token with the full head and logs any list that differs from it.
+candidates. It bounds every vocabulary row's logit, rescores exactly the rows
+that can be among the top k, and keeps on the GPU the exact top k within
+`30 × temperature` logits of the best. The host draws from those k rows. A
+row left out is either outside the top k or less than e^-30 as likely as the
+best. With a repetition penalty, the list widens by the number of tokens
+generated so far, since the penalty can push only those rows down. A request
+with `ZINC_SAMPLE_CHECK=1` in the server's environment also scores every
+sampled token with the full head and logs any list that differs from it.
 
 MTP drafting does not change sampled text. Drafts are the draft head's most
 likely tokens; a verify row samples from the target and accepts its draft
