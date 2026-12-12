@@ -336,6 +336,7 @@ const lmq4_sample_cap: u32 = 2048;
 /// the first sampled request.
 const LmQ4Sample = struct {
     gmax: CudaBuffer, // [lmq4_max_t][ceil(vocab / 256)] f32, reused per launch
+    garg: CudaBuffer, // [lmq4_max_t][ceil(vocab / 256)] u32, the row behind each
     tau: CudaBuffer, // [mtp_max_verify] f32 thresholds
     count: CudaBuffer, // [mtp_max_verify] u32 rows rescored exactly
     all: CudaBuffer, // [lmq4_max_t][vocab] (f32 logit, u32 row), reused per launch
@@ -358,7 +359,7 @@ const LmQ4Sample = struct {
     check_failures: u32 = 0,
 
     fn deinit(self: *LmQ4Sample, allocator: std.mem.Allocator) void {
-        inline for (.{ &self.gmax, &self.tau, &self.count, &self.all, &self.listed, &self.cand }) |b| buffer.freeBuffer(b);
+        inline for (.{ &self.gmax, &self.garg, &self.tau, &self.count, &self.all, &self.listed, &self.cand }) |b| buffer.freeBuffer(b);
         buffer.freeHost(self.host_count);
         buffer.freeHost(self.host_listed);
         buffer.freeHost(self.host_cand);
@@ -8056,15 +8057,16 @@ pub const ForwardCuda = struct {
 
     fn ensureLmQ4Sample(self: *ForwardCuda) !void {
         if (self.lmq4_sample != null) return;
-        const sizes = [6]usize{
+        const sizes = [7]usize{
             @as(usize, lmq4_max_t) * ceilDiv(self.d.vocab, 256) * @sizeOf(f32),
+            @as(usize, lmq4_max_t) * ceilDiv(self.d.vocab, 256) * @sizeOf(u32),
             mtp_max_verify * @sizeOf(f32),
             mtp_max_verify * @sizeOf(u32),
             @as(usize, lmq4_max_t) * self.d.vocab * @sizeOf(candidate_sampler.Candidate),
             mtp_max_verify * @sizeOf(u32),
             @as(usize, mtp_max_verify) * lmq4_sample_cap * @sizeOf(candidate_sampler.Candidate),
         };
-        var bufs: [6]CudaBuffer = undefined;
+        var bufs: [7]CudaBuffer = undefined;
         var n: usize = 0;
         errdefer for (bufs[0..n]) |*b| buffer.freeBuffer(b);
         while (n < sizes.len) : (n += 1) bufs[n] = try buffer.createBuffer(self.ctx, sizes[n]);
@@ -8075,11 +8077,12 @@ pub const ForwardCuda = struct {
         const host_cand = try buffer.allocHost(candidate_sampler.Candidate, @as(usize, mtp_max_verify) * lmq4_sample_cap);
         self.lmq4_sample = .{
             .gmax = bufs[0],
-            .tau = bufs[1],
-            .count = bufs[2],
-            .all = bufs[3],
-            .listed = bufs[4],
-            .cand = bufs[5],
+            .garg = bufs[1],
+            .tau = bufs[2],
+            .count = bufs[3],
+            .all = bufs[4],
+            .listed = bufs[5],
+            .cand = bufs[6],
             .host_count = host_count,
             .host_listed = host_listed,
             .host_cand = host_cand,
@@ -8122,8 +8125,8 @@ pub const ForwardCuda = struct {
             .margin = s.logitMargin(),
             .anchor = ranks.anchor,
         };
-        cmd.dispatch(&self.pipes.lmq4_sample_bound, .{ nb, 1, 1 }, .{ 256, 1, 1 }, &.{ scores, &lq.rowce, &lq.thr, &ls.gmax }, &sp, @sizeOf(LmQ4SamplePush), 0);
-        cmd.dispatch(&self.pipes.lmq4_sample_tau, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.gmax, &lq.thr, &tau, &count, &listed }, &sp, @sizeOf(LmQ4SamplePush), 0);
+        cmd.dispatch(&self.pipes.lmq4_sample_bound, .{ nb, 1, 1 }, .{ 256, 1, 1 }, &.{ scores, &lq.rowce, &lq.thr, &ls.gmax, &ls.garg }, &sp, @sizeOf(LmQ4SamplePush), 0);
+        cmd.dispatch(&self.pipes.lmq4_sample_tau, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.gmax, &ls.garg, &lq.thr, &head.gpu_buffer, x, &tau, &count, &listed }, &sp, @sizeOf(LmQ4SamplePush), 0);
         cmd.dispatch(&self.pipes.lmq4_sample_cand, .{ nb, 1, 1 }, .{ 256, 1, 1 }, &.{ scores, &lq.rowce, &lq.thr, &tau, &head.gpu_buffer, x, &ls.all, &count }, &sp, @sizeOf(LmQ4SamplePush), 0);
         cmd.dispatch(&self.pipes.lmq4_sample_select, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.all, &count, &cand, &listed }, &sp, @sizeOf(LmQ4SamplePush), 0);
         if (scores.handle == self.logits_buf.handle) self.logits_stale = true;

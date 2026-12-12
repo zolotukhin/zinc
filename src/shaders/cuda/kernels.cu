@@ -1900,11 +1900,15 @@ extern "C" __global__ __launch_bounds__(256) void lmq4_finalize(const float* __r
 // behind each row's bound and M, the exact logit of the pre-pass winner.
 // Then, for each token:
 //   lmq4_sample_bound  the largest lower bound A_r - bound_r of each 256-row
-//                      group (the bound is pass 2's, mirrored);
-//   lmq4_sample_tau    g_j, the j-th largest group maximum. j groups each hold
-//                      a row whose logit is at least g_j, so the j-th largest
-//                      logit is at least g_j. The threshold is
-//                      max(g_k, g_anchor - margin), with M for g_1;
+//                      group (the bound is pass 2's, mirrored) and its row;
+//   lmq4_sample_tau    sorts the groups by that bound and rescores exactly the
+//                      best row of each of the first k groups. Those are k
+//                      distinct rows, so the k-th largest logit is at least
+//                      the least of their logits, e_k, and the anchor-th at
+//                      least e_anchor, the least of the first anchor. The 4-bit
+//                      error leaves these rows close to the true top k, which
+//                      makes the bound nearly tight. The threshold is
+//                      max(e_k, e_anchor - margin), with M for e_1;
 //   lmq4_sample_cand   rescores, with pass 2's exact arithmetic, every row whose
 //                      upper bound reaches the threshold and stores (logit, row).
 //                      A row whose upper bound falls below it is neither in the
@@ -1917,11 +1921,13 @@ extern "C" __global__ __launch_bounds__(256) void lmq4_finalize(const float* __r
 //                      host can tell.
 struct LmQ4SamplePush { unsigned V, K, T, k, cap; float margin; unsigned anchor; };
 
-// grid = ceil(V / 256), block = 256. gmax[t * gridDim.x + group].
+// grid = ceil(V / 256), block = 256. gmax[t * gridDim.x + group] and the row
+// that holds it, garg[t * gridDim.x + group].
 extern "C" __global__ __launch_bounds__(256) void lmq4_sample_bound(const float* __restrict__ A, const float2* __restrict__ rowce,
                                                                     const float* __restrict__ thr, float* __restrict__ gmax,
-                                                                    LmQ4SamplePush pc) {
+                                                                    unsigned* __restrict__ garg, LmQ4SamplePush pc) {
     __shared__ float wmax[8];
+    __shared__ unsigned warg[8];
     const unsigned tid = threadIdx.x, lane = tid & 31u, wid = tid >> 5;
     const unsigned row = blockIdx.x * 256u + tid;
     const float2 ce = row < pc.V ? rowce[row] : make_float2(0.0f, 0.0f);
@@ -1932,13 +1938,30 @@ extern "C" __global__ __launch_bounds__(256) void lmq4_sample_bound(const float*
             const float B = fmaf(ce.x, thr[t * 4u + 1u], ce.y * thr[t * 4u + 2u]);
             lo = a - (B * (1.0f + 0x1p-10f) + (fabsf(a) + B) * 0x1p-20f + 1e-30f);
         }
-        lo = zinc_warp_reduce_max(lo);
-        if (lane == 0u) wmax[wid] = lo;
+        unsigned at = row < pc.V ? row : blockIdx.x * 256u;
+        for (unsigned off = 16u; off > 0u; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, lo, off);
+            const unsigned oa = __shfl_xor_sync(0xffffffffu, at, off);
+            if (ov > lo || (ov == lo && oa < at)) {
+                lo = ov;
+                at = oa;
+            }
+        }
+        if (lane == 0u) {
+            wmax[wid] = lo;
+            warg[wid] = at;
+        }
         __syncthreads();
         if (tid == 0u) {
             float m = wmax[0];
-            for (unsigned w = 1; w < 8u; ++w) m = fmaxf(m, wmax[w]);
+            unsigned r = warg[0];
+            for (unsigned w = 1; w < 8u; ++w)
+                if (wmax[w] > m || (wmax[w] == m && warg[w] < r)) {
+                    m = wmax[w];
+                    r = warg[w];
+                }
             gmax[(size_t)t * gridDim.x + blockIdx.x] = m;
+            garg[(size_t)t * gridDim.x + blockIdx.x] = r;
         }
         __syncthreads();
     }
@@ -1947,16 +1970,22 @@ extern "C" __global__ __launch_bounds__(256) void lmq4_sample_bound(const float*
 // grid = T, block = 1024. Sorts up to 4,096 group maxima (V <= 1,048,576).
 // A rank past the number of groups (or past 4,096 groups) gives that term no
 // bound, which keeps more rows, never fewer. Also clears the token's counts.
-extern "C" __global__ __launch_bounds__(1024) void lmq4_sample_tau(const float* __restrict__ gmax, const float* __restrict__ thr,
-                                                                   float* __restrict__ tau, unsigned* __restrict__ count,
-                                                                   unsigned* __restrict__ listed, LmQ4SamplePush pc) {
+extern "C" __global__ __launch_bounds__(1024) void lmq4_sample_tau(const float* __restrict__ gmax, const unsigned* __restrict__ garg,
+                                                                   const float* __restrict__ thr, const unsigned char* __restrict__ q8,
+                                                                   const float* __restrict__ x, float* __restrict__ tau,
+                                                                   unsigned* __restrict__ count, unsigned* __restrict__ listed,
+                                                                   LmQ4SamplePush pc) {
     __shared__ float s[4096];
-    const unsigned t = blockIdx.x, tid = threadIdx.x;
+    __shared__ unsigned g[4096];
+    const unsigned t = blockIdx.x, tid = threadIdx.x, lane = tid & 31u, wid = tid >> 5;
     const unsigned nb = (pc.V + 255u) / 256u;
     float vk = -3.4e38f, va = pc.anchor <= 1u ? thr[t * 4u] : -3.4e38f;
     const bool use_k = pc.k >= 1u && pc.k <= nb, use_anchor = pc.anchor > 1u && pc.anchor <= nb;
     if (nb <= 4096u && (use_k || use_anchor)) {
-        for (unsigned i = tid; i < 4096u; i += 1024u) s[i] = i < nb ? gmax[(size_t)t * nb + i] : -3.4e38f;
+        for (unsigned i = tid; i < 4096u; i += 1024u) {
+            s[i] = i < nb ? gmax[(size_t)t * nb + i] : -3.4e38f;
+            g[i] = i;
+        }
         __syncthreads();
         // Bitonic sort into descending order.
         for (unsigned size = 2u; size <= 4096u; size <<= 1) {
@@ -1968,13 +1997,29 @@ extern "C" __global__ __launch_bounds__(1024) void lmq4_sample_tau(const float* 
                     if (desc ? (a < b) : (a > b)) {
                         s[lo] = b;
                         s[hi] = a;
+                        const unsigned ga = g[lo];
+                        g[lo] = g[hi];
+                        g[hi] = ga;
                     }
                 }
                 __syncthreads();
             }
         }
-        if (use_k) vk = s[pc.k - 1u];
-        if (use_anchor) va = s[pc.anchor - 1u];
+        // The exact logits of the best rows of the first k groups, in place.
+        const unsigned kk = use_k ? pc.k : pc.anchor;
+        for (unsigned i = wid; i < kk; i += 32u) {
+            const float e = zinc_lmq4_exact(q8, x + (size_t)t * pc.K, garg[(size_t)t * nb + g[i]], pc.K, lane);
+            if (lane == 0u) s[i] = e;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            float least = 3.4e38f;
+            for (unsigned i = 0; i < kk; ++i) {
+                least = fminf(least, s[i]);
+                if (use_anchor && i + 1u == pc.anchor) va = least;
+                if (use_k && i + 1u == pc.k) vk = least;
+            }
+        }
     }
     if (tid == 0u) {
         tau[t] = fmaxf(vk, va - pc.margin);

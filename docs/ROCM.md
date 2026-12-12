@@ -261,10 +261,11 @@ generated so far, since the penalty can push only those rows down. A request
 with `ZINC_SAMPLE_CHECK=1` in the server's environment also scores every
 sampled token with the full head and logs any list that differs from it.
 
-On the R9700, sampling at temperature 0.7, top-p 0.95 and top-k 20 decodes
-2–5% slower than greedy without drafting (115–118 against 121 tok/s). A wide
-top-k or a repetition penalty rescores nearly every row, which costs about as
-much as scoring the full head.
+On the R9700, sampling at temperature 0.7, top-p 0.95 and top-k 20 decodes as
+fast as greedy without drafting (120.3 against 120.5 tok/s), rescoring 5–20K of
+the 248K rows per token. A wide top-k (0 or 128 at temperature 1) or a
+repetition penalty rescores 120–180K rows, which costs about as much as
+scoring the full head.
 
 MTP drafting does not change sampled text. Drafts are the draft head's most
 likely tokens; a verify row samples from the target and accepts its draft
