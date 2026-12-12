@@ -10,8 +10,8 @@ the two-archive launch and needs a fresh candidate. Without a Vulkan profile in
 scope, publication skips the starter catalog check below, and the release notes
 leave out the Vulkan install, starter and Intel sections.
 
-[Linux 0.2.0 is published](https://github.com/zolotukhin/zinc/releases/tag/v0.2.0)
-with the Inkling prefill and DSpark improvements. The [v0.2.0 validation report](/zinc/validation/release-candidate-0.2.0.json)
+[Linux 0.3.0 is published](https://github.com/zolotukhin/zinc/releases/tag/v0.3.0)
+with Qwen4 35B-A3B on ROCm and the move to ROCm 10.2.0. The [v0.3.0 validation report](/zinc/validation/release-candidate-0.3.0.json)
 identifies the certified archive bytes and hardware checks.
 
 The [0.1.2 release record](releases/0.1.2-plan.md) covers the certified Radeon

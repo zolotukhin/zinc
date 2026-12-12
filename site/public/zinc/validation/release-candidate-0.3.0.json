@@ -1,0 +1,250 @@
+{
+  "commit": "40933f72c49b6536c77063e65ec8d3f957bac9d5",
+  "manifest_sha256": "d97b90cfcaf364168402285df3dd1c908ad6fcb614da1e444bd5ed46912e74e5",
+  "policy_sha256": "ee1a958a3654d958ff83213a7d812e19ef227995d639ba065d9cf9a25c2a807a",
+  "profiles": [
+    {
+      "allocation_failures": [
+        {
+          "binary_sha256": "e4b10a7b3f8379137c4138da7671a50e45f272669a3317037b6807ebf5e49c17",
+          "cleanup": true,
+          "context": 262144,
+          "continuation_matches": true,
+          "initial_model": "qwen35-9b-q4k-m",
+          "model_sizes": {
+            "qwen35-9b-q4k-m": 5680522464,
+            "qwen36-27b-q4k-m": 16817244384,
+            "qwen38-27b-q4k-m": 17106775008
+          },
+          "replacement_model": "qwen38-27b-q4k-m",
+          "response_status": 500,
+          "restored": true,
+          "status": "passed",
+          "telemetry": "drm-process-resident"
+        }
+      ],
+      "archive_sha256": "8949ea796ffc63aae7d5b263904134c0ad102195a7dc289f9811903763becce6",
+      "binary_sha256": "e4b10a7b3f8379137c4138da7671a50e45f272669a3317037b6807ebf5e49c17",
+      "checks": {
+        "allocation_failure_recovery": true,
+        "cleanup": true,
+        "gpu": true,
+        "http": true,
+        "identity": true,
+        "inference_parity": true,
+        "kernel_reference": true,
+        "lifecycle_soak": true,
+        "model_hash": true,
+        "package": true,
+        "tokenizer_parity": true
+      },
+      "commit": "40933f72c49b6536c77063e65ec8d3f957bac9d5",
+      "family": "gfx1201",
+      "hardware": {
+        "driver": "ROCm 10.2.0",
+        "gpu": "AMD Radeon AI PRO R9700",
+        "os": "Linux 7.2.2-070202-generic"
+      },
+      "lifecycle_soak": {
+        "backend": "rocm",
+        "binary_sha256": "e4b10a7b3f8379137c4138da7671a50e45f272669a3317037b6807ebf5e49c17",
+        "cleanup": true,
+        "completed_cycles": 3,
+        "context": 4096,
+        "direct_switches": 8,
+        "failure_model": null,
+        "failure_stage": null,
+        "max_growth": {
+          "fds": 0,
+          "gpu_host_bytes": 0,
+          "rss_bytes": 0,
+          "vram_bytes": 3010560
+        },
+        "model_sizes": {
+          "qwen35-9b-q4k-m": 5680522464,
+          "qwen36-27b-q4k-m": 16817244384,
+          "qwen38-27b-q4k-m": 17106775008
+        },
+        "models": [
+          "qwen38-27b-q4k-m",
+          "qwen36-27b-q4k-m",
+          "qwen35-9b-q4k-m"
+        ],
+        "operations": 12,
+        "options": {
+          "cycles": 3,
+          "deadline_seconds": 1800,
+          "max_growth": {
+            "fds": 0,
+            "gpu_host_bytes": 134217728,
+            "rss_bytes": 134217728,
+            "vram_bytes": 67108864
+          },
+          "warmup": 1
+        },
+        "reference_cases": 36,
+        "samples": [
+          {
+            "fds": 8,
+            "gpu_host_bytes": 205844480,
+            "rss_bytes": 470880256,
+            "vram_bytes": 224645120
+          },
+          {
+            "fds": 8,
+            "gpu_host_bytes": 205844480,
+            "rss_bytes": 254521344,
+            "vram_bytes": 227614720
+          },
+          {
+            "fds": 8,
+            "gpu_host_bytes": 205844480,
+            "rss_bytes": 254058496,
+            "vram_bytes": 227581952
+          },
+          {
+            "fds": 8,
+            "gpu_host_bytes": 205844480,
+            "rss_bytes": 232763392,
+            "vram_bytes": 227655680
+          }
+        ],
+        "schema_version": 1,
+        "status": "passed",
+        "telemetry": "drm-process-resident"
+      },
+      "models": [
+        {
+          "context": 4096,
+          "diagnostics_passed": true,
+          "id": "qwen38-27b-q4k-m",
+          "passed": true,
+          "reference_agreement": {
+            "cases": [
+              {
+                "near_ties": [],
+                "tokens": 16
+              },
+              {
+                "near_ties": [],
+                "tokens": 16
+              },
+              {
+                "near_ties": [],
+                "tokens": 16
+              }
+            ],
+            "exact_tokens": 48,
+            "near_tie_tokens": 0,
+            "total_tokens": 48
+          },
+          "sha256": "7e78da5d7e3ae28d178121f58646953305f3e5bd3cb46f4a75584e8b6c6fe169"
+        },
+        {
+          "context": 4096,
+          "diagnostics_passed": true,
+          "id": "qwen36-27b-q4k-m",
+          "passed": true,
+          "reference_agreement": {
+            "cases": [
+              {
+                "near_ties": [],
+                "tokens": 16
+              },
+              {
+                "near_ties": [],
+                "tokens": 16
+              },
+              {
+                "near_ties": [],
+                "tokens": 16
+              }
+            ],
+            "exact_tokens": 48,
+            "near_tie_tokens": 0,
+            "total_tokens": 48
+          },
+          "sha256": "5ed60d0af4650a854b1755bd392f9aef4872643dc25a254bc68043fa638392a0"
+        },
+        {
+          "context": 4096,
+          "diagnostics_passed": true,
+          "id": "qwen35-9b-q4k-m",
+          "passed": true,
+          "reference_agreement": {
+            "cases": [
+              {
+                "near_ties": [],
+                "tokens": 16
+              },
+              {
+                "near_ties": [],
+                "tokens": 16
+              },
+              {
+                "near_ties": [],
+                "tokens": 16
+              }
+            ],
+            "exact_tokens": 48,
+            "near_tie_tokens": 0,
+            "total_tokens": 48
+          },
+          "sha256": "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8"
+        }
+      ],
+      "options": {
+        "greedy": true,
+        "kv_cache": "backend-default",
+        "mtp": "backend-default",
+        "parallel": 1
+      },
+      "policy_sha256": "ee1a958a3654d958ff83213a7d812e19ef227995d639ba065d9cf9a25c2a807a",
+      "profile": "rocm-rdna4",
+      "reference": {
+        "commit": "5f436dddb440a288ee5611d7d1eca564a6aca9f4",
+        "device_backend": "rocm",
+        "generation": {
+          "batch_size": 512,
+          "flash_attention": false,
+          "kv_cache": "f32",
+          "micro_batch": 1,
+          "parallel": 1
+        },
+        "library_sha256": {
+          "libggml-base.so": "01eef54c81383e0fe062bf224285243276d08e6f6d726fc7d5500f8bab26ac73",
+          "libggml-base.so.0": "01eef54c81383e0fe062bf224285243276d08e6f6d726fc7d5500f8bab26ac73",
+          "libggml-base.so.0.23.0": "01eef54c81383e0fe062bf224285243276d08e6f6d726fc7d5500f8bab26ac73",
+          "libggml-cpu.so": "b670f1fd5705dfd5b5ad75608d9abd4b906a26169cf6dbe4fc50c68589e5fdaf",
+          "libggml-cpu.so.0": "b670f1fd5705dfd5b5ad75608d9abd4b906a26169cf6dbe4fc50c68589e5fdaf",
+          "libggml-cpu.so.0.23.0": "b670f1fd5705dfd5b5ad75608d9abd4b906a26169cf6dbe4fc50c68589e5fdaf",
+          "libggml-hip.so": "6b37582b4d282b348f1c511db9b1d33951f085bc6dc1b9e6d85b54f8677bdbc1",
+          "libggml-hip.so.0": "6b37582b4d282b348f1c511db9b1d33951f085bc6dc1b9e6d85b54f8677bdbc1",
+          "libggml-hip.so.0.23.0": "6b37582b4d282b348f1c511db9b1d33951f085bc6dc1b9e6d85b54f8677bdbc1",
+          "libggml.so": "2c7777185a4507ed8bd19cac867b07ae48e6c2716c4f2fad71c2768d62919fc1",
+          "libggml.so.0": "2c7777185a4507ed8bd19cac867b07ae48e6c2716c4f2fad71c2768d62919fc1",
+          "libggml.so.0.23.0": "2c7777185a4507ed8bd19cac867b07ae48e6c2716c4f2fad71c2768d62919fc1",
+          "libllama-common.so.0": "09db23ffbcca0e7643e3f4120bbf6ddb8190ce27b8e181d9075de8be760d3f96",
+          "libllama-server-impl.so": "ffaa07e5d5e08de261bc24ec65ee14c113af839588c9e1fc5f50f6234ac19dea",
+          "libllama.so": "fbd5a551a1cae4afd6adb9c54038bbf477976c83bf9c93be1e71a2e14dcfe47c",
+          "libllama.so.0": "fbd5a551a1cae4afd6adb9c54038bbf477976c83bf9c93be1e71a2e14dcfe47c",
+          "libllama.so.0.4.0": "fbd5a551a1cae4afd6adb9c54038bbf477976c83bf9c93be1e71a2e14dcfe47c"
+        },
+        "server_sha256": "7ade43631a8d0cdd7c367f93458dad83a19d3ba087b33bde8a75ea5b720c45df",
+        "tokenizer_sha256": "baf8425b80caf1126d60300c60c6fb311c726562f735af37e17165af0339204a"
+      },
+      "rocm_kernel_reference": {
+        "cases": 305,
+        "kernel_source_sha256": "8ca932efb719e943b7a2bda4d9ed649490e6e9a979534dfb1612d7f5253b62f7",
+        "passed": true,
+        "validator_source_sha256": "39a35b4beadbe69db7e2a0b1adad17b0e4ebf56fdfb94f9ad46f65a1d4aff3f1"
+      },
+      "schema_version": 1,
+      "target": "linux-x86_64-rocm",
+      "version": "0.3.0"
+    }
+  ],
+  "schema_version": 1,
+  "status": "passed",
+  "version": "0.3.0"
+}

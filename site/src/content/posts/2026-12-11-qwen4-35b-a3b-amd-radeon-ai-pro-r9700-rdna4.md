@@ -41,9 +41,8 @@ faqs:
     answer: 'Not in the tested server runs: every response matched plain greedy decoding byte for byte. Normal verifies use the same arithmetic as single-token decode. Long drafts copied from the context verify through the prefill kernels and can resolve a near tie differently. ZINC_MTP_LOOKUP_MAX=7 keeps every verify on the exact path.'
   - question: 'Which Qwen4 GGUF does ZINC use?'
     answer: 'The managed ID qwen4-35b-a3b-q4k-m pins the ggml-org Qwen4-35B-A3B Q4_K_M, published as three split parts, plus its separate Q8_0 MTP block. zinc model pull merges the parts into one model.gguf the way llama-gguf-split --merge does, checks the SHA256, and installs mtp.gguf beside it. The download is 34.9 GB.'
-  # TODO(release): update availability when 0.3.0 ships
-  - question: 'Is Qwen4 35B-A3B in ZINC 0.2.0?'
-    answer: 'No. The v0.2.0 archives predate it. Build ZINC from main with -Dbackend=rocm on ROCm 10.2.0. The next release will include it.'
+  - question: 'Which ZINC release includes Qwen4 35B-A3B?'
+    answer: 'ZINC 0.3.0. Install its ROCm archive on ROCm 10.2.0. The v0.2.0 archives predate Qwen4.'
 ---
 
 Qwen4 35B-A3B keeps about a third of its Q4_K_M file off the GPU, on purpose. Of the 32.9 GB GGUF, 11.5 GB is an n-gram hash table, and each token reads only 16 rows of it. ZINC leaves that table in the memory-mapped file and moves the rest to the card: about 21 GB of weights, plus a 2 GB block for multi-token prediction (MTP). That split is why the model runs on the 32 GB Radeon AI PRO R9700 with a 64K context, and why it does not fit on the 16 GB RX 9070 XT.
@@ -151,18 +150,20 @@ ROCm 10.2.0, with hipBLASLt 1.5.0, fixed it on the R9700:
 - Decode stayed at 122 tok/s, and MTP output matched plain greedy decoding in 6 of 6 cases.
 - Agreement with llama.cpp stayed within the noise band.
 
-ZINC source builds and future releases now target ROCm 10.2.0. On Ubuntu 24.04, the package for the R9700 and RX 9070 series is `amdrocm-core-dev10.2-gfx1201`. If you must stay on 7.2.x, start ZINC with `TENSILE_AUTO_GSU_ALGO=1`. It selects a reduction without the garbage tiles at no measured speed cost, though rounding still varies slightly from run to run. hipBLASLt reads the variable when it loads, so set it in the environment that launches ZINC. [ROCm 10.2.0 qualification](https://github.com/zolotukhin/zinc/pull/165) · [ROCm 7.2.x note](/zinc/docs/rocm/#rocm-7-2-x)
+ZINC source builds and releases from 0.3.0 target ROCm 10.2.0. On Ubuntu 24.04, the package for the R9700 and RX 9070 series is `amdrocm-core-dev10.2-gfx1201`. If you must stay on 7.2.x, start ZINC with `TENSILE_AUTO_GSU_ALGO=1`. It selects a reduction without the garbage tiles at no measured speed cost, though rounding still varies slightly from run to run. hipBLASLt reads the variable when it loads, so set it in the environment that launches ZINC. [ROCm 10.2.0 qualification](https://github.com/zolotukhin/zinc/pull/165) · [ROCm 7.2.x note](/zinc/docs/rocm/#rocm-7-2-x)
 
 ## Run Qwen4 35B-A3B on AMD RDNA4
 
-Qwen4 35B-A3B is in ZINC builds from `main` with the ROCm backend. The v0.2.0 archives predate it, and the next release will include it. <!-- TODO(release): update availability when 0.3.0 ships --> You need a 32 GB card such as the Radeon AI PRO R9700, ROCm 10.2.0, and about 11.5 GB of free system RAM for the page cache. [ROCm prerequisites](/zinc/docs/rocm/#runtime-prerequisites)
+Qwen4 35B-A3B is in the [ZINC 0.3.0](/blog/2026-12-12-zinc-0-3-0-qwen4-35b-a3b-amd-radeon-r9700/) ROCm archive and in source builds with the ROCm backend. You need a 32 GB card such as the Radeon AI PRO R9700, ROCm 10.2.0, and about 11.5 GB of free system RAM for the page cache. [ROCm prerequisites](/zinc/docs/rocm/#runtime-prerequisites)
 
 ```bash
-git clone https://github.com/zolotukhin/zinc.git
-cd zinc
-ROCM_PATH=/opt/rocm ./scripts/zig.sh build -Dbackend=rocm -Doptimize=ReleaseFast
-./zig-out/bin/zinc model pull qwen4-35b-a3b-q4k-m
-./zig-out/bin/zinc chat --model-id qwen4-35b-a3b-q4k-m --parallel 1
+curl -fL https://github.com/zolotukhin/zinc/releases/download/v0.3.0/install.sh -o install.sh
+# Review install.sh before running it.
+ZINC_VERSION=v0.3.0 ZINC_BACKEND=rocm bash install.sh
+export PATH="$HOME/.local/bin:$PATH"
+
+zinc model pull qwen4-35b-a3b-q4k-m
+zinc chat --model-id qwen4-35b-a3b-q4k-m --parallel 1
 ```
 
 `zinc chat` starts browser chat and the OpenAI-compatible API at `http://127.0.0.1:9090/v1` together. Use `zinc serve` with the same arguments for the API alone.

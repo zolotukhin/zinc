@@ -11,21 +11,24 @@ or [manual verification](#verify-a-manual-download).
 
 ## Choose your backend
 
-[Stable 0.2.0](https://github.com/zolotukhin/zinc/releases/tag/v0.2.0)
-provides two **Linux x86_64** downloads. Each executable contains one backend.
+[Stable 0.3.0](https://github.com/zolotukhin/zinc/releases/tag/v0.3.0)
+provides one **Linux x86_64** download, for HIP / ROCm. The Vulkan download
+for Intel Arc, which also runs on AMD as the legacy path, is still
+[0.2.0](https://github.com/zolotukhin/zinc/releases/tag/v0.2.0): 0.3.0 was
+not qualified on Intel. Each executable contains one backend.
 
 | Choose                            | Qualified release hardware                       | Runtime requirements                                                                              | Interfaces                  |
 | --------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------- | --------------------------- |
-| **HIP / ROCm** (AMD RDNA)         | AMD Radeon AI PRO R9700 (`gfx1201`)              | glibc 2.39+, ROCm 10.2.0 (0.2.0 archive: 7.2.4) with HIP, hipRTC, hipBLAS and HIP/rocWMMA headers | CLI, browser chat, HTTP API |
-| **Vulkan** (Intel; legacy on AMD) | Intel Arc Pro B70 / Xe2; AMD Radeon AI PRO R9700 | glibc 2.35+, Vulkan 1.3 loader and compatible GPU driver                                          | CLI, browser chat, HTTP API |
+| **HIP / ROCm** (AMD RDNA), 0.3.0  | AMD Radeon AI PRO R9700 (`gfx1201`)              | glibc 2.39+, ROCm 10.2.0 with HIP, hipRTC, hipBLAS and HIP/rocWMMA headers | CLI, browser chat, HTTP API |
+| **Vulkan** (Intel; legacy on AMD), 0.2.0 | Intel Arc Pro B70 / Xe2; AMD Radeon AI PRO R9700 | glibc 2.35+, Vulkan 1.3 loader and compatible GPU driver                                          | CLI, browser chat, HTTP API |
 
 Vulkan archives include compiled shaders, so `glslc` is unnecessary. ROCm
 compiles kernels at runtime and still needs its development libraries and
 headers; use the [ROCm prerequisites](ROCM.md#runtime-prerequisites).
 
 These are the release's tested GPU profiles, not a promise for every card with
-the same architecture. The R9700 Vulkan row is 0.2.0's qualification; later
-releases gate AMD on HIP only, so AMD Vulkan is not release-tested. Other AMD GPUs, Metal previews and experimental CUDA
+the same architecture. Both Vulkan rows are 0.2.0's qualification; AMD
+Vulkan is no longer release-tested. Other AMD GPUs, Metal previews and experimental CUDA
 have separate [hardware and release limits](HARDWARE_REQUIREMENTS.md).
 Apple Silicon users should follow [preview or source installation](#build-from-source).
 
@@ -34,16 +37,17 @@ Apple Silicon users should follow [preview or source installation](#build-from-s
 Download the release installer and review it:
 
 ```bash
-curl -fL https://github.com/zolotukhin/zinc/releases/download/v0.2.0/install.sh -o install.sh
+curl -fL https://github.com/zolotukhin/zinc/releases/download/v0.3.0/install.sh -o install.sh
 ```
 
 For **AMD RDNA**, select the native **HIP / ROCm** archive:
 
 ```bash
-ZINC_VERSION=v0.2.0 ZINC_BACKEND=rocm bash install.sh
+ZINC_VERSION=v0.3.0 ZINC_BACKEND=rocm bash install.sh
 ```
 
-For **Intel Arc**, select the **Vulkan** archive. On AMD it is the legacy path:
+For **Intel Arc**, select the **Vulkan** archive from 0.2.0. On AMD it is the
+legacy path:
 
 ```bash
 ZINC_VERSION=v0.2.0 ZINC_BACKEND=vulkan bash install.sh
@@ -100,7 +104,7 @@ This lists models tested for the detected GPU profile and estimated to fit its
 memory. For the full catalog, use `zinc model list --all`; for scripts, use
 `zinc model list --json`.
 
-With the 0.2.0 archive on an RX 9070 XT or R9700, choose
+On an RX 9070 XT, or for a smaller download on the R9700, choose
 **Inkling 2 Mini Q4_0** when it appears in your supported list.
 
 ```bash
@@ -114,10 +118,8 @@ when it appears in that list.
 model_id=qwen35-9b-q4k-m
 ```
 
-> **Qwen4 35B-A3B needs a build from `main`.** ZINC's main model,
-> `qwen4-35b-a3b-q4k-m`, runs on HIP with a 32 GB card such as the R9700. The
-> 0.2.0 archives predate it and report `UnknownManagedModel`.
-> [Build it with `-Dbackend=rocm`](DEVELOPMENT.md#build) and follow
+> **Qwen4 35B-A3B is ZINC's main model on a 32 GB card.** The ROCm archive
+> runs `qwen4-35b-a3b-q4k-m` on cards such as the R9700; follow
 > [Qwen4 on HIP](ROCM.md#qwen4-35b-a3b). It is a 34.9 GB download with a
 > 65,536-token default context, so leave out `-c 4096` below.
 
@@ -228,13 +230,13 @@ bash install.sh --rollback
 ```
 
 The installer switches the executable and matching runtime assets together and
-keeps cached models. The v0.2.0 publication workflow verified a clean install
-from each [certified archive](/zinc/validation/release-candidate-0.2.0.json).
+keeps cached models. The v0.3.0 publication workflow verified a clean install
+from the [certified archive](/zinc/validation/release-candidate-0.3.0.json).
 
 ## Verify a manual download
 
 Download the chosen archive and `SHA256SUMS.txt` from the
-[same release](https://github.com/zolotukhin/zinc/releases/tag/v0.2.0).
+[same release](https://github.com/zolotukhin/zinc/releases/tag/v0.3.0).
 Compare the archive's `sha256sum` with its entry, then extract it into its own
 directory. Keep `bin/` and `share/` together: the Vulkan executable needs the
 matching `share/zinc/shaders/` assets.
@@ -244,13 +246,13 @@ The release also publishes `release-manifest.json`, `release-policy.json`,
 (substitute the archive you downloaded):
 
 ```bash
-gh attestation verify zinc-v0.2.0-linux-x86_64-rocm.tar.gz \
+gh attestation verify zinc-v0.3.0-linux-x86_64-rocm.tar.gz \
   --bundle provenance.jsonl --repo zolotukhin/zinc \
   --signer-workflow zolotukhin/zinc/.github/workflows/release-candidate.yml \
   --source-ref refs/heads/main --deny-self-hosted-runners
 ```
 
-The [published validation](/zinc/validation/release-candidate-0.2.0.json)
+The [published validation](/zinc/validation/release-candidate-0.3.0.json)
 records exact GPU, driver, model and context combinations. See
 [release engineering](RELEASING.md) for the publishing process.
 
