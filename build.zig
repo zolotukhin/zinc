@@ -843,7 +843,7 @@ pub fn build(b: *std.Build) void {
 
     // CPU-only chat-template check (`zig build chat-render-tool`): renders an
     // OpenAI chat request through the server's request handling and chat
-    // template, for diffing against llama-server's `/apply-template`.
+    // template, for diffing against a reference server's rendered prompt.
     const chat_render_tool_mod = createModule(b, .{
         .root_source_file = b.path("src/chat_render_tool.zig"),
         .target = target,

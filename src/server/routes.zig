@@ -1387,6 +1387,8 @@ fn logprobsRequested(value: ?std.json.Value) bool {
     return switch (v) {
         .bool => |b| b,
         .integer => |n| n > 0,
+        // Chat requests keep numbers as text (see parseChatRequest).
+        .number_string => |text| (std.fmt.parseFloat(f64, text) catch 1) > 0,
         .null => false,
         else => true,
     };
@@ -1460,6 +1462,18 @@ const ChatMessage = struct {
     tool_call_id: []const u8 = "",
 };
 
+const ChatTemplateKwargs = struct {
+    enable_thinking: ?bool = null,
+};
+
+/// The request's thinking switch: top-level `enable_thinking`, else
+/// `chat_template_kwargs.enable_thinking`, else unset (the model default).
+fn requestedThinking(body: ChatRequestBody) ?bool {
+    if (body.enable_thinking) |value| return value;
+    const kwargs = body.chat_template_kwargs orelse return null;
+    return kwargs.enable_thinking;
+}
+
 const ChatRequestBody = struct {
     model: []const u8 = "",
     session_id: []const u8 = "",
@@ -1472,6 +1486,9 @@ const ChatRequestBody = struct {
     temperature: f32 = 0.0,
     top_p: f32 = 1.0,
     enable_thinking: ?bool = null,
+    // OpenAI-compatible clients of other servers pass template switches here; the
+    // top-level `enable_thinking` wins when both are present.
+    chat_template_kwargs: ?ChatTemplateKwargs = null,
     enable_mtp: ?bool = null,
     tools: []const RequestTool = &.{},
     tool_choice: ?std.json.Value = null,
@@ -1962,6 +1979,9 @@ fn appendAssistantToolCallHistoryBlock(
 pub fn parseChatRequest(allocator: std.mem.Allocator, body: []const u8) !ParsedChatRequest {
     var parsed = try std.json.parseFromSlice(ChatRequestBody, allocator, body, .{
         .ignore_unknown_fields = true,
+        // Keep numbers in tool schemas as the client wrote them (`2.0` stays
+        // `2.0`), the way the chat templates' `tojson` prints them.
+        .parse_numbers = false,
     });
     errdefer parsed.deinit();
 
@@ -1997,7 +2017,7 @@ pub fn parseChatRequest(allocator: std.mem.Allocator, body: []const u8) !ParsedC
     // system prompt fights a thinking turn — the <think> block is exactly
     // meta-planning, and Qwen loops forever trying to satisfy both sides.
     // Skip it when thinking is enabled and the caller hasn't supplied their own.
-    const thinking_on = parsed.value.enable_thinking orelse false;
+    const thinking_on = requestedThinking(parsed.value) orelse false;
     var injected_default_system = false;
     if (!has_guiding_message and !thinking_on) {
         roles[count] = "system";
@@ -2064,7 +2084,7 @@ pub fn parseChatRequest(allocator: std.mem.Allocator, body: []const u8) !ParsedC
         .stream = parsed.value.stream,
         .temperature = parsed.value.temperature,
         .top_p = parsed.value.top_p,
-        .enable_thinking = parsed.value.enable_thinking,
+        .enable_thinking = requestedThinking(parsed.value),
         .tools = tools_out,
         .tool_choice = if (tools_enabled) parseToolChoice(parsed.value.tool_choice) else .auto,
         .stop = stop,
@@ -5030,6 +5050,8 @@ test "logprobsRequested: null and false are not requested; true and a positive c
     try std.testing.expect(!logprobsRequested(.{ .integer = 0 }));
     try std.testing.expect(logprobsRequested(.{ .bool = true }));
     try std.testing.expect(logprobsRequested(.{ .integer = 5 }));
+    try std.testing.expect(!logprobsRequested(.{ .number_string = "0" }));
+    try std.testing.expect(logprobsRequested(.{ .number_string = "5" }));
 }
 
 test "firstUnsupportedChatParam: logprobs requested is rejected" {
@@ -5905,6 +5927,36 @@ test "parseChatRequest preserves full message history" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.7), parsed.temperature, 0.0001);
     try std.testing.expectApproxEqAbs(@as(f32, 0.9), parsed.top_p, 0.0001);
     try std.testing.expectEqual(@as(?bool, true), parsed.enable_thinking);
+}
+
+test "parseChatRequest reads thinking from chat_template_kwargs; the top-level field wins" {
+    const Case = struct { body: []const u8, expected: ?bool };
+    const cases = [_]Case{
+        .{ .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{\"enable_thinking\":true,\"reasoning_effort\":\"low\"}}", .expected = true },
+        .{ .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{\"enable_thinking\":false}}", .expected = false },
+        .{ .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false,\"chat_template_kwargs\":{\"enable_thinking\":true}}", .expected = false },
+        .{ .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":null}", .expected = null },
+        .{ .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .expected = null },
+    };
+    for (cases) |case| {
+        var parsed = try parseChatRequest(std.testing.allocator, case.body);
+        defer parsed.deinit();
+        try std.testing.expectEqual(case.expected, parsed.enable_thinking);
+        // Thinking requested through the kwargs suppresses the default system turn too.
+        try std.testing.expectEqual(case.expected != true, parsed.injected_default_system);
+    }
+}
+
+test "parseChatRequest keeps tool schema numbers as the client wrote them" {
+    const body =
+        \\{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","description":"d","parameters":{"type":"object","properties":{"x":{"type":"number","minimum":2.0,"default":1e-7,"maxItems":3}}}}}]}
+    ;
+    var parsed = try parseChatRequest(std.testing.allocator, body);
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), parsed.tools.len);
+    try std.testing.expectEqualStrings(
+        \\{"type":"object","properties":{"x":{"type":"number","minimum":2.0,"default":1e-7,"maxItems":3}}}
+    , parsed.tools[0].parameters_json);
 }
 
 test "parseChatRequest prepends default system guidance when missing" {

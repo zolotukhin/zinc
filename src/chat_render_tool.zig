@@ -5,7 +5,7 @@
 //! `allocChatPrompt`), followed by `encodePrompt`. Prints one JSON object,
 //! `{"prompt": ..., "ids": [...]}`, on stderr. It loads no tensors and opens no
 //! GPU device, so it can run beside a live server and be diffed against
-//! llama-server's `/apply-template` and `/tokenize`.
+//! a reference server's rendered prompt and tokens.
 //! Usage: zinc-chat-render [--force-disable-thinking] <model.gguf> <request.json>
 //! Pass `--force-disable-thinking` for catalog models whose thinking is marked
 //! unstable; the server applies that from the catalog.
