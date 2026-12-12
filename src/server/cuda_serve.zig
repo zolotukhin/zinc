@@ -468,7 +468,12 @@ pub const ServeEngine = struct {
         self.mutex.unlock();
         const wanted = request orelse return;
         if (wanted.temperature <= candidate_sampler.min_temperature or !q.samplingSupported()) return;
-        std.debug.assert(self.sampler == null);
+        // The forward pass holds one sampler. Qwen4 serves one slot, so a
+        // second sampled request never overlaps; if one did, it decodes greedily.
+        if (self.sampler != null) {
+            log.warn("request {d}: another request is sampling; decoding greedily", .{id});
+            return;
+        }
         self.sampler = candidate_sampler.Sampler.init(self.allocator, q.d.vocab, .{
             .temperature = wanted.temperature,
             .top_p = wanted.top_p,
