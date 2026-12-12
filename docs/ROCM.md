@@ -148,6 +148,13 @@ download is 34.9 GB.
   default and keeps greedy output identical. `ZINC_MTP=0` turns drafting off;
   `ZINC_MTP_SIDECAR=off` skips loading the block. For a GGUF loaded by path,
   set `ZINC_MTP_SIDECAR` to the downloaded `mtp-Qwen4-35B-A3B-Q8_0.gguf`.
+  Drafts score only the first 65,536 token ids (frequent English and code
+  tokens) to save LM-head traffic. A request whose prompt, or first 16
+  generated tokens, is at least one-eighth other text (Chinese, Japanese,
+  Korean or Cyrillic, for example) drafts with the full vocabulary instead;
+  chat-template tokens are not counted (this needs the GGUF's token types; a
+  GGUF without them keeps the restricted head). `ZINC_MTP_DRAFT_FALLBACK=0`
+  keeps the restricted head for every request.
 - **Serving.** Qwen4 serves one slot. Past 2,051 tokens its attention layers
   switch to QSA sparse attention, which ZINC runs on the default F32 KV cache
   with hipBLAS.

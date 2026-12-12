@@ -180,6 +180,7 @@ comptime {
     _ = prefill_policy;
     _ = @import("compute/bounded_prefill.zig");
     _ = @import("compute/prompt_lookup.zig");
+    _ = @import("compute/mtp_draft_vocab.zig");
     _ = @import("server/http.zig");
     _ = @import("server/runtime.zig");
     if (builtin.is_test) {
