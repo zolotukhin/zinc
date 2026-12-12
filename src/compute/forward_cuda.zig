@@ -344,6 +344,14 @@ const LmQ4Sample = struct {
     /// The full head's logits for a token whose list overflowed, as candidates.
     host_full: []f32 = &.{},
     full: []candidate_sampler.Candidate = &.{},
+    /// The current request's list sizes, logged when it ends.
+    rows: u64 = 0,
+    listed: u64 = 0,
+    longest: u32 = 0,
+    overflows: u32 = 0,
+    /// ZINC_SAMPLE_CHECK=1: compare every list with the full head.
+    check: bool = false,
+    check_failures: u32 = 0,
 
     fn deinit(self: *LmQ4Sample, allocator: std.mem.Allocator) void {
         inline for (.{ &self.gmax, &self.tau, &self.count, &self.cand }) |b| buffer.freeBuffer(b);
@@ -8008,6 +8016,18 @@ pub const ForwardCuda = struct {
             if (!self.samplingSupported()) return error.SamplingUnsupported;
             try self.ensureLmQ4Sample();
         }
+        if (self.sampler != null and sampler == null) if (self.lmq4_sample) |*ls| {
+            if (ls.rows > 0) log.info("Sampling: {d} rows, {d:.1} candidates per row (longest {d}), {d} scored by the full head{s}", .{
+                ls.rows,                                                                                                                            @as(f64, @floatFromInt(ls.listed)) / @as(f64, @floatFromInt(ls.rows)),
+                ls.longest,                                                                                                                         ls.overflows,
+                if (!ls.check) "" else if (ls.check_failures == 0) "; every list matched the full head" else "; LISTS DIFFERED FROM THE FULL HEAD",
+            });
+            ls.rows = 0;
+            ls.listed = 0;
+            ls.longest = 0;
+            ls.overflows = 0;
+            ls.check_failures = 0;
+        };
         const previous = self.sampler;
         self.sampler = sampler;
         return previous;
@@ -8035,7 +8055,7 @@ pub const ForwardCuda = struct {
         const host_count = try buffer.allocHost(u32, mtp_max_verify);
         errdefer buffer.freeHost(host_count);
         const host_cand = try buffer.allocHost(candidate_sampler.Candidate, @as(usize, mtp_max_verify) * lmq4_sample_cap);
-        self.lmq4_sample = .{ .gmax = bufs[0], .tau = bufs[1], .count = bufs[2], .cand = bufs[3], .host_count = host_count, .host_cand = host_cand };
+        self.lmq4_sample = .{ .gmax = bufs[0], .tau = bufs[1], .count = bufs[2], .cand = bufs[3], .host_count = host_count, .host_cand = host_cand, .check = envFlag("ZINC_SAMPLE_CHECK", false) };
     }
 
     /// The sampling counterpart of lmQ4ArgmaxDispatch: pass 1 over the `T`
@@ -8086,12 +8106,52 @@ pub const ForwardCuda = struct {
         @memset(out[0..T], 0);
         for (0..T) |t| {
             const n = ls.host_count[t];
-            const token = if (n == 0 or n > lmq4_sample_cap)
-                s.draw(try self.fullHeadCandidates(x, @intCast(t)))
-            else
-                s.draw(ls.host_cand[t * lmq4_sample_cap ..][0..n]);
+            ls.rows += 1;
+            ls.listed += n;
+            ls.longest = @max(ls.longest, n);
+            const listed = ls.host_cand[t * lmq4_sample_cap ..][0..@min(n, lmq4_sample_cap)];
+            if (ls.check and n > 0 and n <= lmq4_sample_cap) try self.checkCandidates(x, @intCast(t), listed);
+            const token = if (n == 0 or n > lmq4_sample_cap) blk: {
+                ls.overflows += 1;
+                break :blk s.draw(try self.fullHeadCandidates(x, @intCast(t)));
+            } else s.draw(listed);
             out[t] = token;
             if (t >= drafts.len or token != drafts[t]) break;
+        }
+    }
+
+    /// ZINC_SAMPLE_CHECK: the list must hold, with the full head's exact
+    /// values, each of the full head's top k rows that lies within the margin
+    /// of its best (the rest are less than e^-30 as likely). Logs and counts
+    /// a list that does not.
+    fn checkCandidates(self: *ForwardCuda, x: *const CudaBuffer, t: u32, listed: []const candidate_sampler.Candidate) !void {
+        const ls = &self.lmq4_sample.?;
+        const s = self.sampler.?;
+        // Copy the list first: the full head shares no buffer with it, but
+        // sorting in place would reorder what the sampler sees.
+        const mine = try self.allocator.dupe(candidate_sampler.Candidate, listed);
+        defer self.allocator.free(mine);
+        const full = try self.fullHeadCandidates(x, t);
+        const all = try self.allocator.dupe(candidate_sampler.Candidate, full);
+        defer self.allocator.free(all);
+        const order = struct {
+            fn f(_: void, a: candidate_sampler.Candidate, b: candidate_sampler.Candidate) bool {
+                return a.value > b.value or (a.value == b.value and a.row < b.row);
+            }
+        }.f;
+        std.mem.sort(candidate_sampler.Candidate, all, {}, order);
+        std.mem.sort(candidate_sampler.Candidate, mine, {}, order);
+        const k = @min(s.params.effectiveTopK(), all.len);
+        const floor = all[0].value - s.logitMargin();
+        var required: usize = 0;
+        while (required < k and all[required].value >= floor) required += 1;
+        var ok = mine.len >= required;
+        if (ok) for (all[0..required], mine[0..required]) |a, b| {
+            if (a.row != b.row or a.value != b.value) ok = false;
+        };
+        if (!ok) {
+            ls.check_failures += 1;
+            log.err("sampling check: row {d}: a list of {d} lacks part of the full head's top {d} within the margin", .{ t, mine.len, required });
         }
     }
 
