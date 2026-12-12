@@ -436,7 +436,9 @@ fn parseCallInner(inner: []const u8, tools: []const ToolDefinition, allocator: s
     defer arena.deinit();
     const a = arena.allocator();
     if (!std.mem.startsWith(u8, inner, "<function=")) {
-        const json = std.json.parseFromSliceLeaky(std.json.Value, a, inner, .{}) catch return null;
+        // Numbers keep their text (`2.0` stays `2.0`) through history replay
+        // and into the arguments returned to the client.
+        const json = std.json.parseFromSliceLeaky(std.json.Value, a, inner, .{ .parse_numbers = false }) catch return null;
         if (json != .object) return null;
         const name = json.object.get("name") orelse return null;
         if (name != .string) return null;
@@ -487,7 +489,7 @@ fn parseCallInner(inner: []const u8, tools: []const ToolDefinition, allocator: s
                             else if (std.mem.eql(u8, scalar, "None"))
                                 .null
                             else
-                                std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch .{ .string = raw };
+                                std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{ .parse_numbers = false }) catch .{ .string = raw };
                         }
                     }
                 }
