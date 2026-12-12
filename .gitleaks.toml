@@ -16,6 +16,13 @@ regexes = [
 ]
 
 [[rules.allowlists]]
+description = "FITQ specification test vectors: per-tensor SHA256 digests in their headers"
+condition = "AND"
+paths = ['''(?:^|/)src/model/fixtures/fitq/[a-z]+\.fitq$''']
+regexTarget = "secret"
+regexes = ['''^[0-9a-f]{64}$''']
+
+[[rules.allowlists]]
 description = "These public model catalog IDs are not credentials"
 condition = "AND"
 paths = ['''(?:^|/)loops/optimize_gpu\.ts$''']
