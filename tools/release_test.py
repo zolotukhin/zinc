@@ -44,6 +44,9 @@ _launcher_spec.loader.exec_module(worker_launcher)
 # The contract tests exercise the two-archive Linux launch (ROCm plus Intel
 # Vulkan) whatever scope the next release selects; LiveReleaseScopeTest checks
 # the live config itself. The copy keeps the live models, pins and profiles.
+# Release code reads the scope only through release_lib.policy(); its direct
+# reads of config/release/targets.json hash or copy the file's bytes, which
+# the tests compare against the same live file.
 LAUNCH_SCOPE = {"targets": ["linux-x86_64-vulkan", "linux-x86_64-rocm"],
                 "gpu_profiles": ["vulkan-intel-xe2", "rocm-rdna4"]}
 _scope_patch = None
@@ -62,8 +65,10 @@ def setUpModule():
 
 
 def tearDownModule():
-    _scope_patch.stop()
-    _scope_directory.cleanup()
+    if _scope_patch is not None:
+        _scope_patch.stop()
+    if _scope_directory is not None:
+        _scope_directory.cleanup()
 
 
 class PreflightGitHub(release_preflight.GitHub):
@@ -3196,7 +3201,8 @@ class PackagedModelDiagnosticsTests(unittest.TestCase):
 class LiveReleaseScopeTest(unittest.TestCase):
     def test_live_scope_is_the_reviewed_rocm_only_launch(self):
         # 0.3.0 ships ROCm only: the Intel host that qualifies the Vulkan
-        # archive was offline. Restoring Vulkan is a reviewed scope change.
+        # archive was offline. Pinned on purpose: a scope change is a release
+        # decision, so it must edit this test in the same reviewed change.
         live = policy(ROOT / "config/release/targets.json")
         scoped = release_lib.release_policy(live)
         self.assertEqual([t["id"] for t in scoped["targets"]], ["linux-x86_64-rocm"])

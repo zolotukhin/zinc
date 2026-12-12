@@ -109,13 +109,12 @@ def validate_catalog(catalog, release_version):
             # (0.3.0 shipped ROCm alone) re-qualifies no starter profile, so
             # its catalog entry keeps the evidence of the release that did.
             profiles = [p["id"] for p in release_policy(policy())["gpu_profiles"] if model["id"] in p["models"]]
-            if not profiles:
-                continue
-            require(all(p in STARTER_CATALOG_PROFILES for p in profiles),
-                    "stable starter qualification needs an explicit catalog mapping for every selected profile")
-            required = {STARTER_CATALOG_PROFILES[p] for p in profiles}
-            require(required.issubset(catalog_tested_profiles(text, catalog)),
-                    "stable starter catalog coverage is missing selected release profiles: " + ", ".join(sorted(required)))
+            if profiles:
+                require(all(p in STARTER_CATALOG_PROFILES for p in profiles),
+                        "stable starter qualification needs an explicit catalog mapping for every selected profile")
+                required = {STARTER_CATALOG_PROFILES[p] for p in profiles}
+                require(required.issubset(catalog_tested_profiles(text, catalog)),
+                        "stable starter catalog coverage is missing selected release profiles: " + ", ".join(sorted(required)))
 
 
 def verify_remote_assets(directory, tag):
