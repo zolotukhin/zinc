@@ -3199,15 +3199,16 @@ class PackagedModelDiagnosticsTests(unittest.TestCase):
 
 
 class LiveReleaseScopeTest(unittest.TestCase):
-    def test_live_scope_is_the_reviewed_rocm_only_launch(self):
-        # 0.3.0 ships ROCm only: the Intel host that qualifies the Vulkan
-        # archive was offline. Pinned on purpose: a scope change is a release
-        # decision, so it must edit this test in the same reviewed change.
+    def test_live_scope_is_the_reviewed_two_archive_launch(self):
+        # 0.3.0 shipped ROCm only while the Intel host was offline; 0.3.1
+        # ships the Intel Vulkan archive again. Pinned on purpose: a scope
+        # change is a release decision, so it must edit this test in the same
+        # reviewed change.
         live = policy(ROOT / "config/release/targets.json")
+        self.assertEqual(live["release"], LAUNCH_SCOPE)
         scoped = release_lib.release_policy(live)
-        self.assertEqual([t["id"] for t in scoped["targets"]], ["linux-x86_64-rocm"])
-        self.assertEqual([p["id"] for p in scoped["gpu_profiles"]], ["rocm-rdna4"])
-        self.assertIn("vulkan-intel-xe2", [p["id"] for p in live["gpu_profiles"]])
+        self.assertEqual([t["id"] for t in scoped["targets"]], ["linux-x86_64-vulkan", "linux-x86_64-rocm"])
+        self.assertEqual([p["id"] for p in scoped["gpu_profiles"]], ["vulkan-intel-xe2", "rocm-rdna4"])
 
 
 if __name__ == "__main__":

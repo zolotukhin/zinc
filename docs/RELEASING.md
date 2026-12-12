@@ -2,13 +2,12 @@
 
 Linux releases qualify AMD on ROCm (Radeon AI PRO R9700) and Intel on Vulkan (Xe2). The workflow builds two release archives, certifies those exact bytes on those two hardware profiles, and promotes them after protected publication approval. The AMD Vulkan profiles (RDNA3, RDNA4, Strix Halo) remain registered as legacy, non-blocking checks; the Vulkan archive still runs on AMD as the legacy path. Metal remains an unsigned preview. The target registry, selected `release` scope, model pins and ABI requirements live in [config/release/targets.json](https://github.com/zolotukhin/zinc/blob/main/config/release/targets.json).
 
-**0.3.0 ships the ROCm archive only.** The Intel host that qualifies the Vulkan
-archive was offline when 0.3.0 was cut, so its `release` scope selects
-`linux-x86_64-rocm` and `rocm-rdna4` alone. The Intel profile stays defined;
-putting `linux-x86_64-vulkan` and `vulkan-intel-xe2` back in the scope restores
-the two-archive launch and needs a fresh candidate. Without a Vulkan profile in
-scope, publication skips the starter catalog check below, and the release notes
-leave out the Vulkan install, starter and Intel sections.
+**0.3.0 shipped the ROCm archive only**, because the Intel host that qualifies
+the Vulkan archive was offline when it was cut. Its `release` scope selected
+`linux-x86_64-rocm` and `rocm-rdna4` alone. 0.3.1 restores the two-archive
+launch. A scope without a Vulkan profile is still supported: publication then
+skips the starter catalog check below, and the release notes leave out the
+Vulkan install, starter and Intel sections.
 
 [Linux 0.3.0 is published](https://github.com/zolotukhin/zinc/releases/tag/v0.3.0)
 with Qwen4 35B-A3B on ROCm and the move to ROCm 10.2.0. The [v0.3.0 validation report](/zinc/validation/release-candidate-0.3.0.json)
