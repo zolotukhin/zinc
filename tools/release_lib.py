@@ -241,6 +241,9 @@ def policy(path=None):
     require(len(profiles) == len({p["id"] for p in profiles}) > 0, "duplicate or empty GPU policy")
     require(all(p["target"] in ids for p in profiles), "unknown GPU artifact target")
     require(all(type(p.get("legacy", False)) is bool for p in profiles), "GPU profile legacy flag must be a boolean")
+    # Optional fields are checked only when present, so a misspelled one must fail here.
+    require(all(set(p) <= {"id", "target", "family", "runner_variable", "models", "benchmark_models", "legacy"} for p in profiles),
+            "unknown GPU profile field")
     models = data["models"]
     model_ids = {m["id"] for m in models}
     require(len(model_ids) == len(models) > 0, "duplicate/empty model policy")
@@ -325,6 +328,7 @@ def release_policy(data=None):
     # roles (RDNA3, Strix Halo) legitimately skip the 27B probe.
     if "release" in data:
         backends = {t["id"]: t["backend"] for t in data["targets"]}
+        require(all(p["target"] in backends for p in selected["gpu_profiles"]), "unknown GPU artifact target")
         require(all(PREFILL_CANCELLATION_MODEL in p["models"] for p in selected["gpu_profiles"] if backends[p["target"]] == "vulkan"),
                 "release Vulkan profiles must qualify the prefill-cancellation model")
     return {**data, **selected}

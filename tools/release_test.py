@@ -1531,6 +1531,12 @@ class ReleaseTest(unittest.TestCase):
             write_json(path, changed)
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "benchmark matrix"):
                 policy(path)
+        changed = copy.deepcopy(data)
+        profile = next(p for p in changed["gpu_profiles"] if p["id"] == "vulkan-intel-xe2")
+        profile["benchmark_model"] = profile.pop("benchmark_models")
+        write_json(path, changed)
+        with self.assertRaisesRegex(ValueError, "unknown GPU profile field"):
+            policy(path)
 
     def test_preview_targets_and_hardware_cannot_replace_or_join_the_release_scope(self):
         directory, reports = self.candidate()
