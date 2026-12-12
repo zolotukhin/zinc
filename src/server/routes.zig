@@ -2130,6 +2130,31 @@ fn prepareGemmaToolHistory(parsed: *ParsedChatRequest) !void {
 
 /// SDK history is OpenAI JSON; render its assistant calls in the model's native
 /// XML dialect before tokenization so tools and follow-up results round-trip.
+/// Request shaping the chat handler applies between parsing and rendering the
+/// prompt; shared with `zinc-chat-render` so the CPU-only template check
+/// renders what the server would. Returns whether the Qwen empty-thinking
+/// scaffold is skipped. Run `prepareChatForTokenizer` afterwards.
+pub fn shapeChatRequest(
+    parsed: *ParsedChatRequest,
+    tokenizer: *const tokenizer_mod.Tokenizer,
+    is_gemma: bool,
+    force_disable_thinking: bool,
+) bool {
+    dropInjectedDefaultSystem(parsed, is_gemma or tokenizer.detectTemplateKind() == .inkling2);
+
+    // If the catalog marks this model's thinking as unstable, force-disable
+    // visible thinking but still keep the tokenizer's no-thinking generation
+    // suffix. Some Qwen thinking models stop immediately after a bare assistant
+    // header, but answer correctly after the closed <think></think> scaffold.
+    if (force_disable_thinking) parsed.enable_thinking = false;
+
+    // Tool-calling requests skip the Qwen empty-thinking scaffold so the
+    // assistant can begin directly with a <tool_call> block.
+    const skip_thinking_template = shouldSkipThinkingTemplateForRequest(parsed.tools.len, parsed.tool_choice, parsed.enable_thinking);
+    if (skip_thinking_template) parsed.enable_thinking = null;
+    return skip_thinking_template;
+}
+
 pub fn prepareChatForTokenizer(parsed: *ParsedChatRequest, tokenizer: *const tokenizer_mod.Tokenizer) !void {
     const format = tool_format.forTokenizer(tokenizer);
     if (format.native_gemma) return prepareGemmaToolHistory(parsed);
@@ -3017,22 +3042,12 @@ fn handleChatCompletions(
     const model_name = resources.display_name;
     const template_kind = tokenizer.detectTemplateKind();
     const is_inkling = template_kind == .inkling2;
-    dropInjectedDefaultSystem(&parsed, resources.model.config.architecture == .gemma or is_inkling);
-
-    // If the catalog marks this model's thinking as unstable, force-disable
-    // visible thinking but still keep the tokenizer's no-thinking generation
-    // suffix. Some Qwen thinking models stop immediately after a bare assistant
-    // header, but answer correctly after the closed <think></think> scaffold.
-    const force_disable_thinking = shouldForceDisableThinking(resources.managed_id, resources.model_path, resources.display_name);
-    if (force_disable_thinking) {
-        parsed.enable_thinking = false;
-    }
-    // Tool-calling requests skip the Qwen empty-thinking scaffold so the
-    // assistant can begin directly with a <tool_call> block.
-    const skip_thinking_template = shouldSkipThinkingTemplateForRequest(parsed.tools.len, parsed.tool_choice, parsed.enable_thinking);
-    if (skip_thinking_template) {
-        parsed.enable_thinking = null;
-    }
+    const skip_thinking_template = shapeChatRequest(
+        &parsed,
+        tokenizer,
+        resources.model.config.architecture == .gemma,
+        shouldForceDisableThinking(resources.managed_id, resources.model_path, resources.display_name),
+    );
     if (comptime !runtime.supports_sampling_controls) {
         if (parsed.temperature > 0.0001 or parsed.top_p < 0.9999) {
             try conn.sendError(400, "invalid_request_error", "Metal server currently supports greedy decoding only (temperature=0, top_p=1)");
