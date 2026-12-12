@@ -15,6 +15,7 @@ the highest-impact remaining work. This doc designs the replacement.
 ## llama.cpp's MMQ — what they do right + what they leave on the table
 
 ### What they do right (we must match)
+
 - **Q8_1 activation**: quantize fp32 → Q8_1 (1 byte/elem) before the GEMM → halves
   activation DRAM traffic vs fp16
 - **Fused dequant**: Q4_K block unpacked in registers per `mma.sync` call — no
@@ -26,14 +27,14 @@ the highest-impact remaining work. This doc designs the replacement.
 
 ### What they leave on the table (our edge)
 
-| Gap | llama.cpp | ZINC v2 improvement | Expected gain |
-|-----|-----------|---------------------|---------------|
-| **Pipeline depth** | Manual 2-stage with `__syncthreads` | **cp.async 3-stage** (overlap load+dequant+compute, no sync between stages) | +10-15% (hides ~33% more latency) |
-| **Activation quant** | Separate `quantize_mmq_q8_1_cuda` kernel (extra DRAM round-trip: read fp32, write Q8_1, read Q8_1) | **Fuse fp32→Q8_1 into the GEMM pipeline** (quantize in shared mem during cp.async load) | +5-10% (eliminates one full activation DRAM pass) |
-| **Adaptive activation format** | Always Q8_1 | **fp16 at large T** (compute-bound, skip quant overhead); **Q8_1 at small T** (bandwidth-bound, halve traffic) | +5-10% at T≥1024 |
-| **Weight in shared mem** | Q4_K blocks → dequant in registers per mma | **Dequant Q4_K→fp16 in shared mem once** (during cp.async stage), then `ldmatrix` from fp16 — cleaner pipeline separation | +5% (fewer per-mma register ops) |
-| **MoE expert routing** | Same MMQ kernel with `ids` (gather into Q8_1) | **Persistent kernel** processes expert buckets sequentially — expert weight stays in shared mem across all its tokens (zero re-read) | +15-20% on MoE models |
-| **Stream-K fixup** | Extra fixup kernel + atomic buffer | **Persistent CTAs with atomic work queue** — no fixup, simpler dispatch | +2-3% (no fixup overhead) |
+| Gap                            | llama.cpp                                                                                          | ZINC v2 improvement                                                                                                                  | Expected gain                                     |
+| ------------------------------ | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------- |
+| **Pipeline depth**             | Manual 2-stage with `__syncthreads`                                                                | **cp.async 3-stage** (overlap load+dequant+compute, no sync between stages)                                                          | +10-15% (hides ~33% more latency)                 |
+| **Activation quant**           | Separate `quantize_mmq_q8_1_cuda` kernel (extra DRAM round-trip: read fp32, write Q8_1, read Q8_1) | **Fuse fp32→Q8_1 into the GEMM pipeline** (quantize in shared mem during cp.async load)                                              | +5-10% (eliminates one full activation DRAM pass) |
+| **Adaptive activation format** | Always Q8_1                                                                                        | **fp16 at large T** (compute-bound, skip quant overhead); **Q8_1 at small T** (bandwidth-bound, halve traffic)                       | +5-10% at T≥1024                                  |
+| **Weight in shared mem**       | Q4_K blocks → dequant in registers per mma                                                         | **Dequant Q4_K→fp16 in shared mem once** (during cp.async stage), then `ldmatrix` from fp16 — cleaner pipeline separation            | +5% (fewer per-mma register ops)                  |
+| **MoE expert routing**         | Same MMQ kernel with `ids` (gather into Q8_1)                                                      | **Persistent kernel** processes expert buckets sequentially — expert weight stays in shared mem across all its tokens (zero re-read) | +15-20% on MoE models                             |
+| **Stream-K fixup**             | Extra fixup kernel + atomic buffer                                                                 | **Persistent CTAs with atomic work queue** — no fixup, simpler dispatch                                                              | +2-3% (no fixup overhead)                         |
 
 **Expected combined:** +42-73% over llama.cpp's MMQ kernel throughput. Even taking
 the conservative half: **+20-35% over llama.cpp end-to-end prefill** (non-GEMM
@@ -41,12 +42,13 @@ overhead caps the kernel speedup translation).
 
 ## Hardware targets
 
-| GPU | SMs | sm_ | TC TFLOPS (fp16) | DRAM GB/s | L2 (MB) | Shared/SM | cp.async | TMA |
-|-----|-----|-----|-------------------|-----------|---------|-----------|----------|-----|
-| RTX 4090 | 128 | 8.9 | 82.6 (f32 acc) / 165.2 (f16 acc) | 1008 | 72 | 100 KB | ✅ | ❌ |
-| RTX 5090 | ~170 | 12.0 | ~210 (est, fp16) | ~1792 | ~96 | 228 KB | ✅ | ✅ |
+| GPU      | SMs  | sm_  | TC TFLOPS (fp16)                 | DRAM GB/s | L2 (MB) | Shared/SM | cp.async | TMA |
+| -------- | ---- | ---- | -------------------------------- | --------- | ------- | --------- | -------- | --- |
+| RTX 4090 | 128  | 8.9  | 82.6 (f32 acc) / 165.2 (f16 acc) | 1008      | 72      | 100 KB    | ✅       | ❌  |
+| RTX 5090 | ~170 | 12.0 | ~210 (est, fp16)                 | ~1792     | ~96     | 228 KB    | ✅       | ✅  |
 
 **Compute/bandwidth ratio (roofline):**
+
 - 4090: 82.6T / 1008G = **82 ops/byte** → compute-bound at AI > 82
   (i.e., T > ~23 for Q4_K at 0.5625 bytes/elem)
 - 5090: ~210T / 1792G = **117 ops/byte** → compute-bound at AI > 117
@@ -59,6 +61,7 @@ prefill), it's bandwidth-bound and Q8_1 activation matters most.
 ## Kernel architecture
 
 ### Tile layout
+
 ```
 Block tile:  [BM=128, BN=128, BK=32]  (M=weight rows, N=tokens, K=inner)
 Warps:       8 warps × 32 threads = 256 threads/CTA
@@ -69,6 +72,7 @@ K-loop:      process BK=32 per inner iteration, pipeline 3 stages
 ```
 
 ### 3-stage cp.async pipeline
+
 ```
 Stage 0: cp.async load Q4_K weight [128, 32] + fp32 activation [128, 32] → buf[0]
 Stage 1: cp.async load → buf[1], while: dequant buf[0] Q4_K→fp16 in shared mem,
@@ -79,11 +83,13 @@ Steady:  compute on buf[k], dequant/quant buf[k-1], load buf[k-2]
 ```
 
 Shared memory budget per CTA:
+
 - 3 × weight fp16 [128, 32] = 3 × 8 KB = 24 KB
 - 3 × activation fp16 [128, 32] = 3 × 8 KB = 24 KB (or Q8_1: 12 KB)
 - Total: 48 KB (fp16 act) or 36 KB (Q8_1 act) → **3 CTAs/SM** on 4090 (100 KB)
 
 ### Adaptive activation format
+
 ```
 if T >= COMPUTE_BOUND_T (64):  // compute-bound → skip quant overhead
     activation_format = FP16    // read fp32 from DRAM, f32→f16 in shared, mma(fp16,fp16)
@@ -96,6 +102,7 @@ memory staging format differs (fp16 direct vs Q8_1→fp16 dequant). The Q8_1 pat
 trades a per-block scale multiply for halved DRAM reads.
 
 ### Persistent kernel + atomic work queue
+
 ```
 __global__ void mmq_v2_kernel(...) {
     // Each CTA persists, claims (M_tile, N_tile) from atomic counter
@@ -116,6 +123,7 @@ work queue entries are `(expert_id, m_tile, n_tile)` so an expert's weight stays
 L1/L2-resident as consecutive tiles are processed.
 
 ### MoE routing (fused gather)
+
 For `mul_mat_id` (MoE), the activation is already gathered by expert in the Q8_1
 quantization pass (same as llama.cpp's `ids`). The persistent kernel processes
 entries `(expert, m_tile, n_tile)` — the expert's weight slice [BM, K] is loaded
@@ -125,20 +133,24 @@ key MoE win: **each expert weight read ~once** instead of once-per-token.
 ## Implementation milestones
 
 ### M0 — Microbench harness ✅
+
 Isolated GEMM benchmark: allocate Q4_K [M, K] + fp32 [K, T], run kernel, measure
 TFLOPS + GB/s. Compare vs cuBLAS + dequant round-trip.
 
 ### M1 — Baseline wmma kernel ✅ (14.6 TFLOPS, 16% of cuBLAS)
+
 64×64 tile, BK=32, 4 warps, no bank-conflict padding. Naive per-element dequant.
 Bottleneck: 8% occupancy (misdiagnosed as ALU-bound; actually shared mem exceeded
 48KB limit in later BK=256 attempt).
 
 ### M2 — Parity with dequant+cuBLAS ✅ (92→136 TFLOPS)
+
 Fixes: WSTRIDE=36 (bank-conflict-free), 9.2 KB shared (4 CTAs/SM, 33% occupancy).
 **Key result:** matches dequant+cuBLAS exactly at all T values. The fused kernel
 does the same DRAM traffic, so parity is expected without traffic reduction.
 
 ### M3 — Warp specialization ✅ (experiment, no gain over M2)
+
 Tried producer-consumer split (4 warps dequant + 4 warps mma, double-buffered).
 **Finding:** no improvement. The GPU's warp scheduler already overlaps ALU and TC
 across warps naturally — explicit warp specialization adds thread/sync overhead
@@ -150,6 +162,7 @@ Tried `__launch_bounds__(128, 8)` (64 regs, 67% occupancy): also no gain. The
 grid provides only 4 CTAs/SM regardless, so extra register headroom is unused.
 
 **Conclusion:** to BEAT dequant+cuBLAS, must either:
+
 1. **Reduce DRAM traffic** — Q8_1 activation (halve activation reads, the llama.cpp approach)
 2. **Reduce dequant ALU** — vectorized byte access (uint32 loads), lookup table, or process
    both nibble halves per byte read
@@ -157,6 +170,7 @@ grid provides only 4 CTAs/SM regardless, so extra register headroom is unused.
    instructions per TC operation
 
 ### M4 — Q8_1 activation quantization (next)
+
 Quantize fp32 activation to Q8_1 (1 byte/elem) before the GEMM. At bandwidth-bound
 sizes (T<256), this halves the activation DRAM traffic. Requires a fast quantization
 pre-pass + Q8_1→fp16 dequant in the GEMM inner loop. This is how llama.cpp achieves
@@ -164,15 +178,19 @@ its edge over cuBLAS+dequant."
 **Gate:** must match cuBLAS+dequant throughput before adding complexity.
 
 ### M2 — cp.async 3-stage pipeline
+
 Add the 3-stage pipeline. **Gate:** must beat M1 by ≥10%.
 
 ### M3 — Fused fp32→Q8_1 activation quant
+
 Quantize activation in the pipeline. **Gate:** must beat M2 at T<256 by ≥5%.
 
 ### M4 — Persistent kernel + MoE fusion
+
 Replace grid dispatch with persistent CTAs. Fuse MoE expert routing.
 
 ### M5 — Integrate into forward_cuda.zig
+
 Wire into `gemmDispatchPrefill`, gated by env (`ZINC_MMQ_V2=1`), default-on after
 validation.
 
@@ -191,6 +209,7 @@ maximized by the GPU's warp scheduler. The remaining levers are:
    Now viable with the bank-conflict-free layout. Expected: +5%.
 
 ## Correctness gate
+
 - `validate_catalog.sh` 5/5 (fp16 TC is token-tolerance, not bit-identical — that's OK)
 - Reference: compare kernel output vs CPU dequant + fp32 matmul (max abs diff < 0.1)
 - GEN_IDS: bit-identical ON vs OFF for fp16 path (reduction-order tolerance for tokens)

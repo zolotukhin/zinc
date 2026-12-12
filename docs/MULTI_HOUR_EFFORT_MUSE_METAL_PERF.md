@@ -15,13 +15,13 @@ the batched prefill is validated byte-identical vs the per-token path
 
 ## Progress
 
-| stage | prefill t/s | decode t/s | note |
-|---|--:|--:|---|
-| correctness only (baseline) | 12.8 | 11.9 | generic per-token path |
-| + decode cmd grouping (`36109d3c`) | 16.6 | 16.7 | math-identical; 52 layers → ~1 cmd buffer |
-| + Q6_K fast kernel (cycle 1, `1ed6407d`) | 22.2 | 20.5 | math-identical; down-proj was #1 slow kernel |
-| + batched prefill (cycle 2-3, `239155c8`) | **125-153** | 20-22 | layer-major GEMM; weights read once/prompt |
-| **reference (llama.cpp)** | **76.5** | **29.3** | target |
+| stage                                     | prefill t/s | decode t/s | note                                         |
+| ----------------------------------------- | ----------: | ---------: | -------------------------------------------- |
+| correctness only (baseline)               |        12.8 |       11.9 | generic per-token path                       |
+| + decode cmd grouping (`36109d3c`)        |        16.6 |       16.7 | math-identical; 52 layers → ~1 cmd buffer    |
+| + Q6_K fast kernel (cycle 1, `1ed6407d`)  |        22.2 |       20.5 | math-identical; down-proj was #1 slow kernel |
+| + batched prefill (cycle 2-3, `239155c8`) | **125-153** |      20-22 | layer-major GEMM; weights read once/prompt   |
+| **reference (llama.cpp)**                 |    **76.5** |   **29.3** | target                                       |
 
 Prefill now **exceeds** the reference ~2× on batchable prompts (125 t/s @27 tok, 153 t/s
 @54 tok; short <~8-token prompts stay on the per-token path, where there's little to gain).
@@ -36,7 +36,7 @@ Decode ≈ 75% of reference. Net vs the correctness-only baseline: **prefill ~12
   - Q6_K down/KV was on the legacy SPIRV-Cross `dmmv_q6k` → cycle 1 routed it to the fast
     `dmmv_q6k_llama` port.
   - Remaining decode gap = per-layer non-matmul overhead (~20%/step) + Q6_K's ~1.4× bytes.
-- **Prefill was 100% token-major-replay** (weights re-read once *per token*) → cycle 2-3
+- **Prefill was 100% token-major-replay** (weights re-read once _per token_) → cycle 2-3
   routed it to the layer-major batched GEMM path.
 
 ## Cycle log
@@ -49,7 +49,7 @@ Decode ≈ 75% of reference. Net vs the correctness-only baseline: **prefill ~12
   `canUseMuseGlimmerBatchedPrefill` (admits the per-layer attn_gate / QK-norm / post-norms /
   SWA+NoPE the generic gate bars), the weightless embed norm in the batched embed load, the
   per-layer NoPE/window conditioning, and the attention gate (project sigmoid gate into
-  scratch.gate before flash, apply after — mirrors the Qwen route-packed path). *Gotcha:*
+  scratch.gate before flash, apply after — mirrors the Qwen route-packed path). _Gotcha:_
   first cut projected the gate into scratch.q AFTER flash → WAR hazard vs flash's read of
   scratch.q → visibly wrong tokens; fixed by projecting into scratch.gate before flash.
   Also had to drop the lm_head batched-GEMM-quant gate (muse lm_head is Q5_K but the batched
@@ -60,7 +60,7 @@ Decode ≈ 75% of reference. Net vs the correctness-only baseline: **prefill ~12
 
 Clean profile at 22.5 tok/s: 1 command buffer/token (grouping optimal), ~732 dispatches +
 523 barriers/step, ~15 GiB/token weights at ~378 GB/s effective vs the reference's ~470.
-The FFN matmul *kernels* already run at the reference-style ~440 GB/s (per the
+The FFN matmul _kernels_ already run at the reference-style ~440 GB/s (per the
 `dmmv_q4k` base-kernel note). The ~6 ms/step gap is per-layer non-matmul latency, but it is
 **hidden by the concurrent encoder**, not exposed as extra dispatches.
 
@@ -103,6 +103,7 @@ of N** — 192.6 ms @ N=2, 192.9 ms @ N=3, 195.9 ms @ N=8. The batched GEMM read
 model at only **~78 GB/s** vs decode's matvec **~349 GB/s** — the fixed cost is that
 bandwidth inefficiency at small N (the GEMM's large-N tiling wastes bandwidth for a handful
 of columns). Consequences:
+
 - Break-even ≈ 193/44 ≈ **4.4 accepted tokens/verify**. Copy-heavy (7/verify) → 1.56×
   (35.5 vs 22.7 tok/s); short-repeat/open-ended fall below it → the EMA gate keeps them on
   the per-token path (neutral).
@@ -112,6 +113,7 @@ of columns). Consequences:
 ## cycle 6 — verify kernel dead end + runtime break-even gate (`11ff18f1`)
 
 Attempted the "bandwidth-efficient small-N matvec" lever and it's a **DEAD END** (measured):
+
 - Wrote a dense Q4_K multi-column matvec (`dmmv_q4k_cols.metal`, adapted from moe_cols) to
   replace gemm_q4k at small N. **Slower: 233 vs 196 ms.** Scalar float dots lose to gemm's
   hardware simdgroup matrix units. Reverted.
@@ -123,6 +125,7 @@ Attempted the "bandwidth-efficient small-N matvec" lever and it's a **DEAD END**
   **filling that 32-col tile** with longer accepted drafts, not a new kernel.
 
 Two shipped changes from that:
+
 1. **Full-tile drafting** — drop the adaptive draft-cap (it was throttling on a false
    "cost scales with N" premise); always draft the tile width (ceiling 24→31). Long verbatim
    copies now amortize the fixed verify cost immediately.
@@ -138,9 +141,10 @@ Two shipped changes from that:
 
 Overnight re-diagnosis at LOW load (2.7–4.7, not the earlier ~12) with isolated microbenches
 settled the "where is the gap" question:
+
 - **Matmuls are at hardware peak.** dmmv microbench at Muse's exact shapes: attn/ffn Q4_K
   matvecs 497–527 GB/s (91–96% of M4 Max 546), Q6_K down 465 (85%). gemm_q4k prefill 12.2
-  TFLOP/s at every Muse shape. Recomputing llama's pp256 with the *matmul'd* param count
+  TFLOP/s at every Muse shape. Recomputing llama's pp256 with the _matmul'd_ param count
   (27.85B − 1.34B embed − 1.34B lm-head) gives **12.2 TFLOP/s = exactly ZINC's GEMM ceiling** —
   llama is at the ceiling, ZINC prefill is ~10.2 (≈17% exposed overhead).
 - **The decode graph is already tight:** both epilogues are fused (attn: post_attn_norm +
@@ -154,6 +158,7 @@ single threadgroup whose two sequential reductions underutilize the core's laten
 is vec4-aligned and fits the existing **1024-thread** `post_norm_residual_rms_norm_wide`
 kernel's MAX_VEC_PER_THREAD=2 register cache exactly, so route Muse's n=6656 tail through it
 (was gated to Gemma n=5376 only — a one-condition gate change at `dispatchPostNormResidualRmsNormOnCmd`).
+
 - **decode 24.09 → 25.40 tok/s (+5.4%)** short ctx, **23.68 → 24.6 (+3.9%)** at 256 ctx.
 - Greedy byte-identical; batched==per-token byte-identical; factual gate (Paris/Fe/oxygen) intact.
 - 9× my pre-estimate — the single-threadgroup reductions were a real bottleneck, not sub-noise.
@@ -165,6 +170,7 @@ Prefill still does 5 SEPARATE `rms_norm_mul`/layer (262 calls @257-tok) instead 
 epilogue decode uses — a possible (marginal ~1-2%, risky) prefill lever, deferred.
 
 ## Remaining levers (next)
+
 - **Decode context drop:** 25.4 short → 24.6 @256 ctx (llama flat). ~1.3 ms/tok over 256 ctx is
   the scalar decode-flash per-key overhead (NOT KV bytes — KV read is ~0.07 ms/tok). Not
   byte-identical to touch (softmax order). Fixing it → ~+3% at benchmark ctx.
@@ -184,6 +190,7 @@ pipe), gated on post_attn_norm_present. **Byte-identical (batched==per-token), d
 onto the per-token path's exact math (a genuine simplification).
 
 **DEAD ENDS this cycle (tested, reverted — do not re-litigate):**
+
 - **Prefill FFN-tail fusion** (post_ffn_norm+residual+next-norm, incl. the full option-A that
   skips the top-of-loop input norm + final norm via cross-layer scratch.norm reuse): byte-
   identical, removed 104 MORE barriers (dispatch 1044→940), but **prefill stayed at 204 —
@@ -193,13 +200,14 @@ onto the per-token path's exact math (a genuine simplification).
   barriers beyond the first (attn) fusion buys nothing. Reverted (complexity w/o benefit).
 - **lm-head Q5_K native rows_per_wg 8→16** (512-thread WG): 25.41→25.44, noise. The lm-head is
   weight-bandwidth-bound (~360 GB/s); rows_per_wg only amortizes the tiny shared input cache.
-  A real lm-head win needs a better Q5_K *weight-read* pattern (the 176-byte block qh/qs are
+  A real lm-head win needs a better Q5_K _weight-read_ pattern (the 176-byte block qh/qs are
   strided), not a config change. Reverted.
 - **QK-norm widening:** N/A — `rope_qk_norm_inplace` is already well-parallelized (34 head-
   threadgroups × 64 thr, head_dim=128 reduction). The wide-norm gift was UNIQUE to the 6656-wide
   single-threadgroup epilogue reduction.
 
 ## Standing after cycles 7-8 (M4 Max, Q4_K_M, low load)
+
 - **decode 25.4 short / 24.6 @257ctx** vs llama tg48 **26.6** → gap ~4.5% short, ~7.5% @ctx (was ~10%).
 - **prefill ~202** vs llama pp256 **242** → ~17% (GEMM-capped; unmoved by fusion).
 - Net cycle 7-8: decode +5.4% short / +3.9% @ctx, prefill +2%. Both byte-identical, on main.
@@ -207,6 +215,7 @@ onto the per-token path's exact math (a genuine simplification).
 ## cycle 9 — MEASUREMENT-FAIRNESS CORRECTION (the "17%/10%" gaps were partly artifacts)
 
 Two comparison errors were inflating the perceived gaps:
+
 1. **Prefill N-tile quantization.** The gemm_q4k column tile is 32 wide, so N-not-a-multiple-of-32
    wastes the last tile. **llama is EQUALLY sensitive:** llama pp256=242 but **pp257=216 (−11%)**,
    pp288=241 but pp289=219. My ZINC prefill test used a 257-289 token prompt vs llama-bench's clean
@@ -245,10 +254,12 @@ same shape as the in-tree `dmmv_q6k_llama`. Uniform per-simdgroup bounds guard �
 Routed the Q5_K dmmv to it. **Isolated 188 → 373 GB/s (~2×)**; lm-head ~4.9 → ~2.5 ms/token.
 
 **Result (M4 Max, Q4_K_M, low load):**
-| | before cyc10 | after cyc10 | llama |
-|---|--:|--:|--:|
-| decode short ctx | 26.06 | **28.08** | 26.69 |
-| decode @256 ctx | 24.9 | **26.54** | 26.57 |
+
+|                  | before cyc10 | after cyc10 | llama |
+| ---------------- | -----------: | ----------: | ----: |
+| decode short ctx |        26.06 |   **28.08** | 26.69 |
+| decode @256 ctx  |         24.9 |   **26.54** | 26.57 |
+
 - **ZINC decode BEATS llama at the benchmark: +5.2% short-ctx, tied @256.** Greedy byte-identical
   to prior output on factual/long prompts; batched==per-token. This flipped decode from ~4.5%
   BEHIND to ~5% AHEAD.
@@ -261,6 +272,7 @@ Follow-up headroom: the Q6_K llama port hits 465 GB/s via vectorized/packed-load
 ~450 for more decode margin. Deferred (decode already wins).
 
 ## Highest-EV remaining levers (all NON-trivial — need review, not blind commits)
+
 - **f16 KV cache + flash_attn_f16 (biggest decode lever):** ZINC has only f32 + Q8 KV/flash; llama
   uses f16. The decode **context drop** (25.4 short→24.6 @257ctx; llama is FLAT) is the scalar
   decode-flash per-key f32 compute (NOT KV bytes — those are ~0.07 ms/tok). f16 halves flash
