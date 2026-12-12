@@ -35,9 +35,8 @@ llama.cpp's, so the [benchmarks](https://zolotukhin.ai/zinc/benchmarks/#rdna-roc
 give those drafting-on rows no ratio.
 
 Qwen4 runs on the [ZINC 0.3.0 ROCm archive](#install-stable-linux) and on
-source builds with `-Dbackend=rocm`. The
-managed download is 34.9 GB: three upstream parts merged into one GGUF as they
-arrive, plus the 2 GB MTP block.
+source builds with `-Dbackend=rocm`. The managed download is 34.9 GB: three
+upstream parts merged into one GGUF as they arrive, plus the 2 GB MTP block.
 
 ```bash
 zinc model pull qwen4-35b-a3b-q4k-m
