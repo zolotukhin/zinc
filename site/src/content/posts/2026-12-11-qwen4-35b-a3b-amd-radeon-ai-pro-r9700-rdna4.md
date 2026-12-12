@@ -36,7 +36,7 @@ faqs:
   - question: 'How much VRAM does Qwen4 35B-A3B need?'
     answer: 'Plan for a 32 GB card such as the Radeon AI PRO R9700. ZINC keeps the 11.5 GB n-gram table in the memory-mapped file, so leave that much system RAM for the page cache. At the default 65,536-token context, a 59,236-token prompt peaked at 30.5 GiB of the 31.9 GiB the R9700 reports. With -c 131072, a 126,931-token prompt recalled a passphrase at a 31.6 GiB peak, and prompts processed 15 to 17% slower because less memory is left for cached F16 weights. A 262,144-token window does not fit.'
   - question: 'How fast is Qwen4 35B-A3B on the Radeon AI PRO R9700?'
-    answer: 'In the December 11 benchmark on ROCm 10.2.0 with drafting off, ZINC decoded at 120.4 to 121.2 tok/s against 68.4 to 68.9 tok/s for llama.cpp 2ce91a90 on the same GGUF, and processed four short prompts 2.9 to 3.3 times faster. With MTP drafting, a development build reached 230 tok/s on a coding prompt with the same text as plain greedy decoding.'
+    answer: 'In the December 12 benchmark of ZINC 0.3.0 on ROCm 10.2.0 with drafting off, ZINC decoded at 121.1 to 122.0 tok/s against 70.3 to 70.8 tok/s for llama.cpp 2ce91a90 on the same GGUF, and processed four short prompts 2.5 to 2.9 times faster. With each engine drafting 3 tokens from the MTP block, ZINC decoded at 171 to 198 tok/s against 116 to 129, with the same text as its plain greedy decoding. A development build reached 230 tok/s on a coding prompt.'
   - question: 'Does MTP speculative decoding change Qwen4 output in ZINC?'
     answer: 'Not in the tested server runs: every response matched plain greedy decoding byte for byte. Normal verifies use the same arithmetic as single-token decode. Long drafts copied from the context verify through the prefill kernels and can resolve a near tie differently. ZINC_MTP_LOOKUP_MAX=7 keeps every verify on the exact path.'
   - question: 'Which Qwen4 GGUF does ZINC use?'
@@ -48,22 +48,24 @@ faqs:
 
 Qwen4 35B-A3B keeps about a third of its Q4_K_M file off the GPU, on purpose. Of the 32.9 GB GGUF, 11.5 GB is an n-gram hash table, and each token reads only 16 rows of it. ZINC leaves that table in the memory-mapped file and moves the rest to the card: about 21 GB of weights, plus a 2 GB block for multi-token prediction (MTP). That split is why the model runs on the 32 GB Radeon AI PRO R9700 with a 64K context, and why it does not fit on the 16 GB RX 9070 XT.
 
-On December 11 we benchmarked it on the R9700 under ROCm 10.2.0 with speculative decoding off in both engines. ZINC's HIP/ROCm backend decoded at **120.4–121.2 tok/s** against **68.4–68.9 tok/s** for llama.cpp's HIP build on the same GGUF, and processed four short benchmark prompts 2.9–3.3× faster. With the model's own MTP block drafting tokens, a development build reached **230 tok/s** on a coding prompt, with the same text as plain greedy decoding.
+On December 12 we benchmarked ZINC 0.3.0 on the R9700 under ROCm 10.2.0 with speculative decoding off in both engines. ZINC's HIP/ROCm backend decoded at **121.1–122.0 tok/s** against **70.3–70.8 tok/s** for llama.cpp's HIP build on the same GGUF, and processed four short benchmark prompts 2.5–2.9× faster. With the model's own MTP block drafting tokens, a development build reached **230 tok/s** on a coding prompt, with the same text as plain greedy decoding.
 
 Below is how it got there, including a rare wrong answer that turned out to be a ROCm library bug. To run it now, skip to [the commands](#run-qwen4-35b-a3b-on-amd-rdna4).
 
 ## Qwen4 35B-A3B against llama.cpp on the R9700
 
-Each cell shows the median **prefill / decode** in tokens per second from three measured requests after one warmup. Both engines ran as reusable single-slot servers on the same Radeon AI PRO R9700 (32 GB, 576 GB/s) with the same Q4_K_M file, an F32 KV cache, a 4,096-token context, and drafting off. The baseline is llama.cpp master 2ce91a90 built for HIP; both ran on ROCm 10.2.0. [Benchmark dashboard](/zinc/benchmarks/#rdna-rocm) · [llama.cpp source](https://github.com/ggml-org/llama.cpp/commit/2ce91a907516f72be176f3bd9eb39a578b033060) · [ZINC source](https://github.com/zolotukhin/zinc/commit/10a53dfdb40fb0d625edc467dc644e0828ee4a39)
+Each cell shows the median **prefill / decode** in tokens per second from three measured requests after one warmup. Both engines ran as reusable single-slot servers on the same Radeon AI PRO R9700 (32 GB, 576 GB/s) with the same Q4_K_M file, an F32 KV cache, a 4,096-token context, and drafting off. The baseline is llama.cpp master 2ce91a90 built for HIP; both ran on ROCm 10.2.0. These December 12 figures replace a December 11 run that shared the host's CPU with other jobs, which had cut llama.cpp's Qwen4 prompt rates by 13–16%. [Benchmark dashboard](/zinc/benchmarks/#rdna-rocm) · [llama.cpp source](https://github.com/ggml-org/llama.cpp/commit/2ce91a907516f72be176f3bd9eb39a578b033060) · [ZINC 0.3.0 source](https://github.com/zolotukhin/zinc/commit/40933f72c49b6536c77063e65ec8d3f957bac9d5)
 
 | Workload          | Prompt → output tokens |       ZINC ROCm | llama.cpp ROCm | ZINC decode lead |
 | ----------------- | ---------------------: | --------------: | -------------: | ---------------: |
-| Quick Chat        |                69 → 96 | 1,805.9 / 121.2 |   554.4 / 68.9 |           +76.0% |
-| Coding Review     |              194 → 160 | 3,442.6 / 121.0 | 1,201.8 / 68.4 |           +76.9% |
-| Incident Context  |              360 → 128 | 4,740.4 / 120.4 | 1,451.5 / 68.6 |           +75.6% |
-| Long Coding Draft |               91 → 256 | 2,213.8 / 121.0 |   687.4 / 68.6 |           +76.3% |
+| Quick Chat        |                69 → 96 | 1,811.0 / 121.5 |   656.5 / 70.8 |           +71.7% |
+| Coding Review     |              194 → 160 | 3,469.9 / 121.7 | 1,393.9 / 70.4 |           +72.9% |
+| Incident Context  |              360 → 128 | 4,797.8 / 121.1 | 1,662.0 / 70.3 |           +72.1% |
+| Long Coding Draft |               91 → 256 | 2,217.9 / 122.0 |   820.2 / 70.7 |           +72.6% |
 
-The Quick Chat request took 0.83 s end to end in ZINC and 1.51 s in llama.cpp. These prompts are short, so their prefill rates sit far below the long-prompt figures later in this post: ZINC finished the 69-token prompt in about 38 ms.
+The Quick Chat request took 0.83 s end to end in ZINC and 1.45 s in llama.cpp. These prompts are short, so their prefill rates sit far below the long-prompt figures later in this post: ZINC finished the 69-token prompt in about 38 ms.
+
+With drafting on, each engine's MTP head drafted 3 tokens per step from the same Q8_0 MTP block, which llama.cpp loads as its draft model. ZINC decoded these four requests at 170.8, 198.3, 175.3 and 197.4 tok/s, and llama.cpp at 115.8, 119.4, 116.3 and 129.3. ZINC's text was byte-identical to its drafting-off output on all four; llama.cpp's changed on all four, so the dashboard gives those rows no ratio.
 
 ## What is new in Qwen4 35B-A3B
 

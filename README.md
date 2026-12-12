@@ -27,7 +27,12 @@ HIP/ROCm it serves a 64K context, and its own MTP block drafts tokens for
 speculative decoding by default without changing the greedy output. In
 256-token greedy CLI runs on 2026-12-10, it decoded 205 tok/s on a coding
 prompt and 174 tok/s on an explanation, against 115 tok/s with MTP off, with
-identical text.
+identical text. In the matched server benchmark on 2026-12-12, ZINC 0.3.0
+decoded 121–122 tok/s with drafting off to 70–71 for llama.cpp's HIP build,
+and 171–198 tok/s with each engine's MTP head drafting 3 tokens to llama.cpp's
+116–129. Drafting left ZINC's text unchanged on all four prompts; it changed
+llama.cpp's, so the [benchmarks](https://zolotukhin.ai/zinc/benchmarks/#rdna-rocm)
+give those drafting-on rows no ratio.
 
 Qwen4 needs ZINC [built from source](#build-and-contribute) with
 `-Dbackend=rocm` until the next release; the v0.2.0 archives predate it. The
@@ -168,7 +173,7 @@ tokens per second, and each badge shows ZINC speed divided by llama.cpp speed.
     <source media="(max-width: 767px) and (prefers-color-scheme: dark)" srcset="assets/rocm-r9700-benchmark-mobile-dark.svg">
     <source media="(max-width: 767px)" srcset="assets/rocm-r9700-benchmark-mobile.svg">
     <source media="(prefers-color-scheme: dark)" srcset="assets/rocm-r9700-benchmark-dark.svg">
-    <img src="assets/rocm-r9700-benchmark.svg" alt="Inkling 2 Mini and the other active models on Radeon AI PRO R9700 with ROCm and drafting off. Paired bars show ZINC and llama.cpp prefill and decode rates, with per-model dates and builds." width="100%">
+    <img src="assets/rocm-r9700-benchmark.svg" alt="Qwen4 35B-A3B and the other active models on Radeon AI PRO R9700 with ROCm and drafting off. Paired bars show ZINC and llama.cpp prefill and decode rates, with per-model dates and builds." width="100%">
   </picture>
 </a>
 
