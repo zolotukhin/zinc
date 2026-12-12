@@ -1638,14 +1638,22 @@ pub const Tokenizer = struct {
     }
 
     /// Whether the embedded template is Qwen4's (GGUF `qwen4exp`): ChatML turns
-    /// behind a system turn that names the reasoning effort. Detection keys on
-    /// Qwen4's computed `'Reasoning effort is set to ' + effort` expression.
-    /// Qwen 3.8's template also contains "Reasoning effort is set to", but only
-    /// inside literal instructions emitted while thinking is on; matching that
-    /// phrase alone gave Qwen 3.8 prompts Qwen4's extra system turn.
+    /// behind a system turn that names the reasoning effort. Qwen4 computes
+    /// that turn (`'Reasoning effort is set to ' + effort`), so the phrase ends
+    /// a string literal. Qwen 3.8's template also contains the phrase, but only
+    /// inside literal instructions that go on ("... set to xhigh. Please ...")
+    /// and that it emits only while thinking is on; matching the phrase alone
+    /// gave Qwen 3.8 prompts Qwen4's extra system turn. Either quote style and
+    /// any spacing around the `+` are accepted.
     pub fn isQwen4Template(self: *const Tokenizer) bool {
         const tmpl = self.chat_template orelse return false;
-        return std.mem.indexOf(u8, tmpl, "'Reasoning effort is set to ' + ") != null;
+        const phrase = "Reasoning effort is set to ";
+        var rest = tmpl;
+        while (std.mem.indexOf(u8, rest, phrase)) |at| {
+            rest = rest[at + phrase.len ..];
+            if (rest.len > 0 and (rest[0] == '\'' or rest[0] == '"')) return true;
+        }
+        return false;
     }
 
     /// Qwen4's chat template. Every prompt opens with a system turn that names
@@ -2672,11 +2680,30 @@ test "Qwen 3.8 template is not Qwen4's and renders like its Jinja template" {
         .bos_id = null,
         .eos_id = 2,
         .prepend_bos = false,
-        .chat_template = "{%- if enable_thinking is undefined or enable_thinking is true %}" ++
-            "{%- set reasoning_instructions = 'Reasoning effort is set to xhigh. Please think carefully through the task.' %}" ++
-            "{%- elif resolved_reasoning_effort == 'low' %}" ++
-            "{%- set reasoning_instructions = 'Reasoning effort is set to low. Keep your thinking brief.' %}" ++
-            "{%- endif %}{{- '<|im_start|>system\\n' }} <function= <think>",
+        // Verbatim lines of Qwen3.8-27B-Q4_K_M.gguf's tokenizer.chat_template.
+        .chat_template =
+        \\{%- set reasoning_instructions = '' %}
+        \\{%- if enable_thinking is undefined or enable_thinking is true %}
+        \\    {%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') %}
+        \\    {%- if resolved_reasoning_effort == 'xhigh' %}
+        \\        {%- set reasoning_instructions = 'Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.' %}
+        \\    {%- elif resolved_reasoning_effort == 'low' %}
+        \\        {%- set reasoning_instructions = 'Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.' %}
+        \\    {%- endif %}
+        \\{%- endif %}
+        \\    {{- '<|im_start|>system\n' }}
+        \\    {%- if reasoning_instructions %}
+        \\        {{- reasoning_instructions + '\n\n' }}
+        \\    {%- endif %}
+        \\{%- if add_generation_prompt %}
+        \\    {{- '<|im_start|>assistant\n' }}
+        \\    {%- if enable_thinking is defined and enable_thinking is false %}
+        \\        {{- '<think>\n\n</think>\n\n' }}
+        \\    {%- else %}
+        \\        {{- '<think>\n' }}
+        \\    {%- endif %}
+        \\{%- endif %}
+        ,
         .allocator = std.testing.allocator,
     };
     defer tok.token_to_id.deinit();
@@ -2691,6 +2718,34 @@ test "Qwen 3.8 template is not Qwen4's and renders like its Jinja template" {
     for (cases) |case| {
         const got = try tok.applyChatTemplateWithOptions(case.roles, case.contents, .{ .enable_thinking = false }, &buf);
         try std.testing.expectEqualStrings(case.expected, got);
+    }
+}
+
+test "Qwen4 template detection accepts either quote style and any spacing" {
+    var tok = Tokenizer{
+        .vocab = &.{},
+        .token_to_id = std.StringHashMap(u32).init(std.testing.allocator),
+        .merges = &.{},
+        .scores = null,
+        .bos_id = null,
+        .eos_id = 2,
+        .prepend_bos = false,
+        .chat_template = null,
+        .allocator = std.testing.allocator,
+    };
+    defer tok.token_to_id.deinit();
+    const Case = struct { template: []const u8, qwen4: bool };
+    const cases = [_]Case{
+        .{ .template = "{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}}", .qwen4 = true },
+        .{ .template = "{{- \"<|im_start|>system\\n\" + \"Reasoning effort is set to \" + effort + \".\" -}}", .qwen4 = true },
+        .{ .template = "{{- 'Reasoning effort is set to '+effort -}}", .qwen4 = true },
+        .{ .template = "{%- set r = 'Reasoning effort is set to low. Keep your thinking brief.' %}", .qwen4 = false },
+        .{ .template = "Reasoning effort is set to ", .qwen4 = false },
+        .{ .template = "{{- '<|im_start|>system\\n' }}", .qwen4 = false },
+    };
+    for (cases) |case| {
+        tok.chat_template = case.template;
+        try std.testing.expectEqual(case.qwen4, tok.isQwen4Template());
     }
 }
 
