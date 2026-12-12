@@ -41,6 +41,7 @@ const tokenizer = @import("../model/tokenizer.zig");
 const qwen4_cuda = @import("qwen4_cuda.zig");
 const host_parallel = @import("host_parallel.zig");
 const prompt_lookup = @import("prompt_lookup.zig");
+const candidate_sampler = @import("candidate_sampler.zig");
 
 // ---- kernel push-constant structs (must byte-match kernels.cu) --------------
 const RmsPush = extern struct { N: u32, eps: f32 };
@@ -325,6 +326,47 @@ const LmQ4 = struct {
     }
 };
 const lmq4_max_t: u32 = 8;
+const LmQ4SamplePush = extern struct { V: u32, K: u32, T: u32, k: u32, cap: u32, margin: f32, anchor: u32 };
+/// Candidates listed per sampled token: the exact top k within the margin
+/// (k <= 128 plus the tokens a repetition penalty has seen), and ties.
+const lmq4_sample_cap: u32 = 2048;
+
+/// Sampling through the 4-bit head (lmq4_sample_* in kernels.cu): candidate
+/// lists for up to one verify's rows, and their pinned host copies. Built on
+/// the first sampled request.
+const LmQ4Sample = struct {
+    gmax: CudaBuffer, // [lmq4_max_t][ceil(vocab / 256)] f32, reused per launch
+    garg: CudaBuffer, // [lmq4_max_t][ceil(vocab / 256)] u32, the row behind each
+    tau: CudaBuffer, // [mtp_max_verify] f32 thresholds
+    count: CudaBuffer, // [mtp_max_verify] u32 rows rescored exactly
+    all: CudaBuffer, // [lmq4_max_t][vocab] (f32 logit, u32 row), reused per launch
+    listed: CudaBuffer, // [mtp_max_verify] u32 rows listed, past the cap too
+    cand: CudaBuffer, // [mtp_max_verify][lmq4_sample_cap] (f32 logit, u32 row)
+    host_count: []u32,
+    host_listed: []u32,
+    host_cand: []candidate_sampler.Candidate,
+    /// The full head's logits for a token whose list overflowed, as candidates.
+    host_full: []f32 = &.{},
+    full: []candidate_sampler.Candidate = &.{},
+    /// The current request's rescored rows and list sizes, logged when it ends.
+    rows: u64 = 0,
+    rescored: u64 = 0,
+    total_listed: u64 = 0,
+    longest: u32 = 0,
+    overflows: u32 = 0,
+    /// ZINC_SAMPLE_CHECK=1: compare every list with the full head.
+    check: bool = false,
+    check_failures: u32 = 0,
+
+    fn deinit(self: *LmQ4Sample, allocator: std.mem.Allocator) void {
+        inline for (.{ &self.gmax, &self.garg, &self.tau, &self.count, &self.all, &self.listed, &self.cand }) |b| buffer.freeBuffer(b);
+        buffer.freeHost(self.host_count);
+        buffer.freeHost(self.host_listed);
+        buffer.freeHost(self.host_cand);
+        if (self.host_full.len != 0) buffer.freeHost(self.host_full);
+        allocator.free(self.full);
+    }
+};
 const EmbedPush = extern struct { K: u32, vocab: u32 };
 // MoE router/combine kernels (byte-match kernels.cu).
 const TopkPush = extern struct { n_experts: u32, k: u32 };
@@ -603,6 +645,10 @@ const Pipelines = struct {
     lmq4_pass1: [3]CudaPipeline, // 4-bit scores for 1, <=4, <=8 rows
     lmq4_pass2: CudaPipeline, // exact rescoring of the candidates
     lmq4_finalize: CudaPipeline,
+    lmq4_sample_bound: CudaPipeline, // sampling: per-group largest lower bound
+    lmq4_sample_tau: CudaPipeline, // sampling: each token's rescoring threshold
+    lmq4_sample_cand: CudaPipeline, // sampling: exact logits of the rows that can matter
+    lmq4_sample_select: CudaPipeline, // sampling: their exact top k, listed
     embed_q4k: CudaPipeline, // GPU-side Q4_K embedding-row dequant (Effort 25 c5)
     embed_q8_0: CudaPipeline, // GPU-side Q8_0 embedding-row gather (prefill)
     // MoE (qwen2_moe). Compiled unconditionally; only dispatched when n_experts>0.
@@ -1220,6 +1266,9 @@ pub const ForwardCuda = struct {
     use_argmax_v2: bool = false,
     /// The greedy LM head's 4-bit pre-pass (Qwen4), when built.
     lmq4: ?LmQ4 = null,
+    /// The current request's sampler; null decodes greedily (see setSampler).
+    sampler: ?*candidate_sampler.Sampler = null,
+    lmq4_sample: ?LmQ4Sample = null,
     /// logits_buf holds pre-pass scores, not logits; readLogits recomputes.
     logits_stale: bool = false,
     use_decode_ssm_col_warp: bool = false,
@@ -1671,6 +1720,10 @@ pub const ForwardCuda = struct {
         inline for (.{ "lmq4_pass1_t1", "lmq4_pass1_t4", "lmq4_pass1_t8" }, 0..) |name, i| pipes.lmq4_pass1[i] = try init_guard.createPipeline(src.ptr, name);
         pipes.lmq4_pass2 = try init_guard.createPipeline(src.ptr, "lmq4_pass2");
         pipes.lmq4_finalize = try init_guard.createPipeline(src.ptr, "lmq4_finalize");
+        pipes.lmq4_sample_bound = try init_guard.createPipeline(src.ptr, "lmq4_sample_bound");
+        pipes.lmq4_sample_tau = try init_guard.createPipeline(src.ptr, "lmq4_sample_tau");
+        pipes.lmq4_sample_cand = try init_guard.createPipeline(src.ptr, "lmq4_sample_cand");
+        pipes.lmq4_sample_select = try init_guard.createPipeline(src.ptr, "lmq4_sample_select");
         pipes.embed_q4k = try init_guard.createPipeline(src.ptr, "embed_lookup_q4k");
         pipes.embed_q8_0 = try init_guard.createPipeline(src.ptr, "embed_lookup_q8_0");
         pipes.softmax_topk = try init_guard.createPipeline(src.ptr, "softmax_topk");
@@ -2208,6 +2261,7 @@ pub const ForwardCuda = struct {
         if (self.mtp) |*state| state.deinit(a);
         if (self.q4) |*state| state.deinit(a);
         if (self.lmq4) |*lq| lq.deinit();
+        if (self.lmq4_sample) |*ls| ls.deinit(a);
         if (self.graph) |g| shim.cuda_graph_free(g);
         buffer.freeBuffer(&self.attn_split);
         buffer.freeBuffer(&self.attn_split_rows);
@@ -2519,7 +2573,8 @@ pub const ForwardCuda = struct {
         // host_tok_in and dequant its row on-GPU into `hidden` (no per-token CPU
         // dequant; H2D shrinks from a full n_embd row to 4 bytes). CPU fallback:
         // dequant the row into the pinned host_embed and upload it.
-        const use_graph = run_layers and self.graph != null;
+        const sampler = self.activeSampler();
+        const use_graph = run_layers and self.graph != null and sampler == null;
         if (self.embed_gpu) {
             self.host_tok_in[0] = token;
         } else {
@@ -2558,12 +2613,23 @@ pub const ForwardCuda = struct {
 
         if (run_layers) try self.decodeLayers(pos);
 
-        // TAIL: final rms_norm → LM head → argmax.
+        // TAIL: final rms_norm → LM head → argmax (or the sampler's draw).
         var cmd = try command.beginCommand(ctx);
-        self.tailDispatch(&cmd, &out_norm.gpu_buffer, &lm_head.gpu_buffer, lm_head.info.type_);
+        if (sampler != null) {
+            // activeSampler implies Qwen4 with the 4-bit head.
+            self.q4.?.mixDispatch(self, &cmd, &self.q4.?.one, 1, 0, .head, &self.norm_buf, &self.hidden);
+            try self.lmQ4SampleDispatch(&cmd, &self.norm_buf, &self.logits_buf, 1, 0);
+            self.queueSampleReadback(1);
+        } else self.tailDispatch(&cmd, &out_norm.gpu_buffer, &lm_head.gpu_buffer, lm_head.info.type_);
         cmd.commitAndWait(); // drains the whole stream incl. the async layer ops
         self.drainPending(); // free the stashed async commands (completion guaranteed)
 
+        if (sampler != null) {
+            var sampled: [1]u32 = undefined;
+            try self.sampleRows(&self.norm_buf, 1, &.{}, &sampled);
+            try self.checkExecution();
+            return sampled[0];
+        }
         var tok: u32 = 0;
         buffer.download(ctx, &self.argmax_buf, std.mem.asBytes(&tok));
         try self.checkExecution();
@@ -2622,7 +2688,7 @@ pub const ForwardCuda = struct {
         var start: usize = self.last_prefill_cached;
         while (start < tokens.len) {
             const end = @min(tokens.len, start + chunk);
-            next = try self.prefillBatchedRange(tokens[start..end], @intCast(start));
+            next = try self.prefillBatchedRange(tokens[start..end], @intCast(start), end == tokens.len);
             if (prime_chunks) {
                 _ = try self.mtpPrimeRange(tokens[start..end], @intCast(start));
                 self.mtp_prefill_tokens = end;
@@ -2720,7 +2786,9 @@ pub const ForwardCuda = struct {
         return n;
     }
 
-    fn prefillBatchedRange(self: *ForwardCuda, tokens: []const u32, base_position: u32) !u32 {
+    /// `final_chunk`: the prompt's last chunk, whose token is the one emitted
+    /// (a sampled request draws for it alone).
+    fn prefillBatchedRange(self: *ForwardCuda, tokens: []const u32, base_position: u32, final_chunk: bool) !u32 {
         const d = self.d;
         const ctx = self.ctx;
         const T: u32 = @intCast(tokens.len);
@@ -2731,7 +2799,7 @@ pub const ForwardCuda = struct {
         // TAIL on the last token only: rms_norm → LM head → argmax.
         const last = T - 1;
         const lm_head = self.model.get("output.weight") orelse return error.MissingTensor;
-        if (self.q4) |*state| return self.qwen4PrefillTail(state, T, lm_head);
+        if (self.q4) |*state| return self.qwen4PrefillTail(state, T, lm_head, final_chunk);
         const out_norm = self.model.get("output_norm.weight") orelse return error.MissingTensor;
         var hid_last = try buffer.aliasBuffer(&b.hidden, last * d.n_embd * f4, d.n_embd * f4);
         defer buffer.freeBuffer(&hid_last);
@@ -2897,8 +2965,8 @@ pub const ForwardCuda = struct {
     }
 
     /// Qwen4 prefill tail: the head mixer over the last token's streams, then
-    /// the LM head and argmax.
-    fn qwen4PrefillTail(self: *ForwardCuda, state: *qwen4_cuda.State, T: u32, lm_head: *const LoadedTensor) !u32 {
+    /// the LM head and argmax, or with `sample` the active sampler's draw.
+    fn qwen4PrefillTail(self: *ForwardCuda, state: *qwen4_cuda.State, T: u32, lm_head: *const LoadedTensor, sample: bool) !u32 {
         const sc = &state.batch.?;
         const hn: usize = @as(usize, state.layout.hc) * state.n;
         var row = sc.*;
@@ -2906,6 +2974,15 @@ pub const ForwardCuda = struct {
         defer buffer.freeBuffer(&row.res);
         var cmd = try command.beginCommand(self.ctx);
         state.mixDispatch(self, &cmd, &row, 1, 0, .head, &self.norm_buf, &self.hidden);
+        if (sample and self.activeSampler() != null) {
+            try self.lmQ4SampleDispatch(&cmd, &self.norm_buf, &self.logits_buf, 1, 0);
+            self.queueSampleReadback(1);
+            cmd.commitAndWait();
+            var sampled: [1]u32 = undefined;
+            try self.sampleRows(&self.norm_buf, 1, &.{}, &sampled);
+            try self.checkExecution();
+            return sampled[0];
+        }
         if (self.lmq4 != null) {
             self.lmQ4ArgmaxDispatch(&cmd, &self.norm_buf, &self.logits_buf, 1, self.d.vocab, &self.argmax_buf);
         } else {
@@ -3784,6 +3861,25 @@ pub const ForwardCuda = struct {
         cmd = try command.beginCommand(self.ctx);
         self.copyDispatch(&cmd, &sc.res, &q.target, T * self.q4MtpWidth());
         st.mixDispatch(self, &cmd, sc, T, 0, .head, &b.norm, &b.hidden);
+        if (self.activeSampler() != null) {
+            // Rows sample in order; each accepts its draft when the sample
+            // equals it, and sampling stops at the first that does not.
+            var r: u32 = 0;
+            while (r < T) : (r += lmq4_max_t) {
+                const n = @min(lmq4_max_t, T - r);
+                var x_rows = try buffer.aliasBuffer(&b.norm, @as(usize, r) * d.n_embd * @sizeOf(f32), @as(usize, n) * d.n_embd * @sizeOf(f32));
+                defer buffer.freeBuffer(&x_rows);
+                var score_rows = try buffer.aliasBuffer(&m.verify_logits, @as(usize, r) * d.vocab * @sizeOf(f32), @as(usize, n) * d.vocab * @sizeOf(f32));
+                defer buffer.freeBuffer(&score_rows);
+                try self.lmQ4SampleDispatch(&cmd, &x_rows, &score_rows, n, r);
+            }
+            self.queueSampleReadback(T);
+            cmd.commitAndWait();
+            self.drainPending();
+            try self.sampleRows(&b.norm, T, tokens[1..T], predictions[0..T]);
+            try self.checkExecution();
+            return;
+        }
         if (self.lmq4 != null and T <= lmq4_max_t) {
             self.lmQ4ArgmaxDispatch(&cmd, &b.norm, &m.verify_logits, T, d.vocab, &m.verify_argmax);
         } else if (self.lmq4 != null) {
@@ -7912,6 +8008,223 @@ pub const ForwardCuda = struct {
         const fp = LmQ4FinalPush{ .nb = nb };
         cmd.dispatch(&self.pipes.lmq4_finalize, .{ T, 1, 1 }, .{ 256, 1, 1 }, &.{ &lq.part, out }, &fp, @sizeOf(LmQ4FinalPush), 0);
         if (scores.handle == self.logits_buf.handle) self.logits_stale = true;
+    }
+
+    /// Whether `setSampler` takes effect: Qwen4 through the 4-bit head.
+    pub fn samplingSupported(self: *const ForwardCuda) bool {
+        return self.q4 != null and self.lmq4 != null;
+    }
+
+    /// Sample the tokens that follow with `sampler`, or decode greedily with
+    /// null; returns the sampler it replaces. Drafts stay greedy: a verify row
+    /// accepts its draft when the row's sample equals it, which leaves every
+    /// emitted token distributed as the target's (candidate_sampler.zig).
+    pub fn setSampler(self: *ForwardCuda, sampler: ?*candidate_sampler.Sampler) !?*candidate_sampler.Sampler {
+        if (sampler != null) {
+            if (!self.samplingSupported()) return error.SamplingUnsupported;
+            try self.ensureLmQ4Sample();
+        }
+        if (self.sampler != null and sampler == null) if (self.lmq4_sample) |*ls| {
+            if (ls.rows > 0) {
+                const rows: f64 = @floatFromInt(ls.rows);
+                log.info("Sampling: {d} rows, {d:.0} rescored and {d:.1} listed per row (longest list {d}), {d} scored by the full head{s}", .{
+                    ls.rows,
+                    @as(f64, @floatFromInt(ls.rescored)) / rows,
+                    @as(f64, @floatFromInt(ls.total_listed)) / rows,
+                    ls.longest,
+                    ls.overflows,
+                    if (!ls.check) "" else if (ls.check_failures == 0) "; every list matched the full head" else "; LISTS DIFFERED FROM THE FULL HEAD",
+                });
+            }
+            ls.rows = 0;
+            ls.rescored = 0;
+            ls.total_listed = 0;
+            ls.longest = 0;
+            ls.overflows = 0;
+            ls.check_failures = 0;
+        };
+        const previous = self.sampler;
+        self.sampler = sampler;
+        return previous;
+    }
+
+    /// The sampler when this request samples; null when it decodes greedily.
+    fn activeSampler(self: *const ForwardCuda) ?*candidate_sampler.Sampler {
+        const s = self.sampler orelse return null;
+        if (s.params.temperature <= candidate_sampler.min_temperature or self.lmq4_sample == null) return null;
+        return s;
+    }
+
+    fn ensureLmQ4Sample(self: *ForwardCuda) !void {
+        if (self.lmq4_sample != null) return;
+        const sizes = [7]usize{
+            @as(usize, lmq4_max_t) * ceilDiv(self.d.vocab, 256) * @sizeOf(f32),
+            @as(usize, lmq4_max_t) * ceilDiv(self.d.vocab, 256) * @sizeOf(u32),
+            mtp_max_verify * @sizeOf(f32),
+            mtp_max_verify * @sizeOf(u32),
+            @as(usize, lmq4_max_t) * self.d.vocab * @sizeOf(candidate_sampler.Candidate),
+            mtp_max_verify * @sizeOf(u32),
+            @as(usize, mtp_max_verify) * lmq4_sample_cap * @sizeOf(candidate_sampler.Candidate),
+        };
+        var bufs: [7]CudaBuffer = undefined;
+        var n: usize = 0;
+        errdefer for (bufs[0..n]) |*b| buffer.freeBuffer(b);
+        while (n < sizes.len) : (n += 1) bufs[n] = try buffer.createBuffer(self.ctx, sizes[n]);
+        const host_count = try buffer.allocHost(u32, mtp_max_verify);
+        errdefer buffer.freeHost(host_count);
+        const host_listed = try buffer.allocHost(u32, mtp_max_verify);
+        errdefer buffer.freeHost(host_listed);
+        const host_cand = try buffer.allocHost(candidate_sampler.Candidate, @as(usize, mtp_max_verify) * lmq4_sample_cap);
+        self.lmq4_sample = .{
+            .gmax = bufs[0],
+            .garg = bufs[1],
+            .tau = bufs[2],
+            .count = bufs[3],
+            .all = bufs[4],
+            .listed = bufs[5],
+            .cand = bufs[6],
+            .host_count = host_count,
+            .host_listed = host_listed,
+            .host_cand = host_cand,
+            .check = envFlag("ZINC_SAMPLE_CHECK", false),
+        };
+    }
+
+    /// The sampling counterpart of lmQ4ArgmaxDispatch: pass 1 over the `T`
+    /// rows of `x`, then their exact candidate lists into sample rows
+    /// `base .. base + T`. `scores` receives the 4-bit scores. T <= lmq4_max_t.
+    fn lmQ4SampleDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, x: *const CudaBuffer, scores: *const CudaBuffer, T: u32, base: u32) !void {
+        std.debug.assert(T >= 1 and T <= lmq4_max_t and base + T <= mtp_max_verify);
+        const lq = &self.lmq4.?;
+        const ls = &self.lmq4_sample.?;
+        const s = self.sampler.?;
+        const head = self.model.get("output.weight").?;
+        const V = self.d.vocab;
+        const nb = ceilDiv(V, 256);
+        var tau = try buffer.aliasBuffer(&ls.tau, @as(usize, base) * @sizeOf(f32), @as(usize, T) * @sizeOf(f32));
+        defer buffer.freeBuffer(&tau);
+        var count = try buffer.aliasBuffer(&ls.count, @as(usize, base) * @sizeOf(u32), @as(usize, T) * @sizeOf(u32));
+        defer buffer.freeBuffer(&count);
+        var listed = try buffer.aliasBuffer(&ls.listed, @as(usize, base) * @sizeOf(u32), @as(usize, T) * @sizeOf(u32));
+        defer buffer.freeBuffer(&listed);
+        const row_bytes = @as(usize, lmq4_sample_cap) * @sizeOf(candidate_sampler.Candidate);
+        var cand = try buffer.aliasBuffer(&ls.cand, @as(usize, base) * row_bytes, @as(usize, T) * row_bytes);
+        defer buffer.freeBuffer(&cand);
+
+        const push = LmQ4Push{ .V = V, .K = self.d.n_embd, .T = T };
+        const p1 = &self.pipes.lmq4_pass1[if (T == 1) 0 else if (T <= 4) 1 else 2];
+        cmd.dispatch(p1, .{ nb, 1, 1 }, .{ 256, 1, 1 }, &.{ &lq.nib, &lq.sc, x, &head.gpu_buffer, scores, &lq.keys, &lq.done, &lq.thr }, &push, @sizeOf(LmQ4Push), 0);
+        // Any of these T rows samples after at most T more seen tokens.
+        const ranks = candidate_sampler.listRanks(s.params, s.seen_count +| T);
+        const sp = LmQ4SamplePush{
+            .V = V,
+            .K = self.d.n_embd,
+            .T = T,
+            .k = ranks.k,
+            .cap = lmq4_sample_cap,
+            .margin = s.logitMargin(),
+            .anchor = ranks.anchor,
+        };
+        cmd.dispatch(&self.pipes.lmq4_sample_bound, .{ nb, 1, 1 }, .{ 256, 1, 1 }, &.{ scores, &lq.rowce, &lq.thr, &ls.gmax, &ls.garg }, &sp, @sizeOf(LmQ4SamplePush), 0);
+        cmd.dispatch(&self.pipes.lmq4_sample_tau, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.gmax, &ls.garg, &lq.thr, &head.gpu_buffer, x, &tau, &count, &listed }, &sp, @sizeOf(LmQ4SamplePush), 0);
+        cmd.dispatch(&self.pipes.lmq4_sample_cand, .{ nb, 1, 1 }, .{ 256, 1, 1 }, &.{ scores, &lq.rowce, &lq.thr, &tau, &head.gpu_buffer, x, &ls.all, &count }, &sp, @sizeOf(LmQ4SamplePush), 0);
+        cmd.dispatch(&self.pipes.lmq4_sample_select, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.all, &count, &cand, &listed }, &sp, @sizeOf(LmQ4SamplePush), 0);
+        if (scores.handle == self.logits_buf.handle) self.logits_stale = true;
+    }
+
+    /// Queue the copy of sample rows 0 .. rows to the host behind the
+    /// dispatches; the caller's stream sync completes it.
+    fn queueSampleReadback(self: *ForwardCuda, rows: u32) void {
+        const ls = &self.lmq4_sample.?;
+        buffer.downloadAsync(self.ctx, &ls.count, std.mem.sliceAsBytes(ls.host_count[0..rows]));
+        buffer.downloadAsync(self.ctx, &ls.listed, std.mem.sliceAsBytes(ls.host_listed[0..rows]));
+        buffer.downloadAsync(self.ctx, &ls.cand, std.mem.sliceAsBytes(ls.host_cand[0 .. @as(usize, rows) * lmq4_sample_cap]));
+    }
+
+    /// After the readback, sample rows 0 .. T in order into `out`. Row t's
+    /// sample is compared with `drafts[t]` while t < drafts.len, and sampling
+    /// stops after the first row that differs (later rows are left 0), so each
+    /// emitted token takes one draw. `x` holds the rows (stride n_embd) for a
+    /// token whose list overflowed, which the full head then scores.
+    fn sampleRows(self: *ForwardCuda, x: *const CudaBuffer, T: u32, drafts: []const u32, out: []u32) !void {
+        const ls = &self.lmq4_sample.?;
+        const s = self.sampler.?;
+        @memset(out[0..T], 0);
+        for (0..T) |t| {
+            const n = ls.host_listed[t];
+            ls.rows += 1;
+            ls.rescored += ls.host_count[t];
+            ls.total_listed += n;
+            ls.longest = @max(ls.longest, n);
+            const listed = ls.host_cand[t * lmq4_sample_cap ..][0..@min(n, lmq4_sample_cap)];
+            if (ls.check and n > 0 and n <= lmq4_sample_cap) try self.checkCandidates(x, @intCast(t), listed);
+            const token = if (n == 0 or n > lmq4_sample_cap) blk: {
+                ls.overflows += 1;
+                break :blk s.draw(try self.fullHeadCandidates(x, @intCast(t)));
+            } else s.draw(listed);
+            out[t] = token;
+            if (t >= drafts.len or token != drafts[t]) break;
+        }
+    }
+
+    /// ZINC_SAMPLE_CHECK: the list must hold, with the full head's exact
+    /// values, each of the full head's top k rows that lies within the margin
+    /// of its best (the rest are less than e^-30 as likely). Logs and counts
+    /// a list that does not.
+    fn checkCandidates(self: *ForwardCuda, x: *const CudaBuffer, t: u32, listed: []const candidate_sampler.Candidate) !void {
+        const ls = &self.lmq4_sample.?;
+        const s = self.sampler.?;
+        // Copy the list first: the full head shares no buffer with it, but
+        // sorting in place would reorder what the sampler sees.
+        const mine = try self.allocator.dupe(candidate_sampler.Candidate, listed);
+        defer self.allocator.free(mine);
+        const full = try self.fullHeadCandidates(x, t);
+        const all = try self.allocator.dupe(candidate_sampler.Candidate, full);
+        defer self.allocator.free(all);
+        const order = struct {
+            fn f(_: void, a: candidate_sampler.Candidate, b: candidate_sampler.Candidate) bool {
+                return a.value > b.value or (a.value == b.value and a.row < b.row);
+            }
+        }.f;
+        std.mem.sort(candidate_sampler.Candidate, all, {}, order);
+        std.mem.sort(candidate_sampler.Candidate, mine, {}, order);
+        const k = @min(s.params.effectiveTopK(), all.len);
+        const floor = all[0].value - s.logitMargin();
+        var required: usize = 0;
+        while (required < k and all[required].value >= floor) required += 1;
+        var ok = mine.len >= required;
+        if (ok) for (all[0..required], mine[0..required]) |a, b| {
+            if (a.row != b.row or a.value != b.value) ok = false;
+        };
+        if (!ok) {
+            ls.check_failures += 1;
+            log.err("sampling check: row {d}: a list of {d} lacks part of the full head's top {d} within the margin", .{ t, mine.len, required });
+        }
+    }
+
+    /// Every vocabulary row of `x` row `t` through the full head, as
+    /// candidates: the fallback for a list that overflowed (or found no
+    /// finite logit). Synchronous.
+    fn fullHeadCandidates(self: *ForwardCuda, x: *const CudaBuffer, t: u32) ![]const candidate_sampler.Candidate {
+        const ls = &self.lmq4_sample.?;
+        const d = self.d;
+        const head = self.model.get("output.weight").?;
+        if (ls.host_full.len == 0) ls.host_full = try buffer.allocHost(f32, d.vocab);
+        if (ls.full.len == 0) ls.full = try self.allocator.alloc(candidate_sampler.Candidate, d.vocab);
+        var cmd = try command.beginCommand(self.ctx);
+        if (t != 0 or x.handle != self.norm_buf.handle) {
+            var row = try buffer.aliasBuffer(x, @as(usize, t) * d.n_embd * @sizeOf(f32), @as(usize, d.n_embd) * @sizeOf(f32));
+            defer buffer.freeBuffer(&row);
+            self.copyDispatch(&cmd, &row, &self.norm_buf, d.n_embd);
+        }
+        self.lmHeadDispatch(&cmd, &head.gpu_buffer, head.info.type_, false);
+        buffer.downloadAsync(self.ctx, &self.logits_buf, std.mem.sliceAsBytes(ls.host_full));
+        cmd.commitAndWait();
+        self.logits_stale = false;
+        try self.checkExecution();
+        for (ls.full, ls.host_full, 0..) |*c, v, i| c.* = .{ .value = v, .row = @intCast(i) };
+        log.debug("sampling: candidate list overflowed; scored the full head", .{});
+        return ls.full;
     }
 
     fn argmaxDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, out: *const CudaBuffer) void {
