@@ -76,6 +76,10 @@ pub fn main(process_init: std.process.Init) !void {
     defer allocator.free(body);
     var parsed = try routes.parseChatRequest(allocator, body);
     defer parsed.deinit();
+    if (routes.checkReasoningEffort(&parsed, &tokenizer)) |message| {
+        std.debug.print("400: {s}\n", .{message});
+        return error.InvalidRequest;
+    }
     // Each server's order: the Vulkan/Metal API shapes before preparing tool
     // history, the ROCm/CUDA serve path after.
     var enable_thinking: ?bool = undefined;
@@ -93,7 +97,7 @@ pub fn main(process_init: std.process.Init) !void {
             skip_thinking_template = shape.skip_thinking_template;
         },
     }
-    const prompt = try routes.allocChatPrompt(allocator, &tokenizer, parsed.roles, parsed.contents, enable_thinking, skip_thinking_template, parsed.tools, parsed.tool_choice);
+    const prompt = try routes.allocChatPrompt(allocator, &tokenizer, parsed.roles, parsed.contents, enable_thinking, skip_thinking_template, parsed.tools, parsed.tool_choice, parsed.reasoning_effort);
     defer allocator.free(prompt);
     const ids = try tokenizer.encodePrompt(prompt, allocator);
     defer allocator.free(ids);
