@@ -1536,8 +1536,23 @@ pub const Tokenizer = struct {
     }
 
     /// Options controlling chat template rendering behavior.
+    /// Reasoning effort a template can state, as Qwen4's template names them.
+    pub const ReasoningEffort = enum {
+        off,
+        low,
+        high,
+        xhigh,
+
+        pub fn parse(text: []const u8) ?ReasoningEffort {
+            return std.meta.stringToEnum(ReasoningEffort, text);
+        }
+    };
+
     pub const ChatTemplateOptions = struct {
         enable_thinking: ?bool = null,
+        /// Effort a thinking turn states in templates that render one (Qwen4's
+        /// system turn); null states `high`. Ignored when thinking is off.
+        reasoning_effort: ?ReasoningEffort = null,
         add_generation_prompt: bool = true,
         /// Date exposed to templates that request `strftime_now`, in ISO form.
         /// Null uses the current UTC date, matching the reference Jinja runtime.
@@ -1660,14 +1675,21 @@ pub const Tokenizer = struct {
     /// the reasoning effort and carries the tool definitions; a request's own
     /// system or developer message follows as a second system turn. Assistant
     /// turns hold their reasoning between `<think>` and `</think>`, which
-    /// stay empty when there is none, and tool results are `tool` turns. The
-    /// API exposes only the thinking switch: on is the template's default
-    /// effort `high`, off (and unset, like the other Qwen templates here) is
-    /// `off`.
+    /// stay empty when there is none, and tool results are `tool` turns.
+    /// Thinking off (and unset, like the other Qwen templates here) states
+    /// `off`; thinking on states the request's `reasoning_effort`, else the
+    /// template's default `high`.
     fn applyQwen4Template(roles: []const []const u8, contents: []const []const u8, options: ChatTemplateOptions, buf: []u8) ![]const u8 {
         var pos: usize = 0;
         const thinking = !options.skip_thinking_template and (options.enable_thinking orelse false);
-        try appendBytes(buf, &pos, if (thinking) "<|im_start|>system\nReasoning effort is set to high." else "<|im_start|>system\nReasoning effort is set to off.");
+        const effort: []const u8 = if (!thinking) "off" else switch (options.reasoning_effort orelse .high) {
+            .off, .high => "high",
+            .low => "low",
+            .xhigh => "xhigh",
+        };
+        try appendBytes(buf, &pos, "<|im_start|>system\nReasoning effort is set to ");
+        try appendBytes(buf, &pos, effort);
+        try appendBytes(buf, &pos, ".");
         if (options.tools.len > 0 and options.tool_format != null) {
             const a = options.tool_render_allocator orelse return error.MissingToolRenderAllocator;
             var definitions: std.ArrayList(u8) = .empty;

@@ -3247,6 +3247,10 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
             };
             const chat = &chat_request.?;
             tool_definitions = chat.tools;
+            if (routes_mod.checkReasoningEffort(chat, ctx.tokenizer)) |message| {
+                try conn.sendError(400, "invalid_request_error", message);
+                return;
+            }
             routes_mod.prepareChatForTokenizer(chat, ctx.tokenizer) catch {
                 try conn.sendError(400, "invalid_request_error", "invalid tool-call history");
                 return;
@@ -3268,7 +3272,7 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
                     forced_tool_first_arg = try routes_mod.forcedSingleToolFirstArgumentNameAlloc(allocator, chat.tools, chat.tool_choice);
                 }
             }
-            const buf = routes_mod.allocChatPrompt(allocator, ctx.tokenizer, chat.roles, chat.contents, enable_thinking, skip_thinking, chat.tools, chat.tool_choice) catch |err| {
+            const buf = routes_mod.allocChatPrompt(allocator, ctx.tokenizer, chat.roles, chat.contents, enable_thinking, skip_thinking, chat.tools, chat.tool_choice, chat.reasoning_effort) catch |err| {
                 try conn.sendError(400, "invalid_request_error", "chat template failed");
                 log.warn("chat template: {s}", .{@errorName(err)});
                 return;

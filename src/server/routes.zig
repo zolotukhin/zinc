@@ -1464,7 +1464,10 @@ const ChatMessage = struct {
 
 const ChatTemplateKwargs = struct {
     enable_thinking: ?bool = null,
+    reasoning_effort: ?[]const u8 = null,
 };
+
+const ReasoningEffort = tokenizer_mod.Tokenizer.ReasoningEffort;
 
 const ChatRequestBody = struct {
     model: []const u8 = "",
@@ -1481,6 +1484,9 @@ const ChatRequestBody = struct {
     // OpenAI-compatible clients of other servers pass template switches here; the
     // top-level `enable_thinking` wins when both are present.
     chat_template_kwargs: ?ChatTemplateKwargs = null,
+    // OpenAI's field; `chat_template_kwargs.reasoning_effort` is the
+    // template-variable spelling. The top-level field wins.
+    reasoning_effort: ?[]const u8 = null,
     enable_mtp: ?bool = null,
     tools: []const RequestTool = &.{},
     tool_choice: ?std.json.Value = null,
@@ -1502,6 +1508,11 @@ pub const ParsedChatRequest = struct {
     /// `chat_template_kwargs.enable_thinking`; `shapeChatRequest` applies it
     /// to templates that read that variable when `enable_thinking` is unset.
     template_enable_thinking: ?bool = null,
+    /// The request's `reasoning_effort`, unchecked: templates that do not read
+    /// one ignore it. `checkReasoningEffort` validates it for Qwen4.
+    reasoning_effort_text: ?[]const u8 = null,
+    /// Set by request shaping for templates that state an effort (Qwen4).
+    reasoning_effort: ?ReasoningEffort = null,
     tools: []const tool_format.ToolDefinition,
     tool_choice: ToolChoice,
     /// Owned by `stop_allocator`; see `parseStopSequences`.
@@ -1547,7 +1558,7 @@ fn estimateChatPromptBytes(roles: []const []const u8, contents: []const []const 
     return total;
 }
 
-fn buildChatPrompt(allocator: std.mem.Allocator, tokenizer: *const tokenizer_mod.Tokenizer, roles: []const []const u8, contents: []const []const u8, enable_thinking: ?bool, skip_thinking_template: bool, tools: []const tool_format.ToolDefinition, tool_choice: ToolChoice, buf: []u8) ![]const u8 {
+fn buildChatPrompt(allocator: std.mem.Allocator, tokenizer: *const tokenizer_mod.Tokenizer, roles: []const []const u8, contents: []const []const u8, enable_thinking: ?bool, skip_thinking_template: bool, tools: []const tool_format.ToolDefinition, tool_choice: ToolChoice, reasoning_effort: ?ReasoningEffort, buf: []u8) ![]const u8 {
     const tf = tool_format.forTokenizer(tokenizer);
     const tools_for_template = if (tool_choice == .none) @as([]const tool_format.ToolDefinition, &.{}) else tools;
     const forced_tool_name = if (!tf.usesJsonPrefill()) null else forcedSingleToolName(tools_for_template, tool_choice);
@@ -1555,6 +1566,7 @@ fn buildChatPrompt(allocator: std.mem.Allocator, tokenizer: *const tokenizer_mod
     defer if (forced_tool_first_arg_name) |name| allocator.free(name);
     return tokenizer.applyChatTemplateWithOptions(roles, contents, .{
         .enable_thinking = enable_thinking,
+        .reasoning_effort = reasoning_effort,
         .skip_thinking_template = skip_thinking_template and !tf.native_gemma,
         .tools = tools_for_template,
         .require_tool_call = tool_choice == .required,
@@ -1574,13 +1586,14 @@ pub fn allocChatPrompt(
     skip_thinking_template: bool,
     tools: []const tool_format.ToolDefinition,
     tool_choice: ToolChoice,
+    reasoning_effort: ?ReasoningEffort,
 ) ![]u8 {
     var capacity = estimateChatPromptBytes(roles, contents, supportsEnabledThinking(tokenizer, enable_thinking), tools);
     var attempts: u8 = 0;
     while (attempts < 4) : (attempts += 1) {
         const prompt_buf = try allocator.alloc(u8, capacity);
 
-        const prompt = buildChatPrompt(allocator, tokenizer, roles, contents, enable_thinking, skip_thinking_template, tools, tool_choice, prompt_buf) catch |err| {
+        const prompt = buildChatPrompt(allocator, tokenizer, roles, contents, enable_thinking, skip_thinking_template, tools, tool_choice, reasoning_effort, prompt_buf) catch |err| {
             allocator.free(prompt_buf);
             if (err == error.BufferTooSmall) {
                 capacity *= 2;
@@ -2081,6 +2094,7 @@ pub fn parseChatRequest(allocator: std.mem.Allocator, body: []const u8) !ParsedC
         .top_p = parsed.value.top_p,
         .enable_thinking = parsed.value.enable_thinking,
         .template_enable_thinking = if (parsed.value.chat_template_kwargs) |kwargs| kwargs.enable_thinking else null,
+        .reasoning_effort_text = parsed.value.reasoning_effort orelse if (parsed.value.chat_template_kwargs) |kwargs| kwargs.reasoning_effort else null,
         .tools = tools_out,
         .tool_choice = if (tools_enabled) parseToolChoice(parsed.value.tool_choice) else .auto,
         .stop = stop,
@@ -2156,6 +2170,31 @@ fn applyTemplateThinkingSwitch(parsed: *ParsedChatRequest, tokenizer: *const tok
     if (value) dropInjectedDefaultSystem(parsed, true);
 }
 
+/// The 400 message for a `reasoning_effort` that Qwen4's template would reject:
+/// one it does not name, or one that contradicts the request's thinking
+/// switch. Other templates ignore the field, as before. Call before shaping.
+pub fn checkReasoningEffort(parsed: *const ParsedChatRequest, tokenizer: *const tokenizer_mod.Tokenizer) ?[]const u8 {
+    const text = parsed.reasoning_effort_text orelse return null;
+    if (!tokenizer.isQwen4Template()) return null;
+    const effort = ReasoningEffort.parse(text) orelse return "reasoning_effort must be xhigh, high, low or off";
+    const thinking = parsed.enable_thinking orelse parsed.template_enable_thinking orelse return null;
+    if (thinking != (effort != .off)) return "reasoning_effort conflicts with enable_thinking";
+    return null;
+}
+
+/// Qwen4 states its reasoning effort in the system turn: `off` turns thinking
+/// off and the others on, unless a thinking switch already decided (they
+/// agree; see `checkReasoningEffort`). Like the switch, turning thinking on
+/// drops the answer-directly turn.
+fn applyReasoningEffort(parsed: *ParsedChatRequest, tokenizer: *const tokenizer_mod.Tokenizer) void {
+    if (!tokenizer.isQwen4Template()) return;
+    const effort = ReasoningEffort.parse(parsed.reasoning_effort_text orelse return) orelse return;
+    parsed.reasoning_effort = effort;
+    if (parsed.enable_thinking != null) return;
+    parsed.enable_thinking = effort != .off;
+    if (effort != .off) dropInjectedDefaultSystem(parsed, true);
+}
+
 /// Tool-calling requests skip the Qwen empty-thinking scaffold so the
 /// assistant can begin directly with a <tool_call> block. Qwen4's template
 /// states the reasoning effort outright (`off` unless thinking is enabled), so
@@ -2177,6 +2216,7 @@ pub fn shapeChatRequest(
 ) bool {
     dropInjectedDefaultSystem(parsed, is_gemma or tokenizer.detectTemplateKind() == .inkling2);
     applyTemplateThinkingSwitch(parsed, tokenizer);
+    applyReasoningEffort(parsed, tokenizer);
 
     // If the catalog marks this model's thinking as unstable, force-disable
     // visible thinking but still keep the tokenizer's no-thinking generation
@@ -2207,6 +2247,7 @@ pub const AcceleratorChatShape = struct {
 pub fn shapeAcceleratorChatRequest(parsed: *ParsedChatRequest, tokenizer: *const tokenizer_mod.Tokenizer) AcceleratorChatShape {
     dropInjectedDefaultSystem(parsed, parsed.tools.len == 0 or tokenizer.detectTemplateKind() == .inkling2);
     applyTemplateThinkingSwitch(parsed, tokenizer);
+    applyReasoningEffort(parsed, tokenizer);
     const tools_active = parsed.tools.len > 0 and parsed.tool_choice != .none and
         tool_format.forTokenizer(tokenizer).supports_tools;
     const enable_thinking: ?bool = if (tools_active and parsed.enable_thinking == null) false else parsed.enable_thinking;
@@ -3106,6 +3147,10 @@ fn handleChatCompletions(
     const model_name = resources.display_name;
     const template_kind = tokenizer.detectTemplateKind();
     const is_inkling = template_kind == .inkling2;
+    if (checkReasoningEffort(&parsed, tokenizer)) |message| {
+        try conn.sendError(400, "invalid_request_error", message);
+        return;
+    }
     const skip_thinking_template = shapeChatRequest(
         &parsed,
         tokenizer,
@@ -3139,7 +3184,7 @@ fn handleChatCompletions(
         return;
     };
 
-    const prompt = allocChatPrompt(allocator, tokenizer, parsed.roles, parsed.contents, parsed.enable_thinking, skip_thinking_template, parsed.tools, parsed.tool_choice) catch |err| {
+    const prompt = allocChatPrompt(allocator, tokenizer, parsed.roles, parsed.contents, parsed.enable_thinking, skip_thinking_template, parsed.tools, parsed.tool_choice, parsed.reasoning_effort) catch |err| {
         if (err == error.OutOfMemory) {
             try conn.sendError(500, "internal_error", "Prompt allocation failed");
             return;
@@ -5274,7 +5319,7 @@ test "buildChatPrompt uses tokenizer chat template helper" {
     const roles = [_][]const u8{"user"};
     const contents = [_][]const u8{"hello"};
     var buf: [512]u8 = undefined;
-    const prompt = try buildChatPrompt(std.testing.allocator, &tok, &roles, &contents, null, false, &.{}, .auto, &buf);
+    const prompt = try buildChatPrompt(std.testing.allocator, &tok, &roles, &contents, null, false, &.{}, .auto, null, &buf);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "<|im_start|>system\n") == null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "Do not output labels like 'Thinking Process:'") == null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "<|im_start|>user\nhello<|im_end|>\n") != null);
@@ -5503,7 +5548,7 @@ test "buildChatPrompt uses qwen no-thinking generation suffix when template requ
     const roles = [_][]const u8{"user"};
     const contents = [_][]const u8{"hello"};
     var buf: [512]u8 = undefined;
-    const prompt = try buildChatPrompt(std.testing.allocator, &tok, &roles, &contents, null, false, &.{}, .auto, &buf);
+    const prompt = try buildChatPrompt(std.testing.allocator, &tok, &roles, &contents, null, false, &.{}, .auto, null, &buf);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "<|im_start|>user\nhello<|im_end|>\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, prompt, "<|im_start|>assistant\n<think>\n\n</think>\n\n"));
 }
@@ -5524,7 +5569,7 @@ test "buildChatPrompt enables thinking when requested" {
     const roles = [_][]const u8{"user"};
     const contents = [_][]const u8{"hello"};
     var buf: [512]u8 = undefined;
-    const prompt = try buildChatPrompt(std.testing.allocator, &tok, &roles, &contents, true, false, &.{}, .auto, &buf);
+    const prompt = try buildChatPrompt(std.testing.allocator, &tok, &roles, &contents, true, false, &.{}, .auto, null, &buf);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "<|im_start|>user\nhello<|im_end|>\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, prompt, "<|im_start|>assistant\n<think>\n"));
     try std.testing.expect(std.mem.indexOf(u8, prompt, "</think>") == null);
@@ -5562,7 +5607,7 @@ test "Qwen4 tool requests keep the caller's thinking switch on both servers" {
                 try prepareChatForTokenizer(&parsed, &tok);
             }
             try std.testing.expect(!skip);
-            const prompt = try allocChatPrompt(std.testing.allocator, &tok, parsed.roles, parsed.contents, enable_thinking, skip, parsed.tools, parsed.tool_choice);
+            const prompt = try allocChatPrompt(std.testing.allocator, &tok, parsed.roles, parsed.contents, enable_thinking, skip, parsed.tools, parsed.tool_choice, null);
             defer std.testing.allocator.free(prompt);
             const effort = try std.fmt.allocPrint(std.testing.allocator, "Reasoning effort is set to {s}.", .{case.effort});
             defer std.testing.allocator.free(effort);
@@ -5570,6 +5615,85 @@ test "Qwen4 tool requests keep the caller's thinking switch on both servers" {
             try std.testing.expect(std.mem.indexOf(u8, prompt, effort) != null);
             try std.testing.expect(std.mem.endsWith(u8, prompt, case.generation));
         }
+    }
+}
+
+test "Qwen4 reasoning_effort states the effort and sets the thinking switch on both servers" {
+    var tok = makeTestTokenizer("{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}} {%- if enable_thinking %} <function= <tool_call>");
+    defer tok.token_to_id.deinit();
+    const tools = ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"description\":\"d\",\"parameters\":{\"type\":\"object\"}}}]";
+    const Case = struct { extra: []const u8, effort: []const u8, open: bool };
+    const cases = [_]Case{
+        .{ .extra = ",\"reasoning_effort\":\"xhigh\"", .effort = "xhigh", .open = true },
+        .{ .extra = ",\"reasoning_effort\":\"low\"", .effort = "low", .open = true },
+        .{ .extra = ",\"reasoning_effort\":\"high\"", .effort = "high", .open = true },
+        .{ .extra = ",\"reasoning_effort\":\"off\"", .effort = "off", .open = false },
+        .{ .extra = ",\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}", .effort = "xhigh", .open = true },
+        .{ .extra = ",\"enable_thinking\":true,\"reasoning_effort\":\"xhigh\"", .effort = "xhigh", .open = true },
+        .{ .extra = ",\"chat_template_kwargs\":{\"enable_thinking\":false,\"reasoning_effort\":\"off\"}", .effort = "off", .open = false },
+        // The top-level field wins over the template-variable spelling.
+        .{ .extra = ",\"reasoning_effort\":\"low\",\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}", .effort = "low", .open = true },
+    };
+    for (cases) |case| {
+        for ([_][]const u8{ "", tools }) |tool_part| {
+            for ([_]bool{ false, true }) |accelerator| {
+                const body = try std.fmt.allocPrint(std.testing.allocator, "{{\"messages\":[{{\"role\":\"user\",\"content\":\"u\"}}]{s}{s}}}", .{ tool_part, case.extra });
+                defer std.testing.allocator.free(body);
+                var parsed = try parseChatRequest(std.testing.allocator, body);
+                defer parsed.deinit();
+                try std.testing.expect(checkReasoningEffort(&parsed, &tok) == null);
+                var skip: bool = undefined;
+                var enable_thinking: ?bool = undefined;
+                if (accelerator) {
+                    try prepareChatForTokenizer(&parsed, &tok);
+                    const shape = shapeAcceleratorChatRequest(&parsed, &tok);
+                    skip = shape.skip_thinking_template;
+                    enable_thinking = shape.enable_thinking;
+                } else {
+                    skip = shapeChatRequest(&parsed, &tok, false, false);
+                    enable_thinking = parsed.enable_thinking;
+                    try prepareChatForTokenizer(&parsed, &tok);
+                }
+                try std.testing.expectEqual(@as(?bool, case.open), enable_thinking);
+                const prompt = try allocChatPrompt(std.testing.allocator, &tok, parsed.roles, parsed.contents, enable_thinking, skip, parsed.tools, parsed.tool_choice, parsed.reasoning_effort);
+                defer std.testing.allocator.free(prompt);
+                const effort = try std.fmt.allocPrint(std.testing.allocator, "<|im_start|>system\nReasoning effort is set to {s}.", .{case.effort});
+                defer std.testing.allocator.free(effort);
+                try std.testing.expect(std.mem.startsWith(u8, prompt, effort));
+                const generation = if (case.open) "<|im_start|>assistant\n<think>" else "<|im_start|>assistant\n<think></think>";
+                try std.testing.expect(std.mem.endsWith(u8, prompt, generation));
+                // Thinking turns drop the answer-directly default turn.
+                if (case.open) try std.testing.expect(std.mem.indexOf(u8, prompt, default_chat_system_prompt) == null);
+            }
+        }
+    }
+}
+
+test "reasoning_effort that Qwen4 would reject is a 400 there and ignored elsewhere" {
+    var qwen4 = makeTestTokenizer("{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}} {%- if enable_thinking %} <function= <tool_call>");
+    defer qwen4.token_to_id.deinit();
+    var qwen3 = makeTestTokenizer("<|im_start|> <function= <tool_call> {%- if enable_thinking is defined and enable_thinking is false %}<think>\\n\\n</think>\\n\\n{%- endif %}");
+    defer qwen3.token_to_id.deinit();
+    const user = "{\"messages\":[{\"role\":\"user\",\"content\":\"u\"}]";
+    const Case = struct { body: []const u8, message: []const u8 };
+    const cases = [_]Case{
+        .{ .body = user ++ ",\"reasoning_effort\":\"medium\"}", .message = "reasoning_effort must be xhigh, high, low or off" },
+        .{ .body = user ++ ",\"chat_template_kwargs\":{\"reasoning_effort\":\"max\"}}", .message = "reasoning_effort must be xhigh, high, low or off" },
+        .{ .body = user ++ ",\"enable_thinking\":false,\"reasoning_effort\":\"high\"}", .message = "reasoning_effort conflicts with enable_thinking" },
+        .{ .body = user ++ ",\"enable_thinking\":true,\"reasoning_effort\":\"off\"}", .message = "reasoning_effort conflicts with enable_thinking" },
+        .{ .body = user ++ ",\"chat_template_kwargs\":{\"enable_thinking\":false},\"reasoning_effort\":\"xhigh\"}", .message = "reasoning_effort conflicts with enable_thinking" },
+    };
+    for (cases) |case| {
+        var parsed = try parseChatRequest(std.testing.allocator, case.body);
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(case.message, checkReasoningEffort(&parsed, &qwen4) orelse "accepted");
+        try std.testing.expect(checkReasoningEffort(&parsed, &qwen3) == null);
+        // Templates that do not state an effort ignore it: only a thinking
+        // switch in the request changes their prompt.
+        const no_switch = parsed.enable_thinking == null and parsed.template_enable_thinking == null;
+        _ = shapeChatRequest(&parsed, &qwen3, false, false);
+        try std.testing.expect(parsed.reasoning_effort == null);
+        if (no_switch) try std.testing.expect(parsed.enable_thinking == null);
     }
 }
 
@@ -5633,7 +5757,7 @@ test "tool-calling requests skip qwen thinking scaffold" {
         .parameters_json = "{\"type\":\"object\",\"properties\":{\"filePath\":{\"type\":\"string\"}}}",
     }};
     var buf: [4096]u8 = undefined;
-    const prompt = try buildChatPrompt(std.testing.allocator, &tok, &roles, &contents, null, true, &tools, .auto, &buf);
+    const prompt = try buildChatPrompt(std.testing.allocator, &tok, &roles, &contents, null, true, &tools, .auto, null, &buf);
     try std.testing.expect(std.mem.endsWith(u8, prompt, "<|im_start|>assistant\n"));
     try std.testing.expect(std.mem.indexOf(u8, prompt, "<think>") == null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "<tool_call>") != null);
@@ -5666,7 +5790,7 @@ test "tool-calling with enable_thinking=false keeps the no-thinking scaffold" {
     var buf: [4096]u8 = undefined;
     const skip = shouldSkipThinkingTemplateForRequest(tools.len, .auto, false);
     try std.testing.expect(!skip);
-    const prompt = try buildChatPrompt(std.testing.allocator, &tok, &roles, &contents, false, skip, &tools, .auto, &buf);
+    const prompt = try buildChatPrompt(std.testing.allocator, &tok, &roles, &contents, false, skip, &tools, .auto, null, &buf);
     try std.testing.expect(std.mem.endsWith(u8, prompt, "<|im_start|>assistant\n<think>\n\n</think>\n\n"));
     try std.testing.expect(std.mem.indexOf(u8, prompt, "<tool_call>") != null);
 }
@@ -5687,7 +5811,7 @@ test "force-disabled qwen thinking keeps closed generation scaffold" {
     const roles = [_][]const u8{"user"};
     const contents = [_][]const u8{"hello"};
     var buf: [512]u8 = undefined;
-    const prompt = try buildChatPrompt(std.testing.allocator, &tok, &roles, &contents, false, false, &.{}, .auto, &buf);
+    const prompt = try buildChatPrompt(std.testing.allocator, &tok, &roles, &contents, false, false, &.{}, .auto, null, &buf);
     try std.testing.expect(std.mem.endsWith(u8, prompt, "<|im_start|>assistant\n<think>\n\n</think>\n\n"));
 }
 
@@ -5703,7 +5827,7 @@ test "required single-tool prompt prefills the tool call arguments slot" {
         .parameters_json = "{\"type\":\"object\",\"properties\":{\"filePath\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}}}",
     }};
     var buf: [4096]u8 = undefined;
-    const prompt = try buildChatPrompt(std.testing.allocator, &tok, &roles, &contents, null, true, &tools, .required, &buf);
+    const prompt = try buildChatPrompt(std.testing.allocator, &tok, &roles, &contents, null, true, &tools, .required, null, &buf);
     try std.testing.expect(std.mem.endsWith(u8, prompt, "<|im_start|>assistant\n<tool_call>\n{\"name\":\"write\",\"arguments\":{\"filePath\":"));
 }
 
@@ -5901,7 +6025,7 @@ test "buildChatPrompt succeeds for large Goose-style tool prompts" {
     const prompt_buf = try std.testing.allocator.alloc(u8, estimated);
     defer std.testing.allocator.free(prompt_buf);
 
-    const prompt = buildChatPrompt(std.testing.allocator, &tok, &roles, &contents, null, false, &tools, .auto, prompt_buf) catch |err| {
+    const prompt = buildChatPrompt(std.testing.allocator, &tok, &roles, &contents, null, false, &tools, .auto, null, prompt_buf) catch |err| {
         if (err == error.BufferTooSmall) {
             std.debug.print("estimated={d}\n", .{estimated});
         }
@@ -6907,7 +7031,7 @@ test "native Qwen XML templates order tools and round trip OpenAI assistant hist
     try prepareChatForTokenizer(&parsed, &tok);
     try std.testing.expect(std.mem.indexOf(u8, parsed.contents[2], "<function=read>") != null);
     try std.testing.expect(std.mem.indexOf(u8, parsed.contents[2], "<parameter=offset>\n2\n</parameter>") != null);
-    const prompt = try allocChatPrompt(a, &tok, parsed.roles, parsed.contents, false, false, parsed.tools, parsed.tool_choice);
+    const prompt = try allocChatPrompt(a, &tok, parsed.roles, parsed.contents, false, false, parsed.tools, parsed.tool_choice, null);
     defer a.free(prompt);
     const defs = std.mem.indexOf(u8, prompt, "# Tools").?;
     const guidance = std.mem.indexOf(u8, prompt, "Source changes only.").?;
@@ -6922,7 +7046,7 @@ test "native Qwen XML templates order tools and round trip OpenAI assistant hist
 fn checkNativeChatPromptAllocation(allocator: std.mem.Allocator) !void {
     const tok = makeTestTokenizer("<|im_start|> <function=example>");
     const tools = [_]tool_format.ToolDefinition{.{ .name = "read", .description = "Read a file.", .parameters_json = "{}" }};
-    const prompt = try allocChatPrompt(allocator, &tok, &.{ "system", "user" }, &.{ "Use tools.", "Read." }, false, false, &tools, .auto);
+    const prompt = try allocChatPrompt(allocator, &tok, &.{ "system", "user" }, &.{ "Use tools.", "Read." }, false, false, &tools, .auto, null);
     defer allocator.free(prompt);
 }
 
@@ -6939,15 +7063,15 @@ test "Gemma native tool history resolves SDK ids and continues one model turn" {
     var tok = makeTestTokenizer("<|turn> <|tool_call> <|think|>");
     try std.testing.expect(tool_format.forTokenizer(&tok).native_gemma);
     try prepareChatForTokenizer(&parsed, &tok);
-    const prompt = try allocChatPrompt(a, &tok, parsed.roles, parsed.contents, false, true, parsed.tools, parsed.tool_choice);
+    const prompt = try allocChatPrompt(a, &tok, parsed.roles, parsed.contents, false, true, parsed.tools, parsed.tool_choice, null);
     defer a.free(prompt);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "<|tool>declaration:read{") != null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "<|turn>model\n<|tool_call>call:read{filePath:<|\"|>src/表.mjs<|\"|>,offset:2}<tool_call|><|tool_response>response:read{value:<|\"|>file contents<|\"|>}<tool_response|>") != null);
     try std.testing.expect(std.mem.endsWith(u8, prompt, "<tool_response|>"));
-    const first = try allocChatPrompt(a, &tok, parsed.roles[0..2], parsed.contents[0..2], false, true, parsed.tools, .auto);
+    const first = try allocChatPrompt(a, &tok, parsed.roles[0..2], parsed.contents[0..2], false, true, parsed.tools, .auto, null);
     defer a.free(first);
     try std.testing.expect(std.mem.endsWith(u8, first, "<|turn>model\n<|channel>thought\n<channel|>"));
-    const none = try allocChatPrompt(a, &tok, parsed.roles[0..2], parsed.contents[0..2], false, true, parsed.tools, .none);
+    const none = try allocChatPrompt(a, &tok, parsed.roles[0..2], parsed.contents[0..2], false, true, parsed.tools, .none, null);
     defer a.free(none);
     try std.testing.expect(std.mem.indexOf(u8, none, "declaration:") == null);
     tok.chat_template = "<start_of_turn>";
@@ -6981,7 +7105,7 @@ test "Gemma tool prompts match the pinned checkpoint Jinja template" {
         var parsed = try parseChatRequest(a, case.request);
         defer parsed.deinit();
         try prepareChatForTokenizer(&parsed, &tok);
-        const prompt = try allocChatPrompt(a, &tok, parsed.roles, parsed.contents, parsed.enable_thinking, true, parsed.tools, parsed.tool_choice);
+        const prompt = try allocChatPrompt(a, &tok, parsed.roles, parsed.contents, parsed.enable_thinking, true, parsed.tools, parsed.tool_choice, null);
         defer a.free(prompt);
         std.testing.expectEqualStrings(case.expected, prompt) catch |err| {
             std.debug.print("Gemma template case: {s}\n", .{case.name});
