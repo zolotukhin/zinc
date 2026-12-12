@@ -135,7 +135,15 @@
       "target": "linux-x86_64-vulkan",
       "family": "intel-xe2",
       "runner_variable": "ZINC_RUNNER_INTEL_XE2",
-      "models": ["qwen3-0.6b-q8-0", "qwen36-27b-q4k-m", "qwen35-9b-q4k-m", "qwen38-27b-q4k-m"]
+      "models": ["qwen3-0.6b-q8-0", "qwen36-27b-q4k-m", "qwen35-9b-q4k-m", "qwen38-27b-q4k-m"],
+      "benchmark_models": [
+        "qwen3-0.6b-q8-0",
+        "qwen36-27b-q4k-m",
+        "qwen35-9b-q4k-m",
+        "gemma4-31b-q4k-m",
+        "gemma4-26b-a4b-q4k-m",
+        "qwen38-27b-q4k-m"
+      ]
     },
     {
       "id": "rocm-rdna4",

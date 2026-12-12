@@ -30,11 +30,12 @@ GPU_GROUP_OVERHEAD_MINUTES = 15
 # Vulkan GPU roles prove that a client that disconnects mid-prefill does not
 # poison its generation slot. The probe needs a 3,000-token prompt still in
 # prefill when the server's one-second keepalive fires, so it runs on the
-# slowest-prefilling model the release Vulkan role qualifies (Gemma 4 left the
-# release gate). On the Intel B70 Qwen 3.8 27B prefills those tokens in about
+# slowest-prefilling model the release Vulkan role qualifies (Gemma 4 is still
+# benchmarked on Intel but no longer gates releases). On the Intel B70 Qwen 3.8 27B prefills those tokens in about
 # 1.65 s and the keepalive lands near 1.1 s; the server sees the disconnect
 # only on its next keepalive write, so there the prefill completes and the
-# probe proves slot recovery rather than an early abort.
+# probe proves slot recovery rather than an early abort. Its recovery bound
+# never distinguished the two: Gemma 4 31B's uncancelled prefill also fit in it.
 PREFILL_CANCELLATION_MODEL = "qwen38-27b-q4k-m"
 REFERENCE_LIBRARY_NAME = re.compile(r"lib(?:ggml|llama)[A-Za-z0-9_.+-]*\.(?:so(?:\.[0-9]+)*|dylib|a)")
 # Explicit engine/docs ancestry is reusable. Everything else is a release
@@ -264,6 +265,12 @@ def policy(path=None):
                     2048 <= case["context"] <= 262144, "invalid allocation failure probe")
     require(all(p.get("models") and set(p["models"]).issubset(model_ids) and len(set(p["models"])) == len(p["models"]) for p in profiles),
             "GPU profile is missing its required model matrix")
+    # A role may benchmark and list more models than gate its release; every
+    # release-qualified model must still be in that wider matrix.
+    require(all("benchmark_models" not in p or (
+                isinstance(p["benchmark_models"], list) and len(set(p["benchmark_models"])) == len(p["benchmark_models"]) and
+                set(p["models"]) <= set(p["benchmark_models"]) <= model_ids) for p in profiles),
+            "GPU profile benchmark matrix must contain its release models")
     source_sha(data["reference"]["commit"])
     generation = data["reference"].get("generation", {})
     require(set(generation) == {"batch_size", "micro_batch", "parallel", "kv_cache", "flash_attention"} and
@@ -317,7 +324,8 @@ def release_policy(data=None):
     # explicit scope this is the full preview registry, whose smaller Vulkan
     # roles (RDNA3, Strix Halo) legitimately skip the 27B probe.
     if "release" in data:
-        require(all(PREFILL_CANCELLATION_MODEL in p["models"] for p in selected["gpu_profiles"] if p["target"].endswith("vulkan")),
+        backends = {t["id"]: t["backend"] for t in data["targets"]}
+        require(all(PREFILL_CANCELLATION_MODEL in p["models"] for p in selected["gpu_profiles"] if backends[p["target"]] == "vulkan"),
                 "release Vulkan profiles must qualify the prefill-cancellation model")
     return {**data, **selected}
 
