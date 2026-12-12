@@ -2,6 +2,14 @@
 
 Linux releases qualify AMD on ROCm (Radeon AI PRO R9700) and Intel on Vulkan (Xe2). The workflow builds two release archives, certifies those exact bytes on those two hardware profiles, and promotes them after protected publication approval. The AMD Vulkan profiles (RDNA3, RDNA4, Strix Halo) remain registered as legacy, non-blocking checks; the Vulkan archive still runs on AMD as the legacy path. Metal remains an unsigned preview. The target registry, selected `release` scope, model pins and ABI requirements live in [config/release/targets.json](https://github.com/zolotukhin/zinc/blob/main/config/release/targets.json).
 
+**0.3.0 ships the ROCm archive only.** The Intel host that qualifies the Vulkan
+archive was offline when 0.3.0 was cut, so its `release` scope selects
+`linux-x86_64-rocm` and `rocm-rdna4` alone. The Intel profile stays defined;
+putting `linux-x86_64-vulkan` and `vulkan-intel-xe2` back in the scope restores
+the two-archive launch and needs a fresh candidate. Without a Vulkan profile in
+scope, publication skips the starter catalog check below, and the release notes
+leave out the Vulkan install, starter and Intel sections.
+
 [Linux 0.2.0 is published](https://github.com/zolotukhin/zinc/releases/tag/v0.2.0)
 with the Inkling prefill and DSpark improvements. The [v0.2.0 validation report](/zinc/validation/release-candidate-0.2.0.json)
 identifies the certified archive bytes and hardware checks.
@@ -266,7 +274,7 @@ automatically; inspect Actions runs before retrying to avoid duplicate candidate
 After workflows merge to main and infrastructure is configured:
 
 1. Run the configuration preflight above, then dispatch `release-candidate.yml` on main with an explicit nightly/RC version first. Preparation checks out the immutable dispatched workflow SHA. `main` selects that snapshot; an explicit older full SHA must be its ancestor and have identical release qualification inputs. Changed policy, build/installer inputs, toolchain pins, catalog, release helpers or validation code require a fresh candidate. Dirty source and incomplete hardware assignments fail before outputs/builds.
-2. Review both Linux reports and model results. The [starter review](STARTER_QUALIFICATION.md) promoted only Vulkan inference on R9700 and Intel, with chat/thinking recommendations disabled. Stable publication requires its explicit Vulkan backend scope and catalog coverage for every selected release profile that runs it; with AMD qualified on ROCm, that is the Intel role (`intel-arc`). Apple-only or partial coverage cannot satisfy it. Adding a stable hardware role requires an explicit reviewed catalog mapping. All shipped model sizes must match the policy and default contexts must stay within the qualified limits. Catalog changes require a fresh candidate.
+2. Review both Linux reports and model results. The [starter review](STARTER_QUALIFICATION.md) promoted only Vulkan inference on R9700 and Intel, with chat/thinking recommendations disabled. Stable publication requires its explicit Vulkan backend scope and catalog coverage for every selected release profile that runs it; with AMD qualified on ROCm, that is the Intel role (`intel-arc`), and a ROCm-only scope selects none. Apple-only or partial coverage cannot satisfy it. Adding a stable hardware role requires an explicit reviewed catalog mapping. All shipped model sizes must match the policy and default contexts must stay within the qualified limits. Catalog changes require a fresh candidate.
 3. Dispatch the final candidate with the intended stable version, such as `version=0.1.1`. An RC cannot be renamed. Every final archive already embeds the selected version and the full SHA.
 4. Review the `release-candidate` artifact: two Linux archives, policy, checksums, validation, generated notes, installer and offline provenance. Artifacts expire after 14 days; rebuild/requalify if unavailable.
 5. Dispatch `release.yml` on main with the successful manual candidate run ID. Preflight verifies workflow identity, source ancestry, provenance, complete model/report matrix and protected environment. Review its summary, then approve `release`.

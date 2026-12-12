@@ -105,8 +105,13 @@ def validate_catalog(catalog, release_version):
                     catalog_field(text, "recommended_for_chat", r"true|false") == "false" and
                     catalog_field(text, "thinking_stable", r"true|false") == "false",
                     "starter qualification is Vulkan inference only; chat/thinking require separate reviewed evidence")
+            # The starter runs on Vulkan only. A launch without a Vulkan profile
+            # (0.3.0 shipped ROCm alone) re-qualifies no starter profile, so
+            # its catalog entry keeps the evidence of the release that did.
             profiles = [p["id"] for p in release_policy(policy())["gpu_profiles"] if model["id"] in p["models"]]
-            require(profiles and all(p in STARTER_CATALOG_PROFILES for p in profiles),
+            if not profiles:
+                continue
+            require(all(p in STARTER_CATALOG_PROFILES for p in profiles),
                     "stable starter qualification needs an explicit catalog mapping for every selected profile")
             required = {STARTER_CATALOG_PROFILES[p] for p in profiles}
             require(required.issubset(catalog_tested_profiles(text, catalog)),

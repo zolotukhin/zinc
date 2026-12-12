@@ -227,8 +227,13 @@ def write_json(path, value):
     Path(path).write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
+# Release tests point this at a copy of the live policy with a fixed launch
+# scope, so the contract tests do not follow the scope of the next release.
+POLICY_PATH = ROOT / "config/release/targets.json"
+
+
 def policy(path=None):
-    data = read_json(path or ROOT / "config/release/targets.json")
+    data = read_json(path or POLICY_PATH)
     require(data.get("schema_version") == 1, "unsupported release policy")
     soak_spec = data.get("lifecycle_soak")
     if soak_spec is not None:
