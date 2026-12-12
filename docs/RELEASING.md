@@ -281,6 +281,34 @@ After workflows merge to main and infrastructure is configured:
 6. Publication re-verifies, refreshes main immediately before writes, and requires the candidate source, candidate workflow and publisher to share the same qualification inputs. Documentation-only advancement remains valid; changed gates during approval require a fresh candidate. It creates the final tag at the tested SHA, creates/resumes only this candidate's draft, uploads missing assets without overwriting, downloads/verifies every byte, then publishes. Dependent jobs verify public downloads/installs without relying on token-created tag events to trigger another workflow.
 7. Review all public checks and backend/model/download documentation before closing the release's tracking issue.
 
+### Chat-template check
+
+Packaged qualification checks generation, not whether the prompt is the one
+the model's template would render. ZINC renders chat templates in Zig, so a
+template-detection change can alter a model's prompts without failing any
+qualification check. 0.3.0-rc.1 rendered Qwen 3.8 27B chats with Qwen4's
+template and passed both GPU profiles. Before approving a candidate, run
+`tools/chat_template_parity.py` on the test node. It needs no GPU:
+
+```bash
+./scripts/zig.sh build chat-render-tool          # zig-out/bin/zinc-chat-render
+python3 -I tools/chat_template_parity.py \
+  --zinc-render zig-out/bin/zinc-chat-render \
+  --baseline-render <previous-release>/zig-out/bin/zinc-chat-render \
+  --out out/release-vs-previous.json id=path/to/model.gguf [...]
+```
+
+It renders each request as both servers do: the Vulkan/Metal API and the
+ROCm/CUDA serve path shape chat requests differently. Run it once against the
+previous release's `zinc-chat-render` (build one from that release's source
+with this tool added if it predates it), which must match for every model
+that release served, and once with
+`--reference-server` (a CPU-only `llama-server` built with GPU backends off)
+to see where ZINC still differs from each GGUF's own template. Known
+differences are ZINC's documented defaults: thinking off unless enabled, the
+[default system turn](API.md#post-v1-chat-completions), and no
+`reasoning_effort`.
+
 The same published candidate can be rechecked without writes. Different bytes or another candidate under an existing version fail. A partially uploaded draft for this candidate can resume. An orphan tag without its candidate draft requires manual inspection. Failed public checks remain visible; the workflow does not delete or silently replace a release.
 
 The CPU release contracts rehearse an upload accepted by GitHub whose reply is

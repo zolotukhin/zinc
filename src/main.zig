@@ -3181,21 +3181,17 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
                 try conn.sendError(400, "invalid_request_error", "invalid tool-call history");
                 return;
             };
-            // Preserve this backend's original prompt for ordinary chat while
-            // sharing content-array, tool schema and tool-result parsing with
-            // the Vulkan/Metal API.
-            if (chat.injected_default_system and chat.tools.len == 0) {
-                chat.roles = chat.roles[1..];
-                chat.contents = chat.contents[1..];
-            }
+            // Content arrays, tool schemas and tool results parse as in the
+            // Vulkan/Metal API; the shaping below is this backend's own and is
+            // shared with `zinc-chat-render --server rocm`.
+            const shape = routes_mod.shapeAcceleratorChatRequest(chat, ctx.tokenizer);
             if (chat.roles.len == 0) {
                 try conn.sendError(400, "invalid_request_error", "missing messages");
                 return;
             }
-            tools_active = chat.tools.len > 0 and chat.tool_choice != .none and
-                tool_format_mod.forTokenizer(ctx.tokenizer).supports_tools;
-            if (tools_active and enable_thinking == null) enable_thinking = false;
-            const skip_thinking = routes_mod.shouldSkipThinkingTemplateForRequest(chat.tools.len, chat.tool_choice, enable_thinking);
+            tools_active = shape.tools_active;
+            enable_thinking = shape.enable_thinking;
+            const skip_thinking = shape.skip_thinking_template;
             if (tool_format_mod.forTokenizer(ctx.tokenizer).usesJsonPrefill()) {
                 if (routes_mod.forcedSingleToolName(chat.tools, chat.tool_choice)) |name| {
                     forced_tool_name = try allocator.dupe(u8, name);

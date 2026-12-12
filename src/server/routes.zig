@@ -1387,6 +1387,8 @@ fn logprobsRequested(value: ?std.json.Value) bool {
     return switch (v) {
         .bool => |b| b,
         .integer => |n| n > 0,
+        // Chat requests keep numbers as text (see parseChatRequest).
+        .number_string => |text| (std.fmt.parseFloat(f64, text) catch 1) > 0,
         .null => false,
         else => true,
     };
@@ -1460,6 +1462,10 @@ const ChatMessage = struct {
     tool_call_id: []const u8 = "",
 };
 
+const ChatTemplateKwargs = struct {
+    enable_thinking: ?bool = null,
+};
+
 const ChatRequestBody = struct {
     model: []const u8 = "",
     session_id: []const u8 = "",
@@ -1472,6 +1478,9 @@ const ChatRequestBody = struct {
     temperature: f32 = 0.0,
     top_p: f32 = 1.0,
     enable_thinking: ?bool = null,
+    // OpenAI-compatible clients of other servers pass template switches here; the
+    // top-level `enable_thinking` wins when both are present.
+    chat_template_kwargs: ?ChatTemplateKwargs = null,
     enable_mtp: ?bool = null,
     tools: []const RequestTool = &.{},
     tool_choice: ?std.json.Value = null,
@@ -1490,6 +1499,9 @@ pub const ParsedChatRequest = struct {
     temperature: f32,
     top_p: f32,
     enable_thinking: ?bool,
+    /// `chat_template_kwargs.enable_thinking`; `shapeChatRequest` applies it
+    /// to templates that read that variable when `enable_thinking` is unset.
+    template_enable_thinking: ?bool = null,
     tools: []const tool_format.ToolDefinition,
     tool_choice: ToolChoice,
     /// Owned by `stop_allocator`; see `parseStopSequences`.
@@ -1962,6 +1974,9 @@ fn appendAssistantToolCallHistoryBlock(
 pub fn parseChatRequest(allocator: std.mem.Allocator, body: []const u8) !ParsedChatRequest {
     var parsed = try std.json.parseFromSlice(ChatRequestBody, allocator, body, .{
         .ignore_unknown_fields = true,
+        // Keep numbers in tool schemas as the client wrote them (`2.0` stays
+        // `2.0`), the way the chat templates' `tojson` prints them.
+        .parse_numbers = false,
     });
     errdefer parsed.deinit();
 
@@ -2065,6 +2080,7 @@ pub fn parseChatRequest(allocator: std.mem.Allocator, body: []const u8) !ParsedC
         .temperature = parsed.value.temperature,
         .top_p = parsed.value.top_p,
         .enable_thinking = parsed.value.enable_thinking,
+        .template_enable_thinking = if (parsed.value.chat_template_kwargs) |kwargs| kwargs.enable_thinking else null,
         .tools = tools_out,
         .tool_choice = if (tools_enabled) parseToolChoice(parsed.value.tool_choice) else .auto,
         .stop = stop,
@@ -2126,6 +2142,79 @@ fn prepareGemmaToolHistory(parsed: *ParsedChatRequest) !void {
     parsed.roles = roles[0..count];
     parsed.contents = contents[0..count];
     parsed.injected_default_system = false;
+}
+
+/// `chat_template_kwargs.enable_thinking` is a template variable, so it only
+/// switches templates that read it (Inkling reads an effort instead) and only
+/// when the top-level field is unset. Turning thinking on drops the
+/// answer-directly turn, as the top-level switch does in `parseChatRequest`.
+fn applyTemplateThinkingSwitch(parsed: *ParsedChatRequest, tokenizer: *const tokenizer_mod.Tokenizer) void {
+    if (parsed.enable_thinking != null) return;
+    const value = parsed.template_enable_thinking orelse return;
+    if (std.mem.indexOf(u8, tokenizer.chat_template orelse "", "enable_thinking") == null) return;
+    parsed.enable_thinking = value;
+    if (value) dropInjectedDefaultSystem(parsed, true);
+}
+
+/// Tool-calling requests skip the Qwen empty-thinking scaffold so the
+/// assistant can begin directly with a <tool_call> block. Qwen4's template
+/// states the reasoning effort outright (`off` unless thinking is enabled), so
+/// it keeps the caller's switch; skipping would turn `true` into `off`.
+fn skipThinkingTemplate(parsed: *const ParsedChatRequest, tokenizer: *const tokenizer_mod.Tokenizer, enable_thinking: ?bool) bool {
+    return !tokenizer.isQwen4Template() and
+        shouldSkipThinkingTemplateForRequest(parsed.tools.len, parsed.tool_choice, enable_thinking);
+}
+
+/// Request shaping the Vulkan/Metal chat handler applies between parsing and
+/// rendering the prompt; shared with `zinc-chat-render` so the CPU-only
+/// template check renders what the server would. Returns whether the Qwen
+/// empty-thinking scaffold is skipped. Run `prepareChatForTokenizer` afterwards.
+pub fn shapeChatRequest(
+    parsed: *ParsedChatRequest,
+    tokenizer: *const tokenizer_mod.Tokenizer,
+    is_gemma: bool,
+    force_disable_thinking: bool,
+) bool {
+    dropInjectedDefaultSystem(parsed, is_gemma or tokenizer.detectTemplateKind() == .inkling2);
+    applyTemplateThinkingSwitch(parsed, tokenizer);
+
+    // If the catalog marks this model's thinking as unstable, force-disable
+    // visible thinking but still keep the tokenizer's no-thinking generation
+    // suffix. Some Qwen thinking models stop immediately after a bare assistant
+    // header, but answer correctly after the closed <think></think> scaffold.
+    if (force_disable_thinking) parsed.enable_thinking = false;
+
+    const skip_thinking_template = skipThinkingTemplate(parsed, tokenizer, parsed.enable_thinking);
+    if (skip_thinking_template) parsed.enable_thinking = null;
+    return skip_thinking_template;
+}
+
+/// How the ROCm/CUDA serve path renders a chat request.
+pub const AcceleratorChatShape = struct {
+    /// The template's thinking switch; null keeps the model default.
+    enable_thinking: ?bool,
+    skip_thinking_template: bool,
+    /// Tools are rendered and the output is parsed for tool calls.
+    tools_active: bool,
+};
+
+/// Request shaping of the ROCm/CUDA serve path in `main.zig`, shared with
+/// `zinc-chat-render --server rocm`. It keeps that backend's original prompt
+/// for ordinary chat: only a tool request keeps the answer-directly system
+/// turn, and a tool request without a thinking switch closes the thinking
+/// scaffold. Run `prepareChatForTokenizer` first; for Gemma it already
+/// rebuilds the turns without the injected system turn.
+pub fn shapeAcceleratorChatRequest(parsed: *ParsedChatRequest, tokenizer: *const tokenizer_mod.Tokenizer) AcceleratorChatShape {
+    dropInjectedDefaultSystem(parsed, parsed.tools.len == 0 or tokenizer.detectTemplateKind() == .inkling2);
+    applyTemplateThinkingSwitch(parsed, tokenizer);
+    const tools_active = parsed.tools.len > 0 and parsed.tool_choice != .none and
+        tool_format.forTokenizer(tokenizer).supports_tools;
+    const enable_thinking: ?bool = if (tools_active and parsed.enable_thinking == null) false else parsed.enable_thinking;
+    return .{
+        .enable_thinking = enable_thinking,
+        .skip_thinking_template = skipThinkingTemplate(parsed, tokenizer, enable_thinking),
+        .tools_active = tools_active,
+    };
 }
 
 /// SDK history is OpenAI JSON; render its assistant calls in the model's native
@@ -3017,22 +3106,12 @@ fn handleChatCompletions(
     const model_name = resources.display_name;
     const template_kind = tokenizer.detectTemplateKind();
     const is_inkling = template_kind == .inkling2;
-    dropInjectedDefaultSystem(&parsed, resources.model.config.architecture == .gemma or is_inkling);
-
-    // If the catalog marks this model's thinking as unstable, force-disable
-    // visible thinking but still keep the tokenizer's no-thinking generation
-    // suffix. Some Qwen thinking models stop immediately after a bare assistant
-    // header, but answer correctly after the closed <think></think> scaffold.
-    const force_disable_thinking = shouldForceDisableThinking(resources.managed_id, resources.model_path, resources.display_name);
-    if (force_disable_thinking) {
-        parsed.enable_thinking = false;
-    }
-    // Tool-calling requests skip the Qwen empty-thinking scaffold so the
-    // assistant can begin directly with a <tool_call> block.
-    const skip_thinking_template = shouldSkipThinkingTemplateForRequest(parsed.tools.len, parsed.tool_choice, parsed.enable_thinking);
-    if (skip_thinking_template) {
-        parsed.enable_thinking = null;
-    }
+    const skip_thinking_template = shapeChatRequest(
+        &parsed,
+        tokenizer,
+        resources.model.config.architecture == .gemma,
+        shouldForceDisableThinking(resources.managed_id, resources.model_path, resources.display_name),
+    );
     if (comptime !runtime.supports_sampling_controls) {
         if (parsed.temperature > 0.0001 or parsed.top_p < 0.9999) {
             try conn.sendError(400, "invalid_request_error", "Metal server currently supports greedy decoding only (temperature=0, top_p=1)");
@@ -5015,6 +5094,8 @@ test "logprobsRequested: null and false are not requested; true and a positive c
     try std.testing.expect(!logprobsRequested(.{ .integer = 0 }));
     try std.testing.expect(logprobsRequested(.{ .bool = true }));
     try std.testing.expect(logprobsRequested(.{ .integer = 5 }));
+    try std.testing.expect(!logprobsRequested(.{ .number_string = "0" }));
+    try std.testing.expect(logprobsRequested(.{ .number_string = "5" }));
 }
 
 test "firstUnsupportedChatParam: logprobs requested is rejected" {
@@ -5447,6 +5528,78 @@ test "buildChatPrompt enables thinking when requested" {
     try std.testing.expect(std.mem.indexOf(u8, prompt, "<|im_start|>user\nhello<|im_end|>\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, prompt, "<|im_start|>assistant\n<think>\n"));
     try std.testing.expect(std.mem.indexOf(u8, prompt, "</think>") == null);
+}
+
+test "Qwen4 tool requests keep the caller's thinking switch on both servers" {
+    // Qwen4 states the effort in its template, so tools never skip it. Qwen4
+    // runs on the ROCm/CUDA serve path; the Vulkan/Metal API shapes the same.
+    var tok = makeTestTokenizer("{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}} {%- if enable_thinking %} <function= <tool_call>");
+    defer tok.token_to_id.deinit();
+    const Case = struct { thinking: []const u8, effort: []const u8, generation: []const u8 };
+    const cases = [_]Case{
+        .{ .thinking = "", .effort = "off", .generation = "<|im_start|>assistant\n<think></think>" },
+        .{ .thinking = ",\"enable_thinking\":false", .effort = "off", .generation = "<|im_start|>assistant\n<think></think>" },
+        .{ .thinking = ",\"enable_thinking\":true", .effort = "high", .generation = "<|im_start|>assistant\n<think>" },
+        .{ .thinking = ",\"chat_template_kwargs\":{\"enable_thinking\":true}", .effort = "high", .generation = "<|im_start|>assistant\n<think>" },
+    };
+    for (cases) |case| {
+        for ([_]bool{ false, true }) |accelerator| {
+            const body = try std.fmt.allocPrint(std.testing.allocator, "{{\"messages\":[{{\"role\":\"system\",\"content\":\"s\"}},{{\"role\":\"user\",\"content\":\"u\"}}],\"tools\":[{{\"type\":\"function\",\"function\":{{\"name\":\"f\",\"description\":\"d\",\"parameters\":{{\"type\":\"object\"}}}}}}]{s}}}", .{case.thinking});
+            defer std.testing.allocator.free(body);
+            var parsed = try parseChatRequest(std.testing.allocator, body);
+            defer parsed.deinit();
+            var skip: bool = undefined;
+            var enable_thinking: ?bool = undefined;
+            if (accelerator) {
+                try prepareChatForTokenizer(&parsed, &tok);
+                const shape = shapeAcceleratorChatRequest(&parsed, &tok);
+                try std.testing.expect(shape.tools_active);
+                skip = shape.skip_thinking_template;
+                enable_thinking = shape.enable_thinking;
+            } else {
+                skip = shapeChatRequest(&parsed, &tok, false, false);
+                enable_thinking = parsed.enable_thinking;
+                try prepareChatForTokenizer(&parsed, &tok);
+            }
+            try std.testing.expect(!skip);
+            const prompt = try allocChatPrompt(std.testing.allocator, &tok, parsed.roles, parsed.contents, enable_thinking, skip, parsed.tools, parsed.tool_choice);
+            defer std.testing.allocator.free(prompt);
+            const effort = try std.fmt.allocPrint(std.testing.allocator, "Reasoning effort is set to {s}.", .{case.effort});
+            defer std.testing.allocator.free(effort);
+            try std.testing.expect(std.mem.startsWith(u8, prompt, "<|im_start|>system\n"));
+            try std.testing.expect(std.mem.indexOf(u8, prompt, effort) != null);
+            try std.testing.expect(std.mem.endsWith(u8, prompt, case.generation));
+        }
+    }
+}
+
+test "ROCm/CUDA chat shaping keeps the default system turn for tool requests only" {
+    var qwen = makeTestTokenizer("<|im_start|> <function= <tool_call> {%- if enable_thinking is defined and enable_thinking is false %}<think>\\n\\n</think>\\n\\n{%- endif %}");
+    defer qwen.token_to_id.deinit();
+    const tools = ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"description\":\"d\",\"parameters\":{\"type\":\"object\"}}}]";
+    const user = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]";
+    const Case = struct { body: []const u8, first_role: []const u8, tools_active: bool, thinking: ?bool, skip: bool };
+    const cases = [_]Case{
+        // Ordinary chat keeps this backend's original prompt: no default turn.
+        .{ .body = user ++ "}", .first_role = "user", .tools_active = false, .thinking = null, .skip = false },
+        // A tool request keeps it and closes the scaffold unless asked to think.
+        .{ .body = user ++ tools ++ "}", .first_role = "system", .tools_active = true, .thinking = false, .skip = false },
+        // Asking to think on a Qwen 3.x tool request drops the default turn and
+        // opens the bare header, as on the Vulkan/Metal API.
+        .{ .body = user ++ tools ++ ",\"enable_thinking\":true}", .first_role = "user", .tools_active = true, .thinking = true, .skip = true },
+        .{ .body = user ++ tools ++ ",\"chat_template_kwargs\":{\"enable_thinking\":true}}", .first_role = "user", .tools_active = true, .thinking = true, .skip = true },
+        .{ .body = user ++ tools ++ ",\"tool_choice\":\"none\"}", .first_role = "system", .tools_active = false, .thinking = null, .skip = false },
+    };
+    for (cases) |case| {
+        var parsed = try parseChatRequest(std.testing.allocator, case.body);
+        defer parsed.deinit();
+        try prepareChatForTokenizer(&parsed, &qwen);
+        const shape = shapeAcceleratorChatRequest(&parsed, &qwen);
+        try std.testing.expectEqualStrings(case.first_role, parsed.roles[0]);
+        try std.testing.expectEqual(case.tools_active, shape.tools_active);
+        try std.testing.expectEqual(case.thinking, shape.enable_thinking);
+        try std.testing.expectEqual(case.skip, shape.skip_thinking_template);
+    }
 }
 
 test "tool-calling requests skip qwen thinking scaffold" {
@@ -5890,6 +6043,66 @@ test "parseChatRequest preserves full message history" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.7), parsed.temperature, 0.0001);
     try std.testing.expectApproxEqAbs(@as(f32, 0.9), parsed.top_p, 0.0001);
     try std.testing.expectEqual(@as(?bool, true), parsed.enable_thinking);
+}
+
+test "chat_template_kwargs.enable_thinking switches templates that read it; the top-level field wins" {
+    var qwen = makeTestTokenizer("<|im_start|>{%- if enable_thinking is defined and enable_thinking is false %}<think>\\n\\n</think>\\n\\n{%- endif %}");
+    defer qwen.token_to_id.deinit();
+    var effort_only = makeTestTokenizer("<|im_start|>{{ reasoning_effort }}");
+    defer effort_only.token_to_id.deinit();
+    const Case = struct { body: []const u8, reads: ?bool, ignores: ?bool, default_system_after_reads: bool };
+    const user = "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]";
+    const cases = [_]Case{
+        .{ .body = "{" ++ user ++ ",\"chat_template_kwargs\":{\"enable_thinking\":true,\"reasoning_effort\":\"low\"}}", .reads = true, .ignores = null, .default_system_after_reads = false },
+        .{ .body = "{" ++ user ++ ",\"chat_template_kwargs\":{\"enable_thinking\":false}}", .reads = false, .ignores = null, .default_system_after_reads = true },
+        .{ .body = "{" ++ user ++ ",\"enable_thinking\":false,\"chat_template_kwargs\":{\"enable_thinking\":true}}", .reads = false, .ignores = false, .default_system_after_reads = true },
+        .{ .body = "{" ++ user ++ ",\"chat_template_kwargs\":null}", .reads = null, .ignores = null, .default_system_after_reads = true },
+        .{ .body = "{" ++ user ++ "}", .reads = null, .ignores = null, .default_system_after_reads = true },
+    };
+    for (cases) |case| {
+        var parsed = try parseChatRequest(std.testing.allocator, case.body);
+        defer parsed.deinit();
+        _ = shapeChatRequest(&parsed, &qwen, false, false);
+        try std.testing.expectEqual(case.reads, parsed.enable_thinking);
+        try std.testing.expectEqual(case.default_system_after_reads, parsed.injected_default_system);
+
+        var other = try parseChatRequest(std.testing.allocator, case.body);
+        defer other.deinit();
+        _ = shapeChatRequest(&other, &effort_only, false, false);
+        try std.testing.expectEqual(case.ignores, other.enable_thinking);
+    }
+}
+
+test "native XML tool history keeps argument number text and spaces nested JSON" {
+    var tok = makeTestTokenizer("<|im_start|> <function= <tool_call>");
+    defer tok.token_to_id.deinit();
+    const body =
+        \\{"messages":[{"role":"user","content":"go"},{"role":"assistant","content":"","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{\"ratio\": 2.0, \"opts\": {\"depth\": 1.5, \"tags\": [\"a\", \"b\"]}}"}}]},{"role":"tool","tool_call_id":"c","content":"ok"}],"tools":[{"type":"function","function":{"name":"f","description":"d","parameters":{"type":"object"}}}]}
+    ;
+    var parsed = try parseChatRequest(std.testing.allocator, body);
+    defer parsed.deinit();
+    _ = shapeChatRequest(&parsed, &tok, false, false);
+    try prepareChatForTokenizer(&parsed, &tok);
+    var found = false;
+    for (parsed.roles, parsed.contents) |role, content| {
+        if (!std.mem.eql(u8, role, "assistant")) continue;
+        try std.testing.expect(std.mem.indexOf(u8, content, "<parameter=ratio>\n2.0\n</parameter>") != null);
+        try std.testing.expect(std.mem.indexOf(u8, content, "<parameter=opts>\n{\"depth\": 1.5, \"tags\": [\"a\", \"b\"]}\n</parameter>") != null);
+        found = true;
+    }
+    try std.testing.expect(found);
+}
+
+test "parseChatRequest keeps tool schema numbers as the client wrote them" {
+    const body =
+        \\{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","description":"d","parameters":{"type":"object","properties":{"x":{"type":"number","minimum":2.0,"default":1e-7,"maxItems":3}}}}}]}
+    ;
+    var parsed = try parseChatRequest(std.testing.allocator, body);
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), parsed.tools.len);
+    try std.testing.expectEqualStrings(
+        \\{"type":"object","properties":{"x":{"type":"number","minimum":2.0,"default":1e-7,"maxItems":3}}}
+    , parsed.tools[0].parameters_json);
 }
 
 test "parseChatRequest prepends default system guidance when missing" {

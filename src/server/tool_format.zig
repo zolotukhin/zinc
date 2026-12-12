@@ -436,7 +436,9 @@ fn parseCallInner(inner: []const u8, tools: []const ToolDefinition, allocator: s
     defer arena.deinit();
     const a = arena.allocator();
     if (!std.mem.startsWith(u8, inner, "<function=")) {
-        const json = std.json.parseFromSliceLeaky(std.json.Value, a, inner, .{}) catch return null;
+        // Numbers keep their text (`2.0` stays `2.0`) through history replay
+        // and into the arguments returned to the client.
+        const json = std.json.parseFromSliceLeaky(std.json.Value, a, inner, .{ .parse_numbers = false }) catch return null;
         if (json != .object) return null;
         const name = json.object.get("name") orelse return null;
         if (name != .string) return null;
@@ -487,7 +489,7 @@ fn parseCallInner(inner: []const u8, tools: []const ToolDefinition, allocator: s
                             else if (std.mem.eql(u8, scalar, "None"))
                                 .null
                             else
-                                std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch .{ .string = raw };
+                                std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{ .parse_numbers = false }) catch .{ .string = raw };
                         }
                     }
                 }
@@ -506,7 +508,10 @@ pub fn appendAssistantCall(buf: *std.ArrayList(u8), allocator: std.mem.Allocator
         try buf.print(allocator, "<tool_call>\n{{\"name\":{s},\"arguments\":{s}}}\n</tool_call>\n", .{ escaped_name, arguments });
         return;
     }
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, arguments, .{});
+    // Numbers stay as the client wrote them; the templates print non-string
+    // values with `tojson` (Qwen 3.5's `| string` differs only for booleans
+    // and null, which it prints as Python's True/False/None).
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, arguments, .{ .parse_numbers = false });
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidToolArguments;
     try buf.print(allocator, "<tool_call>\n<function={s}>\n", .{name});
@@ -516,13 +521,65 @@ pub fn appendAssistantCall(buf: *std.ArrayList(u8), allocator: std.mem.Allocator
         if (entry.value_ptr.* == .string) {
             try buf.appendSlice(allocator, entry.value_ptr.string);
         } else {
-            const json = try std.json.Stringify.valueAlloc(allocator, entry.value_ptr.*, .{});
-            defer allocator.free(json);
-            try buf.appendSlice(allocator, json);
+            try appendTojson(entry.value_ptr.*, buf, allocator);
         }
         try buf.appendSlice(allocator, "\n</parameter>\n");
     }
     try buf.appendSlice(allocator, "</function>\n</tool_call>\n");
+}
+
+test "native XML history prints non-string arguments with tojson and keeps number text" {
+    const allocator = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+    try appendAssistantCall(&buf, allocator, "read_file",
+        \\{"path":"a.txt","limit":10,"ratio":2.0,"tags":["a","b"],"opts":{"follow":true,"depth":1.5},"dry_run":false,"note":null}
+    , true);
+    try std.testing.expectEqualStrings(
+        \\<tool_call>
+        \\<function=read_file>
+        \\<parameter=path>
+        \\a.txt
+        \\</parameter>
+        \\<parameter=limit>
+        \\10
+        \\</parameter>
+        \\<parameter=ratio>
+        \\2.0
+        \\</parameter>
+        \\<parameter=tags>
+        \\["a", "b"]
+        \\</parameter>
+        \\<parameter=opts>
+        \\{"follow": true, "depth": 1.5}
+        \\</parameter>
+        \\<parameter=dry_run>
+        \\false
+        \\</parameter>
+        \\<parameter=note>
+        \\null
+        \\</parameter>
+        \\</function>
+        \\</tool_call>
+        \\
+    , buf.items);
+}
+
+test "ChatML signatures print the parameters schema like the template's tojson" {
+    const allocator = std.testing.allocator;
+    // Key order, number text and non-ASCII text are kept; separators match
+    // Python's json.dumps defaults.
+    const tools = [_]ToolDefinition{.{
+        .name = "pick",
+        .description = "Pick one.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"number\",\"minimum\":2.0,\"maximum\":1e-7,\"enum\":[1,2,null,true]},\"city\":{\"type\":\"string\",\"description\":\"caf\u{e9} \\\"x\\\"\"}},\"required\":[\"n\"]}",
+    }};
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+    try chatmlToolFormat().renderToolDefinitions(&tools, &buf, allocator);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items,
+        \\{"type": "function", "function": {"name": "pick", "description": "Pick one.", "parameters": {"type": "object", "properties": {"n": {"type": "number", "minimum": 2.0, "maximum": 1e-7, "enum": [1, 2, null, true]}, "city": {"type": "string", "description": "café \"x\""}}, "required": ["n"]}}}
+    ) != null);
 }
 
 test "ChatML tool descriptions remain valid JSON with quotes newlines and Unicode" {
@@ -560,6 +617,8 @@ fn chatml_xml_render_defs(_: *anyopaque, tools: []const ToolDefinition, buf: *st
 }
 
 /// One `{"type": "function", ...}` signature line of a ChatML tools block.
+/// The templates print it with `tool | tojson`, so the parameters schema is
+/// written with the same `", "` and `": "` separators.
 fn appendChatmlSignature(tool: ToolDefinition, buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
     const name_json = try std.json.Stringify.valueAlloc(allocator, tool.name, .{});
     defer allocator.free(name_json);
@@ -570,8 +629,56 @@ fn appendChatmlSignature(tool: ToolDefinition, buf: *std.ArrayList(u8), allocato
     try buf.appendSlice(allocator, ", \"description\": ");
     try buf.appendSlice(allocator, description_json);
     try buf.appendSlice(allocator, ", \"parameters\": ");
-    try buf.appendSlice(allocator, tool.parameters_json);
+    if (std.json.parseFromSlice(std.json.Value, allocator, tool.parameters_json, .{ .parse_numbers = false })) |schema| {
+        defer schema.deinit();
+        try appendTojson(schema.value, buf, allocator);
+    } else |_| {
+        try buf.appendSlice(allocator, tool.parameters_json);
+    }
     try buf.appendSlice(allocator, "}}\n");
+}
+
+/// Write `value` as Jinja's `tojson` does in the Qwen chat templates (Python's
+/// `json.dumps` defaults): `", "` between items, `": "` after keys, key order
+/// kept, non-ASCII text unescaped. Numbers are written as parsed text.
+fn appendTojson(value: std.json.Value, buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
+    switch (value) {
+        .null => try buf.appendSlice(allocator, "null"),
+        .bool => |b| try buf.appendSlice(allocator, if (b) "true" else "false"),
+        .integer => |n| try buf.print(allocator, "{d}", .{n}),
+        .float, .number_string => {
+            const text = try std.json.Stringify.valueAlloc(allocator, value, .{});
+            defer allocator.free(text);
+            try buf.appendSlice(allocator, text);
+        },
+        .string => |text| {
+            const quoted = try std.json.Stringify.valueAlloc(allocator, text, .{});
+            defer allocator.free(quoted);
+            try buf.appendSlice(allocator, quoted);
+        },
+        .array => |items| {
+            try buf.append(allocator, '[');
+            for (items.items, 0..) |item, index| {
+                if (index > 0) try buf.appendSlice(allocator, ", ");
+                try appendTojson(item, buf, allocator);
+            }
+            try buf.append(allocator, ']');
+        },
+        .object => |object| {
+            try buf.append(allocator, '{');
+            var it = object.iterator();
+            var index: usize = 0;
+            while (it.next()) |entry| : (index += 1) {
+                if (index > 0) try buf.appendSlice(allocator, ", ");
+                const key = try std.json.Stringify.valueAlloc(allocator, entry.key_ptr.*, .{});
+                defer allocator.free(key);
+                try buf.appendSlice(allocator, key);
+                try buf.appendSlice(allocator, ": ");
+                try appendTojson(entry.value_ptr.*, buf, allocator);
+            }
+            try buf.append(allocator, '}');
+        },
+    }
 }
 
 /// Qwen4's tools block, word for word from its template; the chat template

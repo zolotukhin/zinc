@@ -841,6 +841,23 @@ pub fn build(b: *std.Build) void {
     const tokenize_tool_step = b.step("tokenize-tool", "Build the CPU-only GGUF tokenizer check (zig-out/bin/zinc-tokenize)");
     tokenize_tool_step.dependOn(&b.addInstallArtifact(tokenize_tool, .{}).step);
 
+    // CPU-only chat-template check (`zig build chat-render-tool`): renders an
+    // OpenAI chat request through the server's request handling and chat
+    // template, for diffing against a reference server's rendered prompt.
+    const chat_render_tool_mod = createModule(b, .{
+        .root_source_file = b.path("src/chat_render_tool.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    chat_render_tool_mod.addOptions("build_options", build_options);
+    const chat_render_tool = addExecutable(b, .{
+        .name = "zinc-chat-render",
+        .root_module = chat_render_tool_mod,
+    });
+    const chat_render_tool_step = b.step("chat-render-tool", "Build the CPU-only chat-template check (zig-out/bin/zinc-chat-render)");
+    chat_render_tool_step.dependOn(&b.addInstallArtifact(chat_render_tool, .{}).step);
+
     const tokenize_bench = addExecutable(b, .{
         .name = "zinc-tokenize-bench",
         .root_module = createModule(b, .{

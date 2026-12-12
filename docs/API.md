@@ -193,6 +193,7 @@ Generate a chat completion from a message list.
 | `temperature`           | float            | 0.0           | Sampling temperature. `0` uses greedy decoding. Values are clamped to `0..2`.                                                                                                                                          |
 | `top_p`                 | float            | 1.0           | Nucleus sampling threshold, clamped to `0..1`.                                                                                                                                                                         |
 | `enable_thinking`       | boolean          | model default | Controls reasoning for compatible templates. Vulkan/Metal also apply the managed catalog's stability policy. Tool requests normally suppress thinking unless explicitly enabled; model/template behavior still varies. |
+| `chat_template_kwargs`  | object           | none          | Template switches sent by clients of other OpenAI-compatible servers. `enable_thinking` here applies when the top-level field is unset and the model's template reads it (Qwen); other keys are ignored.               |
 | `stream`                | boolean          | `false`       | Enable Server-Sent Events streaming. Defaults to `false` on every backend; ROCm/CUDA servers up to 0.2.0 defaulted to `true`.                                                                                          |
 | `tools`                 | array            | empty         | OpenAI function-tool definitions. Rendered using the model's supported Qwen/ChatML or native Gemma tool format.                                                                                                        |
 | `tool_choice`           | string or object | `auto`        | `"none"` suppresses tool injection. `"auto"` allows tool selection. `"required"` can prefill a single tool where the template supports it. Function-object choices currently fall back to automatic choice.            |
@@ -216,6 +217,13 @@ Supported message roles:
 | `assistant` | Previous assistant response. May include historical `tool_calls`.                             |
 | `tool`      | Tool result message with `tool_call_id`; rendered in the model's native tool-response format. |
 
+On Vulkan and Metal, a request with no `system` or `developer` message and
+thinking not enabled gets a default system turn, `You are a helpful
+assistant. Answer directly. Do not show analysis.`, ahead of the first
+message. ROCm and CUDA add it only to tool requests. Gemma and Inkling skip
+it, since their templates write their own. Send any system message, even a
+short one, to replace it.
+
 ### Tool Calling
 
 Tool calling is enabled by default and can be disabled with:
@@ -227,7 +235,9 @@ ZINC_TOOL_CALLING=0 zinc --model-id qwen35-9b-q4k-m
 ZINC never executes tools. It only renders tool definitions into the prompt,
 parses model-emitted Qwen or native Gemma tool envelopes, returns structured
 `tool_calls`, and accepts subsequent `role: "tool"` result messages from the
-client. The [JSON-prefill tool guide](JSON_PREFILL_TOOL_CALLS.md) documents
+client. Other chat formats, including Inkling 2 and Muse Glimmer, do not
+support tools yet: ZINC leaves the definitions out of the prompt and the model
+answers in text. The [JSON-prefill tool guide](JSON_PREFILL_TOOL_CALLS.md) documents
 required-single-tool prefixes, their CPU regressions and verified API controls.
 
 Example request:
