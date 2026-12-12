@@ -6,7 +6,7 @@ This is a lightweight public roadmap for contributors. It is not a guarantee of 
 
 Current priorities:
 
-- qualify the next Linux release's Inkling 2 Mini builds against llama.cpp v1.1.0 using the [AMD benchmark workloads](https://zolotukhin.ai/blog/2026-11-26-inkling-2-mini-amd-rx-9070-xt-radeon-ai-pro-r9700-benchmarks/)
+- keep Qwen4 35B-A3B, the main ROCm model on the R9700, correct and fast: MTP drafting, prompt processing and 64K–128K context
 - make the core Linux AMD path more stable on real hardware
 - keep source builds and packages reliable across the documented Linux and macOS targets
 - harden the OpenAI-compatible server path
@@ -48,7 +48,7 @@ Longer-horizon directions:
 
 - more mature continuous batching and serving behavior
 - deeper TurboQuant validation and tuning
-- broader hardware coverage beyond the primary RDNA3/RDNA4 and Intel Arc targets
+- broader hardware coverage beyond the primary RDNA4 (ROCm) and Intel Arc targets
 - richer visual tooling around execution graphs and performance traces
 - broader binary distribution after the initial hardware matrix is qualified
 

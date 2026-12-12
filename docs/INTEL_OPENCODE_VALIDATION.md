@@ -499,16 +499,17 @@ checks, recovery and native-reference replays; those failures remain explicit.
 ## Regression checks
 
 CPU tests cover keepalive timing, failed writes, latched cancellation and API
-probes that reject decode-only evidence or a blocked recovery request. Both
-Vulkan release roles must pass active-prefill cancellation on the Qwen 35B
-flagship. Readiness and candidate checks record the measured recovery time;
+probes that reject decode-only evidence or a blocked recovery request. The
+Intel Vulkan release role must pass active-prefill cancellation on Qwen 3.8
+27B (`PREFILL_CANCELLATION_MODEL` in `tools/release_lib.py`; the Qwen 3.6 35B
+flagship this record used has left the catalog). Readiness and candidate checks record the measured recovery time;
 candidate aggregation rejects absent, failed or over-limit evidence.
 
 Against an already running Vulkan server, the expanded API suite also runs the
 probe explicitly:
 
 ```bash
-bun tools/validate_opencode_api.mjs --model qwen36-35b-a3b-q4k-xl \
+bun tools/validate_opencode_api.mjs --model qwen38-27b-q4k-m \
   --context 16384 --buffered-tool-cancel --prefill-cancel --output result.json
 ```
 

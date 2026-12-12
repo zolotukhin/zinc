@@ -1,6 +1,6 @@
 # CUDA backend for ZINC — design & implementation plan
 
-Status: **M1 kernel library COMPLETE** — all 18 decode kernels validated on the 5090 (≤7.6e-5 vs CPU ref). Next: integration (`forward_cuda.zig`). Branch: `feat/cuda-backend`.
+Status: **historical design plan (June 2026).** CUDA is now an experimental backend on `main`: source build only (`./scripts/zig.sh build -Dbackend=cuda`, Linux/WSL2), sharing the native server with ROCm. No release archive ships it. Sections 1–2 describe the pre-integration state.
 Target hardware: NVIDIA RTX 5090 (Blackwell, sm_120) + RTX 4090 (Ada, sm_89), CUDA 13.2.
 
 ## 1. Why a CUDA backend

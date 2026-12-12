@@ -2,6 +2,12 @@
 
 Last updated: 2026-03-31
 
+> **Historical bring-up record.** Metal is an Apple Silicon build-from-source
+> preview; no macOS archive is published. Details below reflect March 2026 and
+> have since changed: Metal now honours sampling controls
+> (`supports_sampling_controls = gpu.is_vulkan or gpu.is_metal`), and Linux
+> builds pick ROCm/HIP when its headers are installed, else Vulkan.
+
 This document is the internal "full-detail" version of how Apple Silicon support was enabled in ZINC. It is intentionally written as source material for a future blog post, but right now the goal is accuracy and completeness rather than polish.
 
 It starts with the simple pieces first and moves toward the harder parts at the end:
@@ -992,11 +998,11 @@ Those can print Metal compiler errors to stderr during `zig build test`, even wh
 Useful Apple Silicon commands:
 
 ```bash
-zig build -Doptimize=ReleaseFast
-zig build test
-./zig-out/bin/zinc -m /path/to/model.gguf --prompt "The capital of France is"
-./zig-out/bin/zinc -m /path/to/model.gguf --chat --prompt "Explain why the sky appears blue"
-./zig-out/bin/zinc -m /path/to/model.gguf --port 9090
+./scripts/zig.sh build -Dbackend=metal -Doptimize=ReleaseFast
+./scripts/zig.sh build test
+./zig-out/bin/zinc --model-id qwen35-9b-q4k-m --prompt "The capital of France is"
+./zig-out/bin/zinc --model-id qwen35-9b-q4k-m --chat --prompt "Explain why the sky appears blue"
+./zig-out/bin/zinc --model-id qwen35-9b-q4k-m --port 9090
 ```
 
 HTTP benchmark:

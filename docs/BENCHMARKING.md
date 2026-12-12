@@ -67,7 +67,7 @@ directory. Clearing the slot occurs outside the timed request.
 Fast is only interesting if it is right, and ZINC agreeing with itself proves nothing: a Gemma 4 tokenizer that merged by score instead of rank, and a Vulkan gate/up kernel that skipped half of every Q4_K block, both stayed "token-identical" from run to run for months while the model read misspelled words and its hidden states drifted from the reference. Before publishing a model's numbers, or after any tokenizer or kernel change, run the parity check on the GPU machine with no server holding the GPU:
 
 ```bash
-zig build -Dbackend=vulkan -Doptimize=ReleaseFast && zig build tokenize-tool -Dbackend=vulkan -Doptimize=ReleaseFast
+./scripts/zig.sh build -Dbackend=vulkan -Doptimize=ReleaseFast && ./scripts/zig.sh build tokenize-tool -Dbackend=vulkan -Doptimize=ReleaseFast
 tools/llama_parity.sh --zinc-dir zig-out --llama-dir <llama.cpp>/build/bin \
   --llama-args "--device <llama-device> -ngl 99" \
   --prompt-file <long prompt> <model.gguf>...
@@ -128,7 +128,8 @@ RDNA suite runs sync into `/root/zinc-bench` by default. Keep that checkout isol
 For password-auth Intel nodes, the suite reads `ZINC_INTEL_SSH_PASSWORD`, `ZINC_INTEL_SSH_PASSWORD_ENV`, or `ZINC_INTEL_SSH_PASSWORD_FILE` and drives `ssh`/`rsync` through `SSH_ASKPASS`. The generic `loops/optimize_gpu.ts` loop accepts the same variables, plus the `ZINC_GPU_*` equivalents. The generated benchmark commands reference only the env-var name or file path, not the password itself. Remove the temporary secret after the node is converted to key-based SSH.
 
 The default RDNA suite covers Inkling 2 Mini Q4_0, Muse Glimmer 30B Q4_K_M,
-Qwen 3.5 9B Q4_K_M, Qwen 3.6 35B-A3B UD Q4_K_XL, and Qwen 3.8 27B Q4_K_M.
+Qwen 3.5 9B Q4_K_M, Qwen 3.8 27B Q4_K_M and, with `--rdna-backend rocm`,
+Qwen4 35B-A3B Q4_K_M. Gemma runs only when named with `--models`.
 To run Inkling alone, pass `--models inkling-2-mini-q4-0`. Its default context is
 4,096 tokens. Choose an explicit Gemma model ID with `--models` for a local
 diagnostic, and use `--no-site-write` to write only the diagnostic artifact.
@@ -178,7 +179,8 @@ replaces only a passing model's rows and preserves its complete old record and
 caution in measurement history.
 
 The [Intel Arc protocol](INTEL_PERFORMANCE.md) extends these correctness and
-matched-server checks to all seven Intel release models, with streaming
+matched-server checks to the six Intel benchmark models (four of them gate
+releases), with streaming
 first-content latency, startup, and process/GPU memory evidence. Both model
 inference engines use the Intel GPU; there is no CPU-only inference baseline.
 
@@ -424,9 +426,9 @@ rsync -az --delete --exclude '.zig-cache' --exclude 'zig-out' --exclude 'node_mo
   -e "ssh -p $ZINC_PORT" . $ZINC_USER@$ZINC_HOST:/root/zinc/
 
 # Build and run
-ssh -p $ZINC_PORT $ZINC_USER@$ZINC_HOST "cd /root/zinc && zig build -Dbackend=rocm -Doptimize=ReleaseFast && \
+ssh -p $ZINC_PORT $ZINC_USER@$ZINC_HOST "cd /root/zinc && ./scripts/zig.sh build -Dbackend=rocm -Doptimize=ReleaseFast && \
   ./zig-out/bin/zinc \
-  -m /root/models/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf \
+  -m /root/models/qwen4-35b-a3b-q4k-m/Qwen4-35B-A3B-Q4_K_M.gguf \
   --prompt 'The capital of France is'"
 
 # Key output lines:
@@ -443,57 +445,15 @@ Caveats:
 1. Bench a clean node. Other `zinc`, `llama-server`, and `llama-cli` processes on the RDNA4 host contaminate latency and throughput.
 2. `POST /v1/chat/completions` is an end-user latency benchmark, not a pure decode-throughput benchmark. The chat route applies templates and stop handling, so many prompts stop after only a handful of tokens.
 3. Use `POST /v1/completions` for sustained HTTP decode throughput.
-4. ROCm batches decode across requests, except Gemma MoE and Inkling, which run one slot. Vulkan and Metal servers serialize generation: with `concurrency > 1`, aggregate throughput stays roughly flat while per-request latency grows because requests queue behind one active decode. Report aggregate throughput and per-request latency separately.
+4. ROCm batches decode across requests, except Gemma MoE, Inkling and Qwen4, which run one slot. Vulkan and Metal servers serialize generation: with `concurrency > 1`, aggregate throughput stays roughly flat while per-request latency grows because requests queue behind one active decode. Report aggregate throughput and per-request latency separately.
 
-Clean-server setup:
-
-```bash
-source .env
-
-# 1. Stop stale GPU users on the test node.
-ssh -p $ZINC_PORT $ZINC_USER@$ZINC_HOST "\
-  pkill -f 'zig-out/bin/zinc' || true; \
-  pkill -f 'llama-server' || true; \
-  pkill -f 'llama-cli' || true"
-
-# 2. Sync, build, and restart one clean ZINC server on :9090.
-rsync -az --delete --exclude '.zig-cache' --exclude 'zig-out' --exclude 'node_modules' \
-  --exclude '.DS_Store' --exclude 'site' \
-  -e "ssh -p $ZINC_PORT" . $ZINC_USER@$ZINC_HOST:/root/zinc/
-
-ssh -p $ZINC_PORT $ZINC_USER@$ZINC_HOST "\
-  cd /root/zinc && zig build -Dbackend=rocm -Doptimize=ReleaseFast && \
-  nohup ./zig-out/bin/zinc \
-    -m /root/models/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf \
-    --port 9090 >/tmp/zinc_9090.log 2>&1 < /dev/null &"
-
-# 3. Wait for health.
-ssh -p $ZINC_PORT $ZINC_USER@$ZINC_HOST "\
-  until curl -fsS http://127.0.0.1:9090/health >/dev/null; do sleep 1; done; \
-  curl -sS http://127.0.0.1:9090/health"
-```
-
-Chat-endpoint latency matrix:
-
-```bash
-ssh -p $ZINC_PORT $ZINC_USER@$ZINC_HOST "\
-  cd /root/zinc && \
-  /root/.bun/bin/bun tools/benchmark_api.mjs \
-    --base http://127.0.0.1:9090/v1 \
-    --mode chat \
-    --output /tmp/zinc_api_chat_benchmark.json"
-```
-
-Raw sustained throughput:
-
-```bash
-ssh -p $ZINC_PORT $ZINC_USER@$ZINC_HOST "\
-  cd /root/zinc && \
-  /root/.bun/bin/bun tools/benchmark_api.mjs \
-    --base http://127.0.0.1:9090/v1 \
-    --mode raw \
-    --output /tmp/zinc_api_raw_benchmark.json"
-```
+Run the server and both HTTP benchmarks as one command on the node, after
+syncing your checkout there. The
+[one-command recipe in AGENT_BENCHMARKS.md](AGENT_BENCHMARKS.md#run-comparable-measurements)
+refuses to start while another GPU process runs, builds with ROCm, starts one
+server on :9090, runs `tools/benchmark_api.mjs` in `chat` and `raw` mode, and
+stops the server on exit. Never `pkill` shared services or leave a server
+running between commands.
 
 ## Latest single-stream reference
 
@@ -510,7 +470,7 @@ source .env
 
 ssh -p $ZINC_PORT $ZINC_USER@$ZINC_HOST "\
   cd /root/zinc && \
-  zig build hot-bench -Dbackend=vulkan -Doptimize=ReleaseFast -- \
+  ./scripts/zig.sh build hot-bench -Dbackend=vulkan -Doptimize=ReleaseFast -- \
     --model /root/models/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf \
     --iterations 200 --warmup 25"
 ```
@@ -520,7 +480,7 @@ Single case + shader stats:
 ```bash
 ssh -p $ZINC_PORT $ZINC_USER@$ZINC_HOST "\
   cd /root/zinc && \
-  RADV_DEBUG=shaderstats zig build hot-bench -Dbackend=vulkan -Doptimize=ReleaseFast -- \
+  RADV_DEBUG=shaderstats ./scripts/zig.sh build hot-bench -Dbackend=vulkan -Doptimize=ReleaseFast -- \
     --model /root/models/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf \
     --case ssm_delta"
 ```

@@ -84,12 +84,13 @@ the best visible native device.
 
 Use the [shared server recipe](RUNNING_ZINC.md#start-the-api) with an explicit
 context and `--parallel 1` initially. Most ROCm models default to **2,048 tokens
-per slot**, even with `-c 0`. Managed Inkling defaults to 4,096 tokens. Inkling
-and Gemma 4 26B-A4B use one slot.
+per slot**, even with `-c 0`. Managed Qwen4 35B-A3B defaults to 65,536 tokens and
+managed Inkling to 4,096. Qwen4, Inkling and Gemma 4 26B-A4B use one slot.
 
-The stable 0.2.0 server provides CLI and browser chat, HTTP chat and raw
-completions, health, and installed-model switching. Sampling is greedy. Set
-`stream` explicitly because ROCm defaults to SSE. The
+The ROCm server provides CLI and browser chat, HTTP chat and raw completions,
+health, and installed-model switching. Sampling is greedy. A request without
+`stream` gets one JSON response (servers up to 0.2.0 streamed); send
+`"stream": true` for SSE. The
 [API matrix](API.md#backend-coverage) lists endpoint coverage.
 
 ## Larger models on the RX 9070 XT

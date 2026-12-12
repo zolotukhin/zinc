@@ -1,5 +1,8 @@
 # Prefill Gap Closure Plan — ZINC CUDA vs llama.cpp
 
+> **Status: June 2026 CUDA plan, not updated since.** CUDA remains an
+> experimental, source-build backend.
+
 **Goal:** close ZINC's prompt-prefill throughput gap vs llama.cpp on consumer NVIDIA
 (RTX 4090 `sm_89`, RTX 5090 `sm_120`). Decode is already ~85-90% of llama
 (short-context); **prefill is the structural gap.**

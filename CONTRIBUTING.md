@@ -91,7 +91,6 @@ server. Full mode fails if their environment is missing:
 
 ```bash
 ZINC_QWEN3_8B_MODEL=/path/to/Qwen3.5-9B-Q4_K_M.gguf \
-ZINC_QWEN36_35B_MODEL=/path/to/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf \
 ZINC_QWEN38_27B_MODEL=/path/to/Qwen3.8-27B-Q4_K_M.gguf \
 ZINC_API_BASE_URL=http://localhost:8080/v1 \
 ./scripts/zig.sh build test --summary all -Dfull-tests=true

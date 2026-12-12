@@ -75,16 +75,16 @@ The group allows 30 seconds for a cancelled profile helper to stop and reap its
 own server groups before escalating; server processes retain their shorter
 termination grace period.
 
-| Variable                    | Required role                                      | Practical allocation for this matrix                |
-| --------------------------- | -------------------------------------------------- | --------------------------------------------------- |
-| `ZINC_RUNNER_METAL_APPLE7`  | M1 / Apple7, macOS 15                              | 8 GB UMA; OS minimum + starter                      |
-| `ZINC_RUNNER_METAL_APPLE8`  | M2 / Apple8                                        | 8 GB UMA; starter                                   |
-| `ZINC_RUNNER_METAL_APPLE9`  | M3 or M4 / Apple9                                  | Large-memory worker, 48 GB+; all listed models      |
-| `ZINC_RUNNER_METAL_APPLE10` | M5 / Apple10                                       | 16 GB+; starter + Qwen3.5 9B                        |
-| `ZINC_RUNNER_RDNA3`         | AMD RDNA3 Vulkan (legacy, non-blocking)            | 12 GB+; starter + Qwen3.5 9B                        |
-| `ZINC_RUNNER_RDNA4`         | AMD `gfx1201`, ROCm; legacy Vulkan (non-blocking)  | 32 GB; Ubuntu 24.04/ROCm 10.2.0; shared reservation |
-| `ZINC_RUNNER_STRIX_HALO`    | RDNA 3.5 / `gfx1151` Vulkan (legacy, non-blocking) | Enough assigned UMA for starter + Qwen3.5 9B        |
-| `ZINC_RUNNER_INTEL_XE2`     | Intel Battlemage Vulkan                            | 32 GB for required dense/MoE matrix                 |
+| Variable                    | Required role                                      | Practical allocation for this matrix                 |
+| --------------------------- | -------------------------------------------------- | ---------------------------------------------------- |
+| `ZINC_RUNNER_METAL_APPLE7`  | M1 / Apple7, macOS 15                              | 8 GB UMA; OS minimum + starter                       |
+| `ZINC_RUNNER_METAL_APPLE8`  | M2 / Apple8                                        | 8 GB UMA; starter                                    |
+| `ZINC_RUNNER_METAL_APPLE9`  | M3 or M4 / Apple9                                  | Large-memory worker, 48 GB+; all listed models       |
+| `ZINC_RUNNER_METAL_APPLE10` | M5 / Apple10                                       | 16 GB+; starter + Qwen3.5 9B                         |
+| `ZINC_RUNNER_RDNA3`         | AMD RDNA3 Vulkan (legacy, non-blocking)            | 12 GB+; starter + Qwen3.5 9B                         |
+| `ZINC_RUNNER_RDNA4`         | AMD `gfx1201`, ROCm; legacy Vulkan (non-blocking)  | 32 GB; Ubuntu 24.04/ROCm 10.2.0; shared reservation  |
+| `ZINC_RUNNER_STRIX_HALO`    | RDNA 3.5 / `gfx1151` Vulkan (legacy, non-blocking) | Enough assigned UMA for starter + Qwen3.5 9B         |
+| `ZINC_RUNNER_INTEL_XE2`     | Intel Battlemage Vulkan                            | 32 GB for the Qwen gate and Gemma 4 benchmark models |
 
 A generic label array is `["self-hosted", "linux", "x64", "zinc-rdna4"]`. Missing/empty assignments fail resolution. The packaged executable verifies the actual selected family; software Vulkan implementations and device-index fallbacks fail.
 
@@ -129,7 +129,7 @@ Populate every model assigned to that profile in the policy. On Metal, use `zinc
 
 For a worker serving multiple profiles, an optional `profiles` object maps profile IDs to overrides for `device`, `reference_args`, `reference_bin`, `reference_source` or `models`. Vulkan and HIP often assign different indices to the same card, so configure each backend's observed index/reference flags separately. Model-path overrides merge with the base model map. The shared `lock_directory` cannot be overridden by profile.
 
-Build the exact llama.cpp commit in the policy. The harness checks clean Git source, executable version and hashes. Workers need Python 3, Git and the supported backend runtime. A ROCm worker's `/opt/rocm` must be the policy's `toolchain.rocm.version`, read from `.info/version` at its root or under `core/`; rebuild the ROCm reference against that runtime. Vulkan workers also need `cc`, Vulkan headers, `vulkaninfo`, and matching shared `libggml-base` beside the reference tools for the 376 numerical shader cases: 84 cache-boundary, 36 router, and 256 sliding-window cases.
+Build the exact llama.cpp commit in the policy. The harness checks clean Git source, executable version and hashes. Workers need Python 3, Git and the supported backend runtime. A ROCm worker's `/opt/rocm` must be the policy's `toolchain.rocm.version`, read from `.info/version` at its root or under `core/`; rebuild the ROCm reference against that runtime. ROCm workers also need `cc`, the HIP, hipRTC and hipBLAS headers and libraries under `/opt/rocm`, and the reference's shared `libggml-base` for the packaged ROCm kernel reference cases. Vulkan workers also need `cc`, Vulkan headers, `vulkaninfo`, and matching shared `libggml-base` beside the reference tools for the 376 numerical shader cases: 84 cache-boundary, 36 router, and 256 sliding-window cases.
 
 Use a reference build matching the tested backend: Metal for Metal, Vulkan for
 Vulkan, and HIP/ROCm for ROCm. Set one explicit `--device` selector in
@@ -271,7 +271,7 @@ After workflows merge to main and infrastructure is configured:
 4. Review the `release-candidate` artifact: two Linux archives, policy, checksums, validation, generated notes, installer and offline provenance. Artifacts expire after 14 days; rebuild/requalify if unavailable.
 5. Dispatch `release.yml` on main with the successful manual candidate run ID. Preflight verifies workflow identity, source ancestry, provenance, complete model/report matrix and protected environment. Review its summary, then approve `release`.
 6. Publication re-verifies, refreshes main immediately before writes, and requires the candidate source, candidate workflow and publisher to share the same qualification inputs. Documentation-only advancement remains valid; changed gates during approval require a fresh candidate. It creates the final tag at the tested SHA, creates/resumes only this candidate's draft, uploads missing assets without overwriting, downloads/verifies every byte, then publishes. Dependent jobs verify public downloads/installs without relying on token-created tag events to trigger another workflow.
-7. Review all public checks and backend/model/download documentation before closing issue #10.
+7. Review all public checks and backend/model/download documentation before closing the release's tracking issue.
 
 The same published candidate can be rechecked without writes. Different bytes or another candidate under an existing version fail. A partially uploaded draft for this candidate can resume. An orphan tag without its candidate draft requires manual inspection. Failed public checks remain visible; the workflow does not delete or silently replace a release.
 

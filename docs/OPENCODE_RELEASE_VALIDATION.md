@@ -1,5 +1,8 @@
 # OpenCode model validation for the first release
 
+> **Status: historical record** of the 0.1.x OpenCode client checks. Current
+> setup is in [OPENCODE.md](OPENCODE.md).
+
 For the published maintenance release, see the separate
 [0.1.1 final-archive checks](releases/0.1.1-plan.md#final-archive-client-checks).
 All 36 core fixtures pass with the documented OpenCode 2.0.21 pin. The checks retain separate 2.2.6 trials,

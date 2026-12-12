@@ -28,8 +28,10 @@ From the extracted directory:
 ```
 
 For AMD Vulkan, set `export RADV_PERFTEST=coop_matrix` before the GPU check
-or inference. ROCm additionally needs compatible HIP, hipRTC, hipBLAS, and
-the HIP/rocWMMA headers used for runtime compilation.
+or inference. ROCm additionally needs ROCm 10.2.0 (HIP, hipRTC, hipBLAS, and
+the HIP/rocWMMA headers used for runtime compilation). On ROCm 7.2.x hipBLASLt
+can return corrupted results; ZINC warns at start-up, and
+`TENSILE_AUTO_GSU_ALGO=1` works around it.
 
 Models are downloaded separately. Choose a GGUF and context limit qualified
 for your backend in the release notes. Replace the path in this example:

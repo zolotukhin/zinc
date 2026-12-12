@@ -2,8 +2,9 @@
 
 The managed `qwen3-0.6b-q8-0` entry is supported for inference on the recorded
 R9700 and Intel Arc Pro B70 Vulkan profiles, at a default context of 2,048
-tokens. The review uses existing exact-archive evidence. Final 0.1.0 candidate
-qualification is still required after this catalog change.
+tokens. The review used existing exact-archive evidence; the final 0.1.0 candidate
+then qualified it, and release candidates re-qualify it on the Intel Vulkan
+profile.
 
 The model remains excluded from chat and thinking recommendations. It completes
 none of the three recorded Intel coding tasks on either ZINC or the separate

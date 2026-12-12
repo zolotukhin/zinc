@@ -174,7 +174,9 @@ installed pair fails package qualification.
 ## Matched GPU benchmarks
 
 [`tools/benchmark_intel.py`](https://github.com/zolotukhin/zinc/blob/main/tools/benchmark_intel.py) runs on the remote Linux
-worker. It covers all seven pinned Intel release models with the existing four
+worker. It covers the six Intel benchmark models (`benchmark_models` in
+`config/release/targets.json`: the four release-gating Qwen models plus Gemma 4
+31B and 26B-A4B) with the existing four
 workloads: short chat, medium context, long context, and extended decode. It first
 runs 376 numerical cases, tokenizer parity, complete native-reference
 continuations, and API cancellation/error recovery. Gemma also crosses its
@@ -252,8 +254,8 @@ come from the [Linux DRM usage statistics documentation](https://docs.kernel.org
 A subset selected with `--models`, or fewer repetitions, is a diagnostic. Passing
 means that correctness and measurement contracts passed; it does not mean ZINC
 beat llama.cpp. `comparison_eligible` identifies workloads with complete output
-budgets on both engines; `complete_performance_matrix` requires them for all
-seven models. Review all model/workload results, retained bytes and settings
+budgets on both engines; `complete_performance_matrix` requires them for every
+Intel benchmark model. Review all model/workload results, retained bytes and settings
 before publishing comparisons. This single-slot protocol also does not establish
 concurrent-client capacity or MTP-on performance; those need separate matched
 campaigns. Release candidate qualification remains a separate gate on the final
@@ -270,7 +272,7 @@ extra and invalid measurements can be distinguished. `measured_dimensions`
 counts dimensions with complete paired data across every round;
 `headline_eligible` also requires all dimensions to be measured.
 
-`all_models_all_dimensions_better` requires the complete seven-model matrix,
+`all_models_all_dimensions_better` requires the complete six-model benchmark matrix,
 all four full-budget workloads, at least three rounds with three measurements
 per engine/workload, and improvement in every measured dimension in every round.
 The matched single-slot F16 KV, MTP-off and disabled-cache settings must also
@@ -510,7 +512,8 @@ acceptance.
 
 ## Work order after 0.1.0
 
-1. Keep all seven qualified models selectable through the managed catalog.
+1. Keep every Intel-listed model selectable through the managed catalog
+   (Qwen 3.6 35B-A3B left the catalog on 2026-12-10).
    Qwen 3.8's missing Intel profile rejected a qualified model before loading;
    the follow-up catalog fix and CPU regression align selection with the
    existing package qualification. This does not change the published 0.1.0

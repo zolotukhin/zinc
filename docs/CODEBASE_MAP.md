@@ -41,7 +41,7 @@ src/
 │   ├── model_discovery.zig      # Minimal CUDA/ROCm loaded-model list serializer
 │   ├── capabilities.zig         # Shared build, backend and client-capability discovery
 │   ├── runtime.zig              # Backend runtime dispatch
-│   └── session.zig              # Chat session state
+│   └── session_reuse_policy.zig # Automatic chat session reuse policy
 ├── vulkan/
 │   ├── instance.zig             # Vulkan instance and device init
 │   ├── pipeline.zig             # Compute pipeline and shader loading
@@ -125,15 +125,16 @@ site/                            # Astro website + docs frontend (zolotukhin.ai)
 
 tools/                           # API benchmarks, metadata inspectors, graph/report and release helpers
 ├── benchmark_api.mjs
-├── chat.html
 ├── inspect_qwen_meta.zig
 ├── print_test_summary.ts
 └── render_graph_report.ts
 
 tests/                           # TypeScript integration/smoke tests
-├── chat_ui_markdown.test.ts
+├── chat_ui_*.test.ts            # Built-in chat UI behavior
+├── managed_model_root.test.ts
+├── mtp_ui_propagation.test.ts
+├── source_hygiene.test.ts
 ├── test_openai_sdk.ts
-├── test_openai_sdk.test.ts
 ├── test_qwen_smoke.ts
 └── test_qwen_smoke.test.ts
 
@@ -167,20 +168,20 @@ The Vulkan/Metal route/model-manager layer and native ROCm/CUDA transport have
 
 ### Models and inference
 
-| Area                                | Start here                                                           |
-| ----------------------------------- | -------------------------------------------------------------------- |
-| GGUF metadata and tensors           | `src/model/gguf.zig`, `src/model/config.zig`                         |
-| Architecture detection              | `src/model/architecture.zig`                                         |
-| Managed model catalog/cache         | `src/model/catalog.zig`, `src/model/managed.zig`                     |
-| Split GGUF downloads (merged)       | `src/model/gguf_split.zig`, called by `managed.zig`                  |
-| Vulkan model loading                | `src/model/loader.zig`                                               |
-| Metal and native ROCm/CUDA loading  | `src/model/loader_metal.zig`, `src/model/loader_cuda.zig`            |
-| Vulkan inference                    | `src/compute/forward.zig`                                            |
-| Metal inference                     | `src/compute/forward_metal.zig`                                      |
-| ROCm/CUDA inference                 | `src/compute/forward_cuda.zig`, `src/compute/forward_cuda_gemma.zig` |
-| Qwen4 (`qwen4exp`) metadata and PLE | `src/model/qwen4.zig`                                                |
-| Qwen4 hyper-connections, PLE, QSA   | `src/compute/qwen4_cuda.zig` (state owned by `forward_cuda.zig`)     |
-| ZINC_RT inference                   | `src/compute/forward_zinc_rt.zig`, `src/zinc_rt/`                    |
+| Area                                | Start here                                                                                                             |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| GGUF metadata and tensors           | `src/model/gguf.zig`, `src/model/config.zig`                                                                           |
+| Architecture detection              | `src/model/architecture.zig`                                                                                           |
+| Managed model catalog/cache         | `src/model/catalog.zig`, `src/model/managed.zig`                                                                       |
+| Split GGUF downloads (merged)       | `src/model/gguf_split.zig`, called by `managed.zig`                                                                    |
+| Vulkan model loading                | `src/model/loader.zig`                                                                                                 |
+| Metal and native ROCm/CUDA loading  | `src/model/loader_metal.zig`, `src/model/loader_cuda.zig`                                                              |
+| Vulkan inference                    | `src/compute/vulkan_inference.zig`, `src/compute/forward.zig`, `src/compute/forward_inkling_vulkan.zig`                |
+| Metal inference                     | `src/compute/forward_metal.zig`                                                                                        |
+| ROCm/CUDA inference                 | `src/compute/forward_cuda.zig`, `src/compute/forward_cuda_gemma.zig`, `src/compute/forward_inkling.zig` (ROCm Inkling) |
+| Qwen4 (`qwen4exp`) metadata and PLE | `src/model/qwen4.zig`                                                                                                  |
+| Qwen4 hyper-connections, PLE, QSA   | `src/compute/qwen4_cuda.zig` (state owned by `forward_cuda.zig`)                                                       |
+| ZINC_RT inference                   | `src/compute/forward_zinc_rt.zig`, `src/zinc_rt/`                                                                      |
 
 The conceptual request path is: tokenize → load/activate model → prefill prompt →
 decode tokens → sample → detokenize/stream. Architecture-specific attention, SSM,
