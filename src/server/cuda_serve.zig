@@ -39,6 +39,7 @@ const forwardcuda = @import("../compute/forward_cuda.zig");
 const prefill_policy = @import("../compute/prefill_policy.zig");
 const shim = @import("../cuda/c.zig").shim;
 const mtp_policy = @import("mtp_policy.zig");
+const candidate_sampler = @import("../compute/candidate_sampler.zig");
 
 pub const MtpCapability = mtp_policy.Capability;
 pub const SubmitOptions = mtp_policy.SubmitOptions;
@@ -159,6 +160,8 @@ pub const ReqChannel = struct {
     cancelled: bool = false,
     /// Written before done/failed is published; read after the channel drains.
     mtp: MtpResult = .{},
+    /// The request's sampling settings, set at submit.
+    sampling: ?mtp_policy.Sampling = null,
     /// Per-request device timings. The worker records these before publishing
     /// completion; the HTTP handler reads them after `finished` is observed.
     prefill_tokens: u64 = 0,
@@ -187,6 +190,10 @@ pub const ServeEngine = struct {
     slot_ctx: u32,
     /// Immutable after initialization, including successful context preparation.
     mtp_capability: MtpCapability = .{},
+    /// The sampling request's state while it runs (only Qwen4, which serves one
+    /// request at a time, samples); worker-only.
+    sampler: ?candidate_sampler.Sampler = null,
+    sampler_slot: u32 = 0,
 
     mutex: host_io.Mutex = .{},
     cond: host_io.Condition = .{},
@@ -254,7 +261,17 @@ pub const ServeEngine = struct {
         return self.mtp_capability;
     }
 
+    /// Whether requests' temperature, top_p, top_k and seed take effect;
+    /// otherwise every request decodes greedily.
+    pub fn samplingSupported(self: *const ServeEngine) bool {
+        return switch (self.fwd) {
+            .qwen => |q| q.samplingSupported(),
+            .gemma, .inkling => false,
+        };
+    }
+
     pub fn deinit(self: *ServeEngine) void {
+        if (self.sampler) |*s| s.deinit(self.allocator);
         self.registry.deinit(self.allocator);
         self.sched.deinit();
         self.fwd.freeSlots();
@@ -296,6 +313,7 @@ pub const ServeEngine = struct {
         try self.registry.ensureUnusedCapacity(self.allocator, 1);
         const id = try self.sched.enqueue(prompt_tokens, .{ .max_tokens = token_budget });
         chan.mtp = .{ .requested = options.enable_mtp, .enabled = enabled };
+        chan.sampling = options.sampling;
         self.registry.putAssumeCapacity(id, chan);
         self.cond.broadcast();
         return id;
@@ -438,8 +456,50 @@ pub const ServeEngine = struct {
         self.cond.broadcast();
     }
 
+    /// Start sampling for the request in `slot_id` when it asked for a
+    /// temperature and the model can sample (worker-only).
+    fn beginSampling(self: *ServeEngine, slot_id: u32, id: u64) void {
+        const q = switch (self.fwd) {
+            .qwen => |q| q,
+            .gemma, .inkling => return,
+        };
+        self.mutex.lock();
+        const request = if (self.registry.get(id)) |chan| chan.sampling else null;
+        self.mutex.unlock();
+        const wanted = request orelse return;
+        if (wanted.temperature <= candidate_sampler.min_temperature or !q.samplingSupported()) return;
+        std.debug.assert(self.sampler == null);
+        self.sampler = candidate_sampler.Sampler.init(self.allocator, q.d.vocab, .{
+            .temperature = wanted.temperature,
+            .top_p = wanted.top_p,
+            .top_k = wanted.top_k,
+            .repetition_penalty = wanted.repetition_penalty,
+        }, wanted.seed) catch |err| {
+            log.warn("request {d}: sampling unavailable ({s}); decoding greedily", .{ id, @errorName(err) });
+            return;
+        };
+        self.sampler_slot = slot_id;
+        _ = q.setSampler(&self.sampler.?) catch |err| {
+            log.warn("request {d}: sampling unavailable ({s}); decoding greedily", .{ id, @errorName(err) });
+            self.sampler.?.deinit(self.allocator);
+            self.sampler = null;
+        };
+    }
+
+    /// Stop sampling when the request in `slot_id` was the sampled one.
+    fn endSampling(self: *ServeEngine, slot_id: u32) void {
+        if (self.sampler == null or self.sampler_slot != slot_id) return;
+        switch (self.fwd) {
+            .qwen => |q| _ = q.setSampler(null) catch unreachable,
+            .gemma, .inkling => {},
+        }
+        self.sampler.?.deinit(self.allocator);
+        self.sampler = null;
+    }
+
     /// Mark a request finished (worker-only): flip its channel `done`, free the slot.
     fn finishSlot(self: *ServeEngine, slot_id: u32) void {
+        self.endSampling(slot_id);
         const req = &self.sched.slots[slot_id].?;
         const id = req.id;
         req.transition(.completed) catch {};
@@ -452,6 +512,7 @@ pub const ServeEngine = struct {
 
     /// Mark a request failed (worker-only) and free its slot.
     fn failSlot(self: *ServeEngine, slot_id: u32) void {
+        self.endSampling(slot_id);
         const req = &self.sched.slots[slot_id].?;
         const id = req.id;
         req.transition(.failed) catch {};
@@ -628,6 +689,7 @@ pub const ServeEngine = struct {
                     self.finishSlot(slot_id);
                     continue;
                 }
+                self.beginSampling(slot_id, req.id);
                 if (self.runMtpRequest(slot_id, &timer_opt)) continue;
                 const pf_t0 = if (timer_opt) |*tm| tm.read() else 0;
                 // Clear any accumulated state from this slot's previous request

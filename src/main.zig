@@ -65,6 +65,7 @@ const model_manager_mod = @import("server/model_manager_runtime.zig");
 const routes_mod = @import("server/routes.zig");
 const tool_format_mod = @import("server/tool_format.zig");
 const model_discovery_mod = @import("server/model_discovery.zig");
+const mtp_policy_mod = @import("server/mtp_policy.zig");
 const CommandPool = if (gpu.is_vulkan) @import("vulkan/command.zig").CommandPool else struct {
     pub fn init(_: anytype) !@This() {
         return .{};
@@ -181,6 +182,7 @@ comptime {
     _ = @import("compute/bounded_prefill.zig");
     _ = @import("compute/prompt_lookup.zig");
     _ = @import("compute/mtp_draft_vocab.zig");
+    _ = @import("compute/candidate_sampler.zig");
     _ = @import("server/http.zig");
     _ = @import("server/runtime.zig");
     if (builtin.is_test) {
@@ -2441,6 +2443,29 @@ const ServeReqBody = struct {
     enable_thinking: ?bool = null,
     enable_mtp: ?bool = null,
     model: ?[]const u8 = null,
+    /// Sampling. Omitted or 0 decodes greedily; it applies where the model
+    /// can sample (`samplingSupported`), and other models decode greedily.
+    temperature: ?f32 = null,
+    top_p: ?f32 = null,
+    /// 0 or negative: the largest top-k the sampler keeps.
+    top_k: ?i64 = null,
+    repetition_penalty: ?f32 = null,
+    /// Repeats a sampled request's text; omitted, each request draws a seed.
+    seed: ?i64 = null,
+
+    /// The request's sampling settings; null decodes greedily.
+    fn sampling(self: ServeReqBody, fallback_seed: u64) ?mtp_policy_mod.Sampling {
+        const temperature = std.math.clamp(self.temperature orelse 0.0, 0.0, 2.0);
+        if (!(temperature > 0.0001)) return null;
+        const top_k = self.top_k orelse 64;
+        return .{
+            .temperature = temperature,
+            .top_p = std.math.clamp(self.top_p orelse 1.0, 0.0, 1.0),
+            .top_k = if (top_k <= 0) 0 else @intCast(@min(top_k, 1 << 20)),
+            .repetition_penalty = std.math.clamp(self.repetition_penalty orelse 1.0, 1.0, 2.0),
+            .seed = if (self.seed) |seed| @bitCast(seed) else fallback_seed,
+        };
+    }
 
     fn tokenLimit(self: ServeReqBody, is_chat: bool, default: u32) !u32 {
         // Match the shared chat parser's modern alias without changing raw
@@ -2466,8 +2491,10 @@ fn serveMtpRequestError(enabled: ?bool, capability: anytype) ?[]const u8 {
 
 /// Managed native serving opts into lifecycle capabilities explicitly. This
 /// preserves readonly discovery for binaries that use the generic native helper.
-fn acceleratorInfo(model_id: ?[]const u8, context_length: u32) !capabilities_mod.Info {
+/// `sampling`: the loaded model honors temperature, top_p, top_k and seed.
+fn acceleratorInfo(model_id: ?[]const u8, context_length: u32, sampling: bool) !capabilities_mod.Info {
     var value = try capabilities_mod.nativeInfo(capabilities_mod.currentBackend(), model_id, context_length);
+    value.capabilities.sampling = sampling;
     value.capabilities.model_management = true;
     value.capabilities.model_switching = true;
     value.capabilities.model_unload = true;
@@ -2501,6 +2528,48 @@ test "native server replies with JSON unless a request asks to stream" {
     }
 }
 
+test "native server requests sample only with a positive temperature" {
+    const allocator = std.testing.allocator;
+    const greedy = [_][]const u8{
+        "{\"prompt\":\"hi\"}",
+        "{\"prompt\":\"hi\",\"temperature\":0}",
+        "{\"prompt\":\"hi\",\"temperature\":-1,\"top_p\":0.5,\"top_k\":5}",
+    };
+    for (greedy) |json| {
+        const parsed = try std.json.parseFromSlice(ServeReqBody, allocator, json, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.sampling(7) == null);
+    }
+    {
+        const parsed = try std.json.parseFromSlice(ServeReqBody, allocator, "{\"prompt\":\"hi\",\"temperature\":0.7}", .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const s = parsed.value.sampling(7).?;
+        try std.testing.expectApproxEqAbs(@as(f32, 0.7), s.temperature, 1e-6);
+        try std.testing.expectEqual(@as(f32, 1.0), s.top_p);
+        try std.testing.expectEqual(@as(u32, 64), s.top_k);
+        try std.testing.expectEqual(@as(f32, 1.0), s.repetition_penalty);
+        try std.testing.expectEqual(@as(u64, 7), s.seed);
+    }
+    {
+        const json = "{\"prompt\":\"hi\",\"temperature\":3,\"top_p\":0.95,\"top_k\":20,\"seed\":42,\"repetition_penalty\":1.1,\"min_p\":0.05}";
+        const parsed = try std.json.parseFromSlice(ServeReqBody, allocator, json, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const s = parsed.value.sampling(7).?;
+        try std.testing.expectEqual(@as(f32, 2.0), s.temperature);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.95), s.top_p, 1e-6);
+        try std.testing.expectEqual(@as(u32, 20), s.top_k);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.1), s.repetition_penalty, 1e-6);
+        try std.testing.expectEqual(@as(u64, 42), s.seed);
+    }
+    {
+        const parsed = try std.json.parseFromSlice(ServeReqBody, allocator, "{\"prompt\":\"hi\",\"temperature\":1,\"top_k\":-1,\"seed\":-1}", .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const s = parsed.value.sampling(7).?;
+        try std.testing.expectEqual(@as(u32, 0), s.top_k);
+        try std.testing.expectEqual(std.math.maxInt(u64), s.seed);
+    }
+}
+
 /// Request load reported by the native server's `/health`, as the Vulkan
 /// server reports it.
 const ServeHealthLoad = struct {
@@ -2509,8 +2578,8 @@ const ServeHealthLoad = struct {
     uptime_seconds: u64 = 0,
 };
 
-fn buildCudaServeHealthJson(allocator: std.mem.Allocator, model_path: ?[]const u8, context_length: u32, capability: anytype, load: ServeHealthLoad) ![]u8 {
-    const value = try acceleratorInfo(model_path, context_length);
+fn buildCudaServeHealthJson(allocator: std.mem.Allocator, model_path: ?[]const u8, context_length: u32, capability: anytype, sampling: bool, load: ServeHealthLoad) ![]u8 {
+    const value = try acceleratorInfo(model_path, context_length, sampling);
     return std.json.Stringify.valueAlloc(allocator, .{
         .status = "ok",
         .active_requests = load.active_requests,
@@ -2734,7 +2803,7 @@ test "MTP serving health and model discovery report the same runtime capability"
         .{ .supports_mtp = true, .default_enabled = false, .unavailable_reason = "" },
         .{ .supports_mtp = false, .default_enabled = false, .unavailable_reason = "MTP requires one request slot" },
     }) |capability| {
-        const health = try buildCudaServeHealthJson(allocator, "/fixtures/Qwen3.8-27B-Q4_K_M.gguf", 8192, capability, .{ .active_requests = 1, .queued_requests = 2, .uptime_seconds = 3 });
+        const health = try buildCudaServeHealthJson(allocator, "/fixtures/Qwen3.8-27B-Q4_K_M.gguf", 8192, capability, false, .{ .active_requests = 1, .queued_requests = 2, .uptime_seconds = 3 });
         defer allocator.free(health);
         const models = try buildCudaServeModelsJson(allocator, "/fixtures/Qwen3.8-27B-Q4_K_M.gguf", 8192, true, capability);
         defer allocator.free(models);
@@ -2797,7 +2866,7 @@ test "accelerator model discovery preserves reload candidates after unload and r
             try std.testing.expect(model.get("path") == null);
         }
     }
-    const idle = try buildCudaServeHealthJson(allocator, null, 0, TestServeMtpCapability{ .supports_mtp = false, .default_enabled = false, .unavailable_reason = "No model is loaded." }, .{});
+    const idle = try buildCudaServeHealthJson(allocator, null, 0, TestServeMtpCapability{ .supports_mtp = false, .default_enabled = false, .unavailable_reason = "No model is loaded." }, false, .{});
     defer allocator.free(idle);
     var parsed_idle = try std.json.parseFromSlice(std.json.Value, allocator, idle, .{});
     defer parsed_idle.deinit();
@@ -3054,6 +3123,7 @@ fn handleServeConn(ctx: *ServeConnCtx) void {
     const active_id = if (current) |resource| resource.entry.id else null;
     const active_context = if (current) |resource| resource.slot_ctx else 0;
     const capability = manager.capability();
+    const sampling = if (current) |resource| resource.engine.?.samplingSupported() else false;
     if (req.method == .GET and std.mem.eql(u8, req.path, "/health")) {
         if (current) |resource| {
             if (resource.engine.?.executionFailed()) {
@@ -3062,7 +3132,7 @@ fn handleServeConn(ctx: *ServeConnCtx) void {
             }
         }
         const counts: cuda_serve_mod.ServeEngine.RequestCounts = if (current) |resource| resource.engine.?.requestCounts() else .{ .active = 0, .queued = 0 };
-        const body = buildCudaServeHealthJson(ctx.allocator, active_id, active_context, capability, .{
+        const body = buildCudaServeHealthJson(ctx.allocator, active_id, active_context, capability, sampling, .{
             .active_requests = counts.active,
             .queued_requests = counts.queued,
             .uptime_seconds = @intCast(@max(host_io.timestamp() - manager.started_at, 0)),
@@ -3075,7 +3145,7 @@ fn handleServeConn(ctx: *ServeConnCtx) void {
         return;
     }
     if (req.method == .GET and std.mem.eql(u8, req.path, "/v1/capabilities")) {
-        const info = acceleratorInfo(active_id, active_context) catch return;
+        const info = acceleratorInfo(active_id, active_context, sampling) catch return;
         const body = std.json.Stringify.valueAlloc(ctx.allocator, info, .{}) catch return;
         defer ctx.allocator.free(body);
         conn.sendJson(200, body) catch {};
@@ -3251,7 +3321,8 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
 
     // ── Submit + stream ──────────────────────────────────────────────────────
     var chan = cuda_serve_mod.ReqChannel{};
-    const id = ctx.engine.submitWithOptions(prompt_tokens, max_tokens, &chan, .{ .enable_mtp = enable_mtp }) catch |err| {
+    const sampling = parsed.value.sampling(@truncate(@as(u128, @bitCast(host_io.nanoTimestamp()))));
+    const id = ctx.engine.submitWithOptions(prompt_tokens, max_tokens, &chan, .{ .enable_mtp = enable_mtp, .sampling = sampling }) catch |err| {
         if (err == error.MtpUnavailable) {
             try conn.sendError(400, "invalid_request_error", ctx.engine.mtpCapability().unavailable_reason);
             return;
