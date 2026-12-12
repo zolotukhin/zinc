@@ -28,7 +28,7 @@ release, confirm with `zinc --help` and `GET /v1/capabilities`.
 | ----------------- | ------------------------------- | ------------------------------------------------------ |
 | Chat responses    | JSON default; SSE optional      | JSON default; SSE optional (SSE default up to 0.2.0)   |
 | Raw responses     | JSON default; SSE optional      | JSON default; SSE optional (SSE default up to 0.2.0)   |
-| Chat sampling     | Supported                       | Greedy                                                 |
+| Chat sampling     | Supported                       | Qwen4 on HIP; other models greedy                      |
 | Serving           | Serialized; requests queue      | Batched; Gemma MoE, Inkling and Qwen4 use one slot     |
 | Default context   | Auto-sized                      | 2,048 per slot; managed Qwen4 65,536 and Inkling 4,096 |
 | Models            | Catalog and hot switching       | Installed-model switching                              |
@@ -97,8 +97,9 @@ as unknown. See [Run models and connect apps](RUNNING_ZINC.md) for the complete 
   batched worker; model and memory constraints still apply.
 - `/v1/embeddings`, `/v1/audio/*`, image input, fine-tuning and the OpenAI batch
   API are not implemented. Batched GPU decode is separate from the batch API.
-- The raw `/v1/completions` route ignores sampling controls. Use chat when you
-  need sampling on Vulkan/Metal. ROCm/CUDA remain greedy on both routes.
+- On Vulkan/Metal the raw `/v1/completions` route ignores sampling controls;
+  use chat there. On HIP, Qwen4 samples on both routes; other ROCm/CUDA models
+  are greedy on both.
 - `/health` advertises `capabilities.chat_session_reuse` only on Vulkan with an
   eligible attention-only model. Clients may send a per-conversation
   `session_id` when this is true. Missing or false capability means full
@@ -158,8 +159,10 @@ lease, so conflicting native management requests return 409 instead of freeing
 in-use resources. The built-in UI keeps a draft across unload/reload and offers
 these operations only when the running server advertises them.
 
-HIP sampling is greedy. Use the `zinc model` CLI to download or remove cached
-weights on HIP and CUDA.
+On HIP, Qwen4 honors `temperature`, `top_p`, `top_k`, `seed` and
+`repetition_penalty`; other HIP and CUDA models decode greedily, and
+`capabilities.sampling` says which applies to the loaded model. Use the
+`zinc model` CLI to download or remove cached weights on HIP and CUDA.
 
 ## POST /v1/chat/completions
 
@@ -192,6 +195,9 @@ Generate a chat completion from a message list.
 | `max_tokens`            | integer or null  | 256           | Legacy alias of `max_completion_tokens`.                                                                                                                                                                               |
 | `temperature`           | float            | 0.0           | Sampling temperature. `0` uses greedy decoding. Values are clamped to `0..2`.                                                                                                                                          |
 | `top_p`                 | float            | 1.0           | Nucleus sampling threshold, clamped to `0..1`.                                                                                                                                                                         |
+| `top_k`                 | integer          | 64            | Samples among the k most likely tokens. On HIP, 0 or a negative value uses 128, the most kept; Vulkan always uses 64.                                                                                                  |
+| `seed`                  | integer          | random        | HIP Qwen4: the same seed, prompt and settings give the same text, with MTP drafting on or off. Vulkan ignores it.                                                                                                      |
+| `repetition_penalty`    | float            | 1.0           | HIP Qwen4: lowers the logits of tokens this reply already generated, clamped to `1..2`. Vulkan applies 1.08 whenever it samples.                                                                                       |
 | `enable_thinking`       | boolean          | model default | Controls reasoning for compatible templates. Vulkan/Metal also apply the managed catalog's stability policy. Tool requests normally suppress thinking unless explicitly enabled; model/template behavior still varies. |
 | `chat_template_kwargs`  | object           | none          | Template switches sent by clients of other OpenAI-compatible servers. `enable_thinking` here applies when the top-level field is unset and the model's template reads it (Qwen); other keys are ignored.               |
 | `stream`                | boolean          | `false`       | Enable Server-Sent Events streaming. Defaults to `false` on every backend; ROCm/CUDA servers up to 0.2.0 defaulted to `true`.                                                                                          |

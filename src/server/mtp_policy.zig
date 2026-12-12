@@ -14,6 +14,17 @@ pub const Capability = struct {
 
 pub const SubmitOptions = struct {
     enable_mtp: ?bool = null,
+    /// Sampling settings; null, or a model that cannot sample, decodes greedily.
+    sampling: ?Sampling = null,
+};
+
+/// A request's sampling settings (see compute/candidate_sampler.zig).
+pub const Sampling = struct {
+    temperature: f32,
+    top_p: f32 = 1.0,
+    top_k: u32 = 64,
+    repetition_penalty: f32 = 1.0,
+    seed: u64,
 };
 
 pub const Result = struct {
