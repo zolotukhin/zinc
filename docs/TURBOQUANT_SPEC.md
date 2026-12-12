@@ -6,13 +6,13 @@ Quick answer: TurboQuant is the candidate path for making long-context local LLM
 
 ## Fast Read
 
-| Question | Short answer |
-| --- | --- |
-| What problem does this solve? | KV cache memory growth at long context and under concurrent local serving. |
-| Where does it fit in ZINC? | As a compressed paged-KV cache representation read by attention kernels. |
-| Why not just FP16 KV? | FP16 is simple but dominates VRAM at long context on 16 GB and 32 GB cards. |
-| Why not just naive Q4/Q8? | Attention needs low-bias inner products; TurboQuant adds QJL correction for keys. |
-| Current status | Implementation spec and design target, not the current public runtime default. |
+| Question                      | Short answer                                                                      |
+| ----------------------------- | --------------------------------------------------------------------------------- |
+| What problem does this solve? | KV cache memory growth at long context and under concurrent local serving.        |
+| Where does it fit in ZINC?    | As a compressed paged-KV cache representation read by attention kernels.          |
+| Why not just FP16 KV?         | FP16 is simple but dominates VRAM at long context on 16 GB and 32 GB cards.       |
+| Why not just naive Q4/Q8?     | Attention needs low-bias inner products; TurboQuant adds QJL correction for keys. |
+| Current status                | Implementation spec and design target, not the current public runtime default.    |
 
 ## Overview
 
@@ -26,11 +26,11 @@ This spec describes how to implement TurboQuant as ZINC's KV cache compression l
 
 ZINC's paged KV cache (SPEC.md §3.2) stores keys and values in FP16. For concurrent request serving — ZINC's primary use case — the KV cache is the VRAM bottleneck:
 
-| GPU | VRAM | Model | FP16 KV @ 4 concurrent × 8K ctx | TQ-3bit KV |
-|-----|------|-------|----------------------------------|------------|
-| RX 9070 XT | 16 GB | Qwen3-8B Q4_K (~5 GB) | 4.6 GB | **0.9 GB** |
-| RX 9070 XT | 16 GB | Llama-70B Q4_K (~40 GB) | Won't fit | Won't fit |
-| AI PRO R9700 | 32 GB | Llama-70B Q4_K (~40 GB) | ~18 GB (⚠ tight) | **3.6 GB** |
+| GPU          | VRAM  | Model                   | FP16 KV @ 4 concurrent × 8K ctx | TQ-3bit KV |
+| ------------ | ----- | ----------------------- | ------------------------------- | ---------- |
+| RX 9070 XT   | 16 GB | Qwen3-8B Q4_K (~5 GB)   | 4.6 GB                          | **0.9 GB** |
+| RX 9070 XT   | 16 GB | Llama-70B Q4_K (~40 GB) | Won't fit                       | Won't fit  |
+| AI PRO R9700 | 32 GB | Llama-70B Q4_K (~40 GB) | ~18 GB (⚠ tight)                | **3.6 GB** |
 
 With TurboQuant, the AI PRO R9700 goes from barely fitting 70B with 4 concurrent requests to having 10+ GB of headroom. The RX 9070 XT can serve 8+ concurrent 8K sessions on an 8B model instead of 4.
 
@@ -94,6 +94,7 @@ const TurboQuantMatrices = struct {
 ```
 
 **Memory cost of constants** (d=128, 3-bit):
+
 - Pi: 128 × 128 × 4 = 64 KB per unique seed
 - S: 128 × 128 × 4 = 64 KB per unique seed
 - Centroids: 4 values × 4 bytes = 16 bytes
@@ -121,19 +122,19 @@ const CompressedValuePage = struct {
 
 ### Compressed Page Memory Per Token (d=128)
 
-| Component | 2-bit | 3-bit | 4-bit |
-|-----------|-------|-------|-------|
-| **Key MSE indices** | 1×128 = 128 bits | 2×128 = 256 bits | 3×128 = 384 bits |
-| **Key QJL signs** | 128 bits | 128 bits | 128 bits |
-| **Key residual norm** | 16 bits | 16 bits | 16 bits |
-| **Key vec norm** | 16 bits | 16 bits | 16 bits |
-| **Key total** | 288 bits (36 B) | 416 bits (52 B) | 544 bits (68 B) |
+| Component             | 2-bit            | 3-bit            | 4-bit            |
+| --------------------- | ---------------- | ---------------- | ---------------- |
+| **Key MSE indices**   | 1×128 = 128 bits | 2×128 = 256 bits | 3×128 = 384 bits |
+| **Key QJL signs**     | 128 bits         | 128 bits         | 128 bits         |
+| **Key residual norm** | 16 bits          | 16 bits          | 16 bits          |
+| **Key vec norm**      | 16 bits          | 16 bits          | 16 bits          |
+| **Key total**         | 288 bits (36 B)  | 416 bits (52 B)  | 544 bits (68 B)  |
 | **Value MSE indices** | 2×128 = 256 bits | 3×128 = 384 bits | 4×128 = 512 bits |
-| **Value vec norm** | 16 bits | 16 bits | 16 bits |
-| **Value total** | 272 bits (34 B) | 400 bits (50 B) | 528 bits (66 B) |
-| **K+V total** | 70 B | 102 B | 134 B |
-| **FP16 K+V** | 512 B | 512 B | 512 B |
-| **Compression** | **7.3×** | **5.0×** | **3.8×** |
+| **Value vec norm**    | 16 bits          | 16 bits          | 16 bits          |
+| **Value total**       | 272 bits (34 B)  | 400 bits (50 B)  | 528 bits (66 B)  |
+| **K+V total**         | 70 B             | 102 B            | 134 B            |
+| **FP16 K+V**          | 512 B            | 512 B            | 512 B            |
+| **Compression**       | **7.3×**         | **5.0×**         | **3.8×**         |
 
 ## Vulkan Compute Shaders
 
@@ -233,6 +234,7 @@ The inner product $\langle \mathbf{q},\, \Pi^\top \cdot \text{centroids}[\text{i
 Similarly for QJL: $\langle S\mathbf{q},\, \text{signs} \rangle$ — project the query once, then dot with stored sign bits.
 
 **Performance estimate per query × page (16 keys, d=128, 3-bit):**
+
 - Rotate query: 128 × 128 = 16K FMAs (once)
 - Project query through S: 128 × 128 = 16K FMAs (once)
 - Per key: 128 centroid lookups + 128 FMAs (term1) + 128 sign-multiply-accumulates (term2) = ~256 FMAs
@@ -241,6 +243,7 @@ Similarly for QJL: $\langle S\mathbf{q},\, \text{signs} \rangle$ — project the
 - FP16 equivalent: 128 × 16 = 2K FMAs per query-page — TurboQuant is ~18× more compute
 
 This compute overhead is acceptable because:
+
 1. Decode attention is memory-bound, not compute-bound (bandwidth utilization is 67-93%)
 2. The 5× memory reduction means more KV cache fits in fast L2/VRAM
 3. For long contexts (8K+), the reduced memory traffic outweighs the extra ALU
@@ -271,6 +274,7 @@ void main() {
 Runs once at model load. Computes optimal quantization centroids for the given head dimension.
 
 The Lloyd-Max algorithm iterates:
+
 1. Set boundaries = midpoints between adjacent centroids
 2. Set centroids = conditional expectations $\mathbb{E}[X \mid X \in \text{partition}]$
 
@@ -368,12 +372,14 @@ flowchart LR
 ### Prefill vs Decode Strategy
 
 **Prefill** (processing the prompt, compute-bound):
+
 - Process all prompt tokens through attention with FP16 KV
 - After the prefill forward pass, compress the KV cache in one batch
 - The compression cost is amortized: ~8 μs per 16 tokens = ~4 ms for 8K context
 - This is small relative to prefill compute (~50-200 ms for 8K on RDNA4)
 
 **Decode** (generating tokens, memory-bound):
+
 - Each new K,V vector is compressed immediately after projection
 - Attention reads from compressed cache — 5× less memory traffic
 - The per-token compression cost (~0.5-1 μs per head per layer) is negligible
@@ -430,18 +436,19 @@ For d=128: 128 bits = 4 uint32s per vector.
 
 Each vector's packed data is aligned to 16 bytes (4 uint32s) for coalesced memory access. Padding is added where needed.
 
-| Component | 2-bit | 3-bit | 4-bit | Alignment |
-|-----------|-------|-------|-------|-----------|
-| MSE indices | 32 B (8 × u32) | 48 B (12 × u32, padded) | 64 B (16 × u32) | 16 B |
-| QJL signs | 16 B (4 × u32) | 16 B (4 × u32) | 16 B (4 × u32) | 16 B |
-| Residual norm | 2 B (f16) | 2 B (f16) | 2 B (f16) | Packed with vec_norm |
-| Vec norm | 2 B (f16) | 2 B (f16) | 2 B (f16) | Packed with residual |
+| Component     | 2-bit          | 3-bit                   | 4-bit           | Alignment            |
+| ------------- | -------------- | ----------------------- | --------------- | -------------------- |
+| MSE indices   | 32 B (8 × u32) | 48 B (12 × u32, padded) | 64 B (16 × u32) | 16 B                 |
+| QJL signs     | 16 B (4 × u32) | 16 B (4 × u32)          | 16 B (4 × u32)  | 16 B                 |
+| Residual norm | 2 B (f16)      | 2 B (f16)               | 2 B (f16)       | Packed with vec_norm |
+| Vec norm      | 2 B (f16)      | 2 B (f16)               | 2 B (f16)       | Packed with residual |
 
 ## Implementation Phases
 
 ### Phase A: Offline Codebook + Rotation Generation (CPU, Zig)
 
 **Deliverables:**
+
 1. `src/turboquant/lloyd_max.zig` — Lloyd-Max solver using Gaussian approximation
    - Trapezoidal numerical integration for E[X | X in partition]
    - Produces `[n_levels]f32` centroids for given d and bits
@@ -462,11 +469,13 @@ Each vector's packed data is aligned to 16 bytes (4 uint32s) for coalesced memor
 ### Phase B: Key/Value Compression Shaders
 
 **Deliverables:**
+
 1. `src/shaders/tq_quantize_keys.comp` — Full key compression pipeline
 2. `src/shaders/tq_quantize_values.comp` — MSE-only value compression
 3. `src/turboquant/compress.zig` — Zig dispatch code (buffer management, push constants)
 
 **Validation:**
+
 - Compress random vectors on GPU, download, compare MSE against archived reference values
 - Verify bit-packing roundtrip: pack → unpack → values match
 - Measure compression throughput (target: >1M vectors/sec on RDNA4)
@@ -474,11 +483,13 @@ Each vector's packed data is aligned to 16 bytes (4 uint32s) for coalesced memor
 ### Phase C: Asymmetric Attention Shader
 
 **Deliverables:**
+
 1. `src/shaders/tq_attention_scores.comp` — Asymmetric Q × compressed_K scores
 2. `src/shaders/tq_decompress_values.comp` — Weighted value reconstruction
 3. Integration with existing flash attention pipeline
 
 **Validation:**
+
 - Compare attention scores against FP16 baseline: cosine similarity >0.995 at 3-bit
 - Inner product bias test: mean error < 0.001 over 10K random vectors
 - Needle-in-haystack: exact top-1 retrieval at 3-bit for seq_len up to 8K
@@ -486,12 +497,14 @@ Each vector's packed data is aligned to 16 bytes (4 uint32s) for coalesced memor
 ### Phase D: Integration with KV Cache + Scheduler
 
 **Deliverables:**
+
 1. Modified `KVPage` struct with compressed variant
 2. Compression hook in decode loop (compress after K,V projection)
 3. Modified attention dispatch to use asymmetric shaders when pages are compressed
 4. CLI flag `--kv-quant` to enable
 
 **Validation:**
+
 - End-to-end generation test: load GGUF model, generate text, compare perplexity with/without TQ
 - Memory measurement: verify actual VRAM savings match theoretical compression ratios
 - Concurrent request test: verify 4× concurrent with TQ-3bit where FP16 would OOM
@@ -499,6 +512,7 @@ Each vector's packed data is aligned to 16 bytes (4 uint32s) for coalesced memor
 ### Phase E: Optimization
 
 **Deliverables:**
+
 1. Fuse rotation + quantize into single shader pass (avoid intermediate buffer)
 2. Fuse dequant + attention score into single shader (the "rotate query" optimization)
 3. Page-level compression batching (compress 16 tokens at once for better GPU utilization)
@@ -507,12 +521,12 @@ Each vector's packed data is aligned to 16 bytes (4 uint32s) for coalesced memor
 
 ## Risks and Mitigations
 
-| Risk | Impact | Mitigation |
-|------|--------|------------|
-| Rotation matmul overhead per token | +10-15% decode latency | Fuse with attention; rotate query not key |
-| QR decomposition precision in Zig | Wrong rotation → bad quantization | Validate against archived reference values with the same seeds |
-| 3-bit packing complexity on GPU | Complex bit manipulation in shaders | Start with 2-bit and 4-bit (power-of-2 aligned), add 3-bit after |
-| Memory allocation for compressed pages | Fragmentation with mixed FP16/TQ pages | Uniform page size; pad compressed pages to match alignment |
+| Risk                                             | Impact                                               | Mitigation                                                                   |
+| ------------------------------------------------ | ---------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Rotation matmul overhead per token               | +10-15% decode latency                               | Fuse with attention; rotate query not key                                    |
+| QR decomposition precision in Zig                | Wrong rotation → bad quantization                    | Validate against archived reference values with the same seeds               |
+| 3-bit packing complexity on GPU                  | Complex bit manipulation in shaders                  | Start with 2-bit and 4-bit (power-of-2 aligned), add 3-bit after             |
+| Memory allocation for compressed pages           | Fragmentation with mixed FP16/TQ pages               | Uniform page size; pad compressed pages to match alignment                   |
 | Accuracy degradation on some model architectures | Some models may be more sensitive to KV quantization | Make TQ optional with quality presets; default to 4-bit for conservative use |
 
 ## File Structure
