@@ -10,6 +10,17 @@ const tool_format_mod = @import("../server/tool_format.zig");
 const log = std.log.scoped(.tokenizer);
 const unicode_classes = @import("unicode_classes.zig");
 
+/// Pretokenizer names the reference implementation maps to its `llama3`
+/// regex, with ignore_merges set.
+const llama3_pre_names = [_][]const u8{ "llama3", "llama-v3", "llama-bpe", "falcon3", "falcon-h1", "pixtral", "midm-2.0", "lfm2", "jina-v5-nano" };
+
+fn isLlama3PreName(name: []const u8) bool {
+    for (llama3_pre_names) |candidate| {
+        if (std.mem.eql(u8, name, candidate)) return true;
+    }
+    return false;
+}
+
 fn isQwen35LikeName(name: []const u8) bool {
     return std.mem.eql(u8, name, "qwen35") or
         std.mem.eql(u8, name, "qwen4") or
@@ -154,6 +165,9 @@ pub const Tokenizer = struct {
         /// Reference `qwen2` pretokenizer regex: as qwen35 but combining marks
         /// are symbols rather than part of letter runs.
         qwen2,
+        /// Reference `llama3` pretokenizer regex (Llama 3 `llama-bpe` and its
+        /// aliases): the qwen2 regex with runs of up to three numbers.
+        llama3,
     };
 
     /// Read `tokenizer.ggml.token_type` into a per-token flag: true for
@@ -323,6 +337,8 @@ pub const Tokenizer = struct {
             .qwen35
         else if (scores == null and merges_list.items.len > 0 and std.mem.eql(u8, pre_name, "qwen2"))
             .qwen2
+        else if (scores == null and merges_list.items.len > 0 and isLlama3PreName(pre_name))
+            .llama3
         else if (scores == null and merges_list.items.len > 0 and std.mem.eql(u8, pre_name, "gpt-2"))
             .gpt2
         else if (scores == null and merges_list.items.len > 0 and
@@ -374,7 +390,7 @@ pub const Tokenizer = struct {
             .add_eos_token = add_eos_token,
             .chat_template = chat_template,
             .pretokenizer = pretokenizer,
-            .ignore_merges = pretokenizer == .inkling2 or std.mem.eql(u8, pre_name, "qwen4"),
+            .ignore_merges = pretokenizer == .inkling2 or pretokenizer == .llama3 or std.mem.eql(u8, pre_name, "qwen4"),
             .special_token_mask = special_token_mask,
             .eog_ids = eog_ids,
             .eog_ids_owned = true,
@@ -897,6 +913,27 @@ pub const Tokenizer = struct {
         return text[start..after0];
     }
 
+    /// Llama 3 pretokenizer: the reference regex
+    ///   (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?\p{L}+ | \p{N}{1,3} |
+    ///    ?[^\s\p{L}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+    /// is the qwen2 regex with `\p{N}{1,3}` in place of `\p{N}`. The qwen2
+    /// splitter returns a single number code point only from its `\p{N}`
+    /// alternative, so such a chunk is extended to at most three numbers.
+    fn nextLlama3PretokenChunk(text: []const u8, pos: *usize) []const u8 {
+        const start = pos.*;
+        const chunk = nextQwenPretokenChunk(text, pos, false);
+        if (chunk.len == 0) return chunk;
+        const first = qwenDecode(text, start);
+        if (chunk.len != first.len or !qwenIsNumber(first.cp)) return chunk;
+        var count: usize = 1;
+        while (count < 3 and pos.* < text.len) : (count += 1) {
+            const next = qwenDecode(text, pos.*);
+            if (!qwenIsNumber(next.cp)) break;
+            pos.* += next.len;
+        }
+        return text[start..pos.*];
+    }
+
     fn nextGemma4PretokenChunk(text: []const u8, pos: *usize) []const u8 {
         if (pos.* >= text.len) return text[text.len..text.len];
 
@@ -954,6 +991,7 @@ pub const Tokenizer = struct {
                 .llama4, .inkling2 => nextLlama4PretokenChunk(text, &pos),
                 .qwen35 => nextQwenPretokenChunk(text, &pos, true),
                 .qwen2 => nextQwenPretokenChunk(text, &pos, false),
+                .llama3 => nextLlama3PretokenChunk(text, &pos),
                 .gpt2 => nextGpt2PretokenChunk(text, &pos),
                 else => nextAsciiPretokenChunk(text, &pos),
             };
@@ -2918,6 +2956,16 @@ test "initFromGGUF selects the named GPT pretokenizer and preserves the ASCII fa
         .{ .name = "qwen35", .expected = .qwen35 },
         // The reference implementation maps `qwen4` to the Qwen3.5 regex with ignore_merges.
         .{ .name = "qwen4", .expected = .qwen35, .ignore_merges = true },
+        // The reference implementation maps these names to its llama3 regex with ignore_merges.
+        .{ .name = "llama-bpe", .expected = .llama3, .ignore_merges = true },
+        .{ .name = "llama3", .expected = .llama3, .ignore_merges = true },
+        .{ .name = "llama-v3", .expected = .llama3, .ignore_merges = true },
+        .{ .name = "falcon3", .expected = .llama3, .ignore_merges = true },
+        .{ .name = "falcon-h1", .expected = .llama3, .ignore_merges = true },
+        .{ .name = "pixtral", .expected = .llama3, .ignore_merges = true },
+        .{ .name = "midm-2.0", .expected = .llama3, .ignore_merges = true },
+        .{ .name = "lfm2", .expected = .llama3, .ignore_merges = true },
+        .{ .name = "jina-v5-nano", .expected = .llama3, .ignore_merges = true },
         .{ .name = "unknown", .expected = .gpt2_ascii },
     };
     for (cases) |case| {
@@ -3927,6 +3975,52 @@ test "qwen2 pretokenizer treats combining marks as symbols" {
     try std.testing.expectEqualStrings("e", Tokenizer.nextQwenPretokenChunk(input, &pos, false));
     try std.testing.expectEqualStrings("\u{0301}x", Tokenizer.nextQwenPretokenChunk(input, &pos, false));
     try std.testing.expectEqual(input.len, pos);
+}
+
+test "llama3 pretokenizer matches the reference chunk boundaries" {
+    const cases = [_]struct { input: []const u8, chunks: []const []const u8 }{
+        // Fixtures the ASCII fallback split differently: a doubled space and a vulgar fraction.
+        .{ .input = "  Hello", .chunks = &.{ " ", " Hello" } },
+        .{ .input = "ied 4 \u{00BD} months", .chunks = &.{ "ied", " ", "4", " ", "\u{00BD}", " months" } },
+        // Numbers come in runs of at most three code points of any number class.
+        .{ .input = "3333333 1234567890", .chunks = &.{ "333", "333", "3", " ", "123", "456", "789", "0" } },
+        .{ .input = "\u{0661}\u{0662}\u{0663}\u{0664}", .chunks = &.{ "\u{0661}\u{0662}\u{0663}", "\u{0664}" } },
+        .{ .input = "x\u{00B2}\u{00B3}\u{00B9}y \u{216B} \u{00BD}12", .chunks = &.{ "x", "\u{00B2}\u{00B3}\u{00B9}", "y", " ", "\u{216B}", " ", "\u{00BD}12" } },
+        .{ .input = "I'M don'T a1b", .chunks = &.{ "I", "'M", " don", "'T", " a", "1", "b" } },
+        // Combining marks are symbols, as in qwen2.
+        .{ .input = "e\u{0301}x", .chunks = &.{ "e", "\u{0301}x" } },
+        .{ .input = "a  b\t\tc \n\n 7", .chunks = &.{ "a", " ", " b", "\t", "\tc", " \n\n", " ", "7" } },
+    };
+    for (cases) |case| {
+        var pos: usize = 0;
+        for (case.chunks) |want| {
+            try std.testing.expectEqualStrings(want, Tokenizer.nextLlama3PretokenChunk(case.input, &pos));
+        }
+        try std.testing.expectEqual(case.input.len, pos);
+    }
+}
+
+test "llama3 encodes a pretoken that is itself a vocabulary entry without merging" {
+    // GPT-2 byte encoding: a space is "\u{0120}".
+    const vocab = [_][]const u8{ "\u{0120}", "\u{0120}Hello", "H", "e", "l", "o", "123", "45", "1", "2", "3", "4", "5", "12" };
+    var tok = Tokenizer{
+        .vocab = &vocab,
+        .token_to_id = std.StringHashMap(u32).init(std.testing.allocator),
+        .merges = &.{.{ .first = "1", .second = "2", .rank = 0 }},
+        .scores = null,
+        .bos_id = null,
+        .eos_id = 0,
+        .prepend_bos = false,
+        .pretokenizer = .llama3,
+        .ignore_merges = true,
+        .allocator = std.testing.allocator,
+    };
+    defer tok.token_to_id.deinit();
+    for (vocab, 0..) |text, id| try tok.token_to_id.put(text, @intCast(id));
+
+    const ids = try tok.encode("  Hello 12345");
+    defer tok.freeEncoded(ids);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 0, 6, 7 }, ids);
 }
 
 test "encodeWithSpecialTokens keeps a non-special < in the surrounding BPE text" {
