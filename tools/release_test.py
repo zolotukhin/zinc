@@ -49,6 +49,9 @@ _launcher_spec.loader.exec_module(worker_launcher)
 # the tests compare against the same live file.
 LAUNCH_SCOPE = {"targets": ["linux-x86_64-vulkan", "linux-x86_64-rocm"],
                 "gpu_profiles": ["vulkan-intel-xe2", "rocm-rdna4"]}
+# The live 0.3.1 scope: the Vulkan archive qualifies on the R9700 instead.
+LIVE_SCOPE = {"targets": ["linux-x86_64-vulkan", "linux-x86_64-rocm"],
+              "gpu_profiles": ["vulkan-rdna4", "rocm-rdna4"]}
 _scope_patch = None
 _scope_directory = None
 
@@ -3200,15 +3203,16 @@ class PackagedModelDiagnosticsTests(unittest.TestCase):
 
 class LiveReleaseScopeTest(unittest.TestCase):
     def test_live_scope_is_the_reviewed_two_archive_launch(self):
-        # 0.3.0 shipped ROCm only while the Intel host was offline; 0.3.1
-        # ships the Intel Vulkan archive again. Pinned on purpose: a scope
-        # change is a release decision, so it must edit this test in the same
-        # reviewed change.
+        # 0.3.0 shipped ROCm only while the Intel host was offline. 0.3.1
+        # ships the Vulkan archive again, qualified on the R9700's Vulkan
+        # profile because the Intel host is still unreachable. Pinned on
+        # purpose: a scope change is a release decision, so it must edit this
+        # test in the same reviewed change.
         live = policy(ROOT / "config/release/targets.json")
-        self.assertEqual(live["release"], LAUNCH_SCOPE)
+        self.assertEqual(live["release"], LIVE_SCOPE)
         scoped = release_lib.release_policy(live)
         self.assertEqual([t["id"] for t in scoped["targets"]], ["linux-x86_64-vulkan", "linux-x86_64-rocm"])
-        self.assertEqual([p["id"] for p in scoped["gpu_profiles"]], ["vulkan-intel-xe2", "rocm-rdna4"])
+        self.assertEqual([p["id"] for p in scoped["gpu_profiles"]], ["vulkan-rdna4", "rocm-rdna4"])
 
 
 if __name__ == "__main__":

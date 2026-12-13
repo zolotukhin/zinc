@@ -5,9 +5,11 @@ Linux releases qualify AMD on ROCm (Radeon AI PRO R9700) and Intel on Vulkan (Xe
 **0.3.0 shipped the ROCm archive only**, because the Intel host that qualifies
 the Vulkan archive was offline when it was cut. Its `release` scope selected
 `linux-x86_64-rocm` and `rocm-rdna4` alone. 0.3.1 restores the two-archive
-launch. A scope without a Vulkan profile is still supported: publication then
-skips the starter catalog check below, and the release notes leave out the
-Vulkan install, starter and Intel sections.
+launch, but the Intel host was still unreachable, so its Vulkan archive is
+qualified on the R9700's `vulkan-rdna4` profile instead of `vulkan-intel-xe2`:
+no Intel hardware checked 0.3.1. A scope without a Vulkan profile is still
+supported: publication then skips the starter catalog check below, and the
+release notes leave out the Vulkan install, starter and Intel sections.
 
 [Linux 0.3.0 is published](https://github.com/zolotukhin/zinc/releases/tag/v0.3.0)
 with Qwen4 35B-A3B on ROCm and the move to ROCm 10.2.0. The [v0.3.0 validation report](/zinc/validation/release-candidate-0.3.0.json)
@@ -63,8 +65,8 @@ Archives contain `bin/zinc`, CPU-only `bin/zinc-tokenize`, matching runtime asse
 Use dedicated workers with generic role labels. Set these repository variables to JSON arrays of labels, without hostnames, addresses, serials or private machine names:
 
 Only `ZINC_RUNNER_RDNA4` (ROCm) and `ZINC_RUNNER_INTEL_XE2` (Vulkan) block this
-launch. The RDNA4 role also serves the legacy Vulkan profile with one shared
-reservation. The other roles below, including the legacy AMD Vulkan profiles,
+launch; for 0.3.1, `ZINC_RUNNER_RDNA4` alone qualifies both archives. The RDNA4
+role also serves the legacy Vulkan profile with one shared reservation. The other roles below, including the legacy AMD Vulkan profiles,
 remain available for preview readiness checks and do not block a release; adding
 one to the release scope requires its complete packaged qualification. Missing preview
 roles and Apple signing credentials do not block a Linux-only candidate.
@@ -273,7 +275,7 @@ automatically; inspect Actions runs before retrying to avoid duplicate candidate
 After workflows merge to main and infrastructure is configured:
 
 1. Run the configuration preflight above, then dispatch `release-candidate.yml` on main with an explicit nightly/RC version first. Preparation checks out the immutable dispatched workflow SHA. `main` selects that snapshot; an explicit older full SHA must be its ancestor and have identical release qualification inputs. Changed policy, build/installer inputs, toolchain pins, catalog, release helpers or validation code require a fresh candidate. Dirty source and incomplete hardware assignments fail before outputs/builds.
-2. Review both Linux reports and model results. The [starter review](STARTER_QUALIFICATION.md) promoted only Vulkan inference on R9700 and Intel, with chat/thinking recommendations disabled. Stable publication requires its explicit Vulkan backend scope and catalog coverage for every selected release profile that runs it; with AMD qualified on ROCm, that is the Intel role (`intel-arc`), and a ROCm-only scope selects none. Apple-only or partial coverage cannot satisfy it. Adding a stable hardware role requires an explicit reviewed catalog mapping. All shipped model sizes must match the policy and default contexts must stay within the qualified limits. Catalog changes require a fresh candidate.
+2. Review both Linux reports and model results. The [starter review](STARTER_QUALIFICATION.md) promoted only Vulkan inference on R9700 and Intel, with chat/thinking recommendations disabled. Stable publication requires its explicit Vulkan backend scope and catalog coverage for every selected release profile that runs it; with AMD qualified on ROCm, that is the Intel role (`intel-arc`), or for 0.3.1 the R9700's Vulkan role (`amd-rdna4-32gb`), and a ROCm-only scope selects none. Apple-only or partial coverage cannot satisfy it. Adding a stable hardware role requires an explicit reviewed catalog mapping. All shipped model sizes must match the policy and default contexts must stay within the qualified limits. Catalog changes require a fresh candidate.
 3. Dispatch the final candidate with the intended stable version, such as `version=0.1.1`. An RC cannot be renamed. Every final archive already embeds the selected version and the full SHA.
 4. Review the `release-candidate` artifact: two Linux archives, policy, checksums, validation, generated notes, installer and offline provenance. Artifacts expire after 14 days; rebuild/requalify if unavailable.
 5. Dispatch `release.yml` on main with the successful manual candidate run ID. Preflight verifies workflow identity, source ancestry, provenance, complete model/report matrix and protected environment. Review its summary, then approve `release`.
