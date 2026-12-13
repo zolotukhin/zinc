@@ -22,7 +22,7 @@ This page is a living architecture document for the **current implementation**. 
 | Concurrency model   | Vulkan/Metal serialize generation; ROCm/CUDA batch decode on supported models, with single-slot Gemma MoE, Inkling and Qwen4 paths                                                                                     |
 | Scheduler status    | `src/server/cuda_serve.zig` uses the scheduler for native ROCm/CUDA serving; Vulkan/Metal retain their serialized model manager                                                                                        |
 | KV cache            | Vulkan uses a paged 16-token layout; Metal currently favors a contiguous fast path with the same conceptual interface                                                                                                  |
-| Context planning    | Vulkan/Metal size context from model and memory limits; ROCm/CUDA default to 2,048 tokens per slot (managed Qwen4 65,536, Inkling 4,096). Exact qualified contexts are recorded per backend/model                      |
+| Context planning    | Vulkan/Metal size context from model and memory limits; ROCm/CUDA default to 2,048 tokens per slot (managed Qwen4 262,144, Inkling 4,096). Exact qualified contexts are recorded per backend/model                     |
 | KV compression      | Backend-specific storage; ROCm offers opt-in Q8 under documented constraints. The parsed `--kv-quant` compatibility flag does not enable TurboQuant                                                                    |
 | Graph tooling       | Decode graphs can be exported as JSON and DOT with per-op cost annotations                                                                                                                                             |
 
@@ -506,7 +506,7 @@ This matters because the numbers shown by the CLI and server are intended to com
 
 Context is a backend/model/memory decision, not a universal 4K cap.
 Vulkan/Metal auto-size it when `-c` is omitted or zero. ROCm/CUDA use 2,048 per
-slot in that case (managed Qwen4 65,536, Inkling 4,096); larger windows require an explicit `-c` and sufficient
+slot in that case (managed Qwen4 262,144, Inkling 4,096); larger windows require an explicit `-c` and sufficient
 memory for all slots. The [Intel validation report](/zinc/docs/intel-opencode-validation/)
 and [ROCm context guide](/zinc/docs/rocm-native-context/) record checked windows.
 A model's theoretical window is not a claim that every GPU/configuration fits it.

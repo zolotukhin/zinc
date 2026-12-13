@@ -340,9 +340,12 @@ pub const entries = [_]CatalogEntry{
         // block is inside the model, so there is no sidecar.
         .sha256 = "4470edc1c0ee69b4be6e529f7a4b11a1e9dc8db9761c2c51a6de0325dd02fde6",
         .size_bytes = 35_184_586_912,
-        // A 65,299-token prompt at the default context peaked at 31.52 GiB.
+        // At the default context (Q8 KV), 27.8 GiB is held after loading, and
+        // a 257,999-token prompt recalled three planted passphrases and
+        // peaked at 31.59 GiB; most of the peak is the elastic F16 weight
+        // cache. At 65,536 tokens (F32 KV) a 65,299-token prompt peaked at 31.52.
         .required_vram_bytes = 31 * 1024 * 1024 * 1024 + 512 * 1024 * 1024,
-        .default_context_length = 65536,
+        .default_context_length = 262144,
         .recommended_for_chat = false,
         .thinking_stable = true,
         .status = .supported,
@@ -386,9 +389,12 @@ pub const entries = [_]CatalogEntry{
         // block is inside the model, so there is no sidecar.
         .sha256 = "1b2d9c19ebd01d0574cf1f98ab1c5f835e88f3fecf341bac3da39a89af3b1c76",
         .size_bytes = 35_184_586_784,
-        // A 65,308-token prompt at the default context peaked at 31.55 GiB.
+        // At the default context (Q8 KV), 27.8 GiB is held after loading, and
+        // a 257,999-token prompt recalled three planted passphrases and
+        // peaked at 31.60 GiB; most of the peak is the elastic F16 weight
+        // cache. At 65,536 tokens (F32 KV) a 65,308-token prompt peaked at 31.55.
         .required_vram_bytes = 31 * 1024 * 1024 * 1024 + 576 * 1024 * 1024,
-        .default_context_length = 65536,
+        .default_context_length = 262144,
         .recommended_for_chat = false,
         .thinking_stable = true,
         .status = .supported,
@@ -941,7 +947,7 @@ test "community Qwen4 and Inkling fine-tunes are ROCm-only and not recommended" 
     // The Q4_0 Inkling stays qualified on Vulkan.
     try std.testing.expect(supportsBackend(find("inkling-2-mini-q4-0").?.*, .vulkan));
     for ([_]*const CatalogEntry{ abliterated, swift }) |entry| {
-        try std.testing.expectEqual(@as(?u32, 65536), nativeDefaultContext(entry.*));
+        try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(entry.*));
         try std.testing.expectEqual(@as(usize, 2), entry.split_parts.len);
         try std.testing.expectEqualStrings(entry.split_parts[0].url, entry.download_url);
         var parts_total: u64 = 0;

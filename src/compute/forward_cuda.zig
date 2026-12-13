@@ -2228,8 +2228,14 @@ pub const ForwardCuda = struct {
                 if (model.getLayer(L, "ffn_gate_inp.weight")) |w| log.info("  ffn_gate_inp: type={} dims={any}", .{ w.info.type_, w.info.dims[0..@min(w.info.n_dims, 3)] });
             }
             if (self.layer_is_attn[li]) {
-                self.kv_k[li] = try init_guard.createBuffer(kv_bytes);
-                self.kv_v[li] = try init_guard.createBuffer(kv_bytes);
+                self.kv_k[li] = init_guard.createBuffer(kv_bytes) catch |err| {
+                    logKvDoesNotFit(kv_format, max_ctx);
+                    return err;
+                };
+                self.kv_v[li] = init_guard.createBuffer(kv_bytes) catch |err| {
+                    logKvDoesNotFit(kv_format, max_ctx);
+                    return err;
+                };
                 self.ssm_conv_state[li] = try init_guard.createBuffer(f4);
                 self.ssm_state[li] = try init_guard.createBuffer(f4);
             } else {
@@ -8991,6 +8997,13 @@ fn isFullAttn(L: u32, interval: u32) bool {
 /// the dispatches that read it; the device memory belongs to `buf`.
 fn aliasRow(buf: *const CudaBuffer, t: u32, width: u32) !CudaBuffer {
     return buffer.aliasBuffer(buf, @as(usize, t) * width * @sizeOf(f32), @as(usize, width) * @sizeOf(f32));
+}
+
+/// Say what to change when an attention layer's KV cache cannot be allocated.
+fn logKvDoesNotFit(format: kv_storage.Format, max_ctx: u32) void {
+    log.err("the {s} KV cache for {d} context tokens does not fit in device memory: pass a smaller -c{s}", .{
+        @tagName(format), max_ctx, if (format == .f32 and is_rocm) ", or ZINC_KV_CACHE=q8 for a ROCm Qwen model" else "",
+    });
 }
 
 /// Effort 26 T0: cuBLAS dense-prefill GEMM defaults ON; opt out with
