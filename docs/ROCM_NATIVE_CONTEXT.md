@@ -238,22 +238,26 @@ one F16 step: the F32 kernel rounds a decoded value twice, to F32 and then to
 F16, and in every such case the Q8 kernel's value is the nearer one.
 
 Measured on the R9700 with the managed Q4_K_M GGUF and its MTP block loaded,
-one server slot, drafting off. Each prompt hides a passphrase in its first
-pages; decode is 256 tokens of a second request over the same documents.
+one server slot, drafting off. Held after loading is with drafting at its
+default; drafting off holds 0.55 GiB less. Each prompt hides a passphrase in
+its first pages; decode is 256 tokens of a second request over the same
+documents.
 
 | Context | Cache | Held after loading | Prompt tokens | Prefill tok/s |     Peak | Recall | Decode tok/s |
 | ------: | ----- | -----------------: | ------------: | ------------: | -------: | ------ | -----------: |
-|  65,536 | F32   |           25.5 GiB |        58,496 |         6,034 | 29.8 GiB | pass   |        107.2 |
-|  65,536 | Q8    |           23.5 GiB |        58,496 |         6,061 | 27.8 GiB | pass   |        105.7 |
-| 131,072 | F32   |           28.5 GiB |       120,506 |         4,960 | 31.5 GiB | pass   |        101.3 |
-| 131,072 | Q8    |           24.5 GiB |       120,506 |         5,531 | 29.0 GiB | pass   |        100.0 |
+|  65,536 | F32   |           25.5 GiB |        58,496 |         6,010 | 29.8 GiB | pass   |        107.1 |
+|  65,536 | Q8    |           23.5 GiB |        58,496 |         6,068 | 27.8 GiB | pass   |        105.6 |
+| 131,072 | F32   |           28.5 GiB |       120,506 |         5,373 | 31.5 GiB | pass   |        101.3 |
+| 131,072 | Q8    |           24.5 GiB |       120,506 |         5,526 | 29.0 GiB | pass   |        100.1 |
 
 At 262,144 tokens, which F32 cannot allocate, Q8 holds 26.5 GiB after loading.
-A 239,141-token prompt prefilled at 4,529 tok/s (52.8 s) with drafting on,
-recalled the passphrase and peaked at 31.6 GiB. A 4,646-token prompt prefills at
-6,857 tok/s with F32 and 6,844 with Q8, and both decode at 114 tok/s. Q8's
-128K prefill gain comes from memory, not from attention: the F16 weight cache
-fills free VRAM, and the smaller cache leaves it more.
+A 239,141-token prompt prefilled at 4,616 tok/s (51.8 s) with drafting on,
+recalled the passphrase and peaked at 31.6 GiB, and the second request decoded
+at 136 tok/s with drafting. A 4,646-token prompt prefills at 6,857 tok/s with
+F32 and 6,844 with Q8, and both decode at 114 tok/s. Q8's 3% lead at 128K comes
+from memory, not from attention: a weight whose F16 copy fits in the prefill
+weight cache skips a conversion on each use, and the smaller KV cache leaves
+room for more of them.
 
 Quality, as mean KL divergence and same-top-token rate over plain decode.
 Against the BF16 model, the first 8 of the 16 2,048-token chunks of the
@@ -273,22 +277,27 @@ top token 95.20% and 95.18%.
 
 ### MTP with the Q8 cache
 
-From three rows, a verify runs the MoE gate/up projection through a grouped
-kernel, `dmmv_q4k_experts_gu_grouped`, where decode runs one token at a time,
-and the two kernels' results differ in the last bits. Cache dumps after the
-same greedy requests with drafting on and off show it in both formats from the
-first verified position, already in the first attention layer's K and V. On the
-nine prompts under 2,051 tokens, F32 values differ by at most 6e-5 relative,
-and F32's text matched on all ten prompts. Q8 rounds each value to a multiple
-of 1/127 of the largest in its block of 32, so a last-bit difference
-occasionally moves a value a whole step. The model then drifts, and 2 of the 10
-prompts changed text with drafting at its default (3 of 10 with three drafts).
+Q8 is less forgiving than F32 of a verify that rounds differently from decode:
+it stores each value as a multiple of 1/127 of the largest in its block of 32,
+so a last-bit difference can move a value a whole step and the reply drifts
+from there. Verification now runs decode's arithmetic on either cache: the
+grouped MoE gate/up kernel rounds as the per-token one does, verify rows past
+2,051 tokens attend through decode's QSA key lists, and the prompt's kernels
+no longer depend on free VRAM ([0.3.1](releases/0.3.1-changes.md)). Greedy,
+prompt cache off, drafting on against off:
 
-Past 2,051 tokens a verify of under 16 rows attends through the masked BLAS
-path over every cached key, while decode reads only the selected blocks. MTP
-decode therefore slows with context: after the 120,506-token prompt, 35 tok/s
-with drafting against 101 without on F32, and 46 against 100 on Q8, where the
-verify reads 28% of F32's bytes.
+| Prompts               | Reply                                           | KV cache                                                          |
+| --------------------- | ----------------------------------------------- | ----------------------------------------------------------------- |
+| 10 under 2,051 tokens | 10 of 10 identical, also with prompt lookup off | identical bytes on the 2 dumped, with 2, 3 and the default drafts |
+| 1 of 57,995 tokens    | identical                                       | not compared                                                      |
+| 1 of 120,170 tokens   | identical                                       | not compared                                                      |
+
+That is one prompt at each long length, not a proof. As with F32, a
+prompt-lookup draft of more than 7 tokens is verified by the prompt-processing
+kernels (see MTP under [Qwen4 35B-A3B](ROCM.md#qwen4-35b-a3b)); neither long
+prompt made a lookup draft. Decode over 256 tokens after those prompts, drafting
+at its default: 159 tok/s against 105 without after 57,995 tokens, and 164
+against 100 after 120,170.
 
 ## Reproduce
 

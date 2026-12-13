@@ -151,14 +151,15 @@ download is 34.9 GB.
   F32 KV cache.
 - **Q8 KV cache.** `ZINC_KV_CACHE=q8` (opt-in) keeps K and V in 8-bit blocks,
   28% of the F32 cache, and fits `-c 262144`: 26.5 GiB is held after loading,
-  and a 239,141-token prompt prefilled at 4,529 tok/s, recalled a passphrase
+  and a 239,141-token prompt prefilled at 4,616 tok/s, recalled a passphrase
   from its first pages and peaked at 31.6 GiB. At 128K it holds 24.5 GiB after
-  loading against F32's 28.5 GiB, and a 120,506-token prompt prefills 12%
-  faster (5,531 tok/s against 4,960), since cached F16 weights get the room
-  back; at 64K the two prefill alike. Plain decode is within 1.5% of F32's.
-  Mean KL divergence from the BF16 model moves by at most 0.001 (code 0.0163
-  → 0.0169, agent transcripts 0.0400 → 0.0410, wiki text 0.0549 → 0.0543).
-  The measurements are in [Native context](ROCM_NATIVE_CONTEXT.md#qwen4-35b-a3b).
+  loading against F32's 28.5 GiB, and a 120,506-token prompt prefills 3% faster
+  (5,526 tok/s against 5,373); at 64K the two prefill alike. Plain decode is
+  within 1.5% of F32's. Mean KL divergence from the BF16 model moves by at most
+  0.001 (code 0.0163 → 0.0169, agent transcripts 0.0400 → 0.0410, wiki text
+  0.0549 → 0.0543). With drafting, greedy replies matched plain decode's on ten
+  short test prompts and on one 58K-token and one 120K-token prompt. The
+  measurements are in [Native context](ROCM_NATIVE_CONTEXT.md#qwen4-35b-a3b).
 - **MTP.** Speculative decoding with the model's own MTP block is on by
   default and keeps its speedup at long context. A greedy reply matches one
   decoded without drafting, except after a prompt-lookup draft of more than
