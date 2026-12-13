@@ -146,6 +146,7 @@ comptime {
         _ = @import("cuda/pipeline.zig");
         _ = @import("cuda/command.zig");
         _ = @import("model/loader_cuda.zig");
+        _ = @import("model/fitq_experts.zig");
         _ = @import("compute/forward_cuda.zig");
         _ = @import("compute/forward_cuda_gemma.zig");
         _ = @import("model/catalog.zig");

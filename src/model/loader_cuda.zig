@@ -24,6 +24,7 @@ const shim = @import("../cuda/c.zig").shim;
 const cuda_buffer = @import("../cuda/buffer.zig");
 const inkling = @import("inkling.zig");
 const qwen4 = @import("qwen4.zig");
+const fitq_experts = @import("fitq_experts.zig");
 const is_rocm = std.mem.eql(u8, @import("build_options").backend, "rocm");
 const weight_alignment = 256;
 const RocmWeightPlacement = @import("../gpu/native_memory_estimate.zig").RocmWeightPlacement;
@@ -66,6 +67,9 @@ pub const Model = struct {
     placement: RocmWeightPlacement = .{},
     /// A NextN block attached from its own GGUF (attachNextnSidecar).
     sidecar: ?Sidecar = null,
+    /// Routed experts from a FITQ file (ZINC_FITQ_EXPERTS); the GGUF's own
+    /// routed-expert tensors then stay in the mapping, not on the device.
+    fitq: ?fitq_experts.Experts = null,
 
     const Sidecar = struct {
         /// Owns the names of `tensors`, which are keys of `tensor_map`.
@@ -155,6 +159,10 @@ pub const Model = struct {
         errdefer tensor_map.deinit();
         try tensor_map.ensureTotalCapacity(@intCast(gf.tensors.items.len + merged_views));
 
+        // ZINC_FITQ_EXPERTS names a FITQ file whose routed experts replace the
+        // GGUF's (Qwen4 on ROCm): those GGUF tensors keep only their descriptors.
+        const fitq_path: ?[]const u8 = if (is_rocm and config.architecture == .qwen4) host_io.getenv("ZINC_FITQ_EXPERTS") else null;
+
         // Keep the input embedding descriptor for CPU lookup when its weights
         // remain in the mapping. The decoder never looks up omitted draft tensors.
         var uploaded_bytes: u64 = 0;
@@ -166,9 +174,12 @@ pub const Model = struct {
             if (sz == 0 or src_off > mmap_data.len or sz > mmap_data.len - src_off)
                 return error.InvalidTensorRange;
             if (placement.omitNextnTensor(info.name)) continue;
-            const host_embedding = placement.inputEmbeddingOnHost(info.name) or tensorStaysOnHost(info.name);
+            const fitq_replaced = fitq_path != null and routedExpertLayer(info.name, config.n_layers) != null;
+            const host_embedding = placement.inputEmbeddingOnHost(info.name) or tensorStaysOnHost(info.name) or fitq_replaced;
             const source = mmap_data.ptr + src_off;
-            const buf: cuda_buffer.CudaBuffer = if (host_embedding) blk: {
+            const buf: cuda_buffer.CudaBuffer = if (fitq_replaced)
+                .{ .handle = null, .size = 0 }
+            else if (host_embedding) blk: {
                 log.info("Keeping {s} in the GGUF mapping ({d} MiB)", .{ info.name, sz / (1024 * 1024) });
                 break :blk .{ .handle = null, .size = 0 };
             } else if (arena) |*allocation| blk: {
@@ -203,6 +214,15 @@ pub const Model = struct {
         }
         if (merged_views > 0) try addMergedViews(allocator, &tensors, &tensor_map, &view_names, config.ssm_d_inner);
 
+        var fitq: ?fitq_experts.Experts = null;
+        errdefer if (fitq) |*f| f.deinit();
+        if (fitq_path) |p| fitq = try fitq_experts.Experts.load(allocator, ctx, p, .{
+            .n_layers = config.n_layers,
+            .n_experts = config.n_experts,
+            .n_embd = config.hidden_dim,
+            .n_ff = config.intermediate_dim,
+        });
+
         var model = Model{
             .config = config,
             .ctx = ctx,
@@ -215,6 +235,7 @@ pub const Model = struct {
             .weight_arena = arena,
             .view_names = view_names,
             .placement = placement,
+            .fitq = fitq,
         };
         // ZINC_MTP_SIDECAR names a NextN GGUF to attach (see attachNextnSidecar);
         // a managed model's `mtp.gguf` beside its `model.gguf` attaches without
@@ -350,6 +371,10 @@ pub const Model = struct {
 
     /// Release device buffers, the GGUF metadata, the name map, and the mapping.
     pub fn deinit(self: *Model) void {
+        if (self.fitq) |*f| {
+            f.deinit();
+            self.fitq = null;
+        }
         if (self.sidecar) |*sc| {
             for (sc.tensors.items) |*t| cuda_buffer.freeBuffer(&t.gpu_buffer);
             sc.tensors.deinit(self.allocator);
@@ -774,6 +799,28 @@ test "managed models attach an installed mtp.gguf unless the operator overrides 
 /// Tables gathered row by row on the host each token. Qwen4's PLE n-gram table
 /// is about 11.5 GB at IQ4_NL and contributes 16 rows per token, so it stays in
 /// the GGUF mapping instead of VRAM.
+/// Return the layer of a routed-expert tensor below `n_layers`
+/// (`blk.L.ffn_{gate,up,down}_exps.weight`), or null for any other tensor.
+fn routedExpertLayer(name: []const u8, n_layers: u32) ?u32 {
+    if (!std.mem.startsWith(u8, name, "blk.")) return null;
+    const dot = std.mem.indexOfScalarPos(u8, name, 4, '.') orelse return null;
+    const L = std.fmt.parseInt(u32, name[4..dot], 10) catch return null;
+    if (L >= n_layers) return null;
+    const rest = name[dot + 1 ..];
+    for ([_][]const u8{ "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" }) |t| {
+        if (std.mem.eql(u8, rest, t)) return L;
+    }
+    return null;
+}
+
+test "routedExpertLayer matches only the trunk's routed-expert tensors" {
+    try std.testing.expectEqual(@as(?u32, 3), routedExpertLayer("blk.3.ffn_up_exps.weight", 40));
+    try std.testing.expectEqual(@as(?u32, 39), routedExpertLayer("blk.39.ffn_down_exps.weight", 40));
+    try std.testing.expectEqual(@as(?u32, null), routedExpertLayer("blk.40.ffn_gate_exps.weight", 40));
+    try std.testing.expectEqual(@as(?u32, null), routedExpertLayer("blk.3.ffn_up_shexp.weight", 40));
+    try std.testing.expectEqual(@as(?u32, null), routedExpertLayer("blk.3.ffn_gate_exps.weight.bias", 40));
+}
+
 fn tensorStaysOnHost(name: []const u8) bool {
     return std.mem.eql(u8, name, "per_layer_token_embd.weight");
 }
