@@ -177,7 +177,7 @@ The Vulkan/Metal route/model-manager layer and native ROCm/CUDA transport have
 | Managed model catalog/cache         | `src/model/catalog.zig`, `src/model/managed.zig`                                                                       |
 | Split GGUF downloads (merged)       | `src/model/gguf_split.zig`, called by `managed.zig`                                                                    |
 | FITQ weight files (reader)          | `src/model/fitq.zig`; fixtures and their licence in `src/model/fixtures/fitq/`                                         |
-| FITQ routed experts (ROCm Qwen4)    | `src/model/fitq_experts.zig` (device blobs), `fitq_*` kernels in `kernels.cu`, dispatch in `forward_cuda.zig`            |
+| FITQ routed experts (ROCm Qwen4)    | `src/model/fitq_experts.zig` (device blobs), `fitq_*` kernels in `kernels.cu`, dispatch in `forward_cuda.zig`          |
 | Vulkan model loading                | `src/model/loader.zig`                                                                                                 |
 | Metal and native ROCm/CUDA loading  | `src/model/loader_metal.zig`, `src/model/loader_cuda.zig`                                                              |
 | Vulkan inference                    | `src/compute/vulkan_inference.zig`, `src/compute/forward.zig`, `src/compute/forward_inkling_vulkan.zig`                |
