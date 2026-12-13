@@ -20,13 +20,7 @@ pub const Format = enum {
     /// `qwen4_rocm`: the model is Qwen4 and the backend is ROCm.
     pub fn resolve(raw: ?[]const u8, qwen4_rocm: bool, max_ctx: u32) !Format {
         if (raw != null) return parse(raw);
-        return if (q8ByDefault(raw, qwen4_rocm, max_ctx)) .q8 else .f32;
-    }
-
-    /// Whether `resolve` picks Q8 by default rather than because ZINC_KV_CACHE
-    /// asks for it: a ROCm Qwen4 context past `qwen4_f32_max_context`.
-    pub fn q8ByDefault(raw: ?[]const u8, qwen4_rocm: bool, max_ctx: u32) bool {
-        return raw == null and qwen4_rocm and max_ctx > qwen4_f32_max_context;
+        return if (qwen4_rocm and max_ctx > qwen4_f32_max_context) .q8 else .f32;
     }
 
     /// Checked bytes per token's K or V row, including Q8 scales.
@@ -66,11 +60,6 @@ test "ROCm Qwen4 defaults to the Q8 cache only past 131,072 tokens" {
     try std.testing.expectEqual(Format.f32, try Format.resolve("f32", true, 262144));
     try std.testing.expectEqual(Format.q8, try Format.resolve("q8", true, 65536));
     try std.testing.expectError(error.InvalidKvCacheFormat, Format.resolve("q4", true, 262144));
-    // Only the default counts as Q8 by default.
-    try std.testing.expect(Format.q8ByDefault(null, true, 262144));
-    try std.testing.expect(!Format.q8ByDefault("q8", true, 262144));
-    try std.testing.expect(!Format.q8ByDefault(null, true, 131072));
-    try std.testing.expect(!Format.q8ByDefault(null, false, 262144));
 }
 
 test "KV format rejects unsupported names, misalignment and overflow" {

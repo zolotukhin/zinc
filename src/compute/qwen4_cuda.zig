@@ -123,9 +123,10 @@ pub const Qsa = struct {
     layers: []?QsaLayer,
     /// Token rows `q`, `k` and `mask` hold.
     cap: u32 = 0,
-    /// Set where the Q8 cache is the default (kv_storage.Format.q8ByDefault):
-    /// at those contexts dense attention is many times slower than sparse, so
-    /// sparse attention's scratch is required, not best effort.
+    /// Set for a ROCm context past kv_storage.qwen4_f32_max_context, whatever
+    /// the KV format: there dense attention cannot stand in for sparse (on the
+    /// R9700 it prefilled at 0.33 tok/s), so sparse attention's scratch is
+    /// required, not best effort.
     sparse_required: bool = false,
     /// Indexer queries, `heads * dim` per token.
     q: CudaBuffer = no_buffer,
@@ -553,7 +554,8 @@ pub const State = struct {
     }
 
     /// Require sparse attention's scratch (Qsa.sparse_required) when the
-    /// model and ZINC_QSA_SPARSE_ATTN allow sparse attention at all.
+    /// model and ZINC_QSA_SPARSE_ATTN allow sparse attention at all:
+    /// ZINC_QSA_SPARSE_ATTN=0 is how to ask for dense attention instead.
     pub fn requireSparseAttention(self: *State) void {
         const qsa = if (self.qsa) |*q| q else return;
         qsa.sparse_required = sparseAttentionFits(qsa);

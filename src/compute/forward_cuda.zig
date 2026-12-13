@@ -2398,9 +2398,10 @@ pub const ForwardCuda = struct {
                     log.err("Qwen4 contexts past {d} tokens need hipBLAS/cuBLAS; pass -c {d} or less", .{ self.q4.?.qsa.?.firstSparse(), self.q4.?.qsa.?.firstSparse() });
                     return error.UnsupportedModel;
                 }
-                // Where Q8 is the default, the context is too long for dense
-                // attention to stand in: sparse attention's scratch must fit.
-                if (kv_storage.Format.q8ByDefault(host_io.getenv("ZINC_KV_CACHE"), is_rocm, max_ctx))
+                // Past the F32 cache's default limit the context is too long
+                // for dense attention to stand in, whatever the KV format:
+                // sparse attention's scratch must fit.
+                if (is_rocm and max_ctx > kv_storage.qwen4_f32_max_context)
                     self.q4.?.requireSparseAttention();
             }
             // Qwen4 decodes eagerly. A captured graph would freeze QSA's
