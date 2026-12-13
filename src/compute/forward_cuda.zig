@@ -113,18 +113,12 @@ comptime {
     // A verify's QSA rows read the key lists qsaDispatch writes for them.
     std.debug.assert(verify_attn_max_rows <= qwen4_cuda.Qsa.list_rows);
 }
-/// Key splits decode attention uses at `keys` keys.
-fn attnSplits(keys: u32) u32 {
-    return @min(attn_max_splits, ceilDiv(keys, attn_split_block_keys));
-}
-/// Most key splits of one head in split decode attention (attention_split_combine takes 256).
-const attn_max_splits: u32 = 256;
-/// Split decode attention runs from this many keys (or whenever QSA selects).
-const attn_split_min_keys: u32 = 256;
-/// Keys per split block: a block's V pass walks its keys serially, so many
-/// short blocks beat a few long ones (Qwen4 at 3600 keys: 22.7 us per layer,
-/// against 112 us for the one-block-per-head kernel).
-const attn_split_block_keys: u32 = 16;
+// Split decode attention's sizes and a verify's row plan live in
+// launch_sizes.zig, where the host tests cover them.
+const attnSplits = launch_sizes.attnSplits;
+const attn_max_splits = launch_sizes.attn_max_splits;
+const attn_split_min_keys = launch_sizes.attn_split_min_keys;
+const attn_split_block_keys = launch_sizes.attn_split_block_keys;
 const ConvPush = extern struct {
     conv_channels: u32,
     d_conv: u32,
@@ -8311,15 +8305,11 @@ pub const ForwardCuda = struct {
             return true;
         }
         const sel: ?*const qwen4_cuda.Qsa = if (qsa) &self.q4.?.qsa.? else null;
-        // Rows [0, naive) hold fewer than attn_split_min_keys keys; rows
-        // [naive, dense) attend to every key; rows [dense, T) select.
-        const dense: u32 = if (sel) |s| @min(T, s.firstSparse() -| base) else T;
-        const naive: u32 = @min(dense, (attn_split_min_keys - 1) -| base);
-        // Every split launch shares the partials' row stride. The last dense
-        // row holds base + dense keys: with QSA at most firstSparse(), which
-        // equals maxKeys(). Past firstSparse() there are no dense rows.
-        const stride: u32 = if (sel) |s| attnSplits(s.maxKeys()) else attnSplits(base + T);
-        if (dense > naive and attnSplits(base + dense) > stride) return false;
+        const sparse: ?launch_sizes.VerifySparse = if (sel) |s| .{ .first = s.firstSparse(), .max_keys = s.maxKeys() } else null;
+        const plan = launch_sizes.verifyRowPlan(base, T, sparse) orelse return false;
+        const naive = plan.naive;
+        const dense = plan.dense;
+        const stride = plan.stride;
         if (dense > naive or (sel != null and dense < T)) {
             if (self.attn_split_rows.size == 0)
                 self.attn_split_rows = try buffer.createBuffer(self.ctx, @as(usize, verify_attn_max_rows) * self.attn_split.size);

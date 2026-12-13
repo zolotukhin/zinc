@@ -1,7 +1,9 @@
 //! Host-side launch sizes shared by accelerator paths.
 //!
-//! Computes bounded shared-memory byte counts before kernel dispatch. Explicit
-//! integer widths keep range inference from narrowing intermediate arithmetic.
+//! Computes bounded shared-memory byte counts before kernel dispatch, and the
+//! split decode attention sizes a speculative verify's rows share with decode.
+//! Explicit integer widths keep range inference from narrowing intermediate
+//! arithmetic.
 //! @section Inference Runtime
 const std = @import("std");
 
@@ -20,4 +22,86 @@ test "SSM shared memory remains valid across tile and hardware boundaries" {
         .{ 32768, 32768 }, .{ std.math.maxInt(u32), 32768 },
     };
     for (cases) |case| try std.testing.expectEqual(case[1], ssmWarpSharedBytes(case[0]));
+}
+
+/// Most key splits of one head in split decode attention (attention_split_combine takes 256).
+pub const attn_max_splits: u32 = 256;
+/// Split decode attention runs from this many keys (or whenever QSA selects).
+pub const attn_split_min_keys: u32 = 256;
+/// Keys per split block: a block's V pass walks its keys serially, so many
+/// short blocks beat a few long ones (Qwen4 at 3600 keys: 22.7 us per layer,
+/// against 112 us for the one-block-per-head kernel).
+pub const attn_split_block_keys: u32 = 16;
+
+/// Key splits decode attention uses at `keys` keys.
+pub fn attnSplits(keys: u32) u32 {
+    return @min(attn_max_splits, (keys + attn_split_block_keys - 1) / attn_split_block_keys);
+}
+
+/// Qwen4 QSA selection, for a verify plan: the first position whose token
+/// selects key blocks, and the most keys a selecting token attends to.
+pub const VerifySparse = struct { first: u32, max_keys: u32 };
+
+/// How a speculative verify's rows take decode's attention kernels when split
+/// attention is available. Row t, at position base + t, holds base + t + 1
+/// keys: rows [0, naive) take naive_attention (fewer than
+/// attn_split_min_keys keys), rows [naive, dense) split attention over every
+/// key, and rows [dense, T) split attention over their QSA key lists. Every
+/// split launch shares `stride` as the partials' row stride.
+pub const VerifyRowPlan = struct { naive: u32, dense: u32, stride: u32 };
+
+/// The kernels decode would run for each row of a verify of `T` rows at
+/// `base`; null when a dense row would need more splits than the shared
+/// stride, so the rows must keep the batched kernels. A selecting row's list
+/// launch must split like decode's, attnSplits(max_keys) ways, so that sets
+/// the stride; a dense row holds at most `first` keys, which for Qwen4's QSA
+/// equals max_keys.
+pub fn verifyRowPlan(base: u32, T: u32, sparse: ?VerifySparse) ?VerifyRowPlan {
+    const dense: u32 = if (sparse) |s| @min(T, s.first -| base) else T;
+    const naive: u32 = @min(dense, (attn_split_min_keys - 1) -| base);
+    const stride: u32 = if (sparse) |s| attnSplits(s.max_keys) else attnSplits(base + T);
+    // Past `first` no row is dense: base's own split count says nothing.
+    if (dense > naive and attnSplits(base + dense) > stride) return null;
+    return .{ .naive = naive, .dense = dense, .stride = stride };
+}
+
+test "split decode attention splits as decode does" {
+    try std.testing.expectEqual(@as(u32, 1), attnSplits(1));
+    try std.testing.expectEqual(@as(u32, 16), attnSplits(256));
+    try std.testing.expectEqual(@as(u32, 129), attnSplits(2051));
+    try std.testing.expectEqual(@as(u32, 256), attnSplits(4096));
+    try std.testing.expectEqual(@as(u32, 256), attnSplits(120170));
+}
+
+test "verify rows take decode's kernels on either side of 256 keys" {
+    const Plan = VerifyRowPlan;
+    // Below 256 keys every row is naive.
+    try std.testing.expectEqual(Plan{ .naive = 4, .dense = 4, .stride = 1 }, verifyRowPlan(8, 4, null).?);
+    // Rows at 249..255 keys stay naive, the row at 256 splits.
+    try std.testing.expectEqual(Plan{ .naive = 7, .dense = 8, .stride = 16 }, verifyRowPlan(248, 8, null).?);
+    // Every row past 256 keys splits, the stride being the last row's count.
+    try std.testing.expectEqual(Plan{ .naive = 0, .dense = 8, .stride = 32 }, verifyRowPlan(504, 8, null).?);
+    try std.testing.expectEqual(Plan{ .naive = 0, .dense = 8, .stride = 256 }, verifyRowPlan(34168, 8, null).?);
+}
+
+test "verify rows past Qwen4's first selecting position read their QSA lists" {
+    const Plan = VerifyRowPlan;
+    // kpool 4, n_top 512: the token at 2051 is the first to select, from at
+    // most 2051 keys.
+    const qsa = VerifySparse{ .first = 2051, .max_keys = 2051 };
+    // Every row before 2051 attends to every key.
+    try std.testing.expectEqual(Plan{ .naive = 0, .dense = 8, .stride = 129 }, verifyRowPlan(2040, 8, qsa).?);
+    // Rows at 2048..2050 attend to every key, those from 2051 select.
+    try std.testing.expectEqual(Plan{ .naive = 0, .dense = 3, .stride = 129 }, verifyRowPlan(2048, 8, qsa).?);
+    // Long contexts: every row selects, whatever base's own split count.
+    for ([_]u32{ 2051, 4096, 34168, 120170 }) |base| {
+        try std.testing.expectEqual(Plan{ .naive = 0, .dense = 0, .stride = 129 }, verifyRowPlan(base, 8, qsa).?);
+        try std.testing.expectEqual(Plan{ .naive = 0, .dense = 0, .stride = 129 }, verifyRowPlan(base, 2, qsa).?);
+    }
+}
+
+test "a verify whose dense rows outgrow the list stride keeps the batched kernels" {
+    // Not Qwen4's shape: dense rows past max_keys would split wider than the
+    // list rows' stride.
+    try std.testing.expectEqual(@as(?VerifyRowPlan, null), verifyRowPlan(4990, 8, .{ .first = 5000, .max_keys = 2051 }));
 }
