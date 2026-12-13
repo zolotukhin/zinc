@@ -2217,7 +2217,9 @@ const AcceleratorResources = struct {
         const nslots = cudaServeSlotCount(config.max_parallel, single_sequence);
         if (single_sequence and config.max_parallel != 1)
             log.warn("{s} serving uses one request slot, ignoring --parallel {d}", .{ @tagName(model.config.architecture), config.max_parallel });
-        // The Q8 cache serves one slot. ForwardCuda.init resolved the same format.
+        // The Q8 cache serves one slot. ForwardCuda.init resolved the same
+        // format: slot_ctx is the max_ctx it was given, and the manager's
+        // budget passes slotContext(entry), the same number.
         const kv = @import("compute/kv_storage.zig").Format.resolve(host_io.getenv("ZINC_KV_CACHE"), gpu.is_rocm and model.config.architecture == .qwen4, slot_ctx) catch .f32;
         if (kv == .q8 and nslots != 1) {
             log.err("the Q8 KV cache serves one request slot; pass --parallel 1", .{});
@@ -2225,6 +2227,11 @@ const AcceleratorResources = struct {
         }
         const engine = try allocator.create(cuda_serve_mod.ServeEngine);
         engine.* = cuda_serve_mod.ServeEngine.init(allocator, self.fwd.?, nslots, slot_ctx, eos, eot) catch |err| {
+            allocator.destroy(engine);
+            return err;
+        };
+        engine.reserveRuntimeScratch() catch |err| {
+            engine.deinit();
             allocator.destroy(engine);
             return err;
         };

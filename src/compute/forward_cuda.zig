@@ -2398,6 +2398,10 @@ pub const ForwardCuda = struct {
                     log.err("Qwen4 contexts past {d} tokens need hipBLAS/cuBLAS; pass -c {d} or less", .{ self.q4.?.qsa.?.firstSparse(), self.q4.?.qsa.?.firstSparse() });
                     return error.UnsupportedModel;
                 }
+                // Where Q8 is the default, the context is too long for dense
+                // attention to stand in: sparse attention's scratch must fit.
+                if (kv_storage.Format.q8ByDefault(host_io.getenv("ZINC_KV_CACHE"), is_rocm, max_ctx))
+                    self.q4.?.requireSparseAttention();
             }
             // Qwen4 decodes eagerly. A captured graph would freeze QSA's
             // position-dependent dispatches, and even without QSA its replay
@@ -8195,12 +8199,18 @@ pub const ForwardCuda = struct {
     /// the sampler: the batch with Qwen4's mixer and QSA scratch, the BLAS
     /// attention and verify rows, FITQ, the embedding gather, the prompt
     /// checkpoint and sampling. One that cannot be made now stays lazy.
-    fn reserveRuntimeScratch(self: *ForwardCuda) !void {
+    /// The server calls this once its MTP state is made, so a context whose
+    /// required scratch does not fit stops the load, not the first request.
+    pub fn reserveRuntimeScratch(self: *ForwardCuda) !void {
         // Host-resident embeddings fit their chunk to each prompt (at most
         // rocm_memory_chunk rows), so their scratch stays lazy.
         if (self.q4 == null or self.q4_chunk != 0 or self.model.placement.host_embeddings) return;
         const requested = @max(@as(u32, 1), envU32("ZINC_PREFILL_CHUNK", qwen4_prefill_chunk));
-        const chunk = try bounded_prefill.fit(self, requested, ensureBatch);
+        const chunk = bounded_prefill.fit(self, requested, ensureBatch) catch |err| {
+            if (self.q4.?.sparseAttentionRequired()) logSparseScratchDoesNotFit(&self.q4.?, self.max_ctx);
+            return err;
+        };
+        std.debug.assert(!self.q4.?.sparseAttentionRequired() or self.q4.?.sparseAttentionReady());
         self.q4_chunk = chunk;
         log.info("Qwen4: prefill chunks of {d} tokens, fitted before the first prefill", .{chunk});
         const d = self.d;
@@ -8997,6 +9007,14 @@ fn isFullAttn(L: u32, interval: u32) bool {
 /// the dispatches that read it; the device memory belongs to `buf`.
 fn aliasRow(buf: *const CudaBuffer, t: u32, width: u32) !CudaBuffer {
     return buffer.aliasBuffer(buf, @as(usize, t) * width * @sizeOf(f32), @as(usize, width) * @sizeOf(f32));
+}
+
+/// Say what to change when the scratch a long Qwen4 context requires (its
+/// prefill batch with sparse attention's F16 staging) cannot be allocated.
+fn logSparseScratchDoesNotFit(state: *const qwen4_cuda.State, max_ctx: u32) void {
+    log.err("Qwen4's prefill scratch, with {d} MiB of block-sparse attention staging, does not fit in device memory at {d} context tokens: pass a smaller -c", .{
+        state.sparseStagingBytes() / (1024 * 1024), max_ctx,
+    });
 }
 
 /// Say what to change when an attention layer's KV cache cannot be allocated.

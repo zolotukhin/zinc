@@ -123,6 +123,10 @@ pub const Qsa = struct {
     layers: []?QsaLayer,
     /// Token rows `q`, `k` and `mask` hold.
     cap: u32 = 0,
+    /// Set where the Q8 cache is the default (kv_storage.Format.q8ByDefault):
+    /// at those contexts dense attention is many times slower than sparse, so
+    /// sparse attention's scratch is required, not best effort.
+    sparse_required: bool = false,
     /// Indexer queries, `heads * dim` per token.
     q: CudaBuffer = no_buffer,
     /// Raw indexer keys, `dim` per token.
@@ -537,11 +541,33 @@ pub const State = struct {
         qsa.k = try buffer.createBuffer(ctx, t * qsa.dim * f4);
         qsa.mask = try buffer.createBuffer(ctx, t * qsa.words * @sizeOf(u32));
         qsa.cap = T;
-        // Best effort: without these buffers sparseAttention declines and the
-        // layer runs the BLAS attention path.
+        // Best effort unless required: without these buffers sparseAttention
+        // declines and the layer runs the BLAS attention path. A required
+        // scratch's failure goes to the caller instead, where the chunk fit
+        // shrinks the tile lists, ensureBatch evicts the weight cache, and
+        // what still fails stops the load or the request.
         if (sparseAttentionFits(qsa)) allocSparse(ctx, qsa, T) catch |e| {
+            if (qsa.sparse_required) return e;
             log.warn("block-sparse attention scratch unavailable ({s}); using dense attention", .{@errorName(e)});
         };
+    }
+
+    /// Require sparse attention's scratch (Qsa.sparse_required) when the
+    /// model and ZINC_QSA_SPARSE_ATTN allow sparse attention at all.
+    pub fn requireSparseAttention(self: *State) void {
+        const qsa = if (self.qsa) |*q| q else return;
+        qsa.sparse_required = sparseAttentionFits(qsa);
+    }
+
+    pub fn sparseAttentionRequired(self: *const State) bool {
+        return if (self.qsa) |*q| q.sparse_required else false;
+    }
+
+    /// Bytes of sparse attention's F16 staging: keys and values for the
+    /// whole context.
+    pub fn sparseStagingBytes(self: *const State) usize {
+        const qsa = if (self.qsa) |*q| q else return 0;
+        return 2 * @as(usize, qsa.max_blocks) * qsa.kpool * qsa.kv_dim * 2;
     }
 
     /// Whether sparseAttention has its scratch: the F16 staging and the tile

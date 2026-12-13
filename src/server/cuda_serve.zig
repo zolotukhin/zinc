@@ -257,6 +257,16 @@ pub const ServeEngine = struct {
         return .{ .supports_mtp = true, .default_enabled = default_enabled, .unavailable_reason = "" };
     }
 
+    /// Size Qwen4's runtime scratch now that the MTP state is made, so a
+    /// context whose required scratch does not fit refuses to load instead of
+    /// failing its first request (ForwardCuda.reserveRuntimeScratch).
+    pub fn reserveRuntimeScratch(self: *ServeEngine) !void {
+        switch (self.fwd) {
+            .qwen => |q| try q.reserveRuntimeScratch(),
+            .gemma, .inkling => {},
+        }
+    }
+
     pub fn mtpCapability(self: *const ServeEngine) MtpCapability {
         return self.mtp_capability;
     }
