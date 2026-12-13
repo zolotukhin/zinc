@@ -78,9 +78,9 @@ const QsaBlasPush = extern struct { b: Q8BlasPush, words: u32, kpool: u32, n_top
 const ExpertsWavePush = extern struct { M: u32, K: u32, slice_a: u32, slice_b: u32, n_used: u32, sh_rows: u32 };
 // FITQ routed experts (fitq_* kernels): t0 offsets the caller's token rows.
 const FitqRotPush = extern struct { K: u32, b: u32, sign_off: u32, t0: u32 };
-const FitqGuPush = extern struct { N: u32, K: u32, n_used: u32, sh_rows: u32, t0: u32 };
+const FitqGuPush = extern struct { N: u32, K: u32, n_used: u32, sh_rows: u32, t0: u32, ks: u32 };
 const FitqPrepPush = extern struct { N_gu: u32, K_dn: u32, n_used: u32, b_out: u32, b_in: u32, t0: u32 };
-const FitqDownPush = extern struct { N: u32, K: u32, n_used: u32, sh_K: u32, t0: u32 };
+const FitqDownPush = extern struct { N: u32, K: u32, n_used: u32, sh_K: u32, t0: u32, ks: u32 };
 const FitqSumPush = extern struct { N: u32, n_used: u32, b: u32, has_sh: u32, t0: u32 };
 const FitqGroupPush = extern struct { N: u32, K: u32, n_used: u32, per_route: u32, down: u32 };
 const ExpertsGroupPush = extern struct { M: u32, K: u32, slice_a: u32, slice_b: u32, n_used: u32, sh_rows: u32, T: u32 };
@@ -931,6 +931,11 @@ const FitqScratch = struct {
     sh_act: CudaBuffer, // shared-expert SwiGLU [T, shexp_ff]
     gs: CudaBuffer, // shared-expert gate logits [T]
     sh_out: CudaBuffer, // gated shared-expert output [T, n_embd]
+    /// Waves splitting each tile row's K tiles in the decode gate/up and down
+    /// kernels (2, 4 or 8; a block holds 8 / ks tile rows). R9700, Qwen4
+    /// decode: 4 and 4 beat 8 and 8 by 2.5% (any setting is bit-identical).
+    gu_ks: u32 = 4,
+    dn_ks: u32 = 4,
 
     const names = [_][]const u8{ "xa", "xs", "yt_gu", "da", "ds", "yt_dn", "sh_act", "gs", "sh_out" };
 
@@ -961,6 +966,8 @@ const FitqScratch = struct {
         if (d.n_experts > 256 or d.n_experts_used > 32 or d.shexp_ff % 32 != 0) return fitqUnsupported(0, "router");
         var self: FitqScratch = undefined;
         self.cap = fitq_max_t;
+        self.gu_ks = 4;
+        self.dn_ks = 4;
         const sizes = bytes(d, fitq_max_t);
         inline for (names, 0..) |n, i| @field(self, n) = try guard.createBuffer(sizes[i]);
         return self;
@@ -971,6 +978,8 @@ const FitqScratch = struct {
         if (T <= self.cap) return;
         var next: FitqScratch = undefined;
         next.cap = T;
+        next.gu_ks = self.gu_ks;
+        next.dn_ks = self.dn_ks;
         const sizes = bytes(d, T);
         var made: usize = 0;
         errdefer {
@@ -5056,12 +5065,12 @@ pub const ForwardCuda = struct {
         const sh_down = &self.layer(L, "ffn_down_shexp.weight").gpu_buffer;
         const rp = FitqRotPush{ .K = d.n_embd, .b = fl.gu_rot_in, .sign_off = fl.gu_sign_off, .t0 = t0 };
         cmd.dispatch(&self.pipes.fitq_rot_quant, .{ 1, T, 1 }, .{ 256, 1, 1 }, &.{ x, &fl.buf, &sc.xa, &sc.xs }, &rp, @sizeOf(FitqRotPush), 0);
-        const gp = FitqGuPush{ .N = 2 * ef, .K = d.n_embd, .n_used = n_used, .sh_rows = sf, .t0 = t0 };
-        const gu_blocks = n_used * (2 * ef / 16) + (if (with_shared) ceilDiv(sf + 1, 8) else 0);
+        const gp = FitqGuPush{ .N = 2 * ef, .K = d.n_embd, .n_used = n_used, .sh_rows = sf, .t0 = t0, .ks = sc.gu_ks };
+        const gu_blocks = n_used * (2 * ef / 16) * sc.gu_ks / 8 + (if (with_shared) ceilDiv(sf + 1, 8) else 0);
         cmd.dispatch(&self.pipes.fitq_experts_gu, .{ gu_blocks, T, 1 }, .{ 256, 1, 1 }, &.{ &fl.buf, &sc.xa, &sc.xs, &sc.yt_gu, routing, x, sh_gate, sh_up, sh_gi, &sc.sh_act, &sc.gs }, &gp, @sizeOf(FitqGuPush), 0);
         self.fitqPrepDispatch(cmd, L, routing, t0, T);
-        const dp = FitqDownPush{ .N = d.n_embd, .K = ef, .n_used = n_used, .sh_K = sf, .t0 = t0 };
-        const dn_blocks = n_used * (d.n_embd / 16) + (if (with_shared) d.n_embd / 8 else 0);
+        const dp = FitqDownPush{ .N = d.n_embd, .K = ef, .n_used = n_used, .sh_K = sf, .t0 = t0, .ks = sc.dn_ks };
+        const dn_blocks = n_used * (d.n_embd / 16) * sc.dn_ks / 8 + (if (with_shared) d.n_embd / 8 else 0);
         cmd.dispatch(&self.pipes.fitq_experts_down, .{ dn_blocks, T, 1 }, .{ 256, 1, 1 }, &.{ &fl.buf, &sc.da, &sc.ds, &sc.yt_dn, routing, &sc.sh_act, sh_down, &sc.gs, &sc.sh_out }, &dp, @sizeOf(FitqDownPush), 0);
         const sp = FitqSumPush{ .N = d.n_embd, .n_used = n_used, .b = fl.dn_rot_out, .has_sh = @intFromBool(with_shared), .t0 = t0 };
         cmd.dispatch(&self.pipes.fitq_experts_sum, .{ d.n_embd / 128, T, 1 }, .{ 256, 1, 1 }, &.{ &fl.buf, &sc.yt_dn, routing, &sc.sh_out, y }, &sp, @sizeOf(FitqSumPush), 0);
@@ -5078,7 +5087,9 @@ pub const ForwardCuda = struct {
         const pp = FitqPrepPush{ .N_gu = 2 * d.n_ff, .K_dn = d.n_ff, .n_used = n_used, .b_out = fl.gu_rot_out, .b_in = fl.dn_rot_in, .t0 = t0 };
         const bufs = [_]*const CudaBuffer{ &fl.buf, &sc.yt_gu, routing, &sc.da, &sc.ds };
         if (d.n_ff == 512 and fl.gu_rot_out <= 512 and fl.dn_rot_in <= 512) {
-            cmd.dispatch(&self.pipes.fitq_experts_down_prep_w, .{ ceilDiv(n_used, 8), T, 1 }, .{ 256, 1, 1 }, &bufs, &pp, @sizeOf(FitqPrepPush), 0);
+            // Decode and verify rows spread their few slots over CUs.
+            const waves: u32 = if (T <= fitq_max_t) 1 else 8;
+            cmd.dispatch(&self.pipes.fitq_experts_down_prep_w, .{ ceilDiv(n_used, waves), T, 1 }, .{ 32 * waves, 1, 1 }, &bufs, &pp, @sizeOf(FitqPrepPush), 0);
         } else {
             cmd.dispatch(&self.pipes.fitq_experts_down_prep, .{ n_used, T, 1 }, .{ 256, 1, 1 }, &bufs, &pp, @sizeOf(FitqPrepPush), 0);
         }
@@ -5099,10 +5110,10 @@ pub const ForwardCuda = struct {
         const rp = FitqRotPush{ .K = d.n_embd, .b = fl.gu_rot_in, .sign_off = fl.gu_sign_off, .t0 = 0 };
         cmd.dispatch(&self.pipes.fitq_rot_quant, .{ 1, T, 1 }, .{ 256, 1, 1 }, &.{ &b.ffn_norm, &fl.buf, &sc.xa, &sc.xs }, &rp, @sizeOf(FitqRotPush), 0);
         const gp = FitqGroupPush{ .N = 2 * ef, .K = d.n_embd, .n_used = n_used, .per_route = 0, .down = 0 };
-        cmd.dispatch(&self.pipes.fitq_experts_grouped, .{ 2 * ef / 16, max_pos / 16, 1 }, .{ 256, 1, 1 }, &.{ &fl.buf, &sc.xa, &sc.xs, &sc.yt_gu, &b.padded_order, &b.tile_expert }, &gp, @sizeOf(FitqGroupPush), 0);
+        cmd.dispatch(&self.pipes.fitq_experts_grouped, .{ ceilDiv(2 * ef, 128), max_pos / 16, 1 }, .{ 256, 1, 1 }, &.{ &fl.buf, &sc.xa, &sc.xs, &sc.yt_gu, &b.padded_order, &b.tile_expert }, &gp, @sizeOf(FitqGroupPush), 0);
         self.fitqPrepDispatch(cmd, L, &b.router_table_e, 0, T);
         const dp = FitqGroupPush{ .N = d.n_embd, .K = ef, .n_used = n_used, .per_route = 1, .down = 1 };
-        cmd.dispatch(&self.pipes.fitq_experts_grouped, .{ d.n_embd / 16, max_pos / 16, 1 }, .{ 256, 1, 1 }, &.{ &fl.buf, &sc.da, &sc.ds, &sc.yt_dn, &b.padded_order, &b.tile_expert }, &dp, @sizeOf(FitqGroupPush), 0);
+        cmd.dispatch(&self.pipes.fitq_experts_grouped, .{ ceilDiv(d.n_embd, 128), max_pos / 16, 1 }, .{ 256, 1, 1 }, &.{ &fl.buf, &sc.da, &sc.ds, &sc.yt_dn, &b.padded_order, &b.tile_expert }, &dp, @sizeOf(FitqGroupPush), 0);
         const sp = FitqSumPush{ .N = d.n_embd, .n_used = n_used, .b = fl.dn_rot_out, .has_sh = 0, .t0 = 0 };
         cmd.dispatch(&self.pipes.fitq_experts_sum, .{ d.n_embd / 128, T, 1 }, .{ 256, 1, 1 }, &.{ &fl.buf, &sc.yt_dn, &b.router_table_e, &sc.sh_out, &b.hidden }, &sp, @sizeOf(FitqSumPush), 0);
     }

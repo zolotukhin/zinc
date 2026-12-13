@@ -173,6 +173,41 @@ ZINC_MTP_SIDECAR=mtp-Qwen4-35B-A3B-Q8_0.gguf \
   zinc serve -m Qwen4-35B-A3B-Q4_K_M.gguf -c 65536 --parallel 1
 ```
 
+### FITQ routed experts (experimental)
+
+ZINC can take Qwen4's routed experts from a FITQ file (for example
+`Launch80/Qwen4-35B-A3B-FITQ` on Hugging Face) and everything else from the
+Q4_K_M GGUF: attention, the recurrent layers, the router, the shared expert,
+the embeddings and the head. Set `ZINC_FITQ_EXPERTS` to the `.fitq` file:
+
+```bash
+ZINC_FITQ_EXPERTS=model.fitq ZINC_MTP_SIDECAR=mtp-Qwen4-35B-A3B-Q8_0.gguf \
+  zinc serve -m Qwen4-35B-A3B-Q4_K_M.gguf -c 65536 --parallel 1
+```
+
+- **Quality.** Mean KL divergence from the BF16 model, 8 chunks of 2,048
+  tokens per corpus: wiki text 0.0545 → 0.0396, ZINC's Zig code
+  0.0162 → 0.0112, coding-agent transcripts 0.0393 → 0.0302. The top token
+  agrees with BF16 more often on all three (91.5 → 92.6%, 97.3 → 97.6%,
+  93.9 → 94.8%). The kernels quantize the experts' inputs to int8, as the
+  FITQ format specifies; that costs nothing measurable here.
+- **Speed.** On the R9700, decode runs at 115 tok/s against 122 with the
+  Q4_K experts (6% slower), and a 3,675-token prompt prefills at 4,800 tok/s
+  against 5,160 (7% slower). FITQ decodes each weight from a trellis code,
+  which costs more arithmetic than Q4_K's nibbles; it reads about as many
+  bytes per token.
+- **Memory.** Only the experts are read from the FITQ file. They take
+  17.4 GiB on the card, slightly less than the Q4_K experts they replace,
+  which stay in the GGUF mapping and are not uploaded.
+- **Scope.** HIP on RDNA4, Qwen4 35B-A3B only. MTP drafting works as with the
+  GGUF alone. `ZINC_FITQ_CHECK=1` compares every layer of the first decode
+  token with a CPU reference and logs the cosine and relative error.
+
+`ZINC_KL_BASE=<file>[,<file>...]` makes a CLI run score its decode path
+against the log-probabilities that `llama-perplexity --kl-divergence-base`
+saves; `ZINC_KL_CHUNKS` limits the chunks. Pass `-c` of at least the file's
+chunk size.
+
 ## Community fine-tunes
 
 The catalog also pins three community checkpoints: two uncensored ones and

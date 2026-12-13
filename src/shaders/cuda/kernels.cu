@@ -7109,6 +7109,16 @@ __device__ __forceinline__ bool zinc_fitq_sign(const unsigned char* bits, unsign
     return (bits[i >> 3] >> (i & 7u)) & 1u;
 }
 
+// Word w of a sign part (bits 32w ... 32w + 31), or 0 for none. Lane l of a
+// wave that holds values 32k + l tests bit l of word k: with a wave-uniform
+// part these are scalar loads instead of a byte load per value.
+__device__ __forceinline__ unsigned zinc_fitq_sign_word(const unsigned char* bits, unsigned w) {
+    return bits ? ((const unsigned*)bits)[w] : 0u;
+}
+__device__ __forceinline__ float zinc_fitq_signed(float v, unsigned word, unsigned lane) {
+    return ((word >> lane) & 1u) ? -v : v;
+}
+
 __device__ __forceinline__ unsigned zinc_fitq_k0(unsigned j) {
     return j == 0u ? 0xA4B0A0D3u : j == 1u ? 0x56A38BFBu : j == 2u ? 0x67BC822Du : 0xED744423u;
 }
@@ -7181,27 +7191,29 @@ __device__ __forceinline__ void zinc_fitq_tiles(const unsigned* __restrict__ mat
     }
 }
 
-// One 256-thread block computes the 16 rows of tile row `tr` of one packed
-// matrix (codes t4, t5, t6) against the int8 vector a (K values) with scale
-// pair as, writing yt[tr*16 ... +15] in the rotated basis.
-__device__ __forceinline__ void zinc_fitq_tile_row(const unsigned char* layer, const unsigned* meta, unsigned streams_w, unsigned srow_w,
-                                                   unsigned code_w, unsigned unit_w, unsigned tr, unsigned K, const signed char* a,
-                                                   const float* as, float* yt) {
+// One 256-thread block computes 8 / KS tile rows (16 rows each), tr0 onward,
+// of one packed matrix (codes t4, t5, t6) against the int8 vector a (K values)
+// with scale pair as, writing yt[tr*16 ... +15] in the rotated basis. KS waves
+// split each tile row's K tiles; the integer sums are exact for any KS.
+template <unsigned KS>
+__device__ __forceinline__ void zinc_fitq_tile_rows(const unsigned char* layer, const unsigned* meta, unsigned streams_w, unsigned srow_w,
+                                                    unsigned code_w, unsigned unit_w, unsigned tr0, unsigned K, const signed char* a,
+                                                    const float* as, float* yt) {
     __shared__ int red[8][16];
     const unsigned l = threadIdx.x & 31u, wv = zinc_fitq_wave();
-    const unsigned tiles = K >> 4;
+    const unsigned tiles = K >> 4, tr = tr0 + wv / KS, kw = wv % KS;
     const unsigned code = meta[code_w];
     const unsigned* mat = (const unsigned*)(layer + meta[streams_w]);
     const int* a4 = (const int*)a;
     int acc0 = 0, acc1 = 0, c256;
     if (code == 4u) {
-        zinc_fitq_tiles<2, 1, 4, 32>(mat + (size_t)tr * tiles * 32u, tiles, a4, wv, 8u, l, acc0, acc1);
+        zinc_fitq_tiles<2, 1, 4, 32>(mat + (size_t)tr * tiles * 32u, tiles, a4, kw, KS, l, acc0, acc1);
         c256 = 7296;
     } else if (code == 5u) {
-        zinc_fitq_tiles<3, 4, 7, 40>(mat + (size_t)tr * tiles * 40u, tiles, a4, wv, 8u, l, acc0, acc1);
+        zinc_fitq_tiles<3, 4, 7, 40>(mat + (size_t)tr * tiles * 40u, tiles, a4, kw, KS, l, acc0, acc1);
         c256 = 29312;
     } else {
-        zinc_fitq_tiles<4, 4, 3, 48>(mat + (size_t)tr * tiles * 48u, tiles, a4, wv, 8u, l, acc0, acc1);
+        zinc_fitq_tiles<4, 4, 3, 48>(mat + (size_t)tr * tiles * 48u, tiles, a4, kw, KS, l, acc0, acc1);
         c256 = 28800;
     }
     acc0 += __shfl_xor_sync(0xffffffffu, acc0, 1);
@@ -7213,13 +7225,14 @@ __device__ __forceinline__ void zinc_fitq_tile_row(const unsigned char* layer, c
         red[wv][8u + (l >> 2)] = acc1;
     }
     __syncthreads();
-    if (threadIdx.x < 16u) {
+    if (threadIdx.x < 16u * (8u / KS)) {
+        const unsigned g = threadIdx.x >> 4, i = threadIdx.x & 15u;
         int acc = 0;
 #pragma unroll
-        for (unsigned w = 0; w < 8u; ++w) acc += red[w][threadIdx.x];
+        for (unsigned w = 0; w < KS; ++w) acc += red[g * KS + w][i];
         const int suma = __float_as_int(as[1]);
         acc += FITQ_U8_BIAS * suma;
-        const unsigned row = tr * 16u + threadIdx.x;
+        const unsigned row = (tr0 + g) * 16u + i;
         const float s = zinc_half_to_float(((const unsigned short*)(layer + meta[srow_w]))[row]);
         yt[row] = (float)(256LL * acc - (long long)c256 * suma) * (as[0] / 127.f) * __uint_as_float(meta[unit_w]) * s * (1.f / 256.f);
     }
@@ -7243,18 +7256,36 @@ __device__ __forceinline__ void zinc_fitq_fwht(float* s, unsigned n, unsigned b)
 // (b <= 32 * NV, unnormalized): stages h < 32 across lanes, then across k.
 // The butterflies and their order match zinc_fitq_fwht, so results agree bit
 // for bit.
-template <unsigned NV>
-__device__ __forceinline__ void zinc_fitq_wave_had(float (&v)[NV], unsigned lane, unsigned b) {
+// Lane ^ H's value: on ROCm a DPP row_xmask move within the 16-lane row, or
+// permlanex16 across rows, instead of a ds_bpermute through LDS.
+template <unsigned H>
+__device__ __forceinline__ float zinc_fitq_xor(float v) {
+#ifdef ZINC_ROCM
+    if constexpr (H == 16u) return zinc_other_row(v);
+    else return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x160 + H, 0xF, 0xF, false));
+#else
+    return __shfl_xor_sync(0xffffffffu, v, H);
+#endif
+}
+
+template <unsigned H, unsigned NV>
+__device__ __forceinline__ void zinc_fitq_had_lanes(float (&v)[NV], unsigned lane, unsigned b) {
+    if (H < b) {
 #pragma unroll
-    for (unsigned h = 1u; h < 32u; h <<= 1) {
-        if (h < b) {
-#pragma unroll
-            for (unsigned k = 0; k < NV; ++k) {
-                const float o = __shfl_xor_sync(0xffffffffu, v[k], h);
-                v[k] = (lane & h) ? o - v[k] : v[k] + o;
-            }
+        for (unsigned k = 0; k < NV; ++k) {
+            const float o = zinc_fitq_xor<H>(v[k]);
+            v[k] = (lane & H) ? o - v[k] : v[k] + o;
         }
     }
+}
+
+template <unsigned NV>
+__device__ __forceinline__ void zinc_fitq_wave_had(float (&v)[NV], unsigned lane, unsigned b) {
+    zinc_fitq_had_lanes<1u>(v, lane, b);
+    zinc_fitq_had_lanes<2u>(v, lane, b);
+    zinc_fitq_had_lanes<4u>(v, lane, b);
+    zinc_fitq_had_lanes<8u>(v, lane, b);
+    zinc_fitq_had_lanes<16u>(v, lane, b);
 #pragma unroll
     for (unsigned hk = 1u; hk < NV; hk <<= 1) {
         if (32u * hk < b) {
@@ -7335,13 +7366,10 @@ extern "C" __global__ __launch_bounds__(256) void fitq_rot_quant(const float* x,
         // h < 256; one transpose through LDS (lane + 32w + 256k) for the rest.
         __shared__ float red_m[8];
         __shared__ int red_s[8];
-        const unsigned lane = threadIdx.x & 31u, wv = threadIdx.x >> 5;
+        const unsigned lane = threadIdx.x & 31u, wv = zinc_fitq_wave();
         float v[8];
 #pragma unroll
-        for (unsigned k = 0; k < 8u; ++k) {
-            const unsigned i = lane + 32u * k + 256u * wv;
-            v[k] = (sg && zinc_fitq_sign(sg, i)) ? -x[i] : x[i];
-        }
+        for (unsigned k = 0; k < 8u; ++k) v[k] = zinc_fitq_signed(x[lane + 32u * k + 256u * wv], zinc_fitq_sign_word(sg, k + 8u * wv), lane);
         zinc_fitq_wave_had<8>(v, lane, pc.b);
         bool tr = false;
         if (pc.b > 256u) {
@@ -7406,25 +7434,32 @@ extern "C" __global__ __launch_bounds__(256) void fitq_rot_quant(const float* x,
 
 // N rows (gate then up) per routed expert, K inputs; sh_rows is the Q8_0
 // shared expert's width (0 for none).
-struct FitqGuPush { unsigned N, K, n_used, sh_rows, t0; };
+struct FitqGuPush { unsigned N, K, n_used, sh_rows, t0, ks; };
 
 // Routed gate/up in the rotated basis: yt[(tok*n_used + e)*N + row] for slot e
 // (expert routing[e]); blocks past the routed tiles compute the Q8_0 shared
 // expert's SwiGLU into sh_act[tok*sh_rows ...] (one wave per row, f32 x) and,
 // from one more wave, gate_scalar[tok] = sh_gi . x.
-// grid = (n_used * N/16 + ceil((sh_rows + 1) / 8) if sh_rows else 0, tokens).
+// grid = (n_used * N/16 * ks/8 + ceil((sh_rows + 1) / 8) if sh_rows else 0, tokens).
 extern "C" __global__ __launch_bounds__(256) void fitq_experts_gu(const unsigned char* layer, const signed char* a, const float* as, float* yt,
                                                                   const unsigned* routing, const float* x, const unsigned char* sh_gate,
                                                                   const unsigned char* sh_up, const float* sh_gi, float* sh_act,
                                                                   float* gate_scalar, FitqGuPush pc) {
     const unsigned tok = blockIdx.y;
-    const unsigned tiles_n = pc.N >> 4, routed = pc.n_used * tiles_n;
+    // Routed blocks hold 8 / ks tile rows of one slot (ks = 2, 4 or 8).
+    const unsigned tiles_n = pc.N >> 4, trb = 8u / pc.ks, routed = pc.n_used * tiles_n / trb;
     routing += (size_t)(pc.t0 + tok) * 2u * pc.n_used;
     if (blockIdx.x < routed) {
-        const unsigned e = blockIdx.x / tiles_n, tr = blockIdx.x - e * tiles_n;
+        const unsigned e = blockIdx.x * trb / tiles_n, tr0 = blockIdx.x * trb - e * tiles_n;
         const unsigned* meta = (const unsigned*)layer + (size_t)routing[e] * FITQ_META_WORDS;
-        zinc_fitq_tile_row(layer, meta, FITQ_M_GU_STREAMS, FITQ_M_GU_SROW, FITQ_M_GU_CODE, FITQ_M_GU_UNIT, tr, pc.K,
-                           a + (size_t)tok * pc.K, as + tok * 2u, yt + ((size_t)tok * pc.n_used + e) * pc.N);
+        const signed char* av = a + (size_t)tok * pc.K;
+        float* out = yt + ((size_t)tok * pc.n_used + e) * pc.N;
+        if (pc.ks == 2u)
+            zinc_fitq_tile_rows<2>(layer, meta, FITQ_M_GU_STREAMS, FITQ_M_GU_SROW, FITQ_M_GU_CODE, FITQ_M_GU_UNIT, tr0, pc.K, av, as + tok * 2u, out);
+        else if (pc.ks == 4u)
+            zinc_fitq_tile_rows<4>(layer, meta, FITQ_M_GU_STREAMS, FITQ_M_GU_SROW, FITQ_M_GU_CODE, FITQ_M_GU_UNIT, tr0, pc.K, av, as + tok * 2u, out);
+        else
+            zinc_fitq_tile_rows<8>(layer, meta, FITQ_M_GU_STREAMS, FITQ_M_GU_SROW, FITQ_M_GU_CODE, FITQ_M_GU_UNIT, tr0, pc.K, av, as + tok * 2u, out);
         return;
     }
     const unsigned lane = threadIdx.x & 31u;
@@ -7489,10 +7524,11 @@ extern "C" __global__ __launch_bounds__(256) void fitq_experts_down_prep(const u
 // fitq_experts_down_prep with one wave per routed slot, for N_gu = 1024,
 // K_dn = 512 and b_out, b_in <= 512: gate/up rows lane + 32k in g[k], u[k]
 // and the activation in act[k], all in registers; same results bit for bit.
-// grid = (ceil(n_used / 8), tokens), 256 threads.
+// grid = (ceil(n_used * 32 / threads), tokens): one-wave blocks put a decode
+// token's slots on separate CUs.
 extern "C" __global__ __launch_bounds__(256) void fitq_experts_down_prep_w(const unsigned char* layer, const float* yt, const unsigned* routing,
                                                                            signed char* da, float* ds, FitqPrepPush pc) {
-    const unsigned lane = threadIdx.x & 31u, e = blockIdx.x * 8u + (threadIdx.x >> 5);
+    const unsigned lane = threadIdx.x & 31u, e = blockIdx.x * (blockDim.x >> 5) + zinc_fitq_wave();
     if (e >= pc.n_used) return;
     const unsigned tok = blockIdx.y, slot = tok * pc.n_used + e;
     routing += (size_t)(pc.t0 + tok) * 2u * pc.n_used;
@@ -7512,12 +7548,9 @@ extern "C" __global__ __launch_bounds__(256) void fitq_experts_down_prep_w(const
     float act[16];
 #pragma unroll
     for (unsigned k = 0; k < 16u; ++k) {
-        const unsigned j = lane + 32u * k;
-        float gv = g[k] * inv_out, uv = u[k] * inv_out;
-        if (osg && zinc_fitq_sign(osg, j)) gv = -gv;
-        if (osg && zinc_fitq_sign(osg, 512u + j)) uv = -uv;
-        const float v = (gv / (1.0f + expf(-gv))) * uv;
-        act[k] = (isg && zinc_fitq_sign(isg, j)) ? -v : v;
+        const float gv = zinc_fitq_signed(g[k] * inv_out, zinc_fitq_sign_word(osg, k), lane);
+        const float uv = zinc_fitq_signed(u[k] * inv_out, zinc_fitq_sign_word(osg, 16u + k), lane);
+        act[k] = zinc_fitq_signed((gv / (1.0f + expf(-gv))) * uv, zinc_fitq_sign_word(isg, k), lane);
     }
     zinc_fitq_wave_had<16>(act, lane, pc.b_in);
     const float inv_in = 1.0f / sqrtf((float)pc.b_in);
@@ -7548,25 +7581,31 @@ extern "C" __global__ __launch_bounds__(256) void fitq_experts_down_prep_w(const
 
 // N output rows per routed expert, K inputs; sh_K is the Q8_0 shared down's
 // width (0 for none).
-struct FitqDownPush { unsigned N, K, n_used, sh_K, t0; };
+struct FitqDownPush { unsigned N, K, n_used, sh_K, t0, ks; };
 
 // Routed down in the rotated basis: yt[(tok*n_used + e)*N + row]. Blocks past
 // the routed tiles compute sh_out[tok*N + row] =
 // sigmoid(gate_scalar[tok]) * (sh_down[row] . sh_act[tok*sh_K ...]), one wave
-// per row. grid = (n_used * N/16 + (sh_K ? N/8 : 0), tokens), 256 threads.
+// per row. grid = (n_used * N/16 * ks/8 + (sh_K ? N/8 : 0), tokens), 256 threads.
 extern "C" __global__ __launch_bounds__(256) void fitq_experts_down(const unsigned char* layer, const signed char* da, const float* ds, float* yt,
                                                                     const unsigned* routing, const float* sh_act,
                                                                     const unsigned char* sh_down, const float* gate_scalar, float* sh_out,
                                                                     FitqDownPush pc) {
     const unsigned tok = blockIdx.y;
-    const unsigned tiles_n = pc.N >> 4, routed = pc.n_used * tiles_n;
+    const unsigned tiles_n = pc.N >> 4, trb = 8u / pc.ks, routed = pc.n_used * tiles_n / trb;
     if (blockIdx.x < routed) {
         routing += (size_t)(pc.t0 + tok) * 2u * pc.n_used;
-        const unsigned e = blockIdx.x / tiles_n, tr = blockIdx.x - e * tiles_n;
+        const unsigned e = blockIdx.x * trb / tiles_n, tr0 = blockIdx.x * trb - e * tiles_n;
         const unsigned slot = tok * pc.n_used + e;
         const unsigned* meta = (const unsigned*)layer + (size_t)routing[e] * FITQ_META_WORDS;
-        zinc_fitq_tile_row(layer, meta, FITQ_M_DN_STREAMS, FITQ_M_DN_SROW, FITQ_M_DN_CODE, FITQ_M_DN_UNIT, tr, pc.K,
-                           da + (size_t)slot * pc.K, ds + slot * 2u, yt + (size_t)slot * pc.N);
+        const signed char* av = da + (size_t)slot * pc.K;
+        float* out = yt + (size_t)slot * pc.N;
+        if (pc.ks == 2u)
+            zinc_fitq_tile_rows<2>(layer, meta, FITQ_M_DN_STREAMS, FITQ_M_DN_SROW, FITQ_M_DN_CODE, FITQ_M_DN_UNIT, tr0, pc.K, av, ds + slot * 2u, out);
+        else if (pc.ks == 4u)
+            zinc_fitq_tile_rows<4>(layer, meta, FITQ_M_DN_STREAMS, FITQ_M_DN_SROW, FITQ_M_DN_CODE, FITQ_M_DN_UNIT, tr0, pc.K, av, ds + slot * 2u, out);
+        else
+            zinc_fitq_tile_rows<8>(layer, meta, FITQ_M_DN_STREAMS, FITQ_M_DN_SROW, FITQ_M_DN_CODE, FITQ_M_DN_UNIT, tr0, pc.K, av, ds + slot * 2u, out);
         return;
     }
     const unsigned lane = threadIdx.x & 31u;
@@ -7593,17 +7632,14 @@ extern "C" __global__ __launch_bounds__(256) void fitq_experts_sum(const unsigne
     const float inv = 1.0f / sqrtf((float)pc.b);
     for (unsigned e = zinc_fitq_wave(); e < pc.n_used; e += 8u) {
         const unsigned osg = ((const unsigned*)layer)[(size_t)routing[e] * FITQ_META_WORDS + FITQ_M_DN_OSIGN];
+        const unsigned char* sg = osg == FITQ_NO_SIGNS ? nullptr : layer + osg;
         const float* src = yt + ((size_t)tok * pc.n_used + e) * pc.N + base;
         float v[4];
 #pragma unroll
         for (unsigned k = 0; k < 4u; ++k) v[k] = src[lane + 32u * k];
         zinc_fitq_wave_had<4>(v, lane, pc.b);
 #pragma unroll
-        for (unsigned k = 0; k < 4u; ++k) {
-            float r = v[k] * inv;
-            if (osg != FITQ_NO_SIGNS && zinc_fitq_sign(layer + osg, base + lane + 32u * k)) r = -r;
-            part[e][lane + 32u * k] = r;
-        }
+        for (unsigned k = 0; k < 4u; ++k) part[e][lane + 32u * k] = zinc_fitq_signed(v[k] * inv, zinc_fitq_sign_word(sg, (base >> 5) + k), lane);
     }
     __syncthreads();
     if (threadIdx.x < 128u) {
@@ -7652,7 +7688,8 @@ __device__ __forceinline__ void zinc_fitq_tiles16(const unsigned* __restrict__ m
     }
 }
 
-// grid = (N / 16, max_tiles), 256 threads; K <= 2048.
+// Tile rows blockIdx.x * 8 ... + 7 in turn. grid = (ceil(N / 128), max_tiles),
+// 256 threads; K <= 2048.
 extern "C" __global__ __launch_bounds__(256) void fitq_experts_grouped(const unsigned char* layer, const signed char* a, const float* as, float* yt,
                                                                        const unsigned* order, const unsigned* tile_expert, FitqGroupPush pc) {
     __shared__ int sa[16 * 512];
@@ -7678,46 +7715,51 @@ extern "C" __global__ __launch_bounds__(256) void fitq_experts_grouped(const uns
     const unsigned* meta = (const unsigned*)layer + (size_t)E * FITQ_META_WORDS;
     const unsigned code = meta[pc.down ? FITQ_M_DN_CODE : FITQ_M_GU_CODE];
     const unsigned* mat = (const unsigned*)(layer + meta[pc.down ? FITQ_M_DN_STREAMS : FITQ_M_GU_STREAMS]);
-    const unsigned tiles = pc.K >> 4, tr = blockIdx.x;
-    int acc0[16], acc1[16];
+    const unsigned tiles = pc.K >> 4;
+    const unsigned tr_end = min(blockIdx.x * 8u + 8u, pc.N >> 4);
+    for (unsigned tr = blockIdx.x * 8u; tr < tr_end; ++tr) {
+        int acc0[16], acc1[16];
 #pragma unroll
-    for (unsigned r = 0; r < 16u; ++r) acc0[r] = acc1[r] = 0;
-    int c256;
-    if (code == 4u) {
-        zinc_fitq_tiles16<2, 1, 4, 32>(mat + (size_t)tr * tiles * 32u, tiles, sa, kw, wv, l, acc0, acc1);
-        c256 = 7296;
-    } else if (code == 5u) {
-        zinc_fitq_tiles16<3, 4, 7, 40>(mat + (size_t)tr * tiles * 40u, tiles, sa, kw, wv, l, acc0, acc1);
-        c256 = 29312;
-    } else {
-        zinc_fitq_tiles16<4, 4, 3, 48>(mat + (size_t)tr * tiles * 48u, tiles, sa, kw, wv, l, acc0, acc1);
-        c256 = 28800;
-    }
-#pragma unroll
-    for (unsigned r = 0; r < 16u; ++r) {
-        acc0[r] += __shfl_xor_sync(0xffffffffu, acc0[r], 1);
-        acc0[r] += __shfl_xor_sync(0xffffffffu, acc0[r], 2);
-        acc1[r] += __shfl_xor_sync(0xffffffffu, acc1[r], 1);
-        acc1[r] += __shfl_xor_sync(0xffffffffu, acc1[r], 2);
-        if ((l & 3u) == 0u) {
-            red[wv][l >> 2][r] = acc0[r];
-            red[wv][8u + (l >> 2)][r] = acc1[r];
+        for (unsigned r = 0; r < 16u; ++r) acc0[r] = acc1[r] = 0;
+        int c256;
+        if (code == 4u) {
+            zinc_fitq_tiles16<2, 1, 4, 32>(mat + (size_t)tr * tiles * 32u, tiles, sa, kw, wv, l, acc0, acc1);
+            c256 = 7296;
+        } else if (code == 5u) {
+            zinc_fitq_tiles16<3, 4, 7, 40>(mat + (size_t)tr * tiles * 40u, tiles, sa, kw, wv, l, acc0, acc1);
+            c256 = 29312;
+        } else {
+            zinc_fitq_tiles16<4, 4, 3, 48>(mat + (size_t)tr * tiles * 48u, tiles, sa, kw, wv, l, acc0, acc1);
+            c256 = 28800;
         }
-    }
-    __syncthreads();
-    const unsigned row = tid & 15u, r = tid >> 4, p = route[r];
-    if (p == 0xFFFFFFFFu) return;
-    int acc = 0;
 #pragma unroll
-    for (unsigned w = 0; w < 8u; ++w) acc += red[w][row][r];
-    const unsigned t = p >> 16, slot = p & 0xFFFFu, rt = t * pc.n_used + slot;
-    const float* sc = as + (size_t)(pc.per_route ? rt : t) * 2u;
-    const int suma = __float_as_int(sc[1]);
-    acc += FITQ_U8_BIAS * suma;
-    const unsigned orow = tr * 16u + row;
-    const float s = zinc_half_to_float(((const unsigned short*)(layer + meta[pc.down ? FITQ_M_DN_SROW : FITQ_M_GU_SROW]))[orow]);
-    const float unit = __uint_as_float(meta[pc.down ? FITQ_M_DN_UNIT : FITQ_M_GU_UNIT]);
-    yt[(size_t)rt * pc.N + orow] = (float)(256LL * acc - (long long)c256 * suma) * (sc[0] / 127.f) * unit * s * (1.f / 256.f);
+        for (unsigned r = 0; r < 16u; ++r) {
+            acc0[r] += __shfl_xor_sync(0xffffffffu, acc0[r], 1);
+            acc0[r] += __shfl_xor_sync(0xffffffffu, acc0[r], 2);
+            acc1[r] += __shfl_xor_sync(0xffffffffu, acc1[r], 1);
+            acc1[r] += __shfl_xor_sync(0xffffffffu, acc1[r], 2);
+            if ((l & 3u) == 0u) {
+                red[wv][l >> 2][r] = acc0[r];
+                red[wv][8u + (l >> 2)][r] = acc1[r];
+            }
+        }
+        __syncthreads();
+        const unsigned row = tid & 15u, r = tid >> 4, p = route[r];
+        if (p != 0xFFFFFFFFu) {
+            int acc = 0;
+#pragma unroll
+            for (unsigned w = 0; w < 8u; ++w) acc += red[w][row][r];
+            const unsigned t = p >> 16, slot = p & 0xFFFFu, rt = t * pc.n_used + slot;
+            const float* sc = as + (size_t)(pc.per_route ? rt : t) * 2u;
+            const int suma = __float_as_int(sc[1]);
+            acc += FITQ_U8_BIAS * suma;
+            const unsigned orow = tr * 16u + row;
+            const float s = zinc_half_to_float(((const unsigned short*)(layer + meta[pc.down ? FITQ_M_DN_SROW : FITQ_M_GU_SROW]))[orow]);
+            const float unit = __uint_as_float(meta[pc.down ? FITQ_M_DN_UNIT : FITQ_M_GU_UNIT]);
+            yt[(size_t)rt * pc.N + orow] = (float)(256LL * acc - (long long)c256 * suma) * (sc[0] / 127.f) * unit * s * (1.f / 256.f);
+        }
+        __syncthreads();
+    }
 }
 #else
 // gfx12: one v_wmma_i32_16x16x16_iu8 per tile. Step s of a tile is row s/4,
@@ -7743,7 +7785,7 @@ __device__ __forceinline__ unsigned zinc_fitq_step(const unsigned* base, unsigne
 
 template <int FBITS, int SC, int DELTA, int W>
 __device__ __forceinline__ void zinc_fitq_wmma_tiles(const unsigned* __restrict__ mat, unsigned tiles, const zinc_fitq_i32x2* sa2,
-                                                     unsigned wv, unsigned L, zinc_fitq_i32x8& c) {
+                                                     unsigned L, zinc_fitq_i32x8& c) {
     const unsigned R = L & 15u, h = L >> 4;
     const unsigned sA = 4u * R + 2u * h, sB = sA + 1u;
     const unsigned bA = (sA - 3u) & 63u, bB = (sB - 3u) & 63u;
@@ -7752,7 +7794,7 @@ __device__ __forceinline__ void zinc_fitq_wmma_tiles(const unsigned* __restrict_
     const unsigned kA0 = zinc_fitq_k0(sA & 3u), kA1 = zinc_fitq_k1(sA & 3u);
     const unsigned kB0 = zinc_fitq_k0(sB & 3u), kB1 = zinc_fitq_k1(sB & 3u);
 #pragma unroll 4
-    for (unsigned j = wv; j < tiles; j += 8u) {
+    for (unsigned j = 0; j < tiles; ++j) {
         const unsigned* base = mat + (size_t)j * W;
         zinc_fitq_i32x2 A;
         A[0] = (int)zinc_fitq_step<FBITS, SC, DELTA>(base, sA, aA0, aA1, shA, kA0, kA1);
@@ -7762,13 +7804,16 @@ __device__ __forceinline__ void zinc_fitq_wmma_tiles(const unsigned* __restrict_
     }
 }
 
-// grid = (N / 16, max_tiles), 256 threads; K <= 2048.
+// Wave w of a block takes tile row blockIdx.x * 8 + w across all K tiles, so
+// the 16 routes' activations load once per 8 tile rows and no cross-wave sum
+// is needed: lane L ends with route L&15's rows 8*(L>>4) ... +7.
+// grid = (ceil(N / 128), max_tiles), 256 threads; K <= 2048.
 extern "C" __global__ __launch_bounds__(256) void fitq_experts_grouped(const unsigned char* layer, const signed char* a, const float* as, float* yt,
                                                                        const unsigned* order, const unsigned* tile_expert, FitqGroupPush pc) {
     __shared__ __align__(16) zinc_fitq_i32x2 sa2[16u * 256u];
     const unsigned E = tile_expert[blockIdx.y];
     if (E == 0xFFFFFFFFu) return;
-    const unsigned tid = threadIdx.x, L = tid & 31u, wv = zinc_fitq_wave();
+    const unsigned tid = threadIdx.x, L = tid & 31u;
     {
         // Thread tid copies 16-byte chunks tid >> 4, + 16, ... of route tid & 15.
         const unsigned r = tid & 15u, p = order[blockIdx.y * 16u + r];
@@ -7785,41 +7830,36 @@ extern "C" __global__ __launch_bounds__(256) void fitq_experts_grouped(const uns
         }
     }
     __syncthreads();
+    const unsigned tr = blockIdx.x * 8u + zinc_fitq_wave();
+    if (tr >= (pc.N >> 4)) return;
     const unsigned* meta = (const unsigned*)layer + (size_t)E * FITQ_META_WORDS;
     const unsigned code = meta[pc.down ? FITQ_M_DN_CODE : FITQ_M_GU_CODE];
     const unsigned* mat = (const unsigned*)(layer + meta[pc.down ? FITQ_M_DN_STREAMS : FITQ_M_GU_STREAMS]);
-    const unsigned tiles = pc.K >> 4, tr = blockIdx.x;
+    const unsigned tiles = pc.K >> 4;
     zinc_fitq_i32x8 c = {};
     int c256;
     if (code == 4u) {
-        zinc_fitq_wmma_tiles<2, 1, 4, 32>(mat + (size_t)tr * tiles * 32u, tiles, sa2, wv, L, c);
+        zinc_fitq_wmma_tiles<2, 1, 4, 32>(mat + (size_t)tr * tiles * 32u, tiles, sa2, L, c);
         c256 = 7296;
     } else if (code == 5u) {
-        zinc_fitq_wmma_tiles<3, 4, 7, 40>(mat + (size_t)tr * tiles * 40u, tiles, sa2, wv, L, c);
+        zinc_fitq_wmma_tiles<3, 4, 7, 40>(mat + (size_t)tr * tiles * 40u, tiles, sa2, L, c);
         c256 = 29312;
     } else {
-        zinc_fitq_wmma_tiles<4, 4, 3, 48>(mat + (size_t)tr * tiles * 48u, tiles, sa2, wv, L, c);
+        zinc_fitq_wmma_tiles<4, 4, 3, 48>(mat + (size_t)tr * tiles * 48u, tiles, sa2, L, c);
         c256 = 28800;
     }
-    // The activations are no longer needed: sum the waves' tiles in their place,
-    // [wave][route][17] (row-padded).
-    __syncthreads();
-    int* red = (int*)sa2;
-#pragma unroll
-    for (unsigned i = 0; i < 8u; ++i) red[wv * 272u + (L & 15u) * 17u + 8u * (L >> 4) + i] = c[i];
-    __syncthreads();
-    const unsigned row = tid & 15u, r = tid >> 4, p = order[blockIdx.y * 16u + r];
+    const unsigned p = order[blockIdx.y * 16u + (L & 15u)];
     if (p == 0xFFFFFFFFu) return;
-    int acc = 0;
-#pragma unroll
-    for (unsigned w = 0; w < 8u; ++w) acc += red[w * 272u + r * 17u + row];
     const unsigned t = p >> 16, slot = p & 0xFFFFu, rt = t * pc.n_used + slot;
     const float* sc = as + (size_t)(pc.per_route ? rt : t) * 2u;
     const int suma = __float_as_int(sc[1]);
-    const unsigned orow = tr * 16u + row;
-    const float s = zinc_half_to_float(((const unsigned short*)(layer + meta[pc.down ? FITQ_M_DN_SROW : FITQ_M_GU_SROW]))[orow]);
-    const float unit = __uint_as_float(meta[pc.down ? FITQ_M_DN_UNIT : FITQ_M_GU_UNIT]);
-    yt[(size_t)rt * pc.N + orow] = (float)(256LL * acc - (long long)c256 * suma) * (sc[0] / 127.f) * unit * s * (1.f / 256.f);
+    const float scale = sc[0] / 127.f, unit = __uint_as_float(meta[pc.down ? FITQ_M_DN_UNIT : FITQ_M_GU_UNIT]);
+    const unsigned row0 = tr * 16u + 8u * (L >> 4);
+    const unsigned short* srow = (const unsigned short*)(layer + meta[pc.down ? FITQ_M_DN_SROW : FITQ_M_GU_SROW]) + row0;
+    float* out = yt + (size_t)rt * pc.N + row0;
+#pragma unroll
+    for (unsigned i = 0; i < 8u; ++i)
+        out[i] = (float)(256LL * c[i] - (long long)c256 * suma) * scale * unit * zinc_half_to_float(srow[i]) * (1.f / 256.f);
 }
 #endif
 
