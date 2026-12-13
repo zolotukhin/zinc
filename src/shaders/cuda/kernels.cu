@@ -16803,6 +16803,33 @@ __device__ __forceinline__ unsigned zinc_qsa_scan(unsigned v, unsigned* buf, uns
     return exclusive;
 }
 
+// The lanes of a wave32 whose predicate holds, as one word. RDNA4 runs HIP
+// kernels as wave32 (see the shuffle macros at the top).
+__device__ __forceinline__ unsigned zinc_ballot32(bool p) {
+#ifdef ZINC_ROCM
+    return (unsigned)__ballot(p);
+#else
+    return __ballot_sync(0xffffffffu, p);
+#endif
+}
+
+// hist[b] += 1 for each lane of the warp whose `act` holds. Scores crowd into
+// few bins, so a leader lane adds the warp's first two distinct bins in one
+// atomic each; the remaining lanes add their own. The whole warp calls it.
+__device__ __forceinline__ void zinc_qsa_hist_add(unsigned* hist, unsigned b, bool act) {
+    const unsigned lane = threadIdx.x & 31u;
+    unsigned pend = zinc_ballot32(act);
+    for (unsigned it = 0u; it < 2u && pend != 0u; ++it) {
+        const unsigned leader = (unsigned)__ffs((int)pend) - 1u;
+        const unsigned lb = __shfl_sync(0xffffffffu, b, leader);
+        const unsigned same = zinc_ballot32(act && b == lb);
+        if (lane == leader) atomicAdd(&hist[lb], (unsigned)__popc(same));
+        if (b == lb) act = false;
+        pend &= ~same;
+    }
+    if (act) atomicAdd(&hist[b], 1u);
+}
+
 // Mark each token's selected blocks in mask[t * words ..]: all of its complete
 // blocks when there are at most n_top, else the n_top highest scores (ties go to
 // the lower block). With `with_list` (decode, or a verify's few rows), also
@@ -16810,42 +16837,66 @@ __device__ __forceinline__ unsigned zinc_qsa_scan(unsigned v, unsigned* buf, uns
 // [1 ..] = the selected cache positions in order, the selected blocks'
 // members, then the incomplete tail. Scores are sums of relus, so >= 0, and
 // their bit patterns order like the values. One 256-thread block per token.
+//
+// The n_top-th highest score is found exactly by a radix select over its
+// bits, 11, 11 and 10 at a time. The mask is then built one 32-block word per
+// warp from ballots, in segments of zinc_qsa_seg_words words, so every pass
+// over the scores reads them coalesced. The segment's words reuse the
+// histogram's shared memory: 9 KB a block.
+#define zinc_qsa_seg_words 1024u
 struct QsaSelectPush { unsigned t0, base, kpool, n_top, stride, words, with_list, list_stride; };
 extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_select(const float* scores, unsigned* mask, unsigned* list, QsaSelectPush pc) {
-    __shared__ unsigned hist[256], scan[256];
+    __shared__ unsigned lds[2u * zinc_qsa_seg_words], scan[256];
     __shared__ unsigned s_bucket, s_remaining;
+    unsigned* const hist = lds;
+    unsigned* const s_gt = lds;
+    unsigned* const s_eq = lds + zinc_qsa_seg_words;
     const unsigned tl = blockIdx.x, t = pc.t0 + tl, tid = threadIdx.x;
+    const unsigned lane = tid & 31u, warp = tid >> 5;
     const unsigned position = pc.base + t;
     const unsigned nv = (position + 1u) / pc.kpool;
     const float* row = scores + (size_t)tl * pc.stride;
     unsigned* mrow = mask + (size_t)t * pc.words;
     const bool all = nv <= pc.n_top;
 
-    // Radix-select the n_top-th largest score, eight bits at a time.
+    // Radix-select the n_top-th largest score: the threshold and how many of
+    // the scores equal to it are kept.
     unsigned thr = 0u, need_eq = 0u;
     if (!all) {
-        unsigned prefix = 0u, pmask = 0u, remaining = pc.n_top;
-        for (int pass = 0; pass < 4; ++pass) {
-            const unsigned shift = 24u - 8u * (unsigned)pass;
-            hist[tid] = 0u;
+        unsigned prefix = 0u, pmask = 0u, remaining = pc.n_top, shift = 32u;
+        for (unsigned pass = 0u; pass < 3u; ++pass) {
+            const unsigned width = pass < 2u ? 11u : 10u, nb = 1u << width, per = nb >> 8;
+            shift -= width;
+            for (unsigned i = tid; i < nb; i += 256u) hist[i] = 0u;
             __syncthreads();
-            for (unsigned g = tid; g < nv; g += 256u) {
-                const unsigned u = __float_as_uint(row[g]);
-                if ((u & pmask) == prefix) atomicAdd(&hist[(u >> shift) & 255u], 1u);
+            for (unsigned g0 = 0u; g0 < nv; g0 += 256u) {
+                const unsigned g = g0 + tid;
+                const unsigned u = g < nv ? __float_as_uint(row[g]) : 0u;
+                zinc_qsa_hist_add(hist, (u >> shift) & (nb - 1u), g < nv && (u & pmask) == prefix);
             }
             __syncthreads();
-            // Thread i takes bucket 255 - i: the scan counts the values in
-            // higher buckets, and one thread holds the remaining-th largest.
-            const unsigned b = 255u - tid, count = hist[b];
+            // Thread i holds `per` bins, highest first from nb - 1 - i * per;
+            // the scan counts the values in higher bins.
+            const unsigned top = nb - 1u - tid * per;
+            unsigned count = 0u;
+            for (unsigned j = 0u; j < per; ++j) count += hist[top - j];
             unsigned total;
             const unsigned above = zinc_qsa_scan(count, scan, total);
             if (above < remaining && above + count >= remaining) {
-                s_bucket = b;
-                s_remaining = remaining - above;
+                unsigned r = remaining - above;
+                for (unsigned j = 0u; j < per; ++j) {
+                    const unsigned h = hist[top - j];
+                    if (r <= h) {
+                        s_bucket = top - j;
+                        s_remaining = r;
+                        break;
+                    }
+                    r -= h;
+                }
             }
             __syncthreads();
             prefix |= s_bucket << shift;
-            pmask |= 0xFFu << shift;
+            pmask |= (nb - 1u) << shift;
             remaining = s_remaining;
             __syncthreads();
         }
@@ -16853,44 +16904,62 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_select(const float* 
         need_eq = remaining;
     }
 
-    // Each thread owns a run of whole mask words.
     const unsigned words_used = (nv + 31u) >> 5;
-    const unsigned per = (words_used + 255u) / 256u;
-    const unsigned w0 = tid * per, w1 = min(words_used, w0 + per);
-    unsigned eq_local = 0u;
-    if (!all) {
-        for (unsigned w = w0; w < w1; ++w)
-            for (unsigned g = w * 32u; g < min(nv, w * 32u + 32u); ++g) eq_local += __float_as_uint(row[g]) == thr;
-    }
-    unsigned eq_total;
-    unsigned eq_rank = zinc_qsa_scan(eq_local, hist, eq_total);
-    unsigned sel_local = 0u;
-    for (unsigned w = w0; w < w1; ++w) {
-        unsigned bits = 0u;
-        for (unsigned g = w * 32u; g < min(nv, w * 32u + 32u); ++g) {
-            bool sel = all;
-            if (!all) {
-                const unsigned u = __float_as_uint(row[g]);
-                sel = u > thr || (u == thr && eq_rank++ < need_eq);
+    if (pc.with_list) list += (size_t)t * pc.list_stride;
+    unsigned eq_carry = 0u, sel_carry = 0u;
+    for (unsigned s0 = 0u; s0 < words_used; s0 += zinc_qsa_seg_words) {
+        const unsigned sn = min(zinc_qsa_seg_words, words_used - s0);
+        // A warp per word: its blocks above the threshold, and those at it.
+        for (unsigned w = warp; w < sn; w += 8u) {
+            const unsigned g = (s0 + w) * 32u + lane;
+            const unsigned u = g < nv ? __float_as_uint(row[g]) : 0u;
+            const unsigned gt = zinc_ballot32(g < nv && (all || u > thr));
+            const unsigned eq = zinc_ballot32(g < nv && !all && u == thr);
+            if (lane == 0u) {
+                s_gt[w] = gt;
+                s_eq[w] = eq;
             }
-            if (sel) { bits |= 1u << (g & 31u); ++sel_local; }
         }
-        mrow[w] = bits;
-    }
-    if (!pc.with_list) return;
-    list += (size_t)t * pc.list_stride;
-    unsigned sel_total;
-    const unsigned sel_rank = zinc_qsa_scan(sel_local, hist, sel_total);
-    unsigned out = 1u + sel_rank * pc.kpool;
-    for (unsigned w = w0; w < w1; ++w) {
-        const unsigned bits = mrow[w];
-        for (unsigned b = 0; b < 32u; ++b) if ((bits >> b) & 1u) {
-            const unsigned g = w * 32u + b;
-            for (unsigned m = 0; m < pc.kpool; ++m) list[out++] = g * pc.kpool + m;
+        __syncthreads();
+        // Each thread owns a run of whole words; the first need_eq blocks at
+        // the threshold, in block order, are kept.
+        const unsigned per = (sn + 255u) >> 8, w0 = min(sn, tid * per), w1 = min(sn, w0 + per);
+        unsigned eq_local = 0u;
+        for (unsigned w = w0; w < w1; ++w) eq_local += __popc(s_eq[w]);
+        unsigned eq_total;
+        unsigned rank = eq_carry + zinc_qsa_scan(eq_local, scan, eq_total);
+        unsigned sel_local = 0u;
+        for (unsigned w = w0; w < w1; ++w) {
+            unsigned eq = s_eq[w], bits = s_gt[w];
+            while (eq != 0u && rank < need_eq) {
+                const unsigned low = eq & (0u - eq);
+                bits |= low;
+                eq ^= low;
+                ++rank;
+            }
+            rank += __popc(eq);
+            s_gt[w] = bits;
+            sel_local += __popc(bits);
         }
+        eq_carry += eq_total;
+        __syncthreads();
+        for (unsigned w = tid; w < sn; w += 256u) mrow[s0 + w] = s_gt[w];
+        if (pc.with_list) {
+            unsigned sel_total;
+            unsigned out = 1u + (sel_carry + zinc_qsa_scan(sel_local, scan, sel_total)) * pc.kpool;
+            for (unsigned w = w0; w < w1; ++w) {
+                const unsigned bits = s_gt[w];
+                for (unsigned b = 0u; b < 32u; ++b) if ((bits >> b) & 1u) {
+                    const unsigned g = (s0 + w) * 32u + b;
+                    for (unsigned m = 0u; m < pc.kpool; ++m) list[out++] = g * pc.kpool + m;
+                }
+            }
+            sel_carry += sel_total;
+        }
+        __syncthreads();
     }
-    if (tid == 0u) {
-        unsigned n = 1u + sel_total * pc.kpool;
+    if (pc.with_list && tid == 0u) {
+        unsigned n = 1u + sel_carry * pc.kpool;
         for (unsigned key = nv * pc.kpool; key <= position; ++key) list[n++] = key;
         list[0] = n - 1u;
     }
