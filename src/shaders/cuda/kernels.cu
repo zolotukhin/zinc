@@ -16842,8 +16842,11 @@ __device__ __forceinline__ void zinc_qsa_hist_add(unsigned* hist, unsigned b, bo
 // bits, 11, 11 and 10 at a time. The mask is then built one 32-block word per
 // warp from ballots, in segments of zinc_qsa_seg_words words, so every pass
 // over the scores reads them coalesced. The segment's words reuse the
-// histogram's shared memory: 9 KB a block.
+// histogram's shared memory: 9 KB a block. A decode row is one block on one
+// compute unit, so each thread issues zinc_qsa_batch loads before it uses
+// any: the passes wait on memory latency, not on bandwidth.
 #define zinc_qsa_seg_words 1024u
+#define zinc_qsa_batch 16u
 struct QsaSelectPush { unsigned t0, base, kpool, n_top, stride, words, with_list, list_stride; };
 extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_select(const float* scores, unsigned* mask, unsigned* list, QsaSelectPush pc) {
     __shared__ unsigned lds[2u * zinc_qsa_seg_words], scan[256];
@@ -16869,10 +16872,18 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_select(const float* 
             shift -= width;
             for (unsigned i = tid; i < nb; i += 256u) hist[i] = 0u;
             __syncthreads();
-            for (unsigned g0 = 0u; g0 < nv; g0 += 256u) {
-                const unsigned g = g0 + tid;
-                const unsigned u = g < nv ? __float_as_uint(row[g]) : 0u;
-                zinc_qsa_hist_add(hist, (u >> shift) & (nb - 1u), g < nv && (u & pmask) == prefix);
+            for (unsigned g0 = 0u; g0 < nv; g0 += 256u * zinc_qsa_batch) {
+                unsigned u[zinc_qsa_batch];
+                #pragma unroll
+                for (unsigned k = 0u; k < zinc_qsa_batch; ++k) {
+                    const unsigned g = g0 + k * 256u + tid;
+                    u[k] = g < nv ? __float_as_uint(row[g]) : 0u;
+                }
+                #pragma unroll
+                for (unsigned k = 0u; k < zinc_qsa_batch; ++k) {
+                    const unsigned g = g0 + k * 256u + tid;
+                    zinc_qsa_hist_add(hist, (u[k] >> shift) & (nb - 1u), g < nv && (u[k] & pmask) == prefix);
+                }
             }
             __syncthreads();
             // Thread i holds `per` bins, highest first from nb - 1 - i * per;
@@ -16910,14 +16921,23 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_select(const float* 
     for (unsigned s0 = 0u; s0 < words_used; s0 += zinc_qsa_seg_words) {
         const unsigned sn = min(zinc_qsa_seg_words, words_used - s0);
         // A warp per word: its blocks above the threshold, and those at it.
-        for (unsigned w = warp; w < sn; w += 8u) {
-            const unsigned g = (s0 + w) * 32u + lane;
-            const unsigned u = g < nv ? __float_as_uint(row[g]) : 0u;
-            const unsigned gt = zinc_ballot32(g < nv && (all || u > thr));
-            const unsigned eq = zinc_ballot32(g < nv && !all && u == thr);
-            if (lane == 0u) {
-                s_gt[w] = gt;
-                s_eq[w] = eq;
+        for (unsigned w0 = warp; w0 < sn; w0 += 8u * zinc_qsa_batch) {
+            unsigned u[zinc_qsa_batch];
+            #pragma unroll
+            for (unsigned k = 0u; k < zinc_qsa_batch; ++k) {
+                const unsigned g = (s0 + w0 + 8u * k) * 32u + lane;
+                u[k] = w0 + 8u * k < sn && g < nv ? __float_as_uint(row[g]) : 0u;
+            }
+            #pragma unroll
+            for (unsigned k = 0u; k < zinc_qsa_batch; ++k) {
+                const unsigned w = w0 + 8u * k, g = (s0 + w) * 32u + lane;
+                const bool in = w < sn && g < nv;
+                const unsigned gt = zinc_ballot32(in && (all || u[k] > thr));
+                const unsigned eq = zinc_ballot32(in && !all && u[k] == thr);
+                if (lane == 0u && w < sn) {
+                    s_gt[w] = gt;
+                    s_eq[w] = eq;
+                }
             }
         }
         __syncthreads();
