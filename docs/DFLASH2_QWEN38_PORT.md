@@ -205,8 +205,12 @@ New:
 4. **Selector**: gather `1 + 16(B-1)` predecessor and `16(B-1)` successor
    rows (Q8_0, 256 wide), then the chain above. It is tiny (7 × 16 × 256
    multiply-adds at B = 8); one single-block kernel, or the host.
-5. **Loader**: the metadata and tensor table above, checked against the
-   target (`n_embd`, vocab, `n_layers > 61`, mask id below vocab).
+5. **Loader**: `src/model/dflash2_draft.zig` checks the metadata and tensor
+   table above against the target before upload: width and vocabulary equal
+   the model's, every captured layer exists and is read once, the mask id is
+   in the vocabulary, the conv groups divide the width, no sliding window or
+   scaled RoPE, and every tensor has its name, type, shape and full payload
+   in the file. A refusal says why in a `Diagnostic`.
 
 The selector and conv math is new to ZINC, so kernels should be checked
 against a CPU reference first. `src/compute/dflash2_ref.zig` is that
@@ -252,10 +256,15 @@ verify. Lucebox measures 133.9 tok/s at this width on the R9700; at 16-row
 blocks the drafter's weight reads barely grow, which is why its 16-row result
 is 208 tok/s on code. ZINC's numbers will depend on its 8-row verify cost.
 
-## Open questions
+## Decisions and open questions
 
-- Which Qwen 3.8 verify kernels are exact at 5–8 rows, and is the multi-row
-  GEMV path bit-identical to decode there?
-- Should the drafter attach the way DSpark does (`ZINC_INKLING_DRAFT_MODEL`),
-  or replace NextN MTP when both are present?
-- `output.weight` type in ZINC's Qwen 3.8 27B Q4_K_M, for the LM-head kernel.
+- Attach: opt-in through an environment path, as DSpark does. It does not
+  replace NextN MTP unless it beats it in a matched R9700 run (same GGUF, the
+  suite prompts, server-path numbers).
+- In `qwen38-27b-q4k-m`, `output.weight` is Q6_K `[5120, 248320]` (so the
+  `dmmv_q6k_btok` kernels fit the LM head) and `token_embd.weight` is Q4_K.
+- Open: whether Qwen 3.8 verifies at 5–8 rows on the multi-row GEMV path are
+  bit-identical to plain decode. Not assumed; an MTP on/off greedy comparison
+  will tell. Verify rows that straddle decode's naive/split attention
+  boundary at 256 keys (`verifyRowsAttention`) already differ from decode on
+  Qwen4, and the same code serves Qwen 3.8.
