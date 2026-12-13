@@ -231,10 +231,12 @@ zinc upgrade v0.3.1       # install a specific release instead
 zinc upgrade --rollback   # return to the release that was active before
 ```
 
-`zinc upgrade` downloads the chosen release's `install.sh` and runs it with
-this installation's backend and directories, so it verifies and switches
-versions exactly as below. It only changes installations made by the
-installer; a source build or Nix profile prints how to update it instead.
+`zinc upgrade` downloads the chosen release's `install.sh` over HTTPS and
+runs it with this installation's backend and directories, so it verifies and
+switches versions exactly as below. It keeps that installer beside the
+installation, so `zinc upgrade --rollback` works offline. It only changes
+installations made by the installer; a source build or Nix profile prints how
+to update it instead.
 
 On 0.3.1 and earlier, or without `zinc upgrade`, rerun the installer with the
 next published `ZINC_VERSION`; omitting it selects the latest stable release.

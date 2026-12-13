@@ -18,6 +18,8 @@ const latest_release_url = "https://github.com/" ++ repo ++ "/releases/latest";
 const latest_tag_prefix = "https://github.com/" ++ repo ++ "/releases/tag/";
 const installer_shebang = "#!/usr/bin/env bash\n";
 const installer_size_limit = 1 << 20;
+/// The installer of the last successful upgrade, kept so `--rollback` works offline.
+const kept_installer_name = ".zinc-install.sh";
 const redirect_buffer_len = 8192;
 
 pub const Options = struct {
@@ -174,6 +176,10 @@ fn describeError(err: anyerror) []const u8 {
         error.InstallerTooLarge => "the downloaded installer is larger than expected; nothing was changed",
         error.InstallerFailed => "the installer did not finish; its messages are above",
         error.NoPreviousRelease => "there is no previous release to roll back to",
+        error.NoRollbackInstaller => "no installer is kept here and this build has no release version; run a release's install.sh with --rollback",
+        error.InsecureDownloadBase => "ZINC_BASE_URL must use https (plain http only for a loopback test server); nothing was downloaded",
+        error.InsecureRedirect => "the installer download was redirected away from https; nothing was changed",
+        error.TempScriptUnavailable => "could not create a temporary file in the installation directory",
         else => @errorName(err),
     };
 }
@@ -226,14 +232,28 @@ fn runTo(allocator: std.mem.Allocator, options: Options, out: *std.Io.Writer) !u
 
     const download_base = host_io.getenv("ZINC_BASE_URL") orelse default_download_base;
     const mirror = host_io.getenv("ZINC_BASE_URL") != null;
+    const base_uri = std.Uri.parse(download_base) catch return error.InsecureDownloadBase;
+    if (!downloadUriAllowed(base_uri)) return error.InsecureDownloadBase;
+
+    const bin_dir = try linkedBinDir(allocator, managed.root);
+    defer if (bin_dir) |dir| allocator.free(dir);
 
     if (options.rollback) {
         if (!existsUnder(managed.root, "previous")) return error.NoPreviousRelease;
-        const own_tag = try std.fmt.allocPrint(allocator, "v{s}", .{build_info.version});
+        if (keptInstaller(allocator, managed.root)) |kept| {
+            allocator.free(kept);
+            const kept_path = try std.fmt.allocPrint(allocator, "{s}/" ++ kept_installer_name, .{managed.root});
+            defer allocator.free(kept_path);
+            try out.print("Rolling back from zinc {s} with the installer kept by the last upgrade.\n", .{installed_text});
+            try out.flush();
+            return runScript(allocator, .{ .script = kept_path, .root = managed.root, .bin_dir = bin_dir, .tag = null });
+        }
+        // Any published installer can roll back; use the active release's.
+        const own_tag = try std.fmt.allocPrint(allocator, "v{s}", .{installed_text});
         defer allocator.free(own_tag);
+        if (!isReleaseTag(own_tag)) return error.NoRollbackInstaller;
         try out.print("Rolling back from zinc {s} with the {s} installer.\n", .{ installed_text, own_tag });
-        try out.flush();
-        return runInstaller(allocator, out, download_base, own_tag, managed.root, true);
+        return downloadAndRun(allocator, out, download_base, own_tag, managed.root, bin_dir, null);
     }
 
     var latest_owned: ?[]u8 = null;
@@ -253,8 +273,7 @@ fn runTo(allocator: std.mem.Allocator, options: Options, out: *std.Io.Writer) !u
         .lt => try out.print("Installing {s}, older than the installed {s}.\n", .{ tag, installed_text }),
         .gt => try out.print("Upgrading zinc {s} to {s} ({s}).\n", .{ installed_text, tag, build_info.backend }),
     };
-    try out.flush();
-    const code = try runInstaller(allocator, out, download_base, tag, managed.root, false);
+    const code = try downloadAndRun(allocator, out, download_base, tag, managed.root, bin_dir, tag);
     if (code == 0) {
         try out.print(
             \\Restart any running zinc servers to use {s}. Cached models are kept.
@@ -317,6 +336,9 @@ fn downloadInstaller(allocator: std.mem.Allocator, url: []const u8) ![]u8 {
     req.sendBodiless() catch return error.InstallerDownloadFailed;
     var redirect_buffer: [redirect_buffer_len]u8 = undefined;
     var response = req.receiveHead(&redirect_buffer) catch return error.InstallerDownloadFailed;
+    // std.http follows redirects itself; refuse content that arrived over one
+    // that left https (or the loopback test server).
+    if (!downloadUriAllowed(req.uri)) return error.InsecureRedirect;
     if (response.head.status != .ok) return error.InstallerDownloadFailed;
     const content_length = response.head.content_length;
     if (content_length) |total| if (total > installer_size_limit) return error.InstallerTooLarge;
@@ -335,10 +357,83 @@ fn downloadInstaller(allocator: std.mem.Allocator, url: []const u8) ![]u8 {
         try body.appendSlice(allocator, chunk[0..n]);
     }
     if (body.items.len > installer_size_limit) return error.InstallerTooLarge;
-    if (!std.mem.startsWith(u8, body.items, installer_shebang) or
-        std.mem.indexOf(u8, body.items, "zolotukhin/zinc") == null)
-        return error.InstallerNotRecognized;
+    if (!recognizedInstaller(body.items)) return error.InstallerNotRecognized;
     return body.toOwnedSlice(allocator);
+}
+
+fn recognizedInstaller(script: []const u8) bool {
+    return script.len <= installer_size_limit and
+        std.mem.startsWith(u8, script, installer_shebang) and
+        std.mem.indexOf(u8, script, repo) != null;
+}
+
+/// Whether `uri` may serve an installer: https, or plain http to a loopback
+/// address for a local test server.
+fn downloadUriAllowed(uri: std.Uri) bool {
+    if (std.mem.eql(u8, uri.scheme, "https")) return true;
+    if (!std.mem.eql(u8, uri.scheme, "http")) return false;
+    const host = switch (uri.host orelse return false) {
+        .raw, .percent_encoded => |text| text,
+    };
+    for ([_][]const u8{ "127.0.0.1", "localhost", "::1", "[::1]" }) |loopback| {
+        if (std.mem.eql(u8, host, loopback)) return true;
+    }
+    return false;
+}
+
+/// The installer kept by the last successful upgrade, when present and recognizable.
+fn keptInstaller(allocator: std.mem.Allocator, root: []const u8) ?[]u8 {
+    const path = std.fmt.allocPrint(allocator, "{s}/" ++ kept_installer_name, .{root}) catch return null;
+    defer allocator.free(path);
+    const script = std.Io.Dir.cwd().readFileAlloc(host_io.io, path, allocator, .limited(installer_size_limit + 1)) catch return null;
+    if (recognizedInstaller(script)) return script;
+    allocator.free(script);
+    return null;
+}
+
+/// Create `<root>/<prefix><random hex><suffix>` holding `script` with `mode`,
+/// retrying with a new name if one is taken. Returns the path.
+fn writeScript(
+    allocator: std.mem.Allocator,
+    root: []const u8,
+    prefix: []const u8,
+    suffix: []const u8,
+    script: []const u8,
+    mode: std.posix.mode_t,
+) ![]u8 {
+    for (0..8) |_| {
+        var bytes: [8]u8 = undefined;
+        host_io.io.random(&bytes);
+        const path = try std.fmt.allocPrint(allocator, "{s}/{s}{s}{s}", .{ root, prefix, &std.fmt.bytesToHex(bytes, .lower), suffix });
+        errdefer allocator.free(path);
+        const file = std.Io.Dir.createFileAbsolute(host_io.io, path, .{
+            .exclusive = true,
+            .permissions = .fromMode(mode),
+        }) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                allocator.free(path);
+                continue;
+            },
+            else => return err,
+        };
+        defer file.close(host_io.io);
+        file.writeStreamingAll(host_io.io, script) catch |err| {
+            std.Io.Dir.deleteFileAbsolute(host_io.io, path) catch {};
+            return err;
+        };
+        return path;
+    }
+    return error.TempScriptUnavailable;
+}
+
+/// Keep `script` as `<root>/.zinc-install.sh` (0644), replacing an older one.
+fn keepInstaller(allocator: std.mem.Allocator, root: []const u8, script: []const u8) !void {
+    const staged = try writeScript(allocator, root, kept_installer_name ++ ".", "", script, 0o644);
+    defer allocator.free(staged);
+    errdefer std.Io.Dir.deleteFileAbsolute(host_io.io, staged) catch {};
+    const kept = try std.fmt.allocPrint(allocator, "{s}/" ++ kept_installer_name, .{root});
+    defer allocator.free(kept);
+    try std.Io.Dir.renameAbsolute(staged, kept, host_io.io);
 }
 
 /// The directory holding a `zinc` symlink on PATH that points at this
@@ -359,59 +454,65 @@ fn linkedBinDir(allocator: std.mem.Allocator, root: []const u8) !?[]u8 {
     return null;
 }
 
-fn runInstaller(
+/// Download `installer_tag`'s install.sh, run it (installing `install_tag`,
+/// or rolling back when that is null), and keep it for offline rollback.
+fn downloadAndRun(
     allocator: std.mem.Allocator,
     out: *std.Io.Writer,
     download_base: []const u8,
-    tag: []const u8,
+    installer_tag: []const u8,
     root: []const u8,
-    rollback: bool,
+    bin_dir: ?[]const u8,
+    install_tag: ?[]const u8,
 ) !u8 {
-    const url = try std.fmt.allocPrint(allocator, "{s}/{s}/install.sh", .{ download_base, tag });
+    const url = try std.fmt.allocPrint(allocator, "{s}/{s}/install.sh", .{ download_base, installer_tag });
     defer allocator.free(url);
     try out.print("Downloading {s}\n", .{url});
     try out.flush();
     const script = try downloadInstaller(allocator, url);
     defer allocator.free(script);
 
-    const script_path = try std.fmt.allocPrint(allocator, "{s}/.upgrade-install-{d}.sh", .{ root, std.c.getpid() });
+    const script_path = try writeScript(allocator, root, ".upgrade-install-", ".sh", script, 0o600);
     defer allocator.free(script_path);
-    {
-        const file = try std.Io.Dir.createFileAbsolute(host_io.io, script_path, .{ .exclusive = true });
-        defer file.close(host_io.io);
-        try file.writeStreamingAll(host_io.io, script);
-    }
     defer std.Io.Dir.deleteFileAbsolute(host_io.io, script_path) catch {};
 
-    const bin_dir = try linkedBinDir(allocator, root);
-    defer if (bin_dir) |dir| allocator.free(dir);
-
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(allocator);
-    var owned: std.ArrayList([]u8) = .empty;
-    defer {
-        for (owned.items) |item| allocator.free(item);
-        owned.deinit(allocator);
-    }
-    // env(1) adds these to the inherited environment, so ZINC_BASE_URL and
-    // other installer overrides the user set still reach it.
-    try argv.append(allocator, "/usr/bin/env");
-    const settings = [_]struct { []const u8, ?[]const u8 }{
-        .{ "ZINC_VERSION", if (rollback) null else tag },
-        .{ "ZINC_BACKEND", build_info.backend },
-        .{ "ZINC_INSTALL_DIR", root },
-        .{ "ZINC_BIN_DIR", bin_dir },
+    const code = try runScript(allocator, .{ .script = script_path, .root = root, .bin_dir = bin_dir, .tag = install_tag });
+    keepInstaller(allocator, root, script) catch |err| {
+        try out.print("Note: could not keep the installer for offline rollback ({s}).\n", .{@errorName(err)});
     };
-    for (settings) |setting| {
-        const value = setting[1] orelse continue;
-        const pair = try std.fmt.allocPrint(allocator, "{s}={s}", .{ setting[0], value });
-        try owned.append(allocator, pair);
-        try argv.append(allocator, pair);
-    }
-    try argv.appendSlice(allocator, &.{ "bash", script_path });
-    if (rollback) try argv.append(allocator, "--rollback");
+    return code;
+}
 
-    var child = try std.process.spawn(host_io.io, .{ .argv = argv.items });
+const InstallerCall = struct {
+    script: []const u8,
+    backend: []const u8 = build_info.backend,
+    root: []const u8,
+    /// Directory of the `zinc` link to keep updating; null leaves the installer's default.
+    bin_dir: ?[]const u8,
+    /// Release to install; null rolls back to the previous one instead.
+    tag: ?[]const u8,
+};
+
+/// The installer's command line. env(1) adds the settings to the inherited
+/// environment, so other installer overrides the user set (ZINC_BASE_URL,
+/// ROCM_PATH) still reach it.
+fn installerArgv(arena: std.mem.Allocator, call: InstallerCall) ![]const []const u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.append(arena, "/usr/bin/env");
+    if (call.tag) |tag| try argv.append(arena, try std.fmt.allocPrint(arena, "ZINC_VERSION={s}", .{tag}));
+    try argv.append(arena, try std.fmt.allocPrint(arena, "ZINC_BACKEND={s}", .{call.backend}));
+    try argv.append(arena, try std.fmt.allocPrint(arena, "ZINC_INSTALL_DIR={s}", .{call.root}));
+    if (call.bin_dir) |dir| try argv.append(arena, try std.fmt.allocPrint(arena, "ZINC_BIN_DIR={s}", .{dir}));
+    try argv.appendSlice(arena, &.{ "bash", call.script });
+    if (call.tag == null) try argv.append(arena, "--rollback");
+    return argv.items;
+}
+
+fn runScript(allocator: std.mem.Allocator, call: InstallerCall) !u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const argv = try installerArgv(arena_state.allocator(), call);
+    var child = try std.process.spawn(host_io.io, .{ .argv = argv });
     const term = try child.wait(host_io.io);
     return switch (term) {
         .exited => |code| if (code == 0) 0 else error.InstallerFailed,
@@ -451,6 +552,59 @@ test "the active version comes from the installer's metadata" {
     try std.testing.expect(versionFromMetadata(a, "format=1\nversion=v0.3.1\n") == null);
     try std.testing.expect(versionFromMetadata(a, "format=1\nversion=latest\n") == null);
     try std.testing.expect(versionFromMetadata(a, "") == null);
+}
+
+test "installer command line for an upgrade and a rollback" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const upgrade = try installerArgv(arena, .{ .script = "/r/.upgrade-install-ab.sh", .backend = "rocm", .root = "/r", .bin_dir = "/home/u/.local/bin", .tag = "v0.3.2" });
+    const expected_upgrade = [_][]const u8{ "/usr/bin/env", "ZINC_VERSION=v0.3.2", "ZINC_BACKEND=rocm", "ZINC_INSTALL_DIR=/r", "ZINC_BIN_DIR=/home/u/.local/bin", "bash", "/r/.upgrade-install-ab.sh" };
+    try std.testing.expectEqual(expected_upgrade.len, upgrade.len);
+    for (expected_upgrade, upgrade) |want, got| try std.testing.expectEqualStrings(want, got);
+
+    // Rolling back names no version, and without a linked bin directory the
+    // installer keeps its default.
+    const rollback = try installerArgv(arena, .{ .script = "/r/.zinc-install.sh", .backend = "vulkan", .root = "/r", .bin_dir = null, .tag = null });
+    const expected_rollback = [_][]const u8{ "/usr/bin/env", "ZINC_BACKEND=vulkan", "ZINC_INSTALL_DIR=/r", "bash", "/r/.zinc-install.sh", "--rollback" };
+    try std.testing.expectEqual(expected_rollback.len, rollback.len);
+    for (expected_rollback, rollback) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+test "installers download only over https or from a loopback test server" {
+    const allowed = [_][]const u8{ "https://github.com/zolotukhin/zinc/releases/download", "http://127.0.0.1:8000/r", "http://localhost/r", "http://[::1]:9/r" };
+    for (allowed) |url| try std.testing.expect(downloadUriAllowed(try std.Uri.parse(url)));
+    const refused = [_][]const u8{ "http://example.com/r", "http://127.0.0.1@evil.example/r", "http://localhost.evil.example/r", "file:///tmp/r", "ftp://example.com/r" };
+    for (refused) |url| try std.testing.expect(!downloadUriAllowed(try std.Uri.parse(url)));
+}
+
+test "scripts are written privately and the kept installer replaces the old one" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = host_io.io;
+    const a = std.testing.allocator;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const script = installer_shebang ++ "# https://github.com/" ++ repo ++ "\n";
+
+    const first = try writeScript(a, root, ".upgrade-install-", ".sh", script, 0o600);
+    defer a.free(first);
+    const second = try writeScript(a, root, ".upgrade-install-", ".sh", script, 0o600);
+    defer a.free(second);
+    try std.testing.expect(!std.mem.eql(u8, first, second));
+    const private = try tmp.dir.statFile(io, std.fs.path.basename(first), .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), private.permissions.toMode() & 0o777);
+
+    try std.testing.expect(keptInstaller(a, root) == null);
+    try keepInstaller(a, root, "#!/bin/sh\nnot ours\n");
+    try std.testing.expect(keptInstaller(a, root) == null);
+    try keepInstaller(a, root, script);
+    const kept = keptInstaller(a, root).?;
+    defer a.free(kept);
+    try std.testing.expectEqualStrings(script, kept);
+    const shared = try tmp.dir.statFile(io, kept_installer_name, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o644), shared.permissions.toMode() & 0o777);
 }
 
 test "latest redirect names a stable tag of this repository" {

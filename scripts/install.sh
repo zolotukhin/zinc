@@ -255,23 +255,35 @@ if [ "$operation" = rollback ]; then
   exit 0
 fi
 tag="${ZINC_VERSION:-latest}"
-fetch() { curl -fsSL --connect-timeout 15 --max-time 300 --retry 2 --max-filesize 134217728 "$@"; }
+base="${ZINC_BASE_URL:-https://github.com/$REPO/releases/download}"
+# The archive holds executable code and SHA256SUMS comes from the same place,
+# so fetch releases only over https, from a local file:// mirror, or from a
+# loopback http server in tests. Redirects keep the same restriction.
+case "$base" in
+  https://*) protocols='=https' ;;
+  file://*) protocols='=file' ;;
+  http://127.0.0.1[:/]*|http://localhost[:/]*|http://\[::1\][:/]*) protocols='=http' ;;
+  *) fail "ZINC_BASE_URL must use https://, file:// or a loopback http:// address" ;;
+esac
+fetch() {
+  local allowed="$1"; shift
+  curl -fsSL --proto "$allowed" --proto-redir "$allowed" --connect-timeout 15 --max-time 300 --retry 2 --max-filesize 134217728 "$@"
+}
 if [ "$tag" = latest ]; then
-  effective="$(fetch -I -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest")" || fail "cannot resolve the latest stable release"
+  effective="$(fetch =https -I -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest")" || fail "cannot resolve the latest stable release"
   case "$effective" in "https://github.com/$REPO/releases/tag/"*) tag="${effective##*/}" ;; *) fail "no published stable release found" ;; esac
   case "${tag%%+*}" in *-*) fail "latest resolved to a prerelease; select it explicitly" ;; esac
 fi
 semver "$tag" || fail "invalid release version"
 name="zinc-$tag-$target"
 asset="$name.tar.gz"
-base="${ZINC_BASE_URL:-https://github.com/$REPO/releases/download}"
 log "downloading $tag ($backend)"
-fetch -o "$staging/SHA256SUMS.txt" "$base/$tag/SHA256SUMS.txt" || fail "checksum download failed"
+fetch "$protocols" -o "$staging/SHA256SUMS.txt" "$base/$tag/SHA256SUMS.txt" || fail "checksum download failed"
 entries="$(awk -v name="$asset" 'NF==2&&$2==name {n++} END{print n+0}' "$staging/SHA256SUMS.txt")"
 [ "$entries" -ne 0 ] || fail "release $tag does not include $target; check the release's available archives"
 expected="$(awk -v name="$asset" 'NF==2&&$2==name {value=$1;n++} END{if(n!=1)exit 1;print value}' "$staging/SHA256SUMS.txt")" || fail "missing or duplicate checksum entry for $asset"
 [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || fail "invalid archive checksum"
-fetch -o "$staging/$asset" "$base/$tag/$asset" || fail "release download failed"
+fetch "$protocols" -o "$staging/$asset" "$base/$tag/$asset" || fail "release download failed"
 [ "$(digest "$staging/$asset")" = "$expected" ] || fail "archive checksum mismatch"
 log "checksum verified"
 # Bound decompression before listing/extracting, including highly compressed payloads.
