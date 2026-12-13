@@ -932,8 +932,10 @@ const FitqScratch = struct {
     gs: CudaBuffer, // shared-expert gate logits [T]
     sh_out: CudaBuffer, // gated shared-expert output [T, n_embd]
     /// Waves splitting each tile row's K tiles in the decode gate/up and down
-    /// kernels (2, 4 or 8; a block holds 8 / ks tile rows). R9700, Qwen4
-    /// decode: 4 and 4 beat 8 and 8 by 2.5% (any setting is bit-identical).
+    /// kernels (2, 4 or 8; a block holds 8 / ks tile rows, which must divide
+    /// the n_ff / 8 gate/up and n_embd / 16 down tile rows: the loader's
+    /// n_ff % 16 allows ks = 4 or 8). R9700, Qwen4 decode: 4 and 4 beat 8 and
+    /// 8 by 2.5% (any setting is bit-identical).
     gu_ks: u32 = 4,
     dn_ks: u32 = 4,
 
