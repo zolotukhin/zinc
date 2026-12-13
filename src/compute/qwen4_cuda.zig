@@ -733,7 +733,7 @@ pub const State = struct {
         const rank = self.layout.hc_rank;
         const stride: u32 = if (mixer == .head or mixer == .nextn_head) rank else rank + self.layout.hc;
         const push = self.hcPush(stride);
-        const wmma = self.upMixWmma(fwd, cmd, T, tensors, stride);
+        const wmma = self.upMixWmma(fwd, T, tensors, stride);
         // A fused combine already normalized the streams, writing the F32
         // xn unless this mixer's projections read neither it nor `gate`.
         const prenormed = if (sc.xn_for) |r| r.L == L and r.mixer == mixer and (sc.xn32 or wmma) else false;
@@ -786,8 +786,8 @@ pub const State = struct {
         // Prefill on the matrix cores: the up GEMM and the mix in one kernel,
         // from the F16 copies of the weight and the low-rank activations.
         if (wmma) {
-            // The cache made the copy in upMixWmma; this lookup is a hit.
-            const w16 = fwd.halfWeight(cmd, tensors.up, hn, rank).?;
+            // upMixWmma checked that the copy exists.
+            const w16 = fwd.f16Weight(cmd, tensors.up, hn, rank).?;
             if (!lo16) fwd.act16Prepare(cmd, &sc.lo_act, T * rank);
             const p = HcUpMixWmmaPush{ .n = self.n, .T = T, .rank = rank };
             cmd.dispatch(&self.pipes.hc_up_mix_wmma, .{ self.n / 128, ceilDiv(T, 32), 1 }, .{ 256, 1, 1 }, &.{ w16, fwd.halfActivations(T).?, &sc.res, &sc.rinv, &tensors.norm.gpu_buffer, out, acc }, &p, @sizeOf(HcUpMixWmmaPush), 0);
@@ -814,7 +814,7 @@ pub const State = struct {
         if (next) |nx| {
             const tensors = self.mixerTensors(nx.L, nx.mixer);
             const half = fwd.halfActivations(T);
-            push.f16_out = self.normOut(half != null, self.upMixWmma(fwd, cmd, T, tensors, push.stride));
+            push.f16_out = self.normOut(half != null, self.upMixWmma(fwd, T, tensors, push.stride));
             cmd.dispatch(&self.pipes.hc_combine_norm, .{ self.layout.hc, T, 1 }, .{ hc_norm_threads, 1, 1 }, &.{ &sc.res, hidden, &sc.lo, &tensors.norm.gpu_buffer, &sc.xn, half orelse &sc.xn, &sc.rinv }, &push, @sizeOf(HcPush), 0);
             sc.xn_for = nx;
             sc.xn16 = half != null;
@@ -825,16 +825,17 @@ pub const State = struct {
     }
 
     /// Whether a mixer of `T` tokens runs qwen4_hc_up_mix_wmma. It does when
-    /// both of its projections read F16 copies (made here if missing) of
-    /// their inputs and weights; then nothing reads the F32 `xn`.
+    /// both of its projections read F16 copies of their inputs and weights
+    /// (shape checks; see ForwardCuda.f16Weight); then nothing reads the F32
+    /// `xn`.
     /// `stride` is the down projection's width (rank, plus hc inject values
     /// for a layer mixer).
-    fn upMixWmma(self: *const State, fwd: anytype, cmd: *command.CudaCommand, T: u32, tensors: MixerTensors, stride: u32) bool {
+    fn upMixWmma(self: *const State, fwd: anytype, T: u32, tensors: MixerTensors, stride: u32) bool {
         const rank = self.layout.hc_rank;
         if (T <= up_mix_max_t or self.layout.hc != 4 or self.n % 128 != 0 or rank % 64 != 0 or !hcUpMixWmmaOn()) return false;
         if (fwd.halfActivations(T) == null) return false;
         const hn = self.layout.hc * self.n;
-        return fwd.projReadsAct16Only(cmd, tensors.down, stride, hn, T) and fwd.halfWeight(cmd, tensors.up, hn, rank) != null;
+        return fwd.projReadsAct16Only(tensors.down, stride, hn, T) and fwd.f16WeightFits(tensors.up, hn, rank);
     }
 
     /// The grouped norms' `f16_out` bits (see Qwen4HcPush in kernels.cu).
