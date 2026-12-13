@@ -149,8 +149,10 @@ download is 34.9 GB.
   not fit.
 - **MTP.** Speculative decoding with the model's own MTP block is on by
   default and keeps its speedup at long context. A greedy reply matches one
-  decoded without drafting, except where a verify's batched kernels round a
-  near-tie differently from a decode step. `ZINC_MTP=0` turns drafting off;
+  decoded without drafting, except after a prompt-lookup draft of more than
+  7 tokens, whose verify runs the prompt-processing kernels and can round a
+  near-tie differently; `ZINC_MTP_LOOKUP_MAX=7` keeps every verify on
+  decode's arithmetic. `ZINC_MTP=0` turns drafting off;
   `ZINC_MTP_SIDECAR=off` skips loading the block. For a GGUF loaded by path,
   set `ZINC_MTP_SIDECAR` to the downloaded `mtp-Qwen4-35B-A3B-Q8_0.gguf`.
   Drafts score only the first 65,536 token ids (frequent English and code
@@ -310,8 +312,9 @@ MTP drafting does not change sampled text. Drafts are the draft head's most
 likely tokens; a verify row samples from the target and accepts its draft
 only when the sample equals it, which is exact speculative sampling for a
 deterministic draft. Each emitted token takes one draw, so with the same
-`seed`, a reply is the same with drafting on or off, up to the near-ties
-described under MTP above. Acceptance is lower than
+`seed`, a reply is the same with drafting on or off, except after a
+prompt-lookup draft of more than 7 tokens (see MTP above;
+`ZINC_MTP_LOOKUP_MAX=7` avoids them). Acceptance is lower than
 when decoding greedily, since a draft must match a sample rather than the most
 likely token.
 
