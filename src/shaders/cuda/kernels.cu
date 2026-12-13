@@ -7090,6 +7090,8 @@ extern "C" __global__ void dmmv_q5_1_experts(const unsigned char* a, const float
 #define FITQ_M_DN_UNIT 10u
 #define FITQ_NO_SIGNS 0xffffffffu
 
+// FITQ experts load on ROCm only (loader_cuda.zig); the CUDA forms below keep
+// this file compiling under NVRTC and are untested on NVIDIA hardware.
 // RDNA's sudot4 takes the unsigned code bytes as they are. dp4a is
 // signed x signed: bias the codes by -128 and add 128 * suma back per row.
 #ifdef ZINC_ROCM
