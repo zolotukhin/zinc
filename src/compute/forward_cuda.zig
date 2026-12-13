@@ -4888,7 +4888,7 @@ pub const ForwardCuda = struct {
         // When the out projection reads only the F16 activations (hipBLAS),
         // the norm writes them, not F32 for a separate conversion.
         const gn16 = !fused and self.q4 != null and envFlag("ZINC_GN_F16", true) and
-            self.projReadsAct16Only(&cmd, wout, d.n_embd, d.d_inner, T);
+            self.projReadsAct16Only(wout, d.n_embd, d.d_inner, T);
         const gn_flags = self.gatedNormFlags(wnorm) | @as(u32, if (gn16) 4 else 0);
         const gn = GatedNormBatchPush{ .d_inner = d.d_inner, .dt_rank = d.dt_rank, .head_v_dim = d.head_v_dim, .d_state = d.d_state, .flags = gn_flags, .n_tok = T };
         if (!fused) cmd.dispatch(&self.pipes.ssm_gated_norm_batched, .{ d.dt_rank, T, 1 }, .{ d.head_v_dim, 1, 1 }, &.{ &b.delta_out, &b.z, &wnorm.gpu_buffer, if (gn16) &b.act_f16 else &b.ssm_gn }, &gn, @sizeOf(GatedNormBatchPush), 0);
@@ -5466,7 +5466,7 @@ pub const ForwardCuda = struct {
             self.endAct16Scope();
             const ssg = SwigluPush{ .N = T * sf };
             // A down projection that reads only F16 gets it from the SwiGLU.
-            swiglu16 = envFlag("ZINC_SHEXP_SWIGLU_F16", true) and self.projReadsAct16Only(&cmd, wds, d.n_embd, sf, T);
+            swiglu16 = envFlag("ZINC_SHEXP_SWIGLU_F16", true) and self.projReadsAct16Only(wds, d.n_embd, sf, T);
             if (swiglu16) {
                 cmd.dispatch(&self.pipes.swiglu_f16, .{ ceilDiv(T * sf, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.gate_ff, &b.up_ff, &b.act_f16 }, &ssg, @sizeOf(SwigluPush), 0);
             } else {
@@ -5715,7 +5715,9 @@ pub const ForwardCuda = struct {
             // Scratch dequant (first call or cache alloc failure)
             if (need_dequant) {
                 // The scratch holds one layer weight. A larger one (an LM head)
-                // with no room for a cached copy takes the quantized GEMM below.
+                // with no room for a cached copy takes the quantized GEMM below:
+                // the one kernel choice left to free VRAM (see f16Weight). Qwen4
+                // never reaches it; its verify scores rows with the 4-bit head.
                 if (@as(usize, M) * K * @sizeOf(u16) > b.w_f16.size) break :cublas;
                 if (idx == 0) {
                     const dq = DequantQ4KPush{ .M = M, .K = K };
@@ -8057,10 +8059,11 @@ pub const ForwardCuda = struct {
     }
 
     /// Whether a prefill projection of `T` tokens through `w` [M, K] reads its
-    /// input only from the batch `act_f16`: a hipBLAS GEMM on the weight's
-    /// cached F16 copy, which this makes if missing. Then the F32 input need
-    /// not be written. Mirrors the routing of gemmDispatchPrefillImpl.
-    pub fn projReadsAct16Only(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, M: u32, K: u32, T: u32) bool {
+    /// input only from the batch `act_f16`: a hipBLAS GEMM on the weight's F16
+    /// copy (`f16Weight`). Then the F32 input need not be written. Mirrors the
+    /// routing of gemmDispatchPrefillImpl, and depends only on shapes and
+    /// settings, never on what the weight cache holds.
+    pub fn projReadsAct16Only(self: *ForwardCuda, w: *const LoadedTensor, M: u32, K: u32, T: u32) bool {
         // Up to 27 tokens may take the speculative-verifier matvecs instead.
         if (!is_rocm or !self.use_cublas or T < self.cublas_min_t or T <= 27 or self.batch == null) return false;
         switch (w.info.type_) {
@@ -8068,53 +8071,57 @@ pub const ForwardCuda = struct {
             .bf16 => if (!envFlag("ZINC_BF16_HGEMM", true)) return false,
             else => return false,
         }
-        return self.halfWeight(cmd, w, M, K) != null;
+        return self.f16WeightFits(w, M, K);
     }
 
-    /// The cached F16 copy of a Q8_0 or BF16 weight [M, K], made on first use
-    /// (the same copy the hipBLAS projections use). Null for other types, or
-    /// when the cache is off or full. Valid until the next cache insertion.
-    pub fn halfWeight(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, M: u32, K: u32) ?*const CudaBuffer {
-        if (w.info.type_ != .q8_0 and w.info.type_ != .bf16) return null;
-        const cache = if (self.w_f16_cache) |*c| c else return null;
-        const key = @intFromPtr(w.gpu_buffer.handle);
-        if (cache.getPtr(key)) |cached| return cached;
+    /// Whether `f16Weight` returns a copy of `w` [M, K]: a Q8_0 or BF16
+    /// weight no larger than the batch's weight scratch. A shape check, so a
+    /// path gated on it runs whatever VRAM is free.
+    pub fn f16WeightFits(self: *const ForwardCuda, w: *const LoadedTensor, M: u32, K: u32) bool {
+        if (w.info.type_ != .q8_0 and w.info.type_ != .bf16) return false;
+        const b = if (self.batch) |*bb| bb else return false;
+        return @as(usize, M) * K * @sizeOf(u16) <= b.w_f16.size;
+    }
+
+    /// The F16 copy of a Q8_0 or BF16 weight [M, K] that the hipBLAS and
+    /// matrix-core prefill kernels read: the persistent cache's, made on first
+    /// use while VRAM allows, otherwise the same conversion into the batch's
+    /// weight scratch. Both hold the same values, so no result depends on
+    /// free VRAM. Null exactly when `f16WeightFits` is false. The pointer is
+    /// valid until the next call (a cache insertion may move it, and the next
+    /// miss converts into the same scratch); kernels run in stream order, so
+    /// one recorded before that call reads this copy.
+    pub fn f16Weight(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, M: u32, K: u32) ?*const CudaBuffer {
+        if (!self.f16WeightFits(w, M, K)) return null;
+        const b = &self.batch.?;
+        if (self.w_f16_cache) |*cache| cached: {
+            const key = @intFromPtr(w.gpu_buffer.handle);
+            if (cache.getPtr(key)) |hit| return hit;
+            const bytes = @as(usize, M) * K * @sizeOf(u16);
+            const reserve: u64 = 512 * 1024 * 1024;
+            if (self.w_f16_cache_bytes + bytes > self.w_f16_cache_cap or
+                shim.cuda_free_memory(self.ctx) < @as(u64, bytes) + reserve) break :cached;
+            cache.ensureUnusedCapacity(1) catch break :cached;
+            const half = buffer.createBuffer(self.ctx, bytes) catch break :cached;
+            self.f16Convert(cmd, w, M, K, &half);
+            cache.putAssumeCapacity(key, half);
+            self.w_f16_cache_bytes += bytes;
+            return cache.getPtr(key).?;
+        }
+        self.f16Convert(cmd, w, M, K, &b.w_f16);
+        return &b.w_f16;
+    }
+
+    /// Record the F16 conversion of Q8_0 or BF16 weight `w` [M, K] into `dst`.
+    fn f16Convert(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, M: u32, K: u32, dst: *const CudaBuffer) void {
         const elems = M * K;
-        const bytes = @as(usize, elems) * @sizeOf(u16);
-        const reserve: u64 = 512 * 1024 * 1024;
-        if (self.w_f16_cache_bytes + bytes > self.w_f16_cache_cap or
-            shim.cuda_free_memory(self.ctx) < @as(u64, bytes) + reserve) return null;
-        cache.ensureUnusedCapacity(1) catch return null;
-        const half = buffer.createBuffer(self.ctx, bytes) catch return null;
         if (w.info.type_ == .bf16) {
             const push = F32ToF16Push{ .N = elems };
-            cmd.dispatch(&self.pipes.bf16_to_f16, .{ ceilDiv(elems, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, &half }, &push, @sizeOf(F32ToF16Push), 0);
+            cmd.dispatch(&self.pipes.bf16_to_f16, .{ ceilDiv(elems, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, dst }, &push, @sizeOf(F32ToF16Push), 0);
         } else {
             const dq = DequantQ8_0Push{ .M = M, .K = K };
-            cmd.dispatch(&self.pipes.dequant_q8_0_to_f16, .{ ceilDiv(elems, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, &half }, &dq, @sizeOf(DequantQ8_0Push), 0);
+            cmd.dispatch(&self.pipes.dequant_q8_0_to_f16, .{ ceilDiv(elems, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, dst }, &dq, @sizeOf(DequantQ8_0Push), 0);
         }
-        cache.putAssumeCapacity(key, half);
-        self.w_f16_cache_bytes += bytes;
-        return cache.getPtr(key).?;
-    }
-
-    /// The F16 prefill-cache copy of BF16 weight `w`, converted on first use.
-    /// Null when the cache is off or full.
-    fn bf16HalfWeight(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, elems: u32) ?*shim.CudaBuf {
-        const cache = if (self.w_f16_cache) |*c| c else return null;
-        const key = @intFromPtr(w.gpu_buffer.handle);
-        if (cache.getPtr(key)) |cached| return cached.handle;
-        const bytes = @as(usize, elems) * @sizeOf(u16);
-        const reserve: u64 = 512 * 1024 * 1024;
-        if (self.w_f16_cache_bytes + bytes > self.w_f16_cache_cap or
-            shim.cuda_free_memory(self.ctx) < @as(u64, bytes) + reserve) return null;
-        cache.ensureUnusedCapacity(1) catch return null;
-        const half = buffer.createBuffer(self.ctx, bytes) catch return null;
-        const push = F32ToF16Push{ .N = elems };
-        cmd.dispatch(&self.pipes.bf16_to_f16, .{ ceilDiv(elems, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, &half }, &push, @sizeOf(F32ToF16Push), 0);
-        cache.putAssumeCapacity(key, half);
-        self.w_f16_cache_bytes += bytes;
-        return half.handle;
     }
 
     /// Cached F16 hi and lo halves of an F32 weight (see f32_split_f16), or
@@ -8204,7 +8211,25 @@ pub const ForwardCuda = struct {
         const b = if (self.batch) |*bb| bb else return false;
         const n = T * K;
         if (@as(usize, 2) * n * @sizeOf(u16) > b.act_f16.size) return false;
-        const wp = self.splitHalfWeight(cmd, w, M * K) orelse return false;
+        // The cache's hi and lo copies or, with the cache off or full, the
+        // same split into the batch's weight scratch. Whether this runs is a
+        // shape check, so the result does not depend on free VRAM
+        // (gemm_f32_splitk would round differently).
+        const lo_elems = std.mem.alignForward(usize, @as(usize, M) * K, 256);
+        if (2 * lo_elems * @sizeOf(u16) > b.w_f16.size) return false;
+        var w_hi: *shim.CudaBuf = undefined;
+        var w_lo: *shim.CudaBuf = undefined;
+        var lo_off: usize = 0;
+        if (self.splitHalfWeight(cmd, w, M * K)) |wp| {
+            w_hi = wp[0];
+            w_lo = wp[1];
+        } else {
+            const wpush = SplitF16Push{ .N = M * K, .lo_offset = @intCast(lo_elems) };
+            cmd.dispatch(&self.pipes.f32_split_f16, .{ ceilDiv(M * K, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, &b.w_f16, &b.w_f16 }, &wpush, @sizeOf(SplitF16Push), 0);
+            w_hi = b.w_f16.handle.?;
+            w_lo = w_hi;
+            lo_off = lo_elems * @sizeOf(u16);
+        }
         const push = SplitF16Push{ .N = n, .lo_offset = n };
         cmd.dispatch(&self.pipes.f32_split_f16, .{ ceilDiv(n, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ x, &b.act_f16, &b.act_f16 }, &push, @sizeOf(SplitF16Push), 0);
         // The hi half is f32_to_f16's conversion of x (both round to nearest
@@ -8215,15 +8240,15 @@ pub const ForwardCuda = struct {
         }
         const act = b.act_f16.handle;
         const lo_bytes: usize = @as(usize, n) * @sizeOf(u16);
-        shim.cuda_cublas_hgemm_strided_batched(self.ctx, 1, 0, M, T, K, wp[1], 0, K, 0, act, 0, K, 0, y.handle, 0, M, 0, 1, 0.0);
-        shim.cuda_cublas_hgemm_strided_batched(self.ctx, 1, 0, M, T, K, wp[0], 0, K, 0, act, lo_bytes, K, 0, y.handle, 0, M, 0, 1, 1.0);
-        shim.cuda_cublas_hgemm_strided_batched(self.ctx, 1, 0, M, T, K, wp[0], 0, K, 0, act, 0, K, 0, y.handle, 0, M, 0, 1, 1.0);
+        shim.cuda_cublas_hgemm_strided_batched(self.ctx, 1, 0, M, T, K, w_lo, lo_off, K, 0, act, 0, K, 0, y.handle, 0, M, 0, 1, 0.0);
+        shim.cuda_cublas_hgemm_strided_batched(self.ctx, 1, 0, M, T, K, w_hi, 0, K, 0, act, lo_bytes, K, 0, y.handle, 0, M, 0, 1, 1.0);
+        shim.cuda_cublas_hgemm_strided_batched(self.ctx, 1, 0, M, T, K, w_hi, 0, K, 0, act, 0, K, 0, y.handle, 0, M, 0, 1, 1.0);
         return true;
     }
 
     /// BF16 projection over `T` token rows (Qwen4 mixers and SSM beta/alpha):
-    /// widened to F32 for an SGEMM when hipBLAS takes the shape, otherwise a
-    /// matvec per (row, token).
+    /// an F16 GEMM on hipBLAS (`f16Weight`), else widened to F32 for an SGEMM
+    /// when hipBLAS takes the shape, otherwise a matvec per (row, token).
     fn bf16ProjectionPrefill(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, x: *const CudaBuffer, y: *const CudaBuffer, M: u32, K: u32, T: u32) void {
         // A speculative verify reads each weight once for its few tokens, with
         // decode's arithmetic: dmmv_bf16's 256 threads, or dmmv_multi4's 64
@@ -8233,12 +8258,12 @@ pub const ForwardCuda = struct {
             cmd.dispatch(&self.pipes.dmmv_bf16_btok[T - 2], .{ M, 1, 1 }, .{ self.bf16_btok_threads, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(DmmvPush), 0);
             return;
         }
-        // hipBLAS picks tiny-tile SGEMMs for these narrow shapes; a cached F16
-        // copy runs on the matrix cores like the Q8_0 projections.
+        // hipBLAS picks tiny-tile SGEMMs for these narrow shapes; the F16 copy
+        // runs on the matrix cores like the Q8_0 projections.
         if (is_rocm and self.use_cublas and T >= self.cublas_min_t and self.batch != null and envFlag("ZINC_BF16_HGEMM", true)) {
-            if (self.bf16HalfWeight(cmd, w, M * K)) |w16| {
+            if (self.f16Weight(cmd, w, M, K)) |w16| {
                 self.act16Prepare(cmd, x, T * K);
-                self.hgemmAct16(cmd, w16, y, M, T, K);
+                self.hgemmAct16(cmd, w16.handle.?, y, M, T, K);
                 return;
             }
         }
