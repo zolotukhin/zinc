@@ -2220,11 +2220,11 @@ const AcceleratorResources = struct {
         // The Q8 cache serves one slot. ForwardCuda.init resolved the same
         // format: slot_ctx is the max_ctx it was given, and the manager's
         // budget passes slotContext(entry), the same number.
-        const kv = @import("compute/kv_storage.zig").Format.resolve(host_io.getenv("ZINC_KV_CACHE"), gpu.is_rocm and model.config.architecture == .qwen4, slot_ctx) catch .f32;
-        if (kv == .q8 and nslots != 1) {
+        const kv = @import("compute/kv_storage.zig").Format.resolve(host_io.getenv("ZINC_KV_CACHE"), gpu.is_rocm and model.config.architecture == .qwen4, slot_ctx) catch return error.UnsupportedKvCacheConfiguration;
+        checkKvSlots(kv, nslots) catch |err| {
             log.err("the Q8 KV cache serves one request slot; pass --parallel 1", .{});
-            return error.UnsupportedKvCacheConfiguration;
-        }
+            return err;
+        };
         const engine = try allocator.create(cuda_serve_mod.ServeEngine);
         engine.* = cuda_serve_mod.ServeEngine.init(allocator, self.fwd.?, nslots, slot_ctx, eos, eot) catch |err| {
             allocator.destroy(engine);
@@ -2396,6 +2396,11 @@ fn nativeDefaultContextFor(model_id: ?[]const u8, model_path: []const u8) u32 {
 fn cudaServeSlotCount(requested: u32, single_sequence: bool) u32 {
     const clamped = std.math.clamp(requested, 1, 64);
     return if (single_sequence) 1 else clamped;
+}
+
+/// The Q8 KV cache serves one request slot.
+fn checkKvSlots(format: @import("compute/kv_storage.zig").Format, nslots: u32) error{UnsupportedKvCacheConfiguration}!void {
+    if (format == .q8 and nslots != 1) return error.UnsupportedKvCacheConfiguration;
 }
 
 // The catalog returns a static profile name after matching the temporary architecture string.
@@ -4563,6 +4568,17 @@ test "CUDA serving clamps Gemma MoE to one slot" {
     try std.testing.expectEqual(@as(u32, 8), cudaServeSlotCount(8, false));
     try std.testing.expectEqual(@as(u32, 1), cudaServeSlotCount(0, false));
     try std.testing.expectEqual(@as(u32, 64), cudaServeSlotCount(128, false));
+}
+
+test "the Q8 KV cache refuses more than one resolved slot" {
+    const Format = @import("compute/kv_storage.zig").Format;
+    try checkKvSlots(.q8, 1);
+    try checkKvSlots(.f32, 4);
+    try std.testing.expectError(error.UnsupportedKvCacheConfiguration, checkKvSlots(.q8, 2));
+    // Qwen4 resolves to one slot whatever --parallel says, so its default Q8 serves;
+    // an explicit Q8 on a model that takes --parallel 4 does not.
+    try checkKvSlots(try Format.resolve(null, true, 262144), cudaServeSlotCount(4, true));
+    try std.testing.expectError(error.UnsupportedKvCacheConfiguration, checkKvSlots(try Format.resolve("q8", true, 65536), cudaServeSlotCount(4, false)));
 }
 
 test "parseArgs: allows large context requests" {
