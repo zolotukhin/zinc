@@ -392,6 +392,30 @@ pub const entries = [_]CatalogEntry{
         .tested_backend = .rocm,
         .split_parts = &swift_qwen4_35b_parts,
     },
+    .{
+        .id = "luceqwen4-35b-fast-ud-q4k-xl",
+        .display_name = "LuceQwen4 35B-A3B Fast UD-Q4_K_XL",
+        .release_date = "2026-12-10",
+        .family = "qwen4",
+        .format = "gguf",
+        .quantization = "UD-Q4_K_XL",
+        .file_name = "LuceQwen4-35B-Fast-UD-Q4_K_XL.gguf",
+        .homepage_url = "https://huggingface.co/Lucebox/LuceQwen4-35B-Fast-GGUF",
+        .download_url = luceqwen4_35b_fast_parts[0].url,
+        // The merged file, as llama-gguf-split --merge writes it. Its MTP
+        // block is inside the model, so there is no sidecar.
+        .sha256 = "5851c1c2e9347f5148d3f41bf51818f5b1b7e36d91816aec67681bdda3f70733",
+        .size_bytes = 36_239_364_256,
+        // A 65,318-token prompt at the default context peaked at 31.61 GiB.
+        .required_vram_bytes = 31 * 1024 * 1024 * 1024 + 640 * 1024 * 1024,
+        .default_context_length = 65536,
+        .recommended_for_chat = false,
+        .thinking_stable = true,
+        .status = .supported,
+        .tested_profiles = &.{"amd-rdna4-32gb"},
+        .tested_backend = .rocm,
+        .split_parts = &luceqwen4_35b_fast_parts,
+    },
 };
 
 const qwen4_35b_parts = [_]DownloadArtifact{
@@ -434,6 +458,21 @@ const swift_qwen4_35b_parts = [_]DownloadArtifact{
     },
     .{
         .url = "https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GGUF/resolve/660ec6cb76afef682697c24d03c331ee2d9c0d05/Q4_K_M/Swift-Qwen4-35B-A3B-Q4_K_M-00002-of-00002.gguf?download=true",
+        .sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+        .size_bytes = 11_520_258_240,
+    },
+};
+
+// Part 1 is Unsloth's Qwen4 UD-Q4_K_XL with fine-tuned dense projections; part 2,
+// the per-layer n-gram table, is byte-identical to Swift's and the abliterated build's.
+const luceqwen4_35b_fast_parts = [_]DownloadArtifact{
+    .{
+        .url = "https://huggingface.co/Lucebox/LuceQwen4-35B-Fast-GGUF/resolve/90c790c019279f7893cc66ca30d9442aead66195/UD-Q4_K_XL/LuceQwen4-35B-Fast-UD-Q4_K_XL-00001-of-00002.gguf?download=true",
+        .sha256 = "1c6663affb8d941abbcf7dc92223ecb04940242527d256d21f46a58761dcd594",
+        .size_bytes = 24_719_106_144,
+    },
+    .{
+        .url = "https://huggingface.co/Lucebox/LuceQwen4-35B-Fast-GGUF/resolve/90c790c019279f7893cc66ca30d9442aead66195/UD-Q4_K_XL/LuceQwen4-35B-Fast-UD-Q4_K_XL-00002-of-00002.gguf?download=true",
         .sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
         .size_bytes = 11_520_258_240,
     },
@@ -926,7 +965,8 @@ test "community Qwen4 and Inkling fine-tunes are ROCm-only and not recommended" 
     const abliterated = find("qwen4-35b-a3b-abliterated-ud-q4k-m") orelse return error.TestExpectedEqual;
     const uncensored = find("inkling-2-mini-uncensored-ad-q4k") orelse return error.TestExpectedEqual;
     const swift = find("swift-qwen4-35b-a3b-q4k-m") orelse return error.TestExpectedEqual;
-    for ([_]*const CatalogEntry{ abliterated, uncensored, swift }) |entry| {
+    const luce = find("luceqwen4-35b-fast-ud-q4k-xl") orelse return error.TestExpectedEqual;
+    for ([_]*const CatalogEntry{ abliterated, uncensored, swift, luce }) |entry| {
         try std.testing.expect(entry.status == .supported and !entry.recommended_for_chat);
         try std.testing.expect(supportsProfileForBackend(entry.*, "amd-rdna4-32gb", .rocm));
         for ([_]CatalogBackend{ .vulkan, .metal, .cuda }) |backend|
@@ -936,7 +976,7 @@ test "community Qwen4 and Inkling fine-tunes are ROCm-only and not recommended" 
     }
     // The Q4_0 Inkling stays qualified on Vulkan.
     try std.testing.expect(supportsBackend(find("inkling-2-mini-q4-0").?.*, .vulkan));
-    for ([_]*const CatalogEntry{ abliterated, swift }) |entry| {
+    for ([_]*const CatalogEntry{ abliterated, swift, luce }) |entry| {
         try std.testing.expectEqual(@as(?u32, 65536), nativeDefaultContext(entry.*));
         try std.testing.expectEqual(@as(usize, 2), entry.split_parts.len);
         try std.testing.expectEqualStrings(entry.split_parts[0].url, entry.download_url);
@@ -953,6 +993,10 @@ test "community Qwen4 and Inkling fine-tunes are ROCm-only and not recommended" 
     // Swift's upstream name ends with the base model's file name; it must not load as the base.
     try std.testing.expectEqualStrings(swift.id, findForLoadedModel(null, "/models/Swift-Qwen4-35B-A3B-Q4_K_M.gguf", "").?.id);
     try std.testing.expectEqualStrings(swift.id, findForLoadedModel(null, "/cache/models/swift-qwen4-35b-a3b-q4k-m/model.gguf", "").?.id);
+    // LuceQwen4 keeps the base model's general.name; its file name, not that, identifies it.
+    try std.testing.expectEqualStrings(luce.id, findForLoadedModel(null, "/models/LuceQwen4-35B-Fast-UD-Q4_K_XL.gguf", "Qwen4-35B-A3B").?.id);
+    try std.testing.expectEqualStrings(luce.id, findForLoadedModel(null, "/cache/models/luceqwen4-35b-fast-ud-q4k-xl/model.gguf", "Qwen4-35B-A3B").?.id);
+    try std.testing.expectEqual(@as(?*const CatalogEntry, null), findForLoadedModel(null, "/models/Qwen4-35B-A3B-UD-Q4_K_XL.gguf", ""));
     try std.testing.expectEqualStrings("qwen4-35b-a3b-q4k-m", findForLoadedModel(null, "/models/Qwen4-35B-A3B-Q4_K_M.gguf", "").?.id);
     try std.testing.expectEqualStrings(uncensored.id, findForLoadedModel(null, "/models/Inkling-2-Mini-Uncensored-AD-Q4_K.gguf", "").?.id);
 }

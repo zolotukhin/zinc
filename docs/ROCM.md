@@ -175,9 +175,9 @@ ZINC_MTP_SIDECAR=mtp-Qwen4-35B-A3B-Q8_0.gguf \
 
 ## Community fine-tunes
 
-The catalog also pins three community checkpoints: two uncensored ones and
-Swift, a Qwen4 fine-tune trained to think in fewer tokens. They run on HIP
-only, on a 32 GB card. They are not benchmarked and not recommended defaults.
+The catalog also pins four community checkpoints: two uncensored ones, and
+Swift and LuceQwen4 Fast, two Qwen4 fine-tunes trained to think in fewer
+tokens. They run on HIP only, on a 32 GB card. They are not benchmarked and not recommended defaults.
 Their greedy output was checked against llama.cpp on an R9700.
 
 | Managed id                           | Base                                  | Download |       Peak VRAM |
@@ -185,10 +185,13 @@ Their greedy output was checked against llama.cpp on an R9700.
 | `qwen4-35b-a3b-abliterated-ud-q4k-m` | Qwen4 35B-A3B, abliterated, UD-Q4_K_M |  35.2 GB | 31.5 GiB at 64K |
 | `inkling-2-mini-uncensored-ad-q4k`   | Inkling 2 Mini, uncensored, AD-Q4_K   |  16.5 GB |  16.3 GiB at 4K |
 | `swift-qwen4-35b-a3b-q4k-m`          | Swift Qwen4 35B-A3B, Q4_K_M           |  35.2 GB | 31.6 GiB at 64K |
+| `luceqwen4-35b-fast-ud-q4k-xl`       | LuceQwen4 35B-A3B Fast, UD-Q4_K_XL    |  36.2 GB | 31.6 GiB at 64K |
 
-The abliterated Qwen4 and Swift download as two split parts and merge like
-the main Qwen4. Their MTP blocks are inside the model files, so there is no
-`mtp.gguf`. Some of the abliterated model's routed experts are IQ4_XS. Uncensored Inkling stores its routed
+The abliterated Qwen4, Swift and LuceQwen4 download as two split parts and
+merge like the main Qwen4. Their MTP blocks are inside the model files, so
+there is no `mtp.gguf`. LuceQwen4's LM head is Q6_K, and the 4-bit pre-pass
+that samples Qwen4 needs a Q8_0 head, so LuceQwen4 decodes every request
+greedily and reports `capabilities.sampling: false`. Some of the abliterated model's routed experts are IQ4_XS. Uncensored Inkling stores its routed
 down experts as Q5_0, which the Vulkan Inkling engine does not read. Its Q4_K
 and Q5_0 matrices take a generic HIP path, so it prefills and decodes more
 slowly than the Q4_0 Inkling.
