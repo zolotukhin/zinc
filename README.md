@@ -141,9 +141,10 @@ fallback between HIP/ROCm and Vulkan. Catalog models are tested on 16 GB and
 32 GB RDNA4 cards such as the RX 9070 XT and R9700. On RDNA3 and smaller cards
 `zinc model list` is empty: use `zinc model list --all` and check fit with
 `zinc --check` before downloading. On Intel, install the Vulkan archive
-explicitly. 0.3.1's was qualified on the R9700's Vulkan driver, not on Intel
-hardware; 0.2.0 is the latest release qualified on the Intel Arc Pro B70
-(`ZINC_VERSION=v0.2.0`). On AMD, the same archive is the legacy Vulkan path:
+explicitly. The 0.3.1 Vulkan archive was qualified on the R9700's Vulkan
+driver, not on Intel hardware; 0.2.0 is the latest release qualified on the
+Intel Arc Pro B70 (`ZINC_VERSION=v0.2.0`). On AMD, the same archive is the
+legacy Vulkan path:
 
 ```bash
 ZINC_VERSION=v0.3.1 ZINC_BACKEND=vulkan bash install.sh
