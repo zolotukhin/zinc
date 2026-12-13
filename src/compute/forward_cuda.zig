@@ -617,7 +617,7 @@ const Pipelines = struct {
     kv_cache_write: CudaPipeline,
     naive_attention: CudaPipeline,
     attention_tiled: CudaPipeline,
-    /// Decode attention over a key list (Qwen4 QSA); F32 cache only.
+    /// Decode attention over a key list (Qwen4 QSA), from either cache.
     naive_attention_list: CudaPipeline,
     attention_split: CudaPipeline,
     attention_split_list: CudaPipeline,
@@ -6936,7 +6936,7 @@ pub const ForwardCuda = struct {
         cmd.dispatch(&self.pipes.q8_attention_finish, .{ ceilDiv(n, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &s.acc, &s.state, &self.sinks, out }, &push, @sizeOf(Q8BlasPush), 0);
     }
 
-    /// Causal prefill attention over the F32 KV cache through F16 batched GEMMs
+    /// Causal prefill attention over the F32 (or Qwen4's Q8) KV cache through F16 batched GEMMs
     /// and an online softmax, 1024 keys at a time. The query heads that share a
     /// KV head are contiguous in the packed queries, so each GEMM batches over KV
     /// heads with all of their query rows and each key tile is expanded once per

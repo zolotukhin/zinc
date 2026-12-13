@@ -3004,14 +3004,17 @@ __device__ __forceinline__ void zinc_kv_quantize(const float* src, ZincKvQ8* dst
 __device__ __forceinline__ float4 zinc_kv_load4(const float* p, size_t i) { return *(const float4*)(p + i); }
 __device__ __forceinline__ float4 zinc_kv_load4(const ZincKvQ8* p, size_t i) {
     const ZincKvQ8& b = p[i / 32u];
-    const char4 c = *(const char4*)(b.values + (i % 32u));
-    return make_float4(b.scale * (float)c.x, b.scale * (float)c.y, b.scale * (float)c.z, b.scale * (float)c.w);
+    // One 32-bit load (values sit 4 bytes into each 36-byte block); the bytes
+    // are taken as signed explicitly rather than through char4's element type.
+    const int w = *(const int*)(b.values + (i % 32u));
+    return make_float4(b.scale * (float)(signed char)w, b.scale * (float)(signed char)(w >> 8),
+                       b.scale * (float)(signed char)(w >> 16), b.scale * (float)(w >> 24));
 }
 __device__ __forceinline__ float2 zinc_kv_load2(const float* p, size_t i) { return *(const float2*)(p + i); }
 __device__ __forceinline__ float2 zinc_kv_load2(const ZincKvQ8* p, size_t i) {
     const ZincKvQ8& b = p[i / 32u];
-    const char2 c = *(const char2*)(b.values + (i % 32u));
-    return make_float2(b.scale * (float)c.x, b.scale * (float)c.y);
+    const short h = *(const short*)(b.values + (i % 32u));
+    return make_float2(b.scale * (float)(signed char)h, b.scale * (float)(h >> 8));
 }
 extern "C" __global__ void kv_cache_write_q8(const float* k, ZincKvQ8* kd,
                                              const float* v, ZincKvQ8* vd, KvWritePush pc) {

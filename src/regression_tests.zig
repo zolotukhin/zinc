@@ -1940,3 +1940,19 @@ test "Q5_0 dequantRow matches expected values for known block" {
         try std.testing.expectApproxEqAbs(@as(f32, -5.5), output[j], 0.001);
     }
 }
+
+test "every cache-reading attention pipeline is created by the KV format" {
+    // A Q8 cache read through an F32 entry decodes its 36-byte blocks as
+    // floats. Qwen4 reaches all of these under ZINC_KV_CACHE=q8.
+    const forward = @embedFile("compute/forward_cuda.zig");
+    inline for (.{
+        "if (kv_format == .q8) \"naive_attention_q8kv\" else \"naive_attention\"",
+        "if (kv_format == .q8) \"naive_attention_list_q8kv\" else \"naive_attention_list\"",
+        "if (kv_format == .q8) \"attention_split_q8kv\" else \"attention_split\"",
+        "if (kv_format == .q8) \"attention_split_list_q8kv\" else \"attention_split_list\"",
+        "if (kv_format == .q8) \"f32_attention_prepare_kv_f16_q8kv\" else \"f32_attention_prepare_kv_f16\"",
+        "if (kv_format == .q8) \"attention_tiled_q8\" else \"attention_tiled\"",
+    }) |choice| try expectContains(forward, choice);
+    try expectContains(forward, "qwen4_cuda.State.init(allocator, &init_guard, model, src.ptr, max_ctx, kv_format == .q8)");
+    try expectContains(@embedFile("compute/qwen4_cuda.zig"), "if (kv_q8) \"qwen4_qsa_stage_kv_q8kv\" else \"qwen4_qsa_stage_kv\"");
+}
