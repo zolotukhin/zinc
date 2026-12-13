@@ -439,7 +439,10 @@ fn keepInstaller(allocator: std.mem.Allocator, root: []const u8, script: []const
 /// The directory holding a `zinc` symlink on PATH that points at this
 /// installation, so the installer keeps updating the link the user runs.
 fn linkedBinDir(allocator: std.mem.Allocator, root: []const u8) !?[]u8 {
-    const path_env = host_io.getenv("PATH") orelse return null;
+    return linkedBinDirIn(allocator, root, host_io.getenv("PATH") orelse return null);
+}
+
+fn linkedBinDirIn(allocator: std.mem.Allocator, root: []const u8, path_env: []const u8) !?[]u8 {
     const want = try std.fmt.allocPrint(allocator, "{s}/current/bin/zinc", .{root});
     defer allocator.free(want);
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -559,8 +562,8 @@ test "installer command line for an upgrade and a rollback" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const upgrade = try installerArgv(arena, .{ .script = "/r/.upgrade-install-ab.sh", .backend = "rocm", .root = "/r", .bin_dir = "/home/u/.local/bin", .tag = "v0.3.2" });
-    const expected_upgrade = [_][]const u8{ "/usr/bin/env", "ZINC_VERSION=v0.3.2", "ZINC_BACKEND=rocm", "ZINC_INSTALL_DIR=/r", "ZINC_BIN_DIR=/home/u/.local/bin", "bash", "/r/.upgrade-install-ab.sh" };
+    const upgrade = try installerArgv(arena, .{ .script = "/r/.upgrade-install-ab.sh", .backend = "rocm", .root = "/r", .bin_dir = "/usr/local/bin", .tag = "v0.3.2" });
+    const expected_upgrade = [_][]const u8{ "/usr/bin/env", "ZINC_VERSION=v0.3.2", "ZINC_BACKEND=rocm", "ZINC_INSTALL_DIR=/r", "ZINC_BIN_DIR=/usr/local/bin", "bash", "/r/.upgrade-install-ab.sh" };
     try std.testing.expectEqual(expected_upgrade.len, upgrade.len);
     for (expected_upgrade, upgrade) |want, got| try std.testing.expectEqualStrings(want, got);
 
@@ -605,6 +608,38 @@ test "scripts are written privately and the kept installer replaces the old one"
     try std.testing.expectEqualStrings(script, kept);
     const shared = try tmp.dir.statFile(io, kept_installer_name, .{});
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o644), shared.permissions.toMode() & 0o777);
+}
+
+test "the bin directory is the PATH entry whose zinc link points at this installation" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = host_io.io;
+    const a = std.testing.allocator;
+    try tmp.dir.createDirPath(io, "root");
+    try tmp.dir.createDirPath(io, "other-bin");
+    try tmp.dir.createDirPath(io, "plain-bin");
+    try tmp.dir.createDirPath(io, "linked-bin");
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    const root = try std.fmt.allocPrint(a, "{s}/root", .{base});
+    defer a.free(root);
+    const ours = try std.fmt.allocPrint(a, "{s}/current/bin/zinc", .{root});
+    defer a.free(ours);
+    try tmp.dir.symLink(io, "/elsewhere/current/bin/zinc", "other-bin/zinc", .{});
+    (try tmp.dir.createFile(io, "plain-bin/zinc", .{})).close(io);
+    try tmp.dir.symLink(io, ours, "linked-bin/zinc", .{});
+
+    // Relative and empty entries are skipped; a plain file or a link to
+    // another installation does not count.
+    const path_env = try std.fmt.allocPrint(a, "relative:{s}/missing::{s}/other-bin:{s}/plain-bin:{s}/linked-bin", .{ base, base, base, base });
+    defer a.free(path_env);
+    const found = (try linkedBinDirIn(a, root, path_env)).?;
+    defer a.free(found);
+    try std.testing.expect(std.mem.endsWith(u8, found, "/linked-bin"));
+
+    const without = try std.fmt.allocPrint(a, "{s}/other-bin:{s}/plain-bin", .{ base, base });
+    defer a.free(without);
+    try std.testing.expect(try linkedBinDirIn(a, root, without) == null);
 }
 
 test "latest redirect names a stable tag of this repository" {
