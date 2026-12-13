@@ -208,10 +208,16 @@ New:
 5. **Loader**: the metadata and tensor table above, checked against the
    target (`n_embd`, vocab, `n_layers > 61`, mask id below vocab).
 
-The selector and conv math is new to ZINC, so it should be checked against a
-CPU reference before kernels. A CPU reference (`dflash2_ref.zig`) with vectors
-from an independent implementation of the reference model is the proposed
-first commit.
+The selector and conv math is new to ZINC, so kernels should be checked
+against a CPU reference first. `src/compute/dflash2_ref.zig` is that
+reference, in f32: context folding, the block forward, the dynamic
+convolution, top-k and the selector. Its test compares it with vectors from
+`scripts/dflash2_vectors.py`, a separate pure-Python implementation of the
+reference model at tiny sizes (three cases: two cycles and a windowed
+context). The test fails on each of these mistakes: causal block attention,
+the conv's dynamic term taken from the source row, a selector without its
+codebook term, adjacent RoPE pairs, and context rows normalized with
+`attn_norm`.
 
 Target side (`forward_cuda.zig`, Qwen 3.8 path):
 
