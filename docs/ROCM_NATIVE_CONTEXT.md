@@ -277,19 +277,12 @@ From three rows, a verify runs the MoE gate/up projection through a grouped
 kernel, `dmmv_q4k_experts_gu_grouped`, where decode runs one token at a time,
 and the two kernels' results differ in the last bits. Cache dumps after the
 same greedy requests with drafting on and off show it in both formats from the
-first verified position, already in the first attention layer's K and V. On the nine prompts under 2,051 tokens, F32 values differ by at most 6e-5
-relative, and F32's text matched on all ten prompts. Q8 rounds each value to a
-multiple of 1/127 of the largest in its block of 32, so a last-bit difference
-occasionally moves a value a whole step. The model then drifts, and 2 of the
-10 prompts changed text with drafting at its default (3 of 10 with three
-drafts).
-
-With prompt-lookup drafts off (`ZINC_MTP_LOOKUP=0`), two settings made the
-cache byte for byte the same as plain decode's in both formats.
-`ZINC_MOE_GROUPED=0` keeps the per-token gate/up kernel at every verify size;
-it was exact at two, three and the default number of drafts, and decoded about
-3.5% slower at three drafts. `ZINC_MTP_DRAFTS=1` limits verifies to two rows;
-it was exact on the nine prompts under 2,051 tokens, and all ten texts matched.
+first verified position, already in the first attention layer's K and V. On the
+nine prompts under 2,051 tokens, F32 values differ by at most 6e-5 relative,
+and F32's text matched on all ten prompts. Q8 rounds each value to a multiple
+of 1/127 of the largest in its block of 32, so a last-bit difference
+occasionally moves a value a whole step. The model then drifts, and 2 of the 10
+prompts changed text with drafting at its default (3 of 10 with three drafts).
 
 Past 2,051 tokens a verify of under 16 rows attends through the masked BLAS
 path over every cached key, while decode reads only the selected blocks. MTP
