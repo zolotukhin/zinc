@@ -194,10 +194,10 @@ ZINC_FITQ_EXPERTS=model.fitq ZINC_MTP_SIDECAR=mtp-Qwen4-35B-A3B-Q8_0.gguf \
 - **Speed.** On the R9700, decode runs at 115 tok/s against 122 with the
   Q4_K experts (6% slower), and a 3,675-token prompt prefills at 4,800 tok/s
   against 5,160 (7% slower). FITQ decodes each weight from a trellis code,
-  which costs more arithmetic than Q4_K's nibbles; it reads about as many
-  bytes per token.
+  which costs more arithmetic than Q4_K's nibbles; it reads 3% more bytes
+  per token.
 - **Memory.** Only the experts are read from the FITQ file. They take
-  17.4 GiB on the card, slightly less than the Q4_K experts they replace,
+  17.4 GiB on the card, 0.5 GiB more than the Q4_K experts they replace,
   which stay in the GGUF mapping and are not uploaded.
 - **Scope.** HIP on RDNA4, Qwen4 35B-A3B only. MTP drafting works as with the
   GGUF alone. `ZINC_FITQ_CHECK=1` compares every layer of the first decode
