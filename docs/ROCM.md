@@ -144,9 +144,9 @@ download is 34.9 GB.
   `-c 131072` for a 128K window. On the R9700 a 126,931-token prompt recalled
   a passphrase from its first pages, and a 125,531-token prompt generated
   5,000 more tokens, peaking at 31.6 GiB. The larger F32 KV cache leaves less
-  room for cached F16 weights, so prompts of 4K to 60K tokens prefill 15–17%
-  slower than at the default; decode speed is unchanged. 262,144 tokens does
-  not fit.
+  room for cached F16 weights; the rest are converted again for each prompt,
+  so prompts of 4K to 60K tokens prefill 3–4% slower than at the default.
+  Decode speed is unchanged. 262,144 tokens does not fit.
 - **MTP.** Speculative decoding with the model's own MTP block is on by
   default and keeps its speedup at long context. A greedy reply matches one
   decoded without drafting, except after a prompt-lookup draft of more than
