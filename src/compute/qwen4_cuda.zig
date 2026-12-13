@@ -124,9 +124,10 @@ pub const Qsa = struct {
     /// Token rows `q`, `k` and `mask` hold.
     cap: u32 = 0,
     /// Set for a ROCm context past kv_storage.qwen4_f32_max_context, whatever
-    /// the KV format: there dense attention cannot stand in for sparse (on the
-    /// R9700 it prefilled at 0.33 tok/s), so sparse attention's scratch is
-    /// required, not best effort.
+    /// the KV format: dense attention reads the whole cache for each query
+    /// row, so there it is many times slower than the maxKeys() keys sparse
+    /// attention reads, and sparse attention's scratch is required, not best
+    /// effort.
     sparse_required: bool = false,
     /// Indexer queries, `heads * dim` per token.
     q: CudaBuffer = no_buffer,
