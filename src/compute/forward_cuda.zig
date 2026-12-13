@@ -5715,7 +5715,9 @@ pub const ForwardCuda = struct {
             // Scratch dequant (first call or cache alloc failure)
             if (need_dequant) {
                 // The scratch holds one layer weight. A larger one (an LM head)
-                // with no room for a cached copy takes the quantized GEMM below.
+                // with no room for a cached copy takes the quantized GEMM below:
+                // the one kernel choice left to free VRAM (see f16Weight). Qwen4
+                // never reaches it; its verify scores rows with the 4-bit head.
                 if (@as(usize, M) * K * @sizeOf(u16) > b.w_f16.size) break :cublas;
                 if (idx == 0) {
                     const dq = DequantQ4KPush{ .M = M, .K = K };
