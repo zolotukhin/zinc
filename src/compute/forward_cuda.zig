@@ -1368,6 +1368,10 @@ pub const ForwardCuda = struct {
     d: Derived,
     max_ctx: u32,
     kv_format: kv_storage.Format = .f32,
+    /// A Q8 cache that also moves decode's weight kernels and the slot
+    /// policies to the arithmetic its MTP verifier shares. Qwen4 keeps the
+    /// F32-cache arithmetic: there a Q8 cache changes only the cache.
+    q8_kv_arith: bool = false,
     q8_attention: ?Q8AttentionScratch = null,
     f32_attention: ?Q8AttentionScratch = null,
     q8_attention_half: bool = false,
@@ -1763,8 +1767,9 @@ pub const ForwardCuda = struct {
         }
         const kv_bytes = try kv_format.bytes(max_ctx, d.kv_dim);
         const q8_attention_half = envFlag("ZINC_Q8_ATTN_F16", false);
-        const q8_decode_v2_q4 = kv_format == .q8 and q4kBtokV2On();
-        const q8_decode_v2_q5 = kv_format == .q8 and envFlag("ZINC_Q5K_BTOK_V2", true);
+        const q8_kv_arith = kv_format == .q8 and model.config.architecture != .qwen4;
+        const q8_decode_v2_q4 = q8_kv_arith and q4kBtokV2On();
+        const q8_decode_v2_q5 = q8_kv_arith and envFlag("ZINC_Q5K_BTOK_V2", true);
         log.info("KV cache: {s}, {d} bytes per K/V attention layer, {d} context tokens", .{ @tagName(kv_format), kv_bytes, max_ctx });
 
         const src = try allocator.dupeSentinel(u8, KERNELS_CU, 0);
@@ -1829,11 +1834,11 @@ pub const ForwardCuda = struct {
         pipes.dmmv_q4k_pair_q8_btok4 = try init_guard.createPipeline(src.ptr, "dmmv_q4k_pair_q8_btok4");
         pipes.rope = try init_guard.createPipeline(src.ptr, "rope");
         pipes.kv_cache_write = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "kv_cache_write_q8" else "kv_cache_write");
-        pipes.naive_attention = try init_guard.createPipeline(src.ptr, "naive_attention");
+        pipes.naive_attention = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "naive_attention_q8kv" else "naive_attention");
         pipes.attention_tiled = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "attention_tiled_q8" else "attention_tiled");
-        pipes.naive_attention_list = try init_guard.createPipeline(src.ptr, "naive_attention_list");
-        pipes.attention_split = try init_guard.createPipeline(src.ptr, "attention_split");
-        pipes.attention_split_list = try init_guard.createPipeline(src.ptr, "attention_split_list");
+        pipes.naive_attention_list = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "naive_attention_list_q8kv" else "naive_attention_list");
+        pipes.attention_split = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "attention_split_q8kv" else "attention_split");
+        pipes.attention_split_list = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "attention_split_list_q8kv" else "attention_split_list");
         pipes.attention_split_combine = try init_guard.createPipeline(src.ptr, "attention_split_combine");
         pipes.qwen_norm_rope_qkv_seq = try init_guard.createPipeline(src.ptr, "qwen_norm_rope_qkv_seq");
         pipes.qwen_norm_rope_qkv = try init_guard.createPipeline(src.ptr, "qwen_norm_rope_qkv");
@@ -1964,7 +1969,7 @@ pub const ForwardCuda = struct {
         pipes.q8_attention_prepare_kv = try init_guard.createPipeline(src.ptr, if (q8_attention_half) "q8_attention_prepare_kv_f16" else "q8_attention_prepare_kv");
         pipes.q8_attention_softmax = try init_guard.createPipeline(src.ptr, if (q8_attention_half) "q8_attention_softmax_f16" else "q8_attention_softmax");
         pipes.f32_blas_prepare_q = try init_guard.createPipeline(src.ptr, "q8_attention_prepare_q_f16");
-        pipes.f32_blas_prepare_kv = try init_guard.createPipeline(src.ptr, "f32_attention_prepare_kv_f16");
+        pipes.f32_blas_prepare_kv = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "f32_attention_prepare_kv_f16_q8kv" else "f32_attention_prepare_kv_f16");
         pipes.f32_blas_softmax = try init_guard.createPipeline(src.ptr, "q8_attention_softmax_f16");
         pipes.f32_blas_softmax_qsa = try init_guard.createPipeline(src.ptr, "q8_attention_softmax_f16_qsa");
         pipes.q8_attention_finish = try init_guard.createPipeline(src.ptr, "q8_attention_finish");
@@ -2062,6 +2067,7 @@ pub const ForwardCuda = struct {
             .d = d,
             .max_ctx = max_ctx,
             .kv_format = kv_format,
+            .q8_kv_arith = q8_kv_arith,
             .q8_attention_half = q8_attention_half,
             .q8_decode_v2_q4 = q8_decode_v2_q4,
             .q8_decode_v2_q5 = q8_decode_v2_q5,
@@ -2378,12 +2384,12 @@ pub const ForwardCuda = struct {
         }
 
         if (model.config.architecture == .qwen4) {
-            self.q4 = try qwen4_cuda.State.init(allocator, &init_guard, model, src.ptr, max_ctx);
+            self.q4 = try qwen4_cuda.State.init(allocator, &init_guard, model, src.ptr, max_ctx, kv_format == .q8);
             if (self.q4.?.ple) |*p| try zeroBuffer(allocator, ctx, &p.conv_state, p.conv_state_len);
             if (self.q4.?.qsa != null) {
-                // Selected-key attention reads the F32 cache.
-                if (kv_format != .f32 or !cublasDefaultOn()) {
-                    log.err("Qwen4 contexts past {d} tokens need the F32 KV cache and hipBLAS/cuBLAS; pass -c {d} or less", .{ self.q4.?.qsa.?.firstSparse(), self.q4.?.qsa.?.firstSparse() });
+                // Selected-key attention falls back to hipBLAS/cuBLAS (either cache).
+                if (!cublasDefaultOn()) {
+                    log.err("Qwen4 contexts past {d} tokens need hipBLAS/cuBLAS; pass -c {d} or less", .{ self.q4.?.qsa.?.firstSparse(), self.q4.?.qsa.?.firstSparse() });
                     return error.UnsupportedModel;
                 }
             }
@@ -2401,7 +2407,7 @@ pub const ForwardCuda = struct {
                 if (envFlag("ZINC_FITQ_CHECK", false)) self.fitq_check_left = @intCast(model.fitq.?.layers.len);
             }
             // Long-context decode attention splits each head's keys across blocks.
-            if (kv_format == .f32 and d.head_dim <= 256 and d.head_dim % 4 == 0 and d.n_head / d.n_kv_head <= 8 and envFlag("ZINC_ATTN_SPLIT", true))
+            if (d.head_dim <= 256 and d.head_dim % 4 == 0 and d.n_head / d.n_kv_head <= 8 and envFlag("ZINC_ATTN_SPLIT", true))
                 self.attn_split = try init_guard.createBuffer(@as(usize, d.n_head) * attn_max_splits * (d.head_dim + 2) * f4);
         }
 
@@ -4368,7 +4374,7 @@ pub const ForwardCuda = struct {
             .rocm = is_rocm,
             .moe = self.d.n_experts > 0,
             .slots = self.n_slots,
-            .kv_f32 = self.kv_format == .f32,
+            .kv_f32 = !self.q8_kv_arith,
             .b1_matvec = b1MatvecOn(),
         };
     }
@@ -4450,7 +4456,7 @@ pub const ForwardCuda = struct {
         // Other F32 slot batches keep the batched-decode reduction. Q8 retains
         // the prefill reduction shared with its MTP path.
         const saved_force_block_ssm = self.force_block_ssm;
-        self.force_block_ssm = self.kv_format == .f32 and !self.useCliMoeSlotPrefill(tokens.len);
+        self.force_block_ssm = !self.q8_kv_arith and !self.useCliMoeSlotPrefill(tokens.len);
         defer self.force_block_ssm = saved_force_block_ssm;
         const tok = self.prefillBatched(tokens) catch |err| {
             self.restorePrefillAliases(saved_kv_k, saved_kv_v, saved_ssm, saved_conv, d.n_layers);
@@ -4571,23 +4577,24 @@ pub const ForwardCuda = struct {
         const sparse_shape = qwen4_cuda.AttnShape{ .head_dim = d.head_dim, .n_head = d.n_head, .n_kv_head = d.n_kv_head, .scale_bits = attn.attn_scale_bits, .sink_offset = attn.sink_offset };
         if (try self.verifyRowsAttention(&cmd, L, T, b, base_position, qsa)) {
             // Decode's attention, one row per verified token.
-        } else if (self.q4 != null and self.kv_format == .f32 and T >= envU32("ZINC_QSA_SPARSE_ATTN_MIN_T", 16) and
+        } else if (self.q4 != null and T >= envU32("ZINC_QSA_SPARSE_ATTN_MIN_T", 16) and
             self.q4.?.sparseAttention(&cmd, &b.q, &self.kv_k[L], &self.kv_v[L], &self.sinks, &b.attn_out, sparse_shape, T, base_position, qsa))
         {
             // Recorded by sparseAttention: only the key blocks each tile's tokens see.
         } else if (qsa) {
-            // Only the BLAS path applies the selection (init requires F32 KV and BLAS).
+            // Only the BLAS path applies the selection (init requires BLAS); it reads either cache.
             if (!self.f32BlasAttention(&cmd, &b.q, &self.kv_k[L], &self.kv_v[L], &b.attn_out, attn, true)) {
                 cmd.commitAndWait();
                 return error.OutOfDeviceMemory;
             }
-        } else if (self.kv_format == .q8 and T >= 256 and envFlag("ZINC_Q8_ATTN_BLAS", true)) {
+        } else if (self.kv_format == .q8 and self.q4 == null and T >= 256 and envFlag("ZINC_Q8_ATTN_BLAS", true)) {
             try self.q8BlasAttention(&cmd, &b.q, &self.kv_k[L], &self.kv_v[L], &b.attn_out, attn);
-        } else if (self.kv_format == .f32 and is_rocm and self.use_cublas and d.head_dim % 4 == 0 and
+        } else if ((self.kv_format == .f32 or self.q4 != null) and is_rocm and self.use_cublas and d.head_dim % 4 == 0 and
             T >= envU32("ZINC_F32_ATTN_BLAS_MIN_T", 64) and envFlag("ZINC_F32_ATTN_BLAS", self.q4 != null) and
             self.f32BlasAttention(&cmd, &b.q, &self.kv_k[L], &self.kv_v[L], &b.attn_out, attn, false))
         {
-            // Recorded by f32BlasAttention.
+            // Recorded by f32BlasAttention, which stages Qwen4's Q8 cache once
+            // per KV head; q8BlasAttention would expand it per query head.
         } else if (self.kv_format == .q8 and d.head_dim == 256 and T >= 32) {
             cmd.dispatch(&self.pipes.attention_causal_q8_prefill32, .{ d.n_head, ceilDiv(T, 32), 1 }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &self.sinks, &b.attn_out }, &attn, @sizeOf(AttnBatchPush), 0);
         } else if (self.kv_format == .q8 and d.head_dim <= 256 and T >= 8) {
@@ -6034,7 +6041,7 @@ pub const ForwardCuda = struct {
         // redirected to its scheduler slot. The generic B-wide path otherwise
         // pays three synchronous metadata uploads and misses the serial fusion
         // set at B=1. True concurrent batches continue through the code below.
-        if (B == 1 and (self.kv_format == .q8 or b1MatvecOn())) {
+        if (B == 1 and (self.q8_kv_arith or b1MatvecOn())) {
             out[0] = try self.decodeSlotStep(tokens[0], positions[0], slots[0]);
             return;
         }
@@ -7412,9 +7419,11 @@ pub const ForwardCuda = struct {
         } else if (qsa) {
             const sel = &self.q4.?.qsa.?;
             cmd.dispatch(&self.pipes.naive_attention_list, .{ d.n_head, 1, 1 }, .{ 256, 1, 1 }, &.{ &self.q_buf, &self.kv_k[L], &self.kv_v[L], &self.sinks, &self.attn_out_buf, &sel.list }, &attn, @sizeOf(AttnPush), sel.maxKeys() * 8);
-        } else if (self.kv_format == .q8 or seq_len > 8192) {
+        } else if ((self.kv_format == .q8 and self.q4 == null) or seq_len > 8192) {
             cmd.dispatch(&self.pipes.attention_tiled, .{ d.n_head, 1, ceilDiv(d.head_dim, 256) }, .{ 256, 1, 1 }, &.{ &self.q_buf, &self.kv_k[L], &self.kv_v[L], &self.sinks, &self.attn_out_buf }, &attn, @sizeOf(AttnPush), 0);
         } else {
+            // Qwen4 under either cache: the kernel verifyRowsAttention runs, so
+            // MTP's verified tokens match plain greedy decode.
             const attn_smem: u32 = (if (self.capturing) @min(self.max_ctx, 8192) else seq_len) * 4;
             cmd.dispatch(&self.pipes.naive_attention, .{ d.n_head, 1, 1 }, .{ 256, 1, 1 }, &.{ &self.q_buf, &self.kv_k[L], &self.kv_v[L], &self.sinks, &self.attn_out_buf }, &attn, @sizeOf(AttnPush), attn_smem);
         }
@@ -7970,8 +7979,8 @@ pub const ForwardCuda = struct {
         if (self.d.n_experts != 0 or !self.hasDecodeQ8Scratch() or (K & 255) != 0) return false;
         return switch (type_) {
             .q4_k => self.use_decode_q8_q4,
-            .q5_k => self.use_decode_q8_q5 and (M >= 4096 or self.kv_format == .q8),
-            .q6_k => self.use_decode_q8_q6_proj and (M >= 4096 or self.kv_format == .q8),
+            .q5_k => self.use_decode_q8_q5 and (M >= 4096 or self.q8_kv_arith),
+            .q6_k => self.use_decode_q8_q6_proj and (M >= 4096 or self.q8_kv_arith),
             else => false,
         };
     }
@@ -8034,13 +8043,13 @@ pub const ForwardCuda = struct {
             cmd.dispatch(&self.pipes.dmmv_q4k_q8_fast, .{ M, 1, 1 }, .{ self.q8DecodeBlock(w.info.type_), 1, 1 }, &.{ &w.gpu_buffer, &self.batch.?.act_q8, y }, &push, @sizeOf(DmmvPush), 0);
             return;
         }
-        if (self.use_decode_q8_q6_proj and self.d.n_experts == 0 and idx == 2 and (M >= 4096 or self.kv_format == .q8) and self.hasDecodeQ8Scratch() and (K & 255) == 0) {
+        if (self.use_decode_q8_q6_proj and self.d.n_experts == 0 and idx == 2 and (M >= 4096 or self.q8_kv_arith) and self.hasDecodeQ8Scratch() and (K & 255) == 0) {
             const qp = QuantActPush{ .K = K, .T = 1 };
             cmd.dispatch(&self.pipes.quantize_act_q8, .{ ceilDiv(K, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ x, &self.batch.?.act_q8 }, &qp, @sizeOf(QuantActPush), 0);
             cmd.dispatch(&self.pipes.dmmv_q6k_q8_fast, .{ M, 1, 1 }, .{ dmmv_fast_block, 1, 1 }, &.{ &w.gpu_buffer, &self.batch.?.act_q8, y }, &push, @sizeOf(DmmvPush), 0);
             return;
         }
-        if (self.use_decode_q8_q5 and self.d.n_experts == 0 and idx == 1 and (M >= 4096 or self.kv_format == .q8) and self.hasDecodeQ8Scratch() and (K & 255) == 0) {
+        if (self.use_decode_q8_q5 and self.d.n_experts == 0 and idx == 1 and (M >= 4096 or self.q8_kv_arith) and self.hasDecodeQ8Scratch() and (K & 255) == 0) {
             const qp = QuantActPush{ .K = K, .T = 1 };
             cmd.dispatch(&self.pipes.quantize_act_q8, .{ ceilDiv(K, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ x, &self.batch.?.act_q8 }, &qp, @sizeOf(QuantActPush), 0);
             cmd.dispatch(&self.pipes.dmmv_q5k_q8_fast, .{ M, 1, 1 }, .{ self.q8DecodeBlock(w.info.type_), 1, 1 }, &.{ &w.gpu_buffer, &self.batch.?.act_q8, y }, &push, @sizeOf(DmmvPush), 0);
@@ -8418,7 +8427,7 @@ pub const ForwardCuda = struct {
     fn verifyRowsAttention(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, T: u32, b: *BatchScratch, base: u32, qsa: bool) !bool {
         const d = self.d;
         if (!is_rocm or self.q4 == null or !self.capture_spec_state or T > verify_attn_max_rows) return false;
-        if (self.kv_format != .f32 or self.capturing or !envFlag("ZINC_VERIFY_ROW_ATTN", true)) return false;
+        if (self.capturing or !envFlag("ZINC_VERIFY_ROW_ATTN", true)) return false;
         const split = self.attn_split.size != 0;
         // Without split attention, decode's QSA kernel has no row form.
         if (qsa and !split) return false;
@@ -8882,7 +8891,7 @@ pub const ForwardCuda = struct {
         q8_ready: bool,
     ) void {
         const push = DmmvPairPush{ .M0 = M0, .M1 = M1, .K = K, .pair_reduce = boolU32(self.use_q4_pair_reduce) };
-        if (self.use_decode_q8_q4_pair and (M0 >= 4096 or self.kv_format == .q8) and self.hasDecodeQ8Scratch() and (K & 255) == 0) {
+        if (self.use_decode_q8_q4_pair and (M0 >= 4096 or self.q8_kv_arith) and self.hasDecodeQ8Scratch() and (K & 255) == 0) {
             if (!q8_ready) {
                 const qp = QuantActPush{ .K = K, .T = 1 };
                 cmd.dispatch(&self.pipes.quantize_act_q8, .{ ceilDiv(K, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ x, &self.batch.?.act_q8 }, &qp, @sizeOf(QuantActPush), 0);
