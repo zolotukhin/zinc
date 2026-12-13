@@ -1875,8 +1875,8 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
     };
     defer model.deinit();
 
-    if (requested_kv == .q8 and model.config.architecture != .qwen35 and model.config.architecture != .qwen2_moe) {
-        log.err("q8 KV currently supports the ROCm Qwen hybrid path", .{});
+    if (requested_kv == .q8 and !q8KvArchitecture(model.config.architecture)) {
+        log.err("q8 KV currently supports the ROCm Qwen hybrid and Qwen4 paths", .{});
         return error.UnsupportedKvCacheFormat;
     }
 
@@ -2300,7 +2300,7 @@ const AcceleratorManager = struct {
         if (!catalog_mod.backendLoadsArchitecture(managed_mod.catalog_backend, cfg.architecture)) return error.UnsupportedModelArchitecture;
         const format = @import("compute/kv_storage.zig").Format.parse(host_io.getenv("ZINC_KV_CACHE")) catch return error.UnsupportedKvCacheConfiguration;
         const slots = cudaServeSlotCount(self.config.max_parallel, acceleratorSingleSlot(cfg, inspection.placement.host_embeddings));
-        if (format == .q8 and (!gpu.is_rocm or (cfg.architecture != .qwen35 and cfg.architecture != .qwen2_moe) or slots != 1)) return error.UnsupportedKvCacheConfiguration;
+        if (format == .q8 and (!gpu.is_rocm or !q8KvArchitecture(cfg.architecture) or slots != 1)) return error.UnsupportedKvCacheConfiguration;
         const estimate = @import("gpu/native_memory_estimate.zig").estimate(cfg, inspection.weights_bytes, self.slotContext(entry), slots, format) catch return error.InvalidModel;
         try validateAcceleratorMemoryBudget(estimate, self.device.totalMemory());
     }
@@ -2363,6 +2363,12 @@ const ServeGenerateCtx = struct {
     /// Reported only after the body validates, as the Vulkan server orders it.
     model_error: ?[]const u8,
 };
+
+/// Architectures whose ROCm forward pass reads the opt-in Q8 KV cache
+/// (ZINC_KV_CACHE=q8): the Qwen hybrids and Qwen4, with one slot.
+fn q8KvArchitecture(arch: anytype) bool {
+    return arch == .qwen35 or arch == .qwen2_moe or arch == .qwen4;
+}
 
 /// Context a ROCm/CUDA run gets without `-c`: the catalog default for models
 /// qualified with one (Inkling 2 Mini, Qwen4), else 2,048 tokens per slot.
@@ -3817,7 +3823,7 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
             return error.DiagnosticsFailed;
         };
         const slots = if (config.prompt != null) 1 else cudaServeSlotCount(config.max_parallel, acceleratorSingleSlot(cfg, inspection.placement.host_embeddings));
-        if (format == .q8 and (!gpu.is_rocm or (cfg.architecture != .qwen35 and cfg.architecture != .qwen2_moe) or slots != 1)) {
+        if (format == .q8 and (!gpu.is_rocm or !q8KvArchitecture(cfg.architecture) or slots != 1)) {
             try printDiagnosticCheck(writer, report, .fail, "KV format", "Q8 requires a supported ROCm Qwen model and --parallel 1", .{});
             return error.DiagnosticsFailed;
         }
