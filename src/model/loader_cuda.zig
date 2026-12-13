@@ -796,9 +796,6 @@ test "managed models attach an installed mtp.gguf unless the operator overrides 
     try std.testing.expect(sidecarPath(other, null, &buf) == null);
 }
 
-/// Tables gathered row by row on the host each token. Qwen4's PLE n-gram table
-/// is about 11.5 GB at IQ4_NL and contributes 16 rows per token, so it stays in
-/// the GGUF mapping instead of VRAM.
 /// Return the layer of a routed-expert tensor below `n_layers`
 /// (`blk.L.ffn_{gate,up,down}_exps.weight`), or null for any other tensor.
 fn routedExpertLayer(name: []const u8, n_layers: u32) ?u32 {
@@ -821,6 +818,9 @@ test "routedExpertLayer matches only the trunk's routed-expert tensors" {
     try std.testing.expectEqual(@as(?u32, null), routedExpertLayer("blk.3.ffn_gate_exps.weight.bias", 40));
 }
 
+/// Tables gathered row by row on the host each token. Qwen4's PLE n-gram table
+/// is about 11.5 GB at IQ4_NL and contributes 16 rows per token, so it stays in
+/// the GGUF mapping instead of VRAM.
 fn tensorStaysOnHost(name: []const u8) bool {
     return std.mem.eql(u8, name, "per_layer_token_embd.weight");
 }
