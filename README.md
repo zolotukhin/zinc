@@ -111,7 +111,10 @@ export PATH="$HOME/.local/bin:$PATH"
 Install your GPU driver/runtime first. The installer keeps the executable and
 its matching runtime assets together. HIP/ROCm needs its matching libraries
 and runtime-compilation headers; see the [HIP setup guide](docs/ROCM.md).
-No Zig compiler, Git or Python is needed. For Apple Silicon previews, experimental CUDA, or
+No Zig compiler, Git or Python is needed. Releases after 0.3.1 update in
+place with `zinc upgrade` and undo it with `zinc upgrade --rollback`
+([upgrade and rollback](docs/GETTING_STARTED.md#upgrade-or-roll-back)).
+For Apple Silicon previews, experimental CUDA, or
 unreleased changes, see [building from source](#build-and-contribute).
 
 Then check your GPU, download a model, and start the API:

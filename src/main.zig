@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const host_io = @import("host_io");
 const build_info = @import("build_info.zig");
+const upgrade_mod = @import("upgrade.zig");
 const diagnostic_report = @import("diagnostic_report.zig");
 const capabilities_mod = @import("server/capabilities.zig");
 const host_memory_mod = @import("server/host_memory.zig");
@@ -168,6 +169,7 @@ comptime {
     _ = @import("compute/kl_eval.zig");
     _ = @import("compute/host_parallel.zig");
     _ = @import("build_info.zig");
+    _ = upgrade_mod;
     _ = @import("runtime_assets.zig");
     _ = @import("regression_tests.zig");
     _ = @import("gpu/attention_window.zig");
@@ -257,6 +259,8 @@ pub const Config = struct {
     command: Command = .run,
     /// Positional model id for `zinc model ...`.
     command_model_id: ?[]const u8 = null,
+    /// Options for `zinc upgrade`.
+    upgrade: upgrade_mod.Options = .{},
     /// Force a managed-model command that would otherwise refuse.
     command_force: bool = false,
     /// Show unsupported catalog entries in `zinc model list`.
@@ -282,6 +286,7 @@ pub const Command = enum {
     model_use,
     model_active,
     model_rm,
+    upgrade,
 };
 
 const ConnectionWorker = struct {
@@ -551,6 +556,26 @@ pub fn parseArgs(args: []const [:0]const u8) !Config {
             } else {
                 return error.UnknownArgument;
             }
+        } else if (std.mem.eql(u8, arg, "upgrade")) {
+            if (config.command != .run) return error.UnknownArgument;
+            config.command = .upgrade;
+            // Its flags are its own: `--check` here is not the diagnostics flag.
+            while (i + 1 < args.len) {
+                i += 1;
+                const option = args[i];
+                if (std.mem.eql(u8, option, "--check")) {
+                    config.upgrade.check_only = true;
+                } else if (std.mem.eql(u8, option, "--rollback")) {
+                    config.upgrade.rollback = true;
+                } else if (config.upgrade.tag == null and upgrade_mod.isReleaseTag(option)) {
+                    config.upgrade.tag = option;
+                } else {
+                    return error.UnknownArgument;
+                }
+            }
+            const chosen = @as(u8, @intFromBool(config.upgrade.check_only)) +
+                @intFromBool(config.upgrade.rollback) + @intFromBool(config.upgrade.tag != null);
+            if (chosen > 1) return error.UnknownArgument;
         } else if (std.mem.eql(u8, arg, "-m") or std.mem.eql(u8, arg, "--model")) {
             i += 1;
             if (i >= args.len) return error.MissingArgValue;
@@ -1708,7 +1733,7 @@ fn runModelCommand(config: Config, allocator: std.mem.Allocator) !void {
                 .removed_dir = removed.removed_dir,
             });
         },
-        .run, .chat, .serve => {},
+        .run, .chat, .serve, .upgrade => {},
     }
 }
 
@@ -3973,6 +3998,10 @@ pub fn main(process_init: std.process.Init) !void {
         return;
     }
 
+    if (config.command == .upgrade) {
+        std.process.exit(upgrade_mod.run(allocator, config.upgrade));
+    }
+
     if (config.check) {
         runCheck(config, allocator) catch |err| {
             if (!config.json_output) log.err("Diagnostics completed with error: {s}", .{@errorName(err)});
@@ -4611,6 +4640,32 @@ test "parseArgs: version flag" {
     const args = [_][:0]const u8{ "zinc", "--version" };
     const config = try parseArgs(&args);
     try std.testing.expect(config.show_version);
+}
+
+test "parseArgs: upgrade takes one of --check, --rollback or a release tag" {
+    const plain = try parseArgs(&[_][:0]const u8{ "zinc", "upgrade" });
+    try std.testing.expect(plain.command == .upgrade);
+    try std.testing.expect(!plain.upgrade.check_only and !plain.upgrade.rollback and plain.upgrade.tag == null);
+
+    // `--check` after `upgrade` asks about releases, not for diagnostics.
+    const checked = try parseArgs(&[_][:0]const u8{ "zinc", "upgrade", "--check" });
+    try std.testing.expect(checked.upgrade.check_only and !checked.check);
+
+    const pinned = try parseArgs(&[_][:0]const u8{ "zinc", "upgrade", "v0.3.1" });
+    try std.testing.expectEqualStrings("v0.3.1", pinned.upgrade.tag.?);
+
+    const back = try parseArgs(&[_][:0]const u8{ "zinc", "upgrade", "--rollback" });
+    try std.testing.expect(back.upgrade.rollback);
+
+    const rejected = [_][]const [:0]const u8{
+        &.{ "zinc", "upgrade", "--check", "--rollback" },
+        &.{ "zinc", "upgrade", "--rollback", "v0.3.1" },
+        &.{ "zinc", "upgrade", "v0.3.1", "v0.3.0" },
+        &.{ "zinc", "upgrade", "0.3.1" },
+        &.{ "zinc", "upgrade", "--yes" },
+        &.{ "zinc", "serve", "upgrade" },
+    };
+    for (rejected) |args| try std.testing.expectError(error.UnknownArgument, parseArgs(args));
 }
 
 test "parseArgs: invalid kv-quant" {
