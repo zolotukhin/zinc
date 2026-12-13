@@ -8206,13 +8206,14 @@ pub const ForwardCuda = struct {
         // rocm_memory_chunk rows), so their scratch stays lazy.
         if (self.q4 == null or self.q4_chunk != 0 or self.model.placement.host_embeddings) return;
         const requested = @max(@as(u32, 1), envU32("ZINC_PREFILL_CHUNK", qwen4_prefill_chunk));
+        const free_mib = shim.cuda_free_memory(self.ctx) / (1024 * 1024);
         const chunk = bounded_prefill.fit(self, requested, ensureBatch) catch |err| {
-            if (self.q4.?.sparseAttentionRequired()) logSparseScratchDoesNotFit(&self.q4.?, self.max_ctx);
+            if (self.q4.?.sparseAttentionRequired()) logSparseScratchDoesNotFit(&self.q4.?, self.max_ctx, free_mib);
             return err;
         };
         std.debug.assert(!self.q4.?.sparseAttentionRequired() or self.q4.?.sparseAttentionReady());
         self.q4_chunk = chunk;
-        log.info("Qwen4: prefill chunks of {d} tokens, fitted before the first prefill", .{chunk});
+        log.info("Qwen4: prefill chunks of {d} tokens, fitted before the first prefill ({d} MiB were free)", .{ chunk, free_mib });
         const d = self.d;
         // Not self.use_cublas: prefillLayersBatched sets it from
         // cublasDefaultOn only after this runs.
@@ -9011,9 +9012,9 @@ fn aliasRow(buf: *const CudaBuffer, t: u32, width: u32) !CudaBuffer {
 
 /// Say what to change when the scratch a long Qwen4 context requires (its
 /// prefill batch with sparse attention's F16 staging) cannot be allocated.
-fn logSparseScratchDoesNotFit(state: *const qwen4_cuda.State, max_ctx: u32) void {
-    log.err("Qwen4's prefill scratch, with {d} MiB of block-sparse attention staging, does not fit in device memory at {d} context tokens: pass a smaller -c", .{
-        state.sparseStagingBytes() / (1024 * 1024), max_ctx,
+fn logSparseScratchDoesNotFit(state: *const qwen4_cuda.State, max_ctx: u32, free_mib: u64) void {
+    log.err("Qwen4's prefill scratch, with {d} MiB of block-sparse attention staging, does not fit in the {d} MiB of device memory free at {d} context tokens: pass a smaller -c", .{
+        state.sparseStagingBytes() / (1024 * 1024), free_mib, max_ctx,
     });
 }
 
