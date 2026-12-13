@@ -8198,7 +8198,9 @@ pub const ForwardCuda = struct {
         self.q4_chunk = chunk;
         log.info("Qwen4: prefill chunks of {d} tokens, fitted before the first prefill", .{chunk});
         const d = self.d;
-        if (self.use_cublas and d.head_dim % 4 == 0 and self.f32_attention == null) {
+        // Not self.use_cublas: prefillLayersBatched sets it from
+        // cublasDefaultOn only after this runs.
+        if (cublasDefaultOn() and d.head_dim % 4 == 0 and self.f32_attention == null) {
             // With block-sparse attention, f32BlasAttention takes only rows
             // too few for it; without, whole chunks. It reads either KV cache.
             const sparse = self.q4.?.sparseAttentionReady();
