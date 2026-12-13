@@ -33,6 +33,7 @@ src/
 │   ├── config.zig               # Model configuration from GGUF metadata
 │   ├── gguf_split.zig           # Merge split GGUF parts while they download
 │   ├── fitq.zig                 # FITQ weight files: header checks and exact decoding
+│   ├── fitq_experts.zig         # FITQ routed experts for a Qwen4 GGUF on ROCm (ZINC_FITQ_EXPERTS)
 │   └── managed.zig              # Managed model download, install, activation
 ├── server/
 │   ├── routes.zig               # OpenAI-compatible API, streaming, stop detection
@@ -175,7 +176,8 @@ The Vulkan/Metal route/model-manager layer and native ROCm/CUDA transport have
 | Architecture detection              | `src/model/architecture.zig`                                                                                           |
 | Managed model catalog/cache         | `src/model/catalog.zig`, `src/model/managed.zig`                                                                       |
 | Split GGUF downloads (merged)       | `src/model/gguf_split.zig`, called by `managed.zig`                                                                    |
-| FITQ weight files (reader only)     | `src/model/fitq.zig`; fixtures and their licence in `src/model/fixtures/fitq/`                                         |
+| FITQ weight files (reader)          | `src/model/fitq.zig`; fixtures and their licence in `src/model/fixtures/fitq/`                                         |
+| FITQ routed experts (ROCm Qwen4)    | `src/model/fitq_experts.zig` (device blobs), `fitq_*` kernels in `kernels.cu`, dispatch in `forward_cuda.zig`            |
 | Vulkan model loading                | `src/model/loader.zig`                                                                                                 |
 | Metal and native ROCm/CUDA loading  | `src/model/loader_metal.zig`, `src/model/loader_cuda.zig`                                                              |
 | Vulkan inference                    | `src/compute/vulkan_inference.zig`, `src/compute/forward.zig`, `src/compute/forward_inkling_vulkan.zig`                |
@@ -202,6 +204,7 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | ROCm C ABI and execution errors         | `src/rocm/rocm_shim.c`, `src/cuda/command.zig`                                       |
 | Qwen chunked prefill and prompt reuse   | `src/compute/forward_cuda.zig`                                                       |
 | ROCm Qwen KV storage accounting         | `src/compute/kv_storage.zig`                                                         |
+| KL divergence vs reference logits       | `src/compute/kl_eval.zig` (`ZINC_KL_BASE`, native CUDA/ROCm CLI)                     |
 | CUDA/ROCm scheduler and slot lifecycle  | `src/server/cuda_serve.zig`                                                          |
 | Backend abstraction and memory planning | `src/gpu/`                                                                           |
 

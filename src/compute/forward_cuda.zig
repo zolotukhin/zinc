@@ -676,6 +676,7 @@ const Pipelines = struct {
     fitq_rot_quant: CudaPipeline, // FITQ experts: input rotation + int8 quantization
     fitq_experts_gu: CudaPipeline, // FITQ experts: routed gate/up tiles + Q8_0 shared expert
     fitq_experts_down_prep: CudaPipeline, // FITQ experts: SwiGLU + down input rotation
+    fitq_experts_down_prep_w: CudaPipeline, // the same, one wave per slot (1024 gate/up rows)
     fitq_experts_down: CudaPipeline, // FITQ experts: routed down tiles + Q8_0 shared down
     fitq_experts_sum: CudaPipeline, // FITQ experts: output rotation + weighted sum
     fitq_experts_grouped: CudaPipeline, // FITQ experts, prefill: 16 routes of one expert per block
@@ -1874,6 +1875,7 @@ pub const ForwardCuda = struct {
         pipes.fitq_rot_quant = try init_guard.createPipeline(src.ptr, "fitq_rot_quant");
         pipes.fitq_experts_gu = try init_guard.createPipeline(src.ptr, "fitq_experts_gu");
         pipes.fitq_experts_down_prep = try init_guard.createPipeline(src.ptr, "fitq_experts_down_prep");
+        pipes.fitq_experts_down_prep_w = try init_guard.createPipeline(src.ptr, "fitq_experts_down_prep_w");
         pipes.fitq_experts_down = try init_guard.createPipeline(src.ptr, "fitq_experts_down");
         pipes.fitq_experts_sum = try init_guard.createPipeline(src.ptr, "fitq_experts_sum");
         pipes.fitq_experts_grouped = try init_guard.createPipeline(src.ptr, "fitq_experts_grouped");
@@ -5057,13 +5059,29 @@ pub const ForwardCuda = struct {
         const gp = FitqGuPush{ .N = 2 * ef, .K = d.n_embd, .n_used = n_used, .sh_rows = sf, .t0 = t0 };
         const gu_blocks = n_used * (2 * ef / 16) + (if (with_shared) ceilDiv(sf + 1, 8) else 0);
         cmd.dispatch(&self.pipes.fitq_experts_gu, .{ gu_blocks, T, 1 }, .{ 256, 1, 1 }, &.{ &fl.buf, &sc.xa, &sc.xs, &sc.yt_gu, routing, x, sh_gate, sh_up, sh_gi, &sc.sh_act, &sc.gs }, &gp, @sizeOf(FitqGuPush), 0);
-        const pp = FitqPrepPush{ .N_gu = 2 * ef, .K_dn = ef, .n_used = n_used, .b_out = fl.gu_rot_out, .b_in = fl.dn_rot_in, .t0 = t0 };
-        cmd.dispatch(&self.pipes.fitq_experts_down_prep, .{ n_used, T, 1 }, .{ 256, 1, 1 }, &.{ &fl.buf, &sc.yt_gu, routing, &sc.da, &sc.ds }, &pp, @sizeOf(FitqPrepPush), 0);
+        self.fitqPrepDispatch(cmd, L, routing, t0, T);
         const dp = FitqDownPush{ .N = d.n_embd, .K = ef, .n_used = n_used, .sh_K = sf, .t0 = t0 };
         const dn_blocks = n_used * (d.n_embd / 16) + (if (with_shared) d.n_embd / 8 else 0);
         cmd.dispatch(&self.pipes.fitq_experts_down, .{ dn_blocks, T, 1 }, .{ 256, 1, 1 }, &.{ &fl.buf, &sc.da, &sc.ds, &sc.yt_dn, routing, &sc.sh_act, sh_down, &sc.gs, &sc.sh_out }, &dp, @sizeOf(FitqDownPush), 0);
         const sp = FitqSumPush{ .N = d.n_embd, .n_used = n_used, .b = fl.dn_rot_out, .has_sh = @intFromBool(with_shared), .t0 = t0 };
-        cmd.dispatch(&self.pipes.fitq_experts_sum, .{ d.n_embd / 128, T, 1 }, .{ 128, 1, 1 }, &.{ &fl.buf, &sc.yt_dn, routing, &sc.sh_out, y }, &sp, @sizeOf(FitqSumPush), 0);
+        cmd.dispatch(&self.pipes.fitq_experts_sum, .{ d.n_embd / 128, T, 1 }, .{ 256, 1, 1 }, &.{ &fl.buf, &sc.yt_dn, routing, &sc.sh_out, y }, &sp, @sizeOf(FitqSumPush), 0);
+    }
+
+    /// SwiGLU between the gate/up and down tiles of layer L's routed slots:
+    /// one wave per slot for Qwen4's shapes (all in registers), otherwise one
+    /// block per slot.
+    fn fitqPrepDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, routing: *const CudaBuffer, t0: u32, T: u32) void {
+        const d = self.d;
+        const fl = &self.model.fitq.?.layers[L];
+        const sc = &self.fitq.?;
+        const n_used = d.n_experts_used;
+        const pp = FitqPrepPush{ .N_gu = 2 * d.n_ff, .K_dn = d.n_ff, .n_used = n_used, .b_out = fl.gu_rot_out, .b_in = fl.dn_rot_in, .t0 = t0 };
+        const bufs = [_]*const CudaBuffer{ &fl.buf, &sc.yt_gu, routing, &sc.da, &sc.ds };
+        if (d.n_ff == 512 and fl.gu_rot_out <= 512 and fl.dn_rot_in <= 512) {
+            cmd.dispatch(&self.pipes.fitq_experts_down_prep_w, .{ ceilDiv(n_used, 8), T, 1 }, .{ 256, 1, 1 }, &bufs, &pp, @sizeOf(FitqPrepPush), 0);
+        } else {
+            cmd.dispatch(&self.pipes.fitq_experts_down_prep, .{ n_used, T, 1 }, .{ 256, 1, 1 }, &bufs, &pp, @sizeOf(FitqPrepPush), 0);
+        }
     }
 
     /// Layer L's FITQ routed experts for a prompt of T tokens, summed into
@@ -5082,12 +5100,11 @@ pub const ForwardCuda = struct {
         cmd.dispatch(&self.pipes.fitq_rot_quant, .{ 1, T, 1 }, .{ 256, 1, 1 }, &.{ &b.ffn_norm, &fl.buf, &sc.xa, &sc.xs }, &rp, @sizeOf(FitqRotPush), 0);
         const gp = FitqGroupPush{ .N = 2 * ef, .K = d.n_embd, .n_used = n_used, .per_route = 0, .down = 0 };
         cmd.dispatch(&self.pipes.fitq_experts_grouped, .{ 2 * ef / 16, max_pos / 16, 1 }, .{ 256, 1, 1 }, &.{ &fl.buf, &sc.xa, &sc.xs, &sc.yt_gu, &b.padded_order, &b.tile_expert }, &gp, @sizeOf(FitqGroupPush), 0);
-        const pp = FitqPrepPush{ .N_gu = 2 * ef, .K_dn = ef, .n_used = n_used, .b_out = fl.gu_rot_out, .b_in = fl.dn_rot_in, .t0 = 0 };
-        cmd.dispatch(&self.pipes.fitq_experts_down_prep, .{ n_used, T, 1 }, .{ 256, 1, 1 }, &.{ &fl.buf, &sc.yt_gu, &b.router_table_e, &sc.da, &sc.ds }, &pp, @sizeOf(FitqPrepPush), 0);
+        self.fitqPrepDispatch(cmd, L, &b.router_table_e, 0, T);
         const dp = FitqGroupPush{ .N = d.n_embd, .K = ef, .n_used = n_used, .per_route = 1, .down = 1 };
         cmd.dispatch(&self.pipes.fitq_experts_grouped, .{ d.n_embd / 16, max_pos / 16, 1 }, .{ 256, 1, 1 }, &.{ &fl.buf, &sc.da, &sc.ds, &sc.yt_dn, &b.padded_order, &b.tile_expert }, &dp, @sizeOf(FitqGroupPush), 0);
         const sp = FitqSumPush{ .N = d.n_embd, .n_used = n_used, .b = fl.dn_rot_out, .has_sh = 0, .t0 = 0 };
-        cmd.dispatch(&self.pipes.fitq_experts_sum, .{ d.n_embd / 128, T, 1 }, .{ 128, 1, 1 }, &.{ &fl.buf, &sc.yt_dn, &b.router_table_e, &sc.sh_out, &b.hidden }, &sp, @sizeOf(FitqSumPush), 0);
+        cmd.dispatch(&self.pipes.fitq_experts_sum, .{ d.n_embd / 128, T, 1 }, .{ 256, 1, 1 }, &.{ &fl.buf, &sc.yt_dn, &b.router_table_e, &sc.sh_out, &b.hidden }, &sp, @sizeOf(FitqSumPush), 0);
     }
 
     /// Qwen4 decode runs the routed and shared experts in two wave-per-row
