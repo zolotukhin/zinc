@@ -66,6 +66,49 @@ pub const Stats = struct {
     }
 };
 
+/// Where the parts of a reference file are, checked against its size.
+const Layout = struct {
+    n_ctx: u32,
+    n_vocab: u32,
+    n_chunk: u32,
+    /// Tokens prefilled per chunk; the remaining rows are scored.
+    first: u32,
+    rows_per_chunk: u32,
+    /// u16 words per scored row: scale, minimum, then one per token.
+    nv: usize,
+    probs_off: usize,
+
+    const tokens_off: usize = 20;
+
+    /// Read the header (`_logits_`, then n_ctx, n_vocab and n_chunk as i32)
+    /// and refuse a file whose sizes are out of range or whose parts do not fit.
+    fn parse(map: []const u8) error{InvalidKlBase}!Layout {
+        if (map.len < tokens_off or !std.mem.eql(u8, map[0..8], "_logits_")) return error.InvalidKlBase;
+        const n_ctx = std.mem.readInt(i32, map[8..12], .little);
+        const n_vocab = std.mem.readInt(i32, map[12..16], .little);
+        const n_chunk = std.mem.readInt(i32, map[16..20], .little);
+        // n_ctx / 2 tokens are prefilled and at least one row is scored.
+        if (n_ctx < 3 or n_vocab < 1 or n_chunk < 1) return error.InvalidKlBase;
+        const ctx: u32 = @intCast(n_ctx);
+        const first = ctx / 2;
+        const rows = ctx - 1 - first;
+        const nv = 2 * ((@as(usize, @intCast(n_vocab)) + 1) / 2) + 4;
+        const chunks: usize = @intCast(n_chunk);
+        const token_bytes = mulAll(&.{ chunks, ctx, 4 }) orelse return error.InvalidKlBase;
+        const prob_bytes = mulAll(&.{ chunks, rows, nv, 2 }) orelse return error.InvalidKlBase;
+        const probs_off = std.math.add(usize, tokens_off, token_bytes) catch return error.InvalidKlBase;
+        const end = std.math.add(usize, probs_off, prob_bytes) catch return error.InvalidKlBase;
+        if (map.len < end) return error.InvalidKlBase;
+        return .{ .n_ctx = ctx, .n_vocab = @intCast(n_vocab), .n_chunk = @intCast(n_chunk), .first = first, .rows_per_chunk = rows, .nv = nv, .probs_off = probs_off };
+    }
+
+    fn mulAll(factors: []const usize) ?usize {
+        var p: usize = 1;
+        for (factors) |f| p = std.math.mul(usize, p, f) catch return null;
+        return p;
+    }
+};
+
 /// Run the evaluation on `fwd` (needs resetState, prefillBatched, decodeStep,
 /// readLogits and d.vocab) and log the result.
 /// @param fwd A native forward pass.
@@ -78,10 +121,13 @@ pub fn run(fwd: anytype, path: []const u8, max_ctx: u32, allocator: std.mem.Allo
     const size = (try file.stat(host_io.io)).size;
     const map = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
     defer std.posix.munmap(map);
-    if (size < 20 or !std.mem.eql(u8, map[0..8], "_logits_")) return error.InvalidKlBase;
-    const n_ctx: u32 = @intCast(std.mem.readInt(i32, map[8..12], .little));
-    const n_vocab: u32 = @intCast(std.mem.readInt(i32, map[12..16], .little));
-    const n_chunk: u32 = @intCast(std.mem.readInt(i32, map[16..20], .little));
+    const layout = Layout.parse(map) catch |err| {
+        log.err("{s} is not a reference log-probability file this run can read (header or size)", .{path});
+        return err;
+    };
+    const n_ctx = layout.n_ctx;
+    const n_vocab = layout.n_vocab;
+    const n_chunk = layout.n_chunk;
     if (n_vocab != fwd.d.vocab) {
         log.err("{s} has {d} vocabulary entries; the model has {d}", .{ path, n_vocab, fwd.d.vocab });
         return error.InvalidKlBase;
@@ -90,12 +136,11 @@ pub fn run(fwd: anytype, path: []const u8, max_ctx: u32, allocator: std.mem.Allo
         log.err("{s} uses {d}-token chunks; pass -c {d} or more", .{ path, n_ctx, n_ctx });
         return error.InvalidKlBase;
     }
-    const first = n_ctx / 2;
-    const nv: usize = 2 * ((n_vocab + 1) / 2) + 4;
-    const rows_per_chunk: usize = n_ctx - 1 - first;
-    const tokens_off: usize = 20;
-    const probs_off = tokens_off + @as(usize, n_chunk) * n_ctx * 4;
-    if (size < probs_off + @as(usize, n_chunk) * rows_per_chunk * nv * 2) return error.InvalidKlBase;
+    const first = layout.first;
+    const nv = layout.nv;
+    const rows_per_chunk: usize = layout.rows_per_chunk;
+    const tokens_off = Layout.tokens_off;
+    const probs_off = layout.probs_off;
     const limit = if (host_io.getenv("ZINC_KL_CHUNKS")) |v| std.fmt.parseInt(u32, v, 10) catch n_chunk else n_chunk;
     const chunks = @min(n_chunk, limit);
 
@@ -109,7 +154,15 @@ pub fn run(fwd: anytype, path: []const u8, max_ctx: u32, allocator: std.mem.Allo
     var total: Stats = .{};
     var timer = try host_io.Timer.start();
     for (0..chunks) |c| {
-        for (toks, 0..) |*t, i| t.* = @intCast(std.mem.readInt(i32, map[tokens_off + (c * n_ctx + i) * 4 ..][0..4], .little));
+        for (toks, 0..) |*t, i| {
+            // A token outside the vocabulary would index the logits and the embedding table.
+            const v = std.mem.readInt(i32, map[tokens_off + (c * n_ctx + i) * 4 ..][0..4], .little);
+            if (v < 0 or v >= n_vocab) {
+                log.err("{s}: chunk {d} position {d} has token {d}, outside the {d}-entry vocabulary", .{ path, c, i, v, n_vocab });
+                return error.InvalidKlBase;
+            }
+            t.* = @intCast(v);
+        }
         try fwd.resetState();
         _ = try fwd.prefillBatched(toks[0..first]);
         var chunk: Stats = .{};
@@ -127,9 +180,13 @@ pub fn run(fwd: anytype, path: []const u8, max_ctx: u32, allocator: std.mem.Allo
             100.0 * @as(f64, @floatFromInt(chunk.same_top)) / @as(f64, @floatFromInt(chunk.count)), @as(f64, @floatFromInt(timer.read())) / 1e9,
         });
     }
+    if (total.count == 0) {
+        log.info("KL result {s}: no positions scored", .{path});
+        return;
+    }
     const n: f64 = @floatFromInt(total.count);
     const mean = total.meanKld();
-    const sd = @sqrt(@max(total.sum_kld2 / n - mean * mean, 0) / (n - 1));
+    const sd = if (total.count > 1) @sqrt(@max(total.sum_kld2 / n - mean * mean, 0) / (n - 1)) else 0;
     log.info("KL result {s}: {d} positions, mean KLD {d:.6} +/- {d:.6}, same top {d:.3}%, PPL {d:.4} (base {d:.4})", .{
         path,                                                total.count,             mean,                         sd,
         100.0 * @as(f64, @floatFromInt(total.same_top)) / n, @exp(total.sum_nll / n), @exp(total.sum_nll_base / n),
@@ -157,4 +214,42 @@ test "a distribution scores zero against its own quantized log-probabilities" {
     s.add(&logits, &row, 0);
     try std.testing.expectApproxEqAbs(@as(f64, 0), s.meanKld(), 1e-6);
     try std.testing.expectEqual(@as(u64, 1), s.same_top);
+}
+
+fn testHeader(buf: []u8, n_ctx: i32, n_vocab: i32, n_chunk: i32) void {
+    @memcpy(buf[0..8], "_logits_");
+    std.mem.writeInt(i32, buf[8..12], n_ctx, .little);
+    std.mem.writeInt(i32, buf[12..16], n_vocab, .little);
+    std.mem.writeInt(i32, buf[16..20], n_chunk, .little);
+}
+
+test "Layout.parse places the tokens and rows and checks the file size" {
+    // n_ctx 4: 2 prefilled, 1 row scored; n_vocab 3: nv = 2 * 2 + 4 = 8 words.
+    const want = 20 + 2 * 4 * 4 + 2 * 1 * 8 * 2;
+    var buf: [want]u8 = @splat(0);
+    testHeader(&buf, 4, 3, 2);
+    const l = try Layout.parse(&buf);
+    try std.testing.expectEqual(@as(u32, 2), l.first);
+    try std.testing.expectEqual(@as(u32, 1), l.rows_per_chunk);
+    try std.testing.expectEqual(@as(usize, 8), l.nv);
+    try std.testing.expectEqual(@as(usize, 20 + 32), l.probs_off);
+    try std.testing.expectError(error.InvalidKlBase, Layout.parse(buf[0 .. want - 1]));
+}
+
+test "Layout.parse refuses out-of-range header fields and sizes that overflow" {
+    var buf: [64]u8 = @splat(0);
+    for ([_][3]i32{
+        .{ -4, 3, 1 }, // negative n_ctx
+        .{ 2, 3, 1 }, // no row to score
+        .{ 4, 0, 1 }, // empty vocabulary
+        .{ 4, 3, 0 }, // no chunks
+        .{ 4, 3, -1 }, // negative n_chunk
+        .{ std.math.maxInt(i32), std.math.maxInt(i32), std.math.maxInt(i32) }, // sizes past usize
+    }) |h| {
+        testHeader(&buf, h[0], h[1], h[2]);
+        try std.testing.expectError(error.InvalidKlBase, Layout.parse(&buf));
+    }
+    @memcpy(buf[0..8], "_logitz_");
+    std.mem.writeInt(i32, buf[8..12], 4, .little);
+    try std.testing.expectError(error.InvalidKlBase, Layout.parse(&buf));
 }
