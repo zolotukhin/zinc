@@ -76,6 +76,13 @@ const Q8BlasPush = extern struct { hd: u32, heads: u32, kv_heads: u32, rows: u32
 const QsaBlasPush = extern struct { b: Q8BlasPush, words: u32, kpool: u32, n_top: u32 };
 /// Wave-per-row MoE decode kernels (byte-matches `ExpertsWavePush` in kernels.cu).
 const ExpertsWavePush = extern struct { M: u32, K: u32, slice_a: u32, slice_b: u32, n_used: u32, sh_rows: u32 };
+// FITQ routed experts (fitq_* kernels): t0 offsets the caller's token rows.
+const FitqRotPush = extern struct { K: u32, b: u32, sign_off: u32, t0: u32 };
+const FitqGuPush = extern struct { N: u32, K: u32, n_used: u32, sh_rows: u32, t0: u32, ks: u32 };
+const FitqPrepPush = extern struct { N_gu: u32, K_dn: u32, n_used: u32, b_out: u32, b_in: u32, t0: u32 };
+const FitqDownPush = extern struct { N: u32, K: u32, n_used: u32, sh_K: u32, t0: u32, ks: u32 };
+const FitqSumPush = extern struct { N: u32, n_used: u32, b: u32, has_sh: u32, t0: u32 };
+const FitqGroupPush = extern struct { N: u32, K: u32, n_used: u32, per_route: u32, down: u32 };
 const ExpertsGroupPush = extern struct { M: u32, K: u32, slice_a: u32, slice_b: u32, n_used: u32, sh_rows: u32, T: u32 };
 /// Byte-matches `RouterTopkPush` in kernels.cu.
 const RouterTopkPush = extern struct { n_experts: u32, K: u32, k: u32, group_t: u32 = 0 };
@@ -666,6 +673,13 @@ const Pipelines = struct {
     dmmv_q4k_experts_down_wave_t: CudaPipeline, // Qwen4 verify: down_wave with pointer-offset loads
     dmmv_q8_0_experts_gu_wave: CudaPipeline, // the same for Q8_0 routed experts (a NextN block)
     dmmv_q8_0_experts_down_wave: CudaPipeline,
+    fitq_rot_quant: CudaPipeline, // FITQ experts: input rotation + int8 quantization
+    fitq_experts_gu: CudaPipeline, // FITQ experts: routed gate/up tiles + Q8_0 shared expert
+    fitq_experts_down_prep: CudaPipeline, // FITQ experts: SwiGLU + down input rotation
+    fitq_experts_down_prep_w: CudaPipeline, // the same, one wave per slot (1024 gate/up rows)
+    fitq_experts_down: CudaPipeline, // FITQ experts: routed down tiles + Q8_0 shared down
+    fitq_experts_sum: CudaPipeline, // FITQ experts: output rotation + weighted sum
+    fitq_experts_grouped: CudaPipeline, // FITQ experts, prefill: 16 routes of one expert per block
     dmmv_q5k_experts: CudaPipeline, // batched gate/up or down over all experts
     dmmv_q6k_experts: CudaPipeline, // batched down (the 4 Q6_K layers of 35b-a3b)
     dmmv_iq4xs_experts: CudaPipeline, // IQ4_XS gate/up of unsloth dynamic quants
@@ -873,6 +887,125 @@ const mtp_qwen3_max_draft: u32 = 3;
 const mtp_qwen3_max_verify: u32 = mtp_qwen3_max_draft + 1;
 /// Most tokens a Qwen4 MoE verify batch runs through the decode wave kernels.
 const moe_verify_max_t: u32 = 8;
+/// Host copies for one ZINC_FITQ_CHECK comparison.
+const FitqCheck = struct {
+    x: []f32,
+    before: []f32,
+    routing: []u32,
+
+    fn deinit(self: *FitqCheck, a: std.mem.Allocator) void {
+        a.free(self.x);
+        a.free(self.before);
+        a.free(self.routing);
+    }
+};
+
+/// Row r of a Q8_0 matrix with K columns, dotted with x in fp64.
+fn q8RowDot(bytes: []const u8, r: usize, K: usize, x: []const f32) f64 {
+    const nb = K / 32;
+    const row = bytes[r * nb * 34 ..][0 .. nb * 34];
+    var acc: f64 = 0;
+    for (0..nb) |b| {
+        const blk = row[b * 34 ..][0..34];
+        const dh: f16 = @bitCast(std.mem.readInt(u16, blk[0..2], .little));
+        var part: f64 = 0;
+        for (0..32) |i| part += @as(f64, @floatFromInt(@as(i8, @bitCast(blk[2 + i])))) * x[b * 32 + i];
+        acc += @as(f64, @floatCast(dh)) * part;
+    }
+    return acc;
+}
+
+/// Tokens of the FITQ scratch for decode and verify rows.
+const fitq_max_t: u32 = moe_verify_max_t;
+
+/// Device scratch of the FITQ expert kernels for `cap` tokens: fitq_max_t
+/// for decode and verify, grown to a prompt chunk by grouped prefill.
+const FitqScratch = struct {
+    cap: u32,
+    xa: CudaBuffer, // int8 rotated FFN input [T, n_embd]
+    xs: CudaBuffer, // its scale pairs [T, 2]
+    yt_gu: CudaBuffer, // routed gate/up, rotated basis [T, n_used, 2 n_ff]
+    da: CudaBuffer, // int8 rotated down input [T, n_used, n_ff]
+    ds: CudaBuffer, // its scale pairs [T, n_used, 2]
+    yt_dn: CudaBuffer, // routed down, rotated basis [T, n_used, n_embd]
+    sh_act: CudaBuffer, // shared-expert SwiGLU [T, shexp_ff]
+    gs: CudaBuffer, // shared-expert gate logits [T]
+    sh_out: CudaBuffer, // gated shared-expert output [T, n_embd]
+    /// Waves splitting each tile row's K tiles in the decode gate/up and down
+    /// kernels (2, 4 or 8; a block holds 8 / ks tile rows, which must divide
+    /// the n_ff / 8 gate/up and n_embd / 16 down tile rows: the loader's
+    /// n_ff % 16 allows ks = 4 or 8). R9700, Qwen4 decode: 4 and 4 beat 8 and
+    /// 8 by 2.5% (any setting is bit-identical).
+    gu_ks: u32 = 4,
+    dn_ks: u32 = 4,
+
+    const names = [_][]const u8{ "xa", "xs", "yt_gu", "da", "ds", "yt_dn", "sh_act", "gs", "sh_out" };
+
+    fn bytes(d: anytype, T: u32) [names.len]usize {
+        const t: usize = T;
+        const nu: usize = d.n_experts_used;
+        const f4 = @sizeOf(f32);
+        return .{ t * d.n_embd, t * 2 * f4, t * nu * 2 * d.n_ff * f4, t * nu * d.n_ff, t * nu * 2 * f4, t * nu * d.n_embd * f4, t * d.shexp_ff * f4, t * f4, t * d.n_embd * f4 };
+    }
+
+    /// Check that every FITQ layer has the trunk tensors the kernels read
+    /// (moeWaveOk's Q8_0 shared expert, F32 router and gate) and allocate.
+    fn init(guard: anytype, fwd: *const ForwardCuda) !FitqScratch {
+        const d = fwd.d;
+        const model = fwd.model;
+        for (0..model.fitq.?.layers.len) |l| {
+            const L: u32 = @intCast(l);
+            const q8 = [_][]const u8{ "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight" };
+            for (q8) |name| {
+                const t = model.getLayer(L, name) orelse return fitqUnsupported(L, name);
+                if (t.info.type_ != .q8_0) return fitqUnsupported(L, name);
+            }
+            for ([_][]const u8{ "ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight" }) |name| {
+                const t = model.getLayer(L, name) orelse return fitqUnsupported(L, name);
+                if (t.info.type_ != .f32) return fitqUnsupported(L, name);
+            }
+        }
+        if (d.n_experts > 256 or d.n_experts_used > 32 or d.shexp_ff % 32 != 0) return fitqUnsupported(0, "router");
+        var self: FitqScratch = undefined;
+        self.cap = fitq_max_t;
+        self.gu_ks = 4;
+        self.dn_ks = 4;
+        const sizes = bytes(d, fitq_max_t);
+        inline for (names, 0..) |n, i| @field(self, n) = try guard.createBuffer(sizes[i]);
+        return self;
+    }
+
+    /// Reallocate for at least T tokens (contents are not kept).
+    fn ensure(self: *FitqScratch, ctx: anytype, d: anytype, T: u32) !void {
+        if (T <= self.cap) return;
+        var next: FitqScratch = undefined;
+        next.cap = T;
+        next.gu_ks = self.gu_ks;
+        next.dn_ks = self.dn_ks;
+        const sizes = bytes(d, T);
+        var made: usize = 0;
+        errdefer {
+            inline for (names, 0..) |n, i| {
+                if (i < made) buffer.freeBuffer(&@field(next, n));
+            }
+        }
+        inline for (names, 0..) |n, i| {
+            @field(next, n) = try buffer.createBuffer(ctx, sizes[i]);
+            made += 1;
+        }
+        self.deinit();
+        self.* = next;
+    }
+
+    fn deinit(self: *FitqScratch) void {
+        inline for (names) |n| buffer.freeBuffer(&@field(self, n));
+    }
+};
+
+fn fitqUnsupported(L: u32, name: []const u8) error{UnsupportedModel} {
+    log.err("FITQ experts need the GGUF's Q8_0 shared expert and F32 router (at most 256 experts, 32 used); layer {d} {s} does not fit", .{ L, name });
+    return error.UnsupportedModel;
+}
 /// Words of the expert table moe_router_topk writes for a grouped verify:
 /// a 4-word header, then 4 words per distinct expert (at most 8 per token).
 const moe_group_words: u32 = 4 + 4 * moe_verify_max_t * 8;
@@ -1518,6 +1651,10 @@ pub const ForwardCuda = struct {
     prompt_cache: ?PromptCache = null,
     /// Hyper-connection streams and PLE state; non-null only for Qwen4.
     q4: ?qwen4_cuda.State = null,
+    /// Scratch of the FITQ routed experts; non-null when the model has them.
+    fitq: ?FitqScratch = null,
+    /// FITQ layers left to compare with the CPU (ZINC_FITQ_CHECK).
+    fitq_check_left: u32 = 0,
 
     // Lazy fp16 weight cache for prefill GEMMs. Keyed by weight device-ptr.
     // On first prefill call, each Q4_K weight is dequanted to fp16 once and
@@ -1746,6 +1883,13 @@ pub const ForwardCuda = struct {
         pipes.dmmv_q4k_experts_down_wave_t = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_wave_t");
         pipes.dmmv_q8_0_experts_gu_wave = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_experts_gu_wave");
         pipes.dmmv_q8_0_experts_down_wave = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_experts_down_wave");
+        pipes.fitq_rot_quant = try init_guard.createPipeline(src.ptr, "fitq_rot_quant");
+        pipes.fitq_experts_gu = try init_guard.createPipeline(src.ptr, "fitq_experts_gu");
+        pipes.fitq_experts_down_prep = try init_guard.createPipeline(src.ptr, "fitq_experts_down_prep");
+        pipes.fitq_experts_down_prep_w = try init_guard.createPipeline(src.ptr, "fitq_experts_down_prep_w");
+        pipes.fitq_experts_down = try init_guard.createPipeline(src.ptr, "fitq_experts_down");
+        pipes.fitq_experts_sum = try init_guard.createPipeline(src.ptr, "fitq_experts_sum");
+        pipes.fitq_experts_grouped = try init_guard.createPipeline(src.ptr, "fitq_experts_grouped");
         pipes.dmmv_q5k_experts = try init_guard.createPipeline(src.ptr, "dmmv_q5k_experts");
         pipes.dmmv_q6k_experts = try init_guard.createPipeline(src.ptr, "dmmv_q6k_experts");
         pipes.dmmv_iq4xs_experts = try init_guard.createPipeline(src.ptr, "dmmv_iq4xs_experts");
@@ -2246,6 +2390,10 @@ pub const ForwardCuda = struct {
                 log.info("CUDA graph: off for Qwen4", .{});
             }
             log.info("Qwen4: {d} hyper-connection streams, batched prefill in chunks of {d}", .{ self.q4.?.layout.hc, qwen4_prefill_chunk });
+            if (model.fitq != null) {
+                self.fitq = try FitqScratch.init(&init_guard, &self);
+                if (envFlag("ZINC_FITQ_CHECK", false)) self.fitq_check_left = @intCast(model.fitq.?.layers.len);
+            }
             // Long-context decode attention splits each head's keys across blocks.
             if (kv_format == .f32 and d.head_dim <= 256 and d.head_dim % 4 == 0 and d.n_head / d.n_kv_head <= 8 and envFlag("ZINC_ATTN_SPLIT", true))
                 self.attn_split = try init_guard.createBuffer(@as(usize, d.n_head) * attn_max_splits * (d.head_dim + 2) * f4);
@@ -2266,6 +2414,7 @@ pub const ForwardCuda = struct {
         if (self.prompt_cache) |*cache| cache.deinit(a);
         if (self.mtp) |*state| state.deinit(a);
         if (self.q4) |*state| state.deinit(a);
+        if (self.fitq) |*scratch| scratch.deinit();
         if (self.lmq4) |*lq| lq.deinit();
         if (self.lmq4_sample) |*ls| ls.deinit(a);
         if (self.graph) |g| shim.cuda_graph_free(g);
@@ -4814,6 +4963,163 @@ pub const ForwardCuda = struct {
         self.submit(cmd);
     }
 
+    /// True when layer L's routed experts come from the FITQ file.
+    fn fitqLayer(self: *const ForwardCuda, L: u32) bool {
+        if (self.fitq == null) return false;
+        if (self.model.fitq) |*fq| return L < fq.layers.len;
+        return false;
+    }
+
+    /// ZINC_FITQ_CHECK=1: the first decode token's FITQ layers each compare
+    /// the MoE block's change to `hidden` with a CPU fp64 reference built
+    /// from the FITQ file (routed experts) and the GGUF (Q8_0 shared expert).
+    /// Returns the inputs to compare against, or null when not checking.
+    fn fitqCheckBegin(self: *ForwardCuda, L: u32) !?FitqCheck {
+        if (!self.fitqLayer(L) or self.fitq_check_left == 0) return null;
+        self.waitPending();
+        const d = self.d;
+        const a = self.allocator;
+        const c: FitqCheck = .{
+            .x = try a.alloc(f32, d.n_embd),
+            .before = try a.alloc(f32, d.n_embd),
+            .routing = try a.alloc(u32, 2 * d.n_experts_used),
+        };
+        buffer.download(self.ctx, &self.ffn_norm_buf, std.mem.sliceAsBytes(c.x));
+        buffer.download(self.ctx, &self.hidden, std.mem.sliceAsBytes(c.before));
+        buffer.download(self.ctx, &self.router_out_buf, std.mem.sliceAsBytes(c.routing));
+        return c;
+    }
+
+    fn fitqCheckEnd(self: *ForwardCuda, L: u32, c: *FitqCheck) !void {
+        defer c.deinit(self.allocator);
+        self.waitPending();
+        self.fitq_check_left -= 1;
+        const d = self.d;
+        const a = self.allocator;
+        const n = d.n_embd;
+        const after = try a.alloc(f32, n);
+        defer a.free(after);
+        buffer.download(self.ctx, &self.hidden, std.mem.sliceAsBytes(after));
+        const want = try a.alloc(f64, n);
+        defer a.free(want);
+        @memset(want, 0);
+        const ye = try a.alloc(f32, n);
+        defer a.free(ye);
+        const nu = d.n_experts_used;
+        for (0..nu) |e| {
+            try self.model.fitq.?.cpuExpert(L, c.routing[e], c.x, ye);
+            const w: f64 = @as(f32, @bitCast(c.routing[nu + e]));
+            for (want, ye) |*o, v| o.* += w * v;
+        }
+        // The Q8_0 shared expert, gated by sigmoid(gate_inp_shexp . x).
+        const sf = d.shexp_ff;
+        const gi = self.tensorBytes(self.model.getLayer(L, "ffn_gate_inp_shexp.weight").?);
+        var gate: f64 = 0;
+        for (0..n) |k| gate += @as(f64, @as(f32, @bitCast(std.mem.readInt(u32, gi[k * 4 ..][0..4], .little)))) * c.x[k];
+        gate = 1.0 / (1.0 + @exp(-gate));
+        const wg = self.tensorBytes(self.model.getLayer(L, "ffn_gate_shexp.weight").?);
+        const wu = self.tensorBytes(self.model.getLayer(L, "ffn_up_shexp.weight").?);
+        const act = try a.alloc(f32, sf);
+        defer a.free(act);
+        for (act, 0..) |*o, r| {
+            const g = q8RowDot(wg, r, n, c.x);
+            o.* = @floatCast(g / (1.0 + @exp(-g)) * q8RowDot(wu, r, n, c.x));
+        }
+        const wd = self.tensorBytes(self.model.getLayer(L, "ffn_down_shexp.weight").?);
+        for (want, 0..) |*o, r| o.* += gate * q8RowDot(wd, r, sf, act);
+        var dot: f64 = 0;
+        var na: f64 = 0;
+        var nb: f64 = 0;
+        var nd: f64 = 0;
+        for (0..n) |i| {
+            const got: f64 = @as(f64, after[i]) - c.before[i];
+            dot += got * want[i];
+            na += got * got;
+            nb += want[i] * want[i];
+            nd += (got - want[i]) * (got - want[i]);
+        }
+        log.info("FITQ check L{d}: cos {d:.6}, rel rms {d:.4} (|ref| {d:.4})", .{ L, dot / @sqrt(na * nb), @sqrt(nd / nb), @sqrt(nb) });
+    }
+
+    /// The GGUF bytes of a tensor, from the model's mapping.
+    fn tensorBytes(self: *ForwardCuda, t: *const LoadedTensor) []const u8 {
+        const off: usize = @intCast(self.model.gguf_file.tensor_data_offset + t.info.offset);
+        return self.model.mmap_data.?[off..][0..@intCast(t.info.sizeBytes())];
+    }
+
+    /// Layer L's FITQ routed experts for tokens t0 .. t0+T-1 of `x` (the FFN
+    /// input), `routing` (ids then weights per token) and `y` (summed into):
+    /// input rotation and int8 quantization, gate/up tiles, SwiGLU with the
+    /// down input rotation, down tiles, then each slot's output rotation in a
+    /// weighted sum. `with_shared` also runs the Q8_0 shared expert and its
+    /// sigmoid gate (moeWaveOk's layout). T <= fitq_max_t.
+    fn fitqExpertsDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, routing: *const CudaBuffer, y: *const CudaBuffer, t0: u32, T: u32, with_shared: bool) void {
+        std.debug.assert(T <= fitq_max_t);
+        const d = self.d;
+        const fl = &self.model.fitq.?.layers[L];
+        const sc = &self.fitq.?;
+        const n_used = d.n_experts_used;
+        const ef = d.n_ff;
+        const sf: u32 = if (with_shared) d.shexp_ff else 0;
+        const sh_gate = &self.layer(L, "ffn_gate_shexp.weight").gpu_buffer;
+        const sh_up = &self.layer(L, "ffn_up_shexp.weight").gpu_buffer;
+        const sh_gi = &self.layer(L, "ffn_gate_inp_shexp.weight").gpu_buffer;
+        const sh_down = &self.layer(L, "ffn_down_shexp.weight").gpu_buffer;
+        const rp = FitqRotPush{ .K = d.n_embd, .b = fl.gu_rot_in, .sign_off = fl.gu_sign_off, .t0 = t0 };
+        cmd.dispatch(&self.pipes.fitq_rot_quant, .{ 1, T, 1 }, .{ 256, 1, 1 }, &.{ x, &fl.buf, &sc.xa, &sc.xs }, &rp, @sizeOf(FitqRotPush), 0);
+        const gp = FitqGuPush{ .N = 2 * ef, .K = d.n_embd, .n_used = n_used, .sh_rows = sf, .t0 = t0, .ks = sc.gu_ks };
+        const gu_blocks = n_used * (2 * ef / 16) * sc.gu_ks / 8 + (if (with_shared) ceilDiv(sf + 1, 8) else 0);
+        cmd.dispatch(&self.pipes.fitq_experts_gu, .{ gu_blocks, T, 1 }, .{ 256, 1, 1 }, &.{ &fl.buf, &sc.xa, &sc.xs, &sc.yt_gu, routing, x, sh_gate, sh_up, sh_gi, &sc.sh_act, &sc.gs }, &gp, @sizeOf(FitqGuPush), 0);
+        self.fitqPrepDispatch(cmd, L, routing, t0, T);
+        const dp = FitqDownPush{ .N = d.n_embd, .K = ef, .n_used = n_used, .sh_K = sf, .t0 = t0, .ks = sc.dn_ks };
+        const dn_blocks = n_used * (d.n_embd / 16) * sc.dn_ks / 8 + (if (with_shared) d.n_embd / 8 else 0);
+        cmd.dispatch(&self.pipes.fitq_experts_down, .{ dn_blocks, T, 1 }, .{ 256, 1, 1 }, &.{ &fl.buf, &sc.da, &sc.ds, &sc.yt_dn, routing, &sc.sh_act, sh_down, &sc.gs, &sc.sh_out }, &dp, @sizeOf(FitqDownPush), 0);
+        const sp = FitqSumPush{ .N = d.n_embd, .n_used = n_used, .b = fl.dn_rot_out, .has_sh = @intFromBool(with_shared), .t0 = t0 };
+        cmd.dispatch(&self.pipes.fitq_experts_sum, .{ d.n_embd / 128, T, 1 }, .{ 256, 1, 1 }, &.{ &fl.buf, &sc.yt_dn, routing, &sc.sh_out, y }, &sp, @sizeOf(FitqSumPush), 0);
+    }
+
+    /// SwiGLU between the gate/up and down tiles of layer L's routed slots:
+    /// one wave per slot for Qwen4's shapes (all in registers), otherwise one
+    /// block per slot.
+    fn fitqPrepDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, routing: *const CudaBuffer, t0: u32, T: u32) void {
+        const d = self.d;
+        const fl = &self.model.fitq.?.layers[L];
+        const sc = &self.fitq.?;
+        const n_used = d.n_experts_used;
+        const pp = FitqPrepPush{ .N_gu = 2 * d.n_ff, .K_dn = d.n_ff, .n_used = n_used, .b_out = fl.gu_rot_out, .b_in = fl.dn_rot_in, .t0 = t0 };
+        const bufs = [_]*const CudaBuffer{ &fl.buf, &sc.yt_gu, routing, &sc.da, &sc.ds };
+        if (d.n_ff == 512 and fl.gu_rot_out <= 512 and fl.dn_rot_in <= 512) {
+            // Decode and verify rows spread their few slots over CUs.
+            const waves: u32 = if (T <= fitq_max_t) 1 else 8;
+            cmd.dispatch(&self.pipes.fitq_experts_down_prep_w, .{ ceilDiv(n_used, waves), T, 1 }, .{ 32 * waves, 1, 1 }, &bufs, &pp, @sizeOf(FitqPrepPush), 0);
+        } else {
+            cmd.dispatch(&self.pipes.fitq_experts_down_prep, .{ n_used, T, 1 }, .{ 256, 1, 1 }, &bufs, &pp, @sizeOf(FitqPrepPush), 0);
+        }
+    }
+
+    /// Layer L's FITQ routed experts for a prompt of T tokens, summed into
+    /// `b.hidden` (no shared expert): the routes are padded into 16-route
+    /// tiles per expert, and each weight tile is decoded once per tile.
+    fn fitqGroupedDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, T: u32, b: *BatchScratch) void {
+        const d = self.d;
+        const fl = &self.model.fitq.?.layers[L];
+        const sc = &self.fitq.?;
+        const n_used = d.n_experts_used;
+        const ef = d.n_ff;
+        const max_pos = T * n_used + 16 * d.n_experts;
+        const bo = BuildOrderPadPush{ .T = T, .n_used = n_used, .n_experts = d.n_experts, .routing_stride = 2 * n_used, .max_pos = max_pos };
+        cmd.dispatch(&self.pipes.build_expert_order_padded_16, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &.{ &b.router_table_e, &b.padded_order, &b.tile_expert }, &bo, @sizeOf(BuildOrderPadPush), 0);
+        const rp = FitqRotPush{ .K = d.n_embd, .b = fl.gu_rot_in, .sign_off = fl.gu_sign_off, .t0 = 0 };
+        cmd.dispatch(&self.pipes.fitq_rot_quant, .{ 1, T, 1 }, .{ 256, 1, 1 }, &.{ &b.ffn_norm, &fl.buf, &sc.xa, &sc.xs }, &rp, @sizeOf(FitqRotPush), 0);
+        const gp = FitqGroupPush{ .N = 2 * ef, .K = d.n_embd, .n_used = n_used, .per_route = 0, .down = 0 };
+        cmd.dispatch(&self.pipes.fitq_experts_grouped, .{ ceilDiv(2 * ef, 128), max_pos / 16, 1 }, .{ 256, 1, 1 }, &.{ &fl.buf, &sc.xa, &sc.xs, &sc.yt_gu, &b.padded_order, &b.tile_expert }, &gp, @sizeOf(FitqGroupPush), 0);
+        self.fitqPrepDispatch(cmd, L, &b.router_table_e, 0, T);
+        const dp = FitqGroupPush{ .N = d.n_embd, .K = ef, .n_used = n_used, .per_route = 1, .down = 1 };
+        cmd.dispatch(&self.pipes.fitq_experts_grouped, .{ ceilDiv(d.n_embd, 128), max_pos / 16, 1 }, .{ 256, 1, 1 }, &.{ &fl.buf, &sc.da, &sc.ds, &sc.yt_dn, &b.padded_order, &b.tile_expert }, &dp, @sizeOf(FitqGroupPush), 0);
+        const sp = FitqSumPush{ .N = d.n_embd, .n_used = n_used, .b = fl.dn_rot_out, .has_sh = 0, .t0 = 0 };
+        cmd.dispatch(&self.pipes.fitq_experts_sum, .{ d.n_embd / 128, T, 1 }, .{ 256, 1, 1 }, &.{ &fl.buf, &sc.yt_dn, &b.router_table_e, &sc.sh_out, &b.hidden }, &sp, @sizeOf(FitqSumPush), 0);
+    }
+
     /// Qwen4 decode runs the routed and shared experts in two wave-per-row
     /// launches; see dmmv_q4k_experts_gu_wave. The shared expert must be Q8_0
     /// and as wide as a routed expert.
@@ -4860,6 +5166,7 @@ pub const ForwardCuda = struct {
     /// weights are F32 (handled by dmmv_f32_batched). qwen36-35b-a3b is all-supported
     /// (Q4_K/Q5_K/Q6_K experts, F32 router); a future unsupported quant falls back.
     fn moeBatchedSupported(self: *ForwardCuda, L: u32) bool {
+        if (self.fitqLayer(L)) return true;
         const wge = self.layer(L, "ffn_gate_exps.weight");
         const wue = self.layer(L, "ffn_up_exps.weight");
         const wde = self.layer(L, "ffn_down_exps.weight");
@@ -4899,6 +5206,27 @@ pub const ForwardCuda = struct {
         var cmd = try command.beginCommand(ctx);
         // --- Router: batched rms_norm → F32 logits → per-token top-k softmax. -----
         _ = self.blockInputPrefill(&cmd, L, "post_attention_norm.weight", .ffn, T, b, &b.ffn_norm, false);
+        // FITQ routed experts. A verify's rows take decode's fused router and
+        // per-token launches with the shared expert; a prompt takes the GEMM
+        // router, the expert-grouped FITQ launches and the dense shared expert.
+        if (self.fitqLayer(L)) {
+            if (T <= moe_verify_max_t) {
+                const rp = RouterTopkPush{ .n_experts = d.n_experts, .K = d.n_embd, .k = n_used, .group_t = 0 };
+                cmd.dispatch(&self.pipes.moe_router_topk, .{ ceilDiv(d.n_experts, 4), T, 1 }, .{ 128, 1, 1 }, &.{ &wrouter.gpu_buffer, &b.ffn_norm, &b.router_logits_e, &b.router_table_e, &self.router_done_buf, &self.moe_group_buf }, &rp, @sizeOf(RouterTopkPush), 0);
+                self.fitqExpertsDispatch(&cmd, L, &b.ffn_norm, &b.router_table_e, &b.hidden, 0, T, true);
+                self.blockOutputPrefill(&cmd, T, b);
+                self.submit(cmd);
+                return;
+            }
+            try self.fitq.?.ensure(ctx, d, T);
+            self.beginAct16Scope();
+            self.gemmDispatchPrefill(&cmd, wrouter, &b.ffn_norm, &b.router_logits_e, d.n_experts, d.n_embd, T);
+            const tk = TopkPush{ .n_experts = d.n_experts, .k = n_used };
+            cmd.dispatch(&self.pipes.softmax_topk_batched, .{ T, 1, 1 }, .{ 64, 1, 1 }, &.{ &b.router_logits_e, &b.router_table_e }, &tk, @sizeOf(TopkPush), 0);
+            self.fitqGroupedDispatch(&cmd, L, T, b);
+            self.moeSharedPrefill(cmd, L, T, b);
+            return;
+        }
         // A few tokens (a speculative verify) run decode's router and wave
         // kernels with a token grid dimension: three launches, and each token's
         // result is bit-identical to a decode step's. ZINC_MOE_WAVE_BATCH=0
@@ -5102,6 +5430,18 @@ pub const ForwardCuda = struct {
         const ma = MoeAccBatchPush{ .N = d.n_embd, .n_used = n_used, .src_stride = d.n_embd, .a_tok_stride = d.n_embd, .b_tok_stride = n_used * d.n_embd, .routing_stride = rt_stride };
         cmd.dispatch(&self.pipes.moe_weighted_acc_batched, .{ ceilDiv(d.n_embd, 64), T, 1 }, .{ 64, 1, 1 }, &.{ &b.hidden, &b.down_e, &b.router_table_e }, &ma, @sizeOf(MoeAccBatchPush), 0);
 
+        self.moeSharedPrefill(cmd, L, T, b);
+    }
+
+    /// The tail of moeFfnBlockBatched: the shared expert (dense GEMMs) gated
+    /// by sigmoid(W_gi . x), added to `b.hidden`, then the block output; ends
+    /// the act16 scope the router opened and submits `cmd_in`.
+    fn moeSharedPrefill(self: *ForwardCuda, cmd_in: command.CudaCommand, L: u32, T: u32, b: *BatchScratch) void {
+        var cmd = cmd_in;
+        const d = self.d;
+        const n_used = d.n_experts_used;
+        const sf = d.shexp_ff;
+        const rt_stride = 2 * n_used;
         // --- Shared expert: gate/up (dense GEMM) → SwiGLU → down, sigmoid-gated. ---
         const wgs = self.layer(L, "ffn_gate_shexp.weight");
         const wus = self.layer(L, "ffn_up_shexp.weight");
@@ -7291,10 +7631,11 @@ pub const ForwardCuda = struct {
         const gate_pipe = self.expertsPipe(wge.info.type_);
         const up_pipe = self.expertsPipe(wue.info.type_);
         const down_pipe = self.expertsPipe(wde.info.type_);
-        const wave = self.moeWaveOk(L);
-        // The wave kernels also read the expert ids on the GPU.
-        const batched_experts = wave or (gate_pipe != null and up_pipe != null and down_pipe != null);
-        const fused_router = wave and self.moeFusedRouterOk(L);
+        const fitq_layer = self.fitqLayer(L);
+        const wave = !fitq_layer and self.moeWaveOk(L);
+        // The wave and FITQ kernels also read the expert ids on the GPU.
+        const batched_experts = fitq_layer or wave or (gate_pipe != null and up_pipe != null and down_pipe != null);
+        const fused_router = (wave or fitq_layer) and self.moeFusedRouterOk(L);
 
         // --- Router: rms_norm → logits → top-k softmax. -----------------------
         {
@@ -7354,12 +7695,15 @@ pub const ForwardCuda = struct {
         }
 
         // --- Routed experts → SwiGLU → down, slot-major into down_buf.
+        var fitq_check = try self.fitqCheckBegin(L);
         {
             var cmd = try command.beginCommand(ctx);
             // Qwen4: one launch for the routed and shared experts' gate, up and
             // SwiGLU (and the shared gate scalar), one for their down
             // projections, routing weights and sigmoid gate, summed into hidden.
-            if (wave) {
+            if (fitq_layer) {
+                self.fitqExpertsDispatch(&cmd, L, &self.ffn_norm_buf, &self.router_out_buf, &self.hidden, 0, 1, true);
+            } else if (wave) {
                 const gp = ExpertsWavePush{ .M = ef, .K = d.n_embd, .slice_a = gate_slice, .slice_b = up_slice, .n_used = n_used, .sh_rows = ef };
                 const wp = self.moeWavePipes(L);
                 cmd.dispatch(wp.gu, .{ ceilDiv(n_used * ef + ef + 1, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &wge.gpu_buffer, &wue.gpu_buffer, &self.ffn_norm_buf, &self.swiglu_buf, &self.router_out_buf, &self.layer(L, "ffn_gate_shexp.weight").gpu_buffer, &self.layer(L, "ffn_up_shexp.weight").gpu_buffer, &self.layer(L, "ffn_gate_inp_shexp.weight").gpu_buffer, &self.gate_scalar_buf }, &gp, @sizeOf(ExpertsWavePush), 0);
@@ -7395,16 +7739,18 @@ pub const ForwardCuda = struct {
                 }
             }
             // weighted combine of the k slot outputs into hidden (the wave
-            // path's down launch already did it).
-            if (!wave) {
+            // and FITQ paths' last launch already did it).
+            if (!wave and !fitq_layer) {
                 const ma = MoeAccPush{ .N = d.n_embd, .n_used = n_used, .src_stride = d.n_embd };
                 cmd.dispatch(&self.pipes.moe_weighted_acc, .{ ceilDiv(d.n_embd, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &self.hidden, &self.down_buf, &self.router_out_buf }, &ma, @sizeOf(MoeAccPush), 0);
             }
             self.submit(cmd);
         }
 
+        if (fitq_check) |*c| try self.fitqCheckEnd(L, c);
+
         // --- Shared expert: gate/up/SwiGLU/down, scaled by sigmoid(gate logit).
-        if (wave) {
+        if (wave or fitq_layer) {
             var cmd = try command.beginCommand(ctx);
             self.blockOutputDispatch(&cmd);
             self.submit(cmd);
