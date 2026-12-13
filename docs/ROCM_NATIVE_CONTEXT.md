@@ -8,7 +8,8 @@ the largest capacity the engine could allocate.
 
 The opt-in ROCm Qwen cache format `ZINC_KV_CACHE=q8` stores 32 values with one
 FP32 scale in each 36-byte block. It changes the runtime KV representation;
-the GGUF file and weight quantization stay the same. F32 remains the default.
+the GGUF file and weight quantization stay the same. F32 remains the default,
+except for Qwen4 contexts past 131,072 tokens, including its 262,144-token default.
 It supports a single request slot and head dimensions divisible by 32, on the
 Qwen 3.5 and 3.8 hybrids and on [Qwen4 35B-A3B](#qwen4-35b-a3b). CUDA hardware,
 other model families, and multi-slot Q8 serving are outside this validation.
@@ -274,6 +275,28 @@ Those positions stay below 2,051. Against llama.cpp running the same Q4_K_M
 GGUF with its F16 cache, at positions 8,192–16,383 of one 16,384-token wiki
 chunk, where QSA is active: F32 0.0185 ± 0.0007 and Q8 0.0191 ± 0.0008, same
 top token 95.20% and 95.18%.
+
+Deep in a long prompt, Q8 against F32 directly: KL(F32 ‖ Q8) over the 2,048
+positions after a 2,048- or 116,000-token prefix of each corpus, at
+`-c 131072` with drafting and the prompt cache off. The NLL difference is Q8
+minus F32 on the real next token. A control comparing F32 with itself gives
+exactly 0.
+
+| Corpus                   |  Prefix | Mean KLD        | Same top | NLL difference   |
+| ------------------------ | ------: | --------------- | -------: | ---------------- |
+| Wiki text                |   2,048 | 0.0096 ± 0.0006 |   96.19% | +0.0044 ± 0.0033 |
+| Wiki text                | 116,000 | 0.0075 ± 0.0004 |   96.24% | −0.0044 ± 0.0031 |
+| Coding-agent transcripts |   2,048 | 0.0064 ± 0.0005 |   97.85% | +0.0026 ± 0.0025 |
+| Coding-agent transcripts | 116,000 | 0.0039 ± 0.0006 |   99.07% | −0.0045 ± 0.0024 |
+| ZINC's Zig code          |   2,048 | 0.0028 ± 0.0004 |   99.37% | −0.0019 ± 0.0018 |
+| ZINC's Zig code          | 116,000 | 0.0004 ± 0.0001 |   99.95% | −0.0007 ± 0.0010 |
+
+No NLL difference is more than two standard errors from zero. KLD is lower
+deep in each corpus partly because the model is more confident there
+(perplexity falls from 7.9 to 3.2 on wiki text), so this shows that Q8's
+effect on the output does not grow with depth, not that its cache error
+shrinks. Past 2,051 tokens QSA attends to at most 2,048 keys, which bounds how
+much cache error reaches any token.
 
 ### MTP with the Q8 cache
 

@@ -15,6 +15,14 @@ pub const Format = enum {
         return std.meta.stringToEnum(Format, value) orelse error.InvalidKvCacheFormat;
     }
 
+    /// The format a run uses: `raw` (ZINC_KV_CACHE) when set; otherwise Q8
+    /// for a ROCm Qwen4 context past `qwen4_f32_max_context`, else F32.
+    /// `qwen4_rocm`: the model is Qwen4 and the backend is ROCm.
+    pub fn resolve(raw: ?[]const u8, qwen4_rocm: bool, max_ctx: u32) !Format {
+        if (raw != null) return parse(raw);
+        return if (qwen4_rocm and max_ctx > qwen4_f32_max_context) .q8 else .f32;
+    }
+
     /// Checked bytes per token's K or V row, including Q8 scales.
     pub fn rowBytes(self: Format, dimensions: u32) !usize {
         if (dimensions == 0) return error.InvalidKvDimensions;
@@ -31,10 +39,27 @@ pub const Format = enum {
     }
 };
 
+/// The largest Qwen4 context that keeps the F32 cache by default. Qwen4 has 11
+/// attention layers (10 plus the MTP block): F32 K and V take 5.5 GiB at
+/// 131,072 tokens and 11 GiB at 262,144, which does not fit beside the weights
+/// on a 32 GB card, where Q8 takes 3.1 GiB. F32 decodes about 2% faster, so
+/// contexts that fit it keep it.
+pub const qwen4_f32_max_context: u32 = 131072;
+
 test "KV accounting includes scales at full native context" {
     try std.testing.expectEqual(@as(usize, 4 * 1024 * 1024 * 1024), 32 * try Format.f32.bytes(32768, 1024));
     try std.testing.expectEqual(@as(usize, 32 * 1024 * 1024 * 1024), 32 * try Format.f32.bytes(262144, 1024));
     try std.testing.expectEqual(@as(usize, 9 * 1024 * 1024 * 1024), 32 * try Format.q8.bytes(262144, 1024));
+}
+
+test "ROCm Qwen4 defaults to the Q8 cache only past 131,072 tokens" {
+    try std.testing.expectEqual(Format.q8, try Format.resolve(null, true, 262144));
+    try std.testing.expectEqual(Format.f32, try Format.resolve(null, true, 131072));
+    try std.testing.expectEqual(Format.f32, try Format.resolve(null, false, 262144));
+    // An explicit ZINC_KV_CACHE wins in both directions.
+    try std.testing.expectEqual(Format.f32, try Format.resolve("f32", true, 262144));
+    try std.testing.expectEqual(Format.q8, try Format.resolve("q8", true, 65536));
+    try std.testing.expectError(error.InvalidKvCacheFormat, Format.resolve("q4", true, 262144));
 }
 
 test "KV format rejects unsupported names, misalignment and overflow" {

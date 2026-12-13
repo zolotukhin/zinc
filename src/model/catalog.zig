@@ -303,10 +303,14 @@ pub const entries = [_]CatalogEntry{
         // The merged file, as llama-gguf-split --merge writes it.
         .sha256 = "ba9bb68792a0fbe7217234c00dd7b81bd7254da29b19d282a0641cffbbf163a0",
         .size_bytes = 32_897_838_240,
-        // Peak with the MTP sidecar at the default context, measured on the R9700.
+        // On the R9700 with the MTP sidecar at the default context: 28.2 GiB
+        // after loading, then the prefill F16 weight cache takes free memory
+        // up to a 31.55 GiB peak.
         .required_vram_bytes = 31 * 1024 * 1024 * 1024,
-        // Hermes Agent needs 64,000 tokens; a 59K-token prompt peaks at 30.5 GiB.
-        .default_context_length = 65536,
+        // The model's own window is 1,048,576 tokens. 262,144 fits one 32 GB
+        // card with the Q8 cache (kv_storage.qwen4_f32_max_context); three
+        // planted codes in a 257,999-token prompt were all recalled.
+        .default_context_length = 262144,
         .recommended_for_chat = true,
         .thinking_stable = true,
         .status = .supported,
@@ -336,9 +340,12 @@ pub const entries = [_]CatalogEntry{
         // block is inside the model, so there is no sidecar.
         .sha256 = "4470edc1c0ee69b4be6e529f7a4b11a1e9dc8db9761c2c51a6de0325dd02fde6",
         .size_bytes = 35_184_586_912,
-        // A 65,299-token prompt at the default context peaked at 31.52 GiB.
+        // At the default context (Q8 KV), 27.8 GiB is held after loading, and
+        // a 257,999-token prompt recalled three planted passphrases and
+        // peaked at 31.59 GiB; most of the peak is the elastic F16 weight
+        // cache. At 65,536 tokens (F32 KV) a 65,299-token prompt peaked at 31.52.
         .required_vram_bytes = 31 * 1024 * 1024 * 1024 + 512 * 1024 * 1024,
-        .default_context_length = 65536,
+        .default_context_length = 262144,
         .recommended_for_chat = false,
         .thinking_stable = true,
         .status = .supported,
@@ -382,9 +389,12 @@ pub const entries = [_]CatalogEntry{
         // block is inside the model, so there is no sidecar.
         .sha256 = "1b2d9c19ebd01d0574cf1f98ab1c5f835e88f3fecf341bac3da39a89af3b1c76",
         .size_bytes = 35_184_586_784,
-        // A 65,308-token prompt at the default context peaked at 31.55 GiB.
+        // At the default context (Q8 KV), 27.8 GiB is held after loading, and
+        // a 257,999-token prompt recalled three planted passphrases and
+        // peaked at 31.60 GiB; most of the peak is the elastic F16 weight
+        // cache. At 65,536 tokens (F32 KV) a 65,308-token prompt peaked at 31.55.
         .required_vram_bytes = 31 * 1024 * 1024 * 1024 + 576 * 1024 * 1024,
-        .default_context_length = 65536,
+        .default_context_length = 262144,
         .recommended_for_chat = false,
         .thinking_stable = true,
         .status = .supported,
@@ -903,7 +913,7 @@ test "Qwen4 35B-A3B is a ROCm-qualified split download with an MTP sidecar" {
     for ([_]CatalogBackend{ .vulkan, .metal, .cuda }) |backend|
         try std.testing.expect(!supportsBackend(entry.*, backend));
     try std.testing.expect(!supportsProfileForBackend(entry.*, "amd-rdna4-16gb", .rocm));
-    try std.testing.expectEqual(@as(?u32, 65536), nativeDefaultContext(entry.*));
+    try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(entry.*));
     try std.testing.expectEqual(@as(usize, 3), entry.split_parts.len);
     try std.testing.expectEqualStrings(entry.split_parts[0].url, entry.download_url);
     for (entry.split_parts, 1..) |part, i| {
@@ -937,7 +947,7 @@ test "community Qwen4 and Inkling fine-tunes are ROCm-only and not recommended" 
     // The Q4_0 Inkling stays qualified on Vulkan.
     try std.testing.expect(supportsBackend(find("inkling-2-mini-q4-0").?.*, .vulkan));
     for ([_]*const CatalogEntry{ abliterated, swift }) |entry| {
-        try std.testing.expectEqual(@as(?u32, 65536), nativeDefaultContext(entry.*));
+        try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(entry.*));
         try std.testing.expectEqual(@as(usize, 2), entry.split_parts.len);
         try std.testing.expectEqualStrings(entry.split_parts[0].url, entry.download_url);
         var parts_total: u64 = 0;
