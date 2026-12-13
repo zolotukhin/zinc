@@ -364,12 +364,14 @@ fn isPow2(x: u64) bool {
     return x != 0 and (x & (x - 1)) == 0;
 }
 
-fn alignUp(x: u64) u64 {
-    return (x + alignment - 1) / alignment * alignment;
+/// Round up to the part alignment; null when that overflows u64.
+fn alignUp(x: u64) ?u64 {
+    const y = std.math.add(u64, x, alignment - 1) catch return null;
+    return y / alignment * alignment;
 }
 
 fn ceilDiv(a: u64, b: u64) u64 {
-    return (a + b - 1) / b;
+    return a / b + @intFromBool(a % b != 0);
 }
 
 fn mulChecked(a: u64, b: u64) ?u64 {
@@ -542,7 +544,8 @@ pub const File = struct {
         while (text_len > 0 and raw[text_len - 1] == ' ') text_len -= 1;
         const text = raw[0..text_len];
         if (text_len == 0 or text[text_len - 1] != '}') return refuse(diag, "header: JSON text does not end with '}}'", .{});
-        if (alignUp(prefix_len + text_len) - prefix_len != h) return refuse(diag, "header: padding is not minimal", .{});
+        // text_len is the length of bytes in memory, so the sum cannot overflow.
+        if (alignUp(prefix_len + text_len).? - prefix_len != h) return refuse(diag, "header: padding is not minimal", .{});
         if (!std.unicode.utf8ValidateSlice(text)) return refuse(diag, "header: not UTF-8", .{});
 
         const root = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{ .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
@@ -646,7 +649,8 @@ pub const File = struct {
         var first = true;
         for (records) |r| {
             for (r.parts) |np| {
-                const want = if (first) 0 else alignUp(expect);
+                const want = if (first) 0 else alignUp(expect) orelse
+                    return refuse(diag, "tensors['{s}'].parts['{s}']: out of range", .{ r.name, np.name });
                 if (np.part.offset != want)
                     return refuse(diag, "tensors['{s}'].parts['{s}']: offset {d}, expected {d}", .{ r.name, np.name, np.part.offset, want });
                 if (np.part.nbytes == 0) return refuse(diag, "tensors['{s}'].parts['{s}']: empty part", .{ r.name, np.name });
@@ -704,7 +708,10 @@ pub const File = struct {
     /// Return the bytes of one part.
     /// @param bytes The whole file (for example a mapping of it).
     /// @param p A part of one of this file's records.
+    /// `bytes` must be the whole file that `parse` read: `parse` refused any
+    /// part that ends beyond `file_size`, so every part slice is in bounds.
     pub fn partBytes(self: *const File, bytes: []const u8, p: Part) []const u8 {
+        std.debug.assert(bytes.len == self.file_size);
         const start: usize = @intCast(self.payload_offset + p.offset);
         return bytes[start..][0..@intCast(p.nbytes)];
     }
@@ -753,6 +760,7 @@ pub const File = struct {
             const n = r.shape[0];
             if (n % 32 == 0) continue;
             const raw = self.partBytes(bytes, p);
+            // parse sized this part as 4 * ceil(n / 32) bytes with n >= 1: at least one word.
             const last = std.mem.readInt(u32, raw[raw.len - 4 ..][0..4], .little);
             if (last >> @intCast(n % 32) != 0) return refuse(diag, "tensors['{s}']: non-zero unused sign bits", .{r.name});
         }
@@ -960,21 +968,21 @@ fn checkShapeAndSizes(r: *Record, diag: ?*Diagnostic) Error!void {
             } else {
                 try wantPart(r, r.bytes, "u8", mulChecked(N, K), diag);
             }
-            try wantPart(r, r.s_row, "s_row", 2 * N, diag);
+            try wantPart(r, r.s_row, "s_row", mulChecked(N, 2), diag);
             if (r.rot_out > 1) {
                 try wantPart(r, r.out_signs, "out_signs", 4 * ceilDiv(N, 32), diag);
             } else if (r.out_signs != null) return refuse(diag, "tensors['{s}'].parts['out_signs']: present with rot_out 1", .{r.name});
         },
         .int8row => {
             if (r.shape.len != 2 or r.shape[0] == 0 or r.shape[1] == 0) return refuse(diag, "tensors['{s}'].shape: not [R, d]", .{r.name});
-            try wantPart(r, r.scale, "scale", 2 * r.shape[0], diag);
+            try wantPart(r, r.scale, "scale", mulChecked(r.shape[0], 2), diag);
             try wantPart(r, r.bytes, "u8", mulChecked(r.shape[0], r.shape[1]), diag);
         },
         .packedrow => {
             if (r.shape.len != 2 or r.shape[0] == 0 or r.shape[1] == 0 or r.shape[1] % 32 != 0)
                 return refuse(diag, "tensors['{s}'].shape: not [R, d] with d a positive multiple of 32", .{r.name});
             if (r.shape[1] > std.math.maxInt(u32)) return refuse(diag, "tensors['{s}'].shape: row too wide", .{r.name});
-            try wantPart(r, r.scale, "scale", 2 * r.shape[0], diag);
+            try wantPart(r, r.scale, "scale", mulChecked(r.shape[0], 2), diag);
             const stride = rowStrideWords(r.code.?, @intCast(r.shape[1]));
             try wantPart(r, r.streams, "streams", if (mulChecked(r.shape[0], stride)) |w| mulChecked(w, 4) else null, diag);
         },
@@ -1045,17 +1053,25 @@ pub fn decodeRotated(file: *const File, r: *const Record, bytes: []const u8, out
     const srow = file.partBytes(bytes, r.s_row.?);
     switch (r.kind) {
         .@"packed" => {
+            // Decode tile by tile straight into `out`: no scratch beyond one tile.
             const streams = file.partBytes(bytes, r.streams.?);
             const code = r.code.?;
-            var q: [16 * 16384]u8 = undefined;
-            std.debug.assert(K <= 16384);
+            const W = code.params().W;
+            const tiles = K / 16;
+            var words: [48]u32 = undefined;
+            var tile: [256]u8 = undefined;
             var i: u64 = 0;
             while (i < N / 16) : (i += 1) {
-                decodePackedTileRow(r, streams, i, q[0..@intCast(16 * K)]);
-                for (0..16) |rr| {
-                    const row = i * 16 + rr;
-                    const s = f16ToF32(std.mem.readInt(u16, srow[@intCast(row * 2)..][0..2], .little));
-                    for (0..@intCast(K)) |c| out[@intCast(row * K + c)] = rotatedValue(code, q[rr * K + c], r.unit, s);
+                var s: [16]f32 = undefined;
+                for (&s, 0..) |*v, rr| v.* = f16ToF32(std.mem.readInt(u16, srow[@intCast((i * 16 + rr) * 2)..][0..2], .little));
+                var j: u64 = 0;
+                while (j < tiles) : (j += 1) {
+                    loadWords(streams, @intCast((i * tiles + j) * W), words[0..W]);
+                    decodeRing(code, words[0..W], 256, &tile);
+                    for (0..16) |rr| {
+                        const row = out[@intCast((i * 16 + rr) * K + j * 16)..][0..16];
+                        for (row, tile[rr * 16 ..][0..16]) |*o, q| o.* = rotatedValue(code, q, r.unit, s[rr]);
+                    }
                 }
             }
         },
