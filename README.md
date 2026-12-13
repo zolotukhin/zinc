@@ -34,7 +34,7 @@ and 171–198 tok/s with each engine's MTP head drafting 3 tokens to llama.cpp's
 llama.cpp's, so the [benchmarks](https://zolotukhin.ai/zinc/benchmarks/#rdna-rocm)
 give those drafting-on rows no ratio.
 
-Qwen4 runs on the [ZINC 0.3.0 ROCm archive](#install-stable-linux) and on
+Qwen4 runs on the [ZINC 0.3.1 ROCm archive](#install-stable-linux) and on
 source builds with `-Dbackend=rocm`. The managed download is 34.9 GB: three
 upstream parts merged into one GGUF as they arrive, plus the 2 GB MTP block.
 
@@ -54,7 +54,7 @@ with **Inkling 2 Mini Q4_0**. It was tested on the RX 9070 XT and the Radeon AI
 PRO R9700 at 4,096 tokens on ROCm and Vulkan. ROCm had higher decode throughput
 on both cards. [AMD benchmarks and setup](https://zolotukhin.ai/blog/2026-11-26-inkling-2-mini-amd-rx-9070-xt-radeon-ai-pro-r9700-benchmarks/).
 
-Install [ZINC v0.3.0 for Linux](#install-stable-linux) and pull the managed checkpoint.
+Install [ZINC v0.3.1 for Linux](#install-stable-linux) and pull the managed checkpoint.
 
 ```bash
 zinc model pull inkling-2-mini-q4-0
@@ -89,23 +89,22 @@ Setting up through a terminal agent? Use the [headless install and verification 
 For published archives, runtime requirements and verified installation/rollback,
 see [binary releases](https://zolotukhin.ai/zinc/docs/getting-started/) and
 [GitHub Releases](https://github.com/zolotukhin/zinc/releases).
-[Linux 0.3.0](https://github.com/zolotukhin/zinc/releases/tag/v0.3.0)
-is available for HIP/ROCm on AMD. It has no Vulkan archive: on Intel Arc, and
-for the legacy Vulkan path on AMD, install 0.2.0 (below).
-The 0.3.0 binary passed the R9700 HIP profile on ROCm 10.2.0 and a clean
-install from the published release.
-[Release validation](https://github.com/zolotukhin/zinc/releases/download/v0.3.0/validation.json).
+[Linux 0.3.1](https://github.com/zolotukhin/zinc/releases/tag/v0.3.1)
+is available for HIP/ROCm on AMD and for Vulkan. Both binaries passed their
+R9700 profiles, HIP on ROCm 10.2.0 and Vulkan on RADV, and a clean install
+from the published release. No Intel hardware checked 0.3.1 (below).
+[Release validation](https://github.com/zolotukhin/zinc/releases/download/v0.3.1/validation.json).
 For AMD RDNA, use HIP/ROCm. Install the published Linux release without a
 source checkout:
 
 ```bash
-curl -fL https://github.com/zolotukhin/zinc/releases/download/v0.3.0/install.sh -o install.sh
+curl -fL https://github.com/zolotukhin/zinc/releases/download/v0.3.1/install.sh -o install.sh
 ```
 
 Inspect the downloaded script, then install and add the command to PATH:
 
 ```bash
-ZINC_VERSION=v0.3.0 ZINC_BACKEND=rocm bash install.sh
+ZINC_VERSION=v0.3.1 ZINC_BACKEND=rocm bash install.sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
@@ -142,11 +141,12 @@ fallback between HIP/ROCm and Vulkan. Catalog models are tested on 16 GB and
 32 GB RDNA4 cards such as the RX 9070 XT and R9700. On RDNA3 and smaller cards
 `zinc model list` is empty: use `zinc model list --all` and check fit with
 `zinc --check` before downloading. On Intel, install the Vulkan archive
-explicitly; 0.3.0 has none, so pin 0.2.0, which was qualified on the Intel Arc
-Pro B70. On AMD, the same archive is the legacy Vulkan path:
+explicitly. 0.3.1's was qualified on the R9700's Vulkan driver, not on Intel
+hardware; 0.2.0 is the latest release qualified on the Intel Arc Pro B70
+(`ZINC_VERSION=v0.2.0`). On AMD, the same archive is the legacy Vulkan path:
 
 ```bash
-ZINC_VERSION=v0.2.0 ZINC_BACKEND=vulkan bash install.sh
+ZINC_VERSION=v0.3.1 ZINC_BACKEND=vulkan bash install.sh
 zinc --check
 ```
 
