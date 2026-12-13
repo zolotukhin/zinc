@@ -80,8 +80,10 @@ pub const Experts = struct {
     /// @param path The .fitq file.
     /// @param shape The GGUF model's dimensions.
     pub fn load(gpa: std.mem.Allocator, ctx: ?*shim.CudaCtx, path: []const u8, shape: Shape) !Experts {
-        if (shape.n_embd > 4096 or shape.n_embd % 128 != 0 or shape.n_ff > 1024 or shape.n_ff % 16 != 0) {
-            log.err("FITQ experts need n_embd <= 4096 (a multiple of 128) and n_ff <= 1024 (a multiple of 16); the model has {d} and {d}", .{ shape.n_embd, shape.n_ff });
+        // n_embd is the gate/up K of fitq_experts_grouped, whose 16 routes'
+        // activations fill its LDS at K = 2048.
+        if (shape.n_embd > 2048 or shape.n_embd % 128 != 0 or shape.n_ff > 1024 or shape.n_ff % 16 != 0) {
+            log.err("FITQ experts need n_embd <= 2048 (a multiple of 128) and n_ff <= 1024 (a multiple of 16); the model has {d} and {d}", .{ shape.n_embd, shape.n_ff });
             return error.UnsupportedFitqExperts;
         }
         const file = try std.Io.Dir.cwd().openFile(host_io.io, path, .{});
