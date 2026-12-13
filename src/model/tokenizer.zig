@@ -122,6 +122,10 @@ pub const Tokenizer = struct {
     /// Look a whole pretokenized chunk up in the vocabulary before merging
     /// (the reference implementation's `ignore_merges`), as Qwen4 and Inkling 2 vocabularies expect.
     ignore_merges: bool = false,
+    /// SentencePiece (`llama` model) vocabularies prefix a space to each text
+    /// fragment that starts the input or follows a special token, as the
+    /// reference does unless `tokenizer.ggml.add_space_prefix` is false.
+    add_space_prefix: bool = false,
     /// Per-token flag from `tokenizer.ggml.token_type`: true for control,
     /// user-defined and unknown tokens, the only ones the reference tokenizer
     /// matches as special markers. Null when the GGUF has no token types.
@@ -308,6 +312,8 @@ pub const Tokenizer = struct {
             break :blk bos_id != null;
         };
         const add_eos_token = gf.getBool("tokenizer.ggml.add_eos_token") orelse false;
+        const add_space_prefix = std.mem.eql(u8, model_type, "llama") and
+            (gf.getBool("tokenizer.ggml.add_space_prefix") orelse true);
         if (bos_id) |id| {
             log.debug("Tokenizer type: {s} | BOS: {d} | prepend_bos={} | EOS: {d} | add_eos={}", .{
                 model_type,
@@ -391,6 +397,7 @@ pub const Tokenizer = struct {
             .chat_template = chat_template,
             .pretokenizer = pretokenizer,
             .ignore_merges = pretokenizer == .inkling2 or pretokenizer == .llama3 or std.mem.eql(u8, pre_name, "qwen4"),
+            .add_space_prefix = add_space_prefix,
             .special_token_mask = special_token_mask,
             .eog_ids = eog_ids,
             .eog_ids_owned = true,
@@ -979,6 +986,16 @@ pub const Tokenizer = struct {
             return try tokens.toOwnedSlice(self.allocator);
         }
         if (self.scores != null or self.merges.len == 0 or self.pretokenizer == .legacy) {
+            // encodeWithSpecialTokens calls encode only for the first text
+            // fragment and for fragments after a special token, the ones the
+            // reference prefixes with a space.
+            if (self.add_space_prefix) {
+                const prefixed = try self.allocator.alloc(u8, text.len + 1);
+                defer self.allocator.free(prefixed);
+                prefixed[0] = ' ';
+                @memcpy(prefixed[1..], text);
+                return self.encodeChunk(prefixed);
+            }
             return self.encodeChunk(text);
         }
 
@@ -2616,6 +2633,126 @@ test "raw UTF-8 vocabularies preserve Latin-1 CJK emoji and whitespace markers" 
     tok.pretokenizer = .legacy;
     tok.scores = &.{ 0, 0, 0, 0 };
     try std.testing.expectEqualStrings(expected, tok.decodeToken(0, &buf));
+}
+
+test "SentencePiece prompts get the reference space prefix at the start and after special tokens" {
+    const vocab = [_][]const u8{ "<unk>", "<s>", "</s>", "\u{2581}", "\u{2581}i", "ed", "i", "e", "d", "\u{2581}\u{2581}", "<" };
+    const scores = [_]f32{ 0, 0, 0, 0, 5, 4, 0, 0, 0, 3, 0 };
+    var tok = Tokenizer{
+        .vocab = &vocab,
+        .token_to_id = std.StringHashMap(u32).init(std.testing.allocator),
+        .merges = &.{},
+        .scores = &scores,
+        .bos_id = 1,
+        .eos_id = 2,
+        .prepend_bos = true,
+        .add_space_prefix = true,
+        .allocator = std.testing.allocator,
+    };
+    defer tok.token_to_id.deinit();
+    for (vocab, 0..) |text, id| try tok.token_to_id.put(text, @intCast(id));
+
+    const cases = [_]struct { text: []const u8, ids: []const u32 }{
+        // The reference fixture "ied 4 ½ months" starts with "▁i" + "ed", not "ied".
+        .{ .text = "ied", .ids = &.{ 1, 4, 5 } },
+        .{ .text = " ", .ids = &.{ 1, 9 } },
+        .{ .text = "", .ids = &.{1} },
+        // Text after a special token is prefixed again.
+        .{ .text = "ied</s>ied", .ids = &.{ 1, 4, 5, 2, 4, 5 } },
+        // Never mid-text: a space or a `<` that opens no special token adds no prefix.
+        .{ .text = "ied ied", .ids = &.{ 1, 4, 5, 4, 5 } },
+        .{ .text = "ied<ied", .ids = &.{ 1, 4, 5, 10, 6, 5 } },
+    };
+    for (cases) |case| {
+        const ids = try tok.encodePrompt(case.text, std.testing.allocator);
+        defer std.testing.allocator.free(ids);
+        try std.testing.expectEqualSlices(u32, case.ids, ids);
+    }
+    const empty = try tok.encodeAppended("", std.testing.allocator);
+    defer std.testing.allocator.free(empty);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
+
+    // Server routes encode a prompt tail separately and splice it after the
+    // cached tokens, always at a special-token boundary; the result must equal
+    // encoding the whole prompt.
+    const splices = [_]struct { prefix: []const u8, tail: []const u8 }{
+        .{ .prefix = "ied", .tail = "</s>ied ied" },
+        .{ .prefix = "ied</s>ied", .tail = "</s> ied" },
+        .{ .prefix = "<s>ied ", .tail = "</s></s>ied" },
+    };
+    for (splices) |splice| {
+        const whole_text = try std.mem.concat(std.testing.allocator, u8, &.{ splice.prefix, splice.tail });
+        defer std.testing.allocator.free(whole_text);
+        const whole = try tok.encodePrompt(whole_text, std.testing.allocator);
+        defer std.testing.allocator.free(whole);
+        const head = try tok.encodePrompt(splice.prefix, std.testing.allocator);
+        defer std.testing.allocator.free(head);
+        const tail = try tok.encodeAppended(splice.tail, std.testing.allocator);
+        defer std.testing.allocator.free(tail);
+        const joined = try std.mem.concat(std.testing.allocator, u32, &.{ head, tail });
+        defer std.testing.allocator.free(joined);
+        try std.testing.expectEqualSlices(u32, whole, joined);
+    }
+
+    tok.add_space_prefix = false;
+    const plain = try tok.encodePrompt("ied", std.testing.allocator);
+    defer std.testing.allocator.free(plain);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 6, 5 }, plain);
+}
+
+test "a byte-level BPE vocabulary ignores the space prefix flag" {
+    const vocab = [_][]const u8{ "h", "i", "hi", "\u{0120}", "\u{0120}hi" };
+    var tok = Tokenizer{
+        .vocab = &vocab,
+        .token_to_id = std.StringHashMap(u32).init(std.testing.allocator),
+        .merges = &.{ .{ .first = "h", .second = "i", .rank = 0 }, .{ .first = "\u{0120}", .second = "hi", .rank = 1 } },
+        .scores = null,
+        .bos_id = null,
+        .eos_id = 0,
+        .prepend_bos = false,
+        .pretokenizer = .qwen2,
+        .allocator = std.testing.allocator,
+    };
+    defer tok.token_to_id.deinit();
+    for (vocab, 0..) |text, id| try tok.token_to_id.put(text, @intCast(id));
+    for ([_]bool{ false, true }) |flag| {
+        tok.add_space_prefix = flag;
+        const ids = try tok.encodePrompt("hi hi", std.testing.allocator);
+        defer std.testing.allocator.free(ids);
+        try std.testing.expectEqualSlices(u32, &.{ 2, 4 }, ids);
+    }
+}
+
+test "initFromGGUF adds the space prefix only for SentencePiece vocabularies that do not turn it off" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { model: []const u8, flag: ?bool, expected: bool }{
+        .{ .model = "llama", .flag = null, .expected = true },
+        .{ .model = "llama", .flag = true, .expected = true },
+        // Gemma 2/3 GGUFs use the llama model with add_space_prefix = false.
+        .{ .model = "llama", .flag = false, .expected = false },
+        .{ .model = "gpt2", .flag = null, .expected = false },
+        .{ .model = "gpt2", .flag = true, .expected = false },
+    };
+    for (cases) |case| {
+        var gf = gguf.GGUFFile{
+            .version = .v3,
+            .tensor_count = 0,
+            .metadata = .{},
+            .tensors = .empty,
+            .tensor_data_offset = 0,
+            .allocator = allocator,
+        };
+        defer gf.deinit();
+        const names = [_][]const u8{ "a", "b", "ab" };
+        const tokens = try allocator.alloc(gguf.MetadataValue, names.len);
+        for (names, 0..) |name, i| tokens[i] = .{ .string = try allocator.dupe(u8, name) };
+        try gf.metadata.put(allocator, try allocator.dupe(u8, "tokenizer.ggml.tokens"), .{ .array = tokens });
+        try gf.metadata.put(allocator, try allocator.dupe(u8, "tokenizer.ggml.model"), .{ .string = try allocator.dupe(u8, case.model) });
+        if (case.flag) |flag| try gf.metadata.put(allocator, try allocator.dupe(u8, "tokenizer.ggml.add_space_prefix"), .{ .bool_ = flag });
+        var tok = try Tokenizer.initFromGGUF(&gf, allocator);
+        defer tok.deinit();
+        try std.testing.expectEqual(case.expected, tok.add_space_prefix);
+    }
 }
 
 test "encodePrompt supports distinct tokenizer and output allocators" {
