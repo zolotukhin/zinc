@@ -2999,6 +2999,23 @@ __device__ __forceinline__ void zinc_kv_quantize(const float* src, ZincKvQ8* dst
     float q = scale > 0.0f ? nearbyintf(value / scale) : 0.0f;
     dst->values[lane] = (signed char)fmaxf(-127.0f, fminf(127.0f, q));
 }
+// Four (two) consecutive cache values starting at element i, a multiple of 4 (2),
+// so a load never crosses a 32-value Q8 block.
+__device__ __forceinline__ float4 zinc_kv_load4(const float* p, size_t i) { return *(const float4*)(p + i); }
+__device__ __forceinline__ float4 zinc_kv_load4(const ZincKvQ8* p, size_t i) {
+    const ZincKvQ8& b = p[i / 32u];
+    // One 32-bit load (values sit 4 bytes into each 36-byte block); the bytes
+    // are taken as signed explicitly rather than through char4's element type.
+    const int w = *(const int*)(b.values + (i % 32u));
+    return make_float4(b.scale * (float)(signed char)w, b.scale * (float)(signed char)(w >> 8),
+                       b.scale * (float)(signed char)(w >> 16), b.scale * (float)(w >> 24));
+}
+__device__ __forceinline__ float2 zinc_kv_load2(const float* p, size_t i) { return *(const float2*)(p + i); }
+__device__ __forceinline__ float2 zinc_kv_load2(const ZincKvQ8* p, size_t i) {
+    const ZincKvQ8& b = p[i / 32u];
+    const short h = *(const short*)(b.values + (i % 32u));
+    return make_float2(b.scale * (float)(signed char)h, b.scale * (float)(h >> 8));
+}
 extern "C" __global__ void kv_cache_write_q8(const float* k, ZincKvQ8* kd,
                                              const float* v, ZincKvQ8* vd, KvWritePush pc) {
     unsigned block = blockIdx.x * (blockDim.x / 32u) + threadIdx.x / 32u;
@@ -3113,8 +3130,8 @@ extern "C" __global__ void attention_tiled_q8(const float* q, const ZincKvQ8* k,
 
 // With List, key i is cache position keys[i] (Qwen4 QSA); the dynamic shared
 // memory then holds seq_len scores followed by seq_len key positions.
-template <bool List>
-__device__ __forceinline__ void zinc_naive_attention(const float* q, const float* k, const float* v,
+template <bool List, typename Kv = float>
+__device__ __forceinline__ void zinc_naive_attention(const float* q, const Kv* k, const Kv* v,
                                                      const float* sinks, float* out, AttnPush pc,
                                                      unsigned seq_len, const unsigned* keys) {
     extern __shared__ float s_scores[];           // size = seq_len floats (dynamic)
@@ -3134,24 +3151,23 @@ __device__ __forceinline__ void zinc_naive_attention(const float* q, const float
     // Pass 1: scores = scale * (q . k_i), track max.
     float lmax = -3.4e38f;
     for (unsigned i = tid; i < seq_len; i += blockDim.x) {
-        const float* ki = k + ((size_t)(List ? s_keys[i] : i) * pc.n_kv_heads + kv_head) * hd;
+        const size_t ki = ((size_t)(List ? s_keys[i] : i) * pc.n_kv_heads + kv_head) * hd;
         float dot = 0.0f;
         if ((hd & 3u) == 0u) {
             const float4* q4 = (const float4*)qh;
-            const float4* k4 = (const float4*)ki;
             const unsigned nd4 = hd >> 2;
             float acc4[8] = {};
             unsigned d4 = 0u;
             for (; d4 + 8u <= nd4; d4 += 8u) {
                 #pragma unroll
                 for (unsigned j = 0u; j < 8u; ++j)
-                    acc4[j] += zinc_float4_dot(q4[d4 + j], k4[d4 + j]);
+                    acc4[j] += zinc_float4_dot(q4[d4 + j], zinc_kv_load4(k, ki + 4u * (d4 + j)));
             }
             dot = ((acc4[0] + acc4[4]) + (acc4[2] + acc4[6]))
                 + ((acc4[1] + acc4[5]) + (acc4[3] + acc4[7]));
-            for (; d4 < nd4; ++d4) dot += zinc_float4_dot(q4[d4], k4[d4]);
+            for (; d4 < nd4; ++d4) dot += zinc_float4_dot(q4[d4], zinc_kv_load4(k, ki + 4u * d4));
         } else {
-            for (unsigned d = 0; d < hd; ++d) dot += qh[d] * ki[d];
+            for (unsigned d = 0; d < hd; ++d) dot += qh[d] * zinc_kv_read(k, ki + d);
         }
         float score = dot * scale;
         s_scores[i] = score;
@@ -3188,24 +3204,24 @@ __device__ __forceinline__ void zinc_naive_attention(const float* q, const float
     for (unsigned d = tid; d < hd; d += blockDim.x) {
         float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
         float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
-        const float* vh = v + (size_t)kv_head * hd + d;
+        const size_t vo = (size_t)kv_head * hd + d;
         const size_t kv_stride = (size_t)pc.n_kv_heads * hd;
         unsigned i = 0u;
 #define ZINC_KEY(j) ((size_t)(List ? s_keys[j] : (j)))
         for (; i + 8u <= seq_len; i += 8u) {
-            acc0 += s_scores[i] * vh[ZINC_KEY(i) * kv_stride];
-            acc1 += s_scores[i + 1u] * vh[ZINC_KEY(i + 1u) * kv_stride];
-            acc2 += s_scores[i + 2u] * vh[ZINC_KEY(i + 2u) * kv_stride];
-            acc3 += s_scores[i + 3u] * vh[ZINC_KEY(i + 3u) * kv_stride];
-            acc4 += s_scores[i + 4u] * vh[ZINC_KEY(i + 4u) * kv_stride];
-            acc5 += s_scores[i + 5u] * vh[ZINC_KEY(i + 5u) * kv_stride];
-            acc6 += s_scores[i + 6u] * vh[ZINC_KEY(i + 6u) * kv_stride];
-            acc7 += s_scores[i + 7u] * vh[ZINC_KEY(i + 7u) * kv_stride];
+            acc0 += s_scores[i] * zinc_kv_read(v, vo + ZINC_KEY(i) * kv_stride);
+            acc1 += s_scores[i + 1u] * zinc_kv_read(v, vo + ZINC_KEY(i + 1u) * kv_stride);
+            acc2 += s_scores[i + 2u] * zinc_kv_read(v, vo + ZINC_KEY(i + 2u) * kv_stride);
+            acc3 += s_scores[i + 3u] * zinc_kv_read(v, vo + ZINC_KEY(i + 3u) * kv_stride);
+            acc4 += s_scores[i + 4u] * zinc_kv_read(v, vo + ZINC_KEY(i + 4u) * kv_stride);
+            acc5 += s_scores[i + 5u] * zinc_kv_read(v, vo + ZINC_KEY(i + 5u) * kv_stride);
+            acc6 += s_scores[i + 6u] * zinc_kv_read(v, vo + ZINC_KEY(i + 6u) * kv_stride);
+            acc7 += s_scores[i + 7u] * zinc_kv_read(v, vo + ZINC_KEY(i + 7u) * kv_stride);
         }
         float acc = ((acc0 + acc4) + (acc2 + acc6))
             + ((acc1 + acc5) + (acc3 + acc7));
         for (; i < seq_len; ++i)
-            acc += s_scores[i] * vh[ZINC_KEY(i) * kv_stride];
+            acc += s_scores[i] * zinc_kv_read(v, vo + ZINC_KEY(i) * kv_stride);
 #undef ZINC_KEY
         out[(size_t)head * hd + d] = acc * rescale * inv;
     }
@@ -3225,6 +3241,17 @@ extern "C" __global__ void naive_attention(const float* q, const float* k, const
 extern "C" __global__ void naive_attention_list(const float* q, const float* k, const float* v,
                                                 const float* sinks, float* out, const unsigned* list, AttnPush pc) {
     zinc_naive_attention<true>(q, k, v, sinks, out, pc, list[0], list + 1);
+}
+
+// Q8-cache twins of naive_attention and naive_attention_list (ZINC_KV_CACHE=q8).
+extern "C" __global__ void naive_attention_q8kv(const float* q, const ZincKvQ8* k, const ZincKvQ8* v,
+                                                const float* sinks, float* out, AttnPush pc) {
+    const size_t row = (size_t)blockIdx.y * pc.n_heads * pc.head_dim;
+    zinc_naive_attention<false, ZincKvQ8>(q + row, k, v, sinks, out + row, pc, pc.seq_len + blockIdx.y, nullptr);
+}
+extern "C" __global__ void naive_attention_list_q8kv(const float* q, const ZincKvQ8* k, const ZincKvQ8* v,
+                                                     const float* sinks, float* out, const unsigned* list, AttnPush pc) {
+    zinc_naive_attention<true, ZincKvQ8>(q, k, v, sinks, out, pc, list[0], list + 1);
 }
 
 // Split-key decode attention (flash decoding) for grouped-query heads. Block
@@ -3255,8 +3282,8 @@ __device__ __forceinline__ void zinc_attention_split_row(AttnSplitPush& pc, unsi
     pc.seq_len = n;
     pc.chunk = (n + used - 1u) / used;
 }
-template <bool List>
-__device__ __forceinline__ void zinc_attention_split(const float* q, const float* k, const float* v,
+template <bool List, typename Kv = float>
+__device__ __forceinline__ void zinc_attention_split(const float* q, const Kv* k, const Kv* v,
                                                      const unsigned* list, float* part, AttnSplitPush pc) {
     __shared__ float4 qs[8 * 64];
     __shared__ float s_p[8][32];
@@ -3284,10 +3311,10 @@ __device__ __forceinline__ void zinc_attention_split(const float* q, const float
         // A warp per key scores it against every query head of the group.
         for (unsigned i = warp; i < count; i += 8u) {
             const unsigned key = List ? list[1u + t0 + i] : t0 + i;
-            const float4* k4 = (const float4*)(k + (size_t)key * kv_stride + (size_t)kv_head * hd);
+            const size_t ko = (size_t)key * kv_stride + (size_t)kv_head * hd;
             float dot[8] = {};
             for (unsigned d4 = lane; d4 < nd4; d4 += 32u) {
-                const float4 kk = k4[d4];
+                const float4 kk = zinc_kv_load4(k, ko + 4u * d4);
                 #pragma unroll
                 for (unsigned h = 0u; h < 8u; ++h)
                     if (h < group) dot[h] += zinc_float4_dot(qs[h * nd4 + d4], kk);
@@ -3325,12 +3352,12 @@ __device__ __forceinline__ void zinc_attention_split(const float* q, const float
         }
         __syncthreads();
         if (tid < hd) {
-            const float* vh = v + (size_t)kv_head * hd + tid;
+            const size_t vo = (size_t)kv_head * hd + tid;
             #pragma unroll
             for (unsigned h = 0u; h < 8u; ++h) acc[h] *= s_rescale[h];
             #pragma unroll 8
             for (unsigned i = 0u; i < count; ++i) {
-                const float vv = vh[(size_t)s_key[i] * kv_stride];
+                const float vv = zinc_kv_read(v, vo + (size_t)s_key[i] * kv_stride);
                 #pragma unroll
                 for (unsigned h = 0u; h < 8u; ++h)
                     if (h < group) acc[h] += s_p[h][i] * vv;
@@ -3355,6 +3382,15 @@ extern "C" __global__ void attention_split(const float* q, const float* k, const
 extern "C" __global__ void attention_split_list(const float* q, const float* k, const float* v,
                                                 const unsigned* list, float* part, AttnSplitPush pc) {
     zinc_attention_split<true>(q, k, v, list, part, pc);
+}
+
+// Q8-cache twins of attention_split and attention_split_list.
+extern "C" __global__ void attention_split_q8kv(const float* q, const ZincKvQ8* k, const ZincKvQ8* v, float* part, AttnSplitPush pc) {
+    zinc_attention_split<false, ZincKvQ8>(q, k, v, nullptr, part, pc);
+}
+extern "C" __global__ void attention_split_list_q8kv(const float* q, const ZincKvQ8* k, const ZincKvQ8* v,
+                                                     const unsigned* list, float* part, AttnSplitPush pc) {
+    zinc_attention_split<true, ZincKvQ8>(q, k, v, list, part, pc);
 }
 
 // Merge the split partials of each query head (grid = n_heads, block = 256,
@@ -15511,17 +15547,27 @@ extern "C" __global__ void q8_attention_prepare_kv_f16(const ZincKvQ8* k, const 
 // F32-cache twin of q8_attention_prepare_kv_f16, one copy per KV head (the
 // caller batches the GEMMs over KV heads, see f32BlasAttention). Four values
 // per thread; requires hd % 4 == 0.
-extern "C" __global__ void f32_attention_prepare_kv_f16(const float* k, const float* v,
-                                                        half* pk, half* pv, Q8BlasPush pc) {
+template <typename Kv>
+__device__ __forceinline__ void zinc_attention_prepare_kv_f16(const Kv* k, const Kv* v,
+                                                              half* pk, half* pv, Q8BlasPush pc) {
     size_t i=((size_t)blockIdx.x*blockDim.x+threadIdx.x)*4u;
     size_t n=(size_t)pc.kv_heads*pc.keys*pc.hd;
     if(i>=n) return;
     unsigned d=i%pc.hd, key=(i/pc.hd)%pc.keys, kv_head=i/((size_t)pc.keys*pc.hd);
     size_t source=(((size_t)pc.start+key)*pc.kv_heads+kv_head)*pc.hd+d;
     float4 kk=make_float4(0.f,0.f,0.f,0.f), vv=kk;
-    if(pc.start+key<pc.base+pc.rows) { kk=*(const float4*)(k+source); vv=*(const float4*)(v+source); }
+    if(pc.start+key<pc.base+pc.rows) { kk=zinc_kv_load4(k,source); vv=zinc_kv_load4(v,source); }
     pk[i]=__float2half_rn(kk.x);pk[i+1]=__float2half_rn(kk.y);pk[i+2]=__float2half_rn(kk.z);pk[i+3]=__float2half_rn(kk.w);
     pv[i]=__float2half_rn(vv.x);pv[i+1]=__float2half_rn(vv.y);pv[i+2]=__float2half_rn(vv.z);pv[i+3]=__float2half_rn(vv.w);
+}
+extern "C" __global__ void f32_attention_prepare_kv_f16(const float* k, const float* v,
+                                                        half* pk, half* pv, Q8BlasPush pc) {
+    zinc_attention_prepare_kv_f16(k, v, pk, pv, pc);
+}
+// Its Q8-cache twin: f32BlasAttention, the QSA-masked path included, over a Q8 cache.
+extern "C" __global__ void f32_attention_prepare_kv_f16_q8kv(const ZincKvQ8* k, const ZincKvQ8* v,
+                                                             half* pk, half* pv, Q8BlasPush pc) {
+    zinc_attention_prepare_kv_f16(k, v, pk, pv, pc);
 }
 extern "C" __global__ void q8_attention_prepare_q(const float* q, float* packed, float* acc,
                                                   float* state, Q8BlasPush pc) {
@@ -16939,8 +16985,9 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_tile_list(const unsi
 // values transposed, [blocks, kv_heads, 256 dims, 4 keys], so one 16-byte load
 // brings two dimensions of a whole block. grid = (ceil(blocks * kv_heads * 128 / 256)), block 256.
 struct QsaStagePush { unsigned blocks, kv_heads; };
-extern "C" __global__ void qwen4_qsa_stage_kv(const float* __restrict__ k, const float* __restrict__ v,
-                                               half* __restrict__ k16, half* __restrict__ vb, QsaStagePush pc) {
+template <typename Kv>
+__device__ __forceinline__ void zinc_qsa_stage_kv(const Kv* __restrict__ k, const Kv* __restrict__ v,
+                                                  half* __restrict__ k16, half* __restrict__ vb, QsaStagePush pc) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t)pc.blocks * pc.kv_heads * 128u) return;
     const unsigned dp = (unsigned)(i & 127u), h = (unsigned)((i >> 7) % pc.kv_heads);
@@ -16950,7 +16997,7 @@ extern "C" __global__ void qwen4_qsa_stage_kv(const float* __restrict__ k, const
 #pragma unroll
     for (unsigned j = 0; j < 4u; ++j) {
         const size_t row = (b * 4u + j) * stride + col;
-        const float2 kk = *(const float2*)(k + row), vv = *(const float2*)(v + row);
+        const float2 kk = zinc_kv_load2(k, row), vv = zinc_kv_load2(v, row);
         *(half2*)(k16 + row) = __floats2half2_rn(kk.x, kk.y);
         lo[j] = __half_as_ushort(__float2half_rn(vv.x));
         hi[j] = __half_as_ushort(__float2half_rn(vv.y));
@@ -16958,6 +17005,15 @@ extern "C" __global__ void qwen4_qsa_stage_kv(const float* __restrict__ k, const
     half* dst = vb + ((b * pc.kv_heads + h) * 256u + 2u * dp) * 4u;
     *(uint4*)dst = make_uint4(lo[0] | (unsigned)lo[1] << 16, lo[2] | (unsigned)lo[3] << 16,
                               hi[0] | (unsigned)hi[1] << 16, hi[2] | (unsigned)hi[3] << 16);
+}
+extern "C" __global__ void qwen4_qsa_stage_kv(const float* __restrict__ k, const float* __restrict__ v,
+                                               half* __restrict__ k16, half* __restrict__ vb, QsaStagePush pc) {
+    zinc_qsa_stage_kv(k, v, k16, vb, pc);
+}
+// Its Q8-cache twin (ZINC_KV_CACHE=q8).
+extern "C" __global__ void qwen4_qsa_stage_kv_q8kv(const ZincKvQ8* __restrict__ k, const ZincKvQ8* __restrict__ v,
+                                                    half* __restrict__ k16, half* __restrict__ vb, QsaStagePush pc) {
+    zinc_qsa_stage_kv(k, v, k16, vb, pc);
 }
 
 // Attention over the blocks qwen4_qsa_tile_list chose, with gfx12 F16 WMMA and

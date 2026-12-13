@@ -337,7 +337,7 @@ pub const State = struct {
     /// which releases them if a later step of the forward setup fails.
     /// @param guard The forward pass's native init guard.
     /// @param src NUL-terminated kernel source shared with the forward pass.
-    pub fn init(allocator: std.mem.Allocator, guard: anytype, model: *const loader.Model, src: [*:0]const u8, max_ctx: u32) !State {
+    pub fn init(allocator: std.mem.Allocator, guard: anytype, model: *const loader.Model, src: [*:0]const u8, max_ctx: u32, kv_q8: bool) !State {
         const layout = try qwen4.Layout.read(&model.gguf_file);
         const n = model.config.hidden_dim;
         const hn = layout.hc * n;
@@ -370,7 +370,7 @@ pub const State = struct {
             .qsa_score_wmma = try guard.createPipeline(src, "qwen4_qsa_score_wmma"),
             .qsa_tile_list = try guard.createPipeline(src, "qwen4_qsa_tile_list"),
             .qsa_attention = try guard.createPipeline(src, "qwen4_qsa_attention"),
-            .qsa_stage_kv = try guard.createPipeline(src, "qwen4_qsa_stage_kv"),
+            .qsa_stage_kv = try guard.createPipeline(src, if (kv_q8) "qwen4_qsa_stage_kv_q8kv" else "qwen4_qsa_stage_kv"),
         };
         const all_layers = model.config.n_layers + model.config.n_nextn_layers;
         const mixers = try guard.alloc(MixerTensors, 2 * all_layers);
@@ -619,7 +619,7 @@ pub const State = struct {
     /// while a token has at most n_top); otherwise every block. Each 16-token
     /// tile attends to the union of its tokens' blocks and masks per token, so
     /// the work grows with the union instead of the context.
-    /// q and out are [T, n_head, head_dim]; k and v are the layer's F32 cache.
+    /// q and out are [T, n_head, head_dim]; k and v are the layer's cache (F32 or Q8).
     /// Returns false, recording nothing, when the kernel's shape limits are not
     /// met or ZINC_QSA_SPARSE_ATTN=0.
     pub fn sparseAttention(self: *const State, cmd: *command.CudaCommand, q: *const CudaBuffer, k: *const CudaBuffer, v: *const CudaBuffer, sinks: *const CudaBuffer, out: *const CudaBuffer, shape: AttnShape, T: u32, base: u32, masked: bool) bool {

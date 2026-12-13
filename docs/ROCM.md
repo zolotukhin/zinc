@@ -147,7 +147,19 @@ download is 34.9 GB.
   room for cached F16 weights; the rest are converted again in each
   2,048-token prefill chunk, so prompts of 4K to 60K tokens prefill 3–4%
   slower than at the default.
-  Decode speed is unchanged. 262,144 tokens does not fit.
+  Decode speed is unchanged. 262,144 tokens does not fit with the default
+  F32 KV cache.
+- **Q8 KV cache.** `ZINC_KV_CACHE=q8` (opt-in) keeps K and V in 8-bit blocks,
+  28% of the F32 cache, and fits `-c 262144`: 26.5 GiB is held after loading,
+  and a 239,141-token prompt prefilled at 4,616 tok/s, recalled a passphrase
+  from its first pages and peaked at 31.6 GiB. At 128K it holds 24.5 GiB after
+  loading against F32's 28.5 GiB, and a 120,506-token prompt prefills 3% faster
+  (5,526 tok/s against 5,373); at 64K the two prefill alike. Plain decode is
+  within 1.5% of F32's. Mean KL divergence from the BF16 model moves by at most
+  0.001 (code 0.0163 → 0.0169, agent transcripts 0.0400 → 0.0410, wiki text
+  0.0549 → 0.0543). With drafting, greedy replies matched plain decode's on ten
+  short test prompts and on one 58K-token and one 120K-token prompt. The
+  measurements are in [Native context](ROCM_NATIVE_CONTEXT.md#qwen4-35b-a3b).
 - **MTP.** Speculative decoding with the model's own MTP block is on by
   default and keeps its speedup at long context. A greedy reply matches one
   decoded without drafting, except after a prompt-lookup draft of more than
@@ -164,8 +176,8 @@ download is 34.9 GB.
   GGUF without them keeps the restricted head). `ZINC_MTP_DRAFT_FALLBACK=0`
   keeps the restricted head for every request.
 - **Serving.** Qwen4 serves one slot. Past 2,051 tokens its attention layers
-  switch to QSA sparse attention, which ZINC runs on the default F32 KV cache
-  with hipBLAS.
+  switch to QSA sparse attention, which ZINC runs with hipBLAS on either KV
+  cache.
 - **Thinking.** `enable_thinking: true` sets the template's reasoning effort to
   `high`; false or unset sets it to `off`. On ROCm the reply carries the
   model's reasoning inline, ending at `</think>`, as it does for the other
