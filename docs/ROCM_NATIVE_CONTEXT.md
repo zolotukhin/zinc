@@ -9,9 +9,9 @@ the largest capacity the engine could allocate.
 The opt-in ROCm Qwen cache format `ZINC_KV_CACHE=q8` stores 32 values with one
 FP32 scale in each 36-byte block. It changes the runtime KV representation;
 the GGUF file and weight quantization stay the same. F32 remains the default.
-This first implementation supports a single request slot and head dimensions
-divisible by 32. CUDA hardware, other model families, and multi-slot Q8 serving
-are outside this validation.
+It supports a single request slot and head dimensions divisible by 32, on the
+Qwen 3.5 and 3.8 hybrids and on [Qwen4 35B-A3B](#qwen4-35b-a3b). CUDA hardware,
+other model families, and multi-slot Q8 serving are outside this validation.
 
 Build the [ROCm backend](ROCM.md#build-from-source), then run on the GPU host:
 
@@ -206,6 +206,91 @@ engine's measured host-load samples are retained in the evidence.
 pins runtime commit `59e91681`, binary/source/GGUF hashes, precision choices,
 individual samples, failed trials and cleanup results.
 
+## Qwen4 35B-A3B
+
+Qwen4 35B-A3B has 10 full-attention layers, plus one in its MTP block, each
+with two KV heads of 256 dimensions. Past 2,051 tokens they attend through QSA
+sparse attention, which picks key blocks by its own F16 indexer keys. Those
+are computed from each layer's input, not read from this cache.
+
+```text
+F32 bytes = tokens × 11 layers × 2 × 2 heads × 256 dimensions × 4
+Q8 bytes  = tokens × 11 layers × 2 × (2 × 256 / 32) × 36
+```
+
+| Allocated context |   F32 KV |    Q8 KV |
+| ----------------: | -------: | -------: |
+|            65,536 | 2.75 GiB | 0.77 GiB |
+|           131,072 |  5.5 GiB | 1.55 GiB |
+|           262,144 |   11 GiB | 3.09 GiB |
+
+Every kernel that reads the cache has a Q8 form, instantiated from the F32
+kernel's template: decode and speculative-verify attention, split-key
+attention, the QSA key-list forms of both, the BLAS path's F16 tile prepare
+(prefill, and verification past 2,051 tokens) and QSA's F16 staging for
+block-sparse prefill. `tools/validate_rocm_q8kv_twins.c` runs each pair on one
+cache: the production writer's Q8 blocks, and for the F32 kernel the values
+those blocks decode to. All 25 cases pass. Attention outputs are byte for byte
+the same in all 18 attention cases (decode, verify batches of 2 to 8 rows,
+split-key attention over up to 70,001 keys, QSA lists of up to 8,195 keys) and
+agree with double-precision math. Of 76.9 million F16 copies, 4,377 differ by
+one F16 step: the F32 kernel rounds a decoded value twice, to F32 and then to
+F16, and in every such case the Q8 kernel's value is the nearer one.
+
+Measured on the R9700 with the managed Q4_K_M GGUF and its MTP block loaded,
+one server slot, drafting off. Each prompt hides a passphrase in its first
+pages; decode is 256 tokens of a second request over the same documents.
+
+| Context | Cache | Held after loading | Prompt tokens | Prefill tok/s |     Peak | Recall | Decode tok/s |
+| ------: | ----- | -----------------: | ------------: | ------------: | -------: | ------ | -----------: |
+|  65,536 | F32   |           25.5 GiB |        58,496 |         6,034 | 29.8 GiB | pass   |        107.2 |
+|  65,536 | Q8    |           23.5 GiB |        58,496 |         6,061 | 27.8 GiB | pass   |        105.7 |
+| 131,072 | F32   |           28.5 GiB |       120,506 |         4,960 | 31.5 GiB | pass   |        101.3 |
+| 131,072 | Q8    |           24.5 GiB |       120,506 |         5,531 | 29.0 GiB | pass   |        100.0 |
+
+At 262,144 tokens, which F32 cannot allocate, Q8 holds 26.5 GiB after loading.
+A 239,141-token prompt prefilled at 4,529 tok/s (52.8 s) with drafting on,
+recalled the passphrase and peaked at 31.6 GiB. A 4,646-token prompt prefills at
+6,857 tok/s with F32 and 6,844 with Q8, and both decode at 114 tok/s. Q8's
+128K prefill gain comes from memory, not from attention: the F16 weight cache
+fills free VRAM, and the smaller cache leaves it more.
+
+Quality, as mean KL divergence and same-top-token rate over plain decode.
+Against the BF16 model, the first 8 of the 16 2,048-token chunks of the
+[FITQ](ROCM.md#fitq-routed-experts-experimental) comparison's corpora, scoring
+positions 1,024–2,047 of each (8,184 per corpus):
+
+| Corpus                   | F32 KLD         | Q8 KLD          | Same top, F32 | Same top, Q8 |
+| ------------------------ | --------------- | --------------- | ------------: | -----------: |
+| Wiki text                | 0.0549 ± 0.0020 | 0.0543 ± 0.0020 |        91.41% |       91.72% |
+| ZINC's Zig code          | 0.0163 ± 0.0006 | 0.0169 ± 0.0007 |        97.21% |       97.10% |
+| Coding-agent transcripts | 0.0400 ± 0.0017 | 0.0410 ± 0.0018 |        93.96% |       93.92% |
+
+Those positions stay below 2,051. Against llama.cpp running the same Q4_K_M
+GGUF with its F16 cache, at positions 8,192–16,383 of one 16,384-token wiki
+chunk, where QSA is active: F32 0.0185 ± 0.0007 and Q8 0.0191 ± 0.0008, same
+top token 95.20% and 95.18%.
+
+### MTP with the Q8 cache
+
+A verify of three or more rows computes some values in a different order from
+plain decode. Cache dumps after the same greedy requests with drafting on and
+off show it in both formats from the first verified position. On the nine
+prompts under 2,051 tokens, F32 values differ by at most 6e-5 relative, and
+F32's text matched on all ten prompts. Q8 rounds each value to a multiple of
+1/127 of the largest in its block of 32, so a last-bit difference occasionally
+moves a value a whole step. The model then drifts, and 2 of the 10 prompts
+changed text with drafting at its default (3 of 10 with three drafts).
+With `ZINC_MTP_DRAFTS=1` a verify has two rows, and the Q8 cache was byte for
+byte the same as plain decode's on the nine prompts under 2,051 tokens; all ten
+texts matched.
+
+Past 2,051 tokens a verify of under 16 rows attends through the masked BLAS
+path over every cached key, while decode reads only the selected blocks. MTP
+decode therefore slows with context: after the 120,506-token prompt, 35 tok/s
+with drafting against 101 without on F32, and 46 against 100 on Q8, where the
+verify reads a quarter of the bytes.
+
 ## Reproduce
 
 Run model and kernel jobs only on the GPU host, after checking existing GPU
@@ -218,6 +303,17 @@ cc -O2 -std=c11 -D_POSIX_C_SOURCE=200809L -D__HIP_PLATFORM_AMD__=1 \
   -lamdhip64 -lhiprtc -lhipblas -lm -o /tmp/validate-rocm-attention
 ROCR_VISIBLE_DEVICES="${ZINC_GPU:?Set your visible GPU selector}" \
   /tmp/validate-rocm-attention --q8
+```
+
+The Qwen4 kernels' F32/Q8 twin validator builds the same way:
+
+```bash
+cc -O2 -std=c11 -D_POSIX_C_SOURCE=200809L -D__HIP_PLATFORM_AMD__=1 \
+  -Isrc/cuda -I/opt/rocm/include tools/validate_rocm_q8kv_twins.c \
+  src/rocm/rocm_shim.c -L/opt/rocm/lib -Wl,-rpath,/opt/rocm/lib \
+  -lamdhip64 -lhiprtc -lhipblas -lm -o /tmp/validate-rocm-q8kv-twins
+ROCR_VISIBLE_DEVICES="${ZINC_GPU:?Set your visible GPU selector}" \
+  /tmp/validate-rocm-q8kv-twins
 ```
 
 For a matched native-capacity comparison, the canonical runner can explicitly
