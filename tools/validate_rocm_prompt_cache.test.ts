@@ -43,4 +43,6 @@ test('answers match exactly, or by pattern where models differ in punctuation', 
   expect(answerMatches('OK.', /^OK\.?$/)).toBe(true);
   expect(answerMatches('Okay', /^OK\.?$/)).toBe(false);
   expect(answerMatches(undefined, 'OK')).toBe(false);
+  const sticky = /^OK$/g;
+  expect([answerMatches('OK', sticky), answerMatches('OK', sticky)]).toEqual([true, true]);
 });

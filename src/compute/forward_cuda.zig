@@ -2823,6 +2823,8 @@ pub const ForwardCuda = struct {
         if (restore_mtp) {
             @memcpy(self.mtp.?.pending_h, cache.h);
             self.mtp.?.primed = true;
+            // The restored head is primed through the prefix; the chunk loop in
+            // prefillBatched advances this count from here, as for a cold prefill.
             if (self.q4 != null) self.mtp_prefill_tokens = n;
         }
         log.info("Reused {d}/{d} prompt tokens from a recurrent checkpoint", .{ n, tokens.len });

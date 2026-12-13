@@ -62,7 +62,9 @@ export function validateResults(control, cached) {
 export function answerMatches(content, expected) {
   const text = typeof content === 'string' ? content.trim() : null;
   if (text === null) return false;
-  return expected instanceof RegExp ? expected.test(text) : text === expected;
+  if (!(expected instanceof RegExp)) return text === expected;
+  // A fresh copy without g/y flags, so test() keeps no lastIndex state between calls.
+  return new RegExp(expected.source, expected.flags.replace(/[gy]/g, '')).test(text);
 }
 
 function body(padding, key) {

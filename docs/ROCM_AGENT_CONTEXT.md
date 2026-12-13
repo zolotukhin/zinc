@@ -117,10 +117,10 @@ was recomputed. Two 30-turn agent-shaped conversations each added about
 1,000 tokens of code per turn and grew to about 30,000 tokens; 28 of the 30
 turns restored a checkpoint:
 
-| Conversation | Reuse off | Reuse on | Replies |
-| --- | ---: | ---: | --- |
-| Greedy, thinking off | 86.0 s | 21.9 s | identical on all 30 turns |
-| Sampled (temperature 1.0), thinking on | 99.9 s | 32.8 s | sampled; not comparable |
+| Conversation                           | Reuse off | Reuse on | Replies                   |
+| -------------------------------------- | --------: | -------: | ------------------------- |
+| Greedy, thinking off                   |    86.0 s |   21.9 s | identical on all 30 turns |
+| Sampled (temperature 1.0), thinking on |    99.9 s |   32.8 s | sampled; not comparable   |
 
 At turn 26 (26,052 prompt tokens) the greedy request took 0.75 seconds with
 reuse and 4.57 seconds without.
