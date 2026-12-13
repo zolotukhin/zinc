@@ -39,6 +39,7 @@ const graph_mod = @import("compute/graph.zig");
 const memory_plan = @import("gpu/memory_plan.zig");
 const kv_dtype = @import("compute/kv_dtype.zig");
 const prefill_policy = @import("compute/prefill_policy.zig");
+const kl_eval = @import("compute/kl_eval.zig");
 const process_lock_mod = @import("gpu/process_lock.zig");
 const server_runtime = @import("server/runtime.zig");
 // These modules import vulkan/ transitively — only available on Linux until T010-T014 refactor.
@@ -164,6 +165,7 @@ comptime {
     _ = @import("compute/launch_sizes.zig");
     _ = @import("compute/projection_specializations.zig");
     _ = @import("compute/kv_storage.zig");
+    _ = @import("compute/kl_eval.zig");
     _ = @import("compute/host_parallel.zig");
     _ = @import("build_info.zig");
     _ = @import("runtime_assets.zig");
@@ -1930,6 +1932,14 @@ fn batchedPrefillDefaultOn() bool {
 /// Qwen and Gemma native CUDA/ROCm forward paths (`fwd` is duck-typed: needs `decodeStep`
 /// and `d.vocab`).
 fn runCudaDecode(fwd: anytype, model: *loader_cuda_mod.Model, config: Config, max_ctx: u32, allocator: std.mem.Allocator) !void {
+    const Fwd = @TypeOf(fwd.*);
+    if (comptime @hasDecl(Fwd, "readLogits") and @hasDecl(Fwd, "resetState") and @hasDecl(Fwd, "prefillBatched")) {
+        if (host_io.getenv("ZINC_KL_BASE")) |kl_paths| {
+            var it = std.mem.splitScalar(u8, kl_paths, ',');
+            while (it.next()) |kl_path| try kl_eval.run(fwd, kl_path, max_ctx, allocator);
+            return;
+        }
+    }
     const prompt = config.prompt.?;
 
     // Tokenizer is backend-agnostic — built from the GGUF metadata.
