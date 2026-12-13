@@ -8,7 +8,8 @@ the largest capacity the engine could allocate.
 
 The opt-in ROCm Qwen cache format `ZINC_KV_CACHE=q8` stores 32 values with one
 FP32 scale in each 36-byte block. It changes the runtime KV representation;
-the GGUF file and weight quantization stay the same. F32 remains the default.
+the GGUF file and weight quantization stay the same. F32 remains the default,
+except for Qwen4 contexts past 131,072 tokens, including its 262,144-token default.
 It supports a single request slot and head dimensions divisible by 32, on the
 Qwen 3.5 and 3.8 hybrids and on [Qwen4 35B-A3B](#qwen4-35b-a3b). CUDA hardware,
 other model families, and multi-slot Q8 serving are outside this validation.

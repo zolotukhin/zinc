@@ -22,7 +22,7 @@ zinc serve --model-id qwen35-9b-q4k-m -c 65536 --parallel 1 --port 9090
 ```
 
 On a 32 GB R9700 with the HIP archive, ZINC's main model
-[Qwen4 35B-A3B](ROCM.md#qwen4-35b-a3b) defaults to 65,536 tokens on one slot,
+[Qwen4 35B-A3B](ROCM.md#qwen4-35b-a3b) defaults to 262,144 tokens on one slot,
 which meets the Hermes floor without `-c`.
 
 ```bash

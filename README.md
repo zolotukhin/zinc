@@ -23,7 +23,7 @@ and the Metal preview also include browser chat.
 ### Qwen4 35B-A3B on AMD RDNA4
 
 **Qwen4 35B-A3B** is ZINC's main model. On the 32 GB Radeon AI PRO R9700 with
-HIP/ROCm it serves a 64K context, and its own MTP block drafts tokens for
+HIP/ROCm it serves a 262,144-token (256K) context, and its own MTP block drafts tokens for
 speculative decoding by default without changing the greedy output. In
 256-token greedy CLI runs on 2026-12-10, it decoded 205 tok/s on a coding
 prompt and 174 tok/s on an explanation, against 115 tok/s with MTP off, with

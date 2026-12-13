@@ -83,7 +83,7 @@ the best visible native device.
 
 Use the [shared server recipe](RUNNING_ZINC.md#start-the-api) with an explicit
 context and `--parallel 1` initially. Most ROCm models default to **2,048 tokens
-per slot**, even with `-c 0`. Managed Qwen4 35B-A3B defaults to 65,536 tokens and
+per slot**, even with `-c 0`. Managed Qwen4 35B-A3B defaults to 262,144 tokens and
 managed Inkling to 4,096. Qwen4, Inkling and Gemma 4 26B-A4B use one slot.
 
 The ROCm server provides CLI and browser chat, HTTP chat and raw completions,
@@ -138,28 +138,35 @@ download is 34.9 GB.
 - **Memory.** About 21 GB of weights go to the card, plus 2 GB for the MTP
   block. The 11.5 GB per-layer n-gram table stays in the file mapping and is
   read from host memory. Leave that much RAM for the page cache.
-- **Context.** The managed id defaults to 65,536 tokens, the minimum Hermes
-  Agent accepts. A 59,236-token prompt in that window recalled a passphrase
-  from its first pages and peaked at 30.5 GiB of the R9700's 31.9 GiB. Pass
-  `-c 131072` for a 128K window. On the R9700 a 126,931-token prompt recalled
-  a passphrase from its first pages, and a 125,531-token prompt generated
-  5,000 more tokens, peaking at 31.6 GiB. The larger F32 KV cache leaves less
-  room for cached F16 weights; the rest are converted again in each
-  2,048-token prefill chunk, so prompts of 4K to 60K tokens prefill 3–4%
-  slower than at the default.
-  Decode speed is unchanged. 262,144 tokens does not fit with the default
-  F32 KV cache.
-- **Q8 KV cache.** `ZINC_KV_CACHE=q8` (opt-in) keeps K and V in 8-bit blocks,
-  28% of the F32 cache, and fits `-c 262144`: 26.5 GiB is held after loading,
-  and a 239,141-token prompt prefilled at 4,616 tok/s, recalled a passphrase
-  from its first pages and peaked at 31.6 GiB. At 128K it holds 24.5 GiB after
-  loading against F32's 28.5 GiB, and a 120,506-token prompt prefills 3% faster
-  (5,526 tok/s against 5,373); at 64K the two prefill alike. Plain decode is
-  within 1.5% of F32's. Mean KL divergence from the BF16 model moves by at most
-  0.001 (code 0.0163 → 0.0169, agent transcripts 0.0400 → 0.0410, wiki text
-  0.0549 → 0.0543). With drafting, greedy replies matched plain decode's on ten
-  short test prompts and on one 58K-token and one 120K-token prompt. The
-  measurements are in [Native context](ROCM_NATIVE_CONTEXT.md#qwen4-35b-a3b).
+- **Context.** The managed id defaults to 262,144 tokens (65,536 in the 0.3.1
+  archive and earlier); the model's own window is 1,048,576. Past 131,072
+  tokens the KV cache is Q8 (below). On the R9700, 26.5 GiB is held after
+  loading, and the F16 weight cache for prompt processing then takes 3.1 GiB
+  of what is free, up to a 31.5 GiB peak. Three passphrases planted at 10%,
+  50% and 90% of a 257,999-token prompt were all recalled in each of 18 runs;
+  that prompt prefills at 4,385 tok/s (59 s), and a 130,281-token one at
+  5,421 tok/s. Prompts up to 30K tokens prefill within 1% of the former 64K
+  F32 default. A 46-minute soak with prompt caching, sampling and drafting on
+  served 295 mixed requests up to that length without an error, including
+  cancelled 258K prefills and a 258,013-token prompt that generated 3,637 more
+  tokens; a longer prompt is refused with HTTP 400. Pass `-c 131072` or less
+  to keep the F32 cache: at 131,072 a 126,931-token prompt recalled a
+  passphrase from its first pages, and a 125,531-token prompt generated 5,000
+  more tokens, peaking at 31.6 GiB. Hermes Agent needs at least 64,000 tokens.
+- **Q8 KV cache.** Past 131,072 tokens, unless `ZINC_KV_CACHE` names a
+  format, Qwen4 keeps K and V in 8-bit blocks, 28% of the F32 cache: F32
+  would need 11 GiB at 262,144. `ZINC_KV_CACHE=f32` or `q8` chooses
+  explicitly. With the same prompt, Q8 decodes about 2% slower than F32
+  (119.1 against 121.6 tok/s for 512-token replies without drafting); the
+  size of the window costs nothing. After a 257,999-token prompt, decode runs
+  at 91 tok/s without drafting and 176–189 tok/s with it. At 128K, Q8 holds
+  24.5 GiB after loading against F32's 28.5 GiB, and a 120,506-token prompt
+  prefills 3% faster (5,526 tok/s against 5,373). Mean KL divergence from the
+  BF16 model moves by at most 0.001 (code 0.0163 → 0.0169, agent transcripts
+  0.0400 → 0.0410, wiki text 0.0549 → 0.0543). With drafting, greedy replies
+  matched plain decode's on ten short test prompts and on a 58K- and a
+  120K-token prompt. The measurements are in
+  [Native context](ROCM_NATIVE_CONTEXT.md#qwen4-35b-a3b).
 - **MTP.** Speculative decoding with the model's own MTP block is on by
   default and keeps its speedup at long context. A greedy reply matches one
   decoded without drafting, except after a prompt-lookup draft of more than
@@ -187,8 +194,10 @@ To load a file you already have instead:
 
 ```bash
 ZINC_MTP_SIDECAR=mtp-Qwen4-35B-A3B-Q8_0.gguf \
-  zinc serve -m Qwen4-35B-A3B-Q4_K_M.gguf -c 65536 --parallel 1
+  zinc serve -m Qwen4-35B-A3B-Q4_K_M.gguf
 ```
+
+A file with the upstream name gets the managed id's default context.
 
 ### FITQ routed experts (experimental)
 
