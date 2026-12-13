@@ -1,0 +1,407 @@
+// GPU test host only; no model is loaded.
+// cc -O2 -std=c11 -D_POSIX_C_SOURCE=200809L -D__HIP_PLATFORM_AMD__=1 \
+//   -Isrc/cuda -I/opt/rocm/include tools/validate_rocm_q8kv_twins.c \
+//   src/rocm/rocm_shim.c -L/opt/rocm/lib -Wl,-rpath,/opt/rocm/lib \
+//   -lamdhip64 -lhiprtc -lhipblas -lm -o /tmp/validate-rocm-q8kv-twins
+// ROCR_VISIBLE_DEVICES=<device> /tmp/validate-rocm-q8kv-twins
+// The kernels that read Qwen4's Q8 KV cache (ZINC_KV_CACHE=q8) are templates
+// shared with their F32-cache twins: decode and verify-row attention, split-key
+// attention, the QSA key-list forms of both, the BLAS path's F16 tile prepare
+// and QSA's F16 staging. Each pair runs here on one cache: the production
+// writer's Q8 blocks for the Q8 kernel, and the values those blocks decode to
+// for the F32 kernel. The pair must produce the same bytes, with one allowed
+// exception: an F16 copy may be one F16 step apart where the F32 twin rounds
+// the decoded value twice (to F32, then to F16). The Q8 kernel's value must
+// then be the one nearer the exact product of scale and int8. Attention outputs
+// are also checked against double-precision CPU math and the F16 copies
+// against the decoded values, so a pair that is wrong the same way fails too.
+#include "cuda_shim.h"
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { HD = 256, HEADS = 16, KV_HEADS = 2, STRIDE = HD * KV_HEADS, POSITIONS = 70016 };
+typedef struct { float scale; signed char values[32]; } KvQ8;
+_Static_assert(sizeof(KvQ8) == 36, "Host KV block ABI");
+typedef struct { unsigned dimensions, base, rows; } KvBatch;
+typedef struct { unsigned hd, heads, kv_heads, seq, scale, sink; } AttnPush;
+typedef struct { unsigned hd, heads, kv_heads, seq, scale, sink, chunk, splits, row_block_keys, row_max_splits; } SplitPush;
+typedef struct { unsigned hd, heads, kv_heads, rows, scale, sink, base, start, keys; } BlasPush;
+typedef struct { unsigned blocks, kv_heads; } StagePush;
+
+static CudaCtx *ctx;
+static char *src;
+static unsigned cases;
+static float *kf, *vf;                 // the values the Q8 blocks decode to, [POSITIONS, STRIDE]
+static KvQ8 *kq, *vq;                  // the writer's blocks
+static size_t double_rounded;          // F16 copies one step apart, Q8 nearer the exact value
+static CudaBuf *k32, *v32, *k8, *v8;   // the same cache as F32 and as the writer's Q8 blocks
+static float sinks[HEADS];
+static CudaBuf *sink_buf;
+static uint32_t rng = 0x5eed1234;
+
+static float random_value(void) {
+    rng = rng * 1664525u + 1013904223u;
+    return (float)((rng >> 8) & 0xffffff) / 8388608.0f - 1.0f;
+}
+static void fail(const char *what) {
+    fprintf(stderr, "FAIL: %s\n", what);
+    exit(1);
+}
+static void *allocate(size_t n) {
+    void *p = malloc(n);
+    if (!p) fail("host allocation");
+    return p;
+}
+static char *source(void) {
+    FILE *f = fopen("src/shaders/cuda/kernels.cu", "rb");
+    if (!f || fseek(f, 0, SEEK_END)) fail("open kernel source");
+    long n = ftell(f);
+    if (n < 0 || fseek(f, 0, SEEK_SET)) fail("kernel source size");
+    char *s = allocate((size_t)n + 1);
+    if (fread(s, 1, (size_t)n, f) != (size_t)n) fail("read kernel source");
+    fclose(f);
+    s[n] = 0;
+    return s;
+}
+static CudaBuf *buffer(size_t n) {
+    CudaBuf *b = cuda_create_buffer(ctx, n);
+    if (!b) fail("device allocation");
+    return b;
+}
+static CudaBuf *upload(const void *p, size_t n) {
+    CudaBuf *b = buffer(n);
+    cuda_upload(ctx, b, p, n);
+    if (cuda_execution_failed(ctx)) fail("upload");
+    return b;
+}
+static void download(CudaBuf *b, void *p, size_t n) {
+    cuda_download(ctx, b, p, n);
+    if (cuda_execution_failed(ctx)) fail("download");
+}
+static CudaPipe *pipeline(const char *name) {
+    CudaPipe *p = cuda_create_pipeline(ctx, src, name, NULL, 0);
+    if (!p) fail(name);
+    return p;
+}
+static void run(CudaPipe *p, unsigned gx, unsigned gy, unsigned gz, CudaBuf **args, unsigned n,
+                const void *push, size_t push_size, unsigned shared) {
+    unsigned grid[] = {gx, gy, gz}, block[] = {256, 1, 1};
+    CudaCmd *cmd = cuda_begin_command(ctx);
+    if (!cmd) fail("command begin");
+    cuda_dispatch(cmd, p, grid, block, args, n, push, push_size, shared);
+    cuda_commit_and_wait(cmd);
+    if (cuda_execution_failed(ctx)) fail("kernel launch");
+}
+static float half_to_float(uint16_t h) {
+    const unsigned sign = h >> 15, exponent = (h >> 10) & 31u, mantissa = h & 1023u;
+    float value;
+    if (exponent == 0) value = ldexpf((float)mantissa, -24);
+    else if (exponent == 31) value = mantissa ? NAN : INFINITY;
+    else value = ldexpf((float)(mantissa | 1024u), (int)exponent - 25);
+    return sign ? -value : value;
+}
+
+// The production writer quantizes the cache; the host keeps what it decodes to.
+// Block 0 is zero, block 1 tiny and block 2 holds one large outlier.
+static void make_cache(void) {
+    const size_t n = (size_t)POSITIONS * STRIDE, blocks = n / 32;
+    float *k = allocate(n * 4), *v = allocate(n * 4);
+    for (size_t i = 0; i < n; i++) { k[i] = random_value(); v[i] = random_value(); }
+    for (unsigned j = 0; j < 32; j++) { k[j] = v[j] = 0.0f; k[32 + j] *= 1e-20f; v[32 + j] *= 1e-20f; }
+    k[64] = 100.0f; v[64] = -100.0f;
+    CudaBuf *kr = upload(k, n * 4), *vr = upload(v, n * 4);
+    k8 = buffer(blocks * sizeof(KvQ8));
+    v8 = buffer(blocks * sizeof(KvQ8));
+    KvBatch pc = {STRIDE, 0, POSITIONS};
+    const unsigned rows_per_grid = 4096;
+    unsigned grid[] = {(STRIDE + 63) / 64, rows_per_grid, (POSITIONS + rows_per_grid - 1) / rows_per_grid}, threads[] = {64, 1, 1};
+    CudaBuf *args[] = {kr, k8, vr, v8};
+    CudaCmd *cmd = cuda_begin_command(ctx);
+    cuda_dispatch(cmd, pipeline("kv_cache_write_batched_q8"), grid, threads, args, 4, &pc, sizeof pc, 0);
+    cuda_commit_and_wait(cmd);
+    if (cuda_execution_failed(ctx)) fail("KV quantization");
+    kq = allocate(blocks * sizeof(KvQ8));
+    vq = allocate(blocks * sizeof(KvQ8));
+    for (unsigned side = 0; side < 2; side++) {
+        float *values = side ? v : k;
+        KvQ8 *q = side ? vq : kq;
+        download(side ? v8 : k8, q, blocks * sizeof(KvQ8));
+        for (size_t b = 0; b < blocks; b++) {
+            float maximum = 0;
+            for (unsigned j = 0; j < 32; j++) maximum = fmaxf(maximum, fabsf(values[b * 32 + j]));
+            for (unsigned j = 0; j < 32; j++) {
+                const float decoded = q[b].scale * q[b].values[j];
+                if (q[b].values[j] == -128 || fabsf(decoded - values[b * 32 + j]) > maximum / 254.0f + 1e-6f * fmaxf(maximum, 1e-20f))
+                    fail("KV rounding bound");
+                values[b * 32 + j] = decoded;
+            }
+        }
+    }
+    kf = k; vf = v;
+    k32 = upload(kf, n * 4);
+    v32 = upload(vf, n * 4);
+    cuda_free_buffer(kr);
+    cuda_free_buffer(vr);
+    for (unsigned h = 0; h < HEADS; h++) sinks[h] = h % 2 ? NAN : -0.25f;
+    sink_buf = upload(sinks, sizeof sinks);
+}
+
+static void same_bytes(const char *what, const float *a, const float *b, size_t bytes) {
+    if (!memcmp(a, b, bytes)) return;
+    size_t differ = 0, first = 0;
+    double worst = 0;
+    for (size_t i = 0; i < bytes / 4; i++) {
+        if (memcmp(a + i, b + i, 4)) {
+            if (!differ) first = i;
+            differ++;
+            worst = fmax(worst, fabs((double)a[i] - b[i]));
+        }
+    }
+    fprintf(stderr, "%s: %zu of %zu values differ, first at %zu, max abs diff %.3g\n", what, differ, bytes / 4, first, worst);
+    fail("Q8 kernel differs from its F32 twin");
+}
+
+static void close_value(double expected, float actual) {
+    if (!isfinite(actual) || fabs(expected - actual) > 0.0003 * (1 + fabs(expected))) {
+        fprintf(stderr, "expected=%.12g actual=%.9g\n", expected, actual);
+        fail("numerical reference");
+    }
+}
+// One query row (HEADS x HD) over cache positions keys[0..n), or 0..n when keys is NULL.
+static void reference(const float *q, const unsigned *keys, unsigned n, const float *out) {
+    const double scale = 1.0 / sqrt((double)HD);
+    double *s = allocate((size_t)n * sizeof(double));
+    for (unsigned h = 0; h < HEADS; h++) {
+        const unsigned kh = h / (HEADS / KV_HEADS);
+        double m = -INFINITY;
+        for (unsigned i = 0; i < n; i++) {
+            const float *kr = kf + (size_t)(keys ? keys[i] : i) * STRIDE + (size_t)kh * HD;
+            double dot = 0;
+            for (unsigned d = 0; d < HD; d++) dot += (double)q[(size_t)h * HD + d] * kr[d];
+            s[i] = dot * scale;
+            m = fmax(m, s[i]);
+        }
+        if (!isnan(sinks[h])) m = fmax(m, sinks[h]);
+        double sum = isnan(sinks[h]) ? 0 : exp(sinks[h] - m);
+        for (unsigned i = 0; i < n; i++) { s[i] = exp(s[i] - m); sum += s[i]; }
+        for (unsigned d = 0; d < HD; d++) {
+            double acc = 0;
+            for (unsigned i = 0; i < n; i++) acc += s[i] * vf[(size_t)(keys ? keys[i] : i) * STRIDE + (size_t)kh * HD + d];
+            close_value(acc / sum, out[(size_t)h * HD + d]);
+        }
+    }
+    free(s);
+}
+static float *random_rows(unsigned rows) {
+    float *q = allocate((size_t)rows * HEADS * HD * 4);
+    for (size_t i = 0; i < (size_t)rows * HEADS * HD; i++) q[i] = random_value();
+    return q;
+}
+// A QSA-like key list: list[0] = n, then n ascending cache positions, a few
+// dropped from each run of 8 so the list is not a plain prefix.
+static unsigned *key_list(unsigned n) {
+    unsigned *list = allocate(((size_t)n + 1) * 4), key = 0;
+    list[0] = n;
+    for (unsigned i = 0; i < n; i++, key++) {
+        if (key % 8 == 3 || key % 8 == 6) key++;
+        if (key >= POSITIONS) fail("key list too long");
+        list[1 + i] = key;
+    }
+    return list;
+}
+
+// Decode (rows = 1) and speculative-verify rows: row r attends seq + r keys.
+static void naive(unsigned seq, unsigned rows) {
+    static CudaPipe *f, *q8;
+    if (!f) { f = pipeline("naive_attention"); q8 = pipeline("naive_attention_q8kv"); }
+    const size_t out_bytes = (size_t)rows * HEADS * HD * 4;
+    float *q = random_rows(rows), *a = allocate(out_bytes), *b = allocate(out_bytes);
+    CudaBuf *qb = upload(q, out_bytes), *oa = buffer(out_bytes), *ob = buffer(out_bytes);
+    AttnPush pc = {HD, HEADS, KV_HEADS, seq, 0, 0};
+    const unsigned shared = (seq + rows - 1) * 4;
+    run(f, HEADS, rows, 1, (CudaBuf *[]){qb, k32, v32, sink_buf, oa}, 5, &pc, sizeof pc, shared);
+    run(q8, HEADS, rows, 1, (CudaBuf *[]){qb, k8, v8, sink_buf, ob}, 5, &pc, sizeof pc, shared);
+    download(oa, a, out_bytes);
+    download(ob, b, out_bytes);
+    same_bytes("naive_attention_q8kv", a, b, out_bytes);
+    for (unsigned r = 0; r < rows; r++) reference(q + (size_t)r * HEADS * HD, NULL, seq + r, a + (size_t)r * HEADS * HD);
+    cuda_free_buffer(qb); cuda_free_buffer(oa); cuda_free_buffer(ob);
+    free(q); free(a); free(b);
+    printf("PASS naive_attention_q8kv seq=%u rows=%u\n", seq, rows);
+    cases++;
+}
+
+static void naive_list(unsigned n) {
+    static CudaPipe *f, *q8;
+    if (!f) { f = pipeline("naive_attention_list"); q8 = pipeline("naive_attention_list_q8kv"); }
+    const size_t out_bytes = (size_t)HEADS * HD * 4;
+    unsigned *list = key_list(n);
+    float *q = random_rows(1), *a = allocate(out_bytes), *b = allocate(out_bytes);
+    CudaBuf *qb = upload(q, out_bytes), *lb = upload(list, ((size_t)n + 1) * 4), *oa = buffer(out_bytes), *ob = buffer(out_bytes);
+    AttnPush pc = {HD, HEADS, KV_HEADS, 0, 0, 0};
+    run(f, HEADS, 1, 1, (CudaBuf *[]){qb, k32, v32, sink_buf, oa, lb}, 6, &pc, sizeof pc, n * 8);
+    run(q8, HEADS, 1, 1, (CudaBuf *[]){qb, k8, v8, sink_buf, ob, lb}, 6, &pc, sizeof pc, n * 8);
+    download(oa, a, out_bytes);
+    download(ob, b, out_bytes);
+    same_bytes("naive_attention_list_q8kv", a, b, out_bytes);
+    reference(q, list + 1, n, a);
+    cuda_free_buffer(qb); cuda_free_buffer(lb); cuda_free_buffer(oa); cuda_free_buffer(ob);
+    free(q); free(a); free(b); free(list);
+    printf("PASS naive_attention_list_q8kv keys=%u\n", n);
+    cases++;
+}
+
+static unsigned ceil_div(unsigned a, unsigned b) { return (a + b - 1) / b; }
+// Split-key attention as decode (rows = 1, chunk from `keys`) and as verify rows
+// (row_block_keys set: row r re-splits its own seq + r keys). With a list, the
+// list holds n keys and the split shape comes from `keys` (QSA's largest list).
+static void split(unsigned seq, unsigned rows, unsigned list_keys) {
+    static CudaPipe *f, *q8, *fl, *q8l, *combine;
+    if (!f) {
+        f = pipeline("attention_split"); q8 = pipeline("attention_split_q8kv");
+        fl = pipeline("attention_split_list"); q8l = pipeline("attention_split_list_q8kv");
+        combine = pipeline("attention_split_combine");
+    }
+    const unsigned keys = list_keys ? 4 * 2048 + 3 : seq + rows - 1;
+    const unsigned splits = keys / 16 < 256 ? ceil_div(keys, 16) : 256;
+    SplitPush pc = {HD, HEADS, KV_HEADS, seq, 0, 0, ceil_div(keys, splits), splits, rows > 1 ? 16u : 0u, rows > 1 ? 256u : 0u};
+    const size_t q_bytes = (size_t)rows * HEADS * HD * 4, part_bytes = (size_t)rows * HEADS * splits * (HD + 2) * 4;
+    unsigned *list = list_keys ? key_list(list_keys) : NULL;
+    float *q = random_rows(rows), *a = allocate(part_bytes), *b = allocate(part_bytes), *out = allocate(q_bytes);
+    CudaBuf *qb = upload(q, q_bytes), *pa = buffer(part_bytes), *pb = buffer(part_bytes), *ob = buffer(q_bytes);
+    CudaBuf *lb = list ? upload(list, ((size_t)list_keys + 1) * 4) : NULL;
+    // Unused partial rows (splits past a row's own count) must match as well.
+    cuda_upload(ctx, pa, memset(a, 0, part_bytes), part_bytes);
+    cuda_upload(ctx, pb, a, part_bytes);
+    if (list) {
+        run(fl, KV_HEADS, splits, rows, (CudaBuf *[]){qb, k32, v32, lb, pa}, 5, &pc, sizeof pc, 0);
+        run(q8l, KV_HEADS, splits, rows, (CudaBuf *[]){qb, k8, v8, lb, pb}, 5, &pc, sizeof pc, 0);
+    } else {
+        run(f, KV_HEADS, splits, rows, (CudaBuf *[]){qb, k32, v32, pa}, 4, &pc, sizeof pc, 0);
+        run(q8, KV_HEADS, splits, rows, (CudaBuf *[]){qb, k8, v8, pb}, 4, &pc, sizeof pc, 0);
+    }
+    download(pa, a, part_bytes);
+    download(pb, b, part_bytes);
+    same_bytes(list ? "attention_split_list_q8kv" : "attention_split_q8kv", a, b, part_bytes);
+    run(combine, HEADS, rows, 1, (CudaBuf *[]){pa, sink_buf, ob}, 3, &pc, sizeof pc, 0);
+    download(ob, out, q_bytes);
+    for (unsigned r = 0; r < rows; r++)
+        reference(q + (size_t)r * HEADS * HD, list ? list + 1 : NULL, list ? list_keys : seq + r, out + (size_t)r * HEADS * HD);
+    cuda_free_buffer(qb); cuda_free_buffer(pa); cuda_free_buffer(pb); cuda_free_buffer(ob);
+    if (lb) cuda_free_buffer(lb);
+    free(q); free(a); free(b); free(out); free(list);
+    printf("PASS %s seq=%u rows=%u keys=%u splits=%u\n", list ? "attention_split_list_q8kv" : "attention_split_q8kv",
+           seq, rows, list ? list_keys : keys, splits);
+    cases++;
+}
+
+// The F16 copies of cache value c (side 0 K, 1 V) from the F32 twin and the Q8 kernel.
+static void twin_half(uint16_t f32_twin, uint16_t q8, size_t c, unsigned side) {
+    if (f32_twin == q8) return;
+    const KvQ8 *b = (side ? vq : kq) + c / 32;
+    const double exact = (double)b->scale * b->values[c % 32];
+    const int adjacent = (f32_twin >> 15) == (q8 >> 15) && abs((int)(f32_twin & 0x7fff) - (int)(q8 & 0x7fff)) == 1;
+    if (!adjacent || fabs(half_to_float(q8) - exact) > fabs(half_to_float(f32_twin) - exact)) {
+        fprintf(stderr, "value %zu: exact %.12g, F32 twin %.9g, Q8 %.9g\n", c, exact, half_to_float(f32_twin), half_to_float(q8));
+        fail("F16 copy differs from its F32 twin beyond double rounding");
+    }
+    double_rounded++;
+}
+static void check_half(const uint16_t *h, float expected) {
+    const float x = half_to_float(*h);
+    if (!(fabsf(x - expected) <= fabsf(expected) * (1.0f / 2048.0f) + 6.0e-8f)) {
+        fprintf(stderr, "expected=%.9g half=%.9g\n", expected, x);
+        fail("F16 copy");
+    }
+}
+
+// One 1024-key tile of the BLAS path: positions start.., zero past base + rows.
+static void prepare(unsigned start, unsigned base, unsigned rows) {
+    static CudaPipe *f, *q8;
+    if (!f) { f = pipeline("f32_attention_prepare_kv_f16"); q8 = pipeline("f32_attention_prepare_kv_f16_q8kv"); }
+    const unsigned keys = 1024;
+    const size_t n = (size_t)KV_HEADS * keys * HD, bytes = n * 2;
+    BlasPush pc = {HD, HEADS, KV_HEADS, rows, 0, 0, base, start, keys};
+    CudaBuf *ka = buffer(bytes), *va = buffer(bytes), *kb = buffer(bytes), *vb = buffer(bytes);
+    const unsigned grid = (unsigned)((n / 4 + 255) / 256);
+    run(f, grid, 1, 1, (CudaBuf *[]){k32, v32, ka, va}, 4, &pc, sizeof pc, 0);
+    run(q8, grid, 1, 1, (CudaBuf *[]){k8, v8, kb, vb}, 4, &pc, sizeof pc, 0);
+    uint16_t *a = allocate(bytes), *b = allocate(bytes);
+    for (unsigned side = 0; side < 2; side++) {
+        download(side ? va : ka, a, bytes);
+        download(side ? vb : kb, b, bytes);
+        const float *values = side ? vf : kf;
+        for (size_t i = 0; i < n; i++) {
+            const unsigned d = i % HD, key = (unsigned)((i / HD) % keys), h = (unsigned)(i / ((size_t)keys * HD));
+            const unsigned position = start + key;
+            const size_t c = (size_t)position * STRIDE + (size_t)h * HD + d;
+            const int valid = position < base + rows;
+            check_half(a + i, valid ? values[c] : 0.0f);
+            if (valid) twin_half(a[i], b[i], c, side);
+            else if (a[i] != b[i]) fail("F16 tile padding differs");
+        }
+    }
+    cuda_free_buffer(ka); cuda_free_buffer(va); cuda_free_buffer(kb); cuda_free_buffer(vb);
+    free(a); free(b);
+    printf("PASS f32_attention_prepare_kv_f16_q8kv start=%u valid_to=%u (%zu double-rounded so far)\n", start, base + rows, double_rounded);
+    cases++;
+}
+
+// QSA's F16 staging of blocks [0, blocks): k16 in cache layout, V per block transposed.
+static void stage(unsigned blocks) {
+    static CudaPipe *f, *q8;
+    if (!f) { f = pipeline("qwen4_qsa_stage_kv"); q8 = pipeline("qwen4_qsa_stage_kv_q8kv"); }
+    const size_t n = (size_t)blocks * 4 * STRIDE, bytes = n * 2;
+    StagePush pc = {blocks, KV_HEADS};
+    CudaBuf *ka = buffer(bytes), *va = buffer(bytes), *kb = buffer(bytes), *vb = buffer(bytes);
+    const unsigned grid = (unsigned)(((size_t)blocks * KV_HEADS * 128 + 255) / 256);
+    run(f, grid, 1, 1, (CudaBuf *[]){k32, v32, ka, va}, 4, &pc, sizeof pc, 0);
+    run(q8, grid, 1, 1, (CudaBuf *[]){k8, v8, kb, vb}, 4, &pc, sizeof pc, 0);
+    uint16_t *a = allocate(bytes), *b = allocate(bytes);
+    for (unsigned side = 0; side < 2; side++) {
+        download(side ? va : ka, a, bytes);
+        download(side ? vb : kb, b, bytes);
+        for (size_t i = 0; i < n; i++) {
+            size_t c = i;
+            if (side) {
+                // vb[((block * KV_HEADS + h) * 256 + d) * 4 + j] holds V at position block * 4 + j.
+                const unsigned j = i % 4, d = (unsigned)((i / 4) % 256), h = (unsigned)((i / 1024) % KV_HEADS);
+                const size_t block = i / (1024 * KV_HEADS);
+                c = (block * 4 + j) * STRIDE + (size_t)h * HD + d;
+            }
+            check_half(a + i, (side ? vf : kf)[c]);
+            twin_half(a[i], b[i], c, side);
+        }
+    }
+    cuda_free_buffer(ka); cuda_free_buffer(va); cuda_free_buffer(kb); cuda_free_buffer(vb);
+    free(a); free(b);
+    printf("PASS qwen4_qsa_stage_kv_q8kv blocks=%u (%zu double-rounded so far)\n", blocks, double_rounded);
+    cases++;
+}
+
+int main(void) {
+    src = source();
+    ctx = cuda_init(0);
+    if (!ctx) fail("GPU init");
+    make_cache();
+    printf("cache: %u positions written by kv_cache_write_batched_q8\n", POSITIONS);
+    const unsigned naive_cases[][2] = {{1, 1}, {37, 3}, {255, 1}, {2049, 8}, {8000, 2}};
+    for (unsigned i = 0; i < sizeof naive_cases / sizeof naive_cases[0]; i++) naive(naive_cases[i][0], naive_cases[i][1]);
+    const unsigned list_cases[] = {1, 517, 2051, 4000};
+    for (unsigned i = 0; i < sizeof list_cases / sizeof list_cases[0]; i++) naive_list(list_cases[i]);
+    const unsigned split_cases[][2] = {{256, 1}, {2051, 1}, {70001, 1}, {256, 3}, {4097, 8}, {65536, 2}};
+    for (unsigned i = 0; i < sizeof split_cases / sizeof split_cases[0]; i++) split(split_cases[i][0], split_cases[i][1], 0);
+    const unsigned split_lists[] = {1, 2051, 5000, 4 * 2048 + 3};
+    for (unsigned i = 0; i < sizeof split_lists / sizeof split_lists[0]; i++) split(0, 1, split_lists[i]);
+    prepare(0, 0, 1024);
+    prepare(1024, 1500, 3);
+    prepare(65536, 0, POSITIONS);
+    stage(1);
+    stage(513);
+    stage(POSITIONS / 4);
+    printf("PASS %u Q8/F32 twin cases; %zu F16 copies one step nearer the exact value than the F32 twin's\n", cases, double_rounded);
+    return 0;
+}
