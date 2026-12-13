@@ -8208,11 +8208,24 @@ pub const ForwardCuda = struct {
         if (self.q4 == null or self.q4_chunk != 0 or self.model.placement.host_embeddings) return;
         const requested = @max(@as(u32, 1), envU32("ZINC_PREFILL_CHUNK", qwen4_prefill_chunk));
         const free_mib = shim.cuda_free_memory(self.ctx) / (1024 * 1024);
+        const required = self.q4.?.sparseAttentionRequired();
+        // hipBLASLt loads a GEMM's code object at its first call and, with no
+        // device memory left, retries the load on every call (0.2 s each on the
+        // R9700). Holding this guard until the reserve returns keeps the fit
+        // and the soft items below from taking the last runtime_headroom bytes.
+        var guard: ?CudaBuffer = buffer.createBuffer(self.ctx, runtime_headroom) catch |err| blk: {
+            if (required) {
+                logSparseScratchDoesNotFit(&self.q4.?, self.max_ctx, free_mib);
+                return err;
+            }
+            break :blk null;
+        };
+        defer if (guard) |*g| buffer.freeBuffer(g);
         const chunk = bounded_prefill.fit(self, requested, ensureBatch) catch |err| {
-            if (self.q4.?.sparseAttentionRequired()) logSparseScratchDoesNotFit(&self.q4.?, self.max_ctx, free_mib);
+            if (required) logSparseScratchDoesNotFit(&self.q4.?, self.max_ctx, free_mib);
             return err;
         };
-        std.debug.assert(!self.q4.?.sparseAttentionRequired() or self.q4.?.sparseAttentionReady());
+        std.debug.assert(!required or self.q4.?.sparseAttentionReady());
         self.q4_chunk = chunk;
         log.info("Qwen4: prefill chunks of {d} tokens, fitted before the first prefill ({d} MiB were free)", .{ chunk, free_mib });
         const d = self.d;
@@ -9014,10 +9027,14 @@ fn aliasRow(buf: *const CudaBuffer, t: u32, width: u32) !CudaBuffer {
 /// Say what to change when the scratch a long Qwen4 context requires (its
 /// prefill batch with sparse attention's F16 staging) cannot be allocated.
 fn logSparseScratchDoesNotFit(state: *const qwen4_cuda.State, max_ctx: u32, free_mib: u64) void {
-    log.err("Qwen4's prefill scratch, with {d} MiB of block-sparse attention staging, does not fit in the {d} MiB of device memory free at {d} context tokens: pass a smaller -c", .{
-        state.sparseStagingBytes() / (1024 * 1024), free_mib, max_ctx,
+    log.err("Qwen4's prefill scratch, with {d} MiB of block-sparse attention staging, does not fit in the {d} MiB of device memory free ({d} MiB of it kept for run-time kernel loads) at {d} context tokens: pass a smaller -c", .{
+        state.sparseStagingBytes() / (1024 * 1024), free_mib, runtime_headroom / (1024 * 1024), max_ctx,
     });
 }
+
+/// Device memory reserveRuntimeScratch leaves free for what loads lazily at
+/// run time, chiefly hipBLASLt's code objects (about 1 MB each).
+const runtime_headroom: usize = 64 * 1024 * 1024;
 
 /// Say what to change when an attention layer's KV cache cannot be allocated.
 fn logKvDoesNotFit(format: kv_storage.Format, max_ctx: u32) void {
