@@ -3238,10 +3238,14 @@ extern "C" __global__ void naive_attention_list(const float* q, const float* k, 
 // blockIdx.z (attention_split) or blockIdx.y (attention_split_combine) is the
 // row, which attends to seq_len + row keys and splits them as decode would,
 // min(row_max_splits, ceil(keys / row_block_keys)) ways; `splits` is then the
-// partials' stride, the most any row uses.
+// partials' stride, the most any row uses. Without row_block_keys, every row
+// splits `splits` ways in chunks of `chunk`, as decode does over a QSA key
+// list; row r's list is then list[r * list_stride ..]. The launch's rows are
+// row0, row0 + 1, ..., so one verify can take its rows' kernels in groups
+// that share the partials' stride.
 struct AttnSplitPush {
     unsigned head_dim, n_heads, n_kv_heads, seq_len, attn_scale_bits, sink_offset, chunk, splits;
-    unsigned row_block_keys, row_max_splits;
+    unsigned row_block_keys, row_max_splits, row0, list_stride;
 };
 __device__ __forceinline__ void zinc_attention_split_row(AttnSplitPush& pc, unsigned row, unsigned& used) {
     used = pc.splits;
@@ -3259,9 +3263,11 @@ __device__ __forceinline__ void zinc_attention_split(const float* q, const float
     __shared__ unsigned s_key[32];
     __shared__ float s_max[8], s_sum[8], s_rescale[8];
     unsigned used;
-    zinc_attention_split_row(pc, blockIdx.z, used);
-    q += (size_t)blockIdx.z * pc.n_heads * pc.head_dim;
-    part += (size_t)blockIdx.z * pc.n_heads * pc.splits * (pc.head_dim + 2u);
+    const unsigned r = pc.row0 + blockIdx.z;
+    zinc_attention_split_row(pc, r, used);
+    q += (size_t)r * pc.n_heads * pc.head_dim;
+    part += (size_t)r * pc.n_heads * pc.splits * (pc.head_dim + 2u);
+    if (List) list += (size_t)r * pc.list_stride;
     const unsigned kv_head = blockIdx.x, split = blockIdx.y, tid = threadIdx.x;
     const unsigned lane = tid & 31u, warp = tid >> 5;
     const unsigned hd = pc.head_dim, nd4 = hd >> 2, group = pc.n_heads / pc.n_kv_heads, h0 = kv_head * group;
@@ -3356,9 +3362,10 @@ extern "C" __global__ void attention_split_list(const float* q, const float* k, 
 extern "C" __global__ void attention_split_combine(const float* part, const float* sinks, float* out, AttnSplitPush pc) {
     __shared__ float s_w[256], s_l[256];
     unsigned used;
-    zinc_attention_split_row(pc, blockIdx.y, used);
-    part += (size_t)blockIdx.y * pc.n_heads * pc.splits * (pc.head_dim + 2u);
-    out += (size_t)blockIdx.y * pc.n_heads * pc.head_dim;
+    const unsigned r = pc.row0 + blockIdx.y;
+    zinc_attention_split_row(pc, r, used);
+    part += (size_t)r * pc.n_heads * pc.splits * (pc.head_dim + 2u);
+    out += (size_t)r * pc.n_heads * pc.head_dim;
     const unsigned stride = pc.splits;
     pc.splits = used;
     const unsigned head = blockIdx.x, tid = threadIdx.x, hd = pc.head_dim, row = hd + 2u;
@@ -16773,11 +16780,12 @@ __device__ __forceinline__ unsigned zinc_qsa_scan(unsigned v, unsigned* buf, uns
 
 // Mark each token's selected blocks in mask[t * words ..]: all of its complete
 // blocks when there are at most n_top, else the n_top highest scores (ties go to
-// the lower block). With `list` (one token), also write list[0] = key count and
-// list[1 ..] = the selected cache positions in order: the selected blocks'
+// the lower block). With `with_list` (decode, or a verify's few rows), also
+// write token t's key list at list + t * list_stride: [0] = key count and
+// [1 ..] = the selected cache positions in order, the selected blocks'
 // members, then the incomplete tail. Scores are sums of relus, so >= 0, and
 // their bit patterns order like the values. One 256-thread block per token.
-struct QsaSelectPush { unsigned t0, base, kpool, n_top, stride, words, with_list; };
+struct QsaSelectPush { unsigned t0, base, kpool, n_top, stride, words, with_list, list_stride; };
 extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_select(const float* scores, unsigned* mask, unsigned* list, QsaSelectPush pc) {
     __shared__ unsigned hist[256], scan[256];
     __shared__ unsigned s_bucket, s_remaining;
@@ -16845,6 +16853,7 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_select(const float* 
         mrow[w] = bits;
     }
     if (!pc.with_list) return;
+    list += (size_t)t * pc.list_stride;
     unsigned sel_total;
     const unsigned sel_rank = zinc_qsa_scan(sel_local, hist, sel_total);
     unsigned out = 1u + sel_rank * pc.kpool;

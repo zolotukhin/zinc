@@ -47,7 +47,7 @@ const QsaScoreWmmaPush = extern struct { t0: u32, base: u32, heads: u32, stride:
 const QsaTileListPush = extern struct { T: u32, base: u32, kpool: u32, n_top: u32, words: u32, stride: u32, use_mask: u32 };
 const QsaAttnPush = extern struct { T: u32, base: u32, heads: u32, kv_heads: u32, stride: u32, scale: u32, sink: u32 };
 const QsaStagePush = extern struct { blocks: u32, kv_heads: u32 };
-const QsaSelectPush = extern struct { t0: u32, base: u32, kpool: u32, n_top: u32, stride: u32, words: u32, with_list: u32 };
+const QsaSelectPush = extern struct { t0: u32, base: u32, kpool: u32, n_top: u32, stride: u32, words: u32, with_list: u32, list_stride: u32 };
 
 /// Bound on the block scores one selection pass holds; longer contexts score
 /// fewer tokens per pass.
@@ -142,8 +142,14 @@ pub const Qsa = struct {
     /// Block scores of up to `score_rows` tokens.
     scores: CudaBuffer,
     score_rows: u32,
-    /// Decode keys: their count, then their cache positions in order.
+    /// Key lists of decode's token or a verify's first `list_rows` tokens,
+    /// `listStride()` words each: their count, then their cache positions in
+    /// order.
     list: CudaBuffer,
+
+    /// Tokens whose key lists `list` holds: decode's one, or a speculative
+    /// verify's rows (forward_cuda's verify_attn_max_rows).
+    pub const list_rows: u32 = 8;
 
     /// First position whose token selects blocks.
     pub fn firstSparse(self: *const Qsa) u32 {
@@ -153,6 +159,11 @@ pub const Qsa = struct {
     /// Most keys a selecting token attends to: its blocks and its tail.
     pub fn maxKeys(self: *const Qsa) u32 {
         return self.n_top * self.kpool + self.kpool - 1;
+    }
+
+    /// Words per token in `list`: the key count, then up to maxKeys keys.
+    pub fn listStride(self: *const Qsa) u32 {
+        return 1 + self.maxKeys();
     }
 
     fn destroyTokens(self: *Qsa) void {
@@ -510,7 +521,7 @@ pub const State = struct {
             .scores = try guard.createBuffer(@as(usize, score_rows) * max_blocks * f4),
             .score_rows = score_rows,
             .kv_dim = model.config.n_kv_heads * model.config.head_dim,
-            .list = try guard.createBuffer((1 + @as(usize, n_top) * kpool + kpool - 1) * @sizeOf(u32)),
+            .list = try guard.createBuffer(@as(usize, Qsa.list_rows) * (1 + @as(usize, n_top) * kpool + kpool - 1) * @sizeOf(u32)),
         };
     }
 
@@ -538,7 +549,8 @@ pub const State = struct {
     /// `base ..` whose attention input is `x`: store their raw keys, pool the
     /// blocks they complete, and, for tokens that select, score the blocks.
     /// Prefill marks the selected blocks of token t in `qsa.mask` row t; decode
-    /// (`T` = 1) writes the key list `qsa.list`.
+    /// and verifies (`T` <= list_rows) also write each token's key list to
+    /// `qsa.list`.
     /// @returns True when some token selects, so attention must honor the selection.
     pub fn qsaDispatch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, T: u32, base: u32, inv_freq: *const CudaBuffer, rope_dim: u32) bool {
         const qsa = if (self.qsa) |*q| q else return false;
@@ -571,7 +583,7 @@ pub const State = struct {
                 const sp = QsaScorePush{ .t0 = t0, .base = base, .heads = qsa.heads, .stride = qsa.max_blocks, .kpool = qsa.kpool, .n_top = qsa.n_top, .scale = scale };
                 cmd.dispatch(&self.pipes.qsa_score, .{ ceilDiv(blocks, 32), rows, 1 }, .{ 256, 1, 1 }, &.{ &qsa.q, &ql.pooled, &qsa.scores }, &sp, @sizeOf(QsaScorePush), 0);
             }
-            const sel = QsaSelectPush{ .t0 = t0, .base = base, .kpool = qsa.kpool, .n_top = qsa.n_top, .stride = qsa.max_blocks, .words = qsa.words, .with_list = @intFromBool(T == 1) };
+            const sel = QsaSelectPush{ .t0 = t0, .base = base, .kpool = qsa.kpool, .n_top = qsa.n_top, .stride = qsa.max_blocks, .words = qsa.words, .with_list = @intFromBool(T <= Qsa.list_rows), .list_stride = qsa.listStride() };
             cmd.dispatch(&self.pipes.qsa_select, .{ rows, 1, 1 }, .{ 256, 1, 1 }, &.{ &qsa.scores, &qsa.mask, &qsa.list }, &sel, @sizeOf(QsaSelectPush), 0);
         }
         return true;
