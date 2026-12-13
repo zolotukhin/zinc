@@ -6489,9 +6489,40 @@ extern "C" __global__ void dmmv_q4k_experts_dual(const unsigned* a_u32, const fl
     }
 }
 
+// The wave MoE kernels' Q4_K dots fix their rounding in source, so kernels
+// that share the arithmetic produce the same bits however the compiler would
+// contract it. Each weight is fma(f, q, -b); each four-term dot rounds one
+// product alone and fuses the other three in order; the four dots add in
+// order. ROCm compiled decode's gate/up (dmmv_q4k_experts_gu_wave) to round
+// the last dot's x product alone and every other dot's y product, and the
+// down kernels to round y everywhere. GateUp keeps those orders, so decode's
+// results did not move when they were pinned, and a verify's grouped gate/up
+// (dmmv_q4k_experts_gu_grouped) matches decode bit for bit.
+__device__ __forceinline__ float zinc_dot4_y(float a, float b, float c, float d, float4 v) {
+    float s = b * v.y;
+    s = fmaf(a, v.x, s);
+    s = fmaf(c, v.z, s);
+    return fmaf(d, v.w, s);
+}
+__device__ __forceinline__ float zinc_dot4_x(float a, float b, float c, float d, float4 v) {
+    float s = a * v.x;
+    s = fmaf(b, v.y, s);
+    s = fmaf(c, v.z, s);
+    return fmaf(d, v.w, s);
+}
+template <bool GateUp>
+__device__ __forceinline__ float zinc_q4k_dot16(const float* o, float4 by0, float4 by1, float4 by2, float4 by3) {
+    float sum = zinc_dot4_y(o[0], o[1], o[2], o[3], by0);
+    sum += zinc_dot4_y(o[4], o[5], o[6], o[7], by1);
+    sum += zinc_dot4_y(o[8], o[9], o[10], o[11], by2);
+    sum += GateUp ? zinc_dot4_x(o[12], o[13], o[14], o[15], by3) : zinc_dot4_y(o[12], o[13], o[14], o[15], by3);
+    return sum;
+}
+
 // One 16-lane share of a Q4_K superblock dot, in the lane layout and
 // arithmetic of dmmv_q4k_experts: `blk` is the superblock's u32 index, by0..by3
 // the lane's activations, q_off and shift from its lane id.
+template <bool GateUp>
 __device__ __forceinline__ float zinc_q4k_part16(const unsigned* a_u32, unsigned blk, unsigned q_off, unsigned shift,
                                                  float4 by0, float4 by1, float4 by2, float4 by3) {
     unsigned dd = a_u32[blk];
@@ -6504,16 +6535,17 @@ __device__ __forceinline__ float zinc_q4k_part16(const unsigned* a_u32, unsigned
     float f1 = d * (float)((s0 >> 8) & 0x3Fu), b1 = dm * (float)((s1 >> 8) & 0x3Fu);
     float f2 = d * (float)((s2 & 0xFu) | ((s0 & 0xC0u) >> 2)), b2 = dm * (float)(((s2 & 0xF0u) >> 4) | ((s1 & 0xC0u) >> 2));
     float f3 = d * (float)(((s2 >> 8) & 0xFu) | (((s0 >> 8) & 0xC0u) >> 2)), b3 = dm * (float)((((s2 >> 8) & 0xF0u) >> 4) | (((s1 >> 8) & 0xC0u) >> 2));
-    float sum = (f0*(float)(qs0&0xFu)-b0)*by0.x + (f0*(float)((qs0>>8)&0xFu)-b0)*by0.y + (f0*(float)((qs0>>16)&0xFu)-b0)*by0.z + (f0*(float)((qs0>>24)&0xFu)-b0)*by0.w;
-    sum += (f1*(float)((qs0>>4)&0xFu)-b1)*by1.x + (f1*(float)((qs0>>12)&0xFu)-b1)*by1.y + (f1*(float)((qs0>>20)&0xFu)-b1)*by1.z + (f1*(float)((qs0>>28)&0xFu)-b1)*by1.w;
-    sum += (f2*(float)(qs1&0xFu)-b2)*by2.x + (f2*(float)((qs1>>8)&0xFu)-b2)*by2.y + (f2*(float)((qs1>>16)&0xFu)-b2)*by2.z + (f2*(float)((qs1>>24)&0xFu)-b2)*by2.w;
-    sum += (f3*(float)((qs1>>4)&0xFu)-b3)*by3.x + (f3*(float)((qs1>>12)&0xFu)-b3)*by3.y + (f3*(float)((qs1>>20)&0xFu)-b3)*by3.z + (f3*(float)((qs1>>28)&0xFu)-b3)*by3.w;
-    return sum;
+    float o[16];
+    o[0] = fmaf(f0, (float)(qs0&0xFu), -b0); o[1] = fmaf(f0, (float)((qs0>>8)&0xFu), -b0); o[2] = fmaf(f0, (float)((qs0>>16)&0xFu), -b0); o[3] = fmaf(f0, (float)((qs0>>24)&0xFu), -b0);
+    o[4] = fmaf(f1, (float)((qs0>>4)&0xFu), -b1); o[5] = fmaf(f1, (float)((qs0>>12)&0xFu), -b1); o[6] = fmaf(f1, (float)((qs0>>20)&0xFu), -b1); o[7] = fmaf(f1, (float)((qs0>>28)&0xFu), -b1);
+    o[8] = fmaf(f2, (float)(qs1&0xFu), -b2); o[9] = fmaf(f2, (float)((qs1>>8)&0xFu), -b2); o[10] = fmaf(f2, (float)((qs1>>16)&0xFu), -b2); o[11] = fmaf(f2, (float)((qs1>>24)&0xFu), -b2);
+    o[12] = fmaf(f3, (float)((qs1>>4)&0xFu), -b3); o[13] = fmaf(f3, (float)((qs1>>12)&0xFu), -b3); o[14] = fmaf(f3, (float)((qs1>>20)&0xFu), -b3); o[15] = fmaf(f3, (float)((qs1>>28)&0xFu), -b3);
+    return zinc_q4k_dot16<GateUp>(o, by0, by1, by2, by3);
 }
 
 // zinc_q4k_part16 split so several tokens can share one dequantization:
 // the six words a lane reads of a superblock (`p` points at it, `qo` =
-// q_off / 4), the lane's 16 weights (f * q - b), then the dot with by0..by3.
+// q_off / 4), then the lane's 16 weights (f * q - b), for zinc_q4k_dot16.
 // The arithmetic is zinc_q4k_part16's, so the result is too. Masking four
 // nibbles at once lets ROCm convert each with one v_cvt_f32_ubyteN (the asm
 // keeps the compiler from folding the mask back into per-nibble bit-field
@@ -6546,18 +6578,10 @@ __device__ __forceinline__ void zinc_q4k_deq16(ZincQ4kWords w, unsigned shift, f
     unsigned lo0 = w.qs0 & 0x0F0F0F0Fu, hi0 = (w.qs0 >> 4) & 0x0F0F0F0Fu;
     unsigned lo1 = w.qs1 & 0x0F0F0F0Fu, hi1 = (w.qs1 >> 4) & 0x0F0F0F0Fu;
     ZINC_OPAQUE_U32(lo0); ZINC_OPAQUE_U32(hi0); ZINC_OPAQUE_U32(lo1); ZINC_OPAQUE_U32(hi1);
-    o[0] = f0*(float)(lo0&0xFFu)-b0; o[1] = f0*(float)((lo0>>8)&0xFFu)-b0; o[2] = f0*(float)((lo0>>16)&0xFFu)-b0; o[3] = f0*(float)(lo0>>24)-b0;
-    o[4] = f1*(float)(hi0&0xFFu)-b1; o[5] = f1*(float)((hi0>>8)&0xFFu)-b1; o[6] = f1*(float)((hi0>>16)&0xFFu)-b1; o[7] = f1*(float)(hi0>>24)-b1;
-    o[8] = f2*(float)(lo1&0xFFu)-b2; o[9] = f2*(float)((lo1>>8)&0xFFu)-b2; o[10] = f2*(float)((lo1>>16)&0xFFu)-b2; o[11] = f2*(float)(lo1>>24)-b2;
-    o[12] = f3*(float)(hi1&0xFFu)-b3; o[13] = f3*(float)((hi1>>8)&0xFFu)-b3; o[14] = f3*(float)((hi1>>16)&0xFFu)-b3; o[15] = f3*(float)(hi1>>24)-b3;
-}
-
-__device__ __forceinline__ float zinc_q4k_dotw16(const float* o, float4 by0, float4 by1, float4 by2, float4 by3) {
-    float sum = o[0]*by0.x + o[1]*by0.y + o[2]*by0.z + o[3]*by0.w;
-    sum += o[4]*by1.x + o[5]*by1.y + o[6]*by1.z + o[7]*by1.w;
-    sum += o[8]*by2.x + o[9]*by2.y + o[10]*by2.z + o[11]*by2.w;
-    sum += o[12]*by3.x + o[13]*by3.y + o[14]*by3.z + o[15]*by3.w;
-    return sum;
+    o[0] = fmaf(f0, (float)(lo0&0xFFu), -b0); o[1] = fmaf(f0, (float)((lo0>>8)&0xFFu), -b0); o[2] = fmaf(f0, (float)((lo0>>16)&0xFFu), -b0); o[3] = fmaf(f0, (float)(lo0>>24), -b0);
+    o[4] = fmaf(f1, (float)(hi0&0xFFu), -b1); o[5] = fmaf(f1, (float)((hi0>>8)&0xFFu), -b1); o[6] = fmaf(f1, (float)((hi0>>16)&0xFFu), -b1); o[7] = fmaf(f1, (float)(hi0>>24), -b1);
+    o[8] = fmaf(f2, (float)(lo1&0xFFu), -b2); o[9] = fmaf(f2, (float)((lo1>>8)&0xFFu), -b2); o[10] = fmaf(f2, (float)((lo1>>16)&0xFFu), -b2); o[11] = fmaf(f2, (float)(lo1>>24), -b2);
+    o[12] = fmaf(f3, (float)(hi1&0xFFu), -b3); o[13] = fmaf(f3, (float)((hi1>>8)&0xFFu), -b3); o[14] = fmaf(f3, (float)((hi1>>16)&0xFFu), -b3); o[15] = fmaf(f3, (float)(hi1>>24), -b3);
 }
 
 // ---- wave-per-row MoE decode (Qwen4) ------------------------------------------
@@ -6625,8 +6649,8 @@ extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_gu_wave(
         for (unsigned i = grp; i < bpr; i += 2u) {
             const unsigned bidx = (i * 256u + y_loc) >> 2, bidx2 = (i * 256u + y_loc + 128u) >> 2;
             const float4 by0 = xv[bidx], by1 = xv[bidx + 8u], by2 = xv[bidx2], by3 = xv[bidx2 + 8u];
-            sg += zinc_q4k_part16(a_gate, ag + i * 36u, q_off, shift, by0, by1, by2, by3);
-            su += zinc_q4k_part16(a_up, au + i * 36u, q_off, shift, by0, by1, by2, by3);
+            sg += zinc_q4k_part16<true>(a_gate, ag + i * 36u, q_off, shift, by0, by1, by2, by3);
+            su += zinc_q4k_part16<true>(a_up, au + i * 36u, q_off, shift, by0, by1, by2, by3);
         }
     } else if (g < routed + pc.sh_rows) {
         const size_t off = (size_t)(g - routed) * (pc.K >> 5) * 34u;
@@ -6679,7 +6703,7 @@ extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_down_wave(
         const float4* xv = (const float4*)(act + (size_t)e * pc.K);
         for (unsigned i = grp; i < bpr; i += 2u) {
             const unsigned bidx = (i * 256u + y_loc) >> 2, bidx2 = (i * 256u + y_loc + 128u) >> 2;
-            part[e] += zinc_q4k_part16(a_down, base + i * 36u, q_off, shift, xv[bidx], xv[bidx + 8u], xv[bidx2], xv[bidx2 + 8u]);
+            part[e] += zinc_q4k_part16<false>(a_down, base + i * 36u, q_off, shift, xv[bidx], xv[bidx + 8u], xv[bidx2], xv[bidx2 + 8u]);
         }
     }
     float sh = 0.0f;
@@ -6703,8 +6727,9 @@ extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_down_wave(
 // by expert: a wave owns (distinct expert, row) and dequantizes each weight
 // once for every token routed to that expert; the Q8_0 shared expert's rows
 // serve all T tokens. The expert table comes from moe_router_topk (group_t =
-// T). Per token the lane split, accumulation order and reductions are the
-// per-token kernel's, so act and gate_scalar are bit-identical to it.
+// T). Per token the lane split, rounding order (zinc_q4k_dot16<true>),
+// accumulation order and reductions are the per-token kernel's, so act and
+// gate_scalar are bit-identical to it.
 // sh_rows == M, M % 8 == 0, T <= 8, T * n_used <= 64.
 // grid = (sh_rows / 8 + 1 + ceil(T * n_used * M / 8)): shared rows, then the
 // gate scalars (one wave per token), then the routed waves; waves past U * M
@@ -6812,13 +6837,13 @@ extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_gu_grouped(
 #pragma unroll
             for (unsigned j = 0; j < 4u; ++j) {
                 if (jc + j >= n) break;
-                sg[j] += zinc_q4k_dotw16(wq, a0[j], a1[j], a2[j], a3[j]);
+                sg[j] += zinc_q4k_dot16<true>(wq, a0[j], a1[j], a2[j], a3[j]);
             }
             zinc_q4k_deq16(zinc_q4k_load16(pu, q_off >> 2), shift, wq);
 #pragma unroll
             for (unsigned j = 0; j < 4u; ++j) {
                 if (jc + j >= n) break;
-                su[j] += zinc_q4k_dotw16(wq, a0[j], a1[j], a2[j], a3[j]);
+                su[j] += zinc_q4k_dot16<true>(wq, a0[j], a1[j], a2[j], a3[j]);
             }
             pg += 72u; pu += 72u; xb += 512u;
         }
@@ -6835,7 +6860,7 @@ extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_gu_grouped(
 }
 
 // dmmv_q4k_experts_down_wave for a verify's rows: the same grid, lane split
-// and arithmetic (zinc_q4k_deq16 + zinc_q4k_dotw16 = zinc_q4k_part16), so
+// and arithmetic (zinc_q4k_deq16 + zinc_q4k_dot16 = zinc_q4k_part16), so
 // the same bits, with each slot's loads at immediate offsets from one pointer.
 // On the R9700 this is 13% faster than the original at 4 tokens (43.6 -> 37.9
 // us a layer, in place) but 20% slower in single-token decode (17.4 -> 20.8
@@ -6866,7 +6891,7 @@ extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_down_wave_t(
         for (unsigned i = grp; i < bpr; i += 2u) {
             float o[16];
             zinc_q4k_deq16(zinc_q4k_load16(p, q_off >> 2), shift, o);
-            part[e] += zinc_q4k_dotw16(o, xv[0], xv[8], xv[32], xv[40]);
+            part[e] += zinc_q4k_dot16<false>(o, xv[0], xv[8], xv[32], xv[40]);
             p += 72u; xv += 128u;
         }
     }
