@@ -11,7 +11,13 @@
 // 262,143 tokens, with continuous scores, relu sums and heavy ties. Every word
 // of both mask and key-list buffers, guards included, must match, and both
 // must match an independent CPU selection (the n_top highest scores, ties to
-// the lower block). Then it times both kernels per launch.
+// the lower block). Every row with a key list also goes through this tree's
+// split selection (qwen4_qsa_select_hist x 3, then qwen4_qsa_select_mask),
+// twice and with an odd slice count, on one workspace that is zeroed once:
+// it must match too, and leave the workspace's histograms and counts at zero.
+// A stress loop repeats the split on an 8-row verify. Then it times, per
+// call with the launches back to back in one submission, the reference
+// kernel, this tree's, and the split's four launches.
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -21,7 +27,11 @@
 #include <time.h>
 
 typedef struct { unsigned t0, base, kpool, n_top, stride, words, with_list, list_stride; } Push;
+typedef struct { unsigned t0, base, kpool, n_top, words, list_stride, slice_words, ws_stride, stride, pass; } SplitPush;
 enum { KPOOL = 4, N_TOP = 512, LIST_ROWS = 8 };
+// kernels.cu's zinc_qsa_ws_state, zinc_qsa_ws_eq and zinc_qsa_split_max_words;
+// one workspace stride, as one Qsa keeps, for every case.
+enum { WS_STATE = 5120, WS_HEAD = 5124, SPLIT_MAX_WORDS = 4096, WS_STRIDE = (WS_HEAD + SPLIT_MAX_WORDS + 63) / 64 * 64 };
 static const unsigned guard_mask = 0xA5A5A5A5u, guard_list = 0x5A5A5A5Au;
 
 static void fail(const char *what) {
@@ -114,6 +124,61 @@ static void cpu_select(const float *row, Push p, unsigned t, unsigned *mask, uns
 }
 
 typedef struct { CudaCtx *ctx; CudaPipe *pipe; } Side;
+typedef struct { CudaCtx *ctx; CudaPipe *hist, *mask; CudaBuf *ws; } Split;
+static Split g_split;
+static unsigned g_split_cases;
+
+// qwen4_cuda.zig's Qsa.splitSlices: about 2,048 blocks a slice, at most 32,
+// no empty slice. `forced` replaces the slice count it aims for.
+static unsigned slices_for(unsigned blocks, unsigned forced, unsigned *slice_words) {
+    const unsigned words = (blocks + 31) / 32;
+    unsigned want = forced ? forced : (blocks + 2047) / 2048;
+    if (want < 1) want = 1;
+    if (want > 32) want = 32;
+    *slice_words = (words + want - 1) / want;
+    return (words + *slice_words - 1) / *slice_words;
+}
+static SplitPush split_push(Push p, unsigned slice_words) {
+    SplitPush q = {p.t0, p.base, p.kpool, p.n_top, p.words, p.list_stride, slice_words, WS_STRIDE, p.stride, 0};
+    return q;
+}
+static void split_dispatch(CudaCmd *cmd, CudaBuf *scores, CudaBuf *mask, CudaBuf *list, SplitPush p, unsigned slices, unsigned rows) {
+    unsigned grid[] = {slices, rows, 1}, block[] = {256, 1, 1};
+    CudaBuf *hb[] = {scores, g_split.ws}, *mb[] = {scores, mask, list, g_split.ws};
+    for (p.pass = 0; p.pass < 3; p.pass++) cuda_dispatch(cmd, g_split.hist, grid, block, hb, 2, &p, sizeof p, 0);
+    cuda_dispatch(cmd, g_split.mask, grid, block, mb, 4, &p, sizeof p, 0);
+}
+static void split_launch(CudaBuf *scores, CudaBuf *mask, CudaBuf *list, SplitPush p, unsigned slices, unsigned rows, unsigned times) {
+    CudaCmd *cmd = cuda_begin_command(g_split.ctx);
+    for (unsigned i = 0; i < times; i++) split_dispatch(cmd, scores, mask, list, p, slices, rows);
+    cuda_commit_and_wait(cmd);
+    if (*cuda_last_error()) fail("split launch");
+}
+// After a split call every row's histograms and finished-block count are zero.
+static void check_ws_clean(const char *what) {
+    static unsigned w[LIST_ROWS * WS_STRIDE];
+    cuda_download(g_split.ctx, g_split.ws, w, sizeof w);
+    for (unsigned r = 0; r < LIST_ROWS; r++) {
+        const unsigned *row = w + (size_t)r * WS_STRIDE;
+        for (unsigned i = 0; i < WS_STATE; i++) if (row[i]) { fprintf(stderr, "%s: row %u word %u\n", what, r, i); fail("split selection left a histogram dirty"); }
+        if (row[WS_STATE + 3]) { fprintf(stderr, "%s: row %u\n", what, r); fail("split selection left its block count set"); }
+    }
+}
+// The split selection of one case into fresh guarded buffers; returns its
+// slice count.
+static unsigned split_case(const float *sc, size_t sn, const unsigned *m0, size_t mn, const unsigned *l0, size_t ln,
+                           Push p, unsigned rows, unsigned forced, unsigned *mo, unsigned *lo) {
+    const unsigned blocks = (p.base + p.t0 + rows) / p.kpool;
+    unsigned slice_words;
+    const unsigned slices = slices_for(blocks, forced, &slice_words);
+    CudaBuf *s = buffer(g_split.ctx, sc, sn * 4), *m = buffer(g_split.ctx, m0, mn * 4), *l = buffer(g_split.ctx, l0, ln * 4);
+    split_launch(s, m, l, split_push(p, slice_words), slices, rows, 1);
+    cuda_download(g_split.ctx, m, mo, mn * 4);
+    cuda_download(g_split.ctx, l, lo, ln * 4);
+    cuda_free_buffer(s); cuda_free_buffer(m); cuda_free_buffer(l);
+    check_ws_clean("split case");
+    return slices;
+}
 
 static void launch(Side s, CudaBuf *scores, CudaBuf *mask, CudaBuf *list, Push p, unsigned rows, unsigned times) {
     unsigned grid[] = {rows, 1, 1}, block[] = {256, 1, 1};
@@ -160,7 +225,57 @@ static void test_case(Side cur, Side ref, int gen, unsigned base, unsigned t0, u
         fprintf(stderr, "%s base=%u t0=%u rows=%u\n", gen_name[gen], base, t0, rows);
         fail("selection differs from the CPU reference");
     }
+    // The split selection, on what the previous calls left in the workspace:
+    // twice with the host's slicing, then with seven slices.
+    if (with_list && rows <= LIST_ROWS && p.words <= SPLIT_MAX_WORDS) {
+        const unsigned forced[] = {0, 0, 7};
+        for (int k = 0; k < 3; k++) {
+            const unsigned slices = split_case(sc, sn, m0, mn, l0, ln, p, rows, forced[k], mc, lc);
+            if (memcmp(mc, mr, mn * 4) || memcmp(lc, lr, ln * 4)) {
+                fprintf(stderr, "%s base=%u t0=%u rows=%u slices=%u call=%d\n", gen_name[gen], base, t0, rows, slices, k);
+                fail("the split selection differs from the reference kernel's");
+            }
+        }
+        g_split_cases++;
+    }
     free(sc); free(m0); free(l0); free(mc); free(lc); free(mr); free(lr); free(me); free(le);
+}
+
+// Back-to-back split calls of an 8-row verify at 239K, scores changing every
+// call, each checked against the reference kernel.
+static void stress_split(Side ref, unsigned calls) {
+    const unsigned rows = 8, base = 239133, max_blocks = 65536;
+    Push p = {0, base, KPOOL, N_TOP, max_blocks, (max_blocks + 31) / 32, 1, 1 + N_TOP * KPOOL + KPOOL - 1};
+    const size_t sn = (size_t)rows * max_blocks, mn = (size_t)rows * p.words + 64, ln = (size_t)LIST_ROWS * p.list_stride + 64;
+    float *sc = host(sn * 4);
+    unsigned *m0 = host(mn * 4), *l0 = host(ln * 4), *mr = host(mn * 4), *lr = host(ln * 4), *ms = host(mn * 4), *ls = host(ln * 4);
+    for (size_t i = 0; i < mn; i++) m0[i] = guard_mask;
+    for (size_t i = 0; i < ln; i++) l0[i] = guard_list;
+    unsigned slice_words;
+    const unsigned slices = slices_for((base + rows) / KPOOL, 0, &slice_words);
+    CudaBuf *ss = buffer(g_split.ctx, NULL, sn * 4), *sm = buffer(g_split.ctx, m0, mn * 4), *sl = buffer(g_split.ctx, l0, ln * 4);
+    CudaBuf *rs = buffer(ref.ctx, NULL, sn * 4), *rm = buffer(ref.ctx, m0, mn * 4), *rl = buffer(ref.ctx, l0, ln * 4);
+    for (unsigned c = 0; c < calls; c++) {
+        const int gen = (int)(c % GENS);
+        for (unsigned tl = 0; tl < rows; tl++) {
+            const unsigned nv = (base + tl + 1) / KPOOL;
+            for (unsigned g = 0; g < max_blocks; g++) sc[(size_t)tl * max_blocks + g] = g < nv ? score(gen, tl + 8 * c, g) : 0.0f;
+        }
+        cuda_upload(g_split.ctx, ss, sc, sn * 4);
+        cuda_upload(ref.ctx, rs, sc, sn * 4);
+        split_launch(ss, sm, sl, split_push(p, slice_words), slices, rows, 1);
+        launch(ref, rs, rm, rl, p, rows, 1);
+        cuda_download(g_split.ctx, sm, ms, mn * 4); cuda_download(g_split.ctx, sl, ls, ln * 4);
+        cuda_download(ref.ctx, rm, mr, mn * 4); cuda_download(ref.ctx, rl, lr, ln * 4);
+        if (memcmp(ms, mr, mn * 4) || memcmp(ls, lr, ln * 4)) {
+            fprintf(stderr, "stress call %u (%s)\n", c, gen_name[gen]);
+            fail("a repeated split selection differs from the reference kernel's");
+        }
+    }
+    check_ws_clean("stress");
+    cuda_free_buffer(ss); cuda_free_buffer(sm); cuda_free_buffer(sl);
+    cuda_free_buffer(rs); cuda_free_buffer(rm); cuda_free_buffer(rl);
+    free(sc); free(m0); free(l0); free(mr); free(lr); free(ms); free(ls);
 }
 
 static double now_us(void) {
@@ -168,8 +283,9 @@ static double now_us(void) {
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec * 1e6 + t.tv_nsec / 1e3;
 }
-// Microseconds per launch: `times` launches in one submission, best of 3.
-static double time_side(Side s, int gen, unsigned base, unsigned rows, unsigned with_list, unsigned max_blocks) {
+// Microseconds per call: `times` calls in one submission, best of 3. A call
+// is one launch of `s`, or with `split` the split selection's four.
+static double time_side(Side s, int split, int gen, unsigned base, unsigned rows, unsigned with_list, unsigned max_blocks) {
     Push p = {0, base, KPOOL, N_TOP, max_blocks, (max_blocks + 31) / 32, with_list, 1 + N_TOP * KPOOL + KPOOL - 1};
     const size_t sn = (size_t)rows * max_blocks;
     float *sc = host(sn * 4);
@@ -180,11 +296,16 @@ static double time_side(Side s, int gen, unsigned base, unsigned rows, unsigned 
     CudaBuf *b = buffer(s.ctx, sc, sn * 4), *m = buffer(s.ctx, NULL, (size_t)rows * p.words * 4 + 256),
             *l = buffer(s.ctx, NULL, (size_t)LIST_ROWS * p.list_stride * 4);
     const unsigned times = rows >= 64 ? 10 : 200;
-    launch(s, b, m, l, p, rows, 5);
+    unsigned slice_words;
+    const unsigned slices = slices_for((base + rows) / KPOOL, 0, &slice_words);
+    const SplitPush sp = split_push(p, slice_words);
+    if (split) split_launch(b, m, l, sp, slices, rows, 5);
+    else launch(s, b, m, l, p, rows, 5);
     double best = 1e30;
     for (int k = 0; k < 3; k++) {
         const double t0 = now_us();
-        launch(s, b, m, l, p, rows, times);
+        if (split) split_launch(b, m, l, sp, slices, rows, times);
+        else launch(s, b, m, l, p, rows, times);
         const double us = (now_us() - t0) / times;
         if (us < best) best = us;
     }
@@ -200,6 +321,16 @@ int main(int argc, char **argv) {
     cur.pipe = cuda_create_pipeline(cur.ctx, current, "qwen4_qsa_select", NULL, 0);
     ref.pipe = cuda_create_pipeline(ref.ctx, original, "qwen4_qsa_select", NULL, 0);
     if (!cur.pipe || !ref.pipe) fail("compile kernels");
+    g_split.ctx = cur.ctx;
+    g_split.hist = cuda_create_pipeline(cur.ctx, current, "qwen4_qsa_select_hist", NULL, 0);
+    g_split.mask = cuda_create_pipeline(cur.ctx, current, "qwen4_qsa_select_mask", NULL, 0);
+    if (!g_split.hist || !g_split.mask) fail("compile the split kernels");
+    {
+        unsigned *z = calloc((size_t)LIST_ROWS * WS_STRIDE, 4);
+        if (!z) fail("host allocation");
+        g_split.ws = buffer(cur.ctx, z, (size_t)LIST_ROWS * WS_STRIDE * 4);
+        free(z);
+    }
     const unsigned B256K = 65536; // max_blocks at -c 262144
     unsigned count = 0;
     for (int gen = 0; gen < GENS; gen++) {
@@ -215,23 +346,46 @@ int main(int argc, char **argv) {
         test_case(cur, ref, gen, 237000, 0, 256, 0, B256K);   // a prefill pass
         test_case(cur, ref, gen, 2040, 11, 6, 0, B256K);      // a prefill pass from t0
         test_case(cur, ref, gen, 300001, 0, 3, 1, 80000);     // more than one 2,048-word segment
-        count += 12;
+        test_case(cur, ref, gen, 65535, 0, 1, 1, B256K);      // decode at 64K
+        test_case(cur, ref, gen, 2050, 0, 2, 1, B256K);       // a row's nv just past n_top
+        test_case(cur, ref, gen, 524287, 0, 1, 1, 131072);    // 4,096 mask words
+        count += 15;
     }
     printf("PASS: %u cases; masks, key lists and guards match the reference kernel and the CPU\n", count);
-    printf("\nmicroseconds per launch (relu-sum scores), reference -> this tree\n");
+    printf("PASS: %u list cases through the split selection, three calls each, workspace clean after each\n", g_split_cases);
+    stress_split(ref, 300);
+    printf("PASS: 300 back-to-back split calls of an 8-row verify at 239K match the reference kernel\n");
+    printf("\nmicroseconds per call (relu-sum scores, launches back to back): reference, this tree, split (4 launches)\n");
     const struct { const char *what; unsigned base, rows, with_list; } timed[] = {
         {"decode, 4,351 tokens", 4350, 1, 1},
-        {"decode, 120,170 tokens", 120169, 1, 1},
+        {"decode, 32,768 tokens", 32767, 1, 1},
+        {"decode, 49,152 tokens", 49151, 1, 1},
+        {"decode, 65,536 tokens", 65535, 1, 1},
+        {"decode, 98,304 tokens", 98303, 1, 1},
+        {"decode, 131,072 tokens", 131071, 1, 1},
+        {"decode, 196,608 tokens", 196607, 1, 1},
         {"decode, 239,141 tokens", 239140, 1, 1},
         {"decode, 262,143 tokens", 262142, 1, 1},
+        {"verify 8 rows, 32,768 tokens", 32760, 8, 1},
+        {"verify 8 rows, 65,536 tokens", 65528, 8, 1},
+        {"verify 8 rows, 131,072 tokens", 131064, 8, 1},
         {"verify 8 rows, 239,141 tokens", 239140, 8, 1},
         {"prefill pass 256 rows, 237K tokens", 237000, 256, 0},
     };
     for (unsigned i = 0; i < sizeof timed / sizeof timed[0]; i++) {
-        const double a = time_side(ref, 0, timed[i].base, timed[i].rows, timed[i].with_list, B256K);
-        const double b = time_side(cur, 0, timed[i].base, timed[i].rows, timed[i].with_list, B256K);
-        printf("  %-36s %9.1f -> %9.1f  (%.2fx)\n", timed[i].what, a, b, a / b);
+        const double a = time_side(ref, 0, 0, timed[i].base, timed[i].rows, timed[i].with_list, B256K);
+        const double b = time_side(cur, 0, 0, timed[i].base, timed[i].rows, timed[i].with_list, B256K);
+        if (!timed[i].with_list) {
+            printf("  %-36s %9.1f %9.1f\n", timed[i].what, a, b);
+            continue;
+        }
+        unsigned slice_words;
+        const unsigned slices = slices_for((timed[i].base + timed[i].rows) / KPOOL, 0, &slice_words);
+        const double c = time_side(cur, 1, 0, timed[i].base, timed[i].rows, timed[i].with_list, B256K);
+        printf("  %-36s %9.1f %9.1f %9.1f  (%u slices, %.2fx)\n", timed[i].what, a, b, c, slices, a / c);
     }
+    cuda_free_buffer(g_split.ws);
+    cuda_free_pipeline(g_split.hist); cuda_free_pipeline(g_split.mask);
     cuda_free_pipeline(cur.pipe); cuda_free_pipeline(ref.pipe);
     cuda_destroy(cur.ctx); cuda_destroy(ref.ctx);
     free(current); free(original);

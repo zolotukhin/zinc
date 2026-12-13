@@ -48,10 +48,14 @@ const QsaTileListPush = extern struct { T: u32, base: u32, kpool: u32, n_top: u3
 const QsaAttnPush = extern struct { T: u32, base: u32, heads: u32, kv_heads: u32, stride: u32, scale: u32, sink: u32 };
 const QsaStagePush = extern struct { blocks: u32, kv_heads: u32 };
 const QsaSelectPush = extern struct { t0: u32, base: u32, kpool: u32, n_top: u32, stride: u32, words: u32, with_list: u32, list_stride: u32 };
+const QsaSelectSplitPush = extern struct { t0: u32, base: u32, kpool: u32, n_top: u32, words: u32, list_stride: u32, slice_words: u32, ws_stride: u32, stride: u32, pass: u32 };
 
 /// Bound on the block scores one selection pass holds; longer contexts score
 /// fewer tokens per pass.
 const qsa_score_bytes: usize = 32 << 20;
+/// Fewest blocks (64K tokens) for which ROCm splits a decode or verify row's
+/// selection over several workgroups (Qsa.split_min_blocks).
+const default_split_min_blocks: u32 = 16384;
 
 /// Largest token count that takes the fused lo/up/mix kernel; wider batches
 /// read the up weight once per GEMM instead of once per token.
@@ -87,6 +91,8 @@ const Pipes = struct {
     qsa_q: CudaPipeline,
     qsa_score: CudaPipeline,
     qsa_select: CudaPipeline,
+    qsa_select_hist: CudaPipeline,
+    qsa_select_mask: CudaPipeline,
     qsa_score_wmma: CudaPipeline,
     qsa_tile_list: CudaPipeline,
     qsa_attention: CudaPipeline,
@@ -152,10 +158,40 @@ pub const Qsa = struct {
     /// `listStride()` words each: their count, then their cache positions in
     /// order.
     list: CudaBuffer,
+    /// Workspace of the split selection (qwen4_qsa_select_hist and _mask),
+    /// `ws_stride` words per list row, zeroed once: each call leaves it ready
+    /// for the next. Not made (ws_stride 0) when a row has more mask words
+    /// than the kernels hold.
+    ws: CudaBuffer = no_buffer,
+    ws_stride: u32 = 0,
+    /// Fewest blocks for which a list row's selection is split over several
+    /// workgroups; shorter rows keep qwen4_qsa_select's one workgroup, since
+    /// the split costs three more launches.
+    split_min_blocks: u32 = std.math.maxInt(u32),
 
     /// Tokens whose key lists `list` holds: decode's one, or a speculative
     /// verify's rows (forward_cuda's verify_attn_max_rows).
     pub const list_rows: u32 = 8;
+    /// kernels.cu's zinc_qsa_ws_eq: words of a `ws` row before its per-word
+    /// tie bits (three histograms and four words of state).
+    const split_ws_head: u32 = 5124;
+    /// kernels.cu's zinc_qsa_split_max_words.
+    const split_max_words: u32 = 4096;
+    /// About how many blocks each workgroup of a split selection scans, and
+    /// the most workgroups a row is split over.
+    const split_slice_blocks: u32 = 2048;
+    const split_max_slices: u32 = 32;
+
+    /// Workgroups to split the selection of `rows` list rows over, the last
+    /// of which has `blocks` blocks, and the mask words each scans; null for
+    /// the single-workgroup kernel.
+    pub fn splitSlices(self: *const Qsa, rows: u32, blocks: u32) ?struct { slices: u32, slice_words: u32 } {
+        if (self.ws_stride == 0 or rows > list_rows or blocks < self.split_min_blocks) return null;
+        const words = ceilDiv(blocks, 32);
+        const want = std.math.clamp(ceilDiv(blocks, split_slice_blocks), 1, split_max_slices);
+        const slice_words = ceilDiv(words, want);
+        return .{ .slices = ceilDiv(words, slice_words), .slice_words = slice_words };
+    }
 
     /// First position whose token selects blocks.
     pub fn firstSparse(self: *const Qsa) u32 {
@@ -373,6 +409,8 @@ pub const State = struct {
             .qsa_q = try guard.createPipeline(src, "qwen4_qsa_q"),
             .qsa_score = try guard.createPipeline(src, "qwen4_qsa_score"),
             .qsa_select = try guard.createPipeline(src, "qwen4_qsa_select"),
+            .qsa_select_hist = try guard.createPipeline(src, "qwen4_qsa_select_hist"),
+            .qsa_select_mask = try guard.createPipeline(src, "qwen4_qsa_select_mask"),
             .qsa_score_wmma = try guard.createPipeline(src, "qwen4_qsa_score_wmma"),
             .qsa_tile_list = try guard.createPipeline(src, "qwen4_qsa_tile_list"),
             .qsa_attention = try guard.createPipeline(src, "qwen4_qsa_attention"),
@@ -435,8 +473,7 @@ pub const State = struct {
             };
             adviseWillNeed(model, table);
         }
-        _ = allocator;
-        const qsa = try initQsa(guard, model, layout, max_ctx);
+        const qsa = try initQsa(allocator, guard, model, layout, max_ctx);
         return .{
             .layout = layout,
             .n = n,
@@ -466,7 +503,7 @@ pub const State = struct {
 
     /// Resolve the indexer of every QSA layer and allocate its key caches,
     /// or return null when no position within `max_ctx` selects blocks.
-    fn initQsa(guard: anytype, model: *const loader.Model, layout: qwen4.Layout, max_ctx: u32) !?Qsa {
+    fn initQsa(allocator: std.mem.Allocator, guard: anytype, model: *const loader.Model, layout: qwen4.Layout, max_ctx: u32) !?Qsa {
         const kpool = layout.compress_ratio;
         // ZINC_QWEN4_QSA=0 attends to every key (a diagnostic, not the model).
         if (kpool == 0 or !envOn("ZINC_QWEN4_QSA")) return null;
@@ -511,7 +548,29 @@ pub const State = struct {
         if (count == 0) return null;
         const score_rows: u32 = @intCast(std.math.clamp(qsa_score_bytes / (@as(usize, max_blocks) * f4), 1, 256));
         log.info("QSA: {d} layers keep the top {d} of up to {d} blocks of {d} keys", .{ count, n_top, max_blocks, kpool });
+        const words = ceilDiv(max_blocks, 32);
+        // ROCm splits a long decode or verify row's selection over several
+        // workgroups. ZINC_QSA_SELECT_SPLIT_BLOCKS sets the fewest blocks it
+        // splits (0 never splits).
+        var split_min_blocks: u32 = std.math.maxInt(u32);
+        var ws: CudaBuffer = no_buffer;
+        var ws_stride: u32 = 0;
+        if (is_rocm and words <= Qsa.split_max_words) {
+            split_min_blocks = if (host_io.getenv("ZINC_QSA_SELECT_SPLIT_BLOCKS")) |v| std.fmt.parseInt(u32, v, 10) catch default_split_min_blocks else default_split_min_blocks;
+            if (split_min_blocks == 0) split_min_blocks = std.math.maxInt(u32);
+        }
+        if (split_min_blocks <= max_blocks) {
+            ws_stride = std.mem.alignForward(u32, Qsa.split_ws_head + words, 64);
+            const zeros = try allocator.alloc(u32, @as(usize, Qsa.list_rows) * ws_stride);
+            defer allocator.free(zeros);
+            @memset(zeros, 0);
+            ws = try guard.createBuffer(zeros.len * @sizeOf(u32));
+            buffer.upload(guard.ctx, &ws, std.mem.sliceAsBytes(zeros));
+        }
         return .{
+            .ws = ws,
+            .ws_stride = ws_stride,
+            .split_min_blocks = split_min_blocks,
             .kpool = kpool,
             .heads = layout.indexer_heads,
             .dim = dim,
@@ -618,6 +677,13 @@ pub const State = struct {
                 const sp = QsaScorePush{ .t0 = t0, .base = base, .heads = qsa.heads, .stride = qsa.max_blocks, .kpool = qsa.kpool, .n_top = qsa.n_top, .scale = scale };
                 cmd.dispatch(&self.pipes.qsa_score, .{ ceilDiv(blocks, 32), rows, 1 }, .{ 256, 1, 1 }, &.{ &qsa.q, &ql.pooled, &qsa.scores }, &sp, @sizeOf(QsaScorePush), 0);
             }
+            if (if (T <= Qsa.list_rows) qsa.splitSlices(rows, blocks) else null) |split| {
+                var sp = QsaSelectSplitPush{ .t0 = t0, .base = base, .kpool = qsa.kpool, .n_top = qsa.n_top, .words = qsa.words, .list_stride = qsa.listStride(), .slice_words = split.slice_words, .ws_stride = qsa.ws_stride, .stride = qsa.max_blocks, .pass = 0 };
+                while (sp.pass < 3) : (sp.pass += 1)
+                    cmd.dispatch(&self.pipes.qsa_select_hist, .{ split.slices, rows, 1 }, .{ 256, 1, 1 }, &.{ &qsa.scores, &qsa.ws }, &sp, @sizeOf(QsaSelectSplitPush), 0);
+                cmd.dispatch(&self.pipes.qsa_select_mask, .{ split.slices, rows, 1 }, .{ 256, 1, 1 }, &.{ &qsa.scores, &qsa.mask, &qsa.list, &qsa.ws }, &sp, @sizeOf(QsaSelectSplitPush), 0);
+                continue;
+            }
             const sel = QsaSelectPush{ .t0 = t0, .base = base, .kpool = qsa.kpool, .n_top = qsa.n_top, .stride = qsa.max_blocks, .words = qsa.words, .with_list = @intFromBool(T <= Qsa.list_rows), .list_stride = qsa.listStride() };
             cmd.dispatch(&self.pipes.qsa_select, .{ rows, 1, 1 }, .{ 256, 1, 1 }, &.{ &qsa.scores, &qsa.mask, &qsa.list }, &sel, @sizeOf(QsaSelectPush), 0);
         }
@@ -683,6 +749,7 @@ pub const State = struct {
             buffer.freeBuffer(&qsa.stage_k);
             buffer.freeBuffer(&qsa.stage_v);
             buffer.freeBuffer(&qsa.list);
+            buffer.freeBuffer(&qsa.ws);
             allocator.free(qsa.layers);
         }
         self.one.destroy();
