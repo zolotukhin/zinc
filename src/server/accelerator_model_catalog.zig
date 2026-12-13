@@ -378,7 +378,7 @@ test "MTP draft blocks beside a model are not offered as models" {
     for (inventory.entries.items) |entry| try std.testing.expect(!isDraftBlock(std.fs.path.basename(entry.path)));
 }
 
-test "a native switch to Qwen4 uses its own 64K default context" {
+test "a native switch to Qwen4 uses its own 256K default context" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -392,13 +392,13 @@ test "a native switch to Qwen4 uses its own 64K default context" {
     var inventory = try Inventory.collect(allocator, path, board, false);
     defer inventory.deinit();
     const entry = inventory.find(qwen4.id).?;
-    try std.testing.expectEqual(@as(?u32, 65536), entry.preferred_context_length);
+    try std.testing.expectEqual(@as(?u32, 262144), entry.preferred_context_length);
     try std.testing.expect(entry.fits_current_gpu and entry.supported_on_current_gpu);
     try std.testing.expectEqual(@as(?u32, null), inventory.find(other.id).?.preferred_context_length);
     // The CUDA runtime applies the same default (`nativeDefaultContextFor`).
     var cuda = try Inventory.collect(allocator, path, .{ .bytes = board.bytes, .profile = "nvidia-cuda", .backend = .cuda }, false);
     defer cuda.deinit();
-    try std.testing.expectEqual(@as(?u32, 65536), cuda.find(qwen4.id).?.preferred_context_length);
+    try std.testing.expectEqual(@as(?u32, 262144), cuda.find(qwen4.id).?.preferred_context_length);
     var vulkan = try Inventory.collect(allocator, path, .{ .bytes = board.bytes, .profile = board.profile, .backend = .vulkan }, false);
     defer vulkan.deinit();
     try std.testing.expect(!vulkan.find(qwen4.id).?.supported_on_current_gpu);

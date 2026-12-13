@@ -1757,7 +1757,7 @@ pub const ForwardCuda = struct {
             },
         }
         const d = Derived.from(model.config);
-        const kv_format = kv_storage.Format.parse(host_io.getenv("ZINC_KV_CACHE")) catch {
+        const kv_format = kv_storage.Format.resolve(host_io.getenv("ZINC_KV_CACHE"), is_rocm and model.config.architecture == .qwen4, max_ctx) catch {
             log.err("ZINC_KV_CACHE must be f32 or q8", .{});
             return error.InvalidKvCacheFormat;
         };

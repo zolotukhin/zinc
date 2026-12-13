@@ -28,7 +28,7 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
     const context_option = switch (backend) {
         .rocm =>
         \\  -c, --context <size>     Context tokens per slot (default: 2048; 0 = default)
-        \\                           Managed Qwen4 defaults to 65536 tokens and Inkling to 4096
+        \\                           Managed Qwen4 defaults to 262144 tokens and Inkling to 4096
         \\
         ,
         .cuda => "  -c, --context <size>     Context tokens per slot (default: 2048; 0 also uses 2048)\n",
@@ -155,13 +155,13 @@ test "context and slot defaults match the models each backend runs" {
     const qwen4 = catalog.find("qwen4-35b-a3b-q4k-m").?.*;
     const inkling = catalog.find("inkling-2-mini-q4-0").?.*;
     // The numbers in the help are the catalog's native defaults.
-    try std.testing.expectEqual(@as(?u32, 65536), catalog.nativeDefaultContext(qwen4));
+    try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(qwen4));
     try std.testing.expectEqual(@as(?u32, 4096), catalog.nativeDefaultContext(inkling));
     try std.testing.expectEqual(@as(u32, 4096), @import("model/inkling.zig").default_context_length);
 
     const rocm = render(.rocm, false);
     try std.testing.expect(contains(rocm, "Context tokens per slot (default: 2048; 0 = default)\n"));
-    try std.testing.expect(contains(rocm, "Managed Qwen4 defaults to 65536 tokens and Inkling to 4096\n"));
+    try std.testing.expect(contains(rocm, "Managed Qwen4 defaults to 262144 tokens and Inkling to 4096\n"));
     try std.testing.expect(contains(rocm, "Gemma MoE, Qwen4 and Inkling use one slot\n"));
     try std.testing.expect(!contains(rocm, "0 also uses 2048"));
 

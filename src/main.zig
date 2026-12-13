@@ -2298,7 +2298,8 @@ const AcceleratorManager = struct {
         const cfg = inspection.config;
         // The same table refuses `zinc model pull` of models this build cannot run.
         if (!catalog_mod.backendLoadsArchitecture(managed_mod.catalog_backend, cfg.architecture)) return error.UnsupportedModelArchitecture;
-        const format = @import("compute/kv_storage.zig").Format.parse(host_io.getenv("ZINC_KV_CACHE")) catch return error.UnsupportedKvCacheConfiguration;
+        // The format ForwardCuda.init resolves for this context, so the budget matches the load.
+        const format = @import("compute/kv_storage.zig").Format.resolve(host_io.getenv("ZINC_KV_CACHE"), gpu.is_rocm and cfg.architecture == .qwen4, self.slotContext(entry)) catch return error.UnsupportedKvCacheConfiguration;
         const slots = cudaServeSlotCount(self.config.max_parallel, acceleratorSingleSlot(cfg, inspection.placement.host_embeddings));
         if (format == .q8 and (!gpu.is_rocm or !q8KvArchitecture(cfg.architecture) or slots != 1)) return error.UnsupportedKvCacheConfiguration;
         const estimate = @import("gpu/native_memory_estimate.zig").estimate(cfg, inspection.weights_bytes, self.slotContext(entry), slots, format) catch return error.InvalidModel;
@@ -3818,7 +3819,8 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
             return;
         }
         try printDiagnosticCheck(writer, report, .ok, "Model", "{s}; {d} layers", .{ @tagName(cfg.architecture), cfg.n_layers });
-        const format = @import("compute/kv_storage.zig").Format.parse(host_io.getenv("ZINC_KV_CACHE")) catch |err| {
+        const context = config.context_length orelse nativeDefaultContextFor(config.model_id, path);
+        const format = @import("compute/kv_storage.zig").Format.resolve(host_io.getenv("ZINC_KV_CACHE"), gpu.is_rocm and cfg.architecture == .qwen4, context) catch |err| {
             try printDiagnosticCheck(writer, report, .fail, "KV format", "{s}", .{@errorName(err)});
             return error.DiagnosticsFailed;
         };
@@ -3827,7 +3829,7 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
             try printDiagnosticCheck(writer, report, .fail, "KV format", "Q8 requires a supported ROCm Qwen model and --parallel 1", .{});
             return error.DiagnosticsFailed;
         }
-        const estimate = @import("gpu/native_memory_estimate.zig").estimate(cfg, inspection.weights_bytes, config.context_length orelse nativeDefaultContextFor(config.model_id, path), slots, format) catch |err| {
+        const estimate = @import("gpu/native_memory_estimate.zig").estimate(cfg, inspection.weights_bytes, context, slots, format) catch |err| {
             try printDiagnosticCheck(writer, report, .fail, "Memory estimate", "{s}", .{@errorName(err)});
             return error.DiagnosticsFailed;
         };
