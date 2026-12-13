@@ -6,6 +6,15 @@
 //! @section CUDA Runtime
 const std = @import("std");
 const shim = @import("c.zig").shim;
+const log = std.log.scoped(.cuda_buffer);
+
+/// Set once a prefill weight cache refuses an insert for lack of device
+/// memory. Runtime scratch is sized before the first request, so a device
+/// allocation after this point is one that was not, and it can fail where it
+/// would have fit before the cache filled: `createBuffer` and
+/// `createBufferStaged` then log a warning for soak runs to find. Weight-cache
+/// inserts use `createCacheBuffer`, which does not.
+pub var weight_cache_refused: bool = false;
 
 /// CUDA device buffer handle plus optional pinned-host staging mirror.
 pub const CudaBuffer = struct {
@@ -34,6 +43,13 @@ pub const CudaBuffer = struct {
 /// @returns A `CudaBuffer` with no host staging pointer; use `createBufferStaged` when CPU access is needed.
 /// @note Returns `error.CudaBufferAllocFailed` if the shim returns a null handle.
 pub fn createBuffer(ctx: ?*shim.CudaCtx, size: usize) !CudaBuffer {
+    if (weight_cache_refused) log.warn("device allocation of {d} KiB after the F16 weight cache ran out of device memory", .{size / 1024});
+    return createCacheBuffer(ctx, size);
+}
+
+/// `createBuffer` for a weight-cache insert, without the late-allocation
+/// warning (see `weight_cache_refused`).
+pub fn createCacheBuffer(ctx: ?*shim.CudaCtx, size: usize) !CudaBuffer {
     const handle = shim.cuda_create_buffer(ctx, size);
     if (handle == null) return error.CudaBufferAllocFailed;
     return .{ .handle = handle, .size = size };
@@ -46,6 +62,7 @@ pub fn createBuffer(ctx: ?*shim.CudaCtx, size: usize) !CudaBuffer {
 /// @returns A `CudaBuffer` whose `host_ptr` field is non-null; `contents()` returns the pinned staging address.
 /// @note Returns `error.CudaBufferAllocFailed` if the shim returns a null handle.
 pub fn createBufferStaged(ctx: ?*shim.CudaCtx, size: usize) !CudaBuffer {
+    if (weight_cache_refused) log.warn("staged device allocation of {d} KiB after the F16 weight cache ran out of device memory", .{size / 1024});
     var cpu_ptr: ?*anyopaque = null;
     const handle = shim.cuda_create_buffer_staged(ctx, size, &cpu_ptr);
     if (handle == null) return error.CudaBufferAllocFailed;

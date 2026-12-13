@@ -1668,6 +1668,9 @@ pub const ForwardCuda = struct {
     // retain the quantized path. VRAM cost is bounded by the tensors reached.
     w_f16_cache: ?std.AutoHashMap(usize, buffer.CudaBuffer) = null,
     w_f16_cache_bytes: usize = 0,
+    /// Qwen4's bounded-prefill chunk, fitted once by reserveRuntimeScratch
+    /// before the first prefill; 0 until then.
+    q4_chunk: u32 = 0,
     /// Set by a Qwen4 mixer for its next projection only: the batch `act_f16`
     /// already holds that projection's input, so skip the F16 conversion.
     act16_ready: bool = false,
@@ -2367,6 +2370,7 @@ pub const ForwardCuda = struct {
         // VRAM once during init: after a sequence of large benchmark processes,
         // ROCm can report temporarily fragmented free space at that instant.
         const pre_dequant_default = is_rocm and d.n_experts > 0;
+        buffer.weight_cache_refused = false;
         if (envFlag("ZINC_PRE_DEQUANT", pre_dequant_default) or envFlag("ZINC_PREFILL_F16", false)) {
             self.w_f16_cache = std.AutoHashMap(usize, buffer.CudaBuffer).init(allocator);
             self.w_f16_cache_cap = @as(usize, envU32("ZINC_PRE_DEQUANT_MB", 8 * 1024)) * 1024 * 1024;
@@ -2823,15 +2827,16 @@ pub const ForwardCuda = struct {
         if (self.mtp) |*state| state.primed = false;
         // Bound activations independently of the KV capacity. Chunk boundaries
         // retain SSM/conv state and use absolute RoPE/KV/causal positions.
+        // Here rather than at the end of init: nothing inserts into the F16
+        // weight cache before the first prefill, and the server allocates the
+        // MTP state (mtpPrepare) after init, so its memory comes first as before.
+        try self.reserveRuntimeScratch();
         const requested = @max(@as(u32, 1), envU32("ZINC_PREFILL_CHUNK", if (self.q4 != null) qwen4_prefill_chunk else 4096));
         const chunk: usize = if (self.model.placement.host_embeddings)
             try bounded_prefill.fit(self, @min(@as(u32, @intCast(tokens.len)), requested, rocm_memory_chunk), ensureBatch)
         else if (self.q4 != null)
-            // Qwen4's activations are large; shrink the chunk when VRAM is short.
-            // Size for the whole chunk even when this prompt is shorter: the fp16
-            // weight caches take free VRAM during the first prefill, and a short
-            // first request would leave a later long prompt a smaller chunk.
-            try bounded_prefill.fit(self, requested, ensureBatch)
+            // Fitted once, before the first prefill (reserveRuntimeScratch).
+            self.q4_chunk
         else
             requested;
         const prime_chunks = tokens.len > chunk and self.mtpEnabled() and !self.force_block_ssm;
@@ -3910,22 +3915,26 @@ pub const ForwardCuda = struct {
         return .{ .pipe = pipe, .weight = &t.gpu_buffer };
     }
 
+    /// Grow the embedding gather's token-id staging to at least `T` rows.
+    fn ensureEmbedTokCap(self: *ForwardCuda, T: u32) !void {
+        if (T <= self.embed_tok_cap) return;
+        // Queued copies and gathers may still read the old staging.
+        self.waitPending();
+        const cap = std.mem.alignForward(u32, T, 256);
+        const host = try buffer.allocHost(u32, 2 * @as(usize, cap));
+        errdefer buffer.freeHost(host);
+        const dev = try buffer.createBuffer(self.ctx, @as(usize, cap) * @sizeOf(u32));
+        if (self.host_tok_rows.len != 0) buffer.freeHost(self.host_tok_rows);
+        buffer.freeBuffer(&self.embed_tok_buf);
+        self.host_tok_rows = host;
+        self.embed_tok_buf = dev;
+        self.embed_tok_cap = cap;
+    }
+
     fn gatherEmbeddings(self: *ForwardCuda, g: EmbedGather, tokens: []const u32, dst: *const CudaBuffer, use: RowsUse) !void {
         const T: u32 = @intCast(tokens.len);
         if (T == 0) return;
-        if (T > self.embed_tok_cap) {
-            // Queued copies and gathers may still read the old staging.
-            self.waitPending();
-            const cap = std.mem.alignForward(u32, T, 256);
-            const host = try buffer.allocHost(u32, 2 * @as(usize, cap));
-            errdefer buffer.freeHost(host);
-            const dev = try buffer.createBuffer(self.ctx, @as(usize, cap) * @sizeOf(u32));
-            if (self.host_tok_rows.len != 0) buffer.freeHost(self.host_tok_rows);
-            buffer.freeBuffer(&self.embed_tok_buf);
-            self.host_tok_rows = host;
-            self.embed_tok_buf = dev;
-            self.embed_tok_cap = cap;
-        }
+        try self.ensureEmbedTokCap(T);
         const ids = self.host_tok_rows[@as(usize, @backingInt(use)) * self.embed_tok_cap ..][0..T];
         @memcpy(ids, tokens);
         buffer.uploadAsync(self.ctx, &self.embed_tok_buf, std.mem.sliceAsBytes(ids));
@@ -5681,14 +5690,9 @@ pub const ForwardCuda = struct {
                 } else cache_fill: {
                     // Cache MISS: try to allocate persistent buffer + dequant into it
                     const bytes = @as(usize, M) * K * @sizeOf(u16);
-                    const reserve: u64 = 512 * 1024 * 1024;
-                    if (self.w_f16_cache_bytes + bytes > self.w_f16_cache_cap or
-                        shim.cuda_free_memory(self.ctx) < @as(u64, bytes) + reserve)
-                    {
-                        break :cache_fill;
-                    }
+                    if (!self.weightCacheRoom(bytes)) break :cache_fill;
                     cache.ensureUnusedCapacity(1) catch break :cache_fill;
-                    const new_buf = buffer.createBuffer(self.ctx, bytes) catch null;
+                    const new_buf = self.weightCacheBuffer(bytes);
                     if (new_buf) |dq_buf| {
                         if (idx == 0) {
                             const dq = DequantQ4KPush{ .M = M, .K = K };
@@ -5767,7 +5771,7 @@ pub const ForwardCuda = struct {
                     return;
                 }
                 // Cache MISS: dequant to fp16 and cache for future use
-                const new_buf = buffer.createBuffer(self.ctx, @as(usize, M) * K * @sizeOf(u16)) catch null;
+                const new_buf = self.weightCacheBuffer(@as(usize, M) * K * @sizeOf(u16));
                 if (new_buf) |dq_buf| {
                     if (idx == 0) {
                         const dq = DequantQ4KPush{ .M = M, .K = K };
@@ -5905,8 +5909,19 @@ pub const ForwardCuda = struct {
         }
     }
 
-    /// Allocate (or reuse) the token-major batched scratch for T tokens.
+    /// Allocate (or reuse) the token-major batched scratch for T tokens. When
+    /// device memory runs out and the prefill weight cache holds copies, they
+    /// are freed and the allocation retried (evictWeightCache). Qwen4 sizes
+    /// its batch before the cache fills (reserveRuntimeScratch); this covers
+    /// the models whose batch grows with the prompt.
     fn ensureBatch(self: *ForwardCuda, T: u32) !*BatchScratch {
+        return self.allocBatch(T) catch |err| {
+            if (err != error.CudaBufferAllocFailed or !self.evictWeightCache()) return err;
+            return self.allocBatch(T);
+        };
+    }
+
+    fn allocBatch(self: *ForwardCuda, T: u32) !*BatchScratch {
         @setEvalBranchQuota(4000);
         if (self.batch) |*bb| {
             if (bb.t_cap >= T) {
@@ -6302,7 +6317,10 @@ pub const ForwardCuda = struct {
             db.free();
             self.decode_batch = null;
         }
-        self.decode_batch = try DecodeBatch.alloc(self.ctx, self.d, B);
+        self.decode_batch = DecodeBatch.alloc(self.ctx, self.d, B) catch |err| retry: {
+            if (err != error.CudaBufferAllocFailed or !self.evictWeightCache()) return err;
+            break :retry try DecodeBatch.alloc(self.ctx, self.d, B);
+        };
         return &self.decode_batch.?;
     }
 
@@ -6371,7 +6389,7 @@ pub const ForwardCuda = struct {
                     } else {
                         const wbytes = @as(usize, M) * @as(usize, K) * @sizeOf(u16);
                         if (self.serve_wcache_bytes + wbytes <= self.serve_wcache_cap) {
-                            if (buffer.createBuffer(self.ctx, wbytes)) |newbuf| {
+                            if (self.weightCacheBuffer(wbytes)) |newbuf| {
                                 cache.put(key, newbuf) catch {
                                     buffer.freeBuffer(@constCast(&newbuf));
                                 };
@@ -6380,7 +6398,7 @@ pub const ForwardCuda = struct {
                                     dq_target = cp; // dequant ONCE into the resident buffer
                                     whandle = cp.handle;
                                 }
-                            } else |_| {}
+                            }
                         }
                     }
                 }
@@ -8098,11 +8116,9 @@ pub const ForwardCuda = struct {
             const key = @intFromPtr(w.gpu_buffer.handle);
             if (cache.getPtr(key)) |hit| return hit;
             const bytes = @as(usize, M) * K * @sizeOf(u16);
-            const reserve: u64 = 512 * 1024 * 1024;
-            if (self.w_f16_cache_bytes + bytes > self.w_f16_cache_cap or
-                shim.cuda_free_memory(self.ctx) < @as(u64, bytes) + reserve) break :cached;
+            if (!self.weightCacheRoom(bytes)) break :cached;
             cache.ensureUnusedCapacity(1) catch break :cached;
-            const half = buffer.createBuffer(self.ctx, bytes) catch break :cached;
+            const half = self.weightCacheBuffer(bytes) orelse break :cached;
             self.f16Convert(cmd, w, M, K, &half);
             cache.putAssumeCapacity(key, half);
             self.w_f16_cache_bytes += bytes;
@@ -8110,6 +8126,92 @@ pub const ForwardCuda = struct {
         }
         self.f16Convert(cmd, w, M, K, &b.w_f16);
         return &b.w_f16;
+    }
+
+    /// Whether the prefill weight cache may take `bytes` more: under its cap,
+    /// with 512 MiB of device memory left beside them. A refusal for device
+    /// memory sets buffer.weight_cache_refused.
+    fn weightCacheRoom(self: *ForwardCuda, bytes: usize) bool {
+        if (self.w_f16_cache_bytes + bytes > self.w_f16_cache_cap) return false;
+        const reserve: u64 = 512 * 1024 * 1024;
+        if (shim.cuda_free_memory(self.ctx) >= @as(u64, bytes) + reserve) return true;
+        self.noteWeightCacheFull();
+        return false;
+    }
+
+    /// A device buffer for a weight-cache insert, or null, which counts as a
+    /// refusal for device memory.
+    fn weightCacheBuffer(self: *ForwardCuda, bytes: usize) ?CudaBuffer {
+        return buffer.createCacheBuffer(self.ctx, bytes) catch {
+            self.noteWeightCacheFull();
+            return null;
+        };
+    }
+
+    fn noteWeightCacheFull(self: *const ForwardCuda) void {
+        if (buffer.weight_cache_refused) return;
+        buffer.weight_cache_refused = true;
+        log.info("F16 weight cache full at {d} MiB: device memory is short, so further weights convert on each use", .{self.w_f16_cache_bytes >> 20});
+    }
+
+    /// Free every prefill F16 weight copy so a device allocation can retry.
+    /// A copy only saves converting its weight again, so no result changes.
+    /// Call only between commands, holding no pointer from f16Weight or
+    /// splitHalfWeight; this waits for queued work that may read the copies.
+    /// @returns Whether anything was freed.
+    fn evictWeightCache(self: *ForwardCuda) bool {
+        const cache = if (self.w_f16_cache) |*c| c else return false;
+        if (cache.count() == 0) return false;
+        self.waitPending();
+        log.warn("freeing {d} MiB of cached F16 weights for a device allocation", .{self.w_f16_cache_bytes >> 20});
+        var it = cache.valueIterator();
+        while (it.next()) |b| buffer.freeBuffer(b);
+        cache.clearRetainingCapacity();
+        self.w_f16_cache_bytes = 0;
+        return true;
+    }
+
+    /// Size Qwen4's runtime scratch before the first prefill, while the F16
+    /// weight cache is still empty: afterwards it takes the device memory
+    /// left, so the only device allocations after this are its inserts (see
+    /// buffer.weight_cache_refused). The bounded-prefill chunk is fitted here
+    /// once, so a later request cannot get a smaller one and move the chunk
+    /// boundaries. The scratch is sized from the chunk, the verify width and
+    /// the sampler: the batch with Qwen4's mixer and QSA scratch, the BLAS
+    /// attention and verify rows, FITQ, the embedding gather, the prompt
+    /// checkpoint and sampling. One that cannot be made now stays lazy.
+    fn reserveRuntimeScratch(self: *ForwardCuda) !void {
+        // Host-resident embeddings fit their chunk to each prompt (at most
+        // rocm_memory_chunk rows), so their scratch stays lazy.
+        if (self.q4 == null or self.q4_chunk != 0 or self.model.placement.host_embeddings) return;
+        const requested = @max(@as(u32, 1), envU32("ZINC_PREFILL_CHUNK", qwen4_prefill_chunk));
+        const chunk = try bounded_prefill.fit(self, requested, ensureBatch);
+        self.q4_chunk = chunk;
+        log.info("Qwen4: prefill chunks of {d} tokens, fitted before the first prefill", .{chunk});
+        const d = self.d;
+        if (self.use_cublas and d.head_dim % 4 == 0 and self.f32_attention == null) {
+            // With block-sparse attention, f32BlasAttention takes only rows
+            // too few for it; without, whole chunks. It reads either KV cache.
+            const sparse = self.q4.?.sparseAttentionReady();
+            const rows = if (sparse) @min(chunk, @max(1, envU32("ZINC_QSA_SPARSE_ATTN_MIN_T", 16) -| 1)) else chunk;
+            self.f32_attention = self.allocF32AttentionScratch(rows, 1024) catch |err| blk: {
+                log.warn("BLAS attention scratch for {d} rows unavailable ({s})", .{ rows, @errorName(err) });
+                break :blk null;
+            };
+        }
+        if (self.attn_split.size > 0 and self.attn_split_rows.size == 0) {
+            self.attn_split_rows = buffer.createBuffer(self.ctx, @as(usize, verify_attn_max_rows) * self.attn_split.size) catch |err| blk: {
+                log.warn("verify split-attention rows unavailable ({s})", .{@errorName(err)});
+                break :blk .{ .handle = null, .size = 0 };
+            };
+        }
+        if (self.fitq) |*f| f.ensure(self.ctx, d, chunk) catch |err| log.warn("FITQ scratch for {d} tokens unavailable ({s})", .{ chunk, @errorName(err) });
+        if (self.embedRowsGather() != null)
+            self.ensureEmbedTokCap(@max(chunk, q4_mtp_catchup_rows, mtp_max_verify)) catch |err| log.warn("embedding gather staging unavailable ({s})", .{@errorName(err)});
+        if (self.n_slots == 1 and envFlag("ZINC_PROMPT_CACHE", true))
+            _ = self.ensurePromptCache() catch |err| log.warn("prompt checkpoint unavailable ({s})", .{@errorName(err)});
+        if (self.lmq4 != null and self.samplingSupported())
+            self.ensureLmQ4Sample() catch |err| log.warn("sampling scratch unavailable ({s})", .{@errorName(err)});
     }
 
     /// Record the F16 conversion of Q8_0 or BF16 weight `w` [M, K] into `dst`.
@@ -8132,12 +8234,10 @@ pub const ForwardCuda = struct {
         const key = @intFromPtr(w.gpu_buffer.handle);
         if (cache.getPtr(key)) |hi| if (cache.getPtr(key + 1)) |lo| return .{ hi.handle.?, lo.handle.? };
         const bytes = @as(usize, elems) * @sizeOf(u16);
-        const reserve: u64 = 512 * 1024 * 1024;
-        if (self.w_f16_cache_bytes + 2 * bytes > self.w_f16_cache_cap or
-            shim.cuda_free_memory(self.ctx) < @as(u64, 2 * bytes) + reserve) return null;
+        if (!self.weightCacheRoom(2 * bytes)) return null;
         cache.ensureUnusedCapacity(2) catch return null;
-        var hi = buffer.createBuffer(self.ctx, bytes) catch return null;
-        const lo = buffer.createBuffer(self.ctx, bytes) catch {
+        var hi = self.weightCacheBuffer(bytes) orelse return null;
+        const lo = self.weightCacheBuffer(bytes) orelse {
             buffer.freeBuffer(&hi);
             return null;
         };
