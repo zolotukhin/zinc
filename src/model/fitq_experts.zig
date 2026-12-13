@@ -115,6 +115,10 @@ pub const Experts = struct {
         var largest: u64 = 0;
         for (0..shape.n_layers) |L| {
             const rot = try checkLayer(&parsed, prefix, @intCast(L), shape);
+            checkLayerValues(&parsed, mmap_data, prefix, @intCast(L), shape, &diag) catch |err| {
+                if (err == error.Refused) log.err("{s}: {s}", .{ path, diag.message() });
+                return err;
+            };
             sizes[L] = try layerSize(&parsed, prefix, @intCast(L), shape, rot);
             layers[L] = .{
                 .buf = .{ .handle = null, .size = 0 },
@@ -298,6 +302,18 @@ fn checkLayer(file: *const fitq.File, prefix: []const u8, L: u32, shape: Shape) 
         }
     }
     return rot;
+}
+
+/// The format's value checks on layer L's expert records: finite, non-zero
+/// row scales and clear unused sign bits. The kernels would turn a bad scale
+/// into NaN or skewed logits instead of an error.
+fn checkLayerValues(file: *const fitq.File, bytes: []const u8, prefix: []const u8, L: u32, shape: Shape, diag: *fitq.Diagnostic) !void {
+    for (0..shape.n_experts) |e| {
+        const parts = ExpertParts.get(file, prefix, L, @intCast(e), shape);
+        try file.checkValues(parts.gu, bytes, diag);
+        try file.checkValues(parts.dn, bytes, diag);
+        if (parts.dn.sign_in) |n| try file.checkValues(file.get(n).?, bytes, diag);
+    }
 }
 
 const ExpertParts = struct {
