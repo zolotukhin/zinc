@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { parseArgs, validateResults } from './validate_rocm_prompt_cache.mjs';
+import { answerMatches, parseArgs, validateResults } from './validate_rocm_prompt_cache.mjs';
 
 function results(hits: number[]) {
   return hits.map((cached, i) => ({
@@ -34,4 +34,15 @@ test('model-loading validator requires explicit inputs and a usable context', ()
   expect(() => parseArgs([...args, '--mtp', 'invalid'])).toThrow();
   expect(() => parseArgs([...args, '--model'])).toThrow();
   expect(() => parseArgs(['--gpu', 'selected-device', '--output', 'fresh-results'])).toThrow();
+});
+
+test('answers match exactly, or by pattern where models differ in punctuation', () => {
+  expect(answerMatches(' MANGO_7391\n', 'MANGO_7391')).toBe(true);
+  expect(answerMatches('MANGO_7391.', 'MANGO_7391')).toBe(false);
+  expect(answerMatches('OK', /^OK\.?$/)).toBe(true);
+  expect(answerMatches('OK.', /^OK\.?$/)).toBe(true);
+  expect(answerMatches('Okay', /^OK\.?$/)).toBe(false);
+  expect(answerMatches(undefined, 'OK')).toBe(false);
+  const sticky = /^OK$/g;
+  expect([answerMatches('OK', sticky), answerMatches('OK', sticky)]).toEqual([true, true]);
 });

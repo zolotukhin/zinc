@@ -84,10 +84,16 @@ no fault-injection setting.
 
 ## Reuse repeated prompt prefixes
 
-Set `ZINC_PROMPT_CACHE=1` when starting a single-slot Qwen server to enable
-reuse. It is off by default. At a fixed prefill-chunk boundary, ZINC saves the
-recurrent state, convolution history/offsets, and NextN boundary hidden state.
-The attention KV prefix stays in place. A later request must have the exact
+A single-slot Qwen4 server reuses repeated prompt prefixes by default. Other
+single-slot Qwen servers reuse them when started with `ZINC_PROMPT_CACHE=1`,
+and `ZINC_PROMPT_CACHE=0` turns reuse off for any model. Agent clients resend
+the whole conversation with every tool result, so without reuse each turn
+prefills the full history again.
+
+At a fixed prefill-chunk boundary (every 2,048 tokens for Qwen4), ZINC saves
+the recurrent state, convolution history/offsets, and NextN boundary state;
+for Qwen4 also its PLE convolution history and MTP head residual. The
+attention KV prefix stays in place. A later request must have the exact
 same token prefix and execution mode to restore that checkpoint. Changed or
 shortened prefixes invalidate it; a failed prefill also invalidates it.
 This keeps chunk boundaries and floating-point operation order unchanged.
@@ -103,6 +109,28 @@ with NextN enabled. They cover two shared prefixes, a changed prefix, a short
 request, and a long request after that reset. Only the two expected shared
 prefixes reused tokens. The portable validator was also run against the
 ReleaseFast 9B server: all 12 requests passed.
+
+For Qwen4 35B-A3B Q4_K_M at a 64K context, the validator passed all 12
+requests with MTP on and with MTP off. Each repeated shared prefix restored
+8,192 tokens and answered in 0.16-0.18 seconds, against 1.27 seconds when it
+was recomputed. Two 30-turn agent-shaped conversations each added about
+1,000 tokens of code per turn and grew to about 30,000 tokens; 28 of the 30
+turns restored a checkpoint:
+
+| Conversation                           | Reuse off | Reuse on | Replies                   |
+| -------------------------------------- | --------: | -------: | ------------------------- |
+| Greedy, thinking off                   |    86.0 s |   21.9 s | identical on all 30 turns |
+| Sampled (temperature 1.0), thinking on |    99.9 s |   32.8 s | sampled; not comparable   |
+
+At turn 26 (26,052 prompt tokens) the greedy request took 0.75 seconds with
+reuse and 4.57 seconds without.
+
+A real OpenCode run of SWE-bench Verified `pylint-dev__pylint-7080` with
+reuse took 458 seconds for 69 requests; 68 restored a checkpoint. The same
+instance without reuse took 720 seconds for 70 requests. Sampled agent runs
+take different paths: the run with reuse sent more prompt tokens (3.13M
+against 2.31M, longest prompt 63,803 against 49,171), so this is a sanity
+check, not a controlled speedup.
 
 Run that validator on the GPU test host with an unused output directory:
 

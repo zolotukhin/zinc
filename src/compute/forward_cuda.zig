@@ -1176,6 +1176,10 @@ const PromptCache = struct {
     conv: []CudaBuffer,
     conv_off: []u32,
     h: []f32,
+    // Qwen4: the PLE convolution history, and the MTP head's residual for the
+    // token after the checkpoint (the next chunk's priming starts from it).
+    ple: CudaBuffer = std.mem.zeroes(CudaBuffer),
+    q4_pending: CudaBuffer = std.mem.zeroes(CudaBuffer),
     tokens: []const u32 = &.{},
     valid: bool = false,
     force_block: bool = false,
@@ -1184,6 +1188,8 @@ const PromptCache = struct {
     fn deinit(self: *PromptCache, a: std.mem.Allocator) void {
         for (self.recurrent) |*b| buffer.freeBuffer(b);
         for (self.conv) |*b| buffer.freeBuffer(b);
+        buffer.freeBuffer(&self.ple);
+        buffer.freeBuffer(&self.q4_pending);
         a.free(self.recurrent);
         a.free(self.conv);
         a.free(self.conv_off);
@@ -2677,13 +2683,15 @@ pub const ForwardCuda = struct {
             try bounded_prefill.fit(self, requested, ensureBatch)
         else
             requested;
-        // The checkpoint omits Qwen4's PLE convolution history.
-        const cache_on = self.n_slots == 1 and self.q4 == null and envFlag("ZINC_PROMPT_CACHE", false);
-        self.last_prefill_cached = if (cache_on) try self.restorePromptPrefix(tokens) else 0;
+        const prime_chunks = tokens.len > chunk and self.mtpEnabled() and !self.force_block_ssm;
+        // A served conversation resends its history every turn: an agent loop
+        // otherwise prefills the whole of it again for each tool result. Qwen4
+        // checkpoints by default; other hybrids keep the opt-in.
+        const cache_on = self.n_slots == 1 and envFlag("ZINC_PROMPT_CACHE", self.q4 != null);
+        self.last_prefill_cached = if (cache_on) try self.restorePromptPrefix(tokens, prime_chunks) else 0;
         // Leave the changing assistant/template suffix outside the checkpoint.
         // Fixed chunk boundaries preserve the uncached operation order exactly.
         const checkpoint = ((tokens.len -| 64) / chunk) * chunk;
-        const prime_chunks = tokens.len > chunk and self.mtpEnabled() and !self.force_block_ssm;
         var next: u32 = 0;
         var start: usize = self.last_prefill_cached;
         while (start < tokens.len) {
@@ -2730,11 +2738,21 @@ pub const ForwardCuda = struct {
             rec[li] = try buffer.createBuffer(self.ctx, @as(usize, d.ssm_state_len) * @sizeOf(f32));
             conv[li] = try buffer.createBuffer(self.ctx, @as(usize, d.conv_state_len) * @sizeOf(f32));
         }
-        self.prompt_cache = .{ .recurrent = rec, .conv = conv, .conv_off = offsets, .h = h };
+        var ple = std.mem.zeroes(CudaBuffer);
+        errdefer buffer.freeBuffer(&ple);
+        var pending = std.mem.zeroes(CudaBuffer);
+        errdefer buffer.freeBuffer(&pending);
+        if (self.q4) |*st| {
+            const ple_len = st.pleStateLen();
+            if (ple_len > 0) ple = try buffer.createBuffer(self.ctx, @as(usize, ple_len) * @sizeOf(f32));
+            pending = try buffer.createBuffer(self.ctx, @as(usize, self.q4MtpWidth()) * @sizeOf(f32));
+        }
+        self.prompt_cache = .{ .recurrent = rec, .conv = conv, .conv_off = offsets, .h = h, .ple = ple, .q4_pending = pending };
         return &self.prompt_cache.?;
     }
 
-    fn copyPromptState(self: *ForwardCuda, cache: *PromptCache, restore: bool) !void {
+    /// `mtp`: also copy the Qwen4 MTP head's residual.
+    fn copyPromptState(self: *ForwardCuda, cache: *PromptCache, restore: bool, mtp: bool) !void {
         var cmd = try command.beginCommand(self.ctx);
         for (0..self.d.n_layers) |li| {
             if (self.layer_is_attn[li]) continue;
@@ -2747,8 +2765,25 @@ pub const ForwardCuda = struct {
             cmd.dispatch(&self.pipes.copy_f32, .{ ceilDiv(rec.N, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ rec_src, rec_dst }, &rec, @sizeOf(CopyPush), 0);
             cmd.dispatch(&self.pipes.copy_f32, .{ ceilDiv(conv.N, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ conv_src, conv_dst }, &conv, @sizeOf(CopyPush), 0);
         }
+        if (self.q4) |*st| {
+            if (restore) st.pleRestore(self, &cmd, &cache.ple) else st.pleSnapshot(self, &cmd, &cache.ple);
+            if (mtp) {
+                const pending = &self.mtp.?.q4.?.pending;
+                const src = if (restore) &cache.q4_pending else pending;
+                const dst = if (restore) pending else &cache.q4_pending;
+                self.copyDispatch(&cmd, src, dst, self.q4MtpWidth());
+            }
+        }
         cmd.commitAndWait();
         try self.checkExecution();
+    }
+
+    /// Whether the MTP head was primed through the prompt and holds a Qwen4
+    /// residual where one is needed: the state a checkpoint can carry.
+    fn mtpCheckpointable(self: *const ForwardCuda) bool {
+        const m = if (self.mtp) |*m| m else return false;
+        if (!m.primed or self.force_block_ssm) return false;
+        return self.q4 == null or m.q4 != null;
     }
 
     fn capturePromptPrefix(self: *ForwardCuda, tokens: []const u32) !void {
@@ -2756,31 +2791,41 @@ pub const ForwardCuda = struct {
         cache.valid = false;
         const saved_tokens = try self.allocator.dupe(u32, tokens);
         errdefer self.allocator.free(saved_tokens);
-        try self.copyPromptState(cache, false);
+        cache.mtp_primed = self.mtpCheckpointable();
+        try self.copyPromptState(cache, false, cache.mtp_primed and self.q4 != null);
         @memcpy(cache.conv_off, self.conv_off);
         cache.force_block = self.force_block_ssm;
-        cache.mtp_primed = self.mtp != null and self.mtp.?.primed and !self.force_block_ssm;
         if (cache.mtp_primed) @memcpy(cache.h, self.mtp.?.pending_h);
         self.allocator.free(cache.tokens);
         cache.tokens = saved_tokens;
         cache.valid = true;
     }
 
-    fn restorePromptPrefix(self: *ForwardCuda, tokens: []const u32) !usize {
+    /// `prime_mtp`: this prefill primes the MTP head chunk by chunk, so the
+    /// checkpoint must carry a primed head (Qwen4: its residual and the MTP
+    /// KV rows of the prefix, written by the prefill that captured it).
+    fn restorePromptPrefix(self: *ForwardCuda, tokens: []const u32, prime_mtp: bool) !usize {
         const cache = if (self.prompt_cache) |*c| c else return 0;
         const n = cache.tokens.len;
-        if (!cache.valid or n == 0 or n >= tokens.len or cache.force_block != self.force_block_ssm or
+        const mtp_ready = !prime_mtp or (cache.mtp_primed and self.mtp != null and (self.q4 == null or self.mtp.?.q4 != null));
+        if (!cache.valid or n == 0 or n >= tokens.len or cache.force_block != self.force_block_ssm or !mtp_ready or
             !std.mem.eql(u32, cache.tokens, tokens[0..@min(n, tokens.len)]))
         {
             // A cold prefill will overwrite prefix KV, invalidating the backup.
             cache.valid = false;
             return 0;
         }
-        try self.copyPromptState(cache, true);
+        // Only a prefill that primes the head continues its priming; another
+        // leaves the head unprimed, so its own checkpoint will not claim one.
+        const restore_mtp = prime_mtp and cache.mtp_primed;
+        try self.copyPromptState(cache, true, restore_mtp and self.q4 != null);
         @memcpy(self.conv_off, cache.conv_off);
-        if (cache.mtp_primed) {
+        if (restore_mtp) {
             @memcpy(self.mtp.?.pending_h, cache.h);
             self.mtp.?.primed = true;
+            // The restored head is primed through the prefix; the chunk loop in
+            // prefillBatched advances this count from here, as for a cold prefill.
+            if (self.q4 != null) self.mtp_prefill_tokens = n;
         }
         log.info("Reused {d}/{d} prompt tokens from a recurrent checkpoint", .{ n, tokens.len });
         return n;

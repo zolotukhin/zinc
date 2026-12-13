@@ -59,6 +59,14 @@ export function validateResults(control, cached) {
   }
 }
 
+export function answerMatches(content, expected) {
+  const text = typeof content === 'string' ? content.trim() : null;
+  if (text === null) return false;
+  if (!(expected instanceof RegExp)) return text === expected;
+  // A fresh copy without g/y flags, so test() keeps no lastIndex state between calls.
+  return new RegExp(expected.source, expected.flags.replace(/[gy]/g, '')).test(text);
+}
+
 function body(padding, key) {
   const content = `Remember the exact answer key ${key}. The padding is irrelevant.\n${' alpha'.repeat(padding)}\nReturn the answer key exactly as written, preserving every character, and nothing else.`;
   return {
@@ -146,7 +154,8 @@ export async function validate(opts) {
         temperature: 0,
         enable_thinking: false,
       },
-      'OK',
+      // Qwen4 ends the word with a period; older Qwen models do not.
+      /^OK\.?$/,
     ],
     ['long after reset', body(8800, 'BERRY_5826'), 'BERRY_5826'],
   ];
@@ -215,7 +224,7 @@ export async function validate(opts) {
           const seconds = (performance.now() - started) / 1000;
           const after = await call('/stats');
           const content = response.choices?.[0]?.message?.content;
-          if (content?.trim() !== expected) throw new Error('Long-context response check failed');
+          if (!answerMatches(content, expected)) throw new Error(`${name}: unexpected response`);
           const computed = after.prefill_tokens - before.prefill_tokens;
           entry.cases.push({
             name,
