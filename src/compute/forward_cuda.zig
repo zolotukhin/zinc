@@ -101,10 +101,18 @@ const AttnSplitPush = extern struct {
     /// decode would (see attention_split in kernels.cu).
     row_block_keys: u32 = 0,
     row_max_splits: u32 = 0,
+    /// The launch's first row; row r of a QSA launch reads its key list at
+    /// list_stride * r.
+    row0: u32 = 0,
+    list_stride: u32 = 0,
 };
 /// Most rows of a verify that attend with decode's kernels (the verifies
 /// that record per-row state).
 const verify_attn_max_rows: u32 = 8;
+comptime {
+    // A verify's QSA rows read the key lists qsaDispatch writes for them.
+    std.debug.assert(verify_attn_max_rows <= qwen4_cuda.Qsa.list_rows);
+}
 /// Key splits decode attention uses at `keys` keys.
 fn attnSplits(keys: u32) u32 {
     return @min(attn_max_splits, ceilDiv(keys, attn_split_block_keys));
@@ -4558,7 +4566,7 @@ pub const ForwardCuda = struct {
         // Causal attention for all T queries (block (head, t), seq_len = t+1).
         const attn = AttnBatchPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .T = T, .attn_scale_bits = 0, .sink_offset = L * d.n_head, .base_position = base_position };
         const sparse_shape = qwen4_cuda.AttnShape{ .head_dim = d.head_dim, .n_head = d.n_head, .n_kv_head = d.n_kv_head, .scale_bits = attn.attn_scale_bits, .sink_offset = attn.sink_offset };
-        if (!qsa and try self.verifyRowsAttention(&cmd, L, T, b, base_position)) {
+        if (try self.verifyRowsAttention(&cmd, L, T, b, base_position, qsa)) {
             // Decode's attention, one row per verified token.
         } else if (self.q4 != null and self.kv_format == .f32 and T >= envU32("ZINC_QSA_SPARSE_ATTN_MIN_T", 16) and
             self.q4.?.sparseAttention(&cmd, &b.q, &self.kv_k[L], &self.kv_v[L], &self.sinks, &b.attn_out, sparse_shape, T, base_position, qsa))
@@ -8282,28 +8290,62 @@ pub const ForwardCuda = struct {
     /// Attend a speculative verify's T rows with decode's attention: row t, at
     /// position base + t, gets the kernel decode would run over base + t + 1
     /// keys and its exact arithmetic, so a verified row matches decode and
-    /// long contexts keep decode's split-key speed. False (the rows keep the
-    /// batched kernel) outside a verify, or when the rows straddle decode's
-    /// naive/split boundary. ZINC_VERIFY_ROW_ATTN=0 turns it off.
-    fn verifyRowsAttention(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, T: u32, b: *BatchScratch, base: u32) !bool {
+    /// long contexts keep decode's speed. Rows below decode's split threshold
+    /// take naive_attention, the rest split attention, and rows that select
+    /// QSA blocks (`qsa`) split attention over the key lists qsaDispatch wrote,
+    /// so a verify reads only the selected keys, as decode does. False (the
+    /// rows keep the batched kernels) outside a verify. ZINC_VERIFY_ROW_ATTN=0
+    /// turns it off.
+    fn verifyRowsAttention(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, T: u32, b: *BatchScratch, base: u32, qsa: bool) !bool {
         const d = self.d;
         if (!is_rocm or self.q4 == null or !self.capture_spec_state or T > verify_attn_max_rows) return false;
         if (self.kv_format != .f32 or self.capturing or !envFlag("ZINC_VERIFY_ROW_ATTN", true)) return false;
-        const first = base + 1;
-        const last = base + T;
-        if (self.attn_split.size != 0 and first >= attn_split_min_keys) {
-            if (self.attn_split_rows.size == 0)
-                self.attn_split_rows = try buffer.createBuffer(self.ctx, @as(usize, verify_attn_max_rows) * self.attn_split.size);
-            const splits = attnSplits(last);
-            const sp = AttnSplitPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = first, .attn_scale_bits = 0, .sink_offset = L * d.n_head, .chunk = 0, .splits = splits, .row_block_keys = attn_split_block_keys, .row_max_splits = attn_max_splits };
-            cmd.dispatch(&self.pipes.attention_split, .{ d.n_kv_head, splits, T }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &self.attn_split_rows }, &sp, @sizeOf(AttnSplitPush), 0);
-            cmd.dispatch(&self.pipes.attention_split_combine, .{ d.n_head, T, 1 }, .{ 256, 1, 1 }, &.{ &self.attn_split_rows, &self.sinks, &b.attn_out }, &sp, @sizeOf(AttnSplitPush), 0);
+        const split = self.attn_split.size != 0;
+        // Without split attention, decode's QSA kernel has no row form.
+        if (qsa and !split) return false;
+        if (!split) {
+            // Decode attends with naive_attention up to 8192 keys.
+            if (base + T > 8192) return false;
+            const attn = AttnPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = base + 1, .attn_scale_bits = 0, .sink_offset = L * d.n_head };
+            cmd.dispatch(&self.pipes.naive_attention, .{ d.n_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &self.sinks, &b.attn_out }, &attn, @sizeOf(AttnPush), (base + T) * 4);
             return true;
         }
-        const naive = if (self.attn_split.size != 0) last < attn_split_min_keys else last <= 8192;
-        if (!naive) return false;
-        const attn = AttnPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = first, .attn_scale_bits = 0, .sink_offset = L * d.n_head };
-        cmd.dispatch(&self.pipes.naive_attention, .{ d.n_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &self.sinks, &b.attn_out }, &attn, @sizeOf(AttnPush), last * 4);
+        const sel: ?*const qwen4_cuda.Qsa = if (qsa) &self.q4.?.qsa.? else null;
+        // Rows [0, naive) hold fewer than attn_split_min_keys keys; rows
+        // [naive, dense) attend to every key; rows [dense, T) select.
+        const dense: u32 = if (sel) |s| @min(T, s.firstSparse() -| base) else T;
+        const naive: u32 = @min(dense, (attn_split_min_keys - 1) -| base);
+        // Every split launch shares the partials' row stride. A dense row
+        // holds at most firstSparse() keys, which equals maxKeys().
+        const stride: u32 = if (sel) |s| attnSplits(s.maxKeys()) else attnSplits(base + T);
+        if (attnSplits(base + dense) > stride) return false;
+        if (dense > naive or (sel != null and dense < T)) {
+            if (self.attn_split_rows.size == 0)
+                self.attn_split_rows = try buffer.createBuffer(self.ctx, @as(usize, verify_attn_max_rows) * self.attn_split.size);
+        }
+        if (naive > 0) {
+            const attn = AttnPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = base + 1, .attn_scale_bits = 0, .sink_offset = L * d.n_head };
+            cmd.dispatch(&self.pipes.naive_attention, .{ d.n_head, naive, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &self.sinks, &b.attn_out }, &attn, @sizeOf(AttnPush), (base + naive) * 4);
+        }
+        const base_push = AttnSplitPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = base + 1, .attn_scale_bits = 0, .sink_offset = L * d.n_head, .chunk = 0, .splits = stride };
+        if (dense > naive) {
+            var sp = base_push;
+            sp.row_block_keys = attn_split_block_keys;
+            sp.row_max_splits = attn_max_splits;
+            sp.row0 = naive;
+            cmd.dispatch(&self.pipes.attention_split, .{ d.n_kv_head, stride, dense - naive }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &self.attn_split_rows }, &sp, @sizeOf(AttnSplitPush), 0);
+            cmd.dispatch(&self.pipes.attention_split_combine, .{ d.n_head, dense - naive, 1 }, .{ 256, 1, 1 }, &.{ &self.attn_split_rows, &self.sinks, &b.attn_out }, &sp, @sizeOf(AttnSplitPush), 0);
+        }
+        if (sel) |s| if (dense < T) {
+            // Decode's QSA launch: maxKeys() split `stride` ways, each row
+            // over the keys its list holds.
+            var sp = base_push;
+            sp.chunk = ceilDiv(s.maxKeys(), stride);
+            sp.row0 = dense;
+            sp.list_stride = s.listStride();
+            cmd.dispatch(&self.pipes.attention_split_list, .{ d.n_kv_head, stride, T - dense }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &s.list, &self.attn_split_rows }, &sp, @sizeOf(AttnSplitPush), 0);
+            cmd.dispatch(&self.pipes.attention_split_combine, .{ d.n_head, T - dense, 1 }, .{ 256, 1, 1 }, &.{ &self.attn_split_rows, &self.sinks, &b.attn_out }, &sp, @sizeOf(AttnSplitPush), 0);
+        };
         return true;
     }
 
