@@ -260,6 +260,8 @@ base="${ZINC_BASE_URL:-https://github.com/$REPO/releases/download}"
 # so fetch releases only over https, from a local file:// mirror, or from a
 # loopback http server in tests. Redirects keep the same restriction.
 case "$base" in
+  # curl would read "localhost:1@evil.example" as user information and a remote host.
+  http://*@*) fail "ZINC_BASE_URL must not carry user information" ;;
   https://*) protocols='=https' ;;
   file://*) protocols='=file' ;;
   http://127.0.0.1[:/]*|http://localhost[:/]*|http://\[::1\][:/]*) protocols='=http' ;;

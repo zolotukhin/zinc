@@ -970,6 +970,15 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn("ZINC_BASE_URL must use https://, file:// or a loopback http:// address", result.stderr)
         self.assertFalse((self.root / "installation/current").exists())
 
+    def test_installer_refuses_a_remote_host_hidden_behind_a_loopback_name(self):
+        for base in ("http://localhost:1@evil.example/r", "http://127.0.0.1@evil.example/r",
+                     "http://[::1]:9@evil.example/r"):
+            with self.subTest(base=base):
+                result = self.install("9.8.7", ZINC_BASE_URL=base)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("ZINC_BASE_URL must not carry user information", result.stderr)
+                self.assertNotIn("checksum download failed", result.stderr)
+
     def test_installer_accepts_a_loopback_http_mirror(self):
         # Nothing listens on the discard port, so the download itself fails.
         result = self.install("9.8.7", ZINC_BASE_URL="http://127.0.0.1:9/release")
