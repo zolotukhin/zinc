@@ -54,6 +54,8 @@ import {
   rdnaTargetIdentity,
   intelZincCommand,
   rdnaZincCommand,
+  rdnaLlamaCommand,
+  rdnaLlamaKvArgs,
   rdnaLlamaServerArgs,
   rdnaZincServerArgs,
   resolveLocalLlamaServer,
@@ -434,22 +436,90 @@ test('remote tuning env forwards tuning toggles', () => {
 
 test('RDNA baseline KV format is explicit and rejects unsupported values', () => {
   const model = { model_path: '/models/model.gguf', context_tokens: 262144 };
+  const flagValue = (args: string[], flag: string) =>
+    args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined;
+  // llama.cpp defaults to F16, so every format is named, including F16.
   const defaultArgs = rdnaLlamaServerArgs(model, {}, '/bin/llama-server', 9000);
-  expect(defaultArgs).not.toContain('-ctk');
-  const compact = rdnaLlamaServerArgs(model, { llamaKvCache: 'q8_0' }, '/bin/llama-server', 9000);
-  expect(compact.slice(compact.indexOf('-ctk'), compact.indexOf('-ctk') + 4)).toEqual([
-    '-ctk',
-    'q8_0',
-    '-ctv',
-    'q8_0',
-  ]);
-  expect(compact[compact.indexOf('--ctx-size') + 1]).toBe('262144');
+  expect(flagValue(defaultArgs, '-ctk')).toBe('f16');
+  expect(flagValue(defaultArgs, '-ctv')).toBe('f16');
+  expect(defaultArgs).not.toContain('-ctkd');
+  for (const kv of ['f32', 'f16', 'q8_0']) {
+    for (const mtpMode of ['off', 'on']) {
+      const args = rdnaLlamaServerArgs(
+        model,
+        { llamaKvCache: kv, mtpMode },
+        '/bin/llama-server',
+        9000,
+      );
+      expect(flagValue(args, '-ctk')).toBe(kv);
+      expect(flagValue(args, '-ctv')).toBe(kv);
+      expect(flagValue(args, '-ctkd')).toBe(mtpMode === 'on' ? kv : undefined);
+      expect(flagValue(args, '-ctvd')).toBe(mtpMode === 'on' ? kv : undefined);
+      expect(flagValue(args, '--ctx-size')).toBe('262144');
+    }
+  }
   expect(parseArgs(['--rdna-llama-kv', 'q8_0']).rdnaLlamaKv).toBe('q8_0');
   expect(() => parseArgs(['--rdna-llama-kv', 'q4_0'])).toThrow();
   expect(() => parseArgs(['--rdna-llama-kv'])).toThrow();
   expect(() =>
     rdnaLlamaServerArgs(model, { llamaKvCache: 'unknown' }, '/bin/llama-server', 9000),
   ).toThrow();
+});
+
+// Without ZINC_KV_CACHE, ZINC chooses Q8 by itself past 131,072 tokens, so a
+// long --rdna-context would silently stop matching the baseline's format.
+test('ROCm names ZINC KV storage explicitly to match the baseline', async () => {
+  const envMap = { ZINC_RDNA_HOST: 'node.example.invalid', ZINC_RDNA_USER: 'benchmark' };
+  const rocm = (...extra: string[]) =>
+    buildRdnaCreds({
+      ...parseArgs(['--target', 'rdna', '--rdna-backend', 'rocm', ...extra]),
+      envMap,
+    });
+  const f32 = await rocm();
+  expect(f32.llamaKvCache).toBe('f32');
+  expect(f32.env.ZINC_KV_CACHE).toBe('f32');
+  expect(f32.env.ZINC_KV_Q8).toBe('0');
+  const q8 = await rocm('--rdna-llama-kv', 'q8_0');
+  expect(q8.llamaKvCache).toBe('q8_0');
+  expect(q8.env.ZINC_KV_CACHE).toBe('q8');
+  expect(q8.env.ZINC_KV_Q8).toBe('1');
+  await expect(rocm('--rdna-llama-kv', 'f16')).rejects.toThrow('matched --rdna-llama-kv');
+});
+
+test('the llama-cli fallback gets the context and KV flags of the server baseline', async () => {
+  const envMap = { ZINC_RDNA_HOST: 'node.example.invalid', ZINC_RDNA_USER: 'benchmark' };
+  const caseDef = {
+    model_path: '/models/model.gguf',
+    max_tokens: 8,
+    prompt_mode: 'raw',
+    prompt: 'Hello',
+    context_tokens: 262144,
+  };
+  const targets = [
+    { backend: 'rocm', kv: 'f32' },
+    { backend: 'rocm', kv: 'q8_0' },
+    { backend: 'vulkan', kv: 'f16' },
+  ];
+  for (const { backend, kv } of targets) {
+    const creds = await buildRdnaCreds({
+      ...parseArgs(['--target', 'rdna', '--rdna-backend', backend, '--rdna-llama-kv', kv]),
+      envMap,
+    });
+    const cli = rdnaLlamaCommand(caseDef, creds, '/bin/llama-cli');
+    const server = rdnaLlamaServerArgs(caseDef, creds, '/bin/llama-server', 9000);
+    expect(rdnaZincCommand(caseDef, creds)).toContain('--context 262144');
+    expect(cli).toContain(' -c 262144');
+    expect(server[server.indexOf('--ctx-size') + 1]).toBe('262144');
+    expect(rdnaLlamaKvArgs(creds)).toEqual(['-ctk', kv, '-ctv', kv]);
+    expect(cli).toContain(` -ctk ${kv} -ctv ${kv}`);
+    expect(cli).not.toContain('-ctkd');
+    expect(server.slice(server.indexOf('-ctk'), server.indexOf('-ctk') + 4)).toEqual([
+      '-ctk',
+      kv,
+      '-ctv',
+      kv,
+    ]);
+  }
 });
 
 test('parseArgs reads RDNA backend and device options', () => {

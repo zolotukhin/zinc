@@ -7597,6 +7597,7 @@
         "llama_device": "ROCm0",
         "notes": [
           "Each engine serves all four workloads through one reusable single-slot server per model and drafting mode, with the same original GGUF and configured context.",
+          "Qwen4 is measured at a 4,096-token context with F32 KV on both engines. ZINC's default serves 262,144 tokens with the Q8 cache.",
           "Statistics: one warmup pass is discarded, then 3 measured runs are collected. Published prefill, decode, end-to-end throughput, and latency values are medians.",
           "Temperature zero, seed zero, matched prompt and output budgets, and prompt caching disabled.",
           "The output check records repeated greedy text and drafting-on versus drafting-off differences. Token counts, early stops, and timing coverage are evaluated separately.",

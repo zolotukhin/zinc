@@ -2185,9 +2185,18 @@ function rdnaServerContext(caseDef) {
   return context;
 }
 
-export function rdnaLlamaServerArgs(caseDef, creds, serverPath, port) {
+// llama.cpp KV flags for the format recorded in creds.llamaKvCache, always
+// explicit: llama.cpp's own default is F16, so leaving F32 implicit would run
+// a different format from the one the report records. The server and the
+// llama-cli fallback share them; the draft flags apply when a draft runs.
+export function rdnaLlamaKvArgs(creds, { draft = false } = {}) {
   const kv = creds.llamaKvCache ?? 'f16';
   if (!['f32', 'f16', 'q8_0'].includes(kv)) throw new Error('Unsupported llama.cpp KV format');
+  return ['-ctk', kv, '-ctv', kv, ...(draft ? ['-ctkd', kv, '-ctvd', kv] : [])];
+}
+
+export function rdnaLlamaServerArgs(caseDef, creds, serverPath, port) {
+  const kvArgs = rdnaLlamaKvArgs(creds, { draft: creds.mtpMode === 'on' });
   return [
     serverPath,
     '--host',
@@ -2204,8 +2213,7 @@ export function rdnaLlamaServerArgs(caseDef, creds, serverPath, port) {
     String(rdnaServerContext(caseDef)),
     '--parallel',
     '1',
-    // Keep the fast default baseline; opt into Q8 only when explicitly asked.
-    ...(kv === 'q8_0' ? ['-ctk', 'q8_0', '-ctv', 'q8_0'] : []),
+    ...kvArgs,
     '-b',
     '4096',
     '-ub',
@@ -2619,11 +2627,13 @@ function remoteLlamaCommand(caseDef, creds, llamaCliPath) {
     '-ub',
     '1024',
   );
+  if (caseDef.context_tokens != null) parts.push('-c', String(caseDef.context_tokens));
+  if (creds.llamaKvCache != null) parts.push(...rdnaLlamaKvArgs(creds));
   if (caseDef.prompt_mode === 'chat') parts.push('-cnv');
   return remoteCommand(parts.join(' '), creds);
 }
 
-function rdnaLlamaCommand(caseDef, creds, llamaCliPath) {
+export function rdnaLlamaCommand(caseDef, creds, llamaCliPath) {
   return remoteLlamaCommand(
     caseDef,
     { ...creds, env: { RADV_PERFTEST: 'coop_matrix', ...(creds.env ?? {}) } },
