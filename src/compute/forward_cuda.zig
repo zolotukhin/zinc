@@ -8315,10 +8315,11 @@ pub const ForwardCuda = struct {
         // [naive, dense) attend to every key; rows [dense, T) select.
         const dense: u32 = if (sel) |s| @min(T, s.firstSparse() -| base) else T;
         const naive: u32 = @min(dense, (attn_split_min_keys - 1) -| base);
-        // Every split launch shares the partials' row stride. A dense row
-        // holds at most firstSparse() keys, which equals maxKeys().
+        // Every split launch shares the partials' row stride. The last dense
+        // row holds base + dense keys: with QSA at most firstSparse(), which
+        // equals maxKeys(). Past firstSparse() there are no dense rows.
         const stride: u32 = if (sel) |s| attnSplits(s.maxKeys()) else attnSplits(base + T);
-        if (attnSplits(base + dense) > stride) return false;
+        if (dense > naive and attnSplits(base + dense) > stride) return false;
         if (dense > naive or (sel != null and dense < T)) {
             if (self.attn_split_rows.size == 0)
                 self.attn_split_rows = try buffer.createBuffer(self.ctx, @as(usize, verify_attn_max_rows) * self.attn_split.size);
