@@ -114,8 +114,11 @@ const Layout = struct {
 /// @param fwd A native forward pass.
 /// @param path The reference log-probability file.
 /// @param max_ctx The context the forward pass was built for.
+/// @param bos The BOS token when the tokenizer prepends one: it replaces each
+/// chunk's first token, as in the run that wrote the file (which stores the
+/// text's own tokens).
 /// @param allocator Scratch allocator.
-pub fn run(fwd: anytype, path: []const u8, max_ctx: u32, allocator: std.mem.Allocator) !void {
+pub fn run(fwd: anytype, path: []const u8, max_ctx: u32, bos: ?u32, allocator: std.mem.Allocator) !void {
     const file = try std.Io.Dir.cwd().openFile(host_io.io, path, .{});
     defer file.close(host_io.io);
     const size = (try file.stat(host_io.io)).size;
@@ -163,6 +166,9 @@ pub fn run(fwd: anytype, path: []const u8, max_ctx: u32, allocator: std.mem.Allo
             }
             t.* = @intCast(v);
         }
+        if (bos) |id| if (id < n_vocab) {
+            toks[0] = id;
+        };
         try fwd.resetState();
         _ = try fwd.prefillBatched(toks[0..first]);
         var chunk: Stats = .{};

@@ -1932,22 +1932,23 @@ fn batchedPrefillDefaultOn() bool {
 /// Qwen and Gemma native CUDA/ROCm forward paths (`fwd` is duck-typed: needs `decodeStep`
 /// and `d.vocab`).
 fn runCudaDecode(fwd: anytype, model: *loader_cuda_mod.Model, config: Config, max_ctx: u32, allocator: std.mem.Allocator) !void {
-    const Fwd = @TypeOf(fwd.*);
-    if (comptime @hasDecl(Fwd, "readLogits") and @hasDecl(Fwd, "resetState") and @hasDecl(Fwd, "prefillBatched")) {
-        if (host_io.getenv("ZINC_KL_BASE")) |kl_paths| {
-            var it = std.mem.splitScalar(u8, kl_paths, ',');
-            while (it.next()) |kl_path| try kl_eval.run(fwd, kl_path, max_ctx, allocator);
-            return;
-        }
-    }
-    const prompt = config.prompt.?;
-
     // Tokenizer is backend-agnostic — built from the GGUF metadata.
     var tokenizer = tokenizer_mod.Tokenizer.initFromGGUF(&model.gguf_file, allocator) catch |err| {
         log.err("Failed to init tokenizer from GGUF: {s}", .{@errorName(err)});
         return err;
     };
     defer tokenizer.deinit();
+
+    const Fwd = @TypeOf(fwd.*);
+    if (comptime @hasDecl(Fwd, "readLogits") and @hasDecl(Fwd, "resetState") and @hasDecl(Fwd, "prefillBatched")) {
+        if (host_io.getenv("ZINC_KL_BASE")) |kl_paths| {
+            const bos = if (tokenizer.prepend_bos) tokenizer.bos_id else null;
+            var it = std.mem.splitScalar(u8, kl_paths, ',');
+            while (it.next()) |kl_path| try kl_eval.run(fwd, kl_path, max_ctx, bos, allocator);
+            return;
+        }
+    }
+    const prompt = config.prompt.?;
 
     const auto_chat = !config.chat and !config.raw_prompt and shouldAutoChatCliPrompt(&tokenizer, prompt);
     const use_chat_prompt = config.chat or auto_chat;
