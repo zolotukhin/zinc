@@ -541,8 +541,14 @@ pub const State = struct {
         // layer runs the BLAS attention path.
         if (sparseAttentionFits(qsa)) allocSparse(ctx, qsa, T) catch |e| {
             log.warn("block-sparse attention scratch unavailable ({s}); using dense attention", .{@errorName(e)});
-            inline for (.{ &qsa.stage_k, &qsa.stage_v, &qsa.tile_list, &qsa.tile_count }) |b| buffer.freeBuffer(b);
         };
+    }
+
+    /// Whether sparseAttention has its scratch: the F16 staging and the tile
+    /// lists of the current token capacity.
+    pub fn sparseAttentionReady(self: *const State) bool {
+        const qsa = if (self.qsa) |*q| q else return false;
+        return sparseAttentionFits(qsa) and qsa.stage_k.handle != null and qsa.tile_list.handle != null;
     }
 
     /// Record the indexer of layer `L` for the `T` tokens at positions
@@ -590,15 +596,21 @@ pub const State = struct {
     }
 
     /// F16 staging for the whole cache (once) and the tile lists of `T` tokens.
+    /// On failure it keeps what it had: staging made by an earlier call stays
+    /// for the next growth, and a half-made pair or tile list is freed.
     fn allocSparse(ctx: ?*shim.CudaCtx, qsa: *Qsa, T: u32) !void {
         if (qsa.stage_k.handle == null) {
             const bytes = @as(usize, qsa.max_blocks) * qsa.kpool * qsa.kv_dim * 2;
-            qsa.stage_k = try buffer.createBuffer(ctx, bytes);
+            var k = try buffer.createBuffer(ctx, bytes);
+            errdefer buffer.freeBuffer(&k);
             qsa.stage_v = try buffer.createBuffer(ctx, bytes);
+            qsa.stage_k = k;
         }
         const tiles: usize = ceilDiv(T, 16);
-        qsa.tile_list = try buffer.createBuffer(ctx, tiles * qsa.max_blocks * @sizeOf(u32));
+        var list = try buffer.createBuffer(ctx, tiles * qsa.max_blocks * @sizeOf(u32));
+        errdefer buffer.freeBuffer(&list);
         qsa.tile_count = try buffer.createBuffer(ctx, tiles * @sizeOf(u32));
+        qsa.tile_list = list;
     }
 
     /// Record causal attention for the `T` chunk tokens at `base` that visits
