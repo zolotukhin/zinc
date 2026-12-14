@@ -122,6 +122,8 @@ const verify_attn_max_rows: u32 = 8;
 comptime {
     // A verify's QSA rows read the key lists qsaDispatch writes for them.
     std.debug.assert(verify_attn_max_rows <= qwen4_cuda.Qsa.list_rows);
+    // The slot rows keep their slots and row indices in u32 masks.
+    std.debug.assert(kv_storage.qwen4_max_slots <= 32 and verify_attn_max_rows <= 32);
 }
 // Split decode attention's sizes and a verify's row plan live in
 // launch_sizes.zig, where the host tests cover them.
@@ -8115,9 +8117,13 @@ pub const ForwardCuda = struct {
         var t: qwen4_cuda.SlotRows = .{};
         var seen: u32 = 0;
         for (rows, 0..) |row, r| {
+            // Only a slot's first row may be taken: a later row on the slot
+            // attends over the keys of the rows before it, which the one-row
+            // path writes after this launch.
             const bit = @as(u32, 1) << @intCast(row.slot);
-            if (seen & bit != 0 or !st.qsaRowSelects(L, row.pos)) continue;
+            const first = seen & bit == 0;
             seen |= bit;
+            if (!first or !st.qsaRowSelects(L, row.pos)) continue;
             t.add(@intCast(r), row.slot, row.pos);
         }
         if (t.n == 0) return 0;
