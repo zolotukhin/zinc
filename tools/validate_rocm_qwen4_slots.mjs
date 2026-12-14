@@ -122,7 +122,11 @@ export function compareReplies(name, reference, replies) {
   });
 }
 
-/** N prompts of clearly different lengths, so each slot holds its own history. */
+/**
+ * N prompts of clearly different lengths, so each slot holds its own history.
+ * The first stays under 32 tokens with the chat template, where the server's
+ * prefill routing once depended on the slot count.
+ */
 export function prompts(n) {
   const topics = [
     'rivers',

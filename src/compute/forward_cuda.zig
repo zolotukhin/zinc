@@ -4961,7 +4961,13 @@ pub const ForwardCuda = struct {
     }
 
     pub fn useCliMoeSlotPrefill(self: *const ForwardCuda, tokens: usize) bool {
-        return prefill_policy.useCliMoeSlotPrefill(tokens, self.slotPrefillOptions());
+        var options = self.slotPrefillOptions();
+        // A Qwen4 slot prefills with the one-sequence prefill on its own state
+        // (prefillBatchedSlot), so it routes a prompt as one slot does. Else a
+        // prompt under 32 tokens would prefill token by token in a slot and
+        // batched alone, and the two would decode differently.
+        if (self.q4 != null) options.slots = 1;
+        return prefill_policy.useCliMoeSlotPrefill(tokens, options);
     }
 
     /// Batched prefill that writes KV cache + SSM state into the given slot's
