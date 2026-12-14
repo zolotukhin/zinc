@@ -1862,11 +1862,36 @@ test "Gemma engine sizes its KV cache and prefill scratch in 64 bits" {
     // Gemma 4 31B's sliding layers hold 262,144 x 4,096 floats: exactly 2^32
     // bytes, which a u32 size wraps to zero.
     const gemma = @embedFile("compute/forward_cuda_gemma.zig");
-    try expectContains(gemma, "createBuffer(@as(usize, max_ctx) * geom[li].kv_dim * f4)");
+    try expectContains(gemma, "createBuffer(@as(usize, rows) * geom[li].kv_dim * f4)");
     try expectNotContains(gemma, "createBuffer(ctx, T * ");
     try expectNotContains(gemma, "createBuffer(max_ctx * ");
     try expectNotContains(gemma, "aliasBuffer(&b.hidden, t * ");
-    try expectContains(gemma, "std.math.mul(u32, pos, g.kv_dim) catch return error.ContextLengthExceeded");
+    try expectContains(gemma, "std.math.mul(u32, self.kvRow(L, pos), g.kv_dim) catch return error.ContextLengthExceeded");
+}
+
+test "Gemma sliding layers address their KV ring on every path" {
+    // A sliding layer keeps `window` positions (twice that when mirrored), so
+    // every writer and reader must map a position to its ring row.
+    const gemma = @embedFile("compute/forward_cuda_gemma.zig");
+    const kernels = @embedFile("shaders/cuda/kernels.cu");
+    try expectContains(gemma, "const rows = self.kvRows(@intCast(li), max_ctx);");
+    try expectContains(gemma, "self.kvRows(@intCast(li), slot_ctx) * self.geom[li].kv_dim * f4");
+    try expectContains(gemma, "self.kvRows(@intCast(li), slot_ctx) * self.geom[li].kv_dim * @sizeOf(u16)");
+    // hipBLAS decode reads a window as one run of rows: only a full cache or a
+    // mirrored ring offers that.
+    try expectContains(gemma, "!self.capturing and self.kvWindowContiguous(L) and envFlag(\"ZINC_ROCM_GEMMA_ATTN_BLAS\", is_rocm);");
+    try expectContains(gemma, "self.kvWindowContiguous(L) and\n            self.kv_k_f16_slots != null");
+    try expectContains(gemma, "const kv_elem = @as(usize, self.kvRow(L, seq_start)) * g.kv_dim;");
+    try expectContains(gemma, "const kv_elem = (@as(usize, slot) * slot_rows + self.kvRow(L, seq_start)) * g.kv_dim;");
+    try expectContains(gemma, "cmd.dispatch(&self.pipes.gemma_kv_ring_store,");
+    // Scores are stored relative to the window start, so shared memory holds
+    // the attended span rather than the whole context.
+    try expectNotContains(kernels, "scores1 = scores + pc.seq_len;");
+    inline for (.{ "void gemma_attention(", "void gemma_attention_v2_decode(", "void gemma_attention_gqa2(", "void gemma_attention_batched_seq(", "void gemma_attention_batched_seq_v2(", "void muse_attention_batched_seq_q8(" }) |name| {
+        try expectContainsNear(kernels, name, "zinc_ring_row(i, pc.ring)", 1700);
+        // V sums run over the window's rows as at most two affine runs.
+        try expectContainsNear(kernels, name, "zinc_ring_runs(start, ", 3000);
+    }
 }
 
 test "Gemma 4 26B-A4B MoE catalog entry has correct download URL with UD prefix" {
