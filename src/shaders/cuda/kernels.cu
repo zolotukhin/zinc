@@ -135,16 +135,50 @@ __device__ __forceinline__ void zinc_q4k_scale_min(int j, const unsigned char* q
 // tree. All 32 lanes must be active, as __shfl_xor_sync's full mask requires.
 #if defined(ZINC_ROCM) && (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
 #define ZINC_LANE_DPP 1
+// o is 1, 2, 4, 8 or 16, a constant once the caller's loop unrolls, so the
+// switch folds to one DPP move.
+__device__ __forceinline__ int zinc_dpp_xor(int x, int o) {
+    switch (o) {
+    case 1: return __builtin_amdgcn_update_dpp(x, x, 0x161, 0xF, 0xF, false); // row_xmask:1
+    case 2: return __builtin_amdgcn_update_dpp(x, x, 0x162, 0xF, 0xF, false);
+    case 4: return __builtin_amdgcn_update_dpp(x, x, 0x164, 0xF, 0xF, false);
+    case 8: return __builtin_amdgcn_update_dpp(x, x, 0x168, 0xF, 0xF, false);
+    case 16: return __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false);
+    default: return __shfl_xor(x, o);
+    }
+}
 #endif
-template <int O> __device__ __forceinline__ float zinc_lane_xor(float v) {
+// __shfl_xor_sync(0xffffffffu, v, o) for 4- and 8-byte values, through DPP
+// on RDNA. Same value, so callers keep their arithmetic exactly, provided all
+// 32 lanes are active: a DPP move from an inactive lane yields the reader's
+// own value, where ds_bpermute differs. That is why this is called at chosen
+// whole-warp sites (Qwen4's decode kernels) rather than by redefining
+// __shfl_xor_sync for every kernel, some of which may run partial warps.
+template <typename T> __device__ __forceinline__ T zinc_shfl_xor(T v, int o) {
 #ifdef ZINC_LANE_DPP
-    const int x = __float_as_int(v);
-    if constexpr (O == 16)
-        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    else
-        return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 + O, 0xF, 0xF, false)); // row_xmask:O
+    if constexpr (sizeof(T) == 8) {
+        const unsigned long long u = __builtin_bit_cast(unsigned long long, v);
+        const unsigned lo = (unsigned)zinc_dpp_xor((int)(unsigned)u, o), hi = (unsigned)zinc_dpp_xor((int)(unsigned)(u >> 32), o);
+        return __builtin_bit_cast(T, ((unsigned long long)hi << 32) | lo);
+    } else {
+        static_assert(sizeof(T) == 4, "zinc_shfl_xor takes 4- or 8-byte values");
+        return __builtin_bit_cast(T, zinc_dpp_xor(__builtin_bit_cast(int, v), o));
+    }
 #else
-    return __shfl_xor_sync(0xffffffffu, v, O);
+    return __shfl_xor_sync(0xffffffffu, v, o);
+#endif
+}
+template <int O> __device__ __forceinline__ float zinc_lane_xor(float v) { return zinc_shfl_xor(v, O); }
+// __shfl_sync(0xffffffffu, v, src) when src is the same in every lane: one
+// v_readlane on AMD instead of a ds_bpermute. The source lane must be active.
+// (QSA selection's histogram leader measured 2-3% slower this way, so it
+// keeps __shfl_sync.)
+template <typename T> __device__ __forceinline__ T zinc_shfl_uniform(T v, unsigned src) {
+#ifdef ZINC_ROCM
+    static_assert(sizeof(T) == 4, "zinc_shfl_uniform takes 4-byte values");
+    return __builtin_bit_cast(T, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), (int)src));
+#else
+    return __shfl_sync(0xffffffffu, v, src);
 #endif
 }
 
@@ -269,8 +303,14 @@ __device__ __forceinline__ void zinc_block_reduce_sum_many_pair(float (&a)[N], f
 }
 
 __device__ __forceinline__ float zinc_warp_reduce_max(float v) {
+#ifdef ZINC_LANE_DPP
+    // As in zinc_warp_reduce_sum: lane 0 takes the same maxima in the same order.
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, zinc_shfl_xor(v, o));
+#else
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, o));
+#endif
     return v;
 }
 __device__ __forceinline__ float zinc_block_reduce_max(float v) {
@@ -1296,7 +1336,7 @@ __device__ __forceinline__ void zinc_softmax_top8_wave(const float* logits, unsi
     for (int o = 1; o < 32; o <<= 1) {
         unsigned long long p[8];
 #pragma unroll
-        for (unsigned j = 0; j < 8u; ++j) p[j] = __shfl_xor_sync(0xffffffffu, s[j], o);
+        for (unsigned j = 0; j < 8u; ++j) p[j] = zinc_shfl_xor(s[j], o);
         // max(s[j], p[7 - j]) is the top eight of both lists, bitonic; three
         // half-cleaner stages sort it.
 #pragma unroll
@@ -1313,11 +1353,11 @@ __device__ __forceinline__ void zinc_softmax_top8_wave(const float* logits, unsi
     const float picked = lane < k ? zinc_topk_key_value(mine) : __int_as_float(0xff800000);
     if (lane < k) out[lane] = ~(unsigned)mine;
     // The softmax of zinc_softmax_topk_wave, verbatim.
-    const float maxl = __shfl_sync(0xffffffffu, picked, 0);
+    const float maxl = zinc_shfl_uniform(picked, 0u);
     float w = lane < k ? expf(picked - maxl) : 0.0f;
     float wsum = w;
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) wsum += __shfl_xor_sync(0xffffffffu, wsum, o);
+    for (int o = 16; o > 0; o >>= 1) wsum += zinc_shfl_xor(wsum, o);
     const float inv = (wsum > 0.0f) ? 1.0f / wsum : 0.0f;
     if (lane < k) out[k + lane] = __float_as_uint(w * inv);
 }
@@ -1792,8 +1832,8 @@ __device__ __forceinline__ void lmq4_pass1_impl(const uint4* __restrict__ nib, c
         if (live && row < pc.V) A[(size_t)t * pc.V + row] = acc[t];
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, best, o);
-            const unsigned oi = __shfl_xor_sync(0xffffffffu, bidx, o);
+            const float ov = zinc_shfl_xor(best, o);
+            const unsigned oi = zinc_shfl_xor(bidx, o);
             if (ov > best || (ov == best && oi < bidx)) { best = ov; bidx = oi; }
         }
         if (lane == 0u) { bv[wid][t] = best; bi[wid][t] = bidx; }
@@ -1911,8 +1951,8 @@ extern "C" __global__ __launch_bounds__(256) void lmq4_finalize(const float* __r
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, best, o);
-        const unsigned oi = __shfl_xor_sync(0xffffffffu, bidx, o);
+        const float ov = zinc_shfl_xor(best, o);
+        const unsigned oi = zinc_shfl_xor(bidx, o);
         if (ov > best || (ov == best && oi < bidx)) { best = ov; bidx = oi; }
     }
     if (lane == 0u) { sv[wid] = best; si[wid] = bidx; }
@@ -1976,8 +2016,8 @@ extern "C" __global__ __launch_bounds__(256) void lmq4_sample_bound(const float*
         }
         unsigned at = row < pc.V ? row : blockIdx.x * 256u;
         for (unsigned off = 16u; off > 0u; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, lo, off);
-            const unsigned oa = __shfl_xor_sync(0xffffffffu, at, off);
+            const float ov = zinc_shfl_xor(lo, off);
+            const unsigned oa = zinc_shfl_xor(at, off);
             if (ov > lo || (ov == lo && oa < at)) {
                 lo = ov;
                 at = oa;
@@ -3029,7 +3069,7 @@ __device__ __forceinline__ void zinc_kv_quantize(const float* src, ZincKvQ8* dst
     float value = src[lane], m = fabsf(value);
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
-        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, offset));
+        m = fmaxf(m, zinc_shfl_xor(m, offset));
     float scale = m / 127.0f;
     if (lane == 0u) dst->scale = scale;
     float q = scale > 0.0f ? nearbyintf(value / scale) : 0.0f;
@@ -3360,7 +3400,7 @@ __device__ __forceinline__ void zinc_attention_split(const float* q, const Kv* k
                 if (h >= group) break;
                 float x = dot[h];
                 #pragma unroll
-                for (int o = 16; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
+                for (int o = 16; o > 0; o >>= 1) x += zinc_shfl_xor(x, o);
                 if (lane == 0u) s_p[h][i] = x * scale;
             }
             if (lane == 0u) s_key[i] = key;
@@ -3372,12 +3412,12 @@ __device__ __forceinline__ void zinc_attention_split(const float* q, const Kv* k
             const float x = lane < count ? s_p[warp][lane] : -3.4e38f;
             float m = x;
             #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+            for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, zinc_shfl_xor(m, o));
             const float next = fmaxf(prev, m);
             const float e = lane < count ? expf(x - next) : 0.0f;
             float sum = e;
             #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            for (int o = 16; o > 0; o >>= 1) sum += zinc_shfl_xor(sum, o);
             s_p[warp][lane] = e;
             if (lane == 0u) {
                 const float r = expf(prev - next);

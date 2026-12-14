@@ -6,13 +6,16 @@
 //   -lamdhip64 -lhiprtc -lhipblas -lm -o /tmp/validate-rocm-warp-dpp
 // ROCR_VISIBLE_DEVICES=<device> /tmp/validate-rocm-warp-dpp /tmp/zinc-dpp-reference.cu
 //
-// Warp sums through DPP and v_permlanex16 instead of ds_bpermute must not
-// change a bit. This runs kernels of each reduction shape from the reference
-// source and from this tree on the same inputs: qwen4_qsa_score (an xor
-// butterfly per head), qwen4_hc_up_mix (a warp sum per stream),
-// dmmv_q8_0_fast at 64 threads and dmmv_bf16 at 256 (warp sums joined in
-// shared memory) and rms_norm (a block sum). Every word of every buffer,
-// in-place ones and guards included, must match. Then it times both.
+// Warp exchanges through DPP and v_permlanex16 instead of ds_bpermute must
+// not change a bit. This runs kernels of each shape from the reference source
+// and from this tree on the same inputs: qwen4_qsa_score (an xor butterfly
+// per head), qwen4_hc_up_mix (a warp sum per stream), dmmv_q8_0_fast at 64
+// threads and dmmv_bf16 at 256 (warp sums joined in shared memory),
+// moe_router_topk (the top-8 merge of 64-bit keys, its softmax, the expert
+// table), attention_split_list on F32 and Q8 caches (sums and maxima),
+// kv_cache_write_q8 (a warp maximum) and rms_norm (a block sum). Every word
+// of every buffer, in-place ones and guards included, must match. Then it
+// times both.
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -25,6 +28,12 @@ typedef struct { unsigned t0, base, heads, stride, kpool, n_top; float scale; } 
 typedef struct { unsigned n, hc, rank, stride, wtype; } UpMixPush;
 typedef struct { unsigned M, K, a_offset, x_offset, y_offset, acc_mode; } DmmvPush;
 typedef struct { unsigned N; float eps; } RmsPush;
+typedef struct { unsigned n_experts, K, k, group_t; } RouterTopkPush;
+typedef struct {
+    unsigned head_dim, n_heads, n_kv_heads, seq_len, attn_scale_bits, sink_offset, chunk, splits;
+    unsigned row_block_keys, row_max_splits, row0, list_stride;
+} AttnSplitPush;
+typedef struct { unsigned kv_dim, dst_offset; } KvWritePush;
 enum { GUARD = 64, MAX_ARGS = 6 };
 static const unsigned guard = 0x7FC0DEADu;
 
@@ -72,6 +81,25 @@ static void *floats(size_t n, float scale, size_t *bytes) {
     float *p = host(*bytes);
     for (size_t i = 0; i < n; i++) p[i] = scale * normal();
     for (size_t i = n; i < n + GUARD; i++) memcpy(p + i, &guard, 4);
+    return p;
+}
+static void *zeros(size_t n, size_t *bytes) {
+    *bytes = (n + GUARD) * 4;
+    unsigned *p = host(*bytes);
+    for (size_t i = 0; i < n; i++) p[i] = 0u;
+    for (size_t i = n; i < n + GUARD; i++) p[i] = guard;
+    return p;
+}
+// n 36-byte KV blocks (F32 scale, 32 signed values) of a cache.
+static void *kv_q8(size_t blocks, size_t *bytes) {
+    *bytes = blocks * 36 + GUARD;
+    unsigned char *p = host(*bytes);
+    for (size_t b = 0; b < blocks; b++) {
+        const float sc = 0.01f + 0.05f * (rnd() & 0xffff) / 65536.0f;
+        memcpy(p + 36 * b, &sc, 4);
+        for (int k = 0; k < 32; k++) p[36 * b + 4 + k] = (unsigned char)(int8_t)((int)(rnd() % 255) - 127);
+    }
+    memset(p + blocks * 36, 0xA5, GUARD);
     return p;
 }
 static void *guards(size_t n, size_t *bytes) {
@@ -220,6 +248,54 @@ static void build_cases(void) {
         d = floats((size_t)bf[i].T * bf[i].K, 1.0f, &by); arg(c, d, by);
         d = guards((size_t)bf[i].T * bf[i].M, &by); arg(c, d, by);
         snprintf(c->what, sizeof c->what, "bf16 M=%u K=%u T=%u", bf[i].M, bf[i].K, bf[i].T);
+    }
+    // moe_router_topk: decode (one token) and a 4-token verify that also
+    // writes the grouped-expert table. counter and group[1] start and end at 0.
+    const struct { unsigned T, group_t; int timed; } rt[] = {{1, 0, 1}, {4, 4, 1}, {8, 8, 0}};
+    for (unsigned i = 0; i < sizeof rt / sizeof rt[0]; i++) {
+        const unsigned E = 256, K = 2048, k = 8;
+        RouterTopkPush pc = {E, K, k, rt[i].group_t};
+        Case *c = add("moe_router_topk", E / 4, rt[i].T, 128, &pc, sizeof pc, rt[i].timed);
+        size_t by;
+        void *d = floats((size_t)E * K, 0.03f, &by); arg(c, d, by);
+        d = floats((size_t)rt[i].T * K, 1.0f, &by); arg(c, d, by);
+        d = guards((size_t)rt[i].T * E, &by); arg(c, d, by);
+        d = guards((size_t)rt[i].T * 2 * k, &by); arg(c, d, by);
+        d = zeros(rt[i].T, &by); arg(c, d, by);
+        d = zeros(4 + 4 * 256, &by); arg(c, d, by);
+        snprintf(c->what, sizeof c->what, "router_topk T=%u group_t=%u", rt[i].T, rt[i].group_t);
+    }
+    // attention_split_list over a QSA-style key list, F32 and Q8 caches.
+    const struct { unsigned hd, heads, kv, seq, n, splits; int q8, timed; } at[] = {
+        {256, 16, 2, 240000, 2560, 20, 1, 1}, {256, 16, 2, 240000, 2560, 20, 0, 1}, {128, 8, 2, 5000, 700, 6, 1, 0}, {256, 16, 2, 3000, 37, 2, 0, 0}};
+    for (unsigned i = 0; i < sizeof at / sizeof at[0]; i++) {
+        const unsigned chunk = (at[i].n + at[i].splits - 1) / at[i].splits;
+        AttnSplitPush pc = {at[i].hd, at[i].heads, at[i].kv, at[i].seq, 0, 0, chunk, at[i].splits, 0, 0, 0, 1 + at[i].n};
+        Case *c = add(at[i].q8 ? "attention_split_list_q8kv" : "attention_split_list", at[i].kv, at[i].splits, 256, &pc, sizeof pc, at[i].timed);
+        c->grid[2] = 1;
+        size_t by;
+        void *d = floats((size_t)at[i].heads * at[i].hd, 1.0f, &by); arg(c, d, by);
+        const size_t cache = (size_t)at[i].seq * at[i].kv * at[i].hd;
+        for (int kv = 0; kv < 2; kv++) { d = at[i].q8 ? kv_q8(cache / 32, &by) : floats(cache, 1.0f, &by); arg(c, d, by); }
+        unsigned *list = zeros(1 + at[i].n, &by);
+        list[0] = at[i].n;
+        for (unsigned j = 0; j < at[i].n; j++) list[1 + j] = (unsigned)(((unsigned long long)j * at[i].seq) / at[i].n) + (rnd() % 3);
+        arg(c, list, by);
+        d = guards((size_t)at[i].heads * at[i].splits * (at[i].hd + 2), &by); arg(c, d, by);
+        snprintf(c->what, sizeof c->what, "attn_split_list%s hd=%u keys=%u", at[i].q8 ? "_q8kv" : "", at[i].hd, at[i].n);
+    }
+    // kv_cache_write_q8: one warp per 32-value block.
+    const struct { unsigned kv_dim, dst; int timed; } kw[] = {{512, 0, 1}, {1024, 4096, 0}};
+    for (unsigned i = 0; i < sizeof kw / sizeof kw[0]; i++) {
+        KvWritePush pc = {kw[i].kv_dim, kw[i].dst};
+        Case *c = add("kv_cache_write_q8", (kw[i].kv_dim + 63) / 64, 1, 64, &pc, sizeof pc, kw[i].timed);
+        size_t by;
+        const size_t blocks = (kw[i].dst + kw[i].kv_dim) / 32;
+        void *d = floats(kw[i].kv_dim, 2.0f, &by); arg(c, d, by);
+        d = kv_q8(blocks, &by); arg(c, d, by);
+        d = floats(kw[i].kv_dim, 2.0f, &by); arg(c, d, by);
+        d = kv_q8(blocks, &by); arg(c, d, by);
+        snprintf(c->what, sizeof c->what, "kv_cache_write_q8 kv_dim=%u", kw[i].kv_dim);
     }
     // rms_norm: one block of 256 per token.
     const struct { unsigned N, T; int timed; } rn[] = {{2048, 1, 1}, {2048, 5, 0}, {8192, 2, 0}};
