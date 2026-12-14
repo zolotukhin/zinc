@@ -313,6 +313,10 @@ const QwenQkvPush = extern struct {
 };
 /// qwen_norm_rope_qkv_q8's push (byte-match kernels.cu).
 const QwenQkvQ8Push = extern struct { head_dim: u32, eps: f32, rope_dim: u32, n_head: u32, n_kv_head: u32, position: u32 };
+/// qwen_norm_rope_qkv_rows' and qwen_norm_rope_qkv_q8_rows' pushes: Qwen4's
+/// slot rows' front-end, each row at its slot's cache, kv_stride bytes apart.
+const QwenQkvRowsPush = extern struct { pc: QwenQkvPush, kv_stride: u32, t: qwen4_cuda.SlotRows };
+const QwenQkvQ8RowsPush = extern struct { pc: QwenQkvQ8Push, kv_stride: u32, t: qwen4_cuda.SlotRows };
 // Effort 28 4c-2: fused batched-decode attn front-end (byte-match kernels.cu).
 const QwenQkvSeqPush = extern struct {
     head_dim: u32,
@@ -668,6 +672,8 @@ const Pipelines = struct {
     qwen_norm_rope_qkv_seq: CudaPipeline,
     qwen_norm_rope_qkv: CudaPipeline,
     qwen_norm_rope_qkv_q8: CudaPipeline,
+    qwen_norm_rope_qkv_rows: CudaPipeline,
+    qwen_norm_rope_qkv_q8_rows: CudaPipeline,
     naive_attention_batched_seq: CudaPipeline,
     attention_batched_seq_tiled: CudaPipeline,
     ssm_conv1d_seq: CudaPipeline,
@@ -1726,6 +1732,9 @@ pub const ForwardCuda = struct {
     /// use (gn_flags bit 2, d_conv 4 only; the same bits);
     /// ZINC_SSM_PREFETCH=0 keeps the plain loads. Read once at init.
     use_ssm_prefetch: bool = true,
+    /// Qwen4's slot rows' attention front-end in one launch
+    /// (q4RowsFrontend); ZINC_QKV_ROWS=0 runs each row's alone.
+    use_qkv_rows: bool = true,
     use_rocm_rms_q8: bool = false,
     lightweight_rocm_commands: bool = false,
     /// Eight-token Q8_0 four-row and multi4 projections run 16 rows per block
@@ -2196,6 +2205,8 @@ pub const ForwardCuda = struct {
         pipes.qwen_norm_rope_qkv_seq = try init_guard.createPipeline(src.ptr, "qwen_norm_rope_qkv_seq");
         pipes.qwen_norm_rope_qkv = try init_guard.createPipeline(src.ptr, "qwen_norm_rope_qkv");
         pipes.qwen_norm_rope_qkv_q8 = try init_guard.createPipeline(src.ptr, "qwen_norm_rope_qkv_q8");
+        pipes.qwen_norm_rope_qkv_rows = try init_guard.createPipeline(src.ptr, "qwen_norm_rope_qkv_rows");
+        pipes.qwen_norm_rope_qkv_q8_rows = try init_guard.createPipeline(src.ptr, "qwen_norm_rope_qkv_q8_rows");
         pipes.naive_attention_batched_seq = try init_guard.createPipeline(src.ptr, "naive_attention_batched_seq");
         pipes.attention_batched_seq_tiled = try init_guard.createPipeline(src.ptr, "attention_batched_seq_tiled");
         pipes.ssm_conv1d_seq = try init_guard.createPipeline(src.ptr, "ssm_conv1d_seq");
@@ -2589,6 +2600,7 @@ pub const ForwardCuda = struct {
         self.use_combine_gate = envFlag("ZINC_COMBINE_GATE", true);
         self.use_qkv_multi = envFlag("ZINC_QKV_MULTI", true);
         self.use_ssm_prefetch = envFlag("ZINC_SSM_PREFETCH", true);
+        self.use_qkv_rows = envFlag("ZINC_QKV_ROWS", true);
 
         // GPU-side embed: enable only when token_embd.weight is Q4_K and the row
         // length is a whole number of 256-superblocks (always true for these
@@ -5532,12 +5544,13 @@ pub const ForwardCuda = struct {
             // Qwen4 slot rows: each row's front-end, QSA and attention are
             // decode's, at its own position on its own slot.
             std.debug.assert(!kv_only and T == self.q4_rows.len);
-            const taken = self.q4RowsAttention(&cmd, L, b, &wqn.gpu_buffer, &wkn.gpu_buffer);
+            const front = self.q4RowsFrontend(&cmd, L, b, &wqn.gpu_buffer, &wkn.gpu_buffer);
+            const taken = self.q4RowsAttention(&cmd, L, b, &wqn.gpu_buffer, &wkn.gpu_buffer, front);
             for (self.q4_rows, self.q4_row_views, 0..) |row, *v, r| {
                 if (taken & (@as(u32, 1) << @intCast(r)) != 0) continue;
                 self.selectQ4Slot(row.slot);
                 v.swapDecodeScratch(self);
-                _ = self.attentionDecodeCore(&cmd, L, row.pos, &wqn.gpu_buffer, &wkn.gpu_buffer, null);
+                _ = self.attentionDecodeCore(&cmd, L, row.pos, &wqn.gpu_buffer, &wkn.gpu_buffer, !front, null);
                 v.swapDecodeScratch(self);
             }
             self.attentionLayerBatchedOut(&cmd, wo, T, b);
@@ -8547,7 +8560,43 @@ pub const ForwardCuda = struct {
     /// row; the caller runs the others after these, one by one, as decode
     /// does: rows that select nothing or split their selection, and a slot's
     /// second row, which must see the first's key. ZINC_QSA_ROWS=0 takes none.
-    fn q4RowsAttention(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, b: *BatchScratch, wqn: *const CudaBuffer, wkn: *const CudaBuffer) u32 {
+    /// Every row's attention front-end in one launch, each at its position on
+    /// its slot's cache (qwen_norm_rope_qkv(_q8)_rows), where decode fuses it:
+    /// the F32 cache's fused front-end, or the Q8 one's. A slot's rows have
+    /// different positions, so the K and V writes are disjoint, and a row's
+    /// attention reads no key past its own position. Returns false, launching
+    /// nothing, where each row's front-end stays decode's.
+    fn q4RowsFrontend(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, b: *BatchScratch, wqn: *const CudaBuffer, wkn: *const CudaBuffer) bool {
+        const d = self.d;
+        const s = self.q4_slots.?;
+        const rows = self.q4_rows;
+        const f32_front = self.kv_format == .f32 and self.use_fused_attn_frontend;
+        if (!self.use_qkv_rows or rows.len > qwen4_cuda.slot_rows_max or !(f32_front or self.use_fused_attn_frontend_q8)) return false;
+        const kv_stride = self.kv_format.bytes(s.ctx, d.kv_dim) catch return false;
+        if (kv_stride > std.math.maxInt(u32)) return false;
+        var t: qwen4_cuda.SlotRows = .{};
+        for (rows, 0..) |row, r| t.add(@intCast(r), row.slot, row.pos);
+        const grid = [3]u32{ d.n_head + 2 * d.n_kv_head, t.n, 1 };
+        const bufs = [_]*const CudaBuffer{ &b.qfull, &b.k, &b.v, wqn, wkn, &self.inv_freq, &b.q, &b.attn_gate, &s.kv_k[L], &s.kv_v[L] };
+        if (f32_front) {
+            const p = QwenQkvRowsPush{
+                .pc = .{ .head_dim = d.head_dim, .eps = d.rms_eps, .rope_dim = d.rope_dim, .n_head = d.n_head, .n_kv_head = d.n_kv_head, .position = 0, .kv_offset = 0 },
+                .kv_stride = @intCast(kv_stride),
+                .t = t,
+            };
+            cmd.dispatch(&self.pipes.qwen_norm_rope_qkv_rows, grid, .{ 256, 1, 1 }, &bufs, &p, @sizeOf(QwenQkvRowsPush), d.head_dim * @sizeOf(f32));
+        } else {
+            const p = QwenQkvQ8RowsPush{
+                .pc = .{ .head_dim = d.head_dim, .eps = d.rms_eps, .rope_dim = d.rope_dim, .n_head = d.n_head, .n_kv_head = d.n_kv_head, .position = 0 },
+                .kv_stride = @intCast(kv_stride),
+                .t = t,
+            };
+            cmd.dispatch(&self.pipes.qwen_norm_rope_qkv_q8_rows, grid, .{ 256, 1, 1 }, &bufs, &p, @sizeOf(QwenQkvQ8RowsPush), d.head_dim * @sizeOf(f32));
+        }
+        return true;
+    }
+
+    fn q4RowsAttention(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, b: *BatchScratch, wqn: *const CudaBuffer, wkn: *const CudaBuffer, front_done: bool) u32 {
         const d = self.d;
         const s = self.q4_slots.?;
         const st = &self.q4.?;
@@ -8573,6 +8622,7 @@ pub const ForwardCuda = struct {
         var taken: u32 = 0;
         for (t.row[0..t.n]) |r| {
             taken |= @as(u32, 1) << @intCast(r);
+            if (front_done) continue;
             self.selectQ4Slot(rows[r].slot);
             const v = &self.q4_row_views[r];
             v.swapDecodeScratch(self);
@@ -8597,12 +8647,13 @@ pub const ForwardCuda = struct {
     /// scratch: Q/K norm, RoPE and the K/V write (from qfull_buf, k_buf and
     /// v_buf), QSA's indexer and selection (from norm_buf), then attention
     /// into attn_out_buf, leaving the gate in gate_buf. Qwen4's slot rows run
-    /// it once per row with those fields pointed at the row (`q4DecodeRows`).
+    /// it once per row with those fields pointed at the row (`q4DecodeRows`),
+    /// without the front-end (`front` false) where q4RowsFrontend ran it.
     /// With `gate`, a split attention's combine also multiplies attn_out_buf
     /// by sigmoid(gate), as sigmoid_mul would; returns whether it did.
-    fn attentionDecodeCore(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, pos: u32, wqn: *const CudaBuffer, wkn: *const CudaBuffer, gate: ?*const CudaBuffer) bool {
+    fn attentionDecodeCore(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, pos: u32, wqn: *const CudaBuffer, wkn: *const CudaBuffer, front: bool, gate: ?*const CudaBuffer) bool {
         const d = self.d;
-        self.attentionFrontendDispatch(cmd, wqn, wkn, &self.kv_k[L], &self.kv_v[L], pos);
+        if (front) self.attentionFrontendDispatch(cmd, wqn, wkn, &self.kv_k[L], &self.kv_v[L], pos);
         const qsa = if (self.q4) |*state| state.qsaDispatch(self, cmd, L, &self.norm_buf, 1, pos, &self.inv_freq, d.rope_dim) else false;
         // attention: out → attn_out_buf
         const seq_len = pos + 1;
@@ -8674,7 +8725,7 @@ pub const ForwardCuda = struct {
         // gate: attn_out *= sigmoid(gate), in a split attention's combine
         // unless the O projection takes it quantized with the gate.
         const o_q8_ready = self.decodePreparedQ8Eligible(wo.info.type_, d.n_embd, d.q_dim);
-        const gated = self.attentionDecodeCore(&cmd, L, pos, &wqn.gpu_buffer, &wkn.gpu_buffer, if (self.use_combine_gate and self.q4 != null and !o_q8_ready) &self.gate_buf else null);
+        const gated = self.attentionDecodeCore(&cmd, L, pos, &wqn.gpu_buffer, &wkn.gpu_buffer, true, if (self.use_combine_gate and self.q4 != null and !o_q8_ready) &self.gate_buf else null);
         if (o_q8_ready) {
             const qp = QuantActPush{ .K = d.q_dim, .T = 1 };
             cmd.dispatch(&self.pipes.sigmoid_mul_quant_q8, .{ ceilDiv(d.q_dim, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &self.attn_out_buf, &self.gate_buf, &self.batch.?.act_q8 }, &qp, @sizeOf(QuantActPush), 0);
