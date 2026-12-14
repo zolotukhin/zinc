@@ -651,6 +651,7 @@ const Pipelines = struct {
     // Qwen4's slot rows: the two above for several rows, each on its own slot.
     attention_split_list_rows: CudaPipeline,
     attention_split_combine_rows: CudaPipeline,
+    attention_split_combine_gate: CudaPipeline,
     // Effort 28 4c-2: fused batched-decode attention (grid.y=B per-seq) twins.
     qwen_norm_rope_qkv_seq: CudaPipeline,
     qwen_norm_rope_qkv: CudaPipeline,
@@ -1644,6 +1645,10 @@ pub const ForwardCuda = struct {
     /// Qwen4's slot rows take one SSM step launch per layer (ssmRowsDispatch);
     /// ZINC_SSM_ROWS=0 runs each row alone. Read once at init.
     use_ssm_rows: bool = true,
+    /// Qwen4 decode's split attention applies the attention gate in its combine
+    /// (attention_split_combine_gate) instead of a sigmoid_mul launch;
+    /// ZINC_COMBINE_GATE=0 keeps the launch. Read once at init.
+    use_combine_gate: bool = true,
     use_rocm_rms_q8: bool = false,
     lightweight_rocm_commands: bool = false,
     // async decode command ring (dense path): commitAsync'd layer commands are
@@ -2079,6 +2084,7 @@ pub const ForwardCuda = struct {
         pipes.attention_split_combine = try init_guard.createPipeline(src.ptr, "attention_split_combine");
         pipes.attention_split_list_rows = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "attention_split_list_q8kv_rows" else "attention_split_list_rows");
         pipes.attention_split_combine_rows = try init_guard.createPipeline(src.ptr, "attention_split_combine_rows");
+        pipes.attention_split_combine_gate = try init_guard.createPipeline(src.ptr, "attention_split_combine_gate");
         pipes.qwen_norm_rope_qkv_seq = try init_guard.createPipeline(src.ptr, "qwen_norm_rope_qkv_seq");
         pipes.qwen_norm_rope_qkv = try init_guard.createPipeline(src.ptr, "qwen_norm_rope_qkv");
         pipes.qwen_norm_rope_qkv_q8 = try init_guard.createPipeline(src.ptr, "qwen_norm_rope_qkv_q8");
@@ -2461,6 +2467,7 @@ pub const ForwardCuda = struct {
         self.use_ple_rows = envFlag("ZINC_PLE_ROWS", true);
         self.use_mtp_fused_attn = envFlag("ZINC_MTP_FUSED_ATTN", true);
         self.use_ssm_rows = envFlag("ZINC_SSM_ROWS", true);
+        self.use_combine_gate = envFlag("ZINC_COMBINE_GATE", true);
 
         // GPU-side embed: enable only when token_embd.weight is Q4_K and the row
         // length is a whole number of 256-superblocks (always true for these
@@ -5195,7 +5202,7 @@ pub const ForwardCuda = struct {
                 if (taken & (@as(u32, 1) << @intCast(r)) != 0) continue;
                 self.selectQ4Slot(row.slot);
                 v.swapDecodeScratch(self);
-                self.attentionDecodeCore(&cmd, L, row.pos, &wqn.gpu_buffer, &wkn.gpu_buffer);
+                _ = self.attentionDecodeCore(&cmd, L, row.pos, &wqn.gpu_buffer, &wkn.gpu_buffer, null);
                 v.swapDecodeScratch(self);
             }
             self.attentionLayerBatchedOut(&cmd, wo, T, b);
@@ -8164,7 +8171,9 @@ pub const ForwardCuda = struct {
     /// v_buf), QSA's indexer and selection (from norm_buf), then attention
     /// into attn_out_buf, leaving the gate in gate_buf. Qwen4's slot rows run
     /// it once per row with those fields pointed at the row (`q4DecodeRows`).
-    fn attentionDecodeCore(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, pos: u32, wqn: *const CudaBuffer, wkn: *const CudaBuffer) void {
+    /// With `gate`, a split attention's combine also multiplies attn_out_buf
+    /// by sigmoid(gate), as sigmoid_mul would; returns whether it did.
+    fn attentionDecodeCore(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, pos: u32, wqn: *const CudaBuffer, wkn: *const CudaBuffer, gate: ?*const CudaBuffer) bool {
         const d = self.d;
         self.attentionFrontendDispatch(cmd, wqn, wkn, &self.kv_k[L], &self.kv_v[L], pos);
         const qsa = if (self.q4) |*state| state.qsaDispatch(self, cmd, L, &self.norm_buf, 1, pos, &self.inv_freq, d.rope_dim) else false;
@@ -8182,6 +8191,10 @@ pub const ForwardCuda = struct {
             } else {
                 cmd.dispatch(&self.pipes.attention_split, .{ d.n_kv_head, splits, 1 }, .{ 256, 1, 1 }, &.{ &self.q_buf, &self.kv_k[L], &self.kv_v[L], &self.attn_split }, &sp, @sizeOf(AttnSplitPush), 0);
             }
+            if (gate) |g| {
+                cmd.dispatch(&self.pipes.attention_split_combine_gate, .{ d.n_head, 1, 1 }, .{ 256, 1, 1 }, &.{ &self.attn_split, &self.sinks, g, &self.attn_out_buf }, &sp, @sizeOf(AttnSplitPush), 0);
+                return true;
+            }
             cmd.dispatch(&self.pipes.attention_split_combine, .{ d.n_head, 1, 1 }, .{ 256, 1, 1 }, &.{ &self.attn_split, &self.sinks, &self.attn_out_buf }, &sp, @sizeOf(AttnSplitPush), 0);
         } else if (qsa) {
             const sel = &self.q4.?.qsa.?;
@@ -8194,6 +8207,7 @@ pub const ForwardCuda = struct {
             const attn_smem: u32 = (if (self.capturing) @min(self.max_ctx, 8192) else seq_len) * 4;
             cmd.dispatch(&self.pipes.naive_attention, .{ d.n_head, 1, 1 }, .{ 256, 1, 1 }, &.{ &self.q_buf, &self.kv_k[L], &self.kv_v[L], &self.sinks, &self.attn_out_buf }, &attn, @sizeOf(AttnPush), attn_smem);
         }
+        return false;
     }
 
     fn attentionLayer(self: *ForwardCuda, L: u32, pos: u32) !void {
@@ -8220,16 +8234,19 @@ pub const ForwardCuda = struct {
             self.dmmvPreparedQ8Dispatch(&cmd, wk, &self.norm_buf, &self.k_buf, d.kv_dim, d.n_embd, 0, 0, norm_q8_ready);
             self.dmmvPreparedQ8Dispatch(&cmd, wv, &self.norm_buf, &self.v_buf, d.kv_dim, d.n_embd, 0, 0, norm_q8_ready);
         }
-        self.attentionDecodeCore(&cmd, L, pos, &wqn.gpu_buffer, &wkn.gpu_buffer);
-        // gate: attn_out *= sigmoid(gate)
+        // gate: attn_out *= sigmoid(gate), in a split attention's combine
+        // unless the O projection takes it quantized with the gate.
         const o_q8_ready = self.decodePreparedQ8Eligible(wo.info.type_, d.n_embd, d.q_dim);
+        const gated = self.attentionDecodeCore(&cmd, L, pos, &wqn.gpu_buffer, &wkn.gpu_buffer, if (self.use_combine_gate and self.q4 != null and !o_q8_ready) &self.gate_buf else null);
         if (o_q8_ready) {
             const qp = QuantActPush{ .K = d.q_dim, .T = 1 };
             cmd.dispatch(&self.pipes.sigmoid_mul_quant_q8, .{ ceilDiv(d.q_dim, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &self.attn_out_buf, &self.gate_buf, &self.batch.?.act_q8 }, &qp, @sizeOf(QuantActPush), 0);
             self.dmmvPreparedQ8Dispatch(&cmd, wo, &self.attn_out_buf, &self.hidden, d.n_embd, d.q_dim, 1, 0, true);
         } else {
-            const sm = SigmoidMulPush{ .N = d.q_dim };
-            cmd.dispatch(&self.pipes.sigmoid_mul, .{ ceilDiv(d.q_dim, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &self.attn_out_buf, &self.gate_buf, &self.attn_out_buf }, &sm, @sizeOf(SigmoidMulPush), 0);
+            if (!gated) {
+                const sm = SigmoidMulPush{ .N = d.q_dim };
+                cmd.dispatch(&self.pipes.sigmoid_mul, .{ ceilDiv(d.q_dim, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &self.attn_out_buf, &self.gate_buf, &self.attn_out_buf }, &sm, @sizeOf(SigmoidMulPush), 0);
+            }
             // O projection, accumulate into hidden
             self.dmmvDispatch(&cmd, wo, &self.attn_out_buf, &self.hidden, d.n_embd, d.q_dim, 1, 0);
         }
