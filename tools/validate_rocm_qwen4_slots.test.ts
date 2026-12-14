@@ -4,12 +4,15 @@ import {
   compareHashes,
   compareReplies,
   fillPrompts,
+  followUp,
   memoryFallbacks,
   paddingTokens,
   parseArgs,
   parseHashes,
+  parseReuse,
   prompts,
   slotContext,
+  turnPrompts,
 } from './validate_rocm_qwen4_slots.mjs';
 
 const line = (pos: number, slot: number, rows: number, token: number, x: string, scores: string) =>
@@ -30,6 +33,8 @@ test('model-loading validator requires explicit inputs and 2 to 8 slots', () => 
   expect(parseArgs(args).fill).toBe(false);
   expect(parseArgs([...args, '--kv-cache', 'f32']).kvCache).toBe('f32');
   expect(parseArgs([...args, '--fill', '--slots', '2']).fill).toBe(true);
+  expect(parseArgs([...args, '--turns']).turns).toBe(true);
+  expect(() => parseArgs([...args, '--fill', '--turns'])).toThrow();
   expect(() => parseArgs([...args, '--kv-cache', 'q4'])).toThrow();
   expect(parseArgs([...args, '--vram-file', 'used']).vramFile).toBe('used');
   expect(parseArgs([...args, '--slots', '8']).slots).toBe(8);
@@ -108,4 +113,29 @@ test('device memory fallbacks are found in a server log', () => {
   ].join('\n');
   expect(memoryFallbacks(log)).toHaveLength(2);
   expect(memoryFallbacks('info(cuda_fwd): KV cache: q8, 1 bytes')).toHaveLength(0);
+});
+
+test('second turns resend each conversation long enough to leave a checkpoint', () => {
+  const texts = turnPrompts(8);
+  expect(new Set(texts.map((t) => t.length)).size).toBe(8);
+  // About paddingTokens per sentence: the shortest passes one 2,048-token
+  // chunk plus 64, the longest fits the 32,768-token slots of N = 8.
+  const tokens = texts.map((t) => (t.split('.').length - 2) * paddingTokens + 30);
+  expect(Math.min(...tokens)).toBeGreaterThan(2048 + 64 + 500);
+  expect(Math.max(...tokens)).toBeLessThan(32768 / 2);
+  expect(followUp('q', 'a').map((m) => m.role)).toEqual(['user', 'assistant', 'user']);
+  expect(followUp('q', null)[1].content).toBe('');
+});
+
+test('checkpoint reuses are read from a server log', () => {
+  const log = [
+    'info(cuda_fwd): Reused 6144/7012 prompt tokens from a recurrent checkpoint',
+    'noise',
+    'info(cuda_fwd): Reused 2048/3101 prompt tokens from a recurrent checkpoint',
+  ].join('\n');
+  expect(parseReuse(log)).toEqual([
+    [6144, 7012],
+    [2048, 3101],
+  ]);
+  expect(parseReuse('nothing')).toEqual([]);
 });

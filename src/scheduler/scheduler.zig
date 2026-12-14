@@ -85,6 +85,33 @@ pub const Scheduler = struct {
         return null; // all slots busy — request stays queued
     }
 
+    /// `admitNext`, into the free slot `ranker.rank(slot, prompt_tokens)` ranks
+    /// highest rather than the first; ties go to the lowest slot. A server whose
+    /// slots keep a conversation's prefix uses it to send each conversation back
+    /// to its own slot.
+    /// @returns The assigned slot index, or null if no pending request or no free slot.
+    pub fn admitNextRanked(self: *Scheduler, ranker: anytype) !?u32 {
+        if (self.pending.items.len == 0) return null;
+        const tokens = self.pending.items[0].prompt_tokens;
+        var best: ?u32 = null;
+        var best_rank: i64 = 0;
+        for (self.slots, 0..) |slot, i| {
+            if (slot != null) continue;
+            const r: i64 = ranker.rank(@intCast(i), tokens);
+            if (best == null or r > best_rank) {
+                best = @intCast(i);
+                best_rank = r;
+            }
+        }
+        const i = best orelse return null; // all slots busy — request stays queued
+        var req = self.pending.orderedRemove(0);
+        req.slot_id = i;
+        try req.transition(.prefilling);
+        self.slots[i] = req;
+        log.info("Request {d} admitted to slot {d}", .{ req.id, i });
+        return i;
+    }
+
     /// True if at least one slot is free.
     pub fn hasFreeSlot(self: *const Scheduler) bool {
         for (self.slots) |slot| {
@@ -541,4 +568,21 @@ test "Scheduler with zero capacity always reports full/busy without crashing" {
     _ = try sched.enqueue(&.{1}, .{}); // enqueue never fails, even with no slots to admit into
     try std.testing.expectEqual(@as(?u32, null), try sched.admitNext());
     try std.testing.expect(!sched.isIdle()); // still has one waiter
+}
+
+test "admitNextRanked takes the free slot ranked highest, the lowest on a tie" {
+    var sched = try Scheduler.init(std.testing.allocator, 3);
+    defer sched.deinit();
+    // Slot 2 holds the prefix of prompts starting with 7; slot 0 is busy.
+    const Ranker = struct {
+        fn rank(_: @This(), slot: u32, tokens: []const u32) i64 {
+            return if (slot == 2 and tokens[0] == 7) 100 else 0;
+        }
+    };
+    _ = try sched.submit(&.{ 1, 2 }, .{});
+    _ = try sched.enqueue(&.{ 7, 8 }, .{});
+    _ = try sched.enqueue(&.{ 5, 6 }, .{});
+    try std.testing.expectEqual(@as(?u32, 2), try sched.admitNextRanked(Ranker{}));
+    try std.testing.expectEqual(@as(?u32, 1), try sched.admitNextRanked(Ranker{}));
+    try std.testing.expectEqual(@as(?u32, null), try sched.admitNextRanked(Ranker{}));
 }
