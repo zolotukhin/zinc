@@ -1384,6 +1384,10 @@ const Q4Slots = struct {
     batched: bool = false,
     logits: CudaBuffer = .{ .handle = null, .size = 0 },
     argmax: CudaBuffer = .{ .handle = null, .size = 0 },
+    /// The rows' split-attention partials (`q4RowsAttention`): decode's
+    /// attn_split layout for each of q4_max_slots rows. Empty without split
+    /// attention.
+    attn_rows: CudaBuffer = .{ .handle = null, .size = 0 },
 
     fn deinit(self: *Q4Slots, allocator: std.mem.Allocator) void {
         inline for (.{ &self.view_kv_k, &self.view_kv_v, &self.view_ssm_state, &self.view_ssm_conv, &self.view_qsa_raw, &self.view_qsa_pooled, &self.view_ple_conv, &self.kv_k, &self.kv_v, &self.ssm_state, &self.ssm_conv, &self.qsa_raw, &self.qsa_pooled }) |field| {
@@ -1394,6 +1398,7 @@ const Q4Slots = struct {
         buffer.freeBuffer(&self.ple_conv);
         buffer.freeBuffer(&self.logits);
         buffer.freeBuffer(&self.argmax);
+        buffer.freeBuffer(&self.attn_rows);
         allocator.free(self.ple_tokens);
         allocator.free(self.conv_off);
         self.ple_tokens = &.{};
@@ -3120,6 +3125,8 @@ pub const ForwardCuda = struct {
                 s.batched = true;
                 s.logits = try buffer.createBuffer(ctx, @as(usize, q4_max_slots) * d.vocab * f4);
                 s.argmax = try buffer.createBuffer(ctx, @as(usize, q4_max_slots) * @sizeOf(u32));
+                // attn_split is sized once, at init.
+                if (self.attn_split.size != 0) s.attn_rows = try buffer.createBuffer(ctx, @as(usize, q4_max_slots) * self.attn_split.size);
             } else log.warn("Qwen4: this model or backend has no batched slot decode; slots decode one after another", .{});
         }
         if (q4.ple) |*p| {
@@ -8113,7 +8120,7 @@ pub const ForwardCuda = struct {
         const qsa = if (st.qsa) |*q| q else return 0;
         const rows = self.q4_rows;
         const B: u32 = @intCast(rows.len);
-        if (!self.use_qsa_rows or self.capturing or self.attn_split.size == 0 or B > verify_attn_max_rows or !st.qsaRowsFit(B)) return 0;
+        if (!self.use_qsa_rows or self.capturing or s.attn_rows.size == 0 or B > verify_attn_max_rows or !st.qsaRowsFit(B)) return 0;
         var t: qwen4_cuda.SlotRows = .{};
         var seen: u32 = 0;
         for (rows, 0..) |row, r| {
@@ -8129,8 +8136,6 @@ pub const ForwardCuda = struct {
         if (t.n == 0) return 0;
         const kv_stride = self.kv_format.bytes(s.ctx, d.kv_dim) catch return 0;
         if (kv_stride > std.math.maxInt(u32)) return 0;
-        if (self.attn_split_rows.size == 0)
-            self.attn_split_rows = buffer.createBuffer(self.ctx, @as(usize, verify_attn_max_rows) * self.attn_split.size) catch return 0;
         var taken: u32 = 0;
         for (t.row[0..t.n]) |r| {
             taken |= @as(u32, 1) << @intCast(r);
@@ -8149,8 +8154,8 @@ pub const ForwardCuda = struct {
             .kv_stride = @intCast(kv_stride),
             .t = t,
         };
-        cmd.dispatch(&self.pipes.attention_split_list_rows, .{ d.n_kv_head, splits, t.n }, .{ 256, 1, 1 }, &.{ &b.q, &s.kv_k[L], &s.kv_v[L], &qsa.list, &self.attn_split_rows }, &sp, @sizeOf(AttnSplitRowsPush), 0);
-        cmd.dispatch(&self.pipes.attention_split_combine_rows, .{ d.n_head, t.n, 1 }, .{ 256, 1, 1 }, &.{ &self.attn_split_rows, &self.sinks, &b.attn_out }, &sp, @sizeOf(AttnSplitRowsPush), 0);
+        cmd.dispatch(&self.pipes.attention_split_list_rows, .{ d.n_kv_head, splits, t.n }, .{ 256, 1, 1 }, &.{ &b.q, &s.kv_k[L], &s.kv_v[L], &qsa.list, &s.attn_rows }, &sp, @sizeOf(AttnSplitRowsPush), 0);
+        cmd.dispatch(&self.pipes.attention_split_combine_rows, .{ d.n_head, t.n, 1 }, .{ 256, 1, 1 }, &.{ &s.attn_rows, &self.sinks, &b.attn_out }, &sp, @sizeOf(AttnSplitRowsPush), 0);
         return taken;
     }
 
