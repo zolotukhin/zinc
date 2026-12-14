@@ -26,6 +26,7 @@ const inkling = @import("inkling.zig");
 const qwen4 = @import("qwen4.zig");
 const fitq_experts = @import("fitq_experts.zig");
 const is_rocm = std.mem.eql(u8, @import("build_options").backend, "rocm");
+const is_level_zero = std.mem.eql(u8, @import("build_options").backend, "level_zero");
 const weight_alignment = 256;
 const RocmWeightPlacement = @import("../gpu/native_memory_estimate.zig").RocmWeightPlacement;
 
@@ -122,6 +123,7 @@ pub const Model = struct {
             log.err("Unsupported model architecture in {s}", .{path});
             return error.UnsupportedArchitecture;
         }
+        try requireLevelZeroArchitecture(config);
 
         const placement = modelPlacement(&gf, config, file_size, rocm_budget);
         if (placement.omitted_nextn_layer != null) {
@@ -528,6 +530,7 @@ pub fn inspectModel(path: []const u8, allocator: std.mem.Allocator, rocm_budget:
     defer gf.deinit();
 
     var config = try inspectParsedConfig(&gf, false);
+    try requireLevelZeroArchitecture(config);
     const placement = modelPlacement(&gf, config, stat.size, rocm_budget);
     if (placement.omitted_nextn_layer != null) config.n_nextn_layers = 0;
     return .{
@@ -823,6 +826,21 @@ test "routedExpertLayer matches only the trunk's routed-expert tensors" {
 /// the GGUF mapping instead of VRAM.
 fn tensorStaysOnHost(name: []const u8) bool {
     return std.mem.eql(u8, name, "per_layer_token_embd.weight");
+}
+
+/// The Level Zero bring-up runs forward_cuda.zig's Qwen/Llama forward only.
+/// Gemma and Muse Glimmer take forward_cuda_gemma.zig, and Qwen4 and Inkling
+/// are ROCm-only; none of their kernel choices is ported to Intel yet, so
+/// refuse them here instead of dispatching kernels the Intel module lacks.
+fn requireLevelZeroArchitecture(config: ModelConfig) !void {
+    if (!is_level_zero) return;
+    switch (config.architecture) {
+        .gemma, .muse_glimmer, .qwen4, .inkling2_loop => {
+            log.err("The Level Zero backend does not run {s} models yet; use the Vulkan build on Intel", .{@tagName(config.architecture)});
+            return error.UnsupportedArchitecture;
+        },
+        else => {},
+    }
 }
 
 fn inspectParsedConfig(file: *const gguf.GGUFFile, log_metadata: bool) !ModelConfig {

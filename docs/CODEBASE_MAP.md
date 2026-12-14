@@ -202,6 +202,7 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | Metal infrastructure                    | `src/metal/`, `src/shaders/metal/*.metal`                                            |
 | Shared ROCm/CUDA infrastructure         | `src/cuda/`                                                                          |
 | ROCm C ABI and execution errors         | `src/rocm/rocm_shim.c`, `src/cuda/command.zig`                                       |
+| Level Zero (Intel) C ABI and kernels    | `src/level_zero/level_zero_shim.c`, `tools/level_zero_kernels.zig`                   |
 | Qwen chunked prefill and prompt reuse   | `src/compute/forward_cuda.zig`                                                       |
 | ROCm Qwen KV storage accounting         | `src/compute/kv_storage.zig`                                                         |
 | KL divergence vs reference logits       | `src/compute/kl_eval.zig` (`ZINC_KL_BASE`, native CUDA/ROCm CLI)                     |

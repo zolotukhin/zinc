@@ -11,7 +11,9 @@
 // NVRTC resolves <mma.h> (and its cuda_fp16.h) from the toolkit include path
 // passed in cuda_shim.c. Pulls in `half` / `__float2half`. Only used by the
 // gemm_*_tc kernels below; the rest of the library is unaffected.
-#ifdef ZINC_ROCM
+#if defined(ZINC_INTEL)
+#include "zinc_intel_hip.h"
+#elif defined(ZINC_ROCM)
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <rocwmma/rocwmma.hpp>
@@ -33,6 +35,17 @@ __device__ __forceinline__ int zinc_hip_dp4a(int a, int b, int c) {
 #else
 #include <mma.h>
 using namespace nvcuda;
+#endif
+
+// Dynamic shared memory. CUDA and HIP declare it as `extern __shared__`;
+// SPIR-V has no such variable, so zinc_intel_hip.h turns it into a trailing
+// local-memory kernel parameter. These defaults leave the CUDA and HIP
+// kernels exactly as they were.
+#ifndef ZINC_DYN_SMEM_PARAM
+#define ZINC_DYN_SMEM_PARAM
+#define ZINC_DYN_SMEM(T, name) extern __shared__ T name[]
+#define ZINC_DYN_SMEM_HPARAM
+#define ZINC_DYN_SMEM_HARG
 #endif
 
 // ---- shared device helpers --------------------------------------------------
@@ -688,11 +701,11 @@ extern "C" __global__ void rms_norm_residual_triple(
 // folding away the K half of the separate kv_cache_write launch.
 struct RmsRopePush { unsigned head_dim; float eps; unsigned rope_dim; unsigned position; unsigned dst_offset; };
 
-extern "C" __global__ void rms_norm_rope(const float* x, const float* w, const float* inv_freq, float* y, RmsRopePush pc) {
+extern "C" __global__ void rms_norm_rope(const float* x, const float* w, const float* inv_freq, float* y, RmsRopePush pc ZINC_DYN_SMEM_PARAM) {
     unsigned head = blockIdx.x;
     const float* xt = x + (size_t)head * pc.head_dim;
     float* yt = y + (size_t)pc.dst_offset + (size_t)head * pc.head_dim;
-    extern __shared__ float sh[]; // pc.head_dim normalized values
+    ZINC_DYN_SMEM(float, sh); // pc.head_dim normalized values
 
     float ss = 0.0f;
     for (unsigned i = threadIdx.x; i < pc.head_dim; i += blockDim.x) {
@@ -781,7 +794,7 @@ extern "C" __global__ void swiglu(const float* gate, const float* up, float* y, 
 // does. Without the barrier the compiler may fold a final multiply into the
 // conversion (v_fma_mixlo_f16), rounding once instead of twice.
 __device__ __forceinline__ half zinc_f32_stored_to_f16(float v) {
-#ifdef ZINC_ROCM
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
     asm volatile("" : "+v"(v));
 #endif
     return __float2half(v);
@@ -850,12 +863,12 @@ extern "C" __global__ void moe_combine_tail(float* hidden, const float* shared,
 // __syncthreads make the zinc_block_reduce_sum scratch reuse race-free.
 extern "C" __global__ void moe_norm_combine_tail(float* hidden, const float* shared,
                                                  const float* moe, const float* w_pn2,
-                                                 const float* w_post, RmsPush pc) {
+                                                 const float* w_post, RmsPush pc ZINC_DYN_SMEM_PARAM) {
     // Materialize the first norm exactly once at f32 precision. The standalone
     // path writes this value to moe_out_buf before the combine kernel reads it;
     // shared memory preserves that rounding boundary without the global-memory
     // round trip or a second launch.
-    extern __shared__ float normed_moe[];
+    ZINC_DYN_SMEM(float, normed_moe);
     // phase 1: post_ffw_norm_2 over the raw weighted-acc moe (== rms_norm(moe,w_pn2))
     float ss = 0.0f;
     for (unsigned i = threadIdx.x; i < pc.N; i += blockDim.x) {
@@ -3133,8 +3146,8 @@ extern "C" __global__ void attention_tiled_q8(const float* q, const ZincKvQ8* k,
 template <bool List, typename Kv = float>
 __device__ __forceinline__ void zinc_naive_attention(const float* q, const Kv* k, const Kv* v,
                                                      const float* sinks, float* out, AttnPush pc,
-                                                     unsigned seq_len, const unsigned* keys) {
-    extern __shared__ float s_scores[];           // size = seq_len floats (dynamic)
+                                                     unsigned seq_len, const unsigned* keys ZINC_DYN_SMEM_HPARAM) {
+    ZINC_DYN_SMEM(float, s_scores);           // size = seq_len floats (dynamic)
     __shared__ float s_m, s_rescale, s_inv;
     unsigned* s_keys = (unsigned*)(s_scores + seq_len);
     if (List) {
@@ -3231,27 +3244,27 @@ __device__ __forceinline__ void zinc_naive_attention(const float* q, const Kv* k
 // row r attends to pc.seq_len + r keys, exactly as decode at that position.
 // Dynamic shared memory: (pc.seq_len + rows - 1) floats.
 extern "C" __global__ void naive_attention(const float* q, const float* k, const float* v,
-                                           const float* sinks, float* out, AttnPush pc) {
+                                           const float* sinks, float* out, AttnPush pc ZINC_DYN_SMEM_PARAM) {
     const size_t row = (size_t)blockIdx.y * pc.n_heads * pc.head_dim;
-    zinc_naive_attention<false>(q + row, k, v, sinks, out + row, pc, pc.seq_len + blockIdx.y, nullptr);
+    zinc_naive_attention<false>(q + row, k, v, sinks, out + row, pc, pc.seq_len + blockIdx.y, nullptr ZINC_DYN_SMEM_HARG);
 }
 
 // Decode attention over the cache positions list[1 .. 1 + list[0]] (Qwen4
 // QSA). Dynamic shared memory: 8 bytes per listed key.
 extern "C" __global__ void naive_attention_list(const float* q, const float* k, const float* v,
-                                                const float* sinks, float* out, const unsigned* list, AttnPush pc) {
-    zinc_naive_attention<true>(q, k, v, sinks, out, pc, list[0], list + 1);
+                                                const float* sinks, float* out, const unsigned* list, AttnPush pc ZINC_DYN_SMEM_PARAM) {
+    zinc_naive_attention<true>(q, k, v, sinks, out, pc, list[0], list + 1 ZINC_DYN_SMEM_HARG);
 }
 
 // Q8-cache twins of naive_attention and naive_attention_list (ZINC_KV_CACHE=q8).
 extern "C" __global__ void naive_attention_q8kv(const float* q, const ZincKvQ8* k, const ZincKvQ8* v,
-                                                const float* sinks, float* out, AttnPush pc) {
+                                                const float* sinks, float* out, AttnPush pc ZINC_DYN_SMEM_PARAM) {
     const size_t row = (size_t)blockIdx.y * pc.n_heads * pc.head_dim;
-    zinc_naive_attention<false, ZincKvQ8>(q + row, k, v, sinks, out + row, pc, pc.seq_len + blockIdx.y, nullptr);
+    zinc_naive_attention<false, ZincKvQ8>(q + row, k, v, sinks, out + row, pc, pc.seq_len + blockIdx.y, nullptr ZINC_DYN_SMEM_HARG);
 }
 extern "C" __global__ void naive_attention_list_q8kv(const float* q, const ZincKvQ8* k, const ZincKvQ8* v,
-                                                     const float* sinks, float* out, const unsigned* list, AttnPush pc) {
-    zinc_naive_attention<true, ZincKvQ8>(q, k, v, sinks, out, pc, list[0], list + 1);
+                                                     const float* sinks, float* out, const unsigned* list, AttnPush pc ZINC_DYN_SMEM_PARAM) {
+    zinc_naive_attention<true, ZincKvQ8>(q, k, v, sinks, out, pc, list[0], list + 1 ZINC_DYN_SMEM_HARG);
 }
 
 // Split-key decode attention (flash decoding) for grouped-query heads. Block
@@ -3452,6 +3465,7 @@ struct DeltaNetPush {
     unsigned preprocessed;
 };
 
+#if !defined(ZINC_INTEL) // Intel IGC fails to compile this kernel; forward_cuda selects the warp variants there
 extern "C" __global__ void ssm_delta_net(
     const float* conv_out, const unsigned char* dt_bias, const float* alpha,
     const float* beta, const unsigned char* ssm_a, float* state, float* out_data,
@@ -3525,6 +3539,7 @@ extern "C" __global__ void ssm_delta_net(
     }
     state[col_base + row] = rs;                             // write final state
 }
+#endif // !ZINC_INTEL
 
 // ---- ssm_delta_net_warp (warp-level scan — no __syncthreads in hot loop) -----
 // Gated delta-net approach: each WARP owns one column,
@@ -3977,7 +3992,7 @@ template <bool SAVE_HISTORY>
 __device__ __forceinline__ void ssm_delta_net_warp_impl(
     const float* conv_out, const unsigned char* dt_bias, const float* alpha,
     const float* beta, const unsigned char* ssm_a, float* state, float* out_data,
-    ZINC_SPEC_HIST_PARAMS, DeltaNetWarpPush pc)
+    ZINC_SPEC_HIST_PARAMS, DeltaNetWarpPush pc ZINC_DYN_SMEM_HPARAM)
 {
     const unsigned h = blockIdx.x;
     const unsigned row = blockIdx.y * DN_N_WARPS + threadIdx.y;
@@ -4015,7 +4030,7 @@ __device__ __forceinline__ void ssm_delta_net_warp_impl(
     // RDNA's 64 KiB LDS above 8192 tokens and silently skipped the scan.
     // Keep the same per-token math and recurrent order across tile boundaries.
     const unsigned gate_tile = pc.n_tok < 4096u ? pc.n_tok : 4096u;
-    extern __shared__ float smem_gate_beta[];  // [2 * min(n_tok, 4096)]
+    ZINC_DYN_SMEM(float, smem_gate_beta);  // [2 * min(n_tok, 4096)]
     float* sh_gate = smem_gate_beta;
     float* sh_beta = smem_gate_beta + gate_tile;
     // Use FULL thread index (threadIdx.y * 32 + threadIdx.x = 0..127), not just
@@ -4120,17 +4135,17 @@ __device__ __forceinline__ void ssm_delta_net_warp_impl(
 extern "C" __global__ __launch_bounds__(128, 8) void ssm_delta_net_warp(
     const float* conv_out, const unsigned char* dt_bias, const float* alpha,
     const float* beta, const unsigned char* ssm_a, float* state, float* out_data,
-    DeltaNetWarpPush pc)
+    DeltaNetWarpPush pc ZINC_DYN_SMEM_PARAM)
 {
-    ssm_delta_net_warp_impl<false>(conv_out, dt_bias, alpha, beta, ssm_a, state, out_data, ZINC_SPEC_HIST_NONE, pc);
+    ssm_delta_net_warp_impl<false>(conv_out, dt_bias, alpha, beta, ssm_a, state, out_data, ZINC_SPEC_HIST_NONE, pc ZINC_DYN_SMEM_HARG);
 }
 
 extern "C" __global__ __launch_bounds__(128, 8) void ssm_delta_net_warp_history(
     const float* conv_out, const unsigned char* dt_bias, const float* alpha,
     const float* beta, const unsigned char* ssm_a, float* state, float* out_data,
-    ZINC_SPEC_HIST_PARAMS, DeltaNetWarpPush pc)
+    ZINC_SPEC_HIST_PARAMS, DeltaNetWarpPush pc ZINC_DYN_SMEM_PARAM)
 {
-    ssm_delta_net_warp_impl<true>(conv_out, dt_bias, alpha, beta, ssm_a, state, out_data, ZINC_SPEC_HIST_ARGS, pc);
+    ssm_delta_net_warp_impl<true>(conv_out, dt_bias, alpha, beta, ssm_a, state, out_data, ZINC_SPEC_HIST_ARGS, pc ZINC_DYN_SMEM_HARG);
 }
 
 // ---- ssm_conv1d_seq (Effort 28 4c-2b: batched DECODE per-seq conv1d) ---------
@@ -4291,7 +4306,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void ssm_delta_net_chunked(
     const float* conv_out, const unsigned char* dt_bias,
     const float* alpha, const float* beta,
     const unsigned char* ssm_a, float* state, float* out_data,
-    DeltaNetChunkedPush pc)
+    DeltaNetChunkedPush pc ZINC_DYN_SMEM_PARAM)
 {
     const unsigned h = blockIdx.x;
     const unsigned col = blockIdx.y * 4 + threadIdx.y;
@@ -4313,7 +4328,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void ssm_delta_net_chunked(
                          : ((const float*)ssm_a)[h]) : 0.0f;
 
     // Shared memory: k_norm[CS*hv](32KB) + M[CS*CS](16KB) + g_cs[CS] + beta[CS]
-    extern __shared__ float smem[];
+    ZINC_DYN_SMEM(float, smem);
     float* k_norm  = smem;                       // [CS * hv]
     float* M_mat   = k_norm + CS * hv;           // [CS * CS]
     float* g_cs_sh = M_mat + CS * CS;            // [CS]
@@ -5668,7 +5683,11 @@ extern "C" __global__ void dmmv_q8_0_q8_fast(
     for (unsigned b = grp; b < bpr; b += ngrp) {
         const unsigned char* wb = arow + (size_t)b * 34u;
         const float dw = __half2float(*(const half*)wb);
+#ifdef ZINC_INTEL
+        const int wq = (int)zinc_intel_load_u32_a2(wb + 2u + lane * 4u);
+#else
         const int wq = *(const int*)(wb + 2u + lane * 4u);
+#endif
         const unsigned h = b >> 2;
         const unsigned g = b & 3u;
         const unsigned char* xb = xq + (size_t)h * 144u;
@@ -6256,9 +6275,15 @@ extern "C" __global__ void dmmv_q6k_q8_fast(
     for (unsigned sb = grp; sb < bpr; sb += ngrp) {
         const unsigned char* bb = arow + (size_t)sb * 210u;
         const float d = zinc_half_to_float((unsigned short)((unsigned)bb[208] | ((unsigned)bb[209] << 8)));
+#ifdef ZINC_INTEL
+        const unsigned ql0 = zinc_intel_load_u32_a2(bb + half_id * 64u + e_start);
+        const unsigned ql1 = zinc_intel_load_u32_a2(bb + half_id * 64u + 32u + e_start);
+        const unsigned qh = zinc_intel_load_u32_a2(bb + 128u + half_id * 32u + e_start);
+#else
         const unsigned ql0 = *(const unsigned*)(bb + half_id * 64u + e_start);
         const unsigned ql1 = *(const unsigned*)(bb + half_id * 64u + 32u + e_start);
         const unsigned qh = *(const unsigned*)(bb + 128u + half_id * 32u + e_start);
+#endif
         const int v0 = (int)zinc_q6_decode_signed4((ql0 & 0x0f0f0f0fu) | ((qh << 4) & 0x30303030u));
         const int v1 = (int)zinc_q6_decode_signed4((ql1 & 0x0f0f0f0fu) | ((qh << 2) & 0x30303030u));
         const int v2 = (int)zinc_q6_decode_signed4(((ql0 >> 4) & 0x0f0f0f0fu) | (qh & 0x30303030u));
@@ -6313,9 +6338,15 @@ __device__ __forceinline__ void zinc_dmmv_q6k_q8_btok(
     for (unsigned sb = grp; sb < bpr; sb += ngrp) {
         const unsigned char* bb = arow + (size_t)sb * 210u;
         const float d = zinc_half_to_float((unsigned short)((unsigned)bb[208] | ((unsigned)bb[209] << 8)));
+#ifdef ZINC_INTEL
+        const unsigned ql0 = zinc_intel_load_u32_a2(bb + half_id * 64u + e_start);
+        const unsigned ql1 = zinc_intel_load_u32_a2(bb + half_id * 64u + 32u + e_start);
+        const unsigned qh = zinc_intel_load_u32_a2(bb + 128u + half_id * 32u + e_start);
+#else
         const unsigned ql0 = *(const unsigned*)(bb + half_id * 64u + e_start);
         const unsigned ql1 = *(const unsigned*)(bb + half_id * 64u + 32u + e_start);
         const unsigned qh = *(const unsigned*)(bb + 128u + half_id * 32u + e_start);
+#endif
         const int v0 = (int)zinc_q6_decode_signed4((ql0 & 0x0f0f0f0fu) | ((qh << 4) & 0x30303030u));
         const int v1 = (int)zinc_q6_decode_signed4((ql1 & 0x0f0f0f0fu) | ((qh << 2) & 0x30303030u));
         const int v2 = (int)zinc_q6_decode_signed4(((ql0 >> 4) & 0x0f0f0f0fu) | (qh & 0x30303030u));
@@ -6604,7 +6635,7 @@ __device__ __forceinline__ float zinc_q4k_part16(const unsigned* a_u32, unsigned
 // extracts); small integers convert exactly.
 struct ZincQ4kWords { unsigned dd, sc0, sc1, sc2, qs0, qs1; };
 
-#if defined(ZINC_ROCM)
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
 #define ZINC_OPAQUE_U32(v) asm("" : "+v"(v))
 #else
 #define ZINC_OPAQUE_U32(v) ((void)0)
@@ -7847,7 +7878,7 @@ extern "C" __global__ __launch_bounds__(256) void fitq_experts_grouped(const uns
         __syncthreads();
     }
 }
-#else
+#elif !defined(ZINC_INTEL) // rocWMMA fitq expert GEMM: not built for Intel
 // gfx12: one v_wmma_i32_16x16x16_iu8 per tile. Step s of a tile is row s/4,
 // activation word s%4, so lane L decodes steps 4*(L&15) + 2*(L>>4) and the
 // next one: row L&15's words 2*(L>>4) and +1, its A fragment (unsigned
@@ -9688,6 +9719,7 @@ extern "C" __global__ void gemm_q4k_tiled_v2(const unsigned* a_u32, const float*
     }
 }
 
+#if !defined(ZINC_INTEL) // rocWMMA/NVIDIA WMMA low-shared-memory GEMMs: not built for Intel
 // ---- gemm_q8_0_tc_lowsmem — 16KB-shared TC Q8_0 GEMM with float input ------
 // Same aliased-shared structure as gemm_q4k_tc_lowsmem but with Q8_0 dequant
 // (trivial: d * int8). Used for the 35B's Q8_0 shared-expert weights.
@@ -9886,6 +9918,7 @@ extern "C" __global__ void gemm_q5k_tc_lowsmem(const unsigned char* a, const flo
         }
     }
 }
+#endif // !ZINC_INTEL
 
 // ---- quantize_act_q8_0 — pre-quantize float activations to Q8_1 format -----
 // Grid: (ceilDiv(K, 256), T). Block: 256 threads. Each block quantizes 256 elements
@@ -10019,7 +10052,7 @@ extern "C" __global__ void swiglu_quantize_act_q8_0(const float* __restrict__ ga
 // Q8_1 blocks (128 values) are staged at a time. Weight scale/min and activation
 // scale/sum pairs remain packed as half2, minimizing shared-memory traffic and
 // register pressure while f32 accumulators preserve output quality.
-#ifdef ZINC_ROCM
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL) // gfx12 WMMA: not built for Intel
 template <bool Q5, unsigned NFRAG>
 __device__ __forceinline__ void zinc_gemm_q45k_wmma_i8(
     const unsigned* __restrict__ a_u32, const float* __restrict__ A_unused,
@@ -10688,7 +10721,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void gemm_q8_0_wmma_i8_t16(
     const unsigned char* a, const float* x, const unsigned char* xq, float* y, GemmPush pc) {
     zinc_gemm_q8_0_wmma_i8<1u>(a, x, xq, y, pc);
 }
-#else
+#elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
 extern "C" __global__ void gemm_q4k_wmma_i8() {}
 extern "C" __global__ void gemm_q5k_wmma_i8() {}
 extern "C" __global__ void gemm_q6k_wmma_i8() {}
@@ -10723,7 +10756,7 @@ extern "C" __global__ void gemm_q8_0_wmma_i8_t16() {}
 // route_stride=0 addresses one activation per source token (gate/up). A nonzero
 // route_stride addresses one activation per routed (token,slot) row (down).
 struct GroupedI8Push { unsigned M, K, T, base, expert_stride, dst_tok_stride, route_stride; };
-#ifdef ZINC_ROCM
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL) // gfx12 WMMA: not built for Intel
 template <bool Q5, unsigned NFRAG, unsigned BM = 128u>
 __device__ __forceinline__ void zinc_gemm_q45k_experts_grouped_i8(
     const unsigned* __restrict__ a_u32,
@@ -11920,7 +11953,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void gemm_q5_1_experts_grouped_i
     zinc_gemm_q5_1_experts_grouped_i8_direct<1u>(a, xq, order, tile_expert, y, pc);
 }
 
-#else
+#elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
 extern "C" __global__ void gemm_q4k_experts_grouped_i8() {}
 extern "C" __global__ void gemm_q4k_experts_grouped_i8_direct() {}
 extern "C" __global__ void gemm_q4k_experts_grouped_i8_t16() {}
@@ -13290,6 +13323,7 @@ extern "C" __global__ void gemm_q4k_tc_f16a_lowsmem(const unsigned* a_u32, const
 
 #endif // !ZINC_ROCM: NVIDIA WMMA/inline-PTX kernels before q4k low-memory GEMM
 
+#if !defined(ZINC_INTEL) // rocWMMA/NVIDIA WMMA low-shared-memory GEMMs: not built for Intel
 // ---- gemm_q4k_tc_lowsmem — 16KB-shared TC Q4_K GEMM (50% better occupancy) ---
 // Aliases Ws[4KB half] + As[4KB half] within a 16KB float smem that doubles as
 // Cs[BT*BM] output buffer after the K-loop completes. 3 blocks/SM vs 2 for the
@@ -13376,6 +13410,7 @@ extern "C" __global__ void gemm_q4k_tc_lowsmem(const unsigned* a_u32, const floa
         }
     }
 }
+#endif // !ZINC_INTEL
 
 #ifndef ZINC_ROCM
 // ---- Inline PTX mma.sync.m16n8k16 helpers (bypass broken wmma fp32 path) -----
@@ -14002,12 +14037,12 @@ extern "C" __global__ void rms_norm_kvwrite(const float* v_src, float* v_dst, Rm
 // per-token rms_norm_rope launches with ONE launch (grid.y=T); per-block
 // reduction order is unchanged, so the result is bit-identical.
 struct RmsRopeBatchPush { unsigned head_dim; float eps; unsigned rope_dim; unsigned base_position; unsigned src_stride; unsigned dst_stride; };
-extern "C" __global__ void rms_norm_rope_batched(const float* x, const float* w, const float* inv_freq, float* y, RmsRopeBatchPush pc) {
+extern "C" __global__ void rms_norm_rope_batched(const float* x, const float* w, const float* inv_freq, float* y, RmsRopeBatchPush pc ZINC_DYN_SMEM_PARAM) {
     unsigned head = blockIdx.x;
     unsigned t = blockIdx.y;
     const float* xt = x + (size_t)t * pc.src_stride + (size_t)head * pc.head_dim;
     float* yt = y + (size_t)t * pc.dst_stride + (size_t)head * pc.head_dim;
-    extern __shared__ float sh[]; // pc.head_dim normalized values
+    ZINC_DYN_SMEM(float, sh); // pc.head_dim normalized values
 
     float ss = 0.0f;
     for (unsigned i = threadIdx.x; i < pc.head_dim; i += blockDim.x) {
@@ -14086,11 +14121,11 @@ struct RmsRopeQkvPush {
 extern "C" __global__ void rms_norm_rope_qkv(
     const float* q_in, const float* k_in, const float* v_in,
     const float* wq, const float* wk, const float* inv_freq,
-    float* q_out, float* k_out, float* v_out, RmsRopeQkvPush pc)
+    float* q_out, float* k_out, float* v_out, RmsRopeQkvPush pc ZINC_DYN_SMEM_PARAM)
 {
     unsigned bx = blockIdx.x;
     unsigned hd = pc.head_dim;
-    extern __shared__ float sh[]; // hd normalized values (Q/K rope staging)
+    ZINC_DYN_SMEM(float, sh); // hd normalized values (Q/K rope staging)
 
     const float* xt;
     float* yt;
@@ -14168,7 +14203,7 @@ extern "C" __global__ void rms_norm_rope_qkv_seq(
     const float* q_in, const float* k_in, const float* v_in,
     const float* wq, const float* wk, const float* inv_freq,
     float* q_out, float* k_out, float* v_out,
-    const unsigned* positions, const unsigned* slots, RmsRopeQkvSeqPush pc)
+    const unsigned* positions, const unsigned* slots, RmsRopeQkvSeqPush pc ZINC_DYN_SMEM_PARAM)
 {
     unsigned bx = blockIdx.x;
     unsigned b  = blockIdx.y;
@@ -14178,7 +14213,7 @@ extern "C" __global__ void rms_norm_rope_qkv_seq(
     unsigned pos  = positions[b];
     unsigned slot = slots[b];
     size_t kv_base = ((size_t)slot * pc.slot_ctx + pos) * kv_dim;  // slot KV write pos
-    extern __shared__ float sh[]; // hd normalized values (Q/K rope staging)
+    ZINC_DYN_SMEM(float, sh); // hd normalized values (Q/K rope staging)
 
     const float* xt;
     float* yt;
@@ -14248,11 +14283,11 @@ struct MuseQkvPush {
 extern "C" __global__ void muse_norm_qkv(
     const float* q_in, const float* k_in, const float* v_in,
     const float* wq, const float* wk, const float* inv_freq,
-    float* q_out, float* k_out, float* v_out, MuseQkvPush pc)
+    float* q_out, float* k_out, float* v_out, MuseQkvPush pc ZINC_DYN_SMEM_PARAM)
 {
     unsigned bx = blockIdx.x;
     unsigned hd = pc.head_dim;
-    extern __shared__ float sh[];
+    ZINC_DYN_SMEM(float, sh);
 
     const float* xt;
     float* yt;
@@ -14317,14 +14352,14 @@ struct MuseQkvBatchPush {
 extern "C" __global__ void muse_norm_qkv_batched(
     const float* q_in, const float* k_in, const float* v_in,
     const float* wq, const float* wk, const float* inv_freq,
-    float* q_out, float* k_out, float* v_out, MuseQkvBatchPush pc)
+    float* q_out, float* k_out, float* v_out, MuseQkvBatchPush pc ZINC_DYN_SMEM_PARAM)
 {
     unsigned bx = blockIdx.x;
     unsigned t = blockIdx.y;
     unsigned hd = pc.head_dim;
     unsigned q_dim = pc.n_head * hd;
     unsigned kv_dim = pc.n_kv_head * hd;
-    extern __shared__ float sh[];
+    ZINC_DYN_SMEM(float, sh);
 
     const float* xt;
     float* yt;
@@ -14391,7 +14426,7 @@ extern "C" __global__ void muse_norm_qkv_seq(
     const float* wq, const float* wk, const float* inv_freq,
     float* q_out, float* k_out, float* v_out,
     half* q_f16, half* k_f16, half* v_f16,
-    const unsigned* positions, const unsigned* slots, MuseQkvSeqPush pc)
+    const unsigned* positions, const unsigned* slots, MuseQkvSeqPush pc ZINC_DYN_SMEM_PARAM)
 {
     unsigned bx = blockIdx.x;
     unsigned b = blockIdx.y;
@@ -14401,7 +14436,7 @@ extern "C" __global__ void muse_norm_qkv_seq(
     unsigned pos = positions[b];
     unsigned slot = slots[b];
     size_t kv_base = ((size_t)slot * pc.slot_ctx + pos) * kv_dim;
-    extern __shared__ float sh[];
+    ZINC_DYN_SMEM(float, sh);
 
     const float* xt;
     float* yt;
@@ -14555,8 +14590,8 @@ extern "C" __global__ void zero_vec(float* a, ZeroPush pc) {
 // kv_cache_write: contiguous [seq_len, n_kv_heads, head_dim].
 struct GemmaAttnPush { unsigned head_dim, n_heads, n_kv_heads, seq_len, scale_bits, window; };
 extern "C" __global__ void gemma_attention(const float* q, const float* k, const float* v,
-                                           float* out, GemmaAttnPush pc) {
-    extern __shared__ float s_scores[];           // size = seq_len floats (dynamic)
+                                           float* out, GemmaAttnPush pc ZINC_DYN_SMEM_PARAM) {
+    ZINC_DYN_SMEM(float, s_scores);           // size = seq_len floats (dynamic)
     __shared__ float s_m, s_inv;
     unsigned head = blockIdx.x;
     unsigned tid = threadIdx.x;
@@ -14607,8 +14642,8 @@ extern "C" __global__ void gemma_attention(const float* q, const float* k, const
 
 extern "C" __global__ void gemma_attention_v2_decode(
     const float* q, const float* k, const float* v, float* out,
-    GemmaAttnPush pc) {
-    extern __shared__ float s_scores[];
+    GemmaAttnPush pc ZINC_DYN_SMEM_PARAM) {
+    ZINC_DYN_SMEM(float, s_scores);
     __shared__ float s_q[512];
     __shared__ float s_m, s_inv;
     const unsigned head = blockIdx.x;
@@ -14665,8 +14700,8 @@ extern "C" __global__ void gemma_attention_v2_decode(
 // traffic while retaining each query head's serial dot and softmax reductions.
 extern "C" __global__ void gemma_attention_gqa2(
     const float* q, const float* k, const float* v, float* out,
-    GemmaAttnPush pc) {
-    extern __shared__ float scores[];
+    GemmaAttnPush pc ZINC_DYN_SMEM_PARAM) {
+    ZINC_DYN_SMEM(float, scores);
     float* scores0 = scores;
     float* scores1 = scores + pc.seq_len;
     __shared__ float s_m0, s_m1, s_inv0, s_inv1;
@@ -14751,8 +14786,8 @@ extern "C" __global__ void gemma_attention_gqa2(
 // byte-for-byte identical to gemma_attention with seq_len=t+1 → bit-identical out.
 struct GemmaAttnBatchPush { unsigned head_dim, n_heads, n_kv_heads, T, scale_bits, window; };
 extern "C" __global__ void gemma_attention_batched(const float* q, const float* k, const float* v,
-                                                   float* out, GemmaAttnBatchPush pc) {
-    extern __shared__ float s_scores[];           // size = T floats (max causal length)
+                                                   float* out, GemmaAttnBatchPush pc ZINC_DYN_SMEM_PARAM) {
+    ZINC_DYN_SMEM(float, s_scores);           // size = T floats (max causal length)
     __shared__ float s_m, s_inv;
     unsigned head = blockIdx.x;
     unsigned t = blockIdx.y;                       // query position
@@ -14814,8 +14849,8 @@ extern "C" __global__ void gemma_attention_batched(const float* q, const float* 
 // FMA sum vs the naive serial dot) — token-tolerance gate. Pass 2/3 unchanged.
 // Dynamic shared = (T + head_dim) floats. Opt-in ZINC_ATTN_V2.
 extern "C" __global__ void gemma_attention_batched_v2(const float* q, const float* k, const float* v,
-                                                      float* out, GemmaAttnBatchPush pc) {
-    extern __shared__ float smem[];
+                                                      float* out, GemmaAttnBatchPush pc ZINC_DYN_SMEM_PARAM) {
+    ZINC_DYN_SMEM(float, smem);
     float* s_scores = smem;               // [T]
     float* qsh = smem + pc.T;             // [head_dim]
     __shared__ float s_m, s_inv;
@@ -14888,8 +14923,8 @@ extern "C" __global__ void gemma_attention_batched_v2(const float* q, const floa
 struct GemmaAttnSlotPush { unsigned head_dim, n_heads, n_kv_heads, slot_ctx, scale_bits, window; };
 extern "C" __global__ void gemma_attention_batched_seq(
     const float* q, const float* k, const float* v, float* out,
-    const unsigned* positions, const unsigned* slots, GemmaAttnSlotPush pc) {
-    extern __shared__ float s_scores[];           // size = max(seq_len) floats
+    const unsigned* positions, const unsigned* slots, GemmaAttnSlotPush pc ZINC_DYN_SMEM_PARAM) {
+    ZINC_DYN_SMEM(float, s_scores);           // size = max(seq_len) floats
     __shared__ float s_m, s_inv;
     unsigned head = blockIdx.x;
     unsigned b = blockIdx.y;
@@ -14951,8 +14986,8 @@ extern "C" __global__ void gemma_attention_batched_seq(
 // accumulation retain the existing block reduction and output order.
 extern "C" __global__ void gemma_attention_batched_seq_v2(
     const float* q, const float* k, const float* v, float* out,
-    const unsigned* positions, const unsigned* slots, GemmaAttnSlotPush pc) {
-    extern __shared__ float s_scores[];
+    const unsigned* positions, const unsigned* slots, GemmaAttnSlotPush pc ZINC_DYN_SMEM_PARAM) {
+    ZINC_DYN_SMEM(float, s_scores);
     __shared__ float s_q[512];
     __shared__ float s_m, s_inv;
     const unsigned head = blockIdx.x;
@@ -15164,9 +15199,9 @@ extern "C" __global__ void gemma_attention_softmax_causal_f16out(float* scores, 
 extern "C" __global__ void muse_attention_batched_seq_q8(
     const float* q, const float* k, const float* v, const float* gate,
     unsigned char* q8, const unsigned* positions, const unsigned* slots,
-    GemmaAttnSlotPush pc)
+    GemmaAttnSlotPush pc ZINC_DYN_SMEM_PARAM)
 {
-    extern __shared__ float s_scores[];
+    ZINC_DYN_SMEM(float, s_scores);
     __shared__ float s_m, s_inv;
     const unsigned head = blockIdx.x;
     const unsigned b = blockIdx.y;
@@ -15272,7 +15307,7 @@ extern "C" __global__ void qwen_norm_rope_qkv(
     const float* qfull, const float* k_in, const float* v_in,
     const float* wq, const float* wk, const float* inv_freq,
     float* q_out, float* gate_out, float* k_out, float* v_out,
-    QwenQkvPush pc)
+    QwenQkvPush pc ZINC_DYN_SMEM_PARAM)
 {
     const unsigned token = blockIdx.y;
     const unsigned kv_dim = pc.n_kv_head * pc.head_dim;
@@ -15285,7 +15320,7 @@ extern "C" __global__ void qwen_norm_rope_qkv(
     pc.kv_offset += token * kv_dim;
     unsigned bx = blockIdx.x;
     unsigned hd = pc.head_dim;
-    extern __shared__ float sh[]; // hd normalized values (Q/K rope staging)
+    ZINC_DYN_SMEM(float, sh); // hd normalized values (Q/K rope staging)
 
     const float* xt;
     float* yt;
@@ -15367,7 +15402,7 @@ extern "C" __global__ void qwen_norm_rope_qkv_seq(
     const float* qfull, const float* k_in, const float* v_in,
     const float* wq, const float* wk, const float* inv_freq,
     float* q_out, float* gate_out, float* k_out, float* v_out,
-    const unsigned* positions, const unsigned* slots, QwenQkvSeqPush pc)
+    const unsigned* positions, const unsigned* slots, QwenQkvSeqPush pc ZINC_DYN_SMEM_PARAM)
 {
     unsigned bx = blockIdx.x;
     unsigned b  = blockIdx.y;
@@ -15377,7 +15412,7 @@ extern "C" __global__ void qwen_norm_rope_qkv_seq(
     unsigned pos  = positions[b];
     unsigned slot = slots[b];
     size_t kv_base = ((size_t)slot * pc.slot_ctx + pos) * kv_dim;  // slot KV write pos
-    extern __shared__ float sh[]; // hd normalized values (Q/K rope staging)
+    ZINC_DYN_SMEM(float, sh); // hd normalized values (Q/K rope staging)
 
     const float* xt;
     float* yt;
@@ -15465,8 +15500,8 @@ extern "C" __global__ void attention_batched_seq_tiled(
 
 extern "C" __global__ void naive_attention_batched_seq(
     const float* q, const float* k, const float* v, const float* sinks, float* out,
-    const unsigned* positions, const unsigned* slots, AttnSlotPush pc) {
-    extern __shared__ float s_scores[];           // size = max(seq_len) floats
+    const unsigned* positions, const unsigned* slots, AttnSlotPush pc ZINC_DYN_SMEM_PARAM) {
+    ZINC_DYN_SMEM(float, s_scores);           // size = max(seq_len) floats
     __shared__ float s_m, s_rescale, s_inv;
     unsigned head = blockIdx.x;
     unsigned b = blockIdx.y;
@@ -15864,8 +15899,8 @@ extern "C" __global__ void attention_causal_tiled(const float* q, const float* k
 }
 
 extern "C" __global__ void attention_causal_batched(const float* q, const float* k, const float* v,
-                                                    const float* sinks, float* out, AttnBatchPush pc) {
-    extern __shared__ float s_scores[];          // size = T floats (max causal length)
+                                                    const float* sinks, float* out, AttnBatchPush pc ZINC_DYN_SMEM_PARAM) {
+    ZINC_DYN_SMEM(float, s_scores);          // size = T floats (max causal length)
     __shared__ float s_m, s_rescale, s_inv;
     unsigned head = blockIdx.x;
     unsigned t = blockIdx.y;                      // query position
@@ -15931,8 +15966,8 @@ extern "C" __global__ void attention_causal_batched(const float* q, const float*
 // NOT bit-identical (pass-1 reduction reorder) -> token-tolerance. Opt via
 // ZINC_ATTN_V2. Dynamic shared = (T + head_dim) floats.
 extern "C" __global__ void attention_causal_batched_v2(const float* q, const float* k, const float* v,
-                                                       const float* sinks, float* out, AttnBatchPush pc) {
-    extern __shared__ float smem2[];
+                                                       const float* sinks, float* out, AttnBatchPush pc ZINC_DYN_SMEM_PARAM) {
+    ZINC_DYN_SMEM(float, smem2);
     float* s_scores = smem2;              // [base_position + T]
     float* qsh = smem2 + pc.base_position + pc.T; // [head_dim]
     __shared__ float s_m, s_rescale, s_inv;
@@ -16338,7 +16373,7 @@ extern "C" __global__ void qwen4_hc_combine_norm(float* res, const float* out, c
     }
 }
 
-#ifdef ZINC_ROCM
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL) // gfx12 WMMA: not built for Intel
 // Prefill twin of qwen4_hc_up_mix. The up projection runs on the matrix cores
 // (F16 inputs, F32 accumulation, like the hipBLAS GEMM it replaces) and the
 // mix follows in registers, so the hc x n gate values of a token never reach
@@ -16424,7 +16459,7 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_hc_up_mix_wmma(
         }
     }
 }
-#else
+#elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
 extern "C" __global__ void qwen4_hc_up_mix_wmma() {}
 #endif
 
@@ -16847,7 +16882,7 @@ extern "C" __global__ void qwen4_qsa_score(const float* q, const half* pooled, f
 // F32 accuracy (the selection must not drift from the scalar kernel's).
 // heads <= 4. grid = (ceil(blocks of the last row / 128), ceil(rows / 16)), block 256.
 struct QsaScoreWmmaPush { unsigned t0, base, heads, stride, kpool, n_top; float scale; unsigned rows; };
-#ifdef ZINC_ROCM
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL) // gfx12 WMMA: not built for Intel
 extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_score_wmma(const float* __restrict__ q, const half* __restrict__ pooled, float* __restrict__ scores, QsaScoreWmmaPush pc) {
     typedef _Float16 h8 __attribute__((ext_vector_type(8)));
     typedef float f8 __attribute__((ext_vector_type(8)));
@@ -16897,7 +16932,7 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_score_wmma(const flo
 #pragma unroll
     for (unsigned e = 0; e < 8u; ++e) if (g0 + 8u * hh + e < nv) row[e] = total[e] * pc.scale;
 }
-#else
+#elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
 extern "C" __global__ void qwen4_qsa_score_wmma() {}
 #endif
 
@@ -17372,7 +17407,7 @@ extern "C" __global__ void qwen4_qsa_stage_kv_q8kv(const ZincKvQ8* __restrict__ 
 // [T, heads, 256]. head_dim == 256, heads == 8 * kv_heads, kpool == 4.
 // grid = (ceil(T / 16), kv_heads), block = 256.
 struct QsaAttnPush { unsigned T, base, heads, kv_heads, stride, scale, sink; };
-#ifdef ZINC_ROCM
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL) // gfx12 WMMA: not built for Intel
 extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_attention(
     const float* __restrict__ q, const half* __restrict__ k16, const half* __restrict__ vb,
     const unsigned* __restrict__ list, const unsigned* __restrict__ counts, const float* __restrict__ sinks,
@@ -17504,6 +17539,91 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_attention(
         *(float4*)(dst + 16u * rr + 4u) = make_float4(o[rr][4] * factor, o[rr][5] * factor, o[rr][6] * factor, o[rr][7] * factor);
     }
 }
-#else
+#elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
 extern "C" __global__ void qwen4_qsa_attention() {}
 #endif
+
+#ifdef ZINC_INTEL
+// ---- zinc_intel_hgemm / zinc_intel_sgemm — BLAS stand-ins for Level Zero ----
+// The Intel backend has no vendor BLAS (oneMKL is outside ZINC's dependency
+// set), so src/level_zero/level_zero_shim.c implements cuda_cublas_* and
+// rocm_try_sgemm on these two kernels. cuBLAS semantics, column-major:
+// C = op(A) * op(B) + beta * C with op(A) M x K, op(B) K x N, leading
+// dimensions and per-batch element strides; alpha is always 1. Plain 64x64
+// shared-memory tiles, 4x4 outputs per thread: correct for every shape and
+// transpose forward_cuda passes, and each output sums K in the same order
+// whatever the matrix width. Deliberately untuned: prefill speed is not a
+// goal of the Level Zero bring-up, and DPAS GEMMs are the real replacement.
+struct IntelGemmPush {
+    unsigned M, N, K, trans_a, trans_b, lda, ldb, ldc;
+    unsigned long long stride_a, stride_b, stride_c;
+    float beta;
+    unsigned pad;
+};
+
+template <typename T>
+__device__ __forceinline__ void zinc_intel_gemm(const T* A, const T* B, float* C, const IntelGemmPush& pc) {
+    __shared__ float As[16][64];
+    __shared__ float Bs[16][64];
+    const unsigned tid = threadIdx.x, tx = tid & 15u, ty = tid >> 4;
+    const unsigned m0 = blockIdx.x * 64u, n0 = blockIdx.y * 64u;
+    const size_t z = blockIdx.z;
+    A += z * pc.stride_a;
+    B += z * pc.stride_b;
+    C += z * pc.stride_c;
+    float acc[4][4];
+#pragma unroll
+    for (int a = 0; a < 4; ++a)
+#pragma unroll
+        for (int b = 0; b < 4; ++b) acc[a][b] = 0.0f;
+    for (unsigned k0 = 0; k0 < pc.K; k0 += 16u) {
+#pragma unroll
+        for (unsigned u = 0; u < 4u; ++u) {
+            const unsigned e = tid + u * 256u, r = e & 63u, kk = e >> 6;
+            const unsigned i = m0 + r, j = n0 + r, k = k0 + kk;
+            float av = 0.0f, bv = 0.0f;
+            if (i < pc.M && k < pc.K)
+                av = (float)A[pc.trans_a ? (size_t)k + (size_t)i * pc.lda : (size_t)i + (size_t)k * pc.lda];
+            if (j < pc.N && k < pc.K)
+                bv = (float)B[pc.trans_b ? (size_t)j + (size_t)k * pc.ldb : (size_t)k + (size_t)j * pc.ldb];
+            As[kk][r] = av;
+            Bs[kk][r] = bv;
+        }
+        __syncthreads();
+#pragma unroll
+        for (unsigned kk = 0; kk < 16u; ++kk) {
+            float av[4], bv[4];
+#pragma unroll
+            for (int a = 0; a < 4; ++a) av[a] = As[kk][tx + 16u * (unsigned)a];
+#pragma unroll
+            for (int b = 0; b < 4; ++b) bv[b] = Bs[kk][ty + 16u * (unsigned)b];
+#pragma unroll
+            for (int a = 0; a < 4; ++a)
+#pragma unroll
+                for (int b = 0; b < 4; ++b) acc[a][b] = fmaf(av[a], bv[b], acc[a][b]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int a = 0; a < 4; ++a) {
+        const unsigned i = m0 + tx + 16u * (unsigned)a;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const unsigned j = n0 + ty + 16u * (unsigned)b;
+            if (i < pc.M && j < pc.N) {
+                float* c = C + (size_t)i + (size_t)j * pc.ldc;
+                // beta == 0 must not read C: cuBLAS ignores its contents then.
+                *c = pc.beta != 0.0f ? fmaf(pc.beta, *c, acc[a][b]) : acc[a][b];
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void zinc_intel_hgemm(const half* A, const half* B, float* C, IntelGemmPush pc) {
+    zinc_intel_gemm<half>(A, B, C, pc);
+}
+
+extern "C" __global__ __launch_bounds__(256) void zinc_intel_sgemm(const float* A, const float* B, float* C, IntelGemmPush pc) {
+    zinc_intel_gemm<float>(A, B, C, pc);
+}
+#endif // ZINC_INTEL

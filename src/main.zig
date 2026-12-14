@@ -78,7 +78,7 @@ const Graph = graph_mod.Graph;
 
 const log = std.log.scoped(.zinc);
 const inference_timing_log = std.log.scoped(.forward);
-const accelerator_name = if (gpu.is_rocm) "ROCm" else "CUDA";
+const accelerator_name = if (gpu.is_rocm) "ROCm" else if (gpu.is_level_zero) "Level Zero" else "CUDA";
 
 /// Global flag enabling verbose debug log output when `--debug` is passed or the `ZINC_DEBUG` env var is set.
 pub var is_debug_mode: bool = false;
@@ -493,7 +493,7 @@ const ResolvedCheckTarget = struct {
 };
 
 fn helpText(show_all: bool) []const u8 {
-    const backend: @import("cli_help.zig").Backend = if (gpu.is_metal) .metal else if (gpu.is_rocm) .rocm else if (gpu.is_cuda) .cuda else .vulkan;
+    const backend: @import("cli_help.zig").Backend = if (gpu.is_metal) .metal else if (gpu.is_rocm) .rocm else if (gpu.is_level_zero) .level_zero else if (gpu.is_cuda) .cuda else .vulkan;
     return @import("cli_help.zig").render(backend, show_all);
 }
 
@@ -1884,6 +1884,8 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
     var name_buf: [256]u8 = undefined;
     if (comptime gpu.is_rocm) {
         log.info("ZINC ROCm backend — {s} ({d} CUs)", .{ device.name(&name_buf), device.smCount() });
+    } else if (comptime gpu.is_level_zero) {
+        log.info("ZINC Level Zero backend (bring-up) — {s} ({d} Xe cores)", .{ device.name(&name_buf), device.smCount() });
     } else {
         log.info("ZINC CUDA backend — {s} (sm_{d}, {d} SMs)", .{
             device.name(&name_buf), device.computeCapability(), device.smCount(),
@@ -2432,6 +2434,9 @@ fn checkKvSlots(format: @import("compute/kv_storage.zig").Format, nslots: u32) e
 fn nativeGpuProfile(device: *const cuda_device_mod.CudaDevice, arch_buf: *[64]u8) []const u8 {
     return if (comptime gpu.is_rocm)
         catalog_mod.profileForRocm(device.arch(arch_buf), device.totalMemory())
+    else if (comptime gpu.is_level_zero)
+        // No catalog entry is qualified on the Level Zero bring-up yet.
+        "intel-level-zero"
     else
         catalog_mod.profileForCuda();
 }
@@ -2919,7 +2924,7 @@ test "MTP serving health and model discovery report the same runtime capability"
             try std.testing.expectEqual(@as(i64, field[1]), parsed_health.value.object.get(field[0]).?.integer);
         }
         try std.testing.expect(parsed_health.value.object.get("build") != null);
-        try std.testing.expect(parsed_health.value.object.get("capabilities").?.object.get("browser_ui").?.bool == (capabilities_mod.currentBackend() != .cuda));
+        try std.testing.expect(parsed_health.value.object.get("capabilities").?.object.get("browser_ui").?.bool == capabilities_mod.info(capabilities_mod.currentBackend(), null, null, false).capabilities.browser_ui);
         try std.testing.expect(std.mem.indexOf(u8, health, "/fixtures/") == null);
         try std.testing.expect(std.mem.indexOf(u8, models, "/fixtures/") == null);
     }
@@ -3866,6 +3871,9 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
     if (comptime gpu.is_rocm) {
         var arch_buf: [64]u8 = undefined;
         try printDiagnosticCheck(writer, report, .ok, "Compute target", "{s}; {d} CUs; wave{d}", .{ device.arch(&arch_buf), device.smCount(), device.warpSize() });
+    } else if (comptime gpu.is_level_zero) {
+        var arch_buf: [64]u8 = undefined;
+        try printDiagnosticCheck(writer, report, .ok, "Compute target", "{s}; {d} Xe cores; sub-group {d}", .{ device.arch(&arch_buf), device.smCount(), device.warpSize() });
     } else {
         try printDiagnosticCheck(writer, report, .ok, "Compute target", "sm_{d}; {d} SMs", .{ device.computeCapability(), device.smCount() });
     }

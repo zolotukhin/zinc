@@ -1851,8 +1851,10 @@ test "ROCm Gemma MoE fusions preserve activation and norm ABI boundaries" {
     try expectContains(gemma, experts_abi);
     try expectContains(kernels, "n_used, base, fuse_activation;");
     try expectContainsNear(gemma, "cmd.dispatch(&self.pipes.moe_norm_combine_tail", "d.n_embd * @sizeOf(f32)", 600);
-    try expectContainsNear(kernels, "extern \"C\" __global__ void moe_norm_combine_tail", "extern __shared__ float normed_moe[];", 700);
-    try expectContainsNear(kernels, "extern __shared__ float normed_moe[];", "normed_moe[i] = w_pn2[i] * (moe[i] * rinv1);", 900);
+    // ZINC_DYN_SMEM is `extern __shared__ float normed_moe[]` on ROCm and CUDA
+    // (Level Zero passes the dynamic shared memory as a kernel argument).
+    try expectContainsNear(kernels, "extern \"C\" __global__ void moe_norm_combine_tail", "ZINC_DYN_SMEM(float, normed_moe);", 700);
+    try expectContainsNear(kernels, "ZINC_DYN_SMEM(float, normed_moe);", "normed_moe[i] = w_pn2[i] * (moe[i] * rinv1);", 900);
     try expectContains(kernels, "if (pc.fuse_activation != 0u)");
 }
 

@@ -32,11 +32,11 @@ pub const Info = struct {
 pub fn currentBackend() Backend {
     // Validate the compile-time build option before producing an executable.
     // An invalid package identity must not become a runtime discovery panic.
-    return comptime (std.meta.stringToEnum(Backend, build_info.backend) orelse @compileError("Client discovery requires a Vulkan, Metal, ROCm or CUDA build"));
+    return comptime (std.meta.stringToEnum(Backend, build_info.backend) orelse @compileError("Client discovery requires a Vulkan, Metal, ROCm, CUDA or Level Zero build"));
 }
 
 pub fn info(backend: Backend, model: ?[]const u8, context: ?u32, reuse: bool) Info {
-    const accelerator = backend == .rocm or backend == .cuda;
+    const accelerator = @import("../cli_help.zig").isAccelerator(backend);
     return .{
         .backend = backend,
         .active_model = model,
@@ -47,7 +47,8 @@ pub fn info(backend: Backend, model: ?[]const u8, context: ?u32, reuse: bool) In
             .model_switching = !accelerator,
             .model_unload = !accelerator,
             .model_pull = !accelerator,
-            .browser_ui = backend != .cuda,
+            // Only the HIP server embeds the chat page among the native backends.
+            .browser_ui = backend != .cuda and backend != .level_zero,
             .sampling = !accelerator,
             .chat_session_reuse = backend == .vulkan and model != null and reuse,
         },
@@ -114,12 +115,12 @@ test "discovery owns model identity across a hot switch and rejects invalid UTF8
 }
 
 test "all backends share discovery schema and advertise only supported features" {
-    inline for (.{ Backend.vulkan, Backend.metal, Backend.rocm, Backend.cuda }) |backend| {
+    inline for (.{ Backend.vulkan, Backend.metal, Backend.rocm, Backend.cuda, Backend.level_zero }) |backend| {
         const value = info(backend, "model\"\\\n.gguf", 8192, true);
-        const accelerator = backend == .rocm or backend == .cuda;
+        const accelerator = @import("../cli_help.zig").isAccelerator(backend);
         try std.testing.expectEqual(accelerator, value.capabilities.text_streaming);
         try std.testing.expectEqual(!accelerator, value.capabilities.model_switching);
-        try std.testing.expectEqual(backend != .cuda, value.capabilities.browser_ui);
+        try std.testing.expectEqual(backend != .cuda and backend != .level_zero, value.capabilities.browser_ui);
         try std.testing.expectEqual(backend == .vulkan, value.capabilities.chat_session_reuse);
         var buffer: [4096]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);

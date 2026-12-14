@@ -4,23 +4,28 @@
 //! capabilities. Pure string generation keeps all four variants CPU-testable.
 const std = @import("std");
 
-pub const Backend = enum { vulkan, metal, rocm, cuda };
+/// `level_zero` is the native Intel bring-up (-Dbackend=level_zero): it runs
+/// the CUDA-family orchestration and serves like CUDA (API only, one context
+/// default) without ROCm's Qwen4 and Inkling support.
+pub const Backend = enum { vulkan, metal, rocm, cuda, level_zero };
 
 /// Keep short and full help on the same source text. The ROCm/CUDA orchestration
 /// has different defaults and endpoints from the Vulkan/Metal server.
 pub fn render(comptime backend: Backend, full: bool) []const u8 {
-    const accelerator = backend == .rocm or backend == .cuda;
+    const accelerator = comptime isAccelerator(backend);
     const identity = switch (backend) {
         .vulkan => "Vulkan (Linux)",
         .metal => "Metal (macOS; preview)",
         .rocm => "ROCm/HIP (Linux)",
         .cuda => "CUDA (Linux/WSL2; experimental)",
+        .level_zero => "Level Zero (Linux, Intel; bring-up)",
     };
     const device_options = switch (backend) {
         .vulkan => "  -d, --device <id>        Vulkan device index (default: auto, prefers discrete GPU)\n",
         .metal => "  -d, --device <id>        Metal device index (default: 0)\n",
         .rocm => "  Device selection: set ROCR_VISIBLE_DEVICES before starting ZINC; --device is ignored.\n",
         .cuda => "  Device selection: set CUDA_VISIBLE_DEVICES before starting ZINC; --device is ignored.\n",
+        .level_zero => "  Device selection: set ZE_AFFINITY_MASK before starting ZINC; --device is ignored.\n",
     };
     // Only ROCm runs Qwen4 and Inkling natively; those get the catalog default
     // context (main.zig nativeDefaultContextFor) and one slot (acceleratorSingleSlot).
@@ -31,7 +36,7 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
         \\                           Managed Qwen4 defaults to 262144 tokens and Inkling to 4096
         \\
         ,
-        .cuda => "  -c, --context <size>     Context tokens per slot (default: 2048; 0 also uses 2048)\n",
+        .cuda, .level_zero => "  -c, --context <size>     Context tokens per slot (default: 2048; 0 also uses 2048)\n",
         .vulkan =>
         \\  -c, --context <size>     Context tokens (default: auto, sized to GPU memory; 0 = default)
         \\                           Inkling defaults to 4096 tokens
@@ -129,18 +134,28 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
     return if (full) common ++ extended else common ++ "Use `--help-all` for analysis and compatibility flags.\n";
 }
 
+/// The CUDA-family backends share the native orchestration and its server.
+pub fn isAccelerator(backend: Backend) bool {
+    return backend == .rocm or backend == .cuda or backend == .level_zero;
+}
+
 test "help describes each backend without promising another backend's features" {
-    inline for (.{ Backend.vulkan, Backend.metal, Backend.rocm, Backend.cuda }) |backend| {
+    inline for (.{ Backend.vulkan, Backend.metal, Backend.rocm, Backend.cuda, Backend.level_zero }) |backend| {
         inline for (.{ false, true }) |full| {
             const text = render(backend, full);
-            if (backend != .cuda) try std.testing.expect(std.mem.indexOf(u8, text, "Start the built-in browser chat") != null);
-            if (backend == .rocm or backend == .cuda) try std.testing.expect(std.mem.indexOf(u8, text, "MTP needs --parallel 1\n  chat") != null);
-            if (backend == .rocm or backend == .cuda) {
-                try std.testing.expectEqual(backend == .cuda, std.mem.indexOf(u8, text, "no built-in browser UI") != null);
+            const api_only = backend == .cuda or backend == .level_zero;
+            if (!api_only) try std.testing.expect(std.mem.indexOf(u8, text, "Start the built-in browser chat") != null);
+            if (isAccelerator(backend)) try std.testing.expect(std.mem.indexOf(u8, text, "MTP needs --parallel 1\n  chat") != null);
+            if (isAccelerator(backend)) {
+                try std.testing.expectEqual(api_only, std.mem.indexOf(u8, text, "no built-in browser UI") != null);
                 try std.testing.expect(std.mem.indexOf(u8, text, "default: 2048") != null);
                 try std.testing.expect(std.mem.indexOf(u8, text, "generation is serialized") == null);
                 try std.testing.expect(std.mem.indexOf(u8, text, "--profile") == null);
-                const selector = if (backend == .rocm) "ROCR_VISIBLE_DEVICES" else "CUDA_VISIBLE_DEVICES";
+                const selector = switch (backend) {
+                    .rocm => "ROCR_VISIBLE_DEVICES",
+                    .level_zero => "ZE_AFFINITY_MASK",
+                    else => "CUDA_VISIBLE_DEVICES",
+                };
                 try std.testing.expect(std.mem.indexOf(u8, text, selector) != null);
             } else {
                 try std.testing.expect(std.mem.indexOf(u8, text, "generation is serialized") != null);
