@@ -16398,10 +16398,10 @@ extern "C" __global__ void kv_cache_write_batched(const float* k_src, float* k_d
 // ============================================================================
 
 // y[row] (+)= sum_k bf16(W[row][k]) * x[k]. grid = (M, T); a_offset is in bytes.
-extern "C" __global__ void dmmv_bf16(const unsigned short* w, const float* x, float* y, DmmvPush pc) {
-    const unsigned row = blockIdx.x;
+// Row `row` of token `tok`, by one 256-thread block.
+__device__ __forceinline__ void zinc_dmmv_bf16_row(const unsigned short* w, const float* x, float* y, const DmmvPush& pc,
+                                                   const unsigned row, const unsigned tok) {
     if (row >= pc.M) return;
-    const unsigned tok = blockIdx.y;
     const unsigned short* wr = w + (pc.a_offset >> 1) + (size_t)row * pc.K;
     const float* xr = x + (pc.x_offset >> 2) + (size_t)tok * pc.K;
     float sum = 0.0f;
@@ -16432,6 +16432,19 @@ extern "C" __global__ void dmmv_bf16(const unsigned short* w, const float* x, fl
         const size_t yi = (pc.y_offset >> 2) + (size_t)tok * pc.M + row;
         if (pc.acc_mode != 0u) y[yi] += sum; else y[yi] = sum;
     }
+}
+extern "C" __global__ void dmmv_bf16(const unsigned short* w, const float* x, float* y, DmmvPush pc) {
+    zinc_dmmv_bf16_row(w, x, y, pc, blockIdx.x, blockIdx.y);
+}
+// Two BF16 matvecs of one input in one launch: blocks below a.M are dmmv_bf16's
+// rows of w0 into y0, the rest its rows of w1 into y1, so each output matches
+// that matrix's own dmmv_bf16 launch (256 threads) bit for bit. Qwen4 decode
+// runs its QSA indexer's K and Q projections this way. grid = a.M + b.M.
+struct DmmvBf16PairPush { DmmvPush a, b; };
+extern "C" __global__ void dmmv_bf16_pair(const unsigned short* w0, const unsigned short* w1, const float* x, float* y0, float* y1,
+                                          DmmvBf16PairPush pc) {
+    if (blockIdx.x < pc.a.M) zinc_dmmv_bf16_row(w0, x, y0, pc.a, blockIdx.x, 0u);
+    else zinc_dmmv_bf16_row(w1, x, y1, pc.b, blockIdx.x - pc.a.M, 0u);
 }
 
 // dmmv_bf16 over B tokens (a speculative verify): each weight load serves all
@@ -17089,9 +17102,12 @@ extern "C" __global__ void qwen4_mtp_input(const float* emb, const float* h0, co
 struct QsaKeyPush { unsigned dim, base, T, g0, kpool, rope_half; float eps; };
 
 // raw[base + t] = half(k[t]). grid = T, block = dim.
-extern "C" __global__ void qwen4_qsa_store_keys(const float* k, half* raw, QsaKeyPush pc) {
-    const unsigned t = blockIdx.x, d = threadIdx.x;
+__device__ __forceinline__ void zinc_qsa_store_key(const float* k, half* raw, const unsigned t, const QsaKeyPush& pc) {
+    const unsigned d = threadIdx.x;
     if (t < pc.T && d < pc.dim) raw[(size_t)(pc.base + t) * pc.dim + d] = __float2half_rn(k[(size_t)t * pc.dim + d]);
+}
+extern "C" __global__ void qwen4_qsa_store_keys(const float* k, half* raw, QsaKeyPush pc) {
+    zinc_qsa_store_key(k, raw, blockIdx.x, pc);
 }
 
 // Indexer queries in place: RMS norm of each head with w, then NEOX RoPE at
@@ -17119,6 +17135,14 @@ __device__ __forceinline__ void zinc_qsa_q_head(float* qh, const float* w, const
 }
 extern "C" __global__ void qwen4_qsa_q(float* q, const float* w, const float* inv_freq, QsaQPush pc) {
     zinc_qsa_q_head(q + ((size_t)blockIdx.y * gridDim.x + blockIdx.x) * pc.dim, w, inv_freq, pc.base + blockIdx.y, pc);
+}
+// One decode token's query heads (qwen4_qsa_q's blocks) and, in block
+// `heads`, its key's store (qwen4_qsa_store_keys's block): disjoint writes,
+// one launch. grid = heads + 1, block = dim.
+struct QsaQStorePush { QsaQPush q; QsaKeyPush key; unsigned heads; };
+extern "C" __global__ void qwen4_qsa_q_store(float* q, const float* w, const float* inv_freq, const float* k, half* raw, QsaQStorePush pc) {
+    if (blockIdx.x < pc.heads) zinc_qsa_q_head(q + (size_t)blockIdx.x * pc.q.dim, w, inv_freq, pc.q.base, pc.q);
+    else zinc_qsa_store_key(k, raw, 0u, pc.key);
 }
 
 // Pool block g0 + blockIdx.x (NEOX RoPE over the first 2 * rope_half values).

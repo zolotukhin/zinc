@@ -41,6 +41,10 @@ const UpMixPush = extern struct { n: u32, hc: u32, rank: u32, stride: u32, wtype
 const HcUpMixWmmaPush = extern struct { n: u32, T: u32, rank: u32 };
 const QsaKeyPush = extern struct { dim: u32, base: u32, T: u32, g0: u32, kpool: u32, rope_half: u32, eps: f32 };
 const QsaQPush = extern struct { dim: u32, base: u32, rope_half: u32, eps: f32 };
+/// Byte-match kernels.cu's QsaQStorePush, DmmvPush and DmmvBf16PairPush.
+const QsaQStorePush = extern struct { q: QsaQPush, key: QsaKeyPush, heads: u32 };
+const MatvecPush = extern struct { M: u32, K: u32, a_offset: u32 = 0, x_offset: u32 = 0, y_offset: u32 = 0, acc_mode: u32 = 0 };
+const Bf16PairPush = extern struct { a: MatvecPush, b: MatvecPush };
 const QsaScorePush = extern struct { t0: u32, base: u32, heads: u32, stride: u32, kpool: u32, n_top: u32, scale: f32 };
 /// Byte-match the kernels.cu push structs of the same names.
 const QsaScoreWmmaPush = extern struct { t0: u32, base: u32, heads: u32, stride: u32, kpool: u32, n_top: u32, scale: f32, rows: u32 };
@@ -153,6 +157,8 @@ const Pipes = struct {
     qsa_q_rows: CudaPipeline,
     qsa_score_rows: CudaPipeline,
     qsa_select_rows: CudaPipeline,
+    bf16_pair: CudaPipeline,
+    qsa_q_store: CudaPipeline,
     qsa_score_wmma: CudaPipeline,
     qsa_score_lanes: CudaPipeline,
     qsa_tile_list: CudaPipeline,
@@ -434,6 +440,9 @@ pub const State = struct {
     /// A block's combine also runs the next mixer's grouped norm
     /// (ZINC_QWEN4_FUSED_COMBINE=0 keeps them apart).
     fused_combine: bool,
+    /// A decode token's indexer K and Q projections in one launch, then its
+    /// key's store with the query heads (ZINC_QSA_PROLOGUE=0 keeps four).
+    fused_prologue: bool,
     qsa: ?Qsa,
 
     /// Compile the Qwen4 kernels and allocate the decode buffers through `guard`,
@@ -478,6 +487,8 @@ pub const State = struct {
             .qsa_q_rows = try guard.createPipeline(src, "qwen4_qsa_q_rows"),
             .qsa_score_rows = try guard.createPipeline(src, "qwen4_qsa_score_rows"),
             .qsa_select_rows = try guard.createPipeline(src, "qwen4_qsa_select_rows"),
+            .bf16_pair = try guard.createPipeline(src, "dmmv_bf16_pair"),
+            .qsa_q_store = try guard.createPipeline(src, "qwen4_qsa_q_store"),
             .qsa_score_wmma = try guard.createPipeline(src, "qwen4_qsa_score_wmma"),
             .qsa_score_lanes = try guard.createPipeline(src, "qwen4_qsa_score_lanes"),
             .qsa_tile_list = try guard.createPipeline(src, "qwen4_qsa_tile_list"),
@@ -556,6 +567,7 @@ pub const State = struct {
             .ple = ple,
             .fused_up_mix = envOn("ZINC_QWEN4_FUSED_MIX"),
             .fused_combine = envOn("ZINC_QWEN4_FUSED_COMBINE"),
+            .fused_prologue = envOn("ZINC_QSA_PROLOGUE"),
             .qsa = qsa,
         };
     }
@@ -715,23 +727,44 @@ pub const State = struct {
     /// and verifies (`T` <= list_rows) also write each token's key list to
     /// `qsa.list`.
     /// @returns True when some token selects, so attention must honor the selection.
+    /// Whether qsaDispatch runs a decode token's indexer prologue fused:
+    /// one token past the indexer budget, with both projections BF16 (the
+    /// matrices projDispatch gives dmmv_bf16 for one token).
+    fn fusedPrologue(self: *const State, ql: *const QsaLayer, T: u32, base: u32) bool {
+        const qsa = &self.qsa.?;
+        return self.fused_prologue and T == 1 and base + 1 > qsa.firstSparse() and qsa.dim <= 256 and qsa.dim % 32 == 0 and
+            ql.k_proj.info.type_ == .bf16 and ql.q_proj.info.type_ == .bf16;
+    }
+
     pub fn qsaDispatch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, T: u32, base: u32, inv_freq: *const CudaBuffer, rope_dim: u32) bool {
         const qsa = if (self.qsa) |*q| q else return false;
         const ql = if (qsa.layers[L]) |*l| l else return false;
         std.debug.assert(T <= qsa.cap);
         const rope_half = @min(rope_dim, qsa.dim) / 2;
-        fwd.projDispatch(cmd, ql.k_proj, x, &qsa.k, qsa.dim, self.n, T);
         const kp = QsaKeyPush{ .dim = qsa.dim, .base = base, .T = T, .g0 = base / qsa.kpool, .kpool = qsa.kpool, .rope_half = rope_half, .eps = self.eps };
-        cmd.dispatch(&self.pipes.qsa_store, .{ T, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ &qsa.k, &ql.raw }, &kp, @sizeOf(QsaKeyPush), 0);
-        const completed = (base + T) / qsa.kpool - kp.g0;
-        if (completed > 0)
-            cmd.dispatch(&self.pipes.qsa_pool, .{ completed, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ &ql.raw, &ql.pooled, &ql.k_norm.gpu_buffer, inv_freq }, &kp, @sizeOf(QsaKeyPush), 0);
-
-        const first = qsa.firstSparse();
-        if (base + T <= first) return false;
-        fwd.projDispatch(cmd, ql.q_proj, x, &qsa.q, qsa.heads * qsa.dim, self.n, T);
         const qp = QsaQPush{ .dim = qsa.dim, .base = base, .rope_half = rope_half, .eps = self.eps };
-        cmd.dispatch(&self.pipes.qsa_q, .{ qsa.heads, T, 1 }, .{ qsa.dim, 1, 1 }, &.{ &qsa.q, &ql.q_norm.gpu_buffer, inv_freq }, &qp, @sizeOf(QsaQPush), 0);
+        const completed = (base + T) / qsa.kpool - kp.g0;
+        const first = qsa.firstSparse();
+        if (self.fusedPrologue(ql, T, base)) {
+            // Decode past the budget: the K and Q projections in one launch
+            // (each matrix's dmmv_bf16 rows, as projDispatch launches them
+            // for one token), then the key's store beside the query heads'
+            // norm and RoPE. The pool reads only the stored keys.
+            const mp = Bf16PairPush{ .a = .{ .M = qsa.dim, .K = self.n }, .b = .{ .M = qsa.heads * qsa.dim, .K = self.n } };
+            cmd.dispatch(&self.pipes.bf16_pair, .{ mp.a.M + mp.b.M, 1, 1 }, .{ 256, 1, 1 }, &.{ &ql.k_proj.gpu_buffer, &ql.q_proj.gpu_buffer, x, &qsa.k, &qsa.q }, &mp, @sizeOf(Bf16PairPush), 0);
+            const qs = QsaQStorePush{ .q = qp, .key = kp, .heads = qsa.heads };
+            cmd.dispatch(&self.pipes.qsa_q_store, .{ qsa.heads + 1, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ &qsa.q, &ql.q_norm.gpu_buffer, inv_freq, &qsa.k, &ql.raw }, &qs, @sizeOf(QsaQStorePush), 0);
+            if (completed > 0)
+                cmd.dispatch(&self.pipes.qsa_pool, .{ completed, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ &ql.raw, &ql.pooled, &ql.k_norm.gpu_buffer, inv_freq }, &kp, @sizeOf(QsaKeyPush), 0);
+        } else {
+            fwd.projDispatch(cmd, ql.k_proj, x, &qsa.k, qsa.dim, self.n, T);
+            cmd.dispatch(&self.pipes.qsa_store, .{ T, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ &qsa.k, &ql.raw }, &kp, @sizeOf(QsaKeyPush), 0);
+            if (completed > 0)
+                cmd.dispatch(&self.pipes.qsa_pool, .{ completed, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ &ql.raw, &ql.pooled, &ql.k_norm.gpu_buffer, inv_freq }, &kp, @sizeOf(QsaKeyPush), 0);
+            if (base + T <= first) return false;
+            fwd.projDispatch(cmd, ql.q_proj, x, &qsa.q, qsa.heads * qsa.dim, self.n, T);
+            cmd.dispatch(&self.pipes.qsa_q, .{ qsa.heads, T, 1 }, .{ qsa.dim, 1, 1 }, &.{ &qsa.q, &ql.q_norm.gpu_buffer, inv_freq }, &qp, @sizeOf(QsaQPush), 0);
+        }
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(qsa.dim)));
         var t0: u32 = if (base >= first) 0 else first - base;
         while (t0 < T) : (t0 += qsa.score_rows) {
