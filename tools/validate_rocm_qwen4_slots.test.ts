@@ -31,6 +31,7 @@ test('model-loading validator requires explicit inputs and 2 to 8 slots', () => 
   expect(parseArgs([...args, '--kv-cache', 'f32']).kvCache).toBe('f32');
   expect(parseArgs([...args, '--fill', '--slots', '2']).fill).toBe(true);
   expect(() => parseArgs([...args, '--kv-cache', 'q4'])).toThrow();
+  expect(parseArgs([...args, '--vram-file', 'used']).vramFile).toBe('used');
   expect(parseArgs([...args, '--slots', '8']).slots).toBe(8);
   expect(parseArgs([...args, '--sidecar', 'mtp.gguf']).sidecar).toBe('mtp.gguf');
   expect(() => parseArgs([...args, '--slots', '1'])).toThrow();

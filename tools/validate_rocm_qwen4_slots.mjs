@@ -20,9 +20,12 @@
 // context, so all N caches are nearly full together, the case that needs the
 // most device memory. It runs solo and batched only. Any server that logs a
 // device allocation after the F16 weight cache took the memory left, or a
-// scratch it could not make, fails.
+// scratch it could not make, fails. --vram-file names a file that reads as
+// the device's used memory in bytes (amdgpu's mem_info_vram_used): each run
+// then reports what its server held once ready and the most it reached.
 import { spawn, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
@@ -56,10 +59,11 @@ export function parseArgs(argv) {
       '--tokens': 'tokens',
       '--sidecar': 'sidecar',
       '--kv-cache': 'kvCache',
+      '--vram-file': 'vramFile',
     }[argv[i]];
     if (!key || !argv[i + 1] || argv[i + 1].startsWith('--'))
       throw new Error(
-        'Use --model FILE --gpu DEVICE --output DIR [--zinc BIN --slots 2-8 --tokens N --kv-cache q8|f32 --fill --sidecar FILE]',
+        'Use --model FILE --gpu DEVICE --output DIR [--zinc BIN --slots 2-8 --tokens N --kv-cache q8|f32 --fill --sidecar FILE --vram-file FILE]',
       );
     opts[key] = argv[++i];
   }
@@ -224,6 +228,7 @@ export async function validate(opts) {
   };
   let server;
   let serverClosed;
+  let vramTimer;
   let interrupted = false;
   async function stop() {
     if (!server) return;
@@ -341,6 +346,15 @@ export async function validate(opts) {
         if (!health) throw new Error(`${mode}: server startup check failed`);
         if (health.context_length !== context)
           throw new Error(`${mode}: slots hold ${health.context_length} tokens, not ${context}`);
+        if (opts.vramFile) {
+          const used = () => Number(readFileSync(opts.vramFile, 'utf8').trim()) / 2 ** 30;
+          await sleep(2000);
+          run.vram_held_gib = used();
+          run.vram_peak_gib = run.vram_held_gib;
+          vramTimer = setInterval(() => {
+            run.vram_peak_gib = Math.max(run.vram_peak_gib, used());
+          }, 200);
+        }
         const asked = [];
         const ask = (text, i) =>
           call('/v1/chat/completions', request(text, opts.tokens)).then((r) => {
@@ -355,6 +369,7 @@ export async function validate(opts) {
         run.prompt_tokens = asked;
         console.log(`${mode}: ${run.replies.length} replies in ${run.seconds} s`);
       } finally {
+        clearInterval(vramTimer);
         await stop();
         await log.end();
         run.owned_server_stopped =
@@ -429,6 +444,11 @@ if (import.meta.main) {
         kv_cache: report.kv_cache,
         fill: report.fill,
         seconds: report.runs.map((run) => run.seconds),
+        vram_gib: report.runs.map((run) =>
+          run.vram_held_gib === undefined
+            ? null
+            : [run.vram_held_gib, run.vram_peak_gib].map((g) => Math.round(g * 100) / 100),
+        ),
         row_hashes: report.runs.map((run) => run.row_hashes),
         bit_identical_to_solo: true,
       }),
