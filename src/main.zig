@@ -2577,6 +2577,9 @@ fn nativeServePlan(config: Config, cfg: @import("model/config.zig").ModelConfig,
 /// Qwen4's request slots split their own budget instead.
 fn fittedServePlan(config: Config, cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, reduced_memory: bool, context: u32, kv_cache: ?[]const u8, device_bytes: u64) (ServePlanError || error{ContextDoesNotFit})!ServePlan {
     var plan = try nativeServePlan(config, cfg, reduced_memory, context, kv_cache);
+    // Only Qwen4's slot plans carry a KV format, with a context qwen4SlotPlan
+    // already split from a fixed budget; Qwen4's memory is not modelled here
+    // (native_memory_estimate.scratchModelled), so there is nothing to fit.
     if (plan.kv != null) return plan;
     if (config.context_length == null)
         plan.context = fitDefaultContext(cfg, weights_bytes, reduced_memory, plan.context, plan.slots, kv_cache, device_bytes)

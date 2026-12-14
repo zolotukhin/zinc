@@ -51,8 +51,10 @@ pub const CatalogEntry = struct {
     /// Context the ROCm runtime gives this model when the operator sets none,
     /// lowered in 4,096-token steps to what the card's memory holds where the
     /// forward pass's memory is modelled (native_memory_estimate.fitContext).
-    /// Null keeps the runtime's 2,048 tokens. Never more than the model's own
-    /// trained window.
+    /// Null keeps the runtime's 2,048 tokens: an entry gets a long default
+    /// only once its long-context decode has been measured on ROCm, so the
+    /// Qwen 3.5/3.6/3.8 hybrids, whose memory fitContext models, keep 2,048
+    /// until then. Never more than the model's own trained window.
     rocm_context_length: ?u32 = null,
     /// Tested per-slot context for the reduced-memory ROCm path.
     rocm_16gb_context_length: ?u32 = null,
