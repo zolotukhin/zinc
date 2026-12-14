@@ -31,7 +31,7 @@ before increasing the window. Over SSH, use `--no-browser` and forward port 9090
 ## Qwen4 35B-A3B on AMD RDNA4
 
 Qwen4 35B-A3B is the main model for HIP on a 32 GB card such as the Radeon AI
-PRO R9700. It runs on the 0.3.1 ROCm archive and on source builds with
+PRO R9700. It runs on the 0.4.0 ROCm archive and on source builds with
 `-Dbackend=rocm`. [Install ZINC](GETTING_STARTED.md#install-zinc).
 
 ```bash
@@ -39,7 +39,7 @@ zinc model pull qwen4-35b-a3b-q4k-m
 zinc chat --model-id qwen4-35b-a3b-q4k-m --parallel 1
 ```
 
-The managed id defaults to a 262,144-token context (65,536 in 0.3.1) and one request slot, and
+The managed id defaults to a 262,144-token context (65,536 before 0.4.0) and one request slot, and
 drafts with the model's own MTP block. Greedy output is the same with and
 without drafting. For an API-only server, use `zinc serve` with the same
 arguments. Memory, context and MTP controls are in the

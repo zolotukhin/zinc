@@ -7,8 +7,11 @@ the Vulkan archive was offline when it was cut. Its `release` scope selected
 `linux-x86_64-rocm` and `rocm-rdna4` alone. 0.3.1 restores the two-archive
 launch, but the Intel host was still unreachable, so its Vulkan archive is
 qualified on the R9700's `vulkan-rdna4` profile instead of `vulkan-intel-xe2`:
-no Intel hardware checked 0.3.1. 0.4.0 qualifies the Vulkan archive on Intel again. [Linux 0.3.1 is published](https://github.com/zolotukhin/zinc/releases/tag/v0.3.1);
+no Intel hardware checked 0.3.1. [Linux 0.3.1 is published](https://github.com/zolotukhin/zinc/releases/tag/v0.3.1);
 its [validation report](/zinc/validation/release-candidate-0.3.1.json) identifies
+the certified archive bytes and hardware checks. 0.4.0 qualifies the Vulkan archive on Intel
+again (`vulkan-intel-xe2`, beside `rocm-rdna4`). [Linux 0.4.0 is published](https://github.com/zolotukhin/zinc/releases/tag/v0.4.0);
+its [validation report](/zinc/validation/release-candidate-0.4.0.json) identifies
 the certified archive bytes and hardware checks. A scope without a Vulkan profile is still
 supported: publication then skips the starter catalog check below, and the
 release notes leave out the Vulkan install, starter and Intel sections.

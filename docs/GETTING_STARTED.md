@@ -11,26 +11,24 @@ or [manual verification](#verify-a-manual-download).
 
 ## Choose your backend
 
-[Stable 0.3.1](https://github.com/zolotukhin/zinc/releases/tag/v0.3.1)
+[Stable 0.4.0](https://github.com/zolotukhin/zinc/releases/tag/v0.4.0)
 provides two **Linux x86_64** downloads: HIP / ROCm for AMD, and Vulkan for
-Intel Arc, which also runs on AMD as the legacy path. 0.3.1's Vulkan archive
-was qualified on the R9700, not on Intel hardware; the latest release
-qualified on the Intel Arc Pro B70 is
-[0.2.0](https://github.com/zolotukhin/zinc/releases/tag/v0.2.0). Each
-executable contains one backend.
+Intel Arc, which also runs on AMD as the legacy path. 0.4.0's Vulkan archive
+was qualified on the Intel Arc Pro B70, the first since 0.2.0 checked on Intel
+hardware. Each executable contains one backend.
 
-| Choose                                   | Qualified release hardware                               | Runtime requirements                                                       | Interfaces                  |
-| ---------------------------------------- | -------------------------------------------------------- | -------------------------------------------------------------------------- | --------------------------- |
-| **HIP / ROCm** (AMD RDNA), 0.3.1         | AMD Radeon AI PRO R9700 (`gfx1201`)                      | glibc 2.39+, ROCm 10.2.0 with HIP, hipRTC, hipBLAS and HIP/rocWMMA headers | CLI, browser chat, HTTP API |
-| **Vulkan** (Intel; legacy on AMD), 0.3.1 | AMD Radeon AI PRO R9700 (0.2.0: Intel Arc Pro B70 / Xe2) | glibc 2.35+, Vulkan 1.3 loader and compatible GPU driver                   | CLI, browser chat, HTTP API |
+| Choose                                   | Qualified release hardware          | Runtime requirements                                                       | Interfaces                  |
+| ---------------------------------------- | ----------------------------------- | -------------------------------------------------------------------------- | --------------------------- |
+| **HIP / ROCm** (AMD RDNA), 0.4.0         | AMD Radeon AI PRO R9700 (`gfx1201`) | glibc 2.39+, ROCm 10.2.0 with HIP, hipRTC, hipBLAS and HIP/rocWMMA headers | CLI, browser chat, HTTP API |
+| **Vulkan** (Intel; legacy on AMD), 0.4.0 | Intel Arc Pro B70 / Xe2             | glibc 2.35+, Vulkan 1.3 loader and compatible GPU driver                   | CLI, browser chat, HTTP API |
 
 Vulkan archives include compiled shaders, so `glslc` is unnecessary. ROCm
 compiles kernels at runtime and still needs its development libraries and
 headers; use the [ROCm prerequisites](ROCM.md#runtime-prerequisites).
 
 These are the release's tested GPU profiles, not a promise for every card with
-the same architecture. Both Vulkan rows are 0.2.0's qualification; AMD
-Vulkan is no longer release-tested. Other AMD GPUs, Metal previews and experimental CUDA
+the same architecture. AMD Vulkan was last release-tested in 0.3.1, on the
+R9700. Other AMD GPUs, Metal previews and experimental CUDA
 have separate [hardware and release limits](HARDWARE_REQUIREMENTS.md).
 Apple Silicon users should follow [preview or source installation](#build-from-source).
 
@@ -39,21 +37,20 @@ Apple Silicon users should follow [preview or source installation](#build-from-s
 Download the release installer and review it:
 
 ```bash
-curl -fL https://github.com/zolotukhin/zinc/releases/download/v0.3.1/install.sh -o install.sh
+curl -fL https://github.com/zolotukhin/zinc/releases/download/v0.4.0/install.sh -o install.sh
 ```
 
 For **AMD RDNA**, select the native **HIP / ROCm** archive:
 
 ```bash
-ZINC_VERSION=v0.3.1 ZINC_BACKEND=rocm bash install.sh
+ZINC_VERSION=v0.4.0 ZINC_BACKEND=rocm bash install.sh
 ```
 
-For **Intel Arc**, select the **Vulkan** archive. On AMD it is the legacy
-path. To stay on the latest release qualified on Intel hardware, use
-`ZINC_VERSION=v0.2.0` instead:
+For **Intel Arc**, select the **Vulkan** archive, qualified on the Arc Pro
+B70. On AMD it is the legacy path:
 
 ```bash
-ZINC_VERSION=v0.3.1 ZINC_BACKEND=vulkan bash install.sh
+ZINC_VERSION=v0.4.0 ZINC_BACKEND=vulkan bash install.sh
 ```
 
 Then make the command available in this shell:
@@ -124,7 +121,7 @@ model_id=qwen35-9b-q4k-m
 > **Qwen4 35B-A3B is ZINC's main model on a 32 GB card.** The ROCm archive
 > runs `qwen4-35b-a3b-q4k-m` on cards such as the R9700; follow
 > [Qwen4 on HIP](ROCM.md#qwen4-35b-a3b). It is a 34.9 GB download with a
-> 262,144-token default context (65,536 in 0.3.1), so leave out `-c 4096` below.
+> 262,144-token default context (65,536 before 0.4.0), so leave out `-c 4096` below.
 
 Pull the model you chose and check its fit at 4,096 tokens.
 
@@ -221,13 +218,13 @@ Run these steps on the GPU host. This flow targets the published Linux build.
 
 ## Upgrade or roll back
 
-Stop your running ZINC processes before switching versions. Releases after
-0.3.1 can upgrade themselves:
+Stop your running ZINC processes before switching versions. Releases from
+0.4.0 on can upgrade themselves:
 
 ```bash
 zinc upgrade --check      # is a newer stable release out?
 zinc upgrade              # install the latest stable release for this backend
-zinc upgrade v0.3.1       # install a specific release instead
+zinc upgrade v0.4.0       # install a specific release instead
 zinc upgrade --rollback   # return to the release that was active before
 ```
 
@@ -250,13 +247,13 @@ bash install.sh --rollback
 ```
 
 The installer switches the executable and matching runtime assets together and
-keeps cached models. The v0.3.1 publication workflow verified a clean install
-of both archives from the [certified release](/zinc/validation/release-candidate-0.3.1.json).
+keeps cached models. The v0.4.0 publication workflow verified a clean install
+of both archives from the [certified release](/zinc/validation/release-candidate-0.4.0.json).
 
 ## Verify a manual download
 
 Download the chosen archive and `SHA256SUMS.txt` from the
-[same release](https://github.com/zolotukhin/zinc/releases/tag/v0.3.1).
+[same release](https://github.com/zolotukhin/zinc/releases/tag/v0.4.0).
 Compare the archive's `sha256sum` with its entry, then extract it into its own
 directory. Keep `bin/` and `share/` together: the Vulkan executable needs the
 matching `share/zinc/shaders/` assets.
@@ -266,13 +263,13 @@ The release also publishes `release-manifest.json`, `release-policy.json`,
 (substitute the archive you downloaded):
 
 ```bash
-gh attestation verify zinc-v0.3.1-linux-x86_64-rocm.tar.gz \
+gh attestation verify zinc-v0.4.0-linux-x86_64-rocm.tar.gz \
   --bundle provenance.jsonl --repo zolotukhin/zinc \
   --signer-workflow zolotukhin/zinc/.github/workflows/release-candidate.yml \
   --source-ref refs/heads/main --deny-self-hosted-runners
 ```
 
-The [published validation](/zinc/validation/release-candidate-0.3.1.json)
+The [published validation](/zinc/validation/release-candidate-0.4.0.json)
 records exact GPU, driver, model and context combinations. See
 [release engineering](RELEASING.md) for the publishing process.
 
