@@ -140,14 +140,17 @@ download is 34.9 GB.
   read from host memory. Leave that much RAM for the page cache.
 - **Context.** The managed id defaults to 262,144 tokens (65,536 in the 0.3.1
   archive and earlier); the model's own window is 1,048,576. Past 131,072
-  tokens the KV cache is Q8 (below). On the R9700, 26.5 GiB is held after
-  loading, and the F16 weight cache for prompt processing then takes 3.1 GiB
-  of what is free, up to a 31.5 GiB peak. Three passphrases planted at 10%,
-  50% and 90% of a 257,999-token prompt were all recalled in each of 18 runs;
-  that prompt prefills at 4,385 tok/s (59 s), and a 130,281-token one at
-  5,421 tok/s. Prompts up to 30K tokens prefill within 1% of the former 64K
-  F32 default. A 46-minute soak with prompt caching, sampling and drafting on
-  served 295 mixed requests up to that length without an error, including
+  tokens the KV cache is Q8 (below). On the R9700, 28.2 GiB is held after
+  loading, because the run-time scratch is reserved at startup since #208;
+  the F16 weight cache for prompt processing then takes 3.3 GiB of what is
+  free, up to a 31.5 GiB peak. Measured on main c42fd305: three passphrases
+  planted at 10%, 50% and 90% of a 257,999-token prompt were all recalled in
+  each of 20 runs, and of a 130,281-token prompt in each of 42. The longer
+  prompt prefills at 5,089 tok/s (50.7 s) with drafting and 5,241 tok/s
+  (49.2 s) without; the shorter at 5,620 and 5,767 tok/s. Prompts up to 30K
+  tokens prefill within 1% of the former 64K F32 default. A 45-minute soak
+  with prompt caching, sampling and drafting on served 354 mixed requests up
+  to that length without an error or a failed health check, including
   cancelled 258K prefills and a 258,013-token prompt that generated 3,637 more
   tokens; a longer prompt is refused with HTTP 400. Pass `-c 131072` or less
   to keep the F32 cache: at 131,072 a 126,931-token prompt recalled a
@@ -158,8 +161,10 @@ download is 34.9 GB.
   would need 11 GiB at 262,144. `ZINC_KV_CACHE=f32` or `q8` chooses
   explicitly. With the same prompt, Q8 decodes about 2% slower than F32
   (119.1 against 121.6 tok/s for 512-token replies without drafting); the
-  size of the window costs nothing. After a 257,999-token prompt, decode runs
-  at 91 tok/s without drafting and 176–189 tok/s with it. At 128K, Q8 holds
+  size of the window costs nothing. After a 257,999-token prompt, a 512-token
+  reply decodes at 96 tok/s without drafting and 137 tok/s with it, and a
+  33-token reply at 96.7 and 184–189 tok/s; after a 51-token prompt, a
+  512-token reply decodes at 118 and 167 tok/s. At 128K, Q8 holds
   24.5 GiB after loading against F32's 28.5 GiB, and a 120,506-token prompt
   prefills 3% faster (5,526 tok/s against 5,373). Mean KL divergence from the
   BF16 model moves by at most 0.001 (code 0.0163 → 0.0169, agent transcripts

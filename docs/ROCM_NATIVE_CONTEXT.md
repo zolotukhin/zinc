@@ -242,7 +242,9 @@ Measured on the R9700 with the managed Q4_K_M GGUF and its MTP block loaded,
 one server slot, drafting off. Held after loading is with drafting at its
 default; drafting off holds 0.55 GiB less. Each prompt hides a passphrase in
 its first pages; decode is 256 tokens of a second request over the same
-documents.
+documents. The table was measured for #195 (0656eef2), before #206 sped up
+block selection and #208 reserved the run-time scratch at startup, and has not
+been measured again since.
 
 | Context | Cache | Held after loading | Prompt tokens | Prefill tok/s |     Peak | Recall | Decode tok/s |
 | ------: | ----- | -----------------: | ------------: | ------------: | -------: | ------ | -----------: |
@@ -251,11 +253,17 @@ documents.
 | 131,072 | F32   |           28.5 GiB |       120,506 |         5,373 | 31.5 GiB | pass   |        101.3 |
 | 131,072 | Q8    |           24.5 GiB |       120,506 |         5,526 | 29.0 GiB | pass   |        100.1 |
 
-At 262,144 tokens, which F32 cannot allocate, Q8 holds 26.5 GiB after loading.
-A 239,141-token prompt prefilled at 4,616 tok/s (51.8 s) with drafting on,
-recalled the passphrase and peaked at 31.6 GiB, and the second request decoded
-at 136 tok/s with drafting. A 4,646-token prompt prefills at 6,857 tok/s with
-F32 and 6,844 with Q8, and both decode at 114 tok/s. Q8's 3% lead at 128K comes
+At 262,144 tokens, which F32 cannot allocate, Q8 holds 28.2 GiB after loading
+(27.7 GiB with drafting off), because the run-time scratch is reserved at
+startup since #208, and peaks at 31.5 GiB. On main c42fd305, with two fresh
+servers in each mode and the prompt cache off, a 257,999-token prompt
+prefilled at 5,089 tok/s (50.7 s) with drafting on and 5,241 tok/s (49.2 s)
+with it off, and passphrases planted at 10%, 50% and 90% of it were recalled
+in every run; a 130,281-token prompt prefilled at 5,620 and 5,767 tok/s. After
+the 257,999-token prompt, a 512-token reply decoded at 137 tok/s with drafting
+and 96 without, and a 33-token reply at 184–189 and 96.7. Measured with the
+table, a 4,646-token prompt prefills at 6,857 tok/s with F32 and 6,844 with
+Q8, and both decode at 114 tok/s. Q8's 3% lead at 128K comes
 from memory, not from attention: a weight whose F16 copy fits in the prefill
 weight cache skips a conversion on each use, and the smaller KV cache leaves
 room for more of them.
