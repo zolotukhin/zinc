@@ -17855,11 +17855,66 @@ extern "C" __global__ void qwen4_qsa_stage_kv_q8kv(const ZincKvQ8* __restrict__ 
 // grid = (ceil(T / 16), kv_heads), block = 256.
 struct QsaAttnPush { unsigned T, base, heads, kv_heads, stride, scale, sink; };
 #if defined(ZINC_ROCM) && !defined(ZINC_INTEL) // gfx12 WMMA: not built for Intel
-extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_attention(
-    const float* __restrict__ q, const half* __restrict__ k16, const half* __restrict__ vb,
+typedef _Float16 zinc_qsa_h8 __attribute__((ext_vector_type(8)));
+// The attention's key and value pieces. Staged: the F16 copies
+// qwen4_qsa_stage_kv made. Direct (ZincQsaDirect<Kv>): the layer's cache,
+// converted to F16 here as the staging kernel converts it, so the same F16
+// values reach the matrix cores: the F16 rounding of each cached value, for
+// the Q8 cache of the F32 product scale * q, which both compile to one
+// v_fma_mix (one rounding).
+struct ZincQsaStaged {
+    const half* k16; const half* vb;
+    // Eight keys' values of key position kp, dimensions d0 .. d0 + 7 of KV head kvh.
+    __device__ __forceinline__ zinc_qsa_h8 key8(size_t kp, size_t kv_stride, unsigned kvh, unsigned d0) const {
+        return *(const zinc_qsa_h8*)((const _Float16*)k16 + kp * kv_stride + (size_t)kvh * 256u + d0);
+    }
+    // Block blk's four keys of dimension 2 dp (halves 0-3) and 2 dp + 1 (halves 4-7).
+    __device__ __forceinline__ zinc_qsa_h8 value8(size_t blk, unsigned kv_heads, unsigned kvh, unsigned dp, size_t) const {
+        return *(const zinc_qsa_h8*)((const _Float16*)vb + ((blk * kv_heads + kvh) * 256u + 2u * dp) * 4u);
+    }
+};
+template <typename Kv> struct ZincQsaDirect {
+    const Kv* k; const Kv* v;
+    __device__ __forceinline__ zinc_qsa_h8 key8(size_t kp, size_t kv_stride, unsigned kvh, unsigned d0) const {
+        const size_t row = kp * kv_stride + (size_t)kvh * 256u + d0;
+        const float4 a = zinc_kv_load4(k, row), b = zinc_kv_load4(k, row + 4u);
+        return (zinc_qsa_h8){ (_Float16)a.x, (_Float16)a.y, (_Float16)a.z, (_Float16)a.w,
+                              (_Float16)b.x, (_Float16)b.y, (_Float16)b.z, (_Float16)b.w };
+    }
+    // The caller's lanes dp come in quads 4 q .. 4 q + 3 of one wave with one
+    // blk, all active. Lane 4 q + j reads dimensions 8 q .. 8 q + 7 of key
+    // 4 blk + j, a row piece (one 8-byte or 32-byte load rather than four
+    // narrow ones per lane), and the quad transposes its 4 x 4 F16 pairs so
+    // lane dp ends with dimensions 2 dp and 2 dp + 1 of all four keys.
+    __device__ __forceinline__ zinc_qsa_h8 value8(size_t blk, unsigned, unsigned kvh, unsigned dp, size_t kv_stride) const {
+        typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+        const unsigned j = dp & 3u;
+        const size_t row = (blk * 4u + j) * kv_stride + (size_t)kvh * 256u + 8u * (dp >> 2);
+        const float4 a = zinc_kv_load4(v, row), b = zinc_kv_load4(v, row + 4u);
+        int w0 = __builtin_bit_cast(int, (h2){ (_Float16)a.x, (_Float16)a.y });
+        int w1 = __builtin_bit_cast(int, (h2){ (_Float16)a.z, (_Float16)a.w });
+        int w2 = __builtin_bit_cast(int, (h2){ (_Float16)b.x, (_Float16)b.y });
+        int w3 = __builtin_bit_cast(int, (h2){ (_Float16)b.z, (_Float16)b.w });
+        // Swap 2 x 2 blocks with the lane two away (quad_perm 2,3,0,1), then
+        // single pairs with the neighbour (quad_perm 1,0,3,2).
+        const bool hi = (j & 2u) != 0u, odd = (j & 1u) != 0u;
+        int r0 = __builtin_amdgcn_mov_dpp(hi ? w0 : w2, 0x4E, 0xF, 0xF, false);
+        int r1 = __builtin_amdgcn_mov_dpp(hi ? w1 : w3, 0x4E, 0xF, 0xF, false);
+        if (hi) { w0 = r0; w1 = r1; } else { w2 = r0; w3 = r1; }
+        r0 = __builtin_amdgcn_mov_dpp(odd ? w0 : w1, 0xB1, 0xF, 0xF, false);
+        r1 = __builtin_amdgcn_mov_dpp(odd ? w2 : w3, 0xB1, 0xF, 0xF, false);
+        if (odd) { w0 = r0; w2 = r1; } else { w1 = r0; w3 = r1; }
+        const h2 k0 = __builtin_bit_cast(h2, w0), k1 = __builtin_bit_cast(h2, w1);
+        const h2 k2 = __builtin_bit_cast(h2, w2), k3 = __builtin_bit_cast(h2, w3);
+        return (zinc_qsa_h8){ k0.x, k1.x, k2.x, k3.x, k0.y, k1.y, k2.y, k3.y };
+    }
+};
+template <typename Src>
+__device__ __forceinline__ void zinc_qsa_attention(
+    const float* __restrict__ q, const Src src,
     const unsigned* __restrict__ list, const unsigned* __restrict__ counts, const float* __restrict__ sinks,
     float* __restrict__ out, QsaAttnPush pc) {
-    typedef _Float16 h8 __attribute__((ext_vector_type(8)));
+    typedef zinc_qsa_h8 h8;
     typedef float f8 __attribute__((ext_vector_type(8)));
     constexpr unsigned KS = 264u; // halves per K row: 256 + 8 keeps b128 reads conflict-free
     __shared__ __attribute__((aligned(16))) _Float16 ks[32u * KS];
@@ -17892,7 +17947,6 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_attention(
     float m = -3.4e38f, l = 0.0f;
     const unsigned count = counts[blockIdx.x];
     const unsigned* tl = list + (size_t)blockIdx.x * pc.stride;
-    const _Float16* kh = (const _Float16*)k16 + (size_t)kvh * 256u;
     for (unsigned c = 0; c < count; c += 8u) {
         __syncthreads(); // the previous step's readers are done
         if (tid < 8u) entry[tid] = c + tid < count ? tl[c + tid] : 0u;
@@ -17904,7 +17958,7 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_attention(
             const unsigned e = entry[key >> 2];
             const unsigned kp = (e & 0xFFFFu) * 4u + (key & 3u);
             h8 x = {};
-            if ((e >> 16) != 0u && kp <= last) x = *(const h8*)(kh + (size_t)kp * kv_stride + part * 8u);
+            if ((e >> 16) != 0u && kp <= last) x = src.key8(kp, kv_stride, kvh, part * 8u);
             *(h8*)&ks[key * KS + part * 8u] = x;
         }
         // V^T: a pair of blocks (one LDS group of 8 keys) and two dimensions per item.
@@ -17915,7 +17969,7 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_attention(
 #pragma unroll
             for (unsigned s = 0; s < 2u; ++s) {
                 const unsigned e = entry[2u * g + s], blk = e & 0xFFFFu;
-                x[s] = (e >> 16) != 0u ? *(const h8*)((const _Float16*)vb + (((size_t)blk * pc.kv_heads + kvh) * 256u + 2u * dp) * 4u) : (h8){};
+                x[s] = (e >> 16) != 0u ? src.value8(blk, pc.kv_heads, kvh, dp, kv_stride) : (h8){};
 #pragma unroll
                 for (unsigned k = 0; k < 4u; ++k) if (blk * 4u + k > last) { x[s][k] = 0; x[s][4u + k] = 0; }
             }
@@ -17986,8 +18040,30 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_attention(
         *(float4*)(dst + 16u * rr + 4u) = make_float4(o[rr][4] * factor, o[rr][5] * factor, o[rr][6] * factor, o[rr][7] * factor);
     }
 }
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_attention(
+    const float* __restrict__ q, const half* __restrict__ k16, const half* __restrict__ vb,
+    const unsigned* __restrict__ list, const unsigned* __restrict__ counts, const float* __restrict__ sinks,
+    float* __restrict__ out, QsaAttnPush pc) {
+    zinc_qsa_attention(q, ZincQsaStaged{ k16, vb }, list, counts, sinks, out, pc);
+}
+// Direct twins: keys and values straight from the layer's F32 or Q8 cache,
+// so sparse attention needs no staging copy of the whole context.
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_attention_f32kv(
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    const unsigned* __restrict__ list, const unsigned* __restrict__ counts, const float* __restrict__ sinks,
+    float* __restrict__ out, QsaAttnPush pc) {
+    zinc_qsa_attention(q, ZincQsaDirect<float>{ k, v }, list, counts, sinks, out, pc);
+}
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_attention_q8kv(
+    const float* __restrict__ q, const ZincKvQ8* __restrict__ k, const ZincKvQ8* __restrict__ v,
+    const unsigned* __restrict__ list, const unsigned* __restrict__ counts, const float* __restrict__ sinks,
+    float* __restrict__ out, QsaAttnPush pc) {
+    zinc_qsa_attention(q, ZincQsaDirect<ZincKvQ8>{ k, v }, list, counts, sinks, out, pc);
+}
 #elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
 extern "C" __global__ void qwen4_qsa_attention() {}
+extern "C" __global__ void qwen4_qsa_attention_f32kv() {}
+extern "C" __global__ void qwen4_qsa_attention_q8kv() {}
 #endif
 
 #ifdef ZINC_INTEL

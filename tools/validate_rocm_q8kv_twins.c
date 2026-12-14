@@ -15,6 +15,9 @@
 // then be the one nearer the exact product of scale and int8. Attention outputs
 // are also checked against double-precision CPU math and the F16 copies
 // against the decoded values, so a pair that is wrong the same way fails too.
+// Block-sparse prefill attention reads the cache itself by default
+// (qwen4_qsa_attention_f32kv and _q8kv): for each cache format it must give
+// the bytes qwen4_qsa_attention gives over that format's F16 staging.
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -27,9 +30,11 @@ typedef struct { float scale; signed char values[32]; } KvQ8;
 _Static_assert(sizeof(KvQ8) == 36, "Host KV block ABI");
 typedef struct { unsigned dimensions, base, rows; } KvBatch;
 typedef struct { unsigned hd, heads, kv_heads, seq, scale, sink; } AttnPush;
-typedef struct { unsigned hd, heads, kv_heads, seq, scale, sink, chunk, splits, row_block_keys, row_max_splits; } SplitPush;
+typedef struct { unsigned hd, heads, kv_heads, seq, scale, sink, chunk, splits, row_block_keys, row_max_splits, row0, list_stride; } SplitPush;
 typedef struct { unsigned hd, heads, kv_heads, rows, scale, sink, base, start, keys; } BlasPush;
 typedef struct { unsigned blocks, kv_heads; } StagePush;
+typedef struct { unsigned T, base, kpool, n_top, words, stride, use_mask; } TileListPush;
+typedef struct { unsigned T, base, heads, kv_heads, stride, scale, sink; } QsaAttnPush;
 
 static CudaCtx *ctx;
 static char *src;
@@ -161,7 +166,7 @@ static void same_bytes(const char *what, const float *a, const float *b, size_t 
         }
     }
     fprintf(stderr, "%s: %zu of %zu values differ, first at %zu, max abs diff %.3g\n", what, differ, bytes / 4, first, worst);
-    fail("Q8 kernel differs from its F32 twin");
+    fail("kernel differs from its twin");
 }
 
 static void close_value(double expected, float actual) {
@@ -267,7 +272,7 @@ static void split(unsigned seq, unsigned rows, unsigned list_keys) {
     }
     const unsigned keys = list_keys ? 4 * 2048 + 3 : seq + rows - 1;
     const unsigned splits = keys / 16 < 256 ? ceil_div(keys, 16) : 256;
-    SplitPush pc = {HD, HEADS, KV_HEADS, seq, 0, 0, ceil_div(keys, splits), splits, rows > 1 ? 16u : 0u, rows > 1 ? 256u : 0u};
+    SplitPush pc = {HD, HEADS, KV_HEADS, seq, 0, 0, ceil_div(keys, splits), splits, rows > 1 ? 16u : 0u, rows > 1 ? 256u : 0u, 0, 0};
     const size_t q_bytes = (size_t)rows * HEADS * HD * 4, part_bytes = (size_t)rows * HEADS * splits * (HD + 2) * 4;
     unsigned *list = list_keys ? key_list(list_keys) : NULL;
     float *q = random_rows(rows), *a = allocate(part_bytes), *b = allocate(part_bytes), *out = allocate(q_bytes);
@@ -382,6 +387,55 @@ static void stage(unsigned blocks) {
     cases++;
 }
 
+// Tokens base .. base + T - 1 of block-sparse prefill attention, their tile
+// lists made by qwen4_qsa_tile_list from random block selections of n_top
+// blocks: the staged attention and the direct one, per cache format.
+static void qsa_direct(unsigned base, unsigned T, unsigned n_top) {
+    static CudaPipe *list_pipe, *stage_f, *stage_q8, *staged, *direct_f, *direct_q8;
+    if (!list_pipe) {
+        list_pipe = pipeline("qwen4_qsa_tile_list");
+        stage_f = pipeline("qwen4_qsa_stage_kv");
+        stage_q8 = pipeline("qwen4_qsa_stage_kv_q8kv");
+        staged = pipeline("qwen4_qsa_attention");
+        direct_f = pipeline("qwen4_qsa_attention_f32kv");
+        direct_q8 = pipeline("qwen4_qsa_attention_q8kv");
+    }
+    if (base + T > POSITIONS) fail("QSA case past the cache");
+    const unsigned tiles = ceil_div(T, 16), blocks = ceil_div(base + T, 4), words = ceil_div(blocks, 32);
+    unsigned *mask = allocate((size_t)T * words * 4);
+    for (size_t i = 0; i < (size_t)T * words; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        mask[i] = rng & (rng >> 3); // about a quarter of the blocks
+    }
+    CudaBuf *mb = upload(mask, (size_t)T * words * 4), *lb = buffer((size_t)tiles * blocks * 4), *cb = buffer((size_t)tiles * 4);
+    TileListPush lp = {T, base, 4, n_top, words, blocks, 1};
+    run(list_pipe, tiles, 1, 1, (CudaBuf *[]){mb, lb, cb}, 3, &lp, sizeof lp, 0);
+    const size_t out_bytes = (size_t)T * HEADS * HD * 4, stage_bytes = (size_t)blocks * 4 * STRIDE * 2;
+    float *q = random_rows(T), *a = allocate(out_bytes), *b = allocate(out_bytes);
+    CudaBuf *qb = upload(q, out_bytes), *k16 = buffer(stage_bytes), *vb = buffer(stage_bytes);
+    QsaAttnPush ap = {T, base, HEADS, KV_HEADS, blocks, 0, 0};
+    StagePush sp = {blocks, KV_HEADS};
+    const unsigned stage_grid = ceil_div(blocks * KV_HEADS * 128, 256);
+    for (unsigned format = 0; format < 2; format++) {
+        CudaBuf *kc = format ? k8 : k32, *vc = format ? v8 : v32;
+        memset(a, 0, out_bytes);
+        CudaBuf *oa = upload(a, out_bytes), *ob = upload(a, out_bytes);
+        run(format ? stage_q8 : stage_f, stage_grid, 1, 1, (CudaBuf *[]){kc, vc, k16, vb}, 4, &sp, sizeof sp, 0);
+        run(staged, tiles, KV_HEADS, 1, (CudaBuf *[]){qb, k16, vb, lb, cb, sink_buf, oa}, 7, &ap, sizeof ap, 0);
+        run(format ? direct_q8 : direct_f, tiles, KV_HEADS, 1, (CudaBuf *[]){qb, kc, vc, lb, cb, sink_buf, ob}, 7, &ap, sizeof ap, 0);
+        download(oa, a, out_bytes);
+        download(ob, b, out_bytes);
+        same_bytes(format ? "qwen4_qsa_attention_q8kv" : "qwen4_qsa_attention_f32kv", a, b, out_bytes);
+        for (size_t i = 0; i < out_bytes / 4; i++) if (!isfinite(a[i])) fail("QSA attention output not finite");
+        cuda_free_buffer(oa); cuda_free_buffer(ob);
+        printf("PASS %s base=%u T=%u n_top=%u\n", format ? "qwen4_qsa_attention_q8kv" : "qwen4_qsa_attention_f32kv", base, T, n_top);
+        cases++;
+    }
+    cuda_free_buffer(mb); cuda_free_buffer(lb); cuda_free_buffer(cb);
+    cuda_free_buffer(qb); cuda_free_buffer(k16); cuda_free_buffer(vb);
+    free(mask); free(q); free(a); free(b);
+}
+
 int main(void) {
     src = source();
     ctx = cuda_init(0);
@@ -402,6 +456,9 @@ int main(void) {
     stage(1);
     stage(513);
     stage(POSITIONS / 4);
+    qsa_direct(0, 37, 512);
+    qsa_direct(2051, 2048, 512);
+    qsa_direct(POSITIONS - 2001, 2001, 64);
     printf("PASS %u Q8/F32 twin cases; %zu F16 copies one step nearer the exact value than the F32 twin's\n", cases, double_rounded);
     return 0;
 }

@@ -206,8 +206,13 @@ pub const Qsa = struct {
     /// (see qwen4_qsa_tile_list), and their counts.
     tile_list: CudaBuffer = no_buffer,
     tile_count: CudaBuffer = no_buffer,
-    /// F16 copy of the attending layer's cache for qwen4_qsa_attention, one
-    /// layer at a time: keys as cached, values transposed per block.
+    /// Whether qwen4_qsa_attention reads the layer's cache itself, converting
+    /// to F16 as qwen4_qsa_stage_kv does (ZINC_QSA_DIRECT_KV=0 stages it), so
+    /// no staging copy of the whole context is made or held.
+    direct: bool = true,
+    /// Without `direct`, the F16 copy of the attending layer's cache for
+    /// qwen4_qsa_attention, one layer at a time: keys as cached, values
+    /// transposed per block.
     stage_k: CudaBuffer = no_buffer,
     stage_v: CudaBuffer = no_buffer,
     /// Values per cache position (kv_heads * head_dim).
@@ -441,6 +446,9 @@ pub const State = struct {
     /// @param guard The forward pass's native init guard.
     /// @param src NUL-terminated kernel source shared with the forward pass.
     pub fn init(allocator: std.mem.Allocator, guard: anytype, model: *const loader.Model, src: [*:0]const u8, max_ctx: u32, kv_q8: bool) !State {
+        // Sparse attention reads the cache directly (Qsa.direct): staging it
+        // held 512 MiB at 256K and rewrote the whole context every chunk.
+        const qsa_direct = envOn("ZINC_QSA_DIRECT_KV");
         const layout = try qwen4.Layout.read(&model.gguf_file);
         const n = model.config.hidden_dim;
         const hn = layout.hc * n;
@@ -481,7 +489,7 @@ pub const State = struct {
             .qsa_score_wmma = try guard.createPipeline(src, "qwen4_qsa_score_wmma"),
             .qsa_score_lanes = try guard.createPipeline(src, "qwen4_qsa_score_lanes"),
             .qsa_tile_list = try guard.createPipeline(src, "qwen4_qsa_tile_list"),
-            .qsa_attention = try guard.createPipeline(src, "qwen4_qsa_attention"),
+            .qsa_attention = try guard.createPipeline(src, if (!qsa_direct) "qwen4_qsa_attention" else if (kv_q8) "qwen4_qsa_attention_q8kv" else "qwen4_qsa_attention_f32kv"),
             .qsa_stage_kv = try guard.createPipeline(src, if (kv_q8) "qwen4_qsa_stage_kv_q8kv" else "qwen4_qsa_stage_kv"),
         };
         const all_layers = model.config.n_layers + model.config.n_nextn_layers;
@@ -541,7 +549,7 @@ pub const State = struct {
             };
             adviseWillNeed(model, table);
         }
-        const qsa = try initQsa(allocator, guard, model, layout, max_ctx);
+        const qsa = try initQsa(allocator, guard, model, layout, max_ctx, qsa_direct);
         return .{
             .layout = layout,
             .n = n,
@@ -571,7 +579,7 @@ pub const State = struct {
 
     /// Resolve the indexer of every QSA layer and allocate its key caches,
     /// or return null when no position within `max_ctx` selects blocks.
-    fn initQsa(allocator: std.mem.Allocator, guard: anytype, model: *const loader.Model, layout: qwen4.Layout, max_ctx: u32) !?Qsa {
+    fn initQsa(allocator: std.mem.Allocator, guard: anytype, model: *const loader.Model, layout: qwen4.Layout, max_ctx: u32, direct: bool) !?Qsa {
         const kpool = layout.compress_ratio;
         // ZINC_QWEN4_QSA=0 attends to every key (a diagnostic, not the model).
         if (kpool == 0 or !envOn("ZINC_QWEN4_QSA")) return null;
@@ -637,6 +645,7 @@ pub const State = struct {
             log.info("QSA: decode and verify rows of {d} or more blocks ({d} tokens) split their selection over workgroups", .{ split_min_blocks, @as(u64, split_min_blocks) * kpool });
         }
         return .{
+            .direct = direct,
             .ws = ws,
             .ws_stride = ws_stride,
             .split_min_blocks = split_min_blocks,
@@ -698,6 +707,7 @@ pub const State = struct {
     /// whole context.
     pub fn sparseStagingBytes(self: *const State) usize {
         const qsa = if (self.qsa) |*q| q else return 0;
+        if (qsa.direct) return 0;
         return 2 * @as(usize, qsa.max_blocks) * qsa.kpool * qsa.kv_dim * 2;
     }
 
@@ -705,7 +715,7 @@ pub const State = struct {
     /// lists of the current token capacity.
     pub fn sparseAttentionReady(self: *const State) bool {
         const qsa = if (self.qsa) |*q| q else return false;
-        return sparseAttentionFits(qsa) and qsa.stage_k.handle != null and qsa.tile_list.handle != null;
+        return sparseAttentionFits(qsa) and (qsa.direct or qsa.stage_k.handle != null) and qsa.tile_list.handle != null;
     }
 
     /// Record the indexer of layer `L` for the `T` tokens at positions
@@ -822,11 +832,12 @@ pub const State = struct {
         cmd.dispatch(&self.pipes.qsa_select_rows, .{ t.n, 1, 1 }, .{ 256, 1, 1 }, &.{ &qsa.scores, &qsa.mask, &qsa.list }, &push, size, 0);
     }
 
-    /// F16 staging for the whole cache (once) and the tile lists of `T` tokens.
-    /// On failure it keeps what it had: staging made by an earlier call stays
-    /// for the next growth, and a half-made pair or tile list is freed.
+    /// F16 staging for the whole cache (once, unless `direct`) and the tile
+    /// lists of `T` tokens. On failure it keeps what it had: staging made by
+    /// an earlier call stays for the next growth, and a half-made pair or
+    /// tile list is freed.
     fn allocSparse(ctx: ?*shim.CudaCtx, qsa: *Qsa, T: u32) !void {
-        if (qsa.stage_k.handle == null) {
+        if (!qsa.direct and qsa.stage_k.handle == null) {
             const bytes = @as(usize, qsa.max_blocks) * qsa.kpool * qsa.kv_dim * 2;
             var k = try buffer.createBuffer(ctx, bytes);
             errdefer buffer.freeBuffer(&k);
@@ -853,15 +864,18 @@ pub const State = struct {
         const qsa = if (self.qsa) |*s| s else return false;
         if (!sparseAttentionFits(qsa) or qsa.cap < T or qsa.tile_list.handle == null) return false;
         if (shape.head_dim != 256 or shape.n_kv_head == 0 or shape.n_head != 8 * shape.n_kv_head) return false;
-        // Staging copies whole blocks, which must lie inside the cache.
-        if (qsa.stage_k.handle == null or qsa.kv_dim != shape.n_kv_head * shape.head_dim or base + T > qsa.max_blocks * qsa.kpool) return false;
+        // Attention (and staging) read whole blocks, which must lie inside the cache.
+        if ((!qsa.direct and qsa.stage_k.handle == null) or qsa.kv_dim != shape.n_kv_head * shape.head_dim or base + T > qsa.max_blocks * qsa.kpool) return false;
         const tiles = ceilDiv(T, 16);
-        const sp = QsaStagePush{ .blocks = ceilDiv(base + T, qsa.kpool), .kv_heads = shape.n_kv_head };
-        cmd.dispatch(&self.pipes.qsa_stage_kv, .{ ceilDiv(sp.blocks * sp.kv_heads * 128, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ k, v, &qsa.stage_k, &qsa.stage_v }, &sp, @sizeOf(QsaStagePush), 0);
+        if (!qsa.direct) {
+            const sp = QsaStagePush{ .blocks = ceilDiv(base + T, qsa.kpool), .kv_heads = shape.n_kv_head };
+            cmd.dispatch(&self.pipes.qsa_stage_kv, .{ ceilDiv(sp.blocks * sp.kv_heads * 128, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ k, v, &qsa.stage_k, &qsa.stage_v }, &sp, @sizeOf(QsaStagePush), 0);
+        }
         const lp = QsaTileListPush{ .T = T, .base = base, .kpool = qsa.kpool, .n_top = qsa.n_top, .words = qsa.words, .stride = qsa.max_blocks, .use_mask = @intFromBool(masked) };
         cmd.dispatch(&self.pipes.qsa_tile_list, .{ tiles, 1, 1 }, .{ 256, 1, 1 }, &.{ &qsa.mask, &qsa.tile_list, &qsa.tile_count }, &lp, @sizeOf(QsaTileListPush), 0);
         const ap = QsaAttnPush{ .T = T, .base = base, .heads = shape.n_head, .kv_heads = shape.n_kv_head, .stride = qsa.max_blocks, .scale = shape.scale_bits, .sink = shape.sink_offset };
-        cmd.dispatch(&self.pipes.qsa_attention, .{ tiles, shape.n_kv_head, 1 }, .{ 256, 1, 1 }, &.{ q, &qsa.stage_k, &qsa.stage_v, &qsa.tile_list, &qsa.tile_count, sinks, out }, &ap, @sizeOf(QsaAttnPush), 0);
+        const kv: [2]*const CudaBuffer = if (qsa.direct) .{ k, v } else .{ &qsa.stage_k, &qsa.stage_v };
+        cmd.dispatch(&self.pipes.qsa_attention, .{ tiles, shape.n_kv_head, 1 }, .{ 256, 1, 1 }, &.{ q, kv[0], kv[1], &qsa.tile_list, &qsa.tile_count, sinks, out }, &ap, @sizeOf(QsaAttnPush), 0);
         return true;
     }
 

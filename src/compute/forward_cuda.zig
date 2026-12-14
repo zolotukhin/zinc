@@ -9877,8 +9877,15 @@ fn aliasRow(buf: *const CudaBuffer, t: u32, width: u32) !CudaBuffer {
 }
 
 /// Say what to change when the scratch a long Qwen4 context requires (its
-/// prefill batch with sparse attention's F16 staging) cannot be allocated.
+/// prefill batch, with sparse attention's F16 staging under
+/// ZINC_QSA_DIRECT_KV=0) cannot be allocated.
 fn logSparseScratchDoesNotFit(state: *const qwen4_cuda.State, max_ctx: u32, free_mib: u64) void {
+    if (state.sparseStagingBytes() == 0) {
+        log.err("Qwen4's prefill scratch does not fit in the {d} MiB of device memory free ({d} MiB of it kept for run-time kernel loads) at {d} context tokens: pass a smaller -c", .{
+            free_mib, runtime_headroom / (1024 * 1024), max_ctx,
+        });
+        return;
+    }
     log.err("Qwen4's prefill scratch, with {d} MiB of block-sparse attention staging, does not fit in the {d} MiB of device memory free ({d} MiB of it kept for run-time kernel loads) at {d} context tokens: pass a smaller -c", .{
         state.sparseStagingBytes() / (1024 * 1024), free_mib, runtime_headroom / (1024 * 1024), max_ctx,
     });

@@ -1957,4 +1957,6 @@ test "every cache-reading attention pipeline is created by the KV format" {
     }) |choice| try expectContains(forward, choice);
     try expectContains(forward, "qwen4_cuda.State.init(allocator, &init_guard, model, src.ptr, max_ctx, kv_format == .q8)");
     try expectContains(@embedFile("compute/qwen4_cuda.zig"), "if (kv_q8) \"qwen4_qsa_stage_kv_q8kv\" else \"qwen4_qsa_stage_kv\"");
+    // Direct sparse attention reads the cache itself; the staged form reads F16 copies.
+    try expectContains(@embedFile("compute/qwen4_cuda.zig"), "if (!qsa_direct) \"qwen4_qsa_attention\" else if (kv_q8) \"qwen4_qsa_attention_q8kv\" else \"qwen4_qsa_attention_f32kv\"");
 }
