@@ -1314,7 +1314,7 @@ pub const MtpPerf = struct {
 };
 
 /// Most request slots Qwen4 serves at once.
-const q4_max_slots: u32 = 8;
+const q4_max_slots: u32 = kv_storage.qwen4_max_slots;
 
 /// Qwen4's per-sequence state for more than one request slot. Each backing
 /// buffer holds one region per slot, and `useQ4Slot` points the ordinary
@@ -1469,19 +1469,20 @@ const Q4RowViews = struct {
     }
 };
 
-/// Whether ZINC_QWEN4_SLOTS asks for Qwen4's slots to decode in one pass
-/// (`batched`) rather than one after another (`serial`). A test switch until
-/// Qwen4's serving policy chooses the pass itself.
+/// Whether Qwen4's request slots decode together in one pass, as they do
+/// unless ZINC_QWEN4_SLOTS=serial asks for one after another: the reference
+/// the pass is checked against, bit for bit.
 pub fn qwen4SlotsBatched(value: ?[]const u8) bool {
-    const v = value orelse return false;
-    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, v, " \t\r\n"), "batched");
+    const v = value orelse return true;
+    return !std.ascii.eqlIgnoreCase(std.mem.trim(u8, v, " \t\r\n"), "serial");
 }
 
-test "ZINC_QWEN4_SLOTS=batched ignores case and surrounding space" {
+test "Qwen4 slots decode together unless ZINC_QWEN4_SLOTS=serial" {
+    try std.testing.expect(qwen4SlotsBatched(null));
     try std.testing.expect(qwen4SlotsBatched("batched"));
     try std.testing.expect(qwen4SlotsBatched(" Batched\n"));
     try std.testing.expect(!qwen4SlotsBatched("serial"));
-    try std.testing.expect(!qwen4SlotsBatched(null));
+    try std.testing.expect(!qwen4SlotsBatched(" Serial\n"));
 }
 
 const PromptCache = struct {
@@ -3825,6 +3826,9 @@ pub const ForwardCuda = struct {
     }
 
     pub fn mtpEnabled(self: *const ForwardCuda) bool {
+        // Qwen4's drafting state holds one sequence; slots decode without it,
+        // and their prefills must not prime it (allocQ4Slots).
+        if (self.q4 != null and self.n_slots > 1) return false;
         return self.mtpSupported() and (self.mtp_execution_override orelse self.mtp_process_policy.default_enabled);
     }
 

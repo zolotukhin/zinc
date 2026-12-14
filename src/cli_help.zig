@@ -28,7 +28,8 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
         .level_zero => "  Device selection: set ZE_AFFINITY_MASK before starting ZINC; --device is ignored.\n",
     };
     // Only ROCm runs Qwen4 and Inkling natively; those get the catalog default
-    // context (main.zig nativeDefaultContextFor) and one slot (acceleratorSingleSlot).
+    // context (main.zig nativeDefaultContextFor) and one slot, unless Qwen4 is
+    // given --parallel 2 to 8 (main.zig nativeServePlan).
     // Vulkan sizes context to memory except Inkling's fixed default.
     const context_option = switch (backend) {
         .rocm =>
@@ -46,7 +47,8 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
     };
     const native_parallel_option = if (backend == .rocm)
         \\  --parallel <n>           Request slots (default: 4); supported models batch decode
-        \\                           Gemma MoE, Qwen4 and Inkling use one slot
+        \\                           Gemma MoE and Inkling use one slot; Qwen4 uses one
+        \\                           unless given 2 to 8, which share 98304 F32 tokens
         \\                           Single-slot MTP needs --parallel 1
         \\
     else
@@ -184,7 +186,10 @@ test "context and slot defaults match the models each backend runs" {
     const rocm = render(.rocm, false);
     try std.testing.expect(contains(rocm, "Context tokens per slot (default: 2048; 0 = default)\n"));
     try std.testing.expect(contains(rocm, "Managed Qwen4 defaults to 262144 tokens and Inkling to 4096\n"));
-    try std.testing.expect(contains(rocm, "Gemma MoE, Qwen4 and Inkling use one slot\n"));
+    try std.testing.expect(contains(rocm, "Gemma MoE and Inkling use one slot; Qwen4 uses one\n"));
+    // The help's number is the budget the slots share.
+    try std.testing.expectEqual(@as(u32, 98304), @import("compute/kv_storage.zig").qwen4_slot_budget);
+    try std.testing.expect(contains(rocm, "unless given 2 to 8, which share 98304 F32 tokens\n"));
     try std.testing.expect(!contains(rocm, "0 also uses 2048"));
 
     // CUDA loads neither Qwen4 nor Inkling, so its fixed default holds.

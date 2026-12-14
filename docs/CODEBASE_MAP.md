@@ -226,6 +226,7 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | Qwen4 QSA selection, single and split, vs a reference and the CPU | `tools/validate_rocm_qsa_select.c`                                                    |
 | Qwen4 hc up/mix kernels against a reference, decode and verify    | `tools/validate_rocm_hc_up_mix.c`                                                     |
 | Exact-prefix cache parity                                         | `tools/validate_rocm_prompt_cache.mjs`                                                |
+| Qwen4 request slots against one request, bit for bit              | `tools/validate_rocm_qwen4_slots.mjs`                                                 |
 | Model-specific projection pipeline selection                      | `src/compute/projection_specializations.zig`, `src/compute/dmmv.zig`                  |
 | Bounded Vulkan model uploads and byte-copy planning               | `src/model/loader.zig`, `src/vulkan/buffer.zig`, `src/gpu/upload_plan.zig`            |
 | CPU upload-copy fault injection                                   | `tools/vulkan_upload_copy_contract.zig`, `tools/upload_copy_contract.test.ts`         |

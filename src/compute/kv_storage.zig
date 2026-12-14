@@ -46,6 +46,16 @@ pub const Format = enum {
 /// contexts that fit it keep it.
 pub const qwen4_f32_max_context: u32 = 131072;
 
+/// F32 cache positions Qwen4's request slots share when `--parallel` asks for
+/// 2 to 8 of them: each slot gets this over N, rounded down to 4,096 (49,152
+/// tokens for 2, 24,576 for 4, 12,288 for 8). On the R9700, 2, 4 and 8 slots
+/// at those contexts hold 26.5 to 26.8 GiB, against 26.4 GiB for the default
+/// single 262,144-token slot with the Q8 cache.
+pub const qwen4_slot_budget: u32 = 98304;
+
+/// Most request slots Qwen4 serves (ForwardCuda.allocQ4Slots).
+pub const qwen4_max_slots: u32 = 8;
+
 test "KV accounting includes scales at full native context" {
     try std.testing.expectEqual(@as(usize, 4 * 1024 * 1024 * 1024), 32 * try Format.f32.bytes(32768, 1024));
     try std.testing.expectEqual(@as(usize, 32 * 1024 * 1024 * 1024), 32 * try Format.f32.bytes(262144, 1024));
