@@ -54,9 +54,12 @@ const QsaSelectSplitPush = extern struct { t0: u32, base: u32, kpool: u32, n_top
 /// fewer tokens per pass.
 const qsa_score_bytes: usize = 32 << 20;
 /// Fewest blocks (64K tokens) for which ROCm splits a decode or verify row's
-/// selection over several workgroups (Qsa.split_min_blocks). On the R9700 the
-/// split's four launches break even with the single kernel near 12,288 blocks
-/// (tools/validate_rocm_qsa_select.c).
+/// selection over several workgroups (Qsa.split_min_blocks). The split costs
+/// four launches and the last workgroups' serial steps, about 29 us however
+/// short the row; the single kernel grows with the row. On the R9700 they
+/// break even near 12,288 blocks (48K tokens), and at 16,384 the split is
+/// 1.23x; the margin keeps rows near break-even, where launch gaps in a real
+/// decode can tip it, on the single kernel (tools/validate_rocm_qsa_select.c).
 const default_split_min_blocks: u32 = 16384;
 
 /// Largest token count that takes the fused lo/up/mix kernel; wider batches
