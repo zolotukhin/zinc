@@ -3558,9 +3558,10 @@ extern "C" __global__ void attention_split_list_q8kv(const float* q, const ZincK
 
 // Merge the split partials of each query head (grid = n_heads, block = 256,
 // splits <= 256) and apply the sink like naive_attention. Row r's partials
-// and output.
+// and output; with `gate`, each output times sigmoid of row r's gate, as
+// sigmoid_mul would multiply the stored value.
 __device__ __forceinline__ void zinc_attention_split_combine(const float* part, const float* sinks, float* out,
-                                                             AttnSplitPush pc, const unsigned r) {
+                                                             AttnSplitPush pc, const unsigned r, const float* gate = nullptr) {
     __shared__ float s_w[256], s_l[256];
     unsigned used;
     zinc_attention_split_row(pc, r, used);
@@ -3599,11 +3600,24 @@ __device__ __forceinline__ void zinc_attention_split_combine(const float* part, 
         rescale = sum > 0.0f ? expf(m - sm) : 0.0f;
         total = sum * rescale + expf(sink - sm);
     }
-    out[(size_t)head * hd + tid] = total > 0.0f ? acc * rescale / total : 0.0f;
+    float y = total > 0.0f ? acc * rescale / total : 0.0f;
+    if (gate) {
+        const float g = gate[((size_t)r * pc.n_heads + head) * hd + tid];
+        y = y * (1.0f / (1.0f + expf(-g)));
+    }
+    out[(size_t)head * hd + tid] = y;
 }
 
 extern "C" __global__ void attention_split_combine(const float* part, const float* sinks, float* out, AttnSplitPush pc) {
     zinc_attention_split_combine(part, sinks, out, pc, pc.row0 + blockIdx.y);
+}
+// attention_split_combine and then sigmoid_mul(out, gate) in one launch: each
+// output is the combine's value times sigmoid_mul's 1 / (1 + exp(-g)) of its
+// gate, the same floats, so it matches the two launches bit for bit. Qwen4
+// decode gates its attention this way. Arguments: part, sinks, gate, out.
+extern "C" __global__ void attention_split_combine_gate(const float* part, const float* sinks, const float* gate, float* out,
+                                                        AttnSplitPush pc) {
+    zinc_attention_split_combine(part, sinks, out, pc, pc.row0 + blockIdx.y, gate);
 }
 
 // Qwen4's slot rows (S2/S3 of the launch plan): split attention over a QSA
