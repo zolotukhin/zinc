@@ -16960,6 +16960,89 @@ extern "C" __global__ void qwen4_qsa_score(const float* q, const half* pooled, f
     }
 }
 
+// qwen4_qsa_score for up to 16 tokens in one launch, one lane per pooled
+// block: a lane reads its block's 128 keys once for all its tokens, where
+// qwen4_qsa_score spends a warp per block and token and exchanges lanes to
+// sum. Each lane forms the 32 four-value partial dot products of
+// qwen4_qsa_score's 32 lanes, with the same expression, and adds them in the
+// tree of its xor butterfly: lanes 16 apart first, then 8, 4, 2 and 1, which
+// is a pairwise sum of the partials taken in bit-reversed lane order. So every
+// score is bit-identical to qwen4_qsa_score's. Token tl (0 <= tl < rows) is
+// position base + t0 + tl and scores the blocks before it, as there.
+// grid = (ceil(blocks of the last token / 256), groups), block 256: grid row y
+// scores tokens y, y + groups, ... (more groups spread a short context's
+// tokens over more of the GPU; one group reads the keys once). heads <= 4,
+// rows <= 16.
+struct QsaScoreLanesPush { unsigned t0, base, heads, stride, kpool, n_top; float scale; unsigned rows; };
+
+// Add leaf J of 32 (in order) to a pairwise sum held in s[0..4]; after leaf
+// 31, s[5] is the balanced-tree total. Each completed subtree is added to
+// the one before it, as the butterfly's lanes add their partners.
+template <int J> __device__ __forceinline__ void zinc_tree32_push(float (&s)[6], float v) {
+    if constexpr (!(J & 1)) s[0] = v;
+    else if constexpr (!(J & 2)) s[1] = s[0] + v;
+    else if constexpr (!(J & 4)) s[2] = s[1] + (s[0] + v);
+    else if constexpr (!(J & 8)) s[3] = s[2] + (s[1] + (s[0] + v));
+    else if constexpr (!(J & 16)) s[4] = s[3] + (s[2] + (s[1] + (s[0] + v)));
+    else s[5] = s[4] + (s[3] + (s[2] + (s[1] + (s[0] + v))));
+}
+
+// The queries are the same for every lane: on ROCm read them as constants,
+// with scalar loads, instead of staging them through shared memory.
+#ifdef ZINC_ROCM
+typedef const __attribute__((address_space(4))) float* ZincQsaQ;
+#else
+typedef const float* ZincQsaQ;
+#endif
+
+// Leaves J .. 31 of one token's dot products with one block's keys kw; qt
+// is the token's queries, heads x 128.
+template <int J> struct ZincQsaLanesLeaf {
+    static __device__ __forceinline__ void run(float (&s)[4][6], ZincQsaQ qt, const uint4 (&kw)[16], unsigned heads) {
+        // Leaf J is qwen4_qsa_score's lane C: keys 4C .. 4C + 3.
+        constexpr int C = ((J & 1) << 4) | ((J & 2) << 2) | (J & 4) | ((J & 8) >> 2) | ((J & 16) >> 4);
+        const unsigned lo = (C & 1) ? kw[C >> 1].z : kw[C >> 1].x, hi = (C & 1) ? kw[C >> 1].w : kw[C >> 1].y;
+        const float k0 = zinc_half_to_float((unsigned short)lo), k1 = zinc_half_to_float((unsigned short)(lo >> 16));
+        const float k2 = zinc_half_to_float((unsigned short)hi), k3 = zinc_half_to_float((unsigned short)(hi >> 16));
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            if (h < (int)heads) {
+                ZincQsaQ qh = qt + h * 128u + C * 4;
+                zinc_tree32_push<J>(s[h], qh[0] * k0 + qh[1] * k1 + qh[2] * k2 + qh[3] * k3);
+            }
+        }
+        ZincQsaLanesLeaf<J + 1>::run(s, qt, kw, heads);
+    }
+};
+template <> struct ZincQsaLanesLeaf<32> {
+    static __device__ __forceinline__ void run(float (&)[4][6], ZincQsaQ, const uint4 (&)[16], unsigned) {}
+};
+
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_score_lanes(const float* __restrict__ q, const half* __restrict__ pooled, float* __restrict__ scores, QsaScoreLanesPush pc) {
+    const unsigned groups = gridDim.y, y = blockIdx.y;
+    const unsigned nv_last = (pc.base + pc.t0 + pc.rows) / pc.kpool;
+    if (y >= pc.rows || nv_last <= pc.n_top || blockIdx.x * 256u >= nv_last) return;
+    const unsigned qn = pc.heads * 128u, n = (pc.rows - y + groups - 1u) / groups;
+    const ZincQsaQ qs = (ZincQsaQ)(q + (size_t)(pc.t0 + y) * qn);
+    const unsigned g = blockIdx.x * 256u + threadIdx.x;
+    if (g >= nv_last) return;
+    const uint4* kp = (const uint4*)(pooled + (size_t)g * 128u);
+    uint4 kw[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) kw[i] = kp[i];
+    for (unsigned k = 0; k < n; ++k) {
+        const unsigned tl = y + k * groups, nv = (pc.base + pc.t0 + tl + 1u) / pc.kpool;
+        if (nv <= pc.n_top || g >= nv) continue;
+        float s[4][6];
+        ZincQsaLanesLeaf<0>::run(s, qs + k * groups * qn, kw, pc.heads);
+        float sum = 0.0f;
+        #pragma unroll
+        for (int h = 0; h < 4; ++h)
+            if (h < (int)pc.heads) sum += fmaxf(s[h][5], 0.0f);
+        scores[(size_t)tl * pc.stride + g] = sum * pc.scale;
+    }
+}
+
 // qwen4_qsa_score with gfx12 F16 WMMA: a block scores 128 blocks (16 per wave)
 // for 16 tokens. Each query value is split into F16 high and low halves, both
 // multiplied with the F16 pooled keys and accumulated in F32, so a score keeps

@@ -44,6 +44,7 @@ const QsaQPush = extern struct { dim: u32, base: u32, rope_half: u32, eps: f32 }
 const QsaScorePush = extern struct { t0: u32, base: u32, heads: u32, stride: u32, kpool: u32, n_top: u32, scale: f32 };
 /// Byte-match the kernels.cu push structs of the same names.
 const QsaScoreWmmaPush = extern struct { t0: u32, base: u32, heads: u32, stride: u32, kpool: u32, n_top: u32, scale: f32, rows: u32 };
+const QsaScoreLanesPush = extern struct { t0: u32, base: u32, heads: u32, stride: u32, kpool: u32, n_top: u32, scale: f32, rows: u32 };
 const QsaTileListPush = extern struct { T: u32, base: u32, kpool: u32, n_top: u32, words: u32, stride: u32, use_mask: u32 };
 const QsaAttnPush = extern struct { T: u32, base: u32, heads: u32, kv_heads: u32, stride: u32, scale: u32, sink: u32 };
 const QsaStagePush = extern struct { blocks: u32, kv_heads: u32 };
@@ -53,6 +54,26 @@ const QsaSelectSplitPush = extern struct { t0: u32, base: u32, kpool: u32, n_top
 /// Bound on the block scores one selection pass holds; longer contexts score
 /// fewer tokens per pass.
 const qsa_score_bytes: usize = 32 << 20;
+/// qwen4_qsa_score_lanes scores a decode or verify pass from 2,048 pooled
+/// blocks (8K tokens) when tokens x blocks is at least 8,192 (one token from
+/// 32K, two from 16K, four from 8K). Below that the per-token kernel's ~5 to
+/// 7 us beats the lane kernel's ~9 us floor; above it the per-token kernel
+/// grows with tokens x blocks (R9700, tools/validate_rocm_qsa_score_lanes.c).
+/// ZINC_QSA_SCORE_LANES=0 keeps the per-token kernel everywhere.
+const qsa_lanes_min_blocks: u32 = 2048;
+const qsa_lanes_min_work: u32 = 8192;
+/// From this many pooled blocks each lane-kernel workgroup scores two
+/// tokens, reading its keys once for both; below it, one token, so a short
+/// context's tokens spread over more of the GPU.
+const qsa_lanes_pair_blocks: u32 = 128 * 256;
+
+/// The lane kernel's grid rows (token groups) for `rows` tokens whose last
+/// scores `blocks` pooled blocks, or null when the per-token kernel is used.
+fn qsaLanesGroups(rows: u32, blocks: u32) ?u32 {
+    if (rows == 0 or rows > 16) return null;
+    if (blocks < qsa_lanes_min_blocks or rows * blocks < qsa_lanes_min_work) return null;
+    return if (blocks >= qsa_lanes_pair_blocks) ceilDiv(rows, 2) else rows;
+}
 /// Fewest blocks (64K tokens) for which ROCm splits a decode or verify row's
 /// selection over several workgroups (Qsa.split_min_blocks). The split costs
 /// four launches and the last workgroups' serial steps, about 29 us however
@@ -99,6 +120,7 @@ const Pipes = struct {
     qsa_select_hist: CudaPipeline,
     qsa_select_mask: CudaPipeline,
     qsa_score_wmma: CudaPipeline,
+    qsa_score_lanes: CudaPipeline,
     qsa_tile_list: CudaPipeline,
     qsa_attention: CudaPipeline,
     qsa_stage_kv: CudaPipeline,
@@ -417,6 +439,7 @@ pub const State = struct {
             .qsa_select_hist = try guard.createPipeline(src, "qwen4_qsa_select_hist"),
             .qsa_select_mask = try guard.createPipeline(src, "qwen4_qsa_select_mask"),
             .qsa_score_wmma = try guard.createPipeline(src, "qwen4_qsa_score_wmma"),
+            .qsa_score_lanes = try guard.createPipeline(src, "qwen4_qsa_score_lanes"),
             .qsa_tile_list = try guard.createPipeline(src, "qwen4_qsa_tile_list"),
             .qsa_attention = try guard.createPipeline(src, "qwen4_qsa_attention"),
             .qsa_stage_kv = try guard.createPipeline(src, if (kv_q8) "qwen4_qsa_stage_kv_q8kv" else "qwen4_qsa_stage_kv"),
@@ -674,11 +697,17 @@ pub const State = struct {
         while (t0 < T) : (t0 += qsa.score_rows) {
             const rows = @min(qsa.score_rows, T - t0);
             const blocks = (base + t0 + rows) / qsa.kpool;
-            // WMMA scores 16 tokens per tile: prefill chunks only, decode and
-            // verify keep the per-token kernel.
+            // WMMA scores 16 tokens per tile: prefill chunks only. Decode and
+            // verify at longer contexts take qwen4_qsa_score_lanes, a lane per
+            // block that reads its keys once for several tokens; its scores
+            // are the per-token kernel's, bit for bit.
+            const lanes_groups = if (is_rocm and rows < 16) qsaLanesGroups(rows, blocks) else null;
             if (is_rocm and rows >= 16 and envOn("ZINC_QSA_SCORE_WMMA")) {
                 const sp = QsaScoreWmmaPush{ .t0 = t0, .base = base, .heads = qsa.heads, .stride = qsa.max_blocks, .kpool = qsa.kpool, .n_top = qsa.n_top, .scale = scale, .rows = rows };
                 cmd.dispatch(&self.pipes.qsa_score_wmma, .{ ceilDiv(blocks, 128), ceilDiv(rows, 16), 1 }, .{ 256, 1, 1 }, &.{ &qsa.q, &ql.pooled, &qsa.scores }, &sp, @sizeOf(QsaScoreWmmaPush), 0);
+            } else if (lanes_groups != null and envOn("ZINC_QSA_SCORE_LANES")) {
+                const sp = QsaScoreLanesPush{ .t0 = t0, .base = base, .heads = qsa.heads, .stride = qsa.max_blocks, .kpool = qsa.kpool, .n_top = qsa.n_top, .scale = scale, .rows = rows };
+                cmd.dispatch(&self.pipes.qsa_score_lanes, .{ ceilDiv(blocks, 256), lanes_groups.?, 1 }, .{ 256, 1, 1 }, &.{ &qsa.q, &ql.pooled, &qsa.scores }, &sp, @sizeOf(QsaScoreLanesPush), 0);
             } else {
                 const sp = QsaScorePush{ .t0 = t0, .base = base, .heads = qsa.heads, .stride = qsa.max_blocks, .kpool = qsa.kpool, .n_top = qsa.n_top, .scale = scale };
                 cmd.dispatch(&self.pipes.qsa_score, .{ ceilDiv(blocks, 32), rows, 1 }, .{ 256, 1, 1 }, &.{ &qsa.q, &ql.pooled, &qsa.scores }, &sp, @sizeOf(QsaScorePush), 0);
