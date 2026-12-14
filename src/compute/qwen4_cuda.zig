@@ -54,12 +54,15 @@ const QsaSelectSplitPush = extern struct { t0: u32, base: u32, kpool: u32, n_top
 /// Bound on the block scores one selection pass holds; longer contexts score
 /// fewer tokens per pass.
 const qsa_score_bytes: usize = 32 << 20;
-/// qwen4_qsa_score_lanes scores a decode or verify pass from 2,048 pooled
-/// blocks (8K tokens) when tokens x blocks is at least 7,168 (one token from
-/// 28K, two from 14K, four from 8K). Below that the per-token kernel's ~5 to
+/// qwen4_qsa_score_lanes scores a verify pass of 2 to 15 tokens from 2,048
+/// pooled blocks (8K tokens) when tokens x blocks is at least 7,168 (two
+/// tokens from 14K, four from 8K). Below that the per-token kernel's ~5 to
 /// 7 us beats the lane kernel's ~9 us floor; above it the per-token kernel
 /// grows with tokens x blocks (R9700, tools/validate_rocm_qsa_score_lanes.c).
-/// ZINC_QSA_SCORE_LANES=0 keeps the per-token kernel everywhere.
+/// A single decode token keeps the per-token kernel: its keys come from DRAM,
+/// where the lane kernel's one read of them is no faster, and plain decode at
+/// 239K measured 0.3% slower with it. ZINC_QSA_SCORE_LANES=0 keeps the
+/// per-token kernel everywhere.
 const qsa_lanes_min_blocks: u32 = 2048;
 const qsa_lanes_min_work: u32 = 7168;
 /// From this many pooled blocks each lane-kernel workgroup scores two
@@ -70,7 +73,7 @@ const qsa_lanes_pair_blocks: u32 = 128 * 256;
 /// The lane kernel's grid rows (token groups) for `rows` tokens whose last
 /// scores `blocks` pooled blocks, or null when the per-token kernel is used.
 fn qsaLanesGroups(rows: u32, blocks: u32) ?u32 {
-    if (rows == 0 or rows > 16) return null;
+    if (rows < 2 or rows > 16) return null;
     if (blocks < qsa_lanes_min_blocks or rows * blocks < qsa_lanes_min_work) return null;
     return if (blocks >= qsa_lanes_pair_blocks) ceilDiv(rows, 2) else rows;
 }
@@ -697,10 +700,10 @@ pub const State = struct {
         while (t0 < T) : (t0 += qsa.score_rows) {
             const rows = @min(qsa.score_rows, T - t0);
             const blocks = (base + t0 + rows) / qsa.kpool;
-            // WMMA scores 16 tokens per tile: prefill chunks only. Decode and
-            // verify at longer contexts take qwen4_qsa_score_lanes, a lane per
-            // block that reads its keys once for several tokens; its scores
-            // are the per-token kernel's, bit for bit.
+            // WMMA scores 16 tokens per tile: prefill chunks only. Verifies at
+            // longer contexts take qwen4_qsa_score_lanes, a lane per block that
+            // reads its keys once for several tokens; its scores are the
+            // per-token kernel's, bit for bit.
             const lanes_groups = if (is_rocm and rows < 16) qsaLanesGroups(rows, blocks) else null;
             if (is_rocm and rows >= 16 and envOn("ZINC_QSA_SCORE_WMMA")) {
                 const sp = QsaScoreWmmaPush{ .t0 = t0, .base = base, .heads = qsa.heads, .stride = qsa.max_blocks, .kpool = qsa.kpool, .n_top = qsa.n_top, .scale = scale, .rows = rows };

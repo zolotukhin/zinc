@@ -81,7 +81,7 @@ static CudaBuf *g_pooled[2];
 // qwen4_cuda.zig's qsaLanesGroups: the lane kernel's token groups, or 0 where
 // the per-token kernel is used.
 static unsigned lanes_groups(unsigned rows, unsigned blocks) {
-    if (rows == 0 || rows > 16) return 0;
+    if (rows < 2 || rows > 16) return 0;
     if (blocks < 2048u || rows * blocks < 7168u) return 0;
     return blocks >= 128u * 256u ? (rows + 1) / 2 : rows;
 }
