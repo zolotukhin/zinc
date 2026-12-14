@@ -1676,6 +1676,9 @@ pub const ForwardCuda = struct {
     /// (attention_split_combine_gate) instead of a sigmoid_mul launch;
     /// ZINC_COMBINE_GATE=0 keeps the launch. Read once at init.
     use_combine_gate: bool = true,
+    /// Qwen4 decode's Q8_0 Q, K and V projections in one dmmv_multi4 launch;
+    /// ZINC_QKV_MULTI=0 keeps three. Read once at init.
+    use_qkv_multi: bool = true,
     use_rocm_rms_q8: bool = false,
     lightweight_rocm_commands: bool = false,
     // async decode command ring (dense path): commitAsync'd layer commands are
@@ -2495,6 +2498,7 @@ pub const ForwardCuda = struct {
         self.use_mtp_fused_attn = envFlag("ZINC_MTP_FUSED_ATTN", true);
         self.use_ssm_rows = envFlag("ZINC_SSM_ROWS", true);
         self.use_combine_gate = envFlag("ZINC_COMBINE_GATE", true);
+        self.use_qkv_multi = envFlag("ZINC_QKV_MULTI", true);
 
         // GPU-side embed: enable only when token_embd.weight is Q4_K and the row
         // length is a whole number of 256-superblocks (always true for these
@@ -8293,12 +8297,22 @@ pub const ForwardCuda = struct {
         // per head as [Q(head_dim) | gate(head_dim)] interleaved across heads
         // ([Q0,g0,Q1,g1,...]). Project the full 2*q_dim, then deinterleave into
         // contiguous q_buf (the Q halves) and gate_buf (the gate halves).
-        self.dmmvPreparedQ8Dispatch(&cmd, wq, &self.norm_buf, &self.qfull_buf, 2 * d.q_dim, d.n_embd, 0, 0, norm_q8_ready);
-        if (self.use_fused_q4_pairs and wk.info.type_ == .q4_k and wv.info.type_ == .q4_k) {
-            self.dmmvQ4PairDispatch(&cmd, &wk.gpu_buffer, &wv.gpu_buffer, &self.norm_buf, &self.k_buf, &self.v_buf, d.kv_dim, d.kv_dim, d.n_embd, norm_q8_ready);
+        // Qwen4's Q8_0 Q, K and V in one launch: dmmv_multi4's Q8_0 rows are
+        // dmmv_q8_0_fast's at 64 threads, the launch each would take alone
+        // (dmmvDispatch), bit for bit.
+        const qkv_multi = self.use_qkv_multi and self.q4 != null and !norm_q8_ready and wq.info.type_ == .q8_0 and
+            wk.info.type_ == .q8_0 and wv.info.type_ == .q8_0 and d.n_embd % 32 == 0;
+        if (qkv_multi) {
+            const mp = DmmvMultiPush{ .K = d.n_embd, .rows = .{ 2 * d.q_dim, d.kv_dim, d.kv_dim, 0 }, .types = .{ 0, 0, 0, 0 } };
+            cmd.dispatch(&self.pipes.dmmv_multi4, .{ 2 * d.q_dim + 2 * d.kv_dim, 1, 1 }, .{ dmmv_fast_block, 1, 1 }, &.{ &wq.gpu_buffer, &wk.gpu_buffer, &wv.gpu_buffer, &wv.gpu_buffer, &self.norm_buf, &self.qfull_buf, &self.k_buf, &self.v_buf, &self.v_buf }, &mp, @sizeOf(DmmvMultiPush), 0);
         } else {
-            self.dmmvPreparedQ8Dispatch(&cmd, wk, &self.norm_buf, &self.k_buf, d.kv_dim, d.n_embd, 0, 0, norm_q8_ready);
-            self.dmmvPreparedQ8Dispatch(&cmd, wv, &self.norm_buf, &self.v_buf, d.kv_dim, d.n_embd, 0, 0, norm_q8_ready);
+            self.dmmvPreparedQ8Dispatch(&cmd, wq, &self.norm_buf, &self.qfull_buf, 2 * d.q_dim, d.n_embd, 0, 0, norm_q8_ready);
+            if (self.use_fused_q4_pairs and wk.info.type_ == .q4_k and wv.info.type_ == .q4_k) {
+                self.dmmvQ4PairDispatch(&cmd, &wk.gpu_buffer, &wv.gpu_buffer, &self.norm_buf, &self.k_buf, &self.v_buf, d.kv_dim, d.kv_dim, d.n_embd, norm_q8_ready);
+            } else {
+                self.dmmvPreparedQ8Dispatch(&cmd, wk, &self.norm_buf, &self.k_buf, d.kv_dim, d.n_embd, 0, 0, norm_q8_ready);
+                self.dmmvPreparedQ8Dispatch(&cmd, wv, &self.norm_buf, &self.v_buf, d.kv_dim, d.n_embd, 0, 0, norm_q8_ready);
+            }
         }
         // gate: attn_out *= sigmoid(gate), in a split attention's combine
         // unless the O projection takes it quantized with the gate.
