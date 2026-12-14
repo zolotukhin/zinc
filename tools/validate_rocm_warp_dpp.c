@@ -5,6 +5,7 @@
 //   src/rocm/rocm_shim.c -L/opt/rocm/lib -Wl,-rpath,/opt/rocm/lib \
 //   -lamdhip64 -lhiprtc -lhipblas -lm -o /tmp/validate-rocm-warp-dpp
 // ROCR_VISIBLE_DEVICES=<device> /tmp/validate-rocm-warp-dpp /tmp/zinc-dpp-reference.cu
+// ROCR_VISIBLE_DEVICES=<device> /tmp/validate-rocm-warp-dpp --trap-test
 //
 // Warp exchanges through DPP and v_permlanex16 instead of ds_bpermute must
 // not change a bit. This runs kernels of each shape from the reference source
@@ -16,8 +17,13 @@
 // Q8 caches (sums and maxima). Kernels on the generic zinc_warp_reduce_sum,
 // which keeps its shuffles, are checked to be unchanged: qwen4_hc_up_mix,
 // dmmv_q8_0_fast at 64 threads, kv_cache_write_q8 and rms_norm. Every word
-// of every buffer, in-place ones and guards included, must match. Then it
-// times both.
+// of every buffer, in-place ones and guards included, must match. This tree
+// runs twice: as built, and with -DZINC_DPP_CHECK, which traps at any lane
+// exchange through DPP or v_readlane that runs with an inactive lane. Then it
+// times the reference and the plain build. With --trap-test instead, it
+// shows that check fires: dmmv_bf16 at 48 threads (a half-empty second warp)
+// must fail to launch in the ZINC_DPP_CHECK build. Run it as its own process,
+// since a trapped launch can leave the device unusable to that process.
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -67,6 +73,9 @@ static float normal(void) {
     const float u1 = ((rnd() >> 8) + 0.5f) / 16777216.0f, u2 = ((rnd() >> 8) + 0.5f) / 16777216.0f;
     return sqrtf(-2.0f * logf(u1)) * cosf(6.2831853f * u2);
 }
+// F16 bits of f, rounded to nearest even. Only for the small normal values
+// the cases use (|f| between 2^-14 and 65504): it flushes smaller ones to zero
+// and does not saturate larger ones.
 static uint16_t to_f16(float f) {
     uint32_t u; memcpy(&u, &f, 4);
     const uint16_t sign = (uint16_t)((u >> 16) & 0x8000u);
@@ -151,10 +160,13 @@ typedef struct {
     int timed;
 } Case;
 
-typedef struct { CudaCtx *ctx; const char *src; const char *names[64]; CudaPipe *pipes[64]; unsigned n; } Side;
+typedef struct {
+    CudaCtx *ctx; const char *src; const char **opts; unsigned n_opts;
+    const char *names[64]; CudaPipe *pipes[64]; unsigned n;
+} Side;
 static CudaPipe *pipe_for(Side *s, const char *name) {
     for (unsigned i = 0; i < s->n; i++) if (!strcmp(s->names[i], name)) return s->pipes[i];
-    CudaPipe *p = cuda_create_pipeline(s->ctx, s->src, name, NULL, 0);
+    CudaPipe *p = cuda_create_pipeline(s->ctx, s->src, name, s->opts, s->n_opts);
     if (!p || s->n == 64) fail(name);
     s->names[s->n] = name; s->pipes[s->n++] = p;
     return p;
@@ -178,7 +190,10 @@ static double run(Side *s, const Case *c, unsigned char **out, unsigned times) {
         for (unsigned i = 0; i < times; i++) cuda_dispatch(cmd, p, c->grid, block, b, c->nargs, c->push, c->psize, 0);
         cuda_commit_and_wait(cmd);
         clock_gettime(CLOCK_MONOTONIC, &z);
-        if (*cuda_last_error()) fail("launch");
+        if (*cuda_last_error()) {
+            fprintf(stderr, "%s%s\n", c->what, s->n_opts ? " (ZINC_DPP_CHECK build: a lane exchange ran with inactive lanes?)" : "");
+            fail("launch");
+        }
         const double per = ((z.tv_sec - a.tv_sec) * 1e6 + (z.tv_nsec - a.tv_nsec) / 1e3) / times;
         if ((k > 0 || times == 1) && per < best) best = per; // the first of four warms up
     }
@@ -326,28 +341,65 @@ static void build_cases(void) {
     }
 }
 
+// dmmv_bf16 at 48 threads in the ZINC_DPP_CHECK build: its block sum then
+// exchanges lanes with 16 of the second warp's 32 lanes inactive.
+static int trap_test(void) {
+    static const char *check[] = {"-DZINC_DPP_CHECK"};
+    CudaCtx *ctx = cuda_init(0);
+    if (!ctx) fail("GPU init");
+    CudaPipe *p = cuda_create_pipeline(ctx, source("src/shaders/cuda/kernels.cu"), "dmmv_bf16", check, 1);
+    if (!p) fail("dmmv_bf16");
+    const unsigned M = 64, K = 2048;
+    DmmvPush pc = {M, K, 0, 0, 0, 0};
+    size_t bytes[3];
+    void *data[3] = {bf16((size_t)M * K, &bytes[0]), floats(K, 1.0f, &bytes[1]), guards(M, &bytes[2])};
+    CudaBuf *b[3];
+    for (int i = 0; i < 3; i++) {
+        if (!(b[i] = cuda_create_buffer(ctx, bytes[i]))) fail("device allocation");
+        cuda_upload(ctx, b[i], data[i], bytes[i]);
+    }
+    unsigned grid[3] = {M, 1, 1}, block[3] = {48, 1, 1};
+    CudaCmd *cmd = cuda_begin_command(ctx);
+    cuda_dispatch(cmd, p, grid, block, b, 3, &pc, sizeof pc, 0);
+    cuda_commit_and_wait(cmd);
+    if (!*cuda_last_error()) {
+        printf("TRAP_TEST FAIL: a 48-thread dmmv_bf16 ran to completion in the ZINC_DPP_CHECK build\n");
+        return 1;
+    }
+    printf("TRAP_TEST PASS: the ZINC_DPP_CHECK build stopped a partial-warp exchange (%s)\n", cuda_last_error());
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    if (argc != 2) { fprintf(stderr, "Pass the reference kernel source path.\n"); return 2; }
-    Side ref = {cuda_init(0), source(argv[1]), {0}, {0}, 0}, cur = {cuda_init(0), source("src/shaders/cuda/kernels.cu"), {0}, {0}, 0};
-    if (!ref.ctx || !cur.ctx) fail("GPU init");
+    if (argc == 2 && !strcmp(argv[1], "--trap-test")) return trap_test();
+    if (argc != 2) { fprintf(stderr, "Pass the reference kernel source path, or --trap-test.\n"); return 2; }
+    static const char *check[] = {"-DZINC_DPP_CHECK"};
+    char *src = source("src/shaders/cuda/kernels.cu");
+    Side ref = {.ctx = cuda_init(0), .src = source(argv[1])}, cur = {.ctx = cuda_init(0), .src = src},
+         chk = {.ctx = cuda_init(0), .src = src, .opts = check, .n_opts = 1};
+    if (!ref.ctx || !cur.ctx || !chk.ctx) fail("GPU init");
     build_cases();
     for (unsigned i = 0; i < ncases; i++) {
         const Case *c = &cases[i];
-        unsigned char *a[MAX_ARGS], *b[MAX_ARGS];
-        for (unsigned k = 0; k < c->nargs; k++) { a[k] = host(c->bytes[k]); b[k] = host(c->bytes[k]); }
+        unsigned char *a[MAX_ARGS], *b[MAX_ARGS], *d[MAX_ARGS];
+        for (unsigned k = 0; k < c->nargs; k++) { a[k] = host(c->bytes[k]); b[k] = host(c->bytes[k]); d[k] = host(c->bytes[k]); }
         run(&ref, c, a, 1);
         run(&cur, c, b, 1);
+        run(&chk, c, d, 1);
         for (unsigned k = 0; k < c->nargs; k++) {
-            if (memcmp(a[k], b[k], c->bytes[k])) {
-                size_t j = 0;
-                while (a[k][j] == b[k][j]) j++;
-                fprintf(stderr, "%s: buffer %u differs first at byte %zu\n", c->what, k, j);
-                fail("this tree differs from the reference");
+            for (int v = 0; v < 2; v++) {
+                const unsigned char *x = v ? d[k] : b[k];
+                if (memcmp(a[k], x, c->bytes[k])) {
+                    size_t j = 0;
+                    while (a[k][j] == x[j]) j++;
+                    fprintf(stderr, "%s%s: buffer %u differs first at byte %zu\n", c->what, v ? " (ZINC_DPP_CHECK build)" : "", k, j);
+                    fail("this tree differs from the reference");
+                }
             }
-            free(a[k]); free(b[k]);
+            free(a[k]); free(b[k]); free(d[k]);
         }
     }
-    printf("PASS: %u cases; every buffer matches the reference word for word\n", ncases);
+    printf("PASS: %u cases; every buffer matches the reference word for word, as built and with ZINC_DPP_CHECK (no lane exchange ran with inactive lanes)\n", ncases);
 
     printf("\nmicroseconds per launch, 400 back to back: reference -> this tree\n");
     for (unsigned i = 0; i < ncases; i++) {
