@@ -480,7 +480,8 @@ pub const State = struct {
             .hc_up_mix = try guard.createPipeline(src, "qwen4_hc_up_mix"),
             .hc_up_mix_tok = blk: {
                 var tok: [7]CudaPipeline = undefined;
-                inline for (.{ "2", "3", "4", "5", "6", "7", "8" }, 0..) |suf, i| tok[i] = try guard.createPipeline(src, "qwen4_hc_up_mix_tok" ++ suf);
+                const tr = btokTrOn();
+                inline for (.{ "2", "3", "4", "5", "6", "7", "8" }, 0..) |suf, i| tok[i] = try guard.createPipeline(src, if (tr) "qwen4_hc_up_mix_tok" ++ suf ++ "_tr" else "qwen4_hc_up_mix_tok" ++ suf);
                 break :blk tok;
             },
             .hc_up_mix_wmma = try guard.createPipeline(src, "qwen4_hc_up_mix_wmma"),
@@ -1376,6 +1377,13 @@ fn sparseAttentionFits(qsa: *const Qsa) bool {
 /// halfActivations is null elsewhere).
 fn hcUpMixWmmaOn() bool {
     return envOn("ZINC_QWEN4_UP_MIX_WMMA");
+}
+
+/// The 2..8-token matvecs and up_mix take their _tr kernels: each block's
+/// sums reduced together by zinc_warp_sums, bit-identical. ZINC_BTOK_TR=0,
+/// read when the kernels are created, keeps one reduction per sum.
+pub fn btokTrOn() bool {
+    return envOn("ZINC_BTOK_TR");
 }
 
 /// Default-on switch: only "0" turns it off.

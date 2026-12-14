@@ -284,6 +284,87 @@ __device__ __forceinline__ float zinc_block_reduce_sum_full(float v) {
     return v;
 }
 
+// zinc_warp_reduce_sum for C values per lane at once (a B-token matvec ends
+// with up to 32 sums per thread). Each sum takes zinc_warp_reduce_sum's lane-0
+// tree, lane l adding lane l + O's partial at O = 16, 8, 4, 2, 1: the xor
+// steps add the same two partials (a lane with bit O set adds them as b + a,
+// the same float), so every sum is bit-identical to it. While C is even, a
+// step keeps the low half of the values in lanes without bit O and the high
+// half in lanes with it, so it exchanges C/2 values instead of C; an odd
+// count exchanges them all. 32 values take 31 exchanges instead of 160.
+// Afterwards a lane holds zinc_warp_sums_left<C>() of the sums, from index
+// zinc_warp_sums_base<C>(lane); lanes that differ only in
+// zinc_warp_sums_copies<C>() bits hold the same ones. All 32 lanes of the
+// warp must be active (whole warps, outside divergent branches).
+template<int C, unsigned O = 16u>
+__device__ __forceinline__ void zinc_warp_sums(float* v, unsigned lane) {
+    if constexpr (O != 0u) {
+        if constexpr (C % 2 == 0) {
+            constexpr int H = C / 2;
+            const bool hi = (lane & O) != 0u;
+            #pragma unroll
+            for (int k = 0; k < H; k++) {
+                const float send = hi ? v[k] : v[H + k];
+                const float keep = hi ? v[H + k] : v[k];
+                v[k] = keep + zinc_shfl_xor(send, (int)O);
+            }
+            zinc_warp_sums<H, O / 2u>(v, lane);
+        } else {
+            #pragma unroll
+            for (int k = 0; k < C; k++) v[k] += zinc_shfl_xor(v[k], (int)O);
+            zinc_warp_sums<C, O / 2u>(v, lane);
+        }
+    }
+}
+template<int C, unsigned O = 16u> __device__ __forceinline__ constexpr int zinc_warp_sums_left() {
+    if constexpr (O == 0u) return C;
+    else if constexpr (C % 2 == 0) return zinc_warp_sums_left<C / 2, O / 2u>();
+    else return zinc_warp_sums_left<C, O / 2u>();
+}
+template<int C, unsigned O = 16u> __device__ __forceinline__ unsigned zinc_warp_sums_base(unsigned lane) {
+    if constexpr (O == 0u) return 0u;
+    else if constexpr (C % 2 == 0) return ((lane & O) != 0u ? (unsigned)(C / 2) : 0u) + zinc_warp_sums_base<C / 2, O / 2u>(lane);
+    else return zinc_warp_sums_base<C, O / 2u>(lane);
+}
+template<int C, unsigned O = 16u> __device__ __forceinline__ constexpr unsigned zinc_warp_sums_copies() {
+    if constexpr (O == 0u) return 0u;
+    else if constexpr (C % 2 == 0) return zinc_warp_sums_copies<C / 2, O / 2u>();
+    else return O | zinc_warp_sums_copies<C, O / 2u>();
+}
+// zinc_warp_sums, then out[i] = sum i, each written once.
+template<int C>
+__device__ __forceinline__ void zinc_warp_sums_store(float* v, float* out, unsigned lane) {
+    zinc_warp_sums<C>(v, lane);
+    if ((lane & zinc_warp_sums_copies<C>()) == 0u) {
+        const unsigned base = zinc_warp_sums_base<C>(lane);
+        #pragma unroll
+        for (int f = 0; f < zinc_warp_sums_left<C>(); f++) out[base + (unsigned)f] = v[f];
+    }
+}
+// zinc_block_reduce_sum for C values per thread behind one barrier instead
+// of C: per value the same wave sums and wave 0's sum of them padded with
+// zeros, so each result is bit-identical to it. Calls put(i, sum) once for
+// each i < C, from wave 0. The whole block calls it, blockDim a multiple of
+// 32; sh holds 32 rows of C floats.
+template<int C, typename Put>
+__device__ __forceinline__ void zinc_block_sums(float* v, float (*sh)[C], Put put) {
+    const unsigned lane = threadIdx.x & 31u, wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    zinc_warp_sums_store<C>(v, sh[wid], lane);
+    __syncthreads();
+    if (wid != 0u) return;
+    #pragma unroll
+    for (int i = 0; i < C; i++) v[i] = lane < nw ? sh[lane][i] : 0.0f;
+    zinc_warp_sums<C>(v, lane);
+    if ((lane & zinc_warp_sums_copies<C>()) != 0u) return;
+    const unsigned base = zinc_warp_sums_base<C>(lane);
+    #pragma unroll
+    for (int f = 0; f < zinc_warp_sums_left<C>(); f++) put(base + (unsigned)f, v[f]);
+}
+// The B-token kernels' _tr entry points reduce B sums per row padded to
+// zinc_btok_pad<B>() (zero sums, never stored): a power of two halves at
+// every step.
+template<int B> __device__ __forceinline__ constexpr int zinc_btok_pad() { return B <= 1 ? 1 : B <= 2 ? 2 : B <= 4 ? 4 : B <= 8 ? 8 : B <= 16 ? 16 : 32; }
+
 // Reduce two independent values with one shared-memory rendezvous. Results are
 // valid in thread 0, matching zinc_block_reduce_sum's contract. The per-value
 // shuffle/add order is unchanged; only the redundant block barrier is removed.
@@ -6003,8 +6084,9 @@ extern "C" __global__ void dmmv_multi4(const unsigned char* w0, const unsigned c
 // threads the results are bit-identical to it. Every segment's row count must
 // be a multiple of 4. x is token-major [B, K]; y_s is token-major [B, rows[s]].
 // Qwen4 verify batches run an SSM layer's qkv, z, alpha and beta projections
-// this way. grid = sum(rows) / 4, block = 64.
-template<int B>
+// this way. grid = sum(rows) / 4, block = 64. With TR the wave sums take
+// zinc_warp_sums (the same trees, bit-identical) instead of one tree each.
+template<int B, bool TR = false>
 __device__ __forceinline__ void dmmv_multi4_btok_impl(const unsigned char* w0, const unsigned char* w1, const unsigned char* w2,
                                                       const unsigned char* w3, const float* x, float* y0, float* y1, float* y2,
                                                       float* y3, DmmvMultiPush pc) {
@@ -6067,12 +6149,16 @@ __device__ __forceinline__ void dmmv_multi4_btok_impl(const unsigned char* w0, c
     }
     __shared__ float sh[2][R * B];
     const unsigned lane = tid & 31u, wid = tid >> 5;
-    #pragma unroll
-    for (int r = 0; r < R; r++) {
+    if constexpr (TR) {
+        zinc_warp_sums_store<R * B>(&sum[0][0], sh[wid], lane);
+    } else {
         #pragma unroll
-        for (int t = 0; t < B; t++) {
-            const float v = zinc_warp_reduce_sum(sum[r][t]);
-            if (lane == 0) sh[wid][r * B + t] = v;
+        for (int r = 0; r < R; r++) {
+            #pragma unroll
+            for (int t = 0; t < B; t++) {
+                const float v = zinc_warp_reduce_sum(sum[r][t]);
+                if (lane == 0) sh[wid][r * B + t] = v;
+            }
         }
     }
     __syncthreads();
@@ -6093,6 +6179,18 @@ ZINC_MULTI4_BTOK(6)
 ZINC_MULTI4_BTOK(7)
 ZINC_MULTI4_BTOK(8)
 #undef ZINC_MULTI4_BTOK
+#define ZINC_MULTI4_BTOK_TR(B) \
+    extern "C" __global__ void __launch_bounds__(64) dmmv_multi4_btok##B##_tr(const unsigned char* w0, const unsigned char* w1, \
+        const unsigned char* w2, const unsigned char* w3, const float* x, float* y0, float* y1, float* y2, float* y3, \
+        DmmvMultiPush pc) { dmmv_multi4_btok_impl<B, true>(w0, w1, w2, w3, x, y0, y1, y2, y3, pc); }
+ZINC_MULTI4_BTOK_TR(2)
+ZINC_MULTI4_BTOK_TR(3)
+ZINC_MULTI4_BTOK_TR(4)
+ZINC_MULTI4_BTOK_TR(5)
+ZINC_MULTI4_BTOK_TR(6)
+ZINC_MULTI4_BTOK_TR(7)
+ZINC_MULTI4_BTOK_TR(8)
+#undef ZINC_MULTI4_BTOK_TR
 
 // ---- dmmv_q4k_fast_dual — fuse two same-input Q4_K matvecs into ONE launch ----
 // Both weights (a0,a1) share input x and inner dim K; outputs go to y0,y1. Grid
@@ -9578,7 +9676,8 @@ extern "C" __global__ void dmmv_q5k_btok27(const unsigned* a_u32, const float* x
 // The Q8_0 analog: read each Q8_0 block (d + 32 int8) ONCE, reuse across B tokens.
 // Each token's sum takes dmmv_q8_0_fast's additions in its order, so at
 // dmmv_q8_0_fast's block size it is token-identical to it. x/y token-major.
-template<int B>
+// With TR the B sums share one zinc_block_sums (bit-identical).
+template<int B, bool TR = false>
 __device__ __forceinline__ void dmmv_q8_0_btok_impl(const unsigned char* a, const float* x, float* y, DmmvPush pc) {
     unsigned row = blockIdx.x;
     if (row >= pc.M) return;
@@ -9599,14 +9698,28 @@ __device__ __forceinline__ void dmmv_q8_0_btok_impl(const unsigned char* a, cons
             for (unsigned j = 0; j < 8u; j++) { float4 xx = xb[j]; sum[t] += d * ((float)qs[j*4]*xx.x + (float)qs[j*4+1]*xx.y + (float)qs[j*4+2]*xx.z + (float)qs[j*4+3]*xx.w); }
         }
     }
-    #pragma unroll
-    for (int t = 0; t < B; t++) {
-        float r = zinc_block_reduce_sum(sum[t]);
-        if (tid == 0) {
-            unsigned yi = (pc.y_offset >> 2) + (unsigned)t * pc.M + row;
-            if (pc.acc_mode != 0u) y[yi] += r; else y[yi] = r;
+    if constexpr (TR) {
+        constexpr int C = zinc_btok_pad<B>();
+        __shared__ float sh[32][C];
+        float v[C];
+        #pragma unroll
+        for (int t = 0; t < C; t++) v[t] = t < B ? sum[t] : 0.0f;
+        zinc_block_sums<C>(v, sh, [&](unsigned t, float r) {
+            if (t < (unsigned)B) {
+                const unsigned yi = (pc.y_offset >> 2) + t * pc.M + row;
+                if (pc.acc_mode != 0u) y[yi] += r; else y[yi] = r;
+            }
+        });
+    } else {
+        #pragma unroll
+        for (int t = 0; t < B; t++) {
+            float r = zinc_block_reduce_sum(sum[t]);
+            if (tid == 0) {
+                unsigned yi = (pc.y_offset >> 2) + (unsigned)t * pc.M + row;
+                if (pc.acc_mode != 0u) y[yi] += r; else y[yi] = r;
+            }
+            __syncthreads();
         }
-        __syncthreads();
     }
 }
 extern "C" __global__ void dmmv_q8_0_btok2(const unsigned char* a, const float* x, float* y, DmmvPush pc) { dmmv_q8_0_btok_impl<2>(a, x, y, pc); }
@@ -9635,14 +9748,17 @@ extern "C" __global__ void dmmv_q8_0_btok24(const unsigned char* a, const float*
 extern "C" __global__ void dmmv_q8_0_btok25(const unsigned char* a, const float* x, float* y, DmmvPush pc) { dmmv_q8_0_btok_impl<25>(a, x, y, pc); }
 extern "C" __global__ void dmmv_q8_0_btok26(const unsigned char* a, const float* x, float* y, DmmvPush pc) { dmmv_q8_0_btok_impl<26>(a, x, y, pc); }
 extern "C" __global__ void dmmv_q8_0_btok27(const unsigned char* a, const float* x, float* y, DmmvPush pc) { dmmv_q8_0_btok_impl<27>(a, x, y, pc); }
+#define ZINC_Q8_0_BTOK_TR(B) \
+    extern "C" __global__ void dmmv_q8_0_btok##B##_tr(const unsigned char* a, const float* x, float* y, DmmvPush pc) { dmmv_q8_0_btok_impl<B, true>(a, x, y, pc); } \
+    extern "C" __global__ void __launch_bounds__(64) dmmv_q8_0_btok##B##_r4_tr(const unsigned char* a, const float* x, float* y, DmmvPush pc) { dmmv_q8_0_btok_rows_impl<B, 4, true>(a, x, y, pc); }
 
 // Several rows per block (R): each thread's activation loads serve all R rows,
 // which divides by R the cache traffic that bounds dmmv_q8_0_btok_impl at a
 // few tokens (it rereads B tokens of activations per row). Each (row, token)
 // keeps dmmv_q8_0_fast's thread mapping, per-block arithmetic and reduction
 // order (two wave sums, added in thread 0), so the results stay bit-identical
-// to it. Block = 64 threads.
-template<int B, int R>
+// to it. Block = 64 threads. With TR the wave sums take zinc_warp_sums.
+template<int B, int R, bool TR = false>
 __device__ __forceinline__ void dmmv_q8_0_btok_rows_impl(const unsigned char* a, const float* x, float* y, DmmvPush pc) {
     const unsigned row0 = blockIdx.x * (unsigned)R;
     if (row0 >= pc.M) return;
@@ -9682,12 +9798,16 @@ __device__ __forceinline__ void dmmv_q8_0_btok_rows_impl(const unsigned char* a,
     }
     __shared__ float sh[2][R * B];
     const unsigned lane = tid & 31u, wid = tid >> 5;
-    #pragma unroll
-    for (int r = 0; r < R; r++) {
+    if constexpr (TR) {
+        zinc_warp_sums_store<R * B>(&sum[0][0], sh[wid], lane);
+    } else {
         #pragma unroll
-        for (int t = 0; t < B; t++) {
-            const float v = zinc_warp_reduce_sum(sum[r][t]);
-            if (lane == 0) sh[wid][r * B + t] = v;
+        for (int r = 0; r < R; r++) {
+            #pragma unroll
+            for (int t = 0; t < B; t++) {
+                const float v = zinc_warp_reduce_sum(sum[r][t]);
+                if (lane == 0) sh[wid][r * B + t] = v;
+            }
         }
     }
     __syncthreads();
@@ -9707,6 +9827,14 @@ extern "C" __global__ void __launch_bounds__(64) dmmv_q8_0_btok5_r4(const unsign
 extern "C" __global__ void __launch_bounds__(64) dmmv_q8_0_btok6_r4(const unsigned char* a, const float* x, float* y, DmmvPush pc) { dmmv_q8_0_btok_rows_impl<6, 4>(a, x, y, pc); }
 extern "C" __global__ void __launch_bounds__(64) dmmv_q8_0_btok7_r4(const unsigned char* a, const float* x, float* y, DmmvPush pc) { dmmv_q8_0_btok_rows_impl<7, 4>(a, x, y, pc); }
 extern "C" __global__ void __launch_bounds__(64) dmmv_q8_0_btok8_r4(const unsigned char* a, const float* x, float* y, DmmvPush pc) { dmmv_q8_0_btok_rows_impl<8, 4>(a, x, y, pc); }
+ZINC_Q8_0_BTOK_TR(2)
+ZINC_Q8_0_BTOK_TR(3)
+ZINC_Q8_0_BTOK_TR(4)
+ZINC_Q8_0_BTOK_TR(5)
+ZINC_Q8_0_BTOK_TR(6)
+ZINC_Q8_0_BTOK_TR(7)
+ZINC_Q8_0_BTOK_TR(8)
+#undef ZINC_Q8_0_BTOK_TR
 
 // ---- dmmv_q5k multi-row (perf research, agenda 1: extend mr2 to Q5_K) --------
 // One block computes R=2 output rows; each shared x-superblock loaded once and
@@ -16480,8 +16608,9 @@ extern "C" __global__ void dmmv_bf16_pair(const unsigned short* w0, const unsign
 // dmmv_bf16 over B tokens (a speculative verify): each weight load serves all
 // B tokens. Per token the arithmetic, thread mapping and reduction are
 // dmmv_bf16's, or, launched with 64 threads, dmmv_multi4's BF16 rows', so the
-// results are bit-identical to decode's. grid = M.
-template<int B>
+// results are bit-identical to decode's. grid = M. With TR the B sums share
+// one zinc_block_sums (bit-identical).
+template<int B, bool TR = false>
 __device__ __forceinline__ void dmmv_bf16_btok_impl(const unsigned short* w, const float* x, float* y, DmmvPush pc) {
     const unsigned row = blockIdx.x;
     if (row >= pc.M) return;
@@ -16516,14 +16645,28 @@ __device__ __forceinline__ void dmmv_bf16_btok_impl(const unsigned short* w, con
             }
         }
     }
-    #pragma unroll
-    for (int t = 0; t < B; t++) {
-        const float r = zinc_block_reduce_sum(sum[t]);
-        if (threadIdx.x == 0) {
-            const size_t yi = (pc.y_offset >> 2) + (size_t)t * pc.M + row;
-            if (pc.acc_mode != 0u) y[yi] += r; else y[yi] = r;
+    if constexpr (TR) {
+        constexpr int C = zinc_btok_pad<B>();
+        __shared__ float sh[32][C];
+        float v[C];
+        #pragma unroll
+        for (int t = 0; t < C; t++) v[t] = t < B ? sum[t] : 0.0f;
+        zinc_block_sums<C>(v, sh, [&](unsigned t, float r) {
+            if (t < (unsigned)B) {
+                const size_t yi = (pc.y_offset >> 2) + (size_t)t * pc.M + row;
+                if (pc.acc_mode != 0u) y[yi] += r; else y[yi] = r;
+            }
+        });
+    } else {
+        #pragma unroll
+        for (int t = 0; t < B; t++) {
+            const float r = zinc_block_reduce_sum(sum[t]);
+            if (threadIdx.x == 0) {
+                const size_t yi = (pc.y_offset >> 2) + (size_t)t * pc.M + row;
+                if (pc.acc_mode != 0u) y[yi] += r; else y[yi] = r;
+            }
+            __syncthreads();
         }
-        __syncthreads();
     }
 }
 extern "C" __global__ void dmmv_bf16_btok2(const unsigned short* w, const float* x, float* y, DmmvPush pc) { dmmv_bf16_btok_impl<2>(w, x, y, pc); }
@@ -16533,6 +16676,16 @@ extern "C" __global__ void dmmv_bf16_btok5(const unsigned short* w, const float*
 extern "C" __global__ void dmmv_bf16_btok6(const unsigned short* w, const float* x, float* y, DmmvPush pc) { dmmv_bf16_btok_impl<6>(w, x, y, pc); }
 extern "C" __global__ void dmmv_bf16_btok7(const unsigned short* w, const float* x, float* y, DmmvPush pc) { dmmv_bf16_btok_impl<7>(w, x, y, pc); }
 extern "C" __global__ void dmmv_bf16_btok8(const unsigned short* w, const float* x, float* y, DmmvPush pc) { dmmv_bf16_btok_impl<8>(w, x, y, pc); }
+#define ZINC_BF16_BTOK_TR(B) \
+    extern "C" __global__ void dmmv_bf16_btok##B##_tr(const unsigned short* w, const float* x, float* y, DmmvPush pc) { dmmv_bf16_btok_impl<B, true>(w, x, y, pc); }
+ZINC_BF16_BTOK_TR(2)
+ZINC_BF16_BTOK_TR(3)
+ZINC_BF16_BTOK_TR(4)
+ZINC_BF16_BTOK_TR(5)
+ZINC_BF16_BTOK_TR(6)
+ZINC_BF16_BTOK_TR(7)
+ZINC_BF16_BTOK_TR(8)
+#undef ZINC_BF16_BTOK_TR
 
 struct Qwen4CountPush { unsigned n; };
 
@@ -16926,8 +17079,11 @@ extern "C" __global__ void qwen4_hc_up_mix(const unsigned char* w, float* lo, co
 
 // qwen4_hc_up_mix over B tokens in one block, each weight row read once for
 // all of them. Per token the arithmetic and reductions are qwen4_hc_up_mix's,
-// so the results are bit-identical. grid = ceil(n/8), block = 256.
-template<int B>
+// so the results are bit-identical. grid = ceil(n/8), block = 256. With TR
+// a row's B token dots share one zinc_warp_sums (the same trees): each lane
+// is left with the dots of its own tokens and adds their mixes, over the
+// streams in the same order, and writes those tokens' outputs.
+template<int B, bool TR = false>
 __device__ __forceinline__ void qwen4_hc_up_mix_tok_impl(const unsigned char* w, float* lo, const float* xn, float* mixed,
                                                          float* acc, Qwen4UpMixPush pc) {
     __shared__ float act[B][256];
@@ -16946,11 +17102,18 @@ __device__ __forceinline__ void qwen4_hc_up_mix_tok_impl(const unsigned char* w,
     const unsigned i = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (i >= pc.n) return;
     const unsigned k0 = lane * 8u;
-    float sum[B];
+    // TR: C dots per row (B, padded); lane keeps F sums, tokens base + f.
+    constexpr int C = TR ? zinc_btok_pad<B>() : B;
+    constexpr int F = TR ? zinc_warp_sums_left<C>() : B;
+    const unsigned base = TR ? zinc_warp_sums_base<C>(lane) : 0u;
+    float sum[F];
 #pragma unroll
-    for (int t = 0; t < B; ++t) sum[t] = 0.0f;
+    for (int f = 0; f < F; ++f) sum[f] = 0.0f;
     for (unsigned s = 0; s < pc.hc; ++s) {
         const size_t row = (size_t)s * pc.n + i;
+        float dots[C];
+#pragma unroll
+        for (int t = 0; t < C; ++t) dots[t] = 0.0f;
         if (pc.wtype == 1u) {
             const uint4 q = *(const uint4*)(w + row * pc.rank * 2u + k0 * 2u);
             const unsigned u[4] = {q.x, q.y, q.z, q.w};
@@ -16961,8 +17124,12 @@ __device__ __forceinline__ void qwen4_hc_up_mix_tok_impl(const unsigned char* w,
 #pragma unroll
                 for (unsigned k = 0; k < 4u; ++k)
                     dot += __uint_as_float(u[k] << 16) * a[2u * k] + __uint_as_float(u[k] & 0xffff0000u) * a[2u * k + 1u];
-                dot = zinc_warp_reduce_sum(dot);
-                sum[t] += xn[((size_t)t * pc.hc) * pc.n + row] * (1.0f / (1.0f + expf(-dot)));
+                if constexpr (TR) {
+                    dots[t] = dot;
+                } else {
+                    dot = zinc_warp_reduce_sum(dot);
+                    sum[t] += xn[((size_t)t * pc.hc) * pc.n + row] * (1.0f / (1.0f + expf(-dot)));
+                }
             }
         } else {
             const unsigned char* blk = w + row * (pc.rank / 32u) * 34u + (k0 >> 5) * 34u;
@@ -16985,16 +17152,31 @@ __device__ __forceinline__ void qwen4_hc_up_mix_tok_impl(const unsigned char* w,
 #endif
                     dot *= d;
                 }
-                dot = zinc_warp_reduce_sum(dot);
-                sum[t] += xn[((size_t)t * pc.hc) * pc.n + row] * (1.0f / (1.0f + expf(-dot)));
+                if constexpr (TR) {
+                    dots[t] = dot;
+                } else {
+                    dot = zinc_warp_reduce_sum(dot);
+                    sum[t] += xn[((size_t)t * pc.hc) * pc.n + row] * (1.0f / (1.0f + expf(-dot)));
+                }
+            }
+        }
+        if constexpr (TR) {
+            zinc_warp_sums<C>(dots, lane);
+#pragma unroll
+            for (int f = 0; f < F; ++f) {
+                const unsigned t = base + (unsigned)f;
+                if (t < (unsigned)B) sum[f] += xn[((size_t)t * pc.hc) * pc.n + row] * (1.0f / (1.0f + expf(-dots[f])));
             }
         }
     }
-    if (lane == 0u)
+    if (TR ? (lane & zinc_warp_sums_copies<C>()) == 0u : lane == 0u)
 #pragma unroll
-        for (int t = 0; t < B; ++t) {
-            mixed[(size_t)t * pc.n + i] = sum[t] * (1.0f / (float)pc.hc);
-            acc[(size_t)t * pc.n + i] = 0.0f;
+        for (int f = 0; f < F; ++f) {
+            const unsigned t = base + (unsigned)f;
+            if (t < (unsigned)B) {
+                mixed[(size_t)t * pc.n + i] = sum[f] * (1.0f / (float)pc.hc);
+                acc[(size_t)t * pc.n + i] = 0.0f;
+            }
         }
 }
 #define ZINC_HC_UP_MIX_TOK(B) \
@@ -17008,6 +17190,17 @@ ZINC_HC_UP_MIX_TOK(6)
 ZINC_HC_UP_MIX_TOK(7)
 ZINC_HC_UP_MIX_TOK(8)
 #undef ZINC_HC_UP_MIX_TOK
+#define ZINC_HC_UP_MIX_TOK_TR(B) \
+    extern "C" __global__ void qwen4_hc_up_mix_tok##B##_tr(const unsigned char* w, float* lo, const float* xn, float* mixed, \
+                                                           float* acc, Qwen4UpMixPush pc) { qwen4_hc_up_mix_tok_impl<B, true>(w, lo, xn, mixed, acc, pc); }
+ZINC_HC_UP_MIX_TOK_TR(2)
+ZINC_HC_UP_MIX_TOK_TR(3)
+ZINC_HC_UP_MIX_TOK_TR(4)
+ZINC_HC_UP_MIX_TOK_TR(5)
+ZINC_HC_UP_MIX_TOK_TR(6)
+ZINC_HC_UP_MIX_TOK_TR(7)
+ZINC_HC_UP_MIX_TOK_TR(8)
+#undef ZINC_HC_UP_MIX_TOK_TR
 
 struct Qwen4PlePush { unsigned n, hc, T, kern, dil; float eps; unsigned w_f16; };
 
