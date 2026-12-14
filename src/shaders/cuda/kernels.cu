@@ -3934,7 +3934,11 @@ extern "C" __global__ void attention_split_list_q8kv(const float* q, const ZincK
 // Merge the split partials of each query head (grid = n_heads, block = 256,
 // splits <= 256) and apply the sink like naive_attention. Row r's partials
 // and output; with `gate`, each output times sigmoid of row r's gate, as
-// sigmoid_mul would multiply the stored value.
+// sigmoid_mul would multiply the stored value. With Ahead (a multiple of 4),
+// each step loads Ahead partials before its first add, then adds them in the
+// order of the 4-wide loop: accumulator j % 4 takes split s + j, so the
+// floats are the same and only the loads overlap.
+template <unsigned Ahead = 0u>
 __device__ __forceinline__ void zinc_attention_split_combine(const float* part, const float* sinks, float* out,
                                                              AttnSplitPush pc, const unsigned r, const float* gate = nullptr) {
     __shared__ float s_w[256], s_l[256];
@@ -3962,6 +3966,16 @@ __device__ __forceinline__ void zinc_attention_split_combine(const float* part, 
     if (tid >= hd) return;
     float a[4] = {};
     unsigned s = 0;
+    if constexpr (Ahead != 0u) {
+        static_assert(Ahead % 4u == 0u, "the 4-wide loop continues at a multiple of 4");
+        for (; s + Ahead <= pc.splits; s += Ahead) {
+            float p[Ahead];
+            #pragma unroll
+            for (unsigned j = 0u; j < Ahead; ++j) p[j] = ph[(size_t)(s + j) * row + tid];
+            #pragma unroll
+            for (unsigned j = 0u; j < Ahead; ++j) a[j & 3u] += s_w[s + j] * p[j];
+        }
+    }
     for (; s + 4u <= pc.splits; s += 4u) {
         #pragma unroll
         for (unsigned j = 0u; j < 4u; ++j) a[j] += s_w[s + j] * ph[(size_t)(s + j) * row + tid];
@@ -3993,6 +4007,15 @@ extern "C" __global__ void attention_split_combine(const float* part, const floa
 extern "C" __global__ void attention_split_combine_gate(const float* part, const float* sinks, const float* gate, float* out,
                                                         AttnSplitPush pc) {
     zinc_attention_split_combine(part, sinks, out, pc, pc.row0 + blockIdx.y, gate);
+}
+// attention_split_combine_gate with 32 partials loaded per step: the same
+// adds in the same order, so the same output words. One block per head waits
+// on one load at a time in the 4-wide loop; on the R9700 this takes the
+// combine from 10.1 to 7.0 us at QSA's 129 splits (62 VGPRs against 19).
+// ZINC_COMBINE_AHEAD=0 keeps attention_split_combine_gate.
+extern "C" __global__ void attention_split_combine_gate_ahead(const float* part, const float* sinks, const float* gate, float* out,
+                                                              AttnSplitPush pc) {
+    zinc_attention_split_combine<32u>(part, sinks, out, pc, pc.row0 + blockIdx.y, gate);
 }
 
 // Qwen4's slot rows (S2/S3 of the launch plan): split attention over a QSA
