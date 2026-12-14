@@ -128,10 +128,111 @@ __device__ __forceinline__ void zinc_q4k_scale_min(int j, const unsigned char* q
     }
 }
 
+// v from lane (lane ^ O) of the warp. On RDNA (gfx10..12, wave32) this is
+// DPP row_xmask for O < 16 and v_permlanex16 for O = 16, both in the VALU;
+// HIP's __shfl_xor is a ds_bpermute through the LDS crossbar. The value is
+// the same, so a reduction built on it adds the same operands in the same
+// tree. All 32 lanes must be active, as __shfl_xor_sync's full mask requires.
+// Built with -DZINC_DPP_CHECK (tools/validate_rocm_warp_dpp.c runs every DPP
+// site that way), a lane exchange with any lane of the warp inactive traps
+// instead of reading a wrong value. Off by default: no code is emitted.
+#if defined(ZINC_ROCM) && defined(ZINC_DPP_CHECK)
+#define ZINC_REQUIRE_FULL_WARP() do { if (__builtin_amdgcn_read_exec_lo() != 0xffffffffu) __builtin_trap(); } while (0)
+#else
+#define ZINC_REQUIRE_FULL_WARP() ((void)0)
+#endif
+#if defined(ZINC_ROCM) && (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
+#define ZINC_LANE_DPP 1
+// o is 1, 2, 4, 8 or 16, a constant once the caller's loop unrolls, so the
+// switch folds to one DPP move. row_xmask:o reads lane ^ o within each
+// 16-lane row (o < 16). v_permlanex16 is the cross-row permute (v_permlane16
+// is the within-row one): each lane reads the other row, at the position its
+// select nibble names, so the identity selects 0x76543210 / 0xfedcba98 give
+// lane x the value of lane x ^ 16.
+__device__ __forceinline__ int zinc_dpp_xor(int x, int o) {
+    ZINC_REQUIRE_FULL_WARP();
+    switch (o) {
+    case 1: return __builtin_amdgcn_update_dpp(x, x, 0x161, 0xF, 0xF, false); // row_xmask:1
+    case 2: return __builtin_amdgcn_update_dpp(x, x, 0x162, 0xF, 0xF, false);
+    case 4: return __builtin_amdgcn_update_dpp(x, x, 0x164, 0xF, 0xF, false);
+    case 8: return __builtin_amdgcn_update_dpp(x, x, 0x168, 0xF, 0xF, false);
+    case 16: return __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false);
+    default: return __shfl_xor(x, o);
+    }
+}
+#endif
+// __shfl_xor_sync(0xffffffffu, v, o) for 4- and 8-byte values, through DPP
+// on RDNA. Same value, so callers keep their arithmetic exactly, provided all
+// 32 lanes are active: a DPP move from an inactive lane yields the reader's
+// own value, where ds_bpermute differs. That is why this is called at chosen
+// whole-warp sites rather than by redefining __shfl_xor_sync for every
+// kernel, some of which may run partial warps: zinc_warp_xor_sum
+// (qwen4_qsa_score, zinc_warp_reduce_sum_full), the router's
+// zinc_softmax_top8_wave (warp 0 of moe_router_topk) and
+// zinc_attention_split (whole 256-thread blocks), each covered by
+// tools/validate_rocm_warp_dpp.c. CUDA compiles __shfl_xor_sync, unchanged.
+template <typename T> __device__ __forceinline__ T zinc_shfl_xor(T v, int o) {
+#ifdef ZINC_LANE_DPP
+    if constexpr (sizeof(T) == 8) {
+        const unsigned long long u = __builtin_bit_cast(unsigned long long, v);
+        const unsigned lo = (unsigned)zinc_dpp_xor((int)(unsigned)u, o), hi = (unsigned)zinc_dpp_xor((int)(unsigned)(u >> 32), o);
+        return __builtin_bit_cast(T, ((unsigned long long)hi << 32) | lo);
+    } else {
+        static_assert(sizeof(T) == 4, "zinc_shfl_xor takes 4- or 8-byte values");
+        return __builtin_bit_cast(T, zinc_dpp_xor(__builtin_bit_cast(int, v), o));
+    }
+#else
+    return __shfl_xor_sync(0xffffffffu, v, o);
+#endif
+}
+template <int O> __device__ __forceinline__ float zinc_lane_xor(float v) { return zinc_shfl_xor(v, O); }
+// __shfl_sync(0xffffffffu, v, src) when src is the same in every lane: one
+// v_readlane on AMD instead of a ds_bpermute. The source lane must be active.
+// (QSA selection's histogram leader measured 2-3% slower this way, so it
+// keeps __shfl_sync.)
+template <typename T> __device__ __forceinline__ T zinc_shfl_uniform(T v, unsigned src) {
+#ifdef ZINC_ROCM
+    static_assert(sizeof(T) == 4, "zinc_shfl_uniform takes 4-byte values");
+    ZINC_REQUIRE_FULL_WARP();
+    return __builtin_bit_cast(T, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), (int)src));
+#else
+    return __shfl_sync(0xffffffffu, v, src);
+#endif
+}
+
+// The xor butterfly sum: every lane ends with the warp's total.
+__device__ __forceinline__ float zinc_warp_xor_sum(float v) {
+    v += zinc_lane_xor<16>(v);
+    v += zinc_lane_xor<8>(v);
+    v += zinc_lane_xor<4>(v);
+    v += zinc_lane_xor<2>(v);
+    v += zinc_lane_xor<1>(v);
+    return v;
+}
+
 __device__ __forceinline__ float zinc_warp_reduce_sum(float v) {
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
     return v;
+}
+
+// zinc_warp_reduce_sum for call sites where all 32 lanes of the warp are
+// active and converged: the block is a multiple of 32 threads, no lane has
+// returned early, and the call is not inside a branch that splits the warp.
+// On RDNA it is the DPP xor butterfly (zinc_warp_xor_sum), which there
+// would read an inactive partner as the lane's own value, so it is called
+// only at sites checked to meet this (tools/validate_rocm_warp_dpp.c covers
+// each against main). Use lane 0's result only, as with
+// zinc_warp_reduce_sum: lane 0 adds the same operands in the same order on
+// both paths, so it is bit-identical; the other lanes hold the total on RDNA
+// and partial sums elsewhere. CUDA and pre-RDNA ROCm compile the same
+// shfl_down tree as zinc_warp_reduce_sum, unchanged.
+__device__ __forceinline__ float zinc_warp_reduce_sum_full(float v) {
+#ifdef ZINC_LANE_DPP
+    return zinc_warp_xor_sum(v);
+#else
+    return zinc_warp_reduce_sum(v);
+#endif
 }
 
 // Warp reduce with broadcast — result valid in ALL lanes (no __syncthreads)
@@ -151,6 +252,22 @@ __device__ __forceinline__ float zinc_block_reduce_sum(float v) {
     int nwarps = (blockDim.x + 31) >> 5;
     v = (threadIdx.x < nwarps) ? sh[lane] : 0.0f;
     if (wid == 0) v = zinc_warp_reduce_sum(v);
+    return v;
+}
+
+// zinc_block_reduce_sum through zinc_warp_reduce_sum_full: the whole block
+// must call it (no early return by some threads) with blockDim a multiple
+// of 32. Valid result in thread 0, bit-identical to zinc_block_reduce_sum.
+__device__ __forceinline__ float zinc_block_reduce_sum_full(float v) {
+    __shared__ float sh[32];
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    v = zinc_warp_reduce_sum_full(v);
+    if (lane == 0) sh[wid] = v;
+    __syncthreads();
+    int nwarps = (blockDim.x + 31) >> 5;
+    v = (threadIdx.x < nwarps) ? sh[lane] : 0.0f;
+    if (wid == 0) v = zinc_warp_reduce_sum_full(v);
     return v;
 }
 
@@ -1260,7 +1377,7 @@ __device__ __forceinline__ void zinc_softmax_top8_wave(const float* logits, unsi
     for (int o = 1; o < 32; o <<= 1) {
         unsigned long long p[8];
 #pragma unroll
-        for (unsigned j = 0; j < 8u; ++j) p[j] = __shfl_xor_sync(0xffffffffu, s[j], o);
+        for (unsigned j = 0; j < 8u; ++j) p[j] = zinc_shfl_xor(s[j], o);
         // max(s[j], p[7 - j]) is the top eight of both lists, bitonic; three
         // half-cleaner stages sort it.
 #pragma unroll
@@ -1277,11 +1394,11 @@ __device__ __forceinline__ void zinc_softmax_top8_wave(const float* logits, unsi
     const float picked = lane < k ? zinc_topk_key_value(mine) : __int_as_float(0xff800000);
     if (lane < k) out[lane] = ~(unsigned)mine;
     // The softmax of zinc_softmax_topk_wave, verbatim.
-    const float maxl = __shfl_sync(0xffffffffu, picked, 0);
+    const float maxl = zinc_shfl_uniform(picked, 0u);
     float w = lane < k ? expf(picked - maxl) : 0.0f;
     float wsum = w;
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) wsum += __shfl_xor_sync(0xffffffffu, wsum, o);
+    for (int o = 16; o > 0; o >>= 1) wsum += zinc_shfl_xor(wsum, o);
     const float inv = (wsum > 0.0f) ? 1.0f / wsum : 0.0f;
     if (lane < k) out[k + lane] = __float_as_uint(w * inv);
 }
@@ -1337,6 +1454,7 @@ extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float* w
     for (unsigned i = threadIdx.x; i < pc.n_experts; i += blockDim.x) lg[i] = vl[i];
     __syncthreads();
     if (threadIdx.x < 32u) {
+        // Warp 0 whole (128-thread block; `last` is shared, so the return above is block-wide): DPP inside.
         if (pc.k <= 8u && pc.n_experts <= 256u) zinc_softmax_top8_wave(lg, out, pc.n_experts, pc.k, threadIdx.x);
         else zinc_softmax_topk_wave(lg, out, pc.n_experts, pc.k, threadIdx.x);
     }
@@ -3308,7 +3426,9 @@ __device__ __forceinline__ void zinc_attention_split(const float* q, const Kv* k
     __syncthreads();
     for (unsigned t0 = begin; t0 < end; t0 += 32u) {
         const unsigned count = min(32u, end - t0);
-        // A warp per key scores it against every query head of the group.
+        // A warp per key scores it against every query head of the group. The
+        // loop bounds are per warp and the block is 256 threads with no early
+        // return, so each lane exchange below runs with the whole warp (DPP).
         for (unsigned i = warp; i < count; i += 8u) {
             const unsigned key = List ? list[1u + t0 + i] : t0 + i;
             const size_t ko = (size_t)key * kv_stride + (size_t)kv_head * hd;
@@ -3324,7 +3444,7 @@ __device__ __forceinline__ void zinc_attention_split(const float* q, const Kv* k
                 if (h >= group) break;
                 float x = dot[h];
                 #pragma unroll
-                for (int o = 16; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
+                for (int o = 16; o > 0; o >>= 1) x += zinc_shfl_xor(x, o);
                 if (lane == 0u) s_p[h][i] = x * scale;
             }
             if (lane == 0u) s_key[i] = key;
@@ -3336,12 +3456,12 @@ __device__ __forceinline__ void zinc_attention_split(const float* q, const Kv* k
             const float x = lane < count ? s_p[warp][lane] : -3.4e38f;
             float m = x;
             #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+            for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, zinc_shfl_xor(m, o));
             const float next = fmaxf(prev, m);
             const float e = lane < count ? expf(x - next) : 0.0f;
             float sum = e;
             #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            for (int o = 16; o > 0; o >>= 1) sum += zinc_shfl_xor(sum, o);
             s_p[warp][lane] = e;
             if (lane == 0u) {
                 const float r = expf(prev - next);
@@ -16112,7 +16232,7 @@ extern "C" __global__ void dmmv_bf16(const unsigned short* w, const float* x, fl
             sum += __uint_as_float(pair << 16) * xv.x + __uint_as_float(pair & 0xffff0000u) * xv.y;
         }
     }
-    sum = zinc_block_reduce_sum(sum);
+    sum = zinc_block_reduce_sum_full(sum); // 256 threads; only whole blocks return early
     if (threadIdx.x == 0) {
         const size_t yi = (pc.y_offset >> 2) + (size_t)tok * pc.M + row;
         if (pc.acc_mode != 0u) y[yi] += sum; else y[yi] = sum;
@@ -16832,9 +16952,8 @@ extern "C" __global__ void qwen4_qsa_score(const float* q, const half* pooled, f
         float sum = 0.0f;
         for (unsigned h = 0; h < pc.heads; ++h) {
             const float* qh = qs + h * 128u + lane * 4u;
-            float dot = qh[0] * k0 + qh[1] * k1 + qh[2] * k2 + qh[3] * k3;
-            #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+            // Whole warp (DPP): the return above is per block and the break per warp.
+            const float dot = zinc_warp_xor_sum(qh[0] * k0 + qh[1] * k1 + qh[2] * k2 + qh[3] * k3);
             sum += fmaxf(dot, 0.0f);
         }
         if (lane == 0u) scores[(size_t)tl * pc.stride + g] = sum * pc.scale;
