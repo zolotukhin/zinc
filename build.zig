@@ -6,6 +6,7 @@ const Backend = enum {
     metal,
     cuda,
     rocm,
+    level_zero,
     zinc_rt,
 };
 
@@ -162,6 +163,134 @@ fn configureRocmModule(
     module.linkSystemLibrary("hipblas", .{});
 }
 
+fn configureLevelZeroModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    module: *std.Build.Module,
+) void {
+    addCudaBindings(b, target, module);
+    // Intel Level Zero backend (bring-up) — Linux + Intel Arc. Like ROCm, it
+    // reuses the CUDA-side orchestration through its C ABI; this shim
+    // implements that ABI on the oneAPI Level Zero loader. Level Zero has no
+    // runtime compiler for kernels.cu, so addLevelZeroKernels builds the module
+    // ahead of time. The Level Zero headers are vendored (MIT) because distro
+    // packages often ship only the loader.
+    module.addCSourceFile(.{
+        .file = b.path("src/level_zero/level_zero_shim.c"),
+        .flags = &.{"-std=c11"},
+    });
+    module.addIncludePath(b.path("src/cuda"));
+    module.addIncludePath(b.path("third_party/level-zero/include"));
+    module.linkSystemLibrary("ze_loader", .{});
+}
+
+/// Compile kernels.cu for Level Zero: clang's HIP front end emits LLVM IR for
+/// spirv64, LLVM's SPIR-V backend writes the module, and Intel's ocloc turns it
+/// into a native binary for `device`. Returns the installed asset paths.
+fn addLevelZeroKernels(b: *std.Build, device: []const u8) []const []const u8 {
+    // Each tool is looked up when the kernels build, so a missing one fails
+    // only this step and names itself. Point an option at a full path to use
+    // another LLVM (the SPIR-V backend and HIP spirv64 offload need LLVM 20+).
+    const tool = struct {
+        fn find(owner: *std.Build, option: []const u8, default: []const u8, what: []const u8) std.Build.LazyPath {
+            const name = owner.option([]const u8, option, owner.fmt("{s} for -Dbackend=level_zero (default: {s} on PATH)", .{ what, default })) orelse default;
+            return owner.findProgramLazy(.{ .names = &.{name} });
+        }
+    };
+    const clang = tool.find(b, "level-zero-clang", "clang", "clang with HIP spirv64 offload");
+    const opt = tool.find(b, "level-zero-opt", "opt", "LLVM opt");
+    const llc = tool.find(b, "level-zero-llc", "llc", "LLVM llc with the SPIR-V target");
+    const spirv_val = tool.find(b, "level-zero-spirv-val", "spirv-val", "SPIRV-Tools spirv-val");
+    const ocloc = tool.find(b, "level-zero-ocloc", "ocloc", "Intel ocloc (intel-compute-runtime)");
+
+    const helper = b.addExecutable(.{
+        .name = "zinc-level-zero-kernels",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/level_zero_kernels.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    const source = b.path("src/shaders/cuda/kernels.cu");
+
+    // ZINC_ROCM selects the kernels' HIP branches; ZINC_INTEL swaps in
+    // zinc_intel_hip.h and leaves out what Intel cannot run (see kernels.cu).
+    const front = std.Build.Step.Run.create(b, "compile kernels.cu to LLVM IR (spirv64)");
+    front.addFileArg(clang);
+    front.addArgs(&.{
+        "-x",         "hip",                     "--offload=spirv64",
+        "-nogpulib",  "-nogpuinc",               "--cuda-device-only",
+        "-std=c++17", "-DZINC_ROCM=1",           "-DZINC_INTEL=1",
+        "-O3",        "-Wno-unknown-attributes", "-fno-hip-fp32-correctly-rounded-divide-sqrt",
+        "-S",         "-emit-llvm",
+    });
+    // The HIP sources ask for unrolls the spirv64 target declines and carry
+    // ROCm-reviewed shift expressions; neither warning is actionable here.
+    front.addArgs(&.{ "-Wno-pass-failed", "-Wno-shift-op-parentheses" });
+    front.addFileArg(source);
+    front.addFileInput(b.path("src/shaders/cuda/zinc_intel_hip.h"));
+    front.addArg("-o");
+    const ir = front.addOutputFileArg("kernels.ll");
+
+    const fix = b.addRunArtifact(helper);
+    fix.addArg("fix-ir");
+    fix.addFileArg(ir);
+    const fixed = fix.addOutputFileArg("kernels.fixed.ll");
+
+    const passes = std.Build.Step.Run.create(b, "infer Level Zero address spaces");
+    passes.addFileArg(opt);
+    passes.addArgs(&.{ "-mtriple=spirv64", "-passes=infer-address-spaces,instcombine,simplifycfg", "-S" });
+    passes.addFileArg(fixed);
+    passes.addArg("-o");
+    const optimized = passes.addOutputFileArg("kernels.opt.ll");
+
+    const backend = std.Build.Step.Run.create(b, "write the SPIR-V kernel module");
+    backend.addFileArg(llc);
+    backend.addArgs(&.{
+        "-O3",
+        "-mtriple=spirv64-unknown-unknown",
+        "-filetype=obj",
+        "--spirv-ext=+SPV_KHR_integer_dot_product,+SPV_EXT_shader_atomic_float_add,+SPV_INTEL_subgroups,+SPV_KHR_expect_assume",
+    });
+    backend.addFileArg(optimized);
+    backend.addArg("-o");
+    const spirv = backend.addOutputFileArg("kernels.spv");
+
+    const validate = std.Build.Step.Run.create(b, "validate the SPIR-V kernel module");
+    validate.addFileArg(spirv_val);
+    validate.addFileArg(spirv);
+    validate.expectExitCode(0);
+
+    // Auto large-GRF asks IGC to give register-heavy kernels (the delta-net
+    // scans) 256 registers instead of spilling; the shim passes the same flag
+    // when it falls back to the SPIR-V on another device. ocloc accepts unknown
+    // options silently: ZINC_L0_DEBUG=1 prints each kernel's remaining spill.
+    const native = std.Build.Step.Run.create(b, b.fmt("compile Level Zero kernels for {s}", .{device}));
+    native.addFileArg(ocloc);
+    native.addArgs(&.{ "compile", "-q", "-spirv_input", "-file" });
+    native.addFileArg(spirv);
+    native.addArgs(&.{ "-device", device, "-options", "-ze-intel-enable-auto-large-GRF-mode", "-output", "kernels", "-output_no_suffix", "-out_dir" });
+    const native_dir = native.addOutputDirectoryArg("ocloc");
+    native.step.dependOn(&validate.step);
+
+    const stamp = b.addRunArtifact(helper);
+    stamp.addArg("hash");
+    stamp.addFileArg(source);
+    const hash = stamp.addOutputFileArg("kernels.cu.fnv1a64");
+
+    const assets = [_]struct { []const u8, std.Build.LazyPath }{
+        .{ "share/zinc/level_zero/kernels.bin", native_dir.path(b, "kernels.bin") },
+        .{ "share/zinc/level_zero/kernels.spv", spirv },
+        .{ "share/zinc/level_zero/kernels.cu.fnv1a64", hash },
+    };
+    const installed = b.allocator.alloc([]const u8, assets.len) catch @panic("OOM");
+    for (assets, installed) |asset, *path| {
+        b.getInstallStep().dependOn(&b.addInstallFile(asset[1], asset[0]).step);
+        path.* = asset[0];
+    }
+    return installed;
+}
+
 fn rocmHome(b: *std.Build) []const u8 {
     return b.graph.environ_map.get("ROCM_PATH") orelse
         b.graph.environ_map.get("ROCM_HOME") orelse
@@ -252,7 +381,7 @@ fn addLiveEnvCommand(b: *std.Build, bun_exe: []const u8, vars: []const []const u
 }
 
 pub fn build(b: *std.Build) void {
-    const requested_backend = b.option(Backend, "backend", "Select inference backend: auto, vulkan, metal, cuda, rocm, zinc_rt. auto picks Metal on macOS, ROCm on x86_64 Linux with ROCm development headers installed, and Vulkan otherwise") orelse .auto;
+    const requested_backend = b.option(Backend, "backend", "Select inference backend: auto, vulkan, metal, cuda, rocm, level_zero, zinc_rt. auto picks Metal on macOS, ROCm on x86_64 Linux with ROCm development headers installed, and Vulkan otherwise; level_zero (native Intel, bring-up) is never picked automatically") orelse .auto;
     const target = b.standardTargetOptions(.{
         .default_target = if (requested_backend == .zinc_rt)
             .{ .cpu_model = .native }
@@ -305,6 +434,9 @@ pub fn build(b: *std.Build) void {
     }
     if (selected_backend == .rocm and !is_linux) {
         @panic("-Dbackend=rocm currently requires a Linux target (AMD + ROCm toolkit)");
+    }
+    if (selected_backend == .level_zero and !is_linux) {
+        @panic("-Dbackend=level_zero currently requires a Linux target (Intel GPU + Level Zero loader)");
     }
 
     const build_options = b.addOptions();
@@ -661,9 +793,13 @@ pub fn build(b: *std.Build) void {
     }
 
     // Release packages verify the complete installed asset set, not merely
-    // that one shader exists. ROCm/CUDA kernels are embedded in the binary.
+    // that one shader exists. ROCm/CUDA kernels are embedded in the binary;
+    // Level Zero installs a prebuilt module beside it.
     var runtime_assets: std.ArrayList([]const u8) = .empty;
-    if (selected_backend == .vulkan) {
+    if (selected_backend == .level_zero) {
+        const device = b.option([]const u8, "level-zero-device", "ocloc device for the native Level Zero kernels (default: bmg-g31, Arc Pro B70); other devices compile the installed SPIR-V on first use") orelse "bmg-g31";
+        runtime_assets.appendSlice(b.allocator, addLevelZeroKernels(b, device)) catch @panic("OOM");
+    } else if (selected_backend == .vulkan) {
         inline for (shader_sources) |name| {
             runtime_assets.append(b.allocator, b.fmt("share/zinc/shaders/{s}.spv", .{name})) catch @panic("OOM");
         }
@@ -718,6 +854,8 @@ pub fn build(b: *std.Build) void {
         configureCudaModule(b, target, exe_mod);
     } else if (selected_backend == .rocm) {
         configureRocmModule(b, target, exe_mod);
+    } else if (selected_backend == .level_zero) {
+        configureLevelZeroModule(b, target, exe_mod);
     } else {
         configureVulkanModule(b, target, exe_mod);
     }
@@ -730,9 +868,9 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
 
     if (is_linux) {
-        // Both native backends share a portable C ABI. Analyze their distinct
+        // The native backends share a portable C ABI. Analyze their distinct
         // compile-time branches without an SDK, a driver or any GPU execution.
-        for ([_][]const u8{ "cuda", "rocm" }) |native_backend| {
+        for ([_][]const u8{ "cuda", "rocm", "level_zero" }) |native_backend| {
             const check_options = b.addOptions();
             check_options.addOption([]const u8, "version", build_version);
             check_options.addOption([]const u8, "commit", build_commit);
@@ -1234,6 +1372,8 @@ pub fn build(b: *std.Build) void {
         configureCudaModule(b, target, test_mod);
     } else if (selected_backend == .rocm) {
         configureRocmModule(b, target, test_mod);
+    } else if (selected_backend == .level_zero) {
+        configureLevelZeroModule(b, target, test_mod);
     } else {
         configureVulkanModule(b, target, test_mod);
     }
@@ -1308,6 +1448,16 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_model_discovery_tests = b.addRunArtifact(model_discovery_tests);
+    // The Level Zero kernel build helper runs on every host; test it everywhere.
+    const level_zero_kernel_tool_tests = addTest(b, .{
+        .name = "level-zero-kernel-tool-tests",
+        .root_module = createModule(b, .{
+            .root_source_file = b.path("tools/level_zero_kernels.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_level_zero_kernel_tool_tests = b.addRunArtifact(level_zero_kernel_tool_tests);
 
     // Keep the RSS contract in its own process: its glibc test tunables must
     // never affect the server or the other unit tests. No GPU/model is opened.
@@ -1339,6 +1489,7 @@ pub fn build(b: *std.Build) void {
     test_build_step.dependOn(&zinc_rt_entry_tests.step);
     test_build_step.dependOn(&host_io_tests.step);
     test_build_step.dependOn(&model_discovery_tests.step);
+    test_build_step.dependOn(&level_zero_kernel_tool_tests.step);
     test_build_step.dependOn(&host_memory_probe.step);
     if (metal_bench_cli_tests) |tests| test_build_step.dependOn(&tests.step);
     // The default test target is CPU-only. Full mode includes model-loading
@@ -1378,6 +1529,7 @@ pub fn build(b: *std.Build) void {
     print_summary.step.dependOn(&run_zinc_rt_entry_tests.step);
     print_summary.step.dependOn(&run_host_io_tests.step);
     print_summary.step.dependOn(&run_model_discovery_tests.step);
+    print_summary.step.dependOn(&run_level_zero_kernel_tool_tests.step);
     print_summary.step.dependOn(&run_host_memory_probe.step);
     // `-Dbun-tests=false` creates no Bun step at all.
     if (bun_tests) {

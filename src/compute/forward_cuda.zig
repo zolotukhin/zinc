@@ -24,7 +24,14 @@ const log = std.log.scoped(.cuda_fwd);
 const CudaBuffer = buffer.CudaBuffer;
 const CudaPipeline = pipeline.CudaPipeline;
 const LoadedTensor = loader.LoadedTensor;
-const is_rocm = std.mem.eql(u8, build_options.backend, "rocm");
+/// The Level Zero bring-up compiles kernels.cu's HIP dialect for Intel
+/// (ZINC_ROCM plus ZINC_INTEL), so it follows the ROCm kernel choices below.
+/// `is_level_zero` marks where it cannot: the gfx12 WMMA GEMMs are not in its
+/// module, so prefill dequantizes to f16 for the shim's GEMM instead, MoE
+/// experts stay on the matvecs, and MTP is off by default until its verify
+/// kernels are validated on Intel.
+const is_level_zero = std.mem.eql(u8, build_options.backend, "level_zero");
+const is_rocm = std.mem.eql(u8, build_options.backend, "rocm") or is_level_zero;
 const bounded_prefill = @import("bounded_prefill.zig");
 const rocm_memory_chunk = 224;
 // Kept as one constant because all decode call sites must use the same launch
@@ -1524,12 +1531,12 @@ const Q8AttentionScratch = struct {
 pub const ForwardCuda = struct {
     pub const MtpProcessPolicy = struct {
         operator_allowed: bool = true,
-        default_enabled: bool = is_rocm,
+        default_enabled: bool = is_rocm and !is_level_zero,
     };
 
     pub fn readMtpProcessPolicy() MtpProcessPolicy {
         const configured = host_io.getenv("ZINC_MTP") != null;
-        const enabled = envFlag("ZINC_MTP", is_rocm);
+        const enabled = envFlag("ZINC_MTP", is_rocm and !is_level_zero);
         return .{ .operator_allowed = !configured or enabled, .default_enabled = enabled };
     }
 
@@ -2303,14 +2310,23 @@ pub const ForwardCuda = struct {
             self.use_q4_pair_reduce = if (q4_pair_reduce) |v| !(std.mem.eql(u8, v, "0") or
                 std.ascii.eqlIgnoreCase(v, "off") or std.ascii.eqlIgnoreCase(v, "false") or
                 std.ascii.eqlIgnoreCase(v, "no")) else true;
+            // Level Zero defaults: the FFN gate/up/SwiGLU kernel reads F32
+            // activations. Its packed-Q8 form ran at ~45% of memory bandwidth
+            // on the Arc Pro B70 (Qwen 3.5 9B decode 66 -> 80 tok/s without it).
+            // The dedicated Q6_K down path is off too: the down projection then
+            // takes the shared Q6_K projection path (still packed Q8, other
+            // row width), at the same speed, and a 128-token greedy reply
+            // matched ZINC Vulkan where the dedicated path diverged at a near
+            // tie. Every other packed-Q8 matvec stays on: the F32 forms were
+            // slower there. The environment variables still override.
             const decode_q8_ffn = host_io.getenv("ZINC_ROCM_DECODE_Q8_FFN");
             self.use_decode_q8_ffn = if (decode_q8_ffn) |v| !(std.mem.eql(u8, v, "0") or
                 std.ascii.eqlIgnoreCase(v, "off") or std.ascii.eqlIgnoreCase(v, "false") or
-                std.ascii.eqlIgnoreCase(v, "no")) else true;
+                std.ascii.eqlIgnoreCase(v, "no")) else !is_level_zero;
             const decode_q8_q6 = host_io.getenv("ZINC_ROCM_DECODE_Q8_Q6");
             self.use_decode_q8_q6 = if (decode_q8_q6) |v| !(std.mem.eql(u8, v, "0") or
                 std.ascii.eqlIgnoreCase(v, "off") or std.ascii.eqlIgnoreCase(v, "false") or
-                std.ascii.eqlIgnoreCase(v, "no")) else true;
+                std.ascii.eqlIgnoreCase(v, "no")) else !is_level_zero;
             const decode_q8_lm = host_io.getenv("ZINC_ROCM_DECODE_Q8_LM");
             self.use_decode_q8_lm = if (decode_q8_lm) |v| !(std.mem.eql(u8, v, "0") or
                 std.ascii.eqlIgnoreCase(v, "off") or std.ascii.eqlIgnoreCase(v, "false") or
@@ -3160,6 +3176,14 @@ pub const ForwardCuda = struct {
             return self.resetState();
         }
         try self.checkExecution();
+        // Level Zero: decode's packed-Q8 matvecs need the batch scratch, which
+        // only a batched prefill allocates, and short server prompts prefill
+        // per token. The F32-activation matvecs they fall back to ran at about
+        // half speed on the Arc Pro B70 (Qwen 3.5 9B server decode 52 vs 80
+        // tok/s), so allocate it here. Without the memory, decode stays F32.
+        if (is_level_zero and self.batch == null) {
+            if (self.ensureBatch(1)) |_| {} else |err| log.warn("Level Zero: no memory for decode's packed-Q8 scratch ({s}); decode uses the slower F32-activation matvecs", .{@errorName(err)});
+        }
         self.slot_decode_q8_allowed = prefill_policy.useSlotDecodeQ8(false, self.slotPrefillOptions());
         const cc = self.ssm_conv_slots orelse return;
         const ss = self.ssm_state_slots orelse return;
@@ -3593,10 +3617,12 @@ pub const ForwardCuda = struct {
         self.use_cublas = cublasDefaultOn();
         // On ROCm, Q4/Q5/Q6 use the native pre-quantized Q8 kernels: repeated
         // hipBLAS dequantization was slower on gfx1201. F32 (and Q8_0) still use
-        // hipBLAS. CUDA keeps its established cuBLAS quant defaults.
-        self.use_cublas_q4 = self.use_cublas and !is_rocm and host_io.getenv("ZINC_BATCHED_CUBLAS_NOQ4") == null;
-        self.use_cublas_q5 = self.use_cublas and !is_rocm and host_io.getenv("ZINC_BATCHED_CUBLAS_NOQ5") == null;
-        self.use_cublas_q6 = self.use_cublas and !is_rocm and host_io.getenv("ZINC_BATCHED_CUBLAS_NOQ6") == null;
+        // hipBLAS. CUDA keeps its established cuBLAS quant defaults. Level Zero
+        // has no WMMA kernels, so it dequantizes to f16 for the shim's GEMM.
+        const quant_blas = !is_rocm or is_level_zero;
+        self.use_cublas_q4 = self.use_cublas and quant_blas and host_io.getenv("ZINC_BATCHED_CUBLAS_NOQ4") == null;
+        self.use_cublas_q5 = self.use_cublas and quant_blas and host_io.getenv("ZINC_BATCHED_CUBLAS_NOQ5") == null;
+        self.use_cublas_q6 = self.use_cublas and quant_blas and host_io.getenv("ZINC_BATCHED_CUBLAS_NOQ6") == null;
         self.use_cublas_q8 = self.use_cublas and !self.model.placement.host_embeddings and host_io.getenv("ZINC_BATCHED_CUBLAS_NOQ8") == null;
         // ROCm initializes this threshold to 1 because hipBLAS F32 projection
         // batching wins even on short prompts; CUDA retains its existing gate.
@@ -3612,8 +3638,9 @@ pub const ForwardCuda = struct {
         // path there until native gfx12 grouped kernels exist. Calling the stubs
         // leaves routed-output scratch stale across requests and corrupts a reused
         // server after its first prompt.
-        self.use_tc_experts = moeTcDefaultOn();
-        self.tc_experts_forced = moeTcForced();
+        // Level Zero leaves the grouped expert GEMMs (gfx12 WMMA) out of its module.
+        self.use_tc_experts = !is_level_zero and moeTcDefaultOn();
+        self.tc_experts_forced = !is_level_zero and moeTcForced();
         if (is_rocm) self.moe_tc_min_t = 16;
         if (profile and d.n_experts > 0) {
             log.info("MoE prefill policy: T={d} enabled={} forced={} min_t={d}", .{ T, self.use_tc_experts, self.tc_experts_forced, self.moe_tc_min_t });
@@ -6346,9 +6373,12 @@ pub const ForwardCuda = struct {
         const use_dp4a = !use_f16 and !use_mma and idx == 0 and host_io.getenv("ZINC_PREFILL_DP4A") != null;
         const use_q8 = !use_f16 and !use_mma and !use_dp4a and
             (idx == 0 or (is_rocm and (idx == 1 or idx == 2))) and prefillQ8On();
-        const use_lowsmem = !use_f16 and !use_mma and !use_dp4a and !use_q8 and idx == 0 and (host_io.getenv("ZINC_PREFILL_LOWSMEM") == null or
+        // Level Zero has none of the WMMA tiles below; when the f16 GEMM above
+        // could not run (a weight larger than its dequant scratch), the plain
+        // tiled kernels (pipes.gemm) do.
+        const use_lowsmem = !is_level_zero and !use_f16 and !use_mma and !use_dp4a and !use_q8 and idx == 0 and (host_io.getenv("ZINC_PREFILL_LOWSMEM") == null or
             !std.mem.eql(u8, host_io.getenv("ZINC_PREFILL_LOWSMEM").?, "0"));
-        const use_tc = !use_f16 and !use_dp4a and !use_lowsmem and idx == 0 and (host_io.getenv("ZINC_PREFILL_TC") == null or
+        const use_tc = !is_level_zero and !use_f16 and !use_dp4a and !use_lowsmem and idx == 0 and (host_io.getenv("ZINC_PREFILL_TC") == null or
             !std.mem.eql(u8, host_io.getenv("ZINC_PREFILL_TC").?, "0"));
 
         // Check for cached fp16 weight when ZINC_PREFILL_F16 is set
@@ -6473,6 +6503,8 @@ pub const ForwardCuda = struct {
                 }
             } else if (use_dp4a) {
                 cmd.dispatch(&self.pipes.gemm_q4k_dp4a, .{ ceilDiv(M, 64), ceilDiv(T, 64), 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, x, y }, &push, @sizeOf(GemmPush), 0);
+            } else if (is_level_zero) {
+                cmd.dispatch(&self.pipes.gemm[idx], .{ ceilDiv(M, 64), ceilDiv(T, 64), 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(GemmPush), 0);
             } else if (idx == 3 and q8TcLowsmemOn()) {
                 cmd.dispatch(&self.pipes.gemm_q8_0_tc_lowsmem, .{ ceilDiv(M, 64), ceilDiv(T, 64), 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(GemmPush), 0);
             } else if (idx == 2) {
@@ -9666,6 +9698,8 @@ fn cublasDefaultOn() bool {
 /// Pre-quantized activation GEMM is the measured ROCm default for Q4/Q5/Q6
 /// prefill. CUDA keeps it opt-in. ZINC_PREFILL_Q8 remains an A/B opt-out/opt-in.
 fn prefillQ8On() bool {
+    // The ROCm Q8 prefill GEMMs are gfx12 WMMA; Level Zero does not build them.
+    if (is_level_zero) return false;
     const v = host_io.getenv("ZINC_PREFILL_Q8") orelse return is_rocm;
     return !(std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "off") or
         std.ascii.eqlIgnoreCase(v, "false") or std.ascii.eqlIgnoreCase(v, "no"));

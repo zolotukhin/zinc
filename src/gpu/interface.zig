@@ -10,9 +10,13 @@ const build_options = @import("build_options");
 pub const is_metal = builtin.os.tag == .macos;
 /// True when compiling for Linux with the ROCm backend (AMD + HIP).
 pub const is_rocm = builtin.os.tag == .linux and std.mem.eql(u8, build_options.backend, "rocm");
-/// True for the CUDA-family orchestration shared by native CUDA and ROCm/HIP.
+/// True when compiling for Linux with the native Intel backend on Level Zero
+/// (bring-up). It runs kernels.cu's HIP dialect through the CUDA-family
+/// orchestration, but none of ROCm's product features (Qwen4, Inkling, Q8 KV).
+pub const is_level_zero = builtin.os.tag == .linux and std.mem.eql(u8, build_options.backend, "level_zero");
+/// True for the CUDA-family orchestration shared by native CUDA, ROCm/HIP and Level Zero.
 pub const is_cuda = builtin.os.tag == .linux and
-    (std.mem.eql(u8, build_options.backend, "cuda") or is_rocm);
+    (std.mem.eql(u8, build_options.backend, "cuda") or is_rocm or is_level_zero);
 /// True when compiling for Linux with the Vulkan backend (Intel Arc; legacy AMD path).
 pub const is_vulkan = builtin.os.tag == .linux and !is_cuda;
 
