@@ -216,6 +216,10 @@ pub const entries = [_]CatalogEntry{
         .required_vram_bytes = 7 * 1024 * 1024 * 1024,
         .default_context_length = 4096,
         // The model's own window; Q8 KV past 131,072 tokens (kv_storage.f32_max_context).
+        // Its plan is 12.6 GiB at 262,144 tokens, peaking 0.3 GiB above that
+        // on a 32 GB card, so a 16 GB card keeps it with about 2 GiB spare
+        // (computed, not measured on one); the fit lowers it on a card with
+        // less free memory.
         .rocm_context_length = 262144,
         .recommended_for_chat = true,
         .thinking_stable = true,

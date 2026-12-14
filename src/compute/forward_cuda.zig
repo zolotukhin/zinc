@@ -2460,7 +2460,7 @@ pub const ForwardCuda = struct {
             .max_ctx = max_ctx,
             .kv_format = kv_format,
             .q8_kv_arith = q8_kv_arith,
-            .long_q8 = q8_kv_arith and max_ctx > kv_storage.f32_max_context,
+            .long_q8 = kv_storage.hybridLongQ8(kv_format, model.config.architecture, max_ctx),
             .q8_attention_half = q8_attention_half,
             .q8_decode_v2_q4 = q8_decode_v2_q4,
             .q8_decode_v2_q5 = q8_decode_v2_q5,
@@ -2837,12 +2837,12 @@ pub const ForwardCuda = struct {
             // Long-context decode attention splits each head's keys across blocks.
             if (attnSplitShape(d) and envFlag("ZINC_ATTN_SPLIT", true))
                 self.attn_split = try init_guard.createBuffer(@as(usize, d.n_head) * attn_max_splits * (d.head_dim + 2) * f4);
-        }
-        // A hybrid's long Q8 context splits decode attention as Qwen4's does:
-        // one workgroup per head would read every key of a 262,144-token
-        // cache alone.
-        if (self.long_q8 and attnSplitShape(d) and envFlag("ZINC_ATTN_SPLIT", true))
+        } else if (self.long_q8 and attnSplitShape(d) and envFlag("ZINC_ATTN_SPLIT", true)) {
+            // A hybrid's long Q8 context (never Qwen4's: hybridLongQ8) splits
+            // decode attention as Qwen4's does: one workgroup per head would
+            // read every key of a 262,144-token cache alone.
             self.attn_split = try init_guard.createBuffer(@as(usize, d.n_head) * attn_max_splits * (d.head_dim + 2) * f4);
+        }
 
         init_guard.commit();
         if (self.q4 != null) self.initLmQ4();
@@ -5659,7 +5659,13 @@ pub const ForwardCuda = struct {
         {
             // A long Q8 context's prompt: F16 GEMMs over key tiles expanded
             // once per KV head, with F32 scores and softmax state. Without
-            // its scratch, q8BlasAttention below.
+            // its scratch, q8BlasAttention below. This makes FP16 matrix
+            // inputs the default past 131,072 tokens, where FP16 stayed
+            // opt-in before: at 200K tokens these tiles agreed with the
+            // reference's Q8 cache more closely than the FP32-input path
+            // (mean |dlogp| 0.019 against 0.028 on Qwen 3.5 9B) and ran
+            // 1.5x faster. ZINC_F32_ATTN_BLAS=0 restores q8BlasAttention, and
+            // a context of 131,072 or less never takes this branch.
         } else if (self.kv_format == .q8 and self.q4 == null and T >= 256 and envFlag("ZINC_Q8_ATTN_BLAS", true)) {
             try self.q8BlasAttention(&cmd, &b.q, &self.kv_k[L], &self.kv_v[L], &b.attn_out, attn);
         } else if ((self.kv_format == .f32 or self.q4 != null) and is_rocm and self.use_cublas and d.head_dim % 4 == 0 and
@@ -8726,7 +8732,9 @@ pub const ForwardCuda = struct {
     /// attn_out_buf), when the split scratch exists, no graph is being
     /// captured and there are at least attn_split_min_keys keys: the dispatches
     /// attentionDecodeCore records for a row without QSA or a fused gate.
-    /// False records nothing.
+    /// False records nothing, and the caller falls back as attentionDecodeCore
+    /// does: under graph capture (opt-in on ROCm) to the kernels a replay
+    /// can run at any length, tiled online softmax past 8,192 keys.
     fn splitDecodeAttention(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, k: *const CudaBuffer, v: *const CudaBuffer, seq_len: u32) bool {
         const d = self.d;
         if (self.attn_split.size == 0 or self.capturing or seq_len < attn_split_min_keys) return false;
@@ -9955,6 +9963,8 @@ pub const ForwardCuda = struct {
             cmd.dispatch(&self.pipes.naive_attention, .{ d.n_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &self.sinks, &b.attn_out }, &attn, @sizeOf(AttnPush), (base + T) * 4);
             return true;
         }
+        // `qsa` comes from Qwen4's qsaDispatch and is false whenever q4 is
+        // null, so a hybrid's long Q8 verify never reaches this unwrap.
         const sel: ?*const qwen4_cuda.Qsa = if (qsa) &self.q4.?.qsa.? else null;
         const sparse: ?launch_sizes.VerifySparse = if (sel) |s| .{ .first = s.firstSparse(), .max_keys = s.maxKeys() } else null;
         const plan = launch_sizes.verifyRowPlan(base, T, sparse) orelse return false;
