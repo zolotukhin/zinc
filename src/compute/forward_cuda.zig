@@ -2057,9 +2057,13 @@ pub const ForwardCuda = struct {
         pipes.dmmv_q6k_q8_fast = try init_guard.createPipeline(src.ptr, "dmmv_q6k_q8_fast");
         pipes.dmmv_f32_dual = try init_guard.createPipeline(src.ptr, "dmmv_f32_dual");
         pipes.dmmv_bf16 = try init_guard.createPipeline(src.ptr, "dmmv_bf16");
+        // The 2..8-token matvecs' _tr kernels reduce each block's sums with
+        // zinc_warp_sums, bit-identical (ZINC_BTOK_TR=0 keeps one reduction
+        // per sum).
+        const btok_tr = qwen4_cuda.btokTrOn();
         inline for (.{ "2", "3", "4", "5", "6", "7", "8" }, 0..) |suf, i| {
-            pipes.dmmv_bf16_btok[i] = try init_guard.createPipeline(src.ptr, "dmmv_bf16_btok" ++ suf);
-            pipes.dmmv_multi4_btok[i] = try init_guard.createPipeline(src.ptr, "dmmv_multi4_btok" ++ suf);
+            pipes.dmmv_bf16_btok[i] = try init_guard.createPipeline(src.ptr, if (btok_tr) "dmmv_bf16_btok" ++ suf ++ "_tr" else "dmmv_bf16_btok" ++ suf);
+            pipes.dmmv_multi4_btok[i] = try init_guard.createPipeline(src.ptr, if (btok_tr) "dmmv_multi4_btok" ++ suf ++ "_tr" else "dmmv_multi4_btok" ++ suf);
         }
         pipes.dmmv_f32_dual_btok2 = try init_guard.createPipeline(src.ptr, "dmmv_f32_dual_btok2");
         pipes.dmmv_f32_dual_btok3 = try init_guard.createPipeline(src.ptr, "dmmv_f32_dual_btok3");
@@ -2282,10 +2286,10 @@ pub const ForwardCuda = struct {
             pipes.dmmv_q4k_btok[i] = try init_guard.createPipeline(src.ptr, "dmmv_q4k_btok" ++ suf);
             pipes.dmmv_q6k_btok[i] = try init_guard.createPipeline(src.ptr, "dmmv_q6k_btok" ++ suf);
             pipes.dmmv_q5k_btok[i] = try init_guard.createPipeline(src.ptr, "dmmv_q5k_btok" ++ suf);
-            pipes.dmmv_q8_0_btok[i] = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_btok" ++ suf);
+            pipes.dmmv_q8_0_btok[i] = try init_guard.createPipeline(src.ptr, if (i < 7 and btok_tr) "dmmv_q8_0_btok" ++ suf ++ "_tr" else "dmmv_q8_0_btok" ++ suf);
         }
         inline for (.{ "2", "3", "4", "5", "6", "7", "8" }, 0..) |suf, i| {
-            pipes.dmmv_q8_0_btok_r4[i] = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_btok" ++ suf ++ "_r4");
+            pipes.dmmv_q8_0_btok_r4[i] = try init_guard.createPipeline(src.ptr, if (btok_tr) "dmmv_q8_0_btok" ++ suf ++ "_r4_tr" else "dmmv_q8_0_btok" ++ suf ++ "_r4");
         }
         log.info("nvrtc: compiled {d} kernel pipelines", .{193});
 
