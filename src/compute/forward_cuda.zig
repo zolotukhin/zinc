@@ -8227,7 +8227,7 @@ pub const ForwardCuda = struct {
         };
         std.debug.assert(!required or self.q4.?.sparseAttentionReady());
         self.q4_chunk = chunk;
-        log.info("Qwen4: prefill chunks of {d} tokens, fitted before the first prefill ({d} MiB were free)", .{ chunk, free_mib });
+        log.info("Qwen4: prefill chunks of {d} tokens, fitted at load ({d} MiB were free)", .{ chunk, free_mib });
         const d = self.d;
         // Not self.use_cublas: prefillLayersBatched sets it from
         // cublasDefaultOn only after this runs.
