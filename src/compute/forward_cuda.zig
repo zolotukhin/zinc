@@ -2807,7 +2807,11 @@ pub const ForwardCuda = struct {
     }
 
     pub fn deinit(self: *ForwardCuda) void {
-        @setEvalBranchQuota(2000);
+        // The `inline for` over Pipelines' fields below compares each field
+        // name against several others at compile time, so the branch count
+        // grows with the field count. A fixed quota broke the ROCm build when
+        // two PRs each added pipelines; scale it with the struct instead.
+        @setEvalBranchQuota(64 * @typeInfo(Pipelines).@"struct".field_names.len);
         const a = self.allocator;
         // Before the ordinary state is released: it may hold views of slot buffers.
         self.releaseQ4Slots();
