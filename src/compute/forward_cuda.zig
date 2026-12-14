@@ -1380,6 +1380,9 @@ const Q4Slots = struct {
     ple_tokens_own: ?[]u32 = null,
     /// Host conv ring offsets, [slot * layers + L].
     conv_off: []u32 = &.{},
+    /// Each slot's prompt checkpoint (`promptCacheSlot`): a conversation that
+    /// returns to its slot prefills only what follows it.
+    prompt_caches: []?PromptCache = &.{},
     /// Whether rows of different slots decode in one pass (`q4DecodeRows`)
     /// rather than one after another, with that pass's head scores and tokens.
     batched: bool = false,
@@ -1400,8 +1403,11 @@ const Q4Slots = struct {
         buffer.freeBuffer(&self.logits);
         buffer.freeBuffer(&self.argmax);
         buffer.freeBuffer(&self.attn_rows);
+        for (self.prompt_caches) |*cache| if (cache.*) |*c| c.deinit(allocator);
+        allocator.free(self.prompt_caches);
         allocator.free(self.ple_tokens);
         allocator.free(self.conv_off);
+        self.prompt_caches = &.{};
         self.ple_tokens = &.{};
         self.conv_off = &.{};
     }
@@ -1541,6 +1547,27 @@ const PromptCache = struct {
         a.free(self.tokens);
     }
 };
+
+/// Tokens of `tokens` a checkpoint would restore: all it holds when they lead
+/// `tokens` and leave at least one to prefill, else none (restorePromptPrefix
+/// also requires the engine's MTP and SSM settings to match the capture).
+fn promptPrefixReuse(cache: *const PromptCache, tokens: []const u32) usize {
+    const n = cache.tokens.len;
+    if (!cache.valid or n == 0 or n >= tokens.len) return 0;
+    return if (std.mem.eql(u32, cache.tokens, tokens[0..n])) n else 0;
+}
+
+test "a prompt checkpoint is reused only by a prompt it leads" {
+    var cache = PromptCache{ .recurrent = &.{}, .conv = &.{}, .conv_off = &.{}, .h = &.{}, .tokens = &.{ 1, 2, 3, 4 }, .valid = true };
+    try std.testing.expectEqual(@as(usize, 4), promptPrefixReuse(&cache, &.{ 1, 2, 3, 4, 5, 6 }));
+    // The prompt itself, or a shorter one, leaves nothing to prefill after it.
+    try std.testing.expectEqual(@as(usize, 0), promptPrefixReuse(&cache, &.{ 1, 2, 3, 4 }));
+    try std.testing.expectEqual(@as(usize, 0), promptPrefixReuse(&cache, &.{ 1, 2, 3 }));
+    // Another conversation, or one edited inside the checkpoint.
+    try std.testing.expectEqual(@as(usize, 0), promptPrefixReuse(&cache, &.{ 1, 2, 9, 4, 5 }));
+    cache.valid = false;
+    try std.testing.expectEqual(@as(usize, 0), promptPrefixReuse(&cache, &.{ 1, 2, 3, 4, 5 }));
+}
 
 /// Bounded attention scratch, independent of the allocated context length.
 const Q8AttentionScratch = struct {
@@ -3111,6 +3138,8 @@ pub const ForwardCuda = struct {
         s.view_ple_conv = try Q4Slots.zeroed(a, n);
         s.conv_off = try a.alloc(u32, per_layer);
         @memset(s.conv_off, 0);
+        s.prompt_caches = try a.alloc(?PromptCache, n);
+        @memset(s.prompt_caches, null);
         for (0..layers) |li| {
             if (self.layer_is_attn[li]) {
                 const kv_stride = try self.kv_format.bytes(slot_ctx, d.kv_dim);
@@ -3484,7 +3513,7 @@ pub const ForwardCuda = struct {
     pub fn prefillBatched(self: *ForwardCuda, tokens: []const u32) !u32 {
         if (tokens.len == 0 or tokens.len > self.max_ctx) return error.InvalidPromptLength;
         self.slot_decode_q8_allowed = true;
-        errdefer if (self.prompt_cache) |*cache| {
+        errdefer if (self.promptCacheSlot().*) |*cache| {
             cache.valid = false;
         };
         self.mtp_prefill_tokens = 0;
@@ -3506,8 +3535,9 @@ pub const ForwardCuda = struct {
         const prime_chunks = tokens.len > chunk and self.mtpEnabled() and !self.force_block_ssm;
         // A served conversation resends its history every turn: an agent loop
         // otherwise prefills the whole of it again for each tool result. Qwen4
-        // checkpoints by default; other hybrids keep the opt-in.
-        const cache_on = self.n_slots == 1 and envFlag("ZINC_PROMPT_CACHE", self.q4 != null);
+        // checkpoints by default, one checkpoint per request slot; other
+        // hybrids keep the opt-in, with one slot.
+        const cache_on = (self.n_slots == 1 or self.q4_slots != null) and envFlag("ZINC_PROMPT_CACHE", self.q4 != null);
         self.last_prefill_cached = if (cache_on) try self.restorePromptPrefix(tokens, prime_chunks) else 0;
         // Leave the changing assistant/template suffix outside the checkpoint.
         // Fixed chunk boundaries preserve the uncached operation order exactly.
@@ -3523,7 +3553,7 @@ pub const ForwardCuda = struct {
             }
             if (cache_on and end == checkpoint) {
                 self.capturePromptPrefix(tokens[0..end]) catch |err| {
-                    if (self.prompt_cache) |*cache| cache.valid = false;
+                    if (self.promptCacheSlot().*) |*cache| cache.valid = false;
                     try self.checkExecution();
                     log.warn("Prompt checkpoint unavailable ({s}); continuing without reuse", .{@errorName(err)});
                 };
@@ -3533,8 +3563,19 @@ pub const ForwardCuda = struct {
         return next;
     }
 
+    /// The prompt checkpoint prefill captures and restores: the one sequence's,
+    /// or with Qwen4's request slots the active slot's.
+    fn promptCacheSlot(self: *ForwardCuda) *?PromptCache {
+        if (self.q4_slots) |s| return &s.prompt_caches[s.active];
+        return &self.prompt_cache;
+    }
+
     fn ensurePromptCache(self: *ForwardCuda) !*PromptCache {
-        if (self.prompt_cache) |*cache| return cache;
+        return self.ensurePromptCacheIn(self.promptCacheSlot());
+    }
+
+    fn ensurePromptCacheIn(self: *ForwardCuda, target: *?PromptCache) !*PromptCache {
+        if (target.*) |*cache| return cache;
         const a = self.allocator;
         const d = self.d;
         const rec = try a.alloc(CudaBuffer, d.n_layers);
@@ -3567,8 +3608,8 @@ pub const ForwardCuda = struct {
             if (ple_len > 0) ple = try buffer.createBuffer(self.ctx, @as(usize, ple_len) * @sizeOf(f32));
             pending = try buffer.createBuffer(self.ctx, @as(usize, self.q4MtpWidth()) * @sizeOf(f32));
         }
-        self.prompt_cache = .{ .recurrent = rec, .conv = conv, .conv_off = offsets, .h = h, .ple = ple, .q4_pending = pending };
-        return &self.prompt_cache.?;
+        target.* = .{ .recurrent = rec, .conv = conv, .conv_off = offsets, .h = h, .ple = ple, .q4_pending = pending };
+        return &target.*.?;
     }
 
     /// `mtp`: also copy the Qwen4 MTP head's residual.
@@ -3625,7 +3666,7 @@ pub const ForwardCuda = struct {
     /// checkpoint must carry a primed head (Qwen4: its residual and the MTP
     /// KV rows of the prefix, written by the prefill that captured it).
     fn restorePromptPrefix(self: *ForwardCuda, tokens: []const u32, prime_mtp: bool) !usize {
-        const cache = if (self.prompt_cache) |*c| c else return 0;
+        const cache = if (self.promptCacheSlot().*) |*c| c else return 0;
         const n = cache.tokens.len;
         const mtp_ready = !prime_mtp or (cache.mtp_primed and self.mtp != null and (self.q4 == null or self.mtp.?.q4 != null));
         if (!cache.valid or n == 0 or n >= tokens.len or cache.force_block != self.force_block_ssm or !mtp_ready or
@@ -3649,6 +3690,26 @@ pub const ForwardCuda = struct {
         }
         log.info("Reused {d}/{d} prompt tokens from a recurrent checkpoint", .{ n, tokens.len });
         return n;
+    }
+
+    /// How many of `tokens` a prefill on Qwen4 request slot `slot` would take
+    /// from its checkpoint: all the checkpoint holds when it leads `tokens`
+    /// (restorePromptPrefix), else none. Without slots, or with the prompt
+    /// cache off, none.
+    pub fn slotPrefixReuse(self: *const ForwardCuda, slot: u32, tokens: []const u32) usize {
+        const s = self.q4_slots orelse return 0;
+        if (slot >= s.n) return 0;
+        const cache = if (s.prompt_caches[slot]) |*c| c else return 0;
+        return promptPrefixReuse(cache, tokens);
+    }
+
+    /// Tokens Qwen4 request slot `slot`'s checkpoint holds: what admitting a
+    /// conversation that does not continue it would discard.
+    pub fn slotCheckpointTokens(self: *const ForwardCuda, slot: u32) usize {
+        const s = self.q4_slots orelse return 0;
+        if (slot >= s.n) return 0;
+        const cache = if (s.prompt_caches[slot]) |*c| c else return 0;
+        return if (cache.valid) cache.tokens.len else 0;
     }
 
     /// `final_chunk`: the prompt's last chunk, whose token is the one emitted
@@ -6731,8 +6792,13 @@ pub const ForwardCuda = struct {
     }
 
     pub fn decodeBatch(self: *ForwardCuda, tokens: []const u32, positions: []const u32, slots: []const u32, out: []u32) !void {
-        if (self.prompt_cache) |*cache| {
-            // Per-token fallback can overwrite prefix KV from position zero.
+        // Per-token fallback can overwrite prefix KV from position zero: in
+        // the one sequence, or in the slot that row decodes on.
+        if (self.q4_slots) |s| {
+            for (positions, slots) |pos, slot| if (slot < s.n) if (s.prompt_caches[slot]) |*cache| {
+                if (pos < cache.tokens.len) cache.valid = false;
+            };
+        } else if (self.prompt_cache) |*cache| {
             for (positions) |pos| if (pos < cache.tokens.len) {
                 cache.valid = false;
                 break;
@@ -9019,6 +9085,14 @@ pub const ForwardCuda = struct {
     /// Whether the prefill weight cache may take `bytes` more: under its cap,
     /// with 512 MiB of device memory left beside them. A refusal for device
     /// memory sets buffer.weight_cache_refused.
+    ///
+    /// This is the bound that lets the cache grow last: everything a run needs
+    /// is allocated at load first (KV caches, request slots and their prompt
+    /// checkpoints, reserveRuntimeScratch's scratch), and the cache only takes
+    /// what is then free, less 512 MiB. A refused insert converts that weight
+    /// on each use instead, which changes no result. With 8 Q8 slots and their
+    /// checkpoints on the R9700 it stopped at 3,348 MiB, against about 3.5 GiB
+    /// without the checkpoints, with the same prefill time.
     fn weightCacheRoom(self: *ForwardCuda, bytes: usize) bool {
         if (self.w_f16_cache_bytes + bytes > self.w_f16_cache_cap) return false;
         const reserve: u64 = 512 * 1024 * 1024;
@@ -9118,8 +9192,18 @@ pub const ForwardCuda = struct {
         if (self.fitq) |*f| f.ensure(self.ctx, d, chunk) catch |err| log.warn("FITQ scratch for {d} tokens unavailable ({s})", .{ chunk, @errorName(err) });
         if (self.embedRowsGather() != null)
             self.ensureEmbedTokCap(@max(chunk, q4_mtp_catchup_rows, mtp_max_verify)) catch |err| log.warn("embedding gather staging unavailable ({s})", .{@errorName(err)});
-        if (self.n_slots == 1 and envFlag("ZINC_PROMPT_CACHE", true))
-            _ = self.ensurePromptCache() catch |err| log.warn("prompt checkpoint unavailable ({s})", .{@errorName(err)});
+        if (envFlag("ZINC_PROMPT_CACHE", true)) {
+            // Before the first prefill, so the F16 weight cache sizes itself
+            // around them (weightCacheRoom) rather than leaving them to a
+            // late allocation.
+            if (self.q4_slots) |s| {
+                for (s.prompt_caches) |*cache|
+                    _ = self.ensurePromptCacheIn(cache) catch |err| {
+                        log.warn("prompt checkpoint unavailable ({s})", .{@errorName(err)});
+                        break;
+                    };
+            } else if (self.n_slots == 1) _ = self.ensurePromptCache() catch |err| log.warn("prompt checkpoint unavailable ({s})", .{@errorName(err)});
+        }
         if (self.lmq4 != null and self.samplingSupported())
             self.ensureLmQ4Sample() catch |err| log.warn("sampling scratch unavailable ({s})", .{@errorName(err)});
     }

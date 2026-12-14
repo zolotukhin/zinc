@@ -198,13 +198,18 @@ download is 34.9 GB.
   refused with the largest that fits. The slots decode together in one
   pass, and each request gets the tokens it would get alone at the same
   context and cache format, bit for bit. They decode greedily, without
-  drafting or the prompt cache.
+  drafting. Each slot keeps its own prompt checkpoint, about 60 MB, and the
+  server sends a returning conversation to the free slot that holds its
+  prefix, so a turn prefills only what is new, with the reply it would get
+  from a full prefill. Four 52K to 56K-token conversations took 1.4 s for
+  their second turn together, against 33.9 s without the checkpoints
+  (`ZINC_PROMPT_CACHE=0`).
   On the R9700 with the drafting sidecar attached, as a managed install has
-  it, 2, 4 or 8 Q8 slots hold 27.5 to 27.6 GiB once loaded. With every slot
-  nearly full at once (two prompts of 111K and 125K tokens, four of 56K to
-  62K, or eight of 28K to 31K), they reach at most 31.1 GiB of 31.9, as the
-  F16 weight cache fills, and log no allocation outside it and no scratch
-  fallback. Eight 256-token replies decode at 337.0 tok/s in total after
+  it, 4 and 8 Q8 slots hold 27.7 and 28.1 GiB once loaded, checkpoints
+  included. With every slot nearly full at once (four prompts of 56K to 62K
+  tokens, or eight of 28K to 31K), they reach at most 31.5 GiB of 31.9, as
+  the F16 weight cache fills, and log no allocation outside it and no
+  scratch fallback. Eight 256-token replies decode at 337.0 tok/s in total after
   51-token prompts, against 120.1 for one request alone, and at 292.5
   against 114.4 after 4,351-token prompts. F32 slots decode 2 to 5% faster
   (354.0 and 300.0). Each request is slower (42.1 tok/s at N = 8), so one

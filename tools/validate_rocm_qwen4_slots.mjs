@@ -20,7 +20,20 @@
 // context, so all N caches are nearly full together, the case that needs the
 // most device memory. It runs solo and batched only. Any server that logs a
 // device allocation after the F16 weight cache took the memory left, or a
-// scratch it could not make, fails. --vram-file names a file that reads as
+// scratch it could not make, fails.
+//
+// --turns runs two turns of N conversations long enough to leave a prompt
+// checkpoint: the second turn resends each conversation with its reply and a
+// follow-up, in reverse order, so each request must find the slot that holds
+// its prefix. Solo prefills every request in full (ZINC_PROMPT_CACHE=0); the
+// slot server must reuse a checkpoint for every second turn and still answer
+// both turns as solo does, row for row. It runs solo and batched only.
+//
+// --lengths a,b,... gives each prompt's length in tokens, about, instead of
+// the default set: for example prompts whose decode crosses a position where
+// a kernel changes path.
+//
+// --vram-file names a file that reads as
 // the device's used memory in bytes (amdgpu's mem_info_vram_used): each run
 // then reports what its server held once ready and the most it reached.
 import { spawn, execFileSync } from 'node:child_process';
@@ -44,10 +57,17 @@ export function slotContext(slots, kv = 'q8') {
 }
 
 export function parseArgs(argv) {
-  const opts = { zinc: './zig-out/bin/zinc', slots: '4', tokens: '32', kvCache: 'q8', fill: false };
+  const opts = {
+    zinc: './zig-out/bin/zinc',
+    slots: '4',
+    tokens: '32',
+    kvCache: 'q8',
+    fill: false,
+    turns: false,
+  };
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--fill') {
-      opts.fill = true;
+    if (argv[i] === '--fill' || argv[i] === '--turns') {
+      opts[argv[i].slice(2)] = true;
       continue;
     }
     const key = {
@@ -60,16 +80,18 @@ export function parseArgs(argv) {
       '--sidecar': 'sidecar',
       '--kv-cache': 'kvCache',
       '--vram-file': 'vramFile',
+      '--lengths': 'lengths',
     }[argv[i]];
     if (!key || !argv[i + 1] || argv[i + 1].startsWith('--'))
       throw new Error(
-        'Use --model FILE --gpu DEVICE --output DIR [--zinc BIN --slots 2-8 --tokens N --kv-cache q8|f32 --fill --sidecar FILE --vram-file FILE]',
+        'Use --model FILE --gpu DEVICE --output DIR [--zinc BIN --slots 2-8 --tokens N --kv-cache q8|f32 --fill|--turns --lengths A,B,... --sidecar FILE --vram-file FILE]',
       );
     opts[key] = argv[++i];
   }
   opts.gpu ??= process.env.ZINC_GPU;
   opts.slots = Number(opts.slots);
   opts.tokens = Number(opts.tokens);
+  if (opts.lengths !== undefined) opts.lengths = opts.lengths.split(',').map(Number);
   if (
     !opts.model ||
     !opts.gpu ||
@@ -80,10 +102,16 @@ export function parseArgs(argv) {
     !Number.isSafeInteger(opts.tokens) ||
     opts.tokens < 2 ||
     opts.tokens > 256 ||
-    !(opts.kvCache in slotBudget)
+    !(opts.kvCache in slotBudget) ||
+    (opts.fill && opts.turns) ||
+    (opts.lengths !== undefined &&
+      (opts.fill ||
+        opts.turns ||
+        opts.lengths.length !== opts.slots ||
+        !opts.lengths.every((n) => Number.isSafeInteger(n) && n >= 30)))
   )
     throw new Error(
-      'A model, GPU, fresh output directory, 2 to 8 slots, 2 to 256 tokens and a q8 or f32 cache are required',
+      'A model, GPU, fresh output directory, 2 to 8 slots, 2 to 256 tokens, a q8 or f32 cache, at most one of --fill, --turns and --lengths, and one length of 30 or more per slot are required',
     );
   return opts;
 }
@@ -134,11 +162,24 @@ export function checkPasses(name, rows, mode) {
   if (mode !== 'batched' && widest !== 1) throw new Error(`${name}: rows decoded together`);
 }
 
-/** Lines where a server allocated after the F16 weight cache took the memory left, or went without a scratch. */
+/**
+ * Lines where a server allocated after the F16 weight cache took the memory
+ * left, freed the cache to retry an allocation, or went without a scratch.
+ */
 export function memoryFallbacks(text) {
   return text
     .split('\n')
-    .filter((line) => /ran out of device memory|unavailable \(|out of memory/i.test(line));
+    .filter((line) =>
+      /ran out of device memory|unavailable \(|out of memory|cached F16 weights for a device allocation/i.test(
+        line,
+      ),
+    );
+}
+
+/** MiB the F16 weight cache held when it stopped for device memory, or null. A stop is by design. */
+export function weightCacheFull(text) {
+  const m = /F16 weight cache full at (\d+) MiB/.exec(text);
+  return m ? +m[1] : null;
 }
 
 /** Throws unless every reply equals solo's for the same prompt. */
@@ -187,9 +228,46 @@ export function fillPrompts(n, context) {
   });
 }
 
-function request(content, tokens) {
+/**
+ * N conversations of about 3,000 to 13,000 tokens, each long enough that its
+ * prefill leaves a checkpoint (a whole 2,048-token chunk 64 tokens short of
+ * the end), in different lengths.
+ */
+export function turnPrompts(n) {
+  return prompts(n).map(
+    (p, i) =>
+      `${p.split('.')[0]}.${' The weather was unremarkable that day.'.repeat(330 + i * 160)}`,
+  );
+}
+
+/** Prompts of about `lengths` tokens each (30 at least, the opening alone). */
+export function lengthPrompts(lengths) {
+  const heads = prompts(lengths.length).map((p) => p.split('.')[0]);
+  return lengths.map(
+    (n, i) =>
+      `${heads[i]}.${' The weather was unremarkable that day.'.repeat(Math.max(0, Math.floor((n - 30) / paddingTokens)))}`,
+  );
+}
+
+/** A conversation's second turn: its first prompt, the reply, and a follow-up. */
+export function followUp(text, reply) {
+  return [
+    { role: 'user', content: text },
+    { role: 'assistant', content: reply ?? '' },
+    { role: 'user', content: 'Now say that in one sentence.' },
+  ];
+}
+
+const reuseLine = /Reused (\d+)\/(\d+) prompt tokens/g;
+
+/** The prompt checkpoint reuses a server logged, as [reused, prompt] token pairs. */
+export function parseReuse(text) {
+  return [...text.matchAll(reuseLine)].map((m) => [+m[1], +m[2]]);
+}
+
+function request(messages, tokens) {
   return {
-    messages: [{ role: 'user', content }],
+    messages: typeof messages === 'string' ? [{ role: 'user', content: messages }] : messages,
     max_tokens: tokens,
     stream: false,
     temperature: 0,
@@ -214,13 +292,20 @@ export async function validate(opts) {
     probe.close((error) => (error ? reject(error) : resolve())),
   );
   const base = `http://127.0.0.1:${port}`;
-  const texts = opts.fill ? fillPrompts(opts.slots, context) : prompts(opts.slots);
+  const texts = opts.fill
+    ? fillPrompts(opts.slots, context)
+    : opts.turns
+      ? turnPrompts(opts.slots)
+      : opts.lengths
+        ? lengthPrompts(opts.lengths)
+        : prompts(opts.slots);
   const report = {
     model: path.basename(model),
     slots: opts.slots,
     slot_context: context,
     kv_cache: kv,
     fill: opts.fill,
+    turns: opts.turns,
     tokens: opts.tokens,
     sidecar: Boolean(opts.sidecar),
     binary_sha256: hash(await readFile(binary)),
@@ -281,7 +366,7 @@ export async function validate(opts) {
       env: { ZINC_QWEN4_SLOTS: 'serial', ...slotEnv },
     },
     { mode: 'batched', args: ['--parallel', String(opts.slots)], env: slotEnv },
-  ].filter((m) => !(opts.fill && m.mode === 'serial'));
+  ].filter((m) => !((opts.fill || opts.turns) && m.mode === 'serial'));
   try {
     for (const { mode, args, env } of modes) {
       if (interrupted) throw new Error('Interrupted');
@@ -356,15 +441,31 @@ export async function validate(opts) {
           }, 200);
         }
         const asked = [];
-        const ask = (text, i) =>
-          call('/v1/chat/completions', request(text, opts.tokens)).then((r) => {
+        const ask = (messages, i) =>
+          call('/v1/chat/completions', request(messages, opts.tokens)).then((r) => {
             asked[i] = r.usage?.prompt_tokens ?? null;
             return r.choices?.[0]?.message?.content ?? null;
           });
+        const n = texts.length;
         const started = performance.now();
-        if (mode === 'solo')
+        if (mode === 'solo') {
           for (const [i, text] of texts.entries()) run.replies.push(await ask(text, i));
-        else run.replies = await Promise.all(texts.map(ask));
+          if (opts.turns)
+            for (const [i, text] of texts.entries())
+              run.replies.push(await ask(followUp(text, run.replies[i]), n + i));
+        } else {
+          run.replies = await Promise.all(texts.map(ask));
+          if (opts.turns) {
+            // Last conversation first, 100 ms apart, so admission order
+            // differs from the first turn's.
+            const second = [];
+            for (let i = n - 1; i >= 0; i--) {
+              second[i] = ask(followUp(texts[i], run.replies[i]), n + i);
+              await sleep(100);
+            }
+            run.replies.push(...(await Promise.all(second)));
+          }
+        }
         run.seconds = Math.round(performance.now() - started) / 1000;
         run.prompt_tokens = asked;
         console.log(`${mode}: ${run.replies.length} replies in ${run.seconds} s`);
@@ -384,11 +485,22 @@ export async function validate(opts) {
         throw new Error(`${mode}: GPU diagnostics failed`);
       if (!diagnostics.includes(`KV cache: ${kv},`))
         throw new Error(`${mode}: the server did not use the ${kv} KV cache`);
+      run.reused = parseReuse(diagnostics);
+      if (opts.turns && mode === 'solo' && run.reused.length)
+        throw new Error('solo: reused a prompt checkpoint with ZINC_PROMPT_CACHE=0');
+      if (opts.turns && mode !== 'solo') {
+        const reusedAll = run.reused.length === opts.slots && run.reused.every(([r]) => r > 0);
+        if (!reusedAll)
+          throw new Error(
+            `${mode}: ${run.reused.length} of ${opts.slots} second turns reused a checkpoint`,
+          );
+      }
       run.prefill_fit =
         /prefill chunks of \d+ tokens, fitted at load \(\d+ MiB were free\)/.exec(
           diagnostics,
         )?.[0] ?? null;
       run.memory_fallbacks = memoryFallbacks(diagnostics);
+      run.weight_cache_full_mib = weightCacheFull(diagnostics);
       if (run.memory_fallbacks.length)
         throw new Error(`${mode}: ${run.memory_fallbacks.length} device memory fallbacks logged`);
       if (mode !== 'solo') {
@@ -443,6 +555,8 @@ if (import.meta.main) {
         slot_context: report.slot_context,
         kv_cache: report.kv_cache,
         fill: report.fill,
+        turns: report.turns,
+        reused: report.runs.map((run) => run.reused ?? []),
         seconds: report.runs.map((run) => run.seconds),
         vram_gib: report.runs.map((run) =>
           run.vram_held_gib === undefined

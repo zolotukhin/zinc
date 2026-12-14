@@ -4,12 +4,17 @@ import {
   compareHashes,
   compareReplies,
   fillPrompts,
+  lengthPrompts,
+  followUp,
   memoryFallbacks,
+  weightCacheFull,
   paddingTokens,
   parseArgs,
   parseHashes,
+  parseReuse,
   prompts,
   slotContext,
+  turnPrompts,
 } from './validate_rocm_qwen4_slots.mjs';
 
 const line = (pos: number, slot: number, rows: number, token: number, x: string, scores: string) =>
@@ -30,6 +35,14 @@ test('model-loading validator requires explicit inputs and 2 to 8 slots', () => 
   expect(parseArgs(args).fill).toBe(false);
   expect(parseArgs([...args, '--kv-cache', 'f32']).kvCache).toBe('f32');
   expect(parseArgs([...args, '--fill', '--slots', '2']).fill).toBe(true);
+  expect(parseArgs([...args, '--turns']).turns).toBe(true);
+  expect(() => parseArgs([...args, '--fill', '--turns'])).toThrow();
+  expect(parseArgs([...args, '--slots', '2', '--lengths', '1960,70000']).lengths).toEqual([
+    1960, 70000,
+  ]);
+  expect(() => parseArgs([...args, '--slots', '2', '--lengths', '1960'])).toThrow();
+  expect(() => parseArgs([...args, '--slots', '2', '--lengths', '10,70000'])).toThrow();
+  expect(() => parseArgs([...args, '--slots', '2', '--lengths', '1960,70000', '--fill'])).toThrow();
   expect(() => parseArgs([...args, '--kv-cache', 'q4'])).toThrow();
   expect(parseArgs([...args, '--vram-file', 'used']).vramFile).toBe('used');
   expect(parseArgs([...args, '--slots', '8']).slots).toBe(8);
@@ -108,4 +121,48 @@ test('device memory fallbacks are found in a server log', () => {
   ].join('\n');
   expect(memoryFallbacks(log)).toHaveLength(2);
   expect(memoryFallbacks('info(cuda_fwd): KV cache: q8, 1 bytes')).toHaveLength(0);
+  const evicted =
+    'warning(cuda_fwd): freeing 3348 MiB of cached F16 weights for a device allocation';
+  expect(memoryFallbacks(evicted)).toHaveLength(1);
+  // The cache stopping for memory is by design, not a fallback.
+  const full =
+    'info(cuda_fwd): F16 weight cache full at 3348 MiB: device memory is short, so further weights convert on each use';
+  expect(memoryFallbacks(full)).toHaveLength(0);
+  expect(weightCacheFull(full)).toBe(3348);
+  expect(weightCacheFull(log)).toBeNull();
+});
+
+test('second turns resend each conversation long enough to leave a checkpoint', () => {
+  const texts = turnPrompts(8);
+  expect(new Set(texts.map((t) => t.length)).size).toBe(8);
+  // About paddingTokens per sentence: the shortest passes one 2,048-token
+  // chunk plus 64, the longest fits the 32,768-token slots of N = 8.
+  const tokens = texts.map((t) => (t.split('.').length - 2) * paddingTokens + 30);
+  expect(Math.min(...tokens)).toBeGreaterThan(2048 + 64 + 500);
+  expect(Math.max(...tokens)).toBeLessThan(32768 / 2);
+  expect(followUp('q', 'a').map((m) => m.role)).toEqual(['user', 'assistant', 'user']);
+  expect(followUp('q', null)[1].content).toBe('');
+});
+
+test('checkpoint reuses are read from a server log', () => {
+  const log = [
+    'info(cuda_fwd): Reused 6144/7012 prompt tokens from a recurrent checkpoint',
+    'noise',
+    'info(cuda_fwd): Reused 2048/3101 prompt tokens from a recurrent checkpoint',
+  ].join('\n');
+  expect(parseReuse(log)).toEqual([
+    [6144, 7012],
+    [2048, 3101],
+  ]);
+  expect(parseReuse('nothing')).toEqual([]);
+});
+
+test('prompts of given lengths come out near them', () => {
+  const texts = lengthPrompts([30, 1950, 70000]);
+  const tokens = texts.map((t) => (t.split('.').length - 2) * paddingTokens + 30);
+  expect(tokens[0]).toBe(30);
+  for (const [i, n] of [1950, 70000].entries()) {
+    expect(tokens[i + 1]).toBeLessThanOrEqual(n);
+    expect(tokens[i + 1]).toBeGreaterThan(n - paddingTokens);
+  }
 });

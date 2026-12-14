@@ -179,6 +179,25 @@ pub const Chunk = struct {
     failed: bool,
 };
 
+/// Ranks a free slot for a request (`Scheduler.admitNextRanked`). A Qwen4
+/// slot whose prompt checkpoint the request continues ranks by the tokens it
+/// saves; any other by how few its checkpoint holds, so a new conversation
+/// displaces the least work. Other forwards rank every slot alike, which
+/// keeps first-free admission.
+const SlotRanker = struct {
+    fwd: Forward,
+
+    pub fn rank(self: SlotRanker, slot: u32, tokens: []const u32) i64 {
+        const q = switch (self.fwd) {
+            .qwen => |q| q,
+            else => return 0,
+        };
+        const reuse = q.slotPrefixReuse(slot, tokens);
+        if (reuse > 0) return @intCast(reuse);
+        return -@as(i64, @intCast(q.slotCheckpointTokens(slot)));
+    }
+};
+
 pub const ServeEngine = struct {
     allocator: std.mem.Allocator,
     fwd: Forward,
@@ -687,8 +706,9 @@ pub const ServeEngine = struct {
                 self.mutex.unlock();
                 break;
             }
-            // Admit every pending arrival that fits a free slot.
-            while ((self.sched.admitNext() catch null) != null) {}
+            // Admit every pending arrival that fits a free slot, each into
+            // the slot that keeps most of its prompt.
+            while ((self.sched.admitNextRanked(SlotRanker{ .fwd = self.fwd }) catch null) != null) {}
             self.mutex.unlock();
 
             // PREFILL each freshly-admitted slot (per-token B=1 decodeBatch into
