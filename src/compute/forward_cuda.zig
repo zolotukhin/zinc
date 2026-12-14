@@ -413,6 +413,7 @@ const ExpertsPush = extern struct { M: u32, K: u32, slice: u32, x_stride: u32, n
 // prompt tokens' routed/shared experts in one launch each (vs the per-token loop).
 const ExpertsBatchPush = extern struct { M: u32, K: u32, slice: u32, x_stride: u32, n_used: u32, base: u32, routing_stride: u32, x_tok_stride: u32, y_tok_stride: u32 };
 const MoeAccBatchPush = extern struct { N: u32, n_used: u32, src_stride: u32, a_tok_stride: u32, b_tok_stride: u32, routing_stride: u32 };
+const MoeCombinePush = extern struct { N: u32, n_used: u32, src_stride: u32, a_tok_stride: u32, b_tok_stride: u32, routing_stride: u32, s_tok_stride: u32 };
 const MatvecBatchPush = extern struct { M: u32, K: u32, x_tok_stride: u32, y_tok_stride: u32 };
 // T2 (qwen MoE port): grouped Tensor-core routed-expert gate/up GEMM. Twins of
 // the gemma push structs (forward_cuda_gemma.zig) — the SAME kernels
@@ -724,6 +725,7 @@ const Pipelines = struct {
     dmmv_iq4xs_experts_batched: CudaPipeline,
     dmmv_f32_batched: CudaPipeline, // router logits + shared gate scalar (all T)
     moe_weighted_acc_batched: CudaPipeline, // routed combine (all T)
+    moe_combine_shared_batched: CudaPipeline, // routed combine + gated shared expert (all T)
     sigmoid_scale_acc_batched: CudaPipeline, // shared-expert gating (all T)
     // T2 (qwen MoE port): single-launch padded grouped Tensor-core gate/up GEMM
     // over the routed experts (ZINC_MOE_TC). Same kernels as the gemma path.
@@ -2192,6 +2194,7 @@ pub const ForwardCuda = struct {
         pipes.dmmv_iq4xs_experts_batched = try init_guard.createPipeline(src.ptr, "dmmv_iq4xs_experts_batched");
         pipes.dmmv_f32_batched = try init_guard.createPipeline(src.ptr, "dmmv_f32_batched");
         pipes.moe_weighted_acc_batched = try init_guard.createPipeline(src.ptr, "moe_weighted_acc_batched");
+        pipes.moe_combine_shared_batched = try init_guard.createPipeline(src.ptr, "moe_combine_shared_batched");
         pipes.sigmoid_scale_acc_batched = try init_guard.createPipeline(src.ptr, "sigmoid_scale_acc_batched");
         // T2 (qwen MoE port): grouped Tensor-core routed gate/up experts.
         pipes.build_expert_order_padded = try init_guard.createPipeline(src.ptr, "build_expert_order_padded");
@@ -6057,7 +6060,7 @@ pub const ForwardCuda = struct {
             const tk = TopkPush{ .n_experts = d.n_experts, .k = n_used };
             cmd.dispatch(&self.pipes.softmax_topk_batched, .{ T, 1, 1 }, .{ 64, 1, 1 }, &.{ &b.router_logits_e, &b.router_table_e }, &tk, @sizeOf(TopkPush), 0);
             self.fitqGroupedDispatch(&cmd, L, T, b);
-            self.moeSharedPrefill(cmd, L, T, b);
+            self.moeSharedPrefill(cmd, L, T, b, false);
             return;
         }
         // A few tokens (a speculative verify) run decode's router and wave
@@ -6260,16 +6263,25 @@ pub const ForwardCuda = struct {
             cmd.dispatch(down_pipe, .{ n_used * d.n_embd, T, 1 }, .{ 64, 1, 1 }, &.{ &wde.gpu_buffer, &b.swiglu_e, &b.down_e, &b.router_table_e }, &pd, @sizeOf(ExpertsBatchPush), 0);
         }
         // Weighted combine of each token's n_used routed-down slices → hidden +=.
-        const ma = MoeAccBatchPush{ .N = d.n_embd, .n_used = n_used, .src_stride = d.n_embd, .a_tok_stride = d.n_embd, .b_tok_stride = n_used * d.n_embd, .routing_stride = rt_stride };
-        cmd.dispatch(&self.pipes.moe_weighted_acc_batched, .{ ceilDiv(d.n_embd, 64), T, 1 }, .{ 64, 1, 1 }, &.{ &b.hidden, &b.down_e, &b.router_table_e }, &ma, @sizeOf(MoeAccBatchPush), 0);
+        // On ROCm (where it is measured) the shared expert's gated add does it
+        // in the same pass (moe_combine_shared_batched, the same arithmetic);
+        // nothing between here and there reads hidden or writes down_e.
+        // ZINC_MOE_COMBINE_FUSED=0 keeps the two launches.
+        const routed_in_shared = is_rocm and !is_level_zero and d.n_embd % 4 == 0 and envFlag("ZINC_MOE_COMBINE_FUSED", true);
+        if (!routed_in_shared) {
+            const ma = MoeAccBatchPush{ .N = d.n_embd, .n_used = n_used, .src_stride = d.n_embd, .a_tok_stride = d.n_embd, .b_tok_stride = n_used * d.n_embd, .routing_stride = rt_stride };
+            cmd.dispatch(&self.pipes.moe_weighted_acc_batched, .{ ceilDiv(d.n_embd, 64), T, 1 }, .{ 64, 1, 1 }, &.{ &b.hidden, &b.down_e, &b.router_table_e }, &ma, @sizeOf(MoeAccBatchPush), 0);
+        }
 
-        self.moeSharedPrefill(cmd, L, T, b);
+        self.moeSharedPrefill(cmd, L, T, b, routed_in_shared);
     }
 
     /// The tail of moeFfnBlockBatched: the shared expert (dense GEMMs) gated
     /// by sigmoid(W_gi . x), added to `b.hidden`, then the block output; ends
-    /// the act16 scope the router opened and submits `cmd_in`.
-    fn moeSharedPrefill(self: *ForwardCuda, cmd_in: command.CudaCommand, L: u32, T: u32, b: *BatchScratch) void {
+    /// the act16 scope the router opened and submits `cmd_in`. With `routed`,
+    /// the routed experts' weighted combine (b.down_e) is still to be added,
+    /// and the gated add does it first.
+    fn moeSharedPrefill(self: *ForwardCuda, cmd_in: command.CudaCommand, L: u32, T: u32, b: *BatchScratch, routed: bool) void {
         var cmd = cmd_in;
         const d = self.d;
         const n_used = d.n_experts_used;
@@ -6310,8 +6322,13 @@ pub const ForwardCuda = struct {
         self.act16_ready = swiglu16;
         self.gemmDispatchPrefill(&cmd, wds, &b.swiglu_ff, &b.o, d.n_embd, sf, T);
         self.act16_ready = false;
-        const ssa = MoeAccBatchPush{ .N = d.n_embd, .n_used = n_used, .src_stride = d.n_embd, .a_tok_stride = d.n_embd, .b_tok_stride = d.n_embd, .routing_stride = rt_stride };
-        cmd.dispatch(&self.pipes.sigmoid_scale_acc_batched, .{ ceilDiv(d.n_embd, 64), T, 1 }, .{ 64, 1, 1 }, &.{ &b.hidden, &b.o, &b.gate_scalar_e }, &ssa, @sizeOf(MoeAccBatchPush), 0);
+        if (routed) {
+            const cp = MoeCombinePush{ .N = d.n_embd, .n_used = n_used, .src_stride = d.n_embd, .a_tok_stride = d.n_embd, .b_tok_stride = n_used * d.n_embd, .routing_stride = rt_stride, .s_tok_stride = d.n_embd };
+            cmd.dispatch(&self.pipes.moe_combine_shared_batched, .{ ceilDiv(d.n_embd, 256), T, 1 }, .{ 64, 1, 1 }, &.{ &b.hidden, &b.down_e, &b.router_table_e, &b.o, &b.gate_scalar_e }, &cp, @sizeOf(MoeCombinePush), 0);
+        } else {
+            const ssa = MoeAccBatchPush{ .N = d.n_embd, .n_used = n_used, .src_stride = d.n_embd, .a_tok_stride = d.n_embd, .b_tok_stride = d.n_embd, .routing_stride = rt_stride };
+            cmd.dispatch(&self.pipes.sigmoid_scale_acc_batched, .{ ceilDiv(d.n_embd, 64), T, 1 }, .{ 64, 1, 1 }, &.{ &b.hidden, &b.o, &b.gate_scalar_e }, &ssa, @sizeOf(MoeAccBatchPush), 0);
+        }
         self.blockOutputPrefill(&cmd, T, b);
         self.submit(cmd);
     }

@@ -8455,6 +8455,45 @@ extern "C" __global__ void moe_weighted_acc_batched(float* a, const float* b, co
     at[i] += sum;
 }
 
+// moe_weighted_acc_batched, then sigmoid_scale_acc_batched with the shared
+// expert's output s, in one pass over a (four columns per thread, N % 4 == 0):
+//   a[t,i] = (a[t,i] + sum_j weight_j * b[t, j*src_stride + i]) + sigmoid(c[t]) * s[t,i]
+// Each column's arithmetic is the two kernels' own, in their order (the slot
+// sum, its add to a, then the gated add), so a ends bit for bit as they leave
+// it; a is read and written once instead of twice.
+// grid = (ceil(N / 256), T), block = 64.
+struct MoeCombinePush { unsigned N, n_used, src_stride, a_tok_stride, b_tok_stride, routing_stride, s_tok_stride; };
+extern "C" __global__ void moe_combine_shared_batched(float* a, const float* b, const unsigned* routing, const float* s,
+                                                      const float* c, MoeCombinePush pc) {
+    const unsigned i = (blockIdx.x * blockDim.x + threadIdx.x) * 4u;
+    if (i >= pc.N) return;
+    const unsigned t = blockIdx.y;
+    float* at = a + (size_t)t * pc.a_tok_stride + i;
+    const float* bt = b + (size_t)t * pc.b_tok_stride + i;
+    const unsigned* rt = routing + (size_t)t * pc.routing_stride;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (unsigned j = 0; j < pc.n_used; j++) {
+        const float w = __uint_as_float(rt[pc.n_used + j]);
+        const float4 x = *(const float4*)(bt + (size_t)j * pc.src_stride);
+        s0 += w * x.x;
+        s1 += w * x.y;
+        s2 += w * x.z;
+        s3 += w * x.w;
+    }
+    const float gate = 1.0f / (1.0f + expf(-c[t]));
+    const float4 sv = *(const float4*)(s + (size_t)t * pc.s_tok_stride + i);
+    float4 h = *(float4*)at;
+    h.x += s0;
+    h.y += s1;
+    h.z += s2;
+    h.w += s3;
+    h.x += gate * sv.x;
+    h.y += gate * sv.y;
+    h.z += gate * sv.z;
+    h.w += gate * sv.w;
+    *(float4*)at = h;
+}
+
 // Token-batched twin of sigmoid_scale_acc (qwen36-MoE prefill shared-expert
 // gating): a[t,i] += sigmoid(c[t]) * b[t,i]. c is the per-token gate logit.
 extern "C" __global__ void sigmoid_scale_acc_batched(float* a, const float* b, const float* c, MoeAccBatchPush pc) {
