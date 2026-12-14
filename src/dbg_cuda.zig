@@ -14,6 +14,10 @@
 //!       Dedicated GPU regression: allocate/free single-slot KV views, then
 //!       verify the original cache still produces the same four-token decode.
 //!
+//!   ./scripts/zig.sh build rocm-dbg -Dbackend=rocm -- ctxtrace <ids|@file> <ngen> <model.gguf> [ctx] [cli|slot]
+//!       Prefill, then greedy decode; prints each step's argmax and a hash of
+//!       its F32 logits, to compare two builds bit for bit at a given context.
+//!
 //!   ./scripts/zig.sh build rocm-dbg -Dbackend=rocm -- quantize-rows
 //!       Bitwise CPU packing reference across the Y-grid limit, with guards.
 //!
@@ -40,7 +44,7 @@ const Engine = union(enum) {
     gemma: forwardgemma.ForwardGemma,
 
     fn init(allocator: std.mem.Allocator, model: *loader.Model, max_ctx: u32) !Engine {
-        if (model.config.architecture == .gemma)
+        if (model.config.architecture == .gemma or model.config.architecture == .muse_glimmer)
             return .{ .gemma = try forwardgemma.ForwardGemma.init(allocator, model, max_ctx) };
         return .{ .qwen = try forward.ForwardCuda.init(allocator, model, max_ctx) };
     }
@@ -479,6 +483,13 @@ pub fn main(process_init: std.process.Init) !void {
         const model_path = args.next() orelse DEFAULT_MODEL;
         const reps = if (args.next()) |r| try std.fmt.parseInt(u32, r, 10) else 3;
         try prefillBenchMode(allocator, ids_arg, model_path, reps);
+    } else if (std.mem.eql(u8, first, "ctxtrace")) {
+        const ids_arg = args.next() orelse return error.TokenIdsRequired;
+        const ngen: u32 = std.fmt.parseInt(u32, args.next() orelse "32", 10) catch 32;
+        const model_path = args.next() orelse DEFAULT_MODEL;
+        const ctx_len: u32 = if (args.next()) |c| try std.fmt.parseInt(u32, c, 10) else 0;
+        const path_kind = args.next() orelse "cli";
+        try contextTraceMode(allocator, ids_arg, ngen, model_path, ctx_len, std.mem.eql(u8, path_kind, "slot"));
     } else if (std.mem.eql(u8, first, "pfcheck")) {
         const ids_arg = args.next() orelse return error.TokenIdsRequired;
         const model_path = args.next() orelse DEFAULT_MODEL;
@@ -2626,6 +2637,81 @@ fn applySpecVerifyEnv(fwd: *Engine) void {
         .qwen => |*e| e.use_spec_btok = std.mem.eql(u8, v, "1"),
         else => {},
     };
+}
+
+/// Long-context trace: prefill `ids`, then greedily decode `ngen` tokens, and
+/// print each step's argmax and a hash of its complete F32 logits, so two
+/// builds compare bit for bit. `slot` runs the server path (one slot,
+/// prefillBatchedSlot + decodeBatch) instead of the CLI path (prefillBatched +
+/// decodeStep). `ctx_len` 0 sizes the context to the prompt and generation.
+/// CTXTRACE_LOGITS=prefix writes every step's logits to prefix.<step>.
+fn contextTraceMode(allocator: std.mem.Allocator, ids_arg: []const u8, ngen: u32, model_path: []const u8, ctx_len: u32, slot: bool) !void {
+    const ids = try parseIdList(allocator, ids_arg);
+    defer allocator.free(ids);
+    var dev = try device.CudaDevice.initBest(allocator);
+    defer dev.deinit();
+    var model = try loader.Model.load(allocator, dev.ctx, model_path);
+    defer model.deinit();
+    const need: u32 = @intCast(ids.len + ngen + 1);
+    const max_ctx = if (ctx_len != 0) ctx_len else need;
+    if (max_ctx < need) return error.ContextLengthExceeded;
+    var fwd = try Engine.init(allocator, &model, max_ctx);
+    defer fwd.deinit();
+    const shim = @import("cuda/c.zig").shim;
+    const gib = 1024.0 * 1024.0 * 1024.0;
+    std.debug.print("CTXTRACE ctx={d} prompt={d} ngen={d} path={s} free_after_init={d:.2} GiB\n", .{
+        max_ctx, ids.len, ngen, if (slot) "slot" else "cli", @as(f64, @floatFromInt(shim.cuda_free_memory(dev.ctx))) / gib,
+    });
+    if (slot) try fwd.allocSlots(1, max_ctx);
+    const logits = try allocator.alloc(f32, fwd.vocab());
+    defer allocator.free(logits);
+    const dump = host_io.getenv("CTXTRACE_LOGITS");
+    var timer = try host_io.Timer.start();
+    var tok: u32 = switch (fwd) {
+        .gemma => |*e| if (slot) try e.prefillBatchedSlot(ids, 0) else try e.prefillBatched(ids),
+        else => try fwd.prefillBatched(ids),
+    };
+    const prefill_ns = timer.read();
+    fwd.readLogits(logits);
+    try traceStep(allocator, 0, @intCast(ids.len - 1), tok, logits, dump);
+    std.debug.print("CTXTRACE prefill {d:.1} ms {d:.1} tok/s free={d:.2} GiB\n", .{
+        @as(f64, @floatFromInt(prefill_ns)) / 1e6,
+        @as(f64, @floatFromInt(ids.len)) / (@as(f64, @floatFromInt(prefill_ns)) / 1e9),
+        @as(f64, @floatFromInt(shim.cuda_free_memory(dev.ctx))) / gib,
+    });
+    timer = try host_io.Timer.start();
+    var step: u32 = 1;
+    while (step <= ngen) : (step += 1) {
+        const pos: u32 = @intCast(ids.len + step - 1);
+        if (slot) {
+            var out = [1]u32{0};
+            try fwd.decodeBatch(&.{tok}, &.{pos}, &.{0}, &out);
+            tok = out[0];
+        } else {
+            tok = try fwd.decodeStep(tok, pos, true);
+        }
+        fwd.readLogits(logits);
+        try traceStep(allocator, step, pos, tok, logits, dump);
+    }
+    const decode_ns = timer.read();
+    if (ngen > 0) std.debug.print("CTXTRACE decode {d} tokens {d:.2} tok/s (includes per-step logits readback)\n", .{
+        ngen, @as(f64, @floatFromInt(ngen)) / (@as(f64, @floatFromInt(decode_ns)) / 1e9),
+    });
+}
+
+fn traceStep(allocator: std.mem.Allocator, step: u32, pos: u32, tok: u32, logits: []const f32, dump: ?[]const u8) !void {
+    var h = std.hash.Fnv1a_64.init();
+    h.update(std.mem.sliceAsBytes(logits));
+    var best: usize = 0;
+    for (logits, 0..) |v, i| if (v > logits[best]) {
+        best = i;
+    };
+    std.debug.print("CTXTRACE step={d} pos={d} tok={d} argmax={d} max={e} hash={x:0>16}\n", .{ step, pos, tok, best, logits[best], h.final() });
+    if (dump) |prefix| {
+        const path = try std.fmt.allocPrint(allocator, "{s}.{d}", .{ prefix, step });
+        defer allocator.free(path);
+        try std.Io.Dir.cwd().writeFile(host_io.io, .{ .sub_path = path, .data = std.mem.sliceAsBytes(logits) });
+    }
 }
 
 fn prefillBenchMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_path: []const u8, reps: u32) !void {

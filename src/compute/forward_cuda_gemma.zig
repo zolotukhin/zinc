@@ -890,8 +890,8 @@ pub const ForwardGemma = struct {
 
         // ---- per-layer KV cache --------------------------------------------
         for (0..n_layers) |li| {
-            self.kv_k[li] = try init_guard.createBuffer(max_ctx * geom[li].kv_dim * f4);
-            self.kv_v[li] = try init_guard.createBuffer(max_ctx * geom[li].kv_dim * f4);
+            self.kv_k[li] = try init_guard.createBuffer(@as(usize, max_ctx) * geom[li].kv_dim * f4);
+            self.kv_v[li] = try init_guard.createBuffer(@as(usize, max_ctx) * geom[li].kv_dim * f4);
         }
 
         // ---- rope tables ----------------------------------------------------
@@ -1332,7 +1332,7 @@ pub const ForwardGemma = struct {
         const b = try self.ensureBatch(T);
 
         // EMBED all T tokens into hidden [T, n_embd] (dequant row, scale, upload).
-        const host = try self.allocator.alloc(f32, T * d.n_embd);
+        const host = try self.allocator.alloc(f32, @as(usize, T) * d.n_embd);
         defer self.allocator.free(host);
         for (0..T) |t| {
             const row = host[t * d.n_embd ..][0..d.n_embd];
@@ -1357,7 +1357,7 @@ pub const ForwardGemma = struct {
                 const saved_hidden = self.hidden;
                 var t: u32 = 0;
                 while (t < T) : (t += 1) {
-                    self.hidden = try buffer.aliasBuffer(&b.hidden, t * d.n_embd * f4, d.n_embd * f4);
+                    self.hidden = try buffer.aliasBuffer(&b.hidden, @as(usize, t) * d.n_embd * f4, d.n_embd * f4);
                     try self.attentionLayer(L, base_position + t);
                     buffer.freeBuffer(&self.hidden);
                 }
@@ -1397,7 +1397,7 @@ pub const ForwardGemma = struct {
                     defer self.fuse_attn_moe_norm = saved_fused_norm;
                     var t: u32 = 0;
                     while (t < T) : (t += 1) {
-                        self.hidden = try buffer.aliasBuffer(&b.hidden, t * d.n_embd * f4, d.n_embd * f4);
+                        self.hidden = try buffer.aliasBuffer(&b.hidden, @as(usize, t) * d.n_embd * f4, d.n_embd * f4);
                         try self.moeFfnBlock(L);
                         try self.layerOutScale(L);
                         buffer.freeBuffer(&self.hidden);
@@ -1460,8 +1460,8 @@ pub const ForwardGemma = struct {
                     const saved_shared = self.shared_buf;
                     var t: u32 = 0;
                     while (t < T) : (t += 1) {
-                        self.hidden = try buffer.aliasBuffer(&b.hidden, t * d.n_embd * f4, d.n_embd * f4);
-                        self.shared_buf = try buffer.aliasBuffer(&b.shared, t * d.n_embd * f4, d.n_embd * f4);
+                        self.hidden = try buffer.aliasBuffer(&b.hidden, @as(usize, t) * d.n_embd * f4, d.n_embd * f4);
+                        self.shared_buf = try buffer.aliasBuffer(&b.shared, @as(usize, t) * d.n_embd * f4, d.n_embd * f4);
                         try self.moeRoutedCombine(L, false, false);
                         try self.layerOutScale(L); // MoE's final write is scale_accumulate → standalone scale
                         buffer.freeBuffer(&self.hidden);
@@ -1503,7 +1503,7 @@ pub const ForwardGemma = struct {
         const last = T - 1;
         const out_norm = self.model.get("output_norm.weight") orelse return error.MissingTensor;
         const lm_head = self.model.get("output.weight") orelse self.model.get("token_embd.weight") orelse return error.MissingTensor;
-        var hid_last = try buffer.aliasBuffer(&b.hidden, last * d.n_embd * f4, d.n_embd * f4);
+        var hid_last = try buffer.aliasBuffer(&b.hidden, @as(usize, last) * d.n_embd * f4, d.n_embd * f4);
         defer buffer.freeBuffer(&hid_last);
 
         var cmd = try command.beginCommand(ctx);
@@ -1593,8 +1593,9 @@ pub const ForwardGemma = struct {
             var cmd = try command.beginCommand(self.ctx);
             for (0..n_layers) |li| {
                 const kv_dim = self.geom[li].kv_dim;
-                const n: u32 = @intCast(tokens.len * @as(usize, kv_dim));
-                const offset: u32 = @intCast(@as(usize, slot) * self.slot_ctx * kv_dim);
+                // The conversion kernel takes 32-bit element counts and offsets.
+                const n = std.math.cast(u32, tokens.len * @as(usize, kv_dim)) orelse return error.ContextLengthExceeded;
+                const offset = std.math.cast(u32, @as(usize, slot) * self.slot_ctx * kv_dim) orelse return error.ContextLengthExceeded;
                 const push = KvF16Push{ .N = n, .offset = offset };
                 cmd.dispatch(&self.pipes.muse_kv_f32_to_f16, .{ ceilDiv(n, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &slot_k[li], &slot_v[li], &slot_k16[li], &slot_v16[li] }, &push, @sizeOf(KvF16Push), 0);
             }
@@ -1752,9 +1753,10 @@ pub const ForwardGemma = struct {
         defer buffer.freeBuffer(&k32);
         var v32 = try buffer.aliasBuffer(&self.kv_v[L], 0, kv_elems * f4);
         defer buffer.freeBuffer(&v32);
-        const cq = F32ToF16Push{ .N = @intCast(q_elems) };
+        // f32_to_f16 counts elements in 32 bits.
+        const cq = F32ToF16Push{ .N = std.math.cast(u32, q_elems) orelse return error.ContextLengthExceeded };
         cmd.dispatch(&self.pipes.f32_to_f16, .{ ceilDiv(cq.N, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &q16 }, &cq, @sizeOf(F32ToF16Push), 0);
-        const ckv = F32ToF16Push{ .N = @intCast(kv_elems) };
+        const ckv = F32ToF16Push{ .N = std.math.cast(u32, kv_elems) orelse return error.ContextLengthExceeded };
         cmd.dispatch(&self.pipes.f32_to_f16, .{ ceilDiv(ckv.N, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &k32, &k16 }, &ckv, @sizeOf(F32ToF16Push), 0);
         cmd.dispatch(&self.pipes.f32_to_f16, .{ ceilDiv(ckv.N, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &v32, &v16 }, &ckv, @sizeOf(F32ToF16Push), 0);
 
@@ -2190,7 +2192,7 @@ pub const ForwardGemma = struct {
         var cmd = try command.beginCommand(ctx);
         var bi: u32 = 0;
         while (bi < B) : (bi += 1) {
-            var hid = try buffer.aliasBuffer(&b.hidden, bi * d.n_embd * f4, d.n_embd * f4);
+            var hid = try buffer.aliasBuffer(&b.hidden, @as(usize, bi) * d.n_embd * f4, d.n_embd * f4);
             defer buffer.freeBuffer(&hid);
             var am_slot = try buffer.aliasBuffer(argmax_out, bi * @sizeOf(u32), @sizeOf(u32));
             defer buffer.freeBuffer(&am_slot);
@@ -2258,7 +2260,7 @@ pub const ForwardGemma = struct {
         var cmd = try command.beginCommand(ctx);
         var bi: u32 = 0;
         while (bi < B) : (bi += 1) {
-            var hid = try buffer.aliasBuffer(&b.hidden, bi * d.n_embd * f4, d.n_embd * f4);
+            var hid = try buffer.aliasBuffer(&b.hidden, @as(usize, bi) * d.n_embd * f4, d.n_embd * f4);
             defer buffer.freeBuffer(&hid);
             var am_slot = try buffer.aliasBuffer(argmax_out, bi * @sizeOf(u32), @sizeOf(u32));
             defer buffer.freeBuffer(&am_slot);
@@ -2869,45 +2871,45 @@ pub const ForwardGemma = struct {
         batch.t_cap = T;
         batch.positions = try buffer.createBuffer(ctx, @as(usize, T) * @sizeOf(u32));
         batch.slots = try buffer.createBuffer(ctx, @as(usize, T) * @sizeOf(u32));
-        batch.hidden = try buffer.createBuffer(ctx, T * d.n_embd * f4);
-        batch.norm = try buffer.createBuffer(ctx, T * d.n_embd * f4);
-        batch.q = try buffer.createBuffer(ctx, T * d.q_dim_max * f4);
-        batch.k = try buffer.createBuffer(ctx, T * d.kv_dim_max * f4);
-        batch.v = try buffer.createBuffer(ctx, T * d.kv_dim_max * f4);
-        batch.attn_out = try buffer.createBuffer(ctx, T * d.q_dim_max * f4);
-        batch.o = try buffer.createBuffer(ctx, T * d.n_embd * f4);
-        batch.ffn_norm = try buffer.createBuffer(ctx, T * d.n_embd * f4);
-        batch.gate = try buffer.createBuffer(ctx, T * ff * f4);
-        batch.up = try buffer.createBuffer(ctx, T * ff * f4);
-        batch.geglu = try buffer.createBuffer(ctx, T * ff * f4);
-        batch.down = try buffer.createBuffer(ctx, T * d.n_embd * f4);
-        batch.shared = try buffer.createBuffer(ctx, T * d.n_embd * f4);
-        batch.router_in = try buffer.createBuffer(ctx, T * d.n_embd * f4);
-        batch.router_logits = try buffer.createBuffer(ctx, T * @max(@as(u32, 1), d.n_experts) * f4);
-        batch.router_table = try buffer.createBuffer(ctx, T * @max(@as(u32, 1), 2 * d.n_experts_used) * @sizeOf(u32));
+        batch.hidden = try buffer.createBuffer(ctx, @as(usize, T) * d.n_embd * f4);
+        batch.norm = try buffer.createBuffer(ctx, @as(usize, T) * d.n_embd * f4);
+        batch.q = try buffer.createBuffer(ctx, @as(usize, T) * d.q_dim_max * f4);
+        batch.k = try buffer.createBuffer(ctx, @as(usize, T) * d.kv_dim_max * f4);
+        batch.v = try buffer.createBuffer(ctx, @as(usize, T) * d.kv_dim_max * f4);
+        batch.attn_out = try buffer.createBuffer(ctx, @as(usize, T) * d.q_dim_max * f4);
+        batch.o = try buffer.createBuffer(ctx, @as(usize, T) * d.n_embd * f4);
+        batch.ffn_norm = try buffer.createBuffer(ctx, @as(usize, T) * d.n_embd * f4);
+        batch.gate = try buffer.createBuffer(ctx, @as(usize, T) * ff * f4);
+        batch.up = try buffer.createBuffer(ctx, @as(usize, T) * ff * f4);
+        batch.geglu = try buffer.createBuffer(ctx, @as(usize, T) * ff * f4);
+        batch.down = try buffer.createBuffer(ctx, @as(usize, T) * d.n_embd * f4);
+        batch.shared = try buffer.createBuffer(ctx, @as(usize, T) * d.n_embd * f4);
+        batch.router_in = try buffer.createBuffer(ctx, @as(usize, T) * d.n_embd * f4);
+        batch.router_logits = try buffer.createBuffer(ctx, @as(usize, T) * @max(@as(u32, 1), d.n_experts) * f4);
+        batch.router_table = try buffer.createBuffer(ctx, @as(usize, T) * @max(@as(u32, 1), 2 * d.n_experts_used) * @sizeOf(u32));
         // Routed-expert FFN scratch: n_used routed experts × intermediate ef per token.
-        batch.moe_norm_e = try buffer.createBuffer(ctx, T * d.n_embd * f4);
-        batch.gate_e = try buffer.createBuffer(ctx, T * @max(@as(u32, 1), d.n_experts_used * d.n_ff) * f4);
-        batch.up_e = try buffer.createBuffer(ctx, T * @max(@as(u32, 1), d.n_experts_used * d.n_ff) * f4);
-        batch.geglu_e = try buffer.createBuffer(ctx, T * @max(@as(u32, 1), d.n_experts_used * d.n_ff) * f4);
-        batch.down_e = try buffer.createBuffer(ctx, T * @max(@as(u32, 1), d.n_experts_used * d.n_embd) * f4);
-        batch.moe_out_e = try buffer.createBuffer(ctx, T * d.n_embd * f4);
-        batch.expert_order = try buffer.createBuffer(ctx, T * @max(@as(u32, 1), d.n_experts_used) * @sizeOf(u32));
+        batch.moe_norm_e = try buffer.createBuffer(ctx, @as(usize, T) * d.n_embd * f4);
+        batch.gate_e = try buffer.createBuffer(ctx, @as(usize, T) * @max(@as(u32, 1), d.n_experts_used * d.n_ff) * f4);
+        batch.up_e = try buffer.createBuffer(ctx, @as(usize, T) * @max(@as(u32, 1), d.n_experts_used * d.n_ff) * f4);
+        batch.geglu_e = try buffer.createBuffer(ctx, @as(usize, T) * @max(@as(u32, 1), d.n_experts_used * d.n_ff) * f4);
+        batch.down_e = try buffer.createBuffer(ctx, @as(usize, T) * @max(@as(u32, 1), d.n_experts_used * d.n_embd) * f4);
+        batch.moe_out_e = try buffer.createBuffer(ctx, @as(usize, T) * d.n_embd * f4);
+        batch.expert_order = try buffer.createBuffer(ctx, @as(usize, T) * @max(@as(u32, 1), d.n_experts_used) * @sizeOf(u32));
         // T2 grouped TC expert-GEMM scratch (P = T*n_used positions).
-        batch.a_grouped = try buffer.createBuffer(ctx, T * @max(@as(u32, 1), d.n_experts_used) * d.n_embd * f4);
-        batch.yg_gate = try buffer.createBuffer(ctx, T * @max(@as(u32, 1), d.n_experts_used * d.n_ff) * f4);
-        batch.yg_up = try buffer.createBuffer(ctx, T * @max(@as(u32, 1), d.n_experts_used * d.n_ff) * f4);
+        batch.a_grouped = try buffer.createBuffer(ctx, @as(usize, T) * @max(@as(u32, 1), d.n_experts_used) * d.n_embd * f4);
+        batch.yg_gate = try buffer.createBuffer(ctx, @as(usize, T) * @max(@as(u32, 1), d.n_experts_used * d.n_ff) * f4);
+        batch.yg_up = try buffer.createBuffer(ctx, @as(usize, T) * @max(@as(u32, 1), d.n_experts_used * d.n_ff) * f4);
         batch.expert_offsets = try buffer.createBuffer(ctx, (@max(@as(u32, 1), d.n_experts) + 1) * @sizeOf(u32));
         // T2 v1: max_pos = P + 64*n_experts bounds the padded order; tiles = max_pos/64.
-        batch.padded_order = try buffer.createBuffer(ctx, @max(@as(u32, 1), T * d.n_experts_used + 64 * d.n_experts) * @sizeOf(u32));
-        batch.tile_expert = try buffer.createBuffer(ctx, @max(@as(u32, 1), (T * d.n_experts_used >> 2) + d.n_experts + 2) * @sizeOf(u32));
+        batch.padded_order = try buffer.createBuffer(ctx, @max(@as(usize, 1), @as(usize, T) * d.n_experts_used + 64 * @as(usize, d.n_experts)) * @sizeOf(u32));
+        batch.tile_expert = try buffer.createBuffer(ctx, @max(@as(usize, 1), (@as(usize, T) * d.n_experts_used >> 2) + d.n_experts + 2) * @sizeOf(u32));
         // fp16 activation scratch: T × largest-activation halves (2 bytes each).
         // TC Q4_K GEMMs read A with K ∈ {n_embd (gate/up,Q/K/V), q_dim (O)};
         // size to the max of those and ff for headroom.
-        batch.act_f16 = try buffer.createBuffer(ctx, T * @max(ff, @max(d.q_dim_max, d.n_embd)) * @sizeOf(u16));
-        batch.act_q8 = try buffer.createBuffer(ctx, T * (@max(d.n_experts_used * d.n_ff, @max(ff, @max(d.q_dim_max, d.n_embd))) / 32) * 36);
-        batch.attn_scores = try buffer.createBuffer(ctx, d.n_head * self.max_ctx * f4);
-        batch.attn_probs = try buffer.createBuffer(ctx, d.n_head * self.max_ctx * @sizeOf(u16));
+        batch.act_f16 = try buffer.createBuffer(ctx, @as(usize, T) * @max(ff, @max(d.q_dim_max, d.n_embd)) * @sizeOf(u16));
+        batch.act_q8 = try buffer.createBuffer(ctx, @as(usize, T) * (@max(d.n_experts_used * d.n_ff, @max(ff, @max(d.q_dim_max, d.n_embd))) / 32) * 36);
+        batch.attn_scores = try buffer.createBuffer(ctx, @as(usize, d.n_head) * self.max_ctx * f4);
+        batch.attn_probs = try buffer.createBuffer(ctx, @as(usize, d.n_head) * self.max_ctx * @sizeOf(u16));
         // Largest dense Q4_K weight: gate/up (ff·n_embd), O (n_embd·q_dim),
         // Q (q_dim·n_embd). Avoid an unused ff·q_dim allocation.
         // ROCm's T>=16 quantized GEMMs return through MMQ before the fp16
@@ -3220,7 +3222,8 @@ pub const ForwardGemma = struct {
         // no cross-block hazard (K→kv_k, V→kv_v, Q in-place; nobody reads another
         // block's destination), so v_src aliasing k_buf on full-attention layers is
         // safe (k_buf is read-only here — K writes straight to its cache).
-        const kv_off = pos * g.kv_dim;
+        // The QKV kernels take this element offset as a 32-bit push constant.
+        const kv_off = std.math.mul(u32, pos, g.kv_dim) catch return error.ContextLengthExceeded;
         const inv_freq = if (g.is_swa) &self.inv_freq_swa else &self.inv_freq_full;
         const nr_sh = g.head_dim * @sizeOf(f32);
         if (d.is_muse) {

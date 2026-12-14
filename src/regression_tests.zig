@@ -1858,6 +1858,17 @@ test "ROCm Gemma MoE fusions preserve activation and norm ABI boundaries" {
     try expectContains(kernels, "if (pc.fuse_activation != 0u)");
 }
 
+test "Gemma engine sizes its KV cache and prefill scratch in 64 bits" {
+    // Gemma 4 31B's sliding layers hold 262,144 x 4,096 floats: exactly 2^32
+    // bytes, which a u32 size wraps to zero.
+    const gemma = @embedFile("compute/forward_cuda_gemma.zig");
+    try expectContains(gemma, "createBuffer(@as(usize, max_ctx) * geom[li].kv_dim * f4)");
+    try expectNotContains(gemma, "createBuffer(ctx, T * ");
+    try expectNotContains(gemma, "createBuffer(max_ctx * ");
+    try expectNotContains(gemma, "aliasBuffer(&b.hidden, t * ");
+    try expectContains(gemma, "std.math.mul(u32, pos, g.kv_dim) catch return error.ContextLengthExceeded");
+}
+
 test "Gemma 4 26B-A4B MoE catalog entry has correct download URL with UD prefix" {
     const src = @embedFile("model/catalog.zig");
     // The Unsloth Dynamic quantization uses UD- prefix in filenames
