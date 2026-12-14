@@ -17962,6 +17962,9 @@ __device__ __forceinline__ void zinc_qsa_attention(
             *(h8*)&ks[key * KS + part * 8u] = x;
         }
         // V^T: a pair of blocks (one LDS group of 8 keys) and two dimensions per item.
+        // g = i >> 7 is one value over 128 consecutive threads, so a wave reads
+        // one entry and takes one side of the validity test below: the quads
+        // ZincQsaDirect::value8 transposes across are always whole.
 #pragma unroll
         for (unsigned j = 0; j < 2u; ++j) {
             const unsigned i = tid + 256u * j, g = i >> 7, dp = i & 127u;

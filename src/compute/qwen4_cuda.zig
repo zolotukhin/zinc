@@ -448,7 +448,9 @@ pub const State = struct {
     pub fn init(allocator: std.mem.Allocator, guard: anytype, model: *const loader.Model, src: [*:0]const u8, max_ctx: u32, kv_q8: bool) !State {
         // Sparse attention reads the cache directly (Qsa.direct): staging it
         // held 512 MiB at 256K and rewrote the whole context every chunk.
-        const qsa_direct = envOn("ZINC_QSA_DIRECT_KV");
+        // Sparse attention itself is ROCm-only (sparseAttentionFits), and so
+        // are the direct kernels: elsewhere they are NVRTC stubs, never run.
+        const qsa_direct = is_rocm and envOn("ZINC_QSA_DIRECT_KV");
         const layout = try qwen4.Layout.read(&model.gguf_file);
         const n = model.config.hidden_dim;
         const hn = layout.hc * n;

@@ -232,7 +232,7 @@ attention, the QSA key-list forms of both, the BLAS path's F16 tile prepare
 attention, and the F16 staging that attention used to read
 (`ZINC_QSA_DIRECT_KV=0` still does). `tools/validate_rocm_q8kv_twins.c` runs
 each pair on one cache: the production writer's Q8 blocks, and for the F32
-kernel the values those blocks decode to. All 31 cases pass. Attention outputs
+kernel the values those blocks decode to. All 35 cases pass. Attention outputs
 are byte for byte the same in all 18 attention cases (decode, verify batches
 of 2 to 8 rows, split-key attention over up to 70,001 keys, QSA lists of up to
 8,195 keys) and agree with double-precision math. Of 76.9 million F16 copies,
@@ -240,8 +240,8 @@ of 2 to 8 rows, split-key attention over up to 70,001 keys, QSA lists of up to
 F32 and then to F16, and in every such case the Q8 kernel's value is the
 nearer one. The block-sparse attention, which converts the cache to F16 as
 the staging kernel does, gives the staged attention's bytes on each cache in
-all 6 of its cases (37 to 2,048 tokens over random block selections, up to
-70,016 positions).
+all 10 of its cases (37 to 2,048 tokens over random, empty and full block
+selections, up to 70,016 positions).
 
 Measured on the R9700 with the managed Q4_K_M GGUF and its MTP block loaded,
 one server slot, drafting off. Held after loading is with drafting at its
