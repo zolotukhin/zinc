@@ -20,9 +20,11 @@
 // of every buffer, in-place ones and guards included, must match. This tree
 // runs twice: as built, and with -DZINC_DPP_CHECK, which traps at any lane
 // exchange through DPP or v_readlane that runs with an inactive lane. Then it
-// times the reference and the plain build. With --trap-test instead, it
-// shows that check fires: dmmv_bf16 at 48 threads (a half-empty second warp)
-// must fail to launch in the ZINC_DPP_CHECK build. Run it as its own process,
+// times the reference and the plain build. A case can name a twin: a kernel
+// of this tree that must reproduce the reference kernel's buffers from its
+// own grid and push (a replacement launch, word for word). With --trap-test
+// instead, it shows that check fires: dmmv_bf16 at 48 threads (a half-empty
+// second warp) must fail to launch in the ZINC_DPP_CHECK build. Run it as its own process,
 // since a trapped launch can leave the device unusable to that process.
 #include "cuda_shim.h"
 #include <math.h>
@@ -42,7 +44,7 @@ typedef struct {
     unsigned row_block_keys, row_max_splits, row0, list_stride;
 } AttnSplitPush;
 typedef struct { unsigned kv_dim, dst_offset; } KvWritePush;
-enum { GUARD = 64, MAX_ARGS = 6 };
+enum { GUARD = 64, MAX_ARGS = 8 };
 static const unsigned guard = 0x7FC0DEADu;
 
 static void fail(const char *what) {
@@ -158,6 +160,14 @@ typedef struct {
     unsigned char push[64];
     size_t psize;
     int timed;
+    // This tree runs `twin` on twin_grid with twin_push instead, when set;
+    // the reference kernel then takes only the first ref_nargs buffers (all
+    // with 0).
+    const char *twin;
+    unsigned ref_nargs;
+    unsigned twin_grid[3];
+    unsigned char twin_push[64];
+    size_t twin_psize;
 } Case;
 
 typedef struct {
@@ -173,8 +183,13 @@ static CudaPipe *pipe_for(Side *s, const char *name) {
 }
 
 // Runs a case `times` times back to back; out (if any) gets every buffer.
-static double run(Side *s, const Case *c, unsigned char **out, unsigned times) {
-    CudaPipe *p = pipe_for(s, c->kernel);
+// `twin` runs the case's twin kernel, if it has one.
+static double run(Side *s, const Case *c, unsigned char **out, unsigned times, int twin) {
+    twin = twin && c->twin;
+    CudaPipe *p = pipe_for(s, twin ? c->twin : c->kernel);
+    const unsigned *grid = twin ? c->twin_grid : c->grid;
+    const void *push = twin ? (const void *)c->twin_push : (const void *)c->push;
+    const size_t psize = twin ? c->twin_psize : c->psize;
     CudaBuf *b[MAX_ARGS];
     for (unsigned i = 0; i < c->nargs; i++) {
         b[i] = cuda_create_buffer(s->ctx, c->bytes[i]);
@@ -187,7 +202,8 @@ static double run(Side *s, const Case *c, unsigned char **out, unsigned times) {
         struct timespec a, z;
         clock_gettime(CLOCK_MONOTONIC, &a);
         CudaCmd *cmd = cuda_begin_command(s->ctx);
-        for (unsigned i = 0; i < times; i++) cuda_dispatch(cmd, p, c->grid, block, b, c->nargs, c->push, c->psize, 0);
+        const unsigned nargs = !twin && c->ref_nargs ? c->ref_nargs : c->nargs;
+        for (unsigned i = 0; i < times; i++) cuda_dispatch(cmd, p, grid, block, b, nargs, push, psize, 0);
         cuda_commit_and_wait(cmd);
         clock_gettime(CLOCK_MONOTONIC, &z);
         if (*cuda_last_error()) {
@@ -383,9 +399,9 @@ int main(int argc, char **argv) {
         const Case *c = &cases[i];
         unsigned char *a[MAX_ARGS], *b[MAX_ARGS], *d[MAX_ARGS];
         for (unsigned k = 0; k < c->nargs; k++) { a[k] = host(c->bytes[k]); b[k] = host(c->bytes[k]); d[k] = host(c->bytes[k]); }
-        run(&ref, c, a, 1);
-        run(&cur, c, b, 1);
-        run(&chk, c, d, 1);
+        run(&ref, c, a, 1, 0);
+        run(&cur, c, b, 1, 1);
+        run(&chk, c, d, 1, 1);
         for (unsigned k = 0; k < c->nargs; k++) {
             for (int v = 0; v < 2; v++) {
                 const unsigned char *x = v ? d[k] : b[k];
@@ -404,7 +420,7 @@ int main(int argc, char **argv) {
     printf("\nmicroseconds per launch, 400 back to back: reference -> this tree\n");
     for (unsigned i = 0; i < ncases; i++) {
         if (!cases[i].timed) continue;
-        const double a = run(&ref, &cases[i], NULL, 400), b = run(&cur, &cases[i], NULL, 400);
+        const double a = run(&ref, &cases[i], NULL, 400, 0), b = run(&cur, &cases[i], NULL, 400, 1);
         printf("  %-40s %8.2f -> %8.2f  (%.2fx)\n", cases[i].what, a, b, a / b);
     }
     return 0;

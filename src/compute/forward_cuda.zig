@@ -4896,6 +4896,15 @@ pub const ForwardCuda = struct {
         self.drainPending();
         @memcpy(predictions[0..T], self.host_preds[0..T]);
         try self.checkExecution();
+        // Each verify row is meant to match a decode step at its position bit
+        // for bit: the hashes line up with a plain decode's (rows=1) lines.
+        if (logitsHashOn() and self.lmq4 != null and T <= lmq4_max_t) for (0..T) |r| {
+            var xr = try buffer.aliasBuffer(&b.norm, r * d.n_embd * @sizeOf(f32), d.n_embd * @sizeOf(f32));
+            defer buffer.freeBuffer(&xr);
+            var sr = try buffer.aliasBuffer(&m.verify_logits, r * d.vocab * @sizeOf(f32), d.vocab * @sizeOf(f32));
+            defer buffer.freeBuffer(&sr);
+            self.logLogitsHash(&xr, &sr, pos + @as(u32, @intCast(r)), 0, T, predictions[r]);
+        };
     }
 
     /// After a long verify rejected a draft: restore the target's recurrent,
