@@ -61,6 +61,8 @@ test('a batched run must show a batched pass and the others none', () => {
   expect(() => checkPasses('batched', single, 'batched')).toThrow('batched pass');
   expect(() => checkPasses('serial', single, 'serial')).not.toThrow();
   expect(() => checkPasses('serial', pair, 'serial')).toThrow('together');
+  expect(() => checkPasses('serial', [], 'serial')).toThrow('no row hashes');
+  expect(() => checkPasses('batched', [], 'batched')).toThrow('no row hashes');
 });
 
 test('replies must equal solo for each prompt, and prompts differ in length', () => {
