@@ -9068,6 +9068,14 @@ pub const ForwardCuda = struct {
     /// Whether the prefill weight cache may take `bytes` more: under its cap,
     /// with 512 MiB of device memory left beside them. A refusal for device
     /// memory sets buffer.weight_cache_refused.
+    ///
+    /// This is the bound that lets the cache grow last: everything a run needs
+    /// is allocated at load first (KV caches, request slots and their prompt
+    /// checkpoints, reserveRuntimeScratch's scratch), and the cache only takes
+    /// what is then free, less 512 MiB. A refused insert converts that weight
+    /// on each use instead, which changes no result. With 8 Q8 slots and their
+    /// checkpoints on the R9700 it stopped at 3,348 MiB, against about 3.5 GiB
+    /// without the checkpoints, with the same prefill time.
     fn weightCacheRoom(self: *ForwardCuda, bytes: usize) bool {
         if (self.w_f16_cache_bytes + bytes > self.w_f16_cache_cap) return false;
         const reserve: u64 = 512 * 1024 * 1024;
@@ -9168,6 +9176,9 @@ pub const ForwardCuda = struct {
         if (self.embedRowsGather() != null)
             self.ensureEmbedTokCap(@max(chunk, q4_mtp_catchup_rows, mtp_max_verify)) catch |err| log.warn("embedding gather staging unavailable ({s})", .{@errorName(err)});
         if (envFlag("ZINC_PROMPT_CACHE", true)) {
+            // Before the first prefill, so the F16 weight cache sizes itself
+            // around them (weightCacheRoom) rather than leaving them to a
+            // late allocation.
             if (self.q4_slots) |s| {
                 for (s.prompt_caches) |*cache|
                     _ = self.ensurePromptCacheIn(cache) catch |err| {

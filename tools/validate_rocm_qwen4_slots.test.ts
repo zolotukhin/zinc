@@ -7,6 +7,7 @@ import {
   lengthPrompts,
   followUp,
   memoryFallbacks,
+  weightCacheFull,
   paddingTokens,
   parseArgs,
   parseHashes,
@@ -120,6 +121,15 @@ test('device memory fallbacks are found in a server log', () => {
   ].join('\n');
   expect(memoryFallbacks(log)).toHaveLength(2);
   expect(memoryFallbacks('info(cuda_fwd): KV cache: q8, 1 bytes')).toHaveLength(0);
+  const evicted =
+    'warning(cuda_fwd): freeing 3348 MiB of cached F16 weights for a device allocation';
+  expect(memoryFallbacks(evicted)).toHaveLength(1);
+  // The cache stopping for memory is by design, not a fallback.
+  const full =
+    'info(cuda_fwd): F16 weight cache full at 3348 MiB: device memory is short, so further weights convert on each use';
+  expect(memoryFallbacks(full)).toHaveLength(0);
+  expect(weightCacheFull(full)).toBe(3348);
+  expect(weightCacheFull(log)).toBeNull();
 });
 
 test('second turns resend each conversation long enough to leave a checkpoint', () => {

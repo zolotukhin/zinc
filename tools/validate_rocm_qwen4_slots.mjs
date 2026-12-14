@@ -162,11 +162,24 @@ export function checkPasses(name, rows, mode) {
   if (mode !== 'batched' && widest !== 1) throw new Error(`${name}: rows decoded together`);
 }
 
-/** Lines where a server allocated after the F16 weight cache took the memory left, or went without a scratch. */
+/**
+ * Lines where a server allocated after the F16 weight cache took the memory
+ * left, freed the cache to retry an allocation, or went without a scratch.
+ */
 export function memoryFallbacks(text) {
   return text
     .split('\n')
-    .filter((line) => /ran out of device memory|unavailable \(|out of memory/i.test(line));
+    .filter((line) =>
+      /ran out of device memory|unavailable \(|out of memory|cached F16 weights for a device allocation/i.test(
+        line,
+      ),
+    );
+}
+
+/** MiB the F16 weight cache held when it stopped for device memory, or null. A stop is by design. */
+export function weightCacheFull(text) {
+  const m = /F16 weight cache full at (\d+) MiB/.exec(text);
+  return m ? +m[1] : null;
 }
 
 /** Throws unless every reply equals solo's for the same prompt. */
@@ -487,6 +500,7 @@ export async function validate(opts) {
           diagnostics,
         )?.[0] ?? null;
       run.memory_fallbacks = memoryFallbacks(diagnostics);
+      run.weight_cache_full_mib = weightCacheFull(diagnostics);
       if (run.memory_fallbacks.length)
         throw new Error(`${mode}: ${run.memory_fallbacks.length} device memory fallbacks logged`);
       if (mode !== 'solo') {
