@@ -2617,9 +2617,16 @@ __device__ __forceinline__ float zinc_ssm_gdn_gate(float z, unsigned flags) {
 // MODE 0: decode. 1: keep the state after each token but the last in
 // state_hist. 2: keep each such token's update vectors in vec (stride
 // zinc_ssm_vec_stride) and write the final state to state_out.
+// PF (d_conv == 4; gn_flags bit 2 in the kernels below): the scan issues its
+// global loads ahead of the values' use, which the plain path waits on token
+// after token: the next token's input during this one, alpha, beta and z at
+// the token's start, the conv taps, dt bias, A and norm weight once. The
+// thread's three conv ring values stay in registers (the ring in global
+// memory still gets every write), so a token no longer reads back what the
+// previous one stored. The arithmetic is unchanged, value for value.
 __device__ __forceinline__ unsigned zinc_ssm_vec_stride(unsigned n_group) { return 3u * n_group * 128u + 2u * n_group; }
 
-template <int MODE>
+template <int MODE, bool PF = false>
 __device__ __forceinline__ void ssm_decode_fused_impl(
     const float* __restrict__ current_input, const unsigned char* __restrict__ conv_kernel,
     float* __restrict__ conv_state, const unsigned char* __restrict__ dt_bias,
@@ -2644,6 +2651,32 @@ __device__ __forceinline__ void ssm_decode_fused_impl(
     // This thread's slice of the recurrent state: two lanes per column.
     const unsigned hh = t >> 8, col = (t & 255u) >> 1, sub = t & 1u;
     float* srow = state + ((size_t)(g + hh * pc.n_group) * D + col) * D + sub * RPL;
+    // PF: the conv taps and ring (oldest first), the first token's input, the
+    // gate's per-head constants and the norm weight, ahead of the state load.
+    float cw[4] = {0.f, 0.f, 0.f, 0.f}, ring0 = 0.f, ring1 = 0.f, ring2 = 0.f, ci_next = 0.f;
+    float dt_bias_pf = 0.f, ssm_a_pf = 0.f, nw_pf = 0.f;
+    const unsigned gh = g + (t == 0u ? 0u : pc.n_group);
+    const unsigned g_oh = t >> 7, g_i = t & 127u, g_base = (g + g_oh * pc.n_group) * D;
+    if constexpr (PF) {
+#pragma unroll
+        for (unsigned ki = 0; ki < 4u; ++ki) {
+            const unsigned k_idx = ch * 4u + ki;
+            cw[ki] = pc.kernel_is_f16 != 0u ? zinc_half_to_float(((const unsigned short*)conv_kernel)[k_idx])
+                                            : ((const float*)conv_kernel)[k_idx];
+        }
+        const unsigned o0 = pc.state_offset, o1 = o0 + 1u >= 3u ? o0 - 2u : o0 + 1u, o2 = o0 + 2u >= 3u ? o0 - 1u : o0 + 2u;
+        ring0 = conv_state[(size_t)o0 * pc.conv_channels + ch];
+        ring1 = conv_state[(size_t)o1 * pc.conv_channels + ch];
+        ring2 = conv_state[(size_t)o2 * pc.conv_channels + ch];
+        ci_next = current_input[ch];
+        if (t == 0u || t == 32u) {
+            dt_bias_pf = pc.dt_bias_is_f16 != 0u ? zinc_half_to_float(((const unsigned short*)dt_bias)[gh])
+                                                 : ((const float*)dt_bias)[gh];
+            ssm_a_pf = pc.ssm_a_is_f16 != 0u ? zinc_half_to_float(((const unsigned short*)ssm_a)[gh])
+                                             : ((const float*)ssm_a)[gh];
+        }
+        if (t < 2u * D) nw_pf = norm_weight[((pc.gn_flags & 1u) != 0u) ? (g_base + g_i) : (g_i % pc.d_state)];
+    }
     float s[RPL];
 #pragma unroll
     for (unsigned r = 0; r < RPL; r += 4u) {
@@ -2653,15 +2686,46 @@ __device__ __forceinline__ void ssm_decode_fused_impl(
 
     for (unsigned tok = 0; tok < pc.n_tok; ++tok) {
         // ssm_conv1d_prepare: convolution + SiLU of this thread's channel.
-        const float val = zinc_ssm_conv_silu(ch, current_input + (size_t)tok * pc.conv_channels, conv_kernel, conv_state, cp);
+        float val;
+        float alpha_pf = 0.f, beta_pf = 0.f, z_pf = 0.f;
+        if constexpr (PF) {
+            const float ci = ci_next;
+            if (tok + 1u < pc.n_tok) ci_next = current_input[(size_t)(tok + 1u) * pc.conv_channels + ch];
+            if (t == 0u || t == 32u) {
+                alpha_pf = alpha[(size_t)tok * pc.dt_rank + gh];
+                beta_pf = beta[(size_t)tok * pc.dt_rank + gh];
+            }
+            if (t < 2u * D) z_pf = z[(size_t)tok * pc.d_inner + g_base + g_i];
+            // zinc_ssm_conv_silu's taps in its order, the ring from registers.
+            float sum = 0.0f;
+            sum += cw[0] * ring0;
+            sum += cw[1] * ring1;
+            sum += cw[2] * ring2;
+            sum += cw[3] * ci;
+            conv_state[(size_t)cp.state_offset * pc.conv_channels + ch] = ci;
+            val = sum / (1.0f + expf(-sum));
+            ring0 = ring1;
+            ring1 = ring2;
+            ring2 = ci;
+        } else {
+            val = zinc_ssm_conv_silu(ch, current_input + (size_t)tok * pc.conv_channels, conv_kernel, conv_state, cp);
+        }
         cp.state_offset = cp.state_offset + 1u == pc.d_conv - 1u ? 0u : cp.state_offset + 1u;
         const bool keep = MODE != 0 && tok + 1u < pc.n_tok;
         float* const tv = MODE == 2 ? vec + (size_t)tok * zinc_ssm_vec_stride(pc.n_group) : nullptr;
         if (keep) {
             float* ring = conv_hist[tok];
-            for (unsigned slot = 0; slot + 1u < pc.d_conv; ++slot) {
-                const size_t i = (size_t)slot * pc.conv_channels + ch;
-                ring[i] = conv_state[i];
+            if constexpr (PF) {
+                // The ring after this token, oldest first from the new offset.
+                const unsigned o0 = cp.state_offset, o1 = o0 + 1u >= 3u ? o0 - 2u : o0 + 1u, o2 = o0 + 2u >= 3u ? o0 - 1u : o0 + 2u;
+                ring[(size_t)o0 * pc.conv_channels + ch] = ring0;
+                ring[(size_t)o1 * pc.conv_channels + ch] = ring1;
+                ring[(size_t)o2 * pc.conv_channels + ch] = ring2;
+            } else {
+                for (unsigned slot = 0; slot + 1u < pc.d_conv; ++slot) {
+                    const size_t i = (size_t)slot * pc.conv_channels + ch;
+                    ring[i] = conv_state[i];
+                }
             }
         }
         // Q and K sums of squares: zinc_block_reduce_sum_all over each 128-thread half.
@@ -2670,16 +2734,23 @@ __device__ __forceinline__ void ssm_decode_fused_impl(
             if (lane == 0u) red[wid] = w;
         }
         if (t == 0u || t == 32u) {
-            const unsigned h = g + (t == 0u ? 0u : pc.n_group);
+            const unsigned h = gh;
             const size_t ab = (size_t)tok * pc.dt_rank + h;
-            const float dt_bias_val = pc.dt_bias_is_f16 != 0u ? zinc_half_to_float(((const unsigned short*)dt_bias)[h])
-                                                             : ((const float*)dt_bias)[h];
-            const float ssm_a_val = pc.ssm_a_is_f16 != 0u ? zinc_half_to_float(((const unsigned short*)ssm_a)[h])
-                                                         : ((const float*)ssm_a)[h];
-            const float sp = logf(1.0f + expf(alpha[ab] + dt_bias_val));
+            float dt_bias_val, ssm_a_val, alpha_v, beta_v;
+            if constexpr (PF) {
+                dt_bias_val = dt_bias_pf; ssm_a_val = ssm_a_pf; alpha_v = alpha_pf; beta_v = beta_pf;
+            } else {
+                dt_bias_val = pc.dt_bias_is_f16 != 0u ? zinc_half_to_float(((const unsigned short*)dt_bias)[h])
+                                                      : ((const float*)dt_bias)[h];
+                ssm_a_val = pc.ssm_a_is_f16 != 0u ? zinc_half_to_float(((const unsigned short*)ssm_a)[h])
+                                                  : ((const float*)ssm_a)[h];
+                alpha_v = alpha[ab];
+                beta_v = beta[ab];
+            }
+            const float sp = logf(1.0f + expf(alpha_v + dt_bias_val));
             const unsigned o = t == 0u ? 0u : 2u;
             gb[o] = expf(sp * ssm_a_val);
-            gb[o + 1u] = 1.0f / (1.0f + expf(-beta[ab]));
+            gb[o + 1u] = 1.0f / (1.0f + expf(-beta_v));
             if (MODE == 2 && keep) tv[3u * qk_dim + h] = gb[o];
         }
         __syncthreads();
@@ -2766,13 +2837,13 @@ __device__ __forceinline__ void ssm_decode_fused_impl(
         }
         __syncthreads();
         if (t < 2u * D) {
-            const unsigned oh = t >> 7, i = t & 127u;
-            const unsigned base = (g + oh * pc.n_group) * D;
+            const unsigned oh = g_oh, i = g_i;
+            const unsigned base = g_base;
             const size_t row = (size_t)tok * pc.d_inner;
             float nv = ov * tot[2u + oh];
             const unsigned norm_idx = ((pc.gn_flags & 1u) != 0u) ? (base + i) : (i % pc.d_state);
-            nv *= norm_weight[norm_idx];
-            out[row + base + i] = nv * zinc_ssm_gdn_gate(z[row + base + i], pc.gn_flags);
+            nv *= PF ? nw_pf : norm_weight[norm_idx];
+            out[row + base + i] = nv * zinc_ssm_gdn_gate(PF ? z_pf : z[row + base + i], pc.gn_flags);
         }
     }
     float* const sout = MODE == 2 ? state_out + (srow - state) : srow;
@@ -2788,7 +2859,11 @@ extern "C" __global__ __launch_bounds__(512) void ssm_decode_fused(
     float* __restrict__ state, const float* __restrict__ z, const float* __restrict__ norm_weight,
     float* __restrict__ out, SsmDecodeFusedPush pc)
 {
-    ssm_decode_fused_impl<0>(current_input, conv_kernel, conv_state, dt_bias, alpha, beta, ssm_a, state, z,
+    if ((pc.gn_flags & 4u) != 0u)
+        ssm_decode_fused_impl<0, true>(current_input, conv_kernel, conv_state, dt_bias, alpha, beta, ssm_a, state, z,
+                                       norm_weight, out, nullptr, nullptr, pc);
+    else
+        ssm_decode_fused_impl<0>(current_input, conv_kernel, conv_state, dt_bias, alpha, beta, ssm_a, state, z,
                                  norm_weight, out, nullptr, nullptr, pc);
 }
 
@@ -2834,8 +2909,12 @@ extern "C" __global__ __launch_bounds__(512) void ssm_decode_fused_history(
 {
     float* const conv_hist[7] = {conv_hist0, conv_hist1, conv_hist2, conv_hist3, conv_hist4, conv_hist5, conv_hist6};
     float* const state_hist[7] = {state_hist0, state_hist1, state_hist2, state_hist3, state_hist4, state_hist5, state_hist6};
-    ssm_decode_fused_impl<1>(current_input, conv_kernel, conv_state, dt_bias, alpha, beta, ssm_a, state, z,
-                                norm_weight, out, conv_hist, state_hist, pc);
+    if ((pc.gn_flags & 4u) != 0u)
+        ssm_decode_fused_impl<1, true>(current_input, conv_kernel, conv_state, dt_bias, alpha, beta, ssm_a, state, z,
+                                       norm_weight, out, conv_hist, state_hist, pc);
+    else
+        ssm_decode_fused_impl<1>(current_input, conv_kernel, conv_state, dt_bias, alpha, beta, ssm_a, state, z,
+                                 norm_weight, out, conv_hist, state_hist, pc);
 }
 
 extern "C" __global__ __launch_bounds__(512) void ssm_decode_fused_pp(
@@ -2848,8 +2927,12 @@ extern "C" __global__ __launch_bounds__(512) void ssm_decode_fused_pp(
     SsmDecodeFusedPush pc)
 {
     float* const conv_hist[7] = {conv_hist0, conv_hist1, conv_hist2, conv_hist3, conv_hist4, conv_hist5, conv_hist6};
-    ssm_decode_fused_impl<2>(current_input, conv_kernel, conv_state, dt_bias, alpha, beta, ssm_a, state, z,
-                             norm_weight, out, conv_hist, nullptr, pc, state_out, vec);
+    if ((pc.gn_flags & 4u) != 0u)
+        ssm_decode_fused_impl<2, true>(current_input, conv_kernel, conv_state, dt_bias, alpha, beta, ssm_a, state, z,
+                                       norm_weight, out, conv_hist, nullptr, pc, state_out, vec);
+    else
+        ssm_decode_fused_impl<2>(current_input, conv_kernel, conv_state, dt_bias, alpha, beta, ssm_a, state, z,
+                                 norm_weight, out, conv_hist, nullptr, pc, state_out, vec);
 }
 
 // The recurrent state after the first n_tok tokens of an ssm_decode_fused_pp

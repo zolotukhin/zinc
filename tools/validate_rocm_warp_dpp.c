@@ -47,7 +47,11 @@ typedef struct {
     unsigned row_block_keys, row_max_splits, row0, list_stride;
 } AttnSplitPush;
 typedef struct { unsigned kv_dim, dst_offset; } KvWritePush;
-enum { GUARD = 64, MAX_ARGS = 8 };
+typedef struct {
+    unsigned conv_channels, d_conv, kernel_is_f16, state_offset, dt_rank, d_inner, d_state, n_group;
+    unsigned ssm_a_is_f16, dt_bias_is_f16, gn_flags, n_tok;
+} SsmFusedPush;
+enum { GUARD = 64, MAX_ARGS = 26 };
 static const unsigned guard = 0x7FC0DEADu;
 
 static void fail(const char *what) {
@@ -422,6 +426,39 @@ static void build_cases(void) {
         d = floats(kw[i].kv_dim, 2.0f, &by); arg(c, d, by);
         d = kv_q8(blocks, &by); arg(c, d, by);
         snprintf(c->what, sizeof c->what, "kv_cache_write_q8 kv_dim=%u", kw[i].kv_dim);
+    }
+    // The fused Qwen4 SSM step, decode (MODE 0), history (1) and ping-pong (2)
+    // verifies, with gn_flags bit 2: this tree's scan that loads ahead of use,
+    // which the reference ignores. Ring offsets 0-2, F32 and F16 weights.
+    const struct { unsigned mode, T, off, f16, per_head; int timed; } sf[] = {
+        {0, 1, 2, 0, 0, 1}, {2, 4, 1, 0, 0, 1}, {1, 3, 0, 1, 1, 0}, {0, 4, 0, 1, 0, 0}, {2, 8, 2, 0, 1, 0}};
+    for (unsigned i = 0; i < sizeof sf / sizeof sf[0]; i++) {
+        const unsigned G = 16, D = 128, H = 2 * G, DI = H * D, CC = 2 * G * D + DI, T = sf[i].T;
+        const size_t S = (size_t)H * D * D;
+        SsmFusedPush pc = {CC, 4, sf[i].f16, sf[i].off, H, DI, D, G, sf[i].f16, sf[i].f16, 2u | sf[i].per_head | 4u, T};
+        static const char *names[] = {"ssm_decode_fused", "ssm_decode_fused_history", "ssm_decode_fused_pp"};
+        Case *c = add(names[sf[i].mode], G, 1, 512, &pc, sizeof pc, sf[i].timed);
+        size_t by;
+        void *d = floats((size_t)T * CC, 1.0f, &by); arg(c, d, by);
+        d = sf[i].f16 ? f16s((size_t)CC * 4, &by) : floats((size_t)CC * 4, 0.5f, &by); arg(c, d, by);
+        d = floats((size_t)3 * CC, 1.0f, &by); arg(c, d, by);
+        d = sf[i].f16 ? f16s(H, &by) : floats(H, 0.5f, &by); arg(c, d, by);
+        d = floats((size_t)T * H, 1.0f, &by); arg(c, d, by);
+        d = floats((size_t)T * H, 1.0f, &by); arg(c, d, by);
+        d = sf[i].f16 ? f16s(H, &by) : floats(H, 0.5f, &by); arg(c, d, by);
+        d = floats(S, 0.1f, &by); arg(c, d, by);
+        d = floats((size_t)T * DI, 1.0f, &by); arg(c, d, by);
+        d = floats(sf[i].per_head ? DI : D, 1.0f, &by); arg(c, d, by);
+        d = guards((size_t)T * DI, &by); arg(c, d, by);
+        if (sf[i].mode == 2) {
+            d = guards(S, &by); arg(c, d, by);
+            d = guards((size_t)T * (3 * G * D + 2 * G), &by); arg(c, d, by);
+        }
+        if (sf[i].mode != 0)
+            for (int h = 0; h < 7; h++) { d = guards((size_t)3 * CC, &by); arg(c, d, by); }
+        if (sf[i].mode == 1)
+            for (int h = 0; h < 7; h++) { d = guards(S, &by); arg(c, d, by); }
+        snprintf(c->what, sizeof c->what, "%s T=%u off=%u%s", names[sf[i].mode], T, sf[i].off, sf[i].f16 ? " f16" : "");
     }
     // rms_norm: one block of 256 per token.
     const struct { unsigned N, T; int timed; } rn[] = {{2048, 1, 1}, {2048, 5, 0}, {8192, 2, 0}};

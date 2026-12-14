@@ -1713,6 +1713,10 @@ pub const ForwardCuda = struct {
     /// Qwen4 decode's Q8_0 Q, K and V projections in one dmmv_multi4 launch;
     /// ZINC_QKV_MULTI=0 keeps three. Read once at init.
     use_qkv_multi: bool = true,
+    /// ssm_decode_fused's scan, decode and verify, issues its loads ahead of
+    /// use (gn_flags bit 2, d_conv 4 only; the same bits);
+    /// ZINC_SSM_PREFETCH=0 keeps the plain loads. Read once at init.
+    use_ssm_prefetch: bool = true,
     use_rocm_rms_q8: bool = false,
     lightweight_rocm_commands: bool = false,
     // async decode command ring (dense path): commitAsync'd layer commands are
@@ -2549,6 +2553,7 @@ pub const ForwardCuda = struct {
         self.use_ssm_rows = envFlag("ZINC_SSM_ROWS", true);
         self.use_combine_gate = envFlag("ZINC_COMBINE_GATE", true);
         self.use_qkv_multi = envFlag("ZINC_QKV_MULTI", true);
+        self.use_ssm_prefetch = envFlag("ZINC_SSM_PREFETCH", true);
 
         // GPU-side embed: enable only when token_embd.weight is Q4_K and the row
         // length is a whole number of 256-superblocks (always true for these
@@ -5750,7 +5755,7 @@ pub const ForwardCuda = struct {
                 .n_group = d.n_group,
                 .ssm_a_is_f16 = boolU32(wa.info.type_ == .f16),
                 .dt_bias_is_f16 = boolU32(wdt.info.type_ == .f16),
-                .gn_flags = self.gatedNormFlags(wnorm),
+                .gn_flags = self.ssmFusedFlags(wnorm),
                 .n_tok = T,
             };
             if (self.capture_spec_state and self.mtp.?.pp_prev.len > 0) {
@@ -8609,7 +8614,7 @@ pub const ForwardCuda = struct {
             .n_group = d.n_group,
             .ssm_a_is_f16 = boolU32(wa.info.type_ == .f16),
             .dt_bias_is_f16 = boolU32(wdt.info.type_ == .f16),
-            .gn_flags = self.gatedNormFlags(wnorm),
+            .gn_flags = self.ssmFusedFlags(wnorm),
             .n_tok = 1,
         };
         cmd.dispatch(&self.pipes.ssm_decode_fused, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &.{ qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, alpha, beta, &wa.gpu_buffer, &self.ssm_state[L], z, &wnorm.gpu_buffer, out }, &fp, @sizeOf(SsmDecodeFusedPush), 0);
@@ -9783,6 +9788,14 @@ pub const ForwardCuda = struct {
         const per_head: u32 = if (wnorm.info.numElements() == self.d.d_inner) 1 else 0;
         const sigmoid_gate: u32 = if (self.q4 != null) 2 else 0;
         return per_head | sigmoid_gate;
+    }
+
+    /// gn_flags of ssm_decode_fused, _history and _pp: the gated norm's, and
+    /// bit 2 for the scan that loads ahead of use (use_ssm_prefetch). Its
+    /// registers hold a four-tap convolution's ring.
+    fn ssmFusedFlags(self: *const ForwardCuda, wnorm: *const LoadedTensor) u32 {
+        const prefetch: u32 = if (self.use_ssm_prefetch and self.d.d_conv == 4) 4 else 0;
+        return self.gatedNormFlags(wnorm) | prefetch;
     }
 
     /// Build the LM head's 4-bit copy (Qwen4 with a Q8_0 head) when the device
