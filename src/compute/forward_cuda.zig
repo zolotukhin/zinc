@@ -2866,7 +2866,17 @@ pub const ForwardCuda = struct {
         }
 
         // Prefill's MoE policy, so the experts run the kernels verify uses
-        // whatever ran last.
+        // whatever ran last. Only the batched MoE path reads these fields
+        // (solo decode does not), and prefill sets the same values; restore
+        // them anyway so the pass leaves no policy behind.
+        const saved_tc = self.use_tc_experts;
+        const saved_tc_forced = self.tc_experts_forced;
+        const saved_tc_min_t = self.moe_tc_min_t;
+        defer {
+            self.use_tc_experts = saved_tc;
+            self.tc_experts_forced = saved_tc_forced;
+            self.moe_tc_min_t = saved_tc_min_t;
+        }
         self.use_tc_experts = moeTcDefaultOn();
         self.tc_experts_forced = moeTcForced();
         if (is_rocm) self.moe_tc_min_t = 16;
@@ -2887,11 +2897,15 @@ pub const ForwardCuda = struct {
             } else if (moe_batched and self.moeBatchedSupported(L)) {
                 try self.moeFfnBlockBatched(L, B, b);
             } else {
+                // Decode's per-token MoE block on each row. `row` is a
+                // non-owning view of b.hidden: freeing it releases only the
+                // view's wrapper, after its dispatches were recorded.
                 const saved_hidden = self.hidden;
                 defer self.hidden = saved_hidden;
                 for (0..B) |r| {
-                    self.hidden = try buffer.aliasBuffer(&b.hidden, r * d.n_embd * @sizeOf(f32), d.n_embd * @sizeOf(f32));
-                    defer buffer.freeBuffer(&self.hidden);
+                    var row = try buffer.aliasBuffer(&b.hidden, r * d.n_embd * @sizeOf(f32), d.n_embd * @sizeOf(f32));
+                    defer buffer.freeBuffer(&row);
+                    self.hidden = row;
                     try self.moeFfnBlock(L);
                 }
             }
