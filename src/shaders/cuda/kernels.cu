@@ -15496,6 +15496,98 @@ extern "C" __global__ void qwen_norm_rope_qkv(
         yt[i] = sh[i];
 }
 
+// ---- qwen_norm_rope_qkv_q8 (decode and verify attn front-end, Q8 cache) -----
+// qwen_norm_rope_qkv for the Q8 cache: one launch in place of deinterleave_qgate,
+// two rms_norm, two rope and the Q8 KV write (kv_cache_write_q8 at decode,
+// kv_cache_write_batched_q8 for verify's rows), bit for bit. A block owns one
+// Q, K or V head of one token. The norm is rms_norm's (one 256-thread block
+// per head, the same reduction); the rotation is rope's expression (its
+// attn_scale is 1); K is left normed and rotated in k as those launches leave
+// it, and each K and V head is quantized by zinc_kv_quantize on the same
+// 32-value groups, from the same floats. grid = (n_head + 2 * n_kv_head, T),
+// block 256, dynamic shared head_dim floats. Row t is position + t, read from
+// row t of qfull, k and v. head_dim % 32 == 0 (as the Q8 cache requires).
+struct QwenQkvQ8Push { unsigned head_dim; float eps; unsigned rope_dim; unsigned n_head; unsigned n_kv_head; unsigned position; };
+extern "C" __global__ __launch_bounds__(256) void qwen_norm_rope_qkv_q8(
+    const float* qfull, float* k, const float* v,
+    const float* wq, const float* wk, const float* inv_freq,
+    float* q_out, float* gate_out, ZincKvQ8* kd, ZincKvQ8* vd,
+    QwenQkvQ8Push pc ZINC_DYN_SMEM_PARAM)
+{
+    const unsigned token = blockIdx.y, hd = pc.head_dim, kv_dim = pc.n_kv_head * hd;
+    const unsigned position = pc.position + token;
+    // This position's first Q8 block in either cache.
+    const size_t cache_row = (size_t)position * (kv_dim / 32u);
+    const unsigned warp = threadIdx.x / 32u, warps = blockDim.x / 32u;
+    ZINC_DYN_SMEM(float, sh); // hd normalized, then rotated, values
+
+    unsigned bx = blockIdx.x;
+    const float* xt;
+    float* yt;
+    const float* w;
+    bool is_k = false;
+    if (bx < pc.n_head) {
+        xt = qfull + ((size_t)token * pc.n_head + bx) * 2u * hd;
+        yt = q_out + ((size_t)token * pc.n_head + bx) * hd;
+        w = wq;
+        float* gt = gate_out + ((size_t)token * pc.n_head + bx) * hd;
+        for (unsigned i = threadIdx.x; i < hd; i += blockDim.x)
+            gt[i] = xt[hd + i];
+    } else if (bx < pc.n_head + pc.n_kv_head) {
+        bx -= pc.n_head;
+        yt = k + (size_t)token * kv_dim + (size_t)bx * hd;
+        xt = yt;
+        w = wk;
+        is_k = true;
+    } else {
+        bx -= pc.n_head + pc.n_kv_head;
+        const float* vt = v + (size_t)token * kv_dim + (size_t)bx * hd;
+        ZincKvQ8* vo = vd + cache_row + (size_t)bx * (hd / 32u);
+        for (unsigned g = warp; g < hd / 32u; g += warps)
+            zinc_kv_quantize(vt + g * 32u, vo + g);
+        return;
+    }
+
+    float ss = 0.0f;
+    for (unsigned i = threadIdx.x; i < hd; i += blockDim.x) {
+        float x = xt[i];
+        ss += x * x;
+    }
+    ss = zinc_block_reduce_sum(ss);
+    __shared__ float rms_inv_sh;
+    if (threadIdx.x == 0) rms_inv_sh = rsqrtf(ss / (float)hd + pc.eps);
+    __syncthreads();
+    float rinv = rms_inv_sh;
+
+    for (unsigned i = threadIdx.x; i < hd; i += blockDim.x)
+        sh[i] = w[i] * (xt[i] * rinv);
+    __syncthreads();
+
+    // Each thread rotates its own pairs (i, i + half_rot), in shared memory too
+    // for K's quantizer.
+    unsigned half_rot = pc.rope_dim >> 1;
+    for (unsigned i = threadIdx.x; i < half_rot; i += blockDim.x) {
+        float xi = sh[i];
+        float xih = sh[i + half_rot];
+        float theta = (float)position * inv_freq[i];
+        float ct = cosf(theta);
+        float st = sinf(theta);
+        const float y0 = xi * ct - xih * st, y1 = xi * st + xih * ct;
+        yt[i] = y0;
+        yt[i + half_rot] = y1;
+        sh[i] = y0;
+        sh[i + half_rot] = y1;
+    }
+    for (unsigned i = pc.rope_dim + threadIdx.x; i < hd; i += blockDim.x)
+        yt[i] = sh[i];
+    if (is_k) {
+        __syncthreads();
+        ZincKvQ8* ko = kd + cache_row + (size_t)bx * (hd / 32u);
+        for (unsigned g = warp; g < hd / 32u; g += warps)
+            zinc_kv_quantize(sh + g * 32u, ko + g);
+    }
+}
+
 // ---- qwen_norm_rope_qkv_seq (Effort 28 4c-2: batched DECODE attn front-end) --
 // Batched fused twin of the qwen per-row decode attention front-end
 // (deinterleave_qgate + per-head q/k RMS-norm + RoPE + slot KV write + gate

@@ -286,6 +286,8 @@ const QwenQkvPush = extern struct {
     position: u32,
     kv_offset: u32,
 };
+/// qwen_norm_rope_qkv_q8's push (byte-match kernels.cu).
+const QwenQkvQ8Push = extern struct { head_dim: u32, eps: f32, rope_dim: u32, n_head: u32, n_kv_head: u32, position: u32 };
 // Effort 28 4c-2: fused batched-decode attn front-end (byte-match kernels.cu).
 const QwenQkvSeqPush = extern struct {
     head_dim: u32,
@@ -632,6 +634,7 @@ const Pipelines = struct {
     // Effort 28 4c-2: fused batched-decode attention (grid.y=B per-seq) twins.
     qwen_norm_rope_qkv_seq: CudaPipeline,
     qwen_norm_rope_qkv: CudaPipeline,
+    qwen_norm_rope_qkv_q8: CudaPipeline,
     naive_attention_batched_seq: CudaPipeline,
     attention_batched_seq_tiled: CudaPipeline,
     ssm_conv1d_seq: CudaPipeline,
@@ -1600,6 +1603,10 @@ pub const ForwardCuda = struct {
     use_fused_ssm_f32: bool = false,
     use_fused_q4_pairs: bool = false,
     use_fused_attn_frontend: bool = false,
+    /// The attention front-end for the Q8 cache in one launch
+    /// (qwen_norm_rope_qkv_q8), at decode and in verify; ZINC_FUSED_ATTN_Q8=0
+    /// keeps its six separate launches.
+    use_fused_attn_frontend_q8: bool = false,
     use_rocm_rms_q8: bool = false,
     lightweight_rocm_commands: bool = false,
     // async decode command ring (dense path): commitAsync'd layer commands are
@@ -2035,6 +2042,7 @@ pub const ForwardCuda = struct {
         pipes.attention_split_combine = try init_guard.createPipeline(src.ptr, "attention_split_combine");
         pipes.qwen_norm_rope_qkv_seq = try init_guard.createPipeline(src.ptr, "qwen_norm_rope_qkv_seq");
         pipes.qwen_norm_rope_qkv = try init_guard.createPipeline(src.ptr, "qwen_norm_rope_qkv");
+        pipes.qwen_norm_rope_qkv_q8 = try init_guard.createPipeline(src.ptr, "qwen_norm_rope_qkv_q8");
         pipes.naive_attention_batched_seq = try init_guard.createPipeline(src.ptr, "naive_attention_batched_seq");
         pipes.attention_batched_seq_tiled = try init_guard.createPipeline(src.ptr, "attention_batched_seq_tiled");
         pipes.ssm_conv1d_seq = try init_guard.createPipeline(src.ptr, "ssm_conv1d_seq");
@@ -2387,6 +2395,10 @@ pub const ForwardCuda = struct {
                 std.ascii.eqlIgnoreCase(v, "no")) else true;
             if (self.kv_format == .f32 and self.use_fused_attn_frontend) {
                 log.info("ROCm fused attention front-end: deinterleave, norm, RoPE, and KV write share one kernel", .{});
+            }
+            self.use_fused_attn_frontend_q8 = self.kv_format == .q8 and self.use_fused_attn_frontend and envFlag("ZINC_FUSED_ATTN_Q8", true);
+            if (self.use_fused_attn_frontend_q8) {
+                log.info("ROCm fused attention front-end: deinterleave, norm, RoPE, and the Q8 KV write share one kernel", .{});
             }
             const rms_q8 = host_io.getenv("ZINC_ROCM_RMS_Q8");
             self.use_rocm_rms_q8 = if (rms_q8) |v| !(std.mem.eql(u8, v, "0") or
@@ -5148,6 +5160,10 @@ pub const ForwardCuda = struct {
                 .kv_offset = base_position * d.kv_dim,
             };
             cmd.dispatch(&self.pipes.qwen_norm_rope_qkv, .{ d.n_head + 2 * d.n_kv_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.qfull, &b.k, &b.v, &wqn.gpu_buffer, &wkn.gpu_buffer, &self.inv_freq, &b.q, &b.attn_gate, &self.kv_k[L], &self.kv_v[L] }, &qkv, @sizeOf(QwenQkvPush), d.head_dim * @sizeOf(f32));
+        } else if (!kv_only and self.capture_spec_state and self.use_fused_attn_frontend_q8 and envFlag("ZINC_MTP_FUSED_ATTN", true)) {
+            // The same for the Q8 cache: one launch for the verify rows.
+            const qkv = QwenQkvQ8Push{ .head_dim = d.head_dim, .eps = d.rms_eps, .rope_dim = d.rope_dim, .n_head = d.n_head, .n_kv_head = d.n_kv_head, .position = base_position };
+            cmd.dispatch(&self.pipes.qwen_norm_rope_qkv_q8, .{ d.n_head + 2 * d.n_kv_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.qfull, &b.k, &b.v, &wqn.gpu_buffer, &wkn.gpu_buffer, &self.inv_freq, &b.q, &b.attn_gate, &self.kv_k[L], &self.kv_v[L] }, &qkv, @sizeOf(QwenQkvQ8Push), d.head_dim * @sizeOf(f32));
         } else {
             const rms_h = RmsPush{ .N = d.head_dim, .eps = d.rms_eps };
             if (!kv_only) {
@@ -8000,6 +8016,11 @@ pub const ForwardCuda = struct {
                 @sizeOf(QwenQkvPush),
                 d.head_dim * @sizeOf(f32),
             );
+            return;
+        }
+        if (self.use_fused_attn_frontend_q8) {
+            const qkv = QwenQkvQ8Push{ .head_dim = d.head_dim, .eps = d.rms_eps, .rope_dim = d.rope_dim, .n_head = d.n_head, .n_kv_head = d.n_kv_head, .position = pos };
+            cmd.dispatch(&self.pipes.qwen_norm_rope_qkv_q8, .{ d.n_head + 2 * d.n_kv_head, 1, 1 }, .{ 256, 1, 1 }, &.{ &self.qfull_buf, &self.k_buf, &self.v_buf, wqn, wkn, &self.inv_freq, &self.q_buf, &self.gate_buf, kk, vv }, &qkv, @sizeOf(QwenQkvQ8Push), d.head_dim * @sizeOf(f32));
             return;
         }
 
