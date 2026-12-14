@@ -715,6 +715,7 @@ const Pipelines = struct {
     dmmv_q4k_experts_down_wave: CudaPipeline, // Qwen4 decode: routed + shared down, summed into hidden
     dmmv_q4k_experts_gu_grouped: CudaPipeline, // Qwen4 verify: gu_wave grouped by expert across the tokens
     dmmv_q4k_experts_down_wave_t: CudaPipeline, // Qwen4 verify: down_wave with pointer-offset loads
+    dmmv_q4k_experts_down_grouped: CudaPipeline, // ... one dequantization per expert row for all tokens
     dmmv_q8_0_experts_gu_wave: CudaPipeline, // the same for Q8_0 routed experts (a NextN block)
     dmmv_q8_0_experts_down_wave: CudaPipeline,
     fitq_rot_quant: CudaPipeline, // FITQ experts: input rotation + int8 quantization
@@ -2212,6 +2213,7 @@ pub const ForwardCuda = struct {
         pipes.dmmv_q4k_experts_down_wave = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_wave");
         pipes.dmmv_q4k_experts_gu_grouped = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_gu_grouped");
         pipes.dmmv_q4k_experts_down_wave_t = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_wave_t");
+        pipes.dmmv_q4k_experts_down_grouped = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_grouped");
         pipes.dmmv_q8_0_experts_gu_wave = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_experts_gu_wave");
         pipes.dmmv_q8_0_experts_down_wave = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_experts_down_wave");
         pipes.fitq_rot_quant = try init_guard.createPipeline(src.ptr, "fitq_rot_quant");
@@ -6275,11 +6277,19 @@ pub const ForwardCuda = struct {
                 const gp = ExpertsWavePush{ .M = ef, .K = d.n_embd, .slice_a = gate_slice, .slice_b = up_slice, .n_used = n_used, .sh_rows = sf };
                 cmd.dispatch(wp.gu, .{ ceilDiv(n_used * ef + sf + 1, 8), T, 1 }, .{ 256, 1, 1 }, &.{ &wge.gpu_buffer, &wue.gpu_buffer, &b.ffn_norm, &self.moe_verify_act, &b.router_table_e, sh_gate, sh_up, sh_gi, &self.gate_scalar_buf }, &gp, @sizeOf(ExpertsWavePush), 0);
             }
-            const dp = ExpertsWavePush{ .M = d.n_embd, .K = ef, .slice_a = down_slice, .slice_b = 0, .n_used = n_used, .sh_rows = 1 };
-            // Several rows take the pointer-offset twin of the Q4_K down kernel
-            // (the same bits; faster here, slower in single-token decode).
-            const wave_down = if (T >= 2 and wde.info.type_ == .q4_k) &self.pipes.dmmv_q4k_experts_down_wave_t else wp.down;
-            cmd.dispatch(wave_down, .{ ceilDiv(d.n_embd, 8), T, 1 }, .{ 256, 1, 1 }, &.{ &wde.gpu_buffer, &self.moe_verify_act, &b.hidden, &b.router_table_e, &self.layer(L, "ffn_down_shexp.weight").gpu_buffer, &self.gate_scalar_buf }, &dp, @sizeOf(ExpertsWavePush), 0);
+            const sh_down = &self.layer(L, "ffn_down_shexp.weight").gpu_buffer;
+            if (grouped and wde.info.type_ == .q4_k and ef == 512 and downGroupedOn()) {
+                // With the router's expert table, down runs grouped by expert
+                // too (the same bits; ZINC_MOE_DOWN_GROUPED=0 keeps the kernel below).
+                const dg = ExpertsGroupPush{ .M = d.n_embd, .K = ef, .slice_a = down_slice, .slice_b = 0, .n_used = n_used, .sh_rows = 1, .T = T };
+                cmd.dispatch(&self.pipes.dmmv_q4k_experts_down_grouped, .{ ceilDiv(d.n_embd, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &wde.gpu_buffer, &self.moe_verify_act, &b.hidden, &b.router_table_e, sh_down, &self.gate_scalar_buf, &self.moe_group_buf }, &dg, @sizeOf(ExpertsGroupPush), 0);
+            } else {
+                const dp = ExpertsWavePush{ .M = d.n_embd, .K = ef, .slice_a = down_slice, .slice_b = 0, .n_used = n_used, .sh_rows = 1 };
+                // Several rows take the pointer-offset twin of the Q4_K down kernel
+                // (the same bits; faster here, slower in single-token decode).
+                const wave_down = if (T >= 2 and wde.info.type_ == .q4_k) &self.pipes.dmmv_q4k_experts_down_wave_t else wp.down;
+                cmd.dispatch(wave_down, .{ ceilDiv(d.n_embd, 8), T, 1 }, .{ 256, 1, 1 }, &.{ &wde.gpu_buffer, &self.moe_verify_act, &b.hidden, &b.router_table_e, sh_down, &self.gate_scalar_buf }, &dp, @sizeOf(ExpertsWavePush), 0);
+            }
             self.blockOutputPrefill(&cmd, T, b);
             self.submit(cmd);
             return;
@@ -10468,6 +10478,13 @@ fn q4kBtokV2On() bool {
 /// ZINC_SSM_PINGPONG=0 keeps the history rows. Read when MTP state is set up.
 fn ssmPingPongOn() bool {
     return envFlag("ZINC_SSM_PINGPONG", true);
+}
+
+/// A grouped Qwen4 verify's Q4_K down projection: dmmv_q4k_experts_down_grouped,
+/// one dequantization per distinct expert row, rather than a row per token
+/// (the same bits). ZINC_MOE_DOWN_GROUPED=0 keeps the per-token kernel.
+fn downGroupedOn() bool {
+    return envFlag("ZINC_MOE_DOWN_GROUPED", true);
 }
 
 /// Qwen4 MTP catch-up of three or more tokens: eh_proj as one four-row btok

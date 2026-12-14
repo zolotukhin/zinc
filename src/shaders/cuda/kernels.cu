@@ -7361,6 +7361,72 @@ extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_down_wave_t(
     if (lane == 0u) y[row] += sum;
 }
 
+// dmmv_q4k_experts_down_wave_t for a verify's T rows, grouped by expert with
+// the router's table (moe_router_topk, group_t = T): a wave owns one output
+// row for every token and dequantizes each distinct expert's slice of it
+// once for all the (token, slot) pairs routed there, rather than once per
+// pair. Each pair's dot keeps the per-token kernel's lane split, rounding
+// (zinc_q4k_deq16 + zinc_q4k_dot16) and reduction, lane 0 adds a token's
+// slots in slot order with their routing weights and then the shared
+// expert, so y gets the same bits. K == 512 (one Q4_K superblock per
+// half-wave), sh_rows != 0, T <= 8, T * n_used <= 64. grid = ceil(M / 8),
+// block = 256.
+extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_down_grouped(
+    const unsigned* a_down, const float* act, float* y, const unsigned* routing, const unsigned char* sh_down,
+    const float* gate_scalar, const unsigned* group, ExpertsGroupPush pc) {
+    __shared__ float dots[8][64];
+    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    const unsigned row = blockIdx.x * 8u + warp;
+    if (row >= pc.M) return;
+    const unsigned NU = pc.n_used, T = pc.T;
+    const size_t stride = (size_t)(NU + 1u) * pc.K;
+    const unsigned itid = lane & 15u, grp = lane >> 4;
+    const unsigned il = itid >> 2, ir = itid & 3u, v_im = il >> 1, v_in = il & 1u;
+    const unsigned l0 = 4u * (2u * ir + v_in);
+    const unsigned q_off = 32u * v_im + l0, y_loc = 64u * v_im + l0, shift = v_im * 16u;
+    const unsigned U = group[0];
+    // The next expert's words load while this one's pairs run: a wave's
+    // experts are a chain of dependent loads otherwise.
+    const unsigned* const wrow = a_down + (row * 2u + grp) * 36u;
+    uint4 tn = *(const uint4*)(group + 4u);
+    ZincQ4kWords wn = zinc_q4k_load16(wrow + ((tn.x * pc.slice_a) >> 2), q_off >> 2);
+    for (unsigned u = 0; u < U; ++u) {
+        const uint4 te = tn;
+        const ZincQ4kWords wc = wn;
+        if (u + 1u < U) {
+            tn = *(const uint4*)(group + 8u + 4u * u);
+            wn = zinc_q4k_load16(wrow + ((tn.x * pc.slice_a) >> 2), q_off >> 2);
+        }
+        float o[16];
+        zinc_q4k_deq16(wc, shift, o);
+        for (unsigned j = 0; j < te.y; ++j) {
+            const unsigned pj = ((j < 4u ? te.z : te.w) >> (8u * (j & 3u))) & 255u;
+            const unsigned t = pj / NU, s = pj - t * NU;
+            const float4* xv = (const float4*)(act + (size_t)t * stride + (size_t)s * pc.K + grp * 256u + y_loc);
+            float part = 0.0f;
+            part += zinc_q4k_dot16<false>(o, xv[0], xv[8], xv[32], xv[40]);
+            const float r = zinc_warp_reduce_sum(part);
+            if (lane == 0u) dots[warp][pj] = r;
+        }
+    }
+    float shr[8];
+#pragma unroll
+    for (unsigned t = 0; t < 8u; ++t) {
+        if (t >= T) break;
+        shr[t] = zinc_warp_reduce_sum(zinc_q8_0_wave_part(sh_down + (size_t)row * (pc.K >> 5) * 34u, act + t * stride + (size_t)NU * pc.K, pc.K >> 5, lane));
+    }
+    if (lane != 0u) return;
+#pragma unroll
+    for (unsigned t = 0; t < 8u; ++t) {
+        if (t >= T) break;
+        const unsigned* rt = routing + t * 2u * NU;
+        float sum = 0.0f;
+        for (unsigned e = 0; e < NU; ++e) sum += __uint_as_float(rt[NU + e]) * dots[warp][t * NU + e];
+        sum += (1.0f / (1.0f + expf(-gate_scalar[t]))) * shr[t];
+        y[(size_t)t * pc.M + row] += sum;
+    }
+}
+
 // dmmv_q4k_experts_gu_wave for Q8_0 routed experts (a NextN block's MoE):
 // the same grid, routing rows, shared expert and gate scalar. slice_a and
 // slice_b are byte strides; K % 256 == 0.

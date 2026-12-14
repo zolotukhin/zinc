@@ -40,6 +40,8 @@ typedef struct { unsigned M, K, a_offset, x_offset, y_offset, acc_mode; } DmmvPu
 typedef struct { unsigned N; float eps; } RmsPush;
 typedef struct { unsigned n_experts, K, k, group_t; } RouterTopkPush;
 typedef struct { unsigned n, hc, h0_row, h_row; float eps; } MtpInPush;
+typedef struct { unsigned M, K, slice_a, slice_b, n_used, sh_rows; } ExpertsWavePush;
+typedef struct { unsigned M, K, slice_a, slice_b, n_used, sh_rows, T; } ExpertsGroupPush;
 typedef struct {
     unsigned head_dim, n_heads, n_kv_heads, seq_len, attn_scale_bits, sink_offset, chunk, splits;
     unsigned row_block_keys, row_max_splits, row0, list_stride;
@@ -131,6 +133,19 @@ static void *q8_0(size_t rows, unsigned K, size_t *bytes) {
         for (int k = 0; k < 32; k++) w[34 * b + 2 + k] = (unsigned char)(int8_t)((int)(rnd() % 255) - 127);
     }
     memset(w + rows * (K / 32) * 34, 0xA5, GUARD);
+    return w;
+}
+// n Q4_K superblocks: F16 d and dmin, then random scale and quant bytes.
+static void *q4k(size_t blocks, size_t *bytes) {
+    *bytes = blocks * 144 + GUARD;
+    unsigned char *w = host(*bytes);
+    for (size_t b = 0; b < blocks; b++) {
+        const uint16_t d = to_f16(0.0005f + 0.002f * (rnd() & 0xffff) / 65536.0f), m = to_f16(0.0005f + 0.002f * (rnd() & 0xffff) / 65536.0f);
+        w[144 * b] = (unsigned char)d; w[144 * b + 1] = (unsigned char)(d >> 8);
+        w[144 * b + 2] = (unsigned char)m; w[144 * b + 3] = (unsigned char)(m >> 8);
+        for (int k = 4; k < 144; k++) w[144 * b + k] = (unsigned char)rnd();
+    }
+    memset(w + blocks * 144, 0xA5, GUARD);
     return w;
 }
 static void *bf16(size_t n, size_t *bytes) {
@@ -314,6 +329,53 @@ static void build_cases(void) {
         d = zeros(rt[i].T, &by); arg(c, d, by);
         d = zeros(4 + 4 * 256, &by); arg(c, d, by);
         snprintf(c->what, sizeof c->what, "router_topk T=%u group_t=%u", rt[i].T, rt[i].group_t);
+    }
+    // dmmv_q4k_experts_down_grouped here against dmmv_q4k_experts_down_wave_t
+    // in the reference: a verify's rows grouped by expert with the router's
+    // table, built here from routing rows that share experts across tokens.
+    const struct { unsigned T, E; int timed; } dg[] = {{4, 24, 1}, {3, 12, 0}, {8, 40, 0}, {2, 9, 0}};
+    for (unsigned i = 0; i < sizeof dg / sizeof dg[0]; i++) {
+        const unsigned M = 2048, K = 512, NU = 8, T = dg[i].T, E = dg[i].E, slice = M * (K / 256) * 144;
+        ExpertsWavePush pc = {M, K, slice, 0, NU, 1};
+        Case *c = add("dmmv_q4k_experts_down_wave_t", M / 8, T, 256, &pc, sizeof pc, dg[i].timed);
+        ExpertsGroupPush tp = {M, K, slice, 0, NU, 1, T};
+        c->twin = "dmmv_q4k_experts_down_grouped";
+        c->twin_grid[0] = M / 8; c->twin_grid[1] = 1; c->twin_grid[2] = 1;
+        memcpy(c->twin_push, &tp, sizeof tp); c->twin_psize = sizeof tp;
+        c->ref_nargs = 6;
+        size_t by;
+        void *d = q4k((size_t)E * M * (K / 256), &by); arg(c, d, by);
+        d = floats((size_t)T * (NU + 1) * K, 1.0f, &by); arg(c, d, by);
+        d = floats((size_t)T * M, 1.0f, &by); arg(c, d, by);
+        // Routing rows: NU distinct experts of E per token, weights after the ids.
+        unsigned *rt = zeros((size_t)T * 2 * NU, &by);
+        unsigned *tab = NULL; size_t tby;
+        tab = zeros(4 + 4 * 64, &tby);
+        unsigned cnt[256] = {0}, pairs[256][8];
+        for (unsigned t = 0; t < T; t++) {
+            for (unsigned s2 = 0; s2 < NU; s2++) {
+                unsigned id, dup;
+                do { id = rnd() % E; dup = 0; for (unsigned q = 0; q < s2; q++) dup |= rt[t * 2 * NU + q] == id; } while (dup);
+                rt[t * 2 * NU + s2] = id;
+                const float w = 0.05f + 0.2f * (rnd() & 0xffff) / 65536.0f;
+                memcpy(&rt[t * 2 * NU + NU + s2], &w, 4);
+                pairs[id][cnt[id]++] = t * NU + s2;
+            }
+        }
+        unsigned U = 0;
+        for (unsigned e = 0; e < E; e++) {
+            if (!cnt[e]) continue;
+            unsigned p0 = 0, p1 = 0;
+            for (unsigned q = 0; q < cnt[e]; q++) { if (q < 4) p0 |= pairs[e][q] << (8 * q); else p1 |= pairs[e][q] << (8 * (q - 4)); }
+            unsigned *te = tab + 4 + 4 * U++;
+            te[0] = e; te[1] = cnt[e]; te[2] = p0; te[3] = p1;
+        }
+        tab[0] = U;
+        arg(c, rt, by);
+        d = q8_0(M, K, &by); arg(c, d, by);
+        d = floats(T, 1.0f, &by); arg(c, d, by);
+        arg(c, tab, tby);
+        snprintf(c->what, sizeof c->what, "experts_down_grouped T=%u U=%u (twin)", T, U);
     }
     // attention_split_list over a QSA-style key list, F32 and Q8 caches.
     const struct { unsigned hd, heads, kv, seq, n, splits; int q8, timed; } at[] = {
