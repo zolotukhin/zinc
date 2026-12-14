@@ -82,7 +82,7 @@ static CudaBuf *g_pooled[2];
 // the per-token kernel is used.
 static unsigned lanes_groups(unsigned rows, unsigned blocks) {
     if (rows == 0 || rows > 16) return 0;
-    if (blocks < 2048u || rows * blocks < 8192u) return 0;
+    if (blocks < 2048u || rows * blocks < 7168u) return 0;
     return blocks >= 128u * 256u ? (rows + 1) / 2 : rows;
 }
 

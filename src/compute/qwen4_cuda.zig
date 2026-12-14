@@ -55,13 +55,13 @@ const QsaSelectSplitPush = extern struct { t0: u32, base: u32, kpool: u32, n_top
 /// fewer tokens per pass.
 const qsa_score_bytes: usize = 32 << 20;
 /// qwen4_qsa_score_lanes scores a decode or verify pass from 2,048 pooled
-/// blocks (8K tokens) when tokens x blocks is at least 8,192 (one token from
-/// 32K, two from 16K, four from 8K). Below that the per-token kernel's ~5 to
+/// blocks (8K tokens) when tokens x blocks is at least 7,168 (one token from
+/// 28K, two from 14K, four from 8K). Below that the per-token kernel's ~5 to
 /// 7 us beats the lane kernel's ~9 us floor; above it the per-token kernel
 /// grows with tokens x blocks (R9700, tools/validate_rocm_qsa_score_lanes.c).
 /// ZINC_QSA_SCORE_LANES=0 keeps the per-token kernel everywhere.
 const qsa_lanes_min_blocks: u32 = 2048;
-const qsa_lanes_min_work: u32 = 8192;
+const qsa_lanes_min_work: u32 = 7168;
 /// From this many pooled blocks each lane-kernel workgroup scores two
 /// tokens, reading its keys once for both; below it, one token, so a short
 /// context's tokens spread over more of the GPU.
