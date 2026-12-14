@@ -83,9 +83,12 @@ the best visible native device.
 
 Use the [shared server recipe](RUNNING_ZINC.md#start-the-api) with an explicit
 context and `--parallel 1` initially. Most ROCm models default to **2,048 tokens
-per slot**, even with `-c 0`. Managed Qwen4 35B-A3B defaults to 262,144 tokens and
-managed Inkling to 4,096. Inkling and Gemma 4 26B-A4B use one slot, and so
-does Qwen4 unless `--parallel` asks for 2 to 8 ([serving](#qwen4-35b-a3b)).
+per slot**, even with `-c 0`. Managed Qwen 3.5, 3.6 and 3.8 and Qwen4 35B-A3B
+default to 262,144 tokens, and managed Inkling to 4,096; Qwen 3.5-3.8 lower
+theirs to what fits the card ([native context](ROCM_NATIVE_CONTEXT.md#qwen-35-36-and-38-the-262144-token-default)).
+Inkling and Gemma 4 26B-A4B use one slot. So does Qwen4 unless `--parallel`
+asks for 2 to 8 ([serving](#qwen4-35b-a3b)), and Qwen 3.5-3.8 past 131,072
+tokens unless it asks for more.
 
 The ROCm server provides CLI and browser chat, HTTP chat and raw completions,
 health, and installed-model switching. Qwen4 requests sample with
@@ -117,6 +120,9 @@ Close other GPU workloads before loading these models. With the server context
 left at its default, switching to either of these models selects the reduced
 context. `/health`, `/v1/capabilities`, and `/v1/models` report the active
 window after a switch. Check it before configuring a client.
+
+Qwen 3.5 9B does not take this path. Its 262,144-token Q8 default plans about
+12.6 GiB, which fits a 16 GB card; that is computed, not measured on one.
 
 ## Qwen4 35B-A3B
 
@@ -316,12 +322,15 @@ Start with default precision and the release's tested model/context rows.
 A successful small prompt does not qualify a long coding session.
 
 The 16K examples are conservative starting configurations, not a model limit.
-On the 32 GB R9700, the separate Qwen 3.8 27B investigation records a 64K F32
-KV run and a 262,144-token Q8 run. F32 KV at 64K uses about 8.5 GiB including
-the NextN attention block, in addition to weights and runtime memory. The full
-native window needs opt-in Q8 KV on that card; see the exact precision and
-validation scope in [Native context and Q8 KV](ROCM_NATIVE_CONTEXT.md).
-Allocate a larger context explicitly and keep `--parallel 1`; fit and an
+Managed Qwen 3.5, 3.6 and 3.8 start at their native 262,144 tokens with a Q8
+cache and one request slot, lowered to what fits the card; the
+[measurements](ROCM_NATIVE_CONTEXT.md#qwen-35-36-and-38-the-262144-token-default)
+cover memory, recall, parity and speed on the 32 GB R9700. The Q8 cache
+applies from the first token, so a short prompt at the default context can
+differ slightly from F32 output. An explicit `-c` of 131,072 or less keeps the
+F32 cache and its kernels, so its output is what it was before this default.
+F32 KV at 64K uses about 8.5 GiB for Qwen 3.8 27B including the NextN
+attention block, in addition to weights and runtime memory. Fit and an
 advertised capacity do not prove long-task quality.
 
 - [Agent context validation](ROCM_AGENT_CONTEXT.md) covers bounded prefill,

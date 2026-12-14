@@ -1665,6 +1665,14 @@ pub const ForwardCuda = struct {
     /// policies to the arithmetic its MTP verifier shares. Qwen4 keeps the
     /// F32-cache arithmetic: there a Q8 cache changes only the cache.
     q8_kv_arith: bool = false,
+    /// A hybrid's (not Qwen4's) Q8 cache past kv_storage.f32_max_context, as
+    /// its long default context takes: decode attention splits each head's
+    /// keys over workgroups as Qwen4's does (naive_attention below 256 keys),
+    /// a speculative verify attends with decode's kernels, and prefill
+    /// attention runs on F16 GEMMs over the cache (f32BlasAttention). Shorter
+    /// contexts, including an explicit ZINC_KV_CACHE=q8 at them, keep their
+    /// kernels.
+    long_q8: bool = false,
     q8_attention: ?Q8AttentionScratch = null,
     f32_attention: ?Q8AttentionScratch = null,
     q8_attention_half: bool = false,
@@ -2452,6 +2460,7 @@ pub const ForwardCuda = struct {
             .max_ctx = max_ctx,
             .kv_format = kv_format,
             .q8_kv_arith = q8_kv_arith,
+            .long_q8 = q8_kv_arith and max_ctx > kv_storage.f32_max_context,
             .q8_attention_half = q8_attention_half,
             .q8_decode_v2_q4 = q8_decode_v2_q4,
             .q8_decode_v2_q5 = q8_decode_v2_q5,
@@ -2826,9 +2835,14 @@ pub const ForwardCuda = struct {
                 if (envFlag("ZINC_FITQ_CHECK", false)) self.fitq_check_left = @intCast(model.fitq.?.layers.len);
             }
             // Long-context decode attention splits each head's keys across blocks.
-            if (d.head_dim <= 256 and d.head_dim % 4 == 0 and d.n_head / d.n_kv_head <= 8 and envFlag("ZINC_ATTN_SPLIT", true))
+            if (attnSplitShape(d) and envFlag("ZINC_ATTN_SPLIT", true))
                 self.attn_split = try init_guard.createBuffer(@as(usize, d.n_head) * attn_max_splits * (d.head_dim + 2) * f4);
         }
+        // A hybrid's long Q8 context splits decode attention as Qwen4's does:
+        // one workgroup per head would read every key of a 262,144-token
+        // cache alone.
+        if (self.long_q8 and attnSplitShape(d) and envFlag("ZINC_ATTN_SPLIT", true))
+            self.attn_split = try init_guard.createBuffer(@as(usize, d.n_head) * attn_max_splits * (d.head_dim + 2) * f4);
 
         init_guard.commit();
         if (self.q4 != null) self.initLmQ4();
@@ -5639,6 +5653,13 @@ pub const ForwardCuda = struct {
                 cmd.commitAndWait();
                 return error.OutOfDeviceMemory;
             }
+        } else if (self.long_q8 and is_rocm and self.use_cublas and d.head_dim % 4 == 0 and
+            T >= envU32("ZINC_F32_ATTN_BLAS_MIN_T", 64) and envFlag("ZINC_F32_ATTN_BLAS", true) and
+            self.f32BlasAttention(&cmd, &b.q, &self.kv_k[L], &self.kv_v[L], &b.attn_out, attn, false))
+        {
+            // A long Q8 context's prompt: F16 GEMMs over key tiles expanded
+            // once per KV head, with F32 scores and softmax state. Without
+            // its scratch, q8BlasAttention below.
         } else if (self.kv_format == .q8 and self.q4 == null and T >= 256 and envFlag("ZINC_Q8_ATTN_BLAS", true)) {
             try self.q8BlasAttention(&cmd, &b.q, &self.kv_k[L], &self.kv_v[L], &b.attn_out, attn);
         } else if ((self.kv_format == .f32 or self.q4 != null) and is_rocm and self.use_cublas and d.head_dim % 4 == 0 and
@@ -8207,7 +8228,10 @@ pub const ForwardCuda = struct {
         self.attentionFrontendDispatch(&cmd, &wqn.gpu_buffer, &wkn.gpu_buffer, &kk, &vv, pos);
         const seq_len = pos + 1;
         const attn = AttnPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = seq_len, .attn_scale_bits = 0, .sink_offset = L * d.n_head };
-        if (self.kv_format == .q8 or seq_len > 8192) {
+        if (self.long_q8 and self.splitDecodeAttention(&cmd, L, &kk, &vv, seq_len)) {
+            // A long Q8 context's server slot attends as decodeStep does
+            // (attentionDecodeCore), so a request decodes with the CLI's kernels.
+        } else if ((self.kv_format == .q8 and !self.long_q8) or seq_len > 8192) {
             cmd.dispatch(&self.pipes.attention_tiled, .{ d.n_head, 1, ceilDiv(d.head_dim, 256) }, .{ 256, 1, 1 }, &.{ &self.q_buf, &kk, &vv, &self.sinks, &self.attn_out_buf }, &attn, @sizeOf(AttnPush), 0);
         } else {
             cmd.dispatch(&self.pipes.naive_attention, .{ d.n_head, 1, 1 }, .{ 256, 1, 1 }, &.{ &self.q_buf, &kk, &vv, &self.sinks, &self.attn_out_buf }, &attn, @sizeOf(AttnPush), seq_len * 4);
@@ -8685,15 +8709,32 @@ pub const ForwardCuda = struct {
         } else if (qsa) {
             const sel = &self.q4.?.qsa.?;
             cmd.dispatch(&self.pipes.naive_attention_list, .{ d.n_head, 1, 1 }, .{ 256, 1, 1 }, &.{ &self.q_buf, &self.kv_k[L], &self.kv_v[L], &self.sinks, &self.attn_out_buf, &sel.list }, &attn, @sizeOf(AttnPush), sel.maxKeys() * 8);
-        } else if ((self.kv_format == .q8 and self.q4 == null) or seq_len > 8192) {
+        } else if ((self.kv_format == .q8 and self.q4 == null and !self.long_q8) or seq_len > 8192) {
             cmd.dispatch(&self.pipes.attention_tiled, .{ d.n_head, 1, ceilDiv(d.head_dim, 256) }, .{ 256, 1, 1 }, &.{ &self.q_buf, &self.kv_k[L], &self.kv_v[L], &self.sinks, &self.attn_out_buf }, &attn, @sizeOf(AttnPush), 0);
         } else {
-            // Qwen4 under either cache: the kernel verifyRowsAttention runs, so
-            // MTP's verified tokens match plain greedy decode.
+            // Qwen4 under either cache, and a hybrid's long Q8 context: the
+            // kernel verifyRowsAttention runs, so MTP's verified tokens match
+            // plain greedy decode.
             const attn_smem: u32 = (if (self.capturing) @min(self.max_ctx, 8192) else seq_len) * 4;
             cmd.dispatch(&self.pipes.naive_attention, .{ d.n_head, 1, 1 }, .{ 256, 1, 1 }, &.{ &self.q_buf, &self.kv_k[L], &self.kv_v[L], &self.sinks, &self.attn_out_buf }, &attn, @sizeOf(AttnPush), attn_smem);
         }
         return false;
+    }
+
+    /// Decode attention for one row over `seq_len` keys of `k`/`v` split
+    /// across workgroups (attention_split, then attention_split_combine into
+    /// attn_out_buf), when the split scratch exists, no graph is being
+    /// captured and there are at least attn_split_min_keys keys: the dispatches
+    /// attentionDecodeCore records for a row without QSA or a fused gate.
+    /// False records nothing.
+    fn splitDecodeAttention(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, k: *const CudaBuffer, v: *const CudaBuffer, seq_len: u32) bool {
+        const d = self.d;
+        if (self.attn_split.size == 0 or self.capturing or seq_len < attn_split_min_keys) return false;
+        const splits = attnSplits(seq_len);
+        const sp = AttnSplitPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = seq_len, .attn_scale_bits = 0, .sink_offset = L * d.n_head, .chunk = ceilDiv(seq_len, splits), .splits = splits };
+        cmd.dispatch(&self.pipes.attention_split, .{ d.n_kv_head, splits, 1 }, .{ 256, 1, 1 }, &.{ &self.q_buf, k, v, &self.attn_split }, &sp, @sizeOf(AttnSplitPush), 0);
+        cmd.dispatch(&self.pipes.attention_split_combine, .{ d.n_head, 1, 1 }, .{ 256, 1, 1 }, &.{ &self.attn_split, &self.sinks, &self.attn_out_buf }, &sp, @sizeOf(AttnSplitPush), 0);
+        return true;
     }
 
     fn attentionLayer(self: *ForwardCuda, L: u32, pos: u32) !void {
@@ -9902,7 +9943,7 @@ pub const ForwardCuda = struct {
     /// turns it off.
     fn verifyRowsAttention(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, T: u32, b: *BatchScratch, base: u32, qsa: bool) !bool {
         const d = self.d;
-        if (!is_rocm or self.q4 == null or !self.capture_spec_state or T > verify_attn_max_rows) return false;
+        if (!is_rocm or (self.q4 == null and !self.long_q8) or !self.capture_spec_state or T > verify_attn_max_rows) return false;
         if (self.capturing or !envFlag("ZINC_VERIFY_ROW_ATTN", true)) return false;
         const split = self.attn_split.size != 0;
         // Without split attention, decode's QSA kernel has no row form.
@@ -10467,6 +10508,11 @@ fn moeSharedBatchedOn() bool {
 
 fn isFullAttn(L: u32, interval: u32) bool {
     return (L + 1) % interval == 0;
+}
+
+/// Head shapes the split decode attention kernels take.
+fn attnSplitShape(d: Derived) bool {
+    return d.head_dim <= 256 and d.head_dim % 4 == 0 and d.n_head / d.n_kv_head <= 8;
 }
 
 /// Alias token `t`'s row of a token-major [T, width] f32 buffer (Effort 26 T0).
