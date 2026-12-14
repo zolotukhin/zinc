@@ -42,6 +42,7 @@ const HcUpMixWmmaPush = extern struct { n: u32, T: u32, rank: u32 };
 const QsaKeyPush = extern struct { dim: u32, base: u32, T: u32, g0: u32, kpool: u32, rope_half: u32, eps: f32 };
 const QsaQPush = extern struct { dim: u32, base: u32, rope_half: u32, eps: f32 };
 const QsaScorePush = extern struct { t0: u32, base: u32, heads: u32, stride: u32, kpool: u32, n_top: u32, scale: f32 };
+const QsaScoreRowsPush = extern struct { t0: u32, base: u32, heads: u32, stride: u32, kpool: u32, n_top: u32, scale: f32, rows: u32 };
 /// Byte-match the kernels.cu push structs of the same names.
 const QsaScoreWmmaPush = extern struct { t0: u32, base: u32, heads: u32, stride: u32, kpool: u32, n_top: u32, scale: f32, rows: u32 };
 const QsaTileListPush = extern struct { T: u32, base: u32, kpool: u32, n_top: u32, words: u32, stride: u32, use_mask: u32 };
@@ -95,6 +96,7 @@ const Pipes = struct {
     qsa_pool: CudaPipeline,
     qsa_q: CudaPipeline,
     qsa_score: CudaPipeline,
+    qsa_score_rows: CudaPipeline,
     qsa_select: CudaPipeline,
     qsa_select_hist: CudaPipeline,
     qsa_select_mask: CudaPipeline,
@@ -413,6 +415,7 @@ pub const State = struct {
             .qsa_pool = try guard.createPipeline(src, "qwen4_qsa_pool"),
             .qsa_q = try guard.createPipeline(src, "qwen4_qsa_q"),
             .qsa_score = try guard.createPipeline(src, "qwen4_qsa_score"),
+            .qsa_score_rows = try guard.createPipeline(src, "qwen4_qsa_score_rows"),
             .qsa_select = try guard.createPipeline(src, "qwen4_qsa_select"),
             .qsa_select_hist = try guard.createPipeline(src, "qwen4_qsa_select_hist"),
             .qsa_select_mask = try guard.createPipeline(src, "qwen4_qsa_select_mask"),
@@ -679,6 +682,10 @@ pub const State = struct {
             if (is_rocm and rows >= 16 and envOn("ZINC_QSA_SCORE_WMMA")) {
                 const sp = QsaScoreWmmaPush{ .t0 = t0, .base = base, .heads = qsa.heads, .stride = qsa.max_blocks, .kpool = qsa.kpool, .n_top = qsa.n_top, .scale = scale, .rows = rows };
                 cmd.dispatch(&self.pipes.qsa_score_wmma, .{ ceilDiv(blocks, 128), ceilDiv(rows, 16), 1 }, .{ 256, 1, 1 }, &.{ &qsa.q, &ql.pooled, &qsa.scores }, &sp, @sizeOf(QsaScoreWmmaPush), 0);
+            } else if (rows >= 2) {
+                // A verify's rows share each key read; same scores as below.
+                const sp = QsaScoreRowsPush{ .t0 = t0, .base = base, .heads = qsa.heads, .stride = qsa.max_blocks, .kpool = qsa.kpool, .n_top = qsa.n_top, .scale = scale, .rows = rows };
+                cmd.dispatch(&self.pipes.qsa_score_rows, .{ ceilDiv(blocks, 32), ceilDiv(rows, 8), 1 }, .{ 256, 1, 1 }, &.{ &qsa.q, &ql.pooled, &qsa.scores }, &sp, @sizeOf(QsaScoreRowsPush), 0);
             } else {
                 const sp = QsaScorePush{ .t0 = t0, .base = base, .heads = qsa.heads, .stride = qsa.max_blocks, .kpool = qsa.kpool, .n_top = qsa.n_top, .scale = scale };
                 cmd.dispatch(&self.pipes.qsa_score, .{ ceilDiv(blocks, 32), rows, 1 }, .{ 256, 1, 1 }, &.{ &qsa.q, &ql.pooled, &qsa.scores }, &sp, @sizeOf(QsaScorePush), 0);

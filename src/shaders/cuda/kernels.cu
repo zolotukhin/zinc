@@ -16771,6 +16771,45 @@ extern "C" __global__ void qwen4_qsa_score(const float* q, const half* pooled, f
     }
 }
 
+// qwen4_qsa_score for a few rows at once (a speculative verify's): a block
+// takes 32 blocks for up to 8 rows, and each lane loads its four values of a
+// pooled key once for all of them instead of once per row. Per row the
+// arithmetic is qwen4_qsa_score's, in the same order, so the scores are
+// bit-identical. grid = (ceil(blocks of the last row / 32), ceil(rows / 8)),
+// block 256.
+struct QsaScoreRowsPush { unsigned t0, base, heads, stride, kpool, n_top; float scale; unsigned rows; };
+extern "C" __global__ void qwen4_qsa_score_rows(const float* q, const half* pooled, float* scores, QsaScoreRowsPush pc) {
+    __shared__ float qs[8u * 512u];
+    const unsigned r0 = blockIdx.y * 8u, rn = min(8u, pc.rows - r0);
+    const unsigned nv_last = (pc.base + pc.t0 + r0 + rn) / pc.kpool;
+    const unsigned g0 = blockIdx.x * 32u;
+    if (nv_last <= pc.n_top || g0 >= nv_last) return;
+    const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    const unsigned hd = pc.heads * 128u;
+    for (unsigned i = tid; i < rn * hd; i += blockDim.x) qs[i] = q[(size_t)(pc.t0 + r0) * hd + i];
+    __syncthreads();
+    for (unsigned j = 0; j < 4u; ++j) {
+        const unsigned g = g0 + warp * 4u + j;
+        if (g >= nv_last) break;
+        const half* kp = pooled + (size_t)g * 128u + lane * 4u;
+        const float k0 = __half2float(kp[0]), k1 = __half2float(kp[1]), k2 = __half2float(kp[2]), k3 = __half2float(kp[3]);
+        for (unsigned r = 0; r < rn; ++r) {
+            // A row selects only past n_top blocks, and scores only its own.
+            const unsigned nv = (pc.base + pc.t0 + r0 + r + 1u) / pc.kpool;
+            if (nv <= pc.n_top || g >= nv) continue;
+            float sum = 0.0f;
+            for (unsigned h = 0; h < pc.heads; ++h) {
+                const float* qh = qs + r * hd + h * 128u + lane * 4u;
+                float dot = qh[0] * k0 + qh[1] * k1 + qh[2] * k2 + qh[3] * k3;
+                #pragma unroll
+                for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+                sum += fmaxf(dot, 0.0f);
+            }
+            if (lane == 0u) scores[(size_t)(r0 + r) * pc.stride + g] = sum * pc.scale;
+        }
+    }
+}
+
 // qwen4_qsa_score with gfx12 F16 WMMA: a block scores 128 blocks (16 per wave)
 // for 16 tokens. Each query value is split into F16 high and low halves, both
 // multiplied with the F16 pooled keys and accumulated in F32, so a score keeps
