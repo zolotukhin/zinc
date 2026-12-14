@@ -3,6 +3,9 @@ import {
   checkPasses,
   compareHashes,
   compareReplies,
+  fillPrompts,
+  memoryFallbacks,
+  paddingTokens,
   parseArgs,
   parseHashes,
   prompts,
@@ -12,8 +15,10 @@ import {
 const line = (pos: number, slot: number, rows: number, token: number, x: string, scores: string) =>
   `info(cuda_fwd): logits hash pos=${pos} slot=${slot} rows=${rows} token=${token} x=${x} scores=${scores}`;
 
-test('slot contexts split the F32 budget, rounded down to 4096', () => {
-  expect([2, 3, 4, 5, 6, 7, 8].map(slotContext)).toEqual([
+test('slot contexts split the Q8 or F32 budget, rounded down to 4096', () => {
+  const n = [2, 3, 4, 5, 6, 7, 8];
+  expect(n.map((s) => slotContext(s))).toEqual([131072, 86016, 65536, 49152, 40960, 36864, 32768]);
+  expect(n.map((s) => slotContext(s, 'f32'))).toEqual([
     49152, 32768, 24576, 16384, 16384, 12288, 12288,
   ]);
 });
@@ -21,6 +26,11 @@ test('slot contexts split the F32 budget, rounded down to 4096', () => {
 test('model-loading validator requires explicit inputs and 2 to 8 slots', () => {
   const args = ['--model', 'model.gguf', '--gpu', 'selected-device', '--output', 'fresh-results'];
   expect(parseArgs(args).slots).toBe(4);
+  expect(parseArgs(args).kvCache).toBe('q8');
+  expect(parseArgs(args).fill).toBe(false);
+  expect(parseArgs([...args, '--kv-cache', 'f32']).kvCache).toBe('f32');
+  expect(parseArgs([...args, '--fill', '--slots', '2']).fill).toBe(true);
+  expect(() => parseArgs([...args, '--kv-cache', 'q4'])).toThrow();
   expect(parseArgs([...args, '--slots', '8']).slots).toBe(8);
   expect(parseArgs([...args, '--sidecar', 'mtp.gguf']).sidecar).toBe('mtp.gguf');
   expect(() => parseArgs([...args, '--slots', '1'])).toThrow();
@@ -71,4 +81,30 @@ test('replies must equal solo for each prompt, and prompts differ in length', ()
   expect(() => compareReplies('serial', ['x', 'y'], ['x'])).toThrow('missing');
   const texts = prompts(8);
   expect(new Set(texts.map((t) => t.length)).size).toBe(8);
+});
+
+test('fill prompts take 85 to 95% of each slot and differ', () => {
+  for (const [n, context] of [
+    [2, 131072],
+    [4, 65536],
+    [8, 32768],
+  ]) {
+    const texts = fillPrompts(n, context);
+    expect(texts).toHaveLength(n);
+    expect(new Set(texts.map((t) => t.length)).size).toBe(n);
+    // About paddingTokens per sentence, plus the ~30-token opening and template.
+    const tokens = texts.map((t) => (t.split('.').length - 2) * paddingTokens + 30);
+    expect(Math.max(...tokens)).toBeLessThanOrEqual(0.95 * context);
+    expect(Math.min(...tokens)).toBeGreaterThan(0.84 * context);
+  }
+});
+
+test('device memory fallbacks are found in a server log', () => {
+  const log = [
+    'info(cuda_fwd): Qwen4: prefill chunks of 4096 tokens, fitted at load (900 MiB were free)',
+    'warning(buffer): device allocation of 64 KiB after the F16 weight cache ran out of device memory',
+    'warning(cuda_fwd): FITQ scratch for 4096 tokens unavailable (OutOfMemory)',
+  ].join('\n');
+  expect(memoryFallbacks(log)).toHaveLength(2);
+  expect(memoryFallbacks('info(cuda_fwd): KV cache: q8, 1 bytes')).toHaveLength(0);
 });

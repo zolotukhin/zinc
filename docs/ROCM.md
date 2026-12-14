@@ -189,12 +189,16 @@ download is 34.9 GB.
   GGUF without them keeps the restricted head). `ZINC_MTP_DRAFT_FALLBACK=0`
   keeps the restricted head for every request.
 - **Serving.** Qwen4 serves one request at a time unless `--parallel N`
-  asks for 2 to 8 slots. These share 98,304 tokens of F32 cache: each slot
-  gets the share rounded down to 4,096, which is 49,152 tokens at N = 2,
-  24,576 at 4 and 12,288 at 8. `-c` sets a smaller context per slot; a
-  larger one is refused with the largest that fits. The slots decode
-  together in one pass, and each request gets the tokens it would get alone,
-  bit for bit. They decode greedily, without drafting or the prompt cache.
+  asks for 2 to 8 slots. These share 262,144 tokens of Q8 cache, what one
+  default slot holds: each slot gets the share rounded down to 4,096, which
+  is 131,072 tokens at N = 2, 65,536 at 4 and 32,768 at 8.
+  `ZINC_KV_CACHE=f32` gives them the F32 cache instead, which decodes about
+  2% faster but holds 98,304 tokens in all: 49,152 at N = 2, 24,576 at 4
+  and 12,288 at 8. `-c` sets a smaller context per slot; a larger one is
+  refused with the largest that fits. The slots decode together in one
+  pass, and each request gets the tokens it would get alone at the same
+  context and cache format, bit for bit. They decode greedily, without
+  drafting or the prompt cache.
   On the R9700, the slots hold about what one 262,144-token slot does (26.5
   to 26.8 GiB against 26.4). Eight 256-token replies decode at 351.7 tok/s
   in total after 51-token prompts, against 120.1 for one request alone, and

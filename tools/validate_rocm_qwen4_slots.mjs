@@ -4,15 +4,23 @@
 // Qwen4's request slots must decode each request bit for bit as it decodes
 // alone. Three servers answer the same N requests, which have different prompt
 // lengths so the slots hold different histories:
-//   solo     --parallel 1 at the slots' context, one request at a time
+//   solo     --parallel 1 at the slots' context and KV cache format, one
+//            request at a time
 //   serial   --parallel N with ZINC_QWEN4_SLOTS=serial, all N at once
 //   batched  --parallel N, the default, all N at once
 // Every server logs a hash of each decoded row's head input and 4-bit head
 // scores (ZINC_LOGITS_HASH). The serial and batched hash multisets must equal
 // solo's, and every reply must equal solo's. Slot servers run without other
-// settings, so the serving policy alone must pick the context, the F32 cache,
-// no drafting and no prompt cache; --sidecar attaches a NextN block to check
-// that drafting stays off with one present.
+// settings, so the serving policy alone must pick the context, the Q8 cache,
+// no drafting and no prompt cache; --kv-cache f32 checks the F32 slots
+// ZINC_KV_CACHE=f32 asks for instead, and --sidecar attaches a NextN block to
+// check that drafting stays off with one present.
+//
+// --fill fills every slot at once: each prompt takes 85 to 95% of its slot's
+// context, so all N caches are nearly full together, the case that needs the
+// most device memory. It runs solo and batched only. Any server that logs a
+// device allocation after the F16 weight cache took the memory left, or a
+// scratch it could not make, fails.
 import { spawn, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -23,17 +31,22 @@ import { once } from 'node:events';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const hash = (value) => createHash('sha256').update(value).digest('hex');
 
-export const slotBudget = 98304; // kv_storage.qwen4_slot_budget
+/** Cache positions the slots share, by KV format (kv_storage.qwen4_q8_slot_budget, qwen4_f32_slot_budget). */
+export const slotBudget = { q8: 262144, f32: 98304 };
 export const maxSlots = 8; // kv_storage.qwen4_max_slots
 
 /** Each slot's context when --parallel asks for `slots` (main.zig qwen4SlotContextLimit). */
-export function slotContext(slots) {
-  return Math.floor(slotBudget / slots / 4096) * 4096;
+export function slotContext(slots, kv = 'q8') {
+  return Math.floor(slotBudget[kv] / slots / 4096) * 4096;
 }
 
 export function parseArgs(argv) {
-  const opts = { zinc: './zig-out/bin/zinc', slots: '4', tokens: '32' };
+  const opts = { zinc: './zig-out/bin/zinc', slots: '4', tokens: '32', kvCache: 'q8', fill: false };
   for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--fill') {
+      opts.fill = true;
+      continue;
+    }
     const key = {
       '--zinc': 'zinc',
       '--model': 'model',
@@ -42,10 +55,11 @@ export function parseArgs(argv) {
       '--slots': 'slots',
       '--tokens': 'tokens',
       '--sidecar': 'sidecar',
+      '--kv-cache': 'kvCache',
     }[argv[i]];
     if (!key || !argv[i + 1] || argv[i + 1].startsWith('--'))
       throw new Error(
-        'Use --model FILE --gpu DEVICE --output DIR [--zinc BIN --slots 2-8 --tokens N --sidecar FILE]',
+        'Use --model FILE --gpu DEVICE --output DIR [--zinc BIN --slots 2-8 --tokens N --kv-cache q8|f32 --fill --sidecar FILE]',
       );
     opts[key] = argv[++i];
   }
@@ -61,10 +75,11 @@ export function parseArgs(argv) {
     opts.slots > maxSlots ||
     !Number.isSafeInteger(opts.tokens) ||
     opts.tokens < 2 ||
-    opts.tokens > 256
+    opts.tokens > 256 ||
+    !(opts.kvCache in slotBudget)
   )
     throw new Error(
-      'A model, GPU, fresh output directory, 2 to 8 slots and 2 to 256 tokens are required',
+      'A model, GPU, fresh output directory, 2 to 8 slots, 2 to 256 tokens and a q8 or f32 cache are required',
     );
   return opts;
 }
@@ -115,6 +130,13 @@ export function checkPasses(name, rows, mode) {
   if (mode !== 'batched' && widest !== 1) throw new Error(`${name}: rows decoded together`);
 }
 
+/** Lines where a server allocated after the F16 weight cache took the memory left, or went without a scratch. */
+export function memoryFallbacks(text) {
+  return text
+    .split('\n')
+    .filter((line) => /ran out of device memory|unavailable \(|out of memory/i.test(line));
+}
+
 /** Throws unless every reply equals solo's for the same prompt. */
 export function compareReplies(name, reference, replies) {
   if (replies.length !== reference.length) throw new Error(`${name}: missing replies`);
@@ -145,6 +167,22 @@ export function prompts(n) {
   });
 }
 
+/** Tokens one padding sentence adds to a prompt with Qwen4's tokenizer. */
+export const paddingTokens = 9;
+
+/**
+ * N prompts that each fill 85 to 95% of a `context`-token slot, the longest
+ * first, so every slot's cache is nearly full at once and no two match.
+ */
+export function fillPrompts(n, context) {
+  const topics = prompts(n).map((p) => p.split('.')[0]);
+  return topics.map((head, i) => {
+    const share = 0.95 - (0.1 * i) / Math.max(1, n - 1);
+    const repeats = Math.floor((Math.floor(context * share) - 40) / paddingTokens);
+    return `${head}.${' The weather was unremarkable that day.'.repeat(repeats)}`;
+  });
+}
+
 function request(content, tokens) {
   return {
     messages: [{ role: 'user', content }],
@@ -162,7 +200,8 @@ export async function validate(opts) {
   await mkdir(output, { mode: 0o700 }); // fresh directory; never overwrite an earlier run
   const binary = path.resolve(opts.zinc);
   const model = path.resolve(opts.model);
-  const context = slotContext(opts.slots);
+  const kv = opts.kvCache;
+  const context = slotContext(opts.slots, kv);
   const probe = net.createServer();
   probe.listen(0, '127.0.0.1');
   await once(probe, 'listening');
@@ -171,11 +210,13 @@ export async function validate(opts) {
     probe.close((error) => (error ? reject(error) : resolve())),
   );
   const base = `http://127.0.0.1:${port}`;
-  const texts = prompts(opts.slots);
+  const texts = opts.fill ? fillPrompts(opts.slots, context) : prompts(opts.slots);
   const report = {
     model: path.basename(model),
     slots: opts.slots,
     slot_context: context,
+    kv_cache: kv,
+    fill: opts.fill,
     tokens: opts.tokens,
     sidecar: Boolean(opts.sidecar),
     binary_sha256: hash(await readFile(binary)),
@@ -218,21 +259,24 @@ export async function validate(opts) {
     if (!response.ok) throw new Error(`API check failed with HTTP ${response.status}`);
     return response.json();
   }
-  // solo: the plain one-slot decode, at the slots' context (so the F32 cache)
-  // and without drafting or the prompt cache, which slots do not use either.
+  // solo: the plain one-slot decode, at the slots' context and cache format
+  // (one slot at these contexts would otherwise resolve to F32), without
+  // drafting or the prompt cache, which slots do not use either. The slot
+  // servers name a format only for F32, which is not their default.
+  const slotEnv = kv === 'f32' ? { ZINC_KV_CACHE: 'f32' } : {};
   const modes = [
     {
       mode: 'solo',
       args: ['--parallel', '1', '-c', String(context)],
-      env: { ZINC_MTP: '0', ZINC_PROMPT_CACHE: '0' },
+      env: { ZINC_MTP: '0', ZINC_PROMPT_CACHE: '0', ZINC_KV_CACHE: kv },
     },
     {
       mode: 'serial',
       args: ['--parallel', String(opts.slots)],
-      env: { ZINC_QWEN4_SLOTS: 'serial' },
+      env: { ZINC_QWEN4_SLOTS: 'serial', ...slotEnv },
     },
-    { mode: 'batched', args: ['--parallel', String(opts.slots)], env: {} },
-  ];
+    { mode: 'batched', args: ['--parallel', String(opts.slots)], env: slotEnv },
+  ].filter((m) => !(opts.fill && m.mode === 'serial'));
   try {
     for (const { mode, args, env } of modes) {
       if (interrupted) throw new Error('Interrupted');
@@ -297,13 +341,19 @@ export async function validate(opts) {
         if (!health) throw new Error(`${mode}: server startup check failed`);
         if (health.context_length !== context)
           throw new Error(`${mode}: slots hold ${health.context_length} tokens, not ${context}`);
-        const ask = (text) =>
-          call('/v1/chat/completions', request(text, opts.tokens)).then(
-            (r) => r.choices?.[0]?.message?.content ?? null,
-          );
-        if (mode === 'solo') for (const text of texts) run.replies.push(await ask(text));
+        const asked = [];
+        const ask = (text, i) =>
+          call('/v1/chat/completions', request(text, opts.tokens)).then((r) => {
+            asked[i] = r.usage?.prompt_tokens ?? null;
+            return r.choices?.[0]?.message?.content ?? null;
+          });
+        const started = performance.now();
+        if (mode === 'solo')
+          for (const [i, text] of texts.entries()) run.replies.push(await ask(text, i));
         else run.replies = await Promise.all(texts.map(ask));
-        console.log(`${mode}: ${run.replies.length} replies`);
+        run.seconds = Math.round(performance.now() - started) / 1000;
+        run.prompt_tokens = asked;
+        console.log(`${mode}: ${run.replies.length} replies in ${run.seconds} s`);
       } finally {
         await stop();
         await log.end();
@@ -317,14 +367,20 @@ export async function validate(opts) {
         )
       )
         throw new Error(`${mode}: GPU diagnostics failed`);
+      if (!diagnostics.includes(`KV cache: ${kv},`))
+        throw new Error(`${mode}: the server did not use the ${kv} KV cache`);
+      run.prefill_fit =
+        /prefill chunks of \d+ tokens, fitted at load \(\d+ MiB were free\)/.exec(
+          diagnostics,
+        )?.[0] ?? null;
+      run.memory_fallbacks = memoryFallbacks(diagnostics);
+      if (run.memory_fallbacks.length)
+        throw new Error(`${mode}: ${run.memory_fallbacks.length} device memory fallbacks logged`);
       if (mode !== 'solo') {
         const pass = mode === 'batched' ? 'together' : 'one after another';
-        if (
-          !diagnostics.includes(`${opts.slots} request slots of ${context} tokens, decoded ${pass}`)
-        )
-          throw new Error(
-            `${mode}: the server did not report ${opts.slots} slots of ${context} tokens decoded ${pass}`,
-          );
+        const want = `${opts.slots} request slots of ${context} tokens, ${kv} KV cache, decoded ${pass}`;
+        if (!diagnostics.includes(want))
+          throw new Error(`${mode}: the server did not report ${want}`);
         // ForwardCuda logs this when a prefill primes drafting.
         if (diagnostics.includes('Qwen4 MTP enabled'))
           throw new Error(`${mode}: a slot primed drafting`);
@@ -370,6 +426,9 @@ if (import.meta.main) {
         status: report.status,
         slots: report.slots,
         slot_context: report.slot_context,
+        kv_cache: report.kv_cache,
+        fill: report.fill,
+        seconds: report.runs.map((run) => run.seconds),
         row_hashes: report.runs.map((run) => run.row_hashes),
         bit_identical_to_solo: true,
       }),
