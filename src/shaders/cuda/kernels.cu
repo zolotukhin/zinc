@@ -9854,6 +9854,44 @@ extern "C" __global__ void dmmv_q8_0_fast(const unsigned char* a, const float* x
     if (tid == 0) { unsigned yi = (pc.y_offset >> 2) + (size_t)tok * pc.M + row; if (pc.acc_mode != 0u) y[yi] += sum; else y[yi] = sum; }
 }
 
+// dmmv_q8_0_fast with each 34-byte block read as nine aligned dwords instead
+// of 34 byte loads. The row must start on 4 bytes: the weight on 4 (the
+// loader places every weight 256-byte aligned), K % 64 == 0 and a_offset %
+// 4 == 0 (the caller checks both), so block b starts 2 * (b & 1) bytes into
+// dword (17 * b) / 2, and an even block's ninth dword ends inside block b + 1
+// of the same row. Each thread forms the same products of the same blocks
+// in the same order, and the block reduce is the same, so every output word
+// is dmmv_q8_0_fast's. ZINC_Q8_DW=0 keeps dmmv_q8_0_fast.
+__device__ __forceinline__ float zinc_q8_dot_dw(const unsigned* arow, unsigned b, const float* xrow, float sum) {
+    const unsigned* p = arow + ((17u * b) >> 1);
+    unsigned w[9];
+#pragma unroll
+    for (unsigned i = 0u; i < 9u; ++i) w[i] = p[i];
+    const bool odd = (b & 1u) != 0u;
+    const float d = zinc_half_to_float((unsigned short)(odd ? (w[0] >> 16) : (w[0] & 0xffffu)));
+    const float4* xb = (const float4*)(xrow + (size_t)b * 32u);
+#pragma unroll
+    for (unsigned j = 0; j < 8u; j++) {
+        const unsigned q = odd ? w[j + 1u] : (w[j] >> 16) | (w[j + 1u] << 16);
+        const float4 xx = xb[j];
+        sum += d * ((float)(signed char)(q & 0xffu) * xx.x + (float)(signed char)((q >> 8) & 0xffu) * xx.y +
+                    (float)(signed char)((q >> 16) & 0xffu) * xx.z + (float)(signed char)(q >> 24) * xx.w);
+    }
+    return sum;
+}
+extern "C" __global__ void dmmv_q8_0_dw(const unsigned char* a, const float* x, float* y, DmmvPush pc) {
+    unsigned row = blockIdx.x; if (row >= pc.M) return;
+    unsigned tok = blockIdx.y;
+    unsigned bpr = pc.K >> 5;
+    const unsigned* arow = (const unsigned*)(a + pc.a_offset + (size_t)row * bpr * 34u);
+    const float* xrow = x + (pc.x_offset >> 2) + (size_t)tok * pc.K;
+    unsigned tid = threadIdx.x;
+    float sum = 0.0f;
+    for (unsigned b = tid; b < bpr; b += blockDim.x) sum = zinc_q8_dot_dw(arow, b, xrow, sum);
+    sum = zinc_block_reduce_sum(sum);
+    if (tid == 0) { unsigned yi = (pc.y_offset >> 2) + (size_t)tok * pc.M + row; if (pc.acc_mode != 0u) y[yi] += sum; else y[yi] = sum; }
+}
+
 // Fuse two or three independent Q8_0 projections that consume the same input.
 // The grid is only concatenated; every output row retains dmmv_q8_0_fast's
 // thread mapping and accumulation order.

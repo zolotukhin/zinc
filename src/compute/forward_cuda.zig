@@ -568,6 +568,7 @@ const Pipelines = struct {
     rms_norm_quant_q8: CudaPipeline, // RMS norm + packed Q8_1 activation
     dmmv: [5]CudaPipeline, // q4k, q5k, q6k, q8_0, f32
     dmmv_fast: [4]CudaPipeline, // q4k_fast, q5k_fast, q6k_fast, q8_0_fast (block=64)
+    dmmv_q8_0_dw: CudaPipeline, // dmmv_q8_0_fast reading nine dwords a block (Qwen4 decode)
     dmmv_q4k_q8_fast: CudaPipeline, // experimental Q4_K x Q8_1 decode matvec
     dmmv_q5k_q8_fast: CudaPipeline, // experimental Q5_K x Q8_1 decode matvec
     dmmv_q4k_q8_btok2: CudaPipeline, // two-token Q4_K x packed-Q8 verifier
@@ -1741,6 +1742,10 @@ pub const ForwardCuda = struct {
     /// (attention_split_combine_gate) instead of a sigmoid_mul launch;
     /// ZINC_COMBINE_GATE=0 keeps the launch. Read once at init.
     use_combine_gate: bool = true,
+    /// Qwen4 decode's Q8_0 matvecs read each block as nine aligned dwords
+    /// (dmmv_q8_0_dw, the same output words); ZINC_Q8_DW=0 keeps the byte
+    /// loads of dmmv_q8_0_fast. Read once at init.
+    use_q8_dw: bool = true,
     /// Qwen4 decode's Q8_0 Q, K and V projections in one dmmv_multi4 launch;
     /// ZINC_QKV_MULTI=0 keeps three. Read once at init.
     use_qkv_multi: bool = true,
@@ -2164,6 +2169,7 @@ pub const ForwardCuda = struct {
         pipes.dmmv_fast[1] = try init_guard.createPipeline(src.ptr, "dmmv_q5k_fast");
         pipes.dmmv_fast[2] = try init_guard.createPipeline(src.ptr, "dmmv_q6k_fast");
         pipes.dmmv_fast[3] = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_fast");
+        pipes.dmmv_q8_0_dw = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_dw");
         pipes.dmmv_q4k_q8_fast = try init_guard.createPipeline(src.ptr, if (q8_decode_v2_q4) "dmmv_q4k_q8_btok1_v2" else "dmmv_q4k_q8_fast");
         pipes.dmmv_q5k_q8_fast = try init_guard.createPipeline(src.ptr, if (q8_decode_v2_q5) "dmmv_q5k_q8_btok1_v2" else "dmmv_q5k_q8_fast");
         pipes.dmmv_q4k_q8_btok2 = try init_guard.createPipeline(src.ptr, "dmmv_q4k_q8_btok2");
@@ -2622,6 +2628,7 @@ pub const ForwardCuda = struct {
         self.use_mtp_fused_attn = envFlag("ZINC_MTP_FUSED_ATTN", true);
         self.use_ssm_rows = envFlag("ZINC_SSM_ROWS", true);
         self.use_combine_gate = envFlag("ZINC_COMBINE_GATE", true);
+        self.use_q8_dw = envFlag("ZINC_Q8_DW", true);
         self.use_qkv_multi = envFlag("ZINC_QKV_MULTI", true);
         self.use_ssm_prefetch = envFlag("ZINC_SSM_PREFETCH", true);
         self.use_qkv_rows = envFlag("ZINC_QKV_ROWS", true);
@@ -9494,7 +9501,11 @@ pub const ForwardCuda = struct {
             return;
         }
         if (idx < 4) {
-            cmd.dispatch(&self.pipes.dmmv_fast[idx], .{ M, 1, 1 }, .{ dmmv_fast_block, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(DmmvPush), 0);
+            // Weights start 256-byte aligned (loader_cuda's weight_alignment),
+            // so Q8_0 rows are 4-byte aligned when K % 64 == 0 and the offset is.
+            const dw = idx == 3 and self.use_q8_dw and self.q4 != null and K % 64 == 0 and a_offset % 4 == 0;
+            const pipe = if (dw) &self.pipes.dmmv_q8_0_dw else &self.pipes.dmmv_fast[idx];
+            cmd.dispatch(pipe, .{ M, 1, 1 }, .{ dmmv_fast_block, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(DmmvPush), 0);
         } else {
             cmd.dispatch(&self.pipes.dmmv[idx], .{ M, 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(DmmvPush), 0);
         }
