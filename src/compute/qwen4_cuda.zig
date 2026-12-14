@@ -38,7 +38,7 @@ const HcLoF16Push = extern struct { hc: u32, rank: u32, stride: u32, parts: u32,
 const PlePush = extern struct { n: u32, hc: u32, T: u32, kern: u32, dil: u32, eps: f32, w_f16: u32 = 0 };
 const CountPush = extern struct { n: u32 };
 const UpMixPush = extern struct { n: u32, hc: u32, rank: u32, stride: u32, wtype: u32 };
-const HcUpMixWmmaPush = extern struct { n: u32, T: u32, rank: u32, act_off: u32 = 0, x16_mode: u32 = 0, x16_lo: u32 = 0 };
+const HcUpMixWmmaPush = extern struct { n: u32, T: u32, rank: u32, act_off: u32 = 0, x16_mode: u32 = 0, x16_lo: u32 = 0, acc_zero: u32 = 1 };
 const QsaKeyPush = extern struct { dim: u32, base: u32, T: u32, g0: u32, kpool: u32, rope_half: u32, eps: f32 };
 const QsaQPush = extern struct { dim: u32, base: u32, rope_half: u32, eps: f32 };
 /// Byte-match kernels.cu's QsaQStorePush, DmmvPush and DmmvBf16PairPush.
@@ -1105,7 +1105,16 @@ pub const State = struct {
             // upMixWmma checked that the copy exists.
             const w16 = fwd.f16Weight(cmd, tensors.up, hn, rank).?;
             if (!lo16) fwd.act16Prepare(cmd, &sc.lo_act, T * rank);
-            const p = HcUpMixWmmaPush{ .n = self.n, .T = T, .rank = rank, .act_off = act_off, .x16_mode = x16_mode, .x16_lo = T * self.n };
+            // The zeros for `acc` are left out when the block's next write
+            // there overwrites it or takes it as zero (accSkippable).
+            // Invariant: with the zeros left out, `hidden` holds the previous
+            // block's values, and every other path that adds into it calls
+            // zeroHiddenIfUnset first. A new writer that accumulates into
+            // `hidden` after an up mix must call it too, or it adds to
+            // stale values.
+            const skip_acc = (mixer == .attn or mixer == .ffn) and fwd.accSkippable(acc, mixer == .ffn, L, T);
+            const p = HcUpMixWmmaPush{ .n = self.n, .T = T, .rank = rank, .act_off = act_off, .x16_mode = x16_mode, .x16_lo = T * self.n, .acc_zero = @intFromBool(!skip_acc) };
+            if (skip_acc) fwd.hidden_unzeroed = true;
             const act16 = fwd.halfActivations(T).?;
             // The FFN's up mix also quantizes its output for the routed
             // experts (ZINC_QWEN4_UP_MIX_Q8=0 leaves it to quantize_act_q8_0).

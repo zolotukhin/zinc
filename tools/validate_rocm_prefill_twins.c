@@ -11,7 +11,7 @@
 //   -0 and +0), +inf, and the rows the wave form hands to its serial replica
 //   (NaN, -inf, fewer experts than k);
 // - moe_combine_shared_batched against moe_weighted_acc_batched followed by
-//   sigmoid_scale_acc_batched;
+//   sigmoid_scale_acc_batched, also with a_zero (an a of +0 it does not read);
 // - ssm_gated_norm_batched_wave against ssm_gated_norm_batched, for every
 //   flag combination (per-feature or per-state weights, sigmoid or SiLU
 //   gate, F32 or F16 output);
@@ -28,7 +28,7 @@
 typedef struct { unsigned n_experts, k; } TopkPush;
 typedef struct { unsigned n_experts, k, T; } TopkBatchPush;
 typedef struct { unsigned N, n_used, src_stride, a_tok_stride, b_tok_stride, routing_stride; } AccPush;
-typedef struct { unsigned N, n_used, src_stride, a_tok_stride, b_tok_stride, routing_stride, s_tok_stride; } CombinePush;
+typedef struct { unsigned N, n_used, src_stride, a_tok_stride, b_tok_stride, routing_stride, s_tok_stride, a_zero; } CombinePush;
 typedef struct { unsigned d_inner, dt_rank, head_v_dim, d_state, flags, n_tok; } GatedNormPush;
 typedef struct { unsigned T, n_used, n_experts, routing_stride, max_pos; } OrderPush;
 
@@ -143,7 +143,9 @@ static void topk(unsigned E, unsigned k, unsigned T, unsigned kind) {
     free(logits); free(a); free(b);
 }
 
-static void combine(unsigned N, unsigned n_used, unsigned T) {
+// a_zero: the two launches run on an a of +0 (as the Qwen4 up mix leaves
+// it) and the fused kernel on an a of noise it must not read.
+static void combine(unsigned N, unsigned n_used, unsigned T, unsigned a_zero) {
     static CudaPipe *acc, *gated, *fused;
     if (!acc) {
         acc = pipeline("moe_weighted_acc_batched");
@@ -154,7 +156,7 @@ static void combine(unsigned N, unsigned n_used, unsigned T) {
     const size_t a_bytes = (size_t)T * N * 4, b_bytes = (size_t)T * n_used * N * 4, r_bytes = (size_t)T * rs * 4;
     float *a = allocate(a_bytes), *b = allocate(b_bytes), *s = allocate(a_bytes), *c = allocate((size_t)T * 4);
     uint32_t *routing = allocate(r_bytes);
-    for (size_t i = 0; i < (size_t)T * N; i++) { a[i] = random_value() * 4.0f; s[i] = random_value(); }
+    for (size_t i = 0; i < (size_t)T * N; i++) { a[i] = a_zero ? 0.0f : random_value() * 4.0f; s[i] = random_value(); }
     for (size_t i = 0; i < (size_t)T * n_used * N; i++) b[i] = random_value() * 2.0f;
     for (unsigned t = 0; t < T; t++) {
         c[t] = random_value() * 6.0f;
@@ -165,9 +167,16 @@ static void combine(unsigned N, unsigned n_used, unsigned T) {
         }
     }
     CudaBuf *ha = upload(a, a_bytes), *hb = upload(a, a_bytes), *bb = upload(b, b_bytes), *sb = upload(s, a_bytes);
+    if (a_zero) {
+        float *noise = allocate(a_bytes);
+        for (size_t i = 0; i < (size_t)T * N; i++) noise[i] = random_value() * 1e30f;
+        cuda_free_buffer(hb);
+        hb = upload(noise, a_bytes);
+        free(noise);
+    }
     CudaBuf *cb = upload(c, (size_t)T * 4), *rb = upload(routing, r_bytes);
     const AccPush routed = {N, n_used, N, N, n_used * N, rs}, shared = {N, n_used, N, N, N, rs};
-    const CombinePush both = {N, n_used, N, N, n_used * N, rs, N};
+    const CombinePush both = {N, n_used, N, N, n_used * N, rs, N, a_zero};
     run(acc, (N + 63u) / 64u, T, 64, (CudaBuf *[]){ha, bb, rb}, 3, &routed, sizeof routed);
     run(gated, (N + 63u) / 64u, T, 64, (CudaBuf *[]){ha, sb, cb}, 3, &shared, sizeof shared);
     run(fused, (N + 255u) / 256u, T, 64, (CudaBuf *[]){hb, bb, rb, sb, cb}, 5, &both, sizeof both);
@@ -175,7 +184,7 @@ static void combine(unsigned N, unsigned n_used, unsigned T) {
     download(ha, x, a_bytes);
     download(hb, y, a_bytes);
     char what[96];
-    snprintf(what, sizeof what, "moe_combine_shared_batched N=%u n_used=%u T=%u", N, n_used, T);
+    snprintf(what, sizeof what, "moe_combine_shared_batched N=%u n_used=%u T=%u a_zero=%u", N, n_used, T, a_zero);
     same_bytes(what, x, y, a_bytes);
     printf("PASS %s\n", what);
     cases++;
@@ -270,9 +279,11 @@ int main(void) {
     const unsigned shapes[][2] = {{256, 8}, {200, 6}, {64, 4}, {40, 8}, {6, 8}};
     for (unsigned i = 0; i < sizeof shapes / sizeof shapes[0]; i++)
         for (unsigned kind = 0; kind < 3; kind++) topk(shapes[i][0], shapes[i][1], kind == 0 ? 2049u : 61u, kind);
-    combine(2048, 8, 37);
-    combine(2048, 8, 1);
-    combine(128, 4, 300);
+    combine(2048, 8, 37, 0);
+    combine(2048, 8, 1, 0);
+    combine(128, 4, 300, 0);
+    combine(2048, 8, 300, 1);
+    combine(128, 4, 9, 1);
     for (unsigned flags = 0; flags < 8; flags++) gated_norm(flags & 1u ? 37u : 300u, flags);
     gated_norm(1, 6);
     order(64, 16);

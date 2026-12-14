@@ -414,7 +414,7 @@ const ExpertsPush = extern struct { M: u32, K: u32, slice: u32, x_stride: u32, n
 // prompt tokens' routed/shared experts in one launch each (vs the per-token loop).
 const ExpertsBatchPush = extern struct { M: u32, K: u32, slice: u32, x_stride: u32, n_used: u32, base: u32, routing_stride: u32, x_tok_stride: u32, y_tok_stride: u32 };
 const MoeAccBatchPush = extern struct { N: u32, n_used: u32, src_stride: u32, a_tok_stride: u32, b_tok_stride: u32, routing_stride: u32 };
-const MoeCombinePush = extern struct { N: u32, n_used: u32, src_stride: u32, a_tok_stride: u32, b_tok_stride: u32, routing_stride: u32, s_tok_stride: u32 };
+const MoeCombinePush = extern struct { N: u32, n_used: u32, src_stride: u32, a_tok_stride: u32, b_tok_stride: u32, routing_stride: u32, s_tok_stride: u32, a_zero: u32 = 0 };
 const MatvecBatchPush = extern struct { M: u32, K: u32, x_tok_stride: u32, y_tok_stride: u32 };
 // T2 (qwen MoE port): grouped Tensor-core routed-expert gate/up GEMM. Twins of
 // the gemma push structs (forward_cuda_gemma.zig) — the SAME kernels
@@ -1959,6 +1959,14 @@ pub const ForwardCuda = struct {
     /// quantized, so the routed experts skip that launch. 0 when none; the
     /// next mixer clears it.
     act_q8_pre: usize = 0,
+    /// Set by a Qwen4 prefill up mix that left out its zeros for the batch
+    /// `hidden` (accSkippable): the mixer's out projection overwrites it, or
+    /// the FFN's fused combine takes it as zero. Whoever reads `hidden`
+    /// first clears it, and a path that would add to it zeroes it first.
+    /// Invariant: every writer that accumulates into the batch `hidden`
+    /// after an up mix calls zeroHiddenIfUnset before its first add; a new
+    /// accumulating writer must do the same.
+    hidden_unzeroed: bool = false,
     /// Set by a Qwen4 mixer around its down projection: free F32 scratch
     /// that lets a narrow, long-K hipBLAS GEMM split K (hgemmAct16).
     splitk_scratch: ?*const CudaBuffer = null,
@@ -6069,6 +6077,7 @@ pub const ForwardCuda = struct {
         // per-token launches with the shared expert; a prompt takes the GEMM
         // router, the expert-grouped FITQ launches and the dense shared expert.
         if (self.fitqLayer(L)) {
+            self.zeroHiddenIfUnset(&cmd, T, b);
             if (T <= moe_verify_max_t) {
                 const rp = RouterTopkPush{ .n_experts = d.n_experts, .K = d.n_embd, .k = n_used, .group_t = 0 };
                 cmd.dispatch(&self.pipes.moe_router_topk, .{ ceilDiv(d.n_experts, 4), T, 1 }, .{ 128, 1, 1 }, &.{ &wrouter.gpu_buffer, &b.ffn_norm, &b.router_logits_e, &b.router_table_e, &self.router_done_buf, &self.moe_group_buf }, &rp, @sizeOf(RouterTopkPush), 0);
@@ -6090,6 +6099,7 @@ pub const ForwardCuda = struct {
         // result is bit-identical to a decode step's. ZINC_MOE_WAVE_BATCH=0
         // keeps the per-token matvecs below.
         if (T <= moe_verify_max_t and self.moeWaveOk(L) and self.moeFusedRouterOk(L) and envFlag("ZINC_MOE_WAVE_BATCH", true)) {
+            self.zeroHiddenIfUnset(&cmd, T, b);
             // From moe_grouped_min_t rows, gate/up run grouped by expert,
             // reading an expert table the router writes. ZINC_MOE_GROUPED=0
             // keeps the per-token kernel (the same bits, slower).
@@ -6298,6 +6308,7 @@ pub const ForwardCuda = struct {
         // ZINC_MOE_COMBINE_FUSED=0 keeps the two launches.
         const routed_in_shared = is_rocm and !is_level_zero and d.n_embd % 4 == 0 and envFlag("ZINC_MOE_COMBINE_FUSED", true);
         if (!routed_in_shared) {
+            self.zeroHiddenIfUnset(&cmd, T, b);
             const ma = MoeAccBatchPush{ .N = d.n_embd, .n_used = n_used, .src_stride = d.n_embd, .a_tok_stride = d.n_embd, .b_tok_stride = n_used * d.n_embd, .routing_stride = rt_stride };
             cmd.dispatch(&self.pipes.moe_weighted_acc_batched, .{ ceilDiv(d.n_embd, 64), T, 1 }, .{ 64, 1, 1 }, &.{ &b.hidden, &b.down_e, &b.router_table_e }, &ma, @sizeOf(MoeAccBatchPush), 0);
         }
@@ -6367,9 +6378,12 @@ pub const ForwardCuda = struct {
         self.gemmDispatchPrefill(&cmd, wds, &b.swiglu_ff, &b.o, d.n_embd, sf, T);
         self.act16_ready = false;
         if (routed) {
-            const cp = MoeCombinePush{ .N = d.n_embd, .n_used = n_used, .src_stride = d.n_embd, .a_tok_stride = d.n_embd, .b_tok_stride = n_used * d.n_embd, .routing_stride = rt_stride, .s_tok_stride = d.n_embd };
+            // hidden_unzeroed: the up mix left `hidden` to this combine.
+            const cp = MoeCombinePush{ .N = d.n_embd, .n_used = n_used, .src_stride = d.n_embd, .a_tok_stride = d.n_embd, .b_tok_stride = n_used * d.n_embd, .routing_stride = rt_stride, .s_tok_stride = d.n_embd, .a_zero = @intFromBool(self.hidden_unzeroed) };
+            self.hidden_unzeroed = false;
             cmd.dispatch(&self.pipes.moe_combine_shared_batched, .{ ceilDiv(d.n_embd, 256), T, 1 }, .{ 64, 1, 1 }, &.{ &b.hidden, &b.down_e, &b.router_table_e, &b.o, &b.gate_scalar_e }, &cp, @sizeOf(MoeCombinePush), 0);
         } else {
+            self.zeroHiddenIfUnset(&cmd, T, b);
             const ssa = MoeAccBatchPush{ .N = d.n_embd, .n_used = n_used, .src_stride = d.n_embd, .a_tok_stride = d.n_embd, .b_tok_stride = d.n_embd, .routing_stride = rt_stride };
             cmd.dispatch(&self.pipes.sigmoid_scale_acc_batched, .{ ceilDiv(d.n_embd, 64), T, 1 }, .{ 64, 1, 1 }, &.{ &b.hidden, &b.o, &b.gate_scalar_e }, &ssa, @sizeOf(MoeAccBatchPush), 0);
         }
@@ -6393,14 +6407,17 @@ pub const ForwardCuda = struct {
     /// addition. ZINC_SPEC_ACC=0 keeps the separate add.
     /// Project a mixer's output `x` ([T, K]) and fold it into the residual
     /// `b.hidden`. A Qwen4 mixer's accumulator there is zero (mixDispatch
-    /// cleared it), so the projection writes it directly instead of through
-    /// `b.o` and an add (ZINC_QWEN4_OUT_DIRECT=0 keeps the add).
+    /// cleared it, or left it to this overwrite: accSkippable), so the
+    /// projection writes it directly instead of through `b.o` and an add
+    /// (ZINC_QWEN4_OUT_DIRECT=0 keeps the add).
     fn mixerOutPrefill(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, x: *const CudaBuffer, b: *BatchScratch, K: u32, T: u32) void {
         const M = self.d.n_embd;
         if (self.q4 != null and envFlag("ZINC_QWEN4_OUT_DIRECT", true)) {
             self.gemmDispatchPrefill(cmd, w, x, &b.hidden, M, K, T);
+            self.hidden_unzeroed = false; // overwritten
             return;
         }
+        self.zeroHiddenIfUnset(cmd, T, b);
         if (self.gemmAccumulateSpec(cmd, w, x, &b.hidden, M, K, T)) return;
         self.gemmDispatchPrefill(cmd, w, x, &b.o, M, K, T);
         const add = AddPush{ .N = T * M };
@@ -9124,6 +9141,36 @@ pub const ForwardCuda = struct {
     pub fn projDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, x: *const CudaBuffer, y: *const CudaBuffer, M: u32, K: u32, T: u32) void {
         if (T == 1) return self.dmmvDispatch(cmd, w, x, y, M, K, 0, 0);
         self.gemmDispatchPrefill(cmd, w, x, y, M, K, T);
+    }
+
+    /// Whether a Qwen4 prefill up mix over `T` tokens may leave out its zeros
+    /// for `acc` (see hidden_unzeroed). Only the batch `hidden` qualifies,
+    /// and only when its next writer does not add to it: a layer mixer's
+    /// out projection with ZINC_QWEN4_OUT_DIRECT (it overwrites; a KV-only
+    /// pass never reaches it, so it keeps the zeros), or the FFN's fused
+    /// combine on the grouped path, which takes it as +0, the value the
+    /// zeros would have been. Any other path that adds to it zeroes it first
+    /// (zeroHiddenIfUnset: the FITQ and verify-row MoE paths, the unfused
+    /// combine, the out projection without ZINC_QWEN4_OUT_DIRECT), and a new
+    /// accumulating writer must too. ROCm only, where it is measured;
+    /// ZINC_QWEN4_ACC_SKIP=0 keeps the zeros.
+    pub fn accSkippable(self: *ForwardCuda, acc: *const CudaBuffer, ffn: bool, L: u32, T: u32) bool {
+        if (!is_rocm or is_level_zero or self.q4 == null or !envFlag("ZINC_QWEN4_ACC_SKIP", true)) return false;
+        const b = if (self.batch) |*bb| bb else return false;
+        if (acc.handle != b.hidden.handle) return false;
+        if (!ffn) return !self.attn_kv_only and envFlag("ZINC_QWEN4_OUT_DIRECT", true);
+        // moeFfnBlockBatched's grouped path with the fused combine.
+        return qwenMoeBatchedOn() and self.moeBatchedSupported(L) and !self.fitqLayer(L) and
+            T > moe_verify_max_t and self.d.n_embd % 4 == 0 and envFlag("ZINC_MOE_COMBINE_FUSED", true);
+    }
+
+    /// Zero the batch `hidden` for `T` tokens if an up mix left it unset
+    /// (hidden_unzeroed) and the path about to add to it is not the one
+    /// accSkippable expected.
+    fn zeroHiddenIfUnset(self: *ForwardCuda, cmd: *command.CudaCommand, T: u32, b: *BatchScratch) void {
+        if (!self.hidden_unzeroed) return;
+        self.hidden_unzeroed = false;
+        self.zeroDevice(cmd, &b.hidden, T * self.d.n_embd);
     }
 
     /// The batch's Q8 activation buffer, where a Qwen4 FFN up mix may store

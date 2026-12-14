@@ -8605,9 +8605,11 @@ extern "C" __global__ void moe_weighted_acc_batched(float* a, const float* b, co
 //   a[t,i] = (a[t,i] + sum_j weight_j * b[t, j*src_stride + i]) + sigmoid(c[t]) * s[t,i]
 // Each column's arithmetic is the two kernels' own, in their order (the slot
 // sum, its add to a, then the gated add), so a ends bit for bit as they leave
-// it; a is read and written once instead of twice.
+// it; a is read and written once instead of twice. With a_zero, a is taken
+// as the +0 the Qwen4 FFN up mix would have stored there and is not read:
+// the adds are still made (+0 + x is not x when x is -0).
 // grid = (ceil(N / 256), T), block = 64.
-struct MoeCombinePush { unsigned N, n_used, src_stride, a_tok_stride, b_tok_stride, routing_stride, s_tok_stride; };
+struct MoeCombinePush { unsigned N, n_used, src_stride, a_tok_stride, b_tok_stride, routing_stride, s_tok_stride, a_zero; };
 extern "C" __global__ void moe_combine_shared_batched(float* a, const float* b, const unsigned* routing, const float* s,
                                                       const float* c, MoeCombinePush pc) {
     const unsigned i = (blockIdx.x * blockDim.x + threadIdx.x) * 4u;
@@ -8627,7 +8629,7 @@ extern "C" __global__ void moe_combine_shared_batched(float* a, const float* b, 
     }
     const float gate = 1.0f / (1.0f + expf(-c[t]));
     const float4 sv = *(const float4*)(s + (size_t)t * pc.s_tok_stride + i);
-    float4 h = *(float4*)at;
+    float4 h = pc.a_zero != 0u ? make_float4(0.f, 0.f, 0.f, 0.f) : *(float4*)at;
     h.x += s0;
     h.y += s1;
     h.z += s2;
@@ -16887,6 +16889,8 @@ extern "C" __global__ void qwen4_hc_combine_norm(float* res, const float* out, c
 // memory:
 //   gate[t][s*n+i] = w16[s*n+i] . act16[t]
 //   mixed[t][i] = mean_s(xn[t][s*n+i] * sigmoid(gate[t][s*n+i])); acc[t][i] = 0
+// The acc store is made only with acc_zero: the host leaves it out when the
+// block's next write to acc overwrites it or reads it as zero.
 // w16 = [4*n, rank] F16, act16 = [T, rank] F16 (silu of the low-rank values).
 // xn is not read but recomputed from the residual streams as the grouped norm
 // computed it, (res * rinv[t * 4 + s]) * wn, so its F32 copy is never stored.
@@ -16903,7 +16907,7 @@ extern "C" __global__ void qwen4_hc_combine_norm(float* res, const float* out, c
 // launch. Each 32-value group goes through the quantizer's own steps on one
 // wave's lanes, lane l holding value l, as in the quantizer.
 // grid = (n / 128, ceil(T / 32)), block = 256.
-struct HcUpMixWmmaPush { unsigned n, T, rank, act_off, x16_mode, x16_lo; };
+struct HcUpMixWmmaPush { unsigned n, T, rank, act_off, x16_mode, x16_lo, acc_zero; };
 template <bool Q8>
 __device__ __forceinline__ void zinc_hc_up_mix_wmma(
     const half* __restrict__ w16, const half* __restrict__ act16, const float* __restrict__ res,
@@ -17002,7 +17006,7 @@ __device__ __forceinline__ void zinc_hc_up_mix_wmma(
             *(zinc_u16x8*)((unsigned short*)x16 + o) = hi;
             if (pc.x16_mode == 2u) *(zinc_u16x8*)((unsigned short*)x16 + pc.x16_lo + o) = lo;
         }
-        if (acc) {
+        if (pc.acc_zero != 0u) {
             float* ao = acc + (size_t)t * pc.n + ib;
             *(float4*)ao = make_float4(0.f, 0.f, 0.f, 0.f);
             *(float4*)(ao + 4u) = make_float4(0.f, 0.f, 0.f, 0.f);
