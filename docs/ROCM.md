@@ -208,12 +208,12 @@ download is 34.9 GB.
   included. With every slot nearly full at once (four prompts of 56K to 62K
   tokens, or eight of 28K to 31K), they reach at most 31.5 GiB of 31.9, as
   the F16 weight cache fills, and log no allocation outside it and no
-  scratch fallback. On main `599388f3`, eight 256-token replies decode at
-  367.5 tok/s in total after 51-token prompts, against 123.1 for one request
-  alone, and at 360.2 against 117.6 after 4,351-token prompts. F32 slots
-  decode no faster (368.1 and 353.4). Each request is slower (45.9 tok/s at
-  N = 8), and one request alone drafts (162.0 and 180.7 tok/s), so one user
-  is better served by one slot.
+  scratch fallback. On main `d1f4eea1`, eight 256-token replies decode at
+  443.7 tok/s in total after 51-token prompts, against 124.5 for one request
+  alone, and at 436.0 against 119.8 after 4,351-token prompts. F32 slots
+  decode no faster (444.2, and at most 425.6). Each request is slower
+  (55.5 tok/s at N = 8), and one request alone drafts (173.8 and 197.1
+  tok/s), so one user is better served by one slot.
   `ZINC_QWEN4_SLOTS=serial` decodes the slots one after another, the
   reference `tools/validate_rocm_qwen4_slots.mjs` checks the pass against.
   Past 2,051 tokens the attention layers switch to QSA sparse attention,
