@@ -1951,6 +1951,11 @@ pub const ForwardCuda = struct {
     /// Within an act16 scope, the buffer whose f32_split_f16 halves `act_f16`
     /// holds (hi at 0, lo `act16_n` halves in); 0 when none.
     act16_split_src: usize = 0,
+    /// Set by a Qwen4 FFN up mix that also wrote its output's Q8 copy to the
+    /// batch `act_q8` (quantize_act_q8_0's MMQ layout): the buffer it
+    /// quantized, so the routed experts skip that launch. 0 when none; the
+    /// next mixer clears it.
+    act_q8_pre: usize = 0,
     /// Set by a Qwen4 mixer around its down projection: free F32 scratch
     /// that lets a narrow, long-K hipBLAS GEMM split K (hgemmAct16).
     splitk_scratch: ?*const CudaBuffer = null,
@@ -6140,10 +6145,14 @@ pub const ForwardCuda = struct {
             const bo = BuildOrderPadPush{ .T = T, .n_used = n_used, .n_experts = d.n_experts, .routing_stride = rt_stride, .max_pos = max_pos };
             const order_pipe = if (route_tile == 16) &self.pipes.build_expert_order_padded_16 else &self.pipes.build_expert_order_padded;
             cmd.dispatch(order_pipe, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &.{ &b.router_table_e, &b.padded_order, &b.tile_expert }, &bo, @sizeOf(BuildOrderPadPush), 0);
-            if (comptime is_rocm) {
+            // The FFN's up mix may have written this quantization already
+            // (act_q8_pre): from there to here only the router and the
+            // routing tables are written, never act_q8.
+            if (comptime is_rocm) if (self.act_q8_pre != @intFromPtr(b.ffn_norm.handle)) {
                 const qp = QuantActPush{ .K = d.n_embd, .T = T };
                 cmd.dispatch(&self.pipes.quantize_act_q8, .{ ceilDiv(d.n_embd, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &b.ffn_norm, &b.act_q8 }, &qp, @sizeOf(QuantActPush), 0);
-            }
+            };
+            self.act_q8_pre = 0;
             // gate (wge) + up (wue) are SEPARATE tensors (gemma fuses them) → per-expert
             // stride = the whole slice, base 0. A = the per-token ffn_norm row.
             if (comptime is_rocm) {
@@ -9096,6 +9105,17 @@ pub const ForwardCuda = struct {
     pub fn projDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, x: *const CudaBuffer, y: *const CudaBuffer, M: u32, K: u32, T: u32) void {
         if (T == 1) return self.dmmvDispatch(cmd, w, x, y, M, K, 0, 0);
         self.gemmDispatchPrefill(cmd, w, x, y, M, K, T);
+    }
+
+    /// The batch's Q8 activation buffer, where a Qwen4 FFN up mix may store
+    /// its `n_embd`-wide output as the MoE block's grouped experts would
+    /// quantize it (act_q8_pre; it holds T * n_embd / 32 blocks). A block
+    /// that takes another path leaves the copy unread. Null off ROCm or
+    /// without routed experts.
+    pub fn q8Activations(self: *ForwardCuda) ?*const CudaBuffer {
+        if (!is_rocm or self.d.n_experts == 0) return null;
+        const b = if (self.batch) |*b| b else return null;
+        return &b.act_q8;
     }
 
     /// Where a Qwen4 grouped norm over `T` tokens may also write its F16 copy

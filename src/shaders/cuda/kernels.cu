@@ -16854,12 +16854,20 @@ extern "C" __global__ void qwen4_hc_combine_norm(float* res, const float* out, c
 // half there and its lo half x16_lo halves further: the block's projections
 // then skip their conversion launch. x16 and act16 may share an allocation;
 // the regions are disjoint.
+// qwen4_hc_up_mix_wmma_q8 also stores mixed as quantize_act_q8_0 quantizes
+// it on ROCm, into q8 (its MMQ layout, [n / 128][T][144 bytes]): a block's
+// 128 columns are one 128-value tile, so the FFN's routed experts skip that
+// launch. Each 32-value group goes through the quantizer's own steps on one
+// wave's lanes, lane l holding value l, as in the quantizer.
 // grid = (n / 128, ceil(T / 32)), block = 256.
 struct HcUpMixWmmaPush { unsigned n, T, rank, act_off, x16_mode, x16_lo; };
-extern "C" __global__ __launch_bounds__(256) void qwen4_hc_up_mix_wmma(
+template <bool Q8>
+__device__ __forceinline__ void zinc_hc_up_mix_wmma(
     const half* __restrict__ w16, const half* __restrict__ act16, const float* __restrict__ res,
     const float* __restrict__ rinv, const float* __restrict__ wn, float* __restrict__ mixed, float* __restrict__ acc,
-    half* x16, HcUpMixWmmaPush pc) {
+    half* x16, unsigned char* q8, HcUpMixWmmaPush pc) {
+    constexpr unsigned QP = 132u; // floats per token row of the Q8 tile: 128 + 4 against bank conflicts
+    __shared__ __attribute__((aligned(16))) float q8_tile[Q8 ? 32u * QP : 4u];
     typedef _Float16 zinc_h8 __attribute__((ext_vector_type(8)));
     typedef float zinc_f8 __attribute__((ext_vector_type(8)));
     const unsigned lane = threadIdx.x & 31u;
@@ -16924,6 +16932,11 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_hc_up_mix_wmma(
         for (unsigned l = 0; l < 8u; ++l) v[l] = sum[l] * 0.25f;
         *(float4*)mo = make_float4(v[0], v[1], v[2], v[3]);
         *(float4*)(mo + 4u) = make_float4(v[4], v[5], v[6], v[7]);
+        if constexpr (Q8) {
+            float* qr = q8_tile + (t - blockIdx.y * 32u) * QP + (ib - blockIdx.x * 128u);
+            *(float4*)qr = make_float4(v[0], v[1], v[2], v[3]);
+            *(float4*)(qr + 4u) = make_float4(v[4], v[5], v[6], v[7]);
+        }
         if (pc.x16_mode != 0u) {
             // The stored F32 values, rounded as f32_to_f16 / f32_split_f16 round
             // them: f32_to_f16 stores __float2half(x), f32_split_f16
@@ -16952,9 +16965,53 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_hc_up_mix_wmma(
             *(float4*)(ao + 4u) = make_float4(0.f, 0.f, 0.f, 0.f);
         }
     }
+    if constexpr (Q8) {
+        // quantize_act_q8_0's ROCm steps for the block's 32 tokens x 4 groups,
+        // one group per wave at a time.
+        __syncthreads();
+        for (unsigned gi = threadIdx.x >> 5; gi < 128u; gi += 8u) {
+            const unsigned tt = gi >> 2, g = gi & 3u, t = blockIdx.y * 32u + tt;
+            if (t >= pc.T) continue; // the whole wave
+            const float val = q8_tile[tt * QP + g * 32u + lane];
+            float av = fabsf(val), sv = val;
+            for (int o = 16; o > 0; o >>= 1) {
+                av = fmaxf(av, __shfl_xor_sync(0xFFFFFFFFu, av, o));
+                sv += __shfl_xor_sync(0xFFFFFFFFu, sv, o);
+            }
+            float d = av / 127.0f;
+            const float scale = 127.0f / fmaxf(av, 1e-5f);
+            const int q = max(-127, min(127, __float2int_rn(val * scale)));
+            unsigned char* out_base = q8 + ((size_t)blockIdx.x * pc.T + t) * 144u;
+            if (lane == 0u) {
+                // Round the stored F32 values, as the quantizer's separate
+                // conversions do (no fused v_fma_mix).
+                asm volatile("" : "+v"(d), "+v"(sv));
+                const unsigned short dh = zinc_float_to_half(d);
+                const unsigned short sh = zinc_float_to_half(sv);
+                out_base[g * 4u] = (unsigned char)(dh & 0xFF);
+                out_base[g * 4u + 1] = (unsigned char)(dh >> 8);
+                out_base[g * 4u + 2] = (unsigned char)(sh & 0xFF);
+                out_base[g * 4u + 3] = (unsigned char)(sh >> 8);
+            }
+            out_base[16u + g * 32u + lane] = (unsigned char)q;
+        }
+    }
+}
+extern "C" __global__ __launch_bounds__(256) void qwen4_hc_up_mix_wmma(
+    const half* __restrict__ w16, const half* __restrict__ act16, const float* __restrict__ res,
+    const float* __restrict__ rinv, const float* __restrict__ wn, float* __restrict__ mixed, float* __restrict__ acc,
+    half* x16, HcUpMixWmmaPush pc) {
+    zinc_hc_up_mix_wmma<false>(w16, act16, res, rinv, wn, mixed, acc, x16, nullptr, pc);
+}
+extern "C" __global__ __launch_bounds__(256) void qwen4_hc_up_mix_wmma_q8(
+    const half* __restrict__ w16, const half* __restrict__ act16, const float* __restrict__ res,
+    const float* __restrict__ rinv, const float* __restrict__ wn, float* __restrict__ mixed, float* __restrict__ acc,
+    half* x16, unsigned char* q8, HcUpMixWmmaPush pc) {
+    zinc_hc_up_mix_wmma<true>(w16, act16, res, rinv, wn, mixed, acc, x16, q8, pc);
 }
 #elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
 extern "C" __global__ void qwen4_hc_up_mix_wmma() {}
+extern "C" __global__ void qwen4_hc_up_mix_wmma_q8() {}
 #endif
 
 // Fused mixer tail for small token counts, replacing qwen4_hc_lo, the up
