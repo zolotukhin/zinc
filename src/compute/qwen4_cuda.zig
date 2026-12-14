@@ -1231,7 +1231,10 @@ pub const State = struct {
     /// first token, then rows from `h_row` of `h`) into `out` (T * hc rows of 2n).
     pub fn mtpInputDispatch(self: *const State, cmd: *command.CudaCommand, emb: *const CudaBuffer, h0: *const CudaBuffer, h0_row: u32, h: *const CudaBuffer, h_row: u32, enorm: *const CudaBuffer, hnorm: *const CudaBuffer, out: *const CudaBuffer, T: u32) void {
         const push = MtpInPush{ .n = self.n, .hc = self.layout.hc, .h0_row = h0_row, .h_row = h_row, .eps = self.eps };
-        cmd.dispatch(&self.pipes.mtp_input, .{ T, 1, 1 }, .{ 256, 1, 1 }, &.{ emb, h0, h, enorm, hnorm, out }, &push, @sizeOf(MtpInPush), 0);
+        // A draft's or catch-up's few tokens split their output over parts
+        // (each recomputes the two sums); a prime's many tokens fill the GPU.
+        const parts: u32 = if (T <= 8 and mtpInputPartsOn()) 8 else 1;
+        cmd.dispatch(&self.pipes.mtp_input, .{ T, parts, 1 }, .{ 256, 1, 1 }, &.{ emb, h0, h, enorm, hnorm, out }, &push, @sizeOf(MtpInPush), 0);
     }
 
     /// Values of the PLE convolution history, or zero without PLE.
@@ -1409,6 +1412,12 @@ fn hcUpMixWmmaOn() bool {
 /// read when the kernels are created, keeps one reduction per sum.
 pub fn btokTrOn() bool {
     return envOn("ZINC_BTOK_TR");
+}
+
+/// ZINC_MTP_INPUT_PARTS=0 runs a draft's or catch-up's MTP input as one block
+/// per token (the same bits).
+fn mtpInputPartsOn() bool {
+    return envOn("ZINC_MTP_INPUT_PARTS");
 }
 
 /// Default-on switch: only "0" turns it off.

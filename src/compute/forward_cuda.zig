@@ -152,6 +152,14 @@ const SsmDecodeFusedPush = extern struct {
     gn_flags: u32,
     n_tok: u32,
 };
+/// Byte-matches `SsmRollbackPush` in kernels.cu (ssm_state_rollback).
+const SsmRollbackPush = extern struct { n_group: u32, n_tok: u32 };
+/// Floats of one token's update vectors from ssm_decode_fused_pp
+/// (zinc_ssm_vec_stride in kernels.cu): the group's normalized K, each
+/// head column's d, each head's decay.
+fn ssmVecStride(n_group: u32) u32 {
+    return 3 * n_group * 128 + 2 * n_group;
+}
 /// ssm_decode_fused_rows' push (byte-match kernels.cu): decode's push for the
 /// layer, then where each row's slot keeps its state, in floats per slot, and
 /// each row's slot and conv offset.
@@ -671,6 +679,8 @@ const Pipelines = struct {
     ssm_decode_fused: CudaPipeline, // Qwen4: conv1d_prepare + delta-net + gated norm, a few tokens
     ssm_decode_fused_rows: CudaPipeline, // Qwen4's slot rows: ssm_decode_fused for every row in one launch
     ssm_decode_fused_history: CudaPipeline, // ... keeping each verify row's state
+    ssm_decode_fused_pp: CudaPipeline, // ... keeping each verify row's update vectors instead
+    ssm_state_rollback: CudaPipeline, // the state after a verify's first rows, from those vectors
     ssm_delta_net: CudaPipeline,
     ssm_delta_net_prepare: CudaPipeline, // normalize Q/K + activate gate/beta once per token/head
     ssm_delta_net_col_warp: CudaPipeline, // block-compatible state scan using four wave32 columns
@@ -708,6 +718,7 @@ const Pipelines = struct {
     dmmv_q4k_experts_down_wave: CudaPipeline, // Qwen4 decode: routed + shared down, summed into hidden
     dmmv_q4k_experts_gu_grouped: CudaPipeline, // Qwen4 verify: gu_wave grouped by expert across the tokens
     dmmv_q4k_experts_down_wave_t: CudaPipeline, // Qwen4 verify: down_wave with pointer-offset loads
+    dmmv_q4k_experts_down_grouped: CudaPipeline, // ... one dequantization per expert row for all tokens
     dmmv_q8_0_experts_gu_wave: CudaPipeline, // the same for Q8_0 routed experts (a NextN block)
     dmmv_q8_0_experts_down_wave: CudaPipeline,
     fitq_rot_quant: CudaPipeline, // FITQ experts: input rotation + int8 quantization
@@ -924,6 +935,9 @@ const spec_history_rows: u32 = 7;
 /// kernels, which cost little more per row, from a state snapshot: after a
 /// rejection it restores the snapshot and replays the accepted tokens.
 const q4_verify_btok_max_rows: u32 = spec_history_rows + 1;
+/// eh_proj rows (tokens x hyper-connection streams) up to which a Qwen4 MTP
+/// catch-up uses the bit-identical btok kernels.
+const q4_catchup_btok_max_rows: u32 = 27;
 /// Drafts per Qwen3.x MTP cycle at most: its paired verify kernels take 2..4 rows.
 const mtp_qwen3_max_draft: u32 = 3;
 const mtp_qwen3_max_verify: u32 = mtp_qwen3_max_draft + 1;
@@ -1068,6 +1082,16 @@ const MtpState = struct {
     // draft limit stay empty.
     recurrent_rows: [spec_history_rows][]CudaBuffer,
     conv_rows: [spec_history_rows][]CudaBuffer,
+    /// [layer], Qwen4 with ZINC_SSM_PINGPONG: a verify scans with
+    /// ssm_decode_fused_pp from the live state into pp_prev[layer], then the
+    /// two trade places, so pp_prev holds the state before the verify and
+    /// pp_vec each row's update vectors; a rejection replays the accepted
+    /// rows from them (ssm_state_rollback). recurrent_rows then hold one
+    /// value a layer. Empty otherwise.
+    pp_prev: []CudaBuffer = &.{},
+    pp_vec: []CudaBuffer = &.{},
+    /// The last verify scanned with ssm_decode_fused_pp.
+    pp_used: bool = false,
     conv_off_snapshot: []u32,
     verify_logits: CudaBuffer, // [mtp_max_verify, vocab]
     verify_argmax: CudaBuffer, // [mtp_max_verify] u32
@@ -1106,6 +1130,8 @@ const MtpState = struct {
             allocator.free(rec);
             allocator.free(conv);
         }
+        freeLayerBuffers(allocator, &self.pp_prev);
+        freeLayerBuffers(allocator, &self.pp_vec);
         allocator.free(self.conv_off_snapshot);
         buffer.freeBuffer(&self.verify_logits);
         buffer.freeBuffer(&self.verify_argmax);
@@ -1291,6 +1317,13 @@ test "prompt lookup grows its drafts after full acceptance and shrinks to what w
     try std.testing.expectEqual(@as(u32, 7), nextLookupDrafts(15, 7));
     try std.testing.expectEqual(@as(u32, 3), nextLookupDrafts(15, 1));
     try std.testing.expectEqual(@as(u32, 7), nextLookupDrafts(5, 5));
+}
+
+/// Free per-layer device buffers (allocLayerBuffers) and empty the slice.
+fn freeLayerBuffers(allocator: std.mem.Allocator, bufs: *[]CudaBuffer) void {
+    for (bufs.*) |*b| buffer.freeBuffer(b);
+    if (bufs.len > 0) allocator.free(bufs.*);
+    bufs.* = &.{};
 }
 
 /// Free one verify row's per-layer state buffers and empty the slices.
@@ -1687,6 +1720,10 @@ pub const ForwardCuda = struct {
     /// Qwen4 decode's Q8_0 Q, K and V projections in one dmmv_multi4 launch;
     /// ZINC_QKV_MULTI=0 keeps three. Read once at init.
     use_qkv_multi: bool = true,
+    /// ssm_decode_fused's scan, decode and verify, issues its loads ahead of
+    /// use (gn_flags bit 2, d_conv 4 only; the same bits);
+    /// ZINC_SSM_PREFETCH=0 keeps the plain loads. Read once at init.
+    use_ssm_prefetch: bool = true,
     use_rocm_rms_q8: bool = false,
     lightweight_rocm_commands: bool = false,
     // async decode command ring (dense path): commitAsync'd layer commands are
@@ -2164,6 +2201,8 @@ pub const ForwardCuda = struct {
         pipes.ssm_decode_fused = try init_guard.createPipeline(src.ptr, "ssm_decode_fused");
         pipes.ssm_decode_fused_rows = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_rows");
         pipes.ssm_decode_fused_history = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_history");
+        pipes.ssm_decode_fused_pp = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_pp");
+        pipes.ssm_state_rollback = try init_guard.createPipeline(src.ptr, "ssm_state_rollback");
         pipes.ssm_delta_net = try init_guard.createPipeline(src.ptr, "ssm_delta_net");
         pipes.ssm_delta_net_prepare = try init_guard.createPipeline(src.ptr, "ssm_delta_net_prepare");
         pipes.ssm_delta_net_col_warp = try init_guard.createPipeline(src.ptr, "ssm_delta_net_col_warp");
@@ -2202,6 +2241,7 @@ pub const ForwardCuda = struct {
         pipes.dmmv_q4k_experts_down_wave = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_wave");
         pipes.dmmv_q4k_experts_gu_grouped = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_gu_grouped");
         pipes.dmmv_q4k_experts_down_wave_t = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_wave_t");
+        pipes.dmmv_q4k_experts_down_grouped = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_grouped");
         pipes.dmmv_q8_0_experts_gu_wave = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_experts_gu_wave");
         pipes.dmmv_q8_0_experts_down_wave = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_experts_down_wave");
         pipes.fitq_rot_quant = try init_guard.createPipeline(src.ptr, "fitq_rot_quant");
@@ -2538,6 +2578,7 @@ pub const ForwardCuda = struct {
         self.use_ssm_rows = envFlag("ZINC_SSM_ROWS", true);
         self.use_combine_gate = envFlag("ZINC_COMBINE_GATE", true);
         self.use_qkv_multi = envFlag("ZINC_QKV_MULTI", true);
+        self.use_ssm_prefetch = envFlag("ZINC_SSM_PREFETCH", true);
 
         // GPU-side embed: enable only when token_embd.weight is Q4_K and the row
         // length is a whole number of 256-superblocks (always true for these
@@ -4057,8 +4098,23 @@ pub const ForwardCuda = struct {
         var recurrent: [spec_history_rows][]CudaBuffer = @splat(&.{});
         var conv: [spec_history_rows][]CudaBuffer = @splat(&.{});
         errdefer for (&recurrent, &conv) |*rec, *cv| freeStateRow(a, rec, cv);
+        // Every Qwen4 verify that keeps history scans with the fused kernel
+        // (at most ssm_fused_max_tok rows), so with ping-pong buffers the
+        // recurrent rows are never written. A captured decode graph keeps the
+        // live state's pointers, so it keeps the rows; so does ZINC_SSM_PROFILE,
+        // which runs the scan unfused.
+        const pp = self.q4 != null and self.graph == null and self.ssmBatchFusedOk(2) and
+            host_io.getenv("ZINC_SSM_PROFILE") == null and ssmPingPongOn();
+        var pp_prev: []CudaBuffer = &.{};
+        errdefer freeLayerBuffers(a, &pp_prev);
+        var pp_vec: []CudaBuffer = &.{};
+        errdefer freeLayerBuffers(a, &pp_vec);
+        if (pp) {
+            pp_prev = try self.allocLayerBuffers(d.ssm_state_len);
+            pp_vec = try self.allocLayerBuffers((ssm_fused_max_tok - 1) * ssmVecStride(d.n_group));
+        }
         const rows: usize = if (self.q4 != null) spec_history_rows else self.draftLimit();
-        for (recurrent[0..rows], conv[0..rows]) |*rec, *cv| try self.allocStateRow(rec, cv);
+        for (recurrent[0..rows], conv[0..rows]) |*rec, *cv| try self.allocStateRow(rec, cv, !pp);
 
         const conv_off = try a.alloc(u32, n_layers);
         errdefer a.free(conv_off);
@@ -4096,7 +4152,7 @@ pub const ForwardCuda = struct {
             q.target = try buffer.createBuffer(self.ctx, @as(usize, mtp_max_verify) * h_width * f4);
             q.zero = try buffer.createBuffer(self.ctx, h_width * f4);
             q.ple_snap = try buffer.createBuffer(self.ctx, @max(@as(usize, 1), st.pleStateLen()) * f4);
-            try self.allocStateRow(&q.snap_rec, &q.snap_conv);
+            try self.allocStateRow(&q.snap_rec, &q.snap_conv, true);
             const zeros = try a.alloc(f32, h_width);
             defer a.free(zeros);
             @memset(zeros, 0);
@@ -4132,6 +4188,8 @@ pub const ForwardCuda = struct {
             .special_tokens = special_tokens,
             .recurrent_rows = recurrent,
             .conv_rows = conv,
+            .pp_prev = pp_prev,
+            .pp_vec = pp_vec,
             .conv_off_snapshot = conv_off,
             .verify_logits = verify_logits,
             .verify_argmax = verify_argmax,
@@ -4187,10 +4245,23 @@ pub const ForwardCuda = struct {
         // live buffer trade places.
         const swap = self.graph == null;
         var cmd: ?command.CudaCommand = if (swap) null else try command.beginCommand(self.ctx);
+        // A ping-pong verify left the state before it in pp_prev: replay the
+        // accepted rows from there into the live buffer.
+        // Only a rejection restores (committed < the verify's rows), so the
+        // replay reads vectors the scan kept: it keeps every row's but the last.
+        const pp = state.pp_used;
+        state.pp_used = false;
+        std.debug.assert(!pp or swap);
+        std.debug.assert(!pp or committed < ssm_fused_max_tok);
+        var rb: ?command.CudaCommand = if (pp) try command.beginCommand(self.ctx) else null;
         for (0..self.d.n_layers) |li| {
             if (self.layer_is_attn[li]) continue;
             self.conv_off[li] = (state.conv_off_snapshot[li] + committed) % (self.d.d_conv - 1);
-            if (cmd) |*c| {
+            if (rb) |*c| {
+                const rp = SsmRollbackPush{ .n_group = self.d.n_group, .n_tok = committed };
+                c.dispatch(&self.pipes.ssm_state_rollback, .{ self.d.n_group, 1, 1 }, .{ 512, 1, 1 }, &.{ &state.pp_prev[li], &self.ssm_state[li], &state.pp_vec[li] }, &rp, @sizeOf(SsmRollbackPush), 0);
+                std.mem.swap(CudaBuffer, &state.conv_rows[row][li], &self.ssm_conv_state[li]);
+            } else if (cmd) |*c| {
                 const rec = CopyPush{ .N = self.d.ssm_state_len };
                 c.dispatch(&self.pipes.copy_f32, .{ ceilDiv(rec.N, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &state.recurrent_rows[row][li], &self.ssm_state[li] }, &rec, @sizeOf(CopyPush), 0);
                 const cv = CopyPush{ .N = self.d.conv_state_len };
@@ -4201,6 +4272,7 @@ pub const ForwardCuda = struct {
             }
         }
         if (cmd) |*c| c.commitAndWait();
+        if (rb) |c| self.submit(c);
     }
 
     /// Run the appended NextN block over already-committed target tokens. The
@@ -4411,10 +4483,25 @@ pub const ForwardCuda = struct {
         try self.checkExecution();
     }
 
+    /// One device buffer per layer: `ssm_elems` floats for a recurrent layer,
+    /// one for an attention layer.
+    fn allocLayerBuffers(self: *ForwardCuda, ssm_elems: u32) ![]CudaBuffer {
+        const a = self.allocator;
+        var out = try a.alloc(CudaBuffer, self.d.n_layers);
+        @memset(out, std.mem.zeroes(CudaBuffer));
+        errdefer freeLayerBuffers(a, &out);
+        for (out, 0..) |*b, li| {
+            const elems: u32 = if (self.layer_is_attn[li]) 1 else ssm_elems;
+            b.* = try buffer.createBuffer(self.ctx, @as(usize, elems) * @sizeOf(f32));
+        }
+        return out;
+    }
+
     /// Allocate one verify row's recurrent and convolution state (one buffer
     /// per layer; attention layers get a placeholder). On error nothing stays
-    /// allocated and both slices stay empty.
-    fn allocStateRow(self: *ForwardCuda, rec: *[]CudaBuffer, conv: *[]CudaBuffer) !void {
+    /// allocated and both slices stay empty. Without `rec_full` the recurrent
+    /// buffers hold one value: the row is never written (MtpState.pp_prev).
+    fn allocStateRow(self: *ForwardCuda, rec: *[]CudaBuffer, conv: *[]CudaBuffer, rec_full: bool) !void {
         const d = self.d;
         const a = self.allocator;
         const n_layers: usize = @intCast(d.n_layers);
@@ -4427,7 +4514,7 @@ pub const ForwardCuda = struct {
         @memset(c, std.mem.zeroes(CudaBuffer));
         errdefer freeStateRow(a, &r, &c);
         for (0..n_layers) |li| {
-            const rec_elems: u32 = if (self.layer_is_attn[li]) 1 else d.ssm_state_len;
+            const rec_elems: u32 = if (self.layer_is_attn[li] or !rec_full) 1 else d.ssm_state_len;
             const conv_elems: u32 = if (self.layer_is_attn[li]) 1 else d.conv_state_len;
             r[li] = try buffer.createBuffer(self.ctx, @as(usize, rec_elems) * @sizeOf(f32));
             c[li] = try buffer.createBuffer(self.ctx, @as(usize, conv_elems) * @sizeOf(f32));
@@ -4769,6 +4856,25 @@ pub const ForwardCuda = struct {
     /// One draft: the MTP block on `token` at `pos`, reading h from h_input
     /// and writing its output streams back there. Returns the greedy token.
     fn q4MtpDraft(self: *ForwardCuda, token: u32, pos: u32) !u32 {
+        var cmd = try self.q4MtpDraftRecord(.{ .host = token }, pos, &self.argmax_buf);
+        // One sync: the token comes back in the same stream wait (on the
+        // R9700 this beats a sync and a separate copy after a draft and a
+        // verify, though not after a full decode step).
+        buffer.downloadAsync(self.ctx, &self.argmax_buf, std.mem.sliceAsBytes(self.host_tok[0..1]));
+        cmd.commitAndWait();
+        self.drainPending();
+        const tok = self.host_tok[0];
+        try self.checkExecution();
+        return tok;
+    }
+
+    /// A draft's input token: known on the host, or the first id of a device
+    /// buffer (an earlier draft's argmax, embedded by the device gather).
+    const DraftToken = union(enum) { host: u32, device: struct { ids: *const CudaBuffer, gather: EmbedGather } };
+
+    /// Queue one draft (see q4MtpDraft) whose greedy token lands in `out`, a
+    /// single id on the device. Returns the draft's last command, open.
+    fn q4MtpDraftRecord(self: *ForwardCuda, token: DraftToken, pos: u32, out: *const CudaBuffer) !command.CudaCommand {
         const d = self.d;
         const L = d.n_layers;
         const st = &self.q4.?;
@@ -4777,10 +4883,19 @@ pub const ForwardCuda = struct {
         const head = self.model.get("output.weight") orelse return error.MissingTensor;
         _ = try self.ensureBatch(st.layout.hc);
 
-        self.model.dequantEmbeddingRow(token, self.host_embed);
-        // The draft ends in a stream sync before host_embed is written again.
-        buffer.uploadAsync(self.ctx, &self.hidden, std.mem.sliceAsBytes(self.host_embed));
         var cmd = try command.beginCommand(self.ctx);
+        switch (token) {
+            .host => |id| {
+                self.model.dequantEmbeddingRow(id, self.host_embed);
+                // The cycle syncs the stream before host_embed is written again.
+                buffer.uploadAsync(self.ctx, &self.hidden, std.mem.sliceAsBytes(self.host_embed));
+            },
+            // The gather's rows equal dequantEmbeddingRow's (embed_lookup_*).
+            .device => |dv| {
+                const push = EmbedPush{ .K = d.n_embd, .vocab = d.vocab };
+                cmd.dispatch(dv.gather.pipe, .{ d.n_embd / 256, 1, 1 }, .{ 256, 1, 1 }, &.{ dv.gather.weight, dv.ids, &self.hidden }, &push, @sizeOf(EmbedPush), 0);
+            },
+        }
         st.mtpInputDispatch(&cmd, &self.hidden, &m.h_input, 0, &m.h_input, 0, &self.layer(L, "nextn.enorm.weight").gpu_buffer, &self.layer(L, "nextn.hnorm.weight").gpu_buffer, &q.ehin, 1);
         {
             const saved = self.use_spec_btok;
@@ -4801,20 +4916,47 @@ pub const ForwardCuda = struct {
         // them for a request whose text lies outside those.
         const rows = m.draft_vocab.draftRows();
         if (self.lmq4 != null) {
-            self.lmQ4ArgmaxDispatch(&cmd, &self.norm_buf, &self.logits_buf, 1, rows, &self.argmax_buf);
+            self.lmQ4ArgmaxDispatch(&cmd, &self.norm_buf, &self.logits_buf, 1, rows, out);
         } else {
             self.lmHeadDispatchRows(&cmd, &head.gpu_buffer, head.info.type_, false, rows);
-            self.argmaxDispatchFromN(&cmd, &self.logits_buf, &self.argmax_buf, rows);
+            self.argmaxDispatchFromN(&cmd, &self.logits_buf, out, rows);
         }
-        // One sync: the token comes back in the same stream wait (on the
-        // R9700 this beats a sync and a separate copy after a draft and a
-        // verify, though not after a full decode step).
-        buffer.downloadAsync(self.ctx, &self.argmax_buf, std.mem.sliceAsBytes(self.host_tok[0..1]));
+        return cmd;
+    }
+
+    /// Queue drafts tokens[from + 1 .. n + 1] back to back: the first from
+    /// tokens[from] on the host, each later one from the previous draft's
+    /// argmax on the device, so the host waits once instead of once a draft.
+    /// Every draft runs; the caller cuts the list at an EOS. Returns false,
+    /// doing nothing, when the device cannot gather embedding rows.
+    fn q4MtpDraftChain(self: *ForwardCuda, tokens: *[mtp_max_verify]u32, from: u32, n: u32, pos: u32) !bool {
+        const gather = self.embedRowsGather() orelse return false;
+        const m = &self.mtp.?;
+        std.debug.assert(from < n and n < mtp_max_verify);
+        var ids: [mtp_max_verify]CudaBuffer = undefined;
+        var n_ids: u32 = 0;
+        defer for (ids[0..n_ids]) |*b| buffer.freeBuffer(b);
+        for (from + 1..n + 1) |k| {
+            ids[n_ids] = try buffer.aliasBuffer(&m.verify_tokens, k * @sizeOf(u32), @sizeOf(u32));
+            n_ids += 1;
+        }
+        var cmd: command.CudaCommand = undefined;
+        var k = from;
+        while (k < n) : (k += 1) {
+            const i = k - from;
+            const token: DraftToken = if (k == from) .{ .host = tokens[k] } else .{ .device = .{ .ids = &ids[i - 1], .gather = gather } };
+            cmd = try self.q4MtpDraftRecord(token, pos + k, &ids[i]);
+            if (k + 1 < n) self.submit(cmd);
+        }
+        if (self.host_preds.len == 0) self.host_preds = try buffer.allocHost(u32, mtp_max_verify);
+        // Dispatches reach the stream as they are recorded (q4MtpDraft's one
+        // sync relies on it too), so the copy follows the last draft's argmax.
+        buffer.downloadAsync(self.ctx, &m.verify_tokens, std.mem.sliceAsBytes(self.host_preds[0 .. n + 1]));
         cmd.commitAndWait();
         self.drainPending();
-        const tok = self.host_tok[0];
         try self.checkExecution();
-        return tok;
+        @memcpy(tokens[from + 1 .. n + 1], self.host_preds[from + 1 .. n + 1]);
+        return true;
     }
 
     /// Run `tokens` through the target at `pos`, recording the recurrent
@@ -4832,6 +4974,7 @@ pub const ForwardCuda = struct {
         const long = T > q4_verify_btok_max_rows;
         self.waitPending();
         @memcpy(m.conv_off_snapshot, self.conv_off[0..d.n_layers]);
+        m.pp_used = false;
         var cmd = try command.beginCommand(self.ctx);
         st.pleSnapshot(self, &cmd, &q.ple_snap);
         if (long) for (0..d.n_layers) |li| {
@@ -4921,6 +5064,15 @@ pub const ForwardCuda = struct {
         self.drainPending();
         @memcpy(predictions[0..T], self.host_preds[0..T]);
         try self.checkExecution();
+        // Each verify row is meant to match a decode step at its position bit
+        // for bit: the hashes line up with a plain decode's (rows=1) lines.
+        if (logitsHashOn() and self.lmq4 != null and T <= lmq4_max_t) for (0..T) |r| {
+            var xr = try buffer.aliasBuffer(&b.norm, r * d.n_embd * @sizeOf(f32), d.n_embd * @sizeOf(f32));
+            defer buffer.freeBuffer(&xr);
+            var sr = try buffer.aliasBuffer(&m.verify_logits, r * d.vocab * @sizeOf(f32), d.vocab * @sizeOf(f32));
+            defer buffer.freeBuffer(&sr);
+            self.logLogitsHash(&xr, &sr, pos + @as(u32, @intCast(r)), 0, T, predictions[r]);
+        };
     }
 
     /// After a long verify rejected a draft: restore the target's recurrent,
@@ -4993,11 +5145,43 @@ pub const ForwardCuda = struct {
         const sc = &st.batch.?;
         const saved_spec = self.use_spec_btok;
         defer self.use_spec_btok = saved_spec;
-        self.use_spec_btok = T * st.layout.hc <= 27;
+        self.use_spec_btok = T * st.layout.hc <= q4_catchup_btok_max_rows;
 
         var cmd = try command.beginCommand(self.ctx);
         st.mtpInputDispatch(&cmd, &b.hidden, h0, h0_row, h, h_row, &self.layer(L, "nextn.enorm.weight").gpu_buffer, &self.layer(L, "nextn.hnorm.weight").gpu_buffer, &q.ehin, T);
-        self.gemmDispatchPrefill(&cmd, self.layer(L, "nextn.eh_proj.weight"), &q.ehin, &sc.res, d.n_embd, 2 * d.n_embd, T * st.layout.hc);
+        const eh = self.layer(L, "nextn.eh_proj.weight");
+        const hc = st.layout.hc;
+        const rows = T * hc;
+        // Each btok row's sum is dmmv_q8_0_fast's whatever the row count, so
+        // the projection may run in launches of any size with the same bits.
+        // Past 8 rows the single-row btok kernels re-read every row's
+        // activations per weight row (281 us for 16 rows on the R9700), while
+        // the four-row r4 kernel takes 4 rows in about 20 us: a catch-up of 3
+        // or more tokens runs one launch per token's hc rows instead.
+        // ZINC_MTP_CATCHUP_SPLIT=0 keeps one launch.
+        // use_spec_btok caps rows at q4_catchup_btok_max_rows and a part holds
+        // hc >= 2 of them, so this has room for every part.
+        var parts: [q4_catchup_btok_max_rows][2]CudaBuffer = undefined;
+        var n_parts: usize = 0;
+        defer for (parts[0..n_parts]) |*p| {
+            buffer.freeBuffer(&p[0]);
+            buffer.freeBuffer(&p[1]);
+        };
+        if (self.use_spec_btok and rows > 8 and hc >= 2 and hc <= 8 and eh.info.type_ == .q8_0 and catchupSplitOn()) {
+            const f4 = @sizeOf(f32);
+            var r: u32 = 0;
+            while (r < rows) : (r += hc) {
+                parts[n_parts][0] = try buffer.aliasBuffer(&q.ehin, @as(usize, r) * 2 * d.n_embd * f4, @as(usize, hc) * 2 * d.n_embd * f4);
+                parts[n_parts][1] = buffer.aliasBuffer(&sc.res, @as(usize, r) * d.n_embd * f4, @as(usize, hc) * d.n_embd * f4) catch |err| {
+                    buffer.freeBuffer(&parts[n_parts][0]);
+                    return err;
+                };
+                n_parts += 1;
+                self.gemmDispatchPrefill(&cmd, eh, &parts[n_parts - 1][0], &parts[n_parts - 1][1], d.n_embd, 2 * d.n_embd, hc);
+            }
+        } else {
+            self.gemmDispatchPrefill(&cmd, eh, &q.ehin, &sc.res, d.n_embd, 2 * d.n_embd, rows);
+        }
         qwen4_cuda.State.resetScratch(sc);
         self.submit(cmd);
         // Only the K/V and indexer keys persist, so the pass stops there.
@@ -5095,7 +5279,13 @@ pub const ForwardCuda = struct {
                 self.copyDispatch(&cmd, &q.pending, &m.h_input, width);
                 self.submit(cmd);
             }
-            while (n_drafted < n_limit) {
+            if (n_limit - n_drafted >= 2 and draftChainOn() and try self.q4MtpDraftChain(&tokens, n_drafted, n_limit, pos)) {
+                // The drafts after an EOS ran but are never verified.
+                while (n_drafted < n_limit) {
+                    n_drafted += 1;
+                    if (tokens[n_drafted] == eos_id) break;
+                }
+            } else while (n_drafted < n_limit) {
                 const draft = try self.q4MtpDraft(tokens[n_drafted], pos + n_drafted);
                 n_drafted += 1;
                 tokens[n_drafted] = draft;
@@ -5555,6 +5745,9 @@ pub const ForwardCuda = struct {
         const conv = ConvBatchPush{ .conv_channels = d.conv_channels, .d_conv = d.d_conv, .kernel_is_f16 = boolU32(wconv.info.type_ == .f16), .n_tok = T, .state_offset = self.conv_off[L] };
         // Qwen4 verify: convolution, scan and gated norm in one launch.
         const fused = !ssm_profile and self.ssmBatchFusedOk(T);
+        // With ping-pong buffers the recurrent history rows hold one value:
+        // only the fused scan may keep history (ensureMtpState).
+        if (self.capture_spec_state and !fused and self.mtp != null and self.mtp.?.pp_prev.len > 0) return error.MtpHistoryUnavailable;
         const use_chunked = !self.capture_spec_state and host_io.getenv("ZINC_SSM_CHUNKED") != null and
             std.mem.eql(u8, host_io.getenv("ZINC_SSM_CHUNKED").?, "1");
         // The prepared column scan shares Q/K normalization across ROCm rows.
@@ -5587,10 +5780,19 @@ pub const ForwardCuda = struct {
                 .n_group = d.n_group,
                 .ssm_a_is_f16 = boolU32(wa.info.type_ == .f16),
                 .dt_bias_is_f16 = boolU32(wdt.info.type_ == .f16),
-                .gn_flags = self.gatedNormFlags(wnorm),
+                .gn_flags = self.ssmFusedFlags(wnorm),
                 .n_tok = T,
             };
-            if (self.capture_spec_state) {
+            if (self.capture_spec_state and self.mtp.?.pp_prev.len > 0) {
+                const m = &self.mtp.?;
+                const bufs = [_]*const CudaBuffer{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &self.ssm_state[L], &b.z, &wnorm.gpu_buffer, &b.ssm_gn, &m.pp_prev[L], &m.pp_vec[L] } ++
+                    specHistoryRows(&m.conv_rows, L);
+                cmd.dispatch(&self.pipes.ssm_decode_fused_pp, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &bufs, &fp, @sizeOf(SsmDecodeFusedPush), 0);
+                // The scan wrote the state after the verify to pp_prev: it
+                // becomes the live state, and pp_prev keeps the one before.
+                std.mem.swap(CudaBuffer, &m.pp_prev[L], &self.ssm_state[L]);
+                m.pp_used = true;
+            } else if (self.capture_spec_state) {
                 const bufs = [_]*const CudaBuffer{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &self.ssm_state[L], &b.z, &wnorm.gpu_buffer, &b.ssm_gn } ++
                     specHistoryRows(&self.mtp.?.conv_rows, L) ++ specHistoryRows(&self.mtp.?.recurrent_rows, L);
                 cmd.dispatch(&self.pipes.ssm_decode_fused_history, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &bufs, &fp, @sizeOf(SsmDecodeFusedPush), 0);
@@ -6125,11 +6327,19 @@ pub const ForwardCuda = struct {
                 const gp = ExpertsWavePush{ .M = ef, .K = d.n_embd, .slice_a = gate_slice, .slice_b = up_slice, .n_used = n_used, .sh_rows = sf };
                 cmd.dispatch(wp.gu, .{ ceilDiv(n_used * ef + sf + 1, 8), T, 1 }, .{ 256, 1, 1 }, &.{ &wge.gpu_buffer, &wue.gpu_buffer, &b.ffn_norm, &self.moe_verify_act, &b.router_table_e, sh_gate, sh_up, sh_gi, &self.gate_scalar_buf }, &gp, @sizeOf(ExpertsWavePush), 0);
             }
-            const dp = ExpertsWavePush{ .M = d.n_embd, .K = ef, .slice_a = down_slice, .slice_b = 0, .n_used = n_used, .sh_rows = 1 };
-            // Several rows take the pointer-offset twin of the Q4_K down kernel
-            // (the same bits; faster here, slower in single-token decode).
-            const wave_down = if (T >= 2 and wde.info.type_ == .q4_k) &self.pipes.dmmv_q4k_experts_down_wave_t else wp.down;
-            cmd.dispatch(wave_down, .{ ceilDiv(d.n_embd, 8), T, 1 }, .{ 256, 1, 1 }, &.{ &wde.gpu_buffer, &self.moe_verify_act, &b.hidden, &b.router_table_e, &self.layer(L, "ffn_down_shexp.weight").gpu_buffer, &self.gate_scalar_buf }, &dp, @sizeOf(ExpertsWavePush), 0);
+            const sh_down = &self.layer(L, "ffn_down_shexp.weight").gpu_buffer;
+            if (grouped and wde.info.type_ == .q4_k and ef == 512 and downGroupedOn()) {
+                // With the router's expert table, down runs grouped by expert
+                // too (the same bits; ZINC_MOE_DOWN_GROUPED=0 keeps the kernel below).
+                const dg = ExpertsGroupPush{ .M = d.n_embd, .K = ef, .slice_a = down_slice, .slice_b = 0, .n_used = n_used, .sh_rows = 1, .T = T };
+                cmd.dispatch(&self.pipes.dmmv_q4k_experts_down_grouped, .{ ceilDiv(d.n_embd, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &wde.gpu_buffer, &self.moe_verify_act, &b.hidden, &b.router_table_e, sh_down, &self.gate_scalar_buf, &self.moe_group_buf }, &dg, @sizeOf(ExpertsGroupPush), 0);
+            } else {
+                const dp = ExpertsWavePush{ .M = d.n_embd, .K = ef, .slice_a = down_slice, .slice_b = 0, .n_used = n_used, .sh_rows = 1 };
+                // Several rows take the pointer-offset twin of the Q4_K down kernel
+                // (the same bits; faster here, slower in single-token decode).
+                const wave_down = if (T >= 2 and wde.info.type_ == .q4_k) &self.pipes.dmmv_q4k_experts_down_wave_t else wp.down;
+                cmd.dispatch(wave_down, .{ ceilDiv(d.n_embd, 8), T, 1 }, .{ 256, 1, 1 }, &.{ &wde.gpu_buffer, &self.moe_verify_act, &b.hidden, &b.router_table_e, sh_down, &self.gate_scalar_buf }, &dp, @sizeOf(ExpertsWavePush), 0);
+            }
             self.blockOutputPrefill(&cmd, T, b);
             self.submit(cmd);
             return;
@@ -8482,7 +8692,7 @@ pub const ForwardCuda = struct {
             .n_group = d.n_group,
             .ssm_a_is_f16 = boolU32(wa.info.type_ == .f16),
             .dt_bias_is_f16 = boolU32(wdt.info.type_ == .f16),
-            .gn_flags = self.gatedNormFlags(wnorm),
+            .gn_flags = self.ssmFusedFlags(wnorm),
             .n_tok = 1,
         };
         cmd.dispatch(&self.pipes.ssm_decode_fused, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &.{ qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, alpha, beta, &wa.gpu_buffer, &self.ssm_state[L], z, &wnorm.gpu_buffer, out }, &fp, @sizeOf(SsmDecodeFusedPush), 0);
@@ -9699,6 +9909,14 @@ pub const ForwardCuda = struct {
         return per_head | sigmoid_gate;
     }
 
+    /// gn_flags of ssm_decode_fused, _history and _pp: the gated norm's, and
+    /// bit 2 for the scan that loads ahead of use (use_ssm_prefetch). Its
+    /// registers hold a four-tap convolution's ring.
+    fn ssmFusedFlags(self: *const ForwardCuda, wnorm: *const LoadedTensor) u32 {
+        const prefetch: u32 = if (self.use_ssm_prefetch and self.d.d_conv == 4) 4 else 0;
+        return self.gatedNormFlags(wnorm) | prefetch;
+    }
+
     /// Build the LM head's 4-bit copy (Qwen4 with a Q8_0 head) when the device
     /// keeps 1 GiB free beyond it; otherwise the full head stays in use.
     /// ZINC_LM_Q4=0 keeps the full head.
@@ -10393,6 +10611,36 @@ const qwen4_prefill_chunk: u32 = 2048;
 /// ZINC_Q4K_BTOK_V2=0 restores the v1 kernels.
 fn q4kBtokV2On() bool {
     return envFlag("ZINC_Q4K_BTOK_V2", true);
+}
+
+/// Qwen4 verifies keep the recurrent state before them and each row's update
+/// vectors (ssm_decode_fused_pp) instead of the state after every row, and a
+/// rejection replays the accepted rows (ssm_state_rollback): the same bits
+/// for a fraction of the writes, and no recurrent history rows.
+/// ZINC_SSM_PINGPONG=0 keeps the history rows. Read when MTP state is set up.
+fn ssmPingPongOn() bool {
+    return envFlag("ZINC_SSM_PINGPONG", true);
+}
+
+/// A grouped Qwen4 verify's Q4_K down projection: dmmv_q4k_experts_down_grouped,
+/// one dequantization per distinct expert row, rather than a row per token
+/// (the same bits). ZINC_MOE_DOWN_GROUPED=0 keeps the per-token kernel.
+fn downGroupedOn() bool {
+    return envFlag("ZINC_MOE_DOWN_GROUPED", true);
+}
+
+/// Qwen4 MTP catch-up of three or more tokens: eh_proj as one four-row btok
+/// launch per token rather than one single-row btok launch over every row,
+/// with the same bits. ZINC_MTP_CATCHUP_SPLIT=0 keeps the single launch.
+fn catchupSplitOn() bool {
+    return envFlag("ZINC_MTP_CATCHUP_SPLIT", true);
+}
+
+/// Queue an MTP cycle's drafts back to back, each embedding the previous
+/// draft's argmax on the device, and wait once. ZINC_MTP_DRAFT_CHAIN=0 waits
+/// after every draft, as it does for the other models' MTP heads.
+fn draftChainOn() bool {
+    return envFlag("ZINC_MTP_DRAFT_CHAIN", true);
 }
 
 fn envFlag(name: []const u8, default: bool) bool {

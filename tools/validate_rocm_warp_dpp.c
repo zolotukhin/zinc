@@ -20,9 +20,11 @@
 // of every buffer, in-place ones and guards included, must match. This tree
 // runs twice: as built, and with -DZINC_DPP_CHECK, which traps at any lane
 // exchange through DPP or v_readlane that runs with an inactive lane. Then it
-// times the reference and the plain build. With --trap-test instead, it
-// shows that check fires: dmmv_bf16 at 48 threads (a half-empty second warp)
-// must fail to launch in the ZINC_DPP_CHECK build. Run it as its own process,
+// times the reference and the plain build. A case can name a twin: a kernel
+// of this tree that must reproduce the reference kernel's buffers from its
+// own grid and push (a replacement launch, word for word). With --trap-test
+// instead, it shows that check fires: dmmv_bf16 at 48 threads (a half-empty
+// second warp) must fail to launch in the ZINC_DPP_CHECK build. Run it as its own process,
 // since a trapped launch can leave the device unusable to that process.
 #include "cuda_shim.h"
 #include <math.h>
@@ -37,12 +39,19 @@ typedef struct { unsigned n, hc, rank, stride, wtype; } UpMixPush;
 typedef struct { unsigned M, K, a_offset, x_offset, y_offset, acc_mode; } DmmvPush;
 typedef struct { unsigned N; float eps; } RmsPush;
 typedef struct { unsigned n_experts, K, k, group_t; } RouterTopkPush;
+typedef struct { unsigned n, hc, h0_row, h_row; float eps; } MtpInPush;
+typedef struct { unsigned M, K, slice_a, slice_b, n_used, sh_rows; } ExpertsWavePush;
+typedef struct { unsigned M, K, slice_a, slice_b, n_used, sh_rows, T; } ExpertsGroupPush;
 typedef struct {
     unsigned head_dim, n_heads, n_kv_heads, seq_len, attn_scale_bits, sink_offset, chunk, splits;
     unsigned row_block_keys, row_max_splits, row0, list_stride;
 } AttnSplitPush;
 typedef struct { unsigned kv_dim, dst_offset; } KvWritePush;
-enum { GUARD = 64, MAX_ARGS = 6 };
+typedef struct {
+    unsigned conv_channels, d_conv, kernel_is_f16, state_offset, dt_rank, d_inner, d_state, n_group;
+    unsigned ssm_a_is_f16, dt_bias_is_f16, gn_flags, n_tok;
+} SsmFusedPush;
+enum { GUARD = 64, MAX_ARGS = 26 };
 static const unsigned guard = 0x7FC0DEADu;
 
 static void fail(const char *what) {
@@ -130,6 +139,19 @@ static void *q8_0(size_t rows, unsigned K, size_t *bytes) {
     memset(w + rows * (K / 32) * 34, 0xA5, GUARD);
     return w;
 }
+// n Q4_K superblocks: F16 d and dmin, then random scale and quant bytes.
+static void *q4k(size_t blocks, size_t *bytes) {
+    *bytes = blocks * 144 + GUARD;
+    unsigned char *w = host(*bytes);
+    for (size_t b = 0; b < blocks; b++) {
+        const uint16_t d = to_f16(0.0005f + 0.002f * (rnd() & 0xffff) / 65536.0f), m = to_f16(0.0005f + 0.002f * (rnd() & 0xffff) / 65536.0f);
+        w[144 * b] = (unsigned char)d; w[144 * b + 1] = (unsigned char)(d >> 8);
+        w[144 * b + 2] = (unsigned char)m; w[144 * b + 3] = (unsigned char)(m >> 8);
+        for (int k = 4; k < 144; k++) w[144 * b + k] = (unsigned char)rnd();
+    }
+    memset(w + blocks * 144, 0xA5, GUARD);
+    return w;
+}
 static void *bf16(size_t n, size_t *bytes) {
     *bytes = n * 2 + GUARD;
     unsigned char *w = host(*bytes);
@@ -158,6 +180,14 @@ typedef struct {
     unsigned char push[64];
     size_t psize;
     int timed;
+    // This tree runs `twin` on twin_grid with twin_push instead, when set;
+    // the reference kernel then takes only the first ref_nargs buffers (all
+    // with 0).
+    const char *twin;
+    unsigned ref_nargs;
+    unsigned twin_grid[3];
+    unsigned char twin_push[64];
+    size_t twin_psize;
 } Case;
 
 typedef struct {
@@ -173,8 +203,13 @@ static CudaPipe *pipe_for(Side *s, const char *name) {
 }
 
 // Runs a case `times` times back to back; out (if any) gets every buffer.
-static double run(Side *s, const Case *c, unsigned char **out, unsigned times) {
-    CudaPipe *p = pipe_for(s, c->kernel);
+// `twin` runs the case's twin kernel, if it has one.
+static double run(Side *s, const Case *c, unsigned char **out, unsigned times, int twin) {
+    twin = twin && c->twin;
+    CudaPipe *p = pipe_for(s, twin ? c->twin : c->kernel);
+    const unsigned *grid = twin ? c->twin_grid : c->grid;
+    const void *push = twin ? (const void *)c->twin_push : (const void *)c->push;
+    const size_t psize = twin ? c->twin_psize : c->psize;
     CudaBuf *b[MAX_ARGS];
     for (unsigned i = 0; i < c->nargs; i++) {
         b[i] = cuda_create_buffer(s->ctx, c->bytes[i]);
@@ -187,7 +222,8 @@ static double run(Side *s, const Case *c, unsigned char **out, unsigned times) {
         struct timespec a, z;
         clock_gettime(CLOCK_MONOTONIC, &a);
         CudaCmd *cmd = cuda_begin_command(s->ctx);
-        for (unsigned i = 0; i < times; i++) cuda_dispatch(cmd, p, c->grid, block, b, c->nargs, c->push, c->psize, 0);
+        const unsigned nargs = !twin && c->ref_nargs ? c->ref_nargs : c->nargs;
+        for (unsigned i = 0; i < times; i++) cuda_dispatch(cmd, p, grid, block, b, nargs, push, psize, 0);
         cuda_commit_and_wait(cmd);
         clock_gettime(CLOCK_MONOTONIC, &z);
         if (*cuda_last_error()) {
@@ -229,6 +265,22 @@ static void build_cases(void) {
         d = f16s((size_t)stride * 128, &by); arg(c, d, by);
         d = guards((size_t)qs[i].rows * stride, &by); arg(c, d, by);
         snprintf(c->what, sizeof c->what, "qsa_score %u row(s) at %u, %u heads", qs[i].rows, qs[i].base, qs[i].heads);
+    }
+    // qwen4_mtp_input: a draft (one token) and a catch-up (four), eight parts
+    // per token. Main's kernel ignores the parts: each writes every value.
+    const struct { unsigned T, h0_row, h_row; int timed; } mi[] = {{1, 2, 0, 1}, {4, 1, 3, 1}, {3, 0, 0, 0}};
+    for (unsigned i = 0; i < sizeof mi / sizeof mi[0]; i++) {
+        const unsigned n = 2048, hc = 4, hn = n * hc, T = mi[i].T;
+        MtpInPush pc = {n, hc, mi[i].h0_row, mi[i].h_row, 1e-6f};
+        Case *c = add("qwen4_mtp_input", T, 8, 256, &pc, sizeof pc, mi[i].timed);
+        size_t by;
+        void *d = floats((size_t)T * n, 1.0f, &by); arg(c, d, by);
+        d = floats((size_t)(mi[i].h0_row + 1) * hn, 1.0f, &by); arg(c, d, by);
+        d = floats((size_t)(mi[i].h_row + T) * hn, 1.0f, &by); arg(c, d, by);
+        d = floats(n, 1.0f, &by); arg(c, d, by);
+        d = floats(hn, 1.0f, &by); arg(c, d, by);
+        d = guards((size_t)T * hn * 2, &by); arg(c, d, by);
+        snprintf(c->what, sizeof c->what, "mtp_input T=%u", T);
     }
     // qwen4_hc_up_mix: decode and a 3-token verify, Q8_0 and BF16, 4 and 5 streams.
     const struct { unsigned T, hc, wtype; int timed; } um[] = {{1, 4, 0, 1}, {1, 4, 1, 1}, {3, 4, 0, 0}, {1, 5, 1, 0}};
@@ -282,6 +334,53 @@ static void build_cases(void) {
         d = zeros(4 + 4 * 256, &by); arg(c, d, by);
         snprintf(c->what, sizeof c->what, "router_topk T=%u group_t=%u", rt[i].T, rt[i].group_t);
     }
+    // dmmv_q4k_experts_down_grouped here against dmmv_q4k_experts_down_wave_t
+    // in the reference: a verify's rows grouped by expert with the router's
+    // table, built here from routing rows that share experts across tokens.
+    const struct { unsigned T, E; int timed; } dg[] = {{4, 24, 1}, {3, 12, 0}, {8, 40, 0}, {2, 9, 0}};
+    for (unsigned i = 0; i < sizeof dg / sizeof dg[0]; i++) {
+        const unsigned M = 2048, K = 512, NU = 8, T = dg[i].T, E = dg[i].E, slice = M * (K / 256) * 144;
+        ExpertsWavePush pc = {M, K, slice, 0, NU, 1};
+        Case *c = add("dmmv_q4k_experts_down_wave_t", M / 8, T, 256, &pc, sizeof pc, dg[i].timed);
+        ExpertsGroupPush tp = {M, K, slice, 0, NU, 1, T};
+        c->twin = "dmmv_q4k_experts_down_grouped";
+        c->twin_grid[0] = M / 8; c->twin_grid[1] = 1; c->twin_grid[2] = 1;
+        memcpy(c->twin_push, &tp, sizeof tp); c->twin_psize = sizeof tp;
+        c->ref_nargs = 6;
+        size_t by;
+        void *d = q4k((size_t)E * M * (K / 256), &by); arg(c, d, by);
+        d = floats((size_t)T * (NU + 1) * K, 1.0f, &by); arg(c, d, by);
+        d = floats((size_t)T * M, 1.0f, &by); arg(c, d, by);
+        // Routing rows: NU distinct experts of E per token, weights after the ids.
+        unsigned *rt = zeros((size_t)T * 2 * NU, &by);
+        unsigned *tab = NULL; size_t tby;
+        tab = zeros(4 + 4 * 64, &tby);
+        unsigned cnt[256] = {0}, pairs[256][8];
+        for (unsigned t = 0; t < T; t++) {
+            for (unsigned s2 = 0; s2 < NU; s2++) {
+                unsigned id, dup;
+                do { id = rnd() % E; dup = 0; for (unsigned q = 0; q < s2; q++) dup |= rt[t * 2 * NU + q] == id; } while (dup);
+                rt[t * 2 * NU + s2] = id;
+                const float w = 0.05f + 0.2f * (rnd() & 0xffff) / 65536.0f;
+                memcpy(&rt[t * 2 * NU + NU + s2], &w, 4);
+                pairs[id][cnt[id]++] = t * NU + s2;
+            }
+        }
+        unsigned U = 0;
+        for (unsigned e = 0; e < E; e++) {
+            if (!cnt[e]) continue;
+            unsigned p0 = 0, p1 = 0;
+            for (unsigned q = 0; q < cnt[e]; q++) { if (q < 4) p0 |= pairs[e][q] << (8 * q); else p1 |= pairs[e][q] << (8 * (q - 4)); }
+            unsigned *te = tab + 4 + 4 * U++;
+            te[0] = e; te[1] = cnt[e]; te[2] = p0; te[3] = p1;
+        }
+        tab[0] = U;
+        arg(c, rt, by);
+        d = q8_0(M, K, &by); arg(c, d, by);
+        d = floats(T, 1.0f, &by); arg(c, d, by);
+        arg(c, tab, tby);
+        snprintf(c->what, sizeof c->what, "experts_down_grouped T=%u U=%u (twin)", T, U);
+    }
     // attention_split_list over a QSA-style key list, F32 and Q8 caches.
     const struct { unsigned hd, heads, kv, seq, n, splits; int q8, timed; } at[] = {
         {256, 16, 2, 240000, 2560, 20, 1, 1}, {256, 16, 2, 240000, 2560, 20, 0, 1}, {128, 8, 2, 5000, 700, 6, 1, 0}, {256, 16, 2, 3000, 37, 2, 0, 0}};
@@ -327,6 +426,39 @@ static void build_cases(void) {
         d = floats(kw[i].kv_dim, 2.0f, &by); arg(c, d, by);
         d = kv_q8(blocks, &by); arg(c, d, by);
         snprintf(c->what, sizeof c->what, "kv_cache_write_q8 kv_dim=%u", kw[i].kv_dim);
+    }
+    // The fused Qwen4 SSM step, decode (MODE 0), history (1) and ping-pong (2)
+    // verifies, with gn_flags bit 2: this tree's scan that loads ahead of use,
+    // which the reference ignores. Ring offsets 0-2, F32 and F16 weights.
+    const struct { unsigned mode, T, off, f16, per_head; int timed; } sf[] = {
+        {0, 1, 2, 0, 0, 1}, {2, 4, 1, 0, 0, 1}, {1, 3, 0, 1, 1, 0}, {0, 4, 0, 1, 0, 0}, {2, 8, 2, 0, 1, 0}};
+    for (unsigned i = 0; i < sizeof sf / sizeof sf[0]; i++) {
+        const unsigned G = 16, D = 128, H = 2 * G, DI = H * D, CC = 2 * G * D + DI, T = sf[i].T;
+        const size_t S = (size_t)H * D * D;
+        SsmFusedPush pc = {CC, 4, sf[i].f16, sf[i].off, H, DI, D, G, sf[i].f16, sf[i].f16, 2u | sf[i].per_head | 4u, T};
+        static const char *names[] = {"ssm_decode_fused", "ssm_decode_fused_history", "ssm_decode_fused_pp"};
+        Case *c = add(names[sf[i].mode], G, 1, 512, &pc, sizeof pc, sf[i].timed);
+        size_t by;
+        void *d = floats((size_t)T * CC, 1.0f, &by); arg(c, d, by);
+        d = sf[i].f16 ? f16s((size_t)CC * 4, &by) : floats((size_t)CC * 4, 0.5f, &by); arg(c, d, by);
+        d = floats((size_t)3 * CC, 1.0f, &by); arg(c, d, by);
+        d = sf[i].f16 ? f16s(H, &by) : floats(H, 0.5f, &by); arg(c, d, by);
+        d = floats((size_t)T * H, 1.0f, &by); arg(c, d, by);
+        d = floats((size_t)T * H, 1.0f, &by); arg(c, d, by);
+        d = sf[i].f16 ? f16s(H, &by) : floats(H, 0.5f, &by); arg(c, d, by);
+        d = floats(S, 0.1f, &by); arg(c, d, by);
+        d = floats((size_t)T * DI, 1.0f, &by); arg(c, d, by);
+        d = floats(sf[i].per_head ? DI : D, 1.0f, &by); arg(c, d, by);
+        d = guards((size_t)T * DI, &by); arg(c, d, by);
+        if (sf[i].mode == 2) {
+            d = guards(S, &by); arg(c, d, by);
+            d = guards((size_t)T * (3 * G * D + 2 * G), &by); arg(c, d, by);
+        }
+        if (sf[i].mode != 0)
+            for (int h = 0; h < 7; h++) { d = guards((size_t)3 * CC, &by); arg(c, d, by); }
+        if (sf[i].mode == 1)
+            for (int h = 0; h < 7; h++) { d = guards(S, &by); arg(c, d, by); }
+        snprintf(c->what, sizeof c->what, "%s T=%u off=%u%s", names[sf[i].mode], T, sf[i].off, sf[i].f16 ? " f16" : "");
     }
     // rms_norm: one block of 256 per token.
     const struct { unsigned N, T; int timed; } rn[] = {{2048, 1, 1}, {2048, 5, 0}, {8192, 2, 0}};
@@ -383,9 +515,9 @@ int main(int argc, char **argv) {
         const Case *c = &cases[i];
         unsigned char *a[MAX_ARGS], *b[MAX_ARGS], *d[MAX_ARGS];
         for (unsigned k = 0; k < c->nargs; k++) { a[k] = host(c->bytes[k]); b[k] = host(c->bytes[k]); d[k] = host(c->bytes[k]); }
-        run(&ref, c, a, 1);
-        run(&cur, c, b, 1);
-        run(&chk, c, d, 1);
+        run(&ref, c, a, 1, 0);
+        run(&cur, c, b, 1, 1);
+        run(&chk, c, d, 1, 1);
         for (unsigned k = 0; k < c->nargs; k++) {
             for (int v = 0; v < 2; v++) {
                 const unsigned char *x = v ? d[k] : b[k];
@@ -404,7 +536,7 @@ int main(int argc, char **argv) {
     printf("\nmicroseconds per launch, 400 back to back: reference -> this tree\n");
     for (unsigned i = 0; i < ncases; i++) {
         if (!cases[i].timed) continue;
-        const double a = run(&ref, &cases[i], NULL, 400), b = run(&cur, &cases[i], NULL, 400);
+        const double a = run(&ref, &cases[i], NULL, 400, 0), b = run(&cur, &cases[i], NULL, 400, 1);
         printf("  %-40s %8.2f -> %8.2f  (%.2fx)\n", cases[i].what, a, b, a / b);
     }
     return 0;
