@@ -181,8 +181,8 @@ jobs:
       - name: Build
         run: ./scripts/zig.sh build -Doptimize=${{ matrix.optimize }} -Dinstall-hot-bench=true
 
-      - name: Check CUDA and ROCm host code without a GPU
-        run: ./scripts/zig.sh build check-cuda check-rocm -Doptimize=${{ matrix.optimize }}
+      - name: Check CUDA, ROCm and Level Zero host code without a GPU
+        run: ./scripts/zig.sh build check-cuda check-rocm check-level_zero -Doptimize=${{ matrix.optimize }}
 
       - name: Exercise the installed CLI outside a checkout without a GPU
         run: bun tools/smoke_installed_cli.mjs --prefix zig-out

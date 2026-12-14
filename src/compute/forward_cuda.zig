@@ -2898,7 +2898,9 @@ pub const ForwardCuda = struct {
         // per token. The F32-activation matvecs they fall back to ran at about
         // half speed on the Arc Pro B70 (Qwen 3.5 9B server decode 52 vs 80
         // tok/s), so allocate it here. Without the memory, decode stays F32.
-        if (is_level_zero and self.batch == null) _ = self.ensureBatch(1) catch {};
+        if (is_level_zero and self.batch == null) {
+            if (self.ensureBatch(1)) |_| {} else |err| log.warn("Level Zero: no memory for decode's packed-Q8 scratch ({s}); decode uses the slower F32-activation matvecs", .{@errorName(err)});
+        }
         self.slot_decode_q8_allowed = prefill_policy.useSlotDecodeQ8(false, self.slotPrefillOptions());
         const cc = self.ssm_conv_slots orelse return;
         const ss = self.ssm_state_slots orelse return;
