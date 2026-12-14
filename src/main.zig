@@ -2446,7 +2446,18 @@ fn nativeRocmBudget(device: *const cuda_device_mod.CudaDevice) u64 {
 }
 
 fn acceleratorSingleSlot(cfg: @import("model/config.zig").ModelConfig, reduced_memory: bool) bool {
-    return reduced_memory or (cfg.architecture == .gemma and cfg.n_experts > 0) or cfg.architecture == .inkling2_loop or cfg.architecture == .qwen4;
+    return reduced_memory or (cfg.architecture == .gemma and cfg.n_experts > 0) or cfg.architecture == .inkling2_loop or
+        (cfg.architecture == .qwen4 and !qwen4SerialSlots());
+}
+
+/// Test-only: ZINC_QWEN4_SLOTS=serial lets Qwen4 serve --parallel N (2 to 8)
+/// request slots, each with its own state, decoded one after another (F32 KV,
+/// no drafting). It is no faster than one slot; it exists to check that slots
+/// keep their state apart and as the reference that batched multi-slot decode
+/// is compared against. Retire or repurpose it when batched serving lands.
+fn qwen4SerialSlots() bool {
+    const value = host_io.getenv("ZINC_QWEN4_SLOTS") orelse return false;
+    return std.mem.eql(u8, value, "serial");
 }
 
 fn runCudaServe(device: *cuda_device_mod.CudaDevice, initial_path: []const u8, config: Config, max_ctx: u32, allocator: std.mem.Allocator) !void {
