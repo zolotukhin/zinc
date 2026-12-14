@@ -1437,9 +1437,14 @@ const Q4RowViews = struct {
 
     fn rowView(base: *const CudaBuffer, r: u32, width: u32) !CudaBuffer {
         const bytes = @as(usize, width) * @sizeOf(f32);
-        return buffer.aliasBuffer(base, @as(usize, r) * bytes, bytes);
+        const view = try buffer.aliasBuffer(base, @as(usize, r) * bytes, bytes);
+        std.debug.assert(!view.owns_handle);
+        return view;
     }
 
+    /// Release the views. They never own device memory (`aliasBuffer` sets
+    /// `owns_handle = false`, asserted in `rowView`), so `freeBuffer` destroys
+    /// only each view's wrapper, which must still be released to not leak.
     fn deinit(self: *Q4RowViews) void {
         inline for (@typeInfo(Q4RowViews).@"struct".field_names) |f| buffer.freeBuffer(&@field(self, f));
     }
@@ -2855,6 +2860,10 @@ pub const ForwardCuda = struct {
         const b = try self.ensureBatch(B);
         try self.uploadEmbeddings(tokens, &b.hidden, .synced);
         const sc = try st.batchScratch(ctx, B);
+        // The views alias b and sc. Nothing later in the pass grows either
+        // (only MTP's paths ask ensureBatch for more rows, and slots run
+        // without MTP), so they stay valid until the pass ends.
+        std.debug.assert(b.t_cap >= B and sc.cap >= B);
         var views: [q4_max_slots]Q4RowViews = @splat(.{});
         defer for (&views) |*v| v.deinit();
         for (views[0..B], 0..) |*v, r| v.* = try Q4RowViews.init(b, sc, @intCast(r), d, st);
@@ -2898,14 +2907,16 @@ pub const ForwardCuda = struct {
                 try self.moeFfnBlockBatched(L, B, b);
             } else {
                 // Decode's per-token MoE block on each row. `row` is a
-                // non-owning view of b.hidden: freeing it releases only the
-                // view's wrapper, after its dispatches were recorded.
+                // non-owning view of b.hidden, so freeing it releases only
+                // the view's wrapper, after its dispatches were recorded;
+                // self.hidden is restored before that, on every exit.
                 const saved_hidden = self.hidden;
-                defer self.hidden = saved_hidden;
                 for (0..B) |r| {
                     var row = try buffer.aliasBuffer(&b.hidden, r * d.n_embd * @sizeOf(f32), d.n_embd * @sizeOf(f32));
+                    std.debug.assert(!row.owns_handle);
                     defer buffer.freeBuffer(&row);
                     self.hidden = row;
+                    defer self.hidden = saved_hidden;
                     try self.moeFfnBlock(L);
                 }
             }
