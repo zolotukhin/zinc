@@ -3400,6 +3400,7 @@ pub const ForwardCuda = struct {
     /// floats, odd ones `n_odd` (both multiples of 4). Unused slots repeat
     /// the first buffer; the kernel never touches them.
     fn zeroManyDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, group: *[16]*const CudaBuffer, count: u32, n_even: u32, n_odd: u32) void {
+        if (count == 0) return;
         for (count..group.len) |i| group[i] = group[0];
         const zp = ZeroManyPush{ .n_even = n_even, .n_odd = n_odd, .count = count };
         const blocks = @min(ceilDiv(@max(n_even, n_odd) / 4, 256), 1024);
@@ -9196,8 +9197,10 @@ pub const ForwardCuda = struct {
         const b = &self.batch.?;
         const cvt = F32ToF16Push{ .N = n };
         cmd.dispatch(&self.pipes.f32_to_f16, .{ ceilDiv(n, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ x, &b.act_f16 }, &cvt, @sizeOf(F32ToF16Push), 0);
-        // An up mix's F16 copy (act16_pre) is gone once act_f16 is rewritten.
+        // An up mix's F16 copy (act16_pre) and any split halves are gone
+        // once act_f16 is rewritten.
         self.act16_pre = null;
+        self.act16_split_src = 0;
         if (self.act16_scope) {
             self.act16_src = key;
             self.act16_n = n;
@@ -9282,7 +9285,9 @@ pub const ForwardCuda = struct {
         const presplit = self.act16_scope and self.act16_split_src == @intFromPtr(x.handle) and self.act16_n == n;
         if (!presplit) {
             cmd.dispatch(&self.pipes.f32_split_f16, .{ ceilDiv(n, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ x, &b.act_f16, &b.act_f16 }, &push, @sizeOf(SplitF16Push), 0);
+            // act_f16 now holds exactly x's halves.
             self.act16_pre = null;
+            self.act16_split_src = if (self.act16_scope) @intFromPtr(x.handle) else 0;
         }
         // The hi half is f32_to_f16's conversion of x (both round to nearest
         // even): later projections of x in the scope read it as is.
