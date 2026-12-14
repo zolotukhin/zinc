@@ -327,9 +327,9 @@ advertised capacity do not prove long-task quality.
 - [Agent context validation](ROCM_AGENT_CONTEXT.md) covers bounded prefill,
   long prompts, recovery and repository-task limits. Keep tool outputs and
   instructions small even when the model advertises a large native window.
-- [Native context and Q8 KV](ROCM_NATIVE_CONTEXT.md) documents opt-in
-  `ZINC_KV_CACHE=q8`, its model restrictions and single-slot requirement.
-  F32 KV remains the default.
+- [Native context and Q8 KV](ROCM_NATIVE_CONTEXT.md) documents the Q8 cache
+  that the Qwen models take past 131,072 tokens, `ZINC_KV_CACHE`, and the
+  hybrids' single-slot requirement. Shorter contexts keep F32 KV.
 - [Qwen3.8 MTP results](ROCM_MTP_0_17.md) record model-native drafting,
   controls and matched measurements. Eligible Qwen3.8 models with a NextN
   block use MTP in CLI and single-slot serving; `ZINC_MTP=0` disables it.

@@ -6,13 +6,15 @@ The 32K capacity in the earlier [coding trial](ROCM_AGENT_CONTEXT.md) was an
 explicit server/test setting. It was not the model's architectural limit or
 the largest capacity the engine could allocate.
 
-The opt-in ROCm Qwen cache format `ZINC_KV_CACHE=q8` stores 32 values with one
-FP32 scale in each 36-byte block. It changes the runtime KV representation;
-the GGUF file and weight quantization stay the same. F32 remains the default,
-except for Qwen4 contexts past 131,072 tokens, including its 262,144-token default.
-It supports a single request slot and head dimensions divisible by 32, on the
-Qwen 3.5 and 3.8 hybrids and on [Qwen4 35B-A3B](#qwen4-35b-a3b). CUDA hardware,
-other model families, and multi-slot Q8 serving are outside this validation.
+The ROCm Qwen cache format Q8 stores 32 values with one FP32 scale in each
+36-byte block. It changes the runtime KV representation; the GGUF file and
+weight quantization stay the same. Up to 131,072 tokens the cache is F32. Past
+that, one sequence or request slot of the Qwen 3.5, 3.6 and 3.8 hybrids and of
+[Qwen4 35B-A3B](#qwen4-35b-a3b) takes Q8 unless `ZINC_KV_CACHE` names a
+format: `f32` or `q8`. The hybrids' Q8 cache supports a single request slot, so
+their slots keep F32, and head dimensions must be divisible by 32. CUDA
+hardware, other model families, and multi-slot hybrid Q8 serving are outside
+this validation.
 
 Build the [ROCm backend](ROCM.md#build-from-source), then run on the GPU host:
 
@@ -81,7 +83,7 @@ Prompt scratch is bounded by `ZINC_PREFILL_CHUNK`, defaulting to 4,096.
 
 | Setting              | Default         | Effect                                                                                                      |
 | -------------------- | --------------- | ----------------------------------------------------------------------------------------------------------- |
-| `ZINC_KV_CACHE`      | `f32`           | `q8` enables the compressed ROCm Qwen cache                                                                 |
+| `ZINC_KV_CACHE`      | by context      | `f32` or `q8` chooses the cache; unset, Q8 past 131,072 tokens                                              |
 | `ZINC_Q8_ATTN_BLAS`  | `1`             | Set `0` to compare scalar Q8 prefill                                                                        |
 | `ZINC_Q8_ATTN_F16`   | `0`             | Set `1` for FP16 matrix inputs and probabilities; scores, online-softmax state and accumulation remain FP32 |
 | `ZINC_PREFILL_CHUNK` | `4096`          | Bounds prompt scratch; larger chunks use more VRAM                                                          |

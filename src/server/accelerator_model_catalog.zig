@@ -152,15 +152,15 @@ pub const Inventory = struct {
         var reduced_memory = false;
         if (known) |model| {
             if (budget.backend) |backend| {
-                if (budget.bytes >= catalog.rocm_16gb_board_min_bytes) {
-                    entry.preferred_context_length = catalog.rocm16GbContext(model.*, budget.profile, backend);
-                    reduced_memory = entry.preferred_context_length != null;
-                }
-                // A switch to a model with its own native default (Qwen4's
-                // 64K) uses it rather than the startup model's context, on
-                // both native runtimes, as `nativeDefaultContextFor` does.
-                if (entry.preferred_context_length == null and (backend == .rocm or backend == .cuda))
-                    entry.preferred_context_length = catalog.nativeDefaultContext(model.*);
+                // A switch to a model with its own ROCm default (Qwen4's
+                // 262,144) uses it rather than the startup model's context,
+                // as `nativeDefaultContextFor` does; the server fits it to the
+                // card at load (main.zig fittedServePlan), down to the
+                // reduced-memory path's tested 2,048 tokens. Without one, that
+                // path keeps its tested context.
+                const reduced_context = if (budget.bytes >= catalog.rocm_16gb_board_min_bytes) catalog.rocm16GbContext(model.*, budget.profile, backend) else null;
+                reduced_memory = reduced_context != null;
+                entry.preferred_context_length = catalog.nativeDefaultContext(model.*, backend) orelse reduced_context;
             }
         }
         entry.required_vram_bytes = if (reduced_memory)
@@ -395,10 +395,10 @@ test "a native switch to Qwen4 uses its own 256K default context" {
     try std.testing.expectEqual(@as(?u32, 262144), entry.preferred_context_length);
     try std.testing.expect(entry.fits_current_gpu and entry.supported_on_current_gpu);
     try std.testing.expectEqual(@as(?u32, null), inventory.find(other.id).?.preferred_context_length);
-    // The CUDA runtime applies the same default (`nativeDefaultContextFor`).
+    // CUDA keeps its 2,048-token default (`nativeDefaultContextFor`).
     var cuda = try Inventory.collect(allocator, path, .{ .bytes = board.bytes, .profile = "nvidia-cuda", .backend = .cuda }, false);
     defer cuda.deinit();
-    try std.testing.expectEqual(@as(?u32, 262144), cuda.find(qwen4.id).?.preferred_context_length);
+    try std.testing.expectEqual(@as(?u32, null), cuda.find(qwen4.id).?.preferred_context_length);
     var vulkan = try Inventory.collect(allocator, path, .{ .bytes = board.bytes, .profile = board.profile, .backend = .vulkan }, false);
     defer vulkan.deinit();
     try std.testing.expect(!vulkan.find(qwen4.id).?.supported_on_current_gpu);
