@@ -192,9 +192,8 @@ download is 34.9 GB.
   asks for 2 to 8 slots. These share 262,144 tokens of Q8 cache, what one
   default slot holds: each slot gets the share rounded down to 4,096, which
   is 131,072 tokens at N = 2, 65,536 at 4 and 32,768 at 8.
-  `ZINC_KV_CACHE=f32` gives them the F32 cache instead, which decodes about
-  2% faster but holds 98,304 tokens in all: 49,152 at N = 2, 24,576 at 4
-  and 12,288 at 8. `-c` sets a smaller context per slot; a larger one is
+  `ZINC_KV_CACHE=f32` gives them the F32 cache instead, which holds
+  98,304 tokens in all: 49,152 at N = 2, 24,576 at 4 and 12,288 at 8. `-c` sets a smaller context per slot; a larger one is
   refused with the largest that fits. The slots decode together in one
   pass, and each request gets the tokens it would get alone at the same
   context and cache format, bit for bit. They decode greedily, without
@@ -209,11 +208,12 @@ download is 34.9 GB.
   included. With every slot nearly full at once (four prompts of 56K to 62K
   tokens, or eight of 28K to 31K), they reach at most 31.5 GiB of 31.9, as
   the F16 weight cache fills, and log no allocation outside it and no
-  scratch fallback. Eight 256-token replies decode at 337.0 tok/s in total after
-  51-token prompts, against 120.1 for one request alone, and at 292.5
-  against 114.4 after 4,351-token prompts. F32 slots decode 2 to 5% faster
-  (354.0 and 300.0). Each request is slower (42.1 tok/s at N = 8), so one
-  user is better served by one slot.
+  scratch fallback. On main `599388f3`, eight 256-token replies decode at
+  367.5 tok/s in total after 51-token prompts, against 123.1 for one request
+  alone, and at 360.2 against 117.6 after 4,351-token prompts. F32 slots
+  decode no faster (368.1 and 353.4). Each request is slower (45.9 tok/s at
+  N = 8), and one request alone drafts (162.0 and 180.7 tok/s), so one user
+  is better served by one slot.
   `ZINC_QWEN4_SLOTS=serial` decodes the slots one after another, the
   reference `tools/validate_rocm_qwen4_slots.mjs` checks the pass against.
   Past 2,051 tokens the attention layers switch to QSA sparse attention,
