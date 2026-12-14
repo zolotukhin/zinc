@@ -199,13 +199,13 @@ come from the [Qwen4 guide](docs/ROCM.md#qwen4-35b-a3b).
 `--parallel 2` to `8` serves that many requests together. The slots share the
 262,144 tokens of Q8 KV cache that one request gets alone, so at
 `--parallel 8` each slot holds 32,768 tokens, and each request gets the greedy
-reply it would get alone. Measured on main `599388f3` (2026-12-14), with
+reply it would get alone. Measured on main `d1f4eea1` (2026-12-14), with
 256-token replies, in decode tok/s:
 
 | Prompt       | 8 at once, total | Each of the 8 | One alone, drafting off | One alone, drafting on |
 | :----------- | ---------------: | ------------: | ----------------------: | ---------------------: |
-| 51 tokens    |            367.5 |          45.9 |                   123.1 |                  162.0 |
-| 4,351 tokens |            360.2 |          45.0 |                   117.6 |                  180.7 |
+| 51 tokens    |            443.7 |          55.5 |                   124.5 |                  173.8 |
+| 4,351 tokens |            436.0 |          54.5 |                   119.8 |                  197.1 |
 
 Request slots decode greedily and do not draft, so one user, or a client
 that samples, is better served by `--parallel 1`.
