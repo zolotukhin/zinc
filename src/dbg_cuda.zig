@@ -2651,14 +2651,27 @@ fn applySpecVerifyEnv(fwd: *Engine) void {
 /// prefillBatchedSlot + decodeBatch) instead of the CLI path (prefillBatched +
 /// decodeStep). `ctx_len` 0 sizes the context to the prompt and generation.
 /// CTXTRACE_LOGITS=prefix writes every step's logits to prefix.<step>.
+/// CTXTRACE_FORCE=<ids|@file> feeds those tokens instead of the argmax
+/// (teacher forcing, one decode step per token after the first) and scores
+/// each: the negative log-likelihood of the forced token, its rank, and the
+/// NLL capped at the 20th-largest logit, the most a top-20 report can show.
+/// Scores read the logits as sampling does: scaled by the model's
+/// `logit_scale`, then soft-capped at `final_logit_softcapping`.
 fn contextTraceMode(allocator: std.mem.Allocator, ids_arg: []const u8, ngen: u32, model_path: []const u8, ctx_len: u32, slot: bool) !void {
     const ids = try parseIdList(allocator, ids_arg);
     defer allocator.free(ids);
+    const forced: ?[]u32 = if (host_io.getenv("CTXTRACE_FORCE")) |f| try parseIdList(allocator, f) else null;
+    defer if (forced) |f| allocator.free(f);
+    if (forced) |f| if (f.len == 0) return error.TokenIdsRequired;
+    const steps: u32 = if (forced) |f| @intCast(f.len - 1) else ngen;
+    var score = TraceScore{};
     var dev = try device.CudaDevice.initBest(allocator);
     defer dev.deinit();
     var model = try loader.Model.load(allocator, dev.ctx, model_path);
     defer model.deinit();
-    const need: u32 = @intCast(ids.len + ngen + 1);
+    score.scale = model.config.logit_scale;
+    score.softcap = model.config.final_logit_softcapping;
+    const need: u32 = @intCast(ids.len + steps + 1);
     const max_ctx = if (ctx_len != 0) ctx_len else need;
     if (max_ctx < need) return error.ContextLengthExceeded;
     var fwd = try Engine.init(allocator, &model, max_ctx);
@@ -2666,7 +2679,7 @@ fn contextTraceMode(allocator: std.mem.Allocator, ids_arg: []const u8, ngen: u32
     const shim = @import("cuda/c.zig").shim;
     const gib = 1024.0 * 1024.0 * 1024.0;
     std.debug.print("CTXTRACE ctx={d} prompt={d} ngen={d} path={s} free_after_init={d:.2} GiB\n", .{
-        max_ctx, ids.len, ngen, if (slot) "slot" else "cli", @as(f64, @floatFromInt(shim.cuda_free_memory(dev.ctx))) / gib,
+        max_ctx, ids.len, steps, if (slot) "slot" else "cli", @as(f64, @floatFromInt(shim.cuda_free_memory(dev.ctx))) / gib,
     });
     if (slot) try fwd.allocSlots(1, max_ctx);
     const logits = try allocator.alloc(f32, fwd.vocab());
@@ -2680,6 +2693,7 @@ fn contextTraceMode(allocator: std.mem.Allocator, ids_arg: []const u8, ngen: u32
     const prefill_ns = timer.read();
     fwd.readLogits(logits);
     try traceStep(allocator, 0, @intCast(ids.len - 1), tok, logits, dump);
+    if (forced) |f| score.add(0, f[0], logits);
     std.debug.print("CTXTRACE prefill {d:.1} ms {d:.1} tok/s free={d:.2} GiB\n", .{
         @as(f64, @floatFromInt(prefill_ns)) / 1e6,
         @as(f64, @floatFromInt(ids.len)) / (@as(f64, @floatFromInt(prefill_ns)) / 1e9),
@@ -2687,8 +2701,9 @@ fn contextTraceMode(allocator: std.mem.Allocator, ids_arg: []const u8, ngen: u32
     });
     timer = try host_io.Timer.start();
     var step: u32 = 1;
-    while (step <= ngen) : (step += 1) {
+    while (step <= steps) : (step += 1) {
         const pos: u32 = @intCast(ids.len + step - 1);
+        if (forced) |f| tok = f[step - 1];
         if (slot) {
             var out = [1]u32{0};
             try fwd.decodeBatch(&.{tok}, &.{pos}, &.{0}, &out);
@@ -2698,12 +2713,60 @@ fn contextTraceMode(allocator: std.mem.Allocator, ids_arg: []const u8, ngen: u32
         }
         fwd.readLogits(logits);
         try traceStep(allocator, step, pos, tok, logits, dump);
+        if (forced) |f| score.add(step, f[step], logits);
     }
     const decode_ns = timer.read();
-    if (ngen > 0) std.debug.print("CTXTRACE decode {d} tokens {d:.2} tok/s (includes per-step logits readback)\n", .{
-        ngen, @as(f64, @floatFromInt(ngen)) / (@as(f64, @floatFromInt(decode_ns)) / 1e9),
+    if (steps > 0) std.debug.print("CTXTRACE decode {d} tokens {d:.2} tok/s (includes per-step logits readback)\n", .{
+        steps, @as(f64, @floatFromInt(steps)) / (@as(f64, @floatFromInt(decode_ns)) / 1e9),
+    });
+    if (score.n > 0) std.debug.print("CTXTRACE forced n={d} mean_nll={d:.4} mean_capped_nll={d:.4} top1={d}/{d}\n", .{
+        score.n, score.nll / @as(f64, @floatFromInt(score.n)), score.capped / @as(f64, @floatFromInt(score.n)), score.top1, score.n,
     });
 }
+
+/// Teacher-forced scores of `contextTraceMode`.
+const TraceScore = struct {
+    n: u32 = 0,
+    nll: f64 = 0,
+    capped: f64 = 0,
+    top1: u32 = 0,
+    scale: f32 = 0,
+    softcap: f32 = 0,
+
+    fn adjusted(self: *const TraceScore, raw: f32) f64 {
+        const scale: f64 = self.scale;
+        const cap: f64 = self.softcap;
+        const x: f64 = if (scale > 0) raw * scale else raw;
+        return if (cap > 0) cap * std.math.tanh(x / cap) else x;
+    }
+
+    fn add(self: *TraceScore, step: u32, want: u32, logits: []const f32) void {
+        var max: f64 = -std.math.inf(f64);
+        for (logits) |v| max = @max(max, self.adjusted(v));
+        var sum: f64 = 0;
+        for (logits) |v| sum += @exp(self.adjusted(v) - max);
+        const lse = @log(sum) + max;
+        // The 20 largest logits, descending, and the forced token's rank.
+        var top: [20]f64 = @splat(-std.math.inf(f64));
+        const w = self.adjusted(logits[want]);
+        var rank: u32 = 0;
+        for (logits) |raw| {
+            const v = self.adjusted(raw);
+            if (v > w) rank += 1;
+            if (v <= top[top.len - 1]) continue;
+            var j: usize = top.len - 1;
+            while (j > 0 and top[j - 1] < v) : (j -= 1) top[j] = top[j - 1];
+            top[j] = v;
+        }
+        const nll = lse - w;
+        const capped = if (rank < top.len) nll else lse - top[top.len - 1];
+        self.n += 1;
+        self.nll += nll;
+        self.capped += capped;
+        if (rank == 0) self.top1 += 1;
+        std.debug.print("CTXTRACE score step={d} want={d} rank={d} nll={d:.4}\n", .{ step, want, rank, nll });
+    }
+};
 
 fn traceStep(allocator: std.mem.Allocator, step: u32, pos: u32, tok: u32, logits: []const f32, dump: ?[]const u8) !void {
     var h = std.hash.Fnv1a_64.init();
