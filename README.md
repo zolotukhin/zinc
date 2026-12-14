@@ -71,6 +71,16 @@ at `http://127.0.0.1:9090/v1` together. Use `zinc serve` instead for the API
 alone. Setting up through a terminal agent? Follow the
 [headless install and verification steps](https://zolotukhin.ai/zinc/docs/getting-started/#install-with-a-terminal-agent).
 
+Any OpenAI-compatible app can use the API while ZINC is serving
+([API guide](https://zolotukhin.ai/zinc/docs/api/)); for agent harnesses, see
+[Connect harnesses](#connect-harnesses). To run one prompt from the terminal
+instead:
+
+```bash
+zinc --model-id inkling-2-mini-q4-0 --context 4096 \
+  --chat --prompt "Explain a ring buffer." -n 512
+```
+
 ## Pick a model
 
 | Your card                     | Model                                       | Tested context | Guide                                                                                     |
@@ -270,22 +280,12 @@ and [GitHub Releases](https://github.com/zolotukhin/zinc/releases).
 The [hardware guide](https://zolotukhin.ai/zinc/docs/hardware-requirements/)
 lists validated cards, operating systems, drivers and current limitations.
 
-## Connect your tools
+## Connect harnesses
 
-Any OpenAI-compatible app can use `http://127.0.0.1:9090/v1` while ZINC is
-serving ([API guide](https://zolotukhin.ai/zinc/docs/api/)). Setup guides:
-
-- [OpenClaw](https://zolotukhin.ai/zinc/docs/openclaw/)
-- [OpenCode](https://zolotukhin.ai/zinc/docs/opencode/)
-- [Hermes Agent](https://zolotukhin.ai/zinc/docs/hermes/)
-- [Pi](https://zolotukhin.ai/zinc/docs/pi/)
-
-To run one prompt from the terminal instead:
-
-```bash
-zinc --model-id inkling-2-mini-q4-0 --context 4096 \
-  --chat --prompt "Explain a ring buffer." -n 512
-```
+- [Configure OpenClaw](https://zolotukhin.ai/zinc/docs/openclaw/)
+- [Configure OpenCode](https://zolotukhin.ai/zinc/docs/opencode/)
+- [Configure Hermes Agent](https://zolotukhin.ai/zinc/docs/hermes/)
+- [Configure Pi](https://zolotukhin.ai/zinc/docs/pi/)
 
 ## Build from source
 
