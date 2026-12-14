@@ -60,11 +60,12 @@ pub const hybrid_prefill_chunk: u32 = 4096;
 
 /// The hybrid Qwen forward's chunk with host-resident input embeddings (the
 /// reduced-memory placement), which also skips the F16 weight staging buffer.
+pub const hybrid_host_embedding_chunk: u32 = 224;
+
 /// Draft rows and verify-logit rows of the hybrid forward's MTP state
 /// (forward_cuda.zig mtp_qwen3_max_draft and mtp_max_verify).
 pub const hybrid_mtp_draft_rows: u64 = 3;
 pub const hybrid_mtp_verify_rows: u64 = 64;
-pub const hybrid_host_embedding_chunk: u32 = 224;
 
 /// Architectures whose forward scratch `estimate` models, and so whose
 /// default context `fitContext` can size: the hybrid Qwen forward without
