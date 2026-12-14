@@ -17360,10 +17360,16 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_score_lanes(const fl
 // for 16 tokens. Each query value is split into F16 high and low halves, both
 // multiplied with the F16 pooled keys and accumulated in F32, so a score keeps
 // F32 accuracy (the selection must not drift from the scalar kernel's).
-// heads <= 4. grid = (ceil(blocks of the last row / 128), ceil(rows / 16)), block 256.
+// heads <= 4. grid = (ceil(blocks of the last row / 128), ceil(rows / 16)), block 256;
+// for the _k8 form, 1,024 blocks a workgroup: ceil(blocks / 1024).
 struct QsaScoreWmmaPush { unsigned t0, base, heads, stride, kpool, n_top; float scale; unsigned rows; };
 #if defined(ZINC_ROCM) && !defined(ZINC_INTEL) // gfx12 WMMA: not built for Intel
-extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_score_wmma(const float* __restrict__ q, const half* __restrict__ pooled, float* __restrict__ scores, QsaScoreWmmaPush pc) {
+// KG = key groups per wave: a block scores 128 * KG blocks. With KG > 1 the
+// query tile staged in LDS serves KG times as many keys; every (key, token,
+// head) WMMA chain and the per-head relu sum are the KG = 1 kernel's, so the
+// scores are bit for bit the same.
+template <unsigned KG>
+__device__ __forceinline__ void zinc_qsa_score_wmma(const float* __restrict__ q, const half* __restrict__ pooled, float* __restrict__ scores, const QsaScoreWmmaPush& pc) {
     typedef _Float16 h8 __attribute__((ext_vector_type(8)));
     typedef float f8 __attribute__((ext_vector_type(8)));
     constexpr unsigned QS = 136u; // halves per token row: 128 + 8 keeps b128 reads conflict-free
@@ -17371,49 +17377,76 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_score_wmma(const flo
     const unsigned tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5, c = lane & 15u, hh = lane >> 4;
     const unsigned tl0 = blockIdx.y * 16u, tn = min(16u, pc.rows - tl0);
     const unsigned nv_last = (pc.base + pc.t0 + tl0 + tn) / pc.kpool;
-    const unsigned gb = blockIdx.x * 128u;
+    const unsigned gb = blockIdx.x * 128u * KG;
     if (nv_last <= pc.n_top || gb >= nv_last) return;
     const unsigned hd = pc.heads * 128u;
-    for (unsigned i = tid; i < 16u * hd; i += 256u) {
-        const unsigned tok = i / hd, rem = i - tok * hd, h = rem >> 7, d = rem & 127u;
-        const float x = tok < tn ? q[(size_t)(pc.t0 + tl0 + tok) * hd + rem] : 0.0f;
-        const _Float16 hi = (_Float16)x;
-        qs[(h * 16u + tok) * QS + d] = hi;
-        qs[((4u + h) * 16u + tok) * QS + d] = (_Float16)(x - (float)hi);
+    if constexpr (KG == 1u) {
+        for (unsigned i = tid; i < 16u * hd; i += 256u) {
+            const unsigned tok = i / hd, rem = i - tok * hd, h = rem >> 7, d = rem & 127u;
+            const float x = tok < tn ? q[(size_t)(pc.t0 + tl0 + tok) * hd + rem] : 0.0f;
+            const _Float16 hi = (_Float16)x;
+            qs[(h * 16u + tok) * QS + d] = hi;
+            qs[((4u + h) * 16u + tok) * QS + d] = (_Float16)(x - (float)hi);
+        }
+    } else {
+        // The same values without a division: thread tid stages dimension
+        // tid & 127 of tile rows (tid >> 7) + 2 j, row tok * heads + h.
+        const unsigned d = tid & 127u;
+        unsigned tok = 0u, h = tid >> 7;
+        while (h >= pc.heads) { h -= pc.heads; ++tok; }
+        for (; tok < 16u;) {
+            const float x = tok < tn ? q[(size_t)(pc.t0 + tl0 + tok) * hd + h * 128u + d] : 0.0f;
+            const _Float16 hi = (_Float16)x;
+            qs[(h * 16u + tok) * QS + d] = hi;
+            qs[((4u + h) * 16u + tok) * QS + d] = (_Float16)(x - (float)hi);
+            h += 2u;
+            while (h >= pc.heads) { h -= pc.heads; ++tok; }
+        }
     }
     __syncthreads();
-    const unsigned g0 = gb + wave * 16u;
-    if (g0 >= nv_last) return;
-    h8 a[8];
-    {
-        const unsigned g = g0 + c;
-        const _Float16* kp = (const _Float16*)pooled + (size_t)(g < nv_last ? g : 0u) * 128u + 8u * hh;
+#pragma unroll 1
+    for (unsigned kg = 0u; kg < KG; ++kg) {
+        const unsigned g0 = gb + (kg * 8u + wave) * 16u;
+        if (g0 >= nv_last) return;
+        h8 a[8];
+        {
+            const unsigned g = g0 + c;
+            const _Float16* kp = (const _Float16*)pooled + (size_t)(g < nv_last ? g : 0u) * 128u + 8u * hh;
 #pragma unroll
-        for (unsigned s = 0; s < 8u; ++s) a[s] = g < nv_last ? *(const h8*)(kp + 16u * s) : (h8){};
-    }
-    f8 total = {};
-    for (unsigned h = 0; h < pc.heads; ++h) {
-        f8 acc = {};
-        const _Float16* bh = qs + (h * 16u + c) * QS + 8u * hh;
-        const _Float16* bl = qs + ((4u + h) * 16u + c) * QS + 8u * hh;
-#pragma unroll
-        for (unsigned s = 0; s < 8u; ++s) {
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a[s], *(const h8*)(bh + 16u * s), acc);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a[s], *(const h8*)(bl + 16u * s), acc);
+            for (unsigned s = 0; s < 8u; ++s) a[s] = g < nv_last ? *(const h8*)(kp + 16u * s) : (h8){};
         }
+        f8 total = {};
+        for (unsigned h = 0; h < pc.heads; ++h) {
+            f8 acc = {};
+            const _Float16* bh = qs + (h * 16u + c) * QS + 8u * hh;
+            const _Float16* bl = qs + ((4u + h) * 16u + c) * QS + 8u * hh;
 #pragma unroll
-        for (unsigned e = 0; e < 8u; ++e) total[e] += fmaxf(acc[e], 0.0f);
+            for (unsigned s = 0; s < 8u; ++s) {
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a[s], *(const h8*)(bh + 16u * s), acc);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a[s], *(const h8*)(bl + 16u * s), acc);
+            }
+#pragma unroll
+            for (unsigned e = 0; e < 8u; ++e) total[e] += fmaxf(acc[e], 0.0f);
+        }
+        // Lane (c, hh) holds token c's scores of blocks g0 + 8 hh + e. Every
+        // lane stays for the next group's WMMAs, which need the whole wave.
+        const unsigned tl = tl0 + c, nv = (pc.base + pc.t0 + tl + 1u) / pc.kpool;
+        if (c < tn && nv > pc.n_top) {
+            float* row = scores + (size_t)tl * pc.stride + g0 + 8u * hh;
+#pragma unroll
+            for (unsigned e = 0; e < 8u; ++e) if (g0 + 8u * hh + e < nv) row[e] = total[e] * pc.scale;
+        }
     }
-    // Lane (c, hh) holds token c's scores of blocks g0 + 8 hh + e.
-    if (c >= tn) return;
-    const unsigned tl = tl0 + c, nv = (pc.base + pc.t0 + tl + 1u) / pc.kpool;
-    if (nv <= pc.n_top) return;
-    float* row = scores + (size_t)tl * pc.stride + g0 + 8u * hh;
-#pragma unroll
-    for (unsigned e = 0; e < 8u; ++e) if (g0 + 8u * hh + e < nv) row[e] = total[e] * pc.scale;
+}
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_score_wmma(const float* __restrict__ q, const half* __restrict__ pooled, float* __restrict__ scores, QsaScoreWmmaPush pc) {
+    zinc_qsa_score_wmma<1u>(q, pooled, scores, pc);
+}
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_score_wmma_k8(const float* __restrict__ q, const half* __restrict__ pooled, float* __restrict__ scores, QsaScoreWmmaPush pc) {
+    zinc_qsa_score_wmma<8u>(q, pooled, scores, pc);
 }
 #elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
 extern "C" __global__ void qwen4_qsa_score_wmma() {}
+extern "C" __global__ void qwen4_qsa_score_wmma_k8() {}
 #endif
 
 // Exclusive prefix sum of one value per thread over a 256-thread block; also

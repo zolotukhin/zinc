@@ -160,6 +160,7 @@ const Pipes = struct {
     bf16_pair: CudaPipeline,
     qsa_q_store: CudaPipeline,
     qsa_score_wmma: CudaPipeline,
+    qsa_score_wmma_k8: CudaPipeline,
     qsa_score_lanes: CudaPipeline,
     qsa_tile_list: CudaPipeline,
     qsa_attention: CudaPipeline,
@@ -500,6 +501,7 @@ pub const State = struct {
             .bf16_pair = try guard.createPipeline(src, "dmmv_bf16_pair"),
             .qsa_q_store = try guard.createPipeline(src, "qwen4_qsa_q_store"),
             .qsa_score_wmma = try guard.createPipeline(src, "qwen4_qsa_score_wmma"),
+            .qsa_score_wmma_k8 = try guard.createPipeline(src, "qwen4_qsa_score_wmma_k8"),
             .qsa_score_lanes = try guard.createPipeline(src, "qwen4_qsa_score_lanes"),
             .qsa_tile_list = try guard.createPipeline(src, "qwen4_qsa_tile_list"),
             .qsa_attention = try guard.createPipeline(src, if (!qsa_direct) "qwen4_qsa_attention" else if (kv_q8) "qwen4_qsa_attention_q8kv" else "qwen4_qsa_attention_f32kv"),
@@ -789,7 +791,10 @@ pub const State = struct {
             const lanes_groups = if (is_rocm and rows < 16) qsaLanesGroups(rows, blocks) else null;
             if (is_rocm and rows >= 16 and envOn("ZINC_QSA_SCORE_WMMA")) {
                 const sp = QsaScoreWmmaPush{ .t0 = t0, .base = base, .heads = qsa.heads, .stride = qsa.max_blocks, .kpool = qsa.kpool, .n_top = qsa.n_top, .scale = scale, .rows = rows };
-                cmd.dispatch(&self.pipes.qsa_score_wmma, .{ ceilDiv(blocks, 128), ceilDiv(rows, 16), 1 }, .{ 256, 1, 1 }, &.{ &qsa.q, &ql.pooled, &qsa.scores }, &sp, @sizeOf(QsaScoreWmmaPush), 0);
+                // _k8: each workgroup stages its 16 tokens' queries once for
+                // 1,024 key blocks instead of 128; the scores are the same.
+                const k8 = envOn("ZINC_QSA_SCORE_K8");
+                cmd.dispatch(if (k8) &self.pipes.qsa_score_wmma_k8 else &self.pipes.qsa_score_wmma, .{ ceilDiv(blocks, if (k8) 1024 else 128), ceilDiv(rows, 16), 1 }, .{ 256, 1, 1 }, &.{ &qsa.q, &ql.pooled, &qsa.scores }, &sp, @sizeOf(QsaScoreWmmaPush), 0);
             } else if (lanes_groups != null and envOn("ZINC_QSA_SCORE_LANES")) {
                 const sp = QsaScoreLanesPush{ .t0 = t0, .base = base, .heads = qsa.heads, .stride = qsa.max_blocks, .kpool = qsa.kpool, .n_top = qsa.n_top, .scale = scale, .rows = rows };
                 cmd.dispatch(&self.pipes.qsa_score_lanes, .{ ceilDiv(blocks, 256), lanes_groups.?, 1 }, .{ 256, 1, 1 }, &.{ &qsa.q, &ql.pooled, &qsa.scores }, &sp, @sizeOf(QsaScoreLanesPush), 0);
