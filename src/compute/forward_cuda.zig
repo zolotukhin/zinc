@@ -147,6 +147,18 @@ const SsmDecodeFusedPush = extern struct {
     gn_flags: u32,
     n_tok: u32,
 };
+/// ssm_decode_fused_rows' push (byte-match kernels.cu): decode's push for the
+/// layer, then where each row's slot keeps its state, in floats per slot, and
+/// each row's slot and conv offset.
+const SsmDecodeRowsPush = extern struct {
+    base: SsmDecodeFusedPush,
+    conv_stride: u32,
+    state_stride: u32,
+    slot: [ssm_rows_max]u32,
+    offset: [ssm_rows_max]u32,
+};
+/// ZINC_SSM_ROWS_MAX in kernels.cu.
+const ssm_rows_max = 8;
 
 /// Most tokens one ssm_decode_fused launch scans (a speculative verify). Its
 /// 16 blocks scan one token after another, so prefill keeps the wide kernels.
@@ -643,6 +655,7 @@ const Pipelines = struct {
     ssm_conv1d: CudaPipeline,
     ssm_conv1d_prepare: CudaPipeline,
     ssm_decode_fused: CudaPipeline, // Qwen4: conv1d_prepare + delta-net + gated norm, a few tokens
+    ssm_decode_fused_rows: CudaPipeline, // Qwen4's slot rows: ssm_decode_fused for every row in one launch
     ssm_decode_fused_history: CudaPipeline, // ... keeping each verify row's state
     ssm_delta_net: CudaPipeline,
     ssm_delta_net_prepare: CudaPipeline, // normalize Q/K + activate gate/beta once per token/head
@@ -2039,6 +2052,7 @@ pub const ForwardCuda = struct {
         pipes.ssm_conv1d = try init_guard.createPipeline(src.ptr, "ssm_conv1d");
         pipes.ssm_conv1d_prepare = try init_guard.createPipeline(src.ptr, "ssm_conv1d_prepare");
         pipes.ssm_decode_fused = try init_guard.createPipeline(src.ptr, "ssm_decode_fused");
+        pipes.ssm_decode_fused_rows = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_rows");
         pipes.ssm_decode_fused_history = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_history");
         pipes.ssm_delta_net = try init_guard.createPipeline(src.ptr, "ssm_delta_net");
         pipes.ssm_delta_net_prepare = try init_guard.createPipeline(src.ptr, "ssm_delta_net_prepare");
@@ -5315,11 +5329,11 @@ pub const ForwardCuda = struct {
             // Qwen4 slot rows: each row's SSM step is decode's, on its own
             // slot's state, advancing that slot's conv offset.
             std.debug.assert(T == self.q4_rows.len);
-            for (self.q4_rows, self.q4_row_views) |row, *v| {
+            if (!self.ssmRowsDispatch(&cmd, L, b)) for (self.q4_rows, self.q4_row_views) |row, *v| {
                 self.selectQ4Slot(row.slot);
                 self.ssmDecodeFusedDispatch(&cmd, L, &v.qkv, &v.alpha, &v.beta, &v.z, &v.ssm_gn);
                 self.conv_off[L] = (self.conv_off[L] + 1) % (d.d_conv - 1);
-            }
+            };
             self.mixerOutPrefill(&cmd, wout, &b.ssm_gn, b, d.d_inner, T);
             self.blockOutputPrefill(&cmd, T, b);
             self.submit(cmd);
@@ -8120,6 +8134,60 @@ pub const ForwardCuda = struct {
             .n_tok = 1,
         };
         cmd.dispatch(&self.pipes.ssm_decode_fused, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &.{ qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, alpha, beta, &wa.gpu_buffer, &self.ssm_state[L], z, &wnorm.gpu_buffer, out }, &fp, @sizeOf(SsmDecodeFusedPush), 0);
+    }
+
+    /// Qwen4's slot rows: every row's SSM step for layer `L` in one launch
+    /// (ssm_decode_fused_rows), each on its own slot's conv ring and
+    /// recurrent state, advancing that slot's conv offset. The rows' slots
+    /// must differ, since their steps run side by side; returns false, having
+    /// recorded nothing, when they do not or ZINC_SSM_ROWS=0, and the caller
+    /// runs the rows one by one.
+    fn ssmRowsDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, b: *BatchScratch) bool {
+        const d = self.d;
+        const s = self.q4_slots.?;
+        const rows = self.q4_rows;
+        if (rows.len > ssm_rows_max or !envFlag("ZINC_SSM_ROWS", true)) return false;
+        var seen: u32 = 0;
+        for (rows) |row| {
+            const bit = @as(u32, 1) << @intCast(row.slot);
+            if (seen & bit != 0) return false;
+            seen |= bit;
+        }
+        const wconv = self.layer(L, "ssm_conv1d.weight");
+        const wdt = self.layer(L, "ssm_dt.bias");
+        const wa = self.layer(L, "ssm_a");
+        const wnorm = self.layer(L, "ssm_norm.weight");
+        var push = SsmDecodeRowsPush{
+            .base = .{
+                .conv_channels = d.conv_channels,
+                .d_conv = d.d_conv,
+                .kernel_is_f16 = boolU32(wconv.info.type_ == .f16),
+                .state_offset = 0,
+                .dt_rank = d.dt_rank,
+                .d_inner = d.d_inner,
+                .d_state = d.d_state,
+                .n_group = d.n_group,
+                .ssm_a_is_f16 = boolU32(wa.info.type_ == .f16),
+                .dt_bias_is_f16 = boolU32(wdt.info.type_ == .f16),
+                .gn_flags = self.gatedNormFlags(wnorm),
+                .n_tok = 1,
+            },
+            .conv_stride = d.conv_state_len,
+            .state_stride = d.ssm_state_len,
+            .slot = @splat(0),
+            .offset = @splat(0),
+        };
+        for (rows, 0..) |row, r| {
+            // The active slot's offsets live in conv_off; the others' in the
+            // slots' copy (selectQ4Slot swaps them).
+            const off = if (row.slot == s.active) &self.conv_off[L] else &s.conv_off[@as(usize, row.slot) * s.layers + L];
+            push.slot[r] = row.slot;
+            push.offset[r] = off.*;
+            off.* = (off.* + 1) % (d.d_conv - 1);
+        }
+        const B: u32 = @intCast(rows.len);
+        cmd.dispatch(&self.pipes.ssm_decode_fused_rows, .{ d.n_group, B, 1 }, .{ 512, 1, 1 }, &.{ &b.qkv, &wconv.gpu_buffer, &s.ssm_conv[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &s.ssm_state[L], &b.z, &wnorm.gpu_buffer, &b.ssm_gn }, &push, @sizeOf(SsmDecodeRowsPush), 0);
+        return true;
     }
 
     fn ssmLayer(self: *ForwardCuda, L: u32) !void {

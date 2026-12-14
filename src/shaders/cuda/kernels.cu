@@ -2696,6 +2696,36 @@ extern "C" __global__ __launch_bounds__(512) void ssm_decode_fused(
                                  norm_weight, out, nullptr, nullptr, pc);
 }
 
+// Qwen4 slot rows: ssm_decode_fused for every row of a multi-slot decode pass
+// in one launch. Row r = blockIdx.y reads its projections at row r of the
+// batch and steps its own slot's conv ring and recurrent state; each layer
+// keeps its slots' regions in one buffer, conv_stride and state_stride floats
+// apart. The rows' slots must differ. Each row runs ssm_decode_fused's code
+// unchanged, on that row's pointers and conv offset.
+#define ZINC_SSM_ROWS_MAX 8u
+struct SsmDecodeRowsPush {
+    SsmDecodeFusedPush base; // n_tok 1; state_offset is per row
+    unsigned conv_stride, state_stride;
+    unsigned slot[ZINC_SSM_ROWS_MAX], offset[ZINC_SSM_ROWS_MAX];
+};
+
+extern "C" __global__ __launch_bounds__(512) void ssm_decode_fused_rows(
+    const float* __restrict__ current_input, const unsigned char* __restrict__ conv_kernel,
+    float* __restrict__ conv_state, const unsigned char* __restrict__ dt_bias,
+    const float* __restrict__ alpha, const float* __restrict__ beta, const unsigned char* __restrict__ ssm_a,
+    float* __restrict__ state, const float* __restrict__ z, const float* __restrict__ norm_weight,
+    float* __restrict__ out, SsmDecodeRowsPush pc)
+{
+    const unsigned r = blockIdx.y, slot = pc.slot[r];
+    SsmDecodeFusedPush p = pc.base;
+    p.state_offset = pc.offset[r];
+    ssm_decode_fused_impl<false>(current_input + (size_t)r * p.conv_channels, conv_kernel,
+                                 conv_state + (size_t)slot * pc.conv_stride, dt_bias,
+                                 alpha + (size_t)r * p.dt_rank, beta + (size_t)r * p.dt_rank, ssm_a,
+                                 state + (size_t)slot * pc.state_stride, z + (size_t)r * p.d_inner, norm_weight,
+                                 out + (size_t)r * p.d_inner, nullptr, nullptr, p);
+}
+
 extern "C" __global__ __launch_bounds__(512) void ssm_decode_fused_history(
     const float* __restrict__ current_input, const unsigned char* __restrict__ conv_kernel,
     float* __restrict__ conv_state, const unsigned char* __restrict__ dt_bias,
