@@ -1631,6 +1631,12 @@ pub const ForwardCuda = struct {
     /// ZINC_PLE_ROWS=0 run each row alone. Read once at init.
     use_qsa_rows: bool = true,
     use_ple_rows: bool = true,
+    /// Verify's rows take the fused attention front-end (F32 or Q8 cache);
+    /// ZINC_MTP_FUSED_ATTN=0 keeps the separate launches. Read once at init.
+    use_mtp_fused_attn: bool = true,
+    /// Qwen4's slot rows take one SSM step launch per layer (ssmRowsDispatch);
+    /// ZINC_SSM_ROWS=0 runs each row alone. Read once at init.
+    use_ssm_rows: bool = true,
     use_rocm_rms_q8: bool = false,
     lightweight_rocm_commands: bool = false,
     // async decode command ring (dense path): commitAsync'd layer commands are
@@ -2423,7 +2429,9 @@ pub const ForwardCuda = struct {
             if (self.kv_format == .f32 and self.use_fused_attn_frontend) {
                 log.info("ROCm fused attention front-end: deinterleave, norm, RoPE, and KV write share one kernel", .{});
             }
-            self.use_fused_attn_frontend_q8 = self.kv_format == .q8 and self.use_fused_attn_frontend and envFlag("ZINC_FUSED_ATTN_Q8", true);
+            // Its quantizer takes each head in whole 32-value groups.
+            self.use_fused_attn_frontend_q8 = self.kv_format == .q8 and self.use_fused_attn_frontend and d.head_dim % 32 == 0 and
+                envFlag("ZINC_FUSED_ATTN_Q8", true);
             if (self.use_fused_attn_frontend_q8) {
                 log.info("ROCm fused attention front-end: deinterleave, norm, RoPE, and the Q8 KV write share one kernel", .{});
             }
@@ -2444,6 +2452,8 @@ pub const ForwardCuda = struct {
         }
         self.use_qsa_rows = envFlag("ZINC_QSA_ROWS", true);
         self.use_ple_rows = envFlag("ZINC_PLE_ROWS", true);
+        self.use_mtp_fused_attn = envFlag("ZINC_MTP_FUSED_ATTN", true);
+        self.use_ssm_rows = envFlag("ZINC_SSM_ROWS", true);
 
         // GPU-side embed: enable only when token_embd.weight is Q4_K and the row
         // length is a whole number of 256-superblocks (always true for these
@@ -5194,7 +5204,7 @@ pub const ForwardCuda = struct {
         // Verification has only 2..4 rows: reuse decode's fused front-end,
         // with grid.y selecting consecutive tokens and absolute KV positions.
         // Keep the separate launches as an exact A/B reference.
-        if (!kv_only and self.kv_format == .f32 and self.capture_spec_state and self.use_fused_attn_frontend and envFlag("ZINC_MTP_FUSED_ATTN", true)) {
+        if (!kv_only and self.kv_format == .f32 and self.capture_spec_state and self.use_fused_attn_frontend and self.use_mtp_fused_attn) {
             const qkv = QwenQkvPush{
                 .head_dim = d.head_dim,
                 .eps = d.rms_eps,
@@ -5205,7 +5215,7 @@ pub const ForwardCuda = struct {
                 .kv_offset = base_position * d.kv_dim,
             };
             cmd.dispatch(&self.pipes.qwen_norm_rope_qkv, .{ d.n_head + 2 * d.n_kv_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.qfull, &b.k, &b.v, &wqn.gpu_buffer, &wkn.gpu_buffer, &self.inv_freq, &b.q, &b.attn_gate, &self.kv_k[L], &self.kv_v[L] }, &qkv, @sizeOf(QwenQkvPush), d.head_dim * @sizeOf(f32));
-        } else if (!kv_only and self.capture_spec_state and self.use_fused_attn_frontend_q8 and envFlag("ZINC_MTP_FUSED_ATTN", true)) {
+        } else if (!kv_only and self.capture_spec_state and self.use_fused_attn_frontend_q8 and self.use_mtp_fused_attn) {
             // The same for the Q8 cache: one launch for the verify rows.
             const qkv = QwenQkvQ8Push{ .head_dim = d.head_dim, .eps = d.rms_eps, .rope_dim = d.rope_dim, .n_head = d.n_head, .n_kv_head = d.n_kv_head, .position = base_position };
             cmd.dispatch(&self.pipes.qwen_norm_rope_qkv_q8, .{ d.n_head + 2 * d.n_kv_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.qfull, &b.k, &b.v, &wqn.gpu_buffer, &wkn.gpu_buffer, &self.inv_freq, &b.q, &b.attn_gate, &self.kv_k[L], &self.kv_v[L] }, &qkv, @sizeOf(QwenQkvQ8Push), d.head_dim * @sizeOf(f32));
@@ -8254,7 +8264,7 @@ pub const ForwardCuda = struct {
         const d = self.d;
         const s = self.q4_slots.?;
         const rows = self.q4_rows;
-        if (rows.len > ssm_rows_max or !envFlag("ZINC_SSM_ROWS", true)) return false;
+        if (rows.len > ssm_rows_max or !self.use_ssm_rows) return false;
         var seen: u32 = 0;
         for (rows) |row| {
             const bit = @as(u32, 1) << @intCast(row.slot);
