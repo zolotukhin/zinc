@@ -23,8 +23,8 @@ Metal preview, a browser chat.
 - **Serves a 262,144-token (256K) context.**
 - **Decodes 1.7× as fast as llama.cpp** with drafting off on both (121–122
   against 70–71 tok/s), and processes prompts 2.5–2.9× as fast.
-- **Reaches 171–198 tok/s with MTP drafting on,** and gives the same text as
-  with it off.
+- **Reaches 171–198 tok/s with MTP drafting on,** with the same greedy text
+  as with it off on all four benchmark prompts.
 
 These figures are from the [matched benchmark](#benchmarks) at a 4,096-token
 context.
@@ -169,7 +169,7 @@ prompt of 73 to 92 tokens, then a 256-token reply):
   every workload, the sample spread and each build, including rows where
   llama.cpp is ahead.
 
-### Long context and several requests
+### Long context
 
 These ZINC-only measurements on the R9700 use Qwen4's default
 262,144-token context, which keeps the KV cache in 8-bit (Q8) blocks. They
@@ -183,11 +183,15 @@ come from the [Qwen4 guide](docs/ROCM.md#qwen4-35b-a3b).
 
 - **Recall at 256K:** three passphrases placed at 10%, 50% and 90% of the
   257,999-token prompt were recalled in each of 20 runs.
-- **Several requests:** after 51-token prompts, `--parallel 8` decodes
-  eight 256-token replies together at 351.7 tok/s in total, against 120.1 for
-  one request alone.
-  Each request gets 44.0 tok/s, and request slots do not draft, so one user
-  is better served by `--parallel 1`.
+
+### Several requests at once
+
+`--parallel 2` to `8` serves that many requests together, sharing a smaller
+context: at `--parallel 8`, each slot holds 12,288 tokens of F32 KV cache.
+After 51-token prompts, eight 256-token replies decode at 351.7 tok/s in
+total, against 120.1 for one request alone. Each request gets 44.0 tok/s, and
+request slots do not draft, so one user is better served by `--parallel 1`
+([serving](docs/ROCM.md#qwen4-35b-a3b)).
 
 ### Reproduce or read more
 
