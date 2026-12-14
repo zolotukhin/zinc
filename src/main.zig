@@ -57,6 +57,7 @@ const cuda_device_mod = if (gpu.is_cuda) @import("cuda/device.zig") else struct 
 const loader_cuda_mod = if (gpu.is_cuda) @import("model/loader_cuda.zig") else struct {};
 const forward_cuda_mod = if (gpu.is_cuda) @import("compute/forward_cuda.zig") else struct {};
 const kv_storage_mod = @import("compute/kv_storage.zig");
+const native_memory_estimate = @import("gpu/native_memory_estimate.zig");
 const forward_cuda_gemma_mod = if (gpu.is_cuda) @import("compute/forward_cuda_gemma.zig") else struct {};
 const forward_inkling_mod = if (gpu.is_rocm) @import("compute/forward_inkling.zig") else struct {};
 // CUDA/ROCm batched serving engine; inactive on Vulkan and Metal.
@@ -1899,8 +1900,19 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
 
     // The server owns its model resources so unload and activation can replace
     // them while retaining the same selected device and HTTP listener.
-    const max_ctx: u32 = config.context_length orelse nativeDefaultContextFor(config.model_id, model_path);
-    if (config.prompt == null) return runCudaServe(&device, model_path, config, max_ctx, allocator);
+    const default_ctx: u32 = config.context_length orelse nativeDefaultContextFor(config.model_id, model_path);
+    // The server fits each model's context as it loads (fittedServePlan).
+    if (config.prompt == null) return runCudaServe(&device, model_path, config, default_ctx, allocator);
+    // One sequence: the model's default fitted to the card, or `-c`. A file
+    // that cannot be inspected fails to load below with its own error.
+    var max_ctx = default_ctx;
+    if (comptime gpu.is_rocm) if (loader_cuda_mod.inspectModel(model_path, allocator, nativeRocmBudget(&device))) |inspection| {
+        const kv_cache = host_io.getenv("ZINC_KV_CACHE");
+        if (config.context_length == null)
+            max_ctx = fitDefaultContext(inspection.config, inspection.weights_bytes, inspection.placement.host_embeddings, default_ctx, 1, kv_cache, device.totalMemory())
+        else
+            try checkExplicitContext(inspection.config, inspection.weights_bytes, inspection.placement.host_embeddings, max_ctx, 1, kv_cache, device.totalMemory());
+    } else |err| log.warn("Could not inspect {s} ({s}); loading at {d} tokens without fitting them to the card", .{ model_path, @errorName(err), default_ctx });
 
     // Load the model onto the GPU (weights uploaded verbatim-quantized).
     var model = loader_cuda_mod.Model.loadWithRocmBudget(allocator, device.ctx, model_path, nativeRocmBudget(&device)) catch |err| {
@@ -1909,7 +1921,7 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
     };
     defer model.deinit();
 
-    if (requested_kv == .q8 and !q8KvArchitecture(model.config.architecture)) {
+    if (requested_kv == .q8 and !kv_storage_mod.rocmQ8Architecture(model.config.architecture)) {
         log.err("q8 KV currently supports the ROCm Qwen hybrid and Qwen4 paths", .{});
         return error.UnsupportedKvCacheFormat;
     }
@@ -2213,14 +2225,30 @@ const AcceleratorResources = struct {
             return err;
         };
         self.model = model;
-        // `max_ctx` is one slot's context; Qwen4's slots split a budget instead.
+        // `max_ctx` is one slot's context, fitted to the card here when it is
+        // the model's default; Qwen4's slots split a budget instead.
         const kv_cache = host_io.getenv("ZINC_KV_CACHE");
-        const plan = nativeServePlan(config, model.config, model.placement.host_embeddings, max_ctx, kv_cache) catch |err| {
-            logServePlanError(err, config, kv_cache);
+        const weights_bytes = (loader_cuda_mod.inspectModel(entry.path, allocator, nativeRocmBudget(device)) catch |err| {
+            log.err("Failed to inspect {s}: {s}", .{ entry.path, @errorName(err) });
             return err;
+        }).weights_bytes;
+        const plan = fittedServePlan(config, model.config, weights_bytes, model.placement.host_embeddings, max_ctx, kv_cache, device.totalMemory()) catch |err| switch (err) {
+            error.ContextDoesNotFit => return err,
+            else => |e| {
+                logServePlanError(e, config, kv_cache);
+                return e;
+            },
         };
         const slot_ctx = plan.context;
         self.slot_ctx = slot_ctx;
+        // The Q8 cache serves one slot, except Qwen4's. ForwardCuda.initKv
+        // takes this format from the plan, and the manager's budget
+        // (validate) resolves it from the same plan too.
+        const kv = planKvFormat(plan, model.config, kv_cache) catch return error.UnsupportedKvCacheConfiguration;
+        checkKvSlots(kv, plan.slots, model.config.architecture == .qwen4) catch |err| {
+            log.err("the Q8 KV cache serves one request slot; pass --parallel 1", .{});
+            return err;
+        };
         if (gpu.is_rocm and model.config.architecture == .inkling2_loop) {
             const fwd = try allocator.create(forward_inkling_mod.ForwardInkling);
             fwd.* = forward_inkling_mod.ForwardInkling.init(allocator, model, slot_ctx) catch |err| {
@@ -2237,7 +2265,7 @@ const AcceleratorResources = struct {
             self.fwd = .{ .gemma = fwd };
         } else {
             const fwd = try allocator.create(forward_cuda_mod.ForwardCuda);
-            fwd.* = forward_cuda_mod.ForwardCuda.initKv(allocator, model, slot_ctx, plan.kv) catch |err| {
+            fwd.* = forward_cuda_mod.ForwardCuda.initKv(allocator, model, slot_ctx, kv) catch |err| {
                 allocator.destroy(fwd);
                 return err;
             };
@@ -2257,14 +2285,6 @@ const AcceleratorResources = struct {
             log.info("Qwen4 serves one request slot; pass --parallel 2 to {d} to decode requests together", .{kv_storage_mod.qwen4_max_slots})
         else if (nslots == 1 and config.max_parallel != 1)
             log.warn("{s} serving uses one request slot, ignoring --parallel {d}", .{ @tagName(model.config.architecture), config.max_parallel });
-        // The Q8 cache serves one slot, except Qwen4's. ForwardCuda.initKv
-        // resolved the same format from the same plan, and the manager's
-        // budget (validate) resolves it from the same plan too.
-        const kv = planKvFormat(plan, model.config, kv_cache) catch return error.UnsupportedKvCacheConfiguration;
-        checkKvSlots(kv, nslots, model.config.architecture == .qwen4) catch |err| {
-            log.err("the Q8 KV cache serves one request slot; pass --parallel 1", .{});
-            return err;
-        };
         const engine = try allocator.create(cuda_serve_mod.ServeEngine);
         engine.* = cuda_serve_mod.ServeEngine.init(allocator, self.fwd.?, nslots, slot_ctx, eos, eot) catch |err| {
             allocator.destroy(engine);
@@ -2355,14 +2375,17 @@ const AcceleratorManager = struct {
         if (!catalog_mod.backendLoadsArchitecture(managed_mod.catalog_backend, cfg.architecture)) return error.UnsupportedModelArchitecture;
         // The plan and format AcceleratorResources.load resolves, so the budget matches the load.
         const kv_cache = host_io.getenv("ZINC_KV_CACHE");
-        const plan = nativeServePlan(self.config, cfg, inspection.placement.host_embeddings, self.slotContext(entry), kv_cache) catch |err| {
-            logServePlanError(err, self.config, kv_cache);
-            return error.UnsupportedKvCacheConfiguration;
+        const plan = fittedServePlan(self.config, cfg, inspection.weights_bytes, inspection.placement.host_embeddings, self.slotContext(entry), kv_cache, self.device.totalMemory()) catch |err| switch (err) {
+            error.ContextDoesNotFit => return error.ModelDoesNotFit,
+            else => |e| {
+                logServePlanError(e, self.config, kv_cache);
+                return error.UnsupportedKvCacheConfiguration;
+            },
         };
         const format = planKvFormat(plan, cfg, kv_cache) catch return error.UnsupportedKvCacheConfiguration;
-        if (format == .q8 and (!gpu.is_rocm or !q8KvArchitecture(cfg.architecture))) return error.UnsupportedKvCacheConfiguration;
+        if (format == .q8 and (!gpu.is_rocm or !kv_storage_mod.rocmQ8Architecture(cfg.architecture))) return error.UnsupportedKvCacheConfiguration;
         checkKvSlots(format, plan.slots, cfg.architecture == .qwen4) catch |err| return err;
-        const estimate = @import("gpu/native_memory_estimate.zig").estimate(cfg, inspection.weights_bytes, plan.context, plan.slots, format) catch return error.InvalidModel;
+        const estimate = native_memory_estimate.estimate(cfg, inspection.weights_bytes, plan.context, plan.slots, format, inspection.placement.host_embeddings) catch return error.InvalidModel;
         try validateAcceleratorMemoryBudget(estimate, self.device.totalMemory());
     }
 
@@ -2395,7 +2418,7 @@ test "native replacement permits a conservative Gemma estimate while rejecting i
     cfg.n_kv_heads = 16;
     cfg.head_dim = 512;
     const budget = 32 * 1024 * 1024 * 1024;
-    const estimate = try @import("gpu/native_memory_estimate.zig").estimate(cfg, 18_307_897_584, 4096, 1, .f32);
+    const estimate = try @import("gpu/native_memory_estimate.zig").estimate(cfg, 18_307_897_584, 4096, 1, .f32, false);
     try std.testing.expect(estimate.estimated_total_bytes > budget);
     try validateAcceleratorMemoryBudget(estimate, budget);
     var impossible = estimate;
@@ -2425,17 +2448,63 @@ const ServeGenerateCtx = struct {
     model_error: ?[]const u8,
 };
 
-/// Architectures whose ROCm forward pass reads the opt-in Q8 KV cache
-/// (ZINC_KV_CACHE=q8): the Qwen hybrids and Qwen4, with one slot.
-fn q8KvArchitecture(arch: anytype) bool {
-    return arch == .qwen35 or arch == .qwen2_moe or arch == .qwen4;
+/// Context a ROCm/CUDA run starts from without `-c`: the catalog's ROCm
+/// default for models qualified with one (catalog.nativeDefaultContext), else
+/// `native_fallback_context`. fitDefaultContext then fits it to the card.
+fn nativeDefaultContextFor(model_id: ?[]const u8, model_path: []const u8) u32 {
+    const entry = catalog_mod.findForLoadedModel(model_id, model_path, "") orelse return native_fallback_context;
+    return catalog_mod.nativeDefaultContext(entry.*, managed_mod.catalog_backend) orelse native_fallback_context;
 }
 
-/// Context a ROCm/CUDA run gets without `-c`: the catalog default for models
-/// qualified with one (Inkling 2 Mini, Qwen4), else 2,048 tokens per slot.
-fn nativeDefaultContextFor(model_id: ?[]const u8, model_path: []const u8) u32 {
-    const entry = catalog_mod.findForLoadedModel(model_id, model_path, "") orelse return 2048;
-    return catalog_mod.nativeDefaultContext(entry.*) orelse 2048;
+/// Context per slot of a native model without a default of its own, and of
+/// one whose default does not fit the card even at 4,096 tokens.
+const native_fallback_context: u32 = 2048;
+
+/// Whether the context picks the KV format (kv_storage.Format.resolve): on
+/// ROCm, for a model whose forward reads the Q8 cache, serving one slot or
+/// Qwen4's slots. The hybrids' Q8 cache serves one slot, so their request
+/// slots keep F32 at any context.
+fn autoQ8(cfg: @import("model/config.zig").ModelConfig, slots: u32) bool {
+    return gpu.is_rocm and kv_storage_mod.rocmQ8Architecture(cfg.architecture) and (slots == 1 or cfg.architecture == .qwen4);
+}
+
+/// The context `slots` slots of a native model get without `-c`: `ceiling`,
+/// the model's default, lowered in 4,096-token steps until their planned
+/// memory fits `device_bytes` (native_memory_estimate.fitContext), else
+/// `native_fallback_context`. Other backends, forwards whose memory is not
+/// modelled, and ceilings of 4,096 tokens or less keep `ceiling`.
+fn fitDefaultContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, host_embeddings: bool, ceiling: u32, slots: u32, kv_cache: ?[]const u8, device_bytes: u64) u32 {
+    if (!gpu.is_rocm or ceiling <= native_memory_estimate.fit_granule or !native_memory_estimate.scratchModelled(cfg.architecture)) return ceiling;
+    const fit = native_memory_estimate.fitContext(cfg, weights_bytes, ceiling, slots, host_embeddings, kv_cache, autoQ8(cfg, slots), device_bytes) catch return ceiling;
+    const context = if (fit) |f| f.context else @min(native_fallback_context, ceiling);
+    if (context != ceiling) log.info("{d} context tokens per slot fit this card's {d} MiB ({d} by default); pass -c to choose", .{ context, device_bytes / (1024 * 1024), ceiling });
+    return context;
+}
+
+/// Check an explicit `-c` against the card. Refused when its exact part, the
+/// resident weights, KV cache and recurrent state, exceeds the whole card,
+/// naming the largest context planned to fit; one whose estimated scratch and
+/// reserve only leave less than the usual headroom warns, since those are
+/// estimates and `-c` is the operator's (the 16 GB path's tested 2,048 tokens
+/// among them).
+fn checkExplicitContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, host_embeddings: bool, context: u32, slots: u32, kv_cache: ?[]const u8, device_bytes: u64) error{ContextDoesNotFit}!void {
+    if (!gpu.is_rocm or !native_memory_estimate.scratchModelled(cfg.architecture)) return;
+    const format = kv_storage_mod.Format.resolve(kv_cache, autoQ8(cfg, slots), context) catch return;
+    const planned = native_memory_estimate.estimate(cfg, weights_bytes, context, slots, format, host_embeddings) catch return;
+    if (planned.estimated_total_bytes +| native_memory_estimate.fit_headroom_bytes <= device_bytes) return;
+    const mib = 1024 * 1024;
+    const exact = planned.weights_bytes +| planned.kv_bytes +| planned.recurrent_bytes;
+    if (exact <= device_bytes) {
+        log.warn("-c {d} plans {d} MiB of this card's {d} MiB, leaving less than the usual {d} MiB free", .{ context, planned.estimated_total_bytes / mib, device_bytes / mib, native_memory_estimate.fit_headroom_bytes / mib });
+        return;
+    }
+    const ceiling = @min(context, cfg.context_length);
+    const fit = native_memory_estimate.fitContext(cfg, weights_bytes, ceiling, slots, host_embeddings, kv_cache, autoQ8(cfg, slots), device_bytes) catch null;
+    if (fit) |f|
+        log.err("-c {d} needs {d} MiB for weights and its {s} KV cache, more than this card's {d} MiB; pass -c {d} or less", .{ context, exact / mib, @tagName(format), device_bytes / mib, f.context })
+    else
+        log.err("-c {d} needs {d} MiB for weights and its {s} KV cache, more than this card's {d} MiB; not even {d} tokens fit", .{ context, exact / mib, @tagName(format), device_bytes / mib, native_memory_estimate.fit_granule });
+    return error.ContextDoesNotFit;
 }
 
 fn cudaServeSlotCount(requested: u32, single_sequence: bool) u32 {
@@ -2502,10 +2571,27 @@ fn nativeServePlan(config: Config, cfg: @import("model/config.zig").ModelConfig,
     return .{ .slots = cudaServeSlotCount(config.max_parallel, acceleratorSingleSlot(cfg, reduced_memory)), .context = context };
 }
 
+/// nativeServePlan with the card in view: a slot context that is the model's
+/// default rather than `-c` is fitted to `device_bytes` (fitDefaultContext),
+/// and an explicit one that cannot fit is refused (checkExplicitContext).
+/// Qwen4's request slots split their own budget instead.
+fn fittedServePlan(config: Config, cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, reduced_memory: bool, context: u32, kv_cache: ?[]const u8, device_bytes: u64) (ServePlanError || error{ContextDoesNotFit})!ServePlan {
+    var plan = try nativeServePlan(config, cfg, reduced_memory, context, kv_cache);
+    // Only Qwen4's slot plans carry a KV format, with a context qwen4SlotPlan
+    // already split from a fixed budget; Qwen4's memory is not modelled here
+    // (native_memory_estimate.scratchModelled), so there is nothing to fit.
+    if (plan.kv != null) return plan;
+    if (config.context_length == null)
+        plan.context = fitDefaultContext(cfg, weights_bytes, reduced_memory, plan.context, plan.slots, kv_cache, device_bytes)
+    else
+        try checkExplicitContext(cfg, weights_bytes, reduced_memory, plan.context, plan.slots, kv_cache, device_bytes);
+    return plan;
+}
+
 /// The KV format a plan's slots take: the plan's own, else what ZINC_KV_CACHE
-/// (`kv_cache`) and the context resolve to.
+/// (`kv_cache`), the context and the slot count resolve to (autoQ8).
 fn planKvFormat(plan: ServePlan, cfg: @import("model/config.zig").ModelConfig, kv_cache: ?[]const u8) !kv_storage_mod.Format {
-    return plan.kv orelse kv_storage_mod.Format.resolve(kv_cache, gpu.is_rocm and cfg.architecture == .qwen4, plan.context);
+    return plan.kv orelse kv_storage_mod.Format.resolve(kv_cache, autoQ8(cfg, plan.slots), plan.context);
 }
 
 /// Qwen4's slots take the Q8 cache unless ZINC_KV_CACHE names a format.
@@ -2580,7 +2666,7 @@ test "Qwen4 serves one slot unless --parallel asks for 2 to 8, which split the Q
     // A card that keeps the embeddings in host memory serves one slot.
     try std.testing.expectEqual(@as(u32, 1), (try nativeServePlan(.{ .max_parallel = 4, .max_parallel_explicit = true }, cfg, true, 65536, null)).slots);
     // The Q8 budget is the default single slot's context.
-    try std.testing.expectEqual(catalog_mod.nativeDefaultContext(catalog_mod.find("qwen4-35b-a3b-q4k-m").?.*).?, kv_storage_mod.qwen4_q8_slot_budget);
+    try std.testing.expectEqual(catalog_mod.nativeDefaultContext(catalog_mod.find("qwen4-35b-a3b-q4k-m").?.*, .rocm).?, kv_storage_mod.qwen4_q8_slot_budget);
 }
 
 test "other architectures keep their slot rules and context" {
@@ -4023,7 +4109,7 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
         try printDiagnosticCheck(writer, report, .ok, "Model", "{s}; {d} layers", .{ @tagName(cfg.architecture), cfg.n_layers });
         const one_slot_context = config.context_length orelse nativeDefaultContextFor(config.model_id, path);
         const kv_cache = host_io.getenv("ZINC_KV_CACHE");
-        const plan: ServePlan = if (config.prompt != null) .{ .slots = 1, .context = one_slot_context } else nativeServePlan(config, cfg, inspection.placement.host_embeddings, one_slot_context, kv_cache) catch |err| {
+        var plan: ServePlan = if (config.prompt != null) .{ .slots = 1, .context = one_slot_context } else nativeServePlan(config, cfg, inspection.placement.host_embeddings, one_slot_context, kv_cache) catch |err| {
             switch (err) {
                 error.TooManyQwen4Slots => try printDiagnosticCheck(writer, report, .fail, "Request slots", "Qwen4 serves at most {d}; pass --parallel {d} or less", .{ kv_storage_mod.qwen4_max_slots, kv_storage_mod.qwen4_max_slots }),
                 error.Qwen4SlotContextTooLarge => {
@@ -4034,24 +4120,27 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
             }
             return error.DiagnosticsFailed;
         };
+        // The context the run would take: the default fitted to the card.
+        if (config.context_length == null and plan.kv == null)
+            plan.context = fitDefaultContext(cfg, inspection.weights_bytes, inspection.placement.host_embeddings, plan.context, plan.slots, kv_cache, device.totalMemory());
         const context = plan.context;
         const format = planKvFormat(plan, cfg, kv_cache) catch |err| {
             try printDiagnosticCheck(writer, report, .fail, "KV format", "{s}", .{@errorName(err)});
             return error.DiagnosticsFailed;
         };
         const slots = plan.slots;
-        if (format == .q8 and (!gpu.is_rocm or !q8KvArchitecture(cfg.architecture) or (slots != 1 and cfg.architecture != .qwen4))) {
+        if (format == .q8 and (!gpu.is_rocm or !kv_storage_mod.rocmQ8Architecture(cfg.architecture) or (slots != 1 and cfg.architecture != .qwen4))) {
             try printDiagnosticCheck(writer, report, .fail, "KV format", "Q8 requires a supported ROCm Qwen model and --parallel 1", .{});
             return error.DiagnosticsFailed;
         }
-        const estimate = @import("gpu/native_memory_estimate.zig").estimate(cfg, inspection.weights_bytes, context, slots, format) catch |err| {
+        const estimate = native_memory_estimate.estimate(cfg, inspection.weights_bytes, context, slots, format, inspection.placement.host_embeddings) catch |err| {
             try printDiagnosticCheck(writer, report, .fail, "Memory estimate", "{s}", .{@errorName(err)});
             return error.DiagnosticsFailed;
         };
         report.memory = .{
             .source = .estimate,
             .weights_bytes = estimate.weights_bytes,
-            .runtime_bytes = estimate.recurrent_bytes + estimate.runtime_reserve_bytes,
+            .runtime_bytes = estimate.recurrent_bytes + estimate.scratch_bytes + estimate.runtime_reserve_bytes,
             .kv_bytes = estimate.kv_bytes,
             .total_bytes = estimate.estimated_total_bytes,
             .budget_bytes = free,
@@ -4060,8 +4149,8 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
             .recurrent_bytes = estimate.recurrent_bytes,
             .runtime_reserve_bytes = estimate.runtime_reserve_bytes,
         };
-        try printDiagnosticCheck(writer, report, if (estimate.weights_bytes > free) .fail else .warn, "Memory estimate", "{d:.2} GiB weights + {d:.2} GiB KV + {d:.2} GiB recurrent/runtime reserve = {d:.2} GiB vs {d:.2} GiB free; context {d}, slots {d}. Lazy scratch/JIT/cache costs vary; inference has not been tested", .{
-            bytesToGiBf(estimate.weights_bytes),         bytesToGiBf(estimate.kv_bytes), bytesToGiBf(estimate.recurrent_bytes + estimate.runtime_reserve_bytes),
+        try printDiagnosticCheck(writer, report, if (estimate.weights_bytes > free) .fail else .warn, "Memory estimate", "{d:.2} GiB weights + {d:.2} GiB KV + {d:.2} GiB recurrent/scratch/runtime reserve = {d:.2} GiB vs {d:.2} GiB free; context {d}, slots {d}. Lazy scratch/JIT/cache costs vary; inference has not been tested", .{
+            bytesToGiBf(estimate.weights_bytes),         bytesToGiBf(estimate.kv_bytes), bytesToGiBf(estimate.recurrent_bytes + estimate.scratch_bytes + estimate.runtime_reserve_bytes),
             bytesToGiBf(estimate.estimated_total_bytes), bytesToGiBf(free),              estimate.context_length,
             estimate.slots,
         });

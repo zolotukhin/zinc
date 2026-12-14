@@ -27,9 +27,9 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
         .cuda => "  Device selection: set CUDA_VISIBLE_DEVICES before starting ZINC; --device is ignored.\n",
         .level_zero => "  Device selection: set ZE_AFFINITY_MASK before starting ZINC; --device is ignored.\n",
     };
-    // Only ROCm runs Qwen4 and Inkling natively; those get the catalog default
-    // context (main.zig nativeDefaultContextFor) and one slot, unless Qwen4 is
-    // given --parallel 2 to 8 (main.zig nativeServePlan).
+    // Only ROCm runs Qwen4 and Inkling natively; those get the catalog's ROCm
+    // default context (main.zig nativeDefaultContextFor) and one slot, unless
+    // Qwen4 is given --parallel 2 to 8 (main.zig nativeServePlan).
     // Vulkan sizes context to memory except Inkling's fixed default.
     const context_option = switch (backend) {
         .rocm =>
@@ -180,8 +180,8 @@ test "context and slot defaults match the models each backend runs" {
     const qwen4 = catalog.find("qwen4-35b-a3b-q4k-m").?.*;
     const inkling = catalog.find("inkling-2-mini-q4-0").?.*;
     // The numbers in the help are the catalog's native defaults.
-    try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(qwen4));
-    try std.testing.expectEqual(@as(?u32, 4096), catalog.nativeDefaultContext(inkling));
+    try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(qwen4, .rocm));
+    try std.testing.expectEqual(@as(?u32, 4096), catalog.nativeDefaultContext(inkling, .rocm));
     try std.testing.expectEqual(@as(u32, 4096), @import("model/inkling.zig").default_context_length);
 
     const rocm = render(.rocm, false);

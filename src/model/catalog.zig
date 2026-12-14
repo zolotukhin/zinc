@@ -48,6 +48,14 @@ pub const CatalogEntry = struct {
     /// the model is installed.
     offloadable_vram_bytes: u64 = 0,
     default_context_length: u32,
+    /// Context the ROCm runtime gives this model when the operator sets none,
+    /// lowered in 4,096-token steps to what the card's memory holds where the
+    /// forward pass's memory is modelled (native_memory_estimate.fitContext).
+    /// Null keeps the runtime's 2,048 tokens: an entry gets a long default
+    /// only once its long-context decode has been measured on ROCm, so the
+    /// Qwen 3.5/3.6/3.8 hybrids, whose memory fitContext models, keep 2,048
+    /// until then. Never more than the model's own trained window.
+    rocm_context_length: ?u32 = null,
     /// Tested per-slot context for the reduced-memory ROCm path.
     rocm_16gb_context_length: ?u32 = null,
     recommended_for_chat: bool,
@@ -280,6 +288,7 @@ pub const entries = [_]CatalogEntry{
         .size_bytes = 14_922_755_456,
         .required_vram_bytes = 15 * 1024 * 1024 * 1024,
         .default_context_length = @import("inkling.zig").default_context_length,
+        .rocm_context_length = @import("inkling.zig").default_context_length,
         .recommended_for_chat = true,
         .thinking_stable = true,
         .status = .supported,
@@ -308,9 +317,10 @@ pub const entries = [_]CatalogEntry{
         // up to a 31.55 GiB peak.
         .required_vram_bytes = 31 * 1024 * 1024 * 1024,
         // The model's own window is 1,048,576 tokens. 262,144 fits one 32 GB
-        // card with the Q8 cache (kv_storage.qwen4_f32_max_context); three
+        // card with the Q8 cache (kv_storage.f32_max_context); three
         // planted codes in a 257,999-token prompt were all recalled.
         .default_context_length = 262144,
+        .rocm_context_length = 262144,
         .recommended_for_chat = true,
         .thinking_stable = true,
         .status = .supported,
@@ -346,6 +356,7 @@ pub const entries = [_]CatalogEntry{
         // cache. At 65,536 tokens (F32 KV) a 65,299-token prompt peaked at 31.52.
         .required_vram_bytes = 31 * 1024 * 1024 * 1024 + 512 * 1024 * 1024,
         .default_context_length = 262144,
+        .rocm_context_length = 262144,
         .recommended_for_chat = false,
         .thinking_stable = true,
         .status = .supported,
@@ -368,6 +379,7 @@ pub const entries = [_]CatalogEntry{
         // Peaked at 16.26 GiB at the default context.
         .required_vram_bytes = 17 * 1024 * 1024 * 1024,
         .default_context_length = @import("inkling.zig").default_context_length,
+        .rocm_context_length = @import("inkling.zig").default_context_length,
         .recommended_for_chat = false,
         .thinking_stable = true,
         .status = .supported,
@@ -395,6 +407,7 @@ pub const entries = [_]CatalogEntry{
         // cache. At 65,536 tokens (F32 KV) a 65,308-token prompt peaked at 31.55.
         .required_vram_bytes = 31 * 1024 * 1024 * 1024 + 576 * 1024 * 1024,
         .default_context_length = 262144,
+        .rocm_context_length = 262144,
         .recommended_for_chat = false,
         .thinking_stable = true,
         .status = .supported,
@@ -593,12 +606,12 @@ pub fn supportsProfileForBackend(entry: CatalogEntry, profile: []const u8, backe
         (supportsProfile(entry, profile) or rocm16GbContext(entry, profile, backend) != null);
 }
 
-/// Context a native (ROCm/CUDA) runtime gives this entry when the operator
-/// sets none: the entry's own default for models qualified with one (Inkling 2
-/// Mini, Qwen4), else null for the runtime's 2,048-token default.
-pub fn nativeDefaultContext(entry: CatalogEntry) ?u32 {
-    if (std.mem.eql(u8, entry.family, "inkling2") or std.mem.eql(u8, entry.family, "qwen4")) return entry.default_context_length;
-    return null;
+/// Context a native runtime gives this entry when the operator sets none: on
+/// ROCm the entry's `rocm_context_length`, else null for the runtime's
+/// 2,048-token default. CUDA keeps 2,048 for every model: no entry's long
+/// context is qualified there, and its KV cache is F32 only.
+pub fn nativeDefaultContext(entry: CatalogEntry, backend: CatalogBackend) ?u32 {
+    return if (backend == .rocm) entry.rocm_context_length else null;
 }
 
 pub fn rocm16GbContext(entry: CatalogEntry, profile: []const u8, backend: CatalogBackend) ?u32 {
@@ -913,7 +926,7 @@ test "Qwen4 35B-A3B is a ROCm-qualified split download with an MTP sidecar" {
     for ([_]CatalogBackend{ .vulkan, .metal, .cuda }) |backend|
         try std.testing.expect(!supportsBackend(entry.*, backend));
     try std.testing.expect(!supportsProfileForBackend(entry.*, "amd-rdna4-16gb", .rocm));
-    try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(entry.*));
+    try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(entry.*, .rocm));
     try std.testing.expectEqual(@as(usize, 3), entry.split_parts.len);
     try std.testing.expectEqualStrings(entry.split_parts[0].url, entry.download_url);
     for (entry.split_parts, 1..) |part, i| {
@@ -947,7 +960,7 @@ test "community Qwen4 and Inkling fine-tunes are ROCm-only and not recommended" 
     // The Q4_0 Inkling stays qualified on Vulkan.
     try std.testing.expect(supportsBackend(find("inkling-2-mini-q4-0").?.*, .vulkan));
     for ([_]*const CatalogEntry{ abliterated, swift }) |entry| {
-        try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(entry.*));
+        try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(entry.*, .rocm));
         try std.testing.expectEqual(@as(usize, 2), entry.split_parts.len);
         try std.testing.expectEqualStrings(entry.split_parts[0].url, entry.download_url);
         var parts_total: u64 = 0;
@@ -967,12 +980,15 @@ test "community Qwen4 and Inkling fine-tunes are ROCm-only and not recommended" 
     try std.testing.expectEqualStrings(uncensored.id, findForLoadedModel(null, "/models/Inkling-2-Mini-Uncensored-AD-Q4_K.gguf", "").?.id);
 }
 
-test "only Inkling and Qwen4 carry a native default context" {
+test "native default contexts are ROCm-only and multiples of 4,096 tokens" {
     for (entries) |entry| {
-        const native = nativeDefaultContext(entry);
-        const expected = std.mem.eql(u8, entry.family, "inkling2") or std.mem.eql(u8, entry.family, "qwen4");
-        try std.testing.expectEqual(expected, native != null);
+        try std.testing.expectEqual(entry.rocm_context_length, nativeDefaultContext(entry, .rocm));
+        for ([_]CatalogBackend{ .vulkan, .metal, .cuda }) |backend|
+            try std.testing.expect(nativeDefaultContext(entry, backend) == null);
+        const native = entry.rocm_context_length orelse continue;
+        try std.testing.expect(native % 4096 == 0 and supportsBackend(entry, .rocm));
     }
+    try std.testing.expectEqual(@as(?u32, 4096), nativeDefaultContext(find("inkling-2-mini-q4-0").?.*, .rocm));
 }
 
 test "qwen3.6 family reuses qwen35 gguf architecture mapping" {

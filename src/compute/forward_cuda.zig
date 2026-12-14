@@ -33,7 +33,10 @@ const LoadedTensor = loader.LoadedTensor;
 const is_level_zero = std.mem.eql(u8, build_options.backend, "level_zero");
 const is_rocm = std.mem.eql(u8, build_options.backend, "rocm") or is_level_zero;
 const bounded_prefill = @import("bounded_prefill.zig");
-const rocm_memory_chunk = 224;
+// The prefill batches whose scratch native_memory_estimate plans for: the
+// default chunk, and the reduced-memory placement's smaller one.
+const native_memory_estimate = @import("../gpu/native_memory_estimate.zig");
+const rocm_memory_chunk = native_memory_estimate.hybrid_host_embedding_chunk;
 // Kept as one constant because all decode call sites must use the same launch
 // geometry; the dequantizing matvec is measured fastest with two wave32 warps.
 const dmmv_fast_block: u32 = 64;
@@ -949,6 +952,11 @@ const q4_catchup_btok_max_rows: u32 = 27;
 /// Drafts per Qwen3.x MTP cycle at most: its paired verify kernels take 2..4 rows.
 const mtp_qwen3_max_draft: u32 = 3;
 const mtp_qwen3_max_verify: u32 = mtp_qwen3_max_draft + 1;
+comptime {
+    // The memory estimate sizes the hybrids' MTP state from these.
+    std.debug.assert(native_memory_estimate.hybrid_mtp_draft_rows == mtp_qwen3_max_draft);
+    std.debug.assert(native_memory_estimate.hybrid_mtp_verify_rows == mtp_max_verify);
+}
 /// Most tokens a Qwen4 MoE verify batch runs through the decode wave kernels.
 const moe_verify_max_t: u32 = 8;
 /// Host copies for one ZINC_FITQ_CHECK comparison.
@@ -2111,7 +2119,7 @@ pub const ForwardCuda = struct {
             },
         }
         const d = Derived.from(model.config);
-        const kv_format = kv orelse kv_storage.Format.resolve(host_io.getenv("ZINC_KV_CACHE"), is_rocm and model.config.architecture == .qwen4, max_ctx) catch {
+        const kv_format = kv orelse kv_storage.Format.resolve(host_io.getenv("ZINC_KV_CACHE"), is_rocm and kv_storage.rocmQ8Architecture(model.config.architecture), max_ctx) catch {
             log.err("ZINC_KV_CACHE must be f32 or q8", .{});
             return error.InvalidKvCacheFormat;
         };
@@ -2801,7 +2809,7 @@ pub const ForwardCuda = struct {
                 // Past the F32 cache's default limit the context is too long
                 // for dense attention to stand in, whatever the KV format:
                 // sparse attention's scratch must fit.
-                if (is_rocm and max_ctx > kv_storage.qwen4_f32_max_context)
+                if (is_rocm and max_ctx > kv_storage.f32_max_context)
                     self.q4.?.requireSparseAttention();
             }
             // Qwen4 decodes eagerly. A captured graph would freeze QSA's
@@ -3661,7 +3669,7 @@ pub const ForwardCuda = struct {
         // weight cache before the first prefill, and the server allocates the
         // MTP state (mtpPrepare) after init, so its memory comes first as before.
         try self.reserveRuntimeScratch();
-        const requested = @max(@as(u32, 1), envU32("ZINC_PREFILL_CHUNK", if (self.q4 != null) qwen4_prefill_chunk else 4096));
+        const requested = @max(@as(u32, 1), envU32("ZINC_PREFILL_CHUNK", if (self.q4 != null) qwen4_prefill_chunk else native_memory_estimate.hybrid_prefill_chunk));
         const chunk: usize = if (self.model.placement.host_embeddings)
             try bounded_prefill.fit(self, @min(@as(u32, @intCast(tokens.len)), requested, rocm_memory_chunk), ensureBatch)
         else if (self.q4 != null)

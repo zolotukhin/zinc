@@ -1,9 +1,10 @@
-//! Storage accounting for the opt-in ROCm Qwen KV cache.
+//! Storage accounting for the ROCm Qwen KV cache.
 //!
 //! Computes checked allocation sizes for F32 rows and independently scaled
 //! 32-value Q8 blocks. Cache storage is independent of GGUF weight quantization.
 //! @section Inference Runtime
 const std = @import("std");
+const Architecture = @import("../model/config.zig").Architecture;
 
 pub const Format = enum {
     f32,
@@ -16,11 +17,11 @@ pub const Format = enum {
     }
 
     /// The format a run uses: `raw` (ZINC_KV_CACHE) when set; otherwise Q8
-    /// for a ROCm Qwen4 context past `qwen4_f32_max_context`, else F32.
-    /// `qwen4_rocm`: the model is Qwen4 and the backend is ROCm.
-    pub fn resolve(raw: ?[]const u8, qwen4_rocm: bool, max_ctx: u32) !Format {
+    /// for a context past `f32_max_context` when `auto_q8` (the backend is
+    /// ROCm and `rocmQ8Architecture` holds for the model), else F32.
+    pub fn resolve(raw: ?[]const u8, auto_q8: bool, max_ctx: u32) !Format {
         if (raw != null) return parse(raw);
-        return if (qwen4_rocm and max_ctx > qwen4_f32_max_context) .q8 else .f32;
+        return if (auto_q8 and max_ctx > f32_max_context) .q8 else .f32;
     }
 
     /// Checked bytes per token's K or V row, including Q8 scales.
@@ -39,12 +40,24 @@ pub const Format = enum {
     }
 };
 
-/// The largest Qwen4 context that keeps the F32 cache by default. Qwen4 has 11
-/// attention layers (10 plus the MTP block): F32 K and V take 5.5 GiB at
-/// 131,072 tokens and 11 GiB at 262,144, which does not fit beside the weights
-/// on a 32 GB card, where Q8 takes 3.1 GiB. F32 decodes about 2% faster, so
-/// contexts that fit it keep it.
-pub const qwen4_f32_max_context: u32 = 131072;
+/// The largest context that keeps the F32 cache by default on ROCm. Past it, a
+/// model whose forward reads the Q8 cache (`rocmQ8Architecture`) takes Q8.
+/// Qwen4 has 11 attention layers (10 plus the MTP block): F32 K and V take
+/// 5.5 GiB at 131,072 tokens and 11 GiB at 262,144, which does not fit beside
+/// the weights on a 32 GB card, where Q8 takes 3.1 GiB. Qwen 3.6 and 3.8 27B
+/// have 16 (17 with 3.8's MTP block): 34 GiB in F32 at 262,144 against
+/// 9.6 GiB in Q8. F32 decodes about 2% faster, so contexts up to this one keep
+/// it, and their cache is the same as before Q8 became automatic.
+pub const f32_max_context: u32 = 131072;
+
+/// Architectures whose ROCm forward reads the Q8 cache, and so take it past
+/// `f32_max_context` unless ZINC_KV_CACHE names a format: the Qwen 3.5, 3.6
+/// and 3.8 hybrids (`qwen35`, and `qwen2_moe` for their MoE variants) and
+/// Qwen4. Qwen4's request slots take it at any context (main.zig
+/// nativeServePlan); the hybrids' Q8 cache serves one slot.
+pub fn rocmQ8Architecture(arch: Architecture) bool {
+    return arch == .qwen35 or arch == .qwen2_moe or arch == .qwen4;
+}
 
 /// Q8 cache positions Qwen4's request slots share when `--parallel` asks for
 /// 2 to 8 of them, as they do by default: each slot gets this over N,
@@ -68,10 +81,14 @@ test "KV accounting includes scales at full native context" {
     try std.testing.expectEqual(@as(usize, 9 * 1024 * 1024 * 1024), 32 * try Format.q8.bytes(262144, 1024));
 }
 
-test "ROCm Qwen4 defaults to the Q8 cache only past 131,072 tokens" {
+test "ROCm Qwen models default to the Q8 cache only past 131,072 tokens" {
     try std.testing.expectEqual(Format.q8, try Format.resolve(null, true, 262144));
+    try std.testing.expectEqual(Format.q8, try Format.resolve(null, true, 131072 + 4096));
     try std.testing.expectEqual(Format.f32, try Format.resolve(null, true, 131072));
+    try std.testing.expectEqual(Format.f32, try Format.resolve(null, true, 4096));
     try std.testing.expectEqual(Format.f32, try Format.resolve(null, false, 262144));
+    for ([_]Architecture{ .qwen35, .qwen2_moe, .qwen4 }) |arch| try std.testing.expect(rocmQ8Architecture(arch));
+    for ([_]Architecture{ .gemma, .muse_glimmer, .inkling2_loop, .qwen2, .unknown }) |arch| try std.testing.expect(!rocmQ8Architecture(arch));
     // An explicit ZINC_KV_CACHE wins in both directions.
     try std.testing.expectEqual(Format.f32, try Format.resolve("f32", true, 262144));
     try std.testing.expectEqual(Format.q8, try Format.resolve("q8", true, 65536));
