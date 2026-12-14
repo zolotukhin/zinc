@@ -7503,9 +7503,17 @@ struct ExpertsWavePush { unsigned M, K, slice_a, slice_b, n_used, sh_rows; };
 // Q8_0 shared expert, and gate_scalar[0] = sh_gi . x (F32) from one extra wave.
 // grid = (ceil((n_used * M + sh_rows + (sh_rows != 0)) / 8), tokens): token t
 // has its own x, act, routing row (2 * n_used words) and gate scalar.
-extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_gu_wave(
+//
+// With Warm (dmmv_q4k_experts_gu_wave_warm), wave routed + sh_rows + 1, which
+// the grid must include, reads one word at the start and one at the end of
+// each routed slot's down slice (a_down, slice_down bytes apart), so their
+// address translations are cached before the down kernel runs. It writes
+// nothing; every output is the kernel's without Warm.
+template <bool Warm>
+__device__ __forceinline__ void zinc_q4k_experts_gu_wave(
     const unsigned* a_gate, const unsigned* a_up, const float* x, float* act, const unsigned* expert_ids,
-    const unsigned char* sh_gate, const unsigned char* sh_up, const float* sh_gi, float* gate_scalar, ExpertsWavePush pc) {
+    const unsigned char* sh_gate, const unsigned char* sh_up, const float* sh_gi, float* gate_scalar, ExpertsWavePush pc,
+    const unsigned* a_down, unsigned slice_down) {
     const unsigned tok = blockIdx.y;
     x += (size_t)tok * pc.K;
     act += (size_t)tok * (pc.n_used + (pc.sh_rows != 0u ? 1u : 0u)) * pc.M;
@@ -7546,11 +7554,28 @@ extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_gu_wave(
         if (lane == 0u) gate_scalar[0] = sg;
         return;
     } else {
+        if (Warm && g == routed + pc.sh_rows + 1u && lane < 2u * pc.n_used) {
+            const size_t base = ((size_t)expert_ids[lane >> 1] * slice_down) >> 2;
+            (void)*(const volatile unsigned*)(a_down + base + ((lane & 1u) ? (slice_down >> 2) - 32u : 0u));
+        }
         return;
     }
     sg = zinc_warp_reduce_sum(sg);
     su = zinc_warp_reduce_sum(su);
     if (lane == 0u) act[g] = (sg / (1.0f + expf(-sg))) * su;
+}
+extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_gu_wave(
+    const unsigned* a_gate, const unsigned* a_up, const float* x, float* act, const unsigned* expert_ids,
+    const unsigned char* sh_gate, const unsigned char* sh_up, const float* sh_gi, float* gate_scalar, ExpertsWavePush pc) {
+    zinc_q4k_experts_gu_wave<false>(a_gate, a_up, x, act, expert_ids, sh_gate, sh_up, sh_gi, gate_scalar, pc, nullptr, 0u);
+}
+// ZINC_DOWN_WARM=0 keeps dmmv_q4k_experts_gu_wave. grid as there, plus one wave.
+struct ExpertsWaveWarmPush { ExpertsWavePush p; unsigned slice_down; };
+extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_gu_wave_warm(
+    const unsigned* a_gate, const unsigned* a_up, const float* x, float* act, const unsigned* expert_ids,
+    const unsigned char* sh_gate, const unsigned char* sh_up, const float* sh_gi, float* gate_scalar, const unsigned* a_down,
+    ExpertsWaveWarmPush pc) {
+    zinc_q4k_experts_gu_wave<true>(a_gate, a_up, x, act, expert_ids, sh_gate, sh_up, sh_gi, gate_scalar, pc.p, a_down, pc.slice_down);
 }
 
 // y[row] += sum_e w_e * (down_e[row] . act[e*K ...]) over the routed slots
