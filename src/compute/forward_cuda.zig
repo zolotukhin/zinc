@@ -928,6 +928,9 @@ const spec_history_rows: u32 = 7;
 /// kernels, which cost little more per row, from a state snapshot: after a
 /// rejection it restores the snapshot and replays the accepted tokens.
 const q4_verify_btok_max_rows: u32 = spec_history_rows + 1;
+/// eh_proj rows (tokens x hyper-connection streams) up to which a Qwen4 MTP
+/// catch-up uses the bit-identical btok kernels.
+const q4_catchup_btok_max_rows: u32 = 27;
 /// Drafts per Qwen3.x MTP cycle at most: its paired verify kernels take 2..4 rows.
 const mtp_qwen3_max_draft: u32 = 3;
 const mtp_qwen3_max_verify: u32 = mtp_qwen3_max_draft + 1;
@@ -4214,9 +4217,12 @@ pub const ForwardCuda = struct {
         var cmd: ?command.CudaCommand = if (swap) null else try command.beginCommand(self.ctx);
         // A ping-pong verify left the state before it in pp_prev: replay the
         // accepted rows from there into the live buffer.
+        // Only a rejection restores (committed < the verify's rows), so the
+        // replay reads vectors the scan kept: it keeps every row's but the last.
         const pp = state.pp_used;
         state.pp_used = false;
         std.debug.assert(!pp or swap);
+        std.debug.assert(!pp or committed < ssm_fused_max_tok);
         var rb: ?command.CudaCommand = if (pp) try command.beginCommand(self.ctx) else null;
         for (0..self.d.n_layers) |li| {
             if (self.layer_is_attn[li]) continue;
@@ -4913,6 +4919,8 @@ pub const ForwardCuda = struct {
             if (k + 1 < n) self.submit(cmd);
         }
         if (self.host_preds.len == 0) self.host_preds = try buffer.allocHost(u32, mtp_max_verify);
+        // Dispatches reach the stream as they are recorded (q4MtpDraft's one
+        // sync relies on it too), so the copy follows the last draft's argmax.
         buffer.downloadAsync(self.ctx, &m.verify_tokens, std.mem.sliceAsBytes(self.host_preds[0 .. n + 1]));
         cmd.commitAndWait();
         self.drainPending();
@@ -5107,7 +5115,7 @@ pub const ForwardCuda = struct {
         const sc = &st.batch.?;
         const saved_spec = self.use_spec_btok;
         defer self.use_spec_btok = saved_spec;
-        self.use_spec_btok = T * st.layout.hc <= 27;
+        self.use_spec_btok = T * st.layout.hc <= q4_catchup_btok_max_rows;
 
         var cmd = try command.beginCommand(self.ctx);
         st.mtpInputDispatch(&cmd, &b.hidden, h0, h0_row, h, h_row, &self.layer(L, "nextn.enorm.weight").gpu_buffer, &self.layer(L, "nextn.hnorm.weight").gpu_buffer, &q.ehin, T);
@@ -5121,7 +5129,9 @@ pub const ForwardCuda = struct {
         // the four-row r4 kernel takes 4 rows in about 20 us: a catch-up of 3
         // or more tokens runs one launch per token's hc rows instead.
         // ZINC_MTP_CATCHUP_SPLIT=0 keeps one launch.
-        var parts: [27][2]CudaBuffer = undefined;
+        // use_spec_btok caps rows at q4_catchup_btok_max_rows and a part holds
+        // hc >= 2 of them, so this has room for every part.
+        var parts: [q4_catchup_btok_max_rows][2]CudaBuffer = undefined;
         var n_parts: usize = 0;
         defer for (parts[0..n_parts]) |*p| {
             buffer.freeBuffer(&p[0]);

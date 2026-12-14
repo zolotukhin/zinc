@@ -7388,8 +7388,12 @@ extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_down_grouped(
     // The next expert's words load while this one's pairs run: a wave's
     // experts are a chain of dependent loads otherwise.
     const unsigned* const wrow = a_down + (row * 2u + grp) * 36u;
-    uint4 tn = *(const uint4*)(group + 4u);
-    ZincQ4kWords wn = zinc_q4k_load16(wrow + ((tn.x * pc.slice_a) >> 2), q_off >> 2);
+    uint4 tn = make_uint4(0u, 0u, 0u, 0u);
+    ZincQ4kWords wn = {};
+    if (U > 0u) {
+        tn = *(const uint4*)(group + 4u);
+        wn = zinc_q4k_load16(wrow + ((tn.x * pc.slice_a) >> 2), q_off >> 2);
+    }
     for (unsigned u = 0; u < U; ++u) {
         const uint4 te = tn;
         const ZincQ4kWords wc = wn;
