@@ -1372,13 +1372,9 @@ __device__ __forceinline__ void zinc_topk_ce(unsigned long long& a, unsigned lon
     a = hi;
     b = lo;
 }
-__device__ __forceinline__ void zinc_softmax_top8_wave(const float* logits, unsigned* out, unsigned n_experts, unsigned k, unsigned lane) {
-    unsigned long long s[8];
-#pragma unroll
-    for (unsigned j = 0; j < 8u; ++j) {
-        const unsigned e = lane + 32u * j;
-        s[j] = e < n_experts ? zinc_topk_key(logits[e], e) : 0ull;
-    }
+// The top eight of a whole wave's keys, eight per lane: every lane ends with
+// the same eight, largest first.
+__device__ __forceinline__ void zinc_top8_sort(unsigned long long (&s)[8]) {
     // Batcher's odd-even merge sort of eight, descending.
     zinc_topk_ce(s[0], s[1]); zinc_topk_ce(s[2], s[3]); zinc_topk_ce(s[4], s[5]); zinc_topk_ce(s[6], s[7]);
     zinc_topk_ce(s[0], s[2]); zinc_topk_ce(s[1], s[3]); zinc_topk_ce(s[4], s[6]); zinc_topk_ce(s[5], s[7]);
@@ -1399,6 +1395,15 @@ __device__ __forceinline__ void zinc_softmax_top8_wave(const float* logits, unsi
         zinc_topk_ce(s[0], s[2]); zinc_topk_ce(s[1], s[3]); zinc_topk_ce(s[4], s[6]); zinc_topk_ce(s[5], s[7]);
         zinc_topk_ce(s[0], s[1]); zinc_topk_ce(s[2], s[3]); zinc_topk_ce(s[4], s[5]); zinc_topk_ce(s[6], s[7]);
     }
+}
+__device__ __forceinline__ void zinc_softmax_top8_wave(const float* logits, unsigned* out, unsigned n_experts, unsigned k, unsigned lane) {
+    unsigned long long s[8];
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) {
+        const unsigned e = lane + 32u * j;
+        s[j] = e < n_experts ? zinc_topk_key(logits[e], e) : 0ull;
+    }
+    zinc_top8_sort(s);
     // Every lane holds the same top eight; lane ki keeps the ki-th.
     unsigned long long mine = s[0];
 #pragma unroll
@@ -1555,6 +1560,103 @@ extern "C" __global__ void softmax_topk_batched(const float* logits, unsigned* o
         float inv = (wsum > 0.0f) ? 1.0f / wsum : 0.0f;
         for (unsigned i = 0; i < pc.k; i++)
             ot[pc.k + i] = __float_as_uint(__uint_as_float(ot[pc.k + i]) * inv);
+    }
+}
+
+// softmax_topk_batched on one wave per token (k <= 8, n_experts <= 256) with
+// the same result. Its winner is the largest logit; among equal ones (-0
+// equal to +0) its 64 threads' scan prefers the lowest e % 64, then the
+// lowest e / 64, so the keys order by value, then by that rank
+// (e % 64) * 4 + e / 64, and zinc_top8_sort leaves every lane the same top
+// eight in pick order. Each lane then runs thread 0's softmax, in its order,
+// on the logits as read. That scan never picks NaN or -inf (strict > from
+// -inf), so a token with either, or with fewer than k experts, takes a
+// serial replica of it on lane 0 instead.
+// grid = (ceil(T / 8)), block = 256.
+struct TopkBatchPush { unsigned n_experts, k, T; };
+extern "C" __global__ __launch_bounds__(256) void softmax_topk_batched_wave(const float* logits, unsigned* out, TopkBatchPush pc) {
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned t = blockIdx.x * 8u + (threadIdx.x >> 5);
+    if (t >= pc.T) return; // whole waves
+    const float NEG_INF = __int_as_float(0xff800000);
+    const float* lt = logits + (size_t)t * pc.n_experts;
+    unsigned* ot = out + (size_t)t * 2u * pc.k;
+    unsigned long long s[8];
+    bool odd = false;
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) {
+        const unsigned e = lane + 32u * j;
+        s[j] = 0ull;
+        if (e < pc.n_experts) {
+            const float v = lt[e];
+            odd |= !(v > NEG_INF);
+            s[j] = zinc_topk_key(v, (e & 63u) * 4u + (e >> 6));
+        }
+    }
+#ifdef ZINC_ROCM
+    const bool any_odd = __ballot(odd) != 0ull;
+#else
+    const bool any_odd = __any_sync(0xffffffffu, odd);
+#endif
+    if (any_odd || pc.n_experts < pc.k) {
+        if (lane != 0u) return;
+        // softmax_topk_batched's two-level scan, one thread at a time.
+        unsigned taken[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        float val[8];
+        for (unsigned ki = 0; ki < pc.k; ki++) {
+            float gb = NEG_INF; unsigned gi = 0;
+            for (unsigned th = 0; th < 64u; th++) {
+                float best = NEG_INF; unsigned bidx = 0;
+                for (unsigned i = th; i < pc.n_experts; i += 64u) {
+                    const float v = ((taken[i >> 5] >> (i & 31u)) & 1u) ? NEG_INF : lt[i];
+                    if (v > best) { best = v; bidx = i; }
+                }
+                if (best > gb) { gb = best; gi = bidx; }
+            }
+            ot[ki] = gi;
+            val[ki] = gb;
+            taken[gi >> 5] |= 1u << (gi & 31u);
+        }
+        float maxl = NEG_INF;
+        for (unsigned i = 0; i < pc.k; i++) maxl = fmaxf(maxl, val[i]);
+        float wsum = 0.0f;
+        for (unsigned i = 0; i < pc.k; i++) {
+            val[i] = expf(val[i] - maxl);
+            wsum += val[i];
+        }
+        float inv = (wsum > 0.0f) ? 1.0f / wsum : 0.0f;
+        for (unsigned i = 0; i < pc.k; i++) ot[pc.k + i] = __float_as_uint(val[i] * inv);
+        return;
+    }
+    zinc_top8_sort(s);
+    float val[8];
+    unsigned mine_e = 0u;
+#pragma unroll
+    for (unsigned i = 0; i < 8u; ++i) {
+        const unsigned rank = ~(unsigned)s[i];
+        const unsigned e = (rank >> 2) | ((rank & 3u) << 6);
+        val[i] = i < pc.k ? lt[e] : 0.0f;
+        if (lane == i) mine_e = e;
+    }
+    // Thread 0's softmax, in its order.
+    float maxl = NEG_INF;
+#pragma unroll
+    for (unsigned i = 0; i < 8u; ++i) if (i < pc.k) maxl = fmaxf(maxl, val[i]);
+    float wsum = 0.0f;
+#pragma unroll
+    for (unsigned i = 0; i < 8u; ++i) {
+        if (i < pc.k) {
+            val[i] = expf(val[i] - maxl);
+            wsum += val[i];
+        }
+    }
+    const float inv = (wsum > 0.0f) ? 1.0f / wsum : 0.0f;
+    float mine_w = 0.0f;
+#pragma unroll
+    for (unsigned i = 0; i < 8u; ++i) if (lane == i) mine_w = val[i];
+    if (lane < pc.k) {
+        ot[lane] = mine_e;
+        ot[pc.k + lane] = __float_as_uint(mine_w * inv);
     }
 }
 

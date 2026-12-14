@@ -405,6 +405,7 @@ const LmQ4Sample = struct {
 const EmbedPush = extern struct { K: u32, vocab: u32 };
 // MoE router/combine kernels (byte-match kernels.cu).
 const TopkPush = extern struct { n_experts: u32, k: u32 };
+const TopkBatchPush = extern struct { n_experts: u32, k: u32, T: u32 };
 const MoeAccPush = extern struct { N: u32, n_used: u32, src_stride: u32 };
 const SigmoidAccPush = extern struct { N: u32 };
 // Batched MoE expert matvec: one launch over all n_used experts, GPU-side ids.
@@ -697,6 +698,7 @@ const Pipelines = struct {
     softmax_topk: CudaPipeline,
     softmax_topk_warp: CudaPipeline, // one-warp top-k, no block barriers
     softmax_topk_batched: CudaPipeline, // Effort 29 T2: per-token top-k over all T
+    softmax_topk_batched_wave: CudaPipeline, // the same top-k, one wave per token
     moe_weighted_acc: CudaPipeline,
     sigmoid_scale_acc: CudaPipeline,
     dmmv_q4k_experts: CudaPipeline, // batched gate/up over all experts
@@ -2167,6 +2169,7 @@ pub const ForwardCuda = struct {
         pipes.softmax_topk = try init_guard.createPipeline(src.ptr, "softmax_topk");
         pipes.softmax_topk_warp = try init_guard.createPipeline(src.ptr, "softmax_topk_warp");
         pipes.softmax_topk_batched = try init_guard.createPipeline(src.ptr, "softmax_topk_batched");
+        pipes.softmax_topk_batched_wave = try init_guard.createPipeline(src.ptr, "softmax_topk_batched_wave");
         pipes.moe_weighted_acc = try init_guard.createPipeline(src.ptr, "moe_weighted_acc");
         pipes.sigmoid_scale_acc = try init_guard.createPipeline(src.ptr, "sigmoid_scale_acc");
         pipes.dmmv_q4k_experts = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts");
@@ -6057,8 +6060,7 @@ pub const ForwardCuda = struct {
             try self.fitq.?.ensure(ctx, d, T);
             self.beginAct16Scope();
             self.gemmDispatchPrefill(&cmd, wrouter, &b.ffn_norm, &b.router_logits_e, d.n_experts, d.n_embd, T);
-            const tk = TopkPush{ .n_experts = d.n_experts, .k = n_used };
-            cmd.dispatch(&self.pipes.softmax_topk_batched, .{ T, 1, 1 }, .{ 64, 1, 1 }, &.{ &b.router_logits_e, &b.router_table_e }, &tk, @sizeOf(TopkPush), 0);
+            self.topkBatchedDispatch(&cmd, T, b);
             self.fitqGroupedDispatch(&cmd, L, T, b);
             self.moeSharedPrefill(cmd, L, T, b, false);
             return;
@@ -6099,8 +6101,7 @@ pub const ForwardCuda = struct {
         // the act16 scope keeps through the routed experts (they read act_q8).
         self.beginAct16Scope();
         self.gemmDispatchPrefill(&cmd, wrouter, &b.ffn_norm, &b.router_logits_e, d.n_experts, d.n_embd, T);
-        const tk = TopkPush{ .n_experts = d.n_experts, .k = n_used };
-        cmd.dispatch(&self.pipes.softmax_topk_batched, .{ T, 1, 1 }, .{ 64, 1, 1 }, &.{ &b.router_logits_e, &b.router_table_e }, &tk, @sizeOf(TopkPush), 0);
+        self.topkBatchedDispatch(&cmd, T, b);
 
         // --- Routed experts: gate/up → SwiGLU → down, slot-major per token. -------
         // T2 port: when ZINC_MOE_TC is on (T-gated) and both gate/up are Q4_K, run a
@@ -6274,6 +6275,21 @@ pub const ForwardCuda = struct {
         }
 
         self.moeSharedPrefill(cmd, L, T, b, routed_in_shared);
+    }
+
+    /// Every token's routed experts and weights from its router logits. On
+    /// ROCm (where it is measured) a wave per token runs the same selection
+    /// and softmax (softmax_topk_batched_wave); ZINC_TOPK_WAVE=0 keeps the
+    /// 64-thread block per token.
+    fn topkBatchedDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, T: u32, b: *BatchScratch) void {
+        const d = self.d;
+        if (is_rocm and !is_level_zero and d.n_experts <= 256 and d.n_experts_used <= 8 and envFlag("ZINC_TOPK_WAVE", true)) {
+            const tw = TopkBatchPush{ .n_experts = d.n_experts, .k = d.n_experts_used, .T = T };
+            cmd.dispatch(&self.pipes.softmax_topk_batched_wave, .{ ceilDiv(T, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.router_logits_e, &b.router_table_e }, &tw, @sizeOf(TopkBatchPush), 0);
+            return;
+        }
+        const tk = TopkPush{ .n_experts = d.n_experts, .k = d.n_experts_used };
+        cmd.dispatch(&self.pipes.softmax_topk_batched, .{ T, 1, 1 }, .{ 64, 1, 1 }, &.{ &b.router_logits_e, &b.router_table_e }, &tk, @sizeOf(TopkPush), 0);
     }
 
     /// The tail of moeFfnBlockBatched: the shared expert (dense GEMMs) gated
