@@ -4981,7 +4981,37 @@ pub const ForwardCuda = struct {
 
         var cmd = try command.beginCommand(self.ctx);
         st.mtpInputDispatch(&cmd, &b.hidden, h0, h0_row, h, h_row, &self.layer(L, "nextn.enorm.weight").gpu_buffer, &self.layer(L, "nextn.hnorm.weight").gpu_buffer, &q.ehin, T);
-        self.gemmDispatchPrefill(&cmd, self.layer(L, "nextn.eh_proj.weight"), &q.ehin, &sc.res, d.n_embd, 2 * d.n_embd, T * st.layout.hc);
+        const eh = self.layer(L, "nextn.eh_proj.weight");
+        const hc = st.layout.hc;
+        const rows = T * hc;
+        // Each btok row's sum is dmmv_q8_0_fast's whatever the row count, so
+        // the projection may run in launches of any size with the same bits.
+        // Past 8 rows the single-row btok kernels re-read every row's
+        // activations per weight row (281 us for 16 rows on the R9700), while
+        // the four-row r4 kernel takes 4 rows in about 20 us: a catch-up of 3
+        // or more tokens runs one launch per token's hc rows instead.
+        // ZINC_MTP_CATCHUP_SPLIT=0 keeps one launch.
+        var parts: [27][2]CudaBuffer = undefined;
+        var n_parts: usize = 0;
+        defer for (parts[0..n_parts]) |*p| {
+            buffer.freeBuffer(&p[0]);
+            buffer.freeBuffer(&p[1]);
+        };
+        if (self.use_spec_btok and rows > 8 and hc >= 2 and hc <= 8 and eh.info.type_ == .q8_0 and catchupSplitOn()) {
+            const f4 = @sizeOf(f32);
+            var r: u32 = 0;
+            while (r < rows) : (r += hc) {
+                parts[n_parts][0] = try buffer.aliasBuffer(&q.ehin, @as(usize, r) * 2 * d.n_embd * f4, @as(usize, hc) * 2 * d.n_embd * f4);
+                parts[n_parts][1] = buffer.aliasBuffer(&sc.res, @as(usize, r) * d.n_embd * f4, @as(usize, hc) * d.n_embd * f4) catch |err| {
+                    buffer.freeBuffer(&parts[n_parts][0]);
+                    return err;
+                };
+                n_parts += 1;
+                self.gemmDispatchPrefill(&cmd, eh, &parts[n_parts - 1][0], &parts[n_parts - 1][1], d.n_embd, 2 * d.n_embd, hc);
+            }
+        } else {
+            self.gemmDispatchPrefill(&cmd, eh, &q.ehin, &sc.res, d.n_embd, 2 * d.n_embd, rows);
+        }
         qwen4_cuda.State.resetScratch(sc);
         self.submit(cmd);
         // Only the K/V and indexer keys persist, so the pass stops there.
@@ -10283,6 +10313,13 @@ const qwen4_prefill_chunk: u32 = 2048;
 /// ZINC_Q4K_BTOK_V2=0 restores the v1 kernels.
 fn q4kBtokV2On() bool {
     return envFlag("ZINC_Q4K_BTOK_V2", true);
+}
+
+/// Qwen4 MTP catch-up of three or more tokens: eh_proj as one four-row btok
+/// launch per token rather than one single-row btok launch over every row,
+/// with the same bits. ZINC_MTP_CATCHUP_SPLIT=0 keeps the single launch.
+fn catchupSplitOn() bool {
+    return envFlag("ZINC_MTP_CATCHUP_SPLIT", true);
 }
 
 fn envFlag(name: []const u8, default: bool) bool {
