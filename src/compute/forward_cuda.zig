@@ -152,6 +152,14 @@ const SsmDecodeFusedPush = extern struct {
     gn_flags: u32,
     n_tok: u32,
 };
+/// Byte-matches `SsmRollbackPush` in kernels.cu (ssm_state_rollback).
+const SsmRollbackPush = extern struct { n_group: u32, n_tok: u32 };
+/// Floats of one token's update vectors from ssm_decode_fused_pp
+/// (zinc_ssm_vec_stride in kernels.cu): the group's normalized K, each
+/// head column's d, each head's decay.
+fn ssmVecStride(n_group: u32) u32 {
+    return 3 * n_group * 128 + 2 * n_group;
+}
 /// ssm_decode_fused_rows' push (byte-match kernels.cu): decode's push for the
 /// layer, then where each row's slot keeps its state, in floats per slot, and
 /// each row's slot and conv offset.
@@ -669,6 +677,8 @@ const Pipelines = struct {
     ssm_decode_fused: CudaPipeline, // Qwen4: conv1d_prepare + delta-net + gated norm, a few tokens
     ssm_decode_fused_rows: CudaPipeline, // Qwen4's slot rows: ssm_decode_fused for every row in one launch
     ssm_decode_fused_history: CudaPipeline, // ... keeping each verify row's state
+    ssm_decode_fused_pp: CudaPipeline, // ... keeping each verify row's update vectors instead
+    ssm_state_rollback: CudaPipeline, // the state after a verify's first rows, from those vectors
     ssm_delta_net: CudaPipeline,
     ssm_delta_net_prepare: CudaPipeline, // normalize Q/K + activate gate/beta once per token/head
     ssm_delta_net_col_warp: CudaPipeline, // block-compatible state scan using four wave32 columns
@@ -1061,6 +1071,16 @@ const MtpState = struct {
     // draft limit stay empty.
     recurrent_rows: [spec_history_rows][]CudaBuffer,
     conv_rows: [spec_history_rows][]CudaBuffer,
+    /// [layer], Qwen4 with ZINC_SSM_PINGPONG: a verify scans with
+    /// ssm_decode_fused_pp from the live state into pp_prev[layer], then the
+    /// two trade places, so pp_prev holds the state before the verify and
+    /// pp_vec each row's update vectors; a rejection replays the accepted
+    /// rows from them (ssm_state_rollback). recurrent_rows then hold one
+    /// value a layer. Empty otherwise.
+    pp_prev: []CudaBuffer = &.{},
+    pp_vec: []CudaBuffer = &.{},
+    /// The last verify scanned with ssm_decode_fused_pp.
+    pp_used: bool = false,
     conv_off_snapshot: []u32,
     verify_logits: CudaBuffer, // [mtp_max_verify, vocab]
     verify_argmax: CudaBuffer, // [mtp_max_verify] u32
@@ -1099,6 +1119,8 @@ const MtpState = struct {
             allocator.free(rec);
             allocator.free(conv);
         }
+        freeLayerBuffers(allocator, &self.pp_prev);
+        freeLayerBuffers(allocator, &self.pp_vec);
         allocator.free(self.conv_off_snapshot);
         buffer.freeBuffer(&self.verify_logits);
         buffer.freeBuffer(&self.verify_argmax);
@@ -1284,6 +1306,13 @@ test "prompt lookup grows its drafts after full acceptance and shrinks to what w
     try std.testing.expectEqual(@as(u32, 7), nextLookupDrafts(15, 7));
     try std.testing.expectEqual(@as(u32, 3), nextLookupDrafts(15, 1));
     try std.testing.expectEqual(@as(u32, 7), nextLookupDrafts(5, 5));
+}
+
+/// Free per-layer device buffers (allocLayerBuffers) and empty the slice.
+fn freeLayerBuffers(allocator: std.mem.Allocator, bufs: *[]CudaBuffer) void {
+    for (bufs.*) |*b| buffer.freeBuffer(b);
+    if (bufs.len > 0) allocator.free(bufs.*);
+    bufs.* = &.{};
 }
 
 /// Free one verify row's per-layer state buffers and empty the slices.
@@ -2144,6 +2173,8 @@ pub const ForwardCuda = struct {
         pipes.ssm_decode_fused = try init_guard.createPipeline(src.ptr, "ssm_decode_fused");
         pipes.ssm_decode_fused_rows = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_rows");
         pipes.ssm_decode_fused_history = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_history");
+        pipes.ssm_decode_fused_pp = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_pp");
+        pipes.ssm_state_rollback = try init_guard.createPipeline(src.ptr, "ssm_state_rollback");
         pipes.ssm_delta_net = try init_guard.createPipeline(src.ptr, "ssm_delta_net");
         pipes.ssm_delta_net_prepare = try init_guard.createPipeline(src.ptr, "ssm_delta_net_prepare");
         pipes.ssm_delta_net_col_warp = try init_guard.createPipeline(src.ptr, "ssm_delta_net_col_warp");
@@ -4032,8 +4063,23 @@ pub const ForwardCuda = struct {
         var recurrent: [spec_history_rows][]CudaBuffer = @splat(&.{});
         var conv: [spec_history_rows][]CudaBuffer = @splat(&.{});
         errdefer for (&recurrent, &conv) |*rec, *cv| freeStateRow(a, rec, cv);
+        // Every Qwen4 verify that keeps history scans with the fused kernel
+        // (at most ssm_fused_max_tok rows), so with ping-pong buffers the
+        // recurrent rows are never written. A captured decode graph keeps the
+        // live state's pointers, so it keeps the rows; so does ZINC_SSM_PROFILE,
+        // which runs the scan unfused.
+        const pp = self.q4 != null and self.graph == null and self.ssmBatchFusedOk(2) and
+            host_io.getenv("ZINC_SSM_PROFILE") == null and ssmPingPongOn();
+        var pp_prev: []CudaBuffer = &.{};
+        errdefer freeLayerBuffers(a, &pp_prev);
+        var pp_vec: []CudaBuffer = &.{};
+        errdefer freeLayerBuffers(a, &pp_vec);
+        if (pp) {
+            pp_prev = try self.allocLayerBuffers(d.ssm_state_len);
+            pp_vec = try self.allocLayerBuffers((ssm_fused_max_tok - 1) * ssmVecStride(d.n_group));
+        }
         const rows: usize = if (self.q4 != null) spec_history_rows else self.draftLimit();
-        for (recurrent[0..rows], conv[0..rows]) |*rec, *cv| try self.allocStateRow(rec, cv);
+        for (recurrent[0..rows], conv[0..rows]) |*rec, *cv| try self.allocStateRow(rec, cv, !pp);
 
         const conv_off = try a.alloc(u32, n_layers);
         errdefer a.free(conv_off);
@@ -4071,7 +4117,7 @@ pub const ForwardCuda = struct {
             q.target = try buffer.createBuffer(self.ctx, @as(usize, mtp_max_verify) * h_width * f4);
             q.zero = try buffer.createBuffer(self.ctx, h_width * f4);
             q.ple_snap = try buffer.createBuffer(self.ctx, @max(@as(usize, 1), st.pleStateLen()) * f4);
-            try self.allocStateRow(&q.snap_rec, &q.snap_conv);
+            try self.allocStateRow(&q.snap_rec, &q.snap_conv, true);
             const zeros = try a.alloc(f32, h_width);
             defer a.free(zeros);
             @memset(zeros, 0);
@@ -4107,6 +4153,8 @@ pub const ForwardCuda = struct {
             .special_tokens = special_tokens,
             .recurrent_rows = recurrent,
             .conv_rows = conv,
+            .pp_prev = pp_prev,
+            .pp_vec = pp_vec,
             .conv_off_snapshot = conv_off,
             .verify_logits = verify_logits,
             .verify_argmax = verify_argmax,
@@ -4162,10 +4210,20 @@ pub const ForwardCuda = struct {
         // live buffer trade places.
         const swap = self.graph == null;
         var cmd: ?command.CudaCommand = if (swap) null else try command.beginCommand(self.ctx);
+        // A ping-pong verify left the state before it in pp_prev: replay the
+        // accepted rows from there into the live buffer.
+        const pp = state.pp_used;
+        state.pp_used = false;
+        std.debug.assert(!pp or swap);
+        var rb: ?command.CudaCommand = if (pp) try command.beginCommand(self.ctx) else null;
         for (0..self.d.n_layers) |li| {
             if (self.layer_is_attn[li]) continue;
             self.conv_off[li] = (state.conv_off_snapshot[li] + committed) % (self.d.d_conv - 1);
-            if (cmd) |*c| {
+            if (rb) |*c| {
+                const rp = SsmRollbackPush{ .n_group = self.d.n_group, .n_tok = committed };
+                c.dispatch(&self.pipes.ssm_state_rollback, .{ self.d.n_group, 1, 1 }, .{ 512, 1, 1 }, &.{ &state.pp_prev[li], &self.ssm_state[li], &state.pp_vec[li] }, &rp, @sizeOf(SsmRollbackPush), 0);
+                std.mem.swap(CudaBuffer, &state.conv_rows[row][li], &self.ssm_conv_state[li]);
+            } else if (cmd) |*c| {
                 const rec = CopyPush{ .N = self.d.ssm_state_len };
                 c.dispatch(&self.pipes.copy_f32, .{ ceilDiv(rec.N, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &state.recurrent_rows[row][li], &self.ssm_state[li] }, &rec, @sizeOf(CopyPush), 0);
                 const cv = CopyPush{ .N = self.d.conv_state_len };
@@ -4176,6 +4234,7 @@ pub const ForwardCuda = struct {
             }
         }
         if (cmd) |*c| c.commitAndWait();
+        if (rb) |c| self.submit(c);
     }
 
     /// Run the appended NextN block over already-committed target tokens. The
@@ -4386,10 +4445,25 @@ pub const ForwardCuda = struct {
         try self.checkExecution();
     }
 
+    /// One device buffer per layer: `ssm_elems` floats for a recurrent layer,
+    /// one for an attention layer.
+    fn allocLayerBuffers(self: *ForwardCuda, ssm_elems: u32) ![]CudaBuffer {
+        const a = self.allocator;
+        var out = try a.alloc(CudaBuffer, self.d.n_layers);
+        @memset(out, std.mem.zeroes(CudaBuffer));
+        errdefer freeLayerBuffers(a, &out);
+        for (out, 0..) |*b, li| {
+            const elems: u32 = if (self.layer_is_attn[li]) 1 else ssm_elems;
+            b.* = try buffer.createBuffer(self.ctx, @as(usize, elems) * @sizeOf(f32));
+        }
+        return out;
+    }
+
     /// Allocate one verify row's recurrent and convolution state (one buffer
     /// per layer; attention layers get a placeholder). On error nothing stays
-    /// allocated and both slices stay empty.
-    fn allocStateRow(self: *ForwardCuda, rec: *[]CudaBuffer, conv: *[]CudaBuffer) !void {
+    /// allocated and both slices stay empty. Without `rec_full` the recurrent
+    /// buffers hold one value: the row is never written (MtpState.pp_prev).
+    fn allocStateRow(self: *ForwardCuda, rec: *[]CudaBuffer, conv: *[]CudaBuffer, rec_full: bool) !void {
         const d = self.d;
         const a = self.allocator;
         const n_layers: usize = @intCast(d.n_layers);
@@ -4402,7 +4476,7 @@ pub const ForwardCuda = struct {
         @memset(c, std.mem.zeroes(CudaBuffer));
         errdefer freeStateRow(a, &r, &c);
         for (0..n_layers) |li| {
-            const rec_elems: u32 = if (self.layer_is_attn[li]) 1 else d.ssm_state_len;
+            const rec_elems: u32 = if (self.layer_is_attn[li] or !rec_full) 1 else d.ssm_state_len;
             const conv_elems: u32 = if (self.layer_is_attn[li]) 1 else d.conv_state_len;
             r[li] = try buffer.createBuffer(self.ctx, @as(usize, rec_elems) * @sizeOf(f32));
             c[li] = try buffer.createBuffer(self.ctx, @as(usize, conv_elems) * @sizeOf(f32));
@@ -4860,6 +4934,7 @@ pub const ForwardCuda = struct {
         const long = T > q4_verify_btok_max_rows;
         self.waitPending();
         @memcpy(m.conv_off_snapshot, self.conv_off[0..d.n_layers]);
+        m.pp_used = false;
         var cmd = try command.beginCommand(self.ctx);
         st.pleSnapshot(self, &cmd, &q.ple_snap);
         if (long) for (0..d.n_layers) |li| {
@@ -5628,6 +5703,9 @@ pub const ForwardCuda = struct {
         const conv = ConvBatchPush{ .conv_channels = d.conv_channels, .d_conv = d.d_conv, .kernel_is_f16 = boolU32(wconv.info.type_ == .f16), .n_tok = T, .state_offset = self.conv_off[L] };
         // Qwen4 verify: convolution, scan and gated norm in one launch.
         const fused = !ssm_profile and self.ssmBatchFusedOk(T);
+        // With ping-pong buffers the recurrent history rows hold one value:
+        // only the fused scan may keep history (ensureMtpState).
+        if (self.capture_spec_state and !fused and self.mtp != null and self.mtp.?.pp_prev.len > 0) return error.MtpHistoryUnavailable;
         const use_chunked = !self.capture_spec_state and host_io.getenv("ZINC_SSM_CHUNKED") != null and
             std.mem.eql(u8, host_io.getenv("ZINC_SSM_CHUNKED").?, "1");
         // The prepared column scan shares Q/K normalization across ROCm rows.
@@ -5663,7 +5741,16 @@ pub const ForwardCuda = struct {
                 .gn_flags = self.gatedNormFlags(wnorm),
                 .n_tok = T,
             };
-            if (self.capture_spec_state) {
+            if (self.capture_spec_state and self.mtp.?.pp_prev.len > 0) {
+                const m = &self.mtp.?;
+                const bufs = [_]*const CudaBuffer{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &self.ssm_state[L], &b.z, &wnorm.gpu_buffer, &b.ssm_gn, &m.pp_prev[L], &m.pp_vec[L] } ++
+                    specHistoryRows(&m.conv_rows, L);
+                cmd.dispatch(&self.pipes.ssm_decode_fused_pp, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &bufs, &fp, @sizeOf(SsmDecodeFusedPush), 0);
+                // The scan wrote the state after the verify to pp_prev: it
+                // becomes the live state, and pp_prev keeps the one before.
+                std.mem.swap(CudaBuffer, &m.pp_prev[L], &self.ssm_state[L]);
+                m.pp_used = true;
+            } else if (self.capture_spec_state) {
                 const bufs = [_]*const CudaBuffer{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &self.ssm_state[L], &b.z, &wnorm.gpu_buffer, &b.ssm_gn } ++
                     specHistoryRows(&self.mtp.?.conv_rows, L) ++ specHistoryRows(&self.mtp.?.recurrent_rows, L);
                 cmd.dispatch(&self.pipes.ssm_decode_fused_history, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &bufs, &fp, @sizeOf(SsmDecodeFusedPush), 0);
@@ -10372,6 +10459,15 @@ const qwen4_prefill_chunk: u32 = 2048;
 /// ZINC_Q4K_BTOK_V2=0 restores the v1 kernels.
 fn q4kBtokV2On() bool {
     return envFlag("ZINC_Q4K_BTOK_V2", true);
+}
+
+/// Qwen4 verifies keep the recurrent state before them and each row's update
+/// vectors (ssm_decode_fused_pp) instead of the state after every row, and a
+/// rejection replays the accepted rows (ssm_state_rollback): the same bits
+/// for a fraction of the writes, and no recurrent history rows.
+/// ZINC_SSM_PINGPONG=0 keeps the history rows. Read when MTP state is set up.
+fn ssmPingPongOn() bool {
+    return envFlag("ZINC_SSM_PINGPONG", true);
 }
 
 /// Qwen4 MTP catch-up of three or more tokens: eh_proj as one four-row btok
