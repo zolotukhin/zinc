@@ -39,6 +39,7 @@ typedef struct { unsigned n, hc, rank, stride, wtype; } UpMixPush;
 typedef struct { unsigned M, K, a_offset, x_offset, y_offset, acc_mode; } DmmvPush;
 typedef struct { unsigned N; float eps; } RmsPush;
 typedef struct { unsigned n_experts, K, k, group_t; } RouterTopkPush;
+typedef struct { unsigned n, hc, h0_row, h_row; float eps; } MtpInPush;
 typedef struct {
     unsigned head_dim, n_heads, n_kv_heads, seq_len, attn_scale_bits, sink_offset, chunk, splits;
     unsigned row_block_keys, row_max_splits, row0, list_stride;
@@ -245,6 +246,22 @@ static void build_cases(void) {
         d = f16s((size_t)stride * 128, &by); arg(c, d, by);
         d = guards((size_t)qs[i].rows * stride, &by); arg(c, d, by);
         snprintf(c->what, sizeof c->what, "qsa_score %u row(s) at %u, %u heads", qs[i].rows, qs[i].base, qs[i].heads);
+    }
+    // qwen4_mtp_input: a draft (one token) and a catch-up (four), eight parts
+    // per token. Main's kernel ignores the parts: each writes every value.
+    const struct { unsigned T, h0_row, h_row; int timed; } mi[] = {{1, 2, 0, 1}, {4, 1, 3, 1}, {3, 0, 0, 0}};
+    for (unsigned i = 0; i < sizeof mi / sizeof mi[0]; i++) {
+        const unsigned n = 2048, hc = 4, hn = n * hc, T = mi[i].T;
+        MtpInPush pc = {n, hc, mi[i].h0_row, mi[i].h_row, 1e-6f};
+        Case *c = add("qwen4_mtp_input", T, 8, 256, &pc, sizeof pc, mi[i].timed);
+        size_t by;
+        void *d = floats((size_t)T * n, 1.0f, &by); arg(c, d, by);
+        d = floats((size_t)(mi[i].h0_row + 1) * hn, 1.0f, &by); arg(c, d, by);
+        d = floats((size_t)(mi[i].h_row + T) * hn, 1.0f, &by); arg(c, d, by);
+        d = floats(n, 1.0f, &by); arg(c, d, by);
+        d = floats(hn, 1.0f, &by); arg(c, d, by);
+        d = guards((size_t)T * hn * 2, &by); arg(c, d, by);
+        snprintf(c->what, sizeof c->what, "mtp_input T=%u", T);
     }
     // qwen4_hc_up_mix: decode and a 3-token verify, Q8_0 and BF16, 4 and 5 streams.
     const struct { unsigned T, hc, wtype; int timed; } um[] = {{1, 4, 0, 1}, {1, 4, 1, 1}, {3, 4, 0, 0}, {1, 5, 1, 0}};

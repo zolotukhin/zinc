@@ -17321,23 +17321,33 @@ extern "C" __global__ void qwen4_ple_rewind(const float* old, const float* norme
 // row (t, s) is [enorm(emb_t) ; hnorm(h_t)_s], where hnorm is ONE RMS norm
 // over all hc*n values of h_t, the target's residual streams before the
 // token. h_t is row h0_row of `h0` for t = 0 and row h_row + t - 1 of `h`
-// after it. grid = T, block = 256.
+// after it. grid = (T, parts), block = 256: every part of a token computes
+// both sums the same way (the same bits) and writes its share of the hc*n
+// output pairs. A draft has one token, so a single block used to walk all
+// of them; the loads go out several at a time now (unrolled, restrict) and
+// parts spread the writes.
 struct Qwen4MtpInPush { unsigned n, hc, h0_row, h_row; float eps; };
-extern "C" __global__ void qwen4_mtp_input(const float* emb, const float* h0, const float* h, const float* we, const float* wh,
-                                           float* out, Qwen4MtpInPush pc) {
+extern "C" __global__ void qwen4_mtp_input(const float* __restrict__ emb, const float* __restrict__ h0, const float* __restrict__ h,
+                                           const float* __restrict__ we, const float* __restrict__ wh,
+                                           float* __restrict__ out, Qwen4MtpInPush pc) {
     const unsigned t = blockIdx.x;
     const unsigned hn = pc.hc * pc.n;
     const float* e = emb + (size_t)t * pc.n;
     const float* ht = t == 0 ? h0 + (size_t)pc.h0_row * hn : h + (size_t)(pc.h_row + t - 1u) * hn;
     float se = 0.0f, sh = 0.0f;
+#pragma unroll 8
     for (unsigned i = threadIdx.x; i < pc.n; i += blockDim.x) se += e[i] * e[i];
+#pragma unroll 8
     for (unsigned i = threadIdx.x; i < hn; i += blockDim.x) sh += ht[i] * ht[i];
     se = zinc_block_reduce_sum_all(se);
     sh = zinc_block_reduce_sum_all(sh);
     const float re = rsqrtf(se / (float)pc.n + pc.eps);
     const float rh = rsqrtf(sh / (float)hn + pc.eps);
     float* o = out + (size_t)t * hn * 2u;
-    for (unsigned i = threadIdx.x; i < hn; i += blockDim.x) {
+    const unsigned share = (hn + gridDim.y - 1u) / gridDim.y;
+    const unsigned end = min(hn, (blockIdx.y + 1u) * share);
+#pragma unroll 4
+    for (unsigned i = blockIdx.y * share + threadIdx.x; i < end; i += blockDim.x) {
         const unsigned s = i / pc.n, j = i - s * pc.n;
         float* row = o + (size_t)s * 2u * pc.n;
         row[j] = we[j] * (e[j] * re);
