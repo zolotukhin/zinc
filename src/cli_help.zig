@@ -72,6 +72,7 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
         \\  zinc -hf <owner/model[:quant]> [--prompt "Hello"]
         \\  zinc --check [-m <model.gguf> | --model-id <id>]
         \\  zinc model <list|pull|use|active|rm> [args]
+        \\  zinc upgrade [--check | --rollback | v<version>]
         \\
         \\Common options:
         \\  -m, --model <path>       GGUF model file to load
@@ -98,6 +99,12 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
         \\  model use <id>           Set the active managed model for future runs
         \\  model active             Print the active managed model
         \\  model rm [-f] <id>       Remove a cached model (catalog or hf-- id)
+        \\
+        \\Upgrades (installations made by install.sh):
+        \\  upgrade                  Install the latest stable release for this backend
+        \\  upgrade v<version>       Install that release, for example v0.3.1
+        \\  upgrade --check          Report whether a newer stable release exists
+        \\  upgrade --rollback       Return to the release that was active before
         \\
         \\Diagnostics:
         \\  --check [--json]         Run system diagnostics and verify dependencies
