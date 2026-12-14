@@ -29,6 +29,10 @@
 // slot server must reuse a checkpoint for every second turn and still answer
 // both turns as solo does, row for row. It runs solo and batched only.
 //
+// --lengths a,b,... gives each prompt's length in tokens, about, instead of
+// the default set: for example prompts whose decode crosses a position where
+// a kernel changes path.
+//
 // --vram-file names a file that reads as
 // the device's used memory in bytes (amdgpu's mem_info_vram_used): each run
 // then reports what its server held once ready and the most it reached.
@@ -76,16 +80,18 @@ export function parseArgs(argv) {
       '--sidecar': 'sidecar',
       '--kv-cache': 'kvCache',
       '--vram-file': 'vramFile',
+      '--lengths': 'lengths',
     }[argv[i]];
     if (!key || !argv[i + 1] || argv[i + 1].startsWith('--'))
       throw new Error(
-        'Use --model FILE --gpu DEVICE --output DIR [--zinc BIN --slots 2-8 --tokens N --kv-cache q8|f32 --fill|--turns --sidecar FILE --vram-file FILE]',
+        'Use --model FILE --gpu DEVICE --output DIR [--zinc BIN --slots 2-8 --tokens N --kv-cache q8|f32 --fill|--turns --lengths A,B,... --sidecar FILE --vram-file FILE]',
       );
     opts[key] = argv[++i];
   }
   opts.gpu ??= process.env.ZINC_GPU;
   opts.slots = Number(opts.slots);
   opts.tokens = Number(opts.tokens);
+  if (opts.lengths !== undefined) opts.lengths = opts.lengths.split(',').map(Number);
   if (
     !opts.model ||
     !opts.gpu ||
@@ -97,10 +103,15 @@ export function parseArgs(argv) {
     opts.tokens < 2 ||
     opts.tokens > 256 ||
     !(opts.kvCache in slotBudget) ||
-    (opts.fill && opts.turns)
+    (opts.fill && opts.turns) ||
+    (opts.lengths !== undefined &&
+      (opts.fill ||
+        opts.turns ||
+        opts.lengths.length !== opts.slots ||
+        !opts.lengths.every((n) => Number.isSafeInteger(n) && n >= 30)))
   )
     throw new Error(
-      'A model, GPU, fresh output directory, 2 to 8 slots, 2 to 256 tokens, a q8 or f32 cache and at most one of --fill and --turns are required',
+      'A model, GPU, fresh output directory, 2 to 8 slots, 2 to 256 tokens, a q8 or f32 cache, at most one of --fill, --turns and --lengths, and one length of 30 or more per slot are required',
     );
   return opts;
 }
@@ -216,6 +227,15 @@ export function turnPrompts(n) {
   );
 }
 
+/** Prompts of about `lengths` tokens each (30 at least, the opening alone). */
+export function lengthPrompts(lengths) {
+  const heads = prompts(lengths.length).map((p) => p.split('.')[0]);
+  return lengths.map(
+    (n, i) =>
+      `${heads[i]}.${' The weather was unremarkable that day.'.repeat(Math.max(0, Math.floor((n - 30) / paddingTokens)))}`,
+  );
+}
+
 /** A conversation's second turn: its first prompt, the reply, and a follow-up. */
 export function followUp(text, reply) {
   return [
@@ -263,7 +283,9 @@ export async function validate(opts) {
     ? fillPrompts(opts.slots, context)
     : opts.turns
       ? turnPrompts(opts.slots)
-      : prompts(opts.slots);
+      : opts.lengths
+        ? lengthPrompts(opts.lengths)
+        : prompts(opts.slots);
   const report = {
     model: path.basename(model),
     slots: opts.slots,

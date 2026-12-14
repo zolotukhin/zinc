@@ -4,6 +4,7 @@ import {
   compareHashes,
   compareReplies,
   fillPrompts,
+  lengthPrompts,
   followUp,
   memoryFallbacks,
   paddingTokens,
@@ -35,6 +36,12 @@ test('model-loading validator requires explicit inputs and 2 to 8 slots', () => 
   expect(parseArgs([...args, '--fill', '--slots', '2']).fill).toBe(true);
   expect(parseArgs([...args, '--turns']).turns).toBe(true);
   expect(() => parseArgs([...args, '--fill', '--turns'])).toThrow();
+  expect(parseArgs([...args, '--slots', '2', '--lengths', '1960,70000']).lengths).toEqual([
+    1960, 70000,
+  ]);
+  expect(() => parseArgs([...args, '--slots', '2', '--lengths', '1960'])).toThrow();
+  expect(() => parseArgs([...args, '--slots', '2', '--lengths', '10,70000'])).toThrow();
+  expect(() => parseArgs([...args, '--slots', '2', '--lengths', '1960,70000', '--fill'])).toThrow();
   expect(() => parseArgs([...args, '--kv-cache', 'q4'])).toThrow();
   expect(parseArgs([...args, '--vram-file', 'used']).vramFile).toBe('used');
   expect(parseArgs([...args, '--slots', '8']).slots).toBe(8);
@@ -138,4 +145,14 @@ test('checkpoint reuses are read from a server log', () => {
     [2048, 3101],
   ]);
   expect(parseReuse('nothing')).toEqual([]);
+});
+
+test('prompts of given lengths come out near them', () => {
+  const texts = lengthPrompts([30, 1950, 70000]);
+  const tokens = texts.map((t) => (t.split('.').length - 2) * paddingTokens + 30);
+  expect(tokens[0]).toBe(30);
+  for (const [i, n] of [1950, 70000].entries()) {
+    expect(tokens[i + 1]).toBeLessThanOrEqual(n);
+    expect(tokens[i + 1]).toBeGreaterThan(n - paddingTokens);
+  }
 });
