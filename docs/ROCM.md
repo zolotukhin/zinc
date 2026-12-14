@@ -16,7 +16,7 @@ The ROCm archive needs Linux x86_64 with **glibc 2.39+** and the validated
 **ROCm 10.2.0** stack: HIP, hipRTC, hipBLAS, HIP headers and rocWMMA headers.
 Ubuntu 24.04 is the reference userspace. Even the prebuilt archive compiles
 embedded kernels at runtime, so runtime libraries alone are insufficient. The
-stable 0.3.1 archive was qualified on ROCm 10.2.0. The older 0.2.0 archive was
+stable 0.4.0 archive was qualified on ROCm 10.2.0. The older 0.2.0 archive was
 qualified on ROCm 7.2.4; it also loads on 10.2.0, but its release validation ran
 only on 7.2.4.
 
@@ -48,7 +48,7 @@ The release reference is the Radeon AI PRO R9700 (`gfx1201`) with Linux kernel
 7.2.2. That kernel version records the measured machine; it is not a fixed build
 requirement. The running `amdgpu` driver, ROCr runtime and ROCm userspace must
 support the same GPU target. This evidence does not qualify every RDNA3/RDNA4
-card. See the [0.3.1 release results](/zinc/validation/release-candidate-0.3.1.json).
+card. See the [0.4.0 release results](/zinc/validation/release-candidate-0.4.0.json).
 
 ### ROCm 7.2.x
 
@@ -138,8 +138,8 @@ download is 34.9 GB.
 - **Memory.** About 21 GB of weights go to the card, plus 2 GB for the MTP
   block. The 11.5 GB per-layer n-gram table stays in the file mapping and is
   read from host memory. Leave that much RAM for the page cache.
-- **Context.** The managed id defaults to 262,144 tokens (65,536 in the 0.3.1
-  archive and earlier); the model's own window is 1,048,576. Past 131,072
+- **Context.** The managed id defaults to 262,144 tokens (65,536 before
+  0.4.0); the model's own window is 1,048,576. Past 131,072
   tokens the KV cache is Q8 (below). On the R9700, 28.2 GiB is held after
   loading, because the run-time scratch is reserved at startup since #208;
   the F16 weight cache for prompt processing then takes 3.3 GiB of what is
@@ -264,7 +264,7 @@ slowly than the Q4_0 Inkling.
 
 ## Browser chat on HIP
 
-The stable 0.3.1 archive serves browser chat at `/` and `/chat`. Start with an
+The stable 0.4.0 archive serves browser chat at `/` and `/chat`. Start with an
 installed model. On the RX 9070 XT or R9700, start with Inkling 2 Mini when
 it appears in your supported model list.
 
@@ -276,7 +276,7 @@ This interface supports installed-model switching and unload/reload when the
 server advertises them. Install weights with the model CLI first. Thinking and
 MTP controls follow the active model's capabilities, and so does sampling.
 Use `--no-browser` over SSH and forward the server port to your computer.
-The [release record](/zinc/validation/release-candidate-0.3.1.json) includes the R9700 browser and API checks.
+The [release record](/zinc/validation/release-candidate-0.4.0.json) includes the R9700 browser and API checks.
 
 The [R9700 browser/API preview check](/zinc/validation/rocm-browser-chat-2026-11-17.json)
 records 64K F32 capacity, a 21,040-token synthetic retrieval and a fresh request
