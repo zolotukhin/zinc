@@ -1,0 +1,267 @@
+// Run only on a GPU test host. No model is loaded.
+// git show origin/main:src/shaders/cuda/kernels.cu > /tmp/zinc-dpp-reference.cu
+// cc -O2 -std=c11 -D_POSIX_C_SOURCE=200809L -D__HIP_PLATFORM_AMD__=1 \
+//   -Isrc/cuda -I/opt/rocm/include tools/validate_rocm_warp_dpp.c \
+//   src/rocm/rocm_shim.c -L/opt/rocm/lib -Wl,-rpath,/opt/rocm/lib \
+//   -lamdhip64 -lhiprtc -lhipblas -lm -o /tmp/validate-rocm-warp-dpp
+// ROCR_VISIBLE_DEVICES=<device> /tmp/validate-rocm-warp-dpp /tmp/zinc-dpp-reference.cu
+//
+// Warp sums through DPP and v_permlanex16 instead of ds_bpermute must not
+// change a bit. This runs kernels of each reduction shape from the reference
+// source and from this tree on the same inputs: qwen4_qsa_score (an xor
+// butterfly per head), qwen4_hc_up_mix (a warp sum per stream),
+// dmmv_q8_0_fast at 64 threads and dmmv_bf16 at 256 (warp sums joined in
+// shared memory) and rms_norm (a block sum). Every word of every buffer,
+// in-place ones and guards included, must match. Then it times both.
+#include "cuda_shim.h"
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+typedef struct { unsigned t0, base, heads, stride, kpool, n_top; float scale; } QsaScorePush;
+typedef struct { unsigned n, hc, rank, stride, wtype; } UpMixPush;
+typedef struct { unsigned M, K, a_offset, x_offset, y_offset, acc_mode; } DmmvPush;
+typedef struct { unsigned N; float eps; } RmsPush;
+enum { GUARD = 64, MAX_ARGS = 6 };
+static const unsigned guard = 0x7FC0DEADu;
+
+static void fail(const char *what) {
+    fprintf(stderr, "FAIL: %s (%s)\n", what, cuda_last_error());
+    exit(1);
+}
+static char *source(const char *name) {
+    FILE *f = fopen(name, "rb");
+    if (!f || fseek(f, 0, SEEK_END)) fail("open source");
+    long n = ftell(f);
+    if (n < 0 || fseek(f, 0, SEEK_SET)) fail("source size");
+    char *s = malloc((size_t)n + 1);
+    if (!s || fread(s, 1, (size_t)n, f) != (size_t)n) fail("read source");
+    fclose(f); s[n] = 0; return s;
+}
+static void *host(size_t bytes) {
+    void *p = malloc(bytes ? bytes : 1);
+    if (!p) fail("host allocation");
+    return p;
+}
+
+static uint64_t g_rng = 0x51ed2701f3a5c7b9ull;
+static uint32_t rnd(void) {
+    g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17;
+    return (uint32_t)(g_rng >> 16);
+}
+static float normal(void) {
+    const float u1 = ((rnd() >> 8) + 0.5f) / 16777216.0f, u2 = ((rnd() >> 8) + 0.5f) / 16777216.0f;
+    return sqrtf(-2.0f * logf(u1)) * cosf(6.2831853f * u2);
+}
+static uint16_t to_f16(float f) {
+    uint32_t u; memcpy(&u, &f, 4);
+    const uint16_t sign = (uint16_t)((u >> 16) & 0x8000u);
+    const int e = (int)((u >> 23) & 0xff) - 127 + 15;
+    if (e <= 0) return sign;
+    uint32_t m = u & 0x7fffffu, h = ((uint32_t)e << 10) | (m >> 13);
+    if ((m & 0x1fffu) > 0x1000u || ((m & 0x1fffu) == 0x1000u && (h & 1u))) h++;
+    return (uint16_t)(sign | h);
+}
+
+// A buffer's contents: n floats of scale * normal(), then GUARD guard words.
+static void *floats(size_t n, float scale, size_t *bytes) {
+    *bytes = (n + GUARD) * 4;
+    float *p = host(*bytes);
+    for (size_t i = 0; i < n; i++) p[i] = scale * normal();
+    for (size_t i = n; i < n + GUARD; i++) memcpy(p + i, &guard, 4);
+    return p;
+}
+static void *guards(size_t n, size_t *bytes) {
+    *bytes = (n + GUARD) * 4;
+    unsigned *p = host(*bytes);
+    for (size_t i = 0; i < n + GUARD; i++) p[i] = guard;
+    return p;
+}
+static void *q8_0(size_t rows, unsigned K, size_t *bytes) {
+    *bytes = rows * (K / 32) * 34 + GUARD;
+    unsigned char *w = host(*bytes);
+    for (size_t b = 0; b < rows * (K / 32); b++) {
+        const uint16_t d = to_f16(0.002f + 0.02f * (rnd() & 0xffff) / 65536.0f);
+        w[34 * b] = (unsigned char)d; w[34 * b + 1] = (unsigned char)(d >> 8);
+        for (int k = 0; k < 32; k++) w[34 * b + 2 + k] = (unsigned char)(int8_t)((int)(rnd() % 255) - 127);
+    }
+    memset(w + rows * (K / 32) * 34, 0xA5, GUARD);
+    return w;
+}
+static void *bf16(size_t n, size_t *bytes) {
+    *bytes = n * 2 + GUARD;
+    unsigned char *w = host(*bytes);
+    for (size_t i = 0; i < n; i++) {
+        float f = 0.05f * normal(); uint32_t u; memcpy(&u, &f, 4);
+        w[2 * i] = (unsigned char)(u >> 16); w[2 * i + 1] = (unsigned char)(u >> 24);
+    }
+    memset(w + n * 2, 0xA5, GUARD);
+    return w;
+}
+static void *f16s(size_t n, size_t *bytes) {
+    *bytes = n * 2 + GUARD;
+    uint16_t *p = host(*bytes);
+    for (size_t i = 0; i < n; i++) p[i] = to_f16(0.7f * normal());
+    memset((unsigned char *)p + n * 2, 0xA5, GUARD);
+    return p;
+}
+
+typedef struct {
+    char what[96];
+    const char *kernel;
+    unsigned grid[3], block;
+    void *data[MAX_ARGS];
+    size_t bytes[MAX_ARGS];
+    unsigned nargs;
+    unsigned char push[64];
+    size_t psize;
+    int timed;
+} Case;
+
+typedef struct { CudaCtx *ctx; const char *src; const char *names[64]; CudaPipe *pipes[64]; unsigned n; } Side;
+static CudaPipe *pipe_for(Side *s, const char *name) {
+    for (unsigned i = 0; i < s->n; i++) if (!strcmp(s->names[i], name)) return s->pipes[i];
+    CudaPipe *p = cuda_create_pipeline(s->ctx, s->src, name, NULL, 0);
+    if (!p || s->n == 64) fail(name);
+    s->names[s->n] = name; s->pipes[s->n++] = p;
+    return p;
+}
+
+// Runs a case `times` times back to back; out (if any) gets every buffer.
+static double run(Side *s, const Case *c, unsigned char **out, unsigned times) {
+    CudaPipe *p = pipe_for(s, c->kernel);
+    CudaBuf *b[MAX_ARGS];
+    for (unsigned i = 0; i < c->nargs; i++) {
+        b[i] = cuda_create_buffer(s->ctx, c->bytes[i]);
+        if (!b[i]) fail("device allocation");
+        cuda_upload(s->ctx, b[i], c->data[i], c->bytes[i]);
+    }
+    unsigned block[3] = {c->block, 1, 1};
+    double best = 1e30;
+    for (int k = 0; k < (times > 1 ? 4 : 1); k++) {
+        struct timespec a, z;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        CudaCmd *cmd = cuda_begin_command(s->ctx);
+        for (unsigned i = 0; i < times; i++) cuda_dispatch(cmd, p, c->grid, block, b, c->nargs, c->push, c->psize, 0);
+        cuda_commit_and_wait(cmd);
+        clock_gettime(CLOCK_MONOTONIC, &z);
+        if (*cuda_last_error()) fail("launch");
+        const double per = ((z.tv_sec - a.tv_sec) * 1e6 + (z.tv_nsec - a.tv_nsec) / 1e3) / times;
+        if ((k > 0 || times == 1) && per < best) best = per; // the first of four warms up
+    }
+    for (unsigned i = 0; i < c->nargs; i++) {
+        if (out) cuda_download(s->ctx, b[i], out[i], c->bytes[i]);
+        cuda_free_buffer(b[i]);
+    }
+    return best;
+}
+
+static Case cases[64];
+static unsigned ncases;
+static Case *add(const char *kernel, unsigned gx, unsigned gy, unsigned block, const void *push, size_t psize, int timed) {
+    Case *c = &cases[ncases++];
+    memset(c, 0, sizeof *c);
+    c->kernel = kernel; c->grid[0] = gx; c->grid[1] = gy; c->grid[2] = 1; c->block = block;
+    memcpy(c->push, push, psize); c->psize = psize; c->timed = timed;
+    return c;
+}
+static void arg(Case *c, void *data, size_t bytes) { c->data[c->nargs] = data; c->bytes[c->nargs++] = bytes; }
+
+static void build_cases(void) {
+    // qwen4_qsa_score: decode rows at 239K, 4 heads and 1; a verify straddling
+    // the first selecting position; a 4K pair.
+    const struct { unsigned base, rows, heads; int timed; } qs[] = {
+        {239133, 1, 4, 1}, {239133, 4, 4, 1}, {239133, 1, 1, 0}, {2045, 8, 3, 0}, {4090, 2, 2, 0}};
+    for (unsigned i = 0; i < sizeof qs / sizeof qs[0]; i++) {
+        const unsigned stride = 65536, blocks = (qs[i].base + qs[i].rows) / 4;
+        QsaScorePush pc = {0, qs[i].base, qs[i].heads, stride, 4, 512, 1.0f / sqrtf(128.0f)};
+        Case *c = add("qwen4_qsa_score", (blocks + 31) / 32, qs[i].rows, 256, &pc, sizeof pc, qs[i].timed);
+        size_t by;
+        void *d = floats((size_t)qs[i].rows * qs[i].heads * 128, 1.0f, &by); arg(c, d, by);
+        d = f16s((size_t)stride * 128, &by); arg(c, d, by);
+        d = guards((size_t)qs[i].rows * stride, &by); arg(c, d, by);
+        snprintf(c->what, sizeof c->what, "qsa_score %u row(s) at %u, %u heads", qs[i].rows, qs[i].base, qs[i].heads);
+    }
+    // qwen4_hc_up_mix: decode and a 3-token verify, Q8_0 and BF16, 4 and 5 streams.
+    const struct { unsigned T, hc, wtype; int timed; } um[] = {{1, 4, 0, 1}, {1, 4, 1, 1}, {3, 4, 0, 0}, {1, 5, 1, 0}};
+    for (unsigned i = 0; i < sizeof um / sizeof um[0]; i++) {
+        const unsigned n = 2048, rank = 256, stride = rank + um[i].hc;
+        UpMixPush pc = {n, um[i].hc, rank, stride, um[i].wtype};
+        Case *c = add("qwen4_hc_up_mix", n / 8, um[i].T, 256, &pc, sizeof pc, um[i].timed);
+        size_t by;
+        void *d = um[i].wtype ? bf16((size_t)um[i].hc * n * rank, &by) : q8_0((size_t)um[i].hc * n, rank, &by); arg(c, d, by);
+        d = floats((size_t)um[i].T * stride, 2.0f, &by); arg(c, d, by);
+        d = floats((size_t)um[i].T * um[i].hc * n, 1.0f, &by); arg(c, d, by);
+        d = guards((size_t)um[i].T * n, &by); arg(c, d, by);
+        d = floats((size_t)um[i].T * n, 1.0f, &by); arg(c, d, by);
+        snprintf(c->what, sizeof c->what, "hc_up_mix %s T=%u hc=%u", um[i].wtype ? "BF16" : "Q8_0", um[i].T, um[i].hc);
+    }
+    // dmmv_q8_0_fast at 64 threads (decode), acc_mode 1 once.
+    const struct { unsigned M, K, T, acc; int timed; } q8[] = {{2048, 8192, 1, 0, 1}, {12288, 2048, 1, 0, 1}, {2048, 2048, 1, 1, 1}, {512, 4096, 3, 0, 0}};
+    for (unsigned i = 0; i < sizeof q8 / sizeof q8[0]; i++) {
+        DmmvPush pc = {q8[i].M, q8[i].K, 0, 0, 0, q8[i].acc};
+        Case *c = add("dmmv_q8_0_fast", q8[i].M, q8[i].T, 64, &pc, sizeof pc, q8[i].timed);
+        size_t by;
+        void *d = q8_0(q8[i].M, q8[i].K, &by); arg(c, d, by);
+        d = floats((size_t)q8[i].T * q8[i].K, 1.0f, &by); arg(c, d, by);
+        d = q8[i].acc ? floats((size_t)q8[i].T * q8[i].M, 1.0f, &by) : guards((size_t)q8[i].T * q8[i].M, &by); arg(c, d, by);
+        snprintf(c->what, sizeof c->what, "q8_0_fast M=%u K=%u T=%u%s", q8[i].M, q8[i].K, q8[i].T, q8[i].acc ? " acc" : "");
+    }
+    // dmmv_bf16 at 256 threads: the aligned path and a K that is not a multiple of 8.
+    const struct { unsigned M, K, T; int timed; } bf[] = {{2048, 2048, 1, 1}, {4096, 2048, 1, 1}, {300, 2046, 2, 0}};
+    for (unsigned i = 0; i < sizeof bf / sizeof bf[0]; i++) {
+        DmmvPush pc = {bf[i].M, bf[i].K, 0, 0, 0, 0};
+        Case *c = add("dmmv_bf16", bf[i].M, bf[i].T, 256, &pc, sizeof pc, bf[i].timed);
+        size_t by;
+        void *d = bf16((size_t)bf[i].M * bf[i].K, &by); arg(c, d, by);
+        d = floats((size_t)bf[i].T * bf[i].K, 1.0f, &by); arg(c, d, by);
+        d = guards((size_t)bf[i].T * bf[i].M, &by); arg(c, d, by);
+        snprintf(c->what, sizeof c->what, "bf16 M=%u K=%u T=%u", bf[i].M, bf[i].K, bf[i].T);
+    }
+    // rms_norm: one block of 256 per token.
+    const struct { unsigned N, T; int timed; } rn[] = {{2048, 1, 1}, {2048, 5, 0}, {8192, 2, 0}};
+    for (unsigned i = 0; i < sizeof rn / sizeof rn[0]; i++) {
+        RmsPush pc = {rn[i].N, 1e-6f};
+        Case *c = add("rms_norm", rn[i].T, 1, 256, &pc, sizeof pc, rn[i].timed);
+        size_t by;
+        void *d = floats((size_t)rn[i].T * rn[i].N, 3.0f, &by); arg(c, d, by);
+        d = floats(rn[i].N, 1.0f, &by); arg(c, d, by);
+        d = guards((size_t)rn[i].T * rn[i].N, &by); arg(c, d, by);
+        snprintf(c->what, sizeof c->what, "rms_norm N=%u T=%u", rn[i].N, rn[i].T);
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) { fprintf(stderr, "Pass the reference kernel source path.\n"); return 2; }
+    Side ref = {cuda_init(0), source(argv[1]), {0}, {0}, 0}, cur = {cuda_init(0), source("src/shaders/cuda/kernels.cu"), {0}, {0}, 0};
+    if (!ref.ctx || !cur.ctx) fail("GPU init");
+    build_cases();
+    for (unsigned i = 0; i < ncases; i++) {
+        const Case *c = &cases[i];
+        unsigned char *a[MAX_ARGS], *b[MAX_ARGS];
+        for (unsigned k = 0; k < c->nargs; k++) { a[k] = host(c->bytes[k]); b[k] = host(c->bytes[k]); }
+        run(&ref, c, a, 1);
+        run(&cur, c, b, 1);
+        for (unsigned k = 0; k < c->nargs; k++) {
+            if (memcmp(a[k], b[k], c->bytes[k])) {
+                size_t j = 0;
+                while (a[k][j] == b[k][j]) j++;
+                fprintf(stderr, "%s: buffer %u differs first at byte %zu\n", c->what, k, j);
+                fail("this tree differs from the reference");
+            }
+            free(a[k]); free(b[k]);
+        }
+    }
+    printf("PASS: %u cases; every buffer matches the reference word for word\n", ncases);
+
+    printf("\nmicroseconds per launch, 400 back to back: reference -> this tree\n");
+    for (unsigned i = 0; i < ncases; i++) {
+        if (!cases[i].timed) continue;
+        const double a = run(&ref, &cases[i], NULL, 400), b = run(&cur, &cases[i], NULL, 400);
+        printf("  %-40s %8.2f -> %8.2f  (%.2fx)\n", cases[i].what, a, b, a / b);
+    }
+    return 0;
+}

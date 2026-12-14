@@ -128,10 +128,46 @@ __device__ __forceinline__ void zinc_q4k_scale_min(int j, const unsigned char* q
     }
 }
 
+// v from lane (lane ^ O) of the warp. On RDNA (gfx10..12, wave32) this is
+// DPP row_xmask for O < 16 and v_permlanex16 for O = 16, both in the VALU;
+// HIP's __shfl_xor is a ds_bpermute through the LDS crossbar. The value is
+// the same, so a reduction built on it adds the same operands in the same
+// tree. All 32 lanes must be active, as __shfl_xor_sync's full mask requires.
+#if defined(ZINC_ROCM) && (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
+#define ZINC_LANE_DPP 1
+#endif
+template <int O> __device__ __forceinline__ float zinc_lane_xor(float v) {
+#ifdef ZINC_LANE_DPP
+    const int x = __float_as_int(v);
+    if constexpr (O == 16)
+        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+    else
+        return __int_as_float(__builtin_amdgcn_update_dpp(x, x, 0x160 + O, 0xF, 0xF, false)); // row_xmask:O
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
+}
+
+// The xor butterfly sum: every lane ends with the warp's total.
+__device__ __forceinline__ float zinc_warp_xor_sum(float v) {
+    v += zinc_lane_xor<16>(v);
+    v += zinc_lane_xor<8>(v);
+    v += zinc_lane_xor<4>(v);
+    v += zinc_lane_xor<2>(v);
+    v += zinc_lane_xor<1>(v);
+    return v;
+}
+
 __device__ __forceinline__ float zinc_warp_reduce_sum(float v) {
+#ifdef ZINC_LANE_DPP
+    // Lane 0 adds lane o's value at each step, as in the shfl_down tree
+    // below, so lane 0's sum is the same; every lane gets it here.
+    return zinc_warp_xor_sum(v);
+#else
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
     return v;
+#endif
 }
 
 // Warp reduce with broadcast — result valid in ALL lanes (no __syncthreads)
@@ -16832,9 +16868,7 @@ extern "C" __global__ void qwen4_qsa_score(const float* q, const half* pooled, f
         float sum = 0.0f;
         for (unsigned h = 0; h < pc.heads; ++h) {
             const float* qh = qs + h * 128u + lane * 4u;
-            float dot = qh[0] * k0 + qh[1] * k1 + qh[2] * k2 + qh[3] * k3;
-            #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+            const float dot = zinc_warp_xor_sum(qh[0] * k0 + qh[1] * k1 + qh[2] * k2 + qh[3] * k3);
             sum += fmaxf(dot, 0.0f);
         }
         if (lane == 0u) scores[(size_t)tl * pc.stride + g] = sum * pc.scale;
