@@ -15,6 +15,12 @@
 // the scores buffer, unwritten guards included, must match. Then it times this
 // tree's qwen4_qsa_score and qwen4_qsa_score_lanes per call, the lane kernel
 // with the grid qwen4_cuda.zig gives it, and marks where qwen4_cuda.zig uses it.
+//
+// Prefill's WMMA scores: this tree's qwen4_qsa_score_wmma_k8 (eight key groups
+// per wave, one staged query tile for 1,024 blocks) against its
+// qwen4_qsa_score_wmma (one group), on 1 to 4 heads, partial 16-token tiles,
+// rows at or under the selection budget, and the last rows of a 256K window.
+// Every word, guards included, must match.
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -128,7 +134,49 @@ static float *make_q(size_t n) {
     return q;
 }
 
-static unsigned g_cases;
+static unsigned g_cases, g_wide_cases;
+
+// One prefill WMMA score launch of `rows` tokens from t0, `per_block` blocks a
+// workgroup, into a scores buffer of guards.
+static void run_wmma(Side s, unsigned per_block, CudaBuf *pooled, const float *q, size_t qn, unsigned t0, unsigned base,
+                     unsigned heads, unsigned rows, unsigned *out) {
+    const unsigned blocks = (base + t0 + rows) / KPOOL;
+    const size_t sn = (size_t)rows * MAX_BLOCKS;
+    unsigned *init = host(sn * 4);
+    for (size_t i = 0; i < sn; i++) init[i] = guard;
+    CudaBuf *bq = buffer(s.ctx, q, qn * 4), *bs = buffer(s.ctx, init, sn * 4);
+    CudaBuf *b[] = {bq, pooled, bs};
+    unsigned grid[3] = {(blocks + per_block - 1) / per_block, (rows + 15) / 16, 1}, block[] = {256, 1, 1};
+    RowsPush rp = {t0, base, heads, MAX_BLOCKS, KPOOL, N_TOP, 1.0f / sqrtf((float)DIM), rows};
+    CudaCmd *cmd = cuda_begin_command(s.ctx);
+    cuda_dispatch(cmd, s.pipe, grid, block, b, 3, &rp, sizeof rp, 0);
+    cuda_commit_and_wait(cmd);
+    if (*cuda_last_error()) fail("launch");
+    cuda_download(s.ctx, bs, out, sn * 4);
+    cuda_free_buffer(bq); cuda_free_buffer(bs);
+    free(init);
+}
+static void check_wide(Side one, Side wide, unsigned kg, unsigned t0, unsigned base, unsigned heads, unsigned rows) {
+    const size_t qn = (size_t)(t0 + rows) * heads * DIM, sn = (size_t)rows * MAX_BLOCKS;
+    float *q = make_q(qn);
+    unsigned *a = host(sn * 4), *b = host(sn * 4);
+    run_wmma(one, 128, g_pooled[1], q, qn, t0, base, heads, rows, a);
+    run_wmma(wide, 128 * kg, g_pooled[1], q, qn, t0, base, heads, rows, b);
+    if (memcmp(a, b, sn * 4)) {
+        size_t i = 0;
+        while (a[i] == b[i]) i++;
+        fprintf(stderr, "t0=%u base=%u heads=%u rows=%u: first difference at row %zu block %zu (%08x vs %08x)\n",
+                t0, base, heads, rows, i / MAX_BLOCKS, i % MAX_BLOCKS, a[i], b[i]);
+        fail("the wide WMMA score kernel differs from qwen4_qsa_score_wmma");
+    }
+    for (unsigned r = 0; r < rows; r++) {
+        const unsigned nv = (base + t0 + r + 1) / KPOOL;
+        if (nv > N_TOP && a[(size_t)r * MAX_BLOCKS + nv - 1] == guard) fail("qwen4_qsa_score_wmma left a selecting row unscored");
+    }
+    g_wide_cases++;
+    free(q); free(a); free(b);
+}
+
 static void check(Side ref, Side cur, unsigned t0, unsigned base, unsigned heads, unsigned rows) {
     const size_t qn = (size_t)(t0 + rows) * heads * DIM, sn = (size_t)rows * MAX_BLOCKS;
     float *q = make_q(qn);
@@ -185,6 +233,21 @@ int main(int argc, char **argv) {
         check(ref, cur, 5, 150000, heads, 11);   // two row groups from t0
     }
     printf("PASS: %u cases; every word of the scores, guards included, matches qwen4_qsa_score\n", g_cases);
+
+    {
+        Side one = {cur.ctx, cuda_create_pipeline(cur.ctx, current, "qwen4_qsa_score_wmma", NULL, 0)};
+        Side wide = {cur.ctx, cuda_create_pipeline(cur.ctx, current, "qwen4_qsa_score_wmma_k8", NULL, 0)};
+        if (!one.pipe || !wide.pipe) fail("compile the WMMA score kernels");
+        for (unsigned heads = 1; heads <= 4; heads++) {
+            check_wide(one, wide, 8, 0, 2045, heads, 64);    // rows straddle the first selecting position
+            check_wide(one, wide, 8, 5, 4091, heads, 37);    // partial tiles from t0 = 5
+            check_wide(one, wide, 8, 0, 30001, heads, 300);
+            check_wide(one, wide, 8, 16, 116736, heads, 48);
+            check_wide(one, wide, 8, 0, 262144 - 40, heads, 40); // the last rows of a 256K window
+            check_wide(one, wide, 8, 0, 100, heads, 20);     // no row selects: nothing written
+        }
+        printf("PASS: %u cases; every word of qwen4_qsa_score_wmma_k8's scores, guards included, matches qwen4_qsa_score_wmma\n", g_wide_cases);
+    }
 
     printf("\nmicroseconds per call, 200 back to back, 4 heads: this tree's qwen4_qsa_score / qwen4_qsa_score_lanes (grid rows);\n"
            "* marks the kernel qwen4_cuda.zig uses\n");
