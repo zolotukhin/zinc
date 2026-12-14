@@ -93,6 +93,8 @@ see [binary releases](https://zolotukhin.ai/zinc/docs/getting-started/) and
 is available for HIP/ROCm on AMD and for Vulkan. The HIP binary passed its
 R9700 profile on ROCm 10.2.0, the Vulkan binary passed its Intel Arc Pro B70
 profile on Mesa, and both passed a clean install from the published release.
+The qualified model rows are Qwen 3.5 9B, 3.6 27B and 3.8 27B at 4,096 tokens;
+Qwen4 35B-A3B is validated on `main`, outside the release rows.
 [Release validation](https://github.com/zolotukhin/zinc/releases/download/v0.4.0/validation.json).
 For AMD RDNA, use HIP/ROCm. Install the published Linux release without a
 source checkout:

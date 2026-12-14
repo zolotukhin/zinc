@@ -61,7 +61,10 @@ can necessarily run. For an exact local file, use `zinc --check -m
 ### Starting points
 
 The memory column is the catalog's fit floor: `zinc model list` hides an entry
-when the GPU has less. It covers the entry's default context only.
+when the GPU has less. It covers the entry's default context only. These are
+starting points, not release-qualification rows: 0.4.0 qualified Qwen 3.5 9B,
+Qwen 3.6 27B and Qwen 3.8 27B at 4,096 tokens, while Qwen4 35B-A3B and its
+262,144-token default are validated on `main`.
 
 | GPU and build                                         | Start with                                                         | Download                    | Memory                                    | Default context |
 | ----------------------------------------------------- | ------------------------------------------------------------------ | --------------------------- | ----------------------------------------- | --------------- |
