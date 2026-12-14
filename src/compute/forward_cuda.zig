@@ -6864,6 +6864,9 @@ pub const ForwardCuda = struct {
         if (self.batch_graph[B] == null) self.batch_graph[B] = shim.cuda_graph_create();
         const g = self.batch_graph[B].?;
 
+        // A Qwen4 slot pass switches slots between recorded dispatches, which
+        // only launches made at record time allow; it must never be captured.
+        std.debug.assert(self.q4_rows.len == 0);
         self.capturing = true;
         defer self.capturing = false;
         if (shim.cuda_graph_begin(ctx) == 0) return error.GpuExecutionFailed;
@@ -7738,6 +7741,8 @@ pub const ForwardCuda = struct {
     fn decodeStepGraph(self: *ForwardCuda, pos: u32, out_norm: *const CudaBuffer, lm_head: *const CudaBuffer, lm_type: gguf.GGMLType) !u32 {
         const ctx = self.ctx;
 
+        // Never inside a Qwen4 slot pass (see decodeBatchGraph).
+        std.debug.assert(self.q4_rows.len == 0);
         self.capturing = true;
         defer self.capturing = false;
         if (shim.cuda_graph_begin(ctx) == 0) return error.GpuExecutionFailed;
