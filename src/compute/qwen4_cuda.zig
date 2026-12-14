@@ -34,11 +34,11 @@ const no_buffer: CudaBuffer = .{ .handle = null, .size = 0 };
 
 // Must byte-match kernels.cu.
 const HcPush = extern struct { n: u32, hc: u32, rank: u32, stride: u32, eps: f32, f16_out: u32 = 0 };
-const HcLoF16Push = extern struct { hc: u32, rank: u32, stride: u32, parts: u32, n_tot: u32 };
+const HcLoF16Push = extern struct { hc: u32, rank: u32, stride: u32, parts: u32, n_tot: u32, act_off: u32 = 0 };
 const PlePush = extern struct { n: u32, hc: u32, T: u32, kern: u32, dil: u32, eps: f32, w_f16: u32 = 0 };
 const CountPush = extern struct { n: u32 };
 const UpMixPush = extern struct { n: u32, hc: u32, rank: u32, stride: u32, wtype: u32 };
-const HcUpMixWmmaPush = extern struct { n: u32, T: u32, rank: u32 };
+const HcUpMixWmmaPush = extern struct { n: u32, T: u32, rank: u32, act_off: u32 = 0, x16_mode: u32 = 0, x16_lo: u32 = 0 };
 const QsaKeyPush = extern struct { dim: u32, base: u32, T: u32, g0: u32, kpool: u32, rope_half: u32, eps: f32 };
 const QsaQPush = extern struct { dim: u32, base: u32, rope_half: u32, eps: f32 };
 const QsaScorePush = extern struct { t0: u32, base: u32, heads: u32, stride: u32, kpool: u32, n_top: u32, scale: f32 };
@@ -998,6 +998,21 @@ pub const State = struct {
         fwd.splitk_scratch = &sc.gate;
         // The matrix-core up mix sums any split-K partials in qwen4_hc_lo_f16.
         const lo16 = wmma and envOn("ZINC_QWEN4_HC_LO_F16");
+        // The matrix-core up mix also writes its output's F16 copy where the
+        // block's projections read it (a layer's token mixer: f32_to_f16's;
+        // its FFN: f32_split_f16's halves, for the F32 router), so they skip
+        // their conversion launch. The low-rank activations then move past
+        // both halves. ZINC_QWEN4_UP_MIX_X16=0 leaves the conversions to them.
+        // Both halves and the low-rank rows fit in `act_f16`, which holds the
+        // down projection's hc * n columns per token.
+        const x16_fits = 2 * self.n + rank <= hn;
+        const x16_mode: u32 = if (!lo16 or !x16_fits or !envOn("ZINC_QWEN4_UP_MIX_X16")) 0 else switch (mixer) {
+            .attn => 1,
+            .ffn => 2,
+            .head, .nextn_head => 0,
+        };
+        const act_off: u32 = if (x16_mode != 0) 2 * T * self.n else 0;
+        fwd.act16_pre = null;
         fwd.splitk_defer = lo16;
         fwd.splitk_parts = 0;
         fwd.projDispatch(cmd, tensors.down, &sc.xn, &sc.lo, stride, hn, T);
@@ -1024,7 +1039,7 @@ pub const State = struct {
             }
         }
         if (lo16) {
-            const lp = HcLoF16Push{ .hc = self.layout.hc, .rank = rank, .stride = stride, .parts = parts, .n_tot = T * stride };
+            const lp = HcLoF16Push{ .hc = self.layout.hc, .rank = rank, .stride = stride, .parts = parts, .n_tot = T * stride, .act_off = act_off };
             cmd.dispatch(&self.pipes.hc_lo_f16, .{ ceilDiv(stride, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &sc.gate, &sc.lo, &sc.lo_act, fwd.halfActivations(T).? }, &lp, @sizeOf(HcLoF16Push), 0);
         } else {
             cmd.dispatch(&self.pipes.hc_lo, .{ ceilDiv(stride, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &sc.lo, &sc.lo_act }, &push, @sizeOf(HcPush), 0);
@@ -1035,8 +1050,10 @@ pub const State = struct {
             // upMixWmma checked that the copy exists.
             const w16 = fwd.f16Weight(cmd, tensors.up, hn, rank).?;
             if (!lo16) fwd.act16Prepare(cmd, &sc.lo_act, T * rank);
-            const p = HcUpMixWmmaPush{ .n = self.n, .T = T, .rank = rank };
-            cmd.dispatch(&self.pipes.hc_up_mix_wmma, .{ self.n / 128, ceilDiv(T, 32), 1 }, .{ 256, 1, 1 }, &.{ w16, fwd.halfActivations(T).?, &sc.res, &sc.rinv, &tensors.norm.gpu_buffer, out, acc }, &p, @sizeOf(HcUpMixWmmaPush), 0);
+            const p = HcUpMixWmmaPush{ .n = self.n, .T = T, .rank = rank, .act_off = act_off, .x16_mode = x16_mode, .x16_lo = T * self.n };
+            const act16 = fwd.halfActivations(T).?;
+            cmd.dispatch(&self.pipes.hc_up_mix_wmma, .{ self.n / 128, ceilDiv(T, 32), 1 }, .{ 256, 1, 1 }, &.{ w16, act16, &sc.res, &sc.rinv, &tensors.norm.gpu_buffer, out, acc, act16 }, &p, @sizeOf(HcUpMixWmmaPush), 0);
+            if (x16_mode != 0) fwd.act16_pre = .{ .src = @intFromPtr(out.handle), .n = T * self.n, .split = x16_mode == 2 };
             return;
         }
         fwd.projDispatch(cmd, tensors.up, &sc.lo_act, &sc.gate, hn, rank, T);

@@ -754,6 +754,7 @@ const Pipelines = struct {
     dequant_q8_0_to_f16: CudaPipeline, // full Q8_0 weight [M,K] → fp16 for cuBLAS (shexp)
     f32_to_f16: CudaPipeline, // activation downcast [T,K] → fp16 for cuBLAS
     zero_vec: CudaPipeline, // device fill with 0 (recurrent state reset)
+    zero_vec_many: CudaPipeline, // zero_vec over up to 16 buffers in one launch
     ssm_conv1d_prepare_par: CudaPipeline, // token-parallel conv + delta-net prepare
     swiglu_quantize_act_q8: CudaPipeline, // routed SwiGLU straight to the down GEMM's Q8 rows (ROCm)
     swiglu_f16: CudaPipeline, // swiglu writing the F16 input of a half GEMM
@@ -1906,6 +1907,14 @@ pub const ForwardCuda = struct {
     act16_src: usize = 0,
     act16_n: u32 = 0,
     act16_scope: bool = false,
+    /// Set by a Qwen4 matrix-core up mix that also wrote its output's F16
+    /// copy to `act_f16` (with `split`, f32_split_f16's hi and lo halves):
+    /// the next act16 scope starts with it, so the block's first projection
+    /// skips the conversion. Any other scope or mixer clears it.
+    act16_pre: ?Act16Pre = null,
+    /// Within an act16 scope, the buffer whose f32_split_f16 halves `act_f16`
+    /// holds (hi at 0, lo `act16_n` halves in); 0 when none.
+    act16_split_src: usize = 0,
     /// Set by a Qwen4 mixer around its down projection: free F32 scratch
     /// that lets a narrow, long-K hipBLAS GEMM split K (hgemmAct16).
     splitk_scratch: ?*const CudaBuffer = null,
@@ -2180,6 +2189,7 @@ pub const ForwardCuda = struct {
         pipes.dequant_q8_0_to_f16 = try init_guard.createPipeline(src.ptr, "dequant_q8_0_to_f16");
         pipes.f32_to_f16 = try init_guard.createPipeline(src.ptr, "f32_to_f16");
         pipes.zero_vec = try init_guard.createPipeline(src.ptr, "zero_vec");
+        pipes.zero_vec_many = try init_guard.createPipeline(src.ptr, "zero_vec_many");
         pipes.ssm_conv1d_prepare_par = try init_guard.createPipeline(src.ptr, "ssm_conv1d_prepare_par");
         pipes.swiglu_quantize_act_q8 = try init_guard.createPipeline(src.ptr, "swiglu_quantize_act_q8_0");
         pipes.swiglu_f16 = try init_guard.createPipeline(src.ptr, "swiglu_f16");
@@ -3358,16 +3368,42 @@ pub const ForwardCuda = struct {
         // is ordered after it. Host zeroing with synchronous uploads took
         // 12 ms per request for Qwen4's 60 MB.
         var cmd = try command.beginCommand(self.ctx);
+        // Eight layers' conv and recurrent states per launch: a launch per
+        // buffer cost Qwen4 60 launches (~0.4 ms of a short prompt's TTFT).
+        // ZINC_STATE_ZERO_MANY=0 keeps one zero_vec per buffer.
+        const many = d.conv_state_len % 4 == 0 and d.ssm_state_len % 4 == 0 and envFlag("ZINC_STATE_ZERO_MANY", true);
+        var group: [16]*const CudaBuffer = undefined;
+        var n_group: u32 = 0;
         for (0..d.n_layers) |li| {
             const L: u32 = @intCast(li);
             self.conv_off[li] = 0;
-            if (!self.layer_is_attn[L]) {
+            if (self.layer_is_attn[L]) continue;
+            if (!many) {
                 self.zeroDevice(&cmd, &self.ssm_conv_state[li], d.conv_state_len);
                 self.zeroDevice(&cmd, &self.ssm_state[li], d.ssm_state_len);
+                continue;
+            }
+            group[n_group] = &self.ssm_conv_state[li];
+            group[n_group + 1] = &self.ssm_state[li];
+            n_group += 2;
+            if (n_group == group.len) {
+                self.zeroManyDispatch(&cmd, &group, n_group, d.conv_state_len, d.ssm_state_len);
+                n_group = 0;
             }
         }
+        if (n_group > 0) self.zeroManyDispatch(&cmd, &group, n_group, d.conv_state_len, d.ssm_state_len);
         if (self.q4) |*state| if (state.ple) |*p| self.zeroDevice(&cmd, &p.conv_state, p.conv_state_len);
         self.submit(cmd);
+    }
+
+    /// Zero the first `count` buffers of `group`: even entries hold `n_even`
+    /// floats, odd ones `n_odd` (both multiples of 4). Unused slots repeat
+    /// the first buffer; the kernel never touches them.
+    fn zeroManyDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, group: *[16]*const CudaBuffer, count: u32, n_even: u32, n_odd: u32) void {
+        for (count..group.len) |i| group[i] = group[0];
+        const zp = ZeroManyPush{ .n_even = n_even, .n_odd = n_odd, .count = count };
+        const blocks = @min(ceilDiv(@max(n_even, n_odd) / 4, 256), 1024);
+        cmd.dispatch(&self.pipes.zero_vec_many, .{ blocks, count, 1 }, .{ 256, 1, 1 }, group, &zp, @sizeOf(ZeroManyPush), 0);
     }
 
     fn zeroDevice(self: *ForwardCuda, cmd: *command.CudaCommand, buf: *const CudaBuffer, n: u32) void {
@@ -5213,7 +5249,14 @@ pub const ForwardCuda = struct {
         // Verification has only 2..4 rows: reuse decode's fused front-end,
         // with grid.y selecting consecutive tokens and absolute KV positions.
         // Keep the separate launches as an exact A/B reference.
-        if (!kv_only and self.kv_format == .f32 and self.capture_spec_state and self.use_fused_attn_frontend and self.use_mtp_fused_attn) {
+        // Qwen4 prompt chunks take the same launch (ZINC_PREFILL_FUSED_ATTN=0
+        // keeps the separate launches below): its norm, rotation and KV write
+        // are theirs, value for value.
+        const fused_rows = if (self.capture_spec_state)
+            self.use_mtp_fused_attn
+        else
+            self.q4 != null and envFlag("ZINC_PREFILL_FUSED_ATTN", true);
+        if (!kv_only and self.kv_format == .f32 and fused_rows and self.use_fused_attn_frontend) {
             const qkv = QwenQkvPush{
                 .head_dim = d.head_dim,
                 .eps = d.rms_eps,
@@ -5224,7 +5267,7 @@ pub const ForwardCuda = struct {
                 .kv_offset = base_position * d.kv_dim,
             };
             cmd.dispatch(&self.pipes.qwen_norm_rope_qkv, .{ d.n_head + 2 * d.n_kv_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.qfull, &b.k, &b.v, &wqn.gpu_buffer, &wkn.gpu_buffer, &self.inv_freq, &b.q, &b.attn_gate, &self.kv_k[L], &self.kv_v[L] }, &qkv, @sizeOf(QwenQkvPush), d.head_dim * @sizeOf(f32));
-        } else if (!kv_only and self.capture_spec_state and self.use_fused_attn_frontend_q8 and self.use_mtp_fused_attn) {
+        } else if (!kv_only and fused_rows and self.use_fused_attn_frontend_q8) {
             // The same for the Q8 cache: one launch for the verify rows.
             const qkv = QwenQkvQ8Push{ .head_dim = d.head_dim, .eps = d.rms_eps, .rope_dim = d.rope_dim, .n_head = d.n_head, .n_kv_head = d.n_kv_head, .position = base_position };
             cmd.dispatch(&self.pipes.qwen_norm_rope_qkv_q8, .{ d.n_head + 2 * d.n_kv_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.qfull, &b.k, &b.v, &wqn.gpu_buffer, &wkn.gpu_buffer, &self.inv_freq, &b.q, &b.attn_gate, &self.kv_k[L], &self.kv_v[L] }, &qkv, @sizeOf(QwenQkvQ8Push), d.head_dim * @sizeOf(f32));
@@ -9153,6 +9196,8 @@ pub const ForwardCuda = struct {
         const b = &self.batch.?;
         const cvt = F32ToF16Push{ .N = n };
         cmd.dispatch(&self.pipes.f32_to_f16, .{ ceilDiv(n, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ x, &b.act_f16 }, &cvt, @sizeOf(F32ToF16Push), 0);
+        // An up mix's F16 copy (act16_pre) is gone once act_f16 is rewritten.
+        self.act16_pre = null;
         if (self.act16_scope) {
             self.act16_src = key;
             self.act16_n = n;
@@ -9165,11 +9210,20 @@ pub const ForwardCuda = struct {
     fn beginAct16Scope(self: *ForwardCuda) void {
         self.act16_scope = envFlag("ZINC_ACT16_REUSE", true);
         self.act16_src = 0;
+        self.act16_split_src = 0;
+        if (self.act16_pre) |p| if (self.act16_scope) {
+            self.act16_src = p.src;
+            self.act16_n = p.n;
+            if (p.split) self.act16_split_src = p.src;
+        };
+        self.act16_pre = null;
     }
 
     fn endAct16Scope(self: *ForwardCuda) void {
         self.act16_scope = false;
         self.act16_src = 0;
+        self.act16_split_src = 0;
+        self.act16_pre = null;
     }
 
     /// y[T, M] = act_f16[T, K] . w16[M, K]^T. A narrow output with a long K
@@ -9224,7 +9278,12 @@ pub const ForwardCuda = struct {
             lo_off = lo_elems * @sizeOf(u16);
         }
         const push = SplitF16Push{ .N = n, .lo_offset = n };
-        cmd.dispatch(&self.pipes.f32_split_f16, .{ ceilDiv(n, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ x, &b.act_f16, &b.act_f16 }, &push, @sizeOf(SplitF16Push), 0);
+        // The Qwen4 up mix that wrote x may have written these halves too.
+        const presplit = self.act16_scope and self.act16_split_src == @intFromPtr(x.handle) and self.act16_n == n;
+        if (!presplit) {
+            cmd.dispatch(&self.pipes.f32_split_f16, .{ ceilDiv(n, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ x, &b.act_f16, &b.act_f16 }, &push, @sizeOf(SplitF16Push), 0);
+            self.act16_pre = null;
+        }
         // The hi half is f32_to_f16's conversion of x (both round to nearest
         // even): later projections of x in the scope read it as is.
         if (self.act16_scope and envFlag("ZINC_SPLIT_ACT16_REUSE", true)) {
@@ -10166,6 +10225,9 @@ fn expertSliceBytes(q: gguf.GGMLType, rows: u32, cols: u32) u32 {
 
 /// Zero a device buffer by uploading a host-side zero array of `n` f32.
 const ZeroPush = extern struct { N: u32 };
+/// See ForwardCuda.act16_pre.
+pub const Act16Pre = struct { src: usize, n: u32, split: bool };
+const ZeroManyPush = extern struct { n_even: u32, n_odd: u32, count: u32 };
 
 fn zeroBuffer(allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx, buf: *CudaBuffer, n: u32) !void {
     const z = try allocator.alloc(f32, n);

@@ -14770,6 +14770,22 @@ extern "C" __global__ void zero_vec(float* a, ZeroPush pc) {
     a[idx] = 0.0f;
 }
 
+// zero_vec over up to 16 buffers in one launch (a request's recurrent-state
+// reset): buffer j = blockIdx.y < count holds n_even floats for even j and
+// n_odd for odd j, both multiples of 4. grid = (blocks, count), block = 256.
+struct ZeroManyPush { unsigned n_even, n_odd, count; };
+extern "C" __global__ void zero_vec_many(float* a0, float* a1, float* a2, float* a3, float* a4, float* a5, float* a6, float* a7,
+                                         float* a8, float* a9, float* a10, float* a11, float* a12, float* a13, float* a14, float* a15,
+                                         ZeroManyPush pc) {
+    const unsigned j = blockIdx.y;
+    if (j >= pc.count) return;
+    float* const ptrs[16] = { a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15 };
+    float4* a = (float4*)ptrs[j];
+    const unsigned n4 = ((j & 1u) ? pc.n_odd : pc.n_even) / 4u;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x)
+        a[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+}
+
 // ---- gemma_attention (decode: softmax(scale*QK^T)V, GQA, sliding window) ----
 // One block per query head. Causal + optional sliding-window mask: with window
 // W>0 only the last W keys are attended (gemma4 SWA layers, W=1024). window==0
@@ -16564,7 +16580,7 @@ extern "C" __global__ void qwen4_hc_lo(float* lo, float* act, Qwen4HcPush pc) {
 // activations also written as F16 (f32_to_f16's conversion) for the up-mix
 // GEMM. lo, act and act16 end bit for bit as the three kernels leave them.
 // P = [parts][T * stride]. grid = (ceil(stride / 256), T), block = 256.
-struct Qwen4HcLoF16Push { unsigned hc, rank, stride, parts, n_tot; };
+struct Qwen4HcLoF16Push { unsigned hc, rank, stride, parts, n_tot, act_off; };
 extern "C" __global__ void qwen4_hc_lo_f16(const float* P, float* lo, float* act, half* act16, Qwen4HcLoF16Push pc) {
     const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= pc.stride) return;
@@ -16581,7 +16597,7 @@ extern "C" __global__ void qwen4_hc_lo_f16(const float* P, float* lo, float* act
     if (j < pc.rank) {
         const float a = v / (1.0f + expf(-v));
         act[t * pc.rank + j] = a;
-        act16[t * pc.rank + j] = zinc_f32_stored_to_f16(a);
+        act16[pc.act_off + t * pc.rank + j] = zinc_f32_stored_to_f16(a);
         if (pc.parts > 0u) *p = sum;
     } else {
         *p = v;
@@ -16665,12 +16681,17 @@ extern "C" __global__ void qwen4_hc_combine_norm(float* res, const float* out, c
 // computed it, (res * rinv[t * 4 + s]) * wn, so its F32 copy is never stored.
 // A wave owns 16 values of i and 32 tokens for all four streams; eight waves
 // share a block. hc == 4, n % 128 == 0, rank % 64 == 0.
+// act16 is read from act_off halves in. x16_mode 1 also writes mixed as
+// f32_to_f16 converts it, to x16[t * n + i]; 2 writes f32_split_f16's hi
+// half there and its lo half x16_lo halves further: the block's projections
+// then skip their conversion launch. x16 and act16 may share an allocation;
+// the regions are disjoint.
 // grid = (n / 128, ceil(T / 32)), block = 256.
-struct HcUpMixWmmaPush { unsigned n, T, rank; };
+struct HcUpMixWmmaPush { unsigned n, T, rank, act_off, x16_mode, x16_lo; };
 extern "C" __global__ __launch_bounds__(256) void qwen4_hc_up_mix_wmma(
     const half* __restrict__ w16, const half* __restrict__ act16, const float* __restrict__ res,
     const float* __restrict__ rinv, const float* __restrict__ wn, float* __restrict__ mixed, float* __restrict__ acc,
-    HcUpMixWmmaPush pc) {
+    half* x16, HcUpMixWmmaPush pc) {
     typedef _Float16 zinc_h8 __attribute__((ext_vector_type(8)));
     typedef float zinc_f8 __attribute__((ext_vector_type(8)));
     const unsigned lane = threadIdx.x & 31u;
@@ -16684,8 +16705,8 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_hc_up_mix_wmma(
     const bool va = ta < pc.T, vb = tb < pc.T;
     const _Float16* wr = (const _Float16*)w16 + (size_t)(i0 + r) * pc.rank + kh;
     const size_t wstream = (size_t)pc.n * pc.rank;
-    const _Float16* aa = (const _Float16*)act16 + (size_t)(va ? ta : 0u) * pc.rank + kh;
-    const _Float16* ab = (const _Float16*)act16 + (size_t)(vb ? tb : 0u) * pc.rank + kh;
+    const _Float16* aa = (const _Float16*)act16 + pc.act_off + (size_t)(va ? ta : 0u) * pc.rank + kh;
+    const _Float16* ab = (const _Float16*)act16 + pc.act_off + (size_t)(vb ? tb : 0u) * pc.rank + kh;
     zinc_f8 c[4][2];
 #pragma unroll
     for (unsigned s = 0; s < 4u; ++s) { c[s][0] = (zinc_f8){}; c[s][1] = (zinc_f8){}; }
@@ -16730,8 +16751,27 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_hc_up_mix_wmma(
             for (unsigned l = 0; l < 8u; ++l) sum[l] += xv[l] * (1.0f / (1.0f + expf(-c[s][f][l])));
         }
         float* mo = mixed + (size_t)t * pc.n + ib;
-        *(float4*)mo = make_float4(sum[0] * 0.25f, sum[1] * 0.25f, sum[2] * 0.25f, sum[3] * 0.25f);
-        *(float4*)(mo + 4u) = make_float4(sum[4] * 0.25f, sum[5] * 0.25f, sum[6] * 0.25f, sum[7] * 0.25f);
+        float v[8];
+#pragma unroll
+        for (unsigned l = 0; l < 8u; ++l) v[l] = sum[l] * 0.25f;
+        *(float4*)mo = make_float4(v[0], v[1], v[2], v[3]);
+        *(float4*)(mo + 4u) = make_float4(v[4], v[5], v[6], v[7]);
+        if (pc.x16_mode != 0u) {
+            // The stored F32 values, rounded as f32_to_f16 / f32_split_f16 round them.
+            typedef unsigned short zinc_u16x8 __attribute__((ext_vector_type(8)));
+            zinc_u16x8 hi, lo;
+#pragma unroll
+            for (unsigned l = 0; l < 8u; ++l) {
+                float x = v[l];
+                asm volatile("" : "+v"(x));
+                const half h = __float2half_rn(x);
+                hi[l] = __half_as_ushort(h);
+                lo[l] = __half_as_ushort(__float2half_rn(x - __half2float(h)));
+            }
+            const size_t o = (size_t)t * pc.n + ib;
+            *(zinc_u16x8*)((unsigned short*)x16 + o) = hi;
+            if (pc.x16_mode == 2u) *(zinc_u16x8*)((unsigned short*)x16 + pc.x16_lo + o) = lo;
+        }
         if (acc) {
             float* ao = acc + (size_t)t * pc.n + ib;
             *(float4*)ao = make_float4(0.f, 0.f, 0.f, 0.f);
