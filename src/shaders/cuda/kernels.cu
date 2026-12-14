@@ -15533,6 +15533,182 @@ extern "C" __global__ void muse_kv_f32_to_f16(
     v16[at] = __float2half(v[at]);
 }
 
+// ---- Gemma/Muse long-context decode: split-key attention -------------------
+// Flash decoding for a layer without a sliding window. Block (kv_head, split,
+// b) attends to keys [split * chunk, split * chunk + chunk) of row b's
+// sequence, for every query head of the KV head, so each K and V row is read
+// once. Row b's sequence is n = seq_len keys in slot 0 (gemma_attention_split)
+// or positions[b] + 1 keys in slot slots[b] of slot_ctx rows
+// (gemma_attention_split_seq). The block walks its keys in tiles of 32 with an
+// online softmax and writes, per query head, head_dim unnormalized
+// accumulators, then the running max and sum (row stride head_dim + 2). Block
+// = 256 threads; head_dim a multiple of 4 and at most 256 * DPT; at most MAXG
+// query heads per KV head. Gemma's global layers: head_dim 512, 8 heads per KV
+// head; Muse's: head_dim 128, 16.
+struct GemmaSplitPush { unsigned head_dim, n_heads, n_kv_heads, seq_len, slot_ctx, scale_bits, chunk, splits; };
+template <unsigned MAXG, unsigned DPT, bool Seq, typename Kv>
+__device__ __forceinline__ void zinc_gemma_attention_split(const float* q, const Kv* k, const Kv* v, float* part,
+                                                           const unsigned* positions, const unsigned* slots,
+                                                           const GemmaSplitPush pc) {
+    __shared__ float4 qs[MAXG * 64u * DPT];
+    __shared__ float s_p[MAXG][32];
+    __shared__ float s_max[MAXG], s_sum[MAXG], s_rescale[MAXG];
+    const unsigned kv_head = blockIdx.x, split = blockIdx.y, b = blockIdx.z, tid = threadIdx.x;
+    const unsigned lane = tid & 31u, warp = tid >> 5;
+    const unsigned hd = pc.head_dim, nd4 = hd >> 2, group = pc.n_heads / pc.n_kv_heads, h0 = kv_head * group;
+    const unsigned n = Seq ? positions[b] + 1u : pc.seq_len;
+    const unsigned begin = min(n, split * pc.chunk), end = min(n, begin + pc.chunk);
+    const size_t kv_stride = (size_t)pc.n_kv_heads * hd;
+    const size_t slot_off = Seq ? (size_t)slots[b] * pc.slot_ctx * kv_stride : 0u;
+    const float scale = pc.scale_bits != 0u ? __uint_as_float(pc.scale_bits) : rsqrtf((float)hd);
+    q += (size_t)b * pc.n_heads * hd;
+    part += (size_t)b * pc.n_heads * pc.splits * (hd + 2u);
+    for (unsigned i = tid; i < group * nd4; i += blockDim.x) qs[i] = ((const float4*)(q + (size_t)h0 * hd))[i];
+    for (unsigned h = tid; h < MAXG; h += blockDim.x) { s_max[h] = -3.4e38f; s_sum[h] = 0.0f; s_rescale[h] = 0.0f; }
+    float acc[DPT][MAXG];
+    #pragma unroll
+    for (unsigned j = 0u; j < DPT; ++j)
+        #pragma unroll
+        for (unsigned h = 0u; h < MAXG; ++h) acc[j][h] = 0.0f;
+    __syncthreads();
+    for (unsigned t0 = begin; t0 < end; t0 += 32u) {
+        const unsigned count = min(32u, end - t0);
+        // A warp per key scores it against every query head of the group. The
+        // loop bounds are per warp and the block has no early return, so each
+        // lane exchange below runs with the whole warp.
+        for (unsigned i = warp; i < count; i += 8u) {
+            const size_t ko = slot_off + (size_t)(t0 + i) * kv_stride + (size_t)kv_head * hd;
+            float dot[MAXG];
+            #pragma unroll
+            for (unsigned h = 0u; h < MAXG; ++h) dot[h] = 0.0f;
+            for (unsigned d4 = lane; d4 < nd4; d4 += 32u) {
+                const float4 kk = zinc_kv_load4(k, ko + 4u * d4);
+                #pragma unroll
+                for (unsigned h = 0u; h < MAXG; ++h)
+                    if (h < group) dot[h] += zinc_float4_dot(qs[h * nd4 + d4], kk);
+            }
+            #pragma unroll
+            for (unsigned h = 0u; h < MAXG; ++h) {
+                if (h >= group) break;
+                float x = dot[h];
+                #pragma unroll
+                for (int o = 16; o > 0; o >>= 1) x += zinc_shfl_xor(x, o);
+                if (lane == 0u) s_p[h][i] = x * scale;
+            }
+        }
+        __syncthreads();
+        // Online softmax: warp w owns query heads w, w + 8, ...; lane j the tile's key j.
+        for (unsigned h = warp; h < group; h += 8u) {
+            const float prev = s_max[h];
+            const float x = lane < count ? s_p[h][lane] : -3.4e38f;
+            float m = x;
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, zinc_shfl_xor(m, o));
+            const float next = fmaxf(prev, m);
+            const float e = lane < count ? expf(x - next) : 0.0f;
+            float sum = e;
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += zinc_shfl_xor(sum, o);
+            s_p[h][lane] = e;
+            if (lane == 0u) {
+                const float r = expf(prev - next);
+                s_rescale[h] = r;
+                s_max[h] = next;
+                s_sum[h] = s_sum[h] * r + sum;
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (unsigned j = 0u; j < DPT; ++j) {
+            const unsigned d = tid + 256u * j;
+            if (d < hd) {
+                const size_t vo = slot_off + (size_t)kv_head * hd + d;
+                #pragma unroll
+                for (unsigned h = 0u; h < MAXG; ++h) acc[j][h] *= s_rescale[h];
+                #pragma unroll 4
+                for (unsigned i = 0u; i < count; ++i) {
+                    const float vv = zinc_kv_read(v, vo + (size_t)(t0 + i) * kv_stride);
+                    #pragma unroll
+                    for (unsigned h = 0u; h < MAXG; ++h)
+                        if (h < group) acc[j][h] += s_p[h][i] * vv;
+                }
+            }
+        }
+        // Finish the V reads before the next tile overwrites s_p.
+        __syncthreads();
+    }
+    #pragma unroll
+    for (unsigned h = 0u; h < MAXG; ++h) {
+        if (h >= group) break;
+        float* out = part + ((size_t)(h0 + h) * pc.splits + split) * (hd + 2u);
+        #pragma unroll
+        for (unsigned j = 0u; j < DPT; ++j)
+            if (tid + 256u * j < hd) out[tid + 256u * j] = acc[j][h];
+        if (tid == 0u) { out[hd] = s_max[h]; out[hd + 1u] = s_sum[h]; }
+    }
+}
+// Entry points per (heads per KV head <= 8 with head_dim <= 512) and (<= 16
+// with head_dim <= 256), each for an F32 or a Q8 cache.
+#define ZINC_GEMMA_SPLIT(name, G, DPT, Kv)                                                              \
+    extern "C" __global__ void name(const float* q, const Kv* k, const Kv* v, float* part,             \
+                                    GemmaSplitPush pc) {                                                \
+        zinc_gemma_attention_split<G, DPT, false, Kv>(q, k, v, part, nullptr, nullptr, pc);            \
+    }                                                                                                   \
+    extern "C" __global__ void name##_seq(const float* q, const Kv* k, const Kv* v, float* part,       \
+                                          const unsigned* positions, const unsigned* slots,             \
+                                          GemmaSplitPush pc) {                                          \
+        zinc_gemma_attention_split<G, DPT, true, Kv>(q, k, v, part, positions, slots, pc);             \
+    }
+ZINC_GEMMA_SPLIT(gemma_attention_split_g8, 8u, 2u, float)
+ZINC_GEMMA_SPLIT(gemma_attention_split_g16, 16u, 1u, float)
+ZINC_GEMMA_SPLIT(gemma_attention_split_g8_q8kv, 8u, 2u, ZincKvQ8)
+ZINC_GEMMA_SPLIT(gemma_attention_split_g16_q8kv, 16u, 1u, ZincKvQ8)
+#undef ZINC_GEMMA_SPLIT
+
+// Merge row b's split partials for each query head: grid = (n_heads, rows),
+// block = 256, splits <= 256. Row b uses ceil(n / chunk) of its `splits`
+// partials, n as in zinc_gemma_attention_split.
+template <bool Seq>
+__device__ __forceinline__ void zinc_gemma_attention_split_combine(const float* part, float* out,
+                                                                   const unsigned* positions, const GemmaSplitPush pc) {
+    __shared__ float s_w[256], s_l[256];
+    const unsigned head = blockIdx.x, b = blockIdx.y, tid = threadIdx.x, hd = pc.head_dim, row = hd + 2u;
+    const unsigned n = Seq ? positions[b] + 1u : pc.seq_len;
+    const unsigned used = min(pc.splits, (n + pc.chunk - 1u) / pc.chunk);
+    const float* ph = part + ((size_t)b * pc.n_heads + head) * pc.splits * row;
+    if (tid < used) s_w[tid] = ph[(size_t)tid * row + hd];
+    __syncthreads();
+    float m = -3.4e38f;
+    for (unsigned s = 0; s < used; ++s) m = fmaxf(m, s_w[s]);
+    __syncthreads();
+    if (tid < used) {
+        const float w = expf(s_w[tid] - m);
+        s_l[tid] = ph[(size_t)tid * row + hd + 1u] * w;
+        s_w[tid] = w;
+    }
+    __syncthreads();
+    float sum = 0.0f;
+    for (unsigned s = 0; s < used; ++s) sum += s_l[s];
+    for (unsigned d = tid; d < hd; d += blockDim.x) {
+        float a[4] = {};
+        unsigned s = 0;
+        for (; s + 4u <= used; s += 4u) {
+            #pragma unroll
+            for (unsigned j = 0u; j < 4u; ++j) a[j] += s_w[s + j] * ph[(size_t)(s + j) * row + d];
+        }
+        for (; s < used; ++s) a[0] += s_w[s] * ph[(size_t)s * row + d];
+        const float acc = (a[0] + a[2]) + (a[1] + a[3]);
+        out[((size_t)b * pc.n_heads + head) * hd + d] = sum > 0.0f ? acc / sum : 0.0f;
+    }
+}
+extern "C" __global__ void gemma_attention_split_combine(const float* part, float* out, GemmaSplitPush pc) {
+    zinc_gemma_attention_split_combine<false>(part, out, nullptr, pc);
+}
+extern "C" __global__ void gemma_attention_split_combine_seq(const float* part, float* out,
+                                                             const unsigned* positions, GemmaSplitPush pc) {
+    zinc_gemma_attention_split_combine<true>(part, out, positions, pc);
+}
+
 // Store a prefill chunk's K/V rows, staged token-major ([rows, kv_dim]; row r
 // is position first + r), into one slot of a sliding layer's ring: position p
 // goes to row p % ring, and also to row p % ring + ring when the ring is

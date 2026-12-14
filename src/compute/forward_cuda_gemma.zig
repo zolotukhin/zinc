@@ -95,6 +95,9 @@ const MuseQkvSeqPush = extern struct { head_dim: u32, eps: f32, rope_dim: u32, n
 // from the staged chunk rows instead of the cache.
 const GemmaAttnSlotPush = extern struct { head_dim: u32, n_heads: u32, n_kv_heads: u32, slot_ctx: u32, scale_bits: u32, window: u32, ring: u32 = 0, stage_base: u32 = no_kv_row };
 const GemmaKvRingStorePush = extern struct { kv_dim: u32, rows: u32, first: u32, ring: u32, mirror: u32, slot_rows: u32, slot: u32 };
+const GemmaSplitPush = extern struct { head_dim: u32, n_heads: u32, n_kv_heads: u32, seq_len: u32, slot_ctx: u32, scale_bits: u32, chunk: u32, splits: u32 };
+/// Split-key decode: the most partials per query head (gemma_attention_split_combine).
+const split_max: u32 = 256;
 const MuseAttnSoftmaxPush = extern struct { seq_len: u32, stride: u32, n_heads: u32, scale_bits: u32 };
 const KvF16Push = extern struct { N: u32, offset: u32 };
 const SwigluPush = extern struct { N: u32 };
@@ -267,6 +270,10 @@ const Pipelines = struct {
     gemma_attention_softmax_causal_f16out: CudaPipeline,
     muse_kv_f32_to_f16: CudaPipeline,
     gemma_kv_ring_store: CudaPipeline,
+    gemma_attention_split: CudaPipeline,
+    gemma_attention_split_seq: CudaPipeline,
+    gemma_attention_split_combine: CudaPipeline,
+    gemma_attention_split_combine_seq: CudaPipeline,
     geglu: CudaPipeline,
     swiglu: CudaPipeline,
     sigmoid_mul: CudaPipeline,
@@ -532,6 +539,14 @@ pub const ForwardGemma = struct {
     /// any window is contiguous rows and the hipBLAS decode paths read it
     /// with one strided GEMM, exactly as they read a full-length cache.
     swa_mirror: bool = false,
+    /// Decode attention on a layer without a window switches to split-key
+    /// (flash decoding) kernels past this many keys; at or below it the
+    /// existing kernels run, so short contexts keep their results.
+    /// ZINC_GEMMA_SPLIT_MIN overrides it.
+    split_min: u32 = split_min_default,
+    /// Split-key partials: rows x n_head x split_max x (head_dim + 2) floats.
+    split_part: ?CudaBuffer = null,
+    split_part_rows: u32 = 0,
 
     // Slot-based KV for continuous decode, initialized by allocSlotKv.
     // One slot aliases kv_k/kv_v; multiple slots use independent allocations.
@@ -666,6 +681,8 @@ pub const ForwardGemma = struct {
         var q_dim_max: u32 = 0;
         var kv_dim_max: u32 = 0;
         var head_dim_max: u32 = 0;
+        // Query heads per KV head on layers without a window (split decode).
+        var global_group: u32 = 1;
         for (0..n_layers) |i| {
             const is_swa = swa_pattern[i];
             const hd: u32 = if (is_swa) hd_swa else hd_full;
@@ -679,6 +696,7 @@ pub const ForwardGemma = struct {
                 .rope_dim = hd,
             };
             geom[i] = g;
+            if (!is_swa and nkv != 0) global_group = @max(global_group, ceilDiv(n_head, nkv));
             q_dim_max = @max(q_dim_max, g.q_dim);
             kv_dim_max = @max(kv_dim_max, g.kv_dim);
             head_dim_max = @max(head_dim_max, hd);
@@ -770,6 +788,14 @@ pub const ForwardGemma = struct {
         pipes.gemma_attention_softmax_causal_f16out = try init_guard.createPipeline(src.ptr, "gemma_attention_softmax_causal_f16out");
         pipes.muse_kv_f32_to_f16 = try init_guard.createPipeline(src.ptr, "muse_kv_f32_to_f16");
         pipes.gemma_kv_ring_store = try init_guard.createPipeline(src.ptr, "gemma_kv_ring_store");
+        // Split-key decode for layers without a window: Gemma's global layers
+        // have 8 query heads per KV head of 512 dims, Muse's 16 of 128.
+        const split_g16 = global_group > 8;
+        const split_ok = (global_group <= 8 and hd_full <= 512) or (global_group <= 16 and hd_full <= 256);
+        pipes.gemma_attention_split = try init_guard.createPipeline(src.ptr, if (split_g16) "gemma_attention_split_g16" else "gemma_attention_split_g8");
+        pipes.gemma_attention_split_seq = try init_guard.createPipeline(src.ptr, if (split_g16) "gemma_attention_split_g16_seq" else "gemma_attention_split_g8_seq");
+        pipes.gemma_attention_split_combine = try init_guard.createPipeline(src.ptr, "gemma_attention_split_combine");
+        pipes.gemma_attention_split_combine_seq = try init_guard.createPipeline(src.ptr, "gemma_attention_split_combine_seq");
         pipes.geglu = try init_guard.createPipeline(src.ptr, "geglu");
         pipes.swiglu = try init_guard.createPipeline(src.ptr, "swiglu");
         pipes.sigmoid_mul = try init_guard.createPipeline(src.ptr, "sigmoid_mul");
@@ -1040,6 +1066,12 @@ pub const ForwardGemma = struct {
             log.info("ROCm persistent Q8_0 fp16 prefill cache enabled (cap {d} MiB)", .{self.q8_f16_cache_cap / (1024 * 1024)});
         }
 
+        self.split_min = if (split_ok) envU32("ZINC_GEMMA_SPLIT_MIN", split_min_default) else std.math.maxInt(u32);
+        if (max_ctx > self.split_min) {
+            self.split_part = try init_guard.createBuffer(self.splitPartBytes(1));
+            self.split_part_rows = 1;
+        }
+
         init_guard.commit();
         return self;
     }
@@ -1055,6 +1087,7 @@ pub const ForwardGemma = struct {
         for (self.kv_k) |*b| buffer.freeBuffer(b);
         for (self.kv_v) |*b| buffer.freeBuffer(b);
         if (self.prefill_attn_scores) |*b| buffer.freeBuffer(b);
+        if (self.split_part) |*b| buffer.freeBuffer(b);
         a.free(self.kv_k);
         a.free(self.kv_v);
         a.free(self.geom);
@@ -1113,6 +1146,42 @@ pub const ForwardGemma = struct {
     /// of rows: always for full-length caches, and for a mirrored ring.
     fn kvWindowContiguous(self: *const ForwardGemma, L: u32) bool {
         return self.ringOf(L) == 0 or self.swa_mirror;
+    }
+
+    /// Whether decode over `seq_len` keys on layer L takes the split-key kernels.
+    fn useSplit(self: *const ForwardGemma, L: u32, seq_len: u32) bool {
+        return !self.geom[L].is_swa and seq_len > self.split_min;
+    }
+
+    fn splitPartBytes(self: *const ForwardGemma, rows: u32) usize {
+        return @as(usize, rows) * self.d.n_head * split_max * (self.d.head_dim_max + 2) * @sizeOf(f32);
+    }
+
+    /// Split-key decode over layer L with `rows` query rows whose longest
+    /// sequence has `max_seq_len` keys, into `out` [rows, n_head * head_dim].
+    /// `seq`: each row's keys come from its slot and position buffers.
+    fn splitAttention(self: *ForwardGemma, cmd: *command.CudaCommand, L: u32, rows: u32, max_seq_len: u32, q: *const CudaBuffer, k: *const CudaBuffer, v: *const CudaBuffer, out: *const CudaBuffer, seq: ?[2]*const CudaBuffer, slot_ctx: u32) !void {
+        const g = self.geom[L];
+        if (self.split_part == null or self.split_part_rows < rows) return error.SplitAttentionNotAllocated;
+        const part = &self.split_part.?;
+        const plan = splitPlan(max_seq_len);
+        const push = GemmaSplitPush{
+            .head_dim = g.head_dim,
+            .n_heads = self.d.n_head,
+            .n_kv_heads = g.n_kv_head,
+            .seq_len = max_seq_len,
+            .slot_ctx = slot_ctx,
+            .scale_bits = if (self.d.attn_scale != 0) @bitCast(self.d.attn_scale) else 0,
+            .chunk = plan.chunk,
+            .splits = plan.splits,
+        };
+        if (seq) |bufs| {
+            cmd.dispatch(&self.pipes.gemma_attention_split_seq, .{ g.n_kv_head, plan.splits, rows }, .{ 256, 1, 1 }, &.{ q, k, v, part, bufs[0], bufs[1] }, &push, @sizeOf(GemmaSplitPush), 0);
+            cmd.dispatch(&self.pipes.gemma_attention_split_combine_seq, .{ self.d.n_head, rows, 1 }, .{ 256, 1, 1 }, &.{ part, out, bufs[0] }, &push, @sizeOf(GemmaSplitPush), 0);
+        } else {
+            cmd.dispatch(&self.pipes.gemma_attention_split, .{ g.n_kv_head, plan.splits, rows }, .{ 256, 1, 1 }, &.{ q, k, v, part }, &push, @sizeOf(GemmaSplitPush), 0);
+            cmd.dispatch(&self.pipes.gemma_attention_split_combine, .{ self.d.n_head, rows, 1 }, .{ 256, 1, 1 }, &.{ part, out }, &push, @sizeOf(GemmaSplitPush), 0);
+        }
     }
 
     /// Shared-memory floats a softmax over `seq_len` keys needs on layer L:
@@ -2515,14 +2584,26 @@ pub const ForwardGemma = struct {
         const q8_o = is_rocm and B == 1 and self.decode_b1 and
             self.use_decode_q8_q4 and wo.info.type_ == .q4_k and
             (g.q_dim & 255) == 0;
-        const use_muse_blas_attn = q8_o and self.use_muse_attn_blas and !self.capturing and
+        const use_split = self.useSplit(L, max_seq_len);
+        const use_muse_blas_attn = !use_split and q8_o and self.use_muse_attn_blas and !self.capturing and
             self.kvWindowContiguous(L) and
             self.kv_k_f16_slots != null and self.kv_v_f16_slots != null and
             max_seq_len >= self.muse_attn_blas_min and g.head_dim == 128 and
             d.n_head == 32 and g.n_kv_head == 2;
-        const use_gemma_blas_attn = is_rocm and !d.is_muse and B == 1 and
+        const use_gemma_blas_attn = !use_split and is_rocm and !d.is_muse and B == 1 and
             !self.capturing and self.kvWindowContiguous(L) and envFlag("ZINC_ROCM_GEMMA_ATTN_BLAS", is_rocm);
-        if (use_gemma_blas_attn) {
+        if (use_split) {
+            try self.splitAttention(&cmd, L, B, max_seq_len, &b.q, &kk[L], &vv[L], &b.attn_out, .{ pos_buf, slot_buf }, slot_rows);
+            const qp = QuantActPush{ .K = g.q_dim, .T = 1 };
+            if (d.is_muse and q8_o) {
+                cmd.dispatch(&self.pipes.sigmoid_mul_quant_q8, .{ ceilDiv(g.q_dim, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.attn_out, &b.gate, &b.act_q8 }, &qp, @sizeOf(QuantActPush), 0);
+            } else if (d.is_muse) {
+                const sm = SigmoidMulPush{ .N = B * g.q_dim };
+                cmd.dispatch(&self.pipes.sigmoid_mul, .{ ceilDiv(B * g.q_dim, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.attn_out, &b.gate, &b.attn_out }, &sm, @sizeOf(SigmoidMulPush), 0);
+            } else if (q8_o) {
+                cmd.dispatch(&self.pipes.quantize_act_q8, .{ ceilDiv(g.q_dim, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.attn_out, &b.act_q8 }, &qp, @sizeOf(QuantActPush), 0);
+            }
+        } else if (use_gemma_blas_attn) {
             const active_seq_len = if (window != 0) @min(max_seq_len, window) else max_seq_len;
             const seq_start = max_seq_len - active_seq_len;
             const slot = self.slots_host.?[0];
@@ -3071,6 +3152,13 @@ pub const ForwardGemma = struct {
                 vv16[li] = try buffer.createBuffer(ctx, bytes);
             }
         }
+        if (slot_ctx > self.split_min and self.split_part_rows < n_slots) {
+            if (self.split_part) |*old| buffer.freeBuffer(old);
+            self.split_part = null;
+            self.split_part_rows = 0;
+            self.split_part = try buffer.createBuffer(ctx, self.splitPartBytes(n_slots));
+            self.split_part_rows = n_slots;
+        }
         self.n_slots = n_slots;
         self.slot_ctx = slot_ctx;
         // Persistent per-step decode scratch (see field comment): sized to the
@@ -3349,11 +3437,14 @@ pub const ForwardGemma = struct {
             .ring = ring,
         };
         const span = self.attnSpan(L, seq_len);
-        const use_blas_attn = is_rocm and d.n_experts > 0 and self.batch != null and
+        const use_split = self.useSplit(L, seq_len);
+        const use_blas_attn = !use_split and is_rocm and d.n_experts > 0 and self.batch != null and
             !self.capturing and self.kvWindowContiguous(L) and envFlag("ZINC_ROCM_GEMMA_ATTN_BLAS", is_rocm);
         const gqa2 = is_rocm and d.n_head == 2 * g.n_kv_head and
             envFlag("ZINC_ROCM_GEMMA_GQA2", is_rocm);
-        if (use_blas_attn) {
+        if (use_split) {
+            try self.splitAttention(&cmd, L, 1, seq_len, &self.q_buf, &self.kv_k[L], &self.kv_v[L], &self.attn_out_buf, null, 0);
+        } else if (use_blas_attn) {
             // Express GQA attention as two strided fp32 GEMMs. The KV cache and
             // decode Q already use fp32, so unlike the Muse fp16 BLAS path this
             // needs no per-token cache conversion. Each BLAS batch owns one KV
@@ -4473,6 +4564,31 @@ pub fn quantizeActivationGrid(K: u32, rows: u32) [3]u32 {
     std.debug.assert(K > 0 and rows > 0);
     const planes = ceilDiv(rows, 65535);
     return .{ ceilDiv(K, 256), ceilDiv(rows, planes), planes };
+}
+
+/// Past this many keys, decode on layers without a window takes the split-key
+/// kernels (see `split_min`). The per-head kernels keep a score per key in
+/// 64 KiB of shared memory, so they stop at 16,384 keys anyway.
+const split_min_default: u32 = 16384;
+
+const SplitPlan = struct { chunk: u32, splits: u32 };
+
+/// Keys per split block (a multiple of the kernel's 32-key tile) and the
+/// number of splits for `n` keys: about 256 keys a block, at most `split_max`.
+fn splitPlan(n: u32) SplitPlan {
+    const want = @max(@as(u32, 1), @min(split_max, ceilDiv(n, 256)));
+    const chunk = ceilDiv(ceilDiv(n, want), 32) * 32;
+    return .{ .chunk = chunk, .splits = ceilDiv(n, chunk) };
+}
+
+test "split decode plans cover every key with at most split_max blocks" {
+    for ([_]u32{ 1, 31, 32, 255, 256, 257, 16385, 100_000, 131_072, 262_144, 300_000 }) |n| {
+        const plan = splitPlan(n);
+        try std.testing.expect(plan.chunk % 32 == 0);
+        try std.testing.expect(plan.splits >= 1 and plan.splits <= split_max);
+        try std.testing.expect(plan.chunk * plan.splits >= n);
+        try std.testing.expect(plan.chunk * (plan.splits - 1) < n);
+    }
 }
 
 const SwaRing = struct { ring: u32, mirror: bool };
