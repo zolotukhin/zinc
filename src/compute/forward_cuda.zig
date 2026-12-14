@@ -405,6 +405,7 @@ const LmQ4Sample = struct {
 const EmbedPush = extern struct { K: u32, vocab: u32 };
 // MoE router/combine kernels (byte-match kernels.cu).
 const TopkPush = extern struct { n_experts: u32, k: u32 };
+const TopkBatchPush = extern struct { n_experts: u32, k: u32, T: u32 };
 const MoeAccPush = extern struct { N: u32, n_used: u32, src_stride: u32 };
 const SigmoidAccPush = extern struct { N: u32 };
 // Batched MoE expert matvec: one launch over all n_used experts, GPU-side ids.
@@ -413,6 +414,7 @@ const ExpertsPush = extern struct { M: u32, K: u32, slice: u32, x_stride: u32, n
 // prompt tokens' routed/shared experts in one launch each (vs the per-token loop).
 const ExpertsBatchPush = extern struct { M: u32, K: u32, slice: u32, x_stride: u32, n_used: u32, base: u32, routing_stride: u32, x_tok_stride: u32, y_tok_stride: u32 };
 const MoeAccBatchPush = extern struct { N: u32, n_used: u32, src_stride: u32, a_tok_stride: u32, b_tok_stride: u32, routing_stride: u32 };
+const MoeCombinePush = extern struct { N: u32, n_used: u32, src_stride: u32, a_tok_stride: u32, b_tok_stride: u32, routing_stride: u32, s_tok_stride: u32, a_zero: u32 = 0 };
 const MatvecBatchPush = extern struct { M: u32, K: u32, x_tok_stride: u32, y_tok_stride: u32 };
 // T2 (qwen MoE port): grouped Tensor-core routed-expert gate/up GEMM. Twins of
 // the gemma push structs (forward_cuda_gemma.zig) — the SAME kernels
@@ -696,6 +698,7 @@ const Pipelines = struct {
     softmax_topk: CudaPipeline,
     softmax_topk_warp: CudaPipeline, // one-warp top-k, no block barriers
     softmax_topk_batched: CudaPipeline, // Effort 29 T2: per-token top-k over all T
+    softmax_topk_batched_wave: CudaPipeline, // the same top-k, one wave per token
     moe_weighted_acc: CudaPipeline,
     sigmoid_scale_acc: CudaPipeline,
     dmmv_q4k_experts: CudaPipeline, // batched gate/up over all experts
@@ -724,11 +727,14 @@ const Pipelines = struct {
     dmmv_iq4xs_experts_batched: CudaPipeline,
     dmmv_f32_batched: CudaPipeline, // router logits + shared gate scalar (all T)
     moe_weighted_acc_batched: CudaPipeline, // routed combine (all T)
+    moe_combine_shared_batched: CudaPipeline, // routed combine + gated shared expert (all T)
     sigmoid_scale_acc_batched: CudaPipeline, // shared-expert gating (all T)
     // T2 (qwen MoE port): single-launch padded grouped Tensor-core gate/up GEMM
     // over the routed experts (ZINC_MOE_TC). Same kernels as the gemma path.
     build_expert_order_padded: CudaPipeline,
+    build_expert_order_padded_scan: CudaPipeline,
     build_expert_order_padded_16: CudaPipeline,
+    build_expert_order_padded_16_scan: CudaPipeline,
     gemm_q4k_experts_grouped_tc: CudaPipeline,
     gemm_q4k_experts_grouped_i8: CudaPipeline,
     gemm_q4k_experts_grouped_i8_direct: CudaPipeline,
@@ -770,6 +776,7 @@ const Pipelines = struct {
     ssm_conv1d_batched: CudaPipeline, // one launch over all T (circular state)
     ssm_conv1d_batched_history: CudaPipeline, // speculative state after each row
     ssm_gated_norm_batched: CudaPipeline, // grid.y = T (stateless per token)
+    ssm_gated_norm_batched_wave: CudaPipeline, // the same, one wave per (head, token)
     // Effort 26 T0: batched attention-inner kernels (collapse the per-token loop).
     deinterleave_batched: CudaPipeline,
     rope_batched: CudaPipeline,
@@ -1950,6 +1957,19 @@ pub const ForwardCuda = struct {
     /// Within an act16 scope, the buffer whose f32_split_f16 halves `act_f16`
     /// holds (hi at 0, lo `act16_n` halves in); 0 when none.
     act16_split_src: usize = 0,
+    /// Set by a Qwen4 FFN up mix that also wrote its output's Q8 copy to the
+    /// batch `act_q8` (quantize_act_q8_0's MMQ layout): the buffer it
+    /// quantized, so the routed experts skip that launch. 0 when none; the
+    /// next mixer clears it.
+    act_q8_pre: usize = 0,
+    /// Set by a Qwen4 prefill up mix that left out its zeros for the batch
+    /// `hidden` (accSkippable): the mixer's out projection overwrites it, or
+    /// the FFN's fused combine takes it as zero. Whoever reads `hidden`
+    /// first clears it, and a path that would add to it zeroes it first.
+    /// Invariant: every writer that accumulates into the batch `hidden`
+    /// after an up mix calls zeroHiddenIfUnset before its first add; a new
+    /// accumulating writer must do the same.
+    hidden_unzeroed: bool = false,
     /// Set by a Qwen4 mixer around its down projection: free F32 scratch
     /// that lets a narrow, long-K hipBLAS GEMM split K (hgemmAct16).
     splitk_scratch: ?*const CudaBuffer = null,
@@ -2172,6 +2192,7 @@ pub const ForwardCuda = struct {
         pipes.softmax_topk = try init_guard.createPipeline(src.ptr, "softmax_topk");
         pipes.softmax_topk_warp = try init_guard.createPipeline(src.ptr, "softmax_topk_warp");
         pipes.softmax_topk_batched = try init_guard.createPipeline(src.ptr, "softmax_topk_batched");
+        pipes.softmax_topk_batched_wave = try init_guard.createPipeline(src.ptr, "softmax_topk_batched_wave");
         pipes.moe_weighted_acc = try init_guard.createPipeline(src.ptr, "moe_weighted_acc");
         pipes.sigmoid_scale_acc = try init_guard.createPipeline(src.ptr, "sigmoid_scale_acc");
         pipes.dmmv_q4k_experts = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts");
@@ -2199,10 +2220,13 @@ pub const ForwardCuda = struct {
         pipes.dmmv_iq4xs_experts_batched = try init_guard.createPipeline(src.ptr, "dmmv_iq4xs_experts_batched");
         pipes.dmmv_f32_batched = try init_guard.createPipeline(src.ptr, "dmmv_f32_batched");
         pipes.moe_weighted_acc_batched = try init_guard.createPipeline(src.ptr, "moe_weighted_acc_batched");
+        pipes.moe_combine_shared_batched = try init_guard.createPipeline(src.ptr, "moe_combine_shared_batched");
         pipes.sigmoid_scale_acc_batched = try init_guard.createPipeline(src.ptr, "sigmoid_scale_acc_batched");
         // T2 (qwen MoE port): grouped Tensor-core routed gate/up experts.
         pipes.build_expert_order_padded = try init_guard.createPipeline(src.ptr, "build_expert_order_padded");
+        pipes.build_expert_order_padded_scan = try init_guard.createPipeline(src.ptr, "build_expert_order_padded_scan");
         pipes.build_expert_order_padded_16 = try init_guard.createPipeline(src.ptr, "build_expert_order_padded_16");
+        pipes.build_expert_order_padded_16_scan = try init_guard.createPipeline(src.ptr, "build_expert_order_padded_16_scan");
         pipes.gemm_q4k_experts_grouped_tc = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_tc");
         pipes.gemm_q4k_experts_grouped_i8 = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_i8");
         pipes.gemm_q4k_experts_grouped_i8_direct = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_i8_direct");
@@ -2248,6 +2272,7 @@ pub const ForwardCuda = struct {
         pipes.ssm_conv1d_batched = try init_guard.createPipeline(src.ptr, "ssm_conv1d_batched");
         pipes.ssm_conv1d_batched_history = try init_guard.createPipeline(src.ptr, "ssm_conv1d_batched_history");
         pipes.ssm_gated_norm_batched = try init_guard.createPipeline(src.ptr, "ssm_gated_norm_batched");
+        pipes.ssm_gated_norm_batched_wave = try init_guard.createPipeline(src.ptr, "ssm_gated_norm_batched_wave");
         pipes.deinterleave_batched = try init_guard.createPipeline(src.ptr, "deinterleave_qgate_batched");
         pipes.rope_batched = try init_guard.createPipeline(src.ptr, "rope_batched");
         pipes.kv_cache_write_batched = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "kv_cache_write_batched_q8" else "kv_cache_write_batched");
@@ -5730,7 +5755,16 @@ pub const ForwardCuda = struct {
             self.projReadsAct16Only(wout, d.n_embd, d.d_inner, T);
         const gn_flags = self.gatedNormFlags(wnorm) | @as(u32, if (gn16) 4 else 0);
         const gn = GatedNormBatchPush{ .d_inner = d.d_inner, .dt_rank = d.dt_rank, .head_v_dim = d.head_v_dim, .d_state = d.d_state, .flags = gn_flags, .n_tok = T };
-        if (!fused) cmd.dispatch(&self.pipes.ssm_gated_norm_batched, .{ d.dt_rank, T, 1 }, .{ d.head_v_dim, 1, 1 }, &.{ &b.delta_out, &b.z, &wnorm.gpu_buffer, if (gn16) &b.act_f16 else &b.ssm_gn }, &gn, @sizeOf(GatedNormBatchPush), 0);
+        if (!fused) {
+            const gn_out = if (gn16) &b.act_f16 else &b.ssm_gn;
+            // On ROCm (where it is measured) a wave per (head, token) runs
+            // the same arithmetic as the 128-thread block (ZINC_GN_WAVE=0).
+            if (is_rocm and !is_level_zero and d.head_v_dim == 128 and envFlag("ZINC_GN_WAVE", true)) {
+                cmd.dispatch(&self.pipes.ssm_gated_norm_batched_wave, .{ ceilDiv(d.dt_rank * T, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.delta_out, &b.z, &wnorm.gpu_buffer, gn_out }, &gn, @sizeOf(GatedNormBatchPush), 0);
+            } else {
+                cmd.dispatch(&self.pipes.ssm_gated_norm_batched, .{ d.dt_rank, T, 1 }, .{ d.head_v_dim, 1, 1 }, &.{ &b.delta_out, &b.z, &wnorm.gpu_buffer, gn_out }, &gn, @sizeOf(GatedNormBatchPush), 0);
+            }
+        }
         self.act16_ready = gn16;
         self.mixerOutPrefill(&cmd, wout, &b.ssm_gn, b, d.d_inner, T);
         self.act16_ready = false;
@@ -5949,7 +5983,7 @@ pub const ForwardCuda = struct {
         const ef = d.n_ff;
         const max_pos = T * n_used + 16 * d.n_experts;
         const bo = BuildOrderPadPush{ .T = T, .n_used = n_used, .n_experts = d.n_experts, .routing_stride = 2 * n_used, .max_pos = max_pos };
-        cmd.dispatch(&self.pipes.build_expert_order_padded_16, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &.{ &b.router_table_e, &b.padded_order, &b.tile_expert }, &bo, @sizeOf(BuildOrderPadPush), 0);
+        cmd.dispatch(if (orderScanOn()) &self.pipes.build_expert_order_padded_16_scan else &self.pipes.build_expert_order_padded_16, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &.{ &b.router_table_e, &b.padded_order, &b.tile_expert }, &bo, @sizeOf(BuildOrderPadPush), 0);
         const rp = FitqRotPush{ .K = d.n_embd, .b = fl.gu_rot_in, .sign_off = fl.gu_sign_off, .t0 = 0 };
         cmd.dispatch(&self.pipes.fitq_rot_quant, .{ 1, T, 1 }, .{ 256, 1, 1 }, &.{ &b.ffn_norm, &fl.buf, &sc.xa, &sc.xs }, &rp, @sizeOf(FitqRotPush), 0);
         const gp = FitqGroupPush{ .N = 2 * ef, .K = d.n_embd, .n_used = n_used, .per_route = 0, .down = 0 };
@@ -6051,6 +6085,7 @@ pub const ForwardCuda = struct {
         // per-token launches with the shared expert; a prompt takes the GEMM
         // router, the expert-grouped FITQ launches and the dense shared expert.
         if (self.fitqLayer(L)) {
+            self.zeroHiddenIfUnset(&cmd, T, b);
             if (T <= moe_verify_max_t) {
                 const rp = RouterTopkPush{ .n_experts = d.n_experts, .K = d.n_embd, .k = n_used, .group_t = 0 };
                 cmd.dispatch(&self.pipes.moe_router_topk, .{ ceilDiv(d.n_experts, 4), T, 1 }, .{ 128, 1, 1 }, &.{ &wrouter.gpu_buffer, &b.ffn_norm, &b.router_logits_e, &b.router_table_e, &self.router_done_buf, &self.moe_group_buf }, &rp, @sizeOf(RouterTopkPush), 0);
@@ -6062,10 +6097,9 @@ pub const ForwardCuda = struct {
             try self.fitq.?.ensure(ctx, d, T);
             self.beginAct16Scope();
             self.gemmDispatchPrefill(&cmd, wrouter, &b.ffn_norm, &b.router_logits_e, d.n_experts, d.n_embd, T);
-            const tk = TopkPush{ .n_experts = d.n_experts, .k = n_used };
-            cmd.dispatch(&self.pipes.softmax_topk_batched, .{ T, 1, 1 }, .{ 64, 1, 1 }, &.{ &b.router_logits_e, &b.router_table_e }, &tk, @sizeOf(TopkPush), 0);
+            self.topkBatchedDispatch(&cmd, T, b);
             self.fitqGroupedDispatch(&cmd, L, T, b);
-            self.moeSharedPrefill(cmd, L, T, b);
+            self.moeSharedPrefill(cmd, L, T, b, false);
             return;
         }
         // A few tokens (a speculative verify) run decode's router and wave
@@ -6073,6 +6107,7 @@ pub const ForwardCuda = struct {
         // result is bit-identical to a decode step's. ZINC_MOE_WAVE_BATCH=0
         // keeps the per-token matvecs below.
         if (T <= moe_verify_max_t and self.moeWaveOk(L) and self.moeFusedRouterOk(L) and envFlag("ZINC_MOE_WAVE_BATCH", true)) {
+            self.zeroHiddenIfUnset(&cmd, T, b);
             // From moe_grouped_min_t rows, gate/up run grouped by expert,
             // reading an expert table the router writes. ZINC_MOE_GROUPED=0
             // keeps the per-token kernel (the same bits, slower).
@@ -6104,8 +6139,7 @@ pub const ForwardCuda = struct {
         // the act16 scope keeps through the routed experts (they read act_q8).
         self.beginAct16Scope();
         self.gemmDispatchPrefill(&cmd, wrouter, &b.ffn_norm, &b.router_logits_e, d.n_experts, d.n_embd, T);
-        const tk = TopkPush{ .n_experts = d.n_experts, .k = n_used };
-        cmd.dispatch(&self.pipes.softmax_topk_batched, .{ T, 1, 1 }, .{ 64, 1, 1 }, &.{ &b.router_logits_e, &b.router_table_e }, &tk, @sizeOf(TopkPush), 0);
+        self.topkBatchedDispatch(&cmd, T, b);
 
         // --- Routed experts: gate/up → SwiGLU → down, slot-major per token. -------
         // T2 port: when ZINC_MOE_TC is on (T-gated) and both gate/up are Q4_K, run a
@@ -6142,12 +6176,20 @@ pub const ForwardCuda = struct {
             // Padded counting sort of the (token,slot) work-items by expert, each run
             // padded to one route tile with a per-tile expert id — GPU-side, no readback.
             const bo = BuildOrderPadPush{ .T = T, .n_used = n_used, .n_experts = d.n_experts, .routing_stride = rt_stride, .max_pos = max_pos };
-            const order_pipe = if (route_tile == 16) &self.pipes.build_expert_order_padded_16 else &self.pipes.build_expert_order_padded;
+            const scan = orderScanOn();
+            const order_pipe = if (route_tile == 16)
+                (if (scan) &self.pipes.build_expert_order_padded_16_scan else &self.pipes.build_expert_order_padded_16)
+            else
+                (if (scan) &self.pipes.build_expert_order_padded_scan else &self.pipes.build_expert_order_padded);
             cmd.dispatch(order_pipe, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &.{ &b.router_table_e, &b.padded_order, &b.tile_expert }, &bo, @sizeOf(BuildOrderPadPush), 0);
-            if (comptime is_rocm) {
+            // The FFN's up mix may have written this quantization already
+            // (act_q8_pre): from there to here only the router and the
+            // routing tables are written, never act_q8.
+            if (comptime is_rocm) if (self.act_q8_pre != @intFromPtr(b.ffn_norm.handle)) {
                 const qp = QuantActPush{ .K = d.n_embd, .T = T };
                 cmd.dispatch(&self.pipes.quantize_act_q8, .{ ceilDiv(d.n_embd, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &b.ffn_norm, &b.act_q8 }, &qp, @sizeOf(QuantActPush), 0);
-            }
+            };
+            self.act_q8_pre = 0;
             // gate (wge) + up (wue) are SEPARATE tensors (gemma fuses them) → per-expert
             // stride = the whole slice, base 0. A = the per-token ffn_norm row.
             if (comptime is_rocm) {
@@ -6268,16 +6310,41 @@ pub const ForwardCuda = struct {
             cmd.dispatch(down_pipe, .{ n_used * d.n_embd, T, 1 }, .{ 64, 1, 1 }, &.{ &wde.gpu_buffer, &b.swiglu_e, &b.down_e, &b.router_table_e }, &pd, @sizeOf(ExpertsBatchPush), 0);
         }
         // Weighted combine of each token's n_used routed-down slices → hidden +=.
-        const ma = MoeAccBatchPush{ .N = d.n_embd, .n_used = n_used, .src_stride = d.n_embd, .a_tok_stride = d.n_embd, .b_tok_stride = n_used * d.n_embd, .routing_stride = rt_stride };
-        cmd.dispatch(&self.pipes.moe_weighted_acc_batched, .{ ceilDiv(d.n_embd, 64), T, 1 }, .{ 64, 1, 1 }, &.{ &b.hidden, &b.down_e, &b.router_table_e }, &ma, @sizeOf(MoeAccBatchPush), 0);
+        // On ROCm (where it is measured) the shared expert's gated add does it
+        // in the same pass (moe_combine_shared_batched, the same arithmetic);
+        // nothing between here and there reads hidden or writes down_e.
+        // ZINC_MOE_COMBINE_FUSED=0 keeps the two launches.
+        const routed_in_shared = is_rocm and !is_level_zero and d.n_embd % 4 == 0 and envFlag("ZINC_MOE_COMBINE_FUSED", true);
+        if (!routed_in_shared) {
+            self.zeroHiddenIfUnset(&cmd, T, b);
+            const ma = MoeAccBatchPush{ .N = d.n_embd, .n_used = n_used, .src_stride = d.n_embd, .a_tok_stride = d.n_embd, .b_tok_stride = n_used * d.n_embd, .routing_stride = rt_stride };
+            cmd.dispatch(&self.pipes.moe_weighted_acc_batched, .{ ceilDiv(d.n_embd, 64), T, 1 }, .{ 64, 1, 1 }, &.{ &b.hidden, &b.down_e, &b.router_table_e }, &ma, @sizeOf(MoeAccBatchPush), 0);
+        }
 
-        self.moeSharedPrefill(cmd, L, T, b);
+        self.moeSharedPrefill(cmd, L, T, b, routed_in_shared);
+    }
+
+    /// Every token's routed experts and weights from its router logits. On
+    /// ROCm (where it is measured) a wave per token runs the same selection
+    /// and softmax (softmax_topk_batched_wave); ZINC_TOPK_WAVE=0 keeps the
+    /// 64-thread block per token.
+    fn topkBatchedDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, T: u32, b: *BatchScratch) void {
+        const d = self.d;
+        if (is_rocm and !is_level_zero and d.n_experts <= 256 and d.n_experts_used <= 8 and envFlag("ZINC_TOPK_WAVE", true)) {
+            const tw = TopkBatchPush{ .n_experts = d.n_experts, .k = d.n_experts_used, .T = T };
+            cmd.dispatch(&self.pipes.softmax_topk_batched_wave, .{ ceilDiv(T, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.router_logits_e, &b.router_table_e }, &tw, @sizeOf(TopkBatchPush), 0);
+            return;
+        }
+        const tk = TopkPush{ .n_experts = d.n_experts, .k = d.n_experts_used };
+        cmd.dispatch(&self.pipes.softmax_topk_batched, .{ T, 1, 1 }, .{ 64, 1, 1 }, &.{ &b.router_logits_e, &b.router_table_e }, &tk, @sizeOf(TopkPush), 0);
     }
 
     /// The tail of moeFfnBlockBatched: the shared expert (dense GEMMs) gated
     /// by sigmoid(W_gi . x), added to `b.hidden`, then the block output; ends
-    /// the act16 scope the router opened and submits `cmd_in`.
-    fn moeSharedPrefill(self: *ForwardCuda, cmd_in: command.CudaCommand, L: u32, T: u32, b: *BatchScratch) void {
+    /// the act16 scope the router opened and submits `cmd_in`. With `routed`,
+    /// the routed experts' weighted combine (b.down_e) is still to be added,
+    /// and the gated add does it first.
+    fn moeSharedPrefill(self: *ForwardCuda, cmd_in: command.CudaCommand, L: u32, T: u32, b: *BatchScratch, routed: bool) void {
         var cmd = cmd_in;
         const d = self.d;
         const n_used = d.n_experts_used;
@@ -6318,8 +6385,16 @@ pub const ForwardCuda = struct {
         self.act16_ready = swiglu16;
         self.gemmDispatchPrefill(&cmd, wds, &b.swiglu_ff, &b.o, d.n_embd, sf, T);
         self.act16_ready = false;
-        const ssa = MoeAccBatchPush{ .N = d.n_embd, .n_used = n_used, .src_stride = d.n_embd, .a_tok_stride = d.n_embd, .b_tok_stride = d.n_embd, .routing_stride = rt_stride };
-        cmd.dispatch(&self.pipes.sigmoid_scale_acc_batched, .{ ceilDiv(d.n_embd, 64), T, 1 }, .{ 64, 1, 1 }, &.{ &b.hidden, &b.o, &b.gate_scalar_e }, &ssa, @sizeOf(MoeAccBatchPush), 0);
+        if (routed) {
+            // hidden_unzeroed: the up mix left `hidden` to this combine.
+            const cp = MoeCombinePush{ .N = d.n_embd, .n_used = n_used, .src_stride = d.n_embd, .a_tok_stride = d.n_embd, .b_tok_stride = n_used * d.n_embd, .routing_stride = rt_stride, .s_tok_stride = d.n_embd, .a_zero = @intFromBool(self.hidden_unzeroed) };
+            self.hidden_unzeroed = false;
+            cmd.dispatch(&self.pipes.moe_combine_shared_batched, .{ ceilDiv(d.n_embd, 256), T, 1 }, .{ 64, 1, 1 }, &.{ &b.hidden, &b.down_e, &b.router_table_e, &b.o, &b.gate_scalar_e }, &cp, @sizeOf(MoeCombinePush), 0);
+        } else {
+            self.zeroHiddenIfUnset(&cmd, T, b);
+            const ssa = MoeAccBatchPush{ .N = d.n_embd, .n_used = n_used, .src_stride = d.n_embd, .a_tok_stride = d.n_embd, .b_tok_stride = d.n_embd, .routing_stride = rt_stride };
+            cmd.dispatch(&self.pipes.sigmoid_scale_acc_batched, .{ ceilDiv(d.n_embd, 64), T, 1 }, .{ 64, 1, 1 }, &.{ &b.hidden, &b.o, &b.gate_scalar_e }, &ssa, @sizeOf(MoeAccBatchPush), 0);
+        }
         self.blockOutputPrefill(&cmd, T, b);
         self.submit(cmd);
     }
@@ -6340,14 +6415,17 @@ pub const ForwardCuda = struct {
     /// addition. ZINC_SPEC_ACC=0 keeps the separate add.
     /// Project a mixer's output `x` ([T, K]) and fold it into the residual
     /// `b.hidden`. A Qwen4 mixer's accumulator there is zero (mixDispatch
-    /// cleared it), so the projection writes it directly instead of through
-    /// `b.o` and an add (ZINC_QWEN4_OUT_DIRECT=0 keeps the add).
+    /// cleared it, or left it to this overwrite: accSkippable), so the
+    /// projection writes it directly instead of through `b.o` and an add
+    /// (ZINC_QWEN4_OUT_DIRECT=0 keeps the add).
     fn mixerOutPrefill(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, x: *const CudaBuffer, b: *BatchScratch, K: u32, T: u32) void {
         const M = self.d.n_embd;
         if (self.q4 != null and envFlag("ZINC_QWEN4_OUT_DIRECT", true)) {
             self.gemmDispatchPrefill(cmd, w, x, &b.hidden, M, K, T);
+            self.hidden_unzeroed = false; // overwritten
             return;
         }
+        self.zeroHiddenIfUnset(cmd, T, b);
         if (self.gemmAccumulateSpec(cmd, w, x, &b.hidden, M, K, T)) return;
         self.gemmDispatchPrefill(cmd, w, x, &b.o, M, K, T);
         const add = AddPush{ .N = T * M };
@@ -9083,6 +9161,47 @@ pub const ForwardCuda = struct {
         self.gemmDispatchPrefill(cmd, w, x, y, M, K, T);
     }
 
+    /// Whether a Qwen4 prefill up mix over `T` tokens may leave out its zeros
+    /// for `acc` (see hidden_unzeroed). Only the batch `hidden` qualifies,
+    /// and only when its next writer does not add to it: a layer mixer's
+    /// out projection with ZINC_QWEN4_OUT_DIRECT (it overwrites; a KV-only
+    /// pass never reaches it, so it keeps the zeros), or the FFN's fused
+    /// combine on the grouped path, which takes it as +0, the value the
+    /// zeros would have been. Any other path that adds to it zeroes it first
+    /// (zeroHiddenIfUnset: the FITQ and verify-row MoE paths, the unfused
+    /// combine, the out projection without ZINC_QWEN4_OUT_DIRECT), and a new
+    /// accumulating writer must too. ROCm only, where it is measured;
+    /// ZINC_QWEN4_ACC_SKIP=0 keeps the zeros.
+    pub fn accSkippable(self: *ForwardCuda, acc: *const CudaBuffer, ffn: bool, L: u32, T: u32) bool {
+        if (!is_rocm or is_level_zero or self.q4 == null or !envFlag("ZINC_QWEN4_ACC_SKIP", true)) return false;
+        const b = if (self.batch) |*bb| bb else return false;
+        if (acc.handle != b.hidden.handle) return false;
+        if (!ffn) return !self.attn_kv_only and envFlag("ZINC_QWEN4_OUT_DIRECT", true);
+        // moeFfnBlockBatched's grouped path with the fused combine.
+        return qwenMoeBatchedOn() and self.moeBatchedSupported(L) and !self.fitqLayer(L) and
+            T > moe_verify_max_t and self.d.n_embd % 4 == 0 and envFlag("ZINC_MOE_COMBINE_FUSED", true);
+    }
+
+    /// Zero the batch `hidden` for `T` tokens if an up mix left it unset
+    /// (hidden_unzeroed) and the path about to add to it is not the one
+    /// accSkippable expected.
+    fn zeroHiddenIfUnset(self: *ForwardCuda, cmd: *command.CudaCommand, T: u32, b: *BatchScratch) void {
+        if (!self.hidden_unzeroed) return;
+        self.hidden_unzeroed = false;
+        self.zeroDevice(cmd, &b.hidden, T * self.d.n_embd);
+    }
+
+    /// The batch's Q8 activation buffer, where a Qwen4 FFN up mix may store
+    /// its `n_embd`-wide output as the MoE block's grouped experts would
+    /// quantize it (act_q8_pre; it holds T * n_embd / 32 blocks). A block
+    /// that takes another path leaves the copy unread. Null off ROCm or
+    /// without routed experts.
+    pub fn q8Activations(self: *ForwardCuda) ?*const CudaBuffer {
+        if (!is_rocm or self.d.n_experts == 0) return null;
+        const b = if (self.batch) |*b| b else return null;
+        return &b.act_q8;
+    }
+
     /// Where a Qwen4 grouped norm over `T` tokens may also write its F16 copy
     /// for the half-GEMM projections; null when those projections convert
     /// for themselves (decode, or no hipBLAS).
@@ -10322,6 +10441,13 @@ fn moeDirectV2On() bool {
 /// tiles lead by 0.4-0.6% at 32-128).
 fn moeRoute16MaxT(qwen4_model: bool) u32 {
     return envU32("ZINC_MOE_ROUTE16_MAX_T", if (qwen4_model) 256 else 512);
+}
+
+/// The routed experts' padded order finds each expert's first tile with a
+/// block scan instead of one thread's loop, on ROCm where it is measured:
+/// the same tiles (ZINC_MOE_ORDER_SCAN=0 keeps the loop).
+fn orderScanOn() bool {
+    return is_rocm and !is_level_zero and envFlag("ZINC_MOE_ORDER_SCAN", true);
 }
 
 /// T2 (qwen MoE port): put the Q5_K routed DOWN projection on the grouped TC GEMM

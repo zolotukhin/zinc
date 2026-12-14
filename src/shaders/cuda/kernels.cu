@@ -1453,13 +1453,9 @@ __device__ __forceinline__ void zinc_topk_ce(unsigned long long& a, unsigned lon
     a = hi;
     b = lo;
 }
-__device__ __forceinline__ void zinc_softmax_top8_wave(const float* logits, unsigned* out, unsigned n_experts, unsigned k, unsigned lane) {
-    unsigned long long s[8];
-#pragma unroll
-    for (unsigned j = 0; j < 8u; ++j) {
-        const unsigned e = lane + 32u * j;
-        s[j] = e < n_experts ? zinc_topk_key(logits[e], e) : 0ull;
-    }
+// The top eight of a whole wave's keys, eight per lane: every lane ends with
+// the same eight, largest first.
+__device__ __forceinline__ void zinc_top8_sort(unsigned long long (&s)[8]) {
     // Batcher's odd-even merge sort of eight, descending.
     zinc_topk_ce(s[0], s[1]); zinc_topk_ce(s[2], s[3]); zinc_topk_ce(s[4], s[5]); zinc_topk_ce(s[6], s[7]);
     zinc_topk_ce(s[0], s[2]); zinc_topk_ce(s[1], s[3]); zinc_topk_ce(s[4], s[6]); zinc_topk_ce(s[5], s[7]);
@@ -1480,6 +1476,15 @@ __device__ __forceinline__ void zinc_softmax_top8_wave(const float* logits, unsi
         zinc_topk_ce(s[0], s[2]); zinc_topk_ce(s[1], s[3]); zinc_topk_ce(s[4], s[6]); zinc_topk_ce(s[5], s[7]);
         zinc_topk_ce(s[0], s[1]); zinc_topk_ce(s[2], s[3]); zinc_topk_ce(s[4], s[5]); zinc_topk_ce(s[6], s[7]);
     }
+}
+__device__ __forceinline__ void zinc_softmax_top8_wave(const float* logits, unsigned* out, unsigned n_experts, unsigned k, unsigned lane) {
+    unsigned long long s[8];
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) {
+        const unsigned e = lane + 32u * j;
+        s[j] = e < n_experts ? zinc_topk_key(logits[e], e) : 0ull;
+    }
+    zinc_top8_sort(s);
     // Every lane holds the same top eight; lane ki keeps the ki-th.
     unsigned long long mine = s[0];
 #pragma unroll
@@ -1636,6 +1641,103 @@ extern "C" __global__ void softmax_topk_batched(const float* logits, unsigned* o
         float inv = (wsum > 0.0f) ? 1.0f / wsum : 0.0f;
         for (unsigned i = 0; i < pc.k; i++)
             ot[pc.k + i] = __float_as_uint(__uint_as_float(ot[pc.k + i]) * inv);
+    }
+}
+
+// softmax_topk_batched on one wave per token (k <= 8, n_experts <= 256) with
+// the same result. Its winner is the largest logit; among equal ones (-0
+// equal to +0) its 64 threads' scan prefers the lowest e % 64, then the
+// lowest e / 64, so the keys order by value, then by that rank
+// (e % 64) * 4 + e / 64, and zinc_top8_sort leaves every lane the same top
+// eight in pick order. Each lane then runs thread 0's softmax, in its order,
+// on the logits as read. That scan never picks NaN or -inf (strict > from
+// -inf), so a token with either, or with fewer than k experts, takes a
+// serial replica of it on lane 0 instead.
+// grid = (ceil(T / 8)), block = 256.
+struct TopkBatchPush { unsigned n_experts, k, T; };
+extern "C" __global__ __launch_bounds__(256) void softmax_topk_batched_wave(const float* logits, unsigned* out, TopkBatchPush pc) {
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned t = blockIdx.x * 8u + (threadIdx.x >> 5);
+    if (t >= pc.T) return; // whole waves
+    const float NEG_INF = __int_as_float(0xff800000);
+    const float* lt = logits + (size_t)t * pc.n_experts;
+    unsigned* ot = out + (size_t)t * 2u * pc.k;
+    unsigned long long s[8];
+    bool odd = false;
+#pragma unroll
+    for (unsigned j = 0; j < 8u; ++j) {
+        const unsigned e = lane + 32u * j;
+        s[j] = 0ull;
+        if (e < pc.n_experts) {
+            const float v = lt[e];
+            odd |= !(v > NEG_INF);
+            s[j] = zinc_topk_key(v, (e & 63u) * 4u + (e >> 6));
+        }
+    }
+#ifdef ZINC_ROCM
+    const bool any_odd = __ballot(odd) != 0ull;
+#else
+    const bool any_odd = __any_sync(0xffffffffu, odd);
+#endif
+    if (any_odd || pc.n_experts < pc.k) {
+        if (lane != 0u) return;
+        // softmax_topk_batched's two-level scan, one thread at a time.
+        unsigned taken[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        float val[8];
+        for (unsigned ki = 0; ki < pc.k; ki++) {
+            float gb = NEG_INF; unsigned gi = 0;
+            for (unsigned th = 0; th < 64u; th++) {
+                float best = NEG_INF; unsigned bidx = 0;
+                for (unsigned i = th; i < pc.n_experts; i += 64u) {
+                    const float v = ((taken[i >> 5] >> (i & 31u)) & 1u) ? NEG_INF : lt[i];
+                    if (v > best) { best = v; bidx = i; }
+                }
+                if (best > gb) { gb = best; gi = bidx; }
+            }
+            ot[ki] = gi;
+            val[ki] = gb;
+            taken[gi >> 5] |= 1u << (gi & 31u);
+        }
+        float maxl = NEG_INF;
+        for (unsigned i = 0; i < pc.k; i++) maxl = fmaxf(maxl, val[i]);
+        float wsum = 0.0f;
+        for (unsigned i = 0; i < pc.k; i++) {
+            val[i] = expf(val[i] - maxl);
+            wsum += val[i];
+        }
+        float inv = (wsum > 0.0f) ? 1.0f / wsum : 0.0f;
+        for (unsigned i = 0; i < pc.k; i++) ot[pc.k + i] = __float_as_uint(val[i] * inv);
+        return;
+    }
+    zinc_top8_sort(s);
+    float val[8];
+    unsigned mine_e = 0u;
+#pragma unroll
+    for (unsigned i = 0; i < 8u; ++i) {
+        const unsigned rank = ~(unsigned)s[i];
+        const unsigned e = (rank >> 2) | ((rank & 3u) << 6);
+        val[i] = i < pc.k ? lt[e] : 0.0f;
+        if (lane == i) mine_e = e;
+    }
+    // Thread 0's softmax, in its order.
+    float maxl = NEG_INF;
+#pragma unroll
+    for (unsigned i = 0; i < 8u; ++i) if (i < pc.k) maxl = fmaxf(maxl, val[i]);
+    float wsum = 0.0f;
+#pragma unroll
+    for (unsigned i = 0; i < 8u; ++i) {
+        if (i < pc.k) {
+            val[i] = expf(val[i] - maxl);
+            wsum += val[i];
+        }
+    }
+    const float inv = (wsum > 0.0f) ? 1.0f / wsum : 0.0f;
+    float mine_w = 0.0f;
+#pragma unroll
+    for (unsigned i = 0; i < 8u; ++i) if (lane == i) mine_w = val[i];
+    if (lane < pc.k) {
+        ot[lane] = mine_e;
+        ot[pc.k + lane] = __float_as_uint(mine_w * inv);
     }
 }
 
@@ -3214,6 +3316,49 @@ extern "C" __global__ void ssm_gated_norm_batched(const float* o, const float* z
         const float v = nv * zinc_gdn_gate(zv, pc.flags);
         if ((pc.flags & 4u) != 0u) ((half*)out)[base + i] = zinc_f32_stored_to_f16(v);
         else out[base + i] = v;
+    }
+}
+
+// ssm_gated_norm_batched for head_v_dim == 128, one wave per (head, token)
+// instead of a 128-thread block. Lane l holds values l, l + 32, l + 64 and
+// l + 96, as the block's four warps do. Each group's sum of squares is the
+// lane-0 tree of zinc_warp_reduce_sum, and the four sums combine as the
+// block reduction's second pass combines four warps, (s0 + s2) + (s1 + s3),
+// so rinv and every output match the block kernel's bit for bit.
+// grid = (ceil(dt_rank * n_tok / 8)), block = 256.
+extern "C" __global__ __launch_bounds__(256) void ssm_gated_norm_batched_wave(const float* o, const float* z, const float* norm_weight,
+                                                                              float* out, GatedNormBatchPush pc) {
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned item = blockIdx.x * 8u + (threadIdx.x >> 5);
+    if (item >= pc.dt_rank * pc.n_tok) return; // whole waves
+    const unsigned h = item % pc.dt_rank, t = item / pc.dt_rank;
+    const size_t base = (size_t)t * pc.d_inner + h * 128u;
+    float v[4], s[4];
+#pragma unroll
+    for (unsigned w = 0; w < 4u; ++w) {
+        v[w] = o[base + 32u * w + lane];
+        // The block kernel rounds each square before the tree. Here the
+        // product would contract into the tree's first add (a v_fmac), so
+        // an empty asm statement keeps it a rounded F32 value.
+        float sq = v[w] * v[w];
+#ifdef ZINC_ROCM
+        asm volatile("" : "+v"(sq));
+#endif
+        s[w] = zinc_warp_reduce_sum_full(sq);
+    }
+    const float ss = zinc_shfl_uniform((s[0] + s[2]) + (s[1] + s[3]), 0u);
+    const float rinv = rsqrtf(ss / (float)pc.head_v_dim + 1e-6f);
+#pragma unroll
+    for (unsigned w = 0; w < 4u; ++w) {
+        const unsigned i = 32u * w + lane;
+        float nv = v[w] * rinv;
+        unsigned feat = h * 128u + i;
+        unsigned norm_idx = ((pc.flags & 1u) != 0u) ? feat : (i % pc.d_state);
+        nv *= norm_weight[norm_idx];
+        float zv = z[base + i];
+        const float x = nv * zinc_gdn_gate(zv, pc.flags);
+        if ((pc.flags & 4u) != 0u) ((half*)out)[base + i] = zinc_f32_stored_to_f16(x);
+        else out[base + i] = x;
     }
 }
 
@@ -8553,6 +8698,47 @@ extern "C" __global__ void moe_weighted_acc_batched(float* a, const float* b, co
     at[i] += sum;
 }
 
+// moe_weighted_acc_batched, then sigmoid_scale_acc_batched with the shared
+// expert's output s, in one pass over a (four columns per thread, N % 4 == 0):
+//   a[t,i] = (a[t,i] + sum_j weight_j * b[t, j*src_stride + i]) + sigmoid(c[t]) * s[t,i]
+// Each column's arithmetic is the two kernels' own, in their order (the slot
+// sum, its add to a, then the gated add), so a ends bit for bit as they leave
+// it; a is read and written once instead of twice. With a_zero, a is taken
+// as the +0 the Qwen4 FFN up mix would have stored there and is not read:
+// the adds are still made (+0 + x is not x when x is -0).
+// grid = (ceil(N / 256), T), block = 64.
+struct MoeCombinePush { unsigned N, n_used, src_stride, a_tok_stride, b_tok_stride, routing_stride, s_tok_stride, a_zero; };
+extern "C" __global__ void moe_combine_shared_batched(float* a, const float* b, const unsigned* routing, const float* s,
+                                                      const float* c, MoeCombinePush pc) {
+    const unsigned i = (blockIdx.x * blockDim.x + threadIdx.x) * 4u;
+    if (i >= pc.N) return;
+    const unsigned t = blockIdx.y;
+    float* at = a + (size_t)t * pc.a_tok_stride + i;
+    const float* bt = b + (size_t)t * pc.b_tok_stride + i;
+    const unsigned* rt = routing + (size_t)t * pc.routing_stride;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (unsigned j = 0; j < pc.n_used; j++) {
+        const float w = __uint_as_float(rt[pc.n_used + j]);
+        const float4 x = *(const float4*)(bt + (size_t)j * pc.src_stride);
+        s0 += w * x.x;
+        s1 += w * x.y;
+        s2 += w * x.z;
+        s3 += w * x.w;
+    }
+    const float gate = 1.0f / (1.0f + expf(-c[t]));
+    const float4 sv = *(const float4*)(s + (size_t)t * pc.s_tok_stride + i);
+    float4 h = pc.a_zero != 0u ? make_float4(0.f, 0.f, 0.f, 0.f) : *(float4*)at;
+    h.x += s0;
+    h.y += s1;
+    h.z += s2;
+    h.w += s3;
+    h.x += gate * sv.x;
+    h.y += gate * sv.y;
+    h.z += gate * sv.z;
+    h.w += gate * sv.w;
+    *(float4*)at = h;
+}
+
 // Token-batched twin of sigmoid_scale_acc (qwen36-MoE prefill shared-expert
 // gating): a[t,i] += sigmoid(c[t]) * b[t,i]. c is the per-token gate logit.
 extern "C" __global__ void sigmoid_scale_acc_batched(float* a, const float* b, const float* c, MoeAccBatchPush pc) {
@@ -8737,13 +8923,23 @@ extern "C" __global__ void scatter_by_order(const float* yg, const unsigned* ord
 // gathering A / scattering Y via the padded order — NO per-expert launch, NO host
 // readback. fp16 -> token-tolerance gate (not bit-identical to the matvec).
 struct BuildOrderPadPush { unsigned T, n_used, n_experts, routing_stride, max_pos; };
-extern "C" __global__ void build_expert_order_padded(const unsigned* expert_ids, unsigned* order, unsigned* tile_expert, BuildOrderPadPush pc) {
+// The two kernels differ only in R, the routes per tile (64, or 16 for the
+// gfx12 short-prompt twin, which pads each expert run to 16 routes instead
+// of 64: the integer-WMMA expert kernel consumes one 16-column fragment per
+// tile, so this avoids executing 64 columns when an expert received only a
+// few tokens). Scan (the _scan entries) finds each expert's first tile with
+// a block scan over experts instead of thread 0's loop: the same poff and
+// tile_expert values. Within a run, routes land in atomicAdd order either
+// way; each route's row is computed alone, so its place does not matter.
+// block = 256, n_experts <= 256.
+template <unsigned R, bool Scan>
+__device__ __forceinline__ void zinc_build_expert_order(const unsigned* expert_ids, unsigned* order, unsigned* tile_expert, BuildOrderPadPush pc) {
     __shared__ unsigned counts[256];
     __shared__ unsigned poff[256]; // padded start position per expert
     const unsigned INV = 0xFFFFFFFFu;
     unsigned tid = threadIdx.x, nthr = blockDim.x;
     unsigned P = pc.T * pc.n_used;
-    unsigned maxtiles = pc.max_pos >> 6;
+    unsigned maxtiles = pc.max_pos / R;
     for (unsigned p = tid; p < pc.max_pos; p += nthr) order[p] = INV;
     for (unsigned tl = tid; tl < maxtiles; tl += nthr) tile_expert[tl] = INV;
     for (unsigned e = tid; e < pc.n_experts; e += nthr) counts[e] = 0u;
@@ -8753,13 +8949,30 @@ extern "C" __global__ void build_expert_order_padded(const unsigned* expert_ids,
         atomicAdd(&counts[expert_ids[(size_t)t * pc.routing_stride + slot]], 1u);
     }
     __syncthreads();
-    if (tid == 0) {
+    if constexpr (Scan) {
+        // Inclusive Hillis-Steele scan of the experts' tile counts.
+        __shared__ unsigned tiles[256];
+        const unsigned ntile = tid < pc.n_experts ? (counts[tid] + R - 1u) / R : 0u;
+        tiles[tid] = ntile;
+        __syncthreads();
+        for (unsigned o = 1; o < 256u; o <<= 1) {
+            const unsigned add = tid >= o ? tiles[tid - o] : 0u;
+            __syncthreads();
+            tiles[tid] += add;
+            __syncthreads();
+        }
+        if (tid < pc.n_experts) {
+            const unsigned first = tiles[tid] - ntile;
+            poff[tid] = first * R;
+            for (unsigned k = 0; k < ntile; k++) tile_expert[first + k] = tid;
+        }
+    } else if (tid == 0) {
         unsigned acc = 0u;
         for (unsigned e = 0; e < pc.n_experts; e++) {
             poff[e] = acc;
-            unsigned ntile = (counts[e] + 63u) >> 6; // ceil(count/64)
-            for (unsigned k = 0; k < ntile; k++) tile_expert[(acc >> 6) + k] = e;
-            acc += ntile * 64u;
+            unsigned ntile = (counts[e] + R - 1u) / R;
+            for (unsigned k = 0; k < ntile; k++) tile_expert[acc / R + k] = e;
+            acc += ntile * R;
         }
     }
     __syncthreads();
@@ -8772,44 +8985,17 @@ extern "C" __global__ void build_expert_order_padded(const unsigned* expert_ids,
         order[poff[E] + within] = (t << 16) | slot;
     }
 }
-
-// gfx12 short-prompt twin: pad each expert run to 16 routes instead of 64.
-// The integer-WMMA expert kernel consumes one 16-column fragment per tile, so
-// this avoids executing 64 columns when an expert received only a few tokens.
+extern "C" __global__ void build_expert_order_padded(const unsigned* expert_ids, unsigned* order, unsigned* tile_expert, BuildOrderPadPush pc) {
+    zinc_build_expert_order<64, false>(expert_ids, order, tile_expert, pc);
+}
+extern "C" __global__ void build_expert_order_padded_scan(const unsigned* expert_ids, unsigned* order, unsigned* tile_expert, BuildOrderPadPush pc) {
+    zinc_build_expert_order<64, true>(expert_ids, order, tile_expert, pc);
+}
 extern "C" __global__ void build_expert_order_padded_16(const unsigned* expert_ids, unsigned* order, unsigned* tile_expert, BuildOrderPadPush pc) {
-    __shared__ unsigned counts[256];
-    __shared__ unsigned poff[256];
-    const unsigned INV = 0xFFFFFFFFu;
-    unsigned tid = threadIdx.x, nthr = blockDim.x;
-    unsigned P = pc.T * pc.n_used;
-    unsigned maxtiles = pc.max_pos >> 4;
-    for (unsigned p = tid; p < pc.max_pos; p += nthr) order[p] = INV;
-    for (unsigned tl = tid; tl < maxtiles; tl += nthr) tile_expert[tl] = INV;
-    for (unsigned e = tid; e < pc.n_experts; e += nthr) counts[e] = 0u;
-    __syncthreads();
-    for (unsigned p = tid; p < P; p += nthr) {
-        unsigned t = p / pc.n_used, slot = p - t * pc.n_used;
-        atomicAdd(&counts[expert_ids[(size_t)t * pc.routing_stride + slot]], 1u);
-    }
-    __syncthreads();
-    if (tid == 0) {
-        unsigned acc = 0u;
-        for (unsigned e = 0; e < pc.n_experts; e++) {
-            poff[e] = acc;
-            unsigned ntile = (counts[e] + 15u) >> 4;
-            for (unsigned k = 0; k < ntile; k++) tile_expert[(acc >> 4) + k] = e;
-            acc += ntile * 16u;
-        }
-    }
-    __syncthreads();
-    for (unsigned e = tid; e < pc.n_experts; e += nthr) counts[e] = 0u;
-    __syncthreads();
-    for (unsigned p = tid; p < P; p += nthr) {
-        unsigned t = p / pc.n_used, slot = p - t * pc.n_used;
-        unsigned E = expert_ids[(size_t)t * pc.routing_stride + slot];
-        unsigned within = atomicAdd(&counts[E], 1u);
-        order[poff[E] + within] = (t << 16) | slot;
-    }
+    zinc_build_expert_order<16, false>(expert_ids, order, tile_expert, pc);
+}
+extern "C" __global__ void build_expert_order_padded_16_scan(const unsigned* expert_ids, unsigned* order, unsigned* tile_expert, BuildOrderPadPush pc) {
+    zinc_build_expert_order<16, true>(expert_ids, order, tile_expert, pc);
 }
 
 // Four-route padded ordering for the ROCm exact-Q8 Q5_1 down projection.
@@ -16856,6 +17042,8 @@ extern "C" __global__ void qwen4_hc_combine_norm(float* res, const float* out, c
 // memory:
 //   gate[t][s*n+i] = w16[s*n+i] . act16[t]
 //   mixed[t][i] = mean_s(xn[t][s*n+i] * sigmoid(gate[t][s*n+i])); acc[t][i] = 0
+// The acc store is made only with acc_zero: the host leaves it out when the
+// block's next write to acc overwrites it or reads it as zero.
 // w16 = [4*n, rank] F16, act16 = [T, rank] F16 (silu of the low-rank values).
 // xn is not read but recomputed from the residual streams as the grouped norm
 // computed it, (res * rinv[t * 4 + s]) * wn, so its F32 copy is never stored.
@@ -16866,12 +17054,20 @@ extern "C" __global__ void qwen4_hc_combine_norm(float* res, const float* out, c
 // half there and its lo half x16_lo halves further: the block's projections
 // then skip their conversion launch. x16 and act16 may share an allocation;
 // the regions are disjoint.
+// qwen4_hc_up_mix_wmma_q8 also stores mixed as quantize_act_q8_0 quantizes
+// it on ROCm, into q8 (its MMQ layout, [n / 128][T][144 bytes]): a block's
+// 128 columns are one 128-value tile, so the FFN's routed experts skip that
+// launch. Each 32-value group goes through the quantizer's own steps on one
+// wave's lanes, lane l holding value l, as in the quantizer.
 // grid = (n / 128, ceil(T / 32)), block = 256.
-struct HcUpMixWmmaPush { unsigned n, T, rank, act_off, x16_mode, x16_lo; };
-extern "C" __global__ __launch_bounds__(256) void qwen4_hc_up_mix_wmma(
+struct HcUpMixWmmaPush { unsigned n, T, rank, act_off, x16_mode, x16_lo, acc_zero; };
+template <bool Q8>
+__device__ __forceinline__ void zinc_hc_up_mix_wmma(
     const half* __restrict__ w16, const half* __restrict__ act16, const float* __restrict__ res,
     const float* __restrict__ rinv, const float* __restrict__ wn, float* __restrict__ mixed, float* __restrict__ acc,
-    half* x16, HcUpMixWmmaPush pc) {
+    half* x16, unsigned char* q8, HcUpMixWmmaPush pc) {
+    constexpr unsigned QP = 132u; // floats per token row of the Q8 tile: 128 + 4 against bank conflicts
+    __shared__ __attribute__((aligned(16))) float q8_tile[Q8 ? 32u * QP : 4u];
     typedef _Float16 zinc_h8 __attribute__((ext_vector_type(8)));
     typedef float zinc_f8 __attribute__((ext_vector_type(8)));
     const unsigned lane = threadIdx.x & 31u;
@@ -16936,6 +17132,11 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_hc_up_mix_wmma(
         for (unsigned l = 0; l < 8u; ++l) v[l] = sum[l] * 0.25f;
         *(float4*)mo = make_float4(v[0], v[1], v[2], v[3]);
         *(float4*)(mo + 4u) = make_float4(v[4], v[5], v[6], v[7]);
+        if constexpr (Q8) {
+            float* qr = q8_tile + (t - blockIdx.y * 32u) * QP + (ib - blockIdx.x * 128u);
+            *(float4*)qr = make_float4(v[0], v[1], v[2], v[3]);
+            *(float4*)(qr + 4u) = make_float4(v[4], v[5], v[6], v[7]);
+        }
         if (pc.x16_mode != 0u) {
             // The stored F32 values, rounded as f32_to_f16 / f32_split_f16 round
             // them: f32_to_f16 stores __float2half(x), f32_split_f16
@@ -16958,15 +17159,59 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_hc_up_mix_wmma(
             *(zinc_u16x8*)((unsigned short*)x16 + o) = hi;
             if (pc.x16_mode == 2u) *(zinc_u16x8*)((unsigned short*)x16 + pc.x16_lo + o) = lo;
         }
-        if (acc) {
+        if (pc.acc_zero != 0u) {
             float* ao = acc + (size_t)t * pc.n + ib;
             *(float4*)ao = make_float4(0.f, 0.f, 0.f, 0.f);
             *(float4*)(ao + 4u) = make_float4(0.f, 0.f, 0.f, 0.f);
         }
     }
+    if constexpr (Q8) {
+        // quantize_act_q8_0's ROCm steps for the block's 32 tokens x 4 groups,
+        // one group per wave at a time.
+        __syncthreads();
+        for (unsigned gi = threadIdx.x >> 5; gi < 128u; gi += 8u) {
+            const unsigned tt = gi >> 2, g = gi & 3u, t = blockIdx.y * 32u + tt;
+            if (t >= pc.T) continue; // the whole wave
+            const float val = q8_tile[tt * QP + g * 32u + lane];
+            float av = fabsf(val), sv = val;
+            for (int o = 16; o > 0; o >>= 1) {
+                av = fmaxf(av, __shfl_xor_sync(0xFFFFFFFFu, av, o));
+                sv += __shfl_xor_sync(0xFFFFFFFFu, sv, o);
+            }
+            float d = av / 127.0f;
+            const float scale = 127.0f / fmaxf(av, 1e-5f);
+            const int q = max(-127, min(127, __float2int_rn(val * scale)));
+            unsigned char* out_base = q8 + ((size_t)blockIdx.x * pc.T + t) * 144u;
+            if (lane == 0u) {
+                // Round the stored F32 values, as the quantizer's separate
+                // conversions do (no fused v_fma_mix).
+                asm volatile("" : "+v"(d), "+v"(sv));
+                const unsigned short dh = zinc_float_to_half(d);
+                const unsigned short sh = zinc_float_to_half(sv);
+                out_base[g * 4u] = (unsigned char)(dh & 0xFF);
+                out_base[g * 4u + 1] = (unsigned char)(dh >> 8);
+                out_base[g * 4u + 2] = (unsigned char)(sh & 0xFF);
+                out_base[g * 4u + 3] = (unsigned char)(sh >> 8);
+            }
+            out_base[16u + g * 32u + lane] = (unsigned char)q;
+        }
+    }
+}
+extern "C" __global__ __launch_bounds__(256) void qwen4_hc_up_mix_wmma(
+    const half* __restrict__ w16, const half* __restrict__ act16, const float* __restrict__ res,
+    const float* __restrict__ rinv, const float* __restrict__ wn, float* __restrict__ mixed, float* __restrict__ acc,
+    half* x16, HcUpMixWmmaPush pc) {
+    zinc_hc_up_mix_wmma<false>(w16, act16, res, rinv, wn, mixed, acc, x16, nullptr, pc);
+}
+extern "C" __global__ __launch_bounds__(256) void qwen4_hc_up_mix_wmma_q8(
+    const half* __restrict__ w16, const half* __restrict__ act16, const float* __restrict__ res,
+    const float* __restrict__ rinv, const float* __restrict__ wn, float* __restrict__ mixed, float* __restrict__ acc,
+    half* x16, unsigned char* q8, HcUpMixWmmaPush pc) {
+    zinc_hc_up_mix_wmma<true>(w16, act16, res, rinv, wn, mixed, acc, x16, q8, pc);
 }
 #elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
 extern "C" __global__ void qwen4_hc_up_mix_wmma() {}
+extern "C" __global__ void qwen4_hc_up_mix_wmma_q8() {}
 #endif
 
 // Fused mixer tail for small token counts, replacing qwen4_hc_lo, the up
