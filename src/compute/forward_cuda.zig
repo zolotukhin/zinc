@@ -1929,6 +1929,13 @@ pub const ForwardCuda = struct {
     /// Compile kernels, allocate every device buffer, upload inv_freq + sinks,
     /// zero the KV cache and SSM state.
     pub fn init(allocator: std.mem.Allocator, model: *loader.Model, max_ctx: u32) !ForwardCuda {
+        return initKv(allocator, model, max_ctx, null);
+    }
+
+    /// `init` with the KV cache format given rather than resolved from
+    /// ZINC_KV_CACHE and `max_ctx`: Qwen4's request slots take the Q8 cache
+    /// at contexts where one slot would keep F32 (main.zig nativeServePlan).
+    pub fn initKv(allocator: std.mem.Allocator, model: *loader.Model, max_ctx: u32, kv: ?kv_storage.Format) !ForwardCuda {
         const ctx = model.ctx;
         var init_guard = @import("native_init_guard.zig").Native.init(allocator, ctx);
         defer init_guard.deinit();
@@ -1943,7 +1950,7 @@ pub const ForwardCuda = struct {
             },
         }
         const d = Derived.from(model.config);
-        const kv_format = kv_storage.Format.resolve(host_io.getenv("ZINC_KV_CACHE"), is_rocm and model.config.architecture == .qwen4, max_ctx) catch {
+        const kv_format = kv orelse kv_storage.Format.resolve(host_io.getenv("ZINC_KV_CACHE"), is_rocm and model.config.architecture == .qwen4, max_ctx) catch {
             log.err("ZINC_KV_CACHE must be f32 or q8", .{});
             return error.InvalidKvCacheFormat;
         };
@@ -2988,10 +2995,9 @@ pub const ForwardCuda = struct {
     }
 
     /// Allocate Qwen4's state for `n` > 1 slots of `slot_ctx` positions and
-    /// make slot 0 the active one. Two limits are deliberate for now:
-    /// - F32 KV only. Every slot path has been checked bit for bit against
-    ///   one slot with the F32 cache; the Q8 cache, about three times the
-    ///   context per slot, is the first follow-up.
+    /// make slot 0 the active one. Each slot's K and V take the run's cache
+    /// format (`kv_format`), laid out as one slot's: Q8 by default, F32 with
+    /// ZINC_KV_CACHE=f32. One limit is deliberate for now:
     /// - No drafting. MTP's head, its verify history and the sidecar's cache
     ///   hold one sequence, and there is no per-slot draft cycle, so with
     ///   more than one slot every request decodes greedily without drafts
@@ -3000,10 +3006,6 @@ pub const ForwardCuda = struct {
         std.debug.assert(self.q4_slots == null);
         if (n > q4_max_slots) {
             log.err("Qwen4 serves at most {d} request slots; pass --parallel {d} or less", .{ q4_max_slots, q4_max_slots });
-            return error.UnsupportedKvSlotCount;
-        }
-        if (self.kv_format != .f32) {
-            log.err("Qwen4 serves more than one request slot only with the F32 KV cache; pass -c 131072 or less, or --parallel 1", .{});
             return error.UnsupportedKvSlotCount;
         }
         if (self.mtp != null) {
@@ -3084,7 +3086,7 @@ pub const ForwardCuda = struct {
         self.installQ4Slot(0);
         self.n_slots = n;
         self.slot_ctx = slot_ctx;
-        log.info("Qwen4: {d} request slots of {d} tokens, decoded {s}", .{ n, slot_ctx, if (s.batched) "together" else "one after another" });
+        log.info("Qwen4: {d} request slots of {d} tokens, {s} KV cache, decoded {s}", .{ n, slot_ctx, @tagName(self.kv_format), if (s.batched) "together" else "one after another" });
     }
 
     /// Point the ordinary decode state at `slot`'s regions.

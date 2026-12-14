@@ -2214,8 +2214,9 @@ const AcceleratorResources = struct {
         };
         self.model = model;
         // `max_ctx` is one slot's context; Qwen4's slots split a budget instead.
-        const plan = nativeServePlan(config, model.config, model.placement.host_embeddings, max_ctx) catch |err| {
-            logServePlanError(err, config);
+        const kv_cache = host_io.getenv("ZINC_KV_CACHE");
+        const plan = nativeServePlan(config, model.config, model.placement.host_embeddings, max_ctx, kv_cache) catch |err| {
+            logServePlanError(err, config, kv_cache);
             return err;
         };
         const slot_ctx = plan.context;
@@ -2236,7 +2237,7 @@ const AcceleratorResources = struct {
             self.fwd = .{ .gemma = fwd };
         } else {
             const fwd = try allocator.create(forward_cuda_mod.ForwardCuda);
-            fwd.* = forward_cuda_mod.ForwardCuda.init(allocator, model, slot_ctx) catch |err| {
+            fwd.* = forward_cuda_mod.ForwardCuda.initKv(allocator, model, slot_ctx, plan.kv) catch |err| {
                 allocator.destroy(fwd);
                 return err;
             };
@@ -2256,11 +2257,11 @@ const AcceleratorResources = struct {
             log.info("Qwen4 serves one request slot; pass --parallel 2 to {d} to decode requests together", .{kv_storage_mod.qwen4_max_slots})
         else if (nslots == 1 and config.max_parallel != 1)
             log.warn("{s} serving uses one request slot, ignoring --parallel {d}", .{ @tagName(model.config.architecture), config.max_parallel });
-        // The Q8 cache serves one slot. ForwardCuda.init resolved the same
-        // format: slot_ctx is the max_ctx it was given, and the manager's
-        // budget passes slotContext(entry), the same number.
-        const kv = @import("compute/kv_storage.zig").Format.resolve(host_io.getenv("ZINC_KV_CACHE"), gpu.is_rocm and model.config.architecture == .qwen4, slot_ctx) catch return error.UnsupportedKvCacheConfiguration;
-        checkKvSlots(kv, nslots) catch |err| {
+        // The Q8 cache serves one slot, except Qwen4's. ForwardCuda.initKv
+        // resolved the same format from the same plan, and the manager's
+        // budget (validate) resolves it from the same plan too.
+        const kv = planKvFormat(plan, model.config, kv_cache) catch return error.UnsupportedKvCacheConfiguration;
+        checkKvSlots(kv, nslots, model.config.architecture == .qwen4) catch |err| {
             log.err("the Q8 KV cache serves one request slot; pass --parallel 1", .{});
             return err;
         };
@@ -2353,12 +2354,14 @@ const AcceleratorManager = struct {
         // The same table refuses `zinc model pull` of models this build cannot run.
         if (!catalog_mod.backendLoadsArchitecture(managed_mod.catalog_backend, cfg.architecture)) return error.UnsupportedModelArchitecture;
         // The plan and format AcceleratorResources.load resolves, so the budget matches the load.
-        const plan = nativeServePlan(self.config, cfg, inspection.placement.host_embeddings, self.slotContext(entry)) catch |err| {
-            logServePlanError(err, self.config);
+        const kv_cache = host_io.getenv("ZINC_KV_CACHE");
+        const plan = nativeServePlan(self.config, cfg, inspection.placement.host_embeddings, self.slotContext(entry), kv_cache) catch |err| {
+            logServePlanError(err, self.config, kv_cache);
             return error.UnsupportedKvCacheConfiguration;
         };
-        const format = kv_storage_mod.Format.resolve(host_io.getenv("ZINC_KV_CACHE"), gpu.is_rocm and cfg.architecture == .qwen4, plan.context) catch return error.UnsupportedKvCacheConfiguration;
-        if (format == .q8 and (!gpu.is_rocm or !q8KvArchitecture(cfg.architecture) or plan.slots != 1)) return error.UnsupportedKvCacheConfiguration;
+        const format = planKvFormat(plan, cfg, kv_cache) catch return error.UnsupportedKvCacheConfiguration;
+        if (format == .q8 and (!gpu.is_rocm or !q8KvArchitecture(cfg.architecture))) return error.UnsupportedKvCacheConfiguration;
+        checkKvSlots(format, plan.slots, cfg.architecture == .qwen4) catch |err| return err;
         const estimate = @import("gpu/native_memory_estimate.zig").estimate(cfg, inspection.weights_bytes, plan.context, plan.slots, format) catch return error.InvalidModel;
         try validateAcceleratorMemoryBudget(estimate, self.device.totalMemory());
     }
@@ -2440,9 +2443,10 @@ fn cudaServeSlotCount(requested: u32, single_sequence: bool) u32 {
     return if (single_sequence) 1 else clamped;
 }
 
-/// The Q8 KV cache serves one request slot.
-fn checkKvSlots(format: @import("compute/kv_storage.zig").Format, nslots: u32) error{UnsupportedKvCacheConfiguration}!void {
-    if (format == .q8 and nslots != 1) return error.UnsupportedKvCacheConfiguration;
+/// The Q8 KV cache serves one request slot, except for an architecture whose
+/// slots take it (`q8_slots`: Qwen4, see nativeServePlan).
+fn checkKvSlots(format: @import("compute/kv_storage.zig").Format, nslots: u32, q8_slots: bool) error{UnsupportedKvCacheConfiguration}!void {
+    if (format == .q8 and nslots != 1 and !q8_slots) return error.UnsupportedKvCacheConfiguration;
 }
 
 // The catalog returns a static profile name after matching the temporary architecture string.
@@ -2472,84 +2476,122 @@ fn acceleratorSingleSlot(cfg: @import("model/config.zig").ModelConfig, reduced_m
         cfg.architecture == .qwen4;
 }
 
-/// What a native server allocates: request slots, and each slot's context.
-const ServePlan = struct { slots: u32, context: u32 };
+/// What a native server allocates: request slots, each slot's context, and
+/// the KV cache format when the plan decides it (Qwen4's slots); null
+/// resolves it from ZINC_KV_CACHE and the context as before (planKvFormat).
+const ServePlan = struct { slots: u32, context: u32, kv: ?kv_storage_mod.Format = null };
 
-const ServePlanError = error{ TooManyQwen4Slots, Qwen4SlotContextTooLarge };
+const ServePlanError = error{ TooManyQwen4Slots, Qwen4SlotContextTooLarge, InvalidKvCacheFormat };
 
 /// The request slots a native server allocates, and each slot's context.
 /// `context` is what one slot gets: `-c`, else the model's default.
+/// `kv_cache` is ZINC_KV_CACHE.
 ///
 /// Qwen4 serves one slot (its 262,144-token default, the Q8 cache past
 /// 131,072 tokens, drafting and the prompt cache) unless `--parallel N` asks
-/// for 2 to 8. Its N slots then share `qwen4_slot_budget` F32 positions: each
-/// gets the budget over N rounded down to 4,096, or an explicit `-c` that fits
-/// in it. They decode together in one pass, without drafting or the prompt
-/// cache, bit for bit as each would alone; ZINC_QWEN4_SLOTS=serial decodes
-/// them one after another instead, the reference for that check.
-fn nativeServePlan(config: Config, cfg: @import("model/config.zig").ModelConfig, reduced_memory: bool, context: u32) ServePlanError!ServePlan {
+/// for 2 to 8. Its N slots then take the Q8 cache and share
+/// `qwen4_q8_slot_budget` positions, or with ZINC_KV_CACHE=f32 the F32 cache
+/// and `qwen4_f32_slot_budget`: each slot gets the budget over N rounded down
+/// to 4,096, or an explicit `-c` that fits in it. They decode together in one
+/// pass, without drafting or the prompt cache, bit for bit as each would alone
+/// at the same context and format; ZINC_QWEN4_SLOTS=serial decodes them one
+/// after another instead, the reference for that check.
+fn nativeServePlan(config: Config, cfg: @import("model/config.zig").ModelConfig, reduced_memory: bool, context: u32, kv_cache: ?[]const u8) ServePlanError!ServePlan {
     if (cfg.architecture == .qwen4 and !reduced_memory and config.max_parallel_explicit and config.max_parallel > 1)
-        return qwen4SlotPlan(config.max_parallel, config.context_length);
+        return qwen4SlotPlan(config.max_parallel, config.context_length, try qwen4SlotKv(kv_cache));
     return .{ .slots = cudaServeSlotCount(config.max_parallel, acceleratorSingleSlot(cfg, reduced_memory)), .context = context };
 }
 
-/// The largest context each of `n` Qwen4 slots can take.
-fn qwen4SlotContextLimit(n: u32) u32 {
-    const granule = 4096;
-    return kv_storage_mod.qwen4_slot_budget / n / granule * granule;
+/// The KV format a plan's slots take: the plan's own, else what ZINC_KV_CACHE
+/// (`kv_cache`) and the context resolve to.
+fn planKvFormat(plan: ServePlan, cfg: @import("model/config.zig").ModelConfig, kv_cache: ?[]const u8) !kv_storage_mod.Format {
+    return plan.kv orelse kv_storage_mod.Format.resolve(kv_cache, gpu.is_rocm and cfg.architecture == .qwen4, plan.context);
 }
 
-fn qwen4SlotPlan(n: u32, context: ?u32) ServePlanError!ServePlan {
+/// Qwen4's slots take the Q8 cache unless ZINC_KV_CACHE names a format.
+fn qwen4SlotKv(kv_cache: ?[]const u8) ServePlanError!kv_storage_mod.Format {
+    const raw = kv_cache orelse return .q8;
+    return kv_storage_mod.Format.parse(raw) catch error.InvalidKvCacheFormat;
+}
+
+/// The largest context each of `n` Qwen4 slots can take with the `kv` cache.
+fn qwen4SlotContextLimit(n: u32, kv: kv_storage_mod.Format) u32 {
+    const granule = 4096;
+    const budget = switch (kv) {
+        .q8 => kv_storage_mod.qwen4_q8_slot_budget,
+        .f32 => kv_storage_mod.qwen4_f32_slot_budget,
+    };
+    return budget / n / granule * granule;
+}
+
+fn qwen4SlotPlan(n: u32, context: ?u32, kv: kv_storage_mod.Format) ServePlanError!ServePlan {
     if (n > kv_storage_mod.qwen4_max_slots) return error.TooManyQwen4Slots;
-    const limit = qwen4SlotContextLimit(n);
+    const limit = qwen4SlotContextLimit(n, kv);
     const per_slot = context orelse limit;
     if (per_slot > limit) return error.Qwen4SlotContextTooLarge;
-    return .{ .slots = n, .context = per_slot };
+    return .{ .slots = n, .context = per_slot, .kv = kv };
 }
 
-fn logServePlanError(err: ServePlanError, config: Config) void {
+fn logServePlanError(err: ServePlanError, config: Config, kv_cache: ?[]const u8) void {
     const most = kv_storage_mod.qwen4_max_slots;
     switch (err) {
         error.TooManyQwen4Slots => log.err("Qwen4 serves at most {d} request slots; pass --parallel {d} or less", .{ most, most }),
         error.Qwen4SlotContextTooLarge => {
-            const limit = qwen4SlotContextLimit(config.max_parallel);
-            log.err("{d} Qwen4 request slots take at most {d} tokens each; pass -c {d} or less, or fewer slots", .{ config.max_parallel, limit, limit });
+            const kv = qwen4SlotKv(kv_cache) catch unreachable; // the plan parsed it first
+            const limit = qwen4SlotContextLimit(config.max_parallel, kv);
+            log.err("{d} Qwen4 request slots take at most {d} tokens each with the {s} KV cache; pass -c {d} or less, or fewer slots", .{ config.max_parallel, limit, @tagName(kv), limit });
         },
+        error.InvalidKvCacheFormat => log.err("ZINC_KV_CACHE must be f32 or q8", .{}),
     }
 }
 
-test "Qwen4 serves one slot unless --parallel asks for 2 to 8, which split the F32 budget" {
+test "Qwen4 serves one slot unless --parallel asks for 2 to 8, which split the Q8 budget" {
     var cfg = std.mem.zeroes(@import("model/config.zig").ModelConfig);
     cfg.architecture = .qwen4;
     const default_ctx: u32 = 262144;
-    // The default --parallel 4 is not a request for slots: one 256K slot.
-    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = default_ctx }, try nativeServePlan(.{}, cfg, false, default_ctx));
-    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = default_ctx }, try nativeServePlan(.{ .max_parallel = 1, .max_parallel_explicit = true }, cfg, false, default_ctx));
-    // Each of N slots gets 98,304 / N, rounded down to 4,096.
-    const expected = [_][2]u32{ .{ 2, 49152 }, .{ 3, 32768 }, .{ 4, 24576 }, .{ 5, 16384 }, .{ 6, 16384 }, .{ 7, 12288 }, .{ 8, 12288 } };
+    // The default --parallel 4 is not a request for slots: one 256K slot,
+    // whose format resolves from its context as before.
+    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = default_ctx }, try nativeServePlan(.{}, cfg, false, default_ctx, null));
+    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = default_ctx }, try nativeServePlan(.{ .max_parallel = 1, .max_parallel_explicit = true }, cfg, false, default_ctx, null));
+    // Each of N slots gets 262,144 / N Q8 positions, rounded down to 4,096;
+    // with ZINC_KV_CACHE=f32, 98,304 / N F32 positions.
+    const expected = [_][3]u32{ .{ 2, 131072, 49152 }, .{ 3, 86016, 32768 }, .{ 4, 65536, 24576 }, .{ 5, 49152, 16384 }, .{ 6, 40960, 16384 }, .{ 7, 36864, 12288 }, .{ 8, 32768, 12288 } };
     for (expected) |e| {
         const config: Config = .{ .max_parallel = e[0], .max_parallel_explicit = true };
-        try std.testing.expectEqual(ServePlan{ .slots = e[0], .context = e[1] }, try nativeServePlan(config, cfg, false, default_ctx));
+        try std.testing.expectEqual(ServePlan{ .slots = e[0], .context = e[1], .kv = .q8 }, try nativeServePlan(config, cfg, false, default_ctx, null));
+        try std.testing.expectEqual(ServePlan{ .slots = e[0], .context = e[1], .kv = .q8 }, try nativeServePlan(config, cfg, false, default_ctx, "q8"));
+        try std.testing.expectEqual(ServePlan{ .slots = e[0], .context = e[2], .kv = .f32 }, try nativeServePlan(config, cfg, false, default_ctx, "f32"));
+        // The plan names the format: Q8 slots are at contexts where one slot
+        // would resolve to F32.
+        try std.testing.expectEqual(kv_storage_mod.Format.q8, try planKvFormat(try nativeServePlan(config, cfg, false, default_ctx, null), cfg, null));
     }
     // An explicit -c is per slot: taken when it fits, refused when it does not.
-    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 8192 }, try nativeServePlan(.{ .max_parallel = 4, .max_parallel_explicit = true, .context_length = 8192 }, cfg, false, 8192));
-    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 24576 }, try nativeServePlan(.{ .max_parallel = 4, .max_parallel_explicit = true, .context_length = 24576 }, cfg, false, 24576));
-    try std.testing.expectError(error.Qwen4SlotContextTooLarge, nativeServePlan(.{ .max_parallel = 4, .max_parallel_explicit = true, .context_length = 24577 }, cfg, false, 24577));
-    try std.testing.expectError(error.TooManyQwen4Slots, nativeServePlan(.{ .max_parallel = 9, .max_parallel_explicit = true }, cfg, false, default_ctx));
+    const four: Config = .{ .max_parallel = 4, .max_parallel_explicit = true, .context_length = 8192 };
+    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 8192, .kv = .q8 }, try nativeServePlan(four, cfg, false, 8192, null));
+    var at = four;
+    at.context_length = 65536;
+    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 65536, .kv = .q8 }, try nativeServePlan(at, cfg, false, 65536, null));
+    at.context_length = 65537;
+    try std.testing.expectError(error.Qwen4SlotContextTooLarge, nativeServePlan(at, cfg, false, 65537, null));
+    at.context_length = 24577;
+    try std.testing.expectError(error.Qwen4SlotContextTooLarge, nativeServePlan(at, cfg, false, 24577, "f32"));
+    try std.testing.expectError(error.InvalidKvCacheFormat, nativeServePlan(at, cfg, false, 24577, "q4"));
+    try std.testing.expectError(error.TooManyQwen4Slots, nativeServePlan(.{ .max_parallel = 9, .max_parallel_explicit = true }, cfg, false, default_ctx, null));
     // A card that keeps the embeddings in host memory serves one slot.
-    try std.testing.expectEqual(@as(u32, 1), (try nativeServePlan(.{ .max_parallel = 4, .max_parallel_explicit = true }, cfg, true, 65536)).slots);
-    // Every slot context the plan picks keeps the F32 cache.
-    for (2..kv_storage_mod.qwen4_max_slots + 1) |n|
-        try std.testing.expectEqual(kv_storage_mod.Format.f32, try kv_storage_mod.Format.resolve(null, true, qwen4SlotContextLimit(@intCast(n))));
+    try std.testing.expectEqual(@as(u32, 1), (try nativeServePlan(.{ .max_parallel = 4, .max_parallel_explicit = true }, cfg, true, 65536, null)).slots);
+    // The Q8 budget is the default single slot's context.
+    try std.testing.expectEqual(catalog_mod.nativeDefaultContext(catalog_mod.find("qwen4-35b-a3b-q4k-m").?.*).?, kv_storage_mod.qwen4_q8_slot_budget);
 }
 
 test "other architectures keep their slot rules and context" {
     var cfg = std.mem.zeroes(@import("model/config.zig").ModelConfig);
     cfg.architecture = .qwen35;
-    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 2048 }, try nativeServePlan(.{}, cfg, false, 2048));
-    try std.testing.expectEqual(ServePlan{ .slots = 16, .context = 2048 }, try nativeServePlan(.{ .max_parallel = 16, .max_parallel_explicit = true }, cfg, false, 2048));
+    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 2048 }, try nativeServePlan(.{}, cfg, false, 2048, null));
+    try std.testing.expectEqual(ServePlan{ .slots = 16, .context = 2048 }, try nativeServePlan(.{ .max_parallel = 16, .max_parallel_explicit = true }, cfg, false, 2048, null));
+    // Their format is resolved, not planned, so an explicit Q8 still refuses slots.
+    try std.testing.expectEqual(@as(?kv_storage_mod.Format, null), (try nativeServePlan(.{}, cfg, false, 2048, "q8")).kv);
     cfg.architecture = .inkling2_loop;
-    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 4096 }, try nativeServePlan(.{ .max_parallel = 4, .max_parallel_explicit = true }, cfg, false, 4096));
+    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 4096 }, try nativeServePlan(.{ .max_parallel = 4, .max_parallel_explicit = true }, cfg, false, 4096, null));
 }
 
 test "parseArgs: --parallel marks the slot count as asked for" {
@@ -3980,20 +4022,25 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
         }
         try printDiagnosticCheck(writer, report, .ok, "Model", "{s}; {d} layers", .{ @tagName(cfg.architecture), cfg.n_layers });
         const one_slot_context = config.context_length orelse nativeDefaultContextFor(config.model_id, path);
-        const plan: ServePlan = if (config.prompt != null) .{ .slots = 1, .context = one_slot_context } else nativeServePlan(config, cfg, inspection.placement.host_embeddings, one_slot_context) catch |err| {
+        const kv_cache = host_io.getenv("ZINC_KV_CACHE");
+        const plan: ServePlan = if (config.prompt != null) .{ .slots = 1, .context = one_slot_context } else nativeServePlan(config, cfg, inspection.placement.host_embeddings, one_slot_context, kv_cache) catch |err| {
             switch (err) {
                 error.TooManyQwen4Slots => try printDiagnosticCheck(writer, report, .fail, "Request slots", "Qwen4 serves at most {d}; pass --parallel {d} or less", .{ kv_storage_mod.qwen4_max_slots, kv_storage_mod.qwen4_max_slots }),
-                error.Qwen4SlotContextTooLarge => try printDiagnosticCheck(writer, report, .fail, "Request slots", "{d} Qwen4 slots take at most {d} tokens each; pass -c {d} or less", .{ config.max_parallel, qwen4SlotContextLimit(config.max_parallel), qwen4SlotContextLimit(config.max_parallel) }),
+                error.Qwen4SlotContextTooLarge => {
+                    const limit = qwen4SlotContextLimit(config.max_parallel, qwen4SlotKv(kv_cache) catch unreachable);
+                    try printDiagnosticCheck(writer, report, .fail, "Request slots", "{d} Qwen4 slots take at most {d} tokens each; pass -c {d} or less", .{ config.max_parallel, limit, limit });
+                },
+                error.InvalidKvCacheFormat => try printDiagnosticCheck(writer, report, .fail, "KV format", "ZINC_KV_CACHE must be f32 or q8", .{}),
             }
             return error.DiagnosticsFailed;
         };
         const context = plan.context;
-        const format = kv_storage_mod.Format.resolve(host_io.getenv("ZINC_KV_CACHE"), gpu.is_rocm and cfg.architecture == .qwen4, context) catch |err| {
+        const format = planKvFormat(plan, cfg, kv_cache) catch |err| {
             try printDiagnosticCheck(writer, report, .fail, "KV format", "{s}", .{@errorName(err)});
             return error.DiagnosticsFailed;
         };
         const slots = plan.slots;
-        if (format == .q8 and (!gpu.is_rocm or !q8KvArchitecture(cfg.architecture) or slots != 1)) {
+        if (format == .q8 and (!gpu.is_rocm or !q8KvArchitecture(cfg.architecture) or (slots != 1 and cfg.architecture != .qwen4))) {
             try printDiagnosticCheck(writer, report, .fail, "KV format", "Q8 requires a supported ROCm Qwen model and --parallel 1", .{});
             return error.DiagnosticsFailed;
         }
@@ -4722,29 +4769,28 @@ test "CUDA serving clamps Gemma MoE to one slot" {
     try std.testing.expectEqual(@as(u32, 64), cudaServeSlotCount(128, false));
 }
 
-test "the Q8 KV cache refuses more than one resolved slot" {
+test "the Q8 KV cache refuses more than one resolved slot, except Qwen4's" {
     const Format = @import("compute/kv_storage.zig").Format;
-    try checkKvSlots(.q8, 1);
-    try checkKvSlots(.f32, 4);
-    try std.testing.expectError(error.UnsupportedKvCacheConfiguration, checkKvSlots(.q8, 2));
+    try checkKvSlots(.q8, 1, false);
+    try checkKvSlots(.f32, 4, false);
+    try std.testing.expectError(error.UnsupportedKvCacheConfiguration, checkKvSlots(.q8, 2, false));
     // Qwen4 without --parallel resolves to one slot, so its default Q8 serves;
     // an explicit Q8 on a model that takes --parallel 4 does not.
-    try checkKvSlots(try Format.resolve(null, true, 262144), cudaServeSlotCount(4, true));
-    try std.testing.expectError(error.UnsupportedKvCacheConfiguration, checkKvSlots(try Format.resolve("q8", true, 65536), cudaServeSlotCount(4, false)));
+    try checkKvSlots(try Format.resolve(null, true, 262144), cudaServeSlotCount(4, true), false);
+    try std.testing.expectError(error.UnsupportedKvCacheConfiguration, checkKvSlots(try Format.resolve("q8", true, 65536), cudaServeSlotCount(4, false), false));
 }
 
-test "an explicit Q8 cache refuses the slots Qwen4's plan grants" {
-    const Format = @import("compute/kv_storage.zig").Format;
+test "Qwen4's planned slots serve with the Q8 cache and with F32" {
     var cfg = std.mem.zeroes(@import("model/config.zig").ModelConfig);
     cfg.architecture = .qwen4;
-    // Model switching (validate) and loading (load) both take slots and
-    // context from the plan, then refuse Q8 with more than one slot.
+    // Model switching (validate) and loading (load) both take slots, context
+    // and format from the plan, then check the format against the slots.
     for ([_]u32{ 2, 4, 8 }) |n| {
-        const plan = try nativeServePlan(.{ .max_parallel = n, .max_parallel_explicit = true }, cfg, false, 262144);
-        try std.testing.expectEqual(n, plan.slots);
-        try std.testing.expectError(error.UnsupportedKvCacheConfiguration, checkKvSlots(try Format.resolve("q8", true, plan.context), plan.slots));
-        // Without ZINC_KV_CACHE the plan's context keeps F32, which serves.
-        try checkKvSlots(try Format.resolve(null, true, plan.context), plan.slots);
+        for ([_]?[]const u8{ null, "q8", "f32" }) |kv_cache| {
+            const plan = try nativeServePlan(.{ .max_parallel = n, .max_parallel_explicit = true }, cfg, false, 262144, kv_cache);
+            try std.testing.expectEqual(n, plan.slots);
+            try checkKvSlots(try planKvFormat(plan, cfg, kv_cache), plan.slots, true);
+        }
     }
 }
 
