@@ -1315,7 +1315,8 @@ const q4_max_slots: u32 = 8;
 /// caches, PLE's conv history and tokens) at one slot's regions, so prefill
 /// and decode run unchanged on that slot. One slot keeps the ordinary state
 /// and has no Q4Slots. Building one releases the ordinary buffers it replaces,
-/// so once it is freed the forward pass can only be deinitialized.
+/// so it lives until the forward pass is deinitialized, and a later
+/// allocSlotState that fits reuses it.
 const Q4Slots = struct {
     n: u32,
     /// Positions each slot holds.
@@ -1781,9 +1782,6 @@ pub const ForwardCuda = struct {
     slot_ctx: u32 = 0,
     /// Qwen4's state for more than one request slot; null with one.
     q4_slots: ?*Q4Slots = null,
-    /// Set once Qwen4's multi-slot state is freed: the ordinary buffers it
-    /// replaced are gone, so prefill and decode refuse to run.
-    q4_slots_released: bool = false,
     // Chosen per single-slot request, independently of cached batch allocation.
     // Otherwise a 4K prefill silently enables packed-Q8/fused decode on the
     // next short request, changing its continuation after the slot is reset.
@@ -2592,6 +2590,17 @@ pub const ForwardCuda = struct {
         if (n_slots == 0 or slot_ctx == 0) return error.InvalidSlotCapacity;
         if (self.q4 != null) {
             if (slot_ctx > self.max_ctx) return error.UnsupportedKvSlotCount;
+            if (self.q4_slots) |s| {
+                // An earlier engine's slots: reuse them when they fit.
+                if (n_slots > s.n or slot_ctx > s.ctx) {
+                    log.err("Qwen4 already holds {d} request slots of {d} tokens; restart to serve {d} of {d}", .{ s.n, s.ctx, n_slots, slot_ctx });
+                    return error.UnsupportedKvSlotCount;
+                }
+                self.selectQ4Slot(0);
+                self.n_slots = n_slots;
+                self.slot_ctx = slot_ctx;
+                return;
+            }
             // One slot is the ordinary decode state; see `decodeBatch`.
             if (n_slots == 1) {
                 self.n_slots = 1;
@@ -2653,7 +2662,8 @@ pub const ForwardCuda = struct {
     }
 
     pub fn freeSlotState(self: *ForwardCuda) void {
-        self.releaseQ4Slots();
+        // Qwen4's slot state stays until deinit, since the ordinary buffers it
+        // replaced are gone; the next allocSlotState reuses it.
         inline for (.{ &self.kv_k_slots, &self.kv_v_slots, &self.ssm_conv_slots, &self.ssm_state_slots }) |field| {
             if (field.*) |bufs| {
                 for (bufs) |*b| buffer.freeBuffer(b);
@@ -2694,7 +2704,7 @@ pub const ForwardCuda = struct {
     /// make slot 0 the active one. F32 KV only, and without drafting: the Q8
     /// cache and MTP's verify history serve one sequence.
     fn allocQ4Slots(self: *ForwardCuda, n: u32, slot_ctx: u32) !void {
-        if (self.q4_slots != null or self.q4_slots_released) return error.UnsupportedKvSlotCount;
+        std.debug.assert(self.q4_slots == null);
         if (n > q4_max_slots) {
             log.err("Qwen4 serves at most {d} request slots; pass --parallel {d} or less", .{ q4_max_slots, q4_max_slots });
             return error.UnsupportedKvSlotCount;
@@ -2707,12 +2717,13 @@ pub const ForwardCuda = struct {
             log.err("Qwen4 drafting serves one request slot; unset ZINC_MTP_SIDECAR or pass --parallel 1", .{});
             return error.UnsupportedKvSlotCount;
         }
-        if (self.prompt_cache) |*cache| cache.valid = false;
         const a = self.allocator;
         const ctx = self.ctx;
         const d = self.d;
         const q4 = &self.q4.?;
         const layers: u32 = @intCast(self.kv_k.len);
+        // One host conv offset per state layer, saved and restored per slot.
+        std.debug.assert(self.conv_off.len == layers);
         const f4 = @sizeOf(f32);
         const s = try a.create(Q4Slots);
         s.* = .{ .n = n, .ctx = slot_ctx, .layers = layers };
@@ -2750,7 +2761,8 @@ pub const ForwardCuda = struct {
         }
 
         // Nothing below fails: release the ordinary per-sequence buffers and
-        // stand slot 0 in for them.
+        // stand slot 0 in for them. The prompt cache held that state's prefix.
+        if (self.prompt_cache) |*cache| cache.valid = false;
         for (0..layers) |li| {
             if (self.layer_is_attn[li]) {
                 buffer.freeBuffer(&self.kv_k[li]);
@@ -2804,19 +2816,26 @@ pub const ForwardCuda = struct {
     /// Make `slot` the sequence that Qwen4's prefill and decode run on.
     /// Everything already dispatched keeps the buffers it was given.
     fn useQ4Slot(self: *ForwardCuda, slot: u32) !void {
-        if (self.q4_slots_released) return error.SlotStateNotAllocated;
         const s = self.q4_slots orelse {
             if (slot != 0) return error.SlotStateNotAllocated;
             return;
         };
         if (slot >= s.n) return error.SlotStateNotAllocated;
+        self.selectQ4Slot(slot);
+    }
+
+    /// `useQ4Slot` for a slot already checked to exist.
+    fn selectQ4Slot(self: *ForwardCuda, slot: u32) void {
+        const s = self.q4_slots.?;
+        std.debug.assert(slot < s.n);
         if (slot == s.active) return;
         @memcpy(s.conv_off[@as(usize, s.active) * s.layers ..][0..s.layers], self.conv_off[0..s.layers]);
         self.installQ4Slot(slot);
     }
 
-    /// Free Qwen4's multi-slot state. The ordinary state held views of it,
-    /// which are dropped here so its own release frees nothing twice.
+    /// Free Qwen4's multi-slot state, from deinit only. The ordinary state
+    /// held views of it, which are dropped here so its own release frees
+    /// nothing twice.
     fn releaseQ4Slots(self: *ForwardCuda) void {
         const s = self.q4_slots orelse return;
         const q4 = &self.q4.?;
@@ -2840,7 +2859,6 @@ pub const ForwardCuda = struct {
         s.deinit(self.allocator);
         self.allocator.destroy(s);
         self.q4_slots = null;
-        self.q4_slots_released = true;
     }
 
     /// Effort 28 increment 4 (qwen serving): zero a REUSED slot's SSM conv ring +
@@ -6274,6 +6292,11 @@ pub const ForwardCuda = struct {
             // One slot is the ordinary decode state. Several decode one row
             // at a time, each on its own slot's state.
             if (self.q4_slots == null and (tokens.len != 1 or slots[0] != 0)) return error.SlotStateNotAllocated;
+            // Check every row first, so a bad slot leaves `out` untouched.
+            for (slots, 0..) |slot, i| {
+                if (slot >= @max(self.n_slots, 1)) return error.SlotStateNotAllocated;
+                for (slots[0..i]) |prev| if (prev == slot) return error.InvalidSlotCapacity;
+            }
             for (tokens, positions, slots, out) |token, pos, slot, *next| {
                 try self.useQ4Slot(slot);
                 next.* = try self.decodeStep(token, pos, true);
@@ -8844,7 +8867,7 @@ pub const ForwardCuda = struct {
     /// Whether `setSampler` takes effect: Qwen4 through the 4-bit head.
     pub fn samplingSupported(self: *const ForwardCuda) bool {
         // The pass holds one sampler, which would sample every slot's rows.
-        return self.q4 != null and self.lmq4 != null and self.q4_slots == null;
+        return self.q4 != null and self.lmq4 != null and self.n_slots <= 1;
     }
 
     /// Sample the tokens that follow with `sampler`, or decode greedily with

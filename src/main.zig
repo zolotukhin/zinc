@@ -2456,8 +2456,20 @@ fn acceleratorSingleSlot(cfg: @import("model/config.zig").ModelConfig, reduced_m
 /// keep their state apart and as the reference that batched multi-slot decode
 /// is compared against. Retire or repurpose it when batched serving lands.
 fn qwen4SerialSlots() bool {
-    const value = host_io.getenv("ZINC_QWEN4_SLOTS") orelse return false;
-    return std.mem.eql(u8, value, "serial");
+    return qwen4SlotsSerial(host_io.getenv("ZINC_QWEN4_SLOTS"));
+}
+
+fn qwen4SlotsSerial(value: ?[]const u8) bool {
+    const v = value orelse return false;
+    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, v, " \t\r\n"), "serial");
+}
+
+test "ZINC_QWEN4_SLOTS=serial ignores case and surrounding space" {
+    try std.testing.expect(qwen4SlotsSerial("serial"));
+    try std.testing.expect(qwen4SlotsSerial(" Serial\n"));
+    try std.testing.expect(!qwen4SlotsSerial(null));
+    try std.testing.expect(!qwen4SlotsSerial(""));
+    try std.testing.expect(!qwen4SlotsSerial("1"));
 }
 
 fn runCudaServe(device: *cuda_device_mod.CudaDevice, initial_path: []const u8, config: Config, max_ctx: u32, allocator: std.mem.Allocator) !void {
