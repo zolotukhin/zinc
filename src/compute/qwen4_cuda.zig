@@ -54,7 +54,9 @@ const QsaSelectSplitPush = extern struct { t0: u32, base: u32, kpool: u32, n_top
 /// fewer tokens per pass.
 const qsa_score_bytes: usize = 32 << 20;
 /// Fewest blocks (64K tokens) for which ROCm splits a decode or verify row's
-/// selection over several workgroups (Qsa.split_min_blocks).
+/// selection over several workgroups (Qsa.split_min_blocks). On the R9700 the
+/// split's four launches break even with the single kernel near 12,288 blocks
+/// (tools/validate_rocm_qsa_select.c).
 const default_split_min_blocks: u32 = 16384;
 
 /// Largest token count that takes the fused lo/up/mix kernel; wider batches
@@ -566,6 +568,7 @@ pub const State = struct {
             @memset(zeros, 0);
             ws = try guard.createBuffer(zeros.len * @sizeOf(u32));
             buffer.upload(guard.ctx, &ws, std.mem.sliceAsBytes(zeros));
+            log.info("QSA: decode and verify rows of {d} or more blocks ({d} tokens) split their selection over workgroups", .{ split_min_blocks, @as(u64, split_min_blocks) * kpool });
         }
         return .{
             .ws = ws,
