@@ -51,6 +51,28 @@ const QsaStagePush = extern struct { blocks: u32, kv_heads: u32 };
 const QsaSelectPush = extern struct { t0: u32, base: u32, kpool: u32, n_top: u32, stride: u32, words: u32, with_list: u32, list_stride: u32 };
 const QsaSelectSplitPush = extern struct { t0: u32, base: u32, kpool: u32, n_top: u32, words: u32, list_stride: u32, slice_words: u32, ws_stride: u32, stride: u32, pass: u32 };
 
+/// The rows of a Qwen4 multi-slot decode pass that one launch takes (kernels.cu's
+/// ZincSlotRows): entry i is pass row `row[i]`, of slot `slot[i]`, at `pos[i]`.
+pub const SlotRows = extern struct {
+    n: u32 = 0,
+    row: [slot_rows_max]u32 = @splat(0),
+    slot: [slot_rows_max]u32 = @splat(0),
+    pos: [slot_rows_max]u32 = @splat(0),
+
+    pub fn add(self: *SlotRows, row: u32, slot: u32, pos: u32) void {
+        std.debug.assert(self.n < slot_rows_max);
+        self.row[self.n] = row;
+        self.slot[self.n] = slot;
+        self.pos[self.n] = pos;
+        self.n += 1;
+    }
+};
+/// kernels.cu's ZINC_SLOT_ROWS_MAX.
+pub const slot_rows_max = 8;
+/// Byte-match kernels.cu's QsaRowsPush and Qwen4PleRowsPush.
+const QsaRowsPush = extern struct { key: QsaKeyPush, q: QsaQPush, score: QsaScorePush, sel: QsaSelectPush, raw_stride: u32, pooled_stride: u32, t: SlotRows };
+const PleRowsPush = extern struct { pc: PlePush, state_stride: u32, t: SlotRows };
+
 /// Bound on the block scores one selection pass holds; longer contexts score
 /// fewer tokens per pass.
 const qsa_score_bytes: usize = 32 << 20;
@@ -109,6 +131,7 @@ const Pipes = struct {
     ple_gate: CudaPipeline,
     ple_norm: CudaPipeline,
     ple_conv: CudaPipeline,
+    ple_conv_rows: CudaPipeline,
     ple_rewind: CudaPipeline,
     mtp_input: CudaPipeline,
     bf16_to_f32: CudaPipeline,
@@ -124,6 +147,12 @@ const Pipes = struct {
     qsa_select: CudaPipeline,
     qsa_select_hist: CudaPipeline,
     qsa_select_mask: CudaPipeline,
+    /// qsa_store, _pool, _q, _score and _select for the rows of a slot pass.
+    qsa_store_rows: CudaPipeline,
+    qsa_pool_rows: CudaPipeline,
+    qsa_q_rows: CudaPipeline,
+    qsa_score_rows: CudaPipeline,
+    qsa_select_rows: CudaPipeline,
     qsa_score_wmma: CudaPipeline,
     qsa_score_lanes: CudaPipeline,
     qsa_tile_list: CudaPipeline,
@@ -425,6 +454,7 @@ pub const State = struct {
             .ple_gate = try guard.createPipeline(src, "qwen4_ple_gate"),
             .ple_norm = try guard.createPipeline(src, "qwen4_ple_norm"),
             .ple_conv = try guard.createPipeline(src, "qwen4_ple_conv"),
+            .ple_conv_rows = try guard.createPipeline(src, "qwen4_ple_conv_rows"),
             .ple_rewind = try guard.createPipeline(src, "qwen4_ple_rewind"),
             .mtp_input = try guard.createPipeline(src, "qwen4_mtp_input"),
             .bf16_to_f32 = try guard.createPipeline(src, "bf16_to_f32"),
@@ -443,6 +473,11 @@ pub const State = struct {
             .qsa_select = try guard.createPipeline(src, "qwen4_qsa_select"),
             .qsa_select_hist = try guard.createPipeline(src, "qwen4_qsa_select_hist"),
             .qsa_select_mask = try guard.createPipeline(src, "qwen4_qsa_select_mask"),
+            .qsa_store_rows = try guard.createPipeline(src, "qwen4_qsa_store_keys_rows"),
+            .qsa_pool_rows = try guard.createPipeline(src, "qwen4_qsa_pool_rows"),
+            .qsa_q_rows = try guard.createPipeline(src, "qwen4_qsa_q_rows"),
+            .qsa_score_rows = try guard.createPipeline(src, "qwen4_qsa_score_rows"),
+            .qsa_select_rows = try guard.createPipeline(src, "qwen4_qsa_select_rows"),
             .qsa_score_wmma = try guard.createPipeline(src, "qwen4_qsa_score_wmma"),
             .qsa_score_lanes = try guard.createPipeline(src, "qwen4_qsa_score_lanes"),
             .qsa_tile_list = try guard.createPipeline(src, "qwen4_qsa_tile_list"),
@@ -728,6 +763,63 @@ pub const State = struct {
             cmd.dispatch(&self.pipes.qsa_select, .{ rows, 1, 1 }, .{ 256, 1, 1 }, &.{ &qsa.scores, &qsa.mask, &qsa.list }, &sel, @sizeOf(QsaSelectPush), 0);
         }
         return true;
+    }
+
+    /// Whether the token at `pos` of layer `L` selects key blocks in one
+    /// workgroup when qsaDispatch runs it alone (qwen4_qsa_select): the tokens
+    /// qsaRowsDispatch takes. A token before firstSparse selects nothing, and
+    /// a long row splits its selection; those keep qsaDispatch.
+    pub fn qsaRowSelects(self: *const State, L: u32, pos: u32) bool {
+        const qsa = if (self.qsa) |*q| q else return false;
+        if (qsa.layers[L] == null or pos + 1 <= qsa.firstSparse()) return false;
+        return qsa.splitSlices(1, (pos + 1) / qsa.kpool) == null;
+    }
+
+    /// Whether qsaRowsDispatch has scratch for `B` rows: the projections, the
+    /// scores and the key lists.
+    pub fn qsaRowsFit(self: *const State, B: u32) bool {
+        const qsa = if (self.qsa) |*q| q else return false;
+        return B <= qsa.cap and B <= qsa.score_rows and B <= Qsa.list_rows;
+    }
+
+    /// qsaDispatch for rows of one Qwen4 multi-slot decode pass, each one token
+    /// at its own position on its own slot, in one launch per step: entry i of
+    /// `t` is row t.row[i] of `x`, whose raw and pooled keys are its slot's
+    /// regions of `raw` and `pooled` (the layer's buffers of all slots,
+    /// `raw_stride` and `pooled_stride` halves apart). Every entry must select
+    /// (qsaRowSelects) and name its own slot. The projections run over all `B`
+    /// rows of `x` with decode's arithmetic (dmmv_bf16_btok); row r's key list
+    /// lands in list row r, where its attention reads it.
+    pub fn qsaRowsDispatch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, B: u32, t: *const SlotRows, raw: *const CudaBuffer, pooled: *const CudaBuffer, raw_stride: u32, pooled_stride: u32, inv_freq: *const CudaBuffer, rope_dim: u32) void {
+        const qsa = &self.qsa.?;
+        const ql = &qsa.layers[L].?;
+        std.debug.assert(t.n > 0 and self.qsaRowsFit(B));
+        const rope_half = @min(rope_dim, qsa.dim) / 2;
+        const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(qsa.dim)));
+        var most: u32 = 0;
+        var pools = false;
+        for (t.pos[0..t.n]) |p| {
+            most = @max(most, (p + 1) / qsa.kpool);
+            pools = pools or (p + 1) % qsa.kpool == 0;
+        }
+        const push = QsaRowsPush{
+            .key = .{ .dim = qsa.dim, .base = 0, .T = 1, .g0 = 0, .kpool = qsa.kpool, .rope_half = rope_half, .eps = self.eps },
+            .q = .{ .dim = qsa.dim, .base = 0, .rope_half = rope_half, .eps = self.eps },
+            .score = .{ .t0 = 0, .base = 0, .heads = qsa.heads, .stride = qsa.max_blocks, .kpool = qsa.kpool, .n_top = qsa.n_top, .scale = scale },
+            .sel = .{ .t0 = 0, .base = 0, .kpool = qsa.kpool, .n_top = qsa.n_top, .stride = qsa.max_blocks, .words = qsa.words, .with_list = 1, .list_stride = qsa.listStride() },
+            .raw_stride = raw_stride,
+            .pooled_stride = pooled_stride,
+            .t = t.*,
+        };
+        const size = @sizeOf(QsaRowsPush);
+        fwd.projDispatch(cmd, ql.k_proj, x, &qsa.k, qsa.dim, self.n, B);
+        cmd.dispatch(&self.pipes.qsa_store_rows, .{ t.n, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ &qsa.k, raw }, &push, size, 0);
+        if (pools)
+            cmd.dispatch(&self.pipes.qsa_pool_rows, .{ t.n, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ raw, pooled, &ql.k_norm.gpu_buffer, inv_freq }, &push, size, 0);
+        fwd.projDispatch(cmd, ql.q_proj, x, &qsa.q, qsa.heads * qsa.dim, self.n, B);
+        cmd.dispatch(&self.pipes.qsa_q_rows, .{ qsa.heads, t.n, 1 }, .{ qsa.dim, 1, 1 }, &.{ &qsa.q, &ql.q_norm.gpu_buffer, inv_freq }, &push, size, 0);
+        cmd.dispatch(&self.pipes.qsa_score_rows, .{ ceilDiv(most, 32), t.n, 1 }, .{ 256, 1, 1 }, &.{ &qsa.q, pooled, &qsa.scores }, &push, size, 0);
+        cmd.dispatch(&self.pipes.qsa_select_rows, .{ t.n, 1, 1 }, .{ 256, 1, 1 }, &.{ &qsa.scores, &qsa.mask, &qsa.list }, &push, size, 0);
     }
 
     /// F16 staging for the whole cache (once) and the tile lists of `T` tokens.
@@ -1105,6 +1197,17 @@ pub const State = struct {
         const hn = self.layout.hc * self.n;
         const push = self.plePush(T);
         cmd.dispatch(&self.pipes.ple_conv, .{ ceilDiv(hn, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ normed, value, gate, &p.conv_w.gpu_buffer, &p.conv_state, res }, &push, @sizeOf(PlePush), 0);
+    }
+
+    /// pleConvDispatch for one token of each entry of `t`, rows of one Qwen4
+    /// multi-slot decode pass, in one launch: entry i reads and writes row
+    /// t.row[i] of the scratch and steps its slot's history in `state` (all
+    /// slots' histories, `state_stride` floats apart). The slots must differ.
+    pub fn pleConvRowsDispatch(self: *const State, cmd: *command.CudaCommand, sc: *const Scratch, t: *const SlotRows, state: *const CudaBuffer, state_stride: u32) void {
+        const p = if (self.ple) |*p| p else return;
+        const hn = self.layout.hc * self.n;
+        const push = PleRowsPush{ .pc = self.plePush(1), .state_stride = state_stride, .t = t.* };
+        cmd.dispatch(&self.pipes.ple_conv_rows, .{ ceilDiv(hn, 256), t.n, 1 }, .{ 256, 1, 1 }, &.{ &sc.ple_normed, &sc.ple_value, &sc.ple_gate, &p.conv_w.gpu_buffer, state, &sc.res }, &push, @sizeOf(PleRowsPush), 0);
     }
 
     fn plePush(self: *const State, T: u32) PlePush {

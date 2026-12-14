@@ -3445,13 +3445,13 @@ __device__ __forceinline__ void zinc_attention_split_row(AttnSplitPush& pc, unsi
 }
 template <bool List, typename Kv = float>
 __device__ __forceinline__ void zinc_attention_split(const float* q, const Kv* k, const Kv* v,
-                                                     const unsigned* list, float* part, AttnSplitPush pc) {
+                                                     const unsigned* list, float* part, AttnSplitPush pc,
+                                                     const unsigned r) {
     __shared__ float4 qs[8 * 64];
     __shared__ float s_p[8][32];
     __shared__ unsigned s_key[32];
     __shared__ float s_max[8], s_sum[8], s_rescale[8];
     unsigned used;
-    const unsigned r = pc.row0 + blockIdx.z;
     zinc_attention_split_row(pc, r, used);
     q += (size_t)r * pc.n_heads * pc.head_dim;
     part += (size_t)r * pc.n_heads * pc.splits * (pc.head_dim + 2u);
@@ -3539,29 +3539,30 @@ __device__ __forceinline__ void zinc_attention_split(const float* q, const Kv* k
 }
 
 extern "C" __global__ void attention_split(const float* q, const float* k, const float* v, float* part, AttnSplitPush pc) {
-    zinc_attention_split<false>(q, k, v, nullptr, part, pc);
+    zinc_attention_split<false>(q, k, v, nullptr, part, pc, pc.row0 + blockIdx.z);
 }
 
 extern "C" __global__ void attention_split_list(const float* q, const float* k, const float* v,
                                                 const unsigned* list, float* part, AttnSplitPush pc) {
-    zinc_attention_split<true>(q, k, v, list, part, pc);
+    zinc_attention_split<true>(q, k, v, list, part, pc, pc.row0 + blockIdx.z);
 }
 
 // Q8-cache twins of attention_split and attention_split_list.
 extern "C" __global__ void attention_split_q8kv(const float* q, const ZincKvQ8* k, const ZincKvQ8* v, float* part, AttnSplitPush pc) {
-    zinc_attention_split<false, ZincKvQ8>(q, k, v, nullptr, part, pc);
+    zinc_attention_split<false, ZincKvQ8>(q, k, v, nullptr, part, pc, pc.row0 + blockIdx.z);
 }
 extern "C" __global__ void attention_split_list_q8kv(const float* q, const ZincKvQ8* k, const ZincKvQ8* v,
                                                      const unsigned* list, float* part, AttnSplitPush pc) {
-    zinc_attention_split<true, ZincKvQ8>(q, k, v, list, part, pc);
+    zinc_attention_split<true, ZincKvQ8>(q, k, v, list, part, pc, pc.row0 + blockIdx.z);
 }
 
 // Merge the split partials of each query head (grid = n_heads, block = 256,
-// splits <= 256) and apply the sink like naive_attention.
-extern "C" __global__ void attention_split_combine(const float* part, const float* sinks, float* out, AttnSplitPush pc) {
+// splits <= 256) and apply the sink like naive_attention. Row r's partials
+// and output.
+__device__ __forceinline__ void zinc_attention_split_combine(const float* part, const float* sinks, float* out,
+                                                             AttnSplitPush pc, const unsigned r) {
     __shared__ float s_w[256], s_l[256];
     unsigned used;
-    const unsigned r = pc.row0 + blockIdx.y;
     zinc_attention_split_row(pc, r, used);
     part += (size_t)r * pc.n_heads * pc.splits * (pc.head_dim + 2u);
     out += (size_t)r * pc.n_heads * pc.head_dim;
@@ -3599,6 +3600,43 @@ extern "C" __global__ void attention_split_combine(const float* part, const floa
         total = sum * rescale + expf(sink - sm);
     }
     out[(size_t)head * hd + tid] = total > 0.0f ? acc * rescale / total : 0.0f;
+}
+
+extern "C" __global__ void attention_split_combine(const float* part, const float* sinks, float* out, AttnSplitPush pc) {
+    zinc_attention_split_combine(part, sinks, out, pc, pc.row0 + blockIdx.y);
+}
+
+// Qwen4's slot rows (S2/S3 of the launch plan): split attention over a QSA
+// key list for several rows of one decode pass, each on its own slot's cache.
+// Table entry i (blockIdx.z, or blockIdx.y in the combine) is pass row
+// row[i], which reads its query, key list and partials at that row, as the
+// row's own launch reads them at row 0, and its slot's K and V kv_stride
+// bytes apart. Each entry runs attention_split_list's (or the combine's) body
+// unchanged; the rows' slots may repeat, since nothing here writes the cache.
+#define ZINC_SLOT_ROWS_MAX 8u
+struct ZincSlotRows {
+    unsigned n;
+    unsigned row[ZINC_SLOT_ROWS_MAX], slot[ZINC_SLOT_ROWS_MAX], pos[ZINC_SLOT_ROWS_MAX];
+};
+struct AttnSplitRowsPush { AttnSplitPush a; unsigned kv_stride; ZincSlotRows t; };
+template <typename Kv>
+__device__ __forceinline__ void zinc_attention_split_list_rows(const float* q, const Kv* k, const Kv* v,
+                                                               const unsigned* list, float* part, const AttnSplitRowsPush& pc) {
+    const unsigned i = blockIdx.z;
+    const size_t off = (size_t)pc.t.slot[i] * pc.kv_stride;
+    zinc_attention_split<true, Kv>(q, (const Kv*)((const char*)k + off), (const Kv*)((const char*)v + off), list, part,
+                                   pc.a, pc.t.row[i]);
+}
+extern "C" __global__ void attention_split_list_rows(const float* q, const float* k, const float* v,
+                                                     const unsigned* list, float* part, AttnSplitRowsPush pc) {
+    zinc_attention_split_list_rows<float>(q, k, v, list, part, pc);
+}
+extern "C" __global__ void attention_split_list_q8kv_rows(const float* q, const ZincKvQ8* k, const ZincKvQ8* v,
+                                                          const unsigned* list, float* part, AttnSplitRowsPush pc) {
+    zinc_attention_split_list_rows<ZincKvQ8>(q, k, v, list, part, pc);
+}
+extern "C" __global__ void attention_split_combine_rows(const float* part, const float* sinks, float* out, AttnSplitRowsPush pc) {
+    zinc_attention_split_combine(part, sinks, out, pc.a, pc.t.row[blockIdx.y]);
 }
 
 // ---- ssm_delta_net (port of ssm_delta_net.comp) -----------------------------
@@ -16953,8 +16991,8 @@ extern "C" __global__ void qwen4_ple_norm(const float* value, const float* gate,
 // of the hc*n channels and walks the T tokens in order, carrying the last
 // (kern-1)*dil inputs, which persist oldest-first in `state` between calls.
 // w is BF16, or F16 when w_f16, [hc*n][kern]. grid = ceil(hc*n/256).
-extern "C" __global__ void qwen4_ple_conv(const float* normed, const float* value, const float* gate,
-                                          const unsigned short* w, float* state, float* res, Qwen4PlePush pc) {
+__device__ __forceinline__ void zinc_qwen4_ple_conv(const float* normed, const float* value, const float* gate,
+                                                    const unsigned short* w, float* state, float* res, const Qwen4PlePush& pc) {
     const unsigned width = pc.hc * pc.n;
     const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= width) return;
@@ -16979,6 +17017,23 @@ extern "C" __global__ void qwen4_ple_conv(const float* normed, const float* valu
         res[(size_t)t * width + c] += gated + conv;
     }
     for (unsigned j = 0; j < hist; ++j) state[(size_t)j * width + c] = h[j];
+}
+extern "C" __global__ void qwen4_ple_conv(const float* normed, const float* value, const float* gate,
+                                          const unsigned short* w, float* state, float* res, Qwen4PlePush pc) {
+    zinc_qwen4_ple_conv(normed, value, gate, w, state, res, pc);
+}
+
+// Qwen4's slot rows: qwen4_ple_conv for one token of each of several rows of a
+// decode pass (pc.T is 1), each on its own slot's history, state_stride floats
+// apart. grid = (ceil(hc*n/256), entries); entry i is pass row row[i]. The
+// slots must differ.
+struct Qwen4PleRowsPush { Qwen4PlePush pc; unsigned state_stride; ZincSlotRows t; };
+extern "C" __global__ void qwen4_ple_conv_rows(const float* normed, const float* value, const float* gate,
+                                               const unsigned short* w, float* state, float* res, Qwen4PleRowsPush pc) {
+    const unsigned r = pc.t.row[blockIdx.y];
+    const size_t width = (size_t)pc.pc.hc * pc.pc.n;
+    zinc_qwen4_ple_conv(normed + r * width, value + (size_t)r * pc.pc.n, gate + (size_t)r * pc.pc.hc, w,
+                        state + (size_t)pc.t.slot[blockIdx.y] * pc.state_stride, res + r * width, pc.pc);
 }
 
 // The convolution history after the first T tokens of a batch: the newest
@@ -17043,10 +17098,11 @@ extern "C" __global__ void qwen4_qsa_store_keys(const float* k, half* raw, QsaKe
 // position base + t over the first 2 * rope_half values. grid = (heads, T),
 // block = dim (a multiple of 32, at most 256).
 struct QsaQPush { unsigned dim, base, rope_half; float eps; };
-extern "C" __global__ void qwen4_qsa_q(float* q, const float* w, const float* inv_freq, QsaQPush pc) {
+// One head qh of the token at `position`.
+__device__ __forceinline__ void zinc_qsa_q_head(float* qh, const float* w, const float* inv_freq, const unsigned position,
+                                                const QsaQPush& pc) {
     __shared__ float v[256];
     const unsigned d = threadIdx.x;
-    float* qh = q + ((size_t)blockIdx.y * gridDim.x + blockIdx.x) * pc.dim;
     const float x = d < pc.dim ? qh[d] : 0.0f;
     const float ss = zinc_block_reduce_sum_all(x * x);
     if (d < pc.dim) v[d] = x * rsqrtf(ss / (float)pc.dim + pc.eps) * w[d];
@@ -17055,18 +17111,22 @@ extern "C" __global__ void qwen4_qsa_q(float* q, const float* w, const float* in
     float y = v[d];
     if (d < 2u * pc.rope_half) {
         const unsigned i = d < pc.rope_half ? d : d - pc.rope_half;
-        const float theta = (float)(pc.base + blockIdx.y) * inv_freq[i];
+        const float theta = (float)position * inv_freq[i];
         const float ct = cosf(theta), st = sinf(theta);
         y = d < pc.rope_half ? v[d] * ct - v[d + pc.rope_half] * st : v[d - pc.rope_half] * st + v[d] * ct;
     }
     qh[d] = y;
 }
+extern "C" __global__ void qwen4_qsa_q(float* q, const float* w, const float* inv_freq, QsaQPush pc) {
+    zinc_qsa_q_head(q + ((size_t)blockIdx.y * gridDim.x + blockIdx.x) * pc.dim, w, inv_freq, pc.base + blockIdx.y, pc);
+}
 
 // Pool block g0 + blockIdx.x (NEOX RoPE over the first 2 * rope_half values).
 // grid = blocks, block = dim (a multiple of 32, at most 256).
-extern "C" __global__ void qwen4_qsa_pool(const half* raw, half* pooled, const float* w, const float* inv_freq, QsaKeyPush pc) {
+__device__ __forceinline__ void zinc_qsa_pool_block(const half* raw, half* pooled, const float* w, const float* inv_freq,
+                                                    const unsigned g, const QsaKeyPush& pc) {
     __shared__ float v[256];
-    const unsigned g = pc.g0 + blockIdx.x, d = threadIdx.x;
+    const unsigned d = threadIdx.x;
     const size_t first = (size_t)g * pc.kpool;
     float x = 0.0f;
     if (d < pc.dim) {
@@ -17086,20 +17146,24 @@ extern "C" __global__ void qwen4_qsa_pool(const half* raw, half* pooled, const f
     }
     pooled[(size_t)g * pc.dim + d] = __float2half_rn(y);
 }
+extern "C" __global__ void qwen4_qsa_pool(const half* raw, half* pooled, const float* w, const float* inv_freq, QsaKeyPush pc) {
+    zinc_qsa_pool_block(raw, pooled, w, inv_freq, pc.g0 + blockIdx.x, pc);
+}
 
 // scores[(t - t0) * stride + g] = scale * sum_h relu(q[t, h] . pooled[g]) for the
 // complete blocks g < (base + t + 1) / kpool of tokens with more than n_top of them.
 // q is token-major [T, heads, 128]. grid = (ceil(max blocks / 32), tokens), block 256:
 // a warp scores four blocks, four values per lane.
 struct QsaScorePush { unsigned t0, base, heads, stride, kpool, n_top; float scale; };
-extern "C" __global__ void qwen4_qsa_score(const float* q, const half* pooled, float* scores, QsaScorePush pc) {
+// The scores of the token at `position`, whose queries are qt, into srow.
+__device__ __forceinline__ void zinc_qsa_score_row(const float* qt, const half* pooled, float* srow, const unsigned position,
+                                                   const QsaScorePush& pc) {
     __shared__ float qs[512];
-    const unsigned tl = blockIdx.y, t = pc.t0 + tl;
-    const unsigned nv = (pc.base + t + 1u) / pc.kpool;
+    const unsigned nv = (position + 1u) / pc.kpool;
     const unsigned g0 = blockIdx.x * 32u;
     if (nv <= pc.n_top || g0 >= nv) return;
     const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
-    for (unsigned i = tid; i < pc.heads * 128u; i += blockDim.x) qs[i] = q[(size_t)t * pc.heads * 128u + i];
+    for (unsigned i = tid; i < pc.heads * 128u; i += blockDim.x) qs[i] = qt[i];
     __syncthreads();
     for (unsigned j = 0; j < 4u; ++j) {
         const unsigned g = g0 + warp * 4u + j;
@@ -17113,8 +17177,12 @@ extern "C" __global__ void qwen4_qsa_score(const float* q, const half* pooled, f
             const float dot = zinc_warp_xor_sum(qh[0] * k0 + qh[1] * k1 + qh[2] * k2 + qh[3] * k3);
             sum += fmaxf(dot, 0.0f);
         }
-        if (lane == 0u) scores[(size_t)tl * pc.stride + g] = sum * pc.scale;
+        if (lane == 0u) srow[g] = sum * pc.scale;
     }
+}
+extern "C" __global__ void qwen4_qsa_score(const float* q, const half* pooled, float* scores, QsaScorePush pc) {
+    const unsigned tl = blockIdx.y, t = pc.t0 + tl;
+    zinc_qsa_score_row(q + (size_t)t * pc.heads * 128u, pooled, scores + (size_t)tl * pc.stride, pc.base + t, pc);
 }
 
 // qwen4_qsa_score for up to 16 tokens in one launch, one lane per pooled
@@ -17353,18 +17421,18 @@ __device__ __forceinline__ void zinc_qsa_find_bucket(const unsigned* hist, unsig
 #define zinc_qsa_seg_words 1024u
 #define zinc_qsa_batch 16u
 struct QsaSelectPush { unsigned t0, base, kpool, n_top, stride, words, with_list, list_stride; };
-extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_select(const float* scores, unsigned* mask, unsigned* list, QsaSelectPush pc) {
+// The selection of the token at `position` from its scores `row`, into its
+// mask row and (with_list) its key list.
+__device__ __forceinline__ void zinc_qsa_select_row(const float* row, unsigned* mrow, unsigned* list, const unsigned position,
+                                                    const QsaSelectPush& pc) {
     __shared__ unsigned lds[2u * zinc_qsa_seg_words], scan[256];
     __shared__ unsigned s_bucket, s_remaining;
     unsigned* const hist = lds;
     unsigned* const s_gt = lds;
     unsigned* const s_eq = lds + zinc_qsa_seg_words;
-    const unsigned tl = blockIdx.x, t = pc.t0 + tl, tid = threadIdx.x;
+    const unsigned tid = threadIdx.x;
     const unsigned lane = tid & 31u, warp = tid >> 5;
-    const unsigned position = pc.base + t;
     const unsigned nv = (position + 1u) / pc.kpool;
-    const float* row = scores + (size_t)tl * pc.stride;
-    unsigned* mrow = mask + (size_t)t * pc.words;
     const bool all = nv <= pc.n_top;
 
     // Radix-select the n_top-th largest score: the threshold and how many of
@@ -17402,7 +17470,6 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_select(const float* 
     }
 
     const unsigned words_used = (nv + 31u) >> 5;
-    if (pc.with_list) list += (size_t)t * pc.list_stride;
     unsigned eq_carry = 0u, sel_carry = 0u;
     for (unsigned s0 = 0u; s0 < words_used; s0 += zinc_qsa_seg_words) {
         const unsigned sn = min(zinc_qsa_seg_words, words_used - s0);
@@ -17469,6 +17536,58 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_select(const float* 
         for (unsigned key = nv * pc.kpool; key <= position; ++key) list[n++] = key;
         list[0] = n - 1u;
     }
+}
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_select(const float* scores, unsigned* mask, unsigned* list, QsaSelectPush pc) {
+    const unsigned tl = blockIdx.x, t = pc.t0 + tl;
+    zinc_qsa_select_row(scores + (size_t)tl * pc.stride, mask + (size_t)t * pc.words,
+                        pc.with_list ? list + (size_t)t * pc.list_stride : list, pc.base + t, pc);
+}
+
+// Qwen4's slot rows: the indexer of several rows of one decode pass, each at
+// its own position on its own slot's raw and pooled keys (raw_stride and
+// pooled_stride halves apart). Table entry i is pass row row[i]: it reads its
+// key and queries, and writes its scores, mask and key list, at that row, as
+// the row's own launches do at row 0. Each kernel runs the body of
+// qwen4_qsa_store_keys, _pool, _q, _score or _select for one token, unchanged.
+// The slots must differ: entries write their slots' keys.
+struct QsaRowsPush {
+    QsaKeyPush key;
+    QsaQPush q;
+    QsaScorePush score;
+    QsaSelectPush sel;
+    unsigned raw_stride, pooled_stride;
+    ZincSlotRows t;
+};
+// grid = entries, block = dim.
+extern "C" __global__ void qwen4_qsa_store_keys_rows(const float* k, half* raw, QsaRowsPush pc) {
+    const unsigned i = blockIdx.x, d = threadIdx.x;
+    if (d >= pc.key.dim) return;
+    raw += (size_t)pc.t.slot[i] * pc.raw_stride;
+    raw[(size_t)pc.t.pos[i] * pc.key.dim + d] = __float2half_rn(k[(size_t)pc.t.row[i] * pc.key.dim + d]);
+}
+// grid = entries, block = dim: the block an entry's key completes, if any.
+extern "C" __global__ void qwen4_qsa_pool_rows(const half* raw, half* pooled, const float* w, const float* inv_freq, QsaRowsPush pc) {
+    const unsigned i = blockIdx.x, pos = pc.t.pos[i];
+    if ((pos + 1u) % pc.key.kpool != 0u) return;
+    zinc_qsa_pool_block(raw + (size_t)pc.t.slot[i] * pc.raw_stride, pooled + (size_t)pc.t.slot[i] * pc.pooled_stride, w,
+                        inv_freq, pos / pc.key.kpool, pc.key);
+}
+// grid = (heads, entries), block = dim.
+extern "C" __global__ void qwen4_qsa_q_rows(float* q, const float* w, const float* inv_freq, QsaRowsPush pc) {
+    const unsigned i = blockIdx.y;
+    zinc_qsa_q_head(q + ((size_t)pc.t.row[i] * gridDim.x + blockIdx.x) * pc.q.dim, w, inv_freq, pc.t.pos[i], pc.q);
+}
+// grid = (ceil(most blocks / 32), entries), block 256.
+extern "C" __global__ void qwen4_qsa_score_rows(const float* q, const half* pooled, float* scores, QsaRowsPush pc) {
+    const unsigned i = blockIdx.y, r = pc.t.row[i];
+    zinc_qsa_score_row(q + (size_t)r * pc.score.heads * 128u, pooled + (size_t)pc.t.slot[i] * pc.pooled_stride,
+                       scores + (size_t)r * pc.score.stride, pc.t.pos[i], pc.score);
+}
+// grid = entries, block 256.
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_select_rows(const float* scores, unsigned* mask, unsigned* list, QsaRowsPush pc) {
+    const unsigned r = pc.t.row[blockIdx.x];
+    zinc_qsa_select_row(scores + (size_t)r * pc.sel.stride, mask + (size_t)r * pc.sel.words,
+                        pc.sel.with_list ? list + (size_t)r * pc.sel.list_stride : list, pc.t.pos[blockIdx.x], pc.sel);
 }
 
 // The same selection for a few long rows (decode, or a verify's rows), split

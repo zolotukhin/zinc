@@ -113,6 +113,9 @@ const AttnSplitPush = extern struct {
     row0: u32 = 0,
     list_stride: u32 = 0,
 };
+/// attention_split_list_rows' push (byte-match kernels.cu): the split for
+/// every row, then each slot's cache `kv_stride` bytes apart and the rows.
+const AttnSplitRowsPush = extern struct { a: AttnSplitPush, kv_stride: u32, t: qwen4_cuda.SlotRows };
 /// Most rows of a verify that attend with decode's kernels (the verifies
 /// that record per-row state).
 const verify_attn_max_rows: u32 = 8;
@@ -643,6 +646,9 @@ const Pipelines = struct {
     attention_split: CudaPipeline,
     attention_split_list: CudaPipeline,
     attention_split_combine: CudaPipeline,
+    // Qwen4's slot rows: the two above for several rows, each on its own slot.
+    attention_split_list_rows: CudaPipeline,
+    attention_split_combine_rows: CudaPipeline,
     // Effort 28 4c-2: fused batched-decode attention (grid.y=B per-seq) twins.
     qwen_norm_rope_qkv_seq: CudaPipeline,
     qwen_norm_rope_qkv: CudaPipeline,
@@ -1620,6 +1626,11 @@ pub const ForwardCuda = struct {
     /// (qwen_norm_rope_qkv_q8), at decode and in verify; ZINC_FUSED_ATTN_Q8=0
     /// keeps its six separate launches.
     use_fused_attn_frontend_q8: bool = false,
+    /// Qwen4's slot rows: the rows' indexer and attention (q4RowsAttention)
+    /// and PLE convolution in one launch per step; ZINC_QSA_ROWS=0 and
+    /// ZINC_PLE_ROWS=0 run each row alone. Read once at init.
+    use_qsa_rows: bool = true,
+    use_ple_rows: bool = true,
     use_rocm_rms_q8: bool = false,
     lightweight_rocm_commands: bool = false,
     // async decode command ring (dense path): commitAsync'd layer commands are
@@ -2053,6 +2064,8 @@ pub const ForwardCuda = struct {
         pipes.attention_split = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "attention_split_q8kv" else "attention_split");
         pipes.attention_split_list = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "attention_split_list_q8kv" else "attention_split_list");
         pipes.attention_split_combine = try init_guard.createPipeline(src.ptr, "attention_split_combine");
+        pipes.attention_split_list_rows = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "attention_split_list_q8kv_rows" else "attention_split_list_rows");
+        pipes.attention_split_combine_rows = try init_guard.createPipeline(src.ptr, "attention_split_combine_rows");
         pipes.qwen_norm_rope_qkv_seq = try init_guard.createPipeline(src.ptr, "qwen_norm_rope_qkv_seq");
         pipes.qwen_norm_rope_qkv = try init_guard.createPipeline(src.ptr, "qwen_norm_rope_qkv");
         pipes.qwen_norm_rope_qkv_q8 = try init_guard.createPipeline(src.ptr, "qwen_norm_rope_qkv_q8");
@@ -2429,6 +2442,8 @@ pub const ForwardCuda = struct {
             self.lightweight_rocm_commands = envFlag("ZINC_ROCM_LIGHT_COMMANDS", true);
             self.cublas_min_t = 1;
         }
+        self.use_qsa_rows = envFlag("ZINC_QSA_ROWS", true);
+        self.use_ple_rows = envFlag("ZINC_PLE_ROWS", true);
 
         // GPU-side embed: enable only when token_embd.weight is Q4_K and the row
         // length is a whole number of 256-superblocks (always true for these
@@ -2998,7 +3013,21 @@ pub const ForwardCuda = struct {
         st.uploadPle(self.ctx, sc, B, true);
         var cmd = try command.beginCommand(self.ctx);
         st.pleMixDispatch(self, &cmd, sc, B);
-        for (self.q4_rows, self.q4_row_views) |row, *v| {
+        // Each row's convolution on its own slot's history: one launch for all
+        // rows when their slots differ, else one per row. ZINC_PLE_ROWS=0
+        // keeps one per row.
+        var t: qwen4_cuda.SlotRows = .{};
+        var seen: u32 = 0;
+        for (self.q4_rows, 0..) |row, r| {
+            const bit = @as(u32, 1) << @intCast(row.slot);
+            if (seen & bit != 0) break;
+            seen |= bit;
+            t.add(@intCast(r), row.slot, row.pos);
+        }
+        const s = self.q4_slots.?;
+        if (t.n == B and self.use_ple_rows) {
+            st.pleConvRowsDispatch(&cmd, sc, &t, &s.ple_conv, st.ple.?.conv_state_len);
+        } else for (self.q4_rows, self.q4_row_views) |row, *v| {
             self.selectQ4Slot(row.slot);
             st.pleConvDispatch(&cmd, &v.ple_normed, &v.ple_value, &v.ple_gate, &v.res, 1);
         }
@@ -5142,7 +5171,9 @@ pub const ForwardCuda = struct {
             // Qwen4 slot rows: each row's front-end, QSA and attention are
             // decode's, at its own position on its own slot.
             std.debug.assert(!kv_only and T == self.q4_rows.len);
-            for (self.q4_rows, self.q4_row_views) |row, *v| {
+            const taken = self.q4RowsAttention(&cmd, L, b, &wqn.gpu_buffer, &wkn.gpu_buffer);
+            for (self.q4_rows, self.q4_row_views, 0..) |row, *v, r| {
+                if (taken & (@as(u32, 1) << @intCast(r)) != 0) continue;
                 self.selectQ4Slot(row.slot);
                 v.swapDecodeScratch(self);
                 self.attentionDecodeCore(&cmd, L, row.pos, &wqn.gpu_buffer, &wkn.gpu_buffer);
@@ -8052,6 +8083,60 @@ pub const ForwardCuda = struct {
     }
 
     // ---- per-block builders -------------------------------------------------
+
+    /// Qwen4's slot rows: attention for the rows whose indexer selects in one
+    /// workgroup (State.qsaRowSelects), with one launch per step for all of
+    /// them where decode's path takes one per row. Each row's front-end is
+    /// decode's, on its own slot; then the indexer (qsaRowsDispatch) and split
+    /// attention over each row's key list (attention_split_list_rows and
+    /// attention_split_combine_rows), each row on its own slot's cache with
+    /// decode's kernel bodies and split. Returns the rows it took, a bit per
+    /// row; the caller runs the others after these, one by one, as decode
+    /// does: rows that select nothing or split their selection, and a slot's
+    /// second row, which must see the first's key. ZINC_QSA_ROWS=0 takes none.
+    fn q4RowsAttention(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, b: *BatchScratch, wqn: *const CudaBuffer, wkn: *const CudaBuffer) u32 {
+        const d = self.d;
+        const s = self.q4_slots.?;
+        const st = &self.q4.?;
+        const qsa = if (st.qsa) |*q| q else return 0;
+        const rows = self.q4_rows;
+        const B: u32 = @intCast(rows.len);
+        if (!self.use_qsa_rows or self.capturing or self.attn_split.size == 0 or B > verify_attn_max_rows or !st.qsaRowsFit(B)) return 0;
+        var t: qwen4_cuda.SlotRows = .{};
+        var seen: u32 = 0;
+        for (rows, 0..) |row, r| {
+            const bit = @as(u32, 1) << @intCast(row.slot);
+            if (seen & bit != 0 or !st.qsaRowSelects(L, row.pos)) continue;
+            seen |= bit;
+            t.add(@intCast(r), row.slot, row.pos);
+        }
+        if (t.n == 0) return 0;
+        const kv_stride = self.kv_format.bytes(s.ctx, d.kv_dim) catch return 0;
+        if (kv_stride > std.math.maxInt(u32)) return 0;
+        if (self.attn_split_rows.size == 0)
+            self.attn_split_rows = buffer.createBuffer(self.ctx, @as(usize, verify_attn_max_rows) * self.attn_split.size) catch return 0;
+        var taken: u32 = 0;
+        for (t.row[0..t.n]) |r| {
+            taken |= @as(u32, 1) << @intCast(r);
+            self.selectQ4Slot(rows[r].slot);
+            const v = &self.q4_row_views[r];
+            v.swapDecodeScratch(self);
+            self.attentionFrontendDispatch(cmd, wqn, wkn, &self.kv_k[L], &self.kv_v[L], rows[r].pos);
+            v.swapDecodeScratch(self);
+        }
+        st.qsaRowsDispatch(self, cmd, L, &b.norm, B, &t, &s.qsa_raw[L], &s.qsa_pooled[L], s.ctx * qsa.dim, s.ctx / qsa.kpool * qsa.dim, &self.inv_freq, d.rope_dim);
+        // Decode's split over a key list: maxKeys keys, whatever the row.
+        const keys = qsa.maxKeys();
+        const splits = attnSplits(keys);
+        const sp = AttnSplitRowsPush{
+            .a = .{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = 0, .attn_scale_bits = 0, .sink_offset = L * d.n_head, .chunk = ceilDiv(keys, splits), .splits = splits, .list_stride = qsa.listStride() },
+            .kv_stride = @intCast(kv_stride),
+            .t = t,
+        };
+        cmd.dispatch(&self.pipes.attention_split_list_rows, .{ d.n_kv_head, splits, t.n }, .{ 256, 1, 1 }, &.{ &b.q, &s.kv_k[L], &s.kv_v[L], &qsa.list, &self.attn_split_rows }, &sp, @sizeOf(AttnSplitRowsPush), 0);
+        cmd.dispatch(&self.pipes.attention_split_combine_rows, .{ d.n_head, t.n, 1 }, .{ 256, 1, 1 }, &.{ &self.attn_split_rows, &self.sinks, &b.attn_out }, &sp, @sizeOf(AttnSplitRowsPush), 0);
+        return taken;
+    }
 
     /// One token's attention at `pos` for layer `L`, on decode's one-row
     /// scratch: Q/K norm, RoPE and the K/V write (from qfull_buf, k_buf and
