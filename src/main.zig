@@ -2447,29 +2447,30 @@ fn nativeRocmBudget(device: *const cuda_device_mod.CudaDevice) u64 {
 
 fn acceleratorSingleSlot(cfg: @import("model/config.zig").ModelConfig, reduced_memory: bool) bool {
     return reduced_memory or (cfg.architecture == .gemma and cfg.n_experts > 0) or cfg.architecture == .inkling2_loop or
-        (cfg.architecture == .qwen4 and !qwen4SerialSlots());
+        (cfg.architecture == .qwen4 and !qwen4MultiSlot());
 }
 
-/// Test-only: ZINC_QWEN4_SLOTS=serial lets Qwen4 serve --parallel N (2 to 8)
-/// request slots, each with its own state, decoded one after another (F32 KV,
-/// no drafting). It is no faster than one slot; it exists to check that slots
-/// keep their state apart and as the reference that batched multi-slot decode
-/// is compared against. Retire or repurpose it when batched serving lands.
-fn qwen4SerialSlots() bool {
-    return qwen4SlotsSerial(host_io.getenv("ZINC_QWEN4_SLOTS"));
+/// Test-only until Qwen4's serving policy lands: ZINC_QWEN4_SLOTS lets Qwen4
+/// serve --parallel N (2 to 8) request slots, each with its own state (F32 KV,
+/// no drafting). `serial` decodes the slots one after another, the reference
+/// that slots keep their state apart; `batched` decodes them in one pass
+/// (ForwardCuda.q4DecodeRows), which must match one slot bit for bit.
+fn qwen4MultiSlot() bool {
+    return qwen4SlotsMode(host_io.getenv("ZINC_QWEN4_SLOTS"));
 }
 
-fn qwen4SlotsSerial(value: ?[]const u8) bool {
-    const v = value orelse return false;
-    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, v, " \t\r\n"), "serial");
+fn qwen4SlotsMode(value: ?[]const u8) bool {
+    const v = std.mem.trim(u8, value orelse return false, " \t\r\n");
+    return std.ascii.eqlIgnoreCase(v, "serial") or std.ascii.eqlIgnoreCase(v, "batched");
 }
 
-test "ZINC_QWEN4_SLOTS=serial ignores case and surrounding space" {
-    try std.testing.expect(qwen4SlotsSerial("serial"));
-    try std.testing.expect(qwen4SlotsSerial(" Serial\n"));
-    try std.testing.expect(!qwen4SlotsSerial(null));
-    try std.testing.expect(!qwen4SlotsSerial(""));
-    try std.testing.expect(!qwen4SlotsSerial("1"));
+test "ZINC_QWEN4_SLOTS takes serial or batched, ignoring case and surrounding space" {
+    try std.testing.expect(qwen4SlotsMode("serial"));
+    try std.testing.expect(qwen4SlotsMode(" Serial\n"));
+    try std.testing.expect(!qwen4SlotsMode(null));
+    try std.testing.expect(!qwen4SlotsMode(""));
+    try std.testing.expect(qwen4SlotsMode("batched"));
+    try std.testing.expect(!qwen4SlotsMode("1"));
 }
 
 fn runCudaServe(device: *cuda_device_mod.CudaDevice, initial_path: []const u8, config: Config, max_ctx: u32, allocator: std.mem.Allocator) !void {

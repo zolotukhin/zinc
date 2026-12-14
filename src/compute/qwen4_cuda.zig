@@ -787,8 +787,14 @@ pub const State = struct {
     /// `sc`'s pinned staging. `tokens[t]` sits at position `pos + t`; each one
     /// is recorded for the later positions.
     pub fn stagePle(self: *State, model: *const loader.Model, sc: *const Scratch, tokens: []const u32, pos: u32) !void {
+        return self.stagePleAt(model, sc, tokens, pos, 0);
+    }
+
+    /// `stagePle` into the scratch's rows from `first_row` on: Qwen4's slot rows
+    /// stage one token per row, each from its own sequence's history.
+    pub fn stagePleAt(self: *State, model: *const loader.Model, sc: *const Scratch, tokens: []const u32, pos: u32, first_row: u32) !void {
         const p = if (self.ple) |*p| p else return;
-        if (tokens.len > sc.cap) return error.InvalidPromptLength;
+        if (first_row + tokens.len > sc.cap) return error.InvalidPromptLength;
         if (pos + tokens.len > p.tokens.len) return error.ContextOverflow;
         const data = model.mmap_data orelse return error.TensorNotMapped;
         const base: usize = @intCast(model.gguf_file.tensor_data_offset + p.table.info.offset);
@@ -817,7 +823,7 @@ pub const State = struct {
                 }
             }
         };
-        const gather = Gather{ .layout = &self.layout, .table = table, .cols = @intCast(p.table.info.dims[0]), .type_ = p.table.info.type_, .history = p.tokens, .out = sc.ple_host, .n = self.n, .pos = pos };
+        const gather = Gather{ .layout = &self.layout, .table = table, .cols = @intCast(p.table.info.dims[0]), .type_ = p.table.info.type_, .history = p.tokens, .out = sc.ple_host[@as(usize, first_row) * self.n ..], .n = self.n, .pos = pos };
         host_parallel.forRanges(tokens.len, 128, &gather, Gather.run);
     }
 
@@ -1042,14 +1048,34 @@ pub const State = struct {
     /// Add the PLE embedding of `T` staged tokens to their residual streams.
     /// The convolution walks the tokens in order and carries its history.
     pub fn pleDispatch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, sc: *const Scratch, T: u32) void {
+        self.pleMixDispatch(fwd, cmd, sc, T);
+        self.pleConvDispatch(cmd, &sc.ple_normed, &sc.ple_value, &sc.ple_gate, &sc.res, T);
+    }
+
+    /// PLE's projections, gate and norm for `T` rows. Each row is independent
+    /// of the others, so rows from different sequences can share a launch.
+    pub fn pleMixDispatch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, sc: *const Scratch, T: u32) void {
         const p = if (self.ple) |*p| p else return;
         const hn = self.layout.hc * self.n;
         fwd.projDispatch(cmd, p.key_w, &sc.ple_emb, &sc.ple_key, hn, self.n, T);
         fwd.projDispatch(cmd, p.value_w, &sc.ple_emb, &sc.ple_value, self.n, self.n, T);
-        const push = PlePush{ .n = self.n, .hc = self.layout.hc, .T = T, .kern = self.layout.ple_conv, .dil = self.layout.ngram, .eps = self.eps, .w_f16 = @intFromBool(p.conv_w.info.type_ == .f16) };
+        const push = self.plePush(T);
         cmd.dispatch(&self.pipes.ple_gate, .{ self.layout.hc, T, 1 }, .{ 256, 1, 1 }, &.{ &sc.ple_key, &sc.res, &p.norm_key.gpu_buffer, &p.norm_query.gpu_buffer, &sc.ple_gate }, &push, @sizeOf(PlePush), 0);
         cmd.dispatch(&self.pipes.ple_norm, .{ self.layout.hc, T, 1 }, .{ 256, 1, 1 }, &.{ &sc.ple_value, &sc.ple_gate, &p.norm_conv.gpu_buffer, &sc.ple_normed }, &push, @sizeOf(PlePush), 0);
-        cmd.dispatch(&self.pipes.ple_conv, .{ ceilDiv(hn, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &sc.ple_normed, &sc.ple_value, &sc.ple_gate, &p.conv_w.gpu_buffer, &p.conv_state, &sc.res }, &push, @sizeOf(PlePush), 0);
+    }
+
+    /// PLE's causal convolution over `T` consecutive tokens of one sequence,
+    /// carrying its history in `conv_state`, added into the residual streams.
+    pub fn pleConvDispatch(self: *const State, cmd: *command.CudaCommand, normed: *const CudaBuffer, value: *const CudaBuffer, gate: *const CudaBuffer, res: *const CudaBuffer, T: u32) void {
+        const p = if (self.ple) |*p| p else return;
+        const hn = self.layout.hc * self.n;
+        const push = self.plePush(T);
+        cmd.dispatch(&self.pipes.ple_conv, .{ ceilDiv(hn, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ normed, value, gate, &p.conv_w.gpu_buffer, &p.conv_state, res }, &push, @sizeOf(PlePush), 0);
+    }
+
+    fn plePush(self: *const State, T: u32) PlePush {
+        const p = &self.ple.?;
+        return .{ .n = self.n, .hc = self.layout.hc, .T = T, .kern = self.layout.ple_conv, .dil = self.layout.ngram, .eps = self.eps, .w_f16 = @intFromBool(p.conv_w.info.type_ == .f16) };
     }
 
     /// Widen a BF16 weight of `elems` values into `wide` for an SGEMM.
