@@ -72,6 +72,8 @@ const qsa_lanes_pair_blocks: u32 = 128 * 256;
 
 /// The lane kernel's grid rows (token groups) for `rows` tokens whose last
 /// scores `blocks` pooled blocks, or null when the per-token kernel is used.
+/// tools/validate_rocm_qsa_score_lanes.c (lanes_groups) copies this rule to
+/// time the grids it picks: change both together.
 fn qsaLanesGroups(rows: u32, blocks: u32) ?u32 {
     if (rows < 2 or rows > 16) return null;
     if (blocks < qsa_lanes_min_blocks or rows * blocks < qsa_lanes_min_work) return null;

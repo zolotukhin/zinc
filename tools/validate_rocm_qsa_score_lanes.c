@@ -79,7 +79,8 @@ typedef struct { CudaCtx *ctx; CudaPipe *pipe; } Side;
 static CudaBuf *g_pooled[2];
 
 // qwen4_cuda.zig's qsaLanesGroups: the lane kernel's token groups, or 0 where
-// the per-token kernel is used.
+// the per-token kernel is used. A copy, for the timing table: change both
+// together. The checks above run every grid shape whatever it picks.
 static unsigned lanes_groups(unsigned rows, unsigned blocks) {
     if (rows < 2 || rows > 16) return 0;
     if (blocks < 2048u || rows * blocks < 7168u) return 0;

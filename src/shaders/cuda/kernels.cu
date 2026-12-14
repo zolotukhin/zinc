@@ -16988,7 +16988,11 @@ template <int J> __device__ __forceinline__ void zinc_tree32_push(float (&s)[6],
 }
 
 // The queries are the same for every lane: on ROCm read them as constants,
-// with scalar loads, instead of staging them through shared memory.
+// with scalar loads, instead of staging them through shared memory. AMDGPU's
+// constant address space (4) is global memory a launch does not write, and
+// nothing writes q during this kernel. At 239K with 4 tokens, scalar loads
+// took 44.6 us against 53.6 for q in shared memory; plain __restrict__ loads
+// compile to vector loads and were slower than shared memory.
 #ifdef ZINC_ROCM
 typedef const __attribute__((address_space(4))) float* ZincQsaQ;
 #else
