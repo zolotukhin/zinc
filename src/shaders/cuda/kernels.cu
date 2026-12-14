@@ -15795,6 +15795,24 @@ extern "C" __global__ void gemma_attention_split_combine_seq(const float* part, 
     zinc_gemma_attention_split_combine<true>(part, out, positions, pc);
 }
 
+// Quantize each decode row's staged K and V into a Q8 cache (Gemma/Muse
+// global layers past 131,072 positions): row b's values, staged in row
+// slots[b] of k/v ([*, kv_dim] floats), go to row positions[b] of slot
+// slots[b] (slot_ctx rows a slot). grid = (ceil(kv_dim / 256), rows), block =
+// 256: a warp per 32-value block, as kv_cache_write_q8.
+struct GemmaKvQ8RowsPush { unsigned kv_dim, slot_ctx; };
+extern "C" __global__ void gemma_kv_q8_store_seq(const float* k, ZincKvQ8* kd, const float* v, ZincKvQ8* vd,
+                                                 const unsigned* positions, const unsigned* slots,
+                                                 GemmaKvQ8RowsPush pc) {
+    const unsigned block = blockIdx.x * (blockDim.x / 32u) + threadIdx.x / 32u;
+    const unsigned b = blockIdx.y;
+    if (block * 32u >= pc.kv_dim) return;
+    const size_t source = (size_t)slots[b] * pc.kv_dim + block * 32u;
+    const size_t target = ((size_t)slots[b] * pc.slot_ctx + positions[b]) * (pc.kv_dim / 32u) + block;
+    zinc_kv_quantize(k + source, kd + target);
+    zinc_kv_quantize(v + source, vd + target);
+}
+
 // Store a prefill chunk's K/V rows, staged token-major ([rows, kv_dim]; row r
 // is position first + r), into one slot of a sliding layer's ring: position p
 // goes to row p % ring, and also to row p % ring + ring when the ring is

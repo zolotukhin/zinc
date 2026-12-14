@@ -10,6 +10,10 @@
 // Gemma's global-layer shapes (head_dim 512, 8 query heads per KV head) and
 // Muse's (head_dim 128, 16), key counts that leave partial tiles and empty
 // splits. Where the per-head kernel still fits, it is compared as well.
+// The _q8kv twins read a Q8 cache (36-byte blocks: an f32 scale and 32
+// signed values) against the same reference over the dequantized values,
+// and the Q8 writers (kv_cache_write_q8, kv_cache_write_batched_q8,
+// gemma_kv_q8_store_seq) must produce the CPU's blocks byte for byte.
 // --long adds one 262,144-key case. Run it from the repository root.
 #include "cuda_shim.h"
 #include <math.h>
@@ -21,6 +25,8 @@
 typedef struct { unsigned hd, heads, kv_heads, seq_len, slot_ctx, scale_bits, chunk, splits; } SplitPush;
 typedef struct { unsigned hd, heads, kv_heads, seq_len, scale_bits, window, ring; } AttnPush;
 static CudaCtx *ctx;
+// Q8 mode: caches are uploaded as Q8 blocks, references use their values.
+static int q8_mode;
 static uint32_t rng = 0x2b1d93c7;
 static unsigned checked;
 static double worst;
@@ -42,6 +48,27 @@ static float *random_array(size_t n) {
     float *p = allocate(n * sizeof(float));
     for (size_t i = 0; i < n; i++) p[i] = random_value();
     return p;
+}
+// One 32-value block as kernels.cu's zinc_kv_quantize writes it.
+typedef struct { float scale; signed char values[32]; } KvQ8;
+static void quantize_block(const float *x, KvQ8 *out) {
+    float m = 0.0f;
+    for (int i = 0; i < 32; i++) m = fmaxf(m, fabsf(x[i]));
+    const float scale = m / 127.0f;
+    out->scale = scale;
+    for (int i = 0; i < 32; i++) {
+        const float q = scale > 0.0f ? nearbyintf(x[i] / scale) : 0.0f;
+        out->values[i] = (signed char)fmaxf(-127.0f, fminf(127.0f, q));
+    }
+}
+// Q8 blocks of x (n a multiple of 32); x becomes their dequantized values.
+static KvQ8 *quantize_array(float *x, size_t n) {
+    KvQ8 *q = allocate(n / 32 * sizeof(KvQ8));
+    for (size_t b = 0; b < n / 32; b++) {
+        quantize_block(x + b * 32, q + b);
+        for (int i = 0; i < 32; i++) x[b * 32 + i] = q[b].scale * (float)q[b].values[i];
+    }
+    return q;
 }
 static char *read_source(const char *path) {
     FILE *f = fopen(path, "rb");
@@ -114,13 +141,23 @@ static void cpu_check(const float *q, const float *k, const float *v, const floa
 
 static CudaPipe *split1, *split_seq, *combine1, *combine_seq, *per_head;
 
+// A K/V cache on the device: F32, or Q8 blocks with `values` replaced by the
+// blocks' dequantized values for the reference.
+static CudaBuf *upload_cache(float *values, size_t n) {
+    if (!q8_mode) return upload(values, n * 4);
+    KvQ8 *q = quantize_array(values, n);
+    CudaBuf *b = upload(q, n / 32 * sizeof(KvQ8));
+    free(q);
+    return b;
+}
+
 // One sequence: split decode, then the per-head kernel when it fits.
 static void single_case(unsigned hd, unsigned heads, unsigned kv_heads, unsigned n) {
     const size_t kv = (size_t)n * kv_heads * hd, qn = (size_t)heads * hd;
     float *k = random_array(kv), *v = random_array(kv), *q = random_array(qn), *out = allocate(qn * 4);
     unsigned chunk, splits;
     plan(n, &chunk, &splits);
-    CudaBuf *qb = upload(q, qn * 4), *kb = upload(k, kv * 4), *vb = upload(v, kv * 4), *ob = upload(out, qn * 4);
+    CudaBuf *qb = upload(q, qn * 4), *kb = upload_cache(k, kv), *vb = upload_cache(v, kv), *ob = upload(out, qn * 4);
     CudaBuf *part = cuda_create_buffer(ctx, (size_t)heads * splits * (hd + 2) * 4);
     if (!part) fail("partials allocation");
     SplitPush pc = {hd, heads, kv_heads, n, 0, 0, chunk, splits};
@@ -129,7 +166,7 @@ static void single_case(unsigned hd, unsigned heads, unsigned kv_heads, unsigned
     run(combine1, heads, 1, 1, c, 2, &pc, sizeof pc, 0);
     cuda_download(ctx, ob, out, qn * 4);
     cpu_check(q, k, v, out, hd, heads, kv_heads, n, "split");
-    if (n * 4u + 64u <= cuda_max_shared_mem_per_block(ctx)) {
+    if (!q8_mode && n * 4u + 64u <= cuda_max_shared_mem_per_block(ctx)) {
         AttnPush ap = {hd, heads, kv_heads, n, 0, 0, 0};
         CudaBuf *pa[] = {qb, kb, vb, ob};
         run(per_head, heads, 1, 1, pa, 4, &ap, sizeof ap, n * 4);
@@ -151,7 +188,7 @@ static void seq_case(unsigned hd, unsigned heads, unsigned kv_heads, const unsig
     for (unsigned r = 0; r < rows; r++) { positions[r] = lengths[r] - 1; slots[r] = rows - 1 - r; }
     unsigned chunk, splits;
     plan(slot_ctx, &chunk, &splits);
-    CudaBuf *qb = upload(q, qn * 4), *kb = upload(k, kv * 4), *vb = upload(v, kv * 4), *ob = upload(out, qn * 4);
+    CudaBuf *qb = upload(q, qn * 4), *kb = upload_cache(k, kv), *vb = upload_cache(v, kv), *ob = upload(out, qn * 4);
     CudaBuf *pb = upload(positions, rows * 4), *sb = upload(slots, rows * 4);
     CudaBuf *part = cuda_create_buffer(ctx, (size_t)rows * heads * splits * (hd + 2) * 4);
     if (!part) fail("partials allocation");
@@ -170,6 +207,75 @@ static void seq_case(unsigned hd, unsigned heads, unsigned kv_heads, const unsig
     cuda_free_buffer(pb); cuda_free_buffer(sb); cuda_free_buffer(part);
 }
 
+static void expect_blocks(CudaBuf *b, const KvQ8 *want, size_t blocks, const char *what) {
+    KvQ8 *got = allocate(blocks * sizeof(KvQ8));
+    cuda_download(ctx, b, got, blocks * sizeof(KvQ8));
+    if (memcmp(got, want, blocks * sizeof(KvQ8)) != 0) fail(what);
+    free(got);
+}
+// The Q8 writers: one row at an offset, a token-major batch at a base row,
+// and per-slot rows from F32 staging (row slots[b] to row positions[b] of
+// slot slots[b]). Untouched blocks keep a sentinel.
+static void writer_case(const char *src, unsigned kv_dim) {
+    const unsigned rows = 5, slot_ctx = 9, slots_n = 3;
+    const size_t cache_blocks = (size_t)slots_n * slot_ctx * kv_dim / 32;
+    KvQ8 *init = allocate(cache_blocks * sizeof(KvQ8));
+    memset(init, 0x5a, cache_blocks * sizeof(KvQ8));
+    float *k = random_array((size_t)rows * kv_dim), *v = random_array((size_t)rows * kv_dim);
+    CudaBuf *kb = upload(k, (size_t)rows * kv_dim * 4), *vb = upload(v, (size_t)rows * kv_dim * 4);
+    CudaPipe *one = cuda_create_pipeline(ctx, src, "kv_cache_write_q8", NULL, 0);
+    CudaPipe *batch = cuda_create_pipeline(ctx, src, "kv_cache_write_batched_q8", NULL, 0);
+    CudaPipe *seq = cuda_create_pipeline(ctx, src, "gemma_kv_q8_store_seq", NULL, 0);
+    if (!one || !batch || !seq) fail("writer compile");
+    const unsigned grid_x = (kv_dim + 255) / 256;
+    KvQ8 *want = allocate(cache_blocks * sizeof(KvQ8));
+    // kv_cache_write_q8: row 0 of the staging to cache row 7.
+    {
+        CudaBuf *kc = upload(init, cache_blocks * sizeof(KvQ8)), *vc = upload(init, cache_blocks * sizeof(KvQ8));
+        const unsigned push[2] = {kv_dim, 7 * kv_dim};
+        CudaBuf *a[] = {kb, kc, vb, vc};
+        run(one, grid_x, 1, 1, a, 4, push, sizeof push, 0);
+        memcpy(want, init, cache_blocks * sizeof(KvQ8));
+        for (unsigned b = 0; b < kv_dim / 32; b++) quantize_block(k + b * 32, want + 7 * kv_dim / 32 + b);
+        expect_blocks(kc, want, cache_blocks, "kv_cache_write_q8 K");
+        memcpy(want, init, cache_blocks * sizeof(KvQ8));
+        for (unsigned b = 0; b < kv_dim / 32; b++) quantize_block(v + b * 32, want + 7 * kv_dim / 32 + b);
+        expect_blocks(vc, want, cache_blocks, "kv_cache_write_q8 V");
+        cuda_free_buffer(kc); cuda_free_buffer(vc);
+    }
+    // kv_cache_write_batched_q8: rows 0..4 to cache rows 11..15.
+    {
+        CudaBuf *kc = upload(init, cache_blocks * sizeof(KvQ8)), *vc = upload(init, cache_blocks * sizeof(KvQ8));
+        const unsigned push[3] = {kv_dim, 11, rows};
+        CudaBuf *a[] = {kb, kc, vb, vc};
+        run(batch, grid_x, rows, 1, a, 4, push, sizeof push, 0);
+        memcpy(want, init, cache_blocks * sizeof(KvQ8));
+        for (unsigned r = 0; r < rows; r++)
+            for (unsigned b = 0; b < kv_dim / 32; b++) quantize_block(k + (size_t)r * kv_dim + b * 32, want + (size_t)(11 + r) * kv_dim / 32 + b);
+        expect_blocks(kc, want, cache_blocks, "kv_cache_write_batched_q8 K");
+        cuda_free_buffer(kc); cuda_free_buffer(vc);
+    }
+    // gemma_kv_q8_store_seq: decode rows in slots 2, 0, 1 at positions 8, 0, 4.
+    {
+        CudaBuf *kc = upload(init, cache_blocks * sizeof(KvQ8)), *vc = upload(init, cache_blocks * sizeof(KvQ8));
+        const unsigned positions[3] = {8, 0, 4}, slots[3] = {2, 0, 1};
+        CudaBuf *pb = upload(positions, sizeof positions), *sb = upload(slots, sizeof slots);
+        const unsigned push[2] = {kv_dim, slot_ctx};
+        CudaBuf *a[] = {kb, kc, vb, vc, pb, sb};
+        run(seq, grid_x, 3, 1, a, 6, push, sizeof push, 0);
+        memcpy(want, init, cache_blocks * sizeof(KvQ8));
+        for (unsigned r = 0; r < 3; r++)
+            for (unsigned b = 0; b < kv_dim / 32; b++)
+                quantize_block(v + (size_t)slots[r] * kv_dim + b * 32, want + ((size_t)slots[r] * slot_ctx + positions[r]) * kv_dim / 32 + b);
+        expect_blocks(vc, want, cache_blocks, "gemma_kv_q8_store_seq V");
+        cuda_free_buffer(kc); cuda_free_buffer(vc); cuda_free_buffer(pb); cuda_free_buffer(sb);
+    }
+    checked += 4u * kv_dim;
+    cuda_free_pipeline(one); cuda_free_pipeline(batch); cuda_free_pipeline(seq);
+    cuda_free_buffer(kb); cuda_free_buffer(vb);
+    free(init); free(want); free(k); free(v);
+}
+
 int main(int argc, char **argv) {
     const int long_case = argc == 2 && !strcmp(argv[1], "--long");
     if (argc > 2 || (argc == 2 && !long_case)) fail("usage: [--long]");
@@ -180,20 +286,27 @@ int main(int argc, char **argv) {
     combine_seq = cuda_create_pipeline(ctx, src, "gemma_attention_split_combine_seq", NULL, 0);
     per_head = cuda_create_pipeline(ctx, src, "gemma_attention", NULL, 0);
     if (!combine1 || !combine_seq || !per_head) fail("kernel compile");
-    // Gemma 4 31B and 26B-A4B global layers, then Muse Glimmer's.
+    // Gemma 4 31B and 26B-A4B global layers, then Muse Glimmer's; F32 caches,
+    // then Q8.
     const unsigned shapes[][3] = {{512, 32, 4}, {512, 16, 2}, {128, 32, 2}};
-    for (unsigned si = 0; si < 3; si++) {
+    for (unsigned mi = 0; mi < 6; mi++) {
+        const unsigned si = mi % 3;
+        q8_mode = mi >= 3;
         const unsigned hd = shapes[si][0], heads = shapes[si][1], kv_heads = shapes[si][2];
         const int g16 = heads / kv_heads > 8;
-        split1 = cuda_create_pipeline(ctx, src, g16 ? "gemma_attention_split_g16" : "gemma_attention_split_g8", NULL, 0);
-        split_seq = cuda_create_pipeline(ctx, src, g16 ? "gemma_attention_split_g16_seq" : "gemma_attention_split_g8_seq", NULL, 0);
+        char name[64];
+        snprintf(name, sizeof name, "gemma_attention_split_g%s%s", g16 ? "16" : "8", q8_mode ? "_q8kv" : "");
+        split1 = cuda_create_pipeline(ctx, src, name, NULL, 0);
+        snprintf(name, sizeof name, "gemma_attention_split_g%s%s_seq", g16 ? "16" : "8", q8_mode ? "_q8kv" : "");
+        split_seq = cuda_create_pipeline(ctx, src, name, NULL, 0);
         if (!split1 || !split_seq) fail("split kernel compile");
         const unsigned lengths[] = {1, 31, 32, 33, 257, 1000, 4097, 16384, 16385, 20000, 65537};
         for (unsigned li = 0; li < sizeof lengths / sizeof lengths[0]; li++) single_case(hd, heads, kv_heads, lengths[li]);
         const unsigned rows[] = {20000, 1, 16385, 300};
         seq_case(hd, heads, kv_heads, rows, 4);
         if (long_case && si == 0) single_case(hd, heads, kv_heads, 262144);
-        printf("hd=%u heads=%u kv_heads=%u: pass (worst relative error %.3g)\n", hd, heads, kv_heads, worst);
+        if (q8_mode) writer_case(src, hd * kv_heads);
+        printf("%s hd=%u heads=%u kv_heads=%u: pass (worst relative error %.3g)\n", q8_mode ? "q8" : "f32", hd, heads, kv_heads, worst);
         fflush(stdout);
         cuda_free_pipeline(split1);
         cuda_free_pipeline(split_seq);
