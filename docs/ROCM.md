@@ -84,7 +84,8 @@ the best visible native device.
 Use the [shared server recipe](RUNNING_ZINC.md#start-the-api) with an explicit
 context and `--parallel 1` initially. Most ROCm models default to **2,048 tokens
 per slot**, even with `-c 0`. Managed Qwen4 35B-A3B defaults to 262,144 tokens and
-managed Inkling to 4,096. Qwen4, Inkling and Gemma 4 26B-A4B use one slot.
+managed Inkling to 4,096. Inkling and Gemma 4 26B-A4B use one slot, and so
+does Qwen4 unless `--parallel` asks for 2 to 8 ([serving](#qwen4-35b-a3b)).
 
 The ROCm server provides CLI and browser chat, HTTP chat and raw completions,
 health, and installed-model switching. Qwen4 requests sample with
@@ -187,9 +188,22 @@ download is 34.9 GB.
   chat-template tokens are not counted (this needs the GGUF's token types; a
   GGUF without them keeps the restricted head). `ZINC_MTP_DRAFT_FALLBACK=0`
   keeps the restricted head for every request.
-- **Serving.** Qwen4 serves one slot. Past 2,051 tokens its attention layers
-  switch to QSA sparse attention, which ZINC runs with hipBLAS on either KV
-  cache.
+- **Serving.** Qwen4 serves one request at a time unless `--parallel N`
+  asks for 2 to 8 slots. These share 98,304 tokens of F32 cache: each slot
+  gets the share rounded down to 4,096, which is 49,152 tokens at N = 2,
+  24,576 at 4 and 12,288 at 8. `-c` sets a smaller context per slot; a
+  larger one is refused with the largest that fits. The slots decode
+  together in one pass, and each request gets the tokens it would get alone,
+  bit for bit. They decode greedily, without drafting or the prompt cache.
+  On the R9700, the slots hold about what one 262,144-token slot does (26.5
+  to 26.8 GiB against 26.4). Eight 256-token replies decode at 351.7 tok/s
+  in total after 51-token prompts, against 120.1 for one request alone, and
+  at 295.6 against 114.4 after 4,351-token prompts. Each request is slower
+  (44.0 tok/s at N = 8), so one user is better served by one slot.
+  `ZINC_QWEN4_SLOTS=serial` decodes the slots one after another, the
+  reference `tools/validate_rocm_qwen4_slots.mjs` checks the pass against.
+  Past 2,051 tokens the attention layers switch to QSA sparse attention,
+  which ZINC runs with hipBLAS on either KV cache.
 - **Thinking.** `enable_thinking: true` sets the template's reasoning effort to
   `high`; false or unset sets it to `off`. On ROCm the reply carries the
   model's reasoning inline, ending at `</think>`, as it does for the other
@@ -319,7 +333,8 @@ stable archive. Current performance is on the [ROCm benchmark dashboard](/zinc/b
 Qwen4 requests with a `temperature` above 0 sample. The `repetition_penalty`
 (default 1.0) applies first, then `top_k` (default 64, at most 128), the
 temperature and `top_p`; `seed` repeats a reply. A request without a
-temperature, and every other model on HIP, decodes greedily.
+temperature, Qwen4 serving more than one slot, and every other model on HIP
+decode greedily.
 `GET /v1/capabilities` reports `capabilities.sampling` for the loaded model.
 
 The 4-bit LM-head pre-pass that finds the greedy token also finds the

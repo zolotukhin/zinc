@@ -30,6 +30,11 @@ zinc model pull qwen4-35b-a3b-q4k-m
 zinc serve --model-id qwen4-35b-a3b-q4k-m --parallel 1 --port 9090
 ```
 
+Keep `--parallel 1` for Hermes. With more slots, Qwen4 splits an F32 cache
+into at most 49,152 tokens per slot, below the Hermes floor, and decodes
+without drafting. Several Hermes sessions on one card need slots with the Q8
+cache, which ZINC does not support yet.
+
 ## Install Hermes and connect the project
 
 On the client machine, install Hermes Agent if you need it.
