@@ -4733,6 +4733,21 @@ test "the Q8 KV cache refuses more than one resolved slot" {
     try std.testing.expectError(error.UnsupportedKvCacheConfiguration, checkKvSlots(try Format.resolve("q8", true, 65536), cudaServeSlotCount(4, false)));
 }
 
+test "an explicit Q8 cache refuses the slots Qwen4's plan grants" {
+    const Format = @import("compute/kv_storage.zig").Format;
+    var cfg = std.mem.zeroes(@import("model/config.zig").ModelConfig);
+    cfg.architecture = .qwen4;
+    // Model switching (validate) and loading (load) both take slots and
+    // context from the plan, then refuse Q8 with more than one slot.
+    for ([_]u32{ 2, 4, 8 }) |n| {
+        const plan = try nativeServePlan(.{ .max_parallel = n, .max_parallel_explicit = true }, cfg, false, 262144);
+        try std.testing.expectEqual(n, plan.slots);
+        try std.testing.expectError(error.UnsupportedKvCacheConfiguration, checkKvSlots(try Format.resolve("q8", true, plan.context), plan.slots));
+        // Without ZINC_KV_CACHE the plan's context keeps F32, which serves.
+        try checkKvSlots(try Format.resolve(null, true, plan.context), plan.slots);
+    }
+}
+
 test "parseArgs: allows large context requests" {
     const args = [_][:0]const u8{ "zinc", "-c", "65536" };
     const config = try parseArgs(&args);

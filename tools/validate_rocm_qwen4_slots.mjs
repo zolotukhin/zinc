@@ -108,6 +108,7 @@ export function compareHashes(name, reference, rows) {
 
 /** Throws unless the run looks as its mode must: batched rows ran together, serial and solo alone. */
 export function checkPasses(name, rows, mode) {
+  if (rows.length === 0) throw new Error(`${name}: the server logged no row hashes`);
   const widest = Math.max(0, ...rows.map((r) => r.rows));
   if (mode === 'batched' && widest < 2)
     throw new Error(`${name}: no row decoded in a batched pass`);
