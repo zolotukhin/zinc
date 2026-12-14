@@ -4744,6 +4744,25 @@ pub const ForwardCuda = struct {
     /// One draft: the MTP block on `token` at `pos`, reading h from h_input
     /// and writing its output streams back there. Returns the greedy token.
     fn q4MtpDraft(self: *ForwardCuda, token: u32, pos: u32) !u32 {
+        var cmd = try self.q4MtpDraftRecord(.{ .host = token }, pos, &self.argmax_buf);
+        // One sync: the token comes back in the same stream wait (on the
+        // R9700 this beats a sync and a separate copy after a draft and a
+        // verify, though not after a full decode step).
+        buffer.downloadAsync(self.ctx, &self.argmax_buf, std.mem.sliceAsBytes(self.host_tok[0..1]));
+        cmd.commitAndWait();
+        self.drainPending();
+        const tok = self.host_tok[0];
+        try self.checkExecution();
+        return tok;
+    }
+
+    /// A draft's input token: known on the host, or the first id of a device
+    /// buffer (an earlier draft's argmax, embedded by the device gather).
+    const DraftToken = union(enum) { host: u32, device: struct { ids: *const CudaBuffer, gather: EmbedGather } };
+
+    /// Queue one draft (see q4MtpDraft) whose greedy token lands in `out`, a
+    /// single id on the device. Returns the draft's last command, open.
+    fn q4MtpDraftRecord(self: *ForwardCuda, token: DraftToken, pos: u32, out: *const CudaBuffer) !command.CudaCommand {
         const d = self.d;
         const L = d.n_layers;
         const st = &self.q4.?;
@@ -4752,10 +4771,19 @@ pub const ForwardCuda = struct {
         const head = self.model.get("output.weight") orelse return error.MissingTensor;
         _ = try self.ensureBatch(st.layout.hc);
 
-        self.model.dequantEmbeddingRow(token, self.host_embed);
-        // The draft ends in a stream sync before host_embed is written again.
-        buffer.uploadAsync(self.ctx, &self.hidden, std.mem.sliceAsBytes(self.host_embed));
         var cmd = try command.beginCommand(self.ctx);
+        switch (token) {
+            .host => |id| {
+                self.model.dequantEmbeddingRow(id, self.host_embed);
+                // The cycle syncs the stream before host_embed is written again.
+                buffer.uploadAsync(self.ctx, &self.hidden, std.mem.sliceAsBytes(self.host_embed));
+            },
+            // The gather's rows equal dequantEmbeddingRow's (embed_lookup_*).
+            .device => |dv| {
+                const push = EmbedPush{ .K = d.n_embd, .vocab = d.vocab };
+                cmd.dispatch(dv.gather.pipe, .{ d.n_embd / 256, 1, 1 }, .{ 256, 1, 1 }, &.{ dv.gather.weight, dv.ids, &self.hidden }, &push, @sizeOf(EmbedPush), 0);
+            },
+        }
         st.mtpInputDispatch(&cmd, &self.hidden, &m.h_input, 0, &m.h_input, 0, &self.layer(L, "nextn.enorm.weight").gpu_buffer, &self.layer(L, "nextn.hnorm.weight").gpu_buffer, &q.ehin, 1);
         {
             const saved = self.use_spec_btok;
@@ -4776,20 +4804,45 @@ pub const ForwardCuda = struct {
         // them for a request whose text lies outside those.
         const rows = m.draft_vocab.draftRows();
         if (self.lmq4 != null) {
-            self.lmQ4ArgmaxDispatch(&cmd, &self.norm_buf, &self.logits_buf, 1, rows, &self.argmax_buf);
+            self.lmQ4ArgmaxDispatch(&cmd, &self.norm_buf, &self.logits_buf, 1, rows, out);
         } else {
             self.lmHeadDispatchRows(&cmd, &head.gpu_buffer, head.info.type_, false, rows);
-            self.argmaxDispatchFromN(&cmd, &self.logits_buf, &self.argmax_buf, rows);
+            self.argmaxDispatchFromN(&cmd, &self.logits_buf, out, rows);
         }
-        // One sync: the token comes back in the same stream wait (on the
-        // R9700 this beats a sync and a separate copy after a draft and a
-        // verify, though not after a full decode step).
-        buffer.downloadAsync(self.ctx, &self.argmax_buf, std.mem.sliceAsBytes(self.host_tok[0..1]));
+        return cmd;
+    }
+
+    /// Queue drafts tokens[from + 1 .. n + 1] back to back: the first from
+    /// tokens[from] on the host, each later one from the previous draft's
+    /// argmax on the device, so the host waits once instead of once a draft.
+    /// Every draft runs; the caller cuts the list at an EOS. Returns false,
+    /// doing nothing, when the device cannot gather embedding rows.
+    fn q4MtpDraftChain(self: *ForwardCuda, tokens: *[mtp_max_verify]u32, from: u32, n: u32, pos: u32) !bool {
+        const gather = self.embedRowsGather() orelse return false;
+        const m = &self.mtp.?;
+        std.debug.assert(from < n and n < mtp_max_verify);
+        var ids: [mtp_max_verify]CudaBuffer = undefined;
+        var n_ids: u32 = 0;
+        defer for (ids[0..n_ids]) |*b| buffer.freeBuffer(b);
+        for (from + 1..n + 1) |k| {
+            ids[n_ids] = try buffer.aliasBuffer(&m.verify_tokens, k * @sizeOf(u32), @sizeOf(u32));
+            n_ids += 1;
+        }
+        var cmd: command.CudaCommand = undefined;
+        var k = from;
+        while (k < n) : (k += 1) {
+            const i = k - from;
+            const token: DraftToken = if (k == from) .{ .host = tokens[k] } else .{ .device = .{ .ids = &ids[i - 1], .gather = gather } };
+            cmd = try self.q4MtpDraftRecord(token, pos + k, &ids[i]);
+            if (k + 1 < n) self.submit(cmd);
+        }
+        if (self.host_preds.len == 0) self.host_preds = try buffer.allocHost(u32, mtp_max_verify);
+        buffer.downloadAsync(self.ctx, &m.verify_tokens, std.mem.sliceAsBytes(self.host_preds[0 .. n + 1]));
         cmd.commitAndWait();
         self.drainPending();
-        const tok = self.host_tok[0];
         try self.checkExecution();
-        return tok;
+        @memcpy(tokens[from + 1 .. n + 1], self.host_preds[from + 1 .. n + 1]);
+        return true;
     }
 
     /// Run `tokens` through the target at `pos`, recording the recurrent
@@ -5109,7 +5162,13 @@ pub const ForwardCuda = struct {
                 self.copyDispatch(&cmd, &q.pending, &m.h_input, width);
                 self.submit(cmd);
             }
-            while (n_drafted < n_limit) {
+            if (n_limit - n_drafted >= 2 and draftChainOn() and try self.q4MtpDraftChain(&tokens, n_drafted, n_limit, pos)) {
+                // The drafts after an EOS ran but are never verified.
+                while (n_drafted < n_limit) {
+                    n_drafted += 1;
+                    if (tokens[n_drafted] == eos_id) break;
+                }
+            } else while (n_drafted < n_limit) {
                 const draft = try self.q4MtpDraft(tokens[n_drafted], pos + n_drafted);
                 n_drafted += 1;
                 tokens[n_drafted] = draft;
@@ -10320,6 +10379,13 @@ fn q4kBtokV2On() bool {
 /// with the same bits. ZINC_MTP_CATCHUP_SPLIT=0 keeps the single launch.
 fn catchupSplitOn() bool {
     return envFlag("ZINC_MTP_CATCHUP_SPLIT", true);
+}
+
+/// Queue an MTP cycle's drafts back to back, each embedding the previous
+/// draft's argmax on the device, and wait once. ZINC_MTP_DRAFT_CHAIN=0 waits
+/// after every draft, as it does for the other models' MTP heads.
+fn draftChainOn() bool {
+    return envFlag("ZINC_MTP_DRAFT_CHAIN", true);
 }
 
 fn envFlag(name: []const u8, default: bool) bool {
