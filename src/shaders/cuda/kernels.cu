@@ -16235,24 +16235,16 @@ struct QwenQkvPush {
     unsigned head_dim; float eps; unsigned rope_dim;
     unsigned n_head; unsigned n_kv_head; unsigned position; unsigned kv_offset;
 };
-extern "C" __global__ void qwen_norm_rope_qkv(
+// One token's heads, from that token's rows of qfull, k_in and v_in, into its
+// rows of q_out and gate_out and the cache at kv_offset. sh: hd floats.
+__device__ __forceinline__ void zinc_qwen_norm_rope_qkv(
     const float* qfull, const float* k_in, const float* v_in,
     const float* wq, const float* wk, const float* inv_freq,
     float* q_out, float* gate_out, float* k_out, float* v_out,
-    QwenQkvPush pc ZINC_DYN_SMEM_PARAM)
+    const QwenQkvPush pc, float* sh)
 {
-    const unsigned token = blockIdx.y;
-    const unsigned kv_dim = pc.n_kv_head * pc.head_dim;
-    qfull += (size_t)token * 2u * pc.n_head * pc.head_dim;
-    k_in += (size_t)token * kv_dim;
-    v_in += (size_t)token * kv_dim;
-    q_out += (size_t)token * pc.n_head * pc.head_dim;
-    gate_out += (size_t)token * pc.n_head * pc.head_dim;
-    pc.position += token;
-    pc.kv_offset += token * kv_dim;
     unsigned bx = blockIdx.x;
     unsigned hd = pc.head_dim;
-    ZINC_DYN_SMEM(float, sh); // hd normalized values (Q/K rope staging)
 
     const float* xt;
     float* yt;
@@ -16307,6 +16299,24 @@ extern "C" __global__ void qwen_norm_rope_qkv(
     for (unsigned i = pc.rope_dim + threadIdx.x; i < hd; i += blockDim.x)
         yt[i] = sh[i];
 }
+extern "C" __global__ void qwen_norm_rope_qkv(
+    const float* qfull, const float* k_in, const float* v_in,
+    const float* wq, const float* wk, const float* inv_freq,
+    float* q_out, float* gate_out, float* k_out, float* v_out,
+    QwenQkvPush pc ZINC_DYN_SMEM_PARAM)
+{
+    const unsigned token = blockIdx.y;
+    const unsigned kv_dim = pc.n_kv_head * pc.head_dim;
+    qfull += (size_t)token * 2u * pc.n_head * pc.head_dim;
+    k_in += (size_t)token * kv_dim;
+    v_in += (size_t)token * kv_dim;
+    q_out += (size_t)token * pc.n_head * pc.head_dim;
+    gate_out += (size_t)token * pc.n_head * pc.head_dim;
+    pc.position += token;
+    pc.kv_offset += token * kv_dim;
+    ZINC_DYN_SMEM(float, sh); // hd normalized values (Q/K rope staging)
+    zinc_qwen_norm_rope_qkv(qfull, k_in, v_in, wq, wk, inv_freq, q_out, gate_out, k_out, v_out, pc, sh);
+}
 
 // ---- qwen_norm_rope_qkv_q8 (decode and verify attn front-end, Q8 cache) -----
 // qwen_norm_rope_qkv for the Q8 cache: one launch in place of deinterleave_qgate,
@@ -16320,18 +16330,19 @@ extern "C" __global__ void qwen_norm_rope_qkv(
 // block 256, dynamic shared head_dim floats. Row t is position + t, read from
 // row t of qfull, k and v. head_dim % 32 == 0 (as the Q8 cache requires).
 struct QwenQkvQ8Push { unsigned head_dim; float eps; unsigned rope_dim; unsigned n_head; unsigned n_kv_head; unsigned position; };
-extern "C" __global__ __launch_bounds__(256) void qwen_norm_rope_qkv_q8(
+// One token's heads at `position`, from that token's rows of qfull, k and v
+// (`token` rows in), into its rows of q_out and gate_out and the caches kd and
+// vd. sh: hd floats.
+__device__ __forceinline__ void zinc_qwen_norm_rope_qkv_q8(
     const float* qfull, float* k, const float* v,
     const float* wq, const float* wk, const float* inv_freq,
     float* q_out, float* gate_out, ZincKvQ8* kd, ZincKvQ8* vd,
-    QwenQkvQ8Push pc ZINC_DYN_SMEM_PARAM)
+    const QwenQkvQ8Push pc, const unsigned token, const unsigned position, float* sh)
 {
-    const unsigned token = blockIdx.y, hd = pc.head_dim, kv_dim = pc.n_kv_head * hd;
-    const unsigned position = pc.position + token;
+    const unsigned hd = pc.head_dim, kv_dim = pc.n_kv_head * hd;
     // This position's first Q8 block in either cache.
     const size_t cache_row = (size_t)position * (kv_dim / 32u);
     const unsigned warp = threadIdx.x / 32u, warps = blockDim.x / 32u;
-    ZINC_DYN_SMEM(float, sh); // hd normalized, then rotated, values
 
     unsigned bx = blockIdx.x;
     const float* xt;
@@ -16398,6 +16409,56 @@ extern "C" __global__ __launch_bounds__(256) void qwen_norm_rope_qkv_q8(
         for (unsigned g = warp; g < hd / 32u; g += warps)
             zinc_kv_quantize(sh + g * 32u, ko + g);
     }
+}
+extern "C" __global__ __launch_bounds__(256) void qwen_norm_rope_qkv_q8(
+    const float* qfull, float* k, const float* v,
+    const float* wq, const float* wk, const float* inv_freq,
+    float* q_out, float* gate_out, ZincKvQ8* kd, ZincKvQ8* vd,
+    QwenQkvQ8Push pc ZINC_DYN_SMEM_PARAM)
+{
+    ZINC_DYN_SMEM(float, sh); // hd normalized, then rotated, values
+    zinc_qwen_norm_rope_qkv_q8(qfull, k, v, wq, wk, inv_freq, q_out, gate_out, kd, vd, pc, blockIdx.y, pc.position + blockIdx.y, sh);
+}
+
+// ---- qwen_norm_rope_qkv_rows / _q8_rows (Qwen4 slot rows' front-end) ---------
+// The front-end of a pass's rows, each at its own position on its own slot,
+// in one launch. Entry i = blockIdx.y of the table is row t.row[i] of qfull,
+// k(_in), v(_in), q_out and gate_out, at t.pos[i], writing the cache of slot
+// t.slot[i], kv_stride bytes from the previous one. Each block runs its
+// one-row kernel's body on that row, so a row computes what decode's launch
+// for it does. grid = (n_head + 2 * n_kv_head, t.n), block 256, dynamic
+// shared head_dim floats. The rows' positions within one slot differ, so
+// every K and V write is disjoint.
+struct QwenQkvRowsPush { QwenQkvPush pc; unsigned kv_stride; ZincSlotRows t; };
+extern "C" __global__ void qwen_norm_rope_qkv_rows(
+    const float* qfull, const float* k_in, const float* v_in,
+    const float* wq, const float* wk, const float* inv_freq,
+    float* q_out, float* gate_out, float* k_out, float* v_out,
+    QwenQkvRowsPush p ZINC_DYN_SMEM_PARAM)
+{
+    const unsigned i = blockIdx.y, r = p.t.row[i];
+    const unsigned q_dim = p.pc.n_head * p.pc.head_dim, kv_dim = p.pc.n_kv_head * p.pc.head_dim;
+    const size_t slot_bytes = (size_t)p.t.slot[i] * p.kv_stride;
+    QwenQkvPush pc = p.pc;
+    pc.position = p.t.pos[i];
+    pc.kv_offset = p.t.pos[i] * kv_dim;
+    ZINC_DYN_SMEM(float, sh);
+    zinc_qwen_norm_rope_qkv(qfull + (size_t)r * 2u * q_dim, k_in + (size_t)r * kv_dim, v_in + (size_t)r * kv_dim, wq, wk, inv_freq,
+                            q_out + (size_t)r * q_dim, gate_out + (size_t)r * q_dim,
+                            (float*)((char*)k_out + slot_bytes), (float*)((char*)v_out + slot_bytes), pc, sh);
+}
+struct QwenQkvQ8RowsPush { QwenQkvQ8Push pc; unsigned kv_stride; ZincSlotRows t; };
+extern "C" __global__ __launch_bounds__(256) void qwen_norm_rope_qkv_q8_rows(
+    const float* qfull, float* k, const float* v,
+    const float* wq, const float* wk, const float* inv_freq,
+    float* q_out, float* gate_out, ZincKvQ8* kd, ZincKvQ8* vd,
+    QwenQkvQ8RowsPush p ZINC_DYN_SMEM_PARAM)
+{
+    const unsigned i = blockIdx.y;
+    const size_t slot_bytes = (size_t)p.t.slot[i] * p.kv_stride;
+    ZINC_DYN_SMEM(float, sh);
+    zinc_qwen_norm_rope_qkv_q8(qfull, k, v, wq, wk, inv_freq, q_out, gate_out,
+                               (ZincKvQ8*)((char*)kd + slot_bytes), (ZincKvQ8*)((char*)vd + slot_bytes), p.pc, p.t.row[i], p.t.pos[i], sh);
 }
 
 // ---- qwen_norm_rope_qkv_seq (Effort 28 4c-2: batched DECODE attn front-end) --
