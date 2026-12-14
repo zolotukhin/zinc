@@ -16,6 +16,9 @@
 // kernels without _tr must match the reference's as well. Then it times the
 // reference's B-token kernels against the _tr ones on Qwen4's shapes,
 // alternating them, with the weights cycled over copies past 160 MB.
+// The eight-token kernels over activations in LDS (dmmv_q8_0_btok8_r4x4,
+// dmmv_multi4_btok8_x4; ZINC_BTOK_LDS) are checked the same way at B = 8
+// and timed against the reference's and the _tr four-row kernels.
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -202,8 +205,10 @@ static size_t m4_words(const M4Case *c, unsigned B) {
     for (int s = 0; s < 4; s++) n += (size_t)B * c->rows[s] + GUARD;
     return n;
 }
-// one_token: dmmv_multi4 per token (grid sum(rows)); else grid sum(rows) / 4.
-static double run_m4(Build *b, CudaPipe *p, int one_token, const M4Case *c, unsigned B, const float *x, unsigned *out, unsigned calls) {
+// one_token: dmmv_multi4 per token (grid sum(rows)); else `groups` groups of
+// four rows per block (grid ceil(sum(rows) / (4 * groups)), 64 * groups threads).
+static double run_m4(Build *b, CudaPipe *p, int one_token, unsigned groups, const M4Case *c, unsigned B, const float *x, unsigned *out,
+                     unsigned calls) {
     size_t yn[4], total = m4_words(c, B), wsum = 0, off = 0;
     for (int s = 0; s < 4; s++) { yn[s] = (size_t)B * c->rows[s] + GUARD; wsum += c->wb[s]; }
     unsigned *init = host(total * 4);
@@ -232,7 +237,7 @@ static double run_m4(Build *b, CudaPipe *p, int one_token, const M4Case *c, unsi
         }
     } else {
         CudaBuf *bufs[] = {w[0][0], w[0][1], w[0][2], w[0][3], bx, y[0], y[1], y[2], y[3]};
-        us = launch(b, p, rows / 4, 1, 64, bufs, 9, w, nw, 4, &mp, sizeof mp, calls);
+        us = launch(b, p, (rows / 4 + groups - 1) / groups, 1, 64 * groups, bufs, 9, w, nw, 4, &mp, sizeof mp, calls);
         if (out) {
             off = 0;
             for (int s = 0; s < 4; s++) { cuda_download(b->ctx, y[s], out + off, yn[s] * 4); off += yn[s]; }
@@ -333,6 +338,14 @@ int main(int argc, char **argv) {
                 snprintf(what, sizeof what, "this tree's %s M=%u K=%u", base, c->M, c->K);
                 same(want, got, n, what);
             }
+            if (B == 8) {
+                run_mv(&cur, pipe_of(&cur, "dmmv_q8_0_btok8_r4x4"), (c->M + 15) / 16, 1, 256, c, B, x, y0, got, 1);
+                snprintf(what, sizeof what, "dmmv_q8_0_btok8_r4x4 M=%u K=%u against dmmv_q8_0_fast", c->M, c->K);
+                same(one, got, n, what);
+                run_mv(&ref, pipe_of(&ref, "dmmv_q8_0_btok8_r4"), (c->M + 3) / 4, 1, 64, c, B, x, y0, want, 1);
+                snprintf(what, sizeof what, "dmmv_q8_0_btok8_r4x4 M=%u K=%u against the reference's r4", c->M, c->K);
+                same(want, got, n, what);
+            }
             free(x); free(y0); free(one); free(got); free(want);
         }
         for (unsigned i = 0; i < N(bc); i++) {
@@ -363,19 +376,27 @@ int main(int argc, char **argv) {
             float *x = acts((size_t)B * c->K);
             const size_t n = m4_words(c, B);
             unsigned *one = host(n * 4), *got = host(n * 4), *want = host(n * 4);
-            run_m4(&ref, m1, 1, c, B, x, one, 1);
+            run_m4(&ref, m1, 1, 1, c, B, x, one, 1);
             name_of(nm, sizeof nm, "dmmv_multi4_btok", B, "_tr", "btok_tr1_m4");
-            run_m4(&cur, pipe_of(&cur, nm), 0, c, B, x, got, 1);
+            run_m4(&cur, pipe_of(&cur, nm), 0, 1, c, B, x, got, 1);
             snprintf(what, sizeof what, "%s case %u against dmmv_multi4", nm, i);
             same(one, got, n, what);
             if (B > 1) {
                 char base[96];
                 name_of(base, sizeof base, "dmmv_multi4_btok", B, "", "");
-                run_m4(&ref, pipe_of(&ref, base), 0, c, B, x, want, 1);
+                run_m4(&ref, pipe_of(&ref, base), 0, 1, c, B, x, want, 1);
                 snprintf(what, sizeof what, "%s case %u against the reference's", nm, i);
                 same(want, got, n, what);
-                run_m4(&cur, pipe_of(&cur, base), 0, c, B, x, got, 1);
+                run_m4(&cur, pipe_of(&cur, base), 0, 1, c, B, x, got, 1);
                 snprintf(what, sizeof what, "this tree's %s case %u", base, i);
+                same(want, got, n, what);
+            }
+            if (B == 8) {
+                run_m4(&cur, pipe_of(&cur, "dmmv_multi4_btok8_x4"), 0, 4, c, B, x, got, 1);
+                snprintf(what, sizeof what, "dmmv_multi4_btok8_x4 case %u against dmmv_multi4", i);
+                same(one, got, n, what);
+                run_m4(&ref, pipe_of(&ref, "dmmv_multi4_btok8"), 0, 1, c, B, x, want, 1);
+                snprintf(what, sizeof what, "dmmv_multi4_btok8_x4 case %u against the reference's", i);
                 same(want, got, n, what);
             }
             free(x); free(one); free(got); free(want);
@@ -437,7 +458,7 @@ int main(int argc, char **argv) {
             CudaPipe *pr = pipe_of(&ref, base), *pt = pipe_of(&cur, nm);
             double a = 1e30, t = 1e30;
             for (int r = 0; r < 2; r++) {
-                const double ar = run_m4(&ref, pr, 0, &mc[0], B, x, NULL, calls), tr = run_m4(&cur, pt, 0, &mc[0], B, x, NULL, calls);
+                const double ar = run_m4(&ref, pr, 0, 1, &mc[0], B, x, NULL, calls), tr = run_m4(&cur, pt, 0, 1, &mc[0], B, x, NULL, calls);
                 if (ar < a) a = ar;
                 if (tr < t) t = tr;
             }
@@ -460,6 +481,39 @@ int main(int argc, char **argv) {
         }
         printf("\n");
         fflush(stdout);
+        free(x); free(y0);
+    }
+    {
+        // Eight tokens: reference four-row -> _tr four-row -> LDS, alternating.
+        const unsigned B = 8;
+        float *x = acts((size_t)B * 8192), *y0 = acts((size_t)B * 8192);
+        printf("B=8 LDS (reference -> _tr -> LDS)");
+        for (unsigned k = 0; k < 2; k++) {
+            const MvCase *c = &qc[k];
+            CudaPipe *pr = pipe_of(&ref, "dmmv_q8_0_btok8_r4"), *pt = pipe_of(&cur, "dmmv_q8_0_btok8_r4_tr"), *pl = pipe_of(&cur, "dmmv_q8_0_btok8_r4x4");
+            double a = 1e30, t = 1e30, l = 1e30;
+            for (int r = 0; r < 2; r++) {
+                const double ar = run_mv(&ref, pr, (c->M + 3) / 4, 1, 64, c, B, x, y0, NULL, calls);
+                const double tr = run_mv(&cur, pt, (c->M + 3) / 4, 1, 64, c, B, x, y0, NULL, calls);
+                const double lr = run_mv(&cur, pl, (c->M + 15) / 16, 1, 256, c, B, x, y0, NULL, calls);
+                if (ar < a) a = ar;
+                if (tr < t) t = tr;
+                if (lr < l) l = lr;
+            }
+            printf(" | q8r4 %ux%u %.1f->%.1f->%.1f", c->M, c->K, a, t, l);
+        }
+        {
+            CudaPipe *pr = pipe_of(&ref, "dmmv_multi4_btok8"), *pt = pipe_of(&cur, "dmmv_multi4_btok8_tr"), *pl = pipe_of(&cur, "dmmv_multi4_btok8_x4");
+            double a = 1e30, t = 1e30, l = 1e30;
+            for (int r = 0; r < 2; r++) {
+                const double ar = run_m4(&ref, pr, 0, 1, &mc[0], B, x, NULL, calls), tr = run_m4(&cur, pt, 0, 1, &mc[0], B, x, NULL, calls);
+                const double lr = run_m4(&cur, pl, 0, 4, &mc[0], B, x, NULL, calls);
+                if (ar < a) a = ar;
+                if (tr < t) t = tr;
+                if (lr < l) l = lr;
+            }
+            printf(" | multi4 %.1f->%.1f->%.1f\n", a, t, l);
+        }
         free(x); free(y0);
     }
     return 0;

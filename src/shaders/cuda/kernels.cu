@@ -6486,6 +6486,187 @@ ZINC_MULTI4_BTOK_TR(7)
 ZINC_MULTI4_BTOK_TR(8)
 #undef ZINC_MULTI4_BTOK_TR
 
+// ---- Eight tokens: four groups of four rows over activations in LDS ---------
+// At eight tokens the four-row kernels above wait on their activation loads:
+// each thread reads all eight tokens' activations from cache for every Q8_0
+// block. These kernels give a block four 64-thread groups of four rows (16
+// rows) and stage each 64-block span of the activations in LDS once, four
+// tokens at a time with coalesced loads, for all 16 rows. Each thread keeps
+// its blocks, their arithmetic and order (j = 0..7 within a block), and its
+// group reduces its sums by zinc_warp_sums and adds the two waves, so every
+// output is bit-identical to dmmv_q8_0_btok8_r4's and dmmv_multi4_btok8's.
+// The R9700 measured them faster at eight tokens only.
+constexpr int kZincBtokTileTokens = 4;
+// Float4 j of block b at b*8 + (j ^ ((b >> 1) & 7)): a wave reading one j,
+// one block per lane, touches 16 distinct 16-byte bank groups per half wave.
+__device__ __forceinline__ unsigned zinc_btok_slot(unsigned blk, unsigned j) { return blk * 8u + (j ^ ((blk >> 1) & 7u)); }
+// Stage tokens t0.. (those < B) of blocks base..base+63 (those < bpr): NT threads.
+template<int B, int NT>
+__device__ __forceinline__ void zinc_btok_stage(float4* tile, const float* x, unsigned K, unsigned bpr, unsigned base, int t0) {
+    const unsigned n = min(bpr - base, 64u) * 8u;
+    #pragma unroll
+    for (int tt = 0; tt < kZincBtokTileTokens; tt++) {
+        if (t0 + tt < B) {
+            const float4* src = (const float4*)(x + (size_t)(t0 + tt) * K) + (size_t)base * 8u;
+            for (unsigned i = threadIdx.x; i < n; i += (unsigned)NT) tile[tt * 512 + zinc_btok_slot(i >> 3, i & 7u)] = src[i];
+        }
+    }
+}
+// One thread's Q8_0 block of R rows against the staged tokens, in
+// dmmv_q8_0_fast's per-block order.
+template<int B, int R>
+__device__ __forceinline__ void zinc_btok_q8_acc(float (&sum)[R][B], const float4* tile, const float (&d)[R],
+                                                 const signed char* const (&qs)[R], unsigned blk, int t0) {
+    #pragma unroll
+    for (unsigned j = 0; j < 8u; j++) {
+        float q[R][4];
+        #pragma unroll
+        for (int r = 0; r < R; r++) {
+            q[r][0] = (float)qs[r][j * 4]; q[r][1] = (float)qs[r][j * 4 + 1];
+            q[r][2] = (float)qs[r][j * 4 + 2]; q[r][3] = (float)qs[r][j * 4 + 3];
+        }
+        #pragma unroll
+        for (int tt = 0; tt < kZincBtokTileTokens; tt++) {
+            if (t0 + tt < B) {
+                const float4 xx = tile[tt * 512 + zinc_btok_slot(blk, j)];
+                #pragma unroll
+                for (int r = 0; r < R; r++)
+                    sum[r][t0 + tt] += d[r] * (q[r][0] * xx.x + q[r][1] * xx.y + q[r][2] * xx.z + q[r][3] * xx.w);
+            }
+        }
+    }
+}
+
+// dmmv_q8_0_btok<B>_r4's job; grid = ceil(M / 16), block = 256.
+template<int B>
+__device__ __forceinline__ void dmmv_q8_0_btok_r4x4_impl(const unsigned char* a, const float* x, float* y, DmmvPush pc) {
+    constexpr int R = 4, G = 4;
+    __shared__ float4 tile[kZincBtokTileTokens * 512];
+    const unsigned g = threadIdx.x >> 6, tid = threadIdx.x & 63u;
+    const unsigned row0 = (blockIdx.x * (unsigned)G + g) * (unsigned)R;
+    const unsigned bpr = pc.K >> 5;
+    const float* xb = x + (pc.x_offset >> 2);
+    const unsigned char* arow[R];
+    #pragma unroll
+    for (int r = 0; r < R; r++) arow[r] = a + pc.a_offset + (size_t)min(row0 + (unsigned)r, pc.M - 1u) * bpr * 34u;
+    float sum[R][B];
+    #pragma unroll
+    for (int r = 0; r < R; r++) {
+        #pragma unroll
+        for (int t = 0; t < B; t++) sum[r][t] = 0.0f;
+    }
+    for (unsigned base = 0; base < bpr; base += 64u) {
+        const unsigned bi = base + tid;
+        float d[R];
+        const signed char* qs[R];
+        #pragma unroll
+        for (int r = 0; r < R; r++) {
+            const unsigned char* blk = arow[r] + (size_t)min(bi, bpr - 1u) * 34u;
+            d[r] = zinc_half_to_float((unsigned short)((unsigned)blk[0] | ((unsigned)blk[1] << 8)));
+            qs[r] = (const signed char*)(blk + 2);
+        }
+        #pragma unroll
+        for (int t0 = 0; t0 < B; t0 += kZincBtokTileTokens) {
+            if (base > 0u || t0 > 0) __syncthreads();
+            zinc_btok_stage<B, 64 * G>(tile, xb, pc.K, bpr, base, t0);
+            __syncthreads();
+            if (bi < bpr) zinc_btok_q8_acc<B, R>(sum, tile, d, qs, tid, t0);
+        }
+    }
+    __syncthreads();
+    float (*sh)[2][R * B] = (float (*)[2][R * B])tile;
+    zinc_warp_sums_store<R * B>(&sum[0][0], sh[g][tid >> 5], tid & 31u);
+    __syncthreads();
+    if (tid < (unsigned)(R * B)) {
+        const unsigned r = tid / (unsigned)B, t = tid % (unsigned)B, row = row0 + r;
+        if (row < pc.M) {
+            const float v = sh[g][0][tid] + sh[g][1][tid];
+            const unsigned yi = (pc.y_offset >> 2) + t * pc.M + row;
+            if (pc.acc_mode != 0u) y[yi] += v; else y[yi] = v;
+        }
+    }
+}
+extern "C" __global__ void __launch_bounds__(256) dmmv_q8_0_btok8_r4x4(const unsigned char* a, const float* x, float* y, DmmvPush pc) {
+    dmmv_q8_0_btok_r4x4_impl<8>(a, x, y, pc);
+}
+
+// dmmv_multi4_btok<B>'s job; each group finds its own segment, and BF16
+// segments read x directly, as there. grid = ceil(sum(rows) / 16), block = 256.
+template<int B>
+__device__ __forceinline__ void dmmv_multi4_btok_x4_impl(const unsigned char* w0, const unsigned char* w1, const unsigned char* w2,
+                                                         const unsigned char* w3, const float* x, float* y0, float* y1, float* y2,
+                                                         float* y3, DmmvMultiPush pc) {
+    constexpr int R = 4, G = 4;
+    __shared__ float4 tile[kZincBtokTileTokens * 512];
+    const unsigned g = threadIdx.x >> 6, tid = threadIdx.x & 63u;
+    unsigned row0 = (blockIdx.x * (unsigned)G + g) * (unsigned)R, s = 0;
+    while (s < 4u && row0 >= pc.rows[s]) { row0 -= pc.rows[s]; ++s; }
+    // A group past the last segment still joins the block's barriers.
+    const bool live = s < 4u;
+    const unsigned sv = live ? s : 0u;
+    const unsigned char* w = sv == 0u ? w0 : sv == 1u ? w1 : sv == 2u ? w2 : w3;
+    float* y = sv == 0u ? y0 : sv == 1u ? y1 : sv == 2u ? y2 : y3;
+    const unsigned M = pc.rows[sv];
+    const bool q8 = live && pc.types[sv] == 0u;
+    float sum[R][B];
+    #pragma unroll
+    for (int r = 0; r < R; r++) {
+        #pragma unroll
+        for (int t = 0; t < B; t++) sum[r][t] = 0.0f;
+    }
+    const unsigned bpr = pc.K >> 5;
+    for (unsigned base = 0; base < bpr; base += 64u) {
+        const unsigned bi = base + tid;
+        const bool on = q8 && bi < bpr;
+        float d[R];
+        const signed char* qs[R];
+        #pragma unroll
+        for (int r = 0; r < R; r++) {
+            const unsigned char* blk = w + ((size_t)(row0 + (unsigned)r) * bpr + bi) * 34u;
+            d[r] = on ? zinc_half_to_float((unsigned short)((unsigned)blk[0] | ((unsigned)blk[1] << 8))) : 0.0f;
+            qs[r] = (const signed char*)(blk + 2);
+        }
+        #pragma unroll
+        for (int t0 = 0; t0 < B; t0 += kZincBtokTileTokens) {
+            if (base > 0u || t0 > 0) __syncthreads();
+            zinc_btok_stage<B, 64 * G>(tile, x, pc.K, bpr, base, t0);
+            __syncthreads();
+            if (on) zinc_btok_q8_acc<B, R>(sum, tile, d, qs, tid, t0);
+        }
+    }
+    if (live && !q8) {
+        for (unsigned k = tid; k < (pc.K >> 3); k += 64u) {
+            uint4 q[R];
+            #pragma unroll
+            for (int r = 0; r < R; r++) q[r] = ((const uint4*)(w + (size_t)(row0 + (unsigned)r) * pc.K * 2u))[k];
+            #pragma unroll
+            for (int t = 0; t < B; t++) {
+                const float4* x4 = (const float4*)(x + (size_t)t * pc.K);
+                const float4 a = x4[2u * k];
+                const float4 b = x4[2u * k + 1u];
+                #pragma unroll
+                for (int r = 0; r < R; r++)
+                    sum[r][t] += __uint_as_float(q[r].x << 16) * a.x + __uint_as_float(q[r].x & 0xffff0000u) * a.y +
+                                 __uint_as_float(q[r].y << 16) * a.z + __uint_as_float(q[r].y & 0xffff0000u) * a.w +
+                                 __uint_as_float(q[r].z << 16) * b.x + __uint_as_float(q[r].z & 0xffff0000u) * b.y +
+                                 __uint_as_float(q[r].w << 16) * b.z + __uint_as_float(q[r].w & 0xffff0000u) * b.w;
+            }
+        }
+    }
+    __syncthreads();
+    float (*sh)[2][R * B] = (float (*)[2][R * B])tile;
+    zinc_warp_sums_store<R * B>(&sum[0][0], sh[g][tid >> 5], tid & 31u);
+    __syncthreads();
+    if (live && tid < (unsigned)(R * B)) {
+        const unsigned r = tid / (unsigned)B, t = tid % (unsigned)B;
+        y[(size_t)t * M + row0 + r] = sh[g][0][tid] + sh[g][1][tid];
+    }
+}
+extern "C" __global__ void __launch_bounds__(256) dmmv_multi4_btok8_x4(const unsigned char* w0, const unsigned char* w1,
+    const unsigned char* w2, const unsigned char* w3, const float* x, float* y0, float* y1, float* y2, float* y3, DmmvMultiPush pc) {
+    dmmv_multi4_btok_x4_impl<8>(w0, w1, w2, w3, x, y0, y1, y2, y3, pc);
+}
+
 // ---- dmmv_q4k_fast_dual — fuse two same-input Q4_K matvecs into ONE launch ----
 // Both weights (a0,a1) share input x and inner dim K; outputs go to y0,y1. Grid
 // is M0+M1 blocks: block bx<M0 computes row bx of a0→y0, else row bx-M0 of a1→y1.

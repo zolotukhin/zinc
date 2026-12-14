@@ -595,6 +595,7 @@ const Pipelines = struct {
     dmmv_bf16: CudaPipeline, // BF16 weights (Qwen4 mixers and SSM beta/alpha)
     dmmv_bf16_btok: [7]CudaPipeline, // 2..8 tokens, bit-identical to dmmv_bf16
     dmmv_multi4_btok: [7]CudaPipeline, // 2..8 tokens, bit-identical to dmmv_multi4
+    dmmv_multi4_btok8_x4: CudaPipeline, // 8 tokens, 16 rows per block over activations in LDS (bit-identical)
     dmmv_f32_dual_btok2: CudaPipeline, // packed two-token SSM alpha/beta projection
     dmmv_f32_dual_btok3: CudaPipeline, // packed three-token SSM alpha/beta projection
     dmmv_f32_dual_btok4: CudaPipeline, // packed four-token SSM alpha/beta projection
@@ -649,6 +650,7 @@ const Pipelines = struct {
     dmmv_q5k_btok: [26]CudaPipeline, // Effort 28: Q5_K small-B token-batch matvec
     dmmv_q8_0_btok: [26]CudaPipeline, // Effort 28: Q8_0 small-B token-batch matvec
     dmmv_q8_0_btok_r4: [7]CudaPipeline, // 2..8 tokens, four rows per block (bit-identical)
+    dmmv_q8_0_btok8_r4x4: CudaPipeline, // 8 tokens, 16 rows per block over activations in LDS (bit-identical)
     rope: CudaPipeline,
     kv_cache_write: CudaPipeline,
     naive_attention: CudaPipeline,
@@ -1726,6 +1728,11 @@ pub const ForwardCuda = struct {
     use_ssm_prefetch: bool = true,
     use_rocm_rms_q8: bool = false,
     lightweight_rocm_commands: bool = false,
+    /// Eight-token Q8_0 four-row and multi4 projections run 16 rows per block
+    /// over activations staged in LDS (dmmv_q8_0_btok8_r4x4,
+    /// dmmv_multi4_btok8_x4; bit-identical). ROCm; ZINC_BTOK_LDS=0 at init
+    /// keeps the four-row kernels.
+    use_btok_lds: bool = false,
     // async decode command ring (dense path): commitAsync'd layer commands are
     // stashed here and freed after the tail commitAndWait drains the shared
     // CUstream. Defaults so the init literal need not list them.
@@ -2166,6 +2173,7 @@ pub const ForwardCuda = struct {
             pipes.dmmv_bf16_btok[i] = try init_guard.createPipeline(src.ptr, if (btok_tr) "dmmv_bf16_btok" ++ suf ++ "_tr" else "dmmv_bf16_btok" ++ suf);
             pipes.dmmv_multi4_btok[i] = try init_guard.createPipeline(src.ptr, if (btok_tr) "dmmv_multi4_btok" ++ suf ++ "_tr" else "dmmv_multi4_btok" ++ suf);
         }
+        pipes.dmmv_multi4_btok8_x4 = try init_guard.createPipeline(src.ptr, "dmmv_multi4_btok8_x4");
         pipes.dmmv_f32_dual_btok2 = try init_guard.createPipeline(src.ptr, "dmmv_f32_dual_btok2");
         pipes.dmmv_f32_dual_btok3 = try init_guard.createPipeline(src.ptr, "dmmv_f32_dual_btok3");
         pipes.dmmv_f32_dual_btok4 = try init_guard.createPipeline(src.ptr, "dmmv_f32_dual_btok4");
@@ -2402,6 +2410,7 @@ pub const ForwardCuda = struct {
         inline for (.{ "2", "3", "4", "5", "6", "7", "8" }, 0..) |suf, i| {
             pipes.dmmv_q8_0_btok_r4[i] = try init_guard.createPipeline(src.ptr, if (btok_tr) "dmmv_q8_0_btok" ++ suf ++ "_r4_tr" else "dmmv_q8_0_btok" ++ suf ++ "_r4");
         }
+        pipes.dmmv_q8_0_btok8_r4x4 = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_btok8_r4x4");
         log.info("nvrtc: compiled {d} kernel pipelines", .{193});
 
         const f4 = @sizeOf(f32);
@@ -2570,6 +2579,7 @@ pub const ForwardCuda = struct {
             // measured win across dense, hybrid, and MoE Qwen on the R9700; retain
             // an explicit `=0` fallback for diagnosis.
             self.lightweight_rocm_commands = envFlag("ZINC_ROCM_LIGHT_COMMANDS", true);
+            self.use_btok_lds = envFlag("ZINC_BTOK_LDS", true);
             self.cublas_min_t = 1;
         }
         self.use_qsa_rows = envFlag("ZINC_QSA_ROWS", true);
@@ -5700,7 +5710,10 @@ pub const ForwardCuda = struct {
         self.beginAct16Scope();
         if (multi_in_spec) {
             const mp = DmmvMultiPush{ .K = d.n_embd, .rows = .{ d.conv_channels, d.d_inner, d.dt_rank, d.dt_rank }, .types = .{ 0, 0, 1, 1 } };
-            cmd.dispatch(&self.pipes.dmmv_multi4_btok[T - 2], .{ (d.conv_channels + d.d_inner + 2 * d.dt_rank) / 4, 1, 1 }, .{ 64, 1, 1 }, &.{ &wqkv.gpu_buffer, &wz.gpu_buffer, &walpha.gpu_buffer, &wbeta.gpu_buffer, &b.norm, &b.qkv, &b.z, &b.alpha, &b.beta }, &mp, @sizeOf(DmmvMultiPush), 0);
+            const blocks4 = (d.conv_channels + d.d_inner + 2 * d.dt_rank) / 4;
+            const lds = T == 8 and self.use_btok_lds;
+            const pipe = if (lds) &self.pipes.dmmv_multi4_btok8_x4 else &self.pipes.dmmv_multi4_btok[T - 2];
+            cmd.dispatch(pipe, .{ if (lds) ceilDiv(blocks4, 4) else blocks4, 1, 1 }, .{ if (lds) 256 else 64, 1, 1 }, &.{ &wqkv.gpu_buffer, &wz.gpu_buffer, &walpha.gpu_buffer, &wbeta.gpu_buffer, &b.norm, &b.qkv, &b.z, &b.alpha, &b.beta }, &mp, @sizeOf(DmmvMultiPush), 0);
         } else if (use_spec_qkv_z_pair) {
             self.dmmvQ4PairQ8Spec(&cmd, &wqkv.gpu_buffer, &wz.gpu_buffer, &b.qkv, &b.z, d.conv_channels, d.d_inner, d.n_embd, T);
         } else {
@@ -6784,6 +6797,10 @@ pub const ForwardCuda = struct {
             // Four rows per block share each activation load once the grid
             // stays wide (bit-identical; ZINC_Q8_BTOK_ROWS=0 keeps one row).
             if (idx == 3 and T <= 8 and M >= 2048 and envFlag("ZINC_Q8_BTOK_ROWS", true)) {
+                if (T == 8 and self.use_btok_lds) {
+                    cmd.dispatch(&self.pipes.dmmv_q8_0_btok8_r4x4, .{ ceilDiv(M, 16), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(DmmvPush), 0);
+                    return;
+                }
                 cmd.dispatch(&self.pipes.dmmv_q8_0_btok_r4[T - 2], .{ ceilDiv(M, 4), 1, 1 }, .{ 64, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(DmmvPush), 0);
                 return;
             }
