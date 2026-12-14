@@ -1743,6 +1743,11 @@ pub const ForwardCuda = struct {
     /// Qwen4's slot rows' attention front-end in one launch
     /// (q4RowsFrontend); ZINC_QKV_ROWS=0 runs each row's alone.
     use_qkv_rows: bool = true,
+    /// Qwen4 decode reads its token back in the step's own stream wait (a
+    /// copy into the pinned host_tok queued behind the tail) instead of a
+    /// separate copy and sync after it; ZINC_TOK_ONE_SYNC=0 keeps those.
+    /// Read once at init.
+    use_tok_one_sync: bool = true,
     use_rocm_rms_q8: bool = false,
     lightweight_rocm_commands: bool = false,
     /// Eight-token Q8_0 four-row and multi4 projections run 16 rows per block
@@ -2609,6 +2614,7 @@ pub const ForwardCuda = struct {
         self.use_qkv_multi = envFlag("ZINC_QKV_MULTI", true);
         self.use_ssm_prefetch = envFlag("ZINC_SSM_PREFETCH", true);
         self.use_qkv_rows = envFlag("ZINC_QKV_ROWS", true);
+        self.use_tok_one_sync = envFlag("ZINC_TOK_ONE_SYNC", true);
 
         // GPU-side embed: enable only when token_embd.weight is Q4_K and the row
         // length is a whole number of 256-superblocks (always true for these
@@ -3618,6 +3624,12 @@ pub const ForwardCuda = struct {
             try self.lmQ4SampleDispatch(&cmd, &self.norm_buf, &self.logits_buf, 1, 0);
             self.queueSampleReadback(1);
         } else self.tailDispatch(&cmd, &out_norm.gpu_buffer, &lm_head.gpu_buffer, lm_head.info.type_);
+        // Qwen4: the token comes back in this wait. Its copy into the pinned
+        // host_tok is queued behind the tail, so no second copy and stream
+        // sync follow the wait (on the R9700: 32 us less host time after the
+        // wait, ~22 us more wait, ~18 us a token net).
+        const one_sync = sampler == null and self.q4 != null and self.use_tok_one_sync;
+        if (one_sync) buffer.downloadAsync(ctx, &self.argmax_buf, std.mem.sliceAsBytes(self.host_tok[0..1]));
         cmd.commitAndWait(); // drains the whole stream incl. the async layer ops
         self.drainPending(); // free the stashed async commands (completion guaranteed)
 
@@ -3628,7 +3640,7 @@ pub const ForwardCuda = struct {
             return sampled[0];
         }
         var tok: u32 = 0;
-        buffer.download(ctx, &self.argmax_buf, std.mem.asBytes(&tok));
+        if (one_sync) tok = self.host_tok[0] else buffer.download(ctx, &self.argmax_buf, std.mem.asBytes(&tok));
         try self.checkExecution();
         if (self.q4 != null and self.lmq4 != null and logitsHashOn())
             self.logLogitsHash(&self.norm_buf, &self.logits_buf, pos, if (self.q4_slots) |qs| qs.active else 0, 1, tok);
@@ -4892,8 +4904,8 @@ pub const ForwardCuda = struct {
     fn q4MtpDraft(self: *ForwardCuda, token: u32, pos: u32) !u32 {
         var cmd = try self.q4MtpDraftRecord(.{ .host = token }, pos, &self.argmax_buf);
         // One sync: the token comes back in the same stream wait (on the
-        // R9700 this beats a sync and a separate copy after a draft and a
-        // verify, though not after a full decode step).
+        // R9700 this beats a sync and a separate copy, after a draft, a
+        // verify and a full decode step alike).
         buffer.downloadAsync(self.ctx, &self.argmax_buf, std.mem.sliceAsBytes(self.host_tok[0..1]));
         cmd.commitAndWait();
         self.drainPending();
