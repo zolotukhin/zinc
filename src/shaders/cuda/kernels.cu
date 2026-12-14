@@ -16419,10 +16419,68 @@ extern "C" __global__ void qwen4_hc_up_mix_wmma() {}
 // group per output i, eight columns per lane, so rank must be 256. W_up is
 // Q8_0 (wtype 0) or BF16 (wtype 1). grid = (ceil(n/8), T), block = 256.
 struct Qwen4UpMixPush { unsigned n, hc, rank, stride, wtype; };
+
+// One lane's eight columns (from k0) of up-weight row `row`, loaded; and its
+// part of that row's dot with act. qwen4_hc_up_mix loads four streams' rows
+// before using any, the first four before it computes act, so a warp waits on
+// memory about once instead of once per row; each row's arithmetic is the
+// same. (qwen4_hc_up_mix_tok<B> keeps one row at a time: with B tokens'
+// activations live, the same loads measured slower from B = 4.)
+struct ZincUpMixRow { uint4 b; float d, q[8]; };
+__device__ __forceinline__ ZincUpMixRow zinc_up_mix_load(const unsigned char* w, Qwen4UpMixPush pc, size_t row, unsigned k0) {
+    ZincUpMixRow r;
+    if (pc.wtype == 1u) {
+        r.b = *(const uint4*)(w + row * pc.rank * 2u + k0 * 2u);
+    } else {
+        const unsigned char* blk = w + row * (pc.rank / 32u) * 34u + (k0 >> 5) * 34u;
+        r.d = zinc_half_to_float(*(const unsigned short*)blk);
+        const signed char* qs = (const signed char*)(blk + 2u + (k0 & 31u));
+#pragma unroll
+        for (unsigned k = 0; k < 8u; ++k) r.q[k] = (float)qs[k];
+    }
+    return r;
+}
+__device__ __forceinline__ float zinc_up_mix_dot(const ZincUpMixRow& r, unsigned wtype, const float* a) {
+    float dot = 0.0f;
+    if (wtype == 1u) {
+        const unsigned u[4] = {r.b.x, r.b.y, r.b.z, r.b.w};
+#pragma unroll
+        for (unsigned k = 0; k < 4u; ++k)
+            dot += __uint_as_float(u[k] << 16) * a[2u * k] + __uint_as_float(u[k] & 0xffff0000u) * a[2u * k + 1u];
+    } else {
+#pragma unroll
+        for (unsigned k = 0; k < 8u; ++k) dot += r.q[k] * a[k];
+        {
+            // Unfused: hipRTC would otherwise fold the scale into the
+            // reduction's first add.
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+            dot *= r.d;
+        }
+    }
+    return dot;
+}
+
 extern "C" __global__ void qwen4_hc_up_mix(const unsigned char* w, float* lo, const float* xn, float* mixed, float* acc,
                                            Qwen4UpMixPush pc) {
     __shared__ float act[256];
     const size_t t = blockIdx.y;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned i = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const unsigned k0 = lane * 8u;
+    const float* xr = xn + t * pc.hc * pc.n;
+    // The first four streams' rows do not depend on act: they load while
+    // act is computed.
+    const bool early = i < pc.n && pc.hc >= 4u;
+    ZincUpMixRow r[4];
+    float x[4];
+    if (early)
+#pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) {
+            r[j] = zinc_up_mix_load(w, pc, (size_t)j * pc.n + i, k0);
+            x[j] = xr[(size_t)j * pc.n + i];
+        }
     for (unsigned j = threadIdx.x; j < pc.rank; j += blockDim.x) {
         const float v = lo[t * pc.stride + j] * (1.0f / (float)pc.hc);
         act[j] = v / (1.0f + expf(-v));
@@ -16431,33 +16489,28 @@ extern "C" __global__ void qwen4_hc_up_mix(const unsigned char* w, float* lo, co
         for (unsigned j = pc.rank + threadIdx.x; j < pc.stride; j += blockDim.x)
             lo[t * pc.stride + j] *= 1.0f / (float)pc.hc;
     __syncthreads();
-    const unsigned lane = threadIdx.x & 31u;
-    const unsigned i = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (i >= pc.n) return;
-    const unsigned k0 = lane * 8u;
     float a[8];
 #pragma unroll
     for (unsigned k = 0; k < 8u; ++k) a[k] = act[k0 + k];
-    const float* xr = xn + t * pc.hc * pc.n;
     float sum = 0.0f;
-    for (unsigned s = 0; s < pc.hc; ++s) {
-        const size_t row = (size_t)s * pc.n + i;
-        float dot = 0.0f;
-        if (pc.wtype == 1u) {
-            const uint4 q = *(const uint4*)(w + row * pc.rank * 2u + k0 * 2u);
-            const unsigned u[4] = {q.x, q.y, q.z, q.w};
+    unsigned s = 0u;
+    for (; s + 4u <= pc.hc; s += 4u) {
+        if (s > 0u)
 #pragma unroll
-            for (unsigned k = 0; k < 4u; ++k)
-                dot += __uint_as_float(u[k] << 16) * a[2u * k] + __uint_as_float(u[k] & 0xffff0000u) * a[2u * k + 1u];
-        } else {
-            const unsigned char* blk = w + row * (pc.rank / 32u) * 34u + (k0 >> 5) * 34u;
-            const float d = zinc_half_to_float(*(const unsigned short*)blk);
-            const signed char* qs = (const signed char*)(blk + 2u + (k0 & 31u));
+            for (unsigned j = 0; j < 4u; ++j) {
+                r[j] = zinc_up_mix_load(w, pc, (size_t)(s + j) * pc.n + i, k0);
+                x[j] = xr[(size_t)(s + j) * pc.n + i];
+            }
 #pragma unroll
-            for (unsigned k = 0; k < 8u; ++k) dot += (float)qs[k] * a[k];
-            dot *= d;
+        for (unsigned j = 0; j < 4u; ++j) {
+            const float dot = zinc_warp_reduce_sum(zinc_up_mix_dot(r[j], pc.wtype, a)); // valid in lane 0, the only writer
+            sum += x[j] * (1.0f / (1.0f + expf(-dot)));
         }
-        dot = zinc_warp_reduce_sum(dot); // valid in lane 0, the only writer
+    }
+    for (; s < pc.hc; ++s) {
+        const size_t row = (size_t)s * pc.n + i;
+        const float dot = zinc_warp_reduce_sum(zinc_up_mix_dot(zinc_up_mix_load(w, pc, row, k0), pc.wtype, a));
         sum += xr[row] * (1.0f / (1.0f + expf(-dot)));
     }
     if (lane == 0u) {
