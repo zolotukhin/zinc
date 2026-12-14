@@ -53,6 +53,7 @@ const QsaTileListPush = extern struct { T: u32, base: u32, kpool: u32, n_top: u3
 const QsaAttnPush = extern struct { T: u32, base: u32, heads: u32, kv_heads: u32, stride: u32, scale: u32, sink: u32 };
 const QsaStagePush = extern struct { blocks: u32, kv_heads: u32 };
 const QsaSelectPush = extern struct { t0: u32, base: u32, kpool: u32, n_top: u32, stride: u32, words: u32, with_list: u32, list_stride: u32 };
+const QkvSelectPush = extern struct { K: u32, rows: [3]u32, select: u32, sel: QsaSelectPush };
 const QsaSelectSplitPush = extern struct { t0: u32, base: u32, kpool: u32, n_top: u32, words: u32, list_stride: u32, slice_words: u32, ws_stride: u32, stride: u32, pass: u32 };
 
 /// The rows of a Qwen4 multi-slot decode pass that one launch takes (kernels.cu's
@@ -160,6 +161,8 @@ const Pipes = struct {
     qsa_select_rows: CudaPipeline,
     bf16_pair: CudaPipeline,
     qsa_q_store: CudaPipeline,
+    /// A decode token's Q8_0 Q, K and V projections with its QSA selection.
+    qkv_select: CudaPipeline,
     qsa_score_wmma: CudaPipeline,
     qsa_score_wmma_k8: CudaPipeline,
     qsa_score_lanes: CudaPipeline,
@@ -450,6 +453,9 @@ pub const State = struct {
     /// A decode token's indexer K and Q projections in one launch, then its
     /// key's store with the query heads (ZINC_QSA_PROLOGUE=0 keeps four).
     fused_prologue: bool,
+    /// A decode token's QSA selection runs inside its Q, K and V launch
+    /// (ZINC_QKV_SELECT=0 keeps it after them).
+    qkv_select: bool,
     qsa: ?Qsa,
 
     /// Compile the Qwen4 kernels and allocate the decode buffers through `guard`,
@@ -502,6 +508,7 @@ pub const State = struct {
             .qsa_score_rows = try guard.createPipeline(src, "qwen4_qsa_score_rows"),
             .qsa_select_rows = try guard.createPipeline(src, "qwen4_qsa_select_rows"),
             .bf16_pair = try guard.createPipeline(src, "dmmv_bf16_pair"),
+            .qkv_select = try guard.createPipeline(src, "qwen4_qkv_select"),
             .qsa_q_store = try guard.createPipeline(src, "qwen4_qsa_q_store"),
             .qsa_score_wmma = try guard.createPipeline(src, "qwen4_qsa_score_wmma"),
             .qsa_score_wmma_k8 = try guard.createPipeline(src, "qwen4_qsa_score_wmma_k8"),
@@ -583,6 +590,7 @@ pub const State = struct {
             .fused_up_mix = envOn("ZINC_QWEN4_FUSED_MIX"),
             .fused_combine = envOn("ZINC_QWEN4_FUSED_COMBINE"),
             .fused_prologue = envOn("ZINC_QSA_PROLOGUE"),
+            .qkv_select = envOn("ZINC_QKV_SELECT"),
             .qsa = qsa,
         };
     }
@@ -754,6 +762,45 @@ pub const State = struct {
     }
 
     pub fn qsaDispatch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, T: u32, base: u32, inv_freq: *const CudaBuffer, rope_dim: u32) bool {
+        return self.qsaRecord(fwd, cmd, L, x, T, base, inv_freq, rope_dim, null);
+    }
+
+    /// Whether decode runs the selection of the token at `pos` of layer `L`
+    /// inside its Q, K and V launch: a token that selects in one workgroup
+    /// (qsaRowSelects), unless ZINC_QKV_SELECT=0.
+    pub fn qkvSelects(self: *const State, L: u32, pos: u32) bool {
+        return self.qkv_select and self.qsaRowSelects(L, pos);
+    }
+
+    /// qsaDispatch for the decode token at `pos`, leaving its selection to
+    /// qkvSelectDispatch when it takes one workgroup. `qsa` is qsaDispatch's
+    /// result; `deferred` says whether the selection was left (then the token's
+    /// scores are written and qkvSelectDispatch must follow). A token that
+    /// selects nothing, or splits its selection, gets everything here.
+    pub fn qsaDispatchScores(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, pos: u32, inv_freq: *const CudaBuffer, rope_dim: u32) struct { qsa: bool, deferred: bool } {
+        var deferred = false;
+        const qsa = self.qsaRecord(fwd, cmd, L, x, 1, pos, inv_freq, rope_dim, &deferred);
+        return .{ .qsa = qsa, .deferred = deferred };
+    }
+
+    /// A decode token's Q8_0 Q, K and V projections (`rows` rows of `w`[s]
+    /// from `x` into `y`[s], K = `k`) in one launch, with the QSA selection
+    /// qsaDispatchScores left for the token at `pos`. Each row and the mask
+    /// and key list are those of dmmv_q8_0_fast's launches and qwen4_qsa_select,
+    /// bit for bit.
+    pub fn qkvSelectDispatch(self: *const State, cmd: *command.CudaCommand, pos: u32, k: u32, rows: [3]u32, w: [3]*const CudaBuffer, x: *const CudaBuffer, y: [3]*const CudaBuffer) void {
+        const qsa = if (self.qsa) |*q| q else unreachable; // after qsaDispatchScores deferred
+        const push = QkvSelectPush{ .K = k, .rows = rows, .select = 1, .sel = selectPush(qsa, 0, pos, 1) };
+        cmd.dispatch(&self.pipes.qkv_select, .{ 1 + ceilDiv(rows[0] + rows[1] + rows[2], 4), 1, 1 }, .{ 256, 1, 1 }, &.{ w[0], w[1], w[2], x, y[0], y[1], y[2], &qsa.scores, &qsa.mask, &qsa.list }, &push, @sizeOf(QkvSelectPush), 0);
+    }
+
+    fn selectPush(qsa: *const Qsa, t0: u32, base: u32, T: u32) QsaSelectPush {
+        return .{ .t0 = t0, .base = base, .kpool = qsa.kpool, .n_top = qsa.n_top, .stride = qsa.max_blocks, .words = qsa.words, .with_list = @intFromBool(T <= Qsa.list_rows), .list_stride = qsa.listStride() };
+    }
+
+    /// qsaDispatch; with `deferred`, a single token whose selection takes one
+    /// workgroup gets none (qkvSelectDispatch runs it), and `deferred` is set.
+    fn qsaRecord(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, T: u32, base: u32, inv_freq: *const CudaBuffer, rope_dim: u32, deferred: ?*bool) bool {
         const qsa = if (self.qsa) |*q| q else return false;
         const ql = if (qsa.layers[L]) |*l| l else return false;
         std.debug.assert(T <= qsa.cap);
@@ -812,7 +859,11 @@ pub const State = struct {
                 cmd.dispatch(&self.pipes.qsa_select_mask, .{ split.slices, rows, 1 }, .{ 256, 1, 1 }, &.{ &qsa.scores, &qsa.mask, &qsa.list, &qsa.ws }, &sp, @sizeOf(QsaSelectSplitPush), 0);
                 continue;
             }
-            const sel = QsaSelectPush{ .t0 = t0, .base = base, .kpool = qsa.kpool, .n_top = qsa.n_top, .stride = qsa.max_blocks, .words = qsa.words, .with_list = @intFromBool(T <= Qsa.list_rows), .list_stride = qsa.listStride() };
+            if (deferred) |d| if (T == 1) {
+                d.* = true;
+                continue;
+            };
+            const sel = selectPush(qsa, t0, base, T);
             cmd.dispatch(&self.pipes.qsa_select, .{ rows, 1, 1 }, .{ 256, 1, 1 }, &.{ &qsa.scores, &qsa.mask, &qsa.list }, &sel, @sizeOf(QsaSelectPush), 0);
         }
         return true;
