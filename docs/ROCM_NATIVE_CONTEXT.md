@@ -228,15 +228,20 @@ Q8 bytes  = tokens × 11 layers × 2 × (2 × 256 / 32) × 36
 Every kernel that reads the cache has a Q8 form, instantiated from the F32
 kernel's template: decode and speculative-verify attention, split-key
 attention, the QSA key-list forms of both, the BLAS path's F16 tile prepare
-(prefill, and verification past 2,051 tokens) and QSA's F16 staging for
-block-sparse prefill. `tools/validate_rocm_q8kv_twins.c` runs each pair on one
-cache: the production writer's Q8 blocks, and for the F32 kernel the values
-those blocks decode to. All 25 cases pass. Attention outputs are byte for byte
-the same in all 18 attention cases (decode, verify batches of 2 to 8 rows,
-split-key attention over up to 70,001 keys, QSA lists of up to 8,195 keys) and
-agree with double-precision math. Of 76.9 million F16 copies, 4,377 differ by
-one F16 step: the F32 kernel rounds a decoded value twice, to F32 and then to
-F16, and in every such case the Q8 kernel's value is the nearer one.
+(prefill, and verification past 2,051 tokens), QSA's block-sparse prefill
+attention, and the F16 staging that attention used to read
+(`ZINC_QSA_DIRECT_KV=0` still does). `tools/validate_rocm_q8kv_twins.c` runs
+each pair on one cache: the production writer's Q8 blocks, and for the F32
+kernel the values those blocks decode to. All 35 cases pass. Attention outputs
+are byte for byte the same in all 18 attention cases (decode, verify batches
+of 2 to 8 rows, split-key attention over up to 70,001 keys, QSA lists of up to
+8,195 keys) and agree with double-precision math. Of 76.9 million F16 copies,
+4,377 differ by one F16 step: the F32 kernel rounds a decoded value twice, to
+F32 and then to F16, and in every such case the Q8 kernel's value is the
+nearer one. The block-sparse attention, which converts the cache to F16 as
+the staging kernel does, gives the staged attention's bytes on each cache in
+all 10 of its cases (37 to 2,048 tokens over random, empty and full block
+selections, up to 70,016 positions).
 
 Measured on the R9700 with the managed Q4_K_M GGUF and its MTP block loaded,
 one server slot, drafting off. Held after loading is with drafting at its
