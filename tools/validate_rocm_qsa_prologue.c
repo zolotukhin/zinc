@@ -19,7 +19,8 @@
 // and every BF16 projection takes dmmv_bf16, so both also run against the
 // reference's on their own: dmmv_bf16 over several tokens, with weight,
 // input and output offsets, accumulating and not, aligned and unaligned;
-// the store over several tokens. Then it times the prologue both ways.
+// the store over several tokens. Then it times the prologue both ways, on
+// this tree's kernels.
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -286,14 +287,17 @@ static void check_store(Side *ref, Side *cur, unsigned T, unsigned base) {
     g_cases++;
 }
 
-static double time_us(Side *sd, unsigned heads, int fused) {
-    enum { LAYERS = 10, CALLS = 400 };
+// Both paths on this tree's kernels, alternating, the best of eight rounds
+// each, so clock changes between them do not favour either.
+static void time_us(Side *sd, unsigned heads, double *five, double *two) {
+    enum { LAYERS = 10, CALLS = 400, ROUNDS = 8 };
     Host h;
     make_host(&h, heads);
     Dev d[LAYERS];
     for (int l = 0; l < LAYERS; l++) d[l] = upload(sd, &h);
-    double best = 1e30;
-    for (int k = 0; k < 4; k++) {
+    double best[2] = {1e30, 1e30};
+    for (int k = 0; k < 2 * ROUNDS + 2; k++) {
+        const int fused = k & 1;
         struct timespec t0, t1;
         CudaCmd *cmd = cuda_begin_command(sd->ctx);
         clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -305,12 +309,13 @@ static double time_us(Side *sd, unsigned heads, int fused) {
         cuda_commit_and_wait(cmd);
         clock_gettime(CLOCK_MONOTONIC, &t1);
         const double us = ((t1.tv_sec - t0.tv_sec) * 1e6 + (t1.tv_nsec - t0.tv_nsec) / 1e3) / CALLS;
-        if (k > 0 && us < best) best = us;
+        if (k >= 2 && us < best[fused]) best[fused] = us;
     }
     if (*cuda_last_error()) fail("timed launch");
     for (int l = 0; l < LAYERS; l++) release(&d[l]);
     for (int i = 0; i < NBUF; i++) free(h.h[i]);
-    return best;
+    *five = best[0];
+    *two = best[1];
 }
 
 int main(int argc, char **argv) {
@@ -339,7 +344,8 @@ int main(int argc, char **argv) {
     printf("\nmicroseconds per attention layer, a decode token past the budget (2,048 inputs, 128-wide keys):\n");
     printf("heads  five launches -> two and the pool\n");
     for (unsigned heads = 1; heads <= 4; heads *= 2) {
-        const double five = time_us(&ref, heads, 0), two = time_us(&cur, heads, 1);
+        double five, two;
+        time_us(&cur, heads, &five, &two);
         printf("%5u  %8.2f -> %8.2f  (%.2fx)\n", heads, five, two, five / two);
     }
     return 0;
