@@ -11,7 +11,13 @@
 //   -0 and +0), +inf, and the rows the wave form hands to its serial replica
 //   (NaN, -inf, fewer experts than k);
 // - moe_combine_shared_batched against moe_weighted_acc_batched followed by
-//   sigmoid_scale_acc_batched.
+//   sigmoid_scale_acc_batched;
+// - ssm_gated_norm_batched_wave against ssm_gated_norm_batched, for every
+//   flag combination (per-feature or per-state weights, sigmoid or SiLU
+//   gate, F32 or F16 output);
+// - build_expert_order_padded(_16)_scan against the loop forms: the same
+//   tile_expert, and in each expert's run the same routes. Within a run the
+//   routes land in atomicAdd order on both, so the runs are compared sorted.
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -23,6 +29,8 @@ typedef struct { unsigned n_experts, k; } TopkPush;
 typedef struct { unsigned n_experts, k, T; } TopkBatchPush;
 typedef struct { unsigned N, n_used, src_stride, a_tok_stride, b_tok_stride, routing_stride; } AccPush;
 typedef struct { unsigned N, n_used, src_stride, a_tok_stride, b_tok_stride, routing_stride, s_tok_stride; } CombinePush;
+typedef struct { unsigned d_inner, dt_rank, head_v_dim, d_state, flags, n_tok; } GatedNormPush;
+typedef struct { unsigned T, n_used, n_experts, routing_stride, max_pos; } OrderPush;
 
 static CudaCtx *ctx;
 static char *src;
@@ -176,6 +184,85 @@ static void combine(unsigned N, unsigned n_used, unsigned T) {
     free(a); free(b); free(s); free(c); free(routing); free(x); free(y);
 }
 
+static void gated_norm(unsigned T, unsigned flags) {
+    static CudaPipe *block, *wave;
+    if (!block) {
+        block = pipeline("ssm_gated_norm_batched");
+        wave = pipeline("ssm_gated_norm_batched_wave");
+    }
+    const unsigned dt_rank = 32, hv = 128, d_inner = dt_rank * hv, d_state = 128;
+    const size_t n = (size_t)T * d_inner, bytes = n * 4;
+    float *o = allocate(bytes), *z = allocate(bytes), *w = allocate((size_t)d_inner * 4);
+    for (size_t i = 0; i < n; i++) { o[i] = random_value() * (i % 7u == 0u ? 30.0f : 1.0f); z[i] = random_value() * 5.0f; }
+    for (unsigned i = 0; i < d_inner; i++) w[i] = 1.0f + random_value() * 0.5f;
+    float *a = allocate(bytes), *b = allocate(bytes);
+    memset(a, 0x5a, bytes);
+    CudaBuf *ob = upload(o, bytes), *zb = upload(z, bytes), *wb = upload(w, (size_t)d_inner * 4);
+    CudaBuf *xa = upload(a, bytes), *xb = upload(a, bytes);
+    const GatedNormPush pc = {d_inner, dt_rank, hv, d_state, flags, T};
+    run(block, dt_rank, T, hv, (CudaBuf *[]){ob, zb, wb, xa}, 4, &pc, sizeof pc);
+    run(wave, (dt_rank * T + 7u) / 8u, 1, 256, (CudaBuf *[]){ob, zb, wb, xb}, 4, &pc, sizeof pc);
+    download(xa, a, bytes);
+    download(xb, b, bytes);
+    char what[96];
+    snprintf(what, sizeof what, "ssm_gated_norm_batched_wave T=%u flags=%u", T, flags);
+    same_bytes(what, a, b, bytes);
+    printf("PASS %s\n", what);
+    cases++;
+    cuda_free_buffer(ob); cuda_free_buffer(zb); cuda_free_buffer(wb); cuda_free_buffer(xa); cuda_free_buffer(xb);
+    free(o); free(z); free(w); free(a); free(b);
+}
+
+static int by_value(const void *x, const void *y) {
+    const uint32_t a = *(const uint32_t *)x, b = *(const uint32_t *)y;
+    return a < b ? -1 : a > b;
+}
+static void order(unsigned T, unsigned R) {
+    const unsigned E = 256, k = 8, rs = 2 * k, P = T * k, max_pos = P + R * E, tiles = max_pos / R;
+    uint32_t *table = allocate((size_t)T * rs * 4);
+    for (unsigned t = 0; t < T; t++)
+        for (unsigned j = 0; j < rs; j++) {
+            // A third of the routes go to eight experts, so some runs take several tiles.
+            const uint32_t r = next();
+            table[t * rs + j] = j < k ? (r % 3u == 0u ? (r >> 2) % 8u : (r >> 2) % E) : 0x3e000000u;
+        }
+    uint32_t *oa = allocate((size_t)max_pos * 4), *ob = allocate((size_t)max_pos * 4);
+    uint32_t *ta = allocate((size_t)tiles * 4), *tb = allocate((size_t)tiles * 4);
+    CudaBuf *tab = upload(table, (size_t)T * rs * 4);
+    CudaBuf *boa = cuda_create_buffer(ctx, (size_t)max_pos * 4), *bob = cuda_create_buffer(ctx, (size_t)max_pos * 4);
+    CudaBuf *bta = cuda_create_buffer(ctx, (size_t)tiles * 4), *btb = cuda_create_buffer(ctx, (size_t)tiles * 4);
+    if (!boa || !bob || !bta || !btb) fail("device allocation");
+    const OrderPush pc = {T, k, E, rs, max_pos};
+    static CudaPipe *loop[2], *scan[2];
+    const unsigned f = R == 16;
+    if (!loop[f]) {
+        loop[f] = pipeline(f ? "build_expert_order_padded_16" : "build_expert_order_padded");
+        scan[f] = pipeline(f ? "build_expert_order_padded_16_scan" : "build_expert_order_padded_scan");
+    }
+    run(loop[f], 1, 1, 256, (CudaBuf *[]){tab, boa, bta}, 3, &pc, sizeof pc);
+    run(scan[f], 1, 1, 256, (CudaBuf *[]){tab, bob, btb}, 3, &pc, sizeof pc);
+    download(boa, oa, (size_t)max_pos * 4);
+    download(bob, ob, (size_t)max_pos * 4);
+    download(bta, ta, (size_t)tiles * 4);
+    download(btb, tb, (size_t)tiles * 4);
+    char what[96];
+    snprintf(what, sizeof what, "build_expert_order_padded%s_scan tile_expert T=%u", R == 16 ? "_16" : "", T);
+    same_bytes(what, ta, tb, (size_t)tiles * 4);
+    for (unsigned t0 = 0; t0 < tiles;) {
+        unsigned t1 = t0 + 1;
+        while (t1 < tiles && ta[t1] == ta[t0] && ta[t0] != 0xFFFFFFFFu) t1++;
+        qsort(oa + (size_t)t0 * R, (size_t)(t1 - t0) * R, 4, by_value);
+        qsort(ob + (size_t)t0 * R, (size_t)(t1 - t0) * R, 4, by_value);
+        t0 = t1;
+    }
+    snprintf(what, sizeof what, "build_expert_order_padded%s_scan runs T=%u", R == 16 ? "_16" : "", T);
+    same_bytes(what, oa, ob, (size_t)max_pos * 4);
+    printf("PASS %s\n", what);
+    cases++;
+    cuda_free_buffer(tab); cuda_free_buffer(boa); cuda_free_buffer(bob); cuda_free_buffer(bta); cuda_free_buffer(btb);
+    free(table); free(oa); free(ob); free(ta); free(tb);
+}
+
 int main(void) {
     src = source();
     ctx = cuda_init(0);
@@ -186,6 +273,12 @@ int main(void) {
     combine(2048, 8, 37);
     combine(2048, 8, 1);
     combine(128, 4, 300);
+    for (unsigned flags = 0; flags < 8; flags++) gated_norm(flags & 1u ? 37u : 300u, flags);
+    gated_norm(1, 6);
+    order(64, 16);
+    order(2048, 16);
+    order(64, 64);
+    order(2048, 64);
     printf("PASS %u prefill twin cases; every output matches the launches it replaces byte for byte\n", cases);
     return 0;
 }

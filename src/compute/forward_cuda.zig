@@ -732,7 +732,9 @@ const Pipelines = struct {
     // T2 (qwen MoE port): single-launch padded grouped Tensor-core gate/up GEMM
     // over the routed experts (ZINC_MOE_TC). Same kernels as the gemma path.
     build_expert_order_padded: CudaPipeline,
+    build_expert_order_padded_scan: CudaPipeline,
     build_expert_order_padded_16: CudaPipeline,
+    build_expert_order_padded_16_scan: CudaPipeline,
     gemm_q4k_experts_grouped_tc: CudaPipeline,
     gemm_q4k_experts_grouped_i8: CudaPipeline,
     gemm_q4k_experts_grouped_i8_direct: CudaPipeline,
@@ -774,6 +776,7 @@ const Pipelines = struct {
     ssm_conv1d_batched: CudaPipeline, // one launch over all T (circular state)
     ssm_conv1d_batched_history: CudaPipeline, // speculative state after each row
     ssm_gated_norm_batched: CudaPipeline, // grid.y = T (stateless per token)
+    ssm_gated_norm_batched_wave: CudaPipeline, // the same, one wave per (head, token)
     // Effort 26 T0: batched attention-inner kernels (collapse the per-token loop).
     deinterleave_batched: CudaPipeline,
     rope_batched: CudaPipeline,
@@ -2206,7 +2209,9 @@ pub const ForwardCuda = struct {
         pipes.sigmoid_scale_acc_batched = try init_guard.createPipeline(src.ptr, "sigmoid_scale_acc_batched");
         // T2 (qwen MoE port): grouped Tensor-core routed gate/up experts.
         pipes.build_expert_order_padded = try init_guard.createPipeline(src.ptr, "build_expert_order_padded");
+        pipes.build_expert_order_padded_scan = try init_guard.createPipeline(src.ptr, "build_expert_order_padded_scan");
         pipes.build_expert_order_padded_16 = try init_guard.createPipeline(src.ptr, "build_expert_order_padded_16");
+        pipes.build_expert_order_padded_16_scan = try init_guard.createPipeline(src.ptr, "build_expert_order_padded_16_scan");
         pipes.gemm_q4k_experts_grouped_tc = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_tc");
         pipes.gemm_q4k_experts_grouped_i8 = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_i8");
         pipes.gemm_q4k_experts_grouped_i8_direct = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_i8_direct");
@@ -2252,6 +2257,7 @@ pub const ForwardCuda = struct {
         pipes.ssm_conv1d_batched = try init_guard.createPipeline(src.ptr, "ssm_conv1d_batched");
         pipes.ssm_conv1d_batched_history = try init_guard.createPipeline(src.ptr, "ssm_conv1d_batched_history");
         pipes.ssm_gated_norm_batched = try init_guard.createPipeline(src.ptr, "ssm_gated_norm_batched");
+        pipes.ssm_gated_norm_batched_wave = try init_guard.createPipeline(src.ptr, "ssm_gated_norm_batched_wave");
         pipes.deinterleave_batched = try init_guard.createPipeline(src.ptr, "deinterleave_qgate_batched");
         pipes.rope_batched = try init_guard.createPipeline(src.ptr, "rope_batched");
         pipes.kv_cache_write_batched = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "kv_cache_write_batched_q8" else "kv_cache_write_batched");
@@ -5733,7 +5739,16 @@ pub const ForwardCuda = struct {
             self.projReadsAct16Only(wout, d.n_embd, d.d_inner, T);
         const gn_flags = self.gatedNormFlags(wnorm) | @as(u32, if (gn16) 4 else 0);
         const gn = GatedNormBatchPush{ .d_inner = d.d_inner, .dt_rank = d.dt_rank, .head_v_dim = d.head_v_dim, .d_state = d.d_state, .flags = gn_flags, .n_tok = T };
-        if (!fused) cmd.dispatch(&self.pipes.ssm_gated_norm_batched, .{ d.dt_rank, T, 1 }, .{ d.head_v_dim, 1, 1 }, &.{ &b.delta_out, &b.z, &wnorm.gpu_buffer, if (gn16) &b.act_f16 else &b.ssm_gn }, &gn, @sizeOf(GatedNormBatchPush), 0);
+        if (!fused) {
+            const gn_out = if (gn16) &b.act_f16 else &b.ssm_gn;
+            // On ROCm (where it is measured) a wave per (head, token) runs
+            // the same arithmetic as the 128-thread block (ZINC_GN_WAVE=0).
+            if (is_rocm and !is_level_zero and d.head_v_dim == 128 and envFlag("ZINC_GN_WAVE", true)) {
+                cmd.dispatch(&self.pipes.ssm_gated_norm_batched_wave, .{ ceilDiv(d.dt_rank * T, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.delta_out, &b.z, &wnorm.gpu_buffer, gn_out }, &gn, @sizeOf(GatedNormBatchPush), 0);
+            } else {
+                cmd.dispatch(&self.pipes.ssm_gated_norm_batched, .{ d.dt_rank, T, 1 }, .{ d.head_v_dim, 1, 1 }, &.{ &b.delta_out, &b.z, &wnorm.gpu_buffer, gn_out }, &gn, @sizeOf(GatedNormBatchPush), 0);
+            }
+        }
         self.act16_ready = gn16;
         self.mixerOutPrefill(&cmd, wout, &b.ssm_gn, b, d.d_inner, T);
         self.act16_ready = false;
@@ -5952,7 +5967,7 @@ pub const ForwardCuda = struct {
         const ef = d.n_ff;
         const max_pos = T * n_used + 16 * d.n_experts;
         const bo = BuildOrderPadPush{ .T = T, .n_used = n_used, .n_experts = d.n_experts, .routing_stride = 2 * n_used, .max_pos = max_pos };
-        cmd.dispatch(&self.pipes.build_expert_order_padded_16, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &.{ &b.router_table_e, &b.padded_order, &b.tile_expert }, &bo, @sizeOf(BuildOrderPadPush), 0);
+        cmd.dispatch(if (orderScanOn()) &self.pipes.build_expert_order_padded_16_scan else &self.pipes.build_expert_order_padded_16, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &.{ &b.router_table_e, &b.padded_order, &b.tile_expert }, &bo, @sizeOf(BuildOrderPadPush), 0);
         const rp = FitqRotPush{ .K = d.n_embd, .b = fl.gu_rot_in, .sign_off = fl.gu_sign_off, .t0 = 0 };
         cmd.dispatch(&self.pipes.fitq_rot_quant, .{ 1, T, 1 }, .{ 256, 1, 1 }, &.{ &b.ffn_norm, &fl.buf, &sc.xa, &sc.xs }, &rp, @sizeOf(FitqRotPush), 0);
         const gp = FitqGroupPush{ .N = 2 * ef, .K = d.n_embd, .n_used = n_used, .per_route = 0, .down = 0 };
@@ -6143,7 +6158,11 @@ pub const ForwardCuda = struct {
             // Padded counting sort of the (token,slot) work-items by expert, each run
             // padded to one route tile with a per-tile expert id — GPU-side, no readback.
             const bo = BuildOrderPadPush{ .T = T, .n_used = n_used, .n_experts = d.n_experts, .routing_stride = rt_stride, .max_pos = max_pos };
-            const order_pipe = if (route_tile == 16) &self.pipes.build_expert_order_padded_16 else &self.pipes.build_expert_order_padded;
+            const scan = orderScanOn();
+            const order_pipe = if (route_tile == 16)
+                (if (scan) &self.pipes.build_expert_order_padded_16_scan else &self.pipes.build_expert_order_padded_16)
+            else
+                (if (scan) &self.pipes.build_expert_order_padded_scan else &self.pipes.build_expert_order_padded);
             cmd.dispatch(order_pipe, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &.{ &b.router_table_e, &b.padded_order, &b.tile_expert }, &bo, @sizeOf(BuildOrderPadPush), 0);
             // The FFN's up mix may have written this quantization already
             // (act_q8_pre): from there to here only the router and the
@@ -10357,6 +10376,13 @@ fn moeDirectV2On() bool {
 /// tiles lead by 0.4-0.6% at 32-128).
 fn moeRoute16MaxT(qwen4_model: bool) u32 {
     return envU32("ZINC_MOE_ROUTE16_MAX_T", if (qwen4_model) 256 else 512);
+}
+
+/// The routed experts' padded order finds each expert's first tile with a
+/// block scan instead of one thread's loop, on ROCm where it is measured:
+/// the same tiles (ZINC_MOE_ORDER_SCAN=0 keeps the loop).
+fn orderScanOn() bool {
+    return is_rocm and !is_level_zero and envFlag("ZINC_MOE_ORDER_SCAN", true);
 }
 
 /// T2 (qwen MoE port): put the Q5_K routed DOWN projection on the grouped TC GEMM

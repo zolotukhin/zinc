@@ -3238,6 +3238,49 @@ extern "C" __global__ void ssm_gated_norm_batched(const float* o, const float* z
     }
 }
 
+// ssm_gated_norm_batched for head_v_dim == 128, one wave per (head, token)
+// instead of a 128-thread block. Lane l holds values l, l + 32, l + 64 and
+// l + 96, as the block's four warps do. Each group's sum of squares is the
+// lane-0 tree of zinc_warp_reduce_sum, and the four sums combine as the
+// block reduction's second pass combines four warps, (s0 + s2) + (s1 + s3),
+// so rinv and every output match the block kernel's bit for bit.
+// grid = (ceil(dt_rank * n_tok / 8)), block = 256.
+extern "C" __global__ __launch_bounds__(256) void ssm_gated_norm_batched_wave(const float* o, const float* z, const float* norm_weight,
+                                                                              float* out, GatedNormBatchPush pc) {
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned item = blockIdx.x * 8u + (threadIdx.x >> 5);
+    if (item >= pc.dt_rank * pc.n_tok) return; // whole waves
+    const unsigned h = item % pc.dt_rank, t = item / pc.dt_rank;
+    const size_t base = (size_t)t * pc.d_inner + h * 128u;
+    float v[4], s[4];
+#pragma unroll
+    for (unsigned w = 0; w < 4u; ++w) {
+        v[w] = o[base + 32u * w + lane];
+        // The block kernel rounds each square before the tree. Here the
+        // product would contract into the tree's first add (a v_fmac), so
+        // an empty asm statement keeps it a rounded F32 value.
+        float sq = v[w] * v[w];
+#ifdef ZINC_ROCM
+        asm volatile("" : "+v"(sq));
+#endif
+        s[w] = zinc_warp_reduce_sum_full(sq);
+    }
+    const float ss = zinc_shfl_uniform((s[0] + s[2]) + (s[1] + s[3]), 0u);
+    const float rinv = rsqrtf(ss / (float)pc.head_v_dim + 1e-6f);
+#pragma unroll
+    for (unsigned w = 0; w < 4u; ++w) {
+        const unsigned i = 32u * w + lane;
+        float nv = v[w] * rinv;
+        unsigned feat = h * 128u + i;
+        unsigned norm_idx = ((pc.flags & 1u) != 0u) ? feat : (i % pc.d_state);
+        nv *= norm_weight[norm_idx];
+        float zv = z[base + i];
+        const float x = nv * zinc_gdn_gate(zv, pc.flags);
+        if ((pc.flags & 4u) != 0u) ((half*)out)[base + i] = zinc_f32_stored_to_f16(x);
+        else out[base + i] = x;
+    }
+}
+
 // ---- kv_cache_write (port of kv_cache_write.comp) ---------------------------
 // Append K and V vectors into their caches at dst_offset (= physical_token*kv_dim).
 struct KvWritePush { unsigned kv_dim, dst_offset; };
@@ -8780,13 +8823,23 @@ extern "C" __global__ void scatter_by_order(const float* yg, const unsigned* ord
 // gathering A / scattering Y via the padded order — NO per-expert launch, NO host
 // readback. fp16 -> token-tolerance gate (not bit-identical to the matvec).
 struct BuildOrderPadPush { unsigned T, n_used, n_experts, routing_stride, max_pos; };
-extern "C" __global__ void build_expert_order_padded(const unsigned* expert_ids, unsigned* order, unsigned* tile_expert, BuildOrderPadPush pc) {
+// The two kernels differ only in R, the routes per tile (64, or 16 for the
+// gfx12 short-prompt twin, which pads each expert run to 16 routes instead
+// of 64: the integer-WMMA expert kernel consumes one 16-column fragment per
+// tile, so this avoids executing 64 columns when an expert received only a
+// few tokens). Scan (the _scan entries) finds each expert's first tile with
+// a block scan over experts instead of thread 0's loop: the same poff and
+// tile_expert values. Within a run, routes land in atomicAdd order either
+// way; each route's row is computed alone, so its place does not matter.
+// block = 256, n_experts <= 256.
+template <unsigned R, bool Scan>
+__device__ __forceinline__ void zinc_build_expert_order(const unsigned* expert_ids, unsigned* order, unsigned* tile_expert, BuildOrderPadPush pc) {
     __shared__ unsigned counts[256];
     __shared__ unsigned poff[256]; // padded start position per expert
     const unsigned INV = 0xFFFFFFFFu;
     unsigned tid = threadIdx.x, nthr = blockDim.x;
     unsigned P = pc.T * pc.n_used;
-    unsigned maxtiles = pc.max_pos >> 6;
+    unsigned maxtiles = pc.max_pos / R;
     for (unsigned p = tid; p < pc.max_pos; p += nthr) order[p] = INV;
     for (unsigned tl = tid; tl < maxtiles; tl += nthr) tile_expert[tl] = INV;
     for (unsigned e = tid; e < pc.n_experts; e += nthr) counts[e] = 0u;
@@ -8796,13 +8849,30 @@ extern "C" __global__ void build_expert_order_padded(const unsigned* expert_ids,
         atomicAdd(&counts[expert_ids[(size_t)t * pc.routing_stride + slot]], 1u);
     }
     __syncthreads();
-    if (tid == 0) {
+    if constexpr (Scan) {
+        // Inclusive Hillis-Steele scan of the experts' tile counts.
+        __shared__ unsigned tiles[256];
+        const unsigned ntile = tid < pc.n_experts ? (counts[tid] + R - 1u) / R : 0u;
+        tiles[tid] = ntile;
+        __syncthreads();
+        for (unsigned o = 1; o < 256u; o <<= 1) {
+            const unsigned add = tid >= o ? tiles[tid - o] : 0u;
+            __syncthreads();
+            tiles[tid] += add;
+            __syncthreads();
+        }
+        if (tid < pc.n_experts) {
+            const unsigned first = tiles[tid] - ntile;
+            poff[tid] = first * R;
+            for (unsigned k = 0; k < ntile; k++) tile_expert[first + k] = tid;
+        }
+    } else if (tid == 0) {
         unsigned acc = 0u;
         for (unsigned e = 0; e < pc.n_experts; e++) {
             poff[e] = acc;
-            unsigned ntile = (counts[e] + 63u) >> 6; // ceil(count/64)
-            for (unsigned k = 0; k < ntile; k++) tile_expert[(acc >> 6) + k] = e;
-            acc += ntile * 64u;
+            unsigned ntile = (counts[e] + R - 1u) / R;
+            for (unsigned k = 0; k < ntile; k++) tile_expert[acc / R + k] = e;
+            acc += ntile * R;
         }
     }
     __syncthreads();
@@ -8815,44 +8885,17 @@ extern "C" __global__ void build_expert_order_padded(const unsigned* expert_ids,
         order[poff[E] + within] = (t << 16) | slot;
     }
 }
-
-// gfx12 short-prompt twin: pad each expert run to 16 routes instead of 64.
-// The integer-WMMA expert kernel consumes one 16-column fragment per tile, so
-// this avoids executing 64 columns when an expert received only a few tokens.
+extern "C" __global__ void build_expert_order_padded(const unsigned* expert_ids, unsigned* order, unsigned* tile_expert, BuildOrderPadPush pc) {
+    zinc_build_expert_order<64, false>(expert_ids, order, tile_expert, pc);
+}
+extern "C" __global__ void build_expert_order_padded_scan(const unsigned* expert_ids, unsigned* order, unsigned* tile_expert, BuildOrderPadPush pc) {
+    zinc_build_expert_order<64, true>(expert_ids, order, tile_expert, pc);
+}
 extern "C" __global__ void build_expert_order_padded_16(const unsigned* expert_ids, unsigned* order, unsigned* tile_expert, BuildOrderPadPush pc) {
-    __shared__ unsigned counts[256];
-    __shared__ unsigned poff[256];
-    const unsigned INV = 0xFFFFFFFFu;
-    unsigned tid = threadIdx.x, nthr = blockDim.x;
-    unsigned P = pc.T * pc.n_used;
-    unsigned maxtiles = pc.max_pos >> 4;
-    for (unsigned p = tid; p < pc.max_pos; p += nthr) order[p] = INV;
-    for (unsigned tl = tid; tl < maxtiles; tl += nthr) tile_expert[tl] = INV;
-    for (unsigned e = tid; e < pc.n_experts; e += nthr) counts[e] = 0u;
-    __syncthreads();
-    for (unsigned p = tid; p < P; p += nthr) {
-        unsigned t = p / pc.n_used, slot = p - t * pc.n_used;
-        atomicAdd(&counts[expert_ids[(size_t)t * pc.routing_stride + slot]], 1u);
-    }
-    __syncthreads();
-    if (tid == 0) {
-        unsigned acc = 0u;
-        for (unsigned e = 0; e < pc.n_experts; e++) {
-            poff[e] = acc;
-            unsigned ntile = (counts[e] + 15u) >> 4;
-            for (unsigned k = 0; k < ntile; k++) tile_expert[(acc >> 4) + k] = e;
-            acc += ntile * 16u;
-        }
-    }
-    __syncthreads();
-    for (unsigned e = tid; e < pc.n_experts; e += nthr) counts[e] = 0u;
-    __syncthreads();
-    for (unsigned p = tid; p < P; p += nthr) {
-        unsigned t = p / pc.n_used, slot = p - t * pc.n_used;
-        unsigned E = expert_ids[(size_t)t * pc.routing_stride + slot];
-        unsigned within = atomicAdd(&counts[E], 1u);
-        order[poff[E] + within] = (t << 16) | slot;
-    }
+    zinc_build_expert_order<16, false>(expert_ids, order, tile_expert, pc);
+}
+extern "C" __global__ void build_expert_order_padded_16_scan(const unsigned* expert_ids, unsigned* order, unsigned* tile_expert, BuildOrderPadPush pc) {
+    zinc_build_expert_order<16, true>(expert_ids, order, tile_expert, pc);
 }
 
 // Four-route padded ordering for the ROCm exact-Q8 Q5_1 down projection.
