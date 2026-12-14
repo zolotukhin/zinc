@@ -16757,7 +16757,13 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_hc_up_mix_wmma(
         *(float4*)mo = make_float4(v[0], v[1], v[2], v[3]);
         *(float4*)(mo + 4u) = make_float4(v[4], v[5], v[6], v[7]);
         if (pc.x16_mode != 0u) {
-            // The stored F32 values, rounded as f32_to_f16 / f32_split_f16 round them.
+            // The stored F32 values, rounded as f32_to_f16 / f32_split_f16 round
+            // them: f32_to_f16 stores __float2half(x), f32_split_f16
+            // __float2half_rn(x) and __float2half_rn(x - hi), all round to
+            // nearest even, so hi and lo are their halves bit for bit (prefill
+            // logits match main's byte for byte). The empty
+            // asm makes the conversion read x as stored: without it the compiler
+            // may fuse the 0.25 multiply into it (v_fma_mix rounds once).
             typedef unsigned short zinc_u16x8 __attribute__((ext_vector_type(8)));
             zinc_u16x8 hi, lo;
 #pragma unroll

@@ -1003,8 +1003,11 @@ pub const State = struct {
         // its FFN: f32_split_f16's halves, for the F32 router), so they skip
         // their conversion launch. The low-rank activations then move past
         // both halves. ZINC_QWEN4_UP_MIX_X16=0 leaves the conversions to them.
-        // Both halves and the low-rank rows fit in `act_f16`, which holds the
-        // down projection's hc * n columns per token.
+        // Both halves and the low-rank rows fit in `act_f16`: the down
+        // projection above already reads T * hn halves of it (wmma needs
+        // halfActivations), and T * (2n + rank) <= T * hn for every chunk
+        // size. The FFN's two halves are the larger need; the token mixer
+        // writes one.
         const x16_fits = 2 * self.n + rank <= hn;
         const x16_mode: u32 = if (!lo16 or !x16_fits or !envOn("ZINC_QWEN4_UP_MIX_X16")) 0 else switch (mixer) {
             .attn => 1,
