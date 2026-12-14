@@ -8,12 +8,14 @@
 //
 // Warp exchanges through DPP and v_permlanex16 instead of ds_bpermute must
 // not change a bit. This runs kernels of each shape from the reference source
-// and from this tree on the same inputs: qwen4_qsa_score (an xor butterfly
-// per head), qwen4_hc_up_mix (a warp sum per stream), dmmv_q8_0_fast at 64
-// threads and dmmv_bf16 at 256 (warp sums joined in shared memory),
-// moe_router_topk (the top-8 merge of 64-bit keys, its softmax, the expert
-// table), attention_split_list on F32 and Q8 caches (sums and maxima),
-// kv_cache_write_q8 (a warp maximum) and rms_norm (a block sum). Every word
+// and from this tree on the same inputs. The kernels that exchange lanes by
+// DPP, every whole-warp site that does: qwen4_qsa_score (an xor butterfly
+// per head), dmmv_bf16 at 256 threads (zinc_block_reduce_sum_full),
+// moe_router_topk (the top-8 merge of 64-bit keys and its softmax in warp 0,
+// the expert table), and attention_split and attention_split_list on F32 and
+// Q8 caches (sums and maxima). Kernels on the generic zinc_warp_reduce_sum,
+// which keeps its shuffles, are checked to be unchanged: qwen4_hc_up_mix,
+// dmmv_q8_0_fast at 64 threads, kv_cache_write_q8 and rms_norm. Every word
 // of every buffer, in-place ones and guards included, must match. Then it
 // times both.
 #include "cuda_shim.h"
@@ -283,6 +285,20 @@ static void build_cases(void) {
         arg(c, list, by);
         d = guards((size_t)at[i].heads * at[i].splits * (at[i].hd + 2), &by); arg(c, d, by);
         snprintf(c->what, sizeof c->what, "attn_split_list%s hd=%u keys=%u", at[i].q8 ? "_q8kv" : "", at[i].hd, at[i].n);
+    }
+    // attention_split and its Q8 twin over the first seq_len keys.
+    const struct { unsigned hd, heads, kv, seq, splits; int q8, timed; } an[] = {
+        {256, 16, 2, 4351, 8, 0, 1}, {256, 16, 2, 4351, 8, 1, 1}, {128, 8, 2, 1000, 3, 0, 0}, {256, 16, 2, 37, 2, 1, 0}};
+    for (unsigned i = 0; i < sizeof an / sizeof an[0]; i++) {
+        const unsigned chunk = (an[i].seq + an[i].splits - 1) / an[i].splits;
+        AttnSplitPush pc = {an[i].hd, an[i].heads, an[i].kv, an[i].seq, 0, 0, chunk, an[i].splits, 0, 0, 0, 0};
+        Case *c = add(an[i].q8 ? "attention_split_q8kv" : "attention_split", an[i].kv, an[i].splits, 256, &pc, sizeof pc, an[i].timed);
+        size_t by;
+        void *d = floats((size_t)an[i].heads * an[i].hd, 1.0f, &by); arg(c, d, by);
+        const size_t cache = (size_t)an[i].seq * an[i].kv * an[i].hd;
+        for (int kv = 0; kv < 2; kv++) { d = an[i].q8 ? kv_q8(cache / 32, &by) : floats(cache, 1.0f, &by); arg(c, d, by); }
+        d = guards((size_t)an[i].heads * an[i].splits * (an[i].hd + 2), &by); arg(c, d, by);
+        snprintf(c->what, sizeof c->what, "attn_split%s hd=%u keys=%u", an[i].q8 ? "_q8kv" : "", an[i].hd, an[i].seq);
     }
     // kv_cache_write_q8: one warp per 32-value block.
     const struct { unsigned kv_dim, dst; int timed; } kw[] = {{512, 0, 1}, {1024, 4096, 0}};

@@ -152,8 +152,12 @@ __device__ __forceinline__ int zinc_dpp_xor(int x, int o) {
 // on RDNA. Same value, so callers keep their arithmetic exactly, provided all
 // 32 lanes are active: a DPP move from an inactive lane yields the reader's
 // own value, where ds_bpermute differs. That is why this is called at chosen
-// whole-warp sites (Qwen4's decode kernels) rather than by redefining
-// __shfl_xor_sync for every kernel, some of which may run partial warps.
+// whole-warp sites rather than by redefining __shfl_xor_sync for every
+// kernel, some of which may run partial warps: zinc_warp_xor_sum
+// (qwen4_qsa_score, zinc_warp_reduce_sum_full), the router's
+// zinc_softmax_top8_wave (warp 0 of moe_router_topk) and
+// zinc_attention_split (whole 256-thread blocks), each covered by
+// tools/validate_rocm_warp_dpp.c. CUDA compiles __shfl_xor_sync, unchanged.
 template <typename T> __device__ __forceinline__ T zinc_shfl_xor(T v, int o) {
 #ifdef ZINC_LANE_DPP
     if constexpr (sizeof(T) == 8) {
@@ -193,14 +197,27 @@ __device__ __forceinline__ float zinc_warp_xor_sum(float v) {
 }
 
 __device__ __forceinline__ float zinc_warp_reduce_sum(float v) {
-#ifdef ZINC_LANE_DPP
-    // Lane 0 adds lane o's value at each step, as in the shfl_down tree
-    // below, so lane 0's sum is the same; every lane gets it here.
-    return zinc_warp_xor_sum(v);
-#else
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
     return v;
+}
+
+// zinc_warp_reduce_sum for call sites where all 32 lanes of the warp are
+// active and converged: the block is a multiple of 32 threads, no lane has
+// returned early, and the call is not inside a branch that splits the warp.
+// On RDNA it is the DPP xor butterfly (zinc_warp_xor_sum), which there
+// would read an inactive partner as the lane's own value, so it is called
+// only at sites checked to meet this (tools/validate_rocm_warp_dpp.c covers
+// each against main). Use lane 0's result only, as with
+// zinc_warp_reduce_sum: lane 0 adds the same operands in the same order on
+// both paths, so it is bit-identical; the other lanes hold the total on RDNA
+// and partial sums elsewhere. CUDA and pre-RDNA ROCm compile the same
+// shfl_down tree as zinc_warp_reduce_sum, unchanged.
+__device__ __forceinline__ float zinc_warp_reduce_sum_full(float v) {
+#ifdef ZINC_LANE_DPP
+    return zinc_warp_xor_sum(v);
+#else
+    return zinc_warp_reduce_sum(v);
 #endif
 }
 
@@ -221,6 +238,22 @@ __device__ __forceinline__ float zinc_block_reduce_sum(float v) {
     int nwarps = (blockDim.x + 31) >> 5;
     v = (threadIdx.x < nwarps) ? sh[lane] : 0.0f;
     if (wid == 0) v = zinc_warp_reduce_sum(v);
+    return v;
+}
+
+// zinc_block_reduce_sum through zinc_warp_reduce_sum_full: the whole block
+// must call it (no early return by some threads) with blockDim a multiple
+// of 32. Valid result in thread 0, bit-identical to zinc_block_reduce_sum.
+__device__ __forceinline__ float zinc_block_reduce_sum_full(float v) {
+    __shared__ float sh[32];
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    v = zinc_warp_reduce_sum_full(v);
+    if (lane == 0) sh[wid] = v;
+    __syncthreads();
+    int nwarps = (blockDim.x + 31) >> 5;
+    v = (threadIdx.x < nwarps) ? sh[lane] : 0.0f;
+    if (wid == 0) v = zinc_warp_reduce_sum_full(v);
     return v;
 }
 
@@ -303,14 +336,8 @@ __device__ __forceinline__ void zinc_block_reduce_sum_many_pair(float (&a)[N], f
 }
 
 __device__ __forceinline__ float zinc_warp_reduce_max(float v) {
-#ifdef ZINC_LANE_DPP
-    // As in zinc_warp_reduce_sum: lane 0 takes the same maxima in the same order.
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, zinc_shfl_xor(v, o));
-#else
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, o));
-#endif
     return v;
 }
 __device__ __forceinline__ float zinc_block_reduce_max(float v) {
@@ -1832,8 +1859,8 @@ __device__ __forceinline__ void lmq4_pass1_impl(const uint4* __restrict__ nib, c
         if (live && row < pc.V) A[(size_t)t * pc.V + row] = acc[t];
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
-            const float ov = zinc_shfl_xor(best, o);
-            const unsigned oi = zinc_shfl_xor(bidx, o);
+            const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+            const unsigned oi = __shfl_xor_sync(0xffffffffu, bidx, o);
             if (ov > best || (ov == best && oi < bidx)) { best = ov; bidx = oi; }
         }
         if (lane == 0u) { bv[wid][t] = best; bi[wid][t] = bidx; }
@@ -1951,8 +1978,8 @@ extern "C" __global__ __launch_bounds__(256) void lmq4_finalize(const float* __r
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        const float ov = zinc_shfl_xor(best, o);
-        const unsigned oi = zinc_shfl_xor(bidx, o);
+        const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+        const unsigned oi = __shfl_xor_sync(0xffffffffu, bidx, o);
         if (ov > best || (ov == best && oi < bidx)) { best = ov; bidx = oi; }
     }
     if (lane == 0u) { sv[wid] = best; si[wid] = bidx; }
@@ -2016,8 +2043,8 @@ extern "C" __global__ __launch_bounds__(256) void lmq4_sample_bound(const float*
         }
         unsigned at = row < pc.V ? row : blockIdx.x * 256u;
         for (unsigned off = 16u; off > 0u; off >>= 1) {
-            const float ov = zinc_shfl_xor(lo, off);
-            const unsigned oa = zinc_shfl_xor(at, off);
+            const float ov = __shfl_xor_sync(0xffffffffu, lo, off);
+            const unsigned oa = __shfl_xor_sync(0xffffffffu, at, off);
             if (ov > lo || (ov == lo && oa < at)) {
                 lo = ov;
                 at = oa;
@@ -3069,7 +3096,7 @@ __device__ __forceinline__ void zinc_kv_quantize(const float* src, ZincKvQ8* dst
     float value = src[lane], m = fabsf(value);
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
-        m = fmaxf(m, zinc_shfl_xor(m, offset));
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, offset));
     float scale = m / 127.0f;
     if (lane == 0u) dst->scale = scale;
     float q = scale > 0.0f ? nearbyintf(value / scale) : 0.0f;
@@ -16188,7 +16215,7 @@ extern "C" __global__ void dmmv_bf16(const unsigned short* w, const float* x, fl
             sum += __uint_as_float(pair << 16) * xv.x + __uint_as_float(pair & 0xffff0000u) * xv.y;
         }
     }
-    sum = zinc_block_reduce_sum(sum);
+    sum = zinc_block_reduce_sum_full(sum); // 256 threads; only whole blocks return early
     if (threadIdx.x == 0) {
         const size_t yi = (pc.y_offset >> 2) + (size_t)tok * pc.M + row;
         if (pc.acc_mode != 0u) y[yi] += sum; else y[yi] = sum;
