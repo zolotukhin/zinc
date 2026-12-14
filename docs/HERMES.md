@@ -30,10 +30,20 @@ zinc model pull qwen4-35b-a3b-q4k-m
 zinc serve --model-id qwen4-35b-a3b-q4k-m --parallel 1 --port 9090
 ```
 
-Keep `--parallel 1` for Hermes. With more slots, Qwen4 splits an F32 cache
-into at most 49,152 tokens per slot, below the Hermes floor, and decodes
-without drafting. Several Hermes sessions on one card need slots with the Q8
-cache, which ZINC does not support yet.
+For one Hermes session, keep `--parallel 1`: that one slot drafts, samples
+at the request's temperature and reuses the conversation's prefix between
+turns. For up to four sessions on one card, serve four slots of 65,536
+tokens each, which meets the floor:
+
+```bash
+zinc serve --model-id qwen4-35b-a3b-q4k-m --parallel 4 --port 9090
+```
+
+The four slots decode together. Each session then decodes greedily, without
+drafting, and prefills its whole conversation again on every turn. On the
+R9700, four 56K to 62K-token conversations prefilled in about 37 s
+together, then decoded at 57 tok/s each, against 110 for one alone. With more than four slots, each slot gets less
+than the Hermes floor ([serving](ROCM.md#qwen4-35b-a3b)).
 
 ## Install Hermes and connect the project
 

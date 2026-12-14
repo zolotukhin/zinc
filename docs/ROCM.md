@@ -199,11 +199,16 @@ download is 34.9 GB.
   pass, and each request gets the tokens it would get alone at the same
   context and cache format, bit for bit. They decode greedily, without
   drafting or the prompt cache.
-  On the R9700, the slots hold about what one 262,144-token slot does (26.5
-  to 26.8 GiB against 26.4). Eight 256-token replies decode at 351.7 tok/s
-  in total after 51-token prompts, against 120.1 for one request alone, and
-  at 295.6 against 114.4 after 4,351-token prompts. Each request is slower
-  (44.0 tok/s at N = 8), so one user is better served by one slot.
+  On the R9700 with the drafting sidecar attached, as a managed install has
+  it, 2, 4 or 8 Q8 slots hold 27.5 to 27.6 GiB once loaded. With every slot
+  nearly full at once (two prompts of 111K and 125K tokens, four of 56K to
+  62K, or eight of 28K to 31K), they reach at most 31.1 GiB of 31.9, as the
+  F16 weight cache fills, and log no allocation outside it and no scratch
+  fallback. Eight 256-token replies decode at 337.0 tok/s in total after
+  51-token prompts, against 120.1 for one request alone, and at 292.5
+  against 114.4 after 4,351-token prompts. F32 slots decode 2 to 5% faster
+  (354.0 and 300.0). Each request is slower (42.1 tok/s at N = 8), so one
+  user is better served by one slot.
   `ZINC_QWEN4_SLOTS=serial` decodes the slots one after another, the
   reference `tools/validate_rocm_qwen4_slots.mjs` checks the pass against.
   Past 2,051 tokens the attention layers switch to QSA sparse attention,
