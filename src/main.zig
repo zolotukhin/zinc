@@ -1912,7 +1912,7 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
             max_ctx = fitDefaultContext(inspection.config, inspection.weights_bytes, inspection.placement.host_embeddings, default_ctx, 1, kv_cache, device.totalMemory())
         else
             try checkExplicitContext(inspection.config, inspection.weights_bytes, inspection.placement.host_embeddings, max_ctx, 1, kv_cache, device.totalMemory());
-    } else |_| {};
+    } else |err| log.warn("Could not inspect {s} ({s}); loading at {d} tokens without fitting them to the card", .{ model_path, @errorName(err), default_ctx });
 
     // Load the model onto the GPU (weights uploaded verbatim-quantized).
     var model = loader_cuda_mod.Model.loadWithRocmBudget(allocator, device.ctx, model_path, nativeRocmBudget(&device)) catch |err| {
