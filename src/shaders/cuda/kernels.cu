@@ -5761,6 +5761,21 @@ extern "C" __global__ void dmmv_multi4(const unsigned char* w0, const unsigned c
     if (tid == 0) y[row] = sum;
 }
 
+// From ZINC_BTOK_JB tokens on, the Q8_0 activation loop of the B-token,
+// four-row matvecs below is unrolled ZINC_BTOK_JU times instead of eight.
+// Fully unrolled, gfx1201 keeps all 8 x B activation float4s live and from
+// B = 7 spills past 256 VGPRs (80 at B = 8). On the R9700, 7 and 4 measured
+// fastest: dmmv_multi4_btok7/8 take 1.43x/1.34x less time, and below 7
+// tokens a full unroll is fastest. Each (row, token) sum still takes its
+// eight steps in order, so the results do not change
+// (tools/validate_rocm_btok_rows.c).
+#ifndef ZINC_BTOK_JB
+#define ZINC_BTOK_JB 7
+#endif
+#ifndef ZINC_BTOK_JU
+#define ZINC_BTOK_JU 4
+#endif
+
 // dmmv_multi4 over B tokens, four rows per block: each weight row is read once
 // for every token, and each (row, token) keeps dmmv_multi4's thread mapping,
 // additions and reduction (two wave sums, added in thread 0), so at 64
@@ -5796,7 +5811,8 @@ __device__ __forceinline__ void dmmv_multi4_btok_impl(const unsigned char* w0, c
                 d[r] = zinc_half_to_float((unsigned short)((unsigned)blk[0] | ((unsigned)blk[1] << 8)));
                 qs[r] = (const signed char*)(blk + 2);
             }
-            #pragma unroll
+            constexpr int kJ = B >= ZINC_BTOK_JB ? ZINC_BTOK_JU : 8;
+            #pragma unroll kJ
             for (unsigned j = 0; j < 8u; j++) {
                 float4 xx[B];
                 #pragma unroll
@@ -9417,7 +9433,8 @@ __device__ __forceinline__ void dmmv_q8_0_btok_rows_impl(const unsigned char* a,
             d[r] = zinc_half_to_float((unsigned short)((unsigned)blk[0] | ((unsigned)blk[1] << 8)));
             qs[r] = (const signed char*)(blk + 2);
         }
-        #pragma unroll
+        constexpr int kJ = B >= ZINC_BTOK_JB ? ZINC_BTOK_JU : 8; // see ZINC_BTOK_JB
+        #pragma unroll kJ
         for (unsigned j = 0; j < 8u; j++) {
             float4 xx[B];
             #pragma unroll
