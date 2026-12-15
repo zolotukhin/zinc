@@ -4021,10 +4021,11 @@ pub const ForwardCuda = struct {
             state.initDispatch(&cmd, sc, T, &b.hidden);
             self.submit(cmd);
         } else {
-            const host = try self.allocator.alloc(f32, T * d.n_embd);
-            defer self.allocator.free(host);
-            for (0..T) |t| self.model.dequantEmbeddingRow(tokens[t], host[t * d.n_embd ..][0..d.n_embd]);
-            buffer.upload(ctx, &b.hidden, std.mem.sliceAsBytes(host));
+            // The GPU gather where it applies (bit-identical to
+            // dequantEmbeddingRow), else the host rows on a few threads.
+            // Every caller here drains the stream before returning (`drain`),
+            // as the staging requires.
+            try self.uploadEmbeddings(tokens, &b.hidden, .synced);
         }
 
         var L: u32 = 0;
