@@ -62,7 +62,7 @@ We ran 0.4.0 and the 0.5.0 code on the same R9700 with the managed Q4_K_M model 
 | 33,355 tokens  | 107.3 → 121.9 tok/s (+13.6%) | 166.7 → 187.2 tok/s (+12.3%) | 6,425 → 6,830 tok/s (+6.3%)  |
 | 239,133 tokens | 103.4 → 114.9 tok/s (+11.1%) | 151.0 → 177.9 tok/s (+17.8%) | 5,327 → 5,896 tok/s (+10.7%) |
 
-Without drafting, every prompt gains 9% to 14%, about a millisecond per token at 4K and beyond. With drafting the gain grows with the prompt, to 18% after 239K tokens, where each verify pass reads the most context.
+Without drafting, every prompt gains 9% to 14%, about a millisecond per token at 4K and beyond. With drafting it is 9% to 12% up to 33K tokens and 18% after the 239K-token prompt.
 
 One deliberate numerics change ships with the speed. Qwen4's F16 prompt-processing matrix multiplies now take their hipBLASLt algorithm from a table measured on the R9700, instead of hipBLAS's heuristic, which cut short-prompt time to first token by about 4%. The algorithms add in a different order, so a greedy reply can change where two tokens are nearly tied. The table is fixed, so a prompt gets the same reply on every run, and decode speed is the same with it or without it. A different reply can accept a different number of drafts, though: on the 4,351-token prompt, 0.5.0's default reply drafts at 169.7 tok/s because it accepts 2.4 tokens a cycle against 2.8, and over 96 fresh prompts drafting averaged 1.0 ± 0.8% slower with the table. `ZINC_HGEMM_TUNED=0` turns it off, and 0.5.0 then writes exactly 0.4.0's replies.
 
