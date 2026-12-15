@@ -1777,6 +1777,14 @@ pub const ForwardCuda = struct {
     use_tok_one_sync: bool = true,
     use_rocm_rms_q8: bool = false,
     lightweight_rocm_commands: bool = false,
+    /// The ROCm int8 WMMA GEMMs add a block's output projection into the
+    /// residual (wmmaResidual); ZINC_PREFILL_WMMA_ACC=0 keeps b.o and the
+    /// separate add_inplace. Read once at init.
+    prefill_wmma_acc: bool = true,
+    /// A long prompt's WMMA tail launch may overlap its main launch
+    /// (gemmDispatchPrefillTo). Opt-in: ZINC_PREFILL_WMMA_OVERLAP=1. Read once
+    /// at init.
+    prefill_wmma_overlap: bool = false,
     /// Eight-token Q8_0 four-row and multi4 projections run 16 rows per block
     /// over activations staged in LDS (dmmv_q8_0_btok8_r4x4,
     /// dmmv_multi4_btok8_x4; bit-identical). ROCm; ZINC_BTOK_LDS=0 at init
@@ -2641,6 +2649,8 @@ pub const ForwardCuda = struct {
             self.cublas_min_t = 1;
         }
         self.use_qsa_rows = envFlag("ZINC_QSA_ROWS", true);
+        self.prefill_wmma_acc = envFlag("ZINC_PREFILL_WMMA_ACC", true);
+        self.prefill_wmma_overlap = envFlag("ZINC_PREFILL_WMMA_OVERLAP", false);
         self.use_ple_rows = envFlag("ZINC_PLE_ROWS", true);
         self.use_mtp_fused_attn = envFlag("ZINC_MTP_FUSED_ATTN", true);
         self.use_ssm_rows = envFlag("ZINC_SSM_ROWS", true);
@@ -6183,10 +6193,10 @@ pub const ForwardCuda = struct {
         // The ROCm WMMA GEMMs add the down projection into the residual
         // themselves (gemmDispatchPrefillTo); other paths write b.o and add.
         const down_added = if (down_q8)
-            self.gemmDispatchPrefillTo(&cmd, wdown, &b.swiglu_ff, &b.o, d.n_embd, d.n_ff, T, true, wmmaResidual(b))
+            self.gemmDispatchPrefillTo(&cmd, wdown, &b.swiglu_ff, &b.o, d.n_embd, d.n_ff, T, true, self.wmmaResidual(b))
         else
             self.gemmAccumulateSpec(&cmd, wdown, &b.swiglu_ff, &b.hidden, d.n_embd, d.n_ff, T) or
-                self.gemmDispatchPrefillTo(&cmd, wdown, &b.swiglu_ff, &b.o, d.n_embd, d.n_ff, T, false, wmmaResidual(b));
+                self.gemmDispatchPrefillTo(&cmd, wdown, &b.swiglu_ff, &b.o, d.n_embd, d.n_ff, T, false, self.wmmaResidual(b));
         if (!down_added) {
             const add = AddPush{ .N = T * d.n_embd };
             cmd.dispatch(&self.pipes.add_inplace, .{ ceilDiv(T * d.n_embd, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.hidden, &b.o }, &add, @sizeOf(AddPush), 0);
@@ -6791,7 +6801,7 @@ pub const ForwardCuda = struct {
         }
         self.zeroHiddenIfUnset(cmd, T, b);
         if (self.gemmAccumulateSpec(cmd, w, x, &b.hidden, M, K, T)) return;
-        if (self.gemmDispatchPrefillTo(cmd, w, x, &b.o, M, K, T, false, wmmaResidual(b))) return;
+        if (self.gemmDispatchPrefillTo(cmd, w, x, &b.o, M, K, T, false, self.wmmaResidual(b))) return;
         const add = AddPush{ .N = T * M };
         cmd.dispatch(&self.pipes.add_inplace, .{ ceilDiv(T * M, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.hidden, &b.o }, &add, @sizeOf(AddPush), 0);
     }
@@ -6880,6 +6890,13 @@ pub const ForwardCuda = struct {
             },
             else => unreachable,
         };
+    }
+
+    /// The residual the ROCm WMMA GEMMs add a block's output projection into
+    /// (gemmDispatchPrefillTo), or null with ZINC_PREFILL_WMMA_ACC=0, which
+    /// keeps the projection in b.o and the separate add_inplace.
+    fn wmmaResidual(self: *const ForwardCuda, b: *const BatchScratch) ?*const CudaBuffer {
+        return if (self.prefill_wmma_acc) &b.hidden else null;
     }
 
     fn gemmDispatchPrefillImpl(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, x: *const CudaBuffer, y: *const CudaBuffer, M: u32, K: u32, T: u32, reuse_q8: bool) void {
@@ -7145,10 +7162,17 @@ pub const ForwardCuda = struct {
                         if (plan.tail) |tail| {
                             var tail_push = q8push;
                             tail_push.x_offset = tail.first * K * 4;
-                            // The tail may fill the main launch's last, partly
-                            // empty wave: rocm_dispatch_unordered launches it
-                            // with hipExtAnyOrderLaunch, which clears its AQL
-                            // barrier bit. Why that cannot reorder anything:
+                            // Opt-in (ZINC_PREFILL_WMMA_OVERLAP=1, read at
+                            // init): the tail may fill the main launch's last,
+                            // partly empty wave. rocm_dispatch_unordered
+                            // launches it with hipExtAnyOrderLaunch, which
+                            // clears its AQL barrier bit. It is off by default
+                            // until it is validated across ROCm versions: it
+                            // added 0.3-0.9% to the Qwen 3.5 9B's prompt rate
+                            // and nothing on the 27Bs (PR #265), which does not
+                            // justify a default that would corrupt silently if
+                            // a runtime ever broke the rules below. Why it
+                            // cannot reorder anything:
                             // - Its inputs. The tail reads act_q8, written by
                             //   the quantize above (or, with reuse_q8, by an
                             //   earlier ordered launch), and with acc_mode the
@@ -7183,12 +7207,11 @@ pub const ForwardCuda = struct {
                             //   rechecks it here, so a plan that ever broke it
                             //   would launch the tail in order instead.
                             // A captured stream keeps the ordinary launch (see
-                            // rocm_dispatch_unordered), and
-                            // ZINC_PREFILL_WMMA_OVERLAP=0 launches the tail in
-                            // order.
+                            // rocm_dispatch_unordered). By default the tail is
+                            // an ordinary launch after the main one.
                             const tail_pipe = self.wmmaPipe(idx, tail.tile);
                             const disjoint = plan.main.tile * plan.main.tiles == tail.first;
-                            if (disjoint and envFlag("ZINC_PREFILL_WMMA_OVERLAP", true))
+                            if (disjoint and self.prefill_wmma_overlap)
                                 cmd.dispatchUnordered(tail_pipe, .{ ceilDiv(M, 128), tail.tiles, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, out }, &tail_push, @sizeOf(GemmPush), 0)
                             else
                                 cmd.dispatch(tail_pipe, .{ ceilDiv(M, 128), tail.tiles, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, out }, &tail_push, @sizeOf(GemmPush), 0);
@@ -10797,13 +10820,6 @@ fn ssmColWarpFastOn() bool {
     const v = host_io.getenv("ZINC_SSM_COL_WARP_FAST") orelse return is_rocm;
     return !(std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "off") or
         std.ascii.eqlIgnoreCase(v, "false") or std.ascii.eqlIgnoreCase(v, "no"));
-}
-
-/// The residual the ROCm WMMA GEMMs add a block's output projection into
-/// (gemmDispatchPrefillTo), or null with ZINC_PREFILL_WMMA_ACC=0, which keeps
-/// the projection in b.o and the separate add_inplace.
-fn wmmaResidual(b: *const BatchScratch) ?*const CudaBuffer {
-    return if (envFlag("ZINC_PREFILL_WMMA_ACC", true)) &b.hidden else null;
 }
 
 /// Reuse one Q8 activation tile across adjacent projections with the same input
