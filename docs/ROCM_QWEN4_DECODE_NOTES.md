@@ -78,3 +78,60 @@ A `dmmv_q4k_experts_down_wave` variant that issues all of a row's loads
 before the dot products was slower: the extra VGPRs cost more occupancy than
 the loads gained. Warming the routed down slices' translations from the
 gate/up kernel (`ZINC_DOWN_WARM`) is the change that helped.
+
+## Expert down with several rows per wave
+
+`dmmv_q4k_experts_down_wave` launches exactly 2,048 waves, the whole GPU in
+one round, and in a decode trace it was bimodal, at about 12.8 or 21.3 µs.
+Twins with slack, two or four rows per wave or four-wave blocks, were exact
+but slower in the bench (19.1, 24.6 and 15.7 µs, against 15.0-15.3): a wave's
+rows run back to back, so their latency adds up. Occupancy was not the cause
+either: `qwen4_hc_up_mix` also launches 2,048 waves of 256 and is not bimodal.
+
+## Why the expert down was bimodal: SSM state writeback
+
+The slow mode followed the layer order. Down was fast 85% of the time in a
+layer right after full attention (L % 4 == 0) and 38% of the time after an
+SSM layer. Each SSM layer rewrites its 2 MiB recurrent state; the dirty lines
+are written back about a layer later, while the next layer's expert down
+streams its weights. Ruled out on the way: the arena's 2 MB placement (fast
+and slow layers share the same phases), persistence across layers, gate/up
+time and the launch gap. Translation looked likely because the routed-slice
+warm raised the fast share, but in one arena at the model's real offsets,
+gate/up then down is 97% fast without it.
+
+A bench that wraps each gate/up + down in an emulated layer (a 21 MB weight
+read, the 2 MiB state read and written in SSM layers only, a 12 MB read)
+reproduced it:
+
+| State in SSM layers | Down fast share | Down mean |
+| --- | --- | --- |
+| Read and written | 38.8% | 18.29 µs |
+| Read only | 91.6% | 13.86 µs |
+| None | 92.3% | |
+| Written with non-temporal stores | 90.1% | 14.05 µs |
+
+`ssm_decode_fused_nt` (#254) stores the state non-temporally, same values,
+and `ZINC_SSM_NT=0` turns it off. In situ, the down's fast share went from
+53% to 89% and its total from 682 to 561 µs a token; GPU busy time fell 243
+µs a token and decode 2%.
+
+## Non-temporal state stores on the drafting path
+
+The DRAFTS=3 verify writes the state too (`ssm_decode_fused_pp` into the
+ping-pong buffer, then `ssm_state_rollback` on a rejection), so `_pp_nt`,
+`_history_nt` and `ssm_state_rollback_nt` twins were written and compiled.
+A trace of the default path (r4, 64 tokens, 25 cycles) showed nothing for
+them to win, so they were not merged:
+
+- the verify's `dmmv_q4k_experts_down_grouped` has no split by layer class
+  (both classes about 83% in 28-36 µs). Its slow mode follows routing: it
+  clusters by verify and by layer, and the same layer's gate/up is slow with
+  it, so it tracks how many distinct experts the four rows hit;
+- a verify after a rejection is no slower than one after a full accept;
+- the first draft pass after a rejection is 38 µs slower than after a full
+  accept, but a rejection also means a narrower catch-up, so that is an upper
+  bound on the rollback's writeback: about 11 µs a token, 0.2%.
+
+The bigger targets on that path are the verify's grouped gate/up (914 µs a
+committed token in that trace) and the launch gaps.
