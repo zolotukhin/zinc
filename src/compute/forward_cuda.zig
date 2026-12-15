@@ -7145,11 +7145,39 @@ pub const ForwardCuda = struct {
                         if (plan.tail) |tail| {
                             var tail_push = q8push;
                             tail_push.x_offset = tail.first * K * 4;
-                            // The tail's (token, row) outputs are disjoint from
-                            // the main launch's and both only read the weights
-                            // and act_q8, so the tail may fill the main launch's
-                            // last, partly empty wave (ZINC_PREFILL_WMMA_OVERLAP=0
-                            // keeps it after the main launch).
+                            // The tail may fill the main launch's last, partly
+                            // empty wave: rocm_dispatch_unordered launches it
+                            // with hipExtAnyOrderLaunch, which clears its AQL
+                            // barrier bit. Why that cannot reorder anything:
+                            // - Its inputs. The tail reads act_q8, written by
+                            //   the quantize above (or, with reuse_q8, by an
+                            //   earlier ordered launch), and with acc_mode the
+                            //   residual columns it adds into. The main launch
+                            //   keeps its barrier bit, so it starts only once
+                            //   every earlier launch has finished. The packet
+                            //   processor launches packets in queue order, so
+                            //   the tail cannot start before the main launch
+                            //   has, and it sees every earlier write.
+                            // - What follows. Only this tail is ever launched
+                            //   unordered, so the next dispatch keeps its
+                            //   barrier bit and waits for both GEMM launches.
+                            //   Host waits drain both as well. The default
+                            //   ZINC_ROCM_LIGHT_COMMANDS=1 fences with
+                            //   hipStreamSynchronize; =0 records an event per
+                            //   command group and waits on it. That switch
+                            //   picks the host wait only. The stream, the
+                            //   packet order and the barrier bits stay the same.
+                            // - Each other. The main launch writes the token
+                            //   columns [0, tail.first) of `out` and the tail
+                            //   [tail.first, T) (wmmaLaunches; a prefill_policy
+                            //   test checks that the launches cover every token
+                            //   once). With acc_mode (out += tile) on, that
+                            //   disjointness keeps the two launches'
+                            //   read-modify-writes independent.
+                            // A captured stream keeps the ordinary launch (see
+                            // rocm_dispatch_unordered), and
+                            // ZINC_PREFILL_WMMA_OVERLAP=0 launches the tail in
+                            // order.
                             const tail_pipe = self.wmmaPipe(idx, tail.tile);
                             if (envFlag("ZINC_PREFILL_WMMA_OVERLAP", true))
                                 cmd.dispatchUnordered(tail_pipe, .{ ceilDiv(M, 128), tail.tiles, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, out }, &tail_push, @sizeOf(GemmPush), 0)
