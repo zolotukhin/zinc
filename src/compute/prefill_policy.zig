@@ -1,6 +1,8 @@
 //! Host-only routing for accelerator CLI, debug and slot prefill. Share the
 //! decisions so prompt batching and SSM reduction selection cannot drift apart.
 const std = @import("std");
+// Only the WMMA scratch test below uses it (the host-side size of the batch
+// Q8 scratch); it pulls no device code.
 const native_memory_estimate = @import("../gpu/native_memory_estimate.zig");
 
 pub const batch_threshold: usize = 32;
@@ -213,6 +215,7 @@ test "the Q8_1 scratch covers every WMMA GEMM tile's staging reads" {
             const granule: u64 = 2 * 1024 * 1024;
             const end = wmmaStagedEnd(T, K, last.tile, last.first);
             if (end > (rows + granule - 1) / granule * granule) {
+                try std.testing.expect(n < crossed.len);
                 crossed[n] = T;
                 n += 1;
             }
@@ -233,7 +236,7 @@ test "WMMA GEMM launch plan matches the tile switches" {
     try std.testing.expectEqual(WmmaLaunch{ .tile = 80, .tiles = 1, .first = 3920 }, wmmaLaunches(4000, .{}).tail.?);
     // A remainder past 80 tokens (100 here) stays in the 112-token launch.
     try std.testing.expectEqual(@as(?WmmaLaunch, null), wmmaLaunches(4020, .{}).tail);
-    try std.testing.expectEqual(@as(u32, 36), wmmaLaunches(4020, .{}).main.tiles);
+    try std.testing.expectEqual(WmmaLaunch{ .tile = 112, .tiles = 36, .first = 0 }, wmmaLaunches(4020, .{}).main);
     try std.testing.expectEqual(@as(?WmmaLaunch, null), wmmaLaunches(4096, .{ .tail = false }).tail);
     try std.testing.expectEqual(@as(?WmmaLaunch, null), wmmaLaunches(3430, .{ .t80 = false }).tail);
 }
