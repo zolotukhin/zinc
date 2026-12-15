@@ -2927,7 +2927,10 @@ pub const ForwardCuda = struct {
     ///
     /// The check takes the chunk lengths the dispatch can see: the smallest
     /// fused one, 1,024 / G rounded up to 128, 1,024, 2,048, 3,072, 4,096 and
-    /// the configured chunk, each over at least two key tiles.
+    /// the configured chunk (a placement that fits a smaller chunk to memory
+    /// lands between them), each over at least two key tiles. Each context
+    /// ends 100 keys short of a tile, as most prompts do, so the last tile
+    /// also has keys past the context.
     ///
     /// The handle's workspace does not vary with free VRAM. rocm_shim.c
     /// creates it with hipblasCreate and never sets a workspace. These F16
@@ -2990,7 +2993,9 @@ pub const ForwardCuda = struct {
         const lengths = lengths_buf[0..n_lengths];
         std.mem.sort(u32, lengths, {}, std.sort.desc(u32));
         const t_max = lengths[0];
-        // Each length ends a context of whole 1,024-key tiles, at least two.
+        // Each length ends a context of at least two 1,024-key tiles whose last
+        // is 100 keys short: still 1,024 keys a tile (f32BlasAttention's equal
+        // split rounds 1,024 * n - 100 tokens over n tiles up to 1,024).
         const positions: usize = (ceilDiv(t_max, 1024) + 1) * 1024;
         const out_words = @as(usize, t_max) * d.n_head * d.head_dim;
         const kv_bytes = try self.kv_format.bytes(positions, d.kv_dim);
@@ -3037,7 +3042,7 @@ pub const ForwardCuda = struct {
         defer self.allocator.free(got_fused);
         defer self.f32_attn_fused = false;
         for (lengths) |T| {
-            const total = (ceilDiv(T, 1024) + 1) * 1024;
+            const total = (ceilDiv(T, 1024) + 1) * 1024 - 100;
             const attn = AttnBatchPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .T = T, .attn_scale_bits = 0, .sink_offset = 0, .base_position = total - T };
             const words = @as(usize, T) * d.n_head * d.head_dim;
             for ([_]bool{ false, true }) |fused| {

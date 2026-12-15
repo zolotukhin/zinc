@@ -17528,6 +17528,13 @@ extern "C" __global__ __launch_bounds__(256) void f32_attention_qk_softmax_f16(
         }
     }
     // Scale and mask as the softmax does; a lane's max over its row's keys, then over h.
+    // The mask is a select, as q8_attention_softmax_f16's (visible = start + j
+    // <= base + row): a hidden key's score is replaced by -3.4e38, never
+    // multiplied, so nothing it computed reaches the max, the sum or P. That
+    // covers the last tile's keys past the context (start + j >= base + T, a
+    // prompt not ending on a tile), and those rows of K and V are zeros
+    // anyway: the prepare kernels write every key of the tile, 0 past the
+    // context, so the K operand and the P.V GEMM never read stale scratch.
     const float scale = pc.scale ? __uint_as_float(pc.scale) : rsqrtf((float)pc.hd);
 #pragma unroll
     for (int rt = 0; rt < 2; rt++) {
