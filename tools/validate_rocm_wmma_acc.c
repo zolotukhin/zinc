@@ -195,15 +195,20 @@ static void shape_open(Shape *sh, int k, unsigned M, unsigned K, unsigned Tmax) 
         sh->sent[i] = SENTINEL;
     }
     for (size_t i = (size_t)Tmax * M; i < yw; i++) memcpy(&sh->h_init[i], &SENTINEL, 4);
-    const size_t qbytes = (size_t)ceil_div(K, 128) * Tmax * 144u;
+    // A token tile that runs past T still loads those tokens' activation rows
+    // (only the store is masked), so the Q8_1 buffer keeps one tile of zeroed
+    // slack after the last 128-value block's rows.
+    const size_t qbytes = (size_t)ceil_div(K, 128) * (Tmax + 112u) * 144u;
+    unsigned char *qz = calloc(qbytes, 1);
+    if (!qz) fail("host allocation");
     for (int s = 0; s < 2; s++) {
         sh->w[s] = buffer(ctx[s], w, wbytes);
         sh->x[s] = buffer(ctx[s], x, (size_t)Tmax * K * 4);
-        sh->xq[s] = buffer(ctx[s], NULL, qbytes);
+        sh->xq[s] = buffer(ctx[s], qz, qbytes);
         sh->o[s] = buffer(ctx[s], NULL, yw * 4);
         sh->h[s] = buffer(ctx[s], NULL, yw * 4);
     }
-    free(w); free(x);
+    free(w); free(x); free(qz);
 }
 static void shape_close(Shape *sh) {
     for (int s = 0; s < 2; s++) {
