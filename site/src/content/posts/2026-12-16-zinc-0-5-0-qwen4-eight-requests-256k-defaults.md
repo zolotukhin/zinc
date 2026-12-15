@@ -1,0 +1,149 @@
+---
+title: 'ZINC 0.5.0 serves Qwen4 35B-A3B to eight requests at once on one Radeon AI PRO R9700'
+seoTitle: 'ZINC 0.5.0 Release | Qwen4 Multi-Request Serving and 256K Defaults'
+date: '2026-12-16'
+tags:
+  - zinc
+  - releases
+  - qwen4
+  - qwen4-35b-a3b
+  - amd
+  - rocm
+  - r9700
+  - long-context
+  - kv-cache
+  - speculative-decoding
+  - gemma-4
+  - qwen3
+keywords:
+  - ZINC 0.5.0 release
+  - Qwen4 35B-A3B parallel requests
+  - Qwen4 35B-A3B Radeon AI PRO R9700
+  - Qwen 3.6 27B 256K context AMD
+  - Gemma 4 256K context ROCm
+  - local LLM serving several users AMD GPU
+excerpt: 'ZINC 0.5.0 decodes Qwen4 35B-A3B 9% to 13% faster than 0.4.0 on the Radeon AI PRO R9700, serves it to up to eight requests at once, and starts Qwen 3.x, Inkling and Gemma 4 at long contexts by default. Here are the numbers and how to upgrade.'
+seoDescription: 'Upgrade to ZINC 0.5.0: Qwen4 35B-A3B decodes 9-13% faster on the Radeon AI PRO R9700 and serves eight requests at once; Qwen 3.x, Inkling and Gemma 4 get long-context defaults on ROCm.'
+---
+
+ZINC 0.5.0 is out for Linux, with a HIP / ROCm archive for AMD and a Vulkan archive for Intel Arc. On the 32 GB Radeon AI PRO R9700, **Qwen4 35B-A3B** now decodes **9% to 13% faster** than in 0.4.0, and `zinc serve --parallel 8` serves it to **eight requests at once** at about 449 tok/s in total. Qwen 3.5, 3.6 and 3.8, Inkling 2 Mini, Gemma 4 and Muse Glimmer now start at long contexts by default on ROCm, and a crash in prompt processing at certain prompt lengths is fixed. [Download ZINC 0.5.0](https://github.com/zolotukhin/zinc/releases/tag/v0.5.0)
+
+None of the decode speed comes from approximation: each decode change in this release was checked to leave the reply byte-identical.
+
+## Upgrade to 0.5.0
+
+From 0.4.0, ZINC updates itself. Stop any running server first:
+
+```bash
+zinc upgrade --check     # confirm 0.5.0 is the latest stable release
+zinc upgrade             # install it for this backend
+zinc --version
+zinc upgrade --rollback  # return to 0.4.0 if you need to
+```
+
+From 0.3.1 or earlier, which have no `zinc upgrade`, run the pinned installer once:
+
+```bash
+curl -fL https://github.com/zolotukhin/zinc/releases/download/v0.5.0/install.sh -o install.sh
+# Review install.sh before running it.
+ZINC_VERSION=v0.5.0 ZINC_BACKEND=rocm bash install.sh   # ZINC_BACKEND=vulkan for Intel Arc
+```
+
+Models you already pulled need no new download. A managed model picks up its new default context the next time it loads.
+
+## Qwen4 35B-A3B against 0.4.0
+
+We ran 0.4.0 and the 0.5.0 code on the same R9700 with the managed Q4_K_M model and its drafting sidecar, at the default 262,144-token context, with the prompt cache off. Each server got a fresh start, the builds alternated A B B A, and every request was a 256-token reply at temperature 0. Both runs of each build gave the same text and acceptance, and speeds within 0.2%.
+
+| Prompt | Decode, drafting off | Decode, MTP drafting | Prefill |
+| --- | --- | --- | --- |
+| 51 tokens | 119.4 → 130.2 tok/s (+9.1%) | 160.0 → 180.6 tok/s (+12.9%) | |
+| 4,351 tokens | 110.7 → 124.5 tok/s (+12.4%) | 175.5 → 169.7 tok/s (−3.4%) | 5,190 → 6,026 tok/s (+16.1%) |
+| 33,355 tokens | 108.2 → 121.9 tok/s (+12.7%) | 167.1 → 181.9 tok/s (+8.9%) | 6,425 → 6,830 tok/s (+6.3%) |
+| 239,133 tokens | 103.4 → 114.9 tok/s (+11.1%) | 150.6 → 180.0 tok/s (+19.5%) | 5,327 → 5,896 tok/s (+10.7%) |
+
+Without drafting, every prompt gains 9% to 13%, about a millisecond per token at 4K and beyond. With drafting, a draft-and-verify cycle is 8% to 16% faster on every prompt. The one slower row is real but not a regression of the engine: on the 4,351-token prompt, 0.5.0 writes a different reply, and that reply accepts fewer of the model's drafts, 2.4 tokens per cycle against 2.8.
+
+The reply changes because of one deliberate numerics change. Qwen4's F16 prompt-processing matrix multiplies now take their hipBLASLt algorithm from a table measured on the R9700, instead of hipBLAS's heuristic, which cut short-prompt time to first token by about 4%. The algorithms add in a different order, so a greedy reply can change where two tokens are nearly tied. The table is fixed, so a prompt gets the same reply on every run, and `ZINC_HGEMM_TUNED=0` turns it off.
+
+<!-- TODO(lcw63 follow-up): whether ZINC_HGEMM_TUNED=0 brings back 0.4.0's text. -->
+
+Short replies start sooner too. Streaming, the first token of a 51-token prompt arrives in 31.6 ms, down from 36.0, and a 246-token chat in 54.8 ms, down from 61.4. ZINC also holds less memory: 27.4 GiB after loading, down from 28.2, with a peak of 31.0 GiB during a 239K-token prompt, down from 31.5.
+
+## Where the decode time went
+
+A decode step of Qwen4 35B-A3B is several hundred GPU launches for one token, so most of 0.5.0's gain comes from doing the same arithmetic in fewer, cheaper launches. The attention layers now select their sparse key blocks, project Q, K and V, and apply their output gate in fewer launches. Warp reductions on RDNA exchange lanes with DPP instead of going through shared memory. The draft and verify cycle chains its drafts on the GPU and replays a rejected draft from small update vectors instead of copying 2 MB of state per layer and row.
+
+One change is worth telling in detail, because the cause was not where the time showed up. In a kernel trace, the routed experts' down projection took either about 13 µs or about 21 µs, seemingly at random. The pattern was in the layer order: Qwen4 alternates three linear-attention (SSM) layers with one full-attention layer, and the down projection was slow mostly after an SSM layer: 58% of the time there, against 15% after an attention layer.
+
+Each SSM layer rewrites its 2 MiB recurrent state every token. Those dirty cache lines are not written back to memory when the SSM step ends, but later, when the caches need the room, which is during the next layer's expert weights. The fix is a non-temporal store: the state goes straight to memory, since it is next read a whole token later.
+
+| Expert down projection, per token | Before | Non-temporal state stores |
+| --- | --- | --- |
+| Launches under 16 µs | 53% | 89% |
+| After an SSM layer, mean | 17.98 µs | 14.05 µs |
+| Total | 682 µs | 561 µs |
+
+That table is a 64-token kernel trace of the same build with and without the change. The SSM step itself did not get slower, and the other weight streams gained too, so GPU busy time fell by 243 µs per token and decode got 2% faster. We traced the drafting path for the same pattern too. Its verify step showed none, so the change stops at plain decode.
+
+## Eight requests at once
+
+`zinc serve --parallel N`, with N from 2 to 8, gives Qwen4 N request slots that decode together in one pass. The slots share the 262,144 tokens of Q8 cache a single default slot holds: 131,072 each at N = 2, 65,536 at 4 and 32,768 at 8. Each request gets exactly the tokens it would get alone at the same context, bit for bit, which our validator checks for 2, 4 and 8 slots, including with every slot nearly full.
+
+| On the R9700, 256-token replies | Total | Per request |
+| --- | --- | --- |
+| One request, MTP drafting | 170–181 tok/s | 170–181 tok/s |
+| Eight requests after 51-token prompts | 448.6 tok/s | 56.1 tok/s |
+| Eight requests after 4,351-token prompts | 441.5 tok/s | 55.2 tok/s |
+
+Eight slots give about 2.5 times the total throughput of one drafting request, at about a third of the speed for each. Slots decode greedily and do not draft, so one person chatting is still better served by the default single slot. Slots are for agents and teams that send several requests at once.
+
+Each slot also keeps its own conversation's prompt checkpoint, about 60 MB, and the server sends a returning conversation back to the slot that holds it. Four 52K to 56K-token conversations took 1.4 s for their second turn together, against 33.9 s when every turn was prefilled again. [Serving several requests](/zinc/docs/rocm/)
+
+## Long contexts by default for more models
+
+0.4.0 gave Qwen4 its 262,144-token window by default. 0.5.0 does the same for the other ROCm models, fitted to the card: ZINC builds each model's memory plan and steps the default down 4,096 tokens at a time until it fits with 1 GiB to spare. An explicit `-c` that cannot fit is refused before anything is allocated, with the largest context that would.
+
+| Model | Default on a 32 GB card | KV cache |
+| --- | --- | --- |
+| Qwen 3.5 9B, Qwen 3.6 27B, Qwen 3.8 27B | 262,144 tokens | Q8 |
+| Inkling 2 Mini | 262,144 tokens | F16, sliding layers windowed |
+| Gemma 4 26B-A4B | 262,144 tokens | F32 |
+| Gemma 4 31B | 253,952 tokens | Q8 |
+| Muse Glimmer 30B | 131,072 tokens, its trained window | F32 |
+
+<!-- TODO(lane D): Gemma 4 31B's figures from its PR. -->
+
+The Qwen 3.x models recalled three passphrases planted at 10%, 50% and 90% of a 258K-token prompt in 9 of 9 runs. Checked against llama.cpp ([2ce91a907](https://github.com/ggml-org/llama.cpp/commit/2ce91a907516f72be176f3bd9eb39a578b033060), HIP, same GGUF, q8_0 cache) after a 200K-token prompt, all three picked llama.cpp's token at 32 of 32 teacher-forced positions. Because the Q8 cache now applies from the first token, short-prompt replies can differ from 0.4.0's; `-c 131072` or less keeps the F32 cache.
+
+Gemma 4 needed more work to get there. Its sliding-window layers kept a cache entry for every position, which for the 31B at 262,144 tokens would be 400 GiB; a ring of the window's rows takes 3.1 GiB. Decode attention now splits long key ranges across the GPU, and long prompts prefill in chunks. On the R9700, Gemma 4 26B-A4B at its 262,144-token default decodes at 84 tok/s after a 4K prompt.
+
+## Faster prompt processing for Qwen 3.5, 3.6 and 3.8
+
+<!-- TODO(lcw64): 0.4.0 against 0.5.0 at -c 131072 for the 9B and both 27Bs,
+prefill at 4K, 32K and 65K, decode after 4K. The changes: a register-resident
+attention softmax, a token-parallel convolution, the delta-net scan in
+registers, SwiGLU written straight to Q8, projections that add into the
+residual, and MTP priming on the device. All exact. -->
+
+## Fixes
+
+The most important fix is a crash. On ROCm, the first prefill of a Qwen 3.5, 3.6 or 3.8 prompt at certain lengths stopped the process with a GPU memory fault: Qwen 3.5 9B at 455, 1,972, 3,034 or 3,489 tokens, for example. The int8 matrix kernels stage activation rows in whole rounds and read up to 16 KiB past the end of the buffer, which faults only when that read crosses into an unmapped page. 0.4.0 has the same code. The buffer now has room for those reads, and no output changes.
+
+Gemma 4 26B-A4B could also garble a reply when its F16 weight cache filled in the middle of a group of projections that share one converted activation; the cache now copies a whole group or none of it. And a request whose client disconnects during a long prompt is now cancelled, instead of holding the server and everything queued behind it.
+
+<!-- TODO(lane C): PR A fixes the Vulkan and Metal server's loop check (it
+could leave a thinking-on chat with no answer); PR B adds loop detection to
+the ROCm/CUDA server for the first time. Describe only what merged. -->
+
+## What passed before publication
+
+<!-- TODO(after publication): the candidate's qualification on the R9700
+(ROCm archive on rocm-rdna4, Vulkan archive on vulkan-rdna4), the model rows,
+and links to validation.json and the publication run. Say plainly that the
+Intel Arc host was unreachable, so no Intel hardware checked 0.5.0, and that
+0.5.0 changes no Vulkan inference code. -->
+
+The Intel Arc Pro B70 that normally qualifies the Vulkan archive was unreachable when 0.5.0 was cut, so, as for 0.3.1, the Vulkan archive was qualified on the R9700's Vulkan driver instead. This release changes no Vulkan inference code. A native Intel backend on Level Zero now builds from source with `-Dbackend=level_zero` and runs Qwen 3.5 9B on the Arc Pro B70; it is not in the release archives, and Vulkan stays Intel's default until it is faster and qualified.
+
+If you are new to ZINC, start with the [0.4.0 release post](/blog/2026-12-14-zinc-0-4-0-qwen4-256k-context-zinc-upgrade/) for Qwen4's 256K context and `zinc upgrade`, and the [0.3.0 post](/blog/2026-12-12-zinc-0-3-0-qwen4-35b-a3b-amd-radeon-r9700/) for the first install.
