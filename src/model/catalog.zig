@@ -51,10 +51,8 @@ pub const CatalogEntry = struct {
     /// Context the ROCm runtime gives this model when the operator sets none,
     /// lowered in 4,096-token steps to what the card's memory holds where the
     /// forward pass's memory is modelled (native_memory_estimate.fitContext).
-    /// Null keeps the runtime's 2,048 tokens: an entry gets a long default
-    /// only once its long-context decode has been measured on ROCm, so the
-    /// Qwen 3.5/3.6/3.8 hybrids, whose memory fitContext models, keep 2,048
-    /// until then. Never more than the model's own trained window.
+    /// Null keeps the runtime's 2,048 tokens. Never more than the model's own
+    /// trained window.
     rocm_context_length: ?u32 = null,
     /// Tested per-slot context for the reduced-memory ROCm path.
     rocm_16gb_context_length: ?u32 = null,
@@ -142,6 +140,8 @@ pub const entries = [_]CatalogEntry{
         // have enough headroom for weights, the capped context, and scratch.
         .required_vram_bytes = 20 * 1024 * 1024 * 1024,
         .default_context_length = 4096,
+        // The model's own window; Q8 KV past 131,072 tokens (kv_storage.f32_max_context).
+        .rocm_context_length = 262144,
         .rocm_16gb_context_length = 2048,
         .recommended_for_chat = true,
         .thinking_stable = true,
@@ -189,6 +189,8 @@ pub const entries = [_]CatalogEntry{
         .size_bytes = 16_817_244_384,
         .required_vram_bytes = 20 * 1024 * 1024 * 1024,
         .default_context_length = 4096,
+        // The model's own window; Q8 KV past 131,072 tokens (kv_storage.f32_max_context).
+        .rocm_context_length = 262144,
         .recommended_for_chat = true,
         .thinking_stable = true,
         .status = .experimental,
@@ -213,6 +215,12 @@ pub const entries = [_]CatalogEntry{
         .size_bytes = 5_680_522_464,
         .required_vram_bytes = 7 * 1024 * 1024 * 1024,
         .default_context_length = 4096,
+        // The model's own window; Q8 KV past 131,072 tokens (kv_storage.f32_max_context).
+        // Its plan is 12.6 GiB at 262,144 tokens, peaking 0.3 GiB above that
+        // on a 32 GB card, so a 16 GB card keeps it with about 2 GiB spare
+        // (computed, not measured on one); the fit lowers it on a card with
+        // less free memory.
+        .rocm_context_length = 262144,
         .recommended_for_chat = true,
         .thinking_stable = true,
         .status = .supported,

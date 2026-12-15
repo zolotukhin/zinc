@@ -152,15 +152,15 @@ pub const Inventory = struct {
         var reduced_memory = false;
         if (known) |model| {
             if (budget.backend) |backend| {
-                // A switch to a model with its own ROCm default (Qwen4's
-                // 262,144) uses it rather than the startup model's context,
-                // as `nativeDefaultContextFor` does; the server fits it to the
-                // card at load (main.zig fittedServePlan), down to the
-                // reduced-memory path's tested 2,048 tokens. Without one, that
-                // path keeps its tested context.
+                // A board that runs the model on the reduced-memory path
+                // advertises that path's tested context. Otherwise a switch to
+                // a model with its own ROCm default (262,144 for Qwen 3.5-3.8
+                // and Qwen4) uses it rather than the startup model's context,
+                // as `nativeDefaultContextFor` does, and the server fits it to
+                // the card at load (main.zig fittedServePlan).
                 const reduced_context = if (budget.bytes >= catalog.rocm_16gb_board_min_bytes) catalog.rocm16GbContext(model.*, budget.profile, backend) else null;
                 reduced_memory = reduced_context != null;
-                entry.preferred_context_length = catalog.nativeDefaultContext(model.*, backend) orelse reduced_context;
+                entry.preferred_context_length = reduced_context orelse catalog.nativeDefaultContext(model.*, backend);
             }
         }
         entry.required_vram_bytes = if (reduced_memory)
@@ -383,7 +383,7 @@ test "a native switch to Qwen4 uses its own 256K default context" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const qwen4 = catalog.find("qwen4-35b-a3b-q4k-m").?;
-    const other = catalog.find("qwen38-27b-q4k-m").?;
+    const other = catalog.find("qwen3-0.6b-q8-0").?;
     for ([_]catalog.CatalogEntry{ qwen4.*, other.* }) |entry|
         try tmp.dir.writeFile(host_io.io, .{ .sub_path = entry.file_name, .data = "fixture" });
     const path = try tmp.dir.realPathFileAlloc(host_io.io, other.file_name, allocator);
@@ -418,11 +418,17 @@ test "the ROCm inventory advertises the tested context and fit independently of 
     const board = DeviceBudget{ .bytes = catalog.rocm_16gb_board_min_bytes, .profile = "amd-rdna4-16gb", .backend = .rocm };
     var inventory = try Inventory.collect(allocator, path, board, false);
     defer inventory.deinit();
+    // The reduced-memory path's tested 2,048 tokens win over Qwen 3.8's
+    // 262,144-token default on a 16 GB board.
     for ([_][]const u8{ qwen.id, muse.id }) |id| {
         const entry = inventory.find(id).?;
         try std.testing.expectEqual(@as(?u32, 2048), entry.preferred_context_length);
         try std.testing.expect(entry.fits_current_gpu);
     }
+    // A 32 GB board advertises the default.
+    var full = try Inventory.collect(allocator, path, .{ .bytes = 32 * 1024 * 1024 * 1024, .profile = "amd-rdna4-32gb", .backend = .rocm }, false);
+    defer full.deinit();
+    try std.testing.expectEqual(@as(?u32, 262144), full.find(qwen.id).?.preferred_context_length);
     var vulkan = try Inventory.collect(allocator, path, .{ .bytes = board.bytes, .profile = board.profile, .backend = .vulkan }, false);
     defer vulkan.deinit();
     try std.testing.expectEqual(@as(?u32, null), vulkan.find(qwen.id).?.preferred_context_length);

@@ -16,17 +16,15 @@ their slots keep F32, and head dimensions must be divisible by 32. CUDA
 hardware, other model families, and multi-slot hybrid Q8 serving are outside
 this validation.
 
-Build the [ROCm backend](ROCM.md#build-from-source), then run on the GPU host:
+Since the [262,144-token default](#qwen-35-36-and-38-the-262144-token-default),
+a managed Qwen 3.5, 3.6 or 3.8 model starts at its native window on ROCm:
 
 ```bash
-ZINC_KV_CACHE=q8 ZINC_Q8_ATTN_F16=1 ZINC_MTP=1 ZINC_PROMPT_CACHE=0 \
-  ROCR_VISIBLE_DEVICES="${ZINC_GPU:?Set your visible GPU selector}" \
-  ./zig-out/bin/zinc -m /path/to/Qwen3.8-27B-Q4_K_M.gguf \
-  --context 262144 --parallel 1 --port 9090
+zinc serve --model-id qwen38-27b-q4k-m --port 9090
 ```
 
-The FP16 switch explicitly selects the faster precision mode described below.
-Omit it for FP32-input attention with Q8 cache storage. Match the coding client's
+The sections below record the investigation that preceded that default, with
+an explicit `ZINC_KV_CACHE=q8` and `--context 262144`. Match the coding client's
 capacity with `bun tools/setup_opencode.mjs --context 262144 --project ../my-project`,
 or use setup-only `--context auto` to read the live server's advertised capacity.
 The [repository end-to-end report](OPENCODE_E2E_REPORT.md) records actual OpenCode
@@ -68,7 +66,9 @@ Attention reconstructs values while reading the cache; it never allocates a
 second full F32 copy. Slot aliases use the active row size, including scales.
 NextN catch-up and speculative verification use the same format.
 
-Long-context decoding retains tiled online softmax. Prompt attention defaults
+Past 131,072 tokens decode splits each head's keys across workgroups (see
+[the default](#qwen-35-36-and-38-the-262144-token-default)); an explicit Q8
+cache at a shorter context keeps tiled online softmax. Prompt attention defaults
 to BLAS for batches of at least 256 queries. It packs queries by head, expands
 one 1,024-key Q8 tile at a time, computes QKᵀ, updates the running softmax and
 accumulates PV. The score buffer is bounded by query chunk size × heads ×
@@ -87,6 +87,8 @@ Prompt scratch is bounded by `ZINC_PREFILL_CHUNK`, defaulting to 4,096.
 | `ZINC_Q8_ATTN_BLAS`  | `1`             | Set `0` to compare scalar Q8 prefill                                                                        |
 | `ZINC_Q8_ATTN_F16`   | `0`             | Set `1` for FP16 matrix inputs and probabilities; scores, online-softmax state and accumulation remain FP32 |
 | `ZINC_PREFILL_CHUNK` | `4096`          | Bounds prompt scratch; larger chunks use more VRAM                                                          |
+| `ZINC_ATTN_SPLIT`    | `1`             | Past 131,072 tokens, set `0` for one decode workgroup per head instead of split keys                        |
+| `ZINC_F32_ATTN_BLAS` | `1`             | Past 131,072 tokens, set `0` for the Q8 BLAS prompt path instead of F16 key tiles                           |
 | `ZINC_PROMPT_CACHE`  | backend default | The native-capacity validation explicitly disables prefix checkpoints with `0`                              |
 
 ## Precision is an explicit choice
@@ -99,9 +101,10 @@ BLAS path and scalar paths must produce finite results with error at most
 
 FP16 matrix inputs introduce another precision change. The first mixed-precision
 trial failed the original FP32-reference guard. That guard was not relaxed.
-Instead, the mode remains off by default and is checked against a separately
+Instead, the mode remained off by default and is checked against a separately
 declared reference: IEEE FP16 Q/K/V and unnormalized probabilities, with FP32
-softmax state and accumulation. It passes the same tolerance against that
+softmax state and accumulation. (Past 131,072 tokens a Qwen 3.5-3.8 cache now
+takes F16 prompt tiles; see [the default](#qwen-35-36-and-38-the-262144-token-default).) It passes the same tolerance against that
 reference. Against FP32 matrix inputs over the same reconstructed Q8 cache,
 24,064 sampled outputs had
 **0.000183 RMSE** and **0.00296 maximum absolute error**. These are measurements
@@ -208,6 +211,72 @@ engine's measured host-load samples are retained in the evidence.
 [Portable evidence](https://zolotukhin.ai/zinc/validation/rocm-native-context-2026-10-26.json)
 pins runtime commit `59e91681`, binary/source/GGUF hashes, precision choices,
 individual samples, failed trials and cleanup results.
+
+## Qwen 3.5, 3.6 and 3.8: the 262,144-token default
+
+Managed `qwen35-9b-q4k-m`, `qwen36-27b-q4k-m` and `qwen38-27b-q4k-m` start at
+their native 262,144 tokens on ROCm when no `-c` is given. Past 131,072 tokens
+the cache is Q8, so a default start is a Q8 start; `ZINC_KV_CACHE=f32` and any
+`-c` of 131,072 or less keep F32. Without `-c`, ZINC lowers the default in
+4,096-token steps until the weights, KV cache, recurrent state, prefill and
+attention scratch and, with a NextN block, drafting state fit the card with
+1 GiB to spare; `--check` prints that plan. A server at such a context has one
+request slot. `--parallel 2` or more gives each slot an F32 cache of the
+longest context that fits.
+
+A long Q8 context also changes two kernels:
+
+- Decode attention splits each head's keys over up to 256 workgroups and
+  combines them, as Qwen4's does. That holds in the CLI, in a server slot and
+  in a NextN verify, which attends row by row with the same kernels, so
+  drafting keeps greedy output. `ZINC_ATTN_SPLIT=0` keeps one workgroup per
+  head.
+- Prompt attention multiplies F16 tiles of 1,024 keys, expanded once per KV
+  head, with F32 scores and softmax state: Qwen4's prompt attention.
+  `ZINC_F32_ATTN_BLAS=0` returns to the Q8 BLAS path with FP32 inputs. That
+  reverses the earlier choice to keep FP16 inputs opt-in (see
+  [precision](#precision-is-an-explicit-choice)); the parity rows below are
+  what it rests on.
+
+Measured on the R9700 with the managed Q4_K_M GGUFs, one server at the
+default context, prompt cache off. Prefill is the server's own prompt timing
+for one request; decode is that request's reply: 128 tokens, or at 258K the
+27 to 29 tokens of a recall answer. Held is card memory in use after loading,
+and peak the most during the requests, both less the idle card's. Recall
+is three prompts of about 258,000 tokens, each with three passphrases planted
+at 10%, 50% and 90%. Parity is 32 greedy tokens forced after a 200,000-token
+prompt, against llama.cpp 2ce91a907 with a `q8_0` cache: top-1 agreement, and
+mean and largest |Δ log p| of llama.cpp's top token.
+
+| Model                  | Held / peak     | Prefill 4K / 32K / 128K / 258K      | Decode after 4K / 32K / 128K / 258K | Recall at 258K | 200K parity                 |
+| ---------------------- | --------------- | ----------------------------------- | ----------------------------------- | -------------- | --------------------------- |
+| Qwen 3.5 9B            | 10.3 / 12.9 GiB | 2,693 / 2,759 / 1,687 / 1,098 tok/s | 86.9 / 74.4 / 49.4 / 34.7 tok/s     | 9 of 9         | 32/32, 0.019 mean, 0.23 max |
+| Qwen 3.6 27B           | 25.5 / 29.2 GiB | 957 / 863 / 536 / 353 tok/s         | 31.8 / 27.8 / 19.3 / 14.0 tok/s     | 9 of 9         | 32/32, 0.012 mean, 0.17 max |
+| Qwen 3.8 27B, NextN on | 27.0 / 30.8 GiB | 952 / 844 / 528 / 350 tok/s         | 70.4 / 47.2 / 23.7 / 18.3 tok/s     | 9 of 9         | 32/32, 0.012 mean, 0.14 max |
+
+The 3.8 row drafts with its NextN block. With `ZINC_MTP=0` its 128K reply is
+the same text and decodes at 19.3 tok/s. With `--parallel 4` the 3.8 server
+fits four F32 slots of 12,288 tokens.
+
+A short prompt at the default context still runs on the Q8 cache and the two
+kernels above, so its output differs slightly from F32's. The rows below are
+teacher-forced on llama.cpp's greedy text with its f16 cache, over four
+4,000-token prompts and 32 tokens each (128 positions): how often the top
+token agrees, and the mean |Δ log p| of the second-named side's top token.
+
+| Model        | Q8 default vs F32 | F32 vs llama.cpp | Q8 default vs llama.cpp |
+| ------------ | ----------------- | ---------------- | ----------------------- |
+| Qwen 3.5 9B  | 123/128, 0.028    | 117/128, 0.082   | 122/128, 0.074          |
+| Qwen 3.6 27B | 126/128, 0.028    | 123/128, 0.021   | 125/128, 0.027          |
+| Qwen 3.8 27B | 125/128, 0.030    | 125/128, 0.025   | 126/128, 0.025          |
+
+llama.cpp's own `q8_0` cache kept its f16 greedy text for between 2 and 32 of
+the 32 tokens on the same prompts.
+
+On a 16 GB card the plan keeps 262,144 Q8 tokens of the 9B (about 12.6 GiB);
+the 27B models take the [reduced-memory placement](ROCM.md#larger-models-on-the-rx-9070-xt)
+and its tested 2,048 tokens. That is the computed plan; no 16 GB card was
+available to measure it.
 
 ## Qwen4 35B-A3B
 

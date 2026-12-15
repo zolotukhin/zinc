@@ -2544,7 +2544,13 @@ fn topkMode(allocator: std.mem.Allocator, ids_arg: []const u8, k: u32, model_pat
     defer dev.deinit();
     var model = try loader.Model.load(allocator, dev.ctx, model_path);
     defer model.deinit();
-    var fwd = try Engine.init(allocator, &model, @max(512, @as(u32, @intCast(ids.len)) + 16));
+    // TOPK_CTX=N: allocate N context tokens, as a server's default does, so
+    // the cache format and kernels are the ones that context selects.
+    const ctx_tokens: u32 = if (host_io.getenv("TOPK_CTX")) |raw| std.fmt.parseInt(u32, raw, 10) catch {
+        std.debug.print("TOPK_CTX must be a token count, not {s}\n", .{raw});
+        return error.InvalidArgument;
+    } else 0;
+    var fwd = try Engine.init(allocator, &model, @max(@max(512, @as(u32, @intCast(ids.len)) + 16), ctx_tokens));
     defer fwd.deinit();
     const logits = try allocator.alloc(f32, fwd.vocab());
     defer allocator.free(logits);

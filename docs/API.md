@@ -24,24 +24,24 @@ preview, and CUDA is experimental. The table describes the current source
 tree, including the Metal preview and experimental CUDA. On an installed
 release, confirm with `zinc --help` and `GET /v1/capabilities`.
 
-| Feature           | Vulkan / Metal                  | ROCm / CUDA                                             |
-| ----------------- | ------------------------------- | ------------------------------------------------------- |
-| Chat responses    | JSON default; SSE optional      | JSON default; SSE optional (SSE default up to 0.2.0)    |
-| Raw responses     | JSON default; SSE optional      | JSON default; SSE optional (SSE default up to 0.2.0)    |
-| Chat sampling     | Supported                       | Qwen4 on HIP; other models greedy                       |
-| Serving           | Serialized; requests queue      | Batched; Gemma MoE, Inkling and Qwen4 use one slot      |
-| Default context   | Auto-sized                      | 2,048 per slot; managed Qwen4 262,144 and Inkling 4,096 |
-| Models            | Catalog and hot switching       | Installed-model switching                               |
-| Browser chat      | Included                        | HIP only                                                |
-| Prefix reuse      | Eligible Vulkan models          | Unavailable                                             |
-| Chat stop strings | Applied                         | Ignored                                                 |
-| Health details    | Model, queue, uptime and memory | Status, backend, context, queue and uptime              |
+| Feature           | Vulkan / Metal                  | ROCm / CUDA                                                                              |
+| ----------------- | ------------------------------- | ---------------------------------------------------------------------------------------- |
+| Chat responses    | JSON default; SSE optional      | JSON default; SSE optional (SSE default up to 0.2.0)                                     |
+| Raw responses     | JSON default; SSE optional      | JSON default; SSE optional (SSE default up to 0.2.0)                                     |
+| Chat sampling     | Supported                       | Qwen4 on HIP; other models greedy                                                        |
+| Serving           | Serialized; requests queue      | Batched; Gemma MoE, Inkling and Qwen4 use one slot, Qwen 3.5-3.8 too past 131,072 tokens |
+| Default context   | Auto-sized                      | 2,048 per slot; managed Qwen 3.5-3.8 and Qwen4 262,144, Inkling 4,096                    |
+| Models            | Catalog and hot switching       | Installed-model switching                                                                |
+| Browser chat      | Included                        | HIP only                                                                                 |
+| Prefix reuse      | Eligible Vulkan models          | Unavailable                                                                              |
+| Chat stop strings | Applied                         | Ignored                                                                                  |
+| Health details    | Model, queue, uptime and memory | Status, backend, context, queue and uptime                                               |
 
 Both chat APIs accept `max_completion_tokens` and `max_tokens`; tools depend on
 the model template. Vulkan/Metal default to 256 output tokens. ROCm/CUDA default
 to the CLI `-n` value (256 unless overridden), and `-c 0` selects the default
-context: 2,048 tokens per slot, or 262,144 for managed Qwen4 and 4,096 for
-managed Inkling. Native health returns 503 after GPU execution
+context: 2,048 tokens per slot, or 262,144 for managed Qwen 3.5-3.8 (fitted to
+the card) and Qwen4, and 4,096 for managed Inkling. Native health returns 503 after GPU execution
 failure. On ROCm/CUDA, a zero output
 limit uses the remaining context budget; send a positive limit for bounded
 portable requests.
@@ -799,8 +799,8 @@ zinc [options]
   --model-id <id>          Managed model id from the built-in catalog/cache
   -p, --port <port>        Server port (default: 8080; `zinc chat` defaults to 9090)
   -d, --device <id>        Vulkan/Metal index; ROCm/CUDA use native visibility environment variables
-  -c, --context <size>     Vulkan/Metal: auto; ROCm/CUDA: 2048 tokens per slot (managed Qwen4 262144, Inkling 4096)
-  --parallel <n>           Requests in flight / native request slots (default: 4; Gemma MoE and Inkling use 1; Qwen4 uses 1 unless given 2 to 8, with the Q8 cache)
+  -c, --context <size>     Vulkan/Metal: auto; ROCm/CUDA: 2048 tokens per slot (managed Qwen 3.5-3.8 and Qwen4 262144, Inkling 4096)
+  --parallel <n>           Requests in flight / native request slots (default: 4; Gemma MoE and Inkling use 1; Qwen 3.5-3.8 use 1 past 131072 tokens unless given more; Qwen4 uses 1 unless given 2 to 8, with the Q8 cache)
   --kv-quant <bits>        Reserved compatibility option; no runtime effect
   --prompt <text>          Single prompt mode (CLI only; does not start the server)
   -n, --max-tokens <n>     CLI generation token cap

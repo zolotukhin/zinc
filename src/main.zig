@@ -2283,6 +2283,8 @@ const AcceleratorResources = struct {
         const nslots = plan.slots;
         if (model.config.architecture == .qwen4 and nslots == 1 and !config.max_parallel_explicit)
             log.info("Qwen4 serves one request slot; pass --parallel 2 to {d} to decode requests together", .{kv_storage_mod.qwen4_max_slots})
+        else if (hybridLongSingleSlot(config, model.config, model.placement.host_embeddings, max_ctx))
+            log.info("{s} serves one request slot at {d} tokens; pass --parallel 2 or more to decode requests together, with shorter F32 contexts", .{ @tagName(model.config.architecture), plan.context })
         else if (nslots == 1 and config.max_parallel != 1)
             log.warn("{s} serving uses one request slot, ignoring --parallel {d}", .{ @tagName(model.config.architecture), config.max_parallel });
         const engine = try allocator.create(cuda_serve_mod.ServeEngine);
@@ -2568,7 +2570,19 @@ const ServePlanError = error{ TooManyQwen4Slots, Qwen4SlotContextTooLarge, Inval
 fn nativeServePlan(config: Config, cfg: @import("model/config.zig").ModelConfig, reduced_memory: bool, context: u32, kv_cache: ?[]const u8) ServePlanError!ServePlan {
     if (cfg.architecture == .qwen4 and !reduced_memory and config.max_parallel_explicit and config.max_parallel > 1)
         return qwen4SlotPlan(config.max_parallel, config.context_length, try qwen4SlotKv(kv_cache));
-    return .{ .slots = cudaServeSlotCount(config.max_parallel, acceleratorSingleSlot(cfg, reduced_memory)), .context = context };
+    const single = acceleratorSingleSlot(cfg, reduced_memory) or hybridLongSingleSlot(config, cfg, reduced_memory, context);
+    return .{ .slots = cudaServeSlotCount(config.max_parallel, single), .context = context };
+}
+
+/// Whether a Qwen 3.5, 3.6 or 3.8 hybrid serves one request slot at a context
+/// past kv_storage.f32_max_context (its 262,144-token default, or `-c`)
+/// because `--parallel` was not given, as Qwen4 does: the long context takes
+/// the Q8 cache, which serves one slot. Asked-for slots take the F32 cache,
+/// each at the context that fits beside the others (fitDefaultContext) or
+/// `-c`. Shorter contexts keep the usual slot count.
+fn hybridLongSingleSlot(config: Config, cfg: @import("model/config.zig").ModelConfig, reduced_memory: bool, context: u32) bool {
+    const hybrid = cfg.architecture == .qwen35 or cfg.architecture == .qwen2_moe;
+    return hybrid and !reduced_memory and !config.max_parallel_explicit and context > kv_storage_mod.f32_max_context;
 }
 
 /// nativeServePlan with the card in view: a slot context that is the model's
@@ -2672,10 +2686,17 @@ test "Qwen4 serves one slot unless --parallel asks for 2 to 8, which split the Q
 test "other architectures keep their slot rules and context" {
     var cfg = std.mem.zeroes(@import("model/config.zig").ModelConfig);
     cfg.architecture = .qwen35;
+    // Past 131,072 tokens the hybrids serve one slot unless --parallel asks
+    // for more; shorter contexts keep four.
+    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 262144 }, try nativeServePlan(.{}, cfg, false, 262144, null));
+    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 131072 }, try nativeServePlan(.{}, cfg, false, 131072, null));
     try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 2048 }, try nativeServePlan(.{}, cfg, false, 2048, null));
+    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 262144 }, try nativeServePlan(.{ .max_parallel = 4, .max_parallel_explicit = true }, cfg, false, 262144, null));
     try std.testing.expectEqual(ServePlan{ .slots = 16, .context = 2048 }, try nativeServePlan(.{ .max_parallel = 16, .max_parallel_explicit = true }, cfg, false, 2048, null));
     // Their format is resolved, not planned, so an explicit Q8 still refuses slots.
     try std.testing.expectEqual(@as(?kv_storage_mod.Format, null), (try nativeServePlan(.{}, cfg, false, 2048, "q8")).kv);
+    cfg.architecture = .gemma;
+    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 262144 }, try nativeServePlan(.{}, cfg, false, 262144, null));
     cfg.architecture = .inkling2_loop;
     try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 4096 }, try nativeServePlan(.{ .max_parallel = 4, .max_parallel_explicit = true }, cfg, false, 4096, null));
 }

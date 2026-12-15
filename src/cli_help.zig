@@ -34,7 +34,8 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
     const context_option = switch (backend) {
         .rocm =>
         \\  -c, --context <size>     Context tokens per slot (default: 2048; 0 = default)
-        \\                           Managed Qwen4 defaults to 262144 tokens and Inkling to 4096
+        \\                           Managed Qwen 3.5-3.8 and Qwen4 default to 262144 tokens
+        \\                           and Inkling to 4096; Qwen 3.5-3.8 fit it to the card
         \\
         ,
         .cuda, .level_zero => "  -c, --context <size>     Context tokens per slot (default: 2048; 0 also uses 2048)\n",
@@ -47,8 +48,9 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
     };
     const native_parallel_option = if (backend == .rocm)
         \\  --parallel <n>           Request slots (default: 4); supported models batch decode
-        \\                           Gemma MoE and Inkling use one slot; Qwen4 uses one
-        \\                           unless given 2 to 8, which share 262144 Q8 tokens
+        \\                           Gemma MoE and Inkling use one slot; Qwen 3.5-3.8 use one
+        \\                           past 131072 tokens unless given more, each then F32;
+        \\                           Qwen4 uses one unless given 2 to 8, which share 262144 Q8 tokens
         \\                           (98304 with ZINC_KV_CACHE=f32)
         \\                           Single-slot MTP needs --parallel 1
         \\
@@ -186,12 +188,16 @@ test "context and slot defaults match the models each backend runs" {
 
     const rocm = render(.rocm, false);
     try std.testing.expect(contains(rocm, "Context tokens per slot (default: 2048; 0 = default)\n"));
-    try std.testing.expect(contains(rocm, "Managed Qwen4 defaults to 262144 tokens and Inkling to 4096\n"));
-    try std.testing.expect(contains(rocm, "Gemma MoE and Inkling use one slot; Qwen4 uses one\n"));
+    try std.testing.expect(contains(rocm, "Managed Qwen 3.5-3.8 and Qwen4 default to 262144 tokens\n"));
+    try std.testing.expect(contains(rocm, "and Inkling to 4096; Qwen 3.5-3.8 fit it to the card\n"));
+    try std.testing.expect(contains(rocm, "Gemma MoE and Inkling use one slot; Qwen 3.5-3.8 use one\n"));
+    try std.testing.expect(contains(rocm, "past 131072 tokens unless given more, each then F32;\n"));
+    for ([_][]const u8{ "qwen35-9b-q4k-m", "qwen36-27b-q4k-m", "qwen38-27b-q4k-m" }) |id|
+        try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(catalog.find(id).?.*, .rocm));
     // The help's numbers are the budgets the slots share.
     try std.testing.expectEqual(@as(u32, 262144), @import("compute/kv_storage.zig").qwen4_q8_slot_budget);
     try std.testing.expectEqual(@as(u32, 98304), @import("compute/kv_storage.zig").qwen4_f32_slot_budget);
-    try std.testing.expect(contains(rocm, "unless given 2 to 8, which share 262144 Q8 tokens\n"));
+    try std.testing.expect(contains(rocm, "Qwen4 uses one unless given 2 to 8, which share 262144 Q8 tokens\n"));
     try std.testing.expect(contains(rocm, "(98304 with ZINC_KV_CACHE=f32)\n"));
     try std.testing.expect(!contains(rocm, "0 also uses 2048"));
 
