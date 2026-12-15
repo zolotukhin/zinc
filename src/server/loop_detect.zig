@@ -16,13 +16,16 @@
 //! advance by one fixed step from copy to copy, the block must be long, and
 //! the masked tail must not also repeat with a period shorter than that block.
 //!
+//! A loop that is not exact cycles a few phrasings ("Let me run the test." /
+//! "Step 1:" / "Running it now."), so a third form counts too: a stretch made
+//! mostly of prose lines already written in that stretch.
+//!
 //! How much repetition makes a loop depends on where it is (`reasoning` and
-//! `answer`): a request can ask for repeated output, but never for repeated
-//! reasoning. An answer that loops rarely repeats one block exactly: it cycles
-//! a few phrasings ("Let me run the test." / "Step 1:" / "Running it now."),
-//! so the answer also counts a third form, a stretch made mostly of lines it
-//! has already written in that stretch. Numbered records are what generated
-//! code and config look like, so the answer does not count the numbered form.
+//! `answer`). Both keep repetition up to about 2 KiB: a request can ask for
+//! repeated output, and a model that thinks first drafts it in its reasoning.
+//! The answer needs eight exact copies rather than four, and does not count
+//! the numbered form: numbered records are what generated code and config
+//! look like.
 const std = @import("std");
 
 /// The longest repeated block looked for.
@@ -67,9 +70,13 @@ pub const min_line_bytes: usize = 8;
 pub const min_line_words: usize = 3;
 pub const min_prose_percent: usize = 60;
 
-/// The open reasoning. Nobody asks for repeated reasoning, so four copies of a
-/// block over 128 bytes end it.
-pub const reasoning: Options = .{ .window = 1024, .min_span = 128, .min_repeats = 4 };
+/// The open reasoning: four copies of a block over at least 2 KiB. A model
+/// that thinks before answering drafts what it was asked for there, such as
+/// a line asked for ten times, back to back; such a draft up to about 2 KiB is
+/// kept, as it is in the answer. A real loop runs on and is cut a little later
+/// than four copies would cut it (Inkling's 218-byte list at about 6.3 KB
+/// instead of 5 KB).
+pub const reasoning: Options = .{ .window = max_window, .min_span = 2048, .min_repeats = 4, .line_window = 3072, .line_reuse_percent = 75 };
 
 /// The visible answer. A request can ask for one line ten times or a table of
 /// identical rows, so a loop there needs eight copies over 2 KiB, or 3 KiB of
@@ -346,23 +353,37 @@ fn repeatLine(buf: []u8, prefix: []const u8, line: []const u8, count: usize) ![]
 }
 
 test "a sentence written again and again is a loop, and one copy remains" {
+    var buf: [4096]u8 = undefined;
     const sentence = "I should also mention type safety. ";
-    const text = "Let me think. " ++ sentence ++ sentence ++ sentence ++ sentence;
+    // 59 copies of this 35-byte sentence are the reasoning's 2 KiB.
+    const text = try repeatLine(&buf, "Let me think. ", sentence, 59);
     const found = find(text, reasoning) orelse return error.TestExpectedLoop;
     try std.testing.expectEqual(sentence.len, found.period);
     try std.testing.expectEqual(Loop.Kind.exact, found.kind);
     try std.testing.expectEqualStrings("Let me think. " ++ sentence, text[0..found.cut]);
-    // Three copies are not yet a loop.
-    try std.testing.expectEqual(@as(?Loop, null), find("Let me think. " ++ sentence ++ sentence ++ sentence, reasoning));
+    var shorter: [4096]u8 = undefined;
+    try std.testing.expectEqual(@as(?Loop, null), find(try repeatLine(&shorter, "Let me think. ", sentence, 58), reasoning));
+}
+
+test "a model drafting what it was asked for in its reasoning is not cut" {
+    var buf: [16384]u8 = undefined;
+    // Qwen 3.5 9B, asked for one line ten times with thinking on, drafted the
+    // ten lines in its reasoning, indented, before answering.
+    const draft = try repeatLine(&buf, "1.  **Analyze the Request:** the sentence, ten times, one per line.\n2.  **Draft:**\n", "    The loop detector must leave legitimate answers alone.\n", 10);
+    try std.testing.expectEqual(@as(?Loop, null), firstLoop(draft, 1, reasoning));
+    // A block that keeps coming is cut once it spans 2 KiB, one copy kept.
+    const block = "Wait, I need to re-check the list. The third item repeats the first, so the list is wrong. Let me write it out again from the start.\n";
+    const looping = try repeatLine(&buf, "Let me check the list.\n", block, 40);
+    const found = firstLoop(looping, 1, reasoning) orelse return error.TestExpectedLoop;
+    try std.testing.expect(found.cut <= "Let me check the list.\n".len + block.len);
 }
 
 test "an answer may repeat what was asked for, and a loop that runs on is still cut" {
     var buf: [16384]u8 = undefined;
     const sentence = "All work and no play makes Jack a dull boy.\n";
-    // Ten copies, as asked: the answer keeps them, the reasoning would not.
+    // Ten copies, as asked, are kept.
     const ten = try repeatLine(&buf, "Here it is, ten times:\n\n", sentence, 10);
-    try std.testing.expectEqual(@as(?Loop, null), firstLoop(ten, 1, answer));
-    try std.testing.expect(firstLoop(ten, 1, reasoning) != null);
+    for (both) |options| try std.testing.expectEqual(@as(?Loop, null), firstLoop(ten, 1, options));
     // Twenty identical rows of a table, 1,020 bytes.
     const table = try repeatLine(&buf, "| Setting | State | Retries | Backoff |\n| --- | --- | --- | --- |\n", "| retry | enabled | 3 attempts | exponential, 2 s base |\n", 20);
     try std.testing.expectEqual(@as(?Loop, null), firstLoop(table, 1, answer));
@@ -395,7 +416,7 @@ test "a numbered list cycling the same items is a loop" {
     var buf: [4096]u8 = undefined;
     var len: usize = 0;
     const items = [_][]const u8{ "Faster Qwen MTP (duplicate)", "Native context (duplicate)", "ROCm single-slot (duplicate)" };
-    for (0..24) |i| {
+    for (0..80) |i| {
         const line = try std.fmt.bufPrint(buf[len..], "{d}. {s}\n", .{ 240 + i, items[i % items.len] });
         len += line.len;
     }
@@ -408,9 +429,13 @@ test "a numbered list cycling the same items is a loop" {
 
 test "a loop in another script is caught, a diagram border is not" {
     const sentence = "Я должен упомянуть безопасность типов. ";
-    const text = "Начнём. " ++ sentence ++ sentence ++ sentence ++ sentence;
-    const found = find(text, reasoning) orelse return error.TestExpectedLoop;
-    try std.testing.expectEqualStrings("Начнём. " ++ sentence, text[0..found.cut]);
+    var text_buf: [4096]u8 = undefined;
+    const text = try repeatLine(&text_buf, "Начнём. ", sentence, 40);
+    const found = firstLoop(text, 1, reasoning) orelse return error.TestExpectedLoop;
+    // Streamed, the block first completes rotated (". Я ... типов"), so the
+    // copy kept may lack its last two bytes.
+    try std.testing.expect(std.mem.startsWith(u8, "Начнём. " ++ sentence, text[0..found.cut]));
+    try std.testing.expect(found.cut + 2 >= ("Начнём. " ++ sentence).len);
     var buf: [4096]u8 = undefined;
     var len: usize = 0;
     len += (try std.fmt.bufPrint(buf[len..], "One SM\n┌", .{})).len;

@@ -7039,17 +7039,19 @@ fn streamCopiesUntilStop(text: *std.ArrayList(u8), prefix: []const u8, unit: []c
 test "an answer loop is cut once it runs past what a request could ask for" {
     const sentence = "I should also mention type safety. ";
     const looping = "I should cover the main types. " ++ sentence ++ sentence ++ sentence ++ sentence;
-    // Four copies: kept in an answer, cut in open reasoning.
-    try std.testing.expectEqual(@as(?ChatStop, null), findStreamingStop(looping, chat_stop_strs[0..], false));
-    const reasoning_stop = findStreamingStop(looping, chat_stop_strs[0..], true) orelse return error.TestExpectedStop;
-    try std.testing.expectEqual(@as(?FinishDetail, .reasoning_loop), reasoning_stop.detail);
-    // Without end, the answer is cut too, after 2 KiB of copies, and one copy remains.
-    var text: std.ArrayList(u8) = .empty;
-    defer text.deinit(std.testing.allocator);
-    const stop = (try streamCopiesUntilStop(&text, "I should cover the main types. ", sentence, 200, false)) orelse return error.TestExpectedStop;
-    try std.testing.expectEqual(@as(?FinishDetail, .answer_loop), stop.detail);
-    try std.testing.expect(text.items.len >= 2048);
-    try std.testing.expectEqualStrings("I should cover the main types. " ++ sentence, text.items[0..stop.index]);
+    // Four copies are kept, in an answer and in open reasoning.
+    for ([_]bool{ false, true }) |thinking| {
+        try std.testing.expectEqual(@as(?ChatStop, null), findStreamingStop(looping, chat_stop_strs[0..], thinking));
+    }
+    // Without end, both are cut after 2 KiB of copies, and one copy remains.
+    for ([_]bool{ false, true }, [_]FinishDetail{ .answer_loop, .reasoning_loop }) |thinking, detail| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(std.testing.allocator);
+        const stop = (try streamCopiesUntilStop(&text, "I should cover the main types. ", sentence, 200, thinking)) orelse return error.TestExpectedStop;
+        try std.testing.expectEqual(@as(?FinishDetail, detail), stop.detail);
+        try std.testing.expect(text.items.len >= 2048);
+        try std.testing.expectEqualStrings("I should cover the main types. " ++ sentence, text.items[0..stop.index]);
+    }
     const normal = "Zig is a systems programming language. It features manual memory management. It compiles to native code.";
     try std.testing.expectEqual(@as(?ChatStop, null), findStreamingStop(normal, chat_stop_strs[0..], false));
 }
@@ -7090,8 +7092,9 @@ test "findStreamingStopStart still stops a looping answer after the reasoning" {
 }
 
 test "findStreamingStopStart stops a tight loop in open reasoning but not distant restatements" {
-    const tight = "Let me think. I should also mention type safety. I should also mention type safety. I should also mention type safety. I should also mention type safety.";
-    const stop = findStreamingStop(tight, chat_stop_strs[0..], true) orelse return error.TestExpectedStop;
+    var tight: std.ArrayList(u8) = .empty;
+    defer tight.deinit(std.testing.allocator);
+    const stop = (try streamCopiesUntilStop(&tight, "Let me think. ", "I should also mention type safety. ", 100, true)) orelse return error.TestExpectedStop;
     try std.testing.expectEqual(@as(?FinishDetail, .reasoning_loop), stop.detail);
 
     // Natural, non-repeating prose between restatements: a run of identical

@@ -357,16 +357,19 @@ Streaming tool calls are emitted atomically as `delta.tool_calls` chunks, with
 
 #### Loops the server ends
 
-A chat request without tools ends early when the model falls into a loop. The
-server looks at the end of the open reasoning, or of the visible answer, after
-every token:
+On the Vulkan and Metal server, a chat request without tools ends early when
+the model falls into a loop. The ROCm and CUDA server does not check for loops
+yet: a loop there runs to `max_tokens`. The server looks at the end of the open
+reasoning, or of the visible answer, after every token:
 
 - **Reasoning** is cut when one block of at least 16 bytes and 8 letters
-  repeats back to back four times over at least 128 bytes. Nobody asks for
-  repeated reasoning, so this is cut early.
-  A numbered list that cycles the same items while its counter rises counts
-  too, once its block is 64 bytes, spans two or more lines, and its numbers
-  only count up; rows of data, whose numbers vary, do not.
+  repeats back to back at least four times over at least 2 KiB, or when a
+  3 KiB stretch is made mostly (75%) of prose lines it already wrote in that
+  stretch. A model that thinks before answering drafts what it was asked for
+  in its reasoning, so a draft up to about 2 KiB is kept. A numbered list that
+  cycles the same items while its counter rises counts too, once its block is
+  64 bytes, spans two or more lines, and its numbers only count up; rows of
+  data, whose numbers vary, do not.
 - **The visible answer** needs much more: eight copies over at least 2 KiB, or
   a 3 KiB stretch made mostly (75%) of prose lines it already wrote in that
   stretch, which catches a model cycling a few phrasings. Only prose lines
@@ -376,12 +379,12 @@ every token:
   request to repeat output past about 2 KiB is cut, and a loop runs on and is
   cut a few KiB in.
 
-Separately from loops, a non-streamed answer with thinking on is ended where
-the model restarts it: where its first 96 bytes come again at the start of a
-line, the rest is dropped (assistant turns sent back as history are trimmed
-the same way). An answer whose first line comes again right away, such as one
-line asked for ten times, is kept; a block of several lines asked for more
-than once is cut to its first copy.
+Separately from loops, the Vulkan and Metal server ends a non-streamed answer
+with thinking on where the model restarts it: where its first 96 bytes come
+again at the start of a line, the rest is dropped (assistant turns sent back as
+history are trimmed the same way). An answer whose first line comes again right
+away, such as one line asked for ten times, is kept; a block of several lines
+asked for more than once is cut to its first copy.
 
 The server then ends generation, logs a warning, and reports the cut beside
 `finish_reason: "stop"`, in the non-streaming choice and in the final
