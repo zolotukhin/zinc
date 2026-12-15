@@ -100,16 +100,12 @@ fn gemmaKvBytes(c: ModelConfig, context: u32, format: kv_storage.Format, mirrore
     return std.math.add(u64, global, try mul(&.{ rows, c.swa_kv_dim, 4, c.swa_layer_count, 2 }));
 }
 
-/// ForwardGemma's scratch for a long prefill of `T`-token chunks over a
-/// `context`-position cache: one batch (ensureBatch: per token the hidden,
-/// norm, o, ffn_norm and down rows, q and attn_out, k and v, gate, up and
-/// GeGLU, MoE models' expert rows, F16 and Q8 activations; per head a score
-/// and probability for every position) and the key-tiled attention
-/// (ensureTiled: per query-head row F16 queries, F32 accumulator and softmax
-/// state, F32 scores and F16 probabilities for 1,024 keys; F16 K and V for one
-/// tile). The MoE model's F16 weight copies are planned beside it
-/// (`gemmaPrefillPlan`).
-fn gemmaScratchBytes(c: ModelConfig, context: u32, T: u64) !u64 {
+/// ForwardGemma's batch scratch for `T` tokens over a `context`-position
+/// cache (ensureBatch): per token the hidden, norm, o, ffn_norm and down rows,
+/// q and attn_out, k and v, gate, up and GeGLU, MoE models' expert rows, F16
+/// and Q8 activations; per head a score and probability for every position.
+/// A prompt prefilled as one batch holds this for its length.
+fn gemmaBatchBytes(c: ModelConfig, context: u32, T: u64) !u64 {
     const n_embd: u64 = c.hidden_dim;
     const q_dim: u64 = @as(u64, c.n_heads) * c.head_dim;
     const kv_dim: u64 = @max(c.swa_kv_dim, c.global_kv_dim);
@@ -124,10 +120,34 @@ fn gemmaScratchBytes(c: ModelConfig, context: u32, T: u64) !u64 {
     bytes = try std.math.add(u64, bytes, try mul(&.{ T, @max(nu * c.intermediate_dim, @max(ff, @max(q_dim, n_embd))) / 32, 36 }));
     bytes = try std.math.add(u64, bytes, try mul(&.{ c.n_heads, context, 6 }));
     if (c.n_experts > 0) bytes = try std.math.add(u64, bytes, memory_plan.densePrefillWeightScratchBytes(c.hidden_dim, @intCast(q_dim), @intCast(ff)));
+    return bytes;
+}
+
+/// ForwardGemma's hipBLAS attention scratch for a whole prompt of `T` tokens
+/// (blasPrefillAttention on ROCm): F16 Q, K and V rows, and F32 scores with
+/// F16 probabilities for query chunks of about 16M scores.
+fn gemmaBlasAttnBytes(c: ModelConfig, T: u64) !u64 {
+    const q_dim: u64 = @as(u64, c.n_heads) * c.head_dim;
+    const kv_dim: u64 = @max(c.swa_kv_dim, c.global_kv_dim);
+    const rows = @min(T, @max(16, (16 * 1024 * 1024) / @max(1, c.n_heads * T)));
+    const scores = try mul(&.{ c.n_heads, rows, T });
+    return std.math.add(u64, try mul(&.{ T, q_dim + 2 * kv_dim, 2 }), try mul(&.{ scores, 6 }));
+}
+
+/// ForwardGemma's key-tiled attention scratch for a long-prefill chunk of `T`
+/// tokens (ensureTiled): per query-head row F16 queries, F32 accumulator and
+/// softmax state, F32 scores and F16 probabilities for 1,024 keys; F16 K and V
+/// for one tile.
+fn gemmaTiledBytes(c: ModelConfig, T: u64) !u64 {
     const keys = 1024;
     const global_heads: u64 = c.global_kv_dim / @max(1, c.head_dim);
-    const tiled = try std.math.add(u64, try mul(&.{ c.n_heads, T, @as(u64, c.head_dim) * 6 + 8 + keys * 6 }), try mul(&.{ 2, global_heads, keys, c.head_dim, 2 }));
-    return std.math.add(u64, bytes, tiled);
+    return std.math.add(u64, try mul(&.{ c.n_heads, T, @as(u64, c.head_dim) * 6 + 8 + keys * 6 }), try mul(&.{ 2, global_heads, keys, c.head_dim, 2 }));
+}
+
+/// ForwardGemma's scratch for a long prefill of `T`-token chunks over a
+/// `context`-position cache: one chunk's batch and its key-tiled attention.
+fn gemmaScratchBytes(c: ModelConfig, context: u32, T: u64) !u64 {
+    return std.math.add(u64, try gemmaBatchBytes(c, context, T), try gemmaTiledBytes(c, T));
 }
 
 /// The long prefill's chunk where it fits the card: main's chunk, so prompts
@@ -158,17 +178,29 @@ pub fn gemmaPrefillChunk(config: ModelConfig, weights: u64, context: u32, slots:
 }
 
 /// What ForwardGemma's prefill holds beside the estimate's weights, K/V and
-/// runtime (`gemmaPrefillPlan`). Each part moves memory, and the chunk and the
-/// weight copies also move the logits, so all of them come from the estimate
-/// for the card, never from the memory free.
+/// runtime (`gemmaPrefillPlan`). Each part moves memory, and the chunk, the
+/// whole-prompt limit and the weight cache also move the logits, so all of
+/// them come from the estimate for the card, never from the memory free.
 pub const GemmaPrefillPlan = struct {
     /// The long prefill's chunk (`gemmaPrefillChunk`).
     chunk: u32,
     /// Whether one sequence's sliding rings are mirrored (logit-neutral).
     mirror: bool,
+    /// Prompts of at most this many tokens prefill as one batch, whose
+    /// scratch grows with the prompt; longer ones take the long prefill.
+    whole_max: u32,
     /// Device bytes the prefill's F16 copies of Q8_0 weights may take.
     weight_cache_bytes: u64,
 };
+
+/// Whole prompts up to this many tokens come before the F16 weight copies in
+/// `gemmaPrefillPlan`. Measured on the 26B at `-c 131072` (R9700, warm, a
+/// 4,016-token prompt): one batch prefills 1.9x as fast as 2,048-token chunks
+/// (3,343 vs 1,758 tok/s without copies), while all 3,137 MiB of copies gain
+/// 1.3x (4,349 vs 3,343 whole). Past 8,192 tokens the copies come first, so a
+/// context that holds both keeps every copy: the 26B's 131,072 keeps all of
+/// them and whole prompts to 9,471 tokens.
+pub const gemma_whole_first: u32 = 8192;
 
 /// The prefill plan for `slots` sequences of `context` positions on a card of
 /// `device_bytes`, in order of priority, each from what the earlier ones and
@@ -177,20 +209,55 @@ pub const GemmaPrefillPlan = struct {
 /// 1. the long prefill's chunk (`gemmaPrefillChunk`), with its scratch;
 /// 2. `mirror_bytes` of mirrored sliding rings for one sequence, when they
 ///    fit beside the chunk's scratch (request slots count theirs already);
-/// 3. up to `weight_cache_want` bytes of F16 weight copies.
+/// 3. whole-prompt batches up to `gemma_whole_first` tokens (or `whole_start`,
+///    if less);
+/// 4. up to `weight_cache_want` bytes of F16 weight copies;
+/// 5. longer whole-prompt batches, up to `whole_start` tokens.
 ///
-/// A model whose layout `estimate` does not model keeps main's chunk, the
-/// mirror and no weight copies.
-pub fn gemmaPrefillPlan(config: ModelConfig, weights: u64, context: u32, slots: u32, format: kv_storage.Format, host_embeddings: bool, device_bytes: u64, mirror_bytes: u64, weight_cache_want: u64) !GemmaPrefillPlan {
+/// A whole prompt's batch scratch and hipBLAS attention scratch must fit
+/// beside a chunk's key-tiled attention scratch: each stays allocated once
+/// used. A model whose layout `estimate` does not model keeps main's chunk and
+/// limit, the mirror and no weight cache.
+pub fn gemmaPrefillPlan(config: ModelConfig, weights: u64, context: u32, slots: u32, format: kv_storage.Format, host_embeddings: bool, device_bytes: u64, mirror_bytes: u64, whole_start: u32, weight_cache_want: u64) !GemmaPrefillPlan {
     const chunk = try gemmaPrefillChunk(config, weights, context, slots, format, host_embeddings, device_bytes);
-    if (!gemmaLayout(config)) return .{ .chunk = chunk, .mirror = mirror_bytes > 0, .weight_cache_bytes = 0 };
+    if (!gemmaLayout(config)) return .{ .chunk = chunk, .mirror = mirror_bytes > 0, .whole_max = whole_start, .weight_cache_bytes = 0 };
     const e = try estimate(config, weights, context, slots, format, host_embeddings);
     var fixed = try std.math.add(u64, e.estimated_total_bytes - e.scratch_bytes, fit_headroom_bytes);
     const scratch = try gemmaScratchBytes(config, context, chunk);
     const mirror = mirror_bytes > 0 and try std.math.add(u64, try std.math.add(u64, fixed, scratch), mirror_bytes) <= device_bytes;
     if (mirror) fixed += mirror_bytes;
     const room = device_bytes -| fixed;
-    return .{ .chunk = chunk, .mirror = mirror, .weight_cache_bytes = @min(weight_cache_want, room -| scratch) };
+    const tiled = try gemmaTiledBytes(config, chunk);
+    const first = try gemmaWholeMax(config, context, chunk, 0, @min(whole_start, gemma_whole_first), room -| tiled);
+    // The copies leave the first whole prompts, and a whole prompt of the
+    // chunk's length, their scratch: every prompt the long prefill takes fits
+    // beside the attention scratch a shorter whole prompt leaves allocated.
+    const reserved = @max(
+        try std.math.add(u64, scratch, try gemmaBlasAttnBytes(config, chunk)),
+        try std.math.add(u64, try gemmaWholeBytes(config, context, chunk, first), tiled),
+    );
+    const cache = @min(weight_cache_want, room -| reserved);
+    const whole_max = try gemmaWholeMax(config, context, chunk, first, whole_start, room -| cache -| tiled);
+    return .{ .chunk = chunk, .mirror = mirror, .whole_max = whole_max, .weight_cache_bytes = cache };
+}
+
+/// Bytes a whole prompt of `tokens` keeps allocated: the batch scratch of the
+/// longer of it and a chunk, which a later long prompt reuses or grows, and
+/// its hipBLAS attention scratch.
+fn gemmaWholeBytes(config: ModelConfig, context: u32, chunk: u32, tokens: u32) !u64 {
+    return std.math.add(u64, try gemmaBatchBytes(config, context, @max(tokens, chunk)), try gemmaBlasAttnBytes(config, tokens));
+}
+
+/// The longest whole prompt from `lo` (assumed to fit) to `hi` tokens whose
+/// `gemmaWholeBytes` fit in `left`.
+fn gemmaWholeMax(config: ModelConfig, context: u32, chunk: u32, lo_start: u32, hi_start: u32, left: u64) !u32 {
+    var lo = lo_start;
+    var hi = @max(lo_start, hi_start);
+    while (lo < hi) {
+        const mid = lo + (hi - lo + 1) / 2;
+        if (try gemmaWholeBytes(config, context, chunk, mid) <= left) lo = mid else hi = mid - 1;
+    }
+    return lo;
 }
 
 /// Use the native server's F32 default (or explicit Q8). Multiple slots are
@@ -771,7 +838,7 @@ test "Gemma 4's long-prefill chunk is a function of the estimate's inputs and th
     try std.testing.expectEqual(start, try gemmaPrefillChunk(unread, w31, 262144, 1, .q8, false, r9700_bytes));
 }
 
-test "Gemma 4's prefill plan: the chunk, the mirror, then the weight copies" {
+test "Gemma 4's prefill plan: the chunk, the mirror, whole prompts to 8,192 tokens, the weight cache, then longer whole prompts" {
     const g31 = testGemma(.b31);
     const g26 = testGemma(.b26);
     const w31: u64 = 18_307_897_584;
@@ -782,30 +849,51 @@ test "Gemma 4's prefill plan: the chunk, the mirror, then the weight copies" {
     const m31: u64 = 1600 * mib;
     // The 26B's Q8_0 attention and shared-expert weights as F16.
     const want: u64 = 3137 * mib;
-    // At 131,072 tokens the 26B holds every copy beside the mirror.
-    try std.testing.expectEqual(GemmaPrefillPlan{ .chunk = 2048, .mirror = true, .weight_cache_bytes = want }, try gemmaPrefillPlan(g26, w26, 131072, 1, .f32, false, r9700_bytes, m26, want));
-    // At 262,144 the copies take what the chunk's scratch leaves.
-    const p262 = try gemmaPrefillPlan(g26, w26, 262144, 1, .f32, false, r9700_bytes, m26, want);
+    // At 32,768 tokens the 26B holds every copy and whole prompts up to
+    // 16,384 tokens; at 131,072, every copy and whole prompts to 9,471.
+    const p32 = try gemmaPrefillPlan(g26, w26, 32768, 1, .f32, false, r9700_bytes, m26, 16384, want);
+    try std.testing.expectEqual(GemmaPrefillPlan{ .chunk = 2048, .mirror = true, .whole_max = 16384, .weight_cache_bytes = want }, p32);
+    const p131 = try gemmaPrefillPlan(g26, w26, 131072, 1, .f32, false, r9700_bytes, m26, 16384, want);
+    try std.testing.expectEqual(GemmaPrefillPlan{ .chunk = 2048, .mirror = true, .whole_max = 9471, .weight_cache_bytes = want }, p131);
+    // Past that, whole prompts up to 8,192 tokens come before the copies: at
+    // 196,608 they take 8,193 tokens and leave the copies about 1,244 MiB; at
+    // 262,144 whole prompts fit only to 5,683 tokens and leave no copy.
+    const p196 = try gemmaPrefillPlan(g26, w26, 196608, 1, .f32, false, r9700_bytes, m26, 16384, want);
+    try std.testing.expectEqual(@as(u32, 8193), p196.whole_max);
+    try std.testing.expect(p196.weight_cache_bytes > 1200 * mib and p196.weight_cache_bytes < 1300 * mib);
+    const p262 = try gemmaPrefillPlan(g26, w26, 262144, 1, .f32, false, r9700_bytes, m26, 16384, want);
     try std.testing.expectEqual(@as(u32, 2048), p262.chunk);
     try std.testing.expect(p262.mirror);
-    try std.testing.expect(p262.weight_cache_bytes > 2000 * mib and p262.weight_cache_bytes < want);
-    // Everything planned fits the card with the headroom.
+    try std.testing.expectEqual(@as(u32, 5683), p262.whole_max);
+    try std.testing.expect(p262.weight_cache_bytes < mib);
+    // Without copies to plan the whole-prompt limit is the same: the copies
+    // never take room from whole prompts up to 8,192 tokens.
+    try std.testing.expectEqual(p262.whole_max, (try gemmaPrefillPlan(g26, w26, 262144, 1, .f32, false, r9700_bytes, m26, 16384, 0)).whole_max);
+    try std.testing.expect(gemma_whole_first == 8192);
+    // Everything planned fits the card with the headroom, and one more
+    // whole-prompt token would not.
     for ([_]u32{ 65536, 131072, 196608, 262144 }) |ctx| {
-        const p = try gemmaPrefillPlan(g26, w26, ctx, 1, .f32, false, r9700_bytes, m26, want);
+        const p = try gemmaPrefillPlan(g26, w26, ctx, 1, .f32, false, r9700_bytes, m26, 16384, want);
         const e = try estimate(g26, w26, ctx, 1, .f32, false);
         const fixed = e.estimated_total_bytes - e.scratch_bytes + fit_headroom_bytes + (if (p.mirror) m26 else 0) + p.weight_cache_bytes;
         try std.testing.expect(fixed + try gemmaScratchBytes(g26, ctx, p.chunk) <= r9700_bytes);
+        const kept = fixed + try gemmaTiledBytes(g26, p.chunk);
+        try std.testing.expect(kept + try gemmaBatchBytes(g26, ctx, @max(p.whole_max, p.chunk)) + try gemmaBlasAttnBytes(g26, p.whole_max) <= r9700_bytes);
+        try std.testing.expect(kept + try gemmaBatchBytes(g26, ctx, @max(p.whole_max + 1, p.chunk)) + try gemmaBlasAttnBytes(g26, p.whole_max + 1) > r9700_bytes);
     }
     // The 31B has no copies to plan. At its F32 default of 69,632 it takes
-    // 512-token chunks and no mirror (it would not fit beside them); at 8,192
-    // tokens the mirror fits.
-    try std.testing.expectEqual(GemmaPrefillPlan{ .chunk = 512, .mirror = false, .weight_cache_bytes = 0 }, try gemmaPrefillPlan(g31, w31, 69632, 1, .f32, false, r9700_bytes, m31, 0));
-    try std.testing.expect((try gemmaPrefillPlan(g31, w31, 8192, 1, .f32, false, r9700_bytes, m31, 0)).mirror);
+    // 512-token chunks, no mirror (it would not fit beside them), and whole
+    // prompts up to 642 tokens; at 8,192 tokens the mirror fits.
+    try std.testing.expectEqual(GemmaPrefillPlan{ .chunk = 512, .mirror = false, .whole_max = 642, .weight_cache_bytes = 0 }, try gemmaPrefillPlan(g31, w31, 69632, 1, .f32, false, r9700_bytes, m31, 16384, 0));
+    try std.testing.expectEqual(GemmaPrefillPlan{ .chunk = 2048, .mirror = false, .whole_max = 1265, .weight_cache_bytes = 0 }, try gemmaPrefillPlan(g31, w31, 61440, 1, .f32, false, r9700_bytes, m31, 16384, 0));
+    try std.testing.expect((try gemmaPrefillPlan(g31, w31, 8192, 1, .f32, false, r9700_bytes, m31, 16384, 0)).mirror);
+    // With Q8 at 262,144 nothing is left beside the minimum chunk.
+    try std.testing.expectEqual(GemmaPrefillPlan{ .chunk = 256, .mirror = false, .whole_max = 0, .weight_cache_bytes = 0 }, try gemmaPrefillPlan(g31, w31, 262144, 1, .q8, false, r9700_bytes, m31, 16384, 0));
     // The same inputs give the same plan: nothing else is read.
-    for (0..3) |_| try std.testing.expectEqual(p262, try gemmaPrefillPlan(g26, w26, 262144, 1, .f32, false, r9700_bytes, m26, want));
-    // Without the sliding-window layout nothing is modelled: main's chunk,
-    // the mirror where asked, and no copies.
+    for (0..3) |_| try std.testing.expectEqual(p262, try gemmaPrefillPlan(g26, w26, 262144, 1, .f32, false, r9700_bytes, m26, 16384, want));
+    // Without the sliding-window layout nothing is modelled: main's chunk and
+    // limit, the mirror where asked, and no copies.
     var unread = g26;
     unread.swa_layer_count = 0;
-    try std.testing.expectEqual(GemmaPrefillPlan{ .chunk = 2048, .mirror = true, .weight_cache_bytes = 0 }, try gemmaPrefillPlan(unread, w26, 262144, 1, .f32, false, r9700_bytes, m26, want));
+    try std.testing.expectEqual(GemmaPrefillPlan{ .chunk = 2048, .mirror = true, .whole_max = 16384, .weight_cache_bytes = 0 }, try gemmaPrefillPlan(unread, w26, 262144, 1, .f32, false, r9700_bytes, m26, 16384, want));
 }

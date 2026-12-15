@@ -590,7 +590,9 @@ pub const ForwardGemma = struct {
     /// of the prompt). Global layers then attend with key-tiled hipBLAS
     /// GEMMs, sliding layers with the per-sequence kernels. Gemma's
     /// whole-prompt path stays faster up to 16,384 tokens; Muse's is not past
-    /// 4,096 (`muse_long_prefill_min`).
+    /// 4,096 (`muse_long_prefill_min`). Lower where the whole prompt's batch
+    /// scratch would not fit the card by the estimate (`prefillPlan`), so no
+    /// prompt up to the context fails to allocate it.
     /// ZINC_GEMMA_LONG_PREFILL_MIN and ZINC_GEMMA_LONG_PREFILL_CHUNK override.
     long_prefill_min: u32 = split_min_default,
     /// The long prefill's chunk (`prefillPlan`), set for the cache at init
@@ -1198,7 +1200,6 @@ pub const ForwardGemma = struct {
         // An override may only lower the threshold: past 16,384 keys the
         // per-head kernels' scores no longer fit their shared memory.
         self.split_min = if (split_ok) @min(envU32("ZINC_GEMMA_SPLIT_MIN", split_min_default), split_min_default) else std.math.maxInt(u32);
-        self.long_prefill_min = envU32("ZINC_GEMMA_LONG_PREFILL_MIN", if (d.is_muse) muse_long_prefill_min else split_min_default);
         errdefer self.q8_f16_planned.deinit(allocator);
         try self.applyPrefillPlan(plan);
         if (max_ctx > self.split_min or global_kv == .q8) {
@@ -3452,11 +3453,12 @@ pub const ForwardGemma = struct {
         }
     }
 
-    /// Take `plan`'s long-prefill chunk, and plan the weight cache: its groups
-    /// in order, each whole while the plan's bytes hold it. Cached copies the
-    /// new plan leaves out are freed.
+    /// Take `plan`'s long-prefill chunk and whole-prompt limit, and plan the
+    /// weight cache: its groups in order, each whole while the plan's bytes
+    /// hold it. Cached copies the new plan leaves out are freed.
     fn applyPrefillPlan(self: *ForwardGemma, plan: native_memory_estimate.GemmaPrefillPlan) !void {
         self.long_prefill_chunk = plan.chunk;
+        self.long_prefill_min = plan.whole_max;
         const cache = if (self.q8_f16_cache) |*c| c else return;
         self.q8_f16_planned.clearRetainingCapacity();
         var bytes: u64 = 0;
@@ -3479,8 +3481,8 @@ pub const ForwardGemma = struct {
             self.q8_f16_cache_bytes -= b.size;
             buffer.freeBuffer(&b);
         };
-        log.info("Gemma prefill: long-prefill chunks of {d}, F16 weight copies {d} of {d} MiB ({d} of {d} groups)", .{
-            plan.chunk, bytes / (1024 * 1024), want / (1024 * 1024), planned, self.q8_f16_groups.len,
+        log.info("Gemma prefill: whole prompts up to {d} tokens, long-prefill chunks of {d}, F16 weight copies {d} of {d} MiB ({d} of {d} groups)", .{
+            plan.whole_max, plan.chunk, bytes / (1024 * 1024), want / (1024 * 1024), planned, self.q8_f16_groups.len,
         });
     }
 
@@ -5036,17 +5038,19 @@ const muse_long_prefill_chunk: u32 = 2048;
 /// The prefill plan (native_memory_estimate.gemmaPrefillPlan) for `slots`
 /// sequences of `context` positions on this card, wishing for every group of
 /// `groups`, with the overrides applied: Muse's fixed chunk, then
-/// ZINC_GEMMA_LONG_PREFILL_CHUNK for the chunk, and ZINC_PRE_DEQUANT_MB as a
-/// cap on the cache.
+/// ZINC_GEMMA_LONG_PREFILL_CHUNK for the chunk, ZINC_GEMMA_LONG_PREFILL_MIN
+/// for the whole-prompt limit, and ZINC_PRE_DEQUANT_MB as a cap on the cache.
 /// The model, the context, the slots, the format and the card decide it, as
 /// they decide the fitted context, never the memory free when a prompt runs.
 fn prefillPlan(model: *const loader.Model, context: u32, slots: u32, format: kv_storage.Format, is_muse: bool, mirror_bytes: u64, groups: []const WeightCacheGroup) !native_memory_estimate.GemmaPrefillPlan {
     var want: u64 = 0;
     for (groups) |g| want += g.bytes;
     if (host_io.getenv("ZINC_PRE_DEQUANT_MB") != null) want = @min(want, @as(u64, envU32("ZINC_PRE_DEQUANT_MB", 0)) * 1024 * 1024);
-    var plan = try native_memory_estimate.gemmaPrefillPlan(model.config, try model.deviceWeightBytes(), context, slots, format, model.placement.host_embeddings, shim.cuda_total_memory(model.ctx), mirror_bytes, want);
+    const whole_start = if (is_muse) muse_long_prefill_min else split_min_default;
+    var plan = try native_memory_estimate.gemmaPrefillPlan(model.config, try model.deviceWeightBytes(), context, slots, format, model.placement.host_embeddings, shim.cuda_total_memory(model.ctx), mirror_bytes, whole_start, want);
     if (is_muse) plan.chunk = muse_long_prefill_chunk;
     if (host_io.getenv("ZINC_GEMMA_LONG_PREFILL_CHUNK") != null) plan.chunk = @max(@as(u32, 32), envU32("ZINC_GEMMA_LONG_PREFILL_CHUNK", plan.chunk));
+    if (host_io.getenv("ZINC_GEMMA_LONG_PREFILL_MIN") != null) plan.whole_max = envU32("ZINC_GEMMA_LONG_PREFILL_MIN", plan.whole_max);
     return plan;
 }
 

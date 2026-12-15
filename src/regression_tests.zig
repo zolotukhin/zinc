@@ -1909,7 +1909,10 @@ test "Gemma long prompts prefill in chunks with key-tiled global attention" {
     try expectContains(gemma, "if (tokens.len > self.long_prefill_min or self.global_kv == .q8) return self.prefillLong(tokens);");
     // Shorter prompts whose chunks could not hold their keys take it too.
     try expectContains(gemma, "if (chunked and !self.chunkedAttentionFits(@intCast(tokens.len))) return self.prefillLong(tokens);");
-    try expectContains(gemma, "envU32(\"ZINC_GEMMA_LONG_PREFILL_MIN\", if (d.is_muse) muse_long_prefill_min else split_min_default)");
+    // Prompts past 16,384 tokens (Muse: 4,096), or past the longest batch the
+    // plan fits, take the long prefill.
+    try expectContains(gemma, "const whole_start = if (is_muse) muse_long_prefill_min else split_min_default;");
+    try expectContains(gemma, "if (host_io.getenv(\"ZINC_GEMMA_LONG_PREFILL_MIN\") != null) plan.whole_max = envU32(\"ZINC_GEMMA_LONG_PREFILL_MIN\", plan.whole_max);");
     try expectContains(gemma, "if (chunked and self.long_prefill and ring == 0 and !g.is_swa) {\n            try self.tiledAttention(&cmd, L, T, base_position, b);");
     try expectContains(gemma, "bounded_prefill.fit(self, @min(@as(u32, @intCast(tokens.len)), self.long_prefill_chunk), ensureLongBatch)");
 }
@@ -1936,12 +1939,14 @@ test "Gemma global layers keep Q8 K/V past 131,072 positions on ROCm" {
     // window, not the order the kernels visit its positions.
     try expectContains(gemma, "const need = kvCacheBytes(geom, global_kv, ring, max_ctx) + mirror_reserve;");
     try expectContains(gemma, "if (!plan.mirror or need > shim.cuda_free_memory(ctx)) {");
-    // A long prefill's chunk and the F16 weight copies move the logits, so the
-    // memory estimate for the card, the context and the slots sets them, at
-    // init and for request slots, never the memory free when a prompt runs.
+    // A long prefill's chunk, the longest whole-prompt batch and the F16
+    // weight copies move the logits, so the memory estimate for the card, the
+    // context and the slots sets them, at init and for request slots, never
+    // the memory free when a prompt runs.
     try expectContains(gemma, "const plan = try prefillPlan(model, max_ctx, 1, global_kv, is_muse, mirror_bytes, cache_groups);");
     try expectContains(gemma, "try self.applyPrefillPlan(try prefillPlan(self.model, slot_ctx, n_slots, self.global_kv, self.d.is_muse, if (n_slots == 1) self.mirror_plan_bytes else 0, self.q8_f16_groups));");
-    try expectContains(gemma, "var plan = try native_memory_estimate.gemmaPrefillPlan(model.config, try model.deviceWeightBytes(), context, slots, format, model.placement.host_embeddings, shim.cuda_total_memory(model.ctx), mirror_bytes, want);");
+    try expectContains(gemma, "var plan = try native_memory_estimate.gemmaPrefillPlan(model.config, try model.deviceWeightBytes(), context, slots, format, model.placement.host_embeddings, shim.cuda_total_memory(model.ctx), mirror_bytes, whole_start, want);");
+    try expectContains(gemma, "self.long_prefill_min = plan.whole_max;");
     try expectContains(gemma, "const w_f16_handle = self.cachedF16(cmd, cache, @intFromPtr(w.gpu_buffer.handle), !a_preconv) orelse break :q8_cache;");
     try expectNotContains(gemma, "< prefill_headroom");
     try expectNotContains(gemma, "shim.cuda_free_memory(self.ctx) < @as(u64, bytes) + reserve");

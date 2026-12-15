@@ -70,7 +70,13 @@ to every position.
 - Decode on a global layer splits the keys over workgroups past 16,384 keys,
   and always with a Q8 cache, then merges the partial softmax sums.
 - Prompts past 16,384 tokens (Muse: 4,096), and every prompt with a Q8 cache,
-  prefill in chunks. Each chunk writes its K/V first. Global layers attend over
+  prefill in chunks. So do shorter prompts whose whole batch would not fit:
+  its scratch grows with the prompt (about 0.5 MiB a token on the 26B, 0.6 on
+  the 31B), so the longest whole prompt is planned from the estimate with 1 GiB
+  of headroom, and no prompt up to the context fails to allocate. On a 32 GB
+  card the 26B prefills whole prompts of up to 9,497 tokens at 131,072 and
+  5,711 at 262,144; the 31B up to 642 at its 69,632 default. Each chunk writes
+  its K/V first. Global layers attend over
   the cache in key tiles of at most 1,024 with f16 hipBLAS GEMMs and an online
   softmax; sliding layers attend over the ring. Scratch is bounded by the
   chunk, not the prompt.
@@ -84,16 +90,28 @@ to every position.
 - On the 26B, prefill GEMMs on Q8_0 weights (attention and the shared expert)
   read F16 copies of them through hipBLAS where the plan holds them, and
   quantize the activations to Q8 for the integer path where it does not. The
-  copies are 3,137 MiB; the plan holds them all up to 233,472 tokens and
-  2,058 MiB at 262,144. Q, K and V share one converted activation, as do the
-  shared expert's gate and up, so each such group is copied whole or not at
-  all. `ZINC_PRE_DEQUANT=0` turns the copies off.
-- The chunk and the F16 copies depend on the model, the context, the slot
-  count, the K/V format and the card's total memory, not on the memory free
-  when a prompt runs; only a failed allocation halves the chunk further or
-  drops a group of copies.
-- Shorter prompts at 131,072 tokens or fewer keep the earlier kernels, bit for
-  bit.
+  copies are 3,137 MiB. Whole prompts up to 8,192 tokens come first: at 4,016
+  tokens one batch prefills 1.9x as fast as chunks, all the copies 1.3x. So
+  the plan holds every copy up to 147,456 tokens, about 1,244 MiB at 196,608,
+  and none at 262,144, where whole prompts fit to 5,711 tokens. Attention's
+  copies come before the shared expert's, saving slightly more time per byte.
+  Q, K and V share one converted activation, as do the shared expert's gate
+  and up, so each such group is copied whole or not at all.
+  `ZINC_PRE_DEQUANT=0` turns the copies off.
+- If your prompts are mostly short, pass `-c 131072` to the 26B: it keeps
+  every F16 copy there, and a 4K prompt prefills at about 4,400 tokens/s
+  against 3,300 at the 262,144 default. Likewise `-c 32768` for the 31B: at
+  its 69,632 default any prompt over 642 tokens prefills in 512-token chunks,
+  about half the speed of one batch, and the sliding layers' mirror does not
+  fit, so decode runs at about 21 tokens/s. At 32,768 prompts up to 6,674
+  tokens are one batch and the mirror is kept: a 2K prompt prefills at about
+  1,000 tokens/s against 510, and decode runs at 24.6.
+- The chunk, the longest whole prompt and the F16 copies depend on the model,
+  the context, the slot count, the K/V format and the card's total memory, not
+  on the memory free when a prompt runs; only a failed allocation halves the
+  chunk further or drops a group of copies.
+- Prompts prefilled whole at 131,072 tokens or fewer keep the earlier kernels,
+  bit for bit.
 
 ## Memory
 
@@ -103,18 +121,46 @@ runtime, code objects, kernel scratch, BLAS workspaces, the decode scratch and
 the 62 MiB the driver holds with no process. On the R9700 a Gemma 4 31B server
 at 262,144 tokens held 933-976 MiB beyond its weights, K/V and chunk scratch at
 peak. Beside that, the prefill plan places, in order: the long prefill's chunk
-scratch, the sliding layers' mirror and the 26B's F16 weight copies.
+scratch, the sliding layers' mirror, whole-prompt batches up to 8,192 tokens,
+the 26B's F16 weight copies, and longer whole-prompt batches.
 
-| Model           | Context | K/V    | Slots | Estimate   | Free by the estimate |
-| --------------- | ------: | ------ | ----: | ---------: | -------------------: |
-| Gemma 4 31B     | 262,144 | Q8     |     1 | 31,877 MiB |              747 MiB |
-| Gemma 4 31B     |  69,632 | F32    |     1 | 31,202 MiB |            1,422 MiB |
-| Gemma 4 31B     |   4,096 | F32    |     2 | 30,230 MiB |            2,393 MiB |
-| Gemma 4 26B-A4B | 262,144 | F32    |     1 | 27,987 MiB |            4,636 MiB |
-| Gemma 4 26B-A4B | 131,072 | F32    |     1 | 22,855 MiB |            9,769 MiB |
+| Model           | Context | K/V | Slots |   Estimate | Free by the estimate |
+| --------------- | ------: | --- | ----: | ---------: | -------------------: |
+| Gemma 4 31B     | 262,144 | Q8  |     1 | 31,877 MiB |              747 MiB |
+| Gemma 4 31B     |  69,632 | F32 |     1 | 31,202 MiB |            1,422 MiB |
+| Gemma 4 31B     |   4,096 | F32 |     2 | 30,230 MiB |            2,393 MiB |
+| Gemma 4 26B-A4B | 262,144 | F32 |     1 | 27,987 MiB |            4,636 MiB |
+| Gemma 4 26B-A4B | 131,072 | F32 |     1 | 22,855 MiB |            9,769 MiB |
 
 The R9700 has 32,624 MiB.
 
 ## Measurements
 
-MEASUREMENTS
+R9700, warm `zinc serve`, one request at a time, 128 generated tokens.
+Prefill in tokens/s; "chunks" marks a prompt the long prefill took.
+
+Gemma 4 26B-A4B:
+
+| Prompt tokens | 262,144 (default) |    `-c 131072` |
+| ------------: | ----------------: | -------------: |
+|         1,698 |             2,148 |          2,554 |
+|         4,016 |             3,328 |          4,425 |
+|        10,652 |    1,632 (chunks) | 1,885 (chunks) |
+|        14,848 |    1,600 (chunks) | 1,844 (chunks) |
+|        17,202 |    1,584 (chunks) | 1,823 (chunks) |
+
+Decode runs at 84 tokens/s after a 4K prompt and 77 after 17K at either
+context.
+
+Gemma 4 31B:
+
+| Context          | 1,713 tokens | 4,080 tokens | 7,805 tokens | Decode after 2K |
+| ---------------- | -----------: | -----------: | -----------: | --------------: |
+| 32,768           |        1,015 |          937 | 450 (chunks) |            24.6 |
+| 49,152           |        1,016 | 468 (chunks) | 449 (chunks) |            24.6 |
+| 69,632 (default) | 512 (chunks) | 451 (chunks) | 435 (chunks) |            21.1 |
+| 262,144 (Q8)     | 474 (chunks) | 426 (chunks) | 405 (chunks) |            20.3 |
+
+The 31B's sliding-layer mirror fits at 49,152 tokens but not at 53,248; it is
+worth about 17% of its decode: at 49,152 with `ZINC_GEMMA_SWA_MIRROR=0` decode
+runs at 21.1 tokens/s, and whole prompts reach 4,070 tokens instead of 2,512.
