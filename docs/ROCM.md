@@ -353,6 +353,21 @@ F32 KV at 64K uses about 8.5 GiB for Qwen 3.8 27B including the NextN
 attention block, in addition to weights and runtime memory. Fit and an
 advertised capacity do not prove long-task quality.
 
+Three exact paths speed up the hybrids' prompt processing: their output is bit
+for bit what the earlier kernels give. The convolution and SwiGLU paths apply
+at any context. The attention softmax applies at the 262,144-token default, and
+also to Gemma 4's tiled prompt attention, which shares it. Two have a switch back
+for comparison:
+
+| Setting              | Default | Effect when set to `0`                                                          |
+| -------------------- | ------- | ------------------------------------------------------------------------------- |
+| `ZINC_CONV_PAR`      | `1`     | The delta-net layers' convolution walks each chunk one token at a time          |
+| `ZINC_FFN_SWIGLU_Q8` | `1`     | SwiGLU writes F32 rows, and the down projection quantizes them in a second pass |
+
+The third, an attention softmax that keeps each 1,024-key row in registers,
+has none. On Qwen 3.5 9B the three took the server's prompt rate from 3,418 to
+3,704 tokens/s at 4K, from 2,763 to 3,115 at 32K and from 2,260 to 2,635 at 65K.
+
 - [Agent context validation](ROCM_AGENT_CONTEXT.md) covers bounded prefill,
   long prompts, recovery and repository-task limits. Keep tool outputs and
   instructions small even when the model advertises a large native window.

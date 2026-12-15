@@ -5879,8 +5879,11 @@ pub const ForwardCuda = struct {
         const use_col_warp = use_preprocessed and ssmColWarpOn();
         // The token-parallel conv also runs the prepared scan's Q/K
         // normalization and alpha/beta activation (ssm_delta_net_prepare)
-        // in the same pass: one 128-channel group per block.
-        const conv_par = T >= 2 and envFlag("ZINC_CONV_PAR", self.q4 != null);
+        // in the same pass: one 128-channel group per block. Bit for bit the
+        // sequential kernel's output, so ROCm runs it for every hybrid: the
+        // sequential one walks a 4,096-token chunk one token at a time on a
+        // few waves (3.1 ms per layer on the Qwen 3.5 9B, 5% of its prefill).
+        const conv_par = T >= 2 and envFlag("ZINC_CONV_PAR", is_rocm or self.q4 != null);
         const conv_prep = conv_par and !fused and !self.capture_spec_state and use_preprocessed and
             d.d_state == 128 and d.d_conv == 4 and d.conv_channels == 2 * d.n_group * d.d_state + d.d_inner and
             d.d_inner % 128 == 0 and envFlag("ZINC_SSM_CONV_PREP", true);
@@ -6118,6 +6121,15 @@ pub const ForwardCuda = struct {
         const can_fuse_spec_gate_up = is_rocm and self.use_spec_btok and T >= 2 and T <= mtp_qwen3_max_verify and mtpQ8TypeOn(0) and
             wgate.info.type_ == .q4_k and wup.info.type_ == .q4_k;
 
+        // When the down projection reads Q8 rows (the ROCm int8 WMMA GEMMs),
+        // the separate SwiGLU writes its rows straight into them
+        // (swiglu_quantize_act_q8_0, bit for bit swiglu then quantize_act_q8_0)
+        // instead of through swiglu_ff and a second pass. T >= 32 keeps the
+        // speculative verifier's btok path, which quantizes swiglu_ff itself,
+        // on the two kernels. ZINC_FFN_SWIGLU_Q8=0 keeps them everywhere.
+        const down_q8 = is_rocm and T >= 32 and !can_fuse_gate_up and self.prefillUsesQ8(wdown, d.n_embd, T) and
+            envFlag("ZINC_FFN_SWIGLU_Q8", true);
+
         var cmd = try command.beginCommand(ctx);
         const wgate_uses_q8 = can_fuse_spec_gate_up or (!can_fuse_gate_up and self.prefillUsesQ8(wgate, d.n_ff, T));
         const norm_q8_ready = self.rmsNormPrefillDispatch(&cmd, &b.hidden, &wfn.gpu_buffer, &b.ffn_norm, d.n_embd, T, wgate_uses_q8);
@@ -6145,10 +6157,19 @@ pub const ForwardCuda = struct {
                 wgate_uses_q8 and self.prefillUsesQ8(wup, d.n_ff, T);
             self.gemmDispatchPrefillImpl(&cmd, wup, &b.ffn_norm, &b.up_ff, d.n_ff, d.n_embd, T, reuse_q8_gate_up);
             self.endAct16Scope();
-            const sg = SwigluPush{ .N = T * d.n_ff };
-            cmd.dispatch(&self.pipes.swiglu, .{ ceilDiv(T * d.n_ff, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.gate_ff, &b.up_ff, &b.swiglu_ff }, &sg, @sizeOf(SwigluPush), 0);
+            if (down_q8) {
+                const qp = QuantActPush{ .K = d.n_ff, .T = T };
+                cmd.dispatch(&self.pipes.swiglu_quantize_act_q8, .{ ceilDiv(d.n_ff, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &b.gate_ff, &b.up_ff, &b.act_q8 }, &qp, @sizeOf(QuantActPush), 0);
+            } else {
+                const sg = SwigluPush{ .N = T * d.n_ff };
+                cmd.dispatch(&self.pipes.swiglu, .{ ceilDiv(T * d.n_ff, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.gate_ff, &b.up_ff, &b.swiglu_ff }, &sg, @sizeOf(SwigluPush), 0);
+            }
         }
-        if (!self.gemmAccumulateSpec(&cmd, wdown, &b.swiglu_ff, &b.hidden, d.n_embd, d.n_ff, T)) {
+        if (down_q8) {
+            self.gemmDispatchPrefillImpl(&cmd, wdown, &b.swiglu_ff, &b.o, d.n_embd, d.n_ff, T, true);
+            const add = AddPush{ .N = T * d.n_embd };
+            cmd.dispatch(&self.pipes.add_inplace, .{ ceilDiv(T * d.n_embd, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.hidden, &b.o }, &add, @sizeOf(AddPush), 0);
+        } else if (!self.gemmAccumulateSpec(&cmd, wdown, &b.swiglu_ff, &b.hidden, d.n_embd, d.n_ff, T)) {
             self.gemmDispatchPrefill(&cmd, wdown, &b.swiglu_ff, &b.o, d.n_embd, d.n_ff, T);
             const add = AddPush{ .N = T * d.n_embd };
             cmd.dispatch(&self.pipes.add_inplace, .{ ceilDiv(T * d.n_embd, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.hidden, &b.o }, &add, @sizeOf(AddPush), 0);
