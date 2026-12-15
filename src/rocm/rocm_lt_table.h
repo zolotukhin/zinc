@@ -7,7 +7,10 @@
 // 2048x4096: saves 4.9% of hipblasGemmEx's time, summed over the survey's N grid
 // 512x2048: saves 27.2% of hipblasGemmEx's time, summed over the survey's N grid
 // 32x2048: saves 11.4% of hipblasGemmEx's time, summed over the survey's N grid
+#include <stdint.h>
+typedef struct { uint16_t M, K, n_lo, n_hi; int32_t index; } LtRow;
 #define LT_TABLE_VERSION 100500
+#define LT_TABLE_REVISION "8faffed0f"
 #define LT_TABLE_ARCH "gfx1201"
 static const LtRow lt_table[] = {
     {8192, 2048, 16, 95, 134575},

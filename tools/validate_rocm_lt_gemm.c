@@ -3,11 +3,14 @@
 // table (not fall back), agree with hipblasGemmEx's result to summation-order
 // precision, and repeat bit for bit. GPU host only; no model is loaded.
 //
-// Build with one command (shown over four lines):
+// tools/check_rocm_lt_abi.cpp checks the declarations it calls hipBLASLt
+// through at compile time; this checks the results. Build with one command
+// (shown over five lines; -ldl only matters before glibc 2.34):
 //   cc -O2 -std=c11 -D_POSIX_C_SOURCE=200809L -D__HIP_PLATFORM_AMD__=1
 //     -Isrc/cuda -I/opt/rocm/include tools/validate_rocm_lt_gemm.c
 //     src/rocm/rocm_shim.c -L/opt/rocm/lib -Wl,-rpath,/opt/rocm/lib
-//     -lamdhip64 -lhiprtc -lhipblas -lm -o /tmp/validate-rocm-lt-gemm
+//     -lamdhip64 -lhiprtc -lhipblas -lm -ldl
+//     -o /tmp/validate-rocm-lt-gemm
 //
 // Every N up to 512 compares whole outputs; above, the first and last 32
 // tokens and 32 others, which hold every partial tile of the token dimension.

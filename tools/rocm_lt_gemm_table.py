@@ -20,7 +20,7 @@ N_MIN, N_MAX = 16, 4096
 
 
 def main(path):
-    version = arch = None
+    version = arch = revision = None
     default = {}  # (M, K) -> {N: us}
     algos = {}  # (M, K) -> {N: {index: us}}
     for line in open(path):
@@ -30,6 +30,7 @@ def main(path):
         if f[0] == "LIB":
             version = int(re.search(r"hipblaslt_version (\d+)", line).group(1))
             arch = re.search(r"arch (\S+)", line).group(1).split(":")[0]
+            revision = re.search(r"rev (\S+)", line).group(1)
         elif f[0] == "DEF":
             M, K, N, t = int(f[1]), int(f[2]), int(f[3]), float(f[4])
             default.setdefault((M, K), {})[N] = t
@@ -72,7 +73,10 @@ def main(path):
     print('// rocm_shim.c ("Tuned hipBLASLt algorithms"). Do not edit by hand.')
     for r in report:
         print(r)
+    print("#include <stdint.h>")
+    print("typedef struct { uint16_t M, K, n_lo, n_hi; int32_t index; } LtRow;")
     print(f"#define LT_TABLE_VERSION {version}")
+    print(f'#define LT_TABLE_REVISION "{revision}"')
     print(f'#define LT_TABLE_ARCH "{arch}"')
     print("static const LtRow lt_table[] = {")
     for M, K, lo, hi, idx in rows:

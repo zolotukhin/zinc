@@ -193,9 +193,11 @@ download is 34.9 GB.
   against 0.0278 over 512 positions after 4K prompts (±0.0022), and 0.0004
   against 0.0005 after a 32K prompt. The table never times anything at run
   time, so a prompt gets the same reply on every run and after a restart.
-  `ZINC_HGEMM_TUNED=0` keeps hipblasGemmEx's kernels; other GPUs and other
-  hipBLASLt versions use them anyway, until `tools/rocm_lt_gemm_survey.cpp`
-  and `tools/rocm_lt_gemm_table.py` measure a table for them.
+  `ZINC_HGEMM_TUNED=0` keeps hipblasGemmEx's kernels. Other GPUs and any
+  other hipBLASLt version or build use them anyway, until
+  `tools/rocm_lt_gemm_survey.cpp` and `tools/rocm_lt_gemm_table.py` measure a
+  table for them and `tools/check_rocm_lt_abi.cpp` compiles against that
+  version's `hipblaslt.h`.
 - **MTP.** Speculative decoding with the model's own MTP block is on by
   default and keeps its speedup at long context. A greedy reply matches one
   decoded without drafting, except after a prompt-lookup draft of more than
