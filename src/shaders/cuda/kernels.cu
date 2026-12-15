@@ -2728,7 +2728,7 @@ __device__ __forceinline__ float zinc_ssm_gdn_gate(float z, unsigned flags) {
 // previous one stored. The arithmetic is unchanged, value for value.
 __device__ __forceinline__ unsigned zinc_ssm_vec_stride(unsigned n_group) { return 3u * n_group * 128u + 2u * n_group; }
 
-template <int MODE, bool PF = false>
+template <int MODE, bool PF = false, bool NT = false>
 __device__ __forceinline__ void ssm_decode_fused_impl(
     const float* __restrict__ current_input, const unsigned char* __restrict__ conv_kernel,
     float* __restrict__ conv_state, const unsigned char* __restrict__ dt_bias,
@@ -2949,6 +2949,19 @@ __device__ __forceinline__ void ssm_decode_fused_impl(
         }
     }
     float* const sout = MODE == 2 ? state_out + (srow - state) : srow;
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
+    if constexpr (NT) {
+        // Non-temporal: the state is next read a token later, long after the
+        // caches have turned over, so its lines need not stay there dirty.
+        // Scalar stores, which the compiler merges into the same sixteen
+        // b128 stores (th:TH_STORE_NT) without a vector's extra registers.
+        // NVRTC has no __builtin_nontemporal_store, and the Intel route keeps
+        // the plain stores below.
+#pragma unroll
+        for (unsigned r = 0; r < RPL; ++r) __builtin_nontemporal_store(s[r], sout + r);
+        return;
+    }
+#endif
 #pragma unroll
     for (unsigned r = 0; r < RPL; r += 4u)
         *(float4*)(sout + r) = make_float4(s[r], s[r + 1u], s[r + 2u], s[r + 3u]);
@@ -2967,6 +2980,25 @@ extern "C" __global__ __launch_bounds__(512) void ssm_decode_fused(
     else
         ssm_decode_fused_impl<0>(current_input, conv_kernel, conv_state, dt_bias, alpha, beta, ssm_a, state, z,
                                  norm_weight, out, nullptr, nullptr, pc);
+}
+
+// ssm_decode_fused writing the recurrent state with non-temporal stores; the
+// same values. Each layer's 2 MiB state, written back from the caches a layer
+// later, otherwise lands on the next layer's expert down projection, about
+// 8 us of it. ZINC_SSM_NT=0 keeps ssm_decode_fused.
+extern "C" __global__ __launch_bounds__(512) void ssm_decode_fused_nt(
+    const float* __restrict__ current_input, const unsigned char* __restrict__ conv_kernel,
+    float* __restrict__ conv_state, const unsigned char* __restrict__ dt_bias,
+    const float* __restrict__ alpha, const float* __restrict__ beta, const unsigned char* __restrict__ ssm_a,
+    float* __restrict__ state, const float* __restrict__ z, const float* __restrict__ norm_weight,
+    float* __restrict__ out, SsmDecodeFusedPush pc)
+{
+    if ((pc.gn_flags & 4u) != 0u)
+        ssm_decode_fused_impl<0, true, true>(current_input, conv_kernel, conv_state, dt_bias, alpha, beta, ssm_a, state, z,
+                                             norm_weight, out, nullptr, nullptr, pc);
+    else
+        ssm_decode_fused_impl<0, false, true>(current_input, conv_kernel, conv_state, dt_bias, alpha, beta, ssm_a, state, z,
+                                              norm_weight, out, nullptr, nullptr, pc);
 }
 
 // Qwen4 slot rows: ssm_decode_fused for every row of a multi-slot decode pass
