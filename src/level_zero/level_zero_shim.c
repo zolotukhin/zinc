@@ -984,6 +984,14 @@ void cuda_barrier(CudaCmd* cmd) {
     (void)cmd; // one in-order list
 }
 
+void rocm_dispatch_unordered(CudaCmd* cmd, CudaPipe* pipe,
+                             const uint32_t grid[3], const uint32_t block[3],
+                             CudaBuf** bufs, uint32_t n_bufs,
+                             const void* push_data, size_t push_size,
+                             uint32_t shared_bytes) {
+    cuda_dispatch(cmd, pipe, grid, block, bufs, n_bufs, push_data, push_size, shared_bytes);
+}
+
 int rocm_commit_and_wait_checked(CudaCmd* cmd) {
     if (!cmd) return 0;
     const int ok = synchronize(cmd->ctx, "zeCommandListHostSynchronize(command)") && !cmd->ctx->execution_failed;

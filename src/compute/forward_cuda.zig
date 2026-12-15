@@ -7145,7 +7145,16 @@ pub const ForwardCuda = struct {
                         if (plan.tail) |tail| {
                             var tail_push = q8push;
                             tail_push.x_offset = tail.first * K * 4;
-                            cmd.dispatch(self.wmmaPipe(idx, tail.tile), .{ ceilDiv(M, 128), tail.tiles, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, out }, &tail_push, @sizeOf(GemmPush), 0);
+                            // The tail's (token, row) outputs are disjoint from
+                            // the main launch's and both only read the weights
+                            // and act_q8, so the tail may fill the main launch's
+                            // last, partly empty wave (ZINC_PREFILL_WMMA_OVERLAP=0
+                            // keeps it after the main launch).
+                            const tail_pipe = self.wmmaPipe(idx, tail.tile);
+                            if (envFlag("ZINC_PREFILL_WMMA_OVERLAP", true))
+                                cmd.dispatchUnordered(tail_pipe, .{ ceilDiv(M, 128), tail.tiles, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, out }, &tail_push, @sizeOf(GemmPush), 0)
+                            else
+                                cmd.dispatch(tail_pipe, .{ ceilDiv(M, 128), tail.tiles, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, out }, &tail_push, @sizeOf(GemmPush), 0);
                         }
                         return acc_into != null;
                     } else {

@@ -117,6 +117,14 @@ void cuda_barrier(CudaCmd* cmd);
 void cuda_commit_and_wait(CudaCmd* cmd);
 // ROCm-only checked submission. Returns zero for a failed launch or sync.
 int rocm_commit_and_wait_checked(CudaCmd* cmd);
+// ROCm: cuda_dispatch, except that the kernel may start before the launches
+// since the last ordered one finish (they must not write what it reads or
+// writes). Launches after it wait for it as usual. Level Zero launches in order.
+void rocm_dispatch_unordered(CudaCmd* cmd, CudaPipe* pipe,
+                             const uint32_t grid[3], const uint32_t block[3],
+                             CudaBuf** bufs, uint32_t n_bufs,
+                             const void* push_data, size_t push_size,
+                             uint32_t shared_bytes);
 // ROCm FP32 prefill projection in column panels. Returns zero if the caller needs the portable kernel.
 int rocm_try_sgemm(CudaCtx* ctx, unsigned rows, unsigned cols, unsigned count, unsigned panel,
                    CudaBuf* weights, CudaBuf* input, CudaBuf* output);

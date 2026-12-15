@@ -147,13 +147,16 @@ static int plan(int k, unsigned T, Launch out[2]) {
     return 2;
 }
 
+// A tail launch (x_tok > 0) is unordered when `overlap` is set, as the
+// backend's is by default: it may run alongside the main launch.
 static void launch(CudaCmd *cmd, int s, int k, const Launch *l, unsigned M, unsigned K, unsigned T, unsigned acc,
-                   CudaBuf *w, CudaBuf *x, CudaBuf *xq, CudaBuf *y) {
+                   CudaBuf *w, CudaBuf *x, CudaBuf *xq, CudaBuf *y, int overlap) {
     const Variant *v = &kinds[k].v[l->v];
     const GemmPush pc = {M, K, T, 0, l->x_tok * K * 4u, 0, acc, K / 32u * 36u};
     const uint32_t grid[3] = {ceil_div(M, v->bm), l->tiles, 1}, blk[3] = {v->threads, 1, 1};
     CudaBuf *a[4] = {w, x, xq, y};
-    cuda_dispatch(cmd, gemm[s][k][l->v], grid, blk, a, 4, &pc, sizeof pc, 0);
+    if (overlap && l->x_tok > 0) rocm_dispatch_unordered(cmd, gemm[s][k][l->v], grid, blk, a, 4, &pc, sizeof pc, 0);
+    else cuda_dispatch(cmd, gemm[s][k][l->v], grid, blk, a, 4, &pc, sizeof pc, 0);
     g_launches++;
 }
 
@@ -248,7 +251,7 @@ static void run(Shape *sh, int k, const Launch *ls, int nl, unsigned T, const ch
     free(hrow);
 
     CudaCmd *cmd = cuda_begin_command(ctx[0]);
-    for (int i = 0; i < nl; i++) launch(cmd, 0, k, &ls[i], sh->M, sh->K, T, 0, sh->w[0], sh->x[0], sh->xq[0], sh->o[0]);
+    for (int i = 0; i < nl; i++) launch(cmd, 0, k, &ls[i], sh->M, sh->K, T, 0, sh->w[0], sh->x[0], sh->xq[0], sh->o[0], 0);
     const AddPush ap = {(unsigned)words};
     const uint32_t ag[3] = {ceil_div((uint32_t)words, 256), 1, 1}, ab[3] = {256, 1, 1};
     CudaBuf *aa[2] = {sh->h[0], sh->o[0]};
@@ -256,8 +259,8 @@ static void run(Shape *sh, int k, const Launch *ls, int nl, unsigned T, const ch
     commit(cmd, "reference GEMM and add");
 
     cmd = cuda_begin_command(ctx[1]);
-    for (int i = 0; i < nl; i++) launch(cmd, 1, k, &ls[i], sh->M, sh->K, T, 0, sh->w[1], sh->x[1], sh->xq[1], sh->o[1]);
-    for (int i = 0; i < nl; i++) launch(cmd, 1, k, &ls[i], sh->M, sh->K, T, 1, sh->w[1], sh->x[1], sh->xq[1], sh->h[1]);
+    for (int i = 0; i < nl; i++) launch(cmd, 1, k, &ls[i], sh->M, sh->K, T, 0, sh->w[1], sh->x[1], sh->xq[1], sh->o[1], 1);
+    for (int i = 0; i < nl; i++) launch(cmd, 1, k, &ls[i], sh->M, sh->K, T, 1, sh->w[1], sh->x[1], sh->xq[1], sh->h[1], 1);
     commit(cmd, "this tree's GEMMs");
 
     char ctxt[256];
@@ -272,7 +275,7 @@ static void run(Shape *sh, int k, const Launch *ls, int nl, unsigned T, const ch
 // launch's worth: the 112-token kernel over the whole chunk, and the plan's
 // two launches (36 112-token tiles, then a 64-token tail) each on its own.
 static void timing(const char *name, int k, unsigned M, unsigned K) {
-    enum { T = 4096, CALLS = 4, ROUNDS = 7, WAYS = 6 };
+    enum { T = 4096, CALLS = 4, ROUNDS = 7, WAYS = 7 };
     Shape sh;
     shape_open(&sh, k, M, K, T);
     quantize(&sh, T);
@@ -281,8 +284,9 @@ static void timing(const char *name, int k, unsigned M, unsigned K) {
     const int nl = plan(k, T, ls);
     const Launch whole = {0, ceil_div(T, 112), 0};
     static const char *way_name[WAYS] = {"reference GEMM + add", "this tree's GEMM + add", "adding GEMM",
-                                         "112-token tiles only, adding", "main launch alone", "tail launch alone"};
-    double best[WAYS] = {1e30, 1e30, 1e30, 1e30, 1e30, 1e30};
+                                         "112-token tiles only, adding", "main launch alone", "tail launch alone",
+                                         "adding GEMM, tail unordered"};
+    double best[WAYS] = {1e30, 1e30, 1e30, 1e30, 1e30, 1e30, 1e30};
     const AddPush ap = {T * M};
     const uint32_t ag[3] = {ceil_div(T * M, 256), 1, 1}, ab[3] = {256, 1, 1};
     for (int round = 0; round < ROUNDS; round++)
@@ -291,13 +295,14 @@ static void timing(const char *name, int k, unsigned M, unsigned K) {
             const double t0 = now_us();
             CudaCmd *cmd = cuda_begin_command(ctx[s]);
             for (int c = 0; c < CALLS; c++) {
-                if (way >= 3) {
+                if (way >= 3 && way <= 5) {
                     const Launch *l = way == 3 ? &whole : &ls[way == 4 ? 0 : nl - 1];
-                    launch(cmd, s, k, l, M, K, T, 1, sh.w[s], sh.x[s], sh.xq[s], sh.h[s]);
+                    launch(cmd, s, k, l, M, K, T, 1, sh.w[s], sh.x[s], sh.xq[s], sh.h[s], 0);
                     continue;
                 }
+                const int adding = way == 2 || way == 6;
                 for (int i = 0; i < nl; i++)
-                    launch(cmd, s, k, &ls[i], M, K, T, way == 2, sh.w[s], sh.x[s], sh.xq[s], way == 2 ? sh.h[s] : sh.o[s]);
+                    launch(cmd, s, k, &ls[i], M, K, T, adding, sh.w[s], sh.x[s], sh.xq[s], adding ? sh.h[s] : sh.o[s], way == 6);
                 if (way < 2) {
                     CudaBuf *aa[2] = {sh.h[s], sh.o[s]};
                     cuda_dispatch(cmd, add[s], ag, ab, aa, 2, &ap, sizeof ap, 0);
