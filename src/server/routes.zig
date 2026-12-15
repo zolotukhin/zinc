@@ -2426,8 +2426,7 @@ pub const FinishDetail = enum { reasoning_loop, answer_loop };
 const ChatStop = struct {
     index: usize,
     detail: ?FinishDetail = null,
-    /// Bytes in the repeated block of a loop.
-    period: usize = 0,
+    loop: ?loop_detect.Loop = null,
 };
 
 fn earlierStop(current: ?ChatStop, candidate: ChatStop) ChatStop {
@@ -2449,12 +2448,12 @@ fn findStreamingStop(text: []const u8, stop_strs: []const []const u8, thinking_e
     if (answer_start) |start| {
         const answer = text[start..];
         if (findLeakedReasoningStart(answer)) |rel| first = earlierStop(first, .{ .index = start + rel });
-        if (loop_detect.find(answer, .{})) |loop| {
-            first = earlierStop(first, .{ .index = start + loop.cut, .detail = .answer_loop, .period = loop.period });
+        if (loop_detect.find(answer, loop_detect.answer)) |loop| {
+            first = earlierStop(first, .{ .index = start + loop.cut, .detail = .answer_loop, .loop = loop });
         }
-    } else if (loop_detect.find(text, .{})) |loop| {
-        // Reasoning still open: only a block repeating back to back stops it.
-        first = earlierStop(first, .{ .index = loop.cut, .detail = .reasoning_loop, .period = loop.period });
+    } else if (loop_detect.find(text, loop_detect.reasoning)) |loop| {
+        // Reasoning still open: only repetition at its end stops it.
+        first = earlierStop(first, .{ .index = loop.cut, .detail = .reasoning_loop, .loop = loop });
     }
     return first;
 }
@@ -3085,9 +3084,16 @@ fn findModelChatStop(is_inkling: bool, text: []const u8, stops: []const []const 
 
 /// Log a loop the server cut, so an operator sees why a reply ended early.
 fn logLoopStop(req_id: []const u8, stop: ChatStop, generated: usize) void {
-    if (stop.detail) |detail| log.warn("{s}: {s} after {d} generated tokens: a {d}-byte block repeated back to back; generation ended", .{
-        req_id, @tagName(detail), generated, stop.period,
-    });
+    const detail = stop.detail orelse return;
+    const loop = stop.loop orelse return;
+    switch (loop.kind) {
+        .exact, .numbered => log.warn("{s}: {s} after {d} generated tokens: a {d}-byte block repeated back to back ({s}); generation ended", .{
+            req_id, @tagName(detail), generated, loop.period, @tagName(loop.kind),
+        }),
+        .lines => log.warn("{s}: {s} after {d} generated tokens: the last {d} bytes were mostly lines already written; generation ended", .{
+            req_id, @tagName(detail), generated, loop.period,
+        }),
+    }
 }
 
 fn handleChatCompletions(
@@ -6710,13 +6716,18 @@ test "disabled-thinking streams preserve a write argument larger than four KiB" 
 }
 
 test "tool generation preserves repeated call envelopes while honoring explicit stops" {
-    const call = "<tool_call>\n<function=read>\n<parameter=filePath>source.zig</parameter>\n</function>\n</tool_call>";
-    // Four copies back to back: the least a loop needs outside a tool request.
-    const input = "Read the files. " ++ call ++ "\n" ++ call ++ "\n" ++ call ++ "\n" ++ call ++ "\n" ++ call;
+    const call = "<tool_call>\n<function=read>\n<parameter=filePath>source.zig</parameter>\n</function>\n</tool_call>\n";
+    // Enough copies back to back to be a loop in an answer outside a tool request.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(std.testing.allocator);
+    try text.appendSlice(std.testing.allocator, "Read the files. ");
+    for (0..30) |_| try text.appendSlice(std.testing.allocator, call);
+    const input = text.items;
     try std.testing.expect(findStreamingStopStart(input, &.{}, false) != null);
     try std.testing.expect(findChatGenerationStopStart(input, &.{}, false, false) != null);
     try std.testing.expectEqual(@as(?usize, null), findChatGenerationStopStart(input, &.{}, false, true));
-    try std.testing.expectEqual(@as(?usize, input.len), findChatGenerationStopStart(input ++ "STOP", &.{"STOP"}, false, true));
+    try text.appendSlice(std.testing.allocator, "STOP");
+    try std.testing.expectEqual(@as(?usize, input.len), findChatGenerationStopStart(text.items, &.{"STOP"}, false, true));
 }
 
 test "stripThinkingForDisabledResponse promotes think-only answer when no final answer arrived" {
@@ -6986,12 +6997,32 @@ test "findFirstStop detects endoftext marker" {
     try std.testing.expectEqual(@as(?usize, 5), findFirstStop(text, chat_stop_strs[0..]));
 }
 
-test "a sentence loop in the answer stops it and is reported as an answer loop" {
-    const looping = "I should cover the main types. I should also mention type safety. I should also mention type safety. I should also mention type safety. I should also mention type safety.";
-    const stop = findStreamingStop(looping, chat_stop_strs[0..], false) orelse return error.TestExpectedStop;
+/// Generate `prefix` and then `unit` again and again, checking for a stop after
+/// each copy as the server does after each token; the stop, if one came
+/// within `max_copies`. `text` holds what was generated.
+fn streamCopiesUntilStop(text: *std.ArrayList(u8), prefix: []const u8, unit: []const u8, max_copies: usize, thinking: bool) !?ChatStop {
+    try text.appendSlice(std.testing.allocator, prefix);
+    for (0..max_copies) |_| {
+        try text.appendSlice(std.testing.allocator, unit);
+        if (findStreamingStop(text.items, chat_stop_strs[0..], thinking)) |stop| return stop;
+    }
+    return null;
+}
+
+test "an answer loop is cut once it runs past what a request could ask for" {
+    const sentence = "I should also mention type safety. ";
+    const looping = "I should cover the main types. " ++ sentence ++ sentence ++ sentence ++ sentence;
+    // Four copies: kept in an answer, cut in open reasoning.
+    try std.testing.expectEqual(@as(?ChatStop, null), findStreamingStop(looping, chat_stop_strs[0..], false));
+    const reasoning_stop = findStreamingStop(looping, chat_stop_strs[0..], true) orelse return error.TestExpectedStop;
+    try std.testing.expectEqual(@as(?FinishDetail, .reasoning_loop), reasoning_stop.detail);
+    // Without end, the answer is cut too, after 2 KiB of copies, and one copy remains.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(std.testing.allocator);
+    const stop = (try streamCopiesUntilStop(&text, "I should cover the main types. ", sentence, 200, false)) orelse return error.TestExpectedStop;
     try std.testing.expectEqual(@as(?FinishDetail, .answer_loop), stop.detail);
-    // One copy of the sentence remains.
-    try std.testing.expectEqualStrings("I should cover the main types. I should also mention type safety.", looping[0..stop.index]);
+    try std.testing.expect(text.items.len >= 2048);
+    try std.testing.expectEqualStrings("I should cover the main types. " ++ sentence, text.items[0..stop.index]);
     const normal = "Zig is a systems programming language. It features manual memory management. It compiles to native code.";
     try std.testing.expectEqual(@as(?ChatStop, null), findStreamingStop(normal, chat_stop_strs[0..], false));
 }
@@ -7024,8 +7055,9 @@ test "findStreamingStopStart does not treat an answer restating its reasoning as
 
 test "findStreamingStopStart still stops a looping answer after the reasoning" {
     const reasoning = "Plan the answer.</think>\n\n";
-    const looping = "I should cover the main types. I should also mention type safety. I should also mention type safety. I should also mention type safety. I should also mention type safety.";
-    const stop = findStreamingStop(reasoning ++ looping, chat_stop_strs[0..], true) orelse return error.TestExpectedStop;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(std.testing.allocator);
+    const stop = (try streamCopiesUntilStop(&text, reasoning ++ "I should cover the main types. ", "I should also mention type safety. ", 200, true)) orelse return error.TestExpectedStop;
     try std.testing.expect(stop.index > reasoning.len);
     try std.testing.expectEqual(@as(?FinishDetail, .answer_loop), stop.detail);
 }

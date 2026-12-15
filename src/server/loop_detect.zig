@@ -15,78 +15,150 @@
 //! numbered repeat every number must stay the same or advance by one fixed
 //! step from copy to copy, the block must be long, and the masked tail must not
 //! also repeat with a period shorter than that block.
+//!
+//! How much repetition makes a loop depends on where it is (`reasoning` and
+//! `answer`): a request can ask for repeated output, but never for repeated
+//! reasoning. An answer that loops rarely repeats one block exactly: it cycles
+//! a few phrasings ("Let me run the test." / "Step 1:" / "Running it now."),
+//! so the answer also counts a third form, a stretch made mostly of lines it
+//! has already written in that stretch.
 const std = @import("std");
 
-/// Bytes of the most recent text a check reads.
-pub const window: usize = 1024;
 /// The longest repeated block looked for.
 pub const max_period: usize = 400;
-/// The repeated blocks must cover this many bytes, and there must be at least
-/// `min_repeats` of them: two or three copies of a line are often deliberate.
-pub const min_span: usize = 128;
-pub const min_repeats: usize = 4;
 /// Letters a repeated block must hold. Indentation, separator rows, diagram
 /// borders and runs of punctuation repeat without being a loop. Letters of
 /// other scripts count, so a loop in any language is caught.
 pub const min_letters: usize = 8;
+/// The most bytes any check reads, and the shortest numbered block it allows:
+/// they bound the copies of a numbered repeat.
+pub const max_window: usize = 4096;
+const min_numbered_period: usize = 64;
+const max_numbered_copies = max_window / min_numbered_period;
 
 pub const Options = struct {
+    /// Bytes of the most recent text read, at most `max_window`.
+    window: usize,
+    /// The repeated blocks must cover `min_span` bytes, and there must be at
+    /// least `min_repeats` of them.
+    min_span: usize,
+    min_repeats: usize,
     /// Shortest block that counts as an exact repeat.
     exact_min_period: usize = 16,
-    /// Shortest block that counts as a numbered repeat. At least
-    /// `min_span / min_repeats`, so that a numbered repeat is always
-    /// `min_repeats` copies.
-    numbered_min_period: usize = 64,
+    /// Shortest block that counts as a numbered repeat, at least 64.
+    numbered_min_period: usize = min_numbered_period,
+    /// A line repeat: over the last `line_window` bytes, at most `max_window`,
+    /// at least `line_reuse_percent` of the bytes of its lines repeat a line
+    /// seen earlier in that window. Zero turns it off. Only lines of
+    /// `min_line_bytes` and `min_line_letters` count, and they must make up a
+    /// quarter of the window.
+    line_window: usize = 0,
+    line_reuse_percent: usize = 0,
 };
+
+pub const min_line_bytes: usize = 8;
+pub const min_line_letters: usize = 4;
+
+/// The open reasoning. Nobody asks for repeated reasoning, so four copies of a
+/// block over 128 bytes end it.
+pub const reasoning: Options = .{ .window = 1024, .min_span = 128, .min_repeats = 4 };
+
+/// The visible answer. A request can ask for one line ten times or a table of
+/// identical rows, so a loop there needs eight copies over 2 KiB, or 3 KiB of
+/// lines that are mostly repeats: such a request up to about 2 KiB is left
+/// alone, and a real loop, which runs on, is cut a few KiB later than in the
+/// reasoning.
+pub const answer: Options = .{ .window = max_window, .min_span = 2048, .min_repeats = 8, .line_window = 3072, .line_reuse_percent = 75 };
 
 /// A loop at the end of the text.
 pub const Loop = struct {
-    /// Where to cut the text so that one copy of the repeated block remains.
+    /// Where to cut the text: after one copy of the repeated block, or for a
+    /// line repeat, before the first line that repeats an earlier one.
     cut: usize,
-    /// Bytes in the repeated block (after digit masking for a numbered repeat).
+    /// Bytes in the repeated block (after digit masking for a numbered
+    /// repeat), or in the window a line repeat was judged over.
     period: usize,
-    numbered: bool,
+    kind: Kind,
+
+    pub const Kind = enum { exact, numbered, lines };
 };
 
-/// Find a loop that ends `text`. Reads at most the last `window` bytes.
+/// Find a loop that ends `text`. Reads at most the last `options.window` bytes.
 pub fn find(text: []const u8, options: Options) ?Loop {
-    std.debug.assert(repeats(options.numbered_min_period) == min_repeats);
-    const base = text.len -| window;
+    std.debug.assert(options.window <= max_window and options.line_window <= max_window and options.numbered_min_period >= min_numbered_period);
+    const base = text.len -| options.window;
     const tail = text[base..];
     var p = options.exact_min_period;
     // repeats(p) * p is not monotonic in p: skip a period whose span does not
     // fit, and stop once even min_repeats copies cannot.
-    while (p <= max_period and min_repeats * p <= tail.len) : (p += 1) {
-        const reps = repeats(p);
+    while (p <= max_period and options.min_repeats * p <= tail.len) : (p += 1) {
+        const reps = repeats(p, options);
         if (reps * p > tail.len) continue;
         if (periodic(tail, p, reps) and letters(tail[tail.len - p ..]) >= min_letters) {
-            return .{ .cut = text.len - (reps - 1) * p, .period = p, .numbered = false };
+            return .{ .cut = text.len - (reps - 1) * p, .period = p, .kind = .exact };
         }
     }
 
-    var masked_buf: [window]u8 = undefined;
-    var origin: [window]u16 = undefined;
+    if (numberedLoop(tail, options)) |loop| return .{ .cut = base + loop.cut, .period = loop.period, .kind = .numbered };
+    return if (options.line_window > 0) lineLoop(text, options) else null;
+}
+
+/// The numbered search over `tail`; the cut is relative to it.
+fn numberedLoop(tail: []const u8, options: Options) ?Loop {
+    var masked_buf: [max_window]u8 = undefined;
+    var origin: [max_window]u16 = undefined;
     const masked = maskDigits(tail, &masked_buf, &origin) orelse return null;
     // Same-shape rows: a short period after masking is layout, not a loop.
     var q: usize = 1;
-    while (q < options.numbered_min_period and min_repeats * q <= masked.len) : (q += 1) {
-        const reps = repeats(q);
+    while (q < options.numbered_min_period and options.min_repeats * q <= masked.len) : (q += 1) {
+        const reps = repeats(q, options);
         if (reps * q > masked.len) continue;
         if (periodic(masked, q, reps)) return null;
     }
-    p = options.numbered_min_period;
-    while (p <= max_period and min_repeats * p <= masked.len) : (p += 1) {
-        const reps = repeats(p);
+    var p = options.numbered_min_period;
+    while (p <= max_period and options.min_repeats * p <= masked.len) : (p += 1) {
+        const reps = repeats(p, options);
         if (reps * p > masked.len) continue;
         if (!periodic(masked, p, reps) or letters(masked[masked.len - p ..]) < min_letters) continue;
-        var bounds: [min_repeats + 1]usize = undefined;
+        var bounds: [max_numbered_copies + 1]usize = undefined;
         for (0..reps) |k| bounds[k] = origin[masked.len - (reps - k) * p];
         bounds[reps] = tail.len;
-        if (countersOnly(tail, bounds[0 .. reps + 1])) {
-            return .{ .cut = base + bounds[1], .period = p, .numbered = true };
-        }
+        if (countersOnly(tail, bounds[0 .. reps + 1])) return .{ .cut = bounds[1], .period = p, .kind = .numbered };
     }
     return null;
+}
+
+/// The line repeat, judged when `text` ends a line. Lines are compared whole
+/// after trimming spaces, by hash.
+fn lineLoop(text: []const u8, options: Options) ?Loop {
+    const w = options.line_window;
+    if (text.len < w or text[text.len - 1] != '\n') return null;
+    const base = text.len - w;
+    // Complete lines only: the window may start inside one.
+    var pos = base + (std.mem.indexOfScalar(u8, text[base..], '\n') orelse return null) + 1;
+    var seen: [max_window / min_line_bytes]u64 = undefined;
+    var distinct: usize = 0;
+    var total: usize = 0;
+    var repeated: usize = 0;
+    var first_repeat: usize = text.len;
+    while (pos < text.len) {
+        const end = std.mem.indexOfScalarPos(u8, text, pos, '\n').?;
+        const line = std.mem.trim(u8, text[pos..end], " \t\r");
+        if (line.len >= min_line_bytes and letters(line) >= min_line_letters) {
+            const hash = std.hash.Wyhash.hash(0, line);
+            total += line.len;
+            if (std.mem.indexOfScalar(u64, seen[0..distinct], hash) != null) {
+                repeated += line.len;
+                first_repeat = @min(first_repeat, pos);
+            } else {
+                seen[distinct] = hash;
+                distinct += 1;
+            }
+        }
+        pos = end + 1;
+    }
+    if (total * 4 < w or repeated * 100 < total * options.line_reuse_percent) return null;
+    return .{ .cut = first_repeat, .period = w, .kind = .lines };
 }
 
 /// Whether the copies of a block, `text[bounds[k]..bounds[k + 1]]`, differ only
@@ -95,10 +167,10 @@ pub fn find(text: []const u8, options: Options) ?Loop {
 /// same number of digit runs, since they match once digits are masked.
 fn countersOnly(text: []const u8, bounds: []const usize) bool {
     const copies = bounds.len - 1;
-    var cursor: [min_repeats]usize = undefined;
+    var cursor: [max_numbered_copies]usize = undefined;
     @memcpy(cursor[0..copies], bounds[0..copies]);
     while (true) {
-        var runs: [min_repeats][]const u8 = undefined;
+        var runs: [max_numbered_copies][]const u8 = undefined;
         for (0..copies) |k| {
             const end = bounds[k + 1];
             while (cursor[k] < end and !std.ascii.isDigit(text[cursor[k]])) cursor[k] += 1;
@@ -113,7 +185,7 @@ fn countersOnly(text: []const u8, bounds: []const usize) bool {
 
 /// Whether digit runs hold one value, or advance by one fixed step.
 fn steadyRuns(runs: []const []const u8) bool {
-    var values: [min_repeats]i128 = undefined;
+    var values: [max_numbered_copies]i128 = undefined;
     for (runs, 0..) |run, k| {
         // Too long to be a counter: it must not change at all.
         values[k] = std.fmt.parseInt(u64, run, 10) catch {
@@ -127,8 +199,8 @@ fn steadyRuns(runs: []const []const u8) bool {
 }
 
 /// Copies of a `period`-byte block needed to cover `min_span`, at least `min_repeats`.
-fn repeats(period: usize) usize {
-    return @max(min_repeats, std.math.divCeil(usize, min_span, period) catch unreachable);
+fn repeats(period: usize, options: Options) usize {
+    return @max(options.min_repeats, std.math.divCeil(usize, options.min_span, period) catch unreachable);
 }
 
 /// Whether the last `reps` blocks of `period` bytes are identical.
@@ -179,8 +251,8 @@ fn isScriptLetter(cp: u21) bool {
 
 /// `text` with each run of ASCII digits replaced by one '#'. `origin[i]` is the
 /// index in `text` of the masked byte `i`. Null when `text` has no digits: the
-/// exact tier has already searched it.
-fn maskDigits(text: []const u8, buf: *[window]u8, origin: *[window]u16) ?[]const u8 {
+/// exact search has already covered it.
+fn maskDigits(text: []const u8, buf: *[max_window]u8, origin: *[max_window]u16) ?[]const u8 {
     if (std.mem.indexOfAny(u8, text, "0123456789") == null) return null;
     var n: usize = 0;
     var in_digits = false;
@@ -204,15 +276,59 @@ fn firstLoop(text: []const u8, step: usize, options: Options) ?Loop {
     }
 }
 
+const both = [_]Options{ reasoning, answer };
+
+/// `prefix` and then `line` `count` times, in `buf`.
+fn repeatLine(buf: []u8, prefix: []const u8, line: []const u8, count: usize) ![]const u8 {
+    var len = (try std.fmt.bufPrint(buf, "{s}", .{prefix})).len;
+    for (0..count) |_| len += (try std.fmt.bufPrint(buf[len..], "{s}", .{line})).len;
+    return buf[0..len];
+}
+
 test "a sentence written again and again is a loop, and one copy remains" {
     const sentence = "I should also mention type safety. ";
     const text = "Let me think. " ++ sentence ++ sentence ++ sentence ++ sentence;
-    const found = find(text, .{}) orelse return error.TestExpectedLoop;
+    const found = find(text, reasoning) orelse return error.TestExpectedLoop;
     try std.testing.expectEqual(sentence.len, found.period);
-    try std.testing.expect(!found.numbered);
+    try std.testing.expectEqual(Loop.Kind.exact, found.kind);
     try std.testing.expectEqualStrings("Let me think. " ++ sentence, text[0..found.cut]);
     // Three copies are not yet a loop.
-    try std.testing.expectEqual(@as(?Loop, null), find("Let me think. " ++ sentence ++ sentence ++ sentence, .{}));
+    try std.testing.expectEqual(@as(?Loop, null), find("Let me think. " ++ sentence ++ sentence ++ sentence, reasoning));
+}
+
+test "an answer may repeat what was asked for, and a loop that runs on is still cut" {
+    var buf: [16384]u8 = undefined;
+    const sentence = "All work and no play makes Jack a dull boy.\n";
+    // Ten copies, as asked: the answer keeps them, the reasoning would not.
+    const ten = try repeatLine(&buf, "Here it is, ten times:\n\n", sentence, 10);
+    try std.testing.expectEqual(@as(?Loop, null), firstLoop(ten, 1, answer));
+    try std.testing.expect(firstLoop(ten, 1, reasoning) != null);
+    // Twenty identical rows of a table, 1,020 bytes.
+    const table = try repeatLine(&buf, "| Setting | State | Retries | Backoff |\n| --- | --- | --- | --- |\n", "| retry | enabled | 3 attempts | exponential, 2 s base |\n", 20);
+    try std.testing.expectEqual(@as(?Loop, null), firstLoop(table, 1, answer));
+    // The same sentence without end is cut, one copy kept.
+    const prefix = "Here it is:\n\n";
+    const endless = try repeatLine(&buf, prefix, sentence, 300);
+    const found = firstLoop(endless, 1, answer) orelse return error.TestExpectedLoop;
+    // Streamed, the block first completes as "\nAll work ... boy.", so the
+    // copy kept may lack its newline.
+    try std.testing.expectEqualStrings(prefix ++ sentence, endless[0 .. found.cut + @intFromBool(endless[found.cut] == '\n')]);
+}
+
+test "an answer that cycles a few phrasings is a line loop" {
+    var buf: [16384]u8 = undefined;
+    var len: usize = 0;
+    len += (try std.fmt.bufPrint(buf[len..], "The fix is in place. Let me verify the new test passes, then revert the test files.\n\n", .{})).len;
+    const phrasings = [_][]const u8{ "Let me run the new test:\n\n", "Step 1:\n\n", "Let me run the new test now:\n\n", "Step 1 - run it:\n\n", "I'll run the test now.\n\n" };
+    // No phrasing runs back to back long enough for the exact search.
+    var state: u32 = 1;
+    for (0..400) |_| {
+        state = state *% 1103515245 +% 12345;
+        len += (try std.fmt.bufPrint(buf[len..], "{s}", .{phrasings[(state >> 16) % phrasings.len]})).len;
+    }
+    const found = firstLoop(buf[0..len], 1, answer) orelse return error.TestExpectedLoop;
+    try std.testing.expectEqual(Loop.Kind.lines, found.kind);
+    try std.testing.expect(found.cut > 0 and found.cut < 4096);
 }
 
 test "a numbered list cycling the same items is a loop" {
@@ -223,8 +339,8 @@ test "a numbered list cycling the same items is a loop" {
         const line = try std.fmt.bufPrint(buf[len..], "{d}. {s}\n", .{ 240 + i, items[i % items.len] });
         len += line.len;
     }
-    const found = find(buf[0..len], .{}) orelse return error.TestExpectedLoop;
-    try std.testing.expect(found.numbered);
+    const found = find(buf[0..len], reasoning) orelse return error.TestExpectedLoop;
+    try std.testing.expectEqual(Loop.Kind.numbered, found.kind);
     // The block is the three items with their counters masked.
     try std.testing.expectEqual(@as(usize, "#. Faster Qwen MTP (duplicate)\n#. Native context (duplicate)\n#. ROCm single-slot (duplicate)\n".len), found.period);
     try std.testing.expect(std.mem.endsWith(u8, buf[0..found.cut], "(duplicate)\n"));
@@ -233,7 +349,7 @@ test "a numbered list cycling the same items is a loop" {
 test "a loop in another script is caught, a diagram border is not" {
     const sentence = "Я должен упомянуть безопасность типов. ";
     const text = "Начнём. " ++ sentence ++ sentence ++ sentence ++ sentence;
-    const found = find(text, .{}) orelse return error.TestExpectedLoop;
+    const found = find(text, reasoning) orelse return error.TestExpectedLoop;
     try std.testing.expectEqualStrings("Начнём. " ++ sentence, text[0..found.cut]);
     var buf: [4096]u8 = undefined;
     var len: usize = 0;
@@ -241,7 +357,7 @@ test "a loop in another script is caught, a diagram border is not" {
     for (0..120) |_| len += (try std.fmt.bufPrint(buf[len..], "─", .{})).len;
     len += (try std.fmt.bufPrint(buf[len..], "┐\n│ ", .{})).len;
     for (0..40) |_| len += (try std.fmt.bufPrint(buf[len..], "🚀✨ ", .{})).len;
-    try std.testing.expectEqual(@as(?Loop, null), firstLoop(buf[0..len], 1, .{}));
+    for (both) |options| try std.testing.expectEqual(@as(?Loop, null), firstLoop(buf[0..len], 1, options));
 }
 
 test "tables, separators and indentation are not loops" {
@@ -251,17 +367,15 @@ test "tables, separators and indentation are not loops" {
     for (1..40) |i| {
         len += (try std.fmt.bufPrint(buf[len..], "| {d} | {d} tok/s | {d}.{d} tok/s |\n", .{ 1024 * i, 900 - 7 * i, 80 - i, i % 10 })).len;
     }
-    try std.testing.expectEqual(@as(?Loop, null), firstLoop(buf[0..len], 1, .{}));
-    len = 0;
-    len += (try std.fmt.bufPrint(buf[len..], "| ", .{})).len;
-    for (0..60) |_| len += (try std.fmt.bufPrint(buf[len..], "--- | ", .{})).len;
-    try std.testing.expectEqual(@as(?Loop, null), firstLoop(buf[0..len], 1, .{}));
+    for (both) |options| try std.testing.expectEqual(@as(?Loop, null), firstLoop(buf[0..len], 1, options));
+    const separator = try repeatLine(&buf, "| ", "--- | ", 60);
+    for (both) |options| try std.testing.expectEqual(@as(?Loop, null), firstLoop(separator, 1, options));
     len = 0;
     len += (try std.fmt.bufPrint(buf[len..], "if ok:\n", .{})).len;
     @memset(buf[len..][0..200], ' ');
     len += 200;
     len += (try std.fmt.bufPrint(buf[len..], "return value\n", .{})).len;
-    try std.testing.expectEqual(@as(?Loop, null), firstLoop(buf[0..len], 1, .{}));
+    for (both) |options| try std.testing.expectEqual(@as(?Loop, null), firstLoop(buf[0..len], 1, options));
 }
 
 test "rows of one shape whose numbers are data are not loops" {
@@ -273,25 +387,29 @@ test "rows of one shape whose numbers are data are not loops" {
         value = (value * 37 + 11) % 997;
         len += (try std.fmt.bufPrint(buf[len..], "  {{\n    \"id\": {d},\n    \"temperature\": {d},\n    \"station\": \"north\"\n  }},\n", .{ i, value })).len;
     }
-    try std.testing.expectEqual(@as(?Loop, null), firstLoop(buf[0..len], 1, .{}));
+    try std.testing.expectEqual(@as(?Loop, null), firstLoop(buf[0..len], 1, reasoning));
     len = 0;
     const skus = [_]u32{ 243916, 242615, 241598, 240001, 239982, 238870 };
     for (skus, 0..) |sku, i| {
         len += (try std.fmt.bufPrint(buf[len..], "- [Arc Pro B{d} Graphics specifications](https://example.com/products/sku/{d}/arc-pro-b{d}-graphics/specifications.html)\n", .{ 70 - 10 * i, sku, 70 - 10 * i })).len;
     }
-    try std.testing.expectEqual(@as(?Loop, null), firstLoop(buf[0..len], 1, .{}));
+    for (both) |options| try std.testing.expectEqual(@as(?Loop, null), firstLoop(buf[0..len], 1, options));
 }
 
-test "real model text: legitimate reasoning never fires, real loops do" {
-    const Case = struct { name: []const u8, loop: bool, text: []const u8 };
+test "real model text: legitimate reasoning and answers never fire, real loops do" {
+    const Case = struct { name: []const u8, tier: []const u8, loop: bool, text: []const u8 };
     const parsed = try std.json.parseFromSlice(struct { cases: []const Case }, std.testing.allocator, @embedFile("testdata/loop_corpus.json"), .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     try std.testing.expect(parsed.value.cases.len >= 20);
     for (parsed.value.cases) |case| {
-        const found = firstLoop(case.text, 4, .{});
-        if ((found != null) != case.loop) {
-            std.debug.print("loop_corpus case \"{s}\": expected loop={}, found {any}\n", .{ case.name, case.loop, found });
-            return error.TestUnexpectedResult;
+        const checks = [_]struct { name: []const u8, options: Options }{ .{ .name = "reasoning", .options = reasoning }, .{ .name = "answer", .options = answer } };
+        for (checks) |check| {
+            if (!std.mem.eql(u8, case.tier, "both") and !std.mem.eql(u8, case.tier, check.name)) continue;
+            const found = firstLoop(case.text, 4, check.options);
+            if ((found != null) != case.loop) {
+                std.debug.print("loop_corpus case \"{s}\" as {s}: expected loop={}, found {any}\n", .{ case.name, check.name, case.loop, found });
+                return error.TestUnexpectedResult;
+            }
         }
     }
 }

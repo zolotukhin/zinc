@@ -2351,6 +2351,23 @@
             message: state.errorMessage,
           };
         }
+        // The server ended a loop: finish_reason "stop" with zinc_finish_detail.
+        if (state.finishDetail === 'reasoning_loop') {
+          return {
+            kind: 'warn',
+            title: 'Stopped: reasoning loop',
+            message: hasAnswer
+              ? 'The model repeated itself while reasoning, so the server ended the response.'
+              : 'The model repeated itself while reasoning, so the server ended the response before an answer.',
+          };
+        }
+        if (state.finishDetail === 'answer_loop') {
+          return {
+            kind: 'warn',
+            title: 'Stopped: answer loop',
+            message: 'The model started repeating itself, so the server ended the response.',
+          };
+        }
         if (state.finishReason === 'length') {
           return {
             kind: 'warn',
@@ -2433,6 +2450,7 @@
         return {
           content: stripTrailingArtifacts(stripInlineTransportArtifacts(content)),
           finishReason: choice?.finish_reason || 'stop',
+          finishDetail: choice?.zinc_finish_detail || '',
           mtp: normalizeMtpResult(body.mtp),
           contextTokens: reportedContextTokens(body.usage),
         };
@@ -3582,32 +3600,6 @@
         return false;
       }
 
-      function hasRepeatedPhraseLoop(text) {
-        let s = text || '';
-        if (s.length < 80) return false;
-        // Collect sentence-boundary starts
-        let starts = [0];
-        for (let i = 0; i + 1 < s.length && starts.length < 64; i++) {
-          if (s[i] === '.' && s[i + 1] === ' ') starts.push(i + 2);
-        }
-        for (let start of starts) {
-          if (start + 20 > s.length) continue;
-          for (let plen = 20; plen <= Math.min(60, s.length - start); plen += 5) {
-            let phrase = s.slice(start, start + plen);
-            let count = 1,
-              from = start + plen;
-            while (from + plen <= s.length) {
-              let idx = s.indexOf(phrase, from);
-              if (idx === -1 || idx + plen > s.length) break;
-              count++;
-              if (count >= 3) return true;
-              from = idx + plen;
-            }
-          }
-        }
-        return false;
-      }
-
       function findRestartedAnswerStart(text) {
         let s = text || '';
         if (s.length < 160) return -1;
@@ -3938,7 +3930,8 @@
           thinking = false,
           stopped = false,
           draftEntry = null,
-          finishReason = 'stop';
+          finishReason = 'stop',
+          finishDetail = '';
         let selectedModelId = 'zinc';
         let enableThinking = false;
         let supportsThinkingForHistory = false;
@@ -4036,6 +4029,7 @@
                 let choice = event.choices?.[0];
                 if (choice?.finish_reason) {
                   finishReason = choice.finish_reason;
+                  finishDetail = choice.zinc_finish_detail || '';
                   sawFinishReason = true;
                 }
                 let c = choice?.delta?.content;
@@ -4149,10 +4143,7 @@
                     activeController.abort();
                     break stream;
                   }
-                  if (
-                    !sawInlineStop &&
-                    (looksLikeRepeatedParagraphLoop(visibleAnswer) || hasRepeatedPhraseLoop(raw))
-                  ) {
+                  if (!sawInlineStop && looksLikeRepeatedParagraphLoop(visibleAnswer)) {
                     errorMessage = 'Response started looping and was stopped early.';
                     activeController.abort();
                     break stream;
@@ -4215,6 +4206,7 @@
               cleanAnswer = finalView.answer;
               finalRendered = assistantHtmlFromRaw(raw, false);
               finishReason = recovered.finishReason || 'stop';
+              finishDetail = recovered.finishDetail || '';
               sawFinishReason = true;
               missingFinishReason = false;
               hadOutput = !!stripTrailingArtifacts(raw).trim();
@@ -4242,6 +4234,7 @@
           : completionNotice({
               hasAnswer: !!cleanAnswer,
               finishReason,
+              finishDetail,
               errorMessage,
               missingFinishReason,
               showReasoning: finalView.showReasoning,
@@ -4360,6 +4353,7 @@
             completionNotice({
               hasAnswer: false,
               finishReason,
+              finishDetail,
               errorMessage,
               missingFinishReason,
               showReasoning: false,

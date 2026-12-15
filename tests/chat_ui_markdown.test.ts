@@ -59,6 +59,7 @@ type ChatUiApi = {
   completionNotice: (state: {
     hasAnswer: boolean;
     finishReason: string;
+    finishDetail?: string;
     errorMessage: string;
     missingFinishReason: boolean;
     showReasoning: boolean;
@@ -76,7 +77,6 @@ type ChatUiApi = {
     isThinking: boolean;
   };
   findUnexpectedThinkingTailStart: (text: string) => number;
-  hasRepeatedPhraseLoop: (text: string) => boolean;
   startsWithLeakedReasoning: (text: string) => boolean;
 };
 
@@ -142,7 +142,7 @@ function loadChatUiApi(): ChatUiApi {
     'navigator',
     'hljs',
     'alert',
-    `${match[1]}\nreturn { md, renderReasoning, stripInlineTransportArtifacts, findInlineStopArtifactStart, hasInlineStopArtifact, looksLikeRepeatedParagraphLoop, findRestartedAnswerStart, historyTransportContent, chatMaxTokens, assistantHtmlFromRaw, assistantLiveHtmlFromRaw, reasoningIsLowSignal, reasoningDuplicatesAnswer, normalizeDisplayView, completionNotice, requestMessagesFromHistory, splitDisplayContent, findUnexpectedThinkingTailStart, hasRepeatedPhraseLoop, startsWithLeakedReasoning };`,
+    `${match[1]}\nreturn { md, renderReasoning, stripInlineTransportArtifacts, findInlineStopArtifactStart, hasInlineStopArtifact, looksLikeRepeatedParagraphLoop, findRestartedAnswerStart, historyTransportContent, chatMaxTokens, assistantHtmlFromRaw, assistantLiveHtmlFromRaw, reasoningIsLowSignal, reasoningDuplicatesAnswer, normalizeDisplayView, completionNotice, requestMessagesFromHistory, splitDisplayContent, findUnexpectedThinkingTailStart, startsWithLeakedReasoning };`,
   );
 
   return factory(
@@ -756,6 +756,42 @@ test('completionNotice reports backend errors clearly', () => {
   expect(notice.message).toBe('socket closed');
 });
 
+test('completionNotice names a loop the server ended', () => {
+  const { completionNotice } = loadChatUiApi();
+  const reasoning = completionNotice({
+    hasAnswer: false,
+    finishReason: 'stop',
+    finishDetail: 'reasoning_loop',
+    errorMessage: '',
+    missingFinishReason: false,
+    showReasoning: true,
+    hadOutput: true,
+  });
+  expect(reasoning?.kind).toBe('warn');
+  expect(reasoning?.title).toBe('Stopped: reasoning loop');
+  expect(reasoning?.message).toContain('before an answer');
+  const answer = completionNotice({
+    hasAnswer: true,
+    finishReason: 'stop',
+    finishDetail: 'answer_loop',
+    errorMessage: '',
+    missingFinishReason: false,
+    showReasoning: false,
+    hadOutput: true,
+  });
+  expect(answer?.title).toBe('Stopped: answer loop');
+  const clean = completionNotice({
+    hasAnswer: true,
+    finishReason: 'stop',
+    finishDetail: '',
+    errorMessage: '',
+    missingFinishReason: false,
+    showReasoning: false,
+    hadOutput: true,
+  });
+  expect(clean).toBeNull();
+});
+
 test('completionNotice reports suppressed reasoning without a final answer', () => {
   const { completionNotice } = loadChatUiApi();
   const notice = completionNotice({
@@ -1053,20 +1089,6 @@ test('answer cleanup preserves implicit closing-tag reasoning that begins with p
   expect(result.view.reasoning).toBe('I need to answer directly.');
   expect(result.view.answer).toBe('408');
   expect(result.html).toContain('I need to answer directly.');
-});
-
-test('hasRepeatedPhraseLoop detects sentence-level repetition', () => {
-  const { hasRepeatedPhraseLoop } = loadChatUiApi();
-  expect(
-    hasRepeatedPhraseLoop(
-      'I should also mention type safety. I should also mention type safety. I should also mention type safety. I should also mention type safety.',
-    ),
-  ).toBe(true);
-  expect(
-    hasRepeatedPhraseLoop(
-      'Zig is a systems programming language. It features manual memory management. It compiles to native code.',
-    ),
-  ).toBe(false);
 });
 
 test('startsWithLeakedReasoning detects meta-commentary', () => {
