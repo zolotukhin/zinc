@@ -136,9 +136,9 @@ The most important fix is a crash. On ROCm, the first prefill of a Qwen 3.5, 3.6
 
 Gemma 4 26B-A4B could also garble a reply when its F16 weight cache filled in the middle of a group of projections that share one converted activation; the cache now copies a whole group or none of it. And a request whose client disconnects during a long prompt is now cancelled, instead of holding the server and everything queued behind it.
 
-<!-- TODO(lane C): PR A fixes the Vulkan and Metal server's loop check (it
-could leave a thinking-on chat with no answer); PR B adds loop detection to
-the ROCm/CUDA server for the first time. Describe only what merged. -->
+<!-- TODO(lane C, PR A only): the Vulkan and Metal server's loop checks no
+longer leave a thinking-on chat with no answer. Loop detection on the ROCm
+server is planned for 0.5.1. -->
 
 ## What passed before publication
 
