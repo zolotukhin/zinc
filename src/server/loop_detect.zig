@@ -10,18 +10,19 @@
 //! keeps rising ("266. A", "267. B", ..., "272. A"), compared with every run of
 //! digits read as one symbol. Writing about code, paths and numbers repeats
 //! phrases without repeating whole blocks back to back, and neither form fires
-//! on it. Rows of one shape, such as a table, JSON records or a list of links,
-//! also repeat once digits are masked, but their numbers are data. So in a
-//! numbered repeat every number must stay the same or advance by one fixed
-//! step from copy to copy, the block must be long, and the masked tail must not
-//! also repeat with a period shorter than that block.
+//! on it. Rows of one shape, such as a table, JSON records, a list of links or
+//! template instantiations, also repeat once digits are masked. So a numbered
+//! repeat must cycle at least two lines, every number must stay the same or
+//! advance by one fixed step from copy to copy, the block must be long, and
+//! the masked tail must not also repeat with a period shorter than that block.
 //!
 //! How much repetition makes a loop depends on where it is (`reasoning` and
 //! `answer`): a request can ask for repeated output, but never for repeated
 //! reasoning. An answer that loops rarely repeats one block exactly: it cycles
 //! a few phrasings ("Let me run the test." / "Step 1:" / "Running it now."),
 //! so the answer also counts a third form, a stretch made mostly of lines it
-//! has already written in that stretch.
+//! has already written in that stretch. Numbered records are what generated
+//! code and config look like, so the answer does not count the numbered form.
 const std = @import("std");
 
 /// The longest repeated block looked for.
@@ -45,19 +46,26 @@ pub const Options = struct {
     min_repeats: usize,
     /// Shortest block that counts as an exact repeat.
     exact_min_period: usize = 16,
-    /// Shortest block that counts as a numbered repeat, at least 64.
+    /// Whether a numbered repeat counts, and its shortest block, at least 64.
+    numbered: bool = true,
     numbered_min_period: usize = min_numbered_period,
     /// A line repeat: over the last `line_window` bytes, at most `max_window`,
     /// at least `line_reuse_percent` of the bytes of its lines repeat a line
     /// seen earlier in that window. Zero turns it off. Only lines of
-    /// `min_line_bytes` and `min_line_letters` count, and they must make up a
+    /// `min_line_bytes` and `min_line_words` count, and they must make up a
     /// quarter of the window.
     line_window: usize = 0,
     line_reuse_percent: usize = 0,
 };
 
 pub const min_line_bytes: usize = 8;
-pub const min_line_letters: usize = 4;
+/// A line counts when it is prose (`proseLine`): at least this many prose
+/// words, which make up at least `min_prose_percent` of its non-space bytes.
+/// Phrases count; the lines of JSON, YAML and code (`"native_after": true,`,
+/// `image: worker:latest`, `eql(v, "off") or eql(v, "false")) else false;`),
+/// which data and code repeat on every record, do not.
+pub const min_line_words: usize = 3;
+pub const min_prose_percent: usize = 60;
 
 /// The open reasoning. Nobody asks for repeated reasoning, so four copies of a
 /// block over 128 bytes end it.
@@ -65,10 +73,11 @@ pub const reasoning: Options = .{ .window = 1024, .min_span = 128, .min_repeats 
 
 /// The visible answer. A request can ask for one line ten times or a table of
 /// identical rows, so a loop there needs eight copies over 2 KiB, or 3 KiB of
-/// lines that are mostly repeats: such a request up to about 2 KiB is left
+/// phrases that are mostly repeats: such a request up to about 2 KiB is left
 /// alone, and a real loop, which runs on, is cut a few KiB later than in the
-/// reasoning.
-pub const answer: Options = .{ .window = max_window, .min_span = 2048, .min_repeats = 8, .line_window = 3072, .line_reuse_percent = 75 };
+/// reasoning. Not the numbered form: a list of workers or kernels that differ
+/// only in their number is a normal answer.
+pub const answer: Options = .{ .window = max_window, .min_span = 2048, .min_repeats = 8, .numbered = false, .line_window = 3072, .line_reuse_percent = 75 };
 
 /// A loop at the end of the text.
 pub const Loop = struct {
@@ -99,7 +108,7 @@ pub fn find(text: []const u8, options: Options) ?Loop {
         }
     }
 
-    if (numberedLoop(tail, options)) |loop| return .{ .cut = base + loop.cut, .period = loop.period, .kind = .numbered };
+    if (options.numbered) if (numberedLoop(tail, options)) |loop| return .{ .cut = base + loop.cut, .period = loop.period, .kind = .numbered };
     return if (options.line_window > 0) lineLoop(text, options) else null;
 }
 
@@ -120,6 +129,8 @@ fn numberedLoop(tail: []const u8, options: Options) ?Loop {
         const reps = repeats(p, options);
         if (reps * p > masked.len) continue;
         if (!periodic(masked, p, reps) or letters(masked[masked.len - p ..]) < min_letters) continue;
+        // One line, or none: rows of one shape, and so is every multiple.
+        if (std.mem.count(u8, masked[masked.len - p ..], "\n") <= 1) return null;
         var bounds: [max_numbered_copies + 1]usize = undefined;
         for (0..reps) |k| bounds[k] = origin[masked.len - (reps - k) * p];
         bounds[reps] = tail.len;
@@ -144,7 +155,7 @@ fn lineLoop(text: []const u8, options: Options) ?Loop {
     while (pos < text.len) {
         const end = std.mem.indexOfScalarPos(u8, text, pos, '\n').?;
         const line = std.mem.trim(u8, text[pos..end], " \t\r");
-        if (line.len >= min_line_bytes and letters(line) >= min_line_letters) {
+        if (line.len >= min_line_bytes and proseLine(line)) {
             const hash = std.hash.Wyhash.hash(0, line);
             total += line.len;
             if (std.mem.indexOfScalar(u64, seen[0..distinct], hash) != null) {
@@ -241,6 +252,55 @@ fn letters(block: []const u8) usize {
         i += len;
     }
     return n;
+}
+
+/// Prose in a line: its space-separated tokens that, with punctuation trimmed
+/// from both ends, are two or more letters, joined at most by apostrophes or
+/// hyphens ("I'll", "pre-existing"); and the bytes of those tokens, against
+/// the line's non-space bytes. Letters by code point, as in `letters`.
+const Prose = struct { words: usize = 0, bytes: usize = 0, non_space: usize = 0 };
+
+fn prose(line: []const u8) Prose {
+    var result: Prose = .{};
+    var tokens = std.mem.tokenizeAny(u8, line, " \t");
+    while (tokens.next()) |raw| {
+        result.non_space += raw.len;
+        // Not `*` or `_`: they mark pointers and identifiers (`unsigned*`).
+        const token = std.mem.trim(u8, raw, "\"'`([{.,:;!?)]}");
+        if (token.len >= 2 and proseWord(token)) {
+            result.words += 1;
+            result.bytes += raw.len;
+        }
+    }
+    return result;
+}
+
+fn proseLine(line: []const u8) bool {
+    const p = prose(line);
+    return p.words >= min_line_words and p.bytes * 100 >= p.non_space * min_prose_percent;
+}
+
+fn proseWord(token: []const u8) bool {
+    var letter_count: usize = 0;
+    var i: usize = 0;
+    while (i < token.len) {
+        const c = token[i];
+        if (c < 0x80) {
+            if (std.ascii.isAlphabetic(c)) {
+                letter_count += 1;
+            } else if (c != '\'' and c != '-') return false;
+            i += 1;
+            continue;
+        }
+        const len = std.unicode.utf8ByteSequenceLength(c) catch return false;
+        if (i + len > token.len) return false;
+        const cp = std.unicode.utf8Decode(token[i..][0..len]) catch return false;
+        if (isScriptLetter(cp)) {
+            letter_count += 1;
+        } else if (cp != 0x2019) return false; // a typographic apostrophe
+        i += len;
+    }
+    return letter_count >= 2;
 }
 
 fn isScriptLetter(cp: u21) bool {
@@ -394,6 +454,45 @@ test "rows of one shape whose numbers are data are not loops" {
         len += (try std.fmt.bufPrint(buf[len..], "- [Arc Pro B{d} Graphics specifications](https://example.com/products/sku/{d}/arc-pro-b{d}-graphics/specifications.html)\n", .{ 70 - 10 * i, sku, 70 - 10 * i })).len;
     }
     for (both) |options| try std.testing.expectEqual(@as(?Loop, null), firstLoop(buf[0..len], 1, options));
+}
+
+test "prose lines: phrases count, structured lines do not" {
+    try std.testing.expect(proseLine("Let me run the new test:"));
+    try std.testing.expect(proseLine("I'll run it."));
+    try std.testing.expect(proseLine("Step 1 - run the new test:"));
+    try std.testing.expect(!proseLine("std.ascii.eqlIgnoreCase(v, \"off\") or std.ascii.eqlIgnoreCase(v, \"false\")) else false;"));
+    try std.testing.expectEqual(@as(usize, 6), prose("Let me run the new test:").words);
+    // "Я" is one letter, not a word.
+    try std.testing.expectEqual(@as(usize, 3), prose("Я должен упомянуть безопасность").words);
+    try std.testing.expectEqual(@as(usize, 1), prose("\"native_after\": true,").words);
+    try std.testing.expectEqual(@as(usize, 1), prose("image: example/worker:latest").words);
+    try std.testing.expect(!proseLine("self.assertEqual(result, expected)"));
+    try std.testing.expect(!proseLine("    const unsigned* a, const float* x, const unsigned char* xq, float* y, GemmPush pc) {"));
+    try std.testing.expectEqual(@as(usize, 2), prose("| retry | enabled |").words);
+}
+
+test "generated code and config are not loops" {
+    var buf: [16384]u8 = undefined;
+    var len: usize = 0;
+    // Template instantiations whose only change is a counter.
+    for (1..33) |i| {
+        len += (try std.fmt.bufPrint(buf[len..], "extern \"C\" __global__ void dmmv_q6k_btok{d}(const unsigned char* a, const float* x, float* y, DmmvPush pc) {{ dmmv_q6k_btok_impl<{d}>(a, x, y, pc); }}\n", .{ i, i })).len;
+    }
+    for (both) |options| try std.testing.expectEqual(@as(?Loop, null), firstLoop(buf[0..len], 1, options));
+    // Pretty-printed records sharing their keys and most values.
+    len = 0;
+    for (0..60) |i| {
+        len += (try std.fmt.bufPrint(buf[len..], "  {{\n    \"slot\": {d},\n    \"contiguous\": true,\n    \"type\": \"f32\",\n    \"scenario\": \"core\",\n    \"fnv1a64\": \"{x:0>16}\"\n  }},\n", .{ i, i *% 0x9E3779B97F4A7C15 })).len;
+    }
+    try std.testing.expectEqual(@as(?Loop, null), firstLoop(buf[0..len], 1, answer));
+    // A compose file of numbered workers that differ only in their number:
+    // kept as an answer, though drafting it in the reasoning would be cut.
+    len = 0;
+    len += (try std.fmt.bufPrint(buf[len..], "services:\n", .{})).len;
+    for (1..40) |i| {
+        len += (try std.fmt.bufPrint(buf[len..], "  worker-{d}:\n    image: example/worker:latest\n    restart: always\n    environment:\n      WORKER_ID: \"{d}\"\n", .{ i, i })).len;
+    }
+    try std.testing.expectEqual(@as(?Loop, null), firstLoop(buf[0..len], 1, answer));
 }
 
 test "real model text: legitimate reasoning and answers never fire, real loops do" {

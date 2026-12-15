@@ -3577,29 +3577,6 @@
         return findInlineStopArtifactStart(text) !== -1;
       }
 
-      function looksLikeRepeatedParagraphLoop(text) {
-        let lines = (text || '')
-          .split(/\n+/u)
-          .map((line) =>
-            line
-              .toLowerCase()
-              .replace(/[^a-z0-9 ]+/gu, ' ')
-              .replace(/\s+/gu, ' ')
-              .trim(),
-          )
-          .filter((line) => line.length >= 80);
-        if (lines.length < 3) return false;
-        let counts = new Map();
-        for (let line of lines) {
-          let key = line.slice(0, 48);
-          if (key.length < 40) continue;
-          let count = (counts.get(key) || 0) + 1;
-          if (count >= 3) return true;
-          counts.set(key, count);
-        }
-        return false;
-      }
-
       function findRestartedAnswerStart(text) {
         let s = text || '';
         if (s.length < 160) return -1;
@@ -4125,8 +4102,6 @@
                   }
                   draftEntry.raw = raw;
                   draftEntry.transport = '';
-                  let visibleAnswer =
-                    splitDisplayContent(raw, thinking).answer || stripTrailingArtifacts(raw);
                   scheduleRender(function () {
                     let view = updateLiveAssistant(bbl, raw, thinking, cur);
                     draftEntry.content = view.answer || stripTrailingArtifacts(raw);
@@ -4138,16 +4113,9 @@
                       liveMeta.textContent = tokens + ' tokens · ' + tps + ' tok/s · generating';
                     }
                   });
-                  if (!sawInlineStop && findRestartedAnswerStart(visibleAnswer) !== -1) {
-                    errorMessage = 'Response started repeating itself and was stopped early.';
-                    activeController.abort();
-                    break stream;
-                  }
-                  if (!sawInlineStop && looksLikeRepeatedParagraphLoop(visibleAnswer)) {
-                    errorMessage = 'Response started looping and was stopped early.';
-                    activeController.abort();
-                    break stream;
-                  }
+                  // Loops are the server's to end (zinc_finish_detail): it
+                  // keeps output a request asked to repeat, which a check here
+                  // would cut.
                   if (sawInlineStop) {
                     finishReason = 'stop';
                     sawFinishReason = true;

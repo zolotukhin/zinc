@@ -364,14 +364,17 @@ every token:
 - **Reasoning** is cut when one block of at least 16 bytes and 8 letters
   repeats back to back four times over at least 128 bytes. Nobody asks for
   repeated reasoning, so this is cut early.
+  A numbered list that cycles the same items while its counter rises counts
+  too, once its block is 64 bytes, spans two or more lines, and its numbers
+  only count up; rows of data, whose numbers vary, do not.
 - **The visible answer** needs much more: eight copies over at least 2 KiB, or
-  a 3 KiB stretch made mostly (75%) of lines it already wrote in that stretch,
-  which catches a model cycling a few phrasings. A request for one line ten
-  times, or a table of identical rows, is kept up to about 2 KiB; a loop runs
-  on and is cut a few KiB in.
-- In either, a numbered list that cycles the same items while its counter
-  rises is a loop once the block is 64 bytes and its numbers only count up;
-  rows of data, whose numbers vary, are not.
+  a 3 KiB stretch made mostly (75%) of prose lines it already wrote in that
+  stretch, which catches a model cycling a few phrasings. Only prose lines
+  count there (three or more words, mostly words), so the repeated lines of
+  code, JSON, YAML and tables do not. A request for one line ten times, a
+  table of identical rows, or a config file of numbered workers is kept; a
+  request to repeat output past about 2 KiB is cut, and a loop runs on and is
+  cut a few KiB in.
 
 The server then ends generation, logs a warning, and reports the cut beside
 `finish_reason: "stop"`, in the non-streaming choice and in the final
