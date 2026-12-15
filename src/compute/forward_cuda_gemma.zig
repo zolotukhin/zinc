@@ -1296,6 +1296,13 @@ pub const ForwardGemma = struct {
         self.kv_stage_rows = 0;
         const bytes = @as(usize, rows) * self.d.kv_dim_max * @sizeOf(f32);
         self.kv_stage_k = try buffer.createBuffer(self.ctx, bytes);
+        // A failed V allocation leaves no staging, not a K buffer without V.
+        errdefer {
+            if (self.kv_stage_k) |*b| buffer.freeBuffer(b);
+            self.kv_stage_k = null;
+            self.kv_stage_v = null;
+            self.kv_stage_rows = 0;
+        }
         self.kv_stage_v = try buffer.createBuffer(self.ctx, bytes);
         self.kv_stage_rows = rows;
     }
@@ -1500,7 +1507,10 @@ pub const ForwardGemma = struct {
             }
             return self.decodeStep(tokens[tokens.len - 1], @intCast(tokens.len - 1), true);
         }
-        // Only key-tiled attention reads a Q8 cache in prefill.
+        // Only key-tiled attention reads a Q8 cache in prefill, so every prompt
+        // on one takes the long prefill, short ones included. Deliberate: a Q8
+        // cache keeps one prefill path. Attending over the batch's staged F32
+        // rows instead would be a second numerics path for short prompts.
         if (tokens.len > self.long_prefill_min or self.global_kv == .q8) return self.prefillLong(tokens);
         // Use the absolute-position chunked path when the model needs a smaller
         // scratch allocation. Allocate and retry before writing any KV.
