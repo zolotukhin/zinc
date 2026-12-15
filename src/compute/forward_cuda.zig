@@ -793,6 +793,7 @@ const Pipelines = struct {
     swiglu_f16: CudaPipeline, // swiglu writing the F16 input of a half GEMM
     ssm_delta_net_regs: [3]CudaPipeline, // register-state prefill scan, 1/2/4 lanes per column
     ssm_delta_net_dpp: CudaPipeline, // the regs2 scan without LDS (DPP row broadcasts; ROCm)
+    ssm_delta_net_col_regs: CudaPipeline, // col_warp's fast scan, bit for bit, in two lanes' registers (ROCm)
     ssm_conv1d_batched_par: CudaPipeline, // token-parallel prefill conv (Qwen4)
     ssm_conv1d_state_tail: CudaPipeline, // ring update after the parallel conv
     bf16_to_f16: CudaPipeline, // BF16 weight → fp16 prefill cache (Qwen4)
@@ -2367,6 +2368,7 @@ pub const ForwardCuda = struct {
         };
         pipes.ssm_conv1d_batched_par = try init_guard.createPipeline(src.ptr, "ssm_conv1d_batched_par");
         pipes.ssm_delta_net_dpp = try init_guard.createPipeline(src.ptr, "ssm_delta_net_dpp");
+        pipes.ssm_delta_net_col_regs = try init_guard.createPipeline(src.ptr, "ssm_delta_net_col_regs");
         pipes.ssm_conv1d_state_tail = try init_guard.createPipeline(src.ptr, "ssm_conv1d_state_tail");
         pipes.bf16_to_f16 = try init_guard.createPipeline(src.ptr, "bf16_to_f16");
         pipes.add_inplace = try init_guard.createPipeline(src.ptr, "add_inplace");
@@ -6021,7 +6023,9 @@ pub const ForwardCuda = struct {
                 .fast_reduce = boolU32(if (self.capture_spec_state) self.use_decode_ssm_fast else ssmColWarpFastOn()),
             };
             // Register-state scan (ZINC_SSM_REGS = lanes per column: 1, 2 or 4;
-            // 0 = off). Qwen4 default; other models keep the column warps.
+            // 0 = off). Qwen4 default. Its sums are not col_warp's, so the
+            // other models take col_regs below, which is col_warp bit for bit;
+            // an explicit ZINC_SSM_REGS still wins over it on purpose.
             const regs_lpc = envU32("ZINC_SSM_REGS", if (self.q4 != null) 2 else 0);
             const regs_idx: ?usize = switch (regs_lpc) {
                 1 => 0,
@@ -6038,6 +6042,14 @@ pub const ForwardCuda = struct {
                 cmd.dispatch(&self.pipes.ssm_delta_net_dpp, .{ d.dt_rank, 8, 1 }, .{ 32, 1, 1 }, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
             } else if (regs_idx != null and d.d_state == 128 and d.head_v_dim == 128) {
                 cmd.dispatch(&self.pipes.ssm_delta_net_regs[regs_idx.?], .{ d.dt_rank, 4 * regs_lpc, 1 }, .{ 32, 1, 1 }, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
+            } else if (is_rocm and dn_col.fast_reduce != 0 and d.d_state == 128 and d.head_v_dim == 128 and
+                envFlag("ZINC_SSM_COL_REGS", true))
+            {
+                // The column scan's arithmetic in two lanes' registers per
+                // column: bit for bit col_warp with fast_reduce (see
+                // tools/validate_rocm_delta_scan.c). ZINC_SSM_COL_REGS=0 keeps
+                // the column warps.
+                cmd.dispatch(&self.pipes.ssm_delta_net_col_regs, .{ d.dt_rank, 8, 1 }, .{ 32, 1, 1 }, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
             } else {
                 cmd.dispatch(&self.pipes.ssm_delta_net_col_warp, .{ d.dt_rank, ceilDiv(d.head_v_dim, 4), 1 }, .{ 32, 4, 1 }, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
             }
