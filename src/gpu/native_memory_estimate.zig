@@ -68,11 +68,66 @@ pub const hybrid_host_embedding_chunk: u32 = 224;
 pub const hybrid_mtp_draft_rows: u64 = 3;
 pub const hybrid_mtp_verify_rows: u64 = 64;
 
-/// Architectures whose forward scratch `estimate` models, and so whose
-/// default context `fitContext` can size: the hybrid Qwen forward without
-/// Qwen4's own state (ForwardCuda for `qwen35` and `qwen2_moe`).
-pub fn scratchModelled(arch: config_mod.Architecture) bool {
-    return arch == .qwen35 or arch == .qwen2_moe;
+/// Models whose forward scratch `estimate` models, and so whose default
+/// context `fitContext` can size: the hybrid Qwen forward without Qwen4's own
+/// state (ForwardCuda for `qwen35` and `qwen2_moe`), and Gemma 4 when the
+/// loader read its sliding-window layout (ForwardGemma: `gemmaKvBytes`).
+pub fn scratchModelled(config: ModelConfig) bool {
+    return config.architecture == .qwen35 or config.architecture == .qwen2_moe or gemmaLayout(config);
+}
+
+/// The smallest chunk ForwardGemma's long prefill halves to while its scratch
+/// would leave less than `fit_headroom_bytes` free, and so the scratch
+/// `estimate` counts for Gemma: a context that fits leaves at least that.
+pub const gemma_prefill_chunk_min: u32 = 256;
+
+/// Whether `estimate` sizes the cache from Gemma 4's per-layer layout.
+fn gemmaLayout(c: ModelConfig) bool {
+    return c.architecture == .gemma and c.swa_layer_count > 0 and c.swa_layer_count < c.n_layers and c.global_kv_dim > 0 and c.swa_kv_dim > 0;
+}
+
+/// One sequence's Gemma 4 cache (ForwardGemma): `format` rows of `context`
+/// positions on the global layers, F32 rows on the sliding ones. A sliding
+/// layer keeps a ring of `window` rows, mirrored to twice that, once the
+/// context is longer than the mirrored ring (swaRingFor). The forward drops
+/// the mirror where its own cache with it would not leave 1.5 GiB free, before
+/// request slots copy its layout: one sequence counts the plain ring
+/// (`mirrored` false), slots the mirror.
+fn gemmaKvBytes(c: ModelConfig, context: u32, format: kv_storage.Format, mirrored: bool) !u64 {
+    const global = try mul(&.{ try format.rowBytes(c.global_kv_dim), context, c.n_layers - c.swa_layer_count, 2 });
+    const window: u64 = c.sliding_window_size;
+    const rows: u64 = if (window == 0 or context <= 2 * window) context else if (mirrored) 2 * window else window;
+    return std.math.add(u64, global, try mul(&.{ rows, c.swa_kv_dim, 4, c.swa_layer_count, 2 }));
+}
+
+/// ForwardGemma's scratch for a long prefill of `T`-token chunks over a
+/// `context`-position cache: one batch (ensureBatch: per token the hidden,
+/// norm, o, ffn_norm and down rows, q and attn_out, k and v, gate, up and
+/// GeGLU, MoE models' expert rows, F16 and Q8 activations; per head a score
+/// and probability for every position) and the key-tiled attention
+/// (ensureTiled: per query-head row F16 queries, F32 accumulator and softmax
+/// state, F32 scores and F16 probabilities for 1,024 keys; F16 K and V for one
+/// tile). The MoE model's F16 weight cache grows only into free memory and is
+/// not counted.
+fn gemmaScratchBytes(c: ModelConfig, context: u32, T: u64) !u64 {
+    const n_embd: u64 = c.hidden_dim;
+    const q_dim: u64 = @as(u64, c.n_heads) * c.head_dim;
+    const kv_dim: u64 = @max(c.swa_kv_dim, c.global_kv_dim);
+    const ff: u64 = @max(c.intermediate_dim, c.shared_expert_intermediate_dim);
+    const nu: u64 = @max(1, c.n_experts_used);
+    var floats = 5 * n_embd + 2 * q_dim + 2 * kv_dim + 3 * ff;
+    // Shared expert, router input, routed norm and output, and grouped input;
+    // router logits and table; routed gate, up, GeGLU, grouped gate and up; down.
+    if (c.n_experts > 0) floats += (4 + nu) * n_embd + c.n_experts + 2 * nu + 5 * nu * c.intermediate_dim + nu * n_embd;
+    var bytes = try mul(&.{ T, floats, 4 });
+    bytes = try std.math.add(u64, bytes, try mul(&.{ T, @max(ff, @max(q_dim, n_embd)), 2 }));
+    bytes = try std.math.add(u64, bytes, try mul(&.{ T, @max(nu * c.intermediate_dim, @max(ff, @max(q_dim, n_embd))) / 32, 36 }));
+    bytes = try std.math.add(u64, bytes, try mul(&.{ c.n_heads, context, 6 }));
+    if (c.n_experts > 0) bytes = try std.math.add(u64, bytes, memory_plan.densePrefillWeightScratchBytes(c.hidden_dim, @intCast(q_dim), @intCast(ff)));
+    const keys = 1024;
+    const global_heads: u64 = c.global_kv_dim / @max(1, c.head_dim);
+    const tiled = try std.math.add(u64, try mul(&.{ c.n_heads, T, @as(u64, c.head_dim) * 6 + 8 + keys * 6 }), try mul(&.{ 2, global_heads, keys, c.head_dim, 2 }));
+    return std.math.add(u64, bytes, tiled);
 }
 
 /// Use the native server's F32 default (or explicit Q8). Multiple slots are
@@ -91,7 +146,10 @@ pub fn estimate(config: ModelConfig, weights: u64, context: u32, slots: u32, for
     const decoder_kv_layers = memory_plan.kvLayerCount(decoder_config);
     const kv_layers = try std.math.add(u32, decoder_kv_layers, config.n_nextn_layers);
     const per_row: u64 = try format.rowBytes(kv_dim);
-    const kv_bytes = try mul(&.{ per_row, context, kv_layers, 2, copies });
+    const kv_bytes = if (gemmaLayout(config))
+        try std.math.mul(u64, try gemmaKvBytes(config, context, format, slots > 1), copies)
+    else
+        try mul(&.{ per_row, context, kv_layers, 2, copies });
     const ssm_layers = config.n_layers - decoder_kv_layers;
     const recurrent_per_layer: u64 = if (config.ssm_d_inner > 0) blk: {
         const conv_channels = try std.math.add(u64, config.ssm_d_inner, try mul(&.{ 2, config.ssm_n_group, config.ssm_d_state }));
@@ -101,19 +159,22 @@ pub fn estimate(config: ModelConfig, weights: u64, context: u32, slots: u32, for
         break :blk try std.math.add(u64, conv, state);
     } else 0;
     const recurrent_bytes = try mul(&.{ recurrent_per_layer, ssm_layers, copies });
-    var scratch_bytes: u64 = if (scratchModelled(config.architecture))
+    var scratch_bytes: u64 = if (gemmaLayout(config))
+        try gemmaScratchBytes(config, context, gemma_prefill_chunk_min)
+    else if (scratchModelled(config))
         try hybridScratchBytes(config, if (host_embeddings) hybrid_host_embedding_chunk else hybrid_prefill_chunk, !host_embeddings)
     else
         0;
     // A hybrid's NextN drafting state (ForwardCuda.ensureMtpState): every SSM
     // layer's recurrent state for each draft row, and the verify logits.
-    if (scratchModelled(config.architecture) and config.n_nextn_layers > 0 and recurrent_per_layer > 0) {
+    if (scratchModelled(config) and config.n_nextn_layers > 0 and recurrent_per_layer > 0) {
         scratch_bytes = try std.math.add(u64, scratch_bytes, try mul(&.{ hybrid_mtp_draft_rows, recurrent_per_layer, ssm_layers }));
         scratch_bytes = try std.math.add(u64, scratch_bytes, try mul(&.{ hybrid_mtp_verify_rows, config.vocab_size, 4 }));
     }
     // A visible reserve, rather than treating weights + KV as the entire
-    // runtime. Actual lazy scratch, optional caches and JIT costs can be larger.
-    const reserve: u64 = 256 * 1024 * 1024;
+    // runtime. Actual lazy scratch, optional caches and JIT costs can be
+    // larger; Gemma 4's is measured (`gemma_runtime_bytes`).
+    const reserve: u64 = if (gemmaLayout(config)) gemma_runtime_bytes else 256 * 1024 * 1024;
     var total = try std.math.add(u64, try std.math.add(u64, weights, kv_bytes), try std.math.add(u64, recurrent_bytes, reserve));
     total = try std.math.add(u64, total, scratch_bytes);
     return .{ .weights_bytes = weights, .kv_bytes = kv_bytes, .recurrent_bytes = recurrent_bytes, .scratch_bytes = scratch_bytes, .runtime_reserve_bytes = reserve, .estimated_total_bytes = total, .context_length = context, .slots = slots };
@@ -168,16 +229,17 @@ pub const fit_granule: u32 = 4096;
 
 /// Device memory `fitContext` leaves beyond the estimate: the HIP runtime's
 /// own allocations, BLAS workspaces, code objects loaded at first use, and
-/// the estimate's own error.
+/// the estimate's own error. Gemma 4's estimate counts its measured runtime
+/// (`gemma_runtime_bytes`), so for it this is all margin.
 pub const fit_headroom_bytes: u64 = 1024 * 1024 * 1024;
 
 /// The device memory a Gemma 4 server holds beyond its weights, its K/V and
-/// the long prefill's scratch: the HIP runtime, code objects and kernel
-/// scratch, BLAS workspaces, the decode scratch, and the 62 MiB the driver
-/// holds with no process. Measured on the R9700 (ROCm 10.2) as the peak
-/// device memory in use, less those, while Gemma 4 31B served 4,096- and
-/// 32,000-token prompts at 262,144 tokens: 946 MiB with 256-token chunks, 976
-/// with 512 and 933 with 1,024.
+/// the long prefill's scratch (`estimate`'s reserve for Gemma): the HIP
+/// runtime, code objects and kernel scratch, BLAS workspaces, the decode
+/// scratch, and the 62 MiB the driver holds with no process. Measured on the
+/// R9700 (ROCm 10.2) as the peak device memory in use, less those, while
+/// Gemma 4 31B served 4,096- and 32,000-token prompts at 262,144 tokens: 946
+/// MiB with 256-token chunks, 976 with 512 and 933 with 1,024.
 pub const gemma_runtime_bytes: u64 = 1024 * 1024 * 1024;
 
 /// Whether Gemma 4 keeps F32 K/V on its global layers at a context where Q8
@@ -192,6 +254,17 @@ pub fn gemmaKeepsF32(weights: u64, f32_kv_bytes: u64, device_bytes: u64) bool {
     return need <= device_bytes;
 }
 
+/// The K/V format `slots` sequences of `context` positions take: `kv_raw`
+/// (ZINC_KV_CACHE) when set; else, where the context picks it (`auto_q8`),
+/// Q8 past kv_storage.f32_max_context, except that Gemma 4 keeps F32 there
+/// while its one-sequence F32 cache fits the card (`gemmaKeepsF32`), as
+/// ForwardGemma decides it without a plan.
+pub fn resolveFormat(config: ModelConfig, weights: u64, context: u32, kv_raw: ?[]const u8, auto_q8: bool, device_bytes: u64) !kv_storage.Format {
+    const format = try kv_storage.Format.resolve(kv_raw, auto_q8, context);
+    if (format != .q8 or kv_raw != null or !gemmaLayout(config)) return format;
+    return if (gemmaKeepsF32(weights, try gemmaKvBytes(config, context, .f32, false), device_bytes)) .f32 else .q8;
+}
+
 pub const Fit = struct {
     context: u32,
     format: kv_storage.Format,
@@ -201,15 +274,15 @@ pub const Fit = struct {
 /// The largest context for `slots` request slots, `ceiling` or a multiple of
 /// `fit_granule` below it, whose estimate plus `fit_headroom_bytes` fits in
 /// `device_bytes`, with the KV format that context resolves to from `kv_raw`
-/// (ZINC_KV_CACHE) and `auto_q8` (kv_storage.Format.resolve). Contexts are
+/// (ZINC_KV_CACHE) and `auto_q8` (resolveFormat). Contexts are
 /// tried from the top: past the F32 limit the Q8 cache can fit a longer
 /// context than F32 fits below it. Null when the forward's memory is not
 /// modelled (`scratchModelled`) or not even `fit_granule` tokens fit.
 pub fn fitContext(config: ModelConfig, weights: u64, ceiling: u32, slots: u32, host_embeddings: bool, kv_raw: ?[]const u8, auto_q8: bool, device_bytes: u64) !?Fit {
-    if (!scratchModelled(config.architecture) or ceiling < fit_granule) return null;
+    if (!scratchModelled(config) or ceiling < fit_granule) return null;
     var context = ceiling;
     while (context >= fit_granule) {
-        const format = try kv_storage.Format.resolve(kv_raw, auto_q8, context);
+        const format = try resolveFormat(config, weights, context, kv_raw, auto_q8, device_bytes);
         const planned = try estimate(config, weights, context, slots, format, host_embeddings);
         if (planned.estimated_total_bytes <= device_bytes -| fit_headroom_bytes)
             return .{ .context = context, .format = format, .estimate = planned };
@@ -426,6 +499,79 @@ test "the default context fits 262,144 tokens of the hybrids on a 32 GB card, Q8
     const four = (try fitContext(q38, 17_106_775_008, 262144, 4, false, null, false, r9700_bytes)).?;
     try std.testing.expectEqual(@as(u32, 12288), four.context);
     try std.testing.expectEqual(kv_storage.Format.f32, four.format);
+}
+
+/// GGUF dimensions of the managed Gemma 4 31B and 26B-A4B, for the fit tests below.
+fn testGemma(comptime size: enum { b31, b26 }) ModelConfig {
+    var c = std.mem.zeroes(ModelConfig);
+    c.architecture = .gemma;
+    c.head_dim = 512;
+    c.vocab_size = 262144;
+    c.context_length = 262144;
+    c.sliding_window_size = 1024;
+    switch (size) {
+        .b31 => {
+            c.n_layers = 60;
+            c.swa_layer_count = 50;
+            c.n_heads = 32;
+            c.n_kv_heads = 16;
+            c.hidden_dim = 5376;
+            c.intermediate_dim = 21504;
+            c.swa_kv_dim = 4096;
+            c.global_kv_dim = 2048;
+        },
+        .b26 => {
+            c.n_layers = 30;
+            c.swa_layer_count = 25;
+            c.n_heads = 16;
+            c.n_kv_heads = 8;
+            c.hidden_dim = 2816;
+            c.intermediate_dim = 704;
+            c.shared_expert_intermediate_dim = 2112;
+            c.n_experts = 128;
+            c.n_experts_used = 8;
+            c.swa_kv_dim = 2048;
+            c.global_kv_dim = 1024;
+        },
+    }
+    return c;
+}
+
+test "Gemma 4's cache: Q8 global layers and a sliding ring, mirrored for request slots" {
+    const gib: u64 = 1024 * 1024 * 1024;
+    const g31 = testGemma(.b31);
+    // Ten global layers in Q8 at 262,144 positions: 11.25 GiB; fifty plain rings: 1.5625 GiB.
+    try std.testing.expectEqual(gib * 45 / 4 + gib * 25 / 16, (try estimate(g31, 0, 262144, 1, .q8, false)).kv_bytes);
+    // Two slots and the forward's own cache, each with the mirrored ring.
+    try std.testing.expectEqual(3 * (gib * 5 + gib * 25 / 8), (try estimate(g31, 0, 32768, 2, .f32, false)).kv_bytes);
+    // Up to the mirrored ring's 2,048 rows, a sliding layer keeps every position.
+    try std.testing.expectEqual(@as(u64, 2048) * (10 * 2048 + 50 * 4096) * 4 * 2, (try estimate(g31, 0, 2048, 1, .f32, false)).kv_bytes);
+    // Scratch is a 256-token long-prefill chunk, not the prompt.
+    const scratch = (try estimate(g31, 0, 262144, 1, .q8, false)).scratch_bytes;
+    try std.testing.expect(scratch > 256 * 1024 * 1024 and scratch < 320 * 1024 * 1024);
+}
+
+test "a 32 GB card fits Gemma 4 26B-A4B's 262,144 tokens and the 31B's 253,952; F32 holds less below 131,072" {
+    const g31 = testGemma(.b31);
+    // The 31B's estimate at 262,144 leaves 0.73 GiB of the card, less than the
+    // headroom: its default is fitted a step lower (-c 262144 still runs).
+    const fit = (try fitContext(g31, 18_307_897_584, 262144, 1, false, null, true, r9700_bytes)).?;
+    try std.testing.expectEqual(@as(u32, 253952), fit.context);
+    try std.testing.expectEqual(kv_storage.Format.q8, fit.format);
+    const full = try estimate(g31, 18_307_897_584, 262144, 1, .q8, false);
+    try std.testing.expect(full.estimated_total_bytes <= r9700_bytes and full.estimated_total_bytes + fit_headroom_bytes > r9700_bytes);
+    // Gemma's reserve is the runtime measured on the R9700.
+    try std.testing.expectEqual(gemma_runtime_bytes, full.runtime_reserve_bytes);
+    // -c 131,072 keeps F32, whose ten global layers would need 20 GiB: 69,632 fit.
+    try std.testing.expectEqual(@as(u32, 69632), (try fitContext(g31, 18_307_897_584, 131072, 1, false, null, true, r9700_bytes)).?.context);
+    // Four request slots keep F32 with five mirrored ring sets (15.6 GiB): none fit.
+    try std.testing.expectEqual(@as(?Fit, null), try fitContext(g31, 18_307_897_584, 262144, 4, false, null, false, r9700_bytes));
+    const g26 = (try fitContext(testGemma(.b26), 16_868_236_288, 262144, 1, false, null, true, r9700_bytes)).?;
+    try std.testing.expectEqual(@as(u32, 262144), g26.context);
+    // F32 holds the 26B's 131,072.
+    const g26_f32 = (try fitContext(testGemma(.b26), 16_868_236_288, 131072, 1, false, null, true, r9700_bytes)).?;
+    try std.testing.expectEqual(@as(u32, 131072), g26_f32.context);
+    try std.testing.expectEqual(kv_storage.Format.f32, g26_f32.format);
 }
 
 test "a 16 GB card fits the 9B's 262,144 tokens with Q8 and not the 27B's 4,096" {

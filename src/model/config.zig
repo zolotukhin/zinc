@@ -72,6 +72,14 @@ pub const ModelConfig = struct {
     logit_scale: f32 = 0.0,
     attn_scale: f32 = 0.0,
     sliding_window_size: u32 = 0,
+    /// Layers with a sliding window (GGUF attention.sliding_window_pattern:
+    /// Gemma 4, Muse Glimmer), and the widest K/V row of those layers and of
+    /// the others: head_count_kv x key_length_swa, or x key_length. Zero
+    /// without a pattern. Read by native_memory_estimate; the forward reads
+    /// the arrays itself.
+    swa_layer_count: u32 = 0,
+    swa_kv_dim: u32 = 0,
+    global_kv_dim: u32 = 0,
     rope_scaling_factor: f32 = 0.0,
     rope_attn_factor: f32 = 1.0,
     rope_original_context: u32 = 0,

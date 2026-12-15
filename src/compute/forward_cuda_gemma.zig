@@ -597,10 +597,10 @@ pub const ForwardGemma = struct {
     /// Set while a long prefill runs.
     long_prefill: bool = false,
     tiled: ?TiledAttentionScratch = null,
-    /// K/V format of the layers without a window: on ROCm, Q8 (36-byte blocks
-    /// of 32 values) past `kv_storage.f32_max_context` positions; else, or
-    /// with ZINC_KV_CACHE set, as kv_storage.Format.resolve decides. Sliding
-    /// layers always keep F32.
+    /// K/V format of the layers without a window: Q8 (36-byte blocks of 32
+    /// values) or F32, as `initKv` is given or kv_storage.Format.resolve
+    /// decides (on ROCm, Q8 past `kv_storage.f32_max_context` positions).
+    /// Sliding layers always keep F32.
     global_kv: kv_storage.Format = .f32,
     /// F32 staging for decode K/V rows bound for a Q8 cache: row r holds the
     /// sequence in slot r (row 0 outside serving).
@@ -721,6 +721,14 @@ pub const ForwardGemma = struct {
     q8_f16_group_of: std.AutoHashMapUnmanaged(usize, u32) = .{},
 
     pub fn init(allocator: std.mem.Allocator, model: *loader.Model, max_ctx: u32) !ForwardGemma {
+        return initKv(allocator, model, max_ctx, null);
+    }
+
+    /// `init` with the global layers' K/V format given rather than resolved
+    /// from ZINC_KV_CACHE and `max_ctx`: the server's plan decides it with the
+    /// slot count (main.zig planKvFormat). A model that cannot read a Q8
+    /// cache (Muse) keeps F32 either way.
+    pub fn initKv(allocator: std.mem.Allocator, model: *loader.Model, max_ctx: u32, kv: ?kv_storage.Format) !ForwardGemma {
         const ctx = model.ctx;
         var init_guard = @import("native_init_guard.zig").Native.init(allocator, ctx);
         defer init_guard.deinit();
@@ -860,10 +868,11 @@ pub const ForwardGemma = struct {
         // Glimmer (trained to 131,072 positions) never needs one. Past
         // 131,072 positions Q8 is the default only where F32 cannot fit the
         // card (native_memory_estimate.gemmaKeepsF32): Gemma 4 26B-A4B keeps
-        // F32 at 262,144 on a 32 GB card, the 31B takes Q8.
+        // F32 at 262,144 on a 32 GB card, the 31B takes Q8. A server's plan
+        // decides the same way (native_memory_estimate.resolveFormat).
         const kv_env = host_io.getenv("ZINC_KV_CACHE");
-        var requested_kv = try kv_storage.Format.resolve(kv_env, is_rocm, max_ctx);
-        if (requested_kv == .q8 and kv_env == null) {
+        var requested_kv = kv orelse try kv_storage.Format.resolve(kv_env, is_rocm and kv_storage.rocmQ8Architecture(c.architecture), max_ctx);
+        if (kv == null and requested_kv == .q8 and kv_env == null) {
             const plain = swaRingFor(d.sliding_window, max_ctx, envFlag("ZINC_GEMMA_SWA_RING", true), false);
             if (native_memory_estimate.gemmaKeepsF32(try model.deviceWeightBytes(), kvCacheBytes(geom, .f32, plain, max_ctx), shim.cuda_total_memory(ctx)))
                 requested_kv = .f32;

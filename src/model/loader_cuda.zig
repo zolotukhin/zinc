@@ -710,6 +710,7 @@ fn extractConfigWithLogging(gf: *const gguf.GGUFFile, log_metadata: bool) ModelC
         }
     }
 
+    const sliding = slidingLayout(gf, prefix, n_layers, n_kv_heads, head_dim);
     return ModelConfig{
         .architecture = arch,
         .n_layers = n_layers,
@@ -767,7 +768,132 @@ fn extractConfigWithLogging(gf: *const gguf.GGUFFile, log_metadata: bool) ModelC
             break :blk gf.getF32(rsk) orelse 0.0;
         },
         .rope_original_context = gf.getU32(std.fmt.bufPrint(&key_buf, "{s}.rope.scaling.original_context_length", .{prefix}) catch "") orelse 0,
+        .swa_layer_count = sliding.swa_layers,
+        .swa_kv_dim = sliding.swa_kv_dim,
+        .global_kv_dim = sliding.global_kv_dim,
     };
+}
+
+const SlidingLayout = struct { swa_layers: u32 = 0, swa_kv_dim: u32 = 0, global_kv_dim: u32 = 0 };
+
+/// Per-layer K/V widths from the sliding-window pattern, as ForwardGemma
+/// derives its layer geometry: KV heads from head_count_kv (an array or one
+/// value), head size from key_length_swa on sliding layers and key_length on
+/// the others. Every key is optional: without a pattern of one flag per
+/// layer, or with a head_count_kv array of another length, an entry that is
+/// not a count, or widths that overflow, the layout is empty and the memory
+/// estimate keeps its uniform layers (native_memory_estimate.scratchModelled).
+/// Nothing here fails a load.
+fn slidingLayout(gf: *const gguf.GGUFFile, prefix: []const u8, n_layers: u32, n_kv_heads: u32, head_dim: u32) SlidingLayout {
+    var key_buf: [128]u8 = undefined;
+    const flags = switch (gf.metadata.get(std.fmt.bufPrint(&key_buf, "{s}.attention.sliding_window_pattern", .{prefix}) catch return .{}) orelse return .{}) {
+        .array => |a| a,
+        else => return .{},
+    };
+    if (flags.len != n_layers) return .{};
+    const kv_heads: ?[]gguf.MetadataValue = if (gf.metadata.get(std.fmt.bufPrint(&key_buf, "{s}.attention.head_count_kv", .{prefix}) catch return .{})) |v| switch (v) {
+        .array => |a| a,
+        else => null,
+    } else null;
+    if (kv_heads) |a| if (a.len != n_layers) return .{};
+    const hd_swa = gf.getU32(std.fmt.bufPrint(&key_buf, "{s}.attention.key_length_swa", .{prefix}) catch return .{}) orelse head_dim;
+    var out: SlidingLayout = .{};
+    for (flags, 0..) |flag, i| {
+        const swa = flag.asBool() orelse return .{};
+        const heads = if (kv_heads) |a| a[i].asU32() orelse return .{} else n_kv_heads;
+        const dim = std.math.mul(u32, heads, if (swa) hd_swa else head_dim) catch return .{};
+        if (swa) {
+            out.swa_layers += 1;
+            out.swa_kv_dim = @max(out.swa_kv_dim, dim);
+        } else out.global_kv_dim = @max(out.global_kv_dim, dim);
+    }
+    return out;
+}
+
+test "the sliding-window pattern gives Gemma's per-layer K/V widths" {
+    const allocator = std.testing.allocator;
+    var gf = gguf.GGUFFile{ .version = .v3, .tensor_count = 0, .metadata = .{}, .tensors = .empty, .tensor_data_offset = 0, .allocator = allocator };
+    defer gf.deinit();
+    // Gemma 4 31B's layout, two periods: five sliding layers of 16 x 256, then
+    // a global layer of 4 x 512.
+    const pattern = try allocator.alloc(gguf.MetadataValue, 12);
+    const heads = try allocator.alloc(gguf.MetadataValue, 12);
+    for (0..12) |i| {
+        pattern[i] = .{ .bool_ = i % 6 != 5 };
+        heads[i] = .{ .uint32 = if (i % 6 != 5) 16 else 4 };
+    }
+    const put = struct {
+        fn f(g: *gguf.GGUFFile, a: std.mem.Allocator, key: []const u8, value: gguf.MetadataValue) !void {
+            try g.metadata.put(a, try a.dupe(u8, key), value);
+        }
+    }.f;
+    try put(&gf, allocator, "general.architecture", .{ .string = try allocator.dupe(u8, "gemma4") });
+    try put(&gf, allocator, "gemma4.block_count", .{ .uint32 = 12 });
+    try put(&gf, allocator, "gemma4.attention.head_count", .{ .uint32 = 32 });
+    try put(&gf, allocator, "gemma4.attention.key_length", .{ .uint32 = 512 });
+    try put(&gf, allocator, "gemma4.attention.key_length_swa", .{ .uint32 = 256 });
+    try put(&gf, allocator, "gemma4.attention.sliding_window_pattern", .{ .array = pattern });
+    try put(&gf, allocator, "gemma4.attention.head_count_kv", .{ .array = heads });
+    const cfg = extractConfigWithLogging(&gf, false);
+    try std.testing.expectEqual(@as(u32, 10), cfg.swa_layer_count);
+    try std.testing.expectEqual(@as(u32, 4096), cfg.swa_kv_dim);
+    try std.testing.expectEqual(@as(u32, 2048), cfg.global_kv_dim);
+    // A pattern of another length than the layers leaves the layout empty.
+    try std.testing.expectEqual(SlidingLayout{}, slidingLayout(&gf, "gemma4", 13, 16, 512));
+}
+
+/// A minimal Gemma 4 GGUF header for the tests below: no sliding-window
+/// pattern, no key_length_swa, a scalar head_count_kv, and `pattern` as the
+/// attention.sliding_window_pattern value when given.
+fn testGemmaHeader(allocator: std.mem.Allocator, pattern: ?gguf.MetadataValue) !gguf.GGUFFile {
+    var gf = gguf.GGUFFile{ .version = .v3, .tensor_count = 0, .metadata = .{}, .tensors = .empty, .tensor_data_offset = 0, .allocator = allocator };
+    errdefer gf.deinit();
+    const entries = [_]struct { []const u8, gguf.MetadataValue }{
+        .{ "gemma4.block_count", .{ .uint32 = 12 } },
+        .{ "gemma4.attention.head_count", .{ .uint32 = 32 } },
+        .{ "gemma4.attention.head_count_kv", .{ .uint32 = 16 } },
+        .{ "gemma4.attention.key_length", .{ .uint32 = 512 } },
+    };
+    try gf.metadata.put(allocator, try allocator.dupe(u8, "general.architecture"), .{ .string = try allocator.dupe(u8, "gemma4") });
+    for (entries) |e| try gf.metadata.put(allocator, try allocator.dupe(u8, e[0]), e[1]);
+    if (pattern) |p| try gf.metadata.put(allocator, try allocator.dupe(u8, "gemma4.attention.sliding_window_pattern"), p);
+    return gf;
+}
+
+test "a GGUF without the sliding-window keys loads as before, with an empty layout" {
+    const allocator = std.testing.allocator;
+    {
+        var gf = try testGemmaHeader(allocator, null);
+        defer gf.deinit();
+        const cfg = extractConfigWithLogging(&gf, false);
+        try std.testing.expectEqual(@as(u32, 12), cfg.n_layers);
+        try std.testing.expectEqual(@as(u32, 16), cfg.n_kv_heads);
+        try std.testing.expectEqual(@as(u32, 512), cfg.head_dim);
+        try std.testing.expectEqual(@as(u32, 0), cfg.swa_layer_count);
+        try std.testing.expectEqual(@as(u32, 0), cfg.swa_kv_dim);
+        try std.testing.expectEqual(@as(u32, 0), cfg.global_kv_dim);
+    }
+    // A pattern that is not an array, or whose flags are not booleans, is ignored.
+    {
+        var gf = try testGemmaHeader(allocator, .{ .uint32 = 1 });
+        defer gf.deinit();
+        try std.testing.expectEqual(SlidingLayout{}, slidingLayout(&gf, "gemma4", 12, 16, 512));
+    }
+    {
+        const strings = try allocator.alloc(gguf.MetadataValue, 12);
+        for (strings) |*v| v.* = .{ .float32 = 1.5 };
+        var gf = try testGemmaHeader(allocator, .{ .array = strings });
+        defer gf.deinit();
+        try std.testing.expectEqual(SlidingLayout{}, slidingLayout(&gf, "gemma4", 12, 16, 512));
+    }
+    // With a boolean pattern, a scalar head_count_kv applies to every layer.
+    {
+        const pattern = try allocator.alloc(gguf.MetadataValue, 12);
+        for (pattern, 0..) |*v, i| v.* = .{ .bool_ = i % 6 != 5 };
+        var gf = try testGemmaHeader(allocator, .{ .array = pattern });
+        defer gf.deinit();
+        try std.testing.expectEqual(SlidingLayout{ .swa_layers = 10, .swa_kv_dim = 16 * 512, .global_kv_dim = 16 * 512 }, slidingLayout(&gf, "gemma4", 12, 16, 512));
+    }
 }
 
 /// The NextN sidecar to attach to the model at `model_path`: the operator's

@@ -52,17 +52,19 @@ pub const f32_max_context: u32 = 131072;
 
 /// Architectures whose ROCm forward reads the Q8 cache, and so take it past
 /// `f32_max_context` unless ZINC_KV_CACHE names a format: the Qwen 3.5, 3.6
-/// and 3.8 hybrids (`qwen35`, and `qwen2_moe` for their MoE variants) and
-/// Qwen4. Qwen4's request slots take it at any context (main.zig
-/// nativeServePlan); the hybrids' Q8 cache serves one slot.
+/// and 3.8 hybrids (`qwen35`, and `qwen2_moe` for their MoE variants), Qwen4,
+/// and Gemma 4, whose global layers take it (its sliding layers keep a
+/// window of F32 rows). Qwen4's request slots take it at any context
+/// (main.zig nativeServePlan); the others' Q8 cache serves one slot. Muse
+/// Glimmer, trained to 131,072 positions, keeps F32.
 pub fn rocmQ8Architecture(arch: Architecture) bool {
-    return arch == .qwen35 or arch == .qwen2_moe or arch == .qwen4;
+    return arch == .qwen35 or arch == .qwen2_moe or arch == .qwen4 or arch == .gemma;
 }
 
 /// Whether a Qwen 3.5-3.8 hybrid runs its long-context kernels
 /// (ForwardCuda.long_q8: split decode attention and F16 prompt tiles): its
-/// cache is Q8 and longer than `f32_max_context`. Qwen4 has its own long-context
-/// path, as Gemma 4 will. An explicit ZINC_KV_CACHE=q8 at `f32_max_context` or
+/// cache is Q8 and longer than `f32_max_context`. Qwen4 and Gemma 4 have their
+/// own long-context paths. An explicit ZINC_KV_CACHE=q8 at `f32_max_context` or
 /// less keeps the short-context kernels, as before the hybrids' 262,144-token
 /// default.
 pub fn hybridLongQ8(format: Format, arch: Architecture, max_ctx: u32) bool {
@@ -108,8 +110,8 @@ test "ROCm Qwen models default to the Q8 cache only past 131,072 tokens" {
     try std.testing.expectEqual(Format.f32, try Format.resolve(null, true, 131072));
     try std.testing.expectEqual(Format.f32, try Format.resolve(null, true, 4096));
     try std.testing.expectEqual(Format.f32, try Format.resolve(null, false, 262144));
-    for ([_]Architecture{ .qwen35, .qwen2_moe, .qwen4 }) |arch| try std.testing.expect(rocmQ8Architecture(arch));
-    for ([_]Architecture{ .gemma, .muse_glimmer, .inkling2_loop, .qwen2, .unknown }) |arch| try std.testing.expect(!rocmQ8Architecture(arch));
+    for ([_]Architecture{ .qwen35, .qwen2_moe, .qwen4, .gemma }) |arch| try std.testing.expect(rocmQ8Architecture(arch));
+    for ([_]Architecture{ .muse_glimmer, .inkling2_loop, .qwen2, .unknown }) |arch| try std.testing.expect(!rocmQ8Architecture(arch));
     // An explicit ZINC_KV_CACHE wins in both directions.
     try std.testing.expectEqual(Format.f32, try Format.resolve("f32", true, 262144));
     try std.testing.expectEqual(Format.q8, try Format.resolve("q8", true, 65536));
