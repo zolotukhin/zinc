@@ -61,11 +61,11 @@ stays from lcw63. A different reply alone moved r4's plain decode by ~8
 points (lcw63b): say that a reply's speed depends on which experts it uses.
 Rewrite the paragraph after the table and the intro's "9% to 13%". -->
 
-| Prompt | Decode, drafting off | Decode, MTP drafting | Prefill |
-| --- | --- | --- | --- |
-| 51 tokens | 119.4 → 130.2 tok/s (+9.1%) | 160.0 → 180.6 tok/s (+12.9%) | |
-| 4,351 tokens | 110.7 → 124.5 tok/s (+12.4%) | 175.5 → 169.7 tok/s (−3.4%) | 5,190 → 6,026 tok/s (+16.1%) |
-| 33,355 tokens | 108.2 → 121.9 tok/s (+12.7%) | 167.1 → 181.9 tok/s (+8.9%) | 6,425 → 6,830 tok/s (+6.3%) |
+| Prompt         | Decode, drafting off         | Decode, MTP drafting         | Prefill                      |
+| -------------- | ---------------------------- | ---------------------------- | ---------------------------- |
+| 51 tokens      | 119.4 → 130.2 tok/s (+9.1%)  | 160.0 → 180.6 tok/s (+12.9%) |                              |
+| 4,351 tokens   | 110.7 → 124.5 tok/s (+12.4%) | 175.5 → 169.7 tok/s (−3.4%)  | 5,190 → 6,026 tok/s (+16.1%) |
+| 33,355 tokens  | 108.2 → 121.9 tok/s (+12.7%) | 167.1 → 181.9 tok/s (+8.9%)  | 6,425 → 6,830 tok/s (+6.3%)  |
 | 239,133 tokens | 103.4 → 114.9 tok/s (+11.1%) | 150.6 → 180.0 tok/s (+19.5%) | 5,327 → 5,896 tok/s (+10.7%) |
 
 Without drafting, every prompt gains 9% to 13%, about a millisecond per token at 4K and beyond. With drafting, a draft-and-verify cycle is 8% to 16% faster on every prompt. The one slower row is real but not a regression of the engine: on the 4,351-token prompt, 0.5.0 writes a different reply, and that reply accepts fewer of the model's drafts, 2.4 tokens per cycle against 2.8.
@@ -82,11 +82,11 @@ One change is worth telling in detail, because the cause was not where the time 
 
 Each SSM layer rewrites its 2 MiB recurrent state every token. Those dirty cache lines are not written back to memory when the SSM step ends, but later, when the caches need the room, which is during the next layer's expert weights. The fix is a non-temporal store: the state goes straight to memory, since it is next read a whole token later.
 
-| Expert down projection, per token | Before | Non-temporal state stores |
-| --- | --- | --- |
-| Launches under 16 µs | 53% | 89% |
-| After an SSM layer, mean | 17.98 µs | 14.05 µs |
-| Total | 682 µs | 561 µs |
+| Expert down projection, per token | Before   | Non-temporal state stores |
+| --------------------------------- | -------- | ------------------------- |
+| Launches under 16 µs              | 53%      | 89%                       |
+| After an SSM layer, mean          | 17.98 µs | 14.05 µs                  |
+| Total                             | 682 µs   | 561 µs                    |
 
 That table is a 64-token kernel trace of the same build with and without the change. The SSM step itself did not get slower, and the other weight streams gained too, so GPU busy time fell by 243 µs per token and decode got 2% faster. We traced the drafting path for the same pattern too. Its verify step showed none, so the change stops at plain decode.
 
@@ -94,11 +94,11 @@ That table is a 64-token kernel trace of the same build with and without the cha
 
 `zinc serve --parallel N`, with N from 2 to 8, gives Qwen4 N request slots that decode together in one pass. The slots share the 262,144 tokens of Q8 cache a single default slot holds: 131,072 each at N = 2, 65,536 at 4 and 32,768 at 8. Each request gets exactly the tokens it would get alone at the same context, bit for bit, which our validator checks for 2, 4 and 8 slots, including with every slot nearly full.
 
-| On the R9700, 256-token replies | Total | Per request |
-| --- | --- | --- |
-| One request, MTP drafting | 170–181 tok/s | 170–181 tok/s |
-| Eight requests after 51-token prompts | 448.6 tok/s | 56.1 tok/s |
-| Eight requests after 4,351-token prompts | 441.5 tok/s | 55.2 tok/s |
+| On the R9700, 256-token replies          | Total         | Per request   |
+| ---------------------------------------- | ------------- | ------------- |
+| One request, MTP drafting                | 170–181 tok/s | 170–181 tok/s |
+| Eight requests after 51-token prompts    | 448.6 tok/s   | 56.1 tok/s    |
+| Eight requests after 4,351-token prompts | 441.5 tok/s   | 55.2 tok/s    |
 
 Eight slots give about 2.5 times the total throughput of one drafting request, at about a third of the speed for each. Slots decode greedily and do not draft, so one person chatting is still better served by the default single slot. Slots are for agents and teams that send several requests at once.
 
@@ -108,14 +108,13 @@ Each slot also keeps its own conversation's prompt checkpoint, about 60 MB, and 
 
 0.4.0 gave Qwen4 its 262,144-token window by default. 0.5.0 does the same for the other ROCm models, fitted to the card: ZINC builds each model's memory plan and steps the default down 4,096 tokens at a time until it fits with 1 GiB to spare. An explicit `-c` that cannot fit is refused before anything is allocated, with the largest context that would.
 
-| Model | Default on a 32 GB card | KV cache |
-| --- | --- | --- |
-| Qwen 3.5 9B, Qwen 3.6 27B, Qwen 3.8 27B | 262,144 tokens | Q8 |
-| Inkling 2 Mini | 262,144 tokens | F16, sliding layers windowed |
-| Gemma 4 26B-A4B | 262,144 tokens | F32 |
-| Gemma 4 31B | 253,952 tokens | Q8 |
-| Muse Glimmer 30B | 131,072 tokens, its trained window | F32 |
-
+| Model                                   | Default on a 32 GB card            | KV cache                     |
+| --------------------------------------- | ---------------------------------- | ---------------------------- |
+| Qwen 3.5 9B, Qwen 3.6 27B, Qwen 3.8 27B | 262,144 tokens                     | Q8                           |
+| Inkling 2 Mini                          | 262,144 tokens                     | F16, sliding layers windowed |
+| Gemma 4 26B-A4B                         | 262,144 tokens                     | F32                          |
+| Gemma 4 31B                             | 253,952 tokens                     | Q8                           |
+| Muse Glimmer 30B                        | 131,072 tokens, its trained window | F32                          |
 
 The Qwen 3.x models recalled three passphrases planted at 10%, 50% and 90% of a 258K-token prompt in 9 of 9 runs. Checked against llama.cpp ([2ce91a907](https://github.com/ggml-org/llama.cpp/commit/2ce91a907516f72be176f3bd9eb39a578b033060), HIP, same GGUF, q8_0 cache) after a 200K-token prompt, all three picked llama.cpp's token at 32 of 32 teacher-forced positions. Because the Q8 cache now applies from the first token, short-prompt replies can differ from 0.4.0's; `-c 131072` or less keeps the F32 cache.
 
