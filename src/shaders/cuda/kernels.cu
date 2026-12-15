@@ -17190,6 +17190,15 @@ __device__ __forceinline__ bool zinc_qsa_visible(const QsaMask& m, unsigned row,
     const unsigned g = key / m.kpool;
     return (m.bits[(size_t)row * m.words + (g >> 5)] >> (g & 31u)) & 1u;
 }
+// Keys per thread a softmax row keeps in registers: a block of 256 covers the
+// 1,024-key tiles f32BlasAttention and the Gemma engine's tiled prefill use.
+#define ZINC_Q8_SOFTMAX_REGS 4u
+// One key tile's online softmax. `scores` is the tile's QK GEMM output and is
+// dead once this returns: the P.V GEMM reads `probabilities` (which is
+// `scores` itself for q8_attention_softmax) and the next tile's GEMM
+// overwrites `scores`. Where a row fits in registers its scores are left as
+// the GEMM wrote them (unscaled); past that the two-pass loop leaves them
+// scaled and masked. No caller may read `scores` after this kernel.
 template<typename Probability>
 __device__ __forceinline__ void zinc_q8_attention_softmax(float* scores, float* acc, float* state,
                                                           Probability* probabilities,Q8BlasPush pc,
@@ -17197,25 +17206,60 @@ __device__ __forceinline__ void zinc_q8_attention_softmax(float* scores, float* 
     unsigned head=blockIdx.x,row=blockIdx.y,tid=threadIdx.x;
     size_t r=(size_t)head*pc.rows+row, offset=r*pc.keys;
     float scale=pc.scale?__uint_as_float(pc.scale):rsqrtf((float)pc.hd);
+    // A row of at most ZINC_Q8_SOFTMAX_REGS * blockDim.x keys stays in
+    // registers between the max and the exponentials instead of going back to
+    // `scores` and being read again: the same keys per thread in the same
+    // order, the same fmaxf and the same sum order, so the probabilities,
+    // the state and acc are bit for bit those of the two-pass loop below,
+    // with one read of the F32 scores in place of read, write and read.
+    const bool in_regs=pc.keys<=ZINC_Q8_SOFTMAX_REGS*blockDim.x;
+    float sv[ZINC_Q8_SOFTMAX_REGS];
     float m=-3.4e38f;
-    for(unsigned j=tid;j<pc.keys;j+=blockDim.x) {
-        const bool visible=pc.start+j<=pc.base+row && zinc_qsa_visible(qsa,row,pc.base+row,pc.start+j);
-        float s=visible?scores[offset+j]*scale:-3.4e38f;
-        scores[offset+j]=s;m=fmaxf(m,s);
+    if(in_regs) {
+#pragma unroll
+        for(unsigned i=0;i<ZINC_Q8_SOFTMAX_REGS;i++) {
+            const unsigned j=tid+i*blockDim.x;
+            float s=-3.4e38f;
+            if(j<pc.keys) {
+                const bool visible=pc.start+j<=pc.base+row && zinc_qsa_visible(qsa,row,pc.base+row,pc.start+j);
+                s=visible?scores[offset+j]*scale:-3.4e38f;
+                m=fmaxf(m,s);
+            }
+            sv[i]=s;
+        }
+    } else {
+        for(unsigned j=tid;j<pc.keys;j+=blockDim.x) {
+            const bool visible=pc.start+j<=pc.base+row && zinc_qsa_visible(qsa,row,pc.base+row,pc.start+j);
+            float s=visible?scores[offset+j]*scale:-3.4e38f;
+            scores[offset+j]=s;m=fmaxf(m,s);
+        }
     }
     m=zinc_block_reduce_max(m);
     __shared__ float maximum,rescale;
     if(tid==0) { maximum=fmaxf(state[2*r],m);rescale=expf(state[2*r]-maximum);state[2*r]=maximum; }
     __syncthreads();
     float sum=0.0f;
-    for(unsigned j=tid;j<pc.keys;j+=blockDim.x) {
+    if(in_regs) {
+#pragma unroll
+        for(unsigned i=0;i<ZINC_Q8_SOFTMAX_REGS;i++) {
+            const unsigned j=tid+i*blockDim.x;
+            if(j<pc.keys) {
+                float s=sv[i], p=s>-3.0e38f?expf(s-maximum):0.0f;
+                probabilities[offset+j]=(Probability)p;sum+=p;
+            }
+        }
+    } else for(unsigned j=tid;j<pc.keys;j+=blockDim.x) {
         // A row's first chunk can be fully masked under QSA; masked keys stay at zero.
         float s=scores[offset+j], p=s>-3.0e38f?expf(s-maximum):0.0f;
         probabilities[offset+j]=(Probability)p;sum+=p;
     }
     sum=zinc_block_reduce_sum(sum);
     if(tid==0) state[2*r+1]=state[2*r+1]*rescale+sum;
-    for(unsigned d=tid;d<pc.hd;d+=blockDim.x) acc[r*pc.hd+d]*=rescale;
+    // A tile that does not raise the row's maximum has rescale expf(0) = 1,
+    // and x * 1.0f is x: skipping the accumulator's read and write then is
+    // exact (a quarter of the kernel's traffic at head_dim 256). rescale is
+    // one shared value, so the whole block takes the same branch.
+    if(rescale!=1.0f) for(unsigned d=tid;d<pc.hd;d+=blockDim.x) acc[r*pc.hd+d]*=rescale;
 }
 extern "C" __global__ void q8_attention_softmax(float* scores, float* acc, float* state,Q8BlasPush pc) {
     zinc_q8_attention_softmax(scores,acc,state,scores,pc);

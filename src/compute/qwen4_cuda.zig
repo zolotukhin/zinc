@@ -622,6 +622,9 @@ pub const State = struct {
             return error.UnsupportedModel;
         }
         const dim = layout.indexer_dim;
+        // Complete blocks only. With sparseAttention's base + T check (a chunk
+        // reaching into a final partial block takes the BLAS path) this floor
+        // keeps every tile-list block index below max_blocks <= 2^16.
         const max_blocks = max_ctx / kpool;
         const all_layers = model.config.n_layers + model.config.n_nextn_layers;
         const layers = try guard.alloc(?QsaLayer, all_layers);
