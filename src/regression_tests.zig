@@ -1778,6 +1778,17 @@ test "Vulkan forward uses GEGLU activation for Gemma architecture" {
     try expectNotContains(src, "try self.dispatchSwiglu(");
 }
 
+test "ROCm batch Q8 activation scratch carries the WMMA GEMMs' staging slack" {
+    // The int8 WMMA GEMMs stage a token tile's activation rows in whole
+    // 256-word rounds past T. A scratch of exactly T rows faulted at some
+    // prompt lengths (prefill_policy's "the Q8_1 scratch covers every WMMA
+    // GEMM tile's staging reads").
+    const forward = @embedFile("compute/forward_cuda.zig");
+    const gemma = @embedFile("compute/forward_cuda_gemma.zig");
+    try expectContains(forward, "scratch.act_q8 = try buffer.createBuffer(ctx, native_memory_estimate.actQ8Bytes(T, ");
+    try expectContains(gemma, "batch.act_q8 = try buffer.createBuffer(ctx, native_memory_estimate.actQ8Bytes(T, ");
+}
+
 test "ROCm lightweight commands are default-on and retain an explicit fence" {
     const dense = @embedFile("compute/forward_cuda.zig");
     const gemma = @embedFile("compute/forward_cuda_gemma.zig");
