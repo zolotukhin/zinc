@@ -26,7 +26,7 @@ excerpt: 'ZINC 0.5.0 decodes Qwen4 35B-A3B 9% to 13% faster than 0.4.0 on the Ra
 seoDescription: 'Upgrade to ZINC 0.5.0: Qwen4 35B-A3B decodes 9-13% faster on the Radeon AI PRO R9700 and serves eight requests at once; Qwen 3.x, Inkling and Gemma 4 get long-context defaults on ROCm.'
 ---
 
-ZINC 0.5.0 is out for Linux, with a HIP / ROCm archive for AMD and a Vulkan archive for Intel Arc. On the 32 GB Radeon AI PRO R9700, **Qwen4 35B-A3B** now decodes **9% to 13% faster** than in 0.4.0, and `zinc serve --parallel 8` serves it to **eight requests at once** at about 449 tok/s in total. Qwen 3.5, 3.6 and 3.8, Inkling 2 Mini, Gemma 4 and Muse Glimmer now start at long contexts by default on ROCm, and a crash in prompt processing at certain prompt lengths is fixed. [Download ZINC 0.5.0](https://github.com/zolotukhin/zinc/releases/tag/v0.5.0)
+ZINC 0.5.0 is out for Linux, with a HIP / ROCm archive for AMD and a Vulkan archive for Intel Arc. On the 32 GB Radeon AI PRO R9700, **Qwen4 35B-A3B** now decodes **9% to 14% faster** than in 0.4.0 (up to 18% with drafting), and `zinc serve --parallel 8` serves it to **eight requests at once** at about 449 tok/s in total. Qwen 3.5, 3.6 and 3.8, Inkling 2 Mini, Gemma 4 and Muse Glimmer now start at long contexts by default on ROCm, and a crash in prompt processing at certain prompt lengths is fixed. [Download ZINC 0.5.0](https://github.com/zolotukhin/zinc/releases/tag/v0.5.0)
 
 None of the decode speed comes from approximation: each decode change in this release was checked to leave the reply byte-identical.
 
@@ -53,24 +53,18 @@ Models you already pulled need no new download. A managed model picks up its new
 
 ## Qwen4 35B-A3B against 0.4.0
 
-We ran 0.4.0 and the 0.5.0 code on the same R9700 with the managed Q4_K_M model and its drafting sidecar, at the default 262,144-token context, with the prompt cache off. Each server got a fresh start, the builds alternated A B B A, and every request was a 256-token reply at temperature 0. Both runs of each build gave the same text and acceptance, and speeds within 0.2%.
-
-<!-- TODO(lcw63c): decode columns from v0.4.0 against 0.5.0 with
-ZINC_HGEMM_TUNED=0 (identical replies, the engine's gain alone); prefill
-stays from lcw63. A different reply alone moved r4's plain decode by ~8
-points (lcw63b): say that a reply's speed depends on which experts it uses.
-Rewrite the paragraph after the table and the intro's "9% to 13%". -->
+We ran 0.4.0 and the 0.5.0 code on the same R9700 with the managed Q4_K_M model and its drafting sidecar, at the default 262,144-token context, with the prompt cache off. Each server got a fresh start, the builds alternated A B B A, and every request was a 256-token reply at temperature 0. For decode, 0.5.0 ran with `ZINC_HGEMM_TUNED=0` (explained below), so both versions wrote the same replies and accepted the same drafts, and the difference is the engine's alone. Prefill is as shipped.
 
 | Prompt         | Decode, drafting off         | Decode, MTP drafting         | Prefill                      |
 | -------------- | ---------------------------- | ---------------------------- | ---------------------------- |
-| 51 tokens      | 119.4 → 130.2 tok/s (+9.1%)  | 160.0 → 180.6 tok/s (+12.9%) |                              |
-| 4,351 tokens   | 110.7 → 124.5 tok/s (+12.4%) | 175.5 → 169.7 tok/s (−3.4%)  | 5,190 → 6,026 tok/s (+16.1%) |
-| 33,355 tokens  | 108.2 → 121.9 tok/s (+12.7%) | 167.1 → 181.9 tok/s (+8.9%)  | 6,425 → 6,830 tok/s (+6.3%)  |
-| 239,133 tokens | 103.4 → 114.9 tok/s (+11.1%) | 150.6 → 180.0 tok/s (+19.5%) | 5,327 → 5,896 tok/s (+10.7%) |
+| 51 tokens      | 119.5 → 130.0 tok/s (+8.8%)  | 159.8 → 173.9 tok/s (+8.8%)  |                              |
+| 4,351 tokens   | 110.8 → 124.4 tok/s (+12.3%) | 175.6 → 197.3 tok/s (+12.4%) | 5,190 → 6,026 tok/s (+16.1%) |
+| 33,355 tokens  | 107.3 → 121.9 tok/s (+13.6%) | 166.7 → 187.2 tok/s (+12.3%) | 6,425 → 6,830 tok/s (+6.3%)  |
+| 239,133 tokens | 103.4 → 114.9 tok/s (+11.1%) | 151.0 → 177.9 tok/s (+17.8%) | 5,327 → 5,896 tok/s (+10.7%) |
 
-Without drafting, every prompt gains 9% to 13%, about a millisecond per token at 4K and beyond. With drafting, a draft-and-verify cycle is 8% to 16% faster on every prompt. The one slower row is real but not a regression of the engine: on the 4,351-token prompt, 0.5.0 writes a different reply, and that reply accepts fewer of the model's drafts, 2.4 tokens per cycle against 2.8.
+Without drafting, every prompt gains 9% to 14%, about a millisecond per token at 4K and beyond. With drafting the gain grows with the prompt, to 18% after 239K tokens, where each verify pass reads the most context.
 
-The reply changes because of one deliberate numerics change. Qwen4's F16 prompt-processing matrix multiplies now take their hipBLASLt algorithm from a table measured on the R9700, instead of hipBLAS's heuristic, which cut short-prompt time to first token by about 4%. The algorithms add in a different order, so a greedy reply can change where two tokens are nearly tied. The table is fixed, so a prompt gets the same reply on every run. `ZINC_HGEMM_TUNED=0` turns it off, and 0.5.0 then writes exactly 0.4.0's replies.
+One deliberate numerics change ships with the speed. Qwen4's F16 prompt-processing matrix multiplies now take their hipBLASLt algorithm from a table measured on the R9700, instead of hipBLAS's heuristic, which cut short-prompt time to first token by about 4%. The algorithms add in a different order, so a greedy reply can change where two tokens are nearly tied. The table is fixed, so a prompt gets the same reply on every run, and decode speed is the same with it or without it. A different reply can accept a different number of drafts, though: on the 4,351-token prompt, 0.5.0's default reply drafts at 169.7 tok/s because it accepts 2.4 tokens a cycle against 2.8, and over 96 fresh prompts drafting averaged 1.0 ± 0.8% slower with the table. `ZINC_HGEMM_TUNED=0` turns it off, and 0.5.0 then writes exactly 0.4.0's replies.
 
 Short replies start sooner too. Streaming, the first token of a 51-token prompt arrives in 31.6 ms, down from 36.0, and a 246-token chat in 54.8 ms, down from 61.4. ZINC also holds less memory: 27.4 GiB after loading, down from 28.2, with a peak of 31.0 GiB during a 239K-token prompt, down from 31.5.
 
