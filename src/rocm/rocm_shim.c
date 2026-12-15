@@ -11,6 +11,7 @@
 #include <hip/hiprtc.h>
 #include <hipblas/hipblas.h>
 
+#include <dlfcn.h>
 #include <stdint.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -19,6 +20,9 @@
 
 #define MAX_DISPATCH_BUFS 32
 
+typedef struct LtState LtState;
+static void lt_free(CudaCtx* ctx);
+
 struct CudaCtx {
     int device;
     hipStream_t stream;
@@ -26,6 +30,7 @@ struct CudaCtx {
     hipDeviceProp_t props;
     hipModule_t kernel_module;
     atomic_int execution_failed;
+    LtState* lt; // tuned hipBLASLt GEMMs (rocm_hgemm_tuned), NULL when off
 };
 
 struct CudaBuf {
@@ -141,6 +146,7 @@ void cuda_destroy(CudaCtx* ctx) {
     hipSetDevice(ctx->device);
     if (ctx->stream) hipStreamSynchronize(ctx->stream);
     if (ctx->kernel_module) hipModuleUnload(ctx->kernel_module);
+    lt_free(ctx);
     if (ctx->hipblas) hipblasDestroy(ctx->hipblas);
     if (ctx->stream) hipStreamDestroy(ctx->stream);
     free(ctx);
@@ -599,6 +605,233 @@ void cuda_release_completed(CudaCmd* cmd) {
     free(cmd);
 }
 
+// ---- Tuned hipBLASLt algorithms for Qwen4's prefill GEMMs -------------------
+//
+// hipblasGemmEx takes one algorithm per shape from hipBLASLt's heuristic. For
+// the F16 projections of Qwen4's prefill (y[N,M] = x[N,K] . w[M,K]^T, F32 out,
+// beta 0) a faster algorithm exists at most token counts N. Over N 16-400 the
+// survey measured 16-31% less time for 8192x2048, 17-23% for 4096x2048 and
+// 33-38% for the shared expert's 2048x512 (still 55-62% at N 400-4096).
+// lt_table (below) names it per (M, K, N range), measured on gfx1201 with
+// ROCm 10.2's hipBLASLt by tools/rocm_lt_gemm_survey.cpp and checked at every
+// N it covers, against hipblasGemmEx and for bit-identical repeats, by
+// tools/validate_rocm_lt_gemm.c.
+//
+// Deliberate numerics change: these algorithms sum in a different order than
+// hipblasGemmEx's choice, so prefill logits move in the last bits, as any
+// other GEMM blocking would. The choice is a fixed function of (M, K, N) and
+// the library build, never timed at run time, so a prompt runs the same
+// kernels every time. No workspace (so no split-K reduction across
+// workgroups); every row was checked for identical repeats. Off another GPU or
+// hipBLASLt build, or for a shape, beta or N outside the table, the GEMM is
+// hipblasGemmEx's as before. Only engines that ask for it (Qwen4) use it.
+//
+// hipBLASLt comes in with dlopen: hipBLAS already loads it, so this adds no
+// build or link dependency. The declarations mirror hipblaslt.h's C ABI.
+
+typedef void* LtHandle;
+typedef void* LtDesc;
+typedef void* LtLayout;
+typedef void* LtPref;
+typedef struct { uint8_t data[16]; size_t max_workspace_bytes; } LtAlgo;
+typedef struct { LtAlgo algo; size_t workspace_size; int state; float waves; int reserved[4]; } LtHeuristic;
+enum { LT_DESC_TRANSA = 0, LT_DESC_TRANSB = 1, LT_PREF_MAX_WORKSPACE_BYTES = 1 };
+
+typedef struct { uint16_t M, K, n_lo, n_hi; int32_t index; } LtRow;
+#include "rocm_lt_table.h" // LT_TABLE_VERSION, LT_TABLE_ARCH, lt_table[]
+
+// The pool a row's index is looked up in: the union of the heuristic's top
+// LT_POOL_COUNT algorithms at these N, as the survey built it.
+static const unsigned lt_pool_ns[] = {16, 32, 64, 128, 256, 512, 1024, 2048, 4096};
+enum { LT_POOL_COUNT = 64, LT_POOL_MAX = 384, LT_MIN_N = 16, LT_MAX_N = 4096, LT_FAMILIES = 16 };
+
+typedef struct {
+    unsigned M, K, n;
+    LtLayout a, b, c;
+    int built, count;
+    int32_t index[LT_POOL_MAX];
+    LtAlgo algo[LT_POOL_MAX];
+} LtFamily;
+
+struct LtState {
+    int (*create)(LtHandle*);
+    int (*destroy)(LtHandle);
+    int (*version)(LtHandle, int*);
+    int (*desc_create)(LtDesc*, hipblasComputeType_t, hipDataType);
+    int (*desc_destroy)(LtDesc);
+    int (*desc_set)(LtDesc, int, const void*, size_t);
+    int (*layout_create)(LtLayout*, hipDataType, uint64_t, uint64_t, int64_t);
+    int (*layout_destroy)(LtLayout);
+    int (*pref_create)(LtPref*);
+    int (*pref_destroy)(LtPref);
+    int (*pref_set)(LtPref, int, const void*, size_t);
+    int (*heuristic)(LtHandle, LtDesc, LtLayout, LtLayout, LtLayout, LtLayout, LtPref, int, LtHeuristic*, int*);
+    int (*matmul)(LtHandle, LtDesc, const void*, const void*, LtLayout, const void*, LtLayout, const void*,
+                  const void*, LtLayout, void*, LtLayout, const LtAlgo*, void*, size_t, hipStream_t);
+    LtHandle handle;
+    LtDesc desc;
+    LtPref pref;
+    uint64_t calls;
+    int families;
+    LtFamily family[LT_FAMILIES];
+};
+
+static void lt_free(CudaCtx* ctx) {
+    LtState* lt = ctx ? ctx->lt : NULL;
+    if (!lt) return;
+    for (int i = 0; i < lt->families; ++i) {
+        LtFamily* f = &lt->family[i];
+        if (f->a) lt->layout_destroy(f->a);
+        if (f->b) lt->layout_destroy(f->b);
+        if (f->c) lt->layout_destroy(f->c);
+    }
+    if (lt->pref) lt->pref_destroy(lt->pref);
+    if (lt->desc) lt->desc_destroy(lt->desc);
+    if (lt->handle) lt->destroy(lt->handle);
+    free(lt);
+    ctx->lt = NULL;
+}
+
+// Turn the table on (enable != 0) or off for this context. Returns 1 when it
+// is on; 0 when off or unavailable. *library_version gets the loaded
+// hipBLASLt's version (0 when it could not be loaded).
+int rocm_hgemm_tuned(CudaCtx* ctx, int enable, int* library_version) {
+    if (library_version) *library_version = 0;
+    if (!ctx) return 0;
+    lt_free(ctx);
+    if (!enable) return 0;
+    void* lib = dlopen("libhipblaslt.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) lib = dlopen("libhipblaslt.so", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) return 0;
+    LtState* lt = (LtState*)calloc(1, sizeof *lt);
+    if (!lt) return 0;
+    void* fns[13];
+    static const char* const names[13] = {
+        "hipblasLtCreate", "hipblasLtDestroy", "hipblasLtGetVersion", "hipblasLtMatmulDescCreate",
+        "hipblasLtMatmulDescDestroy", "hipblasLtMatmulDescSetAttribute", "hipblasLtMatrixLayoutCreate",
+        "hipblasLtMatrixLayoutDestroy", "hipblasLtMatmulPreferenceCreate", "hipblasLtMatmulPreferenceDestroy",
+        "hipblasLtMatmulPreferenceSetAttribute", "hipblasLtMatmulAlgoGetHeuristic", "hipblasLtMatmul",
+    };
+    for (int i = 0; i < 13; ++i) {
+        fns[i] = dlsym(lib, names[i]);
+        if (!fns[i]) { free(lt); return 0; }
+    }
+    // Function pointers from dlsym, one per declaration above, in order.
+    memcpy(&lt->create, &fns[0], sizeof(void*));
+    memcpy(&lt->destroy, &fns[1], sizeof(void*));
+    memcpy(&lt->version, &fns[2], sizeof(void*));
+    memcpy(&lt->desc_create, &fns[3], sizeof(void*));
+    memcpy(&lt->desc_destroy, &fns[4], sizeof(void*));
+    memcpy(&lt->desc_set, &fns[5], sizeof(void*));
+    memcpy(&lt->layout_create, &fns[6], sizeof(void*));
+    memcpy(&lt->layout_destroy, &fns[7], sizeof(void*));
+    memcpy(&lt->pref_create, &fns[8], sizeof(void*));
+    memcpy(&lt->pref_destroy, &fns[9], sizeof(void*));
+    memcpy(&lt->pref_set, &fns[10], sizeof(void*));
+    memcpy(&lt->heuristic, &fns[11], sizeof(void*));
+    memcpy(&lt->matmul, &fns[12], sizeof(void*));
+    ctx->lt = lt;
+    int version = 0;
+    if (lt->create(&lt->handle) != 0) { lt->handle = NULL; lt_free(ctx); return 0; }
+    if (lt->version(lt->handle, &version) != 0) version = 0;
+    if (library_version) *library_version = version;
+    // The table holds for the build and GPU it was measured on only.
+    if (version != LT_TABLE_VERSION || strncmp(ctx->props.gcnArchName, LT_TABLE_ARCH, strlen(LT_TABLE_ARCH)) != 0) {
+        lt_free(ctx);
+        return 0;
+    }
+    const hipblasOperation_t ta = HIPBLAS_OP_T, tb = HIPBLAS_OP_N;
+    const uint64_t no_workspace = 0;
+    if (lt->desc_create(&lt->desc, HIPBLAS_COMPUTE_32F, HIP_R_32F) != 0 ||
+        lt->desc_set(lt->desc, LT_DESC_TRANSA, &ta, sizeof ta) != 0 ||
+        lt->desc_set(lt->desc, LT_DESC_TRANSB, &tb, sizeof tb) != 0 ||
+        lt->pref_create(&lt->pref) != 0 ||
+        lt->pref_set(lt->pref, LT_PREF_MAX_WORKSPACE_BYTES, &no_workspace, sizeof no_workspace) != 0) {
+        lt_free(ctx);
+        return 0;
+    }
+    return 1;
+}
+
+static const LtRow* lt_row(unsigned M, unsigned K, unsigned N) {
+    for (size_t i = 0; i < sizeof lt_table / sizeof lt_table[0]; ++i) {
+        const LtRow* r = &lt_table[i];
+        if (r->M == M && r->K == K && N >= r->n_lo && N <= r->n_hi) return r;
+    }
+    return NULL;
+}
+
+// The family's pool, built once: hipBLASLt's heuristic is deterministic for
+// a given build, so this is the same set the survey timed.
+static LtFamily* lt_family(LtState* lt, unsigned M, unsigned K) {
+    for (int i = 0; i < lt->families; ++i)
+        if (lt->family[i].M == M && lt->family[i].K == K) return lt->family[i].built ? &lt->family[i] : NULL;
+    if (lt->families == LT_FAMILIES) return NULL;
+    LtFamily* f = &lt->family[lt->families++];
+    memset(f, 0, sizeof *f);
+    f->M = M;
+    f->K = K;
+    if (lt->layout_create(&f->a, HIP_R_16F, K, M, K) != 0) { f->a = NULL; return NULL; }
+    LtHeuristic h[LT_POOL_COUNT];
+    for (size_t p = 0; p < sizeof lt_pool_ns / sizeof lt_pool_ns[0]; ++p) {
+        const unsigned n = lt_pool_ns[p];
+        LtLayout b = NULL, c = NULL;
+        int got = 0;
+        if (lt->layout_create(&b, HIP_R_16F, K, n, K) == 0 && lt->layout_create(&c, HIP_R_32F, M, n, M) == 0 &&
+            lt->heuristic(lt->handle, lt->desc, f->a, b, c, c, lt->pref, LT_POOL_COUNT, h, &got) == 0) {
+            for (int r = 0; r < got && f->count < LT_POOL_MAX; ++r) {
+                if (h[r].state != 0) continue;
+                int32_t index;
+                memcpy(&index, h[r].algo.data, sizeof index); // hipblaslt_ext::getIndexFromAlgo
+                int seen = 0;
+                for (int j = 0; j < f->count && !seen; ++j) seen = f->index[j] == index;
+                if (seen) continue;
+                f->index[f->count] = index;
+                f->algo[f->count] = h[r].algo;
+                f->count++;
+            }
+        }
+        if (b) lt->layout_destroy(b);
+        if (c) lt->layout_destroy(c);
+    }
+    f->built = 1;
+    return f;
+}
+
+// Run the tabled algorithm for this GEMM. Returns 0, recording nothing, when
+// the table does not cover it; the caller then runs hipblasGemmEx.
+static int lt_hgemm(CudaCtx* ctx, unsigned M, unsigned N, unsigned K, CudaBuf* W, CudaBuf* A, CudaBuf* Y, float beta) {
+    LtState* lt = ctx->lt;
+    if (!lt || beta != 0.0f || N < LT_MIN_N || N > LT_MAX_N) return 0;
+    const LtRow* row = lt_row(M, K, N);
+    if (!row) return 0;
+    LtFamily* f = lt_family(lt, M, K);
+    if (!f) return 0;
+    const LtAlgo* algo = NULL;
+    for (int j = 0; j < f->count && !algo; ++j)
+        if (f->index[j] == row->index) algo = &f->algo[j];
+    if (!algo) return 0;
+    if (f->n != N) {
+        if (f->b) lt->layout_destroy(f->b);
+        if (f->c) lt->layout_destroy(f->c);
+        f->b = f->c = NULL;
+        f->n = 0;
+        if (lt->layout_create(&f->b, HIP_R_16F, K, N, K) != 0) { f->b = NULL; return 0; }
+        if (lt->layout_create(&f->c, HIP_R_32F, M, N, M) != 0) { f->c = NULL; return 0; }
+        f->n = N;
+    }
+    const float one = 1.0f, zero = 0.0f;
+    if (lt->matmul(lt->handle, lt->desc, &one, W->dptr, f->a, A->dptr, f->b, &zero, Y->dptr, f->c, Y->dptr, f->c,
+                   algo, NULL, 0, ctx->stream) != 0)
+        return 0;
+    lt->calls++;
+    return 1;
+}
+
+uint64_t rocm_hgemm_tuned_calls(CudaCtx* ctx) {
+    return ctx && ctx->lt ? ctx->lt->calls : 0;
+}
+
 // ---- hipBLAS ---------------------------------------------------------------
 
 void cuda_cublas_hgemm(CudaCtx* ctx, unsigned M, unsigned N, unsigned K,
@@ -609,6 +842,7 @@ void cuda_cublas_hgemm(CudaCtx* ctx, unsigned M, unsigned N, unsigned K,
         set_err("cuda_cublas_hgemm", "hipBLAS unavailable");
         return;
     }
+    if (lt_hgemm(ctx, M, N, K, W, A, Y, beta)) return;
     const float alpha = 1.0f;
     hipblasStatus_t status = hipblasGemmEx(
         ctx->hipblas, HIPBLAS_OP_T, HIPBLAS_OP_N,
