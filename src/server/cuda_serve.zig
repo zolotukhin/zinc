@@ -366,6 +366,26 @@ pub const ServeEngine = struct {
         while (chan.tokens.items.len == chan.consumed and !chan.done and !chan.failed) {
             self.cond.wait(&self.mutex);
         }
+        return takeChunkLocked(chan, dst);
+    }
+
+    /// As `nextChunk`, but once `timeout_ns` passes with nothing to read it
+    /// returns an empty chunk that is not finished. A prefill sends no tokens
+    /// for as long as it runs, so the handler wakes to check that its client
+    /// is still there and cancels the request if not.
+    pub fn nextChunkTimed(self: *ServeEngine, chan: *ReqChannel, dst: []u32, timeout_ns: u64) Chunk {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const timer = host_io.Timer.start() catch return takeChunkLocked(chan, dst);
+        while (chan.tokens.items.len == chan.consumed and !chan.done and !chan.failed) {
+            const waited = timer.read();
+            if (waited >= timeout_ns) break;
+            _ = self.cond.timedWait(&self.mutex, timeout_ns - waited);
+        }
+        return takeChunkLocked(chan, dst);
+    }
+
+    fn takeChunkLocked(chan: *ReqChannel, dst: []u32) Chunk {
         const avail = chan.tokens.items.len - chan.consumed;
         const n = @min(avail, dst.len);
         @memcpy(dst[0..n], chan.tokens.items[chan.consumed..][0..n]);
@@ -779,10 +799,18 @@ pub const ServeEngine = struct {
                     if (self.requestShouldStop(req)) self.finishSlot(slot_id);
                 } else {
                     // Fallback: per-token B=1 decodeBatch prefill (gemma or error).
+                    // A long prompt can spend minutes here after a failed
+                    // batched prefill, so a cancelled request (a client that
+                    // hung up) stops between tokens.
                     var pos: u32 = 0;
                     var tok: u32 = 0;
                     var k: usize = 0;
                     while (k < np) : (k += 1) {
+                        if (self.requestCancelled(req.id)) {
+                            log.info("request {d} cancelled during prefill at token {d}/{d}", .{ req.id, k, np });
+                            self.finishSlot(slot_id);
+                            break;
+                        }
                         var tk = [_]u32{req.prompt_tokens[k]};
                         var ps = [_]u32{pos};
                         var sl = [_]u32{slot_id};

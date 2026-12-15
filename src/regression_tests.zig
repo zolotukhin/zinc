@@ -2037,3 +2037,12 @@ test "every cache-reading attention pipeline is created by the KV format" {
     // Direct sparse attention reads the cache itself; the staged form reads F16 copies.
     try expectContains(@embedFile("compute/qwen4_cuda.zig"), "if (!qsa_direct) \"qwen4_qsa_attention\" else if (kv_q8) \"qwen4_qsa_attention_q8kv\" else \"qwen4_qsa_attention_f32kv\"");
 }
+
+test "the server's per-token prefill fallback stops for a cancelled request" {
+    const serve = @embedFile("server/cuda_serve.zig");
+    try expectContainsNear(serve, "// Fallback: per-token B=1 decodeBatch prefill", "while (k < np) : (k += 1) {\n                        if (self.requestCancelled(req.id)) {", 600);
+    // The handler wakes during the prefill to check its client and cancels
+    // the request once the client has gone.
+    const main_src = @embedFile("main.zig");
+    try expectContainsNear(main_src, "const ch = ctx.engine.nextChunkTimed(&chan, &buf, std.time.ns_per_s);", "if (!write_failed and !@TypeOf(progress).poll(&progress)) {\n                write_failed = true;\n                ctx.engine.cancel(&chan);", 400);
+}
