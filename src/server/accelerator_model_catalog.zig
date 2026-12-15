@@ -155,7 +155,8 @@ pub const Inventory = struct {
                 // A board that runs the model on the reduced-memory path
                 // advertises that path's tested context. Otherwise a switch to
                 // a model with its own ROCm default (262,144 for Qwen 3.5-3.8
-                // and Qwen4; 131,072 for Muse Glimmer) uses it rather
+                // and Qwen4 and Gemma 4 26B; 131,072 for Gemma 4 31B and Muse
+                // Glimmer) uses it rather
                 // than the startup model's context, as `nativeDefaultContextFor`
                 // does, and the server fits it to the card at load (main.zig
                 // fittedServePlan) where that model's memory is modelled.

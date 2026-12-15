@@ -4,6 +4,12 @@ On ROCm, Gemma 4 31B and Gemma 4 26B-A4B run up to their trained **262,144
 tokens** with `-c`, and managed Muse Glimmer 30B defaults to its trained
 **131,072**. Muse is never extended past its trained length.
 
+Managed Gemma 4 defaults to the most F32 K/V holds, one slot fitted to the
+card, so default output is the F32 path's, bit for bit: the 26B from 262,144
+tokens, the 31B from 131,072. On a 32 GB card the 26B keeps 262,144 and the
+31B 69,632. With `-c` up to 262,144 the 31B takes the Q8 cache; so does the
+26B on a card its F32 cache does not fit.
+
 - **Fitting.** ZINC models Gemma 4's memory from its layer layout and the
   runtime measured on the R9700 ([memory](#memory)). A `-c` whose weights and
   K/V cannot fit is refused before anything is allocated, naming the largest
@@ -11,9 +17,10 @@ tokens** with `-c`, and managed Muse Glimmer 30B defaults to its trained
   estimate starts with a warning. On a 32 GB card the 26B holds 262,144 in F32
   with room to spare, and the 31B runs `-c 262144` in Q8 with that warning:
   about 0.8 GiB stays free. Gemma 4 31B at `-c 131072` is refused: F32 K/V on its global
-  layers needs 20 GiB there, so 69,632 is the most it holds below 131,072.
+  layers needs 20 GiB there, so 69,632 is the most it holds below 131,072, and
+  its default is fitted to that.
 - **Slots.** Gemma 4 26B-A4B serves one request slot. Gemma 4 31B serves one
-  past 131,072 tokens unless `--parallel` asks for more; those slots keep F32
+  at its default and past 131,072 tokens unless `--parallel` asks for more; those slots keep F32
   K/V at the context that fits beside each other (two: 4,096 tokens each).
   Without `--parallel`, a server whose default slots could not allocate takes
   the most that fit and logs the count: the 31B's four slots of 2,048 tokens
