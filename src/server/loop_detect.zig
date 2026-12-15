@@ -105,14 +105,20 @@ pub fn find(text: []const u8, options: Options) ?Loop {
     const base = text.len -| options.window;
     const tail = text[base..];
     var p = options.exact_min_period;
+    var block = SuffixLetters.init(tail, p);
+    const run = sameByteRun(tail);
     // repeats(p) * p is not monotonic in p: skip a period whose span does not
-    // fit, and stop once even min_repeats copies cannot.
-    while (p <= max_period and options.min_repeats * p <= tail.len) : (p += 1) {
+    // fit, and stop once even min_repeats copies cannot. Letters are counted
+    // before comparing copies, so a run of one symbol (a rule of '=' or a
+    // stretch of spaces), which repeats at every period, costs no compares.
+    while (p <= max_period and options.min_repeats * p <= tail.len) : ({
+        p += 1;
+        block.grow(p);
+    }) {
+        if (block.count < min_letters) continue;
         const reps = repeats(p, options);
         if (reps * p > tail.len) continue;
-        if (periodic(tail, p, reps) and letters(tail[tail.len - p ..]) >= min_letters) {
-            return .{ .cut = text.len - (reps - 1) * p, .period = p, .kind = .exact };
-        }
+        if (periodic(tail, p, reps, run)) return .{ .cut = text.len - (reps - 1) * p, .period = p, .kind = .exact };
     }
 
     if (options.numbered) if (numberedLoop(tail, options)) |loop| return .{ .cut = base + loop.cut, .period = loop.period, .kind = .numbered };
@@ -123,19 +129,27 @@ pub fn find(text: []const u8, options: Options) ?Loop {
 fn numberedLoop(tail: []const u8, options: Options) ?Loop {
     var masked_buf: [max_window]u8 = undefined;
     var origin: [max_window]u16 = undefined;
+    // No digits means no counters: the masked text would equal `tail`, whose
+    // exact repeats `find` has already searched, so there is nothing to add.
     const masked = maskDigits(tail, &masked_buf, &origin) orelse return null;
+    const run = sameByteRun(masked);
     // Same-shape rows: a short period after masking is layout, not a loop.
     var q: usize = 1;
     while (q < options.numbered_min_period and options.min_repeats * q <= masked.len) : (q += 1) {
         const reps = repeats(q, options);
         if (reps * q > masked.len) continue;
-        if (periodic(masked, q, reps)) return null;
+        if (periodic(masked, q, reps, run)) return null;
     }
     var p = options.numbered_min_period;
-    while (p <= max_period and options.min_repeats * p <= masked.len) : (p += 1) {
+    var block = SuffixLetters.init(masked, p);
+    while (p <= max_period and options.min_repeats * p <= masked.len) : ({
+        p += 1;
+        block.grow(p);
+    }) {
+        if (block.count < min_letters) continue;
         const reps = repeats(p, options);
         if (reps * p > masked.len) continue;
-        if (!periodic(masked, p, reps) or letters(masked[masked.len - p ..]) < min_letters) continue;
+        if (!periodic(masked, p, reps, run)) continue;
         // One line, or none: rows of one shape, and so is every multiple.
         if (std.mem.count(u8, masked[masked.len - p ..], "\n") <= 1) return null;
         var bounds: [max_numbered_copies + 1]usize = undefined;
@@ -154,8 +168,7 @@ fn lineLoop(text: []const u8, options: Options) ?Loop {
     const base = text.len - w;
     // Complete lines only: the window may start inside one.
     var pos = base + (std.mem.indexOfScalar(u8, text[base..], '\n') orelse return null) + 1;
-    var seen: [max_window / min_line_bytes]u64 = undefined;
-    var distinct: usize = 0;
+    var seen: LineSet = .{};
     var total: usize = 0;
     var repeated: usize = 0;
     var first_repeat: usize = text.len;
@@ -163,14 +176,10 @@ fn lineLoop(text: []const u8, options: Options) ?Loop {
         const end = std.mem.indexOfScalarPos(u8, text, pos, '\n').?;
         const line = std.mem.trim(u8, text[pos..end], " \t\r");
         if (line.len >= min_line_bytes and proseLine(line)) {
-            const hash = std.hash.Wyhash.hash(0, line);
             total += line.len;
-            if (std.mem.indexOfScalar(u64, seen[0..distinct], hash) != null) {
+            if (!seen.insert(std.hash.Wyhash.hash(0, line))) {
                 repeated += line.len;
                 first_repeat = @min(first_repeat, pos);
-            } else {
-                seen[distinct] = hash;
-                distinct += 1;
             }
         }
         pos = end + 1;
@@ -178,6 +187,24 @@ fn lineLoop(text: []const u8, options: Options) ?Loop {
     if (total * 4 < w or repeated * 100 < total * options.line_reuse_percent) return null;
     return .{ .cut = first_repeat, .period = w, .kind = .lines };
 }
+
+/// The hashes of the lines seen in a line window, open addressed: at most
+/// `max_window / min_line_bytes` lines, in twice as many slots.
+const LineSet = struct {
+    const slots = 2 * std.math.ceilPowerOfTwoAssert(usize, max_window / min_line_bytes);
+    keys: [slots]u64 = @splat(0),
+
+    /// Add `hash`; false when it was already there.
+    fn insert(self: *LineSet, hash: u64) bool {
+        const key = hash | 1; // 0 marks an empty slot
+        var i: usize = @intCast(hash & (slots - 1));
+        while (self.keys[i] != 0) : (i = (i + 1) & (slots - 1)) {
+            if (self.keys[i] == key) return false;
+        }
+        self.keys[i] = key;
+        return true;
+    }
+};
 
 /// Whether the copies of a block, `text[bounds[k]..bounds[k + 1]]`, differ only
 /// in counters: the n-th run of digits holds one value in every copy, or
@@ -203,6 +230,7 @@ fn countersOnly(text: []const u8, bounds: []const usize) bool {
 
 /// Whether digit runs hold one value, or advance by one fixed step.
 fn steadyRuns(runs: []const []const u8) bool {
+    if (runs.len < 2) return true;
     var values: [max_numbered_copies]i128 = undefined;
     for (runs, 0..) |run, k| {
         // Too long to be a counter: it must not change at all.
@@ -221,15 +249,47 @@ fn repeats(period: usize, options: Options) usize {
     return @max(options.min_repeats, std.math.divCeil(usize, options.min_span, period) catch unreachable);
 }
 
-/// Whether the last `reps` blocks of `period` bytes are identical.
-fn periodic(text: []const u8, period: usize, reps: usize) bool {
-    const last = text[text.len - period ..];
-    for (1..reps) |k| {
-        const start = text.len - (k + 1) * period;
-        if (!std.mem.eql(u8, text[start..][0..period], last)) return false;
+/// Whether the last `reps` blocks of `period` bytes are identical: whether
+/// that span equals itself shifted by one block. `run` is the length of the
+/// run of one byte that ends `text` (`sameByteRun`): inside it every shift
+/// matches, so only the bytes before it are compared. They are compared from
+/// the end back, in chunks, since text that is not a loop most often differs
+/// from itself near its end.
+fn periodic(text: []const u8, period: usize, reps: usize, run: usize) bool {
+    const start = text.len - reps * period;
+    var end = @max(start, @min(text.len - period, text.len - run));
+    while (end > start) {
+        const from = @max(start, end -| 256);
+        if (!std.mem.eql(u8, text[from..end], text[from + period .. end + period])) return false;
+        end = from;
     }
     return true;
 }
+
+/// The length of the run of one byte that ends `text`. A run of one letter
+/// just short of a loop would otherwise cost every period a 2 KiB compare.
+fn sameByteRun(text: []const u8) usize {
+    if (text.len == 0) return 0;
+    const last = text[text.len - 1];
+    var i = text.len - 1;
+    while (i > 0 and text[i - 1] == last) i -= 1;
+    return text.len - i;
+}
+
+/// `letters(text[text.len - p ..])` for growing `p`, a byte at a time.
+const SuffixLetters = struct {
+    text: []const u8,
+    count: usize,
+
+    fn init(text: []const u8, p: usize) SuffixLetters {
+        return .{ .text = text, .count = letters(text[text.len - @min(p, text.len) ..]) };
+    }
+
+    /// Extend the suffix to `p` bytes, one more than before.
+    fn grow(self: *SuffixLetters, p: usize) void {
+        if (p <= self.text.len) self.count += letterAt(self.text, self.text.len - p);
+    }
+};
 
 /// Letters in a block, by code point. Outside ASCII, a letter is a character of
 /// the blocks that hold the world's alphabets and syllabaries, U+00C0 to
@@ -237,28 +297,20 @@ fn periodic(text: []const u8, period: usize, reps: usize) bool {
 /// box drawing, shapes and emoji sit outside those ranges.
 fn letters(block: []const u8) usize {
     var n: usize = 0;
-    var i: usize = 0;
-    while (i < block.len) {
-        const c = block[i];
-        if (c < 0x80) {
-            if (std.ascii.isAlphabetic(c)) n += 1;
-            i += 1;
-            continue;
-        }
-        // A block may start or end inside a character: skip partial ones.
-        const len = std.unicode.utf8ByteSequenceLength(c) catch {
-            i += 1;
-            continue;
-        };
-        if (i + len > block.len) break;
-        const cp = std.unicode.utf8Decode(block[i..][0..len]) catch {
-            i += 1;
-            continue;
-        };
-        if (isScriptLetter(cp)) n += 1;
-        i += len;
-    }
+    for (0..block.len) |i| n += letterAt(block, i);
     return n;
+}
+
+/// 1 when a letter starts at `block[i]`, else 0. A block may start or end
+/// inside a character: a continuation byte, a partial character or invalid
+/// UTF-8 counts 0, and so the bytes of a whole character sum to its count.
+fn letterAt(block: []const u8, i: usize) usize {
+    const c = block[i];
+    if (c < 0x80) return @intFromBool(std.ascii.isAlphabetic(c));
+    const len = std.unicode.utf8ByteSequenceLength(c) catch return 0;
+    if (i + len > block.len) return 0;
+    const cp = std.unicode.utf8Decode(block[i..][0..len]) catch return 0;
+    return @intFromBool(isScriptLetter(cp));
 }
 
 /// Prose in a line: its space-separated tokens that, with punctuation trimmed

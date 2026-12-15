@@ -2445,6 +2445,14 @@ fn findStreamingStop(text: []const u8, stop_strs: []const []const u8, thinking_e
         close + "</think>".len
     else
         null;
+    // The server calls this after every token, so `loop_detect.find` runs on
+    // the hot decode path. It reads at most the last 4 KiB. Measured in a
+    // ReleaseFast micro-benchmark on an Apple M-series core, streaming in
+    // 4-byte steps: on the 37 real excerpts of loop_corpus.json about 1 us
+    // per call on average (p99 5 us, max 8 us); on adversarial text built to
+    // make copies match deep (a letter run or "abab" broken just short of a
+    // loop, 8 KiB of '=', all-distinct short lines), at most 11 us. Against
+    // 10 ms per token at 100 tok/s that is 0.01% typical and 0.1% at worst.
     if (answer_start) |start| {
         const answer = text[start..];
         if (findLeakedReasoningStart(answer)) |rel| first = earlierStop(first, .{ .index = start + rel });
@@ -2690,6 +2698,11 @@ fn findRestartedAnswerStart(text: []const u8) ?usize {
     const prefix_len: usize = @min(text.len, @as(usize, 96));
     if (prefix_len < 48) return null;
     const prefix = text[0..prefix_len];
+    // The exemption has to come before the prefix search, not after it fails:
+    // in one line asked for ten times, the 96-byte prefix does come again at a
+    // line start, so the search alone would trim the answer to its first copy.
+    // It costs a restarted answer whose first line was written twice in a row
+    // its trim; the loop check still ends such an answer if it keeps going.
     if (std.mem.indexOfScalar(u8, text, '\n')) |first_end| {
         const rest = std.mem.trimStart(u8, text[first_end..], "\r\n");
         const line = text[0..first_end];
@@ -3089,6 +3102,12 @@ fn ensureRequestedModelActive(
 }
 
 fn findModelChatStop(is_inkling: bool, text: []const u8, stops: []const []const u8, thinking: bool, tools_active: bool) ?ChatStop {
+    // Inkling 2 Mini writes a series of channel messages (`<|message_model|>`
+    // `<|content_thinking|>` ... `<|end_message|>`); its raw text needs a check
+    // that judges only the open message, by its channel, which the follow-up
+    // to this change adds on both servers. Until then only explicit stops end
+    // it, and a loop runs to max_tokens, in the chat UI too, now that the UI
+    // does not check by itself.
     if (is_inkling) return if (findFirstStop(text, stops)) |idx| ChatStop{ .index = idx } else null;
     return findChatGenerationStop(text, stops, thinking, tools_active);
 }
@@ -7054,6 +7073,62 @@ test "an answer loop is cut once it runs past what a request could ask for" {
     }
     const normal = "Zig is a systems programming language. It features manual memory management. It compiles to native code.";
     try std.testing.expectEqual(@as(?ChatStop, null), findStreamingStop(normal, chat_stop_strs[0..], false));
+}
+
+test "findStreamingStop reports whichever comes first: a stop string, leaked reasoning or a loop" {
+    const allocator = std.testing.allocator;
+    const stops = [_][]const u8{"<STOP>"};
+    // A numbered loop in open reasoning: copy n says "Step n", so a stop
+    // string can sit in the copies after the cut and nowhere before it.
+    var steps: std.ArrayList(u8) = .empty;
+    defer steps.deinit(allocator);
+    for (1..41) |n| try steps.print(allocator, "Step {d}: check the cache and the queue once more.\nThen read the logs.\n", .{n});
+    const loop = loop_detect.find(steps.items, loop_detect.reasoning) orelse return error.TestExpectedLoop;
+    try std.testing.expectEqual(loop_detect.Loop.Kind.numbered, loop.kind);
+    const late = std.mem.indexOf(u8, steps.items, "Step 40:").?;
+    const early = std.mem.indexOf(u8, steps.items, "Step 2:").?;
+    try std.testing.expect(early < loop.cut and loop.cut < late);
+    // The loop's cut comes before the stop string: the loop is reported.
+    const after = findStreamingStop(steps.items, &.{"Step 40:"}, true) orelse return error.TestExpectedStop;
+    try std.testing.expectEqual(loop.cut, after.index);
+    try std.testing.expectEqual(@as(?FinishDetail, .reasoning_loop), after.detail);
+    // The stop string comes first: it ends the reply, with no detail.
+    const before = findStreamingStop(steps.items, &.{"Step 2:"}, true) orelse return error.TestExpectedStop;
+    try std.testing.expectEqual(early, before.index);
+    try std.testing.expectEqual(@as(?FinishDetail, null), before.detail);
+
+    // In the answer, as the server streams it: whichever is generated first.
+    const line = "The loop detector must leave legitimate answers alone.\n";
+    // The intro ends unlike the line, so the loop cannot start inside it.
+    const intro = "Here is the answer you asked for, written out in full below: ";
+    const leaked = "\n\nThe user is asking for the same line again, so I will write it.\n";
+    for ([_][]const u8{ "<STOP>", leaked }) |marker| {
+        // Before the loop: the marker's cut, no detail.
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(allocator);
+        const first = (try streamUntilStop(&text, &.{ intro, marker }, line, 100, &stops)) orelse return error.TestExpectedStop;
+        try std.testing.expectEqual(intro.len, first.index);
+        try std.testing.expectEqual(@as(?FinishDetail, null), first.detail);
+        // After the loop: the loop is found first; its cut keeps one copy.
+        text.clearRetainingCapacity();
+        const loop_first = (try streamUntilStop(&text, &.{intro}, line, 100, &stops)) orelse return error.TestExpectedStop;
+        try std.testing.expectEqual(@as(?FinishDetail, .answer_loop), loop_first.detail);
+        try std.testing.expectEqual(intro.len + line.len, loop_first.index);
+    }
+}
+
+/// Generate the `prefix` pieces and then `unit` again and again, a byte at a
+/// time, checking for a stop after each as the server does after each token.
+fn streamUntilStop(text: *std.ArrayList(u8), prefix: []const []const u8, unit: []const u8, max_copies: usize, stops: []const []const u8) !?ChatStop {
+    for (prefix) |piece| for (piece) |c| {
+        try text.append(std.testing.allocator, c);
+        if (findStreamingStop(text.items, stops, false)) |stop| return stop;
+    };
+    for (0..max_copies) |_| for (unit) |c| {
+        try text.append(std.testing.allocator, c);
+        if (findStreamingStop(text.items, stops, false)) |stop| return stop;
+    };
+    return null;
 }
 
 test "open reasoning that names one path three times is not a loop" {

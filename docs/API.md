@@ -359,11 +359,12 @@ Streaming tool calls are emitted atomically as `delta.tool_calls` chunks, with
 
 On the Vulkan and Metal server, a chat request without tools ends early when
 the model falls into a loop. The ROCm and CUDA server does not check for loops
-yet: a loop there runs to `max_tokens`. The built-in chat UI no longer stops
-loops itself, on any backend; it shows the server's `zinc_finish_detail`. So on
-the ROCm and CUDA server nothing stops a loop, in the browser or over the API,
-until that server checks too. The server looks at the end of the open
-reasoning, or of the visible answer, after every token:
+yet, and neither server checks Inkling 2 Mini's chats: a loop there runs to
+`max_tokens`. The built-in chat UI no longer stops loops itself, on any
+backend; it shows the server's `zinc_finish_detail`. So on the ROCm and CUDA
+server, and for Inkling on any server, nothing stops a loop, in the browser or
+over the API, until the server checks too. The server looks at the end of the
+open reasoning, or of the visible answer, after every token:
 
 - **Reasoning** is cut when one block of at least 16 bytes and 8 letters
   repeats back to back at least four times over at least 2 KiB, or when a
