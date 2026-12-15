@@ -5584,7 +5584,7 @@ pub const ForwardCuda = struct {
                 if (taken & (@as(u32, 1) << @intCast(r)) != 0) continue;
                 self.selectQ4Slot(row.slot);
                 v.swapDecodeScratch(self);
-                _ = self.attentionDecodeCore(&cmd, L, row.pos, &wqn.gpu_buffer, &wkn.gpu_buffer, !front, null);
+                _ = self.attentionDecodeCore(&cmd, L, row.pos, &wqn.gpu_buffer, &wkn.gpu_buffer, !front, null, null);
                 v.swapDecodeScratch(self);
             }
             self.attentionLayerBatchedOut(&cmd, wo, T, b);
@@ -8700,11 +8700,13 @@ pub const ForwardCuda = struct {
     /// it once per row with those fields pointed at the row (`q4DecodeRows`),
     /// without the front-end (`front` false) where q4RowsFrontend ran it.
     /// With `gate`, a split attention's combine also multiplies attn_out_buf
-    /// by sigmoid(gate), as sigmoid_mul would; returns whether it did.
-    fn attentionDecodeCore(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, pos: u32, wqn: *const CudaBuffer, wkn: *const CudaBuffer, front: bool, gate: ?*const CudaBuffer) bool {
+    /// by sigmoid(gate), as sigmoid_mul would; returns whether it did. With
+    /// `indexed`, the token's indexer and selection already ran before its
+    /// projections (qsaDispatchScores), with that result.
+    fn attentionDecodeCore(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, pos: u32, wqn: *const CudaBuffer, wkn: *const CudaBuffer, front: bool, gate: ?*const CudaBuffer, indexed: ?bool) bool {
         const d = self.d;
         if (front) self.attentionFrontendDispatch(cmd, wqn, wkn, &self.kv_k[L], &self.kv_v[L], pos);
-        const qsa = if (self.q4) |*state| state.qsaDispatch(self, cmd, L, &self.norm_buf, 1, pos, &self.inv_freq, d.rope_dim) else false;
+        const qsa = indexed orelse (if (self.q4) |*state| state.qsaDispatch(self, cmd, L, &self.norm_buf, 1, pos, &self.inv_freq, d.rope_dim) else false);
         // attention: out → attn_out_buf
         const seq_len = pos + 1;
         const attn = AttnPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = seq_len, .attn_scale_bits = 0, .sink_offset = L * d.n_head };
@@ -8779,7 +8781,22 @@ pub const ForwardCuda = struct {
         // (dmmvDispatch), bit for bit.
         const qkv_multi = self.use_qkv_multi and self.q4 != null and !norm_q8_ready and wq.info.type_ == .q8_0 and
             wk.info.type_ == .q8_0 and wv.info.type_ == .q8_0 and d.n_embd % 32 == 0;
-        if (qkv_multi) {
+        // A token that selects key blocks in one workgroup runs its QSA
+        // indexer first (it reads only norm_buf), then that workgroup inside
+        // the projections' launch, beside their rows (ZINC_QKV_SELECT=0 keeps
+        // the selection after them). The merged launch follows only when the
+        // indexer reports it left the selection. Never in a captured graph:
+        // the choice depends on the position.
+        var indexed: ?bool = null;
+        var merged = false;
+        if (qkv_multi and !self.capturing and self.q4.?.qkvSelects(L, pos)) {
+            const r = self.q4.?.qsaDispatchScores(self, &cmd, L, &self.norm_buf, pos, &self.inv_freq, d.rope_dim);
+            indexed = r.qsa;
+            merged = r.deferred;
+        }
+        if (merged) {
+            self.q4.?.qkvSelectDispatch(&cmd, pos, d.n_embd, .{ 2 * d.q_dim, d.kv_dim, d.kv_dim }, .{ &wq.gpu_buffer, &wk.gpu_buffer, &wv.gpu_buffer }, &self.norm_buf, .{ &self.qfull_buf, &self.k_buf, &self.v_buf });
+        } else if (qkv_multi) {
             const mp = DmmvMultiPush{ .K = d.n_embd, .rows = .{ 2 * d.q_dim, d.kv_dim, d.kv_dim, 0 }, .types = .{ 0, 0, 0, 0 } };
             cmd.dispatch(&self.pipes.dmmv_multi4, .{ 2 * d.q_dim + 2 * d.kv_dim, 1, 1 }, .{ dmmv_fast_block, 1, 1 }, &.{ &wq.gpu_buffer, &wk.gpu_buffer, &wv.gpu_buffer, &wv.gpu_buffer, &self.norm_buf, &self.qfull_buf, &self.k_buf, &self.v_buf, &self.v_buf }, &mp, @sizeOf(DmmvMultiPush), 0);
         } else {
@@ -8794,7 +8811,7 @@ pub const ForwardCuda = struct {
         // gate: attn_out *= sigmoid(gate), in a split attention's combine
         // unless the O projection takes it quantized with the gate.
         const o_q8_ready = self.decodePreparedQ8Eligible(wo.info.type_, d.n_embd, d.q_dim);
-        const gated = self.attentionDecodeCore(&cmd, L, pos, &wqn.gpu_buffer, &wkn.gpu_buffer, true, if (self.use_combine_gate and self.q4 != null and !o_q8_ready) &self.gate_buf else null);
+        const gated = self.attentionDecodeCore(&cmd, L, pos, &wqn.gpu_buffer, &wkn.gpu_buffer, true, if (self.use_combine_gate and self.q4 != null and !o_q8_ready) &self.gate_buf else null, indexed);
         if (o_q8_ready) {
             const qp = QuantActPush{ .K = d.q_dim, .T = 1 };
             cmd.dispatch(&self.pipes.sigmoid_mul_quant_q8, .{ ceilDiv(d.q_dim, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &self.attn_out_buf, &self.gate_buf, &self.batch.?.act_q8 }, &qp, @sizeOf(QuantActPush), 0);

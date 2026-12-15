@@ -18569,6 +18569,60 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_select(const float* 
                         pc.with_list ? list + (size_t)t * pc.list_stride : list, pc.base + t, pc);
 }
 
+// A decode token's Q, K and V projections and its QSA selection in one launch.
+// The selection runs beside the projections: it reads only the indexer's
+// scores, and its one block waits on memory latency while they stream the
+// weights. With `select`, block 0 runs qwen4_qsa_select's block for token t0
+// unchanged. Every other block computes four Q8_0 rows of the segments
+// (rows[s] rows of w_s into y_s), one row per 64-thread group, with
+// dmmv_q8_0_fast's loop and zinc_block_reduce_sum at 64 threads: each row is
+// bit-identical to dmmv_q8_0_fast's, and to dmmv_multi4's Q8_0 rows.
+// K % 32 == 0. block = 256, grid = select + ceil(sum(rows) / 4).
+struct QwenQkvSelectPush { unsigned K; unsigned rows[3]; unsigned select; QsaSelectPush sel; };
+extern "C" __global__ __launch_bounds__(256) void qwen4_qkv_select(const unsigned char* w0, const unsigned char* w1, const unsigned char* w2,
+                                                                  const float* x, float* y0, float* y1, float* y2, const float* scores,
+                                                                  unsigned* mask, unsigned* list, QwenQkvSelectPush pc) {
+    unsigned bi = blockIdx.x;
+    if (pc.select) {
+        if (bi == 0u) {
+            const unsigned t = pc.sel.t0;
+            zinc_qsa_select_row(scores, mask + (size_t)t * pc.sel.words,
+                                pc.sel.with_list ? list + (size_t)t * pc.sel.list_stride : list, pc.sel.base + t, pc.sel);
+            return;
+        }
+        --bi;
+    }
+    __shared__ float sh2[8];
+    const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5, gt = tid & 63u;
+    unsigned row = bi * 4u + (tid >> 6), s = 0u;
+    while (s < 3u && row >= pc.rows[s]) { row -= pc.rows[s]; ++s; }
+    const unsigned char* w = s == 0u ? w0 : s == 1u ? w1 : w2;
+    float* y = s == 0u ? y0 : s == 1u ? y1 : y2;
+    float sum = 0.0f;
+    if (s < 3u) {
+        const unsigned bpr = pc.K >> 5;
+        const unsigned char* arow = w + (size_t)row * bpr * 34u;
+        for (unsigned b = gt; b < bpr; b += 64u) {
+            const unsigned char* blk = arow + (size_t)b * 34u;
+            float d = zinc_half_to_float((unsigned short)((unsigned)blk[0] | ((unsigned)blk[1] << 8)));
+            const signed char* qs = (const signed char*)(blk + 2);
+            const float4* xb = (const float4*)(x + (size_t)b * 32u);
+#pragma unroll
+            for (unsigned j = 0; j < 8u; j++) { float4 xx = xb[j]; sum += d * ((float)qs[j*4]*xx.x + (float)qs[j*4+1]*xx.y + (float)qs[j*4+2]*xx.z + (float)qs[j*4+3]*xx.w); }
+        }
+    }
+    // zinc_block_reduce_sum over each group's two warps: lanes 0 and 1 of the
+    // group's first warp take the two warp sums, the other lanes 0.
+    sum = zinc_warp_reduce_sum(sum);
+    if (lane == 0u) sh2[warp] = sum;
+    __syncthreads();
+    if ((warp & 1u) == 0u) {
+        float v = lane < 2u ? sh2[warp + lane] : 0.0f;
+        v = zinc_warp_reduce_sum(v);
+        if (lane == 0u && s < 3u) y[row] = v;
+    }
+}
+
 // Qwen4's slot rows: the indexer of several rows of one decode pass, each at
 // its own position on its own slot's raw and pooled keys (raw_stride and
 // pooled_stride halves apart). Table entry i is pass row row[i]: it reads its
