@@ -1,4 +1,5 @@
-//! GPU-free checks of the actual serving queue's MTP request propagation.
+//! GPU-free checks of the actual serving queue: MTP request propagation, and
+//! the timed wait a handler uses to check its client during a prefill.
 const std = @import("std");
 const host_io = @import("host_io");
 const serving = @import("server/cuda_serve.zig");
@@ -155,4 +156,27 @@ test "single-slot serving reuses target state only within capacity" {
     try std.testing.expect(!ForwardCuda.canReuseSingleSlotState(1, 65537, 65536));
     try std.testing.expect(!ForwardCuda.canReuseSingleSlotState(0, 65536, 65536));
     try std.testing.expect(!ForwardCuda.canReuseSingleSlotState(1, 0, 65536));
+}
+
+test "a handler's timed wait returns empty while the request prefills, then its tokens" {
+    var engine = try fixture(.{ .unavailable_reason = "" });
+    defer destroyFixture(&engine);
+    var chan = serving.ReqChannel{};
+    defer chan.tokens.deinit(std.testing.allocator);
+    _ = try engine.submit(&.{ 1, 2 }, 4, &chan);
+    var buf: [4]u32 = undefined;
+    // Nothing published yet: an empty chunk that is not finished, so the
+    // handler can poll its connection and wait again.
+    const waiting = engine.nextChunkTimed(&chan, &buf, std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(usize, 0), waiting.n);
+    try std.testing.expect(!waiting.finished and !waiting.failed);
+    try chan.tokens.append(std.testing.allocator, 7);
+    const first = engine.nextChunkTimed(&chan, &buf, std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(usize, 1), first.n);
+    try std.testing.expectEqual(@as(u32, 7), buf[0]);
+    try std.testing.expect(!first.finished);
+    chan.done = true;
+    const last = engine.nextChunkTimed(&chan, &buf, std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(usize, 0), last.n);
+    try std.testing.expect(last.finished);
 }

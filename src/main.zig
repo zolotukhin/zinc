@@ -4121,8 +4121,27 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
     var tool_call_index: u32 = 0;
     var sent_tool_text_len: usize = 0;
     var last_tool_keepalive_ns = host_io.nanoTimestamp();
+    // A prefill sends no tokens while it runs, minutes for a long prompt the
+    // server prefills a token at a time. Wake once a second meanwhile to
+    // check the client as the other servers do (prefill_progress.zig): a
+    // stream gets an SSE comment, which fails once the client has gone; a
+    // plain request is checked for a reset. A client that has gone cancels
+    // the request, so the worker stops it between tokens.
+    var progress = @import("server/prefill_progress.zig").ConnectionProgress(http_mod.Connection){
+        .conn = conn,
+        .streaming = stream_response,
+        .last_keepalive_ns = host_io.nanoTimestamp(),
+    };
     while (true) {
-        const ch = ctx.engine.nextChunk(&chan, &buf);
+        const ch = ctx.engine.nextChunkTimed(&chan, &buf, std.time.ns_per_s);
+        // An empty chunk is drained, so a failed one is also finished.
+        if (ch.n == 0 and !ch.finished and !ch.failed) {
+            if (!write_failed and !@TypeOf(progress).poll(&progress)) {
+                write_failed = true;
+                ctx.engine.cancel(&chan);
+            }
+            continue;
+        }
         if (ch.n > 0) last_generated_token = buf[ch.n - 1];
         generation_failed = generation_failed or ch.failed;
         // A tool call may buffer thousands of tokens before its closing tag.

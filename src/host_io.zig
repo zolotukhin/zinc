@@ -108,6 +108,13 @@ pub const Condition = struct {
         self.value.waitUncancelable(io, &mutex.value);
     }
 
+    /// As `wait`, but gives up after `nanoseconds`: false on a timeout (or a
+    /// canceled wait), true when signaled. The mutex is held again either way.
+    pub fn timedWait(self: *Condition, mutex: *Mutex, nanoseconds: u64) bool {
+        self.value.waitTimeout(io, &mutex.value, .{ .duration = .{ .raw = .fromNanoseconds(nanoseconds), .clock = .awake } }) catch return false;
+        return true;
+    }
+
     pub fn signal(self: *Condition) void {
         self.value.signal(io);
     }
