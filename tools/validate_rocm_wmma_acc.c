@@ -198,10 +198,11 @@ static void shape_open(Shape *sh, int k, unsigned M, unsigned K, unsigned Tmax) 
         sh->sent[i] = SENTINEL;
     }
     for (size_t i = (size_t)Tmax * M; i < yw; i++) memcpy(&sh->h_init[i], &SENTINEL, 4);
-    // A token tile that runs past T still loads those tokens' activation rows
-    // (only the store is masked), so the Q8_1 buffer keeps one tile of zeroed
-    // slack after the last 128-value block's rows.
-    const size_t qbytes = (size_t)ceil_div(K, 128) * (Tmax + 112u) * 144u;
+    // A token tile that runs past T still stages those tokens' activation
+    // words (only the store is masked): up to 16,384 - 144 bytes past the last
+    // 128-value block's rows. The buffer is sized as the backend sizes act_q8
+    // (native_memory_estimate.actQ8Bytes: the rows plus 16 KiB, zeroed).
+    const size_t qbytes = (size_t)ceil_div(K, 128) * Tmax * 144u + 16384u;
     unsigned char *qz = calloc(qbytes, 1);
     if (!qz) fail("host allocation");
     for (int s = 0; s < 2; s++) {
