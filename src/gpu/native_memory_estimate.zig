@@ -233,6 +233,25 @@ pub fn fitInklingContext(layout: inkling.Layout, weights: u64, ceiling: u32, dev
     return null;
 }
 
+/// How an explicit Inkling context sits on a card, by the rule the other
+/// native models' `-c` follows: refused when its exact part, the resident
+/// weights and the F16 caches, exceeds `device_bytes`, naming the largest
+/// context fitInklingContext plans below it (null when not even fit_granule
+/// tokens fit); only short of headroom when the estimated prompt partials and
+/// runtime leave less than fit_headroom_bytes free.
+pub const InklingExplicitFit = union(enum) {
+    fits,
+    short_headroom: Estimate,
+    refused: struct { planned: Estimate, fit: ?u32 },
+};
+
+pub fn checkInklingContext(layout: inkling.Layout, weights: u64, context: u32, device_bytes: u64) !InklingExplicitFit {
+    const planned = try inklingEstimate(layout, weights, context);
+    if (planned.estimated_total_bytes +| fit_headroom_bytes <= device_bytes) return .fits;
+    if (planned.weights_bytes +| planned.kv_bytes <= device_bytes) return .{ .short_headroom = planned };
+    return .{ .refused = .{ .planned = planned, .fit = try fitInklingContext(layout, weights, context, device_bytes) } };
+}
+
 fn mul(values: []const u64) !u64 {
     var product: u64 = 1;
     for (values) |value| product = try std.math.mul(u64, product, value);
@@ -430,4 +449,34 @@ test "Inkling's context fits by its caches and prompt partials" {
     // of resident weights it plans the 4,096 tokens tested on it.
     const q4_0_weights: u64 = 14_914_000_000;
     try std.testing.expectEqual(@as(?u32, 4096), try fitInklingContext(layout, q4_0_weights, 262144, 16304 * 1024 * 1024));
+}
+
+test "an explicit Inkling context is refused only when its weights and caches exceed the card" {
+    const gib: u64 = 1024 * 1024 * 1024;
+    var layout: inkling.Layout = undefined;
+    layout.layers = 24;
+    layout.core_start = 6;
+    layout.core_end = 18;
+    layout.passes = 3;
+    layout.heads = 24;
+    layout.kv_heads = 8;
+    layout.head_dim = 128;
+    layout.window = 1024;
+    layout.sliding = @splat(true);
+    for ([_]u32{ 5, 11, 17, 23 }) |global| layout.sliding[global] = false;
+    const weights = 13 * gib;
+    const full = try inklingEstimate(layout, weights, 262144);
+    try std.testing.expectEqual(InklingExplicitFit.fits, try checkInklingContext(layout, weights, 262144, full.estimated_total_bytes + fit_headroom_bytes));
+    // Weights and caches fit; the estimated partials and runtime eat the headroom.
+    const short = try checkInklingContext(layout, weights, 262144, weights + full.kv_bytes);
+    try std.testing.expectEqual(full.estimated_total_bytes, short.short_headroom.estimated_total_bytes);
+    // `-c 262144` on the RX 9070 XT's 16,304 MiB with the Q4_0 checkpoint:
+    // refused, naming the 4,096 tokens that plan to fit.
+    const q4_0_weights: u64 = 14_914_000_000;
+    const card = 16304 * 1024 * 1024;
+    const refused = (try checkInklingContext(layout, q4_0_weights, 262144, card)).refused;
+    try std.testing.expect(refused.planned.weights_bytes + refused.planned.kv_bytes > card);
+    try std.testing.expectEqual(@as(?u32, 4096), refused.fit);
+    // Weights alone past the card: nothing fits.
+    try std.testing.expectEqual(@as(?u32, null), (try checkInklingContext(layout, 17 * gib, 8192, card)).refused.fit);
 }

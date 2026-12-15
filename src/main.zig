@@ -1912,7 +1912,7 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
         if (config.context_length == null)
             max_ctx = fitDefaultContext(inspection.config, inspection.weights_bytes, inspection.placement.host_embeddings, default_ctx, 1, kv_cache, device.totalMemory(), inspection.inkling)
         else
-            try checkExplicitContext(inspection.config, inspection.weights_bytes, inspection.placement.host_embeddings, max_ctx, 1, kv_cache, device.totalMemory());
+            try checkExplicitContext(inspection.config, inspection.weights_bytes, inspection.placement.host_embeddings, max_ctx, 1, kv_cache, device.totalMemory(), inspection.inkling);
     } else |err| log.warn("Could not inspect {s} ({s}); loading at {d} tokens without fitting them to the card", .{ model_path, @errorName(err), default_ctx });
 
     // Load the model onto the GPU (weights uploaded verbatim-quantized).
@@ -2479,10 +2479,15 @@ fn autoQ8(cfg: @import("model/config.zig").ModelConfig, slots: u32) bool {
 fn fitDefaultContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, host_embeddings: bool, ceiling: u32, slots: u32, kv_cache: ?[]const u8, device_bytes: u64, inkling: ?inkling_model.Layout) u32 {
     if (!gpu.is_rocm or ceiling <= native_memory_estimate.fit_granule) return ceiling;
     const context = if (inkling) |layout| inklingContext: {
-        // Never below the size tested on every card, 16 GB ones included.
+        // Never below the size tested on every card, 16 GB ones included. A
+        // fit is a multiple of fit_granule, so it is the floor or more; with
+        // none the floor is kept, and said so.
         const floor = @min(ceiling, inkling_model.default_context_length);
         const fit = native_memory_estimate.fitInklingContext(layout, weights_bytes, ceiling, device_bytes) catch return ceiling;
-        break :inklingContext @max(fit orelse floor, floor);
+        break :inklingContext fit orelse {
+            log.warn("This card's {d} MiB plans less than {d} context tokens beside the weights; keeping the {d} tested on 16 GB cards, pass -c to choose", .{ device_bytes / (1024 * 1024), native_memory_estimate.fit_granule, floor });
+            return floor;
+        };
     } else hybridContext: {
         if (!native_memory_estimate.scratchModelled(cfg.architecture)) return ceiling;
         const fit = native_memory_estimate.fitContext(cfg, weights_bytes, ceiling, slots, host_embeddings, kv_cache, autoQ8(cfg, slots), device_bytes) catch return ceiling;
@@ -2497,9 +2502,12 @@ fn fitDefaultContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes
 /// naming the largest context planned to fit; one whose estimated scratch and
 /// reserve only leave less than the usual headroom warns, since those are
 /// estimates and `-c` is the operator's (the 16 GB path's tested 2,048 tokens
-/// among them).
-fn checkExplicitContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, host_embeddings: bool, context: u32, slots: u32, kv_cache: ?[]const u8, device_bytes: u64) error{ContextDoesNotFit}!void {
-    if (!gpu.is_rocm or !native_memory_estimate.scratchModelled(cfg.architecture)) return;
+/// among them). Inkling 2 Mini (`inkling`) follows the same rule with its own
+/// estimate (native_memory_estimate.checkInklingContext).
+fn checkExplicitContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, host_embeddings: bool, context: u32, slots: u32, kv_cache: ?[]const u8, device_bytes: u64, inkling: ?inkling_model.Layout) error{ContextDoesNotFit}!void {
+    if (!gpu.is_rocm) return;
+    if (inkling) |layout| return checkExplicitInklingContext(layout, weights_bytes, context, device_bytes);
+    if (!native_memory_estimate.scratchModelled(cfg.architecture)) return;
     const format = kv_storage_mod.Format.resolve(kv_cache, autoQ8(cfg, slots), context) catch return;
     const planned = native_memory_estimate.estimate(cfg, weights_bytes, context, slots, format, host_embeddings) catch return;
     if (planned.estimated_total_bytes +| native_memory_estimate.fit_headroom_bytes <= device_bytes) return;
@@ -2516,6 +2524,22 @@ fn checkExplicitContext(cfg: @import("model/config.zig").ModelConfig, weights_by
     else
         log.err("-c {d} needs {d} MiB for weights and its {s} KV cache, more than this card's {d} MiB; not even {d} tokens fit", .{ context, exact / mib, @tagName(format), device_bytes / mib, native_memory_estimate.fit_granule });
     return error.ContextDoesNotFit;
+}
+
+fn checkExplicitInklingContext(layout: inkling_model.Layout, weights_bytes: u64, context: u32, device_bytes: u64) error{ContextDoesNotFit}!void {
+    const mib = 1024 * 1024;
+    switch (native_memory_estimate.checkInklingContext(layout, weights_bytes, context, device_bytes) catch return) {
+        .fits => {},
+        .short_headroom => |planned| log.warn("-c {d} plans {d} MiB of this card's {d} MiB, leaving less than the usual {d} MiB free", .{ context, planned.estimated_total_bytes / mib, device_bytes / mib, native_memory_estimate.fit_headroom_bytes / mib }),
+        .refused => |refused| {
+            const exact = refused.planned.weights_bytes +| refused.planned.kv_bytes;
+            if (refused.fit) |fit|
+                log.err("-c {d} needs {d} MiB for weights and its F16 caches, more than this card's {d} MiB; pass -c {d} or less", .{ context, exact / mib, device_bytes / mib, fit })
+            else
+                log.err("-c {d} needs {d} MiB for weights and its F16 caches, more than this card's {d} MiB; not even {d} tokens fit", .{ context, exact / mib, device_bytes / mib, native_memory_estimate.fit_granule });
+            return error.ContextDoesNotFit;
+        },
+    }
 }
 
 fn cudaServeSlotCount(requested: u32, single_sequence: bool) u32 {
@@ -2607,7 +2631,7 @@ fn fittedServePlan(config: Config, cfg: @import("model/config.zig").ModelConfig,
     if (config.context_length == null)
         plan.context = fitDefaultContext(cfg, weights_bytes, reduced_memory, plan.context, plan.slots, kv_cache, device_bytes, inkling)
     else
-        try checkExplicitContext(cfg, weights_bytes, reduced_memory, plan.context, plan.slots, kv_cache, device_bytes);
+        try checkExplicitContext(cfg, weights_bytes, reduced_memory, plan.context, plan.slots, kv_cache, device_bytes, inkling);
     return plan;
 }
 
