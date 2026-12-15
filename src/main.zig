@@ -2286,6 +2286,8 @@ const AcceleratorResources = struct {
             log.info("Qwen4 serves one request slot; pass --parallel 2 to {d} to decode requests together", .{kv_storage_mod.qwen4_max_slots})
         else if (hybridLongSingleSlot(config, model.config, model.placement.host_embeddings, max_ctx))
             log.info("{s} serves one request slot at {d} tokens; pass --parallel 2 or more to decode requests together, with shorter F32 contexts", .{ @tagName(model.config.architecture), plan.context })
+        else if (longDefaultSingleSlot(config, model.config, model.placement.host_embeddings, max_ctx))
+            log.info("{s} serves one request slot at {d} tokens; pass --parallel 2 or more for slots of {d} tokens each, or -c to choose", .{ @tagName(model.config.architecture), plan.context, native_fallback_context })
         else if (nslots == 1 and config.max_parallel != 1)
             log.warn("{s} serving uses one request slot, ignoring --parallel {d}", .{ @tagName(model.config.architecture), config.max_parallel });
         const engine = try allocator.create(cuda_serve_mod.ServeEngine);
@@ -2477,6 +2479,12 @@ fn autoQ8(cfg: @import("model/config.zig").ModelConfig, slots: u32) bool {
 /// `native_fallback_context`. Other backends, forwards whose memory is not
 /// modelled, and ceilings of 4,096 tokens or less keep `ceiling`.
 fn fitDefaultContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, host_embeddings: bool, ceiling: u32, slots: u32, kv_cache: ?[]const u8, device_bytes: u64, inkling: ?inkling_model.Layout) u32 {
+    // A long default whose memory is not modelled is sized for the full
+    // card; the reduced-memory placement keeps its tested context.
+    if (gpu.is_rocm and inkling == null and host_embeddings and !native_memory_estimate.scratchModelled(cfg.architecture) and ceiling > native_fallback_context) {
+        log.info("{d} context tokens per slot on the reduced-memory path ({d} by default); pass -c to choose", .{ native_fallback_context, ceiling });
+        return native_fallback_context;
+    }
     if (!gpu.is_rocm or ceiling <= native_memory_estimate.fit_granule) return ceiling;
     const context = if (inkling) |layout| inklingContext: {
         // Never below the size tested on every card, 16 GB ones included. A
@@ -2604,7 +2612,12 @@ fn nativeServePlan(config: Config, cfg: @import("model/config.zig").ModelConfig,
     if (cfg.architecture == .qwen4 and !reduced_memory and config.max_parallel_explicit and config.max_parallel > 1)
         return qwen4SlotPlan(config.max_parallel, config.context_length, try qwen4SlotKv(kv_cache));
     const single = acceleratorSingleSlot(cfg, reduced_memory) or hybridLongSingleSlot(config, cfg, reduced_memory, context);
-    return .{ .slots = cudaServeSlotCount(config.max_parallel, single), .context = context };
+    const slots = cudaServeSlotCount(config.max_parallel, single);
+    if (slots == 1 or !longUnfittedDefault(config, cfg, context)) return .{ .slots = slots, .context = context };
+    return if (config.max_parallel_explicit)
+        .{ .slots = slots, .context = native_fallback_context }
+    else
+        .{ .slots = 1, .context = context };
 }
 
 /// Whether a Qwen 3.5, 3.6 or 3.8 hybrid serves one request slot at a context
@@ -2616,6 +2629,23 @@ fn nativeServePlan(config: Config, cfg: @import("model/config.zig").ModelConfig,
 fn hybridLongSingleSlot(config: Config, cfg: @import("model/config.zig").ModelConfig, reduced_memory: bool, context: u32) bool {
     const hybrid = cfg.architecture == .qwen35 or cfg.architecture == .qwen2_moe;
     return hybrid and !reduced_memory and !config.max_parallel_explicit and context > kv_storage_mod.f32_max_context;
+}
+
+/// Whether `context` is a model's own long default (Gemma 4's 262,144, Muse
+/// Glimmer's 131,072) that fitDefaultContext cannot share among slots, its
+/// memory not being modelled (native_memory_estimate.scratchModelled). Such a
+/// default is one sequence's: the model serves one slot, or with an explicit
+/// --parallel the former 2,048 tokens per slot.
+fn longUnfittedDefault(config: Config, cfg: @import("model/config.zig").ModelConfig, context: u32) bool {
+    return config.context_length == null and context > native_fallback_context and
+        !native_memory_estimate.scratchModelled(cfg.architecture);
+}
+
+/// Whether a batching model serves one slot at its long default because
+/// `--parallel` was not given (nativeServePlan).
+fn longDefaultSingleSlot(config: Config, cfg: @import("model/config.zig").ModelConfig, reduced_memory: bool, context: u32) bool {
+    return !config.max_parallel_explicit and config.max_parallel > 1 and longUnfittedDefault(config, cfg, context) and
+        !acceleratorSingleSlot(cfg, reduced_memory);
 }
 
 /// nativeServePlan with the card in view: a slot context that is the model's
@@ -2728,10 +2758,38 @@ test "other architectures keep their slot rules and context" {
     try std.testing.expectEqual(ServePlan{ .slots = 16, .context = 2048 }, try nativeServePlan(.{ .max_parallel = 16, .max_parallel_explicit = true }, cfg, false, 2048, null));
     // Their format is resolved, not planned, so an explicit Q8 still refuses slots.
     try std.testing.expectEqual(@as(?kv_storage_mod.Format, null), (try nativeServePlan(.{}, cfg, false, 2048, "q8")).kv);
+    // Gemma's slots are not the hybrids': with -c they keep four at any
+    // context (a long default of its own serves one; see the next test).
     cfg.architecture = .gemma;
-    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 262144 }, try nativeServePlan(.{}, cfg, false, 262144, null));
+    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 262144 }, try nativeServePlan(.{ .context_length = 262144 }, cfg, false, 262144, null));
     cfg.architecture = .inkling2_loop;
     try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 4096 }, try nativeServePlan(.{ .max_parallel = 4, .max_parallel_explicit = true }, cfg, false, 4096, null));
+}
+
+test "a long default whose memory is not modelled serves one slot unless --parallel asks for more" {
+    var cfg = std.mem.zeroes(@import("model/config.zig").ModelConfig);
+    // Gemma 4 31B and Muse Glimmer batch their slots; the 26B MoE serves one anyway.
+    for ([_]@import("model/config.zig").Architecture{ .gemma, .muse_glimmer }) |arch| {
+        cfg.architecture = arch;
+        try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 262144 }, try nativeServePlan(.{}, cfg, false, 262144, null));
+        // An explicit --parallel keeps the slots at the former 2,048 tokens each,
+        try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 2048 }, try nativeServePlan(.{ .max_parallel = 4, .max_parallel_explicit = true }, cfg, false, 262144, null));
+        // and -c gives each slot what it names.
+        try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 65536 }, try nativeServePlan(.{ .context_length = 65536 }, cfg, false, 65536, null));
+        // Without a long default nothing changes.
+        try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 2048 }, try nativeServePlan(.{}, cfg, false, 2048, null));
+    }
+    cfg.architecture = .gemma;
+    try std.testing.expect(longDefaultSingleSlot(.{}, cfg, false, 262144));
+    try std.testing.expect(!longDefaultSingleSlot(.{}, cfg, true, 262144));
+    try std.testing.expect(!longDefaultSingleSlot(.{ .max_parallel = 4, .max_parallel_explicit = true }, cfg, false, 262144));
+    // The 26B MoE serves one slot anyway.
+    cfg.n_experts = 128;
+    try std.testing.expect(!longDefaultSingleSlot(.{}, cfg, false, 262144));
+    cfg.n_experts = 0;
+    // A fitted forward (the Qwen hybrids) keeps its slots.
+    cfg.architecture = .qwen35;
+    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 131072 }, try nativeServePlan(.{}, cfg, false, 131072, null));
 }
 
 test "parseArgs: --parallel marks the slot count as asked for" {
