@@ -4631,8 +4631,127 @@ extern "C" __global__ __launch_bounds__(32) ZINC_LOW_OCCUPANCY void ssm_delta_ne
 }
 #undef ZINC_DN_DOT
 #undef ZINC_DN_UPD
+
+// ssm_delta_net_col_warp with fast_reduce, bit for bit, with each state
+// column in two lanes' registers instead of across a 32-lane warp.
+// col_warp's lane l holds rows l, l+32, l+64, l+96 of the column, forms its
+// share of S.k and S.q with zinc_col_warp_dot4, and an xor butterfly over
+// offsets 16, 8, 4, 2, 1 sums the 32 shares. Here lane c holds the rows of
+// col_warp's even lanes for column c (every even row) and lane c + 16 those
+// of its odd lanes (every odd row). Each forms its 16 shares in col_warp's
+// order, sums them over offsets 16, 8, 4 and 2 in registers, and the two
+// lanes add their sums (offset 1) through v_permlanex16; a + b == b + a, so
+// both lanes hold col_warp's total. The gate multiply, d = b * (v - S.k)
+// and the fused update fmaf(k, d, s) are col_warp's. q and k reach the lanes
+// as in ssm_delta_net_dpp: each lane loads eight of a vector's 128 values
+// and keeps the four of its parity, which DPP row_share broadcasts across
+// its 16-lane row; the next token's inputs load during the current one.
+// grid = (dt_rank, 8), block = 32. Requires d_state == head_v_dim == 128.
+//
+// Row 2j + p of lane parity p is col_warp's lane p + 2u, register m, for
+// j = u + 16m; its q and k come from row lane j >> 2, kept value j & 3.
+#define ZINC_CR_X(J, X) zinc_row_share<((J) >> 2)>(X[(J) & 3])
+#define ZINC_CR_SHARE(U, X)                                                              \
+    zinc_col_warp_dot4(s[U], ZINC_CR_X(U, X), s[(U) + 16], ZINC_CR_X((U) + 16, X),     \
+                       s[(U) + 32], ZINC_CR_X((U) + 32, X), s[(U) + 48], ZINC_CR_X((U) + 48, X))
+#define ZINC_CR_UPD(L)                                                                   \
+    s[4 * L] = fmaf(zinc_row_share<L>(kk[0]), d, s[4 * L]);                            \
+    s[4 * L + 1] = fmaf(zinc_row_share<L>(kk[1]), d, s[4 * L + 1]);                    \
+    s[4 * L + 2] = fmaf(zinc_row_share<L>(kk[2]), d, s[4 * L + 2]);                    \
+    s[4 * L + 3] = fmaf(zinc_row_share<L>(kk[3]), d, s[4 * L + 3]);
+// The 32 shares of one dot product, summed in col_warp's butterfly order.
+#define ZINC_CR_SUM(X, OUT)                                                              \
+    {                                                                                    \
+        const float w0 = ZINC_CR_SHARE(0, X) + ZINC_CR_SHARE(8, X);                    \
+        const float w1 = ZINC_CR_SHARE(1, X) + ZINC_CR_SHARE(9, X);                    \
+        const float w2 = ZINC_CR_SHARE(2, X) + ZINC_CR_SHARE(10, X);                   \
+        const float w3 = ZINC_CR_SHARE(3, X) + ZINC_CR_SHARE(11, X);                   \
+        const float w4 = ZINC_CR_SHARE(4, X) + ZINC_CR_SHARE(12, X);                   \
+        const float w5 = ZINC_CR_SHARE(5, X) + ZINC_CR_SHARE(13, X);                   \
+        const float w6 = ZINC_CR_SHARE(6, X) + ZINC_CR_SHARE(14, X);                   \
+        const float w7 = ZINC_CR_SHARE(7, X) + ZINC_CR_SHARE(15, X);                   \
+        const float z = ((w0 + w4) + (w2 + w6)) + ((w1 + w5) + (w3 + w7));             \
+        OUT = z + zinc_other_row(z);                                                     \
+    }
+extern "C" __global__ __launch_bounds__(32) ZINC_LOW_OCCUPANCY void ssm_delta_net_col_regs(
+    const float* __restrict__ conv_out, const float* __restrict__ gate, const float* __restrict__ beta,
+    float* __restrict__ state, float* __restrict__ out_data, DeltaNetColWarpPush pc)
+{
+    constexpr unsigned D = 128u;
+    const unsigned h = blockIdx.x;
+    const unsigned lane = threadIdx.x;
+    const unsigned par = lane >> 4;
+    const unsigned col = blockIdx.y * 16u + (lane & 15u);
+    const unsigned qk_dim = D * pc.n_group;
+    const unsigned group = (pc.n_group == pc.dt_rank) ? h : (h % pc.n_group);
+    float* srow = state + ((size_t)h * D + col) * D + par;
+
+    float s[64];
+#pragma unroll
+    for (unsigned j = 0; j < 64u; ++j) s[j] = srow[2u * j];
+
+    // This lane's eight values of q and of k: rows 8 * (lane & 15) .. + 7.
+    const unsigned q8 = 2u * (lane & 15u);
+    float4 nqa = make_float4(0.f, 0.f, 0.f, 0.f), nqb = nqa, nka = nqa, nkb = nqa;
+    float nv = 0.0f, ng = 0.0f, nb = 0.0f;
+    if (pc.n_tok > 0u) {
+        const float4* q4 = (const float4*)(conv_out + group * D);
+        const float4* k4 = (const float4*)(conv_out + qk_dim + group * D);
+        nqa = q4[q8]; nqb = q4[q8 + 1u]; nka = k4[q8]; nkb = k4[q8 + 1u];
+        nv = conv_out[2u * qk_dim + h * D + col];
+        ng = gate[h];
+        nb = beta[h];
+    }
+    for (unsigned t = 0; t < pc.n_tok; ++t) {
+        // Rows 8i + p, + 2, + 4, + 6 of lane i of this parity's row.
+        const float qq[4] = {par ? nqa.y : nqa.x, par ? nqa.w : nqa.z, par ? nqb.y : nqb.x, par ? nqb.w : nqb.z};
+        const float kk[4] = {par ? nka.y : nka.x, par ? nka.w : nka.z, par ? nkb.y : nkb.x, par ? nkb.w : nkb.z};
+        const float v = nv, g = ng, b = nb;
+        if (t + 1u < pc.n_tok) {
+            const size_t base = (size_t)(t + 1u) * pc.conv_stride_tok;
+            const float4* q4 = (const float4*)(conv_out + base + group * D);
+            const float4* k4 = (const float4*)(conv_out + base + qk_dim + group * D);
+            nqa = q4[q8]; nqb = q4[q8 + 1u]; nka = k4[q8]; nkb = k4[q8 + 1u];
+            nv = conv_out[base + 2u * qk_dim + h * D + col];
+            const size_t ab = (size_t)(t + 1u) * pc.ab_stride_tok + h;
+            ng = gate[ab];
+            nb = beta[ab];
+        }
+#pragma unroll
+        for (unsigned j = 0; j < 64u; ++j) s[j] *= g;
+        float sk;
+        ZINC_CR_SUM(kk, sk)
+        const float d = b * (v - sk);
+        ZINC_CR_UPD(0)
+        ZINC_CR_UPD(1)
+        ZINC_CR_UPD(2)
+        ZINC_CR_UPD(3)
+        ZINC_CR_UPD(4)
+        ZINC_CR_UPD(5)
+        ZINC_CR_UPD(6)
+        ZINC_CR_UPD(7)
+        ZINC_CR_UPD(8)
+        ZINC_CR_UPD(9)
+        ZINC_CR_UPD(10)
+        ZINC_CR_UPD(11)
+        ZINC_CR_UPD(12)
+        ZINC_CR_UPD(13)
+        ZINC_CR_UPD(14)
+        ZINC_CR_UPD(15)
+        float o;
+        ZINC_CR_SUM(qq, o)
+        if (par == 0u) out_data[(size_t)t * pc.y_stride_tok + h * D + col] = o;
+    }
+#pragma unroll
+    for (unsigned j = 0; j < 64u; ++j) srow[2u * j] = s[j];
+}
+#undef ZINC_CR_X
+#undef ZINC_CR_SHARE
+#undef ZINC_CR_UPD
+#undef ZINC_CR_SUM
 #else
 extern "C" __global__ void ssm_delta_net_dpp() {}
+extern "C" __global__ void ssm_delta_net_col_regs() {}
 #endif
 
 extern "C" __global__ __launch_bounds__(32) void ssm_delta_net_regs1(
