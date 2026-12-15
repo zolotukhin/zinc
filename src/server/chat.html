@@ -2342,6 +2342,14 @@
         );
       }
 
+      // How the server ended a reply, from a choice: a streamed chunk's or a
+      // whole reply's. Null until a chunk carries finish_reason. A loop the
+      // server cut is "stop" with zinc_finish_detail beside it.
+      function choiceFinish(choice) {
+        if (!choice?.finish_reason) return null;
+        return { reason: choice.finish_reason, detail: choice.zinc_finish_detail || '' };
+      }
+
       function completionNotice(state) {
         let hasAnswer = !!state.hasAnswer;
         if (state.errorMessage) {
@@ -2349,6 +2357,23 @@
             kind: 'error',
             title: hasAnswer ? 'Response interrupted' : 'Request failed',
             message: state.errorMessage,
+          };
+        }
+        // The server ended a loop: finish_reason "stop" with zinc_finish_detail.
+        if (state.finishDetail === 'reasoning_loop') {
+          return {
+            kind: 'warn',
+            title: 'Stopped: reasoning loop',
+            message: hasAnswer
+              ? 'The model repeated itself while reasoning, so the server ended the response.'
+              : 'The model repeated itself while reasoning, so the server ended the response before an answer.',
+          };
+        }
+        if (state.finishDetail === 'answer_loop') {
+          return {
+            kind: 'warn',
+            title: 'Stopped: answer loop',
+            message: 'The model started repeating itself, so the server ended the response.',
           };
         }
         if (state.finishReason === 'length') {
@@ -2430,9 +2455,11 @@
         let body = await r.json();
         let choice = body?.choices?.[0];
         let content = choice?.message?.content || '';
+        let finish = choiceFinish(choice);
         return {
           content: stripTrailingArtifacts(stripInlineTransportArtifacts(content)),
-          finishReason: choice?.finish_reason || 'stop',
+          finishReason: finish?.reason || 'stop',
+          finishDetail: finish?.detail || '',
           mtp: normalizeMtpResult(body.mtp),
           contextTokens: reportedContextTokens(body.usage),
         };
@@ -3559,61 +3586,21 @@
         return findInlineStopArtifactStart(text) !== -1;
       }
 
-      function looksLikeRepeatedParagraphLoop(text) {
-        let lines = (text || '')
-          .split(/\n+/u)
-          .map((line) =>
-            line
-              .toLowerCase()
-              .replace(/[^a-z0-9 ]+/gu, ' ')
-              .replace(/\s+/gu, ' ')
-              .trim(),
-          )
-          .filter((line) => line.length >= 80);
-        if (lines.length < 3) return false;
-        let counts = new Map();
-        for (let line of lines) {
-          let key = line.slice(0, 48);
-          if (key.length < 40) continue;
-          let count = (counts.get(key) || 0) + 1;
-          if (count >= 3) return true;
-          counts.set(key, count);
-        }
-        return false;
-      }
-
-      function hasRepeatedPhraseLoop(text) {
-        let s = text || '';
-        if (s.length < 80) return false;
-        // Collect sentence-boundary starts
-        let starts = [0];
-        for (let i = 0; i + 1 < s.length && starts.length < 64; i++) {
-          if (s[i] === '.' && s[i + 1] === ' ') starts.push(i + 2);
-        }
-        for (let start of starts) {
-          if (start + 20 > s.length) continue;
-          for (let plen = 20; plen <= Math.min(60, s.length - start); plen += 5) {
-            let phrase = s.slice(start, start + plen);
-            let count = 1,
-              from = start + plen;
-            while (from + plen <= s.length) {
-              let idx = s.indexOf(phrase, from);
-              if (idx === -1 || idx + plen > s.length) break;
-              count++;
-              if (count >= 3) return true;
-              from = idx + plen;
-            }
-          }
-        }
-        return false;
-      }
-
       function findRestartedAnswerStart(text) {
         let s = text || '';
         if (s.length < 160) return -1;
         let prefixLen = Math.min(s.length, 96);
         if (prefixLen < 48) return -1;
         let prefix = s.slice(0, prefixLen);
+        // As the server's: a first line that comes again right away was asked
+        // for. This must run before the prefix search: in ten copies of one
+        // line the 96-byte prefix does come again at a line start.
+        const firstEnd = s.indexOf('\n');
+        const nextLine = s
+          .slice(firstEnd)
+          .replace(/^[\r\n]+/, '')
+          .split(/\r?\n/, 1)[0];
+        if (firstEnd > 0 && nextLine === s.slice(0, firstEnd)) return -1;
         let searchFrom = prefixLen + 64;
         while (searchFrom + prefixLen <= s.length) {
           let idx = s.indexOf(prefix, searchFrom);
@@ -3938,7 +3925,8 @@
           thinking = false,
           stopped = false,
           draftEntry = null,
-          finishReason = 'stop';
+          finishReason = 'stop',
+          finishDetail = '';
         let selectedModelId = 'zinc';
         let enableThinking = false;
         let supportsThinkingForHistory = false;
@@ -4034,8 +4022,10 @@
                   break stream;
                 }
                 let choice = event.choices?.[0];
-                if (choice?.finish_reason) {
-                  finishReason = choice.finish_reason;
+                let finish = choiceFinish(choice);
+                if (finish) {
+                  finishReason = finish.reason;
+                  finishDetail = finish.detail;
                   sawFinishReason = true;
                 }
                 let c = choice?.delta?.content;
@@ -4131,8 +4121,6 @@
                   }
                   draftEntry.raw = raw;
                   draftEntry.transport = '';
-                  let visibleAnswer =
-                    splitDisplayContent(raw, thinking).answer || stripTrailingArtifacts(raw);
                   scheduleRender(function () {
                     let view = updateLiveAssistant(bbl, raw, thinking, cur);
                     draftEntry.content = view.answer || stripTrailingArtifacts(raw);
@@ -4144,19 +4132,9 @@
                       liveMeta.textContent = tokens + ' tokens · ' + tps + ' tok/s · generating';
                     }
                   });
-                  if (!sawInlineStop && findRestartedAnswerStart(visibleAnswer) !== -1) {
-                    errorMessage = 'Response started repeating itself and was stopped early.';
-                    activeController.abort();
-                    break stream;
-                  }
-                  if (
-                    !sawInlineStop &&
-                    (looksLikeRepeatedParagraphLoop(visibleAnswer) || hasRepeatedPhraseLoop(raw))
-                  ) {
-                    errorMessage = 'Response started looping and was stopped early.';
-                    activeController.abort();
-                    break stream;
-                  }
+                  // Loops are the server's to end (zinc_finish_detail): it
+                  // keeps output a request asked to repeat, which a check here
+                  // would cut.
                   if (sawInlineStop) {
                     finishReason = 'stop';
                     sawFinishReason = true;
@@ -4215,6 +4193,7 @@
               cleanAnswer = finalView.answer;
               finalRendered = assistantHtmlFromRaw(raw, false);
               finishReason = recovered.finishReason || 'stop';
+              finishDetail = recovered.finishDetail || '';
               sawFinishReason = true;
               missingFinishReason = false;
               hadOutput = !!stripTrailingArtifacts(raw).trim();
@@ -4242,6 +4221,7 @@
           : completionNotice({
               hasAnswer: !!cleanAnswer,
               finishReason,
+              finishDetail,
               errorMessage,
               missingFinishReason,
               showReasoning: finalView.showReasoning,
@@ -4360,6 +4340,7 @@
             completionNotice({
               hasAnswer: false,
               finishReason,
+              finishDetail,
               errorMessage,
               missingFinishReason,
               showReasoning: false,

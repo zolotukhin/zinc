@@ -17,6 +17,7 @@ const memory_plan = @import("../gpu/memory_plan.zig");
 const tool_format = @import("tool_format.zig");
 const session_reuse_policy = @import("session_reuse_policy.zig");
 const raw_completion_stream = @import("raw_completion_stream.zig");
+const loop_detect = @import("loop_detect.zig");
 const host_memory = @import("host_memory.zig");
 
 const log = std.log.scoped(.routes);
@@ -2416,88 +2417,68 @@ fn trimUnexpectedThinkingTail(text: []const u8) []const u8 {
     return text;
 }
 
-/// Detect a repeated phrase appearing 3+ times in text.
-/// Picks candidate phrases from sentence-boundary positions (after ". ")
-/// and checks if they repeat 3+ times. Returns the index of the first repeat region.
-fn findRepeatedPhraseLoop(text: []const u8) ?usize {
-    if (text.len < 80) return null;
-    // Collect candidate start positions: after ". " or start of text
-    var starts: [64]usize = undefined;
-    var n_starts: usize = 0;
-    starts[0] = 0;
-    n_starts = 1;
-    var si: usize = 0;
-    while (si + 1 < text.len and n_starts < starts.len) : (si += 1) {
-        if (text[si] == '.' and text[si + 1] == ' ') {
-            starts[n_starts] = si + 2;
-            n_starts += 1;
-        }
-    }
-    // For each candidate start, try phrase lengths 20..60
-    for (starts[0..n_starts]) |start| {
-        if (start + 20 > text.len) continue;
-        var plen: usize = 20;
-        while (plen <= @min(60, text.len - start)) : (plen += 5) {
-            const phrase = text[start .. start + plen];
-            var count: usize = 1;
-            var search_from = start + plen;
-            var second_pos: usize = 0;
-            while (search_from + plen <= text.len) {
-                if (std.mem.indexOf(u8, text[search_from..], phrase)) |rel| {
-                    count += 1;
-                    if (count == 2) second_pos = search_from + rel;
-                    if (count >= 3) return second_pos;
-                    search_from = search_from + rel + plen;
-                } else break;
-            }
-        }
-    }
-    return null;
+/// Why a chat generation ended early, beyond its finish_reason: a loop the
+/// server cut in the open reasoning or in the visible answer. Reported as the
+/// choice's `zinc_finish_detail`.
+pub const FinishDetail = enum { reasoning_loop, answer_loop };
+
+/// Where a chat generation stops, and why when it is a loop.
+const ChatStop = struct {
+    index: usize,
+    detail: ?FinishDetail = null,
+    loop: ?loop_detect.Loop = null,
+};
+
+fn earlierStop(current: ?ChatStop, candidate: ChatStop) ChatStop {
+    return if (current) |c| (if (candidate.index < c.index) candidate else c) else candidate;
 }
 
-/// Bytes of still-open reasoning scanned for a tight repetition loop. Planning
-/// text restates facts in its outline and draft far apart; a degenerate loop
-/// repeats inside a short window.
-const open_reasoning_loop_window: usize = 600;
-
-fn findStreamingStopStart(text: []const u8, stop_strs: []const []const u8, thinking_enabled: bool) ?usize {
-    var first: ?usize = findFirstStop(text, stop_strs);
-    if (findUnexpectedThinkingTailStart(text)) |idx| {
-        if (first == null or idx < first.?) first = idx;
-    }
-    // The leaked-reasoning and repetition heuristics judge the visible answer.
-    // With thinking enabled the reasoning plans, drafts and is then restated by
-    // the answer, so a phrase seen in the facts, the draft and the answer is not
-    // a loop; scanning the whole text stopped Qwen 3.6 35B-A3B mid-answer and
-    // cut the response back into its reasoning.
+fn findStreamingStop(text: []const u8, stop_strs: []const []const u8, thinking_enabled: bool) ?ChatStop {
+    var first: ?ChatStop = if (findFirstStop(text, stop_strs)) |idx| ChatStop{ .index = idx } else null;
+    if (findUnexpectedThinkingTailStart(text)) |idx| first = earlierStop(first, .{ .index = idx });
+    // The leaked-reasoning and loop checks judge the visible answer. With
+    // thinking enabled the reasoning plans, drafts and is then restated by the
+    // answer, so only the text after </think> is the answer.
     const answer_start: ?usize = if (!thinking_enabled)
         0
     else if (std.mem.lastIndexOf(u8, text, "</think>")) |close|
         close + "</think>".len
     else
         null;
+    // The server calls this after every token, so `loop_detect.find` runs on
+    // the hot decode path. It reads at most the last 4 KiB. Measured in a
+    // ReleaseFast micro-benchmark on an Apple M-series core, streaming in
+    // 4-byte steps: on the 37 real excerpts of loop_corpus.json about 1 us
+    // per call on average (p99 5 us, max 8 us); on adversarial text built to
+    // make copies match deep (a letter run or "abab" broken just short of a
+    // loop, 8 KiB of '=', all-distinct short lines), at most 11 us. Against
+    // 10 ms per token at 100 tok/s that is 0.01% typical and 0.1% at worst.
     if (answer_start) |start| {
         const answer = text[start..];
-        if (findLeakedReasoningStart(answer)) |rel| {
-            if (first == null or start + rel < first.?) first = start + rel;
+        if (findLeakedReasoningStart(answer)) |rel| first = earlierStop(first, .{ .index = start + rel });
+        if (loop_detect.find(answer, loop_detect.answer)) |loop| {
+            first = earlierStop(first, .{ .index = start + loop.cut, .detail = .answer_loop, .loop = loop });
         }
-        if (findRepeatedPhraseLoop(answer)) |rel| {
-            if (first == null or start + rel < first.?) first = start + rel;
-        }
-    } else {
-        // Reasoning still open: only a tight loop in its most recent text stops it.
-        const window_start = text.len -| open_reasoning_loop_window;
-        if (findRepeatedPhraseLoop(text[window_start..])) |rel| {
-            if (first == null or window_start + rel < first.?) first = window_start + rel;
-        }
+    } else if (loop_detect.find(text, loop_detect.reasoning)) |loop| {
+        // Reasoning still open: only repetition at its end stops it.
+        first = earlierStop(first, .{ .index = loop.cut, .detail = .reasoning_loop, .loop = loop });
     }
     return first;
 }
 
-fn findChatGenerationStopStart(text: []const u8, stop_strs: []const []const u8, thinking_enabled: bool, tools_active: bool) ?usize {
+fn findStreamingStopStart(text: []const u8, stop_strs: []const []const u8, thinking_enabled: bool) ?usize {
+    return if (findStreamingStop(text, stop_strs, thinking_enabled)) |stop| stop.index else null;
+}
+
+fn findChatGenerationStop(text: []const u8, stop_strs: []const []const u8, thinking_enabled: bool, tools_active: bool) ?ChatStop {
     // Source code and repeated tool envelopes are not prose loops. Preserve
     // their bytes while still honoring explicit chat/client stop sequences.
-    return if (tools_active) findFirstStop(text, stop_strs) else findStreamingStopStart(text, stop_strs, thinking_enabled);
+    if (tools_active) return if (findFirstStop(text, stop_strs)) |idx| ChatStop{ .index = idx } else null;
+    return findStreamingStop(text, stop_strs, thinking_enabled);
+}
+
+fn findChatGenerationStopStart(text: []const u8, stop_strs: []const []const u8, thinking_enabled: bool, tools_active: bool) ?usize {
+    return if (findChatGenerationStop(text, stop_strs, thinking_enabled, tools_active)) |stop| stop.index else null;
 }
 
 fn extractHarmonyMessage(text: []const u8, prefix: []const u8) []const u8 {
@@ -2707,11 +2688,27 @@ fn sanitizeStreamingThinkingOutput(text: []const u8, buf: []u8) ![]const u8 {
     return buf[0..pos];
 }
 
+/// Where a model that restarted its answer wrote its opening again: the first
+/// 96 bytes, found again at the start of a line. An answer whose first line
+/// comes again right away (blank lines aside) was asked to repeat it, such as
+/// one line ten times, and is not trimmed; a block of several lines asked for
+/// more than once still is, to its first copy.
 fn findRestartedAnswerStart(text: []const u8) ?usize {
     if (text.len < 160) return null;
     const prefix_len: usize = @min(text.len, @as(usize, 96));
     if (prefix_len < 48) return null;
     const prefix = text[0..prefix_len];
+    // The exemption has to come before the prefix search, not after it fails:
+    // in one line asked for ten times, the 96-byte prefix does come again at a
+    // line start, so the search alone would trim the answer to its first copy.
+    // It costs a restarted answer whose first line was written twice in a row
+    // its trim; the loop check still ends such an answer if it keeps going.
+    if (std.mem.indexOfScalar(u8, text, '\n')) |first_end| {
+        const rest = std.mem.trimStart(u8, text[first_end..], "\r\n");
+        const line = text[0..first_end];
+        if (line.len > 0 and std.mem.startsWith(u8, rest, line) and
+            (rest.len == line.len or rest[line.len] == '\n' or rest[line.len] == '\r')) return null;
+    }
     var search_from: usize = prefix_len + @as(usize, 64);
     while (search_from + prefix_len <= text.len) {
         const idx = std.mem.indexOfPos(u8, text, search_from, prefix) orelse return null;
@@ -3104,8 +3101,29 @@ fn ensureRequestedModelActive(
     return true;
 }
 
-fn findModelChatStopStart(is_inkling: bool, text: []const u8, stops: []const []const u8, thinking: bool, tools_active: bool) ?usize {
-    return if (is_inkling) findFirstStop(text, stops) else findChatGenerationStopStart(text, stops, thinking, tools_active);
+fn findModelChatStop(is_inkling: bool, text: []const u8, stops: []const []const u8, thinking: bool, tools_active: bool) ?ChatStop {
+    // Inkling 2 Mini writes a series of channel messages (`<|message_model|>`
+    // `<|content_thinking|>` ... `<|end_message|>`); its raw text needs a check
+    // that judges only the open message, by its channel, which the follow-up
+    // to this change adds on both servers. Until then only explicit stops end
+    // it, and a loop runs to max_tokens, in the chat UI too, now that the UI
+    // does not check by itself.
+    if (is_inkling) return if (findFirstStop(text, stops)) |idx| ChatStop{ .index = idx } else null;
+    return findChatGenerationStop(text, stops, thinking, tools_active);
+}
+
+/// Log a loop the server cut, so an operator sees why a reply ended early.
+fn logLoopStop(req_id: []const u8, stop: ChatStop, generated: usize) void {
+    const detail = stop.detail orelse return;
+    const loop = stop.loop orelse return;
+    switch (loop.kind) {
+        .exact, .numbered => log.warn("{s}: {s} after {d} generated tokens: a {d}-byte block repeated back to back ({s}); generation ended", .{
+            req_id, @tagName(detail), generated, loop.period, @tagName(loop.kind),
+        }),
+        .lines => log.warn("{s}: {s} after {d} generated tokens: the last {d} bytes were mostly lines already written; generation ended", .{
+            req_id, @tagName(detail), generated, loop.period,
+        }),
+    }
 }
 
 fn handleChatCompletions(
@@ -3596,6 +3614,7 @@ fn handleChatCompletions(
         var structured_stream_buf: [32768]u8 = undefined;
         var stopped = false;
         var finish_reason: FinishReason = if (max_tokens == 0 and parsed.max_tokens > 0) .length else .stop;
+        var finish_detail: ?FinishDetail = null;
 
         // Streaming tool-call detector. The detector is allocated unconditionally
         // (so deinit always works) but `tools_active` short-circuits the per-chunk
@@ -3693,7 +3712,10 @@ fn handleChatCompletions(
                 }
 
                 // Check for explicit chat stops, reopened think blocks, and leaked prompt-analysis tails.
-                if (findModelChatStopStart(is_inkling, gen_text_buf[0..gen_text_len], stop_strs, thinking_enabled, tools_active)) |stop_idx| {
+                if (findModelChatStop(is_inkling, gen_text_buf[0..gen_text_len], stop_strs, thinking_enabled, tools_active)) |stop| {
+                    const stop_idx = stop.index;
+                    finish_detail = stop.detail;
+                    logLoopStop(req_id, stop, generated + 1);
                     gen_text_len = stop_idx;
                     const pending_start = @min(sent_text_len, gen_text_len);
                     const pending_text = gen_text_buf[pending_start..gen_text_len];
@@ -3861,7 +3883,7 @@ fn handleChatCompletions(
         }
         {
             var chunk_buf: [1024]u8 = undefined;
-            const chunk = formatStreamingFinishChunk(&chunk_buf, req_id, ts, model_name, finish_reason, prompt_tokens.len, generated) catch return;
+            const chunk = formatStreamingFinishChunk(&chunk_buf, req_id, ts, model_name, finish_reason, finish_detail, prompt_tokens.len, generated) catch return;
             conn.writeSseEvent(chunk) catch return;
         }
 
@@ -3888,6 +3910,7 @@ fn handleChatCompletions(
             }
         }.check;
         var finish_reason: FinishReason = if (max_tokens == 0 and parsed.max_tokens > 0) .length else .stop;
+        var finish_detail: ?FinishDetail = null;
         const decode_start_ns = host_io.nanoTimestamp();
         if (max_tokens > 0) {
             var prev = runtime.sample(engine, &state, sampling, random);
@@ -3905,8 +3928,10 @@ fn handleChatCompletions(
                 }
                 text_buf.appendSlice(allocator, tok_utf8) catch break;
                 ns_gen += 1;
-                const hit = if (findModelChatStopStart(is_inkling, text_buf.items, stop_strs, thinking_enabled, tools_active)) |pos| blk: {
-                    text_buf.shrinkRetainingCapacity(pos);
+                const hit = if (findModelChatStop(is_inkling, text_buf.items, stop_strs, thinking_enabled, tools_active)) |stop| blk: {
+                    text_buf.shrinkRetainingCapacity(stop.index);
+                    finish_detail = stop.detail;
+                    logLoopStop(req_id, stop, ns_gen);
                     break :blk true;
                 } else false;
                 if (hit) break;
@@ -3917,7 +3942,7 @@ fn handleChatCompletions(
                 server_state.setActiveContextTokens(state.position);
                 state.generated_tokens.append(allocator, prev) catch {};
             }
-            if (!nsIsEog(tokenizer, prev) and ns_gen >= max_tokens and findModelChatStopStart(is_inkling, text_buf.items, stop_strs, thinking_enabled, tools_active) == null) {
+            if (!nsIsEog(tokenizer, prev) and ns_gen >= max_tokens and findModelChatStop(is_inkling, text_buf.items, stop_strs, thinking_enabled, tools_active) == null) {
                 finish_reason = .length;
             }
         }
@@ -3984,8 +4009,8 @@ fn handleChatCompletions(
                 , .{ tc.id, tc.name, args_esc });
             }
             try wb.print(allocator,
-                \\]}},"finish_reason":"{s}"}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
-            , .{ @tagName(finish_reason), prompt_tokens.len, ns_gen, prompt_tokens.len + ns_gen });
+                \\]}},"finish_reason":"{s}"{s}}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
+            , .{ @tagName(finish_reason), finishDetailField(finish_detail), prompt_tokens.len, ns_gen, prompt_tokens.len + ns_gen });
             try conn.sendJson(200, wb.items);
         } else {
             const response_content = if (forced_tool_name != null) parsed_output.text_content else response_text;
@@ -3994,11 +4019,11 @@ fn handleChatCompletions(
             var wb: std.ArrayList(u8) = .empty;
             defer wb.deinit(allocator);
             try wb.print(allocator,
-                \\{{"id":"{s}","object":"chat.completion","created":{d},"model":"{s}","choices":[{{"index":0,"message":{{"role":"assistant","content":"{s}"}},"finish_reason":"{s}"}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
+                \\{{"id":"{s}","object":"chat.completion","created":{d},"model":"{s}","choices":[{{"index":0,"message":{{"role":"assistant","content":"{s}"}},"finish_reason":"{s}"{s}}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
             , .{
-                req_id,       ts,                         model_name,
-                escaped_text, @tagName(finish_reason),    prompt_tokens.len,
-                ns_gen,       prompt_tokens.len + ns_gen,
+                req_id,            ts,                      model_name,
+                escaped_text,      @tagName(finish_reason), finishDetailField(finish_detail),
+                prompt_tokens.len, ns_gen,                  prompt_tokens.len + ns_gen,
             });
             try conn.sendJson(200, wb.items);
         }
@@ -4658,19 +4683,43 @@ fn formatStreamingFinishChunk(
     ts: i64,
     model_name: []const u8,
     finish_reason: FinishReason,
+    finish_detail: ?FinishDetail,
     prompt_tokens: usize,
     completion_tokens: usize,
 ) ![]const u8 {
     return std.fmt.bufPrint(buf,
-        \\{{"id":"{s}","object":"chat.completion.chunk","created":{d},"model":"{s}","choices":[{{"index":0,"delta":{{}},"finish_reason":"{s}"}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
-    , .{ req_id, ts, model_name, @tagName(finish_reason), prompt_tokens, completion_tokens, prompt_tokens + completion_tokens });
+        \\{{"id":"{s}","object":"chat.completion.chunk","created":{d},"model":"{s}","choices":[{{"index":0,"delta":{{}},"finish_reason":"{s}"{s}}}],"usage":{{"prompt_tokens":{d},"completion_tokens":{d},"total_tokens":{d}}}}}
+    , .{ req_id, ts, model_name, @tagName(finish_reason), finishDetailField(finish_detail), prompt_tokens, completion_tokens, prompt_tokens + completion_tokens });
+}
+
+/// The `zinc_finish_detail` member of a choice, with its leading comma, or
+/// nothing when generation ended without a cut loop.
+fn finishDetailField(detail: ?FinishDetail) []const u8 {
+    return if (detail) |d| switch (d) {
+        .reasoning_loop => ",\"zinc_finish_detail\":\"reasoning_loop\"",
+        .answer_loop => ",\"zinc_finish_detail\":\"answer_loop\"",
+    } else "";
+}
+
+test "a cut loop is reported as zinc_finish_detail beside finish_reason stop" {
+    var buf: [1024]u8 = undefined;
+    for ([_]FinishDetail{ .reasoning_loop, .answer_loop }) |detail| {
+        const chunk = try formatStreamingFinishChunk(&buf, "chatcmpl-test", 123, "model", .stop, detail, 10, 5);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, chunk, .{});
+        defer parsed.deinit();
+        const choice = parsed.value.object.get("choices").?.array.items[0].object;
+        try std.testing.expectEqualStrings("stop", choice.get("finish_reason").?.string);
+        try std.testing.expectEqualStrings(@tagName(detail), choice.get("zinc_finish_detail").?.string);
+    }
+    const plain = try formatStreamingFinishChunk(&buf, "chatcmpl-test", 123, "model", .stop, null, 10, 5);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "zinc_finish_detail") == null);
 }
 
 test "streaming finish reports usage for every terminal reason including an exhausted context" {
     var buf: [1024]u8 = undefined;
     for ([_]FinishReason{ .stop, .length, .tool_calls }) |reason| {
         for ([_]usize{ 0, 1, 2048 }) |generated| {
-            const chunk = try formatStreamingFinishChunk(&buf, "chatcmpl-test", 123, "model", reason, 16000, generated);
+            const chunk = try formatStreamingFinishChunk(&buf, "chatcmpl-test", 123, "model", reason, null, 16000, generated);
             const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, chunk, .{});
             defer parsed.deinit();
             const usage = parsed.value.object.get("usage").?.object;
@@ -5483,6 +5532,22 @@ test "findStreamingStopStart detects leaked prompt-analysis tail" {
         "<think>\nThinking Process:\n1. Analyze the Request:\n" ++
         "    *   Current State: The assistant has already provided a response in the few-shot example.";
     try std.testing.expect(findStreamingStopStart(raw, chat_stop_strs[0..], false) != null);
+}
+
+test "trimRestartedAnswer keeps a line the request asked for again" {
+    const line = "The loop detector must leave legitimate answers alone.";
+    var buf: [1024]u8 = undefined;
+    for ([_][]const u8{ "\n", "\n\n" }) |sep| {
+        var len: usize = 0;
+        for (0..10) |i| {
+            if (i > 0) len += (try std.fmt.bufPrint(buf[len..], "{s}", .{sep})).len;
+            len += (try std.fmt.bufPrint(buf[len..], "{s}", .{line})).len;
+        }
+        try std.testing.expectEqualStrings(buf[0..len], trimRestartedAnswer(buf[0..len]));
+    }
+    const long = "A line longer than the restart check's window of ninety-six bytes, asked for three times by the user.";
+    const three = long ++ "\n" ++ long ++ "\n" ++ long;
+    try std.testing.expectEqualStrings(three, trimRestartedAnswer(three));
 }
 
 test "trimRestartedAnswer strips duplicated restart from opening paragraph" {
@@ -6697,12 +6762,18 @@ test "disabled-thinking streams preserve a write argument larger than four KiB" 
 }
 
 test "tool generation preserves repeated call envelopes while honoring explicit stops" {
-    const call = "<tool_call>\n<function=read>\n<parameter=filePath>source.zig</parameter>\n</function>\n</tool_call>";
-    const input = "Read the files. " ++ call ++ "\n" ++ call ++ "\n" ++ call;
+    const call = "<tool_call>\n<function=read>\n<parameter=filePath>source.zig</parameter>\n</function>\n</tool_call>\n";
+    // Enough copies back to back to be a loop in an answer outside a tool request.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(std.testing.allocator);
+    try text.appendSlice(std.testing.allocator, "Read the files. ");
+    for (0..30) |_| try text.appendSlice(std.testing.allocator, call);
+    const input = text.items;
     try std.testing.expect(findStreamingStopStart(input, &.{}, false) != null);
     try std.testing.expect(findChatGenerationStopStart(input, &.{}, false, false) != null);
     try std.testing.expectEqual(@as(?usize, null), findChatGenerationStopStart(input, &.{}, false, true));
-    try std.testing.expectEqual(@as(?usize, input.len), findChatGenerationStopStart(input ++ "STOP", &.{"STOP"}, false, true));
+    try text.appendSlice(std.testing.allocator, "STOP");
+    try std.testing.expectEqual(@as(?usize, input.len), findChatGenerationStopStart(text.items, &.{"STOP"}, false, true));
 }
 
 test "stripThinkingForDisabledResponse promotes think-only answer when no final answer arrived" {
@@ -6972,14 +7043,103 @@ test "findFirstStop detects endoftext marker" {
     try std.testing.expectEqual(@as(?usize, 5), findFirstStop(text, chat_stop_strs[0..]));
 }
 
-test "findRepeatedPhraseLoop detects sentence-level repetition" {
-    const looping = "I should cover the main types. I should also mention type safety. I should also mention type safety. I should also mention type safety. I should also mention type safety.";
-    try std.testing.expect(findRepeatedPhraseLoop(looping) != null);
+/// Generate `prefix` and then `unit` again and again, checking for a stop after
+/// each copy as the server does after each token; the stop, if one came
+/// within `max_copies`. `text` holds what was generated.
+fn streamCopiesUntilStop(text: *std.ArrayList(u8), prefix: []const u8, unit: []const u8, max_copies: usize, thinking: bool) !?ChatStop {
+    try text.appendSlice(std.testing.allocator, prefix);
+    for (0..max_copies) |_| {
+        try text.appendSlice(std.testing.allocator, unit);
+        if (findStreamingStop(text.items, chat_stop_strs[0..], thinking)) |stop| return stop;
+    }
+    return null;
 }
 
-test "findRepeatedPhraseLoop returns null for normal text" {
+test "an answer loop is cut once it runs past what a request could ask for" {
+    const sentence = "I should also mention type safety. ";
+    const looping = "I should cover the main types. " ++ sentence ++ sentence ++ sentence ++ sentence;
+    // Four copies are kept, in an answer and in open reasoning.
+    for ([_]bool{ false, true }) |thinking| {
+        try std.testing.expectEqual(@as(?ChatStop, null), findStreamingStop(looping, chat_stop_strs[0..], thinking));
+    }
+    // Without end, both are cut after 2 KiB of copies, and one copy remains.
+    for ([_]bool{ false, true }, [_]FinishDetail{ .answer_loop, .reasoning_loop }) |thinking, detail| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(std.testing.allocator);
+        const stop = (try streamCopiesUntilStop(&text, "I should cover the main types. ", sentence, 200, thinking)) orelse return error.TestExpectedStop;
+        try std.testing.expectEqual(@as(?FinishDetail, detail), stop.detail);
+        try std.testing.expect(text.items.len >= 2048);
+        try std.testing.expectEqualStrings("I should cover the main types. " ++ sentence, text.items[0..stop.index]);
+    }
     const normal = "Zig is a systems programming language. It features manual memory management. It compiles to native code.";
-    try std.testing.expect(findRepeatedPhraseLoop(normal) == null);
+    try std.testing.expectEqual(@as(?ChatStop, null), findStreamingStop(normal, chat_stop_strs[0..], false));
+}
+
+test "findStreamingStop reports whichever comes first: a stop string, leaked reasoning or a loop" {
+    const allocator = std.testing.allocator;
+    const stops = [_][]const u8{"<STOP>"};
+    // A numbered loop in open reasoning: copy n says "Step n", so a stop
+    // string can sit in the copies after the cut and nowhere before it.
+    var steps: std.ArrayList(u8) = .empty;
+    defer steps.deinit(allocator);
+    for (1..41) |n| try steps.print(allocator, "Step {d}: check the cache and the queue once more.\nThen read the logs.\n", .{n});
+    const loop = loop_detect.find(steps.items, loop_detect.reasoning) orelse return error.TestExpectedLoop;
+    try std.testing.expectEqual(loop_detect.Loop.Kind.numbered, loop.kind);
+    const late = std.mem.indexOf(u8, steps.items, "Step 40:").?;
+    const early = std.mem.indexOf(u8, steps.items, "Step 2:").?;
+    try std.testing.expect(early < loop.cut and loop.cut < late);
+    // The loop's cut comes before the stop string: the loop is reported.
+    const after = findStreamingStop(steps.items, &.{"Step 40:"}, true) orelse return error.TestExpectedStop;
+    try std.testing.expectEqual(loop.cut, after.index);
+    try std.testing.expectEqual(@as(?FinishDetail, .reasoning_loop), after.detail);
+    // The stop string comes first: it ends the reply, with no detail.
+    const before = findStreamingStop(steps.items, &.{"Step 2:"}, true) orelse return error.TestExpectedStop;
+    try std.testing.expectEqual(early, before.index);
+    try std.testing.expectEqual(@as(?FinishDetail, null), before.detail);
+
+    // In the answer, as the server streams it: whichever is generated first.
+    const line = "The loop detector must leave legitimate answers alone.\n";
+    // The intro ends unlike the line, so the loop cannot start inside it.
+    const intro = "Here is the answer you asked for, written out in full below: ";
+    const leaked = "\n\nThe user is asking for the same line again, so I will write it.\n";
+    for ([_][]const u8{ "<STOP>", leaked }) |marker| {
+        // Before the loop: the marker's cut, no detail.
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(allocator);
+        const first = (try streamUntilStop(&text, &.{ intro, marker }, line, 100, &stops)) orelse return error.TestExpectedStop;
+        try std.testing.expectEqual(intro.len, first.index);
+        try std.testing.expectEqual(@as(?FinishDetail, null), first.detail);
+        // After the loop: the loop is found first; its cut keeps one copy.
+        text.clearRetainingCapacity();
+        const loop_first = (try streamUntilStop(&text, &.{intro}, line, 100, &stops)) orelse return error.TestExpectedStop;
+        try std.testing.expectEqual(@as(?FinishDetail, .answer_loop), loop_first.detail);
+        try std.testing.expectEqual(intro.len + line.len, loop_first.index);
+    }
+}
+
+/// Generate the `prefix` pieces and then `unit` again and again, a byte at a
+/// time, checking for a stop after each as the server does after each token.
+fn streamUntilStop(text: *std.ArrayList(u8), prefix: []const []const u8, unit: []const u8, max_copies: usize, stops: []const []const u8) !?ChatStop {
+    for (prefix) |piece| for (piece) |c| {
+        try text.append(std.testing.allocator, c);
+        if (findStreamingStop(text.items, stops, false)) |stop| return stop;
+    };
+    for (0..max_copies) |_| for (unit) |c| {
+        try text.append(std.testing.allocator, c);
+        if (findStreamingStop(text.items, stops, false)) |stop| return stop;
+    };
+    return null;
+}
+
+test "open reasoning that names one path three times is not a loop" {
+    // Qwen4 reasoning from the SWE-bench eval. The phrase check this replaced
+    // cut 411 of 2,648 such segments, every one legitimate, and ended those
+    // turns before they reached an answer.
+    const reasoning = "The transforms live in `astropy/coordinates/builtin_frames/intermediate_rotation_transforms.py`. " ++
+        "Let me recall the file `astropy/coordinates/builtin_frames/utils.py` for the helpers, and then " ++
+        "`astropy/coordinates/builtin_frames/altaz.py` for the frame itself. The ITRS position has to be moved " ++
+        "to the observed frame's location and obstime before the rotation applies.";
+    try std.testing.expectEqual(@as(?ChatStop, null), findStreamingStop(reasoning, chat_stop_strs[0..], true));
 }
 
 test "startsWithLeakedReasoning detects meta-commentary at start" {
@@ -6994,22 +7154,23 @@ test "findStreamingStopStart does not treat an answer restating its reasoning as
     const sentence = "Zig is a general-purpose programming language";
     const text = sentence ++ ". " ++ sentence ++ " designed for clarity.</think>\n\n" ++
         sentence ++ " with manual memory management. It compiles to native code.";
-    // Scanning the whole text sees the phrase three times and would cut the
-    // response back into the reasoning.
-    try std.testing.expect(findRepeatedPhraseLoop(text) != null);
     try std.testing.expect(findStreamingStopStart(text, chat_stop_strs[0..], true) == null);
 }
 
 test "findStreamingStopStart still stops a looping answer after the reasoning" {
     const reasoning = "Plan the answer.</think>\n\n";
-    const looping = "I should cover the main types. I should also mention type safety. I should also mention type safety. I should also mention type safety. I should also mention type safety.";
-    const idx = findStreamingStopStart(reasoning ++ looping, chat_stop_strs[0..], true) orelse return error.TestExpectedStop;
-    try std.testing.expect(idx > reasoning.len);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(std.testing.allocator);
+    const stop = (try streamCopiesUntilStop(&text, reasoning ++ "I should cover the main types. ", "I should also mention type safety. ", 200, true)) orelse return error.TestExpectedStop;
+    try std.testing.expect(stop.index > reasoning.len);
+    try std.testing.expectEqual(@as(?FinishDetail, .answer_loop), stop.detail);
 }
 
 test "findStreamingStopStart stops a tight loop in open reasoning but not distant restatements" {
-    const tight = "Let me think. I should also mention type safety. I should also mention type safety. I should also mention type safety. I should also mention type safety.";
-    try std.testing.expect(findStreamingStopStart(tight, chat_stop_strs[0..], true) != null);
+    var tight: std.ArrayList(u8) = .empty;
+    defer tight.deinit(std.testing.allocator);
+    const stop = (try streamCopiesUntilStop(&tight, "Let me think. ", "I should also mention type safety. ", 100, true)) orelse return error.TestExpectedStop;
+    try std.testing.expectEqual(@as(?FinishDetail, .reasoning_loop), stop.detail);
 
     // Natural, non-repeating prose between restatements: a run of identical
     // characters would itself be a loop.

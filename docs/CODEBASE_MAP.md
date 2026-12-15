@@ -37,6 +37,7 @@ src/
 │   └── managed.zig              # Managed model download, install, activation
 ├── server/
 │   ├── routes.zig               # OpenAI-compatible API, streaming, stop detection
+│   ├── loop_detect.zig          # Detects a generation loop that chat requests end on
 │   ├── chat.html                # Built-in chat UI (embedded at compile time)
 │   ├── http.zig                 # HTTP server and connection handling
 │   ├── model_manager.zig        # Hot model switching and catalog view
