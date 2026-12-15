@@ -8,6 +8,7 @@
 #include "cuda_shim.h"
 
 #include <hip/hip_runtime_api.h>
+#include <hip/hip_ext.h>
 #include <hip/hiprtc.h>
 #include <hipblas/hipblas.h>
 
@@ -506,12 +507,11 @@ CudaCmd* cuda_begin_command(CudaCtx* ctx) {
     return cmd;
 }
 
-void cuda_dispatch(CudaCmd* cmd, CudaPipe* pipe,
-                   const uint32_t grid[3], const uint32_t block[3],
-                   CudaBuf** bufs, uint32_t n_bufs,
-                   const void* push_data, size_t push_size,
-                   uint32_t shared_bytes) {
-    (void)push_size;
+static void dispatch_launch(CudaCmd* cmd, CudaPipe* pipe,
+                            const uint32_t grid[3], const uint32_t block[3],
+                            CudaBuf** bufs, uint32_t n_bufs,
+                            const void* push_data, uint32_t shared_bytes,
+                            int unordered) {
     if (!cmd || !pipe || n_bufs > MAX_DISPATCH_BUFS) {
         set_err("cuda_dispatch", "invalid dispatch");
         if (cmd) cmd->ctx->execution_failed = 1;
@@ -540,11 +540,19 @@ void cuda_dispatch(CudaCmd* cmd, CudaPipe* pipe,
     if (time_kernel && hipEventCreate(&start) == hipSuccess && hipEventCreate(&stop) == hipSuccess)
         hipEventRecord(start, cmd->stream);
 
-    const hipError_t launch_result = hipModuleLaunchKernel(pipe->fn,
+    // hipExtAnyOrderLaunch clears the dispatch packet's barrier bit, so the
+    // kernel may start while the launches since the last ordered one still
+    // run. Global sizes are in work-items.
+    const hipError_t launch_result = unordered
+        ? hipExtModuleLaunchKernel(pipe->fn,
+                                   grid[0] * block[0], grid[1] * block[1], grid[2] * block[2],
+                                   block[0], block[1], block[2],
+                                   shared_bytes, cmd->stream, args, NULL, NULL, NULL, hipExtAnyOrderLaunch)
+        : hipModuleLaunchKernel(pipe->fn,
                                 grid[0], grid[1], grid[2],
                                 block[0], block[1], block[2],
                                 shared_bytes, cmd->stream, args, NULL);
-    if (!execution_ok(cmd->ctx, launch_result, "hipModuleLaunchKernel")) {
+    if (!execution_ok(cmd->ctx, launch_result, unordered ? "hipExtModuleLaunchKernel" : "hipModuleLaunchKernel")) {
         fprintf(stderr, "[rocm_shim] kernel=%s grid=%u,%u,%u block=%u,%u,%u shared=%u\n",
                 pipe->name ? pipe->name : "unknown", grid[0], grid[1], grid[2],
                 block[0], block[1], block[2], shared_bytes);
@@ -560,6 +568,28 @@ void cuda_dispatch(CudaCmd* cmd, CudaPipe* pipe,
     }
     if (start) hipEventDestroy(start);
     if (stop) hipEventDestroy(stop);
+}
+
+void cuda_dispatch(CudaCmd* cmd, CudaPipe* pipe,
+                   const uint32_t grid[3], const uint32_t block[3],
+                   CudaBuf** bufs, uint32_t n_bufs,
+                   const void* push_data, size_t push_size,
+                   uint32_t shared_bytes) {
+    (void)push_size;
+    dispatch_launch(cmd, pipe, grid, block, bufs, n_bufs, push_data, shared_bytes, 0);
+}
+
+void rocm_dispatch_unordered(CudaCmd* cmd, CudaPipe* pipe,
+                             const uint32_t grid[3], const uint32_t block[3],
+                             CudaBuf** bufs, uint32_t n_bufs,
+                             const void* push_data, size_t push_size,
+                             uint32_t shared_bytes) {
+    (void)push_size;
+    // A captured stream keeps the ordinary launch: graphs order their nodes.
+    hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+    const int capturing = cmd && hipStreamIsCapturing(cmd->stream, &capture) == hipSuccess &&
+                          capture != hipStreamCaptureStatusNone;
+    dispatch_launch(cmd, pipe, grid, block, bufs, n_bufs, push_data, shared_bytes, !capturing);
 }
 
 void cuda_barrier(CudaCmd* cmd) {

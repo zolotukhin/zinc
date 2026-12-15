@@ -1777,6 +1777,14 @@ pub const ForwardCuda = struct {
     use_tok_one_sync: bool = true,
     use_rocm_rms_q8: bool = false,
     lightweight_rocm_commands: bool = false,
+    /// The ROCm int8 WMMA GEMMs add a block's output projection into the
+    /// residual (wmmaResidual); ZINC_PREFILL_WMMA_ACC=0 keeps b.o and the
+    /// separate add_inplace. Read once at init.
+    prefill_wmma_acc: bool = true,
+    /// A long prompt's WMMA tail launch may overlap its main launch
+    /// (gemmDispatchPrefillTo). Opt-in: ZINC_PREFILL_WMMA_OVERLAP=1. Read once
+    /// at init.
+    prefill_wmma_overlap: bool = false,
     /// Eight-token Q8_0 four-row and multi4 projections run 16 rows per block
     /// over activations staged in LDS (dmmv_q8_0_btok8_r4x4,
     /// dmmv_multi4_btok8_x4; bit-identical). ROCm; ZINC_BTOK_LDS=0 at init
@@ -2641,6 +2649,8 @@ pub const ForwardCuda = struct {
             self.cublas_min_t = 1;
         }
         self.use_qsa_rows = envFlag("ZINC_QSA_ROWS", true);
+        self.prefill_wmma_acc = envFlag("ZINC_PREFILL_WMMA_ACC", true);
+        self.prefill_wmma_overlap = envFlag("ZINC_PREFILL_WMMA_OVERLAP", false);
         self.use_ple_rows = envFlag("ZINC_PLE_ROWS", true);
         self.use_mtp_fused_attn = envFlag("ZINC_MTP_FUSED_ATTN", true);
         self.use_ssm_rows = envFlag("ZINC_SSM_ROWS", true);
@@ -6180,12 +6190,14 @@ pub const ForwardCuda = struct {
                 cmd.dispatch(&self.pipes.swiglu, .{ ceilDiv(T * d.n_ff, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.gate_ff, &b.up_ff, &b.swiglu_ff }, &sg, @sizeOf(SwigluPush), 0);
             }
         }
-        if (down_q8) {
-            self.gemmDispatchPrefillImpl(&cmd, wdown, &b.swiglu_ff, &b.o, d.n_embd, d.n_ff, T, true);
-            const add = AddPush{ .N = T * d.n_embd };
-            cmd.dispatch(&self.pipes.add_inplace, .{ ceilDiv(T * d.n_embd, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.hidden, &b.o }, &add, @sizeOf(AddPush), 0);
-        } else if (!self.gemmAccumulateSpec(&cmd, wdown, &b.swiglu_ff, &b.hidden, d.n_embd, d.n_ff, T)) {
-            self.gemmDispatchPrefill(&cmd, wdown, &b.swiglu_ff, &b.o, d.n_embd, d.n_ff, T);
+        // The ROCm WMMA GEMMs add the down projection into the residual
+        // themselves (gemmDispatchPrefillTo); other paths write b.o and add.
+        const down_added = if (down_q8)
+            self.gemmDispatchPrefillTo(&cmd, wdown, &b.swiglu_ff, &b.o, d.n_embd, d.n_ff, T, true, self.wmmaResidual(b))
+        else
+            self.gemmAccumulateSpec(&cmd, wdown, &b.swiglu_ff, &b.hidden, d.n_embd, d.n_ff, T) or
+                self.gemmDispatchPrefillTo(&cmd, wdown, &b.swiglu_ff, &b.o, d.n_embd, d.n_ff, T, false, self.wmmaResidual(b));
+        if (!down_added) {
             const add = AddPush{ .N = T * d.n_embd };
             cmd.dispatch(&self.pipes.add_inplace, .{ ceilDiv(T * d.n_embd, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.hidden, &b.o }, &add, @sizeOf(AddPush), 0);
         }
@@ -6789,7 +6801,7 @@ pub const ForwardCuda = struct {
         }
         self.zeroHiddenIfUnset(cmd, T, b);
         if (self.gemmAccumulateSpec(cmd, w, x, &b.hidden, M, K, T)) return;
-        self.gemmDispatchPrefill(cmd, w, x, &b.o, M, K, T);
+        if (self.gemmDispatchPrefillTo(cmd, w, x, &b.o, M, K, T, false, self.wmmaResidual(b))) return;
         const add = AddPush{ .N = T * M };
         cmd.dispatch(&self.pipes.add_inplace, .{ ceilDiv(T * M, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.hidden, &b.o }, &add, @sizeOf(AddPush), 0);
     }
@@ -6880,9 +6892,30 @@ pub const ForwardCuda = struct {
         };
     }
 
+    /// The residual the ROCm WMMA GEMMs add a block's output projection into
+    /// (gemmDispatchPrefillTo), or null with ZINC_PREFILL_WMMA_ACC=0, which
+    /// keeps the projection in b.o and the separate add_inplace.
+    fn wmmaResidual(self: *const ForwardCuda, b: *const BatchScratch) ?*const CudaBuffer {
+        return if (self.prefill_wmma_acc) &b.hidden else null;
+    }
+
     fn gemmDispatchPrefillImpl(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, x: *const CudaBuffer, y: *const CudaBuffer, M: u32, K: u32, T: u32, reuse_q8: bool) void {
+        _ = self.gemmDispatchPrefillTo(cmd, w, x, y, M, K, T, reuse_q8, null);
+    }
+
+    /// gemmDispatchPrefillImpl, which can also add the projection into a
+    /// residual. When the ROCm int8 WMMA GEMMs take it and `acc_into` is set,
+    /// they add their tiles into `acc_into` (acc_mode 1) and this returns
+    /// true; `y` is left untouched. Every other path writes `y` and returns
+    /// false, and the caller adds `y` into the residual itself. The WMMA
+    /// store's one f32 addition is add_inplace's, so the residual is the same
+    /// bit for bit (tools/validate_rocm_wmma_acc.c).
+    fn gemmDispatchPrefillTo(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, x: *const CudaBuffer, y: *const CudaBuffer, M: u32, K: u32, T: u32, reuse_q8: bool, acc_into: ?*const CudaBuffer) bool {
         // dmmvIdx files unknown types under Q4_K; BF16 has its own route.
-        if (w.info.type_ == .bf16) return self.bf16ProjectionPrefill(cmd, w, x, y, M, K, T);
+        if (w.info.type_ == .bf16) {
+            self.bf16ProjectionPrefill(cmd, w, x, y, M, K, T);
+            return false;
+        }
         const idx = dmmvIdx(w.info.type_);
 
         // Plain-F32 projections are small in Qwen3.5's SSM (alpha/beta are
@@ -6894,7 +6927,7 @@ pub const ForwardCuda = struct {
             // Qwen4's router [n_embd -> 256]: hipBLAS picks an 8x8-tile SGEMM for
             // this narrow shape, several times slower than the 64x64 tiled kernel.
             if (self.q4) |*state| if (T >= 32 and envFlag("ZINC_F32_TILED", true)) {
-                if (self.splitF16Projection(cmd, w, x, y, M, K, T)) return;
+                if (self.splitF16Projection(cmd, w, x, y, M, K, T)) return false;
                 // Split K so the few 64x64 tiles of a narrow output fill the GPU.
                 const parts: u32 = 8;
                 const kchunk = ceilDiv(ceilDiv(K, parts), 32) * 32;
@@ -6904,13 +6937,13 @@ pub const ForwardCuda = struct {
                     cmd.dispatch(&self.pipes.gemm_f32_splitk, .{ ceilDiv(M, 64), ceilDiv(T, 64), ceilDiv(K, kchunk) }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, p }, &sp, @sizeOf(SplitKPush), 0);
                     const rp = SplitKReducePush{ .n = T * M, .parts = ceilDiv(K, kchunk) };
                     cmd.dispatch(&self.pipes.splitk_reduce, .{ ceilDiv(T * M, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ p, y }, &rp, @sizeOf(SplitKReducePush), 0);
-                    return;
+                    return false;
                 }
                 const gp = GemmPush{ .M = M, .K = K, .T = T };
                 cmd.dispatch(&self.pipes.gemm_f32, .{ ceilDiv(M, 64), ceilDiv(T, 64), 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &gp, @sizeOf(GemmPush), 0);
-                return;
+                return false;
             };
-            if (self.f32ProjectionBlas(&w.gpu_buffer, x, y, M, K, T)) return;
+            if (self.f32ProjectionBlas(&w.gpu_buffer, x, y, M, K, T)) return false;
             const bp = MatvecBatchPush{
                 .M = M,
                 .K = K,
@@ -6918,7 +6951,7 @@ pub const ForwardCuda = struct {
                 .y_tok_stride = M,
             };
             cmd.dispatch(&self.pipes.dmmv_f32_batched, .{ M, T, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &bp, @sizeOf(MatvecBatchPush), 0);
-            return;
+            return false;
         }
         if (is_rocm and self.use_spec_btok and T >= 2 and T <= mtp_qwen3_max_verify and idx <= 2 and self.batch != null and mtpQ8TypeOn(idx)) {
             const b = &self.batch.?;
@@ -6955,7 +6988,7 @@ pub const ForwardCuda = struct {
             // the same accumulation tree. Other projections use two waves.
             const block: u32 = if (q4k_v2 or q5k_v2 or (idx == 2 and M == self.d.n_embd and K == self.d.n_ff)) 32 else dmmv_fast_block;
             cmd.dispatch(pipe, .{ M, 1, 1 }, .{ block, 1, 1 }, &.{ &w.gpu_buffer, &b.act_q8, y }, &push, @sizeOf(DmmvPush), 0);
-            return;
+            return false;
         }
         // Speculative target verification and MTP catch-up operate on 2..4
         // consecutive rows. The ordinary short-prefill fallback launches one
@@ -6976,13 +7009,13 @@ pub const ForwardCuda = struct {
             if (idx == 3 and T <= 8 and M >= 2048 and envFlag("ZINC_Q8_BTOK_ROWS", true)) {
                 if (T == 8 and self.use_btok_lds) {
                     cmd.dispatch(&self.pipes.dmmv_q8_0_btok8_r4x4, .{ ceilDiv(M, 16), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(DmmvPush), 0);
-                    return;
+                    return false;
                 }
                 cmd.dispatch(&self.pipes.dmmv_q8_0_btok_r4[T - 2], .{ ceilDiv(M, 4), 1, 1 }, .{ 64, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(DmmvPush), 0);
-                return;
+                return false;
             }
             cmd.dispatch(pipe, .{ M, 1, 1 }, .{ dmmv_fast_block, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(DmmvPush), 0);
-            return;
+            return false;
         }
         if (self.use_cublas and T >= self.cublas_min_t and ((idx == 0 and self.use_cublas_q4) or (idx == 1 and self.use_cublas_q5) or (idx == 2 and self.use_cublas_q6) or (idx == 3 and self.use_cublas_q8))) cublas: {
             const b = &self.batch.?;
@@ -7053,7 +7086,7 @@ pub const ForwardCuda = struct {
 
             self.act16Prepare(cmd, x, T * K);
             self.hgemmAct16(cmd, w_f16_handle, y, M, T, K);
-            return;
+            return false;
         }
         // Fallback: batched tiled GEMM for T >= 32 (reads weight once per tile
         // instead of Tx). Per-token DMMV for T < 32 (avoids 64-token tile waste).
@@ -7083,7 +7116,7 @@ pub const ForwardCuda = struct {
                     // Cache HIT: dispatch fp16 TC GEMM (no dequant!)
                     const push = GemmPush{ .M = M, .K = K, .T = T, .a_offset = 0 };
                     cmd.dispatch(&self.pipes.gemm_f16_tc, .{ ceilDiv(M, 64), ceilDiv(T, 64), 1 }, .{ 256, 1, 1 }, &.{ cached, x, y }, &push, @sizeOf(GemmPush), 0);
-                    return;
+                    return false;
                 }
                 // Cache MISS: dequant to fp16 and cache for future use
                 const new_buf = self.weightCacheBuffer(@as(usize, M) * K * @sizeOf(u16));
@@ -7095,7 +7128,7 @@ pub const ForwardCuda = struct {
                         if (cache.getPtr(key)) |cached| {
                             const push = GemmPush{ .M = M, .K = K, .T = T, .a_offset = 0 };
                             cmd.dispatch(&self.pipes.gemm_f16_tc, .{ ceilDiv(M, 64), ceilDiv(T, 64), 1 }, .{ 256, 1, 1 }, &.{ cached, x, y }, &push, @sizeOf(GemmPush), 0);
-                            return;
+                            return false;
                         }
                     }
                 }
@@ -7117,20 +7150,75 @@ pub const ForwardCuda = struct {
                         const qp = QuantActPush{ .K = K, .T = T };
                         cmd.dispatch(&self.pipes.quantize_act_q8, .{ ceilDiv(K, 256), T, 1 }, .{ 256, 1, 1 }, &.{ x, &b.act_q8 }, &qp, @sizeOf(QuantActPush), 0);
                     }
-                    const q8push = GemmPush{ .M = M, .K = K, .T = T, .q8_stride = K / 32 * 36 };
                     if (comptime is_rocm) {
+                        const out = acc_into orelse y;
+                        const q8push = GemmPush{ .M = M, .K = K, .T = T, .q8_stride = K / 32 * 36, .acc_mode = @intFromBool(acc_into != null) };
                         // Long prompts usually end in a partial 112-column tile.
                         // Reuse the already-compiled short-prompt kernels for that
                         // remainder instead of making the generic seven-fragment
                         // kernel compute as many as 96 throwaway columns.
                         const plan = prefill_policy.wmmaLaunches(T, .{ .tuned = prefillWmmaTilesOn(), .t80 = prefillWmmaT80On(), .tail = prefillWmmaTailOn() });
-                        cmd.dispatch(self.wmmaPipe(idx, plan.main.tile), .{ ceilDiv(M, 128), plan.main.tiles, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, y }, &q8push, @sizeOf(GemmPush), 0);
+                        cmd.dispatch(self.wmmaPipe(idx, plan.main.tile), .{ ceilDiv(M, 128), plan.main.tiles, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, out }, &q8push, @sizeOf(GemmPush), 0);
                         if (plan.tail) |tail| {
                             var tail_push = q8push;
                             tail_push.x_offset = tail.first * K * 4;
-                            cmd.dispatch(self.wmmaPipe(idx, tail.tile), .{ ceilDiv(M, 128), tail.tiles, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, y }, &tail_push, @sizeOf(GemmPush), 0);
+                            // Opt-in (ZINC_PREFILL_WMMA_OVERLAP=1, read at
+                            // init): the tail may fill the main launch's last,
+                            // partly empty wave. rocm_dispatch_unordered
+                            // launches it with hipExtAnyOrderLaunch, which
+                            // clears its AQL barrier bit. It is off by default
+                            // until it is validated across ROCm versions: it
+                            // added 0.3-0.9% to the Qwen 3.5 9B's prompt rate
+                            // and nothing on the 27Bs (PR #265), which does not
+                            // justify a default that would corrupt silently if
+                            // a runtime ever broke the rules below. Why it
+                            // cannot reorder anything:
+                            // - Its inputs. The tail reads act_q8, written by
+                            //   the quantize above (or, with reuse_q8, by an
+                            //   earlier ordered launch), and with acc_mode the
+                            //   residual columns it adds into. The main launch
+                            //   keeps its barrier bit, so it starts only once
+                            //   every earlier launch has finished. The packet
+                            //   processor launches packets in queue order, so
+                            //   the tail cannot start before the main launch
+                            //   has, and it sees every earlier write. Both are
+                            //   the HSA AQL queue rules (packets launch in
+                            //   order and may complete out of order; a packet
+                            //   with the barrier bit set launches only after
+                            //   all preceding packets complete), not properties
+                            //   of one GPU or driver. A probe checked them on
+                            //   the R9700 (PR #265).
+                            // - What follows. Only this tail is ever launched
+                            //   unordered, so the next dispatch keeps its
+                            //   barrier bit and waits for both GEMM launches.
+                            //   Host waits drain both as well. The default
+                            //   ZINC_ROCM_LIGHT_COMMANDS=1 fences with
+                            //   hipStreamSynchronize; =0 records an event per
+                            //   command group and waits on it. That switch
+                            //   picks the host wait only. The stream, the
+                            //   packet order and the barrier bits stay the same.
+                            // - Each other. The main launch writes the token
+                            //   columns [0, tail.first) of `out` and the tail
+                            //   [tail.first, T) (wmmaLaunches; a prefill_policy
+                            //   test checks that the launches cover every token
+                            //   once). With acc_mode (out += tile) on, that
+                            //   disjointness keeps the two launches'
+                            //   read-modify-writes independent. `disjoint`
+                            //   rechecks it here, so a plan that ever broke it
+                            //   would launch the tail in order instead.
+                            // A captured stream keeps the ordinary launch (see
+                            // rocm_dispatch_unordered). By default the tail is
+                            // an ordinary launch after the main one.
+                            const tail_pipe = self.wmmaPipe(idx, tail.tile);
+                            const disjoint = plan.main.tile * plan.main.tiles == tail.first;
+                            if (disjoint and self.prefill_wmma_overlap)
+                                cmd.dispatchUnordered(tail_pipe, .{ ceilDiv(M, 128), tail.tiles, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, out }, &tail_push, @sizeOf(GemmPush), 0)
+                            else
+                                cmd.dispatch(tail_pipe, .{ ceilDiv(M, 128), tail.tiles, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, out }, &tail_push, @sizeOf(GemmPush), 0);
                         }
+                        return acc_into != null;
                     } else {
+                        const q8push = GemmPush{ .M = M, .K = K, .T = T, .q8_stride = K / 32 * 36 };
                         cmd.dispatch(&self.pipes.gemm_q4k_dp4a, .{ ceilDiv(M, 64), ceilDiv(T, 64), 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, y }, &q8push, @sizeOf(GemmPush), 0);
                     }
                 } else {
@@ -7165,6 +7253,7 @@ pub const ForwardCuda = struct {
                 }
             }
         }
+        return false;
     }
 
     /// Allocate (or reuse) the token-major batched scratch for T tokens. When

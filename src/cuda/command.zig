@@ -56,6 +56,35 @@ pub const CudaCommand = struct {
         );
     }
 
+    /// ROCm: `dispatch`, except that the kernel may start before the launches
+    /// since the last ordered one finish (rocm_dispatch_unordered). The caller
+    /// guarantees it shares no written memory with them. Only ROCm and Level
+    /// Zero builds may reference this.
+    pub fn dispatchUnordered(
+        self: *CudaCommand,
+        pipe: *const CudaPipeline,
+        grid: [3]u32,
+        block: [3]u32,
+        bufs: []const *const CudaBuffer,
+        push_data: ?*const anyopaque,
+        push_size: usize,
+        shared_bytes: u32,
+    ) void {
+        comptime {
+            const backend = @import("build_options").backend;
+            if (!std.mem.eql(u8, backend, "rocm") and !std.mem.eql(u8, backend, "level_zero"))
+                @compileError("dispatchUnordered: only the ROCm and Level Zero shims define rocm_dispatch_unordered");
+        }
+        if (self.handle == null or pipe.handle == null) return;
+        self.dispatch_count += 1;
+        var c_bufs: [32]?*shim.CudaBuf = undefined;
+        const n_bufs: u32 = @intCast(@min(bufs.len, 32));
+        for (bufs[0..n_bufs], 0..n_bufs) |b, i| {
+            c_bufs[i] = b.handle;
+        }
+        shim.rocm_dispatch_unordered(self.handle, pipe.handle, &grid, &block, @ptrCast(&c_bufs), n_bufs, push_data, push_size, shared_bytes);
+    }
+
     /// Same-stream launches are implicitly ordered; no-op for a single stream.
     pub fn barrier(self: *CudaCommand) void {
         if (self.handle) |h| shim.cuda_barrier(h);
