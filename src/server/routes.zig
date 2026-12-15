@@ -2483,11 +2483,90 @@ pub fn findChatLoop(is_inkling: bool, text: []const u8, thinking_enabled: bool) 
     if (is_inkling) return findInklingLoop(text);
     if (answerStart(text, thinking_enabled)) |start| {
         const loop = loop_detect.find(text[start..], loop_detect.answer) orelse return null;
-        return .{ .cut = start + loop.cut, .detail = .answer_loop, .loop = loop };
+        return .{ .cut = firstCopyCut(text, start, start + loop.cut, loop), .detail = .answer_loop, .loop = loop };
     }
     // Reasoning still open: only repetition at its end stops it.
     const loop = loop_detect.find(text, loop_detect.reasoning) orelse return null;
-    return .{ .cut = loop.cut, .detail = .reasoning_loop, .loop = loop };
+    return .{ .cut = firstCopyCut(text, 0, loop.cut, loop), .detail = .reasoning_loop, .loop = loop };
+}
+
+/// The cut for an exact repeat, moved back to the end of its first copy.
+/// `find` keeps the copies before the last ones it needs; a check after every
+/// token finds the loop as soon as it has those, so one copy remains. The
+/// ROCm and CUDA server checks once per engine chunk, and an MTP burst can
+/// add several copies at once: without this its reply would keep them. The
+/// cut stays at or after `start`, where the judged text begins.
+fn firstCopyCut(text: []const u8, start: usize, cut: usize, loop: loop_detect.Loop) usize {
+    if (loop.kind != .exact) return cut;
+    const p = loop.period;
+    var c = cut;
+    while (c >= start + 2 * p and std.mem.eql(u8, text[c - 2 * p .. c - p], text[c - p .. c])) c -= p;
+    return c;
+}
+
+test "a loop found late, as a chunked check finds it, still keeps one copy" {
+    const allocator = std.testing.allocator;
+    const intro = "Here is the answer you asked for, written out in full below: ";
+    const line = "The loop detector must leave legitimate answers alone.\n";
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(allocator);
+    try text.appendSlice(allocator, intro);
+    for (0..60) |_| try text.appendSlice(allocator, line);
+    // `find` alone keeps every copy before the last ones it needs.
+    const raw = loop_detect.find(text.items, loop_detect.answer).?;
+    try std.testing.expect(raw.cut > intro.len + line.len);
+    for ([_]bool{ false, true }) |thinking| {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(allocator);
+        if (thinking) try buf.appendSlice(allocator, "Plan the answer.</think>\n\n");
+        const start = buf.items.len;
+        try buf.appendSlice(allocator, text.items);
+        const found = findChatLoop(false, buf.items, thinking) orelse return error.TestExpectedLoop;
+        try std.testing.expectEqual(FinishDetail.answer_loop, found.detail);
+        try std.testing.expectEqualStrings(intro ++ line, buf.items[start..found.cut]);
+    }
+    // Open reasoning, and the copies start the text: the cut never moves
+    // before it, and one copy remains.
+    text.clearRetainingCapacity();
+    for (0..60) |_| try text.appendSlice(allocator, line);
+    const reasoning = findChatLoop(false, text.items, true) orelse return error.TestExpectedLoop;
+    try std.testing.expectEqual(FinishDetail.reasoning_loop, reasoning.detail);
+    try std.testing.expectEqual(line.len, reasoning.cut);
+}
+
+/// What a stream still has to send when it stops at `stop_index`, having sent
+/// `sent_len` bytes of `text`: nothing when the stop falls at or before what
+/// went out. A loop's cut usually does, since the copies after it were sent as
+/// they were generated, and nothing sent is taken back.
+fn unsentBeforeStop(text: []const u8, sent_len: usize, stop_index: usize) []const u8 {
+    const end = @min(stop_index, text.len);
+    return text[@min(sent_len, end)..end];
+}
+
+test "a stream that stops at a loop's cut sends nothing again" {
+    const allocator = std.testing.allocator;
+    const line = "The loop detector must leave legitimate answers alone.\n";
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(allocator);
+    // Streamed a byte at a time: everything before the last byte was sent
+    // when the loop is found. The cut, moved back to the first copy, falls
+    // far before that.
+    var sent: usize = 0;
+    const stop = outer: for (0..100) |_| {
+        for (line) |c| {
+            sent = text.items.len;
+            try text.append(allocator, c);
+            if (findStreamingStop(text.items, &.{}, false)) |found| break :outer found;
+        }
+    } else return error.TestExpectedStop;
+    try std.testing.expectEqual(@as(?FinishDetail, .answer_loop), stop.detail);
+    try std.testing.expectEqual(line.len, stop.index);
+    try std.testing.expect(stop.index < sent);
+    try std.testing.expectEqual(@as(usize, 0), unsentBeforeStop(text.items, sent, stop.index).len);
+    // A stop past what was sent, such as a stop string arriving in one chunk,
+    // sends the bytes between.
+    try std.testing.expectEqualStrings("lo wor", unsentBeforeStop("hello world<STOP>", 3, 9));
+    try std.testing.expectEqualStrings("", unsentBeforeStop("hello", 5, 5));
 }
 
 fn loopStop(found: ChatLoop) ChatStop {
@@ -3247,7 +3326,7 @@ fn findInklingLoop(text: []const u8) ?ChatLoop {
     const body_start = open + model.len + (if (reasoning) thought.len else final.len);
     if (std.mem.indexOf(u8, text[body_start..], "<|end_message|>") != null) return null;
     const loop = loop_detect.find(text[body_start..], if (reasoning) loop_detect.reasoning else loop_detect.answer) orelse return null;
-    return .{ .cut = body_start + loop.cut, .detail = if (reasoning) .reasoning_loop else .answer_loop, .loop = loop };
+    return .{ .cut = firstCopyCut(text, body_start, body_start + loop.cut, loop), .detail = if (reasoning) .reasoning_loop else .answer_loop, .loop = loop };
 }
 
 /// Log a loop the server cut, so an operator sees why a reply ended early.
@@ -3856,9 +3935,9 @@ fn handleChatCompletions(
                     const stop_idx = stop.index;
                     finish_detail = stop.detail;
                     logLoopStop(req_id, stop, generated + 1);
+                    const pending_text = unsentBeforeStop(gen_text_buf[0..gen_text_len], sent_text_len, stop_idx);
+                    const pending_start = stop_idx - pending_text.len;
                     gen_text_len = stop_idx;
-                    const pending_start = @min(sent_text_len, gen_text_len);
-                    const pending_text = gen_text_buf[pending_start..gen_text_len];
                     const cleaned_pending = if (tools_active) completeUtf8Prefix(pending_text) else trimTrailingChatArtifacts(completeUtf8Prefix(pending_text));
                     gen_text_len = pending_start + cleaned_pending.len;
                     if (forced_tool_name == null) {
