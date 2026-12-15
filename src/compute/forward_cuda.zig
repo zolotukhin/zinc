@@ -1739,6 +1739,11 @@ pub const ForwardCuda = struct {
     /// Verify's rows take the fused attention front-end (F32 or Q8 cache);
     /// ZINC_MTP_FUSED_ATTN=0 keeps the separate launches. Read once at init.
     use_mtp_fused_attn: bool = true,
+    /// A Qwen 3.x NextN head is primed from the prompt on the device: the
+    /// shifted h rows are device copies and the embeddings the GPU gather
+    /// (mtpPrimeDevice). ZINC_MTP_PRIME_GPU=0 keeps the host round trip.
+    /// Read once at init.
+    mtp_prime_device: bool = true,
     /// Qwen4's slot rows take one SSM step launch per layer (ssmRowsDispatch);
     /// ZINC_SSM_ROWS=0 runs each row alone. Read once at init.
     use_ssm_rows: bool = true,
@@ -2643,6 +2648,7 @@ pub const ForwardCuda = struct {
         self.use_qsa_rows = envFlag("ZINC_QSA_ROWS", true);
         self.use_ple_rows = envFlag("ZINC_PLE_ROWS", true);
         self.use_mtp_fused_attn = envFlag("ZINC_MTP_FUSED_ATTN", true);
+        self.mtp_prime_device = envFlag("ZINC_MTP_PRIME_GPU", true);
         self.use_ssm_rows = envFlag("ZINC_SSM_ROWS", true);
         self.use_combine_gate = envFlag("ZINC_COMBINE_GATE", true);
         self.use_q8_dw = envFlag("ZINC_Q8_DW", true);
@@ -4393,7 +4399,15 @@ pub const ForwardCuda = struct {
         for (0..rows) |t| self.model.dequantEmbeddingRow(tokens[t], embeddings[t * width ..][0..width]);
         buffer.upload(self.ctx, &b.hidden, std.mem.sliceAsBytes(embeddings));
         buffer.upload(self.ctx, &b.o, std.mem.sliceAsBytes(h_pairs));
+        try self.mtpCatchupRecord(T, base_position);
+    }
 
+    /// The NextN block over T rows whose inputs are staged in the batch
+    /// scratch: the tokens' embeddings in `hidden` and their paired h rows in
+    /// `o`. Writes only the block's K/V, then waits for the stream.
+    fn mtpCatchupRecord(self: *ForwardCuda, T: u32, base_position: u32) !void {
+        const d = self.d;
+        const b = try self.ensureBatch(T);
         const L = d.n_layers;
         const enorm = self.layer(L, "nextn.enorm.weight");
         const hnorm = self.layer(L, "nextn.hnorm.weight");
@@ -4642,18 +4656,34 @@ pub const ForwardCuda = struct {
     fn mtpPrimeRange(self: *ForwardCuda, prompt_tokens: []const u32, base_position: u32) !bool {
         if (!self.mtpEnabled() or prompt_tokens.len == 0 or self.batch == null) return false;
         if (self.q4 != null) return self.q4MtpPrimeRange(prompt_tokens, base_position);
+        const T: u32 = @intCast(prompt_tokens.len);
+        if (self.batch.?.t_cap < T) return false;
+        _ = try self.ensureMtpState();
+
+        const out_norm = self.model.get("output_norm.weight") orelse return error.MissingTensor;
+        if (self.mtp_prime_device) {
+            try self.mtpPrimeDevice(prompt_tokens, base_position, &out_norm.gpu_buffer);
+        } else {
+            try self.mtpPrimeHost(prompt_tokens, base_position, &out_norm.gpu_buffer);
+        }
+        try self.checkExecution();
+        self.mtp.?.primed = true;
+        log.info("Qwen NextN/MTP enabled: {d} prompt rows primed, draft window={d}", .{ T, @min(mtp_qwen3_max_draft, envU32("ZINC_MTP_DRAFTS", mtp_default_drafts)) });
+        return true;
+    }
+
+    /// mtpPrimeRange through the host (ZINC_MTP_PRIME_GPU=0): the normalized
+    /// rows come back to the host, which shifts them into h pairs, dequantizes
+    /// the embeddings and uploads both for the catch-up.
+    fn mtpPrimeHost(self: *ForwardCuda, prompt_tokens: []const u32, base_position: u32, out_norm: *const CudaBuffer) !void {
         const d = self.d;
         const T: u32 = @intCast(prompt_tokens.len);
         const rows: usize = prompt_tokens.len;
         const width: usize = @intCast(d.n_embd);
         const b = &self.batch.?;
-        if (b.t_cap < T) return false;
-        _ = try self.ensureMtpState();
-
-        const out_norm = self.model.get("output_norm.weight") orelse return error.MissingTensor;
         var cmd = try command.beginCommand(self.ctx);
         const rms = RmsPush{ .N = d.n_embd, .eps = d.rms_eps };
-        cmd.dispatch(&self.pipes.rms_norm, .{ T, 1, 1 }, .{ 256, 1, 1 }, &.{ &b.hidden, &out_norm.gpu_buffer, &b.norm }, &rms, @sizeOf(RmsPush), 0);
+        cmd.dispatch(&self.pipes.rms_norm, .{ T, 1, 1 }, .{ 256, 1, 1 }, &.{ &b.hidden, out_norm, &b.norm }, &rms, @sizeOf(RmsPush), 0);
         cmd.commitAndWait();
 
         const target_h = try self.allocator.alloc(f32, rows * width);
@@ -4667,10 +4697,43 @@ pub const ForwardCuda = struct {
         @memcpy(self.mtp.?.pending_h, target_h[(rows - 1) * width ..][0..width]);
 
         try self.mtpCatchup(prompt_tokens, pairs, base_position);
-        try self.checkExecution();
-        self.mtp.?.primed = true;
-        log.info("Qwen NextN/MTP enabled: {d} prompt rows primed, draft window={d}", .{ T, @min(mtp_qwen3_max_draft, envU32("ZINC_MTP_DRAFTS", mtp_default_drafts)) });
-        return true;
+    }
+
+    /// mtpPrimeRange on the device, the same values as mtpPrimeHost without
+    /// the host round trip (about 50 ms per 4,096-row chunk on a 27B):
+    /// - h pairs, in `o`: row 0 is the h row before this range's first token
+    ///   (pending_h, carried from the previous chunk or restored from a
+    ///   prompt cache; zero at position 0) and row t is normalized row t-1,
+    ///   all device copies of the same floats;
+    /// - embeddings, in `hidden`: uploadEmbeddings, whose GPU gather is
+    ///   bit-identical to dequantEmbeddingRow (embed_lookup_*), or the host
+    ///   rows where no gather applies;
+    /// - pending_h: the last normalized row, parked in h_input (free until
+    ///   the next MTP cycle, which overwrites it with pending_h) because the
+    ///   catch-up's enorm overwrites `norm`, and read back once the catch-up
+    ///   has drained the stream.
+    fn mtpPrimeDevice(self: *ForwardCuda, prompt_tokens: []const u32, base_position: u32, out_norm: *const CudaBuffer) !void {
+        const d = self.d;
+        const T: u32 = @intCast(prompt_tokens.len);
+        const width = d.n_embd;
+        const b = &self.batch.?;
+        const state = &self.mtp.?;
+        // Row 0 of the pairs. host_embed is pinned and one row wide; nothing
+        // rewrites it before the catch-up below drains the stream.
+        if (base_position > 0) {
+            @memcpy(self.host_embed[0..width], state.pending_h);
+            buffer.uploadAsync(self.ctx, &b.o, std.mem.sliceAsBytes(self.host_embed[0..width]));
+        }
+        var cmd = try command.beginCommand(self.ctx);
+        if (base_position == 0) self.zeroDevice(&cmd, &b.o, width);
+        const rms = RmsPush{ .N = d.n_embd, .eps = d.rms_eps };
+        cmd.dispatch(&self.pipes.rms_norm, .{ T, 1, 1 }, .{ 256, 1, 1 }, &.{ &b.hidden, out_norm, &b.norm }, &rms, @sizeOf(RmsPush), 0);
+        if (T > 1) try self.copyRangeDispatch(&cmd, &b.norm, 0, &b.o, width, (T - 1) * width);
+        try self.copyRangeDispatch(&cmd, &b.norm, @as(usize, T - 1) * width, &state.h_input, 0, width);
+        self.submit(cmd);
+        try self.uploadEmbeddings(prompt_tokens, &b.hidden, .synced);
+        try self.mtpCatchupRecord(T, base_position);
+        buffer.download(self.ctx, &state.h_input, std.mem.sliceAsBytes(state.pending_h));
     }
 
     /// Drafts per MTP cycle at most for the loaded model.
