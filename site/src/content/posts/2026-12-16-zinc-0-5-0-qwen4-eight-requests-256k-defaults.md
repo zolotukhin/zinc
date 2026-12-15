@@ -55,6 +55,12 @@ Models you already pulled need no new download. A managed model picks up its new
 
 We ran 0.4.0 and the 0.5.0 code on the same R9700 with the managed Q4_K_M model and its drafting sidecar, at the default 262,144-token context, with the prompt cache off. Each server got a fresh start, the builds alternated A B B A, and every request was a 256-token reply at temperature 0. Both runs of each build gave the same text and acceptance, and speeds within 0.2%.
 
+<!-- TODO(lcw63c): decode columns from v0.4.0 against 0.5.0 with
+ZINC_HGEMM_TUNED=0 (identical replies, the engine's gain alone); prefill
+stays from lcw63. A different reply alone moved r4's plain decode by ~8
+points (lcw63b): say that a reply's speed depends on which experts it uses.
+Rewrite the paragraph after the table and the intro's "9% to 13%". -->
+
 | Prompt | Decode, drafting off | Decode, MTP drafting | Prefill |
 | --- | --- | --- | --- |
 | 51 tokens | 119.4 → 130.2 tok/s (+9.1%) | 160.0 → 180.6 tok/s (+12.9%) | |
@@ -64,9 +70,7 @@ We ran 0.4.0 and the 0.5.0 code on the same R9700 with the managed Q4_K_M model 
 
 Without drafting, every prompt gains 9% to 13%, about a millisecond per token at 4K and beyond. With drafting, a draft-and-verify cycle is 8% to 16% faster on every prompt. The one slower row is real but not a regression of the engine: on the 4,351-token prompt, 0.5.0 writes a different reply, and that reply accepts fewer of the model's drafts, 2.4 tokens per cycle against 2.8.
 
-The reply changes because of one deliberate numerics change. Qwen4's F16 prompt-processing matrix multiplies now take their hipBLASLt algorithm from a table measured on the R9700, instead of hipBLAS's heuristic, which cut short-prompt time to first token by about 4%. The algorithms add in a different order, so a greedy reply can change where two tokens are nearly tied. The table is fixed, so a prompt gets the same reply on every run, and `ZINC_HGEMM_TUNED=0` turns it off.
-
-<!-- TODO(lcw63 follow-up): whether ZINC_HGEMM_TUNED=0 brings back 0.4.0's text. -->
+The reply changes because of one deliberate numerics change. Qwen4's F16 prompt-processing matrix multiplies now take their hipBLASLt algorithm from a table measured on the R9700, instead of hipBLAS's heuristic, which cut short-prompt time to first token by about 4%. The algorithms add in a different order, so a greedy reply can change where two tokens are nearly tied. The table is fixed, so a prompt gets the same reply on every run. `ZINC_HGEMM_TUNED=0` turns it off, and 0.5.0 then writes exactly 0.4.0's replies.
 
 Short replies start sooner too. Streaming, the first token of a 51-token prompt arrives in 31.6 ms, down from 36.0, and a 246-token chat in 54.8 ms, down from 61.4. ZINC also holds less memory: 27.4 GiB after loading, down from 28.2, with a peak of 31.0 GiB during a 239K-token prompt, down from 31.5.
 
