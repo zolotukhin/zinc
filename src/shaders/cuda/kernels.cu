@@ -254,6 +254,19 @@ __device__ __forceinline__ float zinc_warp_reduce_sum_all(float v) {
     return __shfl_sync(0xffffffffu, v, 0);
 }
 
+// zinc_warp_reduce_sum_all for whole-warp sites (see zinc_warp_reduce_sum_full).
+// On RDNA it is the DPP xor butterfly: lane 0 adds the same operands in the
+// same order as the shfl_down tree, and each exchange adds the same two values
+// in both partner lanes (a + b == b + a), so every lane ends with lane 0's bits
+// and no broadcast is needed. Elsewhere it is zinc_warp_reduce_sum_all.
+__device__ __forceinline__ float zinc_warp_reduce_sum_all_full(float v) {
+#ifdef ZINC_LANE_DPP
+    return zinc_warp_xor_sum(v);
+#else
+    return zinc_warp_reduce_sum_all(v);
+#endif
+}
+
 // Block reduce — valid result in thread 0. blockDim must be a multiple of 32.
 __device__ __forceinline__ float zinc_block_reduce_sum(float v) {
     __shared__ float sh[32];
@@ -4280,6 +4293,22 @@ __device__ __forceinline__ float zinc_warp_reduce_128_exact(float v0, float v1, 
     return __shfl_sync(0xffffffffu, total, 0);
 }
 
+// One lane's share of the column scan's fast S.k and S.q sums,
+// ((s0*x0 + s1*x1) + s2*x2) + s3*x3, rounded as the hipRTC build of the
+// earlier kernel rounds it on gfx12: the first two products rounded and
+// added, the last two fused. That contraction followed from where the
+// compiler placed the products, so on ROCm the expression is spelled out
+// with contraction off; other targets keep the plain expression.
+__device__ __forceinline__ float zinc_col_warp_dot4(float s0, float x0, float s1, float x1,
+                                                    float s2, float x2, float s3, float x3) {
+#ifdef ZINC_ROCM
+#pragma clang fp contract(off)
+    return fmaf(s3, x3, fmaf(s2, x2, s0 * x0 + s1 * x1));
+#else
+    return ((s0 * x0 + s1 * x1) + s2 * x2) + s3 * x3;
+#endif
+}
+
 template <bool SAVE_HISTORY>
 __device__ __forceinline__ void ssm_delta_net_col_warp_impl(
     const float* conv_out, const float* gate, const float* beta,
@@ -4319,8 +4348,10 @@ __device__ __forceinline__ void ssm_delta_net_col_warp_impl(
         s1 *= g;
         s2 *= g;
         s3 *= g;
+        // Whole warps only: a block's four warps each own a column, and a
+        // warp returns early as a whole or not at all.
         const float sk = pc.fast_reduce
-            ? zinc_warp_reduce_sum_all(((s0 * k0 + s1 * k1) + s2 * k2) + s3 * k3)
+            ? zinc_warp_reduce_sum_all_full(zinc_col_warp_dot4(s0, k0, s1, k1, s2, k2, s3, k3))
             : zinc_warp_reduce_128_exact(s0 * k0, s1 * k1, s2 * k2, s3 * k3);
         const float d = b * (conv_out[v_off + col] - sk);
         s0 += k0 * d;
@@ -4328,7 +4359,7 @@ __device__ __forceinline__ void ssm_delta_net_col_warp_impl(
         s2 += k2 * d;
         s3 += k3 * d;
         const float o = pc.fast_reduce
-            ? zinc_warp_reduce_sum_all(((s0 * q0 + s1 * q1) + s2 * q2) + s3 * q3)
+            ? zinc_warp_reduce_sum_all_full(zinc_col_warp_dot4(s0, q0, s1, q1, s2, q2, s3, q3))
             : zinc_warp_reduce_128_exact(s0 * q0, s1 * q1, s2 * q2, s3 * q3);
         if (lane == 0) out_data[t * pc.y_stride_tok + h * hv + col] = o;
         float* history = SAVE_HISTORY ? zinc_spec_history_row(ZINC_SPEC_HIST_ARGS, t, pc.n_tok) : nullptr;
