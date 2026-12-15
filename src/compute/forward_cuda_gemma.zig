@@ -715,6 +715,10 @@ pub const ForwardGemma = struct {
     q8_f16_cache: ?std.AutoHashMap(usize, CudaBuffer) = null,
     q8_f16_cache_bytes: usize = 0,
     q8_f16_cache_cap: usize = 12 * 1024 * 1024 * 1024,
+    /// The groups the cache copies whole or not at all (weightCacheGroups),
+    /// and each member's group by its weight's device handle.
+    q8_f16_groups: []WeightCacheGroup = &.{},
+    q8_f16_group_of: std.AutoHashMapUnmanaged(usize, u32) = .{},
 
     pub fn init(allocator: std.mem.Allocator, model: *loader.Model, max_ctx: u32) !ForwardGemma {
         const ctx = model.ctx;
@@ -1165,7 +1169,12 @@ pub const ForwardGemma = struct {
             envFlag("ZINC_ROCM_LIGHT_COMMANDS", true);
         const cache_default = is_rocm and d.n_experts > 0 and !d.is_muse and
             shim.cuda_free_memory(ctx) >= 6 * 1024 * 1024 * 1024;
+        errdefer self.freeWeightCacheGroups();
         if (is_rocm and envFlag("ZINC_PRE_DEQUANT", cache_default)) {
+            self.q8_f16_groups = try weightCacheGroups(allocator, model, n_layers);
+            for (self.q8_f16_groups, 0..) |g, gi| for (g.weights) |maybe| if (maybe) |t| {
+                try self.q8_f16_group_of.put(allocator, @intFromPtr(t.gpu_buffer.handle), @intCast(gi));
+            };
             self.q8_f16_cache = std.AutoHashMap(usize, CudaBuffer).init(allocator);
             self.q8_f16_cache_cap = @as(usize, envU32("ZINC_PRE_DEQUANT_MB", 12 * 1024)) * 1024 * 1024;
             log.info("ROCm persistent Q8_0 fp16 prefill cache enabled (cap {d} MiB)", .{self.q8_f16_cache_cap / (1024 * 1024)});
@@ -1213,6 +1222,7 @@ pub const ForwardGemma = struct {
             while (it.next()) |buf| buffer.freeBuffer(buf);
             cache.deinit();
         }
+        self.freeWeightCacheGroups();
         for (&self.batch_graph) |*bg| if (bg.*) |g| shim.cuda_graph_free(g);
         inline for (@typeInfo(Pipelines).@"struct".field_names) |f| {
             if (comptime std.mem.eql(u8, f, "dmmv")) {
@@ -3146,31 +3156,16 @@ pub const ForwardGemma = struct {
             const push = GemmPush{ .M = M, .K = K, .T = T };
             q8_cache: {
                 if (is_rocm and idx == 3 and T >= 16) if (self.q8_f16_cache) |*cache| {
-                    const key = @intFromPtr(w.gpu_buffer.handle);
-                    var w_f16_handle = if (cache.getPtr(key)) |cached| cached.handle else null;
-                    if (w_f16_handle == null) {
-                        const bytes = @as(usize, M) * K * @sizeOf(u16);
-                        const reserve: u64 = 2 * 1024 * 1024 * 1024;
-                        if (self.q8_f16_cache_bytes + bytes > self.q8_f16_cache_cap or
-                            shim.cuda_free_memory(self.ctx) < @as(u64, bytes) + reserve)
-                        {
-                            break :q8_cache;
-                        }
-                        cache.ensureUnusedCapacity(1) catch break :q8_cache;
-                        var cached = buffer.createBuffer(self.ctx, bytes) catch break :q8_cache;
-                        const dq = DequantQ8_0Push{ .M = M, .K = K };
-                        cmd.dispatch(&self.pipes.dequant_q8_0_to_f16, .{ ceilDiv(M * K, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, &cached }, &dq, @sizeOf(DequantQ8_0Push), 0);
-                        w_f16_handle = cached.handle;
-                        cache.putAssumeCapacity(key, cached);
-                        self.q8_f16_cache_bytes += bytes;
-                    }
-
+                    // Only the GEMM that converts the shared activation may
+                    // copy its group, so the others follow its path even if
+                    // free memory changes between them.
+                    const w_f16_handle = self.cachedF16(cmd, cache, @intFromPtr(w.gpu_buffer.handle), !a_preconv) orelse break :q8_cache;
                     const b = &self.batch.?;
                     if (!a_preconv) {
                         const cvt = F32ToF16Push{ .N = T * K };
                         cmd.dispatch(&self.pipes.f32_to_f16, .{ ceilDiv(T * K, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ x, &b.act_f16 }, &cvt, @sizeOf(F32ToF16Push), 0);
                     }
-                    shim.cuda_cublas_hgemm(self.ctx, @intCast(M), @intCast(T), @intCast(K), w_f16_handle.?, b.act_f16.handle, y.handle, 0.0);
+                    shim.cuda_cublas_hgemm(self.ctx, @intCast(M), @intCast(T), @intCast(K), w_f16_handle, b.act_f16.handle, y.handle, 0.0);
                     return;
                 };
             }
@@ -3431,6 +3426,53 @@ pub const ForwardGemma = struct {
         inline for (@typeInfo(BatchScratch).@"struct".field_names) |name| {
             if (comptime @TypeOf(@field(batch.*, name)) == CudaBuffer) buffer.freeBuffer(&@field(batch.*, name));
         }
+    }
+
+    /// The F16 copy of the Q8_0 weight whose device handle is `key`; null
+    /// keeps the weight on the Q8 path. With `fill`, a missing copy is made
+    /// for the weight's whole group (weightCacheGroups) while the cap and the
+    /// free device memory allow (weightGroupFits), its dequantizations
+    /// recorded on `cmd` ahead of the GEMM that asked.
+    ///
+    /// Only the GEMM that converts the activation (a_preconv false) passes
+    /// `fill`. The use_tc normf16 paths call every GEMM of a group with
+    /// a_preconv true, so none would fill and an uncopied one would read a
+    /// stale act_q8: safe only because use_tc is off on ROCm, where this
+    /// cache lives. A ROCm path like it must convert for the Q8 path itself.
+    fn cachedF16(self: *ForwardGemma, cmd: *command.CudaCommand, cache: *std.AutoHashMap(usize, CudaBuffer), key: usize, fill: bool) ?*shim.CudaBuf {
+        if (cache.get(key)) |b| return b.handle;
+        if (!fill) return null;
+        const gi = self.q8_f16_group_of.get(key) orelse return null;
+        const group = &self.q8_f16_groups[gi];
+        if (!weightGroupFits(self.q8_f16_cache_bytes, group.bytes, self.q8_f16_cache_cap, shim.cuda_free_memory(self.ctx))) return null;
+        cache.ensureUnusedCapacity(group.weights.len) catch return null;
+        var made: [group_weights_max]CudaBuffer = undefined;
+        var n: usize = 0;
+        for (group.weights) |maybe| if (maybe) |t| {
+            made[n] = buffer.createBuffer(self.ctx, t.info.numElements() * @sizeOf(u16)) catch {
+                for (made[0..n]) |*b| buffer.freeBuffer(b);
+                return null;
+            };
+            n += 1;
+        };
+        n = 0;
+        for (group.weights) |maybe| if (maybe) |t| {
+            const M: u32 = @intCast(t.info.dims[1]);
+            const K: u32 = @intCast(t.info.dims[0]);
+            const dq = DequantQ8_0Push{ .M = M, .K = K };
+            cmd.dispatch(&self.pipes.dequant_q8_0_to_f16, .{ ceilDiv(M * K, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &t.gpu_buffer, &made[n] }, &dq, @sizeOf(DequantQ8_0Push), 0);
+            cache.putAssumeCapacity(@intFromPtr(t.gpu_buffer.handle), made[n]);
+            self.q8_f16_cache_bytes += @as(usize, M) * K * @sizeOf(u16);
+            n += 1;
+        };
+        return cache.get(key).?.handle;
+    }
+
+    fn freeWeightCacheGroups(self: *ForwardGemma) void {
+        self.q8_f16_group_of.deinit(self.allocator);
+        self.q8_f16_group_of = .{};
+        if (self.q8_f16_groups.len > 0) self.allocator.free(self.q8_f16_groups);
+        self.q8_f16_groups = &.{};
     }
 
     fn freeBatch(self: *ForwardGemma) void {
@@ -4928,6 +4970,136 @@ test "batched decode past split_min gets a partial row per sequence" {
 /// the R9700, Muse Glimmer 30B's whole-prompt path prefills 8,192 tokens at
 /// 194 tok/s and 16,000 at 81; in 2,048-token chunks, at 557 and 524.
 const muse_long_prefill_min: u32 = 4096;
+
+/// Prefill GEMMs that share one converted activation (`a_preconv`) form a
+/// group: Q, K, V and Muse's attention gate read the pre-attention norm, and
+/// the FFN's (or the shared expert's) gate and up the pre-FFN norm. The first
+/// converts it, to F16 on the F16-copy path or to Q8 on the Q8 path, and the
+/// rest read that conversion. So a group's weights take F16 copies together
+/// or not at all: a copied Q with an uncopied K would give K a Q8 activation
+/// left over from an earlier GEMM. The attention output and the FFN down
+/// projection convert their own activation and are groups of one.
+const group_weights_max = 4;
+const WeightCacheGroup = struct {
+    weights: [group_weights_max]?*const LoadedTensor = @splat(null),
+    /// Bytes of the group's F16 copies.
+    bytes: u64 = 0,
+};
+
+const weight_cache_kinds = [_][]const []const u8{
+    &.{ "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight" },
+    &.{"attn_output.weight"},
+    &.{ "ffn_gate.weight", "ffn_up.weight" },
+    &.{"ffn_down.weight"},
+};
+
+/// The groups whose weights the F16 cache may copy, kind by kind in the order
+/// of `weight_cache_kinds`, each kind's in layer order: the groups whose
+/// weights are all 2-D Q8_0. A group with any other weight never takes the
+/// F16 path, so it shares its activation consistently. `model` provides
+/// getLayer(layer, name).
+fn weightCacheGroups(allocator: std.mem.Allocator, model: anytype, n_layers: u32) ![]WeightCacheGroup {
+    var groups: std.ArrayList(WeightCacheGroup) = .empty;
+    errdefer groups.deinit(allocator);
+    for (weight_cache_kinds) |names| {
+        for (0..n_layers) |li| {
+            var g = WeightCacheGroup{};
+            var n: usize = 0;
+            var q8 = true;
+            for (names) |name| if (model.getLayer(@intCast(li), name)) |t| {
+                q8 = q8 and t.info.type_ == .q8_0 and t.info.n_dims == 2;
+                g.weights[n] = t;
+                g.bytes += t.info.numElements() * @sizeOf(u16);
+                n += 1;
+            };
+            if (n > 0 and q8) try groups.append(allocator, g);
+        }
+    }
+    return groups.toOwnedSlice(allocator);
+}
+
+/// Whether a group of `group_bytes` of F16 copies may join a cache holding
+/// `cached_bytes`: under `cap` (ZINC_PRE_DEQUANT_MB), with 2 GiB of the
+/// device's `free_bytes` left beside it, as for a single weight before.
+fn weightGroupFits(cached_bytes: u64, group_bytes: u64, cap: u64, free_bytes: u64) bool {
+    const reserve: u64 = 2 * 1024 * 1024 * 1024;
+    return cached_bytes + group_bytes <= cap and free_bytes >= group_bytes + reserve;
+}
+
+test "F16 weight copies are taken a whole group at a time" {
+    const mib: u64 = 1024 * 1024;
+    const gib: u64 = 1024 * mib;
+    // Gemma 4 26B-A4B's layer 0: Q is 4,096 rows of 2,816 Q8_0 weights (22 MiB
+    // as F16), K and V 2,048 rows each (11 MiB). With a 30 MiB cap the
+    // per-weight rule took Q alone; the group is refused whole, so Q, K and V
+    // all stay on the Q8 path.
+    const q: u64 = 4096 * 2816 * 2;
+    const kv: u64 = 2048 * 2816 * 2;
+    try std.testing.expect(!weightGroupFits(0, q + 2 * kv, 30 * mib, 30 * gib));
+    try std.testing.expect(weightGroupFits(0, q + 2 * kv, 100 * mib, 30 * gib));
+    // The same with the device's free memory as the cut: room for Q and 2 GiB
+    // beside it, not for the group.
+    try std.testing.expect(!weightGroupFits(0, q + 2 * kv, 12 * gib, 2 * gib + q));
+    try std.testing.expect(weightGroupFits(0, q + 2 * kv, 12 * gib, 2 * gib + q + 2 * kv));
+    // The cap counts what is cached already.
+    try std.testing.expect(!weightGroupFits(12 * gib - q, q + 2 * kv, 12 * gib, 30 * gib));
+}
+
+test "the F16 weight cache groups weights that share a converted activation" {
+    const T = struct {
+        fn tensor(t: gguf.GGMLType, rows: u64, cols: u64) LoadedTensor {
+            return .{ .info = .{ .name = "", .n_dims = 2, .dims = .{ cols, rows, 1, 1 }, .type_ = t, .offset = 0 }, .gpu_buffer = .{ .handle = null, .size = 0 } };
+        }
+    };
+    const E = struct { name: []const u8, t: LoadedTensor };
+    const Fake = struct {
+        layers: []const []const E,
+        pub fn getLayer(self: *const @This(), layer: u32, name: []const u8) ?*const LoadedTensor {
+            for (self.layers[layer]) |*e| if (std.mem.eql(u8, e.name, name)) return &e.t;
+            return null;
+        }
+    };
+    // Layer 0: a sliding layer, all Q8_0. Layer 1: a global layer without V.
+    // Layer 2: a Q6_K V, so its attention group never takes the copies.
+    const l0 = [_]E{
+        .{ .name = "attn_q.weight", .t = T.tensor(.q8_0, 4096, 2816) },
+        .{ .name = "attn_k.weight", .t = T.tensor(.q8_0, 2048, 2816) },
+        .{ .name = "attn_v.weight", .t = T.tensor(.q8_0, 2048, 2816) },
+        .{ .name = "attn_output.weight", .t = T.tensor(.q8_0, 2816, 4096) },
+        .{ .name = "ffn_gate.weight", .t = T.tensor(.q8_0, 2112, 2816) },
+        .{ .name = "ffn_up.weight", .t = T.tensor(.q8_0, 2112, 2816) },
+        .{ .name = "ffn_down.weight", .t = T.tensor(.q8_0, 2816, 2112) },
+    };
+    const l1 = [_]E{
+        .{ .name = "attn_q.weight", .t = T.tensor(.q8_0, 8192, 2816) },
+        .{ .name = "attn_k.weight", .t = T.tensor(.q8_0, 1024, 2816) },
+        .{ .name = "attn_output.weight", .t = T.tensor(.q4_k, 2816, 8192) },
+    };
+    const l2 = [_]E{
+        .{ .name = "attn_q.weight", .t = T.tensor(.q8_0, 8192, 2816) },
+        .{ .name = "attn_k.weight", .t = T.tensor(.q8_0, 2048, 2816) },
+        .{ .name = "attn_v.weight", .t = T.tensor(.q6_k, 2048, 2816) },
+    };
+    const fake = Fake{ .layers = &.{ &l0, &l1, &l2 } };
+    const q_kv_bytes: u64 = (4096 + 2048 + 2048) * 2816 * 2;
+    const groups = try weightCacheGroups(std.testing.allocator, &fake, 3);
+    defer std.testing.allocator.free(groups);
+    // Q/K/V of layers 0 and 1 (layer 2's Q6_K V keeps its group on the Q8
+    // path), then layer 0's output (layer 1's is Q4_K), gate/up and down.
+    try std.testing.expectEqual(@as(usize, 5), groups.len);
+    try std.testing.expectEqual(&l0[0].t, groups[0].weights[0].?);
+    try std.testing.expectEqual(&l0[1].t, groups[0].weights[1].?);
+    try std.testing.expectEqual(&l0[2].t, groups[0].weights[2].?);
+    try std.testing.expectEqual(@as(?*const LoadedTensor, null), groups[0].weights[3]);
+    try std.testing.expectEqual(q_kv_bytes, groups[0].bytes);
+    try std.testing.expectEqual(&l1[0].t, groups[1].weights[0].?);
+    try std.testing.expectEqual(&l1[1].t, groups[1].weights[1].?);
+    try std.testing.expectEqual(@as(?*const LoadedTensor, null), groups[1].weights[2]);
+    try std.testing.expectEqual(&l0[3].t, groups[2].weights[0].?);
+    try std.testing.expectEqual(&l0[4].t, groups[3].weights[0].?);
+    try std.testing.expectEqual(&l0[5].t, groups[3].weights[1].?);
+    try std.testing.expectEqual(&l0[6].t, groups[4].weights[0].?);
+}
 
 /// ZINC_ATTN_V2 (default on; 0/off/false/no turn it off): the coalesced
 /// warp-per-key prefill attention kernels.
