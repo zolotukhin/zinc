@@ -104,12 +104,12 @@ A bench that wraps each gate/up + down in an emulated layer (a 21 MB weight
 read, the 2 MiB state read and written in SSM layers only, a 12 MB read)
 reproduced it:
 
-| State in SSM layers | Down fast share | Down mean |
-| --- | --- | --- |
-| Read and written | 38.8% | 18.29 µs |
-| Read only | 91.6% | 13.86 µs |
-| None | 92.3% | |
-| Written with non-temporal stores | 90.1% | 14.05 µs |
+| State in SSM layers              | Down fast share | Down mean |
+| -------------------------------- | --------------- | --------- |
+| Read and written                 | 38.8%           | 18.29 µs  |
+| Read only                        | 91.6%           | 13.86 µs  |
+| None                             | 92.3%           |           |
+| Written with non-temporal stores | 90.1%           | 14.05 µs  |
 
 `ssm_decode_fused_nt` (#254) stores the state non-temporally, same values,
 and `ZINC_SSM_NT=0` turns it off. In situ, the down's fast share went from
