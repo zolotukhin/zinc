@@ -120,6 +120,13 @@ int rocm_commit_and_wait_checked(CudaCmd* cmd);
 // ROCm FP32 prefill projection in column panels. Returns zero if the caller needs the portable kernel.
 int rocm_try_sgemm(CudaCtx* ctx, unsigned rows, unsigned cols, unsigned count, unsigned panel,
                    CudaBuf* weights, CudaBuf* input, CudaBuf* output);
+// ROCm only: run Qwen4's prefill F16 GEMMs (cuda_cublas_hgemm, beta 0) with
+// the algorithms of rocm_shim.c's measured hipBLASLt table where it covers the
+// shape, instead of hipblasGemmEx's. Returns 1 when on. *library_version gets
+// the hipBLASLt version (0 if not loaded); the table applies to one build.
+int rocm_hgemm_tuned(CudaCtx* ctx, int enable, int* library_version);
+// GEMMs run from the table so far (tools/validate_rocm_lt_gemm.c).
+uint64_t rocm_hgemm_tuned_calls(CudaCtx* ctx);
 void cuda_commit_async(CudaCmd* cmd);
 void cuda_wait(CudaCmd* cmd);
 void cuda_release_completed(CudaCmd* cmd);

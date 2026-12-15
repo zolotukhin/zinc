@@ -2854,6 +2854,19 @@ pub const ForwardCuda = struct {
                 log.info("CUDA graph: off for Qwen4", .{});
             }
             log.info("Qwen4: {d} hyper-connection streams, batched prefill in chunks of {d}", .{ self.q4.?.layout.hc, qwen4_prefill_chunk });
+            // Prefill F16 GEMMs from rocm_shim.c's measured hipBLASLt table:
+            // a deliberate change of summation order (not bit-identical to
+            // hipblasGemmEx) for faster prompts; fixed per (M, K, N), so
+            // deterministic. ZINC_HGEMM_TUNED=0 keeps hipblasGemmEx.
+            if (comptime is_rocm) {
+                if (envFlag("ZINC_HGEMM_TUNED", true)) {
+                    var version: c_int = 0;
+                    if (shim.rocm_hgemm_tuned(ctx, 1, &version) != 0)
+                        log.info("Qwen4: prefill GEMMs use the tuned hipBLASLt table (hipBLASLt {d})", .{version})
+                    else
+                        log.info("Qwen4: no tuned GEMM table for this GPU and hipBLASLt {d}; prefill GEMMs use hipblasGemmEx", .{version});
+                }
+            }
             if (model.fitq != null) {
                 self.fitq = try FitqScratch.init(&init_guard, &self);
                 if (envFlag("ZINC_FITQ_CHECK", false)) self.fitq_check_left = @intCast(model.fitq.?.layers.len);

@@ -201,7 +201,7 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | Vulkan infrastructure                   | `src/vulkan/`, `src/shaders/*.comp`                                                  |
 | Metal infrastructure                    | `src/metal/`, `src/shaders/metal/*.metal`                                            |
 | Shared ROCm/CUDA infrastructure         | `src/cuda/`                                                                          |
-| ROCm C ABI and execution errors         | `src/rocm/rocm_shim.c`, `src/cuda/command.zig`                                       |
+| ROCm C ABI and execution errors         | `src/rocm/rocm_shim.c`, `src/rocm/rocm_lt_*.h`, `src/cuda/command.zig`               |
 | Level Zero (Intel) C ABI and kernels    | `src/level_zero/level_zero_shim.c`, `tools/level_zero_kernels.zig`                   |
 | Qwen chunked prefill and prompt reuse   | `src/compute/forward_cuda.zig`                                                       |
 | ROCm Qwen KV storage accounting         | `src/compute/kv_storage.zig`                                                         |
@@ -225,6 +225,9 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | Qwen4 MoE verify kernels against decode's, bit for bit            | `tools/validate_rocm_moe_grouped.c`                                                   |
 | Qwen4 QSA selection, single and split, vs a reference and the CPU | `tools/validate_rocm_qsa_select.c`                                                    |
 | Qwen4 hc up/mix kernels against a reference, decode and verify    | `tools/validate_rocm_hc_up_mix.c`                                                     |
+| Qwen4 prefill GEMM table: survey and generator                    | `tools/rocm_lt_gemm_survey.cpp`, `tools/rocm_lt_gemm_table.py`                        |
+| Qwen4 prefill GEMM table at every token count, vs hipBLAS         | `tools/validate_rocm_lt_gemm.c`                                                       |
+| hipBLASLt declarations against the real header, at compile time   | `tools/check_rocm_lt_abi.cpp`                                                         |
 | Exact-prefix cache parity                                         | `tools/validate_rocm_prompt_cache.mjs`                                                |
 | Qwen4 request slots against one request, bit for bit              | `tools/validate_rocm_qwen4_slots.mjs`                                                 |
 | Model-specific projection pipeline selection                      | `src/compute/projection_specializations.zig`, `src/compute/dmmv.zig`                  |

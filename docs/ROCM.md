@@ -179,6 +179,25 @@ download is 34.9 GB.
   matched plain decode's on ten short test prompts and on a 58K- and a
   120K-token prompt. The measurements are in
   [Native context](ROCM_NATIVE_CONTEXT.md#qwen4-35b-a3b).
+- **Prompt GEMMs.** With ROCm 10.2.0's hipBLASLt on a `gfx1201` card such as
+  the R9700, Qwen4's F16 prompt-processing GEMMs take their hipBLASLt kernels
+  from a fixed table rather than hipblasGemmEx's default choice: for each
+  shape and range of prompt rows, the fastest kernel measured on the R9700
+  that repeats bit for bit and needs no workspace. On the default server,
+  prompts of 69 to 360 tokens prefill 4.1–4.5% faster, a 3,962-token prompt
+  2.1% and a 31,624-token prompt 1.9%. These kernels add in a different
+  order, so logits differ from hipblasGemmEx's in the last bits and a greedy
+  reply can change at a near-tie. Teacher-forced against llama.cpp's HIP
+  build, they stay as close to it as hipblasGemmEx's within the measurement:
+  the mean difference in the log-probability of its greedy token is 0.0290
+  against 0.0278 over 512 positions after 4K prompts (±0.0022), and 0.0004
+  against 0.0005 after a 32K prompt. The table never times anything at run
+  time, so a prompt gets the same reply on every run and after a restart.
+  `ZINC_HGEMM_TUNED=0` keeps hipblasGemmEx's kernels. Other GPUs and any
+  other hipBLASLt version or build use them anyway, until
+  `tools/rocm_lt_gemm_survey.cpp` and `tools/rocm_lt_gemm_table.py` measure a
+  table for them and `tools/check_rocm_lt_abi.cpp` compiles against that
+  version's `hipblaslt.h`.
 - **MTP.** Speculative decoding with the model's own MTP block is on by
   default and keeps its speedup at long context. A greedy reply matches one
   decoded without drafting, except after a prompt-lookup draft of more than
