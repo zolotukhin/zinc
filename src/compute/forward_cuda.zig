@@ -7157,7 +7157,13 @@ pub const ForwardCuda = struct {
                             //   every earlier launch has finished. The packet
                             //   processor launches packets in queue order, so
                             //   the tail cannot start before the main launch
-                            //   has, and it sees every earlier write.
+                            //   has, and it sees every earlier write. Both are
+                            //   the HSA AQL queue rules (packets launch in
+                            //   order and may complete out of order; a packet
+                            //   with the barrier bit set launches only after
+                            //   all preceding packets complete), not properties
+                            //   of one GPU or driver. A probe checked them on
+                            //   the R9700 (PR #265).
                             // - What follows. Only this tail is ever launched
                             //   unordered, so the next dispatch keeps its
                             //   barrier bit and waits for both GEMM launches.
@@ -7173,13 +7179,16 @@ pub const ForwardCuda = struct {
                             //   test checks that the launches cover every token
                             //   once). With acc_mode (out += tile) on, that
                             //   disjointness keeps the two launches'
-                            //   read-modify-writes independent.
+                            //   read-modify-writes independent. `disjoint`
+                            //   rechecks it here, so a plan that ever broke it
+                            //   would launch the tail in order instead.
                             // A captured stream keeps the ordinary launch (see
                             // rocm_dispatch_unordered), and
                             // ZINC_PREFILL_WMMA_OVERLAP=0 launches the tail in
                             // order.
                             const tail_pipe = self.wmmaPipe(idx, tail.tile);
-                            if (envFlag("ZINC_PREFILL_WMMA_OVERLAP", true))
+                            const disjoint = plan.main.tile * plan.main.tiles == tail.first;
+                            if (disjoint and envFlag("ZINC_PREFILL_WMMA_OVERLAP", true))
                                 cmd.dispatchUnordered(tail_pipe, .{ ceilDiv(M, 128), tail.tiles, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, out }, &tail_push, @sizeOf(GemmPush), 0)
                             else
                                 cmd.dispatch(tail_pipe, .{ ceilDiv(M, 128), tail.tiles, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, out }, &tail_push, @sizeOf(GemmPush), 0);

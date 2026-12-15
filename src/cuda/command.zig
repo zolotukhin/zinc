@@ -70,6 +70,11 @@ pub const CudaCommand = struct {
         push_size: usize,
         shared_bytes: u32,
     ) void {
+        comptime {
+            const backend = @import("build_options").backend;
+            if (!std.mem.eql(u8, backend, "rocm") and !std.mem.eql(u8, backend, "level_zero"))
+                @compileError("dispatchUnordered: only the ROCm and Level Zero shims define rocm_dispatch_unordered");
+        }
         if (self.handle == null or pipe.handle == null) return;
         self.dispatch_count += 1;
         var c_bufs: [32]?*shim.CudaBuf = undefined;

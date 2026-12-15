@@ -11252,7 +11252,11 @@ extern "C" __global__ void swiglu_quantize_act_q8_0(const float* __restrict__ ga
 // (y[i] += x[i]), so the residual is the same bit for bit. Each (token, row)
 // has exactly one owner across a launch and its tail launch, so the
 // read-modify-write cannot race. Contraction is off so the addition stays a
-// plain add, as add_inplace's is. acc_mode selects between two whole copies of
+// plain add, as add_inplace's is: hipRTC compiles this with clang, whose HIP
+// default (-ffp-contract=fast-honor-pragmas) obeys the pragma, so an inlined
+// scale multiply cannot fuse into it. Only the ROCm build compiles this code
+// (see the #if above); tools/validate_rocm_wmma_acc.c checks the residual word
+// for word against the GEMM plus add_inplace. acc_mode selects between two whole copies of
 // the loop: a per-element branch would cost the overwriting copy its
 // vectorized stores. ROW_CHECK guards M that is not a multiple of the tile.
 template <bool ACC, bool ROW_CHECK, unsigned NFRAG>
