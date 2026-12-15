@@ -376,6 +376,13 @@ every token:
   request to repeat output past about 2 KiB is cut, and a loop runs on and is
   cut a few KiB in.
 
+Separately from loops, a non-streamed answer with thinking on is ended where
+the model restarts it: where its first 96 bytes come again at the start of a
+line, the rest is dropped (assistant turns sent back as history are trimmed
+the same way). An answer whose first line comes again right away, such as one
+line asked for ten times, is kept; a block of several lines asked for more
+than once is cut to its first copy.
+
 The server then ends generation, logs a warning, and reports the cut beside
 `finish_reason: "stop"`, in the non-streaming choice and in the final
 streaming chunk. A non-streaming reply keeps the text up to the end of the

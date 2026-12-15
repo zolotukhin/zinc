@@ -3583,6 +3583,9 @@
         let prefixLen = Math.min(s.length, 96);
         if (prefixLen < 48) return -1;
         let prefix = s.slice(0, prefixLen);
+        // As the server's: a first line that comes again right away was asked for.
+        let firstEnd = s.indexOf('\n');
+        if (firstEnd > 0 && s.slice(firstEnd).replace(/^[\r\n]+/, '').split(/\r?\n/, 1)[0] === s.slice(0, firstEnd)) return -1;
         let searchFrom = prefixLen + 64;
         while (searchFrom + prefixLen <= s.length) {
           let idx = s.indexOf(prefix, searchFrom);

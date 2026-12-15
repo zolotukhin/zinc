@@ -2680,11 +2680,22 @@ fn sanitizeStreamingThinkingOutput(text: []const u8, buf: []u8) ![]const u8 {
     return buf[0..pos];
 }
 
+/// Where a model that restarted its answer wrote its opening again: the first
+/// 96 bytes, found again at the start of a line. An answer whose first line
+/// comes again right away (blank lines aside) was asked to repeat it, such as
+/// one line ten times, and is not trimmed; a block of several lines asked for
+/// more than once still is, to its first copy.
 fn findRestartedAnswerStart(text: []const u8) ?usize {
     if (text.len < 160) return null;
     const prefix_len: usize = @min(text.len, @as(usize, 96));
     if (prefix_len < 48) return null;
     const prefix = text[0..prefix_len];
+    if (std.mem.indexOfScalar(u8, text, '\n')) |first_end| {
+        const rest = std.mem.trimStart(u8, text[first_end..], "\r\n");
+        const line = text[0..first_end];
+        if (line.len > 0 and std.mem.startsWith(u8, rest, line) and
+            (rest.len == line.len or rest[line.len] == '\n' or rest[line.len] == '\r')) return null;
+    }
     var search_from: usize = prefix_len + @as(usize, 64);
     while (search_from + prefix_len <= text.len) {
         const idx = std.mem.indexOfPos(u8, text, search_from, prefix) orelse return null;
@@ -5502,6 +5513,22 @@ test "findStreamingStopStart detects leaked prompt-analysis tail" {
         "<think>\nThinking Process:\n1. Analyze the Request:\n" ++
         "    *   Current State: The assistant has already provided a response in the few-shot example.";
     try std.testing.expect(findStreamingStopStart(raw, chat_stop_strs[0..], false) != null);
+}
+
+test "trimRestartedAnswer keeps a line the request asked for again" {
+    const line = "The loop detector must leave legitimate answers alone.";
+    var buf: [1024]u8 = undefined;
+    for ([_][]const u8{ "\n", "\n\n" }) |sep| {
+        var len: usize = 0;
+        for (0..10) |i| {
+            if (i > 0) len += (try std.fmt.bufPrint(buf[len..], "{s}", .{sep})).len;
+            len += (try std.fmt.bufPrint(buf[len..], "{s}", .{line})).len;
+        }
+        try std.testing.expectEqualStrings(buf[0..len], trimRestartedAnswer(buf[0..len]));
+    }
+    const long = "A line longer than the restart check's window of ninety-six bytes, asked for three times by the user.";
+    const three = long ++ "\n" ++ long ++ "\n" ++ long;
+    try std.testing.expectEqualStrings(three, trimRestartedAnswer(three));
 }
 
 test "trimRestartedAnswer strips duplicated restart from opening paragraph" {

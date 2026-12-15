@@ -417,6 +417,14 @@ test('splitDisplayContent strips restarted answer duplicates', () => {
   );
 });
 
+test('splitDisplayContent keeps a line the request asked for ten times', () => {
+  const { splitDisplayContent, findRestartedAnswerStart } = loadChatUiApi();
+  const ten = Array(10).fill('The loop detector must leave legitimate answers alone.').join('\n');
+
+  expect(findRestartedAnswerStart(ten)).toBe(-1);
+  expect(splitDisplayContent(ten, false).answer).toBe(ten);
+});
+
 test('splitDisplayContent cleans planning and repeated restarts from a plain answer without reasoning tags', () => {
   const { splitDisplayContent } = loadChatUiApi();
   const raw = [
