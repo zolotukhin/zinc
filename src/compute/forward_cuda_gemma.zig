@@ -725,7 +725,11 @@ pub const ForwardGemma = struct {
     /// plan (`planPrefill`), never on the memory free when a prompt runs.
     q8_f16_planned: std.AutoHashMapUnmanaged(usize, u32) = .{},
     /// The mirrored rings' extra bytes the plan counted at init: request slots
-    /// on the same cache plan with the same.
+    /// on the same cache plan with the same. Kept when init falls back to a
+    /// plain ring because the card's free memory is short: the plan, and with
+    /// it the chunk and the longest whole prompt, which move the logits, is a
+    /// function of the estimate's inputs, never of the memory free at init.
+    /// That fallback only leaves the mirror's bytes unused.
     mirror_plan_bytes: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, model: *loader.Model, max_ctx: u32) !ForwardGemma {
