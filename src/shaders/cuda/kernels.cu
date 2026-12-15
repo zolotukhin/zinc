@@ -17297,7 +17297,9 @@ extern "C" __global__ void q8_attention_prepare_kv_f16(const ZincKvQ8* k, const 
 // F32-cache twin of q8_attention_prepare_kv_f16, one copy per KV head (the
 // caller batches the GEMMs over KV heads, see f32BlasAttention). Four values
 // per thread; requires hd % 4 == 0.
-template <typename Kv>
+// KSteps writes K in f32_attention_qk_softmax_f16's order instead of the
+// GEMM's: [kv head][16 steps of 16 dims][key][16], the same halves (hd 256).
+template <typename Kv, bool KSteps = false>
 __device__ __forceinline__ void zinc_attention_prepare_kv_f16(const Kv* k, const Kv* v,
                                                               half* pk, half* pv, Q8BlasPush pc) {
     size_t i=((size_t)blockIdx.x*blockDim.x+threadIdx.x)*4u;
@@ -17307,7 +17309,9 @@ __device__ __forceinline__ void zinc_attention_prepare_kv_f16(const Kv* k, const
     size_t source=(((size_t)pc.start+key)*pc.kv_heads+kv_head)*pc.hd+d;
     float4 kk=make_float4(0.f,0.f,0.f,0.f), vv=kk;
     if(pc.start+key<pc.base+pc.rows) { kk=zinc_kv_load4(k,source); vv=zinc_kv_load4(v,source); }
-    pk[i]=__float2half_rn(kk.x);pk[i+1]=__float2half_rn(kk.y);pk[i+2]=__float2half_rn(kk.z);pk[i+3]=__float2half_rn(kk.w);
+    // d % 4 == 0, so the four values stay inside one 16-dim step.
+    const size_t ki=KSteps?(((size_t)kv_head*16u+d/16u)*pc.keys+key)*16u+d%16u:i;
+    pk[ki]=__float2half_rn(kk.x);pk[ki+1]=__float2half_rn(kk.y);pk[ki+2]=__float2half_rn(kk.z);pk[ki+3]=__float2half_rn(kk.w);
     pv[i]=__float2half_rn(vv.x);pv[i+1]=__float2half_rn(vv.y);pv[i+2]=__float2half_rn(vv.z);pv[i+3]=__float2half_rn(vv.w);
 }
 extern "C" __global__ void f32_attention_prepare_kv_f16(const float* k, const float* v,
@@ -17318,6 +17322,15 @@ extern "C" __global__ void f32_attention_prepare_kv_f16(const float* k, const fl
 extern "C" __global__ void f32_attention_prepare_kv_f16_q8kv(const ZincKvQ8* k, const ZincKvQ8* v,
                                                              half* pk, half* pv, Q8BlasPush pc) {
     zinc_attention_prepare_kv_f16(k, v, pk, pv, pc);
+}
+// The two above with K in step order, for f32_attention_qk_softmax_f16.
+extern "C" __global__ void f32_attention_prepare_kv_f16_steps(const float* k, const float* v,
+                                                              half* pk, half* pv, Q8BlasPush pc) {
+    zinc_attention_prepare_kv_f16<float, true>(k, v, pk, pv, pc);
+}
+extern "C" __global__ void f32_attention_prepare_kv_f16_q8kv_steps(const ZincKvQ8* k, const ZincKvQ8* v,
+                                                                   half* pk, half* pv, Q8BlasPush pc) {
+    zinc_attention_prepare_kv_f16<ZincKvQ8, true>(k, v, pk, pv, pc);
 }
 extern "C" __global__ void q8_attention_prepare_q(const float* q, float* packed, float* acc,
                                                   float* state, Q8BlasPush pc) {
@@ -17431,6 +17444,179 @@ extern "C" __global__ void q8_attention_softmax_f16_qsa(float* scores, float* ac
                                                         const unsigned* mask, QsaBlasPush pc) {
     zinc_q8_attention_softmax(scores,acc,state,probabilities,pc.b,QsaMask{mask,pc.words,pc.kpool,pc.n_top});
 }
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL) // gfx12 WMMA: not built for Intel
+// One 1,024-key tile of f32BlasAttention's QK GEMM and q8_attention_softmax_f16
+// in one kernel, bit for bit: the F32 scores never leave registers. A
+// workgroup of 8 waves takes 32 query rows of one KV head; grid =
+// (ceil(G * T / 32), kv heads), block 256; head_dim 256, keys == 1024.
+// - The scores: hipBLAS (ROCm 10.2, R9700) computes each 16x16 tile of this
+//   F16 -> F32 GEMM as one v_wmma_f32_16x16x16_f16 chain over head_dim whose
+//   first 16-dim step is 8 * ((query row / 128) % 2) (its StaggerU start;
+//   rows in the GEMM's order, G * T per KV head). Here each tile is the same
+//   chain with that start. The WMMA computes S^T (A = keys, B = queries), so
+//   lane (i, h) holds query row i, keys 8h..8h+7 of a 16-key tile.
+// - The softmax: the same scale, mask, fmaxf (order-free), expf and F16
+//   probabilities per element, and the same sum order. Softmax thread t of
+//   256 adds its keys t, t+256, t+512, t+768 in turn; zinc_block_reduce_sum
+//   then adds by shfl_down 16, 8, 4, 2, 1 within each warp and again over the
+//   8 warp sums. Wave w here owns exactly threads 32w..32w+31's keys, as key
+//   tiles 32w + 16a + 256r (a = 0, 1; r = 0..3), thread 32w + 16a + 8h + e in
+//   register e of lane (., h). A lane's four r terms are a thread's sum; the
+//   o = 16 step adds a = 0 and a = 1 in the lane, o = 8 is the one exchange
+//   (h), and o = 4, 2, 1 add registers e. Adding a zero is exact, so the
+//   reductions' idle lanes need no counterpart.
+// - K arrives in step order (f32_attention_prepare_kv_f16*_steps), so each
+//   operand load is 512 contiguous bytes; Q stays in LDS, rows padded to
+//   264 halves against bank conflicts.
+// Init checks the whole sequence against the GEMM path on the model's shape
+// (ForwardCuda.checkFusedAttention) and keeps the GEMM path if any word
+// differs: the start rule belongs to the hipBLAS solution, not to this code.
+#define ZINC_FA_QS 264u
+extern "C" __global__ __launch_bounds__(256) void f32_attention_qk_softmax_f16(
+    const half* __restrict__ q, const half* __restrict__ ksteps, float* __restrict__ acc,
+    float* __restrict__ state, half* __restrict__ probabilities, Q8BlasPush pc) {
+    typedef _Float16 zinc_fa_h8 __attribute__((ext_vector_type(8)));
+    typedef float zinc_fa_f8 __attribute__((ext_vector_type(8)));
+    const unsigned G = pc.heads / pc.kv_heads, T = pc.rows, R = G * T, keys = pc.keys;
+    const unsigned g = blockIdx.y, r0 = blockIdx.x * 32u;
+    const unsigned tid = threadIdx.x, w = tid >> 5, L = tid & 31u, i = L & 15u, h = L >> 4;
+    __shared__ __attribute__((aligned(16))) _Float16 sq[32u * ZINC_FA_QS];
+    __shared__ float smax[8][32];
+    __shared__ float swsum[8][32];
+    __shared__ float srow[32][2];
+    const _Float16* qg = (const _Float16*)q + (size_t)g * R * 256u;
+    for (unsigned e = tid; e < 32u * 32u; e += 256u) {
+        const unsigned row = e >> 5, cidx = e & 31u, rr = min(r0 + row, R - 1u);
+        *(uint4*)&sq[row * ZINC_FA_QS + cidx * 8u] = *(const uint4*)&qg[(size_t)rr * 256u + cidx * 8u];
+    }
+    __syncthreads();
+    // A workgroup's 32 rows lie in one 128-row block: one start for all.
+    const unsigned rot = ((r0 / 128u) & 1u) * 8u;
+    const _Float16* kg = (const _Float16*)ksteps + (size_t)g * 16u * keys * 16u;
+    zinc_fa_f8 c[2][8];
+#pragma unroll
+    for (int rt = 0; rt < 2; rt++)
+#pragma unroll
+        for (int n = 0; n < 8; n++) c[rt][n] = zinc_fa_f8{0, 0, 0, 0, 0, 0, 0, 0};
+    {
+        // The next step's K operands load while this step's WMMAs run.
+        zinc_fa_h8 bcur[8], bnext[8];
+#pragma unroll
+        for (int n = 0; n < 8; n++) {
+            const unsigned kb = 32u * w + 16u * (n & 1) + 256u * (n >> 1);
+            bcur[n] = kb < keys ? *(const zinc_fa_h8*)&kg[((size_t)rot * keys + kb + i) * 16u + 8u * h] : zinc_fa_h8{};
+        }
+        for (unsigned st = 0; st < 16u; st++) {
+            const unsigned s = (st + rot) & 15u, sn = (st + 1u + rot) & 15u;
+#pragma unroll
+            for (int n = 0; n < 8; n++) {
+                const unsigned kb = 32u * w + 16u * (n & 1) + 256u * (n >> 1);
+                bnext[n] = (st < 15u && kb < keys) ? *(const zinc_fa_h8*)&kg[((size_t)sn * keys + kb + i) * 16u + 8u * h] : zinc_fa_h8{};
+            }
+            const zinc_fa_h8 a0 = *(const zinc_fa_h8*)&sq[i * ZINC_FA_QS + s * 16u + 8u * h];
+            const zinc_fa_h8 a1 = *(const zinc_fa_h8*)&sq[(16u + i) * ZINC_FA_QS + s * 16u + 8u * h];
+#pragma unroll
+            for (int n = 0; n < 8; n++) {
+                const unsigned kb = 32u * w + 16u * (n & 1) + 256u * (n >> 1);
+                if (kb < keys) {
+                    c[0][n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(bcur[n], a0, c[0][n]);
+                    c[1][n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(bcur[n], a1, c[1][n]);
+                }
+            }
+#pragma unroll
+            for (int n = 0; n < 8; n++) bcur[n] = bnext[n];
+        }
+    }
+    // Scale and mask as the softmax does; a lane's max over its row's keys, then over h.
+    const float scale = pc.scale ? __uint_as_float(pc.scale) : rsqrtf((float)pc.hd);
+#pragma unroll
+    for (int rt = 0; rt < 2; rt++) {
+        const unsigned rg = r0 + rt * 16u + i, last = pc.base + rg % T;
+        float m = -3.4e38f;
+#pragma unroll
+        for (int n = 0; n < 8; n++) {
+            const unsigned kb = 32u * w + 16u * (n & 1) + 256u * (n >> 1) + 8u * h;
+#pragma unroll
+            for (int e = 0; e < 8; e++) {
+                float s = -3.4e38f;
+                if (kb + e < keys) {
+                    s = pc.start + kb + e <= last ? c[rt][n][e] * scale : -3.4e38f;
+                    m = fmaxf(m, s);
+                }
+                c[rt][n][e] = s;
+            }
+        }
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 16));
+        if (h == 0) smax[w][rt * 16 + i] = m;
+    }
+    __syncthreads();
+    if (tid < 32u) {
+        float m = smax[0][tid];
+#pragma unroll
+        for (int ww = 1; ww < 8; ww++) m = fmaxf(m, smax[ww][tid]);
+        const unsigned rg = r0 + tid;
+        if (rg < R) {
+            const size_t r = (size_t)g * R + rg;
+            const float maximum = fmaxf(state[2 * r], m), rescale = expf(state[2 * r] - maximum);
+            state[2 * r] = maximum;
+            srow[tid][0] = maximum;
+            srow[tid][1] = rescale;
+        } else {
+            srow[tid][0] = m;
+            srow[tid][1] = 1.0f;
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int rt = 0; rt < 2; rt++) {
+        const unsigned row = rt * 16u + i, rg = r0 + row;
+        const float maximum = srow[row][0];
+        float v[2][8];
+#pragma unroll
+        for (int e = 0; e < 8; e++) v[0][e] = v[1][e] = 0.0f;
+        half* prow = probabilities + ((size_t)g * R + min(rg, R - 1u)) * keys;
+#pragma unroll
+        for (int n = 0; n < 8; n++) {
+            const unsigned kb = 32u * w + 16u * (n & 1) + 256u * (n >> 1) + 8u * h;
+            if (kb < keys) {
+                zinc_fa_h8 out;
+#pragma unroll
+                for (int e = 0; e < 8; e++) {
+                    const float s = c[rt][n][e], p = s > -3.0e38f ? expf(s - maximum) : 0.0f;
+                    out[e] = (_Float16)(half)p;
+                    v[n & 1][e] += p;
+                }
+                if (rg < R) *(zinc_fa_h8*)&prow[kb] = out;
+            }
+        }
+        float y[8];
+#pragma unroll
+        for (int e = 0; e < 8; e++) { const float x = v[0][e] + v[1][e]; y[e] = x + __shfl_xor_sync(0xffffffffu, x, 16); }
+        const float sum = ((y[0] + y[4]) + (y[2] + y[6])) + ((y[1] + y[5]) + (y[3] + y[7]));
+        if (h == 0) swsum[w][row] = sum;
+    }
+    __syncthreads();
+    if (tid < 32u) {
+        const unsigned rg = r0 + tid;
+        if (rg < R) {
+            const float* s = &swsum[0][tid];
+            const float sum = ((s[0] + s[4 * 32]) + (s[2 * 32] + s[6 * 32])) + ((s[1 * 32] + s[5 * 32]) + (s[3 * 32] + s[7 * 32]));
+            const size_t r = (size_t)g * R + rg;
+            state[2 * r + 1] = state[2 * r + 1] * srow[tid][1] + sum;
+        }
+    }
+    // As the softmax: a row whose maximum held (rescale 1) keeps acc untouched.
+    for (unsigned row = 0; row < 32u; row++) {
+        const unsigned rg = r0 + row;
+        const float rescale = srow[row][1];
+        if (rg < R && rescale != 1.0f) {
+            const size_t r = (size_t)g * R + rg;
+            for (unsigned d = tid; d < pc.hd; d += blockDim.x) acc[r * pc.hd + d] *= rescale;
+        }
+    }
+}
+#undef ZINC_FA_QS
+#endif
 extern "C" __global__ void q8_attention_finish(const float* acc, const float* state,
                                                const float* sinks, float* out, Q8BlasPush pc) {
     size_t i=(size_t)blockIdx.x*blockDim.x+threadIdx.x;
