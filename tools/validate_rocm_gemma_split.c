@@ -270,11 +270,16 @@ static void writer_case(const char *src, unsigned kv_dim) {
         memcpy(want, init, cache_blocks * sizeof(KvQ8));
         for (unsigned r = 0; r < 3; r++)
             for (unsigned b = 0; b < kv_dim / 32; b++)
+                quantize_block(k + (size_t)slots[r] * kv_dim + b * 32, want + ((size_t)slots[r] * slot_ctx + positions[r]) * kv_dim / 32 + b);
+        expect_blocks(kc, want, cache_blocks, "gemma_kv_q8_store_seq K");
+        memcpy(want, init, cache_blocks * sizeof(KvQ8));
+        for (unsigned r = 0; r < 3; r++)
+            for (unsigned b = 0; b < kv_dim / 32; b++)
                 quantize_block(v + (size_t)slots[r] * kv_dim + b * 32, want + ((size_t)slots[r] * slot_ctx + positions[r]) * kv_dim / 32 + b);
         expect_blocks(vc, want, cache_blocks, "gemma_kv_q8_store_seq V");
         cuda_free_buffer(kc); cuda_free_buffer(vc); cuda_free_buffer(pb); cuda_free_buffer(sb);
     }
-    checked += (2u + 2u * rows + 3u) * kv_dim;
+    checked += (2u + 2u * rows + 6u) * kv_dim;
     cuda_free_pipeline(one); cuda_free_pipeline(batch); cuda_free_pipeline(seq);
     cuda_free_buffer(kb); cuda_free_buffer(vb);
     free(init); free(want); free(k); free(v);
