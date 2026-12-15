@@ -690,6 +690,7 @@ const Pipelines = struct {
     ssm_conv1d: CudaPipeline,
     ssm_conv1d_prepare: CudaPipeline,
     ssm_decode_fused: CudaPipeline, // Qwen4: conv1d_prepare + delta-net + gated norm, a few tokens
+    ssm_decode_fused_nt: CudaPipeline, // the same, writing the state with non-temporal stores
     ssm_decode_fused_rows: CudaPipeline, // Qwen4's slot rows: ssm_decode_fused for every row in one launch
     ssm_decode_fused_history: CudaPipeline, // ... keeping each verify row's state
     ssm_decode_fused_pp: CudaPipeline, // ... keeping each verify row's update vectors instead
@@ -1753,6 +1754,11 @@ pub const ForwardCuda = struct {
     /// translations cached (dmmv_q4k_experts_gu_wave_warm; the outputs are
     /// the same); ZINC_DOWN_WARM=0 keeps the plain kernel. Read once at init.
     use_down_warm: bool = true,
+    /// ssm_decode_fused writes the recurrent state with non-temporal stores
+    /// (ssm_decode_fused_nt; the same values), so the caches do not write it
+    /// back during the next layer's expert down projection; ZINC_SSM_NT=0
+    /// keeps the plain kernel. Read once at init.
+    use_ssm_nt: bool = true,
     /// Qwen4 decode's Q8_0 Q, K and V projections in one dmmv_multi4 launch;
     /// ZINC_QKV_MULTI=0 keeps three. Read once at init.
     use_qkv_multi: bool = true,
@@ -2254,6 +2260,7 @@ pub const ForwardCuda = struct {
         pipes.ssm_conv1d = try init_guard.createPipeline(src.ptr, "ssm_conv1d");
         pipes.ssm_conv1d_prepare = try init_guard.createPipeline(src.ptr, "ssm_conv1d_prepare");
         pipes.ssm_decode_fused = try init_guard.createPipeline(src.ptr, "ssm_decode_fused");
+        pipes.ssm_decode_fused_nt = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_nt");
         pipes.ssm_decode_fused_rows = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_rows");
         pipes.ssm_decode_fused_history = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_history");
         pipes.ssm_decode_fused_pp = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_pp");
@@ -2638,6 +2645,7 @@ pub const ForwardCuda = struct {
         self.use_combine_gate = envFlag("ZINC_COMBINE_GATE", true);
         self.use_q8_dw = envFlag("ZINC_Q8_DW", true);
         self.use_down_warm = envFlag("ZINC_DOWN_WARM", true);
+        self.use_ssm_nt = envFlag("ZINC_SSM_NT", true);
         self.use_qkv_multi = envFlag("ZINC_QKV_MULTI", true);
         self.use_ssm_prefetch = envFlag("ZINC_SSM_PREFETCH", true);
         self.use_qkv_rows = envFlag("ZINC_QKV_ROWS", true);
@@ -5905,7 +5913,7 @@ pub const ForwardCuda = struct {
                     specHistoryRows(&self.mtp.?.conv_rows, L) ++ specHistoryRows(&self.mtp.?.recurrent_rows, L);
                 cmd.dispatch(&self.pipes.ssm_decode_fused_history, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &bufs, &fp, @sizeOf(SsmDecodeFusedPush), 0);
             } else {
-                cmd.dispatch(&self.pipes.ssm_decode_fused, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &.{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &self.ssm_state[L], &b.z, &wnorm.gpu_buffer, &b.ssm_gn }, &fp, @sizeOf(SsmDecodeFusedPush), 0);
+                cmd.dispatch(self.ssmFusedPipe(), .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &.{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &self.ssm_state[L], &b.z, &wnorm.gpu_buffer, &b.ssm_gn }, &fp, @sizeOf(SsmDecodeFusedPush), 0);
             }
         } else if (self.capture_spec_state) {
             const bufs = [_]*const CudaBuffer{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &b.conv_out } ++ specHistoryRows(&self.mtp.?.conv_rows, L);
@@ -8859,6 +8867,11 @@ pub const ForwardCuda = struct {
         self.submit(cmd);
     }
 
+    /// ssm_decode_fused, or its twin with non-temporal state stores (ZINC_SSM_NT).
+    fn ssmFusedPipe(self: *ForwardCuda) *CudaPipeline {
+        return if (self.use_ssm_nt) &self.pipes.ssm_decode_fused_nt else &self.pipes.ssm_decode_fused;
+    }
+
     /// One token's SSM step for layer `L` in a single launch: conv1d over the
     /// conv ring, the delta-net update of the recurrent state, and the gated
     /// norm into `out`. Reads the projections `qkv`, `alpha`, `beta` and `z`.
@@ -8884,7 +8897,7 @@ pub const ForwardCuda = struct {
             .gn_flags = self.ssmFusedFlags(wnorm),
             .n_tok = 1,
         };
-        cmd.dispatch(&self.pipes.ssm_decode_fused, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &.{ qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, alpha, beta, &wa.gpu_buffer, &self.ssm_state[L], z, &wnorm.gpu_buffer, out }, &fp, @sizeOf(SsmDecodeFusedPush), 0);
+        cmd.dispatch(self.ssmFusedPipe(), .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &.{ qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, alpha, beta, &wa.gpu_buffer, &self.ssm_state[L], z, &wnorm.gpu_buffer, out }, &fp, @sizeOf(SsmDecodeFusedPush), 0);
     }
 
     /// Qwen4's slot rows: every row's SSM step for layer `L` in one launch
