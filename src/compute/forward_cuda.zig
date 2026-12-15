@@ -10790,8 +10790,6 @@ fn ssmColWarpFastOn() bool {
         std.ascii.eqlIgnoreCase(v, "false") or std.ascii.eqlIgnoreCase(v, "no"));
 }
 
-/// Reuse one Q8 activation tile across adjacent projections with the same input
-/// (Q/K/V, QKV/Z, or gate/up). Exact-work-elimination ROCm default; CUDA opt-in.
 /// The residual the ROCm WMMA GEMMs add a block's output projection into
 /// (gemmDispatchPrefillTo), or null with ZINC_PREFILL_WMMA_ACC=0, which keeps
 /// the projection in b.o and the separate add_inplace.
@@ -10799,6 +10797,8 @@ fn wmmaResidual(b: *const BatchScratch) ?*const CudaBuffer {
     return if (envFlag("ZINC_PREFILL_WMMA_ACC", true)) &b.hidden else null;
 }
 
+/// Reuse one Q8 activation tile across adjacent projections with the same input
+/// (Q/K/V, QKV/Z, or gate/up). Exact-work-elimination ROCm default; CUDA opt-in.
 fn prefillQ8ReuseOn() bool {
     const v = host_io.getenv("ZINC_PREFILL_Q8_REUSE") orelse return is_rocm;
     return !(std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "off") or
