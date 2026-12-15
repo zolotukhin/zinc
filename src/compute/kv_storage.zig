@@ -62,10 +62,11 @@ pub fn rocmQ8Architecture(arch: Architecture) bool {
 /// Whether a Qwen 3.5-3.8 hybrid runs its long-context kernels
 /// (ForwardCuda.long_q8: split decode attention and F16 prompt tiles): its
 /// cache is Q8 and longer than `f32_max_context`. Qwen4 has its own long-context
-/// path. An explicit ZINC_KV_CACHE=q8 at `f32_max_context` or less keeps the
-/// short-context kernels, as before the hybrids' 262,144-token default.
+/// path, as Gemma 4 will. An explicit ZINC_KV_CACHE=q8 at `f32_max_context` or
+/// less keeps the short-context kernels, as before the hybrids' 262,144-token
+/// default.
 pub fn hybridLongQ8(format: Format, arch: Architecture, max_ctx: u32) bool {
-    return format == .q8 and arch != .qwen4 and rocmQ8Architecture(arch) and max_ctx > f32_max_context;
+    return format == .q8 and (arch == .qwen35 or arch == .qwen2_moe) and max_ctx > f32_max_context;
 }
 
 test "a hybrid takes its long-context kernels only with a Q8 cache past 131,072 tokens" {
