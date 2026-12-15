@@ -75,6 +75,11 @@ pub const CatalogEntry = struct {
     mtp_sidecar: ?DownloadArtifact = null,
 };
 
+/// Inkling 2 Mini's ROCm default context, fitted to the card at load
+/// (native_memory_estimate.fitInklingContext). Vulkan keeps
+/// inkling.default_context_length.
+const inkling_rocm_context: u32 = 262144;
+
 /// File name of an installed entry's `mtp_sidecar`, beside `model.gguf`.
 pub const mtp_sidecar_file_name = "mtp.gguf";
 
@@ -296,7 +301,10 @@ pub const entries = [_]CatalogEntry{
         .size_bytes = 14_922_755_456,
         .required_vram_bytes = 15 * 1024 * 1024 * 1024,
         .default_context_length = @import("inkling.zig").default_context_length,
-        .rocm_context_length = @import("inkling.zig").default_context_length,
+        // Trained for 1,048,576. Its 8 global-attention visits keep an F16
+        // cache of the whole context (8 GiB at 262,144); the sliding ones
+        // keep 1,087 rows each.
+        .rocm_context_length = inkling_rocm_context,
         .recommended_for_chat = true,
         .thinking_stable = true,
         .status = .supported,
@@ -384,10 +392,13 @@ pub const entries = [_]CatalogEntry{
         .download_url = "https://huggingface.co/AtomicChat/Inkling-2-Mini-Uncensored-GGUF/resolve/30af1f5812a3230151f1cf1be93938dc1cb71478/Inkling-2-Mini-Uncensored-AD-Q4_K.gguf?download=true",
         .sha256 = "36e99f1f56ca33cb356f19d7e3822938f65af1cde978ad13170238928d4c955f",
         .size_bytes = 16_525_559_776,
-        // Peaked at 16.26 GiB at the default context.
+        // Peaked at 16.26 GiB at 4,096 tokens.
         .required_vram_bytes = 17 * 1024 * 1024 * 1024,
         .default_context_length = @import("inkling.zig").default_context_length,
-        .rocm_context_length = @import("inkling.zig").default_context_length,
+        // Trained for 1,048,576. Its 8 global-attention visits keep an F16
+        // cache of the whole context (8 GiB at 262,144); the sliding ones
+        // keep 1,087 rows each.
+        .rocm_context_length = inkling_rocm_context,
         .recommended_for_chat = false,
         .thinking_stable = true,
         .status = .supported,
@@ -996,7 +1007,8 @@ test "native default contexts are ROCm-only and multiples of 4,096 tokens" {
         const native = entry.rocm_context_length orelse continue;
         try std.testing.expect(native % 4096 == 0 and supportsBackend(entry, .rocm));
     }
-    try std.testing.expectEqual(@as(?u32, 4096), nativeDefaultContext(find("inkling-2-mini-q4-0").?.*, .rocm));
+    for ([_][]const u8{ "inkling-2-mini-q4-0", "inkling-2-mini-uncensored-ad-q4k" }) |id|
+        try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(find(id).?.*, .rocm));
 }
 
 test "qwen3.6 family reuses qwen35 gguf architecture mapping" {

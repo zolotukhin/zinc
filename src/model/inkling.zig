@@ -14,6 +14,11 @@ pub const max_depth_blocks = 16;
 pub const max_context = 1_048_576;
 /// Headroom for Vulkan allocations and display use outside the tensor/cache plan.
 pub const vulkan_memory_reserve = 256 * 1024 * 1024;
+/// Prompt rows the ROCm engine (forward_inkling.zig) attends together, and the
+/// keys one of its prompt-attention groups covers. Here so that contextBytes,
+/// which every backend's tests build, sizes what that engine allocates.
+pub const prefill_panel: u32 = 64;
+pub const attention_tile: u32 = 128;
 
 pub const Layout = struct {
     layers: u32,
@@ -111,6 +116,35 @@ pub const Layout = struct {
 
     pub fn visitCount(self: Layout) u32 {
         return self.layers + (self.passes - 1) * (self.core_end - self.core_start);
+    }
+
+    /// Rows of a visit's K/V cache in a `context`-token engine: a sliding
+    /// layer's visit keeps its window and one prefill panel, a global one
+    /// the whole context.
+    pub fn visitCapacity(self: Layout, visit: u32, context: u32) u32 {
+        return if (self.sliding[self.physicalLayer(visit)]) @min(context, self.window + prefill_panel - 1) else context;
+    }
+
+    /// Device bytes of the ROCm engine's allocations that grow with the
+    /// context: its caches (cacheBytes) and prompt attention's partial
+    /// results (promptPartialBytes). The rest does not depend on the context.
+    pub fn contextBytes(self: Layout, context: u32) u64 {
+        return self.cacheBytes(context) + self.promptPartialBytes(context);
+    }
+
+    /// Every visit's F16 K and V cache.
+    pub fn cacheBytes(self: Layout, context: u32) u64 {
+        const row: u64 = 2 * @as(u64, self.kv_heads) * self.head_dim * @sizeOf(f16);
+        var total: u64 = 0;
+        for (0..self.visitCount()) |visit| total += row * self.visitCapacity(@intCast(visit), context);
+        return total;
+    }
+
+    /// Prompt attention's partial results: one per panel row, head and
+    /// attention_tile keys of the context.
+    pub fn promptPartialBytes(self: Layout, context: u32) u64 {
+        const key_groups = std.math.divCeil(u64, context, attention_tile) catch unreachable;
+        return @as(u64, prefill_panel) * self.heads * key_groups * (self.head_dim + 2) * @sizeOf(f32);
     }
 
     /// Traverse the prefix, the loop body once per pass, and then the suffix.
@@ -233,4 +267,30 @@ test "loop visits share only the middle layers' weights" {
         }
     }
     try std.testing.expectEqualSlices(u32, &.{ 0, 5, 6, 7 }, traversal.active.slice());
+}
+
+test "an Inkling 2 Mini context's device bytes" {
+    var layout: Layout = undefined;
+    layout.layers = 24;
+    layout.core_start = 6;
+    layout.core_end = 18;
+    layout.passes = 3;
+    layout.heads = 24;
+    layout.kv_heads = 8;
+    layout.head_dim = 128;
+    layout.window = 1024;
+    layout.sliding = @splat(true);
+    for ([_]u32{ 5, 11, 17, 23 }) |global| layout.sliding[global] = false;
+    // Layers 5 and 23 are visited once, 11 and 17 three times: 8 global visits of 48.
+    var globals: u32 = 0;
+    for (0..layout.visitCount()) |visit| {
+        if (layout.visitCapacity(@intCast(visit), 262144) == 262144) globals += 1 else try std.testing.expectEqual(@as(u32, 1087), layout.visitCapacity(@intCast(visit), 262144));
+    }
+    try std.testing.expectEqual(@as(u32, 8), globals);
+    const row = 2 * 8 * 128 * 2;
+    const partials = 64 * 24 * 130 * 4;
+    try std.testing.expectEqual(@as(u64, row * (8 * 262144 + 40 * 1087)), layout.cacheBytes(262144));
+    try std.testing.expectEqual(@as(u64, partials * 2048), layout.promptPartialBytes(262144));
+    try std.testing.expectEqual(@as(u64, row * (8 * 262144 + 40 * 1087) + partials * 2048), layout.contextBytes(262144));
+    try std.testing.expectEqual(@as(u64, row * 48 * 1000 + partials * 8), layout.contextBytes(1000));
 }

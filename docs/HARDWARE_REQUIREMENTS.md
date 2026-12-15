@@ -66,11 +66,11 @@ starting points, not release-qualification rows: 0.4.0 qualified Qwen 3.5 9B,
 Qwen 3.6 27B and Qwen 3.8 27B at 4,096 tokens, while Qwen4 35B-A3B and its
 262,144-token default are validated on `main`.
 
-| GPU and build                                         | Start with                                                         | Download                    | Memory                                    | Default context |
-| ----------------------------------------------------- | ------------------------------------------------------------------ | --------------------------- | ----------------------------------------- | --------------- |
-| 32 GB Radeon AI PRO R9700, 0.4.0 HIP archive          | [Qwen4 35B-A3B Q4_K_M](ROCM.md#qwen4-35b-a3b), ZINC's main model   | 34.9 GB, with its MTP block | 31 GiB VRAM, plus 11.5 GB host page cache | 262,144         |
-| RX 9070 XT or R9700, HIP archive                      | [Inkling 2 Mini Q4_0](RUNNING_ZINC.md#inkling-2-mini-on-amd-rdna4) | 14.9 GB                     | 15 GiB VRAM                               | 4,096           |
-| Intel Arc Pro B70, Apple Silicon, or less free memory | Qwen 3.5 9B Q4_K_M                                                 | 5.7 GB                      | 7 GiB                                     | 4,096           |
+| GPU and build                                         | Start with                                                         | Download                    | Memory                                    | Default context                      |
+| ----------------------------------------------------- | ------------------------------------------------------------------ | --------------------------- | ----------------------------------------- | ------------------------------------ |
+| 32 GB Radeon AI PRO R9700, 0.4.0 HIP archive          | [Qwen4 35B-A3B Q4_K_M](ROCM.md#qwen4-35b-a3b), ZINC's main model   | 34.9 GB, with its MTP block | 31 GiB VRAM, plus 11.5 GB host page cache | 262,144                              |
+| RX 9070 XT or R9700, HIP archive                      | [Inkling 2 Mini Q4_0](RUNNING_ZINC.md#inkling-2-mini-on-amd-rdna4) | 14.9 GB                     | 15 GiB VRAM; 24.1 GiB at 262,144          | 4,096 on 16 GB, 262,144 on the R9700 |
+| Intel Arc Pro B70, Apple Silicon, or less free memory | Qwen 3.5 9B Q4_K_M                                                 | 5.7 GB                      | 7 GiB                                     | 4,096                                |
 
 RDNA3 and RDNA4 cards under 16 GB have no tested catalog entries, so the
 default list is empty there. Use `zinc model list --all` and check fit with

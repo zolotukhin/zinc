@@ -60,6 +60,7 @@ const kv_storage_mod = @import("compute/kv_storage.zig");
 const native_memory_estimate = @import("gpu/native_memory_estimate.zig");
 const forward_cuda_gemma_mod = if (gpu.is_cuda) @import("compute/forward_cuda_gemma.zig") else struct {};
 const forward_inkling_mod = if (gpu.is_rocm) @import("compute/forward_inkling.zig") else struct {};
+const inkling_model = @import("model/inkling.zig");
 // CUDA/ROCm batched serving engine; inactive on Vulkan and Metal.
 const cuda_serve_mod = if (gpu.is_cuda) @import("server/cuda_serve.zig") else struct {};
 const accelerator_catalog = @import("server/accelerator_model_catalog.zig");
@@ -1909,9 +1910,9 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
     if (comptime gpu.is_rocm) if (loader_cuda_mod.inspectModel(model_path, allocator, nativeRocmBudget(&device))) |inspection| {
         const kv_cache = host_io.getenv("ZINC_KV_CACHE");
         if (config.context_length == null)
-            max_ctx = fitDefaultContext(inspection.config, inspection.weights_bytes, inspection.placement.host_embeddings, default_ctx, 1, kv_cache, device.totalMemory())
+            max_ctx = fitDefaultContext(inspection.config, inspection.weights_bytes, inspection.placement.host_embeddings, default_ctx, 1, kv_cache, device.totalMemory(), inspection.inkling)
         else
-            try checkExplicitContext(inspection.config, inspection.weights_bytes, inspection.placement.host_embeddings, max_ctx, 1, kv_cache, device.totalMemory());
+            try checkExplicitContext(inspection.config, inspection.weights_bytes, inspection.placement.host_embeddings, max_ctx, 1, kv_cache, device.totalMemory(), inspection.inkling);
     } else |err| log.warn("Could not inspect {s} ({s}); loading at {d} tokens without fitting them to the card", .{ model_path, @errorName(err), default_ctx });
 
     // Load the model onto the GPU (weights uploaded verbatim-quantized).
@@ -2228,11 +2229,11 @@ const AcceleratorResources = struct {
         // `max_ctx` is one slot's context, fitted to the card here when it is
         // the model's default; Qwen4's slots split a budget instead.
         const kv_cache = host_io.getenv("ZINC_KV_CACHE");
-        const weights_bytes = (loader_cuda_mod.inspectModel(entry.path, allocator, nativeRocmBudget(device)) catch |err| {
+        const inspection = loader_cuda_mod.inspectModel(entry.path, allocator, nativeRocmBudget(device)) catch |err| {
             log.err("Failed to inspect {s}: {s}", .{ entry.path, @errorName(err) });
             return err;
-        }).weights_bytes;
-        const plan = fittedServePlan(config, model.config, weights_bytes, model.placement.host_embeddings, max_ctx, kv_cache, device.totalMemory()) catch |err| switch (err) {
+        };
+        const plan = fittedServePlan(config, model.config, inspection.weights_bytes, model.placement.host_embeddings, max_ctx, kv_cache, device.totalMemory(), inspection.inkling) catch |err| switch (err) {
             error.ContextDoesNotFit => return err,
             else => |e| {
                 logServePlanError(e, config, kv_cache);
@@ -2377,7 +2378,7 @@ const AcceleratorManager = struct {
         if (!catalog_mod.backendLoadsArchitecture(managed_mod.catalog_backend, cfg.architecture)) return error.UnsupportedModelArchitecture;
         // The plan and format AcceleratorResources.load resolves, so the budget matches the load.
         const kv_cache = host_io.getenv("ZINC_KV_CACHE");
-        const plan = fittedServePlan(self.config, cfg, inspection.weights_bytes, inspection.placement.host_embeddings, self.slotContext(entry), kv_cache, self.device.totalMemory()) catch |err| switch (err) {
+        const plan = fittedServePlan(self.config, cfg, inspection.weights_bytes, inspection.placement.host_embeddings, self.slotContext(entry), kv_cache, self.device.totalMemory(), inspection.inkling) catch |err| switch (err) {
             error.ContextDoesNotFit => return error.ModelDoesNotFit,
             else => |e| {
                 logServePlanError(e, self.config, kv_cache);
@@ -2475,10 +2476,23 @@ fn autoQ8(cfg: @import("model/config.zig").ModelConfig, slots: u32) bool {
 /// memory fits `device_bytes` (native_memory_estimate.fitContext), else
 /// `native_fallback_context`. Other backends, forwards whose memory is not
 /// modelled, and ceilings of 4,096 tokens or less keep `ceiling`.
-fn fitDefaultContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, host_embeddings: bool, ceiling: u32, slots: u32, kv_cache: ?[]const u8, device_bytes: u64) u32 {
-    if (!gpu.is_rocm or ceiling <= native_memory_estimate.fit_granule or !native_memory_estimate.scratchModelled(cfg.architecture)) return ceiling;
-    const fit = native_memory_estimate.fitContext(cfg, weights_bytes, ceiling, slots, host_embeddings, kv_cache, autoQ8(cfg, slots), device_bytes) catch return ceiling;
-    const context = if (fit) |f| f.context else @min(native_fallback_context, ceiling);
+fn fitDefaultContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, host_embeddings: bool, ceiling: u32, slots: u32, kv_cache: ?[]const u8, device_bytes: u64, inkling: ?inkling_model.Layout) u32 {
+    if (!gpu.is_rocm or ceiling <= native_memory_estimate.fit_granule) return ceiling;
+    const context = if (inkling) |layout| inklingContext: {
+        // Never below the size tested on every card, 16 GB ones included. A
+        // fit is a multiple of fit_granule, so it is the floor or more; with
+        // none the floor is kept, and said so.
+        const floor = @min(ceiling, inkling_model.default_context_length);
+        const fit = native_memory_estimate.fitInklingContext(layout, weights_bytes, ceiling, device_bytes) catch return ceiling;
+        break :inklingContext fit orelse {
+            log.warn("This card's {d} MiB plans less than {d} context tokens beside the weights; keeping the {d} tested on 16 GB cards, pass -c to choose", .{ device_bytes / (1024 * 1024), native_memory_estimate.fit_granule, floor });
+            return floor;
+        };
+    } else hybridContext: {
+        if (!native_memory_estimate.scratchModelled(cfg.architecture)) return ceiling;
+        const fit = native_memory_estimate.fitContext(cfg, weights_bytes, ceiling, slots, host_embeddings, kv_cache, autoQ8(cfg, slots), device_bytes) catch return ceiling;
+        break :hybridContext if (fit) |f| f.context else @min(native_fallback_context, ceiling);
+    };
     if (context != ceiling) log.info("{d} context tokens per slot fit this card's {d} MiB ({d} by default); pass -c to choose", .{ context, device_bytes / (1024 * 1024), ceiling });
     return context;
 }
@@ -2488,9 +2502,12 @@ fn fitDefaultContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes
 /// naming the largest context planned to fit; one whose estimated scratch and
 /// reserve only leave less than the usual headroom warns, since those are
 /// estimates and `-c` is the operator's (the 16 GB path's tested 2,048 tokens
-/// among them).
-fn checkExplicitContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, host_embeddings: bool, context: u32, slots: u32, kv_cache: ?[]const u8, device_bytes: u64) error{ContextDoesNotFit}!void {
-    if (!gpu.is_rocm or !native_memory_estimate.scratchModelled(cfg.architecture)) return;
+/// among them). Inkling 2 Mini (`inkling`) follows the same rule with its own
+/// estimate (native_memory_estimate.checkInklingContext).
+fn checkExplicitContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, host_embeddings: bool, context: u32, slots: u32, kv_cache: ?[]const u8, device_bytes: u64, inkling: ?inkling_model.Layout) error{ContextDoesNotFit}!void {
+    if (!gpu.is_rocm) return;
+    if (inkling) |layout| return checkExplicitInklingContext(layout, weights_bytes, context, device_bytes);
+    if (!native_memory_estimate.scratchModelled(cfg.architecture)) return;
     const format = kv_storage_mod.Format.resolve(kv_cache, autoQ8(cfg, slots), context) catch return;
     const planned = native_memory_estimate.estimate(cfg, weights_bytes, context, slots, format, host_embeddings) catch return;
     if (planned.estimated_total_bytes +| native_memory_estimate.fit_headroom_bytes <= device_bytes) return;
@@ -2507,6 +2524,22 @@ fn checkExplicitContext(cfg: @import("model/config.zig").ModelConfig, weights_by
     else
         log.err("-c {d} needs {d} MiB for weights and its {s} KV cache, more than this card's {d} MiB; not even {d} tokens fit", .{ context, exact / mib, @tagName(format), device_bytes / mib, native_memory_estimate.fit_granule });
     return error.ContextDoesNotFit;
+}
+
+fn checkExplicitInklingContext(layout: inkling_model.Layout, weights_bytes: u64, context: u32, device_bytes: u64) error{ContextDoesNotFit}!void {
+    const mib = 1024 * 1024;
+    switch (native_memory_estimate.checkInklingContext(layout, weights_bytes, context, device_bytes) catch return) {
+        .fits => {},
+        .short_headroom => |planned| log.warn("-c {d} plans {d} MiB of this card's {d} MiB, leaving less than the usual {d} MiB free", .{ context, planned.estimated_total_bytes / mib, device_bytes / mib, native_memory_estimate.fit_headroom_bytes / mib }),
+        .refused => |refused| {
+            const exact = refused.planned.weights_bytes +| refused.planned.kv_bytes;
+            if (refused.fit) |fit|
+                log.err("-c {d} needs {d} MiB for weights and its F16 caches, more than this card's {d} MiB; pass -c {d} or less", .{ context, exact / mib, device_bytes / mib, fit })
+            else
+                log.err("-c {d} needs {d} MiB for weights and its F16 caches, more than this card's {d} MiB; not even {d} tokens fit", .{ context, exact / mib, device_bytes / mib, native_memory_estimate.fit_granule });
+            return error.ContextDoesNotFit;
+        },
+    }
 }
 
 fn cudaServeSlotCount(requested: u32, single_sequence: bool) u32 {
@@ -2589,16 +2622,16 @@ fn hybridLongSingleSlot(config: Config, cfg: @import("model/config.zig").ModelCo
 /// default rather than `-c` is fitted to `device_bytes` (fitDefaultContext),
 /// and an explicit one that cannot fit is refused (checkExplicitContext).
 /// Qwen4's request slots split their own budget instead.
-fn fittedServePlan(config: Config, cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, reduced_memory: bool, context: u32, kv_cache: ?[]const u8, device_bytes: u64) (ServePlanError || error{ContextDoesNotFit})!ServePlan {
+fn fittedServePlan(config: Config, cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, reduced_memory: bool, context: u32, kv_cache: ?[]const u8, device_bytes: u64, inkling: ?inkling_model.Layout) (ServePlanError || error{ContextDoesNotFit})!ServePlan {
     var plan = try nativeServePlan(config, cfg, reduced_memory, context, kv_cache);
     // Only Qwen4's slot plans carry a KV format, with a context qwen4SlotPlan
     // already split from a fixed budget; Qwen4's memory is not modelled here
     // (native_memory_estimate.scratchModelled), so there is nothing to fit.
     if (plan.kv != null) return plan;
     if (config.context_length == null)
-        plan.context = fitDefaultContext(cfg, weights_bytes, reduced_memory, plan.context, plan.slots, kv_cache, device_bytes)
+        plan.context = fitDefaultContext(cfg, weights_bytes, reduced_memory, plan.context, plan.slots, kv_cache, device_bytes, inkling)
     else
-        try checkExplicitContext(cfg, weights_bytes, reduced_memory, plan.context, plan.slots, kv_cache, device_bytes);
+        try checkExplicitContext(cfg, weights_bytes, reduced_memory, plan.context, plan.slots, kv_cache, device_bytes, inkling);
     return plan;
 }
 
@@ -4143,7 +4176,7 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
         };
         // The context the run would take: the default fitted to the card.
         if (config.context_length == null and plan.kv == null)
-            plan.context = fitDefaultContext(cfg, inspection.weights_bytes, inspection.placement.host_embeddings, plan.context, plan.slots, kv_cache, device.totalMemory());
+            plan.context = fitDefaultContext(cfg, inspection.weights_bytes, inspection.placement.host_embeddings, plan.context, plan.slots, kv_cache, device.totalMemory(), inspection.inkling);
         const context = plan.context;
         const format = planKvFormat(plan, cfg, kv_cache) catch |err| {
             try printDiagnosticCheck(writer, report, .fail, "KV format", "{s}", .{@errorName(err)});
@@ -4154,7 +4187,11 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
             try printDiagnosticCheck(writer, report, .fail, "KV format", "Q8 requires a supported ROCm Qwen model and --parallel 1", .{});
             return error.DiagnosticsFailed;
         }
-        const estimate = native_memory_estimate.estimate(cfg, inspection.weights_bytes, context, slots, format, inspection.placement.host_embeddings) catch |err| {
+        const planned = if (inspection.inkling) |layout|
+            native_memory_estimate.inklingEstimate(layout, inspection.weights_bytes, context)
+        else
+            native_memory_estimate.estimate(cfg, inspection.weights_bytes, context, slots, format, inspection.placement.host_embeddings);
+        const estimate = planned catch |err| {
             try printDiagnosticCheck(writer, report, .fail, "Memory estimate", "{s}", .{@errorName(err)});
             return error.DiagnosticsFailed;
         };

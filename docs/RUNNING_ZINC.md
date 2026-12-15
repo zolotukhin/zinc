@@ -49,7 +49,9 @@ arguments. Memory, context and MTP controls are in the
 
 Inkling is available in stable ZINC for Linux ROCm, the AMD backend. The
 16 GB Radeon RX 9070 XT and 32 GB Radeon AI PRO R9700 both ran the Q4_0 text
-checkpoint at 4,096 tokens. Start with one request slot.
+checkpoint at 4,096 tokens. Start with one request slot. Without `--context`,
+ROCm starts it at 262,144 tokens on the R9700 and lowers that to what fits the
+card, so a 16 GB card keeps 4,096 ([measurements](ROCM_NATIVE_CONTEXT.md#inkling-2-mini-the-262144-token-default)).
 
 The final v0.2.0 archives completed chat and processed a 4,064-token prompt on
 the R9700 with ROCm and with the legacy Vulkan path. ROCm DSpark kept the same greedy answer and token
@@ -237,14 +239,14 @@ removed with `zinc model rm qwen36-35b-a3b-q4k-xl`, which frees 22 GB.
 
 ## Device, context and KV settings
 
-| Setting                              | Use                                                                                                                                                                                                                           |
-| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `-d <index>`                         | Override Vulkan GPU selection; inspect `vulkaninfo --summary` and `zinc --check`.                                                                                                                                             |
-| `ROCR_VISIBLE_DEVICES`               | Select visible ROCm devices before launch; native HIP indices differ from Vulkan.                                                                                                                                             |
-| `CUDA_VISIBLE_DEVICES`               | Select visible CUDA devices before launch.                                                                                                                                                                                    |
-| `-c <tokens>` / `--context <tokens>` | Explicit context capacity. Vulkan/Metal otherwise auto-size; ROCm/CUDA default to 2,048 per slot, including with `-c 0`, except Qwen 3.5-3.8 and Qwen4 (262,144; Qwen 3.5-3.8 fitted to the card) and Inkling 2 Mini (4,096). |
-| `--parallel 1`                       | One request slot. Vulkan/Metal serialize generation; a higher value does not multiply decode throughput. Native backends can batch, subject to model and memory limits.                                                       |
-| `--port <port>`                      | Explicit port. Plain server mode defaults to 8080; `chat` defaults to 9090.                                                                                                                                                   |
+| Setting                              | Use                                                                                                                                                                                                                            |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `-d <index>`                         | Override Vulkan GPU selection; inspect `vulkaninfo --summary` and `zinc --check`.                                                                                                                                              |
+| `ROCR_VISIBLE_DEVICES`               | Select visible ROCm devices before launch; native HIP indices differ from Vulkan.                                                                                                                                              |
+| `CUDA_VISIBLE_DEVICES`               | Select visible CUDA devices before launch.                                                                                                                                                                                     |
+| `-c <tokens>` / `--context <tokens>` | Explicit context capacity. Vulkan/Metal otherwise auto-size; ROCm/CUDA default to 2,048 per slot, including with `-c 0`, except Qwen 3.5-3.8, Qwen4 and Inkling 2 Mini (262,144; Qwen 3.5-3.8 and Inkling fitted to the card). |
+| `--parallel 1`                       | One request slot. Vulkan/Metal serialize generation; a higher value does not multiply decode throughput. Native backends can batch, subject to model and memory limits.                                                        |
+| `--port <port>`                      | Explicit port. Plain server mode defaults to 8080; `chat` defaults to 9090.                                                                                                                                                    |
 
 ROCm/CUDA ignore `-d`; confirm the selected native device with `zinc --check`.
 `--kv-quant` is a reserved compatibility option with **no runtime effect**.

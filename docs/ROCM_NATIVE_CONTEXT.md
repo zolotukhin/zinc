@@ -278,6 +278,80 @@ the 27B models take the [reduced-memory placement](ROCM.md#larger-models-on-the-
 and its tested 2,048 tokens. That is the computed plan; no 16 GB card was
 available to measure it.
 
+## Inkling 2 Mini: the 262,144-token default
+
+Managed `inkling-2-mini-q4-0` and `inkling-2-mini-uncensored-ad-q4k` start at
+262,144 tokens on ROCm when no `-c` is given; the model was trained for
+1,048,576. Its one request slot reserves:
+
+- an F16 cache of the whole context for each of its 8 global-attention visits:
+  8 GiB at 262,144 tokens;
+- 1,087 rows for each of its 40 sliding-window visits: the 1,024-token window
+  plus one 64-row prompt panel;
+- prompt attention's 128-key partial results for one panel across the whole
+  context: 1.52 GiB at 262,144 tokens.
+
+Without `-c`, ZINC lowers the default in 4,096-token steps until the weights,
+those buffers and 0.6 GiB for the rest of the engine fit the card with 1 GiB to
+spare. It never goes below 4,096, the context tested on 16 GB cards, so a
+16 GB card keeps 4,096. `--check` prints the plan.
+
+The allocated context does not slow a short prompt. The same 3,935-token chat
+request and 4,660-token raw completion were measured on the R9700:
+
+| Checkpoint         | `-c 8192`        | Default 262,144  | Before this change, 4,096 |
+| ------------------ | ---------------- | ---------------- | ------------------------- |
+| Q4_0               | 849 / 78.3 tok/s | 846 / 78.2 tok/s | 845 / 78.3 tok/s          |
+| Uncensored AD-Q4_K | 135 / 26.6 tok/s | 135 / 26.9 tok/s | 135 / 26.9 tok/s          |
+
+Each cell is prefill / decode. The raw completion's 32 tokens were
+byte-identical at `-c 8192` and 262,144 for both checkpoints. The uncensored
+checkpoint is slower at every context because its Q4_K and Q5_0 experts take
+the generic kernels; only Q4_0 experts are repacked for the Q8-activation path.
+
+Measured on the R9700 with the managed Q4_0 GGUF, one server at the default
+context, prompt cache off; prefill and decode are the server's own timings,
+decode over 128 tokens (180 at 258K).
+
+| Held / peak     | Prefill 4K / 32K / 128K / 258K | Decode after 4K / 32K / 128K / 258K | Recall at 258K                         | Parity vs llama.cpp                  |
+| --------------- | ------------------------------ | ----------------------------------- | -------------------------------------- | ------------------------------------ |
+| 24.1 / 24.1 GiB | 847 / 564 / 267 / 156 tok/s    | 78.0 / 62.8 / 35.5 / 22.2 tok/s     | 3/3 and 3/3; a third looped, see below | 32K: same 32 tokens; 200K: see below |
+
+Prompt processing slows with length: a 258,000-token prompt takes about 28
+minutes. llama.cpp 2ce91a907 on the same card and GGUF prefilled 1,535 tok/s
+at 32K and 598 at 200K, against ZINC's 570 and 192. It decoded 38.4 tok/s
+after 200K against ZINC's 25.1, while ZINC led after 32K, 63.9 to 58.7.
+Closing the long-prompt gap is follow-up work.
+
+Parity compares the 32 greedy tokens of a raw completion with llama.cpp's,
+both with F16 caches. At 32K they are identical. At 200K they part at the
+fourth token, where llama.cpp's top three were within 0.36 of each other in
+log probability (`DRAFT` −1.21, `FULL` −1.29, `VOC` −1.56) and ZINC took
+`VOC`; both continue coherently.
+
+Recall used three greedy chat requests at about 258,000 tokens, each asking
+for three passphrases placed near tokens 27,800, 129,400 and 232,900. The two
+that ask only for the passphrases answered 3/3 after about 180 tokens. The
+third also asks for a detailed summary of the documents. ZINC's reasoning
+names all three passphrases in its first 500 characters, as llama.cpp's does,
+but its greedy path then falls into a repeating list of the documents'
+sections and spends the 4,096-token budget there, while llama.cpp's answers
+in 2,606. Teacher-forced on llama.cpp's reply after the same prompt, ZINC's
+mean negative log-likelihood is 0.201 nats per token against llama.cpp's own
+0.195, the gap stays near 0.006 in every quarter of the reply, ZINC's top
+token matches llama.cpp's at 97.2% of positions, and both put every
+passphrase token at a probability near 1. The two engines read the context
+the same way; the miss is the greedy path parting at a near tie and then
+looping.
+
+Inkling reasons before its visible answer even with `enable_thinking: false`,
+and a short `max_tokens` can end inside that reasoning with empty content:
+128 tokens did, at every prompt length above. The first two recall requests
+had 1,024 and answered after about 180. Give chat requests a budget of several
+hundred tokens. The ROCm engine decodes Inkling greedily whatever the request's
+`temperature`, so an open-ended request over a long context can loop in its
+reasoning, as the third recall request did.
+
 ## Qwen4 35B-A3B
 
 Qwen4 35B-A3B has 10 full-attention layers, plus one in its MTP block, each
