@@ -116,7 +116,7 @@ Each slot also keeps its own conversation's prompt checkpoint, about 60 MB, and 
 | Gemma 4 31B                             | 253,952 tokens                     | Q8                           |
 | Muse Glimmer 30B                        | 131,072 tokens, its trained window | F32                          |
 
-The Qwen 3.x models recalled three passphrases planted at 10%, 50% and 90% of a 258K-token prompt in 9 of 9 runs. Checked against llama.cpp ([2ce91a907](https://github.com/ggml-org/llama.cpp/commit/2ce91a907516f72be176f3bd9eb39a578b033060), HIP, same GGUF, q8_0 cache) after a 200K-token prompt, all three picked llama.cpp's token at 32 of 32 teacher-forced positions. Because the Q8 cache now applies from the first token, short-prompt replies can differ from 0.4.0's; `-c 131072` or less keeps the F32 cache.
+The Qwen 3.x models recalled three passphrases planted at 10%, 50% and 90% of a 258K-token prompt in 9 of 9 runs. Checked against llama.cpp ([2ce91a907](https://github.com/ggml-org/llama.cpp/commit/2ce91a907516f72be176f3bd9eb39a578b033060), HIP, same GGUF, q8_0 cache) after a 200K-token prompt, all three picked llama.cpp's token at 32 of 32 teacher-forced positions. Because the Q8 cache now applies from the first token, replies can differ from 0.4.0's, short prompts included.
 
 Gemma 4 needed more work to get there. Its sliding-window layers kept a cache entry for every position, which for the 31B at 262,144 tokens would be 400 GiB; a ring of the window's rows takes 3.1 GiB. Decode attention now splits long key ranges across the GPU, and long prompts prefill in chunks. On the R9700, Gemma 4 26B-A4B at its 262,144-token default decodes at 84 tok/s after a 4K prompt.
 
@@ -124,11 +124,17 @@ Gemma 4 31B is the tight fit. Its `zinc serve` used to fail to allocate its defa
 
 ## Faster prompt processing for Qwen 3.5, 3.6 and 3.8
 
-<!-- TODO(lcw64): 0.4.0 against 0.5.0 at -c 131072 for the 9B and both 27Bs,
-prefill at 4K, 32K and 65K, decode after 4K. The changes: a register-resident
-attention softmax, a token-parallel convolution, the delta-net scan in
-registers, SwiGLU written straight to Q8, projections that add into the
-residual, and MTP priming on the device. All exact. -->
+For these models the default context is also by far the fastest way to run them. In 0.4.0 they started at 2,048 tokens, and a long prompt needed `-c`, which kept the F32 cache and attention kernels that were never tuned for long prompts. The 0.5.0 default runs the long-context path instead, with attention through hipBLAS and, new in this release, each 1,024-key tile's QK product and softmax fused into one kernel. One request at a time on the R9700, 128-token replies:
+
+| Model, 58,762-token prompt | 0.4.0 at `-c 65536`, prefill / decode | 0.5.0 default, prefill / decode |
+| -------------------------- | ------------------------------------- | ------------------------------- |
+| Qwen 3.5 9B                | 258 / 9.1 tok/s                       | 3,434 / 65.1 tok/s              |
+| Qwen 3.6 27B               | 85.4 / 4.4 tok/s                      | 1,037 / 24.8 tok/s              |
+| Qwen 3.8 27B, MTP drafting | 85.2 / 10.3 tok/s                     | 1,026 / 36.5 tok/s              |
+
+That is 12 to 13 times faster to process the prompt and 3.6 to 7 times faster to decode, for about 1 GiB more memory. At 4K tokens the default still prefills about twice as fast. So keep the default: passing `-c 131072` or less, or `--parallel 2`, puts these models back on the slow F32 path.
+
+The rest of the prompt-processing work is exact and shows at every context. At `-c 65536`, 0.5.0 writes 0.4.0's replies byte for byte and prefills a 4K prompt 10% to 16% faster: the delta-net scan now runs in registers, the convolution is token-parallel, SwiGLU is written straight to Q8, and projections add into the residual. The fused attention kernel is checked against the GEMM path word for word at startup and is skipped if they ever differ.
 
 ## Fixes
 
