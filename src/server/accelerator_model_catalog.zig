@@ -155,9 +155,10 @@ pub const Inventory = struct {
                 // A board that runs the model on the reduced-memory path
                 // advertises that path's tested context. Otherwise a switch to
                 // a model with its own ROCm default (262,144 for Qwen 3.5-3.8
-                // and Qwen4) uses it rather than the startup model's context,
-                // as `nativeDefaultContextFor` does, and the server fits it to
-                // the card at load (main.zig fittedServePlan).
+                // and Qwen4; 131,072 for Muse Glimmer) uses it rather
+                // than the startup model's context, as `nativeDefaultContextFor`
+                // does, and the server fits it to the card at load (main.zig
+                // fittedServePlan) where that model's memory is modelled.
                 const reduced_context = if (budget.bytes >= catalog.rocm_16gb_board_min_bytes) catalog.rocm16GbContext(model.*, budget.profile, backend) else null;
                 reduced_memory = reduced_context != null;
                 entry.preferred_context_length = reduced_context orelse catalog.nativeDefaultContext(model.*, backend);
@@ -429,6 +430,7 @@ test "the ROCm inventory advertises the tested context and fit independently of 
     var full = try Inventory.collect(allocator, path, .{ .bytes = 32 * 1024 * 1024 * 1024, .profile = "amd-rdna4-32gb", .backend = .rocm }, false);
     defer full.deinit();
     try std.testing.expectEqual(@as(?u32, 262144), full.find(qwen.id).?.preferred_context_length);
+    try std.testing.expectEqual(@as(?u32, 131072), full.find(muse.id).?.preferred_context_length);
     var vulkan = try Inventory.collect(allocator, path, .{ .bytes = board.bytes, .profile = board.profile, .backend = .vulkan }, false);
     defer vulkan.deinit();
     try std.testing.expectEqual(@as(?u32, null), vulkan.find(qwen.id).?.preferred_context_length);

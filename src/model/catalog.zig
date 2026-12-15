@@ -173,6 +173,9 @@ pub const entries = [_]CatalogEntry{
         .size_bytes = 16_756_683_904,
         .required_vram_bytes = 20 * 1024 * 1024 * 1024,
         .default_context_length = 2048,
+        // Its trained length. One sequence keeps F32 K/V: 3.25 GiB on the
+        // 13 global layers, a 2,048-position ring on the sliding ones.
+        .rocm_context_length = 131072,
         .rocm_16gb_context_length = 2048,
         .recommended_for_chat = true,
         .thinking_stable = true,
@@ -1009,6 +1012,8 @@ test "native default contexts are ROCm-only and multiples of 4,096 tokens" {
     }
     for ([_][]const u8{ "inkling-2-mini-q4-0", "inkling-2-mini-uncensored-ad-q4k" }) |id|
         try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(find(id).?.*, .rocm));
+    // Muse Glimmer serves its trained length on ROCm.
+    try std.testing.expectEqual(@as(?u32, 131072), nativeDefaultContext(find("muse-glimmer-30b-q4k-m").?.*, .rocm));
 }
 
 test "qwen3.6 family reuses qwen35 gguf architecture mapping" {

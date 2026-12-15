@@ -27,15 +27,16 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
         .cuda => "  Device selection: set CUDA_VISIBLE_DEVICES before starting ZINC; --device is ignored.\n",
         .level_zero => "  Device selection: set ZE_AFFINITY_MASK before starting ZINC; --device is ignored.\n",
     };
-    // Only ROCm runs Qwen4 and Inkling natively; those get the catalog's ROCm
-    // default context (main.zig nativeDefaultContextFor) and one slot, unless
-    // Qwen4 is given --parallel 2 to 8 (main.zig nativeServePlan).
+    // Only ROCm runs Qwen4 and Inkling natively; those and Muse Glimmer get
+    // the catalog's ROCm default context (main.zig nativeDefaultContextFor)
+    // and one slot, unless given --parallel (main.zig nativeServePlan).
     // Vulkan sizes context to memory except Inkling's fixed default.
     const context_option = switch (backend) {
         .rocm =>
         \\  -c, --context <size>     Context tokens per slot (default: 2048; 0 = default)
         \\                           Managed Qwen 3.5-3.8, Qwen4 and Inkling default to 262144
-        \\                           tokens; Qwen 3.5-3.8 and Inkling fit it to the card
+        \\                           tokens, Muse Glimmer to 131072; Qwen 3.5-3.8 and Inkling
+        \\                           fit it to the card
         \\
         ,
         .cuda, .level_zero => "  -c, --context <size>     Context tokens per slot (default: 2048; 0 also uses 2048)\n",
@@ -47,11 +48,15 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
         .metal => "  -c, --context <size>     Context tokens (default: auto, sized to GPU memory; 0 = auto)\n",
     };
     const native_parallel_option = if (backend == .rocm)
-        \\  --parallel <n>           Request slots (default: 4); supported models batch decode
-        \\                           Gemma MoE and Inkling use one slot; Qwen 3.5-3.8 use one
-        \\                           past 131072 tokens unless given more, each then F32;
+        \\  --parallel <n>           Request slots (default: 4, or as many as fit); supported
+        \\                           models batch decode
+        \\                           Gemma MoE and Inkling use one slot; Qwen 3.5-3.8 and
+        \\                           Gemma 4 31B use one past 131072 tokens unless given more,
+        \\                           each then F32;
         \\                           Qwen4 uses one unless given 2 to 8, which share 262144 Q8 tokens
         \\                           (98304 with ZINC_KV_CACHE=f32)
+        \\                           Muse uses one at its long default; with --parallel,
+        \\                           2048 per slot unless -c is given
         \\                           Single-slot MTP needs --parallel 1
         \\
     else
@@ -183,15 +188,19 @@ test "context and slot defaults match the models each backend runs" {
     const inkling = catalog.find("inkling-2-mini-q4-0").?.*;
     // The numbers in the help are the catalog's native defaults.
     try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(qwen4, .rocm));
+    try std.testing.expectEqual(@as(?u32, 131072), catalog.nativeDefaultContext(catalog.find("muse-glimmer-30b-q4k-m").?.*, .rocm));
     try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(inkling, .rocm));
     try std.testing.expectEqual(@as(u32, 4096), @import("model/inkling.zig").default_context_length);
 
     const rocm = render(.rocm, false);
     try std.testing.expect(contains(rocm, "Context tokens per slot (default: 2048; 0 = default)\n"));
     try std.testing.expect(contains(rocm, "Managed Qwen 3.5-3.8, Qwen4 and Inkling default to 262144\n"));
-    try std.testing.expect(contains(rocm, "tokens; Qwen 3.5-3.8 and Inkling fit it to the card\n"));
-    try std.testing.expect(contains(rocm, "Gemma MoE and Inkling use one slot; Qwen 3.5-3.8 use one\n"));
-    try std.testing.expect(contains(rocm, "past 131072 tokens unless given more, each then F32;\n"));
+    try std.testing.expect(contains(rocm, "tokens, Muse Glimmer to 131072; Qwen 3.5-3.8 and Inkling\n"));
+    try std.testing.expect(contains(rocm, "fit it to the card\n"));
+    try std.testing.expect(contains(rocm, "Muse uses one at its long default; with --parallel,\n"));
+    try std.testing.expect(contains(rocm, "Request slots (default: 4, or as many as fit); supported\n"));
+    try std.testing.expect(contains(rocm, "Gemma MoE and Inkling use one slot; Qwen 3.5-3.8 and\n"));
+    try std.testing.expect(contains(rocm, "Gemma 4 31B use one past 131072 tokens unless given more,\n"));
     for ([_][]const u8{ "qwen35-9b-q4k-m", "qwen36-27b-q4k-m", "qwen38-27b-q4k-m" }) |id|
         try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(catalog.find(id).?.*, .rocm));
     // The help's numbers are the budgets the slots share.
