@@ -347,9 +347,10 @@ looping.
 Inkling reasons before its visible answer even with `enable_thinking: false`,
 and a short `max_tokens` can end inside that reasoning with empty content:
 128 tokens did, at every prompt length above. The first two recall requests
-had 1,024 and answered after about 180. Give chat requests a budget of several hundred
-tokens, and for long open-ended answers over a long context, sampling rather
-than greedy decoding.
+had 1,024 and answered after about 180. Give chat requests a budget of several
+hundred tokens. The ROCm engine decodes Inkling greedily whatever the request's
+`temperature`, so an open-ended request over a long context can loop in its
+reasoning, as the third recall request did.
 
 ## Qwen4 35B-A3B
 
