@@ -11246,6 +11246,18 @@ extern "C" __global__ void swiglu_quantize_act_q8_0(const float* __restrict__ ga
 // scale/sum pairs remain packed as half2, minimizing shared-memory traffic and
 // register pressure while f32 accumulators preserve output quality.
 #if defined(ZINC_ROCM) && !defined(ZINC_INTEL) // gfx12 WMMA: not built for Intel
+// The WMMA GEMMs' output store. acc_mode 1 adds the tile into Y, which then
+// holds the residual: one f32 addition of the same two values that writing the
+// tile to a scratch row and then add_inplace (y[i] += x[i]) performs, so the
+// residual is bit for bit the same. Each (token, row) has exactly one owner
+// across a launch and its tail launch, so the read-modify-write cannot race.
+// Contraction is off so the addition stays a plain add, as add_inplace's is.
+__device__ __forceinline__ void zinc_wmma_store(float* __restrict__ Y, size_t yi, float v, unsigned acc_mode) {
+#pragma clang fp contract(off)
+    if (acc_mode != 0u) Y[yi] += v;
+    else Y[yi] = v;
+}
+
 template <bool Q5, unsigned NFRAG>
 __device__ __forceinline__ void zinc_gemm_q45k_wmma_i8(
     const unsigned* __restrict__ a_u32, const float* __restrict__ A_unused,
@@ -11398,10 +11410,7 @@ __device__ __forceinline__ void zinc_gemm_q45k_wmma_i8(
         #pragma unroll
         for (int l = 0; l < 8; ++l) {
             const unsigned row = m0 + wid * 16u + (lane >> 4) * 8u + (unsigned)l;
-            if (tok < pc.T) {
-                const size_t yi = (size_t)tok * pc.M + row;
-                Y[yi] = accum[frag * 8u + (unsigned)l];
-            }
+            if (tok < pc.T) zinc_wmma_store(Y, (size_t)tok * pc.M + row, accum[frag * 8u + (unsigned)l], pc.acc_mode);
         }
     }
 }
@@ -11554,7 +11563,7 @@ __device__ __forceinline__ void zinc_gemm_q4k_wmma_i8_direct(
         for (int l = 0; l < 8; ++l) {
             const unsigned out_row = m0 + wid * 16u + (lane >> 4) * 8u + (unsigned)l;
             if (tok < pc.T && out_row < pc.M)
-                Y[(size_t)tok * pc.M + out_row] = accum[frag * 8u + (unsigned)l];
+                zinc_wmma_store(Y, (size_t)tok * pc.M + out_row, accum[frag * 8u + (unsigned)l], pc.acc_mode);
         }
     }
 }
@@ -11736,7 +11745,7 @@ __device__ __forceinline__ void zinc_gemm_q6k_wmma_i8(
         #pragma unroll
         for (int l = 0; l < 8; ++l) {
             const unsigned row = m0 + wid * 16u + (lane >> 4) * 8u + (unsigned)l;
-            if (tok < pc.T) Y[(size_t)tok * pc.M + row] = accum[frag * 8u + (unsigned)l];
+            if (tok < pc.T) zinc_wmma_store(Y, (size_t)tok * pc.M + row, accum[frag * 8u + (unsigned)l], pc.acc_mode);
         }
     }
 }
@@ -11881,7 +11890,7 @@ __device__ __forceinline__ void zinc_gemm_q8_0_wmma_i8(
         for (int l = 0; l < 8; ++l) {
             const unsigned row = m0 + wid * 16u + (lane >> 4) * 8u + (unsigned)l;
             if (tok < pc.T && row < pc.M)
-                Y[(size_t)tok * pc.M + row] = accum[frag * 8u + (unsigned)l];
+                zinc_wmma_store(Y, (size_t)tok * pc.M + row, accum[frag * 8u + (unsigned)l], pc.acc_mode);
         }
     }
 }
