@@ -3934,7 +3934,11 @@ extern "C" __global__ void attention_split_list_q8kv(const float* q, const ZincK
 // Merge the split partials of each query head (grid = n_heads, block = 256,
 // splits <= 256) and apply the sink like naive_attention. Row r's partials
 // and output; with `gate`, each output times sigmoid of row r's gate, as
-// sigmoid_mul would multiply the stored value.
+// sigmoid_mul would multiply the stored value. With Ahead (a multiple of 4),
+// each step loads Ahead partials before its first add, then adds them in the
+// order of the 4-wide loop: accumulator j % 4 takes split s + j, so the
+// floats are the same and only the loads overlap.
+template <unsigned Ahead = 0u>
 __device__ __forceinline__ void zinc_attention_split_combine(const float* part, const float* sinks, float* out,
                                                              AttnSplitPush pc, const unsigned r, const float* gate = nullptr) {
     __shared__ float s_w[256], s_l[256];
@@ -3962,6 +3966,16 @@ __device__ __forceinline__ void zinc_attention_split_combine(const float* part, 
     if (tid >= hd) return;
     float a[4] = {};
     unsigned s = 0;
+    if constexpr (Ahead != 0u) {
+        static_assert(Ahead % 4u == 0u, "the 4-wide loop continues at a multiple of 4");
+        for (; s + Ahead <= pc.splits; s += Ahead) {
+            float p[Ahead];
+            #pragma unroll
+            for (unsigned j = 0u; j < Ahead; ++j) p[j] = ph[(size_t)(s + j) * row + tid];
+            #pragma unroll
+            for (unsigned j = 0u; j < Ahead; ++j) a[j & 3u] += s_w[s + j] * p[j];
+        }
+    }
     for (; s + 4u <= pc.splits; s += 4u) {
         #pragma unroll
         for (unsigned j = 0u; j < 4u; ++j) a[j] += s_w[s + j] * ph[(size_t)(s + j) * row + tid];
@@ -3993,6 +4007,15 @@ extern "C" __global__ void attention_split_combine(const float* part, const floa
 extern "C" __global__ void attention_split_combine_gate(const float* part, const float* sinks, const float* gate, float* out,
                                                         AttnSplitPush pc) {
     zinc_attention_split_combine(part, sinks, out, pc, pc.row0 + blockIdx.y, gate);
+}
+// attention_split_combine_gate with 32 partials loaded per step: the same
+// adds in the same order, so the same output words. One block per head waits
+// on one load at a time in the 4-wide loop; on the R9700 this takes the
+// combine from 10.1 to 7.0 us at QSA's 129 splits (62 VGPRs against 19).
+// ZINC_COMBINE_AHEAD=0 keeps attention_split_combine_gate.
+extern "C" __global__ void attention_split_combine_gate_ahead(const float* part, const float* sinks, const float* gate, float* out,
+                                                              AttnSplitPush pc) {
+    zinc_attention_split_combine<32u>(part, sinks, out, pc, pc.row0 + blockIdx.y, gate);
 }
 
 // Qwen4's slot rows (S2/S3 of the launch plan): split attention over a QSA
@@ -7480,9 +7503,17 @@ struct ExpertsWavePush { unsigned M, K, slice_a, slice_b, n_used, sh_rows; };
 // Q8_0 shared expert, and gate_scalar[0] = sh_gi . x (F32) from one extra wave.
 // grid = (ceil((n_used * M + sh_rows + (sh_rows != 0)) / 8), tokens): token t
 // has its own x, act, routing row (2 * n_used words) and gate scalar.
-extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_gu_wave(
+//
+// With Warm (dmmv_q4k_experts_gu_wave_warm), wave routed + sh_rows + 1, which
+// the grid must include, reads one word at the start and one at the end of
+// each routed slot's down slice (a_down, slice_down bytes apart), so their
+// address translations are cached before the down kernel runs. It writes
+// nothing; every output is the kernel's without Warm.
+template <bool Warm>
+__device__ __forceinline__ void zinc_q4k_experts_gu_wave(
     const unsigned* a_gate, const unsigned* a_up, const float* x, float* act, const unsigned* expert_ids,
-    const unsigned char* sh_gate, const unsigned char* sh_up, const float* sh_gi, float* gate_scalar, ExpertsWavePush pc) {
+    const unsigned char* sh_gate, const unsigned char* sh_up, const float* sh_gi, float* gate_scalar, ExpertsWavePush pc,
+    const unsigned* a_down, unsigned slice_down) {
     const unsigned tok = blockIdx.y;
     x += (size_t)tok * pc.K;
     act += (size_t)tok * (pc.n_used + (pc.sh_rows != 0u ? 1u : 0u)) * pc.M;
@@ -7523,11 +7554,28 @@ extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_gu_wave(
         if (lane == 0u) gate_scalar[0] = sg;
         return;
     } else {
+        if (Warm && g == routed + pc.sh_rows + 1u && lane < 2u * pc.n_used) {
+            const size_t base = ((size_t)expert_ids[lane >> 1] * slice_down) >> 2;
+            (void)*(const volatile unsigned*)(a_down + base + ((lane & 1u) ? (slice_down >> 2) - 32u : 0u));
+        }
         return;
     }
     sg = zinc_warp_reduce_sum(sg);
     su = zinc_warp_reduce_sum(su);
     if (lane == 0u) act[g] = (sg / (1.0f + expf(-sg))) * su;
+}
+extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_gu_wave(
+    const unsigned* a_gate, const unsigned* a_up, const float* x, float* act, const unsigned* expert_ids,
+    const unsigned char* sh_gate, const unsigned char* sh_up, const float* sh_gi, float* gate_scalar, ExpertsWavePush pc) {
+    zinc_q4k_experts_gu_wave<false>(a_gate, a_up, x, act, expert_ids, sh_gate, sh_up, sh_gi, gate_scalar, pc, nullptr, 0u);
+}
+// ZINC_DOWN_WARM=0 keeps dmmv_q4k_experts_gu_wave. grid as there, plus one wave.
+struct ExpertsWaveWarmPush { ExpertsWavePush p; unsigned slice_down; };
+extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_gu_wave_warm(
+    const unsigned* a_gate, const unsigned* a_up, const float* x, float* act, const unsigned* expert_ids,
+    const unsigned char* sh_gate, const unsigned char* sh_up, const float* sh_gi, float* gate_scalar, const unsigned* a_down,
+    ExpertsWaveWarmPush pc) {
+    zinc_q4k_experts_gu_wave<true>(a_gate, a_up, x, act, expert_ids, sh_gate, sh_up, sh_gi, gate_scalar, pc.p, a_down, pc.slice_down);
 }
 
 // y[row] += sum_e w_e * (down_e[row] . act[e*K ...]) over the routed slots
@@ -9827,6 +9875,44 @@ extern "C" __global__ void dmmv_q8_0_fast(const unsigned char* a, const float* x
         #pragma unroll
         for (unsigned j = 0; j < 8u; j++) { float4 xx = xb[j]; sum += d * ((float)qs[j*4]*xx.x + (float)qs[j*4+1]*xx.y + (float)qs[j*4+2]*xx.z + (float)qs[j*4+3]*xx.w); }
     }
+    sum = zinc_block_reduce_sum(sum);
+    if (tid == 0) { unsigned yi = (pc.y_offset >> 2) + (size_t)tok * pc.M + row; if (pc.acc_mode != 0u) y[yi] += sum; else y[yi] = sum; }
+}
+
+// dmmv_q8_0_fast with each 34-byte block read as nine aligned dwords instead
+// of 34 byte loads. The row must start on 4 bytes: the weight on 4 (the
+// loader places every weight 256-byte aligned), K % 64 == 0 and a_offset %
+// 4 == 0 (the caller checks both), so block b starts 2 * (b & 1) bytes into
+// dword (17 * b) / 2, and an even block's ninth dword ends inside block b + 1
+// of the same row. Each thread forms the same products of the same blocks
+// in the same order, and the block reduce is the same, so every output word
+// is dmmv_q8_0_fast's. ZINC_Q8_DW=0 keeps dmmv_q8_0_fast.
+__device__ __forceinline__ float zinc_q8_dot_dw(const unsigned* arow, unsigned b, const float* xrow, float sum) {
+    const unsigned* p = arow + ((17u * b) >> 1);
+    unsigned w[9];
+#pragma unroll
+    for (unsigned i = 0u; i < 9u; ++i) w[i] = p[i];
+    const bool odd = (b & 1u) != 0u;
+    const float d = zinc_half_to_float((unsigned short)(odd ? (w[0] >> 16) : (w[0] & 0xffffu)));
+    const float4* xb = (const float4*)(xrow + (size_t)b * 32u);
+#pragma unroll
+    for (unsigned j = 0; j < 8u; j++) {
+        const unsigned q = odd ? w[j + 1u] : (w[j] >> 16) | (w[j + 1u] << 16);
+        const float4 xx = xb[j];
+        sum += d * ((float)(signed char)(q & 0xffu) * xx.x + (float)(signed char)((q >> 8) & 0xffu) * xx.y +
+                    (float)(signed char)((q >> 16) & 0xffu) * xx.z + (float)(signed char)(q >> 24) * xx.w);
+    }
+    return sum;
+}
+extern "C" __global__ void dmmv_q8_0_dw(const unsigned char* a, const float* x, float* y, DmmvPush pc) {
+    unsigned row = blockIdx.x; if (row >= pc.M) return;
+    unsigned tok = blockIdx.y;
+    unsigned bpr = pc.K >> 5;
+    const unsigned* arow = (const unsigned*)(a + pc.a_offset + (size_t)row * bpr * 34u);
+    const float* xrow = x + (pc.x_offset >> 2) + (size_t)tok * pc.K;
+    unsigned tid = threadIdx.x;
+    float sum = 0.0f;
+    for (unsigned b = tid; b < bpr; b += blockDim.x) sum = zinc_q8_dot_dw(arow, b, xrow, sum);
     sum = zinc_block_reduce_sum(sum);
     if (tid == 0) { unsigned yi = (pc.y_offset >> 2) + (size_t)tok * pc.M + row; if (pc.acc_mode != 0u) y[yi] += sum; else y[yi] = sum; }
 }
