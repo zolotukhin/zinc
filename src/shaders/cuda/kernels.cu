@@ -14918,6 +14918,24 @@ extern "C" __global__ void rms_norm_triple(const float* x, const float* w1, cons
     }
 }
 
+// ---- Gemma/Muse sliding-window KV ring ------------------------------------
+// A sliding layer may keep only a ring of positions (forward_cuda_gemma.zig
+// `swa_ring`): with ring != 0, position i lives in row i % ring (and, when the
+// ring is mirrored, also in row i % ring + ring, so any window is contiguous).
+__device__ __forceinline__ unsigned zinc_ring_row(unsigned i, unsigned ring) { return ring != 0u ? i % ring : i; }
+// The row after `row` in a ring (`ring` 0: no ring, rows never wrap).
+// Calls f(i, row) for positions i in [start, end) in order, with row the ring
+// row of i: one run of consecutive rows from start's row to the ring's end,
+// then one from row 0 (a single run without a ring). Each run indexes rows
+// affinely, so the compiler pipelines the loads as it does a plain loop.
+template <typename F>
+__device__ __forceinline__ void zinc_ring_runs(unsigned start, unsigned end, unsigned ring, F&& f) {
+    const unsigned row0 = zinc_ring_row(start, ring);
+    const unsigned split = ring != 0u ? min(end, start + (ring - row0)) : end;
+    for (unsigned i = start; i < split; ++i) f(i, row0 + (i - start));
+    for (unsigned i = split; i < end; ++i) f(i, i - split);
+}
+
 // ---- rms_norm_kvwrite (gemma: fuse per-head V rms_norm-noweight + V KV write) -
 // One block per KV head. Plain-normalizes V over head_dim (no weight, like
 // rms_norm_noweight) and writes the result STRAIGHT into the V cache at
@@ -15030,9 +15048,11 @@ extern "C" __global__ void rms_norm_kvwrite_batched(const float* v_src, float* v
 // kv_v (never v_in), Q writes q_out in-place per head — no block reads a buffer
 // another block writes. Removes 2 tiny launch boundaries/layer on the gemma
 // attention path (dense + MoE).
+// kv_offset2 != 0xFFFFFFFF also writes the K/V rows there: the mirror row of
+// a sliding layer's ring (forward_cuda_gemma.zig `swa_mirror`).
 struct RmsRopeQkvPush {
     unsigned head_dim; float eps; unsigned rope_dim; unsigned position;
-    unsigned n_head; unsigned n_kv_head; unsigned kv_offset;
+    unsigned n_head; unsigned n_kv_head; unsigned kv_offset; unsigned kv_offset2;
 };
 extern "C" __global__ void rms_norm_rope_qkv(
     const float* q_in, const float* k_in, const float* v_in,
@@ -15045,6 +15065,7 @@ extern "C" __global__ void rms_norm_rope_qkv(
 
     const float* xt;
     float* yt;
+    float* yt2 = nullptr;                               // mirror row, K/V only
     const float* w;
     bool do_rope;
     if (bx < pc.n_head) {
@@ -15056,11 +15077,13 @@ extern "C" __global__ void rms_norm_rope_qkv(
         unsigned head = bx - pc.n_head;
         xt = k_in + (size_t)head * hd;
         yt = k_out + (size_t)pc.kv_offset + (size_t)head * hd;
+        if (pc.kv_offset2 != 0xFFFFFFFFu) yt2 = k_out + (size_t)pc.kv_offset2 + (size_t)head * hd;
         w = wk; do_rope = true;
     } else {
         unsigned head = bx - pc.n_head - pc.n_kv_head;
         xt = v_in + (size_t)head * hd;
         yt = v_out + (size_t)pc.kv_offset + (size_t)head * hd;
+        if (pc.kv_offset2 != 0xFFFFFFFFu) yt2 = v_out + (size_t)pc.kv_offset2 + (size_t)head * hd;
         w = nullptr; do_rope = false;
     }
 
@@ -15076,8 +15099,11 @@ extern "C" __global__ void rms_norm_rope_qkv(
     float rinv = rms_inv_sh;
 
     if (!do_rope) { // V: plain normalize, no weight (matches rms_norm_kvwrite)
-        for (unsigned i = threadIdx.x; i < hd; i += blockDim.x)
-            yt[i] = xt[i] * rinv;
+        for (unsigned i = threadIdx.x; i < hd; i += blockDim.x) {
+            const float y = xt[i] * rinv;
+            yt[i] = y;
+            if (yt2) yt2[i] = y;
+        }
         return;
     }
 
@@ -15093,11 +15119,16 @@ extern "C" __global__ void rms_norm_rope_qkv(
         float theta = (float)pc.position * inv_freq[i];
         float ct = cosf(theta);
         float st = sinf(theta);
-        yt[i] = xi * ct - xih * st;
-        yt[i + half_rot] = xi * st + xih * ct;
+        const float y0 = xi * ct - xih * st;
+        const float y1 = xi * st + xih * ct;
+        yt[i] = y0;
+        yt[i + half_rot] = y1;
+        if (yt2) { yt2[i] = y0; yt2[i + half_rot] = y1; }
     }
-    for (unsigned i = pc.rope_dim + threadIdx.x; i < hd; i += blockDim.x)
+    for (unsigned i = pc.rope_dim + threadIdx.x; i < hd; i += blockDim.x) {
         yt[i] = sh[i];
+        if (yt2) yt2[i] = sh[i];
+    }
 }
 
 // ---- rms_norm_rope_qkv_seq (Effort 28 1c: batched DECODE per-seq norm/rope) --
@@ -15111,9 +15142,12 @@ extern "C" __global__ void rms_norm_rope_qkv(
 // pc.position -> positions[b]), so it is bit-identical to the per-row launches.
 // No cross-block hazard: K writes slot KV, V writes slot KV, Q writes q_out per
 // (b,head) — disjoint regions; q_in==q_out is consumed into shared before write.
+// slot_ctx is the rows one slot holds. A sliding layer's ring (ring != 0)
+// writes position p to row p % ring, and also to row p % ring + ring when
+// mirror != 0 (forward_cuda_gemma.zig `swa_ring`, `swa_mirror`).
 struct RmsRopeQkvSeqPush {
     unsigned head_dim; float eps; unsigned rope_dim;
-    unsigned n_head; unsigned n_kv_head; unsigned slot_ctx;
+    unsigned n_head; unsigned n_kv_head; unsigned slot_ctx; unsigned ring; unsigned mirror;
 };
 extern "C" __global__ void rms_norm_rope_qkv_seq(
     const float* q_in, const float* k_in, const float* v_in,
@@ -15128,11 +15162,13 @@ extern "C" __global__ void rms_norm_rope_qkv_seq(
     unsigned kv_dim = pc.n_kv_head * hd;
     unsigned pos  = positions[b];
     unsigned slot = slots[b];
-    size_t kv_base = ((size_t)slot * pc.slot_ctx + pos) * kv_dim;  // slot KV write pos
+    size_t kv_base = ((size_t)slot * pc.slot_ctx + zinc_ring_row(pos, pc.ring)) * kv_dim;  // slot KV write row
+    const bool mirrored = pc.ring != 0u && pc.mirror != 0u;
     ZINC_DYN_SMEM(float, sh); // hd normalized values (Q/K rope staging)
 
     const float* xt;
     float* yt;
+    float* yt2 = nullptr;                               // mirror row, K/V only
     const float* w;
     bool do_rope;
     if (bx < pc.n_head) {
@@ -15144,11 +15180,13 @@ extern "C" __global__ void rms_norm_rope_qkv_seq(
         unsigned head = bx - pc.n_head;
         xt = k_in + (size_t)b * kv_dim + (size_t)head * hd;
         yt = k_out + kv_base + (size_t)head * hd;
+        if (mirrored) yt2 = yt + (size_t)pc.ring * kv_dim;
         w = wk; do_rope = true;
     } else {
         unsigned head = bx - pc.n_head - pc.n_kv_head;
         xt = v_in + (size_t)b * kv_dim + (size_t)head * hd;
         yt = v_out + kv_base + (size_t)head * hd;
+        if (mirrored) yt2 = yt + (size_t)pc.ring * kv_dim;
         w = nullptr; do_rope = false;
     }
 
@@ -15164,8 +15202,11 @@ extern "C" __global__ void rms_norm_rope_qkv_seq(
     float rinv = rms_inv_sh;
 
     if (!do_rope) { // V: plain normalize, no weight (matches rms_norm_kvwrite)
-        for (unsigned i = threadIdx.x; i < hd; i += blockDim.x)
-            yt[i] = xt[i] * rinv;
+        for (unsigned i = threadIdx.x; i < hd; i += blockDim.x) {
+            const float y = xt[i] * rinv;
+            yt[i] = y;
+            if (yt2) yt2[i] = y;
+        }
         return;
     }
 
@@ -15180,11 +15221,16 @@ extern "C" __global__ void rms_norm_rope_qkv_seq(
         float theta = (float)pos * inv_freq[i];
         float ct = cosf(theta);
         float st = sinf(theta);
-        yt[i] = xi * ct - xih * st;
-        yt[i + half_rot] = xi * st + xih * ct;
+        const float y0 = xi * ct - xih * st;
+        const float y1 = xi * st + xih * ct;
+        yt[i] = y0;
+        yt[i + half_rot] = y1;
+        if (yt2) { yt2[i] = y0; yt2[i + half_rot] = y1; }
     }
-    for (unsigned i = pc.rope_dim + threadIdx.x; i < hd; i += blockDim.x)
+    for (unsigned i = pc.rope_dim + threadIdx.x; i < hd; i += blockDim.x) {
         yt[i] = sh[i];
+        if (yt2) yt2[i] = sh[i];
+    }
 }
 
 // ---- Muse Glimmer QKV normalization / positional encoding -----------------
@@ -15192,9 +15238,10 @@ extern "C" __global__ void rms_norm_rope_qkv_seq(
 // cache without unit normalization, global-attention layers use NoPE, and every
 // layer still applies learned per-head Q/K RMSNorm. Keep separate kernels so the
 // established Gemma path and ABI remain unchanged.
+// kv_offset2 != 0xFFFFFFFF also writes the K/V rows there (a ring's mirror row).
 struct MuseQkvPush {
     unsigned head_dim; float eps; unsigned rope_dim; unsigned position;
-    unsigned n_head; unsigned n_kv_head; unsigned kv_offset; unsigned use_rope;
+    unsigned n_head; unsigned n_kv_head; unsigned kv_offset; unsigned use_rope; unsigned kv_offset2;
 };
 extern "C" __global__ void muse_norm_qkv(
     const float* q_in, const float* k_in, const float* v_in,
@@ -15207,6 +15254,7 @@ extern "C" __global__ void muse_norm_qkv(
 
     const float* xt;
     float* yt;
+    float* yt2 = nullptr;                               // mirror row, K/V only
     const float* w;
     if (bx < pc.n_head) {
         unsigned head = bx;
@@ -15217,12 +15265,17 @@ extern "C" __global__ void muse_norm_qkv(
         unsigned head = bx - pc.n_head;
         xt = k_in + (size_t)head * hd;
         yt = k_out + (size_t)pc.kv_offset + (size_t)head * hd;
+        if (pc.kv_offset2 != 0xFFFFFFFFu) yt2 = k_out + (size_t)pc.kv_offset2 + (size_t)head * hd;
         w = wk;
     } else {
         unsigned head = bx - pc.n_head - pc.n_kv_head;
         xt = v_in + (size_t)head * hd;
         yt = v_out + (size_t)pc.kv_offset + (size_t)head * hd;
-        for (unsigned i = threadIdx.x; i < hd; i += blockDim.x) yt[i] = xt[i];
+        if (pc.kv_offset2 != 0xFFFFFFFFu) yt2 = v_out + (size_t)pc.kv_offset2 + (size_t)head * hd;
+        for (unsigned i = threadIdx.x; i < hd; i += blockDim.x) {
+            yt[i] = xt[i];
+            if (yt2) yt2[i] = xt[i];
+        }
         return;
     }
 
@@ -15241,7 +15294,10 @@ extern "C" __global__ void muse_norm_qkv(
     __syncthreads();
 
     if (pc.use_rope == 0u) {
-        for (unsigned i = threadIdx.x; i < hd; i += blockDim.x) yt[i] = sh[i];
+        for (unsigned i = threadIdx.x; i < hd; i += blockDim.x) {
+            yt[i] = sh[i];
+            if (yt2) yt2[i] = sh[i];
+        }
         return;
     }
     // Muse/Llama-4 uses normal RoPE: rotate consecutive pairs (2i, 2i+1),
@@ -15255,10 +15311,16 @@ extern "C" __global__ void muse_norm_qkv(
         float theta = (float)pc.position * inv_freq[i];
         float ct = cosf(theta);
         float st = sinf(theta);
-        yt[i0] = x0 * ct - x1 * st;
-        yt[i1] = x0 * st + x1 * ct;
+        const float y0 = x0 * ct - x1 * st;
+        const float y1 = x0 * st + x1 * ct;
+        yt[i0] = y0;
+        yt[i1] = y1;
+        if (yt2) { yt2[i0] = y0; yt2[i1] = y1; }
     }
-    for (unsigned i = pc.rope_dim + threadIdx.x; i < hd; i += blockDim.x) yt[i] = sh[i];
+    for (unsigned i = pc.rope_dim + threadIdx.x; i < hd; i += blockDim.x) {
+        yt[i] = sh[i];
+        if (yt2) yt2[i] = sh[i];
+    }
 }
 
 struct MuseQkvBatchPush {
@@ -15332,10 +15394,12 @@ extern "C" __global__ void muse_norm_qkv_batched(
     for (unsigned i = pc.rope_dim + threadIdx.x; i < hd; i += blockDim.x) yt[i] = sh[i];
 }
 
+// slot_ctx, ring and mirror as in RmsRopeQkvSeqPush; the half mirror uses
+// the same rows.
 struct MuseQkvSeqPush {
     unsigned head_dim; float eps; unsigned rope_dim;
     unsigned n_head; unsigned n_kv_head; unsigned slot_ctx; unsigned use_rope;
-    unsigned write_f16;
+    unsigned write_f16; unsigned ring; unsigned mirror;
 };
 extern "C" __global__ void muse_norm_qkv_seq(
     const float* q_in, const float* k_in, const float* v_in,
@@ -15351,18 +15415,22 @@ extern "C" __global__ void muse_norm_qkv_seq(
     unsigned kv_dim = pc.n_kv_head * hd;
     unsigned pos = positions[b];
     unsigned slot = slots[b];
-    size_t kv_base = ((size_t)slot * pc.slot_ctx + pos) * kv_dim;
+    size_t kv_base = ((size_t)slot * pc.slot_ctx + zinc_ring_row(pos, pc.ring)) * kv_dim;
+    // A mirrored ring writes each K/V row twice, `mirror_off` floats apart.
+    const size_t mirror_off = (pc.ring != 0u && pc.mirror != 0u) ? (size_t)pc.ring * kv_dim : 0u;
     ZINC_DYN_SMEM(float, sh);
 
     const float* xt;
     float* yt;
     half* yt16;
+    bool kv = true;
     const float* w;
     if (bx < pc.n_head) {
         unsigned head = bx;
         xt = q_in + (size_t)b * q_dim + (size_t)head * hd;
         yt = q_out + (size_t)b * q_dim + (size_t)head * hd;
         yt16 = q_f16 + (size_t)b * q_dim + (size_t)head * hd;
+        kv = false;
         w = wq;
     } else if (bx < pc.n_head + pc.n_kv_head) {
         unsigned head = bx - pc.n_head;
@@ -15379,9 +15447,14 @@ extern "C" __global__ void muse_norm_qkv_seq(
             const float value = xt[i];
             yt[i] = value;
             if (pc.write_f16 != 0u) yt16[i] = __float2half(value);
+            if (mirror_off != 0u) {
+                yt[mirror_off + i] = value;
+                if (pc.write_f16 != 0u) yt16[mirror_off + i] = __float2half(value);
+            }
         }
         return;
     }
+    const size_t m_off = kv ? mirror_off : 0u;          // Q rows are never mirrored
 
     float ss = 0.0f;
     for (unsigned i = threadIdx.x; i < hd; i += blockDim.x) {
@@ -15402,6 +15475,10 @@ extern "C" __global__ void muse_norm_qkv_seq(
             const float value = sh[i];
             yt[i] = value;
             if (pc.write_f16 != 0u) yt16[i] = __float2half(value);
+            if (m_off != 0u) {
+                yt[m_off + i] = value;
+                if (pc.write_f16 != 0u) yt16[m_off + i] = __float2half(value);
+            }
         }
         return;
     }
@@ -15422,11 +15499,23 @@ extern "C" __global__ void muse_norm_qkv_seq(
             yt16[i0] = __float2half(y0);
             yt16[i1] = __float2half(y1);
         }
+        if (m_off != 0u) {
+            yt[m_off + i0] = y0;
+            yt[m_off + i1] = y1;
+            if (pc.write_f16 != 0u) {
+                yt16[m_off + i0] = __float2half(y0);
+                yt16[m_off + i1] = __float2half(y1);
+            }
+        }
     }
     for (unsigned i = pc.rope_dim + threadIdx.x; i < hd; i += blockDim.x) {
         const float value = sh[i];
         yt[i] = value;
         if (pc.write_f16 != 0u) yt16[i] = __float2half(value);
+        if (m_off != 0u) {
+            yt[m_off + i] = value;
+            if (pc.write_f16 != 0u) yt16[m_off + i] = __float2half(value);
+        }
     }
 }
 
@@ -15442,6 +15531,28 @@ extern "C" __global__ void muse_kv_f32_to_f16(
     const size_t at = (size_t)pc.offset + idx;
     k16[at] = __float2half(k[at]);
     v16[at] = __float2half(v[at]);
+}
+
+// Store a prefill chunk's K/V rows, staged token-major ([rows, kv_dim]; row r
+// is position first + r), into one slot of a sliding layer's ring: position p
+// goes to row p % ring, and also to row p % ring + ring when the ring is
+// mirrored. grid = (ceil(kv_dim / 256), rows), block = 256.
+struct GemmaKvRingStorePush { unsigned kv_dim, rows, first, ring, mirror, slot_rows, slot; };
+extern "C" __global__ void gemma_kv_ring_store(const float* k_stage, const float* v_stage,
+                                               float* k_ring, float* v_ring, GemmaKvRingStorePush pc) {
+    const unsigned r = blockIdx.y;
+    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= pc.rows || c >= pc.kv_dim) return;
+    const size_t src = (size_t)r * pc.kv_dim + c;
+    const size_t dst = ((size_t)pc.slot * pc.slot_rows + (pc.first + r) % pc.ring) * pc.kv_dim + c;
+    const float kv_k = k_stage[src], kv_v = v_stage[src];
+    k_ring[dst] = kv_k;
+    v_ring[dst] = kv_v;
+    if (pc.mirror != 0u) {
+        const size_t m = dst + (size_t)pc.ring * pc.kv_dim;
+        k_ring[m] = kv_k;
+        v_ring[m] = kv_v;
+    }
 }
 
 // ---- geglu (gemma FFN activation: gelu(gate) * up) -------------------------
@@ -15520,10 +15631,14 @@ extern "C" __global__ void zero_vec_many(float* a0, float* a1, float* a2, float*
 // is full attention. No attention sink. kq_scale is gemma's f_attention_scale
 // (1.0); scale_bits==0 falls back to 1/sqrt(head_dim). KV cache layout matches
 // kv_cache_write: contiguous [seq_len, n_kv_heads, head_dim].
-struct GemmaAttnPush { unsigned head_dim, n_heads, n_kv_heads, seq_len, scale_bits, window; };
+// Sliding layers may keep only a ring of positions (forward_cuda_gemma.zig
+// `swa_ring`): with ring != 0, position i lives in row i % ring. Scores are
+// stored relative to the window start, so shared memory holds at most the
+// attended span; the reduction order is the same as with absolute indexing.
+struct GemmaAttnPush { unsigned head_dim, n_heads, n_kv_heads, seq_len, scale_bits, window, ring; };
 extern "C" __global__ void gemma_attention(const float* q, const float* k, const float* v,
                                            float* out, GemmaAttnPush pc ZINC_DYN_SMEM_PARAM) {
-    ZINC_DYN_SMEM(float, s_scores);           // size = seq_len floats (dynamic)
+    ZINC_DYN_SMEM(float, s_scores);           // size = attended span (seq_len - start) floats
     __shared__ float s_m, s_inv;
     unsigned head = blockIdx.x;
     unsigned tid = threadIdx.x;
@@ -15539,11 +15654,11 @@ extern "C" __global__ void gemma_attention(const float* q, const float* k, const
     // Pass 1: scores = scale * (q . k_i), track max.
     float lmax = -3.4e38f;
     for (unsigned i = start + tid; i < pc.seq_len; i += blockDim.x) {
-        const float* ki = k + ((size_t)i * pc.n_kv_heads + kv_head) * hd;
+        const float* ki = k + ((size_t)zinc_ring_row(i, pc.ring) * pc.n_kv_heads + kv_head) * hd;
         float dot = 0.0f;
         for (unsigned d = 0; d < hd; d++) dot += qh[d] * ki[d];
         float score = dot * scale;
-        s_scores[i] = score;
+        s_scores[i - start] = score;
         lmax = fmaxf(lmax, score);
     }
     lmax = zinc_block_reduce_max(lmax);
@@ -15554,8 +15669,8 @@ extern "C" __global__ void gemma_attention(const float* q, const float* k, const
     // Pass 2: e_i = exp(score_i - m), sum.
     float lsum = 0.0f;
     for (unsigned i = start + tid; i < pc.seq_len; i += blockDim.x) {
-        float e = expf(s_scores[i] - m);
-        s_scores[i] = e;
+        float e = expf(s_scores[i - start] - m);
+        s_scores[i - start] = e;
         lsum += e;
     }
     lsum = zinc_block_reduce_sum(lsum);
@@ -15566,8 +15681,9 @@ extern "C" __global__ void gemma_attention(const float* q, const float* k, const
     // Pass 3: out[d] = (sum_i e_i * V[i,d]) * inv.
     for (unsigned d = tid; d < hd; d += blockDim.x) {
         float acc = 0.0f;
-        for (unsigned i = start; i < pc.seq_len; i++)
-            acc += s_scores[i] * v[((size_t)i * pc.n_kv_heads + kv_head) * hd + d];
+        zinc_ring_runs(start, pc.seq_len, pc.ring, [&](unsigned i, unsigned row) {
+            acc += s_scores[i - start] * v[((size_t)row * pc.n_kv_heads + kv_head) * hd + d];
+        });
         out[(size_t)head * hd + d] = acc * inv;
     }
 }
@@ -15594,25 +15710,25 @@ extern "C" __global__ void gemma_attention_v2_decode(
     __syncthreads();
 
     for (unsigned i = start + warp; i < pc.seq_len; i += 8u) {
-        const float* ki = k + (size_t)i * kv_dim + (size_t)kv_head * hd;
+        const float* ki = k + (size_t)zinc_ring_row(i, pc.ring) * kv_dim + (size_t)kv_head * hd;
         float dot = 0.0f;
         for (unsigned d = lane; d < hd; d += 32u) dot += s_q[d] * ki[d];
         dot = zinc_warp_reduce_sum(dot);
-        if (lane == 0u) s_scores[i] = dot * scale;
+        if (lane == 0u) s_scores[i - start] = dot * scale;
     }
     __syncthreads();
 
     float lmax = -3.4e38f;
     for (unsigned i = start + tid; i < pc.seq_len; i += blockDim.x)
-        lmax = fmaxf(lmax, s_scores[i]);
+        lmax = fmaxf(lmax, s_scores[i - start]);
     lmax = zinc_block_reduce_max(lmax);
     if (tid == 0u) s_m = lmax;
     __syncthreads();
 
     float lsum = 0.0f;
     for (unsigned i = start + tid; i < pc.seq_len; i += blockDim.x) {
-        const float e = expf(s_scores[i] - s_m);
-        s_scores[i] = e;
+        const float e = expf(s_scores[i - start] - s_m);
+        s_scores[i - start] = e;
         lsum += e;
     }
     lsum = zinc_block_reduce_sum(lsum);
@@ -15621,8 +15737,9 @@ extern "C" __global__ void gemma_attention_v2_decode(
 
     for (unsigned d = tid; d < hd; d += blockDim.x) {
         float acc = 0.0f;
-        for (unsigned i = start; i < pc.seq_len; ++i)
-            acc += s_scores[i] * v[(size_t)i * kv_dim + (size_t)kv_head * hd + d];
+        zinc_ring_runs(start, pc.seq_len, pc.ring, [&](unsigned i, unsigned row) {
+            acc += s_scores[i - start] * v[(size_t)row * kv_dim + (size_t)kv_head * hd + d];
+        });
         out[(size_t)head * hd + d] = acc * s_inv;
     }
 }
@@ -15633,9 +15750,7 @@ extern "C" __global__ void gemma_attention_v2_decode(
 extern "C" __global__ void gemma_attention_gqa2(
     const float* q, const float* k, const float* v, float* out,
     GemmaAttnPush pc ZINC_DYN_SMEM_PARAM) {
-    ZINC_DYN_SMEM(float, scores);
-    float* scores0 = scores;
-    float* scores1 = scores + pc.seq_len;
+    ZINC_DYN_SMEM(float, scores);              // 2 x attended span floats
     __shared__ float s_m0, s_m1, s_inv0, s_inv1;
     const unsigned kv_head = blockIdx.x;
     const unsigned head0 = kv_head * 2u;
@@ -15649,11 +15764,14 @@ extern "C" __global__ void gemma_attention_gqa2(
 
     unsigned start = 0u;
     if (pc.window != 0u && pc.seq_len > pc.window) start = pc.seq_len - pc.window;
+    // Both heads' scores, relative to the window start.
+    float* scores0 = scores;
+    float* scores1 = scores + (pc.seq_len - start);
 
     float lmax0 = -3.4e38f;
     float lmax1 = -3.4e38f;
     for (unsigned i = start + tid; i < pc.seq_len; i += blockDim.x) {
-        const float* ki = k + (size_t)i * kv_dim + (size_t)kv_head * hd;
+        const float* ki = k + (size_t)zinc_ring_row(i, pc.ring) * kv_dim + (size_t)kv_head * hd;
         float dot0 = 0.0f;
         float dot1 = 0.0f;
         for (unsigned d = 0u; d < hd; ++d) {
@@ -15663,12 +15781,15 @@ extern "C" __global__ void gemma_attention_gqa2(
         }
         const float score0 = dot0 * scale;
         const float score1 = dot1 * scale;
-        scores0[i] = score0;
-        scores1[i] = score1;
+        scores0[i - start] = score0;
+        scores1[i - start] = score1;
         lmax0 = fmaxf(lmax0, score0);
         lmax1 = fmaxf(lmax1, score1);
     }
+    // Each reduction reuses one shared array: the barrier keeps the second
+    // call's writes behind the first call's reads in warp 0.
     lmax0 = zinc_block_reduce_max(lmax0);
+    __syncthreads();
     lmax1 = zinc_block_reduce_max(lmax1);
     if (tid == 0u) {
         s_m0 = lmax0;
@@ -15679,14 +15800,15 @@ extern "C" __global__ void gemma_attention_gqa2(
     float lsum0 = 0.0f;
     float lsum1 = 0.0f;
     for (unsigned i = start + tid; i < pc.seq_len; i += blockDim.x) {
-        const float e0 = expf(scores0[i] - s_m0);
-        const float e1 = expf(scores1[i] - s_m1);
-        scores0[i] = e0;
-        scores1[i] = e1;
+        const float e0 = expf(scores0[i - start] - s_m0);
+        const float e1 = expf(scores1[i - start] - s_m1);
+        scores0[i - start] = e0;
+        scores1[i - start] = e1;
         lsum0 += e0;
         lsum1 += e1;
     }
     lsum0 = zinc_block_reduce_sum(lsum0);
+    __syncthreads();
     lsum1 = zinc_block_reduce_sum(lsum1);
     if (tid == 0u) {
         s_inv0 = lsum0 > 0.0f ? 1.0f / lsum0 : 0.0f;
@@ -15697,11 +15819,11 @@ extern "C" __global__ void gemma_attention_gqa2(
     for (unsigned d = tid; d < hd; d += blockDim.x) {
         float acc0 = 0.0f;
         float acc1 = 0.0f;
-        for (unsigned i = start; i < pc.seq_len; ++i) {
-            const float vv = v[(size_t)i * kv_dim + (size_t)kv_head * hd + d];
-            acc0 += scores0[i] * vv;
-            acc1 += scores1[i] * vv;
-        }
+        zinc_ring_runs(start, pc.seq_len, pc.ring, [&](unsigned i, unsigned row) {
+            const float vv = v[(size_t)row * kv_dim + (size_t)kv_head * hd + d];
+            acc0 += scores0[i - start] * vv;
+            acc1 += scores1[i - start] * vv;
+        });
         out[(size_t)head0 * hd + d] = acc0 * s_inv0;
         out[(size_t)head1 * hd + d] = acc1 * s_inv1;
     }
@@ -15719,7 +15841,7 @@ extern "C" __global__ void gemma_attention_gqa2(
 struct GemmaAttnBatchPush { unsigned head_dim, n_heads, n_kv_heads, T, scale_bits, window; };
 extern "C" __global__ void gemma_attention_batched(const float* q, const float* k, const float* v,
                                                    float* out, GemmaAttnBatchPush pc ZINC_DYN_SMEM_PARAM) {
-    ZINC_DYN_SMEM(float, s_scores);           // size = T floats (max causal length)
+    ZINC_DYN_SMEM(float, s_scores);           // the longest attended span: min(T, window) floats (T without a window)
     __shared__ float s_m, s_inv;
     unsigned head = blockIdx.x;
     unsigned t = blockIdx.y;                       // query position
@@ -15742,7 +15864,7 @@ extern "C" __global__ void gemma_attention_batched(const float* q, const float* 
         float dot = 0.0f;
         for (unsigned d = 0; d < hd; d++) dot += qh[d] * ki[d];
         float score = dot * scale;
-        s_scores[i] = score;
+        s_scores[i - start] = score;
         lmax = fmaxf(lmax, score);
     }
     lmax = zinc_block_reduce_max(lmax);
@@ -15753,8 +15875,8 @@ extern "C" __global__ void gemma_attention_batched(const float* q, const float* 
     // Pass 2: e_i = exp(score_i - m), sum.
     float lsum = 0.0f;
     for (unsigned i = start + tid; i < seq_len; i += blockDim.x) {
-        float e = expf(s_scores[i] - m);
-        s_scores[i] = e;
+        float e = expf(s_scores[i - start] - m);
+        s_scores[i - start] = e;
         lsum += e;
     }
     lsum = zinc_block_reduce_sum(lsum);
@@ -15766,7 +15888,7 @@ extern "C" __global__ void gemma_attention_batched(const float* q, const float* 
     for (unsigned d = tid; d < hd; d += blockDim.x) {
         float acc = 0.0f;
         for (unsigned i = start; i < seq_len; i++)
-            acc += s_scores[i] * v[((size_t)i * pc.n_kv_heads + kv_head) * hd + d];
+            acc += s_scores[i - start] * v[((size_t)i * pc.n_kv_heads + kv_head) * hd + d];
         out[((size_t)t * pc.n_heads + head) * hd + d] = acc * inv;
     }
 }
@@ -15779,12 +15901,14 @@ extern "C" __global__ void gemma_attention_batched(const float* q, const float* 
 // 256 keys strided by kv_stride => 32 separate transactions per element). Query
 // row staged once in shared. NOT bit-identical (warp-tree reduction reorders the
 // FMA sum vs the naive serial dot) — token-tolerance gate. Pass 2/3 unchanged.
-// Dynamic shared = (T + head_dim) floats. Opt-in ZINC_ATTN_V2.
+// Dynamic shared = (min(T, window) + head_dim) floats. Opt-in ZINC_ATTN_V2.
 extern "C" __global__ void gemma_attention_batched_v2(const float* q, const float* k, const float* v,
                                                       float* out, GemmaAttnBatchPush pc ZINC_DYN_SMEM_PARAM) {
     ZINC_DYN_SMEM(float, smem);
-    float* s_scores = smem;               // [T]
-    float* qsh = smem + pc.T;             // [head_dim]
+    // Scores relative to the window start: the longest span is min(T, window).
+    const unsigned span = (pc.window != 0u && pc.T > pc.window) ? pc.window : pc.T;
+    float* s_scores = smem;               // [span]
+    float* qsh = smem + span;             // [head_dim]
     __shared__ float s_m, s_inv;
     unsigned head = blockIdx.x;
     unsigned t = blockIdx.y;
@@ -15800,7 +15924,7 @@ extern "C" __global__ void gemma_attention_batched_v2(const float* q, const floa
     for (unsigned d = tid; d < hd; d += nthr) qsh[d] = qh[d];
     __syncthreads();
 
-    // Pass 1: warp-per-key coalesced dot -> s_scores[i].
+    // Pass 1: warp-per-key coalesced dot -> s_scores[i - start].
     unsigned warp = tid >> 5, lane = tid & 31u, nwarp = nthr >> 5;
     for (unsigned i = start + warp; i < seq_len; i += nwarp) {
         const float* ki = k + ((size_t)i * pc.n_kv_heads + kv_head) * hd;
@@ -15808,13 +15932,13 @@ extern "C" __global__ void gemma_attention_batched_v2(const float* q, const floa
         for (unsigned d = lane; d < hd; d += 32u) p += qsh[d] * ki[d];
         #pragma unroll
         for (int o = 16; o > 0; o >>= 1) p += __shfl_down_sync(0xffffffffu, p, o);
-        if (lane == 0u) s_scores[i] = p * scale;
+        if (lane == 0u) s_scores[i - start] = p * scale;
     }
     __syncthreads();
 
     // Pass 1b: block max.
     float lmax = -3.4e38f;
-    for (unsigned i = start + tid; i < seq_len; i += nthr) lmax = fmaxf(lmax, s_scores[i]);
+    for (unsigned i = start + tid; i < seq_len; i += nthr) lmax = fmaxf(lmax, s_scores[i - start]);
     lmax = zinc_block_reduce_max(lmax);
     if (tid == 0) s_m = lmax;
     __syncthreads();
@@ -15823,8 +15947,8 @@ extern "C" __global__ void gemma_attention_batched_v2(const float* q, const floa
     // Pass 2: exp + sum.
     float lsum = 0.0f;
     for (unsigned i = start + tid; i < seq_len; i += nthr) {
-        float e = expf(s_scores[i] - mval);
-        s_scores[i] = e;
+        float e = expf(s_scores[i - start] - mval);
+        s_scores[i - start] = e;
         lsum += e;
     }
     lsum = zinc_block_reduce_sum(lsum);
@@ -15836,7 +15960,7 @@ extern "C" __global__ void gemma_attention_batched_v2(const float* q, const floa
     for (unsigned d = tid; d < hd; d += nthr) {
         float acc = 0.0f;
         for (unsigned i = start; i < seq_len; i++)
-            acc += s_scores[i] * v[((size_t)i * pc.n_kv_heads + kv_head) * hd + d];
+            acc += s_scores[i - start] * v[((size_t)i * pc.n_kv_heads + kv_head) * hd + d];
         out[((size_t)t * pc.n_heads + head) * hd + d] = acc * inv;
     }
 }
@@ -15852,11 +15976,17 @@ extern "C" __global__ void gemma_attention_batched_v2(const float* q, const floa
 // [B, n_heads, head_dim]. Math/reduction order are byte-for-byte identical to
 // gemma_attention against an aliased slot with seq_len=positions[b]+1 → the
 // batched output equals the per-row looped form bit-for-bit.
-struct GemmaAttnSlotPush { unsigned head_dim, n_heads, n_kv_heads, slot_ctx, scale_bits, window; };
+// slot_ctx is the rows one slot holds; with ring != 0 (a sliding layer's ring,
+// see gemma_attention) position i is row i % ring. A chunked prefill passes
+// the chunk's own K/V rows staged token-major: positions >= stage_base read
+// row (i - stage_base) of k_stage/v_stage, earlier ones the cache (stage_base
+// 0xFFFFFFFF: no staging). Shared memory holds the longest attended span.
+struct GemmaAttnSlotPush { unsigned head_dim, n_heads, n_kv_heads, slot_ctx, scale_bits, window, ring, stage_base; };
 extern "C" __global__ void gemma_attention_batched_seq(
     const float* q, const float* k, const float* v, float* out,
-    const unsigned* positions, const unsigned* slots, GemmaAttnSlotPush pc ZINC_DYN_SMEM_PARAM) {
-    ZINC_DYN_SMEM(float, s_scores);           // size = max(seq_len) floats
+    const unsigned* positions, const unsigned* slots, const float* k_stage, const float* v_stage,
+    GemmaAttnSlotPush pc ZINC_DYN_SMEM_PARAM) {
+    ZINC_DYN_SMEM(float, s_scores);           // size = longest attended span floats
     __shared__ float s_m, s_inv;
     unsigned head = blockIdx.x;
     unsigned b = blockIdx.y;
@@ -15879,11 +16009,12 @@ extern "C" __global__ void gemma_attention_batched_seq(
     // Pass 1: scores = scale * (q . k_i), track max.
     float lmax = -3.4e38f;
     for (unsigned i = start + tid; i < seq_len; i += blockDim.x) {
-        const float* ki = kbase + (size_t)i * kv_dim + (size_t)kv_head * hd;
+        const float* ki = (i >= pc.stage_base ? k_stage + (size_t)(i - pc.stage_base) * kv_dim
+                                               : kbase + (size_t)zinc_ring_row(i, pc.ring) * kv_dim) + (size_t)kv_head * hd;
         float dot = 0.0f;
         for (unsigned d = 0; d < hd; d++) dot += qh[d] * ki[d];
         float score = dot * scale;
-        s_scores[i] = score;
+        s_scores[i - start] = score;
         lmax = fmaxf(lmax, score);
     }
     lmax = zinc_block_reduce_max(lmax);
@@ -15894,8 +16025,8 @@ extern "C" __global__ void gemma_attention_batched_seq(
     // Pass 2: e_i = exp(score_i - m), sum.
     float lsum = 0.0f;
     for (unsigned i = start + tid; i < seq_len; i += blockDim.x) {
-        float e = expf(s_scores[i] - m);
-        s_scores[i] = e;
+        float e = expf(s_scores[i - start] - m);
+        s_scores[i - start] = e;
         lsum += e;
     }
     lsum = zinc_block_reduce_sum(lsum);
@@ -15904,10 +16035,14 @@ extern "C" __global__ void gemma_attention_batched_seq(
     float inv = s_inv;
 
     // Pass 3: out[b,head,d] = (sum_i e_i * V[i,d]) * inv.
+    const unsigned staged = max(start, min(seq_len, pc.stage_base));  // first staged position
     for (unsigned d = tid; d < hd; d += blockDim.x) {
         float acc = 0.0f;
-        for (unsigned i = start; i < seq_len; i++)
-            acc += s_scores[i] * vbase[(size_t)i * kv_dim + (size_t)kv_head * hd + d];
+        zinc_ring_runs(start, staged, pc.ring, [&](unsigned i, unsigned row) {
+            acc += s_scores[i - start] * vbase[(size_t)row * kv_dim + (size_t)kv_head * hd + d];
+        });
+        for (unsigned i = staged; i < seq_len; i++)
+            acc += s_scores[i - start] * v_stage[(size_t)(i - pc.stage_base) * kv_dim + (size_t)kv_head * hd + d];
         out[((size_t)b * pc.n_heads + head) * hd + d] = acc * inv;
     }
 }
@@ -15918,7 +16053,8 @@ extern "C" __global__ void gemma_attention_batched_seq(
 // accumulation retain the existing block reduction and output order.
 extern "C" __global__ void gemma_attention_batched_seq_v2(
     const float* q, const float* k, const float* v, float* out,
-    const unsigned* positions, const unsigned* slots, GemmaAttnSlotPush pc ZINC_DYN_SMEM_PARAM) {
+    const unsigned* positions, const unsigned* slots, const float* k_stage, const float* v_stage,
+    GemmaAttnSlotPush pc ZINC_DYN_SMEM_PARAM) {
     ZINC_DYN_SMEM(float, s_scores);
     __shared__ float s_q[512];
     __shared__ float s_m, s_inv;
@@ -15946,35 +16082,40 @@ extern "C" __global__ void gemma_attention_batched_seq_v2(
     __syncthreads();
 
     for (unsigned i = start + warp; i < seq_len; i += 8u) {
-        const float* ki = kbase + (size_t)i * kv_dim + (size_t)kv_head * hd;
+        const float* ki = (i >= pc.stage_base ? k_stage + (size_t)(i - pc.stage_base) * kv_dim
+                                               : kbase + (size_t)zinc_ring_row(i, pc.ring) * kv_dim) + (size_t)kv_head * hd;
         float dot = 0.0f;
         for (unsigned d = lane; d < hd; d += 32u) dot += s_q[d] * ki[d];
         dot = zinc_warp_reduce_sum(dot);
-        if (lane == 0u) s_scores[i] = dot * scale;
+        if (lane == 0u) s_scores[i - start] = dot * scale;
     }
     __syncthreads();
 
     float lmax = -3.4e38f;
     for (unsigned i = start + tid; i < seq_len; i += blockDim.x)
-        lmax = fmaxf(lmax, s_scores[i]);
+        lmax = fmaxf(lmax, s_scores[i - start]);
     lmax = zinc_block_reduce_max(lmax);
     if (tid == 0u) s_m = lmax;
     __syncthreads();
 
     float lsum = 0.0f;
     for (unsigned i = start + tid; i < seq_len; i += blockDim.x) {
-        const float e = expf(s_scores[i] - s_m);
-        s_scores[i] = e;
+        const float e = expf(s_scores[i - start] - s_m);
+        s_scores[i - start] = e;
         lsum += e;
     }
     lsum = zinc_block_reduce_sum(lsum);
     if (tid == 0u) s_inv = lsum > 0.0f ? 1.0f / lsum : 0.0f;
     __syncthreads();
 
+    const unsigned staged = max(start, min(seq_len, pc.stage_base));  // first staged position
     for (unsigned d = tid; d < hd; d += blockDim.x) {
         float acc = 0.0f;
-        for (unsigned i = start; i < seq_len; ++i)
-            acc += s_scores[i] * vbase[(size_t)i * kv_dim + (size_t)kv_head * hd + d];
+        zinc_ring_runs(start, staged, pc.ring, [&](unsigned i, unsigned row) {
+            acc += s_scores[i - start] * vbase[(size_t)row * kv_dim + (size_t)kv_head * hd + d];
+        });
+        for (unsigned i = staged; i < seq_len; ++i)
+            acc += s_scores[i - start] * v_stage[(size_t)(i - pc.stage_base) * kv_dim + (size_t)kv_head * hd + d];
         out[((size_t)b * pc.n_heads + head) * hd + d] = acc * s_inv;
     }
 }
@@ -16154,11 +16295,11 @@ extern "C" __global__ void muse_attention_batched_seq_q8(
 
     float lmax = -3.4e38f;
     for (unsigned i = start + tid; i < seq_len; i += blockDim.x) {
-        const float* ki = kbase + (size_t)i * kv_dim + (size_t)kv_head * hd;
+        const float* ki = kbase + (size_t)zinc_ring_row(i, pc.ring) * kv_dim + (size_t)kv_head * hd;
         float dot = 0.0f;
         for (unsigned di = 0; di < hd; di++) dot += qh[di] * ki[di];
         const float score = dot * scale;
-        s_scores[i] = score;
+        s_scores[i - start] = score;
         lmax = fmaxf(lmax, score);
     }
     lmax = zinc_block_reduce_max(lmax);
@@ -16167,8 +16308,8 @@ extern "C" __global__ void muse_attention_batched_seq_q8(
 
     float lsum = 0.0f;
     for (unsigned i = start + tid; i < seq_len; i += blockDim.x) {
-        const float e = expf(s_scores[i] - s_m);
-        s_scores[i] = e;
+        const float e = expf(s_scores[i - start] - s_m);
+        s_scores[i - start] = e;
         lsum += e;
     }
     lsum = zinc_block_reduce_sum(lsum);
@@ -16177,8 +16318,9 @@ extern "C" __global__ void muse_attention_batched_seq_q8(
     if (tid >= hd) return;
 
     float acc = 0.0f;
-    for (unsigned i = start; i < seq_len; i++)
-        acc += s_scores[i] * vbase[(size_t)i * kv_dim + (size_t)kv_head * hd + tid];
+    zinc_ring_runs(start, seq_len, pc.ring, [&](unsigned i, unsigned row) {
+        acc += s_scores[i - start] * vbase[(size_t)row * kv_dim + (size_t)kv_head * hd + tid];
+    });
     const size_t out_idx = ((size_t)b * pc.n_heads + head) * hd + tid;
     const float gval = gate[out_idx];
     const float val = (acc * s_inv) * (1.0f / (1.0f + expf(-gval)));
