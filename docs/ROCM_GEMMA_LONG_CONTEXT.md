@@ -47,8 +47,9 @@ to every position.
 
 - **Sliding layers** keep a ring of `window` rows rather than a row per
   position. By default the ring is mirrored: each row is also written at
-  row + window, so any window is one run of rows. The mirror is dropped when
-  the cache with it would leave less than 1.5 GiB free; the plain ring reads a
+  row + window, so any window is one run of rows. The mirror is dropped where
+  it would not fit beside the long prefill's scratch and 1 GiB of headroom by
+  the estimate, or would leave less than 1.5 GiB free; the plain ring reads a
   window as at most two runs.
 - **Global layers** keep F32 K/V up to 131,072 positions. Past that, Gemma's
   take the Q8 cache that Qwen uses only where their F32 cache would not fit
@@ -80,9 +81,17 @@ to every position.
   context in either format. The 31B keeps 2,048 to 61,440 F32 tokens, takes
   1,024 at 65,536 and 512 at 69,632, and 256 at 262,144 with Q8. Muse keeps
   2,048.
-- The chunk depends on the model, the context, the slot count, the K/V format
-  and the card's total memory, not on the memory free when a prompt runs; only
-  a failed allocation halves it further.
+- On the 26B, prefill GEMMs on Q8_0 weights (attention and the shared expert)
+  read F16 copies of them through hipBLAS where the plan holds them, and
+  quantize the activations to Q8 for the integer path where it does not. The
+  copies are 3,137 MiB; the plan holds them all up to 233,472 tokens and
+  2,058 MiB at 262,144. Q, K and V share one converted activation, as do the
+  shared expert's gate and up, so each such group is copied whole or not at
+  all. `ZINC_PRE_DEQUANT=0` turns the copies off.
+- The chunk and the F16 copies depend on the model, the context, the slot
+  count, the K/V format and the card's total memory, not on the memory free
+  when a prompt runs; only a failed allocation halves the chunk further or
+  drops a group of copies.
 - Shorter prompts at 131,072 tokens or fewer keep the earlier kernels, bit for
   bit.
 
@@ -93,8 +102,8 @@ prefill's scratch at the 256-token minimum, and 1 GiB for the runtime: the HIP
 runtime, code objects, kernel scratch, BLAS workspaces, the decode scratch and
 the 62 MiB the driver holds with no process. On the R9700 a Gemma 4 31B server
 at 262,144 tokens held 933-976 MiB beyond its weights, K/V and chunk scratch at
-peak. The MoE model's Q8_0 to f16 weight cache grows only into memory left
-free and is not counted.
+peak. Beside that, the prefill plan places, in order: the long prefill's chunk
+scratch, the sliding layers' mirror and the 26B's F16 weight copies.
 
 | Model           | Context | K/V    | Slots | Estimate   | Free by the estimate |
 | --------------- | ------: | ------ | ----: | ---------: | -------------------: |

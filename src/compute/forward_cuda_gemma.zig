@@ -593,8 +593,8 @@ pub const ForwardGemma = struct {
     /// 4,096 (`muse_long_prefill_min`).
     /// ZINC_GEMMA_LONG_PREFILL_MIN and ZINC_GEMMA_LONG_PREFILL_CHUNK override.
     long_prefill_min: u32 = split_min_default,
-    /// The long prefill's chunk (`longPrefillChunk`), set for the cache at
-    /// init and for the request slots by `allocSlotKv`.
+    /// The long prefill's chunk (`prefillPlan`), set for the cache at init
+    /// and for the request slots by `allocSlotKv`.
     long_prefill_chunk: u32 = native_memory_estimate.gemma_prefill_chunk,
     /// Set while a long prefill runs.
     long_prefill: bool = false,
@@ -712,15 +712,19 @@ pub const ForwardGemma = struct {
     use_tc_sharea: bool = false, // cycle 19: ZINC_BATCHED_TC_SHAREA shares ONE f32→f16 activation recast across GEMMs that read the SAME input (attn Q/K/V from b.norm; FFN gate/up from b.ffn_norm) — skips the redundant per-GEMM f32_to_f16 launch + read for the 2nd/3rd GEMM of each group. Byte-identical (same __float2half bits, same act_f16 contents reused stream-ordered). Off → each GEMM recasts independently (cycle 12 behavior).
     use_tc_normf16: bool = false, // cycle 21: ZINC_BATCHED_TC_NORMF16 has the norm/GeGLU PRODUCERS emit fp16 directly into act_f16 (rms_norm_f16/geglu_f16) so ALL the dense TC GEMMs reading a produced activation (attn Q/K/V from the pre-attn norm; FFN gate/up from the pre-FFN norm; ffn_down from GeGLU) skip their per-GEMM f32→fp16 recast launch ENTIRELY — not just the shared-A dedup. Byte-identical to the per-GEMM-recast TC path (the producer __float2half's the SAME f32 value f32_to_f16 would). Off → cycle-12 per-GEMM recast.
     // Optional resident fp16 copies of Q8_0 attention/shared-expert weights.
-    // The first prefill dequantizes each tensor once; later requests call
-    // hipBLAS directly and avoid repeatedly unpacking the same weights.
+    // The first prefill dequantizes each planned group once; later requests
+    // call hipBLAS directly and avoid repeatedly unpacking the same weights.
     q8_f16_cache: ?std.AutoHashMap(usize, CudaBuffer) = null,
     q8_f16_cache_bytes: usize = 0,
-    q8_f16_cache_cap: usize = 12 * 1024 * 1024 * 1024,
-    /// The groups the cache copies whole or not at all (weightCacheGroups),
-    /// and each member's group by its weight's device handle.
+    /// The cache's groups, in the order they are planned (`weightCacheGroups`).
     q8_f16_groups: []WeightCacheGroup = &.{},
-    q8_f16_group_of: std.AutoHashMapUnmanaged(usize, u32) = .{},
+    /// Each planned weight's buffer → its group in `q8_f16_groups`. Only these
+    /// are cached, so which weights take the F16 path depends on the prefill
+    /// plan (`planPrefill`), never on the memory free when a prompt runs.
+    q8_f16_planned: std.AutoHashMapUnmanaged(usize, u32) = .{},
+    /// The mirrored rings' extra bytes the plan counted at init: request slots
+    /// on the same cache plan with the same.
+    mirror_plan_bytes: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, model: *loader.Model, max_ctx: u32) !ForwardGemma {
         return initKv(allocator, model, max_ctx, null);
@@ -998,13 +1002,22 @@ pub const ForwardGemma = struct {
 
         const f4 = @sizeOf(f32);
         var ring = swaRingFor(d.sliding_window, max_ctx, envFlag("ZINC_GEMMA_SWA_RING", true), envFlag("ZINC_GEMMA_SWA_MIRROR", true));
+        const plain_ring = swaRingFor(d.sliding_window, max_ctx, ring.ring != 0, false);
+        const mirror_bytes = kvCacheBytes(geom, global_kv, ring, max_ctx) - kvCacheBytes(geom, global_kv, plain_ring, max_ctx);
+        const cache_groups: []WeightCacheGroup = if (is_rocm and envFlag("ZINC_PRE_DEQUANT", c.n_experts > 0 and !is_muse))
+            try weightCacheGroups(allocator, model, n_layers)
+        else
+            &.{};
+        errdefer allocator.free(cache_groups);
+        const plan = try prefillPlan(model, max_ctx, 1, global_kv, is_muse, mirror_bytes, cache_groups);
         // The mirror doubles the rings. Unless ZINC_GEMMA_SWA_MIRROR asks for
-        // it, keep it only when the cache with it leaves `mirror_reserve` free
-        // (Gemma 4 31B at 262,144 positions does not).
+        // it, keep it only where the plan does (beside the long prefill's
+        // scratch) and the cache with it leaves `mirror_reserve` free (Gemma 4
+        // 31B at 262,144 positions does not). The mirror moves memory only.
         if (ring.mirror and host_io.getenv("ZINC_GEMMA_SWA_MIRROR") == null) {
             const need = kvCacheBytes(geom, global_kv, ring, max_ctx) + mirror_reserve;
-            if (need > shim.cuda_free_memory(ctx)) {
-                ring = swaRingFor(d.sliding_window, max_ctx, true, false);
+            if (!plan.mirror or need > shim.cuda_free_memory(ctx)) {
+                ring = plain_ring;
                 log.info("Gemma sliding layers: the mirrored ring does not fit; keeping a plain ring", .{});
             }
         }
@@ -1178,24 +1191,16 @@ pub const ForwardGemma = struct {
         // single kernel. Keep an opt-out while this path remains ROCm-specific.
         self.lightweight_rocm_commands = is_rocm and
             envFlag("ZINC_ROCM_LIGHT_COMMANDS", true);
-        const cache_default = is_rocm and d.n_experts > 0 and !d.is_muse and
-            shim.cuda_free_memory(ctx) >= 6 * 1024 * 1024 * 1024;
-        errdefer self.freeWeightCacheGroups();
-        if (is_rocm and envFlag("ZINC_PRE_DEQUANT", cache_default)) {
-            self.q8_f16_groups = try weightCacheGroups(allocator, model, n_layers);
-            for (self.q8_f16_groups, 0..) |g, gi| for (g.weights) |maybe| if (maybe) |t| {
-                try self.q8_f16_group_of.put(allocator, @intFromPtr(t.gpu_buffer.handle), @intCast(gi));
-            };
-            self.q8_f16_cache = std.AutoHashMap(usize, CudaBuffer).init(allocator);
-            self.q8_f16_cache_cap = @as(usize, envU32("ZINC_PRE_DEQUANT_MB", 12 * 1024)) * 1024 * 1024;
-            log.info("ROCm persistent Q8_0 fp16 prefill cache enabled (cap {d} MiB)", .{self.q8_f16_cache_cap / (1024 * 1024)});
-        }
+        self.q8_f16_groups = cache_groups;
+        self.mirror_plan_bytes = mirror_bytes;
+        if (cache_groups.len > 0) self.q8_f16_cache = std.AutoHashMap(usize, CudaBuffer).init(allocator);
 
         // An override may only lower the threshold: past 16,384 keys the
         // per-head kernels' scores no longer fit their shared memory.
         self.split_min = if (split_ok) @min(envU32("ZINC_GEMMA_SPLIT_MIN", split_min_default), split_min_default) else std.math.maxInt(u32);
         self.long_prefill_min = envU32("ZINC_GEMMA_LONG_PREFILL_MIN", if (d.is_muse) muse_long_prefill_min else split_min_default);
-        self.long_prefill_chunk = try longPrefillChunk(model, max_ctx, 1, global_kv, d.is_muse);
+        errdefer self.q8_f16_planned.deinit(allocator);
+        try self.applyPrefillPlan(plan);
         if (max_ctx > self.split_min or global_kv == .q8) {
             self.split_part = try init_guard.createBuffer(self.splitPartBytes(1));
             self.split_part_rows = 1;
@@ -1233,7 +1238,8 @@ pub const ForwardGemma = struct {
             while (it.next()) |buf| buffer.freeBuffer(buf);
             cache.deinit();
         }
-        self.freeWeightCacheGroups();
+        self.q8_f16_planned.deinit(a);
+        a.free(self.q8_f16_groups);
         for (&self.batch_graph) |*bg| if (bg.*) |g| shim.cuda_graph_free(g);
         inline for (@typeInfo(Pipelines).@"struct".field_names) |f| {
             if (comptime std.mem.eql(u8, f, "dmmv")) {
@@ -3446,11 +3452,43 @@ pub const ForwardGemma = struct {
         }
     }
 
-    /// The F16 copy of the Q8_0 weight whose device handle is `key`; null
-    /// keeps the weight on the Q8 path. With `fill`, a missing copy is made
-    /// for the weight's whole group (weightCacheGroups) while the cap and the
-    /// free device memory allow (weightGroupFits), its dequantizations
-    /// recorded on `cmd` ahead of the GEMM that asked.
+    /// Take `plan`'s long-prefill chunk, and plan the weight cache: its groups
+    /// in order, each whole while the plan's bytes hold it. Cached copies the
+    /// new plan leaves out are freed.
+    fn applyPrefillPlan(self: *ForwardGemma, plan: native_memory_estimate.GemmaPrefillPlan) !void {
+        self.long_prefill_chunk = plan.chunk;
+        const cache = if (self.q8_f16_cache) |*c| c else return;
+        self.q8_f16_planned.clearRetainingCapacity();
+        var bytes: u64 = 0;
+        var want: u64 = 0;
+        var planned: u32 = 0;
+        for (self.q8_f16_groups, 0..) |g, i| {
+            want += g.bytes;
+            if (bytes + g.bytes > plan.weight_cache_bytes) continue;
+            bytes += g.bytes;
+            planned += 1;
+            for (g.weights) |maybe| if (maybe) |t| try self.q8_f16_planned.put(self.allocator, @intFromPtr(t.gpu_buffer.handle), @intCast(i));
+        }
+        var stale: std.ArrayList(usize) = .empty;
+        defer stale.deinit(self.allocator);
+        var it = cache.keyIterator();
+        while (it.next()) |key| if (!self.q8_f16_planned.contains(key.*)) try stale.append(self.allocator, key.*);
+        if (stale.items.len > 0) self.waitPending();
+        for (stale.items) |key| if (cache.fetchRemove(key)) |kv| {
+            var b = kv.value;
+            self.q8_f16_cache_bytes -= b.size;
+            buffer.freeBuffer(&b);
+        };
+        log.info("Gemma prefill: long-prefill chunks of {d}, F16 weight copies {d} of {d} MiB ({d} of {d} groups)", .{
+            plan.chunk, bytes / (1024 * 1024), want / (1024 * 1024), planned, self.q8_f16_groups.len,
+        });
+    }
+
+    /// The F16 copy of the Q8_0 weight in buffer `key` for a prefill GEMM:
+    /// cached, or, with `fill`, made now with the rest of its group when the
+    /// plan holds it; null to take the Q8_0 path. A group whose copies cannot
+    /// all be allocated leaves the plan whole, so its GEMMs keep one
+    /// activation format.
     ///
     /// Only the GEMM that converts the activation (a_preconv false) passes
     /// `fill`. The use_tc normf16 paths call every GEMM of a group with
@@ -3460,16 +3498,15 @@ pub const ForwardGemma = struct {
     fn cachedF16(self: *ForwardGemma, cmd: *command.CudaCommand, cache: *std.AutoHashMap(usize, CudaBuffer), key: usize, fill: bool) ?*shim.CudaBuf {
         if (cache.get(key)) |b| return b.handle;
         if (!fill) return null;
-        const gi = self.q8_f16_group_of.get(key) orelse return null;
+        const gi = self.q8_f16_planned.get(key) orelse return null;
         const group = &self.q8_f16_groups[gi];
-        if (!weightGroupFits(self.q8_f16_cache_bytes, group.bytes, self.q8_f16_cache_cap, shim.cuda_free_memory(self.ctx))) return null;
-        cache.ensureUnusedCapacity(group.weights.len) catch return null;
+        cache.ensureUnusedCapacity(group.weights.len) catch return self.unplanGroup(gi);
         var made: [group_weights_max]CudaBuffer = undefined;
         var n: usize = 0;
         for (group.weights) |maybe| if (maybe) |t| {
             made[n] = buffer.createBuffer(self.ctx, t.info.numElements() * @sizeOf(u16)) catch {
                 for (made[0..n]) |*b| buffer.freeBuffer(b);
-                return null;
+                return self.unplanGroup(gi);
             };
             n += 1;
         };
@@ -3480,17 +3517,18 @@ pub const ForwardGemma = struct {
             const dq = DequantQ8_0Push{ .M = M, .K = K };
             cmd.dispatch(&self.pipes.dequant_q8_0_to_f16, .{ ceilDiv(M * K, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &t.gpu_buffer, &made[n] }, &dq, @sizeOf(DequantQ8_0Push), 0);
             cache.putAssumeCapacity(@intFromPtr(t.gpu_buffer.handle), made[n]);
-            self.q8_f16_cache_bytes += @as(usize, M) * K * @sizeOf(u16);
+            self.q8_f16_cache_bytes += made[n].size;
             n += 1;
         };
         return cache.get(key).?.handle;
     }
 
-    fn freeWeightCacheGroups(self: *ForwardGemma) void {
-        self.q8_f16_group_of.deinit(self.allocator);
-        self.q8_f16_group_of = .{};
-        if (self.q8_f16_groups.len > 0) self.allocator.free(self.q8_f16_groups);
-        self.q8_f16_groups = &.{};
+    fn unplanGroup(self: *ForwardGemma, gi: u32) ?*shim.CudaBuf {
+        for (self.q8_f16_groups[gi].weights) |maybe| if (maybe) |t| {
+            _ = self.q8_f16_planned.remove(@intFromPtr(t.gpu_buffer.handle));
+        };
+        log.warn("Gemma prefill: a planned group of F16 weight copies could not be allocated; it keeps Q8_0", .{});
+        return null;
     }
 
     fn freeBatch(self: *ForwardGemma) void {
@@ -3538,7 +3576,9 @@ pub const ForwardGemma = struct {
         }
         try self.ensureKvStage(n_slots);
         try self.ensureSplitPart(splitRows(self.splitFrom(), slot_ctx, n_slots));
-        self.long_prefill_chunk = try longPrefillChunk(self.model, slot_ctx, n_slots, self.global_kv, self.d.is_muse);
+        // One slot views the cache planned at init, mirror included; more
+        // slots' copies are counted by the estimate.
+        try self.applyPrefillPlan(try prefillPlan(self.model, slot_ctx, n_slots, self.global_kv, self.d.is_muse, if (n_slots == 1) self.mirror_plan_bytes else 0, self.q8_f16_groups));
         self.n_slots = n_slots;
         self.slot_ctx = slot_ctx;
         // Persistent per-step decode scratch (see field comment): sized to the
@@ -4993,18 +5033,21 @@ const muse_long_prefill_min: u32 = 4096;
 /// (native_memory_estimate.scratchModelled), so the chunk stays this.
 const muse_long_prefill_chunk: u32 = 2048;
 
-/// The long prefill's chunk for `slots` sequences of `context` positions in
-/// `format`: ZINC_GEMMA_LONG_PREFILL_CHUNK when set; else Muse's fixed chunk;
-/// else 2,048, as before, halved only where the memory estimate for this
-/// card, its measured runtime included, would leave less than the 1 GiB
-/// headroom (native_memory_estimate.gemmaPrefillChunk). The model, the
-/// context, the slots, the format and the card decide it, as they decide the
-/// fitted context, never the memory free when a prompt runs.
-fn longPrefillChunk(model: *const loader.Model, context: u32, slots: u32, format: kv_storage.Format, is_muse: bool) !u32 {
-    if (host_io.getenv("ZINC_GEMMA_LONG_PREFILL_CHUNK") != null) return @max(@as(u32, 32), envU32("ZINC_GEMMA_LONG_PREFILL_CHUNK", native_memory_estimate.gemma_prefill_chunk));
-    if (is_muse) return muse_long_prefill_chunk;
-    const weights = try model.deviceWeightBytes();
-    return native_memory_estimate.gemmaPrefillChunk(model.config, weights, context, slots, format, model.placement.host_embeddings, shim.cuda_total_memory(model.ctx));
+/// The prefill plan (native_memory_estimate.gemmaPrefillPlan) for `slots`
+/// sequences of `context` positions on this card, wishing for every group of
+/// `groups`, with the overrides applied: Muse's fixed chunk, then
+/// ZINC_GEMMA_LONG_PREFILL_CHUNK for the chunk, and ZINC_PRE_DEQUANT_MB as a
+/// cap on the cache.
+/// The model, the context, the slots, the format and the card decide it, as
+/// they decide the fitted context, never the memory free when a prompt runs.
+fn prefillPlan(model: *const loader.Model, context: u32, slots: u32, format: kv_storage.Format, is_muse: bool, mirror_bytes: u64, groups: []const WeightCacheGroup) !native_memory_estimate.GemmaPrefillPlan {
+    var want: u64 = 0;
+    for (groups) |g| want += g.bytes;
+    if (host_io.getenv("ZINC_PRE_DEQUANT_MB") != null) want = @min(want, @as(u64, envU32("ZINC_PRE_DEQUANT_MB", 0)) * 1024 * 1024);
+    var plan = try native_memory_estimate.gemmaPrefillPlan(model.config, try model.deviceWeightBytes(), context, slots, format, model.placement.host_embeddings, shim.cuda_total_memory(model.ctx), mirror_bytes, want);
+    if (is_muse) plan.chunk = muse_long_prefill_chunk;
+    if (host_io.getenv("ZINC_GEMMA_LONG_PREFILL_CHUNK") != null) plan.chunk = @max(@as(u32, 32), envU32("ZINC_GEMMA_LONG_PREFILL_CHUNK", plan.chunk));
+    return plan;
 }
 
 /// Prefill GEMMs that share one converted activation (`a_preconv`) form a
@@ -5022,6 +5065,9 @@ const WeightCacheGroup = struct {
     bytes: u64 = 0,
 };
 
+/// The kinds of group, in the order the prefill plan takes them. Attention
+/// comes first: on the 26B at a 4,016-token prompt its copies saved 0.10 ms
+/// of prefill per MiB, the shared expert's 0.09 (R9700, warm).
 const weight_cache_kinds = [_][]const []const u8{
     &.{ "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight" },
     &.{"attn_output.weight"},
@@ -5052,33 +5098,6 @@ fn weightCacheGroups(allocator: std.mem.Allocator, model: anytype, n_layers: u32
         }
     }
     return groups.toOwnedSlice(allocator);
-}
-
-/// Whether a group of `group_bytes` of F16 copies may join a cache holding
-/// `cached_bytes`: under `cap` (ZINC_PRE_DEQUANT_MB), with 2 GiB of the
-/// device's `free_bytes` left beside it, as for a single weight before.
-fn weightGroupFits(cached_bytes: u64, group_bytes: u64, cap: u64, free_bytes: u64) bool {
-    const reserve: u64 = 2 * 1024 * 1024 * 1024;
-    return cached_bytes + group_bytes <= cap and free_bytes >= group_bytes + reserve;
-}
-
-test "F16 weight copies are taken a whole group at a time" {
-    const mib: u64 = 1024 * 1024;
-    const gib: u64 = 1024 * mib;
-    // Gemma 4 26B-A4B's layer 0: Q is 4,096 rows of 2,816 Q8_0 weights (22 MiB
-    // as F16), K and V 2,048 rows each (11 MiB). With a 30 MiB cap the
-    // per-weight rule took Q alone; the group is refused whole, so Q, K and V
-    // all stay on the Q8 path.
-    const q: u64 = 4096 * 2816 * 2;
-    const kv: u64 = 2048 * 2816 * 2;
-    try std.testing.expect(!weightGroupFits(0, q + 2 * kv, 30 * mib, 30 * gib));
-    try std.testing.expect(weightGroupFits(0, q + 2 * kv, 100 * mib, 30 * gib));
-    // The same with the device's free memory as the cut: room for Q and 2 GiB
-    // beside it, not for the group.
-    try std.testing.expect(!weightGroupFits(0, q + 2 * kv, 12 * gib, 2 * gib + q));
-    try std.testing.expect(weightGroupFits(0, q + 2 * kv, 12 * gib, 2 * gib + q + 2 * kv));
-    // The cap counts what is cached already.
-    try std.testing.expect(!weightGroupFits(12 * gib - q, q + 2 * kv, 12 * gib, 30 * gib));
 }
 
 test "the F16 weight cache groups weights that share a converted activation" {
