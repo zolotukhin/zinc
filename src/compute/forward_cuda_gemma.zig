@@ -1066,7 +1066,9 @@ pub const ForwardGemma = struct {
             log.info("ROCm persistent Q8_0 fp16 prefill cache enabled (cap {d} MiB)", .{self.q8_f16_cache_cap / (1024 * 1024)});
         }
 
-        self.split_min = if (split_ok) envU32("ZINC_GEMMA_SPLIT_MIN", split_min_default) else std.math.maxInt(u32);
+        // An override may only lower the threshold: past 16,384 keys the
+        // per-head kernels' scores no longer fit their shared memory.
+        self.split_min = if (split_ok) @min(envU32("ZINC_GEMMA_SPLIT_MIN", split_min_default), split_min_default) else std.math.maxInt(u32);
         if (max_ctx > self.split_min) {
             self.split_part = try init_guard.createBuffer(self.splitPartBytes(1));
             self.split_part_rows = 1;
@@ -1149,12 +1151,28 @@ pub const ForwardGemma = struct {
     }
 
     /// Whether decode over `seq_len` keys on layer L takes the split-key kernels.
+    /// They read F32 K/V, the only cache format here: init and allocSlotKv
+    /// size every layer's rows at kv_dim * 4 bytes. (ZINC_ROCM_DECODE_Q8_*
+    /// quantize activations for the weight matvecs, not the cache.)
     fn useSplit(self: *const ForwardGemma, L: u32, seq_len: u32) bool {
         return !self.geom[L].is_swa and seq_len > self.split_min;
     }
 
     fn splitPartBytes(self: *const ForwardGemma, rows: u32) usize {
         return @as(usize, rows) * self.d.n_head * split_max * (self.d.head_dim_max + 2) * @sizeOf(f32);
+    }
+
+    /// Grow the split-key partial sums to `rows` query rows (splitRows). Call
+    /// before recording any work that reads them; in-flight work is drained
+    /// before the old buffer is freed.
+    fn ensureSplitPart(self: *ForwardGemma, rows: u32) !void {
+        if (rows == 0 or (self.split_part != null and self.split_part_rows >= rows)) return;
+        self.waitPending();
+        if (self.split_part) |*old| buffer.freeBuffer(old);
+        self.split_part = null;
+        self.split_part_rows = 0;
+        self.split_part = try buffer.createBuffer(self.ctx, self.splitPartBytes(rows));
+        self.split_part_rows = rows;
     }
 
     /// Split-key decode over layer L with `rows` query rows whose longest
@@ -2317,6 +2335,10 @@ pub const ForwardGemma = struct {
         @memcpy(slots_host, slots);
         var max_seq_len: u32 = 1;
         for (positions) |p| max_seq_len = @max(max_seq_len, p + 1);
+        // allocSlotKv sized the split partials for n_slots rows when slot_ctx
+        // passes split_min; positions past split_min in a shorter slot context
+        // still get B rows here, before anything is recorded.
+        try self.ensureSplitPart(splitRows(self.split_min, max_seq_len, B));
 
         // Capture the pinned input copies together with the layer chain and tail;
         // beginning capture with outstanding async uploads on the stream is not
@@ -3152,13 +3174,7 @@ pub const ForwardGemma = struct {
                 vv16[li] = try buffer.createBuffer(ctx, bytes);
             }
         }
-        if (slot_ctx > self.split_min and self.split_part_rows < n_slots) {
-            if (self.split_part) |*old| buffer.freeBuffer(old);
-            self.split_part = null;
-            self.split_part_rows = 0;
-            self.split_part = try buffer.createBuffer(ctx, self.splitPartBytes(n_slots));
-            self.split_part_rows = n_slots;
-        }
+        try self.ensureSplitPart(splitRows(self.split_min, slot_ctx, n_slots));
         self.n_slots = n_slots;
         self.slot_ctx = slot_ctx;
         // Persistent per-step decode scratch (see field comment): sized to the
@@ -4570,6 +4586,27 @@ pub fn quantizeActivationGrid(K: u32, rows: u32) [3]u32 {
 /// kernels (see `split_min`). The per-head kernels keep a score per key in
 /// 64 KiB of shared memory, so they stop at 16,384 keys anyway.
 const split_min_default: u32 = 16384;
+
+/// Split-key partial rows `rows` query rows need when the longest has
+/// `max_seq_len` keys: one each past `split_min`, else none.
+fn splitRows(split_min: u32, max_seq_len: u32, rows: u32) u32 {
+    return if (max_seq_len > split_min) rows else 0;
+}
+
+test "batched decode past split_min gets a partial row per sequence" {
+    // Four sequences, the longest at 20,000 keys: four rows.
+    try std.testing.expectEqual(@as(u32, 4), splitRows(split_min_default, 20000, 4));
+    // At split_min itself the per-head kernels still run: none.
+    try std.testing.expectEqual(@as(u32, 0), splitRows(split_min_default, split_min_default, 4));
+    // allocSlotKv sizes for every slot once the slot context passes split_min,
+    // so any batch of at most n_slots rows within it is covered.
+    const n_slots: u32 = 8;
+    const allocated = splitRows(split_min_default, 32768, n_slots);
+    var b: u32 = 1;
+    while (b <= n_slots) : (b += 1) try std.testing.expect(splitRows(split_min_default, 32768, b) <= allocated);
+    // Without split-key decode (split_ok false) nothing is allocated.
+    try std.testing.expectEqual(@as(u32, 0), splitRows(std.math.maxInt(u32), 262144, n_slots));
+}
 
 const SplitPlan = struct { chunk: u32, splits: u32 };
 
