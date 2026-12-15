@@ -170,6 +170,27 @@ pub const fit_granule: u32 = 4096;
 /// the estimate's own error.
 pub const fit_headroom_bytes: u64 = 1024 * 1024 * 1024;
 
+/// The device memory a Gemma 4 server holds beyond its weights, its K/V and
+/// the long prefill's scratch: the HIP runtime, code objects and kernel
+/// scratch, BLAS workspaces, the decode scratch, and the 62 MiB the driver
+/// holds with no process. Measured on the R9700 (ROCm 10.2) as the peak
+/// device memory in use, less those, while Gemma 4 31B served 4,096- and
+/// 32,000-token prompts at 262,144 tokens: 946 MiB with 256-token chunks, 976
+/// with 512 and 933 with 1,024.
+pub const gemma_runtime_bytes: u64 = 1024 * 1024 * 1024;
+
+/// Whether Gemma 4 keeps F32 K/V on its global layers at a context where Q8
+/// would otherwise be automatic (past kv_storage.f32_max_context): when its
+/// resident `weights`, that F32 cache (`f32_kv_bytes`, one sequence), the
+/// measured runtime and `fit_headroom_bytes` fit the card's `device_bytes`.
+/// So Q8 only reaches a context F32 cannot hold, and the choice depends on
+/// the model, the context and the card, never on the memory free. The long
+/// prefill's scratch is left out: its chunk shrinks to fit, the cache does not.
+pub fn gemmaKeepsF32(weights: u64, f32_kv_bytes: u64, device_bytes: u64) bool {
+    const need = weights +| f32_kv_bytes +| gemma_runtime_bytes +| fit_headroom_bytes;
+    return need <= device_bytes;
+}
+
 pub const Fit = struct {
     context: u32,
     format: kv_storage.Format,
@@ -295,6 +316,20 @@ fn testHybrid(comptime size: enum { b9, b27 }, nextn: u32) ModelConfig {
 /// Total memory of a 32 GB R9700 and the smallest 16 GB RDNA4 board the
 /// reduced-memory path accepts (catalog.rocm_16gb_board_min_bytes).
 const r9700_bytes: u64 = 34_208_743_424;
+
+test "Gemma 4 keeps F32 past 131,072 positions where weights, cache, runtime and headroom fit the card" {
+    const gib: u64 = 1024 * 1024 * 1024;
+    const mib: u64 = 1024 * 1024;
+    // 26B-A4B at 262,144: five F32 global layers take 10 GiB, the plain
+    // sliding rings 400 MiB; with its 15.7 GiB of weights that fits, as on main.
+    try std.testing.expect(gemmaKeepsF32(16_868_236_288, 10 * gib + 400 * mib, r9700_bytes));
+    // 31B at 262,144: ten F32 global layers alone take 40 GiB.
+    try std.testing.expect(!gemmaKeepsF32(18_307_897_584, 40 * gib + 1600 * mib, r9700_bytes));
+    // The runtime and the headroom both count; nothing else is read.
+    try std.testing.expect(gemmaKeepsF32(10 * gib, 10 * gib, 22 * gib));
+    try std.testing.expect(!gemmaKeepsF32(10 * gib, 10 * gib, 22 * gib - 1));
+    try std.testing.expect(!gemmaKeepsF32(std.math.maxInt(u64), 1, r9700_bytes));
+}
 const rdna4_16gb_bytes: u64 = (16 * 1024 - 128) * 1024 * 1024;
 
 test "hybrid Qwen scratch is one prefill batch and one attention tile set" {

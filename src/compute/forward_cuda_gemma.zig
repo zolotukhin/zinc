@@ -28,6 +28,8 @@ const gguf = @import("../model/gguf.zig");
 const loader = @import("../model/loader_cuda.zig");
 const memory_plan = @import("../gpu/memory_plan.zig");
 const bounded_prefill = @import("bounded_prefill.zig");
+const kv_storage = @import("kv_storage.zig");
+const native_memory_estimate = @import("../gpu/native_memory_estimate.zig");
 const rocm_memory_chunk = 224;
 
 const log = std.log.scoped(.cuda_fwd_gemma);
@@ -95,6 +97,9 @@ const MuseQkvSeqPush = extern struct { head_dim: u32, eps: f32, rope_dim: u32, n
 // from the staged chunk rows instead of the cache.
 const GemmaAttnSlotPush = extern struct { head_dim: u32, n_heads: u32, n_kv_heads: u32, slot_ctx: u32, scale_bits: u32, window: u32, ring: u32 = 0, stage_base: u32 = no_kv_row };
 const GemmaKvRingStorePush = extern struct { kv_dim: u32, rows: u32, first: u32, ring: u32, mirror: u32, slot_rows: u32, slot: u32 };
+const KvWritePush = extern struct { kv_dim: u32, dst_offset: u32 };
+const KvWriteBatchPush = extern struct { kv_dim: u32, dst_base: u32, T: u32 };
+const GemmaKvQ8RowsPush = extern struct { kv_dim: u32, slot_ctx: u32 };
 const GemmaSplitPush = extern struct { head_dim: u32, n_heads: u32, n_kv_heads: u32, seq_len: u32, slot_ctx: u32, scale_bits: u32, chunk: u32, splits: u32 };
 /// Split-key decode: the most partials per query head (gemma_attention_split_combine).
 const split_max: u32 = 256;
@@ -303,6 +308,9 @@ const Pipelines = struct {
     tiled_prepare_kv: CudaPipeline,
     tiled_softmax: CudaPipeline,
     tiled_finish: CudaPipeline,
+    kv_write_q8: CudaPipeline,
+    kv_write_batched_q8: CudaPipeline,
+    kv_q8_store_seq: CudaPipeline,
     geglu: CudaPipeline,
     swiglu: CudaPipeline,
     sigmoid_mul: CudaPipeline,
@@ -589,6 +597,16 @@ pub const ForwardGemma = struct {
     /// Set while a long prefill runs.
     long_prefill: bool = false,
     tiled: ?TiledAttentionScratch = null,
+    /// K/V format of the layers without a window: on ROCm, Q8 (36-byte blocks
+    /// of 32 values) past `kv_storage.f32_max_context` positions; else, or
+    /// with ZINC_KV_CACHE set, as kv_storage.Format.resolve decides. Sliding
+    /// layers always keep F32.
+    global_kv: kv_storage.Format = .f32,
+    /// F32 staging for decode K/V rows bound for a Q8 cache: row r holds the
+    /// sequence in slot r (row 0 outside serving).
+    kv_stage_k: ?CudaBuffer = null,
+    kv_stage_v: ?CudaBuffer = null,
+    kv_stage_rows: u32 = 0,
 
     // Slot-based KV for continuous decode, initialized by allocSlotKv.
     // One slot aliases kv_k/kv_v; multiple slots use independent allocations.
@@ -834,13 +852,35 @@ pub const ForwardGemma = struct {
         // have 8 query heads per KV head of 512 dims, Muse's 16 of 128.
         const split_g16 = global_group > 8;
         const split_ok = (global_group <= 8 and hd_full <= 512) or (global_group <= 16 and hd_full <= 256);
-        pipes.gemma_attention_split = try init_guard.createPipeline(src.ptr, if (split_g16) "gemma_attention_split_g16" else "gemma_attention_split_g8");
-        pipes.gemma_attention_split_seq = try init_guard.createPipeline(src.ptr, if (split_g16) "gemma_attention_split_g16_seq" else "gemma_attention_split_g8_seq");
+        // Only the split-key kernels read a Q8 cache in decode, and Muse
+        // Glimmer (trained to 131,072 positions) never needs one. Past
+        // 131,072 positions Q8 is the default only where F32 cannot fit the
+        // card (native_memory_estimate.gemmaKeepsF32): Gemma 4 26B-A4B keeps
+        // F32 at 262,144 on a 32 GB card, the 31B takes Q8.
+        const kv_env = host_io.getenv("ZINC_KV_CACHE");
+        var requested_kv = try kv_storage.Format.resolve(kv_env, is_rocm, max_ctx);
+        if (requested_kv == .q8 and kv_env == null) {
+            const plain = swaRingFor(d.sliding_window, max_ctx, envFlag("ZINC_GEMMA_SWA_RING", true), false);
+            if (native_memory_estimate.gemmaKeepsF32(try model.deviceWeightBytes(), kvCacheBytes(geom, .f32, plain, max_ctx), shim.cuda_total_memory(ctx)))
+                requested_kv = .f32;
+        }
+        const global_kv: kv_storage.Format = if (split_ok and !d.is_muse and hd_full % 32 == 0) requested_kv else .f32;
+        if (requested_kv != global_kv) log.info("Gemma engine: this model keeps F32 K/V on every layer", .{});
+        const q8 = global_kv == .q8;
+        pipes.gemma_attention_split = try init_guard.createPipeline(src.ptr, if (split_g16)
+            (if (q8) "gemma_attention_split_g16_q8kv" else "gemma_attention_split_g16")
+        else if (q8) "gemma_attention_split_g8_q8kv" else "gemma_attention_split_g8");
+        pipes.gemma_attention_split_seq = try init_guard.createPipeline(src.ptr, if (split_g16)
+            (if (q8) "gemma_attention_split_g16_q8kv_seq" else "gemma_attention_split_g16_seq")
+        else if (q8) "gemma_attention_split_g8_q8kv_seq" else "gemma_attention_split_g8_seq");
         pipes.gemma_attention_split_combine = try init_guard.createPipeline(src.ptr, "gemma_attention_split_combine");
         pipes.gemma_attention_split_combine_seq = try init_guard.createPipeline(src.ptr, "gemma_attention_split_combine_seq");
         // Key-tiled prefill attention for long prompts' global layers.
         pipes.tiled_prepare_q = try init_guard.createPipeline(src.ptr, "q8_attention_prepare_q_f16");
-        pipes.tiled_prepare_kv = try init_guard.createPipeline(src.ptr, "f32_attention_prepare_kv_f16");
+        pipes.tiled_prepare_kv = try init_guard.createPipeline(src.ptr, if (q8) "f32_attention_prepare_kv_f16_q8kv" else "f32_attention_prepare_kv_f16");
+        pipes.kv_write_q8 = try init_guard.createPipeline(src.ptr, "kv_cache_write_q8");
+        pipes.kv_write_batched_q8 = try init_guard.createPipeline(src.ptr, "kv_cache_write_batched_q8");
+        pipes.kv_q8_store_seq = try init_guard.createPipeline(src.ptr, "gemma_kv_q8_store_seq");
         pipes.tiled_softmax = try init_guard.createPipeline(src.ptr, "q8_attention_softmax_f16");
         pipes.tiled_finish = try init_guard.createPipeline(src.ptr, "q8_attention_finish");
         pipes.geglu = try init_guard.createPipeline(src.ptr, "geglu");
@@ -942,7 +982,17 @@ pub const ForwardGemma = struct {
         log.info("nvrtc: compiled gemma4 kernel pipelines", .{});
 
         const f4 = @sizeOf(f32);
-        const ring = swaRingFor(d.sliding_window, max_ctx, envFlag("ZINC_GEMMA_SWA_RING", true), envFlag("ZINC_GEMMA_SWA_MIRROR", true));
+        var ring = swaRingFor(d.sliding_window, max_ctx, envFlag("ZINC_GEMMA_SWA_RING", true), envFlag("ZINC_GEMMA_SWA_MIRROR", true));
+        // The mirror doubles the rings. Unless ZINC_GEMMA_SWA_MIRROR asks for
+        // it, keep it only when the cache with it leaves `mirror_reserve` free
+        // (Gemma 4 31B at 262,144 positions does not).
+        if (ring.mirror and host_io.getenv("ZINC_GEMMA_SWA_MIRROR") == null) {
+            const need = kvCacheBytes(geom, global_kv, ring, max_ctx) + mirror_reserve;
+            if (need > shim.cuda_free_memory(ctx)) {
+                ring = swaRingFor(d.sliding_window, max_ctx, true, false);
+                log.info("Gemma sliding layers: the mirrored ring does not fit; keeping a plain ring", .{});
+            }
+        }
         var self = ForwardGemma{
             .allocator = allocator,
             .ctx = ctx,
@@ -951,6 +1001,7 @@ pub const ForwardGemma = struct {
             .max_ctx = max_ctx,
             .swa_ring = ring.ring,
             .swa_mirror = ring.mirror,
+            .global_kv = global_kv,
             .geom = geom,
             .pipes = pipes,
             .hidden = try init_guard.createBuffer(d.n_embd * f4),
@@ -986,8 +1037,15 @@ pub const ForwardGemma = struct {
         // ---- per-layer KV cache --------------------------------------------
         for (0..n_layers) |li| {
             const rows = self.kvRows(@intCast(li), max_ctx);
-            self.kv_k[li] = try init_guard.createBuffer(@as(usize, rows) * geom[li].kv_dim * f4);
-            self.kv_v[li] = try init_guard.createBuffer(@as(usize, rows) * geom[li].kv_dim * f4);
+            const row_bytes = self.kvRowBytes(@intCast(li));
+            self.kv_k[li] = try init_guard.createBuffer(@as(usize, rows) * row_bytes);
+            self.kv_v[li] = try init_guard.createBuffer(@as(usize, rows) * row_bytes);
+        }
+        if (global_kv == .q8) {
+            log.info("Gemma global layers keep Q8 K/V ({d} positions)", .{max_ctx});
+            self.kv_stage_k = try init_guard.createBuffer(kv_dim_max * f4);
+            self.kv_stage_v = try init_guard.createBuffer(kv_dim_max * f4);
+            self.kv_stage_rows = 1;
         }
         if (self.swa_ring != 0) log.info("Gemma sliding layers keep a {d}-position KV ring{s} instead of {d} positions", .{
             self.swa_ring, if (self.swa_mirror) " (mirrored)" else "", max_ctx,
@@ -1118,7 +1176,7 @@ pub const ForwardGemma = struct {
         self.split_min = if (split_ok) @min(envU32("ZINC_GEMMA_SPLIT_MIN", split_min_default), split_min_default) else std.math.maxInt(u32);
         self.long_prefill_min = envU32("ZINC_GEMMA_LONG_PREFILL_MIN", if (d.is_muse) muse_long_prefill_min else split_min_default);
         self.long_prefill_chunk = @max(@as(u32, 32), envU32("ZINC_GEMMA_LONG_PREFILL_CHUNK", 2048));
-        if (max_ctx > self.split_min) {
+        if (max_ctx > self.split_min or global_kv == .q8) {
             self.split_part = try init_guard.createBuffer(self.splitPartBytes(1));
             self.split_part_rows = 1;
         }
@@ -1140,6 +1198,8 @@ pub const ForwardGemma = struct {
         if (self.prefill_attn_scores) |*b| buffer.freeBuffer(b);
         if (self.split_part) |*b| buffer.freeBuffer(b);
         if (self.tiled) |*t| t.deinit();
+        if (self.kv_stage_k) |*b| buffer.freeBuffer(b);
+        if (self.kv_stage_v) |*b| buffer.freeBuffer(b);
         a.free(self.kv_k);
         a.free(self.kv_v);
         a.free(self.geom);
@@ -1200,12 +1260,51 @@ pub const ForwardGemma = struct {
         return self.ringOf(L) == 0 or self.swa_mirror;
     }
 
-    /// Whether decode over `seq_len` keys on layer L takes the split-key kernels.
-    /// They read F32 K/V, the only cache format here: init and allocSlotKv
-    /// size every layer's rows at kv_dim * 4 bytes. (ZINC_ROCM_DECODE_Q8_*
-    /// quantize activations for the weight matvecs, not the cache.)
+    /// Whether decode over `seq_len` keys on layer L takes the split-key
+    /// kernels: past `split_min`, and always on a Q8 cache, which only they
+    /// read (init then builds their _q8kv twins as these pipelines).
+    /// (ZINC_ROCM_DECODE_Q8_* quantize activations, not the cache.)
     fn useSplit(self: *const ForwardGemma, L: u32, seq_len: u32) bool {
-        return !self.geom[L].is_swa and seq_len > self.split_min;
+        return !self.geom[L].is_swa and (seq_len > self.split_min or self.global_kv == .q8);
+    }
+
+    /// The key count past which useSplit splits the global layers: none with
+    /// a Q8 cache.
+    fn splitFrom(self: *const ForwardGemma) u32 {
+        return if (self.global_kv == .q8) 0 else self.split_min;
+    }
+
+    /// Whether layer L keeps its K/V in Q8.
+    fn layerQ8(self: *const ForwardGemma, L: u32) bool {
+        return !self.geom[L].is_swa and self.global_kv == .q8;
+    }
+
+    /// Bytes of one K or V cache row of layer L: a Q8 row is kv_dim / 32
+    /// blocks of a scale and 32 values (init keeps Q8 to multiples of 32).
+    fn kvRowBytes(self: *const ForwardGemma, L: u32) usize {
+        const kv_dim: usize = self.geom[L].kv_dim;
+        return if (self.layerQ8(L)) kv_dim / 32 * 36 else kv_dim * @sizeOf(f32);
+    }
+
+    /// Room for `rows` decode rows of F32 staging ahead of a Q8 cache.
+    fn ensureKvStage(self: *ForwardGemma, rows: u32) !void {
+        if (self.global_kv != .q8 or self.kv_stage_rows >= rows) return;
+        if (self.kv_stage_k) |*b| buffer.freeBuffer(b);
+        if (self.kv_stage_v) |*b| buffer.freeBuffer(b);
+        self.kv_stage_k = null;
+        self.kv_stage_v = null;
+        self.kv_stage_rows = 0;
+        const bytes = @as(usize, rows) * self.d.kv_dim_max * @sizeOf(f32);
+        self.kv_stage_k = try buffer.createBuffer(self.ctx, bytes);
+        // A failed V allocation leaves no staging, not a K buffer without V.
+        errdefer {
+            if (self.kv_stage_k) |*b| buffer.freeBuffer(b);
+            self.kv_stage_k = null;
+            self.kv_stage_v = null;
+            self.kv_stage_rows = 0;
+        }
+        self.kv_stage_v = try buffer.createBuffer(self.ctx, bytes);
+        self.kv_stage_rows = rows;
     }
 
     fn splitPartBytes(self: *const ForwardGemma, rows: u32) usize {
@@ -1408,7 +1507,11 @@ pub const ForwardGemma = struct {
             }
             return self.decodeStep(tokens[tokens.len - 1], @intCast(tokens.len - 1), true);
         }
-        if (tokens.len > self.long_prefill_min) return self.prefillLong(tokens);
+        // Only key-tiled attention reads a Q8 cache in prefill, so every prompt
+        // on one takes the long prefill, short ones included. Deliberate: a Q8
+        // cache keeps one prefill path. Attending over the batch's staged F32
+        // rows instead would be a second numerics path for short prompts.
+        if (tokens.len > self.long_prefill_min or self.global_kv == .q8) return self.prefillLong(tokens);
         // Use the absolute-position chunked path when the model needs a smaller
         // scratch allocation. Allocate and retry before writing any KV.
         const constrained = self.model.placement.host_embeddings;
@@ -1867,7 +1970,6 @@ pub const ForwardGemma = struct {
         const slot_k = self.kv_k_slots orelse return error.SlotKvNotAllocated;
         const slot_v = self.kv_v_slots orelse return error.SlotKvNotAllocated;
         const n_layers: usize = self.d.n_layers;
-        const f4 = @sizeOf(f32);
 
         // Preserve the owning descriptors while `prefillBatched` uses a view
         // beginning at the chosen slot. With one slot, both views refer to the
@@ -1890,8 +1992,9 @@ pub const ForwardGemma = struct {
             // A sliding layer's ring view spans the slot's whole ring.
             const L: u32 = @intCast(li);
             const rows: usize = if (self.ringOf(L) != 0) self.kvRows(L, self.slot_ctx) else tokens.len;
-            const bytes = rows * self.geom[li].kv_dim * f4;
-            const off = @as(usize, slot) * self.kvRows(L, self.slot_ctx) * self.geom[li].kv_dim * f4;
+            const row_bytes = self.kvRowBytes(L);
+            const bytes = rows * row_bytes;
+            const off = @as(usize, slot) * self.kvRows(L, self.slot_ctx) * row_bytes;
             alias_k[li] = try buffer.aliasBuffer(&slot_k[li], off, bytes);
             made_k += 1;
             alias_v[li] = try buffer.aliasBuffer(&slot_v[li], off, bytes);
@@ -2212,10 +2315,16 @@ pub const ForwardGemma = struct {
         // the ring. Its V must have its own projection to stay apart from K.
         const ring = self.ringOf(L);
         if (ring != 0 and wv_opt == null) return error.UnsupportedArchitecture;
+        // A Q8 layer stages its F32 rows the same way (K in place in b.k, V
+        // in b.v, apart from the raw K it is normalized from), quantizes them
+        // into the cache, then attends over the cache with tiledAttention.
+        const q8_kv = self.layerQ8(L);
+        if (q8_kv and !(chunked and self.long_prefill)) return error.TiledAttentionNotAllocated;
+        const staged = ring != 0 or q8_kv;
         const kv_bytes = @as(usize, T) * g.kv_dim * f4;
-        var k_dest = if (ring != 0) try buffer.aliasBuffer(&b.k, 0, kv_bytes) else try buffer.aliasBuffer(&self.kv_k[L], @as(usize, base_position) * g.kv_dim * f4, kv_bytes);
+        var k_dest = if (staged) try buffer.aliasBuffer(&b.k, 0, kv_bytes) else try buffer.aliasBuffer(&self.kv_k[L], @as(usize, base_position) * g.kv_dim * f4, kv_bytes);
         defer buffer.freeBuffer(&k_dest);
-        var v_dest = if (ring != 0) try buffer.aliasBuffer(&b.v, 0, kv_bytes) else try buffer.aliasBuffer(&self.kv_v[L], @as(usize, base_position) * g.kv_dim * f4, kv_bytes);
+        var v_dest = if (staged) try buffer.aliasBuffer(&b.v, 0, kv_bytes) else try buffer.aliasBuffer(&self.kv_v[L], @as(usize, base_position) * g.kv_dim * f4, kv_bytes);
         defer buffer.freeBuffer(&v_dest);
         // Prompt K/V for a whole-prompt attention: the cache, or the staged rows.
         const k_prompt: *const CudaBuffer = if (ring != 0) &k_dest else &self.kv_k[L];
@@ -2248,6 +2357,10 @@ pub const ForwardGemma = struct {
             .scale_bits = if (d.attn_scale != 0) @bitCast(d.attn_scale) else 0,
             .window = window,
         };
+        if (q8_kv) {
+            const store = KvWriteBatchPush{ .kv_dim = g.kv_dim, .dst_base = base_position, .T = T };
+            cmd.dispatch(&self.pipes.kv_write_batched_q8, .{ ceilDiv(g.kv_dim, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &k_dest, &self.kv_k[L], &v_dest, &self.kv_v[L] }, &store, @sizeOf(KvWriteBatchPush), 0);
+        }
         if (chunked and self.long_prefill and ring == 0 and !g.is_swa) {
             try self.tiledAttention(&cmd, L, T, base_position, b);
         } else if (chunked) {
@@ -2517,7 +2630,7 @@ pub const ForwardGemma = struct {
         // allocSlotKv sized the split partials for n_slots rows when slot_ctx
         // passes split_min; positions past split_min in a shorter slot context
         // still get B rows here, before anything is recorded.
-        try self.ensureSplitPart(splitRows(self.split_min, max_seq_len, B));
+        try self.ensureSplitPart(splitRows(self.splitFrom(), max_seq_len, B));
 
         // Capture the pinned input copies together with the layer chain and tail;
         // beginning capture with outstanding async uploads on the stream is not
@@ -2766,6 +2879,11 @@ pub const ForwardGemma = struct {
         const slot_rows = self.kvRows(L, self.slot_ctx);
         const ring = self.ringOf(L);
         const mirror: u32 = @intFromBool(ring != 0 and self.swa_mirror);
+        // A Q8 layer's writer leaves each row's F32 K/V in staging row
+        // slots[b] (one row a slot: slot_ctx 1, a ring of 1); the rows are
+        // quantized into the cache below. Muse never keeps a Q8 cache.
+        const q8_kv = self.layerQ8(L);
+        if (q8_kv and (d.is_muse or self.kv_stage_rows < self.n_slots)) return error.KvStageNotAllocated;
         if (d.is_muse) {
             const write_f16 = self.kv_k_f16_slots != null and self.kv_v_f16_slots != null;
             const k16: *const CudaBuffer = if (self.kv_k_f16_slots) |ks| &ks[L] else &b.act_f16;
@@ -2773,8 +2891,14 @@ pub const ForwardGemma = struct {
             const qkv = MuseQkvSeqPush{ .head_dim = g.head_dim, .eps = d.rms_eps, .rope_dim = g.rope_dim, .n_head = d.n_head, .n_kv_head = g.n_kv_head, .slot_ctx = slot_rows, .use_rope = @intFromBool(g.is_swa), .write_f16 = @intFromBool(write_f16), .ring = ring, .mirror = mirror };
             cmd.dispatch(&self.pipes.muse_norm_qkv_seq, .{ d.n_head + 2 * g.n_kv_head, B, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &b.k, v_in, &wqn.gpu_buffer, &wkn.gpu_buffer, inv_freq, &b.q, &kk[L], &vv[L], &b.act_f16, k16, v16, pos_buf, slot_buf }, &qkv, @sizeOf(MuseQkvSeqPush), nr_sh);
         } else {
-            const qkv = RmsRopeQkvSeqPush{ .head_dim = g.head_dim, .eps = d.rms_eps, .rope_dim = g.rope_dim, .n_head = d.n_head, .n_kv_head = g.n_kv_head, .slot_ctx = slot_rows, .ring = ring, .mirror = mirror };
-            cmd.dispatch(&self.pipes.rms_norm_rope_qkv_seq, .{ d.n_head + 2 * g.n_kv_head, B, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &b.k, v_in, &wqn.gpu_buffer, &wkn.gpu_buffer, inv_freq, &b.q, &kk[L], &vv[L], pos_buf, slot_buf }, &qkv, @sizeOf(RmsRopeQkvSeqPush), nr_sh);
+            const qkv = RmsRopeQkvSeqPush{ .head_dim = g.head_dim, .eps = d.rms_eps, .rope_dim = g.rope_dim, .n_head = d.n_head, .n_kv_head = g.n_kv_head, .slot_ctx = if (q8_kv) 1 else slot_rows, .ring = if (q8_kv) 1 else ring, .mirror = mirror };
+            const k_dst: *const CudaBuffer = if (q8_kv) &self.kv_stage_k.? else &kk[L];
+            const v_dst: *const CudaBuffer = if (q8_kv) &self.kv_stage_v.? else &vv[L];
+            cmd.dispatch(&self.pipes.rms_norm_rope_qkv_seq, .{ d.n_head + 2 * g.n_kv_head, B, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &b.k, v_in, &wqn.gpu_buffer, &wkn.gpu_buffer, inv_freq, &b.q, k_dst, v_dst, pos_buf, slot_buf }, &qkv, @sizeOf(RmsRopeQkvSeqPush), nr_sh);
+            if (q8_kv) {
+                const store = GemmaKvQ8RowsPush{ .kv_dim = g.kv_dim, .slot_ctx = slot_rows };
+                cmd.dispatch(&self.pipes.kv_q8_store_seq, .{ ceilDiv(g.kv_dim, 256), B, 1 }, .{ 256, 1, 1 }, &.{ k_dst, &kk[L], v_dst, &vv[L], pos_buf, slot_buf }, &store, @sizeOf(GemmaKvQ8RowsPush), 0);
+            }
         }
 
         // (3) ONE batched per-seq causal (sliding-window on SWA) softmax attention:
@@ -3327,7 +3451,6 @@ pub const ForwardGemma = struct {
         self.freeSlotKv();
         errdefer self.freeSlotKv();
         const ctx = self.ctx;
-        const f4 = @sizeOf(f32);
         inline for (.{ &self.kv_k_slots, &self.kv_v_slots }) |field| {
             field.* = try self.allocator.alloc(CudaBuffer, self.d.n_layers);
             @memset(field.*.?, std.mem.zeroes(CudaBuffer));
@@ -3336,7 +3459,7 @@ pub const ForwardGemma = struct {
         const vv = self.kv_v_slots.?;
         const reuse_single = n_slots == 1 and slot_ctx <= self.max_ctx;
         for (0..self.d.n_layers) |li| {
-            const bytes = @as(usize, n_slots) * self.kvRows(@intCast(li), slot_ctx) * self.geom[li].kv_dim * f4;
+            const bytes = @as(usize, n_slots) * self.kvRows(@intCast(li), slot_ctx) * self.kvRowBytes(@intCast(li));
             kk[li] = if (reuse_single) try buffer.aliasBuffer(&self.kv_k[li], 0, bytes) else try buffer.createBuffer(ctx, bytes);
             vv[li] = if (reuse_single) try buffer.aliasBuffer(&self.kv_v[li], 0, bytes) else try buffer.createBuffer(ctx, bytes);
         }
@@ -3353,7 +3476,8 @@ pub const ForwardGemma = struct {
                 vv16[li] = try buffer.createBuffer(ctx, bytes);
             }
         }
-        try self.ensureSplitPart(splitRows(self.split_min, slot_ctx, n_slots));
+        try self.ensureKvStage(n_slots);
+        try self.ensureSplitPart(splitRows(self.splitFrom(), slot_ctx, n_slots));
         self.n_slots = n_slots;
         self.slot_ctx = slot_ctx;
         // Persistent per-step decode scratch (see field comment): sized to the
@@ -3435,7 +3559,7 @@ pub const ForwardGemma = struct {
     /// This is the exact indexing the per-sequence kv-write + slot attention
     /// kernels use.
     pub fn slotKvOffsetBytes(self: *const ForwardGemma, L: u32, slot: u32, pos: u32) usize {
-        return (@as(usize, slot) * self.kvRows(L, self.slot_ctx) + self.kvRow(L, pos)) * self.geom[L].kv_dim * @sizeOf(f32);
+        return (@as(usize, slot) * self.kvRows(L, self.slot_ctx) + self.kvRow(L, pos)) * self.kvRowBytes(L);
     }
 
     /// Sub-step 1a plumbing smoke: prove the slot-KV offset arithmetic round-trips
@@ -3612,12 +3736,22 @@ pub const ForwardGemma = struct {
         const kv_off2: u32 = if (ring != 0 and self.swa_mirror) kv_off + ring * g.kv_dim else no_kv_row;
         const inv_freq = if (g.is_swa) &self.inv_freq_swa else &self.inv_freq_full;
         const nr_sh = g.head_dim * @sizeOf(f32);
+        // A Q8 layer's writer leaves the F32 row in staging; it is quantized
+        // into the cache below.
+        const q8_kv = self.layerQ8(L);
+        const k_cache: *const CudaBuffer = if (q8_kv) &self.kv_stage_k.? else &self.kv_k[L];
+        const v_cache: *const CudaBuffer = if (q8_kv) &self.kv_stage_v.? else &self.kv_v[L];
+        const write_off: u32 = if (q8_kv) 0 else kv_off;
         if (d.is_muse) {
-            const qkv = MuseQkvPush{ .head_dim = g.head_dim, .eps = d.rms_eps, .rope_dim = g.rope_dim, .position = pos, .n_head = d.n_head, .n_kv_head = g.n_kv_head, .kv_offset = kv_off, .use_rope = @intFromBool(g.is_swa), .kv_offset2 = kv_off2 };
-            cmd.dispatch(&self.pipes.muse_norm_qkv, .{ d.n_head + 2 * g.n_kv_head, 1, 1 }, .{ 256, 1, 1 }, &.{ &self.q_buf, &self.k_buf, v_src, &wqn.gpu_buffer, &wkn.gpu_buffer, inv_freq, &self.q_buf, &self.kv_k[L], &self.kv_v[L] }, &qkv, @sizeOf(MuseQkvPush), nr_sh);
+            const qkv = MuseQkvPush{ .head_dim = g.head_dim, .eps = d.rms_eps, .rope_dim = g.rope_dim, .position = pos, .n_head = d.n_head, .n_kv_head = g.n_kv_head, .kv_offset = write_off, .use_rope = @intFromBool(g.is_swa), .kv_offset2 = kv_off2 };
+            cmd.dispatch(&self.pipes.muse_norm_qkv, .{ d.n_head + 2 * g.n_kv_head, 1, 1 }, .{ 256, 1, 1 }, &.{ &self.q_buf, &self.k_buf, v_src, &wqn.gpu_buffer, &wkn.gpu_buffer, inv_freq, &self.q_buf, k_cache, v_cache }, &qkv, @sizeOf(MuseQkvPush), nr_sh);
         } else {
-            const qkv = RmsRopeQkvPush{ .head_dim = g.head_dim, .eps = d.rms_eps, .rope_dim = g.rope_dim, .position = pos, .n_head = d.n_head, .n_kv_head = g.n_kv_head, .kv_offset = kv_off, .kv_offset2 = kv_off2 };
-            cmd.dispatch(&self.pipes.rms_norm_rope_qkv, .{ d.n_head + 2 * g.n_kv_head, 1, 1 }, .{ 256, 1, 1 }, &.{ &self.q_buf, &self.k_buf, v_src, &wqn.gpu_buffer, &wkn.gpu_buffer, inv_freq, &self.q_buf, &self.kv_k[L], &self.kv_v[L] }, &qkv, @sizeOf(RmsRopeQkvPush), nr_sh);
+            const qkv = RmsRopeQkvPush{ .head_dim = g.head_dim, .eps = d.rms_eps, .rope_dim = g.rope_dim, .position = pos, .n_head = d.n_head, .n_kv_head = g.n_kv_head, .kv_offset = write_off, .kv_offset2 = kv_off2 };
+            cmd.dispatch(&self.pipes.rms_norm_rope_qkv, .{ d.n_head + 2 * g.n_kv_head, 1, 1 }, .{ 256, 1, 1 }, &.{ &self.q_buf, &self.k_buf, v_src, &wqn.gpu_buffer, &wkn.gpu_buffer, inv_freq, &self.q_buf, k_cache, v_cache }, &qkv, @sizeOf(RmsRopeQkvPush), nr_sh);
+        }
+        if (q8_kv) {
+            const store = KvWritePush{ .kv_dim = g.kv_dim, .dst_offset = kv_off };
+            cmd.dispatch(&self.pipes.kv_write_q8, .{ ceilDiv(g.kv_dim, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ k_cache, &self.kv_k[L], v_cache, &self.kv_v[L] }, &store, @sizeOf(KvWritePush), 0);
         }
         // attention (scale=1.0, sliding window on SWA layers) → attn_out_buf
         const seq_len = pos + 1;
@@ -4761,6 +4895,9 @@ pub fn quantizeActivationGrid(K: u32, rows: u32) [3]u32 {
     return .{ ceilDiv(K, 256), ceilDiv(rows, planes), planes };
 }
 
+/// Gemma 4 and Muse Glimmer keep F32 K/V on their global layers up to this
+/// context; past it, Q8 (the 31B's ten global layers take 40 GiB in F32 at
+/// 262,144 positions, 11.25 GiB in Q8).
 /// Past this many keys, decode on layers without a window takes the split-key
 /// kernels (see `split_min`). The per-head kernels keep a score per key in
 /// 64 KiB of shared memory, so they stop at 16,384 keys anyway.
@@ -4821,6 +4958,54 @@ test "split decode plans cover every key with at most split_max blocks" {
 }
 
 const SwaRing = struct { ring: u32, mirror: bool };
+
+/// Device memory a mirrored ring must leave free beside the KV cache for
+/// prefill scratch (a 2,048-token chunk of the 31B takes about 1.3 GiB).
+const mirror_reserve: u64 = 1536 * 1024 * 1024;
+
+/// Bytes of every layer's K and V cache for `max_ctx` positions: sliding
+/// layers hold `ring`'s rows when it has some, global layers `global_kv`
+/// rows (Q8: kv_dim / 32 blocks of 36 bytes).
+fn kvCacheBytes(geom: []const LayerGeom, global_kv: kv_storage.Format, ring: SwaRing, max_ctx: u32) u64 {
+    var total: u64 = 0;
+    for (geom) |g| {
+        const rows: u64 = if (g.is_swa and ring.ring != 0) (if (ring.mirror) 2 * @as(u64, ring.ring) else ring.ring) else max_ctx;
+        const row_bytes: u64 = if (!g.is_swa and global_kv == .q8) g.kv_dim / 32 * 36 else @as(u64, g.kv_dim) * @sizeOf(f32);
+        total += 2 * rows * row_bytes;
+    }
+    return total;
+}
+
+test "Gemma 4 31B's cache at 262,144 positions: Q8 globals and a 1,024-row ring" {
+    var geom: [60]LayerGeom = undefined;
+    for (&geom, 0..) |*g, i| {
+        const global = i % 6 == 5;
+        g.* = .{ .is_swa = !global, .head_dim = if (global) 512 else 256, .n_kv_head = if (global) 4 else 16, .q_dim = 0, .kv_dim = if (global) 2048 else 4096, .rope_dim = 0 };
+    }
+    const gib: u64 = 1024 * 1024 * 1024;
+    // Ten global layers in Q8: 11.25 GiB. Fifty rings: 1.5625 GiB plain, 3.125 mirrored.
+    try std.testing.expectEqual(gib * 45 / 4 + gib * 25 / 16, kvCacheBytes(&geom, .q8, .{ .ring = 1024, .mirror = false }, 262144));
+    try std.testing.expectEqual(gib * 45 / 4 + gib * 25 / 8, kvCacheBytes(&geom, .q8, .{ .ring = 1024, .mirror = true }, 262144));
+}
+
+test "past 131,072 positions Gemma 4 takes Q8 only where its F32 cache does not fit the card" {
+    const r9700: u64 = 34_208_743_424;
+    const plain: SwaRing = .{ .ring = 1024, .mirror = false };
+    var g31: [60]LayerGeom = undefined;
+    for (&g31, 0..) |*g, i| {
+        const global = i % 6 == 5;
+        g.* = .{ .is_swa = !global, .head_dim = if (global) 512 else 256, .n_kv_head = if (global) 4 else 16, .q_dim = 0, .kv_dim = if (global) 2048 else 4096, .rope_dim = 0 };
+    }
+    var g26: [30]LayerGeom = undefined;
+    for (&g26, 0..) |*g, i| {
+        const global = i % 6 == 5;
+        g.* = .{ .is_swa = !global, .head_dim = if (global) 512 else 256, .n_kv_head = if (global) 2 else 8, .q_dim = 0, .kv_dim = if (global) 1024 else 2048, .rope_dim = 0 };
+    }
+    // The 26B's F32 cache at 262,144 (10.4 GiB) fits beside its weights, as on main.
+    try std.testing.expect(native_memory_estimate.gemmaKeepsF32(16_868_236_288, kvCacheBytes(&g26, .f32, plain, 262144), r9700));
+    // The 31B's (41.6 GiB) does not: it takes Q8.
+    try std.testing.expect(!native_memory_estimate.gemmaKeepsF32(18_307_897_584, kvCacheBytes(&g31, .f32, plain, 262144), r9700));
+}
 
 /// The sliding-window ring for a context of `max_ctx` positions: a ring of
 /// `window` rows (twice that when mirrored) once the context is longer than

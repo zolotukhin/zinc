@@ -1862,7 +1862,8 @@ test "Gemma engine sizes its KV cache and prefill scratch in 64 bits" {
     // Gemma 4 31B's sliding layers hold 262,144 x 4,096 floats: exactly 2^32
     // bytes, which a u32 size wraps to zero.
     const gemma = @embedFile("compute/forward_cuda_gemma.zig");
-    try expectContains(gemma, "createBuffer(@as(usize, rows) * geom[li].kv_dim * f4)");
+    try expectContains(gemma, "createBuffer(@as(usize, rows) * row_bytes)");
+    try expectContains(gemma, "fn kvRowBytes(self: *const ForwardGemma, L: u32) usize {");
     try expectNotContains(gemma, "createBuffer(ctx, T * ");
     try expectNotContains(gemma, "createBuffer(max_ctx * ");
     try expectNotContains(gemma, "aliasBuffer(&b.hidden, t * ");
@@ -1875,7 +1876,7 @@ test "Gemma sliding layers address their KV ring on every path" {
     const gemma = @embedFile("compute/forward_cuda_gemma.zig");
     const kernels = @embedFile("shaders/cuda/kernels.cu");
     try expectContains(gemma, "const rows = self.kvRows(@intCast(li), max_ctx);");
-    try expectContains(gemma, "self.kvRows(@intCast(li), slot_ctx) * self.geom[li].kv_dim * f4");
+    try expectContains(gemma, "self.kvRows(@intCast(li), slot_ctx) * self.kvRowBytes(@intCast(li))");
     try expectContains(gemma, "self.kvRows(@intCast(li), slot_ctx) * self.geom[li].kv_dim * @sizeOf(u16)");
     // hipBLAS decode reads a window as one run of rows: only a full cache or a
     // mirrored ring offers that.
@@ -1905,12 +1906,33 @@ test "Gemma long prompts prefill in chunks with key-tiled global attention" {
     // below the threshold, tools/validate_rocm_* against CPU references,
     // and NLL parity past it).
     const gemma = @embedFile("compute/forward_cuda_gemma.zig");
-    try expectContains(gemma, "if (tokens.len > self.long_prefill_min) return self.prefillLong(tokens);");
+    try expectContains(gemma, "if (tokens.len > self.long_prefill_min or self.global_kv == .q8) return self.prefillLong(tokens);");
     // Shorter prompts whose chunks could not hold their keys take it too.
     try expectContains(gemma, "if (chunked and !self.chunkedAttentionFits(@intCast(tokens.len))) return self.prefillLong(tokens);");
     try expectContains(gemma, "envU32(\"ZINC_GEMMA_LONG_PREFILL_MIN\", if (d.is_muse) muse_long_prefill_min else split_min_default)");
     try expectContains(gemma, "if (chunked and self.long_prefill and ring == 0 and !g.is_swa) {\n            try self.tiledAttention(&cmd, L, T, base_position, b);");
     try expectContains(gemma, "bounded_prefill.fit(self, @min(@as(u32, @intCast(tokens.len)), self.long_prefill_chunk), ensureLongBatch)");
+}
+
+test "Gemma global layers keep Q8 K/V past 131,072 positions on ROCm" {
+    // At 262,144 positions the 31B's ten global layers take 40 GiB of F32
+    // K/V and 11.25 GiB of Q8. Only the split-key decode and key-tiled
+    // prefill read a Q8 cache, so a Q8 layer always takes them; Muse
+    // (trained to 131,072 positions) keeps F32.
+    const gemma = @embedFile("compute/forward_cuda_gemma.zig");
+    const kernels = @embedFile("shaders/cuda/kernels.cu");
+    try expectContains(gemma, "kv_storage.Format.resolve(kv_env, is_rocm, max_ctx)");
+    // Unless named, Q8 only where the F32 cache does not fit the card: never
+    // by the memory free, and never where main's F32 cache runs.
+    try expectContains(gemma, "if (native_memory_estimate.gemmaKeepsF32(try model.deviceWeightBytes(), kvCacheBytes(geom, .f32, plain, max_ctx), shim.cuda_total_memory(ctx)))");
+    try expectContains(gemma, "if (split_ok and !d.is_muse and hd_full % 32 == 0) requested_kv else .f32");
+    try expectContains(gemma, "return !self.geom[L].is_swa and (seq_len > self.split_min or self.global_kv == .q8);");
+    // Writers produce the F32 row in staging, then quantize it into the cache.
+    try expectContains(gemma, "cmd.dispatch(&self.pipes.kv_write_q8,");
+    try expectContains(gemma, "cmd.dispatch(&self.pipes.kv_write_batched_q8,");
+    try expectContains(kernels, "extern \"C\" __global__ void gemma_kv_q8_store_seq(");
+    // The sliding layers' mirror is dropped when it would leave too little free.
+    try expectContains(gemma, "const need = kvCacheBytes(geom, global_kv, ring, max_ctx) + mirror_reserve;");
 }
 
 test "Gemma 4 26B-A4B MoE catalog entry has correct download URL with UD prefix" {
