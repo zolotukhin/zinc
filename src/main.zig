@@ -2752,12 +2752,32 @@ fn slotOverflow(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64
     if (!gpu.is_rocm or slots < 2 or !native_memory_estimate.scratchModelled(cfg)) return null;
     const need = plannedSlotBytes(cfg, weights_bytes, host_embeddings, context, slots, kv_cache, device_bytes, true) orelse return null;
     if (need <= device_bytes) return null;
+    const Planned = struct {
+        cfg: @import("model/config.zig").ModelConfig,
+        weights_bytes: u64,
+        host_embeddings: bool,
+        context: u32,
+        kv_cache: ?[]const u8,
+        device_bytes: u64,
+        fn bytes(p: @This(), count: u32) ?u64 {
+            return plannedSlotBytes(p.cfg, p.weights_bytes, p.host_embeddings, p.context, count, p.kv_cache, p.device_bytes, false);
+        }
+    };
+    const planned = Planned{ .cfg = cfg, .weights_bytes = weights_bytes, .host_embeddings = host_embeddings, .context = context, .kv_cache = kv_cache, .device_bytes = device_bytes };
+    return .{ .need = need, .most = mostSlotsFitting(slots, device_bytes, planned) };
+}
+
+/// The most slots below `slots`, down to one, whose estimate with the
+/// headroom (`planned.bytes(count)`) fits `device_bytes`. A count whose
+/// estimate fails does not fit: the search goes on to fewer slots, so `slots`
+/// that cannot allocate are still refused.
+fn mostSlotsFitting(slots: u32, device_bytes: u64, planned: anytype) u32 {
     var most = slots - 1;
     while (most > 1) : (most -= 1) {
-        const fewer = plannedSlotBytes(cfg, weights_bytes, host_embeddings, context, most, kv_cache, device_bytes, false) orelse return null;
+        const fewer = planned.bytes(most) orelse continue;
         if (fewer <= device_bytes) break;
     }
-    return .{ .need = need, .most = most };
+    return most;
 }
 
 /// Refuse `slots` asked-for request slots (`--parallel`; fitSlotCount lowers
@@ -3002,6 +3022,35 @@ test "Gemma 4 26B-A4B keeps F32 past 131,072 tokens where it fits the card" {
     try std.testing.expectEqual(kv_storage_mod.Format.f32, fit.format);
     // On a 16 GB card F32 would not fit: Q8.
     try std.testing.expectEqual(kv_storage_mod.Format.q8, try planKvFormat(.{ .slots = 1, .context = 262144 }, cfg, weights, null, 16 * 1024 * 1024 * 1024));
+}
+
+test "slotOverflow's search: a slot count whose estimate fails does not fit" {
+    // Four slots asked for, and they cannot allocate. Three's estimate fails,
+    // two fit: two run, and the four are still refused, naming them.
+    const ThreeFails = struct {
+        fn bytes(_: @This(), count: u32) ?u64 {
+            return switch (count) {
+                3 => null,
+                2 => 10,
+                else => 100,
+            };
+        }
+    };
+    try std.testing.expectEqual(@as(u32, 2), mostSlotsFitting(4, 50, ThreeFails{}));
+    // No smaller count's estimate succeeds: one slot, the least.
+    const AllFail = struct {
+        fn bytes(_: @This(), _: u32) ?u64 {
+            return null;
+        }
+    };
+    try std.testing.expectEqual(@as(u32, 1), mostSlotsFitting(4, 50, AllFail{}));
+    // The largest count that fits, not the smallest.
+    const UpToThree = struct {
+        fn bytes(_: @This(), count: u32) ?u64 {
+            return if (count <= 3) 10 else 100;
+        }
+    };
+    try std.testing.expectEqual(@as(u32, 3), mostSlotsFitting(8, 50, UpToThree{}));
 }
 
 test "without --parallel, Gemma 4 31B serves the most slots that fit; an asked-for count is refused" {
