@@ -2433,36 +2433,85 @@ fn earlierStop(current: ?ChatStop, candidate: ChatStop) ChatStop {
     return if (current) |c| (if (candidate.index < c.index) candidate else c) else candidate;
 }
 
+/// Where the visible answer starts in a chat's raw output, or null while the
+/// reasoning is still open. With thinking enabled the reasoning plans, drafts
+/// and is then restated by the answer, so only the text after </think> is the
+/// answer.
+fn answerStart(text: []const u8, thinking_enabled: bool) ?usize {
+    if (!thinking_enabled) return 0;
+    const close = std.mem.lastIndexOf(u8, text, "</think>") orelse return null;
+    return close + "</think>".len;
+}
+
+/// Whether a chat prompt leaves the model inside its reasoning: it ends on an
+/// open `<think>`, as a Qwen template does with thinking on. With thinking off
+/// the template closes it (`<think>\n\n</think>`).
+pub fn promptOpensReasoning(prompt: []const u8) bool {
+    return std.mem.endsWith(u8, std.mem.trimEnd(u8, prompt, " \t\r\n"), "<think>");
+}
+
+test "promptOpensReasoning tells an open think block from a closed one" {
+    try std.testing.expect(promptOpensReasoning("<|im_start|>assistant\n<think>\n"));
+    try std.testing.expect(!promptOpensReasoning("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+    try std.testing.expect(!promptOpensReasoning("<|im_start|>assistant\n"));
+}
+
+/// A loop in a chat's raw output: where to cut it, and how to report it.
+pub const ChatLoop = struct { cut: usize, detail: FinishDetail, loop: loop_detect.Loop };
+
+/// Whether chats are checked for loops: on unless `ZINC_LOOP_CHECK=0` is in
+/// the server's environment. Read once per process, since the Vulkan and Metal
+/// server asks after every token.
+pub fn loopCheckEnabled() bool {
+    const unknown: u8 = 0;
+    const on: u8 = 1;
+    const off: u8 = 2;
+    const state = loop_check_state.load(.monotonic);
+    if (state != unknown) return state == on;
+    const enabled = if (host_io.getenv("ZINC_LOOP_CHECK")) |value| !std.mem.eql(u8, value, "0") else true;
+    loop_check_state.store(if (enabled) on else off, .monotonic);
+    return enabled;
+}
+
+var loop_check_state = std.atomic.Value(u8).init(0);
+
+/// The loop check both servers run on a chat without tools, over the raw text
+/// generated so far: the open reasoning by the reasoning tier, the visible
+/// answer by the answer tier (`loop_detect`). Inkling 2 Mini's output is a
+/// series of channel messages; only its open one is judged, by its channel.
+pub fn findChatLoop(is_inkling: bool, text: []const u8, thinking_enabled: bool) ?ChatLoop {
+    if (is_inkling) return findInklingLoop(text);
+    if (answerStart(text, thinking_enabled)) |start| {
+        const loop = loop_detect.find(text[start..], loop_detect.answer) orelse return null;
+        return .{ .cut = start + loop.cut, .detail = .answer_loop, .loop = loop };
+    }
+    // Reasoning still open: only repetition at its end stops it.
+    const loop = loop_detect.find(text, loop_detect.reasoning) orelse return null;
+    return .{ .cut = loop.cut, .detail = .reasoning_loop, .loop = loop };
+}
+
+fn loopStop(found: ChatLoop) ChatStop {
+    return .{ .index = found.cut, .detail = found.detail, .loop = found.loop };
+}
+
 fn findStreamingStop(text: []const u8, stop_strs: []const []const u8, thinking_enabled: bool) ?ChatStop {
     var first: ?ChatStop = if (findFirstStop(text, stop_strs)) |idx| ChatStop{ .index = idx } else null;
     if (findUnexpectedThinkingTailStart(text)) |idx| first = earlierStop(first, .{ .index = idx });
-    // The leaked-reasoning and loop checks judge the visible answer. With
-    // thinking enabled the reasoning plans, drafts and is then restated by the
-    // answer, so only the text after </think> is the answer.
-    const answer_start: ?usize = if (!thinking_enabled)
-        0
-    else if (std.mem.lastIndexOf(u8, text, "</think>")) |close|
-        close + "</think>".len
-    else
-        null;
-    // The server calls this after every token, so `loop_detect.find` runs on
-    // the hot decode path. It reads at most the last 4 KiB. Measured in a
-    // ReleaseFast micro-benchmark on an Apple M-series core, streaming in
-    // 4-byte steps: on the 37 real excerpts of loop_corpus.json about 1 us
-    // per call on average (p99 5 us, max 8 us); on adversarial text built to
-    // make copies match deep (a letter run or "abab" broken just short of a
-    // loop, 8 KiB of '=', all-distinct short lines), at most 11 us. Against
-    // 10 ms per token at 100 tok/s that is 0.01% typical and 0.1% at worst.
-    if (answer_start) |start| {
-        const answer = text[start..];
-        if (findLeakedReasoningStart(answer)) |rel| first = earlierStop(first, .{ .index = start + rel });
-        if (loop_detect.find(answer, loop_detect.answer)) |loop| {
-            first = earlierStop(first, .{ .index = start + loop.cut, .detail = .answer_loop, .loop = loop });
-        }
-    } else if (loop_detect.find(text, loop_detect.reasoning)) |loop| {
-        // Reasoning still open: only repetition at its end stops it.
-        first = earlierStop(first, .{ .index = loop.cut, .detail = .reasoning_loop, .loop = loop });
+    if (answerStart(text, thinking_enabled)) |start| {
+        if (findLeakedReasoningStart(text[start..])) |rel| first = earlierStop(first, .{ .index = start + rel });
     }
+    // The Vulkan and Metal server calls this after every token, so
+    // `loop_detect.find` runs on the hot decode path. It reads at most the
+    // last 4 KiB. Measured in a ReleaseFast micro-benchmark on an Apple
+    // M-series core, streaming in 4-byte steps: on the 37 real excerpts of
+    // loop_corpus.json about 1 us per call on average (p99 5 us, max 8 us); on
+    // adversarial text built to make copies match deep (a letter run or "abab"
+    // broken just short of a loop, 8 KiB of '=', all-distinct short lines), at
+    // most 11 us. Against 10 ms per token at 100 tok/s that is 0.01% typical
+    // and 0.1% at worst.
+    if (loopCheckEnabled()) if (findChatLoop(false, text, thinking_enabled)) |found| {
+        first = earlierStop(first, loopStop(found));
+    };
     return first;
 }
 
@@ -2627,6 +2676,77 @@ fn normalizeInklingAssistantOutput(text: []const u8, thinking: bool, buf: []u8) 
         remaining = remaining[(close orelse break) + end.len ..];
     }
     return buf[0..length];
+}
+
+/// Generate Inkling output as the server sees it, `step` bytes at a time,
+/// checking for a stop after each step; the stop and where generation was.
+fn streamInklingUntilStop(text: []const u8, step: usize, tools_active: bool) ?struct { stop: ChatStop, end: usize } {
+    var end: usize = @min(text.len, step);
+    while (true) : (end = @min(text.len, end + step)) {
+        if (findModelChatStop(true, text[0..end], &.{}, true, tools_active)) |stop| return .{ .stop = stop, .end = end };
+        if (end == text.len) return null;
+    }
+}
+
+test "Inkling's numbered loop after a 258K-token prompt ends its reasoning" {
+    const Case = struct { name: []const u8, text: []const u8 };
+    const parsed = try std.json.parseFromSlice(struct { cases: []const Case }, std.testing.allocator, @embedFile("testdata/loop_corpus.json"), .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    var loop_text: ?[]const u8 = null;
+    var passphrases: ?[]const u8 = null;
+    for (parsed.value.cases) |case| {
+        if (std.mem.startsWith(u8, case.name, "Inkling needle_3")) loop_text = case.text;
+        if (std.mem.startsWith(u8, case.name, "passphrase list")) passphrases = case.text;
+    }
+    const prefix = "<|message_model|><|content_thinking|>";
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(std.testing.allocator);
+    try buf.appendSlice(std.testing.allocator, prefix);
+    try buf.appendSlice(std.testing.allocator, loop_text orelse return error.TestFixtureMissing);
+    const hit = streamInklingUntilStop(buf.items, 4, false) orelse return error.TestExpectedStop;
+    try std.testing.expectEqual(@as(?FinishDetail, .reasoning_loop), hit.stop.detail);
+    try std.testing.expectEqual(loop_detect.Loop.Kind.numbered, hit.stop.loop.?.kind);
+    // The block may be found starting inside an item, so the cut need not end
+    // a line; it lands inside the list, after its first "(duplicate)".
+    const loop_start = std.mem.indexOf(u8, buf.items, "(duplicate)").?;
+    try std.testing.expect(hit.stop.index > loop_start and hit.stop.index < hit.end);
+    // Not with tools, and not on the reference engine's reply to the same
+    // prompt, which lists the three passphrases it found.
+    try std.testing.expect(streamInklingUntilStop(buf.items, 4, true) == null);
+    buf.clearRetainingCapacity();
+    try buf.appendSlice(std.testing.allocator, prefix);
+    try buf.appendSlice(std.testing.allocator, passphrases orelse return error.TestFixtureMissing);
+    try std.testing.expect(streamInklingUntilStop(buf.items, 4, false) == null);
+}
+
+test "Inkling's loop check judges only the open message, by its channel" {
+    const long = "The passphrase list above is complete, so I will now restate it for the reader. ";
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(std.testing.allocator);
+    // A few copies in the reasoning are kept; once they span 2 KiB they are
+    // cut, one copy kept.
+    try buf.appendSlice(std.testing.allocator, "<|message_model|><|content_thinking|>Let me think. ");
+    const reasoning_start = buf.items.len;
+    for (0..4) |_| try buf.appendSlice(std.testing.allocator, long);
+    try std.testing.expect(streamInklingUntilStop(buf.items, 4, false) == null);
+    for (0..36) |_| try buf.appendSlice(std.testing.allocator, long);
+    const cut = streamInklingUntilStop(buf.items, 4, false) orelse return error.TestExpectedStop;
+    try std.testing.expectEqual(@as(?FinishDetail, .reasoning_loop), cut.stop.detail);
+    // Streamed, the block may first complete rotated, so the copy kept can
+    // run into the second.
+    try std.testing.expect(cut.stop.index > reasoning_start and cut.stop.index < reasoning_start + 2 * long.len);
+    // Closed reasoning is not judged again; the answer gets the answer's tier.
+    buf.clearRetainingCapacity();
+    try buf.appendSlice(std.testing.allocator, "<|message_model|><|content_thinking|>");
+    for (0..40) |_| try buf.appendSlice(std.testing.allocator, long);
+    try buf.appendSlice(std.testing.allocator, "<|end_message|><|message_model|><|content_text|>");
+    const answer_start = buf.items.len;
+    for (0..4) |_| try buf.appendSlice(std.testing.allocator, long);
+    try std.testing.expect(findChatLoop(true, buf.items, true) == null);
+    for (0..40) |_| try buf.appendSlice(std.testing.allocator, long);
+    const answer = findChatLoop(true, buf.items, true) orelse return error.TestExpectedStop;
+    try std.testing.expectEqual(FinishDetail.answer_loop, answer.detail);
+    try std.testing.expect(answer.cut > answer_start);
 }
 
 test "Inkling streamed reasoning and answer stay prefix-stable" {
@@ -3102,20 +3222,40 @@ fn ensureRequestedModelActive(
 }
 
 fn findModelChatStop(is_inkling: bool, text: []const u8, stops: []const []const u8, thinking: bool, tools_active: bool) ?ChatStop {
-    // Inkling 2 Mini writes a series of channel messages (`<|message_model|>`
-    // `<|content_thinking|>` ... `<|end_message|>`); its raw text needs a check
-    // that judges only the open message, by its channel, which the follow-up
-    // to this change adds on both servers. Until then only explicit stops end
-    // it, and a loop runs to max_tokens, in the chat UI too, now that the UI
-    // does not check by itself.
-    if (is_inkling) return if (findFirstStop(text, stops)) |idx| ChatStop{ .index = idx } else null;
-    return findChatGenerationStop(text, stops, thinking, tools_active);
+    if (!is_inkling) return findChatGenerationStop(text, stops, thinking, tools_active);
+    var first: ?ChatStop = if (findFirstStop(text, stops)) |idx| ChatStop{ .index = idx } else null;
+    if (!tools_active and loopCheckEnabled()) if (findChatLoop(true, text, thinking)) |found| {
+        first = earlierStop(first, loopStop(found));
+    };
+    return first;
+}
+
+/// The loop check on Inkling 2 Mini's raw output: a series of messages,
+/// `<|message_model|><|content_thinking|>...<|end_message|>` for reasoning and
+/// `<|message_model|><|content_text|>...` for the answer. Only the last one,
+/// while it has no `<|end_message|>`, is still being written; it is judged as
+/// reasoning or answer by its channel, whether or not the request shows the
+/// reasoning.
+fn findInklingLoop(text: []const u8) ?ChatLoop {
+    const model = "<|message_model|>";
+    const thought = "<|content_thinking|>";
+    const final = "<|content_text|>";
+    const open = std.mem.lastIndexOf(u8, text, model) orelse return null;
+    const rest = text[open + model.len ..];
+    const reasoning = std.mem.startsWith(u8, rest, thought);
+    if (!reasoning and !std.mem.startsWith(u8, rest, final)) return null;
+    const body_start = open + model.len + (if (reasoning) thought.len else final.len);
+    if (std.mem.indexOf(u8, text[body_start..], "<|end_message|>") != null) return null;
+    const loop = loop_detect.find(text[body_start..], if (reasoning) loop_detect.reasoning else loop_detect.answer) orelse return null;
+    return .{ .cut = body_start + loop.cut, .detail = if (reasoning) .reasoning_loop else .answer_loop, .loop = loop };
 }
 
 /// Log a loop the server cut, so an operator sees why a reply ended early.
 fn logLoopStop(req_id: []const u8, stop: ChatStop, generated: usize) void {
-    const detail = stop.detail orelse return;
-    const loop = stop.loop orelse return;
+    logChatLoop(req_id, stop.detail orelse return, stop.loop orelse return, generated);
+}
+
+pub fn logChatLoop(req_id: []const u8, detail: FinishDetail, loop: loop_detect.Loop, generated: usize) void {
     switch (loop.kind) {
         .exact, .numbered => log.warn("{s}: {s} after {d} generated tokens: a {d}-byte block repeated back to back ({s}); generation ended", .{
             req_id, @tagName(detail), generated, loop.period, @tagName(loop.kind),
