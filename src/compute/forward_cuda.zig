@@ -6023,7 +6023,9 @@ pub const ForwardCuda = struct {
                 .fast_reduce = boolU32(if (self.capture_spec_state) self.use_decode_ssm_fast else ssmColWarpFastOn()),
             };
             // Register-state scan (ZINC_SSM_REGS = lanes per column: 1, 2 or 4;
-            // 0 = off). Qwen4 default; other models keep the column warps.
+            // 0 = off). Qwen4 default. Its sums are not col_warp's, so the
+            // other models take col_regs below, which is col_warp bit for bit;
+            // an explicit ZINC_SSM_REGS still wins over it on purpose.
             const regs_lpc = envU32("ZINC_SSM_REGS", if (self.q4 != null) 2 else 0);
             const regs_idx: ?usize = switch (regs_lpc) {
                 1 => 0,
