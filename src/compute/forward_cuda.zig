@@ -2932,6 +2932,16 @@ pub const ForwardCuda = struct {
     /// ends 100 keys short of a tile, as most prompts do, so the last tile
     /// also has keys past the context.
     ///
+    /// It also takes the smallest fused length plus one and min(chunk, 4,096)
+    /// minus one, because hipBLAS can pick its solution, and with it the start
+    /// rule, by row-count class: under ROCm 7.2.4 the P.V GEMM of these shapes
+    /// follows the start rule a fused P.V would replay only when its G * T
+    /// rows are a multiple of 16. The lengths above are mostly multiples of
+    /// 128, so on their own they could match on that class and miss the odd
+    /// lengths a prompt's last chunk usually has. These two add row counts
+    /// that are not multiples of 16 at both ends of the range (4,095 * G is
+    /// not one for any G below 16).
+    ///
     /// The handle's workspace does not vary with free VRAM. rocm_shim.c
     /// creates it with hipblasCreate and never sets a workspace. These F16
     /// GEMMs (K = 256) take a solution without split-K: hipBLASLt logged the
@@ -2983,9 +2993,9 @@ pub const ForwardCuda = struct {
             return false;
         }
         // Longest first: the scratch is allocated once.
-        var lengths_buf: [7]u32 = undefined;
+        var lengths_buf: [9]u32 = undefined;
         var n_lengths: usize = 0;
-        for ([_]u32{ chunk, 4096, 3072, 2048, 1024, ceilDiv(ceilDiv(1024, G), 128) * 128, t_min }) |t| {
+        for ([_]u32{ chunk, 4096, @min(chunk, 4096) - 1, 3072, 2048, 1024, ceilDiv(ceilDiv(1024, G), 128) * 128, t_min +| 1, t_min }) |t| {
             if (t < t_min or t > chunk or std.mem.indexOfScalar(u32, lengths_buf[0..n_lengths], t) != null) continue;
             lengths_buf[n_lengths] = t;
             n_lengths += 1;

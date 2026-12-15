@@ -240,8 +240,9 @@ A long Q8 context also changes two kernels:
   what it rests on. A tile of at least 1,024 query rows per KV head computes
   its scores and softmax in one kernel that reproduces hipBLAS's results
   word for word, so the F32 scores never reach memory. ZINC checks that at
-  startup on the model's own shapes, keeps the GEMM if any word differs, and
-  logs which path it took; `ZINC_F32_ATTN_FUSED=0` keeps the GEMM.
+  startup on the model's own shapes, odd chunk lengths included, keeps the
+  GEMM if any word differs, and logs which path it took;
+  `ZINC_F32_ATTN_FUSED=0` keeps the GEMM.
 
 Measured on the R9700 with the managed Q4_K_M GGUFs, one server at the
 default context, prompt cache off. Prefill is the server's own prompt timing
