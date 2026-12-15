@@ -169,6 +169,7 @@ comptime {
     _ = @import("compute/projection_specializations.zig");
     _ = @import("compute/kv_storage.zig");
     _ = @import("compute/kl_eval.zig");
+    _ = @import("server/loop_detect.zig");
     _ = @import("compute/host_parallel.zig");
     _ = @import("build_info.zig");
     _ = upgrade_mod;

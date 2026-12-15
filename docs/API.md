@@ -355,6 +355,35 @@ data: [DONE]
 Streaming tool calls are emitted atomically as `delta.tool_calls` chunks, with
 `finish_reason: "tool_calls"` in the final chunk when a tool call was produced.
 
+#### Loops the server ends
+
+A chat request without tools ends early when the model falls into a loop: the
+end of its open reasoning or of its visible answer repeats one block back to
+back. The block has to be at least 16 bytes, hold 8 letters and appear at least
+four times over 128 bytes. A numbered list that cycles the same items while its
+counter rises is a loop too, once the block is 64 bytes and its numbers only
+count up; rows of data, whose numbers vary, are not. The server ends generation
+there, logs a warning, and reports the cut beside `finish_reason: "stop"`, in
+the non-streaming choice and in the final streaming chunk. A non-streaming
+reply keeps the text up to the end of the block's first copy. A stream has
+already delivered the copies generated before the loop was found.
+
+```json
+{
+  "index": 0,
+  "message": { "role": "assistant", "content": "" },
+  "finish_reason": "stop",
+  "zinc_finish_detail": "reasoning_loop"
+}
+```
+
+`zinc_finish_detail` is `reasoning_loop` for a loop inside the reasoning, which
+leaves no answer, and `answer_loop` for one in the visible answer. Without it,
+`stop` means the model ended or a stop sequence matched. Output that is meant
+to repeat, such as one line asked for ten times or a table of identical rows,
+is cut the same way. Requests with tools, raw `/v1/completions` and Inkling 2
+Mini chats are not checked.
+
 ### curl
 
 ```bash
