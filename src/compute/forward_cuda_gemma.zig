@@ -1483,6 +1483,12 @@ pub const ForwardGemma = struct {
         const rows = @as(usize, d.n_head) * T;
         var t = TiledAttentionScratch{ .capacity = T };
         errdefer t.deinit();
+        // Scores, probabilities and the K/V tile are sized for a full tile of
+        // `tiled_max_keys` keys rather than the first chunk's: every later
+        // chunk of a long prompt attends to at least that many keys, so they
+        // reach it anyway, and this is allocated once per chunk size. At
+        // T = 1,024 on Gemma 4 31B they are 200 MiB of the chunk's scratch,
+        // which the chunk fit (bounded_prefill.fit) already counts.
         t.q = try buffer.createBuffer(ctx, rows * hd * 2);
         t.acc = try buffer.createBuffer(ctx, rows * hd * 4);
         t.state = try buffer.createBuffer(ctx, rows * 2 * 4);
@@ -1502,6 +1508,16 @@ pub const ForwardGemma = struct {
     /// layer L's cache rows [0, base + T), in tiles of at most
     /// `tiled_max_keys` keys: f16 GEMMs with f32 accumulation and an online
     /// softmax (the Qwen engine's f32BlasAttention).
+    ///
+    /// Ordering: the kernels (`cmd.dispatch`) and the hipBLAS/cuBLAS GEMMs
+    /// (`shim.cuda_cublas_hgemm_strided_batched`) run in program order on one
+    /// stream. `cmd.dispatch` launches at once on the command's stream
+    /// (command.zig `dispatch` -> the shim's `cuda_dispatch`, which calls
+    /// hipModuleLaunchKernel / cuLaunchKernel on `cmd->stream`); every command
+    /// takes the context's only stream (`cuda_begin_command`); and the shim
+    /// binds the BLAS handle to that stream when it creates the context
+    /// (`hipblasSetStream` / `cublasSetStream`, the only calls that set it).
+    /// `cmd` must come from `self.ctx`, whose handle the GEMMs use.
     fn tiledAttention(self: *ForwardGemma, cmd: *command.CudaCommand, L: u32, T: u32, base: u32, b: *BatchScratch) !void {
         const d = self.d;
         const g = self.geom[L];

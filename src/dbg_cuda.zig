@@ -2684,6 +2684,12 @@ fn contextTraceMode(allocator: std.mem.Allocator, ids_arg: []const u8, ngen: u32
     if (slot) try fwd.allocSlots(1, max_ctx);
     const logits = try allocator.alloc(f32, fwd.vocab());
     defer allocator.free(logits);
+    // Token ids index the logits (scores) and the embedding table: refuse any
+    // outside the vocabulary before running.
+    for ([_][]const u32{ ids, forced orelse &.{} }) |list| for (list) |t| if (t >= fwd.vocab()) {
+        std.debug.print("CTXTRACE token {d} is outside the vocabulary of {d}\n", .{ t, fwd.vocab() });
+        return error.TokenOutOfVocabulary;
+    };
     const dump = host_io.getenv("CTXTRACE_LOGITS");
     var timer = try host_io.Timer.start();
     var tok: u32 = switch (fwd) {

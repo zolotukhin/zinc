@@ -1899,6 +1899,11 @@ test "Gemma long prompts prefill in chunks with key-tiled global attention" {
     // the whole-prompt paths keep a score per key in shared memory or grow
     // with the square of the prompt. Global layers then attend over the cache
     // in key tiles; the chunk's own K/V are in the cache before they do.
+    // These are source checks: both attention paths are GPU kernels and
+    // hipBLAS GEMMs, which this suite cannot run without a GPU, so their
+    // behaviour is checked on the node instead (logit hashes against main
+    // below the threshold, tools/validate_rocm_* against CPU references,
+    // and NLL parity past it).
     const gemma = @embedFile("compute/forward_cuda_gemma.zig");
     try expectContains(gemma, "if (tokens.len > self.long_prefill_min) return self.prefillLong(tokens);");
     // Shorter prompts whose chunks could not hold their keys take it too.
