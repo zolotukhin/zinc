@@ -252,6 +252,12 @@ pub const Model = struct {
 
     /// Look up a tensor by its exact GGUF name (e.g. `"blk.3.attn_q.weight"`).
     /// @returns A pointer to the loaded tensor, or null if absent.
+    /// Bytes of the weights on the device, as `inspectModel` reports them
+    /// before loading (the memory estimate's input).
+    pub fn deviceWeightBytes(self: *const Model) !u64 {
+        return residentWeightBytes(self.gguf_file.tensors.items, self.placement, self.config.architecture == .inkling2_loop or self.placement.host_embeddings);
+    }
+
     pub fn get(self: *const Model, name: []const u8) ?*const LoadedTensor {
         return self.tensor_map.get(name);
     }

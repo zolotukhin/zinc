@@ -29,6 +29,7 @@ const loader = @import("../model/loader_cuda.zig");
 const memory_plan = @import("../gpu/memory_plan.zig");
 const bounded_prefill = @import("bounded_prefill.zig");
 const kv_storage = @import("kv_storage.zig");
+const native_memory_estimate = @import("../gpu/native_memory_estimate.zig");
 const rocm_memory_chunk = 224;
 
 const log = std.log.scoped(.cuda_fwd_gemma);
@@ -852,8 +853,17 @@ pub const ForwardGemma = struct {
         const split_g16 = global_group > 8;
         const split_ok = (global_group <= 8 and hd_full <= 512) or (global_group <= 16 and hd_full <= 256);
         // Only the split-key kernels read a Q8 cache in decode, and Muse
-        // Glimmer (trained to 131,072 positions) never needs one.
-        const requested_kv = try kv_storage.Format.resolve(host_io.getenv("ZINC_KV_CACHE"), is_rocm, max_ctx);
+        // Glimmer (trained to 131,072 positions) never needs one. Past
+        // 131,072 positions Q8 is the default only where F32 cannot fit the
+        // card (native_memory_estimate.gemmaKeepsF32): Gemma 4 26B-A4B keeps
+        // F32 at 262,144 on a 32 GB card, the 31B takes Q8.
+        const kv_env = host_io.getenv("ZINC_KV_CACHE");
+        var requested_kv = try kv_storage.Format.resolve(kv_env, is_rocm, max_ctx);
+        if (requested_kv == .q8 and kv_env == null) {
+            const plain = swaRingFor(d.sliding_window, max_ctx, envFlag("ZINC_GEMMA_SWA_RING", true), false);
+            if (native_memory_estimate.gemmaKeepsF32(try model.deviceWeightBytes(), kvCacheBytes(geom, .f32, plain, max_ctx), shim.cuda_total_memory(ctx)))
+                requested_kv = .f32;
+        }
         const global_kv: kv_storage.Format = if (split_ok and !d.is_muse and hd_full % 32 == 0) requested_kv else .f32;
         if (requested_kv != global_kv) log.info("Gemma engine: this model keeps F32 K/V on every layer", .{});
         const q8 = global_kv == .q8;
@@ -4966,6 +4976,25 @@ test "Gemma 4 31B's cache at 262,144 positions: Q8 globals and a 1,024-row ring"
     // Ten global layers in Q8: 11.25 GiB. Fifty rings: 1.5625 GiB plain, 3.125 mirrored.
     try std.testing.expectEqual(gib * 45 / 4 + gib * 25 / 16, kvCacheBytes(&geom, .q8, .{ .ring = 1024, .mirror = false }, 262144));
     try std.testing.expectEqual(gib * 45 / 4 + gib * 25 / 8, kvCacheBytes(&geom, .q8, .{ .ring = 1024, .mirror = true }, 262144));
+}
+
+test "past 131,072 positions Gemma 4 takes Q8 only where its F32 cache does not fit the card" {
+    const r9700: u64 = 34_208_743_424;
+    const plain: SwaRing = .{ .ring = 1024, .mirror = false };
+    var g31: [60]LayerGeom = undefined;
+    for (&g31, 0..) |*g, i| {
+        const global = i % 6 == 5;
+        g.* = .{ .is_swa = !global, .head_dim = if (global) 512 else 256, .n_kv_head = if (global) 4 else 16, .q_dim = 0, .kv_dim = if (global) 2048 else 4096, .rope_dim = 0 };
+    }
+    var g26: [30]LayerGeom = undefined;
+    for (&g26, 0..) |*g, i| {
+        const global = i % 6 == 5;
+        g.* = .{ .is_swa = !global, .head_dim = if (global) 512 else 256, .n_kv_head = if (global) 2 else 8, .q_dim = 0, .kv_dim = if (global) 1024 else 2048, .rope_dim = 0 };
+    }
+    // The 26B's F32 cache at 262,144 (10.4 GiB) fits beside its weights, as on main.
+    try std.testing.expect(native_memory_estimate.gemmaKeepsF32(16_868_236_288, kvCacheBytes(&g26, .f32, plain, 262144), r9700));
+    // The 31B's (41.6 GiB) does not: it takes Q8.
+    try std.testing.expect(!native_memory_estimate.gemmaKeepsF32(18_307_897_584, kvCacheBytes(&g31, .f32, plain, 262144), r9700));
 }
 
 /// The sliding-window ring for a context of `max_ctx` positions: a ring of

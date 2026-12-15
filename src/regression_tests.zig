@@ -1921,7 +1921,10 @@ test "Gemma global layers keep Q8 K/V past 131,072 positions on ROCm" {
     // (trained to 131,072 positions) keeps F32.
     const gemma = @embedFile("compute/forward_cuda_gemma.zig");
     const kernels = @embedFile("shaders/cuda/kernels.cu");
-    try expectContains(gemma, "kv_storage.Format.resolve(host_io.getenv(\"ZINC_KV_CACHE\"), is_rocm, max_ctx)");
+    try expectContains(gemma, "kv_storage.Format.resolve(kv_env, is_rocm, max_ctx)");
+    // Unless named, Q8 only where the F32 cache does not fit the card: never
+    // by the memory free, and never where main's F32 cache runs.
+    try expectContains(gemma, "if (native_memory_estimate.gemmaKeepsF32(try model.deviceWeightBytes(), kvCacheBytes(geom, .f32, plain, max_ctx), shim.cuda_total_memory(ctx)))");
     try expectContains(gemma, "if (split_ok and !d.is_muse and hd_full % 32 == 0) requested_kv else .f32");
     try expectContains(gemma, "return !self.geom[L].is_swa and (seq_len > self.split_min or self.global_kv == .q8);");
     // Writers produce the F32 row in staging, then quantize it into the cache.
