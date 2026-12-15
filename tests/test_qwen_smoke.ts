@@ -8,8 +8,11 @@ export type SmokeCase = {
   label: string;
   modelPath: string;
   prompt: string;
-  expectedFirstToken: number;
+  /** Omitted when the run's numerics may legitimately differ. */
+  expectedFirstToken?: number;
   expectedTextSubstrings: string[];
+  /** Added to the engine's environment for this case. */
+  env?: Record<string, string>;
 };
 
 function assert(condition: unknown, message: string): asserts condition {
@@ -131,7 +134,7 @@ async function runCli(
     ],
     stdout: 'pipe',
     stderr: 'pipe',
-    env: process.env,
+    env: { ...process.env, ...smokeCase.env },
   });
 
   const killer = setTimeout(() => proc.kill(), timeoutMs);
@@ -147,11 +150,12 @@ async function runCli(
   }
 }
 
+/** Runs one smoke case and returns its first generated token. */
 export async function runSmokeCase(
   binary: string,
   smokeCase: SmokeCase,
   timeoutMs: number,
-): Promise<void> {
+): Promise<number> {
   const deadline = Date.now() + timeoutMs;
   let result = await runCli(binary, smokeCase, timeoutMs);
   while (
@@ -171,7 +175,7 @@ export async function runSmokeCase(
 
     const firstToken = parseFirstToken(output);
     assert(
-      firstToken === smokeCase.expectedFirstToken,
+      smokeCase.expectedFirstToken === undefined || firstToken === smokeCase.expectedFirstToken,
       `${smokeCase.label} first token mismatch: expected ${smokeCase.expectedFirstToken}, got ${firstToken}\n${output.slice(0, 6000)}`,
     );
 
@@ -181,6 +185,7 @@ export async function runSmokeCase(
     }
 
     console.log(`  PASS: ${smokeCase.label} → token ${firstToken}, text='${text.slice(0, 80)}'`);
+    return firstToken;
   }
 }
 
