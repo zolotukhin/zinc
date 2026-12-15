@@ -807,6 +807,9 @@ pub const ServeEngine = struct {
                     var k: usize = 0;
                     while (k < np) : (k += 1) {
                         if (self.requestCancelled(req.id)) {
+                            // The handler that cancelled has set write_failed and only
+                            // drains, and this prefill publishes no tokens, so no
+                            // partial reply reaches a client.
                             log.info("request {d} cancelled during prefill at token {d}/{d}", .{ req.id, k, np });
                             self.finishSlot(slot_id);
                             break;

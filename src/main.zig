@@ -3750,7 +3750,8 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
     };
     while (true) {
         const ch = ctx.engine.nextChunkTimed(&chan, &buf, std.time.ns_per_s);
-        if (ch.n == 0 and !ch.finished) {
+        // An empty chunk is drained, so a failed one is also finished.
+        if (ch.n == 0 and !ch.finished and !ch.failed) {
             if (!write_failed and !@TypeOf(progress).poll(&progress)) {
                 write_failed = true;
                 ctx.engine.cancel(&chan);
