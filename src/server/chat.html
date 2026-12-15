@@ -2342,6 +2342,14 @@
         );
       }
 
+      // How the server ended a reply, from a choice: a streamed chunk's or a
+      // whole reply's. Null until a chunk carries finish_reason. A loop the
+      // server cut is "stop" with zinc_finish_detail beside it.
+      function choiceFinish(choice) {
+        if (!choice?.finish_reason) return null;
+        return { reason: choice.finish_reason, detail: choice.zinc_finish_detail || '' };
+      }
+
       function completionNotice(state) {
         let hasAnswer = !!state.hasAnswer;
         if (state.errorMessage) {
@@ -2447,10 +2455,11 @@
         let body = await r.json();
         let choice = body?.choices?.[0];
         let content = choice?.message?.content || '';
+        let finish = choiceFinish(choice);
         return {
           content: stripTrailingArtifacts(stripInlineTransportArtifacts(content)),
-          finishReason: choice?.finish_reason || 'stop',
-          finishDetail: choice?.zinc_finish_detail || '',
+          finishReason: finish?.reason || 'stop',
+          finishDetail: finish?.detail || '',
           mtp: normalizeMtpResult(body.mtp),
           contextTokens: reportedContextTokens(body.usage),
         };
@@ -4013,9 +4022,10 @@
                   break stream;
                 }
                 let choice = event.choices?.[0];
-                if (choice?.finish_reason) {
-                  finishReason = choice.finish_reason;
-                  finishDetail = choice.zinc_finish_detail || '';
+                let finish = choiceFinish(choice);
+                if (finish) {
+                  finishReason = finish.reason;
+                  finishDetail = finish.detail;
                   sawFinishReason = true;
                 }
                 let c = choice?.delta?.content;

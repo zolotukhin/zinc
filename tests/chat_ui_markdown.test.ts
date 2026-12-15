@@ -55,6 +55,7 @@ type ChatUiApi = {
     isThinking: boolean;
     suppressedReasoning?: boolean;
   };
+  choiceFinish: (choice: unknown) => { reason: string; detail: string } | null;
   completionNotice: (state: {
     hasAnswer: boolean;
     finishReason: string;
@@ -141,7 +142,7 @@ function loadChatUiApi(): ChatUiApi {
     'navigator',
     'hljs',
     'alert',
-    `${match[1]}\nreturn { md, renderReasoning, stripInlineTransportArtifacts, findInlineStopArtifactStart, hasInlineStopArtifact, findRestartedAnswerStart, historyTransportContent, chatMaxTokens, assistantHtmlFromRaw, assistantLiveHtmlFromRaw, reasoningIsLowSignal, reasoningDuplicatesAnswer, normalizeDisplayView, completionNotice, requestMessagesFromHistory, splitDisplayContent, findUnexpectedThinkingTailStart, startsWithLeakedReasoning };`,
+    `${match[1]}\nreturn { md, renderReasoning, stripInlineTransportArtifacts, findInlineStopArtifactStart, hasInlineStopArtifact, findRestartedAnswerStart, historyTransportContent, chatMaxTokens, assistantHtmlFromRaw, assistantLiveHtmlFromRaw, reasoningIsLowSignal, reasoningDuplicatesAnswer, normalizeDisplayView, completionNotice, choiceFinish, requestMessagesFromHistory, splitDisplayContent, findUnexpectedThinkingTailStart, startsWithLeakedReasoning };`,
   );
 
   return factory(
@@ -781,6 +782,49 @@ test('completionNotice names a loop the server ended', () => {
     hadOutput: true,
   });
   expect(clean).toBeNull();
+});
+
+test("a streamed loop cut reaches the notice: the server's finish chunk to completionNotice", () => {
+  const { choiceFinish, completionNotice } = loadChatUiApi();
+  // Chunks as the Vulkan server streams them: content, then the finish chunk.
+  const events = [
+    'data: {"id":"chatcmpl-zinc","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"The line. "},"finish_reason":null}]}',
+    'data: {"id":"chatcmpl-zinc","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop","zinc_finish_detail":"answer_loop"}],"usage":{"prompt_tokens":51,"completion_tokens":380,"total_tokens":431}}',
+  ];
+  let finishReason = '';
+  let finishDetail = '';
+  for (const line of events) {
+    const finish = choiceFinish(JSON.parse(line.slice('data: '.length)).choices?.[0]);
+    if (finish) {
+      finishReason = finish.reason;
+      finishDetail = finish.detail;
+    }
+  }
+  expect(finishReason).toBe('stop');
+  expect(finishDetail).toBe('answer_loop');
+  const notice = completionNotice({
+    hasAnswer: true,
+    finishReason,
+    finishDetail,
+    errorMessage: '',
+    missingFinishReason: false,
+    showReasoning: false,
+    hadOutput: true,
+  });
+  expect(notice?.title).toBe('Stopped: answer loop');
+  // A whole reply carries it the same way; a reply without it is a plain stop.
+  expect(
+    choiceFinish({
+      message: { content: '' },
+      finish_reason: 'stop',
+      zinc_finish_detail: 'reasoning_loop',
+    }),
+  ).toEqual({
+    reason: 'stop',
+    detail: 'reasoning_loop',
+  });
+  expect(choiceFinish({ finish_reason: 'stop' })).toEqual({ reason: 'stop', detail: '' });
+  expect(choiceFinish({ delta: { content: 'x' }, finish_reason: null })).toBeNull();
 });
 
 test('completionNotice reports suppressed reasoning without a final answer', () => {
