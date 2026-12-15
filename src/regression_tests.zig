@@ -1894,6 +1894,25 @@ test "Gemma sliding layers address their KV ring on every path" {
     }
 }
 
+test "Gemma long prompts prefill in chunks with key-tiled global attention" {
+    // Past long_prefill_min tokens every Gemma/Muse prompt prefills in chunks:
+    // the whole-prompt paths keep a score per key in shared memory or grow
+    // with the square of the prompt. Global layers then attend over the cache
+    // in key tiles; the chunk's own K/V are in the cache before they do.
+    // These are source checks: both attention paths are GPU kernels and
+    // hipBLAS GEMMs, which this suite cannot run without a GPU, so their
+    // behaviour is checked on the node instead (logit hashes against main
+    // below the threshold, tools/validate_rocm_* against CPU references,
+    // and NLL parity past it).
+    const gemma = @embedFile("compute/forward_cuda_gemma.zig");
+    try expectContains(gemma, "if (tokens.len > self.long_prefill_min) return self.prefillLong(tokens);");
+    // Shorter prompts whose chunks could not hold their keys take it too.
+    try expectContains(gemma, "if (chunked and !self.chunkedAttentionFits(@intCast(tokens.len))) return self.prefillLong(tokens);");
+    try expectContains(gemma, "envU32(\"ZINC_GEMMA_LONG_PREFILL_MIN\", if (d.is_muse) muse_long_prefill_min else split_min_default)");
+    try expectContains(gemma, "if (chunked and self.long_prefill and ring == 0 and !g.is_swa) {\n            try self.tiledAttention(&cmd, L, T, base_position, b);");
+    try expectContains(gemma, "bounded_prefill.fit(self, @min(@as(u32, @intCast(tokens.len)), self.long_prefill_chunk), ensureLongBatch)");
+}
+
 test "Gemma 4 26B-A4B MoE catalog entry has correct download URL with UD prefix" {
     const src = @embedFile("model/catalog.zig");
     // The Unsloth Dynamic quantization uses UD- prefix in filenames

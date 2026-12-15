@@ -98,6 +98,31 @@ const GemmaKvRingStorePush = extern struct { kv_dim: u32, rows: u32, first: u32,
 const GemmaSplitPush = extern struct { head_dim: u32, n_heads: u32, n_kv_heads: u32, seq_len: u32, slot_ctx: u32, scale_bits: u32, chunk: u32, splits: u32 };
 /// Split-key decode: the most partials per query head (gemma_attention_split_combine).
 const split_max: u32 = 256;
+/// Key-tiled attention (q8_attention_* and f32_attention_prepare_kv_f16 in kernels.cu).
+const Q8BlasPush = extern struct { hd: u32, heads: u32, kv_heads: u32, rows: u32, scale: u32, sink: u32, base: u32, start: u32, keys: u32 };
+/// Keys per tile of the key-tiled prefill attention.
+const tiled_max_keys: u32 = 1024;
+
+/// Scratch for key-tiled prefill attention over `capacity` query rows: f16
+/// queries, f32 accumulators and running max/sum, one tile's f32 scores and
+/// f16 probabilities, and one tile's f16 K and V.
+const TiledAttentionScratch = struct {
+    capacity: u32 = 0,
+    q: CudaBuffer = std.mem.zeroes(CudaBuffer),
+    acc: CudaBuffer = std.mem.zeroes(CudaBuffer),
+    state: CudaBuffer = std.mem.zeroes(CudaBuffer),
+    scores: CudaBuffer = std.mem.zeroes(CudaBuffer),
+    probabilities: CudaBuffer = std.mem.zeroes(CudaBuffer),
+    k: CudaBuffer = std.mem.zeroes(CudaBuffer),
+    v: CudaBuffer = std.mem.zeroes(CudaBuffer),
+    /// One NaN per query head: no attention sink.
+    sinks: CudaBuffer = std.mem.zeroes(CudaBuffer),
+
+    fn deinit(self: *TiledAttentionScratch) void {
+        inline for (.{ &self.q, &self.acc, &self.state, &self.scores, &self.probabilities, &self.k, &self.v, &self.sinks }) |b| buffer.freeBuffer(b);
+        self.* = .{};
+    }
+};
 const MuseAttnSoftmaxPush = extern struct { seq_len: u32, stride: u32, n_heads: u32, scale_bits: u32 };
 const KvF16Push = extern struct { N: u32, offset: u32 };
 const SwigluPush = extern struct { N: u32 };
@@ -274,6 +299,10 @@ const Pipelines = struct {
     gemma_attention_split_seq: CudaPipeline,
     gemma_attention_split_combine: CudaPipeline,
     gemma_attention_split_combine_seq: CudaPipeline,
+    tiled_prepare_q: CudaPipeline,
+    tiled_prepare_kv: CudaPipeline,
+    tiled_softmax: CudaPipeline,
+    tiled_finish: CudaPipeline,
     geglu: CudaPipeline,
     swiglu: CudaPipeline,
     sigmoid_mul: CudaPipeline,
@@ -547,6 +576,19 @@ pub const ForwardGemma = struct {
     /// Split-key partials: rows x n_head x split_max x (head_dim + 2) floats.
     split_part: ?CudaBuffer = null,
     split_part_rows: u32 = 0,
+    /// Prompts longer than this prefill in chunks of at most
+    /// `long_prefill_chunk` tokens, whatever the model (the whole-prompt
+    /// paths keep a score per key in shared memory or scale with the square
+    /// of the prompt). Global layers then attend with key-tiled hipBLAS
+    /// GEMMs, sliding layers with the per-sequence kernels. Gemma's
+    /// whole-prompt path stays faster up to 16,384 tokens; Muse's is not past
+    /// 4,096 (`muse_long_prefill_min`).
+    /// ZINC_GEMMA_LONG_PREFILL_MIN and ZINC_GEMMA_LONG_PREFILL_CHUNK override.
+    long_prefill_min: u32 = split_min_default,
+    long_prefill_chunk: u32 = 2048,
+    /// Set while a long prefill runs.
+    long_prefill: bool = false,
+    tiled: ?TiledAttentionScratch = null,
 
     // Slot-based KV for continuous decode, initialized by allocSlotKv.
     // One slot aliases kv_k/kv_v; multiple slots use independent allocations.
@@ -796,6 +838,11 @@ pub const ForwardGemma = struct {
         pipes.gemma_attention_split_seq = try init_guard.createPipeline(src.ptr, if (split_g16) "gemma_attention_split_g16_seq" else "gemma_attention_split_g8_seq");
         pipes.gemma_attention_split_combine = try init_guard.createPipeline(src.ptr, "gemma_attention_split_combine");
         pipes.gemma_attention_split_combine_seq = try init_guard.createPipeline(src.ptr, "gemma_attention_split_combine_seq");
+        // Key-tiled prefill attention for long prompts' global layers.
+        pipes.tiled_prepare_q = try init_guard.createPipeline(src.ptr, "q8_attention_prepare_q_f16");
+        pipes.tiled_prepare_kv = try init_guard.createPipeline(src.ptr, "f32_attention_prepare_kv_f16");
+        pipes.tiled_softmax = try init_guard.createPipeline(src.ptr, "q8_attention_softmax_f16");
+        pipes.tiled_finish = try init_guard.createPipeline(src.ptr, "q8_attention_finish");
         pipes.geglu = try init_guard.createPipeline(src.ptr, "geglu");
         pipes.swiglu = try init_guard.createPipeline(src.ptr, "swiglu");
         pipes.sigmoid_mul = try init_guard.createPipeline(src.ptr, "sigmoid_mul");
@@ -1069,6 +1116,8 @@ pub const ForwardGemma = struct {
         // An override may only lower the threshold: past 16,384 keys the
         // per-head kernels' scores no longer fit their shared memory.
         self.split_min = if (split_ok) @min(envU32("ZINC_GEMMA_SPLIT_MIN", split_min_default), split_min_default) else std.math.maxInt(u32);
+        self.long_prefill_min = envU32("ZINC_GEMMA_LONG_PREFILL_MIN", if (d.is_muse) muse_long_prefill_min else split_min_default);
+        self.long_prefill_chunk = @max(@as(u32, 32), envU32("ZINC_GEMMA_LONG_PREFILL_CHUNK", 2048));
         if (max_ctx > self.split_min) {
             self.split_part = try init_guard.createBuffer(self.splitPartBytes(1));
             self.split_part_rows = 1;
@@ -1090,6 +1139,7 @@ pub const ForwardGemma = struct {
         for (self.kv_v) |*b| buffer.freeBuffer(b);
         if (self.prefill_attn_scores) |*b| buffer.freeBuffer(b);
         if (self.split_part) |*b| buffer.freeBuffer(b);
+        if (self.tiled) |*t| t.deinit();
         a.free(self.kv_k);
         a.free(self.kv_v);
         a.free(self.geom);
@@ -1207,6 +1257,24 @@ pub const ForwardGemma = struct {
     fn attnSpan(self: *const ForwardGemma, L: u32, seq_len: u32) u32 {
         const w: u32 = if (self.geom[L].is_swa) self.d.sliding_window else 0;
         return if (w != 0) @min(seq_len, w) else seq_len;
+    }
+
+    /// Whether the chunked prefill's per-row attention keeps every layer's
+    /// scores over `seq_len` keys in shared memory. Past that only key-tiled
+    /// attention (`prefillLong`) runs.
+    fn chunkedAttentionFits(self: *const ForwardGemma, seq_len: u32) bool {
+        const f4 = @sizeOf(f32);
+        // prefillBatchedRange sets use_attn_v2 when it runs; read it as it will.
+        const v2 = attnV2FromEnv();
+        for (self.geom, 0..) |g, li| {
+            const pipe = if (v2 and g.head_dim <= 512)
+                &self.pipes.gemma_attention_batched_seq_v2
+            else
+                &self.pipes.gemma_attention_batched_seq;
+            const shared = self.attnSpan(@intCast(li), seq_len) * f4;
+            if (shared + shim.cuda_pipeline_shared_mem(pipe.handle) > shim.cuda_max_shared_mem_per_block(self.ctx)) return false;
+        }
+        return true;
     }
 
     /// Dequantize one embedding row using the architecture's input convention.
@@ -1340,6 +1408,7 @@ pub const ForwardGemma = struct {
             }
             return self.decodeStep(tokens[tokens.len - 1], @intCast(tokens.len - 1), true);
         }
+        if (tokens.len > self.long_prefill_min) return self.prefillLong(tokens);
         // Use the absolute-position chunked path when the model needs a smaller
         // scratch allocation. Allocate and retry before writing any KV.
         const constrained = self.model.placement.host_embeddings;
@@ -1349,6 +1418,9 @@ pub const ForwardGemma = struct {
         const requested = bounded_prefill.limit(@intCast(limit), host_io.getenv("ZINC_PREFILL_CHUNK"));
         const capacity = try bounded_prefill.fit(self, requested, ensureBatch);
         const chunked = capacity < tokens.len;
+        // Chunks attend to the whole cache so far, which this path's kernel
+        // holds in shared memory: near 16K keys only key tiles fit.
+        if (chunked and !self.chunkedAttentionFits(@intCast(tokens.len))) return self.prefillLong(tokens);
         if (chunked) log.info("Gemma prefill scratch: {d} tokens per chunk for {d} prompt tokens", .{ capacity, tokens.len });
         var start: usize = 0;
         var next: u32 = 0;
@@ -1358,6 +1430,116 @@ pub const ForwardGemma = struct {
             start = end;
         }
         return next;
+    }
+
+    /// A prompt longer than `long_prefill_min`: chunks of at most
+    /// `long_prefill_chunk` tokens (fewer when the scratch does not fit), each
+    /// attending to the cache written so far. See `long_prefill_min`.
+    fn prefillLong(self: *ForwardGemma, tokens: []const u32) !u32 {
+        const capacity = try bounded_prefill.fit(self, @min(@as(u32, @intCast(tokens.len)), self.long_prefill_chunk), ensureLongBatch);
+        log.info("Gemma long prefill: {d} tokens per chunk for {d} prompt tokens", .{ capacity, tokens.len });
+        self.long_prefill = true;
+        defer self.long_prefill = false;
+        var start: usize = 0;
+        var next: u32 = 0;
+        while (start < tokens.len) {
+            const end = @min(tokens.len, start + capacity);
+            next = try self.prefillBatchedRange(tokens[start..end], @intCast(start), true, end == tokens.len);
+            start = end;
+        }
+        return next;
+    }
+
+    /// Batch scratch and key-tiled attention scratch for a long-prefill chunk
+    /// of T tokens. On failure both are released, so a smaller retry starts
+    /// from free memory.
+    fn ensureLongBatch(self: *ForwardGemma, T: u32) !void {
+        self.ensureTiled(T) catch |err| {
+            self.freeBatch();
+            return err;
+        };
+        _ = self.ensureBatch(T) catch |err| {
+            self.waitPending();
+            if (self.tiled) |*t| t.deinit();
+            self.tiled = null;
+            return err;
+        };
+    }
+
+    fn ensureTiled(self: *ForwardGemma, T: u32) !void {
+        if (self.tiled) |t| if (t.capacity >= T) return;
+        self.waitPending();
+        if (self.tiled) |*old| old.deinit();
+        self.tiled = null;
+        const d = self.d;
+        const ctx = self.ctx;
+        // Sized for the widest layer without a window.
+        var hd: usize = 1;
+        var kv_heads: usize = 1;
+        for (self.geom) |g| if (!g.is_swa) {
+            hd = @max(hd, g.head_dim);
+            kv_heads = @max(kv_heads, g.n_kv_head);
+        };
+        const rows = @as(usize, d.n_head) * T;
+        var t = TiledAttentionScratch{ .capacity = T };
+        errdefer t.deinit();
+        // Scores, probabilities and the K/V tile are sized for a full tile of
+        // `tiled_max_keys` keys rather than the first chunk's: every later
+        // chunk of a long prompt attends to at least that many keys, so they
+        // reach it anyway, and this is allocated once per chunk size. At
+        // T = 1,024 on Gemma 4 31B they are 200 MiB of the chunk's scratch,
+        // which the chunk fit (bounded_prefill.fit) already counts.
+        t.q = try buffer.createBuffer(ctx, rows * hd * 2);
+        t.acc = try buffer.createBuffer(ctx, rows * hd * 4);
+        t.state = try buffer.createBuffer(ctx, rows * 2 * 4);
+        t.scores = try buffer.createBuffer(ctx, rows * tiled_max_keys * 4);
+        t.probabilities = try buffer.createBuffer(ctx, rows * tiled_max_keys * 2);
+        t.k = try buffer.createBuffer(ctx, kv_heads * tiled_max_keys * hd * 2);
+        t.v = try buffer.createBuffer(ctx, kv_heads * tiled_max_keys * hd * 2);
+        t.sinks = try buffer.createBuffer(ctx, @as(usize, d.n_head) * 4);
+        const nan = try self.allocator.alloc(f32, d.n_head);
+        defer self.allocator.free(nan);
+        @memset(nan, std.math.nan(f32));
+        buffer.upload(ctx, &t.sinks, std.mem.sliceAsBytes(nan));
+        self.tiled = t;
+    }
+
+    /// Causal attention of T query rows at positions [base, base + T) over
+    /// layer L's cache rows [0, base + T), in tiles of at most
+    /// `tiled_max_keys` keys: f16 GEMMs with f32 accumulation and an online
+    /// softmax (the Qwen engine's f32BlasAttention).
+    ///
+    /// Ordering: the kernels (`cmd.dispatch`) and the hipBLAS/cuBLAS GEMMs
+    /// (`shim.cuda_cublas_hgemm_strided_batched`) run in program order on one
+    /// stream. `cmd.dispatch` launches at once on the command's stream
+    /// (command.zig `dispatch` -> the shim's `cuda_dispatch`, which calls
+    /// hipModuleLaunchKernel / cuLaunchKernel on `cmd->stream`); every command
+    /// takes the context's only stream (`cuda_begin_command`); and the shim
+    /// binds the BLAS handle to that stream when it creates the context
+    /// (`hipblasSetStream` / `cublasSetStream`, the only calls that set it).
+    /// `cmd` must come from `self.ctx`, whose handle the GEMMs use.
+    fn tiledAttention(self: *ForwardGemma, cmd: *command.CudaCommand, L: u32, T: u32, base: u32, b: *BatchScratch) !void {
+        const d = self.d;
+        const g = self.geom[L];
+        const s = if (self.tiled) |*t| t else return error.TiledAttentionNotAllocated;
+        if (s.capacity < T) return error.TiledAttentionNotAllocated;
+        const total = base + T;
+        // Equal key tiles: 1500 keys run as 2 x 768, not 1024 + a mostly masked 1024.
+        const keys = @min(tiled_max_keys, ceilDiv(ceilDiv(total, ceilDiv(total, tiled_max_keys)), 64) * 64);
+        var push = Q8BlasPush{ .hd = g.head_dim, .heads = d.n_head, .kv_heads = g.n_kv_head, .rows = T, .scale = if (d.attn_scale != 0) @bitCast(d.attn_scale) else 0, .sink = 0, .base = base, .start = 0, .keys = keys };
+        const n = d.n_head * T * g.head_dim;
+        cmd.dispatch(&self.pipes.tiled_prepare_q, .{ ceilDiv(n, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &s.q, &s.acc, &s.state }, &push, @sizeOf(Q8BlasPush), 0);
+        const rows = (d.n_head / g.n_kv_head) * T; // query rows per KV head
+        const q_stride: i64 = @as(i64, rows) * g.head_dim;
+        const kv_stride: i64 = @as(i64, keys) * g.head_dim;
+        const score_stride: i64 = @as(i64, rows) * keys;
+        while (push.start < total) : (push.start += keys) {
+            cmd.dispatch(&self.pipes.tiled_prepare_kv, .{ ceilDiv(g.n_kv_head * keys * g.head_dim, 1024), 1, 1 }, .{ 256, 1, 1 }, &.{ &self.kv_k[L], &self.kv_v[L], &s.k, &s.v }, &push, @sizeOf(Q8BlasPush), 0);
+            shim.cuda_cublas_hgemm_strided_batched(self.ctx, 1, 0, keys, rows, g.head_dim, s.k.handle, 0, g.head_dim, kv_stride, s.q.handle, 0, g.head_dim, q_stride, s.scores.handle, 0, keys, score_stride, g.n_kv_head, 0);
+            cmd.dispatch(&self.pipes.tiled_softmax, .{ d.n_head, T, 1 }, .{ 256, 1, 1 }, &.{ &s.scores, &s.acc, &s.state, &s.probabilities }, &push, @sizeOf(Q8BlasPush), 0);
+            shim.cuda_cublas_hgemm_strided_batched(self.ctx, 0, 0, g.head_dim, rows, keys, s.v.handle, 0, g.head_dim, kv_stride, s.probabilities.handle, 0, keys, score_stride, s.acc.handle, 0, g.head_dim, q_stride, g.n_kv_head, 1);
+        }
+        cmd.dispatch(&self.pipes.tiled_finish, .{ ceilDiv(n, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &s.acc, &s.state, &s.sinks, &b.attn_out }, &push, @sizeOf(Q8BlasPush), 0);
     }
 
     fn prefillBatchedRange(self: *ForwardGemma, tokens: []const u32, base_position: u32, chunked: bool, last_chunk: bool) !u32 {
@@ -1450,12 +1632,7 @@ pub const ForwardGemma = struct {
         // DEFAULT-ON (opt out ZINC_ATTN_V2=0/off/false/no): coalesced warp-per-key
         // prefill attention — validated token-identical to the naive kernel + ~+8%
         // gemma-26b prefill on the 5090 (softmax was 271ms/28% of prefill).
-        self.use_attn_v2 = blk: {
-            if (host_io.getenv("ZINC_ATTN_V2")) |e| break :blk !(std.mem.eql(u8, e, "0") or
-                std.ascii.eqlIgnoreCase(e, "off") or std.ascii.eqlIgnoreCase(e, "false") or
-                std.ascii.eqlIgnoreCase(e, "no"));
-            break :blk true;
-        };
+        self.use_attn_v2 = attnV2FromEnv();
         self.use_tc_experts = moeTcDefaultOn();
         self.tc_experts_forced = moeTcForced();
         if (is_rocm) self.moe_tc_min_t = 16;
@@ -2071,7 +2248,9 @@ pub const ForwardGemma = struct {
             .scale_bits = if (d.attn_scale != 0) @bitCast(d.attn_scale) else 0,
             .window = window,
         };
-        if (chunked) {
+        if (chunked and self.long_prefill and ring == 0 and !g.is_swa) {
+            try self.tiledAttention(&cmd, L, T, base_position, b);
+        } else if (chunked) {
             // Treat query rows as a batch of positions in the same cache. This
             // existing kernel keeps causal/SWA limits absolute and launches all
             // queries together; one launch per row made 8K prefill time out.
@@ -4606,6 +4785,19 @@ test "batched decode past split_min gets a partial row per sequence" {
     while (b <= n_slots) : (b += 1) try std.testing.expect(splitRows(split_min_default, 32768, b) <= allocated);
     // Without split-key decode (split_ok false) nothing is allocated.
     try std.testing.expectEqual(@as(u32, 0), splitRows(std.math.maxInt(u32), 262144, n_slots));
+}
+
+/// Muse prompts longer than this prefill in chunks (`long_prefill_min`). On
+/// the R9700, Muse Glimmer 30B's whole-prompt path prefills 8,192 tokens at
+/// 194 tok/s and 16,000 at 81; in 2,048-token chunks, at 557 and 524.
+const muse_long_prefill_min: u32 = 4096;
+
+/// ZINC_ATTN_V2 (default on; 0/off/false/no turn it off): the coalesced
+/// warp-per-key prefill attention kernels.
+fn attnV2FromEnv() bool {
+    const e = host_io.getenv("ZINC_ATTN_V2") orelse return true;
+    return !(std.mem.eql(u8, e, "0") or std.ascii.eqlIgnoreCase(e, "off") or
+        std.ascii.eqlIgnoreCase(e, "false") or std.ascii.eqlIgnoreCase(e, "no"));
 }
 
 const SplitPlan = struct { chunk: u32, splits: u32 };
