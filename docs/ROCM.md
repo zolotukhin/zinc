@@ -393,11 +393,11 @@ server's prompt rate from 3,418 to 3,704 tokens/s at 4K, from 2,763 to 3,115 at
 from 853 to 946 at 32K and from 710 to 811 at 65K. The scan, which holds each
 state column in two lanes' registers, then took the 9B from 3,721 to 4,233 at
 4K, from 3,127 to 3,480 at 32K and from 2,613 to 2,875 at 65K, and Qwen 3.6
-27B from 1,110 to 1,262, from 949 to 1,055 and from 812 to 887. Measured before
-the scan, the projections that add into the residual, with the overlapped tail,
-took the 9B from 3,714 to 3,782 at 4K, from 3,126 to 3,162 at 32K and from
-2,627 to 2,675 at 65K, and Qwen 3.6 27B from 1,112 to 1,125, from 950 to 956 and
-from 812 to 819.
+27B from 1,110 to 1,262, from 949 to 1,055 and from 812 to 887. After the scan,
+the projections that add into the residual, with the overlapped tail, took the
+9B from 4,232 to 4,316 at 4K, from 3,481 to 3,530 at 32K and from 2,887 to 2,931
+at 65K. Measured before the scan, they took Qwen 3.6 27B from 1,112 to 1,125,
+from 950 to 956 and from 812 to 819.
 
 - [Agent context validation](ROCM_AGENT_CONTEXT.md) covers bounded prefill,
   long prompts, recovery and repository-task limits. Keep tool outputs and
