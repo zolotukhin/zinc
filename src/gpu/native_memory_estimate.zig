@@ -7,6 +7,7 @@ const ModelConfig = @import("../model/config.zig").ModelConfig;
 const kv_storage = @import("../compute/kv_storage.zig");
 const memory_plan = @import("memory_plan.zig");
 const config_mod = @import("../model/config.zig");
+const inkling = @import("../model/inkling.zig");
 
 /// Placement for the reduced-memory ROCm path. The caller supplies a nonzero
 /// budget on eligible RDNA4 devices. Full-vocabulary output weights stay on
@@ -197,6 +198,41 @@ pub fn fitContext(config: ModelConfig, weights: u64, ceiling: u32, slots: u32, h
     return null;
 }
 
+/// Inkling 2 Mini's ROCm engine (forward_inkling.zig) beyond its weights and
+/// what grows with the context: the 64-row prompt scratch, verification
+/// buffers, kernels and the HIP runtime's own. Measured on the R9700 as
+/// 0.53 GiB (the peak across three 258K-token prompts at 262,144 tokens, less
+/// the resident weights and inkling.Layout.contextBytes) and rounded up. The
+/// engine allocates nearly everything at load, so that peak was only 11 MiB
+/// above its idle footprint. The optional DSpark drafter
+/// (ZINC_INKLING_DRAFT_MODEL) is not planned here: it adds its weights and
+/// one full-context F16 cache, about 1.7 GiB at 262,144 tokens, which the
+/// R9700 holds beside the default.
+pub const inkling_runtime_bytes: u64 = 640 * 1024 * 1024;
+
+/// Inkling 2 Mini's memory at `context` tokens: its F16 caches as KV, the
+/// prompt-attention partials as scratch, and inkling_runtime_bytes.
+pub fn inklingEstimate(layout: inkling.Layout, weights: u64, context: u32) !Estimate {
+    if (context == 0) return error.InvalidModelDimensions;
+    const kv_bytes = layout.cacheBytes(context);
+    const scratch_bytes = layout.promptPartialBytes(context);
+    const total = try std.math.add(u64, weights, try std.math.add(u64, kv_bytes, try std.math.add(u64, scratch_bytes, inkling_runtime_bytes)));
+    return .{ .weights_bytes = weights, .kv_bytes = kv_bytes, .recurrent_bytes = 0, .scratch_bytes = scratch_bytes, .runtime_reserve_bytes = inkling_runtime_bytes, .estimated_total_bytes = total, .context_length = context, .slots = 1 };
+}
+
+/// The largest Inkling context, `ceiling` or a multiple of fit_granule below
+/// it, whose inklingEstimate leaves fit_headroom_bytes of `device_bytes`
+/// free; null when not even fit_granule tokens do.
+pub fn fitInklingContext(layout: inkling.Layout, weights: u64, ceiling: u32, device_bytes: u64) !?u32 {
+    var context = ceiling;
+    while (context >= fit_granule) {
+        const planned = try inklingEstimate(layout, weights, context);
+        if (planned.estimated_total_bytes <= device_bytes -| fit_headroom_bytes) return context;
+        context = if (context % fit_granule != 0) context / fit_granule * fit_granule else context - fit_granule;
+    }
+    return null;
+}
+
 fn mul(values: []const u64) !u64 {
     var product: u64 = 1;
     for (values) |value| product = try std.math.mul(u64, product, value);
@@ -363,4 +399,35 @@ test "context fitting tries the ceiling, then 4,096-token steps, and skips unmod
     qwen4.architecture = .qwen4;
     try std.testing.expectEqual(@as(?Fit, null), try fitContext(qwen4, 1000, 262144, 1, false, null, true, r9700_bytes));
     try std.testing.expectError(error.InvalidKvCacheFormat, fitContext(nine, 1000, 262144, 1, false, "q4", true, r9700_bytes));
+}
+
+test "Inkling's context fits by its caches and prompt partials" {
+    const gib: u64 = 1024 * 1024 * 1024;
+    var layout: inkling.Layout = undefined;
+    layout.layers = 24;
+    layout.core_start = 6;
+    layout.core_end = 18;
+    layout.passes = 3;
+    layout.heads = 24;
+    layout.kv_heads = 8;
+    layout.head_dim = 128;
+    layout.window = 1024;
+    layout.sliding = @splat(true);
+    for ([_]u32{ 5, 11, 17, 23 }) |global| layout.sliding[global] = false;
+    const weights = 13 * gib;
+    const full = try inklingEstimate(layout, weights, 262144);
+    try std.testing.expectEqual(layout.cacheBytes(262144), full.kv_bytes);
+    try std.testing.expectEqual(layout.promptPartialBytes(262144), full.scratch_bytes);
+    try std.testing.expectEqual(weights + layout.contextBytes(262144) + inkling_runtime_bytes, full.estimated_total_bytes);
+    // A 32 GB card keeps the whole default; 1 GiB less than that plan
+    // takes the next step down.
+    try std.testing.expectEqual(@as(?u32, 262144), try fitInklingContext(layout, weights, 262144, full.estimated_total_bytes + fit_headroom_bytes));
+    try std.testing.expectEqual(@as(?u32, 258048), try fitInklingContext(layout, weights, 262144, full.estimated_total_bytes + fit_headroom_bytes - 1));
+    try std.testing.expectEqual(@as(?u32, null), try fitInklingContext(layout, weights, 262144, weights + fit_headroom_bytes));
+    const at_4k = try inklingEstimate(layout, weights, 4096);
+    try std.testing.expectEqual(@as(?u32, 4096), try fitInklingContext(layout, weights, 262144, at_4k.estimated_total_bytes + fit_headroom_bytes));
+    // The RX 9070 XT reports 16,304 MiB; with about the Q4_0 checkpoint's 13.89 GiB
+    // of resident weights it plans the 4,096 tokens tested on it.
+    const q4_0_weights: u64 = 14_914_000_000;
+    try std.testing.expectEqual(@as(?u32, 4096), try fitInklingContext(layout, q4_0_weights, 262144, 16304 * 1024 * 1024));
 }

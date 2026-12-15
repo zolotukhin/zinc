@@ -24,9 +24,9 @@ const threads = 64;
 const conv_prefill_channels = 8;
 const mini_width = 2304;
 const q8_block_bytes = 36;
-const prefill_panel = 64;
+const prefill_panel = inkling.prefill_panel;
 const max_prefill_batch = 2 * prefill_panel;
-const attn_tile = 128;
+const attn_tile = inkling.attention_tile;
 const logit_partials = 128;
 const verify_rows = 8;
 const graph_buckets = 1 + @as(usize, std.math.log2_int_ceil(u32, inkling.max_context / attn_tile));
@@ -365,7 +365,9 @@ const Scratch = struct {
             .gate = q,
             .k_taps = @as(usize, batch) * d.kv_heads * d.taps * 4,
             .v_taps = @as(usize, batch) * d.kv_heads * d.taps * 4,
-            .attn_partial = @as(usize, prefill_panel) * d.heads * groups(max_ctx, attn_tile) * (d.head_dim + 2) * 4,
+            // One panel's partials across the context, which the default's
+            // fit counts with the caches (inkling.Layout.contextBytes).
+            .attn_partial = @as(usize, @intCast(d.promptPartialBytes(max_ctx))),
             .attention = q,
             .attn_raw = h,
             .attn_hidden = h,
@@ -502,8 +504,7 @@ pub const ForwardInkling = struct {
         const kv = d.kv_heads * d.head_dim;
         for (visits, 0..) |*visit, i| {
             visit.index = @intCast(i);
-            const is_local = d.sliding[d.physicalLayer(@intCast(i))];
-            visit.capacity = if (is_local) @min(max_ctx, d.window + prefill_panel - 1) else max_ctx;
+            visit.capacity = d.visitCapacity(@intCast(i), max_ctx);
             const bytes = @as(usize, visit.capacity) * kv * @sizeOf(f16);
             visit.k = try buffer.createBuffer(model.ctx, bytes);
             visit.v = try buffer.createBuffer(model.ctx, bytes);

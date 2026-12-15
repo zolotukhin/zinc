@@ -34,8 +34,8 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
     const context_option = switch (backend) {
         .rocm =>
         \\  -c, --context <size>     Context tokens per slot (default: 2048; 0 = default)
-        \\                           Managed Qwen 3.5-3.8 and Qwen4 default to 262144 tokens
-        \\                           and Inkling to 4096; Qwen 3.5-3.8 fit it to the card
+        \\                           Managed Qwen 3.5-3.8, Qwen4 and Inkling default to 262144
+        \\                           tokens; Qwen 3.5-3.8 and Inkling fit it to the card
         \\
         ,
         .cuda, .level_zero => "  -c, --context <size>     Context tokens per slot (default: 2048; 0 also uses 2048)\n",
@@ -183,13 +183,13 @@ test "context and slot defaults match the models each backend runs" {
     const inkling = catalog.find("inkling-2-mini-q4-0").?.*;
     // The numbers in the help are the catalog's native defaults.
     try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(qwen4, .rocm));
-    try std.testing.expectEqual(@as(?u32, 4096), catalog.nativeDefaultContext(inkling, .rocm));
+    try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(inkling, .rocm));
     try std.testing.expectEqual(@as(u32, 4096), @import("model/inkling.zig").default_context_length);
 
     const rocm = render(.rocm, false);
     try std.testing.expect(contains(rocm, "Context tokens per slot (default: 2048; 0 = default)\n"));
-    try std.testing.expect(contains(rocm, "Managed Qwen 3.5-3.8 and Qwen4 default to 262144 tokens\n"));
-    try std.testing.expect(contains(rocm, "and Inkling to 4096; Qwen 3.5-3.8 fit it to the card\n"));
+    try std.testing.expect(contains(rocm, "Managed Qwen 3.5-3.8, Qwen4 and Inkling default to 262144\n"));
+    try std.testing.expect(contains(rocm, "tokens; Qwen 3.5-3.8 and Inkling fit it to the card\n"));
     try std.testing.expect(contains(rocm, "Gemma MoE and Inkling use one slot; Qwen 3.5-3.8 use one\n"));
     try std.testing.expect(contains(rocm, "past 131072 tokens unless given more, each then F32;\n"));
     for ([_][]const u8{ "qwen35-9b-q4k-m", "qwen36-27b-q4k-m", "qwen38-27b-q4k-m" }) |id|

@@ -481,6 +481,8 @@ pub const ModelInspection = struct {
     config: ModelConfig,
     weights_bytes: u64,
     placement: RocmWeightPlacement,
+    /// Inkling 2 Mini's layout, which sizes its context (inkling.Layout.contextBytes).
+    inkling: ?inkling.Layout = null,
 };
 
 fn modelPlacement(file: *const gguf.GGUFFile, config: ModelConfig, file_size: u64, rocm_budget: u64) RocmWeightPlacement {
@@ -537,6 +539,7 @@ pub fn inspectModel(path: []const u8, allocator: std.mem.Allocator, rocm_budget:
         .config = config,
         .placement = placement,
         .weights_bytes = try residentWeightBytes(gf.tensors.items, placement, config.architecture == .inkling2_loop or placement.host_embeddings),
+        .inkling = if (config.architecture == .inkling2_loop) try inkling.Layout.read(&gf) else null,
     };
 }
 

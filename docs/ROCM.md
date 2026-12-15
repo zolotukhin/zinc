@@ -83,9 +83,10 @@ the best visible native device.
 
 Use the [shared server recipe](RUNNING_ZINC.md#start-the-api) with an explicit
 context and `--parallel 1` initially. Most ROCm models default to **2,048 tokens
-per slot**, even with `-c 0`. Managed Qwen 3.5, 3.6 and 3.8 and Qwen4 35B-A3B
-default to 262,144 tokens, and managed Inkling to 4,096; Qwen 3.5-3.8 lower
-theirs to what fits the card ([native context](ROCM_NATIVE_CONTEXT.md#qwen-35-36-and-38-the-262144-token-default)).
+per slot**, even with `-c 0`. Managed Qwen 3.5, 3.6 and 3.8, Qwen4 35B-A3B and
+Inkling default to 262,144 tokens. Qwen 3.5-3.8 and Inkling lower theirs to
+what fits the card, Inkling to no less than 4,096 ([Qwen](ROCM_NATIVE_CONTEXT.md#qwen-35-36-and-38-the-262144-token-default),
+[Inkling](ROCM_NATIVE_CONTEXT.md#inkling-2-mini-the-262144-token-default)).
 Inkling and Gemma 4 26B-A4B use one slot. So does Qwen4 unless `--parallel`
 asks for 2 to 8 ([serving](#qwen4-35b-a3b)), and Qwen 3.5-3.8 past 131,072
 tokens unless it asks for more.
