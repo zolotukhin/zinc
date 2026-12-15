@@ -907,8 +907,13 @@ test "Gemma 4's prefill plan: the chunk, the mirror, whole prompts to 8,192 toke
     try std.testing.expectEqual(GemmaPrefillPlan{ .chunk = 512, .mirror = false, .whole_max = 642, .weight_cache_bytes = 0 }, try gemmaPrefillPlan(g31, w31, 69632, 1, .f32, false, r9700_bytes, m31, 16384, 0));
     try std.testing.expectEqual(GemmaPrefillPlan{ .chunk = 2048, .mirror = false, .whole_max = 1265, .weight_cache_bytes = 0 }, try gemmaPrefillPlan(g31, w31, 61440, 1, .f32, false, r9700_bytes, m31, 16384, 0));
     try std.testing.expect((try gemmaPrefillPlan(g31, w31, 8192, 1, .f32, false, r9700_bytes, m31, 16384, 0)).mirror);
-    // With Q8 at 262,144 nothing is left beside the minimum chunk.
+    // With Q8 at 262,144 nothing is left beside the minimum chunk. Its fitted
+    // Q8 default of 253,952 also takes the minimum chunk and no mirror; the
+    // whole-prompt limit goes unused there, a Q8 cache chunking every prompt.
     try std.testing.expectEqual(GemmaPrefillPlan{ .chunk = 256, .mirror = false, .whole_max = 0, .weight_cache_bytes = 0 }, try gemmaPrefillPlan(g31, w31, 262144, 1, .q8, false, r9700_bytes, m31, 16384, 0));
+    const q8_default = try gemmaPrefillPlan(g31, w31, 253952, 1, .q8, false, r9700_bytes, m31, 16384, 0);
+    try std.testing.expectEqual(@as(u32, 256), q8_default.chunk);
+    try std.testing.expect(!q8_default.mirror);
     // The same inputs give the same plan: nothing else is read.
     for (0..3) |_| try std.testing.expectEqual(p262, try gemmaPrefillPlan(g26, w26, 262144, 1, .f32, false, r9700_bytes, m26, 16384, want));
     // Without the sliding-window layout nothing is modelled: main's chunk and

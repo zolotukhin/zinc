@@ -35,10 +35,10 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
     const context_option = switch (backend) {
         .rocm =>
         \\  -c, --context <size>     Context tokens per slot (default: 2048; 0 = default)
-        \\                           Managed Qwen 3.5-3.8, Qwen4, Inkling and Gemma 4 26B default
-        \\                           to 262144 tokens, Gemma 4 31B and Muse Glimmer to 131072;
+        \\                           Managed Qwen 3.5-3.8, Qwen4, Inkling and Gemma 4 default
+        \\                           to 262144 tokens, Muse Glimmer to 131072;
         \\                           Qwen 3.5-3.8, Inkling and Gemma 4 fit it to the card
-        \\                           (Gemma 4 with F32 K/V: the 31B takes 69632 on a 32 GB card)
+        \\                           (Gemma 4 31B with Q8 K/V: 253952 on a 32 GB card)
         \\
         ,
         .cuda, .level_zero => "  -c, --context <size>     Context tokens per slot (default: 2048; 0 also uses 2048)\n",
@@ -196,11 +196,11 @@ test "context and slot defaults match the models each backend runs" {
 
     const rocm = render(.rocm, false);
     try std.testing.expect(contains(rocm, "Context tokens per slot (default: 2048; 0 = default)\n"));
-    try std.testing.expect(contains(rocm, "Managed Qwen 3.5-3.8, Qwen4, Inkling and Gemma 4 26B default\n"));
-    try std.testing.expect(contains(rocm, "to 262144 tokens, Gemma 4 31B and Muse Glimmer to 131072;\n"));
+    try std.testing.expect(contains(rocm, "Managed Qwen 3.5-3.8, Qwen4, Inkling and Gemma 4 default\n"));
+    try std.testing.expect(contains(rocm, "to 262144 tokens, Muse Glimmer to 131072;\n"));
     try std.testing.expect(contains(rocm, "Qwen 3.5-3.8, Inkling and Gemma 4 fit it to the card\n"));
-    try std.testing.expect(contains(rocm, "(Gemma 4 with F32 K/V: the 31B takes 69632 on a 32 GB card)\n"));
-    try std.testing.expectEqual(@as(?u32, 131072), catalog.nativeDefaultContext(catalog.find("gemma4-31b-q4k-m").?.*, .rocm));
+    try std.testing.expect(contains(rocm, "(Gemma 4 31B with Q8 K/V: 253952 on a 32 GB card)\n"));
+    try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(catalog.find("gemma4-31b-q4k-m").?.*, .rocm));
     try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(catalog.find("gemma4-26b-a4b-q4k-m").?.*, .rocm));
     try std.testing.expect(contains(rocm, "Muse uses one at its long default; with --parallel,\n"));
     try std.testing.expect(contains(rocm, "Request slots (default: 4, or as many as fit); supported\n"));

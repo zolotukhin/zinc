@@ -4,11 +4,12 @@ On ROCm, Gemma 4 31B and Gemma 4 26B-A4B run up to their trained **262,144
 tokens** with `-c`, and managed Muse Glimmer 30B defaults to its trained
 **131,072**. Muse is never extended past its trained length.
 
-Managed Gemma 4 defaults to the most F32 K/V holds, one slot fitted to the
-card, so default output is the F32 path's, bit for bit: the 26B from 262,144
-tokens, the 31B from 131,072. On a 32 GB card the 26B keeps 262,144 and the
-31B 69,632. With `-c` up to 262,144 the 31B takes the Q8 cache; so does the
-26B on a card its F32 cache does not fit.
+Managed Gemma 4 defaults to one slot from 262,144 tokens, fitted to the card.
+The 26B's default keeps F32 K/V, the most F32 holds, so its output is the F32
+path's, bit for bit; with `-c` past that it takes the Q8 cache. The 31B's
+default takes Q8 past 131,072 tokens where F32 cannot fit, as `-c` does. On a
+32 GB card the 26B keeps 262,144 in F32 and the 31B 253,952 in Q8;
+`ZINC_KV_CACHE=f32` gives the 31B the most F32 holds, 69,632.
 
 - **Fitting.** ZINC models Gemma 4's memory from its layer layout and the
   runtime measured on the R9700 ([memory](#memory)). A `-c` whose weights and
@@ -17,8 +18,7 @@ tokens, the 31B from 131,072. On a 32 GB card the 26B keeps 262,144 and the
   estimate starts with a warning. On a 32 GB card the 26B holds 262,144 in F32
   with room to spare, and the 31B runs `-c 262144` in Q8 with that warning:
   about 0.8 GiB stays free. Gemma 4 31B at `-c 131072` is refused: F32 K/V on its global
-  layers needs 20 GiB there, so 69,632 is the most it holds below 131,072, and
-  its default is fitted to that.
+  layers needs 20 GiB there, so 69,632 is the most it holds below 131,072.
 - **Slots.** Gemma 4 26B-A4B serves one request slot. Gemma 4 31B serves one
   at its default and past 131,072 tokens unless `--parallel` asks for more; those slots keep F32
   K/V at the context that fits beside each other (two: 4,096 tokens each).
@@ -75,7 +75,8 @@ to every position.
   the 31B), so the longest whole prompt is planned from the estimate with 1 GiB
   of headroom, and no prompt up to the context fails to allocate. On a 32 GB
   card the 26B prefills whole prompts of up to 9,497 tokens at 131,072 and
-  5,711 at 262,144; the 31B up to 642 at its 69,632 default. Each chunk writes
+  5,711 at 262,144; the 31B up to 6,674 at 32,768 and 642 at 69,632 (F32).
+  Each chunk writes
   its K/V first. Global layers attend over
   the cache in key tiles of at most 1,024 with f16 hipBLAS GEMMs and an online
   softmax; sliding layers attend over the ring. Scratch is bounded by the
@@ -101,11 +102,11 @@ to every position.
 - If your prompts are mostly short, pass `-c 131072` to the 26B: it keeps
   every F16 copy there, and a 4K prompt prefills at about 4,400 tokens/s
   against 3,300 at the 262,144 default. Likewise `-c 32768` for the 31B: at
-  its 69,632 default any prompt over 642 tokens prefills in 512-token chunks,
-  about half the speed of one batch, and the sliding layers' mirror does not
-  fit, so decode runs at about 21 tokens/s. At 32,768 prompts up to 6,674
-  tokens are one batch and the mirror is kept: a 2K prompt prefills at about
-  1,000 tokens/s against 510, and decode runs at 24.6.
+  its default every prompt reads the Q8 cache in 256-token chunks and the
+  sliding layers' mirror does not fit, so prefill runs at about 400-470
+  tokens/s and decode at about 20. At 32,768 the cache is F32, prompts up to
+  6,674 tokens are one batch and the mirror is kept: a 2K prompt prefills at
+  about 1,000 tokens/s against 470, and decode runs at 24.6.
 - The chunk, the longest whole prompt and the F16 copies depend on the model,
   the context, the slot count, the K/V format and the card's total memory, not
   on the memory free when a prompt runs; only a failed allocation halves the
@@ -154,12 +155,16 @@ context.
 
 Gemma 4 31B:
 
-| Context          | 1,713 tokens | 4,080 tokens | 7,805 tokens | Decode after 2K |
-| ---------------- | -----------: | -----------: | -----------: | --------------: |
-| 32,768           |        1,015 |          937 | 450 (chunks) |            24.6 |
-| 49,152           |        1,016 | 468 (chunks) | 449 (chunks) |            24.6 |
-| 69,632 (default) | 512 (chunks) | 451 (chunks) | 435 (chunks) |            21.1 |
-| 262,144 (Q8)     | 474 (chunks) | 426 (chunks) | 405 (chunks) |            20.3 |
+| Context      | 1,713 tokens | 4,080 tokens | 7,805 tokens | Decode after 2K |
+| ------------ | -----------: | -----------: | -----------: | --------------: |
+| 32,768       |        1,015 |          937 | 450 (chunks) |            24.6 |
+| 49,152       |        1,016 | 468 (chunks) | 449 (chunks) |            24.6 |
+| 69,632 (F32) | 512 (chunks) | 451 (chunks) | 435 (chunks) |            21.1 |
+| 262,144 (Q8) | 474 (chunks) | 426 (chunks) | 405 (chunks) |            20.3 |
+
+At its 253,952 default (Q8) the 31B prefills a 4,014-token prompt at 427
+tokens/s and decodes at 20.3 after it, a 31,976-token prompt at 376 and 17.9,
+and a 124,248-token prompt at 315 and 12.7; the server held at most 30.7 GiB.
 
 The 31B's sliding-layer mirror fits at 49,152 tokens but not at 53,248; it is
 worth about 17% of its decode: at 49,152 with `ZINC_GEMMA_SWA_MIRROR=0` decode

@@ -84,19 +84,20 @@ the best visible native device.
 Use the [shared server recipe](RUNNING_ZINC.md#start-the-api) with an explicit
 context and `--parallel 1` initially. Most ROCm models default to **2,048 tokens
 per slot**, even with `-c 0`. Managed Qwen 3.5, 3.6 and 3.8, Qwen4 35B-A3B and
-Inkling default to 262,144 tokens, managed Gemma 4 26B-A4B to 262,144 and 31B to
-131,072 with F32 K/V, and managed Muse Glimmer 30B to its trained 131,072.
+Inkling default to 262,144 tokens, managed Gemma 4 26B-A4B to 262,144 with F32
+K/V, 31B to 262,144 with Q8 past 131,072 tokens where F32 cannot fit, and
+managed Muse Glimmer 30B to its trained 131,072.
 Qwen 3.5-3.8, Inkling and Gemma 4 lower theirs to what fits the card, Inkling to
 no less than 4,096 ([Qwen](ROCM_NATIVE_CONTEXT.md#qwen-35-36-and-38-the-262144-token-default),
 [Inkling](ROCM_NATIVE_CONTEXT.md#inkling-2-mini-the-262144-token-default));
-on a 32 GB card the Gemma 4 26B keeps 262,144 and the 31B 69,632.
+on a 32 GB card the Gemma 4 26B keeps 262,144 and the 31B 253,952.
 For mostly short prompts, `-c 131072` keeps the 26B's F16 weight copies: a 4K
 prompt prefills at about 4,400 tokens/s there against 3,300 at 262,144. At its
-69,632 default the 31B prefills any prompt over 642 tokens in 512-token chunks,
-about half the speed of one batch, and decodes at about 21 tokens/s, without
-the sliding layers' mirror. `-c 32768` prefills prompts up to 6,674 tokens
-whole and keeps the mirror: a 2K prompt prefills at about 1,000 tokens/s
-against 510, and decode runs at 24.6.
+default the 31B reads a Q8 cache and prefills every prompt in 256-token chunks,
+about 400-470 tokens/s, and decodes at about 20 tokens/s, without the sliding
+layers' mirror. `-c 32768` keeps F32 and the mirror and prefills prompts up to
+6,674 tokens whole: a 2K prompt prefills at about 1,000 tokens/s against 470,
+and decode runs at 24.6.
 Qwen 3.5-3.8, Inkling and Gemma 4 refuse a `-c` that does not fit, naming the
 largest that does.
 Past 131,072 tokens Gemma 4 keeps its global layers' K/V in Q8 where F32 would
