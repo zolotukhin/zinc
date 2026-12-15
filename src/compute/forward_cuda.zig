@@ -6842,6 +6842,44 @@ pub const ForwardCuda = struct {
         return true;
     }
 
+    /// The ROCm int8 WMMA GEMM for a weight type (dmmvIdx) and a token tile of
+    /// 16, 48, 64, 80 or 112 (prefill_policy.wmmaLaunches).
+    fn wmmaPipe(self: *ForwardCuda, idx: usize, tile: u32) *CudaPipeline {
+        return switch (tile) {
+            16 => switch (idx) {
+                0 => &self.pipes.gemm_q4k_wmma_i8_t16,
+                1 => &self.pipes.gemm_q5k_wmma_i8_t16,
+                2 => &self.pipes.gemm_q6k_wmma_i8_t16,
+                else => &self.pipes.gemm_q8_0_wmma_i8_t16,
+            },
+            48 => switch (idx) {
+                0 => if (prefillWmmaQ4DirectOn()) &self.pipes.gemm_q4k_wmma_i8_t48_direct else &self.pipes.gemm_q4k_wmma_i8_t48,
+                1 => &self.pipes.gemm_q5k_wmma_i8_t48,
+                2 => &self.pipes.gemm_q6k_wmma_i8_t48,
+                else => &self.pipes.gemm_q8_0_wmma_i8_t48,
+            },
+            64 => switch (idx) {
+                0 => &self.pipes.gemm_q4k_wmma_i8_t64,
+                1 => &self.pipes.gemm_q5k_wmma_i8_t64,
+                2 => &self.pipes.gemm_q6k_wmma_i8_t64,
+                else => &self.pipes.gemm_q8_0_wmma_i8_t64,
+            },
+            80 => switch (idx) {
+                0 => &self.pipes.gemm_q4k_wmma_i8_t80,
+                1 => &self.pipes.gemm_q5k_wmma_i8_t80,
+                2 => &self.pipes.gemm_q6k_wmma_i8_t80,
+                else => &self.pipes.gemm_q8_0_wmma_i8_t80,
+            },
+            112 => switch (idx) {
+                0 => &self.pipes.gemm_q4k_wmma_i8,
+                1 => &self.pipes.gemm_q5k_wmma_i8,
+                2 => &self.pipes.gemm_q6k_wmma_i8,
+                else => &self.pipes.gemm_q8_0_wmma_i8,
+            },
+            else => unreachable,
+        };
+    }
+
     fn gemmDispatchPrefillImpl(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, x: *const CudaBuffer, y: *const CudaBuffer, M: u32, K: u32, T: u32, reuse_q8: bool) void {
         // dmmvIdx files unknown types under Q4_K; BF16 has its own route.
         if (w.info.type_ == .bf16) return self.bf16ProjectionPrefill(cmd, w, x, y, M, K, T);
@@ -7081,75 +7119,16 @@ pub const ForwardCuda = struct {
                     }
                     const q8push = GemmPush{ .M = M, .K = K, .T = T, .q8_stride = K / 32 * 36 };
                     if (comptime is_rocm) {
-                        const tuned_tiles = prefillWmmaTilesOn();
-                        const use_t48 = tuned_tiles and T <= 48;
-                        const use_t64 = !use_t48 and tuned_tiles and T <= 64;
-                        const use_t80 = !use_t48 and !use_t64 and prefillWmmaT80On() and T <= 80;
-                        const qpipe = if (use_t48) switch (idx) {
-                            0 => if (prefillWmmaQ4DirectOn()) &self.pipes.gemm_q4k_wmma_i8_t48_direct else &self.pipes.gemm_q4k_wmma_i8_t48,
-                            1 => &self.pipes.gemm_q5k_wmma_i8_t48,
-                            2 => &self.pipes.gemm_q6k_wmma_i8_t48,
-                            else => &self.pipes.gemm_q8_0_wmma_i8_t48,
-                        } else if (use_t64) switch (idx) {
-                            0 => &self.pipes.gemm_q4k_wmma_i8_t64,
-                            1 => &self.pipes.gemm_q5k_wmma_i8_t64,
-                            2 => &self.pipes.gemm_q6k_wmma_i8_t64,
-                            else => &self.pipes.gemm_q8_0_wmma_i8_t64,
-                        } else if (use_t80) switch (idx) {
-                            0 => &self.pipes.gemm_q4k_wmma_i8_t80,
-                            1 => &self.pipes.gemm_q5k_wmma_i8_t80,
-                            2 => &self.pipes.gemm_q6k_wmma_i8_t80,
-                            else => &self.pipes.gemm_q8_0_wmma_i8_t80,
-                        } else switch (idx) {
-                            0 => &self.pipes.gemm_q4k_wmma_i8,
-                            1 => &self.pipes.gemm_q5k_wmma_i8,
-                            2 => &self.pipes.gemm_q6k_wmma_i8,
-                            else => &self.pipes.gemm_q8_0_wmma_i8,
-                        };
-                        const tail = T % 112;
                         // Long prompts usually end in a partial 112-column tile.
                         // Reuse the already-compiled short-prompt kernels for that
                         // remainder instead of making the generic seven-fragment
                         // kernel compute as many as 96 throwaway columns.
-                        const tail_tile: u32 = if (prefillWmmaTailOn() and tuned_tiles and
-                            !use_t48 and !use_t64 and !use_t80 and T > 112 and tail > 0)
-                            if (tail <= 16) 16 else if (tail <= 48) 48 else if (tail <= 64) 64 else if (tail <= 80 and prefillWmmaT80On()) 80 else 0
-                        else
-                            0;
-                        const use_specialized_tail = tail_tile != 0;
-                        const main_tiles = if (use_specialized_tail) T / 112 else ceilDiv(T, 112);
-                        cmd.dispatch(qpipe, .{ ceilDiv(M, 128), main_tiles, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, y }, &q8push, @sizeOf(GemmPush), 0);
-                        if (use_specialized_tail) {
-                            const tail_pipe = switch (tail_tile) {
-                                16 => switch (idx) {
-                                    0 => &self.pipes.gemm_q4k_wmma_i8_t16,
-                                    1 => &self.pipes.gemm_q5k_wmma_i8_t16,
-                                    2 => &self.pipes.gemm_q6k_wmma_i8_t16,
-                                    else => &self.pipes.gemm_q8_0_wmma_i8_t16,
-                                },
-                                48 => switch (idx) {
-                                    0 => if (prefillWmmaQ4DirectOn()) &self.pipes.gemm_q4k_wmma_i8_t48_direct else &self.pipes.gemm_q4k_wmma_i8_t48,
-                                    1 => &self.pipes.gemm_q5k_wmma_i8_t48,
-                                    2 => &self.pipes.gemm_q6k_wmma_i8_t48,
-                                    else => &self.pipes.gemm_q8_0_wmma_i8_t48,
-                                },
-                                64 => switch (idx) {
-                                    0 => &self.pipes.gemm_q4k_wmma_i8_t64,
-                                    1 => &self.pipes.gemm_q5k_wmma_i8_t64,
-                                    2 => &self.pipes.gemm_q6k_wmma_i8_t64,
-                                    else => &self.pipes.gemm_q8_0_wmma_i8_t64,
-                                },
-                                80 => switch (idx) {
-                                    0 => &self.pipes.gemm_q4k_wmma_i8_t80,
-                                    1 => &self.pipes.gemm_q5k_wmma_i8_t80,
-                                    2 => &self.pipes.gemm_q6k_wmma_i8_t80,
-                                    else => &self.pipes.gemm_q8_0_wmma_i8_t80,
-                                },
-                                else => unreachable,
-                            };
+                        const plan = prefill_policy.wmmaLaunches(T, .{ .tuned = prefillWmmaTilesOn(), .t80 = prefillWmmaT80On(), .tail = prefillWmmaTailOn() });
+                        cmd.dispatch(self.wmmaPipe(idx, plan.main.tile), .{ ceilDiv(M, 128), plan.main.tiles, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, y }, &q8push, @sizeOf(GemmPush), 0);
+                        if (plan.tail) |tail| {
                             var tail_push = q8push;
-                            tail_push.x_offset = (T - tail) * K * 4;
-                            cmd.dispatch(tail_pipe, .{ ceilDiv(M, 128), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, y }, &tail_push, @sizeOf(GemmPush), 0);
+                            tail_push.x_offset = tail.first * K * 4;
+                            cmd.dispatch(self.wmmaPipe(idx, tail.tile), .{ ceilDiv(M, 128), tail.tiles, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, y }, &tail_push, @sizeOf(GemmPush), 0);
                         }
                     } else {
                         cmd.dispatch(&self.pipes.gemm_q4k_dp4a, .{ ceilDiv(M, 64), ceilDiv(T, 64), 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, y }, &q8push, @sizeOf(GemmPush), 0);
@@ -7256,7 +7235,7 @@ pub const ForwardCuda = struct {
         scratch.act_f16 = try buffer.createBuffer(ctx, T * max_k * @sizeOf(u16));
         if (!self.model.placement.host_embeddings)
             scratch.w_f16 = try buffer.createBuffer(ctx, max_w * @sizeOf(u16));
-        scratch.act_q8 = try buffer.createBuffer(ctx, T * (@max(max_k, nu * d.n_ff) / 32) * 36);
+        scratch.act_q8 = try buffer.createBuffer(ctx, native_memory_estimate.actQ8Bytes(T, @max(max_k, nu * d.n_ff)));
         scratch.router_logits_e = try buffer.createBuffer(ctx, if (moe) T * d.n_experts * f4 else f4);
         scratch.router_table_e = try buffer.createBuffer(ctx, if (moe) T * 2 * nu * f4 else f4);
         scratch.gate_e = try buffer.createBuffer(ctx, e_gu);

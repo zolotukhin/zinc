@@ -9,6 +9,26 @@ const memory_plan = @import("memory_plan.zig");
 const config_mod = @import("../model/config.zig");
 const inkling = @import("../model/inkling.zig");
 
+/// Bytes after a ROCm batch's Q8_1 activation scratch that the int8 WMMA
+/// GEMMs (gemm_q4k/q5k/q6k_wmma_i8*) may read. The activations sit in
+/// [K/128][T] planes of 144-byte token rows, and a token tile stages its rows
+/// in whole 256-word rounds with no token check: at most 4,096 words (16,384
+/// bytes) from its first row, which is below T. So a read ends at most
+/// 16,384 - 144 bytes past the last plane's rows, for any T, K, tile or tile
+/// switch. Without this slack a scratch of exactly T rows faulted at some
+/// prompt lengths, when the read crossed into an unmapped 2 MiB granule (the
+/// Qwen 3.5 9B at 455, 1,972, 3,034 and 3,489 tokens). The staging stays
+/// unchecked on purpose: a per-word bound in the kernels cost 2.6-5.3% of the
+/// 9B's prompt rate. Only a tile's masked output columns read those words.
+pub const wmma_act_q8_slack: usize = 16 * 1024;
+
+/// A batch Q8_1 activation scratch: `tokens` rows of up to `k` values (36
+/// bytes per 32), plus wmma_act_q8_slack. Size every buffer the WMMA GEMMs
+/// read as act_q8 with this.
+pub fn actQ8Bytes(tokens: usize, k: usize) usize {
+    return tokens * (k / 32) * 36 + wmma_act_q8_slack;
+}
+
 /// Placement for the reduced-memory ROCm path. The caller supplies a nonzero
 /// budget on eligible RDNA4 devices. Full-vocabulary output weights stay on
 /// the device, so a checkpoint with tied embeddings uses ordinary placement.
@@ -117,7 +137,7 @@ fn gemmaBatchBytes(c: ModelConfig, context: u32, T: u64) !u64 {
     if (c.n_experts > 0) floats += (4 + nu) * n_embd + c.n_experts + 2 * nu + 5 * nu * c.intermediate_dim + nu * n_embd;
     var bytes = try mul(&.{ T, floats, 4 });
     bytes = try std.math.add(u64, bytes, try mul(&.{ T, @max(ff, @max(q_dim, n_embd)), 2 }));
-    bytes = try std.math.add(u64, bytes, try mul(&.{ T, @max(nu * c.intermediate_dim, @max(ff, @max(q_dim, n_embd))) / 32, 36 }));
+    bytes = try std.math.add(u64, bytes, try mul(&.{ T, @max(nu * c.intermediate_dim, @max(ff, @max(q_dim, n_embd))) / 32, 36 }) + wmma_act_q8_slack);
     bytes = try std.math.add(u64, bytes, try mul(&.{ c.n_heads, context, 6 }));
     if (c.n_experts > 0) bytes = try std.math.add(u64, bytes, memory_plan.densePrefillWeightScratchBytes(c.hidden_dim, @intCast(q_dim), @intCast(ff)));
     return bytes;
@@ -331,7 +351,7 @@ fn hybridScratchBytes(c: ModelConfig, T: u64, weight_staging: bool) !u64 {
     const floats = 4 * n_embd + 5 * q_dim + 2 * kv_dim + 2 * conv + 3 * d_inner + 2 * @as(u64, c.ssm_dt_rank) + 3 * max_ff;
     var bytes = try mul(&.{ T, floats, 4 });
     bytes = try std.math.add(u64, bytes, try mul(&.{ T, max_k, 2 })); // act_f16
-    bytes = try std.math.add(u64, bytes, try mul(&.{ T, @max(max_k, nu * n_ff) / 32, 36 })); // act_q8
+    bytes = try std.math.add(u64, bytes, try mul(&.{ T, @max(max_k, nu * n_ff) / 32, 36 }) + wmma_act_q8_slack); // act_q8
     if (weight_staging) {
         const max_w = try mul(&.{ @max(@max(conv, 2 * q_dim), n_ff), @max(n_embd, n_ff) });
         bytes = try std.math.add(u64, bytes, try mul(&.{ max_w, 2 }));

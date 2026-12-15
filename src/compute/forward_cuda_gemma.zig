@@ -3436,7 +3436,7 @@ pub const ForwardGemma = struct {
         // TC Q4_K GEMMs read A with K ∈ {n_embd (gate/up,Q/K/V), q_dim (O)};
         // size to the max of those and ff for headroom.
         batch.act_f16 = try buffer.createBuffer(ctx, @as(usize, T) * @max(ff, @max(d.q_dim_max, d.n_embd)) * @sizeOf(u16));
-        batch.act_q8 = try buffer.createBuffer(ctx, @as(usize, T) * (@max(d.n_experts_used * d.n_ff, @max(ff, @max(d.q_dim_max, d.n_embd))) / 32) * 36);
+        batch.act_q8 = try buffer.createBuffer(ctx, native_memory_estimate.actQ8Bytes(T, @max(d.n_experts_used * d.n_ff, @max(ff, @max(d.q_dim_max, d.n_embd)))));
         batch.attn_scores = try buffer.createBuffer(ctx, @as(usize, d.n_head) * self.max_ctx * f4);
         batch.attn_probs = try buffer.createBuffer(ctx, @as(usize, d.n_head) * self.max_ctx * @sizeOf(u16));
         // Largest dense Q4_K weight: gate/up (ff·n_embd), O (n_embd·q_dim),
