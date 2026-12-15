@@ -2692,11 +2692,28 @@ fn fittedServePlan(config: Config, cfg: @import("model/config.zig").ModelConfig,
     // already split from a fixed budget; Qwen4's memory is not modelled here
     // (native_memory_estimate.scratchModelled), so there is nothing to fit.
     if (plan.kv != null) return plan;
-    if (config.context_length == null) {
+    if (config.context_length == null)
         plan.context = fitDefaultContext(cfg, weights_bytes, reduced_memory, plan.context, plan.slots, kv_cache, device_bytes, inkling);
-        try checkSlotCount(cfg, weights_bytes, reduced_memory, plan.context, plan.slots, kv_cache, device_bytes);
-    } else try checkExplicitContext(cfg, weights_bytes, reduced_memory, plan.context, plan.slots, kv_cache, device_bytes, inkling);
+    if (!config.max_parallel_explicit)
+        plan.slots = fitSlotCount(cfg, weights_bytes, reduced_memory, plan.context, plan.slots, kv_cache, device_bytes);
+    if (config.context_length == null)
+        try checkSlotCount(cfg, weights_bytes, reduced_memory, plan.context, plan.slots, kv_cache, device_bytes)
+    else
+        try checkExplicitContext(cfg, weights_bytes, reduced_memory, plan.context, plan.slots, kv_cache, device_bytes, inkling);
     return plan;
+}
+
+/// The slots a server takes when `--parallel` was not given: `slots`, unless
+/// they cannot allocate `context` tokens each on this card (slotOverflow),
+/// then the most whose whole estimate fits, else one. Gemma 4 31B's four
+/// default slots of 2,048 tokens need 17 GiB of K/V beside 17 GiB of
+/// weights: two run on a 32 GB card. A count that allocates is kept, so no
+/// server that starts today changes; an asked-for count is refused instead
+/// (checkSlotCount, checkExplicitContext).
+fn fitSlotCount(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, host_embeddings: bool, context: u32, slots: u32, kv_cache: ?[]const u8, device_bytes: u64) u32 {
+    const over = slotOverflow(cfg, weights_bytes, host_embeddings, context, slots, kv_cache, device_bytes) orelse return slots;
+    log.info("{d} request slots of {d} tokens fit this card's {d} MiB ({d} by default); pass --parallel to choose", .{ over.most, context, device_bytes / (1024 * 1024), slots });
+    return over.most;
 }
 
 /// Bytes `slots` request slots of `context` tokens plan for, in the KV format
@@ -2728,9 +2745,10 @@ fn slotOverflow(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64
     return .{ .need = need, .most = most };
 }
 
-/// Refuse `slots` request slots whose fitted default context
-/// (fitDefaultContext: `native_fallback_context` when no 4,096-token step
-/// fits) cannot allocate (slotOverflow), naming the most that run.
+/// Refuse `slots` asked-for request slots (`--parallel`; fitSlotCount lowers
+/// a default count) whose fitted default context (fitDefaultContext:
+/// `native_fallback_context` when no 4,096-token step fits) cannot allocate
+/// (slotOverflow), naming the most that run.
 fn checkSlotCount(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, host_embeddings: bool, context: u32, slots: u32, kv_cache: ?[]const u8, device_bytes: u64) error{ContextDoesNotFit}!void {
     const over = slotOverflow(cfg, weights_bytes, host_embeddings, context, slots, kv_cache, device_bytes) orelse return;
     const mib = 1024 * 1024;
@@ -2968,6 +2986,29 @@ test "Gemma 4 26B-A4B keeps F32 past 131,072 tokens where it fits the card" {
     try std.testing.expectEqual(kv_storage_mod.Format.f32, fit.format);
     // On a 16 GB card F32 would not fit: Q8.
     try std.testing.expectEqual(kv_storage_mod.Format.q8, try planKvFormat(.{ .slots = 1, .context = 262144 }, cfg, weights, null, 16 * 1024 * 1024 * 1024));
+}
+
+test "without --parallel, Gemma 4 31B serves the most slots that fit; an asked-for count is refused" {
+    if (!gpu.is_rocm) return error.SkipZigTest;
+    const cfg = testGemma31Config();
+    const weights = 18_307_897_584;
+    const r9700 = 34_208_743_424;
+    // Four default slots of 2,048 tokens would not allocate: two run.
+    try std.testing.expectEqual(ServePlan{ .slots = 2, .context = 2048 }, try fittedServePlan(.{}, cfg, weights, false, 2048, null, r9700, null));
+    // -c 8192 without --parallel: one slot.
+    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 8192 }, try fittedServePlan(.{ .context_length = 8192 }, cfg, weights, false, 8192, null, r9700, null));
+    // Slots that allocate are kept, and so is one slot.
+    try std.testing.expectEqual(@as(u32, 2), fitSlotCount(cfg, weights, false, 4096, 2, null, r9700));
+    try std.testing.expectEqual(@as(u32, 1), fitSlotCount(cfg, weights, false, 262144, 1, null, r9700));
+    // --parallel 4 is the operator's: the plan keeps four slots, which the
+    // checks refuse (slotOverflow, explicitContextVerdict) naming what runs.
+    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 2048 }, try nativeServePlan(.{ .max_parallel = 4, .max_parallel_explicit = true }, cfg, false, 2048, null));
+    try std.testing.expect(slotOverflow(cfg, weights, false, 2048, 4, null, r9700) != null);
+    try std.testing.expect(explicitContextVerdict(cfg, weights, false, 8192, 4, null, r9700) == .refused);
+    // Without the layout nothing is modelled: the slots stay.
+    var unread = cfg;
+    unread.swa_layer_count = 0;
+    try std.testing.expectEqual(@as(u32, 4), fitSlotCount(unread, weights, false, 2048, 4, null, r9700));
 }
 
 test "parseArgs: --parallel marks the slot count as asked for" {
