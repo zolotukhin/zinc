@@ -820,6 +820,9 @@ const Pipelines = struct {
     f32_blas_prepare_q: CudaPipeline, // F32-cache BLAS prefill attention (f32BlasAttention)
     f32_blas_prepare_kv: CudaPipeline,
     f32_blas_softmax: CudaPipeline,
+    // ROCm gfx12 only (f32BlasAttention's fused key tiles); absent elsewhere.
+    f32_blas_prepare_kv_steps: CudaPipeline, // f32_blas_prepare_kv with K in the fused kernel's step order
+    f32_blas_qk_softmax: CudaPipeline, // one 1,024-key tile's QK GEMM and softmax in one kernel
     f32_blas_softmax_qsa: CudaPipeline,
 };
 
@@ -1680,6 +1683,14 @@ pub const ForwardCuda = struct {
     long_q8: bool = false,
     q8_attention: ?Q8AttentionScratch = null,
     f32_attention: ?Q8AttentionScratch = null,
+    /// f32BlasAttention runs a 1,024-key tile of at least 1,024 query rows
+    /// per KV head as f32_attention_qk_softmax_f16, bit for bit its GEMM and
+    /// softmax: set at init by checkFusedAttention, which compares the two on
+    /// this model's shapes. ZINC_F32_ATTN_FUSED=0 keeps the GEMM.
+    f32_attn_fused: bool = false,
+    /// Tiles f32BlasAttention has run fused; checkFusedAttention reads it to
+    /// confirm its fused pass took that path.
+    f32_attn_fused_tiles: u64 = 0,
     q8_attention_half: bool = false,
     q8_decode_v2_q4: bool = false,
     q8_decode_v2_q5: bool = false,
@@ -2405,6 +2416,14 @@ pub const ForwardCuda = struct {
         pipes.f32_blas_prepare_q = try init_guard.createPipeline(src.ptr, "q8_attention_prepare_q_f16");
         pipes.f32_blas_prepare_kv = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "f32_attention_prepare_kv_f16_q8kv" else "f32_attention_prepare_kv_f16");
         pipes.f32_blas_softmax = try init_guard.createPipeline(src.ptr, "q8_attention_softmax_f16");
+        if (comptime is_rocm and !is_level_zero) {
+            pipes.f32_blas_prepare_kv_steps = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "f32_attention_prepare_kv_f16_q8kv_steps" else "f32_attention_prepare_kv_f16_steps");
+            pipes.f32_blas_qk_softmax = try init_guard.createPipeline(src.ptr, "f32_attention_qk_softmax_f16");
+        } else {
+            // The kernels are gfx12 WMMA, not in the CUDA or Level Zero module.
+            pipes.f32_blas_prepare_kv_steps = .{ .handle = null, .max_threads = 0, .shared_mem = 0 };
+            pipes.f32_blas_qk_softmax = .{ .handle = null, .max_threads = 0, .shared_mem = 0 };
+        }
         pipes.f32_blas_softmax_qsa = try init_guard.createPipeline(src.ptr, "q8_attention_softmax_f16_qsa");
         pipes.q8_attention_finish = try init_guard.createPipeline(src.ptr, "q8_attention_finish");
         // Effort 28 4c: batched-decode GEMMs (weights read once over B rows).
@@ -2910,7 +2929,172 @@ pub const ForwardCuda = struct {
         init_guard.commit();
         if (self.q4 != null) self.initLmQ4();
         if (self.q4) |*state| state.startPrefault(allocator, model);
+        self.checkFusedAttention();
         return self;
+    }
+
+    /// Decide f32_attn_fused, and log the prefill attention path. The fused
+    /// kernel replays the start rule of the hipBLAS solution that the GEMM
+    /// path gets for these shapes, so this checks the two against each other
+    /// at init. It runs f32BlasAttention itself twice, GEMM path then fused,
+    /// on fixed pseudo-random queries and a cache in this model's KV format,
+    /// and compares the outputs word for word. That covers the same hipBLAS
+    /// call on the same handle, the prepare kernels and the P.V GEMM.
+    ///
+    /// The check takes the chunk lengths the dispatch can see: the smallest
+    /// fused one, 1,024 / G rounded up to 128, 1,024, 2,048, 3,072, 4,096 and
+    /// the configured chunk (a placement that fits a smaller chunk to memory
+    /// lands between them), each over at least two key tiles. Each context
+    /// ends 100 keys short of a tile, as most prompts do, so the last tile
+    /// also has keys past the context.
+    ///
+    /// It also takes the smallest fused length plus one and min(chunk, 4,096)
+    /// minus one, because hipBLAS can pick its solution, and with it the start
+    /// rule, by row-count class: under ROCm 7.2.4 the P.V GEMM of these shapes
+    /// follows the start rule a fused P.V would replay only when its G * T
+    /// rows are a multiple of 16. The lengths above are mostly multiples of
+    /// 128, so on their own they could match on that class and miss the odd
+    /// lengths a prompt's last chunk usually has. These two add row counts
+    /// that are not multiples of 16 at both ends of the range (4,095 * G is
+    /// not one for any G below 16).
+    ///
+    /// The handle's workspace does not vary with free VRAM. rocm_shim.c
+    /// creates it with hipblasCreate and never sets a workspace. These F16
+    /// GEMMs (K = 256) take a solution without split-K: hipBLASLt logged the
+    /// same solution index for this GEMM with 30 GiB free and with 48 MiB free
+    /// (ROCm 10.2, R9700). So the solution checked here is the one a later
+    /// prefill gets.
+    ///
+    /// Any allocation failure or mismatch keeps the GEMM path, with a log line
+    /// and never an error. Everything allocated here is freed before it
+    /// returns, so the lazy scratch allocation is unchanged. It holds the
+    /// attention scratch for the longest length, that length's F32 queries and
+    /// output, and a key/value cache of a few tiles: less than the first
+    /// prefill of that length, which holds the same scratch with its batch
+    /// buffers (queries and attention output among them, see ensureBatch). The
+    /// success log line gives the size.
+    fn checkFusedAttention(self: *ForwardCuda) void {
+        if (comptime !is_rocm or is_level_zero) return;
+        const d = self.d;
+        // prefillLayersBatched's two non-Qwen4 branches into f32BlasAttention:
+        // a long Q8 context by default, an F32 cache only when asked. (It sets
+        // use_cublas from cublasDefaultOn at each prefill.)
+        const blas = cublasDefaultOn() and (self.long_q8 or self.kv_format == .f32) and envFlag("ZINC_F32_ATTN_BLAS", self.long_q8);
+        if (self.q4 != null or !blas or d.head_dim != 256 or d.n_kv_head == 0 or d.n_head % d.n_kv_head != 0) return;
+        if (!envFlag("ZINC_F32_ATTN_FUSED", true)) {
+            log.info("prefill attention: GEMM + softmax per key tile (ZINC_F32_ATTN_FUSED=0)", .{});
+            return;
+        }
+        const had_scratch = self.f32_attention != null;
+        defer if (!had_scratch) {
+            if (self.f32_attention) |*scratch| scratch.deinit();
+            self.f32_attention = null;
+        };
+        const matched = self.fusedAttentionMatches() catch |err| {
+            self.f32_attn_fused = false;
+            log.warn("prefill attention: GEMM + softmax per key tile (the fused kernel's self-check could not run: {s})", .{@errorName(err)});
+            return;
+        };
+        self.f32_attn_fused = matched;
+    }
+
+    fn fusedAttentionMatches(self: *ForwardCuda) !bool {
+        const t0 = host_io.milliTimestamp();
+        const d = self.d;
+        const G = d.n_head / d.n_kv_head;
+        const chunk = @max(1, envU32("ZINC_PREFILL_CHUNK", native_memory_estimate.hybrid_prefill_chunk));
+        const t_min = @max(envU32("ZINC_F32_ATTN_BLAS_MIN_T", 64), ceilDiv(1024, G));
+        if (chunk < t_min) {
+            log.info("prefill attention: GEMM + softmax per key tile (the prefill chunk, {d} rows, is below the fused kernel's {d})", .{ chunk, t_min });
+            return false;
+        }
+        // Longest first: the scratch is allocated once.
+        var lengths_buf: [9]u32 = undefined;
+        var n_lengths: usize = 0;
+        for ([_]u32{ chunk, 4096, @min(chunk, 4096) - 1, 3072, 2048, 1024, ceilDiv(ceilDiv(1024, G), 128) * 128, t_min +| 1, t_min }) |t| {
+            if (t < t_min or t > chunk or std.mem.indexOfScalar(u32, lengths_buf[0..n_lengths], t) != null) continue;
+            lengths_buf[n_lengths] = t;
+            n_lengths += 1;
+        }
+        const lengths = lengths_buf[0..n_lengths];
+        std.mem.sort(u32, lengths, {}, std.sort.desc(u32));
+        const t_max = lengths[0];
+        // Each length ends a context of at least two 1,024-key tiles whose last
+        // is 100 keys short: still 1,024 keys a tile (f32BlasAttention's equal
+        // split rounds 1,024 * n - 100 tokens over n tiles up to 1,024).
+        const positions: usize = (ceilDiv(t_max, 1024) + 1) * 1024;
+        const out_words = @as(usize, t_max) * d.n_head * d.head_dim;
+        const kv_bytes = try self.kv_format.bytes(positions, d.kv_dim);
+
+        var q_src = try buffer.createBuffer(self.ctx, out_words * 4);
+        defer buffer.freeBuffer(&q_src);
+        var k_src = try buffer.createBuffer(self.ctx, kv_bytes);
+        defer buffer.freeBuffer(&k_src);
+        var v_src = try buffer.createBuffer(self.ctx, kv_bytes);
+        defer buffer.freeBuffer(&v_src);
+        var out = try buffer.createBuffer(self.ctx, out_words * 4);
+        defer buffer.freeBuffer(&out);
+
+        // Fixed pseudo-random inputs: queries in [-2, 2), keys and values in
+        // the cache's own format (Q8: scale 1/64, values -127..127).
+        var prng = std.Random.DefaultPrng.init(0x5eed_f00d);
+        const rnd = prng.random();
+        {
+            const host = try self.allocator.alloc(f32, out_words);
+            defer self.allocator.free(host);
+            for (host) |*x| x.* = rnd.float(f32) * 4.0 - 2.0;
+            buffer.upload(self.ctx, &q_src, std.mem.sliceAsBytes(host));
+            const kv_host = try self.allocator.alloc(u8, kv_bytes);
+            defer self.allocator.free(kv_host);
+            for ([_]*CudaBuffer{ &k_src, &v_src }) |dst| {
+                switch (self.kv_format) {
+                    .f32 => for (std.mem.bytesAsSlice(f32, kv_host)) |*x| {
+                        x.* = rnd.float(f32) * 4.0 - 2.0;
+                    },
+                    .q8 => {
+                        var i: usize = 0;
+                        while (i < kv_host.len) : (i += 36) {
+                            std.mem.writeInt(u32, kv_host[i..][0..4], @bitCast(@as(f32, 1.0 / 64.0)), .little);
+                            for (kv_host[i + 4 .. i + 36]) |*b| b.* = @bitCast(@as(i8, @intCast(rnd.intRangeAtMost(i32, -127, 127))));
+                        }
+                    },
+                }
+                buffer.upload(self.ctx, dst, kv_host);
+            }
+        }
+        const got_gemm = try self.allocator.alloc(u32, out_words);
+        defer self.allocator.free(got_gemm);
+        const got_fused = try self.allocator.alloc(u32, out_words);
+        defer self.allocator.free(got_fused);
+        defer self.f32_attn_fused = false;
+        for (lengths) |T| {
+            const total = (ceilDiv(T, 1024) + 1) * 1024 - 100;
+            const attn = AttnBatchPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .T = T, .attn_scale_bits = 0, .sink_offset = 0, .base_position = total - T };
+            const words = @as(usize, T) * d.n_head * d.head_dim;
+            for ([_]bool{ false, true }) |fused| {
+                self.f32_attn_fused = fused;
+                const tiles = self.f32_attn_fused_tiles;
+                var cmd = try command.beginCommand(self.ctx);
+                if (!self.f32BlasAttention(&cmd, &q_src, &k_src, &v_src, &out, attn, false)) {
+                    cmd.commitAndWait();
+                    return error.OutOfDeviceMemory;
+                }
+                cmd.commitAndWait();
+                try self.checkExecution();
+                if (fused and self.f32_attn_fused_tiles == tiles) return error.FusedPathNotTaken;
+                buffer.download(self.ctx, &out, std.mem.sliceAsBytes((if (fused) got_fused else got_gemm)[0..words]));
+            }
+            var differ: usize = 0;
+            for (got_gemm[0..words], got_fused[0..words]) |a, b| differ += @intFromBool(a != b);
+            if (differ != 0) {
+                log.warn("prefill attention: GEMM + softmax per key tile (the fused kernel differs from the GEMM path at {d} rows: {d} of {d} output words, so this hipBLAS starts its tiles elsewhere)", .{ T, differ, words });
+                return false;
+            }
+        }
+        const s = &self.f32_attention.?;
+        const held = q_src.size + out.size + k_src.size + v_src.size + s.q.size + s.k.size + s.v.size + s.scores.size + s.probabilities.size + s.acc.size + s.state.size;
+        log.info("prefill attention: fused QK + softmax for 1,024-key tiles of {d}+ rows (matched the GEMM path word for word at {any} rows; the check held {d} MiB and took {d} ms)", .{ t_min, lengths, held >> 20, host_io.milliTimestamp() - t0 });
+        return true;
     }
 
     pub fn deinit(self: *ForwardCuda) void {
@@ -8386,15 +8570,28 @@ pub const ForwardCuda = struct {
         const q_stride: i64 = @as(i64, rows) * d.head_dim;
         const kv_stride: i64 = @as(i64, keys) * d.head_dim;
         const score_stride: i64 = @as(i64, rows) * keys;
+        // The fused kernel's start rule is hipBLAS's for 1,024-key tiles of at
+        // least 1,024 rows per KV head (G * T): below that hipBLAS takes other
+        // solutions (G * T from 580 to 1,020 measured, ROCm 10.2), so those
+        // tiles, the shorter key tiles of prompts up to 16,384 tokens, QSA and
+        // Qwen4 keep the GEMM. checkFusedAttention set f32_attn_fused only if
+        // this model's shapes matched word for word, and only for head_dim 256.
+        const fused = self.f32_attn_fused and !qsa and self.q4 == null and keys == max_keys and rows >= 1024;
         while (push.start < total) : (push.start += keys) {
-            cmd.dispatch(&self.pipes.f32_blas_prepare_kv, .{ ceilDiv(d.n_kv_head * keys * d.head_dim, 1024), 1, 1 }, .{ 256, 1, 1 }, &.{ k, v, &s.k, &s.v }, &push, @sizeOf(Q8BlasPush), 0);
-            shim.cuda_cublas_hgemm_strided_batched(self.ctx, 1, 0, keys, rows, d.head_dim, s.k.handle, 0, d.head_dim, kv_stride, s.q.handle, 0, d.head_dim, q_stride, s.scores.handle, 0, keys, score_stride, d.n_kv_head, 0);
-            if (qsa) {
-                const sel = &self.q4.?.qsa.?;
-                const qp = QsaBlasPush{ .b = push, .words = sel.words, .kpool = sel.kpool, .n_top = sel.n_top };
-                cmd.dispatch(&self.pipes.f32_blas_softmax_qsa, .{ d.n_head, attn.T, 1 }, .{ 256, 1, 1 }, &.{ &s.scores, &s.acc, &s.state, &s.probabilities, &sel.mask }, &qp, @sizeOf(QsaBlasPush), 0);
+            if (fused) {
+                cmd.dispatch(&self.pipes.f32_blas_prepare_kv_steps, .{ ceilDiv(d.n_kv_head * keys * d.head_dim, 1024), 1, 1 }, .{ 256, 1, 1 }, &.{ k, v, &s.k, &s.v }, &push, @sizeOf(Q8BlasPush), 0);
+                cmd.dispatch(&self.pipes.f32_blas_qk_softmax, .{ ceilDiv(rows, 32), d.n_kv_head, 1 }, .{ 256, 1, 1 }, &.{ &s.q, &s.k, &s.acc, &s.state, &s.probabilities }, &push, @sizeOf(Q8BlasPush), 0);
+                self.f32_attn_fused_tiles += 1;
             } else {
-                cmd.dispatch(&self.pipes.f32_blas_softmax, .{ d.n_head, attn.T, 1 }, .{ 256, 1, 1 }, &.{ &s.scores, &s.acc, &s.state, &s.probabilities }, &push, @sizeOf(Q8BlasPush), 0);
+                cmd.dispatch(&self.pipes.f32_blas_prepare_kv, .{ ceilDiv(d.n_kv_head * keys * d.head_dim, 1024), 1, 1 }, .{ 256, 1, 1 }, &.{ k, v, &s.k, &s.v }, &push, @sizeOf(Q8BlasPush), 0);
+                shim.cuda_cublas_hgemm_strided_batched(self.ctx, 1, 0, keys, rows, d.head_dim, s.k.handle, 0, d.head_dim, kv_stride, s.q.handle, 0, d.head_dim, q_stride, s.scores.handle, 0, keys, score_stride, d.n_kv_head, 0);
+                if (qsa) {
+                    const sel = &self.q4.?.qsa.?;
+                    const qp = QsaBlasPush{ .b = push, .words = sel.words, .kpool = sel.kpool, .n_top = sel.n_top };
+                    cmd.dispatch(&self.pipes.f32_blas_softmax_qsa, .{ d.n_head, attn.T, 1 }, .{ 256, 1, 1 }, &.{ &s.scores, &s.acc, &s.state, &s.probabilities, &sel.mask }, &qp, @sizeOf(QsaBlasPush), 0);
+                } else {
+                    cmd.dispatch(&self.pipes.f32_blas_softmax, .{ d.n_head, attn.T, 1 }, .{ 256, 1, 1 }, &.{ &s.scores, &s.acc, &s.state, &s.probabilities }, &push, @sizeOf(Q8BlasPush), 0);
+                }
             }
             shim.cuda_cublas_hgemm_strided_batched(self.ctx, 0, 0, d.head_dim, rows, keys, s.v.handle, 0, d.head_dim, kv_stride, s.probabilities.handle, 0, keys, score_stride, s.acc.handle, 0, d.head_dim, q_stride, d.n_kv_head, 1);
         }
