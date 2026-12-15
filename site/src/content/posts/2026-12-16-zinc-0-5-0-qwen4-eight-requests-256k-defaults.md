@@ -116,11 +116,12 @@ Each slot also keeps its own conversation's prompt checkpoint, about 60 MB, and 
 | Gemma 4 31B | 253,952 tokens | Q8 |
 | Muse Glimmer 30B | 131,072 tokens, its trained window | F32 |
 
-<!-- TODO(lane D): Gemma 4 31B's figures from its PR. -->
 
 The Qwen 3.x models recalled three passphrases planted at 10%, 50% and 90% of a 258K-token prompt in 9 of 9 runs. Checked against llama.cpp ([2ce91a907](https://github.com/ggml-org/llama.cpp/commit/2ce91a907516f72be176f3bd9eb39a578b033060), HIP, same GGUF, q8_0 cache) after a 200K-token prompt, all three picked llama.cpp's token at 32 of 32 teacher-forced positions. Because the Q8 cache now applies from the first token, short-prompt replies can differ from 0.4.0's; `-c 131072` or less keeps the F32 cache.
 
 Gemma 4 needed more work to get there. Its sliding-window layers kept a cache entry for every position, which for the 31B at 262,144 tokens would be 400 GiB; a ring of the window's rows takes 3.1 GiB. Decode attention now splits long key ranges across the GPU, and long prompts prefill in chunks. On the R9700, Gemma 4 26B-A4B at its 262,144-token default decodes at 84 tok/s after a 4K prompt.
+
+Gemma 4 31B is the tight fit. Its `zinc serve` used to fail to allocate its default slots; it now starts at 253,952 tokens with the Q8 cache, holding 30.3 GiB of the card's 31.9. That costs it some speed on short prompts, because every prompt prefills in 256-token chunks: 427 tok/s and 20.3 tok/s decode after a 4K prompt, against 937 and 24.6 with `-c 32768`. If your prompts are short, pass `-c 32768`. After a 124K-token prompt it still decodes at 12.7 tok/s.
 
 ## Faster prompt processing for Qwen 3.5, 3.6 and 3.8
 
