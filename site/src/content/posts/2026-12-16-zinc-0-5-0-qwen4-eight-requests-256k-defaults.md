@@ -124,7 +124,7 @@ Gemma 4 31B is the tight fit. Its `zinc serve` used to fail to allocate its defa
 
 ## Faster prompt processing for Qwen 3.5, 3.6 and 3.8
 
-For these models the default context is also by far the fastest way to run them. In 0.4.0 they started at 2,048 tokens, and a long prompt needed `-c`, which kept the F32 cache and attention kernels that were never tuned for long prompts. The 0.5.0 default runs the long-context path instead, with attention through hipBLAS and, new in this release, each 1,024-key tile's QK product and softmax fused into one kernel. One request at a time on the R9700, 128-token replies:
+For these models the default context is also by far the fastest way to run them. In 0.4.0 they started at 2,048 tokens, and a long prompt needed `-c`, which kept the F32 cache and attention kernels that are much slower on long prompts. The 0.5.0 default runs the long-context path instead, with attention through hipBLAS and, new in this release, each 1,024-key tile's QK product and softmax fused into one kernel. One request at a time on the R9700, 128-token replies:
 
 | Model, 58,762-token prompt | 0.4.0 at `-c 65536`, prefill / decode | 0.5.0 default, prefill / decode |
 | -------------------------- | ------------------------------------- | ------------------------------- |
@@ -132,7 +132,7 @@ For these models the default context is also by far the fastest way to run them.
 | Qwen 3.6 27B               | 85.4 / 4.4 tok/s                      | 1,037 / 24.8 tok/s              |
 | Qwen 3.8 27B, MTP drafting | 85.2 / 10.3 tok/s                     | 1,026 / 36.5 tok/s              |
 
-That is 12 to 13 times faster to process the prompt and 3.6 to 7 times faster to decode, for about 1 GiB more memory. At 4K tokens the default still prefills about twice as fast. So keep the default: passing `-c 131072` or less, or `--parallel 2`, puts these models back on the slow F32 path.
+That is 12 to 13 times faster to process the prompt and 3.6 to 7 times faster to decode, for about 1 GiB more memory. At 4K tokens the default still prefills 1.7 to 2.1 times as fast. So keep the default: passing `-c 131072` or less, or `--parallel 2`, puts these models back on the slow F32 path.
 
 The rest of the prompt-processing work is exact and shows at every context. At `-c 65536`, 0.5.0 writes 0.4.0's replies byte for byte and prefills a 4K prompt 10% to 16% faster: the delta-net scan now runs in registers, the convolution is token-parallel, SwiGLU is written straight to Q8, and projections add into the residual. The fused attention kernel is checked against the GEMM path word for word at startup and is skipped if they ever differ.
 
