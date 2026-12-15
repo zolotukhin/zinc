@@ -593,7 +593,9 @@ pub const ForwardGemma = struct {
     /// 4,096 (`muse_long_prefill_min`).
     /// ZINC_GEMMA_LONG_PREFILL_MIN and ZINC_GEMMA_LONG_PREFILL_CHUNK override.
     long_prefill_min: u32 = split_min_default,
-    long_prefill_chunk: u32 = 2048,
+    /// The long prefill's chunk (`longPrefillChunk`), set for the cache at
+    /// init and for the request slots by `allocSlotKv`.
+    long_prefill_chunk: u32 = native_memory_estimate.gemma_prefill_chunk,
     /// Set while a long prefill runs.
     long_prefill: bool = false,
     tiled: ?TiledAttentionScratch = null,
@@ -1193,7 +1195,7 @@ pub const ForwardGemma = struct {
         // per-head kernels' scores no longer fit their shared memory.
         self.split_min = if (split_ok) @min(envU32("ZINC_GEMMA_SPLIT_MIN", split_min_default), split_min_default) else std.math.maxInt(u32);
         self.long_prefill_min = envU32("ZINC_GEMMA_LONG_PREFILL_MIN", if (d.is_muse) muse_long_prefill_min else split_min_default);
-        self.long_prefill_chunk = @max(@as(u32, 32), envU32("ZINC_GEMMA_LONG_PREFILL_CHUNK", 2048));
+        self.long_prefill_chunk = try longPrefillChunk(model, max_ctx, 1, global_kv, d.is_muse);
         if (max_ctx > self.split_min or global_kv == .q8) {
             self.split_part = try init_guard.createBuffer(self.splitPartBytes(1));
             self.split_part_rows = 1;
@@ -1554,10 +1556,14 @@ pub const ForwardGemma = struct {
         return next;
     }
 
-    /// A prompt longer than `long_prefill_min`: chunks of at most
-    /// `long_prefill_chunk` tokens (fewer when the scratch does not fit), each
-    /// attending to the cache written so far. See `long_prefill_min`.
+    /// A prompt longer than `long_prefill_min`, or any prompt on a Q8 cache:
+    /// chunks of at most `long_prefill_chunk` tokens, each attending to the
+    /// cache written so far. See `long_prefill_min`.
     fn prefillLong(self: *ForwardGemma, tokens: []const u32) !u32 {
+        // The chunk comes from the memory estimate for this card, context and
+        // slot count (`longPrefillChunk`), not from the memory free now, so a
+        // prompt's chunks, and so its logits, do not depend on what else holds
+        // memory. Only a failed allocation halves it further.
         const capacity = try bounded_prefill.fit(self, @min(@as(u32, @intCast(tokens.len)), self.long_prefill_chunk), ensureLongBatch);
         log.info("Gemma long prefill: {d} tokens per chunk for {d} prompt tokens", .{ capacity, tokens.len });
         self.long_prefill = true;
@@ -3392,20 +3398,23 @@ pub const ForwardGemma = struct {
         batch.up = try buffer.createBuffer(ctx, @as(usize, T) * ff * f4);
         batch.geglu = try buffer.createBuffer(ctx, @as(usize, T) * ff * f4);
         batch.down = try buffer.createBuffer(ctx, @as(usize, T) * d.n_embd * f4);
-        batch.shared = try buffer.createBuffer(ctx, @as(usize, T) * d.n_embd * f4);
-        batch.router_in = try buffer.createBuffer(ctx, @as(usize, T) * d.n_embd * f4);
+        // Only MoE layers use the shared-expert, router and routed-expert rows
+        // (sharedExpertBatched, routerBatched, moeRouted*): one row on a dense model.
+        const moe_rows: usize = if (d.n_experts > 0) T else 1;
+        batch.shared = try buffer.createBuffer(ctx, moe_rows * d.n_embd * f4);
+        batch.router_in = try buffer.createBuffer(ctx, moe_rows * d.n_embd * f4);
         batch.router_logits = try buffer.createBuffer(ctx, @as(usize, T) * @max(@as(u32, 1), d.n_experts) * f4);
         batch.router_table = try buffer.createBuffer(ctx, @as(usize, T) * @max(@as(u32, 1), 2 * d.n_experts_used) * @sizeOf(u32));
         // Routed-expert FFN scratch: n_used routed experts × intermediate ef per token.
-        batch.moe_norm_e = try buffer.createBuffer(ctx, @as(usize, T) * d.n_embd * f4);
+        batch.moe_norm_e = try buffer.createBuffer(ctx, moe_rows * d.n_embd * f4);
         batch.gate_e = try buffer.createBuffer(ctx, @as(usize, T) * @max(@as(u32, 1), d.n_experts_used * d.n_ff) * f4);
         batch.up_e = try buffer.createBuffer(ctx, @as(usize, T) * @max(@as(u32, 1), d.n_experts_used * d.n_ff) * f4);
         batch.geglu_e = try buffer.createBuffer(ctx, @as(usize, T) * @max(@as(u32, 1), d.n_experts_used * d.n_ff) * f4);
         batch.down_e = try buffer.createBuffer(ctx, @as(usize, T) * @max(@as(u32, 1), d.n_experts_used * d.n_embd) * f4);
-        batch.moe_out_e = try buffer.createBuffer(ctx, @as(usize, T) * d.n_embd * f4);
+        batch.moe_out_e = try buffer.createBuffer(ctx, moe_rows * d.n_embd * f4);
         batch.expert_order = try buffer.createBuffer(ctx, @as(usize, T) * @max(@as(u32, 1), d.n_experts_used) * @sizeOf(u32));
         // T2 grouped TC expert-GEMM scratch (P = T*n_used positions).
-        batch.a_grouped = try buffer.createBuffer(ctx, @as(usize, T) * @max(@as(u32, 1), d.n_experts_used) * d.n_embd * f4);
+        batch.a_grouped = try buffer.createBuffer(ctx, moe_rows * @max(@as(u32, 1), d.n_experts_used) * d.n_embd * f4);
         batch.yg_gate = try buffer.createBuffer(ctx, @as(usize, T) * @max(@as(u32, 1), d.n_experts_used * d.n_ff) * f4);
         batch.yg_up = try buffer.createBuffer(ctx, @as(usize, T) * @max(@as(u32, 1), d.n_experts_used * d.n_ff) * f4);
         batch.expert_offsets = try buffer.createBuffer(ctx, (@max(@as(u32, 1), d.n_experts) + 1) * @sizeOf(u32));
@@ -3529,6 +3538,7 @@ pub const ForwardGemma = struct {
         }
         try self.ensureKvStage(n_slots);
         try self.ensureSplitPart(splitRows(self.splitFrom(), slot_ctx, n_slots));
+        self.long_prefill_chunk = try longPrefillChunk(self.model, slot_ctx, n_slots, self.global_kv, self.d.is_muse);
         self.n_slots = n_slots;
         self.slot_ctx = slot_ctx;
         // Persistent per-step decode scratch (see field comment): sized to the
@@ -4979,6 +4989,23 @@ test "batched decode past split_min gets a partial row per sequence" {
 /// the R9700, Muse Glimmer 30B's whole-prompt path prefills 8,192 tokens at
 /// 194 tok/s and 16,000 at 81; in 2,048-token chunks, at 557 and 524.
 const muse_long_prefill_min: u32 = 4096;
+/// Muse's long-prefill chunk, as measured above. Its memory is not modelled
+/// (native_memory_estimate.scratchModelled), so the chunk stays this.
+const muse_long_prefill_chunk: u32 = 2048;
+
+/// The long prefill's chunk for `slots` sequences of `context` positions in
+/// `format`: ZINC_GEMMA_LONG_PREFILL_CHUNK when set; else Muse's fixed chunk;
+/// else 2,048, as before, halved only where the memory estimate for this
+/// card, its measured runtime included, would leave less than the 1 GiB
+/// headroom (native_memory_estimate.gemmaPrefillChunk). The model, the
+/// context, the slots, the format and the card decide it, as they decide the
+/// fitted context, never the memory free when a prompt runs.
+fn longPrefillChunk(model: *const loader.Model, context: u32, slots: u32, format: kv_storage.Format, is_muse: bool) !u32 {
+    if (host_io.getenv("ZINC_GEMMA_LONG_PREFILL_CHUNK") != null) return @max(@as(u32, 32), envU32("ZINC_GEMMA_LONG_PREFILL_CHUNK", native_memory_estimate.gemma_prefill_chunk));
+    if (is_muse) return muse_long_prefill_chunk;
+    const weights = try model.deviceWeightBytes();
+    return native_memory_estimate.gemmaPrefillChunk(model.config, weights, context, slots, format, model.placement.host_embeddings, shim.cuda_total_memory(model.ctx));
+}
 
 /// Prefill GEMMs that share one converted activation (`a_preconv`) form a
 /// group: Q, K, V and Muse's attention gate read the pre-attention norm, and

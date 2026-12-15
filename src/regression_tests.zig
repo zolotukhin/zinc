@@ -1931,8 +1931,17 @@ test "Gemma global layers keep Q8 K/V past 131,072 positions on ROCm" {
     try expectContains(gemma, "cmd.dispatch(&self.pipes.kv_write_q8,");
     try expectContains(gemma, "cmd.dispatch(&self.pipes.kv_write_batched_q8,");
     try expectContains(kernels, "extern \"C\" __global__ void gemma_kv_q8_store_seq(");
-    // The sliding layers' mirror is dropped when it would leave too little free.
+    // The sliding layers' mirror is dropped when it would leave too little
+    // free; it changes which rows hold a window, not the order the kernels
+    // visit its positions.
     try expectContains(gemma, "const need = kvCacheBytes(geom, global_kv, ring, max_ctx) + mirror_reserve;");
+    // A long prefill's chunk moves the logits, so the memory estimate for the
+    // card, the context and the slots sets it, at init and for request slots,
+    // never the memory free when a prompt runs.
+    try expectContains(gemma, "self.long_prefill_chunk = try longPrefillChunk(model, max_ctx, 1, global_kv, d.is_muse);");
+    try expectContains(gemma, "self.long_prefill_chunk = try longPrefillChunk(self.model, slot_ctx, n_slots, self.global_kv, self.d.is_muse);");
+    try expectContains(gemma, "return native_memory_estimate.gemmaPrefillChunk(model.config, weights, context, slots, format, model.placement.host_embeddings, shim.cuda_total_memory(model.ctx));");
+    try expectNotContains(gemma, "< prefill_headroom");
 }
 
 test "Gemma 4 26B-A4B MoE catalog entry has correct download URL with UD prefix" {

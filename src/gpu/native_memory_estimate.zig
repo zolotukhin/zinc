@@ -130,6 +130,33 @@ fn gemmaScratchBytes(c: ModelConfig, context: u32, T: u64) !u64 {
     return std.math.add(u64, bytes, tiled);
 }
 
+/// The long prefill's chunk where it fits the card: main's chunk, so prompts
+/// whose chunk fits keep their logits. A Q8 cache starts here too, though its
+/// every prompt takes the long prefill: Gemma 4 26B-A4B prefills a
+/// 4,014-token prompt on Q8 at 1,849 tok/s in two 2,048-token chunks and at
+/// 1,809 in one 8,192-token chunk.
+pub const gemma_prefill_chunk: u32 = 2048;
+
+/// The first chunk of ForwardGemma's long prefill for `slots` sequences of
+/// `context` positions on a card of `device_bytes`: `gemma_prefill_chunk`,
+/// halved down to `gemma_prefill_chunk_min` while the estimate with that
+/// chunk's scratch in place of the minimum's, plus `fit_headroom_bytes`,
+/// would not fit. The chunk sets every batch's GEMM shapes, so it moves the
+/// logits; this makes it a function of the model, its weights, the context,
+/// the slots, the K/V format and the card only, never of the memory free when
+/// a prompt runs.
+/// A model whose layout `estimate` does not model keeps `gemma_prefill_chunk`.
+pub fn gemmaPrefillChunk(config: ModelConfig, weights: u64, context: u32, slots: u32, format: kv_storage.Format, host_embeddings: bool, device_bytes: u64) !u32 {
+    if (!gemmaLayout(config)) return gemma_prefill_chunk;
+    const e = try estimate(config, weights, context, slots, format, host_embeddings);
+    const fixed = try std.math.add(u64, e.estimated_total_bytes - e.scratch_bytes, fit_headroom_bytes);
+    var chunk = gemma_prefill_chunk;
+    while (chunk > gemma_prefill_chunk_min) : (chunk = @max(gemma_prefill_chunk_min, chunk / 2)) {
+        if (try std.math.add(u64, fixed, try gemmaScratchBytes(config, context, chunk)) <= device_bytes) break;
+    }
+    return chunk;
+}
+
 /// Use the native server's F32 default (or explicit Q8). Multiple slots are
 /// additive to the forward's original single-sequence KV/recurrent buffers.
 /// Gemma metadata can combine per-layer maxima: this is deliberately an
@@ -660,4 +687,50 @@ test "an explicit Inkling context is refused only when its weights and caches ex
     try std.testing.expectEqual(@as(?u32, 4096), refused.fit);
     // Weights alone past the card: nothing fits.
     try std.testing.expectEqual(@as(?u32, null), (try checkInklingContext(layout, 17 * gib, 8192, card)).refused.fit);
+}
+
+test "Gemma 4's long-prefill chunk is a function of the estimate's inputs and the card" {
+    const g31 = testGemma(.b31);
+    const g26 = testGemma(.b26);
+    const w31: u64 = 18_307_897_584;
+    const w26: u64 = 16_868_236_288;
+    const start = gemma_prefill_chunk;
+    try std.testing.expectEqual(@as(u32, 2048), start);
+    // Main's 2,048-token chunk is kept wherever it fits the card with the
+    // headroom: the 26B at any context in either format, the 31B to 61,440
+    // F32 tokens and 32,768 Q8 ones, and one 4,096-token slot of two.
+    for ([_]kv_storage.Format{ .f32, .q8 }) |format| {
+        for ([_]u32{ 32768, 131072, 262144 }) |ctx| try std.testing.expectEqual(start, try gemmaPrefillChunk(g26, w26, ctx, 1, format, false, r9700_bytes));
+    }
+    for ([_]u32{ 8192, 32768, 61440 }) |ctx| try std.testing.expectEqual(start, try gemmaPrefillChunk(g31, w31, ctx, 1, .f32, false, r9700_bytes));
+    try std.testing.expectEqual(start, try gemmaPrefillChunk(g31, w31, 32768, 1, .q8, false, r9700_bytes));
+    // It is lowered only where 2,048 would leave less than the headroom: the
+    // 31B at 65,536 F32 (1,024), at its F32 limit of 69,632 (512), two F32
+    // slots of 4,096 (1,024) or 8,192 (256), and 262,144 Q8, which leaves
+    // less than the headroom at any chunk (the minimum).
+    try std.testing.expectEqual(@as(u32, 1024), try gemmaPrefillChunk(g31, w31, 65536, 1, .f32, false, r9700_bytes));
+    try std.testing.expectEqual(@as(u32, 512), try gemmaPrefillChunk(g31, w31, 69632, 1, .f32, false, r9700_bytes));
+    try std.testing.expectEqual(@as(u32, 1024), try gemmaPrefillChunk(g31, w31, 4096, 2, .f32, false, r9700_bytes));
+    try std.testing.expectEqual(@as(u32, 256), try gemmaPrefillChunk(g31, w31, 8192, 2, .f32, false, r9700_bytes));
+    try std.testing.expectEqual(gemma_prefill_chunk_min, try gemmaPrefillChunk(g31, w31, 262144, 1, .q8, false, r9700_bytes));
+    for ([_]u32{ 65536, 69632 }) |ctx| {
+        const e = try estimate(g31, w31, ctx, 1, .f32, false);
+        try std.testing.expect(e.estimated_total_bytes - e.scratch_bytes + fit_headroom_bytes + try gemmaScratchBytes(g31, ctx, start) > r9700_bytes);
+    }
+    // The same inputs give the same chunk: nothing else is read.
+    for (0..3) |_| try std.testing.expectEqual(@as(u32, 1024), try gemmaPrefillChunk(g31, w31, 65536, 1, .f32, false, r9700_bytes));
+    // Each halving is the largest whose estimate and headroom fit the card.
+    const chunk = try gemmaPrefillChunk(g31, w31, 65536, 1, .f32, false, r9700_bytes);
+    const e = try estimate(g31, w31, 65536, 1, .f32, false);
+    const fixed = e.estimated_total_bytes - e.scratch_bytes + fit_headroom_bytes;
+    try std.testing.expect(fixed + try gemmaScratchBytes(g31, 65536, chunk) <= r9700_bytes);
+    try std.testing.expect(fixed + try gemmaScratchBytes(g31, 65536, 2 * chunk) > r9700_bytes);
+    // It never goes below the minimum the fitted context counts.
+    try std.testing.expectEqual(gemma_prefill_chunk_min, try gemmaPrefillChunk(g31, w31, 262144, 1, .q8, false, rdna4_16gb_bytes));
+    // A larger card keeps main's chunk.
+    try std.testing.expectEqual(start, try gemmaPrefillChunk(g31, w31, 262144, 1, .q8, false, 2 * r9700_bytes));
+    // Without the sliding-window layout nothing is modelled: main's chunk.
+    var unread = g31;
+    unread.swa_layer_count = 0;
+    try std.testing.expectEqual(start, try gemmaPrefillChunk(unread, w31, 262144, 1, .q8, false, r9700_bytes));
 }
