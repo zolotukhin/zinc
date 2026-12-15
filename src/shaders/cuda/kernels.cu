@@ -4293,21 +4293,26 @@ __device__ __forceinline__ float zinc_warp_reduce_128_exact(float v0, float v1, 
     return __shfl_sync(0xffffffffu, total, 0);
 }
 
-// One lane's share of the column scan's fast S.k and S.q sums,
-// ((s0*x0 + s1*x1) + s2*x2) + s3*x3, rounded as the hipRTC build of the
-// earlier kernel rounds it on gfx12: the first two products rounded and
-// added, the last two fused. That contraction followed from where the
-// compiler placed the products, so on ROCm the expression is spelled out
-// with contraction off; other targets keep the plain expression.
+// The column scan's fast S.k or S.q sum over the warp. One lane's share,
+// ((s0*x0 + s1*x1) + s2*x2) + s3*x3, is spelled out on ROCm as the hipRTC
+// build of the earlier kernel rounded it on gfx12 (the first two products
+// rounded and added, the last two fused), with contraction off: that
+// contraction followed from where the compiler placed the products. There
+// the warp sum is the DPP butterfly (zinc_warp_reduce_sum_all_full). CUDA and
+// the Intel build compile the earlier expression unchanged, so the macro's
+// arguments must be plain names.
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
 __device__ __forceinline__ float zinc_col_warp_dot4(float s0, float x0, float s1, float x1,
                                                     float s2, float x2, float s3, float x3) {
-#ifdef ZINC_ROCM
 #pragma clang fp contract(off)
     return fmaf(s3, x3, fmaf(s2, x2, s0 * x0 + s1 * x1));
-#else
-    return ((s0 * x0 + s1 * x1) + s2 * x2) + s3 * x3;
-#endif
 }
+#define ZINC_COL_WARP_FAST_SUM(s0, x0, s1, x1, s2, x2, s3, x3) \
+    zinc_warp_reduce_sum_all_full(zinc_col_warp_dot4(s0, x0, s1, x1, s2, x2, s3, x3))
+#else
+#define ZINC_COL_WARP_FAST_SUM(s0, x0, s1, x1, s2, x2, s3, x3) \
+    zinc_warp_reduce_sum_all(((s0 * x0 + s1 * x1) + s2 * x2) + s3 * x3)
+#endif
 
 template <bool SAVE_HISTORY>
 __device__ __forceinline__ void ssm_delta_net_col_warp_impl(
@@ -4351,7 +4356,7 @@ __device__ __forceinline__ void ssm_delta_net_col_warp_impl(
         // Whole warps only: a block's four warps each own a column, and a
         // warp returns early as a whole or not at all.
         const float sk = pc.fast_reduce
-            ? zinc_warp_reduce_sum_all_full(zinc_col_warp_dot4(s0, k0, s1, k1, s2, k2, s3, k3))
+            ? ZINC_COL_WARP_FAST_SUM(s0, k0, s1, k1, s2, k2, s3, k3)
             : zinc_warp_reduce_128_exact(s0 * k0, s1 * k1, s2 * k2, s3 * k3);
         const float d = b * (conv_out[v_off + col] - sk);
         s0 += k0 * d;
@@ -4359,7 +4364,7 @@ __device__ __forceinline__ void ssm_delta_net_col_warp_impl(
         s2 += k2 * d;
         s3 += k3 * d;
         const float o = pc.fast_reduce
-            ? zinc_warp_reduce_sum_all_full(zinc_col_warp_dot4(s0, q0, s1, q1, s2, q2, s3, q3))
+            ? ZINC_COL_WARP_FAST_SUM(s0, q0, s1, q1, s2, q2, s3, q3)
             : zinc_warp_reduce_128_exact(s0 * q0, s1 * q1, s2 * q2, s3 * q3);
         if (lane == 0) out_data[t * pc.y_stride_tok + h * hv + col] = o;
         float* history = SAVE_HISTORY ? zinc_spec_history_row(ZINC_SPEC_HIST_ARGS, t, pc.n_tok) : nullptr;
@@ -4632,6 +4637,7 @@ extern "C" __global__ __launch_bounds__(32) ZINC_LOW_OCCUPANCY void ssm_delta_ne
 #undef ZINC_DN_DOT
 #undef ZINC_DN_UPD
 
+#ifndef ZINC_INTEL
 // ssm_delta_net_col_warp with fast_reduce, bit for bit, with each state
 // column in two lanes' registers instead of across a 32-lane warp.
 // col_warp's lane l holds rows l, l+32, l+64, l+96 of the column, forms its
@@ -4749,6 +4755,9 @@ extern "C" __global__ __launch_bounds__(32) ZINC_LOW_OCCUPANCY void ssm_delta_ne
 #undef ZINC_CR_SHARE
 #undef ZINC_CR_UPD
 #undef ZINC_CR_SUM
+#else
+extern "C" __global__ void ssm_delta_net_col_regs() {}
+#endif
 #else
 extern "C" __global__ void ssm_delta_net_dpp() {}
 extern "C" __global__ void ssm_delta_net_col_regs() {}
