@@ -263,10 +263,11 @@ static void run(Shape *sh, int k, const Launch *ls, int nl, unsigned T, const ch
 }
 
 // Time one 4,096-token chunk at a shape: the reference's GEMM plus add, this
-// tree's GEMM (acc_mode 0) plus add, and this tree's adding GEMM; and, for
-// the tail launch's worth, the 112-token kernel over the whole chunk.
+// tree's GEMM (acc_mode 0) plus add, and this tree's adding GEMM. For the tail
+// launch's worth: the 112-token kernel over the whole chunk, and the plan's
+// two launches (36 112-token tiles, then a 64-token tail) each on its own.
 static void timing(const char *name, int k, unsigned M, unsigned K) {
-    enum { T = 4096, CALLS = 4, ROUNDS = 7, WAYS = 4 };
+    enum { T = 4096, CALLS = 4, ROUNDS = 7, WAYS = 6 };
     Shape sh;
     shape_open(&sh, k, M, K, T);
     quantize(&sh, T);
@@ -274,8 +275,9 @@ static void timing(const char *name, int k, unsigned M, unsigned K) {
     Launch ls[2];
     const int nl = plan(k, T, ls);
     const Launch whole = {0, ceil_div(T, 112), 0};
-    static const char *way_name[WAYS] = {"reference GEMM + add", "this tree's GEMM + add", "adding GEMM", "112-token tiles only, adding"};
-    double best[WAYS] = {1e30, 1e30, 1e30, 1e30};
+    static const char *way_name[WAYS] = {"reference GEMM + add", "this tree's GEMM + add", "adding GEMM",
+                                         "112-token tiles only, adding", "main launch alone", "tail launch alone"};
+    double best[WAYS] = {1e30, 1e30, 1e30, 1e30, 1e30, 1e30};
     const AddPush ap = {T * M};
     const uint32_t ag[3] = {ceil_div(T * M, 256), 1, 1}, ab[3] = {256, 1, 1};
     for (int round = 0; round < ROUNDS; round++)
@@ -284,8 +286,9 @@ static void timing(const char *name, int k, unsigned M, unsigned K) {
             const double t0 = now_us();
             CudaCmd *cmd = cuda_begin_command(ctx[s]);
             for (int c = 0; c < CALLS; c++) {
-                if (way == 3) {
-                    launch(cmd, s, k, &whole, M, K, T, 1, sh.w[s], sh.x[s], sh.xq[s], sh.h[s]);
+                if (way >= 3) {
+                    const Launch *l = way == 3 ? &whole : &ls[way == 4 ? 0 : nl - 1];
+                    launch(cmd, s, k, l, M, K, T, 1, sh.w[s], sh.x[s], sh.xq[s], sh.h[s]);
                     continue;
                 }
                 for (int i = 0; i < nl; i++)
