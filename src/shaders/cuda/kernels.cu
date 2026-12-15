@@ -17193,6 +17193,12 @@ __device__ __forceinline__ bool zinc_qsa_visible(const QsaMask& m, unsigned row,
 // Keys per thread a softmax row keeps in registers: a block of 256 covers the
 // 1,024-key tiles f32BlasAttention and the Gemma engine's tiled prefill use.
 #define ZINC_Q8_SOFTMAX_REGS 4u
+// One key tile's online softmax. `scores` is the tile's QK GEMM output and is
+// dead once this returns: the P.V GEMM reads `probabilities` (which is
+// `scores` itself for q8_attention_softmax) and the next tile's GEMM
+// overwrites `scores`. Where a row fits in registers its scores are left as
+// the GEMM wrote them (unscaled); past that the two-pass loop leaves them
+// scaled and masked. No caller may read `scores` after this kernel.
 template<typename Probability>
 __device__ __forceinline__ void zinc_q8_attention_softmax(float* scores, float* acc, float* state,
                                                           Probability* probabilities,Q8BlasPush pc,

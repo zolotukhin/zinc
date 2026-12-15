@@ -6127,6 +6127,9 @@ pub const ForwardCuda = struct {
         // instead of through swiglu_ff and a second pass. T >= 32 keeps the
         // speculative verifier's btok path, which quantizes swiglu_ff itself,
         // on the two kernels. ZINC_FFN_SWIGLU_Q8=0 keeps them everywhere.
+        // gemmAccumulateSpec, which down_q8 skips, returns false past
+        // mtp_qwen3_max_verify rows, so at T >= 32 the old path never took it.
+        comptime std.debug.assert(mtp_qwen3_max_verify < 32);
         const down_q8 = is_rocm and T >= 32 and !can_fuse_gate_up and self.prefillUsesQ8(wdown, d.n_embd, T) and
             envFlag("ZINC_FFN_SWIGLU_Q8", true);
 

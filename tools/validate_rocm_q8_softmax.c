@@ -132,6 +132,7 @@ static void run_case(const Case *k) {
     const size_t state_words = 2 * n_rows + GUARD, acc_words = n_rows * k->hd + GUARD;
     // QSA mask: one bit per kpool-key block of every visible position, per row.
     const unsigned positions = k->base + k->rows;
+    // Blocks 0 .. positions / kpool inclusive (the last row's own block): that many bits, rounded up to words.
     const unsigned words = (positions / (k->kpool ? k->kpool : 1) + 32) / 32;
     const size_t mask_words = (size_t)k->rows * words;
     uint32_t *mask = host(mask_words * 4 + 4);

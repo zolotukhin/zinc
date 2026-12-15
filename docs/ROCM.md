@@ -366,7 +366,9 @@ for comparison:
 
 The third, an attention softmax that keeps each 1,024-key row in registers,
 has none. On Qwen 3.5 9B the three took the server's prompt rate from 3,418 to
-3,704 tokens/s at 4K, from 2,763 to 3,115 at 32K and from 2,260 to 2,635 at 65K.
+3,704 tokens/s at 4K, from 2,763 to 3,115 at 32K and from 2,260 to 2,635 at 65K;
+on Qwen 3.6 27B from 1,048 to 1,115 at 4K, from 853 to 946 at 32K and from 710
+to 811 at 65K.
 
 - [Agent context validation](ROCM_AGENT_CONTEXT.md) covers bounded prefill,
   long prompts, recovery and repository-task limits. Keep tool outputs and
