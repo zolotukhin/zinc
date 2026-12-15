@@ -1909,7 +1909,10 @@ test "Gemma long prompts prefill in chunks with key-tiled global attention" {
     try expectContains(gemma, "if (tokens.len > self.long_prefill_min or self.global_kv == .q8) return self.prefillLong(tokens);");
     // Shorter prompts whose chunks could not hold their keys take it too.
     try expectContains(gemma, "if (chunked and !self.chunkedAttentionFits(@intCast(tokens.len))) return self.prefillLong(tokens);");
-    try expectContains(gemma, "envU32(\"ZINC_GEMMA_LONG_PREFILL_MIN\", if (d.is_muse) muse_long_prefill_min else split_min_default)");
+    // Prompts past 16,384 tokens (Muse: 4,096), or past the longest batch the
+    // plan fits, take the long prefill.
+    try expectContains(gemma, "const whole_start = if (is_muse) muse_long_prefill_min else split_min_default;");
+    try expectContains(gemma, "if (host_io.getenv(\"ZINC_GEMMA_LONG_PREFILL_MIN\") != null) plan.whole_max = envU32(\"ZINC_GEMMA_LONG_PREFILL_MIN\", plan.whole_max);");
     try expectContains(gemma, "if (chunked and self.long_prefill and ring == 0 and !g.is_swa) {\n            try self.tiledAttention(&cmd, L, T, base_position, b);");
     try expectContains(gemma, "bounded_prefill.fit(self, @min(@as(u32, @intCast(tokens.len)), self.long_prefill_chunk), ensureLongBatch)");
 }
@@ -1921,7 +1924,7 @@ test "Gemma global layers keep Q8 K/V past 131,072 positions on ROCm" {
     // (trained to 131,072 positions) keeps F32.
     const gemma = @embedFile("compute/forward_cuda_gemma.zig");
     const kernels = @embedFile("shaders/cuda/kernels.cu");
-    try expectContains(gemma, "kv_storage.Format.resolve(kv_env, is_rocm, max_ctx)");
+    try expectContains(gemma, "kv orelse try kv_storage.Format.resolve(kv_env, is_rocm and kv_storage.rocmQ8Architecture(c.architecture), max_ctx)");
     // Unless named, Q8 only where the F32 cache does not fit the card: never
     // by the memory free, and never where main's F32 cache runs.
     try expectContains(gemma, "if (native_memory_estimate.gemmaKeepsF32(try model.deviceWeightBytes(), kvCacheBytes(geom, .f32, plain, max_ctx), shim.cuda_total_memory(ctx)))");
@@ -1931,8 +1934,22 @@ test "Gemma global layers keep Q8 K/V past 131,072 positions on ROCm" {
     try expectContains(gemma, "cmd.dispatch(&self.pipes.kv_write_q8,");
     try expectContains(gemma, "cmd.dispatch(&self.pipes.kv_write_batched_q8,");
     try expectContains(kernels, "extern \"C\" __global__ void gemma_kv_q8_store_seq(");
-    // The sliding layers' mirror is dropped when it would leave too little free.
+    // The sliding layers' mirror is dropped where the plan leaves no room for
+    // it or it would leave too little free; it changes which rows hold a
+    // window, not the order the kernels visit its positions.
     try expectContains(gemma, "const need = kvCacheBytes(geom, global_kv, ring, max_ctx) + mirror_reserve;");
+    try expectContains(gemma, "if (!plan.mirror or need > shim.cuda_free_memory(ctx)) {");
+    // A long prefill's chunk, the longest whole-prompt batch and the F16
+    // weight copies move the logits, so the memory estimate for the card, the
+    // context and the slots sets them, at init and for request slots, never
+    // the memory free when a prompt runs.
+    try expectContains(gemma, "const plan = try prefillPlan(model, max_ctx, 1, global_kv, is_muse, mirror_bytes, cache_groups);");
+    try expectContains(gemma, "try self.applyPrefillPlan(try prefillPlan(self.model, slot_ctx, n_slots, self.global_kv, self.d.is_muse, if (n_slots == 1) self.mirror_plan_bytes else 0, self.q8_f16_groups));");
+    try expectContains(gemma, "var plan = try native_memory_estimate.gemmaPrefillPlan(model.config, try model.deviceWeightBytes(), context, slots, format, model.placement.host_embeddings, shim.cuda_total_memory(model.ctx), mirror_bytes, whole_start, want);");
+    try expectContains(gemma, "self.long_prefill_min = plan.whole_max;");
+    try expectContains(gemma, "const w_f16_handle = self.cachedF16(cmd, cache, @intFromPtr(w.gpu_buffer.handle), !a_preconv) orelse break :q8_cache;");
+    try expectNotContains(gemma, "< prefill_headroom");
+    try expectNotContains(gemma, "shim.cuda_free_memory(self.ctx) < @as(u64, bytes) + reserve");
 }
 
 test "Gemma 4 26B-A4B MoE catalog entry has correct download URL with UD prefix" {

@@ -84,12 +84,31 @@ the best visible native device.
 Use the [shared server recipe](RUNNING_ZINC.md#start-the-api) with an explicit
 context and `--parallel 1` initially. Most ROCm models default to **2,048 tokens
 per slot**, even with `-c 0`. Managed Qwen 3.5, 3.6 and 3.8, Qwen4 35B-A3B and
-Inkling default to 262,144 tokens. Qwen 3.5-3.8 and Inkling lower theirs to
-what fits the card, Inkling to no less than 4,096 ([Qwen](ROCM_NATIVE_CONTEXT.md#qwen-35-36-and-38-the-262144-token-default),
-[Inkling](ROCM_NATIVE_CONTEXT.md#inkling-2-mini-the-262144-token-default)).
+Inkling default to 262,144 tokens, managed Gemma 4 26B-A4B to 262,144 and 31B to
+131,072 with F32 K/V, and managed Muse Glimmer 30B to its trained 131,072.
+Qwen 3.5-3.8, Inkling and Gemma 4 lower theirs to what fits the card, Inkling to
+no less than 4,096 ([Qwen](ROCM_NATIVE_CONTEXT.md#qwen-35-36-and-38-the-262144-token-default),
+[Inkling](ROCM_NATIVE_CONTEXT.md#inkling-2-mini-the-262144-token-default));
+on a 32 GB card the Gemma 4 26B keeps 262,144 and the 31B 69,632.
+For mostly short prompts, `-c 131072` keeps the 26B's F16 weight copies: a 4K
+prompt prefills at about 4,400 tokens/s there against 3,300 at 262,144. At its
+69,632 default the 31B prefills any prompt over 642 tokens in 512-token chunks,
+about half the speed of one batch, and decodes at about 21 tokens/s, without
+the sliding layers' mirror. `-c 32768` prefills prompts up to 6,674 tokens
+whole and keeps the mirror: a 2K prompt prefills at about 1,000 tokens/s
+against 510, and decode runs at 24.6.
+Qwen 3.5-3.8, Inkling and Gemma 4 refuse a `-c` that does not fit, naming the
+largest that does.
+Past 131,072 tokens Gemma 4 keeps its global layers' K/V in Q8 where F32 would
+not fit the card, the 31B on a 32 GB card
+([Gemma 4 and Muse long context](ROCM_GEMMA_LONG_CONTEXT.md)).
 Inkling and Gemma 4 26B-A4B use one slot. So does Qwen4 unless `--parallel`
-asks for 2 to 8 ([serving](#qwen4-35b-a3b)), and Qwen 3.5-3.8 past 131,072
-tokens unless it asks for more.
+asks for 2 to 8 ([serving](#qwen4-35b-a3b)), and Qwen 3.5-3.8 and Gemma 4 31B
+past 131,072 tokens, or at its default, unless it asks for more; those slots
+keep F32 K/V at the context that fits beside each other. Muse uses one at its default context;
+given `--parallel`, each slot gets 2,048 tokens unless `-c` says otherwise.
+Without `--parallel`, Qwen 3.5-3.8 and Gemma 4 take the most slots that fit
+where the default four would not allocate.
 
 The ROCm server provides CLI and browser chat, HTTP chat and raw completions,
 health, and installed-model switching. Qwen4 requests sample with

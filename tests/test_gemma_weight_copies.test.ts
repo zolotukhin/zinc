@@ -3,9 +3,9 @@ import { expect, test } from 'bun:test';
 import { runSmokeCase, smokeTimeoutMs } from './test_qwen_smoke';
 
 // On ROCm, Gemma 4 26B-A4B's prefill copies its Q8_0 attention and shared-expert
-// weights to F16 while ZINC_PRE_DEQUANT_MB and free device memory allow. Q, K and
-// V share one converted activation, as do the shared expert's gate and up, so
-// the copies come a whole group at a time (forward_cuda_gemma.zig,
+// weights to F16 as far as the prefill plan and ZINC_PRE_DEQUANT_MB allow. Q, K
+// and V share one converted activation, as do the shared expert's gate and up,
+// so the copies come a whole group at a time (forward_cuda_gemma.zig,
 // weightCacheGroups). Each cap below stops the copies partway: 30 MiB holds a
 // layer's 22 MiB Q but not its 44 MiB Q/K/V group, which used to send K and V
 // to the Q8 path with a stale activation.
@@ -48,6 +48,9 @@ for (const run of runs) {
   test(
     label,
     async () => {
+      // Every run after the first compares against the first's token, so a
+      // failed first run fails them too rather than leaving them unchecked.
+      if (run !== runs[0]) expect(reference).toBeDefined();
       const token = await runSmokeCase(
         binary,
         {

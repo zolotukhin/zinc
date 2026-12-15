@@ -1923,7 +1923,7 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
     defer model.deinit();
 
     if (requested_kv == .q8 and !kv_storage_mod.rocmQ8Architecture(model.config.architecture)) {
-        log.err("q8 KV currently supports the ROCm Qwen hybrid and Qwen4 paths", .{});
+        log.err("q8 KV currently supports the ROCm Qwen hybrid, Qwen4 and Gemma 4 paths", .{});
         return error.UnsupportedKvCacheFormat;
     }
 
@@ -1945,7 +1945,10 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
     // (forward_cuda_gemma.zig); the
     // qwen35/qwen36 hybrid-SSM family uses forward_cuda.zig.
     if (model.config.architecture == .gemma or model.config.architecture == .muse_glimmer) {
-        var fwd = forward_cuda_gemma_mod.ForwardGemma.init(allocator, &model, max_ctx) catch |err| {
+        // One sequence: Gemma 4's global layers take Q8 past 131,072 tokens
+        // where F32 does not fit the card.
+        const kv = native_memory_estimate.resolveFormat(model.config, try model.deviceWeightBytes(), max_ctx, host_io.getenv("ZINC_KV_CACHE"), autoQ8(model.config, 1), device.totalMemory()) catch return error.InvalidKvCacheFormat;
+        var fwd = forward_cuda_gemma_mod.ForwardGemma.initKv(allocator, &model, max_ctx, kv) catch |err| {
             log.err("Failed to init {s} forward pass: {s}", .{ accelerator_name, @errorName(err) });
             return err;
         };
@@ -2242,10 +2245,10 @@ const AcceleratorResources = struct {
         };
         const slot_ctx = plan.context;
         self.slot_ctx = slot_ctx;
-        // The Q8 cache serves one slot, except Qwen4's. ForwardCuda.initKv
-        // takes this format from the plan, and the manager's budget
-        // (validate) resolves it from the same plan too.
-        const kv = planKvFormat(plan, model.config, kv_cache) catch return error.UnsupportedKvCacheConfiguration;
+        // The Q8 cache serves one slot, except Qwen4's. ForwardCuda.initKv and
+        // ForwardGemma.initKv take this format from the plan, and the
+        // manager's budget (validate) resolves it from the same plan too.
+        const kv = planKvFormat(plan, model.config, inspection.weights_bytes, kv_cache, device.totalMemory()) catch return error.UnsupportedKvCacheConfiguration;
         checkKvSlots(kv, plan.slots, model.config.architecture == .qwen4) catch |err| {
             log.err("the Q8 KV cache serves one request slot; pass --parallel 1", .{});
             return err;
@@ -2259,7 +2262,7 @@ const AcceleratorResources = struct {
             self.fwd = .{ .inkling = fwd };
         } else if (model.config.architecture == .gemma or model.config.architecture == .muse_glimmer) {
             const fwd = try allocator.create(forward_cuda_gemma_mod.ForwardGemma);
-            fwd.* = forward_cuda_gemma_mod.ForwardGemma.init(allocator, model, slot_ctx) catch |err| {
+            fwd.* = forward_cuda_gemma_mod.ForwardGemma.initKv(allocator, model, slot_ctx, kv) catch |err| {
                 allocator.destroy(fwd);
                 return err;
             };
@@ -2284,8 +2287,10 @@ const AcceleratorResources = struct {
         const nslots = plan.slots;
         if (model.config.architecture == .qwen4 and nslots == 1 and !config.max_parallel_explicit)
             log.info("Qwen4 serves one request slot; pass --parallel 2 to {d} to decode requests together", .{kv_storage_mod.qwen4_max_slots})
-        else if (hybridLongSingleSlot(config, model.config, model.placement.host_embeddings, max_ctx))
+        else if (longQ8SingleSlot(config, model.config, model.placement.host_embeddings, max_ctx) or gemmaDefaultSingleSlot(config, model.config, model.placement.host_embeddings, max_ctx))
             log.info("{s} serves one request slot at {d} tokens; pass --parallel 2 or more to decode requests together, with shorter F32 contexts", .{ @tagName(model.config.architecture), plan.context })
+        else if (longDefaultSingleSlot(config, model.config, model.placement.host_embeddings, max_ctx))
+            log.info("{s} serves one request slot at {d} tokens; pass --parallel 2 or more for slots of {d} tokens each, or -c to choose", .{ @tagName(model.config.architecture), plan.context, native_fallback_context })
         else if (nslots == 1 and config.max_parallel != 1)
             log.warn("{s} serving uses one request slot, ignoring --parallel {d}", .{ @tagName(model.config.architecture), config.max_parallel });
         const engine = try allocator.create(cuda_serve_mod.ServeEngine);
@@ -2385,7 +2390,7 @@ const AcceleratorManager = struct {
                 return error.UnsupportedKvCacheConfiguration;
             },
         };
-        const format = planKvFormat(plan, cfg, kv_cache) catch return error.UnsupportedKvCacheConfiguration;
+        const format = planKvFormat(plan, cfg, inspection.weights_bytes, kv_cache, self.device.totalMemory()) catch return error.UnsupportedKvCacheConfiguration;
         if (format == .q8 and (!gpu.is_rocm or !kv_storage_mod.rocmQ8Architecture(cfg.architecture))) return error.UnsupportedKvCacheConfiguration;
         checkKvSlots(format, plan.slots, cfg.architecture == .qwen4) catch |err| return err;
         const estimate = native_memory_estimate.estimate(cfg, inspection.weights_bytes, plan.context, plan.slots, format, inspection.placement.host_embeddings) catch return error.InvalidModel;
@@ -2475,8 +2480,17 @@ fn autoQ8(cfg: @import("model/config.zig").ModelConfig, slots: u32) bool {
 /// the model's default, lowered in 4,096-token steps until their planned
 /// memory fits `device_bytes` (native_memory_estimate.fitContext), else
 /// `native_fallback_context`. Other backends, forwards whose memory is not
-/// modelled, and ceilings of 4,096 tokens or less keep `ceiling`.
+/// modelled, and ceilings of 4,096 tokens or less keep `ceiling`. Gemma 4's
+/// default keeps F32 K/V, the largest context its F32 cache fits, so its
+/// default output is the F32 path's; a `-c` past that takes Q8 where F32
+/// cannot fit (native_memory_estimate.resolveFormat).
 fn fitDefaultContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, host_embeddings: bool, ceiling: u32, slots: u32, kv_cache: ?[]const u8, device_bytes: u64, inkling: ?inkling_model.Layout) u32 {
+    // A long default whose memory is not modelled is sized for the full
+    // card; the reduced-memory placement keeps its tested context.
+    if (gpu.is_rocm and inkling == null and host_embeddings and !native_memory_estimate.scratchModelled(cfg) and ceiling > native_fallback_context) {
+        log.info("{d} context tokens per slot on the reduced-memory path ({d} by default); pass -c to choose", .{ native_fallback_context, ceiling });
+        return native_fallback_context;
+    }
     if (!gpu.is_rocm or ceiling <= native_memory_estimate.fit_granule) return ceiling;
     const context = if (inkling) |layout| inklingContext: {
         // Never below the size tested on every card, 16 GB ones included. A
@@ -2489,41 +2503,72 @@ fn fitDefaultContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes
             return floor;
         };
     } else hybridContext: {
-        if (!native_memory_estimate.scratchModelled(cfg.architecture)) return ceiling;
-        const fit = native_memory_estimate.fitContext(cfg, weights_bytes, ceiling, slots, host_embeddings, kv_cache, autoQ8(cfg, slots), device_bytes) catch return ceiling;
+        if (!native_memory_estimate.scratchModelled(cfg)) return ceiling;
+        const auto_q8 = autoQ8(cfg, slots) and cfg.architecture != .gemma;
+        const fit = native_memory_estimate.fitContext(cfg, weights_bytes, ceiling, slots, host_embeddings, kv_cache, auto_q8, device_bytes) catch return ceiling;
         break :hybridContext if (fit) |f| f.context else @min(native_fallback_context, ceiling);
     };
     if (context != ceiling) log.info("{d} context tokens per slot fit this card's {d} MiB ({d} by default); pass -c to choose", .{ context, device_bytes / (1024 * 1024), ceiling });
     return context;
 }
 
-/// Check an explicit `-c` against the card. Refused when its exact part, the
-/// resident weights, KV cache and recurrent state, exceeds the whole card,
-/// naming the largest context planned to fit; one whose estimated scratch and
-/// reserve only leave less than the usual headroom warns, since those are
-/// estimates and `-c` is the operator's (the 16 GB path's tested 2,048 tokens
-/// among them). Inkling 2 Mini (`inkling`) follows the same rule with its own
-/// estimate (native_memory_estimate.checkInklingContext).
+/// What an explicit `-c` plans on the card (explicitContextVerdict).
+const ContextVerdict = union(enum) {
+    /// The estimate and the usual headroom fit, or nothing is modelled.
+    fits,
+    /// The exact part fits but the estimate leaves less than the headroom:
+    /// `-c` is the operator's, so it runs with a warning.
+    tight: u64,
+    /// The exact part (resident weights, KV caches, recurrent state) exceeds
+    /// the card: refused, naming the largest context these slots hold
+    /// (`fit`), else what one slot holds (`single`).
+    refused: struct { exact: u64, format: kv_storage_mod.Format, fit: ?u32, single: ?u32 },
+};
+
+/// Check an explicit `-c` against the card (checkExplicitContext logs it).
+/// Refused when its exact part, the resident weights, KV cache and recurrent
+/// state, exceeds the whole card; one whose estimated scratch and reserve
+/// only leave less than the usual headroom is tight, since those are
+/// estimates and `-c` is the operator's (the 16 GB path's tested 2,048
+/// tokens among them).
+fn explicitContextVerdict(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, host_embeddings: bool, context: u32, slots: u32, kv_cache: ?[]const u8, device_bytes: u64) ContextVerdict {
+    if (!gpu.is_rocm or !native_memory_estimate.scratchModelled(cfg)) return .fits;
+    const format = native_memory_estimate.resolveFormat(cfg, weights_bytes, context, kv_cache, autoQ8(cfg, slots), device_bytes) catch return .fits;
+    const planned = native_memory_estimate.estimate(cfg, weights_bytes, context, slots, format, host_embeddings) catch return .fits;
+    if (planned.estimated_total_bytes +| native_memory_estimate.fit_headroom_bytes <= device_bytes) return .fits;
+    const exact = planned.weights_bytes +| planned.kv_bytes +| planned.recurrent_bytes;
+    if (exact <= device_bytes) return .{ .tight = planned.estimated_total_bytes };
+    const ceiling = @min(context, cfg.context_length);
+    const fit = native_memory_estimate.fitContext(cfg, weights_bytes, ceiling, slots, host_embeddings, kv_cache, autoQ8(cfg, slots), device_bytes) catch null;
+    // Where no context fits the slots, name what one slot holds.
+    const single = if (fit == null and slots > 1) native_memory_estimate.fitContext(cfg, weights_bytes, ceiling, 1, host_embeddings, kv_cache, autoQ8(cfg, 1), device_bytes) catch null else null;
+    return .{ .refused = .{ .exact = exact, .format = format, .fit = if (fit) |f| f.context else null, .single = if (single) |f| f.context else null } };
+}
+
+/// Refuse an explicit `-c` that cannot fit the card, naming what does, and
+/// warn when it leaves less than the usual headroom (explicitContextVerdict).
+/// Inkling 2 Mini (`inkling`) follows the same rule with its own estimate
+/// (native_memory_estimate.checkInklingContext).
 fn checkExplicitContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, host_embeddings: bool, context: u32, slots: u32, kv_cache: ?[]const u8, device_bytes: u64, inkling: ?inkling_model.Layout) error{ContextDoesNotFit}!void {
     if (!gpu.is_rocm) return;
     if (inkling) |layout| return checkExplicitInklingContext(layout, weights_bytes, context, device_bytes);
-    if (!native_memory_estimate.scratchModelled(cfg.architecture)) return;
-    const format = kv_storage_mod.Format.resolve(kv_cache, autoQ8(cfg, slots), context) catch return;
-    const planned = native_memory_estimate.estimate(cfg, weights_bytes, context, slots, format, host_embeddings) catch return;
-    if (planned.estimated_total_bytes +| native_memory_estimate.fit_headroom_bytes <= device_bytes) return;
     const mib = 1024 * 1024;
-    const exact = planned.weights_bytes +| planned.kv_bytes +| planned.recurrent_bytes;
-    if (exact <= device_bytes) {
-        log.warn("-c {d} plans {d} MiB of this card's {d} MiB, leaving less than the usual {d} MiB free", .{ context, planned.estimated_total_bytes / mib, device_bytes / mib, native_memory_estimate.fit_headroom_bytes / mib });
-        return;
+    switch (explicitContextVerdict(cfg, weights_bytes, host_embeddings, context, slots, kv_cache, device_bytes)) {
+        .fits => return,
+        .tight => |planned| {
+            log.warn("-c {d} plans {d} MiB of this card's {d} MiB, leaving less than the usual {d} MiB free", .{ context, planned / mib, device_bytes / mib, native_memory_estimate.fit_headroom_bytes / mib });
+            return;
+        },
+        .refused => |r| {
+            if (r.fit) |f|
+                log.err("-c {d} needs {d} MiB for weights and its {s} KV cache, more than this card's {d} MiB; pass -c {d} or less", .{ context, r.exact / mib, @tagName(r.format), device_bytes / mib, f })
+            else if (r.single) |f|
+                log.err("-c {d} needs {d} MiB for weights and {d} slots' {s} KV caches, more than this card's {d} MiB; with --parallel 1, pass -c {d} or less", .{ context, r.exact / mib, slots, @tagName(r.format), device_bytes / mib, f })
+            else
+                log.err("-c {d} needs {d} MiB for weights and its {s} KV cache, more than this card's {d} MiB; not even {d} tokens fit", .{ context, r.exact / mib, @tagName(r.format), device_bytes / mib, native_memory_estimate.fit_granule });
+            return error.ContextDoesNotFit;
+        },
     }
-    const ceiling = @min(context, cfg.context_length);
-    const fit = native_memory_estimate.fitContext(cfg, weights_bytes, ceiling, slots, host_embeddings, kv_cache, autoQ8(cfg, slots), device_bytes) catch null;
-    if (fit) |f|
-        log.err("-c {d} needs {d} MiB for weights and its {s} KV cache, more than this card's {d} MiB; pass -c {d} or less", .{ context, exact / mib, @tagName(format), device_bytes / mib, f.context })
-    else
-        log.err("-c {d} needs {d} MiB for weights and its {s} KV cache, more than this card's {d} MiB; not even {d} tokens fit", .{ context, exact / mib, @tagName(format), device_bytes / mib, native_memory_estimate.fit_granule });
-    return error.ContextDoesNotFit;
 }
 
 fn checkExplicitInklingContext(layout: inkling_model.Layout, weights_bytes: u64, context: u32, device_bytes: u64) error{ContextDoesNotFit}!void {
@@ -2603,19 +2648,53 @@ const ServePlanError = error{ TooManyQwen4Slots, Qwen4SlotContextTooLarge, Inval
 fn nativeServePlan(config: Config, cfg: @import("model/config.zig").ModelConfig, reduced_memory: bool, context: u32, kv_cache: ?[]const u8) ServePlanError!ServePlan {
     if (cfg.architecture == .qwen4 and !reduced_memory and config.max_parallel_explicit and config.max_parallel > 1)
         return qwen4SlotPlan(config.max_parallel, config.context_length, try qwen4SlotKv(kv_cache));
-    const single = acceleratorSingleSlot(cfg, reduced_memory) or hybridLongSingleSlot(config, cfg, reduced_memory, context);
-    return .{ .slots = cudaServeSlotCount(config.max_parallel, single), .context = context };
+    const single = acceleratorSingleSlot(cfg, reduced_memory) or longQ8SingleSlot(config, cfg, reduced_memory, context) or
+        gemmaDefaultSingleSlot(config, cfg, reduced_memory, context);
+    const slots = cudaServeSlotCount(config.max_parallel, single);
+    if (slots == 1 or !longUnfittedDefault(config, cfg, context)) return .{ .slots = slots, .context = context };
+    return if (config.max_parallel_explicit)
+        .{ .slots = slots, .context = native_fallback_context }
+    else
+        .{ .slots = 1, .context = context };
 }
 
-/// Whether a Qwen 3.5, 3.6 or 3.8 hybrid serves one request slot at a context
-/// past kv_storage.f32_max_context (its 262,144-token default, or `-c`)
-/// because `--parallel` was not given, as Qwen4 does: the long context takes
-/// the Q8 cache, which serves one slot. Asked-for slots take the F32 cache,
-/// each at the context that fits beside the others (fitDefaultContext) or
-/// `-c`. Shorter contexts keep the usual slot count.
-fn hybridLongSingleSlot(config: Config, cfg: @import("model/config.zig").ModelConfig, reduced_memory: bool, context: u32) bool {
-    const hybrid = cfg.architecture == .qwen35 or cfg.architecture == .qwen2_moe;
-    return hybrid and !reduced_memory and !config.max_parallel_explicit and context > kv_storage_mod.f32_max_context;
+/// Whether a Qwen 3.5, 3.6 or 3.8 hybrid, or Gemma 4 31B, serves one request
+/// slot at a context past kv_storage.f32_max_context (its 262,144-token
+/// default, or `-c`) because `--parallel` was not given, as Qwen4 does: the
+/// long context takes the Q8 cache, which serves one slot. Asked-for slots
+/// take the F32 cache, each at the context that fits beside the others
+/// (fitDefaultContext) or `-c`. Shorter contexts keep the usual slot count.
+/// (Gemma 4 26B-A4B serves one slot anyway: acceleratorSingleSlot.)
+fn longQ8SingleSlot(config: Config, cfg: @import("model/config.zig").ModelConfig, reduced_memory: bool, context: u32) bool {
+    const batching = cfg.architecture == .qwen35 or cfg.architecture == .qwen2_moe or (cfg.architecture == .gemma and cfg.n_experts == 0);
+    return batching and !reduced_memory and !config.max_parallel_explicit and context > kv_storage_mod.f32_max_context;
+}
+
+/// Whether Gemma 4 31B serves one request slot at its own default context
+/// (the catalog's, not `-c`) because `--parallel` was not given: that default
+/// is one sequence's, fitted to the card (fitDefaultContext), as the Qwen
+/// hybrids' is past 131,072 (longQ8SingleSlot). Asked-for slots get the
+/// context that fits beside each other.
+fn gemmaDefaultSingleSlot(config: Config, cfg: @import("model/config.zig").ModelConfig, reduced_memory: bool, context: u32) bool {
+    return cfg.architecture == .gemma and cfg.n_experts == 0 and !reduced_memory and !config.max_parallel_explicit and
+        config.context_length == null and context > native_fallback_context;
+}
+
+/// Whether `context` is a model's own long default (Muse Glimmer's 131,072)
+/// that fitDefaultContext cannot share among slots, its memory not being
+/// modelled (native_memory_estimate.scratchModelled). Such a default is one
+/// sequence's: the model serves one slot, or with an explicit --parallel the
+/// former 2,048 tokens per slot.
+fn longUnfittedDefault(config: Config, cfg: @import("model/config.zig").ModelConfig, context: u32) bool {
+    return config.context_length == null and context > native_fallback_context and
+        !native_memory_estimate.scratchModelled(cfg);
+}
+
+/// Whether a batching model serves one slot at its long default because
+/// `--parallel` was not given (nativeServePlan).
+fn longDefaultSingleSlot(config: Config, cfg: @import("model/config.zig").ModelConfig, reduced_memory: bool, context: u32) bool {
+    return !config.max_parallel_explicit and config.max_parallel > 1 and longUnfittedDefault(config, cfg, context) and
+        !acceleratorSingleSlot(cfg, reduced_memory);
 }
 
 /// nativeServePlan with the card in view: a slot context that is the model's
@@ -2629,16 +2708,73 @@ fn fittedServePlan(config: Config, cfg: @import("model/config.zig").ModelConfig,
     // (native_memory_estimate.scratchModelled), so there is nothing to fit.
     if (plan.kv != null) return plan;
     if (config.context_length == null)
-        plan.context = fitDefaultContext(cfg, weights_bytes, reduced_memory, plan.context, plan.slots, kv_cache, device_bytes, inkling)
+        plan.context = fitDefaultContext(cfg, weights_bytes, reduced_memory, plan.context, plan.slots, kv_cache, device_bytes, inkling);
+    if (!config.max_parallel_explicit)
+        plan.slots = fitSlotCount(cfg, weights_bytes, reduced_memory, plan.context, plan.slots, kv_cache, device_bytes);
+    if (config.context_length == null)
+        try checkSlotCount(cfg, weights_bytes, reduced_memory, plan.context, plan.slots, kv_cache, device_bytes)
     else
         try checkExplicitContext(cfg, weights_bytes, reduced_memory, plan.context, plan.slots, kv_cache, device_bytes, inkling);
     return plan;
 }
 
+/// The slots a server takes when `--parallel` was not given: `slots`, unless
+/// they cannot allocate `context` tokens each on this card (slotOverflow),
+/// then the most whose whole estimate fits, else one. Gemma 4 31B's four
+/// default slots of 2,048 tokens need 17 GiB of K/V beside 17 GiB of
+/// weights: two run on a 32 GB card. A count that allocates is kept, so no
+/// server that starts today changes; an asked-for count is refused instead
+/// (checkSlotCount, checkExplicitContext).
+fn fitSlotCount(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, host_embeddings: bool, context: u32, slots: u32, kv_cache: ?[]const u8, device_bytes: u64) u32 {
+    const over = slotOverflow(cfg, weights_bytes, host_embeddings, context, slots, kv_cache, device_bytes) orelse return slots;
+    log.info("{d} request slots of {d} tokens fit this card's {d} MiB ({d} by default); pass --parallel to choose", .{ over.most, context, device_bytes / (1024 * 1024), slots });
+    return over.most;
+}
+
+/// Bytes `slots` request slots of `context` tokens plan for, in the KV format
+/// they resolve to: the exact part (`exact`: resident weights, KV caches and
+/// recurrent state), else the whole estimate with `fit_headroom_bytes`, what
+/// runs rather than only allocates. Null where the format or the estimate
+/// cannot be resolved.
+fn plannedSlotBytes(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, host_embeddings: bool, context: u32, slots: u32, kv_cache: ?[]const u8, device_bytes: u64, exact: bool) ?u64 {
+    const format = native_memory_estimate.resolveFormat(cfg, weights_bytes, context, kv_cache, autoQ8(cfg, slots), device_bytes) catch return null;
+    const e = native_memory_estimate.estimate(cfg, weights_bytes, context, slots, format, host_embeddings) catch return null;
+    return if (exact) e.weights_bytes +| e.kv_bytes +| e.recurrent_bytes else e.estimated_total_bytes +| native_memory_estimate.fit_headroom_bytes;
+}
+
+/// What `slots` request slots of `context` tokens each need when they cannot
+/// even allocate on this card (their exact part exceeds it), with the most
+/// slots whose whole estimate fits (`most`, at least one): four slots of
+/// Gemma 4 31B, which keep every sliding position at 2,048 tokens, need 17
+/// GiB of K/V beside 17 GiB of weights. Null when they allocate, or when the
+/// forward's memory is not modelled.
+fn slotOverflow(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, host_embeddings: bool, context: u32, slots: u32, kv_cache: ?[]const u8, device_bytes: u64) ?struct { need: u64, most: u32 } {
+    if (!gpu.is_rocm or slots < 2 or !native_memory_estimate.scratchModelled(cfg)) return null;
+    const need = plannedSlotBytes(cfg, weights_bytes, host_embeddings, context, slots, kv_cache, device_bytes, true) orelse return null;
+    if (need <= device_bytes) return null;
+    var most = slots - 1;
+    while (most > 1) : (most -= 1) {
+        const fewer = plannedSlotBytes(cfg, weights_bytes, host_embeddings, context, most, kv_cache, device_bytes, false) orelse return null;
+        if (fewer <= device_bytes) break;
+    }
+    return .{ .need = need, .most = most };
+}
+
+/// Refuse `slots` asked-for request slots (`--parallel`; fitSlotCount lowers
+/// a default count) whose fitted default context (fitDefaultContext:
+/// `native_fallback_context` when no 4,096-token step fits) cannot allocate
+/// (slotOverflow), naming the most that run.
+fn checkSlotCount(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, host_embeddings: bool, context: u32, slots: u32, kv_cache: ?[]const u8, device_bytes: u64) error{ContextDoesNotFit}!void {
+    const over = slotOverflow(cfg, weights_bytes, host_embeddings, context, slots, kv_cache, device_bytes) orelse return;
+    const mib = 1024 * 1024;
+    log.err("{d} request slots of {d} tokens need {d} MiB for weights and KV caches, more than this card's {d} MiB; pass --parallel {d} or less", .{ slots, context, over.need / mib, device_bytes / mib, over.most });
+    return error.ContextDoesNotFit;
+}
+
 /// The KV format a plan's slots take: the plan's own, else what ZINC_KV_CACHE
 /// (`kv_cache`), the context and the slot count resolve to (autoQ8).
-fn planKvFormat(plan: ServePlan, cfg: @import("model/config.zig").ModelConfig, kv_cache: ?[]const u8) !kv_storage_mod.Format {
-    return plan.kv orelse kv_storage_mod.Format.resolve(kv_cache, autoQ8(cfg, plan.slots), plan.context);
+fn planKvFormat(plan: ServePlan, cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, kv_cache: ?[]const u8, device_bytes: u64) !kv_storage_mod.Format {
+    return plan.kv orelse native_memory_estimate.resolveFormat(cfg, weights_bytes, plan.context, kv_cache, autoQ8(cfg, plan.slots), device_bytes);
 }
 
 /// Qwen4's slots take the Q8 cache unless ZINC_KV_CACHE names a format.
@@ -2696,7 +2832,7 @@ test "Qwen4 serves one slot unless --parallel asks for 2 to 8, which split the Q
         try std.testing.expectEqual(ServePlan{ .slots = e[0], .context = e[2], .kv = .f32 }, try nativeServePlan(config, cfg, false, default_ctx, "f32"));
         // The plan names the format: Q8 slots are at contexts where one slot
         // would resolve to F32.
-        try std.testing.expectEqual(kv_storage_mod.Format.q8, try planKvFormat(try nativeServePlan(config, cfg, false, default_ctx, null), cfg, null));
+        try std.testing.expectEqual(kv_storage_mod.Format.q8, try planKvFormat(try nativeServePlan(config, cfg, false, default_ctx, null), cfg, 0, null, 0));
     }
     // An explicit -c is per slot: taken when it fits, refused when it does not.
     const four: Config = .{ .max_parallel = 4, .max_parallel_explicit = true, .context_length = 8192 };
@@ -2716,6 +2852,42 @@ test "Qwen4 serves one slot unless --parallel asks for 2 to 8, which split the Q
     try std.testing.expectEqual(catalog_mod.nativeDefaultContext(catalog_mod.find("qwen4-35b-a3b-q4k-m").?.*, .rocm).?, kv_storage_mod.qwen4_q8_slot_budget);
 }
 
+/// Gemma 4 31B's GGUF dimensions, sliding-window layout included, for the
+/// serve plan tests below.
+fn testGemma31Config() @import("model/config.zig").ModelConfig {
+    var cfg = std.mem.zeroes(@import("model/config.zig").ModelConfig);
+    cfg.architecture = .gemma;
+    cfg.n_layers = 60;
+    cfg.n_heads = 32;
+    cfg.n_kv_heads = 16;
+    cfg.head_dim = 512;
+    cfg.hidden_dim = 5376;
+    cfg.intermediate_dim = 21504;
+    cfg.vocab_size = 262144;
+    cfg.context_length = 262144;
+    cfg.sliding_window_size = 1024;
+    cfg.swa_layer_count = 50;
+    cfg.swa_kv_dim = 4096;
+    cfg.global_kv_dim = 2048;
+    return cfg;
+}
+
+fn testGemma26Config() @import("model/config.zig").ModelConfig {
+    var cfg = testGemma31Config();
+    cfg.n_layers = 30;
+    cfg.swa_layer_count = 25;
+    cfg.n_heads = 16;
+    cfg.n_kv_heads = 8;
+    cfg.hidden_dim = 2816;
+    cfg.intermediate_dim = 704;
+    cfg.shared_expert_intermediate_dim = 2112;
+    cfg.n_experts = 128;
+    cfg.n_experts_used = 8;
+    cfg.swa_kv_dim = 2048;
+    cfg.global_kv_dim = 1024;
+    return cfg;
+}
+
 test "other architectures keep their slot rules and context" {
     var cfg = std.mem.zeroes(@import("model/config.zig").ModelConfig);
     cfg.architecture = .qwen35;
@@ -2728,10 +2900,173 @@ test "other architectures keep their slot rules and context" {
     try std.testing.expectEqual(ServePlan{ .slots = 16, .context = 2048 }, try nativeServePlan(.{ .max_parallel = 16, .max_parallel_explicit = true }, cfg, false, 2048, null));
     // Their format is resolved, not planned, so an explicit Q8 still refuses slots.
     try std.testing.expectEqual(@as(?kv_storage_mod.Format, null), (try nativeServePlan(.{}, cfg, false, 2048, "q8")).kv);
-    cfg.architecture = .gemma;
-    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 262144 }, try nativeServePlan(.{}, cfg, false, 262144, null));
+    // Gemma 4 31B takes the hybrids' rule: past 131,072 tokens, default or
+    // -c, one slot with Q8, unless --parallel asks for F32 slots, which
+    // fitDefaultContext or checkExplicitContext then size.
+    cfg = testGemma31Config();
+    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 262144 }, try nativeServePlan(.{}, cfg, false, 262144, null));
+    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 262144 }, try nativeServePlan(.{ .context_length = 262144 }, cfg, false, 262144, null));
+    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 131072 }, try nativeServePlan(.{ .context_length = 131072 }, cfg, false, 131072, null));
+    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 262144 }, try nativeServePlan(.{ .max_parallel = 4, .max_parallel_explicit = true }, cfg, false, 262144, null));
+    if (gpu.is_rocm) try std.testing.expectEqual(kv_storage_mod.Format.q8, try planKvFormat(.{ .slots = 1, .context = 262144 }, cfg, 0, null, 0));
+    try std.testing.expectEqual(kv_storage_mod.Format.f32, try planKvFormat(.{ .slots = 1, .context = 131072 }, cfg, 0, null, 0));
+    try std.testing.expectEqual(kv_storage_mod.Format.f32, try planKvFormat(.{ .slots = 4, .context = 262144 }, cfg, 0, null, 0));
     cfg.architecture = .inkling2_loop;
     try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 4096 }, try nativeServePlan(.{ .max_parallel = 4, .max_parallel_explicit = true }, cfg, false, 4096, null));
+}
+
+test "a long default whose memory is not modelled serves one slot unless --parallel asks for more" {
+    var cfg = std.mem.zeroes(@import("model/config.zig").ModelConfig);
+    // Muse Glimmer batches its slots.
+    cfg.architecture = .muse_glimmer;
+    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 131072 }, try nativeServePlan(.{}, cfg, false, 131072, null));
+    // An explicit --parallel keeps the slots at the former 2,048 tokens each,
+    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 2048 }, try nativeServePlan(.{ .max_parallel = 4, .max_parallel_explicit = true }, cfg, false, 131072, null));
+    // and -c gives each slot what it names.
+    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 65536 }, try nativeServePlan(.{ .context_length = 65536 }, cfg, false, 65536, null));
+    // Without a long default nothing changes.
+    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 2048 }, try nativeServePlan(.{}, cfg, false, 2048, null));
+    // It keeps F32 at its trained length.
+    try std.testing.expectEqual(kv_storage_mod.Format.f32, try planKvFormat(.{ .slots = 1, .context = 131072 }, cfg, 0, null, 0));
+    try std.testing.expect(longDefaultSingleSlot(.{}, cfg, false, 131072));
+    try std.testing.expect(!longDefaultSingleSlot(.{}, cfg, true, 131072));
+    try std.testing.expect(!longDefaultSingleSlot(.{ .max_parallel = 4, .max_parallel_explicit = true }, cfg, false, 131072));
+    // A Gemma GGUF whose sliding-window layout the loader could not read is
+    // not modelled either, and keeps this rule.
+    cfg.architecture = .gemma;
+    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 2048 }, try nativeServePlan(.{ .max_parallel = 4, .max_parallel_explicit = true }, cfg, false, 262144, null));
+    // With its layout, Gemma 4's memory is modelled: its default is fitted,
+    // not this rule's (the 31B takes longQ8SingleSlot; the 26B MoE serves one
+    // slot anyway).
+    cfg = testGemma31Config();
+    try std.testing.expect(!longDefaultSingleSlot(.{}, cfg, false, 262144));
+    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 262144 }, try nativeServePlan(.{ .max_parallel = 4, .max_parallel_explicit = true }, cfg, false, 262144, null));
+    try std.testing.expect(longQ8SingleSlot(.{}, cfg, false, 262144));
+    cfg.n_experts = 128;
+    try std.testing.expect(!longQ8SingleSlot(.{}, cfg, false, 262144));
+    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 262144 }, try nativeServePlan(.{}, cfg, false, 262144, null));
+    cfg.n_experts = 0;
+    // A fitted forward (the Qwen hybrids) keeps its slots.
+    cfg.architecture = .qwen35;
+    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 131072 }, try nativeServePlan(.{}, cfg, false, 131072, null));
+}
+
+test "Gemma 4 31B's -c is checked against the card and its default fitted" {
+    if (!gpu.is_rocm) return error.SkipZigTest;
+    const cfg = testGemma31Config();
+    const weights = 18_307_897_584;
+    const r9700 = 34_208_743_424;
+    // F32 at 131,072 tokens needs 20 GiB on the ten global layers: refused,
+    // not allocated, naming the 69,632 that fit.
+    const refused = explicitContextVerdict(cfg, weights, false, 131072, 1, null, r9700).refused;
+    try std.testing.expectEqual(kv_storage_mod.Format.f32, refused.format);
+    try std.testing.expectEqual(@as(?u32, 69632), refused.fit);
+    try std.testing.expectEqual(@as(u32, 69632), fitDefaultContext(cfg, weights, false, 131072, 1, null, r9700, null));
+    try std.testing.expect(explicitContextVerdict(cfg, weights, false, 69632, 1, null, r9700) == .fits);
+    // Past 131,072 one slot takes Q8: F32 does not fit. An explicit 262,144
+    // runs, leaving less than the usual headroom. A default keeps F32
+    // (fitDefaultContext), so from 262,144 it is fitted to the most F32 holds.
+    try std.testing.expectEqual(kv_storage_mod.Format.q8, try planKvFormat(.{ .slots = 1, .context = 262144 }, cfg, weights, null, r9700));
+    try std.testing.expect(explicitContextVerdict(cfg, weights, false, 262144, 1, null, r9700) == .tight);
+    try std.testing.expectEqual(@as(u32, 69632), fitDefaultContext(cfg, weights, false, 262144, 1, null, r9700, null));
+    // Four F32 slots hold no 4,096-token step, nor 2,048 tokens each: refused,
+    // naming the two that run.
+    try std.testing.expectEqual(@as(u32, 2048), fitDefaultContext(cfg, weights, false, 262144, 4, null, r9700, null));
+    try std.testing.expectEqual(@as(u32, 2), slotOverflow(cfg, weights, false, 2048, 4, null, r9700).?.most);
+    const four = explicitContextVerdict(cfg, weights, false, 65536, 4, null, r9700).refused;
+    try std.testing.expectEqual(@as(?u32, null), four.fit);
+    try std.testing.expectEqual(@as(?u32, 65536), four.single);
+    // Two slots take 4,096 tokens each.
+    try std.testing.expectEqual(@as(u32, 4096), fitDefaultContext(cfg, weights, false, 262144, 2, null, r9700, null));
+    try std.testing.expect(slotOverflow(cfg, weights, false, 4096, 2, null, r9700) == null);
+    // Without the layout nothing is checked, as before.
+    var unread = cfg;
+    unread.swa_layer_count = 0;
+    try std.testing.expect(explicitContextVerdict(unread, weights, false, 131072, 1, null, r9700) == .fits);
+    try std.testing.expectEqual(@as(u32, 262144), fitDefaultContext(unread, weights, false, 262144, 1, null, r9700, null));
+}
+
+test "Gemma 4 26B-A4B keeps F32 past 131,072 tokens where it fits the card" {
+    if (!gpu.is_rocm) return error.SkipZigTest;
+    const cfg = testGemma26Config();
+    const weights = 16_868_236_288;
+    const r9700 = 34_208_743_424;
+    // Its F32 cache at 262,144 (10.4 GiB) fits beside its weights, as on
+    // main, so it keeps F32; ZINC_KV_CACHE names either.
+    try std.testing.expectEqual(kv_storage_mod.Format.f32, try planKvFormat(.{ .slots = 1, .context = 262144 }, cfg, weights, null, r9700));
+    try std.testing.expectEqual(kv_storage_mod.Format.q8, try planKvFormat(.{ .slots = 1, .context = 262144 }, cfg, weights, "q8", r9700));
+    try std.testing.expectEqual(kv_storage_mod.Format.f32, try planKvFormat(.{ .slots = 1, .context = 262144 }, cfg, weights, "f32", r9700));
+    // The fitted default resolves the same way.
+    const fit = (try native_memory_estimate.fitContext(cfg, weights, 262144, 1, false, null, autoQ8(cfg, 1), r9700)).?;
+    try std.testing.expectEqual(@as(u32, 262144), fit.context);
+    try std.testing.expectEqual(kv_storage_mod.Format.f32, fit.format);
+    // On a 16 GB card F32 would not fit: Q8.
+    try std.testing.expectEqual(kv_storage_mod.Format.q8, try planKvFormat(.{ .slots = 1, .context = 262144 }, cfg, weights, null, 16 * 1024 * 1024 * 1024));
+}
+
+test "without --parallel, Gemma 4 31B serves the most slots that fit; an asked-for count is refused" {
+    if (!gpu.is_rocm) return error.SkipZigTest;
+    const cfg = testGemma31Config();
+    const weights = 18_307_897_584;
+    const r9700 = 34_208_743_424;
+    // Four default slots of 2,048 tokens would not allocate: two run.
+    try std.testing.expectEqual(ServePlan{ .slots = 2, .context = 2048 }, try fittedServePlan(.{}, cfg, weights, false, 2048, null, r9700, null));
+    // -c 8192 without --parallel: one slot.
+    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 8192 }, try fittedServePlan(.{ .context_length = 8192 }, cfg, weights, false, 8192, null, r9700, null));
+    // Slots that allocate are kept, and so is one slot.
+    try std.testing.expectEqual(@as(u32, 2), fitSlotCount(cfg, weights, false, 4096, 2, null, r9700));
+    try std.testing.expectEqual(@as(u32, 1), fitSlotCount(cfg, weights, false, 262144, 1, null, r9700));
+    // --parallel 4 is the operator's: the plan keeps four slots, which the
+    // checks refuse (slotOverflow, explicitContextVerdict) naming what runs.
+    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 2048 }, try nativeServePlan(.{ .max_parallel = 4, .max_parallel_explicit = true }, cfg, false, 2048, null));
+    try std.testing.expect(slotOverflow(cfg, weights, false, 2048, 4, null, r9700) != null);
+    try std.testing.expect(explicitContextVerdict(cfg, weights, false, 8192, 4, null, r9700) == .refused);
+    // Without the layout nothing is modelled: the slots stay.
+    var unread = cfg;
+    unread.swa_layer_count = 0;
+    try std.testing.expectEqual(@as(u32, 4), fitSlotCount(unread, weights, false, 2048, 4, null, r9700));
+}
+
+test "Gemma 4 31B serves one slot at its F32 default, fitted to the card" {
+    if (!gpu.is_rocm) return error.SkipZigTest;
+    const cfg = testGemma31Config();
+    const weights = 18_307_897_584;
+    const r9700 = 34_208_743_424;
+    // The catalog's 131,072 is fitted to the most F32 holds beside the weights.
+    try std.testing.expect(gemmaDefaultSingleSlot(.{}, cfg, false, 131072));
+    const plan = try fittedServePlan(.{}, cfg, weights, false, 131072, null, r9700, null);
+    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 69632 }, plan);
+    try std.testing.expectEqual(kv_storage_mod.Format.f32, try planKvFormat(plan, cfg, weights, null, r9700));
+    // --parallel asks for slots, at the context that fits beside each other.
+    try std.testing.expectEqual(ServePlan{ .slots = 2, .context = 4096 }, try fittedServePlan(.{ .max_parallel = 2, .max_parallel_explicit = true }, cfg, weights, false, 131072, null, r9700, null));
+    // -c is the operator's; the fallback default keeps the usual slots.
+    try std.testing.expect(!gemmaDefaultSingleSlot(.{ .context_length = 65536 }, cfg, false, 65536));
+    try std.testing.expect(!gemmaDefaultSingleSlot(.{}, cfg, false, 2048));
+    // -c 262144 takes Q8 on one slot.
+    const long = try fittedServePlan(.{ .context_length = 262144 }, cfg, weights, false, 262144, null, r9700, null);
+    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 262144 }, long);
+    try std.testing.expectEqual(kv_storage_mod.Format.q8, try planKvFormat(long, cfg, weights, null, r9700));
+    // The 26B MoE serves one slot anyway (acceleratorSingleSlot).
+    var moe = cfg;
+    moe.n_experts = 128;
+    try std.testing.expect(!gemmaDefaultSingleSlot(.{}, moe, false, 131072));
+}
+
+test "Gemma 4 26B-A4B defaults to 262,144 tokens of F32 on a 32 GB card, and to F32 only" {
+    if (!gpu.is_rocm) return error.SkipZigTest;
+    const cfg = testGemma26Config();
+    const weights = 16_868_236_288;
+    const r9700 = 34_208_743_424;
+    const plan = try fittedServePlan(.{}, cfg, weights, false, 262144, null, r9700, null);
+    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 262144 }, plan);
+    try std.testing.expectEqual(kv_storage_mod.Format.f32, try planKvFormat(plan, cfg, weights, null, r9700));
+    // A card whose F32 cache cannot hold 262,144 gets the most F32 holds,
+    // not a longer Q8 default; -c 262144 still takes Q8 there.
+    const card24: u64 = 24 * 1024 * 1024 * 1024;
+    const smaller = try fittedServePlan(.{}, cfg, weights, false, 262144, null, card24, null);
+    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 147456 }, smaller);
+    try std.testing.expectEqual(kv_storage_mod.Format.f32, try planKvFormat(smaller, cfg, weights, null, card24));
+    try std.testing.expectEqual(kv_storage_mod.Format.q8, try planKvFormat(.{ .slots = 1, .context = 262144 }, cfg, weights, null, card24));
 }
 
 test "parseArgs: --parallel marks the slot count as asked for" {
@@ -4178,13 +4513,13 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
         if (config.context_length == null and plan.kv == null)
             plan.context = fitDefaultContext(cfg, inspection.weights_bytes, inspection.placement.host_embeddings, plan.context, plan.slots, kv_cache, device.totalMemory(), inspection.inkling);
         const context = plan.context;
-        const format = planKvFormat(plan, cfg, kv_cache) catch |err| {
+        const format = planKvFormat(plan, cfg, inspection.weights_bytes, kv_cache, device.totalMemory()) catch |err| {
             try printDiagnosticCheck(writer, report, .fail, "KV format", "{s}", .{@errorName(err)});
             return error.DiagnosticsFailed;
         };
         const slots = plan.slots;
         if (format == .q8 and (!gpu.is_rocm or !kv_storage_mod.rocmQ8Architecture(cfg.architecture) or (slots != 1 and cfg.architecture != .qwen4))) {
-            try printDiagnosticCheck(writer, report, .fail, "KV format", "Q8 requires a supported ROCm Qwen model and --parallel 1", .{});
+            try printDiagnosticCheck(writer, report, .fail, "KV format", "Q8 requires a supported ROCm Qwen or Gemma 4 model and --parallel 1", .{});
             return error.DiagnosticsFailed;
         }
         const planned = if (inspection.inkling) |layout|
@@ -4936,7 +5271,7 @@ test "Qwen4's planned slots serve with the Q8 cache and with F32" {
         for ([_]?[]const u8{ null, "q8", "f32" }) |kv_cache| {
             const plan = try nativeServePlan(.{ .max_parallel = n, .max_parallel_explicit = true }, cfg, false, 262144, kv_cache);
             try std.testing.expectEqual(n, plan.slots);
-            try checkKvSlots(try planKvFormat(plan, cfg, kv_cache), plan.slots, true);
+            try checkKvSlots(try planKvFormat(plan, cfg, 0, kv_cache, 0), plan.slots, true);
         }
     }
 }
