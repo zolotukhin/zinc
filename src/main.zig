@@ -41,6 +41,7 @@ const memory_plan = @import("gpu/memory_plan.zig");
 const kv_dtype = @import("compute/kv_dtype.zig");
 const prefill_policy = @import("compute/prefill_policy.zig");
 const kl_eval = @import("compute/kl_eval.zig");
+const teacher_force = @import("compute/teacher_force.zig");
 const process_lock_mod = @import("gpu/process_lock.zig");
 const server_runtime = @import("server/runtime.zig");
 // These modules import vulkan/ transitively — only available on Linux until T010-T014 refactor.
@@ -170,6 +171,7 @@ comptime {
     _ = @import("compute/projection_specializations.zig");
     _ = @import("compute/kv_storage.zig");
     _ = @import("compute/kl_eval.zig");
+    _ = @import("compute/teacher_force.zig");
     _ = @import("server/loop_detect.zig");
     _ = @import("compute/host_parallel.zig");
     _ = @import("build_info.zig");
@@ -1876,6 +1878,11 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
         return error.NoModelSpecified;
     };
 
+    // Refuse conflicting scoring requests before the model load, which can take minutes.
+    if (host_io.getenv("ZINC_TF_SCORE") != null and host_io.getenv("ZINC_KL_BASE") != null) {
+        log.err("Set ZINC_TF_SCORE or ZINC_KL_BASE, not both", .{});
+        return error.InvalidArgument;
+    }
     const requested_kv = @import("compute/kv_storage.zig").Format.parse(host_io.getenv("ZINC_KV_CACHE")) catch {
         log.err("ZINC_KV_CACHE must be f32 or q8", .{});
         return error.InvalidKvCacheFormat;
@@ -1904,7 +1911,9 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
     // them while retaining the same selected device and HTTP listener.
     const default_ctx: u32 = config.context_length orelse nativeDefaultContextFor(config.model_id, model_path);
     // The server fits each model's context as it loads (fittedServePlan).
-    if (config.prompt == null) return runCudaServe(&device, model_path, config, default_ctx, allocator);
+    // A scoring run (ZINC_TF_SCORE, ZINC_KL_BASE) reads its tokens from a
+    // file and needs no prompt; anything else without one serves.
+    if (config.prompt == null and !nativeScoringRun(config)) return runCudaServe(&device, model_path, config, default_ctx, allocator);
     // One sequence: the model's default fitted to the card, or `-c`. A file
     // that cannot be inspected fails to load below with its own error.
     var max_ctx = default_ctx;
@@ -1979,6 +1988,29 @@ fn batchedPrefillDefaultOn() bool {
         std.ascii.eqlIgnoreCase(v, "false") or std.ascii.eqlIgnoreCase(v, "no"));
 }
 
+/// A native CLI run (not `zinc serve` or `zinc chat`) that scores token files
+/// instead of generating: `ZINC_TF_SCORE` (teacher_force.zig) or
+/// `ZINC_KL_BASE` (kl_eval.zig).
+fn nativeScoringRun(config: Config) bool {
+    return config.command == .run and (host_io.getenv("ZINC_TF_SCORE") != null or host_io.getenv("ZINC_KL_BASE") != null);
+}
+
+/// Run the scoring that nativeScoringRun found instead of a prompt. runCuda
+/// has already refused both variables at once.
+fn runNativeScoring(fwd: anytype, model: *loader_cuda_mod.Model, tokenizer: *const tokenizer_mod.Tokenizer, max_ctx: u32, allocator: std.mem.Allocator) !void {
+    const tf_path = host_io.getenv("ZINC_TF_SCORE");
+    const kl_paths = host_io.getenv("ZINC_KL_BASE");
+    const adjust = kl_eval.LogitAdjust.of(model.config);
+    if (tf_path) |path| {
+        const out_path = if (host_io.getenv("ZINC_TF_OUT")) |o| try allocator.dupe(u8, o) else try teacher_force.defaultOutPath(allocator, path);
+        defer allocator.free(out_path);
+        return teacher_force.run(fwd, path, out_path, max_ctx, adjust, allocator);
+    }
+    const bos = if (tokenizer.prepend_bos) tokenizer.bos_id else null;
+    var it = std.mem.splitScalar(u8, kl_paths.?, ',');
+    while (it.next()) |kl_path| try kl_eval.run(fwd, kl_path, max_ctx, bos, adjust, allocator);
+}
+
 /// Tokenize the prompt, prefill, greedily generate, and print — shared by the
 /// Qwen and Gemma native CUDA/ROCm forward paths (`fwd` is duck-typed: needs `decodeStep`
 /// and `d.vocab`).
@@ -1991,13 +2023,11 @@ fn runCudaDecode(fwd: anytype, model: *loader_cuda_mod.Model, config: Config, ma
     defer tokenizer.deinit();
 
     const Fwd = @TypeOf(fwd.*);
-    if (comptime @hasDecl(Fwd, "readLogits") and @hasDecl(Fwd, "resetState") and @hasDecl(Fwd, "prefillBatched")) {
-        if (host_io.getenv("ZINC_KL_BASE")) |kl_paths| {
-            const bos = if (tokenizer.prepend_bos) tokenizer.bos_id else null;
-            var it = std.mem.splitScalar(u8, kl_paths, ',');
-            while (it.next()) |kl_path| try kl_eval.run(fwd, kl_path, max_ctx, bos, allocator);
-            return;
-        }
+    if (nativeScoringRun(config)) {
+        if (comptime !(@hasDecl(Fwd, "readLogits") and @hasDecl(Fwd, "resetState") and @hasDecl(Fwd, "prefillBatched"))) {
+            log.err("ZINC_TF_SCORE and ZINC_KL_BASE need a forward pass that reads back its logits; this model's does not", .{});
+            return error.ScoringUnsupported;
+        } else return runNativeScoring(fwd, model, &tokenizer, max_ctx, allocator);
     }
     const prompt = config.prompt.?;
 

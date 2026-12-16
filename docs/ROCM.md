@@ -313,6 +313,32 @@ against the log-probabilities that `llama-perplexity --kl-divergence-base`
 saves; `ZINC_KL_CHUNKS` limits the chunks. Pass `-c` of at least the file's
 chunk size.
 
+`ZINC_TF_SCORE=<file>` makes a CLI run teacher-force a reply instead: it
+prefills the file's prompt in one batch, then feeds the reply one decode step
+at a time and writes each token's negative log-likelihood, its rank and
+ZINC's own top token to `ZINC_TF_OUT` (default: the input path plus
+`.scores`). When ZINC's greedy reply departs from llama.cpp's, this tells
+drift from a fault: scored on llama.cpp's own reply, a faithful build shows
+about llama.cpp's NLL, a flat gap from the first quarter of the reply to the
+last, and different top tokens only at near ties. `tools/teacher_force.py`
+gets the reply from a running `llama-server` and compares the two:
+
+```bash
+python3 tools/teacher_force.py reference --server http://127.0.0.1:<port> \
+  --prompt-file prompt.txt --chat --max-tokens 1024 --out tf
+ZINC_TF_SCORE=tf/tf.bin zinc -m model.gguf
+python3 tools/teacher_force.py compare --reference tf/reference.jsonl \
+  --zinc tf/tf.bin.scores --watch "<text in the reply>"
+```
+
+Both engines see the server's token ids, so tokenizers cannot differ. Each
+line also records the token ZINC's argmax picked at that step; `compare`
+fails if one sits more than 0.001 logits below the scored top token, which
+would mean the scores are not of the logits ZINC samples from. A scoring run
+needs no `--prompt`. Both scorers apply the model's logit scale and final
+soft cap, as sampling does. Native CLI only (ROCm, CUDA): Qwen, Gemma, Muse
+and Inkling.
+
 ## Community fine-tunes
 
 The catalog also pins three community checkpoints: two uncensored ones and
