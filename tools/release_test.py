@@ -862,6 +862,77 @@ class ReleaseTest(unittest.TestCase):
                 self.assertTrue(path.is_dir())
             self.assertFalse(path.exists())
 
+    def test_inherited_reservation_accepts_only_the_descriptor_that_holds_it(self):
+        path = self.root / "group-reservation"
+        for text in ("", "-1", "x3", "3 ", "1" * 10, None):
+            with self.subTest(descriptor=text), self.assertRaisesRegex(ValueError, "malformed"):
+                with release_lib.inherited_reservation(path, text):
+                    self.fail("a malformed descriptor was accepted")
+        closed = os.open(self.root, os.O_RDONLY)
+        os.close(closed)
+        with self.assertRaisesRegex(ValueError, "not open in this process"):
+            with release_lib.inherited_reservation(path, str(closed)):
+                self.fail("a closed descriptor was accepted")
+        with release_lib.worker_reservation(path) as descriptor:
+            other = os.open(self.root / "unrelated", os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                with self.assertRaisesRegex(ValueError, "not this worker's reservation"):
+                    with release_lib.inherited_reservation(path, str(other)):
+                        self.fail("another file's descriptor was accepted")
+            finally:
+                os.close(other)
+            # The same lock file opened separately is a different open file
+            # description: it does not hold the lock, the group does.
+            second = os.open(self.root / ".group-reservation.flock", os.O_RDWR)
+            try:
+                with self.assertRaisesRegex(ValueError, "reserved"):
+                    with release_lib.inherited_reservation(path, str(second)):
+                        self.fail("a descriptor without the lock was accepted")
+            finally:
+                os.close(second)
+            for _ in range(2):  # Profile after profile, inside one reservation.
+                with release_lib.inherited_reservation(path, str(descriptor)) as inherited:
+                    self.assertEqual(inherited, descriptor)
+                # Leaving a profile neither retires nor unlocks the group's reservation.
+                self.assertTrue(path.is_dir())
+                with self.assertRaisesRegex(ValueError, "reserved"):
+                    with release_lib.worker_reservation(path):
+                        self.fail("a waiter took the reservation between profiles")
+            with self.assertRaisesRegex(ValueError, "changed while held"):
+                with release_lib.inherited_reservation(path, str(descriptor)):
+                    (path / "stray").write_text("profile output in the reservation")
+            (path / "stray").unlink()
+        self.assertFalse(path.exists())
+        # A descriptor that holds the lock without a published reservation.
+        unpublished = os.open(self.root / ".group-reservation.flock", os.O_RDWR)
+        try:
+            with self.assertRaisesRegex(ValueError, "not published"):
+                with release_lib.inherited_reservation(path, str(unpublished)):
+                    self.fail("an unpublished reservation was accepted")
+        finally:
+            os.close(unpublished)
+
+    def test_a_profile_process_inherits_the_group_reservation_only_through_its_descriptor(self):
+        path = self.root / "process-reservation"
+        code = ("import os,sys\nfrom pathlib import Path\nsys.path.insert(0,sys.argv[1])\n"
+                "import release_lib as lib\n"
+                "with lib.inherited_reservation(Path(sys.argv[2]),os.environ[lib.GROUP_RESERVATION_FD]):\n"
+                " print('inside',flush=True)\n")
+        with release_lib.worker_reservation(path) as descriptor:
+            env = {**os.environ, release_lib.GROUP_RESERVATION_FD: str(descriptor)}
+            for passed, log in (((descriptor,), self.root / "inherited.log"), ((), self.root / "not-passed.log")):
+                with release_gpu.process([sys.executable, "-c", code, str(ROOT / "tools"), str(path)], log, self.root, env,
+                                         pass_fds=passed) as child:
+                    returncode = child.wait(timeout=30)
+                with self.subTest(passed=passed):
+                    if passed:
+                        self.assertEqual((returncode, log.read_text()), (0, "inside\n"))
+                    else:
+                        self.assertNotEqual(returncode, 0)
+                        self.assertIn("not open in this process", log.read_text())
+                self.assertTrue(path.is_dir())
+        self.assertFalse(path.exists())
+
     def test_worker_readiness_schema_cannot_be_aggregated_as_release_evidence(self):
         reports = self.root / "reports"
         reports.mkdir()
@@ -1122,12 +1193,22 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(len(json.loads(preview.getvalue())["include"]), 3)
 
     def test_shared_worker_profiles_run_sequentially_and_failure_stops_the_group(self):
+        lock = self.root / "rdna4-reservation"
+        write_json(self.root / "worker.json", {"lock_directory": str(lock)})
         for fail_at in (None, 0, 1, "interrupt", "timeout"):
-            launched, active, workdirs = [], [], []
+            launched, active, workdirs, descriptors = [], [], [], []
             @contextlib.contextmanager
-            def child(command, log, work, env, grace_seconds):
+            def child(command, log, work, env, grace_seconds, pass_fds):
                 self.assertEqual(grace_seconds, release_gpu_group.CHILD_CLEANUP_GRACE_SECONDS)
                 self.assertFalse(active)
+                # Each profile inherits the group's one reservation; nobody
+                # else can take the worker while a profile runs or between two.
+                self.assertEqual(pass_fds, (int(env[release_lib.GROUP_RESERVATION_FD]),))
+                descriptors.append(pass_fds[0])
+                self.assertTrue(lock.is_dir())
+                with self.assertRaisesRegex(ValueError, "reserved"):
+                    with release_lib.worker_reservation(lock):
+                        self.fail("a waiter took the worker inside the group")
                 profile = command[command.index("--profile") + 1]
                 self.assertTrue(Path(command[command.index("--directory") + 1]).is_absolute())
                 self.assertEqual(Path(command[command.index("--output") + 1]).name, profile + ".json")
@@ -1151,6 +1232,7 @@ class ReleaseTest(unittest.TestCase):
             # Vulkan profile and ROCm, which exercises a two-profile group.
             preview = release_lib.release_policy({k: v for k, v in policy().items() if k != "release"})
             with self.subTest(fail_at=fail_at), patch.object(release_gpu_group.gpu, "process", side_effect=child), \
+                    patch.dict(os.environ, {"ZINC_RELEASE_WORKER_CONFIG": str(self.root / "worker.json")}), \
                     patch.object(release_gpu_group, "release_policy", return_value=preview), contextlib.redirect_stdout(io.StringIO()):
                 if fail_at is None:
                     release_gpu_group.check_group("ZINC_RUNNER_RDNA4", self.root, self.root / "passed")
@@ -1166,6 +1248,11 @@ class ReleaseTest(unittest.TestCase):
             self.assertFalse(active)
             self.assertTrue(all(not path.exists() for path in workdirs))
             self.assertEqual(launched, ["vulkan-rdna4"] if fail_at in (0, "interrupt", "timeout") else ["vulkan-rdna4", "rocm-rdna4"])
+            self.assertEqual(len(set(descriptors)), 1)
+            # However the group ended, it retired and released its reservation.
+            self.assertFalse(lock.exists())
+            with release_lib.worker_reservation(lock):
+                pass
         with patch.object(release_gpu_group.gpu, "process") as process, self.assertRaisesRegex(ValueError, "unknown release worker role"):
             release_gpu_group.check_group("ZINC_RUNNER_METAL_APPLE7", self.root, self.root / "preview-only")
         process.assert_not_called()
@@ -2256,7 +2343,7 @@ class ReleaseTest(unittest.TestCase):
         for entrypoint in ("candidate", "readiness"):
             failures = [None, "library", "during_version_probe", "stale_server", "wrong_backend", "late_cleanup", "sliding_window"]
             if entrypoint == "readiness": failures += ["wrong_validation", "dirty_validation"]
-            else: failures += ["busy_bench", "model_diagnostics"]
+            else: failures += ["busy_bench", "model_diagnostics", "inherited"]
             for failure in failures:
                 folder = self.root / (entrypoint + "-" + str(failure))
                 reference, tree = folder / "reference", folder / "package"
@@ -2331,7 +2418,17 @@ class ReleaseTest(unittest.TestCase):
                     def run():
                         if entrypoint == "candidate": release_gpu.main()
                         else: release_worker.check(args)
-                    if failure:
+                    if failure == "inherited":
+                        # Under release_gpu_group.py: the profile runs inside the
+                        # group's reservation and leaves it held and published.
+                        group = stack.enter_context(release_lib.worker_reservation(folder / "reservation"))
+                        stack.enter_context(patch.dict(os.environ, {release_lib.GROUP_RESERVATION_FD: str(group)}))
+                        stack.enter_context(patch.object(release_gpu, "worker_reservation", side_effect=AssertionError("profile re-reserved")))
+                        inner = run
+                        def run():
+                            inner()
+                            self.assertTrue((folder / "reservation").is_dir())
+                    if failure and failure != "inherited":
                         reason = {"library": "reference artifacts changed", "during_version_probe": "reference artifacts changed",
                                   "stale_server": "reference executable", "wrong_backend": "native GPU backend",
                                   "wrong_validation": "validation checkout differs", "dirty_validation": "validation checkout is dirty",

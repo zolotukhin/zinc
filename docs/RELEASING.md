@@ -104,8 +104,11 @@ Candidates queue one job per worker role. A role with several selected profiles,
 such as the R9700 when its legacy Vulkan profile runs beside ROCm, checks them
 sequentially and uploads an individual report for each profile. This avoids
 losing one backend's pending job to GitHub's concurrency-group queue limit.
-Each child owns its GPU processes and reservation; a failed profile stops the
-group and prevents certification. Each profile has a 150-minute budget. The
+The group reserves the worker once, before its first profile, and releases it
+after its last: each child inherits that reservation instead of taking its own,
+so no other job or GPU session can take the card between two profiles. A
+profile run on its own reserves the worker itself, as before. Each child owns
+its GPU processes; a failed profile stops the group and prevents certification. Each profile has a 150-minute budget. The
 job budget includes every sequential profile plus 15 minutes for checkout,
 artifact transfer and report upload: 165 minutes per role in the release scope,
 or 315 for the R9700 when its legacy Vulkan profile also runs.
