@@ -22,7 +22,13 @@ validated on `main` and are not release-qualification rows.
 **0.5.0 qualifies the Vulkan archive on the R9700 again**, because the Intel
 host was unreachable when it was cut: its scope selects `vulkan-rdna4` beside
 `rocm-rdna4`, as 0.3.1's did, and no Intel hardware checked 0.5.0. 0.5.0
-changes no Vulkan inference code.
+changes no Vulkan inference code. [Linux 0.5.0 is published](https://github.com/zolotukhin/zinc/releases/tag/v0.5.0),
+and its [validation report](/zinc/validation/release-candidate-0.5.0.json)
+identifies the certified archive bytes and hardware checks. Its model rows are
+Qwen 3.5 9B, Qwen 3.6 27B and Qwen 3.8 27B at 4,096 tokens on both profiles,
+plus Gemma 4 26B-A4B and Gemma 4 31B at 4,096 tokens and Qwen3 0.6B at 2,048
+tokens on `vulkan-rdna4`. Qwen4 35B-A3B and the 262,144-token defaults are validated on `main` and are
+not release-qualification rows.
 
 **0.5.0 also qualifies without the allocation failure probe.** The probe
 started the ROCm server with Qwen 3.5 9B and switched to Qwen 3.8 27B at

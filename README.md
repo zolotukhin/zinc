@@ -35,16 +35,16 @@ These steps install the published Linux release for an AMD Radeon card
 (HIP/ROCm). For Intel, macOS, NVIDIA or a source build, see
 [Install](#install).
 
-**1. Install ZINC 0.4.0.** Download the installer and read it first:
+**1. Install ZINC 0.5.0.** Download the installer and read it first:
 
 ```bash
-curl -fL https://github.com/zolotukhin/zinc/releases/download/v0.4.0/install.sh -o install.sh
+curl -fL https://github.com/zolotukhin/zinc/releases/download/v0.5.0/install.sh -o install.sh
 ```
 
 Then install and put `zinc` on your PATH:
 
 ```bash
-ZINC_VERSION=v0.4.0 ZINC_BACKEND=rocm bash install.sh
+ZINC_VERSION=v0.5.0 ZINC_BACKEND=rocm bash install.sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
@@ -230,16 +230,18 @@ for their second turn together, against 33.9 s without
 
 ## Install
 
-[Linux 0.4.0](https://github.com/zolotukhin/zinc/releases/tag/v0.4.0) ships
+[Linux 0.5.0](https://github.com/zolotukhin/zinc/releases/tag/v0.5.0) ships
 for HIP/ROCm on AMD and for Vulkan.
 
-- **What 0.4.0 was qualified on:** the HIP binary on the R9700 with ROCm
-  10.2.0, and the Vulkan binary on the Intel Arc Pro B70 with Mesa. Both
-  passed a clean install from the published release.
+- **What 0.5.0 was qualified on:** the HIP binary on the R9700 with ROCm
+  10.2.0, and the Vulkan binary on the same R9700 with RADV. No Intel hardware
+  checked 0.5.0; 0.4.0 is the latest release qualified on the Intel Arc Pro
+  B70. Both archives passed a clean install from the published release.
 - **Models qualified with the release:** Qwen 3.5 9B, 3.6 27B and 3.8 27B at
-  4,096 tokens. Qwen4 35B-A3B is validated on `main`, outside the release
-  rows. Details are in
-  [release validation](https://github.com/zolotukhin/zinc/releases/download/v0.4.0/validation.json).
+  4,096 tokens on both archives. The Vulkan archive also qualified Gemma 4
+  26B-A4B and 31B at 4,096 tokens and Qwen3 0.6B at 2,048. Qwen4 35B-A3B and the 262,144-token defaults are validated on
+  `main`, outside the release rows. Details are in
+  [release validation](https://github.com/zolotukhin/zinc/releases/download/v0.5.0/validation.json).
 - **What you need:** your GPU driver and runtime. HIP/ROCm also needs its
   matching libraries and runtime-compilation headers
   ([HIP setup](docs/ROCM.md)). No Zig, Git or Python is needed.
@@ -266,9 +268,14 @@ and [GitHub Releases](https://github.com/zolotukhin/zinc/releases).
   it is the legacy path.
 
   ```bash
-  ZINC_VERSION=v0.4.0 ZINC_BACKEND=vulkan bash install.sh
+  ZINC_VERSION=v0.5.0 ZINC_BACKEND=vulkan bash install.sh
   zinc --check
   ```
+
+  0.5.0's Vulkan archive was not checked on Intel hardware. For 0.4.0, the
+  latest Intel-qualified release, run
+  [0.4.0's installer](https://github.com/zolotukhin/zinc/releases/download/v0.4.0/install.sh)
+  with `ZINC_VERSION=v0.4.0 ZINC_BACKEND=vulkan`.
 
 - **Catalog coverage:** catalog models are tested on 16 GB and 32 GB RDNA4
   cards. On RDNA3 and smaller cards `zinc model list` is empty: use

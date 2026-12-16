@@ -30,10 +30,10 @@ const index = {
 test('stable installation guidance follows the published GPU certificate', () => {
   expect(publishedRelease.status).toBe('passed');
   expect(STABLE_RELEASE).toBe(publishedRelease.version);
-  // 0.4.0 qualifies its Vulkan archive on Intel again, as 0.2.0 did; 0.3.1's ran on the R9700.
+  // 0.5.0 qualifies its Vulkan archive on the R9700, as 0.3.1 did; 0.4.0's ran on Intel.
   expect(publishedRelease.profiles.map((row: { profile: string }) => row.profile).sort()).toEqual([
     'rocm-rdna4',
-    'vulkan-intel-xe2',
+    'vulkan-rdna4',
   ]);
 });
 
