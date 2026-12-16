@@ -1456,6 +1456,16 @@ class ReleaseTest(unittest.TestCase):
         write_json(path, original)
 
     def test_allocation_failure_recovery_is_bound_to_the_frozen_candidate(self):
+        # The live 0.5.0 policy has no probe (see LiveReleaseScopeTest); the
+        # gate must still bind one to the candidate when a policy names it.
+        data = read_json(release_lib.POLICY_PATH)
+        data["allocation_failure_probes"] = {"rocm-rdna4": [
+            {"initial_model": "qwen35-9b-q4k-m", "replacement_model": "qwen38-27b-q4k-m", "context": 262144}]}
+        policy_path = self.root / "probe-targets.json"
+        write_json(policy_path, data)
+        scope = patch.object(release_lib, "POLICY_PATH", policy_path)
+        scope.start()
+        self.addCleanup(scope.stop)
         directory, reports = self.candidate()
         self.aggregate(directory, reports)
         path = reports / "rocm-rdna4.json"
@@ -3237,6 +3247,17 @@ class LiveReleaseScopeTest(unittest.TestCase):
         scoped = release_lib.release_policy(live)
         self.assertEqual([t["id"] for t in scoped["targets"]], ["linux-x86_64-vulkan", "linux-x86_64-rocm"])
         self.assertEqual([p["id"] for p in scoped["gpu_profiles"]], ["vulkan-rdna4", "rocm-rdna4"])
+
+    def test_live_policy_has_no_allocation_failure_probe(self):
+        # 0.4.0's probe switched from Qwen 3.5 9B to Qwen 3.8 27B at 262,144
+        # tokens and expected the load to fail (HTTP 500). 0.5.0 takes the Q8
+        # cache past 131,072 tokens, so the 27B fits there; at 131,072 or
+        # fewer the server refuses it before loading (HTTP 400), which the
+        # probe rightly does not accept. No context the probe allows reaches
+        # a failed load, so 0.5.0 qualifies without it (the user's decision).
+        # Restoring a probe is a release decision: edit this test with it.
+        live = policy(ROOT / "config/release/targets.json")
+        self.assertEqual(live["allocation_failure_probes"], {})
 
 
 if __name__ == "__main__":
