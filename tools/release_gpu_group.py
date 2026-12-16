@@ -34,7 +34,10 @@ def check_group(role, directory, output):
     # profile, a blocking waiter (another session's GPU window) could take the
     # lock between two profiles and fail the second with "GPU worker is
     # reserved". Profiles share the reservation (worker_for_profile refuses a
-    # per-profile lock_directory), so each child inherits this descriptor.
+    # per-profile lock_directory; release_test.py's
+    # test_backend_device_indices_can_differ_but_the_physical_reservation_cannot),
+    # and each child reads the same ZINC_RELEASE_WORKER_CONFIG from this
+    # environment, so it inherits this descriptor for the same lock file.
     config_path = os.environ.get("ZINC_RELEASE_WORKER_CONFIG")
     require(config_path, "worker must set ZINC_RELEASE_WORKER_CONFIG to its private configuration file")
     lock_directory = read_json(config_path).get("lock_directory")

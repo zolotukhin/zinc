@@ -212,7 +212,8 @@ def inherited_reservation(path, descriptor_text):
         held = os.fstat(descriptor)
         named = os.stat(path.parent / ("." + path.name + ".flock"), follow_symlinks=False)
     except OSError:
-        raise ValueError("inherited worker reservation is not open in this process") from None
+        raise ValueError("inherited worker reservation is not open in this process; "
+                         "only release_gpu_group.py sets " + GROUP_RESERVATION_FD) from None
     require(stat.S_ISREG(named.st_mode) and (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino),
             "inherited descriptor is not this worker's reservation")
     try:
