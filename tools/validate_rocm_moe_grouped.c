@@ -3,7 +3,7 @@
 //   -Isrc/cuda -I/opt/rocm/include tools/validate_rocm_moe_grouped.c \
 //   src/rocm/rocm_shim.c -L/opt/rocm/lib -Wl,-rpath,/opt/rocm/lib \
 //   -lamdhip64 -lhiprtc -lhipblas -lm -o /tmp/validate-rocm-moe-grouped
-// ROCR_VISIBLE_DEVICES=<device> /tmp/validate-rocm-moe-grouped
+// ROCR_VISIBLE_DEVICES=<device> /tmp/validate-rocm-moe-grouped [time]
 // A speculative verify of three or more rows runs Qwen4's MoE gate/up through
 // dmmv_q4k_experts_gu_grouped, which dequantizes each routed weight once for
 // every token sent to that expert. Decode runs dmmv_q4k_experts_gu_wave, one
@@ -13,13 +13,21 @@
 // gate scalar must match bit for bit. Both are also checked against
 // double-precision CPU math, so a pair that is wrong the same way fails too.
 // Decode's down kernel and the verify's pointer-offset twin
-// (dmmv_q4k_experts_down_wave_t) must likewise agree on every output.
+// (dmmv_q4k_experts_down_wave_t) must likewise agree on every output, and so
+// must the grouped down kernel. The _v2 pair (scales decoded once per
+// half-wave, F16-denormal nibbles, DPP sums) must match its originals bit
+// for bit, as built and built with -DZINC_DPP_CHECK, which traps at a lane
+// exchange that runs with any lane of the warp inactive. With `time`, the
+// grouped pairs are also timed at four tokens over 256 experts, cycling
+// through sixteen routings so the experts read do not stay in the GPU's
+// caches (the order alternates, the median of seven rounds is printed).
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 enum { K = 2048, M = 512, NU = 8, SH = 512, MAX_T = 8, MAX_EXPERTS = 256 };
 enum { BPR = K / 256, Q4K_BYTES = 144, Q8_BLOCKS = K / 32, Q8_BYTES = 34 };
@@ -148,13 +156,40 @@ static void set_scales(uint8_t *gate, uint8_t *up, uint8_t *sh_gate, uint8_t *sh
     }
 }
 
-int main(void) {
+static CudaPipe *checked_pipeline(const char *name) {
+    static const char *check[] = {"-DZINC_DPP_CHECK"};
+    CudaPipe *p = cuda_create_pipeline(ctx, src, name, check, 1);
+    if (!p) fail(name);
+    return p;
+}
+static double now_us(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e6 + t.tv_nsec / 1e3;
+}
+static int by_value(const void *a, const void *b) {
+    const double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+// Bitwise comparison of n floats; a NaN in `a` counts as a difference.
+static unsigned differ(const float *a, const float *b, size_t n) {
+    unsigned d = 0;
+    for (size_t i = 0; i < n; i++) d += memcmp(&a[i], &b[i], 4) != 0 || a[i] != a[i];
+    return d;
+}
+
+int main(int argc, char **argv) {
+    const int timing = argc > 1 && strcmp(argv[1], "time") == 0;
     ctx = cuda_init(0);
     if (!ctx) fail("GPU context");
     src = source();
     CudaPipe *router = pipeline("moe_router_topk"), *wave = pipeline("dmmv_q4k_experts_gu_wave");
     CudaPipe *grouped = pipeline("dmmv_q4k_experts_gu_grouped");
     CudaPipe *down = pipeline("dmmv_q4k_experts_down_wave"), *down_t = pipeline("dmmv_q4k_experts_down_wave_t");
+    CudaPipe *down_grouped = pipeline("dmmv_q4k_experts_down_grouped");
+    CudaPipe *grouped_v2 = pipeline("dmmv_q4k_experts_gu_grouped_v2"), *down_v2 = pipeline("dmmv_q4k_experts_down_grouped_v2");
+    CudaPipe *grouped_v2c = checked_pipeline("dmmv_q4k_experts_gu_grouped_v2");
+    CudaPipe *down_v2c = checked_pipeline("dmmv_q4k_experts_down_grouped_v2");
     // With ZINC_MOE_DUMP=<file>, every case's outputs are written there, so
     // two builds of the kernels can be compared byte for byte.
     const char *dump_path = getenv("ZINC_MOE_DUMP");
@@ -186,8 +221,9 @@ int main(void) {
     // The down kernels reuse the up weights as [K rows, M inputs] per expert
     // (the same bytes per expert) and the shared gate as the shared down.
     float *y_wave = allocate(MAX_T * K * 4), *y_t = allocate(MAX_T * K * 4), *y_zero = allocate(MAX_T * K * 4);
+    float *y_other = allocate(MAX_T * K * 4);
     CudaBuf *y_a = buffer(MAX_T * K * 4), *y_b = buffer(MAX_T * K * 4);
-    unsigned down_cases = 0, down_failed = 0;
+    unsigned down_cases = 0, down_failed = 0, v2_failed = 0;
 
     // Sixteen experts send several tokens to one expert, past four for the
     // grouped kernel's second pass; 256 is Qwen4's own count.
@@ -233,6 +269,18 @@ int main(void) {
             run(grouped, SH / 8 + 1 + (T * NU * M + 7) / 8, 1, 256, grouped_args, 9, &gp, sizeof gp);
             download(act_b, act_again, (size_t)T * STRIDE * 4);
             const unsigned repeat_differs = memcmp(act_again, act_grouped, (size_t)T * STRIDE * 4) != 0;
+            // The _v2 kernel, both builds, against the original grouped one.
+            unsigned diff_v2 = 0;
+            for (unsigned b = 0; b < 2; b++) {
+                cuda_upload(ctx, act_b, nan_fill, act_bytes);
+                run(b ? grouped_v2c : grouped_v2, SH / 8 + 1 + (T * NU * M + 7) / 8, 1, 256, grouped_args, 9, &gp, sizeof gp);
+                download(act_b, act_again, (size_t)T * STRIDE * 4);
+                float gs_v2[MAX_T];
+                download(gs_b, gs_v2, T * 4);
+                const unsigned d = differ(act_again, act_grouped, (size_t)T * STRIDE) + differ(gs_v2, gs_grouped, T);
+                if (d) printf("    gu_grouped_v2%s: %u values differ from dmmv_q4k_experts_gu_grouped\n", b ? " (DPP check build)" : "", d);
+                diff_v2 += d;
+            }
 
             // Bit comparison, by what produced the value.
             unsigned diff_routed = 0, diff_shared = 0, diff_gate = 0, first_t = ~0u, first_s = 0, first_row = 0;
@@ -303,7 +351,22 @@ int main(void) {
             unsigned diff_down = 0;
             for (unsigned i = 0; i < T * K; i++) diff_down += memcmp(&y_wave[i], &y_t[i], 4) != 0 || y_wave[i] != y_wave[i];
             if (diff_down) printf("    down: %u of %u outputs differ between dmmv_q4k_experts_down_wave and _t\n", diff_down, T * K);
+            // The grouped down kernels on the router's expert table, against decode's.
+            const ExpertsGroupPush dg = {K, M, SLICE, 0, NU, 1, T};
+            CudaBuf *down_g[] = {up_buf, act_a, y_b, routing, sh_gate_buf, gs_a, group};
+            CudaPipe *const down_grouped_pipes[] = {down_grouped, down_v2, down_v2c};
+            static const char *const down_grouped_names[] = {"down_grouped", "down_grouped_v2", "down_grouped_v2 (DPP check build)"};
+            for (unsigned g = 0; g < 3; g++) {
+                cuda_upload(ctx, y_b, y_zero, MAX_T * K * 4);
+                run(down_grouped_pipes[g], K / 8, 1, 256, down_g, 7, &dg, sizeof dg);
+                download(y_b, y_other, (size_t)T * K * 4);
+                const unsigned d = differ(y_other, y_wave, (size_t)T * K);
+                if (d) printf("    %s: %u of %u outputs differ from dmmv_q4k_experts_down_wave\n", down_grouped_names[g], d, T * K);
+                if (g == 0) diff_down += d;
+                else diff_v2 += d;
+            }
             down_failed += diff_down != 0;
+            v2_failed += diff_v2 != 0;
             down_cases++;
             if (dump) {
                 fwrite(act_wave, 4, (size_t)T * STRIDE, dump);
@@ -316,12 +379,64 @@ int main(void) {
         }
     }
     if (dump) fclose(dump);
-    printf("down: decode's kernel and the verify twin agree bit for bit in %u of %u cases\n", down_cases - down_failed, down_cases);
-    if (failed || down_failed) {
-        printf("FAIL: gate/up differs in %u of %u cases, down in %u of %u\n", failed, cases, down_failed, down_cases);
+    printf("down: decode's kernel, the verify twin and the grouped kernel agree bit for bit in %u of %u cases\n",
+           down_cases - down_failed, down_cases);
+    printf("_v2 pair: matches the originals bit for bit in %u of %u cases\n", cases - v2_failed, cases);
+    if (failed || down_failed || v2_failed) {
+        printf("FAIL: gate/up differs in %u of %u cases, down in %u of %u, the _v2 pair in %u of %u\n", failed, cases, down_failed,
+               down_cases, v2_failed, cases);
         return 1;
     }
     printf("PASS %u cases (%zu act values checked against the CPU, %u experts with a second pass): grouped and per-token gate/up, "
-           "and both down kernels, match bit for bit\n", cases, values, second_pass);
+           "the three down kernels and the _v2 pair match bit for bit\n", cases, values, second_pass);
+    if (!timing) return 0;
+
+    // Timing at four tokens over 256 experts: sixteen routings, each from
+    // its own activations, so consecutive calls read different experts.
+    enum { TT = 4, ROUTES = 16, CALLS = 64, ROUNDS = 7 };
+    CudaBuf *groups[ROUTES], *routings[ROUTES];
+    for (unsigned r = 0; r < ROUTES; r++) {
+        for (unsigned i = 0; i < TT * K; i++) x[i] = random_value();
+        cuda_upload(ctx, x_buf, x, TT * K * 4);
+        groups[r] = upload(zeros, sizeof zeros);
+        routings[r] = buffer(MAX_T * 2 * NU * 4);
+        cuda_upload(ctx, counter, zeros, MAX_T * 4);
+        const RouterTopkPush rp = {MAX_EXPERTS, K, NU, TT};
+        CudaBuf *router_args[] = {router_buf, x_buf, logits, routings[r], counter, groups[r]};
+        run(router, (MAX_EXPERTS + 3) / 4, TT, 128, router_args, 6, &rp, sizeof rp);
+    }
+    double us[4][ROUNDS];
+    const ExpertsGroupPush gp = {M, K, SLICE, SLICE, NU, SH, TT}, dg = {K, M, SLICE, 0, NU, 1, TT};
+    for (unsigned round = 0; round < ROUNDS + 1; round++)
+        for (unsigned k = 0; k < 4; k++) {
+            const unsigned which = round & 1u ? 3u - k : k;  // ABBA order within each round
+            CudaCmd *cmd = cuda_begin_command(ctx);
+            if (!cmd) fail("command begin");
+            const double t0 = now_us();
+            for (unsigned i = 0; i < CALLS; i++) {
+                const unsigned r = i % ROUTES;
+                if (which < 2) {
+                    CudaBuf *args[] = {gate_buf, up_buf, x_buf, act_b, groups[r], sh_gate_buf, sh_up_buf, sh_gi_buf, gs_b};
+                    const unsigned grid[] = {SH / 8 + 1 + (TT * NU * M + 7) / 8, 1, 1}, block[] = {256, 1, 1};
+                    cuda_dispatch(cmd, which ? grouped_v2 : grouped, grid, block, args, 9, &gp, sizeof gp, 0);
+                } else {
+                    CudaBuf *args[] = {up_buf, act_a, y_b, routings[r], sh_gate_buf, gs_a, groups[r]};
+                    const unsigned grid[] = {K / 8, 1, 1}, block[] = {256, 1, 1};
+                    cuda_dispatch(cmd, which == 3 ? down_v2 : down_grouped, grid, block, args, 7, &dg, sizeof dg, 0);
+                }
+            }
+            cuda_commit_and_wait(cmd);
+            if (cuda_execution_failed(ctx)) fail("timed launch");
+            if (round > 0) us[which][round - 1] = (now_us() - t0) / CALLS;  // round 0 warms up
+        }
+    static const char *const names[] = {"gu_grouped", "gu_grouped_v2", "down_grouped", "down_grouped_v2"};
+    double median[4];
+    for (unsigned k = 0; k < 4; k++) {
+        qsort(us[k], ROUNDS, sizeof us[k][0], by_value);
+        median[k] = us[k][ROUNDS / 2];
+        printf("TIME %-16s T=%u: median %.2f us per call (min %.2f, max %.2f; %u rounds of %u calls)\n", names[k], TT, median[k], us[k][0],
+               us[k][ROUNDS - 1], ROUNDS, CALLS);
+    }
+    printf("TIME v2/v1: gate/up %.3f, down %.3f\n", median[1] / median[0], median[3] / median[2]);
     return 0;
 }

@@ -740,6 +740,8 @@ const Pipelines = struct {
     dmmv_q4k_experts_gu_grouped: CudaPipeline, // Qwen4 verify: gu_wave grouped by expert across the tokens
     dmmv_q4k_experts_down_wave_t: CudaPipeline, // Qwen4 verify: down_wave with pointer-offset loads
     dmmv_q4k_experts_down_grouped: CudaPipeline, // ... one dequantization per expert row for all tokens
+    dmmv_q4k_experts_gu_grouped_v2: CudaPipeline, // the grouped pair, scales decoded once per half-wave (RDNA)
+    dmmv_q4k_experts_down_grouped_v2: CudaPipeline,
     dmmv_q8_0_experts_gu_wave: CudaPipeline, // the same for Q8_0 routed experts (a NextN block)
     dmmv_q8_0_experts_down_wave: CudaPipeline,
     fitq_rot_quant: CudaPipeline, // FITQ experts: input rotation + int8 quantization
@@ -2320,6 +2322,8 @@ pub const ForwardCuda = struct {
         pipes.dmmv_q4k_experts_gu_grouped = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_gu_grouped");
         pipes.dmmv_q4k_experts_down_wave_t = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_wave_t");
         pipes.dmmv_q4k_experts_down_grouped = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_grouped");
+        pipes.dmmv_q4k_experts_gu_grouped_v2 = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_gu_grouped_v2");
+        pipes.dmmv_q4k_experts_down_grouped_v2 = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_grouped_v2");
         pipes.dmmv_q8_0_experts_gu_wave = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_experts_gu_wave");
         pipes.dmmv_q8_0_experts_down_wave = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_experts_down_wave");
         pipes.fitq_rot_quant = try init_guard.createPipeline(src.ptr, "fitq_rot_quant");
@@ -6803,6 +6807,11 @@ pub const ForwardCuda = struct {
             // reading an expert table the router writes. ZINC_MOE_GROUPED=0
             // keeps the per-token kernel (the same bits, slower).
             const grouped = T >= moe_grouped_min_t and wge.info.type_ == .q4_k and envFlag("ZINC_MOE_GROUPED", true);
+            // The _v2 pair decodes each superblock's scales once per half-wave
+            // and sums with DPP: the same bits (tools/validate_rocm_moe_grouped.c).
+            // Its loop gives both half-waves the same trip count, which its
+            // lane exchanges need, only for K a multiple of 512.
+            const grouped_v2 = groupedV2On() and d.n_embd % 512 == 0;
             const rp = RouterTopkPush{ .n_experts = d.n_experts, .K = d.n_embd, .k = n_used, .group_t = if (grouped) T else 0 };
             cmd.dispatch(&self.pipes.moe_router_topk, .{ ceilDiv(d.n_experts, 4), T, 1 }, .{ 128, 1, 1 }, &.{ &wrouter.gpu_buffer, &b.ffn_norm, &b.router_logits_e, &b.router_table_e, &self.router_done_buf, &self.moe_group_buf }, &rp, @sizeOf(RouterTopkPush), 0);
             const wp = self.moeWavePipes(L);
@@ -6811,7 +6820,8 @@ pub const ForwardCuda = struct {
             const sh_gi = &self.layer(L, "ffn_gate_inp_shexp.weight").gpu_buffer;
             if (grouped) {
                 const gq = ExpertsGroupPush{ .M = ef, .K = d.n_embd, .slice_a = gate_slice, .slice_b = up_slice, .n_used = n_used, .sh_rows = sf, .T = T };
-                cmd.dispatch(&self.pipes.dmmv_q4k_experts_gu_grouped, .{ sf / 8 + 1 + ceilDiv(T * n_used * ef, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &wge.gpu_buffer, &wue.gpu_buffer, &b.ffn_norm, &self.moe_verify_act, &self.moe_group_buf, sh_gate, sh_up, sh_gi, &self.gate_scalar_buf }, &gq, @sizeOf(ExpertsGroupPush), 0);
+                const gu_pipe = if (grouped_v2) &self.pipes.dmmv_q4k_experts_gu_grouped_v2 else &self.pipes.dmmv_q4k_experts_gu_grouped;
+                cmd.dispatch(gu_pipe, .{ sf / 8 + 1 + ceilDiv(T * n_used * ef, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &wge.gpu_buffer, &wue.gpu_buffer, &b.ffn_norm, &self.moe_verify_act, &self.moe_group_buf, sh_gate, sh_up, sh_gi, &self.gate_scalar_buf }, &gq, @sizeOf(ExpertsGroupPush), 0);
             } else {
                 const gp = ExpertsWavePush{ .M = ef, .K = d.n_embd, .slice_a = gate_slice, .slice_b = up_slice, .n_used = n_used, .sh_rows = sf };
                 cmd.dispatch(wp.gu, .{ ceilDiv(n_used * ef + sf + 1, 8), T, 1 }, .{ 256, 1, 1 }, &.{ &wge.gpu_buffer, &wue.gpu_buffer, &b.ffn_norm, &self.moe_verify_act, &b.router_table_e, sh_gate, sh_up, sh_gi, &self.gate_scalar_buf }, &gp, @sizeOf(ExpertsWavePush), 0);
@@ -6821,7 +6831,8 @@ pub const ForwardCuda = struct {
                 // With the router's expert table, down runs grouped by expert
                 // too (the same bits; ZINC_MOE_DOWN_GROUPED=0 keeps the kernel below).
                 const dg = ExpertsGroupPush{ .M = d.n_embd, .K = ef, .slice_a = down_slice, .slice_b = 0, .n_used = n_used, .sh_rows = 1, .T = T };
-                cmd.dispatch(&self.pipes.dmmv_q4k_experts_down_grouped, .{ ceilDiv(d.n_embd, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &wde.gpu_buffer, &self.moe_verify_act, &b.hidden, &b.router_table_e, sh_down, &self.gate_scalar_buf, &self.moe_group_buf }, &dg, @sizeOf(ExpertsGroupPush), 0);
+                const grouped_down = if (grouped_v2) &self.pipes.dmmv_q4k_experts_down_grouped_v2 else &self.pipes.dmmv_q4k_experts_down_grouped;
+                cmd.dispatch(grouped_down, .{ ceilDiv(d.n_embd, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &wde.gpu_buffer, &self.moe_verify_act, &b.hidden, &b.router_table_e, sh_down, &self.gate_scalar_buf, &self.moe_group_buf }, &dg, @sizeOf(ExpertsGroupPush), 0);
             } else {
                 const dp = ExpertsWavePush{ .M = d.n_embd, .K = ef, .slice_a = down_slice, .slice_b = 0, .n_used = n_used, .sh_rows = 1 };
                 // Several rows take the pointer-offset twin of the Q4_K down kernel
@@ -11326,6 +11337,14 @@ fn ssmRollbackFoldOn() bool {
 /// (the same bits). ZINC_MOE_DOWN_GROUPED=0 keeps the per-token kernel.
 fn downGroupedOn() bool {
     return envFlag("ZINC_MOE_DOWN_GROUPED", true);
+}
+
+/// The grouped Q4_K expert kernels' _v2 pair (the same bits). Default on
+/// ROCm, where its shared scales and DPP sums exist; elsewhere it compiles
+/// to the original arithmetic and stays off. ZINC_MOE_GROUPED_V2=0 keeps
+/// the original pair.
+fn groupedV2On() bool {
+    return envFlag("ZINC_MOE_GROUPED_V2", is_rocm and !is_level_zero);
 }
 
 /// Qwen4 MTP catch-up of three or more tokens: eh_proj as one four-row btok

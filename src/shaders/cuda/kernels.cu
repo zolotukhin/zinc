@@ -8157,6 +8157,321 @@ extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_down_grouped(
     }
 }
 
+// ---- Q4_K weights with the scales shared across a half-wave (RDNA) ----------
+// zinc_q4k_deq16 has each of a superblock's 16 lanes decode the eight scale
+// values its weights use (f = d * scale and b = dmin * min for four of the
+// eight sub-blocks), so a half-wave decodes every value eight times: about
+// as much VALU work as its weights. Here lane i of the half-wave decodes one
+// value, sub-block i & 7, the scale's (f) for i < 8 and the min's (-b) from
+// 8 on, and v_permlane16 hands each lane its eight. The weights take F16
+// denormals: an F16 with the bits of a nibble q is q * 2^-24 exactly, and f
+// arrives multiplied by 2^24, so fma(f * 2^24, q * 2^-24, -b) has the exact
+// product f * q and rounds once, as fma(f, q, -b) does, while the two
+// halves of one register hold two weights' nibbles where zinc_q4k_deq16
+// converts each with its own v_cvt_f32_ubyte. f * 2^24 is exact: a nonzero
+// d * scale lies between 2^-24 and 2^22. A lane's 16 weights equal
+// zinc_q4k_deq16's bit for bit; tools/validate_rocm_moe_grouped.c checks
+// the kernels below against the per-token and grouped ones. RDNA only
+// (v_permlane16); elsewhere zinc_q4k_deq16_any is zinc_q4k_deq16.
+#ifdef ZINC_LANE_DPP
+#define ZINC_Q4K_SHARED_SCALES 1
+#endif
+
+// A lane's part in decoding its half-wave's scale values: which value, and
+// how to read it from the superblock's scale words.
+struct ZincQ4kScaleLane { unsigned sh, sh_hi4, sh_top2, d_shift, q_shift, sign, mins, high; };
+__device__ __forceinline__ ZincQ4kScaleLane zinc_q4k_scale_lane(unsigned lane) {
+    const unsigned itid = lane & 15u, j = itid & 7u, mins = itid >> 3, jj = j & 3u;
+    ZincQ4kScaleLane c;
+    c.sh = 8u * jj;               // byte jj of the 6-bit word (sub-blocks 0-3)
+    c.sh_hi4 = 8u * jj + 4u * mins; // the low or high nibble of byte jj of the third word (4-7)
+    c.sh_top2 = 8u * jj + 6u;     // and the top two bits of byte jj of the first or second
+    c.d_shift = 16u * mins;       // d or dmin
+    c.q_shift = mins ? 0u : 24u;  // f carries 2^24
+    c.sign = mins << 31;          // -b
+    c.mins = mins;
+    c.high = j >> 2;
+    return c;
+}
+// The lane's value: d * scale_j * 2^24, or -(dmin * min_j), each one rounding
+// as zinc_q4k_deq16's f_j and b_j (2^24 and the sign are exact).
+__device__ __forceinline__ float zinc_q4k_scale_value(ZincQ4kWords w, ZincQ4kScaleLane c) {
+    const unsigned wa = c.mins ? w.sc1 : w.sc0;
+    const unsigned lo6 = (wa >> c.sh) & 63u;
+    const unsigned hi6 = ((w.sc2 >> c.sh_hi4) & 15u) | (((wa >> c.sh_top2) & 3u) << 4);
+    const float q = (float)((c.high ? hi6 : lo6) << c.q_shift);
+    const float d = zinc_half_to_float((unsigned short)(w.dd >> c.d_shift));
+    return __uint_as_float(__float_as_uint(d * q) ^ c.sign);
+}
+#ifdef ZINC_Q4K_SHARED_SCALES
+// Within each 16-lane row, lanes 0-7 take lane `lo`'s v and lanes 8-15
+// lane `hi`'s. Every lane is active, so the value v_permlane16 keeps for an inactive
+// source (`old`, tied to the result) is never read: an empty asm stands in,
+// where a constant would cost a move per call.
+__device__ __forceinline__ float zinc_row_pick(float v, unsigned lo, unsigned hi) {
+    unsigned old;
+    asm volatile("" : "=v"(old));
+    return __uint_as_float(__builtin_amdgcn_permlane16(old, __float_as_uint(v), lo * 0x11111111u, hi * 0x11111111u, false, false));
+}
+__device__ __forceinline__ float zinc_f16_lo(unsigned r) { return (float)__builtin_bit_cast(_Float16, (unsigned short)(r & 0xFFFFu)); }
+__device__ __forceinline__ float zinc_f16_hi(unsigned r) { return (float)__builtin_bit_cast(_Float16, (unsigned short)(r >> 16)); }
+// zinc_q4k_deq16's 16 weights from the half-wave's scale values (`v`, this
+// lane's). Every lane of the 16-lane row must be active (both rows are, at
+// the call sites). The lane's sub-blocks are
+// 2 * v_im, 2 * v_im + 1, 4 + 2 * v_im and 5 + 2 * v_im, v_im = (lane & 15) >> 3.
+__device__ __forceinline__ void zinc_q4k_deq16_shared(ZincQ4kWords w, float v, float* o) {
+    ZINC_REQUIRE_FULL_WARP();
+    const float f0 = zinc_row_pick(v, 0u, 2u), f1 = zinc_row_pick(v, 1u, 3u), f2 = zinc_row_pick(v, 4u, 6u), f3 = zinc_row_pick(v, 5u, 7u);
+    const float b0 = zinc_row_pick(v, 8u, 10u), b1 = zinc_row_pick(v, 9u, 11u), b2 = zinc_row_pick(v, 12u, 14u), b3 = zinc_row_pick(v, 13u, 15u);
+    const unsigned m = 0x000F000Fu;
+    // r0: the low nibbles of bytes 0 and 2, r1 of bytes 1 and 3, r2 and r3 the high ones.
+    const unsigned r0 = w.qs0 & m, r1 = (w.qs0 >> 8) & m, r2 = (w.qs0 >> 4) & m, r3 = (w.qs0 >> 12) & m;
+    const unsigned r4 = w.qs1 & m, r5 = (w.qs1 >> 8) & m, r6 = (w.qs1 >> 4) & m, r7 = (w.qs1 >> 12) & m;
+    o[0] = fmaf(f0, zinc_f16_lo(r0), b0); o[1] = fmaf(f0, zinc_f16_lo(r1), b0); o[2] = fmaf(f0, zinc_f16_hi(r0), b0); o[3] = fmaf(f0, zinc_f16_hi(r1), b0);
+    o[4] = fmaf(f1, zinc_f16_lo(r2), b1); o[5] = fmaf(f1, zinc_f16_lo(r3), b1); o[6] = fmaf(f1, zinc_f16_hi(r2), b1); o[7] = fmaf(f1, zinc_f16_hi(r3), b1);
+    o[8] = fmaf(f2, zinc_f16_lo(r4), b2); o[9] = fmaf(f2, zinc_f16_lo(r5), b2); o[10] = fmaf(f2, zinc_f16_hi(r4), b2); o[11] = fmaf(f2, zinc_f16_hi(r5), b2);
+    o[12] = fmaf(f3, zinc_f16_lo(r6), b3); o[13] = fmaf(f3, zinc_f16_lo(r7), b3); o[14] = fmaf(f3, zinc_f16_hi(r6), b3); o[15] = fmaf(f3, zinc_f16_hi(r7), b3);
+}
+#endif
+// zinc_q4k_deq16, through the shared scales where the target has them.
+__device__ __forceinline__ void zinc_q4k_deq16_any(ZincQ4kWords w, unsigned shift, ZincQ4kScaleLane c, float* o) {
+#ifdef ZINC_Q4K_SHARED_SCALES
+    (void)shift;
+    zinc_q4k_deq16_shared(w, zinc_q4k_scale_value(w, c), o);
+#else
+    (void)c;
+    zinc_q4k_deq16(w, shift, o);
+#endif
+}
+// The warp sum at dmmv_q4k_experts_*_grouped_v2's call sites, all whole
+// warps (a warp returns or loops as one, and both half-waves run the same
+// trip count: the host takes these kernels only for K a multiple of 512).
+// On RDNA it is zinc_warp_xor_sum's butterfly, so lane 0 adds what
+// zinc_warp_reduce_sum's lane 0 adds, in the same tree, but no move has an
+// `old` operand (every lane is active, so none is read), which saves the
+// copy zinc_dpp_xor's update_dpp makes for it at each step.
+__device__ __forceinline__ float zinc_q4k_wave_sum(float v) {
+#ifdef ZINC_Q4K_SHARED_SCALES
+    ZINC_REQUIRE_FULL_WARP();
+    unsigned old;
+    asm volatile("" : "=v"(old));
+    v += __uint_as_float(__builtin_amdgcn_permlanex16(old, __float_as_uint(v), 0x76543210u, 0xfedcba98u, false, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x168, 0xF, 0xF, false));  // row_xmask:8
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x164, 0xF, 0xF, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x162, 0xF, 0xF, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x161, 0xF, 0xF, false));
+    return v;
+#else
+    return zinc_warp_reduce_sum(v);
+#endif
+}
+
+// `base` plus a 32-bit byte offset: lets the loads take a scalar base and
+// a 32-bit vector offset, where pointers cost two 64-bit adds per step.
+template <typename T> __device__ __forceinline__ const T* zinc_at(const T* base, unsigned byte_off) {
+    return (const T*)((const char*)base + byte_off);
+}
+// One pass of dmmv_q4k_experts_gu_grouped_v2 over N (1-4) of an expert's
+// tokens: its loop, with the token count fixed so no load is masked. og/ou
+// are the first superblocks' byte offsets in a_gate/a_up, ox[j] token j's
+// activations' in x.
+template <unsigned N>
+__device__ __forceinline__ void zinc_q4k_gu_grouped_pass(const unsigned* a_gate, const unsigned* a_up, const float* x, unsigned og,
+                                                         unsigned ou, const unsigned* ox0, unsigned grp, unsigned bpr, unsigned qo,
+                                                         unsigned shift, ZincQ4kScaleLane c, float* sg, float* su) {
+    unsigned ox[N];
+#pragma unroll
+    for (unsigned j = 0; j < N; ++j) ox[j] = ox0[j];
+    for (unsigned i = grp; i < bpr; i += 2u) {
+        float4 a0[N], a1[N], a2[N], a3[N];
+#pragma unroll
+        for (unsigned j = 0; j < N; ++j) {
+            const float4* xv = zinc_at((const float4*)x, ox[j]);
+            a0[j] = xv[0]; a1[j] = xv[8]; a2[j] = xv[32]; a3[j] = xv[40];
+        }
+        float wq[16];
+        zinc_q4k_deq16_any(zinc_q4k_load16(zinc_at(a_gate, og), qo), shift, c, wq);
+#pragma unroll
+        for (unsigned j = 0; j < N; ++j) sg[j] += zinc_q4k_dot16<true>(wq, a0[j], a1[j], a2[j], a3[j]);
+        zinc_q4k_deq16_any(zinc_q4k_load16(zinc_at(a_up, ou), qo), shift, c, wq);
+#pragma unroll
+        for (unsigned j = 0; j < N; ++j) su[j] += zinc_q4k_dot16<true>(wq, a0[j], a1[j], a2[j], a3[j]);
+        og += 288u; ou += 288u;
+#pragma unroll
+        for (unsigned j = 0; j < N; ++j) ox[j] += 2048u;
+    }
+}
+
+// dmmv_q4k_experts_gu_grouped with the shared scales (zinc_q4k_deq16_any:
+// the same weights), each pass specialized to its token count, and DPP
+// sums, so the same act and gate scalars bit for bit. The same push,
+// buffers, grid and limits.
+extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_gu_grouped_v2(
+    const unsigned* a_gate, const unsigned* a_up, const float* x, float* act, const unsigned* group,
+    const unsigned char* sh_gate, const unsigned char* sh_up, const float* sh_gi, float* gate_scalar, ExpertsGroupPush pc) {
+    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    const unsigned NU = pc.n_used, T = pc.T;
+    const unsigned stride = (NU + 1u) * pc.M;
+    const unsigned sh_blocks = pc.sh_rows >> 3;
+    if (blockIdx.x < sh_blocks) {
+        // dmmv_q4k_experts_gu_grouped's shared rows, unchanged but the sums.
+        const unsigned row = blockIdx.x * 8u + warp;
+        const unsigned nblk = pc.K >> 5;
+        const size_t off = (size_t)row * nblk * 34u;
+        const unsigned sub = (lane & 3u) * 8u;
+        float sg[8], su[8];
+#pragma unroll
+        for (unsigned j = 0; j < 8u; ++j) { sg[j] = 0.0f; su[j] = 0.0f; }
+        for (unsigned b = lane >> 2; b < nblk; b += 8u) {
+            const unsigned char* bg = sh_gate + off + (size_t)b * 34u;
+            const unsigned char* bu = sh_up + off + (size_t)b * 34u;
+            const float dg = zinc_half_to_float(*(const unsigned short*)bg);
+            const float du = zinc_half_to_float(*(const unsigned short*)bu);
+            const unsigned short* qg = (const unsigned short*)(bg + 2u + sub);
+            const unsigned short* qu = (const unsigned short*)(bu + 2u + sub);
+            const unsigned short g0 = qg[0], g1 = qg[1], g2 = qg[2], g3 = qg[3];
+            const unsigned short u0 = qu[0], u1 = qu[1], u2 = qu[2], u3 = qu[3];
+            const float* xb = x + b * 32u + sub;
+#pragma unroll
+            for (unsigned j = 0; j < 8u; ++j) {
+                if (j >= T) break;
+                const float4 x0 = *(const float4*)(xb + j * pc.K), x1 = *(const float4*)(xb + j * pc.K + 4u);
+                const float pg = (float)(signed char)(g0 & 0xffu) * x0.x + (float)(signed char)(g0 >> 8) * x0.y +
+                                 (float)(signed char)(g1 & 0xffu) * x0.z + (float)(signed char)(g1 >> 8) * x0.w +
+                                 (float)(signed char)(g2 & 0xffu) * x1.x + (float)(signed char)(g2 >> 8) * x1.y +
+                                 (float)(signed char)(g3 & 0xffu) * x1.z + (float)(signed char)(g3 >> 8) * x1.w;
+                sg[j] += dg * pg;
+                const float pu = (float)(signed char)(u0 & 0xffu) * x0.x + (float)(signed char)(u0 >> 8) * x0.y +
+                                 (float)(signed char)(u1 & 0xffu) * x0.z + (float)(signed char)(u1 >> 8) * x0.w +
+                                 (float)(signed char)(u2 & 0xffu) * x1.x + (float)(signed char)(u2 >> 8) * x1.y +
+                                 (float)(signed char)(u3 & 0xffu) * x1.z + (float)(signed char)(u3 >> 8) * x1.w;
+                su[j] += du * pu;
+            }
+        }
+#pragma unroll
+        for (unsigned j = 0; j < 8u; ++j) {
+            if (j >= T) break;
+            const float g = zinc_q4k_wave_sum(sg[j]);
+            const float u = zinc_q4k_wave_sum(su[j]);
+            if (lane == 0u) act[(size_t)j * stride + NU * pc.M + row] = (g / (1.0f + expf(-g))) * u;
+        }
+        return;
+    }
+    if (blockIdx.x == sh_blocks) {
+        if (warp >= T) return;
+        const float* xt = x + (size_t)warp * pc.K;
+        float sg = 0.0f;
+        for (unsigned k = lane * 4u; k < pc.K; k += 128u) {
+            const float4 w = *(const float4*)(sh_gi + k), v = *(const float4*)(xt + k);
+            sg += w.x * v.x + w.y * v.y + w.z * v.z + w.w * v.w;
+        }
+        sg = zinc_q4k_wave_sum(sg);
+        if (lane == 0u) gate_scalar[warp] = sg;
+        return;
+    }
+    const unsigned w = (blockIdx.x - sh_blocks - 1u) * 8u + warp;
+    const unsigned u = w / pc.M, row = w - u * pc.M;
+    if (u >= group[0]) return;
+    const uint4 te = *(const uint4*)(group + 4u + 4u * u);
+    const unsigned E = te.x, n = te.y;
+    const unsigned bpr = pc.K >> 8;
+    const unsigned itid = lane & 15u, grp = lane >> 4;
+    const unsigned il = itid >> 2, ir = itid & 3u, v_im = il >> 1, v_in = il & 1u;
+    const unsigned l0 = 4u * (2u * ir + v_in);
+    const unsigned q_off = 32u * v_im + l0, y_loc = 64u * v_im + l0, shift = v_im * 16u;
+    const ZincQ4kScaleLane sc = zinc_q4k_scale_lane(lane);
+    // Byte offsets: E * slice is 32-bit in dmmv_q4k_experts_gu_grouped's word
+    // index too (256 experts of 0.6 MB per matrix).
+    const unsigned og = E * pc.slice_a + (row * bpr + grp) * 144u;
+    const unsigned ou = E * pc.slice_b + (row * bpr + grp) * 144u;
+    const unsigned ox0 = (grp * 256u + y_loc) * 4u;
+    for (unsigned jc = 0; jc < n; jc += 4u) {
+        const unsigned pk = jc == 0u ? te.z : te.w;  // this pass's pair indices, a byte each
+        const unsigned np = n - jc < 4u ? n - jc : 4u;
+        unsigned ox[4];
+#pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) ox[j] = ox0 + (((pk >> (8u * j)) & 255u) / NU) * pc.K * 4u;
+        float sg[4] = {0.0f, 0.0f, 0.0f, 0.0f}, su[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        switch (np) {
+        case 1u: zinc_q4k_gu_grouped_pass<1u>(a_gate, a_up, x, og, ou, ox, grp, bpr, q_off >> 2, shift, sc, sg, su); break;
+        case 2u: zinc_q4k_gu_grouped_pass<2u>(a_gate, a_up, x, og, ou, ox, grp, bpr, q_off >> 2, shift, sc, sg, su); break;
+        case 3u: zinc_q4k_gu_grouped_pass<3u>(a_gate, a_up, x, og, ou, ox, grp, bpr, q_off >> 2, shift, sc, sg, su); break;
+        default: zinc_q4k_gu_grouped_pass<4u>(a_gate, a_up, x, og, ou, ox, grp, bpr, q_off >> 2, shift, sc, sg, su); break;
+        }
+#pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) {
+            if (j >= np) break;
+            const float g = zinc_q4k_wave_sum(sg[j]);
+            const float u2 = zinc_q4k_wave_sum(su[j]);
+            const unsigned pj = (pk >> (8u * j)) & 255u;
+            const unsigned t = pj / NU, s = pj - t * NU;
+            if (lane == 0u) act[(size_t)t * stride + s * pc.M + row] = (g / (1.0f + expf(-g))) * u2;
+        }
+    }
+}
+
+// dmmv_q4k_experts_down_grouped with the shared scales and DPP sums: the
+// same y, bit for bit. The same push, buffers, grid and limits.
+extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_down_grouped_v2(
+    const unsigned* a_down, const float* act, float* y, const unsigned* routing, const unsigned char* sh_down,
+    const float* gate_scalar, const unsigned* group, ExpertsGroupPush pc) {
+    __shared__ float dots[8][64];
+    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    const unsigned row = blockIdx.x * 8u + warp;
+    if (row >= pc.M) return;
+    const unsigned NU = pc.n_used, T = pc.T;
+    const size_t stride = (size_t)(NU + 1u) * pc.K;
+    const unsigned itid = lane & 15u, grp = lane >> 4;
+    const unsigned il = itid >> 2, ir = itid & 3u, v_im = il >> 1, v_in = il & 1u;
+    const unsigned l0 = 4u * (2u * ir + v_in);
+    const unsigned q_off = 32u * v_im + l0, y_loc = 64u * v_im + l0, shift = v_im * 16u;
+    const ZincQ4kScaleLane sc = zinc_q4k_scale_lane(lane);
+    const unsigned U = group[0];
+    const unsigned wrow = (row * 2u + grp) * 144u;  // byte offsets, as in the gate/up kernel
+    const unsigned xrow = (grp * 256u + y_loc) * 4u;
+    uint4 tn = make_uint4(0u, 0u, 0u, 0u);
+    ZincQ4kWords wn = {};
+    if (U > 0u) {
+        tn = *(const uint4*)(group + 4u);
+        wn = zinc_q4k_load16(zinc_at(a_down, wrow + tn.x * pc.slice_a), q_off >> 2);
+    }
+    for (unsigned u = 0; u < U; ++u) {
+        const uint4 te = tn;
+        const ZincQ4kWords wc = wn;
+        if (u + 1u < U) {
+            tn = *(const uint4*)(group + 8u + 4u * u);
+            wn = zinc_q4k_load16(zinc_at(a_down, wrow + tn.x * pc.slice_a), q_off >> 2);
+        }
+        float o[16];
+        zinc_q4k_deq16_any(wc, shift, sc, o);
+        for (unsigned j = 0; j < te.y; ++j) {
+            const unsigned pj = ((j < 4u ? te.z : te.w) >> (8u * (j & 3u))) & 255u;
+            const unsigned t = pj / NU, s = pj - t * NU;
+            const float4* xv = zinc_at((const float4*)act, ((unsigned)(t * stride) + s * pc.K) * 4u + xrow);
+            float part = 0.0f;
+            part += zinc_q4k_dot16<false>(o, xv[0], xv[8], xv[32], xv[40]);
+            const float r = zinc_q4k_wave_sum(part);
+            if (lane == 0u) dots[warp][pj] = r;
+        }
+    }
+    float shr[8];
+#pragma unroll
+    for (unsigned t = 0; t < 8u; ++t) {
+        if (t >= T) break;
+        shr[t] = zinc_q4k_wave_sum(zinc_q8_0_wave_part(sh_down + (size_t)row * (pc.K >> 5) * 34u, act + t * stride + (size_t)NU * pc.K, pc.K >> 5, lane));
+    }
+    if (lane != 0u) return;
+#pragma unroll
+    for (unsigned t = 0; t < 8u; ++t) {
+        if (t >= T) break;
+        const unsigned* rt = routing + t * 2u * NU;
+        float sum = 0.0f;
+        for (unsigned e = 0; e < NU; ++e) sum += __uint_as_float(rt[NU + e]) * dots[warp][t * NU + e];
+        sum += (1.0f / (1.0f + expf(-gate_scalar[t]))) * shr[t];
+        y[(size_t)t * pc.M + row] += sum;
+    }
+}
+
 // dmmv_q4k_experts_gu_wave for Q8_0 routed experts (a NextN block's MoE):
 // the same grid, routing rows, shared expert and gate scalar. slice_a and
 // slice_b are byte strides; K % 256 == 0.
