@@ -663,6 +663,8 @@ const Pipelines = struct {
     rope: CudaPipeline,
     kv_cache_write: CudaPipeline,
     naive_attention: CudaPipeline,
+    /// naive_attention, then the attention gate (sigmoid_mul) in the same launch.
+    naive_attention_gate: CudaPipeline,
     attention_tiled: CudaPipeline,
     /// Decode attention over a key list (Qwen4 QSA), from either cache.
     naive_attention_list: CudaPipeline,
@@ -1759,8 +1761,9 @@ pub const ForwardCuda = struct {
     /// ZINC_SSM_ROWS=0 runs each row alone. Read once at init.
     use_ssm_rows: bool = true,
     /// Qwen4 decode's split attention applies the attention gate in its combine
-    /// (attention_split_combine_gate) instead of a sigmoid_mul launch;
-    /// ZINC_COMBINE_GATE=0 keeps the launch. Read once at init.
+    /// (attention_split_combine_gate) instead of a sigmoid_mul launch, and a
+    /// verify's row attention in its last launch (naive_attention_gate or the
+    /// combine); ZINC_COMBINE_GATE=0 keeps the launch. Read once at init.
     use_combine_gate: bool = true,
     /// Qwen4 decode's Q8_0 matvecs read each block as nine aligned dwords
     /// (dmmv_q8_0_dw, the same output words); ZINC_Q8_DW=0 keeps the byte
@@ -2260,6 +2263,7 @@ pub const ForwardCuda = struct {
         pipes.rope = try init_guard.createPipeline(src.ptr, "rope");
         pipes.kv_cache_write = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "kv_cache_write_q8" else "kv_cache_write");
         pipes.naive_attention = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "naive_attention_q8kv" else "naive_attention");
+        pipes.naive_attention_gate = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "naive_attention_gate_q8kv" else "naive_attention_gate");
         pipes.attention_tiled = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "attention_tiled_q8" else "attention_tiled");
         pipes.naive_attention_list = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "naive_attention_list_q8kv" else "naive_attention_list");
         pipes.attention_split = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "attention_split_q8kv" else "attention_split");
@@ -5899,7 +5903,7 @@ pub const ForwardCuda = struct {
                 _ = self.attentionDecodeCore(&cmd, L, row.pos, &wqn.gpu_buffer, &wkn.gpu_buffer, !front, null, null);
                 v.swapDecodeScratch(self);
             }
-            self.attentionLayerBatchedOut(&cmd, wo, T, b);
+            self.attentionLayerBatchedOut(&cmd, wo, T, b, false);
             return;
         }
         // Qwen4 QSA: index these tokens' keys and select blocks for the
@@ -5965,8 +5969,12 @@ pub const ForwardCuda = struct {
         // Causal attention for all T queries (block (head, t), seq_len = t+1).
         const attn = AttnBatchPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .T = T, .attn_scale_bits = 0, .sink_offset = L * d.n_head, .base_position = base_position };
         const sparse_shape = qwen4_cuda.AttnShape{ .head_dim = d.head_dim, .n_head = d.n_head, .n_kv_head = d.n_kv_head, .scale_bits = attn.attn_scale_bits, .sink_offset = attn.sink_offset };
-        if (try self.verifyRowsAttention(&cmd, L, T, b, base_position, qsa)) {
+        // A verify's row attention also applies the attention gate
+        // (verifyRowsAttention); ZINC_COMBINE_GATE=0 keeps sigmoid_mul's launch.
+        var gated = false;
+        if (try self.verifyRowsAttention(&cmd, L, T, b, base_position, qsa, if (self.use_combine_gate) &b.attn_gate else null)) {
             // Decode's attention, one row per verified token.
+            gated = self.use_combine_gate;
         } else if (self.q4 != null and T >= envU32("ZINC_QSA_SPARSE_ATTN_MIN_T", 16) and
             self.q4.?.sparseAttention(&cmd, &b.q, &self.kv_k[L], &self.kv_v[L], &self.sinks, &b.attn_out, sparse_shape, T, base_position, qsa))
         {
@@ -6009,17 +6017,20 @@ pub const ForwardCuda = struct {
         } else {
             cmd.dispatch(&self.pipes.attention_causal_batched, .{ d.n_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &self.sinks, &b.attn_out }, &attn, @sizeOf(AttnBatchPush), (base_position + T) * 4);
         }
-        self.attentionLayerBatchedOut(&cmd, wo, T, b);
+        self.attentionLayerBatchedOut(&cmd, wo, T, b, gated);
         if (qsa and host_io.getenv("ZINC_QSA_DIAG") != null) self.qsaDiag(L, T, base_position);
     }
 
-    /// The attention gate, the O projection into the residual stream and the
-    /// block output for `T` rows, then submit.
-    fn attentionLayerBatchedOut(self: *ForwardCuda, cmd: *command.CudaCommand, wo: *const LoadedTensor, T: u32, b: *BatchScratch) void {
+    /// The attention gate (unless the attention applied it: `gated`), the O
+    /// projection into the residual stream and the block output for `T`
+    /// rows, then submit.
+    fn attentionLayerBatchedOut(self: *ForwardCuda, cmd: *command.CudaCommand, wo: *const LoadedTensor, T: u32, b: *BatchScratch, gated: bool) void {
         const d = self.d;
         // Sigmoid attention gate, element-wise over all [T, q_dim].
-        const sm = SigmoidMulPush{ .N = T * d.q_dim };
-        cmd.dispatch(&self.pipes.sigmoid_mul, .{ ceilDiv(T * d.q_dim, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.attn_out, &b.attn_gate, &b.attn_out }, &sm, @sizeOf(SigmoidMulPush), 0);
+        if (!gated) {
+            const sm = SigmoidMulPush{ .N = T * d.q_dim };
+            cmd.dispatch(&self.pipes.sigmoid_mul, .{ ceilDiv(T * d.q_dim, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.attn_out, &b.attn_gate, &b.attn_out }, &sm, @sizeOf(SigmoidMulPush), 0);
+        }
         // O projection, folded into the residual stream.
         self.mixerOutPrefill(cmd, wo, &b.attn_out, b, d.q_dim, T);
         self.blockOutputPrefill(cmd, T, b);
@@ -10423,7 +10434,12 @@ pub const ForwardCuda = struct {
     /// so a verify reads only the selected keys, as decode does. False (the
     /// rows keep the batched kernels) outside a verify. ZINC_VERIFY_ROW_ATTN=0
     /// turns it off.
-    fn verifyRowsAttention(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, T: u32, b: *BatchScratch, base: u32, qsa: bool) !bool {
+    /// With `gate` ([T, q_dim], the rows' attention gates), every row's output
+    /// is also multiplied by sigmoid(gate) as sigmoid_mul would, in the
+    /// attention's last launch (naive_attention_gate or
+    /// attention_split_combine_gate, the same floats): when this returns
+    /// true, the caller's sigmoid_mul is done.
+    fn verifyRowsAttention(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, T: u32, b: *BatchScratch, base: u32, qsa: bool, gate: ?*const CudaBuffer) !bool {
         const d = self.d;
         if (!is_rocm or (self.q4 == null and !self.long_q8) or !self.capture_spec_state or T > verify_attn_max_rows) return false;
         if (self.capturing or !envFlag("ZINC_VERIFY_ROW_ATTN", true)) return false;
@@ -10434,7 +10450,7 @@ pub const ForwardCuda = struct {
             // Decode attends with naive_attention up to 8192 keys.
             if (base + T > 8192) return false;
             const attn = AttnPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = base + 1, .attn_scale_bits = 0, .sink_offset = L * d.n_head };
-            cmd.dispatch(&self.pipes.naive_attention, .{ d.n_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &self.sinks, &b.attn_out }, &attn, @sizeOf(AttnPush), (base + T) * 4);
+            self.verifyNaiveRows(cmd, L, b, attn, T, (base + T) * 4, gate);
             return true;
         }
         // `qsa` comes from Qwen4's qsaDispatch and is false whenever q4 is
@@ -10451,7 +10467,7 @@ pub const ForwardCuda = struct {
         }
         if (naive > 0) {
             const attn = AttnPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = base + 1, .attn_scale_bits = 0, .sink_offset = L * d.n_head };
-            cmd.dispatch(&self.pipes.naive_attention, .{ d.n_head, naive, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &self.sinks, &b.attn_out }, &attn, @sizeOf(AttnPush), (base + naive) * 4);
+            self.verifyNaiveRows(cmd, L, b, attn, naive, (base + naive) * 4, gate);
         }
         const base_push = AttnSplitPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = base + 1, .attn_scale_bits = 0, .sink_offset = L * d.n_head, .chunk = 0, .splits = stride };
         if (dense > naive) {
@@ -10460,7 +10476,7 @@ pub const ForwardCuda = struct {
             sp.row_max_splits = attn_max_splits;
             sp.row0 = naive;
             cmd.dispatch(&self.pipes.attention_split, .{ d.n_kv_head, stride, dense - naive }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &self.attn_split_rows }, &sp, @sizeOf(AttnSplitPush), 0);
-            cmd.dispatch(&self.pipes.attention_split_combine, .{ d.n_head, dense - naive, 1 }, .{ 256, 1, 1 }, &.{ &self.attn_split_rows, &self.sinks, &b.attn_out }, &sp, @sizeOf(AttnSplitPush), 0);
+            self.verifyCombineRows(cmd, b, &sp, dense - naive, gate);
         }
         if (sel) |s| if (dense < T) {
             // Decode's QSA launch: maxKeys() split `stride` ways, each row
@@ -10470,9 +10486,30 @@ pub const ForwardCuda = struct {
             sp.row0 = dense;
             sp.list_stride = s.listStride();
             cmd.dispatch(&self.pipes.attention_split_list, .{ d.n_kv_head, stride, T - dense }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &s.list, &self.attn_split_rows }, &sp, @sizeOf(AttnSplitPush), 0);
-            cmd.dispatch(&self.pipes.attention_split_combine, .{ d.n_head, T - dense, 1 }, .{ 256, 1, 1 }, &.{ &self.attn_split_rows, &self.sinks, &b.attn_out }, &sp, @sizeOf(AttnSplitPush), 0);
+            self.verifyCombineRows(cmd, b, &sp, T - dense, gate);
         };
         return true;
+    }
+
+    /// verifyRowsAttention's naive rows 0 .. `rows`, gated with `gate`.
+    fn verifyNaiveRows(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, b: *BatchScratch, attn: AttnPush, rows: u32, smem: u32, gate: ?*const CudaBuffer) void {
+        const d = self.d;
+        if (gate) |g| {
+            cmd.dispatch(&self.pipes.naive_attention_gate, .{ d.n_head, rows, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &self.sinks, g, &b.attn_out }, &attn, @sizeOf(AttnPush), smem);
+        } else {
+            cmd.dispatch(&self.pipes.naive_attention, .{ d.n_head, rows, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &self.sinks, &b.attn_out }, &attn, @sizeOf(AttnPush), smem);
+        }
+    }
+
+    /// verifyRowsAttention's combine of `rows` split rows from sp.row0,
+    /// gated with `gate` (the combine indexes it by absolute row).
+    fn verifyCombineRows(self: *ForwardCuda, cmd: *command.CudaCommand, b: *BatchScratch, sp: *const AttnSplitPush, rows: u32, gate: ?*const CudaBuffer) void {
+        const d = self.d;
+        if (gate) |g| {
+            cmd.dispatch(&self.pipes.attention_split_combine_gate, .{ d.n_head, rows, 1 }, .{ 256, 1, 1 }, &.{ &self.attn_split_rows, &self.sinks, g, &b.attn_out }, sp, @sizeOf(AttnSplitPush), 0);
+        } else {
+            cmd.dispatch(&self.pipes.attention_split_combine, .{ d.n_head, rows, 1 }, .{ 256, 1, 1 }, &.{ &self.attn_split_rows, &self.sinks, &b.attn_out }, sp, @sizeOf(AttnSplitPush), 0);
+        }
     }
 
     /// Whether Qwen4's SSM core (convolution, scan, gated norm) runs as one

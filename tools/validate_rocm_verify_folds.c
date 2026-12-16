@@ -15,6 +15,14 @@
 //    (a catch-up's K and V), against the reference's Q as dmmv_q8_0_btok<T>_r4
 //    (dmmv_q8_0_btok8_r4x4 at 8 rows) and K and V as dmmv_q8_0_btok<T> at 64
 //    threads; both with and without the _tr reductions, T = 2..8.
+// 2. naive_attention_gate (and its Q8-cache twin) over T verify rows, against
+//    the reference's naive_attention and then sigmoid_mul over [T, q_dim] at
+//    64 threads. Rows up to 8,192 keys, sinks on and off, gates of either
+//    sign, zero and past sigmoid's saturation. This tree's naive_attention
+//    also runs against the reference's, since its body gained the gate.
+// 3. attention_split_combine_gate (the _ahead form and the plain one) over
+//    verify rows from row0 > 0, against the reference's combine and then
+//    sigmoid_mul.
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -22,9 +30,17 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { HD = 256, NH = 16, NKV = 2, QD = HD * NH, KVD = HD * NKV, EMBD = 2048 };
+enum { HD = 256, NH = 16, NKV = 2, QD = HD * NH, KVD = HD * NKV, EMBD = 2048, SINK_LAYERS = 4, MAX_KEYS = 8192 + 8 };
 typedef struct { unsigned M, K, a_offset, x_offset, y_offset, acc_mode; } DmmvPush;
 typedef struct { unsigned K, rows[4], types[4]; } MultiPush;
+typedef struct { unsigned head_dim, n_heads, n_kv_heads, seq_len, attn_scale_bits, sink_offset; } AttnPush;
+typedef struct {
+    unsigned head_dim, n_heads, n_kv_heads, seq_len, attn_scale_bits, sink_offset, chunk, splits;
+    unsigned row_block_keys, row_max_splits, row0, list_stride;
+} SplitPush;
+typedef struct { unsigned N; } SigPush;
+typedef struct { float scale; signed char values[32]; } KvQ8;
+_Static_assert(sizeof(KvQ8) == 36, "Host KV block ABI");
 
 static void fail(const char *what) {
     fprintf(stderr, "FAIL: %s (%s)\n", what, cuda_last_error());
@@ -167,6 +183,97 @@ static void check_qkv(unsigned T, int tr, int lds, CudaBuf *wq, CudaBuf *wk, Cud
     cuda_free_buffer(rq); cuda_free_buffer(rk); cuda_free_buffer(rv); cuda_free_buffer(xb);
 }
 
+// ---- 2. naive verify rows with the gate -----------------------------------
+static float *make_gate(size_t n) {
+    float *g = host(n * 4);
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t pick = rnd() % 64;
+        g[i] = pick == 0 ? 0.0f : pick == 1 ? 100.0f : pick == 2 ? -100.0f : pick == 3 ? -0.0f : 3.0f * normal();
+    }
+    return g;
+}
+static CudaBuf *g_kf, *g_vf, *g_kq, *g_vq;
+static void make_cache(void) {
+    const size_t n = (size_t)MAX_KEYS * KVD;
+    float *kf = host(n * 4), *vf = host(n * 4);
+    KvQ8 *kq = host(n / 32 * sizeof(KvQ8)), *vq = host(n / 32 * sizeof(KvQ8));
+    for (size_t b = 0; b < n / 32; b++) {
+        kq[b].scale = 0.02f + 0.01f * (float)(rnd() % 16);
+        vq[b].scale = 0.02f + 0.01f * (float)(rnd() % 16);
+        for (int j = 0; j < 32; j++) {
+            kq[b].values[j] = (signed char)((int)(rnd() % 255) - 127);
+            vq[b].values[j] = (signed char)((int)(rnd() % 255) - 127);
+            kf[b * 32 + j] = 0.5f * normal();
+            vf[b * 32 + j] = normal();
+        }
+    }
+    g_kf = buf_from(kf, n * 4); g_vf = buf_from(vf, n * 4);
+    g_kq = buf_from(kq, n / 32 * sizeof(KvQ8)); g_vq = buf_from(vq, n / 32 * sizeof(KvQ8));
+    free(kf); free(vf); free(kq); free(vq);
+}
+static void check_naive(int q8, unsigned base, unsigned T, int sink) {
+    const size_t on = (size_t)T * QD;
+    float *q = host(on * 4), *gate = make_gate(on), sinks[SINK_LAYERS * NH];
+    for (size_t i = 0; i < on; i++) q[i] = normal();
+    for (unsigned i = 0; i < SINK_LAYERS * NH; i++) sinks[i] = sink ? normal() : NAN;
+    CudaBuf *qb = buf_from(q, on * 4), *gb = buf_from(gate, on * 4), *sb = buf_from(sinks, sizeof sinks);
+    CudaBuf *k = q8 ? g_kq : g_kf, *v = q8 ? g_vq : g_vf;
+    const AttnPush ap = {HD, NH, NKV, base + 1, 0, (base % SINK_LAYERS) * NH};
+    const uint32_t smem = (base + T) * 4;
+    CudaBuf *ref = poisoned(on * 4), *plain = poisoned(on * 4), *fused = poisoned(on * 4);
+    CudaBuf *a0[] = {qb, k, v, sb, ref};
+    run(pipe(g_ref, q8 ? "naive_attention_q8kv" : "naive_attention"), NH, T, 256, a0, 5, &ap, sizeof ap, smem);
+    const SigPush sp = {(unsigned)on};
+    CudaBuf *a1[] = {ref, gb, ref};
+    run(pipe(g_ref, "sigmoid_mul"), (unsigned)((on + 63) / 64), 1, 64, a1, 3, &sp, sizeof sp, 0);
+    CudaBuf *a2[] = {qb, k, v, sb, plain};
+    run(pipe(g_cur, q8 ? "naive_attention_q8kv" : "naive_attention"), NH, T, 256, a2, 5, &ap, sizeof ap, smem);
+    run(pipe(g_cur, "sigmoid_mul"), (unsigned)((on + 63) / 64), 1, 64, (CudaBuf *[]){plain, gb, plain}, 3, &sp, sizeof sp, 0);
+    CudaBuf *a3[] = {qb, k, v, sb, gb, fused};
+    run(pipe(g_cur, q8 ? "naive_attention_gate_q8kv" : "naive_attention_gate"), NH, T, 256, a3, 6, &ap, sizeof ap, smem);
+    char label[96];
+    snprintf(label, sizeof label, "naive %s base %u T %u sinks %s", q8 ? "q8" : "f32", base, T, sink ? "on" : "off");
+    same_words(ref, plain, 0, on * 4, label);
+    same_words(ref, fused, 0, on * 4, label);
+    cuda_free_buffer(ref); cuda_free_buffer(plain); cuda_free_buffer(fused);
+    cuda_free_buffer(qb); cuda_free_buffer(gb); cuda_free_buffer(sb);
+    free(q); free(gate);
+}
+
+// ---- 3. split rows' combine with the gate ---------------------------------
+static void check_combine(const char *gated_name, unsigned rows, unsigned row0, unsigned seq_len) {
+    const unsigned total = row0 + rows, stride = 256;
+    const size_t pn = (size_t)total * NH * stride * (HD + 2), on = (size_t)total * QD;
+    float *part = host(pn * 4), *gate = make_gate(on), sinks[SINK_LAYERS * NH];
+    for (size_t i = 0; i < (size_t)total * NH * stride; i++) {
+        float *s = part + i * (HD + 2);
+        for (unsigned j = 0; j < HD; j++) s[j] = 3.0f * normal();
+        s[HD] = 4.0f * normal();
+        s[HD + 1] = 1.0f + 20.0f * (float)rnd() / 4294967296.0f;
+    }
+    for (unsigned i = 0; i < SINK_LAYERS * NH; i++) sinks[i] = normal();
+    CudaBuf *pb = buf_from(part, pn * 4), *gb = buf_from(gate, on * 4), *sb = buf_from(sinks, sizeof sinks);
+    SplitPush p;
+    memset(&p, 0, sizeof p);
+    p.head_dim = HD; p.n_heads = NH; p.n_kv_heads = NKV; p.seq_len = seq_len; p.splits = stride;
+    p.row_block_keys = 16; p.row_max_splits = 256; p.row0 = row0; p.sink_offset = NH;
+    CudaBuf *ref = poisoned(on * 4), *fused = poisoned(on * 4);
+    CudaBuf *a0[] = {pb, sb, ref};
+    run(pipe(g_ref, "attention_split_combine"), NH, rows, 256, a0, 3, &p, sizeof p, 0);
+    const SigPush sp = {(unsigned)on};
+    CudaBuf *a1[] = {ref, gb, ref};
+    run(pipe(g_ref, "sigmoid_mul"), (unsigned)((on + 63) / 64), 1, 64, a1, 3, &sp, sizeof sp, 0);
+    CudaBuf *a2[] = {pb, sb, gb, fused};
+    run(pipe(g_cur, gated_name), NH, rows, 256, a2, 4, &p, sizeof p, 0);
+    char label[128];
+    snprintf(label, sizeof label, "%s rows %u from %u at %u", gated_name, rows, row0, seq_len);
+    // Rows before row0 belong to another launch (the naive rows).
+    same_words(ref, fused, (size_t)row0 * QD * 4, (size_t)rows * QD * 4, label);
+    cuda_free_buffer(ref); cuda_free_buffer(fused);
+    cuda_free_buffer(pb); cuda_free_buffer(gb); cuda_free_buffer(sb);
+    free(part); free(gate);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) { fprintf(stderr, "Pass the reference kernel source path.\n"); return 2; }
     g_cur.src = source("src/shaders/cuda/kernels.cu");
@@ -184,6 +291,20 @@ int main(int argc, char **argv) {
     check_qkv(8, 0, 1, wq, wk, wv);
     check_qkv(8, 1, 1, wq, wk, wv);
 
-    printf("PASS: %u checks; the verify's one Q/K/V launch matches the reference's three word for word\n", g_cases);
+    make_cache();
+    static const unsigned bases[][2] = {{0, 2}, {8, 4}, {100, 4}, {248, 8}, {251, 5}, {1000, 3}, {7000, 4}, {8184, 8}};
+    for (int q8 = 0; q8 < 2; q8++)
+        for (unsigned i = 0; i < sizeof bases / sizeof bases[0]; i++)
+            for (int sink = 0; sink < 2; sink++) check_naive(q8, bases[i][0], bases[i][1], sink);
+
+    static const char *combines[] = {"attention_split_combine_gate_ahead", "attention_split_combine_gate"};
+    for (int c = 0; c < 2; c++) {
+        check_combine(combines[c], 4, 0, 4096);
+        check_combine(combines[c], 1, 7, 256);
+        check_combine(combines[c], 3, 2, 300);
+        check_combine(combines[c], 8, 1, 2051);
+        check_combine(combines[c], 5, 3, 120170);
+    }
+    printf("PASS: %u checks; the verify's one Q/K/V launch and its gated attention match the reference's launches word for word\n", g_cases);
     return 0;
 }

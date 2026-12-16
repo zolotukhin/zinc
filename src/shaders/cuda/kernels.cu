@@ -3711,10 +3711,14 @@ extern "C" __global__ void attention_tiled_q8(const float* q, const ZincKvQ8* k,
 
 // With List, key i is cache position keys[i] (Qwen4 QSA); the dynamic shared
 // memory then holds seq_len scores followed by seq_len key positions.
+// With `gate`, each output is then multiplied by sigmoid_mul's
+// 1 / (1 + exp(-g)) of its gate value (gate has out's layout), the same
+// floats as the separate launch.
 template <bool List, typename Kv = float>
 __device__ __forceinline__ void zinc_naive_attention(const float* q, const Kv* k, const Kv* v,
                                                      const float* sinks, float* out, AttnPush pc,
-                                                     unsigned seq_len, const unsigned* keys ZINC_DYN_SMEM_HPARAM) {
+                                                     unsigned seq_len, const unsigned* keys ZINC_DYN_SMEM_HPARAM,
+                                                     const float* gate = nullptr) {
     ZINC_DYN_SMEM(float, s_scores);           // size = seq_len floats (dynamic)
     __shared__ float s_m, s_rescale, s_inv;
     unsigned* s_keys = (unsigned*)(s_scores + seq_len);
@@ -3804,7 +3808,12 @@ __device__ __forceinline__ void zinc_naive_attention(const float* q, const Kv* k
         for (; i < seq_len; ++i)
             acc += s_scores[i] * zinc_kv_read(v, vo + ZINC_KEY(i) * kv_stride);
 #undef ZINC_KEY
-        out[(size_t)head * hd + d] = acc * rescale * inv;
+        float y = acc * rescale * inv;
+        if (gate) {
+            const float g = gate[(size_t)head * hd + d];
+            y = y * (1.0f / (1.0f + expf(-g)));
+        }
+        out[(size_t)head * hd + d] = y;
     }
 }
 
@@ -3833,6 +3842,22 @@ extern "C" __global__ void naive_attention_q8kv(const float* q, const ZincKvQ8* 
 extern "C" __global__ void naive_attention_list_q8kv(const float* q, const ZincKvQ8* k, const ZincKvQ8* v,
                                                      const float* sinks, float* out, const unsigned* list, AttnPush pc ZINC_DYN_SMEM_PARAM) {
     zinc_naive_attention<true, ZincKvQ8>(q, k, v, sinks, out, pc, list[0], list + 1 ZINC_DYN_SMEM_HARG);
+}
+
+// naive_attention (rows) and its Q8-cache twin, then sigmoid_mul(out, gate) in
+// the same launch: each output times sigmoid_mul's 1 / (1 + exp(-g)) of its
+// gate, the same floats, so it matches the two launches bit for bit. Qwen4
+// gates its attention this way where the keys fit one block's scores.
+// Arguments: q, k, v, sinks, gate, out.
+extern "C" __global__ void naive_attention_gate(const float* q, const float* k, const float* v, const float* sinks,
+                                                const float* gate, float* out, AttnPush pc ZINC_DYN_SMEM_PARAM) {
+    const size_t row = (size_t)blockIdx.y * pc.n_heads * pc.head_dim;
+    zinc_naive_attention<false>(q + row, k, v, sinks, out + row, pc, pc.seq_len + blockIdx.y, nullptr ZINC_DYN_SMEM_HARG, gate + row);
+}
+extern "C" __global__ void naive_attention_gate_q8kv(const float* q, const ZincKvQ8* k, const ZincKvQ8* v, const float* sinks,
+                                                     const float* gate, float* out, AttnPush pc ZINC_DYN_SMEM_PARAM) {
+    const size_t row = (size_t)blockIdx.y * pc.n_heads * pc.head_dim;
+    zinc_naive_attention<false, ZincKvQ8>(q + row, k, v, sinks, out + row, pc, pc.seq_len + blockIdx.y, nullptr ZINC_DYN_SMEM_HARG, gate + row);
 }
 
 // Split-key decode attention (flash decoding) for grouped-query heads. Block
