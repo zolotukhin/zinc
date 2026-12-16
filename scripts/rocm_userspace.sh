@@ -30,8 +30,17 @@ mkdir -p /etc/apt/keyrings
 curl -fsSL --connect-timeout 15 --max-time 120 --retry 3 "$key_url" -o /etc/apt/keyrings/amdrocm.asc
 printf '%s  %s\n' "$key_sha" /etc/apt/keyrings/amdrocm.asc | sha256sum -c -
 echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/amdrocm.asc] $repository $suite main" > /etc/apt/sources.list.d/amdrocm.list
-apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=30 update
-apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=30 install -y --no-install-recommends "${packages[@]}"
+# Ubuntu's mirrors are sometimes caught mid-sync (an index of the wrong size, or
+# one naming packages the pool does not serve yet): refresh and try again.
+for attempt in 1 2 3 4; do
+  if apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=30 update &&
+    apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=30 install -y --no-install-recommends "${packages[@]}"; then
+    break
+  fi
+  [ "$attempt" -lt 4 ] || exit 1
+  echo "apt attempt $attempt failed; retrying in $((attempt * 45)) s" >&2
+  sleep $((attempt * 45))
+done
 
 # The development packages install under /opt/rocm/core-<major.minor>. The
 # archive's RPATH and the default ROCM_PATH use /opt/rocm/{lib,include}, as on
