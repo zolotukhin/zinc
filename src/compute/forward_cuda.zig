@@ -51,6 +51,7 @@ const tokenizer = @import("../model/tokenizer.zig");
 const qwen4_cuda = @import("qwen4_cuda.zig");
 const host_parallel = @import("host_parallel.zig");
 const prompt_lookup = @import("prompt_lookup.zig");
+const qwen4_draft_count = @import("qwen4_draft_count.zig");
 const candidate_sampler = @import("candidate_sampler.zig");
 
 // ---- kernel push-constant structs (must byte-match kernels.cu) --------------
@@ -158,6 +159,8 @@ const SsmDecodeFusedPush = extern struct {
 };
 /// Byte-matches `SsmRollbackPush` in kernels.cu (ssm_state_rollback).
 const SsmRollbackPush = extern struct { n_group: u32, n_tok: u32 };
+/// Byte-matches `SsmReplayFusedPush` in kernels.cu (ssm_decode_fused_pp_replay).
+const SsmReplayFusedPush = extern struct { base: SsmDecodeFusedPush, n_replay: u32 };
 /// Floats of one token's update vectors from ssm_decode_fused_pp
 /// (zinc_ssm_vec_stride in kernels.cu): the group's normalized K, each
 /// head column's d, each head's decay.
@@ -663,6 +666,8 @@ const Pipelines = struct {
     rope: CudaPipeline,
     kv_cache_write: CudaPipeline,
     naive_attention: CudaPipeline,
+    /// naive_attention, then the attention gate (sigmoid_mul) in the same launch.
+    naive_attention_gate: CudaPipeline,
     attention_tiled: CudaPipeline,
     /// Decode attention over a key list (Qwen4 QSA), from either cache.
     naive_attention_list: CudaPipeline,
@@ -695,6 +700,7 @@ const Pipelines = struct {
     ssm_decode_fused_history: CudaPipeline, // ... keeping each verify row's state
     ssm_decode_fused_pp: CudaPipeline, // ... keeping each verify row's update vectors instead
     ssm_state_rollback: CudaPipeline, // the state after a verify's first rows, from those vectors
+    ssm_decode_fused_pp_replay: CudaPipeline, // ssm_state_rollback for the previous verify, then ssm_decode_fused_pp
     ssm_delta_net: CudaPipeline,
     ssm_delta_net_prepare: CudaPipeline, // normalize Q/K + activate gate/beta once per token/head
     ssm_delta_net_col_warp: CudaPipeline, // block-compatible state scan using four wave32 columns
@@ -734,6 +740,9 @@ const Pipelines = struct {
     dmmv_q4k_experts_gu_grouped: CudaPipeline, // Qwen4 verify: gu_wave grouped by expert across the tokens
     dmmv_q4k_experts_down_wave_t: CudaPipeline, // Qwen4 verify: down_wave with pointer-offset loads
     dmmv_q4k_experts_down_grouped: CudaPipeline, // ... one dequantization per expert row for all tokens
+    dmmv_q4k_experts_gu_grouped_v2: CudaPipeline, // the grouped pair, scales decoded once per half-wave (RDNA)
+    dmmv_q4k_experts_down_grouped_v2: CudaPipeline,
+    dmmv_q4k_shared_scales_probe: CudaPipeline, // the _v2 pair's weights against the original's, once at load
     dmmv_q8_0_experts_gu_wave: CudaPipeline, // the same for Q8_0 routed experts (a NextN block)
     dmmv_q8_0_experts_down_wave: CudaPipeline,
     fitq_rot_quant: CudaPipeline, // FITQ experts: input rotation + int8 quantization
@@ -947,7 +956,7 @@ const DecodeBatch = struct {
 /// q4_mtp_head_max_draft tokens, and prompt lookup up to mtp_max_draft.
 const mtp_max_verify: u32 = 64;
 const mtp_max_draft: u32 = mtp_max_verify - 1;
-const q4_mtp_head_max_draft: u32 = 7;
+const q4_mtp_head_max_draft: u32 = qwen4_draft_count.max_draft;
 /// Verify rows whose recurrent state is recorded after each row, so a
 /// rejection restores the accepted row's state directly.
 const spec_history_rows: u32 = 7;
@@ -1118,6 +1127,17 @@ const MtpState = struct {
     pp_vec: []CudaBuffer = &.{},
     /// The last verify scanned with ssm_decode_fused_pp.
     pp_used: bool = false,
+    /// Rows of the last ping-pong verify that a rejection kept but the live
+    /// state does not have yet (0: none), in the layers marked in
+    /// pp_pending_layer. Such a layer's live state still holds the state
+    /// after every row, pp_prev the one before the verify and pp_vec its
+    /// vectors. The next verify replays them in its own scan
+    /// (ssm_decode_fused_pp_replay), layer by layer; anything else that
+    /// reads, copies or replaces the recurrent state first calls
+    /// settleSsmRollback.
+    pp_pending: u32 = 0,
+    /// [layer]: the layer still has pp_pending's replay to do.
+    pp_pending_layer: []bool = &.{},
     conv_off_snapshot: []u32,
     verify_logits: CudaBuffer, // [mtp_max_verify, vocab]
     verify_argmax: CudaBuffer, // [mtp_max_verify] u32
@@ -1158,6 +1178,7 @@ const MtpState = struct {
         }
         freeLayerBuffers(allocator, &self.pp_prev);
         freeLayerBuffers(allocator, &self.pp_vec);
+        allocator.free(self.pp_pending_layer);
         allocator.free(self.conv_off_snapshot);
         buffer.freeBuffer(&self.verify_logits);
         buffer.freeBuffer(&self.verify_argmax);
@@ -1191,14 +1212,11 @@ const Q4Mtp = struct {
     zero: CudaBuffer,
     /// The PLE convolution history from before the verify batch.
     ple_snap: CudaBuffer,
-    /// Running cost of a cycle with k drafts (ms), index k; seeded from
-    /// R9700 verify timings plus about 1 ms per draft.
-    cycle_ms: [q4_mtp_head_max_draft + 1]f32 = .{ 0, 13.1, 15.6, 17.9, 20.4, 22.9, 25.8, 28.9 },
-    /// Running acceptance of draft d given drafts before it were accepted.
-    accept: [q4_mtp_head_max_draft]f32 = .{ 0.8, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5 },
-    /// Cycles that measured accept[d].
-    accept_seen: [q4_mtp_head_max_draft]u32 = @splat(0),
-    cycles_since_probe: u32 = 0,
+    /// The MTP head's adaptive draft count (its estimates outlive requests).
+    adapt: qwen4_draft_count.DraftCount = .{},
+    /// ZINC_MTP_ADAPT_LOG=1: print every MTP head cycle's draft count,
+    /// acceptance and time, and the estimates every 32 cycles, to stderr.
+    adapt_log: bool = false,
     /// The committed tokens (prompt, then output) while they track the
     /// cycle positions; prompt lookup drafts from them.
     history: std.ArrayList(u32) = .empty,
@@ -1277,35 +1295,6 @@ const Q4Mtp = struct {
                 self.lookup_cooldown = 16;
             }
         }
-    }
-
-    /// Draft count with the most expected tokens per millisecond, from the
-    /// running acceptance estimates. A depth seen fewer than 8 times borrows
-    /// the one before it. Every 32 cycles it tries one more, so the costs and
-    /// the deeper acceptance stay measured.
-    fn chooseDrafts(self: *Q4Mtp, limit: u32) u32 {
-        var best: u32 = 1;
-        var best_rate: f32 = 0;
-        var expected: f32 = 1;
-        var reach: f32 = 1;
-        var p: f32 = self.accept[0];
-        var k: u32 = 1;
-        while (k <= limit) : (k += 1) {
-            if (k == 1 or self.accept_seen[k - 1] >= 8) p = self.accept[k - 1];
-            reach *= p;
-            expected += reach;
-            const rate = expected / self.cycle_ms[k];
-            if (rate > best_rate) {
-                best_rate = rate;
-                best = k;
-            }
-        }
-        self.cycles_since_probe += 1;
-        if (self.cycles_since_probe >= 32 and best < limit) {
-            self.cycles_since_probe = 0;
-            return best + 1;
-        }
-        return best;
     }
 
     fn deinit(self: *Q4Mtp, allocator: std.mem.Allocator) void {
@@ -1768,8 +1757,9 @@ pub const ForwardCuda = struct {
     /// ZINC_SSM_ROWS=0 runs each row alone. Read once at init.
     use_ssm_rows: bool = true,
     /// Qwen4 decode's split attention applies the attention gate in its combine
-    /// (attention_split_combine_gate) instead of a sigmoid_mul launch;
-    /// ZINC_COMBINE_GATE=0 keeps the launch. Read once at init.
+    /// (attention_split_combine_gate) instead of a sigmoid_mul launch, and a
+    /// verify's row attention in its last launch (naive_attention_gate or the
+    /// combine); ZINC_COMBINE_GATE=0 keeps the launch. Read once at init.
     use_combine_gate: bool = true,
     /// Qwen4 decode's Q8_0 matvecs read each block as nine aligned dwords
     /// (dmmv_q8_0_dw, the same output words); ZINC_Q8_DW=0 keeps the byte
@@ -1785,9 +1775,14 @@ pub const ForwardCuda = struct {
     /// back during the next layer's expert down projection; ZINC_SSM_NT=0
     /// keeps the plain kernel. Read once at init.
     use_ssm_nt: bool = true,
-    /// Qwen4 decode's Q8_0 Q, K and V projections in one dmmv_multi4 launch;
+    /// Qwen4 decode's Q8_0 Q, K and V projections in one dmmv_multi4 launch,
+    /// and a verify's or slot batch's in one dmmv_multi4_btok launch;
     /// ZINC_QKV_MULTI=0 keeps three. Read once at init.
     use_qkv_multi: bool = true,
+    /// A verify's grouped Q4_K expert kernels are the _v2 pair: on when
+    /// groupedV2On and n_embd fit and the load-time probe (checkGroupedV2)
+    /// found its weights equal to the original's.
+    use_grouped_v2: bool = false,
     /// ssm_decode_fused's scan, decode and verify, issues its loads ahead of
     /// use (gn_flags bit 2, d_conv 4 only; the same bits);
     /// ZINC_SSM_PREFETCH=0 keeps the plain loads. Read once at init.
@@ -2268,6 +2263,7 @@ pub const ForwardCuda = struct {
         pipes.rope = try init_guard.createPipeline(src.ptr, "rope");
         pipes.kv_cache_write = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "kv_cache_write_q8" else "kv_cache_write");
         pipes.naive_attention = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "naive_attention_q8kv" else "naive_attention");
+        pipes.naive_attention_gate = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "naive_attention_gate_q8kv" else "naive_attention_gate");
         pipes.attention_tiled = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "attention_tiled_q8" else "attention_tiled");
         pipes.naive_attention_list = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "naive_attention_list_q8kv" else "naive_attention_list");
         pipes.attention_split = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "attention_split_q8kv" else "attention_split");
@@ -2299,6 +2295,7 @@ pub const ForwardCuda = struct {
         pipes.ssm_decode_fused_history = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_history");
         pipes.ssm_decode_fused_pp = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_pp");
         pipes.ssm_state_rollback = try init_guard.createPipeline(src.ptr, "ssm_state_rollback");
+        pipes.ssm_decode_fused_pp_replay = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_pp_replay");
         pipes.ssm_delta_net = try init_guard.createPipeline(src.ptr, "ssm_delta_net");
         pipes.ssm_delta_net_prepare = try init_guard.createPipeline(src.ptr, "ssm_delta_net_prepare");
         pipes.ssm_delta_net_col_warp = try init_guard.createPipeline(src.ptr, "ssm_delta_net_col_warp");
@@ -2339,6 +2336,9 @@ pub const ForwardCuda = struct {
         pipes.dmmv_q4k_experts_gu_grouped = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_gu_grouped");
         pipes.dmmv_q4k_experts_down_wave_t = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_wave_t");
         pipes.dmmv_q4k_experts_down_grouped = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_grouped");
+        pipes.dmmv_q4k_experts_gu_grouped_v2 = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_gu_grouped_v2");
+        pipes.dmmv_q4k_experts_down_grouped_v2 = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_grouped_v2");
+        pipes.dmmv_q4k_shared_scales_probe = try init_guard.createPipeline(src.ptr, "dmmv_q4k_shared_scales_probe");
         pipes.dmmv_q8_0_experts_gu_wave = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_experts_gu_wave");
         pipes.dmmv_q8_0_experts_down_wave = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_experts_down_wave");
         pipes.fitq_rot_quant = try init_guard.createPipeline(src.ptr, "fitq_rot_quant");
@@ -2943,7 +2943,41 @@ pub const ForwardCuda = struct {
         if (self.q4 != null) self.initLmQ4();
         if (self.q4) |*state| state.startPrefault(allocator, model);
         self.checkFusedAttention();
+        self.checkGroupedV2();
         return self;
+    }
+
+    /// Decide use_grouped_v2. The _v2 pair's weights take the nibbles as F16
+    /// denormals; if this device, runtime or kernel build flushes them, the
+    /// probe kernel sees its weights differ from zinc_q4k_deq16's and the
+    /// original pair stays, with a log line. A probe that cannot run keeps
+    /// the original pair too, never an error.
+    fn checkGroupedV2(self: *ForwardCuda) void {
+        self.use_grouped_v2 = false;
+        if (self.d.n_experts == 0 or !groupedV2On() or self.d.n_embd % 512 != 0) return;
+        const got = self.groupedV2Probe() catch |err| {
+            log.warn("MoE verify: the original grouped Q4_K expert kernels (the _v2 probe could not run: {s})", .{@errorName(err)});
+            return;
+        };
+        if (got[0] != 0 or got[1] == 0) {
+            log.warn("MoE verify: the original grouped Q4_K expert kernels (the _v2 probe found {d} of {d} weights differ: F16 denormals flushed?)", .{ got[0], got[1] });
+            return;
+        }
+        self.use_grouped_v2 = true;
+        log.info("MoE verify: grouped Q4_K expert kernels _v2 (shared scales; the probe matched {d} weights bit for bit)", .{got[1]});
+    }
+
+    fn groupedV2Probe(self: *ForwardCuda) ![2]u32 {
+        var out = try buffer.createBuffer(self.ctx, 8);
+        defer buffer.freeBuffer(&out);
+        var got = [2]u32{ 0, 0 };
+        buffer.upload(self.ctx, &out, std.mem.sliceAsBytes(&got));
+        var cmd = try command.beginCommand(self.ctx);
+        cmd.dispatch(&self.pipes.dmmv_q4k_shared_scales_probe, .{ 1, 1, 1 }, .{ 64, 1, 1 }, &.{&out}, null, 0, 0);
+        cmd.commitAndWait();
+        try self.checkExecution();
+        buffer.download(self.ctx, &out, std.mem.sliceAsBytes(&got));
+        return got;
     }
 
     /// Decide f32_attn_fused and f32_attn_fused_pv, and log the prefill
@@ -3238,6 +3272,7 @@ pub const ForwardCuda = struct {
     /// the existing state instead of allocating a second full KV cache.
     pub fn allocSlotState(self: *ForwardCuda, n_slots: u32, slot_ctx: u32) !void {
         if (n_slots == 0 or slot_ctx == 0) return error.InvalidSlotCapacity;
+        try self.settleSsmRollback();
         if (self.q4 != null) {
             if (slot_ctx > self.max_ctx) return error.UnsupportedKvSlotCount;
             if (self.q4_slots) |s| {
@@ -3710,6 +3745,7 @@ pub const ForwardCuda = struct {
     /// current sequence's positions — same reason gemma's slot KV reuses cleanly).
     /// No-op if slot state is unallocated. Call on ADMIT, before per-token prefill.
     pub fn resetSlot(self: *ForwardCuda, slot: u32) !void {
+        try self.settleSsmRollback();
         if (self.q4 != null) {
             // Clears the active state, so point it at the slot first.
             try self.useQ4Slot(slot);
@@ -3775,6 +3811,7 @@ pub const ForwardCuda = struct {
     /// with n_slots >= 2 (so slot 0 and slot n_slots-1 differ). Returns true on
     /// success.
     pub fn slotStateSmoke(self: *ForwardCuda) !bool {
+        try self.settleSsmRollback();
         if (self.kv_k_slots == null or self.n_slots < 2 or self.slot_ctx == 0) return error.SlotStateNotAllocated;
         const d = self.d;
         var attn_l: ?u32 = null;
@@ -3814,6 +3851,8 @@ pub const ForwardCuda = struct {
     /// host.
     pub fn resetState(self: *ForwardCuda) !void {
         try self.checkExecution();
+        // The live state is zeroed below: a replay still owed to it is moot.
+        self.dropSsmRollback();
         self.mtp_prefill_tokens = 0;
         if (self.mtp) |*state| state.primed = false;
         const d = self.d;
@@ -3874,6 +3913,7 @@ pub const ForwardCuda = struct {
     /// argmax (layers are gated by `run_layers`).
     pub fn decodeStep(self: *ForwardCuda, token: u32, pos: u32, run_layers: bool) !u32 {
         const ctx = self.ctx;
+        try self.settleSsmRollback();
 
         // EMBED. GPU path (Q4_K token_embd): stage the token id into the tiny pinned
         // host_tok_in and dequant its row on-GPU into `hidden` (no per-token CPU
@@ -3959,6 +3999,7 @@ pub const ForwardCuda = struct {
     /// (waitPending) so the ring is freed each token; bit-identical generation.
     pub fn prefillStep(self: *ForwardCuda, token: u32, pos: u32) !void {
         const ctx = self.ctx;
+        try self.settleSsmRollback();
         self.model.dequantEmbeddingRow(token, self.host_embed);
         buffer.upload(ctx, &self.hidden, std.mem.sliceAsBytes(self.host_embed));
         if (self.q4) |*state| {
@@ -3972,6 +4013,7 @@ pub const ForwardCuda = struct {
 
     pub fn prefillBatched(self: *ForwardCuda, tokens: []const u32) !u32 {
         if (tokens.len == 0 or tokens.len > self.max_ctx) return error.InvalidPromptLength;
+        try self.settleSsmRollback();
         self.slot_decode_q8_allowed = true;
         errdefer if (self.promptCacheSlot().*) |*cache| {
             cache.valid = false;
@@ -4468,6 +4510,9 @@ pub const ForwardCuda = struct {
 
         const conv_off = try a.alloc(u32, n_layers);
         errdefer a.free(conv_off);
+        const pending_layer = try a.alloc(bool, if (pp) n_layers else 0);
+        errdefer a.free(pending_layer);
+        @memset(pending_layer, false);
         const verify_logits = try buffer.createBuffer(self.ctx, @as(usize, mtp_max_verify) * d.vocab * f4);
         errdefer {
             var b = verify_logits;
@@ -4494,7 +4539,7 @@ pub const ForwardCuda = struct {
         if (self.q4) |*st| {
             const cap = q4_mtp_catchup_rows;
             const none = std.mem.zeroes(CudaBuffer);
-            var q: Q4Mtp = .{ .sc = null, .cap = cap, .ehin = none, .pending = none, .target = none, .zero = none, .ple_snap = none };
+            var q: Q4Mtp = .{ .sc = null, .cap = cap, .ehin = none, .pending = none, .target = none, .zero = none, .ple_snap = none, .adapt_log = envFlag("ZINC_MTP_ADAPT_LOG", false) };
             errdefer q.deinit(a);
             q.sc = try st.createScratch(self.ctx, cap);
             q.ehin = try buffer.createBuffer(self.ctx, @as(usize, cap) * h_width * 2 * f4);
@@ -4540,6 +4585,7 @@ pub const ForwardCuda = struct {
             .conv_rows = conv,
             .pp_prev = pp_prev,
             .pp_vec = pp_vec,
+            .pp_pending_layer = pending_layer,
             .conv_off_snapshot = conv_off,
             .verify_logits = verify_logits,
             .verify_argmax = verify_argmax,
@@ -4603,13 +4649,19 @@ pub const ForwardCuda = struct {
         state.pp_used = false;
         std.debug.assert(!pp or swap);
         std.debug.assert(!pp or committed < ssm_fused_max_tok);
-        var rb: ?command.CudaCommand = if (pp) try command.beginCommand(self.ctx) else null;
+        // The verify replayed any earlier rejection's rows in every layer.
+        try self.settleSsmRollback();
+        // The next verify replays the accepted rows inside its scan, which
+        // saves this launch per layer (ZINC_SSM_ROLLBACK_FOLD=0 replays here).
+        const fold = pp and ssmRollbackFoldOn();
+        if (fold) state.pp_pending = committed;
+        for (state.pp_pending_layer, 0..) |*pending, li| pending.* = fold and !self.layer_is_attn[li];
+        var rb: ?command.CudaCommand = if (pp and !fold) try command.beginCommand(self.ctx) else null;
         for (0..self.d.n_layers) |li| {
             if (self.layer_is_attn[li]) continue;
             self.conv_off[li] = (state.conv_off_snapshot[li] + committed) % (self.d.d_conv - 1);
-            if (rb) |*c| {
-                const rp = SsmRollbackPush{ .n_group = self.d.n_group, .n_tok = committed };
-                c.dispatch(&self.pipes.ssm_state_rollback, .{ self.d.n_group, 1, 1 }, .{ 512, 1, 1 }, &.{ &state.pp_prev[li], &self.ssm_state[li], &state.pp_vec[li] }, &rp, @sizeOf(SsmRollbackPush), 0);
+            if (pp) {
+                if (rb) |*c| self.rollbackDispatch(c, @intCast(li), committed);
                 std.mem.swap(CudaBuffer, &state.conv_rows[row][li], &self.ssm_conv_state[li]);
             } else if (cmd) |*c| {
                 const rec = CopyPush{ .N = self.d.ssm_state_len };
@@ -4623,6 +4675,38 @@ pub const ForwardCuda = struct {
         }
         if (cmd) |*c| c.commitAndWait();
         if (rb) |c| self.submit(c);
+    }
+
+    /// Replay the accepted rows of the last ping-pong verify of layer `li`
+    /// from pp_prev into the live state (ssm_state_rollback).
+    fn rollbackDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, li: u32, committed: u32) void {
+        const state = &self.mtp.?;
+        const rp = SsmRollbackPush{ .n_group = self.d.n_group, .n_tok = committed };
+        cmd.dispatch(&self.pipes.ssm_state_rollback, .{ self.d.n_group, 1, 1 }, .{ 512, 1, 1 }, &.{ &state.pp_prev[li], &self.ssm_state[li], &state.pp_vec[li] }, &rp, @sizeOf(SsmRollbackPush), 0);
+    }
+
+    /// Give the live recurrent state the rows a rejection kept (pp_pending),
+    /// for anything but the next verify's scan, which replays them itself.
+    /// Stream-ordered: returns after recording.
+    fn settleSsmRollback(self: *ForwardCuda) !void {
+        const state = if (self.mtp) |*m| m else return;
+        const committed = state.pp_pending;
+        if (committed == 0) return;
+        var cmd = try command.beginCommand(self.ctx);
+        for (state.pp_pending_layer, 0..) |*pending, li| {
+            if (pending.*) self.rollbackDispatch(&cmd, @intCast(li), committed);
+            pending.* = false;
+        }
+        self.submit(cmd);
+        state.pp_pending = 0;
+    }
+
+    /// Forget a replay the recurrent state no longer needs: it was zeroed
+    /// or overwritten as a whole.
+    fn dropSsmRollback(self: *ForwardCuda) void {
+        const state = if (self.mtp) |*m| m else return;
+        state.pp_pending = 0;
+        @memset(state.pp_pending_layer, false);
     }
 
     /// Run the appended NextN block over already-committed target tokens. The
@@ -4884,6 +4968,7 @@ pub const ForwardCuda = struct {
     /// Prime the draft head from the target prompt hidden rows left by
     /// prefillBatched. Initialization is charged to prefill, matching the reference runtime.
     pub fn mtpPrime(self: *ForwardCuda, prompt_tokens: []const u32) !bool {
+        try self.settleSsmRollback();
         const primed = (self.mtp_prefill_tokens == prompt_tokens.len and self.mtp != null and self.mtp.?.primed) or
             try self.mtpPrimeRange(prompt_tokens, 0);
         // The CLI and the server call this once per request, after prefill
@@ -5379,6 +5464,8 @@ pub const ForwardCuda = struct {
         const head = self.model.get("output.weight") orelse return error.MissingTensor;
 
         const long = T > q4_verify_btok_max_rows;
+        // A long verify snapshots the state and scans with prefill's kernels.
+        if (long) try self.settleSsmRollback();
         self.waitPending();
         @memcpy(m.conv_off_snapshot, self.conv_off[0..d.n_layers]);
         m.pp_used = false;
@@ -5401,6 +5488,8 @@ pub const ForwardCuda = struct {
         self.capture_spec_state = !long;
         // The tail below is stream-ordered behind the layers; its sync covers them.
         try self.prefillLayersBatched(tokens, pos, false);
+        // Every recurrent layer's scan replayed the last rejection's rows.
+        if (m.pp_pending > 0 and std.mem.indexOfScalar(bool, m.pp_pending_layer, true) == null) m.pp_pending = 0;
 
         const b = &self.batch.?;
         const sc = &st.batch.?;
@@ -5679,7 +5768,7 @@ pub const ForwardCuda = struct {
             const n_limit: u32 = if (host_io.getenv("ZINC_MTP_DRAFTS") != null)
                 @min(head_limit, @max(@as(u32, 1), envU32("ZINC_MTP_DRAFTS", q4_mtp_head_max_draft)))
             else
-                q.chooseDrafts(head_limit);
+                q.adapt.choose(head_limit);
             std.debug.assert(n_limit > 0);
             if (!head_started) {
                 cmd = try command.beginCommand(self.ctx);
@@ -5737,20 +5826,9 @@ pub const ForwardCuda = struct {
             q.lookup_accepted += accepted;
         } else {
             // The MTP head's cost and acceptance estimates see its own cycles only.
-            const alpha: f32 = 0.1;
             const elapsed_ms = @as(f32, @floatFromInt(cycle_timer.read())) / 1e6;
-            q.cycle_ms[n_drafted] += alpha * (elapsed_ms - q.cycle_ms[n_drafted]);
-            const hit = struct {
-                fn f(c: bool) f32 {
-                    return if (c) 1.0 else 0.0;
-                }
-            }.f;
-            // Draft d was judged when every draft before it was accepted.
-            for (0..@min(n_drafted, accepted + 1)) |dd| {
-                if (q.accept_seen[dd] == 0 and dd > 0) q.accept[dd] = q.accept[dd - 1];
-                q.accept[dd] += alpha * (hit(accepted > dd) - q.accept[dd]);
-                q.accept_seen[dd] += 1;
-            }
+            q.adapt.observe(n_drafted, accepted, elapsed_ms);
+            if (q.adapt_log) q.adapt.log(n_drafted, accepted, elapsed_ms);
         }
         m.cycles += 1;
         m.drafted += n_drafted;
@@ -5786,6 +5864,7 @@ pub const ForwardCuda = struct {
     /// serve engine so server-mode prefill gets the 5× batched-GEMM speedup
     /// instead of falling back to per-token decodeBatch (B=1).
     pub fn prefillBatchedSlot(self: *ForwardCuda, tokens: []const u32, slot: u32) !u32 {
+        try self.settleSsmRollback();
         if (self.q4 != null) {
             try self.useQ4Slot(slot);
             return self.prefillBatched(tokens);
@@ -5906,14 +5985,26 @@ pub const ForwardCuda = struct {
         const norm_q8_ready = self.blockInputPrefill(&cmd, L, "attn_norm.weight", .attn, T, b, &b.norm, wq_uses_q8);
         self.beginAct16Scope();
         const kv_only = self.attn_kv_only;
-        if (!kv_only) self.gemmDispatchPrefillImpl(&cmd, wq, &b.norm, &b.qfull, 2 * d.q_dim, d.n_embd, T, norm_q8_ready);
+        // A Qwen4 verify or catch-up batch runs its Q8_0 Q, K and V (K and V
+        // alone for a catch-up) in one launch, as decode does (dmmv_multi4),
+        // instead of a launch per projection: the same values, bit for bit
+        // (multi4BtokDispatch). ZINC_QKV_MULTI=0 keeps the separate launches.
+        const qkv_multi = self.q4 != null and self.use_qkv_multi and self.use_spec_btok and T >= 2 and T <= 8 and
+            !norm_q8_ready and (kv_only or wq.info.type_ == .q8_0) and wk.info.type_ == .q8_0 and wv.info.type_ == .q8_0 and
+            d.n_embd % 32 == 0 and (2 * d.q_dim) % 4 == 0 and d.kv_dim % 4 == 0;
+        if (qkv_multi) {
+            const mp = DmmvMultiPush{ .K = d.n_embd, .rows = if (kv_only) .{ 0, d.kv_dim, d.kv_dim, 0 } else .{ 2 * d.q_dim, d.kv_dim, d.kv_dim, 0 }, .types = .{ 0, 0, 0, 0 } };
+            self.multi4BtokDispatch(&cmd, .{ &wq.gpu_buffer, &wk.gpu_buffer, &wv.gpu_buffer, &wv.gpu_buffer }, &b.norm, .{ &b.qfull, &b.k, &b.v, &b.v }, mp, T);
+        } else if (!kv_only) self.gemmDispatchPrefillImpl(&cmd, wq, &b.norm, &b.qfull, 2 * d.q_dim, d.n_embd, T, norm_q8_ready);
         // Without the Q projection the K one quantizes the activations itself,
         // unless the norm already did.
         const reuse_q8_qk = prefillQ8ReuseOn() and
             (if (kv_only) norm_q8_ready else wq_uses_q8) and self.prefillUsesQ8(wk, d.kv_dim, T);
         const use_spec_kv_pair = self.use_spec_btok and T >= 2 and T <= mtp_qwen3_max_verify and mtpQ8TypeOn(0) and reuse_q8_qk and
             wk.info.type_ == .q4_k and wv.info.type_ == .q4_k;
-        if (use_spec_kv_pair) {
+        if (qkv_multi) {
+            // done above
+        } else if (use_spec_kv_pair) {
             self.dmmvQ4PairQ8Spec(&cmd, &wk.gpu_buffer, &wv.gpu_buffer, &b.k, &b.v, d.kv_dim, d.kv_dim, d.n_embd, T);
         } else {
             self.gemmDispatchPrefillImpl(&cmd, wk, &b.norm, &b.k, d.kv_dim, d.n_embd, T, reuse_q8_qk);
@@ -5934,7 +6025,7 @@ pub const ForwardCuda = struct {
                 _ = self.attentionDecodeCore(&cmd, L, row.pos, &wqn.gpu_buffer, &wkn.gpu_buffer, !front, null, null);
                 v.swapDecodeScratch(self);
             }
-            self.attentionLayerBatchedOut(&cmd, wo, T, b);
+            self.attentionLayerBatchedOut(&cmd, wo, T, b, false);
             return;
         }
         // Qwen4 QSA: index these tokens' keys and select blocks for the
@@ -6000,8 +6091,12 @@ pub const ForwardCuda = struct {
         // Causal attention for all T queries (block (head, t), seq_len = t+1).
         const attn = AttnBatchPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .T = T, .attn_scale_bits = 0, .sink_offset = L * d.n_head, .base_position = base_position };
         const sparse_shape = qwen4_cuda.AttnShape{ .head_dim = d.head_dim, .n_head = d.n_head, .n_kv_head = d.n_kv_head, .scale_bits = attn.attn_scale_bits, .sink_offset = attn.sink_offset };
-        if (try self.verifyRowsAttention(&cmd, L, T, b, base_position, qsa)) {
+        // A verify's row attention also applies the attention gate
+        // (verifyRowsAttention); ZINC_COMBINE_GATE=0 keeps sigmoid_mul's launch.
+        var gated = false;
+        if (try self.verifyRowsAttention(&cmd, L, T, b, base_position, qsa, if (self.use_combine_gate) &b.attn_gate else null)) {
             // Decode's attention, one row per verified token.
+            gated = self.use_combine_gate;
         } else if (self.q4 != null and T >= envU32("ZINC_QSA_SPARSE_ATTN_MIN_T", 16) and
             self.q4.?.sparseAttention(&cmd, &b.q, &self.kv_k[L], &self.kv_v[L], &self.sinks, &b.attn_out, sparse_shape, T, base_position, qsa))
         {
@@ -6044,21 +6139,38 @@ pub const ForwardCuda = struct {
         } else {
             cmd.dispatch(&self.pipes.attention_causal_batched, .{ d.n_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &self.sinks, &b.attn_out }, &attn, @sizeOf(AttnBatchPush), (base_position + T) * 4);
         }
-        self.attentionLayerBatchedOut(&cmd, wo, T, b);
+        self.attentionLayerBatchedOut(&cmd, wo, T, b, gated);
         if (qsa and host_io.getenv("ZINC_QSA_DIAG") != null) self.qsaDiag(L, T, base_position);
     }
 
-    /// The attention gate, the O projection into the residual stream and the
-    /// block output for `T` rows, then submit.
-    fn attentionLayerBatchedOut(self: *ForwardCuda, cmd: *command.CudaCommand, wo: *const LoadedTensor, T: u32, b: *BatchScratch) void {
+    /// The attention gate (unless the attention applied it: `gated`), the O
+    /// projection into the residual stream and the block output for `T`
+    /// rows, then submit.
+    fn attentionLayerBatchedOut(self: *ForwardCuda, cmd: *command.CudaCommand, wo: *const LoadedTensor, T: u32, b: *BatchScratch, gated: bool) void {
         const d = self.d;
         // Sigmoid attention gate, element-wise over all [T, q_dim].
-        const sm = SigmoidMulPush{ .N = T * d.q_dim };
-        cmd.dispatch(&self.pipes.sigmoid_mul, .{ ceilDiv(T * d.q_dim, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.attn_out, &b.attn_gate, &b.attn_out }, &sm, @sizeOf(SigmoidMulPush), 0);
+        if (!gated) {
+            const sm = SigmoidMulPush{ .N = T * d.q_dim };
+            cmd.dispatch(&self.pipes.sigmoid_mul, .{ ceilDiv(T * d.q_dim, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.attn_out, &b.attn_gate, &b.attn_out }, &sm, @sizeOf(SigmoidMulPush), 0);
+        }
         // O projection, folded into the residual stream.
         self.mixerOutPrefill(cmd, wo, &b.attn_out, b, d.q_dim, T);
         self.blockOutputPrefill(cmd, T, b);
         self.submit(cmd.*);
+    }
+
+    /// Up to four same-input matvecs over T (2..8) verify rows in one launch
+    /// (dmmv_multi4_btok<T>, or dmmv_multi4_btok8_x4 at 8 rows over
+    /// activations in LDS): each row's arithmetic and reduction are
+    /// dmmv_multi4's, so every (row, token) value is decode's, bit for bit.
+    /// Every segment's row count must be a multiple of 4; a segment of 0 rows
+    /// takes no blocks.
+    fn multi4BtokDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, w: [4]*const CudaBuffer, x: *const CudaBuffer, y: [4]*const CudaBuffer, mp: DmmvMultiPush, T: u32) void {
+        std.debug.assert(T >= 2 and T <= 8);
+        const blocks4 = (mp.rows[0] + mp.rows[1] + mp.rows[2] + mp.rows[3]) / 4;
+        const lds = T == 8 and self.use_btok_lds;
+        const pipe = if (lds) &self.pipes.dmmv_multi4_btok8_x4 else &self.pipes.dmmv_multi4_btok[T - 2];
+        cmd.dispatch(pipe, .{ if (lds) ceilDiv(blocks4, 4) else blocks4, 1, 1 }, .{ if (lds) 256 else 64, 1, 1 }, &.{ w[0], w[1], w[2], w[3], x, y[0], y[1], y[2], y[3] }, &mp, @sizeOf(DmmvMultiPush), 0);
     }
 
     /// Diagnostic (ZINC_QSA_DIAG): print the QSA blocks layer `L` selected for
@@ -6121,10 +6233,7 @@ pub const ForwardCuda = struct {
         self.beginAct16Scope();
         if (multi_in_spec) {
             const mp = DmmvMultiPush{ .K = d.n_embd, .rows = .{ d.conv_channels, d.d_inner, d.dt_rank, d.dt_rank }, .types = .{ 0, 0, 1, 1 } };
-            const blocks4 = (d.conv_channels + d.d_inner + 2 * d.dt_rank) / 4;
-            const lds = T == 8 and self.use_btok_lds;
-            const pipe = if (lds) &self.pipes.dmmv_multi4_btok8_x4 else &self.pipes.dmmv_multi4_btok[T - 2];
-            cmd.dispatch(pipe, .{ if (lds) ceilDiv(blocks4, 4) else blocks4, 1, 1 }, .{ if (lds) 256 else 64, 1, 1 }, &.{ &wqkv.gpu_buffer, &wz.gpu_buffer, &walpha.gpu_buffer, &wbeta.gpu_buffer, &b.norm, &b.qkv, &b.z, &b.alpha, &b.beta }, &mp, @sizeOf(DmmvMultiPush), 0);
+            self.multi4BtokDispatch(&cmd, .{ &wqkv.gpu_buffer, &wz.gpu_buffer, &walpha.gpu_buffer, &wbeta.gpu_buffer }, &b.norm, .{ &b.qkv, &b.z, &b.alpha, &b.beta }, mp, T);
         } else if (use_spec_qkv_z_pair) {
             self.dmmvQ4PairQ8Spec(&cmd, &wqkv.gpu_buffer, &wz.gpu_buffer, &b.qkv, &b.z, d.conv_channels, d.d_inner, d.n_embd, T);
         } else {
@@ -6212,12 +6321,24 @@ pub const ForwardCuda = struct {
             };
             if (self.capture_spec_state and self.mtp.?.pp_prev.len > 0) {
                 const m = &self.mtp.?;
-                const bufs = [_]*const CudaBuffer{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &self.ssm_state[L], &b.z, &wnorm.gpu_buffer, &b.ssm_gn, &m.pp_prev[L], &m.pp_vec[L] } ++
-                    specHistoryRows(&m.conv_rows, L);
-                cmd.dispatch(&self.pipes.ssm_decode_fused_pp, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &bufs, &fp, @sizeOf(SsmDecodeFusedPush), 0);
-                // The scan wrote the state after the verify to pp_prev: it
-                // becomes the live state, and pp_prev keeps the one before.
-                std.mem.swap(CudaBuffer, &m.pp_prev[L], &self.ssm_state[L]);
+                if (m.pp_pending > 0 and m.pp_pending_layer[L]) {
+                    // The last verify's rejection is still to replay: the
+                    // scan replays it from pp_prev in place, then writes the
+                    // state after this verify over the live one, so the
+                    // buffers already hold their roles.
+                    m.pp_pending_layer[L] = false;
+                    const bufs = [_]*const CudaBuffer{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &m.pp_prev[L], &b.z, &wnorm.gpu_buffer, &b.ssm_gn, &self.ssm_state[L], &m.pp_vec[L] } ++
+                        specHistoryRows(&m.conv_rows, L);
+                    const rp = SsmReplayFusedPush{ .base = fp, .n_replay = m.pp_pending };
+                    cmd.dispatch(&self.pipes.ssm_decode_fused_pp_replay, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &bufs, &rp, @sizeOf(SsmReplayFusedPush), 0);
+                } else {
+                    const bufs = [_]*const CudaBuffer{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &self.ssm_state[L], &b.z, &wnorm.gpu_buffer, &b.ssm_gn, &m.pp_prev[L], &m.pp_vec[L] } ++
+                        specHistoryRows(&m.conv_rows, L);
+                    cmd.dispatch(&self.pipes.ssm_decode_fused_pp, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &bufs, &fp, @sizeOf(SsmDecodeFusedPush), 0);
+                    // The scan wrote the state after the verify to pp_prev: it
+                    // becomes the live state, and pp_prev keeps the one before.
+                    std.mem.swap(CudaBuffer, &m.pp_prev[L], &self.ssm_state[L]);
+                }
                 m.pp_used = true;
             } else if (self.capture_spec_state) {
                 const bufs = [_]*const CudaBuffer{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &self.ssm_state[L], &b.z, &wnorm.gpu_buffer, &b.ssm_gn } ++
@@ -6774,6 +6895,12 @@ pub const ForwardCuda = struct {
             // reading an expert table the router writes. ZINC_MOE_GROUPED=0
             // keeps the per-token kernel (the same bits, slower).
             const grouped = T >= moe_grouped_min_t and wge.info.type_ == .q4_k and envFlag("ZINC_MOE_GROUPED", true);
+            // The _v2 pair decodes each superblock's scales once per half-wave
+            // and sums with DPP: the same bits (tools/validate_rocm_moe_grouped.c).
+            // Its loop gives both half-waves the same trip count, which its
+            // lane exchanges need, only for K a multiple of 512; checkGroupedV2
+            // decides at load.
+            const grouped_v2 = self.use_grouped_v2;
             const rp = RouterTopkPush{ .n_experts = d.n_experts, .K = d.n_embd, .k = n_used, .group_t = if (grouped) T else 0 };
             cmd.dispatch(&self.pipes.moe_router_topk, .{ ceilDiv(d.n_experts, 4), T, 1 }, .{ 128, 1, 1 }, &.{ &wrouter.gpu_buffer, &b.ffn_norm, &b.router_logits_e, &b.router_table_e, &self.router_done_buf, &self.moe_group_buf }, &rp, @sizeOf(RouterTopkPush), 0);
             const wp = self.moeWavePipes(L);
@@ -6782,7 +6909,8 @@ pub const ForwardCuda = struct {
             const sh_gi = &self.layer(L, "ffn_gate_inp_shexp.weight").gpu_buffer;
             if (grouped) {
                 const gq = ExpertsGroupPush{ .M = ef, .K = d.n_embd, .slice_a = gate_slice, .slice_b = up_slice, .n_used = n_used, .sh_rows = sf, .T = T };
-                cmd.dispatch(&self.pipes.dmmv_q4k_experts_gu_grouped, .{ sf / 8 + 1 + ceilDiv(T * n_used * ef, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &wge.gpu_buffer, &wue.gpu_buffer, &b.ffn_norm, &self.moe_verify_act, &self.moe_group_buf, sh_gate, sh_up, sh_gi, &self.gate_scalar_buf }, &gq, @sizeOf(ExpertsGroupPush), 0);
+                const gu_pipe = if (grouped_v2) &self.pipes.dmmv_q4k_experts_gu_grouped_v2 else &self.pipes.dmmv_q4k_experts_gu_grouped;
+                cmd.dispatch(gu_pipe, .{ sf / 8 + 1 + ceilDiv(T * n_used * ef, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &wge.gpu_buffer, &wue.gpu_buffer, &b.ffn_norm, &self.moe_verify_act, &self.moe_group_buf, sh_gate, sh_up, sh_gi, &self.gate_scalar_buf }, &gq, @sizeOf(ExpertsGroupPush), 0);
             } else {
                 const gp = ExpertsWavePush{ .M = ef, .K = d.n_embd, .slice_a = gate_slice, .slice_b = up_slice, .n_used = n_used, .sh_rows = sf };
                 cmd.dispatch(wp.gu, .{ ceilDiv(n_used * ef + sf + 1, 8), T, 1 }, .{ 256, 1, 1 }, &.{ &wge.gpu_buffer, &wue.gpu_buffer, &b.ffn_norm, &self.moe_verify_act, &b.router_table_e, sh_gate, sh_up, sh_gi, &self.gate_scalar_buf }, &gp, @sizeOf(ExpertsWavePush), 0);
@@ -6792,7 +6920,8 @@ pub const ForwardCuda = struct {
                 // With the router's expert table, down runs grouped by expert
                 // too (the same bits; ZINC_MOE_DOWN_GROUPED=0 keeps the kernel below).
                 const dg = ExpertsGroupPush{ .M = d.n_embd, .K = ef, .slice_a = down_slice, .slice_b = 0, .n_used = n_used, .sh_rows = 1, .T = T };
-                cmd.dispatch(&self.pipes.dmmv_q4k_experts_down_grouped, .{ ceilDiv(d.n_embd, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &wde.gpu_buffer, &self.moe_verify_act, &b.hidden, &b.router_table_e, sh_down, &self.gate_scalar_buf, &self.moe_group_buf }, &dg, @sizeOf(ExpertsGroupPush), 0);
+                const grouped_down = if (grouped_v2) &self.pipes.dmmv_q4k_experts_down_grouped_v2 else &self.pipes.dmmv_q4k_experts_down_grouped;
+                cmd.dispatch(grouped_down, .{ ceilDiv(d.n_embd, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &wde.gpu_buffer, &self.moe_verify_act, &b.hidden, &b.router_table_e, sh_down, &self.gate_scalar_buf, &self.moe_group_buf }, &dg, @sizeOf(ExpertsGroupPush), 0);
             } else {
                 const dp = ExpertsWavePush{ .M = d.n_embd, .K = ef, .slice_a = down_slice, .slice_b = 0, .n_used = n_used, .sh_rows = 1 };
                 // Several rows take the pointer-offset twin of the Q4_K down kernel
@@ -7652,6 +7781,7 @@ pub const ForwardCuda = struct {
     }
 
     pub fn decodeBatch(self: *ForwardCuda, tokens: []const u32, positions: []const u32, slots: []const u32, out: []u32) !void {
+        try self.settleSsmRollback();
         // Per-token fallback can overwrite prefix KV from position zero: in
         // the one sequence, or in the slot that row decodes on.
         if (self.q4_slots) |s| {
@@ -9760,6 +9890,7 @@ pub const ForwardCuda = struct {
         self.waitPending(); // dump callers read hidden right after — make it sync
     }
     pub fn ssmLayerPub(self: *ForwardCuda, L: u32) !void {
+        try self.settleSsmRollback();
         try self.ssmLayer(L);
         self.waitPending();
     }
@@ -10457,7 +10588,12 @@ pub const ForwardCuda = struct {
     /// so a verify reads only the selected keys, as decode does. False (the
     /// rows keep the batched kernels) outside a verify. ZINC_VERIFY_ROW_ATTN=0
     /// turns it off.
-    fn verifyRowsAttention(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, T: u32, b: *BatchScratch, base: u32, qsa: bool) !bool {
+    /// With `gate` ([T, q_dim], the rows' attention gates), every row's output
+    /// is also multiplied by sigmoid(gate) as sigmoid_mul would, in the
+    /// attention's last launch (naive_attention_gate or
+    /// attention_split_combine_gate, the same floats): when this returns
+    /// true, the caller's sigmoid_mul is done.
+    fn verifyRowsAttention(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, T: u32, b: *BatchScratch, base: u32, qsa: bool, gate: ?*const CudaBuffer) !bool {
         const d = self.d;
         if (!is_rocm or (self.q4 == null and !self.long_q8) or !self.capture_spec_state or T > verify_attn_max_rows) return false;
         if (self.capturing or !envFlag("ZINC_VERIFY_ROW_ATTN", true)) return false;
@@ -10468,7 +10604,7 @@ pub const ForwardCuda = struct {
             // Decode attends with naive_attention up to 8192 keys.
             if (base + T > 8192) return false;
             const attn = AttnPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = base + 1, .attn_scale_bits = 0, .sink_offset = L * d.n_head };
-            cmd.dispatch(&self.pipes.naive_attention, .{ d.n_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &self.sinks, &b.attn_out }, &attn, @sizeOf(AttnPush), (base + T) * 4);
+            self.verifyNaiveRows(cmd, L, b, attn, T, (base + T) * 4, gate);
             return true;
         }
         // `qsa` comes from Qwen4's qsaDispatch and is false whenever q4 is
@@ -10485,7 +10621,7 @@ pub const ForwardCuda = struct {
         }
         if (naive > 0) {
             const attn = AttnPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = base + 1, .attn_scale_bits = 0, .sink_offset = L * d.n_head };
-            cmd.dispatch(&self.pipes.naive_attention, .{ d.n_head, naive, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &self.sinks, &b.attn_out }, &attn, @sizeOf(AttnPush), (base + naive) * 4);
+            self.verifyNaiveRows(cmd, L, b, attn, naive, (base + naive) * 4, gate);
         }
         const base_push = AttnSplitPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = base + 1, .attn_scale_bits = 0, .sink_offset = L * d.n_head, .chunk = 0, .splits = stride };
         if (dense > naive) {
@@ -10494,7 +10630,7 @@ pub const ForwardCuda = struct {
             sp.row_max_splits = attn_max_splits;
             sp.row0 = naive;
             cmd.dispatch(&self.pipes.attention_split, .{ d.n_kv_head, stride, dense - naive }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &self.attn_split_rows }, &sp, @sizeOf(AttnSplitPush), 0);
-            cmd.dispatch(&self.pipes.attention_split_combine, .{ d.n_head, dense - naive, 1 }, .{ 256, 1, 1 }, &.{ &self.attn_split_rows, &self.sinks, &b.attn_out }, &sp, @sizeOf(AttnSplitPush), 0);
+            self.verifyCombineRows(cmd, b, &sp, dense - naive, gate);
         }
         if (sel) |s| if (dense < T) {
             // Decode's QSA launch: maxKeys() split `stride` ways, each row
@@ -10504,9 +10640,30 @@ pub const ForwardCuda = struct {
             sp.row0 = dense;
             sp.list_stride = s.listStride();
             cmd.dispatch(&self.pipes.attention_split_list, .{ d.n_kv_head, stride, T - dense }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &s.list, &self.attn_split_rows }, &sp, @sizeOf(AttnSplitPush), 0);
-            cmd.dispatch(&self.pipes.attention_split_combine, .{ d.n_head, T - dense, 1 }, .{ 256, 1, 1 }, &.{ &self.attn_split_rows, &self.sinks, &b.attn_out }, &sp, @sizeOf(AttnSplitPush), 0);
+            self.verifyCombineRows(cmd, b, &sp, T - dense, gate);
         };
         return true;
+    }
+
+    /// verifyRowsAttention's naive rows 0 .. `rows`, gated with `gate`.
+    fn verifyNaiveRows(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, b: *BatchScratch, attn: AttnPush, rows: u32, smem: u32, gate: ?*const CudaBuffer) void {
+        const d = self.d;
+        if (gate) |g| {
+            cmd.dispatch(&self.pipes.naive_attention_gate, .{ d.n_head, rows, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &self.sinks, g, &b.attn_out }, &attn, @sizeOf(AttnPush), smem);
+        } else {
+            cmd.dispatch(&self.pipes.naive_attention, .{ d.n_head, rows, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &self.sinks, &b.attn_out }, &attn, @sizeOf(AttnPush), smem);
+        }
+    }
+
+    /// verifyRowsAttention's combine of `rows` split rows from sp.row0,
+    /// gated with `gate` (the combine indexes it by absolute row).
+    fn verifyCombineRows(self: *ForwardCuda, cmd: *command.CudaCommand, b: *BatchScratch, sp: *const AttnSplitPush, rows: u32, gate: ?*const CudaBuffer) void {
+        const d = self.d;
+        if (gate) |g| {
+            cmd.dispatch(&self.pipes.attention_split_combine_gate, .{ d.n_head, rows, 1 }, .{ 256, 1, 1 }, &.{ &self.attn_split_rows, &self.sinks, g, &b.attn_out }, sp, @sizeOf(AttnSplitPush), 0);
+        } else {
+            cmd.dispatch(&self.pipes.attention_split_combine, .{ d.n_head, rows, 1 }, .{ 256, 1, 1 }, &.{ &self.attn_split_rows, &self.sinks, &b.attn_out }, sp, @sizeOf(AttnSplitPush), 0);
+        }
     }
 
     /// Whether Qwen4's SSM core (convolution, scan, gated norm) runs as one
@@ -11266,11 +11423,27 @@ fn ssmPingPongOn() bool {
     return envFlag("ZINC_SSM_PINGPONG", true);
 }
 
+/// A rejected ping-pong verify leaves its replay to the next verify's scan
+/// (ssm_decode_fused_pp_replay) instead of an ssm_state_rollback launch per
+/// layer right away: the same bits, one launch and one state read and write
+/// fewer per layer. ZINC_SSM_ROLLBACK_FOLD=0 replays at once.
+fn ssmRollbackFoldOn() bool {
+    return envFlag("ZINC_SSM_ROLLBACK_FOLD", true);
+}
+
 /// A grouped Qwen4 verify's Q4_K down projection: dmmv_q4k_experts_down_grouped,
 /// one dequantization per distinct expert row, rather than a row per token
 /// (the same bits). ZINC_MOE_DOWN_GROUPED=0 keeps the per-token kernel.
 fn downGroupedOn() bool {
     return envFlag("ZINC_MOE_DOWN_GROUPED", true);
+}
+
+/// The grouped Q4_K expert kernels' _v2 pair (the same bits). Default on
+/// ROCm, where its shared scales and DPP sums exist; elsewhere it compiles
+/// to the original arithmetic and stays off. ZINC_MOE_GROUPED_V2=0 keeps
+/// the original pair.
+fn groupedV2On() bool {
+    return envFlag("ZINC_MOE_GROUPED_V2", is_rocm and !is_level_zero);
 }
 
 /// Qwen4 MTP catch-up of three or more tokens: eh_proj as one four-row btok
