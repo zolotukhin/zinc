@@ -387,7 +387,7 @@ attention, the QSA key-list forms of both, the BLAS path's F16 tile prepare
 attention, and the F16 staging that attention used to read
 (`ZINC_QSA_DIRECT_KV=0` still does). `tools/validate_rocm_q8kv_twins.c` runs
 each pair on one cache: the production writer's Q8 blocks, and for the F32
-kernel the values those blocks decode to. All 77 cases pass. Attention outputs
+kernel the values those blocks decode to. All 101 cases pass. Attention outputs
 are byte for byte the same in all 18 attention cases (decode, verify batches
 of 2 to 8 rows, split-key attention over up to 70,001 keys, QSA lists of up to
 8,195 keys) and agree with double-precision math. Of 76.9 million F16 copies,
@@ -401,7 +401,9 @@ selections, up to 70,016 positions). The word-scan tile list
 and counts as the per-block list, and the pipelined attention
 (`ZINC_QSA_ATTN_PIPE=0`) and its per-wave step skip (`ZINC_QSA_WAVE_SKIP=0`)
 give the plain kernel's bytes on the F16 staging, F32 and Q8 caches in all six
-of their cases.
+of their cases. The own-block order's lists (below) hold the per-block
+list's entries, and its attention stays within 0.00018 of the position-order
+result in those cases.
 
 Measured on the R9700 with the managed Q4_K_M GGUF and its MTP block loaded,
 one server slot, drafting off. Held after loading is with drafting at its
@@ -470,6 +472,29 @@ deep in each corpus partly because the model is more confident there
 effect on the output does not grow with depth, not that its cache error
 shrinks. Past 2,051 tokens QSA attends to at most 2,048 keys, which bounds how
 much cache error reaches any token.
+
+Prefill attention past 2,051 tokens takes each 16-token tile through the key
+blocks any of its tokens selected, masking each token to its own. The tile's
+list is ordered by which of its 4-token quarters see each block, so a wave
+skips more of the steps its tokens do not see. Every token attends to exactly
+its own blocks, but they reach the online softmax in another order, which
+changes the rounding: this one step is not bit for bit
+(`ZINC_QSA_OWN_ORDER=0` keeps position order). It is 1.1% faster at 32,768
+tokens and 1.5% at 120,000 and 240,000. Teacher-forced over the same 64 tokens
+after each prompt at `-c 262144`, mean NLL and top-1 matches:
+
+|  Prompt | Position order | Own order     | hipBLAS attention | llama.cpp (q8_0) |
+| ------: | -------------- | ------------- | ----------------- | ---------------- |
+|  32,768 | 0.0031, 64/64  | 0.0036, 64/64 | 0.0057, 64/64     | 0.0038, 64/64    |
+| 120,000 | 0.0025, 64/64  | 0.0018, 64/64 | 0.0026, 64/64     | 0.0016, 64/64    |
+| 250,000 | 0.0312, 64/64  | 0.0295, 64/64 | 0.0307, 64/64     | 0.0299, 63/64    |
+
+The hipBLAS attention (`ZINC_QSA_SPARSE_ATTN=0`) is the same math with other
+rounding, and moves NLL further from position order than the own order does.
+With an F32 cache at 120,000 tokens the two orders give 0.0020 and 0.0022.
+Greedy continuations of 64 tokens after the 32,768- and 120,000-token prompts
+are the same in both orders, and three ~258K prompts with codes at 10%, 50%
+and 90% recalled all three each through the server.
 
 ### MTP with the Q8 cache
 

@@ -20344,6 +20344,20 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_tile_list(const unsi
     if (tid == 0u) counts[blockIdx.x] = running;
 }
 
+// Token t0 + j's visible blocks in mask word w: those at or before it (causal);
+// past n_top complete blocks, the selected ones below nv plus the tail.
+__device__ __forceinline__ unsigned zinc_qsa_word_vis(const unsigned* __restrict__ mask, const QsaTileListPush& pc,
+                                                      unsigned t0, unsigned j, unsigned w) {
+    const unsigned position = pc.base + t0 + j, lo = w * 32u;
+    const unsigned lim = position / pc.kpool, nv = (position + 1u) / pc.kpool;
+    unsigned v = lim >= lo + 31u ? 0xFFFFFFFFu : lim < lo ? 0u : 0xFFFFFFFFu >> (31u - (lim - lo));
+    if (pc.use_mask && nv > pc.n_top) {
+        const unsigned tail = nv <= lo ? 0xFFFFFFFFu : nv >= lo + 32u ? 0u : 0xFFFFFFFFu << (nv - lo);
+        const unsigned m = lo < nv ? mask[(size_t)(t0 + j) * pc.words + w] : 0u;
+        v &= (m & ~tail) | tail;
+    }
+    return v;
+}
 // qwen4_qsa_tile_list's lists from whole 32-block words (the default;
 // ZINC_QSA_TILE_WORDS=0 for qwen4_qsa_tile_list): a thread takes a word, forms
 // each of the tile's tokens' visible blocks in it as a mask (the selection's
@@ -20366,19 +20380,7 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_tile_list_words(cons
         unsigned any = 0u;
 #pragma unroll
         for (unsigned j = 0; j < 16u; ++j) {
-            unsigned v = 0u;
-            if (w < nwords && j < tn) {
-                const unsigned position = pc.base + t0 + j;
-                const unsigned lim = position / pc.kpool, nv = (position + 1u) / pc.kpool;
-                // Blocks up to lim start at or before the token (causal).
-                v = lim >= lo + 31u ? 0xFFFFFFFFu : lim < lo ? 0u : 0xFFFFFFFFu >> (31u - (lim - lo));
-                if (pc.use_mask && nv > pc.n_top) {
-                    // Complete blocks (below nv) as selected; the tail always.
-                    const unsigned tail = nv <= lo ? 0xFFFFFFFFu : nv >= lo + 32u ? 0u : 0xFFFFFFFFu << (nv - lo);
-                    const unsigned m = lo < nv ? mask[(size_t)(t0 + j) * pc.words + w] : 0u;
-                    v &= (m & ~tail) | tail;
-                }
-            }
+            const unsigned v = w < nwords && j < tn ? zinc_qsa_word_vis(mask, pc, t0, j, w) : 0u;
             vis[j] = v;
             any |= v;
         }
@@ -20395,6 +20397,86 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_tile_list_words(cons
         running += total;
     }
     if (tid == 0u) counts[blockIdx.x] = running;
+}
+
+// The tile lists of the own-block order (ZINC_QSA_OWN_ORDER; the attention
+// is qwen4_qsa_attention_skip): a 16-token tile's blocks, the entries
+// qwen4_qsa_tile_list writes, ordered by the set of the tile's 4-token
+// quarters that see them (all four first, one alone last), each set's blocks
+// ascending. An 8-entry step then mostly holds blocks of one set, so a wave's
+// tokens see more of the steps they visit and skip more of the others. Each
+// token still attends to exactly its own blocks; only the order its blocks
+// meet the online softmax (and so the rounding) changes. A thread takes a run
+// of whole 32-block words, so the sets' offsets are one block scan.
+// counts[i] = the tile's entries. grid = (ceil(T / 16)), block = 256.
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_tile_list_quarters(const unsigned* __restrict__ mask, unsigned* __restrict__ list,
+                                                                               unsigned* __restrict__ counts, QsaTileListPush pc) {
+    __shared__ unsigned sc[16][257];
+    const unsigned tid = threadIdx.x, t0 = blockIdx.x * 16u;
+    const unsigned tn = min(16u, pc.T - t0);
+    const unsigned end = (pc.base + t0 + tn - 1u) / pc.kpool + 1u;
+    const unsigned nwords = (end + 31u) >> 5;
+    const unsigned per = (nwords + 255u) >> 8, w0 = min(nwords, tid * per), w1 = min(nwords, w0 + per);
+    unsigned* out = list + (size_t)blockIdx.x * pc.stride;
+    // Set index k = 15 - quarters (k = 0: all four ... k = 14: the first alone).
+    unsigned cnt[15];
+#pragma unroll
+    for (unsigned k = 0; k < 15u; ++k) cnt[k] = 0u;
+    for (unsigned w = w0; w < w1; ++w) {
+        unsigned qm[4] = { 0u, 0u, 0u, 0u };
+        for (unsigned j = 0; j < tn; ++j) qm[j >> 2] |= zinc_qsa_word_vis(mask, pc, t0, j, w);
+#pragma unroll
+        for (unsigned k = 0; k < 15u; ++k) {
+            const unsigned set = 15u - k;
+            unsigned m = 0xFFFFFFFFu;
+#pragma unroll
+            for (unsigned qd = 0; qd < 4u; ++qd) m &= (set >> qd) & 1u ? qm[qd] : ~qm[qd];
+            cnt[k] += __popc(m);
+        }
+    }
+    // Inclusive scan of the 15 counts over the threads (Hillis-Steele).
+#pragma unroll
+    for (unsigned k = 0; k < 15u; ++k) sc[k][tid] = cnt[k];
+    __syncthreads();
+    for (unsigned off = 1u; off < 256u; off <<= 1) {
+        unsigned add[15];
+#pragma unroll
+        for (unsigned k = 0; k < 15u; ++k) add[k] = tid >= off ? sc[k][tid - off] : 0u;
+        __syncthreads();
+#pragma unroll
+        for (unsigned k = 0; k < 15u; ++k) sc[k][tid] += add[k];
+        __syncthreads();
+    }
+    unsigned o[15], base = 0u;
+#pragma unroll
+    for (unsigned k = 0; k < 15u; ++k) {
+        o[k] = base + sc[k][tid] - cnt[k];
+        base += sc[k][255];
+    }
+    for (unsigned w = w0; w < w1; ++w) {
+        unsigned vis[16], qm[4] = { 0u, 0u, 0u, 0u };
+#pragma unroll
+        for (unsigned j = 0; j < 16u; ++j) {
+            vis[j] = j < tn ? zinc_qsa_word_vis(mask, pc, t0, j, w) : 0u;
+            qm[j >> 2] |= vis[j];
+        }
+#pragma unroll
+        for (unsigned k = 0; k < 15u; ++k) {
+            const unsigned set = 15u - k;
+            unsigned m = 0xFFFFFFFFu;
+#pragma unroll
+            for (unsigned qd = 0; qd < 4u; ++qd) m &= (set >> qd) & 1u ? qm[qd] : ~qm[qd];
+            while (m != 0u) {
+                const unsigned bpos = __ffs(m) - 1u;
+                m &= m - 1u;
+                unsigned bits = 0u;
+#pragma unroll
+                for (unsigned j = 0; j < 16u; ++j) bits |= ((vis[j] >> bpos) & 1u) << j;
+                out[o[k]++] = (w * 32u + bpos) | (bits << 16);
+            }
+        }
+    }
+    if (tid == 0u) counts[blockIdx.x] = base;
 }
 
 // F16 staging of a layer's F32 cache for qwen4_qsa_attention, blocks [0, blocks):
