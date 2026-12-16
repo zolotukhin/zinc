@@ -1519,6 +1519,12 @@ pub const ParsedChatRequest = struct {
     /// history reasoning read it in `prepareChatForTokenizer` (Qwen4); a
     /// rebuild of the turns that cannot keep it aligned empties it.
     reasonings: []const []const u8 = &.{},
+    /// Parallel to `contents`: an assistant turn replayed as streamed, with
+    /// its reasoning ahead of a bare `</think>`, rendered with that reasoning
+    /// kept as written (`sanitizeReplayedAssistantContent`); "" for other
+    /// turns. `contents` sanitizes such a turn as any other, since only a
+    /// template that renders history reasoning reads this (Qwen4).
+    replayed_contents: []const []const u8 = &.{},
     session_id: []const u8,
     max_tokens: u32,
     stream: bool,
@@ -2034,6 +2040,8 @@ pub fn parseChatRequest(allocator: std.mem.Allocator, body: []const u8) !ParsedC
     const contents = try json_arena_allocator.alloc([]const u8, messages.len + 1);
     const reasonings = try json_arena_allocator.alloc([]const u8, messages.len + 1);
     @memset(reasonings, "");
+    const replayed = try json_arena_allocator.alloc([]const u8, messages.len + 1);
+    @memset(replayed, "");
 
     var count: usize = 0;
     var has_guiding_message = false;
@@ -2065,19 +2073,11 @@ pub fn parseChatRequest(allocator: std.mem.Allocator, body: []const u8) !ParsedC
         // assistant-visible <tool_call> blocks so the next tool result/user turn
         // has the same semantic context the model originally produced.
         if (tools_enabled and std.mem.eql(u8, message.role, "assistant") and message.tool_calls.len > 0) {
-            var rendered: std.ArrayList(u8) = .empty;
-            if (message.content.text.len > 0) {
-                const sanitized = try sanitizeReplayedAssistantContent(arena_alloc, message.content.text);
-                try rendered.appendSlice(arena_alloc, sanitized);
-                if (sanitized.len > 0 and sanitized[sanitized.len - 1] != '\n') {
-                    try rendered.appendSlice(arena_alloc, "\n");
-                }
-            }
-            for (message.tool_calls) |tc| {
-                try appendAssistantToolCallHistoryBlock(&rendered, arena_alloc, tc.function.name, tc.function.arguments);
-            }
             roles[count] = "assistant";
-            contents[count] = try rendered.toOwnedSlice(arena_alloc);
+            contents[count] = try renderToolCallHistoryTurn(arena_alloc, message, sanitizeAssistantHistoryContent(message.content.text));
+            if (isStreamedReplay(message.content.text)) {
+                replayed[count] = try renderToolCallHistoryTurn(arena_alloc, message, try sanitizeReplayedAssistantContent(arena_alloc, message.content.text));
+            }
             reasonings[count] = historyReasoningField(message);
             count += 1;
             continue;
@@ -2086,10 +2086,13 @@ pub fn parseChatRequest(allocator: std.mem.Allocator, body: []const u8) !ParsedC
         roles[count] = message.role;
         const is_assistant = std.mem.eql(u8, message.role, "assistant");
         contents[count] = if (is_assistant)
-            try sanitizeReplayedAssistantContent(arena_alloc, message.content.text)
+            sanitizeAssistantHistoryContent(message.content.text)
         else
             message.content.text;
-        if (is_assistant) reasonings[count] = historyReasoningField(message);
+        if (is_assistant) {
+            reasonings[count] = historyReasoningField(message);
+            if (isStreamedReplay(message.content.text)) replayed[count] = try sanitizeReplayedAssistantContent(arena_alloc, message.content.text);
+        }
         count += 1;
     }
 
@@ -2116,6 +2119,7 @@ pub fn parseChatRequest(allocator: std.mem.Allocator, body: []const u8) !ParsedC
         .roles = roles[0..count],
         .contents = contents[0..count],
         .reasonings = reasonings[0..count],
+        .replayed_contents = replayed[0..count],
         .session_id = parsed.value.session_id,
         .max_tokens = parsed.value.max_completion_tokens orelse parsed.value.max_tokens orelse 256,
         .stream = parsed.value.stream,
@@ -2143,6 +2147,7 @@ fn dropInjectedDefaultSystem(parsed: *ParsedChatRequest, template_owns_system: b
     // Keep the model-specific template and any caller-supplied system turns.
     // The fallback system prompt is intended for the generic chat path.
     parsed.reasonings = if (parsed.reasonings.len == parsed.contents.len) parsed.reasonings[1..] else &.{};
+    parsed.replayed_contents = if (parsed.replayed_contents.len == parsed.contents.len) parsed.replayed_contents[1..] else &.{};
     parsed.roles = parsed.roles[1..];
     parsed.contents = parsed.contents[1..];
     parsed.injected_default_system = false;
@@ -2187,6 +2192,7 @@ fn prepareGemmaToolHistory(parsed: *ParsedChatRequest) !void {
     parsed.roles = roles[0..count];
     parsed.contents = contents[0..count];
     parsed.reasonings = &.{};
+    parsed.replayed_contents = &.{};
     parsed.injected_default_system = false;
 }
 
@@ -2981,18 +2987,39 @@ fn historyReasoningField(message: ChatMessage) []const u8 {
     return "";
 }
 
-/// An assistant history turn's content, sanitized. A client that replays a
-/// reply as it was streamed sends the reasoning ahead of a bare `</think>`
-/// (the prompt opened the block, so the reply never did); that reasoning is
-/// kept as written and only the answer after it is sanitized, since the
-/// reasoning may hold the phrases the answer sanitizer cuts at.
+/// Whether an assistant history turn is a reply replayed as it was
+/// streamed: reasoning ahead of a bare `</think>`, since the prompt opened
+/// the block and the reply never did.
+fn isStreamedReplay(text: []const u8) bool {
+    return !std.mem.startsWith(u8, std.mem.trimStart(u8, text, " \t\r\n"), thinking_open_tag) and
+        std.mem.indexOf(u8, text, thinking_close_tag) != null;
+}
+
+/// A streamed replay's content (`isStreamedReplay`) with its reasoning kept
+/// as written and only the answer after the `</think>` sanitized, since the
+/// reasoning may hold the phrases the answer sanitizer cuts at. Other
+/// content is sanitized as usual.
 fn sanitizeReplayedAssistantContent(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
-    if (std.mem.startsWith(u8, std.mem.trimStart(u8, text, " \t\r\n"), thinking_open_tag)) return sanitizeAssistantHistoryContent(text);
-    const close = std.mem.indexOf(u8, text, thinking_close_tag) orelse return sanitizeAssistantHistoryContent(text);
+    if (!isStreamedReplay(text)) return sanitizeAssistantHistoryContent(text);
+    const close = std.mem.indexOf(u8, text, thinking_close_tag).?;
     const head = text[0 .. close + thinking_close_tag.len];
     const answer = sanitizeAnswerTail(text[head.len..]);
     if (answer.len == text.len - head.len) return text;
     return std.mem.concat(allocator, u8, &.{ head, answer });
+}
+
+/// An assistant turn with historical tool calls, as the model wrote it: its
+/// text, then a `<tool_call>` block per call.
+fn renderToolCallHistoryTurn(allocator: std.mem.Allocator, message: ChatMessage, text: []const u8) ![]const u8 {
+    var rendered: std.ArrayList(u8) = .empty;
+    if (text.len > 0) {
+        try rendered.appendSlice(allocator, text);
+        if (text[text.len - 1] != '\n') try rendered.appendSlice(allocator, "\n");
+    }
+    for (message.tool_calls) |tc| {
+        try appendAssistantToolCallHistoryBlock(&rendered, allocator, tc.function.name, tc.function.arguments);
+    }
+    return rendered.toOwnedSlice(allocator);
 }
 
 /// An assistant history turn's content split into its reasoning and answer:
@@ -3044,9 +3071,11 @@ fn normalizeQwen4History(parsed: *ParsedChatRequest) !void {
         }
     }
     const fields = if (parsed.reasonings.len == parsed.contents.len) parsed.reasonings else &.{};
+    const replayed = if (parsed.replayed_contents.len == parsed.contents.len) parsed.replayed_contents else &.{};
     const contents = try a.dupe([]const u8, parsed.contents);
     for (parsed.roles, contents, 0..) |role, *content, index| {
         if (!std.mem.eql(u8, role, "assistant")) continue;
+        if (replayed.len > 0 and replayed[index].len > 0) content.* = replayed[index];
         const split = splitHistoryReasoning(content.*);
         const field = if (fields.len > 0) std.mem.trim(u8, fields[index], ws) else "";
         const answer = if (field.len == 0 or split.opened) split.answer else std.mem.trim(u8, content.*, ws);
@@ -7914,4 +7943,52 @@ test "Qwen4 preserve_thinking false keeps reasoning only from the last user turn
         try std.testing.expect(std.mem.indexOf(u8, prompt, first) != null);
         try std.testing.expect(std.mem.indexOf(u8, prompt, "<think>R2</think>A2") != null);
     }
+}
+
+test "a streamed replay keeps its reasoning for Qwen4 and the usual sanitizing elsewhere" {
+    const a = std.testing.allocator;
+    var qwen4 = makeTestTokenizer("{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}} {%- if enable_thinking %} <function= <tool_call>");
+    defer qwen4.token_to_id.deinit();
+    var qwen3 = makeTestTokenizer("<|im_start|> <function= <tool_call> {%- if enable_thinking is defined and enable_thinking is false %}<think>\\n\\n</think>\\n\\n{%- endif %}");
+    defer qwen3.token_to_id.deinit();
+    // The reasoning holds a phrase the answer sanitizer cuts at.
+    const reasoning = "The user asks for the capital of France; an easy question.\nWait, looking closely at the prompt structure, nothing else.";
+    const content = reasoning ++ "\n</think>\n\nParis.";
+    const body = "{\"messages\":[{\"role\":\"user\",\"content\":\"u\"},{\"role\":\"assistant\",\"content\":\"The user asks for the capital of France; an easy question.\\nWait, looking closely at the prompt structure, nothing else.\\n</think>\\n\\nParis.\"},{\"role\":\"user\",\"content\":\"v\"}],\"enable_thinking\":true}";
+    {
+        var parsed = try parseChatRequest(a, body);
+        defer parsed.deinit();
+        try prepareChatForTokenizer(&parsed, &qwen3);
+        try std.testing.expectEqualStrings(sanitizeAssistantHistoryContent(content), parsed.contents[1]);
+    }
+    {
+        var parsed = try parseChatRequest(a, body);
+        defer parsed.deinit();
+        try prepareChatForTokenizer(&parsed, &qwen4);
+        const prompt = try allocChatPrompt(a, &qwen4, parsed.roles, parsed.contents, true, false, parsed.tools, parsed.tool_choice, null);
+        defer a.free(prompt);
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "<|im_start|>assistant\n<think>" ++ reasoning ++ "</think>Paris.<|im_end|>") != null);
+    }
+}
+
+test "tool calls parse from the answer of a split Qwen4 reply" {
+    const a = std.testing.allocator;
+    var tok = makeTestTokenizer("{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}} {%- if enable_thinking %} <function= <tool_call>");
+    defer tok.token_to_id.deinit();
+    const format = tool_format.forTokenizer(&tok);
+    try std.testing.expect(format.native_xml);
+    const tools = [_]tool_format.ToolDefinition{.{
+        .name = "get_time",
+        .description = "Current local time in a city.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}",
+    }};
+    const reply = "\nThe user wants Tokyo's time. A tool mentions <tool_call> here only in passing.\n</think>\n\n<tool_call>\n<function=get_time>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>";
+    const split = splitOpenReasoning(reply);
+    try std.testing.expectEqualStrings("The user wants Tokyo's time. A tool mentions <tool_call> here only in passing.", split.reasoning);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const parsed = try parsePrefilledToolOutput(arena.allocator(), format, &tools, null, null, split.content);
+    try std.testing.expectEqual(@as(usize, 1), parsed.tool_calls.len);
+    try std.testing.expectEqualStrings("get_time", parsed.tool_calls[0].name);
+    try std.testing.expect(std.mem.indexOf(u8, parsed.tool_calls[0].arguments_json, "Tokyo") != null);
 }

@@ -4646,6 +4646,7 @@ fn formatChunkJson(buf: []u8, text: []const u8, is_chat: bool) ![]const u8 {
 /// A chat chunk carries `text` in its delta's `field` (`content` or
 /// `reasoning_content`); a completion chunk always in `text`.
 fn formatDeltaChunkJson(buf: []u8, text: []const u8, is_chat: bool, field: []const u8) ![]const u8 {
+    std.debug.assert(std.mem.eql(u8, field, "content") or std.mem.eql(u8, field, "reasoning_content"));
     var esc: [2048]u8 = undefined;
     const escaped = jsonEscape(&esc, text);
     if (is_chat) {
