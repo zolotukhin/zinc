@@ -17740,7 +17740,9 @@ extern "C" __global__ void q8_attention_prepare_kv_f16(const ZincKvQ8* k, const 
 // per thread; requires hd % 4 == 0.
 // KSteps writes K in f32_attention_qk_softmax_f16's order instead of the
 // GEMM's: [kv head][16 steps of 16 dims][key][16], the same halves (hd 256).
-template <typename Kv, bool KSteps = false>
+// VTiles writes V in f32_attention_qk_softmax_pv_f16's order: [kv head][key
+// / 16][dim][key % 16] (keys % 16 == 0), the same halves.
+template <typename Kv, bool KSteps = false, bool VTiles = false>
 __device__ __forceinline__ void zinc_attention_prepare_kv_f16(const Kv* k, const Kv* v,
                                                               half* pk, half* pv, Q8BlasPush pc) {
     size_t i=((size_t)blockIdx.x*blockDim.x+threadIdx.x)*4u;
@@ -17753,7 +17755,10 @@ __device__ __forceinline__ void zinc_attention_prepare_kv_f16(const Kv* k, const
     // d % 4 == 0, so the four values stay inside one 16-dim step.
     const size_t ki=KSteps?(((size_t)kv_head*16u+d/16u)*pc.keys+key)*16u+d%16u:i;
     pk[ki]=__float2half_rn(kk.x);pk[ki+1]=__float2half_rn(kk.y);pk[ki+2]=__float2half_rn(kk.z);pk[ki+3]=__float2half_rn(kk.w);
-    pv[i]=__float2half_rn(vv.x);pv[i+1]=__float2half_rn(vv.y);pv[i+2]=__float2half_rn(vv.z);pv[i+3]=__float2half_rn(vv.w);
+    // Tile-major V puts consecutive dims 16 halves apart.
+    const size_t vi=VTiles?(((size_t)kv_head*(pc.keys/16u)+key/16u)*pc.hd+d)*16u+key%16u:i;
+    const size_t vs=VTiles?16u:1u;
+    pv[vi]=__float2half_rn(vv.x);pv[vi+vs]=__float2half_rn(vv.y);pv[vi+2u*vs]=__float2half_rn(vv.z);pv[vi+3u*vs]=__float2half_rn(vv.w);
 }
 extern "C" __global__ void f32_attention_prepare_kv_f16(const float* k, const float* v,
                                                         half* pk, half* pv, Q8BlasPush pc) {
@@ -17772,6 +17777,15 @@ extern "C" __global__ void f32_attention_prepare_kv_f16_steps(const float* k, co
 extern "C" __global__ void f32_attention_prepare_kv_f16_q8kv_steps(const ZincKvQ8* k, const ZincKvQ8* v,
                                                                    half* pk, half* pv, Q8BlasPush pc) {
     zinc_attention_prepare_kv_f16<ZincKvQ8, true>(k, v, pk, pv, pc);
+}
+// And with V tile-major too, for f32_attention_qk_softmax_pv_f16.
+extern "C" __global__ void f32_attention_prepare_kv_f16_steps_vtiles(const float* k, const float* v,
+                                                                     half* pk, half* pv, Q8BlasPush pc) {
+    zinc_attention_prepare_kv_f16<float, true, true>(k, v, pk, pv, pc);
+}
+extern "C" __global__ void f32_attention_prepare_kv_f16_q8kv_steps_vtiles(const ZincKvQ8* k, const ZincKvQ8* v,
+                                                                          half* pk, half* pv, Q8BlasPush pc) {
+    zinc_attention_prepare_kv_f16<ZincKvQ8, true, true>(k, v, pk, pv, pc);
 }
 extern "C" __global__ void q8_attention_prepare_q(const float* q, float* packed, float* acc,
                                                   float* state, Q8BlasPush pc) {
@@ -17912,16 +17926,44 @@ extern "C" __global__ void q8_attention_softmax_f16_qsa(float* scores, float* ac
 // Init checks the whole sequence against the GEMM path on the model's shape
 // (ForwardCuda.checkFusedAttention) and keeps the GEMM path if any word
 // differs: the start rule belongs to the hipBLAS solution, not to this code.
+//
+// FoldPV (f32_attention_qk_softmax_pv_f16) also folds in the tile's P.V GEMM,
+// so P never leaves the chip either:
+// - hipBLAS computes each 16x16 tile of acc's update (16 dims x 16 rows) as
+//   one v_wmma_f32_16x16x16_f16 chain over the 64 16-key tiles, from zero,
+//   whose first key tile is 8 * ((row / 64) % 8) and which wraps (StaggerU of
+//   its 64x64 macro tile); then acc (beta 1) is added in one F32 add. Here the
+//   chain is the same, and the add is __fadd_rn(chain, acc * rescale), where
+//   acc * rescale is the softmax's own multiply (skipped when rescale is 1).
+// - A = V^T, lane (i, h): dim i, keys 8h..8h+7 of a 16-key tile, from V in
+//   tile-major order (f32_attention_prepare_kv_f16*_steps_vtiles); B = P as
+//   the softmax left it in registers (lane (i, h): row i, keys 8h..8h+7), so
+//   an output lane holds row i, dims 8h..8h+7: 32 contiguous bytes of acc.
+// - P goes through LDS (over Q's, dead by then) in phases of 8 key tiles in
+//   the chain's order; wave w computes dims 32w..32w+31 for the 32 rows.
+// - Unrolling stays bounded (the phase loop not at all, the key-tile loop by
+//   2): fully unrolled, ROCm 7.2.4's compiler kept 801 VGPRs live, spilled,
+//   and that build matched hipBLAS only at row counts that were multiples of
+//   16. Bounded, it matches at every row count the dispatch takes, on ROCm
+//   10.2 and 7.2.4; checkFusedAttention checks the runtime's own build, odd
+//   lengths included.
 #define ZINC_FA_QS 264u
-extern "C" __global__ __launch_bounds__(256) void f32_attention_qk_softmax_f16(
-    const half* __restrict__ q, const half* __restrict__ ksteps, float* __restrict__ acc,
-    float* __restrict__ state, half* __restrict__ probabilities, Q8BlasPush pc) {
+#define ZINC_FA_PV_TILES 8u // key tiles of P per LDS phase
+template <bool FoldPV>
+__device__ __forceinline__ void zinc_attention_qk_softmax_f16(
+    const half* __restrict__ q, const half* __restrict__ ksteps, const half* __restrict__ vtiles,
+    float* __restrict__ acc, float* __restrict__ state, half* __restrict__ probabilities, Q8BlasPush pc) {
     typedef _Float16 zinc_fa_h8 __attribute__((ext_vector_type(8)));
     typedef float zinc_fa_f8 __attribute__((ext_vector_type(8)));
-    const unsigned G = pc.heads / pc.kv_heads, T = pc.rows, R = G * T, keys = pc.keys;
+    const unsigned G = pc.heads / pc.kv_heads, T = pc.rows, R = G * T, keys = FoldPV ? 1024u : pc.keys;
+    // The fold takes only full 1,024-key tiles, so it drops the partial-tile
+    // guards: the compiler cannot prove them true (it does not bound the
+    // thread index), and they cost the fold registers.
+    auto in_tile = [&](unsigned key) { return FoldPV || key < keys; };
     const unsigned g = blockIdx.y, r0 = blockIdx.x * 32u;
     const unsigned tid = threadIdx.x, w = tid >> 5, L = tid & 31u, i = L & 15u, h = L >> 4;
     __shared__ __attribute__((aligned(16))) _Float16 sq[32u * ZINC_FA_QS];
+    static_assert(2u * ZINC_FA_PV_TILES * 32u * sizeof(zinc_fa_h8) <= sizeof(sq), "a phase of P fits in Q's LDS");
     __shared__ float smax[8][32];
     __shared__ float swsum[8][32];
     __shared__ float srow[32][2];
@@ -17945,21 +17987,21 @@ extern "C" __global__ __launch_bounds__(256) void f32_attention_qk_softmax_f16(
 #pragma unroll
         for (int n = 0; n < 8; n++) {
             const unsigned kb = 32u * w + 16u * (n & 1) + 256u * (n >> 1);
-            bcur[n] = kb < keys ? *(const zinc_fa_h8*)&kg[((size_t)rot * keys + kb + i) * 16u + 8u * h] : zinc_fa_h8{};
+            bcur[n] = in_tile(kb) ? *(const zinc_fa_h8*)&kg[((size_t)rot * keys + kb + i) * 16u + 8u * h] : zinc_fa_h8{};
         }
         for (unsigned st = 0; st < 16u; st++) {
             const unsigned s = (st + rot) & 15u, sn = (st + 1u + rot) & 15u;
 #pragma unroll
             for (int n = 0; n < 8; n++) {
                 const unsigned kb = 32u * w + 16u * (n & 1) + 256u * (n >> 1);
-                bnext[n] = (st < 15u && kb < keys) ? *(const zinc_fa_h8*)&kg[((size_t)sn * keys + kb + i) * 16u + 8u * h] : zinc_fa_h8{};
+                bnext[n] = (st < 15u && in_tile(kb)) ? *(const zinc_fa_h8*)&kg[((size_t)sn * keys + kb + i) * 16u + 8u * h] : zinc_fa_h8{};
             }
             const zinc_fa_h8 a0 = *(const zinc_fa_h8*)&sq[i * ZINC_FA_QS + s * 16u + 8u * h];
             const zinc_fa_h8 a1 = *(const zinc_fa_h8*)&sq[(16u + i) * ZINC_FA_QS + s * 16u + 8u * h];
 #pragma unroll
             for (int n = 0; n < 8; n++) {
                 const unsigned kb = 32u * w + 16u * (n & 1) + 256u * (n >> 1);
-                if (kb < keys) {
+                if (in_tile(kb)) {
                     c[0][n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(bcur[n], a0, c[0][n]);
                     c[1][n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(bcur[n], a1, c[1][n]);
                 }
@@ -17987,7 +18029,7 @@ extern "C" __global__ __launch_bounds__(256) void f32_attention_qk_softmax_f16(
 #pragma unroll
             for (int e = 0; e < 8; e++) {
                 float s = -3.4e38f;
-                if (kb + e < keys) {
+                if (in_tile(kb + e)) {
                     s = pc.start + kb + e <= last ? c[rt][n][e] * scale : -3.4e38f;
                     m = fmaxf(m, s);
                 }
@@ -18015,6 +18057,7 @@ extern "C" __global__ __launch_bounds__(256) void f32_attention_qk_softmax_f16(
         }
     }
     __syncthreads();
+    zinc_fa_h8 pk[2][8]; // FoldPV: this lane's P, as written to `probabilities` otherwise
 #pragma unroll
     for (int rt = 0; rt < 2; rt++) {
         const unsigned row = rt * 16u + i, rg = r0 + row;
@@ -18022,11 +18065,12 @@ extern "C" __global__ __launch_bounds__(256) void f32_attention_qk_softmax_f16(
         float v[2][8];
 #pragma unroll
         for (int e = 0; e < 8; e++) v[0][e] = v[1][e] = 0.0f;
-        half* prow = probabilities + ((size_t)g * R + min(rg, R - 1u)) * keys;
+        half* prow = FoldPV ? nullptr : probabilities + ((size_t)g * R + min(rg, R - 1u)) * keys;
 #pragma unroll
         for (int n = 0; n < 8; n++) {
             const unsigned kb = 32u * w + 16u * (n & 1) + 256u * (n >> 1) + 8u * h;
-            if (kb < keys) {
+            pk[rt][n] = zinc_fa_h8{};
+            if (in_tile(kb)) {
                 zinc_fa_h8 out;
 #pragma unroll
                 for (int e = 0; e < 8; e++) {
@@ -18034,7 +18078,8 @@ extern "C" __global__ __launch_bounds__(256) void f32_attention_qk_softmax_f16(
                     out[e] = (_Float16)(half)p;
                     v[n & 1][e] += p;
                 }
-                if (rg < R) *(zinc_fa_h8*)&prow[kb] = out;
+                if (FoldPV) pk[rt][n] = out;
+                else if (rg < R) *(zinc_fa_h8*)&prow[kb] = out;
             }
         }
         float y[8];
@@ -18053,16 +18098,95 @@ extern "C" __global__ __launch_bounds__(256) void f32_attention_qk_softmax_f16(
             state[2 * r + 1] = state[2 * r + 1] * srow[tid][1] + sum;
         }
     }
-    // As the softmax: a row whose maximum held (rescale 1) keeps acc untouched.
-    for (unsigned row = 0; row < 32u; row++) {
-        const unsigned rg = r0 + row;
+    if (!FoldPV) {
+        // As the softmax: a row whose maximum held (rescale 1) keeps acc untouched.
+        for (unsigned row = 0; row < 32u; row++) {
+            const unsigned rg = r0 + row;
+            const float rescale = srow[row][1];
+            if (rg < R && rescale != 1.0f) {
+                const size_t r = (size_t)g * R + rg;
+                for (unsigned d = tid; d < pc.hd; d += blockDim.x) acc[r * pc.hd + d] *= rescale;
+            }
+        }
+        return;
+    }
+    // P.V: the chain's 64 key tiles in order from s0 (32 rows lie in one
+    // 64-row block: one start), P through LDS one phase at a time.
+    zinc_fa_h8* sp = (zinc_fa_h8*)sq; // [16-row tile][key tile of the phase][lane]
+    const unsigned s0 = 8u * ((r0 / 64u) & 7u);
+    const _Float16* vg = (const _Float16*)vtiles + (size_t)g * 64u * 256u * 16u;
+    zinc_fa_f8 o[2][2];
+#pragma unroll
+    for (int rt = 0; rt < 2; rt++)
+#pragma unroll
+        for (int dl = 0; dl < 2; dl++) o[rt][dl] = zinc_fa_f8{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 1
+    for (unsigned ph = 0; ph < 64u / ZINC_FA_PV_TILES; ph++) {
+        __syncthreads(); // Q (first phase) or the last phase's P is no longer read
+#pragma unroll
+        for (int n = 0; n < 8; n++) {
+            const unsigned kt = 2u * w + (n & 1) + 16u * (n >> 1), pos = (kt + 64u - s0) & 63u;
+            if (pos / ZINC_FA_PV_TILES == ph) {
+                sp[(pos % ZINC_FA_PV_TILES) * 32u + L] = pk[0][n];
+                sp[(ZINC_FA_PV_TILES + pos % ZINC_FA_PV_TILES) * 32u + L] = pk[1][n];
+            }
+        }
+        __syncthreads();
+        // The next key tile's V operands load while this one's WMMAs run.
+        zinc_fa_h8 a[2], an[2];
+        const unsigned k0 = (s0 + ph * ZINC_FA_PV_TILES) & 63u;
+#pragma unroll
+        for (int dl = 0; dl < 2; dl++) a[dl] = *(const zinc_fa_h8*)&vg[((size_t)k0 * 256u + (2u * w + dl) * 16u + i) * 16u + 8u * h];
+#pragma unroll 2
+        for (unsigned j = 0; j < ZINC_FA_PV_TILES; j++) {
+            const unsigned kn = (s0 + ph * ZINC_FA_PV_TILES + j + 1u) & 63u;
+#pragma unroll
+            for (int dl = 0; dl < 2; dl++)
+                an[dl] = j + 1u < ZINC_FA_PV_TILES ? *(const zinc_fa_h8*)&vg[((size_t)kn * 256u + (2u * w + dl) * 16u + i) * 16u + 8u * h] : zinc_fa_h8{};
+            const zinc_fa_h8 b0 = sp[j * 32u + L], b1 = sp[(ZINC_FA_PV_TILES + j) * 32u + L];
+#pragma unroll
+            for (int dl = 0; dl < 2; dl++) {
+                o[0][dl] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a[dl], b0, o[0][dl]);
+                o[1][dl] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a[dl], b1, o[1][dl]);
+            }
+#pragma unroll
+            for (int dl = 0; dl < 2; dl++) a[dl] = an[dl];
+        }
+    }
+    // acc = chain + acc (times the rescale when the max moved), each one F32 operation.
+#pragma unroll
+    for (int rt = 0; rt < 2; rt++) {
+        const unsigned row = rt * 16u + i, rg = r0 + row;
+        if (rg >= R) continue;
         const float rescale = srow[row][1];
-        if (rg < R && rescale != 1.0f) {
-            const size_t r = (size_t)g * R + rg;
-            for (unsigned d = tid; d < pc.hd; d += blockDim.x) acc[r * pc.hd + d] *= rescale;
+        float* ar = acc + ((size_t)g * R + rg) * 256u;
+#pragma unroll
+        for (int dl = 0; dl < 2; dl++) {
+            float* p = ar + (2u * w + dl) * 16u + 8u * h;
+            const float4 x0 = *(const float4*)p, x1 = *(const float4*)(p + 4);
+            float x[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+#pragma unroll
+            for (int e = 0; e < 8; e++) {
+                if (rescale != 1.0f) x[e] = __fmul_rn(x[e], rescale);
+                x[e] = __fadd_rn(o[rt][dl][e], x[e]);
+            }
+            *(float4*)p = make_float4(x[0], x[1], x[2], x[3]);
+            *(float4*)(p + 4) = make_float4(x[4], x[5], x[6], x[7]);
         }
     }
 }
+extern "C" __global__ __launch_bounds__(256) void f32_attention_qk_softmax_f16(
+    const half* __restrict__ q, const half* __restrict__ ksteps, float* __restrict__ acc,
+    float* __restrict__ state, half* __restrict__ probabilities, Q8BlasPush pc) {
+    zinc_attention_qk_softmax_f16<false>(q, ksteps, nullptr, acc, state, probabilities, pc);
+}
+// The same and the tile's P.V GEMM: keys == 1024 only (f32BlasAttention's gate).
+extern "C" __global__ __launch_bounds__(256) void f32_attention_qk_softmax_pv_f16(
+    const half* __restrict__ q, const half* __restrict__ ksteps, const half* __restrict__ vtiles,
+    float* __restrict__ acc, float* __restrict__ state, Q8BlasPush pc) {
+    zinc_attention_qk_softmax_f16<true>(q, ksteps, vtiles, acc, state, nullptr, pc);
+}
+#undef ZINC_FA_PV_TILES
 #undef ZINC_FA_QS
 #endif
 extern "C" __global__ void q8_attention_finish(const float* acc, const float* state,

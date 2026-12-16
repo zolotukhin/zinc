@@ -358,14 +358,14 @@ Streaming tool calls are emitted atomically as `delta.tool_calls` chunks, with
 
 #### Loops the server ends
 
-On the Vulkan and Metal server, a chat request without tools ends early when
-the model falls into a loop. The ROCm and CUDA server does not check for loops
-yet, and neither server checks Inkling 2 Mini's chats: a loop there runs to
-`max_tokens`. The built-in chat UI no longer stops loops itself, on any
-backend; it shows the server's `zinc_finish_detail`. So on the ROCm and CUDA
-server, and for Inkling on any server, nothing stops a loop, in the browser or
-over the API, until the server checks too. The server looks at the end of the
-open reasoning, or of the visible answer, after every token:
+A chat request without tools ends early when the model falls into a loop. The
+server looks at the end of the open reasoning, or of the visible answer, as
+the model writes: the Vulkan and Metal server after every token, the ROCm and
+CUDA server after every batch of tokens that ends a line, and at least every 16
+tokens. The built-in chat UI does not check for loops itself; it shows the
+server's `zinc_finish_detail`. Set `ZINC_LOOP_CHECK=0` in the server's
+environment to turn the check off. The reasoning and the answer are judged
+differently:
 
 - **Reasoning** is cut when one block of at least 16 bytes and 8 letters
   repeats back to back at least four times over at least 2 KiB, or when a
@@ -409,8 +409,9 @@ stream has already delivered what was generated before the loop was found.
 `zinc_finish_detail` is `reasoning_loop` for a loop inside the reasoning, which
 leaves no answer, and `answer_loop` for one in the visible answer. Without it,
 `stop` means the model ended or a stop sequence matched. Output that is meant
-to repeat past about 2 KiB is cut like a loop. Requests with tools, raw
-`/v1/completions` and Inkling 2 Mini chats are not checked.
+to repeat past about 2 KiB is cut like a loop. Inkling 2 Mini's reasoning is
+checked whether or not the request shows it. Requests with tools and raw
+`/v1/completions` are not checked.
 
 ### curl
 
