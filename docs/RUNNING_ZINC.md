@@ -31,7 +31,7 @@ before increasing the window. Over SSH, use `--no-browser` and forward port 9090
 ## Qwen4 35B-A3B on AMD RDNA4
 
 Qwen4 35B-A3B is the main model for HIP on a 32 GB card such as the Radeon AI
-PRO R9700. It runs on the 0.4.0 ROCm archive and on source builds with
+PRO R9700. It runs on the 0.5.0 ROCm archive and on source builds with
 `-Dbackend=rocm`. [Install ZINC](GETTING_STARTED.md#install-zinc).
 
 ```bash
