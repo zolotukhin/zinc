@@ -238,7 +238,7 @@ for HIP/ROCm on AMD and for Vulkan.
   checked 0.5.0; 0.4.0 is the latest release qualified on the Intel Arc Pro
   B70. Both archives passed a clean install from the published release.
 - **Models qualified with the release:** Qwen 3.5 9B, 3.6 27B and 3.8 27B at
-  4,096 tokens on both archives, and on the Vulkan archive also Gemma 4
+  4,096 tokens on both archives. The Vulkan archive also qualified Gemma 4
   26B-A4B and 31B at 4,096 tokens and Qwen3 0.6B at 2,048. Qwen4 35B-A3B and the 262,144-token defaults are validated on
   `main`, outside the release rows. Details are in
   [release validation](https://github.com/zolotukhin/zinc/releases/download/v0.5.0/validation.json).
