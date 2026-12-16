@@ -140,15 +140,12 @@ Thinking-on chats also stop ending with an empty answer. The Vulkan and Metal se
 
 ## What passed before publication
 
-<!-- TODO(after publication): the candidate's qualification on the R9700
-(ROCm archive on rocm-rdna4, Vulkan archive on vulkan-rdna4), the model rows,
-and links to validation.json and the publication run. Say plainly that the
-Intel Arc host was unreachable, so no Intel hardware checked 0.5.0, and that
-0.5.0 changes no Vulkan inference code. Also say that 0.5.0 qualified
-without the allocation failure probe (#275): Qwen 3.8 27B now fits at
-262,144 on Q8, smaller contexts are refused before loading, and a real
-failed-load check is planned for 0.5.1. -->
+The exact archives passed qualification on the R9700: the ROCm archive on ROCm 10.2.0, and the Vulkan archive on the same card's RADV driver (Mesa 25.0.7). On ROCm, Qwen 3.5 9B, Qwen 3.6 27B and Qwen 3.8 27B each matched a llama.cpp reference on 48 of 48 greedy tokens at a 4,096-token context. On Vulkan, so did those three, Gemma 4 26B-A4B and Gemma 4 31B, and Qwen3 0.6B at 2,048 tokens. Both archives also passed tokenizer agreement, HTTP and cleanup checks, and a soak of model loads and switches (12 on ROCm, 24 on Vulkan) without host-memory or file-descriptor growth; the ROCm archive passed 305 kernel reference cases. These rows run at 4,096 tokens, below the new defaults. Qwen4, `--parallel` and the long-context defaults are validated on `main`, with the measurements above, and are not release-qualification rows yet.
 
 The Intel Arc Pro B70 that normally qualifies the Vulkan archive was unreachable when 0.5.0 was cut, so, as for 0.3.1, the Vulkan archive was qualified on the R9700's Vulkan driver instead. This release changes no Vulkan inference code. A native Intel backend on Level Zero now builds from source with `-Dbackend=level_zero` and runs Qwen 3.5 9B on the Arc Pro B70; it is not in the release archives, and Vulkan stays Intel's default until it is faster and qualified.
+
+Earlier releases also checked that the ROCm server recovers from a failed load: it switched from Qwen 3.5 9B to Qwen 3.8 27B at 262,144 tokens, where the 27B did not fit, and had to restore the 9B with the same reply. In 0.5.0 the 27B fits there with the Q8 cache, and at 131,072 tokens or less ZINC refuses it before allocating anything, so no allowed context reaches a failed load. 0.5.0 qualified without that check ([#275](https://github.com/zolotukhin/zinc/pull/275)); 0.5.1 will add one that forces a real failed load.
+
+After publishing, the workflow checked the release assets against the approved candidate and clean-installed them. [Release validation](https://github.com/zolotukhin/zinc/releases/download/v0.5.0/validation.json) · [Publication checks](https://github.com/zolotukhin/zinc/actions/runs/49720256081)
 
 If you are new to ZINC, start with the [0.4.0 release post](/blog/2026-12-14-zinc-0-4-0-qwen4-256k-context-zinc-upgrade/) for Qwen4's 256K context and `zinc upgrade`, and the [0.3.0 post](/blog/2026-12-12-zinc-0-3-0-qwen4-35b-a3b-amd-radeon-r9700/) for the first install.
