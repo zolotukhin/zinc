@@ -9,10 +9,39 @@
 //! a time and compares each step's full distribution with the reference: mean
 //! KL divergence, same-top-token rate and both perplexities, as the reference
 //! tool reports them. `ZINC_KL_CHUNKS` limits the chunks scored.
+//!
+//! Both this and `teacher_force.zig` score the logits as sampling ranks them:
+//! `LogitAdjust` applies the model's `logit_scale` and final soft cap, which
+//! the native forward passes leave out of the logits they read back.
 const std = @import("std");
 const host_io = @import("host_io");
+const config_mod = @import("../model/config.zig");
 
 const log = std.log.scoped(.kl_eval);
+
+/// The model's own transform from the LM head's output to the logits it
+/// samples from: multiply by `logit_scale`, then soft-cap at
+/// `final_logit_softcapping` (`cap * tanh(x / cap)`). Zero turns either off.
+/// The native forward passes read back the LM head's output (the greedy
+/// argmax kernels fold the cap in on the device, which leaves their ranking
+/// unchanged), so a score of the full distribution must apply it here.
+pub const LogitAdjust = struct {
+    scale: f32 = 0,
+    cap: f32 = 0,
+
+    pub fn of(config: config_mod.ModelConfig) LogitAdjust {
+        return .{ .scale = config.logit_scale, .cap = config.final_logit_softcapping };
+    }
+
+    pub fn apply(self: LogitAdjust, row: []f32) void {
+        if (self.scale > 0) for (row) |*v| {
+            v.* *= self.scale;
+        };
+        if (self.cap > 0) for (row) |*v| {
+            v.* = self.cap * std.math.tanh(v.* / self.cap);
+        };
+    }
+};
 
 /// Running sums of one evaluation.
 pub const Stats = struct {
@@ -117,8 +146,9 @@ const Layout = struct {
 /// @param bos The BOS token when the tokenizer prepends one: it replaces each
 /// chunk's first token, as in the run that wrote the file (which stores the
 /// text's own tokens).
+/// @param adjust The model's logit scale and soft cap.
 /// @param allocator Scratch allocator.
-pub fn run(fwd: anytype, path: []const u8, max_ctx: u32, bos: ?u32, allocator: std.mem.Allocator) !void {
+pub fn run(fwd: anytype, path: []const u8, max_ctx: u32, bos: ?u32, adjust: LogitAdjust, allocator: std.mem.Allocator) !void {
     const file = try std.Io.Dir.cwd().openFile(host_io.io, path, .{});
     defer file.close(host_io.io);
     const size = (try file.stat(host_io.io)).size;
@@ -176,6 +206,7 @@ pub fn run(fwd: anytype, path: []const u8, max_ctx: u32, bos: ?u32, allocator: s
             const pos: u32 = @intCast(first + r);
             _ = try fwd.decodeStep(toks[pos], pos, true);
             fwd.readLogits(logits);
+            adjust.apply(logits);
             const src = map[probs_off + (c * rows_per_chunk + r) * nv * 2 ..][0 .. nv * 2];
             for (row, 0..) |*v, i| v.* = std.mem.readInt(u16, src[i * 2 ..][0..2], .little);
             chunk.add(logits, row, toks[pos + 1]);
@@ -220,6 +251,16 @@ test "a distribution scores zero against its own quantized log-probabilities" {
     s.add(&logits, &row, 0);
     try std.testing.expectApproxEqAbs(@as(f64, 0), s.meanKld(), 1e-6);
     try std.testing.expectEqual(@as(u64, 1), s.same_top);
+}
+
+test "LogitAdjust scales, then soft-caps, and leaves a model without either alone" {
+    var row = [_]f32{ 40.0, -40.0, 3.0 };
+    LogitAdjust.apply(.{}, &row);
+    try std.testing.expectEqualSlices(f32, &.{ 40.0, -40.0, 3.0 }, &row);
+    LogitAdjust.apply(.{ .scale = 0.5, .cap = 30.0 }, &row);
+    for (row, [_]f32{ 20.0, -20.0, 1.5 }) |got, scaled|
+        try std.testing.expectApproxEqAbs(30.0 * std.math.tanh(scaled / 30.0), got, 1e-5);
+    try std.testing.expect(row[0] < 20.0 and row[0] > 17.0);
 }
 
 fn testHeader(buf: []u8, n_ctx: i32, n_vocab: i32, n_chunk: i32) void {
