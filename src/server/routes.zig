@@ -2998,7 +2998,14 @@ fn sanitizeReplayedAssistantContent(allocator: std.mem.Allocator, text: []const 
 /// An assistant history turn's content split into its reasoning and answer:
 /// a leading `<think>...</think>` block, or text ahead of a bare `</think>`.
 /// Content with neither, or with an unclosed block, is all answer.
-const HistoryReasoning = struct { reasoning: []const u8 = "", answer: []const u8, found: bool = false };
+const HistoryReasoning = struct {
+    reasoning: []const u8 = "",
+    answer: []const u8,
+    found: bool = false,
+    /// The reasoning was a `<think>...</think>` block, not text ahead of a
+    /// bare `</think>`.
+    opened: bool = false,
+};
 
 fn splitHistoryReasoning(content: []const u8) HistoryReasoning {
     const ws = " \t\r\n";
@@ -3013,6 +3020,7 @@ fn splitHistoryReasoning(content: []const u8) HistoryReasoning {
         .reasoning = std.mem.trim(u8, body, ws),
         .answer = std.mem.trim(u8, content[close + thinking_close_tag.len ..], ws),
         .found = true,
+        .opened = opened,
     };
 }
 
@@ -3020,8 +3028,10 @@ fn splitHistoryReasoning(content: []const u8) HistoryReasoning {
 /// block, which `applyQwen4Template` reads from a leading `<think>...</think>`.
 /// Clients send that reasoning three ways: in a message field (`reasonings`),
 /// as such a block ahead of the answer, or, replaying a reply as it streamed,
-/// as text ahead of a bare `</think>`. Bring all three to the leading block;
-/// a field wins over the content's own. Qwen4's template keeps every turn's
+/// as text ahead of a bare `</think>`. Bring all three to the leading block.
+/// A client that sends the field has separated the reasoning itself, so its
+/// content is the answer, a `</think>` in it is answer text, and only a
+/// leading think block is dropped. Qwen4's template keeps every turn's
 /// reasoning unless `preserve_thinking` is false, which keeps it only on and
 /// after the last user turn.
 fn normalizeQwen4History(parsed: *ParsedChatRequest) !void {
@@ -3039,13 +3049,14 @@ fn normalizeQwen4History(parsed: *ParsedChatRequest) !void {
         if (!std.mem.eql(u8, role, "assistant")) continue;
         const split = splitHistoryReasoning(content.*);
         const field = if (fields.len > 0) std.mem.trim(u8, fields[index], ws) else "";
+        const answer = if (field.len == 0 or split.opened) split.answer else std.mem.trim(u8, content.*, ws);
         var reasoning = if (field.len > 0) field else split.reasoning;
         if (index < keep_from) reasoning = "";
         if (!split.found and reasoning.len == 0) continue;
         content.* = if (reasoning.len == 0)
-            split.answer
+            answer
         else
-            try std.mem.concat(a, u8, &.{ thinking_open_tag, "\n", reasoning, "\n", thinking_close_tag, "\n\n", split.answer });
+            try std.mem.concat(a, u8, &.{ thinking_open_tag, "\n", reasoning, "\n", thinking_close_tag, "\n\n", answer });
     }
     parsed.contents = contents;
 }
@@ -7859,8 +7870,13 @@ test "Qwen4 history renders reasoning from fields, think blocks and bare </think
         .{ .assistant = "\"content\":\"A5\",\"reasoning_content\":\"\",\"reasoning\":\"F5\"", .want = "<|im_start|>assistant\n<think>F5</think>A5<|im_end|>" },
         .{ .assistant = "\"content\":\"A6\",\"reasoning_content\":null,\"reasoning_text\":\"F6\"", .want = "<|im_start|>assistant\n<think>F6</think>A6<|im_end|>" },
         .{ .assistant = "\"content\":\"\",\"reasoning_content\":\"F7\"" ++ call, .want = "<|im_start|>assistant\n<think>F7</think><tool_call>" },
-        // A field wins over the content's own reasoning.
-        .{ .assistant = "\"content\":\"R8</think>A8\",\"reasoning_content\":\"F8\"", .want = "<|im_start|>assistant\n<think>F8</think>A8<|im_end|>" },
+        // A client that sends the field has separated the reasoning: a
+        // `</think>` left in its content is answer text, and only a leading
+        // think block is dropped.
+        .{ .assistant = "\"content\":\"R8</think>A8\",\"reasoning_content\":\"F8\"", .want = "<|im_start|>assistant\n<think>F8</think>R8</think>A8<|im_end|>" },
+        .{ .assistant = "\"content\":\"<think>R12</think>A12\",\"reasoning_content\":\"F12\"", .want = "<|im_start|>assistant\n<think>F12</think>A12<|im_end|>" },
+        // A tool step as OpenAI-compatible clients replay it: null content.
+        .{ .assistant = "\"content\":null,\"reasoning_content\":\"F13\"" ++ call, .want = "<|im_start|>assistant\n<think>F13</think><tool_call>" },
         .{ .assistant = "\"content\":\"<think>\\nR9\\n</think>\\n\\nA9\"", .want = "<|im_start|>assistant\n<think>R9</think>A9<|im_end|>" },
         .{ .assistant = "\"content\":\"A10\",\"reasoning_content\":5", .want = "<|im_start|>assistant\n<think></think>A10<|im_end|>" },
         .{ .assistant = "\"content\":\"A11\"", .want = "<|im_start|>assistant\n<think></think>A11<|im_end|>" },
