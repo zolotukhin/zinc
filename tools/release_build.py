@@ -6,9 +6,26 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from release_lib import ROOT, policy, require, source_sha, target, version
+
+
+def pull_image(image):
+    """Pull the pinned build image, retrying the registry's transient refusals.
+
+    Hosted runners share addresses, so Docker Hub sometimes answers a pull with
+    a rate limit or a spurious login error. Only the pull is retried: the image
+    is pinned by digest, so every attempt gets the same bytes, and a failing
+    build still fails at once.
+    """
+    for attempt in range(1, 5):
+        if subprocess.run(["docker", "pull", "--platform", "linux/amd64", image]).returncode == 0:
+            return
+        require(attempt < 4, "could not pull the build image " + image)
+        print(f"docker pull attempt {attempt} failed; retrying in {attempt * 60} s", file=sys.stderr)
+        time.sleep(attempt * 60)
 
 
 def main():
@@ -61,8 +78,22 @@ def main():
                    spec["image"], "bash", "-seu"]
         script = r'''
 export DEBIAN_FRONTEND=noninteractive
-apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
-apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends python3 binutils ca-certificates curl
+# Ubuntu's mirrors are sometimes caught mid-sync: an index of the wrong size, or
+# an index naming packages the pool does not serve yet. Refresh the index and
+# try again a few times before failing the build.
+apt_install() {
+  local attempt
+  for attempt in 1 2 3 4; do
+    if apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
+      apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends "$@"; then
+      return 0
+    fi
+    [ "$attempt" -lt 4 ] || return 1
+    echo "apt attempt $attempt failed; retrying in $((attempt * 45)) s" >&2
+    sleep $((attempt * 45))
+  done
+}
+apt_install python3 binutils ca-certificates curl
 # Build caches are disposable and source remains read-only.
 mkdir /tmp/source
 tar -xf /input/source.tar -C /tmp/source
@@ -70,7 +101,7 @@ if [ "$ZINC_RELEASE_BACKEND" = rocm ]; then
   bash /tmp/source/scripts/rocm_userspace.sh /tmp/source/config/release/targets.json
   export LD_LIBRARY_PATH=/opt/rocm/lib
 else
-  apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends libvulkan-dev
+  apt_install libvulkan-dev
   export ZINC_VULKAN_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu
   # Keep the old loader/glibc ABI while compiling the extension declarations
   # needed by current shaders. These headers add no runtime dependency.
@@ -91,6 +122,7 @@ python3 tools/release.py install-smoke --version "$ZINC_RELEASE_VERSION" --targe
 chown -R "$ZINC_OUTPUT_UID:$ZINC_OUTPUT_GID" /out
 '''
         try:
+            pull_image(spec["image"])
             subprocess.run(command, input=script, text=True, check=True)
         finally:
             source.cleanup()
