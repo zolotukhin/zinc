@@ -24,6 +24,18 @@ host was unreachable when it was cut: its scope selects `vulkan-rdna4` beside
 `rocm-rdna4`, as 0.3.1's did, and no Intel hardware checked 0.5.0. 0.5.0
 changes no Vulkan inference code.
 
+**0.5.0 also qualifies without the allocation failure probe.** The probe
+started the ROCm server with Qwen 3.5 9B and switched to Qwen 3.8 27B at
+262,144 tokens, expecting the load to fail (HTTP 500) so it could check the
+server's recovery. 0.5.0 takes the Q8 cache past 131,072 tokens, so the 27B
+now fits there, and the first 0.5.0 candidate failed the probe for that
+reason alone. At 131,072 tokens or fewer the server refuses the 27B before
+loading it (HTTP 400) and the 9B's reply is unchanged, but the probe does not
+accept a refusal, because it never reaches the cleanup after a failed
+allocation. No context the probe allows reaches a failed load on 0.5.0, so
+`allocation_failure_probes` is empty. Reaching one another way, for example by
+injecting a failed allocation, is planned for 0.5.1.
+
 A scope without a Vulkan profile is still
 supported: publication then skips the starter catalog check below, and the
 release notes leave out the Vulkan install, starter and Intel sections.
