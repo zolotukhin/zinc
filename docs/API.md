@@ -367,6 +367,10 @@ server's `zinc_finish_detail`. Set `ZINC_LOOP_CHECK=0` in the server's
 environment to turn the check off. The reasoning and the answer are judged
 differently:
 
+Development, on main after 0.5.0: the ROCm and CUDA check, the check of
+Inkling 2 Mini's chats and `ZINC_LOOP_CHECK`. The 0.5.0 archives check only
+on the Vulkan and Metal server, and not Inkling's chats.
+
 - **Reasoning** is cut when one block of at least 16 bytes and 8 letters
   repeats back to back at least four times over at least 2 KiB, or when a
   3 KiB stretch is made mostly (75%) of prose lines it already wrote in that

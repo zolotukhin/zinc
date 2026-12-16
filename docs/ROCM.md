@@ -235,8 +235,9 @@ download is 34.9 GB.
   GGUF without them keeps the restricted head). `ZINC_MTP_DRAFT_FALLBACK=0`
   keeps the restricted head for every request. The number of drafts per
   cycle (1 to 7) adapts to the measured cycle times and acceptance;
-  `ZINC_MTP_DRAFTS=N` fixes it, and `ZINC_MTP_ADAPT_LOG=1` prints each
-  cycle's count, acceptance and time, and the estimates, to stderr.
+  `ZINC_MTP_DRAFTS=N` fixes it. Development, after 0.5.0:
+  `ZINC_MTP_ADAPT_LOG=1` prints each cycle's count, acceptance and time, and
+  the estimates, to stderr.
 - **Serving.** Qwen4 serves one request at a time unless `--parallel N`
   asks for 2 to 8 slots. These share 262,144 tokens of Q8 cache, what one
   default slot holds: each slot gets the share rounded down to 4,096, which
@@ -316,7 +317,10 @@ against the log-probabilities that `llama-perplexity --kl-divergence-base`
 saves; `ZINC_KL_CHUNKS` limits the chunks. Pass `-c` of at least the file's
 chunk size.
 
-`ZINC_TF_SCORE=<file>` makes a CLI run teacher-force a reply instead: it
+### Development: teacher-forced reply scoring
+
+On main after 0.5.0. `ZINC_TF_SCORE=<file>` makes a CLI run teacher-force a
+reply instead of scoring against saved log-probabilities: it
 prefills the file's prompt in one batch, then feeds the reply one decode step
 at a time and writes each token's negative log-likelihood, its rank and
 ZINC's own top token to `ZINC_TF_OUT` (default: the input path plus
@@ -339,7 +343,9 @@ line also records the token ZINC's argmax picked at that step; `compare`
 fails if one sits more than 0.001 logits below the scored top token, which
 would mean the scores are not of the logits ZINC samples from. A scoring run
 needs no `--prompt`. Both scorers apply the model's logit scale and final
-soft cap, as sampling does. Native CLI only (ROCm, CUDA): Qwen, Gemma, Muse
+soft cap, as sampling does; the 0.5.0 `ZINC_KL_BASE` scored the raw LM-head
+output, which skews Gemma 4, Muse Glimmer and Inkling figures (Qwen's are
+unaffected). Native CLI only (ROCm, CUDA): Qwen, Gemma, Muse
 and Inkling.
 
 ## Community fine-tunes
