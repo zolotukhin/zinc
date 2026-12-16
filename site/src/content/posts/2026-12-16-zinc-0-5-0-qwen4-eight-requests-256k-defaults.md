@@ -144,7 +144,10 @@ Thinking-on chats also stop ending with an empty answer. The Vulkan and Metal se
 (ROCm archive on rocm-rdna4, Vulkan archive on vulkan-rdna4), the model rows,
 and links to validation.json and the publication run. Say plainly that the
 Intel Arc host was unreachable, so no Intel hardware checked 0.5.0, and that
-0.5.0 changes no Vulkan inference code. -->
+0.5.0 changes no Vulkan inference code. Also say that 0.5.0 qualified
+without the allocation failure probe (#275): Qwen 3.8 27B now fits at
+262,144 on Q8, smaller contexts are refused before loading, and a real
+failed-load check is planned for 0.5.1. -->
 
 The Intel Arc Pro B70 that normally qualifies the Vulkan archive was unreachable when 0.5.0 was cut, so, as for 0.3.1, the Vulkan archive was qualified on the R9700's Vulkan driver instead. This release changes no Vulkan inference code. A native Intel backend on Level Zero now builds from source with `-Dbackend=level_zero` and runs Qwen 3.5 9B on the Arc Pro B70; it is not in the release archives, and Vulkan stays Intel's default until it is faster and qualified.
 
