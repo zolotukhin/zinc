@@ -20,7 +20,11 @@
 // the bytes qwen4_qsa_attention gives over that format's F16 staging. Its
 // tile lists built a mask word at a time (qwen4_qsa_tile_list_words) must be
 // qwen4_qsa_tile_list's, and its pipelined and per-wave-skip kernels (_pipe,
-// _skip) must give the plain kernel's bytes, for each source.
+// _skip) must give the plain kernel's bytes, for each source. The own-block
+// order's lists (qwen4_qsa_tile_list_quarters) must hold the same entries
+// in another order, and the skip kernel over them must stay within 4e-3 of
+// the plain kernel (its rounding changes with the order; the largest
+// difference is printed).
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -446,8 +450,12 @@ static void qsa_direct(unsigned base, unsigned T, unsigned n_top, unsigned fill)
 // attention kernels (the output must be the plain kernel's, byte for byte),
 // over the F16 staging and both cache formats. use_mask 0 is the unselected
 // path (every causal block).
+static int cmp_unsigned(const void *a, const void *b) {
+    const unsigned x = *(const unsigned *)a, y = *(const unsigned *)b;
+    return x < y ? -1 : x > y;
+}
 static void qsa_variants(unsigned base, unsigned T, unsigned n_top, unsigned fill, unsigned use_mask) {
-    static CudaPipe *list_pipe, *words_pipe, *stage_q8, *attn[3][3];
+    static CudaPipe *list_pipe, *words_pipe, *quarters_pipe, *stage_q8, *attn[3][3];
     static const char *names[3][3] = {
         {"qwen4_qsa_attention", "qwen4_qsa_attention_pipe", "qwen4_qsa_attention_skip"},
         {"qwen4_qsa_attention_f32kv", "qwen4_qsa_attention_f32kv_pipe", "qwen4_qsa_attention_f32kv_skip"},
@@ -456,6 +464,7 @@ static void qsa_variants(unsigned base, unsigned T, unsigned n_top, unsigned fil
     if (!list_pipe) {
         list_pipe = pipeline("qwen4_qsa_tile_list");
         words_pipe = pipeline("qwen4_qsa_tile_list_words");
+        quarters_pipe = pipeline("qwen4_qsa_tile_list_quarters");
         stage_q8 = pipeline("qwen4_qsa_stage_kv_q8kv");
         for (unsigned i = 0; i < 3; i++) for (unsigned j = 0; j < 3; j++) attn[i][j] = pipeline(names[i][j]);
     }
@@ -469,10 +478,11 @@ static void qsa_variants(unsigned base, unsigned T, unsigned n_top, unsigned fil
     // 8 words of slack: the pipelined kernels read a step's 8 entries at once.
     const size_t list_bytes = ((size_t)tiles * blocks + 8) * 4;
     CudaBuf *mb = upload(mask, (size_t)T * words * 4), *lb = buffer(list_bytes), *cb = buffer((size_t)tiles * 4);
-    CudaBuf *lw = buffer(list_bytes), *cw = buffer((size_t)tiles * 4);
+    CudaBuf *lw = buffer(list_bytes), *cw = buffer((size_t)tiles * 4), *lq = buffer(list_bytes), *cq = buffer((size_t)tiles * 4);
     TileListPush lp = {T, base, 4, n_top, words, blocks, use_mask};
     run(list_pipe, tiles, 1, 1, (CudaBuf *[]){mb, lb, cb}, 3, &lp, sizeof lp, 0);
     run(words_pipe, tiles, 1, 1, (CudaBuf *[]){mb, lw, cw}, 3, &lp, sizeof lp, 0);
+    run(quarters_pipe, tiles, 1, 1, (CudaBuf *[]){mb, lq, cq}, 3, &lp, sizeof lp, 0);
     unsigned *la = allocate(list_bytes), *lwb = allocate(list_bytes), *ca = allocate((size_t)tiles * 4), *cwb = allocate((size_t)tiles * 4);
     download(lb, la, list_bytes); download(lw, lwb, list_bytes);
     download(cb, ca, (size_t)tiles * 4); download(cw, cwb, (size_t)tiles * 4);
@@ -484,6 +494,24 @@ static void qsa_variants(unsigned base, unsigned T, unsigned n_top, unsigned fil
     }
     printf("PASS qwen4_qsa_tile_list_words base=%u T=%u n_top=%u fill=%u use_mask=%u (%zu entries)\n", base, T, n_top, fill, use_mask, entries);
     cases++;
+    {
+        unsigned *lqb = allocate(list_bytes), *cqb = allocate((size_t)tiles * 4);
+        download(lq, lqb, list_bytes);
+        download(cq, cqb, (size_t)tiles * 4);
+        same_bytes("qwen4_qsa_tile_list_quarters counts", (const float *)ca, (const float *)cqb, (size_t)tiles * 4);
+        size_t moved = 0;
+        for (unsigned i = 0; i < tiles; i++) {
+            unsigned *x = la + (size_t)i * blocks, *y = lqb + (size_t)i * blocks;
+            for (unsigned e = 0; e < ca[i]; e++) moved += x[e] != y[e];
+            // Both as sorted words: the same entries, block and token bits.
+            qsort(x, ca[i], 4, cmp_unsigned);
+            qsort(y, ca[i], 4, cmp_unsigned);
+            same_bytes("qwen4_qsa_tile_list_quarters entries (sorted)", (const float *)x, (const float *)y, (size_t)ca[i] * 4);
+        }
+        printf("PASS qwen4_qsa_tile_list_quarters base=%u T=%u n_top=%u fill=%u use_mask=%u (%zu of %zu entries moved)\n", base, T, n_top, fill, use_mask, moved, entries);
+        cases++;
+        free(lqb); free(cqb);
+    }
     const size_t out_bytes = (size_t)T * HEADS * HD * 4, stage_bytes = (size_t)blocks * 4 * STRIDE * 2;
     float *q = random_rows(T), *a = allocate(out_bytes), *b = allocate(out_bytes);
     CudaBuf *qb = upload(q, out_bytes), *k16 = buffer(stage_bytes), *vb = buffer(stage_bytes);
@@ -510,9 +538,25 @@ static void qsa_variants(unsigned base, unsigned T, unsigned n_top, unsigned fil
             printf("PASS %s base=%u T=%u n_top=%u fill=%u use_mask=%u\n", names[source][v], base, T, n_top, fill, use_mask);
             cases++;
         }
+        {
+            memset(b, 0xFF, out_bytes);
+            CudaBuf *ob = upload(b, out_bytes);
+            run(attn[source][2], tiles, KV_HEADS, 1, (CudaBuf *[]){qb, ks, vs, lq, cq, sink_buf, ob}, 7, &ap, sizeof ap, 0);
+            download(ob, b, out_bytes);
+            cuda_free_buffer(ob);
+            double worst = 0;
+            for (size_t i = 0; i < out_bytes / 4; i++) {
+                if (!isfinite(b[i])) fail("own-order QSA attention output not finite");
+                worst = fmax(worst, fabs((double)a[i] - b[i]));
+            }
+            if (worst > 4e-3) fail("own-order QSA attention too far from the position-order result");
+            printf("PASS %s own order base=%u T=%u n_top=%u fill=%u use_mask=%u max |diff| %.3g\n", names[source][2], base, T, n_top, fill, use_mask, worst);
+            cases++;
+        }
         cuda_free_buffer(oa);
     }
     cuda_free_buffer(mb); cuda_free_buffer(lb); cuda_free_buffer(cb); cuda_free_buffer(lw); cuda_free_buffer(cw);
+    cuda_free_buffer(lq); cuda_free_buffer(cq);
     cuda_free_buffer(qb); cuda_free_buffer(k16); cuda_free_buffer(vb);
     free(mask); free(q); free(a); free(b); free(la); free(lwb); free(ca); free(cwb);
 }
