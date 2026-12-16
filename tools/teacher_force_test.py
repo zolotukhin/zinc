@@ -153,6 +153,11 @@ class TeacherForceTests(unittest.TestCase):
         code, _, err = run_quietly(["compare", "--zinc", zinc])
         self.assertEqual(code, 1)
         self.assertIn("not the ones ZINC samples from", err)
+        # A NaN row fails even though no gap shows it.
+        nan_rows = zinc_lines([(5, 0.1, 0, 5, -0.1, 5, 0)]).replace("0.100000 0 5 -0.100000", "nan 0 5 nan")
+        code, _, err = run_quietly(["compare", "--zinc", self.write("z3.scores", nan_rows)])
+        self.assertEqual(code, 1)
+        self.assertIn("not finite", err)
         # A near tie is not a fault.
         zinc = self.write("z2.scores", zinc_lines([(5, 0.1, 0, 5, -0.1, 4, 0.0004)]))
         self.assertEqual(run_quietly(["compare", "--zinc", zinc])[0], 0)

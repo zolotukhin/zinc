@@ -709,6 +709,8 @@ pub const ForwardInkling = struct {
     /// sampled, before the soft cap that the argmax kernels apply (the
     /// scorers apply it, as for the other native forward passes). A
     /// verification batch writes its rows elsewhere and leaves this alone.
+    /// Fills `out[0..vocab]`, as the other native passes' readLogits do; the
+    /// scorers (kl_eval, teacher_force) pass a row of exactly `d.vocab`.
     pub fn readLogits(self: *const ForwardInkling, out: []f32) void {
         buffer.download(self.ctx, &self.scratch.logits, std.mem.sliceAsBytes(out[0..@min(out.len, self.d.vocab)]));
     }

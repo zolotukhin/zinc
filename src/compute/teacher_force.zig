@@ -118,6 +118,9 @@ pub const Summary = struct {
     /// scorer's top one (an equal one, on a tie, does not count).
     engine_differs: u32 = 0,
     max_engine_gap: f32 = 0,
+    /// Positions whose row held a NaN or an infinity. Their scores are
+    /// meaningless, and a NaN hides from the comparisons above.
+    nonfinite: u32 = 0,
 
     pub fn add(self: *Summary, p: Position) void {
         self.count += 1;
@@ -127,9 +130,10 @@ pub const Summary = struct {
         self.max_engine_gap = @max(self.max_engine_gap, p.engine_gap);
     }
 
-    /// The engine picked a token clearly below the scorer's top one somewhere.
+    /// The engine picked a token clearly below the scorer's top one somewhere,
+    /// or a row was not finite.
     pub fn inconsistent(self: Summary) bool {
-        return self.max_engine_gap > tie_tolerance;
+        return self.max_engine_gap > tie_tolerance or self.nonfinite != 0;
     }
 };
 
@@ -187,8 +191,10 @@ pub fn run(fwd: anytype, path: []const u8, out_path: []const u8, max_ctx: u32, a
         path,                                        summary.count, summary.sum_nll / n, summary.forced_top, summary.count, summary.engine_differs, summary.max_engine_gap,
         @as(f64, @floatFromInt(timer.read())) / 1e9, out_path,
     });
-    if (summary.inconsistent())
+    if (summary.max_engine_gap > tie_tolerance)
         log.warn("TF: the engine picked a token up to {d:.6} logits below the scored top token; the scored logits are not the ones it samples from", .{summary.max_engine_gap});
+    if (summary.nonfinite != 0)
+        log.warn("TF: {d} of {d} scored rows held a NaN or an infinity", .{ summary.nonfinite, summary.count });
 }
 
 /// Prefill `prompt`, then score each reply token and feed it, but the last.
@@ -207,6 +213,10 @@ pub fn forceReply(fwd: anytype, prompt: []const u32, reply: []const u32, adjust:
         adjust.apply(logits);
         const p = score(logits, want, engine_top);
         summary.add(p);
+        for (logits) |v| if (!std.math.isFinite(v)) {
+            summary.nonfinite += 1;
+            break;
+        };
         try writeLine(out, allocator, i, want, engine_top, p);
         if (i + 1 < reply.len) engine_top = try fwd.decodeStep(want, @intCast(prompt.len + i), true);
     }
@@ -292,6 +302,8 @@ const FakeForward = struct {
     pos: u32 = 0,
     fed: [8]u32 = undefined,
     n_fed: u32 = 0,
+    /// Put a NaN in the row read at this position.
+    nan_at: ?u32 = null,
 
     fn resetState(self: *FakeForward) !void {
         self.pos = 0;
@@ -314,6 +326,7 @@ const FakeForward = struct {
     }
     fn readLogits(self: *const FakeForward, out: []f32) void {
         for (out, 0..) |*v, i| v.* = if (i == self.pos % self.d.vocab) 30.0 else 0.0;
+        if (self.nan_at == self.pos) out[0] = std.math.nan(f32);
     }
 };
 
@@ -344,4 +357,14 @@ test "forceReply feeds the prompt, then each reply token but the last, and write
         try std.testing.expect(fields.next() == null);
     }
     try std.testing.expect(lines.next() == null);
+}
+
+test "forceReply counts a row with a NaN, which the engine-gap check alone would miss" {
+    var fwd: FakeForward = .{ .nan_at = 3 };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    const summary = try forceReply(&fwd, &.{ 4, 4 }, &.{ 2, 3, 4 }, .{}, &out, std.testing.allocator);
+    try std.testing.expectEqual(@as(u32, 1), summary.nonfinite);
+    try std.testing.expect(summary.max_engine_gap <= tie_tolerance);
+    try std.testing.expect(summary.inconsistent());
 }

@@ -266,6 +266,13 @@ def compare(args):
         if args.max_nll_excess is not None and excess > args.max_nll_excess:
             failures.append(f"ZINC's mean NLL is {excess:.4f} nats above llama.cpp's (limit {args.max_nll_excess:g})")
 
+    # A NaN or infinity in a row makes its scores meaningless and hides from
+    # every comparison below.
+    broken = [i for i in range(n) if not all(math.isfinite(zinc[i][k]) for k in ("nll", "top_logprob", "engine_gap"))]
+    summary["nonfinite"] = len(broken)
+    if broken:
+        failures.append(f"ZINC's scores are not finite at {len(broken)} tokens (first: {broken[0]})")
+
     # Self-consistency: the scored row against ZINC's own argmax.
     differs = [i for i in range(n) if zinc[i]["engine_gap"] > 0]
     worst_gap = max((zinc[i]["engine_gap"] for i in range(n)), default=0.0)

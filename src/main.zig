@@ -1878,6 +1878,11 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
         return error.NoModelSpecified;
     };
 
+    // Refuse conflicting scoring requests before the model load, which can take minutes.
+    if (host_io.getenv("ZINC_TF_SCORE") != null and host_io.getenv("ZINC_KL_BASE") != null) {
+        log.err("Set ZINC_TF_SCORE or ZINC_KL_BASE, not both", .{});
+        return error.InvalidArgument;
+    }
     const requested_kv = @import("compute/kv_storage.zig").Format.parse(host_io.getenv("ZINC_KV_CACHE")) catch {
         log.err("ZINC_KV_CACHE must be f32 or q8", .{});
         return error.InvalidKvCacheFormat;
@@ -1990,14 +1995,11 @@ fn nativeScoringRun(config: Config) bool {
     return config.command == .run and (host_io.getenv("ZINC_TF_SCORE") != null or host_io.getenv("ZINC_KL_BASE") != null);
 }
 
-/// Run the scoring that nativeScoringRun found instead of a prompt.
+/// Run the scoring that nativeScoringRun found instead of a prompt. runCuda
+/// has already refused both variables at once.
 fn runNativeScoring(fwd: anytype, model: *loader_cuda_mod.Model, tokenizer: *const tokenizer_mod.Tokenizer, max_ctx: u32, allocator: std.mem.Allocator) !void {
     const tf_path = host_io.getenv("ZINC_TF_SCORE");
     const kl_paths = host_io.getenv("ZINC_KL_BASE");
-    if (tf_path != null and kl_paths != null) {
-        log.err("Set ZINC_TF_SCORE or ZINC_KL_BASE, not both", .{});
-        return error.InvalidArgument;
-    }
     const adjust = kl_eval.LogitAdjust.of(model.config);
     if (tf_path) |path| {
         const out_path = if (host_io.getenv("ZINC_TF_OUT")) |o| try allocator.dupe(u8, o) else try teacher_force.defaultOutPath(allocator, path);
