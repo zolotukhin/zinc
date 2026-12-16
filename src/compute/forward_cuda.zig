@@ -1776,7 +1776,8 @@ pub const ForwardCuda = struct {
     /// back during the next layer's expert down projection; ZINC_SSM_NT=0
     /// keeps the plain kernel. Read once at init.
     use_ssm_nt: bool = true,
-    /// Qwen4 decode's Q8_0 Q, K and V projections in one dmmv_multi4 launch;
+    /// Qwen4 decode's Q8_0 Q, K and V projections in one dmmv_multi4 launch,
+    /// and a verify's or slot batch's in one dmmv_multi4_btok launch;
     /// ZINC_QKV_MULTI=0 keeps three. Read once at init.
     use_qkv_multi: bool = true,
     /// ssm_decode_fused's scan, decode and verify, issues its loads ahead of
@@ -5858,14 +5859,26 @@ pub const ForwardCuda = struct {
         const norm_q8_ready = self.blockInputPrefill(&cmd, L, "attn_norm.weight", .attn, T, b, &b.norm, wq_uses_q8);
         self.beginAct16Scope();
         const kv_only = self.attn_kv_only;
-        if (!kv_only) self.gemmDispatchPrefillImpl(&cmd, wq, &b.norm, &b.qfull, 2 * d.q_dim, d.n_embd, T, norm_q8_ready);
+        // A Qwen4 verify or catch-up batch runs its Q8_0 Q, K and V (K and V
+        // alone for a catch-up) in one launch, as decode does (dmmv_multi4),
+        // instead of a launch per projection: the same values, bit for bit
+        // (multi4BtokDispatch). ZINC_QKV_MULTI=0 keeps the separate launches.
+        const qkv_multi = self.q4 != null and self.use_qkv_multi and self.use_spec_btok and T >= 2 and T <= 8 and
+            !norm_q8_ready and (kv_only or wq.info.type_ == .q8_0) and wk.info.type_ == .q8_0 and wv.info.type_ == .q8_0 and
+            d.n_embd % 32 == 0 and (2 * d.q_dim) % 4 == 0 and d.kv_dim % 4 == 0;
+        if (qkv_multi) {
+            const mp = DmmvMultiPush{ .K = d.n_embd, .rows = if (kv_only) .{ 0, d.kv_dim, d.kv_dim, 0 } else .{ 2 * d.q_dim, d.kv_dim, d.kv_dim, 0 }, .types = .{ 0, 0, 0, 0 } };
+            self.multi4BtokDispatch(&cmd, .{ &wq.gpu_buffer, &wk.gpu_buffer, &wv.gpu_buffer, &wv.gpu_buffer }, &b.norm, .{ &b.qfull, &b.k, &b.v, &b.v }, mp, T);
+        } else if (!kv_only) self.gemmDispatchPrefillImpl(&cmd, wq, &b.norm, &b.qfull, 2 * d.q_dim, d.n_embd, T, norm_q8_ready);
         // Without the Q projection the K one quantizes the activations itself,
         // unless the norm already did.
         const reuse_q8_qk = prefillQ8ReuseOn() and
             (if (kv_only) norm_q8_ready else wq_uses_q8) and self.prefillUsesQ8(wk, d.kv_dim, T);
         const use_spec_kv_pair = self.use_spec_btok and T >= 2 and T <= mtp_qwen3_max_verify and mtpQ8TypeOn(0) and reuse_q8_qk and
             wk.info.type_ == .q4_k and wv.info.type_ == .q4_k;
-        if (use_spec_kv_pair) {
+        if (qkv_multi) {
+            // done above
+        } else if (use_spec_kv_pair) {
             self.dmmvQ4PairQ8Spec(&cmd, &wk.gpu_buffer, &wv.gpu_buffer, &b.k, &b.v, d.kv_dim, d.kv_dim, d.n_embd, T);
         } else {
             self.gemmDispatchPrefillImpl(&cmd, wk, &b.norm, &b.k, d.kv_dim, d.n_embd, T, reuse_q8_qk);
@@ -6013,6 +6026,20 @@ pub const ForwardCuda = struct {
         self.submit(cmd.*);
     }
 
+    /// Up to four same-input matvecs over T (2..8) verify rows in one launch
+    /// (dmmv_multi4_btok<T>, or dmmv_multi4_btok8_x4 at 8 rows over
+    /// activations in LDS): each row's arithmetic and reduction are
+    /// dmmv_multi4's, so every (row, token) value is decode's, bit for bit.
+    /// Every segment's row count must be a multiple of 4; a segment of 0 rows
+    /// takes no blocks.
+    fn multi4BtokDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, w: [4]*const CudaBuffer, x: *const CudaBuffer, y: [4]*const CudaBuffer, mp: DmmvMultiPush, T: u32) void {
+        std.debug.assert(T >= 2 and T <= 8);
+        const blocks4 = (mp.rows[0] + mp.rows[1] + mp.rows[2] + mp.rows[3]) / 4;
+        const lds = T == 8 and self.use_btok_lds;
+        const pipe = if (lds) &self.pipes.dmmv_multi4_btok8_x4 else &self.pipes.dmmv_multi4_btok[T - 2];
+        cmd.dispatch(pipe, .{ if (lds) ceilDiv(blocks4, 4) else blocks4, 1, 1 }, .{ if (lds) 256 else 64, 1, 1 }, &.{ w[0], w[1], w[2], w[3], x, y[0], y[1], y[2], y[3] }, &mp, @sizeOf(DmmvMultiPush), 0);
+    }
+
     /// Diagnostic (ZINC_QSA_DIAG): print the QSA blocks layer `L` selected for
     /// the last three tokens of a prefill chunk.
     fn qsaDiag(self: *ForwardCuda, L: u32, T: u32, base: u32) void {
@@ -6073,10 +6100,7 @@ pub const ForwardCuda = struct {
         self.beginAct16Scope();
         if (multi_in_spec) {
             const mp = DmmvMultiPush{ .K = d.n_embd, .rows = .{ d.conv_channels, d.d_inner, d.dt_rank, d.dt_rank }, .types = .{ 0, 0, 1, 1 } };
-            const blocks4 = (d.conv_channels + d.d_inner + 2 * d.dt_rank) / 4;
-            const lds = T == 8 and self.use_btok_lds;
-            const pipe = if (lds) &self.pipes.dmmv_multi4_btok8_x4 else &self.pipes.dmmv_multi4_btok[T - 2];
-            cmd.dispatch(pipe, .{ if (lds) ceilDiv(blocks4, 4) else blocks4, 1, 1 }, .{ if (lds) 256 else 64, 1, 1 }, &.{ &wqkv.gpu_buffer, &wz.gpu_buffer, &walpha.gpu_buffer, &wbeta.gpu_buffer, &b.norm, &b.qkv, &b.z, &b.alpha, &b.beta }, &mp, @sizeOf(DmmvMultiPush), 0);
+            self.multi4BtokDispatch(&cmd, .{ &wqkv.gpu_buffer, &wz.gpu_buffer, &walpha.gpu_buffer, &wbeta.gpu_buffer }, &b.norm, .{ &b.qkv, &b.z, &b.alpha, &b.beta }, mp, T);
         } else if (use_spec_qkv_z_pair) {
             self.dmmvQ4PairQ8Spec(&cmd, &wqkv.gpu_buffer, &wz.gpu_buffer, &b.qkv, &b.z, d.conv_channels, d.d_inner, d.n_embd, T);
         } else {

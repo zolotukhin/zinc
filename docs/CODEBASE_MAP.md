@@ -220,6 +220,7 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | Fair cross-backend suite                                          | `tools/performance_suite.mjs`                                                         |
 | ROCm attention CPU/GPU reference checks                           | `tools/validate_rocm_attention.c`                                                     |
 | Qwen4 B-token matvecs against main and the one-token kernels      | `tools/validate_rocm_btok_rows.c`                                                     |
+| Qwen4 verify launch folds against main's launches                 | `tools/validate_rocm_verify_folds.c`                                                  |
 | Qwen4 Q8 KV kernels against their F32 twins                       | `tools/validate_rocm_q8kv_twins.c`                                                    |
 | ROCm DPP warp sums against main, kernel by kernel                 | `tools/validate_rocm_warp_dpp.c`                                                      |
 | ROCm packed matrix CPU/GPU and verifier row checks                | `tools/validate_rocm_q8_matvec.c`                                                     |
