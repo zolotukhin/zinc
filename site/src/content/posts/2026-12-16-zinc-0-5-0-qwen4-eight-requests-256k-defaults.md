@@ -22,8 +22,8 @@ keywords:
   - Qwen 3.6 27B 256K context AMD
   - Gemma 4 256K context ROCm
   - local LLM serving several users AMD GPU
-excerpt: 'ZINC 0.5.0 decodes Qwen4 35B-A3B 9% to 13% faster than 0.4.0 on the Radeon AI PRO R9700, serves it to up to eight requests at once, and starts Qwen 3.x, Inkling and Gemma 4 at long contexts by default. Here are the numbers and how to upgrade.'
-seoDescription: 'Upgrade to ZINC 0.5.0: Qwen4 35B-A3B decodes 9-13% faster on the Radeon AI PRO R9700 and serves eight requests at once; Qwen 3.x, Inkling and Gemma 4 get long-context defaults on ROCm.'
+excerpt: 'ZINC 0.5.0 decodes Qwen4 35B-A3B 9% to 14% faster than 0.4.0 on the Radeon AI PRO R9700, serves it to up to eight requests at once, and starts Qwen 3.x, Inkling and Gemma 4 at long contexts by default. Here are the numbers and how to upgrade.'
+seoDescription: 'Upgrade to ZINC 0.5.0: Qwen4 35B-A3B decodes 9-14% faster on the Radeon AI PRO R9700 and serves eight requests at once; Qwen 3.x, Inkling and Gemma 4 get long-context defaults on ROCm.'
 ---
 
 ZINC 0.5.0 is out for Linux, with a HIP / ROCm archive for AMD and a Vulkan archive for Intel Arc. On the 32 GB Radeon AI PRO R9700, **Qwen4 35B-A3B** now decodes **9% to 14% faster** than in 0.4.0 (up to 18% with drafting), and `zinc serve --parallel 8` serves it to **eight requests at once** at about 449 tok/s in total. Qwen 3.5, 3.6 and 3.8, Inkling 2 Mini, Gemma 4 and Muse Glimmer now start at long contexts by default on ROCm, and a crash in prompt processing at certain prompt lengths is fixed. [Download ZINC 0.5.0](https://github.com/zolotukhin/zinc/releases/tag/v0.5.0)
