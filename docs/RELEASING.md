@@ -19,6 +19,11 @@ Qwen 3.5 9B, Qwen 3.6 27B and Qwen 3.8 27B at 4,096 tokens on both profiles,
 plus Qwen3 0.6B at 2,048 tokens on Intel. Qwen4 35B-A3B and its 262,144-token default are
 validated on `main` and are not release-qualification rows.
 
+**0.5.0 qualifies the Vulkan archive on the R9700 again**, because the Intel
+host was unreachable when it was cut: its scope selects `vulkan-rdna4` beside
+`rocm-rdna4`, as 0.3.1's did, and no Intel hardware checked 0.5.0. 0.5.0
+changes no Vulkan inference code.
+
 A scope without a Vulkan profile is still
 supported: publication then skips the starter catalog check below, and the
 release notes leave out the Vulkan install, starter and Intel sections.
@@ -77,7 +82,7 @@ Archives contain `bin/zinc`, CPU-only `bin/zinc-tokenize`, matching runtime asse
 Use dedicated workers with generic role labels. Set these repository variables to JSON arrays of labels, without hostnames, addresses, serials or private machine names:
 
 Only `ZINC_RUNNER_RDNA4` (ROCm) and `ZINC_RUNNER_INTEL_XE2` (Vulkan) block this
-launch; for 0.3.1, `ZINC_RUNNER_RDNA4` alone qualifies both archives. The RDNA4
+launch; for 0.3.1 and 0.5.0, `ZINC_RUNNER_RDNA4` alone qualifies both archives. The RDNA4
 role also serves the legacy Vulkan profile with one shared reservation. The other roles below, including the legacy AMD Vulkan profiles,
 remain available for preview readiness checks and do not block a release; adding
 one to the release scope requires its complete packaged qualification. Missing preview
