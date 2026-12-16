@@ -26,6 +26,10 @@ MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
 MAX_UNPACKED_BYTES = 512 * 1024 * 1024
 MAX_MEMBERS = 4096
 GPU_PROFILE_TIMEOUT_MINUTES = 150
+# release_gpu_group.py holds one worker reservation for all of a role's
+# profiles and hands each release_gpu.py child the locked descriptor under
+# this variable, so no other waiter can take the GPU between profiles.
+GROUP_RESERVATION_FD = "ZINC_RELEASE_GROUP_RESERVATION_FD"
 GPU_GROUP_OVERHEAD_MINUTES = 15
 # Vulkan GPU roles prove that a client that disconnects mid-prefill does not
 # poison its generation slot. The probe needs a 3,000-token prompt still in
@@ -143,9 +147,15 @@ def comparison_proves_ancestor(comparison, commit):
             isinstance(comparison.get("merge_base_commit"), dict) and comparison["merge_base_commit"].get("sha") == commit)
 
 
+RESERVATION_MARKER = b"zinc-flock-reservation-v1\n"
+
+
 @contextlib.contextmanager
 def worker_reservation(path):
-    """Kernel lock survives cancellation safely; unknown legacy reservations stay busy."""
+    """Kernel lock survives cancellation safely; unknown legacy reservations stay busy.
+
+    Yields the locked descriptor, which release_gpu_group.py passes to its
+    profile runs (see inherited_reservation)."""
     import fcntl
     path = Path(path)
     require(path.is_absolute() and path.parent.is_dir(), "worker reservation parent is missing")
@@ -170,10 +180,10 @@ def worker_reservation(path):
         # replace an empty reservation owned by a live older harness.
         marker = path / marker_name
         require(path.is_dir() and not path.is_symlink() and marker.is_file() and not marker.is_symlink() and
-                marker.read_bytes() == b"zinc-flock-reservation-v1\n" and set(path.iterdir()) == {marker},
+                marker.read_bytes() == RESERVATION_MARKER and set(path.iterdir()) == {marker},
                 "GPU worker is reserved; inspect the legacy reservation without interrupting its owner")
         try:
-            yield
+            yield descriptor
         finally:
             # Retire the marked directory before removing its contents, so a
             # kill during cleanup cannot leave an unmarked active reservation.
@@ -182,6 +192,44 @@ def worker_reservation(path):
                 rename_worker_directory(path, Path(temporary) / "reservation")
     finally:
         os.close(descriptor)
+
+
+@contextlib.contextmanager
+def inherited_reservation(path, descriptor_text):
+    """Run inside the reservation a release_gpu_group.py parent holds for all its profiles.
+
+    The parent keeps the lock and the published directory; this neither
+    re-acquires nor retires them. It proves the descriptor is this worker's
+    lock file, that it holds the lock, and that the reservation is published.
+    """
+    import fcntl
+    import stat
+    path = Path(path)
+    require(isinstance(descriptor_text, str) and re.fullmatch(r"[0-9]{1,9}", descriptor_text) is not None,
+            "inherited worker reservation descriptor is malformed")
+    descriptor = int(descriptor_text)
+    try:
+        held = os.fstat(descriptor)
+        named = os.stat(path.parent / ("." + path.name + ".flock"), follow_symlinks=False)
+    except OSError:
+        raise ValueError("inherited worker reservation is not open in this process") from None
+    require(stat.S_ISREG(named.st_mode) and (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino),
+            "inherited descriptor is not this worker's reservation")
+    try:
+        # The child shares the parent's open file description, so for the
+        # owner this is a no-op; a descriptor that does not hold the lock
+        # meets the current holder here. Never LOCK_UN: on a shared
+        # description that would release the parent's reservation.
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise ValueError("GPU worker is reserved; no process was interrupted") from None
+    marker = path / ".zinc-flock-reservation-v1"
+    def published():
+        return (path.is_dir() and not path.is_symlink() and marker.is_file() and not marker.is_symlink() and
+                marker.read_bytes() == RESERVATION_MARKER and set(path.iterdir()) == {marker})
+    require(published(), "inherited worker reservation is not published")
+    yield descriptor
+    require(published(), "worker reservation changed while held")
 
 
 def rename_worker_directory(source, destination):

@@ -10,7 +10,8 @@ from pathlib import Path
 
 import release_gpu as gpu
 import release_ssh
-from release_lib import ROOT, GPU_PROFILE_TIMEOUT_MINUTES, install_signal_handlers, release_policy, require
+from release_lib import (ROOT, GPU_PROFILE_TIMEOUT_MINUTES, GROUP_RESERVATION_FD, install_signal_handlers, read_json,
+                         release_policy, require, worker_reservation)
 
 CHILD_CLEANUP_GRACE_SECONDS = 30
 
@@ -29,16 +30,27 @@ def check_group(role, directory, output):
         for profile in profiles:
             release_ssh.check(transport, "candidate", profile["id"], directory, output / (profile["id"] + ".json"), data["commit"])
         return
-    with tempfile.TemporaryDirectory(prefix="zinc-gpu-group-") as temporary:
+    # Reserve the worker once for the whole group. With one reservation per
+    # profile, a blocking waiter (another session's GPU window) could take the
+    # lock between two profiles and fail the second with "GPU worker is
+    # reserved". Profiles share the reservation (worker_for_profile refuses a
+    # per-profile lock_directory), so each child inherits this descriptor.
+    config_path = os.environ.get("ZINC_RELEASE_WORKER_CONFIG")
+    require(config_path, "worker must set ZINC_RELEASE_WORKER_CONFIG to its private configuration file")
+    lock_directory = read_json(config_path).get("lock_directory")
+    require(isinstance(lock_directory, str) and lock_directory, "worker must configure lock_directory")
+    lock = Path(lock_directory).expanduser().resolve()
+    with worker_reservation(lock) as descriptor, tempfile.TemporaryDirectory(prefix="zinc-gpu-group-") as temporary:
         work = Path(temporary)
+        env = {**os.environ, GROUP_RESERVATION_FD: str(descriptor)}
         for profile in profiles:
             print("Checking packaged profile: " + profile["id"], flush=True)
             command = [sys.executable, str(ROOT / "tools/release_gpu.py"), "--directory", str(directory),
                        "--profile", profile["id"], "--output", str(output / (profile["id"] + ".json"))]
             # A profile owns separate server process groups. Let its signal
             # handler reap those before forcibly killing the Python helper.
-            with gpu.process(command, work / "private-validation.log", work, dict(os.environ),
-                             grace_seconds=CHILD_CLEANUP_GRACE_SECONDS) as child:
+            with gpu.process(command, work / "private-validation.log", work, env,
+                             grace_seconds=CHILD_CLEANUP_GRACE_SECONDS, pass_fds=(descriptor,)) as child:
                 try:
                     result = child.wait(timeout=GPU_PROFILE_TIMEOUT_MINUTES * 60)
                 except subprocess.TimeoutExpired:

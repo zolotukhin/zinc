@@ -19,7 +19,7 @@ import urllib.request
 from pathlib import Path
 
 from release import verify_candidate
-from release_lib import ROOT, PREFILL_CANCELLATION_MODEL, REFERENCE_LIBRARY_NAME, extract_archive, install_signal_handlers, policy, probe_binary, read_json, reference_agreement, require, sha256, worker_reservation, write_json
+from release_lib import ROOT, GROUP_RESERVATION_FD, PREFILL_CANCELLATION_MODEL, REFERENCE_LIBRARY_NAME, extract_archive, inherited_reservation, install_signal_handlers, policy, probe_binary, read_json, reference_agreement, require, sha256, worker_reservation, write_json
 
 CORPUS = [
     "The quick brown fox jumps over the lazy dog.", "def fib(n):\n    return n if n < 2 else fib(n-1) + fib(n-2)\n",
@@ -93,12 +93,16 @@ def free_port():
 
 
 @contextlib.contextmanager
-def process(command, log, cwd, env, grace_seconds=3, stdout=None):
-    """Own the child group; optional stdout keeps machine JSON separate from logs."""
+def process(command, log, cwd, env, grace_seconds=3, stdout=None, pass_fds=()):
+    """Own the child group; optional stdout keeps machine JSON separate from logs.
+
+    pass_fds hands the child extra descriptors (the group's worker reservation);
+    every other descriptor stays closed in it, as before."""
     with Path(log).open("wb") as stream:
         child = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                  stdout=stream if stdout is None else stdout,
-                                 stderr=subprocess.STDOUT if stdout is None else stream, start_new_session=True)
+                                 stderr=subprocess.STDOUT if stdout is None else stream, start_new_session=True,
+                                 pass_fds=pass_fds)
         try:
             yield child
         finally:
@@ -761,7 +765,10 @@ def main():
     require(not output(["git", "-C", str(checkout), "status", "--porcelain", "--untracked-files=no"]).strip(), "reference checkout is dirty")
     lock = Path(config["lock_directory"]).expanduser().resolve()
     require(lock.parent.is_dir(), "worker lock parent must exist")
-    with worker_reservation(lock):
+    # Under release_gpu_group.py, run inside the group's reservation; it spans
+    # every profile so no waiter takes the GPU between them. Alone, reserve.
+    inherited = os.environ.get(GROUP_RESERVATION_FD)
+    with inherited_reservation(lock, inherited) if inherited is not None else worker_reservation(lock):
         processes = output(["ps", "-eo", "comm="])
         require(not any(Path(line.strip()).name in ("zinc", "llama-server", "llama-cli", "llama-bench") for line in processes.splitlines()), "GPU worker is busy")
         reference_snapshot = reference_artifacts(reference)
