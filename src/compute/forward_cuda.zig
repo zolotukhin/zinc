@@ -159,6 +159,8 @@ const SsmDecodeFusedPush = extern struct {
 };
 /// Byte-matches `SsmRollbackPush` in kernels.cu (ssm_state_rollback).
 const SsmRollbackPush = extern struct { n_group: u32, n_tok: u32 };
+/// Byte-matches `SsmReplayFusedPush` in kernels.cu (ssm_decode_fused_pp_replay).
+const SsmReplayFusedPush = extern struct { base: SsmDecodeFusedPush, n_replay: u32 };
 /// Floats of one token's update vectors from ssm_decode_fused_pp
 /// (zinc_ssm_vec_stride in kernels.cu): the group's normalized K, each
 /// head column's d, each head's decay.
@@ -698,6 +700,7 @@ const Pipelines = struct {
     ssm_decode_fused_history: CudaPipeline, // ... keeping each verify row's state
     ssm_decode_fused_pp: CudaPipeline, // ... keeping each verify row's update vectors instead
     ssm_state_rollback: CudaPipeline, // the state after a verify's first rows, from those vectors
+    ssm_decode_fused_pp_replay: CudaPipeline, // ssm_state_rollback for the previous verify, then ssm_decode_fused_pp
     ssm_delta_net: CudaPipeline,
     ssm_delta_net_prepare: CudaPipeline, // normalize Q/K + activate gate/beta once per token/head
     ssm_delta_net_col_warp: CudaPipeline, // block-compatible state scan using four wave32 columns
@@ -1119,6 +1122,17 @@ const MtpState = struct {
     pp_vec: []CudaBuffer = &.{},
     /// The last verify scanned with ssm_decode_fused_pp.
     pp_used: bool = false,
+    /// Rows of the last ping-pong verify that a rejection kept but the live
+    /// state does not have yet (0: none), in the layers marked in
+    /// pp_pending_layer. Such a layer's live state still holds the state
+    /// after every row, pp_prev the one before the verify and pp_vec its
+    /// vectors. The next verify replays them in its own scan
+    /// (ssm_decode_fused_pp_replay), layer by layer; anything else that
+    /// reads, copies or replaces the recurrent state first calls
+    /// settleSsmRollback.
+    pp_pending: u32 = 0,
+    /// [layer]: the layer still has pp_pending's replay to do.
+    pp_pending_layer: []bool = &.{},
     conv_off_snapshot: []u32,
     verify_logits: CudaBuffer, // [mtp_max_verify, vocab]
     verify_argmax: CudaBuffer, // [mtp_max_verify] u32
@@ -1159,6 +1173,7 @@ const MtpState = struct {
         }
         freeLayerBuffers(allocator, &self.pp_prev);
         freeLayerBuffers(allocator, &self.pp_vec);
+        allocator.free(self.pp_pending_layer);
         allocator.free(self.conv_off_snapshot);
         buffer.freeBuffer(&self.verify_logits);
         buffer.freeBuffer(&self.verify_argmax);
@@ -2264,6 +2279,7 @@ pub const ForwardCuda = struct {
         pipes.ssm_decode_fused_history = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_history");
         pipes.ssm_decode_fused_pp = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_pp");
         pipes.ssm_state_rollback = try init_guard.createPipeline(src.ptr, "ssm_state_rollback");
+        pipes.ssm_decode_fused_pp_replay = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_pp_replay");
         pipes.ssm_delta_net = try init_guard.createPipeline(src.ptr, "ssm_delta_net");
         pipes.ssm_delta_net_prepare = try init_guard.createPipeline(src.ptr, "ssm_delta_net_prepare");
         pipes.ssm_delta_net_col_warp = try init_guard.createPipeline(src.ptr, "ssm_delta_net_col_warp");
@@ -3164,6 +3180,7 @@ pub const ForwardCuda = struct {
     /// the existing state instead of allocating a second full KV cache.
     pub fn allocSlotState(self: *ForwardCuda, n_slots: u32, slot_ctx: u32) !void {
         if (n_slots == 0 or slot_ctx == 0) return error.InvalidSlotCapacity;
+        try self.settleSsmRollback();
         if (self.q4 != null) {
             if (slot_ctx > self.max_ctx) return error.UnsupportedKvSlotCount;
             if (self.q4_slots) |s| {
@@ -3636,6 +3653,7 @@ pub const ForwardCuda = struct {
     /// current sequence's positions — same reason gemma's slot KV reuses cleanly).
     /// No-op if slot state is unallocated. Call on ADMIT, before per-token prefill.
     pub fn resetSlot(self: *ForwardCuda, slot: u32) !void {
+        try self.settleSsmRollback();
         if (self.q4 != null) {
             // Clears the active state, so point it at the slot first.
             try self.useQ4Slot(slot);
@@ -3701,6 +3719,7 @@ pub const ForwardCuda = struct {
     /// with n_slots >= 2 (so slot 0 and slot n_slots-1 differ). Returns true on
     /// success.
     pub fn slotStateSmoke(self: *ForwardCuda) !bool {
+        try self.settleSsmRollback();
         if (self.kv_k_slots == null or self.n_slots < 2 or self.slot_ctx == 0) return error.SlotStateNotAllocated;
         const d = self.d;
         var attn_l: ?u32 = null;
@@ -3740,6 +3759,8 @@ pub const ForwardCuda = struct {
     /// host.
     pub fn resetState(self: *ForwardCuda) !void {
         try self.checkExecution();
+        // The live state is zeroed below: a replay still owed to it is moot.
+        self.dropSsmRollback();
         self.mtp_prefill_tokens = 0;
         if (self.mtp) |*state| state.primed = false;
         const d = self.d;
@@ -3800,6 +3821,7 @@ pub const ForwardCuda = struct {
     /// argmax (layers are gated by `run_layers`).
     pub fn decodeStep(self: *ForwardCuda, token: u32, pos: u32, run_layers: bool) !u32 {
         const ctx = self.ctx;
+        try self.settleSsmRollback();
 
         // EMBED. GPU path (Q4_K token_embd): stage the token id into the tiny pinned
         // host_tok_in and dequant its row on-GPU into `hidden` (no per-token CPU
@@ -3885,6 +3907,7 @@ pub const ForwardCuda = struct {
     /// (waitPending) so the ring is freed each token; bit-identical generation.
     pub fn prefillStep(self: *ForwardCuda, token: u32, pos: u32) !void {
         const ctx = self.ctx;
+        try self.settleSsmRollback();
         self.model.dequantEmbeddingRow(token, self.host_embed);
         buffer.upload(ctx, &self.hidden, std.mem.sliceAsBytes(self.host_embed));
         if (self.q4) |*state| {
@@ -3898,6 +3921,7 @@ pub const ForwardCuda = struct {
 
     pub fn prefillBatched(self: *ForwardCuda, tokens: []const u32) !u32 {
         if (tokens.len == 0 or tokens.len > self.max_ctx) return error.InvalidPromptLength;
+        try self.settleSsmRollback();
         self.slot_decode_q8_allowed = true;
         errdefer if (self.promptCacheSlot().*) |*cache| {
             cache.valid = false;
@@ -4394,6 +4418,9 @@ pub const ForwardCuda = struct {
 
         const conv_off = try a.alloc(u32, n_layers);
         errdefer a.free(conv_off);
+        const pending_layer = try a.alloc(bool, if (pp) n_layers else 0);
+        errdefer a.free(pending_layer);
+        @memset(pending_layer, false);
         const verify_logits = try buffer.createBuffer(self.ctx, @as(usize, mtp_max_verify) * d.vocab * f4);
         errdefer {
             var b = verify_logits;
@@ -4466,6 +4493,7 @@ pub const ForwardCuda = struct {
             .conv_rows = conv,
             .pp_prev = pp_prev,
             .pp_vec = pp_vec,
+            .pp_pending_layer = pending_layer,
             .conv_off_snapshot = conv_off,
             .verify_logits = verify_logits,
             .verify_argmax = verify_argmax,
@@ -4529,13 +4557,19 @@ pub const ForwardCuda = struct {
         state.pp_used = false;
         std.debug.assert(!pp or swap);
         std.debug.assert(!pp or committed < ssm_fused_max_tok);
-        var rb: ?command.CudaCommand = if (pp) try command.beginCommand(self.ctx) else null;
+        // The verify replayed any earlier rejection's rows in every layer.
+        try self.settleSsmRollback();
+        // The next verify replays the accepted rows inside its scan, which
+        // saves this launch per layer (ZINC_SSM_ROLLBACK_FOLD=0 replays here).
+        const fold = pp and ssmRollbackFoldOn();
+        if (fold) state.pp_pending = committed;
+        for (state.pp_pending_layer, 0..) |*pending, li| pending.* = fold and !self.layer_is_attn[li];
+        var rb: ?command.CudaCommand = if (pp and !fold) try command.beginCommand(self.ctx) else null;
         for (0..self.d.n_layers) |li| {
             if (self.layer_is_attn[li]) continue;
             self.conv_off[li] = (state.conv_off_snapshot[li] + committed) % (self.d.d_conv - 1);
-            if (rb) |*c| {
-                const rp = SsmRollbackPush{ .n_group = self.d.n_group, .n_tok = committed };
-                c.dispatch(&self.pipes.ssm_state_rollback, .{ self.d.n_group, 1, 1 }, .{ 512, 1, 1 }, &.{ &state.pp_prev[li], &self.ssm_state[li], &state.pp_vec[li] }, &rp, @sizeOf(SsmRollbackPush), 0);
+            if (pp) {
+                if (rb) |*c| self.rollbackDispatch(c, @intCast(li), committed);
                 std.mem.swap(CudaBuffer, &state.conv_rows[row][li], &self.ssm_conv_state[li]);
             } else if (cmd) |*c| {
                 const rec = CopyPush{ .N = self.d.ssm_state_len };
@@ -4549,6 +4583,38 @@ pub const ForwardCuda = struct {
         }
         if (cmd) |*c| c.commitAndWait();
         if (rb) |c| self.submit(c);
+    }
+
+    /// Replay the accepted rows of the last ping-pong verify of layer `li`
+    /// from pp_prev into the live state (ssm_state_rollback).
+    fn rollbackDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, li: u32, committed: u32) void {
+        const state = &self.mtp.?;
+        const rp = SsmRollbackPush{ .n_group = self.d.n_group, .n_tok = committed };
+        cmd.dispatch(&self.pipes.ssm_state_rollback, .{ self.d.n_group, 1, 1 }, .{ 512, 1, 1 }, &.{ &state.pp_prev[li], &self.ssm_state[li], &state.pp_vec[li] }, &rp, @sizeOf(SsmRollbackPush), 0);
+    }
+
+    /// Give the live recurrent state the rows a rejection kept (pp_pending),
+    /// for anything but the next verify's scan, which replays them itself.
+    /// Stream-ordered: returns after recording.
+    fn settleSsmRollback(self: *ForwardCuda) !void {
+        const state = if (self.mtp) |*m| m else return;
+        const committed = state.pp_pending;
+        if (committed == 0) return;
+        var cmd = try command.beginCommand(self.ctx);
+        for (state.pp_pending_layer, 0..) |*pending, li| {
+            if (pending.*) self.rollbackDispatch(&cmd, @intCast(li), committed);
+            pending.* = false;
+        }
+        self.submit(cmd);
+        state.pp_pending = 0;
+    }
+
+    /// Forget a replay the recurrent state no longer needs: it was zeroed
+    /// or overwritten as a whole.
+    fn dropSsmRollback(self: *ForwardCuda) void {
+        const state = if (self.mtp) |*m| m else return;
+        state.pp_pending = 0;
+        @memset(state.pp_pending_layer, false);
     }
 
     /// Run the appended NextN block over already-committed target tokens. The
@@ -4810,6 +4876,7 @@ pub const ForwardCuda = struct {
     /// Prime the draft head from the target prompt hidden rows left by
     /// prefillBatched. Initialization is charged to prefill, matching the reference runtime.
     pub fn mtpPrime(self: *ForwardCuda, prompt_tokens: []const u32) !bool {
+        try self.settleSsmRollback();
         const primed = (self.mtp_prefill_tokens == prompt_tokens.len and self.mtp != null and self.mtp.?.primed) or
             try self.mtpPrimeRange(prompt_tokens, 0);
         // The CLI and the server call this once per request, after prefill
@@ -5305,6 +5372,8 @@ pub const ForwardCuda = struct {
         const head = self.model.get("output.weight") orelse return error.MissingTensor;
 
         const long = T > q4_verify_btok_max_rows;
+        // A long verify snapshots the state and scans with prefill's kernels.
+        if (long) try self.settleSsmRollback();
         self.waitPending();
         @memcpy(m.conv_off_snapshot, self.conv_off[0..d.n_layers]);
         m.pp_used = false;
@@ -5327,6 +5396,8 @@ pub const ForwardCuda = struct {
         self.capture_spec_state = !long;
         // The tail below is stream-ordered behind the layers; its sync covers them.
         try self.prefillLayersBatched(tokens, pos, false);
+        // Every recurrent layer's scan replayed the last rejection's rows.
+        if (m.pp_pending > 0 and std.mem.indexOfScalar(bool, m.pp_pending_layer, true) == null) m.pp_pending = 0;
 
         const b = &self.batch.?;
         const sc = &st.batch.?;
@@ -5701,6 +5772,7 @@ pub const ForwardCuda = struct {
     /// serve engine so server-mode prefill gets the 5× batched-GEMM speedup
     /// instead of falling back to per-token decodeBatch (B=1).
     pub fn prefillBatchedSlot(self: *ForwardCuda, tokens: []const u32, slot: u32) !u32 {
+        try self.settleSsmRollback();
         if (self.q4 != null) {
             try self.useQ4Slot(slot);
             return self.prefillBatched(tokens);
@@ -6157,12 +6229,24 @@ pub const ForwardCuda = struct {
             };
             if (self.capture_spec_state and self.mtp.?.pp_prev.len > 0) {
                 const m = &self.mtp.?;
-                const bufs = [_]*const CudaBuffer{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &self.ssm_state[L], &b.z, &wnorm.gpu_buffer, &b.ssm_gn, &m.pp_prev[L], &m.pp_vec[L] } ++
-                    specHistoryRows(&m.conv_rows, L);
-                cmd.dispatch(&self.pipes.ssm_decode_fused_pp, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &bufs, &fp, @sizeOf(SsmDecodeFusedPush), 0);
-                // The scan wrote the state after the verify to pp_prev: it
-                // becomes the live state, and pp_prev keeps the one before.
-                std.mem.swap(CudaBuffer, &m.pp_prev[L], &self.ssm_state[L]);
+                if (m.pp_pending > 0 and m.pp_pending_layer[L]) {
+                    // The last verify's rejection is still to replay: the
+                    // scan replays it from pp_prev in place, then writes the
+                    // state after this verify over the live one, so the
+                    // buffers already hold their roles.
+                    m.pp_pending_layer[L] = false;
+                    const bufs = [_]*const CudaBuffer{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &m.pp_prev[L], &b.z, &wnorm.gpu_buffer, &b.ssm_gn, &self.ssm_state[L], &m.pp_vec[L] } ++
+                        specHistoryRows(&m.conv_rows, L);
+                    const rp = SsmReplayFusedPush{ .base = fp, .n_replay = m.pp_pending };
+                    cmd.dispatch(&self.pipes.ssm_decode_fused_pp_replay, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &bufs, &rp, @sizeOf(SsmReplayFusedPush), 0);
+                } else {
+                    const bufs = [_]*const CudaBuffer{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &self.ssm_state[L], &b.z, &wnorm.gpu_buffer, &b.ssm_gn, &m.pp_prev[L], &m.pp_vec[L] } ++
+                        specHistoryRows(&m.conv_rows, L);
+                    cmd.dispatch(&self.pipes.ssm_decode_fused_pp, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &bufs, &fp, @sizeOf(SsmDecodeFusedPush), 0);
+                    // The scan wrote the state after the verify to pp_prev: it
+                    // becomes the live state, and pp_prev keeps the one before.
+                    std.mem.swap(CudaBuffer, &m.pp_prev[L], &self.ssm_state[L]);
+                }
                 m.pp_used = true;
             } else if (self.capture_spec_state) {
                 const bufs = [_]*const CudaBuffer{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &self.ssm_state[L], &b.z, &wnorm.gpu_buffer, &b.ssm_gn } ++
@@ -7597,6 +7681,7 @@ pub const ForwardCuda = struct {
     }
 
     pub fn decodeBatch(self: *ForwardCuda, tokens: []const u32, positions: []const u32, slots: []const u32, out: []u32) !void {
+        try self.settleSsmRollback();
         // Per-token fallback can overwrite prefix KV from position zero: in
         // the one sequence, or in the slot that row decodes on.
         if (self.q4_slots) |s| {
@@ -9695,6 +9780,7 @@ pub const ForwardCuda = struct {
         self.waitPending(); // dump callers read hidden right after — make it sync
     }
     pub fn ssmLayerPub(self: *ForwardCuda, L: u32) !void {
+        try self.settleSsmRollback();
         try self.ssmLayer(L);
         self.waitPending();
     }
@@ -11225,6 +11311,14 @@ fn q4kBtokV2On() bool {
 /// ZINC_SSM_PINGPONG=0 keeps the history rows. Read when MTP state is set up.
 fn ssmPingPongOn() bool {
     return envFlag("ZINC_SSM_PINGPONG", true);
+}
+
+/// A rejected ping-pong verify leaves its replay to the next verify's scan
+/// (ssm_decode_fused_pp_replay) instead of an ssm_state_rollback launch per
+/// layer right away: the same bits, one launch and one state read and write
+/// fewer per layer. ZINC_SSM_ROLLBACK_FOLD=0 replays at once.
+fn ssmRollbackFoldOn() bool {
+    return envFlag("ZINC_SSM_ROLLBACK_FOLD", true);
 }
 
 /// A grouped Qwen4 verify's Q4_K down projection: dmmv_q4k_experts_down_grouped,

@@ -2748,7 +2748,7 @@ __device__ __forceinline__ void ssm_decode_fused_impl(
     const float* __restrict__ alpha, const float* __restrict__ beta, const unsigned char* __restrict__ ssm_a,
     float* __restrict__ state, const float* __restrict__ z, const float* __restrict__ norm_weight,
     float* __restrict__ out, float* const* conv_hist, float* const* state_hist, SsmDecodeFusedPush pc,
-    float* state_out = nullptr, float* __restrict__ vec = nullptr)
+    float* state_out = nullptr, float* __restrict__ vec = nullptr, unsigned n_replay = 0u)
 {
     constexpr unsigned D = 128u, RPL = 64u;
     __shared__ __align__(16) float qk[2u * D]; // normalized Q, then K
@@ -2797,6 +2797,31 @@ __device__ __forceinline__ void ssm_decode_fused_impl(
     for (unsigned r = 0; r < RPL; r += 4u) {
         const float4 v4 = *(const float4*)(srow + r);
         s[r] = v4.x; s[r + 1u] = v4.y; s[r + 2u] = v4.z; s[r + 3u] = v4.w;
+    }
+    if (MODE == 2 && n_replay != 0u) {
+        // ssm_state_rollback's replay of the previous verify's first n_replay
+        // tokens from the state before it, value for value, then that state
+        // (the one before this launch's tokens) back where it was read, for
+        // this launch's own rollback. Block g reads and writes only group g's
+        // vectors; the barrier puts every read before this launch's writes.
+        const unsigned head = g + hh * pc.n_group;
+        for (unsigned tok = 0; tok < n_replay; ++tok) {
+            const float* tv = vec + (size_t)tok * zinc_ssm_vec_stride(pc.n_group);
+            const float* kk = tv + g * D + sub * RPL;
+            const float d = tv[qk_dim + head * D + col], gg = tv[3u * qk_dim + head];
+#pragma unroll
+            for (unsigned r = 0; r < RPL; r += 4u) {
+                const float4 k4 = *(const float4*)(kk + r);
+                s[r] = fmaf(gg, s[r], k4.x * d);
+                s[r + 1u] = fmaf(gg, s[r + 1u], k4.y * d);
+                s[r + 2u] = fmaf(gg, s[r + 2u], k4.z * d);
+                s[r + 3u] = fmaf(gg, s[r + 3u], k4.w * d);
+            }
+        }
+#pragma unroll
+        for (unsigned r = 0; r < RPL; r += 4u)
+            *(float4*)(srow + r) = make_float4(s[r], s[r + 1u], s[r + 2u], s[r + 3u]);
+        __syncthreads();
     }
 
     for (unsigned tok = 0; tok < pc.n_tok; ++tok) {
@@ -3080,6 +3105,34 @@ extern "C" __global__ __launch_bounds__(512) void ssm_decode_fused_pp(
     else
         ssm_decode_fused_impl<2>(current_input, conv_kernel, conv_state, dt_bias, alpha, beta, ssm_a, state, z,
                                  norm_weight, out, conv_hist, nullptr, pc, state_out, vec);
+}
+
+// ssm_decode_fused_pp after the previous one's rejection, without the
+// ssm_state_rollback launch between them: `state` is still the state before
+// the previous launch and `vec` its vectors. The kernel first replays that
+// launch's first n_replay tokens, as ssm_state_rollback would, writes the
+// result back to `state` (the state before this launch, kept for its own
+// rollback), then runs ssm_decode_fused_pp from it, writing the state after
+// its tokens to state_out and its own vectors to vec. The same values as the
+// two launches, bit for bit; it reads the state once and writes it twice
+// where they read and wrote it twice each.
+struct SsmReplayFusedPush { SsmDecodeFusedPush base; unsigned n_replay; };
+extern "C" __global__ __launch_bounds__(512) void ssm_decode_fused_pp_replay(
+    const float* __restrict__ current_input, const unsigned char* __restrict__ conv_kernel,
+    float* __restrict__ conv_state, const unsigned char* __restrict__ dt_bias,
+    const float* __restrict__ alpha, const float* __restrict__ beta, const unsigned char* __restrict__ ssm_a,
+    float* __restrict__ state, const float* __restrict__ z, const float* __restrict__ norm_weight,
+    float* __restrict__ out, float* state_out, float* vec,
+    float* conv_hist0, float* conv_hist1, float* conv_hist2, float* conv_hist3, float* conv_hist4, float* conv_hist5, float* conv_hist6,
+    SsmReplayFusedPush rp)
+{
+    float* const conv_hist[7] = {conv_hist0, conv_hist1, conv_hist2, conv_hist3, conv_hist4, conv_hist5, conv_hist6};
+    if ((rp.base.gn_flags & 4u) != 0u)
+        ssm_decode_fused_impl<2, true>(current_input, conv_kernel, conv_state, dt_bias, alpha, beta, ssm_a, state, z,
+                                       norm_weight, out, conv_hist, nullptr, rp.base, state_out, vec, rp.n_replay);
+    else
+        ssm_decode_fused_impl<2>(current_input, conv_kernel, conv_state, dt_bias, alpha, beta, ssm_a, state, z,
+                                 norm_weight, out, conv_hist, nullptr, rp.base, state_out, vec, rp.n_replay);
 }
 
 // The recurrent state after the first n_tok tokens of an ssm_decode_fused_pp
