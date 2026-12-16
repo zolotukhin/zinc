@@ -234,17 +234,22 @@ static void check(Shape sh, int kernel_f16, int ab_f16, unsigned gn, unsigned ch
         same(v[REF].vec, v[CUR].vec, vec_words, "update vectors", k, vec + d.vec_len);
         same(v[REF].conv, v[CUR].conv, conv_words, "conv ring", k, NULL);
         for (int i = 0; i < HIST; i++) same(v[REF].hist[i], v[CUR].hist[i], conv_words, "conv history row", k, NULL);
-        same(v[REF].live, v[CUR].live, state_words, "state after the verify", k, NULL);
-        same(v[REF].prev, v[CUR].prev, state_words, "state before the verify", k, NULL);
+        // The states only: after a replay this tree's live and prev began as
+        // the other host array than the reference's (it skips a swap), so
+        // their guards differ by design. Each guard is checked on its own below.
+        same(v[REF].live, v[CUR].live, d.state_len, "state after the verify", k, NULL);
+        same(v[REF].prev, v[CUR].prev, d.state_len, "state before the verify", k, NULL);
         {
             uint32_t *g = host(state_words * 4);
-            cuda_download(ctx[REF], v[REF].live, g, state_words * 4);
-            const int ok = !memcmp(g + d.state_len, state_guard, GUARD * 4) || !memcmp(g + d.state_len, other_guard, GUARD * 4);
-            cuda_download(ctx[REF], v[REF].prev, g, state_words * 4);
-            if (!ok || (memcmp(g + d.state_len, state_guard, GUARD * 4) && memcmp(g + d.state_len, other_guard, GUARD * 4))) {
-                fprintf(stderr, "FAIL: a state guard region was written after verify %u\n", k);
-                exit(1);
-            }
+            for (int s = 0; s < 2; s++)
+                for (int b = 0; b < 2; b++) {
+                    cuda_download(ctx[s], b ? v[s].prev : v[s].live, g, state_words * 4);
+                    if (memcmp(g + d.state_len, state_guard, GUARD * 4) && memcmp(g + d.state_len, other_guard, GUARD * 4)) {
+                        fprintf(stderr, "FAIL: a state guard region was written after verify %u (%s, %s)\n", k, s == REF ? "reference" : "this tree",
+                                b ? "state before" : "state after");
+                        exit(1);
+                    }
+                }
             free(g);
         }
         g_verifies++;
