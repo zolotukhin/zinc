@@ -265,13 +265,17 @@ and [GitHub Releases](https://github.com/zolotukhin/zinc/releases).
 - **One backend per binary.** There is no runtime switch or automatic
   fallback between HIP/ROCm and Vulkan.
 - **Vulkan:** install the Vulkan archive explicitly. Use it on Intel; on AMD
-  it is the legacy path. 0.5.0's was not checked on Intel hardware; to stay on
-  the latest Intel-qualified release, use `ZINC_VERSION=v0.4.0`.
+  it is the legacy path.
 
   ```bash
   ZINC_VERSION=v0.5.0 ZINC_BACKEND=vulkan bash install.sh
   zinc --check
   ```
+
+  0.5.0's was not checked on Intel hardware. For 0.4.0, the latest
+  Intel-qualified release, run
+  [0.4.0's installer](https://github.com/zolotukhin/zinc/releases/download/v0.4.0/install.sh)
+  with `ZINC_VERSION=v0.4.0 ZINC_BACKEND=vulkan`.
 
 - **Catalog coverage:** catalog models are tested on 16 GB and 32 GB RDNA4
   cards. On RDNA3 and smaller cards `zinc model list` is empty: use

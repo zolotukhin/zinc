@@ -48,12 +48,16 @@ ZINC_VERSION=v0.5.0 ZINC_BACKEND=rocm bash install.sh
 ```
 
 For **Intel Arc**, select the **Vulkan** archive. On AMD it is the legacy
-path. To stay on the latest release qualified on Intel hardware, use
-`ZINC_VERSION=v0.4.0` instead:
+path.
 
 ```bash
 ZINC_VERSION=v0.5.0 ZINC_BACKEND=vulkan bash install.sh
 ```
+
+0.5.0's Vulkan archive was qualified on the R9700, not on Intel hardware. To
+install 0.4.0, the latest release qualified on the Intel Arc Pro B70, download
+[its installer](https://github.com/zolotukhin/zinc/releases/download/v0.4.0/install.sh)
+and run it with `ZINC_VERSION=v0.4.0 ZINC_BACKEND=vulkan`.
 
 Then make the command available in this shell:
 
