@@ -1535,7 +1535,8 @@ struct RouterTopkPush { unsigned n_experts, K, k, group_t; };
 // Four consecutive router weights from k as floats: F32, or BF16 widened
 // exactly (moe_router_topk_bf16 reads a BF16 copy made only when every F32
 // value is a BF16 value, so the floats, and every product and sum after
-// them, are the same).
+// them, are the same). The BF16 halves are packed little-endian: weight k
+// is the low half of q.x.
 __device__ __forceinline__ float4 zinc_router_w4(const float* wr, unsigned k) { return *(const float4*)(wr + k); }
 __device__ __forceinline__ float4 zinc_router_w4(const unsigned short* wr, unsigned k) {
     const uint2 q = *(const uint2*)(wr + k);
@@ -1638,7 +1639,9 @@ extern "C" __global__ __launch_bounds__(128) void moe_router_topk_bf16(const uns
 
 // dst = the high halves of the F32 words in src (their BF16 values), n words;
 // flag[0] |= 1 if any word has a nonzero low half, when the copy is not exact
-// and must not be used. grid-stride, block = 256.
+// and must not be used. grid-stride, block = 256. One flag serves every
+// router's launch: they share nothing else (each writes its own dst) and
+// only ever OR into it atomically.
 struct Bf16ExactPush { unsigned n; };
 extern "C" __global__ void f32_to_bf16_exact(const unsigned* src, unsigned short* dst, unsigned* flag, Bf16ExactPush pc) {
     bool inexact = false;

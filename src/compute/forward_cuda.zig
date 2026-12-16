@@ -6819,6 +6819,12 @@ pub const ForwardCuda = struct {
     /// BF16 on the GPU, kept only if no value had a nonzero low half (one flag
     /// read back for all of them), so moe_router_topk_bf16 multiplies the same
     /// floats. Qwen4's routers are BF16 values stored as F32.
+    /// The copy is exact or unused by construction (the flag), and the
+    /// BF16 kernel's floats are then the F32 kernel's; both run only on the
+    /// GPU, so the end-to-end check is the token and logits-hash comparison
+    /// against ZINC_ROUTER_BF16=0 on the hardware, not a unit test.
+    /// Layers without a copy keep a zeroed entry (null handle: freeBuffer
+    /// skips it, routerTopkDispatch reads the F32 router).
     fn initRouter16(self: *ForwardCuda) !void {
         const d = self.d;
         const ctx = self.ctx;
@@ -6852,9 +6858,9 @@ pub const ForwardCuda = struct {
         }
         cmd.commitAndWait();
         try self.checkExecution();
+        if (copies == 0) return;
         var inexact: u32 = 0;
         buffer.download(ctx, &flag, std.mem.asBytes(&inexact));
-        if (copies == 0) return;
         if (inexact != 0) {
             log.info("router: an F32 router holds values BF16 cannot; keeping the F32 routers", .{});
             return;
