@@ -167,7 +167,13 @@ const Pipes = struct {
     qsa_score_wmma_k8: CudaPipeline,
     qsa_score_lanes: CudaPipeline,
     qsa_tile_list: CudaPipeline,
+    /// The same lists built a 32-block word at a time (see qsa_tile_words).
+    qsa_tile_list_words: CudaPipeline,
     qsa_attention: CudaPipeline,
+    /// qsa_attention with its gathers pipelined (pipe) and its waves skipping
+    /// the steps none of their tokens sees (skip); see qsa_attn.
+    qsa_attention_pipe: CudaPipeline,
+    qsa_attention_skip: CudaPipeline,
     qsa_stage_kv: CudaPipeline,
 };
 
@@ -456,6 +462,13 @@ pub const State = struct {
     /// A decode token's QSA selection runs inside its Q, K and V launch
     /// (ZINC_QKV_SELECT=0 keeps it after them).
     qkv_select: bool,
+    /// Prefill's sparse-attention tile lists from whole mask words
+    /// (ZINC_QSA_TILE_WORDS=0 builds them a block at a time). Same lists.
+    qsa_tile_words: bool,
+    /// Prefill's sparse attention: gathers pipelined and per-wave step skips
+    /// (skip, the default), pipelined only (ZINC_QSA_WAVE_SKIP=0), or neither
+    /// (ZINC_QSA_ATTN_PIPE=0). All three give the same result, bit for bit.
+    qsa_attn: enum { plain, pipe, skip },
     qsa: ?Qsa,
 
     /// Compile the Qwen4 kernels and allocate the decode buffers through `guard`,
@@ -514,7 +527,10 @@ pub const State = struct {
             .qsa_score_wmma_k8 = try guard.createPipeline(src, "qwen4_qsa_score_wmma_k8"),
             .qsa_score_lanes = try guard.createPipeline(src, "qwen4_qsa_score_lanes"),
             .qsa_tile_list = try guard.createPipeline(src, "qwen4_qsa_tile_list"),
+            .qsa_tile_list_words = try guard.createPipeline(src, "qwen4_qsa_tile_list_words"),
             .qsa_attention = try guard.createPipeline(src, if (!qsa_direct) "qwen4_qsa_attention" else if (kv_q8) "qwen4_qsa_attention_q8kv" else "qwen4_qsa_attention_f32kv"),
+            .qsa_attention_pipe = try guard.createPipeline(src, if (!qsa_direct) "qwen4_qsa_attention_pipe" else if (kv_q8) "qwen4_qsa_attention_q8kv_pipe" else "qwen4_qsa_attention_f32kv_pipe"),
+            .qsa_attention_skip = try guard.createPipeline(src, if (!qsa_direct) "qwen4_qsa_attention_skip" else if (kv_q8) "qwen4_qsa_attention_q8kv_skip" else "qwen4_qsa_attention_f32kv_skip"),
             .qsa_stage_kv = try guard.createPipeline(src, if (kv_q8) "qwen4_qsa_stage_kv_q8kv" else "qwen4_qsa_stage_kv"),
         };
         const all_layers = model.config.n_layers + model.config.n_nextn_layers;
@@ -591,6 +607,8 @@ pub const State = struct {
             .fused_combine = envOn("ZINC_QWEN4_FUSED_COMBINE"),
             .fused_prologue = envOn("ZINC_QSA_PROLOGUE"),
             .qkv_select = envOn("ZINC_QKV_SELECT"),
+            .qsa_tile_words = envOn("ZINC_QSA_TILE_WORDS"),
+            .qsa_attn = if (!envOn("ZINC_QSA_ATTN_PIPE")) .plain else if (!envOn("ZINC_QSA_WAVE_SKIP")) .pipe else .skip,
             .qsa = qsa,
         };
     }
@@ -942,7 +960,9 @@ pub const State = struct {
             qsa.stage_k = k;
         }
         const tiles: usize = ceilDiv(T, 16);
-        var list = try buffer.createBuffer(ctx, tiles * qsa.max_blocks * @sizeOf(u32));
+        // The attention reads a step's 8 entries at once, up to 7 past the
+        // last tile's count (zinc_qsa_entries): 8 words of slack.
+        var list = try buffer.createBuffer(ctx, (tiles * qsa.max_blocks + 8) * @sizeOf(u32));
         errdefer buffer.freeBuffer(&list);
         qsa.tile_count = try buffer.createBuffer(ctx, tiles * @sizeOf(u32));
         qsa.tile_list = list;
@@ -969,10 +989,16 @@ pub const State = struct {
             cmd.dispatch(&self.pipes.qsa_stage_kv, .{ ceilDiv(sp.blocks * sp.kv_heads * 128, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ k, v, &qsa.stage_k, &qsa.stage_v }, &sp, @sizeOf(QsaStagePush), 0);
         }
         const lp = QsaTileListPush{ .T = T, .base = base, .kpool = qsa.kpool, .n_top = qsa.n_top, .words = qsa.words, .stride = qsa.max_blocks, .use_mask = @intFromBool(masked) };
-        cmd.dispatch(&self.pipes.qsa_tile_list, .{ tiles, 1, 1 }, .{ 256, 1, 1 }, &.{ &qsa.mask, &qsa.tile_list, &qsa.tile_count }, &lp, @sizeOf(QsaTileListPush), 0);
+        const list_pipe = if (self.qsa_tile_words) &self.pipes.qsa_tile_list_words else &self.pipes.qsa_tile_list;
+        cmd.dispatch(list_pipe, .{ tiles, 1, 1 }, .{ 256, 1, 1 }, &.{ &qsa.mask, &qsa.tile_list, &qsa.tile_count }, &lp, @sizeOf(QsaTileListPush), 0);
         const ap = QsaAttnPush{ .T = T, .base = base, .heads = shape.n_head, .kv_heads = shape.n_kv_head, .stride = qsa.max_blocks, .scale = shape.scale_bits, .sink = shape.sink_offset };
         const kv: [2]*const CudaBuffer = if (qsa.direct) .{ k, v } else .{ &qsa.stage_k, &qsa.stage_v };
-        cmd.dispatch(&self.pipes.qsa_attention, .{ tiles, shape.n_kv_head, 1 }, .{ 256, 1, 1 }, &.{ q, kv[0], kv[1], &qsa.tile_list, &qsa.tile_count, sinks, out }, &ap, @sizeOf(QsaAttnPush), 0);
+        const attn_pipe = switch (self.qsa_attn) {
+            .plain => &self.pipes.qsa_attention,
+            .pipe => &self.pipes.qsa_attention_pipe,
+            .skip => &self.pipes.qsa_attention_skip,
+        };
+        cmd.dispatch(attn_pipe, .{ tiles, shape.n_kv_head, 1 }, .{ 256, 1, 1 }, &.{ q, kv[0], kv[1], &qsa.tile_list, &qsa.tile_count, sinks, out }, &ap, @sizeOf(QsaAttnPush), 0);
         return true;
     }
 
