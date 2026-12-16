@@ -1992,7 +1992,8 @@ pub const ForwardCuda = struct {
     /// The same for the 2..5 token rows of a Qwen4 MTP verify
     /// (qwen4_hc_norm_down_up_tok<B>_*); ZINC_HC_NORM_DOWN_UP_TOK=0 keeps
     /// the combine, down projection and up mix apart. ROCm only. Read once
-    /// at init.
+    /// at init. Its own switch, apart from ZINC_HC_DOWN_UP's one-token
+    /// launches, so a verify's launch can be measured or turned off alone.
     use_hc_norm_down_up_tok: bool = false,
     /// Set while q4MtpVerify records its layers: the batch scratch's next
     /// recording after a block combine is the next mixer's, so the combine
@@ -6286,6 +6287,9 @@ pub const ForwardCuda = struct {
         std.debug.assert(T >= 2 and T <= 8);
         const blocks4 = (mp.rows[0] + mp.rows[1] + mp.rows[2] + mp.rows[3]) / 4;
         const lds = T == 8 and self.use_btok_lds;
+        // The record is used here or nowhere: a launch that does not take it
+        // below is recorded in order, after the producer launch, and a record
+        // left behind must not pair with a later launch.
         const live = self.chain_live;
         self.chain_live = null;
         if (comptime is_rocm) if (live) |l| if (l.cmd == @as(?*anyopaque, @ptrCast(cmd.handle)) and l.count == cmd.dispatch_count and l.out == x and !self.capturing and !lds and T <= 5 and qwen4_cuda.btokTrOn()) {

@@ -20226,7 +20226,10 @@ __device__ __forceinline__ void zinc_up_mix_tok_after(const unsigned char* w, fl
 }
 // grid = 4 * B + p_blocks + ceil(n/8), block = 256, hc = 4. Push as
 // qwen4_hc_norm_down_up_*'s: with `signal` the up mix blocks also count
-// themselves done once they have written `mixed`.
+// themselves done once they have written `mixed`. Roles go by ticket
+// (zinc_chain_ticket), not by block index, so the launch needs no block
+// order from the device: a block waits only on lower tickets, which blocks
+// already running have drawn.
 template<int B, bool Q8>
 __device__ __forceinline__ void zinc_hc_norm_down_up_tok(float* res, const float* hid, float* lo, const float* wn, float* xn, half* xn16,
                                                          const unsigned char* wd, const unsigned char* wu, float* mixed, float* acc,
