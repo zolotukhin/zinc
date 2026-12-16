@@ -38,6 +38,14 @@ const HcLoF16Push = extern struct { hc: u32, rank: u32, stride: u32, parts: u32,
 const PlePush = extern struct { n: u32, hc: u32, T: u32, kern: u32, dil: u32, eps: f32, w_f16: u32 = 0 };
 const CountPush = extern struct { n: u32 };
 const UpMixPush = extern struct { n: u32, hc: u32, rank: u32, stride: u32, wtype: u32 };
+/// Byte-matches `Qwen4DownUpPush` in kernels.cu.
+const DownUpPush = extern struct { d: MatvecPush, u: UpMixPush, p_blocks: u32, ticket_base: u32, done_target: u32, signal: u32 };
+/// Byte-matches `Qwen4NormDownUpPush` in kernels.cu.
+const NormDownUpPush = extern struct { c: HcPush, d: MatvecPush, u: UpMixPush, p_blocks: u32, ticket_base: u32, norm_target: u32, done_target: u32, signal: u32 };
+/// A one-token combine that combineDispatch left for the next mixer's launch
+/// (qwen4_hc_norm_down_up_*): the block output, the combine's push (the
+/// inject values' stride) and the mixer whose norm it applies.
+const PendingCombine = struct { next: MixerRef, hidden: *const CudaBuffer, push: HcPush };
 const HcUpMixWmmaPush = extern struct { n: u32, T: u32, rank: u32, act_off: u32 = 0, x16_mode: u32 = 0, x16_lo: u32 = 0, acc_zero: u32 = 1 };
 const QsaKeyPush = extern struct { dim: u32, base: u32, T: u32, g0: u32, kpool: u32, rope_half: u32, eps: f32 };
 const QsaQPush = extern struct { dim: u32, base: u32, rope_half: u32, eps: f32 };
@@ -145,6 +153,13 @@ const Pipes = struct {
     hc_up_mix_tok: [7]CudaPipeline,
     hc_up_mix_wmma: CudaPipeline,
     hc_up_mix_wmma_q8: CudaPipeline,
+    /// A one-token mixer's down projection and up mix in one launch (ROCm).
+    hc_down_up_q8: CudaPipeline,
+    hc_down_up_bf16: CudaPipeline,
+    /// The block combine and the next mixer's norm, down projection and up
+    /// mix in one launch (ROCm, one token).
+    hc_norm_down_up_q8: CudaPipeline,
+    hc_norm_down_up_bf16: CudaPipeline,
     hc_combine_norm: CudaPipeline,
     qsa_store: CudaPipeline,
     qsa_pool: CudaPipeline,
@@ -394,6 +409,9 @@ pub const Scratch = struct {
     last: ?MixerRef = null,
     /// Set by a fused combine: `xn` already holds this mixer's normalized input.
     xn_for: ?MixerRef = null,
+    /// A combine not yet recorded: the mixer `next` runs it in its own launch
+    /// (see State.combineDispatch). `xn_for` names that mixer meanwhile.
+    pending: ?PendingCombine = null,
     /// The last grouped norm also wrote `xn` to the forward pass's F16
     /// activation buffer.
     xn16: bool = false,
@@ -515,6 +533,10 @@ pub const State = struct {
             },
             .hc_up_mix_wmma = try guard.createPipeline(src, "qwen4_hc_up_mix_wmma"),
             .hc_up_mix_wmma_q8 = try guard.createPipeline(src, "qwen4_hc_up_mix_wmma_q8"),
+            .hc_down_up_q8 = try guard.createPipeline(src, "qwen4_hc_down_up_q8"),
+            .hc_down_up_bf16 = try guard.createPipeline(src, "qwen4_hc_down_up_bf16"),
+            .hc_norm_down_up_q8 = try guard.createPipeline(src, "qwen4_hc_norm_down_up_q8"),
+            .hc_norm_down_up_bf16 = try guard.createPipeline(src, "qwen4_hc_norm_down_up_bf16"),
             .hc_combine_norm = try guard.createPipeline(src, "qwen4_hc_combine_norm"),
             .qsa_store = try guard.createPipeline(src, "qwen4_qsa_store_keys"),
             .qsa_pool = try guard.createPipeline(src, "qwen4_qsa_pool"),
@@ -1111,6 +1133,7 @@ pub const State = struct {
 
     /// Copy each token's embedding in `x` into all of its residual streams.
     pub fn initDispatch(self: *const State, cmd: *command.CudaCommand, sc: *Scratch, T: u32, x: *const CudaBuffer) void {
+        self.flushCombine(cmd, sc);
         sc.last = null;
         sc.xn_for = null;
         sc.xn16 = false;
@@ -1123,6 +1146,13 @@ pub const State = struct {
     /// inputs to `out`. Layer mixers also clear `acc`, where the block then
     /// accumulates its output.
     pub fn mixDispatch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, sc: *Scratch, T: u32, L: u32, mixer: Mixer, out: *const CudaBuffer, acc: *const CudaBuffer) void {
+        // A combine left for this mixer runs in its launch below; one left
+        // for another mixer (not expected) is recorded first.
+        const pending: ?PendingCombine = if (sc.pending) |p| if (T == 1 and p.next.L == L and p.next.mixer == mixer) p else blk: {
+            self.flushCombine(cmd, sc);
+            break :blk null;
+        } else null;
+        sc.pending = null;
         const tensors = self.mixerTensors(L, mixer);
         const hn = self.layout.hc * self.n;
         const rank = self.layout.hc_rank;
@@ -1166,6 +1196,13 @@ pub const State = struct {
         const act_off: u32 = if (x16_mode != 0) 2 * T * self.n else 0;
         fwd.act16_pre = null;
         fwd.act_q8_pre = 0;
+        if (T == 1 and self.fusedDownUp(fwd, cmd, sc, pending, tensors, stride, mixer, out, acc, &sc.xn, &sc.lo)) {
+            fwd.splitk_defer = false;
+            fwd.splitk_parts = 0;
+            fwd.splitk_scratch = null;
+            fwd.act16_ready = false;
+            return;
+        }
         fwd.splitk_defer = lo16;
         fwd.splitk_parts = 0;
         fwd.projDispatch(cmd, tensors.down, &sc.xn, &sc.lo, stride, hn, T);
@@ -1230,6 +1267,92 @@ pub const State = struct {
         cmd.dispatch(&self.pipes.hc_mix, .{ ceilDiv(self.n, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &sc.xn, &sc.gate, out, acc }, &push, @sizeOf(HcPush), 0);
     }
 
+    /// A one-token mixer's down projection and up mix in one launch
+    /// (ZINC_HC_DOWN_UP, ROCm; qwen4_hc_down_up_* in kernels.cu), with the
+    /// block combine and this mixer's norm that combineDispatch left
+    /// `pending` in front (ZINC_HC_NORM_DOWN_UP, qwen4_hc_norm_down_up_*).
+    /// The blocks take their roles in the order they start and wait for the
+    /// roles before them (zinc_chain_ticket, zinc_chain_wait); each output
+    /// word is the ordered launches': the same arithmetic on the same
+    /// inputs. Returns false, recording nothing but a pending combine, when
+    /// downUpFusible does not hold.
+    fn fusedDownUp(self: *const State, fwd: anytype, cmd: *command.CudaCommand, sc: *Scratch, pending: ?PendingCombine, tensors: MixerTensors, stride: u32, mixer: Mixer, out: *const CudaBuffer, acc: *const CudaBuffer, xn: *const CudaBuffer, lo: *const CudaBuffer) bool {
+        if (comptime !is_rocm) return false;
+        if (!self.downUpFusible(fwd, tensors)) {
+            // combineDispatch checked the same; record the combine anyway.
+            if (pending != null) {
+                sc.pending = pending;
+                self.flushCombine(cmd, sc);
+            }
+            return false;
+        }
+        const hn = self.layout.hc * self.n;
+        const wtype: u32 = if (tensors.up.info.type_ == .bf16) 1 else 0;
+        const um = UpMixPush{ .n = self.n, .hc = 4, .rank = 256, .stride = stride, .wtype = wtype };
+        // A token mixer's up mix blocks also count themselves done, so the
+        // layer's input projections can launch beside them
+        // (ForwardCuda.multi4Dispatch). Counted whether or not they do.
+        const signal = mixer == .attn and fwd.use_early_in_proj;
+        if (pending) |p| {
+            // The combine, the norm, the down projection and the up mix in one
+            // launch (qwen4_hc_norm_down_up_*): hc norm blocks, then the
+            // projection's, then the up mix's.
+            const q8 = tensors.down.info.type_ == .q8_0;
+            const p_blocks = if (q8) ceilDiv(stride, 4) else stride;
+            const grid = 4 + p_blocks + ceilDiv(self.n, 8);
+            const ticket_base = fwd.chainTickets(grid);
+            const norm_target = fwd.chainTarget(4);
+            const push = NormDownUpPush{ .c = p.push, .d = .{ .M = stride, .K = hn }, .u = um, .p_blocks = p_blocks, .ticket_base = ticket_base, .norm_target = norm_target, .done_target = fwd.chainTarget(p_blocks), .signal = @intFromBool(signal) };
+            cmd.dispatch(if (q8) &self.pipes.hc_norm_down_up_q8 else &self.pipes.hc_norm_down_up_bf16, .{ grid, 1, 1 }, .{ 256, 1, 1 }, &.{ &sc.res, p.hidden, lo, &tensors.norm.gpu_buffer, xn, &tensors.down.gpu_buffer, &tensors.up.gpu_buffer, out, acc, &fwd.chain_buf }, &push, @sizeOf(NormDownUpPush), 0);
+            if (signal) self.liveUpMix(fwd, cmd, out);
+            return true;
+        }
+        // One launch (qwen4_hc_down_up_*): its first blocks to start are the
+        // projection's (four Q8_0 rows or one BF16 row each), the rest the up
+        // mix's, which wait for them.
+        const q8 = tensors.down.info.type_ == .q8_0;
+        const pipe = if (q8) &self.pipes.hc_down_up_q8 else &self.pipes.hc_down_up_bf16;
+        const p_blocks = if (q8) ceilDiv(stride, 4) else stride;
+        const grid = p_blocks + ceilDiv(self.n, 8);
+        const push = DownUpPush{ .d = .{ .M = stride, .K = hn }, .u = um, .p_blocks = p_blocks, .ticket_base = fwd.chainTickets(grid), .done_target = fwd.chainTarget(p_blocks), .signal = @intFromBool(signal) };
+        cmd.dispatch(pipe, .{ grid, 1, 1 }, .{ 256, 1, 1 }, &.{ &tensors.down.gpu_buffer, xn, lo, &tensors.up.gpu_buffer, out, acc, &fwd.chain_buf }, &push, @sizeOf(DownUpPush), 0);
+        if (signal) self.liveUpMix(fwd, cmd, out);
+        return true;
+    }
+
+    /// After a down/up launch with `signal`: its ceil(n/8) up mix blocks
+    /// count themselves done once they have written `out`, and the next
+    /// dispatch on `cmd` may wait for them (ForwardCuda.chain_live).
+    fn liveUpMix(self: *const State, fwd: anytype, cmd: *command.CudaCommand, out: *const CudaBuffer) void {
+        _ = fwd.chainTarget(ceilDiv(self.n, 8));
+        fwd.chain_live = .{ .cmd = @ptrCast(cmd.handle), .count = cmd.dispatch_count, .out = out };
+    }
+
+    /// Whether a one-token mixer's down projection and up mix can run as one
+    /// launch with ticket roles (fusedDownUp): ROCm, not under capture (a
+    /// replayed launch would count again and the host's running totals,
+    /// chainTarget and chainTickets, would fall behind the device's), hc 4,
+    /// rank 256, Q8_0 or BF16 up weights, and a down projection that
+    /// dmmvDispatch would run as dmmv_q8_0_dw or dmmv_bf16.
+    fn downUpFusible(self: *const State, fwd: anytype, tensors: MixerTensors) bool {
+        if (!is_rocm or !fwd.use_hc_down_up or fwd.capturing or !self.fused_up_mix or self.layout.hc != 4 or self.layout.hc_rank != 256) return false;
+        if (tensors.up.info.type_ != .q8_0 and tensors.up.info.type_ != .bf16) return false;
+        return switch (tensors.down.info.type_) {
+            .q8_0 => fwd.use_q8_dw and (self.layout.hc * self.n) % 64 == 0,
+            .bf16 => true,
+            else => false,
+        };
+    }
+
+    /// Record a combine that combineDispatch left pending on `sc`, as it
+    /// would have recorded it (qwen4_hc_combine_norm).
+    pub fn flushCombine(self: *const State, cmd: *command.CudaCommand, sc: *Scratch) void {
+        const p = sc.pending orelse return;
+        sc.pending = null;
+        const tensors = self.mixerTensors(p.next.L, p.next.mixer);
+        cmd.dispatch(&self.pipes.hc_combine_norm, .{ self.layout.hc, 1, 1 }, .{ hc_norm_threads, 1, 1 }, &.{ &sc.res, p.hidden, &sc.lo, &tensors.norm.gpu_buffer, &sc.xn, &sc.xn, &sc.rinv }, &p.push, @sizeOf(HcPush), 0);
+    }
+
     /// Add the block output of `T` tokens, accumulated in `hidden`, into every
     /// residual stream, weighted by the inject values of the mixer that fed the
     /// block. When the next mixer is known and nothing else writes the streams
@@ -1243,11 +1366,25 @@ pub const State = struct {
             .head, .nextn_head => null,
         } else null;
         sc.last = null;
+        self.flushCombine(cmd, sc);
         var push = self.hcPush(self.layout.hc_rank + self.layout.hc);
         if (next) |nx| {
             const tensors = self.mixerTensors(nx.L, nx.mixer);
             const half = fwd.halfActivations(T);
             push.f16_out = self.normOut(half != null, self.upMixWmma(fwd, T, tensors, push.stride));
+            // One token whose next mixer runs its down projection and up mix
+            // in one launch: that launch runs this combine and norm too
+            // (ZINC_HC_NORM_DOWN_UP). Only on the one-token scratch, whose
+            // next recording is that mixer's (the decode layer loop; PLE
+            // layers have no fused combine); mixDispatch and initDispatch
+            // record a combine left for another mixer.
+            if (T == 1 and @intFromPtr(sc) == @intFromPtr(&self.one) and fwd.use_hc_norm_down_up and push.f16_out == 0 and self.downUpFusible(fwd, tensors)) {
+                sc.pending = .{ .next = nx, .hidden = hidden, .push = push };
+                sc.xn_for = nx;
+                sc.xn16 = false;
+                sc.xn32 = true;
+                return;
+            }
             cmd.dispatch(&self.pipes.hc_combine_norm, .{ self.layout.hc, T, 1 }, .{ hc_norm_threads, 1, 1 }, &.{ &sc.res, hidden, &sc.lo, &tensors.norm.gpu_buffer, &sc.xn, half orelse &sc.xn, &sc.rinv }, &push, @sizeOf(HcPush), 0);
             sc.xn_for = nx;
             sc.xn16 = half != null;
@@ -1297,6 +1434,7 @@ pub const State = struct {
     /// Forget which mixer's norm `sc` holds, for a caller that writes the
     /// residual streams itself (the MTP block's input projection).
     pub fn resetScratch(sc: *Scratch) void {
+        sc.pending = null;
         sc.last = null;
         sc.xn_for = null;
         sc.xn16 = false;
