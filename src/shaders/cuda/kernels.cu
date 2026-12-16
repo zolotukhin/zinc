@@ -20302,6 +20302,59 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_tile_list(const unsi
     if (tid == 0u) counts[blockIdx.x] = running;
 }
 
+// qwen4_qsa_tile_list's lists from whole 32-block words (the default;
+// ZINC_QSA_TILE_WORDS=0 for qwen4_qsa_tile_list): a thread takes a word, forms
+// each of the tile's tokens' visible blocks in it as a mask (the selection's
+// word, its incomplete tail and the causal limit), and writes the union's
+// blocks with their token bits. The same entries in the same order, with one
+// block scan per 256 words in place of one per 256 blocks.
+// grid = (ceil(T / 16)), block = 256.
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_tile_list_words(const unsigned* __restrict__ mask, unsigned* __restrict__ list,
+                                                                            unsigned* __restrict__ counts, QsaTileListPush pc) {
+    __shared__ unsigned scan[256];
+    const unsigned tid = threadIdx.x, t0 = blockIdx.x * 16u;
+    const unsigned tn = min(16u, pc.T - t0);
+    const unsigned end = (pc.base + t0 + tn - 1u) / pc.kpool + 1u;
+    const unsigned nwords = (end + 31u) >> 5;
+    unsigned* out = list + (size_t)blockIdx.x * pc.stride;
+    unsigned running = 0u;
+    for (unsigned w0 = 0u; w0 < nwords; w0 += 256u) {
+        const unsigned w = w0 + tid, lo = w * 32u;
+        unsigned vis[16];
+        unsigned any = 0u;
+#pragma unroll
+        for (unsigned j = 0; j < 16u; ++j) {
+            unsigned v = 0u;
+            if (w < nwords && j < tn) {
+                const unsigned position = pc.base + t0 + j;
+                const unsigned lim = position / pc.kpool, nv = (position + 1u) / pc.kpool;
+                // Blocks up to lim start at or before the token (causal).
+                v = lim >= lo + 31u ? 0xFFFFFFFFu : lim < lo ? 0u : 0xFFFFFFFFu >> (31u - (lim - lo));
+                if (pc.use_mask && nv > pc.n_top) {
+                    // Complete blocks (below nv) as selected; the tail always.
+                    const unsigned tail = nv <= lo ? 0xFFFFFFFFu : nv >= lo + 32u ? 0u : 0xFFFFFFFFu << (nv - lo);
+                    const unsigned m = lo < nv ? mask[(size_t)(t0 + j) * pc.words + w] : 0u;
+                    v &= (m & ~tail) | tail;
+                }
+            }
+            vis[j] = v;
+            any |= v;
+        }
+        unsigned total;
+        unsigned o = running + zinc_qsa_scan(__popc(any), scan, total);
+        while (any != 0u) {
+            const unsigned b = __ffs(any) - 1u;
+            any &= any - 1u;
+            unsigned bits = 0u;
+#pragma unroll
+            for (unsigned j = 0; j < 16u; ++j) bits |= ((vis[j] >> b) & 1u) << j;
+            out[o++] = (lo + b) | (bits << 16);
+        }
+        running += total;
+    }
+    if (tid == 0u) counts[blockIdx.x] = running;
+}
+
 // F16 staging of a layer's F32 cache for qwen4_qsa_attention, blocks [0, blocks):
 // k16 keeps the cache layout [positions, kv_heads * 256]; vb holds each block's
 // values transposed, [blocks, kv_heads, 256 dims, 4 keys], so one 16-byte load
@@ -20404,7 +20457,26 @@ template <typename Kv> struct ZincQsaDirect {
         return (zinc_qsa_h8){ k0.x, k1.x, k2.x, k3.x, k0.y, k1.y, k2.y, k3.y };
     }
 };
-template <typename Src>
+// A QSA attention step's eight tile-list entries, the same for the whole
+// block: eight consecutive words at a uniform address, one scalar load. The
+// caller zeroes those past count (no block) when it uses them, a step later;
+// the list buffer has 8 words of slack past the last tile's stride
+// (allocSparse), so the read stays inside it.
+__device__ __forceinline__ void zinc_qsa_entries(const unsigned* __restrict__ tl, unsigned c, unsigned (&e)[8]) {
+#pragma unroll
+    for (unsigned k = 0; k < 8u; ++k) e[k] = tl[c + k];
+}
+// PIPE (qwen4_qsa_attention_pipe / _skip; ZINC_QSA_ATTN_PIPE=0 for the plain
+// kernels): the step's entries come a step ahead as scalar loads, and its
+// gathers are issued together, loaded whatever the entry and zeroed after,
+// rather than one dependent round trip each: one entry load and one barrier
+// fewer per step. TPW < 16 (_skip, ZINC_QSA_WAVE_SKIP=0 for _pipe): a wave
+// takes TPW tokens of 16 / TPW heads instead of the tile's 16 tokens of one
+// head, and skips the steps none of its tokens sees. Every column (a token
+// and a head) runs the same arithmetic on the same steps in each variant, and
+// a step a column does not see changes nothing for it (all its scores masked:
+// r = 1, P = 0), so all of them give the same result, bit for bit.
+template <bool PIPE, unsigned TPW, typename Src>
 __device__ __forceinline__ void zinc_qsa_attention(
     const float* __restrict__ q, const Src src,
     const unsigned* __restrict__ list, const unsigned* __restrict__ counts, const float* __restrict__ sinks,
@@ -20414,11 +20486,14 @@ __device__ __forceinline__ void zinc_qsa_attention(
     constexpr unsigned KS = 264u; // halves per K row: 256 + 8 keeps b128 reads conflict-free
     __shared__ __attribute__((aligned(16))) _Float16 ks[32u * KS];
     __shared__ __attribute__((aligned(16))) _Float16 vt[4u * 256u * 8u];
-    __shared__ unsigned entry[8];
+    __shared__ unsigned ent[PIPE ? 1u : 8u];
+    static_assert(TPW == 16u || (PIPE && (TPW == 2u || TPW == 4u || TPW == 8u)), "TPW");
+    constexpr unsigned HPW = 16u / TPW, WPG = TPW / 2u; // heads a wave, waves a token group
     const unsigned tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5;
     const unsigned qc = lane & 15u, hh = lane >> 4;
-    const unsigned kvh = blockIdx.y, head = kvh * 8u + wave;
-    const unsigned t = blockIdx.x * 16u + qc;
+    const unsigned grp = wave / WPG, tc = grp * TPW + qc % TPW; // tc == qc for TPW 16
+    const unsigned kvh = blockIdx.y, head = kvh * 8u + (wave % WPG) * HPW + qc / TPW;
+    const unsigned t = blockIdx.x * 16u + tc;
     const bool tv = t < pc.T;
     const unsigned position = pc.base + t;
     const unsigned last = pc.base + min(pc.T, blockIdx.x * 16u + 16u) - 1u;
@@ -20442,41 +20517,100 @@ __device__ __forceinline__ void zinc_qsa_attention(
     float m = -3.4e38f, l = 0.0f;
     const unsigned count = counts[blockIdx.x];
     const unsigned* tl = list + (size_t)blockIdx.x * pc.stride;
+    // Threads 128-255 (waves 4-7) stage the odd block of each pair below.
+    const bool upper = __builtin_amdgcn_readfirstlane(wave) >= 4u;
+    unsigned nx[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+    if (PIPE && count != 0u) zinc_qsa_entries(tl, 0u, nx);
     for (unsigned c = 0; c < count; c += 8u) {
-        __syncthreads(); // the previous step's readers are done
-        if (tid < 8u) entry[tid] = c + tid < count ? tl[c + tid] : 0u;
-        __syncthreads();
+        unsigned entry[8];
+        if constexpr (PIPE) {
+#pragma unroll
+            for (unsigned k = 0; k < 8u; ++k) entry[k] = c + k < count ? nx[k] : 0u;
+            __syncthreads(); // the previous step's readers are done
+            if (c + 8u < count) zinc_qsa_entries(tl, c + 8u, nx);
+        } else {
+            __syncthreads(); // the previous step's readers are done
+            if (tid < 8u) ent[tid] = c + tid < count ? tl[c + tid] : 0u;
+            __syncthreads();
+#pragma unroll
+            for (unsigned k = 0; k < 8u; ++k) entry[k] = ent[k];
+        }
         // K rows: 32 keys x 32 pieces of 8.
 #pragma unroll
         for (unsigned j = 0; j < 4u; ++j) {
             const unsigned i = tid + 256u * j, key = i >> 5, part = i & 31u;
-            const unsigned e = entry[key >> 2];
+            const unsigned e = upper ? entry[2u * j + 1u] : entry[2u * j]; // entry[key >> 2]
             const unsigned kp = (e & 0xFFFFu) * 4u + (key & 3u);
+            const bool use = (e >> 16) != 0u && kp <= last;
             h8 x = {};
-            if ((e >> 16) != 0u && kp <= last) x = src.key8(kp, kv_stride, kvh, part * 8u);
+            if constexpr (PIPE) {
+                // kp lies in the cache either way: a padding entry is block 0,
+                // and whole blocks lie in the cache (sparseAttention).
+                const h8 y = src.key8(kp, kv_stride, kvh, part * 8u);
+                x = use ? y : (h8){};
+            } else if (use) {
+                x = src.key8(kp, kv_stride, kvh, part * 8u);
+            }
             *(h8*)&ks[key * KS + part * 8u] = x;
         }
         // V^T: a pair of blocks (one LDS group of 8 keys) and two dimensions per item.
         // g = i >> 7 is one value over 128 consecutive threads, so a wave reads
         // one entry and takes one side of the validity test below: the quads
         // ZincQsaDirect::value8 transposes across are always whole.
+        if constexpr (PIPE) {
+            // The four gathers first, then the zeroing.
+            h8 vy[2][2];
 #pragma unroll
-        for (unsigned j = 0; j < 2u; ++j) {
-            const unsigned i = tid + 256u * j, g = i >> 7, dp = i & 127u;
-            h8 x[2];
+            for (unsigned j = 0; j < 2u; ++j)
 #pragma unroll
-            for (unsigned s = 0; s < 2u; ++s) {
-                const unsigned e = entry[2u * g + s], blk = e & 0xFFFFu;
-                x[s] = (e >> 16) != 0u ? src.value8(blk, pc.kv_heads, kvh, dp, kv_stride) : (h8){};
+                for (unsigned s = 0; s < 2u; ++s) {
+                    const unsigned e = upper ? entry[4u * j + 2u + s] : entry[4u * j + s]; // entry[2 g + s]
+                    vy[j][s] = src.value8(e & 0xFFFFu, pc.kv_heads, kvh, (tid + 256u * j) & 127u, kv_stride);
+                }
 #pragma unroll
-                for (unsigned k = 0; k < 4u; ++k) if (blk * 4u + k > last) { x[s][k] = 0; x[s][4u + k] = 0; }
+            for (unsigned j = 0; j < 2u; ++j) {
+                const unsigned i = tid + 256u * j, g = i >> 7, dp = i & 127u;
+                h8 x[2];
+#pragma unroll
+                for (unsigned s = 0; s < 2u; ++s) {
+                    const unsigned e = upper ? entry[4u * j + 2u + s] : entry[4u * j + s], blk = e & 0xFFFFu;
+#pragma unroll
+                    for (unsigned k = 0; k < 4u; ++k) {
+                        const bool z = (e >> 16) == 0u || blk * 4u + k > last;
+                        x[s][k] = z ? (_Float16)0 : vy[j][s][k];
+                        x[s][4u + k] = z ? (_Float16)0 : vy[j][s][4u + k];
+                    }
+                }
+                const h8 d0 = { x[0][0], x[0][1], x[0][2], x[0][3], x[1][0], x[1][1], x[1][2], x[1][3] };
+                const h8 d1 = { x[0][4], x[0][5], x[0][6], x[0][7], x[1][4], x[1][5], x[1][6], x[1][7] };
+                *(h8*)&vt[(g * 256u + 2u * dp) * 8u] = d0;
+                *(h8*)&vt[(g * 256u + 2u * dp + 1u) * 8u] = d1;
             }
-            const h8 d0 = { x[0][0], x[0][1], x[0][2], x[0][3], x[1][0], x[1][1], x[1][2], x[1][3] };
-            const h8 d1 = { x[0][4], x[0][5], x[0][6], x[0][7], x[1][4], x[1][5], x[1][6], x[1][7] };
-            *(h8*)&vt[(g * 256u + 2u * dp) * 8u] = d0;
-            *(h8*)&vt[(g * 256u + 2u * dp + 1u) * 8u] = d1;
+        } else {
+#pragma unroll
+            for (unsigned j = 0; j < 2u; ++j) {
+                const unsigned i = tid + 256u * j, g = i >> 7, dp = i & 127u;
+                h8 x[2];
+#pragma unroll
+                for (unsigned s = 0; s < 2u; ++s) {
+                    const unsigned e = upper ? entry[4u * j + 2u + s] : entry[4u * j + s], blk = e & 0xFFFFu; // entry[2 g + s]
+                    x[s] = (e >> 16) != 0u ? src.value8(blk, pc.kv_heads, kvh, dp, kv_stride) : (h8){};
+#pragma unroll
+                    for (unsigned k = 0; k < 4u; ++k) if (blk * 4u + k > last) { x[s][k] = 0; x[s][4u + k] = 0; }
+                }
+                const h8 d0 = { x[0][0], x[0][1], x[0][2], x[0][3], x[1][0], x[1][1], x[1][2], x[1][3] };
+                const h8 d1 = { x[0][4], x[0][5], x[0][6], x[0][7], x[1][4], x[1][5], x[1][6], x[1][7] };
+                *(h8*)&vt[(g * 256u + 2u * dp) * 8u] = d0;
+                *(h8*)&vt[(g * 256u + 2u * dp + 1u) * 8u] = d1;
+            }
         }
         __syncthreads();
+        if constexpr (TPW < 16u) {
+            unsigned seen = 0u;
+#pragma unroll
+            for (unsigned k = 0; k < 8u; ++k) seen |= entry[k];
+            if (((seen >> (16u + TPW * grp)) & ((1u << TPW) - 1u)) == 0u) continue;
+        }
         f8 s0 = {}, s1 = {};
 #pragma unroll
         for (unsigned s = 0; s < 16u; ++s) {
@@ -20490,10 +20624,10 @@ __device__ __forceinline__ void zinc_qsa_attention(
         float mx = -3.4e38f;
 #pragma unroll
         for (unsigned k = 0; k < 8u; ++k) {
-            const unsigned e0 = entry[2u * hh + (k >> 2)], e1 = entry[4u + 2u * hh + (k >> 2)];
+            const unsigned e0 = hh ? entry[2u + (k >> 2)] : entry[k >> 2], e1 = hh ? entry[6u + (k >> 2)] : entry[4u + (k >> 2)];
             const unsigned p0 = (e0 & 0xFFFFu) * 4u + (k & 3u), p1 = (e1 & 0xFFFFu) * 4u + (k & 3u);
-            const bool v0 = tv && ((e0 >> (16u + qc)) & 1u) && p0 <= position;
-            const bool v1 = tv && ((e1 >> (16u + qc)) & 1u) && p1 <= position;
+            const bool v0 = tv && ((e0 >> (16u + tc)) & 1u) && p0 <= position;
+            const bool v1 = tv && ((e1 >> (16u + tc)) & 1u) && p1 <= position;
             x0[k] = v0 ? s0[k] * scale : -3.4e38f;
             x1[k] = v1 ? s1[k] * scale : -3.4e38f;
             mx = fmaxf(mx, fmaxf(x0[k], x1[k]));
@@ -20542,7 +20676,7 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_attention(
     const float* __restrict__ q, const half* __restrict__ k16, const half* __restrict__ vb,
     const unsigned* __restrict__ list, const unsigned* __restrict__ counts, const float* __restrict__ sinks,
     float* __restrict__ out, QsaAttnPush pc) {
-    zinc_qsa_attention(q, ZincQsaStaged{ k16, vb }, list, counts, sinks, out, pc);
+    zinc_qsa_attention<false, 16u>(q, ZincQsaStaged{ k16, vb }, list, counts, sinks, out, pc);
 }
 // Direct twins: keys and values straight from the layer's F32 or Q8 cache,
 // so sparse attention needs no staging copy of the whole context.
@@ -20550,16 +20684,60 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_attention_f32kv(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
     const unsigned* __restrict__ list, const unsigned* __restrict__ counts, const float* __restrict__ sinks,
     float* __restrict__ out, QsaAttnPush pc) {
-    zinc_qsa_attention(q, ZincQsaDirect<float>{ k, v }, list, counts, sinks, out, pc);
+    zinc_qsa_attention<false, 16u>(q, ZincQsaDirect<float>{ k, v }, list, counts, sinks, out, pc);
 }
 extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_attention_q8kv(
     const float* __restrict__ q, const ZincKvQ8* __restrict__ k, const ZincKvQ8* __restrict__ v,
     const unsigned* __restrict__ list, const unsigned* __restrict__ counts, const float* __restrict__ sinks,
     float* __restrict__ out, QsaAttnPush pc) {
-    zinc_qsa_attention(q, ZincQsaDirect<ZincKvQ8>{ k, v }, list, counts, sinks, out, pc);
+    zinc_qsa_attention<false, 16u>(q, ZincQsaDirect<ZincKvQ8>{ k, v }, list, counts, sinks, out, pc);
+}
+// PIPE (see zinc_qsa_attention).
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_attention_pipe(
+    const float* __restrict__ q, const half* __restrict__ k16, const half* __restrict__ vb,
+    const unsigned* __restrict__ list, const unsigned* __restrict__ counts, const float* __restrict__ sinks,
+    float* __restrict__ out, QsaAttnPush pc) {
+    zinc_qsa_attention<true, 16u>(q, ZincQsaStaged{ k16, vb }, list, counts, sinks, out, pc);
+}
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_attention_f32kv_pipe(
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    const unsigned* __restrict__ list, const unsigned* __restrict__ counts, const float* __restrict__ sinks,
+    float* __restrict__ out, QsaAttnPush pc) {
+    zinc_qsa_attention<true, 16u>(q, ZincQsaDirect<float>{ k, v }, list, counts, sinks, out, pc);
+}
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_attention_q8kv_pipe(
+    const float* __restrict__ q, const ZincKvQ8* __restrict__ k, const ZincKvQ8* __restrict__ v,
+    const unsigned* __restrict__ list, const unsigned* __restrict__ counts, const float* __restrict__ sinks,
+    float* __restrict__ out, QsaAttnPush pc) {
+    zinc_qsa_attention<true, 16u>(q, ZincQsaDirect<ZincKvQ8>{ k, v }, list, counts, sinks, out, pc);
+}
+// PIPE with the per-wave step skip, two tokens of eight heads a wave.
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_attention_skip(
+    const float* __restrict__ q, const half* __restrict__ k16, const half* __restrict__ vb,
+    const unsigned* __restrict__ list, const unsigned* __restrict__ counts, const float* __restrict__ sinks,
+    float* __restrict__ out, QsaAttnPush pc) {
+    zinc_qsa_attention<true, 2u>(q, ZincQsaStaged{ k16, vb }, list, counts, sinks, out, pc);
+}
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_attention_f32kv_skip(
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    const unsigned* __restrict__ list, const unsigned* __restrict__ counts, const float* __restrict__ sinks,
+    float* __restrict__ out, QsaAttnPush pc) {
+    zinc_qsa_attention<true, 2u>(q, ZincQsaDirect<float>{ k, v }, list, counts, sinks, out, pc);
+}
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_attention_q8kv_skip(
+    const float* __restrict__ q, const ZincKvQ8* __restrict__ k, const ZincKvQ8* __restrict__ v,
+    const unsigned* __restrict__ list, const unsigned* __restrict__ counts, const float* __restrict__ sinks,
+    float* __restrict__ out, QsaAttnPush pc) {
+    zinc_qsa_attention<true, 2u>(q, ZincQsaDirect<ZincKvQ8>{ k, v }, list, counts, sinks, out, pc);
 }
 #elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
 extern "C" __global__ void qwen4_qsa_attention() {}
+extern "C" __global__ void qwen4_qsa_attention_pipe() {}
+extern "C" __global__ void qwen4_qsa_attention_f32kv_pipe() {}
+extern "C" __global__ void qwen4_qsa_attention_q8kv_pipe() {}
+extern "C" __global__ void qwen4_qsa_attention_skip() {}
+extern "C" __global__ void qwen4_qsa_attention_f32kv_skip() {}
+extern "C" __global__ void qwen4_qsa_attention_q8kv_skip() {}
 extern "C" __global__ void qwen4_qsa_attention_f32kv() {}
 extern "C" __global__ void qwen4_qsa_attention_q8kv() {}
 #endif
