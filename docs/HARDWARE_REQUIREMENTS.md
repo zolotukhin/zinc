@@ -63,8 +63,8 @@ can necessarily run. For an exact local file, use `zinc --check -m
 The memory column is the catalog's fit floor: `zinc model list` hides an entry
 when the GPU has less. It covers the entry's default context only. These are
 starting points, not release-qualification rows: 0.5.0 qualified Qwen 3.5 9B,
-Qwen 3.6 27B and Qwen 3.8 27B at 4,096 tokens on both archives (the Vulkan
-archive also Gemma 4 26B-A4B and 31B, and Qwen3 0.6B at 2,048), while Qwen4 35B-A3B and the
+Qwen 3.6 27B and Qwen 3.8 27B at 4,096 tokens on both archives (and, on the
+Vulkan archive, Gemma 4 26B-A4B and 31B, and Qwen3 0.6B at 2,048), while Qwen4 35B-A3B and the
 262,144-token defaults are validated on `main`.
 
 | GPU and build                                         | Start with                                                         | Download                    | Memory                                    | Default context                      |
