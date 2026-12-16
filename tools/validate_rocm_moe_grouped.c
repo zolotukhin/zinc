@@ -17,7 +17,9 @@
 // must the grouped down kernel. The _v2 pair (scales decoded once per
 // half-wave, F16-denormal nibbles, DPP sums) must match its originals bit
 // for bit, as built and built with -DZINC_DPP_CHECK, which traps at a lane
-// exchange that runs with any lane of the warp inactive. With `time`, the
+// exchange that runs with any lane of the warp inactive. First, the load-time
+// probe (dmmv_q4k_shared_scales_probe) must find the _v2 weights equal to the
+// original's: it fails if this runtime's kernels flush F16 denormals. With `time`, the
 // grouped pairs are also timed at four tokens over 256 experts, cycling
 // through sixteen routings so the experts read do not stay in the GPU's
 // caches (the order alternates, the median of seven rounds is printed).
@@ -190,6 +192,15 @@ int main(int argc, char **argv) {
     CudaPipe *grouped_v2 = pipeline("dmmv_q4k_experts_gu_grouped_v2"), *down_v2 = pipeline("dmmv_q4k_experts_down_grouped_v2");
     CudaPipe *grouped_v2c = checked_pipeline("dmmv_q4k_experts_gu_grouped_v2");
     CudaPipe *down_v2c = checked_pipeline("dmmv_q4k_experts_down_grouped_v2");
+    {
+        unsigned probe[2] = {0, 0};
+        CudaBuf *probe_buf = upload(probe, sizeof probe);
+        CudaBuf *probe_args[] = {probe_buf};
+        run(pipeline("dmmv_q4k_shared_scales_probe"), 1, 1, 64, probe_args, 1, NULL, 0);
+        download(probe_buf, probe, sizeof probe);
+        printf("probe: %u of %u _v2 weights differ from zinc_q4k_deq16's\n", probe[0], probe[1]);
+        if (probe[0] != 0 || probe[1] != 2u * 64u * 32u * 16u) fail("the _v2 probe (F16 denormals flushed?)");
+    }
     // With ZINC_MOE_DUMP=<file>, every case's outputs are written there, so
     // two builds of the kernels can be compared byte for byte.
     const char *dump_path = getenv("ZINC_MOE_DUMP");

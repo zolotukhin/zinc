@@ -742,6 +742,7 @@ const Pipelines = struct {
     dmmv_q4k_experts_down_grouped: CudaPipeline, // ... one dequantization per expert row for all tokens
     dmmv_q4k_experts_gu_grouped_v2: CudaPipeline, // the grouped pair, scales decoded once per half-wave (RDNA)
     dmmv_q4k_experts_down_grouped_v2: CudaPipeline,
+    dmmv_q4k_shared_scales_probe: CudaPipeline, // the _v2 pair's weights against the original's, once at load
     dmmv_q8_0_experts_gu_wave: CudaPipeline, // the same for Q8_0 routed experts (a NextN block)
     dmmv_q8_0_experts_down_wave: CudaPipeline,
     fitq_rot_quant: CudaPipeline, // FITQ experts: input rotation + int8 quantization
@@ -1769,6 +1770,10 @@ pub const ForwardCuda = struct {
     /// and a verify's or slot batch's in one dmmv_multi4_btok launch;
     /// ZINC_QKV_MULTI=0 keeps three. Read once at init.
     use_qkv_multi: bool = true,
+    /// A verify's grouped Q4_K expert kernels are the _v2 pair: on when
+    /// groupedV2On and n_embd fit and the load-time probe (checkGroupedV2)
+    /// found its weights equal to the original's.
+    use_grouped_v2: bool = false,
     /// ssm_decode_fused's scan, decode and verify, issues its loads ahead of
     /// use (gn_flags bit 2, d_conv 4 only; the same bits);
     /// ZINC_SSM_PREFETCH=0 keeps the plain loads. Read once at init.
@@ -2324,6 +2329,7 @@ pub const ForwardCuda = struct {
         pipes.dmmv_q4k_experts_down_grouped = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_grouped");
         pipes.dmmv_q4k_experts_gu_grouped_v2 = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_gu_grouped_v2");
         pipes.dmmv_q4k_experts_down_grouped_v2 = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_grouped_v2");
+        pipes.dmmv_q4k_shared_scales_probe = try init_guard.createPipeline(src.ptr, "dmmv_q4k_shared_scales_probe");
         pipes.dmmv_q8_0_experts_gu_wave = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_experts_gu_wave");
         pipes.dmmv_q8_0_experts_down_wave = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_experts_down_wave");
         pipes.fitq_rot_quant = try init_guard.createPipeline(src.ptr, "fitq_rot_quant");
@@ -2924,7 +2930,41 @@ pub const ForwardCuda = struct {
         if (self.q4 != null) self.initLmQ4();
         if (self.q4) |*state| state.startPrefault(allocator, model);
         self.checkFusedAttention();
+        self.checkGroupedV2();
         return self;
+    }
+
+    /// Decide use_grouped_v2. The _v2 pair's weights take the nibbles as F16
+    /// denormals; if this device, runtime or kernel build flushes them, the
+    /// probe kernel sees its weights differ from zinc_q4k_deq16's and the
+    /// original pair stays, with a log line. A probe that cannot run keeps
+    /// the original pair too, never an error.
+    fn checkGroupedV2(self: *ForwardCuda) void {
+        self.use_grouped_v2 = false;
+        if (self.d.n_experts == 0 or !groupedV2On() or self.d.n_embd % 512 != 0) return;
+        const got = self.groupedV2Probe() catch |err| {
+            log.warn("MoE verify: the original grouped Q4_K expert kernels (the _v2 probe could not run: {s})", .{@errorName(err)});
+            return;
+        };
+        if (got[0] != 0 or got[1] == 0) {
+            log.warn("MoE verify: the original grouped Q4_K expert kernels (the _v2 probe found {d} of {d} weights differ: F16 denormals flushed?)", .{ got[0], got[1] });
+            return;
+        }
+        self.use_grouped_v2 = true;
+        log.info("MoE verify: grouped Q4_K expert kernels _v2 (shared scales; the probe matched {d} weights bit for bit)", .{got[1]});
+    }
+
+    fn groupedV2Probe(self: *ForwardCuda) ![2]u32 {
+        var out = try buffer.createBuffer(self.ctx, 8);
+        defer buffer.freeBuffer(&out);
+        var got = [2]u32{ 0, 0 };
+        buffer.upload(self.ctx, &out, std.mem.sliceAsBytes(&got));
+        var cmd = try command.beginCommand(self.ctx);
+        cmd.dispatch(&self.pipes.dmmv_q4k_shared_scales_probe, .{ 1, 1, 1 }, .{ 64, 1, 1 }, &.{&out}, null, 0, 0);
+        cmd.commitAndWait();
+        try self.checkExecution();
+        buffer.download(self.ctx, &out, std.mem.sliceAsBytes(&got));
+        return got;
     }
 
     /// Decide f32_attn_fused, and log the prefill attention path. The fused
@@ -6810,8 +6850,9 @@ pub const ForwardCuda = struct {
             // The _v2 pair decodes each superblock's scales once per half-wave
             // and sums with DPP: the same bits (tools/validate_rocm_moe_grouped.c).
             // Its loop gives both half-waves the same trip count, which its
-            // lane exchanges need, only for K a multiple of 512.
-            const grouped_v2 = groupedV2On() and d.n_embd % 512 == 0;
+            // lane exchanges need, only for K a multiple of 512; checkGroupedV2
+            // decides at load.
+            const grouped_v2 = self.use_grouped_v2;
             const rp = RouterTopkPush{ .n_experts = d.n_experts, .K = d.n_embd, .k = n_used, .group_t = if (grouped) T else 0 };
             cmd.dispatch(&self.pipes.moe_router_topk, .{ ceilDiv(d.n_experts, 4), T, 1 }, .{ 128, 1, 1 }, &.{ &wrouter.gpu_buffer, &b.ffn_norm, &b.router_logits_e, &b.router_table_e, &self.router_done_buf, &self.moe_group_buf }, &rp, @sizeOf(RouterTopkPush), 0);
             const wp = self.moeWavePipes(L);

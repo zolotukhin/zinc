@@ -8266,6 +8266,52 @@ __device__ __forceinline__ float zinc_q4k_wave_sum(float v) {
 #endif
 }
 
+// Run once at load (ForwardCuda.checkGroupedV2) and by
+// tools/validate_rocm_moe_grouped.c: zinc_q4k_deq16_any against
+// zinc_q4k_deq16 on 128 superblocks a wave, in one block of two whole
+// waves. The shared-scale path needs F16 denormals: a build or runtime that
+// flushed them would read every nibble as 0, and the probe would see those
+// weights differ. d and dmin take normal, denormal, negative and zero F16
+// values, and a hash gives the scale words and nibbles. out[0] counts
+// weights whose bits differ, out[1] weights compared.
+__device__ __forceinline__ unsigned zinc_probe_hash(unsigned x) {
+    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+    return x;
+}
+__device__ __forceinline__ unsigned zinc_probe_f16(unsigned kind, unsigned h) {
+    switch (kind & 3u) {
+    case 0u: return 0x1000u + (h & 0x3ffu);           // normal, near the model's scales
+    case 1u: return h & 0x3ffu;                       // denormal (or zero)
+    case 2u: return 0x8000u | (0x1400u + (h & 0x3ffu)); // negative
+    default: return (h & 0x10u) ? 0u : 0x3c00u + (h & 0x3ffu);
+    }
+}
+extern "C" __global__ __launch_bounds__(64) void dmmv_q4k_shared_scales_probe(unsigned* out) {
+    const unsigned lane = threadIdx.x & 31u, wave = threadIdx.x >> 5;
+    const unsigned shift = ((lane & 15u) >> 3) * 16u;
+    const ZincQ4kScaleLane sc = zinc_q4k_scale_lane(lane);
+    unsigned bad = 0, seen = 0;
+    for (unsigned c = 0; c < 64u; ++c) {
+        const unsigned sb = (wave * 64u + c) * 2u + (lane >> 4);  // one superblock per 16-lane row
+        const unsigned h = zinc_probe_hash(sb + 1u);
+        ZincQ4kWords w;
+        w.dd = zinc_probe_f16(c, h) | (zinc_probe_f16(c >> 2, h >> 10) << 16);
+        w.sc0 = zinc_probe_hash(h ^ 0x9e3779b9u);
+        w.sc1 = zinc_probe_hash(h ^ 0x85ebca6bu);
+        w.sc2 = zinc_probe_hash(h ^ 0xc2b2ae35u);
+        w.qs0 = zinc_probe_hash(h + lane * 2u + 17u);
+        w.qs1 = zinc_probe_hash(h + lane * 2u + 18u);
+        float a[16], b[16];
+        zinc_q4k_deq16_any(w, shift, sc, a);
+        zinc_q4k_deq16(w, shift, b);
+#pragma unroll
+        for (unsigned k = 0; k < 16u; ++k) bad += __float_as_uint(a[k]) != __float_as_uint(b[k]);
+        seen += 16u;
+    }
+    atomicAdd(&out[0], bad);
+    atomicAdd(&out[1], seen);
+}
+
 // `base` plus a 32-bit byte offset: lets the loads take a scalar base and
 // a 32-bit vector offset, where pointers cost two 64-bit adds per step.
 template <typename T> __device__ __forceinline__ const T* zinc_at(const T* base, unsigned byte_off) {
