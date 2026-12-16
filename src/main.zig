@@ -3235,6 +3235,9 @@ const ServeReqBody = struct {
     repetition_penalty: ?f32 = null,
     /// Repeats a sampled request's text; omitted, each request draws a seed.
     seed: ?i64 = null,
+    /// `none` keeps a chat reply's reasoning inline in `content`; otherwise it
+    /// goes in `reasoning_content` (`routes_mod.reasoningFormatSplits`).
+    reasoning_format: ?[]const u8 = null,
 
     /// The request's sampling settings; null decodes greedily.
     fn sampling(self: ServeReqBody, fallback_seed: u64) ?mtp_policy_mod.Sampling {
@@ -3549,9 +3552,25 @@ fn buildCudaServeFinishJson(allocator: std.mem.Allocator, is_chat: bool, finish_
     }, .{});
 }
 
-fn buildCudaServeResponseJson(allocator: std.mem.Allocator, is_chat: bool, content: []const u8, finish_reason: []const u8, finish_detail: ?routes_mod.FinishDetail, mtp: anytype, usage: ServeUsage, timings: ServeTimings) ![]u8 {
+/// `reasoning` is the chat reply's `reasoning_content`, omitted when null.
+fn buildCudaServeResponseJson(allocator: std.mem.Allocator, is_chat: bool, content: []const u8, reasoning: ?[]const u8, finish_reason: []const u8, finish_detail: ?routes_mod.FinishDetail, mtp: anytype, usage: ServeUsage, timings: ServeTimings) ![]u8 {
     if (is_chat) {
-        const Message = struct { role: []const u8 = "assistant", content: []const u8 };
+        const Message = struct {
+            content: []const u8,
+            reasoning: ?[]const u8 = null,
+            pub fn jsonStringify(self: @This(), jw: anytype) !void {
+                try jw.beginObject();
+                try jw.objectField("role");
+                try jw.write("assistant");
+                try jw.objectField("content");
+                try jw.write(self.content);
+                if (self.reasoning) |text| {
+                    try jw.objectField("reasoning_content");
+                    try jw.write(text);
+                }
+                try jw.endObject();
+            }
+        };
         const Choice = struct {
             message: Message,
             finish_reason: []const u8,
@@ -3571,7 +3590,7 @@ fn buildCudaServeResponseJson(allocator: std.mem.Allocator, is_chat: bool, conte
             .created = 0,
             .model = "zinc",
             .object = "chat.completion",
-            .choices = [_]Choice{.{ .message = .{ .content = content }, .finish_reason = finish_reason, .finish_detail = finish_detail }},
+            .choices = [_]Choice{.{ .message = .{ .content = content, .reasoning = reasoning }, .finish_reason = finish_reason, .finish_detail = finish_detail }},
             .usage = usage,
             .mtp = mtp,
             .timings = timings,
@@ -3747,7 +3766,7 @@ test "a ROCm chat reports a loop cut as zinc_finish_detail, and nothing otherwis
     for ([_]?routes_mod.FinishDetail{ null, .reasoning_loop, .answer_loop }) |detail| {
         const finish = try buildCudaServeFinishJson(allocator, true, "stop", detail, result, usage, timings);
         defer allocator.free(finish);
-        const response = try buildCudaServeResponseJson(allocator, true, "Paris", "stop", detail, result, usage, timings);
+        const response = try buildCudaServeResponseJson(allocator, true, "Paris", null, "stop", detail, result, usage, timings);
         defer allocator.free(response);
         for ([_][]const u8{ finish, response }) |json| {
             var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
@@ -3763,6 +3782,34 @@ test "a ROCm chat reports a loop cut as zinc_finish_detail, and nothing otherwis
     }
 }
 
+test "a ROCm chat reply carries reasoning_content only when it has reasoning" {
+    const allocator = std.testing.allocator;
+    const result = .{ .requested = @as(?bool, null), .enabled = false, .used = false, .drafted = @as(u64, 0), .accepted = @as(u64, 0), .cycles = @as(u64, 0), .fallback_reason = @as(?[]const u8, null) };
+    const usage = ServeUsage{ .prompt_tokens = 3, .completion_tokens = 2, .total_tokens = 5 };
+    const timings = cudaServeTimings(3, 2, 30_000_000, 20_000_000, false);
+    for ([_]?[]const u8{ null, "Plan \"it\".\nThen answer." }) |reasoning| {
+        const json = try buildCudaServeResponseJson(allocator, true, "Paris", reasoning, "stop", null, result, usage, timings);
+        defer allocator.free(json);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+        defer parsed.deinit();
+        const message = parsed.value.object.get("choices").?.array.items[0].object.get("message").?.object;
+        try std.testing.expectEqualStrings("assistant", message.get("role").?.string);
+        try std.testing.expectEqualStrings("Paris", message.get("content").?.string);
+        if (reasoning) |text| {
+            try std.testing.expectEqualStrings(text, message.get("reasoning_content").?.string);
+        } else {
+            try std.testing.expect(message.get("reasoning_content") == null);
+        }
+    }
+    var buf: [4096]u8 = undefined;
+    const chunk = try formatDeltaChunkJson(&buf, "Plan \"it\"", true, "reasoning_content");
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, chunk, .{});
+    defer parsed.deinit();
+    const delta = parsed.value.object.get("choices").?.array.items[0].object.get("delta").?.object;
+    try std.testing.expectEqualStrings("Plan \"it\"", delta.get("reasoning_content").?.string);
+    try std.testing.expect(delta.get("content") == null);
+}
+
 test "MTP serving response metadata describes emitted tokens and exact content" {
     const allocator = std.testing.allocator;
     const content = "Zig \"code\"\nline\t<&>";
@@ -3770,7 +3817,7 @@ test "MTP serving response metadata describes emitted tokens and exact content" 
     const result = .{ .requested = @as(?bool, true), .enabled = true, .used = false, .drafted = @as(u64, 0), .accepted = @as(u64, 0), .cycles = @as(u64, 0), .fallback_reason = @as(?[]const u8, null) };
     const usage = ServeUsage{ .prompt_tokens = 3, .completion_tokens = 1, .total_tokens = 4 };
     for ([_]bool{ true, false }) |is_chat| {
-        const json = try buildCudaServeResponseJson(allocator, is_chat, content, "length", null, result, usage, cudaServeTimings(3, 1, 30_000_000, 0, true));
+        const json = try buildCudaServeResponseJson(allocator, is_chat, content, null, "length", null, result, usage, cudaServeTimings(3, 1, 30_000_000, 0, true));
         defer allocator.free(json);
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
         defer parsed.deinit();
@@ -4057,6 +4104,10 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
         try conn.sendError(400, "invalid_request_error", "max_tokens and max_completion_tokens must agree when both are provided");
         return;
     };
+    const reasoning_format_splits = routes_mod.reasoningFormatSplits(parsed.value.reasoning_format) catch {
+        try conn.sendError(400, "invalid_request_error", routes_mod.reasoning_format_error);
+        return;
+    };
 
     // ── Build the prompt token ids ───────────────────────────────────────────
     var prompt_tokens: []u32 = undefined;
@@ -4156,6 +4207,13 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
     // empty assistant message even though the model generated valid tokens.
     const thinking_enabled = structured_chat and (enable_thinking orelse (template_kind == .atem or template_kind == .inkling2)) and
         (ctx.tokenizer.supportsThinkingToggle() or template_kind == .atem);
+    // A reply to a prompt that opened `<think>` reasons first and closes the
+    // block with a bare `</think>`. Its reasoning goes in `reasoning_content`
+    // and the rest in `content`, as OpenAI-compatible servers return it,
+    // unless the request asked for `reasoning_format: "none"`.
+    const split_reasoning = is_chat and !ctx.debug_ids and !structured_chat and prompt_opens_reasoning and
+        forced_tool_name == null and reasoning_format_splits;
+    var reasoning_stream: routes_mod.ReasoningStream = .{};
 
     if (prompt_tokens.len == 0) {
         try conn.sendError(400, "invalid_request_error", "empty prompt");
@@ -4311,6 +4369,14 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
                 // Token byte pieces can split a UTF-8 code point. Hold that
                 // suffix until the next token before serializing an SSE event.
                 const visible_tool_text = if (detector.native_gemma) tool_format_mod.gemma.visibleText(output.items) else output.items;
+                if (split_reasoning) {
+                    // Only the answer after `</think>` can hold tool calls.
+                    const piece = reasoning_stream.next(routes_mod.completeUtf8Prefix(visible_tool_text), false);
+                    writeServeReasoningPiece(conn, piece, &detector, &any_tool_call_emitted, &tool_call_index, allocator) catch {
+                        write_failed = true;
+                    };
+                    continue;
+                }
                 const pending = routes_mod.completeUtf8Prefix(visible_tool_text[@min(sent_tool_text_len, visible_tool_text.len)..]);
                 if (forced_tool_name == null and pending.len > 0 and std.unicode.utf8ValidateSlice(pending)) {
                     routes_mod.streamTextViaDetector(conn, pending, "chatcmpl-zinc", 0, "zinc", &detector, &any_tool_call_emitted, &tool_call_index, allocator, true) catch {
@@ -4337,6 +4403,15 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
                     };
                     sent_structured_len = normalized.len;
                 }
+            } else if (split_reasoning) {
+                output.appendSlice(allocator, ctx.tokenizer.decodeToken(tok, &dec_buf)) catch {
+                    write_failed = true;
+                    continue;
+                };
+                const piece = reasoning_stream.next(routes_mod.completeUtf8Prefix(output.items), false);
+                writeServeReasoningPiece(conn, piece, null, null, null, allocator) catch {
+                    write_failed = true;
+                };
             } else {
                 const text = ctx.tokenizer.decodeToken(tok, &dec_buf);
                 stream_pending.appendSlice(allocator, text) catch {
@@ -4411,6 +4486,13 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
         return;
     }
     if (stream_response) {
+        if (!write_failed and split_reasoning) {
+            // Send what the split held back: the reply is complete.
+            const piece = reasoning_stream.next(routes_mod.completeUtf8Prefix(if (detector.native_gemma) tool_format_mod.gemma.visibleText(output.items) else output.items), true);
+            writeServeReasoningPiece(conn, piece, if (tools_active) &detector else null, &any_tool_call_emitted, &tool_call_index, allocator) catch {
+                write_failed = true;
+            };
+        }
         if (!write_failed) {
             if (tools_active) {
                 if (forced_tool_name != null) {
@@ -4457,25 +4539,49 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
         return;
     }
     var response_content = response_output;
+    var response_reasoning: ?[]const u8 = null;
+    if (split_reasoning) {
+        const split = routes_mod.splitOpenReasoning(response_output);
+        response_content = split.content;
+        if (split.reasoning.len > 0) response_reasoning = split.reasoning;
+    }
     var fallback_content: ?[]u8 = null;
     defer if (fallback_content) |value| allocator.free(value);
     if (tools_active) {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        const parsed_tools = try routes_mod.parsePrefilledToolOutput(a, tool_format_mod.forTokenizer(ctx.tokenizer), tool_definitions, forced_tool_name, forced_tool_first_arg, response_output);
+        const parsed_tools = try routes_mod.parsePrefilledToolOutput(a, tool_format_mod.forTokenizer(ctx.tokenizer), tool_definitions, forced_tool_name, forced_tool_first_arg, response_content);
         if (parsed_tools.tool_calls.len > 0) {
             const ApiTool = struct { id: []const u8, type: []const u8 = "function", function: struct { name: []const u8, arguments: []const u8 } };
             const api_tools = try a.alloc(ApiTool, parsed_tools.tool_calls.len);
             for (parsed_tools.tool_calls, api_tools) |tc, *api_tc| {
                 api_tc.* = .{ .id = tc.id, .function = .{ .name = tc.name, .arguments = tc.arguments_json } };
             }
+            const ToolMessage = struct {
+                reasoning: ?[]const u8,
+                tool_calls: []const ApiTool,
+                pub fn jsonStringify(self: @This(), jw: anytype) !void {
+                    try jw.beginObject();
+                    try jw.objectField("role");
+                    try jw.write("assistant");
+                    try jw.objectField("content");
+                    try jw.write(null);
+                    if (self.reasoning) |reasoning| {
+                        try jw.objectField("reasoning_content");
+                        try jw.write(reasoning);
+                    }
+                    try jw.objectField("tool_calls");
+                    try jw.write(self.tool_calls);
+                    try jw.endObject();
+                }
+            };
             const json = try std.json.Stringify.valueAlloc(a, .{
                 .id = "chatcmpl-zinc",
                 .object = "chat.completion",
                 .created = 0,
                 .model = "zinc",
-                .choices = .{.{ .index = 0, .message = .{ .role = "assistant", .content = @as(?[]const u8, null), .tool_calls = api_tools }, .finish_reason = "tool_calls" }},
+                .choices = .{.{ .index = 0, .message = ToolMessage{ .reasoning = response_reasoning, .tool_calls = api_tools }, .finish_reason = "tool_calls" }},
                 .usage = usage,
                 .mtp = chan.mtp,
                 .timings = timings,
@@ -4489,7 +4595,7 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
             response_content = fallback_content.?;
         }
     }
-    const response = try buildCudaServeResponseJson(allocator, is_chat, response_content, finish_reason, finish_detail, chan.mtp, usage, timings);
+    const response = try buildCudaServeResponseJson(allocator, is_chat, response_content, response_reasoning, finish_reason, finish_detail, chan.mtp, usage, timings);
     defer allocator.free(response);
     try conn.sendJson(200, response);
 }
@@ -4534,22 +4640,53 @@ const serve_role_chunk = "{\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion
 /// Format one OpenAI-style streaming chunk carrying a single token's text,
 /// with the same identity fields as the final chunk (buildCudaServeFinishJson).
 fn formatChunkJson(buf: []u8, text: []const u8, is_chat: bool) ![]const u8 {
+    return formatDeltaChunkJson(buf, text, is_chat, "content");
+}
+
+/// A chat chunk carries `text` in its delta's `field` (`content` or
+/// `reasoning_content`); a completion chunk always in `text`.
+fn formatDeltaChunkJson(buf: []u8, text: []const u8, is_chat: bool, field: []const u8) ![]const u8 {
     var esc: [2048]u8 = undefined;
     const escaped = jsonEscape(&esc, text);
     if (is_chat) {
-        return std.fmt.bufPrint(buf, "{{\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"zinc\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{s}\"}},\"finish_reason\":null}}]}}", .{escaped});
+        return std.fmt.bufPrint(buf, "{{\"id\":\"chatcmpl-zinc\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"zinc\",\"choices\":[{{\"index\":0,\"delta\":{{\"{s}\":\"{s}\"}},\"finish_reason\":null}}]}}", .{ field, escaped });
     }
     return std.fmt.bufPrint(buf, "{{\"id\":\"cmpl-zinc\",\"object\":\"text_completion\",\"created\":0,\"model\":\"zinc\",\"choices\":[{{\"index\":0,\"text\":\"{s}\",\"finish_reason\":null}}]}}", .{escaped});
 }
 
 fn writeServeContent(conn: *http_mod.Connection, text: []const u8, is_chat: bool) !void {
+    return writeServeDelta(conn, text, is_chat, "content");
+}
+
+fn writeServeDelta(conn: *http_mod.Connection, text: []const u8, is_chat: bool, field: []const u8) !void {
     if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
     var offset: usize = 0;
     while (offset < text.len) {
         const part = routes_mod.completeUtf8Prefix(text[offset..@min(text.len, offset + 256)]);
         var payload: [4096]u8 = undefined;
-        try conn.writeSseEvent(try formatChunkJson(&payload, part, is_chat));
+        try conn.writeSseEvent(try formatDeltaChunkJson(&payload, part, is_chat, field));
         offset += part.len;
+    }
+}
+
+/// Streams a `routes_mod.ReasoningStream` piece: its reasoning as
+/// `reasoning_content` deltas, then its answer as `content`, through the
+/// tool-call detector when the request has tools.
+fn writeServeReasoningPiece(
+    conn: *http_mod.Connection,
+    piece: routes_mod.ReasoningStream.Piece,
+    detector: ?*tool_format_mod.StreamingDetector,
+    any_tool_call_emitted: ?*bool,
+    tool_call_index: ?*u32,
+    allocator: std.mem.Allocator,
+) !void {
+    if (piece.reasoning.len > 0) try writeServeDelta(conn, piece.reasoning, true, "reasoning_content");
+    if (piece.content.len == 0) return;
+    if (detector) |d| {
+        if (!std.unicode.utf8ValidateSlice(piece.content)) return error.InvalidUtf8;
+        try routes_mod.streamTextViaDetector(conn, piece.content, "chatcmpl-zinc", 0, "zinc", d, any_tool_call_emitted.?, tool_call_index.?, allocator, true);
+    } else {
+        try writeServeContent(conn, piece.content, true);
     }
 }
 

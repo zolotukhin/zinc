@@ -200,8 +200,9 @@ Generate a chat completion from a message list.
 | `seed`                  | integer          | random        | HIP Qwen4: the same seed, prompt and settings give the same text, with MTP drafting on or off, except after a prompt-lookup draft of more than 7 tokens (`ZINC_MTP_LOOKUP_MAX=7` avoids them). Vulkan ignores it.                                                                                                  |
 | `repetition_penalty`    | float            | 1.0           | HIP Qwen4: lowers the logits of tokens this reply already generated, clamped to `1..2`. Vulkan applies 1.08 whenever it samples.                                                                                                                                                                                   |
 | `enable_thinking`       | boolean          | model default | Controls reasoning for compatible templates. Vulkan/Metal also apply the managed catalog's stability policy. Tool requests normally suppress thinking unless explicitly enabled; model/template behavior still varies.                                                                                             |
-| `chat_template_kwargs`  | object           | none          | Template switches sent by clients of other OpenAI-compatible servers. `enable_thinking` here applies when the top-level field is unset and the model's template reads it (Qwen); `reasoning_effort` here applies when the top-level field is unset; other keys are ignored.                                        |
+| `chat_template_kwargs`  | object           | none          | Template switches sent by clients of other OpenAI-compatible servers. `enable_thinking` here applies when the top-level field is unset and the model's template reads it (Qwen); `reasoning_effort` here applies when the top-level field is unset; Qwen4 reads `preserve_thinking` (see [Reasoning](#reasoning)); other keys are ignored. |
 | `reasoning_effort`      | string           | none          | Qwen4 only: `xhigh`, `high`, `low` or `off`, and OpenAI's `medium` (as `high`), `minimal` (as `low`) and `none` (as `off`). `off` turns thinking off and the others turn it on at that effort, tool requests included; another value, or one that contradicts `enable_thinking`, is a 400. Other models ignore it. |
+| `reasoning_format`      | string           | `auto`        | ROCm/CUDA: `none` keeps a reply's reasoning inline in `content`, ahead of its `</think>`; `auto` (or `deepseek`) returns it in `reasoning_content`. Another value is a 400. See [Reasoning](#reasoning). |
 | `stream`                | boolean          | `false`       | Enable Server-Sent Events streaming. Defaults to `false` on every backend; ROCm/CUDA servers up to 0.2.0 defaulted to `true`.                                                                                                                                                                                      |
 | `tools`                 | array            | empty         | OpenAI function-tool definitions. Rendered using the model's supported Qwen/ChatML or native Gemma tool format.                                                                                                                                                                                                    |
 | `tool_choice`           | string or object | `auto`        | `"none"` suppresses tool injection. `"auto"` allows tool selection. `"required"` can prefill a single tool where the template supports it. Function-object choices currently fall back to automatic choice.                                                                                                        |
@@ -222,7 +223,7 @@ Supported message roles:
 | ----------- | --------------------------------------------------------------------------------------------- |
 | `system`    | System prompt.                                                                                |
 | `user`      | User message.                                                                                 |
-| `assistant` | Previous assistant response. May include historical `tool_calls`.                             |
+| `assistant` | Previous assistant response. May include historical `tool_calls`, and its reasoning in `reasoning_content` (or `reasoning`, `reasoning_text`). |
 | `tool`      | Tool result message with `tool_call_id`; rendered in the model's native tool-response format. |
 
 On Vulkan and Metal, a request with no `system` or `developer` message and
@@ -355,6 +356,33 @@ data: [DONE]
 
 Streaming tool calls are emitted atomically as `delta.tool_calls` chunks, with
 `finish_reason: "tool_calls"` in the final chunk when a tool call was produced.
+
+#### Reasoning
+
+Development, on main after 0.5.0. When the chat prompt opens the model's
+reasoning (Qwen with thinking on, which ends the prompt on `<think>`), the
+ROCm and CUDA servers return that reasoning apart from the answer, as other
+OpenAI-compatible servers do: in `message.reasoning_content`, with the answer
+after `</think>` in `content`. A stream sends it as `delta.reasoning_content`
+chunks before the `delta.content` ones; together the chunks add up to the
+same split, without the whitespace around the tag. The field is left out when
+a reply has no reasoning. A reply that ends before it closes its reasoning
+(a token limit, a loop cut) has all of it in `reasoning_content` and an empty
+`content`. On a tool-call turn the calls are parsed from the answer only, and
+the reasoning comes with them. `"reasoning_format": "none"` keeps the earlier
+form: the reasoning inline in `content`, ending in a bare `</think>`. Vulkan
+and Metal still return it inline, as do models whose templates use their own
+reasoning channel (Gemma, Inkling, ATEM and OpenAI's MoE format).
+
+On both servers, an assistant turn in the request may carry its reasoning in
+`reasoning_content`, `reasoning` or `reasoning_text`, the first that is a
+non-empty string. Qwen4 renders it inside that turn's think block, as its
+template does. Qwen4 also reads reasoning that a client replays inline: a
+leading `<think>...</think>` block, or text ahead of a bare `</think>`, as a
+client stores a reply streamed in the inline form. A field wins over inline
+reasoning. Qwen4 keeps every turn's reasoning in the prompt unless
+`chat_template_kwargs.preserve_thinking` is `false`, which keeps it only on
+the turns from the last user message on.
 
 #### Loops the server ends
 

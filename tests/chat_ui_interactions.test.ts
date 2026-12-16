@@ -373,6 +373,45 @@ test('short reasoning survives reply completion, persisted history, and restore'
   expect(restoredBubble.querySelector('.reasoning-block')!.open).toBe(true);
 });
 
+test('reasoning_content deltas render and persist like inline reasoning', async () => {
+  const reasoning = 'I need to answer directly.';
+  const event = (delta: object, finish_reason: string | null = null) =>
+    'data: ' + JSON.stringify({ choices: [{ delta, finish_reason }] }) + '\n\n';
+  const storage = new Map<string, string>();
+  const ui = harness(
+    async () =>
+      new Response(
+        event({ role: 'assistant' }) +
+          event({ reasoning_content: 'I need to ' }) +
+          event({ reasoning_content: 'answer directly.' }) +
+          event({ content: 'The result ' }) +
+          event({ content: 'is 408.' }) +
+          event({}, 'stop') +
+          'data: [DONE]\n\n',
+      ),
+    storage,
+  );
+  ui.api.setModels([{ id: 'test-model', active: true, supports_thinking_toggle: true }]);
+  ui.getElement('i').value = 'Calculate the result';
+  await ui.api.send();
+  const assistant = ui.api.history().find((message: any) => message.role === 'assistant');
+  expect(assistant.content).toBe('The result is 408.');
+  expect(assistant.raw).toBe('<think>\n' + reasoning + '\n</think>\n\nThe result is 408.');
+  expect(
+    ui.getElement('messages').children[1].querySelector('.bbl')!.querySelector('.reasoning-block'),
+  ).toBeTruthy();
+  ui.api.saveChatState();
+  const restored = harness(undefined, storage);
+  restored.api.restoreChatState();
+  const rendered = restored
+    .getElement('messages')
+    .children.map((message) => message.querySelector('.bbl')?.innerHTML || '')
+    .join('');
+  expect(rendered).toContain('class="reasoning-block"');
+  expect(rendered).toContain(reasoning);
+  expect(rendered).toContain('The result is 408.');
+});
+
 test("a reader's collapsed reasoning choice survives final rendering and restore", async () => {
   let controller!: ReadableStreamDefaultController<Uint8Array>;
   const raw = '<think>Check the first value, then compare the dimensions.';

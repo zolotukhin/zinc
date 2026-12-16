@@ -2077,6 +2077,26 @@
         return text.slice(0, end).trim();
       }
 
+      // A stream delta as inline text: reasoning a server sends separately
+      // (`reasoning_content`, or `reasoning`) goes back inside <think>, so a
+      // split reply renders and is stored like an inline one.
+      function inlineReasoningDelta(delta, state) {
+        let out = '';
+        let reasoning = delta?.reasoning_content || delta?.reasoning;
+        if (typeof reasoning === 'string' && reasoning) {
+          if (!state.open) out += '<think>\n';
+          state.open = true;
+          out += reasoning;
+        }
+        let content = delta?.content;
+        if (typeof content === 'string' && content) {
+          if (state.open) out += '\n</think>\n\n';
+          state.open = false;
+          out += content;
+        }
+        return out;
+      }
+
       function historyTransportContent(answer, raw, enableThinking, supportsThinking) {
         let compact = compactHistoryAnswer(answer);
         if (!compact) return '';
@@ -3927,6 +3947,8 @@
           draftEntry = null,
           finishReason = 'stop',
           finishDetail = '';
+        // Servers that split reasoning send it as `reasoning_content` deltas.
+        let reasoningDelta = { open: false };
         let selectedModelId = 'zinc';
         let enableThinking = false;
         let supportsThinkingForHistory = false;
@@ -4028,7 +4050,7 @@
                   finishDetail = finish.detail;
                   sawFinishReason = true;
                 }
-                let c = choice?.delta?.content;
+                let c = inlineReasoningDelta(choice?.delta, reasoningDelta);
                 if (c && !displayStopped) {
                   tokens++;
                   let sawInlineStop = hasInlineStopArtifact(c);

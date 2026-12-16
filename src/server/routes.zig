@@ -1461,11 +1461,22 @@ const ChatMessage = struct {
     content: Content = .{},
     tool_calls: []const HistoricalToolCall = &.{},
     tool_call_id: []const u8 = "",
+    /// An assistant turn's reasoning as clients replay it: the
+    /// `reasoning_content` OpenAI-compatible servers return, or `reasoning`
+    /// / `reasoning_text`. Not every client sends a string here, so any
+    /// other value counts as none (`historyReasoningField`).
+    reasoning_content: ?std.json.Value = null,
+    reasoning: ?std.json.Value = null,
+    reasoning_text: ?std.json.Value = null,
 };
 
 const ChatTemplateKwargs = struct {
     enable_thinking: ?bool = null,
     reasoning_effort: ?[]const u8 = null,
+    /// Qwen4's template variable: unset or true keeps every assistant turn's
+    /// reasoning in the prompt, false only the turns from the last user turn
+    /// on (`normalizeQwen4History`).
+    preserve_thinking: ?bool = null,
 };
 
 const ReasoningEffort = tokenizer_mod.Tokenizer.ReasoningEffort;
@@ -1488,6 +1499,9 @@ const ChatRequestBody = struct {
     // OpenAI's field; `chat_template_kwargs.reasoning_effort` is the
     // template-variable spelling. The top-level field wins.
     reasoning_effort: ?[]const u8 = null,
+    /// `none` keeps a reply's reasoning inline in `content`; see
+    /// `reasoningFormatSplits`.
+    reasoning_format: ?[]const u8 = null,
     enable_mtp: ?bool = null,
     tools: []const RequestTool = &.{},
     tool_choice: ?std.json.Value = null,
@@ -1500,6 +1514,11 @@ pub const ParsedChatRequest = struct {
     parsed: std.json.Parsed(ChatRequestBody),
     roles: []const []const u8,
     contents: []const []const u8,
+    /// Each turn's reasoning from its message fields (`historyReasoningField`),
+    /// parallel to `roles` and `contents`, "" for none. Templates that render
+    /// history reasoning read it in `prepareChatForTokenizer` (Qwen4); a
+    /// rebuild of the turns that cannot keep it aligned empties it.
+    reasonings: []const []const u8 = &.{},
     session_id: []const u8,
     max_tokens: u32,
     stream: bool,
@@ -1514,6 +1533,9 @@ pub const ParsedChatRequest = struct {
     reasoning_effort_text: ?[]const u8 = null,
     /// Set by request shaping for templates that state an effort (Qwen4).
     reasoning_effort: ?ReasoningEffort = null,
+    /// `chat_template_kwargs.preserve_thinking`; null keeps every turn's
+    /// reasoning, as Qwen4's template does.
+    preserve_thinking: ?bool = null,
     tools: []const tool_format.ToolDefinition,
     tool_choice: ToolChoice,
     /// Owned by `stop_allocator`; see `parseStopSequences`.
@@ -2010,6 +2032,8 @@ pub fn parseChatRequest(allocator: std.mem.Allocator, body: []const u8) !ParsedC
     const messages = parsed.value.messages;
     const roles = try json_arena_allocator.alloc([]const u8, messages.len + 1);
     const contents = try json_arena_allocator.alloc([]const u8, messages.len + 1);
+    const reasonings = try json_arena_allocator.alloc([]const u8, messages.len + 1);
+    @memset(reasonings, "");
 
     var count: usize = 0;
     var has_guiding_message = false;
@@ -2043,7 +2067,7 @@ pub fn parseChatRequest(allocator: std.mem.Allocator, body: []const u8) !ParsedC
         if (tools_enabled and std.mem.eql(u8, message.role, "assistant") and message.tool_calls.len > 0) {
             var rendered: std.ArrayList(u8) = .empty;
             if (message.content.text.len > 0) {
-                const sanitized = sanitizeAssistantHistoryContent(message.content.text);
+                const sanitized = try sanitizeReplayedAssistantContent(arena_alloc, message.content.text);
                 try rendered.appendSlice(arena_alloc, sanitized);
                 if (sanitized.len > 0 and sanitized[sanitized.len - 1] != '\n') {
                     try rendered.appendSlice(arena_alloc, "\n");
@@ -2054,15 +2078,18 @@ pub fn parseChatRequest(allocator: std.mem.Allocator, body: []const u8) !ParsedC
             }
             roles[count] = "assistant";
             contents[count] = try rendered.toOwnedSlice(arena_alloc);
+            reasonings[count] = historyReasoningField(message);
             count += 1;
             continue;
         }
         if (message.content.text.len == 0) continue;
         roles[count] = message.role;
-        contents[count] = if (std.mem.eql(u8, message.role, "assistant"))
-            sanitizeAssistantHistoryContent(message.content.text)
+        const is_assistant = std.mem.eql(u8, message.role, "assistant");
+        contents[count] = if (is_assistant)
+            try sanitizeReplayedAssistantContent(arena_alloc, message.content.text)
         else
             message.content.text;
+        if (is_assistant) reasonings[count] = historyReasoningField(message);
         count += 1;
     }
 
@@ -2088,6 +2115,7 @@ pub fn parseChatRequest(allocator: std.mem.Allocator, body: []const u8) !ParsedC
         .parsed = parsed,
         .roles = roles[0..count],
         .contents = contents[0..count],
+        .reasonings = reasonings[0..count],
         .session_id = parsed.value.session_id,
         .max_tokens = parsed.value.max_completion_tokens orelse parsed.value.max_tokens orelse 256,
         .stream = parsed.value.stream,
@@ -2096,6 +2124,7 @@ pub fn parseChatRequest(allocator: std.mem.Allocator, body: []const u8) !ParsedC
         .enable_thinking = parsed.value.enable_thinking,
         .template_enable_thinking = if (parsed.value.chat_template_kwargs) |kwargs| kwargs.enable_thinking else null,
         .reasoning_effort_text = parsed.value.reasoning_effort orelse if (parsed.value.chat_template_kwargs) |kwargs| kwargs.reasoning_effort else null,
+        .preserve_thinking = if (parsed.value.chat_template_kwargs) |kwargs| kwargs.preserve_thinking else null,
         .tools = tools_out,
         .tool_choice = if (tools_enabled) parseToolChoice(parsed.value.tool_choice) else .auto,
         .stop = stop,
@@ -2113,6 +2142,7 @@ fn dropInjectedDefaultSystem(parsed: *ParsedChatRequest, template_owns_system: b
 
     // Keep the model-specific template and any caller-supplied system turns.
     // The fallback system prompt is intended for the generic chat path.
+    parsed.reasonings = if (parsed.reasonings.len == parsed.contents.len) parsed.reasonings[1..] else &.{};
     parsed.roles = parsed.roles[1..];
     parsed.contents = parsed.contents[1..];
     parsed.injected_default_system = false;
@@ -2156,6 +2186,7 @@ fn prepareGemmaToolHistory(parsed: *ParsedChatRequest) !void {
     }
     parsed.roles = roles[0..count];
     parsed.contents = contents[0..count];
+    parsed.reasonings = &.{};
     parsed.injected_default_system = false;
 }
 
@@ -2263,6 +2294,7 @@ pub fn shapeAcceleratorChatRequest(parsed: *ParsedChatRequest, tokenizer: *const
 /// SDK history is OpenAI JSON; render its assistant calls in the model's native
 /// XML dialect before tokenization so tools and follow-up results round-trip.
 pub fn prepareChatForTokenizer(parsed: *ParsedChatRequest, tokenizer: *const tokenizer_mod.Tokenizer) !void {
+    if (tokenizer.isQwen4Template()) try normalizeQwen4History(parsed);
     const format = tool_format.forTokenizer(tokenizer);
     if (format.native_gemma) return prepareGemmaToolHistory(parsed);
     if (!format.native_xml) return;
@@ -2932,6 +2964,177 @@ fn sanitizeAssistantHistoryContent(text: []const u8) []const u8 {
         return if (body.len == 0) text else std.mem.trimEnd(u8, text[0 .. empty_thinking_prefix.len + body.len], " \t\r\n");
     }
     return sanitizeAnswerTail(text);
+}
+
+/// An assistant history turn's reasoning from its message fields, in the
+/// order clients replay it: `reasoning_content`, `reasoning`, then
+/// `reasoning_text`. A field that is empty, null or not a string counts as
+/// none, since some clients fill one with "" and the reasoning in another.
+fn historyReasoningField(message: ChatMessage) []const u8 {
+    for ([_]?std.json.Value{ message.reasoning_content, message.reasoning, message.reasoning_text }) |field| {
+        const value = field orelse continue;
+        switch (value) {
+            .string => |text| if (std.mem.trim(u8, text, " \t\r\n").len > 0) return text,
+            else => {},
+        }
+    }
+    return "";
+}
+
+/// An assistant history turn's content, sanitized. A client that replays a
+/// reply as it was streamed sends the reasoning ahead of a bare `</think>`
+/// (the prompt opened the block, so the reply never did); that reasoning is
+/// kept as written and only the answer after it is sanitized, since the
+/// reasoning may hold the phrases the answer sanitizer cuts at.
+fn sanitizeReplayedAssistantContent(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
+    if (std.mem.startsWith(u8, std.mem.trimStart(u8, text, " \t\r\n"), thinking_open_tag)) return sanitizeAssistantHistoryContent(text);
+    const close = std.mem.indexOf(u8, text, thinking_close_tag) orelse return sanitizeAssistantHistoryContent(text);
+    const head = text[0 .. close + thinking_close_tag.len];
+    const answer = sanitizeAnswerTail(text[head.len..]);
+    if (answer.len == text.len - head.len) return text;
+    return std.mem.concat(allocator, u8, &.{ head, answer });
+}
+
+/// An assistant history turn's content split into its reasoning and answer:
+/// a leading `<think>...</think>` block, or text ahead of a bare `</think>`.
+/// Content with neither, or with an unclosed block, is all answer.
+const HistoryReasoning = struct { reasoning: []const u8 = "", answer: []const u8, found: bool = false };
+
+fn splitHistoryReasoning(content: []const u8) HistoryReasoning {
+    const ws = " \t\r\n";
+    const close = std.mem.indexOf(u8, content, thinking_close_tag) orelse return .{ .answer = content };
+    const before = std.mem.trimStart(u8, content[0..close], ws);
+    const opened = std.mem.startsWith(u8, before, thinking_open_tag);
+    // A `<think>` after other text, or a second one, is not a leading block.
+    const body = if (opened) before[thinking_open_tag.len..] else before;
+    if (std.mem.indexOf(u8, body, thinking_open_tag) != null) return .{ .answer = content };
+    if (!opened and std.mem.startsWith(u8, std.mem.trimStart(u8, content, ws), thinking_open_tag)) return .{ .answer = content };
+    return .{
+        .reasoning = std.mem.trim(u8, body, ws),
+        .answer = std.mem.trim(u8, content[close + thinking_close_tag.len ..], ws),
+        .found = true,
+    };
+}
+
+/// Qwen4 renders each assistant turn's reasoning inside that turn's think
+/// block, which `applyQwen4Template` reads from a leading `<think>...</think>`.
+/// Clients send that reasoning three ways: in a message field (`reasonings`),
+/// as such a block ahead of the answer, or, replaying a reply as it streamed,
+/// as text ahead of a bare `</think>`. Bring all three to the leading block;
+/// a field wins over the content's own. Qwen4's template keeps every turn's
+/// reasoning unless `preserve_thinking` is false, which keeps it only on and
+/// after the last user turn.
+fn normalizeQwen4History(parsed: *ParsedChatRequest) !void {
+    const a = parsed.arena.allocator();
+    const ws = " \t\r\n";
+    var keep_from: usize = 0;
+    if (parsed.preserve_thinking == false) {
+        for (parsed.roles, 0..) |role, index| {
+            if (std.mem.eql(u8, role, "user")) keep_from = index;
+        }
+    }
+    const fields = if (parsed.reasonings.len == parsed.contents.len) parsed.reasonings else &.{};
+    const contents = try a.dupe([]const u8, parsed.contents);
+    for (parsed.roles, contents, 0..) |role, *content, index| {
+        if (!std.mem.eql(u8, role, "assistant")) continue;
+        const split = splitHistoryReasoning(content.*);
+        const field = if (fields.len > 0) std.mem.trim(u8, fields[index], ws) else "";
+        var reasoning = if (field.len > 0) field else split.reasoning;
+        if (index < keep_from) reasoning = "";
+        if (!split.found and reasoning.len == 0) continue;
+        content.* = if (reasoning.len == 0)
+            split.answer
+        else
+            try std.mem.concat(a, u8, &.{ thinking_open_tag, "\n", reasoning, "\n", thinking_close_tag, "\n\n", split.answer });
+    }
+    parsed.contents = contents;
+}
+
+/// Whether a chat reply's reasoning goes in `reasoning_content` (the
+/// default, and `auto` or `deepseek` as other OpenAI-compatible servers
+/// spell it) or stays inline in `content` ahead of its `</think>` (`none`).
+pub fn reasoningFormatSplits(value: ?[]const u8) error{InvalidReasoningFormat}!bool {
+    const format = value orelse return true;
+    if (std.mem.eql(u8, format, "none")) return false;
+    if (std.mem.eql(u8, format, "auto") or std.mem.eql(u8, format, "deepseek")) return true;
+    return error.InvalidReasoningFormat;
+}
+
+pub const reasoning_format_error = "reasoning_format must be auto, deepseek or none";
+
+/// A reply to a prompt that opened `<think>`, split at its first `</think>`:
+/// the reasoning before it and the answer after, both without the
+/// whitespace around the tag. A reply that never closed the block is all
+/// reasoning (`closed` false).
+pub const ReasoningSplit = struct { reasoning: []const u8, content: []const u8, closed: bool };
+
+pub fn splitOpenReasoning(text: []const u8) ReasoningSplit {
+    const ws = " \t\r\n";
+    const close = std.mem.indexOf(u8, text, thinking_close_tag) orelse
+        return .{ .reasoning = std.mem.trim(u8, text, ws), .content = "", .closed = false };
+    return .{
+        .reasoning = std.mem.trim(u8, text[0..close], ws),
+        .content = std.mem.trimStart(u8, text[close + thinking_close_tag.len ..], ws),
+        .closed = true,
+    };
+}
+
+/// `splitOpenReasoning` for a stream: what to send of a reply as it grows,
+/// so that the pieces add up to the same split. It holds back what could
+/// still turn out to be the start of `</think>`, and whitespace that may
+/// prove to end the reasoning or start the answer.
+pub const ReasoningStream = struct {
+    closed: bool = false,
+    /// Bytes of the reply already sent or dropped.
+    sent: usize = 0,
+    reasoning_started: bool = false,
+    content_started: bool = false,
+
+    pub const Piece = struct { reasoning: []const u8 = "", content: []const u8 = "" };
+
+    /// The next pieces of `text`, the whole reply so far. With `final` it is
+    /// complete and nothing is held back.
+    pub fn next(self: *ReasoningStream, text: []const u8, final: bool) Piece {
+        const ws = " \t\r\n";
+        var piece: Piece = .{};
+        if (!self.closed) {
+            const start = self.sent;
+            const rest = text[start..];
+            if (std.mem.indexOf(u8, rest, thinking_close_tag)) |close| {
+                piece.reasoning = self.startReasoning(std.mem.trimEnd(u8, rest[0..close], ws));
+                self.closed = true;
+                self.sent = start + close + thinking_close_tag.len;
+            } else {
+                const held = if (final) 0 else partialSuffixLen(rest, thinking_close_tag);
+                const body = std.mem.trimEnd(u8, rest[0 .. rest.len - held], ws);
+                piece.reasoning = self.startReasoning(body);
+                self.sent = if (final) text.len else start + body.len;
+                return piece;
+            }
+        }
+        const rest = text[self.sent..];
+        piece.content = if (self.content_started) rest else std.mem.trimStart(u8, rest, ws);
+        if (piece.content.len > 0) self.content_started = true;
+        self.sent = text.len;
+        return piece;
+    }
+
+    /// Drops the whitespace a reply opens its reasoning with.
+    fn startReasoning(self: *ReasoningStream, part: []const u8) []const u8 {
+        if (self.reasoning_started) return part;
+        const trimmed = std.mem.trimStart(u8, part, " \t\r\n");
+        if (trimmed.len > 0) self.reasoning_started = true;
+        return trimmed;
+    }
+};
+
+/// How many bytes at the end of `text` are a proper prefix of `tag`.
+fn partialSuffixLen(text: []const u8, tag: []const u8) usize {
+    var n = @min(text.len, tag.len - 1);
+    while (n > 0) : (n -= 1) {
+        if (std.mem.eql(u8, text[text.len - n ..], tag[0..n])) return n;
+    }
+    return 0;
 }
 
 fn trimLeadingStandaloneQuote(text: []const u8) []const u8 {
@@ -7577,4 +7780,122 @@ test "model lifecycle invalidates cached tokens and template markers" {
     try std.testing.expectEqual(@as(usize, 0), state.tokenize_cache.tokens.len);
     try std.testing.expectEqual(@as(usize, 0), state.tokenize_cache.text.len);
     try std.testing.expect(state.tokenize_cache.im_start_id == null);
+}
+
+test "splitOpenReasoning splits at the first </think> and keeps an unclosed reply as reasoning" {
+    const Case = struct { text: []const u8, reasoning: []const u8, content: []const u8, closed: bool };
+    const cases = [_]Case{
+        .{ .text = "\nPlan it.\n</think>\n\nAnswer.", .reasoning = "Plan it.", .content = "Answer.", .closed = true },
+        .{ .text = "</think>Answer.\n", .reasoning = "", .content = "Answer.\n", .closed = true },
+        .{ .text = "Plan</think>", .reasoning = "Plan", .content = "", .closed = true },
+        .{ .text = "a</think>b</think>c", .reasoning = "a", .content = "b</think>c", .closed = true },
+        .{ .text = "\nStill thinking ", .reasoning = "Still thinking", .content = "", .closed = false },
+        .{ .text = "", .reasoning = "", .content = "", .closed = false },
+    };
+    for (cases) |case| {
+        const split = splitOpenReasoning(case.text);
+        try std.testing.expectEqualStrings(case.reasoning, split.reasoning);
+        try std.testing.expectEqualStrings(case.content, split.content);
+        try std.testing.expectEqual(case.closed, split.closed);
+    }
+}
+
+test "ReasoningStream pieces add up to splitOpenReasoning however the reply is chunked" {
+    const a = std.testing.allocator;
+    const texts = [_][]const u8{
+        "\nPlan it.\n</think>\n\nAnswer.",
+        "</think>Answer.\n",
+        "Plan</think>",
+        "a </b> c\n</th</think>\n x </think> y",
+        "\nStill thinking </thi",
+        "  \n ",
+        "Ünïcode 東京 </think> 🚀 done",
+        "",
+    };
+    for (texts) |text| {
+        const want = splitOpenReasoning(text);
+        for ([_]usize{ 1, 2, 3, 7, 64 }) |step| {
+            var stream: ReasoningStream = .{};
+            var reasoning: std.ArrayList(u8) = .empty;
+            defer reasoning.deinit(a);
+            var content: std.ArrayList(u8) = .empty;
+            defer content.deinit(a);
+            var end: usize = 0;
+            while (true) {
+                end = @min(text.len, end + step);
+                const final = end == text.len;
+                const piece = stream.next(text[0..end], final);
+                try reasoning.appendSlice(a, piece.reasoning);
+                try content.appendSlice(a, piece.content);
+                if (final) break;
+            }
+            try std.testing.expectEqualStrings(want.reasoning, reasoning.items);
+            try std.testing.expectEqualStrings(want.content, content.items);
+        }
+    }
+}
+
+test "reasoningFormatSplits accepts none, auto and deepseek" {
+    try std.testing.expect(try reasoningFormatSplits(null));
+    try std.testing.expect(try reasoningFormatSplits("auto"));
+    try std.testing.expect(try reasoningFormatSplits("deepseek"));
+    try std.testing.expect(!try reasoningFormatSplits("none"));
+    try std.testing.expectError(error.InvalidReasoningFormat, reasoningFormatSplits("raw"));
+}
+
+test "Qwen4 history renders reasoning from fields, think blocks and bare </think> replies" {
+    var tok = makeTestTokenizer("{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}} {%- if enable_thinking %} <function= <tool_call>");
+    defer tok.token_to_id.deinit();
+    const tools = ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"description\":\"d\",\"parameters\":{\"type\":\"object\"}}}]";
+    const call = ",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]";
+    const Case = struct { assistant: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        // Replayed as streamed: reasoning ahead of a bare </think>.
+        .{ .assistant = "\"content\":\"R1\\n</think>\\n\\nA1\"", .want = "<|im_start|>assistant\n<think>R1</think>A1<|im_end|>" },
+        .{ .assistant = "\"content\":\"</think>A2\"", .want = "<|im_start|>assistant\n<think></think>A2<|im_end|>" },
+        .{ .assistant = "\"content\":\"R3</think>\"" ++ call, .want = "<|im_start|>assistant\n<think>R3</think><tool_call>" },
+        // Reasoning in a field, as OpenAI-compatible clients replay it.
+        .{ .assistant = "\"content\":\"A4\",\"reasoning_content\":\"F4\"", .want = "<|im_start|>assistant\n<think>F4</think>A4<|im_end|>" },
+        .{ .assistant = "\"content\":\"A5\",\"reasoning_content\":\"\",\"reasoning\":\"F5\"", .want = "<|im_start|>assistant\n<think>F5</think>A5<|im_end|>" },
+        .{ .assistant = "\"content\":\"A6\",\"reasoning_content\":null,\"reasoning_text\":\"F6\"", .want = "<|im_start|>assistant\n<think>F6</think>A6<|im_end|>" },
+        .{ .assistant = "\"content\":\"\",\"reasoning_content\":\"F7\"" ++ call, .want = "<|im_start|>assistant\n<think>F7</think><tool_call>" },
+        // A field wins over the content's own reasoning.
+        .{ .assistant = "\"content\":\"R8</think>A8\",\"reasoning_content\":\"F8\"", .want = "<|im_start|>assistant\n<think>F8</think>A8<|im_end|>" },
+        .{ .assistant = "\"content\":\"<think>\\nR9\\n</think>\\n\\nA9\"", .want = "<|im_start|>assistant\n<think>R9</think>A9<|im_end|>" },
+        .{ .assistant = "\"content\":\"A10\",\"reasoning_content\":5", .want = "<|im_start|>assistant\n<think></think>A10<|im_end|>" },
+        .{ .assistant = "\"content\":\"A11\"", .want = "<|im_start|>assistant\n<think></think>A11<|im_end|>" },
+    };
+    for (cases) |case| {
+        const body = try std.fmt.allocPrint(std.testing.allocator, "{{\"messages\":[{{\"role\":\"user\",\"content\":\"u\"}},{{\"role\":\"assistant\",{s}}},{{\"role\":\"user\",\"content\":\"v\"}}],\"enable_thinking\":true{s}}}", .{ case.assistant, tools });
+        defer std.testing.allocator.free(body);
+        var parsed = try parseChatRequest(std.testing.allocator, body);
+        defer parsed.deinit();
+        try prepareChatForTokenizer(&parsed, &tok);
+        const shape = shapeAcceleratorChatRequest(&parsed, &tok);
+        const prompt = try allocChatPrompt(std.testing.allocator, &tok, parsed.roles, parsed.contents, shape.enable_thinking, shape.skip_thinking_template, parsed.tools, parsed.tool_choice, parsed.reasoning_effort);
+        defer std.testing.allocator.free(prompt);
+        if (std.mem.indexOf(u8, prompt, case.want) == null) {
+            std.debug.print("missing {s}\nin {s}\n", .{ case.want, prompt });
+            return error.TestExpectedEqual;
+        }
+    }
+}
+
+test "Qwen4 preserve_thinking false keeps reasoning only from the last user turn on" {
+    var tok = makeTestTokenizer("{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}} {%- if enable_thinking %} <function= <tool_call>");
+    defer tok.token_to_id.deinit();
+    for ([_]?bool{ null, true, false }) |preserve| {
+        const kwargs = if (preserve) |value| (if (value) ",\"chat_template_kwargs\":{\"preserve_thinking\":true}" else ",\"chat_template_kwargs\":{\"preserve_thinking\":false}") else "";
+        const body = try std.fmt.allocPrint(std.testing.allocator, "{{\"messages\":[{{\"role\":\"user\",\"content\":\"u\"}},{{\"role\":\"assistant\",\"content\":\"R1</think>A1\"}},{{\"role\":\"user\",\"content\":\"v\"}},{{\"role\":\"assistant\",\"content\":\"A2\",\"reasoning_content\":\"R2\"}}],\"enable_thinking\":true{s}}}", .{kwargs});
+        defer std.testing.allocator.free(body);
+        var parsed = try parseChatRequest(std.testing.allocator, body);
+        defer parsed.deinit();
+        try prepareChatForTokenizer(&parsed, &tok);
+        const shape = shapeAcceleratorChatRequest(&parsed, &tok);
+        const prompt = try allocChatPrompt(std.testing.allocator, &tok, parsed.roles, parsed.contents, shape.enable_thinking, shape.skip_thinking_template, parsed.tools, parsed.tool_choice, parsed.reasoning_effort);
+        defer std.testing.allocator.free(prompt);
+        const first = if (preserve == false) "<think></think>A1" else "<think>R1</think>A1";
+        try std.testing.expect(std.mem.indexOf(u8, prompt, first) != null);
+        try std.testing.expect(std.mem.indexOf(u8, prompt, "<think>R2</think>A2") != null);
+    }
 }
