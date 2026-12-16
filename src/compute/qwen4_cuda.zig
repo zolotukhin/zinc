@@ -42,10 +42,14 @@ const UpMixPush = extern struct { n: u32, hc: u32, rank: u32, stride: u32, wtype
 const DownUpPush = extern struct { d: MatvecPush, u: UpMixPush, p_blocks: u32, ticket_base: u32, done_target: u32, signal: u32 };
 /// Byte-matches `Qwen4NormDownUpPush` in kernels.cu.
 const NormDownUpPush = extern struct { c: HcPush, d: MatvecPush, u: UpMixPush, p_blocks: u32, ticket_base: u32, norm_target: u32, done_target: u32, signal: u32 };
-/// A one-token combine that combineDispatch left for the next mixer's launch
+/// A combine that combineDispatch left for the next mixer's launch
 /// (qwen4_hc_norm_down_up_*): the block output, the combine's push (the
-/// inject values' stride) and the mixer whose norm it applies.
-const PendingCombine = struct { next: MixerRef, hidden: *const CudaBuffer, push: HcPush };
+/// inject values' stride), the mixer whose norm it applies, its token rows
+/// and where it writes the norm's F16 copy (push.f16_out bit 0).
+const PendingCombine = struct { next: MixerRef, hidden: *const CudaBuffer, push: HcPush, T: u32 = 1, half: ?*const CudaBuffer = null };
+/// Most token rows of a verify whose combines run in the next mixer's
+/// launch (qwen4_hc_norm_down_up_tok<B>_*, B = 2..5).
+const norm_down_up_tok_max: u32 = 5;
 const HcUpMixWmmaPush = extern struct { n: u32, T: u32, rank: u32, act_off: u32 = 0, x16_mode: u32 = 0, x16_lo: u32 = 0, acc_zero: u32 = 1 };
 const QsaKeyPush = extern struct { dim: u32, base: u32, T: u32, g0: u32, kpool: u32, rope_half: u32, eps: f32 };
 const QsaQPush = extern struct { dim: u32, base: u32, rope_half: u32, eps: f32 };
@@ -160,6 +164,9 @@ const Pipes = struct {
     /// mix in one launch (ROCm, one token).
     hc_norm_down_up_q8: CudaPipeline,
     hc_norm_down_up_bf16: CudaPipeline,
+    /// The same for 2..5 token rows (ROCm, a speculative verify).
+    hc_norm_down_up_tok_q8: [norm_down_up_tok_max - 1]CudaPipeline,
+    hc_norm_down_up_tok_bf16: [norm_down_up_tok_max - 1]CudaPipeline,
     hc_combine_norm: CudaPipeline,
     qsa_store: CudaPipeline,
     qsa_pool: CudaPipeline,
@@ -537,6 +544,16 @@ pub const State = struct {
             .hc_down_up_bf16 = try guard.createPipeline(src, "qwen4_hc_down_up_bf16"),
             .hc_norm_down_up_q8 = try guard.createPipeline(src, "qwen4_hc_norm_down_up_q8"),
             .hc_norm_down_up_bf16 = try guard.createPipeline(src, "qwen4_hc_norm_down_up_bf16"),
+            .hc_norm_down_up_tok_q8 = blk: {
+                var tok: [norm_down_up_tok_max - 1]CudaPipeline = undefined;
+                inline for (.{ "2", "3", "4", "5" }, 0..) |suf, i| tok[i] = try guard.createPipeline(src, "qwen4_hc_norm_down_up_tok" ++ suf ++ "_q8");
+                break :blk tok;
+            },
+            .hc_norm_down_up_tok_bf16 = blk: {
+                var tok: [norm_down_up_tok_max - 1]CudaPipeline = undefined;
+                inline for (.{ "2", "3", "4", "5" }, 0..) |suf, i| tok[i] = try guard.createPipeline(src, "qwen4_hc_norm_down_up_tok" ++ suf ++ "_bf16");
+                break :blk tok;
+            },
             .hc_combine_norm = try guard.createPipeline(src, "qwen4_hc_combine_norm"),
             .qsa_store = try guard.createPipeline(src, "qwen4_qsa_store_keys"),
             .qsa_pool = try guard.createPipeline(src, "qwen4_qsa_pool"),
@@ -1148,7 +1165,7 @@ pub const State = struct {
     pub fn mixDispatch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, sc: *Scratch, T: u32, L: u32, mixer: Mixer, out: *const CudaBuffer, acc: *const CudaBuffer) void {
         // A combine left for this mixer runs in its launch below; one left
         // for another mixer (not expected) is recorded first.
-        const pending: ?PendingCombine = if (sc.pending) |p| if (T == 1 and p.next.L == L and p.next.mixer == mixer) p else blk: {
+        const pending: ?PendingCombine = if (sc.pending) |p| if (p.T == T and p.next.L == L and p.next.mixer == mixer) p else blk: {
             self.flushCombine(cmd, sc);
             break :blk null;
         } else null;
@@ -1196,7 +1213,8 @@ pub const State = struct {
         const act_off: u32 = if (x16_mode != 0) 2 * T * self.n else 0;
         fwd.act16_pre = null;
         fwd.act_q8_pre = 0;
-        if (T == 1 and self.fusedDownUp(fwd, cmd, sc, pending, tensors, stride, mixer, out, acc, &sc.xn, &sc.lo)) {
+        const fused = if (T == 1) self.fusedDownUp(fwd, cmd, sc, pending, tensors, stride, mixer, out, acc, &sc.xn, &sc.lo) else if (pending) |p| self.fusedNormDownUpTok(fwd, cmd, sc, p, tensors, stride, mixer, out, acc) else false;
+        if (fused) {
             fwd.splitk_defer = false;
             fwd.splitk_parts = 0;
             fwd.splitk_scratch = null;
@@ -1328,6 +1346,64 @@ pub const State = struct {
         fwd.chain_live = .{ .cmd = @ptrCast(cmd.handle), .count = cmd.dispatch_count, .out = out };
     }
 
+    /// A verify mixer's pending combine and norm, its down projection and its
+    /// up mix in one launch (qwen4_hc_norm_down_up_tok<T>_*, kernels.cu):
+    /// 4 * T combine blocks, then the projection's (four Q8_0 rows or one
+    /// BF16 row each, as dmmv_q8_0_btok<T>_tr and dmmv_bf16_btok<T>_tr run
+    /// them), then qwen4_hc_up_mix_tok<T>_tr's. Each word is the four
+    /// launches'. Returns false, recording only the combine, when
+    /// normDownUpTokFusible no longer holds.
+    fn fusedNormDownUpTok(self: *const State, fwd: anytype, cmd: *command.CudaCommand, sc: *Scratch, p: PendingCombine, tensors: MixerTensors, stride: u32, mixer: Mixer, out: *const CudaBuffer, acc: *const CudaBuffer) bool {
+        if (comptime !is_rocm) return false;
+        const T = p.T;
+        if (!self.normDownUpTokFusible(fwd, tensors, T, stride)) {
+            sc.pending = p;
+            self.flushCombine(cmd, sc);
+            return false;
+        }
+        const hn = self.layout.hc * self.n;
+        const q8 = tensors.down.info.type_ == .q8_0;
+        const p_blocks = if (q8) ceilDiv(stride, 4) else stride;
+        const grid = 4 * T + p_blocks + ceilDiv(self.n, 8);
+        const wtype: u32 = if (tensors.up.info.type_ == .bf16) 1 else 0;
+        // As fusedDownUp: a token mixer's input projections may launch
+        // beside it (ForwardCuda.multi4BtokDispatch).
+        const signal = mixer == .attn and fwd.use_early_in_proj;
+        const push = NormDownUpPush{
+            .c = p.push,
+            .d = .{ .M = stride, .K = hn, .acc_mode = fwd.spec_acc_mode },
+            .u = .{ .n = self.n, .hc = 4, .rank = 256, .stride = stride, .wtype = wtype },
+            .p_blocks = p_blocks,
+            .ticket_base = fwd.chainTickets(grid),
+            .norm_target = fwd.chainTarget(4 * T),
+            .done_target = fwd.chainTarget(p_blocks),
+            .signal = @intFromBool(signal),
+        };
+        const pipe = if (q8) &self.pipes.hc_norm_down_up_tok_q8[T - 2] else &self.pipes.hc_norm_down_up_tok_bf16[T - 2];
+        cmd.dispatch(pipe, .{ grid, 1, 1 }, .{ 256, 1, 1 }, &.{ &sc.res, p.hidden, &sc.lo, &tensors.norm.gpu_buffer, &sc.xn, p.half orelse &sc.xn, &tensors.down.gpu_buffer, &tensors.up.gpu_buffer, out, acc, &fwd.chain_buf }, &push, @sizeOf(NormDownUpPush), 0);
+        if (signal) self.liveUpMix(fwd, cmd, out);
+        return true;
+    }
+
+    /// Whether a mixer of `T` = 2..5 verify rows takes the B-token kernels
+    /// fusedNormDownUpTok mirrors: ROCm, not under capture, the up mix
+    /// as qwen4_hc_up_mix_tok<T>_tr (hc 4, rank 256, Q8_0 or BF16 up
+    /// weights), and a down projection that ForwardCuda.projDispatch runs
+    /// as dmmv_q8_0_btok<T>_tr at 64 threads (fewer than 2048 rows) or as
+    /// dmmv_bf16_btok<T>_tr at 256 threads on its vector path.
+    fn normDownUpTokFusible(self: *const State, fwd: anytype, tensors: MixerTensors, T: u32, stride: u32) bool {
+        if (!is_rocm or !fwd.use_hc_norm_down_up_tok or fwd.capturing or !self.fused_up_mix) return false;
+        if (T < 2 or T > norm_down_up_tok_max or T > up_mix_max_t or !envOn("ZINC_QWEN4_UP_MIX_TOK") or !btokTrOn()) return false;
+        if (self.layout.hc != 4 or self.layout.hc_rank != 256 or !fwd.use_spec_btok) return false;
+        if (tensors.up.info.type_ != .q8_0 and tensors.up.info.type_ != .bf16) return false;
+        const hn = self.layout.hc * self.n;
+        return switch (tensors.down.info.type_) {
+            .q8_0 => stride < 2048 and hn % 32 == 0,
+            .bf16 => hn % 8 == 0 and fwd.bf16_btok_threads == 256 and fwd.bf16BtokOn(),
+            else => false,
+        };
+    }
+
     /// Whether a one-token mixer's down projection and up mix can run as one
     /// launch with ticket roles (fusedDownUp): ROCm, not under capture (a
     /// replayed launch would count again and the host's running totals,
@@ -1350,7 +1426,7 @@ pub const State = struct {
         const p = sc.pending orelse return;
         sc.pending = null;
         const tensors = self.mixerTensors(p.next.L, p.next.mixer);
-        cmd.dispatch(&self.pipes.hc_combine_norm, .{ self.layout.hc, 1, 1 }, .{ hc_norm_threads, 1, 1 }, &.{ &sc.res, p.hidden, &sc.lo, &tensors.norm.gpu_buffer, &sc.xn, &sc.xn, &sc.rinv }, &p.push, @sizeOf(HcPush), 0);
+        cmd.dispatch(&self.pipes.hc_combine_norm, .{ self.layout.hc, p.T, 1 }, .{ hc_norm_threads, 1, 1 }, &.{ &sc.res, p.hidden, &sc.lo, &tensors.norm.gpu_buffer, &sc.xn, p.half orelse &sc.xn, &sc.rinv }, &p.push, @sizeOf(HcPush), 0);
     }
 
     /// Add the block output of `T` tokens, accumulated in `hidden`, into every
@@ -1382,6 +1458,16 @@ pub const State = struct {
                 sc.pending = .{ .next = nx, .hidden = hidden, .push = push };
                 sc.xn_for = nx;
                 sc.xn16 = false;
+                sc.xn32 = true;
+                return;
+            }
+            // The same for the rows of a speculative verify (the batch
+            // scratch while fwd.hc_tok_fuse: its next recording is that
+            // mixer's), whose norm may also write its F16 copy.
+            if (T >= 2 and fwd.hc_tok_fuse and self.batch != null and @intFromPtr(sc) == @intFromPtr(&self.batch.?) and push.f16_out & 2 == 0 and self.normDownUpTokFusible(fwd, tensors, T, push.stride)) {
+                sc.pending = .{ .next = nx, .hidden = hidden, .push = push, .T = T, .half = half };
+                sc.xn_for = nx;
+                sc.xn16 = half != null;
                 sc.xn32 = true;
                 return;
             }

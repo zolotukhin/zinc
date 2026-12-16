@@ -756,6 +756,7 @@ const Pipelines = struct {
     f32_to_bf16_exact: CudaPipeline, // that copy, flagging any value BF16 cannot hold
     dmmv_multi4: CudaPipeline, // Qwen4 decode: up to four same-input matvecs in one launch
     dmmv_multi4_wait: CudaPipeline, // dmmv_multi4 launched beside the up mix that writes its input (ROCm)
+    dmmv_multi4_btok_wait: [4]CudaPipeline, // dmmv_multi4_btok<T>_tr (T = 2..5) the same way, in a verify (ROCm)
     dmmv_q4k_experts_gu_wave: CudaPipeline, // Qwen4 decode: routed + shared gate/up/SwiGLU, a wave per row
     dmmv_q4k_experts_gu_wave_warm: CudaPipeline, // the same, one more wave touching the down slices' pages
     dmmv_q4k_experts_down_wave: CudaPipeline, // Qwen4 decode: routed + shared down, summed into hidden
@@ -1988,6 +1989,15 @@ pub const ForwardCuda = struct {
     /// ZINC_HC_NORM_DOWN_UP=0 keeps qwen4_hc_combine_norm. Off with
     /// ZINC_Q4_DIAG_POS, whose dumps read the streams between blocks.
     use_hc_norm_down_up: bool = false,
+    /// The same for the 2..5 token rows of a Qwen4 MTP verify
+    /// (qwen4_hc_norm_down_up_tok<B>_*); ZINC_HC_NORM_DOWN_UP_TOK=0 keeps
+    /// the combine, down projection and up mix apart. ROCm only. Read once
+    /// at init.
+    use_hc_norm_down_up_tok: bool = false,
+    /// Set while q4MtpVerify records its layers: the batch scratch's next
+    /// recording after a block combine is the next mixer's, so the combine
+    /// may wait for that mixer's launch (qwen4_cuda.State.combineDispatch).
+    hc_tok_fuse: bool = false,
     /// Qwen4 MoE activations of a wave-kernel verify batch: per token, the
     /// routed slots' then the shared expert's SwiGLU rows.
     moe_verify_act: CudaBuffer,
@@ -2410,6 +2420,7 @@ pub const ForwardCuda = struct {
         pipes.f32_to_bf16_exact = try init_guard.createPipeline(src.ptr, "f32_to_bf16_exact");
         pipes.dmmv_multi4 = try init_guard.createPipeline(src.ptr, "dmmv_multi4");
         pipes.dmmv_multi4_wait = try init_guard.createPipeline(src.ptr, "dmmv_multi4_wait");
+        inline for (.{ "2", "3", "4", "5" }, 0..) |suf, i| pipes.dmmv_multi4_btok_wait[i] = try init_guard.createPipeline(src.ptr, "dmmv_multi4_btok" ++ suf ++ "_tr_wait");
         pipes.dmmv_q4k_experts_gu_wave = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_gu_wave");
         pipes.dmmv_q4k_experts_gu_wave_warm = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_gu_wave_warm");
         pipes.dmmv_q4k_experts_down_wave = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_wave");
@@ -2779,6 +2790,7 @@ pub const ForwardCuda = struct {
         self.use_ssm_nt = envFlag("ZINC_SSM_NT", true);
         self.use_hc_down_up = is_rocm and !is_level_zero and envFlag("ZINC_HC_DOWN_UP", true);
         self.use_hc_norm_down_up = self.use_hc_down_up and envFlag("ZINC_HC_NORM_DOWN_UP", true) and host_io.getenv("ZINC_Q4_DIAG_POS") == null;
+        self.use_hc_norm_down_up_tok = is_rocm and !is_level_zero and envFlag("ZINC_HC_NORM_DOWN_UP_TOK", true) and host_io.getenv("ZINC_Q4_DIAG_POS") == null;
         self.use_early_ssm_out = is_rocm and !is_level_zero and envFlag("ZINC_EARLY_SSM_OUT", true);
         self.use_router_gu = is_rocm and !is_level_zero and envFlag("ZINC_ROUTER_GU", true);
         self.use_router_gu_down = self.use_router_gu and envFlag("ZINC_ROUTER_GU_DOWN", true);
@@ -3278,10 +3290,10 @@ pub const ForwardCuda = struct {
         const a = self.allocator;
         // A consumer that waited ~a second for its producer gave up and went on
         // (zinc_chain_wait): a pairing bug, so say so.
-        if (self.chain_buf.handle != null and (self.use_early_ssm_out or self.use_hc_down_up or self.use_router_gu)) {
+        if (self.chain_buf.handle != null and (self.use_early_ssm_out or self.use_hc_down_up or self.use_hc_norm_down_up_tok or self.use_router_gu)) {
             var words: [4]u32 = @splat(0);
             buffer.download(self.ctx, &self.chain_buf, std.mem.asBytes(&words));
-            if (words[2] != 0) log.warn("a kernel stopped waiting for its producer; ZINC_HC_DOWN_UP=0 ZINC_ROUTER_GU=0 ZINC_EARLY_SSM_OUT=0 turn the waits off (ZINC_EARLY_IN_PROJ needs the first)", .{});
+            if (words[2] != 0) log.warn("a kernel stopped waiting for its producer; ZINC_HC_DOWN_UP=0 ZINC_HC_NORM_DOWN_UP_TOK=0 ZINC_ROUTER_GU=0 ZINC_EARLY_SSM_OUT=0 turn the waits off", .{});
         }
         // Before the ordinary state is released: it may hold views of slot buffers.
         self.releaseQ4Slots();
@@ -5585,6 +5597,9 @@ pub const ForwardCuda = struct {
         }
         self.use_spec_btok = !long;
         self.capture_spec_state = !long;
+        // A short verify's block combines may run in the next mixer's launch.
+        self.hc_tok_fuse = !long and self.use_hc_norm_down_up_tok;
+        defer self.hc_tok_fuse = false;
         // The tail below is stream-ordered behind the layers; its sync covers them.
         try self.prefillLayersBatched(tokens, pos, false);
         // Every recurrent layer's scan replayed the last rejection's rows.
@@ -6264,10 +6279,20 @@ pub const ForwardCuda = struct {
     /// dmmv_multi4's, so every (row, token) value is decode's, bit for bit.
     /// Every segment's row count must be a multiple of 4; a segment of 0 rows
     /// takes no blocks.
+    /// Early, as multi4Dispatch, when the dispatch just before it on `cmd`
+    /// was a verify mixer's combine/down/up launch whose up mix blocks count
+    /// themselves done (chain_live; it writes `x`): dmmv_multi4_btok<T>_tr_wait.
     fn multi4BtokDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, w: [4]*const CudaBuffer, x: *const CudaBuffer, y: [4]*const CudaBuffer, mp: DmmvMultiPush, T: u32) void {
         std.debug.assert(T >= 2 and T <= 8);
         const blocks4 = (mp.rows[0] + mp.rows[1] + mp.rows[2] + mp.rows[3]) / 4;
         const lds = T == 8 and self.use_btok_lds;
+        const live = self.chain_live;
+        self.chain_live = null;
+        if (comptime is_rocm) if (live) |l| if (l.cmd == @as(?*anyopaque, @ptrCast(cmd.handle)) and l.count == cmd.dispatch_count and l.out == x and !self.capturing and !lds and T <= 5 and qwen4_cuda.btokTrOn()) {
+            const wp = DmmvMultiWaitPush{ .p = mp, .target = self.chain_total };
+            cmd.dispatchUnordered(&self.pipes.dmmv_multi4_btok_wait[T - 2], .{ blocks4, 1, 1 }, .{ 64, 1, 1 }, &.{ w[0], w[1], w[2], w[3], x, y[0], y[1], y[2], y[3], &self.chain_buf }, &wp, @sizeOf(DmmvMultiWaitPush), 0);
+            return;
+        };
         const pipe = if (lds) &self.pipes.dmmv_multi4_btok8_x4 else &self.pipes.dmmv_multi4_btok[T - 2];
         cmd.dispatch(pipe, .{ if (lds) ceilDiv(blocks4, 4) else blocks4, 1, 1 }, .{ if (lds) 256 else 64, 1, 1 }, &.{ w[0], w[1], w[2], w[3], x, y[0], y[1], y[2], y[3] }, &mp, @sizeOf(DmmvMultiPush), 0);
     }
@@ -10790,6 +10815,13 @@ pub const ForwardCuda = struct {
         return true;
     }
 
+    /// Whether bf16ProjectionPrefill may take the B-token kernels
+    /// (ZINC_BF16_BTOK).
+    pub fn bf16BtokOn(self: *const ForwardCuda) bool {
+        _ = self;
+        return envFlag("ZINC_BF16_BTOK", true);
+    }
+
     /// BF16 projection over `T` token rows (Qwen4 mixers and SSM beta/alpha):
     /// an F16 GEMM on hipBLAS (`f16Weight`), else widened to F32 for an SGEMM
     /// when hipBLAS takes the shape, otherwise a matvec per (row, token).
@@ -10797,7 +10829,7 @@ pub const ForwardCuda = struct {
         // A speculative verify reads each weight once for its few tokens, with
         // decode's arithmetic: dmmv_bf16's 256 threads, or dmmv_multi4's 64
         // for the SSM alpha/beta rows (bf16_btok_threads).
-        if (self.use_spec_btok and T >= 2 and T <= 8 and envFlag("ZINC_BF16_BTOK", true)) {
+        if (self.use_spec_btok and T >= 2 and T <= 8 and self.bf16BtokOn()) {
             const push = DmmvPush{ .M = M, .K = K, .acc_mode = self.spec_acc_mode };
             cmd.dispatch(&self.pipes.dmmv_bf16_btok[T - 2], .{ M, 1, 1 }, .{ self.bf16_btok_threads, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(DmmvPush), 0);
             return;
