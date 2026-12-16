@@ -254,9 +254,10 @@ pub const entries = [_]CatalogEntry{
         .size_bytes = 18_323_733_440,
         .required_vram_bytes = 21 * 1024 * 1024 * 1024,
         .default_context_length = 4096,
-        // One sequence with F32 K/V, fitted to the card: 69,632 tokens on a
-        // 32 GB card. -c past 131,072, up to 262,144, takes the Q8 cache.
-        .rocm_context_length = 131072,
+        // One sequence, fitted to the card. Its F32 cache holds 69,632
+        // tokens on a 32 GB card, so past 131,072 it takes the Q8 cache:
+        // 253,952 tokens there, and -c 262144 runs with a warning.
+        .rocm_context_length = 262144,
         .recommended_for_chat = true,
         .thinking_stable = true,
         .status = .supported,
@@ -1018,10 +1019,9 @@ test "native default contexts are ROCm-only and multiples of 4,096 tokens" {
     }
     for ([_][]const u8{ "inkling-2-mini-q4-0", "inkling-2-mini-uncensored-ad-q4k" }) |id|
         try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(find(id).?.*, .rocm));
-    // Gemma 4 serves its F32 cache's longest context (fitted to the card:
-    // 131,072 is the most the 31B could take in F32), Muse Glimmer its
-    // trained length.
-    try std.testing.expectEqual(@as(?u32, 131072), nativeDefaultContext(find("gemma4-31b-q4k-m").?.*, .rocm));
+    // Gemma 4 and Muse Glimmer serve their trained lengths, fitted to the
+    // card where their memory is modelled.
+    try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(find("gemma4-31b-q4k-m").?.*, .rocm));
     try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(find("gemma4-26b-a4b-q4k-m").?.*, .rocm));
     try std.testing.expectEqual(@as(?u32, 131072), nativeDefaultContext(find("muse-glimmer-30b-q4k-m").?.*, .rocm));
 }

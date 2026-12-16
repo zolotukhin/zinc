@@ -2481,10 +2481,12 @@ fn autoQ8(cfg: @import("model/config.zig").ModelConfig, slots: u32) bool {
 /// the model's default, lowered in 4,096-token steps until their planned
 /// memory fits `device_bytes` (native_memory_estimate.fitContext), else
 /// `native_fallback_context`. Other backends, forwards whose memory is not
-/// modelled, and ceilings of 4,096 tokens or less keep `ceiling`. Gemma 4's
-/// default keeps F32 K/V, the largest context its F32 cache fits, so its
-/// default output is the F32 path's; a `-c` past that takes Q8 where F32
-/// cannot fit (native_memory_estimate.resolveFormat).
+/// modelled, and ceilings of 4,096 tokens or less keep `ceiling`. Gemma 4
+/// 26B-A4B's default keeps F32 K/V, the largest context its F32 cache fits,
+/// so its default output is the F32 path's. Gemma 4 31B's takes Q8 past
+/// 131,072 tokens where F32 cannot fit, as a `-c` does
+/// (native_memory_estimate.resolveFormat): its F32 cache holds 69,632 tokens
+/// on a 32 GB card, its Q8 cache 253,952.
 fn fitDefaultContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, host_embeddings: bool, ceiling: u32, slots: u32, kv_cache: ?[]const u8, device_bytes: u64, inkling: ?inkling_model.Layout) u32 {
     // A long default whose memory is not modelled is sized for the full
     // card; the reduced-memory placement keeps its tested context.
@@ -2505,7 +2507,7 @@ fn fitDefaultContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes
         };
     } else hybridContext: {
         if (!native_memory_estimate.scratchModelled(cfg)) return ceiling;
-        const auto_q8 = autoQ8(cfg, slots) and cfg.architecture != .gemma;
+        const auto_q8 = autoQ8(cfg, slots) and (cfg.architecture != .gemma or cfg.n_experts == 0);
         const fit = native_memory_estimate.fitContext(cfg, weights_bytes, ceiling, slots, host_embeddings, kv_cache, auto_q8, device_bytes) catch return ceiling;
         break :hybridContext if (fit) |f| f.context else @min(native_fallback_context, ceiling);
     };
@@ -2985,11 +2987,12 @@ test "Gemma 4 31B's -c is checked against the card and its default fitted" {
     try std.testing.expectEqual(@as(u32, 69632), fitDefaultContext(cfg, weights, false, 131072, 1, null, r9700, null));
     try std.testing.expect(explicitContextVerdict(cfg, weights, false, 69632, 1, null, r9700) == .fits);
     // Past 131,072 one slot takes Q8: F32 does not fit. An explicit 262,144
-    // runs, leaving less than the usual headroom. A default keeps F32
-    // (fitDefaultContext), so from 262,144 it is fitted to the most F32 holds.
+    // runs, leaving less than the usual headroom; a default from 262,144 is
+    // fitted below it, on Q8. With ZINC_KV_CACHE=f32 it is the most F32 holds.
     try std.testing.expectEqual(kv_storage_mod.Format.q8, try planKvFormat(.{ .slots = 1, .context = 262144 }, cfg, weights, null, r9700));
     try std.testing.expect(explicitContextVerdict(cfg, weights, false, 262144, 1, null, r9700) == .tight);
-    try std.testing.expectEqual(@as(u32, 69632), fitDefaultContext(cfg, weights, false, 262144, 1, null, r9700, null));
+    try std.testing.expectEqual(@as(u32, 253952), fitDefaultContext(cfg, weights, false, 262144, 1, null, r9700, null));
+    try std.testing.expectEqual(@as(u32, 69632), fitDefaultContext(cfg, weights, false, 262144, 1, "f32", r9700, null));
     // Four F32 slots hold no 4,096-token step, nor 2,048 tokens each: refused,
     // naming the two that run.
     try std.testing.expectEqual(@as(u32, 2048), fitDefaultContext(cfg, weights, false, 262144, 4, null, r9700, null));
@@ -3077,18 +3080,23 @@ test "without --parallel, Gemma 4 31B serves the most slots that fit; an asked-f
     try std.testing.expectEqual(@as(u32, 4), fitSlotCount(unread, weights, false, 2048, 4, null, r9700));
 }
 
-test "Gemma 4 31B serves one slot at its F32 default, fitted to the card" {
+test "Gemma 4 31B serves one slot at its default, fitted to the card on Q8" {
     if (!gpu.is_rocm) return error.SkipZigTest;
     const cfg = testGemma31Config();
     const weights = 18_307_897_584;
     const r9700 = 34_208_743_424;
-    // The catalog's 131,072 is fitted to the most F32 holds beside the weights.
-    try std.testing.expect(gemmaDefaultSingleSlot(.{}, cfg, false, 131072));
-    const plan = try fittedServePlan(.{}, cfg, weights, false, 131072, null, r9700, null);
-    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 69632 }, plan);
-    try std.testing.expectEqual(kv_storage_mod.Format.f32, try planKvFormat(plan, cfg, weights, null, r9700));
+    // The catalog's 262,144 is fitted to the card: the F32 cache holds no
+    // more than 69,632 tokens beside the weights, the Q8 cache 253,952.
+    try std.testing.expect(gemmaDefaultSingleSlot(.{}, cfg, false, 262144));
+    const plan = try fittedServePlan(.{}, cfg, weights, false, 262144, null, r9700, null);
+    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 253952 }, plan);
+    try std.testing.expectEqual(kv_storage_mod.Format.q8, try planKvFormat(plan, cfg, weights, null, r9700));
+    // ZINC_KV_CACHE=f32 keeps the most F32 holds.
+    const f32_plan = try fittedServePlan(.{}, cfg, weights, false, 262144, "f32", r9700, null);
+    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 69632 }, f32_plan);
+    try std.testing.expectEqual(kv_storage_mod.Format.f32, try planKvFormat(f32_plan, cfg, weights, "f32", r9700));
     // --parallel asks for slots, at the context that fits beside each other.
-    try std.testing.expectEqual(ServePlan{ .slots = 2, .context = 4096 }, try fittedServePlan(.{ .max_parallel = 2, .max_parallel_explicit = true }, cfg, weights, false, 131072, null, r9700, null));
+    try std.testing.expectEqual(ServePlan{ .slots = 2, .context = 4096 }, try fittedServePlan(.{ .max_parallel = 2, .max_parallel_explicit = true }, cfg, weights, false, 262144, null, r9700, null));
     // -c is the operator's; the fallback default keeps the usual slots.
     try std.testing.expect(!gemmaDefaultSingleSlot(.{ .context_length = 65536 }, cfg, false, 65536));
     try std.testing.expect(!gemmaDefaultSingleSlot(.{}, cfg, false, 2048));
