@@ -81,16 +81,17 @@ per warp reuse reconstructed K/V values. An eight-query path and the general
 tiled kernel cover smaller batches, tails and other supported head dimensions.
 Prompt scratch is bounded by `ZINC_PREFILL_CHUNK`, defaulting to 4,096.
 
-| Setting               | Default         | Effect                                                                                                      |
-| --------------------- | --------------- | ----------------------------------------------------------------------------------------------------------- |
-| `ZINC_KV_CACHE`       | by context      | `f32` or `q8` chooses the cache; unset, Q8 past 131,072 tokens                                              |
-| `ZINC_Q8_ATTN_BLAS`   | `1`             | Set `0` to compare scalar Q8 prefill                                                                        |
-| `ZINC_Q8_ATTN_F16`    | `0`             | Set `1` for FP16 matrix inputs and probabilities; scores, online-softmax state and accumulation remain FP32 |
-| `ZINC_PREFILL_CHUNK`  | `4096`          | Bounds prompt scratch; larger chunks use more VRAM                                                          |
-| `ZINC_ATTN_SPLIT`     | `1`             | Past 131,072 tokens, set `0` for one decode workgroup per head instead of split keys                        |
-| `ZINC_F32_ATTN_BLAS`  | `1`             | Past 131,072 tokens, set `0` for the Q8 BLAS prompt path instead of F16 key tiles                           |
-| `ZINC_F32_ATTN_FUSED` | `1`             | Set `0` to keep the GEMM and separate softmax for every F16 key tile (ROCm)                                 |
-| `ZINC_PROMPT_CACHE`   | backend default | The native-capacity validation explicitly disables prefix checkpoints with `0`                              |
+| Setting                  | Default         | Effect                                                                                                      |
+| ------------------------ | --------------- | ----------------------------------------------------------------------------------------------------------- |
+| `ZINC_KV_CACHE`          | by context      | `f32` or `q8` chooses the cache; unset, Q8 past 131,072 tokens                                              |
+| `ZINC_Q8_ATTN_BLAS`      | `1`             | Set `0` to compare scalar Q8 prefill                                                                        |
+| `ZINC_Q8_ATTN_F16`       | `0`             | Set `1` for FP16 matrix inputs and probabilities; scores, online-softmax state and accumulation remain FP32 |
+| `ZINC_PREFILL_CHUNK`     | `4096`          | Bounds prompt scratch; larger chunks use more VRAM                                                          |
+| `ZINC_ATTN_SPLIT`        | `1`             | Past 131,072 tokens, set `0` for one decode workgroup per head instead of split keys                        |
+| `ZINC_F32_ATTN_BLAS`     | `1`             | Past 131,072 tokens, set `0` for the Q8 BLAS prompt path instead of F16 key tiles                           |
+| `ZINC_F32_ATTN_FUSED`    | `1`             | Set `0` to keep the GEMM and separate softmax for every F16 key tile (ROCm)                                 |
+| `ZINC_F32_ATTN_FUSED_PV` | `1`             | Set `0` to keep the P.V GEMM after fused F16 key tiles (ROCm)                                               |
+| `ZINC_PROMPT_CACHE`      | backend default | The native-capacity validation explicitly disables prefix checkpoints with `0`                              |
 
 ## Precision is an explicit choice
 
@@ -242,7 +243,10 @@ A long Q8 context also changes two kernels:
   word for word, so the F32 scores never reach memory. ZINC checks that at
   startup on the model's own shapes, odd chunk lengths included, keeps the
   GEMM if any word differs, and logs which path it took;
-  `ZINC_F32_ATTN_FUSED=0` keeps the GEMM.
+  `ZINC_F32_ATTN_FUSED=0` keeps the GEMM. The same kernel also runs the
+  tile's P.V product word for word, so the F16 probabilities stay on chip
+  too. The startup check covers it at the same lengths and falls back to the
+  P.V GEMM alone if it differs; `ZINC_F32_ATTN_FUSED_PV=0` keeps that GEMM.
 
 Measured on the R9700 with the managed Q4_K_M GGUFs, one server at the
 default context, prompt cache off. Prefill is the server's own prompt timing
