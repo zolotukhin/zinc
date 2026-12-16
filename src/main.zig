@@ -3464,15 +3464,42 @@ fn cudaServeFinishReason(generated_tokens: usize, max_tokens: u32, last_token: ?
     return if (generated_tokens >= @as(usize, max_tokens)) "length" else "stop";
 }
 
-fn buildCudaServeFinishJson(allocator: std.mem.Allocator, is_chat: bool, finish_reason: []const u8, mtp: anytype, usage: ServeUsage, timings: ServeTimings) ![]u8 {
+/// Tokens between loop checks on a chat whose chunks end no line.
+const serve_loop_check_tokens: usize = 16;
+
+/// A chat choice's `finish_reason`, and `zinc_finish_detail` only when the
+/// server cut a loop, as the Vulkan and Metal server reports it.
+fn writeServeFinish(jw: anytype, finish_reason: []const u8, finish_detail: ?routes_mod.FinishDetail) !void {
+    try jw.objectField("finish_reason");
+    try jw.write(finish_reason);
+    if (finish_detail) |detail| {
+        try jw.objectField("zinc_finish_detail");
+        try jw.write(@tagName(detail));
+    }
+}
+
+fn buildCudaServeFinishJson(allocator: std.mem.Allocator, is_chat: bool, finish_reason: []const u8, finish_detail: ?routes_mod.FinishDetail, mtp: anytype, usage: ServeUsage, timings: ServeTimings) ![]u8 {
     if (is_chat) {
-        const Choice = struct { index: u32 = 0, delta: struct {} = .{}, finish_reason: []const u8 };
+        const Choice = struct {
+            finish_reason: []const u8,
+            finish_detail: ?routes_mod.FinishDetail,
+            pub fn jsonStringify(self: @This(), jw: anytype) !void {
+                try jw.beginObject();
+                try jw.objectField("index");
+                try jw.write(@as(u32, 0));
+                try jw.objectField("delta");
+                try jw.beginObject();
+                try jw.endObject();
+                try writeServeFinish(jw, self.finish_reason, self.finish_detail);
+                try jw.endObject();
+            }
+        };
         return std.json.Stringify.valueAlloc(allocator, .{
             .id = "chatcmpl-zinc",
             .created = 0,
             .model = "zinc",
             .object = "chat.completion.chunk",
-            .choices = [_]Choice{.{ .finish_reason = finish_reason }},
+            .choices = [_]Choice{.{ .finish_reason = finish_reason, .finish_detail = finish_detail }},
             .mtp = mtp,
             .usage = usage,
             .timings = timings,
@@ -3491,16 +3518,29 @@ fn buildCudaServeFinishJson(allocator: std.mem.Allocator, is_chat: bool, finish_
     }, .{});
 }
 
-fn buildCudaServeResponseJson(allocator: std.mem.Allocator, is_chat: bool, content: []const u8, finish_reason: []const u8, mtp: anytype, usage: ServeUsage, timings: ServeTimings) ![]u8 {
+fn buildCudaServeResponseJson(allocator: std.mem.Allocator, is_chat: bool, content: []const u8, finish_reason: []const u8, finish_detail: ?routes_mod.FinishDetail, mtp: anytype, usage: ServeUsage, timings: ServeTimings) ![]u8 {
     if (is_chat) {
         const Message = struct { role: []const u8 = "assistant", content: []const u8 };
-        const Choice = struct { index: u32 = 0, message: Message, finish_reason: []const u8 };
+        const Choice = struct {
+            message: Message,
+            finish_reason: []const u8,
+            finish_detail: ?routes_mod.FinishDetail,
+            pub fn jsonStringify(self: @This(), jw: anytype) !void {
+                try jw.beginObject();
+                try jw.objectField("index");
+                try jw.write(@as(u32, 0));
+                try jw.objectField("message");
+                try jw.write(self.message);
+                try writeServeFinish(jw, self.finish_reason, self.finish_detail);
+                try jw.endObject();
+            }
+        };
         return std.json.Stringify.valueAlloc(allocator, .{
             .id = "chatcmpl-zinc",
             .created = 0,
             .model = "zinc",
             .object = "chat.completion",
-            .choices = [_]Choice{.{ .message = .{ .content = content }, .finish_reason = finish_reason }},
+            .choices = [_]Choice{.{ .message = .{ .content = content }, .finish_reason = finish_reason, .finish_detail = finish_detail }},
             .usage = usage,
             .mtp = mtp,
             .timings = timings,
@@ -3642,7 +3682,7 @@ test "MTP terminal stream metadata preserves effective mode and actual fallback"
     const result = .{ .requested = @as(?bool, null), .enabled = true, .used = false, .drafted = @as(u64, 0), .accepted = @as(u64, 0), .cycles = @as(u64, 0), .fallback_reason = @as(?[]const u8, "NextN priming failed") };
     for ([_]bool{ true, false }) |is_chat| {
         const usage = ServeUsage{ .prompt_tokens = 3, .completion_tokens = 2, .total_tokens = 5 };
-        const json = try buildCudaServeFinishJson(allocator, is_chat, "stop", result, usage, cudaServeTimings(3, 2, 30_000_000, 20_000_000, false));
+        const json = try buildCudaServeFinishJson(allocator, is_chat, "stop", null, result, usage, cudaServeTimings(3, 2, 30_000_000, 20_000_000, false));
         defer allocator.free(json);
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
         defer parsed.deinit();
@@ -3668,6 +3708,30 @@ test "MTP terminal stream metadata preserves effective mode and actual fallback"
     }
 }
 
+test "a ROCm chat reports a loop cut as zinc_finish_detail, and nothing otherwise" {
+    const allocator = std.testing.allocator;
+    const result = .{ .requested = @as(?bool, null), .enabled = false, .used = false, .drafted = @as(u64, 0), .accepted = @as(u64, 0), .cycles = @as(u64, 0), .fallback_reason = @as(?[]const u8, null) };
+    const usage = ServeUsage{ .prompt_tokens = 3, .completion_tokens = 2, .total_tokens = 5 };
+    const timings = cudaServeTimings(3, 2, 30_000_000, 20_000_000, false);
+    for ([_]?routes_mod.FinishDetail{ null, .reasoning_loop, .answer_loop }) |detail| {
+        const finish = try buildCudaServeFinishJson(allocator, true, "stop", detail, result, usage, timings);
+        defer allocator.free(finish);
+        const response = try buildCudaServeResponseJson(allocator, true, "Paris", "stop", detail, result, usage, timings);
+        defer allocator.free(response);
+        for ([_][]const u8{ finish, response }) |json| {
+            var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+            defer parsed.deinit();
+            const choice = parsed.value.object.get("choices").?.array.items[0].object;
+            try std.testing.expectEqualStrings("stop", choice.get("finish_reason").?.string);
+            if (detail) |d| {
+                try std.testing.expectEqualStrings(@tagName(d), choice.get("zinc_finish_detail").?.string);
+            } else {
+                try std.testing.expect(choice.get("zinc_finish_detail") == null);
+            }
+        }
+    }
+}
+
 test "MTP serving response metadata describes emitted tokens and exact content" {
     const allocator = std.testing.allocator;
     const content = "Zig \"code\"\nline\t<&>";
@@ -3675,7 +3739,7 @@ test "MTP serving response metadata describes emitted tokens and exact content" 
     const result = .{ .requested = @as(?bool, true), .enabled = true, .used = false, .drafted = @as(u64, 0), .accepted = @as(u64, 0), .cycles = @as(u64, 0), .fallback_reason = @as(?[]const u8, null) };
     const usage = ServeUsage{ .prompt_tokens = 3, .completion_tokens = 1, .total_tokens = 4 };
     for ([_]bool{ true, false }) |is_chat| {
-        const json = try buildCudaServeResponseJson(allocator, is_chat, content, "length", result, usage, cudaServeTimings(3, 1, 30_000_000, 0, true));
+        const json = try buildCudaServeResponseJson(allocator, is_chat, content, "length", null, result, usage, cudaServeTimings(3, 1, 30_000_000, 0, true));
         defer allocator.free(json);
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
         defer parsed.deinit();
@@ -3966,6 +4030,8 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
     // ── Build the prompt token ids ───────────────────────────────────────────
     var prompt_tokens: []u32 = undefined;
     var owns_tokens = false;
+    // Whether the chat prompt leaves the model inside its reasoning (`<think>`).
+    var prompt_opens_reasoning = false;
     const stream_response = serveStreams(parsed.value);
     var enable_thinking = parsed.value.enable_thinking;
     var tools_active = false;
@@ -4031,6 +4097,7 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
             };
             chat_buf = buf;
             prompt_text = buf;
+            prompt_opens_reasoning = routes_mod.promptOpensReasoning(buf);
         } else {
             prompt_text = parsed.value.prompt orelse {
                 try conn.sendError(400, "invalid_request_error", "missing prompt");
@@ -4130,6 +4197,15 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
     var tool_call_index: u32 = 0;
     var sent_tool_text_len: usize = 0;
     var last_tool_keepalive_ns = host_io.nanoTimestamp();
+    // The loop check every chat without tools gets, as on the Vulkan and Metal
+    // server (`routes_mod.findChatLoop`). It runs once per engine chunk, so an
+    // MTP burst is judged once it is accepted, and only when the chunk ended a
+    // line or `serve_loop_check_tokens` tokens have passed since the last check.
+    const loop_check = is_chat and !tools_active and !ctx.debug_ids and routes_mod.loopCheckEnabled();
+    const loop_in_reasoning = thinking_enabled or prompt_opens_reasoning;
+    var loop_stop: ?routes_mod.ChatLoop = null;
+    var loop_checked_len: usize = 0;
+    var loop_unchecked_tokens: usize = 0;
     // A prefill sends no tokens while it runs, minutes for a long prompt the
     // server prefills a token at a time. Wake once a second meanwhile to
     // check the client as the other servers do (prefill_progress.zig): a
@@ -4168,7 +4244,7 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
         var i: usize = 0;
         while (i < ch.n) : (i += 1) {
             const tok = buf[i];
-            if (write_failed) continue; // keep draining the engine, stop writing
+            if (write_failed or loop_stop != null) continue; // keep draining the engine, stop writing
             // The worker counts EOS for scheduling/usage; it is a control token,
             // not visible assistant text or a tool-result history fragment.
             if (ctx.tokenizer.isEndOfGeneration(tok)) {
@@ -4236,6 +4312,11 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
                     write_failed = true;
                     continue;
                 };
+                // The other paths keep the whole text in `output`; the loop check needs it here too.
+                if (loop_check) output.appendSlice(allocator, text) catch {
+                    write_failed = true;
+                    continue;
+                };
                 const complete = routes_mod.completeUtf8Prefix(stream_pending.items);
                 if (complete.len == 0) continue;
                 writeServeContent(conn, complete, is_chat) catch {
@@ -4246,11 +4327,39 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
                 stream_pending.shrinkRetainingCapacity(remaining);
             }
         }
+        if (loop_check and loop_stop == null and !write_failed) {
+            loop_unchecked_tokens += ch.n;
+            const text = output.items;
+            // The line form only judges text that ends a line.
+            const end: ?usize = if (std.mem.lastIndexOfScalar(u8, text[loop_checked_len..], '\n')) |rel|
+                loop_checked_len + rel + 1
+            else if (loop_unchecked_tokens >= serve_loop_check_tokens or ch.finished)
+                text.len
+            else
+                null;
+            if (end) |checked| {
+                loop_checked_len = checked;
+                loop_unchecked_tokens = 0;
+                if (routes_mod.findChatLoop(template_kind == .inkling2, text[0..checked], loop_in_reasoning)) |found| {
+                    // A stream has already sent the loop it was cut for: it ends
+                    // here, and nothing sent is taken back. A reply that is not
+                    // streamed is cut back to the loop's first copy below.
+                    loop_stop = found;
+                    ctx.engine.cancel(&chan);
+                    var req_id_buf: [32]u8 = undefined;
+                    routes_mod.logChatLoop(std.fmt.bufPrint(&req_id_buf, "request {d}", .{id}) catch "request", found.detail, found.loop, chan.consumed);
+                }
+            }
+        }
         if (write_failed) ctx.engine.cancel(&chan);
         if (ch.finished) break;
     }
+    if (loop_stop) |found| {
+        if (!stream_response) output.shrinkRetainingCapacity(@min(found.cut, output.items.len));
+    }
+    const finish_detail: ?routes_mod.FinishDetail = if (loop_stop) |found| found.detail else null;
     const generated_tokens = chan.consumed;
-    const finish_reason = if (ended_on_eog) "stop" else cudaServeFinishReason(generated_tokens, max_tokens, last_generated_token, ctx.engine.eos, ctx.engine.eot);
+    const finish_reason = if (ended_on_eog or loop_stop != null) "stop" else cudaServeFinishReason(generated_tokens, max_tokens, last_generated_token, ctx.engine.eos, ctx.engine.eot);
     const usage = ServeUsage{ .prompt_tokens = prompt_tokens.len, .completion_tokens = generated_tokens, .total_tokens = prompt_tokens.len + generated_tokens };
     // Usage counts the canonical prompt; timing counts only rows actually
     // computed, preserving prompt-cache benchmark semantics.
@@ -4294,7 +4403,7 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
             // Agent clients need a terminal finish reason to decide whether to
             // execute tools or finish their turn. Include usage for compaction.
             const reason: []const u8 = if (any_tool_call_emitted) "tool_calls" else finish_reason;
-            const finish = try buildCudaServeFinishJson(allocator, is_chat, reason, chan.mtp, usage, timings);
+            const finish = try buildCudaServeFinishJson(allocator, is_chat, reason, finish_detail, chan.mtp, usage, timings);
             defer allocator.free(finish);
             if (!ctx.debug_ids) try conn.writeSseEvent(finish);
             try conn.writeSseDone();
@@ -4349,7 +4458,7 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
             response_content = fallback_content.?;
         }
     }
-    const response = try buildCudaServeResponseJson(allocator, is_chat, response_content, finish_reason, chan.mtp, usage, timings);
+    const response = try buildCudaServeResponseJson(allocator, is_chat, response_content, finish_reason, finish_detail, chan.mtp, usage, timings);
     defer allocator.free(response);
     try conn.sendJson(200, response);
 }
