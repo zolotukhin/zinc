@@ -1532,8 +1532,34 @@ extern "C" __global__ void softmax_topk_warp(const float* logits, unsigned* out,
 // (token, slot) pairs routed to it, then up to eight pair indices t * k + s
 // as bytes, in order. group[1] counts finished tokens (0 between launches).
 struct RouterTopkPush { unsigned n_experts, K, k, group_t; };
-extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float* w, const float* x, float* logits, unsigned* out,
-                                                                   unsigned* counter, unsigned* group, RouterTopkPush pc) {
+// Four consecutive router weights from k as floats: F32, or BF16 widened
+// exactly (moe_router_topk_bf16 reads a BF16 copy made only when every F32
+// value is a BF16 value, so the floats, and every product and sum after
+// them, are the same). The BF16 halves are packed little-endian: weight k
+// is the low half of q.x.
+__device__ __forceinline__ float4 zinc_router_w4(const float* wr, unsigned k) { return *(const float4*)(wr + k); }
+__device__ __forceinline__ float4 zinc_router_w4(const unsigned short* wr, unsigned k) {
+    const uint2 q = *(const uint2*)(wr + k);
+    return make_float4(__uint_as_float(q.x << 16), __uint_as_float(q.x & 0xffff0000u), __uint_as_float(q.y << 16),
+                       __uint_as_float(q.y & 0xffff0000u));
+}
+// One wave: logits[e] = w[e] . x over K (K % 128 == 0), lane 0 writing.
+template<typename W>
+__device__ __forceinline__ void zinc_router_logit(const W* w, const float* x, float* logits, unsigned e, unsigned K) {
+    const unsigned lane = threadIdx.x & 31u;
+    const W* wr = w + (size_t)e * K;
+    float sum = 0.0f;
+#pragma unroll 8
+    for (unsigned k = lane * 4u; k < K; k += 128u) {
+        const float4 a = zinc_router_w4(wr, k), v = *(const float4*)(x + k);
+        sum += a.x * v.x + a.y * v.y + a.z * v.z + a.w * v.w;
+    }
+    sum = zinc_warp_reduce_sum(sum);
+    if (lane == 0u) logits[e] = sum;
+}
+template<typename W>
+__device__ __forceinline__ void zinc_moe_router_topk(const W* w, const float* x, float* logits, unsigned* out,
+                                                     unsigned* counter, unsigned* group, RouterTopkPush pc) {
     __shared__ float lg[256];
     __shared__ unsigned last;
     __shared__ unsigned gids[64];
@@ -1543,19 +1569,8 @@ extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float* w
     logits += (size_t)blockIdx.y * pc.n_experts;
     out += (size_t)blockIdx.y * 2u * pc.k;
     counter += blockIdx.y;
-    const unsigned lane = threadIdx.x & 31u;
     const unsigned e = blockIdx.x * 4u + (threadIdx.x >> 5);
-    if (e < pc.n_experts) {
-        const float* wr = w + (size_t)e * pc.K;
-        float sum = 0.0f;
-#pragma unroll 8
-        for (unsigned k = lane * 4u; k < pc.K; k += 128u) {
-            const float4 a = *(const float4*)(wr + k), v = *(const float4*)(x + k);
-            sum += a.x * v.x + a.y * v.y + a.z * v.z + a.w * v.w;
-        }
-        sum = zinc_warp_reduce_sum(sum);
-        if (lane == 0u) logits[e] = sum;
-    }
+    if (e < pc.n_experts) zinc_router_logit(w, x, logits, e, pc.K);
     __threadfence();
     __syncthreads();
     if (threadIdx.x == 0) last = atomicAdd(counter, 1u) == gridDim.x - 1u;
@@ -1609,6 +1624,33 @@ extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float* w
         group[0] = U;
         group[1] = 0u;
     }
+}
+extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float* w, const float* x, float* logits, unsigned* out,
+                                                                   unsigned* counter, unsigned* group, RouterTopkPush pc) {
+    zinc_moe_router_topk(w, x, logits, out, counter, group, pc);
+}
+// moe_router_topk reading the BF16 copy of an F32 router whose values are all
+// BF16 values (f32_to_bf16_exact): half the bytes, the same logits and top-k.
+extern "C" __global__ __launch_bounds__(128) void moe_router_topk_bf16(const unsigned short* w, const float* x, float* logits,
+                                                                        unsigned* out, unsigned* counter, unsigned* group,
+                                                                        RouterTopkPush pc) {
+    zinc_moe_router_topk(w, x, logits, out, counter, group, pc);
+}
+
+// dst = the high halves of the F32 words in src (their BF16 values), n words;
+// flag[0] |= 1 if any word has a nonzero low half, when the copy is not exact
+// and must not be used. grid-stride, block = 256. One flag serves every
+// router's launch: they share nothing else (each writes its own dst) and
+// only ever OR into it atomically.
+struct Bf16ExactPush { unsigned n; };
+extern "C" __global__ void f32_to_bf16_exact(const unsigned* src, unsigned short* dst, unsigned* flag, Bf16ExactPush pc) {
+    bool inexact = false;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < pc.n; i += gridDim.x * blockDim.x) {
+        const unsigned v = src[i];
+        dst[i] = (unsigned short)(v >> 16);
+        inexact |= (v & 0xffffu) != 0u;
+    }
+    if (inexact) atomicOr(flag, 1u);
 }
 
 // ---- softmax_topk_batched (gemma4-MoE prefill router over all T tokens) ------

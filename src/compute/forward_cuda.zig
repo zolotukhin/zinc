@@ -98,6 +98,8 @@ const FitqGroupPush = extern struct { N: u32, K: u32, n_used: u32, per_route: u3
 const ExpertsGroupPush = extern struct { M: u32, K: u32, slice_a: u32, slice_b: u32, n_used: u32, sh_rows: u32, T: u32 };
 /// Byte-matches `RouterTopkPush` in kernels.cu.
 const RouterTopkPush = extern struct { n_experts: u32, K: u32, k: u32, group_t: u32 = 0 };
+/// Byte-matches `Bf16ExactPush` in kernels.cu.
+const Bf16ExactPush = extern struct { n: u32 };
 /// Byte-matches `DmmvMultiPush` in kernels.cu; types: 0 = Q8_0, 1 = BF16.
 const DmmvMultiPush = extern struct { K: u32, rows: [4]u32, types: [4]u32 };
 const AttnSplitPush = extern struct {
@@ -733,6 +735,8 @@ const Pipelines = struct {
     sigmoid_scale_acc: CudaPipeline,
     dmmv_q4k_experts: CudaPipeline, // batched gate/up over all experts
     moe_router_topk: CudaPipeline, // Qwen4 decode: router logits + top-k in one launch
+    moe_router_topk_bf16: CudaPipeline, // moe_router_topk on a router's exact BF16 copy
+    f32_to_bf16_exact: CudaPipeline, // that copy, flagging any value BF16 cannot hold
     dmmv_multi4: CudaPipeline, // Qwen4 decode: up to four same-input matvecs in one launch
     dmmv_q4k_experts_gu_wave: CudaPipeline, // Qwen4 decode: routed + shared gate/up/SwiGLU, a wave per row
     dmmv_q4k_experts_gu_wave_warm: CudaPipeline, // the same, one more wave touching the down slices' pages
@@ -1917,6 +1921,11 @@ pub const ForwardCuda = struct {
     /// moe_router_topk's expert table for dmmv_q4k_experts_gu_grouped
     /// (moe_group_words u32); its word 1 is a counter, 0 between launches.
     moe_group_buf: CudaBuffer,
+    /// Per layer (MTP layers included), the BF16 copy of an F32 router whose
+    /// values are all BF16 values, read by moe_router_topk_bf16 (the same
+    /// logits from half the bytes); empty when off. ZINC_ROUTER_BF16=0 keeps
+    /// the F32 router. Read once at init.
+    router16: []CudaBuffer = &.{},
     /// Qwen4 MoE activations of a wave-kernel verify batch: per token, the
     /// routed slots' then the shared expert's SwiGLU rows.
     moe_verify_act: CudaBuffer,
@@ -2329,6 +2338,8 @@ pub const ForwardCuda = struct {
         pipes.sigmoid_scale_acc = try init_guard.createPipeline(src.ptr, "sigmoid_scale_acc");
         pipes.dmmv_q4k_experts = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts");
         pipes.moe_router_topk = try init_guard.createPipeline(src.ptr, "moe_router_topk");
+        pipes.moe_router_topk_bf16 = try init_guard.createPipeline(src.ptr, "moe_router_topk_bf16");
+        pipes.f32_to_bf16_exact = try init_guard.createPipeline(src.ptr, "f32_to_bf16_exact");
         pipes.dmmv_multi4 = try init_guard.createPipeline(src.ptr, "dmmv_multi4");
         pipes.dmmv_q4k_experts_gu_wave = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_gu_wave");
         pipes.dmmv_q4k_experts_gu_wave_warm = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_gu_wave_warm");
@@ -2891,6 +2902,7 @@ pub const ForwardCuda = struct {
         if (model.config.architecture == .qwen4) {
             self.q4 = try qwen4_cuda.State.init(allocator, &init_guard, model, src.ptr, max_ctx, kv_format == .q8);
             if (self.q4.?.ple) |*p| try zeroBuffer(allocator, ctx, &p.conv_state, p.conv_state_len);
+            if (envFlag("ZINC_ROUTER_BF16", true)) try self.initRouter16();
             if (self.q4.?.qsa != null) {
                 // Selected-key attention falls back to hipBLAS/cuBLAS (either cache).
                 if (!cublasDefaultOn()) {
@@ -3204,6 +3216,8 @@ pub const ForwardCuda = struct {
         inline for (.{ &self.hidden, &self.norm_buf, &self.qfull_buf, &self.q_buf, &self.k_buf, &self.v_buf, &self.gate_buf, &self.attn_out_buf, &self.ffn_norm_buf, &self.up_buf, &self.swiglu_buf, &self.router_buf, &self.down_buf, &self.logits_buf, &self.argmax_buf, &self.argmax_partial_buf, &self.tok_in_buf, &self.router_logits_buf, &self.router_out_buf, &self.gate_scalar_buf, &self.router_done_buf, &self.moe_group_buf, &self.moe_verify_act, &self.inv_freq, &self.sinks }) |b| {
             buffer.freeBuffer(b);
         }
+        for (self.router16) |*b| buffer.freeBuffer(b);
+        if (self.router16.len != 0) a.free(self.router16);
         for (self.kv_k) |*b| buffer.freeBuffer(b);
         for (self.kv_v) |*b| buffer.freeBuffer(b);
         for (self.ssm_conv_state) |*b| buffer.freeBuffer(b);
@@ -6801,6 +6815,71 @@ pub const ForwardCuda = struct {
             .{ .gu = &self.pipes.dmmv_q4k_experts_gu_wave, .down = &self.pipes.dmmv_q4k_experts_down_wave };
     }
 
+    /// Make router16: each layer's F32 router [n_experts, n_embd] converted to
+    /// BF16 on the GPU, kept only if no value had a nonzero low half (one flag
+    /// read back for all of them), so moe_router_topk_bf16 multiplies the same
+    /// floats. Qwen4's routers are BF16 values stored as F32.
+    /// The copy is exact or unused by construction (the flag), and the
+    /// BF16 kernel's floats are then the F32 kernel's; both run only on the
+    /// GPU, so the end-to-end check is the token and logits-hash comparison
+    /// against ZINC_ROUTER_BF16=0 on the hardware, not a unit test.
+    /// Layers without a copy keep a zeroed entry (null handle: freeBuffer
+    /// skips it, routerTopkDispatch reads the F32 router).
+    fn initRouter16(self: *ForwardCuda) !void {
+        const d = self.d;
+        const ctx = self.ctx;
+        const a = self.allocator;
+        const layers = d.n_layers + self.model.config.n_nextn_layers;
+        const n = d.n_experts * d.n_embd;
+        if (n == 0) return;
+        const bufs = try a.alloc(CudaBuffer, layers);
+        @memset(bufs, std.mem.zeroes(CudaBuffer));
+        var keep = false;
+        defer if (!keep) {
+            for (bufs) |*b| buffer.freeBuffer(b);
+            a.free(bufs);
+        };
+        var flag = try buffer.createBuffer(ctx, @sizeOf(u32));
+        defer buffer.freeBuffer(&flag);
+        const zero: u32 = 0;
+        buffer.upload(ctx, &flag, std.mem.asBytes(&zero));
+        var cmd = try command.beginCommand(ctx);
+        var copies: u32 = 0;
+        const push = Bf16ExactPush{ .n = n };
+        for (0..layers) |li| {
+            const t = self.model.getLayer(@intCast(li), "ffn_gate_inp.weight") orelse continue;
+            if (t.info.type_ != .f32 or t.info.numElements() != n) continue;
+            bufs[li] = buffer.createBuffer(ctx, @as(usize, n) * @sizeOf(u16)) catch |err| {
+                cmd.commitAndWait();
+                return err;
+            };
+            cmd.dispatch(&self.pipes.f32_to_bf16_exact, .{ ceilDiv(n, 256 * 16), 1, 1 }, .{ 256, 1, 1 }, &.{ &t.gpu_buffer, &bufs[li], &flag }, &push, @sizeOf(Bf16ExactPush), 0);
+            copies += 1;
+        }
+        cmd.commitAndWait();
+        try self.checkExecution();
+        if (copies == 0) return;
+        var inexact: u32 = 0;
+        buffer.download(ctx, &flag, std.mem.asBytes(&inexact));
+        if (inexact != 0) {
+            log.info("router: an F32 router holds values BF16 cannot; keeping the F32 routers", .{});
+            return;
+        }
+        keep = true;
+        self.router16 = bufs;
+        log.info("router: exact BF16 copies of {d} F32 routers ({d} MiB; ZINC_ROUTER_BF16=0 keeps F32)", .{ copies, (@as(usize, copies) * n * 2) >> 20 });
+    }
+
+    /// moe_router_topk over `T` tokens of `x` for layer L's router, reading
+    /// its BF16 copy when router16 holds one (the same logits and top-k).
+    fn routerTopkDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, logits: *const CudaBuffer, out: *const CudaBuffer, T: u32, rp: *const RouterTopkPush) void {
+        const d = self.d;
+        const bf16 = L < self.router16.len and self.router16[L].size != 0;
+        const w = if (bf16) &self.router16[L] else &self.layer(L, "ffn_gate_inp.weight").gpu_buffer;
+        const pipe = if (bf16) &self.pipes.moe_router_topk_bf16 else &self.pipes.moe_router_topk;
+        cmd.dispatch(pipe, .{ ceilDiv(d.n_experts, 4), T, 1 }, .{ 128, 1, 1 }, &.{ w, x, logits, out, &self.router_done_buf, &self.moe_group_buf }, rp, @sizeOf(RouterTopkPush), 0);
+    }
+
     /// With the wave kernels, moe_router_topk computes the router logits and
     /// top-k in one launch.
     fn moeFusedRouterOk(self: *ForwardCuda, L: u32) bool {
@@ -6871,7 +6950,7 @@ pub const ForwardCuda = struct {
             self.zeroHiddenIfUnset(&cmd, T, b);
             if (T <= moe_verify_max_t) {
                 const rp = RouterTopkPush{ .n_experts = d.n_experts, .K = d.n_embd, .k = n_used, .group_t = 0 };
-                cmd.dispatch(&self.pipes.moe_router_topk, .{ ceilDiv(d.n_experts, 4), T, 1 }, .{ 128, 1, 1 }, &.{ &wrouter.gpu_buffer, &b.ffn_norm, &b.router_logits_e, &b.router_table_e, &self.router_done_buf, &self.moe_group_buf }, &rp, @sizeOf(RouterTopkPush), 0);
+                self.routerTopkDispatch(&cmd, L, &b.ffn_norm, &b.router_logits_e, &b.router_table_e, T, &rp);
                 self.fitqExpertsDispatch(&cmd, L, &b.ffn_norm, &b.router_table_e, &b.hidden, 0, T, true);
                 self.blockOutputPrefill(&cmd, T, b);
                 self.submit(cmd);
@@ -6902,7 +6981,7 @@ pub const ForwardCuda = struct {
             // decides at load.
             const grouped_v2 = self.use_grouped_v2;
             const rp = RouterTopkPush{ .n_experts = d.n_experts, .K = d.n_embd, .k = n_used, .group_t = if (grouped) T else 0 };
-            cmd.dispatch(&self.pipes.moe_router_topk, .{ ceilDiv(d.n_experts, 4), T, 1 }, .{ 128, 1, 1 }, &.{ &wrouter.gpu_buffer, &b.ffn_norm, &b.router_logits_e, &b.router_table_e, &self.router_done_buf, &self.moe_group_buf }, &rp, @sizeOf(RouterTopkPush), 0);
+            self.routerTopkDispatch(&cmd, L, &b.ffn_norm, &b.router_logits_e, &b.router_table_e, T, &rp);
             const wp = self.moeWavePipes(L);
             const sh_gate = &self.layer(L, "ffn_gate_shexp.weight").gpu_buffer;
             const sh_up = &self.layer(L, "ffn_up_shexp.weight").gpu_buffer;
@@ -9730,7 +9809,7 @@ pub const ForwardCuda = struct {
             }
             if (fused_router) {
                 const rp = RouterTopkPush{ .n_experts = d.n_experts, .K = d.n_embd, .k = n_used };
-                cmd.dispatch(&self.pipes.moe_router_topk, .{ ceilDiv(d.n_experts, 4), 1, 1 }, .{ 128, 1, 1 }, &.{ &wrouter.gpu_buffer, &self.ffn_norm_buf, &self.router_logits_buf, &self.router_out_buf, &self.router_done_buf, &self.moe_group_buf }, &rp, @sizeOf(RouterTopkPush), 0);
+                self.routerTopkDispatch(&cmd, L, &self.ffn_norm_buf, &self.router_logits_buf, &self.router_out_buf, 1, &rp);
             } else {
                 self.dmmvDispatch(&cmd, wrouter, &self.ffn_norm_buf, &self.router_logits_buf, d.n_experts, d.n_embd, 0, 0);
                 const tk = TopkPush{ .n_experts = d.n_experts, .k = n_used };
