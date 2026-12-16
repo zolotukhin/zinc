@@ -233,7 +233,10 @@ download is 34.9 GB.
   Korean or Cyrillic, for example) drafts with the full vocabulary instead;
   chat-template tokens are not counted (this needs the GGUF's token types; a
   GGUF without them keeps the restricted head). `ZINC_MTP_DRAFT_FALLBACK=0`
-  keeps the restricted head for every request.
+  keeps the restricted head for every request. The number of drafts per
+  cycle (1 to 7) adapts to the measured cycle times and acceptance;
+  `ZINC_MTP_DRAFTS=N` fixes it, and `ZINC_MTP_ADAPT_LOG=1` prints each
+  cycle's count, acceptance and time, and the estimates, to stderr.
 - **Serving.** Qwen4 serves one request at a time unless `--parallel N`
   asks for 2 to 8 slots. These share 262,144 tokens of Q8 cache, what one
   default slot holds: each slot gets the share rounded down to 4,096, which

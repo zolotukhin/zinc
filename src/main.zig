@@ -184,6 +184,7 @@ comptime {
     // engine, which the test binary never analyzes.
     _ = @import("server/prefill_progress.zig");
     _ = @import("compute/inkling_draft_depth.zig");
+    _ = @import("compute/qwen4_draft_count.zig");
     _ = diagnostic_report;
     _ = capabilities_mod;
     _ = @import("gpu/prefill_policy.zig");

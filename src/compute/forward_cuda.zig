@@ -51,6 +51,7 @@ const tokenizer = @import("../model/tokenizer.zig");
 const qwen4_cuda = @import("qwen4_cuda.zig");
 const host_parallel = @import("host_parallel.zig");
 const prompt_lookup = @import("prompt_lookup.zig");
+const qwen4_draft_count = @import("qwen4_draft_count.zig");
 const candidate_sampler = @import("candidate_sampler.zig");
 
 // ---- kernel push-constant structs (must byte-match kernels.cu) --------------
@@ -947,7 +948,7 @@ const DecodeBatch = struct {
 /// q4_mtp_head_max_draft tokens, and prompt lookup up to mtp_max_draft.
 const mtp_max_verify: u32 = 64;
 const mtp_max_draft: u32 = mtp_max_verify - 1;
-const q4_mtp_head_max_draft: u32 = 7;
+const q4_mtp_head_max_draft: u32 = qwen4_draft_count.max_draft;
 /// Verify rows whose recurrent state is recorded after each row, so a
 /// rejection restores the accepted row's state directly.
 const spec_history_rows: u32 = 7;
@@ -1191,14 +1192,11 @@ const Q4Mtp = struct {
     zero: CudaBuffer,
     /// The PLE convolution history from before the verify batch.
     ple_snap: CudaBuffer,
-    /// Running cost of a cycle with k drafts (ms), index k; seeded from
-    /// R9700 verify timings plus about 1 ms per draft.
-    cycle_ms: [q4_mtp_head_max_draft + 1]f32 = .{ 0, 13.1, 15.6, 17.9, 20.4, 22.9, 25.8, 28.9 },
-    /// Running acceptance of draft d given drafts before it were accepted.
-    accept: [q4_mtp_head_max_draft]f32 = .{ 0.8, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5 },
-    /// Cycles that measured accept[d].
-    accept_seen: [q4_mtp_head_max_draft]u32 = @splat(0),
-    cycles_since_probe: u32 = 0,
+    /// The MTP head's adaptive draft count (its estimates outlive requests).
+    adapt: qwen4_draft_count.DraftCount = .{},
+    /// ZINC_MTP_ADAPT_LOG=1: print every MTP head cycle's draft count,
+    /// acceptance and time, and the estimates every 32 cycles, to stderr.
+    adapt_log: bool = false,
     /// The committed tokens (prompt, then output) while they track the
     /// cycle positions; prompt lookup drafts from them.
     history: std.ArrayList(u32) = .empty,
@@ -1277,35 +1275,6 @@ const Q4Mtp = struct {
                 self.lookup_cooldown = 16;
             }
         }
-    }
-
-    /// Draft count with the most expected tokens per millisecond, from the
-    /// running acceptance estimates. A depth seen fewer than 8 times borrows
-    /// the one before it. Every 32 cycles it tries one more, so the costs and
-    /// the deeper acceptance stay measured.
-    fn chooseDrafts(self: *Q4Mtp, limit: u32) u32 {
-        var best: u32 = 1;
-        var best_rate: f32 = 0;
-        var expected: f32 = 1;
-        var reach: f32 = 1;
-        var p: f32 = self.accept[0];
-        var k: u32 = 1;
-        while (k <= limit) : (k += 1) {
-            if (k == 1 or self.accept_seen[k - 1] >= 8) p = self.accept[k - 1];
-            reach *= p;
-            expected += reach;
-            const rate = expected / self.cycle_ms[k];
-            if (rate > best_rate) {
-                best_rate = rate;
-                best = k;
-            }
-        }
-        self.cycles_since_probe += 1;
-        if (self.cycles_since_probe >= 32 and best < limit) {
-            self.cycles_since_probe = 0;
-            return best + 1;
-        }
-        return best;
     }
 
     fn deinit(self: *Q4Mtp, allocator: std.mem.Allocator) void {
@@ -4451,7 +4420,7 @@ pub const ForwardCuda = struct {
         if (self.q4) |*st| {
             const cap = q4_mtp_catchup_rows;
             const none = std.mem.zeroes(CudaBuffer);
-            var q: Q4Mtp = .{ .sc = null, .cap = cap, .ehin = none, .pending = none, .target = none, .zero = none, .ple_snap = none };
+            var q: Q4Mtp = .{ .sc = null, .cap = cap, .ehin = none, .pending = none, .target = none, .zero = none, .ple_snap = none, .adapt_log = envFlag("ZINC_MTP_ADAPT_LOG", false) };
             errdefer q.deinit(a);
             q.sc = try st.createScratch(self.ctx, cap);
             q.ehin = try buffer.createBuffer(self.ctx, @as(usize, cap) * h_width * 2 * f4);
@@ -5636,7 +5605,7 @@ pub const ForwardCuda = struct {
             const n_limit: u32 = if (host_io.getenv("ZINC_MTP_DRAFTS") != null)
                 @min(head_limit, @max(@as(u32, 1), envU32("ZINC_MTP_DRAFTS", q4_mtp_head_max_draft)))
             else
-                q.chooseDrafts(head_limit);
+                q.adapt.choose(head_limit);
             std.debug.assert(n_limit > 0);
             if (!head_started) {
                 cmd = try command.beginCommand(self.ctx);
@@ -5694,20 +5663,9 @@ pub const ForwardCuda = struct {
             q.lookup_accepted += accepted;
         } else {
             // The MTP head's cost and acceptance estimates see its own cycles only.
-            const alpha: f32 = 0.1;
             const elapsed_ms = @as(f32, @floatFromInt(cycle_timer.read())) / 1e6;
-            q.cycle_ms[n_drafted] += alpha * (elapsed_ms - q.cycle_ms[n_drafted]);
-            const hit = struct {
-                fn f(c: bool) f32 {
-                    return if (c) 1.0 else 0.0;
-                }
-            }.f;
-            // Draft d was judged when every draft before it was accepted.
-            for (0..@min(n_drafted, accepted + 1)) |dd| {
-                if (q.accept_seen[dd] == 0 and dd > 0) q.accept[dd] = q.accept[dd - 1];
-                q.accept[dd] += alpha * (hit(accepted > dd) - q.accept[dd]);
-                q.accept_seen[dd] += 1;
-            }
+            q.adapt.observe(n_drafted, accepted, elapsed_ms);
+            if (q.adapt_log) q.adapt.log(n_drafted, accepted, elapsed_ms);
         }
         m.cycles += 1;
         m.drafted += n_drafted;
