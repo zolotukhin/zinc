@@ -114,6 +114,9 @@ const DmmvMultiWaitPush = extern struct { p: DmmvMultiPush, target: u32 };
 /// projection that waits for `target` first (chain_wait) and/or counts its
 /// blocks done at the end (chain_signal).
 const DmmvChainPush = extern struct { p: DmmvPush, target: u32, flags: u32 };
+/// dmmv_multi4_btok8_p's push: the multi4 job, and chain_wait /
+/// chain_signal in `flags` with the wait's `target`, as DmmvChainPush.
+const DmmvMultiPPush = extern struct { p: DmmvMultiPush, target: u32, flags: u32 };
 /// ZINC_CHAIN_WAIT and ZINC_CHAIN_SIGNAL in kernels.cu.
 const chain_wait: u32 = 1;
 const chain_signal: u32 = 2;
@@ -815,6 +818,7 @@ const Pipelines = struct {
     dmmv_multi4_btok8_x4_wait: CudaPipeline, // dmmv_multi4_btok8_x4 the same way, in a slot pass of 8 rows (ROCm)
     dmmv_multi4_btok_wait_sig: [7]CudaPipeline, // the B-row waits counting their blocks done for an early SSM step (ROCm)
     dmmv_multi4_btok8_x4_wait_sig: CudaPipeline,
+    dmmv_multi4_btok8_p: CudaPipeline, // dmmv_multi4_btok8_x4's words from resident blocks over x staged once (K = 2048, ROCm)
     dmmv_q4k_experts_gu_wave: CudaPipeline, // Qwen4 decode: routed + shared gate/up/SwiGLU, a wave per row
     dmmv_q4k_experts_gu_wave_warm: CudaPipeline, // the same, one more wave touching the down slices' pages
     dmmv_q4k_experts_down_wave: CudaPipeline, // Qwen4 decode: routed + shared down, summed into hidden
@@ -1060,6 +1064,9 @@ comptime {
 }
 /// Most tokens a Qwen4 MoE verify batch runs through the decode wave kernels.
 const moe_verify_max_t: u32 = 8;
+/// dmmv_multi4_btok8_p's block: 14 waves, so two blocks (64 KB of LDS
+/// each) fit a gfx12 WGP at its ~200 VGPRs.
+const btok8_p_block: u32 = 448;
 /// Host copies for one ZINC_FITQ_CHECK comparison.
 const FitqCheck = struct {
     x: []f32,
@@ -1966,6 +1973,14 @@ pub const ForwardCuda = struct {
     /// dmmv_multi4_btok8_x4; bit-identical). ROCm; ZINC_BTOK_LDS=0 at init
     /// keeps the four-row kernels.
     use_btok_lds: bool = false,
+    /// Eight rows at K = 2048 (a Qwen4 slot pass's SSM and attention input
+    /// projections): dmmv_multi4_btok8_p, a few resident blocks that stage
+    /// x once and stream the weights, instead of dmmv_multi4_btok8_x4 (the
+    /// same words). ROCm; ZINC_BTOK8_P=0 at init keeps the x4 kernel.
+    use_btok8_p: bool = false,
+    /// dmmv_multi4_btok8_p's grid: two blocks per WGP (the unit HIP reports
+    /// as a compute unit on RDNA), each holding 64 KB of LDS.
+    btok8_p_grid: u32 = 0,
     // async decode command ring (dense path): commitAsync'd layer commands are
     // stashed here and freed after the tail commitAndWait drains the shared
     // CUstream. Defaults so the init literal need not list them.
@@ -2636,6 +2651,7 @@ pub const ForwardCuda = struct {
         pipes.dmmv_multi4_btok8_x4_wait = try init_guard.createPipeline(src.ptr, "dmmv_multi4_btok8_x4_wait");
         inline for (.{ "2", "3", "4", "5", "6", "7", "8" }, 0..) |suf, i| pipes.dmmv_multi4_btok_wait_sig[i] = try init_guard.createPipeline(src.ptr, "dmmv_multi4_btok" ++ suf ++ "_tr_wait_sig");
         pipes.dmmv_multi4_btok8_x4_wait_sig = try init_guard.createPipeline(src.ptr, "dmmv_multi4_btok8_x4_wait_sig");
+        pipes.dmmv_multi4_btok8_p = try init_guard.createPipeline(src.ptr, "dmmv_multi4_btok8_p");
         pipes.dmmv_q4k_experts_gu_wave = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_gu_wave");
         pipes.dmmv_q4k_experts_gu_wave_warm = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_gu_wave_warm");
         pipes.dmmv_q4k_experts_down_wave = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_wave");
@@ -2990,6 +3006,10 @@ pub const ForwardCuda = struct {
             // an explicit `=0` fallback for diagnosis.
             self.lightweight_rocm_commands = envFlag("ZINC_ROCM_LIGHT_COMMANDS", true);
             self.use_btok_lds = envFlag("ZINC_BTOK_LDS", true);
+            if (comptime !is_level_zero) {
+                self.btok8_p_grid = 2 * shim.cuda_sm_count(self.ctx);
+                self.use_btok8_p = self.use_btok_lds and self.btok8_p_grid > 0 and envFlag("ZINC_BTOK8_P", true);
+            }
             self.cublas_min_t = 1;
         }
         self.use_qsa_rows = envFlag("ZINC_QSA_ROWS", true);
@@ -6755,6 +6775,10 @@ pub const ForwardCuda = struct {
         std.debug.assert(T >= 2 and T <= 8);
         const blocks4 = (mp.rows[0] + mp.rows[1] + mp.rows[2] + mp.rows[3]) / 4;
         const lds = T == 8 and self.use_btok_lds;
+        // dmmv_multi4_btok8_p stages all of x (64 KB) and takes four rows a
+        // wave, so every segment's rows come in fours.
+        const persistent = lds and self.use_btok8_p and mp.K == 2048 and mp.rows[0] % 4 == 0 and mp.rows[1] % 4 == 0 and
+            mp.rows[2] % 4 == 0 and mp.rows[3] % 4 == 0;
         // The record is used here or nowhere: a launch that does not take it
         // below is recorded in order, after the producer launch, and a record
         // left behind must not pair with a later launch.
@@ -6766,6 +6790,12 @@ pub const ForwardCuda = struct {
             const signal = self.slot_in_signal;
             const wp = DmmvMultiWaitPush{ .p = mp, .target = self.chain_total };
             const bufs = [_]*const CudaBuffer{ w[0], w[1], w[2], w[3], x, y[0], y[1], y[2], y[3], &self.chain_buf };
+            if (persistent) {
+                const pp = DmmvMultiPPush{ .p = mp, .target = self.chain_total, .flags = chain_wait | (if (signal) chain_signal else 0) };
+                cmd.dispatchUnordered(&self.pipes.dmmv_multi4_btok8_p, .{ self.btok8_p_grid, 1, 1 }, .{ btok8_p_block, 1, 1 }, &bufs, &pp, @sizeOf(DmmvMultiPPush), 0);
+                if (signal) self.chainLiveSet(cmd, self.btok8_p_grid, y[0]);
+                return;
+            }
             const grid = if (lds) ceilDiv(blocks4, 4) else blocks4;
             const pipe = if (lds)
                 (if (signal) &self.pipes.dmmv_multi4_btok8_x4_wait_sig else &self.pipes.dmmv_multi4_btok8_x4_wait)
@@ -6775,6 +6805,11 @@ pub const ForwardCuda = struct {
             if (signal) self.chainLiveSet(cmd, grid, y[0]);
             return;
         };
+        if (persistent) {
+            const pp = DmmvMultiPPush{ .p = mp, .target = 0, .flags = 0 };
+            cmd.dispatch(&self.pipes.dmmv_multi4_btok8_p, .{ self.btok8_p_grid, 1, 1 }, .{ btok8_p_block, 1, 1 }, &.{ w[0], w[1], w[2], w[3], x, y[0], y[1], y[2], y[3], &self.chain_buf }, &pp, @sizeOf(DmmvMultiPPush), 0);
+            return;
+        }
         const pipe = if (lds) &self.pipes.dmmv_multi4_btok8_x4 else &self.pipes.dmmv_multi4_btok[T - 2];
         cmd.dispatch(pipe, .{ if (lds) ceilDiv(blocks4, 4) else blocks4, 1, 1 }, .{ if (lds) 256 else 64, 1, 1 }, &.{ w[0], w[1], w[2], w[3], x, y[0], y[1], y[2], y[3] }, &mp, @sizeOf(DmmvMultiPush), 0);
     }
