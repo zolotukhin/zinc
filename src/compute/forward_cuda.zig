@@ -7180,7 +7180,9 @@ pub const ForwardCuda = struct {
         // A slot pass's router goes early beside the FFN mixer's launch,
         // whose up mix blocks write `x` and count themselves done
         // (fusedNormDownUpTok): moe_router_topk_bf16_wait waits for them.
-        if (comptime is_rocm and !is_level_zero) if (self.slotEarlyRouter(T)) if (self.chainLiveNext(x)) |target| if (bf16) {
+        // Only the BF16 copy has a _wait form; otherwise the record stays
+        // and lapses at the next check (this launch moves dispatch_seq).
+        if (comptime is_rocm and !is_level_zero) if (bf16 and self.slotEarlyRouter(T)) if (self.chainLiveNext(x)) |target| {
             const wp = RouterTopkWaitPush{ .r = rp.*, .target = target };
             cmd.dispatchUnordered(&self.pipes.moe_router_topk_bf16_wait, .{ ceilDiv(d.n_experts, 4), T, 1 }, .{ 128, 1, 1 }, &.{ w, x, logits, out, &self.router_done_buf, &self.moe_group_buf, &self.chain_buf }, &wp, @sizeOf(RouterTopkWaitPush), 0);
             return;

@@ -8,10 +8,12 @@ const shim = @import("c.zig").shim;
 const CudaBuffer = @import("buffer.zig").CudaBuffer;
 const CudaPipeline = @import("pipeline.zig").CudaPipeline;
 
-/// Kernel launches recorded by any command so far. A launch that went early
-/// beside its producer (ForwardCuda.chain_live) uses it to tell that nothing
-/// else was launched in between, also across commands, which on ROCm share
-/// the context's one stream.
+/// Kernel launches recorded by any command so far, and uploads
+/// (buffer.upload / uploadAsync). A launch that went early beside its
+/// producer (ForwardCuda.chain_live) uses it to tell that nothing else went
+/// on the stream in between, also across commands, which on ROCm share the
+/// context's one stream. A plain global: commands are recorded on one
+/// thread, the one running the forward pass.
 pub var dispatch_seq: u64 = 0;
 
 /// A recorded stream batch that launches compute kernels on the GPU.
