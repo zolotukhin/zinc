@@ -371,6 +371,136 @@ test "the listed rows sample exactly as the whole vocabulary, with or without a 
     }
 }
 
+/// The threshold lmq4_sample_tau_top (kernels.cu) takes from the exact
+/// logits of distinct rows, mirrored for the tests below:
+/// max(e_k, e_anchor - margin), e_j the j-th largest of `exact` (no bound
+/// when there are fewer than j), and e_1 at least `best`, the exact logit of
+/// a row, when anchor is 1.
+fn testThreshold(exact: []f32, k: u32, anchor: u32, margin_: f32, best: f32) f32 {
+    std.mem.sort(f32, exact, {}, std.sort.desc(f32));
+    const none = -std.math.floatMax(f32);
+    const ek = if (k >= 1 and k <= exact.len) exact[k - 1] else none;
+    var ea = if (anchor >= 1 and anchor <= exact.len) exact[anchor - 1] else none;
+    if (anchor <= 1) ea = @max(ea, best);
+    return @max(ek, ea - margin_);
+}
+
+/// select's list (kernels.cu, lmq4_sample_select_token) from the rescored
+/// rows `rows` of `logits`: every one at or above max(v_k, v_anchor -
+/// margin), the ranks taken among those rows and clamped to their count.
+fn testSelect(logits: []const f32, rows: []const u32, k: u32, anchor: u32, margin_: f32, out: *std.ArrayList(u32), scratch: []f32) !void {
+    out.clearRetainingCapacity();
+    if (rows.len == 0) return;
+    for (rows, 0..) |r, i| scratch[i] = logits[r];
+    const v = scratch[0..rows.len];
+    std.mem.sort(f32, v, {}, std.sort.desc(f32));
+    const vk = v[@min(@max(k, 1), rows.len) - 1];
+    const va = v[@min(@max(anchor, 1), rows.len) - 1];
+    const floor = @max(vk, va - margin_);
+    for (rows) |r| if (logits[r] >= floor) try out.append(std.testing.allocator, r);
+    std.mem.sort(u32, out.items, {}, std.sort.asc(u32));
+}
+
+/// Higher score first; equal scores by lower row.
+fn byScore(comptime V: usize) type {
+    return struct {
+        fn f(sc: *const [V]f32, a: u32, b: u32) bool {
+            return sc[a] > sc[b] or (sc[a] == sc[b] and a < b);
+        }
+    };
+}
+
+/// lmq4_sample_select_tau's list (kernels.cu): the rescored rows at or
+/// above `tau` only, ranked among themselves, with no k term when fewer
+/// than k reach it.
+fn testSelectTau(logits: []const f32, rows: []const u32, tau: f32, k: u32, anchor: u32, margin_: f32, out: *std.ArrayList(u32), scratch: []f32) !void {
+    out.clearRetainingCapacity();
+    var n: usize = 0;
+    for (rows) |r| if (logits[r] >= tau) {
+        scratch[n] = logits[r];
+        n += 1;
+    };
+    const v = scratch[0..n];
+    std.mem.sort(f32, v, {}, std.sort.desc(f32));
+    const none = -std.math.floatMax(f32);
+    const vk = if (k >= 1 and k <= n) v[k - 1] else none;
+    const va = if (anchor >= 1 and anchor <= n) v[anchor - 1] else none;
+    const floor = @max(vk, va - margin_);
+    for (rows) |r| if (logits[r] >= tau and logits[r] >= floor) try out.append(std.testing.allocator, r);
+    std.mem.sort(u32, out.items, {}, std.sort.asc(u32));
+}
+
+test "a threshold from the exact logits of the best rows by score lists what the whole head lists" {
+    // Scores err from the logits by at most `bound`; rows are rescored when
+    // score + bound reaches the threshold. The threshold must stay at or
+    // below max(v_k, v_anchor - margin), and select's list from the rescored
+    // rows must equal the whole head's, with or without penalty ranks.
+    const V = 4096;
+    const group = 256;
+    const J = 4;
+    const extra = 32; // ZINC_LMQ4_TOP_EXTRA
+    var prng = std.Random.DefaultPrng.init(2026);
+    const r = prng.random();
+    var logits: [V]f32 = undefined;
+    var score: [V]f32 = undefined;
+    var all_rows: [V]u32 = undefined;
+    var scratch: [V]f32 = undefined;
+    var rescored: std.ArrayList(u32) = .empty;
+    defer rescored.deinit(std.testing.allocator);
+    var got: std.ArrayList(u32) = .empty;
+    defer got.deinit(std.testing.allocator);
+    var want: std.ArrayList(u32) = .empty;
+    defer want.deinit(std.testing.allocator);
+    for (&all_rows, 0..) |*x, i| x.* = @intCast(i);
+    for (0..400) |trial| {
+        const bound: f32 = if (trial % 3 == 0) 0.5 else 4.0;
+        // Common rows cluster at the front, as in a BPE vocabulary.
+        for (&logits, &score, 0..) |*l, *s, i| {
+            const front: f64 = if (i < 300) 6.0 else 0.0;
+            const spike: f64 = if (i % 97 == 0) 8.0 else 0.0;
+            l.* = @floatCast(r.floatNorm(f64) * 3.0 + front + spike);
+            s.* = l.* + (r.float(f32) * 2.0 - 1.0) * bound;
+        }
+        const k: u32 = ([_]u32{ 1, 20, 64, 128, 200 })[trial % 5];
+        const anchor: u32 = if (trial % 4 == 0) 1 + @as(u32, @intCast(trial % 37)) else 1;
+        const kk = @max(k, anchor);
+        const m: f32 = ([_]f32{ 3.0, 21.0, 30.0 })[trial % 3];
+        // Each group's J best rows by score, then the first kk + extra by score.
+        var picked: [V / group * J]u32 = undefined;
+        var n: usize = 0;
+        var g: usize = 0;
+        while (g < V) : (g += group) {
+            var idx: [group]u32 = undefined;
+            for (&idx, 0..) |*x, i| x.* = @intCast(g + i);
+            std.mem.sort(u32, &idx, @as(*const [V]f32, &score), byScore(V).f);
+            for (idx[0..J]) |x| {
+                picked[n] = x;
+                n += 1;
+            }
+        }
+        std.mem.sort(u32, picked[0..n], @as(*const [V]f32, &score), byScore(V).f);
+        const take = @min(kk + extra, n);
+        var exact: [V / group * J]f32 = undefined;
+        for (picked[0..take], 0..) |x, i| exact[i] = logits[x];
+        const best_row = std.mem.indexOfMax(f32, &score);
+        const tau = testThreshold(exact[0..take], k, anchor, m, logits[best_row]);
+
+        var sorted = logits;
+        std.mem.sort(f32, &sorted, {}, std.sort.desc(f32));
+        const floor = @max(sorted[k - 1], sorted[anchor - 1] - m);
+        try std.testing.expect(tau <= floor);
+
+        rescored.clearRetainingCapacity();
+        for (score, 0..) |s, i| if (s + bound >= tau) try rescored.append(std.testing.allocator, @intCast(i));
+        try testSelect(&logits, rescored.items, k, anchor, m, &got, &scratch);
+        try testSelect(&logits, &all_rows, k, anchor, m, &want, &scratch);
+        try std.testing.expectEqualSlices(u32, want.items, got.items);
+        // Selecting among the rescored rows at or above tau lists the same rows.
+        try testSelectTau(&logits, rescored.items, tau, k, anchor, m, &got, &scratch);
+        try std.testing.expectEqualSlices(u32, want.items, got.items);
+    }
+}
+
 test "the margin scales with temperature" {
     try std.testing.expectApproxEqAbs(@as(f32, 21.0), margin(0.7), 1e-4);
     try std.testing.expectEqual(@as(u32, max_top_k), (Params{ .temperature = 1, .top_k = 0 }).effectiveTopK());
