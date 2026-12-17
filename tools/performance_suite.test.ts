@@ -1,5 +1,7 @@
 import { expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import {
   requireObservedMtp,
@@ -26,6 +28,7 @@ import {
   defaultCudaCases,
   defaultIntelCases,
   defaultMetalCases,
+  discoverMetalCases,
   defaultMaxTokensForModelId,
   defaultPromptForModelId,
   defaultRdnaCases,
@@ -49,6 +52,7 @@ import {
   parseZincVersionOutput,
   prefersChatPrompt,
   remoteSshFailureSummary,
+  RETIRED_BENCHMARK_MODEL_IDS,
   rdnaEnvValue,
   rdnaNodeEnvKey,
   rdnaTargetIdentity,
@@ -674,6 +678,7 @@ test('default Metal cases use managed cache ids and replace Qwen 3.6 with Qwen 3
   expect(qwen38Dense?.model_path).toBe('/tmp/models/qwen38-27b-q4k-m/model.gguf');
   expect(qwen38Dense?.prompt_mode).toBe('chat');
   expect(cases.some((entry) => entry.id === 'qwen36-27b-q4k-m')).toBe(false);
+  expect(cases.some((entry) => entry.id === 'qwen35-9b-q4k-m')).toBe(false);
 });
 
 test('the default benchmark selection includes Inkling on RDNA and skips Gemma on every backend', () => {
@@ -704,7 +709,6 @@ test('RDNA case definitions include Muse, Gemma, and current Qwen rows', () => {
   const gemma26 = cases.find((entry) => entry.id === 'gemma4-26b-a4b-q4k-m');
   const gemma31 = cases.find((entry) => entry.id === 'gemma4-31b-q4k-m');
   const qwen38Dense = cases.find((entry) => entry.id === 'qwen38-27b-q4k-m');
-  const qwen35 = cases.find((entry) => entry.id === 'qwen35-9b-q4k-m');
 
   expect(muse?.model_path).toBe(
     '/root/models/muse-glimmer/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf',
@@ -729,36 +733,55 @@ test('RDNA case definitions include Muse, Gemma, and current Qwen rows', () => {
   expect(qwen38Dense?.max_tokens).toBe(96);
 
   expect(cases.some((entry) => entry.id === 'qwen36-27b-q4k-m')).toBe(false);
-
-  expect(qwen35?.model_path).toBe('/root/models/Qwen3.5-9B-Q4_K_M.gguf');
-  expect(qwen35?.prompt_mode).toBe('chat');
-  expect(qwen35?.prompt).toContain('teammate sent');
-  expect(qwen35?.max_tokens).toBe(96);
+  expect(cases.some((entry) => entry.id === 'qwen35-9b-q4k-m')).toBe(false);
 });
 
 test('default Intel cases use the remote managed cache layout', () => {
   const cases = defaultIntelCases('/remote/cache');
-  expect(cases.map((entry) => entry.id)).toEqual([
-    'gemma4-26b-a4b-q4k-m',
-    'gemma4-31b-q4k-m',
-    'qwen35-9b-q4k-m',
-  ]);
+  expect(cases.map((entry) => entry.id)).toEqual(['gemma4-26b-a4b-q4k-m', 'gemma4-31b-q4k-m']);
   expect(cases.some((entry) => entry.id === 'qwen38-27b-q4k-m')).toBe(false);
-  const qwen = cases.find((entry) => entry.id === 'qwen35-9b-q4k-m');
   const gemma = cases.find((entry) => entry.id === 'gemma4-26b-a4b-q4k-m');
 
-  expect(qwen?.model_path).toBe('/remote/cache/qwen35-9b-q4k-m/model.gguf');
-  expect(qwen?.prompt_mode).toBe('chat');
-  expect(qwen?.context_tokens).toBe(512);
   expect(gemma?.model_path).toBe('/remote/cache/gemma4-26b-a4b-q4k-m/model.gguf');
   expect(gemma?.prompt_mode).toBe('chat');
+  expect(gemma?.context_tokens).toBe(512);
   expect(gemma?.notes).toEqual(['Intel Arc Vulkan comparison against llama.cpp on the same host']);
 });
 
-test('default CUDA cases exclude unvalidated Qwen 3.8 and retired Qwen 3.6 27B rows', () => {
+test('default CUDA cases exclude unvalidated Qwen 3.8 and retired Qwen 3.5 and 3.6 rows', () => {
   const ids = defaultCudaCases('/remote/models').map((entry) => entry.id);
   expect(ids).not.toContain('qwen38-27b-q4k-m');
   expect(ids).not.toContain('qwen36-27b-q4k-m');
+  expect(ids).not.toContain('qwen35-9b-q4k-m');
+});
+
+test('model discovery skips retired Qwen 3.5 and 3.6 GGUFs left on a host', async () => {
+  // Remote discovery keys on the id canonicalized from each GGUF path.
+  for (const file of [
+    '/root/models/Qwen3.5-9B-Q4_K_M.gguf',
+    '/root/models/Qwen3.6-27B-Q4_K_M.gguf',
+    '/root/models/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf',
+    '/root/models/qwen35-9b-q4k-m/model.gguf',
+  ])
+    expect(RETIRED_BENCHMARK_MODEL_IDS.has(canonicalModelIdFromPath(file))).toBe(true);
+  for (const file of [
+    '/root/models/Qwen3.8-27B-Q4_K_M.gguf',
+    '/root/models/qwen4-35b-a3b-q4k-m/Qwen4-35B-A3B-Q4_K_M.gguf',
+    '/root/models/Qwen3-0.6B-Q8_0.gguf',
+  ])
+    expect(RETIRED_BENCHMARK_MODEL_IDS.has(canonicalModelIdFromPath(file))).toBe(false);
+
+  const root = mkdtempSync(join(tmpdir(), 'zinc-discovery-'));
+  try {
+    for (const id of ['qwen35-9b-q4k-m', 'qwen36-27b-q4k-m', 'qwen38-27b-q4k-m']) {
+      mkdirSync(join(root, id));
+      writeFileSync(join(root, id, 'model.gguf'), '');
+    }
+    const cases = await discoverMetalCases(root);
+    expect(cases.map((entry) => entry.id)).toEqual(['qwen38-27b-q4k-m']);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('llama device args support Intel Vulkan0 and no-device modes', () => {

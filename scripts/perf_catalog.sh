@@ -2,7 +2,7 @@
 # Catalog decode-perf measurement across the NVIDIA node's GPUs (RTX 5090 + 4090).
 #
 # Drives `dbg_cuda gen` for each catalog model — which runs that arch's REAL
-# decodeStep (qwen35/qwen36 = ForwardCuda async CUstream/CUevent ring; gemma4 =
+# decodeStep (qwen38 = ForwardCuda async CUstream/CUevent ring; gemma4 =
 # ForwardGemma, currently sync-per-layer) — for NGEN greedy tokens and reports
 # the steady-state tok/s the harness prints. The qwen path exercises the async
 # ring; the gemma path is sync-per-layer (no ring ported yet) = the headroom.
@@ -45,14 +45,13 @@ ONLY=${ZINC_ONLY:-}
 cd "$HOME/workspace/zinc" || { echo "no ~/workspace/zinc"; exit 1; }
 
 # --- catalog ---
-NAMES=(qwen35-9b      qwen38-27b  gemma4-31b      gemma4-26b)
+NAMES=(qwen38-27b  gemma4-31b      gemma4-26b)
 PATHS=(
-  "$HOME/workspace/Qwen3.5-9B-Q4_K_M.gguf"
   "$MD/Qwen3.8-27B-Q4_K_M.gguf"
   "$MD/gemma-4-31B-it-Q4_K_M.gguf"
   "$MD/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf"
 )
-ENGINE=(ForwardCuda-async ForwardCuda-async ForwardGemma-sync ForwardGemma-sync)
+ENGINE=(ForwardCuda-async ForwardGemma-sync ForwardGemma-sync)
 
 # --- build once (NVRTC compiles per-device at runtime) ---
 echo "building cuda-dbg (one build runs on every GPU)..."

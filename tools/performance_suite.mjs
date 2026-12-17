@@ -44,6 +44,13 @@ const DEFAULT_RDNA_WORKDIR = '/root/zinc-bench';
 const DEFAULT_RDNA_MODEL_ROOT = '/root/models';
 const TARGET_ORDER = ['rdna-rocm', 'rdna', 'rdna-zinc-rt', 'cuda', 'intel', 'metal'];
 const MAX_CAPTURE_CHARS = 256_000;
+// Qwen 3.5 and 3.6 stay in the model catalog but are no longer benchmarked.
+// Discovery skips them, so a GGUF left on a host does not bring them back.
+export const RETIRED_BENCHMARK_MODEL_IDS = new Set([
+  'qwen35-9b-q4k-m',
+  'qwen36-27b-q4k-m',
+  'qwen36-35b-a3b-q4k-xl',
+]);
 
 export function benchmarkIncludesModel(id, selected = null) {
   return selected ? selected.has(id) : !id.toLowerCase().startsWith('gemma');
@@ -2765,18 +2772,6 @@ export function defaultMetalCases(modelRoot) {
       notes: ['Large-model Metal path'],
     },
     {
-      id: 'qwen35-9b-q4k-m',
-      model_id: 'qwen35-9b-q4k-m',
-      label: 'Qwen 3.5 9B Q4_K_M',
-      family: 'Qwen 3.5',
-      quant: 'Q4_K_M',
-      model_path: modelPath(modelRoot, 'qwen35-9b-q4k-m'),
-      prompt_mode: 'chat',
-      prompt: defaultPromptForModelId('qwen35-9b-q4k-m'),
-      max_tokens: defaultMaxTokensForModelId('qwen35-9b-q4k-m'),
-      notes: ['Chat-template path; reasoning content is captured by the benchmark parser'],
-    },
-    {
       id: 'qwen38-27b-q4k-m',
       model_id: 'qwen38-27b-q4k-m',
       label: 'Qwen 3.8 27B Dense Q4_K_M',
@@ -3042,7 +3037,7 @@ export function buildMeasurementPhases(
   return phases.filter((phase) => phaseEnabled(requestedPhase, phase.phase));
 }
 
-async function discoverMetalCases(modelRoot) {
+export async function discoverMetalCases(modelRoot) {
   let entries;
   try {
     entries = await fs.readdir(modelRoot, { withFileTypes: true });
@@ -3054,6 +3049,7 @@ async function discoverMetalCases(modelRoot) {
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const id = entry.name;
+    if (RETIRED_BENCHMARK_MODEL_IDS.has(id)) continue;
     const modelFile = modelPath(modelRoot, id);
     if (!(await pathExists(modelFile))) continue;
     const chatPrompt = prefersChatPrompt(id);
@@ -3133,17 +3129,6 @@ export function defaultRdnaCases(modelRoot) {
       notes: ['RDNA4 dense Gemma comparison against llama.cpp server'],
     },
     {
-      id: 'qwen35-9b-q4k-m',
-      label: 'Qwen 3.5 9B Q4_K_M',
-      family: 'Qwen 3.5',
-      quant: 'Q4_K_M',
-      model_path: path.join(modelRoot, 'Qwen3.5-9B-Q4_K_M.gguf'),
-      prompt_mode: 'chat',
-      prompt: defaultPromptForModelId('qwen35-9b-q4k-m'),
-      max_tokens: defaultMaxTokensForModelId('qwen35-9b-q4k-m'),
-      notes: ['RDNA4 small Qwen comparison against llama.cpp server'],
-    },
-    {
       id: 'qwen4-35b-a3b-q4k-m',
       label: 'Qwen4 35B-A3B MoE Q4_K_M',
       family: 'Qwen4',
@@ -3205,7 +3190,8 @@ async function discoverRemoteCases(modelRoot, creds, note) {
         max_tokens: defaultMaxTokensForModelId(id),
         notes: [note],
       };
-    });
+    })
+    .filter((entry) => !RETIRED_BENCHMARK_MODEL_IDS.has(entry.id));
 }
 
 async function discoverRdnaCases(modelRoot, creds) {

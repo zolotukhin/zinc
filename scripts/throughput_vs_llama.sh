@@ -19,10 +19,9 @@
 # 5090 CONTINUOUSLY → every round here tags CONTENDED and the GATE VERDICT prints
 # BLOCKED (0 clean). Confirmed live this date: ZINC0/ZINCM/llama all 5 rounds
 # contended, medians empty. To run the flip gate co-tenant-safely WITHOUT a clean
-# window: use the SMALL model `MODEL=$HOME/workspace/Qwen3.5-9B-Q4_K_M.gguf` (~5GB —
-# fits alongside e27's 16GB gemma-26b under the 24GB cap; reloads ~15s not ~45s, far
-# lower WSL2-wedge risk than gemma-31b's 17GB). The ZINCM-vs-ZINC0 flip decision does
-# NOT need llama (llama may not support qwen35's hybrid-SSM), but a TRUSTWORTHY result
+# window: point `MODEL=` at a small GGUF that fits alongside e27's 16GB gemma-26b
+# under the 24GB cap (faster reloads and far lower WSL2-wedge risk than gemma-31b's
+# 17GB). The ZINCM-vs-ZINC0 flip decision does NOT need llama, but a TRUSTWORTHY result
 # still needs a clean 5090 window — the contention guard only EXCLUDES garbage, it
 # can't manufacture clean rounds. Flip ZINC_BATCH_MROW default-on only on a CLEAN run.
 set -u
