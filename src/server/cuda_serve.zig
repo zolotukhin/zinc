@@ -40,6 +40,7 @@ const prefill_policy = @import("../compute/prefill_policy.zig");
 const shim = @import("../cuda/c.zig").shim;
 const mtp_policy = @import("mtp_policy.zig");
 const candidate_sampler = @import("../compute/candidate_sampler.zig");
+const slot_pipeline = @import("slot_pipeline.zig");
 
 pub const MtpCapability = mtp_policy.Capability;
 pub const SubmitOptions = mtp_policy.SubmitOptions;
@@ -113,6 +114,14 @@ pub const Forward = union(enum) {
             .inkling => |model| if (comptime is_rocm) try model.decodeBatch(tokens, positions, slots, out) else unreachable,
         }
         try self.checkExecution();
+    }
+    /// The Qwen4 forward when `B` rows' slot passes may overlap
+    /// (ForwardCuda.slotPipelineOk), else null.
+    fn slotPipeline(self: Forward, B: usize) ?*forwardcuda.ForwardCuda {
+        return switch (self) {
+            .qwen => |q| if (B >= 2 and B <= slot_pipeline.max_rows and q.slotPipelineOk(@intCast(B))) q else null,
+            .gemma, .inkling => null,
+        };
     }
     /// Clear a reused slot's accumulated state before a new request prefills into
     /// it. No-op for gemma (attention-only, position-indexed KV overwritten on
@@ -579,11 +588,132 @@ pub const ServeEngine = struct {
 
     fn requestShouldStop(self: *ServeEngine, req: anytype) bool {
         if (self.requestCancelled(req.id)) return true;
+        return self.requestEnded(req);
+    }
+
+    /// The request reached its token budget or emitted EOS or EOT.
+    fn requestEnded(self: *ServeEngine, req: anytype) bool {
         if (req.shouldStop(self.eos)) return true;
         const eot = self.eot orelse return false;
         if (req.generated_tokens.items.len == 0) return false;
         return req.generated_tokens.items[req.generated_tokens.items.len - 1] == eot;
     }
+
+    /// slot_pipeline's device: the Qwen4 forward's slot passes.
+    const SlotPassDevice = struct {
+        q: *forwardcuda.ForwardCuda,
+
+        pub fn beginHost(self: *SlotPassDevice, tokens: []const u32, positions: []const u32, slots: []const u32) !void {
+            try self.q.checkExecution();
+            try self.q.slotPassBegin(.{ .host = tokens }, positions, slots);
+        }
+        pub fn beginPrevious(self: *SlotPassDevice, positions: []const u32, slots: []const u32) !void {
+            try self.q.slotPassBegin(.previous, positions, slots);
+        }
+        pub fn continueWith(self: *SlotPassDevice, tokens: []const u32) !void {
+            try self.q.slotPassContinue(tokens);
+        }
+        pub fn finish(self: *SlotPassDevice, out: []u32) !void {
+            try self.q.slotPassFinish(out);
+        }
+        pub fn abort(self: *SlotPassDevice) void {
+            self.q.slotPassAbort();
+        }
+    };
+
+    /// slot_pipeline's host: the requests in the pass's slots. It does
+    /// per pass what the worker loop does after an ordinary pass, with one
+    /// lock and one wake-up for all rows instead of several per row.
+    const SlotPassHost = struct {
+        engine: *ServeEngine,
+        timer: *?host_io.Timer,
+        /// When the last pass's tokens arrived, or the first pass began:
+        /// each pass's decode time runs from there to its tokens.
+        last_ns: u64,
+
+        pub fn mayRunAhead(self: *SlotPassHost, slots: []const u32, live: []const bool) bool {
+            const e = self.engine;
+            var rows: [slot_pipeline.max_rows]slot_pipeline.RowState = undefined;
+            e.mutex.lock();
+            defer e.mutex.unlock();
+            for (slots, live, rows[0..slots.len]) |slot, alive, *row| {
+                // A row whose request ended has released its slot.
+                const req = if (e.sched.slots[slot]) |*r| r else return false;
+                row.* = .{
+                    .live = alive,
+                    .generated = req.generated_tokens.items.len,
+                    .max_tokens = req.params.max_tokens,
+                    .cancelled = if (e.registry.get(req.id)) |chan| chan.cancelled else true,
+                };
+            }
+            return slot_pipeline.runAheadAllowed(rows[0..slots.len], e.sched.pending.items.len != 0 and e.sched.hasFreeSlot());
+        }
+
+        pub fn publish(self: *SlotPassHost, slots: []const u32, live: []bool, out: []const u32) void {
+            const e = self.engine;
+            var elapsed: u64 = 0;
+            if (self.timer.*) |*tm| {
+                const now = tm.read();
+                elapsed = now -| self.last_ns;
+                self.last_ns = now;
+            }
+            var appended: u64 = 0;
+            for (slots, live, out) |slot, *alive, tok| {
+                if (!alive.*) continue;
+                const req = &e.sched.slots[slot].?;
+                req.appendToken(tok) catch {
+                    e.failSlot(slot);
+                    alive.* = false;
+                    continue;
+                };
+                appended += 1;
+            }
+            // One lock and one broadcast publish every row's token, record
+            // its decode time and read its cancel flag.
+            var cancelled: [slot_pipeline.max_rows]bool = @splat(false);
+            e.mutex.lock();
+            for (slots, live, out, 0..) |slot, alive, tok, r| {
+                if (!alive) continue;
+                const req = &e.sched.slots[slot].?;
+                const chan = e.registry.get(req.id) orelse {
+                    cancelled[r] = true;
+                    continue;
+                };
+                chan.tokens.append(e.allocator, tok) catch {
+                    chan.failed = true;
+                };
+                if (elapsed != 0) {
+                    chan.decode_tokens += 1;
+                    chan.decode_wall_ns += elapsed;
+                }
+                cancelled[r] = chan.cancelled;
+            }
+            e.mutex.unlock();
+            e.cond.broadcast();
+            if (self.timer.* != null) {
+                _ = e.decode_wall_ns.fetchAdd(elapsed, .monotonic);
+                _ = e.decode_tokens.fetchAdd(appended, .monotonic);
+                _ = e.decode_steps.fetchAdd(1, .monotonic);
+                if (appended > e.peak_batch.load(.monotonic)) e.peak_batch.store(appended, .monotonic);
+            }
+            for (slots, live, 0..) |slot, *alive, r| {
+                if (!alive.*) continue;
+                if (cancelled[r] or e.requestEnded(&e.sched.slots[slot].?)) {
+                    e.finishSlot(slot);
+                    alive.* = false;
+                }
+            }
+        }
+
+        pub fn fail(self: *SlotPassHost, slots: []const u32, live: []bool, err: anyerror) void {
+            const e = self.engine;
+            log.err("batched decode failed for {d} active request(s): {s}", .{ slots.len, @errorName(err) });
+            for (slots, live) |slot, *alive| {
+                if (alive.* and e.sched.slots[slot] != null) e.failSlot(slot);
+                alive.* = false;
+            }
+        }
+    };
 
     /// MTP owns the single-sequence KV while ordinary requests use slot KV.
     /// Reset and prefill the corresponding state at every request boundary.
@@ -861,6 +991,15 @@ pub const ServeEngine = struct {
                 dec_buf[ndec] = slot_id;
                 ndec += 1;
             }
+            if (ndec > 0) if (fwd.slotPipeline(ndec)) |q| {
+                // Qwen4 slot rows: overlap the passes until the batch changes
+                // (slot_pipeline.zig). ZINC_SLOT_PIPELINE=0 takes the
+                // pass-by-pass path below.
+                var dev: SlotPassDevice = .{ .q = q };
+                var host: SlotPassHost = .{ .engine = self, .timer = &timer_opt, .last_ns = if (timer_opt) |*tm| tm.read() else 0 };
+                slot_pipeline.run(&dev, &host, sls[0..ndec], tks[0..ndec], pss[0..ndec]);
+                continue;
+            };
             if (ndec > 0) {
                 const dec_t0 = if (timer_opt) |*tm| tm.read() else 0;
                 fwd.decodeBatch(tks[0..ndec], pss[0..ndec], sls[0..ndec], out[0..ndec]) catch |err| {
