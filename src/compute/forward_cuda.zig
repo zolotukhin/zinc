@@ -110,9 +110,27 @@ const RouterGuDownPush = extern struct { f: RouterGuPush, d: ExpertsWavePush, gu
 const DmmvMultiPush = extern struct { K: u32, rows: [4]u32, types: [4]u32 };
 /// Byte-matches `DmmvMultiWaitPush` in kernels.cu.
 const DmmvMultiWaitPush = extern struct { p: DmmvMultiPush, target: u32 };
+/// Byte-matches `DmmvChainPush` in kernels.cu: a slot pass's B-row Q8_0
+/// projection that waits for `target` first (chain_wait) and/or counts its
+/// blocks done at the end (chain_signal).
+const DmmvChainPush = extern struct { p: DmmvPush, target: u32, flags: u32 };
+/// ZINC_CHAIN_WAIT and ZINC_CHAIN_SIGNAL in kernels.cu.
+const chain_wait: u32 = 1;
+const chain_signal: u32 = 2;
+/// The most rows at which a slot pass's mixer launch goes early beside its
+/// block output's producer (ForwardCuda.slotEarlyHc). On the R9700 (Qwen4
+/// 35B-A3B, server path) the early launch gained 0.3-0.8% at 2..7 rows and
+/// lost 1.4% at 8.
+const slot_early_hc_max_rows: u32 = 7;
+/// Byte-matches `RouterTopkWaitPush` in kernels.cu.
+const RouterTopkWaitPush = extern struct { r: RouterTopkPush, target: u32 };
 /// Where a launch whose blocks count themselves done was recorded, and what
-/// they write (see ForwardCuda.chain_live).
-pub const ChainLive = struct { cmd: ?*anyopaque, count: u32, out: *const CudaBuffer };
+/// they write (see ForwardCuda.chain_live). `seq` is command.dispatch_seq
+/// right after it and `target` the running total with its blocks: a slot
+/// pass's consumer, perhaps in the next command (on ROCm the same stream),
+/// goes early only when nothing was launched or copied in between
+/// (ForwardCuda.chainLiveNext).
+pub const ChainLive = struct { cmd: ?*anyopaque, count: u32, out: *const CudaBuffer, seq: u64 = 0, target: u32 = 0 };
 const AttnSplitPush = extern struct {
     head_dim: u32,
     n_heads: u32,
@@ -195,6 +213,9 @@ const SsmDecodeRowsPush = extern struct {
 };
 /// ZINC_SSM_ROWS_MAX in kernels.cu.
 const ssm_rows_max = 8;
+/// Byte-matches `SsmRowsChainPush` in kernels.cu: ssm_decode_fused_rows_nt's
+/// push and, for its _wait forms, the producers' total to wait for.
+const SsmRowsChainPush = extern struct { r: SsmDecodeRowsPush, target: u32 };
 
 /// Most tokens one ssm_decode_fused launch scans (a speculative verify). Its
 /// 16 blocks scan one token after another, so prefill keeps the wide kernels.
@@ -679,6 +700,8 @@ const Pipelines = struct {
     dmmv_q8_0_btok: [26]CudaPipeline, // Effort 28: Q8_0 small-B token-batch matvec
     dmmv_q8_0_btok_r4: [7]CudaPipeline, // 2..8 tokens, four rows per block (bit-identical)
     dmmv_q8_0_btok8_r4x4: CudaPipeline, // 8 tokens, 16 rows per block over activations in LDS (bit-identical)
+    dmmv_q8_0_btok8_r4x4_chain: CudaPipeline, // the same in a slot pass's chain: wait first and/or count done (ROCm)
+    dmmv_q8_0_btok_r4_chain: [6]CudaPipeline, // dmmv_q8_0_btok<T>_r4_tr (T = 2..7) the same way (ROCm)
     rope: CudaPipeline,
     kv_cache_write: CudaPipeline,
     naive_attention: CudaPipeline,
@@ -717,6 +740,10 @@ const Pipelines = struct {
     ssm_decode_fused: CudaPipeline, // Qwen4: conv1d_prepare + delta-net + gated norm, a few tokens
     ssm_decode_fused_nt: CudaPipeline, // the same, writing the state with non-temporal stores
     ssm_decode_fused_rows: CudaPipeline, // Qwen4's slot rows: ssm_decode_fused for every row in one launch
+    ssm_decode_fused_rows_nt: CudaPipeline, // the same as decode runs each row: NT state stores, inputs ahead (ROCm)
+    ssm_decode_fused_rows_nt_sig: CudaPipeline, // ... counting its blocks done for an early out projection (ROCm)
+    ssm_decode_fused_rows_nt_wait: CudaPipeline, // ... launched early beside the input projections (ROCm)
+    ssm_decode_fused_rows_nt_wait_sig: CudaPipeline, // both (ROCm)
     ssm_decode_fused_history: CudaPipeline, // ... keeping each verify row's state
     ssm_decode_fused_pp: CudaPipeline, // ... keeping each verify row's update vectors instead
     ssm_state_rollback: CudaPipeline, // the state after a verify's first rows, from those vectors
@@ -754,6 +781,7 @@ const Pipelines = struct {
     dmmv_q4k_experts: CudaPipeline, // batched gate/up over all experts
     moe_router_topk: CudaPipeline, // Qwen4 decode: router logits + top-k in one launch
     moe_router_topk_bf16: CudaPipeline, // moe_router_topk on a router's exact BF16 copy
+    moe_router_topk_bf16_wait: CudaPipeline, // the same launched early beside a slot pass's FFN mixer (ROCm)
     moe_router_gu_wave: CudaPipeline, // Qwen4 decode: router, top-k and the experts' gate/up in one launch (ROCm)
     moe_router_gu_wave_bf16: CudaPipeline, // the same on the router's exact BF16 copy
     moe_router_gu_down_wave: CudaPipeline, // moe_router_gu_wave, then the experts' down in the same launch (ROCm)
@@ -765,6 +793,8 @@ const Pipelines = struct {
     dmmv_multi4_wait: CudaPipeline, // dmmv_multi4 launched beside the up mix that writes its input (ROCm)
     dmmv_multi4_btok_wait: [7]CudaPipeline, // dmmv_multi4_btok<T>_tr (T = 2..8) the same way, in a verify or slot pass (ROCm)
     dmmv_multi4_btok8_x4_wait: CudaPipeline, // dmmv_multi4_btok8_x4 the same way, in a slot pass of 8 rows (ROCm)
+    dmmv_multi4_btok_wait_sig: [7]CudaPipeline, // the B-row waits counting their blocks done for an early SSM step (ROCm)
+    dmmv_multi4_btok8_x4_wait_sig: CudaPipeline,
     dmmv_q4k_experts_gu_wave: CudaPipeline, // Qwen4 decode: routed + shared gate/up/SwiGLU, a wave per row
     dmmv_q4k_experts_gu_wave_warm: CudaPipeline, // the same, one more wave touching the down slices' pages
     dmmv_q4k_experts_down_wave: CudaPipeline, // Qwen4 decode: routed + shared down, summed into hidden
@@ -773,6 +803,7 @@ const Pipelines = struct {
     dmmv_q4k_experts_down_grouped: CudaPipeline, // ... one dequantization per expert row for all tokens
     dmmv_q4k_experts_gu_grouped_v2: CudaPipeline, // the grouped pair, scales decoded once per half-wave (RDNA)
     dmmv_q4k_experts_down_grouped_v2: CudaPipeline,
+    dmmv_q4k_experts_down_grouped_v2_sig: CudaPipeline, // the same counting its blocks done (ROCm)
     dmmv_q4k_shared_scales_probe: CudaPipeline, // the _v2 pair's weights against the original's, once at load
     dmmv_q8_0_experts_gu_wave: CudaPipeline, // the same for Q8_0 routed experts (a NextN block)
     dmmv_q8_0_experts_down_wave: CudaPipeline,
@@ -1973,6 +2004,40 @@ pub const ForwardCuda = struct {
     /// (ssm_decode_fused_nt_sig, dmmv_q8_0_dw_wait); ZINC_EARLY_SSM_OUT=0
     /// keeps the ordered pair. ROCm only. Read once at init.
     use_early_ssm_out: bool = false,
+    /// Qwen4 multi-slot passes (2..8 rows) run their SSM step as decode runs
+    /// each row: state written with non-temporal stores, inputs loaded ahead
+    /// (ssm_decode_fused_rows_nt). ZINC_SLOT_SSM_NT=0 (or ZINC_SSM_NT=0) keeps
+    /// ssm_decode_fused_rows. ROCm only. Read once at init.
+    use_slot_ssm_nt: bool = false,
+    /// With use_slot_ssm_nt, a slot pass's SSM out projection launches early
+    /// beside the SSM step, whose blocks count themselves done before their
+    /// state stores (ssm_decode_fused_rows_nt_sig, then the projection's
+    /// _chain form; slotChainProj). ZINC_SLOT_EARLY_SSM_OUT=0 keeps them
+    /// ordered. Read once at init.
+    use_slot_early_ssm_out: bool = false,
+    /// With use_slot_ssm_nt, a slot pass's SSM step launches early beside its
+    /// input projections (dmmv_multi4_btok*_wait counting their blocks done):
+    /// each block loads its state while they run, then waits for them
+    /// (ssm_decode_fused_rows_nt_wait*). ZINC_SLOT_EARLY_SSM=0 keeps the step
+    /// ordered. Read once at init.
+    use_slot_early_ssm: bool = false,
+    /// A slot pass's mixer launch (qwen4_hc_norm_down_up_tok<B>) goes early
+    /// beside the out projection or expert down that writes its block
+    /// output, whose blocks count themselves done (x_wait in kernels.cu), at
+    /// 2..slot_early_hc_max_rows rows. ZINC_SLOT_EARLY_HC=0 keeps it ordered.
+    /// ROCm only. Read once at init.
+    use_slot_early_hc: bool = false,
+    /// A slot pass's MoE router launches early beside the FFN mixer's launch,
+    /// whose up mix blocks count themselves done (moe_router_topk_bf16_wait).
+    /// ZINC_SLOT_EARLY_ROUTER=0 keeps it ordered. ROCm only. Read once at init.
+    use_slot_early_router: bool = false,
+    /// Set by ssmLayerBatched in a slot pass with use_slot_early_ssm: its
+    /// input projections, when they go early, count their blocks done
+    /// (multi4BtokDispatch).
+    slot_in_signal: bool = false,
+    /// qwen4_cuda.btokTrOn() at init: the B-token Q8_0 kernels take their
+    /// _tr forms, the only ones with _chain twins.
+    btok_tr: bool = false,
     /// Qwen4 decode runs the MoE router and the experts' gate/up in one
     /// launch (moe_router_gu_wave); ZINC_ROUTER_GU=0 keeps two. ROCm only.
     /// Read once at init.
@@ -2438,12 +2503,22 @@ pub const ForwardCuda = struct {
         pipes.moe_router_gu_down_wave = try init_guard.createPipeline(src.ptr, "moe_router_gu_down_wave");
         pipes.moe_router_gu_down_wave_bf16 = try init_guard.createPipeline(src.ptr, "moe_router_gu_down_wave_bf16");
         pipes.ssm_decode_fused_nt_sig = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_nt_sig");
+        pipes.ssm_decode_fused_rows_nt = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_rows_nt");
+        pipes.ssm_decode_fused_rows_nt_sig = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_rows_nt_sig");
+        pipes.ssm_decode_fused_rows_nt_wait = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_rows_nt_wait");
+        pipes.ssm_decode_fused_rows_nt_wait_sig = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_rows_nt_wait_sig");
+        pipes.dmmv_q8_0_btok8_r4x4_chain = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_btok8_r4x4_chain");
+        inline for (.{ "2", "3", "4", "5", "6", "7" }, 0..) |suf, i| pipes.dmmv_q8_0_btok_r4_chain[i] = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_btok" ++ suf ++ "_r4_tr_chain");
+        pipes.moe_router_topk_bf16_wait = try init_guard.createPipeline(src.ptr, "moe_router_topk_bf16_wait");
+        pipes.dmmv_q4k_experts_down_grouped_v2_sig = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_grouped_v2_sig");
         pipes.dmmv_q8_0_dw_wait = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_dw_wait");
         pipes.f32_to_bf16_exact = try init_guard.createPipeline(src.ptr, "f32_to_bf16_exact");
         pipes.dmmv_multi4 = try init_guard.createPipeline(src.ptr, "dmmv_multi4");
         pipes.dmmv_multi4_wait = try init_guard.createPipeline(src.ptr, "dmmv_multi4_wait");
         inline for (.{ "2", "3", "4", "5", "6", "7", "8" }, 0..) |suf, i| pipes.dmmv_multi4_btok_wait[i] = try init_guard.createPipeline(src.ptr, "dmmv_multi4_btok" ++ suf ++ "_tr_wait");
         pipes.dmmv_multi4_btok8_x4_wait = try init_guard.createPipeline(src.ptr, "dmmv_multi4_btok8_x4_wait");
+        inline for (.{ "2", "3", "4", "5", "6", "7", "8" }, 0..) |suf, i| pipes.dmmv_multi4_btok_wait_sig[i] = try init_guard.createPipeline(src.ptr, "dmmv_multi4_btok" ++ suf ++ "_tr_wait_sig");
+        pipes.dmmv_multi4_btok8_x4_wait_sig = try init_guard.createPipeline(src.ptr, "dmmv_multi4_btok8_x4_wait_sig");
         pipes.dmmv_q4k_experts_gu_wave = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_gu_wave");
         pipes.dmmv_q4k_experts_gu_wave_warm = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_gu_wave_warm");
         pipes.dmmv_q4k_experts_down_wave = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_wave");
@@ -2817,6 +2892,12 @@ pub const ForwardCuda = struct {
         self.use_hc_norm_down_up = self.use_hc_down_up and envFlag("ZINC_HC_NORM_DOWN_UP", true) and host_io.getenv("ZINC_Q4_DIAG_POS") == null;
         self.use_hc_norm_down_up_tok = is_rocm and !is_level_zero and envFlag("ZINC_HC_NORM_DOWN_UP_TOK", true) and host_io.getenv("ZINC_Q4_DIAG_POS") == null;
         self.use_early_ssm_out = is_rocm and !is_level_zero and envFlag("ZINC_EARLY_SSM_OUT", true);
+        self.use_slot_ssm_nt = is_rocm and !is_level_zero and self.use_ssm_nt and envFlag("ZINC_SLOT_SSM_NT", true);
+        self.use_slot_early_ssm_out = self.use_slot_ssm_nt and envFlag("ZINC_SLOT_EARLY_SSM_OUT", true);
+        self.use_slot_early_ssm = self.use_slot_ssm_nt and envFlag("ZINC_SLOT_EARLY_SSM", true);
+        self.use_slot_early_hc = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_EARLY_HC", true);
+        self.use_slot_early_router = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_EARLY_ROUTER", true);
+        self.btok_tr = qwen4_cuda.btokTrOn();
         self.use_router_gu = is_rocm and !is_level_zero and envFlag("ZINC_ROUTER_GU", true);
         self.use_router_gu_down = self.use_router_gu and envFlag("ZINC_ROUTER_GU_DOWN", true);
         self.use_early_in_proj = self.use_hc_down_up and envFlag("ZINC_EARLY_IN_PROJ", true);
@@ -3315,10 +3396,13 @@ pub const ForwardCuda = struct {
         const a = self.allocator;
         // A consumer that waited ~a second for its producer gave up and went on
         // (zinc_chain_wait): a pairing bug, so say so.
-        if (self.chain_buf.handle != null and (self.use_early_ssm_out or self.use_hc_down_up or self.use_hc_norm_down_up_tok or self.use_router_gu)) {
+        if (self.chain_buf.handle != null and (self.use_early_ssm_out or self.use_hc_down_up or self.use_hc_norm_down_up_tok or self.use_router_gu or
+            self.use_slot_ssm_nt or self.use_slot_early_hc or self.use_slot_early_router))
+        {
             var words: [4]u32 = @splat(0);
             buffer.download(self.ctx, &self.chain_buf, std.mem.asBytes(&words));
-            if (words[2] != 0) log.warn("a kernel stopped waiting for its producer; ZINC_HC_DOWN_UP=0 ZINC_HC_NORM_DOWN_UP_TOK=0 ZINC_ROUTER_GU=0 ZINC_EARLY_SSM_OUT=0 turn the waits off", .{});
+            if (words[2] != 0) log.warn("a kernel stopped waiting for its producer; ZINC_HC_DOWN_UP=0 ZINC_HC_NORM_DOWN_UP_TOK=0 ZINC_ROUTER_GU=0 ZINC_EARLY_SSM_OUT=0 " ++
+                "ZINC_SLOT_EARLY_SSM=0 ZINC_SLOT_EARLY_SSM_OUT=0 ZINC_SLOT_EARLY_HC=0 ZINC_SLOT_EARLY_ROUTER=0 turn the waits off", .{});
         }
         // Before the ordinary state is released: it may hold views of slot buffers.
         self.releaseQ4Slots();
@@ -3592,6 +3676,8 @@ pub const ForwardCuda = struct {
         defer {
             self.q4_rows = &.{};
             self.q4_row_views = &.{};
+            // A slot pass's last producer may have had no consumer.
+            self.chain_live = null;
         }
 
         // Prefill's MoE policy, so the experts run the kernels verify uses
@@ -6325,12 +6411,18 @@ pub const ForwardCuda = struct {
         const live = self.chain_live;
         self.chain_live = null;
         if (comptime is_rocm) if (live) |l| if (l.cmd == @as(?*anyopaque, @ptrCast(cmd.handle)) and l.count == cmd.dispatch_count and l.out == x and !self.capturing and qwen4_cuda.btokTrOn()) {
+            // slot_in_signal: the blocks also count themselves done for the
+            // SSM step launched early beside them (ssmRowsDispatch).
+            const signal = self.slot_in_signal;
             const wp = DmmvMultiWaitPush{ .p = mp, .target = self.chain_total };
             const bufs = [_]*const CudaBuffer{ w[0], w[1], w[2], w[3], x, y[0], y[1], y[2], y[3], &self.chain_buf };
-            if (lds)
-                cmd.dispatchUnordered(&self.pipes.dmmv_multi4_btok8_x4_wait, .{ ceilDiv(blocks4, 4), 1, 1 }, .{ 256, 1, 1 }, &bufs, &wp, @sizeOf(DmmvMultiWaitPush), 0)
+            const grid = if (lds) ceilDiv(blocks4, 4) else blocks4;
+            const pipe = if (lds)
+                (if (signal) &self.pipes.dmmv_multi4_btok8_x4_wait_sig else &self.pipes.dmmv_multi4_btok8_x4_wait)
             else
-                cmd.dispatchUnordered(&self.pipes.dmmv_multi4_btok_wait[T - 2], .{ blocks4, 1, 1 }, .{ 64, 1, 1 }, &bufs, &wp, @sizeOf(DmmvMultiWaitPush), 0);
+                (if (signal) &self.pipes.dmmv_multi4_btok_wait_sig[T - 2] else &self.pipes.dmmv_multi4_btok_wait[T - 2]);
+            cmd.dispatchUnordered(pipe, .{ grid, 1, 1 }, .{ if (lds) 256 else 64, 1, 1 }, &bufs, &wp, @sizeOf(DmmvMultiWaitPush), 0);
+            if (signal) self.chainLiveSet(cmd, grid, y[0]);
             return;
         };
         const pipe = if (lds) &self.pipes.dmmv_multi4_btok8_x4 else &self.pipes.dmmv_multi4_btok[T - 2];
@@ -6397,6 +6489,9 @@ pub const ForwardCuda = struct {
         self.beginAct16Scope();
         if (multi_in_spec) {
             const mp = DmmvMultiPush{ .K = d.n_embd, .rows = .{ d.conv_channels, d.d_inner, d.dt_rank, d.dt_rank }, .types = .{ 0, 0, 1, 1 } };
+            // A slot pass's SSM step may launch beside these (ssmRowsDispatch).
+            self.slot_in_signal = self.use_slot_early_ssm and self.q4_rows.len == T;
+            defer self.slot_in_signal = false;
             self.multi4BtokDispatch(&cmd, .{ &wqkv.gpu_buffer, &wz.gpu_buffer, &walpha.gpu_buffer, &wbeta.gpu_buffer }, &b.norm, .{ &b.qkv, &b.z, &b.alpha, &b.beta }, mp, T);
         } else if (use_spec_qkv_z_pair) {
             self.dmmvQ4PairQ8Spec(&cmd, &wqkv.gpu_buffer, &wz.gpu_buffer, &b.qkv, &b.z, d.conv_channels, d.d_inner, d.n_embd, T);
@@ -6982,6 +7077,44 @@ pub const ForwardCuda = struct {
         return base;
     }
 
+    /// The target a launch reading `x` waits for when it goes early beside
+    /// the producer chain_live records: that launch, writing `x`, was the
+    /// last one recorded anywhere on the stream (command.dispatch_seq has
+    /// not moved since), in this command or the one before. Null, and the
+    /// launch is recorded in order, otherwise. Takes the record either way.
+    /// Slot passes only: their layer commands follow each other with no
+    /// stream work between them that dispatch_seq misses.
+    pub fn chainLiveNext(self: *ForwardCuda, x: *const CudaBuffer) ?u32 {
+        const live = self.chain_live;
+        self.chain_live = null;
+        if (comptime !is_rocm or is_level_zero) return null;
+        const l = live orelse return null;
+        if (self.capturing or l.out != x or l.seq != command.dispatch_seq) return null;
+        return l.target;
+    }
+
+    /// Record a slot pass's launch of `blocks` blocks that each count
+    /// themselves done once they have written `out`, so the next launch may
+    /// wait for them (chainLiveNext). Counted whether or not one does.
+    fn chainLiveSet(self: *ForwardCuda, cmd: *const command.CudaCommand, blocks: u32, out: *const CudaBuffer) void {
+        const target = self.chainTarget(blocks);
+        self.chain_live = .{ .cmd = @ptrCast(cmd.handle), .count = cmd.dispatch_count, .out = out, .seq = command.dispatch_seq, .target = target };
+    }
+
+    /// A slot pass of `T` rows (q4DecodeRows) whose mixer launches go early
+    /// beside their block output's producer (use_slot_early_hc), up to
+    /// slot_early_hc_max_rows rows.
+    pub fn slotEarlyHc(self: *const ForwardCuda, T: u32) bool {
+        return self.use_slot_early_hc and !self.capturing and T >= 2 and T <= slot_early_hc_max_rows and self.q4_rows.len == T;
+    }
+
+    /// A slot pass of `T` rows whose MoE router goes early beside the FFN
+    /// mixer's launch (use_slot_early_router): the router16 copy's kernel
+    /// has the wait form.
+    pub fn slotEarlyRouter(self: *const ForwardCuda, T: u32) bool {
+        return self.use_slot_early_router and !self.capturing and T >= 2 and self.q4_rows.len == T;
+    }
+
     /// Make router16: each layer's F32 router [n_experts, n_embd] converted to
     /// BF16 on the GPU, kept only if no value had a nonzero low half (one flag
     /// read back for all of them), so moe_router_topk_bf16 multiplies the same
@@ -7044,6 +7177,16 @@ pub const ForwardCuda = struct {
         const bf16 = L < self.router16.len and self.router16[L].size != 0;
         const w = if (bf16) &self.router16[L] else &self.layer(L, "ffn_gate_inp.weight").gpu_buffer;
         const pipe = if (bf16) &self.pipes.moe_router_topk_bf16 else &self.pipes.moe_router_topk;
+        // A slot pass's router goes early beside the FFN mixer's launch,
+        // whose up mix blocks write `x` and count themselves done
+        // (fusedNormDownUpTok): moe_router_topk_bf16_wait waits for them.
+        // Only the BF16 copy has a _wait form; otherwise the record stays
+        // and lapses at the next check (this launch moves dispatch_seq).
+        if (comptime is_rocm and !is_level_zero) if (bf16 and self.slotEarlyRouter(T)) if (self.chainLiveNext(x)) |target| {
+            const wp = RouterTopkWaitPush{ .r = rp.*, .target = target };
+            cmd.dispatchUnordered(&self.pipes.moe_router_topk_bf16_wait, .{ ceilDiv(d.n_experts, 4), T, 1 }, .{ 128, 1, 1 }, &.{ w, x, logits, out, &self.router_done_buf, &self.moe_group_buf, &self.chain_buf }, &wp, @sizeOf(RouterTopkWaitPush), 0);
+            return;
+        };
         cmd.dispatch(pipe, .{ ceilDiv(d.n_experts, 4), T, 1 }, .{ 128, 1, 1 }, &.{ w, x, logits, out, &self.router_done_buf, &self.moe_group_buf }, rp, @sizeOf(RouterTopkPush), 0);
     }
 
@@ -7180,6 +7323,16 @@ pub const ForwardCuda = struct {
                 // too (the same bits; ZINC_MOE_DOWN_GROUPED=0 keeps the kernel below).
                 const dg = ExpertsGroupPush{ .M = d.n_embd, .K = ef, .slice_a = down_slice, .slice_b = 0, .n_used = n_used, .sh_rows = 1, .T = T };
                 const grouped_down = if (grouped_v2) &self.pipes.dmmv_q4k_experts_down_grouped_v2 else &self.pipes.dmmv_q4k_experts_down_grouped;
+                // In a slot pass its blocks also count themselves done, so the
+                // next mixer's launch can go early beside it (_v2_sig; its
+                // grid is exact for n_embd % 8 == 0).
+                if (comptime is_rocm and !is_level_zero) if (grouped_v2 and d.n_embd % 8 == 0 and self.slotEarlyHc(T)) {
+                    cmd.dispatch(&self.pipes.dmmv_q4k_experts_down_grouped_v2_sig, .{ d.n_embd / 8, 1, 1 }, .{ 256, 1, 1 }, &.{ &wde.gpu_buffer, &self.moe_verify_act, &b.hidden, &b.router_table_e, sh_down, &self.gate_scalar_buf, &self.moe_group_buf, &self.chain_buf }, &dg, @sizeOf(ExpertsGroupPush), 0);
+                    self.chainLiveSet(&cmd, d.n_embd / 8, &b.hidden);
+                    self.blockOutputPrefill(&cmd, T, b);
+                    self.submit(cmd);
+                    return;
+                };
                 cmd.dispatch(grouped_down, .{ ceilDiv(d.n_embd, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &wde.gpu_buffer, &self.moe_verify_act, &b.hidden, &b.router_table_e, sh_down, &self.gate_scalar_buf, &self.moe_group_buf }, &dg, @sizeOf(ExpertsGroupPush), 0);
             } else {
                 const dp = ExpertsWavePush{ .M = d.n_embd, .K = ef, .slice_a = down_slice, .slice_b = 0, .n_used = n_used, .sh_rows = 1 };
@@ -7479,7 +7632,7 @@ pub const ForwardCuda = struct {
     fn mixerOutPrefill(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, x: *const CudaBuffer, b: *BatchScratch, K: u32, T: u32) void {
         const M = self.d.n_embd;
         if (self.q4 != null and envFlag("ZINC_QWEN4_OUT_DIRECT", true)) {
-            self.gemmDispatchPrefill(cmd, w, x, &b.hidden, M, K, T);
+            if (!self.slotChainProj(cmd, w, x, &b.hidden, M, K, T)) self.gemmDispatchPrefill(cmd, w, x, &b.hidden, M, K, T);
             self.hidden_unzeroed = false; // overwritten
             return;
         }
@@ -7488,6 +7641,47 @@ pub const ForwardCuda = struct {
         if (self.gemmDispatchPrefillTo(cmd, w, x, &b.o, M, K, T, false, self.wmmaResidual(b))) return;
         const add = AddPush{ .N = T * M };
         cmd.dispatch(&self.pipes.add_inplace, .{ ceilDiv(T * M, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.hidden, &b.o }, &add, @sizeOf(AddPush), 0);
+    }
+
+    /// The _chain twin of the kernel gemmDispatchPrefill runs for a slot
+    /// pass's Q8_0 out projection of `T` rows (its 4-rows-per-block branch:
+    /// dmmv_q8_0_btok8_r4x4, or dmmv_q8_0_btok<T>_r4_tr), with its grid and
+    /// block; null when the projection takes another kernel or is not a
+    /// slot pass's.
+    fn slotChainProjKernel(self: *ForwardCuda, w: *const LoadedTensor, M: u32, T: u32) ?struct { pipe: *CudaPipeline, grid: u32, block: u32 } {
+        if (comptime !is_rocm or is_level_zero) return null;
+        if (self.capturing or T < 2 or T > 8 or self.q4_rows.len != T or !self.use_spec_btok) return null;
+        if (w.info.type_ != .q8_0 or M < 2048 or !envFlag("ZINC_Q8_BTOK_ROWS", true)) return null;
+        if (T == 8 and self.use_btok_lds) return .{ .pipe = &self.pipes.dmmv_q8_0_btok8_r4x4_chain, .grid = ceilDiv(M, 16), .block = 256 };
+        if (T < 8 and self.btok_tr) return .{ .pipe = &self.pipes.dmmv_q8_0_btok_r4_chain[T - 2], .grid = ceilDiv(M, 4), .block = 64 };
+        return null;
+    }
+
+    /// A slot pass's out projection y = W·x (mixerOutPrefill) in its _chain
+    /// form (slotChainProjKernel): launched early beside the SSM step that
+    /// wrote `x` when that one counts its blocks done (use_slot_early_ssm_out,
+    /// chainLiveNext), and counting its own blocks done for the FFN mixer's
+    /// launch (use_slot_early_hc). Each block computes what the plain kernel
+    /// does, so y holds the same words. False, recording nothing, when
+    /// neither applies or another kernel takes the projection.
+    fn slotChainProj(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, x: *const CudaBuffer, y: *const CudaBuffer, M: u32, K: u32, T: u32) bool {
+        if (comptime !is_rocm or is_level_zero) return false;
+        const k = self.slotChainProjKernel(w, M, T) orelse return false;
+        const wait: ?u32 = if (self.use_slot_early_ssm_out) self.chainLiveNext(x) else null;
+        const signal = self.slotEarlyHc(T);
+        if (wait == null and !signal) return false;
+        const push = DmmvChainPush{
+            .p = .{ .M = M, .K = K, .acc_mode = self.spec_acc_mode },
+            .target = wait orelse 0,
+            .flags = (if (wait != null) chain_wait else 0) | (if (signal) chain_signal else 0),
+        };
+        const bufs = [_]*const CudaBuffer{ &w.gpu_buffer, x, y, &self.chain_buf };
+        if (wait != null)
+            cmd.dispatchUnordered(k.pipe, .{ k.grid, 1, 1 }, .{ k.block, 1, 1 }, &bufs, &push, @sizeOf(DmmvChainPush), 0)
+        else
+            cmd.dispatch(k.pipe, .{ k.grid, 1, 1 }, .{ k.block, 1, 1 }, &bufs, &push, @sizeOf(DmmvChainPush), 0);
+        if (signal) self.chainLiveSet(cmd, k.grid, y);
+        return true;
     }
 
     fn gemmAccumulateSpec(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, x: *const CudaBuffer, y: *const CudaBuffer, M: u32, K: u32, T: u32) bool {
@@ -9887,6 +10081,27 @@ pub const ForwardCuda = struct {
             off.* = (off.* + 1) % (d.d_conv - 1);
         }
         const B: u32 = @intCast(rows.len);
+        // As decode runs each row (use_slot_ssm_nt): NT state stores, inputs
+        // loaded ahead; early beside the input projections when they count
+        // their blocks done (use_slot_early_ssm), and counting its own for
+        // an early out projection (use_slot_early_ssm_out).
+        if (comptime is_rocm and !is_level_zero) if (self.use_slot_ssm_nt and !self.capturing) {
+            push.base.gn_flags = self.ssmFusedFlags(wnorm);
+            const wait: ?u32 = if (self.use_slot_early_ssm) self.chainLiveNext(&b.qkv) else null;
+            const sig = self.use_slot_early_ssm_out and self.slotChainProjKernel(self.layer(L, "ssm_out.weight"), d.n_embd, B) != null;
+            const cp = SsmRowsChainPush{ .r = push, .target = wait orelse 0 };
+            const pipe = if (wait != null)
+                (if (sig) &self.pipes.ssm_decode_fused_rows_nt_wait_sig else &self.pipes.ssm_decode_fused_rows_nt_wait)
+            else
+                (if (sig) &self.pipes.ssm_decode_fused_rows_nt_sig else &self.pipes.ssm_decode_fused_rows_nt);
+            const bufs = [_]*const CudaBuffer{ &b.qkv, &wconv.gpu_buffer, &s.ssm_conv[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &s.ssm_state[L], &b.z, &wnorm.gpu_buffer, &b.ssm_gn, &self.chain_buf };
+            if (wait != null)
+                cmd.dispatchUnordered(pipe, .{ d.n_group, B, 1 }, .{ 512, 1, 1 }, &bufs, &cp, @sizeOf(SsmRowsChainPush), 0)
+            else
+                cmd.dispatch(pipe, .{ d.n_group, B, 1 }, .{ 512, 1, 1 }, &bufs, &cp, @sizeOf(SsmRowsChainPush), 0);
+            if (sig) self.chainLiveSet(cmd, d.n_group * B, &b.ssm_gn);
+            return true;
+        };
         cmd.dispatch(&self.pipes.ssm_decode_fused_rows, .{ d.n_group, B, 1 }, .{ 512, 1, 1 }, &.{ &b.qkv, &wconv.gpu_buffer, &s.ssm_conv[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &s.ssm_state[L], &b.z, &wnorm.gpu_buffer, &b.ssm_gn }, &push, @sizeOf(SsmDecodeRowsPush), 0);
         return true;
     }

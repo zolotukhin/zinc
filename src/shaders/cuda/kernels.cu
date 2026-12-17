@@ -1707,6 +1707,21 @@ extern "C" __global__ __launch_bounds__(128) void moe_router_topk_bf16(const uns
                                                                         RouterTopkPush pc) {
     zinc_moe_router_topk(w, x, logits, out, counter, group, pc);
 }
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
+// moe_router_topk_bf16 launched early beside a multi-slot pass's FFN mixer
+// launch (qwen4_hc_norm_down_up_tok<B>), whose up mix blocks write x and
+// count themselves done: every block waits for `target`, then runs the
+// kernel above unchanged. grid and block as moe_router_topk_bf16.
+struct RouterTopkWaitPush { RouterTopkPush r; unsigned target; };
+extern "C" __global__ __launch_bounds__(128) void moe_router_topk_bf16_wait(const unsigned short* w, const float* x, float* logits,
+                                                                             unsigned* out, unsigned* counter, unsigned* group,
+                                                                             unsigned* chain, RouterTopkWaitPush pc) {
+    zinc_chain_wait(chain, pc.target);
+    zinc_moe_router_topk(w, x, logits, out, counter, group, pc.r);
+}
+#elif !defined(ZINC_INTEL) // NVRTC builds a no-argument stub
+extern "C" __global__ void moe_router_topk_bf16_wait() {}
+#endif
 
 // dst = the high halves of the F32 words in src (their BF16 values), n words;
 // flag[0] |= 1 if any word has a nonzero low half, when the copy is not exact
@@ -2854,14 +2869,15 @@ __device__ __forceinline__ float zinc_ssm_gdn_gate(float z, unsigned flags) {
 // previous one stored. The arithmetic is unchanged, value for value.
 __device__ __forceinline__ unsigned zinc_ssm_vec_stride(unsigned n_group) { return 3u * n_group * 128u + 2u * n_group; }
 
-template <int MODE, bool PF = false, bool NT = false, bool SIG = false>
+template <int MODE, bool PF = false, bool NT = false, bool SIG = false, bool WAIT = false>
 __device__ __forceinline__ void ssm_decode_fused_impl(
     const float* __restrict__ current_input, const unsigned char* __restrict__ conv_kernel,
     float* __restrict__ conv_state, const unsigned char* __restrict__ dt_bias,
     const float* __restrict__ alpha, const float* __restrict__ beta, const unsigned char* __restrict__ ssm_a,
     float* __restrict__ state, const float* __restrict__ z, const float* __restrict__ norm_weight,
     float* __restrict__ out, float* const* conv_hist, float* const* state_hist, SsmDecodeFusedPush pc,
-    float* state_out = nullptr, float* __restrict__ vec = nullptr, unsigned n_replay = 0u, unsigned* chain = nullptr)
+    float* state_out = nullptr, float* __restrict__ vec = nullptr, unsigned n_replay = 0u, unsigned* chain = nullptr,
+    unsigned wait_target = 0u)
 {
     constexpr unsigned D = 128u, RPL = 64u;
     __shared__ __align__(16) float qk[2u * D]; // normalized Q, then K
@@ -2896,7 +2912,8 @@ __device__ __forceinline__ void ssm_decode_fused_impl(
         ring0 = conv_state[(size_t)o0 * pc.conv_channels + ch];
         ring1 = conv_state[(size_t)o1 * pc.conv_channels + ch];
         ring2 = conv_state[(size_t)o2 * pc.conv_channels + ch];
-        ci_next = current_input[ch];
+        // WAIT: the input is the producer's; it is read after the wait below.
+        if constexpr (!WAIT) ci_next = current_input[ch];
         if (t == 0u || t == 32u) {
             dt_bias_pf = pc.dt_bias_is_f16 != 0u ? zinc_half_to_float(((const unsigned short*)dt_bias)[gh])
                                                  : ((const float*)dt_bias)[gh];
@@ -2911,6 +2928,17 @@ __device__ __forceinline__ void ssm_decode_fused_impl(
         const float4 v4 = *(const float4*)(srow + r);
         s[r] = v4.x; s[r + 1u] = v4.y; s[r + 2u] = v4.z; s[r + 3u] = v4.w;
     }
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
+    // WAIT: launched early beside the launch that writes this step's inputs
+    // (current_input, alpha, beta, z): everything above (the state, the conv
+    // taps and ring, the per-head constants) is this block's own, so it loads
+    // while that launch runs; the inputs are read only after its blocks have
+    // counted themselves done (zinc_chain_wait). The same values either way.
+    if constexpr (WAIT) {
+        zinc_chain_wait(chain, wait_target);
+        if constexpr (PF) ci_next = current_input[ch];
+    }
+#endif
     if (MODE == 2 && n_replay != 0u) {
         // ssm_state_rollback's replay of the previous verify's first n_replay
         // tokens from the state before it, value for value, then that state
@@ -3208,6 +3236,64 @@ extern "C" __global__ __launch_bounds__(512) void ssm_decode_fused_rows(
                                  state + (size_t)slot * pc.state_stride, z + (size_t)r * p.d_inner, norm_weight,
                                  out + (size_t)r * p.d_inner, nullptr, nullptr, p);
 }
+
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
+// ssm_decode_fused_rows as decode runs each row (ssm_decode_fused_nt): the
+// state written with non-temporal stores, and the inputs loaded ahead of use
+// when gn_flags has bit 2 (PF). Each row's values are ssm_decode_fused_nt's.
+// The chain forms pair it with its neighbours of a multi-slot pass:
+//   _sig        each block counts itself done (chain[0]) once its rows' `out`
+//               is written, before its state stores, so the out projection
+//               launched early beside it can start (as ssm_decode_fused_nt_sig);
+//   _wait       launched early beside the input projections, which count their
+//               blocks done: each block loads its state, conv taps and ring and
+//               per-head constants, then waits for `target` before it reads
+//               the inputs (WAIT in ssm_decode_fused_impl);
+//   _wait_sig   both. grid = (n_group, rows), block = 512, as ssm_decode_fused_rows.
+struct SsmRowsChainPush { SsmDecodeRowsPush r; unsigned target; };
+template <bool SIG, bool WAIT>
+__device__ __forceinline__ void zinc_ssm_rows_nt(const float* current_input, const unsigned char* conv_kernel, float* conv_state,
+                                                 const unsigned char* dt_bias, const float* alpha, const float* beta,
+                                                 const unsigned char* ssm_a, float* state, const float* z, const float* norm_weight,
+                                                 float* out, unsigned* chain, const SsmRowsChainPush& cp) {
+    const SsmDecodeRowsPush& pc = cp.r;
+    const unsigned r = blockIdx.y, slot = pc.slot[r];
+    SsmDecodeFusedPush p = pc.base;
+    p.state_offset = pc.offset[r];
+    const float* ci = current_input + (size_t)r * p.conv_channels;
+    float* cs = conv_state + (size_t)slot * pc.conv_stride;
+    const float* al = alpha + (size_t)r * p.dt_rank;
+    const float* be = beta + (size_t)r * p.dt_rank;
+    float* st = state + (size_t)slot * pc.state_stride;
+    const float* zr = z + (size_t)r * p.d_inner;
+    float* o = out + (size_t)r * p.d_inner;
+    if ((p.gn_flags & 4u) != 0u)
+        ssm_decode_fused_impl<0, true, true, SIG, WAIT>(ci, conv_kernel, cs, dt_bias, al, be, ssm_a, st, zr, norm_weight, o, nullptr,
+                                                        nullptr, p, nullptr, nullptr, 0u, chain, cp.target);
+    else
+        ssm_decode_fused_impl<0, false, true, SIG, WAIT>(ci, conv_kernel, cs, dt_bias, al, be, ssm_a, st, zr, norm_weight, o, nullptr,
+                                                         nullptr, p, nullptr, nullptr, 0u, chain, cp.target);
+}
+#define ZINC_SSM_ROWS_NT(NAME, SIG, WAIT) \
+    extern "C" __global__ __launch_bounds__(512) void NAME( \
+        const float* __restrict__ current_input, const unsigned char* __restrict__ conv_kernel, float* __restrict__ conv_state, \
+        const unsigned char* __restrict__ dt_bias, const float* __restrict__ alpha, const float* __restrict__ beta, \
+        const unsigned char* __restrict__ ssm_a, float* __restrict__ state, const float* __restrict__ z, \
+        const float* __restrict__ norm_weight, float* __restrict__ out, unsigned* chain, SsmRowsChainPush pc) { \
+        zinc_ssm_rows_nt<SIG, WAIT>(current_input, conv_kernel, conv_state, dt_bias, alpha, beta, ssm_a, state, z, norm_weight, out, \
+                                    chain, pc); \
+    }
+ZINC_SSM_ROWS_NT(ssm_decode_fused_rows_nt, false, false)
+ZINC_SSM_ROWS_NT(ssm_decode_fused_rows_nt_sig, true, false)
+ZINC_SSM_ROWS_NT(ssm_decode_fused_rows_nt_wait, false, true)
+ZINC_SSM_ROWS_NT(ssm_decode_fused_rows_nt_wait_sig, true, true)
+#undef ZINC_SSM_ROWS_NT
+#elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
+extern "C" __global__ void ssm_decode_fused_rows_nt() {}
+extern "C" __global__ void ssm_decode_fused_rows_nt_sig() {}
+extern "C" __global__ void ssm_decode_fused_rows_nt_wait() {}
+extern "C" __global__ void ssm_decode_fused_rows_nt_wait_sig() {}
+#endif
 
 extern "C" __global__ __launch_bounds__(512) void ssm_decode_fused_history(
     const float* __restrict__ current_input, const unsigned char* __restrict__ conv_kernel,
@@ -7046,12 +7132,22 @@ ZINC_MULTI4_BTOK_TR(8)
 // qwen4_hc_norm_down_up_tok<B> launch, whose up mix blocks write x and count
 // themselves done: every block waits for them (zinc_chain_wait), then runs
 // the kernel above unchanged. grid and block as dmmv_multi4_btok<B>_tr.
+// _sig: each block also counts itself done after its outputs
+// (zinc_chain_signal), for a slot pass's SSM step launched early beside it.
+// grid = sum(rows) / 4 exactly, so no block returns before the signal.
 #define ZINC_MULTI4_BTOK_TR_WAIT(B) \
     extern "C" __global__ void __launch_bounds__(64) dmmv_multi4_btok##B##_tr_wait(const unsigned char* w0, \
         const unsigned char* w1, const unsigned char* w2, const unsigned char* w3, const float* x, float* y0, float* y1, \
         float* y2, float* y3, unsigned* chain, DmmvMultiWaitPush pc) { \
         zinc_chain_wait(chain, pc.target); \
         dmmv_multi4_btok_impl<B, true>(w0, w1, w2, w3, x, y0, y1, y2, y3, pc.p); \
+    } \
+    extern "C" __global__ void __launch_bounds__(64) dmmv_multi4_btok##B##_tr_wait_sig(const unsigned char* w0, \
+        const unsigned char* w1, const unsigned char* w2, const unsigned char* w3, const float* x, float* y0, float* y1, \
+        float* y2, float* y3, unsigned* chain, DmmvMultiWaitPush pc) { \
+        zinc_chain_wait(chain, pc.target); \
+        dmmv_multi4_btok_impl<B, true>(w0, w1, w2, w3, x, y0, y1, y2, y3, pc.p); \
+        zinc_chain_signal(chain); \
     }
 ZINC_MULTI4_BTOK_TR_WAIT(2)
 ZINC_MULTI4_BTOK_TR_WAIT(3)
@@ -7070,6 +7166,13 @@ extern "C" __global__ void dmmv_multi4_btok5_tr_wait() {}
 extern "C" __global__ void dmmv_multi4_btok6_tr_wait() {}
 extern "C" __global__ void dmmv_multi4_btok7_tr_wait() {}
 extern "C" __global__ void dmmv_multi4_btok8_tr_wait() {}
+extern "C" __global__ void dmmv_multi4_btok2_tr_wait_sig() {}
+extern "C" __global__ void dmmv_multi4_btok3_tr_wait_sig() {}
+extern "C" __global__ void dmmv_multi4_btok4_tr_wait_sig() {}
+extern "C" __global__ void dmmv_multi4_btok5_tr_wait_sig() {}
+extern "C" __global__ void dmmv_multi4_btok6_tr_wait_sig() {}
+extern "C" __global__ void dmmv_multi4_btok7_tr_wait_sig() {}
+extern "C" __global__ void dmmv_multi4_btok8_tr_wait_sig() {}
 #endif
 
 // ---- Eight tokens: four groups of four rows over activations in LDS ---------
@@ -7175,6 +7278,25 @@ __device__ __forceinline__ void dmmv_q8_0_btok_r4x4_impl(const unsigned char* a,
 extern "C" __global__ void __launch_bounds__(256) dmmv_q8_0_btok8_r4x4(const unsigned char* a, const float* x, float* y, DmmvPush pc) {
     dmmv_q8_0_btok_r4x4_impl<8>(a, x, y, pc);
 }
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
+// A multi-slot decode pass's B-row projections chained to their neighbours
+// (zinc_chain_*): with ZINC_CHAIN_WAIT in `flags` every block first waits
+// for `target` (the launch went early, beside the launch writing x); with
+// ZINC_CHAIN_SIGNAL it counts itself done once its rows of y are written,
+// so the next launch can go early beside it. In between, the kernel body
+// unchanged: the same words of y.
+#define ZINC_CHAIN_WAIT 1u
+#define ZINC_CHAIN_SIGNAL 2u
+struct DmmvChainPush { DmmvPush p; unsigned target, flags; };
+extern "C" __global__ void __launch_bounds__(256) dmmv_q8_0_btok8_r4x4_chain(const unsigned char* a, const float* x, float* y,
+                                                                              unsigned* chain, DmmvChainPush pc) {
+    if ((pc.flags & ZINC_CHAIN_WAIT) != 0u) zinc_chain_wait(chain, pc.target);
+    dmmv_q8_0_btok_r4x4_impl<8>(a, x, y, pc.p);
+    if ((pc.flags & ZINC_CHAIN_SIGNAL) != 0u) zinc_chain_signal(chain);
+}
+#elif !defined(ZINC_INTEL) // NVRTC builds a no-argument stub
+extern "C" __global__ void dmmv_q8_0_btok8_r4x4_chain() {}
+#endif
 
 // dmmv_multi4_btok<B>'s job; each group finds its own segment, and BF16
 // segments read x directly, as there. grid = ceil(sum(rows) / 16), block = 256.
@@ -7257,14 +7379,24 @@ extern "C" __global__ void __launch_bounds__(256) dmmv_multi4_btok8_x4(const uns
 // qwen4_hc_norm_down_up_tok8 launch, whose up mix blocks write x and count
 // themselves done: every block waits for them (zinc_chain_wait), then runs
 // the kernel above unchanged. grid and block as dmmv_multi4_btok8_x4.
+// _sig as dmmv_multi4_btok<B>_tr_wait_sig (every group of the block reaches
+// the signal: the kernel has no early return).
 extern "C" __global__ void __launch_bounds__(256) dmmv_multi4_btok8_x4_wait(const unsigned char* w0, const unsigned char* w1,
     const unsigned char* w2, const unsigned char* w3, const float* x, float* y0, float* y1, float* y2, float* y3, unsigned* chain,
     DmmvMultiWaitPush pc) {
     zinc_chain_wait(chain, pc.target);
     dmmv_multi4_btok_x4_impl<8>(w0, w1, w2, w3, x, y0, y1, y2, y3, pc.p);
 }
-#elif !defined(ZINC_INTEL) // NVRTC builds a no-argument stub
+extern "C" __global__ void __launch_bounds__(256) dmmv_multi4_btok8_x4_wait_sig(const unsigned char* w0, const unsigned char* w1,
+    const unsigned char* w2, const unsigned char* w3, const float* x, float* y0, float* y1, float* y2, float* y3, unsigned* chain,
+    DmmvMultiWaitPush pc) {
+    zinc_chain_wait(chain, pc.target);
+    dmmv_multi4_btok_x4_impl<8>(w0, w1, w2, w3, x, y0, y1, y2, y3, pc.p);
+    zinc_chain_signal(chain);
+}
+#elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
 extern "C" __global__ void dmmv_multi4_btok8_x4_wait() {}
+extern "C" __global__ void dmmv_multi4_btok8_x4_wait_sig() {}
 #endif
 
 // ---- dmmv_q4k_fast_dual — fuse two same-input Q4_K matvecs into ONE launch ----
@@ -8932,6 +9064,79 @@ extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_down_grouped_
         y[(size_t)t * pc.M + row] += sum;
     }
 }
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
+// dmmv_q4k_experts_down_grouped_v2 whose blocks each count themselves done
+// once their rows of y are written (zinc_chain_signal), so a multi-slot
+// pass's next mixer launch can go early beside it. The kernel above, line
+// for line, but for the end: its lanes other than 0 skip the final sums
+// instead of returning, so the whole block reaches the signal. grid = M / 8
+// exactly (M % 8 == 0), so no block returns at its first check either.
+// A copy, not a template both share: hipcc compiled the plain kernel
+// differently (1,020 of its 2,230 instructions) once it was a template's.
+extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_down_grouped_v2_sig(
+    const unsigned* a_down, const float* act, float* y, const unsigned* routing, const unsigned char* sh_down,
+    const float* gate_scalar, const unsigned* group, unsigned* chain, ExpertsGroupPush pc) {
+    __shared__ float dots[8][64];
+    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    const unsigned row = blockIdx.x * 8u + warp;
+    if (row >= pc.M) return;
+    const unsigned NU = pc.n_used, T = pc.T;
+    const size_t stride = (size_t)(NU + 1u) * pc.K;
+    const unsigned itid = lane & 15u, grp = lane >> 4;
+    const unsigned il = itid >> 2, ir = itid & 3u, v_im = il >> 1, v_in = il & 1u;
+    const unsigned l0 = 4u * (2u * ir + v_in);
+    const unsigned q_off = 32u * v_im + l0, y_loc = 64u * v_im + l0, shift = v_im * 16u;
+    const ZincQ4kScaleLane sc = zinc_q4k_scale_lane(lane);
+    const unsigned U = group[0];
+    const unsigned wrow = (row * 2u + grp) * 144u;  // byte offsets, as in the gate/up kernel
+    const unsigned xrow = (grp * 256u + y_loc) * 4u;
+    uint4 tn = make_uint4(0u, 0u, 0u, 0u);
+    ZincQ4kWords wn = {};
+    if (U > 0u) {
+        tn = *(const uint4*)(group + 4u);
+        wn = zinc_q4k_load16(zinc_at(a_down, wrow + tn.x * pc.slice_a), q_off >> 2);
+    }
+    for (unsigned u = 0; u < U; ++u) {
+        const uint4 te = tn;
+        const ZincQ4kWords wc = wn;
+        if (u + 1u < U) {
+            tn = *(const uint4*)(group + 8u + 4u * u);
+            wn = zinc_q4k_load16(zinc_at(a_down, wrow + tn.x * pc.slice_a), q_off >> 2);
+        }
+        float o[16];
+        zinc_q4k_deq16_any(wc, shift, sc, o);
+        for (unsigned j = 0; j < te.y; ++j) {
+            const unsigned pj = ((j < 4u ? te.z : te.w) >> (8u * (j & 3u))) & 255u;
+            const unsigned t = pj / NU, s = pj - t * NU;
+            const float4* xv = zinc_at((const float4*)act, ((unsigned)(t * stride) + s * pc.K) * 4u + xrow);
+            float part = 0.0f;
+            part += zinc_q4k_dot16<false>(o, xv[0], xv[8], xv[32], xv[40]);
+            const float r = zinc_q4k_wave_sum(part);
+            if (lane == 0u) dots[warp][pj] = r;
+        }
+    }
+    float shr[8];
+#pragma unroll
+    for (unsigned t = 0; t < 8u; ++t) {
+        if (t >= T) break;
+        shr[t] = zinc_q4k_wave_sum(zinc_q8_0_wave_part(sh_down + (size_t)row * (pc.K >> 5) * 34u, act + t * stride + (size_t)NU * pc.K, pc.K >> 5, lane));
+    }
+    if (lane == 0u) {
+#pragma unroll
+        for (unsigned t = 0; t < 8u; ++t) {
+            if (t >= T) break;
+            const unsigned* rt = routing + t * 2u * NU;
+            float sum = 0.0f;
+            for (unsigned e = 0; e < NU; ++e) sum += __uint_as_float(rt[NU + e]) * dots[warp][t * NU + e];
+            sum += (1.0f / (1.0f + expf(-gate_scalar[t]))) * shr[t];
+            y[(size_t)t * pc.M + row] += sum;
+        }
+    }
+    zinc_chain_signal(chain);
+}
+#elif !defined(ZINC_INTEL) // NVRTC builds a no-argument stub
+extern "C" __global__ void dmmv_q4k_experts_down_grouped_v2_sig() {}
+#endif
 
 // dmmv_q4k_experts_gu_wave for Q8_0 routed experts (a NextN block's MoE):
 // the same grid, routing rows, shared expert and gate scalar. slice_a and
@@ -11601,6 +11806,33 @@ ZINC_Q8_0_BTOK_TR(6)
 ZINC_Q8_0_BTOK_TR(7)
 ZINC_Q8_0_BTOK_TR(8)
 #undef ZINC_Q8_0_BTOK_TR
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
+// dmmv_q8_0_btok<B>_r4_tr chained to its neighbours, as
+// dmmv_q8_0_btok8_r4x4_chain (flags ZINC_CHAIN_WAIT, ZINC_CHAIN_SIGNAL). A
+// block past M returns from the body for every thread, so all of them still
+// reach the signal's barrier. grid and block as dmmv_q8_0_btok<B>_r4_tr.
+#define ZINC_Q8_0_BTOK_R4_CHAIN(B) \
+    extern "C" __global__ void __launch_bounds__(64) dmmv_q8_0_btok##B##_r4_tr_chain(const unsigned char* a, const float* x, float* y, \
+                                                                                    unsigned* chain, DmmvChainPush pc) { \
+        if ((pc.flags & ZINC_CHAIN_WAIT) != 0u) zinc_chain_wait(chain, pc.target); \
+        dmmv_q8_0_btok_rows_impl<B, 4, true>(a, x, y, pc.p); \
+        if ((pc.flags & ZINC_CHAIN_SIGNAL) != 0u) zinc_chain_signal(chain); \
+    }
+ZINC_Q8_0_BTOK_R4_CHAIN(2)
+ZINC_Q8_0_BTOK_R4_CHAIN(3)
+ZINC_Q8_0_BTOK_R4_CHAIN(4)
+ZINC_Q8_0_BTOK_R4_CHAIN(5)
+ZINC_Q8_0_BTOK_R4_CHAIN(6)
+ZINC_Q8_0_BTOK_R4_CHAIN(7)
+#undef ZINC_Q8_0_BTOK_R4_CHAIN
+#elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
+extern "C" __global__ void dmmv_q8_0_btok2_r4_tr_chain() {}
+extern "C" __global__ void dmmv_q8_0_btok3_r4_tr_chain() {}
+extern "C" __global__ void dmmv_q8_0_btok4_r4_tr_chain() {}
+extern "C" __global__ void dmmv_q8_0_btok5_r4_tr_chain() {}
+extern "C" __global__ void dmmv_q8_0_btok6_r4_tr_chain() {}
+extern "C" __global__ void dmmv_q8_0_btok7_r4_tr_chain() {}
+#endif
 
 // ---- dmmv_q5k multi-row (perf research, agenda 1: extend mr2 to Q5_K) --------
 // One block computes R=2 output rows; each shared x-superblock loaded once and
@@ -20192,6 +20424,66 @@ __device__ __forceinline__ void zinc_bf16_btok_row_after(const unsigned short* w
         }
     });
 }
+// zinc_bf16_btok_row_after with R rows a block, each thread holding its
+// weights for all R: x loaded once for the R rows. Each row's sums are the
+// 256-thread row's (the same k per thread, in the same order, the same
+// expression, zinc_block_sums_all one row at a time): the same words.
+template<int B, int R>
+__device__ __forceinline__ void zinc_bf16_btok_rows_reg_after(const unsigned short* w, const float* x, float* y, const DmmvPush& pc, unsigned q,
+                                                              unsigned* chain, unsigned target) {
+    constexpr int C = zinc_btok_pad<B>();
+    __shared__ float sh[32][C];
+    const unsigned row0 = q * (unsigned)R;
+    const float* xr = x + (pc.x_offset >> 2);
+    bool live[R];
+    const uint4* w8[R];
+    uint4 q0[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        live[r] = row0 + (unsigned)r < pc.M;
+        w8[r] = (const uint4*)(w + (pc.a_offset >> 1) + (size_t)(live[r] ? row0 + (unsigned)r : 0u) * pc.K);
+        q0[r] = make_uint4(0u, 0u, 0u, 0u);
+        if (live[r] && threadIdx.x < (pc.K >> 3)) q0[r] = w8[r][threadIdx.x];
+    }
+    zinc_chain_wait(chain, target);
+    float sum[R][B];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int t = 0; t < B; t++) sum[r][t] = 0.0f;
+    for (unsigned k = threadIdx.x; k < (pc.K >> 3); k += blockDim.x) {
+        uint4 qr[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) qr[r] = k == threadIdx.x ? q0[r] : (live[r] ? w8[r][k] : make_uint4(0u, 0u, 0u, 0u));
+#pragma unroll
+        for (int t = 0; t < B; t++) {
+            const float4* x4 = (const float4*)(xr + (size_t)t * pc.K);
+            const float4 a = x4[2u * k];
+            const float4 b = x4[2u * k + 1u];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint4 q = qr[r];
+                sum[r][t] += __uint_as_float(q.x << 16) * a.x + __uint_as_float(q.x & 0xffff0000u) * a.y +
+                             __uint_as_float(q.y << 16) * a.z + __uint_as_float(q.y & 0xffff0000u) * a.w +
+                             __uint_as_float(q.z << 16) * b.x + __uint_as_float(q.z & 0xffff0000u) * b.y +
+                             __uint_as_float(q.w << 16) * b.z + __uint_as_float(q.w & 0xffff0000u) * b.w;
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float v[C];
+#pragma unroll
+        for (int t = 0; t < C; t++) v[t] = t < B ? sum[r][t] : 0.0f;
+        if (r > 0) __syncthreads();  // sh again
+        zinc_block_sums_all<C>(v, sh, [&](unsigned t, float s) {
+            if (live[r] && t < (unsigned)B) {
+                const unsigned yi = (pc.y_offset >> 2) + t * pc.M + row0 + (unsigned)r;
+                if (pc.acc_mode != 0u) y[yi] += s; else y[yi] = s;
+            }
+        });
+    }
+}
 // qwen4_hc_up_mix_tok_impl<B, true>'s block cb, its weight values loaded
 // before zinc_chain_wait for `target`. hc == 4, block = 256.
 template<int B>
@@ -20309,10 +20601,17 @@ __device__ __forceinline__ void zinc_up_mix_tok_after(const unsigned char* w, fl
 // (zinc_chain_ticket), not by block index, so the launch needs no block
 // order from the device: a block waits only on lower tickets, which blocks
 // already running have drawn.
-template<int B, bool Q8>
+// XW (qwen4_hc_norm_down_up_tok<B>_*_xw): the launch went early, beside the
+// launch writing `hid` (a multi-slot pass's out projection or expert down),
+// whose blocks count themselves done: every block waits for x_target
+// before it draws its ticket. By then every launch before that one has
+// finished, the previous ticket launch included, so ticket_base still
+// counts all of its tickets.
+template<int B, bool Q8, bool XW = false>
 __device__ __forceinline__ void zinc_hc_norm_down_up_tok(float* res, const float* hid, float* lo, const float* wn, float* xn, half* xn16,
                                                          const unsigned char* wd, const unsigned char* wu, float* mixed, float* acc,
-                                                         unsigned* chain, const Qwen4NormDownUpPush& pc) {
+                                                         unsigned* chain, const Qwen4NormDownUpPush& pc, unsigned x_target = 0u) {
+    if constexpr (XW) zinc_chain_wait(chain, x_target);
     const unsigned r = zinc_chain_ticket(chain, pc.ticket_base);
     if (r < 4u * (unsigned)B) {
         zinc_hc_combine_norm_1024_t(res, hid, lo, wn, xn, xn16, pc.c, r & 3u, r >> 2);
@@ -20335,7 +20634,20 @@ __device__ __forceinline__ void zinc_hc_norm_down_up_tok(float* res, const float
         unsigned* chain, Qwen4NormDownUpPush pc) { zinc_hc_norm_down_up_tok<B, true>(res, hid, lo, wn, xn, xn16, wd, wu, mixed, acc, chain, pc); } \
     extern "C" __global__ __launch_bounds__(256) void qwen4_hc_norm_down_up_tok##B##_bf16(float* res, const float* hid, float* lo, \
         const float* wn, float* xn, half* xn16, const unsigned char* wd, const unsigned char* wu, float* mixed, float* acc, \
-        unsigned* chain, Qwen4NormDownUpPush pc) { zinc_hc_norm_down_up_tok<B, false>(res, hid, lo, wn, xn, xn16, wd, wu, mixed, acc, chain, pc); }
+        unsigned* chain, Qwen4NormDownUpPush pc) { zinc_hc_norm_down_up_tok<B, false>(res, hid, lo, wn, xn, xn16, wd, wu, mixed, acc, chain, pc); } \
+    extern "C" __global__ __launch_bounds__(256) void qwen4_hc_norm_down_up_tok##B##_q8_xw(float* res, const float* hid, float* lo, \
+        const float* wn, float* xn, half* xn16, const unsigned char* wd, const unsigned char* wu, float* mixed, float* acc, \
+        unsigned* chain, Qwen4NormDownUpXPush px) { \
+        zinc_hc_norm_down_up_tok<B, true, true>(res, hid, lo, wn, xn, xn16, wd, wu, mixed, acc, chain, px.p, px.x_target); \
+    } \
+    extern "C" __global__ __launch_bounds__(256) void qwen4_hc_norm_down_up_tok##B##_bf16_xw(float* res, const float* hid, float* lo, \
+        const float* wn, float* xn, half* xn16, const unsigned char* wd, const unsigned char* wu, float* mixed, float* acc, \
+        unsigned* chain, Qwen4NormDownUpXPush px) { \
+        zinc_hc_norm_down_up_tok<B, false, true>(res, hid, lo, wn, xn, xn16, wd, wu, mixed, acc, chain, px.p, px.x_target); \
+    }
+// _xw: a multi-slot pass's launch gone early (XW above); push = the plain
+// launch's, then x_target.
+struct Qwen4NormDownUpXPush { Qwen4NormDownUpPush p; unsigned x_target; };
 ZINC_HC_NORM_DOWN_UP_TOK(2)
 ZINC_HC_NORM_DOWN_UP_TOK(3)
 ZINC_HC_NORM_DOWN_UP_TOK(4)
@@ -20345,6 +20657,54 @@ ZINC_HC_NORM_DOWN_UP_TOK(6)
 ZINC_HC_NORM_DOWN_UP_TOK(7)
 ZINC_HC_NORM_DOWN_UP_TOK(8)
 #undef ZINC_HC_NORM_DOWN_UP_TOK
+// _rr (qwen4_hc_norm_down_up_tok<B>_bf16_rr[_xw]): zinc_hc_norm_down_up_tok
+// for BF16 down weights with the down projection's rows in registers,
+// kZincHcRrRows a block (zinc_bf16_btok_rows_reg_after); p_blocks =
+// ceil(M / kZincHcRrRows) (qwen4_cuda.zig hc_rr_rows). The same words as the
+// plain launch: its rows' sums, its norm and up mix blocks. On the R9700 two
+// rows a block cut the launch 7-12% at 2..8 rows; four or eight did no
+// better. Q8_0 down weights keep the plain launch: its rows4 groups already
+// share a block, and two rows a thread in half the groups were 8-35% slower.
+constexpr int kZincHcRrRows = 2;
+template<int B, bool XW>
+__device__ __forceinline__ void zinc_hc_norm_down_up_tok_rr(float* res, const float* hid, float* lo, const float* wn, float* xn, half* xn16,
+                                                            const unsigned char* wd, const unsigned char* wu, float* mixed, float* acc,
+                                                            unsigned* chain, const Qwen4NormDownUpPush& pc, unsigned x_target = 0u) {
+    if constexpr (XW) zinc_chain_wait(chain, x_target);
+    const unsigned r = zinc_chain_ticket(chain, pc.ticket_base);
+    if (r < 4u * (unsigned)B) {
+        zinc_hc_combine_norm_1024_t(res, hid, lo, wn, xn, xn16, pc.c, r & 3u, r >> 2);
+        zinc_chain_signal(chain);
+        return;
+    }
+    const unsigned q = r - 4u * (unsigned)B;
+    if (q < pc.p_blocks) {
+        zinc_bf16_btok_rows_reg_after<B, kZincHcRrRows>((const unsigned short*)wd, xn, lo, pc.d, q, chain, pc.norm_target);
+        zinc_chain_signal(chain);
+        return;
+    }
+    zinc_up_mix_tok_after<B>(wu, lo, xn, mixed, acc, chain, pc.u, q - pc.p_blocks, pc.done_target);
+    if (pc.signal != 0u) zinc_chain_signal(chain);
+}
+#define ZINC_HC_NORM_DOWN_UP_TOK_RR(B) \
+    extern "C" __global__ __launch_bounds__(256) void qwen4_hc_norm_down_up_tok##B##_bf16_rr(float* res, const float* hid, float* lo, \
+        const float* wn, float* xn, half* xn16, const unsigned char* wd, const unsigned char* wu, float* mixed, float* acc, \
+        unsigned* chain, Qwen4NormDownUpPush pc) { \
+        zinc_hc_norm_down_up_tok_rr<B, false>(res, hid, lo, wn, xn, xn16, wd, wu, mixed, acc, chain, pc); \
+    } \
+    extern "C" __global__ __launch_bounds__(256) void qwen4_hc_norm_down_up_tok##B##_bf16_rr_xw(float* res, const float* hid, float* lo, \
+        const float* wn, float* xn, half* xn16, const unsigned char* wd, const unsigned char* wu, float* mixed, float* acc, \
+        unsigned* chain, Qwen4NormDownUpXPush px) { \
+        zinc_hc_norm_down_up_tok_rr<B, true>(res, hid, lo, wn, xn, xn16, wd, wu, mixed, acc, chain, px.p, px.x_target); \
+    }
+ZINC_HC_NORM_DOWN_UP_TOK_RR(2)
+ZINC_HC_NORM_DOWN_UP_TOK_RR(3)
+ZINC_HC_NORM_DOWN_UP_TOK_RR(4)
+ZINC_HC_NORM_DOWN_UP_TOK_RR(5)
+ZINC_HC_NORM_DOWN_UP_TOK_RR(6)
+ZINC_HC_NORM_DOWN_UP_TOK_RR(7)
+ZINC_HC_NORM_DOWN_UP_TOK_RR(8)
+#undef ZINC_HC_NORM_DOWN_UP_TOK_RR
 #elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
 extern "C" __global__ void qwen4_hc_norm_down_up_tok2_q8() {}
 extern "C" __global__ void qwen4_hc_norm_down_up_tok2_bf16() {}
@@ -20360,6 +20720,34 @@ extern "C" __global__ void qwen4_hc_norm_down_up_tok7_q8() {}
 extern "C" __global__ void qwen4_hc_norm_down_up_tok7_bf16() {}
 extern "C" __global__ void qwen4_hc_norm_down_up_tok8_q8() {}
 extern "C" __global__ void qwen4_hc_norm_down_up_tok8_bf16() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok2_q8_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok2_bf16_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok3_q8_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok3_bf16_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok4_q8_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok4_bf16_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok5_q8_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok5_bf16_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok6_q8_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok6_bf16_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok7_q8_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok7_bf16_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok8_q8_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok8_bf16_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok2_bf16_rr() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok2_bf16_rr_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok3_bf16_rr() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok3_bf16_rr_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok4_bf16_rr() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok4_bf16_rr_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok5_bf16_rr() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok5_bf16_rr_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok6_bf16_rr() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok6_bf16_rr_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok7_bf16_rr() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok7_bf16_rr_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok8_bf16_rr() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok8_bf16_rr_xw() {}
 #endif
 
 struct Qwen4PlePush { unsigned n, hc, T, kern, dil; float eps; unsigned w_f16; };

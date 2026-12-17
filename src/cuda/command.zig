@@ -8,6 +8,14 @@ const shim = @import("c.zig").shim;
 const CudaBuffer = @import("buffer.zig").CudaBuffer;
 const CudaPipeline = @import("pipeline.zig").CudaPipeline;
 
+/// Kernel launches recorded by any command so far, and uploads
+/// (buffer.upload / uploadAsync). A launch that went early beside its
+/// producer (ForwardCuda.chain_live) uses it to tell that nothing else went
+/// on the stream in between, also across commands, which on ROCm share the
+/// context's one stream. A plain global: commands are recorded on one
+/// thread, the one running the forward pass.
+pub var dispatch_seq: u64 = 0;
+
 /// A recorded stream batch that launches compute kernels on the GPU.
 pub const CudaCommand = struct {
     /// Opaque handle to the C shim command (stream + completion event).
@@ -36,6 +44,7 @@ pub const CudaCommand = struct {
     ) void {
         if (self.handle == null or pipe.handle == null) return;
         self.dispatch_count += 1;
+        dispatch_seq +%= 1;
 
         var c_bufs: [32]?*shim.CudaBuf = undefined;
         const n_bufs: u32 = @intCast(@min(bufs.len, 32));
@@ -77,6 +86,7 @@ pub const CudaCommand = struct {
         }
         if (self.handle == null or pipe.handle == null) return;
         self.dispatch_count += 1;
+        dispatch_seq +%= 1;
         var c_bufs: [32]?*shim.CudaBuf = undefined;
         const n_bufs: u32 = @intCast(@min(bufs.len, 32));
         for (bufs[0..n_bufs], 0..n_bufs) |b, i| {
