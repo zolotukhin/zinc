@@ -2134,6 +2134,119 @@ extern "C" __global__ void lmq4_quantize(const unsigned char* __restrict__ q8, u
     rowce[row] = make_float2((sqrtf(rr) + 1e-4f * sqrtf(ww)) * 1.001f, 1e-4f * smax * 1.001f);
 }
 
+// lmq4_quantize with a smaller weight difference r: each block picks, of the
+// (d, m) pairs below, the one with the least |r|^2. A block's min/max pair
+// spends steps on its two extreme weights; a narrower range clamps those and
+// rounds the other 30 more finely. Candidates: the range shrunk to alpha of
+// itself (alpha = 1, 0.97 .. 0.82) and moved from the bottom to the top of the
+// old range in quarters, then the least-squares (d, m) for the best pair's
+// codes. The layout, the scores pass 1 computes from it and the bound's form
+// are lmq4_quantize's, and c and e come from the codes this block keeps: c
+// holds every clamped weight's whole difference, e the kept |d| * 15 + |m|.
+// So the bound holds as it does for lmq4_quantize, and the exact pass 2
+// rescoring, hence every argmax and every sampling list, is the same. On the
+// Qwen4 head |r|_2 falls 8.5% (median), and a sampled row rescores a third
+// fewer rows. One launch at load; grid = ceil(V / 32), block = 32.
+__device__ __forceinline__ float zinc_lmq4_block_err(const float* w, float dd, float mm) {
+    float err = 0.0f;
+#pragma unroll
+    for (unsigned k = 0; k < 32u; ++k) {
+        const int v = dd > 0.0f ? (int)rintf((w[k] - mm) / dd) : 0;
+        const float r = w[k] - fmaf(dd, (float)min(max(v, 0), 15), mm);
+        err = fmaf(r, r, err);
+    }
+    return err;
+}
+
+extern "C" __global__ void lmq4_quantize_search(const unsigned char* __restrict__ q8, uint4* __restrict__ nib,
+                                                unsigned* __restrict__ sc, float2* __restrict__ rowce, LmQ4Push pc) {
+    const unsigned g = blockIdx.x, lane = threadIdx.x, row = g * 32u + lane;
+    const unsigned KB = pc.K >> 5;
+    float rr = 0.0f, ww = 0.0f, smax = 0.0f;
+    for (unsigned b = 0; b < KB; ++b) {
+        float w[32];
+        if (row < pc.V) {
+            const unsigned char* blk = q8 + ((size_t)row * KB + b) * 34u;
+            const float d = zinc_half_to_float((unsigned short)((unsigned)blk[0] | ((unsigned)blk[1] << 8)));
+#pragma unroll
+            for (unsigned k = 0; k < 32u; ++k) w[k] = d * (float)(signed char)blk[2u + k];
+        } else {
+#pragma unroll
+            for (unsigned k = 0; k < 32u; ++k) w[k] = 0.0f;
+        }
+        float lo = w[0], hi = w[0];
+#pragma unroll
+        for (unsigned k = 1; k < 32u; ++k) { lo = fminf(lo, w[k]); hi = fmaxf(hi, w[k]); }
+        const float rg = hi - lo;
+        unsigned short dh = zinc_float_to_half(rg * (1.0f / 15.0f)), mh = zinc_float_to_half(lo);
+        float best = zinc_lmq4_block_err(w, zinc_half_to_float(dh), zinc_half_to_float(mh));
+        for (unsigned ia = 1; ia < 7u; ++ia) {
+            const float alpha = 1.0f - 0.03f * (float)ia;
+            for (unsigned io = 0; io < 5u; ++io) {
+                const unsigned short cd = zinc_float_to_half(rg * alpha * (1.0f / 15.0f));
+                const unsigned short cm = zinc_float_to_half(lo + (1.0f - alpha) * 0.25f * (float)io * rg);
+                const float err = zinc_lmq4_block_err(w, zinc_half_to_float(cd), zinc_half_to_float(cm));
+                if (err < best) {
+                    best = err;
+                    dh = cd;
+                    mh = cm;
+                }
+            }
+        }
+        {
+            // Least squares for the best pair's codes.
+            const float dd = zinc_half_to_float(dh), mm = zinc_half_to_float(mh);
+            float sq = 0.0f, sqq = 0.0f, sw = 0.0f, sqw = 0.0f;
+#pragma unroll
+            for (unsigned k = 0; k < 32u; ++k) {
+                const int v = dd > 0.0f ? (int)rintf((w[k] - mm) / dd) : 0;
+                const float q = (float)min(max(v, 0), 15);
+                sq += q;
+                sqq = fmaf(q, q, sqq);
+                sw += w[k];
+                sqw = fmaf(q, w[k], sqw);
+            }
+            const float det = 32.0f * sqq - sq * sq;
+            if (det > 0.0f) {
+                const float d2 = (32.0f * sqw - sq * sw) / det, m2 = (sw - d2 * sq) * (1.0f / 32.0f);
+                if (d2 > 0.0f) {
+                    const unsigned short cd = zinc_float_to_half(d2), cm = zinc_float_to_half(m2);
+                    const float err = zinc_lmq4_block_err(w, zinc_half_to_float(cd), zinc_half_to_float(cm));
+                    if (err < best) {
+                        best = err;
+                        dh = cd;
+                        mh = cm;
+                    }
+                }
+            }
+        }
+        const float dd = zinc_half_to_float(dh), mm = zinc_half_to_float(mh);
+        unsigned q[32];
+#pragma unroll
+        for (unsigned k = 0; k < 32u; ++k) {
+            const int v = dd > 0.0f ? (int)rintf((w[k] - mm) / dd) : 0;
+            q[k] = (unsigned)min(max(v, 0), 15);
+            const float r = w[k] - fmaf(dd, (float)q[k], mm);
+            rr = fmaf(r, r, rr);
+            ww = fmaf(w[k], w[k], ww);
+        }
+        unsigned wd[4];
+#pragma unroll
+        for (unsigned i = 0; i < 4u; ++i) {
+            unsigned v = 0;
+#pragma unroll
+            for (unsigned j = 0; j < 4u; ++j) v |= (q[8u * i + j] | (q[8u * i + 4u + j] << 4)) << (8u * j);
+            wd[i] = v;
+        }
+        const size_t e = ((size_t)g * KB + b) * 32u + lane;
+        nib[e] = make_uint4(wd[0], wd[1], wd[2], wd[3]);
+        sc[e] = (unsigned)dh | ((unsigned)mh << 16);
+        smax = fmaxf(smax, 15.0f * fabsf(dd) + fabsf(mm));
+    }
+    // As lmq4_quantize: c = |r|_2 + 1e-4 |w|_2, e = 1e-4 (|d| * 15 + |m|)max, both padded by 0.1%.
+    rowce[row] = make_float2((sqrtf(rr) + 1e-4f * sqrtf(ww)) * 1.001f, 1e-4f * smax * 1.001f);
+}
+
 // Pass 1: A[t * V + row] = the 4-bit score of `row` for token t (t < T <= TMAX),
 // and a 64-bit atomic max of (score, row) per token in keys[t]. The block that
 // finishes last rescores each token's winner exactly and writes thr[t * 4] = its
@@ -2733,6 +2846,265 @@ extern "C" __global__ __launch_bounds__(1024) void lmq4_sample_select_rows(const
                                                                            LmQ4SampleRowsPush pc) {
     const unsigned t = blockIdx.x;
     lmq4_sample_select_token(all, count, cand, listed, pc.V, pc.cap, t, pc.k[t], pc.anchor[t], pc.margin[t]);
+}
+
+// ---- A tighter sampling threshold: the k-th exact logit of the best rows by score
+// lmq4_sample_tau takes one row per 256-row group, so when the best rows share
+// groups (common tokens sit together at the front of the vocabulary) its e_k
+// falls well below v_k, and every row whose bound reaches e_k is rescored.
+// lmq4_sample_top keeps each group's ZINC_LMQ4_TOP_J best rows by 4-bit score;
+// lmq4_sample_tau_top sorts them by score and rescores the first
+// max(k, anchor) + ZINC_LMQ4_TOP_EXTRA exactly. Those are distinct rows, so the
+// j-th largest of their exact logits is at most v_j, the j-th largest of the
+// head, and the threshold max(e_k, e_anchor - margin) stays at or below
+// select's floor max(v_k, v_anchor - margin): every row select lists is still
+// rescored, with the same exact logit, and the floor select finds among the
+// rescored rows is the same (the rescored rows hold the true top k whenever
+// v_k reaches the threshold, and otherwise the margin term sets the floor).
+// The list, and so the draw, is the one lmq4_sample_tau leads to. Ranks past
+// the rows kept give no bound, which rescores more rows, never fewer.
+#define ZINC_LMQ4_TOP_J 4u
+#define ZINC_LMQ4_TOP_EXTRA 32u
+#define ZINC_LMQ4_TOP_MAXK 2048u
+
+// grid = ceil(V / 256), block = 256. For each token t < T, the group's J best
+// rows by score, best first (ties to the lower row): gtop[(t * gridDim.x +
+// group) * J + j] and their rows in gtrow; -3.4e38 and row 0xFFFFFFFF where the
+// group has fewer rows. Wave w takes tokens w, w + 8, ...: each lane holds 8 of
+// the group's rows (lane, lane + 32, ...), and J rounds take the wave's best of
+// the lanes' best rows not yet taken. No block barrier.
+extern "C" __global__ __launch_bounds__(256) void lmq4_sample_top(const float* __restrict__ A, float* __restrict__ gtop,
+                                                                  unsigned* __restrict__ gtrow, LmQ4SamplePush pc) {
+    const unsigned lane = threadIdx.x & 31u, wid = threadIdx.x >> 5;
+    const unsigned row0 = blockIdx.x * 256u + lane;
+    for (unsigned t = wid; t < pc.T; t += 8u) {
+        float v[8];
+#pragma unroll
+        for (unsigned i = 0; i < 8u; ++i) {
+            const unsigned row = row0 + 32u * i;
+            const float a = row < pc.V ? A[(size_t)t * pc.V + row] : -3.4e38f;
+            v[i] = a > -3.4e38f ? a : -3.4e38f;  // NaN and padding never rank
+        }
+        unsigned taken = 0u;
+        for (unsigned j = 0; j < ZINC_LMQ4_TOP_J; ++j) {
+            // This lane's best row not yet taken (lower row first on ties), then the wave's.
+            float bv = -3.4e38f;
+            unsigned bi = 8u;
+#pragma unroll
+            for (unsigned i = 0; i < 8u; ++i) {
+                if (((taken >> i) & 1u) == 0u && v[i] > bv) {
+                    bv = v[i];
+                    bi = i;
+                }
+            }
+            const unsigned mine = bi < 8u ? row0 + 32u * bi : 0xFFFFFFFFu;
+            float w = bv;
+            unsigned r = mine;
+            for (unsigned off = 16u; off > 0u; off >>= 1) {
+                const float ow = __shfl_xor_sync(0xffffffffu, w, off);
+                const unsigned orow = __shfl_xor_sync(0xffffffffu, r, off);
+                if (ow > w || (ow == w && orow < r)) {
+                    w = ow;
+                    r = orow;
+                }
+            }
+            if (lane == 0u) {
+                const size_t at = ((size_t)t * gridDim.x + blockIdx.x) * ZINC_LMQ4_TOP_J + j;
+                gtop[at] = r != 0xFFFFFFFFu ? w : -3.4e38f;
+                gtrow[at] = r;
+            }
+            if (bi < 8u && r == mine) taken |= 1u << bi;
+        }
+    }
+}
+
+// grid = T, block = 1024. Also clears the token's counts.
+__device__ __forceinline__ void lmq4_sample_tau_top_token(const float* __restrict__ gtop, const unsigned* __restrict__ gtrow,
+                                                          const float* __restrict__ thr, const unsigned char* __restrict__ q8,
+                                                          const float* __restrict__ x, float* __restrict__ tau,
+                                                          unsigned* __restrict__ count, unsigned* __restrict__ listed,
+                                                          const unsigned V, const unsigned K, const unsigned t,
+                                                          const unsigned k, const unsigned anchor, const float margin) {
+    __shared__ float s[4096];
+    __shared__ unsigned g[4096];
+    __shared__ float found[2];
+    const unsigned tid = threadIdx.x, lane = tid & 31u, wid = tid >> 5;
+    const unsigned nb = (V + 255u) / 256u, n = nb * ZINC_LMQ4_TOP_J;
+    const unsigned need = max(k, anchor);
+    if (tid < 2u) found[tid] = -3.4e38f;
+    __syncthreads();
+    // A head past 262,144 rows keeps more than 4,096: no e_k, and for anchor 1
+    // the threshold M - margin, which still bounds (only more rows rescored).
+    if (n <= 4096u && need >= 1u) {
+        for (unsigned i = tid; i < 4096u; i += 1024u) {
+            s[i] = i < n ? gtop[(size_t)t * n + i] : -3.4e38f;
+            g[i] = i < n ? gtrow[(size_t)t * n + i] : 0xFFFFFFFFu;
+        }
+        __syncthreads();
+        // Bitonic sort into descending order of score.
+        for (unsigned size = 2u; size <= 4096u; size <<= 1) {
+            for (unsigned stride = size >> 1; stride > 0u; stride >>= 1) {
+                for (unsigned i = tid; i < 2048u; i += 1024u) {
+                    const unsigned lo = 2u * i - (i & (stride - 1u)), hi = lo + stride;
+                    const bool desc = (lo & size) == 0u;
+                    const float a = s[lo], b = s[hi];
+                    if (desc ? (a < b) : (a > b)) {
+                        s[lo] = b;
+                        s[hi] = a;
+                        const unsigned ga = g[lo];
+                        g[lo] = g[hi];
+                        g[hi] = ga;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        // The exact logits of the first kk rows, in place; a missing row ranks last.
+        const unsigned kk = min(min(need + ZINC_LMQ4_TOP_EXTRA, ZINC_LMQ4_TOP_MAXK), n);
+        for (unsigned i = wid; i < kk; i += 32u) {
+            const unsigned r = g[i];
+            const float e = r < V ? zinc_lmq4_exact(q8, x + (size_t)t * K, r, K, lane) : -3.4e38f;
+            if (lane == 0u) s[i] = e;
+        }
+        __syncthreads();
+        // The rank of each exact logit among the kk (ties by position): the
+        // ones at ranks k - 1 and anchor - 1 are e_k and e_anchor.
+        for (unsigned i = tid; i < kk; i += 1024u) {
+            const float v = s[i];
+            unsigned rank = 0u;
+            for (unsigned j = 0; j < kk; ++j) {
+                const float w = s[j];
+                rank += (w > v || (w == v && j < i)) ? 1u : 0u;
+            }
+            if (rank + 1u == k) found[0] = v;
+            if (rank + 1u == anchor) found[1] = v;
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        // M is the exact logit of a row, so v_1 is at least M too.
+        const float va = anchor <= 1u ? fmaxf(found[1], thr[t * 4u]) : found[1];
+        tau[t] = fmaxf(found[0], va - margin);
+        count[t] = 0u;
+        listed[t] = 0u;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(1024) void lmq4_sample_tau_top(const float* __restrict__ gtop, const unsigned* __restrict__ gtrow,
+                                                                       const float* __restrict__ thr, const unsigned char* __restrict__ q8,
+                                                                       const float* __restrict__ x, float* __restrict__ tau,
+                                                                       unsigned* __restrict__ count, unsigned* __restrict__ listed,
+                                                                       LmQ4SamplePush pc) {
+    lmq4_sample_tau_top_token(gtop, gtrow, thr, q8, x, tau, count, listed, pc.V, pc.K, blockIdx.x, pc.k, pc.anchor, pc.margin);
+}
+
+// The slot pass form: token t's settings from k[t], anchor[t], margin[t];
+// k[t] = 0 marks a greedy row (NaN threshold, as lmq4_sample_tau_rows).
+extern "C" __global__ __launch_bounds__(1024) void lmq4_sample_tau_top_rows(const float* __restrict__ gtop, const unsigned* __restrict__ gtrow,
+                                                                            const float* __restrict__ thr, const unsigned char* __restrict__ q8,
+                                                                            const float* __restrict__ x, float* __restrict__ tau,
+                                                                            unsigned* __restrict__ count, unsigned* __restrict__ listed,
+                                                                            LmQ4SampleRowsPush pc) {
+    const unsigned t = blockIdx.x;
+    if (pc.k[t] == 0u) {
+        if (threadIdx.x == 0u) {
+            tau[t] = __uint_as_float(0x7FC00000u);
+            count[t] = 0u;
+            listed[t] = 0u;
+        }
+        return;
+    }
+    lmq4_sample_tau_top_token(gtop, gtrow, thr, q8, x, tau, count, listed, pc.V, pc.K, t, pc.k[t], pc.anchor[t], pc.margin[t]);
+}
+
+// ---- select from the rescored rows at or above the threshold -----------------
+// select's floor max(v_k, v_anchor - margin) is at least the threshold tau the
+// rescoring used, so only rescored logits at or above tau can be listed, and
+// they are few: about k. lmq4_sample_select_tau keeps those in LDS and ranks
+// them there instead of radix-selecting over every rescored row. The ranks it
+// takes among them are select's: when at least k of them reach tau they hold
+// the head's top k (every row at or above tau was rescored), so their k-th is
+// v_k; with fewer, v_k is below tau, the floor is v_anchor - margin, and no k
+// term is needed. v_anchor reaches the floor, so the kept rows hold the top
+// anchor. The floor, and so the list, is lmq4_sample_select's. Past
+// ZINC_LMQ4_SELECT_HOT kept rows (a threshold that bounds nothing) it runs
+// lmq4_sample_select's radix select instead.
+#define ZINC_LMQ4_SELECT_HOT 2048u
+
+__device__ __forceinline__ void lmq4_sample_select_tau_token(const float* __restrict__ all, const unsigned* __restrict__ count,
+                                                             const float* __restrict__ tau, float* __restrict__ cand,
+                                                             unsigned* __restrict__ listed, const unsigned V, const unsigned cap,
+                                                             const unsigned t, const unsigned k, const unsigned anchor,
+                                                             const float margin) {
+    __shared__ float hv[ZINC_LMQ4_SELECT_HOT];
+    __shared__ unsigned hr[ZINC_LMQ4_SELECT_HOT];
+    __shared__ unsigned nh;
+    __shared__ float found[2];
+    const unsigned tid = threadIdx.x;
+    const unsigned n = min(count[t], V);
+    if (n == 0u) return;
+    const float th = tau[t];
+    const float* src = all + (size_t)t * V * 2u;
+    if (tid == 0u) nh = 0u;
+    if (tid < 2u) found[tid] = -3.4e38f;
+    __syncthreads();
+    for (unsigned i = tid; i < n; i += 1024u) {
+        const float v = src[2u * i];
+        if (v >= th) {
+            const unsigned at = atomicAdd(&nh, 1u);
+            if (at < ZINC_LMQ4_SELECT_HOT) {
+                hv[at] = v;
+                hr[at] = __float_as_uint(src[2u * i + 1u]);
+            }
+        }
+    }
+    __syncthreads();
+    const unsigned m = nh;
+    if (m > ZINC_LMQ4_SELECT_HOT) {
+        lmq4_sample_select_token(all, count, cand, listed, V, cap, t, k, anchor, margin);
+        return;
+    }
+    // Ranks among the kept logits (ties by position): ranks k - 1 and anchor - 1.
+    const unsigned rk = max(k, 1u), ra = max(anchor, 1u);
+    for (unsigned i = tid; i < m; i += 1024u) {
+        const float v = hv[i];
+        unsigned rank = 0u;
+        for (unsigned j = 0; j < m; ++j) {
+            const float w = hv[j];
+            rank += (w > v || (w == v && j < i)) ? 1u : 0u;
+        }
+        if (rank + 1u == rk) found[0] = v;
+        if (rank + 1u == ra) found[1] = v;
+    }
+    __syncthreads();
+    const float lo = fmaxf(found[0], found[1] - margin);
+    for (unsigned i = tid; i < m; i += 1024u) {
+        const float v = hv[i];
+        if (v >= lo) {
+            const unsigned at = atomicAdd(listed + t, 1u);
+            if (at < cap) {
+                float* p = cand + ((size_t)t * cap + at) * 2u;
+                p[0] = v;
+                p[1] = __uint_as_float(hr[i]);
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(1024) void lmq4_sample_select_tau(const float* __restrict__ all,
+                                                                          const unsigned* __restrict__ count,
+                                                                          const float* __restrict__ tau, float* __restrict__ cand,
+                                                                          unsigned* __restrict__ listed, LmQ4SamplePush pc) {
+    lmq4_sample_select_tau_token(all, count, tau, cand, listed, pc.V, pc.cap, blockIdx.x, pc.k, pc.anchor, pc.margin);
+}
+
+// A greedy row (k[t] = 0) has no rescored rows, so it returns at once.
+extern "C" __global__ __launch_bounds__(1024) void lmq4_sample_select_tau_rows(const float* __restrict__ all,
+                                                                               const unsigned* __restrict__ count,
+                                                                               const float* __restrict__ tau, float* __restrict__ cand,
+                                                                               unsigned* __restrict__ listed, LmQ4SampleRowsPush pc) {
+    const unsigned t = blockIdx.x;
+    lmq4_sample_select_tau_token(all, count, tau, cand, listed, pc.V, pc.cap, t, pc.k[t], pc.anchor[t], pc.margin[t]);
 }
 
 // ---- embed_lookup_q4k (Effort 25 cycle 5: GPU-side embedding dequant) -------

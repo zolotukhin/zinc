@@ -478,11 +478,18 @@ generated so far, since the penalty can push only those rows down. A request
 with `ZINC_SAMPLE_CHECK=1` in the server's environment also scores every
 sampled token with the full head and logs any list that differs from it.
 
-On the R9700, sampling at temperature 0.7, top-p 0.95 and top-k 20 decodes as
-fast as greedy without drafting (120.3 against 120.5 tok/s), rescoring 5–20K of
-the 248K rows per token. A wide top-k (0 or 128 at temperature 1) or a
-repetition penalty rescores 120–180K rows, which costs about as much as
-scoring the full head.
+The rows to rescore are those whose bound reaches the k-th largest exact
+logit among the best rows by 4-bit score, which stays at or below the list's
+floor. Only rescored logits at or above that threshold are ranked. On the R9700
+a sampled token rescores about 3K of the 248K rows at top-k 20, 15K at top-k 64,
+and 30–33K at top-k 0 or with a repetition penalty. The default one-slot server
+(MTP drafting, 256-token replies, prefill included) decodes 167.7 tok/s at
+temperature 0.7, top-p 0.95 and top-k 20, 162.5 at temperature 1 and top-k 64,
+160.1 at top-k 0 and 161.4 with a repetition penalty of 1.1, against 179.2
+greedy. Sampling costs more with drafting because a draft must match the
+sample. `ZINC_SAMPLE_TAU_TOP=0`, `ZINC_SAMPLE_SELECT_TAU=0` and
+`ZINC_LM_Q4_SEARCH=0` restore the earlier threshold, select and 4-bit copy
+(read at startup). None of them changes a list.
 
 With `--parallel` slots, each request samples with its own sampler, which
 it takes when it gets a slot and frees when it ends, is cancelled or fails.
@@ -491,17 +498,15 @@ settings, as one request alone lists them, and the host draws each row's
 token from the row's own generator; greedy rows keep their argmax. A seeded
 reply is therefore the same alone, beside other requests, and on the
 one-slot server. A pass that holds a sampled row is not run ahead, since the
-next pass needs the drawn token. On the R9700 (on main `dfcc444d`, 512-token
-replies after 68- to 73-token prompts, every slot busy), eight slots decode
-433.2 tok/s in total at temperature 0.7, top-p 0.95 and top-k 20, and 412.9
-at temperature 1 with the default top-k 64, against 440.8 greedy; four slots
-341.8 and 324.6 against 347.6; two 221.2 and 212.3 against 223.1. Top-k sets
-the cost, not the temperature: temperature 1 at top-k 20 cost 2.4% at eight
-slots. At top-k 64 each sampled row rescores about 80K of the 248K
-vocabulary rows, and a slot pass reads each of those head rows once for all
-the rows that list it. `ZINC_SLOT_SAMPLING=0` decodes slot rows greedily, as
-earlier servers did, and `ZINC_SLOT_SAMPLE_SHARED=0` reads a head row again
-for each row that lists it (both are read at startup).
+next pass needs the drawn token. On the R9700 (512-token replies after 68- to
+73-token prompts, every slot busy), eight slots decode 439.8 tok/s in total at
+temperature 0.7, top-p 0.95 and top-k 20, and 432.9 at temperature 1 with the
+default top-k 64, against 441.4 greedy; 427.4 at top-k 0 and 422.0 with a
+repetition penalty of 1.1. Four slots decode 346.5 and 340.9 against 347.6,
+and two 222.3 and 220.9 against 222.8. A slot pass reads each rescored head
+row once for all the rows that list it. `ZINC_SLOT_SAMPLING=0` decodes slot
+rows greedily, as earlier servers did, and `ZINC_SLOT_SAMPLE_SHARED=0` reads a
+head row again for each row that lists it (both are read at startup).
 
 MTP drafting does not change sampled text. Drafts are the draft head's most
 likely tokens; a verify row samples from the target and accepts its draft
