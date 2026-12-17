@@ -39,6 +39,22 @@ shaderc_apt() {
     -o APT::Update::Error-Mode=any "$@"
 }
 
+shaderc_apt_retry() {
+  # A hosted runner can lose DNS or a route for seconds (Temporary failure
+  # resolving archive.ubuntu.com), and APT's own per-file retries fail the whole
+  # index update at once. Retry the operation with waits that fit the deadline in
+  # shaderc_bounded_install; the last failure's status still propagates.
+  local attempt status delay="${SHADERC_APT_RETRY_DELAY:-30}"
+  for attempt in 1 2 3; do
+    status=0
+    shaderc_apt "$@" || status=$?
+    [[ "$status" -eq 0 ]] && return 0
+    [[ "$attempt" -lt 3 ]] || return "$status"
+    echo "APT attempt $attempt failed with status $status; retrying in $((attempt * delay)) s" >&2
+    sleep "$((attempt * delay))"
+  done
+}
+
 shaderc_install() {
   shaderc_require_disposable
   local script_dir shaderc_version codename sources key
@@ -55,13 +71,13 @@ shaderc_install() {
   sources="$shaderc_workspace/sources.list"
   key="$shaderc_workspace/lunarg.asc"
   shaderc_write_sources "$sources"
-  shaderc_apt "$sources" update
-  shaderc_apt "$sources" install -y --no-install-recommends ca-certificates curl gnupg libvulkan-dev
+  shaderc_apt_retry "$sources" update
+  shaderc_apt_retry "$sources" install -y --no-install-recommends ca-certificates curl gnupg libvulkan-dev
   curl -fsSL --connect-timeout 15 --max-time 120 --retry 3 https://packages.lunarg.com/lunarg-signing-key-pub.asc -o "$key"
   sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/zinc-lunarg.gpg "$key"
   printf 'deb [arch=amd64 signed-by=/usr/share/keyrings/zinc-lunarg.gpg] https://packages.lunarg.com/vulkan/1.4.313 %s main\n' "$codename" >> "$sources"
-  shaderc_apt "$sources" update
-  shaderc_apt "$sources" install -y --no-install-recommends "shaderc=$shaderc_version"
+  shaderc_apt_retry "$sources" update
+  shaderc_apt_retry "$sources" install -y --no-install-recommends "shaderc=$shaderc_version"
   glslc --version
 }
 

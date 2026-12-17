@@ -129,15 +129,41 @@ test('the executable entry point still requires a disposable-worker opt-in', () 
   });
 });
 
-test.each([0, 3])(
-  'the full setup pins the compiler and cleans up after APT failure %i',
-  (failAt) => {
-    fixture((root, env) => {
-      executable(root, 'sudo', '#!/usr/bin/env bash\nexec "$@"\n');
-      executable(
-        root,
-        'apt-get',
-        `#!/usr/bin/env bun
+const shadercPin = JSON.parse(
+  readFileSync(resolve(import.meta.dir, '../config/release/targets.json'), 'utf8'),
+).toolchain.shaderc;
+
+test.each([
+  {
+    name: 'without APT failures',
+    failAt: 0,
+    times: 0,
+    exit: 0,
+    ops: ['update', 'libvulkan-dev', 'update', 'shaderc=PIN'],
+  },
+  {
+    // The second update fails on every attempt: three tries, then the status propagates.
+    name: 'after a persistent APT failure',
+    failAt: 3,
+    times: 1e9,
+    exit: 100,
+    ops: ['update', 'libvulkan-dev', 'update', 'update', 'update'],
+  },
+  {
+    // A runner that loses DNS for a moment fails two updates, then recovers.
+    name: 'after a transient APT failure',
+    failAt: 1,
+    times: 2,
+    exit: 0,
+    ops: ['update', 'update', 'update', 'libvulkan-dev', 'update', 'shaderc=PIN'],
+  },
+])('the full setup pins the compiler and cleans up $name', ({ failAt, times, exit, ops }) => {
+  fixture((root, env) => {
+    executable(root, 'sudo', '#!/usr/bin/env bash\nexec "$@"\n');
+    executable(
+      root,
+      'apt-get',
+      `#!/usr/bin/env bun
 import { appendFileSync, existsSync, readFileSync, readdirSync } from 'node:fs';
 const args = process.argv.slice(2);
 const option = name => args.find(arg => arg.startsWith(name + '='))?.slice(name.length + 1);
@@ -145,39 +171,49 @@ const list = option('Dir::Etc::sourcelist');
 const log = process.env.SHADERC_TEST_LOG;
 const count = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\\n').length : 0;
 appendFileSync(log, JSON.stringify({args, list, sources: readFileSync(list, 'utf8'), parts: readdirSync(option('Dir::Etc::sourceparts'))}) + '\\n');
-process.exit(count + 1 === Number(process.env.SHADERC_TEST_FAIL_AT) ? 100 : 0);
+const at = Number(process.env.SHADERC_TEST_FAIL_AT);
+const call = count + 1;
+process.exit(at && call >= at && call < at + Number(process.env.SHADERC_TEST_FAIL_TIMES) ? 100 : 0);
 `,
-      );
-      for (const name of ['curl', 'gpg']) executable(root, name, '#!/bin/sh\nexit 0\n');
-      executable(root, 'glslc', '#!/bin/sh\nprintf called > "$SHADERC_TEST_VERSION_CALLED"\n');
-      const marker = join(root, 'version-called');
-      const result = call(
-        { ...env, SHADERC_TEST_FAIL_AT: String(failAt), SHADERC_TEST_VERSION_CALLED: marker },
-        // Only the distro/authorization checks are replaced. Every package and
-        // network command is mocked; temporary sources and cleanup run for real.
-        'shaderc_require_disposable() { :; }; shaderc_codename() { printf noble; }; shaderc_install "$1"',
-      );
-      expect(result.exitCode).toBe(failAt ? 100 : 0);
-      const rows = readFileSync(env.SHADERC_TEST_LOG!, 'utf8')
-        .trim()
-        .split('\n')
-        .map((line) => JSON.parse(line));
-      expect(rows).toHaveLength(failAt || 4);
-      expect(rows[0].args.at(-1)).toBe('update');
-      expect(rows[1].args).toContain('libvulkan-dev');
-      expect(rows[0].sources).not.toContain('packages.lunarg.com');
-      expect(rows[2].sources).toContain(
-        '[arch=amd64 signed-by=/usr/share/keyrings/zinc-lunarg.gpg] https://packages.lunarg.com/vulkan/1.4.313 noble main',
-      );
-      for (const row of rows) expect(row.parts).toEqual([]);
-      if (!failAt) {
-        const pin = JSON.parse(
-          readFileSync(resolve(import.meta.dir, '../config/release/targets.json'), 'utf8'),
-        ).toolchain.shaderc;
-        expect(rows[3].args.at(-1)).toBe('shaderc=' + pin);
-      }
-      expect(existsSync(marker)).toBe(!failAt);
-      expect(existsSync(dirname(rows[0].list))).toBe(false);
+    );
+    for (const name of ['curl', 'gpg']) executable(root, name, '#!/bin/sh\nexit 0\n');
+    executable(root, 'glslc', '#!/bin/sh\nprintf called > "$SHADERC_TEST_VERSION_CALLED"\n');
+    const marker = join(root, 'version-called');
+    const result = call(
+      {
+        ...env,
+        SHADERC_TEST_FAIL_AT: String(failAt),
+        SHADERC_TEST_FAIL_TIMES: String(times),
+        SHADERC_TEST_VERSION_CALLED: marker,
+        SHADERC_APT_RETRY_DELAY: '0',
+      },
+      // Only the distro/authorization checks are replaced. Every package and
+      // network command is mocked; temporary sources and cleanup run for real.
+      'shaderc_require_disposable() { :; }; shaderc_codename() { printf noble; }; shaderc_install "$1"',
+    );
+    expect(result.exitCode).toBe(exit);
+    const rows = readFileSync(env.SHADERC_TEST_LOG!, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    const operation = (row: { args: string[] }) => {
+      const last = row.args.at(-1)!;
+      return last === 'libvulkan-dev' || last === 'update' ? last : last.replace(shadercPin, 'PIN');
+    };
+    expect(rows.map(operation)).toEqual(ops);
+    // LunarG's repository joins the sources only after the Ubuntu packages are in.
+    const firstLunarg = ops.indexOf('libvulkan-dev') + 1;
+    rows.forEach((row, i) => {
+      if (i < firstLunarg) expect(row.sources).not.toContain('packages.lunarg.com');
+      else
+        expect(row.sources).toContain(
+          '[arch=amd64 signed-by=/usr/share/keyrings/zinc-lunarg.gpg] https://packages.lunarg.com/vulkan/1.4.313 noble main',
+        );
+      expect(row.parts).toEqual([]);
     });
-  },
-);
+    if (exit === 0) expect(result.stderr.toString().includes('APT attempt')).toBe(failAt !== 0);
+    else expect(result.stderr.toString()).toContain('APT attempt 2 failed with status 100');
+    expect(existsSync(marker)).toBe(exit === 0);
+    expect(existsSync(dirname(rows[0].list))).toBe(false);
+  });
+});
