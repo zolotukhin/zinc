@@ -31,6 +31,19 @@
 // indexer's budget, or past the split threshold) run alone. Both caches (F32
 // and Q8), 1, 2 and 4 indexer heads, sinks on and off. Then it times both
 // paths for 8 rows at Qwen4's shape.
+//
+// Rows that attend to every key (before the indexer selects, or a layer
+// without it): decode's attention once per row over pos + 1 keys from the
+// reference source, attention_split (or _q8kv) and attention_split_combine
+// split as decode splits them (min(256, ceil(keys / 16)) ways) from 256 keys,
+// naive_attention (or _q8kv) below, against this tree's
+// attention_split_dense_rows (or _q8kv_rows) with
+// attention_split_combine_dense_rows, and naive_attention_rows (or
+// _q8kv_rows), once each for the table. Every attention output word, and
+// each split row's partials of every split it uses, must match; rows the
+// table does not name keep their initial words. Tables mix split counts (256
+// keys, the least that splits, up to the 256-way cap) with naive rows and
+// name rows out of order.
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -51,13 +64,15 @@ enum { ROWS_MAX = 8 };
 typedef struct { unsigned n, row[ROWS_MAX], slot[ROWS_MAX], pos[ROWS_MAX]; } Rows;
 typedef struct { KeyPush key; QPush q; ScorePush score; SelectPush sel; unsigned raw_stride, pooled_stride; Rows t; } QsaRowsPush;
 typedef struct { SplitPush a; unsigned kv_stride; Rows t; } SplitRowsPush;
+typedef struct { unsigned head_dim, n_heads, n_kv_heads, seq_len, attn_scale_bits, sink_offset; } AttnPush;
+typedef struct { AttnPush a; unsigned kv_stride; Rows t; } AttnRowsPush;
 typedef struct { unsigned n, hc, T, kern, dil; float eps; unsigned w_f16; } PlePush;
 typedef struct { PlePush pc; unsigned state_stride; Rows t; } PleRowsPush;
 
 // Qwen4's indexer and attention.
 enum { DIM = 128, KPOOL = 4, ROPE_HALF = 32, HD = 256, NH = 16, NKV = 2, KVD = NKV * HD, Q8_BLOCK = 36 };
 static const float EPS = 1e-6f;
-static const unsigned SPLIT_BLOCK_KEYS = 16, MAX_SPLITS = 256;
+static const unsigned SPLIT_BLOCK_KEYS = 16, MAX_SPLITS = 256, MIN_SPLIT_KEYS = 256;
 
 static void fail(const char *what) {
     fprintf(stderr, "FAIL: %s (%s)\n", what, cuda_last_error());
@@ -102,8 +117,9 @@ static void fill_guard(void *x, size_t bytes) { memset(x, 0xa5, bytes); }
 
 typedef struct {
     CudaCtx *ctx;
-    CudaPipe *store, *pool, *q, *score, *select, *split, *split_q8, *combine, *ple;
+    CudaPipe *store, *pool, *q, *score, *select, *split, *split_q8, *combine, *ple, *dense, *dense_q8, *naive, *naive_q8;
     CudaPipe *r_store, *r_pool, *r_q, *r_score, *r_select, *r_split, *r_split_q8, *r_combine, *r_ple;
+    CudaPipe *r_dense, *r_dense_q8, *r_dense_combine, *r_naive, *r_naive_q8;
 } Side;
 
 static CudaPipe *pipe(CudaCtx *ctx, const char *src, const char *name) {
@@ -125,7 +141,16 @@ static Side side(const char *src, int rows) {
     s.split_q8 = pipe(s.ctx, src, "attention_split_list_q8kv");
     s.combine = pipe(s.ctx, src, "attention_split_combine");
     s.ple = pipe(s.ctx, src, "qwen4_ple_conv");
+    s.dense = pipe(s.ctx, src, "attention_split");
+    s.dense_q8 = pipe(s.ctx, src, "attention_split_q8kv");
+    s.naive = pipe(s.ctx, src, "naive_attention");
+    s.naive_q8 = pipe(s.ctx, src, "naive_attention_q8kv");
     if (rows) {
+        s.r_naive = pipe(s.ctx, src, "naive_attention_rows");
+        s.r_naive_q8 = pipe(s.ctx, src, "naive_attention_q8kv_rows");
+        s.r_dense = pipe(s.ctx, src, "attention_split_dense_rows");
+        s.r_dense_q8 = pipe(s.ctx, src, "attention_split_dense_q8kv_rows");
+        s.r_dense_combine = pipe(s.ctx, src, "attention_split_combine_dense_rows");
         s.r_store = pipe(s.ctx, src, "qwen4_qsa_store_keys_rows");
         s.r_pool = pipe(s.ctx, src, "qwen4_qsa_pool_rows");
         s.r_q = pipe(s.ctx, src, "qwen4_qsa_q_rows");
@@ -455,6 +480,198 @@ static void check_ple(Side *ref, Side *cur, unsigned n, unsigned hc, unsigned ke
     g_cases++;
 }
 
+// Decode's split of `keys` keys: min(256, ceil(keys / 16)) ways.
+static unsigned dense_splits(unsigned keys) {
+    const unsigned s = (keys + SPLIT_BLOCK_KEYS - 1) / SPLIT_BLOCK_KEYS;
+    return s < MAX_SPLITS ? s : MAX_SPLITS;
+}
+static unsigned dense_stride(const Rows *t) {
+    unsigned most = 0;
+    for (unsigned i = 0; i < t->n; i++) {
+        const unsigned s = dense_splits(t->pos[i] + 1);
+        if (t->pos[i] + 1 >= MIN_SPLIT_KEYS && s > most) most = s;
+    }
+    return most;
+}
+// The entries of `t` with `split` (256 keys or more) or without.
+static Rows dense_part(const Rows *t, int split) {
+    Rows o;
+    memset(&o, 0, sizeof o);
+    for (unsigned i = 0; i < t->n; i++)
+        if ((t->pos[i] + 1 >= MIN_SPLIT_KEYS) == !!split) {
+            o.row[o.n] = t->row[i]; o.slot[o.n] = t->slot[i]; o.pos[o.n] = t->pos[i]; o.n++;
+        }
+    return o;
+}
+typedef struct { void *q, *k, *v, *part, *out, *sinks; size_t q_b, kv_b, part_b, out_b; } DenseHost;
+typedef struct { CudaBuf *q, *k, *v, *part, *out, *sinks; } DenseDev;
+// `slots` slots of `slot_ctx` positions (and a region past the last), B rows.
+static DenseHost dense_host(unsigned slot_ctx, unsigned slots, unsigned B, unsigned q8, unsigned sink) {
+    DenseHost h;
+    const size_t regions = slots + 1;
+    const size_t kv = q8 ? (size_t)slot_ctx * (KVD / 32) * Q8_BLOCK : (size_t)slot_ctx * KVD * 4;
+    h.q_b = (size_t)B * NH * HD * 4;
+    h.kv_b = regions * kv;
+    h.part_b = (size_t)B * NH * MAX_SPLITS * (HD + 2) * 4;
+    h.out_b = (size_t)B * NH * HD * 4;
+    h.q = host(h.q_b); h.k = host(h.kv_b); h.v = host(h.kv_b); h.part = host(h.part_b); h.out = host(h.out_b); h.sinks = host(NH * 4);
+    fill_f32(h.q, h.q_b / 4, 1.0f);
+    if (q8) { fill_q8(h.k, h.kv_b / Q8_BLOCK); fill_q8(h.v, h.kv_b / Q8_BLOCK); }
+    else { fill_f32(h.k, h.kv_b / 4, 0.3f); fill_f32(h.v, h.kv_b / 4, 1.0f); }
+    fill_guard(h.part, h.part_b);
+    fill_guard(h.out, h.out_b);
+    float *sk = h.sinks;
+    for (unsigned i = 0; i < NH; i++) sk[i] = sink ? normal() : NAN;
+    return h;
+}
+static void dense_free_host(DenseHost *h) { free(h->q); free(h->k); free(h->v); free(h->part); free(h->out); free(h->sinks); }
+static DenseDev dense_upload(Side *sd, const DenseHost *h) {
+    DenseDev d;
+    CudaBuf **b[] = {&d.q, &d.k, &d.v, &d.part, &d.out, &d.sinks};
+    const void *src[] = {h->q, h->k, h->v, h->part, h->out, h->sinks};
+    const size_t bytes[] = {h->q_b, h->kv_b, h->kv_b, h->part_b, h->out_b, NH * 4};
+    for (int i = 0; i < 6; i++) {
+        *b[i] = cuda_create_buffer(sd->ctx, bytes[i]);
+        if (!*b[i]) fail("device allocation");
+        cuda_upload(sd->ctx, *b[i], src[i], bytes[i]);
+    }
+    return d;
+}
+static void dense_release(DenseDev *d) {
+    cuda_free_buffer(d->q); cuda_free_buffer(d->k); cuda_free_buffer(d->v);
+    cuda_free_buffer(d->part); cuda_free_buffer(d->out); cuda_free_buffer(d->sinks);
+}
+// attentionDecodeCore's split attention for each entry of `t`, on views of
+// its row (query, partials at MAX_SPLITS stride per row as decode's one-row
+// scratch, output) and its slot's cache.
+static void dense_one(CudaCmd *cmd, Side *sd, DenseDev *d, unsigned slot_ctx, unsigned q8, const Rows *t) {
+    const size_t kv = q8 ? (size_t)slot_ctx * (KVD / 32) * Q8_BLOCK : (size_t)slot_ctx * KVD * 4;
+    const size_t part_row = (size_t)NH * MAX_SPLITS * (HD + 2) * 4;
+    for (unsigned i = 0; i < t->n; i++) {
+        const unsigned r = t->row[i], keys = t->pos[i] + 1, s = dense_splits(keys);
+        CudaBuf *q = view(d->q, (size_t)r * NH * HD * 4, (size_t)NH * HD * 4);
+        CudaBuf *k = view(d->k, t->slot[i] * kv, kv), *v = view(d->v, t->slot[i] * kv, kv);
+        CudaBuf *part = view(d->part, r * part_row, part_row);
+        CudaBuf *out = view(d->out, (size_t)r * NH * HD * 4, (size_t)NH * HD * 4);
+        if (keys < MIN_SPLIT_KEYS) {
+            const AttnPush np = {HD, NH, NKV, keys, 0, 0};
+            const uint32_t g[3] = {NH, 1, 1}, b[3] = {256, 1, 1};
+            CudaBuf *a[] = {q, k, v, d->sinks, out};
+            cuda_dispatch(cmd, q8 ? sd->naive_q8 : sd->naive, g, b, a, 5, &np, sizeof np, keys * 4);
+            continue;
+        }
+        const SplitPush ap = {HD, NH, NKV, keys, 0, 0, (keys + s - 1) / s, s, 0, 0, 0, 0};
+        const uint32_t ga[3] = {NKV, s, 1}, gc[3] = {NH, 1, 1}, b256[3] = {256, 1, 1};
+        CudaBuf *a5[] = {q, k, v, part};
+        cuda_dispatch(cmd, q8 ? sd->dense_q8 : sd->dense, ga, b256, a5, 4, &ap, sizeof ap, 0);
+        CudaBuf *a6[] = {part, d->sinks, out};
+        cuda_dispatch(cmd, sd->combine, gc, b256, a6, 3, &ap, sizeof ap, 0);
+    }
+}
+static void dense_rows(CudaCmd *cmd, Side *sd, DenseDev *d, unsigned slot_ctx, unsigned q8, const Rows *t) {
+    const unsigned kv_stride = (unsigned)(q8 ? (size_t)slot_ctx * (KVD / 32) * Q8_BLOCK : (size_t)slot_ctx * KVD * 4);
+    const uint32_t b256[3] = {256, 1, 1};
+    const Rows sp = dense_part(t, 1), nv = dense_part(t, 0);
+    if (sp.n) {
+        SplitRowsPush ap;
+        memset(&ap, 0, sizeof ap);
+        const unsigned stride = dense_stride(t);
+        SplitPush a = {HD, NH, NKV, 0, 0, 0, 0, stride, SPLIT_BLOCK_KEYS, MAX_SPLITS, 0, 0};
+        ap.a = a;
+        ap.kv_stride = kv_stride;
+        ap.t = sp;
+        const uint32_t ga[3] = {NKV, stride, sp.n}, gc[3] = {NH, sp.n, 1};
+        CudaBuf *a5[] = {d->q, d->k, d->v, d->part};
+        cuda_dispatch(cmd, q8 ? sd->r_dense_q8 : sd->r_dense, ga, b256, a5, 4, &ap, sizeof ap, 0);
+        CudaBuf *a6[] = {d->part, d->sinks, d->out};
+        cuda_dispatch(cmd, sd->r_dense_combine, gc, b256, a6, 3, &ap, sizeof ap, 0);
+    }
+    if (nv.n) {
+        AttnRowsPush np;
+        memset(&np, 0, sizeof np);
+        const AttnPush a = {HD, NH, NKV, 0, 0, 0};
+        np.a = a;
+        np.kv_stride = kv_stride;
+        np.t = nv;
+        unsigned most = 0;
+        for (unsigned i = 0; i < nv.n; i++) if (nv.pos[i] + 1 > most) most = nv.pos[i] + 1;
+        const uint32_t g[3] = {NH, nv.n, 1};
+        CudaBuf *bufs[] = {d->q, d->k, d->v, d->sinks, d->out};
+        cuda_dispatch(cmd, q8 ? sd->r_naive_q8 : sd->r_naive, g, b256, bufs, 5, &np, sizeof np, most * 4);
+    }
+}
+static void check_dense(Side *ref, Side *cur, unsigned slot_ctx, unsigned slots, unsigned B, unsigned q8, unsigned sink,
+                        const Rows *t, const char *label) {
+    DenseHost h = dense_host(slot_ctx, slots, B, q8, sink);
+    DenseDev d0 = dense_upload(ref, &h), d1 = dense_upload(cur, &h);
+    CudaCmd *cmd = cuda_begin_command(ref->ctx);
+    dense_one(cmd, ref, &d0, slot_ctx, q8, t);
+    cuda_commit_and_wait(cmd);
+    free_views();
+    cmd = cuda_begin_command(cur->ctx);
+    dense_rows(cmd, cur, &d1, slot_ctx, q8, t);
+    cuda_commit_and_wait(cmd);
+    if (*cuda_last_error()) fail("dense launch");
+    float *a = host(h.out_b), *e = host(h.out_b);
+    cuda_download(ref->ctx, d0.out, a, h.out_b);
+    cuda_download(cur->ctx, d1.out, e, h.out_b);
+    compare("dense attention output", a, e, h.out_b, label);
+    free(a); free(e);
+    // Each row's partials of the splits it uses: decode's at MAX_SPLITS per
+    // row, head stride its own split count; the rows kernel's at the table's
+    // stride for both.
+    float *pa = host(h.part_b), *pe = host(h.part_b);
+    cuda_download(ref->ctx, d0.part, pa, h.part_b);
+    cuda_download(cur->ctx, d1.part, pe, h.part_b);
+    const unsigned stride = dense_stride(t);
+    for (unsigned i = 0; i < t->n; i++) {
+        const unsigned r = t->row[i], s = dense_splits(t->pos[i] + 1);
+        if (t->pos[i] + 1 < MIN_SPLIT_KEYS) continue;
+        for (unsigned hh = 0; hh < NH; hh++)
+            for (unsigned sp = 0; sp < s; sp++) {
+                const float *x = pa + (size_t)r * NH * MAX_SPLITS * (HD + 2) + ((size_t)hh * s + sp) * (HD + 2);
+                const float *y = pe + (size_t)r * NH * stride * (HD + 2) + ((size_t)hh * stride + sp) * (HD + 2);
+                compare("dense split partial", x, y, (HD + 2) * 4, label);
+            }
+    }
+    free(pa); free(pe);
+    // Every named row's output is finite.
+    float *out = host(h.out_b);
+    cuda_download(cur->ctx, d1.out, out, h.out_b);
+    for (unsigned i = 0; i < t->n; i++)
+        for (unsigned j = 0; j < NH * HD; j++)
+            if (!isfinite(out[(size_t)t->row[i] * NH * HD + j])) fail("a dense output is not finite");
+    free(out);
+    dense_release(&d0); dense_release(&d1);
+    dense_free_host(&h);
+    g_cases++;
+}
+static double dense_time_us(Side *sd, unsigned slot_ctx, unsigned q8, const Rows *t, int rows) {
+    enum { LAYERS = 4, CALLS = 80 };
+    DenseHost h = dense_host(slot_ctx, t->n, t->n, q8, 1);
+    DenseDev d[LAYERS];
+    for (int l = 0; l < LAYERS; l++) d[l] = dense_upload(sd, &h);
+    double best = 1e30;
+    for (int k = 0; k < 4; k++) {
+        struct timespec t0, t1;
+        CudaCmd *cmd = cuda_begin_command(sd->ctx);
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (unsigned i = 0; i < CALLS; i++) {
+            if (rows) dense_rows(cmd, sd, &d[i % LAYERS], slot_ctx, q8, t);
+            else dense_one(cmd, sd, &d[i % LAYERS], slot_ctx, q8, t);
+        }
+        cuda_commit_and_wait(cmd);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        free_views();
+        const double us = ((t1.tv_sec - t0.tv_sec) * 1e6 + (t1.tv_nsec - t0.tv_nsec) / 1e3) / CALLS;
+        if (k > 0 && us < best) best = us;
+    }
+    if (*cuda_last_error()) fail("timed dense launch");
+    for (int l = 0; l < LAYERS; l++) dense_release(&d[l]);
+    dense_free_host(&h);
+    return best;
+}
+
 static Rows rows_of(unsigned n, const unsigned *row, const unsigned *slot, const unsigned *pos) {
     Rows t;
     memset(&t, 0, sizeof t);
@@ -550,6 +767,37 @@ int main(int argc, char **argv) {
         t = rows_of(2, r2, s2, p);
         check_ple(&ref, &cur, 512, 4, 3, 2, 0, &t, 3, 2);
     }
+    // Dense rows: every key, decode's split. 256 keys (16 splits) up to the
+    // 256-way cap (4,096 keys and past it), and the first selecting position
+    // less one (2,050: 2,051 keys).
+    for (unsigned q8 = 0; q8 < 2; q8++)
+        for (unsigned sink = 0; sink < 2; sink++) {
+            static const unsigned r[] = {3, 0, 7, 1, 5, 2, 6, 4}, sl[] = {6, 1, 0, 4, 2, 7, 5, 3};
+            const unsigned p[] = {255, 256, 1000, first - 1, 4095, 4096, 12287, 300};
+            const unsigned pn[] = {0, 254, 1000, 17, 4095, 31, 12287, 100};
+            Rows t = rows_of(8, r, sl, p);
+            check_dense(&ref, &cur, 12288, 8, 8, q8, sink, &t, "dense, 8 rows");
+            t = rows_of(8, r, sl, pn);
+            check_dense(&ref, &cur, 12288, 8, 8, q8, sink, &t, "dense and naive, 8 rows");
+            static const unsigned r2[] = {6, 2}, s2[] = {0, 5};
+            const unsigned p2[] = {511, 270};
+            t = rows_of(2, r2, s2, p2);
+            check_dense(&ref, &cur, 12288, 8, 8, q8, sink, &t, "dense, 2 of 8 rows");
+            static const unsigned r3[] = {1}, s3[] = {3};
+            const unsigned p3[] = {2047};
+            t = rows_of(1, r3, s3, p3);
+            check_dense(&ref, &cur, 12288, 8, 8, q8, sink, &t, "dense, 1 of 8 rows");
+        }
+    // Every position from 0 to 63 and from 240 to 287 (the naive rows' and
+    // split rows' first lengths; the split count and chunk change).
+    for (unsigned q8 = 0; q8 < 2; q8++)
+        for (unsigned p0 = 0; p0 < 288; p0 += p0 == 56 ? 184 : 8) {
+            static const unsigned r[] = {0, 1, 2, 3, 4, 5, 6, 7}, sl[] = {7, 6, 5, 4, 3, 2, 1, 0};
+            unsigned p[8];
+            for (unsigned i = 0; i < 8; i++) p[i] = p0 + i;
+            Rows t = rows_of(8, r, sl, p);
+            check_dense(&ref, &cur, 1024, 8, 8, q8, 1, &t, "dense, consecutive positions");
+        }
     printf("PASS: %u cases; the indexer, split attention and PLE convolution of the rows kernels and of this tree's one-row kernels "
            "match the reference's one-row launches word for word\n", g_cases);
 
@@ -564,6 +812,18 @@ int main(int argc, char **argv) {
             Rows t = rows_of(8, r, s, p);
             const double one = time_us(&cur, &c, &t, 0), rows = time_us(&cur, &c, &t, 1);
             printf("%-5s  %-13s  %8.1f -> %8.1f  (%.2fx)\n", q8 ? "Q8" : "F32", at ? "about 12,000" : "about 4,100", one, rows, one / rows);
+        }
+    printf("\nmicroseconds per layer, Qwen4's shape, 8 rows of 8 slots attending to every key:\n");
+    printf("cache  positions      one-row launches -> dense rows kernels\n");
+    for (unsigned q8 = 0; q8 < 2; q8++)
+        for (unsigned at = 0; at < 3; at++) {
+            static const unsigned r[] = {0, 1, 2, 3, 4, 5, 6, 7}, sl[] = {0, 1, 2, 3, 4, 5, 6, 7};
+            static const unsigned base[] = {100, 1000, 2000};  // naive rows below 256 keys
+            unsigned p[8];
+            for (unsigned i = 0; i < 8; i++) p[i] = base[at] + 5 * i;
+            Rows t = rows_of(8, r, sl, p);
+            const double one = dense_time_us(&cur, 4096, q8, &t, 0), rows = dense_time_us(&cur, 4096, q8, &t, 1);
+            printf("%-5s  about %-7u  %8.1f -> %8.1f  (%.2fx)\n", q8 ? "Q8" : "F32", base[at], one, rows, one / rows);
         }
     return 0;
 }

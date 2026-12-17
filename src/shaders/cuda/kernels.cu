@@ -4314,6 +4314,64 @@ extern "C" __global__ void attention_split_combine_rows(const float* part, const
     zinc_attention_split_combine(part, sinks, out, pc.a, pc.t.row[blockIdx.y]);
 }
 
+// Qwen4's slot rows that attend to every key (QSA has not started selecting
+// at their position, or the layer has no indexer): decode's split attention
+// over pos + 1 keys (attention_split, then attention_split_combine) for
+// several rows of one pass, each on its own slot's cache. Entry i (blockIdx.z,
+// or blockIdx.y in the combine) is pass row row[i]. Each row splits its keys
+// as decode does: zinc_attention_split_row's row path (row_block_keys and
+// row_max_splits set to decode's split size and cap, so min(cap,
+// ceil(keys / size)) ways in chunks of ceil(keys / ways), as attnSplits), with
+// seq_len set so that it counts pos + 1 keys at that row. pc.a.splits is the
+// partials' row stride, the most splits any entry uses; split blocks past an
+// entry's own count exit, and its combine reads only its own. Each entry runs
+// attention_split's and the combine's bodies unchanged.
+__device__ __forceinline__ AttnSplitPush zinc_attention_dense_row(const AttnSplitRowsPush& pc, unsigned i) {
+    AttnSplitPush a = pc.a;
+    a.seq_len = pc.t.pos[i] + 1u - pc.t.row[i];  // zinc_attention_split_row adds the row back
+    return a;
+}
+template <typename Kv>
+__device__ __forceinline__ void zinc_attention_split_dense_rows(const float* q, const Kv* k, const Kv* v, float* part,
+                                                                const AttnSplitRowsPush& pc) {
+    const unsigned i = blockIdx.z, keys = pc.t.pos[i] + 1u;
+    if (blockIdx.y >= min(pc.a.row_max_splits, (keys + pc.a.row_block_keys - 1u) / pc.a.row_block_keys)) return;
+    const size_t off = (size_t)pc.t.slot[i] * pc.kv_stride;
+    zinc_attention_split<false, Kv>(q, (const Kv*)((const char*)k + off), (const Kv*)((const char*)v + off), nullptr, part,
+                                    zinc_attention_dense_row(pc, i), pc.t.row[i]);
+}
+extern "C" __global__ void attention_split_dense_rows(const float* q, const float* k, const float* v, float* part,
+                                                      AttnSplitRowsPush pc) {
+    zinc_attention_split_dense_rows<float>(q, k, v, part, pc);
+}
+extern "C" __global__ void attention_split_dense_q8kv_rows(const float* q, const ZincKvQ8* k, const ZincKvQ8* v, float* part,
+                                                           AttnSplitRowsPush pc) {
+    zinc_attention_split_dense_rows<ZincKvQ8>(q, k, v, part, pc);
+}
+extern "C" __global__ void attention_split_combine_dense_rows(const float* part, const float* sinks, float* out, AttnSplitRowsPush pc) {
+    zinc_attention_split_combine(part, sinks, out, zinc_attention_dense_row(pc, blockIdx.y), pc.t.row[blockIdx.y]);
+}
+// The same rows with fewer keys than decode splits (attn_split_min_keys):
+// decode's naive_attention over pos + 1 keys for each entry (blockIdx.y), on
+// pass row row[i]'s query and output and its slot's cache, kv_stride bytes
+// apart. The body is naive_attention's, unchanged. Dynamic shared memory: the
+// most keys any entry reads, in floats.
+struct AttnRowsPush { AttnPush a; unsigned kv_stride; ZincSlotRows t; };
+extern "C" __global__ void naive_attention_rows(const float* q, const float* k, const float* v, const float* sinks, float* out,
+                                                AttnRowsPush pc ZINC_DYN_SMEM_PARAM) {
+    const unsigned i = blockIdx.y;
+    const size_t row = (size_t)pc.t.row[i] * pc.a.n_heads * pc.a.head_dim, off = (size_t)pc.t.slot[i] * pc.kv_stride;
+    zinc_naive_attention<false>(q + row, (const float*)((const char*)k + off), (const float*)((const char*)v + off), sinks, out + row,
+                                pc.a, pc.t.pos[i] + 1u, nullptr ZINC_DYN_SMEM_HARG);
+}
+extern "C" __global__ void naive_attention_q8kv_rows(const float* q, const ZincKvQ8* k, const ZincKvQ8* v, const float* sinks, float* out,
+                                                     AttnRowsPush pc ZINC_DYN_SMEM_PARAM) {
+    const unsigned i = blockIdx.y;
+    const size_t row = (size_t)pc.t.row[i] * pc.a.n_heads * pc.a.head_dim, off = (size_t)pc.t.slot[i] * pc.kv_stride;
+    zinc_naive_attention<false, ZincKvQ8>(q + row, (const ZincKvQ8*)((const char*)k + off), (const ZincKvQ8*)((const char*)v + off), sinks,
+                                          out + row, pc.a, pc.t.pos[i] + 1u, nullptr ZINC_DYN_SMEM_HARG);
+}
+
 // ---- ssm_delta_net (port of ssm_delta_net.comp) -----------------------------
 // Gated delta-net autoregressive selective scan. One block per (head,row), one
 // state column per thread (blockDim == head_v_dim, must be a multiple of 32).
@@ -6984,7 +7042,7 @@ ZINC_MULTI4_BTOK_TR(7)
 ZINC_MULTI4_BTOK_TR(8)
 #undef ZINC_MULTI4_BTOK_TR
 #if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
-// dmmv_multi4_btok<B>_tr launched beside a verify mixer's
+// dmmv_multi4_btok<B>_tr launched beside a B-row mixer's
 // qwen4_hc_norm_down_up_tok<B> launch, whose up mix blocks write x and count
 // themselves done: every block waits for them (zinc_chain_wait), then runs
 // the kernel above unchanged. grid and block as dmmv_multi4_btok<B>_tr.
@@ -6999,12 +7057,19 @@ ZINC_MULTI4_BTOK_TR_WAIT(2)
 ZINC_MULTI4_BTOK_TR_WAIT(3)
 ZINC_MULTI4_BTOK_TR_WAIT(4)
 ZINC_MULTI4_BTOK_TR_WAIT(5)
+// 6 to 8: beside a multi-slot decode pass's qwen4_hc_norm_down_up_tok<B>.
+ZINC_MULTI4_BTOK_TR_WAIT(6)
+ZINC_MULTI4_BTOK_TR_WAIT(7)
+ZINC_MULTI4_BTOK_TR_WAIT(8)
 #undef ZINC_MULTI4_BTOK_TR_WAIT
 #elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
 extern "C" __global__ void dmmv_multi4_btok2_tr_wait() {}
 extern "C" __global__ void dmmv_multi4_btok3_tr_wait() {}
 extern "C" __global__ void dmmv_multi4_btok4_tr_wait() {}
 extern "C" __global__ void dmmv_multi4_btok5_tr_wait() {}
+extern "C" __global__ void dmmv_multi4_btok6_tr_wait() {}
+extern "C" __global__ void dmmv_multi4_btok7_tr_wait() {}
+extern "C" __global__ void dmmv_multi4_btok8_tr_wait() {}
 #endif
 
 // ---- Eight tokens: four groups of four rows over activations in LDS ---------
@@ -7187,6 +7252,20 @@ extern "C" __global__ void __launch_bounds__(256) dmmv_multi4_btok8_x4(const uns
     const unsigned char* w2, const unsigned char* w3, const float* x, float* y0, float* y1, float* y2, float* y3, DmmvMultiPush pc) {
     dmmv_multi4_btok_x4_impl<8>(w0, w1, w2, w3, x, y0, y1, y2, y3, pc);
 }
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
+// dmmv_multi4_btok8_x4 launched beside an 8-row mixer's
+// qwen4_hc_norm_down_up_tok8 launch, whose up mix blocks write x and count
+// themselves done: every block waits for them (zinc_chain_wait), then runs
+// the kernel above unchanged. grid and block as dmmv_multi4_btok8_x4.
+extern "C" __global__ void __launch_bounds__(256) dmmv_multi4_btok8_x4_wait(const unsigned char* w0, const unsigned char* w1,
+    const unsigned char* w2, const unsigned char* w3, const float* x, float* y0, float* y1, float* y2, float* y3, unsigned* chain,
+    DmmvMultiWaitPush pc) {
+    zinc_chain_wait(chain, pc.target);
+    dmmv_multi4_btok_x4_impl<8>(w0, w1, w2, w3, x, y0, y1, y2, y3, pc.p);
+}
+#elif !defined(ZINC_INTEL) // NVRTC builds a no-argument stub
+extern "C" __global__ void dmmv_multi4_btok8_x4_wait() {}
+#endif
 
 // ---- dmmv_q4k_fast_dual — fuse two same-input Q4_K matvecs into ONE launch ----
 // Both weights (a0,a1) share input x and inner dim K; outputs go to y0,y1. Grid
@@ -19938,7 +20017,7 @@ ZINC_HC_UP_MIX_TOK_TR(8)
 
 #if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
 // ---- The block combine, the next mixer's norm, its down projection and its
-// up mix in one launch, for the B token rows of a speculative verify --------
+// up mix in one launch, for the B token rows of a verify or a slot pass -----
 // The B-token twin of qwen4_hc_norm_down_up_*: the first 4 * B blocks to
 // start (tickets) are qwen4_hc_combine_norm's blocks (stream, token); the
 // next p_blocks wait for them and run the down projection as
@@ -20261,6 +20340,10 @@ ZINC_HC_NORM_DOWN_UP_TOK(2)
 ZINC_HC_NORM_DOWN_UP_TOK(3)
 ZINC_HC_NORM_DOWN_UP_TOK(4)
 ZINC_HC_NORM_DOWN_UP_TOK(5)
+// 6 to 8: the rows of a multi-slot decode pass (its slots' tokens).
+ZINC_HC_NORM_DOWN_UP_TOK(6)
+ZINC_HC_NORM_DOWN_UP_TOK(7)
+ZINC_HC_NORM_DOWN_UP_TOK(8)
 #undef ZINC_HC_NORM_DOWN_UP_TOK
 #elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
 extern "C" __global__ void qwen4_hc_norm_down_up_tok2_q8() {}
@@ -20271,6 +20354,12 @@ extern "C" __global__ void qwen4_hc_norm_down_up_tok4_q8() {}
 extern "C" __global__ void qwen4_hc_norm_down_up_tok4_bf16() {}
 extern "C" __global__ void qwen4_hc_norm_down_up_tok5_q8() {}
 extern "C" __global__ void qwen4_hc_norm_down_up_tok5_bf16() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok6_q8() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok6_bf16() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok7_q8() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok7_bf16() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok8_q8() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok8_bf16() {}
 #endif
 
 struct Qwen4PlePush { unsigned n, hc, T, kern, dil; float eps; unsigned w_f16; };

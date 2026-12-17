@@ -47,9 +47,10 @@ const NormDownUpPush = extern struct { c: HcPush, d: MatvecPush, u: UpMixPush, p
 /// inject values' stride), the mixer whose norm it applies, its token rows
 /// and where it writes the norm's F16 copy (push.f16_out bit 0).
 const PendingCombine = struct { next: MixerRef, hidden: *const CudaBuffer, push: HcPush, T: u32 = 1, half: ?*const CudaBuffer = null };
-/// Most token rows of a verify whose combines run in the next mixer's
-/// launch (qwen4_hc_norm_down_up_tok<B>_*, B = 2..5).
-const norm_down_up_tok_max: u32 = 5;
+/// Most token rows (a verify's, or a multi-slot decode pass's) whose
+/// combines run in the next mixer's launch (qwen4_hc_norm_down_up_tok<B>_*,
+/// B = 2..8).
+const norm_down_up_tok_max: u32 = 8;
 const HcUpMixWmmaPush = extern struct { n: u32, T: u32, rank: u32, act_off: u32 = 0, x16_mode: u32 = 0, x16_lo: u32 = 0, acc_zero: u32 = 1 };
 const QsaKeyPush = extern struct { dim: u32, base: u32, T: u32, g0: u32, kpool: u32, rope_half: u32, eps: f32 };
 const QsaQPush = extern struct { dim: u32, base: u32, rope_half: u32, eps: f32 };
@@ -164,7 +165,8 @@ const Pipes = struct {
     /// mix in one launch (ROCm, one token).
     hc_norm_down_up_q8: CudaPipeline,
     hc_norm_down_up_bf16: CudaPipeline,
-    /// The same for 2..5 token rows (ROCm, a speculative verify).
+    /// The same for 2..8 token rows (ROCm: a speculative verify, or the rows
+    /// of a multi-slot decode pass).
     hc_norm_down_up_tok_q8: [norm_down_up_tok_max - 1]CudaPipeline,
     hc_norm_down_up_tok_bf16: [norm_down_up_tok_max - 1]CudaPipeline,
     hc_combine_norm: CudaPipeline,
@@ -546,12 +548,12 @@ pub const State = struct {
             .hc_norm_down_up_bf16 = try guard.createPipeline(src, "qwen4_hc_norm_down_up_bf16"),
             .hc_norm_down_up_tok_q8 = blk: {
                 var tok: [norm_down_up_tok_max - 1]CudaPipeline = undefined;
-                inline for (.{ "2", "3", "4", "5" }, 0..) |suf, i| tok[i] = try guard.createPipeline(src, "qwen4_hc_norm_down_up_tok" ++ suf ++ "_q8");
+                inline for (.{ "2", "3", "4", "5", "6", "7", "8" }, 0..) |suf, i| tok[i] = try guard.createPipeline(src, "qwen4_hc_norm_down_up_tok" ++ suf ++ "_q8");
                 break :blk tok;
             },
             .hc_norm_down_up_tok_bf16 = blk: {
                 var tok: [norm_down_up_tok_max - 1]CudaPipeline = undefined;
-                inline for (.{ "2", "3", "4", "5" }, 0..) |suf, i| tok[i] = try guard.createPipeline(src, "qwen4_hc_norm_down_up_tok" ++ suf ++ "_bf16");
+                inline for (.{ "2", "3", "4", "5", "6", "7", "8" }, 0..) |suf, i| tok[i] = try guard.createPipeline(src, "qwen4_hc_norm_down_up_tok" ++ suf ++ "_bf16");
                 break :blk tok;
             },
             .hc_combine_norm = try guard.createPipeline(src, "qwen4_hc_combine_norm"),
@@ -949,6 +951,12 @@ pub const State = struct {
         return qsa.splitSlices(1, (pos + 1) / qsa.kpool) == null;
     }
 
+    /// Whether layer `L` has QSA's indexer (its decode token stores a key).
+    pub fn qsaIndexes(self: *const State, L: u32) bool {
+        const qsa = if (self.qsa) |*q| q else return false;
+        return qsa.layers[L] != null;
+    }
+
     /// Whether qsaRowsDispatch has scratch for `B` rows: the projections, the
     /// scores and the key lists.
     pub fn qsaRowsFit(self: *const State, B: u32) bool {
@@ -994,6 +1002,34 @@ pub const State = struct {
         cmd.dispatch(&self.pipes.qsa_q_rows, .{ qsa.heads, t.n, 1 }, .{ qsa.dim, 1, 1 }, &.{ &qsa.q, &ql.q_norm.gpu_buffer, inv_freq }, &push, size, 0);
         cmd.dispatch(&self.pipes.qsa_score_rows, .{ ceilDiv(most, 32), t.n, 1 }, .{ 256, 1, 1 }, &.{ &qsa.q, pooled, &qsa.scores }, &push, size, 0);
         cmd.dispatch(&self.pipes.qsa_select_rows, .{ t.n, 1, 1 }, .{ 256, 1, 1 }, &.{ &qsa.scores, &qsa.mask, &qsa.list }, &push, size, 0);
+    }
+
+    /// The indexer keys of slot rows whose tokens select nothing yet (before
+    /// firstSparse): what qsaDispatch records for such a token, in one launch
+    /// per step for every entry of `t` (as qsaRowsDispatch's first three).
+    /// The K projection runs over all `B` rows of `x` with decode's
+    /// arithmetic; each entry stores its key into its own slot's raw keys and
+    /// pools the block it completes, if any. The slots must differ.
+    pub fn qsaRowsKeysDispatch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, B: u32, t: *const SlotRows, raw: *const CudaBuffer, pooled: *const CudaBuffer, raw_stride: u32, pooled_stride: u32, inv_freq: *const CudaBuffer, rope_dim: u32) void {
+        const qsa = &self.qsa.?;
+        const ql = &qsa.layers[L].?;
+        std.debug.assert(t.n > 0 and self.qsaRowsFit(B));
+        var pools = false;
+        for (t.pos[0..t.n]) |p| pools = pools or (p + 1) % qsa.kpool == 0;
+        const push = QsaRowsPush{
+            .key = .{ .dim = qsa.dim, .base = 0, .T = 1, .g0 = 0, .kpool = qsa.kpool, .rope_half = @min(rope_dim, qsa.dim) / 2, .eps = self.eps },
+            .q = std.mem.zeroes(QsaQPush),
+            .score = std.mem.zeroes(QsaScorePush),
+            .sel = std.mem.zeroes(QsaSelectPush),
+            .raw_stride = raw_stride,
+            .pooled_stride = pooled_stride,
+            .t = t.*,
+        };
+        const size = @sizeOf(QsaRowsPush);
+        fwd.projDispatch(cmd, ql.k_proj, x, &qsa.k, qsa.dim, self.n, B);
+        cmd.dispatch(&self.pipes.qsa_store_rows, .{ t.n, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ &qsa.k, raw }, &push, size, 0);
+        if (pools)
+            cmd.dispatch(&self.pipes.qsa_pool_rows, .{ t.n, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ raw, pooled, &ql.k_norm.gpu_buffer, inv_freq }, &push, size, 0);
     }
 
     /// F16 staging for the whole cache (once, unless `direct`) and the tile
@@ -1346,7 +1382,7 @@ pub const State = struct {
         fwd.chain_live = .{ .cmd = @ptrCast(cmd.handle), .count = cmd.dispatch_count, .out = out };
     }
 
-    /// A verify mixer's pending combine and norm, its down projection and its
+    /// A B-row mixer's pending combine and norm, its down projection and its
     /// up mix in one launch (qwen4_hc_norm_down_up_tok<T>_*, kernels.cu):
     /// 4 * T combine blocks, then the projection's (four Q8_0 rows or one
     /// BF16 row each, as dmmv_q8_0_btok<T>_tr and dmmv_bf16_btok<T>_tr run
@@ -1385,7 +1421,7 @@ pub const State = struct {
         return true;
     }
 
-    /// Whether a mixer of `T` = 2..5 verify rows takes the B-token kernels
+    /// Whether a mixer of `T` = 2..8 rows takes the B-token kernels
     /// fusedNormDownUpTok mirrors: ROCm, not under capture, the up mix
     /// as qwen4_hc_up_mix_tok<T>_tr (hc 4, rank 256, Q8_0 or BF16 up
     /// weights), and a down projection that ForwardCuda.projDispatch runs

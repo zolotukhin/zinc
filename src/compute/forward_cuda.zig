@@ -134,6 +134,9 @@ const AttnSplitPush = extern struct {
 /// attention_split_list_rows' push (byte-match kernels.cu): the split for
 /// every row, then each slot's cache `kv_stride` bytes apart and the rows.
 const AttnSplitRowsPush = extern struct { a: AttnSplitPush, kv_stride: u32, t: qwen4_cuda.SlotRows };
+/// naive_attention_rows' push: decode's attention push, each slot's cache
+/// bytes, and the rows.
+const AttnRowsPush = extern struct { a: AttnPush, kv_stride: u32, t: qwen4_cuda.SlotRows };
 /// Most rows of a verify that attend with decode's kernels (the verifies
 /// that record per-row state).
 const verify_attn_max_rows: u32 = 8;
@@ -690,6 +693,10 @@ const Pipelines = struct {
     // Qwen4's slot rows: the two above for several rows, each on its own slot.
     attention_split_list_rows: CudaPipeline,
     attention_split_combine_rows: CudaPipeline,
+    // ... and decode's attention over every key, for rows QSA does not select for.
+    attention_split_dense_rows: CudaPipeline,
+    attention_split_combine_dense_rows: CudaPipeline,
+    naive_attention_rows: CudaPipeline,
     attention_split_combine_gate: CudaPipeline,
     // Effort 28 4c-2: fused batched-decode attention (grid.y=B per-seq) twins.
     qwen_norm_rope_qkv_seq: CudaPipeline,
@@ -756,7 +763,8 @@ const Pipelines = struct {
     f32_to_bf16_exact: CudaPipeline, // that copy, flagging any value BF16 cannot hold
     dmmv_multi4: CudaPipeline, // Qwen4 decode: up to four same-input matvecs in one launch
     dmmv_multi4_wait: CudaPipeline, // dmmv_multi4 launched beside the up mix that writes its input (ROCm)
-    dmmv_multi4_btok_wait: [4]CudaPipeline, // dmmv_multi4_btok<T>_tr (T = 2..5) the same way, in a verify (ROCm)
+    dmmv_multi4_btok_wait: [7]CudaPipeline, // dmmv_multi4_btok<T>_tr (T = 2..8) the same way, in a verify or slot pass (ROCm)
+    dmmv_multi4_btok8_x4_wait: CudaPipeline, // dmmv_multi4_btok8_x4 the same way, in a slot pass of 8 rows (ROCm)
     dmmv_q4k_experts_gu_wave: CudaPipeline, // Qwen4 decode: routed + shared gate/up/SwiGLU, a wave per row
     dmmv_q4k_experts_gu_wave_warm: CudaPipeline, // the same, one more wave touching the down slices' pages
     dmmv_q4k_experts_down_wave: CudaPipeline, // Qwen4 decode: routed + shared down, summed into hidden
@@ -1768,6 +1776,16 @@ pub const ForwardCuda = struct {
     /// ZINC_PLE_ROWS=0 run each row alone. Read once at init.
     use_qsa_rows: bool = true,
     use_ple_rows: bool = true,
+    /// Qwen4's slot rows that attend to every key (before QSA selects, or a
+    /// layer without its indexer): the rows' indexer keys and split
+    /// attention in one launch each per step (q4RowsDense);
+    /// ZINC_ATTN_DENSE_ROWS=0 runs each row alone. Read once at init.
+    use_dense_rows: bool = true,
+    /// Qwen4's slot rows run each block combine, the next mixer's norm, its
+    /// down projection and up mix in one launch, as a verify's rows do
+    /// (hc_tok_fuse); ZINC_SLOT_HC_FUSE=0 keeps the separate launches. Read
+    /// once at init.
+    use_slot_hc_fuse: bool = true,
     /// Verify's rows take the fused attention front-end (F32 or Q8 cache);
     /// ZINC_MTP_FUSED_ATTN=0 keeps the separate launches. Read once at init.
     use_mtp_fused_attn: bool = true,
@@ -2353,6 +2371,9 @@ pub const ForwardCuda = struct {
         pipes.attention_split_combine = try init_guard.createPipeline(src.ptr, "attention_split_combine");
         pipes.attention_split_list_rows = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "attention_split_list_q8kv_rows" else "attention_split_list_rows");
         pipes.attention_split_combine_rows = try init_guard.createPipeline(src.ptr, "attention_split_combine_rows");
+        pipes.attention_split_dense_rows = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "attention_split_dense_q8kv_rows" else "attention_split_dense_rows");
+        pipes.attention_split_combine_dense_rows = try init_guard.createPipeline(src.ptr, "attention_split_combine_dense_rows");
+        pipes.naive_attention_rows = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "naive_attention_q8kv_rows" else "naive_attention_rows");
         // ZINC_COMBINE_AHEAD=0: the gated combine without its loads ahead
         // (the same output words either way). Read once, here at init.
         pipes.attention_split_combine_gate = try init_guard.createPipeline(src.ptr, if (envFlag("ZINC_COMBINE_AHEAD", true)) "attention_split_combine_gate_ahead" else "attention_split_combine_gate");
@@ -2421,7 +2442,8 @@ pub const ForwardCuda = struct {
         pipes.f32_to_bf16_exact = try init_guard.createPipeline(src.ptr, "f32_to_bf16_exact");
         pipes.dmmv_multi4 = try init_guard.createPipeline(src.ptr, "dmmv_multi4");
         pipes.dmmv_multi4_wait = try init_guard.createPipeline(src.ptr, "dmmv_multi4_wait");
-        inline for (.{ "2", "3", "4", "5" }, 0..) |suf, i| pipes.dmmv_multi4_btok_wait[i] = try init_guard.createPipeline(src.ptr, "dmmv_multi4_btok" ++ suf ++ "_tr_wait");
+        inline for (.{ "2", "3", "4", "5", "6", "7", "8" }, 0..) |suf, i| pipes.dmmv_multi4_btok_wait[i] = try init_guard.createPipeline(src.ptr, "dmmv_multi4_btok" ++ suf ++ "_tr_wait");
+        pipes.dmmv_multi4_btok8_x4_wait = try init_guard.createPipeline(src.ptr, "dmmv_multi4_btok8_x4_wait");
         pipes.dmmv_q4k_experts_gu_wave = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_gu_wave");
         pipes.dmmv_q4k_experts_gu_wave_warm = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_gu_wave_warm");
         pipes.dmmv_q4k_experts_down_wave = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_wave");
@@ -2782,6 +2804,8 @@ pub const ForwardCuda = struct {
         self.prefill_wmma_acc = envFlag("ZINC_PREFILL_WMMA_ACC", true);
         self.prefill_wmma_overlap = envFlag("ZINC_PREFILL_WMMA_OVERLAP", false);
         self.use_ple_rows = envFlag("ZINC_PLE_ROWS", true);
+        self.use_dense_rows = envFlag("ZINC_ATTN_DENSE_ROWS", true);
+        self.use_slot_hc_fuse = envFlag("ZINC_SLOT_HC_FUSE", true);
         self.use_mtp_fused_attn = envFlag("ZINC_MTP_FUSED_ATTN", true);
         self.mtp_prime_device = envFlag("ZINC_MTP_PRIME_GPU", true);
         self.use_ssm_rows = envFlag("ZINC_SSM_ROWS", true);
@@ -3546,6 +3570,12 @@ pub const ForwardCuda = struct {
         const saved_spec = self.use_spec_btok;
         defer self.use_spec_btok = saved_spec;
         self.use_spec_btok = true;
+        // A block combine runs in the next mixer's launch, as a verify's does
+        // (qwen4_hc_norm_down_up_tok<B>): the same words as the four
+        // launches. ZINC_SLOT_HC_FUSE=0 keeps them.
+        const saved_fuse = self.hc_tok_fuse;
+        defer self.hc_tok_fuse = saved_fuse;
+        self.hc_tok_fuse = self.use_hc_norm_down_up_tok and self.use_slot_hc_fuse;
 
         const b = try self.ensureBatch(B);
         try self.uploadEmbeddings(tokens, &b.hidden, .synced);
@@ -6132,7 +6162,8 @@ pub const ForwardCuda = struct {
             // decode's, at its own position on its own slot.
             std.debug.assert(!kv_only and T == self.q4_rows.len);
             const front = self.q4RowsFrontend(&cmd, L, b, &wqn.gpu_buffer, &wkn.gpu_buffer);
-            const taken = self.q4RowsAttention(&cmd, L, b, &wqn.gpu_buffer, &wkn.gpu_buffer, front);
+            var taken = self.q4RowsAttention(&cmd, L, b, &wqn.gpu_buffer, &wkn.gpu_buffer, front);
+            if (front) taken |= self.q4RowsDense(&cmd, L, b, taken);
             for (self.q4_rows, self.q4_row_views, 0..) |row, *v, r| {
                 if (taken & (@as(u32, 1) << @intCast(r)) != 0) continue;
                 self.selectQ4Slot(row.slot);
@@ -6281,8 +6312,9 @@ pub const ForwardCuda = struct {
     /// Every segment's row count must be a multiple of 4; a segment of 0 rows
     /// takes no blocks.
     /// Early, as multi4Dispatch, when the dispatch just before it on `cmd`
-    /// was a verify mixer's combine/down/up launch whose up mix blocks count
-    /// themselves done (chain_live; it writes `x`): dmmv_multi4_btok<T>_tr_wait.
+    /// was a B-row mixer's combine/down/up launch whose up mix blocks count
+    /// themselves done (chain_live; it writes `x`): dmmv_multi4_btok<T>_tr_wait,
+    /// or dmmv_multi4_btok8_x4_wait at 8 rows over LDS.
     fn multi4BtokDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, w: [4]*const CudaBuffer, x: *const CudaBuffer, y: [4]*const CudaBuffer, mp: DmmvMultiPush, T: u32) void {
         std.debug.assert(T >= 2 and T <= 8);
         const blocks4 = (mp.rows[0] + mp.rows[1] + mp.rows[2] + mp.rows[3]) / 4;
@@ -6292,9 +6324,13 @@ pub const ForwardCuda = struct {
         // left behind must not pair with a later launch.
         const live = self.chain_live;
         self.chain_live = null;
-        if (comptime is_rocm) if (live) |l| if (l.cmd == @as(?*anyopaque, @ptrCast(cmd.handle)) and l.count == cmd.dispatch_count and l.out == x and !self.capturing and !lds and T <= 5 and qwen4_cuda.btokTrOn()) {
+        if (comptime is_rocm) if (live) |l| if (l.cmd == @as(?*anyopaque, @ptrCast(cmd.handle)) and l.count == cmd.dispatch_count and l.out == x and !self.capturing and qwen4_cuda.btokTrOn()) {
             const wp = DmmvMultiWaitPush{ .p = mp, .target = self.chain_total };
-            cmd.dispatchUnordered(&self.pipes.dmmv_multi4_btok_wait[T - 2], .{ blocks4, 1, 1 }, .{ 64, 1, 1 }, &.{ w[0], w[1], w[2], w[3], x, y[0], y[1], y[2], y[3], &self.chain_buf }, &wp, @sizeOf(DmmvMultiWaitPush), 0);
+            const bufs = [_]*const CudaBuffer{ w[0], w[1], w[2], w[3], x, y[0], y[1], y[2], y[3], &self.chain_buf };
+            if (lds)
+                cmd.dispatchUnordered(&self.pipes.dmmv_multi4_btok8_x4_wait, .{ ceilDiv(blocks4, 4), 1, 1 }, .{ 256, 1, 1 }, &bufs, &wp, @sizeOf(DmmvMultiWaitPush), 0)
+            else
+                cmd.dispatchUnordered(&self.pipes.dmmv_multi4_btok_wait[T - 2], .{ blocks4, 1, 1 }, .{ 64, 1, 1 }, &bufs, &wp, @sizeOf(DmmvMultiWaitPush), 0);
             return;
         };
         const pipe = if (lds) &self.pipes.dmmv_multi4_btok8_x4 else &self.pipes.dmmv_multi4_btok[T - 2];
@@ -9505,6 +9541,83 @@ pub const ForwardCuda = struct {
         };
         cmd.dispatch(&self.pipes.attention_split_list_rows, .{ d.n_kv_head, splits, t.n }, .{ 256, 1, 1 }, &.{ &b.q, &s.kv_k[L], &s.kv_v[L], &qsa.list, &s.attn_rows }, &sp, @sizeOf(AttnSplitRowsPush), 0);
         cmd.dispatch(&self.pipes.attention_split_combine_rows, .{ d.n_head, t.n, 1 }, .{ 256, 1, 1 }, &.{ &s.attn_rows, &self.sinks, &b.attn_out }, &sp, @sizeOf(AttnSplitRowsPush), 0);
+        return taken;
+    }
+
+    /// Qwen4's slot rows not in `taken` whose attention reads every key (the
+    /// layer's indexer selects nothing at their position, or it has none):
+    /// attentionDecodeCore's work for them in one launch per step. For layer
+    /// `L`, the indexer's keys of all of them (the K projection over the
+    /// pass's rows with decode's arithmetic, qwen4_qsa_store_keys_rows and
+    /// _pool_rows); then decode's attention for each at its own position on
+    /// its own slot's cache: split attention and combine
+    /// (attention_split_dense_rows, attention_split_combine_dense_rows) for
+    /// rows of attn_split_min_keys keys or more, each split as decode splits
+    /// it, and naive_attention_rows for the others. The front-end must have
+    /// run for every row (q4RowsFrontend). Returns the rows it took: each
+    /// slot's first row (a later row on the slot would read keys the one-row
+    /// path writes after these launches).
+    fn q4RowsDense(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, b: *BatchScratch, taken_before: u32) u32 {
+        const d = self.d;
+        const s = self.q4_slots.?;
+        const st = &self.q4.?;
+        const rows = self.q4_rows;
+        const B: u32 = @intCast(rows.len);
+        if (!self.use_dense_rows or self.capturing or s.attn_rows.size == 0 or self.attn_split.size == 0 or B > verify_attn_max_rows) return 0;
+        const indexed = st.qsaIndexes(L);
+        if (indexed and !st.qsaRowsFit(B)) return 0;
+        var all: qwen4_cuda.SlotRows = .{};
+        var split: qwen4_cuda.SlotRows = .{};
+        var naive: qwen4_cuda.SlotRows = .{};
+        var stride: u32 = 0;
+        var most: u32 = 0;
+        var seen: u32 = 0;
+        for (rows, 0..) |row, r| {
+            const bit = @as(u32, 1) << @intCast(row.slot);
+            const first = seen & bit == 0;
+            seen |= bit;
+            if (!first or taken_before & (@as(u32, 1) << @intCast(r)) != 0) continue;
+            const keys = row.pos + 1;
+            if (indexed and keys > st.qsa.?.firstSparse()) continue;
+            all.add(@intCast(r), row.slot, row.pos);
+            if (keys >= attn_split_min_keys) {
+                split.add(@intCast(r), row.slot, row.pos);
+                stride = @max(stride, attnSplits(keys));
+            } else {
+                naive.add(@intCast(r), row.slot, row.pos);
+                most = @max(most, keys);
+            }
+        }
+        if (all.n == 0) return 0;
+        const kv_stride = self.kv_format.bytes(s.ctx, d.kv_dim) catch return 0;
+        if (kv_stride > std.math.maxInt(u32)) return 0;
+        if (indexed) {
+            // qsaDispatch's work for a token before the indexer selects: its
+            // key into the slot's raw keys, and the pooled block it completes.
+            const qsa = &st.qsa.?;
+            st.qsaRowsKeysDispatch(self, cmd, L, &b.norm, B, &all, &s.qsa_raw[L], &s.qsa_pooled[L], s.ctx * qsa.dim, s.ctx / qsa.kpool * qsa.dim, &self.inv_freq, d.rope_dim);
+        }
+        if (split.n != 0) {
+            // Each entry's own split (zinc_attention_split_row's row path with
+            // decode's split size and cap); `splits` is the partials' stride.
+            const sp = AttnSplitRowsPush{
+                .a = .{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = 0, .attn_scale_bits = 0, .sink_offset = L * d.n_head, .chunk = 0, .splits = stride, .row_block_keys = attn_split_block_keys, .row_max_splits = attn_max_splits },
+                .kv_stride = @intCast(kv_stride),
+                .t = split,
+            };
+            cmd.dispatch(&self.pipes.attention_split_dense_rows, .{ d.n_kv_head, stride, split.n }, .{ 256, 1, 1 }, &.{ &b.q, &s.kv_k[L], &s.kv_v[L], &s.attn_rows }, &sp, @sizeOf(AttnSplitRowsPush), 0);
+            cmd.dispatch(&self.pipes.attention_split_combine_dense_rows, .{ d.n_head, split.n, 1 }, .{ 256, 1, 1 }, &.{ &s.attn_rows, &self.sinks, &b.attn_out }, &sp, @sizeOf(AttnSplitRowsPush), 0);
+        }
+        if (naive.n != 0) {
+            const np = AttnRowsPush{
+                .a = .{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = 0, .attn_scale_bits = 0, .sink_offset = L * d.n_head },
+                .kv_stride = @intCast(kv_stride),
+                .t = naive,
+            };
+            cmd.dispatch(&self.pipes.naive_attention_rows, .{ d.n_head, naive.n, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &s.kv_k[L], &s.kv_v[L], &self.sinks, &b.attn_out }, &np, @sizeOf(AttnRowsPush), most * 4);
+        }
+        var taken: u32 = 0;
+        for (all.row[0..all.n]) |r| taken |= @as(u32, 1) << @intCast(r);
         return taken;
     }
 
