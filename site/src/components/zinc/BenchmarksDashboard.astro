@@ -39,7 +39,7 @@ function measuredRuns(methodology: BenchmarkRecord) {
   const max = methodology.runs_max ?? methodology.runs ?? min;
   return min == null ? 'Not recorded' : min === max ? String(min) : `${min}–${max}`;
 }
-const keywords = 'ZINC benchmarks, llama.cpp comparison, ROCm, Vulkan, Metal, CUDA, Intel Arc, local LLM, prefill throughput, decode throughput, inference latency';
+const keywords = 'ZINC benchmarks, llama.cpp comparison, ROCm, Vulkan, Metal, Intel Arc, local LLM, prefill throughput, decode throughput, inference latency';
 const dataUrl = '/zinc/benchmarks.json';
 const inklingPrefillUrl = '/zinc/benchmarks/inkling-rx9070xt-prefill.json';
 const inklingLongPrefill = inklingPrefill.experiments.map((experiment) => ({
