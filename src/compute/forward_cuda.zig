@@ -819,6 +819,8 @@ const Pipelines = struct {
     dmmv_multi4_btok_wait_sig: [7]CudaPipeline, // the B-row waits counting their blocks done for an early SSM step (ROCm)
     dmmv_multi4_btok8_x4_wait_sig: CudaPipeline,
     dmmv_multi4_btok8_p: CudaPipeline, // dmmv_multi4_btok8_x4's words from resident blocks over x staged once (K = 2048, ROCm)
+    dmmv_q8_0_btok8_ph: CudaPipeline, // dmmv_q8_0_btok8_r4x4's words at K = 4096 from resident blocks, four tokens each (ROCm)
+    dmmv_q8_0_btok8_ph_chain: CudaPipeline, // the same in a slot pass's chain (dmmv_q8_0_btok8_r4x4_chain's flags)
     dmmv_q4k_experts_gu_wave: CudaPipeline, // Qwen4 decode: routed + shared gate/up/SwiGLU, a wave per row
     dmmv_q4k_experts_gu_wave_warm: CudaPipeline, // the same, one more wave touching the down slices' pages
     dmmv_q4k_experts_down_wave: CudaPipeline, // Qwen4 decode: routed + shared down, summed into hidden
@@ -1067,6 +1069,8 @@ const moe_verify_max_t: u32 = 8;
 /// dmmv_multi4_btok8_p's block: 14 waves, so two blocks (64 KB of LDS
 /// each) fit a gfx12 WGP at its ~200 VGPRs.
 const btok8_p_block: u32 = 448;
+/// dmmv_q8_0_btok8_ph's block: eight waves.
+const btok8_ph_block: u32 = 256;
 /// Host copies for one ZINC_FITQ_CHECK comparison.
 const FitqCheck = struct {
     x: []f32,
@@ -1981,6 +1985,13 @@ pub const ForwardCuda = struct {
     /// dmmv_multi4_btok8_p's grid: two blocks per WGP (the unit HIP reports
     /// as a compute unit on RDNA), each holding 64 KB of LDS.
     btok8_p_grid: u32 = 0,
+    /// Eight rows at K = 4096 (the out projections): dmmv_q8_0_btok8_ph,
+    /// resident blocks of four tokens each, instead of dmmv_q8_0_btok8_r4x4
+    /// (the same words). ROCm; ZINC_BTOK8_PH=0 at init keeps r4x4.
+    use_btok8_ph: bool = false,
+    /// dmmv_q8_0_btok8_ph's grid: four blocks per WGP, two resident at a
+    /// time (64 KB of LDS each); faster in a slot pass than two of 448.
+    btok8_ph_grid: u32 = 0,
     // async decode command ring (dense path): commitAsync'd layer commands are
     // stashed here and freed after the tail commitAndWait drains the shared
     // CUstream. Defaults so the init literal need not list them.
@@ -2652,6 +2663,8 @@ pub const ForwardCuda = struct {
         inline for (.{ "2", "3", "4", "5", "6", "7", "8" }, 0..) |suf, i| pipes.dmmv_multi4_btok_wait_sig[i] = try init_guard.createPipeline(src.ptr, "dmmv_multi4_btok" ++ suf ++ "_tr_wait_sig");
         pipes.dmmv_multi4_btok8_x4_wait_sig = try init_guard.createPipeline(src.ptr, "dmmv_multi4_btok8_x4_wait_sig");
         pipes.dmmv_multi4_btok8_p = try init_guard.createPipeline(src.ptr, "dmmv_multi4_btok8_p");
+        pipes.dmmv_q8_0_btok8_ph = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_btok8_ph");
+        pipes.dmmv_q8_0_btok8_ph_chain = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_btok8_ph_chain");
         pipes.dmmv_q4k_experts_gu_wave = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_gu_wave");
         pipes.dmmv_q4k_experts_gu_wave_warm = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_gu_wave_warm");
         pipes.dmmv_q4k_experts_down_wave = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_wave");
@@ -3009,6 +3022,8 @@ pub const ForwardCuda = struct {
             if (comptime !is_level_zero) {
                 self.btok8_p_grid = 2 * shim.cuda_sm_count(self.ctx);
                 self.use_btok8_p = self.use_btok_lds and self.btok8_p_grid > 0 and envFlag("ZINC_BTOK8_P", true);
+                self.btok8_ph_grid = 4 * shim.cuda_sm_count(self.ctx);
+                self.use_btok8_ph = self.use_btok_lds and self.btok8_ph_grid > 0 and envFlag("ZINC_BTOK8_PH", true);
             }
             self.cublas_min_t = 1;
         }
@@ -8037,6 +8052,7 @@ pub const ForwardCuda = struct {
         if (comptime !is_rocm or is_level_zero) return null;
         if (self.capturing or T < 2 or T > 8 or self.q4_rows.len != T or !self.use_spec_btok) return null;
         if (w.info.type_ != .q8_0 or M < 2048 or !envFlag("ZINC_Q8_BTOK_ROWS", true)) return null;
+        if (T == 8 and self.use_btok8_ph and w.info.dims[0] == 4096 and M % 2 == 0) return .{ .pipe = &self.pipes.dmmv_q8_0_btok8_ph_chain, .grid = self.btok8_ph_grid, .block = btok8_ph_block };
         if (T == 8 and self.use_btok_lds) return .{ .pipe = &self.pipes.dmmv_q8_0_btok8_r4x4_chain, .grid = ceilDiv(M, 16), .block = 256 };
         if (T < 8 and self.btok_tr) return .{ .pipe = &self.pipes.dmmv_q8_0_btok_r4_chain[T - 2], .grid = ceilDiv(M, 4), .block = 64 };
         return null;
@@ -8270,6 +8286,10 @@ pub const ForwardCuda = struct {
             // Four rows per block share each activation load once the grid
             // stays wide (bit-identical; ZINC_Q8_BTOK_ROWS=0 keeps one row).
             if (idx == 3 and T <= 8 and M >= 2048 and envFlag("ZINC_Q8_BTOK_ROWS", true)) {
+                if (T == 8 and self.use_btok8_ph and K == 4096 and M % 2 == 0) {
+                    cmd.dispatch(&self.pipes.dmmv_q8_0_btok8_ph, .{ self.btok8_ph_grid, 1, 1 }, .{ btok8_ph_block, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(DmmvPush), 0);
+                    return false;
+                }
                 if (T == 8 and self.use_btok_lds) {
                     cmd.dispatch(&self.pipes.dmmv_q8_0_btok8_r4x4, .{ ceilDiv(M, 16), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(DmmvPush), 0);
                     return false;

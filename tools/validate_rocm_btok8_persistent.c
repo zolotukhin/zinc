@@ -6,14 +6,15 @@
 //   -lamdhip64 -lhiprtc -lhipblas -lm -o /tmp/validate-rocm-btok8-persistent
 // ROCR_VISIBLE_DEVICES=<device> /tmp/validate-rocm-btok8-persistent /tmp/zinc-btok8-reference.cu [calls]
 //
-// The eight-row multi4 kernel of a Qwen4 slot pass (ZINC_BTOK8_P):
-// dmmv_multi4_btok8_p against the reference source's dmmv_multi4_btok8_x4
-// at K = 2048, at its production launch (two blocks of 448 threads per WGP)
-// and at grids and block sizes that make its waves take many row groups or
-// none. Every output word, guards included, must match; this tree's x4 must
-// match the reference's too. Then it times the pair on Qwen4's SSM and
-// attention input projections, alternating them, with the weights cycled
-// over copies past 256 MB so every call reads them from memory.
+// The eight-row persistent kernels of a Qwen4 slot pass: dmmv_multi4_btok8_p
+// (ZINC_BTOK8_P) against the reference source's dmmv_multi4_btok8_x4 at
+// K = 2048, and dmmv_q8_0_btok8_ph and _ph_chain (ZINC_BTOK8_PH) against its
+// dmmv_q8_0_btok8_r4x4 at K = 4096 (offsets, the accumulate mode, a few
+// rows), each at the engine's launch and at grids and block sizes that make
+// waves take many row groups or none. Every output word, guards included,
+// must match; this tree's x4 and r4x4 must match the reference's too. Then
+// it times each pair on Qwen4's shapes, alternating them, with the weights
+// cycled over copies past 256 MB so every call reads them from memory.
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -22,9 +23,11 @@
 #include <string.h>
 #include <time.h>
 
+typedef struct { unsigned M, K, a_offset, x_offset, y_offset, acc_mode; } DmmvPush;
+typedef struct { DmmvPush p; unsigned target, flags; } ChainPush;
 typedef struct { unsigned K; unsigned rows[4]; unsigned types[4]; } MultiPush;
 typedef struct { MultiPush p; unsigned target, flags; } MultiPPush;
-enum { GUARD = 64, P_BLOCK = 448 };
+enum { GUARD = 64, P_BLOCK = 448, PH_BLOCK = 256 };
 static const unsigned guard = 0x7FC0DEADu;
 
 static void die(const char *what) {
@@ -92,17 +95,22 @@ static double now_us(void) {
 }
 
 // Each source in its own context (the shim compiles one module per context).
-typedef struct { const char *name; CudaCtx *ctx; CudaPipe *x4, *p; CudaBuf *chain; } Build;
+typedef struct { const char *name; CudaCtx *ctx; CudaPipe *x4, *r4x4, *p, *ph, *phc; CudaBuf *chain; } Build;
 static CudaPipe *pipe_of(Build *b, const char *src, const char *fn) {
     CudaPipe *p = cuda_create_pipeline(b->ctx, src, fn, NULL, 0);
     if (!p) { fprintf(stderr, "no kernel %s in %s\n", fn, b->name); die("compile"); }
     return p;
 }
 static Build build(const char *name, const char *src, int tree) {
-    Build b = {name, cuda_init(0), NULL, NULL, NULL};
+    Build b = {name, cuda_init(0), NULL, NULL, NULL, NULL, NULL, NULL};
     if (!b.ctx) die("GPU init");
     b.x4 = pipe_of(&b, src, "dmmv_multi4_btok8_x4");
-    if (tree) b.p = pipe_of(&b, src, "dmmv_multi4_btok8_p");
+    b.r4x4 = pipe_of(&b, src, "dmmv_q8_0_btok8_r4x4");
+    if (tree) {
+        b.p = pipe_of(&b, src, "dmmv_multi4_btok8_p");
+        b.ph = pipe_of(&b, src, "dmmv_q8_0_btok8_ph");
+        b.phc = pipe_of(&b, src, "dmmv_q8_0_btok8_ph_chain");
+    }
     b.chain = cuda_create_buffer(b.ctx, 256);
     unsigned z[64] = {0};
     cuda_upload(b.ctx, b.chain, z, sizeof z);
@@ -160,6 +168,42 @@ static void m_run(Build *b, CudaPipe *p, const MCase *c, const float *xh, unsign
     cuda_free_buffer(x); free(init);
 }
 
+// ---- Q8_0 at eight tokens, K = 4096 ------------------------------------------
+typedef struct { const char *name; unsigned M, x_off, y_off, acc; unsigned char *w; size_t wb; } QCase;
+// grid 0 = r4x4 (rows / 16 blocks of 256); else ph at grid x block, `chain` = 1 for _ph_chain (wait for 0, signal).
+static void q_dispatch(CudaCmd *cmd, Build *b, CudaPipe *p, const QCase *c, CudaBuf *w, CudaBuf *x, CudaBuf *y, unsigned grid,
+                       unsigned block, int chain) {
+    const DmmvPush push = {c->M, 4096, 0, c->x_off, c->y_off, c->acc};
+    const unsigned g[3] = {grid ? grid : (c->M + 15) / 16, 1, 1}, bl[3] = {grid ? block : 256u, 1, 1};
+    if (chain) {
+        const ChainPush cp = {push, 0, 3};
+        CudaBuf *bufs[] = {w, x, y, b->chain};
+        cuda_dispatch(cmd, p, g, bl, bufs, 4, &cp, sizeof cp, 0);
+    } else {
+        CudaBuf *bufs[] = {w, x, y};
+        cuda_dispatch(cmd, p, g, bl, bufs, 3, &push, sizeof push, 0);
+    }
+}
+static size_t q_words(const QCase *c) { return c->y_off / 4 + (size_t)8 * c->M + GUARD; }
+static void q_run(Build *b, CudaPipe *p, const QCase *c, const float *x, const float *y0, unsigned grid, unsigned block, int chain,
+                  unsigned *out) {
+    const size_t xn = c->x_off / 4 + (size_t)8 * 4096;
+    float *xh = host(xn * 4);
+    for (size_t i = 0; i < c->x_off / 4; i++) xh[i] = 1e30f; // never read
+    memcpy(xh + c->x_off / 4, x, (size_t)8 * 4096 * 4);
+    unsigned *yh = host(q_words(c) * 4);
+    for (size_t i = 0; i < q_words(c); i++) yh[i] = guard;
+    memcpy(yh + c->y_off / 4, y0, (size_t)8 * c->M * 4);
+    CudaBuf *w = buf(b, c->w, c->wb), *bx = buf(b, xh, xn * 4), *by = buf(b, yh, q_words(c) * 4);
+    CudaCmd *cmd = cuda_begin_command(b->ctx);
+    q_dispatch(cmd, b, p, c, w, bx, by, grid, block, chain);
+    cuda_commit_and_wait(cmd);
+    if (*cuda_last_error()) die("Q8_0 launch");
+    cuda_download(b->ctx, by, out, q_words(c) * 4);
+    cuda_free_buffer(w); cuda_free_buffer(bx); cuda_free_buffer(by);
+    free(xh); free(yh);
+}
+
 static unsigned g_checks = 0;
 static void same(const unsigned *a, const unsigned *b, size_t n, const char *what) {
     g_checks++;
@@ -176,9 +220,9 @@ int main(int argc, char **argv) {
     const unsigned calls = argc > 2 ? (unsigned)atoi(argv[2]) : 100;
     char *tree_src = source("src/shaders/cuda/kernels.cu"), *ref_src = source(argv[1]);
     Build ref = build("reference", ref_src, 0), tree = build("tree", tree_src, 1);
-    // Two blocks per WGP, as the engine launches it (HIP reports WGPs as CUs on RDNA).
-    const unsigned grid = 2 * cuda_sm_count(tree.ctx);
-    printf("dmmv_multi4_btok8_p at %u blocks of %u threads\n", grid, P_BLOCK);
+    // As the engine launches them: two blocks per WGP for p, four for ph (HIP reports WGPs as CUs on RDNA).
+    const unsigned grid = 2 * cuda_sm_count(tree.ctx), phgrid = 4 * cuda_sm_count(tree.ctx);
+    printf("dmmv_multi4_btok8_p at %u blocks of %u threads, dmmv_q8_0_btok8_ph at %u of %u\n", grid, P_BLOCK, phgrid, PH_BLOCK);
 
     // Qwen4's SSM (qkv, z Q8_0; alpha, beta BF16) and attention (q, k, v) input projections, and a mixed case.
     MCase mc[] = {{"ssm (8192, 4096, 32 bf16, 32 bf16)", {8192, 4096, 32, 32}, {0, 0, 1, 1}},
@@ -208,8 +252,33 @@ int main(int argc, char **argv) {
             free(x); free(a); free(o);
         }
 
-    printf("PASS: %u checks; dmmv_multi4_btok8_p matches the reference dmmv_multi4_btok8_x4 word for word, guards included\n",
-           g_checks);
+    // The out projections (attn_output, ssm_out: 2048 x 4096), offsets with y += W x, and few rows.
+    QCase qc[] = {{"2048 rows", 2048, 0, 0, 0}, {"2050 rows, x/y offsets, acc", 2050, 256, 128, 1}, {"2048 rows, acc", 2048, 0, 0, 1},
+                  {"42 rows", 42, 0, 0, 0}};
+    const unsigned nqc = sizeof qc / sizeof qc[0];
+    for (unsigned i = 0; i < nqc; i++) qc[i].w = weights(qc[i].M, 4096, 0, &qc[i].wb);
+    const unsigned hl[][2] = {{phgrid, PH_BLOCK}, {2, PH_BLOCK}, {6, 64}, {2 * phgrid, PH_BLOCK}, {grid, 448}, {grid / 2, 512}};
+    for (unsigned i = 0; i < nqc; i++)
+        for (int seed = 0; seed < 2; seed++) {
+            const QCase *c = &qc[i];
+            float *x = acts((size_t)8 * 4096), *y0 = acts((size_t)8 * c->M);
+            const size_t n = q_words(c);
+            unsigned *a = host(n * 4), *o = host(n * 4);
+            char what[192];
+            q_run(&ref, ref.r4x4, c, x, y0, 0, 0, 0, a);
+            q_run(&tree, tree.r4x4, c, x, y0, 0, 0, 0, o);
+            snprintf(what, sizeof what, "Q8_0 %s: this tree's r4x4", c->name);
+            same(a, o, n, what);
+            for (unsigned k = 0; k < sizeof hl / sizeof hl[0]; k++)
+                for (int ch = 0; ch < 2; ch++) {
+                    q_run(&tree, ch ? tree.phc : tree.ph, c, x, y0, hl[k][0], hl[k][1], ch, o);
+                    snprintf(what, sizeof what, "Q8_0 %s: dmmv_q8_0_btok8_ph%s at %u x %u", c->name, ch ? "_chain" : "", hl[k][0], hl[k][1]);
+                    same(a, o, n, what);
+                }
+            free(x); free(y0); free(a); free(o);
+        }
+    printf("PASS: %u checks; dmmv_multi4_btok8_p matches the reference dmmv_multi4_btok8_x4 and dmmv_q8_0_btok8_ph (and _chain) "
+           "its dmmv_q8_0_btok8_r4x4 word for word, guards included\n", g_checks);
 
     // Timing: alternate reference and tree, weights cycled over copies past 256 MB.
     printf("\nmicroseconds per call, %u calls back to back, best of 3 batches per kernel, alternating\n", calls);
@@ -245,6 +314,32 @@ int main(int argc, char **argv) {
             for (int s = 0; s < 4; s++) { cuda_free_buffer(wr[k][s]); cuda_free_buffer(wt[k][s]); }
         for (int s = 0; s < 4; s++) { cuda_free_buffer(yr[s]); cuda_free_buffer(yt[s]); }
         cuda_free_buffer(xr); cuda_free_buffer(xt); free(wr); free(wt); free(xh);
+    }
+    {
+        const QCase *c = &qc[0];
+        const unsigned nw = (unsigned)((256u << 20) / c->wb) + 1;
+        CudaBuf **wr = host(nw * sizeof *wr), **wt = host(nw * sizeof *wt);
+        for (unsigned k = 0; k < nw; k++) { wr[k] = buf(&ref, c->w, c->wb); wt[k] = buf(&tree, c->w, c->wb); }
+        float *xh = acts((size_t)8 * 4096);
+        CudaBuf *xr = buf(&ref, xh, (size_t)8 * 4096 * 4), *xt = buf(&tree, xh, (size_t)8 * 4096 * 4);
+        CudaBuf *yr = buf(&ref, NULL, (size_t)8 * c->M * 4), *yt = buf(&tree, NULL, (size_t)8 * c->M * 4);
+        double best[2] = {1e30, 1e30};
+        for (int batch = 0; batch < 4; batch++)
+            for (int side = 0; side < 2; side++) {
+                Build *b = side ? &tree : &ref;
+                CudaCmd *cmd = cuda_begin_command(b->ctx);
+                const double t0 = now_us();
+                for (unsigned k = 0; k < calls; k++)
+                    q_dispatch(cmd, b, side ? tree.ph : ref.r4x4, c, side ? wt[k % nw] : wr[k % nw], side ? xt : xr, side ? yt : yr,
+                               side ? phgrid : 0, PH_BLOCK, 0);
+                cuda_commit_and_wait(cmd);
+                const double us = (now_us() - t0) / calls;
+                if (batch > 0 && us < best[side]) best[side] = us;
+            }
+        printf("  Q8_0 2048 x 4096                             r4x4 %7.1f  ph %7.1f  (%.1f MB of weights)\n", best[0], best[1], c->wb / 1e6);
+        for (unsigned k = 0; k < nw; k++) { cuda_free_buffer(wr[k]); cuda_free_buffer(wt[k]); }
+        cuda_free_buffer(xr); cuda_free_buffer(xt); cuda_free_buffer(yr); cuda_free_buffer(yt);
+        free(wr); free(wt); free(xh);
     }
     return 0;
 }

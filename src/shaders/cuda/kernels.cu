@@ -8114,8 +8114,128 @@ extern "C" __global__ void __launch_bounds__(512) dmmv_multi4_btok8_p(const unsi
     }
     if ((pp.flags & ZINC_CHAIN_SIGNAL) != 0u) zinc_chain_signal(chain);
 }
+
+// ---- Eight tokens, K = 4096: persistent waves, four tokens a block ----------
+// dmmv_q8_0_btok8_r4x4's outputs at K = 4096 (the out projections), word for
+// word, from a few resident blocks. There a row's 64 threads each sum, for
+// every token, Q8_0 block tid and then block tid + 64; each 32-thread wave
+// reduces its sums by zinc_warp_sums and the two waves' sums are added. All
+// of K for eight tokens (128 KB) does not fit a block's LDS, so a block
+// stages four tokens (64 KB) once, blocks 2i and 2i + 1 taking tokens 0..3
+// and 4..7 of the same rows (the second read of a row mostly hits L2). A
+// wave computes R rows at a time: lane l plays thread l (blocks l, then
+// l + 64), reduces those sums the same way, then plays thread l + 32 (blocks
+// l + 32, then l + 96) and adds the two. Each block of weights loads while
+// the previous one computes. M % R == 0. ZINC_CHAIN_WAIT and
+// ZINC_CHAIN_SIGNAL in `flags` as dmmv_q8_0_btok8_r4x4_chain's. The kernels
+// take R = 2: four rows a step needed more than 256 VGPRs (it spilled) and
+// measured slower in a slot pass.
+template<int R> struct ZincQ8BlkR { unsigned short d[R]; uint4 lo[R], hi[R]; };
+// Rows row0..row0 + R - 1's Q8_0 block `blk` (K = 4096: 128 blocks a row).
+template<int R>
+__device__ __forceinline__ void zinc_q8blkr_load(ZincQ8BlkR<R>& b, const unsigned char* w, unsigned row0, unsigned blk) {
+    #pragma unroll
+    for (int r = 0; r < R; r++) {
+        const unsigned char* p = w + (size_t)(row0 + (unsigned)r) * 4352u + (size_t)blk * 34u;
+        b.d[r] = (unsigned short)((unsigned)p[0] | ((unsigned)p[1] << 8));
+        __builtin_memcpy(&b.lo[r], p + 2, 16);
+        __builtin_memcpy(&b.hi[r], p + 18, 16);
+    }
+}
+// zinc_btok_q8_acc's arithmetic for four tokens (tile token t at t * 1024).
+template<int R>
+__device__ __forceinline__ void zinc_q8blkr_acc4(float (&sum)[R][4], const ZincQ8BlkR<R>& b, const float4* tile, unsigned blk) {
+    float d[R];
+    #pragma unroll
+    for (int r = 0; r < R; r++) d[r] = zinc_half_to_float(b.d[r]);
+    #pragma unroll
+    for (unsigned j = 0; j < 8u; j++) {
+        float q[R][4];
+        #pragma unroll
+        for (int r = 0; r < R; r++) {
+            const uint4 v = j < 4u ? b.lo[r] : b.hi[r];
+            const unsigned k = j & 3u, w = k == 0u ? v.x : k == 1u ? v.y : k == 2u ? v.z : v.w;
+            q[r][0] = (float)(signed char)(w & 0xffu); q[r][1] = (float)(signed char)((w >> 8) & 0xffu);
+            q[r][2] = (float)(signed char)((w >> 16) & 0xffu); q[r][3] = (float)(signed char)(w >> 24);
+        }
+        #pragma unroll
+        for (int t = 0; t < 4; t++) {
+            const float4 xx = tile[t * 1024 + zinc_btok_slot(blk, j)];
+            #pragma unroll
+            for (int r = 0; r < R; r++)
+                sum[r][t] += d[r] * (q[r][0] * xx.x + q[r][1] * xx.y + q[r][2] * xx.z + q[r][3] * xx.w);
+        }
+    }
+}
+template<int R>
+__device__ __forceinline__ void dmmv_q8_0_btok8_ph_impl(const unsigned char* a, const float* x, float* y, unsigned* chain,
+                                                        const DmmvPush& pc, unsigned target, unsigned flags) {
+    __shared__ float4 tile[4 * 1024];
+    const unsigned lane = threadIdx.x & 31u, nw = blockDim.x >> 5, h = blockIdx.x & 1u;
+    const unsigned total = pc.M / (unsigned)R, stride = (gridDim.x >> 1) * nw;
+    const unsigned char* w = a + pc.a_offset;
+    unsigned g = (blockIdx.x >> 1) * nw + (threadIdx.x >> 5);
+    ZincQ8BlkR<R> c0, c1;
+    if (g < total) zinc_q8blkr_load<R>(c0, w, g * (unsigned)R, lane);
+    if ((flags & ZINC_CHAIN_WAIT) != 0u) zinc_chain_wait(chain, target);
+    {
+        const float4* src = (const float4*)(x + (pc.x_offset >> 2)) + (size_t)h * 4096u;
+        for (unsigned i = threadIdx.x; i < 4096u; i += blockDim.x)
+            tile[(i >> 10) * 1024u + zinc_btok_slot((i & 1023u) >> 3, i & 7u)] = src[i];
+    }
+    __syncthreads();
+    for (; g < total; g += stride) {
+        const unsigned row0 = g * (unsigned)R;
+        // The tile does not change inside this loop; an index the compiler
+        // cannot see through keeps its reads here instead of hoisting all of
+        // a lane's float4s out of the loop (and spilling them).
+        unsigned l = lane;
+        asm volatile("" : "+v"(l));
+        float s[R][4];
+        #pragma unroll
+        for (int r = 0; r < R; r++) {
+            #pragma unroll
+            for (int t = 0; t < 4; t++) s[r][t] = 0.0f;
+        }
+        zinc_q8blkr_load<R>(c1, w, row0, lane + 64u);
+        zinc_q8blkr_acc4<R>(s, c0, tile, l);
+        zinc_q8blkr_load<R>(c0, w, row0, lane + 32u);
+        zinc_q8blkr_acc4<R>(s, c1, tile, l + 64u);
+        zinc_warp_sums<R * 4>(&s[0][0], lane);
+        const float va = s[0][0];
+        #pragma unroll
+        for (int r = 0; r < R; r++) {
+            #pragma unroll
+            for (int t = 0; t < 4; t++) s[r][t] = 0.0f;
+        }
+        zinc_q8blkr_load<R>(c1, w, row0, lane + 96u);
+        zinc_q8blkr_acc4<R>(s, c0, tile, l + 32u);
+        if (g + stride < total) zinc_q8blkr_load<R>(c0, w, (g + stride) * (unsigned)R, lane);
+        zinc_q8blkr_acc4<R>(s, c1, tile, l + 96u);
+        zinc_warp_sums<R * 4>(&s[0][0], lane);
+        const float v = va + s[0][0];
+        // Sum i is row i / 4, token i % 4 of this block's four.
+        if ((lane & zinc_warp_sums_copies<R * 4>()) == 0u) {
+            const unsigned i = zinc_warp_sums_base<R * 4>(lane);
+            const unsigned yi = (pc.y_offset >> 2) + (4u * h + (i & 3u)) * pc.M + row0 + (i >> 2);
+            if (pc.acc_mode != 0u) y[yi] += v; else y[yi] = v;
+        }
+    }
+    if ((flags & ZINC_CHAIN_SIGNAL) != 0u) zinc_chain_signal(chain);
+}
+// Launched at 256 threads. The bound of 512 keeps the code that was
+// measured (221 VGPRs); a bound of 256 compiles a different schedule.
+extern "C" __global__ void __launch_bounds__(512) dmmv_q8_0_btok8_ph(const unsigned char* a, const float* x, float* y, DmmvPush pc) {
+    dmmv_q8_0_btok8_ph_impl<2>(a, x, y, nullptr, pc, 0u, 0u);
+}
+extern "C" __global__ void __launch_bounds__(512) dmmv_q8_0_btok8_ph_chain(const unsigned char* a, const float* x, float* y,
+                                                                           unsigned* chain, DmmvChainPush pc) {
+    dmmv_q8_0_btok8_ph_impl<2>(a, x, y, chain, pc.p, pc.target, pc.flags);
+}
 #elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
 extern "C" __global__ void dmmv_multi4_btok8_p() {}
+extern "C" __global__ void dmmv_q8_0_btok8_ph() {}
+extern "C" __global__ void dmmv_q8_0_btok8_ph_chain() {}
 #endif
 
 // ---- dmmv_q4k_fast_dual — fuse two same-input Q4_K matvecs into ONE launch ----
