@@ -54,6 +54,9 @@ const PendingCombine = struct { next: MixerRef, hidden: *const CudaBuffer, push:
 /// combines run in the next mixer's launch (qwen4_hc_norm_down_up_tok<B>_*,
 /// B = 2..8).
 const norm_down_up_tok_max: u32 = 8;
+/// Down projection rows a block in the _rr fused mixer launches
+/// (kZincHcRrRows in kernels.cu).
+const hc_rr_rows: u32 = 2;
 const HcUpMixWmmaPush = extern struct { n: u32, T: u32, rank: u32, act_off: u32 = 0, x16_mode: u32 = 0, x16_lo: u32 = 0, acc_zero: u32 = 1 };
 const QsaKeyPush = extern struct { dim: u32, base: u32, T: u32, g0: u32, kpool: u32, rope_half: u32, eps: f32 };
 const QsaQPush = extern struct { dim: u32, base: u32, rope_half: u32, eps: f32 };
@@ -176,6 +179,10 @@ const Pipes = struct {
     /// for the launch that wrote the block output).
     hc_norm_down_up_tok_q8_xw: [norm_down_up_tok_max - 1]CudaPipeline,
     hc_norm_down_up_tok_bf16_xw: [norm_down_up_tok_max - 1]CudaPipeline,
+    /// The BF16 two above with the down projection's rows in registers,
+    /// hc_rr_rows a block (_rr; State.hc_rows_reg).
+    hc_norm_down_up_tok_bf16_rr: [norm_down_up_tok_max - 1]CudaPipeline,
+    hc_norm_down_up_tok_bf16_rr_xw: [norm_down_up_tok_max - 1]CudaPipeline,
     hc_combine_norm: CudaPipeline,
     qsa_store: CudaPipeline,
     qsa_pool: CudaPipeline,
@@ -489,6 +496,12 @@ pub const State = struct {
     /// Decode and short batches fold lo/up/mix into one kernel
     /// (ZINC_QWEN4_FUSED_MIX=0 restores the three-step path).
     fused_up_mix: bool,
+    /// The 2..8-row fused mixer launches with BF16 down weights
+    /// (qwen4_hc_norm_down_up_tok<T>_bf16*) run their down projection with
+    /// each thread's rows in registers, hc_rr_rows a block (_rr): x read once
+    /// per hc_rr_rows rows, the same words (ZINC_HC_TOK_ROWS_REG=0 keeps a
+    /// row a 256-thread block).
+    hc_rows_reg: bool,
     /// A block's combine also runs the next mixer's grouped norm
     /// (ZINC_QWEN4_FUSED_COMBINE=0 keeps them apart).
     fused_combine: bool,
@@ -571,6 +584,16 @@ pub const State = struct {
             .hc_norm_down_up_tok_bf16_xw = blk: {
                 var tok: [norm_down_up_tok_max - 1]CudaPipeline = undefined;
                 inline for (.{ "2", "3", "4", "5", "6", "7", "8" }, 0..) |suf, i| tok[i] = try guard.createPipeline(src, "qwen4_hc_norm_down_up_tok" ++ suf ++ "_bf16_xw");
+                break :blk tok;
+            },
+            .hc_norm_down_up_tok_bf16_rr = blk: {
+                var tok: [norm_down_up_tok_max - 1]CudaPipeline = undefined;
+                inline for (.{ "2", "3", "4", "5", "6", "7", "8" }, 0..) |suf, i| tok[i] = try guard.createPipeline(src, "qwen4_hc_norm_down_up_tok" ++ suf ++ "_bf16_rr");
+                break :blk tok;
+            },
+            .hc_norm_down_up_tok_bf16_rr_xw = blk: {
+                var tok: [norm_down_up_tok_max - 1]CudaPipeline = undefined;
+                inline for (.{ "2", "3", "4", "5", "6", "7", "8" }, 0..) |suf, i| tok[i] = try guard.createPipeline(src, "qwen4_hc_norm_down_up_tok" ++ suf ++ "_bf16_rr_xw");
                 break :blk tok;
             },
             .hc_combine_norm = try guard.createPipeline(src, "qwen4_hc_combine_norm"),
@@ -671,6 +694,7 @@ pub const State = struct {
             .nextn_head = nextn_head,
             .ple = ple,
             .fused_up_mix = envOn("ZINC_QWEN4_FUSED_MIX"),
+            .hc_rows_reg = envOn("ZINC_HC_TOK_ROWS_REG"),
             .fused_combine = envOn("ZINC_QWEN4_FUSED_COMBINE"),
             .fused_prologue = envOn("ZINC_QSA_PROLOGUE"),
             .qkv_select = envOn("ZINC_QKV_SELECT"),
@@ -1416,7 +1440,9 @@ pub const State = struct {
         }
         const hn = self.layout.hc * self.n;
         const q8 = tensors.down.info.type_ == .q8_0;
-        const p_blocks = if (q8) ceilDiv(stride, 4) else stride;
+        // _rr: BF16 down weights, hc_rr_rows a block.
+        const rr = self.hc_rows_reg and !q8;
+        const p_blocks = if (q8) ceilDiv(stride, 4) else if (rr) ceilDiv(stride, hc_rr_rows) else stride;
         const grid = 4 * T + p_blocks + ceilDiv(self.n, 8);
         const wtype: u32 = if (tensors.up.info.type_ == .bf16) 1 else 0;
         // As fusedDownUp: a token mixer's input projections may launch
@@ -1442,10 +1468,10 @@ pub const State = struct {
         const bufs = [_]*const CudaBuffer{ &sc.res, p.hidden, &sc.lo, &tensors.norm.gpu_buffer, &sc.xn, p.half orelse &sc.xn, &tensors.down.gpu_buffer, &tensors.up.gpu_buffer, out, acc, &fwd.chain_buf };
         if (x_target) |target| {
             const xp = NormDownUpXPush{ .p = push, .x_target = target };
-            const pipe = if (q8) &self.pipes.hc_norm_down_up_tok_q8_xw[T - 2] else &self.pipes.hc_norm_down_up_tok_bf16_xw[T - 2];
+            const pipe = if (rr) &self.pipes.hc_norm_down_up_tok_bf16_rr_xw[T - 2] else if (q8) &self.pipes.hc_norm_down_up_tok_q8_xw[T - 2] else &self.pipes.hc_norm_down_up_tok_bf16_xw[T - 2];
             cmd.dispatchUnordered(pipe, .{ grid, 1, 1 }, .{ 256, 1, 1 }, &bufs, &xp, @sizeOf(NormDownUpXPush), 0);
         } else {
-            const pipe = if (q8) &self.pipes.hc_norm_down_up_tok_q8[T - 2] else &self.pipes.hc_norm_down_up_tok_bf16[T - 2];
+            const pipe = if (rr) &self.pipes.hc_norm_down_up_tok_bf16_rr[T - 2] else if (q8) &self.pipes.hc_norm_down_up_tok_q8[T - 2] else &self.pipes.hc_norm_down_up_tok_bf16[T - 2];
             cmd.dispatch(pipe, .{ grid, 1, 1 }, .{ 256, 1, 1 }, &bufs, &push, @sizeOf(NormDownUpPush), 0);
         }
         if (signal) self.liveUpMix(fwd, cmd, out);

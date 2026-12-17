@@ -20424,6 +20424,66 @@ __device__ __forceinline__ void zinc_bf16_btok_row_after(const unsigned short* w
         }
     });
 }
+// zinc_bf16_btok_row_after with R rows a block, each thread holding its
+// weights for all R: x loaded once for the R rows. Each row's sums are the
+// 256-thread row's (the same k per thread, in the same order, the same
+// expression, zinc_block_sums_all one row at a time): the same words.
+template<int B, int R>
+__device__ __forceinline__ void zinc_bf16_btok_rows_reg_after(const unsigned short* w, const float* x, float* y, const DmmvPush& pc, unsigned q,
+                                                              unsigned* chain, unsigned target) {
+    constexpr int C = zinc_btok_pad<B>();
+    __shared__ float sh[32][C];
+    const unsigned row0 = q * (unsigned)R;
+    const float* xr = x + (pc.x_offset >> 2);
+    bool live[R];
+    const uint4* w8[R];
+    uint4 q0[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        live[r] = row0 + (unsigned)r < pc.M;
+        w8[r] = (const uint4*)(w + (pc.a_offset >> 1) + (size_t)(live[r] ? row0 + (unsigned)r : 0u) * pc.K);
+        q0[r] = make_uint4(0u, 0u, 0u, 0u);
+        if (live[r] && threadIdx.x < (pc.K >> 3)) q0[r] = w8[r][threadIdx.x];
+    }
+    zinc_chain_wait(chain, target);
+    float sum[R][B];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int t = 0; t < B; t++) sum[r][t] = 0.0f;
+    for (unsigned k = threadIdx.x; k < (pc.K >> 3); k += blockDim.x) {
+        uint4 qr[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) qr[r] = k == threadIdx.x ? q0[r] : (live[r] ? w8[r][k] : make_uint4(0u, 0u, 0u, 0u));
+#pragma unroll
+        for (int t = 0; t < B; t++) {
+            const float4* x4 = (const float4*)(xr + (size_t)t * pc.K);
+            const float4 a = x4[2u * k];
+            const float4 b = x4[2u * k + 1u];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint4 q = qr[r];
+                sum[r][t] += __uint_as_float(q.x << 16) * a.x + __uint_as_float(q.x & 0xffff0000u) * a.y +
+                             __uint_as_float(q.y << 16) * a.z + __uint_as_float(q.y & 0xffff0000u) * a.w +
+                             __uint_as_float(q.z << 16) * b.x + __uint_as_float(q.z & 0xffff0000u) * b.y +
+                             __uint_as_float(q.w << 16) * b.z + __uint_as_float(q.w & 0xffff0000u) * b.w;
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float v[C];
+#pragma unroll
+        for (int t = 0; t < C; t++) v[t] = t < B ? sum[r][t] : 0.0f;
+        if (r > 0) __syncthreads();  // sh again
+        zinc_block_sums_all<C>(v, sh, [&](unsigned t, float s) {
+            if (live[r] && t < (unsigned)B) {
+                const unsigned yi = (pc.y_offset >> 2) + t * pc.M + row0 + (unsigned)r;
+                if (pc.acc_mode != 0u) y[yi] += s; else y[yi] = s;
+            }
+        });
+    }
+}
 // qwen4_hc_up_mix_tok_impl<B, true>'s block cb, its weight values loaded
 // before zinc_chain_wait for `target`. hc == 4, block = 256.
 template<int B>
@@ -20597,6 +20657,54 @@ ZINC_HC_NORM_DOWN_UP_TOK(6)
 ZINC_HC_NORM_DOWN_UP_TOK(7)
 ZINC_HC_NORM_DOWN_UP_TOK(8)
 #undef ZINC_HC_NORM_DOWN_UP_TOK
+// _rr (qwen4_hc_norm_down_up_tok<B>_bf16_rr[_xw]): zinc_hc_norm_down_up_tok
+// for BF16 down weights with the down projection's rows in registers,
+// kZincHcRrRows a block (zinc_bf16_btok_rows_reg_after); p_blocks =
+// ceil(M / kZincHcRrRows) (qwen4_cuda.zig hc_rr_rows). The same words as the
+// plain launch: its rows' sums, its norm and up mix blocks. On the R9700 two
+// rows a block cut the launch 7-12% at 2..8 rows; four or eight did no
+// better. Q8_0 down weights keep the plain launch: its rows4 groups already
+// share a block, and two rows a thread in half the groups were 8-35% slower.
+constexpr int kZincHcRrRows = 2;
+template<int B, bool XW>
+__device__ __forceinline__ void zinc_hc_norm_down_up_tok_rr(float* res, const float* hid, float* lo, const float* wn, float* xn, half* xn16,
+                                                            const unsigned char* wd, const unsigned char* wu, float* mixed, float* acc,
+                                                            unsigned* chain, const Qwen4NormDownUpPush& pc, unsigned x_target = 0u) {
+    if constexpr (XW) zinc_chain_wait(chain, x_target);
+    const unsigned r = zinc_chain_ticket(chain, pc.ticket_base);
+    if (r < 4u * (unsigned)B) {
+        zinc_hc_combine_norm_1024_t(res, hid, lo, wn, xn, xn16, pc.c, r & 3u, r >> 2);
+        zinc_chain_signal(chain);
+        return;
+    }
+    const unsigned q = r - 4u * (unsigned)B;
+    if (q < pc.p_blocks) {
+        zinc_bf16_btok_rows_reg_after<B, kZincHcRrRows>((const unsigned short*)wd, xn, lo, pc.d, q, chain, pc.norm_target);
+        zinc_chain_signal(chain);
+        return;
+    }
+    zinc_up_mix_tok_after<B>(wu, lo, xn, mixed, acc, chain, pc.u, q - pc.p_blocks, pc.done_target);
+    if (pc.signal != 0u) zinc_chain_signal(chain);
+}
+#define ZINC_HC_NORM_DOWN_UP_TOK_RR(B) \
+    extern "C" __global__ __launch_bounds__(256) void qwen4_hc_norm_down_up_tok##B##_bf16_rr(float* res, const float* hid, float* lo, \
+        const float* wn, float* xn, half* xn16, const unsigned char* wd, const unsigned char* wu, float* mixed, float* acc, \
+        unsigned* chain, Qwen4NormDownUpPush pc) { \
+        zinc_hc_norm_down_up_tok_rr<B, false>(res, hid, lo, wn, xn, xn16, wd, wu, mixed, acc, chain, pc); \
+    } \
+    extern "C" __global__ __launch_bounds__(256) void qwen4_hc_norm_down_up_tok##B##_bf16_rr_xw(float* res, const float* hid, float* lo, \
+        const float* wn, float* xn, half* xn16, const unsigned char* wd, const unsigned char* wu, float* mixed, float* acc, \
+        unsigned* chain, Qwen4NormDownUpXPush px) { \
+        zinc_hc_norm_down_up_tok_rr<B, true>(res, hid, lo, wn, xn, xn16, wd, wu, mixed, acc, chain, px.p, px.x_target); \
+    }
+ZINC_HC_NORM_DOWN_UP_TOK_RR(2)
+ZINC_HC_NORM_DOWN_UP_TOK_RR(3)
+ZINC_HC_NORM_DOWN_UP_TOK_RR(4)
+ZINC_HC_NORM_DOWN_UP_TOK_RR(5)
+ZINC_HC_NORM_DOWN_UP_TOK_RR(6)
+ZINC_HC_NORM_DOWN_UP_TOK_RR(7)
+ZINC_HC_NORM_DOWN_UP_TOK_RR(8)
+#undef ZINC_HC_NORM_DOWN_UP_TOK_RR
 #elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
 extern "C" __global__ void qwen4_hc_norm_down_up_tok2_q8() {}
 extern "C" __global__ void qwen4_hc_norm_down_up_tok2_bf16() {}
@@ -20626,6 +20734,20 @@ extern "C" __global__ void qwen4_hc_norm_down_up_tok7_q8_xw() {}
 extern "C" __global__ void qwen4_hc_norm_down_up_tok7_bf16_xw() {}
 extern "C" __global__ void qwen4_hc_norm_down_up_tok8_q8_xw() {}
 extern "C" __global__ void qwen4_hc_norm_down_up_tok8_bf16_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok2_bf16_rr() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok2_bf16_rr_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok3_bf16_rr() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok3_bf16_rr_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok4_bf16_rr() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok4_bf16_rr_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok5_bf16_rr() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok5_bf16_rr_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok6_bf16_rr() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok6_bf16_rr_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok7_bf16_rr() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok7_bf16_rr_xw() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok8_bf16_rr() {}
+extern "C" __global__ void qwen4_hc_norm_down_up_tok8_bf16_rr_xw() {}
 #endif
 
 struct Qwen4PlePush { unsigned n, hc, T, kern, dil; float eps; unsigned w_f16; };
