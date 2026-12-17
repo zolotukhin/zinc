@@ -72,6 +72,26 @@ pub fn listRanks(params: Params, seen: u32) ListRanks {
     return .{ .k = params.effectiveTopK() +| n, .anchor = 1 +| n };
 }
 
+/// What the GPU listed for a request's sampled tokens, logged when it ends.
+pub const Stats = struct {
+    rows: u64 = 0,
+    rescored: u64 = 0,
+    total_listed: u64 = 0,
+    longest: u32 = 0,
+    /// Lists past their capacity, which the full head then scored.
+    overflows: u32 = 0,
+    /// ZINC_SAMPLE_CHECK: lists that differed from the full head.
+    check_failures: u32 = 0,
+
+    /// Count one token's list: `rescored` rows scored exactly, `listed` kept.
+    pub fn add(self: *Stats, rescored: u32, listed: u32) void {
+        self.rows += 1;
+        self.rescored += rescored;
+        self.total_listed += listed;
+        self.longest = @max(self.longest, listed);
+    }
+};
+
 /// Per-request sampling state: the parameters, a seeded generator, and the
 /// tokens generated so far when a repetition penalty needs them.
 pub const Sampler = struct {
@@ -80,6 +100,19 @@ pub const Sampler = struct {
     seen: std.DynamicBitSetUnmanaged = .{},
     /// Rows set in `seen`.
     seen_count: u32 = 0,
+    stats: Stats = .{},
+
+    /// Whether this sampler draws; at or below the greedy floor its request
+    /// decodes greedily (and takes no repetition penalty).
+    pub fn samples(self: *const Sampler) bool {
+        return self.params.temperature > min_temperature;
+    }
+
+    /// The ranks the GPU lists for the next token (listRanks): one more
+    /// token may be seen before it is drawn.
+    pub fn nextListRanks(self: *const Sampler) ListRanks {
+        return listRanks(self.params, self.seen_count +| 1);
+    }
 
     pub fn init(allocator: std.mem.Allocator, vocab: u32, params: Params, seed: u64) !Sampler {
         var self = Sampler{ .params = params, .prng = std.Random.DefaultPrng.init(seed) };
