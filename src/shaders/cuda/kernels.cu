@@ -4399,6 +4399,14 @@ extern "C" __global__ void attention_split_list_q8kv_rows(const float* q, const 
 extern "C" __global__ void attention_split_combine_rows(const float* part, const float* sinks, float* out, AttnSplitRowsPush pc) {
     zinc_attention_split_combine(part, sinks, out, pc.a, pc.t.row[blockIdx.y]);
 }
+// attention_split_combine_rows, then sigmoid_mul(out, gate) for its rows in the
+// same launch: each output times sigmoid_mul's 1 / (1 + exp(-g)) of its gate,
+// as attention_split_combine_gate does, so it matches the two launches bit for
+// bit. Arguments: part, sinks, gate, out.
+extern "C" __global__ void attention_split_combine_rows_gate(const float* part, const float* sinks, const float* gate, float* out,
+                                                             AttnSplitRowsPush pc) {
+    zinc_attention_split_combine(part, sinks, out, pc.a, pc.t.row[blockIdx.y], gate);
+}
 
 // Qwen4's slot rows that attend to every key (QSA has not started selecting
 // at their position, or the layer has no indexer): decode's split attention
@@ -4437,6 +4445,12 @@ extern "C" __global__ void attention_split_dense_q8kv_rows(const float* q, const
 extern "C" __global__ void attention_split_combine_dense_rows(const float* part, const float* sinks, float* out, AttnSplitRowsPush pc) {
     zinc_attention_split_combine(part, sinks, out, zinc_attention_dense_row(pc, blockIdx.y), pc.t.row[blockIdx.y]);
 }
+// attention_split_combine_dense_rows with sigmoid_mul's gate in the launch, as
+// attention_split_combine_rows_gate. Arguments: part, sinks, gate, out.
+extern "C" __global__ void attention_split_combine_dense_rows_gate(const float* part, const float* sinks, const float* gate, float* out,
+                                                                   AttnSplitRowsPush pc) {
+    zinc_attention_split_combine(part, sinks, out, zinc_attention_dense_row(pc, blockIdx.y), pc.t.row[blockIdx.y], gate);
+}
 // The same rows with fewer keys than decode splits (attn_split_min_keys):
 // decode's naive_attention over pos + 1 keys for each entry (blockIdx.y), on
 // pass row row[i]'s query and output and its slot's cache, kv_stride bytes
@@ -4456,6 +4470,23 @@ extern "C" __global__ void naive_attention_q8kv_rows(const float* q, const ZincK
     const size_t row = (size_t)pc.t.row[i] * pc.a.n_heads * pc.a.head_dim, off = (size_t)pc.t.slot[i] * pc.kv_stride;
     zinc_naive_attention<false, ZincKvQ8>(q + row, (const ZincKvQ8*)((const char*)k + off), (const ZincKvQ8*)((const char*)v + off), sinks,
                                           out + row, pc.a, pc.t.pos[i] + 1u, nullptr ZINC_DYN_SMEM_HARG);
+}
+// naive_attention_rows and its Q8-cache twin with sigmoid_mul's gate in the
+// launch, as naive_attention_gate: the same floats as the two launches.
+// Arguments: q, k, v, sinks, gate, out.
+extern "C" __global__ void naive_attention_rows_gate(const float* q, const float* k, const float* v, const float* sinks, const float* gate,
+                                                     float* out, AttnRowsPush pc ZINC_DYN_SMEM_PARAM) {
+    const unsigned i = blockIdx.y;
+    const size_t row = (size_t)pc.t.row[i] * pc.a.n_heads * pc.a.head_dim, off = (size_t)pc.t.slot[i] * pc.kv_stride;
+    zinc_naive_attention<false>(q + row, (const float*)((const char*)k + off), (const float*)((const char*)v + off), sinks, out + row,
+                                pc.a, pc.t.pos[i] + 1u, nullptr ZINC_DYN_SMEM_HARG, gate + row);
+}
+extern "C" __global__ void naive_attention_q8kv_rows_gate(const float* q, const ZincKvQ8* k, const ZincKvQ8* v, const float* sinks,
+                                                          const float* gate, float* out, AttnRowsPush pc ZINC_DYN_SMEM_PARAM) {
+    const unsigned i = blockIdx.y;
+    const size_t row = (size_t)pc.t.row[i] * pc.a.n_heads * pc.a.head_dim, off = (size_t)pc.t.slot[i] * pc.kv_stride;
+    zinc_naive_attention<false, ZincKvQ8>(q + row, (const ZincKvQ8*)((const char*)k + off), (const ZincKvQ8*)((const char*)v + off), sinks,
+                                          out + row, pc.a, pc.t.pos[i] + 1u, nullptr ZINC_DYN_SMEM_HARG, gate + row);
 }
 
 // ---- ssm_delta_net (port of ssm_delta_net.comp) -----------------------------
