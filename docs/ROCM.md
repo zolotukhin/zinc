@@ -246,8 +246,10 @@ download is 34.9 GB.
   98,304 tokens in all: 49,152 at N = 2, 24,576 at 4 and 12,288 at 8. `-c` sets a smaller context per slot; a larger one is
   refused with the largest that fits. The slots decode together in one
   pass, and each request gets the tokens it would get alone at the same
-  context and cache format, bit for bit. They decode greedily, without
-  drafting. Each slot keeps its own prompt checkpoint, about 60 MB, and the
+  context and cache format, bit for bit. A request that asks for a
+  temperature samples with its own sampler and seed (see Sampling), so a
+  seeded reply does not depend on which requests share its passes. The
+  slots decode without drafting. Each slot keeps its own prompt checkpoint, about 60 MB, and the
   server sends a returning conversation to the free slot that holds its
   prefix, so a turn prefills only what is new, with the reply it would get
   from a full prefill. Four 52K to 56K-token conversations took 1.4 s for
@@ -463,8 +465,7 @@ stable archive. Current performance is on the [ROCm benchmark dashboard](/zinc/b
 Qwen4 requests with a `temperature` above 0 sample. The `repetition_penalty`
 (default 1.0) applies first, then `top_k` (default 64, at most 128), the
 temperature and `top_p`; `seed` repeats a reply. A request without a
-temperature, Qwen4 serving more than one slot, and every other model on HIP
-decode greedily.
+temperature and every other model on HIP decode greedily.
 `GET /v1/capabilities` reports `capabilities.sampling` for the loaded model.
 
 The 4-bit LM-head pre-pass that finds the greedy token also finds the
@@ -482,6 +483,25 @@ fast as greedy without drafting (120.3 against 120.5 tok/s), rescoring 5–20K o
 the 248K rows per token. A wide top-k (0 or 128 at temperature 1) or a
 repetition penalty rescores 120–180K rows, which costs about as much as
 scoring the full head.
+
+With `--parallel` slots, each request samples with its own sampler, which
+it takes when it gets a slot and frees when it ends, is cancelled or fails.
+A slot pass lists every sampled row's candidates with that request's
+settings, as one request alone lists them, and the host draws each row's
+token from the row's own generator; greedy rows keep their argmax. A seeded
+reply is therefore the same alone, beside other requests, and on the
+one-slot server. A pass that holds a sampled row is not run ahead, since the
+next pass needs the drawn token. On the R9700 (on main `dfcc444d`, 512-token
+replies after 68- to 73-token prompts, every slot busy), eight slots decode
+433.2 tok/s in total at temperature 0.7, top-p 0.95 and top-k 20, and 412.9
+at temperature 1 with the default top-k 64, against 440.8 greedy; four slots
+341.8 and 324.6 against 347.6; two 221.2 and 212.3 against 223.1. Top-k sets
+the cost, not the temperature: temperature 1 at top-k 20 cost 2.4% at eight
+slots. At top-k 64 each sampled row rescores about 80K of the 248K
+vocabulary rows, and a slot pass reads each of those head rows once for all
+the rows that list it. `ZINC_SLOT_SAMPLING=0` decodes slot rows greedily, as
+earlier servers did, and `ZINC_SLOT_SAMPLE_SHARED=0` reads a head row again
+for each row that lists it (both are read at startup).
 
 MTP drafting does not change sampled text. Drafts are the draft head's most
 likely tokens; a verify row samples from the target and accepts its draft

@@ -41,6 +41,7 @@ const shim = @import("../cuda/c.zig").shim;
 const mtp_policy = @import("mtp_policy.zig");
 const candidate_sampler = @import("../compute/candidate_sampler.zig");
 const slot_pipeline = @import("slot_pipeline.zig");
+const slot_samplers = @import("slot_samplers.zig");
 
 pub const MtpCapability = mtp_policy.Capability;
 pub const SubmitOptions = mtp_policy.SubmitOptions;
@@ -218,10 +219,9 @@ pub const ServeEngine = struct {
     slot_ctx: u32,
     /// Immutable after initialization, including successful context preparation.
     mtp_capability: MtpCapability = .{},
-    /// The sampling request's state while it runs (only Qwen4, which serves one
-    /// request at a time, samples); worker-only.
-    sampler: ?candidate_sampler.Sampler = null,
-    sampler_slot: u32 = 0,
+    /// Each slot's sampling request's sampler while it runs (only Qwen4
+    /// samples); worker-only.
+    samplers: slot_samplers.SlotSamplers(scheduler_max) = .{},
 
     mutex: host_io.Mutex = .{},
     cond: host_io.Condition = .{},
@@ -309,7 +309,7 @@ pub const ServeEngine = struct {
     }
 
     pub fn deinit(self: *ServeEngine) void {
-        if (self.sampler) |*s| s.deinit(self.allocator);
+        self.samplers.deinit(self.allocator);
         self.registry.deinit(self.allocator);
         self.sched.deinit();
         self.fwd.freeSlots();
@@ -515,7 +515,9 @@ pub const ServeEngine = struct {
     }
 
     /// Start sampling for the request in `slot_id` when it asked for a
-    /// temperature and the model can sample (worker-only).
+    /// temperature and the model can sample (worker-only). Each slot's
+    /// request gets its own sampler and seed, so its draws do not depend on
+    /// the other requests decoding beside it.
     fn beginSampling(self: *ServeEngine, slot_id: u32, id: u64) void {
         const q = switch (self.fwd) {
             .qwen => |q| q,
@@ -526,38 +528,38 @@ pub const ServeEngine = struct {
         self.mutex.unlock();
         const wanted = request orelse return;
         if (wanted.temperature <= candidate_sampler.min_temperature or !q.samplingSupported()) return;
-        // The forward pass holds one sampler. Qwen4 serves one slot, so a
-        // second sampled request never overlaps; if one did, it decodes greedily.
-        if (self.sampler != null) {
-            log.warn("request {d}: another request is sampling; decoding greedily", .{id});
-            return;
-        }
-        self.sampler = candidate_sampler.Sampler.init(self.allocator, q.d.vocab, .{
-            .temperature = wanted.temperature,
-            .top_p = wanted.top_p,
-            .top_k = wanted.top_k,
-            .repetition_penalty = wanted.repetition_penalty,
-        }, wanted.seed) catch |err| {
+        const sampler = self.samplers.begin(self.allocator, slot_id, q.d.vocab, wanted) catch |err| {
             log.warn("request {d}: sampling unavailable ({s}); decoding greedily", .{ id, @errorName(err) });
             return;
         };
-        self.sampler_slot = slot_id;
-        _ = q.setSampler(&self.sampler.?) catch |err| {
+        q.setSlotSampler(slot_id, sampler) catch |err| {
             log.warn("request {d}: sampling unavailable ({s}); decoding greedily", .{ id, @errorName(err) });
-            self.sampler.?.deinit(self.allocator);
-            self.sampler = null;
+            self.samplers.end(self.allocator, slot_id);
         };
     }
 
-    /// Stop sampling when the request in `slot_id` was the sampled one.
+    /// Stop sampling for the request leaving `slot_id`, if it sampled, and
+    /// free its sampler (worker-only; it finished, failed or was cancelled).
     fn endSampling(self: *ServeEngine, slot_id: u32) void {
-        if (self.sampler == null or self.sampler_slot != slot_id) return;
+        const sampler = self.samplers.get(slot_id) orelse return;
         switch (self.fwd) {
-            .qwen => |q| _ = q.setSampler(null) catch unreachable,
+            .qwen => |q| {
+                q.logSampling(sampler);
+                q.setSlotSampler(slot_id, null) catch {};
+            },
             .gemma, .inkling => {},
         }
-        self.sampler.?.deinit(self.allocator);
-        self.sampler = null;
+        self.samplers.end(self.allocator, slot_id);
+    }
+
+    /// Prompt tokens before the last are not emitted, so a prefill that
+    /// runs token by token draws only for the last (worker-only).
+    fn pausePromptSampling(self: *ServeEngine, slot_id: u32, paused: bool) void {
+        const sampler = self.samplers.get(slot_id) orelse return;
+        switch (self.fwd) {
+            .qwen => |q| q.setSlotSampler(slot_id, if (paused) null else sampler) catch {},
+            .gemma, .inkling => {},
+        }
     }
 
     /// Mark a request finished (worker-only): flip its channel `done`, free the slot.
@@ -644,6 +646,7 @@ pub const ServeEngine = struct {
                     .generated = req.generated_tokens.items.len,
                     .max_tokens = req.params.max_tokens,
                     .cancelled = if (e.registry.get(req.id)) |chan| chan.cancelled else true,
+                    .samples = e.samplers.samples(slot),
                 };
             }
             return slot_pipeline.runAheadAllowed(rows[0..slots.len], e.sched.pending.items.len != 0 and e.sched.hasFreeSlot());
@@ -935,6 +938,7 @@ pub const ServeEngine = struct {
                     var pos: u32 = 0;
                     var tok: u32 = 0;
                     var k: usize = 0;
+                    self.pausePromptSampling(slot_id, np > 1);
                     while (k < np) : (k += 1) {
                         if (self.requestCancelled(req.id)) {
                             // The handler that cancelled has set write_failed and only
@@ -944,6 +948,7 @@ pub const ServeEngine = struct {
                             self.finishSlot(slot_id);
                             break;
                         }
+                        if (k + 1 == np and np > 1) self.pausePromptSampling(slot_id, false);
                         var tk = [_]u32{req.prompt_tokens[k]};
                         var ps = [_]u32{pos};
                         var sl = [_]u32{slot_id};
