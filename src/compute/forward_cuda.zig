@@ -720,6 +720,11 @@ const Pipelines = struct {
     attention_split_dense_rows: CudaPipeline,
     attention_split_combine_dense_rows: CudaPipeline,
     naive_attention_rows: CudaPipeline,
+    // The last launch of each of these three with the attention gate in it
+    // (use_slot_attn_gate).
+    attention_split_combine_rows_gate: CudaPipeline,
+    attention_split_combine_dense_rows_gate: CudaPipeline,
+    naive_attention_rows_gate: CudaPipeline,
     attention_split_combine_gate: CudaPipeline,
     // Effort 28 4c-2: fused batched-decode attention (grid.y=B per-seq) twins.
     qwen_norm_rope_qkv_seq: CudaPipeline,
@@ -1623,6 +1628,42 @@ const Q4RowViews = struct {
     }
 };
 
+/// Where a Qwen4 slot pass's input tokens come from (slotPassBegin): the
+/// host, or the tokens the pass recorded before it writes on the device, for
+/// the same slots in the same row order.
+pub const SlotPassTokens = union(enum) {
+    host: []const u32,
+    previous,
+};
+
+/// A Qwen4 slot pass whose first layers are recorded (q4PassBegin) and whose
+/// layers from `resume_layer` on wait for its tokens on the host
+/// (q4PassContinue), with the policy the pass replaced, restored when it
+/// closes (q4PassClose).
+const Q4OpenPass = struct {
+    B: u32,
+    rows: [q4_max_slots]Q4Row = undefined,
+    views: [q4_max_slots]Q4RowViews = @splat(.{}),
+    /// The first layer that reads the tokens on the host (PLE's), or
+    /// n_layers.
+    resume_layer: u32,
+    moe_batched: bool,
+    saved_spec: bool,
+    saved_fuse: bool,
+    saved_tc: bool,
+    saved_tc_forced: bool,
+    saved_tc_min_t: u32,
+};
+
+/// A Qwen4 slot pass recorded to its end: `done` completes once its tokens
+/// have landed in its half of q4_tok_host (null: already synchronized).
+const Q4PassInFlight = struct {
+    done: ?command.CudaCommand,
+    B: u32,
+    half: u1,
+    slots: [q4_max_slots]u32 = undefined,
+};
+
 /// Whether Qwen4's request slots decode together in one pass, as they do
 /// unless ZINC_QWEN4_SLOTS=serial asks for one after another: the reference
 /// the pass is checked against, bit for bit.
@@ -2031,6 +2072,17 @@ pub const ForwardCuda = struct {
     /// whose up mix blocks count themselves done (moe_router_topk_bf16_wait).
     /// ZINC_SLOT_EARLY_ROUTER=0 keeps it ordered. ROCm only. Read once at init.
     use_slot_early_router: bool = false,
+    /// The serving worker records a slot pass before it publishes the last
+    /// pass's tokens, and records the next pass's first layers, reading
+    /// their tokens on the device, before it waits for them
+    /// (slotPipelineOk). ZINC_SLOT_PIPELINE=0 runs each pass to its end
+    /// first. ROCm only. Read once at init.
+    use_slot_pipeline: bool = false,
+    /// Qwen4's slot rows apply the attention gate in their attention's last
+    /// launch (attention_split_combine_rows_gate and the others), as decode
+    /// and a verify do, instead of a sigmoid_mul launch over the pass's rows.
+    /// ZINC_SLOT_ATTN_GATE=0 keeps the launch. ROCm only. Read once at init.
+    use_slot_attn_gate: bool = false,
     /// Set by ssmLayerBatched in a slot pass with use_slot_early_ssm: its
     /// input projections, when they go early, count their blocks done
     /// (multi4BtokDispatch).
@@ -2291,6 +2343,16 @@ pub const ForwardCuda = struct {
     /// layers run each row's per-sequence work on its own slot.
     q4_rows: []const Q4Row = &.{},
     q4_row_views: []Q4RowViews = &.{},
+    /// A Qwen4 slot pass begun (slotPassBegin) whose layers from the first
+    /// that reads its tokens on the host are not recorded yet.
+    q4_open: ?Q4OpenPass = null,
+    /// A Qwen4 slot pass recorded to its end, whose tokens are being copied
+    /// to q4_tok_host (slotPassFinish waits for them).
+    q4_inflight: ?Q4PassInFlight = null,
+    /// Pinned landing for slot passes' tokens: two halves of q4_max_slots,
+    /// so a pass's copy never lands where the previous pass's still waits.
+    q4_tok_host: []u32 = &.{},
+    q4_tok_half: u1 = 0,
     // Chosen per single-slot request, independently of cached batch allocation.
     // Otherwise a 4K prefill silently enables packed-Q8/fused decode on the
     // next short request, changing its continuation after the slot is reset.
@@ -2439,6 +2501,9 @@ pub const ForwardCuda = struct {
         pipes.attention_split_dense_rows = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "attention_split_dense_q8kv_rows" else "attention_split_dense_rows");
         pipes.attention_split_combine_dense_rows = try init_guard.createPipeline(src.ptr, "attention_split_combine_dense_rows");
         pipes.naive_attention_rows = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "naive_attention_q8kv_rows" else "naive_attention_rows");
+        pipes.attention_split_combine_rows_gate = try init_guard.createPipeline(src.ptr, "attention_split_combine_rows_gate");
+        pipes.attention_split_combine_dense_rows_gate = try init_guard.createPipeline(src.ptr, "attention_split_combine_dense_rows_gate");
+        pipes.naive_attention_rows_gate = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "naive_attention_q8kv_rows_gate" else "naive_attention_rows_gate");
         // ZINC_COMBINE_AHEAD=0: the gated combine without its loads ahead
         // (the same output words either way). Read once, here at init.
         pipes.attention_split_combine_gate = try init_guard.createPipeline(src.ptr, if (envFlag("ZINC_COMBINE_AHEAD", true)) "attention_split_combine_gate_ahead" else "attention_split_combine_gate");
@@ -2897,6 +2962,8 @@ pub const ForwardCuda = struct {
         self.use_slot_early_ssm = self.use_slot_ssm_nt and envFlag("ZINC_SLOT_EARLY_SSM", true);
         self.use_slot_early_hc = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_EARLY_HC", true);
         self.use_slot_early_router = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_EARLY_ROUTER", true);
+        self.use_slot_pipeline = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_PIPELINE", true);
+        self.use_slot_attn_gate = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_ATTN_GATE", true);
         self.btok_tr = qwen4_cuda.btokTrOn();
         self.use_router_gu = is_rocm and !is_level_zero and envFlag("ZINC_ROUTER_GU", true);
         self.use_router_gu_down = self.use_router_gu and envFlag("ZINC_ROUTER_GU_DOWN", true);
@@ -3449,6 +3516,7 @@ pub const ForwardCuda = struct {
         buffer.freeHost(self.host_embed);
         if (self.host_rows.len != 0) buffer.freeHost(self.host_rows);
         if (self.host_tok_rows.len != 0) buffer.freeHost(self.host_tok_rows);
+        if (self.q4_tok_host.len != 0) buffer.freeHost(self.q4_tok_host);
         buffer.freeBuffer(&self.embed_tok_buf);
         buffer.freeHost(self.host_tok);
         if (self.host_preds.len != 0) buffer.freeHost(self.host_preds);
@@ -3617,6 +3685,98 @@ pub const ForwardCuda = struct {
         return true;
     }
 
+    fn q4DecodeRows(self: *ForwardCuda, tokens: []const u32, positions: []const u32, slots: []const u32, out: []u32) !void {
+        try self.q4PassBegin(.{ .host = tokens }, positions, slots);
+        try self.q4PassContinue(tokens);
+        try self.q4PassFinish(out);
+        if (logitsHashOn()) {
+            const d = self.d;
+            const s = self.q4_slots.?;
+            const b = &self.batch.?;
+            for (positions, slots, 0..) |pos, slot, r| {
+                var x = try buffer.aliasBuffer(&b.norm, r * d.n_embd * @sizeOf(f32), d.n_embd * @sizeOf(f32));
+                defer buffer.freeBuffer(&x);
+                var scores = try buffer.aliasBuffer(&s.logits, r * d.vocab * @sizeOf(f32), d.vocab * @sizeOf(f32));
+                defer buffer.freeBuffer(&scores);
+                self.logLogitsHash(&x, &scores, pos, slot, @intCast(positions.len), out[r]);
+            }
+        }
+    }
+
+    /// Whether the serving worker may overlap Qwen4 slot passes of `B` rows
+    /// (use_slot_pipeline): record a pass before it publishes the previous
+    /// pass's tokens, and the next pass's first layers before it waits for
+    /// them, gathering their embeddings from the previous pass's device
+    /// tokens. Each pass records the launches a pass run to its end records,
+    /// so every row's arithmetic is unchanged. It needs the lightweight
+    /// command path (no completion event to drain per command) and the
+    /// device embedding gather, and is off while ZINC_LOGITS_HASH reads a
+    /// finished pass's scratch.
+    pub fn slotPipelineOk(self: *ForwardCuda, B: u32) bool {
+        const s = self.q4_slots orelse return false;
+        if (!self.use_slot_pipeline or !s.batched or self.q4 == null) return false;
+        if (B < 2 or B > @min(s.n, q4_max_slots) or self.capturing) return false;
+        if (!self.lightweight_rocm_commands or logitsHashOn()) return false;
+        return self.embedRowsGather() != null;
+    }
+
+    /// Begin one Qwen4 slot pass over rows (positions[i], slots[i]): record
+    /// it up to the first layer that reads the tokens on the host. With
+    /// `.previous` the embeddings gather the tokens the pass already
+    /// recorded writes on the device (slotPassFinish has not run for it
+    /// yet), which must cover the same slots in the same order. Then
+    /// slotPassFinish for that earlier pass, slotPassContinue for this one
+    /// with the same tokens on the host, and slotPassFinish.
+    pub fn slotPassBegin(self: *ForwardCuda, src: SlotPassTokens, positions: []const u32, slots: []const u32) !void {
+        const s = self.q4_slots orelse return error.SlotStateNotAllocated;
+        if (self.q4 == null or !s.batched) return error.SlotStateNotAllocated;
+        if (positions.len != slots.len or positions.len < 2 or positions.len > q4_max_slots) return error.InvalidSlotCapacity;
+        for (slots, 0..) |slot, i| {
+            if (slot >= s.n) return error.SlotStateNotAllocated;
+            for (slots[0..i]) |prev| if (prev == slot) return error.InvalidSlotCapacity;
+        }
+        switch (src) {
+            .host => |tokens| if (tokens.len != positions.len) return error.InvalidSlotCapacity,
+            .previous => {},
+        }
+        try self.settleSsmRollback();
+        // As decodeBatch: a row at a position its slot's checkpoint holds
+        // overwrites that prefix.
+        for (positions, slots) |pos, slot| if (s.prompt_caches[slot]) |*cache| {
+            if (pos < cache.tokens.len) cache.valid = false;
+        };
+        try self.q4PassBegin(src, positions, slots);
+    }
+
+    /// Record the rest of the pass slotPassBegin began, now that its tokens
+    /// are on the host: from PLE's layer to the head, then copy the
+    /// pass's tokens out. Every pass before it must be finished.
+    pub fn slotPassContinue(self: *ForwardCuda, tokens: []const u32) !void {
+        return self.q4PassContinue(tokens);
+    }
+
+    /// Wait for the recorded pass's tokens and copy them to `out`.
+    pub fn slotPassFinish(self: *ForwardCuda, out: []u32) !void {
+        return self.q4PassFinish(out);
+    }
+
+    /// Drop any slot pass begun or in flight after an error: wait for the
+    /// stream, so nothing recorded still runs, and restore the policy an
+    /// open pass replaced. The rows' state is then undefined; their
+    /// requests must fail.
+    pub fn slotPassAbort(self: *ForwardCuda) void {
+        if (self.q4_open != null) self.q4PassClose();
+        if (self.q4_inflight) |*f| {
+            if (f.done) |*done| done.wait();
+            self.q4_inflight = null;
+        }
+        if (command.beginCommand(self.ctx)) |fence_| {
+            var fence = fence_;
+            fence.commitAndWait();
+        } else |_| {}
+        self.drainPending();
+    }
+
     /// Decode one token for each of 2 to 8 Qwen4 slots in one pass. The
     /// weight work (every projection, the hyper-connection mixes, MoE and the
     /// LM head) runs once over all rows with the kernels MTP's verify uses.
@@ -3639,106 +3799,199 @@ pub const ForwardCuda = struct {
     /// `selectQ4Slot` therefore cannot change a dispatch already recorded.
     /// Graph capture would also fix pointers at record time; this pass
     /// never captures.
-    fn q4DecodeRows(self: *ForwardCuda, tokens: []const u32, positions: []const u32, slots: []const u32, out: []u32) !void {
+    ///
+    /// The pass records in two parts. q4PassBegin records the embeddings and
+    /// the layers before the first that reads the tokens on the host (PLE's
+    /// n-gram rows come from the host table), q4PassContinue the rest and
+    /// the head, and q4PassFinish waits for the tokens. Run back to back
+    /// they record what one call did; the serving worker records a pass's
+    /// first part while the previous pass still runs (slotPipelineOk).
+    fn q4PassBegin(self: *ForwardCuda, src: SlotPassTokens, positions: []const u32, slots: []const u32) !void {
         const d = self.d;
         const ctx = self.ctx;
-        const B: u32 = @intCast(tokens.len);
-        std.debug.assert(B >= 2 and B <= q4_max_slots and !self.capturing);
+        const B: u32 = @intCast(positions.len);
+        std.debug.assert(B >= 2 and B <= q4_max_slots and !self.capturing and slots.len == B);
+        if (self.q4_open != null) return error.SlotPassOpen;
         const s = self.q4_slots.?;
         const st = &self.q4.?;
-        var rows: [q4_max_slots]Q4Row = undefined;
-        for (rows[0..B], positions, slots) |*row, pos, slot| {
+        const gather: ?EmbedGather = switch (src) {
+            .host => null,
+            .previous => blk: {
+                // The previous pass's tokens sit on the device in its row
+                // order, so this pass must decode the same slots in order,
+                // and its scratch must already fit (nothing may be freed
+                // while that pass runs).
+                const prev = if (self.q4_inflight) |*f| f else return error.SlotPassNotRunning;
+                if (prev.B != B or !std.mem.eql(u32, prev.slots[0..B], slots)) return error.SlotPassRowsChanged;
+                const bb = if (self.batch) |*bb| bb else return error.SlotPassRowsChanged;
+                const sc = if (st.batch) |*sc| sc else return error.SlotPassRowsChanged;
+                if (bb.t_cap < B or sc.cap < B) return error.SlotPassRowsChanged;
+                break :blk self.embedRowsGather() orelse return error.SlotPipelineUnavailable;
+            },
+        };
+        var pass: Q4OpenPass = .{
+            .B = B,
+            .resume_layer = if (st.ple) |p| p.layer else d.n_layers,
+            .moe_batched = qwenMoeBatchedOn(),
+            .saved_spec = self.use_spec_btok,
+            .saved_fuse = self.hc_tok_fuse,
+            .saved_tc = self.use_tc_experts,
+            .saved_tc_forced = self.tc_experts_forced,
+            .saved_tc_min_t = self.moe_tc_min_t,
+        };
+        for (pass.rows[0..B], positions, slots) |*row, pos, slot| {
             if (pos >= s.ctx) return error.ContextOverflow;
             row.* = .{ .slot = slot, .pos = pos };
         }
-        const saved_spec = self.use_spec_btok;
-        defer self.use_spec_btok = saved_spec;
-        self.use_spec_btok = true;
-        // A block combine runs in the next mixer's launch, as a verify's does
-        // (qwen4_hc_norm_down_up_tok<B>): the same words as the four
-        // launches. ZINC_SLOT_HC_FUSE=0 keeps them.
-        const saved_fuse = self.hc_tok_fuse;
-        defer self.hc_tok_fuse = saved_fuse;
-        self.hc_tok_fuse = self.use_hc_norm_down_up_tok and self.use_slot_hc_fuse;
 
         const b = try self.ensureBatch(B);
-        try self.uploadEmbeddings(tokens, &b.hidden, .synced);
         const sc = try st.batchScratch(ctx, B);
         // The views alias b and sc. Nothing later in the pass grows either
         // (only MTP's paths ask ensureBatch for more rows, and slots run
         // without MTP), so they stay valid until the pass ends.
         std.debug.assert(b.t_cap >= B and sc.cap >= B);
-        var views: [q4_max_slots]Q4RowViews = @splat(.{});
-        defer for (&views) |*v| v.deinit();
-        for (views[0..B], 0..) |*v, r| v.* = try Q4RowViews.init(b, sc, @intCast(r), d, st);
-        self.q4_rows = rows[0..B];
-        self.q4_row_views = views[0..B];
-        defer {
-            self.q4_rows = &.{};
-            self.q4_row_views = &.{};
-            // A slot pass's last producer may have had no consumer.
-            self.chain_live = null;
-        }
+        // The views move into q4_open below; until then they are released here.
+        var moved = false;
+        errdefer if (!moved) for (&pass.views) |*v| v.deinit();
+        for (pass.views[0..B], 0..) |*v, r| v.* = try Q4RowViews.init(b, sc, @intCast(r), d, st);
 
+        // From here the pass owns the views and the policy fields;
+        // q4PassClose restores them (and on an error below, before returning).
+        self.q4_open = pass;
+        moved = true;
+        errdefer self.q4PassClose();
+        const open = &self.q4_open.?;
+        self.q4_rows = open.rows[0..B];
+        self.q4_row_views = open.views[0..B];
+        self.use_spec_btok = true;
+        // A block combine runs in the next mixer's launch, as a verify's does
+        // (qwen4_hc_norm_down_up_tok<B>): the same words as the four
+        // launches. ZINC_SLOT_HC_FUSE=0 keeps them.
+        self.hc_tok_fuse = self.use_hc_norm_down_up_tok and self.use_slot_hc_fuse;
         // Prefill's MoE policy, so the experts run the kernels verify uses
         // whatever ran last. Only the batched MoE path reads these fields
-        // (solo decode does not), and prefill sets the same values; restore
-        // them anyway so the pass leaves no policy behind.
-        const saved_tc = self.use_tc_experts;
-        const saved_tc_forced = self.tc_experts_forced;
-        const saved_tc_min_t = self.moe_tc_min_t;
-        defer {
-            self.use_tc_experts = saved_tc;
-            self.tc_experts_forced = saved_tc_forced;
-            self.moe_tc_min_t = saved_tc_min_t;
-        }
+        // (solo decode does not), and prefill sets the same values; the pass
+        // restores them anyway so it leaves no policy behind.
         self.use_tc_experts = moeTcDefaultOn();
         self.tc_experts_forced = moeTcForced();
         if (is_rocm) self.moe_tc_min_t = 16;
+
+        switch (src) {
+            .host => |tokens| try self.uploadEmbeddings(tokens, &b.hidden, .synced),
+            .previous => {
+                const push = EmbedPush{ .K = d.n_embd, .vocab = d.vocab };
+                var cmd = try command.beginCommand(ctx);
+                cmd.dispatch(gather.?.pipe, .{ d.n_embd / 256, B, 1 }, .{ 256, 1, 1 }, &.{ gather.?.weight, &s.argmax, &b.hidden }, &push, @sizeOf(EmbedPush), 0);
+                self.submit(cmd);
+            },
+        }
         var cmd = try command.beginCommand(ctx);
         st.initDispatch(&cmd, sc, B, &b.hidden);
         self.submit(cmd);
-        const moe_batched = qwenMoeBatchedOn();
         var L: u32 = 0;
-        while (L < d.n_layers) : (L += 1) {
-            if (st.isPleLayer(L)) try self.pleQ4Rows(tokens, sc);
-            if (self.layer_is_attn[L]) {
-                try self.attentionLayerBatched(L, B, b, 0);
-            } else {
-                try self.ssmLayerBatched(L, B, b);
-            }
-            if (d.n_experts == 0) {
-                try self.ffnBlockBatched(L, B, b);
-            } else if (moe_batched and self.moeBatchedSupported(L)) {
-                try self.moeFfnBlockBatched(L, B, b);
-            } else {
-                // Decode's per-token MoE block on each row. `row` is a
-                // non-owning view of b.hidden, so freeing it releases only
-                // the view's wrapper, after its dispatches were recorded;
-                // self.hidden is restored before that, on every exit.
-                const saved_hidden = self.hidden;
-                for (0..B) |r| {
-                    var row = try buffer.aliasBuffer(&b.hidden, r * d.n_embd * @sizeOf(f32), d.n_embd * @sizeOf(f32));
-                    std.debug.assert(!row.owns_handle);
-                    defer buffer.freeBuffer(&row);
-                    self.hidden = row;
-                    defer self.hidden = saved_hidden;
-                    try self.moeFfnBlock(L);
-                }
-            }
-        }
-        cmd = try command.beginCommand(ctx);
+        while (L < open.resume_layer) : (L += 1) try self.q4PassLayer(L, null, b, sc);
+    }
+
+    /// The pass's layers from resume_layer on and its head (q4PassBegin).
+    /// `tokens` are its input tokens on the host, row for row.
+    fn q4PassContinue(self: *ForwardCuda, tokens: []const u32) !void {
+        const open = if (self.q4_open) |*o| o else return error.SlotPassNotBegun;
+        defer self.q4PassClose();
+        // PLE's staging and the token copy's landing are reused per pass:
+        // the previous pass must be finished.
+        if (self.q4_inflight != null) return error.SlotPassRunning;
+        const d = self.d;
+        const ctx = self.ctx;
+        const B = open.B;
+        if (tokens.len != B) return error.InvalidSlotCapacity;
+        const s = self.q4_slots.?;
+        const st = &self.q4.?;
+        const b = &self.batch.?;
+        const sc = &st.batch.?;
+        var L = open.resume_layer;
+        while (L < d.n_layers) : (L += 1) try self.q4PassLayer(L, tokens, b, sc);
+        var cmd = try command.beginCommand(ctx);
         st.mixDispatch(self, &cmd, sc, B, 0, .head, &b.norm, &b.hidden);
         self.lmQ4ArgmaxDispatch(&cmd, &b.norm, &s.logits, B, d.vocab, &s.argmax);
-        cmd.commitAndWait();
-        self.drainPending();
-        buffer.download(ctx, &s.argmax, std.mem.sliceAsBytes(out[0..B]));
+        self.submit(cmd);
+        if (self.q4_tok_host.len == 0) self.q4_tok_host = try buffer.allocHost(u32, 2 * q4_max_slots);
+        const half = self.q4_tok_half;
+        self.q4_tok_half +%= 1;
+        buffer.downloadAsync(ctx, &s.argmax, std.mem.sliceAsBytes(self.q4_tok_host[@as(usize, half) * q4_max_slots ..][0..B]));
+        var inflight: Q4PassInFlight = .{ .done = null, .B = B, .half = half };
+        for (inflight.slots[0..B], open.rows[0..B]) |*slot, row| slot.* = row.slot;
+        if (command.beginCommand(ctx)) |done_| {
+            var done = done_;
+            done.commitAsync();
+            inflight.done = done;
+        } else |_| {
+            // No event to wait on: wait for the stream now instead.
+            var fence = try command.beginCommand(ctx);
+            fence.commitAndWait();
+        }
+        self.q4_inflight = inflight;
+    }
+
+    /// Wait for the recorded pass's tokens and copy them to `out`.
+    fn q4PassFinish(self: *ForwardCuda, out: []u32) !void {
+        var f = self.q4_inflight orelse return error.SlotPassNotRunning;
+        self.q4_inflight = null;
+        if (out.len != f.B) return error.InvalidSlotCapacity;
+        if (f.done) |*done| done.wait();
+        // A pass begun since then still records into the pending list.
+        if (self.q4_open == null) self.drainPending();
+        @memcpy(out, self.q4_tok_host[@as(usize, f.half) * q4_max_slots ..][0..f.B]);
         try self.checkExecution();
-        if (logitsHashOn()) for (rows[0..B], views[0..B], 0..) |row, *v, r| {
-            var scores = try buffer.aliasBuffer(&s.logits, r * d.vocab * @sizeOf(f32), d.vocab * @sizeOf(f32));
-            defer buffer.freeBuffer(&scores);
-            self.logLogitsHash(&v.norm, &scores, row.pos, row.slot, B, out[r]);
-        };
+    }
+
+    /// End the open pass's recording: restore the policy it replaced and
+    /// release its row views (their dispatches are recorded).
+    fn q4PassClose(self: *ForwardCuda) void {
+        const open = if (self.q4_open) |*o| o else return;
+        self.use_spec_btok = open.saved_spec;
+        self.hc_tok_fuse = open.saved_fuse;
+        self.use_tc_experts = open.saved_tc;
+        self.tc_experts_forced = open.saved_tc_forced;
+        self.moe_tc_min_t = open.saved_tc_min_t;
+        for (&open.views) |*v| v.deinit();
+        self.q4_rows = &.{};
+        self.q4_row_views = &.{};
+        // A slot pass's last producer may have had no consumer.
+        self.chain_live = null;
+        self.q4_open = null;
+    }
+
+    /// One layer of the open slot pass. `tokens` (host) only for PLE's layer.
+    fn q4PassLayer(self: *ForwardCuda, L: u32, tokens: ?[]const u32, b: *BatchScratch, sc: *qwen4_cuda.Scratch) !void {
+        const d = self.d;
+        const st = &self.q4.?;
+        const open = &self.q4_open.?;
+        const B = open.B;
+        if (st.isPleLayer(L)) try self.pleQ4Rows(tokens.?, sc);
+        if (self.layer_is_attn[L]) {
+            try self.attentionLayerBatched(L, B, b, 0);
+        } else {
+            try self.ssmLayerBatched(L, B, b);
+        }
+        if (d.n_experts == 0) {
+            try self.ffnBlockBatched(L, B, b);
+        } else if (open.moe_batched and self.moeBatchedSupported(L)) {
+            try self.moeFfnBlockBatched(L, B, b);
+        } else {
+            // Decode's per-token MoE block on each row. `row` is a
+            // non-owning view of b.hidden, so freeing it releases only
+            // the view's wrapper, after its dispatches were recorded;
+            // self.hidden is restored before that, on every exit.
+            const saved_hidden = self.hidden;
+            for (0..B) |r| {
+                var row = try buffer.aliasBuffer(&b.hidden, r * d.n_embd * @sizeOf(f32), d.n_embd * @sizeOf(f32));
+                std.debug.assert(!row.owns_handle);
+                defer buffer.freeBuffer(&row);
+                self.hidden = row;
+                defer self.hidden = saved_hidden;
+                try self.moeFfnBlock(L);
+            }
+        }
     }
 
     /// PLE for the slot rows: each row's token joins its own slot's history
@@ -6248,16 +6501,24 @@ pub const ForwardCuda = struct {
             // decode's, at its own position on its own slot.
             std.debug.assert(!kv_only and T == self.q4_rows.len);
             const front = self.q4RowsFrontend(&cmd, L, b, &wqn.gpu_buffer, &wkn.gpu_buffer);
-            var taken = self.q4RowsAttention(&cmd, L, b, &wqn.gpu_buffer, &wkn.gpu_buffer, front);
-            if (front) taken |= self.q4RowsDense(&cmd, L, b, taken);
+            // Every row's attention gates its own output in its last launch
+            // (use_slot_attn_gate), so no sigmoid_mul over the rows follows.
+            const gate: ?*const CudaBuffer = if (self.use_slot_attn_gate) &b.attn_gate else null;
+            var taken = self.q4RowsAttention(&cmd, L, b, &wqn.gpu_buffer, &wkn.gpu_buffer, front, gate);
+            if (front) taken |= self.q4RowsDense(&cmd, L, b, taken, gate);
             for (self.q4_rows, self.q4_row_views, 0..) |row, *v, r| {
                 if (taken & (@as(u32, 1) << @intCast(r)) != 0) continue;
                 self.selectQ4Slot(row.slot);
                 v.swapDecodeScratch(self);
-                _ = self.attentionDecodeCore(&cmd, L, row.pos, &wqn.gpu_buffer, &wkn.gpu_buffer, !front, null, null);
+                // gate_buf and attn_out_buf are this row's views here.
+                const gated = self.attentionDecodeCore(&cmd, L, row.pos, &wqn.gpu_buffer, &wkn.gpu_buffer, !front, if (gate != null) &self.gate_buf else null, null);
+                if (gate != null and !gated) {
+                    const sm = SigmoidMulPush{ .N = d.q_dim };
+                    cmd.dispatch(&self.pipes.sigmoid_mul, .{ ceilDiv(d.q_dim, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &self.attn_out_buf, &self.gate_buf, &self.attn_out_buf }, &sm, @sizeOf(SigmoidMulPush), 0);
+                }
                 v.swapDecodeScratch(self);
             }
-            self.attentionLayerBatchedOut(&cmd, wo, T, b, false);
+            self.attentionLayerBatchedOut(&cmd, wo, T, b, gate != null);
             return;
         }
         // Qwen4 QSA: index these tokens' keys and select blocks for the
@@ -9691,7 +9952,7 @@ pub const ForwardCuda = struct {
         return true;
     }
 
-    fn q4RowsAttention(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, b: *BatchScratch, wqn: *const CudaBuffer, wkn: *const CudaBuffer, front_done: bool) u32 {
+    fn q4RowsAttention(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, b: *BatchScratch, wqn: *const CudaBuffer, wkn: *const CudaBuffer, front_done: bool, gate: ?*const CudaBuffer) u32 {
         const d = self.d;
         const s = self.q4_slots.?;
         const st = &self.q4.?;
@@ -9734,7 +9995,11 @@ pub const ForwardCuda = struct {
             .t = t,
         };
         cmd.dispatch(&self.pipes.attention_split_list_rows, .{ d.n_kv_head, splits, t.n }, .{ 256, 1, 1 }, &.{ &b.q, &s.kv_k[L], &s.kv_v[L], &qsa.list, &s.attn_rows }, &sp, @sizeOf(AttnSplitRowsPush), 0);
-        cmd.dispatch(&self.pipes.attention_split_combine_rows, .{ d.n_head, t.n, 1 }, .{ 256, 1, 1 }, &.{ &s.attn_rows, &self.sinks, &b.attn_out }, &sp, @sizeOf(AttnSplitRowsPush), 0);
+        if (gate) |g| {
+            cmd.dispatch(&self.pipes.attention_split_combine_rows_gate, .{ d.n_head, t.n, 1 }, .{ 256, 1, 1 }, &.{ &s.attn_rows, &self.sinks, g, &b.attn_out }, &sp, @sizeOf(AttnSplitRowsPush), 0);
+        } else {
+            cmd.dispatch(&self.pipes.attention_split_combine_rows, .{ d.n_head, t.n, 1 }, .{ 256, 1, 1 }, &.{ &s.attn_rows, &self.sinks, &b.attn_out }, &sp, @sizeOf(AttnSplitRowsPush), 0);
+        }
         return taken;
     }
 
@@ -9751,7 +10016,7 @@ pub const ForwardCuda = struct {
     /// run for every row (q4RowsFrontend). Returns the rows it took: each
     /// slot's first row (a later row on the slot would read keys the one-row
     /// path writes after these launches).
-    fn q4RowsDense(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, b: *BatchScratch, taken_before: u32) u32 {
+    fn q4RowsDense(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, b: *BatchScratch, taken_before: u32, gate: ?*const CudaBuffer) u32 {
         const d = self.d;
         const s = self.q4_slots.?;
         const st = &self.q4.?;
@@ -9800,7 +10065,11 @@ pub const ForwardCuda = struct {
                 .t = split,
             };
             cmd.dispatch(&self.pipes.attention_split_dense_rows, .{ d.n_kv_head, stride, split.n }, .{ 256, 1, 1 }, &.{ &b.q, &s.kv_k[L], &s.kv_v[L], &s.attn_rows }, &sp, @sizeOf(AttnSplitRowsPush), 0);
-            cmd.dispatch(&self.pipes.attention_split_combine_dense_rows, .{ d.n_head, split.n, 1 }, .{ 256, 1, 1 }, &.{ &s.attn_rows, &self.sinks, &b.attn_out }, &sp, @sizeOf(AttnSplitRowsPush), 0);
+            if (gate) |g| {
+                cmd.dispatch(&self.pipes.attention_split_combine_dense_rows_gate, .{ d.n_head, split.n, 1 }, .{ 256, 1, 1 }, &.{ &s.attn_rows, &self.sinks, g, &b.attn_out }, &sp, @sizeOf(AttnSplitRowsPush), 0);
+            } else {
+                cmd.dispatch(&self.pipes.attention_split_combine_dense_rows, .{ d.n_head, split.n, 1 }, .{ 256, 1, 1 }, &.{ &s.attn_rows, &self.sinks, &b.attn_out }, &sp, @sizeOf(AttnSplitRowsPush), 0);
+            }
         }
         if (naive.n != 0) {
             const np = AttnRowsPush{
@@ -9808,7 +10077,11 @@ pub const ForwardCuda = struct {
                 .kv_stride = @intCast(kv_stride),
                 .t = naive,
             };
-            cmd.dispatch(&self.pipes.naive_attention_rows, .{ d.n_head, naive.n, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &s.kv_k[L], &s.kv_v[L], &self.sinks, &b.attn_out }, &np, @sizeOf(AttnRowsPush), most * 4);
+            if (gate) |g| {
+                cmd.dispatch(&self.pipes.naive_attention_rows_gate, .{ d.n_head, naive.n, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &s.kv_k[L], &s.kv_v[L], &self.sinks, g, &b.attn_out }, &np, @sizeOf(AttnRowsPush), most * 4);
+            } else {
+                cmd.dispatch(&self.pipes.naive_attention_rows, .{ d.n_head, naive.n, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &s.kv_k[L], &s.kv_v[L], &self.sinks, &b.attn_out }, &np, @sizeOf(AttnRowsPush), most * 4);
+            }
         }
         var taken: u32 = 0;
         for (all.row[0..all.n]) |r| taken |= @as(u32, 1) << @intCast(r);

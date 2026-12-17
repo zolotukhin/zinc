@@ -198,6 +198,7 @@ comptime {
     _ = @import("compute/candidate_sampler.zig");
     _ = @import("server/http.zig");
     _ = @import("server/runtime.zig");
+    _ = @import("server/slot_pipeline.zig");
     if (builtin.is_test) {
         _ = @import("server/mtp_policy_test.zig");
         _ = accelerator_catalog;
