@@ -6,6 +6,7 @@
 //! @section CUDA Runtime
 const std = @import("std");
 const shim = @import("c.zig").shim;
+const command = @import("command.zig");
 const log = std.log.scoped(.cuda_buffer);
 
 /// Set once a prefill weight cache refuses an insert for lack of device
@@ -112,6 +113,7 @@ pub fn freeBuffer(buf: *CudaBuffer) void {
 /// @param buf  Destination device buffer; must be at least `data.len` bytes.
 /// @param data Source slice on the host.
 pub fn upload(ctx: ?*shim.CudaCtx, buf: *const CudaBuffer, data: []const u8) void {
+    command.dispatch_seq +%= 1; // a stream operation between two launches
     shim.cuda_upload(ctx, buf.handle, @ptrCast(data.ptr), data.len);
 }
 
@@ -126,6 +128,7 @@ pub fn download(ctx: ?*shim.CudaCtx, buf: *const CudaBuffer, dst: []u8) void {
 /// Async host→device copy (no stream sync). Capturable into a CUDA graph; the
 /// host side must be pinned (see `allocHost`). @see download(Async) for D2H.
 pub fn uploadAsync(ctx: ?*shim.CudaCtx, buf: *const CudaBuffer, data: []const u8) void {
+    command.dispatch_seq +%= 1; // a stream operation between two launches
     shim.cuda_upload_async(ctx, buf.handle, @ptrCast(data.ptr), data.len);
 }
 

@@ -42,6 +42,9 @@ const UpMixPush = extern struct { n: u32, hc: u32, rank: u32, stride: u32, wtype
 const DownUpPush = extern struct { d: MatvecPush, u: UpMixPush, p_blocks: u32, ticket_base: u32, done_target: u32, signal: u32 };
 /// Byte-matches `Qwen4NormDownUpPush` in kernels.cu.
 const NormDownUpPush = extern struct { c: HcPush, d: MatvecPush, u: UpMixPush, p_blocks: u32, ticket_base: u32, norm_target: u32, done_target: u32, signal: u32 };
+/// Byte-matches `Qwen4NormDownUpXPush` in kernels.cu: a slot pass's B-row
+/// launch gone early beside its block output's producer (fusedNormDownUpTok).
+const NormDownUpXPush = extern struct { p: NormDownUpPush, x_target: u32 };
 /// A combine that combineDispatch left for the next mixer's launch
 /// (qwen4_hc_norm_down_up_*): the block output, the combine's push (the
 /// inject values' stride), the mixer whose norm it applies, its token rows
@@ -169,6 +172,10 @@ const Pipes = struct {
     /// of a multi-slot decode pass).
     hc_norm_down_up_tok_q8: [norm_down_up_tok_max - 1]CudaPipeline,
     hc_norm_down_up_tok_bf16: [norm_down_up_tok_max - 1]CudaPipeline,
+    /// The same launched early in a slot pass (_xw: every block first waits
+    /// for the launch that wrote the block output).
+    hc_norm_down_up_tok_q8_xw: [norm_down_up_tok_max - 1]CudaPipeline,
+    hc_norm_down_up_tok_bf16_xw: [norm_down_up_tok_max - 1]CudaPipeline,
     hc_combine_norm: CudaPipeline,
     qsa_store: CudaPipeline,
     qsa_pool: CudaPipeline,
@@ -554,6 +561,16 @@ pub const State = struct {
             .hc_norm_down_up_tok_bf16 = blk: {
                 var tok: [norm_down_up_tok_max - 1]CudaPipeline = undefined;
                 inline for (.{ "2", "3", "4", "5", "6", "7", "8" }, 0..) |suf, i| tok[i] = try guard.createPipeline(src, "qwen4_hc_norm_down_up_tok" ++ suf ++ "_bf16");
+                break :blk tok;
+            },
+            .hc_norm_down_up_tok_q8_xw = blk: {
+                var tok: [norm_down_up_tok_max - 1]CudaPipeline = undefined;
+                inline for (.{ "2", "3", "4", "5", "6", "7", "8" }, 0..) |suf, i| tok[i] = try guard.createPipeline(src, "qwen4_hc_norm_down_up_tok" ++ suf ++ "_q8_xw");
+                break :blk tok;
+            },
+            .hc_norm_down_up_tok_bf16_xw = blk: {
+                var tok: [norm_down_up_tok_max - 1]CudaPipeline = undefined;
+                inline for (.{ "2", "3", "4", "5", "6", "7", "8" }, 0..) |suf, i| tok[i] = try guard.createPipeline(src, "qwen4_hc_norm_down_up_tok" ++ suf ++ "_bf16_xw");
                 break :blk tok;
             },
             .hc_combine_norm = try guard.createPipeline(src, "qwen4_hc_combine_norm"),
@@ -1378,8 +1395,8 @@ pub const State = struct {
     /// count themselves done once they have written `out`, and the next
     /// dispatch on `cmd` may wait for them (ForwardCuda.chain_live).
     fn liveUpMix(self: *const State, fwd: anytype, cmd: *command.CudaCommand, out: *const CudaBuffer) void {
-        _ = fwd.chainTarget(ceilDiv(self.n, 8));
-        fwd.chain_live = .{ .cmd = @ptrCast(cmd.handle), .count = cmd.dispatch_count, .out = out };
+        const target = fwd.chainTarget(ceilDiv(self.n, 8));
+        fwd.chain_live = .{ .cmd = @ptrCast(cmd.handle), .count = cmd.dispatch_count, .out = out, .seq = command.dispatch_seq, .target = target };
     }
 
     /// A B-row mixer's pending combine and norm, its down projection and its
@@ -1403,8 +1420,15 @@ pub const State = struct {
         const grid = 4 * T + p_blocks + ceilDiv(self.n, 8);
         const wtype: u32 = if (tensors.up.info.type_ == .bf16) 1 else 0;
         // As fusedDownUp: a token mixer's input projections may launch
-        // beside it (ForwardCuda.multi4BtokDispatch).
-        const signal = mixer == .attn and fwd.use_early_in_proj;
+        // beside it (ForwardCuda.multi4BtokDispatch). In a slot pass the
+        // FFN's router may too (ForwardCuda.routerTopkDispatch).
+        const signal = (mixer == .attn and fwd.use_early_in_proj) or (mixer == .ffn and fwd.slotEarlyRouter(T));
+        // In a slot pass the launch itself may go early beside the launch
+        // that wrote the block output (the out projection or the experts'
+        // down), recorded just before it: every block waits for that one's
+        // blocks before it draws its ticket (x_wait in kernels.cu). Taken
+        // before this launch's own counts, which follow it.
+        const x_target: ?u32 = if (fwd.slotEarlyHc(T)) fwd.chainLiveNext(p.hidden) else null;
         const push = NormDownUpPush{
             .c = p.push,
             .d = .{ .M = stride, .K = hn, .acc_mode = fwd.spec_acc_mode },
@@ -1415,8 +1439,15 @@ pub const State = struct {
             .done_target = fwd.chainTarget(p_blocks),
             .signal = @intFromBool(signal),
         };
-        const pipe = if (q8) &self.pipes.hc_norm_down_up_tok_q8[T - 2] else &self.pipes.hc_norm_down_up_tok_bf16[T - 2];
-        cmd.dispatch(pipe, .{ grid, 1, 1 }, .{ 256, 1, 1 }, &.{ &sc.res, p.hidden, &sc.lo, &tensors.norm.gpu_buffer, &sc.xn, p.half orelse &sc.xn, &tensors.down.gpu_buffer, &tensors.up.gpu_buffer, out, acc, &fwd.chain_buf }, &push, @sizeOf(NormDownUpPush), 0);
+        const bufs = [_]*const CudaBuffer{ &sc.res, p.hidden, &sc.lo, &tensors.norm.gpu_buffer, &sc.xn, p.half orelse &sc.xn, &tensors.down.gpu_buffer, &tensors.up.gpu_buffer, out, acc, &fwd.chain_buf };
+        if (x_target) |target| {
+            const xp = NormDownUpXPush{ .p = push, .x_target = target };
+            const pipe = if (q8) &self.pipes.hc_norm_down_up_tok_q8_xw[T - 2] else &self.pipes.hc_norm_down_up_tok_bf16_xw[T - 2];
+            cmd.dispatchUnordered(pipe, .{ grid, 1, 1 }, .{ 256, 1, 1 }, &bufs, &xp, @sizeOf(NormDownUpXPush), 0);
+        } else {
+            const pipe = if (q8) &self.pipes.hc_norm_down_up_tok_q8[T - 2] else &self.pipes.hc_norm_down_up_tok_bf16[T - 2];
+            cmd.dispatch(pipe, .{ grid, 1, 1 }, .{ 256, 1, 1 }, &bufs, &push, @sizeOf(NormDownUpPush), 0);
+        }
         if (signal) self.liveUpMix(fwd, cmd, out);
         return true;
     }
