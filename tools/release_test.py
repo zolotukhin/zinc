@@ -1523,7 +1523,9 @@ class ReleaseTest(unittest.TestCase):
     def test_lifecycle_evidence_is_required_and_recomputed_during_certification(self):
         directory, reports = self.candidate()
         self.aggregate(directory, reports)
-        path = reports / "rocm-rdna4.json"
+        # The Intel role qualifies two models, so its soak includes a resident
+        # model switch; the ROCm role now qualifies one and has none to omit.
+        path = reports / "vulkan-intel-xe2.json"
         original = read_json(path)
         for fault in ["missing", "failed", "partial", "memory", "handles", "wrong_model", "wrong_binary", "changed_settings", "no_swap", "no_reference"]:
             report = json.loads(json.dumps(original))
@@ -1546,8 +1548,12 @@ class ReleaseTest(unittest.TestCase):
         # The live 0.5.0 policy has no probe (see LiveReleaseScopeTest); the
         # gate must still bind one to the candidate when a policy names it.
         data = read_json(release_lib.POLICY_PATH)
+        # A probe replaces one resident model with another, so give the
+        # one-model ROCm role a second pinned model for this check.
+        profile = next(p for p in data["gpu_profiles"] if p["id"] == "rocm-rdna4")
+        profile["models"] = ["qwen3-0.6b-q8-0", *profile["models"]]
         data["allocation_failure_probes"] = {"rocm-rdna4": [
-            {"initial_model": "qwen35-9b-q4k-m", "replacement_model": "qwen38-27b-q4k-m", "context": 262144}]}
+            {"initial_model": "qwen3-0.6b-q8-0", "replacement_model": "qwen38-27b-q4k-m", "context": 262144}]}
         policy_path = self.root / "probe-targets.json"
         write_json(policy_path, data)
         scope = patch.object(release_lib, "POLICY_PATH", policy_path)

@@ -179,7 +179,7 @@ replaces only a passing model's rows and preserves its complete old record and
 caution in measurement history.
 
 The [Intel Arc protocol](INTEL_PERFORMANCE.md) extends these correctness and
-matched-server checks to the six Intel benchmark models (four of them gate
+matched-server checks to the four Intel benchmark models (two of them gate
 releases), with streaming
 first-content latency, startup, and process/GPU memory evidence. Both model
 inference engines use the Intel GPU; there is no CPU-only inference baseline.

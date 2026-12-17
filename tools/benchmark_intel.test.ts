@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import policy from '../config/release/targets.json' with { type: 'json' };
 import { intelModelIds, intelWorkloads } from './intel_workloads.mjs';
+import { RETIRED_BENCHMARK_MODEL_IDS } from './performance_suite.mjs';
 
 test('Intel matrix covers the qualified Intel catalog using the four canonical workloads', () => {
   // Compile the actual data: source formatting and nonliteral IDs must not
@@ -13,9 +14,11 @@ test('Intel matrix covers the qualified Intel catalog using the four canonical w
   });
   expect(exported.status, exported.stderr).toBe(0);
   const entries: { id: string; tested_profiles: string[] }[] = JSON.parse(exported.stdout);
+  // Retired benchmark models stay Intel-tested in the catalog but are not benchmarked.
   const catalogIds = entries
     .filter((entry) => entry.tested_profiles.includes('intel-arc'))
-    .map((entry) => entry.id);
+    .map((entry) => entry.id)
+    .filter((id) => !RETIRED_BENCHMARK_MODEL_IDS.has(id));
   expect(catalogIds.length).toBeGreaterThan(0);
   expect([...intelModelIds].sort()).toEqual(catalogIds.sort());
   // Release-qualified Intel models are a subset of the listed, benchmarked ones.
