@@ -1064,7 +1064,7 @@ extern "C" __global__ void inkling_qkv_decode(
 
 constexpr unsigned attention_tile = 128;
 struct Attention {
-    unsigned dim, heads, kv_heads, capacity, window, rel_dim, rel_extent, tiles, first_row, rows;
+    unsigned dim, heads, kv_heads, capacity, window, rel_dim, rel_extent, tiles, first_row;
 };
 
 extern "C" __global__ void inkling_attention(
@@ -1169,164 +1169,153 @@ extern "C" __global__ void inkling_attention(
     }
 }
 
-// inkling_attention for up to R rows of a panel at once: one head, one key
-// tile per row (its own tile z), each cache row loaded once for every row
-// that attends to it. A row's scores, softmax and weighted values take the
-// same operations in the same order as in inkling_attention, so both write
-// the same bits; only the loads are shared. A sliding row's tile starts one
-// key after the previous row's, so the block walks the union of the rows'
-// keys and each row takes the keys of its own tile.
-template<unsigned R>
-__device__ __forceinline__ void attention_rows(
-        const float* q, const float* rel, const float* bias, const __half* keys, const __half* values,
-        float* partial, const unsigned* step, const float* sink, const float* gate, float* output, const Attention& p) {
-    const unsigned head = blockIdx.x;
-    const unsigned lane = threadIdx.x & 15;
-    const unsigned kv_head = head / (p.heads / p.kv_heads);
-    const unsigned kv_width = p.dim * p.kv_heads;
-    const size_t head_offset = kv_head * p.dim;
-    const unsigned panel_row = blockIdx.y * R;
-    const unsigned rows = min(R, p.rows - panel_row);
-    __shared__ float scores[R][attention_tile];
-    __shared__ float max_score[R], tile_weight[R], inv_mass[R], mass[R];
-    unsigned position[R], first[R], len[R];
-    unsigned base = 0xffffffffu, end = 0;
+// inkling_attention for 128-wide heads with one key per lane. In
+// inkling_attention, 16 lanes split a key's dot product: lane l chains the
+// products of channels l, l + 16, ..., l + 112, adds its relative offset,
+// and the 16 lanes sum with a shfl_down tree (8, 4, 2, 1). Here each lane
+// takes the same chains for its own key and sums them in the same tree, and
+// each thread takes two adjacent channels of the weighted values; every
+// score and output takes the same operations in the same order, so the two
+// kernels write the same bits. Inkling 2 Mini's shape only: 128 channels
+// and 16 relative channels per head.
+constexpr unsigned lane_head = 128, lane_rel = 16;
+__device__ __forceinline__ float tree16(const float (&x)[16]) {
+    float s8[8];
     #pragma unroll
-    for (unsigned r = 0; r < R; ++r) {
-        position[r] = step[0] + p.first_row + panel_row + r;
-        const unsigned history = p.window ? min(p.window, position[r] + 1) : position[r] + 1;
-        first[r] = position[r] + 1 - history + blockIdx.z * attention_tile;
-        len[r] = r < rows && first[r] <= position[r] ? min(attention_tile, position[r] + 1 - first[r]) : 0;
-        if (len[r]) { base = min(base, first[r]); end = max(end, first[r] + len[r]); }
-        if (r < rows && !len[r] && threadIdx.x == 0) {
-            float* empty = partial + ((size_t(panel_row + r) * p.heads + head) * p.tiles + blockIdx.z) * (p.dim + 2);
-            empty[p.dim] = negative_infinity;
-            empty[p.dim + 1] = 0.0f;
-        }
-    }
-    if (end == 0) return;
-    const auto query = [&](unsigned r) { return size_t(p.first_row + panel_row + r) * p.heads + head; };
+    for (unsigned l = 0; l < 8; ++l) s8[l] = x[l] + x[l + 8];
+    return ((s8[0] + s8[4]) + (s8[2] + s8[6])) + ((s8[1] + s8[5]) + (s8[3] + s8[7]));
+}
 
-    const bool full_head = p.dim == 128;
-    float query_fragment[R][8];
-    if (full_head) {
+extern "C" __global__ void inkling_attention_lanes(
+        const float* q, const float* rel, const float* bias, const __half* keys, const __half* values,
+        float* partial, const unsigned* step, const float* sink, const float* gate, float* output, Attention p) {
+    const unsigned head = blockIdx.x;
+    const unsigned row = p.first_row + blockIdx.y;
+    const unsigned query_pos = step[0] + row;
+    const unsigned history = p.window ? min(p.window, query_pos + 1) : query_pos + 1;
+    const unsigned first = query_pos + 1 - history + blockIdx.z * attention_tile;
+    const unsigned len = first <= query_pos ? min(attention_tile, query_pos + 1 - first) : 0;
+    const unsigned kv_head = head / (p.heads / p.kv_heads);
+    const unsigned kv_width = lane_head * p.kv_heads;
+    const size_t query_idx = size_t(row) * p.heads + head;
+    const size_t partial_idx = size_t(blockIdx.y) * p.heads + head;
+    q += query_idx * lane_head;
+    rel += query_idx * p.rel_dim;
+    partial += (partial_idx * p.tiles + blockIdx.z) * (lane_head + 2);
+    if (!len) {
+        if (threadIdx.x == 0) { partial[lane_head] = negative_infinity; partial[lane_head + 1] = 0.0f; }
+        return;
+    }
+
+    const unsigned first_slot = first < p.capacity ? first : first % p.capacity;
+    const unsigned contiguous = min(len, p.capacity - first_slot);
+    const size_t head_offset = kv_head * lane_head;
+    const size_t first_row = size_t(first_slot) * kv_width + head_offset;
+
+    __shared__ float4 query[lane_head / 4];
+    __shared__ float scores[attention_tile];
+    for (unsigned i = threadIdx.x; i < lane_head / 4; i += 64) query[i] = reinterpret_cast<const float4*>(q)[i];
+    __syncthreads();
+    const float scale = rsqrtf(float(lane_head));
+    // A thread takes keys threadIdx.x and threadIdx.x + 64 together, a
+    // 16-channel group (one product for each chain) per step.
+    const auto key_row = [&](unsigned i) {
+        i = min(i, len - 1);
+        return i < contiguous ? first_row + size_t(i) * kv_width : head_offset + size_t(i - contiguous) * kv_width;
+    };
+    const unsigned key0 = threadIdx.x, key1 = threadIdx.x + 64;
+    const auto* k0 = reinterpret_cast<const uint4*>(keys + key_row(key0));
+    const auto* k1 = reinterpret_cast<const uint4*>(keys + key_row(key1));
+    float dot0[16], dot1[16];
+    #pragma unroll
+    for (unsigned l = 0; l < 16; ++l) dot0[l] = dot1[l] = 0.0f;
+    #pragma unroll 1
+    for (unsigned j = 0; j < lane_head / 16; ++j) {
+        const uint4 a0 = k0[2 * j], b0 = k0[2 * j + 1], a1 = k1[2 * j], b1 = k1[2 * j + 1];
+        const unsigned w0[8] = {a0.x, a0.y, a0.z, a0.w, b0.x, b0.y, b0.z, b0.w};
+        const unsigned w1[8] = {a1.x, a1.y, a1.z, a1.w, b1.x, b1.y, b1.z, b1.w};
         #pragma unroll
-        for (unsigned r = 0; r < R; ++r) {
+        for (unsigned v = 0; v < 4; ++v) {
+            const float4 x = query[4 * j + v];
+            const float xs[4] = {x.x, x.y, x.z, x.w};
             #pragma unroll
-            for (unsigned i = 0; i < 8; ++i) query_fragment[r][i] = len[r] ? q[query(r) * p.dim + lane + 16 * i] : 0.0f;
+            for (unsigned c = 0; c < 4; ++c) {
+                const unsigned l = 4 * v + c;
+                const unsigned short h0 = static_cast<unsigned short>(w0[l / 2] >> (16 * (l % 2)));
+                const unsigned short h1 = static_cast<unsigned short>(w1[l / 2] >> (16 * (l % 2)));
+                dot0[l] = fmaf(xs[c], __half2float(__ushort_as_half(h0)), dot0[l]);
+                dot1[l] = fmaf(xs[c], __half2float(__ushort_as_half(h1)), dot1[l]);
+            }
         }
     }
-    const float scale = rsqrtf(float(p.dim));
-    // A tile visits consecutive cache rows and can cross the ring end once.
-    unsigned slot = (base + threadIdx.x / 16) % p.capacity;
-    for (unsigned key = base + threadIdx.x / 16; key < end; key += 4) {
-        const __half* k = keys + size_t(slot) * kv_width + head_offset;
-        slot += 4;
-        if (slot >= p.capacity) slot -= p.capacity;
-        float key_fragment[8];
-        if (full_head) {
-            #pragma unroll
-            for (unsigned j = 0; j < 8; ++j) key_fragment[j] = __half2float(k[lane + 16 * j]);
-        }
+    // With 16 relative channels, lane l's offset is the one product of
+    // channel l.
+    float4 rel4[4];
+    #pragma unroll
+    for (unsigned v = 0; v < 4; ++v) rel4[v] = reinterpret_cast<const float4*>(rel)[v];
+    const auto finish = [&](unsigned i, const float (&dot)[16]) {
+        if (i >= len) return;
+        const unsigned distance = query_pos - (first + i);
+        const bool near = distance < p.rel_extent;
+        const auto* tap = reinterpret_cast<const float4*>(bias + size_t(near ? distance : 0) * lane_rel);
+        float score[16];
         #pragma unroll
-        for (unsigned r = 0; r < R; ++r) {
-            const unsigned i = key - first[r];
-            if (i >= len[r]) continue;
-            const unsigned distance = position[r] - key;
-            float dot = 0.0f, offset = 0.0f;
-            if (full_head) {
-                #pragma unroll
-                for (unsigned j = 0; j < 8; ++j) dot = fmaf(query_fragment[r][j], key_fragment[j], dot);
-            } else {
-                const float* qr = q + query(r) * p.dim;
-                for (unsigned d = lane; d < p.dim; d += 16) dot = fmaf(qr[d], __half2float(k[d]), dot);
+        for (unsigned v = 0; v < 4; ++v) {
+            const float4 t = tap[v];
+            const float rs[4] = {rel4[v].x, rel4[v].y, rel4[v].z, rel4[v].w};
+            const float ts[4] = {t.x, t.y, t.z, t.w};
+            #pragma unroll
+            for (unsigned c = 0; c < 4; ++c) {
+                const float offset = near ? fmaf(rs[c], ts[c], 0.0f) : 0.0f;
+                score[4 * v + c] = fmaf(dot[4 * v + c], scale, offset);
             }
-            if (distance < p.rel_extent) {
-                const float* relr = rel + query(r) * p.rel_dim;
-                const float* tap = bias + size_t(distance) * p.rel_dim;
-                for (unsigned d = lane; d < p.rel_dim; d += 16) offset = fmaf(relr[d], tap[d], offset);
-            }
-            float score = dot * scale + offset;
-            for (unsigned shift = 8; shift; shift >>= 1) score += __shfl_down(score, shift, 16);
-            if (lane == 0) scores[r][i] = score;
         }
+        scores[i] = tree16(score);
+    };
+    finish(key0, dot0);
+    finish(key1, dot1);
+    __syncthreads();
+    float maximum = negative_infinity;
+    for (unsigned i = threadIdx.x; i < len; i += 64) maximum = fmaxf(maximum, scores[i]);
+    const float max0 = zinc_block_reduce_max(maximum);
+    __shared__ float max_score;
+    if (threadIdx.x == 0) max_score = max0;
+    __syncthreads();
+    float sum = 0.0f;
+    for (unsigned i = threadIdx.x; i < len; i += 64) {
+        scores[i] = expf(scores[i] - max_score);
+        sum += scores[i];
+    }
+    const float mass = zinc_block_reduce_sum(sum);
+    __shared__ float tile_weight, inv_mass;
+    if (p.tiles == 1 && threadIdx.x == 0) {
+        const float sink_score = sink[query_idx];
+        const float highest = fmaxf(max_score, sink_score);
+        tile_weight = expf(max_score - highest);
+        inv_mass = 1.0f / fmaf(tile_weight, mass, expf(sink_score - highest));
     }
     __syncthreads();
-    #pragma unroll
-    for (unsigned r = 0; r < R; ++r) {
-        if (!len[r]) continue;
-        float maximum = negative_infinity;
-        for (unsigned i = threadIdx.x; i < len[r]; i += 64) maximum = fmaxf(maximum, scores[r][i]);
-        const float max0 = zinc_block_reduce_max(maximum);
-        if (threadIdx.x == 0) max_score[r] = max0;
-        __syncthreads();
-        float sum = 0.0f;
-        for (unsigned i = threadIdx.x; i < len[r]; i += 64) {
-            scores[r][i] = expf(scores[r][i] - max_score[r]);
-            sum += scores[r][i];
-        }
-        const float total = zinc_block_reduce_sum(sum);
-        if (threadIdx.x == 0) {
-            mass[r] = total;
-            if (p.tiles == 1) {
-                const float sink_score = sink[query(r)];
-                const float highest = fmaxf(max_score[r], sink_score);
-                tile_weight[r] = expf(max_score[r] - highest);
-                inv_mass[r] = 1.0f / fmaf(tile_weight[r], total, expf(sink_score - highest));
-            }
-        }
-        __syncthreads();
+    const unsigned d = 2 * threadIdx.x;
+    float out0 = 0.0f, out1 = 0.0f;
+    for (unsigned i = 0; i < len; ++i) {
+        const size_t value_row = i < contiguous ? first_row + size_t(i) * kv_width
+                                                : head_offset + size_t(i - contiguous) * kv_width;
+        const __half2 value = *reinterpret_cast<const __half2*>(values + value_row + d);
+        out0 = fmaf(scores[i], __low2float(value), out0);
+        out1 = fmaf(scores[i], __high2float(value), out1);
     }
-    for (unsigned d = threadIdx.x; d < p.dim; d += 64) {
-        float out[R] = {};
-        unsigned at = base % p.capacity;
-        for (unsigned key = base; key < end; ++key) {
-            const float value = __half2float(values[size_t(at) * kv_width + head_offset + d]);
-            if (++at == p.capacity) at = 0;
-            #pragma unroll
-            for (unsigned r = 0; r < R; ++r) {
-                const unsigned i = key - first[r];
-                if (i < len[r]) out[r] = fmaf(scores[r][i], value, out[r]);
-            }
-        }
-        #pragma unroll
-        for (unsigned r = 0; r < R; ++r) {
-            if (!len[r]) continue;
-            if (p.tiles == 1) {
-                const size_t idx = query(r) * p.dim + d;
-                output[idx] = out[r] * tile_weight[r] * inv_mass[r] * sigmoid(gate[idx]);
-            } else {
-                partial[((size_t(panel_row + r) * p.heads + head) * p.tiles + blockIdx.z) * (p.dim + 2) + d] = out[r];
-            }
-        }
+    if (p.tiles == 1) {
+        const size_t idx = query_idx * lane_head + d;
+        output[idx] = out0 * tile_weight * inv_mass * sigmoid(gate[idx]);
+        output[idx + 1] = out1 * tile_weight * inv_mass * sigmoid(gate[idx + 1]);
+    } else {
+        partial[d] = out0;
+        partial[d + 1] = out1;
     }
     if (p.tiles != 1 && threadIdx.x == 0) {
-        #pragma unroll
-        for (unsigned r = 0; r < R; ++r) {
-            if (!len[r]) continue;
-            float* tile = partial + ((size_t(panel_row + r) * p.heads + head) * p.tiles + blockIdx.z) * (p.dim + 2);
-            tile[p.dim] = max_score[r];
-            tile[p.dim + 1] = mass[r];
-        }
+        partial[lane_head] = max_score;
+        partial[lane_head + 1] = mass;
     }
-}
-
-extern "C" __global__ void inkling_attention_rows4(
-        const float* q, const float* rel, const float* bias, const __half* keys, const __half* values,
-        float* partial, const unsigned* step, const float* sink, const float* gate, float* output, Attention p) {
-    attention_rows<4>(q, rel, bias, keys, values, partial, step, sink, gate, output, p);
-}
-
-extern "C" __global__ void inkling_attention_rows8(
-        const float* q, const float* rel, const float* bias, const __half* keys, const __half* values,
-        float* partial, const unsigned* step, const float* sink, const float* gate, float* output, Attention p) {
-    attention_rows<8>(q, rel, bias, keys, values, partial, step, sink, gate, output, p);
-}
-
-extern "C" __global__ void inkling_attention_rows16(
-        const float* q, const float* rel, const float* bias, const __half* keys, const __half* values,
-        float* partial, const unsigned* step, const float* sink, const float* gate, float* output, Attention p) {
-    attention_rows<16>(q, rel, bias, keys, values, partial, step, sink, gate, output, p);
 }
 
 extern "C" __global__ void inkling_attention_merge(

@@ -34,6 +34,8 @@ const default_prefill_batch = 8 * prefill_panel;
 /// Device memory a chunk wider than 64 rows leaves free beside its scratch:
 /// the rest of the engine (native_memory_estimate.inkling_runtime_bytes, with
 /// 64-row scratch) and the context fit's headroom.
+const default_wide_dense_rows = 256;
+const default_wide_expert_rows = 128;
 const wide_prefill_reserve: u64 = 1536 * 1024 * 1024;
 /// Below this many rows a chunk takes the row-wise matrix kernels instead of
 /// the 16-row tiles (useMatrixTiles), which round differently.
@@ -78,9 +80,7 @@ const Kernel = enum {
     inkling_kv,
     inkling_qkv_decode,
     inkling_attention,
-    inkling_attention_rows4,
-    inkling_attention_rows8,
-    inkling_attention_rows16,
+    inkling_attention_lanes,
     inkling_attention_merge,
     inkling_route,
     inkling_situ,
@@ -157,7 +157,6 @@ const Attention = extern struct {
     rel_extent: u32,
     tiles: u32,
     first_row: u32 = 0,
-    rows: u32 = 0,
 };
 const Route = extern struct { experts: u32, active: u32, biased: u32, scale: f32 };
 const Situ = extern struct { width: u32, beta: f32, linear_beta: f32 };
@@ -504,12 +503,16 @@ pub const ForwardInkling = struct {
     use_q8: bool,
     blocked_experts: bool = false,
     use_graphs: bool,
-    /// ZINC_INKLING_WMMA4: prompt Q4_0 projections and experts take 64-column
-    /// tiles (inkling_q4_0_wmma4), the same bits as 16-column ones.
-    wmma4: bool,
-    /// ZINC_INKLING_ATTN_ROWS (4, 8 or 16): prompt attention takes that many
-    /// rows per block (inkling_attention_rowsN), the same bits; 0 one.
-    attention_rows: u32,
+    /// The fewest rows of a prompt chunk that give its dense Q4_0 projections
+    /// (ZINC_INKLING_WIDE_DENSE) and its experts (ZINC_INKLING_WIDE_EXPERTS)
+    /// 64-column tiles (inkling_q4_0_wmma4) in place of 16-column ones: the
+    /// same bits, each weight block read once for up to 64 rows. 0 never.
+    wide_dense_rows: u32,
+    wide_expert_rows: u32,
+    /// ZINC_INKLING_ATTN_LANES=0 gives prompt attention 16 lanes per key
+    /// (inkling_attention) in place of one (inkling_attention_lanes), which
+    /// writes the same bits with fewer instructions.
+    attention_lanes: bool,
     /// ZINC_INKLING_SITU_Q8=0 computes a prompt chunk's expert activation
     /// and packs it to Q8 in two kernels, as before; the bits are the same.
     situ_q8: bool,
@@ -593,9 +596,10 @@ pub const ForwardInkling = struct {
             .scratch = scratch,
             .use_q8 = use_q8,
             .use_graphs = use_graphs,
-            .wmma4 = std.mem.eql(u8, host_io.getenv("ZINC_INKLING_WMMA4") orelse "0", "1"),
+            .wide_dense_rows = rowsSetting("ZINC_INKLING_WIDE_DENSE", default_wide_dense_rows),
+            .wide_expert_rows = rowsSetting("ZINC_INKLING_WIDE_EXPERTS", default_wide_expert_rows),
+            .attention_lanes = tuningEnabled("ZINC_INKLING_ATTN_LANES"),
             .situ_q8 = !std.mem.eql(u8, host_io.getenv("ZINC_INKLING_SITU_Q8") orelse "1", "0"),
-            .attention_rows = std.fmt.parseInt(u32, host_io.getenv("ZINC_INKLING_ATTN_ROWS") orelse "0", 10) catch 0,
         };
         errdefer self.freeViewsAndPipelines();
         const row_size = @as(usize, d.hidden) * prefill_batch * @sizeOf(f32);
@@ -1017,7 +1021,7 @@ pub const ForwardInkling = struct {
                 &w.gpu_buffer, &s.q8, &s.route_ids, y,
             }, p);
         } else {
-            const columns: u32 = if (self.wideTiles()) 64 else 16;
+            const columns: u32 = if (self.wideTiles(count, p.routes)) 64 else 16;
             const tiles = if (p.routes == 0) groups(count, columns) else expertGroups(count, p.routes, self.d.experts, columns);
             self.dispatch(cmd, if (columns == 64) .inkling_q4_0_wmma4 else .inkling_q4_0_wmma, .{ groups(p.rows, 32), tiles, 1 }, &.{
                 &w.gpu_buffer, &s.q8, &s.expert_order, &s.expert_groups, y,
@@ -1296,17 +1300,8 @@ pub const ForwardInkling = struct {
                 .first_row = first,
             });
             params.first_row = first;
-            params.rows = rows;
-            const grouped: ?Kernel = if (count == 1 or self.verifying) null else switch (self.attention_rows) {
-                4 => .inkling_attention_rows4,
-                8 => .inkling_attention_rows8,
-                16 => .inkling_attention_rows16,
-                else => null,
-            };
-            if (grouped) |kernel| self.dispatch(cmd, kernel, .{ d.heads, groups(rows, self.attention_rows), tiles }, &.{
-                &s.q,            &s.relative, &l.rel_bias.gpu_buffer, &cache.k, &cache.v,
-                &s.attn_partial, &s.tokens,   &s.sink,                &s.gate,  &s.attention,
-            }, params) else self.dispatch(cmd, .inkling_attention, .{ d.heads, rows, tiles }, &.{
+            const lanes = self.attention_lanes and count != 1 and !self.verifying and d.head_dim == 128 and d.relative_dim == 16;
+            self.dispatch(cmd, if (lanes) .inkling_attention_lanes else .inkling_attention, .{ d.heads, rows, tiles }, &.{
                 &s.q,            &s.relative, &l.rel_bias.gpu_buffer, &cache.k, &cache.v,
                 &s.attn_partial, &s.tokens,   &s.sink,                &s.gate,  &s.attention,
             }, params);
@@ -1386,7 +1381,7 @@ pub const ForwardInkling = struct {
         else if (!self.useMatrixTiles(count))
             0
         else if (self.use_q8 and l.gate_up.info.type_ == .q4_0 and l.down.info.type_ == .q4_0)
-            (if (self.wideTiles()) @as(u32, 64) else 16)
+            (if (self.wideTiles(count, d.active)) @as(u32, 64) else 16)
         else
             4;
         if (tile != 0) {
@@ -1445,8 +1440,9 @@ pub const ForwardInkling = struct {
         self.conv(cmd, cache, &s.ffn_raw, l.ffn_post, null, &s.attn_hidden, &s.cur, offset, count);
     }
 
-    fn wideTiles(self: *const ForwardInkling) bool {
-        return self.wmma4 and !self.verifying;
+    fn wideTiles(self: *const ForwardInkling, count: u32, routes: u32) bool {
+        const least = if (routes == 0) self.wide_dense_rows else self.wide_expert_rows;
+        return !self.verifying and least != 0 and count >= least;
     }
 
     fn useMatrixTiles(self: *const ForwardInkling, count: u32) bool {
@@ -1464,6 +1460,14 @@ fn traceStride(d: Layout) u32 {
 
 fn convolutionScale(taps: u32, dynamic: bool) f32 {
     return 1.0 / @sqrt(@as(f32, @floatFromInt((if (dynamic) taps * 2 else taps) + 1)));
+}
+
+fn rowsSetting(name: [:0]const u8, default: u32) u32 {
+    const value = host_io.getenv(name) orelse return default;
+    return std.fmt.parseInt(u32, value, 10) catch {
+        log.err("{s}={s} is not a row count; using {d}", .{ name, value, default });
+        return default;
+    };
 }
 
 /// ZINC_INKLING_PREFILL_BATCH: prompt rows per chunk, a multiple of 64 up to
