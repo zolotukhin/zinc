@@ -1410,7 +1410,10 @@ pub const ForwardInkling = struct {
             .linear_beta = d.situ_linear_beta,
         };
         const activation_grid = .{ groups(d.expert_width, threads), count * d.active, @as(u32, 1) };
-        if ((count == 1 or self.verifying) and self.use_q8 and l.down.info.type_ == .q4_0) {
+        // Wherever the down projection packs its input to Q8 (as matrix()
+        // does), pack the activation as it is computed: the same blocks.
+        const packed_down = count == 1 or self.verifying or tile >= 16 or self.blocked_experts;
+        if (packed_down and self.use_q8 and l.down.info.type_ == .q4_0) {
             self.dispatch(cmd, .inkling_situ_q8, activation_grid, &.{ &s.gate_up, &s.q8 }, activation);
             self.packedQ4(cmd, l.down, &s.expert_result, .{
                 .rows = d.hidden,
