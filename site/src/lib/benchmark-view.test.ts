@@ -117,10 +117,11 @@ test('Qwen4 ROCm drafting-on rows give no ratio and its drafting-off rows compar
   }
 });
 
-// At llama.cpp 2ce91a90 (the R9700's December 12 refresh) DSpark changed the
-// greedy output on all four prompts; the RX 9070 XT rows predate it.
+// At llama.cpp ce045362 (the R9700's December 18 refresh) DSpark kept the
+// greedy output on the core prompt and changed it on the other three; the
+// RX 9070 XT rows predate it.
 const inklingPassing: Record<string, string[]> = {
-  'rdna-rocm': [],
+  'rdna-rocm': ['core'],
   'rdna-rx9070xt-rocm': ['context-long'],
 };
 
