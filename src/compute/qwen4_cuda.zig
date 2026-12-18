@@ -58,7 +58,7 @@ const norm_down_up_tok_max: u32 = 8;
 /// (kZincHcRrRows in kernels.cu).
 const hc_rr_rows: u32 = 2;
 const HcUpMixWmmaPush = extern struct { n: u32, T: u32, rank: u32, act_off: u32 = 0, x16_mode: u32 = 0, x16_lo: u32 = 0, acc_zero: u32 = 1 };
-const QsaKeyPush = extern struct { dim: u32, base: u32, T: u32, g0: u32, kpool: u32, rope_half: u32, eps: f32 };
+const QsaKeyPush = extern struct { dim: u32, base: u32, T: u32, g0: u32, kpool: u32, rope_half: u32, eps: f32, ring: u32 };
 const QsaQPush = extern struct { dim: u32, base: u32, rope_half: u32, eps: f32 };
 /// Byte-match kernels.cu's QsaQStorePush, DmmvPush and DmmvBf16PairPush.
 const QsaQStorePush = extern struct { q: QsaQPush, key: QsaKeyPush, heads: u32 };
@@ -133,6 +133,12 @@ fn qsaLanesGroups(rows: u32, blocks: u32) ?u32 {
 /// 1.23x; the margin keeps rows near break-even, where launch gaps in a real
 /// decode can tip it, on the single kernel (tools/validate_rocm_qsa_select.c).
 const default_split_min_blocks: u32 = 16384;
+
+/// Most raw indexer key rows a sequence keeps (Qsa.ring). A key is read only
+/// to pool the block it completes, at most kpool - 1 positions later within
+/// one launch's tokens, so the rows need only outlast a prefill chunk; at
+/// 393,216 tokens the full table would hold 1,056 MiB, these 176 MiB.
+pub const raw_ring_max: u32 = 65536;
 
 /// Largest token count that takes the fused lo/up/mix kernel; wider batches
 /// read the up weight once per GEMM instead of once per token.
@@ -223,7 +229,9 @@ const QsaLayer = struct {
     k_proj: *const LoadedTensor,
     q_norm: *const LoadedTensor,
     k_norm: *const LoadedTensor,
-    /// F16 raw indexer key of every cache position, `dim` values each.
+    /// F16 raw indexer keys, `dim` values each, of the last Qsa.ring cache
+    /// positions: position p at row p % ring. Only qwen4_qsa_pool reads them,
+    /// for the block a key completes, so older rows are never read again.
     raw: CudaBuffer,
     /// F16 pooled key of every complete block of `kpool` positions.
     pooled: CudaBuffer,
@@ -243,6 +251,11 @@ pub const Qsa = struct {
     max_blocks: u32,
     /// u32 words per `mask` row, one bit per block.
     words: u32,
+    /// Rows of each layer's `raw` keys: the context, at most raw_ring_max
+    /// positions (rawPositions).
+    ring: u32,
+    /// Whether `ring` is shorter than the context, so its rows are reused.
+    ring_wraps: bool,
     /// Indexed by layer; null for a layer that attends to every key.
     layers: []?QsaLayer,
     /// Token rows `q`, `k` and `mask` hold.
@@ -319,6 +332,12 @@ pub const Qsa = struct {
     /// First position whose token selects blocks.
     pub fn firstSparse(self: *const Qsa) u32 {
         return (self.n_top + 1) * self.kpool - 1;
+    }
+
+    /// Raw key rows a sequence of `ctx` positions keeps: all of them up to
+    /// raw_ring_max, then the last raw_ring_max (QsaLayer.raw).
+    pub fn rawPositions(self: *const Qsa, ctx: u32) u32 {
+        return @min(ctx, self.ring);
     }
 
     /// Most keys a selecting token attends to: its blocks and its tail.
@@ -736,6 +755,9 @@ pub const State = struct {
         // reaching into a final partial block takes the BLAS path) this floor
         // keeps every tile-list block index below max_blocks <= 2^16.
         const max_blocks = max_ctx / kpool;
+        // A multiple of kpool, so a block's keys never straddle the wrap.
+        const ring = @min(max_ctx, raw_ring_max);
+        comptime std.debug.assert(raw_ring_max % 64 == 0);
         const all_layers = model.config.n_layers + model.config.n_nextn_layers;
         const layers = try guard.alloc(?QsaLayer, all_layers);
         @memset(layers, null);
@@ -756,7 +778,7 @@ pub const State = struct {
                 .k_proj = k_proj,
                 .q_norm = q_norm,
                 .k_norm = k_norm,
-                .raw = try guard.createBuffer(@as(usize, max_ctx) * dim * 2),
+                .raw = try guard.createBuffer(@as(usize, ring) * dim * 2),
                 .pooled = try guard.createBuffer(@as(usize, max_blocks) * dim * 2),
             };
             count += 1;
@@ -795,6 +817,8 @@ pub const State = struct {
             .n_top = n_top,
             .max_blocks = max_blocks,
             .words = ceilDiv(max_blocks, 32),
+            .ring = ring,
+            .ring_wraps = ring < max_ctx,
             .layers = layers,
             // Decode's one-token scratch; prefill grows it with qsaScratch.
             .cap = 1,
@@ -813,6 +837,9 @@ pub const State = struct {
     pub fn qsaScratch(self: *State, ctx: ?*shim.CudaCtx, T: u32) !void {
         const qsa = if (self.qsa) |*q| q else return;
         if (qsa.cap >= T) return;
+        // A launch stores its T keys, then pools from up to kpool - 1 rows
+        // before them: those rows must not wrap onto each other.
+        if (qsa.ring_wraps and T + qsa.kpool > qsa.ring) return error.OutOfMemory;
         qsa.destroyTokens();
         errdefer qsa.destroyTokens();
         const t: usize = T;
@@ -918,7 +945,7 @@ pub const State = struct {
         const ql = if (qsa.layers[L]) |*l| l else return false;
         std.debug.assert(T <= qsa.cap);
         const rope_half = @min(rope_dim, qsa.dim) / 2;
-        const kp = QsaKeyPush{ .dim = qsa.dim, .base = base, .T = T, .g0 = base / qsa.kpool, .kpool = qsa.kpool, .rope_half = rope_half, .eps = self.eps };
+        const kp = QsaKeyPush{ .dim = qsa.dim, .base = base, .T = T, .g0 = base / qsa.kpool, .kpool = qsa.kpool, .rope_half = rope_half, .eps = self.eps, .ring = qsa.ring };
         const qp = QsaQPush{ .dim = qsa.dim, .base = base, .rope_half = rope_half, .eps = self.eps };
         const completed = (base + T) / qsa.kpool - kp.g0;
         const first = qsa.firstSparse();
@@ -1026,7 +1053,7 @@ pub const State = struct {
             pools = pools or (p + 1) % qsa.kpool == 0;
         }
         const push = QsaRowsPush{
-            .key = .{ .dim = qsa.dim, .base = 0, .T = 1, .g0 = 0, .kpool = qsa.kpool, .rope_half = rope_half, .eps = self.eps },
+            .key = .{ .dim = qsa.dim, .base = 0, .T = 1, .g0 = 0, .kpool = qsa.kpool, .rope_half = rope_half, .eps = self.eps, .ring = qsa.ring },
             .q = .{ .dim = qsa.dim, .base = 0, .rope_half = rope_half, .eps = self.eps },
             .score = .{ .t0 = 0, .base = 0, .heads = qsa.heads, .stride = qsa.max_blocks, .kpool = qsa.kpool, .n_top = qsa.n_top, .scale = scale },
             .sel = .{ .t0 = 0, .base = 0, .kpool = qsa.kpool, .n_top = qsa.n_top, .stride = qsa.max_blocks, .words = qsa.words, .with_list = 1, .list_stride = qsa.listStride() },
@@ -1058,7 +1085,7 @@ pub const State = struct {
         var pools = false;
         for (t.pos[0..t.n]) |p| pools = pools or (p + 1) % qsa.kpool == 0;
         const push = QsaRowsPush{
-            .key = .{ .dim = qsa.dim, .base = 0, .T = 1, .g0 = 0, .kpool = qsa.kpool, .rope_half = @min(rope_dim, qsa.dim) / 2, .eps = self.eps },
+            .key = .{ .dim = qsa.dim, .base = 0, .T = 1, .g0 = 0, .kpool = qsa.kpool, .rope_half = @min(rope_dim, qsa.dim) / 2, .eps = self.eps, .ring = qsa.ring },
             .q = std.mem.zeroes(QsaQPush),
             .score = std.mem.zeroes(QsaScorePush),
             .sel = std.mem.zeroes(QsaSelectPush),

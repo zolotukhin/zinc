@@ -52,7 +52,7 @@
 #include <string.h>
 #include <time.h>
 
-typedef struct { unsigned dim, base, T, g0, kpool, rope_half; float eps; } KeyPush;
+typedef struct { unsigned dim, base, T, g0, kpool, rope_half; float eps; unsigned ring; } KeyPush;
 typedef struct { unsigned dim, base, rope_half; float eps; } QPush;
 typedef struct { unsigned t0, base, heads, stride, kpool, n_top; float scale; } ScorePush;
 typedef struct { unsigned t0, base, kpool, n_top, stride, words, with_list, list_stride; } SelectPush;
@@ -252,7 +252,8 @@ static CudaBuf *view(CudaBuf *base, size_t off, size_t bytes) {
 }
 static void free_views(void) { while (g_nviews) cuda_free_buffer(g_views[--g_nviews]); }
 
-static KeyPush key_push(unsigned pos) { KeyPush p = {DIM, pos, 1, pos / KPOOL, KPOOL, ROPE_HALF, EPS}; return p; }
+// ring: raw key rows (Qsa.ring); these contexts keep every position's row.
+static KeyPush key_push(unsigned pos) { KeyPush p = {DIM, pos, 1, pos / KPOOL, KPOOL, ROPE_HALF, EPS, 0xFFFFFFFFu}; return p; }
 static QPush q_push(unsigned pos) { QPush p = {DIM, pos, ROPE_HALF, EPS}; return p; }
 static ScorePush score_push(const Cfg *c, unsigned pos) {
     ScorePush p = {0, pos, c->heads, max_blocks(c), KPOOL, c->n_top, 1.0f / sqrtf((float)DIM)};

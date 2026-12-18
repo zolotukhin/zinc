@@ -22044,12 +22044,14 @@ extern "C" __global__ void qwen4_mtp_input(const float* __restrict__ emb, const 
 // complete blocks that end at or before it; once there are more than n_top, it
 // keeps the n_top blocks with the highest sum over indexer heads of
 // relu(q_h . pooled), plus its own incomplete block (the reference implementation's qwen4exp).
-struct QsaKeyPush { unsigned dim, base, T, g0, kpool, rope_half; float eps; };
+// `ring`: rows of raw keys, position p at row p % ring (Qsa.ring): a key is
+// read only to pool the block it completes.
+struct QsaKeyPush { unsigned dim, base, T, g0, kpool, rope_half; float eps; unsigned ring; };
 
-// raw[base + t] = half(k[t]). grid = T, block = dim.
+// raw[(base + t) % ring] = half(k[t]). grid = T, block = dim.
 __device__ __forceinline__ void zinc_qsa_store_key(const float* k, half* raw, const unsigned t, const QsaKeyPush& pc) {
     const unsigned d = threadIdx.x;
-    if (t < pc.T && d < pc.dim) raw[(size_t)(pc.base + t) * pc.dim + d] = __float2half_rn(k[(size_t)t * pc.dim + d]);
+    if (t < pc.T && d < pc.dim) raw[(size_t)((pc.base + t) % pc.ring) * pc.dim + d] = __float2half_rn(k[(size_t)t * pc.dim + d]);
 }
 extern "C" __global__ void qwen4_qsa_store_keys(const float* k, half* raw, QsaKeyPush pc) {
     zinc_qsa_store_key(k, raw, blockIdx.x, pc);
@@ -22099,7 +22101,7 @@ __device__ __forceinline__ void zinc_qsa_pool_block(const half* raw, half* poole
     const size_t first = (size_t)g * pc.kpool;
     float x = 0.0f;
     if (d < pc.dim) {
-        for (unsigned m = 0; m < pc.kpool; ++m) x += __half2float(raw[(first + m) * pc.dim + d]);
+        for (unsigned m = 0; m < pc.kpool; ++m) x += __half2float(raw[(size_t)((first + m) % pc.ring) * pc.dim + d]);
         x *= 1.0f / (float)pc.kpool;
     }
     const float ss = zinc_block_reduce_sum_all(d < pc.dim ? x * x : 0.0f);
@@ -22619,7 +22621,7 @@ extern "C" __global__ void qwen4_qsa_store_keys_rows(const float* k, half* raw, 
     const unsigned i = blockIdx.x, d = threadIdx.x;
     if (d >= pc.key.dim) return;
     raw += (size_t)pc.t.slot[i] * pc.raw_stride;
-    raw[(size_t)pc.t.pos[i] * pc.key.dim + d] = __float2half_rn(k[(size_t)pc.t.row[i] * pc.key.dim + d]);
+    raw[(size_t)(pc.t.pos[i] % pc.key.ring) * pc.key.dim + d] = __float2half_rn(k[(size_t)pc.t.row[i] * pc.key.dim + d]);
 }
 // grid = entries, block = dim: the block an entry's key completes, if any.
 extern "C" __global__ void qwen4_qsa_pool_rows(const half* raw, half* pooled, const float* w, const float* inv_freq, QsaRowsPush pc) {
