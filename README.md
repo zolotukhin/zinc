@@ -20,14 +20,16 @@ Metal preview, a browser chat.
 
 **Qwen4 35B-A3B on one 32 GB Radeon AI PRO R9700 (ROCm):**
 
-- **Serves a 262,144-token (256K) context.**
-- **Decodes 1.7× as fast as llama.cpp** with drafting off on both (121–122
-  against 70–71 tok/s), and processes prompts 2.5–2.9× as fast.
-- **Reaches 171–198 tok/s with MTP drafting on,** with the same greedy text
+- **Decodes nearly twice as fast as llama.cpp** with drafting off on both
+  (135.8–137.3 against 68.5–69.1 tok/s), and processes prompts 2.8–3.2× as
+  fast.
+- **Reaches 174–226 tok/s with MTP drafting on,** with the same greedy text
   as with it off on all four benchmark prompts.
+- **Serves a 262,144-token (256K) context,** and still decodes 115 tok/s
+  (178 with MTP drafting) after a 239,133-token prompt.
 
-These figures are from the [matched benchmark](#benchmarks) at a 4,096-token
-context.
+The first two are from the [matched benchmark](#benchmarks) at a 4,096-token
+context, the last from [Long context](#long-context).
 
 ## Quick start
 
@@ -184,18 +186,30 @@ prompt of 73 to 92 tokens, then a 256-token reply):
 
 ### Long context
 
-These ZINC-only measurements on the R9700 use Qwen4's default
-262,144-token context, which keeps the KV cache in 8-bit (Q8) blocks. They
-come from the [Qwen4 guide](docs/ROCM.md#qwen4-35b-a3b).
+Qwen4 defaults to a 262,144-token context, with the KV cache in 8-bit (Q8)
+blocks past 131,072 tokens. The model itself allows 1,048,576, but at 262,144
+ZINC already holds 27.4 GiB after loading and peaks at 31.0 GiB on the 32 GB
+R9700.
 
-| Qwen4 35B-A3B case                           | MTP off              | MTP on               |
-| -------------------------------------------- | -------------------- | -------------------- |
-| 512-token reply after a 51-token prompt      | 118 tok/s            | 167 tok/s            |
-| 512-token reply after a 257,999-token prompt | 96 tok/s             | 137 tok/s            |
-| Prefilling that 257,999-token prompt         | 5,241 tok/s (49.2 s) | 5,089 tok/s (50.7 s) |
+ZINC 0.5.0 at that default, 256-token replies at temperature 0, from the
+[0.5.0 release notes](https://github.com/zolotukhin/zinc/releases/tag/v0.5.0):
 
-- **Recall at 256K:** three passphrases placed at 10%, 50% and 90% of the
-  257,999-token prompt were recalled in each of 20 runs.
+| Prompt         | Decode, MTP off | Decode, MTP on |              Prefill |
+| -------------- | --------------: | -------------: | -------------------: |
+| 51 tokens      |     130.0 tok/s |    173.9 tok/s |                      |
+| 4,351 tokens   |     124.4 tok/s |    197.3 tok/s |          6,026 tok/s |
+| 33,355 tokens  |     121.9 tok/s |    187.2 tok/s |          6,830 tok/s |
+| 239,133 tokens |     114.9 tok/s |    177.9 tok/s | 5,896 tok/s (40.6 s) |
+
+- **Since 0.5.0,** `main` reaches the first token of a 257,716-token prompt
+  in 42.0 s instead of 45.2 s
+  ([#282](https://github.com/zolotukhin/zinc/pull/282),
+  [#283](https://github.com/zolotukhin/zinc/pull/283)). After short prompts
+  it decodes 5% faster without drafting and 8–13% faster with it
+  ([0.5.0 against `main`](https://zolotukhin.ai/blog/2026-12-18-zinc-after-0-5-0-qwen4-eight-sampled-requests-r9700/)).
+  The long-prompt decode rows have not been re-measured on `main`.
+- **Recall at 256K:** codes planted at 10%, 50% and 90% of three different
+  257,699- to 257,701-token prompts were recalled in all 9 runs with #283.
 
 ### Several requests at once
 
