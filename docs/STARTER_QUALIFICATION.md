@@ -1,5 +1,8 @@
 # Qwen3 0.6B Vulkan inference qualification
 
+Qwen3 0.6B left the managed catalog and the release matrix on 2026-12-17. This
+page keeps the record of its qualification.
+
 The managed `qwen3-0.6b-q8-0` entry is supported for inference on the recorded
 R9700 and Intel Arc Pro B70 Vulkan profiles, at a default context of 2,048
 tokens. The review used existing exact-archive evidence; the final 0.1.0 candidate
@@ -64,7 +67,8 @@ versioned backend field. Legacy files are retained for rollback to older
 binaries; this runtime ignores them and creates its own cache. Models,
 active selection and download caches stay in their existing locations.
 
-Stable publication checks the starter's explicit Vulkan scope, both selected
-profiles, model pins/context and disabled chat/thinking recommendations.
+Until its removal, stable publication checked the starter's explicit Vulkan
+scope, both selected profiles, model pins/context and disabled chat/thinking
+recommendations.
 Catalog review does not replace the mandatory final-candidate numerical,
 native-reference, HTTP and cleanup reports. See [release engineering](RELEASING.md).

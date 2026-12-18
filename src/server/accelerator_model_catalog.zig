@@ -384,7 +384,7 @@ test "a native switch to Qwen4 uses its own 256K default context" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const qwen4 = catalog.find("qwen4-35b-a3b-q4k-m").?;
-    const other = catalog.find("qwen3-0.6b-q8-0").?;
+    const other = catalog.find("muse-glimmer-30b-q4k-m").?;
     for ([_]catalog.CatalogEntry{ qwen4.*, other.* }) |entry|
         try tmp.dir.writeFile(host_io.io, .{ .sub_path = entry.file_name, .data = "fixture" });
     const path = try tmp.dir.realPathFileAlloc(host_io.io, other.file_name, allocator);
@@ -395,7 +395,7 @@ test "a native switch to Qwen4 uses its own 256K default context" {
     const entry = inventory.find(qwen4.id).?;
     try std.testing.expectEqual(@as(?u32, 262144), entry.preferred_context_length);
     try std.testing.expect(entry.fits_current_gpu and entry.supported_on_current_gpu);
-    try std.testing.expectEqual(@as(?u32, null), inventory.find(other.id).?.preferred_context_length);
+    try std.testing.expectEqual(@as(?u32, 131072), inventory.find(other.id).?.preferred_context_length);
     // CUDA keeps its 2,048-token default (`nativeDefaultContextFor`).
     var cuda = try Inventory.collect(allocator, path, .{ .bytes = board.bytes, .profile = "nvidia-cuda", .backend = .cuda }, false);
     defer cuda.deinit();

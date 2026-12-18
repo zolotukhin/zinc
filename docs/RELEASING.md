@@ -43,8 +43,8 @@ allocation. No context the probe allows reaches a failed load on 0.5.0, so
 injecting a failed allocation, is planned for 0.5.1.
 
 A scope without a Vulkan profile is still
-supported: publication then skips the starter catalog check below, and the
-release notes leave out the Vulkan install, starter and Intel sections.
+supported: the release notes then leave out the Vulkan install and Intel
+sections.
 
 [Linux 0.3.0 is published](https://github.com/zolotukhin/zinc/releases/tag/v0.3.0)
 with Qwen4 35B-A3B on ROCm and the move to ROCm 10.2.0. The [v0.3.0 validation report](/zinc/validation/release-candidate-0.3.0.json)
@@ -124,13 +124,13 @@ termination grace period.
 
 | Variable                    | Required role                                      | Practical allocation for this matrix                 |
 | --------------------------- | -------------------------------------------------- | ---------------------------------------------------- |
-| `ZINC_RUNNER_METAL_APPLE7`  | M1 / Apple7, macOS 15                              | 8 GB UMA; OS minimum + starter                       |
-| `ZINC_RUNNER_METAL_APPLE8`  | M2 / Apple8                                        | 8 GB UMA; starter                                    |
+| `ZINC_RUNNER_METAL_APPLE7`  | M1 / Apple7, macOS 15                              | 24 GB+ UMA; Gemma 4 26B-A4B                          |
+| `ZINC_RUNNER_METAL_APPLE8`  | M2 / Apple8                                        | 24 GB+ UMA; Gemma 4 26B-A4B                          |
 | `ZINC_RUNNER_METAL_APPLE9`  | M3 or M4 / Apple9                                  | Large-memory worker, 48 GB+; all listed models       |
-| `ZINC_RUNNER_METAL_APPLE10` | M5 / Apple10                                       | 16 GB+; starter + Qwen3.5 9B                         |
-| `ZINC_RUNNER_RDNA3`         | AMD RDNA3 Vulkan (legacy, non-blocking)            | 12 GB+; starter + Qwen3.5 9B                         |
+| `ZINC_RUNNER_METAL_APPLE10` | M5 / Apple10                                       | 24 GB+; Gemma 4 26B-A4B                              |
+| `ZINC_RUNNER_RDNA3`         | AMD RDNA3 Vulkan (legacy, non-blocking)            | 20 GB+; Gemma 4 26B-A4B                              |
 | `ZINC_RUNNER_RDNA4`         | AMD `gfx1201`, ROCm; legacy Vulkan (non-blocking)  | 32 GB; Ubuntu 24.04/ROCm 10.2.0; shared reservation  |
-| `ZINC_RUNNER_STRIX_HALO`    | RDNA 3.5 / `gfx1151` Vulkan (legacy, non-blocking) | Enough assigned UMA for starter + Qwen3.5 9B         |
+| `ZINC_RUNNER_STRIX_HALO`    | RDNA 3.5 / `gfx1151` Vulkan (legacy, non-blocking) | Enough assigned UMA for Gemma 4 26B-A4B              |
 | `ZINC_RUNNER_INTEL_XE2`     | Intel Battlemage Vulkan                            | 32 GB for the Qwen gate and Gemma 4 benchmark models |
 
 A generic label array is `["self-hosted", "linux", "x64", "zinc-rdna4"]`. Missing/empty assignments fail resolution. The packaged executable verifies the actual selected family; software Vulkan implementations and device-index fallbacks fail.
@@ -313,7 +313,7 @@ automatically; inspect Actions runs before retrying to avoid duplicate candidate
 After workflows merge to main and infrastructure is configured:
 
 1. Run the configuration preflight above, then dispatch `release-candidate.yml` on main with an explicit nightly/RC version first. Preparation checks out the immutable dispatched workflow SHA. `main` selects that snapshot; an explicit older full SHA must be its ancestor and have identical release qualification inputs. Changed policy, build/installer inputs, toolchain pins, catalog, release helpers or validation code require a fresh candidate. Dirty source and incomplete hardware assignments fail before outputs/builds.
-2. Review both Linux reports and model results. The [starter review](STARTER_QUALIFICATION.md) promoted only Vulkan inference on R9700 and Intel, with chat/thinking recommendations disabled. Stable publication requires its explicit Vulkan backend scope and catalog coverage for every selected release profile that runs it; with AMD qualified on ROCm, that is the Intel role (`intel-arc`), or for 0.3.1 the R9700's Vulkan role (`amd-rdna4-32gb`), and a ROCm-only scope selects none. Apple-only or partial coverage cannot satisfy it. Adding a stable hardware role requires an explicit reviewed catalog mapping. All shipped model sizes must match the policy and default contexts must stay within the qualified limits. Catalog changes require a fresh candidate.
+2. Review both Linux reports and model results. All shipped model sizes must match the policy and default contexts must stay within the qualified limits. Catalog changes require a fresh candidate.
 3. Dispatch the final candidate with the intended stable version, such as `version=0.1.1`. An RC cannot be renamed. Every final archive already embeds the selected version and the full SHA.
 4. Review the `release-candidate` artifact: two Linux archives, policy, checksums, validation, generated notes, installer and offline provenance. Artifacts expire after 14 days; rebuild/requalify if unavailable.
 5. Dispatch `release.yml` on main with the successful manual candidate run ID. Preflight verifies workflow identity, source ancestry, provenance, complete model/report matrix and protected environment. Review its summary, then approve `release`.

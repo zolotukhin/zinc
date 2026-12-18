@@ -105,30 +105,6 @@ pub const rocm_16gb_required_free_bytes: u64 = 15_900 * 1024 * 1024;
 /// Managed downloads, with per-entry validation status and hardware profiles.
 pub const entries = [_]CatalogEntry{
     .{
-        .id = "qwen3-0.6b-q8-0",
-        .display_name = "Qwen3 0.6B Q8_0 (release qualification)",
-        .release_date = "2025-04-29",
-        .family = "qwen3",
-        .format = "gguf",
-        .quantization = "Q8_0",
-        .file_name = "Qwen3-0.6B-Q8_0.gguf",
-        .homepage_url = "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF",
-        .download_url = "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf?download=true",
-        .sha256 = "9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031",
-        .size_bytes = 639_446_688,
-        .required_vram_bytes = 2 * 1024 * 1024 * 1024,
-        .default_context_length = 2048,
-        .recommended_for_chat = false,
-        .thinking_stable = false,
-        // Packaged R9700/Intel Vulkan inference passes at 2K; see
-        // docs/STARTER_QUALIFICATION.md for exact archives and native controls.
-        // Both engines fail the bounded coding tasks. Keep chat/thinking off.
-        // ROCm's hybrid forward path does not implement plain Qwen3.
-        .status = .supported,
-        .tested_profiles = &.{ "amd-rdna4-32gb", "intel-arc" },
-        .tested_backend = .vulkan,
-    },
-    .{
         .id = "qwen38-27b-q4k-m",
         .display_name = "Qwen3.8 27B Dense Q4_K_M",
         .release_date = "2026-08-14",
@@ -791,7 +767,6 @@ test "backend load capability follows the entry architecture, not its id" {
         .{ .id = "qwen4-35b-a3b-q4k-m", .vulkan = false, .metal = false, .cuda = false, .rocm = true },
         .{ .id = "inkling-2-mini-q4-0", .vulkan = true, .metal = false, .cuda = false, .rocm = true },
         // Plain Qwen3 (the `qwen2` runtime architecture) has no native forward.
-        .{ .id = "qwen3-0.6b-q8-0", .vulkan = true, .metal = true, .cuda = false, .rocm = false },
         .{ .id = "qwen35-9b-q4k-m", .vulkan = true, .metal = true, .cuda = true, .rocm = true },
         .{ .id = "gemma4-26b-a4b-q4k-m", .vulkan = true, .metal = true, .cuda = true, .rocm = true },
         .{ .id = "muse-glimmer-30b-q4k-m", .vulkan = true, .metal = true, .cuda = true, .rocm = true },
@@ -841,26 +816,6 @@ test "find returns known entry" {
 test "Qwen4 replaces the retired Qwen3.6 35B-A3B entry" {
     try std.testing.expect(find("qwen36-35b-a3b-q4k-xl") == null);
     try std.testing.expect(find("qwen4-35b-a3b-q4k-m") != null);
-}
-
-test "starter inference qualification stays Vulkan-only and is not a chat recommendation" {
-    const entry = find("qwen3-0.6b-q8-0") orelse return error.TestExpectedEqual;
-    try std.testing.expect(entry.status == .supported);
-    try std.testing.expect(!entry.recommended_for_chat);
-    try std.testing.expect(!entry.thinking_stable);
-    try std.testing.expectEqual(@as(u32, 2048), entry.default_context_length);
-    try std.testing.expectEqual(@as(usize, 2), entry.tested_profiles.len);
-    try std.testing.expect(supportsProfile(entry.*, "amd-rdna4-32gb"));
-    try std.testing.expect(supportsProfile(entry.*, "intel-arc"));
-    try std.testing.expect(!supportsProfile(entry.*, apple_silicon_profile));
-    try std.testing.expect(supportsBackend(entry.*, .vulkan));
-    try std.testing.expect(supportsProfileForBackend(entry.*, "amd-rdna4-32gb", .vulkan));
-    try std.testing.expect(supportsProfileForBackend(entry.*, "intel-arc", .vulkan));
-    try std.testing.expect(!supportsProfileForBackend(entry.*, "amd-rdna4-16gb", .vulkan));
-    for ([_]CatalogBackend{ .metal, .cuda, .rocm }) |backend| {
-        try std.testing.expect(!supportsBackend(entry.*, backend));
-        try std.testing.expect(!supportsProfileForBackend(entry.*, "amd-rdna4-32gb", backend));
-    }
 }
 
 test "ROCm profiles use AMD gfx identity and total VRAM rather than CUDA or free memory" {
@@ -1189,8 +1144,8 @@ test "inference support does not imply validated chat or thinking" {
     // quality. Keep those recommendations tied to their own evidence.
     for (&entries) |entry| {
         if (entry.status == .supported and !entry.thinking_stable) {
-            // The starter's native inference checks pass even though its
-            // reasoning/coding outcomes do not justify recommendations.
+            // Native inference checks can pass even when reasoning/coding
+            // outcomes do not justify recommendations.
             try std.testing.expect(!entry.recommended_for_chat);
         }
     }

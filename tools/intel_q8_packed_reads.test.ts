@@ -8,7 +8,9 @@ const report = read('../site/public/zinc/validation/intel-q8-packed-reads-2026-1
 const support = read(
   '../site/public/zinc/validation/intel-native-sycl-fp32-baseline-2026-11-09.json',
 );
-const policy = read('../config/release/targets.json');
+// Qwen3 0.6B left the live release policy on 2026-12-17; check this evidence
+// against the policy it was recorded under.
+const policy = read('fixtures/release-targets-2026-12-10.json');
 const medianOfThree = (values: number[]) => {
   expect(values).toHaveLength(3);
   return [...values].sort((a, b) => a - b)[1];

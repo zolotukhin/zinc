@@ -19,12 +19,6 @@ from release_lib import ROOT, environment_main_only, environment_requires_review
 REPOSITORY = "zolotukhin/zinc"
 WORKFLOW = ".github/workflows/release-candidate.yml"
 PUBLIC_FILES = {"release-manifest.json", "validation.json", "release-policy.json", "SHA256SUMS.txt", "install.sh", "release-notes.md", "provenance.jsonl"}
-# Qualification roles and managed-catalog profiles use different names. An
-# expanded stable launch must explicitly review this mapping with the catalog.
-STARTER_CATALOG_PROFILES = {
-    "vulkan-rdna4": "amd-rdna4-32gb",
-    "vulkan-intel-xe2": "intel-arc",
-}
 
 
 def gh(args, body=None, optional=False):
@@ -69,25 +63,7 @@ def catalog_field(entry, name, pattern):
     return values[0]
 
 
-def catalog_tested_profiles(entry, catalog):
-    values = re.findall(r"^\s*\.tested_profiles\s*=\s*&\.\{([\s\S]*?)\}\s*,", entry, re.M)
-    require(len(values) == 1, "starter tested profiles must be one explicit catalog list")
-    text = re.sub(r"//[^\n]*", "", values[0]).strip()
-    items = text.split(",") if text else []
-    if items and not items[-1].strip():
-        items.pop()
-    aliases = dict(re.findall(r'^pub const ([a-z_][a-z_0-9]*)\s*=\s*"([a-z][a-z0-9-]*)";', catalog, re.M))
-    profiles = []
-    for item in items:
-        item = item.strip()
-        literal = re.fullmatch(r'"([a-z][a-z0-9-]*)"', item)
-        require(literal is not None or item in aliases, "starter catalog profile must be an explicit string or string constant")
-        profiles.append(literal.group(1) if literal else aliases[item])
-    require(len(profiles) == len(set(profiles)), "starter catalog profiles are duplicated")
-    return set(profiles)
-
-
-def validate_catalog(catalog, release_version):
+def validate_catalog(catalog):
     for model in policy()["models"]:
         entry = re.search(r'\.id = "' + re.escape(model["id"]) + r'",([\s\S]*?)(?=\n    \},)', catalog)
         require(entry is not None, "release model is missing from the shipped catalog")
@@ -98,23 +74,6 @@ def validate_catalog(catalog, release_version):
                 "shipped model size differs from release policy")
         context = int(catalog_field(text, "default_context_length", r"[0-9][0-9_]*").replace("_", ""))
         require(0 < context <= model["context"], "shipped model default context exceeds its qualification or is invalid")
-        if model["id"] == "qwen3-0.6b-q8-0" and "-" not in release_version.split("+")[0]:
-            require(catalog_field(text, "status", r"\.[a-z_]+") == ".supported",
-                    "stable release requires the starter model to be qualified and promoted in the catalog; first run a nightly/RC, review the evidence, then build a new final-version candidate")
-            require(catalog_field(text, "tested_backend", r"\.[a-z_]+") == ".vulkan" and
-                    catalog_field(text, "recommended_for_chat", r"true|false") == "false" and
-                    catalog_field(text, "thinking_stable", r"true|false") == "false",
-                    "starter qualification is Vulkan inference only; chat/thinking require separate reviewed evidence")
-            # The starter runs on Vulkan only. A launch without a Vulkan profile
-            # (0.3.0 shipped ROCm alone) re-qualifies no starter profile, so
-            # its catalog entry keeps the evidence of the release that did.
-            profiles = [p["id"] for p in release_policy(policy())["gpu_profiles"] if model["id"] in p["models"]]
-            if profiles:
-                require(all(p in STARTER_CATALOG_PROFILES for p in profiles),
-                        "stable starter qualification needs an explicit catalog mapping for every selected profile")
-                required = {STARTER_CATALOG_PROFILES[p] for p in profiles}
-                require(required.issubset(catalog_tested_profiles(text, catalog)),
-                        "stable starter catalog coverage is missing selected release profiles: " + ", ".join(sorted(required)))
 
 
 def verify_remote_assets(directory, tag):
@@ -239,7 +198,7 @@ def main():
         gh(["run", "download", args.run, "--repo", REPOSITORY, "--name", "release-candidate", "--dir", str(directory)])
     data = verify_bundle(directory, args.run, run)
     catalog = subprocess.check_output(["git", "show", data["commit"] + ":src/model/catalog.zig"], cwd=ROOT, text=True)
-    validate_catalog(catalog, data["version"])
+    validate_catalog(catalog)
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
             stream.write("version=" + data["version"] + "\ncommit=" + data["commit"] + "\n")

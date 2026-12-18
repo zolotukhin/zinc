@@ -69,28 +69,28 @@
       "target": "macos-aarch64-metal",
       "family": "apple7",
       "runner_variable": "ZINC_RUNNER_METAL_APPLE7",
-      "models": ["qwen3-0.6b-q8-0"]
+      "models": ["gemma4-26b-a4b-q4k-m"]
     },
     {
       "id": "metal-apple8",
       "target": "macos-aarch64-metal",
       "family": "apple8",
       "runner_variable": "ZINC_RUNNER_METAL_APPLE8",
-      "models": ["qwen3-0.6b-q8-0"]
+      "models": ["gemma4-26b-a4b-q4k-m"]
     },
     {
       "id": "metal-apple9",
       "target": "macos-aarch64-metal",
       "family": "apple9",
       "runner_variable": "ZINC_RUNNER_METAL_APPLE9",
-      "models": ["qwen3-0.6b-q8-0", "qwen38-27b-q4k-m", "gemma4-31b-q4k-m", "gemma4-26b-a4b-q4k-m"]
+      "models": ["qwen38-27b-q4k-m", "gemma4-31b-q4k-m", "gemma4-26b-a4b-q4k-m"]
     },
     {
       "id": "metal-apple10",
       "target": "macos-aarch64-metal",
       "family": "apple10",
       "runner_variable": "ZINC_RUNNER_METAL_APPLE10",
-      "models": ["qwen3-0.6b-q8-0"]
+      "models": ["gemma4-26b-a4b-q4k-m"]
     },
     {
       "id": "vulkan-rdna3",
@@ -98,7 +98,7 @@
       "target": "linux-x86_64-vulkan",
       "family": "rdna3",
       "runner_variable": "ZINC_RUNNER_RDNA3",
-      "models": ["qwen3-0.6b-q8-0"]
+      "models": ["gemma4-26b-a4b-q4k-m"]
     },
     {
       "id": "vulkan-rdna4",
@@ -106,7 +106,7 @@
       "target": "linux-x86_64-vulkan",
       "family": "rdna4",
       "runner_variable": "ZINC_RUNNER_RDNA4",
-      "models": ["qwen3-0.6b-q8-0", "gemma4-31b-q4k-m", "gemma4-26b-a4b-q4k-m", "qwen38-27b-q4k-m"]
+      "models": ["gemma4-31b-q4k-m", "gemma4-26b-a4b-q4k-m", "qwen38-27b-q4k-m"]
     },
     {
       "id": "vulkan-strix-halo",
@@ -114,16 +114,15 @@
       "target": "linux-x86_64-vulkan",
       "family": "strix-halo",
       "runner_variable": "ZINC_RUNNER_STRIX_HALO",
-      "models": ["qwen3-0.6b-q8-0"]
+      "models": ["gemma4-26b-a4b-q4k-m"]
     },
     {
       "id": "vulkan-intel-xe2",
       "target": "linux-x86_64-vulkan",
       "family": "intel-xe2",
       "runner_variable": "ZINC_RUNNER_INTEL_XE2",
-      "models": ["qwen3-0.6b-q8-0", "qwen38-27b-q4k-m"],
+      "models": ["qwen38-27b-q4k-m"],
       "benchmark_models": [
-        "qwen3-0.6b-q8-0",
         "gemma4-31b-q4k-m",
         "gemma4-26b-a4b-q4k-m",
         "qwen38-27b-q4k-m"
@@ -138,16 +137,6 @@
     }
   ],
   "models": [
-    {
-      "id": "qwen3-0.6b-q8-0",
-      "repository": "Qwen/Qwen3-0.6B-GGUF",
-      "revision": "23749fefcc72300e3a2ad315e1317431b06b590a",
-      "file": "Qwen3-0.6B-Q8_0.gguf",
-      "size_bytes": 639446688,
-      "sha256": "9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031",
-      "context": 2048,
-      "license": "apache-2.0"
-    },
     {
       "id": "qwen38-27b-q4k-m",
       "repository": "unsloth/Qwen3.8-27B-GGUF",

@@ -77,7 +77,7 @@ outputs across three balanced rounds. Prefill improves 10–19% in every workloa
 and round; decode stays within 1%.
 
 Production selects the separate Intel shader only for the qualified all-Q8
-dense Qwen graph, currently the managed starter. `ZINC_INTEL_Q8_PREFILL=0` keeps
+dense Qwen graph, which was the Qwen3 0.6B starter. `ZINC_INTEL_Q8_PREFILL=0` keeps
 the generic shader, as does a missing or rejected Intel pipeline. Other GPUs
 and mixed-quantization/recurrent graphs retain their existing shader. These
 results establish an internal prefill gain, with natural EOS retained; they
