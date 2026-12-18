@@ -1296,11 +1296,25 @@ extern "C" __global__ void inkling_attention_lanes(
     }
     __syncthreads();
     const unsigned d = 2 * threadIdx.x;
+    const auto value_at = [&](unsigned i) {
+        const unsigned slot = i < contiguous ? first_slot + i : i - contiguous;
+        return *reinterpret_cast<const __half2*>(values + size_t(slot) * kv_width + head_offset + d);
+    };
     float out0 = 0.0f, out1 = 0.0f;
-    for (unsigned i = 0; i < len; ++i) {
-        const size_t value_row = i < contiguous ? first_row + size_t(i) * kv_width
-                                                : head_offset + size_t(i - contiguous) * kv_width;
-        const __half2 value = *reinterpret_cast<const __half2*>(values + value_row + d);
+    // Load eight keys' values ahead of their products, which stay in order.
+    unsigned i = 0;
+    for (; i + 8 <= len; i += 8) {
+        __half2 value[8];
+        #pragma unroll
+        for (unsigned u = 0; u < 8; ++u) value[u] = value_at(i + u);
+        #pragma unroll
+        for (unsigned u = 0; u < 8; ++u) {
+            out0 = fmaf(scores[i + u], __low2float(value[u]), out0);
+            out1 = fmaf(scores[i + u], __high2float(value[u]), out1);
+        }
+    }
+    for (; i < len; ++i) {
+        const __half2 value = value_at(i);
         out0 = fmaf(scores[i], __low2float(value), out0);
         out1 = fmaf(scores[i], __high2float(value), out1);
     }
