@@ -2807,6 +2807,7 @@ export function canonicalModelIdFromPath(modelFile) {
     if (parent && parent !== 'models') return parent.toLowerCase();
   }
 
+  // Qwen3-0.6B-Q8_0.gguf maps to the catalog's former qwen3-0.6b-q8-0.
   return path
     .basename(modelFile, path.extname(modelFile))
     .toLowerCase()
@@ -2827,7 +2828,6 @@ export function canonicalModelIdFromPath(modelFile) {
     .replace(/^qwen3-5-/, 'qwen35-')
     .replace(/^qwen-3-5-/, 'qwen35-')
     .replace(/^qwen-3-/, 'qwen3-')
-    // Qwen3-0.6B-Q8_0.gguf names the catalog's former qwen3-0.6b-q8-0.
     .replace(/^qwen3-0-6b-/, 'qwen3-0.6b-')
     .replace(/-ud-(q[0-9].*)$/, '-$1')
     .replace(/-q([0-9])-k-([a-z0-9]+)/g, '-q$1k-$2')
