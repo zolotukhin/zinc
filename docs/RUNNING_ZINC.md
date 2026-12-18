@@ -82,14 +82,15 @@ Select MTP in browser chat or set `enable_mtp: true` on an API request.
 Use `ZINC_INKLING_DSPARK_DEFAULT=1` to enable it by default or to use it for
 terminal prompts. [Comparison with llama.cpp and long-context measurements](/blog/2026-11-26-inkling-2-mini-amd-rx-9070-xt-radeon-ai-pro-r9700-benchmarks/).
 
-### Use larger prefill batches on ROCm
+### Prompt chunk size on ROCm
 
-On ROCm (0.2.0 and later), set `ZINC_INKLING_PREFILL_BATCH=128` to process long
-prompts in 128-token batches. The default batch is 64. The option uses packed
-Q8 activations and allocates additional projection scratch space.
+On ROCm, Inkling reads a prompt in chunks of up to 512 tokens. If free VRAM is
+short at load time, it uses smaller chunks and logs the size it chose.
+`ZINC_INKLING_PREFILL_BATCH` sets the largest chunk: a multiple of 64 from 64 to
+1024. Every size gives the same output. Earlier releases used 64-token chunks.
 
 ```bash
-ZINC_INKLING_PREFILL_BATCH=128 \
+ZINC_INKLING_PREFILL_BATCH=1024 \
   zinc chat --model-id inkling-2-mini-q4-0 --context 8192 --parallel 1
 ```
 

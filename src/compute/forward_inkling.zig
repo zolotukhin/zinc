@@ -31,14 +31,14 @@ const max_prefill_batch = 16 * prefill_panel;
 /// Each chunk streams every routed expert's weights once, so wider chunks
 /// read them fewer times per prompt token.
 const default_prefill_batch = 8 * prefill_panel;
+/// The fewest rows of a chunk that give its dense Q4_0 projections and its
+/// experts 64-column tiles. Narrower grids leave the card idle.
+const default_wide_dense_rows = 256;
+const default_wide_expert_rows = 128;
 /// Device memory a chunk wider than 64 rows leaves free beside its scratch:
 /// the rest of the engine (native_memory_estimate.inkling_runtime_bytes, with
 /// 64-row scratch) and the context fit's headroom.
-const default_wide_dense_rows = 256;
-const default_wide_expert_rows = 128;
 const wide_prefill_reserve: u64 = 1536 * 1024 * 1024;
-/// Below this many rows a chunk takes the row-wise matrix kernels instead of
-/// the 16-row tiles (useMatrixTiles), which round differently.
 const attn_tile = inkling.attention_tile;
 const logit_partials = 128;
 const verify_rows = 8;
@@ -557,7 +557,7 @@ pub const ForwardInkling = struct {
         const use_q8 = model.inkling_expert_layout == .blocked or tuningEnabled("ZINC_INKLING_Q8");
         const use_graphs = tuningEnabled("ZINC_INKLING_GRAPH") and host_io.getenv("ZINC_ROCM_TIME_KERNEL") == null;
         // Wider chunks need the packed Q8 path, whose kernels give every
-        // panel the same result in a chunk of any width (see chunkRows).
+        // panel the same result in a chunk of any width (inkling.promptChunkRows).
         // They take scratch that the context fit does not plan for, so they
         // narrow until wide_prefill_reserve stays free beside it.
         const requested = try prefillBatchSetting();
