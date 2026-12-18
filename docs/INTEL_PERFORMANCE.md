@@ -174,8 +174,8 @@ installed pair fails package qualification.
 ## Matched GPU benchmarks
 
 [`tools/benchmark_intel.py`](https://github.com/zolotukhin/zinc/blob/main/tools/benchmark_intel.py) runs on the remote Linux
-worker. It covers the six Intel benchmark models (`benchmark_models` in
-`config/release/targets.json`: the four release-gating Qwen models plus Gemma 4
+worker. It covers the four Intel benchmark models (`benchmark_models` in
+`config/release/targets.json`: the two release-gating Qwen models plus Gemma 4
 31B and 26B-A4B) with the existing four
 workloads: short chat, medium context, long context, and extended decode. It first
 runs 376 numerical cases, tokenizer parity, complete native-reference
@@ -272,7 +272,7 @@ extra and invalid measurements can be distinguished. `measured_dimensions`
 counts dimensions with complete paired data across every round;
 `headline_eligible` also requires all dimensions to be measured.
 
-`all_models_all_dimensions_better` requires the complete six-model benchmark matrix,
+`all_models_all_dimensions_better` requires the complete four-model benchmark matrix,
 all four full-budget workloads, at least three rounds with three measurements
 per engine/workload, and improvement in every measured dimension in every round.
 The matched single-slot F16 KV, MTP-off and disabled-cache settings must also

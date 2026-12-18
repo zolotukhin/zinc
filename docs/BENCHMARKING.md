@@ -8,7 +8,7 @@ The [benchmark dashboard](https://zolotukhin.ai/zinc/benchmarks/) renders the me
 
 The dashboard shows ROCm as the AMD results for the RX 9070 XT and Radeon AI PRO
 R9700; their AMD Vulkan views are kept in a Legacy Vulkan section. The RX 9070 XT
-rows cover Inkling 2 Mini, Qwen 3.5 9B, Qwen 3.8 27B, and Muse Glimmer 30B. The
+rows cover Inkling 2 Mini, Qwen 3.8 27B, and Muse Glimmer 30B. The
 legacy Vulkan view also includes the Qwen3 0.6B release qualification model.
 The table records the configured context and shows the failure reason when a
 model or workload cannot run. Each completed measurement
@@ -128,7 +128,7 @@ RDNA suite runs sync into `/root/zinc-bench` by default. Keep that checkout isol
 For password-auth Intel nodes, the suite reads `ZINC_INTEL_SSH_PASSWORD`, `ZINC_INTEL_SSH_PASSWORD_ENV`, or `ZINC_INTEL_SSH_PASSWORD_FILE` and drives `ssh`/`rsync` through `SSH_ASKPASS`. The generic `loops/optimize_gpu.ts` loop accepts the same variables, plus the `ZINC_GPU_*` equivalents. The generated benchmark commands reference only the env-var name or file path, not the password itself. Remove the temporary secret after the node is converted to key-based SSH.
 
 The default RDNA suite covers Inkling 2 Mini Q4_0, Muse Glimmer 30B Q4_K_M,
-Qwen 3.5 9B Q4_K_M, Qwen 3.8 27B Q4_K_M and, with `--rdna-backend rocm`,
+Qwen 3.8 27B Q4_K_M and, with `--rdna-backend rocm`,
 Qwen4 35B-A3B Q4_K_M. Gemma runs only when named with `--models`.
 To run Inkling alone, pass `--models inkling-2-mini-q4-0`. Its default context is
 4,096 tokens. Choose an explicit Gemma model ID with `--models` for a local
@@ -179,7 +179,7 @@ replaces only a passing model's rows and preserves its complete old record and
 caution in measurement history.
 
 The [Intel Arc protocol](INTEL_PERFORMANCE.md) extends these correctness and
-matched-server checks to the six Intel benchmark models (four of them gate
+matched-server checks to the four Intel benchmark models (two of them gate
 releases), with streaming
 first-content latency, startup, and process/GPU memory evidence. Both model
 inference engines use the Intel GPU; there is no CPU-only inference baseline.

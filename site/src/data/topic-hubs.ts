@@ -246,7 +246,7 @@ export const topicHubs: TopicHub[] = [
       {
         title: 'ZINC performance status',
         href: '/zinc/benchmarks/',
-        description: 'Current AMD, Intel Arc, Metal, and CUDA results for the models you may use as local coding backends.',
+        description: 'Current AMD, Intel Arc, and Metal results for the models you may use as local coding backends.',
       },
     ],
     docs: [

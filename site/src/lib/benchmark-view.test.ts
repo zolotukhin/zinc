@@ -284,13 +284,8 @@ test('unavailable measurements retain their correctness note and investigation l
 });
 
 test('the dashboard covers every current RX 9070 XT and Intel Arc model and workload', () => {
-  const radeonModels = [
-    'inkling-2-mini-q4-0',
-    'muse-glimmer-30b-q4k-m',
-    'qwen35-9b-q4k-m',
-    'qwen38-27b-q4k-m',
-  ];
-  const intelModels = ['qwen3-0.6b-q8-0', 'qwen35-9b-q4k-m', 'qwen38-27b-q4k-m'];
+  const radeonModels = ['inkling-2-mini-q4-0', 'muse-glimmer-30b-q4k-m', 'qwen38-27b-q4k-m'];
+  const intelModels = ['qwen3-0.6b-q8-0', 'qwen38-27b-q4k-m'];
   expect(
     data.targets.flatMap((target) => target.models).some((model) => model.id.startsWith('gemma')),
   ).toBe(false);

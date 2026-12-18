@@ -34,7 +34,6 @@ const rate = (value: number | null) => value == null ? '—' : value.toFixed(2);
 const examples = [
   { id: 'qwen4-35b-a3b-q4k-m', label: 'Qwen4 35B-A3B Q4_K_M', short: 'Qwen4' },
   { id: 'inkling-2-mini-q4-0', label: 'Inkling 2 Mini Q4_0', short: 'Inkling' },
-  { id: 'qwen35-9b-q4k-m', label: 'Qwen 3.5 9B Q4_K_M', short: 'Qwen 3.5' },
   { id: 'qwen38-27b-q4k-m', label: 'Qwen 3.8 27B Q4_K_M', short: 'Qwen 3.8' },
 ].map(({ id, label, short }) => {
   const model = target?.models?.find((model: any) => model.id === id);
