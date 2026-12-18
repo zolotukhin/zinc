@@ -70,6 +70,7 @@ const Kernel = enum {
     inkling_q4_0_q8_shared4,
     inkling_q4_0_wmma,
     inkling_q4_0_wmma4,
+    inkling_q4_0_wmma4h,
     build_expert_order_padded,
     build_expert_order_padded_4,
     build_expert_order_padded_16,
@@ -513,6 +514,10 @@ pub const ForwardInkling = struct {
     /// (inkling_attention) in place of one (inkling_attention_lanes), which
     /// writes the same bits with fewer instructions.
     attention_lanes: bool,
+    /// ZINC_INKLING_WMMA4_HOIST=0 takes inkling_q4_0_wmma4 for 64-column
+    /// tiles in place of inkling_q4_0_wmma4h, which issues each block's loads
+    /// together; the same bits.
+    wmma4_hoist: bool,
     /// ZINC_INKLING_SITU_Q8=0 computes a prompt chunk's expert activation
     /// and packs it to Q8 in two kernels, as before; the bits are the same.
     situ_q8: bool,
@@ -599,6 +604,7 @@ pub const ForwardInkling = struct {
             .wide_dense_rows = rowsSetting("ZINC_INKLING_WIDE_DENSE", default_wide_dense_rows),
             .wide_expert_rows = rowsSetting("ZINC_INKLING_WIDE_EXPERTS", default_wide_expert_rows),
             .attention_lanes = tuningEnabled("ZINC_INKLING_ATTN_LANES"),
+            .wmma4_hoist = tuningEnabled("ZINC_INKLING_WMMA4_HOIST"),
             .situ_q8 = !std.mem.eql(u8, host_io.getenv("ZINC_INKLING_SITU_Q8") orelse "1", "0"),
         };
         errdefer self.freeViewsAndPipelines();
@@ -1023,7 +1029,8 @@ pub const ForwardInkling = struct {
         } else {
             const columns: u32 = if (self.wideTiles(count, p.routes)) 64 else 16;
             const tiles = if (p.routes == 0) groups(count, columns) else expertGroups(count, p.routes, self.d.experts, columns);
-            self.dispatch(cmd, if (columns == 64) .inkling_q4_0_wmma4 else .inkling_q4_0_wmma, .{ groups(p.rows, 32), tiles, 1 }, &.{
+            const kernel: Kernel = if (columns == 16) .inkling_q4_0_wmma else if (self.wmma4_hoist) .inkling_q4_0_wmma4h else .inkling_q4_0_wmma4;
+            self.dispatch(cmd, kernel, .{ groups(p.rows, 32), tiles, 1 }, &.{
                 &w.gpu_buffer, &s.q8, &s.expert_order, &s.expert_groups, y,
             }, MatrixTile{ .rows = p.rows, .cols = p.cols, .count = count, .routes = p.routes, .per_route = p.per_route, .blocked = p.blocked });
         }

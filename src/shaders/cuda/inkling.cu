@@ -577,6 +577,122 @@ extern "C" __global__ void inkling_q4_0_wmma4(
     }
 }
 
+// inkling_q4_0_wmma4 with the weight layout and the number of active
+// fragments fixed per instance, so a 32-wide block's loads sit in one basic
+// block and issue together: one memory round trip per block instead of one
+// for the scale and more for the words and activations. The arithmetic is
+// inkling_q4_0_wmma4's, so the two write the same bits.
+template<bool Blocked, unsigned A>
+__device__ __forceinline__ void q4_0_wmma4_hoisted(
+        const unsigned char* weights, const Q8Block* activations, const unsigned* order, float* output,
+        const MatrixTile& p, unsigned expert) {
+    constexpr unsigned missing = 0xffffffffu;
+    const unsigned wave = threadIdx.x / 32;
+    const unsigned lane = threadIdx.x & 31;
+    const unsigned half = lane / 16;
+    const unsigned row_base = blockIdx.x * 32 + wave * 16;
+    const unsigned weight_row = row_base + (lane & 15);
+    const unsigned blocks = p.cols / 32;
+    unsigned routes[A];
+    bool valid[A];
+    const Q8Block* sources[A];
+    #pragma unroll
+    for (unsigned f = 0; f < A; ++f) {
+        const unsigned column = blockIdx.y * 64 + f * 16 + (lane & 15);
+        const unsigned packed_route = p.routes ? order[column] : 0;
+        valid[f] = p.routes ? packed_route != missing : column < p.count;
+        const unsigned token = p.routes ? packed_route >> 16 : column;
+        routes[f] = p.routes ? token * p.routes + (packed_route & 0xffff) : column;
+        // Padding columns read row 0, a valid row, and are never written.
+        sources[f] = activations + size_t(valid[f] ? (p.per_route ? routes[f] : token) : 0) * blocks;
+    }
+    const size_t row_index = size_t(expert) * p.rows + min(weight_row, p.rows - 1);
+    const bool row_valid = weight_row < p.rows;
+    const unsigned char* row_data = weights + row_index * blocks * 18;
+
+    using I32x2 = __attribute__((__vector_size__(8))) int;
+    using I32x8 = __attribute__((__vector_size__(32))) int;
+    float accum[A][8] = {};
+    for (unsigned block = 0; block < blocks; ++block) {
+        unsigned bits0, bits1;
+        unsigned short scale_bits;
+        if constexpr (Blocked) {
+            const auto* tile = blocked_q4_tile(weights, row_index, blocks, block);
+            const unsigned slot = (row_index & 3) * 4 + (block & 3);
+            const uint2 words = *reinterpret_cast<const uint2*>(tile + slot * 16 + half * 8);
+            bits0 = words.x;
+            bits1 = words.y;
+            scale_bits = reinterpret_cast<const unsigned short*>(tile + 256)[slot];
+        } else {
+            const unsigned char* row = row_data + block * 18;
+            bits0 = inkling_load_q4_word(row + 2 + half * 8);
+            bits1 = inkling_load_q4_word(row + 6 + half * 8);
+            scale_bits = *reinterpret_cast<const unsigned short*>(row);
+        }
+        I32x2 xlo[A], xhi[A];
+        float x_scale[A];
+        #pragma unroll
+        for (unsigned f = 0; f < A; ++f) {
+            const Q8Block* x = sources[f] + block;
+            xlo[f] = I32x2{x->words[half * 2], x->words[half * 2 + 1]};
+            xhi[f] = I32x2{x->words[half * 2 + 4], x->words[half * 2 + 5]};
+            x_scale[f] = x->scale;
+        }
+        const float weight_scale = row_valid ? zinc_half_to_float(scale_bits) : 0.0f;
+        const I32x2 lo = {inkling_signed_nibbles(bits0), inkling_signed_nibbles(bits1)};
+        const I32x2 hi = {inkling_signed_nibbles(bits0 >> 4), inkling_signed_nibbles(bits1 >> 4)};
+        float d[8];
+        #pragma unroll
+        for (unsigned i = 0; i < 8; ++i) d[i] = __shfl(weight_scale, half * 8 + i, 32);
+        #pragma unroll
+        for (unsigned f = 0; f < A; ++f) {
+            I32x8 dot = {};
+            dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, lo, true, xlo[f], dot, true);
+            dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, hi, true, xhi[f], dot, true);
+            #pragma unroll
+            for (unsigned i = 0; i < 8; ++i) accum[f][i] = fmaf(d[i] * x_scale[f], float(dot[i]), accum[f][i]);
+        }
+    }
+    #pragma unroll
+    for (unsigned f = 0; f < A; ++f) {
+        if (!valid[f]) continue;
+        #pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+            const unsigned row = row_base + half * 8 + i;
+            if (row < p.rows) output[size_t(routes[f]) * p.rows + row] = accum[f][i];
+        }
+    }
+}
+
+template<bool Blocked>
+__device__ __forceinline__ void q4_0_wmma4_hoisted_any(
+        const unsigned char* weights, const Q8Block* activations, const unsigned* order, float* output,
+        const MatrixTile& p, unsigned expert) {
+    // A fragment that starts with padding holds no routes, nor do the ones after it.
+    unsigned active = 0;
+    #pragma unroll
+    for (unsigned f = 0; f < 4; ++f) {
+        const unsigned first = blockIdx.y * 64 + f * 16;
+        active += (p.routes ? order[first] != 0xffffffffu : first < p.count) ? 1 : 0;
+    }
+    switch (active) {
+        case 1: q4_0_wmma4_hoisted<Blocked, 1>(weights, activations, order, output, p, expert); break;
+        case 2: q4_0_wmma4_hoisted<Blocked, 2>(weights, activations, order, output, p, expert); break;
+        case 3: q4_0_wmma4_hoisted<Blocked, 3>(weights, activations, order, output, p, expert); break;
+        case 4: q4_0_wmma4_hoisted<Blocked, 4>(weights, activations, order, output, p, expert); break;
+        default: break;
+    }
+}
+
+extern "C" __global__ void inkling_q4_0_wmma4h(
+        const unsigned char* weights, const Q8Block* activations, const unsigned* order,
+        const unsigned* groups, float* output, MatrixTile p) {
+    const unsigned expert = p.routes ? groups[blockIdx.y] : 0;
+    if (expert == 0xffffffffu) return;
+    if (p.blocked) q4_0_wmma4_hoisted_any<true>(weights, activations, order, output, p, expert);
+    else q4_0_wmma4_hoisted_any<false>(weights, activations, order, output, p, expert);
+}
+
 struct Embed { unsigned hidden, type; };
 extern "C" __global__ void inkling_embed(
         const unsigned char* embeddings, const unsigned* ids, float* out, Embed p) {
