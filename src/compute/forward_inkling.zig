@@ -511,6 +511,9 @@ pub const ForwardInkling = struct {
     /// ZINC_INKLING_ATTN_ROWS (4, 8 or 16): prompt attention takes that many
     /// rows per block (inkling_attention_rowsN), the same bits; 0 one.
     attention_rows: u32,
+    /// ZINC_INKLING_SITU_Q8=0 computes a prompt chunk's expert activation
+    /// and packs it to Q8 in two kernels, as before; the bits are the same.
+    situ_q8: bool,
     graphs: [graph_buckets]?*shim.CudaGraph = @splat(null),
     verification: ?Verification = null,
     draft: ?dspark.Draft = null,
@@ -592,6 +595,7 @@ pub const ForwardInkling = struct {
             .use_q8 = use_q8,
             .use_graphs = use_graphs,
             .wmma4 = std.mem.eql(u8, host_io.getenv("ZINC_INKLING_WMMA4") orelse "0", "1"),
+            .situ_q8 = !std.mem.eql(u8, host_io.getenv("ZINC_INKLING_SITU_Q8") orelse "1", "0"),
             .attention_rows = std.fmt.parseInt(u32, host_io.getenv("ZINC_INKLING_ATTN_ROWS") orelse "0", 10) catch 0,
         };
         errdefer self.freeViewsAndPipelines();
@@ -1412,7 +1416,7 @@ pub const ForwardInkling = struct {
         const activation_grid = .{ groups(d.expert_width, threads), count * d.active, @as(u32, 1) };
         // Wherever the down projection packs its input to Q8 (as matrix()
         // does), pack the activation as it is computed: the same blocks.
-        const packed_down = count == 1 or self.verifying or tile >= 16 or self.blocked_experts;
+        const packed_down = count == 1 or self.verifying or (self.situ_q8 and (tile >= 16 or self.blocked_experts));
         if (packed_down and self.use_q8 and l.down.info.type_ == .q4_0) {
             self.dispatch(cmd, .inkling_situ_q8, activation_grid, &.{ &s.gate_up, &s.q8 }, activation);
             self.packedQ4(cmd, l.down, &s.expert_result, .{
