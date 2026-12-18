@@ -136,21 +136,29 @@ pub const entries = [_]CatalogEntry{
         },
     },
     .{
+        // Muse Glimmer 1.5 (2026-12-18) replaces 1.0: same muse-glimmer
+        // architecture (52 blocks, GQA 32/2, head_dim 128, SWA 2048, vocab
+        // 202048 — checked against the GGUF header), fully retrained INT4 QAD
+        // weights shipped as Q4_K. Hardware re-qualification for the new file
+        // is pending; the tested profile carries over from 1.0.
         .id = "muse-glimmer-30b-q4k-m",
-        .display_name = "Muse Glimmer 30B Q4_K_M",
-        .release_date = "2026-08-09",
+        .display_name = "Muse Glimmer 1.5 30B Q4_K",
+        .release_date = "2026-12-18",
         .family = "muse-glimmer",
         .format = "gguf",
-        .quantization = "Q4_K_M",
-        .file_name = "Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf",
-        .homepage_url = "https://huggingface.co/meta-models/Muse-Glimmer-30B-GGUF",
-        .download_url = "https://huggingface.co/meta-models/Muse-Glimmer-30B-GGUF/resolve/b44f1072cf75e918a1b82a3a17b45c4389b076e7/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf?download=true",
-        .sha256 = "4cc57c0f51040a226e5a72cc47b7613f7772950e460a665f7083de89f183f60e",
-        .size_bytes = 16_756_683_904,
+        .quantization = "Q4_K",
+        .file_name = "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        .homepage_url = "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF",
+        .download_url = "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf?download=true",
+        .sha256 = "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+        .size_bytes = 15_686_273_440,
         .required_vram_bytes = 20 * 1024 * 1024 * 1024,
         .default_context_length = 2048,
-        // Its trained length. One sequence keeps F32 K/V: 3.25 GiB on the
-        // 13 global layers, a 2,048-position ring on the sliding ones.
+        // Conservative default carried over from the 1.0 entry. 1.5 is trained
+        // for 1M+ tokens, but ZINC has not re-qualified longer contexts on
+        // hardware yet. One sequence keeps F32 K/V: 3.25 GiB on the 13 global
+        // layers, a 2,048-position ring on the sliding ones — the same layer
+        // layout as 1.0 ([Local, Local, Local, Global] x 13).
         .rocm_context_length = 131072,
         .rocm_16gb_context_length = 2048,
         .recommended_for_chat = true,
