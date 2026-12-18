@@ -14,8 +14,7 @@ Keep it running while the client uses `http://127.0.0.1:9090/v1`.
 
 Use Qwen3.5 9B as a smaller starting point. Check
 [model memory](HARDWARE_REQUIREMENTS.md#model-memory) and the
-[recorded client results](#tested-scope) before choosing a larger model. The
-0.6B installation-test model is unsuitable for these coding tasks.
+[recorded client results](#tested-scope) before choosing a larger model.
 
 On a 32 GB R9700 with the HIP archive, you can serve ZINC's main model
 [Qwen4 35B-A3B](ROCM.md#qwen4-35b-a3b) instead, with its 262,144-token default

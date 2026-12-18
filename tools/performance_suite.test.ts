@@ -755,19 +755,20 @@ test('default CUDA cases exclude unvalidated Qwen 3.8 and retired Qwen 3.5 and 3
   expect(ids).not.toContain('qwen35-9b-q4k-m');
 });
 
-test('model discovery skips retired Qwen 3.5 and 3.6 GGUFs left on a host', async () => {
+test('model discovery skips retired Qwen GGUFs left on a host', async () => {
   // Remote discovery keys on the id canonicalized from each GGUF path.
   for (const file of [
     '/root/models/Qwen3.5-9B-Q4_K_M.gguf',
     '/root/models/Qwen3.6-27B-Q4_K_M.gguf',
     '/root/models/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf',
     '/root/models/qwen35-9b-q4k-m/model.gguf',
+    '/root/models/Qwen3-0.6B-Q8_0.gguf',
+    '/root/models/qwen3-0.6b-q8-0/model.gguf',
   ])
     expect(RETIRED_BENCHMARK_MODEL_IDS.has(canonicalModelIdFromPath(file))).toBe(true);
   for (const file of [
     '/root/models/Qwen3.8-27B-Q4_K_M.gguf',
     '/root/models/qwen4-35b-a3b-q4k-m/Qwen4-35B-A3B-Q4_K_M.gguf',
-    '/root/models/Qwen3-0.6B-Q8_0.gguf',
   ])
     expect(RETIRED_BENCHMARK_MODEL_IDS.has(canonicalModelIdFromPath(file))).toBe(false);
 

@@ -47,12 +47,10 @@ The important inference split is not "gaming card versus pro card"; it is memory
 
 ## ZINC Support Status
 
-The Intel release gate (Arc Pro B70, Linux Vulkan archive) qualifies:
-
-- Qwen 3 0.6B Q8_0
-- Qwen 3.5 9B Q4_K_M
-- Qwen 3.6 27B Q4_K_M
-- Qwen 3.8 27B Q4_K_M
+The Intel release gate (Arc Pro B70, Linux Vulkan archive) qualifies Qwen 3.8
+27B Q4_K_M. 0.4.0, the latest release checked on Intel, also qualified Qwen 3.5
+9B, Qwen 3.6 27B and Qwen3 0.6B Q8_0. Qwen 3.5 and 3.6 are no longer
+benchmarked, and Qwen3 0.6B has left the catalog.
 
 Gemma 4 26B-A4B MoE and Gemma 4 31B Q4_K_M stay in the Intel catalog and
 benchmarks but no longer gate releases. The
@@ -63,9 +61,8 @@ The [published validation](https://github.com/zolotukhin/zinc/releases/download/
 records the exact packaged bytes and all three qualified GPU profiles. The
 separate [November 2 OpenCode matrix](INTEL_OPENCODE_VALIDATION.md) passes
 203/203 API probes and 18/18 coding tasks across the six larger models on its
-recorded development archive. The starter passes API and native inference
-checks but fails its three coding tasks on both engines; it is not a coding
-recommendation. Qwen 3.8's passing Intel qualification uses ordinary decode;
+recorded development archive. The Qwen3 0.6B starter passed API and native
+inference checks but failed its three coding tasks on both engines. Qwen 3.8's passing Intel qualification uses ordinary decode;
 Intel MTP remains experimental.
 
 Support does not establish a performance win. The latest recorded

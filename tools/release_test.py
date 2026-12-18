@@ -428,7 +428,7 @@ class ReleaseTest(unittest.TestCase):
     def test_worker_launcher_limits_host_access_and_keeps_inputs_read_only(self):
         config = {"name": "zinc-release-fixture", "uid": 10001, "gid": 10001, "image": "sha256:" + "a" * 64,
                   "gpu_devices": ["/dev/dri"], "gpu_groups": [100], "repository": "example/zinc", "labels": "zinc-fixture",
-                  "mounts": [{"source": str(self.root / "model"), "target": "/models/qwen3-0.6b-q8-0/model.gguf"},
+                  "mounts": [{"source": str(self.root / "model"), "target": "/models/gemma4-26b-a4b-q4k-m/model.gguf"},
                              {"source": str(self.root / "work"), "target": "/runner"}]}
         args = worker_launcher.container_args(config)
         self.assertIn("--cap-drop=ALL", args)
@@ -1521,11 +1521,18 @@ class ReleaseTest(unittest.TestCase):
             release.aggregate(SimpleNamespace(directory=directory, results=reports, version=release_version, commit=COMMIT))
 
     def test_lifecycle_evidence_is_required_and_recomputed_during_certification(self):
+        # The R9700 Vulkan role qualifies three models, so its soak includes a
+        # resident model switch; the Intel and ROCm roles qualify one each.
+        data = read_json(release_lib.POLICY_PATH)
+        data["release"] = LIVE_SCOPE
+        policy_path = self.root / "live-scope-targets.json"
+        write_json(policy_path, data)
+        scope = patch.object(release_lib, "POLICY_PATH", policy_path)
+        scope.start()
+        self.addCleanup(scope.stop)
         directory, reports = self.candidate()
         self.aggregate(directory, reports)
-        # The Intel role qualifies two models, so its soak includes a resident
-        # model switch; the ROCm role now qualifies one and has none to omit.
-        path = reports / "vulkan-intel-xe2.json"
+        path = reports / "vulkan-rdna4.json"
         original = read_json(path)
         for fault in ["missing", "failed", "partial", "memory", "handles", "wrong_model", "wrong_binary", "changed_settings", "no_swap", "no_reference"]:
             report = json.loads(json.dumps(original))
@@ -1551,9 +1558,9 @@ class ReleaseTest(unittest.TestCase):
         # A probe replaces one resident model with another, so give the
         # one-model ROCm role a second pinned model for this check.
         profile = next(p for p in data["gpu_profiles"] if p["id"] == "rocm-rdna4")
-        profile["models"] = ["qwen3-0.6b-q8-0", *profile["models"]]
+        profile["models"] = ["gemma4-26b-a4b-q4k-m", *profile["models"]]
         data["allocation_failure_probes"] = {"rocm-rdna4": [
-            {"initial_model": "qwen3-0.6b-q8-0", "replacement_model": "qwen38-27b-q4k-m", "context": 262144}]}
+            {"initial_model": "gemma4-26b-a4b-q4k-m", "replacement_model": "qwen38-27b-q4k-m", "context": 262144}]}
         policy_path = self.root / "probe-targets.json"
         write_json(policy_path, data)
         scope = patch.object(release_lib, "POLICY_PATH", policy_path)
@@ -1984,49 +1991,7 @@ class ReleaseTest(unittest.TestCase):
                 if failure != "changed_asset":
                     self.assertEqual(remote.uploads, uploads)
 
-    def starter_catalog(self, status="supported", profiles='"amd-rdna4-32gb", "intel-arc"'):
-        catalog = (ROOT / "src/model/catalog.zig").read_text()
-        # Exercise both qualification states even after the real starter is
-        # promoted; this contract must not lock the current experimental state.
-        match = re.search(r'(\.id = "qwen3-0.6b-q8-0",[\s\S]*?)(?=\n    \},)', catalog)
-        entry = re.sub(r'\.status = \.[a-z]+', '.status = .' + status, match.group(1))
-        entry = re.sub(r'\.tested_profiles\s*=\s*&\.\{[\s\S]*?\},', '.tested_profiles = &.{' + profiles + '},', entry, count=1)
-        return catalog[:match.start()] + entry + catalog[match.end():]
-
-    def test_stable_catalog_requires_reviewed_starter_qualification(self):
-        unqualified = self.starter_catalog(status="experimental", profiles="")
-        release_publish.validate_catalog(unqualified, "0.1.0-rc.1")
-        with self.assertRaisesRegex(ValueError, "starter model to be qualified"):
-            release_publish.validate_catalog(unqualified, "0.1.0")
-        release_publish.validate_catalog(self.starter_catalog(), "0.1.0")
-
-    def test_promoted_starter_matches_both_recorded_packaged_inference_results(self):
-        model = next(m for m in policy()["models"] if m["id"] == "qwen3-0.6b-q8-0")
-        public = ROOT / "site/public/zinc/validation"
-        rdna = read_json(public / "worker-readiness-window-gate-2026-11-02.json")
-        run = next(r["report"] for r in rdna["runs"] if r["report"]["profile"] == "vulkan-rdna4")
-        self.assertTrue(run["passed"] and run["models_exercised"])
-        amd = next(m for m in run["models"] if m["id"] == model["id"])
-        intel = read_json(public / "intel-opencode-packaged-default-2026-11-02.json")
-        xe2 = next(m for m in intel["native_defaults"] if m["id"] == model["id"])
-        self.assertTrue(xe2["passed"] and xe2["tokenizer_passed"] and xe2["http_passed"])
-        for row, sha, agreement in ((amd, "sha256", "agreement"), (xe2, "model_sha256", "reference_agreement")):
-            self.assertEqual(row[sha], model["sha256"])
-            self.assertEqual(row["context"], model["context"])
-            self.assertEqual((row[agreement]["exact_tokens"], row[agreement]["total_tokens"], row[agreement]["near_tie_tokens"]), (48, 48, 0))
-        self.assertFalse(intel["matrix_passed"])  # The recorded coding failures remain failures.
-        release_publish.validate_catalog((ROOT / "src/model/catalog.zig").read_text(), "0.1.0")
-
-    def test_stable_starter_cannot_expand_backend_or_chat_claims_without_review(self):
-        catalog = self.starter_catalog()
-        for changed in (catalog.replace('.tested_backend = .vulkan,', '.tested_backend = .rocm,', 1),
-                        catalog.replace('.tested_backend = .vulkan,', '', 1),
-                        catalog.replace('.recommended_for_chat = false,', '.recommended_for_chat = true,', 1),
-                        catalog.replace('.thinking_stable = false,', '.thinking_stable = true,', 1)):
-            with self.subTest(changed=changed[:80]), self.assertRaises(ValueError):
-                release_publish.validate_catalog(changed, "0.1.0")
-
-    def test_generated_notes_match_backend_default_kv_and_inference_only_starter(self):
+    def test_generated_notes_match_backend_default_kv_and_chat_model(self):
         directory, reports = self.candidate()
         self.aggregate(directory, reports)
         with contextlib.redirect_stdout(io.StringIO()):
@@ -2035,9 +2000,8 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn("each backend's default KV/MTP settings", notes)
         self.assertIn("native reference uses F32 K/V", notes)
         self.assertNotIn("one slot, f32 KV", notes)
-        self.assertIn("not recommended for chat, reasoning or coding", notes)
-        self.assertNotIn("qwen3-0.6b-q8-0 --chat", notes)
-        self.assertIn("qwen35-9b-q4k-m --chat", notes)
+        self.assertNotIn("qwen3-0.6b-q8-0", notes)
+        self.assertIn("qwen38-27b-q4k-m --chat", notes)
         self.assertLess(notes.index('ZINC_BACKEND=rocm'), notes.index('ZINC_BACKEND=vulkan'))
         self.assertIn('AMD RDNA: native HIP / ROCm', notes)
         self.assertIn('legacy AMD path', notes)
@@ -2063,9 +2027,7 @@ class ReleaseTest(unittest.TestCase):
             self.aggregate(directory, reports)
             with contextlib.redirect_stdout(io.StringIO()):
                 release.finalize(SimpleNamespace(directory=directory))
-            # No selected profile runs the Vulkan-only starter, so a stable
-            # catalog check has no starter coverage to require.
-            release_publish.validate_catalog((ROOT / "src/model/catalog.zig").read_text(), "9.8.7")
+            release_publish.validate_catalog((ROOT / "src/model/catalog.zig").read_text())
         notes = (directory / "release-notes.md").read_text()
         self.assertIn("ROCm binaries built from", notes)
         self.assertIn("zinc-v9.8.7-linux-x86_64-rocm.tar.gz", notes)
@@ -2154,43 +2116,17 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn("Only the combinations in `validation.json` are certified", notes)
         self.assertIn(COMMIT, notes)
 
-    def test_stable_starter_coverage_must_match_the_selected_linux_profiles(self):
-        for profiles in ('', '"apple-silicon"', '"amd-rdna4-32gb"', '"unknown-profile"',
-                         '"amd-rdna4-32gb",\n // "intel-arc",\n'):
-            for version in ("0.1.0", "0.1.0+build.7"):
-                with self.subTest(profiles=profiles, version=version), self.assertRaisesRegex(ValueError, "coverage is missing selected release profiles"):
-                    release_publish.validate_catalog(self.starter_catalog(profiles=profiles), version)
-        # Extra documented preview coverage and the catalog's string constant
-        # syntax do not change which Linux roles the stable gate requires.
-        release_publish.validate_catalog(self.starter_catalog(profiles='"amd-rdna4-32gb", "intel-arc", apple_silicon_profile,'), "0.1.0")
-        selected = [p for p in policy()["gpu_profiles"] if p["id"] == "vulkan-intel-xe2"]
-        with patch.object(release_publish, "release_policy", return_value={"gpu_profiles": selected}):
-            release_publish.validate_catalog(self.starter_catalog(profiles='"intel-arc"'), "0.1.0")
-        unreviewed = [p for p in policy()["gpu_profiles"] if p["id"] == "vulkan-rdna3"]
-        with patch.object(release_publish, "release_policy", return_value={"gpu_profiles": unreviewed}), self.assertRaisesRegex(ValueError, "explicit catalog mapping"):
-            release_publish.validate_catalog(self.starter_catalog(), "0.1.0")
-
-    def test_starter_catalog_comments_or_unsupported_fields_cannot_fake_qualification(self):
-        commented = self.starter_catalog(status="experimental").replace(
-            '.status = .experimental,', '// .status = .supported,\n        .status = .experimental,', 1)
-        with self.assertRaisesRegex(ValueError, "starter model to be qualified"):
-            release_publish.validate_catalog(commented, "0.1.0")
-        duplicate = self.starter_catalog().replace('.status = .supported,', '.status = .supported,\n        .status = .experimental,', 1)
-        with self.assertRaisesRegex(ValueError, "catalog field is missing, duplicate or unsupported"):
-            release_publish.validate_catalog(duplicate, "0.1.0")
-        for profiles in ('"amd-rdna4-32gb", "intel-arc", "intel-arc"',
-                         '"amd-rdna4-32gb", unreviewed_profile', '"amd-rdna4-32gb", "intel-arc" ++ "extra"'):
-            with self.subTest(profiles=profiles), self.assertRaisesRegex(ValueError, "starter catalog profile"):
-                release_publish.validate_catalog(self.starter_catalog(profiles=profiles), "0.1.0")
-
     def test_shipped_catalog_defaults_stay_within_the_model_qualification(self):
+        catalog = (ROOT / "src/model/catalog.zig").read_text()
+        release_publish.validate_catalog(catalog)
+        # The first catalog entry is a pinned release model.
+        self.assertEqual(re.search(r'\.id = "([^"]+)"', catalog)[1], policy()["models"][0]["id"])
         for name, value, error in (("size_bytes", "1", "model size differs"),
-                                   ("default_context_length", "4096", "default context exceeds"),
+                                   ("default_context_length", "1048576", "default context exceeds"),
                                    ("default_context_length", "0", "default context exceeds")):
-            changed = re.sub(r'(\.' + name + r'\s*=\s*)[0-9_]+', lambda m: m[1] + value, self.starter_catalog(), count=1)
-            for version in ("0.1.0-rc.1", "0.1.0"):
-                with self.subTest(field=name, value=value, version=version), self.assertRaisesRegex(ValueError, error):
-                    release_publish.validate_catalog(changed, version)
+            changed = re.sub(r'(\.' + name + r'\s*=\s*)[0-9_]+', lambda m: m[1] + value, catalog, count=1)
+            with self.subTest(field=name, value=value), self.assertRaisesRegex(ValueError, error):
+                release_publish.validate_catalog(changed)
 
     def test_archive_decompression_limit_applies_before_tar_metadata_parsing(self):
         tree = self.tree()

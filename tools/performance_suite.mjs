@@ -44,9 +44,11 @@ const DEFAULT_RDNA_WORKDIR = '/root/zinc-bench';
 const DEFAULT_RDNA_MODEL_ROOT = '/root/models';
 const TARGET_ORDER = ['rdna-rocm', 'rdna', 'rdna-zinc-rt', 'cuda', 'intel', 'metal'];
 const MAX_CAPTURE_CHARS = 256_000;
-// Qwen 3.5 and 3.6 stay in the model catalog but are no longer benchmarked.
-// Discovery skips them, so a GGUF left on a host does not bring them back.
+// Qwen 3.5 and 3.6 stay in the model catalog but are no longer benchmarked;
+// Qwen3 0.6B left the catalog. Discovery skips them, so a GGUF left on a host
+// does not bring them back.
 export const RETIRED_BENCHMARK_MODEL_IDS = new Set([
+  'qwen3-0.6b-q8-0',
   'qwen35-9b-q4k-m',
   'qwen36-27b-q4k-m',
   'qwen36-35b-a3b-q4k-xl',
@@ -2805,6 +2807,7 @@ export function canonicalModelIdFromPath(modelFile) {
     if (parent && parent !== 'models') return parent.toLowerCase();
   }
 
+  // Qwen3-0.6B-Q8_0.gguf maps to the catalog's former qwen3-0.6b-q8-0.
   return path
     .basename(modelFile, path.extname(modelFile))
     .toLowerCase()
@@ -2825,6 +2828,7 @@ export function canonicalModelIdFromPath(modelFile) {
     .replace(/^qwen3-5-/, 'qwen35-')
     .replace(/^qwen-3-5-/, 'qwen35-')
     .replace(/^qwen-3-/, 'qwen3-')
+    .replace(/^qwen3-0-6b-/, 'qwen3-0.6b-')
     .replace(/-ud-(q[0-9].*)$/, '-$1')
     .replace(/-q([0-9])-k-([a-z0-9]+)/g, '-q$1k-$2')
     .replace(/-q([0-9])-k$/g, '-q$1k')

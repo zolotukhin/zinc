@@ -139,11 +139,6 @@ Downloads use pinned upstream revisions and SHA256 checks and stay in ZINC's
 managed cache. Leave space for the model and future downloads. Larger context
 windows need additional memory; see [model sizing](HARDWARE_REQUIREMENTS.md#model-memory).
 
-For a smaller **Vulkan installation test**, the 639 MB `qwen3-0.6b-q8-0` model
-has [qualified coverage at 2K context](STARTER_QUALIFICATION.md). It is not a
-recommended chat or agent model. Memory fit and passing a small inference test
-do not establish coding ability.
-
 ## Run your first prompt
 
 ```bash

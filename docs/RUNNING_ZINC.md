@@ -175,7 +175,6 @@ other OpenAI endpoints is not implied.
 
 ZINC generates responses; the client runs file and shell tools on the client
 machine. Start with a small task and verify the files and project tests yourself.
-The 0.6B installation-test model is not suitable for these agent workflows.
 
 | Client       | Follow this guide                   | What its check proves                                           |
 | ------------ | ----------------------------------- | --------------------------------------------------------------- |

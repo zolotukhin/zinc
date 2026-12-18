@@ -5728,13 +5728,13 @@ test "parseArgs: chat flag" {
 }
 
 test "model-list support keeps unknown fit nullable without probing a GPU" {
-    const starter = catalog_mod.find("qwen3-0.6b-q8-0").?;
+    const qwen4 = catalog_mod.find("qwen4-35b-a3b-q4k-m").?;
     var profile = "amd-rdna4-32gb".*;
     const support = ManagedGpuSupport{ .profile = &profile, .vram_budget_bytes = 32 * 1024 * 1024 * 1024, .from_cache = false };
-    try std.testing.expectEqual(@as(?bool, null), modelListSupport(starter.*, null, true));
-    try std.testing.expectEqual(@as(?bool, null), modelListSupport(starter.*, &support, null));
-    try std.testing.expectEqual(@as(?bool, false), modelListSupport(starter.*, &support, false));
-    try std.testing.expectEqual(@as(?bool, managed_mod.catalog_backend == .vulkan), modelListSupport(starter.*, &support, true));
+    try std.testing.expectEqual(@as(?bool, null), modelListSupport(qwen4.*, null, true));
+    try std.testing.expectEqual(@as(?bool, null), modelListSupport(qwen4.*, &support, null));
+    try std.testing.expectEqual(@as(?bool, false), modelListSupport(qwen4.*, &support, false));
+    try std.testing.expectEqual(@as(?bool, managed_mod.catalog_backend == .rocm), modelListSupport(qwen4.*, &support, true));
 }
 
 test "model commands give a next step for unknown ids and an empty list" {
@@ -5788,12 +5788,12 @@ test "pull and use name the build a model needs when this backend cannot load it
 
 test "model-list JSON serializes backend scope and nullable support without loading a model" {
     const allocator = std.testing.allocator;
-    const starter = catalog_mod.find("qwen3-0.6b-q8-0").?;
+    const qwen4 = catalog_mod.find("qwen4-35b-a3b-q4k-m").?;
     for ([_]?bool{ null, false, true }) |supported| {
         var output: std.Io.Writer.Allocating = .init(allocator);
         defer output.deinit();
         try output.writer.writeAll("{\n");
-        try writeModelQualificationJson(&output.writer, starter.*, supported);
+        try writeModelQualificationJson(&output.writer, qwen4.*, supported);
         try output.writer.writeAll("\"end\":true}");
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, output.written(), .{});
         defer parsed.deinit();
@@ -5803,7 +5803,7 @@ test "model-list JSON serializes backend scope and nullable support without load
         } else {
             try std.testing.expect(value == .null);
         }
-        try std.testing.expectEqualStrings("vulkan", parsed.value.object.get("tested_backend").?.string);
+        try std.testing.expectEqualStrings("rocm", parsed.value.object.get("tested_backend").?.string);
     }
     // No support snapshot means the full producer does only installation
     // metadata checks, never a GPU probe or GGUF fit inspection.
@@ -5815,11 +5815,11 @@ test "model-list JSON serializes backend scope and nullable support without load
     var found = false;
     for (parsed.value.array.items) |row| {
         try std.testing.expect(row.object.get("supported_on_current_gpu").? == .null);
-        if (std.mem.eql(u8, row.object.get("id").?.string, starter.id)) {
+        if (std.mem.eql(u8, row.object.get("id").?.string, qwen4.id)) {
             found = true;
-            try std.testing.expectEqualStrings("vulkan", row.object.get("tested_backend").?.string);
-            try std.testing.expect(!row.object.get("recommended_for_chat").?.bool);
-            try std.testing.expect(!row.object.get("thinking_stable").?.bool);
+            try std.testing.expectEqualStrings("rocm", row.object.get("tested_backend").?.string);
+            try std.testing.expect(row.object.get("recommended_for_chat").?.bool);
+            try std.testing.expect(row.object.get("thinking_stable").?.bool);
         }
     }
     try std.testing.expect(found);

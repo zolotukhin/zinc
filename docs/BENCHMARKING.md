@@ -8,8 +8,7 @@ The [benchmark dashboard](https://zolotukhin.ai/zinc/benchmarks/) renders the me
 
 The dashboard shows ROCm as the AMD results for the RX 9070 XT and Radeon AI PRO
 R9700; their AMD Vulkan views are kept in a Legacy Vulkan section. The RX 9070 XT
-rows cover Inkling 2 Mini, Qwen 3.8 27B, and Muse Glimmer 30B. The
-legacy Vulkan view also includes the Qwen3 0.6B release qualification model.
+rows cover Inkling 2 Mini, Qwen 3.8 27B, and Muse Glimmer 30B.
 The table records the configured context and shows the failure reason when a
 model or workload cannot run. Each completed measurement
 is the median of three requests after one warmup.

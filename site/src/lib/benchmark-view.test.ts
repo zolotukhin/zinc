@@ -286,13 +286,13 @@ test('unavailable measurements retain their correctness note and investigation l
 
 test('the dashboard covers every current RX 9070 XT and Intel Arc model and workload', () => {
   const radeonModels = ['inkling-2-mini-q4-0', 'muse-glimmer-30b-q4k-m', 'qwen38-27b-q4k-m'];
-  const intelModels = ['qwen3-0.6b-q8-0', 'qwen38-27b-q4k-m'];
+  const intelModels = ['qwen38-27b-q4k-m'];
   expect(
     data.targets.flatMap((target) => target.models).some((model) => model.id.startsWith('gemma')),
   ).toBe(false);
   for (const [id, gpu, expected] of [
     ['rdna-rx9070xt-rocm', 'RX 9070 XT', radeonModels],
-    ['rdna-rx9070xt', 'RX 9070 XT', [...radeonModels, 'qwen3-0.6b-q8-0']],
+    ['rdna-rx9070xt', 'RX 9070 XT', radeonModels],
     ['intel', 'Intel Arc Pro B70', intelModels],
   ] as const) {
     const target = data.targets.find((entry) => entry.id === id)!;
