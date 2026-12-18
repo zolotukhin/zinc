@@ -31,6 +31,10 @@ const max_prefill_batch = 16 * prefill_panel;
 /// Each chunk streams every routed expert's weights once, so wider chunks
 /// read them fewer times per prompt token.
 const default_prefill_batch = 8 * prefill_panel;
+/// Device memory a chunk wider than 64 rows leaves free beside its scratch:
+/// the rest of the engine (native_memory_estimate.inkling_runtime_bytes, with
+/// 64-row scratch) and the context fit's headroom.
+const wide_prefill_reserve: u64 = 1536 * 1024 * 1024;
 /// Below this many rows a chunk takes the row-wise matrix kernels instead of
 /// the 16-row tiles (useMatrixTiles), which round differently.
 const min_tile_rows = 8;
@@ -64,6 +68,8 @@ const Kernel = enum {
     inkling_q4_verify_shared_input,
     inkling_q4_0_q8_shared4,
     inkling_q4_0_wmma,
+    inkling_q4_0_wmma4,
+    build_expert_order_padded,
     build_expert_order_padded_4,
     build_expert_order_padded_16,
     inkling_conv,
@@ -344,14 +350,15 @@ const Scratch = struct {
     next: Buffer = empty_buffer,
     q8: Buffer = empty_buffer,
 
-    fn init(ctx: ?*shim.CudaCtx, d: Layout, max_ctx: u32, q8: bool, batch: u32) !Scratch {
+    /// Each buffer's bytes, in field order, for `batch` prompt rows.
+    fn sizes(d: Layout, max_ctx: u32, q8: bool, batch: u32) [scratch_fields.len]usize {
         const h = @as(usize, batch) * d.hidden * 4;
         const q = @as(usize, batch) * d.heads * d.head_dim * 4;
         const kv = @as(usize, batch) * d.kv_heads * d.head_dim * 4;
         const route = @as(usize, batch) * d.active;
         const expert_groups = expertGroups(batch, d.active, d.experts, 4);
-        const expert_order = @max(expert_groups * 4, if (q8) expertGroups(batch, d.active, d.experts, 16) * 16 else 0);
-        const sizes = .{
+        const expert_order = @max(expert_groups * 4, if (q8) expertGroups(batch, d.active, d.experts, 64) * 64 else 0);
+        const named = .{
             .tokens = (batch + 1) * @sizeOf(u32),
             .cur = h,
             .prelude = h,
@@ -393,19 +400,32 @@ const Scratch = struct {
             .next = 4,
             .q8 = if (q8) @as(usize, batch) * @max(d.hidden, d.heads * d.head_dim, d.active * d.expert_width) / 32 * q8_block_bytes else 0,
         };
+        var out: [scratch_fields.len]usize = undefined;
+        inline for (scratch_fields, 0..) |field, i| out[i] = @field(named, field);
+        return out;
+    }
+
+    fn bytes(d: Layout, max_ctx: u32, q8: bool, batch: u32) u64 {
+        var total: u64 = 0;
+        for (sizes(d, max_ctx, q8, batch)) |size| total += size;
+        return total;
+    }
+
+    fn init(ctx: ?*shim.CudaCtx, d: Layout, max_ctx: u32, q8: bool, batch: u32) !Scratch {
+        const size = sizes(d, max_ctx, q8, batch);
         var self: Scratch = .{};
         errdefer self.deinit();
-        inline for (@typeInfo(Scratch).@"struct".field_names) |field| {
-            const size = @field(sizes, field);
-            if (size != 0) @field(self, field) = try buffer.createBuffer(ctx, size);
+        inline for (scratch_fields, 0..) |field, i| {
+            if (size[i] != 0) @field(self, field) = try buffer.createBuffer(ctx, size[i]);
         }
         return self;
     }
 
     fn deinit(self: *Scratch) void {
-        inline for (@typeInfo(Scratch).@"struct".field_names) |field| buffer.freeBuffer(&@field(self, field));
+        inline for (scratch_fields) |field| buffer.freeBuffer(&@field(self, field));
     }
 };
+const scratch_fields = @typeInfo(Scratch).@"struct".field_names;
 
 const Depth = struct {
     blocks: [inkling.max_depth_blocks]u32 = undefined,
@@ -481,6 +501,9 @@ pub const ForwardInkling = struct {
     use_q8: bool,
     blocked_experts: bool = false,
     use_graphs: bool,
+    /// ZINC_INKLING_WMMA4: prompt Q4_0 projections and experts take 64-column
+    /// tiles (inkling_q4_0_wmma4), the same bits as 16-column ones.
+    wmma4: bool,
     graphs: [graph_buckets]?*shim.CudaGraph = @splat(null),
     verification: ?Verification = null,
     draft: ?dspark.Draft = null,
@@ -523,10 +546,20 @@ pub const ForwardInkling = struct {
         const use_graphs = tuningEnabled("ZINC_INKLING_GRAPH") and host_io.getenv("ZINC_ROCM_TIME_KERNEL") == null;
         // Wider chunks need the packed Q8 path, whose kernels give every
         // panel the same result in a chunk of any width (see chunkRows).
+        // They take scratch that the context fit does not plan for, so they
+        // narrow until wide_prefill_reserve stays free beside it.
         const requested = try prefillBatchSetting();
-        const wide_rows = @min(requested, max_ctx / prefill_panel * prefill_panel);
-        const wide = use_q8 and wide_rows > prefill_panel;
-        var prefill_batch: u32 = if (wide) wide_rows else prefill_panel;
+        var prefill_batch: u32 = prefill_panel;
+        if (use_q8) {
+            const free = shim.cuda_free_memory(model.ctx);
+            const cap = @min(requested, max_ctx / prefill_panel * prefill_panel);
+            var rows = cap;
+            while (rows > prefill_panel and Scratch.bytes(d, max_ctx, use_q8, rows) + wide_prefill_reserve > free)
+                rows = rows / 2 / prefill_panel * prefill_panel;
+            prefill_batch = @max(rows, prefill_panel);
+            if (prefill_batch < cap) log.info("Inkling prefill chunks narrowed to {d} rows to leave {d} MiB free", .{ prefill_batch, wide_prefill_reserve >> 20 });
+        }
+        const wide = prefill_batch > prefill_panel;
         var scratch = Scratch.init(model.ctx, d, max_ctx, use_q8, prefill_batch) catch |err| blk: {
             if (!wide) return err;
             log.info("Inkling {d}-token prefill scratch allocation failed, retrying with {d} rows", .{ prefill_batch, prefill_panel });
@@ -551,6 +584,7 @@ pub const ForwardInkling = struct {
             .scratch = scratch,
             .use_q8 = use_q8,
             .use_graphs = use_graphs,
+            .wmma4 = std.mem.eql(u8, host_io.getenv("ZINC_INKLING_WMMA4") orelse "0", "1"),
         };
         errdefer self.freeViewsAndPipelines();
         const row_size = @as(usize, d.hidden) * prefill_batch * @sizeOf(f32);
@@ -938,7 +972,7 @@ pub const ForwardInkling = struct {
             shim.rocm_try_sgemm(self.ctx, rows, params.cols, count, prefill_panel, w.gpu_buffer.handle, x.handle, y.handle) != 0)
             return;
 
-        const use_wmma = tile == 16 or (routes == 0 and self.useMatrixTiles(count));
+        const use_wmma = tile == 16 or tile == 64 or (routes == 0 and self.useMatrixTiles(count));
         if (self.use_q8 and w.info.type_ == .q4_0 and (count == 1 or use_wmma or params.blocked != 0 or self.verifying)) {
             self.packQ8(cmd, x, params.cols, if (per_route) count * routes else count);
             self.packedQ4(cmd, w, y, params, count, use_wmma);
@@ -972,8 +1006,9 @@ pub const ForwardInkling = struct {
                 &w.gpu_buffer, &s.q8, &s.route_ids, y,
             }, p);
         } else {
-            const tiles = if (p.routes == 0) groups(count, 16) else expertGroups(count, p.routes, self.d.experts, 16);
-            self.dispatch(cmd, .inkling_q4_0_wmma, .{ groups(p.rows, 32), tiles, 1 }, &.{
+            const columns: u32 = if (self.wideTiles()) 64 else 16;
+            const tiles = if (p.routes == 0) groups(count, columns) else expertGroups(count, p.routes, self.d.experts, columns);
+            self.dispatch(cmd, if (columns == 64) .inkling_q4_0_wmma4 else .inkling_q4_0_wmma, .{ groups(p.rows, 32), tiles, 1 }, &.{
                 &w.gpu_buffer, &s.q8, &s.expert_order, &s.expert_groups, y,
             }, MatrixTile{ .rows = p.rows, .cols = p.cols, .count = count, .routes = p.routes, .per_route = p.per_route, .blocked = p.blocked });
         }
@@ -1330,12 +1365,17 @@ pub const ForwardInkling = struct {
         else if (!self.useMatrixTiles(count))
             0
         else if (self.use_q8 and l.gate_up.info.type_ == .q4_0 and l.down.info.type_ == .q4_0)
-            16
+            (if (self.wideTiles()) @as(u32, 64) else 16)
         else
             4;
         if (tile != 0) {
             const tiles = expertGroups(count, d.active, d.experts, tile);
-            self.dispatch(cmd, if (tile == 16) .build_expert_order_padded_16 else .build_expert_order_padded_4, .{ 1, 1, 1 }, &.{
+            const order: Kernel = switch (tile) {
+                64 => .build_expert_order_padded,
+                16 => .build_expert_order_padded_16,
+                else => .build_expert_order_padded_4,
+            };
+            self.dispatch(cmd, order, .{ 1, 1, 1 }, &.{
                 &s.route_ids, &s.expert_order, &s.expert_groups,
             }, ExpertOrder{
                 .count = count,
@@ -1361,7 +1401,7 @@ pub const ForwardInkling = struct {
                 .routes = d.active,
                 .per_route = 1,
                 .blocked = @intFromBool(self.blocked_experts),
-            }, count, tile == 16);
+            }, count, tile >= 16);
         } else {
             self.dispatch(cmd, .inkling_situ, activation_grid, &.{ &s.gate_up, &s.expert_hidden }, activation);
             self.matrix(cmd, l.down, &s.expert_hidden, &s.expert_result, d.hidden, count, d.active, true, tile);
@@ -1379,6 +1419,10 @@ pub const ForwardInkling = struct {
             &s.expert_result, &s.route_weights, &s.ffn_raw,
         }, combine);
         self.conv(cmd, cache, &s.ffn_raw, l.ffn_post, null, &s.attn_hidden, &s.cur, offset, count);
+    }
+
+    fn wideTiles(self: *const ForwardInkling) bool {
+        return self.wmma4 and !self.verifying;
     }
 
     fn useMatrixTiles(self: *const ForwardInkling, count: u32) bool {

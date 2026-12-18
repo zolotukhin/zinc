@@ -491,6 +491,92 @@ extern "C" __global__ void inkling_q4_0_wmma(
     }
 }
 
+// inkling_q4_0_wmma for up to four 16-column fragments of one 64-column tile
+// (routes padded to 64 per expert). Each weight block is loaded and unpacked
+// once for all of them; every output keeps inkling_q4_0_wmma's arithmetic,
+// so the two kernels write the same bits. A fragment that starts with
+// padding holds no routes and is skipped.
+extern "C" __global__ void inkling_q4_0_wmma4(
+        const unsigned char* weights, const Q8Block* activations, const unsigned* order,
+        const unsigned* groups, float* output, MatrixTile p) {
+    constexpr unsigned missing = 0xffffffffu;
+    constexpr unsigned fragments = 4;
+    const unsigned expert = p.routes ? groups[blockIdx.y] : 0;
+    if (expert == missing) return;
+    const unsigned wave = threadIdx.x / 32;
+    const unsigned lane = threadIdx.x & 31;
+    const unsigned half = lane / 16;
+    const unsigned row_base = blockIdx.x * 32 + wave * 16;
+    const unsigned weight_row = row_base + (lane & 15);
+    const unsigned blocks = p.cols / 32;
+    unsigned active = 0;
+    unsigned routes[fragments];
+    bool valid[fragments];
+    const Q8Block* sources[fragments];
+    #pragma unroll
+    for (unsigned f = 0; f < fragments; ++f) {
+        const unsigned first = blockIdx.y * 64 + f * 16;
+        const bool any = p.routes ? order[first] != missing : first < p.count;
+        active += any ? 1 : 0;
+        const unsigned column = first + (lane & 15);
+        const unsigned packed_route = p.routes ? order[column] : 0;
+        valid[f] = p.routes ? packed_route != missing : column < p.count;
+        const unsigned token = p.routes ? packed_route >> 16 : column;
+        routes[f] = p.routes ? token * p.routes + (packed_route & 0xffff) : column;
+        sources[f] = activations + size_t(valid[f] ? (p.per_route ? routes[f] : token) : 0) * blocks;
+    }
+    const size_t row_index = size_t(expert) * p.rows + min(weight_row, p.rows - 1);
+    const auto* wr = weights + row_index * blocks * 18;
+
+    using I32x2 = __attribute__((__vector_size__(8))) int;
+    using I32x8 = __attribute__((__vector_size__(32))) int;
+    float accum[fragments][8] = {};
+    for (unsigned block = 0; block < blocks; ++block) {
+        float weight_scale;
+        unsigned bits0, bits1;
+        if (p.blocked) {
+            const auto* tile = blocked_q4_tile(weights, row_index, blocks, block);
+            const unsigned slot = (row_index & 3) * 4 + (block & 3);
+            const auto* words = reinterpret_cast<const unsigned*>(tile) + slot * 4 + half * 2;
+            bits0 = words[0];
+            bits1 = words[1];
+            weight_scale = zinc_half_to_float(reinterpret_cast<const unsigned short*>(tile + 256)[slot]);
+        } else {
+            const unsigned char* row = wr + block * 18;
+            bits0 = inkling_load_q4_word(row + 2 + half * 8);
+            bits1 = inkling_load_q4_word(row + 6 + half * 8);
+            weight_scale = half_at(row);
+        }
+        if (weight_row >= p.rows) weight_scale = 0.0f;
+        const I32x2 lo = {inkling_signed_nibbles(bits0), inkling_signed_nibbles(bits1)};
+        const I32x2 hi = {inkling_signed_nibbles(bits0 >> 4), inkling_signed_nibbles(bits1 >> 4)};
+        float d[8];
+        #pragma unroll
+        for (unsigned i = 0; i < 8; ++i) d[i] = __shfl(weight_scale, half * 8 + i, 32);
+        #pragma unroll
+        for (unsigned f = 0; f < fragments; ++f) {
+            if (f >= active) break;
+            const Q8Block* x = sources[f] + block;
+            const I32x2 xlo = {x->words[half * 2], x->words[half * 2 + 1]};
+            const I32x2 xhi = {x->words[half * 2 + 4], x->words[half * 2 + 5]};
+            I32x8 dot = {};
+            dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, lo, true, xlo, dot, true);
+            dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, hi, true, xhi, dot, true);
+            #pragma unroll
+            for (unsigned i = 0; i < 8; ++i) accum[f][i] = fmaf(d[i] * x->scale, float(dot[i]), accum[f][i]);
+        }
+    }
+    #pragma unroll
+    for (unsigned f = 0; f < fragments; ++f) {
+        if (f >= active || !valid[f]) continue;
+        #pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+            const unsigned row = row_base + half * 8 + i;
+            if (row < p.rows) output[size_t(routes[f]) * p.rows + row] = accum[f][i];
+        }
+    }
+}
+
 struct Embed { unsigned hidden, type; };
 extern "C" __global__ void inkling_embed(
         const unsigned char* embeddings, const unsigned* ids, float* out, Embed p) {
