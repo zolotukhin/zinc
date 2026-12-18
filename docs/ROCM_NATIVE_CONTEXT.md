@@ -88,7 +88,7 @@ Prompt scratch is bounded by `ZINC_PREFILL_CHUNK`, defaulting to 4,096.
 | `ZINC_Q8_ATTN_F16`       | `0`             | Set `1` for FP16 matrix inputs and probabilities; scores, online-softmax state and accumulation remain FP32 |
 | `ZINC_PREFILL_CHUNK`     | `4096`          | Bounds prompt scratch; larger chunks use more VRAM                                                          |
 | `ZINC_ATTN_SPLIT`        | `1`             | Past 131,072 tokens, set `0` for one decode workgroup per head instead of split keys                        |
-| `ZINC_F32_ATTN_BLAS`     | `1`             | Past 131,072 tokens, set `0` for the Q8 BLAS prompt path instead of F16 key tiles                           |
+| `ZINC_F32_ATTN_BLAS`     | `1`             | Set `0` for the Q8 BLAS prompt path past 131,072 tokens, or the F32 cache's own kernels at or below it      |
 | `ZINC_F32_ATTN_FUSED`    | `1`             | Set `0` to keep the GEMM and separate softmax for every F16 key tile (ROCm)                                 |
 | `ZINC_F32_ATTN_FUSED_PV` | `1`             | Set `0` to keep the P.V GEMM after fused F16 key tiles (ROCm)                                               |
 | `ZINC_PROMPT_CACHE`      | backend default | The native-capacity validation explicitly disables prefix checkpoints with `0`                              |
@@ -247,6 +247,16 @@ A long Q8 context also changes two kernels:
   tile's P.V product word for word, so the F16 probabilities stay on chip
   too. The startup check covers it at the same lengths and falls back to the
   P.V GEMM alone if it differs; `ZINC_F32_ATTN_FUSED_PV=0` keeps that GEMM.
+
+An F32 cache, at 131,072 tokens or fewer, takes the same prompt attention by
+default since 0.5.1; before, it was opt-in. On the R9700 with 4K, 32K and 59K
+prompts it made prefill 1.8, 8.2 to 9.2 and 12.9 to 14.4 times faster on
+Qwen 3.5 9B, 3.6 27B and 3.8 27B, kept decode within 0.2% and used 0.5 to
+0.76 GiB more card memory. Teacher-forced over 128 positions of the same text,
+mean negative log-likelihood went from 0.3007 to 0.2954 (Qwen 3.8, 4K), 0.2459
+to 0.2443 (Qwen 3.8, 32K) and 0.1548 to 0.1547 (Qwen 3.6, 32K); the top token
+matched at 126 or 127 of 128 positions, the others near-ties.
+`ZINC_F32_ATTN_BLAS=0` keeps the F32 cache's own prompt kernels.
 
 Measured on the R9700 with the managed Q4_K_M GGUFs, one server at the
 default context, prompt cache off. Prefill is the server's own prompt timing
