@@ -751,9 +751,8 @@ pub const State = struct {
             return error.UnsupportedModel;
         }
         const dim = layout.indexer_dim;
-        // Complete blocks only. With sparseAttention's base + T check (a chunk
-        // reaching into a final partial block takes the BLAS path) this floor
-        // keeps every tile-list block index below max_blocks <= 2^16.
+        // Complete blocks only: with sparseAttention's base + T check, a chunk
+        // reaching into a final partial block takes the BLAS path.
         const max_blocks = max_ctx / kpool;
         // A multiple of kpool, so a block's keys never straddle the wrap.
         const ring = @min(max_ctx, raw_ring_max);
@@ -1113,9 +1112,11 @@ pub const State = struct {
             qsa.stage_k = k;
         }
         const tiles: usize = ceilDiv(T, 16);
-        // The attention reads a step's 8 entries at once, up to 7 past the
-        // last tile's count (zinc_qsa_entries): 8 words of slack.
-        var list = try buffer.createBuffer(ctx, (tiles * qsa.max_blocks + 8) * @sizeOf(u32));
+        // An entry is a block and its token bits, two words (kernels.cu's
+        // qwen4_qsa_tile_list). The attention reads a step's 8 entries at
+        // once, up to 7 past the last tile's count (zinc_qsa_entries): 8
+        // entries of slack.
+        var list = try buffer.createBuffer(ctx, (tiles * qsa.max_blocks + 8) * 2 * @sizeOf(u32));
         errdefer buffer.freeBuffer(&list);
         qsa.tile_count = try buffer.createBuffer(ctx, tiles * @sizeOf(u32));
         qsa.tile_list = list;
@@ -1830,10 +1831,12 @@ const hc_norm_threads: u32 = 1024;
 /// Head layout of a sparseAttention call.
 pub const AttnShape = struct { head_dim: u32, n_head: u32, n_kv_head: u32, scale_bits: u32, sink_offset: u32 };
 
-/// Whether qwen4_qsa_attention can serve this QSA layout: ROCm (gfx12 WMMA),
-/// blocks of four keys and block indices below 2^16.
+/// Whether qwen4_qsa_attention can serve this QSA layout: ROCm (gfx12 WMMA)
+/// and blocks of four keys. Its tile-list entries carry 32-bit block indices,
+/// so any context does: through 0.5.0 they had 16, and a context past 262,144
+/// tokens fell back to dense attention for every prefill chunk.
 fn sparseAttentionFits(qsa: *const Qsa) bool {
-    return is_rocm and qsa.kpool == 4 and qsa.max_blocks <= 1 << 16 and envOn("ZINC_QSA_SPARSE_ATTN");
+    return is_rocm and qsa.kpool == 4 and envOn("ZINC_QSA_SPARSE_ATTN");
 }
 
 /// ZINC_QWEN4_UP_MIX_WMMA=0 runs a prefill mixer's up projection as a hipBLAS

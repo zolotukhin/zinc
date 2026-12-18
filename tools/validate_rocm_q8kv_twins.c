@@ -32,7 +32,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { HD = 256, HEADS = 16, KV_HEADS = 2, STRIDE = HD * KV_HEADS, POSITIONS = 70016 };
+// POSITIONS passes 2^16 blocks of 4 keys, so the tile lists' 32-bit block
+// indices are exercised past 262,144 tokens.
+enum { HD = 256, HEADS = 16, KV_HEADS = 2, STRIDE = HD * KV_HEADS, POSITIONS = 266240 };
 typedef struct { float scale; signed char values[32]; } KvQ8;
 _Static_assert(sizeof(KvQ8) == 36, "Host KV block ABI");
 typedef struct { unsigned dimensions, base, rows; } KvBatch;
@@ -416,7 +418,8 @@ static void qsa_direct(unsigned base, unsigned T, unsigned n_top, unsigned fill)
         rng = rng * 1664525u + 1013904223u;
         mask[i] = fill == 0 ? rng & (rng >> 3) : fill == 1 ? 0u : 0xFFFFFFFFu;
     }
-    CudaBuf *mb = upload(mask, (size_t)T * words * 4), *lb = buffer((size_t)tiles * blocks * 4), *cb = buffer((size_t)tiles * 4);
+    // An entry is (block, token bits): two words.
+    CudaBuf *mb = upload(mask, (size_t)T * words * 4), *lb = buffer(((size_t)tiles * blocks + 8) * 8), *cb = buffer((size_t)tiles * 4);
     TileListPush lp = {T, base, 4, n_top, words, blocks, 1};
     run(list_pipe, tiles, 1, 1, (CudaBuf *[]){mb, lb, cb}, 3, &lp, sizeof lp, 0);
     const size_t out_bytes = (size_t)T * HEADS * HD * 4, stage_bytes = (size_t)blocks * 4 * STRIDE * 2;
@@ -450,9 +453,68 @@ static void qsa_direct(unsigned base, unsigned T, unsigned n_top, unsigned fill)
 // attention kernels (the output must be the plain kernel's, byte for byte),
 // over the F16 staging and both cache formats. use_mask 0 is the unselected
 // path (every causal block).
-static int cmp_unsigned(const void *a, const void *b) {
-    const unsigned x = *(const unsigned *)a, y = *(const unsigned *)b;
-    return x < y ? -1 : x > y;
+// The largest |difference| of one query row's output (HEADS x HD) from a
+// double-precision attention over cache positions keys[0..n), F32 cache.
+static double attention_diff(const float *q, const unsigned *keys, unsigned n, const float *out) {
+    const double scale = 1.0 / sqrt((double)HD);
+    double *s = allocate(((size_t)n + 1) * sizeof(double)), worst = 0;
+    for (unsigned h = 0; h < HEADS; h++) {
+        const unsigned kh = h / (HEADS / KV_HEADS);
+        double m = isnan(sinks[h]) ? -INFINITY : sinks[h];
+        for (unsigned i = 0; i < n; i++) {
+            const float *kr = kf + (size_t)keys[i] * STRIDE + (size_t)kh * HD;
+            double dot = 0;
+            for (unsigned d = 0; d < HD; d++) dot += (double)q[(size_t)h * HD + d] * kr[d];
+            s[i] = dot * scale;
+            m = fmax(m, s[i]);
+        }
+        double sum = isnan(sinks[h]) ? 0 : exp(sinks[h] - m);
+        for (unsigned i = 0; i < n; i++) { s[i] = exp(s[i] - m); sum += s[i]; }
+        for (unsigned d = 0; d < HD; d++) {
+            double acc = 0;
+            for (unsigned i = 0; i < n; i++) acc += s[i] * vf[(size_t)keys[i] * STRIDE + (size_t)kh * HD + d];
+            const double expected = sum > 0 ? acc / sum : 0;
+            const float actual = out[(size_t)h * HD + d];
+            if (!isfinite(actual)) fail("QSA attention output not finite");
+            worst = fmax(worst, fabs(expected - actual));
+        }
+    }
+    free(s);
+    return worst;
+}
+// The plain kernel's output for three tokens against attention over the keys
+// their mask gives them (every causal key while a token sees at most n_top
+// blocks or use_mask is 0; otherwise its selected blocks and its tail). A
+// wrong block index in the tile lists, such as one cut to 16 bits past 2^16
+// blocks, reads other keys and fails this.
+static void qsa_reference(const float *q, const unsigned *mask, unsigned words, unsigned base, unsigned T, unsigned n_top,
+                          unsigned use_mask, const float *out) {
+    const unsigned picks[3] = {0, T / 2, T - 1};
+    unsigned *keys = allocate(((size_t)base + T) * 4);
+    double worst = 0;
+    for (unsigned i = 0; i < 3; i++) {
+        const unsigned t = picks[i], p = base + t, nv = (p + 1) / 4;
+        unsigned n = 0;
+        if (!use_mask || nv <= n_top) {
+            for (unsigned k = 0; k <= p; k++) keys[n++] = k;
+        } else {
+            for (unsigned g = 0; g < nv; g++)
+                if ((mask[(size_t)t * words + (g >> 5)] >> (g & 31u)) & 1u)
+                    for (unsigned k = 0; k < 4; k++) keys[n++] = 4 * g + k;
+            for (unsigned k = 4 * nv; k <= p; k++) keys[n++] = k;
+        }
+        worst = fmax(worst, attention_diff(q + (size_t)t * HEADS * HD, keys, n, out + (size_t)t * HEADS * HD));
+    }
+    free(keys);
+    if (worst > 4e-3) fail("QSA attention too far from the reference over its tokens' keys");
+    printf("PASS qwen4_qsa_attention_f32kv reference base=%u T=%u n_top=%u use_mask=%u max |diff| %.3g\n", base, T, n_top, use_mask, worst);
+    cases++;
+}
+// Tile-list entries (block, token bits), ordered by block then bits.
+static int cmp_entry(const void *a, const void *b) {
+    const unsigned *x = a, *y = b;
+    if (x[0] != y[0]) return x[0] < y[0] ? -1 : 1;
+    return x[1] < y[1] ? -1 : x[1] > y[1];
 }
 static void qsa_variants(unsigned base, unsigned T, unsigned n_top, unsigned fill, unsigned use_mask) {
     static CudaPipe *list_pipe, *words_pipe, *quarters_pipe, *stage_q8, *attn[3][3];
@@ -475,8 +537,9 @@ static void qsa_variants(unsigned base, unsigned T, unsigned n_top, unsigned fil
         rng = rng * 1664525u + 1013904223u;
         mask[i] = fill == 0 ? rng & (rng >> 3) : fill == 1 ? 0u : 0xFFFFFFFFu;
     }
-    // 8 words of slack: the pipelined kernels read a step's 8 entries at once.
-    const size_t list_bytes = ((size_t)tiles * blocks + 8) * 4;
+    // Entries are (block, token bits), two words; 8 entries of slack: the
+    // pipelined kernels read a step's 8 entries at once.
+    const size_t list_bytes = ((size_t)tiles * blocks + 8) * 8;
     CudaBuf *mb = upload(mask, (size_t)T * words * 4), *lb = buffer(list_bytes), *cb = buffer((size_t)tiles * 4);
     CudaBuf *lw = buffer(list_bytes), *cw = buffer((size_t)tiles * 4), *lq = buffer(list_bytes), *cq = buffer((size_t)tiles * 4);
     TileListPush lp = {T, base, 4, n_top, words, blocks, use_mask};
@@ -489,7 +552,7 @@ static void qsa_variants(unsigned base, unsigned T, unsigned n_top, unsigned fil
     same_bytes("qwen4_qsa_tile_list_words counts", (const float *)ca, (const float *)cwb, (size_t)tiles * 4);
     size_t entries = 0;
     for (unsigned i = 0; i < tiles; i++) {
-        same_bytes("qwen4_qsa_tile_list_words entries", (const float *)(la + (size_t)i * blocks), (const float *)(lwb + (size_t)i * blocks), (size_t)ca[i] * 4);
+        same_bytes("qwen4_qsa_tile_list_words entries", (const float *)(la + (size_t)i * blocks * 2), (const float *)(lwb + (size_t)i * blocks * 2), (size_t)ca[i] * 8);
         entries += ca[i];
     }
     printf("PASS qwen4_qsa_tile_list_words base=%u T=%u n_top=%u fill=%u use_mask=%u (%zu entries)\n", base, T, n_top, fill, use_mask, entries);
@@ -501,12 +564,12 @@ static void qsa_variants(unsigned base, unsigned T, unsigned n_top, unsigned fil
         same_bytes("qwen4_qsa_tile_list_quarters counts", (const float *)ca, (const float *)cqb, (size_t)tiles * 4);
         size_t moved = 0;
         for (unsigned i = 0; i < tiles; i++) {
-            unsigned *x = la + (size_t)i * blocks, *y = lqb + (size_t)i * blocks;
-            for (unsigned e = 0; e < ca[i]; e++) moved += x[e] != y[e];
-            // Both as sorted words: the same entries, block and token bits.
-            qsort(x, ca[i], 4, cmp_unsigned);
-            qsort(y, ca[i], 4, cmp_unsigned);
-            same_bytes("qwen4_qsa_tile_list_quarters entries (sorted)", (const float *)x, (const float *)y, (size_t)ca[i] * 4);
+            unsigned *x = la + (size_t)i * blocks * 2, *y = lqb + (size_t)i * blocks * 2;
+            for (unsigned e = 0; e < ca[i]; e++) moved += x[2 * e] != y[2 * e] || x[2 * e + 1] != y[2 * e + 1];
+            // Both sorted: the same entries, block and token bits.
+            qsort(x, ca[i], 8, cmp_entry);
+            qsort(y, ca[i], 8, cmp_entry);
+            same_bytes("qwen4_qsa_tile_list_quarters entries (sorted)", (const float *)x, (const float *)y, (size_t)ca[i] * 8);
         }
         printf("PASS qwen4_qsa_tile_list_quarters base=%u T=%u n_top=%u fill=%u use_mask=%u (%zu of %zu entries moved)\n", base, T, n_top, fill, use_mask, moved, entries);
         cases++;
@@ -528,6 +591,7 @@ static void qsa_variants(unsigned base, unsigned T, unsigned n_top, unsigned fil
         run(attn[source][0], tiles, KV_HEADS, 1, (CudaBuf *[]){qb, ks, vs, lb, cb, sink_buf, oa}, 7, &ap, sizeof ap, 0);
         download(oa, a, out_bytes);
         for (size_t i = 0; i < out_bytes / 4; i++) if (!isfinite(a[i])) fail("QSA attention output not finite");
+        if (source == 1) qsa_reference(q, mask, words, base, T, n_top, use_mask, a);
         for (unsigned v = 1; v < 3; v++) {
             memset(b, 0xFF, out_bytes);
             CudaBuf *ob = upload(b, out_bytes);
@@ -592,6 +656,9 @@ int main(void) {
     qsa_variants(4099, 301, 512, 1, 1);
     qsa_variants(9001, 1023, 2048, 2, 1);
     qsa_variants(30001, 515, 512, 0, 0);
+    // Past 2^16 blocks (262,144 tokens), selected and every causal block.
+    qsa_variants(POSITIONS - 1001, 1001, 512, 0, 1);
+    qsa_variants(POSITIONS - 517, 517, 512, 0, 0);
     printf("PASS %u Q8/F32 twin cases; %zu F16 copies one step nearer the exact value than the F32 twin's\n", cases, double_rounded);
     return 0;
 }
