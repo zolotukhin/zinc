@@ -3428,10 +3428,10 @@ pub const ForwardCuda = struct {
     fn checkFusedAttention(self: *ForwardCuda) void {
         if (comptime !is_rocm or is_level_zero) return;
         const d = self.d;
-        // prefillLayersBatched's two non-Qwen4 branches into f32BlasAttention:
-        // a long Q8 context by default, an F32 cache only when asked. (It sets
+        // prefillLayersBatched's two non-Qwen4 branches into f32BlasAttention,
+        // a long Q8 context and an F32 cache, both on by default. (It sets
         // use_cublas from cublasDefaultOn at each prefill.)
-        const blas = cublasDefaultOn() and (self.long_q8 or self.kv_format == .f32) and envFlag("ZINC_F32_ATTN_BLAS", self.long_q8);
+        const blas = cublasDefaultOn() and (self.long_q8 or self.kv_format == .f32) and envFlag("ZINC_F32_ATTN_BLAS", true);
         if (self.q4 != null or !blas or d.head_dim != 256 or d.n_kv_head == 0 or d.n_head % d.n_kv_head != 0) return;
         if (!envFlag("ZINC_F32_ATTN_FUSED", true)) {
             log.info("prefill attention: GEMM + softmax per key tile (ZINC_F32_ATTN_FUSED=0)", .{});
@@ -6771,11 +6771,15 @@ pub const ForwardCuda = struct {
         } else if (self.kv_format == .q8 and self.q4 == null and T >= 256 and envFlag("ZINC_Q8_ATTN_BLAS", true)) {
             try self.q8BlasAttention(&cmd, &b.q, &self.kv_k[L], &self.kv_v[L], &b.attn_out, attn);
         } else if ((self.kv_format == .f32 or self.q4 != null) and is_rocm and self.use_cublas and d.head_dim % 4 == 0 and
-            T >= envU32("ZINC_F32_ATTN_BLAS_MIN_T", 64) and envFlag("ZINC_F32_ATTN_BLAS", self.q4 != null) and
+            T >= envU32("ZINC_F32_ATTN_BLAS_MIN_T", 64) and envFlag("ZINC_F32_ATTN_BLAS", true) and
             self.f32BlasAttention(&cmd, &b.q, &self.kv_k[L], &self.kv_v[L], &b.attn_out, attn, false))
         {
             // Recorded by f32BlasAttention, which stages Qwen4's Q8 cache once
             // per KV head; q8BlasAttention would expand it per query head.
+            // A Qwen 3.5-3.8 F32 cache takes it by default too: on the R9700
+            // it made 4K to 59K prompts 1.8x to 14x faster, with decode and
+            // teacher-forced log-likelihood unchanged. ZINC_F32_ATTN_BLAS=0
+            // keeps the F32 kernels below.
         } else if (self.kv_format == .q8 and d.head_dim == 256 and T >= 32) {
             cmd.dispatch(&self.pipes.attention_causal_q8_prefill32, .{ d.n_head, ceilDiv(T, 32), 1 }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &self.sinks, &b.attn_out }, &attn, @sizeOf(AttnBatchPush), 0);
         } else if (self.kv_format == .q8 and d.head_dim <= 256 and T >= 8) {
