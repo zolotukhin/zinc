@@ -37,7 +37,6 @@ const default_prefill_batch = 8 * prefill_panel;
 const wide_prefill_reserve: u64 = 1536 * 1024 * 1024;
 /// Below this many rows a chunk takes the row-wise matrix kernels instead of
 /// the 16-row tiles (useMatrixTiles), which round differently.
-const min_tile_rows = 8;
 const attn_tile = inkling.attention_tile;
 const logit_partials = 128;
 const verify_rows = 8;
@@ -742,7 +741,7 @@ pub const ForwardInkling = struct {
         if (ids.len == 0 or ids.len > self.max_ctx) return error.InvalidInklingBatch;
         var start: usize = 0;
         while (start < ids.len) {
-            const end = start + chunkRows(ids.len - start, self.prefill_batch);
+            const end = start + inkling.promptChunkRows(ids.len - start, self.prefill_batch);
             const result = try self.runChunk(ids[start..end], @intCast(start), end == ids.len);
             if (end == ids.len) return result;
             start = end;
@@ -1465,20 +1464,6 @@ fn traceStride(d: Layout) u32 {
 
 fn convolutionScale(taps: u32, dynamic: bool) f32 {
     return 1.0 / @sqrt(@as(f32, @floatFromInt((if (dynamic) taps * 2 else taps) + 1)));
-}
-
-/// Rows of the next prompt chunk of `remaining` rows. Chunks start on 64-row
-/// panel boundaries, and every panel meets the kernels and FP32 GEMM shapes it
-/// would as a chunk of its own: the matrix kernels compute each row alone,
-/// rocm_try_sgemm splits at 64 rows, and attention runs and tiles per panel.
-/// So any width gives the 64-row schedule's results. A last panel shorter
-/// than min_tile_rows takes the row-wise kernels then, so it stays a chunk of
-/// its own here too.
-fn chunkRows(remaining: usize, batch: u32) usize {
-    if (remaining > batch) return batch;
-    const tail = remaining % prefill_panel;
-    if (remaining > prefill_panel and tail != 0 and tail < min_tile_rows) return remaining - tail;
-    return remaining;
 }
 
 /// ZINC_INKLING_PREFILL_BATCH: prompt rows per chunk, a multiple of 64 up to
