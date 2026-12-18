@@ -136,11 +136,21 @@ pub const entries = [_]CatalogEntry{
         },
     },
     .{
-        // Muse Glimmer 1.5 (2026-12-18) replaces 1.0: same muse-glimmer
-        // architecture (52 blocks, GQA 32/2, head_dim 128, SWA 2048, vocab
-        // 202048 — checked against the GGUF header), fully retrained INT4 QAD
-        // weights shipped as Q4_K. Hardware re-qualification for the new file
-        // is pending; the tested profile carries over from 1.0.
+        // Muse Glimmer 1.5 (2026-12-18) replaces 1.0 under the same id: same
+        // muse-glimmer architecture (52 blocks, GQA 32/2, head_dim 128, SWA 2048,
+        // vocab 202048; checked against the GGUF header), retrained INT4 QAD
+        // weights shipped as Q4_K. The id is kept so existing selections keep
+        // resolving. An installed 1.0 file is replaced by the next `model pull`
+        // (checksum mismatch); until then activation loads whatever
+        // `models/<id>/model.gguf` holds, because activation checks presence and
+        // fit, not the digest.
+        //
+        // Re-qualified 2026-12-18 on Radeon AI PRO R9700 (ROCm, ZINC b9258db9,
+        // ctx 4096, F32 K/V): loads and serves all four performance-suite
+        // scenarios, decode 35.4-35.8 tok/s, prefill 827-1121 tok/s, three runs
+        // each within 1%. The 131,072 context and the 16 GB path were not
+        // re-run; the layer layout is identical to 1.0, so their K/V sizes are
+        // unchanged.
         .id = "muse-glimmer-30b-q4k-m",
         .display_name = "Muse Glimmer 1.5 30B Q4_K",
         .release_date = "2026-12-18",
@@ -152,6 +162,9 @@ pub const entries = [_]CatalogEntry{
         .download_url = "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf?download=true",
         .sha256 = "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
         .size_bytes = 15_686_273_440,
+        // 14.6 GiB of weights plus 3.4 GiB of F32 K/V at the 131,072 context,
+        // with headroom for compute buffers. Kept at the 1.0 figure: the peak
+        // was not re-measured for 1.5, and the smaller file only adds slack.
         .required_vram_bytes = 20 * 1024 * 1024 * 1024,
         .default_context_length = 2048,
         // Conservative default carried over from the 1.0 entry. 1.5 is trained

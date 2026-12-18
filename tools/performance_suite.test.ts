@@ -710,9 +710,9 @@ test('RDNA case definitions include Muse, Gemma, and current Qwen rows', () => {
   const gemma31 = cases.find((entry) => entry.id === 'gemma4-31b-q4k-m');
   const qwen38Dense = cases.find((entry) => entry.id === 'qwen38-27b-q4k-m');
 
-  expect(muse?.model_path).toBe(
-    '/root/models/muse-glimmer/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf',
-  );
+  expect(muse?.model_path).toBe('/root/models/muse-glimmer/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf');
+  expect(muse?.quant).toBe('Q4_K');
+  expect(muse?.label).toBe('Muse Glimmer 1.5 30B Q4_K');
   expect(muse?.prompt_mode).toBe('chat');
   expect(muse?.prompt).toContain('benchmark screenshots');
   expect(muse?.max_tokens).toBe(96);
