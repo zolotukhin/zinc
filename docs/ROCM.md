@@ -260,12 +260,15 @@ download is 34.9 GB.
   included. With every slot nearly full at once (four prompts of 56K to 62K
   tokens, or eight of 28K to 31K), they reach at most 31.5 GiB of 31.9, as
   the F16 weight cache fills, and log no allocation outside it and no
-  scratch fallback. On main `d1f4eea1`, eight 256-token replies decode at
-  443.7 tok/s in total after 51-token prompts, against 124.5 for one request
-  alone, and at 436.0 against 119.8 after 4,351-token prompts. F32 slots
-  decode no faster (444.2, and at most 425.6). Each request is slower
-  (55.5 tok/s at N = 8), and one request alone drafts (173.8 and 197.1
-  tok/s), so one user is better served by one slot.
+  scratch fallback. On main `be6bea16` (2026-12-18), eight 512-token replies
+  after 68- to 73-token prompts decode at 466.5 tok/s in total, counting the
+  tokens all clients receive per second while every request decodes, and
+  eight 256-token replies after 3,239- to 4,314-token prompts at 444.1. Each
+  request is slower (57.6 tok/s at N = 8), and one request alone drafts
+  (about 184 tok/s greedy on the default server), so one user is better
+  served by one slot. The 0.5.0 documentation's 443.7 tok/s added up the
+  server's per-request decode rates, a different measure; counted at the
+  client, 0.5.0 decodes 379.5.
   `ZINC_QWEN4_SLOTS=serial` decodes the slots one after another, the
   reference `tools/validate_rocm_qwen4_slots.mjs` checks the pass against.
   Past 2,051 tokens the attention layers switch to QSA sparse attention,
@@ -498,12 +501,11 @@ settings, as one request alone lists them, and the host draws each row's
 token from the row's own generator; greedy rows keep their argmax. A seeded
 reply is therefore the same alone, beside other requests, and on the
 one-slot server. A pass that holds a sampled row is not run ahead, since the
-next pass needs the drawn token. On the R9700 (512-token replies after 68- to
-73-token prompts, every slot busy), eight slots decode 439.8 tok/s in total at
-temperature 0.7, top-p 0.95 and top-k 20, and 432.9 at temperature 1 with the
-default top-k 64, against 441.4 greedy; 427.4 at top-k 0 and 422.0 with a
-repetition penalty of 1.1. Four slots decode 346.5 and 340.9 against 347.6,
-and two 222.3 and 220.9 against 222.8. A slot pass reads each rescored head
+next pass needs the drawn token. On the R9700 at main `be6bea16` (512-token replies after
+68- to 73-token prompts, every slot busy), eight slots decode 468.1 tok/s in
+total at temperature 0.7, top-p 0.95 and top-k 20, and 459.1 at temperature 1
+with the default top-k 64, against 466.5 greedy. Four slots decode 342.8 at
+temperature 1 against 348.8 greedy, and two 225.0 against 226.9. A slot pass reads each rescored head
 row once for all the rows that list it. `ZINC_SLOT_SAMPLING=0` decodes slot
 rows greedily, as earlier servers did, and `ZINC_SLOT_SAMPLE_SHARED=0` reads a
 head row again for each row that lists it (both are read at startup).

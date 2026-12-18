@@ -115,7 +115,8 @@ divided by llama.cpp's.
 The chart shows the Quick chat prompt with drafting off on both engines. The
 tables below add MTP on and off.
 
-**How it was measured** (2026-12-12, ZINC 0.3.0 against llama.cpp build 13202):
+**How it was measured** (2026-12-18, ZINC `main` at `be6bea16`, on its way to
+0.5.1, against llama.cpp build 13438, `ce045362e`):
 
 - Each engine ran one reusable server per model, with the same GGUF, prompts,
   context and KV cache format.
@@ -138,19 +139,19 @@ Decode speed in tokens per second, at a 4,096-token context:
 
 | Workload          | Prompt → reply tokens | ZINC, MTP off | ZINC, MTP on | llama.cpp, MTP off | llama.cpp, MTP on |
 | ----------------- | --------------------- | ------------: | -----------: | -----------------: | ----------------: |
-| Quick chat        | 69 → 96               |         121.5 |    **170.8** |               70.8 |             115.8 |
-| Coding review     | 194 → 160             |         121.7 |    **198.3** |               70.4 |             119.4 |
-| Incident context  | 360 → 128             |         121.1 |    **175.3** |               70.3 |             116.3 |
-| Long coding draft | 91 → 256              |         122.0 |    **197.4** |               70.7 |             129.3 |
+| Quick chat        | 69 → 96               |         137.3 |    **174.0** |               69.1 |             115.0 |
+| Coding review     | 194 → 160             |         136.1 |    **210.6** |               68.6 |             118.7 |
+| Incident context  | 360 → 128             |         136.1 |    **204.8** |               68.5 |             115.7 |
+| Long coding draft | 91 → 256              |         135.8 |    **226.4** |               68.9 |             128.4 |
 
-- **MTP off:** ZINC decodes 1.72–1.73× faster than llama.cpp and processes
-  prompts 2.5–2.9× faster (1,811–4,798 against 656–1,662 tok/s).
+- **MTP off:** ZINC decodes 1.97–1.99× faster than llama.cpp and processes
+  prompts 2.8–3.2× faster (1,977–5,259 against 651–1,626 tok/s).
 - **MTP on:** each engine's MTP head drafts 3 tokens per step from the
   model's Q8_0 MTP block. ZINC also drafts from earlier context when the
   output repeats it, as it does by default.
-- **Effect on ZINC:** drafting made it 1.4–1.6× faster than with drafting off,
-  with identical text on all four prompts. It accepted 49–58% of drafted
-  tokens.
+- **Effect on ZINC:** drafting made it 1.27–1.67× faster than with drafting
+  off, with identical text on all four prompts. It accepted 43–59% of drafted
+  tokens; the Quick chat reply accepts the fewest, so it gains the least.
 - llama.cpp's text changed with drafting on, so the dashboard gives no
   ZINC/llama.cpp ratio for the MTP-on columns.
 
@@ -161,20 +162,22 @@ prompt of 73 to 92 tokens, then a 256-token reply):
 
 | Model               | ZINC, MTP off | ZINC, MTP on | llama.cpp, MTP off | llama.cpp, MTP on |
 | ------------------- | ------------: | -----------: | -----------------: | ----------------: |
-| Qwen4 35B-A3B       |         122.0 |        197.4 |               70.7 |             129.3 |
-| Qwen 3.8 27B        |          32.7 |         79.1 |               31.9 |              61.4 |
-| Qwen 3.5 9B         |          92.9 |            — |               92.6 |                 — |
-| Muse Glimmer 30B    |          33.2 |            — |               31.3 |                 — |
-| Inkling 2 Mini Q4_0 |          82.0 |         83.0 |               72.3 |              96.3 |
+| Qwen4 35B-A3B       |         135.8 |        226.4 |               68.9 |             128.4 |
+| Qwen 3.8 27B        |          32.7 |         79.6 |               32.4 |              61.4 |
+| Muse Glimmer 30B    |          33.3 |            — |               31.8 |                 — |
+| Inkling 2 Mini Q4_0 |          81.9 |         82.5 |               73.9 |             100.8 |
 
 - **Qwen 3.8 27B:** drafting changed ZINC's greedy text on three of the
   four prompts, so its MTP-on rows carry a caution on the dashboard.
-- **Qwen 3.5 9B and Muse Glimmer 30B** were measured with drafting off only.
-  Muse ran at a 2,048-token context.
+- **Muse Glimmer 30B** was measured with drafting off only, at a 2,048-token
+  context.
 - **Inkling 2 Mini** drafts with the separate DSpark model rather than an MTP
   block. On these short prompts DSpark gains ZINC little or nothing: 69–86
-  tok/s across the four workloads, against 81–85 with drafting off. With
-  drafting on, llama.cpp's text changed.
+  tok/s across the four workloads, against 81–85 with drafting off.
+  llama.cpp gains more from DSpark (71–101 tok/s) and is ahead of ZINC with
+  drafting on. Its text stayed the same on the Quick chat prompt and changed
+  on the other three. llama.cpp also processes Inkling's 213- and 336-token
+  prompts faster than ZINC (1,329 and 1,262 against 984 and 1,008 tok/s).
 - The [benchmark dashboard](https://zolotukhin.ai/zinc/benchmarks/) has
   every workload, the sample spread and each build, including rows where
   llama.cpp is ahead.
@@ -198,17 +201,23 @@ come from the [Qwen4 guide](docs/ROCM.md#qwen4-35b-a3b).
 
 `--parallel 2` to `8` serves that many requests together. The slots share the
 262,144 tokens of Q8 KV cache that one request gets alone, so at
-`--parallel 8` each slot holds 32,768 tokens, and each request gets the greedy
-reply it would get alone. Measured on main `d1f4eea1` (2026-12-14), with
-256-token replies, in decode tok/s:
+`--parallel 8` each slot holds 32,768 tokens. Each request gets the reply it
+would get alone: the same greedy tokens, and for a seeded sampled request the
+same draws. Measured on main `be6bea16` (2026-12-18) with 512-token replies
+after 68- to 73-token prompts. The total counts the tokens all clients received
+per second of wall time while every request was decoding:
 
-| Prompt       | 8 at once, total | Each of the 8 | One alone, drafting off | One alone, drafting on |
-| :----------- | ---------------: | ------------: | ----------------------: | ---------------------: |
-| 51 tokens    |            443.7 |          55.5 |                   124.5 |                  173.8 |
-| 4,351 tokens |            436.0 |          54.5 |                   119.8 |                  197.1 |
+| Requests at once | Total, greedy | Total, temperature 1 | Each request, greedy |
+| ---------------: | ------------: | -------------------: | -------------------: |
+|                8 |         466.5 |                459.1 |                 57.6 |
+|                4 |         348.8 |                342.8 |                 86.6 |
+|                2 |         226.9 |                225.0 |                113.2 |
 
-Request slots decode greedily and do not draft, so one user, or a client
-that samples, is better served by `--parallel 1`.
+Temperature 1 uses the default top-k of 64. After 3,239- to 4,314-token
+prompts, eight requests decode 444.1 tok/s in total. One request alone on the
+default server drafts with MTP and decodes 184 tok/s greedy and 166 at
+temperature 1 (256-token replies, prompt included). Request slots do not
+draft, so one user is better served by `--parallel 1`.
 Each slot keeps its conversation's prompt, so a returning conversation
 prefills only its new turn: four 52K to 56K-token conversations took 1.4 s
 for their second turn together, against 33.9 s without

@@ -39,7 +39,7 @@ Vulkan kernel timings, exact answers, and an 8K and 16K context check.
 
 The overall ratio is `llama.cpp phase time / ZINC phase time`, where each engine's phase time is `prefill_tokens / prefill_tps + generated_tokens / decode_tps`. It excludes HTTP, process startup, and model loading. `1.00×` is parity; larger ratios favor ZINC. The summary divides the sum of comparable llama.cpp phase times by the sum of ZINC phase times, rather than averaging ratios. Rate summaries are means of model medians. Missing measurements are not zeroes.
 
-The page excludes mismatched or unrecorded MTP settings, mismatched prompt counts, unequal or incomplete output budgets, flagged previews, and incomplete phase telemetry from overall comparisons. The recorded prompt-parity check allows a one-token BOS accounting difference. A preview is a sanity check, not an evaluation of answer quality. Older Metal, Intel, and CUDA records used ZINC CLI runs against a baseline that preferred a persistent server; the page labels those protocols as historical diagnostics. Their request latencies must not be compared as if both engines were reusable servers.
+The page excludes mismatched or unrecorded MTP settings, mismatched prompt counts, unequal or incomplete output budgets, flagged previews, and incomplete phase telemetry from overall comparisons. The recorded prompt-parity check allows a one-token BOS accounting difference. A preview is a sanity check, not an evaluation of answer quality. Older Metal and Intel records used ZINC CLI runs against a baseline that preferred a persistent server; the page labels those protocols as historical diagnostics. Their request latencies must not be compared as if both engines were reusable servers.
 
 Follow the runner link at the **recorded revision** to reproduce historical flags, templates, and system messages. Current defaults may have changed. Some older artifacts lack driver versions, model checksums, or exact build metadata; the page says **Not recorded** instead of filling those gaps from today's machine. Reproducing those records exactly may require a new run with the missing metadata captured.
 
@@ -392,14 +392,14 @@ baseline, passed through `--rdna-llama-server`. A Vulkan device such as
 comparison. Never relabel one as the other. The benchmark artifact records the exact choice, binary checksum, and
 revision.
 
-The December 12, 2026 refresh remeasured all five active ROCm models on the
-R9700 under ROCm 10.2.0 in one session: ZINC 0.3.0 (`40933f72`) against a
-llama.cpp HIP build of the pinned `2ce91a90`, with the December 1 protocol.
-It replaces the December 11 run, which shared the host's CPU with other jobs.
-On the quiet host, the same llama.cpp binary processed prompts 13–19% faster
-on Qwen 3.5 9B and Qwen4, and decoded about 3% faster. This refresh sampled
-host load, GPU clocks and temperature every 2 seconds; load averaged 1.2 on
-16 threads.
+The December 18, 2026 refresh remeasured the four active ROCm models on the
+R9700 under ROCm 10.2.0 in one session: ZINC `main` at `be6bea16` against a
+llama.cpp HIP build of the pinned `ce045362` (build 13438), with the
+December 1 protocol. It replaces the December 12 run, ZINC 0.3.0
+(`40933f72`) against `2ce91a90`. The host was quiet: sampled with GPU clocks
+and temperature every 2 seconds, load averaged 1.05 on 16 threads and never
+passed 1.40. With drafting off, the newer llama.cpp build decoded within 3%
+of the older one on every model; its Inkling DSpark decode gained 5–16%.
 
 Inkling 2 Mini and Muse Glimmer received pre-rendered raw prompts and the Qwen
 models chat requests, with prompt caching off in both engines. Models with a
@@ -409,15 +409,16 @@ loads as its draft model (`-md`). ZINC also drafts by copying earlier context
 when the output repeats it, as it does by default. Drafting left ZINC's Qwen4
 text byte-identical on all four prompts and changed llama.cpp's on all four,
 so those rows give no ratio. With drafting off, ZINC decoded Qwen4 at
-121–122 tok/s to llama.cpp's 70–71; with drafting on, at 171–198 to 116–129.
+136–137 tok/s to llama.cpp's 69; with drafting on, at 174–226 to 115–128.
 
 Two results favor llama.cpp: Inkling 2 Mini prompt processing on the medium
-and long contexts, and its DSpark decode on three of four prompts. Drafting
-changed llama.cpp's greedy Inkling output on all four prompts, so those DSpark
-rows keep the caution from the
+and long contexts, and its DSpark decode on all four prompts. Drafting kept
+llama.cpp's greedy Inkling output on the core prompt, which is compared
+(ZINC decodes at 0.97× llama.cpp there), and changed it on the other three,
+whose DSpark rows keep the caution from the
 [Inkling DSpark output check](#inkling-dspark-output-check) and give no ratio.
 ZINC's Qwen 3.8 drafting changed its own greedy output on three of four
-prompts (all four on December 11), and those rows carry the same caution.
+prompts, as on December 12, and those rows carry the same caution.
 Both engines' drafting-on prefill timers include draft priming.
 
 The current results and raw samples live on the
