@@ -79,6 +79,9 @@ const Kernel = enum {
     inkling_kv,
     inkling_qkv_decode,
     inkling_attention,
+    inkling_attention_rows4,
+    inkling_attention_rows8,
+    inkling_attention_rows16,
     inkling_attention_merge,
     inkling_route,
     inkling_situ,
@@ -155,6 +158,7 @@ const Attention = extern struct {
     rel_extent: u32,
     tiles: u32,
     first_row: u32 = 0,
+    rows: u32 = 0,
 };
 const Route = extern struct { experts: u32, active: u32, biased: u32, scale: f32 };
 const Situ = extern struct { width: u32, beta: f32, linear_beta: f32 };
@@ -504,6 +508,9 @@ pub const ForwardInkling = struct {
     /// ZINC_INKLING_WMMA4: prompt Q4_0 projections and experts take 64-column
     /// tiles (inkling_q4_0_wmma4), the same bits as 16-column ones.
     wmma4: bool,
+    /// ZINC_INKLING_ATTN_ROWS (4, 8 or 16): prompt attention takes that many
+    /// rows per block (inkling_attention_rowsN), the same bits; 0 one.
+    attention_rows: u32,
     graphs: [graph_buckets]?*shim.CudaGraph = @splat(null),
     verification: ?Verification = null,
     draft: ?dspark.Draft = null,
@@ -585,6 +592,7 @@ pub const ForwardInkling = struct {
             .use_q8 = use_q8,
             .use_graphs = use_graphs,
             .wmma4 = std.mem.eql(u8, host_io.getenv("ZINC_INKLING_WMMA4") orelse "0", "1"),
+            .attention_rows = std.fmt.parseInt(u32, host_io.getenv("ZINC_INKLING_ATTN_ROWS") orelse "0", 10) catch 0,
         };
         errdefer self.freeViewsAndPipelines();
         const row_size = @as(usize, d.hidden) * prefill_batch * @sizeOf(f32);
@@ -1285,7 +1293,17 @@ pub const ForwardInkling = struct {
                 .first_row = first,
             });
             params.first_row = first;
-            self.dispatch(cmd, .inkling_attention, .{ d.heads, rows, tiles }, &.{
+            params.rows = rows;
+            const grouped: ?Kernel = if (count == 1 or self.verifying) null else switch (self.attention_rows) {
+                4 => .inkling_attention_rows4,
+                8 => .inkling_attention_rows8,
+                16 => .inkling_attention_rows16,
+                else => null,
+            };
+            if (grouped) |kernel| self.dispatch(cmd, kernel, .{ d.heads, groups(rows, self.attention_rows), tiles }, &.{
+                &s.q,            &s.relative, &l.rel_bias.gpu_buffer, &cache.k, &cache.v,
+                &s.attn_partial, &s.tokens,   &s.sink,                &s.gate,  &s.attention,
+            }, params) else self.dispatch(cmd, .inkling_attention, .{ d.heads, rows, tiles }, &.{
                 &s.q,            &s.relative, &l.rel_bias.gpu_buffer, &cache.k, &cache.v,
                 &s.attn_partial, &s.tokens,   &s.sink,                &s.gate,  &s.attention,
             }, params);
