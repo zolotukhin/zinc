@@ -25,7 +25,15 @@ const conv_prefill_channels = 8;
 const mini_width = 2304;
 const q8_block_bytes = 36;
 const prefill_panel = inkling.prefill_panel;
-const max_prefill_batch = 2 * prefill_panel;
+/// The most prompt rows one chunk may hold (ZINC_INKLING_PREFILL_BATCH).
+const max_prefill_batch = 16 * prefill_panel;
+/// Prompt rows per chunk unless ZINC_INKLING_PREFILL_BATCH says otherwise.
+/// Each chunk streams every routed expert's weights once, so wider chunks
+/// read them fewer times per prompt token.
+const default_prefill_batch = 8 * prefill_panel;
+/// Below this many rows a chunk takes the row-wise matrix kernels instead of
+/// the 16-row tiles (useMatrixTiles), which round differently.
+const min_tile_rows = 8;
 const attn_tile = inkling.attention_tile;
 const logit_partials = 128;
 const verify_rows = 8;
@@ -513,13 +521,16 @@ pub const ForwardInkling = struct {
 
         const use_q8 = model.inkling_expert_layout == .blocked or tuningEnabled("ZINC_INKLING_Q8");
         const use_graphs = tuningEnabled("ZINC_INKLING_GRAPH") and host_io.getenv("ZINC_ROCM_TIME_KERNEL") == null;
-        const wide = use_q8 and max_ctx >= max_prefill_batch and
-            std.mem.eql(u8, host_io.getenv("ZINC_INKLING_PREFILL_BATCH") orelse "", "128");
-        var prefill_batch: u32 = if (wide) max_prefill_batch else prefill_panel;
+        // Wider chunks need the packed Q8 path, whose kernels give every
+        // panel the same result in a chunk of any width (see chunkRows).
+        const requested = try prefillBatchSetting();
+        const wide_rows = @min(requested, max_ctx / prefill_panel * prefill_panel);
+        const wide = use_q8 and wide_rows > prefill_panel;
+        var prefill_batch: u32 = if (wide) wide_rows else prefill_panel;
         var scratch = Scratch.init(model.ctx, d, max_ctx, use_q8, prefill_batch) catch |err| blk: {
             if (!wide) return err;
+            log.info("Inkling {d}-token prefill scratch allocation failed, retrying with {d} rows", .{ prefill_batch, prefill_panel });
             prefill_batch = prefill_panel;
-            log.info("Inkling 128-token prefill scratch allocation failed, retrying with {d} rows", .{prefill_batch});
             break :blk try Scratch.init(model.ctx, d, max_ctx, use_q8, prefill_batch);
         };
         errdefer scratch.deinit();
@@ -685,10 +696,7 @@ pub const ForwardInkling = struct {
         if (ids.len == 0 or ids.len > self.max_ctx) return error.InvalidInklingBatch;
         var start: usize = 0;
         while (start < ids.len) {
-            const remaining = ids.len - start;
-            // Keep the same smaller tail chunks, including single-row decode kernels.
-            const count: usize = if (remaining >= self.prefill_batch) self.prefill_batch else @min(remaining, prefill_panel);
-            const end = start + count;
+            const end = start + chunkRows(ids.len - start, self.prefill_batch);
             const result = try self.runChunk(ids[start..end], @intCast(start), end == ids.len);
             if (end == ids.len) return result;
             start = end;
@@ -781,7 +789,7 @@ pub const ForwardInkling = struct {
         input[0] = position;
         @memcpy(input[1..][0..count], ids);
         buffer.upload(self.ctx, &self.scratch.tokens, std.mem.sliceAsBytes(input[0 .. count + 1]));
-        self.executeChunk(count, groups(position + count, attn_tile), sample) catch |err| {
+        self.executeChunk(count, position, groups(position + count, attn_tile), sample) catch |err| {
             self.next_position = 0;
             return err;
         };
@@ -789,7 +797,7 @@ pub const ForwardInkling = struct {
         if (self.draft_active and !self.verifying) try self.draft.?.inject(position, count);
     }
 
-    fn executeChunk(self: *ForwardInkling, count: u32, tiles: u32, sample: bool) !void {
+    fn executeChunk(self: *ForwardInkling, count: u32, position: u32, tiles: u32, sample: bool) !void {
         if (self.use_graphs and !self.draft_active and count == 1 and sample) {
             // The graph reads the token and position from device memory. Cache
             // power-of-two tile budgets so replay also works across requests.
@@ -805,7 +813,7 @@ pub const ForwardInkling = struct {
                 defer if (!kept) shim.cuda_graph_free(graph);
                 var cmd = try command.beginCommand(self.ctx);
                 if (shim.cuda_graph_begin(self.ctx) != 0) {
-                    self.recordChunk(&cmd, count, @min(@as(u32, 1) << @intCast(bucket), groups(self.max_ctx, attn_tile)), sample);
+                    self.recordChunk(&cmd, count, position, @min(@as(u32, 1) << @intCast(bucket), groups(self.max_ctx, attn_tile)), sample);
                     const status = shim.rocm_graph_end_recorded(self.ctx, graph, cmd.handle);
                     if (status == 1) {
                         cached.* = graph;
@@ -823,11 +831,11 @@ pub const ForwardInkling = struct {
             self.use_graphs = false;
         }
         var cmd = try command.beginCommand(self.ctx);
-        self.recordChunk(&cmd, count, tiles, sample);
+        self.recordChunk(&cmd, count, position, tiles, sample);
         if (shim.rocm_commit_and_wait_checked(cmd.handle) == 0) return error.InklingDispatchFailed;
     }
 
-    fn recordChunk(self: *const ForwardInkling, cmd: *command.CudaCommand, count: u32, tiles: u32, sample: bool) void {
+    fn recordChunk(self: *const ForwardInkling, cmd: *command.CudaCommand, count: u32, position: u32, tiles: u32, sample: bool) void {
         const d = self.d;
         const s = &self.scratch;
         self.dispatch(cmd, .inkling_embed, .{ groups(d.hidden, threads), count, 1 }, &.{ &self.embed.gpu_buffer, &s.tokens, &s.cur }, Embed{
@@ -865,7 +873,7 @@ pub const ForwardInkling = struct {
 
             const at_block_start = physical % d.block_size == 0;
             const local = d.sliding[physical];
-            self.attention(cmd, layer, cache, active, local, uses_message, at_block_start, tiles, count);
+            self.attention(cmd, layer, cache, active, local, uses_message, at_block_start, position, tiles, count);
             if (at_block_start) {
                 const id = visit / d.block_size;
                 self.norm(cmd, &s.cur, null, &s.saved, count, id * self.prefill_batch);
@@ -1163,7 +1171,7 @@ pub const ForwardInkling = struct {
         });
     }
 
-    fn attention(self: *const ForwardInkling, cmd: *command.CudaCommand, l: *const Layer, cache: *const Cache, depth: Depth, local: bool, with_message: bool, block_start: bool, tile_budget: u32, count: u32) void {
+    fn attention(self: *const ForwardInkling, cmd: *command.CudaCommand, l: *const Layer, cache: *const Cache, depth: Depth, local: bool, with_message: bool, block_start: bool, position: u32, tile_budget: u32, count: u32) void {
         const d = self.d;
         const s = &self.scratch;
         const kv = d.kv_heads * d.head_dim;
@@ -1211,7 +1219,6 @@ pub const ForwardInkling = struct {
             self.projectSharedInput(cmd, 0, &all, count);
         }
         self.finishAttentionInputs(cmd, l, cache, local, count);
-        const tiles = if (local) @min(tile_budget, groups(d.window, attn_tile)) else tile_budget;
         var params = Attention{
             .dim = d.head_dim,
             .heads = d.heads,
@@ -1220,13 +1227,20 @@ pub const ForwardInkling = struct {
             .window = if (local) d.window else 0,
             .rel_dim = d.relative_dim,
             .rel_extent = if (local) d.window else d.relative_extent,
-            .tiles = tiles,
+            .tiles = 0,
         };
         // Consume one panel before storing the next panel's keys and values.
         // This keeps both the sliding cache and the partials sized for 64 rows.
         var first: u32 = 0;
         while (first < count) {
             const rows = @min(prefill_panel, count - first);
+            // A panel spans the key tiles up to its own last row, as when it
+            // is a chunk of its own: one tile writes the output directly,
+            // more merge partials, and the two round differently. A replayed
+            // decode graph keeps the tile budget it was recorded with.
+            const budget = if (count == 1) tile_budget else groups(position + first + rows, attn_tile);
+            const tiles = if (local) @min(budget, groups(d.window, attn_tile)) else budget;
+            params.tiles = tiles;
             if (count != 1) self.dispatch(cmd, .inkling_kv, .{ d.kv_heads, rows, 1 }, &.{ &s.k, &s.v, &cache.k, &cache.v, &s.tokens }, KvWrite{
                 .dim = d.head_dim,
                 .heads = d.kv_heads,
@@ -1382,6 +1396,32 @@ fn traceStride(d: Layout) u32 {
 
 fn convolutionScale(taps: u32, dynamic: bool) f32 {
     return 1.0 / @sqrt(@as(f32, @floatFromInt((if (dynamic) taps * 2 else taps) + 1)));
+}
+
+/// Rows of the next prompt chunk of `remaining` rows. Chunks start on 64-row
+/// panel boundaries, and every panel meets the kernels and FP32 GEMM shapes it
+/// would as a chunk of its own: the matrix kernels compute each row alone,
+/// rocm_try_sgemm splits at 64 rows, and attention runs and tiles per panel.
+/// So any width gives the 64-row schedule's results. A last panel shorter
+/// than min_tile_rows takes the row-wise kernels then, so it stays a chunk of
+/// its own here too.
+fn chunkRows(remaining: usize, batch: u32) usize {
+    if (remaining > batch) return batch;
+    const tail = remaining % prefill_panel;
+    if (remaining > prefill_panel and tail != 0 and tail < min_tile_rows) return remaining - tail;
+    return remaining;
+}
+
+/// ZINC_INKLING_PREFILL_BATCH: prompt rows per chunk, a multiple of 64 up to
+/// max_prefill_batch. 64 restores the 64-row schedule.
+fn prefillBatchSetting() !u32 {
+    const value = host_io.getenv("ZINC_INKLING_PREFILL_BATCH") orelse return default_prefill_batch;
+    const rows = std.fmt.parseInt(u32, value, 10) catch return error.InvalidInklingPrefillBatch;
+    if (rows < prefill_panel or rows > max_prefill_batch or rows % prefill_panel != 0) {
+        log.err("ZINC_INKLING_PREFILL_BATCH must be a multiple of {d} from {d} to {d}", .{ prefill_panel, prefill_panel, max_prefill_batch });
+        return error.InvalidInklingPrefillBatch;
+    }
+    return rows;
 }
 
 fn tuningEnabled(name: [:0]const u8) bool {
