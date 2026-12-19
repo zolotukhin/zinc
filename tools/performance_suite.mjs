@@ -3090,10 +3090,10 @@ export function defaultRdnaCases(modelRoot) {
     },
     {
       id: 'muse-glimmer-30b-q4k-m',
-      label: 'Muse Glimmer 30B Q4_K_M',
+      label: 'Muse Glimmer 1.5 30B Q4_K',
       family: 'Muse Glimmer',
-      quant: 'Q4_K_M',
-      model_path: path.join(modelRoot, 'muse-glimmer', 'Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf'),
+      quant: 'Q4_K',
+      model_path: path.join(modelRoot, 'muse-glimmer', 'Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf'),
       prompt_mode: 'chat',
       prompt: defaultPromptForModelId('muse-glimmer-30b-q4k-m'),
       max_tokens: defaultMaxTokensForModelId('muse-glimmer-30b-q4k-m'),
