@@ -38,6 +38,30 @@ pub fn promptChunkRows(remaining: usize, batch: u32) usize {
     return remaining;
 }
 
+/// Attention tiles of attention_tile keys that `keys` keys fill.
+pub fn keyTiles(keys: u32) u32 {
+    return std.math.divCeil(u32, keys, attention_tile) catch unreachable;
+}
+
+/// The key tiles that the ROCm engine records into a cached decode or
+/// verification graph for a chunk that needs `tiles`: the power of two at or
+/// above it, capped at the context's tiles. One graph serves every chunk of
+/// that power-of-two bucket, so panelTiles keeps this budget on replay.
+pub fn graphTiles(tiles: u32, context: u32) u32 {
+    return @min(@as(u32, 1) << @intCast(std.math.log2_int_ceil(u32, tiles)), keyTiles(context));
+}
+
+/// The key tiles that one attention panel spans when the keys up to its last
+/// row are `keys`. A decode step or a verification (`replayed`) keeps the
+/// budget its chunk was recorded with (graphTiles): its graph replays at later
+/// positions of the bucket, whose newest tiles that budget still covers. A
+/// prompt panel spans the tiles up to its own last row, as when it is a chunk
+/// of its own: one tile writes the output directly, more merge partials, and
+/// the two round differently.
+pub fn panelTiles(recorded: u32, replayed: bool, keys: u32) u32 {
+    return if (replayed) recorded else keyTiles(keys);
+}
+
 pub const Layout = struct {
     layers: u32,
     hidden: u32,
@@ -333,5 +357,29 @@ test "prompt chunks keep 64-row panels and leave short tails alone" {
             start += rows;
         }
         try std.testing.expectEqual(case.rows, start);
+    }
+}
+
+test "a graph recorded at the start of its tile bucket reaches the newest tile at its end" {
+    const context: u32 = 393_216;
+    for ([_]u32{ 1, 2, 5, 8 }) |rows| {
+        var bucket: u5 = 0;
+        while (true) : (bucket += 1) {
+            const low: u32 = if (bucket == 0) 1 else (@as(u32, 1) << (bucket - 1)) + 1;
+            const high = @min(@as(u32, 1) << bucket, keyTiles(context));
+            if (low > high) break;
+            // The first and the last chunk position whose tiles fall in this bucket.
+            const first = ((low - 1) * attention_tile + 1) -| rows;
+            const last = @min(high * attention_tile, context) - rows;
+            // The graph recorded at the first position is the one the last
+            // position replays, with the panel tiles chosen when recording.
+            const recorded = graphTiles(keyTiles(first + rows), context);
+            try std.testing.expectEqual(recorded, graphTiles(keyTiles(last + rows), context));
+            try std.testing.expect(panelTiles(recorded, true, first + rows) >= keyTiles(last + rows));
+            // A prompt panel's own tiles at the bucket's start fall short of
+            // its end, so a replayed graph must not take them.
+            try std.testing.expectEqual(low, panelTiles(recorded, false, first + rows));
+            if (bucket >= 2) try std.testing.expect(low < keyTiles(last + rows));
+        }
     }
 }
