@@ -2005,8 +2005,11 @@ pub const ForwardCuda = struct {
     /// x once and stream the weights, instead of dmmv_multi4_btok8_x4 (the
     /// same words). ROCm; ZINC_BTOK8_P=0 at init keeps the x4 kernel.
     use_btok8_p: bool = false,
-    /// dmmv_multi4_btok8_p's grid: two blocks per WGP (the unit HIP reports
-    /// as a compute unit on RDNA), each holding 64 KB of LDS.
+    /// Workgroup processors, of four SIMDs each (the unit HIP reports as a
+    /// compute unit on RDNA); the register scans are spread over them.
+    wgp_count: u32 = 0,
+    /// dmmv_multi4_btok8_p's grid: two blocks per WGP, each holding 64 KB of
+    /// LDS.
     btok8_p_grid: u32 = 0,
     /// Eight rows at K = 4096 (the out projections): dmmv_q8_0_btok8_ph,
     /// resident blocks of four tokens each, instead of dmmv_q8_0_btok8_r4x4
@@ -3064,6 +3067,7 @@ pub const ForwardCuda = struct {
             self.lightweight_rocm_commands = envFlag("ZINC_ROCM_LIGHT_COMMANDS", true);
             self.use_btok_lds = envFlag("ZINC_BTOK_LDS", true);
             if (comptime !is_level_zero) {
+                self.wgp_count = shim.cuda_sm_count(self.ctx);
                 self.btok8_p_grid = 2 * shim.cuda_sm_count(self.ctx);
                 self.use_btok8_p = self.use_btok_lds and self.btok8_p_grid > 0 and envFlag("ZINC_BTOK8_P", true);
                 self.btok8_ph_grid = 4 * shim.cuda_sm_count(self.ctx);
@@ -4873,7 +4877,7 @@ pub const ForwardCuda = struct {
     }
 
     /// `final_chunk`: the prompt's last chunk, whose token is the one emitted
-    /// (a sampled request draws for it alone).
+    /// (a sampled request draws for it alone). The others return 0.
     fn prefillBatchedRange(self: *ForwardCuda, tokens: []const u32, base_position: u32, final_chunk: bool) !u32 {
         const d = self.d;
         const ctx = self.ctx;
@@ -4881,6 +4885,12 @@ pub const ForwardCuda = struct {
         const f4 = @sizeOf(f32);
         try self.prefillLayersBatched(tokens, base_position, true);
         const b = &self.batch.?;
+        // Only the prompt's last token is scored: the chunks before the last
+        // leave their residual rows and state, and no token.
+        if (!final_chunk and envFlag("ZINC_PREFILL_SKIP_HEAD", true)) {
+            try self.checkExecution();
+            return 0;
+        }
 
         // TAIL on the last token only: rms_norm → LM head → argmax.
         const last = T - 1;
@@ -6900,6 +6910,7 @@ pub const ForwardCuda = struct {
     fn qsaDiag(self: *ForwardCuda, L: u32, T: u32, base: u32) void {
         const sel = &self.q4.?.qsa.?;
         self.waitPending();
+        self.q4.?.topDiag(self.allocator, self.ctx, L, base, T);
         const host = self.allocator.alloc(u32, @as(usize, T) * sel.words) catch return;
         defer self.allocator.free(host);
         buffer.download(self.ctx, &sel.mask, std.mem.sliceAsBytes(host));
@@ -6912,6 +6923,21 @@ pub const ForwardCuda = struct {
             }
             std.debug.print("\n", .{});
         }
+    }
+
+    /// A chunk's register scan (ssm_delta_net_dpp or ssm_delta_net_col_regs):
+    /// eight waves a head, each walking all of the chunk's tokens, so the launch
+    /// lasts as long as the fullest SIMD. As single-wave blocks they can land
+    /// three or four on one SIMD and one on another, and once they do, they do
+    /// so in every layer: Qwen4's 256 waves then take 1.6 times as long. Blocks
+    /// of four waves that each reserve a share of the LDS leave no workgroup
+    /// processor room for more than its even part (`scanBlockLds`). The bits do
+    /// not depend on the launch shape. ZINC_SSM_SCAN_GROUPS=0 keeps single waves.
+    fn deltaNetScan(self: *const ForwardCuda, cmd: *command.CudaCommand, pipe: *const CudaPipeline, bufs: []const *const CudaBuffer, push: *const DeltaNetColWarpPush) void {
+        const heads = push.dt_rank;
+        if (self.wgp_count > 0 and envFlag("ZINC_SSM_SCAN_GROUPS", true)) {
+            cmd.dispatch(pipe, .{ heads, 2, 1 }, .{ 128, 1, 1 }, bufs, push, @sizeOf(DeltaNetColWarpPush), scanBlockLds(2 * heads, self.wgp_count));
+        } else cmd.dispatch(pipe, .{ heads, 8, 1 }, .{ 32, 1, 1 }, bufs, push, @sizeOf(DeltaNetColWarpPush), 0);
     }
 
     /// Token-major SSM (gated delta-net) block: pre-norm + qkv/z/alpha/beta + out
@@ -7191,7 +7217,7 @@ pub const ForwardCuda = struct {
             } else if (is_rocm and regs_lpc == 2 and d.d_state == 128 and d.head_v_dim == 128 and envFlag("ZINC_SSM_DPP", true)) {
                 // regs2's arithmetic with DPP broadcasts in place of LDS
                 // staging, whose bandwidth bounded it. ZINC_SSM_DPP=0 keeps regs2.
-                cmd.dispatch(&self.pipes.ssm_delta_net_dpp, .{ d.dt_rank, 8, 1 }, .{ 32, 1, 1 }, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
+                self.deltaNetScan(&cmd, &self.pipes.ssm_delta_net_dpp, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col);
             } else if (regs_idx != null and d.d_state == 128 and d.head_v_dim == 128) {
                 cmd.dispatch(&self.pipes.ssm_delta_net_regs[regs_idx.?], .{ d.dt_rank, 4 * regs_lpc, 1 }, .{ 32, 1, 1 }, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
             } else if (is_rocm and dn_col.fast_reduce != 0 and d.d_state == 128 and d.head_v_dim == 128 and
@@ -7201,7 +7227,7 @@ pub const ForwardCuda = struct {
                 // column: bit for bit col_warp with fast_reduce (see
                 // tools/validate_rocm_delta_scan.c). ZINC_SSM_COL_REGS=0 keeps
                 // the column warps.
-                cmd.dispatch(&self.pipes.ssm_delta_net_col_regs, .{ d.dt_rank, 8, 1 }, .{ 32, 1, 1 }, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
+                self.deltaNetScan(&cmd, &self.pipes.ssm_delta_net_col_regs, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col);
             } else {
                 cmd.dispatch(&self.pipes.ssm_delta_net_col_warp, .{ d.dt_rank, ceilDiv(d.head_v_dim, 4), 1 }, .{ 32, 4, 1 }, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
             }
@@ -7773,7 +7799,7 @@ pub const ForwardCuda = struct {
             try self.fitq.?.ensure(ctx, d, T);
             self.beginAct16Scope();
             self.gemmDispatchPrefill(&cmd, wrouter, &b.ffn_norm, &b.router_logits_e, d.n_experts, d.n_embd, T);
-            self.topkBatchedDispatch(&cmd, T, b);
+            self.topkBatchedDispatch(&cmd, T, b, false);
             self.fitqGroupedDispatch(&cmd, L, T, b);
             self.moeSharedPrefill(cmd, L, T, b, false);
             return;
@@ -7841,7 +7867,17 @@ pub const ForwardCuda = struct {
         // the act16 scope keeps through the routed experts (they read act_q8).
         self.beginAct16Scope();
         self.gemmDispatchPrefill(&cmd, wrouter, &b.ffn_norm, &b.router_logits_e, d.n_experts, d.n_embd, T);
-        self.topkBatchedDispatch(&cmd, T, b);
+        // With `overlap` the shared expert's GEMMs run first, and the small
+        // launches that read none of their results start beside them: the
+        // top-k beside the gate GEMM, the expert order (one workgroup) beside
+        // the up GEMM. Each kernel reads and writes what it always did.
+        const overlap = self.moeOverlapOn(L, T);
+        if (overlap) self.gemmDispatchPrefill(&cmd, self.layer(L, "ffn_gate_shexp.weight"), &b.ffn_norm, &b.gate_ff, d.shexp_ff, d.n_embd, T);
+        self.topkBatchedDispatch(&cmd, T, b, overlap);
+        if (overlap) {
+            self.gemmDispatchPrefill(&cmd, self.layer(L, "ffn_up_shexp.weight"), &b.ffn_norm, &b.up_ff, d.shexp_ff, d.n_embd, T);
+            self.endAct16Scope();
+        }
 
         // --- Routed experts: gate/up → SwiGLU → down, slot-major per token. -------
         // T2 port: when ZINC_MOE_TC is on (T-gated) and both gate/up are Q4_K, run a
@@ -7883,7 +7919,7 @@ pub const ForwardCuda = struct {
                 (if (scan) &self.pipes.build_expert_order_padded_16_scan else &self.pipes.build_expert_order_padded_16)
             else
                 (if (scan) &self.pipes.build_expert_order_padded_scan else &self.pipes.build_expert_order_padded);
-            cmd.dispatch(order_pipe, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &.{ &b.router_table_e, &b.padded_order, &b.tile_expert }, &bo, @sizeOf(BuildOrderPadPush), 0);
+            dispatchBeside(&cmd, overlap, order_pipe, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &.{ &b.router_table_e, &b.padded_order, &b.tile_expert }, &bo, @sizeOf(BuildOrderPadPush), 0);
             // The FFN's up mix may have written this quantization already
             // (act_q8_pre): from there to here only the router and the
             // routing tables are written, never act_q8.
@@ -7918,7 +7954,8 @@ pub const ForwardCuda = struct {
                 const pg = GroupedI8Push{ .M = ef, .K = d.n_embd, .T = T, .base = 0, .expert_stride = gate_slice, .dst_tok_stride = n_used * ef, .route_stride = 0 };
                 cmd.dispatch(grouped_pipe, .{ ceilDiv(ef, grouped_rows), max_tiles, 1 }, .{ grouped_threads, 1, 1 }, &.{ &wge.gpu_buffer, &b.act_q8, &b.padded_order, &b.tile_expert, &b.gate_e }, &pg, @sizeOf(GroupedI8Push), 0);
                 const pu = GroupedI8Push{ .M = ef, .K = d.n_embd, .T = T, .base = 0, .expert_stride = up_slice, .dst_tok_stride = n_used * ef, .route_stride = 0 };
-                cmd.dispatch(grouped_pipe, .{ ceilDiv(ef, grouped_rows), max_tiles, 1 }, .{ grouped_threads, 1, 1 }, &.{ &wue.gpu_buffer, &b.act_q8, &b.padded_order, &b.tile_expert, &b.up_e }, &pu, @sizeOf(GroupedI8Push), 0);
+                // Beside the gate GEMM: its tiles fill the card while the gate's last ones finish.
+                dispatchBeside(&cmd, overlap, grouped_pipe, .{ ceilDiv(ef, grouped_rows), max_tiles, 1 }, .{ grouped_threads, 1, 1 }, &.{ &wue.gpu_buffer, &b.act_q8, &b.padded_order, &b.tile_expert, &b.up_e }, &pu, @sizeOf(GroupedI8Push), 0);
             } else {
                 const pg = GroupedTCPush{ .M = ef, .K = d.n_embd, .base = 0, .gu_full = gate_slice, .dst_tok_stride = n_used * ef };
                 cmd.dispatch(&self.pipes.gemm_q4k_experts_grouped_tc, .{ ceilDiv(ef, 64), max_tiles, 1 }, .{ 256, 1, 1 }, &.{ &wge.gpu_buffer, &b.ffn_norm, &b.padded_order, &b.tile_expert, &b.gate_e }, &pg, @sizeOf(GroupedTCPush), 0);
@@ -7975,6 +8012,10 @@ pub const ForwardCuda = struct {
             const sg = SwigluPush{ .N = T * n_used * ef };
             cmd.dispatch(&self.pipes.swiglu, .{ ceilDiv(T * n_used * ef, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.gate_e, &b.up_e, &b.swiglu_e }, &sg, @sizeOf(SwigluPush), 0);
         }
+        // The rest of the shared expert reads nothing of the routed ones: its
+        // SwiGLU and gate scalar go beside the launches above, and the routed
+        // SwiGLU below beside its down GEMM, which waits for all of them.
+        if (overlap) self.moeSharedDown(&cmd, L, T, b, true);
         if (rocm_down_pipe) |dpipe| {
             const Pd = n_used * T;
             const route_tile: u32 = if (rocm_route16) 16 else 64;
@@ -7984,9 +8025,9 @@ pub const ForwardCuda = struct {
             // activation row, addressed through (token,slot) in padded_order.
             const qp = QuantActPush{ .K = ef, .T = Pd };
             if (swiglu_q8)
-                cmd.dispatch(&self.pipes.swiglu_quantize_act_q8, .{ ceilDiv(ef, 256), Pd, 1 }, .{ 256, 1, 1 }, &.{ &b.gate_e, &b.up_e, &b.act_q8 }, &qp, @sizeOf(QuantActPush), 0)
+                dispatchBeside(&cmd, overlap, &self.pipes.swiglu_quantize_act_q8, .{ ceilDiv(ef, 256), Pd, 1 }, .{ 256, 1, 1 }, &.{ &b.gate_e, &b.up_e, &b.act_q8 }, &qp, @sizeOf(QuantActPush), 0)
             else
-                cmd.dispatch(&self.pipes.quantize_act_q8, .{ ceilDiv(ef, 256), Pd, 1 }, .{ 256, 1, 1 }, &.{ &b.swiglu_e, &b.act_q8 }, &qp, @sizeOf(QuantActPush), 0);
+                dispatchBeside(&cmd, overlap, &self.pipes.quantize_act_q8, .{ ceilDiv(ef, 256), Pd, 1 }, .{ 256, 1, 1 }, &.{ &b.swiglu_e, &b.act_q8 }, &qp, @sizeOf(QuantActPush), 0);
             const pd = GroupedI8Push{ .M = d.n_embd, .K = ef, .T = Pd, .base = 0, .expert_stride = down_slice, .dst_tok_stride = n_used * d.n_embd, .route_stride = n_used };
             const down_rows: u32 = if (rocm_down_m32) 32 else 128;
             const down_threads: u32 = if (rocm_down_m32) 64 else 256;
@@ -8013,22 +8054,41 @@ pub const ForwardCuda = struct {
             cmd.dispatch(&self.pipes.moe_weighted_acc_batched, .{ ceilDiv(d.n_embd, 64), T, 1 }, .{ 64, 1, 1 }, &.{ &b.hidden, &b.down_e, &b.router_table_e }, &ma, @sizeOf(MoeAccBatchPush), 0);
         }
 
-        self.moeSharedPrefill(cmd, L, T, b, routed_in_shared);
+        if (!overlap) {
+            self.moeSharedGateUp(&cmd, L, T, b);
+            self.moeSharedDown(&cmd, L, T, b, false);
+        }
+        self.moeSharedCombine(cmd, T, b, routed_in_shared);
+    }
+
+    /// Whether a prompt chunk's MoE block launches its shared expert first
+    /// and its small independent kernels beside it (moeFfnBlockBatched): on
+    /// ROCm, where it is measured, when all three shared projections are
+    /// hipBLAS GEMMs on the block input's F16 copy, which write none of the
+    /// routed experts' scratch. ZINC_MOE_OVERLAP=0 keeps the old order.
+    fn moeOverlapOn(self: *ForwardCuda, L: u32, T: u32) bool {
+        if (comptime !is_rocm or is_level_zero) return false;
+        const d = self.d;
+        return envFlag("ZINC_MOE_OVERLAP", true) and
+            self.projReadsAct16Only(self.layer(L, "ffn_gate_shexp.weight"), d.shexp_ff, d.n_embd, T) and
+            self.projReadsAct16Only(self.layer(L, "ffn_up_shexp.weight"), d.shexp_ff, d.n_embd, T) and
+            self.projReadsAct16Only(self.layer(L, "ffn_down_shexp.weight"), d.n_embd, d.shexp_ff, T);
     }
 
     /// Every token's routed experts and weights from its router logits. On
     /// ROCm (where it is measured) a wave per token runs the same selection
     /// and softmax (softmax_topk_batched_wave); ZINC_TOPK_WAVE=0 keeps the
     /// 64-thread block per token.
-    fn topkBatchedDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, T: u32, b: *BatchScratch) void {
+    /// With `beside` it may run beside the launch before it (dispatchBeside).
+    fn topkBatchedDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, T: u32, b: *BatchScratch, beside: bool) void {
         const d = self.d;
         if (is_rocm and !is_level_zero and d.n_experts <= 256 and d.n_experts_used <= 8 and envFlag("ZINC_TOPK_WAVE", true)) {
             const tw = TopkBatchPush{ .n_experts = d.n_experts, .k = d.n_experts_used, .T = T };
-            cmd.dispatch(&self.pipes.softmax_topk_batched_wave, .{ ceilDiv(T, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.router_logits_e, &b.router_table_e }, &tw, @sizeOf(TopkBatchPush), 0);
+            dispatchBeside(cmd, beside, &self.pipes.softmax_topk_batched_wave, .{ ceilDiv(T, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.router_logits_e, &b.router_table_e }, &tw, @sizeOf(TopkBatchPush), 0);
             return;
         }
         const tk = TopkPush{ .n_experts = d.n_experts, .k = d.n_experts_used };
-        cmd.dispatch(&self.pipes.softmax_topk_batched, .{ T, 1, 1 }, .{ 64, 1, 1 }, &.{ &b.router_logits_e, &b.router_table_e }, &tk, @sizeOf(TopkPush), 0);
+        dispatchBeside(cmd, beside, &self.pipes.softmax_topk_batched, .{ T, 1, 1 }, .{ 64, 1, 1 }, &.{ &b.router_logits_e, &b.router_table_e }, &tk, @sizeOf(TopkPush), 0);
     }
 
     /// The tail of moeFfnBlockBatched: the shared expert (dense GEMMs) gated
@@ -8038,45 +8098,74 @@ pub const ForwardCuda = struct {
     /// and the gated add does it first.
     fn moeSharedPrefill(self: *ForwardCuda, cmd_in: command.CudaCommand, L: u32, T: u32, b: *BatchScratch, routed: bool) void {
         var cmd = cmd_in;
+        self.moeSharedGateUp(&cmd, L, T, b);
+        self.moeSharedDown(&cmd, L, T, b, false);
+        self.moeSharedCombine(cmd, T, b, routed);
+    }
+
+    /// Whether one kernel runs the shared expert's gate, up and SwiGLU.
+    fn moeSharedFused(self: *ForwardCuda, L: u32, T: u32) bool {
+        const shared_gate_up_uses_cublas = self.use_cublas and T >= self.cublas_min_t;
+        return self.layer(L, "ffn_gate_shexp.weight").info.type_ == .q4_k and self.layer(L, "ffn_up_shexp.weight").info.type_ == .q4_k and
+            T >= 32 and self.d.shexp_ff >= 64 and !shared_gate_up_uses_cublas and prefillGateUpSwigluOn();
+    }
+
+    /// The shared expert's gate and up projections (dense GEMMs). Ends the
+    /// act16 scope the router opened.
+    fn moeSharedGateUp(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, T: u32, b: *BatchScratch) void {
         const d = self.d;
-        const n_used = d.n_experts_used;
         const sf = d.shexp_ff;
-        const rt_stride = 2 * n_used;
-        // --- Shared expert: gate/up (dense GEMM) → SwiGLU → down, sigmoid-gated. ---
         const wgs = self.layer(L, "ffn_gate_shexp.weight");
         const wus = self.layer(L, "ffn_up_shexp.weight");
-        const wds = self.layer(L, "ffn_down_shexp.weight");
-        const wgi = self.layer(L, "ffn_gate_inp_shexp.weight"); // [n_embd, 1] F32
-        const fuse_gate_up_swiglu = prefillGateUpSwigluOn();
-        var swiglu16 = false;
-        const shared_gate_up_uses_cublas = self.use_cublas and T >= self.cublas_min_t;
-        const can_fuse_shexp = wgs.info.type_ == .q4_k and wus.info.type_ == .q4_k and
-            T >= 32 and sf >= 64 and !shared_gate_up_uses_cublas and fuse_gate_up_swiglu;
-        if (can_fuse_shexp) {
+        if (self.moeSharedFused(L, T)) {
             self.endAct16Scope();
             const gp = GateUpSwigluPush{ .M = sf, .K = d.n_embd, .T = T };
             cmd.dispatch(&self.pipes.gemm_q4k_gate_up_swiglu, .{ ceilDiv(sf, 64), ceilDiv(T, 64), 1 }, .{ 256, 1, 1 }, &.{ &wgs.gpu_buffer, &wus.gpu_buffer, &b.ffn_norm, &b.swiglu_ff }, &gp, @sizeOf(GateUpSwigluPush), 0);
-        } else {
-            self.gemmDispatchPrefill(&cmd, wgs, &b.ffn_norm, &b.gate_ff, sf, d.n_embd, T);
-            const reuse_q8_gate_up = prefillQ8ReuseOn() and
-                self.prefillUsesQ8(wgs, sf, T) and self.prefillUsesQ8(wus, sf, T);
-            self.gemmDispatchPrefillImpl(&cmd, wus, &b.ffn_norm, &b.up_ff, sf, d.n_embd, T, reuse_q8_gate_up);
-            self.endAct16Scope();
+            return;
+        }
+        self.gemmDispatchPrefill(cmd, wgs, &b.ffn_norm, &b.gate_ff, sf, d.n_embd, T);
+        const reuse_q8_gate_up = prefillQ8ReuseOn() and
+            self.prefillUsesQ8(wgs, sf, T) and self.prefillUsesQ8(wus, sf, T);
+        self.gemmDispatchPrefillImpl(cmd, wus, &b.ffn_norm, &b.up_ff, sf, d.n_embd, T, reuse_q8_gate_up);
+        self.endAct16Scope();
+    }
+
+    /// The shared expert's SwiGLU, gate scalar and down projection, after its
+    /// gate and up. With `beside`, the SwiGLU and the scalar may run beside
+    /// the launches before them (dispatchBeside): they write only act_f16 or
+    /// swiglu_ff, and gate_scalar_e. The down GEMM waits for everything.
+    fn moeSharedDown(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, T: u32, b: *BatchScratch, beside: bool) void {
+        const d = self.d;
+        const sf = d.shexp_ff;
+        const wds = self.layer(L, "ffn_down_shexp.weight");
+        const wgi = self.layer(L, "ffn_gate_inp_shexp.weight"); // [n_embd, 1] F32
+        var swiglu16 = false;
+        if (!self.moeSharedFused(L, T)) {
             const ssg = SwigluPush{ .N = T * sf };
             // A down projection that reads only F16 gets it from the SwiGLU.
             swiglu16 = envFlag("ZINC_SHEXP_SWIGLU_F16", true) and self.projReadsAct16Only(wds, d.n_embd, sf, T);
             if (swiglu16) {
-                cmd.dispatch(&self.pipes.swiglu_f16, .{ ceilDiv(T * sf, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.gate_ff, &b.up_ff, &b.act_f16 }, &ssg, @sizeOf(SwigluPush), 0);
+                dispatchBeside(cmd, beside, &self.pipes.swiglu_f16, .{ ceilDiv(T * sf, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.gate_ff, &b.up_ff, &b.act_f16 }, &ssg, @sizeOf(SwigluPush), 0);
             } else {
-                cmd.dispatch(&self.pipes.swiglu, .{ ceilDiv(T * sf, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.gate_ff, &b.up_ff, &b.swiglu_ff }, &ssg, @sizeOf(SwigluPush), 0);
+                dispatchBeside(cmd, beside, &self.pipes.swiglu, .{ ceilDiv(T * sf, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.gate_ff, &b.up_ff, &b.swiglu_ff }, &ssg, @sizeOf(SwigluPush), 0);
             }
         }
         // Shared-expert gate scalar = sigmoid(W_gi · norm) per token (1 row, all T).
         const gs = MatvecBatchPush{ .M = 1, .K = d.n_embd, .x_tok_stride = d.n_embd, .y_tok_stride = 1 };
-        cmd.dispatch(&self.pipes.dmmv_f32_batched, .{ 1, T, 1 }, .{ 256, 1, 1 }, &.{ &wgi.gpu_buffer, &b.ffn_norm, &b.gate_scalar_e }, &gs, @sizeOf(MatvecBatchPush), 0);
+        dispatchBeside(cmd, beside, &self.pipes.dmmv_f32_batched, .{ 1, T, 1 }, .{ 256, 1, 1 }, &.{ &wgi.gpu_buffer, &b.ffn_norm, &b.gate_scalar_e }, &gs, @sizeOf(MatvecBatchPush), 0);
         self.act16_ready = swiglu16;
-        self.gemmDispatchPrefill(&cmd, wds, &b.swiglu_ff, &b.o, d.n_embd, sf, T);
+        self.gemmDispatchPrefill(cmd, wds, &b.swiglu_ff, &b.o, d.n_embd, sf, T);
         self.act16_ready = false;
+    }
+
+    /// The gated add of the shared expert (b.o) into `b.hidden`, with `routed`
+    /// after the routed experts' weighted combine, then the block output.
+    /// Submits `cmd_in`.
+    fn moeSharedCombine(self: *ForwardCuda, cmd_in: command.CudaCommand, T: u32, b: *BatchScratch, routed: bool) void {
+        var cmd = cmd_in;
+        const d = self.d;
+        const n_used = d.n_experts_used;
+        const rt_stride = 2 * n_used;
         if (routed) {
             // hidden_unzeroed: the up mix left `hidden` to this combine.
             const cp = MoeCombinePush{ .N = d.n_embd, .n_used = n_used, .src_stride = d.n_embd, .a_tok_stride = d.n_embd, .b_tok_stride = n_used * d.n_embd, .routing_stride = rt_stride, .s_tok_stride = d.n_embd, .a_zero = @intFromBool(self.hidden_unzeroed) };
@@ -12620,6 +12709,27 @@ fn qwenMoeBatchedOn() bool {
     return !(std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "off") or std.mem.eql(u8, v, "false") or std.mem.eql(u8, v, "no"));
 }
 
+/// LDS each four-wave block of a register scan reserves (deltaNetScan): with
+/// 128 KiB a workgroup processor, no more blocks fit one than its even share of
+/// the launch. A block can hold 64 KiB at most, so where there are fewer blocks
+/// than processors two may still share one.
+fn scanBlockLds(blocks: u32, wgps: u32) u32 {
+    const share = @max(1, ceilDiv(blocks, wgps));
+    return @min(64 * 1024, (128 * 1024 / share) & ~@as(u32, 1023));
+}
+
+test "a register scan's blocks reserve what keeps every workgroup processor at its even share" {
+    try std.testing.expectEqual(@as(u32, 64 * 1024), scanBlockLds(2 * 32, 32)); // Qwen4 on 32 processors
+    try std.testing.expectEqual(@as(u32, 42 * 1024), scanBlockLds(2 * 48, 32)); // Qwen 3.8 27B
+    try std.testing.expectEqual(@as(u32, 64 * 1024), scanBlockLds(2 * 8, 32));
+    for (1..129) |blocks| for ([_]u32{ 16, 28, 32, 48 }) |wgps| {
+        const share = ceilDiv(@intCast(blocks), wgps);
+        const lds = scanBlockLds(@intCast(blocks), wgps);
+        try std.testing.expect(share * lds <= 128 * 1024);
+        if (share > 1) try std.testing.expect((share + 1) * lds > 128 * 1024);
+    };
+}
+
 fn ceilDiv(a: u32, b: u32) u32 {
     return (a + b - 1) / b;
 }
@@ -12742,6 +12852,16 @@ fn moeDirectV2On() bool {
 /// tiles lead by 0.4-0.6% at 32-128).
 fn moeRoute16MaxT(qwen4_model: bool) u32 {
     return envU32("ZINC_MOE_ROUTE16_MAX_T", if (qwen4_model) 256 else 512);
+}
+
+/// `cmd.dispatch`, or with `beside` on ROCm `cmd.dispatchUnordered`: the kernel
+/// may then run beside the launches since the last ordered one. The caller
+/// guarantees that those neither write what it reads nor touch what it writes.
+fn dispatchBeside(cmd: *command.CudaCommand, beside: bool, pipe: *const CudaPipeline, grid: [3]u32, block: [3]u32, bufs: []const *const CudaBuffer, push: *const anyopaque, push_size: usize, shared_bytes: u32) void {
+    if (comptime is_rocm and !is_level_zero) {
+        if (beside) return cmd.dispatchUnordered(pipe, grid, block, bufs, push, push_size, shared_bytes);
+    }
+    cmd.dispatch(pipe, grid, block, bufs, push, push_size, shared_bytes);
 }
 
 /// The routed experts' padded order finds each expert's first tile with a
