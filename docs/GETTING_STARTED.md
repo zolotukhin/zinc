@@ -285,7 +285,7 @@ features and experimental CUDA. A source build produces `./zig-out/bin/zinc`;
 add its `bin` directory to PATH to follow the usage guides.
 
 Apple Silicon also has unsigned Metal archives in the
-[nightly macOS workflow artifacts](https://github.com/zolotukhin/zinc/actions/workflows/macos.yml).
+[macOS workflow's artifacts](https://github.com/zolotukhin/zinc/actions/workflows/macos.yml).
 They require native ARM64, macOS 15+ and the Mac's factory OS minimum. These
 previews are separate from stable Linux assets and have no notarization or
 stable hardware qualification claim.

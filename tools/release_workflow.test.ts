@@ -15,7 +15,7 @@ test('pushes and pull requests outside Metal code never wait for a macOS runner'
   expect(users.sort()).toEqual(['macos.yml', 'release-candidate.yml']);
 
   const macos = workflow('macos.yml');
-  expect(Object.keys(macos.on).sort()).toEqual(['pull_request', 'schedule', 'workflow_dispatch']);
+  expect(Object.keys(macos.on).sort()).toEqual(['pull_request', 'workflow_dispatch']);
   expect(macos.on.pull_request.paths.every((path: string) => path.includes('metal'))).toBe(true);
   // One job without a matrix: one runner does all of it.
   expect(Object.keys(macos.jobs)).toEqual(['macos']);
