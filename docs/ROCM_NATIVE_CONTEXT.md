@@ -483,6 +483,14 @@ effect on the output does not grow with depth, not that its cache error
 shrinks. Past 2,051 tokens QSA attends to at most 2,048 keys, which bounds how
 much cache error reaches any token.
 
+From 32,768 tokens on, a prompt chunk selects its key blocks without writing
+every block's score to memory. It guesses a threshold for each token from one
+block in 16, marks the blocks whose upper bound reaches a guess, and scores only
+those exactly. A token whose guess let through too few or too many blocks is
+selected from all its scores. The guess never decides which 512 blocks a token
+gets, only how they are found: `tools/validate_rocm_qsa_top.c` compares them
+with the full selection's, and `ZINC_QSA_TOP=0` restores that.
+
 Prefill attention past 2,051 tokens takes each 16-token tile through the key
 blocks any of its tokens selected, masking each token to its own. The tile's
 list is ordered by which of its 4-token quarters see each block, so a wave
