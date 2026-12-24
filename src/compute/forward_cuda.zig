@@ -2329,6 +2329,9 @@ pub const ForwardCuda = struct {
     /// (slotPipelineOk). ZINC_SLOT_PIPELINE=0 runs each pass to its end
     /// first. ROCm only. Read once at init.
     use_slot_pipeline: bool = false,
+    /// ROCm: the launches of decode passes go through the shim's own HSA
+    /// queue (directLaunches). ZINC_DIRECT_LAUNCHES=0 keeps HIP's stream.
+    use_direct_launches: bool = false,
     /// Qwen4's slot rows apply the attention gate in their attention's last
     /// launch (attention_split_combine_rows_gate and the others), as decode
     /// and a verify do, instead of a sigmoid_mul launch over the pass's rows.
@@ -3268,6 +3271,7 @@ pub const ForwardCuda = struct {
         self.use_verify_early_hc = is_rocm and !is_level_zero and envFlag("ZINC_VERIFY_EARLY_HC", true);
         self.use_slot_early_router = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_EARLY_ROUTER", true);
         self.use_slot_pipeline = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_PIPELINE", true);
+        self.use_direct_launches = is_rocm and !is_level_zero and envFlag("ZINC_DIRECT_LAUNCHES", true);
         self.use_slot_attn_gate = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_ATTN_GATE", true);
         self.use_slot_sampling = envFlag("ZINC_SLOT_SAMPLING", true);
         self.use_slot_sample_shared = envFlag("ZINC_SLOT_SAMPLE_SHARED", true);
@@ -4156,6 +4160,7 @@ pub const ForwardCuda = struct {
         const B: u32 = @intCast(positions.len);
         std.debug.assert(B >= 2 and B <= q4_max_slots and !self.capturing and slots.len == B);
         if (self.q4_open != null) return error.SlotPassOpen;
+        self.directLaunches(true);
         // A sampled row's token is drawn on the host from candidates that
         // its pass's batch rows still back (a list that overflowed is scored
         // again from them), and is not the token on the device: that pass
@@ -4764,6 +4769,15 @@ pub const ForwardCuda = struct {
         cmd.dispatch(&self.pipes.zero_vec, .{ ceilDiv(n, 256), 1, 1 }, .{ 256, 1, 1 }, &.{buf}, &zp, @sizeOf(ZeroPush), 0);
     }
 
+    /// Choose where the launches from here on go: with `on`, for a decode
+    /// pass, through the ROCm shim's own queue, where a launch costs the GPU
+    /// less than on HIP's stream (rocm_direct_launches). Prefill needs that
+    /// stream for hipBLAS. The same kernels run in the same order on both.
+    fn directLaunches(self: *ForwardCuda, on: bool) void {
+        if (comptime !is_rocm or is_level_zero) return;
+        if (self.use_direct_launches) _ = shim.rocm_direct_launches(self.ctx, @intFromBool(on));
+    }
+
     pub fn checkExecution(self: *const ForwardCuda) !void {
         if (shim.cuda_execution_failed(self.ctx) != 0) return error.GpuExecutionFailed;
     }
@@ -4781,6 +4795,7 @@ pub const ForwardCuda = struct {
         // dequant the row into the pinned host_embed and upload it.
         const sampler = self.activeSampler();
         const use_graph = run_layers and self.graph != null and sampler == null;
+        self.directLaunches(!use_graph and self.q4 != null);
         if (self.embed_gpu) {
             self.host_tok_in[0] = token;
         } else {
@@ -4873,6 +4888,7 @@ pub const ForwardCuda = struct {
 
     pub fn prefillBatched(self: *ForwardCuda, tokens: []const u32) !u32 {
         if (tokens.len == 0 or tokens.len > self.max_ctx) return error.InvalidPromptLength;
+        self.directLaunches(false);
         try self.settleSsmRollback();
         self.slot_decode_q8_allowed = true;
         errdefer if (self.promptCacheSlot().*) |*cache| {
@@ -6786,6 +6802,7 @@ pub const ForwardCuda = struct {
         // so the draft count follows the acceptance: ZINC_MTP_DRAFTS fixes it.
         const limit = @min(max_drafts, mtp_max_draft);
         try self.holdRows(@min(self.max_ctx, pos + limit + 1));
+        self.directLaunches(true);
         var cycle_timer = try host_io.Timer.start();
         var timer = try host_io.Timer.start();
         var tokens: [mtp_max_verify]u32 = @splat(0);

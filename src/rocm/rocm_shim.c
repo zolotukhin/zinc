@@ -36,6 +36,7 @@ hipError_t hipExtModuleLaunchKernel(hipFunction_t f, uint32_t global_x, uint32_t
 
 typedef struct LtState LtState;
 static void lt_free(CudaCtx* ctx);
+typedef struct DirectQueue DirectQueue; // rocm_direct.h
 
 struct CudaCtx {
     int device;
@@ -48,6 +49,13 @@ struct CudaCtx {
     // rocm_dispatch_beside: its stream, and the events that order it with `stream`.
     hipStream_t beside;
     hipEvent_t beside_start, beside_done;
+    // rocm_direct_launches: whether launches take the direct queue, that
+    // queue (NULL until it is needed), and whether opening it failed before.
+    int direct;
+    DirectQueue* dq;
+    int dq_refused;
+    int hip_busy;  // work may be left on HIP's streams
+    int capturing; // a HIP graph records the stream
 };
 
 // What one rocm_map_pages put at byte `at` of its buffer.
@@ -73,12 +81,17 @@ struct CudaPipe {
     hipModule_t owned_module;
     char* name;
     uint32_t static_shared;
+    // For the direct queue: 0 not looked up yet, 1 found, -1 HIP only.
+    int direct;
+    uint64_t object;
+    uint32_t group_size, private_size, args_size;
 };
 
 struct CudaCmd {
     CudaCtx* ctx;
     hipStream_t stream;
     hipEvent_t event;
+    uint64_t ticket; // the direct queue's completion packet, 0 for none
 };
 
 struct CudaGraph {
@@ -133,6 +146,61 @@ static int execution_ok(CudaCtx* ctx, hipError_t result, const char* where) {
     return 0;
 }
 
+#include "rocm_direct.h"
+
+// Wait for the direct queue.
+static void direct_idle(void) {
+#ifdef ZINC_ROCM_DIRECT
+    if (direct_ctx) direct_wait(direct_ctx, direct_ticket(direct_ctx));
+#endif
+}
+
+// Call before anything goes on one of HIP's streams: the launches on the
+// direct queue come first.
+static void hip_turn(CudaCtx* ctx) {
+    direct_idle();
+    ctx->hip_busy = 1;
+}
+
+// Wait for HIP's streams.
+static int hip_idle(CudaCtx* ctx, const char* where) {
+    if (!execution_ok(ctx, hipStreamSynchronize(ctx->stream), where)) return 0;
+    if (ctx->beside && !execution_ok(ctx, hipStreamSynchronize(ctx->beside), where)) return 0;
+    ctx->hip_busy = 0;
+    return 1;
+}
+
+// Whether the next launch or copy takes the direct queue; HIP's streams are
+// idle then.
+static int direct_turn(CudaCtx* ctx) {
+#ifdef ZINC_ROCM_DIRECT
+    if (!ctx->direct || ctx->capturing || !direct_open(ctx)) return 0;
+    if (ctx->hip_busy) {
+        if (!hip_idle(ctx, "hipStreamSynchronize(direct)")) return 0;
+        ctx->dq->fresh = 1;
+    }
+    return 1;
+#else
+    (void)ctx;
+    return 0;
+#endif
+}
+
+int rocm_direct_launches(CudaCtx* ctx, int on) {
+    if (!ctx) return 0;
+    static int forced = -2; // ZINC_ROCM_DIRECT: 0 never, 2 always
+    if (forced == -2) {
+        const char* env = getenv("ZINC_ROCM_DIRECT");
+        forced = env && env[0] ? atoi(env) : 1;
+    }
+    ctx->direct = forced == 0 ? 0 : forced == 2 ? 1 : on;
+#ifdef ZINC_ROCM_DIRECT
+    return ctx->direct && direct_open(ctx);
+#else
+    return 0;
+#endif
+}
+
 // ---- Device lifecycle -------------------------------------------------------
 
 CudaCtx* cuda_init(int device_index) {
@@ -165,12 +233,18 @@ CudaCtx* cuda_init(int device_index) {
     } else {
         ctx->hipblas = NULL;
     }
+    ctx->hip_busy = 1;
+    rocm_direct_launches(ctx, 0);
     return ctx;
 }
 
 void cuda_destroy(CudaCtx* ctx) {
     if (!ctx) return;
     hipSetDevice(ctx->device);
+    hip_turn(ctx);
+#ifdef ZINC_ROCM_DIRECT
+    direct_free(ctx);
+#endif
     if (ctx->stream) hipStreamSynchronize(ctx->stream);
     if (ctx->beside) hipStreamSynchronize(ctx->beside);
     if (ctx->beside_start) hipEventDestroy(ctx->beside_start);
@@ -403,6 +477,7 @@ int rocm_map_pages(CudaCtx* ctx, CudaBuf* buf, size_t at, size_t size, void** cp
 
 void rocm_unmap_pages(CudaCtx* ctx, CudaBuf* buf, size_t at) {
     if (!buf || (ctx && !hip_ok(hipSetDevice(ctx->device), "hipSetDevice"))) return;
+    direct_idle();
     // As hipFree does, and hipMemUnmap does not.
     hip_ok(hipDeviceSynchronize(), "hipDeviceSynchronize");
     uint32_t kept = 0;
@@ -421,6 +496,7 @@ void rocm_unmap_pages(CudaCtx* ctx, CudaBuf* buf, size_t at) {
 int cuda_copy_mmap(CudaCtx* ctx, CudaBuf* buf, const void* host_ptr, size_t size) {
     if (!ctx || !buf || size > buf->size) return 0;
     if (!hip_ok(hipSetDevice(ctx->device), "hipSetDevice")) return 0;
+    hip_turn(ctx);
     return hip_ok(hipMemcpy(buf->dptr, host_ptr, size, hipMemcpyHostToDevice), "hipMemcpy(mmap)");
 }
 
@@ -446,22 +522,43 @@ uint64_t cuda_buffer_device_ptr(CudaBuf* buf) {
 
 void cuda_upload(CudaCtx* ctx, CudaBuf* buf, const void* src, size_t size) {
     if (!ctx || !buf || ctx->execution_failed) return;
+#ifdef ZINC_ROCM_DIRECT
+    if (direct_turn(ctx) && direct_upload(ctx, buf->dptr, src, size)) return;
+#endif
+    hip_turn(ctx);
     if (!execution_ok(ctx, hipMemcpyAsync(buf->dptr, src, size, hipMemcpyHostToDevice, ctx->stream), "hipMemcpyAsync(H2D)")) return;
     execution_ok(ctx, hipStreamSynchronize(ctx->stream), "hipStreamSynchronize(H2D)");
 }
 
 void cuda_download(CudaCtx* ctx, CudaBuf* buf, void* dst, size_t size) {
     if (!ctx || !buf || ctx->execution_failed) return;
+#ifdef ZINC_ROCM_DIRECT
+    if (direct_turn(ctx) && direct_download(ctx, ctx->dq->landing, buf->dptr, size)) {
+        if (direct_wait(ctx, direct_ticket(ctx))) memcpy(dst, ctx->dq->landing, size);
+        return;
+    }
+#endif
+    hip_turn(ctx);
     if (!execution_ok(ctx, hipMemcpyAsync(dst, buf->dptr, size, hipMemcpyDeviceToHost, ctx->stream), "hipMemcpyAsync(D2H)")) return;
     execution_ok(ctx, hipStreamSynchronize(ctx->stream), "hipStreamSynchronize(D2H)");
 }
 
 void cuda_upload_async(CudaCtx* ctx, CudaBuf* buf, const void* src, size_t size) {
-    if (ctx && buf && !ctx->execution_failed) execution_ok(ctx, hipMemcpyAsync(buf->dptr, src, size, hipMemcpyHostToDevice, ctx->stream), "hipMemcpyAsync(H2D)");
+    if (!ctx || !buf || ctx->execution_failed) return;
+#ifdef ZINC_ROCM_DIRECT
+    if (direct_turn(ctx) && direct_upload(ctx, buf->dptr, src, size)) return;
+#endif
+    hip_turn(ctx);
+    execution_ok(ctx, hipMemcpyAsync(buf->dptr, src, size, hipMemcpyHostToDevice, ctx->stream), "hipMemcpyAsync(H2D)");
 }
 
 void cuda_download_async(CudaCtx* ctx, CudaBuf* buf, void* dst, size_t size) {
-    if (ctx && buf && !ctx->execution_failed) execution_ok(ctx, hipMemcpyAsync(dst, buf->dptr, size, hipMemcpyDeviceToHost, ctx->stream), "hipMemcpyAsync(D2H)");
+    if (!ctx || !buf || ctx->execution_failed) return;
+#ifdef ZINC_ROCM_DIRECT
+    if (direct_turn(ctx) && direct_download(ctx, dst, buf->dptr, size)) return;
+#endif
+    hip_turn(ctx);
+    execution_ok(ctx, hipMemcpyAsync(dst, buf->dptr, size, hipMemcpyDeviceToHost, ctx->stream), "hipMemcpyAsync(D2H)");
 }
 
 void* cuda_alloc_host(size_t size) {
@@ -471,11 +568,15 @@ void* cuda_alloc_host(size_t size) {
 }
 
 void cuda_free_host(void* ptr) {
-    if (ptr) hipHostFree(ptr);
+    if (!ptr) return;
+    direct_idle();
+    hipHostFree(ptr);
 }
 
 void cuda_free_buffer(CudaBuf* buf) {
     if (!buf) return;
+    // hipFree waits for HIP's streams only.
+    if ((buf->owns && buf->dptr) || (buf->owns_host && buf->host)) direct_idle();
     // Alias handles leave the production allocation alive when released.
     if (buf->owns && buf->dptr) hipFree(buf->dptr);
     if (buf->owns_host && buf->host) hipHostFree(buf->host);
@@ -678,7 +779,7 @@ CudaCmd* cuda_begin_command(CudaCtx* ctx) {
 static void dispatch_launch(CudaCmd* cmd, CudaPipe* pipe,
                             const uint32_t grid[3], const uint32_t block[3],
                             CudaBuf** bufs, uint32_t n_bufs,
-                            const void* push_data, uint32_t shared_bytes,
+                            const void* push_data, size_t push_size, uint32_t shared_bytes,
                             int unordered) {
     if (!cmd || !pipe || n_bufs > MAX_DISPATCH_BUFS) {
         set_err("cuda_dispatch", "invalid dispatch");
@@ -701,6 +802,13 @@ static void dispatch_launch(CudaCmd* cmd, CudaPipe* pipe,
     uint32_t n_args = n_bufs;
     if (push_data) args[n_args++] = (void*)push_data;
     (void)n_args;
+#ifdef ZINC_ROCM_DIRECT
+    // A launch beside the stream (rocm_dispatch_beside) has a stream of its own.
+    if (cmd->stream == cmd->ctx->stream && direct_turn(cmd->ctx) &&
+        direct_launch(cmd->ctx, pipe, grid, block, device_ptrs, n_bufs, push_data, push_size, shared_bytes, !unordered))
+        return;
+#endif
+    hip_turn(cmd->ctx);
 
     const char* timing_filter = getenv("ZINC_ROCM_TIME_KERNEL");
     const int time_kernel = timing_filter && pipe->name && strstr(pipe->name, timing_filter);
@@ -743,8 +851,7 @@ void cuda_dispatch(CudaCmd* cmd, CudaPipe* pipe,
                    CudaBuf** bufs, uint32_t n_bufs,
                    const void* push_data, size_t push_size,
                    uint32_t shared_bytes) {
-    (void)push_size;
-    dispatch_launch(cmd, pipe, grid, block, bufs, n_bufs, push_data, shared_bytes, 0);
+    dispatch_launch(cmd, pipe, grid, block, bufs, n_bufs, push_data, push_size, shared_bytes, 0);
 }
 
 void rocm_dispatch_unordered(CudaCmd* cmd, CudaPipe* pipe,
@@ -752,12 +859,11 @@ void rocm_dispatch_unordered(CudaCmd* cmd, CudaPipe* pipe,
                              CudaBuf** bufs, uint32_t n_bufs,
                              const void* push_data, size_t push_size,
                              uint32_t shared_bytes) {
-    (void)push_size;
     // A captured stream keeps the ordinary launch: graphs order their nodes.
     hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
     const int capturing = cmd && hipStreamIsCapturing(cmd->stream, &capture) == hipSuccess &&
                           capture != hipStreamCaptureStatusNone;
-    dispatch_launch(cmd, pipe, grid, block, bufs, n_bufs, push_data, shared_bytes, !capturing);
+    dispatch_launch(cmd, pipe, grid, block, bufs, n_bufs, push_data, push_size, shared_bytes, !capturing);
 }
 
 void rocm_dispatch_beside(CudaCmd* cmd, CudaPipe* pipe,
@@ -765,9 +871,9 @@ void rocm_dispatch_beside(CudaCmd* cmd, CudaPipe* pipe,
                           CudaBuf** bufs, uint32_t n_bufs,
                           const void* push_data, size_t push_size,
                           uint32_t shared_bytes) {
-    (void)push_size;
     if (!cmd || cmd->ctx->execution_failed) return;
     CudaCtx* ctx = cmd->ctx;
+    hip_turn(ctx);
     if ((!ctx->beside && !execution_ok(ctx, hipStreamCreateWithFlags(&ctx->beside, hipStreamNonBlocking), "hipStreamCreateWithFlags(beside)")) ||
         (!ctx->beside_start && !execution_ok(ctx, hipEventCreateWithFlags(&ctx->beside_start, hipEventDisableTiming), "hipEventCreateWithFlags(beside)")) ||
         (!ctx->beside_done && !execution_ok(ctx, hipEventCreateWithFlags(&ctx->beside_done, hipEventDisableTiming), "hipEventCreateWithFlags(beside)")) ||
@@ -776,13 +882,15 @@ void rocm_dispatch_beside(CudaCmd* cmd, CudaPipe* pipe,
         return;
     CudaCmd beside = *cmd;
     beside.stream = ctx->beside;
-    dispatch_launch(&beside, pipe, grid, block, bufs, n_bufs, push_data, shared_bytes, 0);
+    dispatch_launch(&beside, pipe, grid, block, bufs, n_bufs, push_data, push_size, shared_bytes, 0);
     execution_ok(ctx, hipEventRecord(ctx->beside_done, ctx->beside), "hipEventRecord(beside)");
 }
 
 void rocm_join_beside(CudaCmd* cmd) {
-    if (cmd && cmd->ctx->beside_done && !cmd->ctx->execution_failed)
+    if (cmd && cmd->ctx->beside_done && !cmd->ctx->execution_failed) {
+        hip_turn(cmd->ctx);
         execution_ok(cmd->ctx, hipStreamWaitEvent(cmd->stream, cmd->ctx->beside_done, 0), "hipStreamWaitEvent(join)");
+    }
 }
 
 void cuda_barrier(CudaCmd* cmd) {
@@ -791,8 +899,13 @@ void cuda_barrier(CudaCmd* cmd) {
 
 int rocm_commit_and_wait_checked(CudaCmd* cmd) {
     if (!cmd) return 0;
-    const int ok = execution_ok(cmd->ctx, hipStreamSynchronize(cmd->stream), "hipStreamSynchronize(command)") &&
-                   !cmd->ctx->execution_failed;
+    CudaCtx* ctx = cmd->ctx;
+    int ok = 1;
+#ifdef ZINC_ROCM_DIRECT
+    if (ctx->dq) ok = direct_wait(ctx, direct_ticket(ctx));
+#endif
+    if (ctx->hip_busy) ok = hip_idle(ctx, "hipStreamSynchronize(command)") && ok;
+    ok = ok && !ctx->execution_failed;
     if (cmd->event) hipEventDestroy(cmd->event);
     free(cmd);
     return ok;
@@ -804,6 +917,10 @@ void cuda_commit_and_wait(CudaCmd* cmd) {
 
 void cuda_commit_async(CudaCmd* cmd) {
     if (!cmd) return;
+#ifdef ZINC_ROCM_DIRECT
+    if (cmd->ctx->dq) cmd->ticket = direct_ticket(cmd->ctx);
+#endif
+    if (!cmd->ctx->hip_busy) return;
     if (!cmd->event &&
         !execution_ok(cmd->ctx, hipEventCreateWithFlags(&cmd->event, hipEventDisableTiming), "hipEventCreateWithFlags"))
         return;
@@ -812,10 +929,13 @@ void cuda_commit_async(CudaCmd* cmd) {
 
 void cuda_wait(CudaCmd* cmd) {
     if (!cmd) return;
+#ifdef ZINC_ROCM_DIRECT
+    if (cmd->ticket) direct_wait(cmd->ctx, cmd->ticket);
+#endif
     if (cmd->event) {
         execution_ok(cmd->ctx, hipEventSynchronize(cmd->event), "hipEventSynchronize");
         hipEventDestroy(cmd->event);
-    } else {
+    } else if (!cmd->ticket || cmd->ctx->hip_busy) {
         // Preserve correctness if event creation failed in commit_async.
         execution_ok(cmd->ctx, hipStreamSynchronize(cmd->stream), "hipStreamSynchronize(wait)");
     }
@@ -1064,6 +1184,7 @@ void cuda_cublas_hgemm(CudaCtx* ctx, unsigned M, unsigned N, unsigned K,
         set_err("cuda_cublas_hgemm", "hipBLAS unavailable");
         return;
     }
+    hip_turn(ctx);
     if (lt_hgemm(ctx, M, N, K, W, A, Y, beta)) return;
     const float alpha = 1.0f;
     hipblasStatus_t status = hipblasGemmEx(
@@ -1088,6 +1209,7 @@ void cuda_cublas_hgemm_strided_batched(CudaCtx* ctx, unsigned trans_a, unsigned 
         set_err("cuda_cublas_hgemm_strided_batched", "hipBLAS unavailable");
         return;
     }
+    hip_turn(ctx);
     const float alpha = 1.0f;
     const void* ap = (const void*)((const char*)A->dptr + a_offset);
     const void* bp = (const void*)((const char*)B->dptr + b_offset);
@@ -1116,6 +1238,7 @@ void cuda_cublas_sgemm_strided_batched(CudaCtx* ctx, unsigned trans_a, unsigned 
         set_err("cuda_cublas_sgemm_strided_batched", "hipBLAS unavailable");
         return;
     }
+    hip_turn(ctx);
     const float alpha = 1.0f;
     const float* ap = (const float*)((const char*)A->dptr + a_offset);
     const float* bp = (const float*)((const char*)B->dptr + b_offset);
@@ -1135,6 +1258,7 @@ void cuda_cublas_sgemm_strided_batched(CudaCtx* ctx, unsigned trans_a, unsigned 
 int rocm_try_sgemm(CudaCtx* ctx, unsigned rows, unsigned cols, unsigned count, unsigned panel,
                    CudaBuf* weights, CudaBuf* input, CudaBuf* output) {
     if (!ctx || !ctx->hipblas || !weights || !input || !output || !panel) return 0;
+    hip_turn(ctx);
     const float one = 1.0f, zero = 0.0f;
     // Keep the GEMM shape for each panel. The selected hipBLAS kernel and
     // the order of FP32 accumulation can change with the number of columns.
@@ -1167,13 +1291,16 @@ CudaGraph* cuda_graph_create(void) {
 int cuda_graph_begin(CudaCtx* ctx) {
     if (!ctx || ctx->execution_failed) return 0;
     hipSetDevice(ctx->device);
-    return execution_ok(ctx, hipStreamBeginCapture(ctx->stream, hipStreamCaptureModeRelaxed),
+    hip_turn(ctx);
+    ctx->capturing = execution_ok(ctx, hipStreamBeginCapture(ctx->stream, hipStreamCaptureModeRelaxed),
                   "hipStreamBeginCapture");
+    return ctx->capturing;
 }
 
 static int rocm_graph_end_capture(CudaCtx* ctx, CudaGraph* cached) {
     if (!ctx || !cached) return 0;
     hipGraph_t graph = NULL;
+    ctx->capturing = 0;
     if (!execution_ok(ctx, hipStreamEndCapture(ctx->stream, &graph), "hipStreamEndCapture")) return 0;
 
     if (cached->have_exec) {
@@ -1200,6 +1327,7 @@ static int rocm_graph_end_capture(CudaCtx* ctx, CudaGraph* cached) {
 
 int rocm_graph_replay(CudaCtx* ctx, CudaGraph* graph) {
     if (!ctx || ctx->execution_failed || !graph || !graph->have_exec) return 0;
+    hip_turn(ctx);
     if (!execution_ok(ctx, hipGraphLaunch(graph->exec, ctx->stream), "hipGraphLaunch")) return 0;
     return execution_ok(ctx, hipStreamSynchronize(ctx->stream), "hipStreamSynchronize(graph)");
 }
@@ -1213,6 +1341,7 @@ int rocm_graph_end_recorded(CudaCtx* ctx, CudaGraph* graph, CudaCmd* cmd) {
     cuda_release_completed(cmd);
     if (failed) {
         hipGraph_t discarded = NULL;
+        ctx->capturing = 0;
         (void)hipStreamEndCapture(ctx->stream, &discarded);
         if (discarded) hipGraphDestroy(discarded);
         return -1;

@@ -1,0 +1,415 @@
+// Launches through an HSA queue of the shim's own, for passes made of many
+// short kernels (a Qwen4 decode step has about 380 in a row). Included by
+// rocm_shim.c only.
+//
+// Between two dependent kernels on RDNA4, most of the time goes to HIP's
+// packet, not to the order of the launches. HIP (10.2, gfx12.0) gives every
+// packet a system-scope acquire fence and keeps kernel arguments in host
+// memory, so each launch waits for a cache invalidation and then for a read
+// over PCIe. Here the arguments sit in video memory, which the CPU writes
+// through the PCIe aperture, and the fence covers this GPU only.
+//
+// The queue runs next to HIP's stream, and nothing orders the two but the
+// host: whichever is used next first waits until the other is idle
+// (direct_turn, hip_turn). So the launches of a pass should all go one way.
+//
+// The HSA functions come from the libhsa-runtime64 that HIP has loaded
+// already. Without them, without an aperture over the video memory, or for a
+// kernel this file cannot describe, launches stay on HIP's stream.
+
+#if defined(__has_include)
+#if __has_include(<hsa/hsa.h>) && __has_include(<hsa/hsa_ext_amd.h>) && __has_include(<hsa/hsa_ven_amd_loader.h>)
+#define ZINC_ROCM_DIRECT 1
+#endif
+#endif
+
+#ifdef ZINC_ROCM_DIRECT
+#include <hsa/hsa.h>
+#include <hsa/hsa_ext_amd.h>
+#include <hsa/hsa_ven_amd_loader.h>
+#include <pthread.h>
+
+#define DIRECT_API(X)                       \
+    X(hsa_init)                             \
+    X(hsa_shut_down)                        \
+    X(hsa_status_string)                    \
+    X(hsa_iterate_agents)                   \
+    X(hsa_agent_get_info)                   \
+    X(hsa_system_get_major_extension_table) \
+    X(hsa_executable_get_symbol_by_name)    \
+    X(hsa_executable_symbol_get_info)       \
+    X(hsa_queue_create)                     \
+    X(hsa_queue_destroy)                    \
+    X(hsa_queue_load_read_index_scacquire)  \
+    X(hsa_queue_add_write_index_relaxed)    \
+    X(hsa_signal_create)                    \
+    X(hsa_signal_destroy)                   \
+    X(hsa_signal_store_relaxed)             \
+    X(hsa_signal_store_screlease)           \
+    X(hsa_signal_wait_scacquire)            \
+    X(hsa_amd_agent_iterate_memory_pools)   \
+    X(hsa_amd_memory_pool_get_info)         \
+    X(hsa_amd_agent_memory_pool_get_info)   \
+    X(hsa_amd_memory_pool_allocate)         \
+    X(hsa_amd_memory_pool_free)             \
+    X(hsa_amd_agents_allow_access)          \
+    X(hsa_amd_pointer_info)
+
+enum {
+    DIRECT_PACKETS = 4096,
+    DIRECT_TICKETS = 64,
+    DIRECT_ARGS = 1 << 20,     // the ring of argument blocks and small uploads
+    DIRECT_ARGS_MAX = 1024,    // one launch's arguments
+    DIRECT_COPY_MAX = 1 << 17, // larger copies take HIP's stream
+    DIRECT_ALIGN = 128,        // an L2 line, so no two launches share one
+};
+
+struct DirectQueue {
+#define DIRECT_FIELD(name) __typeof__(&name) name;
+    DIRECT_API(DIRECT_FIELD)
+#undef DIRECT_FIELD
+    void* lib;
+    int inited;
+    hsa_ven_amd_loader_1_03_pfn_t loader;
+    pthread_mutex_t lock;
+    hsa_agent_t gpu, cpu;
+    hsa_amd_memory_pool_t vram;
+    hsa_queue_t* queue;
+    // The ring: bytes handed out since the start, and how many of those
+    // belong to launches known to have finished.
+    char* args;
+    uint64_t args_at, args_done;
+    // Completion packets put so far, and how many are known to have run.
+    hsa_signal_t ticket[DIRECT_TICKETS];
+    uint64_t ticket_args[DIRECT_TICKETS];
+    uint64_t issued, done;
+    int open;  // launches since the last completion packet
+    int fresh; // the next packet needs a system-scope acquire
+    char* landing; // pinned memory for cuda_download
+    CudaPipe copy; // copy_f32
+};
+
+// The context whose queue is open. One at a time: freeing memory waits for it.
+static CudaCtx* direct_ctx;
+
+// hidden_* kernel arguments of code object version 5 (LLVM's AMDGPUUsage,
+// "Code Object V5 Metadata"), after the explicit ones at a multiple of 8.
+typedef struct {
+    uint32_t block_count[3];
+    uint16_t group_size[3], remainder[3];
+    uint8_t reserved0[16];
+    int64_t global_offset[3];
+    uint16_t grid_dims;
+    uint8_t reserved1[54];
+    uint32_t dynamic_lds_size;
+    uint8_t reserved2[132];
+} DirectHidden;
+_Static_assert(offsetof(DirectHidden, global_offset) == 40 && offsetof(DirectHidden, grid_dims) == 64 &&
+                   offsetof(DirectHidden, dynamic_lds_size) == 120 && sizeof(DirectHidden) == 256,
+               "code object v5 hidden arguments");
+
+static int direct_ok(DirectQueue* dq, hsa_status_t status, const char* where) {
+    if (status == HSA_STATUS_SUCCESS || status == HSA_STATUS_INFO_BREAK) return 1;
+    const char* what = NULL;
+    dq->hsa_status_string(status, &what);
+    set_err(where, what);
+    return 0;
+}
+
+static void direct_queue_error(hsa_status_t status, hsa_queue_t* queue, void* data) {
+    (void)queue;
+    CudaCtx* ctx = (CudaCtx*)data;
+    direct_ok(ctx->dq, status, "direct queue");
+    ctx->execution_failed = 1;
+}
+
+static hsa_status_t direct_on_agent(hsa_agent_t agent, void* data) {
+    DirectQueue* dq = (DirectQueue*)data;
+    hsa_device_type_t type;
+    if (dq->hsa_agent_get_info(agent, HSA_AGENT_INFO_DEVICE, &type) != HSA_STATUS_SUCCESS || type != HSA_DEVICE_TYPE_CPU)
+        return HSA_STATUS_SUCCESS;
+    dq->cpu = agent;
+    return HSA_STATUS_INFO_BREAK;
+}
+
+static hsa_status_t direct_on_pool(hsa_amd_memory_pool_t pool, void* data) {
+    DirectQueue* dq = (DirectQueue*)data;
+    hsa_amd_segment_t segment;
+    uint32_t flags = 0;
+    bool allowed = false;
+    if (dq->hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_SEGMENT, &segment) != HSA_STATUS_SUCCESS ||
+        segment != HSA_AMD_SEGMENT_GLOBAL ||
+        dq->hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_GLOBAL_FLAGS, &flags) != HSA_STATUS_SUCCESS ||
+        !(flags & HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED) ||
+        dq->hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_RUNTIME_ALLOC_ALLOWED, &allowed) != HSA_STATUS_SUCCESS ||
+        !allowed)
+        return HSA_STATUS_SUCCESS;
+    dq->vram = pool;
+    return HSA_STATUS_INFO_BREAK;
+}
+
+static void direct_free(CudaCtx* ctx) {
+    DirectQueue* dq = ctx->dq;
+    if (!dq) return;
+    if (dq->queue) dq->hsa_queue_destroy(dq->queue);
+    for (int i = 0; i < DIRECT_TICKETS; ++i)
+        if (dq->ticket[i].handle) dq->hsa_signal_destroy(dq->ticket[i]);
+    if (dq->args) dq->hsa_amd_memory_pool_free(dq->args);
+    if (dq->landing) hipHostFree(dq->landing);
+    if (dq->inited) dq->hsa_shut_down();
+    if (dq->lib) dlclose(dq->lib);
+    pthread_mutex_destroy(&dq->lock);
+    free(dq);
+    ctx->dq = NULL;
+    if (direct_ctx == ctx) direct_ctx = NULL;
+}
+
+static int direct_open(CudaCtx* ctx) {
+    if (ctx->dq) return 1;
+    if (ctx->dq_refused || direct_ctx) return 0;
+    ctx->dq_refused = 1; // until everything below has worked
+    DirectQueue* dq = (DirectQueue*)calloc(1, sizeof *dq);
+    if (!dq) return 0;
+    pthread_mutex_init(&dq->lock, NULL);
+    ctx->dq = dq;
+    void* probe = NULL;
+    dq->lib = dlopen("libhsa-runtime64.so.1", RTLD_NOW | RTLD_NOLOAD);
+    if (!dq->lib) goto refused;
+#define DIRECT_LOAD(name)                    \
+    {                                        \
+        void* fn = dlsym(dq->lib, #name);    \
+        if (!fn) goto refused;               \
+        memcpy(&dq->name, &fn, sizeof fn);   \
+    }
+    DIRECT_API(DIRECT_LOAD)
+#undef DIRECT_LOAD
+    if (dq->hsa_init() != HSA_STATUS_SUCCESS) goto refused;
+    dq->inited = 1;
+    if (dq->hsa_system_get_major_extension_table(HSA_EXTENSION_AMD_LOADER, 1, sizeof dq->loader, &dq->loader) != HSA_STATUS_SUCCESS ||
+        !dq->loader.hsa_ven_amd_loader_iterate_executables)
+        goto refused;
+    // The HSA agent of HIP's device is the one that owns HIP's memory.
+    if (hipMalloc(&probe, 256) != hipSuccess) goto refused;
+    hsa_amd_pointer_info_t info = {.size = sizeof info};
+    const hsa_status_t known = dq->hsa_amd_pointer_info(probe, &info, NULL, NULL, NULL);
+    hipFree(probe);
+    if (known != HSA_STATUS_SUCCESS || info.type != HSA_EXT_POINTER_TYPE_HSA) goto refused;
+    dq->gpu = info.agentOwner;
+    dq->hsa_iterate_agents(direct_on_agent, dq);
+    dq->hsa_amd_agent_iterate_memory_pools(dq->gpu, direct_on_pool, dq);
+    if (!dq->cpu.handle || !dq->vram.handle) goto refused;
+    // No aperture over the whole video memory: the CPU cannot write there.
+    hsa_amd_memory_pool_access_t access = HSA_AMD_MEMORY_POOL_ACCESS_NEVER_ALLOWED;
+    dq->hsa_amd_agent_memory_pool_get_info(dq->cpu, dq->vram, HSA_AMD_AGENT_MEMORY_POOL_INFO_ACCESS, &access);
+    if (access == HSA_AMD_MEMORY_POOL_ACCESS_NEVER_ALLOWED) goto refused;
+    // Uncached, as argument memory always is on a discrete GPU: the L2 does
+    // not see the CPU's writes.
+    if (dq->hsa_amd_memory_pool_allocate(dq->vram, DIRECT_ARGS, HSA_AMD_MEMORY_POOL_UNCACHED_FLAG, (void**)&dq->args) != HSA_STATUS_SUCCESS ||
+        dq->hsa_amd_agents_allow_access(1, &dq->cpu, NULL, dq->args) != HSA_STATUS_SUCCESS)
+        goto refused;
+    if (hipHostMalloc((void**)&dq->landing, DIRECT_COPY_MAX, hipHostMallocDefault) != hipSuccess) goto refused;
+    for (int i = 0; i < DIRECT_TICKETS; ++i)
+        if (dq->hsa_signal_create(0, 0, NULL, &dq->ticket[i]) != HSA_STATUS_SUCCESS) goto refused;
+    if (dq->hsa_queue_create(dq->gpu, DIRECT_PACKETS, HSA_QUEUE_TYPE_SINGLE, direct_queue_error, ctx, UINT32_MAX, UINT32_MAX, &dq->queue) !=
+        HSA_STATUS_SUCCESS)
+        goto refused;
+    dq->fresh = 1;
+    dq->copy.name = (char*)"copy_f32";
+    ctx->dq_refused = 0;
+    direct_ctx = ctx;
+    return 1;
+refused:
+    direct_free(ctx);
+    return 0;
+}
+
+// ---- Packets ----------------------------------------------------------------
+
+static void direct_put(DirectQueue* dq, const void* packet, uint16_t header) {
+    const uint64_t at = dq->hsa_queue_add_write_index_relaxed(dq->queue, 1);
+    while (at - dq->hsa_queue_load_read_index_scacquire(dq->queue) >= dq->queue->size) {}
+    char* slot = (char*)dq->queue->base_address + 64 * (at & (dq->queue->size - 1));
+    uint32_t first;
+    memcpy(&first, packet, sizeof first);
+    memcpy(slot + 4, (const char*)packet + 4, 60);
+    // The header goes last: it makes the packet valid.
+    atomic_store_explicit((_Atomic uint32_t*)slot, (first & 0xffff0000u) | header, memory_order_release);
+    dq->hsa_signal_store_screlease(dq->queue->doorbell_signal, (hsa_signal_value_t)at);
+}
+
+static uint16_t direct_header(int type, int barrier, int acquire, int release) {
+    return (uint16_t)(type << HSA_PACKET_HEADER_TYPE | barrier << HSA_PACKET_HEADER_BARRIER |
+                      acquire << HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE | release << HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE);
+}
+
+// Wait until completion packet `ticket` (1 is the first) has run, and with it
+// every launch before it.
+static int direct_wait(CudaCtx* ctx, uint64_t ticket) {
+    DirectQueue* dq = ctx->dq;
+    if (ticket <= dq->done) return !ctx->execution_failed;
+    const hsa_signal_t signal = dq->ticket[ticket % DIRECT_TICKETS];
+    while (dq->hsa_signal_wait_scacquire(signal, HSA_SIGNAL_CONDITION_LT, 1, 1000000000ull, HSA_WAIT_STATE_ACTIVE) >= 1)
+        if (ctx->execution_failed) return 0;
+    dq->done = ticket;
+    dq->args_done = dq->ticket_args[ticket % DIRECT_TICKETS];
+    return !ctx->execution_failed;
+}
+
+// A completion packet behind the launches so far. Its release makes their
+// writes visible to the host.
+static uint64_t direct_ticket(CudaCtx* ctx) {
+    DirectQueue* dq = ctx->dq;
+    if (!dq->open) return dq->issued;
+    const uint64_t ticket = dq->issued + 1;
+    if (ticket > DIRECT_TICKETS) direct_wait(ctx, ticket - DIRECT_TICKETS);
+    dq->hsa_signal_store_relaxed(dq->ticket[ticket % DIRECT_TICKETS], 1);
+    dq->ticket_args[ticket % DIRECT_TICKETS] = dq->args_at;
+    hsa_barrier_and_packet_t packet;
+    memset(&packet, 0, sizeof packet);
+    packet.completion_signal = dq->ticket[ticket % DIRECT_TICKETS];
+    direct_put(dq, &packet, direct_header(HSA_PACKET_TYPE_BARRIER_AND, 1, HSA_FENCE_SCOPE_NONE, HSA_FENCE_SCOPE_SYSTEM));
+    dq->issued = ticket;
+    dq->open = 0;
+    return ticket;
+}
+
+// `size` bytes of the ring (at most a quarter of it), free of earlier
+// launches' data.
+static char* direct_block(CudaCtx* ctx, size_t size) {
+    DirectQueue* dq = ctx->dq;
+    uint64_t at = (dq->args_at + DIRECT_ALIGN - 1) & ~(uint64_t)(DIRECT_ALIGN - 1);
+    if (at % DIRECT_ARGS + size > DIRECT_ARGS) at += DIRECT_ARGS - at % DIRECT_ARGS;
+    // A scalar cache may still hold what an earlier lap left here.
+    if (at % DIRECT_ARGS == 0) dq->fresh = 1;
+    while (at + size > dq->args_done + DIRECT_ARGS)
+        if (!direct_wait(ctx, dq->done < dq->issued ? dq->done + 1 : direct_ticket(ctx))) return NULL;
+    dq->args_at = at + size;
+    return dq->args + at % DIRECT_ARGS;
+}
+
+// Copy into the ring, and make sure it got there: a posted write may still
+// sit in the bridge when the GPU's queue sees the packet; a read back from
+// the same device waits for it.
+static void direct_write(char* to, const void* from, size_t size) {
+    memcpy(to, from, size);
+    atomic_thread_fence(memory_order_seq_cst);
+    (void)*(volatile const uint32_t*)(to + ((size - 1) & ~(size_t)3));
+}
+
+typedef struct {
+    DirectQueue* dq;
+    const char* name;
+    hsa_executable_symbol_t symbol;
+    int found;
+} DirectFind;
+
+static hsa_status_t direct_in_executable(hsa_executable_t executable, void* data) {
+    DirectFind* find = (DirectFind*)data;
+    hsa_executable_symbol_t symbol;
+    if (find->dq->hsa_executable_get_symbol_by_name(executable, find->name, &find->dq->gpu, &symbol) == HSA_STATUS_SUCCESS) {
+        find->symbol = symbol;
+        find->found++;
+    }
+    return HSA_STATUS_SUCCESS;
+}
+
+// Look the kernel up in the code HIP has loaded. A name that two modules
+// define is ambiguous, so that kernel stays with HIP.
+static int direct_kernel(CudaCtx* ctx, CudaPipe* pipe) {
+    if (pipe->direct) return pipe->direct > 0;
+    pipe->direct = -1;
+    DirectQueue* dq = ctx->dq;
+    char name[256];
+    if (!pipe->name || pipe->owned_module || snprintf(name, sizeof name, "%s.kd", pipe->name) >= (int)sizeof name) return 0;
+    DirectFind find = {.dq = dq, .name = name};
+    dq->loader.hsa_ven_amd_loader_iterate_executables(direct_in_executable, &find);
+    if (find.found != 1 ||
+        dq->hsa_executable_symbol_get_info(find.symbol, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_OBJECT, &pipe->object) != HSA_STATUS_SUCCESS ||
+        dq->hsa_executable_symbol_get_info(find.symbol, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_GROUP_SEGMENT_SIZE, &pipe->group_size) != HSA_STATUS_SUCCESS ||
+        dq->hsa_executable_symbol_get_info(find.symbol, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_PRIVATE_SEGMENT_SIZE, &pipe->private_size) != HSA_STATUS_SUCCESS ||
+        dq->hsa_executable_symbol_get_info(find.symbol, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_KERNARG_SEGMENT_SIZE, &pipe->args_size) != HSA_STATUS_SUCCESS)
+        return 0;
+    pipe->direct = 1;
+    return 1;
+}
+
+// Launch `pipe` on the direct queue: behind every launch before it, or
+// (`ordered` 0) as soon as those have started. Returns 0 without launching
+// when the kernel's arguments are not the pointers and the push constants.
+static int direct_launch(CudaCtx* ctx, CudaPipe* pipe, const uint32_t grid[3], const uint32_t block[3],
+                         void* const* pointers, uint32_t n_pointers, const void* push, size_t push_size,
+                         uint32_t shared_bytes, int ordered) {
+    DirectQueue* dq = ctx->dq;
+    if (!direct_kernel(ctx, pipe)) return 0;
+    const size_t explicit_size = 8 * (size_t)n_pointers + (push ? push_size : 0);
+    const size_t hidden_at = (explicit_size + 7) & ~(size_t)7;
+    const int hidden = pipe->args_size == hidden_at + sizeof(DirectHidden);
+    if ((!hidden && pipe->args_size != ((explicit_size + 3) & ~(size_t)3)) || pipe->args_size > DIRECT_ARGS_MAX) return 0;
+    _Alignas(8) char args[DIRECT_ARGS_MAX];
+    memset(args, 0, pipe->args_size);
+    memcpy(args, pointers, 8 * (size_t)n_pointers);
+    if (push) memcpy(args + 8 * (size_t)n_pointers, push, push_size);
+    if (hidden) {
+        DirectHidden* h = (DirectHidden*)(args + hidden_at);
+        for (int i = 0; i < 3; ++i) {
+            h->block_count[i] = grid[i];
+            h->group_size[i] = (uint16_t)block[i];
+        }
+        h->grid_dims = 3;
+        h->dynamic_lds_size = shared_bytes;
+    }
+    char* const at = direct_block(ctx, pipe->args_size ? pipe->args_size : 4);
+    if (!at) return 1; // the queue failed: ctx->execution_failed says so
+    if (pipe->args_size) direct_write(at, args, pipe->args_size);
+
+    hsa_kernel_dispatch_packet_t packet;
+    memset(&packet, 0, sizeof packet);
+    packet.setup = 3 << HSA_KERNEL_DISPATCH_PACKET_SETUP_DIMENSIONS;
+    packet.workgroup_size_x = (uint16_t)block[0];
+    packet.workgroup_size_y = (uint16_t)block[1];
+    packet.workgroup_size_z = (uint16_t)block[2];
+    packet.grid_size_x = grid[0] * block[0];
+    packet.grid_size_y = grid[1] * block[1];
+    packet.grid_size_z = grid[2] * block[2];
+    packet.private_segment_size = pipe->private_size;
+    packet.group_segment_size = shared_bytes ? ((pipe->group_size + 15) & ~15u) + shared_bytes : pipe->group_size;
+    packet.kernel_object = pipe->object;
+    packet.kernarg_address = at;
+    const int fresh = dq->fresh;
+    dq->fresh = 0;
+    direct_put(dq, &packet,
+               direct_header(HSA_PACKET_TYPE_KERNEL_DISPATCH, ordered || fresh, fresh ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_AGENT,
+                             HSA_FENCE_SCOPE_NONE));
+    dq->open = 1;
+    return 1;
+}
+
+static int direct_copy(CudaCtx* ctx, void* dst, const void* src, size_t size) {
+    const uint32_t n = (uint32_t)(size / 4), push[3] = {n, 0, 0}; // CopyPush
+    const uint32_t grid[3] = {(n + 255) / 256, 1, 1}, block[3] = {256, 1, 1};
+    void* const pointers[2] = {(void*)(uintptr_t)src, dst};
+    return direct_launch(ctx, &ctx->dq->copy, grid, block, pointers, 2, push, sizeof push, 0, 1);
+}
+
+// Copies of whole words, up to DIRECT_COPY_MAX bytes. They return 0 when the
+// copy has to take HIP's stream.
+static int direct_upload(CudaCtx* ctx, void* dst, const void* src, size_t size) {
+    if (size == 0) return 1;
+    if (size > DIRECT_COPY_MAX || size % 4 != 0 || !direct_kernel(ctx, &ctx->dq->copy)) return 0;
+    char* const at = direct_block(ctx, size);
+    if (!at) return 1;
+    direct_write(at, src, size);
+    return direct_copy(ctx, dst, at, size);
+}
+
+// `dst` must be memory the GPU can write (cuda_alloc_host's).
+static int direct_download(CudaCtx* ctx, void* dst, const void* src, size_t size) {
+    if (size == 0) return 1;
+    if (size > DIRECT_COPY_MAX || size % 4 != 0) return 0;
+    hsa_amd_pointer_info_t info = {.size = sizeof info};
+    if (ctx->dq->hsa_amd_pointer_info(dst, &info, NULL, NULL, NULL) != HSA_STATUS_SUCCESS || info.type != HSA_EXT_POINTER_TYPE_HSA ||
+        info.agentBaseAddress != info.hostBaseAddress)
+        return 0;
+    return direct_copy(ctx, dst, src, size);
+}
+#endif // ZINC_ROCM_DIRECT

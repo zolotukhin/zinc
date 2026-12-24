@@ -151,6 +151,13 @@ void rocm_dispatch_beside(CudaCmd* cmd, CudaPipe* pipe,
                           const void* push_data, size_t push_size,
                           uint32_t shared_bytes);
 void rocm_join_beside(CudaCmd* cmd);
+// ROCm: whether launches and small copies from now on go through an HSA queue
+// of the shim's own (rocm_direct.h) instead of HIP's stream. For passes of many
+// short kernels, which wait less for each other there. The host waits whenever
+// work moves from one to the other, so hipBLAS and graphs, which only HIP's
+// stream runs, belong to passes with it off. Returns 1 when it is on; 0 when off
+// or when the queue could not be opened. ZINC_ROCM_DIRECT: 0 never, 2 always.
+int rocm_direct_launches(CudaCtx* ctx, int on);
 // ROCm FP32 prefill projection in column panels. Returns zero if the caller needs the portable kernel.
 int rocm_try_sgemm(CudaCtx* ctx, unsigned rows, unsigned cols, unsigned count, unsigned panel,
                    CudaBuf* weights, CudaBuf* input, CudaBuf* output);
