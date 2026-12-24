@@ -181,8 +181,9 @@ jobs:
       - name: Build
         run: ./scripts/zig.sh build -Doptimize=${{ matrix.optimize }} -Dinstall-hot-bench=true
 
-      - name: Check CUDA, ROCm and Level Zero host code without a GPU
-        run: ./scripts/zig.sh build check-cuda check-rocm check-level_zero -Doptimize=${{ matrix.optimize }}
+      - name: Check CUDA, ROCm, Level Zero and Metal host code without a GPU
+        # check-metal stands in for a Mac: macos.yml runs on one every night.
+        run: ./scripts/zig.sh build check-cuda check-rocm check-level_zero check-metal -Doptimize=${{ matrix.optimize }}
 
       - name: Exercise the installed CLI outside a checkout without a GPU
         run: bun tools/smoke_installed_cli.mjs --prefix zig-out
@@ -192,39 +193,6 @@ jobs:
 
       - name: Build ZINC_RT without GPU execution
         run: ./scripts/zig.sh build -Dbackend=zinc_rt -Dshaders=false -Doptimize=${{ matrix.optimize }} --prefix zig-out-rt
-
-  macos-build:
-    name: macos-build (${{ matrix.optimize }})
-    # One runner per mode: compiled one after another, the four modes took
-    # about 27 minutes and were the slowest check.
-    strategy:
-      fail-fast: false
-      matrix:
-        optimize: [Debug, ReleaseSafe, ReleaseFast, ReleaseSmall]
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v5
-      # setup-zig reads minimum_zig_version from the checked-out build.zig.zon.
-      - uses: mlugg/setup-zig@v2
-        with:
-          use-cache: false
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: '.bun-version'
-      - name: Install client tooling
-        run: bun install --frozen-lockfile
-      - name: Compile Metal executables and tests without GPU execution
-        env:
-          MODE: ${{ matrix.optimize }}
-        run: |
-          ./scripts/zig.sh build -Doptimize="$MODE"
-          ./scripts/zig.sh build test-build -Doptimize="$MODE"
-          ./scripts/zig.sh build check-tools -Doptimize="$MODE"
-      - name: Run CPU-only tests, including Metal benchmark CLI contracts
-        if: matrix.optimize == 'Debug'
-        run: ./scripts/zig.sh build test --summary all
-      - name: Exercise the installed CLI outside a checkout without a GPU
-        run: bun tools/smoke_installed_cli.mjs --prefix zig-out
 
   nix-build:
     runs-on: ubuntu-latest

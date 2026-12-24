@@ -1191,6 +1191,11 @@ class ReleaseTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as preview:
             release.matrix(SimpleNamespace(kind="build"))
         self.assertEqual(len(json.loads(preview.getvalue())["include"]), 3)
+        with contextlib.redirect_stdout(io.StringIO()) as linux:
+            release.matrix(SimpleNamespace(kind="build", platform="linux-x86_64"))
+        self.assertEqual({t["runner"] for t in json.loads(linux.getvalue())["include"]}, {"ubuntu-24.04"})
+        with self.assertRaisesRegex(ValueError, "no build target"):
+            release.matrix(SimpleNamespace(kind="build", platform="linux-riscv64"))
 
     def test_shared_worker_profiles_run_sequentially_and_failure_stops_the_group(self):
         lock = self.root / "rdna4-reservation"
