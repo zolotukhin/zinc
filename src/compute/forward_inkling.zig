@@ -930,7 +930,6 @@ pub const ForwardInkling = struct {
         if (self.graphSlot(count, std.math.log2_int_ceil(u32, tiles), sample)) |cached| {
             // The graph reads the token and position from device memory. Cache
             // power-of-two tile budgets so replay also works across requests.
-            const bucket = std.math.log2_int_ceil(u32, tiles);
             if (cached.*) |graph| {
                 if (shim.rocm_graph_replay(self.ctx, graph) != 0) return;
                 self.use_graphs = false;
@@ -941,7 +940,7 @@ pub const ForwardInkling = struct {
                 defer if (!kept) shim.cuda_graph_free(graph);
                 var cmd = try command.beginCommand(self.ctx);
                 if (shim.cuda_graph_begin(self.ctx) != 0) {
-                    self.recordChunk(&cmd, count, position, @min(@as(u32, 1) << @intCast(bucket), groups(self.max_ctx, attn_tile)), sample);
+                    self.recordChunk(&cmd, count, position, inkling.graphTiles(tiles, self.max_ctx), sample);
                     const status = shim.rocm_graph_end_recorded(self.ctx, graph, cmd.handle);
                     if (status == 1) {
                         cached.* = graph;
@@ -1376,13 +1375,11 @@ pub const ForwardInkling = struct {
         var first: u32 = 0;
         while (first < count) {
             const rows = @min(prefill_panel, count - first);
-            // A panel spans the key tiles up to its own last row, as when it
-            // is a chunk of its own: one tile writes the output directly,
-            // more merge partials, and the two round differently. A replayed
-            // decode or verification graph keeps the tile budget it was
-            // recorded with: a verification is one panel, and the budget
-            // covers every position that replays it.
-            const budget = if (count == 1 or self.verifying) tile_budget else groups(position + first + rows, attn_tile);
+            // Decode steps and verifications keep the budget they were
+            // recorded with, because executeChunk replays their graphs at
+            // every position of a bucket (inkling.graphTiles); a prompt panel
+            // spans the tiles up to its own last row (inkling.panelTiles).
+            const budget = inkling.panelTiles(tile_budget, count == 1 or self.verifying, position + first + rows);
             const tiles = if (local) @min(budget, groups(d.window, attn_tile)) else budget;
             params.tiles = tiles;
             if (count != 1) self.dispatch(cmd, .inkling_kv, .{ d.kv_heads, rows, 1 }, &.{ &s.k, &s.v, &cache.k, &cache.v, &s.tokens }, KvWrite{
