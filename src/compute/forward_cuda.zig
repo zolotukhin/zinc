@@ -809,8 +809,10 @@ const Pipelines = struct {
     moe_router_gu_wave_bf16: CudaPipeline, // the same on the router's exact BF16 copy
     moe_router_gu_down_wave: CudaPipeline, // moe_router_gu_wave, then the experts' down in the same launch (ROCm)
     moe_router_gu_down_wave_bf16: CudaPipeline,
+    moe_router_gu_down_wave_bf16_sig: CudaPipeline, // its down blocks also count themselves done (use_plain_early_hc)
     ssm_decode_fused_nt_sig: CudaPipeline, // ssm_decode_fused_nt signalling an early consumer (ROCm)
     dmmv_q8_0_dw_wait: CudaPipeline, // dmmv_q8_0_dw launched early beside its producer (ROCm)
+    dmmv_q8_0_dw_wait_sig: CudaPipeline, // its blocks also count themselves done (use_plain_early_ffn_hc)
     f32_to_bf16_exact: CudaPipeline, // that copy, flagging any value BF16 cannot hold
     dmmv_multi4: CudaPipeline, // Qwen4 decode: up to four same-input matvecs in one launch
     dmmv_multi4_wait: CudaPipeline, // dmmv_multi4 launched beside the up mix that writes its input (ROCm)
@@ -2172,6 +2174,23 @@ pub const ForwardCuda = struct {
     /// 2..slot_early_hc_max_rows rows. ZINC_SLOT_EARLY_HC=0 keeps it ordered.
     /// ROCm only. Read once at init.
     use_slot_early_hc: bool = false,
+    /// A short MTP verify's mixer launches go early the same way (and its
+    /// expert down and Q8_0 out projections count their blocks done for
+    /// them), up to 4 rows (verify_early_hc). ZINC_VERIFY_EARLY_HC=0 keeps
+    /// them ordered. ROCm only. Read once at init.
+    use_verify_early_hc: bool = false,
+    /// q4MtpVerify sets it for its layers when use_verify_early_hc holds.
+    verify_early_hc: bool = false,
+    /// One-token decode: the attention mixer's launch goes early beside the
+    /// MoE launch before it (moe_router_gu_down_wave_bf16_sig), resident
+    /// (qwen4_cuda State.hc_res), drawing its tickets from chain_buf[48].
+    /// ZINC_PLAIN_EARLY_HC=0 keeps it ordered. ROCm only. Read once at init.
+    use_plain_early_hc: bool = false,
+    /// With it, a recurrent layer's FFN mixer launch goes early beside the
+    /// out projection launched early beside the SSM step
+    /// (ssmEarlyOutDispatch, dmmv_q8_0_dw_wait_sig). ZINC_PLAIN_EARLY_FFN_HC=0
+    /// keeps it ordered. ROCm only. Read once at init.
+    use_plain_early_ffn_hc: bool = false,
     /// A slot pass's MoE router launches early beside the FFN mixer's launch,
     /// whose up mix blocks count themselves done (moe_router_topk_bf16_wait).
     /// ZINC_SLOT_EARLY_ROUTER=0 keeps it ordered. ROCm only. Read once at init.
@@ -2208,6 +2227,10 @@ pub const ForwardCuda = struct {
     /// blocks pick their roles by ticket starts from this count
     /// (chainTickets).
     chain_tickets: u32 = 0,
+    /// The tickets taken from chain_buf[48] so far (mod 2^32): by an early
+    /// one-token mixer launch, whose producer may still be drawing from
+    /// chain_buf[32] (chainTicketsEarly).
+    chain_tickets_early: u32 = 0,
     /// Set by a token mixer's down/up launch whose up mix blocks count
     /// themselves done (use_early_in_proj): the command and its dispatch
     /// count right after it. The layer's input projections launch early
@@ -2680,6 +2703,7 @@ pub const ForwardCuda = struct {
         pipes.moe_router_gu_wave_bf16 = try init_guard.createPipeline(src.ptr, "moe_router_gu_wave_bf16");
         pipes.moe_router_gu_down_wave = try init_guard.createPipeline(src.ptr, "moe_router_gu_down_wave");
         pipes.moe_router_gu_down_wave_bf16 = try init_guard.createPipeline(src.ptr, "moe_router_gu_down_wave_bf16");
+        pipes.moe_router_gu_down_wave_bf16_sig = try init_guard.createPipeline(src.ptr, "moe_router_gu_down_wave_bf16_sig");
         pipes.ssm_decode_fused_nt_sig = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_nt_sig");
         pipes.ssm_decode_fused_rows_nt = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_rows_nt");
         pipes.ssm_decode_fused_rows_nt_sig = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_rows_nt_sig");
@@ -2690,6 +2714,7 @@ pub const ForwardCuda = struct {
         pipes.moe_router_topk_bf16_wait = try init_guard.createPipeline(src.ptr, "moe_router_topk_bf16_wait");
         pipes.dmmv_q4k_experts_down_grouped_v2_sig = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_grouped_v2_sig");
         pipes.dmmv_q8_0_dw_wait = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_dw_wait");
+        pipes.dmmv_q8_0_dw_wait_sig = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_dw_wait_sig");
         pipes.f32_to_bf16_exact = try init_guard.createPipeline(src.ptr, "f32_to_bf16_exact");
         pipes.dmmv_multi4 = try init_guard.createPipeline(src.ptr, "dmmv_multi4");
         pipes.dmmv_multi4_wait = try init_guard.createPipeline(src.ptr, "dmmv_multi4_wait");
@@ -3101,6 +3126,7 @@ pub const ForwardCuda = struct {
         self.use_slot_early_ssm_out = self.use_slot_ssm_nt and envFlag("ZINC_SLOT_EARLY_SSM_OUT", true);
         self.use_slot_early_ssm = self.use_slot_ssm_nt and envFlag("ZINC_SLOT_EARLY_SSM", true);
         self.use_slot_early_hc = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_EARLY_HC", true);
+        self.use_verify_early_hc = is_rocm and !is_level_zero and envFlag("ZINC_VERIFY_EARLY_HC", true);
         self.use_slot_early_router = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_EARLY_ROUTER", true);
         self.use_slot_pipeline = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_PIPELINE", true);
         self.use_slot_attn_gate = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_ATTN_GATE", true);
@@ -3111,6 +3137,8 @@ pub const ForwardCuda = struct {
         self.btok_tr = qwen4_cuda.btokTrOn();
         self.use_router_gu = is_rocm and !is_level_zero and envFlag("ZINC_ROUTER_GU", true);
         self.use_router_gu_down = self.use_router_gu and envFlag("ZINC_ROUTER_GU_DOWN", true);
+        self.use_plain_early_hc = self.use_router_gu_down and envFlag("ZINC_PLAIN_EARLY_HC", true);
+        self.use_plain_early_ffn_hc = self.use_plain_early_hc and self.use_early_ssm_out and envFlag("ZINC_PLAIN_EARLY_FFN_HC", true);
         self.use_early_in_proj = self.use_hc_down_up and envFlag("ZINC_EARLY_IN_PROJ", true);
         self.use_qkv_multi = envFlag("ZINC_QKV_MULTI", true);
         self.use_ssm_prefetch = envFlag("ZINC_SSM_PREFETCH", true);
@@ -3608,12 +3636,12 @@ pub const ForwardCuda = struct {
         // A consumer that waited ~a second for its producer gave up and went on
         // (zinc_chain_wait): a pairing bug, so say so.
         if (self.chain_buf.handle != null and (self.use_early_ssm_out or self.use_hc_down_up or self.use_hc_norm_down_up_tok or self.use_router_gu or
-            self.use_slot_ssm_nt or self.use_slot_early_hc or self.use_slot_early_router))
+            self.use_slot_ssm_nt or self.use_slot_early_hc or self.use_slot_early_router or self.use_verify_early_hc or self.use_plain_early_hc or self.use_plain_early_ffn_hc))
         {
             var words: [4]u32 = @splat(0);
             buffer.download(self.ctx, &self.chain_buf, std.mem.asBytes(&words));
             if (words[2] != 0) log.warn("a kernel stopped waiting for its producer; ZINC_HC_DOWN_UP=0 ZINC_HC_NORM_DOWN_UP_TOK=0 ZINC_ROUTER_GU=0 ZINC_EARLY_SSM_OUT=0 " ++
-                "ZINC_SLOT_EARLY_SSM=0 ZINC_SLOT_EARLY_SSM_OUT=0 ZINC_SLOT_EARLY_HC=0 ZINC_SLOT_EARLY_ROUTER=0 turn the waits off", .{});
+                "ZINC_SLOT_EARLY_SSM=0 ZINC_SLOT_EARLY_SSM_OUT=0 ZINC_SLOT_EARLY_HC=0 ZINC_SLOT_EARLY_ROUTER=0 ZINC_VERIFY_EARLY_HC=0 ZINC_PLAIN_EARLY_HC=0 ZINC_PLAIN_EARLY_FFN_HC=0 turn the waits off", .{});
         }
         // Before the ordinary state is released: it may hold views of slot buffers.
         self.releaseQ4Slots();
@@ -6159,6 +6187,9 @@ pub const ForwardCuda = struct {
         // A short verify's block combines may run in the next mixer's launch.
         self.hc_tok_fuse = !long and self.use_hc_norm_down_up_tok;
         defer self.hc_tok_fuse = false;
+        // Up to 4 rows its mixer launches may go early (verify_early_hc).
+        self.verify_early_hc = !long and T <= 4 and self.use_verify_early_hc;
+        defer self.verify_early_hc = false;
         // The tail below is stream-ordered behind the layers; its sync covers them.
         try self.prefillLayersBatched(tokens, pos, false);
         // Every recurrent layer's scan replayed the last rejection's rows.
@@ -7580,6 +7611,19 @@ pub const ForwardCuda = struct {
         return self.chain_total;
     }
 
+    /// chainTickets for chain_buf[48] (use_plain_early_hc).
+    pub fn chainTicketsEarly(self: *ForwardCuda, blocks: u32) u32 {
+        const base = self.chain_tickets_early;
+        self.chain_tickets_early +%= blocks;
+        return base;
+    }
+
+    /// One-token decode whose attention mixer launch may go early beside the
+    /// MoE launch that wrote its block output (use_plain_early_hc).
+    pub fn plainEarlyHc(self: *const ForwardCuda) bool {
+        return self.use_plain_early_hc and !self.capturing;
+    }
+
     /// The ticket count before a launch of `blocks` blocks that each take
     /// one ticket from chain_buf[32] (zinc_chain_ticket).
     pub fn chainTickets(self: *ForwardCuda, blocks: u32) u32 {
@@ -7614,9 +7658,9 @@ pub const ForwardCuda = struct {
 
     /// A slot pass of `T` rows (q4DecodeRows) whose mixer launches go early
     /// beside their block output's producer (use_slot_early_hc), up to
-    /// slot_early_hc_max_rows rows.
+    /// slot_early_hc_max_rows rows; or a short verify's (verify_early_hc).
     pub fn slotEarlyHc(self: *const ForwardCuda, T: u32) bool {
-        return self.use_slot_early_hc and !self.capturing and T >= 2 and T <= slot_early_hc_max_rows and self.q4_rows.len == T;
+        return self.use_slot_early_hc and !self.capturing and T >= 2 and T <= slot_early_hc_max_rows and (self.q4_rows.len == T or self.verify_early_hc);
     }
 
     /// A slot pass of `T` rows whose MoE router goes early beside the FFN
@@ -8277,7 +8321,7 @@ pub const ForwardCuda = struct {
     /// slot pass's.
     fn slotChainProjKernel(self: *ForwardCuda, w: *const LoadedTensor, M: u32, T: u32) ?struct { pipe: *CudaPipeline, grid: u32, block: u32 } {
         if (comptime !is_rocm or is_level_zero) return null;
-        if (self.capturing or T < 2 or T > 8 or self.q4_rows.len != T or !self.use_spec_btok) return null;
+        if (self.capturing or T < 2 or T > 8 or (self.q4_rows.len != T and !self.verify_early_hc) or !self.use_spec_btok) return null;
         if (w.info.type_ != .q8_0 or M < 2048 or !envFlag("ZINC_Q8_BTOK_ROWS", true)) return null;
         if (T == 8 and self.use_btok8_ph and w.info.dims[0] == 4096 and M % 2 == 0) return .{ .pipe = &self.pipes.dmmv_q8_0_btok8_ph_chain, .grid = self.btok8_ph_grid, .block = btok8_ph_block };
         if (T == 8 and self.use_btok_lds) return .{ .pipe = &self.pipes.dmmv_q8_0_btok8_r4x4_chain, .grid = ceilDiv(M, 16), .block = 256 };
@@ -10674,7 +10718,11 @@ pub const ForwardCuda = struct {
         if (wout.info.type_ != .q8_0 or !self.use_q8_dw or d.d_inner % 64 != 0) return false;
         self.ssmDecodeFusedDispatchChain(cmd, L, &self.attn_out_buf, &self.router_buf, &self.down_buf, &self.gate_buf, &self.swiglu_buf, &self.chain_buf);
         const wp = DmmvWaitPush{ .p = .{ .M = d.n_embd, .K = d.d_inner, .acc_mode = 1 }, .target = self.chainTarget(d.n_group) };
-        cmd.dispatchUnordered(&self.pipes.dmmv_q8_0_dw_wait, .{ d.n_embd, 1, 1 }, .{ dmmv_fast_block, 1, 1 }, &.{ &wout.gpu_buffer, &self.swiglu_buf, &self.hidden, &self.chain_buf }, &wp, @sizeOf(DmmvWaitPush), 0);
+        // Its blocks count themselves done for the FFN mixer's early launch
+        // (use_plain_early_ffn_hc).
+        const sig = self.use_plain_early_ffn_hc and self.plainEarlyHc();
+        cmd.dispatchUnordered(if (sig) &self.pipes.dmmv_q8_0_dw_wait_sig else &self.pipes.dmmv_q8_0_dw_wait, .{ d.n_embd, 1, 1 }, .{ dmmv_fast_block, 1, 1 }, &.{ &wout.gpu_buffer, &self.swiglu_buf, &self.hidden, &self.chain_buf }, &wp, @sizeOf(DmmvWaitPush), 0);
+        if (sig) self.chainLiveSet(cmd, d.n_embd, &self.hidden);
         return true;
     }
 
@@ -11061,6 +11109,13 @@ pub const ForwardCuda = struct {
                     };
                     if (with_down) {
                         const rgd = RouterGuDownPush{ .f = rg, .d = dp, .gu_blocks = gu_blocks, .gu_target = self.chainTarget(gu_blocks) };
+                        // Its down blocks count themselves done for the next
+                        // mixer's early launch (plainEarlyHc).
+                        if (bf16 and self.plainEarlyHc()) {
+                            cmd.dispatch(&self.pipes.moe_router_gu_down_wave_bf16_sig, .{ grid, 1, 1 }, .{ 256, 1, 1 }, &.{ rw, &self.ffn_norm_buf, &self.router_logits_buf, &self.router_out_buf, &self.router_done_buf, &wge.gpu_buffer, &wue.gpu_buffer, &self.swiglu_buf, sh_gate, sh_up, sh_gi, &self.gate_scalar_buf, &wde.gpu_buffer, &self.hidden, sh_down, &self.chain_buf }, &rgd, @sizeOf(RouterGuDownPush), 0);
+                            self.chainLiveSet(&cmd, d.n_embd / 8, &self.hidden);
+                            break :experts;
+                        }
                         cmd.dispatch(if (bf16) &self.pipes.moe_router_gu_down_wave_bf16 else &self.pipes.moe_router_gu_down_wave, .{ grid, 1, 1 }, .{ 256, 1, 1 }, &.{ rw, &self.ffn_norm_buf, &self.router_logits_buf, &self.router_out_buf, &self.router_done_buf, &wge.gpu_buffer, &wue.gpu_buffer, &self.swiglu_buf, sh_gate, sh_up, sh_gi, &self.gate_scalar_buf, &wde.gpu_buffer, &self.hidden, sh_down, &self.chain_buf }, &rgd, @sizeOf(RouterGuDownPush), 0);
                         // The launch above ran the down too.
                         break :experts;
