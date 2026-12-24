@@ -305,11 +305,15 @@ extern "C" __global__ void inkling_q4_0_q8(
 struct MatrixTile { unsigned rows, cols, count, routes, per_route, blocked; };
 
 // Map four draft rows to one weight row. Sparse rows are grouped by expert;
-// padding is skipped so weights and their scales are loaded just once.
-template<bool Routed>
+// padding is skipped so weights and their scales are loaded just once. Dense
+// weights (no routes) may take `Slots` = 8 token rows per tile instead: each
+// row's dot products and reduction stay the same, the weights are read once
+// for up to eight rows.
+template<bool Routed, unsigned Slots = 4>
 __device__ __forceinline__ void packed_q4_rows4(
         const unsigned char* weights, const Q8Block* x, const unsigned* order,
         const unsigned* groups, float* output, MatrixTile p, unsigned row) {
+    static_assert(Slots == 4 || (!Routed && Slots == 8), "routed tiles hold four rows");
     constexpr unsigned missing = 0xffffffffu;
     const bool routed = Routed && p.routes;
     const unsigned expert = routed ? groups[blockIdx.y] : 0;
@@ -331,11 +335,11 @@ __device__ __forceinline__ void packed_q4_rows4(
         return;
     }
     const auto* weight_data = weights + weight_row * blocks * 18;
-    const Q8Block* activations[4];
-    unsigned offsets[4];
+    const Q8Block* activations[Slots];
+    unsigned offsets[Slots];
     #pragma unroll
-    for (unsigned j = 0; j < 4; ++j) {
-        const unsigned slot = blockIdx.y * 4 + j;
+    for (unsigned j = 0; j < Slots; ++j) {
+        const unsigned slot = blockIdx.y * Slots + j;
         const unsigned packed = routed ? order[slot] : slot;
         const unsigned token = routed ? packed >> 16 : slot;
         const bool valid = routed ? packed != missing : slot < p.count;
@@ -343,7 +347,7 @@ __device__ __forceinline__ void packed_q4_rows4(
         offsets[j] = valid ? route : missing;
         activations[j] = x + size_t(valid ? (p.per_route ? route : token) : 0) * blocks;
     }
-    float sums[4] = {};
+    float sums[Slots] = {};
     for (unsigned i = lane / 4; i < blocks; i += 4) {
         unsigned packed;
         float scale;
@@ -360,7 +364,7 @@ __device__ __forceinline__ void packed_q4_rows4(
         const int lo = inkling_signed_nibbles(packed);
         const int hi = inkling_signed_nibbles(packed >> 4);
         #pragma unroll
-        for (unsigned j = 0; j < 4; ++j) {
+        for (unsigned j = 0; j < Slots; ++j) {
             if (offsets[j] == missing) continue;
             const auto* block = activations[j] + i;
             const int dot = __dp4a(hi, block->words[4 + word], __dp4a(lo, block->words[word], 0));
@@ -368,7 +372,7 @@ __device__ __forceinline__ void packed_q4_rows4(
         }
     }
     #pragma unroll
-    for (unsigned j = 0; j < 4; ++j) {
+    for (unsigned j = 0; j < Slots; ++j) {
         if (offsets[j] == missing) continue;
         for (unsigned step = 8; step; step >>= 1) sums[j] += __shfl_down(sums[j], step, 16);
         if (lane == 0) output[size_t(offsets[j]) * p.rows + row] = sums[j];
@@ -380,6 +384,14 @@ extern "C" __global__ void inkling_q4_0_q8_shared4(
         const unsigned* groups, float* output, MatrixTile p) {
     packed_q4_rows4<true>(weights, x, order, groups, output, p,
                          blockIdx.x * 4 + threadIdx.x / 16);
+}
+
+// Dense weights only, eight token rows per tile.
+extern "C" __global__ void inkling_q4_0_q8_shared8(
+        const unsigned char* weights, const Q8Block* x, const unsigned* order,
+        const unsigned* groups, float* output, MatrixTile p) {
+    packed_q4_rows4<false, 8>(weights, x, order, groups, output, p,
+                             blockIdx.x * 4 + threadIdx.x / 16);
 }
 
 struct ProjectionRegion {
@@ -394,7 +406,7 @@ struct SharedQ4 {
 };
 
 // Give each projection the same groups of four rows as a separate GEMV.
-template<bool Verify>
+template<bool Verify, unsigned Slots = 4>
 __device__ __forceinline__ void shared_q4_projections(const Q8Block* x, const SharedQ4& p) {
     unsigned start = 0;
     for (unsigned i = 0; i < p.count; ++i) {
@@ -404,8 +416,8 @@ __device__ __forceinline__ void shared_q4_projections(const Q8Block* x, const Sh
             if (row >= projection.rows) return;
             const auto* input = x + projection.input_block_offset;
             if constexpr (Verify) {
-                packed_q4_rows4<false>(projection.weights, input, nullptr, nullptr, projection.output,
-                                       MatrixTile{projection.rows, p.cols, p.tokens, 0, 0, 0}, row);
+                packed_q4_rows4<false, Slots>(projection.weights, input, nullptr, nullptr, projection.output,
+                                              MatrixTile{projection.rows, p.cols, p.tokens, 0, 0, 0}, row);
             } else {
                 const float sum = packed_q4_dot<false>(projection.weights, input, row, p.cols / 32);
                 if ((threadIdx.x & 15) == 0) projection.output[row] = sum;
@@ -422,6 +434,10 @@ extern "C" __global__ void inkling_q4_shared_input(const Q8Block* x, SharedQ4 p)
 
 extern "C" __global__ void inkling_q4_verify_shared_input(const Q8Block* x, SharedQ4 p) {
     shared_q4_projections<true>(x, p);
+}
+
+extern "C" __global__ void inkling_q4_verify_shared_input8(const Q8Block* x, SharedQ4 p) {
+    shared_q4_projections<true, 8>(x, p);
 }
 
 // Each wave computes 16 weight rows by 16 activation rows, sharing an
@@ -1258,3 +1274,120 @@ ZINC_INKLING_VERIFY_HEAD(6)
 ZINC_INKLING_VERIFY_HEAD(7)
 ZINC_INKLING_VERIFY_HEAD(8)
 #undef ZINC_INKLING_VERIFY_HEAD
+
+// dmmv_q6k_btok_impl for `Rows` weight rows per workgroup. With several token
+// rows the single-row kernel spends its time re-reading the activations from
+// cache for every weight row; here each lane loads its activation slice once
+// per superblock and uses it for all `Rows` rows. Every (row, token) keeps the
+// lane mapping, the per-lane order across superblocks, the expression inside a
+// superblock and the block reduction of dmmv_q6k_btok_impl<B, ScalarOrder>,
+// so the results are bit-identical to it.
+template<int B, int Rows, bool ScalarOrder>
+__device__ __forceinline__ void inkling_q6_rows_impl(const unsigned char* a, const float* x, float* y, DmmvPush pc) {
+    const unsigned first = blockIdx.x * Rows;
+    const unsigned bpr = pc.K >> 8;
+    const unsigned tid = threadIdx.x, itid = tid & 15u, ix = tid >> 4;
+    const unsigned half_id = itid >> 3, local_id = itid & 7u, e_start = local_id * 4u, is = e_start >> 4;
+    const unsigned xvib = (half_id * 128u + e_start) >> 2, ngrp = blockDim.x >> 4;
+    const unsigned xo = pc.x_offset >> 2;
+    const unsigned rows = min(unsigned(Rows), pc.M - first);
+    float sum[Rows][B];
+    #pragma unroll
+    for (int r = 0; r < Rows; r++)
+        #pragma unroll
+        for (int t = 0; t < B; t++) sum[r][t] = 0.0f;
+    for (unsigned bi = ix; bi < bpr; bi += ngrp) {
+        float ds[Rows][4], q1[Rows][4], q2[Rows][4], q3[Rows][4], q4[Rows][4];
+        #pragma unroll
+        for (int r = 0; r < Rows; r++) {
+            if (unsigned(r) >= rows) break;
+            const unsigned char* bb = a + pc.a_offset + ((size_t)(first + r) * bpr + bi) * 210u;
+            const float d = zinc_half_to_float((unsigned short)((unsigned)bb[208] | ((unsigned)bb[209] << 8)));
+            const unsigned char* ql = bb + half_id * 64u;
+            const unsigned char* qh = bb + 128u + half_id * 32u;
+            const signed char* sc = (const signed char*)(bb + 192u + half_id * 8u);
+            ds[r][0] = d * (float)sc[is]; ds[r][1] = d * (float)sc[is + 2];
+            ds[r][2] = d * (float)sc[is + 4]; ds[r][3] = d * (float)sc[is + 6];
+            #pragma unroll
+            for (unsigned li = 0; li < 4u; li++) {
+                const unsigned l = e_start + li, qllo = ql[l], qlhi = ql[l + 32u], qhv = qh[l];
+                q1[r][li] = (float)((qllo & 0xFu) | (((qhv >> 0) & 3u) << 4)) - 32.0f;
+                q2[r][li] = (float)((qlhi & 0xFu) | (((qhv >> 2) & 3u) << 4)) - 32.0f;
+                q3[r][li] = (float)((qllo >> 4) | (((qhv >> 4) & 3u) << 4)) - 32.0f;
+                q4[r][li] = (float)((qlhi >> 4) | (((qhv >> 6) & 3u) << 4)) - 32.0f;
+            }
+        }
+        const unsigned xb = (bi * 256u) / 4u + xvib;
+        #pragma unroll
+        for (int t = 0; t < B; t++) {
+            const float4* xv = (const float4*)(x + (unsigned)t * pc.K + xo);
+            const float4 bx0 = xv[xb], bx32 = xv[xb + 8u], bx64 = xv[xb + 16u], bx96 = xv[xb + 24u];
+            #pragma unroll
+            for (int r = 0; r < Rows; r++) {
+                if (unsigned(r) >= rows) break;
+                float s = ScalarOrder ? sum[r][t] : 0.0f;
+                #pragma unroll
+                for (unsigned li = 0; li < 4u; li++)
+                    s += ds[r][0] * q1[r][li] * (&bx0.x)[li] + ds[r][1] * q2[r][li] * (&bx32.x)[li] +
+                         ds[r][2] * q3[r][li] * (&bx64.x)[li] + ds[r][3] * q4[r][li] * (&bx96.x)[li];
+                if constexpr (ScalarOrder) sum[r][t] = s;
+                else sum[r][t] += s;
+            }
+        }
+    }
+    // zinc_block_reduce_sum for each (row, token), with one barrier for all.
+    __shared__ float partial[Rows * B][2];
+    const unsigned lane = tid & 31u, wave = tid >> 5, waves = (blockDim.x + 31u) >> 5;
+    #pragma unroll
+    for (int r = 0; r < Rows; r++)
+        #pragma unroll
+        for (int t = 0; t < B; t++) {
+            const float v = zinc_warp_reduce_sum(sum[r][t]);
+            if (lane == 0) partial[r * B + t][wave] = v;
+        }
+    __syncthreads();
+    if (wave != 0) return;
+    #pragma unroll
+    for (int r = 0; r < Rows; r++) {
+        if (unsigned(r) >= rows) break;
+        #pragma unroll
+        for (int t = 0; t < B; t++) {
+            float v = lane < waves ? partial[r * B + t][lane] : 0.0f;
+            v = zinc_warp_reduce_sum(v);
+            if (lane == 0) {
+                const unsigned yi = (pc.y_offset >> 2) + (unsigned)t * pc.M + first + r;
+                if (pc.acc_mode != 0u) y[yi] += v; else y[yi] = v;
+            }
+        }
+    }
+}
+
+// Verification head (inkling_verify_q6_N's order) for 2-8 rows and draft head
+// (dmmv_q6k_btokN's order) for 1-7 rows: the draft head skips the anchor row.
+// Four weight rows per 64-thread workgroup.
+#define ZINC_INKLING_Q6_ROWS_VERIFY(n) \
+    extern "C" __global__ void inkling_q6_rows_verify_##n( \
+            const unsigned char* weights, const float* x, float* y, DmmvPush p) { \
+        inkling_q6_rows_impl<n, 4, true>(weights, x, y, p); \
+    }
+#define ZINC_INKLING_Q6_ROWS_DRAFT(n) \
+    extern "C" __global__ void inkling_q6_rows_draft_##n( \
+            const unsigned char* weights, const float* x, float* y, DmmvPush p) { \
+        inkling_q6_rows_impl<n, 4, false>(weights, x, y, p); \
+    }
+ZINC_INKLING_Q6_ROWS_VERIFY(2)
+ZINC_INKLING_Q6_ROWS_VERIFY(3)
+ZINC_INKLING_Q6_ROWS_VERIFY(4)
+ZINC_INKLING_Q6_ROWS_VERIFY(5)
+ZINC_INKLING_Q6_ROWS_VERIFY(6)
+ZINC_INKLING_Q6_ROWS_VERIFY(7)
+ZINC_INKLING_Q6_ROWS_VERIFY(8)
+ZINC_INKLING_Q6_ROWS_DRAFT(1)
+ZINC_INKLING_Q6_ROWS_DRAFT(2)
+ZINC_INKLING_Q6_ROWS_DRAFT(3)
+ZINC_INKLING_Q6_ROWS_DRAFT(4)
+ZINC_INKLING_Q6_ROWS_DRAFT(5)
+ZINC_INKLING_Q6_ROWS_DRAFT(6)
+ZINC_INKLING_Q6_ROWS_DRAFT(7)
+#undef ZINC_INKLING_Q6_ROWS_VERIFY
+#undef ZINC_INKLING_Q6_ROWS_DRAFT

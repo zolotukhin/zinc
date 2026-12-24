@@ -13,7 +13,8 @@ const buffer = @import("../cuda/buffer.zig");
 const command = @import("../cuda/command.zig");
 const shim = @import("../cuda/c.zig").shim;
 const dspark = @import("inkling_dspark.zig");
-const DraftDepth = @import("inkling_draft_depth.zig").Depth;
+const depth_policy = @import("inkling_draft_depth.zig");
+const DraftDepth = depth_policy.Depth;
 
 const log = std.log.scoped(.forward_inkling);
 const Buffer = buffer.CudaBuffer;
@@ -54,7 +55,9 @@ const Kernel = enum {
     inkling_q4_0_q8,
     inkling_q4_shared_input,
     inkling_q4_verify_shared_input,
+    inkling_q4_verify_shared_input8,
     inkling_q4_0_q8_shared4,
+    inkling_q4_0_q8_shared8,
     inkling_q4_0_wmma,
     build_expert_order_padded_4,
     build_expert_order_padded_16,
@@ -81,6 +84,13 @@ const Kernel = enum {
     inkling_verify_q6_6,
     inkling_verify_q6_7,
     inkling_verify_q6_8,
+    inkling_q6_rows_verify_2,
+    inkling_q6_rows_verify_3,
+    inkling_q6_rows_verify_4,
+    inkling_q6_rows_verify_5,
+    inkling_q6_rows_verify_6,
+    inkling_q6_rows_verify_7,
+    inkling_q6_rows_verify_8,
 };
 const kernel_fields = @typeInfo(Kernel).@"enum".field_names;
 const empty_pipeline = pipeline.CudaPipeline{ .handle = null, .max_threads = 0, .shared_mem = 0 };
@@ -474,11 +484,33 @@ pub const ForwardInkling = struct {
     blocked_experts: bool = false,
     use_graphs: bool,
     graphs: [graph_buckets]?*shim.CudaGraph = @splat(null),
+    /// With a draft model active, replay recorded graphs for its single-row
+    /// steps and its verification batches too (ZINC_INKLING_DSPARK_GRAPH).
+    /// They record the draft's feature captures, so they get their own caches:
+    /// by tile bucket, and for verification also by row count and mode.
+    draft_graph: bool = true,
+    draft_graphs: [graph_buckets]?*shim.CudaGraph = @splat(null),
+    verify_graphs: [std.enums.values(Verification.Mode).len][verify_rows - 1][graph_buckets]?*shim.CudaGraph = @splat(@splat(@splat(null))),
     verification: ?Verification = null,
     draft: ?dspark.Draft = null,
     draft_active: bool = false,
     draft_limit: u32 = dspark.max_drafts,
     draft_depth: ?DraftDepth = null,
+    /// Verify only the leading drafts whose cumulative draft probability
+    /// stays at or above this value (ZINC_INKLING_DRAFT_CONFIDENCE; 0 = all).
+    draft_confidence: f32 = 0.5,
+    /// Ordinary steps after proposals the cut emptied, doubling up to this
+    /// many while they repeat (ZINC_INKLING_DRAFT_PAUSE; 0 = never pause).
+    draft_pause: depth_policy.Pause = .{ .cap = 8 },
+    /// Verify `grouped_from` or more drafts with the shared-weight kernels
+    /// (ZINC_INKLING_VERIFY_GROUPED_FROM). Both modes give the same rows.
+    grouped_from: u32 = 1,
+    /// Compute four rows of the verification head per workgroup
+    /// (ZINC_INKLING_DSPARK_HEAD); the same rows as inkling_verify_q6_N.
+    head_rows: bool = true,
+    /// Read dense weights once for up to eight verification rows instead of
+    /// four (ZINC_INKLING_VERIFY_TILE8); the same rows either way.
+    tile8: bool = true,
     verifying: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, model: *loader.Model, max_ctx: u32) !ForwardInkling {
@@ -584,6 +616,8 @@ pub const ForwardInkling = struct {
         if (self.draft) |*draft| draft.deinit();
         if (self.verification) |*verify| verify.deinit();
         for (self.graphs) |graph| shim.cuda_graph_free(graph);
+        for (self.draft_graphs) |graph| shim.cuda_graph_free(graph);
+        for (self.verify_graphs) |by_count| for (by_count) |by_bucket| for (by_bucket) |graph| shim.cuda_graph_free(graph);
         self.freeViewsAndPipelines();
         self.scratch.deinit();
         for (self.visits) |*visit| visit.deinit();
@@ -597,6 +631,7 @@ pub const ForwardInkling = struct {
         if (self.verification) |*state| state.pending_rows = 0;
         if (self.draft) |*draft| draft.position = 0;
         if (self.draft_depth != null) self.draft_depth = DraftDepth.init(self.draft_limit);
+        self.draft_pause.reset();
     }
 
     pub fn resetState(self: *ForwardInkling) !void {
@@ -634,9 +669,24 @@ pub const ForwardInkling = struct {
             self.draft_limit = try std.fmt.parseInt(u32, value, 10);
             if (self.draft_limit == 0 or self.draft_limit > dspark.max_drafts) return error.InvalidDraftWindow;
         }
+        if (host_io.getenv("ZINC_INKLING_DRAFT_CONFIDENCE")) |value| {
+            const threshold = std.fmt.parseFloat(f32, value) catch return error.InvalidDraftConfidence;
+            if (!(threshold >= 0 and threshold < 1)) return error.InvalidDraftConfidence;
+            self.draft_confidence = threshold;
+        }
+        if (host_io.getenv("ZINC_INKLING_DRAFT_PAUSE")) |value|
+            self.draft_pause.cap = std.fmt.parseInt(u32, value, 10) catch return error.InvalidDraftPause;
+        if (host_io.getenv("ZINC_INKLING_VERIFY_GROUPED_FROM")) |value|
+            self.grouped_from = std.fmt.parseInt(u32, value, 10) catch return error.InvalidVerificationGrouping;
+        self.draft_graph = tuningEnabled("ZINC_INKLING_DSPARK_GRAPH");
+        self.head_rows = tuningEnabled("ZINC_INKLING_DSPARK_HEAD");
+        self.tile8 = tuningEnabled("ZINC_INKLING_VERIFY_TILE8");
         var verify = try Verification.init(self.ctx, self.d);
         errdefer verify.deinit();
-        self.draft = try dspark.Draft.init(self.allocator, self.ctx, host_io.getenv("ZINC_INKLING_DRAFT_MODEL").?, self.max_ctx, self.d.vocab, self.embed, self.output, self.prefill_batch);
+        var draft = try dspark.Draft.init(self.allocator, self.ctx, host_io.getenv("ZINC_INKLING_DRAFT_MODEL").?, self.max_ctx, self.d.vocab, self.embed, self.output, self.prefill_batch);
+        draft.head_rows = self.head_rows;
+        draft.dp4a = tuningEnabled("ZINC_INKLING_DSPARK_DP4A");
+        self.draft = draft;
         self.verification = verify;
         self.draft_active = self.draft_active or self.mtpDefaultEnabled();
         if (std.mem.eql(u8, host_io.getenv("ZINC_INKLING_DRAFT_ADAPTIVE") orelse "", "1"))
@@ -651,20 +701,34 @@ pub const ForwardInkling = struct {
     pub fn mtpCycle(self: *ForwardInkling, seed: u32, pos: u32, budget: u32, eos: u32) !Cycle {
         _ = eos;
         if (!self.draft_active or self.draft == null) return error.DraftUnavailable;
-        const n = @min(budget, if (self.draft_depth) |policy| policy.depth else self.draft_limit);
-        if (n == 0) return error.InvalidDraftWindow;
+        const drafted = @min(budget, if (self.draft_depth) |policy| policy.depth else self.draft_limit);
+        if (drafted == 0) return error.InvalidDraftWindow;
         var ids: [verify_rows]u32 = @splat(0);
         ids[0] = seed;
-        try self.draft.?.propose(seed, pos, ids[1 .. 1 + n]);
-        self.verification.?.mode = if (n >= 3) .grouped else .rowwise;
+        if (self.draft_pause.take())
+            return .{ .next_token = try self.runChunk(ids[0..1], pos, true), .n_drafted = 0, .n_accepted = 0, .drafts = ids[1..].* };
+        var confidence: [dspark.max_drafts]f32 = @splat(0);
+        const cut = self.draft_confidence > 0;
+        try self.draft.?.propose(seed, pos, ids[1 .. 1 + drafted], if (cut) confidence[0..drafted] else null, self.draft_confidence);
+        const n = if (cut) depth_policy.confidentPrefix(confidence[0..drafted], self.draft_confidence) else drafted;
         var predictions: [verify_rows]u32 = undefined;
-        try self.verifyBatch(ids[0 .. 1 + n], pos, predictions[0 .. 1 + n]);
         var kept: u32 = 0;
-        while (kept < n and predictions[kept] == ids[1 + kept]) : (kept += 1) {}
-        try self.commitVerification(1 + kept);
+        if (n == 0) {
+            // Not even the first draft is likely: one ordinary target step,
+            // which also hands its row to the draft.
+            predictions[0] = try self.runChunk(ids[0..1], pos, true);
+        } else {
+            self.verification.?.mode = if (n >= self.grouped_from) .grouped else .rowwise;
+            try self.verifyBatch(ids[0 .. 1 + n], pos, predictions[0 .. 1 + n]);
+            while (kept < n and predictions[kept] == ids[1 + kept]) : (kept += 1) {}
+            try self.commitVerification(1 + kept);
+        }
+        self.draft_pause.observe(n);
         if (self.draft_depth) |*policy| {
+            // Every draft that was proposed counts, also the ones the cut
+            // dropped, so the depth follows what the target accepted of them.
             const previous = policy.depth;
-            policy.observe(n, kept);
+            policy.observe(drafted, kept);
             if (policy.depth != previous) log.info("DSpark draft depth {d} -> {d}", .{ previous, policy.depth });
         }
         return .{ .next_token = predictions[kept], .n_drafted = n, .n_accepted = kept, .drafts = ids[1..].* };
@@ -760,6 +824,19 @@ pub const ForwardInkling = struct {
         cmd.dispatch(&self.pipes[@backingInt(kernel)], grid, .{ threads, 1, 1 }, args, &params, @sizeOf(@TypeOf(params)), 0);
     }
 
+    /// The graph cache entry for this chunk, or null to record it directly.
+    /// The recording reads the token and position from device memory, so only
+    /// the row count, the verification mode and the tile budget select one.
+    /// A larger tile budget adds empty attention tiles, which the merge skips
+    /// exactly.
+    fn graphSlot(self: *ForwardInkling, count: u32, bucket: usize, sample: bool) ?*?*shim.CudaGraph {
+        if (!self.use_graphs or !sample) return null;
+        if (!self.draft_active) return if (count == 1) &self.graphs[bucket] else null;
+        if (!self.draft_graph) return null;
+        if (self.verifying) return &self.verify_graphs[@backingInt(self.verification.?.mode)][count - 2][bucket];
+        return if (count == 1) &self.draft_graphs[bucket] else null;
+    }
+
     fn runChunk(self: *ForwardInkling, ids: []const u32, position: u32, sample: bool) !u32 {
         try self.executeInput(ids, position, sample);
         if (!sample) return 0;
@@ -790,11 +867,10 @@ pub const ForwardInkling = struct {
     }
 
     fn executeChunk(self: *ForwardInkling, count: u32, tiles: u32, sample: bool) !void {
-        if (self.use_graphs and !self.draft_active and count == 1 and sample) {
+        if (self.graphSlot(count, std.math.log2_int_ceil(u32, tiles), sample)) |cached| {
             // The graph reads the token and position from device memory. Cache
             // power-of-two tile budgets so replay also works across requests.
             const bucket = std.math.log2_int_ceil(u32, tiles);
-            const cached = &self.graphs[bucket];
             if (cached.*) |graph| {
                 if (shim.rocm_graph_replay(self.ctx, graph) != 0) return;
                 self.use_graphs = false;
@@ -891,7 +967,17 @@ pub const ForwardInkling = struct {
             }
             if (self.output.info.type_ == .q6_k) {
                 const shared = verify != null and verify.?.mode != .rowwise;
-                const kernel: Kernel = if (shared) switch (rows) {
+                const head_rows = shared and self.head_rows;
+                const kernel: Kernel = if (head_rows) switch (rows) {
+                    2 => .inkling_q6_rows_verify_2,
+                    3 => .inkling_q6_rows_verify_3,
+                    4 => .inkling_q6_rows_verify_4,
+                    5 => .inkling_q6_rows_verify_5,
+                    6 => .inkling_q6_rows_verify_6,
+                    7 => .inkling_q6_rows_verify_7,
+                    8 => .inkling_q6_rows_verify_8,
+                    else => unreachable,
+                } else if (shared) switch (rows) {
                     2 => .inkling_verify_q6_2,
                     3 => .inkling_verify_q6_3,
                     4 => .inkling_verify_q6_4,
@@ -901,7 +987,8 @@ pub const ForwardInkling = struct {
                     8 => .inkling_verify_q6_8,
                     else => unreachable,
                 } else .dmmv_q6k_fast;
-                self.dispatch(cmd, kernel, .{ d.vocab, if (shared) 1 else rows, 1 }, &.{ &self.output.gpu_buffer, &self.in[0], logits }, Dmmv{ .rows = d.vocab, .cols = d.hidden });
+                const grid: [3]u32 = if (head_rows) .{ groups(d.vocab, 4), 1, 1 } else .{ d.vocab, if (shared) 1 else rows, 1 };
+                self.dispatch(cmd, kernel, grid, &.{ &self.output.gpu_buffer, &self.in[0], logits }, Dmmv{ .rows = d.vocab, .cols = d.hidden });
             } else {
                 self.matrix(cmd, self.output, &self.in[0], logits, d.vocab, rows, 0, false, 0);
             }
@@ -953,8 +1040,9 @@ pub const ForwardInkling = struct {
     fn packedQ4(self: *const ForwardInkling, cmd: *command.CudaCommand, w: Weight, y: *const Buffer, p: Matrix, count: u32, use_wmma: bool) void {
         const s = &self.scratch;
         if (self.verifying and self.verification.?.mode == .grouped) {
-            const tiles = if (p.routes == 0) groups(count, 4) else expertGroups(count, p.routes, self.d.experts, 4);
-            self.dispatch(cmd, .inkling_q4_0_q8_shared4, .{ groups(p.rows, 4), tiles, 1 }, &.{
+            const eight = p.routes == 0 and self.tile8 and count > 4;
+            const tiles = if (eight) groups(count, 8) else if (p.routes == 0) groups(count, 4) else expertGroups(count, p.routes, self.d.experts, 4);
+            self.dispatch(cmd, if (eight) .inkling_q4_0_q8_shared8 else .inkling_q4_0_q8_shared4, .{ groups(p.rows, 4), tiles, 1 }, &.{
                 &w.gpu_buffer, &s.q8, &s.expert_order, &s.expert_groups, y,
             }, MatrixTile{ .rows = p.rows, .cols = p.cols, .count = count, .routes = p.routes, .per_route = p.per_route, .blocked = p.blocked });
             return;
@@ -1036,8 +1124,9 @@ pub const ForwardInkling = struct {
                 &self.scratch.inputs, &self.scratch.q8,
             }, QuantizeInputs{ .cols = params.cols, .tokens = count, .stride = self.prefill_batch * self.d.hidden, .first_input = @intCast(first_input) });
         }
-        const kernel: Kernel = if (grouped) .inkling_q4_verify_shared_input else .inkling_q4_shared_input;
-        self.dispatch(cmd, kernel, .{ end_group, if (grouped) groups(count, 4) else 1, 1 }, &.{&self.scratch.q8}, params);
+        const eight = grouped and self.tile8 and count > 4;
+        const kernel: Kernel = if (eight) .inkling_q4_verify_shared_input8 else if (grouped) .inkling_q4_verify_shared_input else .inkling_q4_shared_input;
+        self.dispatch(cmd, kernel, .{ end_group, if (eight) groups(count, 8) else if (grouped) groups(count, 4) else 1, 1 }, &.{&self.scratch.q8}, params);
         return true;
     }
 
