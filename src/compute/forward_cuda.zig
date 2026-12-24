@@ -255,6 +255,8 @@ const SsmDecodeFusedPush = extern struct {
 const SsmRollbackPush = extern struct { n_group: u32, n_tok: u32 };
 /// Byte-matches `SsmReplayFusedPush` in kernels.cu (ssm_decode_fused_pp_replay).
 const SsmReplayFusedPush = extern struct { base: SsmDecodeFusedPush, n_replay: u32 };
+/// Byte-matches `SsmPpChainPush` in kernels.cu (ssm_decode_fused_pp_chain).
+const SsmPpChainPush = extern struct { base: SsmDecodeFusedPush, n_replay: u32, target: u32 };
 /// Floats of one token's update vectors from ssm_decode_fused_pp
 /// (zinc_ssm_vec_stride in kernels.cu): the group's normalized K, each
 /// head column's d, each head's decay.
@@ -822,6 +824,8 @@ const Pipelines = struct {
     ssm_decode_fused_pp: CudaPipeline, // ... keeping each verify row's update vectors instead
     ssm_state_rollback: CudaPipeline, // the state after a verify's first rows, from those vectors
     ssm_decode_fused_pp_replay: CudaPipeline, // ssm_state_rollback for the previous verify, then ssm_decode_fused_pp
+    ssm_decode_fused_pp_chain: CudaPipeline, // either, early beside the input projections (ROCm)
+    ssm_decode_fused_pp_chain_t: CudaPipeline,
     ssm_delta_net: CudaPipeline,
     ssm_delta_net_prepare: CudaPipeline, // normalize Q/K + activate gate/beta once per token/head
     ssm_delta_net_col_warp: CudaPipeline, // block-compatible state scan using four wave32 columns
@@ -2309,6 +2313,11 @@ pub const ForwardCuda = struct {
     use_verify_early_hc: bool = false,
     /// q4MtpVerify sets it for its layers when use_verify_early_hc holds.
     verify_early_hc: bool = false,
+    /// ZINC_VERIFY_CHAIN bits (experiment): 1 the verify's SSM step takes
+    /// ssm_decode_fused_pp_chain, 2 its out projection goes early beside it, 4
+    /// it goes early beside its input projections, 8 plain state stores, 16
+    /// the router goes early beside the FFN mixer.
+    verify_chain: u32 = 0,
     /// One-token decode: the attention mixer's launch goes early beside the
     /// MoE launch before it (moe_router_gu_down_wave_bf16_sig), resident
     /// (qwen4_cuda State.hc_res), drawing its tickets from chain_buf[48].
@@ -2791,6 +2800,8 @@ pub const ForwardCuda = struct {
         pipes.ssm_decode_fused_pp = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_pp");
         pipes.ssm_state_rollback = try init_guard.createPipeline(src.ptr, "ssm_state_rollback");
         pipes.ssm_decode_fused_pp_replay = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_pp_replay");
+        pipes.ssm_decode_fused_pp_chain = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_pp_chain");
+        pipes.ssm_decode_fused_pp_chain_t = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_pp_chain_t");
         pipes.ssm_delta_net = try init_guard.createPipeline(src.ptr, "ssm_delta_net");
         pipes.ssm_delta_net_prepare = try init_guard.createPipeline(src.ptr, "ssm_delta_net_prepare");
         pipes.ssm_delta_net_col_warp = try init_guard.createPipeline(src.ptr, "ssm_delta_net_col_warp");
@@ -3266,6 +3277,7 @@ pub const ForwardCuda = struct {
         self.use_slot_early_ssm = self.use_slot_ssm_nt and envFlag("ZINC_SLOT_EARLY_SSM", true);
         self.use_slot_early_hc = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_EARLY_HC", true);
         self.use_verify_early_hc = is_rocm and !is_level_zero and envFlag("ZINC_VERIFY_EARLY_HC", true);
+        self.verify_chain = envU32("ZINC_VERIFY_CHAIN", 7);
         self.use_slot_early_router = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_EARLY_ROUTER", true);
         self.use_slot_pipeline = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_PIPELINE", true);
         self.use_slot_attn_gate = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_ATTN_GATE", true);
@@ -7409,7 +7421,7 @@ pub const ForwardCuda = struct {
         if (multi_in_spec) {
             const mp = DmmvMultiPush{ .K = d.n_embd, .rows = .{ d.conv_channels, d.d_inner, d.dt_rank, d.dt_rank }, .types = .{ 0, 0, 1, 1 } };
             // A slot pass's SSM step may launch beside these (ssmRowsDispatch).
-            self.slot_in_signal = self.use_slot_early_ssm and self.q4_rows.len == T;
+            self.slot_in_signal = (self.use_slot_early_ssm and self.q4_rows.len == T) or (self.verifyChain(T, 1) and self.verifyChain(T, 4));
             defer self.slot_in_signal = false;
             self.multi4BtokDispatch(&cmd, .{ &wqkv.gpu_buffer, &wz.gpu_buffer, &walpha.gpu_buffer, &wbeta.gpu_buffer }, &b.norm, .{ &b.qkv, &b.z, &b.alpha, &b.beta }, mp, T);
         } else if (use_spec_qkv_z_pair) {
@@ -7524,7 +7536,22 @@ pub const ForwardCuda = struct {
             };
             if (self.capture_spec_state and self.mtp.?.pp_prev.len > 0) {
                 const m = &self.mtp.?;
-                if (m.pp_pending > 0 and m.pp_pending_layer[L]) {
+                if (self.verifyChain(T, 1) and fp.gn_flags & 4 != 0) {
+                    const replay = m.pp_pending > 0 and m.pp_pending_layer[L];
+                    const wait: ?u32 = if (self.verifyChain(T, 4)) self.chainLiveNext(&b.qkv) else null;
+                    const before = if (replay) &m.pp_prev[L] else &self.ssm_state[L];
+                    const after = if (replay) &self.ssm_state[L] else &m.pp_prev[L];
+                    const bufs = [_]*const CudaBuffer{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, before, &b.z, &wnorm.gpu_buffer, &b.ssm_gn, after, &m.pp_vec[L] } ++
+                        specHistoryRows(&m.conv_rows, L) ++ [_]*const CudaBuffer{&self.chain_buf};
+                    const cp = SsmPpChainPush{ .base = fp, .n_replay = if (replay) m.pp_pending else 0, .target = wait orelse self.chain_total };
+                    const pipe = if (self.verify_chain & 8 != 0) &self.pipes.ssm_decode_fused_pp_chain_t else &self.pipes.ssm_decode_fused_pp_chain;
+                    if (comptime is_rocm and !is_level_zero) if (wait != null)
+                        cmd.dispatchUnordered(pipe, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &bufs, &cp, @sizeOf(SsmPpChainPush), 0)
+                    else
+                        cmd.dispatch(pipe, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &bufs, &cp, @sizeOf(SsmPpChainPush), 0);
+                    self.chainLiveSet(&cmd, d.n_group, &b.ssm_gn);
+                    if (replay) m.pp_pending_layer[L] = false else std.mem.swap(CudaBuffer, &m.pp_prev[L], &self.ssm_state[L]);
+                } else if (m.pp_pending > 0 and m.pp_pending_layer[L]) {
                     // The last verify's rejection is still to replay: the
                     // scan replays it from pp_prev in place, then writes the
                     // state after this verify over the live one, so the
@@ -8067,7 +8094,14 @@ pub const ForwardCuda = struct {
     /// mixer's launch (use_slot_early_router): the router16 copy's kernel
     /// has the wait form.
     pub fn slotEarlyRouter(self: *const ForwardCuda, T: u32) bool {
-        return self.use_slot_early_router and !self.capturing and T >= 2 and self.q4_rows.len == T;
+        return self.use_slot_early_router and !self.capturing and T >= 2 and (self.q4_rows.len == T or self.verifyChain(T, 16));
+    }
+
+    /// Whether a short verify of `T` rows chains the launches `bit` stands
+    /// for (verify_chain).
+    fn verifyChain(self: *const ForwardCuda, T: u32, bit: u32) bool {
+        if (comptime !is_rocm or is_level_zero) return false;
+        return self.verify_early_hc and !self.capturing and self.q4_rows.len == 0 and T >= 2 and T <= 4 and self.verify_chain & bit != 0;
     }
 
     /// Make router16: each layer's F32 router [n_experts, n_embd] converted to
@@ -9003,7 +9037,7 @@ pub const ForwardCuda = struct {
     fn slotChainProj(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, x: *const CudaBuffer, y: *const CudaBuffer, M: u32, K: u32, T: u32) bool {
         if (comptime !is_rocm or is_level_zero) return false;
         const k = self.slotChainProjKernel(w, M, T) orelse return false;
-        const wait: ?u32 = if (self.use_slot_early_ssm_out) self.chainLiveNext(x) else null;
+        const wait: ?u32 = if ((self.use_slot_early_ssm_out and self.q4_rows.len == T) or self.verifyChain(T, 2)) self.chainLiveNext(x) else null;
         const signal = self.slotEarlyHc(T);
         if (wait == null and !signal) return false;
         const push = DmmvChainPush{
