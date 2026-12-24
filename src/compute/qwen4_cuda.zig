@@ -21,6 +21,7 @@ const gguf = @import("../model/gguf.zig");
 const loader = @import("../model/loader_cuda.zig");
 const qwen4 = @import("../model/qwen4.zig");
 const host_parallel = @import("host_parallel.zig");
+const kv_storage = @import("kv_storage.zig");
 const host_io = @import("host_io");
 const build_options = @import("build_options");
 const is_rocm = std.mem.eql(u8, build_options.backend, "rocm");
@@ -71,6 +72,7 @@ const QsaScoreLanesPush = extern struct { t0: u32, base: u32, heads: u32, stride
 const QsaTileListPush = extern struct { T: u32, base: u32, kpool: u32, n_top: u32, words: u32, stride: u32, use_mask: u32 };
 const QsaAttnPush = extern struct { T: u32, base: u32, heads: u32, kv_heads: u32, stride: u32, scale: u32, sink: u32 };
 const QsaStagePush = extern struct { blocks: u32, kv_heads: u32 };
+const QsaFarPush = extern struct { stride: u32, first: u32, words: u32, cap: u32 };
 const QsaSelectPush = extern struct { t0: u32, base: u32, kpool: u32, n_top: u32, stride: u32, words: u32, with_list: u32, list_stride: u32 };
 const QkvSelectPush = extern struct { K: u32, rows: [3]u32, select: u32, sel: QsaSelectPush };
 const QsaSelectSplitPush = extern struct { t0: u32, base: u32, kpool: u32, n_top: u32, words: u32, list_stride: u32, slice_words: u32, ws_stride: u32, stride: u32, pass: u32 };
@@ -220,6 +222,13 @@ const Pipes = struct {
     /// the steps none of their tokens sees (skip); see qsa_attn.
     qsa_attention_pipe: CudaPipeline,
     qsa_attention_skip: CudaPipeline,
+    /// Staging of a split cache's system-memory blocks, and qsa_attention_skip
+    /// reading them from it (see State.farDispatch).
+    qsa_far_mark: CudaPipeline,
+    qsa_far_slots: CudaPipeline,
+    qsa_far_copy: CudaPipeline,
+    qsa_far_entries: CudaPipeline,
+    qsa_attention_far: CudaPipeline,
     qsa_stage_kv: CudaPipeline,
 };
 
@@ -272,10 +281,14 @@ pub const Qsa = struct {
     k: CudaBuffer = no_buffer,
     /// Selected blocks per token of a chunk, `words` per token.
     mask: CudaBuffer = no_buffer,
-    /// Blocks each 16-token tile of a chunk attends to, `max_blocks` per tile
-    /// (see qwen4_qsa_tile_list), and their counts.
+    /// Blocks each 16-token tile of a chunk attends to, `tile_stride` entries
+    /// per tile (see qwen4_qsa_tile_list), and their counts.
     tile_list: CudaBuffer = no_buffer,
     tile_count: CudaBuffer = no_buffer,
+    /// Most blocks a tile lists. A token sees at most n_top blocks and its
+    /// incomplete tail, so 16 of them see 16 (n_top + 1), whatever the
+    /// context. A layer without the indexer attends to every block.
+    tile_stride: u32,
     /// Whether qwen4_qsa_attention reads the layer's cache itself, converting
     /// to F16 as qwen4_qsa_stage_kv does (ZINC_QSA_DIRECT_KV=0 stages it), so
     /// no staging copy of the whole context is made or held.
@@ -285,6 +298,17 @@ pub const Qsa = struct {
     /// transposed per block.
     stage_k: CudaBuffer = no_buffer,
     stage_v: CudaBuffer = no_buffer,
+    /// First block whose keys and values lie in system memory, when the
+    /// cache is split (ForwardCuda's kv_device_tokens); max_blocks otherwise.
+    far_first: u32,
+    /// Device slots for blocks past the split, which a prompt chunk's
+    /// attention reads instead of the cache (farDispatch): their keys and
+    /// values, and the marks, numbers and block list that fill them. 0 reads
+    /// every such block over the bus, as often as the chunk's tiles list it.
+    far_slots: u32 = 0,
+    far_k: CudaBuffer = no_buffer,
+    far_v: CudaBuffer = no_buffer,
+    far_ws: CudaBuffer = no_buffer,
     /// Values per cache position (kv_heads * head_dim).
     kv_dim: u32 = 0,
     /// Block scores of up to `score_rows` tokens.
@@ -317,6 +341,10 @@ pub const Qsa = struct {
     /// the most workgroups a row is split over.
     const split_slice_blocks: u32 = 2048;
     const split_max_slices: u32 = 32;
+    /// Default `far_slots`: 72 MiB for Qwen4's 4,608-byte blocks.
+    const default_far_slots: u32 = 16384;
+    /// An entry's upper 16 bits hold a slot plus one.
+    const max_far_slots: u32 = 65535;
 
     /// Workgroups to split the selection of `rows` list rows over, the last
     /// of which has `blocks` blocks, and the mask words each scans; null for
@@ -343,6 +371,11 @@ pub const Qsa = struct {
     /// Most keys a selecting token attends to: its blocks and its tail.
     pub fn maxKeys(self: *const Qsa) u32 {
         return self.n_top * self.kpool + self.kpool - 1;
+    }
+
+    /// Words with one bit for each block past the split.
+    fn farWords(self: *const Qsa) u32 {
+        return ceilDiv(self.max_blocks - self.far_first, 32);
     }
 
     /// Words per token in `list`: the key count, then up to maxKeys keys.
@@ -640,6 +673,11 @@ pub const State = struct {
             .qsa_attention = try guard.createPipeline(src, if (!qsa_direct) "qwen4_qsa_attention" else if (kv_q8) "qwen4_qsa_attention_q8kv" else "qwen4_qsa_attention_f32kv"),
             .qsa_attention_pipe = try guard.createPipeline(src, if (!qsa_direct) "qwen4_qsa_attention_pipe" else if (kv_q8) "qwen4_qsa_attention_q8kv_pipe" else "qwen4_qsa_attention_f32kv_pipe"),
             .qsa_attention_skip = try guard.createPipeline(src, if (!qsa_direct) "qwen4_qsa_attention_skip" else if (kv_q8) "qwen4_qsa_attention_q8kv_skip" else "qwen4_qsa_attention_f32kv_skip"),
+            .qsa_far_mark = try guard.createPipeline(src, "qwen4_qsa_far_mark"),
+            .qsa_far_slots = try guard.createPipeline(src, "qwen4_qsa_far_slots"),
+            .qsa_far_copy = try guard.createPipeline(src, "qwen4_qsa_far_copy"),
+            .qsa_far_entries = try guard.createPipeline(src, "qwen4_qsa_far_entries"),
+            .qsa_attention_far = try guard.createPipeline(src, "qwen4_qsa_attention_q8kv_far"),
             .qsa_stage_kv = try guard.createPipeline(src, if (kv_q8) "qwen4_qsa_stage_kv_q8kv" else "qwen4_qsa_stage_kv"),
         };
         const all_layers = model.config.n_layers + model.config.n_nextn_layers;
@@ -764,9 +802,14 @@ pub const State = struct {
         const layers = try guard.alloc(?QsaLayer, all_layers);
         @memset(layers, null);
         var count: u32 = 0;
+        var every_block = false; // a layer attends to every block
         for (0..all_layers) |li| {
             const L: u32 = @intCast(li);
-            if (qwen4.Layout.compressRatio(model.layerMetadata(L), L) == 0 or model.getLayer(L, "attn_q.weight") == null) continue;
+            if (model.getLayer(L, "attn_q.weight") == null) continue;
+            if (qwen4.Layout.compressRatio(model.layerMetadata(L), L) == 0) {
+                every_block = true;
+                continue;
+            }
             const q_proj = try layerTensor(model, L, "indexer.q_proj.weight");
             const k_proj = try layerTensor(model, L, "indexer.k_proj.weight");
             const q_norm = try layerTensor(model, L, "indexer.q_norm.weight");
@@ -819,6 +862,8 @@ pub const State = struct {
             .n_top = n_top,
             .max_blocks = max_blocks,
             .words = ceilDiv(max_blocks, 32),
+            .tile_stride = if (every_block) max_blocks else @min(max_blocks, 16 * (n_top + 1)),
+            .far_first = max_blocks,
             .ring = ring,
             .ring_wraps = ring < max_ctx,
             .layers = layers,
@@ -832,6 +877,57 @@ pub const State = struct {
             .kv_dim = model.config.n_kv_heads * model.config.head_dim,
             .list = try guard.createBuffer(@as(usize, Qsa.list_rows) * (1 + @as(usize, n_top) * kpool + kpool - 1) * @sizeOf(u32)),
         };
+    }
+
+    /// Keep device slots for the blocks past the first `device_tokens` cache
+    /// positions, which lie in system memory (ForwardCuda splits the cache).
+    /// ZINC_QSA_FAR_SLOTS sets how many; 0 reads them over the bus. Call once,
+    /// while the owner initializes.
+    pub fn stageFar(self: *State, guard: anytype, allocator: std.mem.Allocator, device_tokens: u32) !void {
+        const qsa = if (self.qsa) |*q| q else return;
+        qsa.far_first = device_tokens / qsa.kpool;
+        // qwen4_qsa_far_copy moves blocks of four keys of two 256-wide heads.
+        if (!sparseAttentionFits(qsa) or !qsa.direct or qsa.far_first >= qsa.max_blocks or qsa.kpool != 4 or qsa.kv_dim != 512) return;
+        const wanted = if (host_io.getenv("ZINC_QSA_FAR_SLOTS")) |v| std.fmt.parseInt(u32, v, 10) catch Qsa.default_far_slots else Qsa.default_far_slots;
+        const slots = @min(wanted, Qsa.max_far_slots, qsa.max_blocks - qsa.far_first);
+        if (slots == 0) return;
+        const block_bytes = try kv_storage.Format.q8.bytes(qsa.kpool, qsa.kv_dim);
+        qsa.far_k = try guard.createBuffer(slots * block_bytes);
+        qsa.far_v = try guard.createBuffer(slots * block_bytes);
+        // The marks start, and each use leaves them, clear.
+        const zeros = try allocator.alloc(u32, 3 * @as(usize, qsa.farWords()) + 4 + slots);
+        defer allocator.free(zeros);
+        @memset(zeros, 0);
+        qsa.far_ws = try guard.createBuffer(zeros.len * @sizeOf(u32));
+        buffer.upload(guard.ctx, &qsa.far_ws, std.mem.sliceAsBytes(zeros));
+        qsa.far_slots = slots;
+        log.info("QSA: prompt chunks stage up to {d} key blocks past {d} tokens in device memory", .{ slots, device_tokens });
+    }
+
+    /// The most, and the sum over layers and chunks, of the blocks past the
+    /// split that prompt chunks attended to (ZINC_QSA_FAR_LOG). Waits for the
+    /// device.
+    pub fn farBlocks(self: *const State, ctx: ?*shim.CudaCtx) ?[2]u32 {
+        const qsa = if (self.qsa) |*q| q else return null;
+        if (qsa.far_slots == 0) return null;
+        const at = 3 * @as(usize, qsa.farWords()) + 2;
+        var out: [2]u32 = undefined;
+        var view = buffer.aliasBuffer(&qsa.far_ws, at * @sizeOf(u32), @sizeOf(@TypeOf(out))) catch return null;
+        defer buffer.freeBuffer(&view);
+        buffer.download(ctx, &view, std.mem.asBytes(&out));
+        return out;
+    }
+
+    /// Record the launches that copy the system-memory blocks the chunk's
+    /// `tiles` list to device slots and point the entries there.
+    fn farDispatch(self: *const State, cmd: *command.CudaCommand, k: *const CudaBuffer, v: *const CudaBuffer, tiles: u32) void {
+        const qsa = &self.qsa.?;
+        const push = QsaFarPush{ .stride = qsa.tile_stride, .first = qsa.far_first, .words = qsa.farWords(), .cap = qsa.far_slots };
+        const size = @sizeOf(QsaFarPush);
+        cmd.dispatch(&self.pipes.qsa_far_mark, .{ tiles, 1, 1 }, .{ 256, 1, 1 }, &.{ &qsa.tile_list, &qsa.tile_count, &qsa.far_ws }, &push, size, 0);
+        cmd.dispatch(&self.pipes.qsa_far_slots, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &.{&qsa.far_ws}, &push, size, 0);
+        cmd.dispatch(&self.pipes.qsa_far_copy, .{ @min(qsa.far_slots, 64), 1, 1 }, .{ 256, 1, 1 }, &.{ &qsa.far_ws, k, v, &qsa.far_k, &qsa.far_v }, &push, size, 0);
+        cmd.dispatch(&self.pipes.qsa_far_entries, .{ tiles, 1, 1 }, .{ 256, 1, 1 }, &.{ &qsa.tile_list, &qsa.tile_count, &qsa.far_ws }, &push, size, 0);
     }
 
     /// Size the QSA token scratch for chunks of `T` tokens. Grows only; the
@@ -1124,7 +1220,7 @@ pub const State = struct {
         // qwen4_qsa_tile_list). The attention reads a step's 8 entries at
         // once, up to 7 past the last tile's count (zinc_qsa_entries): 8
         // entries of slack.
-        var list = try buffer.createBuffer(ctx, (tiles * qsa.max_blocks + 8) * 2 * @sizeOf(u32));
+        var list = try buffer.createBuffer(ctx, (tiles * qsa.tile_stride + 8) * 2 * @sizeOf(u32));
         errdefer buffer.freeBuffer(&list);
         qsa.tile_count = try buffer.createBuffer(ctx, tiles * @sizeOf(u32));
         qsa.tile_list = list;
@@ -1145,17 +1241,24 @@ pub const State = struct {
         if (shape.head_dim != 256 or shape.n_kv_head == 0 or shape.n_head != 8 * shape.n_kv_head) return false;
         // Attention (and staging) read whole blocks, which must lie inside the cache.
         if ((!qsa.direct and qsa.stage_k.handle == null) or qsa.kv_dim != shape.n_kv_head * shape.head_dim or base + T > qsa.max_blocks * qsa.kpool) return false;
+        // Without a selection a tile lists every block.
+        if (!masked and ceilDiv(base + T, qsa.kpool) > qsa.tile_stride) return false;
         const tiles = ceilDiv(T, 16);
         if (!qsa.direct) {
             const sp = QsaStagePush{ .blocks = ceilDiv(base + T, qsa.kpool), .kv_heads = shape.n_kv_head };
             cmd.dispatch(&self.pipes.qsa_stage_kv, .{ ceilDiv(sp.blocks * sp.kv_heads * 128, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ k, v, &qsa.stage_k, &qsa.stage_v }, &sp, @sizeOf(QsaStagePush), 0);
         }
-        const lp = QsaTileListPush{ .T = T, .base = base, .kpool = qsa.kpool, .n_top = qsa.n_top, .words = qsa.words, .stride = qsa.max_blocks, .use_mask = @intFromBool(masked) };
+        const lp = QsaTileListPush{ .T = T, .base = base, .kpool = qsa.kpool, .n_top = qsa.n_top, .words = qsa.words, .stride = qsa.tile_stride, .use_mask = @intFromBool(masked) };
         // The order matters only where a selection makes the tokens' blocks differ.
         const own = self.qsa_own_order and self.qsa_attn == .skip and masked and (base + T) / qsa.kpool > qsa.n_top;
         const list_pipe = if (own) &self.pipes.qsa_tile_list_quarters else if (self.qsa_tile_words) &self.pipes.qsa_tile_list_words else &self.pipes.qsa_tile_list;
         cmd.dispatch(list_pipe, .{ tiles, 1, 1 }, .{ 256, 1, 1 }, &.{ &qsa.mask, &qsa.tile_list, &qsa.tile_count }, &lp, @sizeOf(QsaTileListPush), 0);
-        const ap = QsaAttnPush{ .T = T, .base = base, .heads = shape.n_head, .kv_heads = shape.n_kv_head, .stride = qsa.max_blocks, .scale = shape.scale_bits, .sink = shape.sink_offset };
+        const ap = QsaAttnPush{ .T = T, .base = base, .heads = shape.n_head, .kv_heads = shape.n_kv_head, .stride = qsa.tile_stride, .scale = shape.scale_bits, .sink = shape.sink_offset };
+        if (qsa.far_slots > 0 and self.qsa_attn == .skip and ceilDiv(base + T, qsa.kpool) > qsa.far_first) {
+            self.farDispatch(cmd, k, v, tiles);
+            cmd.dispatch(&self.pipes.qsa_attention_far, .{ tiles, shape.n_kv_head, 1 }, .{ 256, 1, 1 }, &.{ q, k, v, &qsa.far_k, &qsa.far_v, &qsa.tile_list, &qsa.tile_count, sinks, out }, &ap, @sizeOf(QsaAttnPush), 0);
+            return true;
+        }
         const kv: [2]*const CudaBuffer = if (qsa.direct) .{ k, v } else .{ &qsa.stage_k, &qsa.stage_v };
         const attn_pipe = switch (self.qsa_attn) {
             .plain => &self.pipes.qsa_attention,

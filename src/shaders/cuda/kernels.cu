@@ -22835,7 +22835,8 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_select_mask(const fl
 //
 // qwen4_qsa_tile_list writes, for tile i, the entries list[i * stride ..] =
 // (block, bits) for each such block in order, bits marking the tile's tokens
-// that see it, and counts[i] = their number. Blocks are kpool keys. An entry is
+// that see it, and counts[i] = their number, at most stride (with a selection,
+// 16 tokens' n_top blocks and tails). Blocks are kpool keys. An entry is
 // two words (uint2), so the block index has 32 bits: a context past 262,144
 // tokens has more than 2^16 blocks.
 // grid = (ceil(T / 16)), block = 256.
@@ -23105,6 +23106,23 @@ template <typename Kv> struct ZincQsaDirect {
         return (zinc_qsa_h8){ k0.x, k1.x, k2.x, k3.x, k0.y, k1.y, k2.y, k3.y };
     }
 };
+// A Q8 cache split between device and system memory. A block that
+// qwen4_qsa_far_copy brought into a device slot is read there (fk, fv), any
+// other from the cache itself. `slot` is the upper half of its list entry's
+// token bits: the slot plus one, or 0 for none.
+struct ZincQsaFar {
+    ZincQsaDirect<ZincKvQ8> cache, copy;
+    __device__ __forceinline__ zinc_qsa_h8 key8(size_t kp, size_t kv_stride, unsigned kvh, unsigned d0, unsigned slot) const {
+        const ZincQsaDirect<ZincKvQ8> from = { slot ? copy.k : cache.k, 0 };
+        return from.key8(slot ? (size_t)(slot - 1u) * 4u + (kp & 3u) : kp, kv_stride, kvh, d0);
+    }
+    __device__ __forceinline__ zinc_qsa_h8 value8(size_t blk, unsigned kv_heads, unsigned kvh, unsigned dp, size_t kv_stride, unsigned slot) const {
+        const ZincQsaDirect<ZincKvQ8> from = { 0, slot ? copy.v : cache.v };
+        return from.value8(slot ? (size_t)(slot - 1u) : blk, kv_heads, kvh, dp, kv_stride);
+    }
+};
+template <typename Src> struct ZincQsaIsFar { static constexpr bool value = false; };
+template <> struct ZincQsaIsFar<ZincQsaFar> { static constexpr bool value = true; };
 // A QSA attention step's eight tile-list entries, the same for the whole
 // block: sixteen consecutive words at a uniform address, scalar loads. The
 // caller zeroes those past count (no block) when it uses them, a step later;
@@ -23145,6 +23163,8 @@ __device__ __forceinline__ void zinc_qsa_attention(
     __shared__ uint2 ent[PIPE ? 1u : 8u];
     static_assert(TPW == 16u || (PIPE && (TPW == 2u || TPW == 4u || TPW == 8u)), "TPW");
     constexpr unsigned HPW = 16u / TPW, WPG = TPW / 2u; // heads a wave, waves a token group
+    constexpr bool FAR = ZincQsaIsFar<Src>::value; // entries carry device slots (ZincQsaFar)
+    static_assert(!FAR || PIPE, "FAR");
     const unsigned tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5;
     const unsigned qc = lane & 15u, hh = lane >> 4;
     const unsigned grp = wave / WPG, tc = grp * TPW + qc % TPW; // tc == qc for TPW 16
@@ -23180,12 +23200,16 @@ __device__ __forceinline__ void zinc_qsa_attention(
     unsigned nb[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u }, nt[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
     if (PIPE && count != 0u) zinc_qsa_entries(tl, 0u, nb, nt);
     for (unsigned c = 0; c < count; c += 8u) {
-        unsigned eb[8], et[8];
+        unsigned eb[8], et[8], es[FAR ? 8u : 1u];
         if constexpr (PIPE) {
 #pragma unroll
             for (unsigned k = 0; k < 8u; ++k) {
                 eb[k] = c + k < count ? nb[k] : 0u;
                 et[k] = c + k < count ? nt[k] : 0u;
+                if constexpr (FAR) {
+                    es[k] = et[k] >> 16;
+                    et[k] &= 0xFFFFu;
+                }
             }
             __syncthreads(); // the previous step's readers are done
             if (c + 8u < count) zinc_qsa_entries(tl, c + 8u, nb, nt);
@@ -23211,7 +23235,9 @@ __device__ __forceinline__ void zinc_qsa_attention(
             if constexpr (PIPE) {
                 // kp lies in the cache either way: a padding entry is block 0,
                 // and whole blocks lie in the cache (sparseAttention).
-                const h8 y = src.key8(kp, kv_stride, kvh, part * 8u);
+                h8 y;
+                if constexpr (FAR) y = src.key8(kp, kv_stride, kvh, part * 8u, upper ? es[2u * j + 1u] : es[2u * j]);
+                else y = src.key8(kp, kv_stride, kvh, part * 8u);
                 x = use ? y : (h8){};
             } else if (use) {
                 x = src.key8(kp, kv_stride, kvh, part * 8u);
@@ -23230,7 +23256,8 @@ __device__ __forceinline__ void zinc_qsa_attention(
 #pragma unroll
                 for (unsigned s = 0; s < 2u; ++s) {
                     const unsigned blk = upper ? eb[4u * j + 2u + s] : eb[4u * j + s]; // entry 2 g + s
-                    vy[j][s] = src.value8(blk, pc.kv_heads, kvh, (tid + 256u * j) & 127u, kv_stride);
+                    if constexpr (FAR) vy[j][s] = src.value8(blk, pc.kv_heads, kvh, (tid + 256u * j) & 127u, kv_stride, upper ? es[4u * j + 2u + s] : es[4u * j + s]);
+                    else vy[j][s] = src.value8(blk, pc.kv_heads, kvh, (tid + 256u * j) & 127u, kv_stride);
                 }
 #pragma unroll
             for (unsigned j = 0; j < 2u; ++j) {
@@ -23401,6 +23428,112 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_attention_q8kv_skip(
     float* __restrict__ out, QsaAttnPush pc) {
     zinc_qsa_attention<true, 2u>(q, ZincQsaDirect<ZincKvQ8>{ k, v }, list, counts, sinks, out, pc);
 }
+
+// ---- A Q8 cache split between device and system memory ----------------------
+// Past the split (block `first`), every read of a cached block crosses the
+// bus, at about a tenth of device memory's rate, and a prompt chunk's tiles
+// attend to many of the same blocks. Four launches between the tile lists and
+// the attention bring each such block over once:
+//   qwen4_qsa_far_mark     sets the bit of every listed block from `first` on
+//   qwen4_qsa_far_slots    numbers the set bits in order, lists their blocks
+//                          and clears them for the next layer
+//   qwen4_qsa_far_copy     copies the first `cap` listed blocks' keys and
+//                          values to device slots
+//   qwen4_qsa_far_entries  puts slot + 1 in the upper half of a listed block's
+//                          token bits (0: no slot, read over the bus)
+// The attention's arithmetic, its order and its visibility tests, which use
+// the block's own number, are qwen4_qsa_attention_q8kv_skip's, so where a
+// block is read from changes no result.
+// ws holds words set bits, their copy and each word's first slot, then
+// {copied, listed, most listed, sum of listed}, then the listed blocks.
+struct QsaFarPush { unsigned stride, first, words, cap; };
+// grid = (tiles), block = 256.
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_far_mark(const unsigned* __restrict__ list, const unsigned* __restrict__ counts,
+                                                                     unsigned* __restrict__ ws, QsaFarPush pc) {
+    const uint2* tl = (const uint2*)list + (size_t)blockIdx.x * pc.stride;
+    const unsigned n = counts[blockIdx.x];
+    for (unsigned i = threadIdx.x; i < n; i += 256u) {
+        const unsigned b = tl[i].x;
+        if (b < pc.first) continue;
+        const unsigned j = b - pc.first, bit = 1u << (j & 31u);
+        // Tiles share most blocks; an old word only repeats the atomic.
+        if ((ws[j >> 5] & bit) == 0u) atomicOr(&ws[j >> 5], bit);
+    }
+}
+// grid = (1), block = 256.
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_far_slots(unsigned* ws, QsaFarPush pc) {
+    __shared__ unsigned scan[256];
+    const unsigned tid = threadIdx.x;
+    unsigned* marks = ws + pc.words;
+    unsigned* rank = marks + pc.words;
+    unsigned* state = rank + pc.words;
+    unsigned* blocks = state + 4u;
+    const unsigned per = (pc.words + 255u) >> 8, w0 = min(pc.words, tid * per), w1 = min(pc.words, w0 + per);
+    unsigned n = 0u;
+    for (unsigned w = w0; w < w1; ++w) n += __popc(ws[w]);
+    unsigned total;
+    unsigned at = zinc_qsa_scan(n, scan, total);
+    for (unsigned w = w0; w < w1; ++w) {
+        unsigned m = ws[w];
+        marks[w] = m;
+        rank[w] = at;
+        ws[w] = 0u;
+        while (m != 0u) {
+            const unsigned b = __ffs(m) - 1u;
+            m &= m - 1u;
+            if (at < pc.cap) blocks[at] = pc.first + w * 32u + b;
+            ++at;
+        }
+    }
+    if (tid == 0u) {
+        state[0] = min(total, pc.cap);
+        state[1] = total;
+        state[2] = max(state[2], total);
+        state[3] += total;
+    }
+}
+// Four keys of two 256-wide heads: 2,304 bytes of keys, and as many of values.
+// Each wave takes every (8 grid)-th of these pieces and issues a piece's loads
+// together, since each round trip crosses the bus. grid = (min(cap, 64)), block = 256.
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_far_copy(const unsigned* __restrict__ ws, const uint2* __restrict__ k, const uint2* __restrict__ v,
+                                                                     uint2* __restrict__ fk, uint2* __restrict__ fv, QsaFarPush pc) {
+    constexpr unsigned piece = 4u * 2u * 8u * sizeof(ZincKvQ8) / sizeof(uint2), steps = piece / 32u;
+    static_assert(piece == 288u && steps * 32u == piece, "a block's keys split evenly over a wave");
+    const unsigned* state = ws + 3u * pc.words;
+    const unsigned* blocks = state + 4u;
+    const unsigned waves = gridDim.x * 8u, lane = threadIdx.x & 31u, n = 2u * state[0];
+    for (unsigned i = blockIdx.x * 8u + (threadIdx.x >> 5); i < n; i += waves) {
+        const uint2* from = ((i & 1u) ? v : k) + (size_t)blocks[i >> 1] * piece + lane;
+        uint2* to = ((i & 1u) ? fv : fk) + (size_t)(i >> 1) * piece + lane;
+        uint2 t[steps];
+#pragma unroll
+        for (unsigned c = 0; c < steps; ++c) t[c] = from[32u * c];
+#pragma unroll
+        for (unsigned c = 0; c < steps; ++c) to[32u * c] = t[c];
+    }
+}
+// grid = (tiles), block = 256.
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_far_entries(unsigned* __restrict__ list, const unsigned* __restrict__ counts,
+                                                                        const unsigned* __restrict__ ws, QsaFarPush pc) {
+    const unsigned* marks = ws + pc.words;
+    const unsigned* rank = marks + pc.words;
+    uint2* tl = (uint2*)list + (size_t)blockIdx.x * pc.stride;
+    const unsigned n = counts[blockIdx.x];
+    for (unsigned i = threadIdx.x; i < n; i += 256u) {
+        const uint2 e = tl[i];
+        if (e.x < pc.first) continue;
+        const unsigned j = e.x - pc.first;
+        const unsigned slot = rank[j >> 5] + __popc(marks[j >> 5] & ((1u << (j & 31u)) - 1u));
+        if (slot < pc.cap) tl[i].y = e.y | ((slot + 1u) << 16);
+    }
+}
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_attention_q8kv_far(
+    const float* __restrict__ q, const ZincKvQ8* __restrict__ k, const ZincKvQ8* __restrict__ v,
+    const ZincKvQ8* __restrict__ fk, const ZincKvQ8* __restrict__ fv,
+    const unsigned* __restrict__ list, const unsigned* __restrict__ counts, const float* __restrict__ sinks,
+    float* __restrict__ out, QsaAttnPush pc) {
+    zinc_qsa_attention<true, 2u>(q, ZincQsaFar{ { k, v }, { fk, fv } }, list, counts, sinks, out, pc);
+}
 #elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
 extern "C" __global__ void qwen4_qsa_attention() {}
 extern "C" __global__ void qwen4_qsa_attention_pipe() {}
@@ -23409,6 +23542,11 @@ extern "C" __global__ void qwen4_qsa_attention_q8kv_pipe() {}
 extern "C" __global__ void qwen4_qsa_attention_skip() {}
 extern "C" __global__ void qwen4_qsa_attention_f32kv_skip() {}
 extern "C" __global__ void qwen4_qsa_attention_q8kv_skip() {}
+extern "C" __global__ void qwen4_qsa_far_mark() {}
+extern "C" __global__ void qwen4_qsa_far_slots() {}
+extern "C" __global__ void qwen4_qsa_far_copy() {}
+extern "C" __global__ void qwen4_qsa_far_entries() {}
+extern "C" __global__ void qwen4_qsa_attention_q8kv_far() {}
 extern "C" __global__ void qwen4_qsa_attention_f32kv() {}
 extern "C" __global__ void qwen4_qsa_attention_q8kv() {}
 #endif

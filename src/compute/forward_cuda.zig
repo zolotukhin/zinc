@@ -3292,6 +3292,7 @@ pub const ForwardCuda = struct {
 
         if (model.config.architecture == .qwen4) {
             self.q4 = try qwen4_cuda.State.init(allocator, &init_guard, model, src.ptr, max_ctx, kv_format == .q8);
+            if (kv_device_tokens < max_ctx) try self.q4.?.stageFar(&init_guard, allocator, kv_device_tokens);
             if (self.q4.?.ple) |*p| try zeroBuffer(allocator, ctx, &p.conv_state, p.conv_state_len);
             if (envFlag("ZINC_ROUTER_BF16", true)) try self.initRouter16();
             if (self.q4.?.qsa != null) {
@@ -4704,6 +4705,8 @@ pub const ForwardCuda = struct {
             }
             start = end;
         }
+        if (envFlag("ZINC_QSA_FAR_LOG", false)) if (self.q4) |*state| if (state.farBlocks(self.ctx)) |blocks|
+            log.info("QSA: a chunk's layer attended to up to {d} blocks past the split, {d} over all", .{ blocks[0], blocks[1] });
         return next;
     }
 
