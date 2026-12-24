@@ -34,13 +34,18 @@ struct CudaCtx {
     LtState* lt; // tuned hipBLASLt GEMMs (rocm_hgemm_tuned), NULL when off
 };
 
-// The parts of a cuda_create_buffer_split range: device memory, then system
-// memory. `mapped` counts the parts mapped so far, in that order.
+// One piece of memory behind a cuda_create_buffer_split range.
 typedef struct {
-    size_t range;
-    size_t bytes[2];
-    hipMemGenericAllocationHandle_t handle[2];
-    int created, mapped;
+    size_t at, bytes;
+    hipMemGenericAllocationHandle_t handle;
+} SplitPart;
+
+// A cuda_create_buffer_split range: device memory, then the pieces of system
+// memory cuda_grow_buffer_split added, in address order without gaps.
+typedef struct {
+    size_t range, granule, backed; // bytes reserved, the allocation granule, bytes with memory behind them
+    SplitPart* part;
+    int count;
 } SplitParts;
 
 struct CudaBuf {
@@ -253,35 +258,76 @@ static void free_split(CudaBuf* buf) {
     SplitParts* parts = buf->split;
     if (!parts) return;
     char* base = (char*)buf->dptr;
-    for (int i = 0; i < parts->mapped; i++) hipMemUnmap(base + (i ? parts->bytes[0] : 0), parts->bytes[i]);
-    for (int i = 0; i < parts->created; i++) hipMemRelease(parts->handle[i]);
+    for (int i = 0; i < parts->count; i++) {
+        hipMemUnmap(base + parts->part[i].at, parts->part[i].bytes);
+        hipMemRelease(parts->part[i].handle);
+    }
     if (base) hipMemAddressFree(base, parts->range);
+    free(parts->part);
     free(parts);
     buf->split = NULL;
     buf->dptr = NULL;
 }
 
+static hipMemAllocationProp split_prop(const CudaCtx* ctx, int system) {
+    hipMemAllocationProp prop;
+    memset(&prop, 0, sizeof prop);
+    prop.type = hipMemAllocationTypePinned;
+    prop.location.type = system ? hipMemLocationTypeHost : hipMemLocationTypeDevice;
+    prop.location.id = system ? 0 : ctx->device;
+    return prop;
+}
+
+// Put `bytes` (whole granules) of device or system memory behind the first
+// addresses of the range that have none.
+static int split_back(CudaCtx* ctx, CudaBuf* buf, size_t bytes, int system) {
+    SplitParts* parts = buf->split;
+    SplitPart* grown = (SplitPart*)realloc(parts->part, (size_t)(parts->count + 1) * sizeof *grown);
+    if (!grown) {
+        set_err("split_back", "out of memory");
+        return 0;
+    }
+    parts->part = grown;
+    SplitPart* part = &grown[parts->count];
+    part->at = parts->backed;
+    part->bytes = bytes;
+    char* at = (char*)buf->dptr + part->at;
+    const hipMemAllocationProp prop = split_prop(ctx, system);
+    if (!hip_ok(hipMemCreate(&part->handle, bytes, &prop, 0), system ? "hipMemCreate(system memory)" : "hipMemCreate(device memory)")) return 0;
+    if (!hip_ok(hipMemMap(at, bytes, 0, part->handle, 0), "hipMemMap")) {
+        hipMemRelease(part->handle);
+        return 0;
+    }
+    hipMemAccessDesc access;
+    memset(&access, 0, sizeof access);
+    access.location = split_prop(ctx, 0).location; // the device reaches both kinds
+    access.flags = hipMemAccessFlagsProtReadWrite;
+    if (!hip_ok(hipMemSetAccess(at, bytes, &access, 1), "hipMemSetAccess")) {
+        hipMemUnmap(at, bytes);
+        hipMemRelease(part->handle);
+        return 0;
+    }
+    parts->count++;
+    parts->backed += bytes;
+    return 1;
+}
+
 CudaBuf* cuda_create_buffer_split(CudaCtx* ctx, size_t size, size_t device_bytes) {
     if (!ctx || !hip_ok(hipSetDevice(ctx->device), "hipSetDevice")) return NULL;
-    hipMemAllocationProp prop[2];
-    memset(prop, 0, sizeof prop);
     size_t granule = 0;
-    for (int i = 0; i < 2; i++) {
-        prop[i].type = hipMemAllocationTypePinned;
-        prop[i].location.type = i ? hipMemLocationTypeHost : hipMemLocationTypeDevice;
-        prop[i].location.id = i ? 0 : ctx->device;
+    for (int system = 0; system < 2; system++) {
+        const hipMemAllocationProp prop = split_prop(ctx, system);
         size_t g = 0;
-        if (!hip_ok(hipMemGetAllocationGranularity(&g, &prop[i], hipMemAllocationGranularityRecommended), "hipMemGetAllocationGranularity")) return NULL;
+        if (!hip_ok(hipMemGetAllocationGranularity(&g, &prop, hipMemAllocationGranularityRecommended), "hipMemGetAllocationGranularity")) return NULL;
         if (g > granule) granule = g;
     }
-    // Both parts are whole granules, and neither may be empty: a buffer that
-    // is all device memory is cuda_create_buffer's.
-    const size_t first = granule ? device_bytes / granule * granule : 0;
-    const size_t range = granule ? (size + granule - 1) / granule * granule : 0;
-    if (!first || first >= range) {
-        set_err("cuda_create_buffer_split", "a part is smaller than the allocation granule");
+    // Every part is whole granules.
+    if (!granule || !device_bytes || device_bytes > size) {
+        set_err("cuda_create_buffer_split", "no device memory asked for, or more than the buffer holds");
         return NULL;
     }
+    const size_t first = (device_bytes + granule - 1) / granule * granule;
+    const size_t range = (size + granule - 1) / granule * granule;
     CudaBuf* buf = (CudaBuf*)calloc(1, sizeof *buf);
     if (buf) buf->split = (SplitParts*)calloc(1, sizeof *buf->split);
     if (!buf || !buf->split) {
@@ -289,30 +335,23 @@ CudaBuf* cuda_create_buffer_split(CudaCtx* ctx, size_t size, size_t device_bytes
         set_err("cuda_create_buffer_split", "out of memory");
         return NULL;
     }
-    SplitParts* parts = buf->split;
-    parts->range = range;
-    parts->bytes[0] = first;
-    parts->bytes[1] = range - first;
-    hipMemAccessDesc access;
-    memset(&access, 0, sizeof access);
-    access.location = prop[0].location; // the device reaches both parts
-    access.flags = hipMemAccessFlagsProtReadWrite;
-    int ok = hip_ok(hipMemAddressReserve(&buf->dptr, range, 0, NULL, 0), "hipMemAddressReserve");
-    for (int i = 0; ok && i < 2; i++) {
-        void* at = (char*)buf->dptr + (i ? first : 0);
-        ok = hip_ok(hipMemCreate(&parts->handle[i], parts->bytes[i], &prop[i], 0), i ? "hipMemCreate(system memory)" : "hipMemCreate(device memory)");
-        if (ok) parts->created++;
-        ok = ok && hip_ok(hipMemMap(at, parts->bytes[i], 0, parts->handle[i], 0), "hipMemMap");
-        if (ok) parts->mapped++;
-        ok = ok && hip_ok(hipMemSetAccess(at, parts->bytes[i], &access, 1), "hipMemSetAccess");
-    }
-    if (!ok) {
+    buf->split->range = range;
+    buf->split->granule = granule;
+    if (!hip_ok(hipMemAddressReserve(&buf->dptr, range, 0, NULL, 0), "hipMemAddressReserve") || !split_back(ctx, buf, first, 0)) {
         free_split(buf);
         free(buf);
         return NULL;
     }
     buf->size = size;
     return buf;
+}
+
+int cuda_grow_buffer_split(CudaCtx* ctx, CudaBuf* buf, size_t bytes) {
+    if (!ctx || !buf || !buf->split || !hip_ok(hipSetDevice(ctx->device), "hipSetDevice")) return 0;
+    const SplitParts* parts = buf->split;
+    size_t want = (bytes + parts->granule - 1) / parts->granule * parts->granule;
+    if (want > parts->range) want = parts->range;
+    return want <= parts->backed || split_back(ctx, buf, want - parts->backed, 1);
 }
 
 CudaBuf* cuda_create_buffer_staged(CudaCtx* ctx, size_t size, void** cpu_ptr) {

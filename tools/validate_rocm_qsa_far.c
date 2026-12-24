@@ -7,8 +7,9 @@
 //
 // A Qwen4 K/V cache split between device and system memory
 // (cuda_create_buffer_split) must give the results of one in device memory.
-// 1. Copies to, from and within a split buffer keep every byte, at the
-//    boundary too.
+// 1. A split buffer keeps what it holds while system memory is mapped behind
+//    more of it (cuda_grow_buffer_split), and copies to, from and within it
+//    keep every byte, at the boundary too.
 // 2. Prompt attention over the split cache gives the bytes it gives over a
 //    device copy of the same blocks: read over the bus
 //    (qwen4_qsa_attention_q8kv_skip), and with the blocks past the split
@@ -144,11 +145,21 @@ static void make_cache(unsigned tokens, unsigned device_tokens) {
     ks = cuda_create_buffer_split(ctx, cache_bytes(), first_byte());
     vs = cuda_create_buffer_split(ctx, cache_bytes(), first_byte());
     if (!ks || !vs) fail("split buffer");
-    put(ks, 0, kh, cache_bytes());
-    put(vs, 0, vh, cache_bytes());
+    // Fill each step's bytes as soon as they have memory: the device part, a
+    // third of the rest, then all of it, asking for the last step twice.
+    const size_t steps[] = {first_byte(), (first_byte() + (cache_bytes() - first_byte()) / 3) & ~(size_t)3, cache_bytes()};
+    for (unsigned i = 0; i < 3; i++) {
+        const size_t from = i ? steps[i - 1] : 0;
+        for (unsigned again = 0; i && again < 2; again++)
+            if (!cuda_grow_buffer_split(ctx, ks, steps[i]) || !cuda_grow_buffer_split(ctx, vs, steps[i])) fail("growing a split buffer");
+        put(ks, from, (char *)kh + from, steps[i] - from);
+        put(vs, from, (char *)vh + from, steps[i] - from);
+    }
     char *back = allocate(cache_bytes());
     get(ks, 0, back, cache_bytes());
     if (memcmp(back, kh, cache_bytes())) fail("split buffer: whole copy");
+    get(vs, 0, back, cache_bytes());
+    if (memcmp(back, vh, cache_bytes())) fail("split buffer: whole copy");
     // Ranges around the boundary, whatever the granule rounded it to.
     for (unsigned i = 0; i < 64; i++) {
         const size_t span = 4 * (1 + next() % (1u << 20)), at = (first_byte() - (4u << 20) + 4 * (size_t)(next() % (1u << 20))) & ~(size_t)3;
@@ -163,7 +174,7 @@ static void make_cache(unsigned tokens, unsigned device_tokens) {
     get(vs, 0, back, cache_bytes());
     if (memcmp(back, vh, cache_bytes())) fail("split buffer: bytes around a copy changed");
     free(back);
-    printf("PASS split buffers: %u positions, blocks from %u in system memory\n", positions, first);
+    printf("PASS split buffers: %u positions, blocks from %u in system memory, mapped in two steps\n", positions, first);
     cases++;
 }
 

@@ -1810,6 +1810,10 @@ pub const ForwardCuda = struct {
     model: *loader.Model,
     d: Derived,
     max_ctx: u32,
+    /// Context tokens whose K/V has memory behind it: `max_ctx`, except in a
+    /// split cache, which maps its system memory as a conversation reaches it
+    /// (backKv).
+    kv_backed: u32,
     kv_format: kv_storage.Format = .f32,
     /// A Q8 cache that also moves decode's weight kernels and the slot
     /// policies to the arithmetic its MTP verifier shares. Qwen4 keeps the
@@ -2898,6 +2902,7 @@ pub const ForwardCuda = struct {
             .model = model,
             .d = d,
             .max_ctx = max_ctx,
+            .kv_backed = kv_device_tokens,
             .kv_format = kv_format,
             .q8_kv_arith = q8_kv_arith,
             .long_q8 = kv_storage.hybridLongQ8(kv_format, model.config.architecture, max_ctx),
@@ -3126,7 +3131,7 @@ pub const ForwardCuda = struct {
                 inline for (.{ &self.kv_k[li], &self.kv_v[li] }) |cache| {
                     if (kv_device_tokens < max_ctx) {
                         const split = buffer.createBufferSplit(ctx, kv_bytes, kv_device_bytes) catch |err| {
-                            log.err("ROCm could not keep {d} context tokens' K/V in system memory; -c {d} needs none", .{ max_ctx - kv_device_tokens, kv_device_tokens });
+                            log.err("ROCm could not split the K/V of {d} context tokens between device and system memory; -c {d} needs no split", .{ max_ctx, kv_device_tokens });
                             return err;
                         };
                         cache.* = try init_guard.own(split);
@@ -4551,11 +4556,43 @@ pub const ForwardCuda = struct {
         if (shim.cuda_execution_failed(self.ctx) != 0) return error.GpuExecutionFailed;
     }
 
+    /// Put memory behind the K/V of the first `tokens` context tokens. Only a
+    /// split cache past its device part has anything to do: it maps pinned
+    /// system memory `kv_grow_tokens` at a time and keeps it until the engine
+    /// is freed.
+    /// @returns `error.KvCacheDoesNotFit`, with the reason logged, when the system has too little memory available. What was cached stays usable.
+    pub fn backKv(self: *ForwardCuda, tokens: u32) !void {
+        const reach = @min(tokens, self.max_ctx);
+        if (reach <= self.kv_backed) return;
+        const want = @min(self.max_ctx, std.mem.alignForward(u32, reach, kv_grow_tokens));
+        const bytes = try self.kv_format.bytes(want, self.d.kv_dim);
+        const more = bytes - try self.kv_format.bytes(self.kv_backed, self.d.kv_dim);
+        const mib = 1024 * 1024;
+        var total: u64 = 0;
+        for (self.layer_is_attn) |attn| total += if (attn) 2 * more else 0;
+        const reserve = native_memory_estimate.qwen4_split_host_reserve_bytes;
+        if (hostMemAvailable()) |available| if (total +| reserve > available) {
+            log.err("the K/V of context tokens {d} to {d} takes {d} MiB of system memory, which has {d} MiB available ({d} MiB of it stay free)", .{ self.kv_backed, want, total / mib, available / mib, reserve / mib });
+            return error.KvCacheDoesNotFit;
+        };
+        self.waitPending();
+        for (self.layer_is_attn, self.kv_k, self.kv_v) |attn, *k, *v| {
+            if (!attn) continue;
+            for ([2]*CudaBuffer{ k, v }) |cache| buffer.growBufferSplit(self.ctx, cache, bytes) catch {
+                log.err("ROCm could not map {d} MiB of system memory for the K/V of context tokens {d} to {d}", .{ total / mib, self.kv_backed, want });
+                return error.KvCacheDoesNotFit;
+            };
+        }
+        log.info("KV cache: {d} MiB of system memory now hold the K/V of context tokens {d} to {d}", .{ total / mib, self.kv_backed, want });
+        self.kv_backed = want;
+    }
+
     /// Run one greedy decode step for `token` at sequence position `pos`,
     /// returning the argmax token id. v0: embed → final rms_norm → LM head →
     /// argmax (layers are gated by `run_layers`).
     pub fn decodeStep(self: *ForwardCuda, token: u32, pos: u32, run_layers: bool) !u32 {
         const ctx = self.ctx;
+        try self.backKv(pos +| kv_step_rows);
         try self.settleSsmRollback();
 
         // EMBED. GPU path (Q4_K token_embd): stage the token id into the tiny pinned
@@ -4642,6 +4679,7 @@ pub const ForwardCuda = struct {
     /// (waitPending) so the ring is freed each token; bit-identical generation.
     pub fn prefillStep(self: *ForwardCuda, token: u32, pos: u32) !void {
         const ctx = self.ctx;
+        try self.backKv(pos +| kv_step_rows);
         try self.settleSsmRollback();
         self.model.dequantEmbeddingRow(token, self.host_embed);
         buffer.upload(ctx, &self.hidden, std.mem.sliceAsBytes(self.host_embed));
@@ -4656,6 +4694,7 @@ pub const ForwardCuda = struct {
 
     pub fn prefillBatched(self: *ForwardCuda, tokens: []const u32) !u32 {
         if (tokens.len == 0 or tokens.len > self.max_ctx) return error.InvalidPromptLength;
+        try self.backKv(@as(u32, @intCast(tokens.len)) +| kv_step_rows);
         try self.settleSsmRollback();
         self.slot_decode_q8_allowed = true;
         errdefer if (self.promptCacheSlot().*) |*cache| {
@@ -6376,6 +6415,7 @@ pub const ForwardCuda = struct {
     }
 
     fn q4MtpCycle(self: *ForwardCuda, seed: u32, pos: u32, max_drafts: u32, eos_id: u32) !MtpCycleResult {
+        try self.backKv(pos +| kv_step_rows);
         const m = &self.mtp.?;
         const q = &m.q4.?;
         const st = &self.q4.?;
@@ -12418,9 +12458,18 @@ fn logSparseScratchDoesNotFit(state: *const qwen4_cuda.State, max_ctx: u32, free
 /// run time, chiefly hipBLASLt's code objects (about 1 MB each).
 const runtime_headroom: usize = 64 * 1024 * 1024;
 
+/// Context tokens whose K/V a split cache maps in system memory at a time
+/// (ForwardCuda.backKv): 792 MiB for Qwen4.
+const kv_grow_tokens: u32 = 65536;
+
+/// More cache rows than one decode call writes from its position on, a
+/// speculative verify's included (ForwardCuda.backKv).
+pub const kv_step_rows: u32 = 256;
+
 /// How many of `max_ctx` tokens' K/V to keep in device memory, the rest going
-/// to pinned system memory (buffer.createBufferSplit): all of them unless this
-/// is a Q8 Qwen4 cache that does not fit beside the resident weights
+/// to pinned system memory once a conversation is that long
+/// (buffer.createBufferSplit, ForwardCuda.backKv): all of them unless this is a
+/// Q8 Qwen4 cache that does not fit beside the resident weights
 /// (native_memory_estimate.splitQwen4Context). ZINC_KV_DEVICE_TOKENS sets the
 /// number, to compare a split cache with a whole one at the same context.
 /// @returns `error.KvCacheDoesNotFit`, with the reason logged, when the system
@@ -12443,7 +12492,7 @@ fn kvDeviceTokens(ctx: ?*shim.CudaCtx, config: @import("../model/config.zig").Mo
         });
         return error.KvCacheDoesNotFit;
     };
-    log.info("KV cache: the first {d} tokens in device memory, the other {d} in system memory ({d} MiB)", .{ split.device_tokens, max_ctx - split.device_tokens, split.host_bytes / mib });
+    log.info("KV cache: the first {d} tokens in device memory; a longer conversation takes system memory as it grows, up to {d} MiB for the other {d}", .{ split.device_tokens, split.host_bytes / mib, max_ctx - split.device_tokens });
     return split.device_tokens;
 }
 

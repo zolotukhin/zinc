@@ -189,6 +189,11 @@ CudaBuf* cuda_create_buffer_split(CudaCtx* ctx, size_t size, size_t device_bytes
     set_err("cuda_create_buffer_split", "system memory behind a device range needs ROCm");
     return NULL;
 }
+int cuda_grow_buffer_split(CudaCtx* ctx, CudaBuf* buf, size_t bytes) {
+    (void)ctx; (void)buf; (void)bytes;
+    set_err("cuda_grow_buffer_split", "system memory behind a device range needs ROCm");
+    return 0;
+}
 
 CudaBuf* cuda_create_buffer_staged(CudaCtx* c, size_t size, void** cpu_ptr) {
     CudaBuf* b = cuda_create_buffer(c, size);

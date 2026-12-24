@@ -70,19 +70,29 @@ pub fn createBufferStaged(ctx: ?*shim.CudaCtx, size: usize) !CudaBuffer {
     return .{ .handle = handle, .size = size, .host_ptr = @ptrCast(cpu_ptr) };
 }
 
-/// A buffer at one contiguous device address whose first `device_bytes` are
-/// device memory and whose rest is pinned system memory, which kernels reach
-/// over the bus. The boundary is rounded down to the driver's allocation
-/// granule. ROCm only.
+/// A buffer at one contiguous device address whose first `device_bytes`,
+/// rounded up to the driver's allocation granule, are device memory. The rest
+/// has no memory behind it until `growBufferSplit` maps pinned system memory
+/// there, which kernels reach over the bus. ROCm only.
 /// @param ctx          Context that owns the allocation.
 /// @param size         Bytes the buffer holds.
-/// @param device_bytes How many of them to keep in device memory: at least one granule, and less than `size`.
-/// @returns A buffer like any other: kernels, copies and `aliasBuffer` need not know about the boundary.
-/// @note Returns `error.CudaBufferAllocFailed` when either part cannot be allocated or mapped.
+/// @param device_bytes How many of them to keep in device memory: at least one, at most `size`.
+/// @returns A buffer like any other: where it has memory, kernels, copies and `aliasBuffer` need not know which kind.
+/// @note Returns `error.CudaBufferAllocFailed` when the device part cannot be allocated or mapped.
 pub fn createBufferSplit(ctx: ?*shim.CudaCtx, size: usize, device_bytes: usize) !CudaBuffer {
     const handle = shim.cuda_create_buffer_split(ctx, size, device_bytes);
     if (handle == null) return error.CudaBufferAllocFailed;
     return .{ .handle = handle, .size = size };
+}
+
+/// Map pinned system memory behind the first `bytes` of a `createBufferSplit`
+/// buffer that have none yet. What the buffer holds stays.
+/// @param ctx   Context that owns the allocation. The device must be idle.
+/// @param buf   The split buffer.
+/// @param bytes How many bytes from its start must have memory behind them.
+/// @note Returns `error.CudaBufferAllocFailed`, leaving the buffer as it was, when the system memory cannot be allocated or mapped.
+pub fn growBufferSplit(ctx: ?*shim.CudaCtx, buf: *CudaBuffer, bytes: usize) !void {
+    if (shim.cuda_grow_buffer_split(ctx, buf.handle, bytes) == 0) return error.CudaBufferAllocFailed;
 }
 
 /// Copy an existing host mapping (e.g. mmap'd weights) to a new device-local buffer.
