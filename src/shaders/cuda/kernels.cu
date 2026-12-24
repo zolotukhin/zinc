@@ -23110,8 +23110,9 @@ template <typename Kv> struct ZincQsaDirect {
 // the list buffer has 8 entries of slack past the last tile's stride
 // (allocSparse), so the read stays inside it.
 // The entries come apart into blocks b and token bits t: two arrays of words,
-// which stay in registers where one of uint2 went to scratch (the lane-chosen
-// entry[hh ? .. : ..] below indexes it).
+// which stay in registers where one of uint2 went to scratch. Their users pick
+// an element as `cond ? a[i] : a[j]`, never `a[cond ? i : j]`: an index the
+// compiler cannot fold holds the array in vector registers (v_movrels).
 __device__ __forceinline__ void zinc_qsa_entries(const uint2* __restrict__ tl, unsigned c, unsigned (&b)[8], unsigned (&t)[8]) {
 #pragma unroll
     for (unsigned k = 0; k < 8u; ++k) {
@@ -23201,9 +23202,10 @@ __device__ __forceinline__ void zinc_qsa_attention(
 #pragma unroll
         for (unsigned j = 0; j < 4u; ++j) {
             const unsigned i = tid + 256u * j, key = i >> 5, part = i & 31u;
-            const unsigned ek = upper ? 2u * j + 1u : 2u * j; // entry key >> 2
-            const unsigned kp = eb[ek] * 4u + (key & 3u);
-            const bool use = et[ek] != 0u && kp <= last;
+            // Entry key >> 2.
+            const unsigned blk = upper ? eb[2u * j + 1u] : eb[2u * j], bits = upper ? et[2u * j + 1u] : et[2u * j];
+            const unsigned kp = blk * 4u + (key & 3u);
+            const bool use = bits != 0u && kp <= last;
             h8 x = {};
             if constexpr (PIPE) {
                 // kp lies in the cache either way: a padding entry is block 0,
@@ -23226,8 +23228,8 @@ __device__ __forceinline__ void zinc_qsa_attention(
             for (unsigned j = 0; j < 2u; ++j)
 #pragma unroll
                 for (unsigned s = 0; s < 2u; ++s) {
-                    const unsigned ek = upper ? 4u * j + 2u + s : 4u * j + s; // entry 2 g + s
-                    vy[j][s] = src.value8(eb[ek], pc.kv_heads, kvh, (tid + 256u * j) & 127u, kv_stride);
+                    const unsigned blk = upper ? eb[4u * j + 2u + s] : eb[4u * j + s]; // entry 2 g + s
+                    vy[j][s] = src.value8(blk, pc.kv_heads, kvh, (tid + 256u * j) & 127u, kv_stride);
                 }
 #pragma unroll
             for (unsigned j = 0; j < 2u; ++j) {
@@ -23235,11 +23237,11 @@ __device__ __forceinline__ void zinc_qsa_attention(
                 h8 x[2];
 #pragma unroll
                 for (unsigned s = 0; s < 2u; ++s) {
-                    const unsigned ek = upper ? 4u * j + 2u + s : 4u * j + s;
-                    const unsigned blk = eb[ek];
+                    const unsigned blk = upper ? eb[4u * j + 2u + s] : eb[4u * j + s];
+                    const unsigned bits = upper ? et[4u * j + 2u + s] : et[4u * j + s];
 #pragma unroll
                     for (unsigned k = 0; k < 4u; ++k) {
-                        const bool z = et[ek] == 0u || blk * 4u + k > last;
+                        const bool z = bits == 0u || blk * 4u + k > last;
                         x[s][k] = z ? (_Float16)0 : vy[j][s][k];
                         x[s][4u + k] = z ? (_Float16)0 : vy[j][s][4u + k];
                     }
@@ -23256,9 +23258,9 @@ __device__ __forceinline__ void zinc_qsa_attention(
                 h8 x[2];
 #pragma unroll
                 for (unsigned s = 0; s < 2u; ++s) {
-                    const unsigned ek = upper ? 4u * j + 2u + s : 4u * j + s; // entry 2 g + s
-                    const unsigned blk = eb[ek];
-                    x[s] = et[ek] != 0u ? src.value8(blk, pc.kv_heads, kvh, dp, kv_stride) : (h8){};
+                    const unsigned blk = upper ? eb[4u * j + 2u + s] : eb[4u * j + s]; // entry 2 g + s
+                    const unsigned bits = upper ? et[4u * j + 2u + s] : et[4u * j + s];
+                    x[s] = bits != 0u ? src.value8(blk, pc.kv_heads, kvh, dp, kv_stride) : (h8){};
 #pragma unroll
                     for (unsigned k = 0; k < 4u; ++k) if (blk * 4u + k > last) { x[s][k] = 0; x[s][4u + k] = 0; }
                 }
@@ -23292,8 +23294,8 @@ __device__ __forceinline__ void zinc_qsa_attention(
         float mx = -3.4e38f;
 #pragma unroll
         for (unsigned k = 0; k < 8u; ++k) {
-            const unsigned i0 = hh ? 2u + (k >> 2) : k >> 2, i1 = hh ? 6u + (k >> 2) : 4u + (k >> 2);
-            const unsigned p0 = eb[i0] * 4u + (k & 3u), p1 = eb[i1] * 4u + (k & 3u);
+            const unsigned b0 = hh ? eb[2u + (k >> 2)] : eb[k >> 2], b1 = hh ? eb[6u + (k >> 2)] : eb[4u + (k >> 2)];
+            const unsigned p0 = b0 * 4u + (k & 3u), p1 = b1 * 4u + (k & 3u);
             const bool v0 = tv && ((tb0[k >> 2] >> sh) & 1u) && p0 <= position;
             const bool v1 = tv && ((tb1[k >> 2] >> sh) & 1u) && p1 <= position;
             x0[k] = v0 ? s0[k] * scale : -3.4e38f;
