@@ -4278,7 +4278,7 @@ pub const ForwardCuda = struct {
                 try zeroBuffer(a, ctx, &s.ssm_conv[li], n * d.conv_state_len);
             }
             if (q4.qsa) |*qsa| if (qsa.layers[li] != null) {
-                try Q4Slots.split(ctx, n, @as(usize, slot_ctx) * qsa.dim * 2, &s.qsa_raw[li], s.view_qsa_raw, li, layers);
+                try Q4Slots.split(ctx, n, @as(usize, qsa.rawPositions(slot_ctx)) * qsa.dim * 2, &s.qsa_raw[li], s.view_qsa_raw, li, layers);
                 try Q4Slots.split(ctx, n, @as(usize, slot_ctx / qsa.kpool) * qsa.dim * 2, &s.qsa_pooled[li], s.view_qsa_pooled, li, layers);
             };
         }
@@ -4816,6 +4816,12 @@ pub const ForwardCuda = struct {
     fn capturePromptPrefix(self: *ForwardCuda, tokens: []const u32) !void {
         const cache = try self.ensurePromptCache();
         cache.valid = false;
+        // A prefix that ends inside a QSA block needs that block's raw keys
+        // when it is resumed, and once the raw key rows wrap they may be
+        // overwritten by then (Qsa.ring). Checkpoints fall on chunk
+        // boundaries, which are whole blocks unless ZINC_PREFILL_CHUNK says
+        // otherwise.
+        if (self.q4) |*st| if (st.qsa) |*qsa| if (qsa.ring_wraps and tokens.len % qsa.kpool != 0) return;
         const saved_tokens = try self.allocator.dupe(u32, tokens);
         errdefer self.allocator.free(saved_tokens);
         cache.mtp_primed = self.mtpCheckpointable();
@@ -10223,7 +10229,7 @@ pub const ForwardCuda = struct {
             self.attentionFrontendDispatch(cmd, wqn, wkn, &self.kv_k[L], &self.kv_v[L], rows[r].pos);
             v.swapDecodeScratch(self);
         }
-        st.qsaRowsDispatch(self, cmd, L, &b.norm, B, &t, &s.qsa_raw[L], &s.qsa_pooled[L], s.ctx * qsa.dim, s.ctx / qsa.kpool * qsa.dim, &self.inv_freq, d.rope_dim);
+        st.qsaRowsDispatch(self, cmd, L, &b.norm, B, &t, &s.qsa_raw[L], &s.qsa_pooled[L], qsa.rawPositions(s.ctx) * qsa.dim, s.ctx / qsa.kpool * qsa.dim, &self.inv_freq, d.rope_dim);
         // Decode's split over a key list: maxKeys keys, whatever the row.
         const keys = qsa.maxKeys();
         const splits = attnSplits(keys);
@@ -10292,7 +10298,7 @@ pub const ForwardCuda = struct {
             // qsaDispatch's work for a token before the indexer selects: its
             // key into the slot's raw keys, and the pooled block it completes.
             const qsa = &st.qsa.?;
-            st.qsaRowsKeysDispatch(self, cmd, L, &b.norm, B, &all, &s.qsa_raw[L], &s.qsa_pooled[L], s.ctx * qsa.dim, s.ctx / qsa.kpool * qsa.dim, &self.inv_freq, d.rope_dim);
+            st.qsaRowsKeysDispatch(self, cmd, L, &b.norm, B, &all, &s.qsa_raw[L], &s.qsa_pooled[L], qsa.rawPositions(s.ctx) * qsa.dim, s.ctx / qsa.kpool * qsa.dim, &self.inv_freq, d.rope_dim);
         }
         if (split.n != 0) {
             // Each entry's own split (zinc_attention_split_row's row path with
