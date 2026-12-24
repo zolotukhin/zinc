@@ -23151,6 +23151,7 @@ __device__ __forceinline__ void zinc_qsa_attention(
     const bool tv = t < pc.T;
     const unsigned position = pc.base + t;
     const unsigned last = pc.base + min(pc.T, blockIdx.x * 16u + 16u) - 1u;
+    const unsigned sh = tc + 16u * hh; // the lane's bit in a word of two entries' token bits (below)
     const size_t kv_stride = (size_t)pc.kv_heads * 256u;
     const float scale = pc.scale ? __uint_as_float(pc.scale) : 0.0625f;
 
@@ -23283,14 +23284,18 @@ __device__ __forceinline__ void zinc_qsa_attention(
             s1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, qf[s], s1);
         }
         // Lane (qc, hh) holds keys 8 hh + k of each 16-key half: blocks 2 hh and 2 hh + 1.
+        // Token bits are 16 wide, so one scalar word holds both halves' (bit
+        // sh): the lane tests it without a chosen copy of its own.
+        const unsigned tb0[2] = { et[0] | (et[2] << 16), et[1] | (et[3] << 16) };
+        const unsigned tb1[2] = { et[4] | (et[6] << 16), et[5] | (et[7] << 16) };
         float x0[8], x1[8];
         float mx = -3.4e38f;
 #pragma unroll
         for (unsigned k = 0; k < 8u; ++k) {
             const unsigned i0 = hh ? 2u + (k >> 2) : k >> 2, i1 = hh ? 6u + (k >> 2) : 4u + (k >> 2);
             const unsigned p0 = eb[i0] * 4u + (k & 3u), p1 = eb[i1] * 4u + (k & 3u);
-            const bool v0 = tv && ((et[i0] >> tc) & 1u) && p0 <= position;
-            const bool v1 = tv && ((et[i1] >> tc) & 1u) && p1 <= position;
+            const bool v0 = tv && ((tb0[k >> 2] >> sh) & 1u) && p0 <= position;
+            const bool v1 = tv && ((tb1[k >> 2] >> sh) & 1u) && p1 <= position;
             x0[k] = v0 ? s0[k] * scale : -3.4e38f;
             x1[k] = v1 ? s1[k] * scale : -3.4e38f;
             mx = fmaxf(mx, fmaxf(x0[k], x1[k]));
