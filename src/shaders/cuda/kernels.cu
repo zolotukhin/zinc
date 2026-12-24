@@ -5440,7 +5440,9 @@ __device__ __forceinline__ float zinc_other_row(float v) {
 // never staged through LDS, whose bandwidth bounded regs2. Every value is
 // computed in regs2's order (each half's four accumulators, then the two
 // halves summed), so the results are bit for bit those of regs2.
-// grid = (dt_rank, 8), block = 32. Requires d_state == head_v_dim == 128.
+// grid = (dt_rank, 8), block = 32, or four waves a block: (dt_rank, 2) and 128,
+// for a host that spreads the waves evenly (deltaNetScan). Requires d_state ==
+// head_v_dim == 128.
 #define ZINC_DN_DOT(L)                                                              \
     a0 = fmaf(s[4 * L], zinc_row_share<L>(k4.x), a0);                            \
     a1 = fmaf(s[4 * L + 1], zinc_row_share<L>(k4.y), a1);                        \
@@ -5455,15 +5457,15 @@ __device__ __forceinline__ float zinc_other_row(float v) {
     c1 = fmaf(s[4 * L + 1], zinc_row_share<L>(q4.y), c1);                        \
     c2 = fmaf(s[4 * L + 2], zinc_row_share<L>(q4.z), c2);                        \
     c3 = fmaf(s[4 * L + 3], zinc_row_share<L>(q4.w), c3);
-extern "C" __global__ __launch_bounds__(32) ZINC_LOW_OCCUPANCY void ssm_delta_net_dpp(
+extern "C" __global__ __launch_bounds__(128) ZINC_LOW_OCCUPANCY void ssm_delta_net_dpp(
     const float* __restrict__ conv_out, const float* __restrict__ gate, const float* __restrict__ beta,
     float* __restrict__ state, float* __restrict__ out_data, DeltaNetColWarpPush pc)
 {
     constexpr unsigned D = 128u, RPL = 64u;
     const unsigned h = blockIdx.x;
-    const unsigned lane = threadIdx.x;
+    const unsigned lane = threadIdx.x & 31u;
     const unsigned half = lane >> 4;
-    const unsigned col = blockIdx.y * 16u + (lane & 15u);
+    const unsigned col = (blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 16u + (lane & 15u);
     const unsigned qk_dim = D * pc.n_group;
     const unsigned group = (pc.n_group == pc.dt_rank) ? h : (h % pc.n_group);
     float* srow = state + ((size_t)h * D + col) * D + half * RPL;
@@ -5558,7 +5560,8 @@ extern "C" __global__ __launch_bounds__(32) ZINC_LOW_OCCUPANCY void ssm_delta_ne
 // as in ssm_delta_net_dpp: each lane loads eight of a vector's 128 values
 // and keeps the four of its parity, which DPP row_share broadcasts across
 // its 16-lane row; the next token's inputs load during the current one.
-// grid = (dt_rank, 8), block = 32. Requires d_state == head_v_dim == 128.
+// Launch shapes as for ssm_delta_net_dpp. Requires d_state == head_v_dim ==
+// 128.
 //
 // Row 2j + p of lane parity p is col_warp's lane p + 2u, register m, for
 // j = u + 16m; its q and k come from row lane j >> 2, kept value j & 3.
@@ -5585,15 +5588,15 @@ extern "C" __global__ __launch_bounds__(32) ZINC_LOW_OCCUPANCY void ssm_delta_ne
         const float z = ((w0 + w4) + (w2 + w6)) + ((w1 + w5) + (w3 + w7));             \
         OUT = z + zinc_other_row(z);                                                     \
     }
-extern "C" __global__ __launch_bounds__(32) ZINC_LOW_OCCUPANCY void ssm_delta_net_col_regs(
+extern "C" __global__ __launch_bounds__(128) ZINC_LOW_OCCUPANCY void ssm_delta_net_col_regs(
     const float* __restrict__ conv_out, const float* __restrict__ gate, const float* __restrict__ beta,
     float* __restrict__ state, float* __restrict__ out_data, DeltaNetColWarpPush pc)
 {
     constexpr unsigned D = 128u;
     const unsigned h = blockIdx.x;
-    const unsigned lane = threadIdx.x;
+    const unsigned lane = threadIdx.x & 31u;
     const unsigned par = lane >> 4;
-    const unsigned col = blockIdx.y * 16u + (lane & 15u);
+    const unsigned col = (blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 16u + (lane & 15u);
     const unsigned qk_dim = D * pc.n_group;
     const unsigned group = (pc.n_group == pc.dt_rank) ? h : (h % pc.n_group);
     float* srow = state + ((size_t)h * D + col) * D + par;
@@ -20938,7 +20941,8 @@ extern "C" __global__ void bf16_to_f16_x8() {}
 // f16_out: the grouped norms also write xn as F16 for the prefill half GEMM.
 // f16_out bit 0: the grouped norms also write xn as F16 (xn16). Bit 1: they
 // write no F32 xn, only each row's 1/rms to rinv[t * hc + s], from which
-// qwen4_hc_up_mix_wmma recomputes xn bit for bit.
+// qwen4_hc_up_mix_wmma recomputes xn bit for bit. Bit 2: qwen4_hc_combine_norm
+// with two values a thread keeps them for its second pass (the same bits).
 struct Qwen4HcPush { unsigned n, hc, rank, stride; float eps; unsigned f16_out; };
 
 // The residual streams start as hc copies of the embedding. grid = (ceil(n/256), T).
@@ -21063,6 +21067,30 @@ extern "C" __global__ void qwen4_hc_combine_norm(float* res, const float* out, c
     const float inj = lo[t * pc.stride + pc.rank + s];
     const float scale = (1.0f / (1.0f + expf(-inj))) * 2.0f;
     const float* o = out + t * pc.n;
+    const bool f32_out = (pc.f16_out & 2u) == 0u;
+    if ((pc.f16_out & 4u) != 0u && pc.n == 2u * blockDim.x) {
+        // The loops below for two values a thread, which stay in registers. The
+        // fused operations are spelled out as the first loop contracts them:
+        // left to the compiler, r0 * r0 + r1 * r1 fuses the other product.
+        const unsigned i0 = threadIdx.x, i1 = i0 + blockDim.x;
+        const float r0 = fmaf(o[i0], scale, res[base + i0]), r1 = fmaf(o[i1], scale, res[base + i1]);
+        const float w0 = w[s * pc.n + i0], w1 = w[s * pc.n + i1];
+        res[base + i0] = r0;
+        res[base + i1] = r1;
+        const float sum = zinc_block_reduce_sum_all(fmaf(r1, r1, r0 * r0));
+        const float ri = rsqrtf(sum / (float)pc.n + pc.eps);
+        if (!f32_out && threadIdx.x == 0) rinv_out[t * pc.hc + s] = ri;
+        const float v0 = (r0 * ri) * w0, v1 = (r1 * ri) * w1;
+        if (f32_out) {
+            xn[base + i0] = v0;
+            xn[base + i1] = v1;
+        }
+        if ((pc.f16_out & 1u) != 0u) {
+            xn16[base + i0] = __float2half(v0);
+            xn16[base + i1] = __float2half(v1);
+        }
+        return;
+    }
     float ss = 0.0f;
     for (unsigned i = threadIdx.x; i < pc.n; i += blockDim.x) {
         const float r = res[base + i] + o[i] * scale;
@@ -21071,7 +21099,6 @@ extern "C" __global__ void qwen4_hc_combine_norm(float* res, const float* out, c
     }
     ss = zinc_block_reduce_sum_all(ss);
     const float rinv = rsqrtf(ss / (float)pc.n + pc.eps);
-    const bool f32_out = (pc.f16_out & 2u) == 0u;
     if (!f32_out && threadIdx.x == 0) rinv_out[t * pc.hc + s] = rinv;
     for (unsigned i = threadIdx.x; i < pc.n; i += blockDim.x) {
         const float v = (res[base + i] * rinv) * w[s * pc.n + i];
@@ -22308,6 +22335,45 @@ __device__ __forceinline__ void zinc_qwen4_ple_conv(const float* normed, const f
 extern "C" __global__ void qwen4_ple_conv(const float* normed, const float* value, const float* gate,
                                           const unsigned short* w, float* state, float* res, Qwen4PlePush pc) {
     zinc_qwen4_ple_conv(normed, value, gate, w, state, res, pc);
+}
+
+// qwen4_ple_conv for a long batch with a 4-tap kernel: 16 consecutive tokens
+// of 256 channels a block, instead of one block walking all of them. A tap
+// that reaches back before the batch reads `state`, the others `normed`, and
+// every output sums the same products in the same order, so `res` gets the same
+// bits. The history is left as it was: qwen4_ple_rewind with old == state
+// writes it afterwards, which reads only `normed` when T covers the history.
+// grid = (ceil(hc*n/256), ceil(T/16)), block = 256. Requires kern == 4.
+extern "C" __global__ __launch_bounds__(256) void qwen4_ple_conv_par(const float* __restrict__ normed, const float* __restrict__ value,
+                                                                     const float* __restrict__ gate, const unsigned short* __restrict__ w,
+                                                                     const float* __restrict__ state, float* __restrict__ res, Qwen4PlePush pc) {
+    const unsigned width = pc.hc * pc.n;
+    const unsigned c = blockIdx.x * 256u + threadIdx.x;
+    if (c >= width) return;
+    const unsigned s = c / pc.n, i = c % pc.n;
+    const unsigned dil = pc.dil, hist = 3u * dil;
+    float wk[4];
+#pragma unroll
+    for (unsigned k = 0; k < 4u; ++k) {
+        const unsigned short wb = w[(size_t)c * 4u + k];
+        wk[k] = pc.w_f16 ? zinc_half_to_float(wb) : __uint_as_float((unsigned)wb << 16);
+    }
+    const unsigned t0 = blockIdx.y * 16u;
+    const unsigned t1 = t0 + 16u < pc.T ? t0 + 16u : pc.T;
+    for (unsigned t = t0; t < t1; ++t) {
+        const float x = normed[(size_t)t * width + c];
+        float acc = 0.0f;
+#pragma unroll
+        for (unsigned k = 0; k < 3u; ++k) {
+            const unsigned back = (3u - k) * dil;
+            const float h = t >= back ? normed[(size_t)(t - back) * width + c] : state[(size_t)(t + hist - back) * width + c];
+            acc += wk[k] * h;
+        }
+        acc += wk[3] * x;
+        const float gated = value[(size_t)t * pc.n + i] * gate[(size_t)t * pc.hc + s];
+        const float conv = acc / (1.0f + expf(-acc));
+        res[(size_t)t * width + c] += gated + conv;
+    }
 }
 
 // Qwen4's slot rows: qwen4_ple_conv for one token of each of several rows of a

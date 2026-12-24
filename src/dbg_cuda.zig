@@ -2810,43 +2810,99 @@ fn prefillBenchMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_pat
         try std.Io.Dir.cwd().writeFile(host_io.io, .{ .sub_path = path, .data = std.mem.sliceAsBytes(logits) });
         printTopk("PFBENCH", @intCast(ids.len - 1), ids[ids.len - 1], logits, 5);
     }
-    // PFBENCH_AB=NAME=VALUE: alternate reps between the starting environment
-    // (A) and NAME=VALUE (B), after a warm-up of B, for an interleaved A/B in
-    // one process. Code that reads NAME at dispatch time switches with it.
-    var ab_name: ?[:0]u8 = null;
-    var ab_value: [:0]const u8 = "";
-    var ab_orig: ?[:0]u8 = null;
-    defer if (ab_name) |n| allocator.free(n);
-    defer if (ab_orig) |o| allocator.free(o);
-    if (host_io.getenv("PFBENCH_AB")) |spec| {
-        const eq = std.mem.indexOfScalar(u8, spec, '=') orelse return error.InvalidPfbenchAb;
-        ab_name = try allocator.dupeSentinel(u8, spec[0..eq], 0);
-        ab_value = spec[eq + 1 ..];
-        if (host_io.getenv(spec[0..eq])) |o| ab_orig = try allocator.dupeSentinel(u8, o, 0);
-        _ = setenv(ab_name.?, ab_value, 1);
+    // PFBENCH_AB=NAME=VALUE[,NAME=VALUE...]: interleaved A/B in one process.
+    // Every rep times the starting environment (A), then each setting on its
+    // own (B1, B2, ...) and, if there are several, all of them together (all),
+    // after an untimed pass of each. Code that reads NAME at dispatch time
+    // switches with it. The hash of the last position's logits after each pass
+    // shows whether a setting changes them.
+    var ab: PfbenchAb = .{};
+    defer ab.deinit(allocator);
+    if (host_io.getenv("PFBENCH_AB")) |spec| try ab.parse(allocator, spec);
+    const logits = try allocator.alloc(f32, fwd.vocab());
+    defer allocator.free(logits);
+    const sides = ab.sides();
+    for (1..sides) |side| {
+        ab.apply(side);
         try fwd.resetState();
         _ = try fwd.prefillBatched(ids);
     }
-    var r: u32 = 0;
-    const total = if (ab_name != null) 2 * reps else reps;
-    while (r < total) : (r += 1) {
-        const side: []const u8 = if (ab_name == null) "" else if (r % 2 == 0) "[A]" else "[B]";
-        if (ab_name) |n| {
-            if (r % 2 == 1) {
-                _ = setenv(n, ab_value, 1);
-            } else if (ab_orig) |o| {
-                _ = setenv(n, o, 1);
-            } else _ = unsetenv(n);
-        }
+    for (0..reps) |rep| for (0..sides) |i| {
+        // Odd reps run the sides backwards, so none always follows the same one.
+        const side = if (rep % 2 == 0) i else sides - 1 - i;
+        ab.apply(side);
         try fwd.resetState();
         var timer = try host_io.Timer.start();
         const first = try fwd.prefillBatched(ids);
         const ns = timer.read();
-        std.debug.print("PFBENCH{s} tokens={d} first={d} {d:.1} ms {d:.1} tok/s\n", .{
-            side, ids.len, first, @as(f64, @floatFromInt(ns)) / 1e6, @as(f64, @floatFromInt(ids.len)) / (@as(f64, @floatFromInt(ns)) / 1e9),
+        var h = std.hash.Fnv1a_64.init();
+        if (sides > 1) {
+            fwd.readLogits(logits);
+            h.update(std.mem.sliceAsBytes(logits));
+        }
+        std.debug.print("PFBENCH{s} tokens={d} first={d} {d:.1} ms {d:.1} tok/s", .{
+            ab.label(side), ids.len, first, @as(f64, @floatFromInt(ns)) / 1e6, @as(f64, @floatFromInt(ids.len)) / (@as(f64, @floatFromInt(ns)) / 1e9),
         });
-    }
+        if (sides > 1) std.debug.print(" logits={x:0>16}", .{h.final()});
+        std.debug.print("\n", .{});
+    };
+    ab.apply(0);
 }
+
+/// The settings of PFBENCH_AB and the values their names had before.
+const PfbenchAb = struct {
+    const max = 8;
+    const labels = [_][]const u8{ "[A]", "[B1]", "[B2]", "[B3]", "[B4]", "[B5]", "[B6]", "[B7]", "[B8]", "[all]" };
+
+    name: [max][:0]u8 = undefined,
+    value: [max][:0]u8 = undefined,
+    before: [max]?[:0]u8 = @splat(null),
+    n: usize = 0,
+
+    fn parse(self: *PfbenchAb, allocator: std.mem.Allocator, spec: []const u8) !void {
+        var it = std.mem.splitScalar(u8, spec, ',');
+        while (it.next()) |pair| {
+            const eq = std.mem.indexOfScalar(u8, pair, '=') orelse return error.InvalidPfbenchAb;
+            if (self.n == max) return error.InvalidPfbenchAb;
+            const before: ?[:0]u8 = if (host_io.getenv(pair[0..eq])) |v| try allocator.dupeSentinel(u8, v, 0) else null;
+            errdefer if (before) |v| allocator.free(v);
+            const name = try allocator.dupeSentinel(u8, pair[0..eq], 0);
+            errdefer allocator.free(name);
+            self.value[self.n] = try allocator.dupeSentinel(u8, pair[eq + 1 ..], 0);
+            self.name[self.n] = name;
+            self.before[self.n] = before;
+            self.n += 1;
+        }
+    }
+
+    fn deinit(self: *PfbenchAb, allocator: std.mem.Allocator) void {
+        for (0..self.n) |i| {
+            allocator.free(self.name[i]);
+            allocator.free(self.value[i]);
+            if (self.before[i]) |v| allocator.free(v);
+        }
+    }
+
+    /// The starting environment, each setting, and all of them if there are several.
+    fn sides(self: *const PfbenchAb) usize {
+        return if (self.n > 1) self.n + 2 else self.n + 1;
+    }
+
+    fn label(self: *const PfbenchAb, side: usize) []const u8 {
+        if (self.n == 0) return "";
+        return if (side > self.n) labels[labels.len - 1] else labels[side];
+    }
+
+    fn apply(self: *const PfbenchAb, side: usize) void {
+        // Restore first: the same name may stand for several settings.
+        for (0..self.n) |i| {
+            _ = if (self.before[i]) |v| setenv(self.name[i], v, 1) else unsetenv(self.name[i]);
+        }
+        for (0..self.n) |i| {
+            if (side == i + 1 or side > self.n) _ = setenv(self.name[i], self.value[i], 1);
+        }
+    }
+};
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
