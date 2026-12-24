@@ -15,6 +15,12 @@
 // - ssm_gated_norm_batched_wave against ssm_gated_norm_batched, for every
 //   flag combination (per-feature or per-state weights, sigmoid or SiLU
 //   gate, F32 or F16 output);
+// - ssm_prompt_fused against ssm_conv1d_prepare_par, ssm_conv1d_state_tail,
+//   ssm_delta_net_sgpr and ssm_gated_norm_batched_wave: the F16 output, the
+//   convolution's history and the recurrent state, over runs of chunks of every
+//   length class, each from the state the one before leaves. Also with inputs
+//   beyond the range its short SiLU and gate take, and over 200 chunks in a row,
+//   since a missed wait would show only now and then;
 // - build_expert_order_padded(_16)_scan against the loop forms: the same
 //   tile_expert, and in each expert's run the same routes. Within a run the
 //   routes land in atomicAdd order on both, so the runs are compared sorted;
@@ -25,7 +31,12 @@
 //   F32 or F16, and 1/rms;
 // - the routed experts' down projection and its combine in parts by output row,
 //   each projection beside the combine of the part before, as the engine
-//   launches them (moeDownCombineParts), against one launch of each.
+//   launches them (moeDownCombineParts), against one launch of each;
+// - qwen4_hc_mixer(_q8) against the four launches of a prompt chunk's mixer:
+//   qwen4_hc_combine_norm, the down projection as four hipBLAS K-slices,
+//   qwen4_hc_lo_f16 and qwen4_hc_up_mix_wmma(_q8). Everything that a later
+//   launch reads. The order in which hipBLASLt adds up depends on the number of
+//   tokens; the engine finds it at start-up and this looks for it too.
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -38,12 +49,19 @@ typedef struct { unsigned n_experts, k, T; } TopkBatchPush;
 typedef struct { unsigned N, n_used, src_stride, a_tok_stride, b_tok_stride, routing_stride; } AccPush;
 typedef struct { unsigned N, n_used, src_stride, a_tok_stride, b_tok_stride, routing_stride, s_tok_stride, a_zero; } CombinePush;
 typedef struct { unsigned d_inner, dt_rank, head_v_dim, d_state, flags, n_tok; } GatedNormPush;
+typedef struct { unsigned conv_channels, d_conv, kernel_is_f16, n_tok, state_offset; } ConvPush;
+typedef struct { ConvPush conv; unsigned dt_rank, d_state, n_group, ssm_a_is_f16, dt_bias_is_f16, qk_pairs; } PreparePush;
+typedef struct { unsigned dt_rank, head_v_dim, d_state, n_group, n_tok, conv_stride_tok, ab_stride_tok, y_stride_tok, fast_reduce; } ScanPush;
+typedef struct { unsigned n_tok, state_offset, kernel_is_f16, ssm_a_is_f16, dt_bias_is_f16, norm_per_head, seq; } PromptPush;
 typedef struct { unsigned T, n_used, n_experts, routing_stride, max_pos; } OrderPush;
 typedef struct { unsigned n, hc, T, kern, dil; float eps; unsigned w_f16; } PlePush;
 typedef struct { unsigned n, hc, rank, stride; float eps; unsigned f16_out; } HcPush;
 
 typedef struct { unsigned K, T; } QuantPush;
 typedef struct { unsigned M, K, T, base, expert_stride, dst_tok_stride, route_stride; } GroupedPush;
+typedef struct { unsigned hc, rank, stride, parts, n_tot, act_off; } LoPush;
+typedef struct { unsigned n, T, rank, act_off, x16_mode, x16_lo, acc_zero; } UpMixPush;
+typedef struct { unsigned n, T, rank, stride; float eps; unsigned lag, k_shift, x16_mode, x16_lo, acc_zero; } MixerPush;
 
 static CudaCtx *ctx;
 static char *src;
@@ -233,6 +251,79 @@ static void gated_norm(unsigned T, unsigned flags) {
     cases++;
     cuda_free_buffer(ob); cuda_free_buffer(zb); cuda_free_buffer(wb); cuda_free_buffer(xa); cuda_free_buffer(xb);
     free(o); free(z); free(w); free(a); free(b);
+}
+
+// A chunk of each length, T[0] .. T[n - 1], one after the other from the state
+// the last one left. wide: the scale of the convolution's inputs and the gates.
+// half: F16 convolution weights, dt bias and A. per_head: a norm weight a channel.
+static void random_halves(uint16_t *p, size_t n);
+static void ssm_prompt(const unsigned *T, unsigned n, float wide, unsigned half, unsigned per_head) {
+    static CudaPipe *prepare, *tail, *scan, *norm, *fused;
+    static unsigned seq;
+    if (!fused) {
+        prepare = pipeline("ssm_conv1d_prepare_par");
+        tail = pipeline("ssm_conv1d_state_tail");
+        scan = pipeline("ssm_delta_net_sgpr");
+        norm = pipeline("ssm_gated_norm_batched_wave");
+        fused = pipeline("ssm_prompt_fused");
+    }
+    enum { C = 8192, DI = 4096, H = 32, HV = 128, NG = 16, STATE = H * HV * HV };
+    unsigned most = 0, off = 1;
+    for (unsigned i = 0; i < n; i++) if (T[i] > most) most = T[i];
+    const size_t xn = (size_t)most * C, zn = (size_t)most * DI, abn = (size_t)most * H, words = half ? 2 : 4;
+    float *x = allocate(xn * 4), *z = allocate(zn * 4), *ab = allocate(abn * 4), *history = allocate((size_t)3 * C * 4), *state = allocate((size_t)STATE * 4), *weight = allocate(DI * 4);
+    for (size_t i = 0; i < (size_t)3 * C; i++) history[i] = random_value();
+    for (size_t i = 0; i < STATE; i++) state[i] = 0.3f * random_value();
+    for (unsigned i = 0; i < DI; i++) weight[i] = 1.0f + 0.5f * random_value();
+    void *kernel = allocate((size_t)4 * C * 4), *bias = allocate(H * 4), *rate = allocate(H * 4);
+    if (half) { random_halves(kernel, (size_t)4 * C); random_halves(bias, H); random_halves(rate, H); }
+    else for (size_t i = 0; i < (size_t)4 * C; i++) {
+        ((float *)kernel)[i] = 0.7f * random_value();
+        if (i < H) { ((float *)bias)[i] = random_value(); ((float *)rate)[i] = 0.5f * random_value(); }
+    }
+    CudaBuf *kb = upload(kernel, (size_t)4 * C * words), *db = upload(bias, H * words), *rb = upload(rate, H * words), *wb = upload(weight, DI * 4);
+    // Two sets of what the launches read and write in place. The rings of the fused launch: 2 MiB and 64 KiB.
+    const size_t ringn = xn * 4 > 33u * 65536u ? xn * 4 : 33u * 65536u, outn = zn * 2;
+    void *mark = allocate(ringn), *got[2] = {allocate(ringn), allocate(ringn)};
+    memset(mark, 0x5a, ringn);
+    const uint32_t zeros[H] = {0};
+    CudaBuf *hb[2], *sb[2], *ob[2], *conv = upload(mark, ringn), *delta = upload(mark, zn * 4), *seen = upload(zeros, sizeof zeros);
+    for (int s = 0; s < 2; s++) { hb[s] = upload(history, (size_t)3 * C * 4); sb[s] = upload(state, (size_t)STATE * 4); ob[s] = upload(mark, outn); }
+    for (unsigned i = 0; i < n; i++) {
+        const unsigned t = T[i];
+        for (size_t j = 0; j < (size_t)t * C; j++) x[j] = next() % 131u == 0u ? 0.0f : wide * random_value();
+        for (size_t j = 0; j < (size_t)t * DI; j++) z[j] = wide * random_value();
+        CudaBuf *xb = upload(x, (size_t)t * C * 4), *zb = upload(z, (size_t)t * DI * 4), *a[2], *b[2];
+        for (size_t j = 0; j < (size_t)t * H; j++) ab[j] = 3.0f * random_value();
+        for (int s = 0; s < 2; s++) a[s] = upload(ab, (size_t)t * H * 4);
+        for (size_t j = 0; j < (size_t)t * H; j++) ab[j] = 3.0f * random_value();
+        for (int s = 0; s < 2; s++) b[s] = upload(ab, (size_t)t * H * 4);
+        const ConvPush cp = {C, 4, half, t, off};
+        const PreparePush pp = {cp, H, HV, NG, half, half, 1};
+        const ScanPush sp = {H, HV, HV, NG, t, C, H, DI, 0};
+        const GatedNormPush np = {DI, H, HV, HV, 6u | per_head, t};
+        const PromptPush fp = {t, off, half, half, half, per_head, ++seq};
+        run(prepare, C / 128, (t + 7u) / 8u, 128, (CudaBuf *[]){xb, kb, hb[0], conv, db, a[0], b[0], rb}, 8, &pp, sizeof pp);
+        run(tail, C / 256, 1, 256, (CudaBuf *[]){xb, hb[0]}, 2, &cp, sizeof cp);
+        run(scan, H, 1, 128, (CudaBuf *[]){conv, a[0], b[0], sb[0], delta}, 5, &sp, sizeof sp);
+        run(norm, (H * t + 7u) / 8u, 1, 256, (CudaBuf *[]){delta, zb, wb, ob[0]}, 4, &np, sizeof np);
+        run(fused, H, 1, 384, (CudaBuf *[]){xb, kb, hb[1], db, a[1], b[1], rb, sb[1], zb, wb, ob[1], conv, seen}, 13, &fp, sizeof fp);
+        char what[128];
+        struct { const char *name; CudaBuf **buf; size_t bytes; } parts[] = {{"output", ob, outn}, {"history", hb, (size_t)3 * C * 4}, {"state", sb, (size_t)STATE * 4}};
+        for (int k = 0; k < 3; k++) {
+            for (int s = 0; s < 2; s++) download(parts[k].buf[s], got[s], parts[k].bytes);
+            snprintf(what, sizeof what, "ssm_prompt_fused %s, chunk %u of T=%u inputs to %g%s%s", parts[k].name, i, t, wide, half ? " F16 weights" : "", per_head ? " norm per head" : "");
+            same_bytes(what, got[0], got[1], parts[k].bytes);
+        }
+        off = (off + t) % 3u;
+        cuda_free_buffer(xb); cuda_free_buffer(zb);
+        for (int s = 0; s < 2; s++) { cuda_free_buffer(a[s]); cuda_free_buffer(b[s]); }
+    }
+    printf("PASS ssm_prompt_fused %u chunks of %u to %u tokens, inputs to %g%s%s\n", n, T[0], T[n - 1], wide, half ? " F16 weights" : "", per_head ? " norm per head" : "");
+    cases++;
+    CudaBuf *all[] = {kb, db, rb, wb, hb[0], hb[1], sb[0], sb[1], ob[0], ob[1], conv, delta, seen};
+    for (unsigned i = 0; i < sizeof all / sizeof all[0]; i++) cuda_free_buffer(all[i]);
+    free(x); free(z); free(ab); free(history); free(state); free(weight); free(kernel); free(bias); free(rate); free(mark); free(got[0]); free(got[1]);
 }
 
 static int by_value(const void *x, const void *y) {
@@ -446,6 +537,87 @@ static void down_parts(unsigned T, unsigned R, unsigned parts) {
     free(w); free(x); free(s); free(c); free(h); free(got); free(table);
 }
 
+// F16 values of 1/64 to 1, of either sign.
+static void random_halves(uint16_t *p, size_t n) {
+    for (size_t i = 0; i < n; i++) p[i] = (uint16_t)((next() & 0x8000u) | (9u + next() % 6u) << 10 | (next() & 0x3ffu));
+}
+// A token mixer (ffn 0: one F16 copy of its output) or an FFN mixer (ffn 1: two
+// F16 halves and Q8 rows); acc_zero: it also clears the block accumulator.
+// steep: activations so large that many outputs have all four gates below -87,
+// where the launch's short sigmoid is not the long one's equal.
+static void hc_mixer(unsigned T, unsigned ffn, unsigned acc_zero, unsigned steep) {
+    enum { RES, LO, RINV, MIXED, ACC, ACT16, Q8, KINDS };
+    static const char *names[KINDS] = {"streams", "inject values", "1/rms", "output", "block accumulator", "F16 output", "Q8 output"};
+    const unsigned n = 2048, hc = 4, hn = hc * n, rank = 256, stride = rank + hc, groups = (T + 31) / 32, lag = T > 1536 ? 10 : 24;
+    const unsigned x16_mode = ffn ? 2 : 1, act_off = 2 * T * n;
+    const size_t rows = T, part_bytes = (size_t)groups * 32 * hc * 272 * 4, sums_bytes = rows * stride * hc * 4;
+    const size_t sizes[KINDS] = {rows * hn * 4, rows * stride * 4, rows * hc * 4, rows * n * 4, rows * n * 4, rows * hn * 2, rows * n / 128 * 144};
+    // What later launches read of each.
+    const size_t used[KINDS] = {sizes[RES], sizes[LO], sizes[RINV], sizes[MIXED], sizes[ACC], rows * n * 2 * x16_mode, ffn ? sizes[Q8] : 0};
+    CudaPipe *combine = pipeline("qwen4_hc_combine_norm"), *low = pipeline("qwen4_hc_lo_f16");
+    CudaPipe *up = pipeline(ffn ? "qwen4_hc_up_mix_wmma_q8" : "qwen4_hc_up_mix_wmma"), *whole = pipeline(ffn ? "qwen4_hc_mixer_q8" : "qwen4_hc_mixer");
+    float *res = allocate(sizes[RES]), *lo = allocate(sizes[LO]), *h = allocate(sizes[MIXED]), *wn = allocate((size_t)hn * 4);
+    uint16_t *d = allocate((size_t)stride * hn * 2), *u = allocate((size_t)hn * rank * 2);
+    uint32_t *other = allocate(sizes[RES]), *a = allocate(sizes[RES]), *b = allocate(sizes[RES]), zero[160] = {0}, sync_words[160];
+    for (size_t i = 0; i < rows * hn; i++) res[i] = random_value() * (i % 13u == 0u ? 50.0f : 2.0f);
+    for (size_t i = 0; i < rows * n; i++) h[i] = random_value() * (i % 17u == 0u ? 9.0f : 0.3f);
+    for (size_t i = 0; i < rows * stride; i++) lo[i] = random_value() * 3.0f;
+    for (size_t i = 0; i < hn; i++) wn[i] = (1.0f + 0.5f * random_value()) * (steep ? 3.0f : 1.0f);
+    random_halves(d, (size_t)stride * hn);
+    random_halves(u, (size_t)hn * rank);
+    memset(other, 0x5a, sizes[RES]);
+    CudaBuf *hb = upload(h, sizes[MIXED]), *wb = upload(wn, (size_t)hn * 4), *db = upload(d, (size_t)stride * hn * 2), *ub = upload(u, (size_t)hn * rank * 2);
+    CudaBuf *act = cuda_create_buffer(ctx, rows * rank * 4), *sums = cuda_create_buffer(ctx, sums_bytes), *part = cuda_create_buffer(ctx, part_bytes), *sync = upload(zero, sizeof zero);
+    if (!act || !sums || !part) fail("device allocation");
+    CudaBuf *x[2][KINDS];
+    for (unsigned k = 0; k < 2; k++)
+        for (unsigned i = 0; i < KINDS; i++) x[k][i] = upload(i == RES ? (void *)res : i == LO ? (void *)lo : (void *)other, sizes[i]);
+    const HcPush cp = {n, hc, rank, stride, 1e-6f, 7};
+    const LoPush lp = {hc, rank, stride, hc, T * stride, act_off};
+    const UpMixPush up_push = {n, T, rank, act_off, x16_mode, T * n, acc_zero};
+    run(combine, hc, T, 1024, (CudaBuf *[]){x[0][RES], hb, x[0][LO], wb, x[0][MIXED], x[0][ACT16], x[0][RINV]}, 7, &cp, sizeof cp);
+    cuda_cublas_hgemm_strided_batched(ctx, 1, 0, stride, T, n, db, 0, hn, n, x[0][ACT16], 0, hn, n, sums, 0, stride, (long long)stride * T, hc, 0.0f);
+    run(low, (stride + 255) / 256, T, 256, (CudaBuf *[]){sums, x[0][LO], act, x[0][ACT16]}, 4, &lp, sizeof lp);
+    run(up, n / 128, groups, 256, (CudaBuf *[]){ub, x[0][ACT16], x[0][RES], x[0][RINV], wb, x[0][MIXED], x[0][ACC], x[0][ACT16], x[0][Q8]}, ffn ? 9 : 8, &up_push, sizeof up_push);
+    download(sums, a, sums_bytes);
+    unsigned shift = 6;
+    for (;; shift++) {
+        if (shift > 8) fail("hipBLASLt adds up the mixer's down projection in an order that qwen4_hc_mixer does not have");
+        cuda_upload(ctx, x[1][RES], res, sizes[RES]);
+        cuda_upload(ctx, x[1][LO], lo, sizes[LO]);
+        const MixerPush mp = {n, T, rank, stride, 1e-6f, lag, shift, x16_mode, T * n, acc_zero};
+        run(whole, 6 * (groups + lag), 1, 1024, (CudaBuf *[]){x[1][RES], hb, x[1][LO], wb, db, ub, x[1][RINV], part, sync, x[1][MIXED], x[1][ACC], x[1][ACT16], x[1][Q8]}, 13, &mp, sizeof mp);
+        download(sync, sync_words, sizeof sync_words);
+        if (memcmp(sync_words, zero, sizeof zero)) fail("qwen4_hc_mixer left a counter or gave up waiting");
+        download(part, b, part_bytes);
+        size_t differ = 0;
+        for (size_t t = 0; t < rows; t++)
+            for (unsigned s = 0; s < hc; s++) differ += memcmp(a + (s * rows + t) * stride, b + ((t / 32 * hc + s) * 32 + t % 32) * 272, (size_t)stride * 4) != 0;
+        if (!differ) break;
+    }
+    char what[112];
+    for (unsigned i = 0; i < KINDS; i++) {
+        if (!used[i]) continue;
+        download(x[0][i], a, sizes[i]);
+        download(x[1][i], b, sizes[i]);
+        // Of the low-rank rows only the inject values: the launch keeps the rest.
+        if (i == LO) for (size_t t = 0; t < rows; t++) { memset(a + t * stride, 0, rank * 4); memset(b + t * stride, 0, rank * 4); }
+        snprintf(what, sizeof what, "qwen4_hc_mixer%s T=%u %s", ffn ? "_q8" : "", T, names[i]);
+        if (i == ACC) for (size_t w = 0; w < sizes[i] / 4; w++) if (a[w] != (acc_zero ? 0u : 0x5a5a5a5au)) fail(what);
+        if (i == MIXED && !memcmp(a, other, sizes[i])) fail("qwen4_hc_up_mix_wmma wrote nothing");
+        same_bytes(what, a, b, used[i]);
+    }
+    size_t tiny = 0;
+    download(x[0][MIXED], a, sizes[MIXED]);
+    for (size_t w = 0; w < sizes[MIXED] / 4; w++) tiny += fabsf(((float *)a)[w]) < 1e-30f;
+    if (steep && tiny < 1000) fail("too few outputs that all four streams shut");
+    printf("PASS qwen4_hc_mixer%s T=%u acc_zero=%u (sums start 128 columns on every %u tokens; %zu outputs below 1e-30)\n", ffn ? "_q8" : "", T, acc_zero, 1u << shift, tiny);
+    cases++;
+    for (unsigned k = 0; k < 2; k++) for (unsigned i = 0; i < KINDS; i++) cuda_free_buffer(x[k][i]);
+    cuda_free_buffer(hb); cuda_free_buffer(wb); cuda_free_buffer(db); cuda_free_buffer(ub); cuda_free_buffer(act); cuda_free_buffer(sums); cuda_free_buffer(part); cuda_free_buffer(sync);
+    free(res); free(lo); free(h); free(wn); free(d); free(u); free(other); free(a); free(b);
+}
+
 int main(void) {
     src = source();
     ctx = cuda_init(0);
@@ -460,6 +632,16 @@ int main(void) {
     combine(128, 4, 9, 1);
     for (unsigned flags = 0; flags < 8; flags++) gated_norm(flags & 1u ? 37u : 300u, flags);
     gated_norm(1, 6);
+    unsigned lengths[72], over[200];
+    for (unsigned i = 0; i < 72; i++) lengths[i] = i + 1u; // every remainder, and short of every ring's length
+    ssm_prompt(lengths, 72, 1.0f, 0, 0);
+    ssm_prompt(lengths, 72, 90.0f, 1, 1);
+    const unsigned chunks[] = {257, 1000, 2047, 2048, 130, 1777, 2048};
+    ssm_prompt(chunks, 7, 1.0f, 0, 0);
+    ssm_prompt(chunks, 7, 90.0f, 0, 1);
+    ssm_prompt(chunks, 7, 4.0f, 1, 0);
+    for (unsigned i = 0; i < 200; i++) over[i] = 512;
+    ssm_prompt(over, 200, 2.0f, 0, 0);
     order(64, 16);
     order(2048, 16);
     order(64, 64);
@@ -475,6 +657,8 @@ int main(void) {
     down_parts(1100, 64, 4);
     down_parts(300, 64, 16);
     down_parts(61, 16, 2);
+    const unsigned mixers[][4] = {{2048, 0, 0, 0}, {2048, 1, 1, 0}, {1537, 1, 0, 0}, {1000, 0, 1, 0}, {960, 1, 0, 0}, {800, 0, 0, 0}, {512, 1, 1, 0}, {257, 0, 0, 0}, {256, 1, 0, 0}, {2048, 0, 0, 1}, {700, 1, 0, 1}};
+    for (unsigned i = 0; i < sizeof mixers / sizeof mixers[0]; i++) hc_mixer(mixers[i][0], mixers[i][1], mixers[i][2], mixers[i][3]);
     printf("PASS %u prefill twin cases; every output matches the launches it replaces byte for byte\n", cases);
     return 0;
 }

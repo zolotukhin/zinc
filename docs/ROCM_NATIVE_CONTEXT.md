@@ -679,6 +679,45 @@ It needs a workgroup processor for every head, which are 32 in Qwen4. Smaller
 cards such as the RX 9070 with its 28 keep the scan before it, and so does Qwen 3.8
 27B with 48 heads; `ZINC_SSM_SCAN_GROUPS` only concerns that one.
 
+### Convolution, scan and norm in one launch
+
+Around that scan stood three more launches. The convolution before it wrote q, k
+and v of the whole chunk to memory, 67 MB for 2,048 tokens, and the scan read
+them back; the norm after it did the same with the scan's outputs. And while the
+scan ran, 128 waves each at a chain of dependent sums, the vector units had
+little else to do.
+
+`ssm_prompt_fused` runs all of it side by side. A head has a workgroup of 12 waves
+on a workgroup processor of its own: four scan, and eight work around them on
+blocks of four tokens, two waves each for q, for k, for v with the gates, and for
+the norm. v and the outputs pass through shared memory, and q and k through a ring
+of 64 tokens that stays in the L2 cache, because the scan needs them in scalar
+registers. Every wave publishes how far the scan may go, or how far it has gone,
+and waits only for what it needs. In practice the scan hardly waits at all: the
+launch takes 436 us for 2,048 tokens, where the four took about 750.
+
+The arithmetic and its order are those of the four launches, so the results are bit
+for bit the same. The SiLU and the gate use a shorter exponential inside the range
+where it gives the same bits, checked for every float, and the old one outside.
+`tools/validate_rocm_prefill_twins.c` compares outputs, convolution history and
+state over chains of chunks of every length up to 72 tokens and up to 2,048.
+`ZINC_SSM_PROMPT_FUSED=0` goes back to separate launches. Medians of interleaved
+runs in one process with the default server's 2,691 MiB of F16 weights, the same
+logits from both:
+
+| Prompt | `ZINC_SSM_PROMPT_FUSED=0` |  Default |       |
+| -----: | ------------------------: | -------: | ----: |
+|    150 |                   41.7 ms |  40.9 ms | -1.9% |
+|    300 |                   52.9 ms |  51.7 ms | -2.3% |
+|    435 |                   62.4 ms |  61.0 ms | -2.2% |
+|    600 |                   74.8 ms |  73.0 ms | -2.4% |
+|  1,000 |                  107.7 ms | 103.8 ms | -3.6% |
+|  1,500 |                  153.6 ms | 147.9 ms | -3.7% |
+|  4,000 |                  384.3 ms | 367.3 ms | -4.4% |
+| 16,384 |                  1,643 ms | 1,574 ms | -4.2% |
+
+It runs wherever the scan in scalar registers does.
+
 ### The routed down projection in parts
 
 For a 2,048-token chunk the routed experts' down projection writes 128 MiB, and
@@ -691,6 +730,86 @@ which `tools/validate_rocm_prefill_twins.c` compares.
 
 On the R9700 one launch each (`ZINC_MOE_DOWN_PARTS=1`) takes 2.0% longer for a
 16,384-token prompt, 1.7% for 1,500 tokens and 1.3% for 1,000.
+
+### A prompt chunk's mixer in one launch
+
+Before every token mixer and every MoE block a hyper-connection mixer turns four
+residual streams into the block's input. For a prompt chunk that took four
+launches: add the last block's output to the streams and normalize them, project
+their 8,192 columns down to 256, squash the result, and project it back up to
+gate the streams. Each did little arithmetic on a lot of memory. The streams of
+2,048 tokens are 67 MB, and they were read, written and read again, with a 34 MB
+F16 copy written and read in between.
+
+`qwen4_hc_mixer` does all four in one launch, 32 tokens at a time. A workgroup
+keeps one stream of its 32 tokens in registers from the addition to the
+projection, so the F16 copy is never written, and the way back up finds the
+streams' rows still in the last-level cache. The workgroups take their work in
+the order they start and count finished groups of tokens; the second half of a
+group's work follows ten steps behind the first, late enough that it seldom waits
+and early enough that its rows are still there.
+
+The down projection was a hipBLAS call, and floating-point sums depend on their
+order, so the kernel adds up in hipBLASLt's. That order changes with the number
+of tokens: hipBLASLt has kernels of 64, 128 and 256 tokens a workgroup, and every
+workgroup starts its sums at another column. At start-up the engine compares the
+partial sums for all lengths from 256 tokens to a full chunk, and whole mixers for
+three lengths. A length whose sums are not the same bits keeps the four launches,
+and so does every length if the check fails. The log says which.
+
+The way back up needs a sigmoid for every value of every stream. The kernel uses
+a shorter one that gives the same bits for every input above -87.3. Tiles with a
+gate below -87 are computed again with the long one, so the output is the same
+for any input.
+
+`ZINC_HC_MIXER=0` goes back to the four launches, which chunks of fewer than 256
+tokens always use. `tools/validate_rocm_prefill_twins.c` compares everything that
+later launches read.
+
+### The routed experts in blocks of 256 rows
+
+Multiplying Q4_K expert weights is the largest part of prompt processing. An
+expert's tokens are split into tiles of up to 64, and a workgroup multiplied 128
+rows of the expert with one tile. `gemm_q4k_experts_grouped_i8_m256` takes 256
+rows, so a tile's activations make half as many trips from memory, and its loop
+is written in assembly:
+
+- Three activation buffers take turns in LDS. A wave stores its share of the next
+  128 columns before it computes the current ones, and asks for the next weights
+  as soon as registers are free, so it seldom waits for either.
+- An activation row takes 144 bytes. LDS has 32 banks of four bytes, and at that
+  distance eight lanes that read eight rows at once use all of them.
+- The rows' scales stay in registers. They reach the lanes that need them by a
+  permute with fixed selectors, which costs no more than an addition.
+
+Every sum adds up in the order of the kernel before it, so the output is the same
+word for word; `tools/validate_rocm_mixed_experts.c` compares both. On the R9700
+a layer's gate or up projection for 2,048 tokens takes 357 us instead of 487, and
+its down projection 549 instead of 622 as one launch. `ZINC_MOE_M256=0` goes back.
+Weights of other types keep their own kernels.
+
+An expert's gate and up projections multiply the same tile of activations, and all
+that follows is their SwiGLU, packed to Q8 for the down projection.
+`gemm_q4k_experts_gate_up_q8_m256` does the three in one launch: both products come
+out of one loop with one staging of the activations, and only the 8 MB of packed rows
+go to memory, where two launches wrote 67 MB for a third to read. For 2,048 tokens
+that takes 716 us instead of 841, with the same words.
+`ZINC_MOE_GATE_UP_Q8=0` keeps the three launches, and so does `ZINC_MOE_M256=0`.
+
+Prefill with the mixer in one launch, the expert blocks of 256 rows, and gate and up
+together, medians of five to seven interleaved runs in one process with the default
+server's 2,691 MiB of F16 weights and the same logits from all of them. These runs
+were made with the convolution, scan and norm still in separate launches:
+
+| Prompt | None of the three | `ZINC_HC_MIXER=0` | `ZINC_MOE_M256=0` | `ZINC_MOE_GATE_UP_Q8=0` | All three |        |
+| -----: | ----------------: | ----------------: | ----------------: | ----------------------: | --------: | -----: |
+|    300 |           56.2 ms |           54.2 ms |           54.9 ms |                 53.4 ms |   52.8 ms |  -6.0% |
+|    435 |           69.4 ms |           65.8 ms |           66.0 ms |                 64.0 ms |   62.4 ms | -10.1% |
+|    600 |           84.6 ms |           78.9 ms |           80.6 ms |                 77.1 ms |   75.0 ms | -11.3% |
+|  1,000 |          125.4 ms |          115.9 ms |          117.6 ms |                110.6 ms |  108.0 ms | -13.9% |
+|  1,500 |          180.4 ms |          164.8 ms |          170.4 ms |                158.3 ms |  154.5 ms | -14.4% |
+|  4,000 |          458.5 ms |          416.9 ms |          428.5 ms |                395.0 ms |  386.5 ms | -15.7% |
+| 16,384 |          1,943 ms |          1,773 ms |          1,826 ms |                1,693 ms |  1,655 ms | -14.8% |
 
 ### MTP with the Q8 cache
 

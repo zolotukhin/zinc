@@ -59,6 +59,23 @@ const norm_down_up_tok_max: u32 = 8;
 /// (kZincHcRrRows in kernels.cu).
 const hc_rr_rows: u32 = 2;
 const HcUpMixWmmaPush = extern struct { n: u32, T: u32, rank: u32, act_off: u32 = 0, x16_mode: u32 = 0, x16_lo: u32 = 0, acc_zero: u32 = 1 };
+const HcMixerPush = extern struct { n: u32, T: u32, rank: u32, stride: u32, eps: f32, lag: u32, k_shift: u32, x16_mode: u32 = 0, x16_lo: u32 = 0, acc_zero: u32 = 0 };
+const HcMixerSumsPush = extern struct { T: u32 };
+const RowsDifferPush = extern struct { rows: u32, cols: u32, stride: u32, first: u32 = 0 };
+/// Fewest and most tokens whose mixer runs as one launch (State.mixerLaunch).
+/// At 200 the four launches are as fast.
+const mixer_launch_min: u32 = 256;
+const mixer_launch_max: u32 = 4096;
+/// Chunk lengths of one entry in State.mixer_shift.
+const mixer_class: u32 = 16;
+/// Token groups of qwen4_hc_mixer, and floats of a row of its partial sums.
+const mixer_group: u32 = 32;
+const mixer_part_row: u32 = 272;
+/// K-slices of the down projection, one a residual stream: hgemmAct16's.
+const mixer_parts: u32 = 4;
+/// Words of qwen4_hc_mixer's sync buffer: a ticket counter, a give-up flag and,
+/// from word 32, a counter for each group of a chunk.
+const mixer_sync_words: u32 = 32 + mixer_launch_max / mixer_group;
 const QsaKeyPush = extern struct { dim: u32, base: u32, T: u32, g0: u32, kpool: u32, rope_half: u32, eps: f32, ring: u32 };
 const QsaQPush = extern struct { dim: u32, base: u32, rope_half: u32, eps: f32 };
 /// Byte-match kernels.cu's QsaQStorePush, DmmvPush and DmmvBf16PairPush.
@@ -215,6 +232,12 @@ const Pipes = struct {
     hc_up_mix_tok: [7]CudaPipeline,
     hc_up_mix_wmma: CudaPipeline,
     hc_up_mix_wmma_q8: CudaPipeline,
+    /// A block combine and the next mixer over a prompt chunk in one launch (ROCm).
+    hc_mixer: CudaPipeline,
+    hc_mixer_q8: CudaPipeline,
+    /// Compare its results with those of the launches it replaces.
+    hc_mixer_sums_differ: CudaPipeline,
+    rows_differ: CudaPipeline,
     /// A one-token mixer's down projection and up mix in one launch (ROCm).
     hc_down_up_q8: CudaPipeline,
     hc_down_up_bf16: CudaPipeline,
@@ -599,6 +622,13 @@ pub const State = struct {
     /// A block's combine also runs the next mixer's grouped norm
     /// (ZINC_QWEN4_FUSED_COMBINE=0 keeps them apart).
     fused_combine: bool,
+    /// The chunk lengths whose block combine runs with the next mixer as one
+    /// launch (mixerLaunch): entry i is for 16 (i - 1) + 1 to 16 i tokens and
+    /// holds HcMixerPush.k_shift, or 0 where that launch has not given the
+    /// same words as the four it replaces (checkMixerLaunch).
+    mixer_shift: [mixer_launch_max / mixer_class + 1]u8 = @splat(0),
+    /// That launch's tickets and counters, all 0 between launches.
+    mixer_sync: CudaBuffer = no_buffer,
     /// A decode token's indexer K and Q projections in one launch, then its
     /// key's store with the query heads (ZINC_QSA_PROLOGUE=0 keeps four).
     fused_prologue: bool,
@@ -657,6 +687,10 @@ pub const State = struct {
             },
             .hc_up_mix_wmma = try guard.createPipeline(src, "qwen4_hc_up_mix_wmma"),
             .hc_up_mix_wmma_q8 = try guard.createPipeline(src, "qwen4_hc_up_mix_wmma_q8"),
+            .hc_mixer = try guard.createPipeline(src, "qwen4_hc_mixer"),
+            .hc_mixer_q8 = try guard.createPipeline(src, "qwen4_hc_mixer_q8"),
+            .hc_mixer_sums_differ = try guard.createPipeline(src, "qwen4_hc_mixer_sums_differ"),
+            .rows_differ = try guard.createPipeline(src, "rows_differ"),
             .hc_down_up_q8 = try guard.createPipeline(src, "qwen4_hc_down_up_q8"),
             .hc_down_up_bf16 = try guard.createPipeline(src, "qwen4_hc_down_up_bf16"),
             .hc_norm_down_up_q8 = try guard.createPipeline(src, "qwen4_hc_norm_down_up_q8"),
@@ -1331,6 +1365,7 @@ pub const State = struct {
         }
         self.one.destroy();
         if (self.batch) |*sc| sc.destroy();
+        buffer.freeBuffer(&self.mixer_sync);
         buffer.freeBuffer(&self.wide);
         allocator.free(self.mixers);
         if (self.ple) |*p| {
@@ -1422,7 +1457,7 @@ pub const State = struct {
     pub fn mixDispatch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, sc: *Scratch, T: u32, L: u32, mixer: Mixer, out: *const CudaBuffer, acc: *const CudaBuffer) void {
         // A combine left for this mixer runs in its launch below; one left
         // for another mixer (not expected) is recorded first.
-        const pending: ?PendingCombine = if (sc.pending) |p| if (p.T == T and p.next.L == L and p.next.mixer == mixer) p else blk: {
+        var pending: ?PendingCombine = if (sc.pending) |p| if (p.T == T and p.next.L == L and p.next.mixer == mixer) p else blk: {
             self.flushCombine(cmd, sc);
             break :blk null;
         } else null;
@@ -1470,6 +1505,17 @@ pub const State = struct {
         const act_off: u32 = if (x16_mode != 0) 2 * T * self.n else 0;
         fwd.act16_pre = null;
         fwd.act_q8_pre = 0;
+        if (pending) |p| if (T >= mixer_launch_min) {
+            if (self.mixerLaunch(fwd, cmd, sc, p, tensors, L, mixer, x16_mode, out, acc)) {
+                fwd.splitk_scratch = null;
+                fwd.act16_ready = false;
+                return;
+            }
+            // The four launches then: the combine and norm is the first.
+            sc.pending = p;
+            self.flushCombine(cmd, sc);
+            pending = null;
+        };
         const fused = if (T == 1) self.fusedDownUp(fwd, cmd, sc, pending, tensors, stride, mixer, out, acc, &sc.xn, &sc.lo) else if (pending) |p| self.fusedNormDownUpTok(fwd, cmd, sc, p, tensors, stride, mixer, out, acc) else false;
         if (fused) {
             fwd.splitk_defer = false;
@@ -1722,6 +1768,208 @@ pub const State = struct {
         };
     }
 
+    /// Whether a block of a prompt mixer's launch gave up waiting for the ones
+    /// before it (a bug: they run already when it starts) and went on.
+    pub fn mixerGaveUp(self: *const State, ctx: ?*shim.CudaCtx) bool {
+        if (self.mixer_sync.handle == null) return false;
+        var words: [2]u32 = @splat(0);
+        buffer.download(ctx, &self.mixer_sync, std.mem.asBytes(&words));
+        return words[1] != 0;
+    }
+
+    /// HcMixerPush.k_shift for a chunk of `T` tokens, 0 for four launches.
+    fn mixerShift(self: *const State, T: u32) u32 {
+        return if (T >= mixer_launch_min and T <= mixer_launch_max) self.mixer_shift[ceilDiv(T, mixer_class)] else 0;
+    }
+
+    /// Whether a chunk of `T` tokens leaves a block's combine to the next
+    /// mixer's launch (mixerLaunch): settings and shapes, never free VRAM.
+    /// Only on the batch scratch, whose next recording is that mixer's
+    /// (the prefill layer loop; see combineDispatch).
+    fn mixerLaunchOn(self: *const State, fwd: anytype, sc: *const Scratch, T: u32, tensors: MixerTensors, stride: u32) bool {
+        if (self.mixerShift(T) == 0 or self.batch == null or @intFromPtr(sc) != @intFromPtr(&self.batch.?)) return false;
+        const hn = self.layout.hc * self.n;
+        return envOn("ZINC_HC_MIXER") and fwd.hgemmParts() == mixer_parts and mixerPartBytes(T) <= sc.gate.size and
+            fwd.f16WeightPairFits(tensors.down, stride, hn, tensors.up, hn, self.layout.hc_rank);
+    }
+
+    /// The combine and norm that combineDispatch left pending, this mixer's
+    /// down projection, its low-rank activation and its up mix over a prompt
+    /// chunk in one launch (qwen4_hc_mixer, ZINC_HC_MIXER): groups of 32
+    /// tokens go through all of it while they are in the cache. The same words
+    /// as the four launches, except that the normalized F16 rows and the
+    /// low-rank values, which nothing reads after the mixer, stay on the
+    /// chip. The partial sums go into `gate`, free until the next mixer.
+    /// Returns false, with nothing but weight conversions recorded, when the
+    /// weights' copies cannot be had.
+    fn mixerLaunch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, sc: *Scratch, p: PendingCombine, tensors: MixerTensors, L: u32, mixer: Mixer, x16_mode: u32, out: *const CudaBuffer, acc: *const CudaBuffer) bool {
+        const T = p.T;
+        const hn = self.layout.hc * self.n;
+        const act16 = p.half orelse return false;
+        var w = fwd.f16WeightPair(cmd, tensors.down, p.push.stride, hn, tensors.up, hn, self.layout.hc_rank) orelse return false;
+        defer w.deinit();
+        const skip_acc = fwd.accSkippable(acc, mixer == .ffn, L, T); // see mixDispatch
+        const push = HcMixerPush{ .n = self.n, .T = T, .rank = self.layout.hc_rank, .stride = p.push.stride, .eps = self.eps, .lag = mixerLag(T), .k_shift = self.mixerShift(T), .x16_mode = x16_mode, .x16_lo = T * self.n, .acc_zero = @intFromBool(!skip_acc) };
+        const q8: ?*const CudaBuffer = if (mixer == .ffn and envOn("ZINC_QWEN4_UP_MIX_Q8")) fwd.q8Activations() else null;
+        cmd.dispatch(if (q8 != null) &self.pipes.hc_mixer_q8 else &self.pipes.hc_mixer, mixerGrid(T), .{ 1024, 1, 1 }, &.{ &sc.res, p.hidden, &sc.lo, &tensors.norm.gpu_buffer, &w.a, &w.b, &sc.rinv, &sc.gate, &self.mixer_sync, out, acc, act16, q8 orelse act16 }, &push, @sizeOf(HcMixerPush), 0);
+        if (skip_acc) fwd.hidden_unzeroed = true;
+        if (q8 != null) fwd.act_q8_pre = @intFromPtr(out.handle);
+        if (x16_mode != 0) fwd.act16_pre = .{ .src = @intFromPtr(out.handle), .n = T * self.n, .split = x16_mode == 2 };
+        return true;
+    }
+
+    /// Fill in mixer_shift: the chunk lengths for which one launch gives the
+    /// same words here as the four it replaces. Its down projection adds up
+    /// in hipBLASLt's order, which is hipBLASLt's own business: it depends on
+    /// the length, and another version or card may do it differently. A length
+    /// whose order is not one of the kernel's three keeps the four launches,
+    /// and so do all of them after an error, with a log line. ZINC_HC_MIXER=0
+    /// keeps them without a check.
+    pub fn checkMixerLaunch(self: *State, fwd: anytype) void {
+        if (comptime !is_rocm) return;
+        if (!envOn("ZINC_HC_MIXER") or !self.fused_combine or !hcUpMixWmmaOn() or
+            self.layout.hc != 4 or self.n != 2048 or self.layout.hc_rank != 256) return;
+        for ([_]*const LoadedTensor{ self.mixers[0].down, self.mixers[0].up }) |w| if (w.info.type_ != .q8_0 and w.info.type_ != .bf16) return;
+        self.findMixerShifts(fwd) catch |err| {
+            self.mixer_shift = @splat(0);
+            log.warn("prompt mixers: four launches each (the check of the single one failed: {s})", .{@errorName(err)});
+        };
+    }
+
+    /// checkMixerLaunch's work, on the first layer's token mixer and
+    /// pseudo-random streams: the partial sums for the longest and shortest
+    /// length of every entry, then whole mixers. Frees everything it
+    /// allocates but mixer_sync.
+    fn findMixerShifts(self: *State, fwd: anytype) !void {
+        const t0 = host_io.milliTimestamp();
+        const ctx = fwd.ctx;
+        const n = self.n;
+        const hc = self.layout.hc;
+        const hn = hc * n;
+        const rank = self.layout.hc_rank;
+        const stride = rank + hc;
+        const tensors = self.mixers[0];
+        const longest = @min(fwd.requestedChunk(), mixer_launch_max);
+        if (longest < mixer_launch_min) return;
+        const rows: usize = longest;
+
+        self.mixer_sync = try buffer.createBuffer(ctx, mixer_sync_words * f4);
+        const zeros: [mixer_sync_words]u32 = @splat(0);
+        buffer.upload(ctx, &self.mixer_sync, std.mem.asBytes(&zeros));
+
+        var bufs = CheckBuffers{ .ctx = ctx };
+        defer bufs.deinit();
+        const down16 = try bufs.make(@as(usize, stride) * hn * 2);
+        const up16 = try bufs.make(@as(usize, hn) * rank * 2);
+        const hidden = try bufs.make(rows * n * f4);
+        const act16 = try bufs.make(rows * hn * 2);
+        const sums = try bufs.make(rows * stride * mixer_parts * f4);
+        const part = try bufs.make(mixerPartBytes(longest));
+        const count = try bufs.make(2 * f4);
+        buffer.upload(ctx, count, std.mem.asBytes(zeros[0..2]));
+        // What the four launches (first) and the one work on.
+        const Form = struct { res: *CudaBuffer, lo: *CudaBuffer, rinv: *CudaBuffer, out: *CudaBuffer };
+        var forms: [2]Form = undefined;
+        for (&forms) |*f| f.* = .{ .res = try bufs.make(rows * hn * f4), .lo = try bufs.make(rows * stride * f4), .rinv = try bufs.make(rows * hc * f4), .out = try bufs.make(rows * n * f4) };
+        const four, const one = forms;
+
+        // Streams and inject values, the same again every 128 tokens: what
+        // changes from one block of tokens to the next is where its sums start.
+        const values = try fwd.allocator.alloc(f32, rows * hn);
+        defer fwd.allocator.free(values);
+        const period = 128 * @as(usize, hn);
+        var prng = std.Random.DefaultPrng.init(0x5eed_4a11);
+        const rnd = prng.random();
+        for (values[0..period]) |*x| x.* = rnd.float(f32) * 2.0 - 1.0;
+        var at = period;
+        while (at < values.len) : (at += period) @memcpy(values[at..][0..@min(period, values.len - at)], values[0..@min(period, values.len - at)]);
+        const inject = std.mem.sliceAsBytes(values[0 .. rows * stride]);
+        for (forms) |f| {
+            buffer.upload(ctx, f.res, std.mem.sliceAsBytes(values));
+            buffer.upload(ctx, f.lo, inject);
+        }
+        const block_out = std.mem.sliceAsBytes(values[0 .. rows * n]);
+
+        const norm = &tensors.norm.gpu_buffer;
+        const combine: HcPush = push: {
+            var push = self.hcPush(stride);
+            push.f16_out = 7;
+            break :push push;
+        };
+        // First the order of the sums. A block output of zeros leaves the
+        // streams as they are, so every launch starts from the same ones and
+        // their normalized rows are needed once.
+        {
+            const nothing = try fwd.allocator.alloc(u8, block_out.len);
+            defer fwd.allocator.free(nothing);
+            @memset(nothing, 0);
+            buffer.upload(ctx, hidden, nothing);
+            var cmd = try command.beginCommand(ctx);
+            fwd.f16Convert(&cmd, tensors.down, stride, hn, down16);
+            fwd.f16Convert(&cmd, tensors.up, hn, rank, up16);
+            cmd.dispatch(&self.pipes.hc_combine_norm, .{ hc, longest, 1 }, .{ hc_norm_threads, 1, 1 }, &.{ four.res, hidden, four.lo, norm, four.out, act16, four.rinv }, &combine, @sizeOf(HcPush), 0);
+            cmd.commitAndWait();
+            try fwd.checkExecution();
+        }
+        var counted = [2]u32{ 0, 0 };
+        var lengths: u32 = 0;
+        var last: u32 = 6;
+        for (ceilDiv(mixer_launch_min, mixer_class)..ceilDiv(longest, mixer_class) + 1) |class| {
+            const most: u32 = @min(@as(u32, @intCast(class)) * mixer_class, longest);
+            const fewest: u32 = @max((@as(u32, @intCast(class)) - 1) * mixer_class + 1, mixer_launch_min);
+            const shift: u32 = for ([_]u32{ last, 6, 7, 8 }, 0..) |s, i| {
+                if (i != 0 and s == last) continue;
+                const same = for ([_]u32{ most, fewest }) |T| {
+                    var cmd = try command.beginCommand(ctx);
+                    downSums(ctx, down16, act16, sums, stride, hn, T);
+                    const push = HcMixerPush{ .n = n, .T = T, .rank = rank, .stride = stride, .eps = self.eps, .lag = mixerLag(T), .k_shift = s };
+                    cmd.dispatch(&self.pipes.hc_mixer, mixerGrid(T), .{ 1024, 1, 1 }, &.{ one.res, hidden, one.lo, norm, down16, up16, one.rinv, part, &self.mixer_sync, one.out, one.out, act16, act16 }, &push, @sizeOf(HcMixerPush), 0);
+                    cmd.dispatch(&self.pipes.hc_mixer_sums_differ, .{ ceilDiv(T, mixer_group), mixer_parts, 1 }, .{ stride, 1, 1 }, &.{ sums, part, count }, &HcMixerSumsPush{ .T = T }, @sizeOf(HcMixerSumsPush), 0);
+                    cmd.commitAndWait();
+                    if (!try sameWords(fwd, count, &counted, T * mixer_parts * stride)) break false;
+                } else true;
+                if (same) break s;
+            } else 0;
+            self.mixer_shift[class] = @intCast(shift);
+            if (shift == 0) continue;
+            last = shift;
+            lengths += most - fewest + 1;
+        }
+
+        // Then whole mixers, with a block output to combine: the streams, the
+        // inject values, 1/rms and the output. Both start from the same inject
+        // values again (each launch above left its own mixer's in `one`), and
+        // the next length goes on from what this one leaves, equal by then.
+        buffer.upload(ctx, hidden, block_out);
+        for (forms) |f| buffer.upload(ctx, f.lo, inject);
+        for ([_]u32{ longest, 1000, 257 }) |T| {
+            if (T > longest or self.mixerShift(T) == 0) continue;
+            var cmd = try command.beginCommand(ctx);
+            cmd.dispatch(&self.pipes.hc_combine_norm, .{ hc, T, 1 }, .{ hc_norm_threads, 1, 1 }, &.{ four.res, hidden, four.lo, norm, four.out, act16, four.rinv }, &combine, @sizeOf(HcPush), 0);
+            downSums(ctx, down16, act16, sums, stride, hn, T);
+            const lp = HcLoF16Push{ .hc = hc, .rank = rank, .stride = stride, .parts = mixer_parts, .n_tot = T * stride };
+            cmd.dispatch(&self.pipes.hc_lo_f16, .{ ceilDiv(stride, 256), T, 1 }, .{ 256, 1, 1 }, &.{ sums, four.lo, four.out, act16 }, &lp, @sizeOf(HcLoF16Push), 0);
+            const up = HcUpMixWmmaPush{ .n = n, .T = T, .rank = rank, .acc_zero = 0 };
+            cmd.dispatch(&self.pipes.hc_up_mix_wmma, .{ n / 128, ceilDiv(T, 32), 1 }, .{ 256, 1, 1 }, &.{ up16, act16, four.res, four.rinv, norm, four.out, four.out, act16 }, &up, @sizeOf(HcUpMixWmmaPush), 0);
+            const push = HcMixerPush{ .n = n, .T = T, .rank = rank, .stride = stride, .eps = self.eps, .lag = mixerLag(T), .k_shift = self.mixerShift(T) };
+            cmd.dispatch(&self.pipes.hc_mixer, mixerGrid(T), .{ 1024, 1, 1 }, &.{ one.res, hidden, one.lo, norm, down16, up16, one.rinv, part, &self.mixer_sync, one.out, one.out, act16, act16 }, &push, @sizeOf(HcMixerPush), 0);
+            const parts = [_]struct { *const CudaBuffer, *const CudaBuffer, RowsDifferPush }{
+                .{ four.res, one.res, .{ .rows = T, .cols = hn, .stride = hn } },
+                .{ four.lo, one.lo, .{ .rows = T, .cols = hc, .stride = stride, .first = rank } },
+                .{ four.rinv, one.rinv, .{ .rows = T, .cols = hc, .stride = hc } },
+                .{ four.out, one.out, .{ .rows = T, .cols = n, .stride = n } },
+            };
+            var words: u32 = 0;
+            for (parts) |c| {
+                cmd.dispatch(&self.pipes.rows_differ, .{ ceilDiv(c[2].rows * c[2].cols, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ c[0], c[1], count }, &c[2], @sizeOf(RowsDifferPush), 0);
+                words += c[2].rows * c[2].cols;
+            }
+            cmd.commitAndWait();
+            if (!try sameWords(fwd, count, &counted, words)) return error.WordsDiffer;
+        }
+        log.info("prompt mixers: one launch each, the same words as the four it replaces, for {d} of the {d} lengths from {d} to {d} tokens (the check held {d} MiB and took {d} ms)", .{ lengths, longest - mixer_launch_min + 1, mixer_launch_min, longest, bufs.bytes >> 20, host_io.milliTimestamp() - t0 });
+    }
+
     /// Record a combine that combineDispatch left pending on `sc`, as it
     /// would have recorded it (qwen4_hc_combine_norm).
     pub fn flushCombine(self: *const State, cmd: *command.CudaCommand, sc: *Scratch) void {
@@ -1776,6 +2024,14 @@ pub const State = struct {
             // The two values each thread adds up stay in its registers for the
             // norm (ZINC_HC_NORM_KEEP=0 reads them back): the same bits.
             if (is_rocm and T > 1 and envOn("ZINC_HC_NORM_KEEP")) push.f16_out |= 4;
+            // A prompt chunk's go into the next mixer's launch (mixerLaunch).
+            if (push.f16_out & 3 == 3 and self.mixerLaunchOn(fwd, sc, T, tensors, push.stride)) {
+                sc.pending = .{ .next = nx, .hidden = hidden, .push = push, .T = T, .half = half };
+                sc.xn_for = nx;
+                sc.xn16 = true;
+                sc.xn32 = false;
+                return;
+            }
             cmd.dispatch(&self.pipes.hc_combine_norm, .{ self.layout.hc, T, 1 }, .{ hc_norm_threads, 1, 1 }, &.{ &sc.res, hidden, &sc.lo, &tensors.norm.gpu_buffer, &sc.xn, half orelse &sc.xn, &sc.rinv }, &push, @sizeOf(HcPush), 0);
             sc.xn_for = nx;
             sc.xn16 = half != null;
@@ -2014,6 +2270,63 @@ fn adviseWillNeed(model: *const loader.Model, table: *const LoadedTensor) void {
 
 fn ceilDiv(a: u32, b: u32) u32 {
     return (a + b - 1) / b;
+}
+
+/// Device buffers that live as long as a start-up check.
+const CheckBuffers = struct {
+    ctx: ?*shim.CudaCtx,
+    list: [16]CudaBuffer = @splat(no_buffer),
+    len: usize = 0,
+    bytes: usize = 0,
+
+    fn make(self: *CheckBuffers, size: usize) !*CudaBuffer {
+        self.list[self.len] = try buffer.createBuffer(self.ctx, size);
+        self.len += 1;
+        self.bytes += size;
+        return &self.list[self.len - 1];
+    }
+
+    fn deinit(self: *CheckBuffers) void {
+        for (self.list[0..self.len]) |*b| buffer.freeBuffer(b);
+    }
+};
+
+/// Whether the comparisons since `counted` was last read found no difference
+/// in `words` words. `count` holds the running totals of differing and of
+/// compared words.
+fn sameWords(fwd: anytype, count: *const CudaBuffer, counted: *[2]u32, words: u32) !bool {
+    try fwd.checkExecution();
+    var now: [2]u32 = undefined;
+    buffer.download(fwd.ctx, count, std.mem.asBytes(&now));
+    defer counted.* = now;
+    if (now[1] -% counted[1] != words) return error.ComparisonIncomplete;
+    return now[0] == counted[0];
+}
+
+/// A mixer's down projection of `T` tokens as hgemmAct16 runs it: four
+/// K-slices of `k` / 4 columns, their partial sums one after another.
+fn downSums(ctx: ?*shim.CudaCtx, w16: *const CudaBuffer, act16: *const CudaBuffer, sums: *const CudaBuffer, m: u32, k: u32, T: u32) void {
+    const slice = k / mixer_parts;
+    shim.cuda_cublas_hgemm_strided_batched(ctx, 1, 0, m, T, slice, w16.handle, 0, k, slice, act16.handle, 0, k, slice, sums.handle, 0, m, @as(i64, m) * T, mixer_parts, 0.0);
+}
+
+/// Blocks of qwen4_hc_mixer: six a step, a group's roles `lag` steps apart.
+fn mixerGrid(T: u32) [3]u32 {
+    return .{ 6 * (ceilDiv(T, mixer_group) + mixerLag(T)), 1, 1 };
+}
+
+/// Bytes of qwen4_hc_mixer's partial sums for `T` tokens, in whole groups.
+fn mixerPartBytes(T: u32) usize {
+    return @as(usize, ceilDiv(T, mixer_group)) * mixer_group * mixer_parts * mixer_part_row * f4;
+}
+
+/// Steps of six blocks from a token group's combines to its up mix in
+/// qwen4_hc_mixer. The R9700 runs 64 blocks at a time: ten steps on, the
+/// combines are done and most of their rows still cached. A shorter chunk's
+/// rows all fit the last-level cache, so its up mixes can come later and
+/// never wait.
+fn mixerLag(T: u32) u32 {
+    return if (T > 1536) 10 else 24;
 }
 
 /// Threads of the grouped-norm kernels (one block per stream and token). Both
