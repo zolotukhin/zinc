@@ -314,15 +314,17 @@ pub const entries = [_]CatalogEntry{
         // The merged file, as llama-gguf-split --merge writes it.
         .sha256 = "ba9bb68792a0fbe7217234c00dd7b81bd7254da29b19d282a0641cffbbf163a0",
         .size_bytes = 32_897_838_240,
-        // On the R9700 with the MTP sidecar at the default context: 28.2 GiB
+        // On the R9700 with the MTP sidecar at the default context: 28.7 GiB
         // after loading, then the prefill F16 weight cache takes free memory
-        // up to a 31.55 GiB peak.
+        // up to a 31.5 GiB peak.
         .required_vram_bytes = 31 * 1024 * 1024 * 1024,
-        // The model's own window is 1,048,576 tokens. 262,144 fits one 32 GB
-        // card with the Q8 cache (kv_storage.f32_max_context); three
-        // planted codes in a 257,999-token prompt were all recalled.
-        .default_context_length = 262144,
-        .rocm_context_length = 262144,
+        // The model's own window is 1,048,576 tokens. 393,216 fits one 32 GB
+        // card with the Q8 cache (kv_storage.f32_max_context) and leaves the
+        // weight cache most of its room; three planted codes in a
+        // 387,090-token prompt were all recalled. `-c 524288` fits too, with
+        // less weight cache.
+        .default_context_length = 393216,
+        .rocm_context_length = 393216,
         .recommended_for_chat = true,
         .thinking_stable = true,
         .status = .supported,
@@ -357,8 +359,8 @@ pub const entries = [_]CatalogEntry{
         // peaked at 31.59 GiB; most of the peak is the elastic F16 weight
         // cache. At 65,536 tokens (F32 KV) a 65,299-token prompt peaked at 31.52.
         .required_vram_bytes = 31 * 1024 * 1024 * 1024 + 512 * 1024 * 1024,
-        .default_context_length = 262144,
-        .rocm_context_length = 262144,
+        .default_context_length = 393216,
+        .rocm_context_length = 393216,
         .recommended_for_chat = false,
         .thinking_stable = true,
         .status = .supported,
@@ -411,8 +413,8 @@ pub const entries = [_]CatalogEntry{
         // peaked at 31.60 GiB; most of the peak is the elastic F16 weight
         // cache. At 65,536 tokens (F32 KV) a 65,308-token prompt peaked at 31.55.
         .required_vram_bytes = 31 * 1024 * 1024 * 1024 + 576 * 1024 * 1024,
-        .default_context_length = 262144,
-        .rocm_context_length = 262144,
+        .default_context_length = 393216,
+        .rocm_context_length = 393216,
         .recommended_for_chat = false,
         .thinking_stable = true,
         .status = .supported,
@@ -910,7 +912,7 @@ test "Qwen4 35B-A3B is a ROCm-qualified split download with an MTP sidecar" {
     for ([_]CatalogBackend{ .vulkan, .metal, .cuda }) |backend|
         try std.testing.expect(!supportsBackend(entry.*, backend));
     try std.testing.expect(!supportsProfileForBackend(entry.*, "amd-rdna4-16gb", .rocm));
-    try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(entry.*, .rocm));
+    try std.testing.expectEqual(@as(?u32, 393216), nativeDefaultContext(entry.*, .rocm));
     try std.testing.expectEqual(@as(usize, 3), entry.split_parts.len);
     try std.testing.expectEqualStrings(entry.split_parts[0].url, entry.download_url);
     for (entry.split_parts, 1..) |part, i| {
@@ -944,7 +946,7 @@ test "community Qwen4 and Inkling fine-tunes are ROCm-only and not recommended" 
     // The Q4_0 Inkling stays qualified on Vulkan.
     try std.testing.expect(supportsBackend(find("inkling-2-mini-q4-0").?.*, .vulkan));
     for ([_]*const CatalogEntry{ abliterated, swift }) |entry| {
-        try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(entry.*, .rocm));
+        try std.testing.expectEqual(@as(?u32, 393216), nativeDefaultContext(entry.*, .rocm));
         try std.testing.expectEqual(@as(usize, 2), entry.split_parts.len);
         try std.testing.expectEqualStrings(entry.split_parts[0].url, entry.download_url);
         var parts_total: u64 = 0;

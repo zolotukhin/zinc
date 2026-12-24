@@ -40,7 +40,20 @@ loading it (HTTP 400) and the 9B's reply is unchanged, but the probe does not
 accept a refusal, because it never reaches the cleanup after a failed
 allocation. No context the probe allows reaches a failed load on 0.5.0, so
 `allocation_failure_probes` is empty. Reaching one another way, for example by
-injecting a failed allocation, is planned for 0.5.1.
+injecting a failed allocation, is still to be done.
+
+**0.5.1 keeps 0.5.0's scope.** The Intel host was still unreachable when it was
+cut, so its Vulkan archive is qualified on `vulkan-rdna4` and no Intel hardware
+checked it: 0.4.0's Vulkan archive is the last one qualified on Intel. 0.5.1
+changes no Vulkan inference code. [Linux 0.5.1 is published](https://github.com/zolotukhin/zinc/releases/tag/v0.5.1),
+and its [validation report](/zinc/validation/release-candidate-0.5.1.json)
+identifies the certified archive bytes and hardware checks. Its model rows are Qwen 3.8 27B at 4,096
+tokens on both profiles, plus Gemma 4 26B-A4B and Gemma 4 31B at 4,096 tokens on
+`vulkan-rdna4`. Qwen 3.5 9B and Qwen 3.6 27B left the matrix with the published
+benchmarks, and Qwen3 0.6B left the catalog. Qwen4 35B-A3B and its 393,216-token
+default are validated on `main` and are not release-qualification rows. 0.5.1
+has no allocation failure probe either: the probe replaces one resident model
+with another, and one ROCm model is left.
 
 A scope without a Vulkan profile is still
 supported: the release notes then leave out the Vulkan install and Intel
@@ -100,7 +113,7 @@ Archives contain `bin/zinc`, CPU-only `bin/zinc-tokenize`, matching runtime asse
 Use dedicated workers with generic role labels. Set these repository variables to JSON arrays of labels, without hostnames, addresses, serials or private machine names:
 
 Only `ZINC_RUNNER_RDNA4` (ROCm) and `ZINC_RUNNER_INTEL_XE2` (Vulkan) block this
-launch; for 0.3.1 and 0.5.0, `ZINC_RUNNER_RDNA4` alone qualifies both archives. The RDNA4
+launch; for 0.3.1, 0.5.0 and 0.5.1, `ZINC_RUNNER_RDNA4` alone qualifies both archives. The RDNA4
 role also serves the legacy Vulkan profile with one shared reservation. The other roles below, including the legacy AMD Vulkan profiles,
 remain available for preview readiness checks and do not block a release; adding
 one to the release scope requires its complete packaged qualification. Missing preview

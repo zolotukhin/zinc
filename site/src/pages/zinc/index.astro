@@ -136,7 +136,7 @@ const description = 'Run GGUF language models with native HIP / ROCm on AMD RDNA
       <h2 id="start-heading">Start with one model.</h2>
       <p><a href="/zinc/docs/getting-started/">Install Linux {STABLE_RELEASE}</a>, then download a model and start the API. The published HIP / ROCm and Vulkan archives include the executable and its runtime assets. <a href="/blog/2026-12-16-zinc-0-5-0-qwen4-eight-requests-256k-defaults/">Read the ZINC 0.5.0 release article</a>.</p>
       <p>Install your GPU driver/runtime first. You can run the release without Zig or a source checkout. Apple Silicon is an unsigned preview; see the <a href="/zinc/docs/getting-started/#build-from-source">source-build instructions</a> for development and experimental backends.</p>
-      <p class="setup-note">For AMD RDNA, start with <a href="/zinc/docs/rocm/">native HIP / ROCm</a> and its runtime prerequisites. Intel Arc uses the Vulkan archive, which also runs on AMD as the legacy path. The 0.5.0 Vulkan archive was qualified on the R9700, not on Intel hardware; 0.4.0 is the latest release qualified on the Intel Arc Pro B70.</p>
+      <p class="setup-note">For AMD RDNA, start with <a href="/zinc/docs/rocm/">native HIP / ROCm</a> and its runtime prerequisites. Intel Arc uses the Vulkan archive, which also runs on AMD as the legacy path. The 0.5.1 Vulkan archive was qualified on the R9700, not on Intel hardware; 0.4.0 is the latest release qualified on the Intel Arc Pro B70.</p>
     </div>
     <div class="terminal-wrap">
       <TerminalWindow title="Install and serve · AMD HIP / ROCm" density="compact" code={`curl -fL https://github.com/zolotukhin/zinc/releases/download/v${STABLE_RELEASE}/install.sh -o install.sh
@@ -175,7 +175,7 @@ zinc serve --model-id inkling-2-mini-q4-0 -c 4096 --parallel 1`} />
       <h2 id="harness-heading">Use OpenClaw, OpenCode, Hermes Agent, or Pi.</h2>
       <p>Start ZINC on your GPU machine, then run the agent in a second terminal.</p>
       <p>Stop the earlier chat server before starting this one. The HIP / ROCm example serves Qwen 3.5 9B with a 16K context for OpenClaw, OpenCode, and Pi. The Hermes guide uses a separate 64K setup. Follow the <a href="/zinc/docs/rocm/">HIP guide</a> for runtime prerequisites and GPU selection.</p>
-      <p>On a 32 GB R9700 with a HIP build from <code>main</code>, serve <a href={qwen4Setup}>Qwen4 35B-A3B</a> instead: <code>zinc serve --model-id qwen4-35b-a3b-q4k-m --parallel 1 --port 9090</code>. Its 262,144-token default also meets Hermes Agent's 64K minimum.</p>
+      <p>On a 32 GB R9700 with a HIP build from <code>main</code>, serve <a href={qwen4Setup}>Qwen4 35B-A3B</a> instead: <code>zinc serve --model-id qwen4-35b-a3b-q4k-m --parallel 1 --port 9090</code>. Its 393,216-token default also meets Hermes Agent's 64K minimum.</p>
     </div>
     <div class="terminal-wrap" data-harness-server>
       <TerminalWindow title="1. Start a model server" density="compact" code={`zinc serve --model-id qwen35-9b-q4k-m \\

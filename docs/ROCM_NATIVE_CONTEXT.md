@@ -314,7 +314,9 @@ Managed `inkling-2-mini-q4-0` and `inkling-2-mini-uncensored-ad-q4k` start at
 Without `-c`, ZINC lowers the default in 4,096-token steps until the weights,
 those buffers and 0.6 GiB for the rest of the engine fit the card with 1 GiB to
 spare. It never goes below 4,096, the context tested on 16 GB cards, so a
-16 GB card keeps 4,096. `--check` prints the plan.
+16 GB card keeps 4,096. `--check` prints the plan. Prompt chunks wider than 64
+tokens take their scratch, about 0.5 GiB at 1,024 tokens, only from memory
+beyond that plan; see [prompt chunk size](RUNNING_ZINC.md#prompt-chunk-size-on-rocm).
 
 The allocated context does not slow a short prompt. The same 3,935-token chat
 request and 4,660-token raw completion were measured on the R9700:
@@ -389,6 +391,12 @@ Q8 bytes  = tokens × 11 layers × 2 × (2 × 256 / 32) × 36
 |            65,536 | 2.75 GiB | 0.77 GiB |
 |           131,072 |  5.5 GiB | 1.55 GiB |
 |           262,144 |   11 GiB | 3.09 GiB |
+|           393,216 | 16.5 GiB | 4.64 GiB |
+|           524,288 |   22 GiB | 6.19 GiB |
+
+The managed id starts at 393,216 tokens (262,144 before 0.5.1).
+[Contexts past 262,144 tokens](#contexts-past-262144-tokens) has its
+measurements.
 
 Every kernel that reads the cache has a Q8 form, instantiated from the F32
 kernel's template: decode and speculative-verify attention, split-key
@@ -397,23 +405,25 @@ attention, the QSA key-list forms of both, the BLAS path's F16 tile prepare
 attention, and the F16 staging that attention used to read
 (`ZINC_QSA_DIRECT_KV=0` still does). `tools/validate_rocm_q8kv_twins.c` runs
 each pair on one cache: the production writer's Q8 blocks, and for the F32
-kernel the values those blocks decode to. All 101 cases pass. Attention outputs
-are byte for byte the same in all 18 attention cases (decode, verify batches
+kernel the values those blocks decode to. All 131 cases pass. Attention outputs
+are byte for byte the same in all 19 attention cases (decode, verify batches
 of 2 to 8 rows, split-key attention over up to 70,001 keys, QSA lists of up to
-8,195 keys) and agree with double-precision math. Of 76.9 million F16 copies,
-4,377 differ by one F16 step: the F32 kernel rounds a decoded value twice, to
+8,195 keys) and agree with double-precision math. Of 277.9 million F16 copies,
+15,607 differ by one F16 step: the F32 kernel rounds a decoded value twice, to
 F32 and then to F16, and in every such case the Q8 kernel's value is the
 nearer one. The block-sparse attention, which converts the cache to F16 as
 the staging kernel does, gives the staged attention's bytes on each cache in
 all 10 of its cases (37 to 2,048 tokens over random, empty and full block
-selections, up to 70,016 positions). The word-scan tile list
+selections, up to 266,240 positions). The word-scan tile list
 (`ZINC_QSA_TILE_WORDS=0` restores the per-block scan) writes the same entries
 and counts as the per-block list, and the pipelined attention
 (`ZINC_QSA_ATTN_PIPE=0`) and its per-wave step skip (`ZINC_QSA_WAVE_SKIP=0`)
-give the plain kernel's bytes on the F16 staging, F32 and Q8 caches in all six
-of their cases. The own-block order's lists (below) hold the per-block
-list's entries, and its attention stays within 0.00018 of the position-order
-result in those cases.
+give the plain kernel's bytes on the F16 staging, F32 and Q8 caches in all
+eight of their cases. The plain kernel is also checked, at three tokens a case,
+against double-precision attention over exactly the keys each token selected:
+the worst error is 0.0011 × (1 + |exact value|). The own-block order's lists
+(below) hold the per-block list's entries, and its attention stays within
+0.00018 of the position-order result in those cases.
 
 Measured on the R9700 with the managed Q4_K_M GGUF and its MTP block loaded,
 one server slot, drafting off. Held after loading is with drafting at its
@@ -513,6 +523,37 @@ With an F32 cache at 120,000 tokens the two orders give 0.0020 and 0.0022.
 Greedy continuations of 64 tokens after the 32,768- and 120,000-token prompts
 are the same in both orders, and three ~258K prompts with codes at 10%, 50%
 and 90% recalled all three each through the server.
+
+### Contexts past 262,144 tokens
+
+`-c` accepts more than 262,144 tokens in earlier releases too, but their
+prefill slowed down with the square of the prompt there. The block-sparse
+attention's tile lists packed a key block's number into 16 bits, 262,144
+tokens' worth, and any larger context fell back to dense attention over the
+whole cache. The lists now hold 32-bit block numbers
+([#301](https://github.com/zolotukhin/zinc/pull/301)). The attention itself
+does the same arithmetic, so contexts up to 262,144 tokens give the same
+replies as before.
+
+QSA's raw indexer keys also stopped growing with the context. Each layer kept
+an F16 key for every position, 2,816 bytes a token over the 11 layers, but only
+reads the last few when a block of four completes. They now live in a ring of
+at most 65,536 rows, 176 MiB in all, instead of 704 MiB at 262,144 tokens and
+1,408 MiB at 524,288.
+
+One managed Qwen4 server for each context, all on #301's build with drafting
+at its default, on 2026-12-18. The prompts are read from the start each time:
+
+| `-c`    | Held after loading |     Peak | 34,224 tokens | 84,679 tokens | 142,016 tokens |
+| ------- | -----------------: | -------: | ------------: | ------------: | -------------: |
+| 262,144 |           27.0 GiB | 30.6 GiB |        5.00 s |       12.96 s |        22.20 s |
+| 393,216 |           28.7 GiB | 31.5 GiB |        5.19 s |       13.01 s |        22.57 s |
+| 524,288 |           30.4 GiB | 31.5 GiB |        5.37 s |       13.47 s |        23.50 s |
+
+A larger cache leaves less for the F16 weight cache, hence the slower prompts.
+At `-c 393216` a 387,090-token prompt took 68.8 s and at `-c 524288` a
+510,743-token one 99.1 s, each with its three planted codes recalled. Before
+#301, a 389,185-token prompt at `-c 393216` took 368 s.
 
 ### MTP with the Q8 cache
 

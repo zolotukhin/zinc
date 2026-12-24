@@ -85,8 +85,8 @@ test "a hybrid takes its long-context kernels only with a Q8 cache past 131,072 
 /// Q8 cache positions Qwen4's request slots share when `--parallel` asks for
 /// 2 to 8 of them, as they do by default: each slot gets this over N,
 /// rounded down to 4,096 (131,072 tokens for 2, 65,536 for 4, 32,768 for 8).
-/// It is the default single slot's context, so the slots' K and V take what
-/// that slot's do.
+/// The default single slot holds more (393,216): its raw indexer keys take one
+/// 65,536-row ring (qwen4_cuda raw_ring_max), the slots' one each.
 pub const qwen4_q8_slot_budget: u32 = 262144;
 
 /// F32 cache positions Qwen4's request slots share with ZINC_KV_CACHE=f32:

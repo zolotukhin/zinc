@@ -16,7 +16,7 @@ The ROCm archive needs Linux x86_64 with **glibc 2.39+** and the validated
 **ROCm 10.2.0** stack: HIP, hipRTC, hipBLAS, HIP headers and rocWMMA headers.
 Ubuntu 24.04 is the reference userspace. Even the prebuilt archive compiles
 embedded kernels at runtime, so runtime libraries alone are insufficient. The
-stable 0.5.0 archive was qualified on ROCm 10.2.0. The older 0.2.0 archive was
+stable 0.5.1 archive was qualified on ROCm 10.2.0. The older 0.2.0 archive was
 qualified on ROCm 7.2.4; it also loads on 10.2.0, but its release validation ran
 only on 7.2.4.
 
@@ -48,7 +48,7 @@ The release reference is the Radeon AI PRO R9700 (`gfx1201`) with Linux kernel
 7.2.2. That kernel version records the measured machine; it is not a fixed build
 requirement. The running `amdgpu` driver, ROCr runtime and ROCm userspace must
 support the same GPU target. This evidence does not qualify every RDNA3/RDNA4
-card. See the [0.5.0 release results](/zinc/validation/release-candidate-0.5.0.json).
+card. See the [0.5.1 release results](/zinc/validation/release-candidate-0.5.1.json).
 
 ### ROCm 7.2.x
 
@@ -83,14 +83,18 @@ the best visible native device.
 
 Use the [shared server recipe](RUNNING_ZINC.md#start-the-api) with an explicit
 context and `--parallel 1` initially. Most ROCm models default to **2,048 tokens
-per slot**, even with `-c 0`. Managed Qwen 3.5, 3.6 and 3.8, Qwen4 35B-A3B and
-Inkling default to 262,144 tokens, managed Gemma 4 26B-A4B to 262,144 with F32
-K/V, 31B to 262,144 with Q8 past 131,072 tokens where F32 cannot fit, and
-managed Muse Glimmer 30B to its trained 131,072.
+per slot**, even with `-c 0`. Managed Qwen4 35B-A3B defaults to 393,216 tokens
+(262,144 before 0.5.1), Qwen 3.5, 3.6 and 3.8 and Inkling to 262,144, managed
+Gemma 4 26B-A4B to 262,144 with F32 K/V, 31B to 262,144 with Q8 past 131,072
+tokens where F32 cannot fit, and managed Muse Glimmer 30B to its trained
+131,072.
 Qwen 3.5-3.8, Inkling and Gemma 4 lower theirs to what fits the card, Inkling to
 no less than 4,096 ([Qwen](ROCM_NATIVE_CONTEXT.md#qwen-35-36-and-38-the-262144-token-default),
 [Inkling](ROCM_NATIVE_CONTEXT.md#inkling-2-mini-the-262144-token-default));
 on a 32 GB card the Gemma 4 26B keeps 262,144 and the 31B 253,952.
+Qwen4 keeps its default on a 32 GB card with nothing else running. When another
+process holds part of the card, it lowers the default to what fits beside its
+weights and logs the size.
 For mostly short prompts, `-c 131072` keeps the 26B's F16 weight copies: a 4K
 prompt prefills at about 4,400 tokens/s there against 3,300 at 262,144. At its
 default the 31B reads a Q8 cache and prefills every prompt in 256-token chunks,
@@ -166,33 +170,34 @@ download is 34.9 GB.
 - **Memory.** About 21 GB of weights go to the card, plus 2 GB for the MTP
   block. The 11.5 GB per-layer n-gram table stays in the file mapping and is
   read from host memory. Leave that much RAM for the page cache.
-- **Context.** The managed id defaults to 262,144 tokens (65,536 before
-  0.4.0); the model's own window is 1,048,576. Past 131,072
-  tokens the KV cache is Q8 (below). On the R9700, 28.2 GiB is held after
-  loading, because the run-time scratch is reserved at startup since #208;
-  the F16 weight cache for prompt processing then takes 3.3 GiB of what is
-  free, up to a 31.5 GiB peak. Measured on main c42fd305: three passphrases
-  planted at 10%, 50% and 90% of a 257,999-token prompt were all recalled in
-  each of 20 runs, and of a 130,281-token prompt in each of 42. The longer
-  prompt prefills at 5,089 tok/s (50.7 s) with drafting and 5,241 tok/s
-  (49.2 s) without; the shorter at 5,620 and 5,767 tok/s. Prompts up to 30K
-  tokens prefill within 1% of the former 64K F32 default. A 45-minute soak
-  with prompt caching, sampling and drafting on served 354 mixed requests up
-  to that length without an error or a failed health check, including
-  cancelled 258K prefills and a 258,013-token prompt that generated 3,637 more
-  tokens; a longer prompt is refused with HTTP 400. Pass `-c 131072` or less
-  to keep the F32 cache: at 131,072 a 126,931-token prompt recalled a
-  passphrase from its first pages, and a 125,531-token prompt generated 5,000
-  more tokens, peaking at 31.6 GiB. Hermes Agent needs at least 64,000 tokens.
+- **Context.** The managed id defaults to 393,216 tokens (262,144 before
+  0.5.1); the model's own window is 1,048,576. Past 131,072 tokens the KV
+  cache is Q8 (below). On the R9700, 28.7 GiB is held after loading, run-time
+  scratch included, and the F16 weight cache for prompt processing takes what
+  is left, up to a 31.5 GiB peak. A 387,090-token prompt prefills in 68.8 s
+  (5,624 tok/s), and codes planted at 10%, 50% and 90% of it were all
+  recalled. A 25-minute soak on a busy host served 107 mixed requests, some at
+  the same time, with prompts of up to about 380,000 tokens. None failed, and
+  all 36 prompts with planted codes had them recalled. A 390,016-token prompt
+  and a 3,200-token reply filled the window; a longer prompt is refused with
+  HTTP 400.
+- **A larger or smaller window.** A token of context takes 13.4 KB of card
+  memory that the F16 weight cache would otherwise use, so a larger window
+  prefills every prompt a little slower. `-c 524288` fits the R9700 as well: a
+  510,743-token prompt prefilled in 99.1 s with all three codes recalled. At
+  `-c 262144`, a 34K-token prompt prefills 3.5% faster than at the default and
+  a 142K one 1.7%. `-c 131072` or less keeps the F32 cache: at 131,072 a
+  126,931-token prompt recalled a passphrase from its first pages, and a
+  125,531-token prompt generated 5,000 more tokens, peaking at 31.6 GiB.
+  Hermes Agent needs at least 64,000 tokens. The measurements are in
+  [Contexts past 262,144 tokens](ROCM_NATIVE_CONTEXT.md#contexts-past-262144-tokens).
 - **Q8 KV cache.** Past 131,072 tokens, unless `ZINC_KV_CACHE` names a
   format, Qwen4 keeps K and V in 8-bit blocks, 28% of the F32 cache: F32
   would need 11 GiB at 262,144. `ZINC_KV_CACHE=f32` or `q8` chooses
   explicitly. With the same prompt, Q8 decodes about 2% slower than F32
   (119.1 against 121.6 tok/s for 512-token replies without drafting); the
-  size of the window costs nothing. After a 257,999-token prompt, a 512-token
-  reply decodes at 96 tok/s without drafting and 137 tok/s with it, and a
-  33-token reply at 96.7 and 184–189 tok/s; after a 51-token prompt, a
-  512-token reply decodes at 118 and 167 tok/s. At 128K, Q8 holds
+  size of the window does not change decode speed. Decode rates by prompt
+  length are in the [README](../README.md#long-context). At 128K, Q8 holds
   24.5 GiB after loading against F32's 28.5 GiB, and a 120,506-token prompt
   prefills 3% faster (5,526 tok/s against 5,373). Mean KL divergence from the
   BF16 model moves by at most 0.001 (code 0.0163 → 0.0169, agent transcripts
@@ -235,13 +240,12 @@ download is 34.9 GB.
   GGUF without them keeps the restricted head). `ZINC_MTP_DRAFT_FALLBACK=0`
   keeps the restricted head for every request. The number of drafts per
   cycle (1 to 7) adapts to the measured cycle times and acceptance;
-  `ZINC_MTP_DRAFTS=N` fixes it. Development, after 0.5.0:
-  `ZINC_MTP_ADAPT_LOG=1` prints each cycle's count, acceptance and time, and
-  the estimates, to stderr.
+  `ZINC_MTP_DRAFTS=N` fixes it. From 0.5.1, `ZINC_MTP_ADAPT_LOG=1` prints each
+  cycle's count, acceptance and time, and the estimates, to stderr.
 - **Serving.** Qwen4 serves one request at a time unless `--parallel N`
-  asks for 2 to 8 slots. These share 262,144 tokens of Q8 cache, what one
-  default slot holds: each slot gets the share rounded down to 4,096, which
-  is 131,072 tokens at N = 2, 65,536 at 4 and 32,768 at 8.
+  asks for 2 to 8 slots. These share 262,144 tokens of Q8 cache: each slot
+  gets the share rounded down to 4,096, which is 131,072 tokens at N = 2,
+  65,536 at 4 and 32,768 at 8.
   `ZINC_KV_CACHE=f32` gives them the F32 cache instead, which holds
   98,304 tokens in all: 49,152 at N = 2, 24,576 at 4 and 12,288 at 8. `-c` sets a smaller context per slot; a larger one is
   refused with the largest that fits. The slots decode together in one
@@ -272,7 +276,7 @@ download is 34.9 GB.
   `ZINC_QWEN4_SLOTS=serial` decodes the slots one after another, the
   reference `tools/validate_rocm_qwen4_slots.mjs` checks the pass against.
   Past 2,051 tokens the attention layers switch to QSA sparse attention,
-  which ZINC runs with hipBLAS on either KV cache.
+  which has its own kernels for either KV cache.
 - **Thinking.** `enable_thinking: true` sets the template's reasoning effort to
   `high`; false or unset sets it to `off`. On ROCm the reply carries the
   model's reasoning inline, ending at `</think>`, as it does for the other
@@ -322,9 +326,9 @@ against the log-probabilities that `llama-perplexity --kl-divergence-base`
 saves; `ZINC_KL_CHUNKS` limits the chunks. Pass `-c` of at least the file's
 chunk size.
 
-### Development: teacher-forced reply scoring
+### Teacher-forced reply scoring
 
-On main after 0.5.0. `ZINC_TF_SCORE=<file>` makes a CLI run teacher-force a
+In 0.5.1 and later, `ZINC_TF_SCORE=<file>` makes a CLI run teacher-force a
 reply instead of scoring against saved log-probabilities: it
 prefills the file's prompt in one batch, then feeds the reply one decode step
 at a time and writes each token's negative log-likelihood, its rank and
@@ -368,17 +372,20 @@ Their greedy output was checked against llama.cpp on an R9700.
 
 The abliterated Qwen4 and Swift download as two split parts and merge like
 the main Qwen4. Their MTP blocks are inside the model files, so there is no
-`mtp.gguf`. Both default to 262,144 tokens with the Q8 KV cache, like the main
-Qwen4, and recalled three passphrases from a 257,999-token prompt. That
-prompt prefills in about 83 s, against 59 s for the main model, because their
-larger weights leave the F16 weight cache 1.8 GiB instead of 3.1. Some of the abliterated model's routed experts are IQ4_XS. Uncensored Inkling stores its routed
-down experts as Q5_0, which the Vulkan Inkling engine does not read. Its Q4_K
-and Q5_0 matrices take a generic HIP path, so it prefills and decodes more
-slowly than the Q4_0 Inkling.
+`mtp.gguf`. Both default to 393,216 tokens with the Q8 KV cache, like the main
+Qwen4 (262,144 before 0.5.1). With 262,144 tokens they recalled three
+passphrases from a 257,999-token prompt. They prefill more slowly than the
+main model: that prompt took them about 83 s against 59 s, because their
+larger weights leave the F16 weight cache 1.8 GiB instead of 3.1, and some of
+their routed experts are not Q4_K.
+
+Uncensored Inkling stores its routed down experts as Q5_0, which the Vulkan
+Inkling engine does not read. Its Q4_K and Q5_0 matrices take a generic HIP
+path, so it prefills and decodes more slowly than the Q4_0 Inkling.
 
 ## Browser chat on HIP
 
-The stable 0.5.0 archive serves browser chat at `/` and `/chat`. Start with an
+The stable 0.5.1 archive serves browser chat at `/` and `/chat`. Start with an
 installed model. On the RX 9070 XT or R9700, start with Inkling 2 Mini when
 it appears in your supported model list.
 
@@ -390,7 +397,7 @@ This interface supports installed-model switching and unload/reload when the
 server advertises them. Install weights with the model CLI first. Thinking and
 MTP controls follow the active model's capabilities, and so does sampling.
 Use `--no-browser` over SSH and forward the server port to your computer.
-The [release record](/zinc/validation/release-candidate-0.5.0.json) includes the R9700 browser and API checks.
+The [release record](/zinc/validation/release-candidate-0.5.1.json) includes the R9700 browser and API checks.
 
 The [R9700 browser/API preview check](/zinc/validation/rocm-browser-chat-2026-11-17.json)
 records 64K F32 capacity, a 21,040-token synthetic retrieval and a fresh request
