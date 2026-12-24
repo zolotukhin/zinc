@@ -63,6 +63,11 @@ CudaBuf* cuda_create_buffer(CudaCtx* ctx, size_t size);
 // Device buffer with a paired pinned-host staging mirror; *cpu_ptr receives the
 // host pointer for fast cuda_upload/cuda_download (cudaHostAlloc).
 CudaBuf* cuda_create_buffer_staged(CudaCtx* ctx, size_t size, void** cpu_ptr);
+// One device address range whose first device_bytes (rounded down to the
+// driver's allocation granule) are device memory and whose rest is pinned
+// system memory, which kernels reach over the bus. ROCm only: NULL elsewhere,
+// or when the driver cannot map one of the parts.
+CudaBuf* cuda_create_buffer_split(CudaCtx* ctx, size_t size, size_t device_bytes);
 // Register an existing host mapping (e.g. mmap'd weights) as pinned and copy to
 // device — the CUDA analogue of mtl_wrap_mmap (which is zero-copy on Apple).
 CudaBuf* cuda_upload_mmap(CudaCtx* ctx, const void* host_ptr, size_t size);

@@ -312,7 +312,7 @@ pub const Qsa = struct {
     /// tie bits (three histograms and four words of state).
     const split_ws_head: u32 = 5124;
     /// kernels.cu's zinc_qsa_split_max_words.
-    const split_max_words: u32 = 4096;
+    const split_max_words: u32 = 8192;
     /// About how many blocks each workgroup of a split selection scans, and
     /// the most workgroups a row is split over.
     const split_slice_blocks: u32 = 2048;

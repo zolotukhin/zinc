@@ -31,7 +31,7 @@ typedef struct { unsigned t0, base, kpool, n_top, words, list_stride, slice_word
 enum { KPOOL = 4, N_TOP = 512, LIST_ROWS = 8 };
 // kernels.cu's zinc_qsa_ws_state, zinc_qsa_ws_eq and zinc_qsa_split_max_words;
 // one workspace stride, as one Qsa keeps, for every case.
-enum { WS_STATE = 5120, WS_HEAD = 5124, SPLIT_MAX_WORDS = 4096, WS_STRIDE = (WS_HEAD + SPLIT_MAX_WORDS + 63) / 64 * 64 };
+enum { WS_STATE = 5120, WS_HEAD = 5124, SPLIT_MAX_WORDS = 8192, WS_STRIDE = (WS_HEAD + SPLIT_MAX_WORDS + 63) / 64 * 64 };
 static const unsigned guard_mask = 0xA5A5A5A5u, guard_list = 0x5A5A5A5Au;
 
 static void fail(const char *what) {
@@ -332,6 +332,7 @@ int main(int argc, char **argv) {
         free(z);
     }
     const unsigned B256K = 65536; // max_blocks at -c 262144
+    const unsigned B1M = 262144;  // and at -c 1048576, the trained length
     unsigned count = 0;
     for (int gen = 0; gen < GENS; gen++) {
         test_case(cur, ref, gen, 100, 0, 1, 1, B256K);        // every block selected
@@ -349,39 +350,46 @@ int main(int argc, char **argv) {
         test_case(cur, ref, gen, 65535, 0, 1, 1, B256K);      // decode at 64K
         test_case(cur, ref, gen, 2050, 0, 2, 1, B256K);       // a row's nv just past n_top
         test_case(cur, ref, gen, 524287, 0, 1, 1, 131072);    // 4,096 mask words
-        count += 15;
+        test_case(cur, ref, gen, 700001, 0, 3, 1, B1M);       // more than 4,096 mask words in use
+        test_case(cur, ref, gen, 1048575, 0, 1, 1, B1M);      // last position of the trained window
+        test_case(cur, ref, gen, 1048568, 0, 8, 1, B1M);      // an 8-row verify that ends there
+        test_case(cur, ref, gen, 1048512, 0, 64, 0, B1M);     // a prefill pass that ends there
+        count += 19;
     }
     printf("PASS: %u cases; masks, key lists and guards match the reference kernel and the CPU\n", count);
     printf("PASS: %u list cases through the split selection, three calls each, workspace clean after each\n", g_split_cases);
     stress_split(ref, 300);
     printf("PASS: 300 back-to-back split calls of an 8-row verify at 239K match the reference kernel\n");
     printf("\nmicroseconds per call (relu-sum scores, launches back to back): reference, this tree, split (4 launches)\n");
-    const struct { const char *what; unsigned base, rows, with_list; } timed[] = {
-        {"decode, 4,351 tokens", 4350, 1, 1},
-        {"decode, 32,768 tokens", 32767, 1, 1},
-        {"decode, 49,152 tokens", 49151, 1, 1},
-        {"decode, 65,536 tokens", 65535, 1, 1},
-        {"decode, 98,304 tokens", 98303, 1, 1},
-        {"decode, 131,072 tokens", 131071, 1, 1},
-        {"decode, 196,608 tokens", 196607, 1, 1},
-        {"decode, 239,141 tokens", 239140, 1, 1},
-        {"decode, 262,143 tokens", 262142, 1, 1},
-        {"verify 8 rows, 32,768 tokens", 32760, 8, 1},
-        {"verify 8 rows, 65,536 tokens", 65528, 8, 1},
-        {"verify 8 rows, 131,072 tokens", 131064, 8, 1},
-        {"verify 8 rows, 239,141 tokens", 239140, 8, 1},
-        {"prefill pass 256 rows, 237K tokens", 237000, 256, 0},
+    const struct { const char *what; unsigned base, rows, with_list, max_blocks; } timed[] = {
+        {"decode, 4,351 tokens", 4350, 1, 1, B256K},
+        {"decode, 32,768 tokens", 32767, 1, 1, B256K},
+        {"decode, 49,152 tokens", 49151, 1, 1, B256K},
+        {"decode, 65,536 tokens", 65535, 1, 1, B256K},
+        {"decode, 98,304 tokens", 98303, 1, 1, B256K},
+        {"decode, 131,072 tokens", 131071, 1, 1, B256K},
+        {"decode, 196,608 tokens", 196607, 1, 1, B256K},
+        {"decode, 239,141 tokens", 239140, 1, 1, B256K},
+        {"decode, 262,143 tokens", 262142, 1, 1, B256K},
+        {"decode, 524,287 tokens", 524286, 1, 1, B1M},
+        {"decode, 1,048,575 tokens", 1048574, 1, 1, B1M},
+        {"verify 8 rows, 32,768 tokens", 32760, 8, 1, B256K},
+        {"verify 8 rows, 65,536 tokens", 65528, 8, 1, B256K},
+        {"verify 8 rows, 131,072 tokens", 131064, 8, 1, B256K},
+        {"verify 8 rows, 239,141 tokens", 239140, 8, 1, B256K},
+        {"verify 8 rows, 1,048,575 tokens", 1048567, 8, 1, B1M},
+        {"prefill pass 256 rows, 237K tokens", 237000, 256, 0, B256K},
     };
     for (unsigned i = 0; i < sizeof timed / sizeof timed[0]; i++) {
-        const double a = time_side(ref, 0, 0, timed[i].base, timed[i].rows, timed[i].with_list, B256K);
-        const double b = time_side(cur, 0, 0, timed[i].base, timed[i].rows, timed[i].with_list, B256K);
+        const double a = time_side(ref, 0, 0, timed[i].base, timed[i].rows, timed[i].with_list, timed[i].max_blocks);
+        const double b = time_side(cur, 0, 0, timed[i].base, timed[i].rows, timed[i].with_list, timed[i].max_blocks);
         if (!timed[i].with_list) {
             printf("  %-36s %9.1f %9.1f\n", timed[i].what, a, b);
             continue;
         }
         unsigned slice_words;
         const unsigned slices = slices_for((timed[i].base + timed[i].rows) / KPOOL, 0, &slice_words);
-        const double c = time_side(cur, 1, 0, timed[i].base, timed[i].rows, timed[i].with_list, B256K);
+        const double c = time_side(cur, 1, 0, timed[i].base, timed[i].rows, timed[i].with_list, timed[i].max_blocks);
         printf("  %-36s %9.1f %9.1f %9.1f  (%u slices, %.2fx)\n", timed[i].what, a, b, c, slices, a / c);
     }
     cuda_free_buffer(g_split.ws);
