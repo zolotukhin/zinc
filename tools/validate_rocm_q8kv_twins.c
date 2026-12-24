@@ -448,13 +448,44 @@ static void qsa_direct(unsigned base, unsigned T, unsigned n_top, unsigned fill)
     free(mask); free(q); free(a); free(b);
 }
 
-// The same tokens and selections through qwen4_qsa_tile_list_words (the lists
-// and counts must be qwen4_qsa_tile_list's) and through the _pipe and _skip
-// attention kernels (the output must be the plain kernel's, byte for byte),
-// over the F16 staging and both cache formats. use_mask 0 is the unselected
-// path (every causal block).
+// Whether token t (position base + t) sees key block g: causal, and while it
+// has more than n_top complete blocks with use_mask, selected or its tail.
+static int qsa_sees(const unsigned *mask, unsigned words, unsigned base, unsigned t, unsigned n_top, unsigned use_mask, unsigned g) {
+    const unsigned p = base + t, nv = (p + 1) / 4;
+    if (4 * g > p) return 0;
+    if (!use_mask || nv <= n_top || g >= nv) return 1;
+    return (mask[(size_t)t * words + (g >> 5)] >> (g & 31u)) & 1u;
+}
+// The three tokens qsa_reference checks.
+static void qsa_picks(unsigned T, unsigned picks[3]) {
+    picks[0] = 0;
+    picks[1] = T / 2;
+    picks[2] = T - 1;
+}
+// Past 2^16 blocks, aims each checked token's query at one key in the highest
+// block above 2^16 that it sees: four times that key (without the outlier
+// dimension), so it takes nearly all the softmax weight and the output is
+// close to its value. A block index that wraps at 2^16 then reads other keys,
+// and the output misses the reference by about a value's size, far past the
+// F16 rounding.
+static void qsa_aim(float *q, const unsigned *mask, unsigned words, unsigned base, unsigned T, unsigned n_top, unsigned use_mask) {
+    unsigned picks[3];
+    qsa_picks(T, picks);
+    for (unsigned i = 0; i < 3; i++) {
+        const unsigned t = picks[i], p = base + t;
+        unsigned g = (p + 1) / 4 - 1; // the last complete block: selected, or every block without use_mask
+        while (g >= 65536 && !qsa_sees(mask, words, base, t, n_top, use_mask, g)) g--;
+        if (g < 65536) fail("QSA aim: no visible block past 2^16");
+        const unsigned key = 4 * g + (t & 3u) <= p ? 4 * g + (t & 3u) : 4 * g;
+        for (unsigned h = 0; h < HEADS; h++) {
+            const float *kr = kf + (size_t)key * STRIDE + (size_t)(h / (HEADS / KV_HEADS)) * HD;
+            for (unsigned d = 0; d < HD; d++) q[((size_t)t * HEADS + h) * HD + d] = d == 64 ? 0.0f : 4.0f * kr[d];
+        }
+    }
+}
 // The largest |difference| of one query row's output (HEADS x HD) from a
-// double-precision attention over cache positions keys[0..n), F32 cache.
+// double-precision attention over cache positions keys[0..n), F32 cache,
+// relative to 1 + |expected|.
 static double attention_diff(const float *q, const unsigned *keys, unsigned n, const float *out) {
     const double scale = 1.0 / sqrt((double)HD);
     double *s = allocate(((size_t)n + 1) * sizeof(double)), worst = 0;
@@ -476,38 +507,36 @@ static double attention_diff(const float *q, const unsigned *keys, unsigned n, c
             const double expected = sum > 0 ? acc / sum : 0;
             const float actual = out[(size_t)h * HD + d];
             if (!isfinite(actual)) fail("QSA attention output not finite");
-            worst = fmax(worst, fabs(expected - actual));
+            worst = fmax(worst, fabs(expected - actual) / (1 + fabs(expected)));
         }
     }
     free(s);
     return worst;
 }
 // The plain kernel's output for three tokens against attention over the keys
-// their mask gives them (every causal key while a token sees at most n_top
-// blocks or use_mask is 0; otherwise its selected blocks and its tail). A
-// wrong block index in the tile lists, such as one cut to 16 bits past 2^16
-// blocks, reads other keys and fails this.
+// their mask gives them (qsa_sees). The kernel rounds queries, keys, values
+// and probabilities to F16, about 1e-3 of each output; a wrong block index in
+// the tile lists reads other keys and, with qsa_aim's queries, misses by about
+// a value's size.
 static void qsa_reference(const float *q, const unsigned *mask, unsigned words, unsigned base, unsigned T, unsigned n_top,
                           unsigned use_mask, const float *out) {
-    const unsigned picks[3] = {0, T / 2, T - 1};
+    unsigned picks[3];
+    qsa_picks(T, picks);
     unsigned *keys = allocate(((size_t)base + T) * 4);
     double worst = 0;
     for (unsigned i = 0; i < 3; i++) {
-        const unsigned t = picks[i], p = base + t, nv = (p + 1) / 4;
+        const unsigned t = picks[i], p = base + t;
         unsigned n = 0;
-        if (!use_mask || nv <= n_top) {
-            for (unsigned k = 0; k <= p; k++) keys[n++] = k;
-        } else {
-            for (unsigned g = 0; g < nv; g++)
-                if ((mask[(size_t)t * words + (g >> 5)] >> (g & 31u)) & 1u)
-                    for (unsigned k = 0; k < 4; k++) keys[n++] = 4 * g + k;
-            for (unsigned k = 4 * nv; k <= p; k++) keys[n++] = k;
-        }
+        for (unsigned g = 0; 4 * g <= p; g++)
+            if (qsa_sees(mask, words, base, t, n_top, use_mask, g))
+                for (unsigned k = 4 * g; k < 4 * g + 4 && k <= p; k++) keys[n++] = k;
         worst = fmax(worst, attention_diff(q + (size_t)t * HEADS * HD, keys, n, out + (size_t)t * HEADS * HD));
     }
     free(keys);
-    if (worst > 4e-3) fail("QSA attention too far from the reference over its tokens' keys");
-    printf("PASS qwen4_qsa_attention_f32kv reference base=%u T=%u n_top=%u use_mask=%u max |diff| %.3g\n", base, T, n_top, use_mask, worst);
+    printf("%s qwen4_qsa_attention_f32kv reference base=%u T=%u n_top=%u use_mask=%u max |diff|/(1+|ref|) %.3g\n",
+           worst > 1e-2 ? "FAIL" : "PASS", base, T, n_top, use_mask, worst);
+    fflush(stdout);
+    if (worst > 1e-2) fail("QSA attention too far from the reference over its tokens' keys");
     cases++;
 }
 // Tile-list entries (block, token bits), ordered by block then bits.
@@ -516,6 +545,11 @@ static int cmp_entry(const void *a, const void *b) {
     if (x[0] != y[0]) return x[0] < y[0] ? -1 : 1;
     return x[1] < y[1] ? -1 : x[1] > y[1];
 }
+// The same tokens and selections through qwen4_qsa_tile_list_words (the lists
+// and counts must be qwen4_qsa_tile_list's) and through the _pipe and _skip
+// attention kernels (the output must be the plain kernel's, byte for byte),
+// over the F16 staging and both cache formats. use_mask 0 is the unselected
+// path (every causal block).
 static void qsa_variants(unsigned base, unsigned T, unsigned n_top, unsigned fill, unsigned use_mask) {
     static CudaPipe *list_pipe, *words_pipe, *quarters_pipe, *stage_q8, *attn[3][3];
     static const char *names[3][3] = {
@@ -577,6 +611,7 @@ static void qsa_variants(unsigned base, unsigned T, unsigned n_top, unsigned fil
     }
     const size_t out_bytes = (size_t)T * HEADS * HD * 4, stage_bytes = (size_t)blocks * 4 * STRIDE * 2;
     float *q = random_rows(T), *a = allocate(out_bytes), *b = allocate(out_bytes);
+    if (base + T > 4u * 65536u) qsa_aim(q, mask, words, base, T, n_top, use_mask);
     CudaBuf *qb = upload(q, out_bytes), *k16 = buffer(stage_bytes), *vb = buffer(stage_bytes);
     QsaAttnPush ap = {T, base, HEADS, KV_HEADS, blocks, 0, 0};
     StagePush sp = {blocks, KV_HEADS};
