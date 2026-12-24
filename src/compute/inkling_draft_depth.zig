@@ -105,7 +105,7 @@ pub const Pause = struct {
             return;
         }
         self.left = @min(self.next, self.cap);
-        self.next = @min(self.cap, self.next * 2);
+        self.next = @min(self.cap, self.next *| 2);
     }
 
     pub fn reset(self: *Pause) void {
