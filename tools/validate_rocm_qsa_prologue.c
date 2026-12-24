@@ -19,8 +19,10 @@
 // and every BF16 projection takes dmmv_bf16, so both also run against the
 // reference's on their own: dmmv_bf16 over several tokens, with weight,
 // input and output offsets, accumulating and not, aligned and unaligned;
-// the store over several tokens. Then it times the prologue both ways, on
-// this tree's kernels.
+// the store over several tokens. check_wrap runs this tree's store, query and
+// store, and pool launches over a ring of raw key rows shorter than the
+// context (Qsa.ring) and expects the full table's keys and pooled blocks.
+// Then it times the prologue both ways, on this tree's kernels.
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -31,7 +33,9 @@
 
 typedef struct { unsigned M, K, a_offset, x_offset, y_offset, acc_mode; } DmmvPush;
 typedef struct { DmmvPush a, b; } PairPush;
-typedef struct { unsigned dim, base, T, g0, kpool, rope_half; float eps; } KeyPush;
+// ring: raw key rows (Qsa.ring). Except in check_wrap, every position keeps
+// its own row.
+typedef struct { unsigned dim, base, T, g0, kpool, rope_half; float eps; unsigned ring; } KeyPush;
 typedef struct { unsigned dim, base, rope_half; float eps; } QPush;
 typedef struct { QPush q; KeyPush key; unsigned heads; } QStorePush;
 enum { DIM = 128, KPOOL = 4, ROPE_HALF = 32, N = 2048, CTX = 4096 };
@@ -149,7 +153,7 @@ static Dev upload(Side *sd, const Host *h) {
     return d;
 }
 static void release(Dev *d) { for (int i = 0; i < NBUF; i++) cuda_free_buffer(d->b[i]); }
-static KeyPush key_push(unsigned pos) { KeyPush p = {DIM, pos, 1, pos / KPOOL, KPOOL, ROPE_HALF, EPS}; return p; }
+static KeyPush key_push(unsigned pos) { KeyPush p = {DIM, pos, 1, pos / KPOOL, KPOOL, ROPE_HALF, EPS, 0xFFFFFFFFu}; return p; }
 
 static void record_five(CudaCmd *cmd, Side *sd, Dev *d, unsigned heads, unsigned pos) {
     const uint32_t b256[3] = {256, 1, 1}, bdim[3] = {DIM, 1, 1}, one[3] = {1, 1, 1};
@@ -262,7 +266,7 @@ static void check_store(Side *ref, Side *cur, unsigned T, unsigned base) {
     uint16_t *raw = host(rb);
     fill_f32(k, kb / 4, 1.0f);
     fill_f16(raw, rb / 2);
-    const KeyPush p = {DIM, base, T, base / KPOOL, KPOOL, ROPE_HALF, EPS};
+    const KeyPush p = {DIM, base, T, base / KPOOL, KPOOL, ROPE_HALF, EPS, 0xFFFFFFFFu};
     const uint32_t g[3] = {T, 1, 1}, bdim[3] = {DIM, 1, 1};
     void *out[2];
     Side *sides[2] = {ref, cur};
@@ -284,6 +288,70 @@ static void check_store(Side *ref, Side *cur, unsigned T, unsigned base) {
     snprintf(label, sizeof label, "store T=%u at %u", T, base);
     compare("raw keys", out[0], out[1], rb, label);
     free(out[0]); free(out[1]); free(k); free(raw);
+    g_cases++;
+}
+
+// Tokens base .. base + T - 1 stored and the blocks they complete pooled, over
+// `ring` raw key rows (position p at row p % ring) and over a row for every
+// position: the pooled keys, and the last rows' raw keys, must match word for
+// word. With `fused` (one token) the key is stored by qwen4_qsa_q_store.
+static void check_wrap(Side *cur, unsigned T, unsigned base, unsigned ring, int fused) {
+    enum { HEADS = 4 };
+    const unsigned end = base + T, blocks = end / KPOOL - base / KPOOL;
+    if (T + KPOOL > ring || end <= ring || end > CTX || ring % KPOOL || (fused && T != 1)) fail("bad check_wrap case");
+    Host h;
+    make_host(&h, HEADS);
+    const size_t kb = (size_t)T * DIM * 4, row = DIM * 2;
+    float *k = host(kb);
+    fill_f32(k, kb / 4, 1.0f);
+    uint8_t *flat = h.h[B_RAW], *wrapped = host((size_t)ring * row);
+    // What storing 0 .. base - 1 leaves in the ring: the last rows win.
+    for (unsigned p = 0; p < base; p++) memcpy(wrapped + (size_t)(p % ring) * row, flat + (size_t)p * row, row);
+    void *raw[2], *pooled[2];
+    for (int s = 0; s < 2; s++) {
+        const unsigned rows = s ? ring : CTX;
+        Dev d = upload(cur, &h);
+        CudaBuf *dk = cuda_create_buffer(cur->ctx, kb), *dr = cuda_create_buffer(cur->ctx, (size_t)rows * row);
+        if (!dk || !dr) fail("device allocation");
+        cuda_upload(cur->ctx, dk, k, kb);
+        cuda_upload(cur->ctx, dr, s ? wrapped : flat, (size_t)rows * row);
+        const KeyPush kp = {DIM, base, T, base / KPOOL, KPOOL, ROPE_HALF, EPS, rows};
+        const uint32_t bdim[3] = {DIM, 1, 1}, gt[3] = {T, 1, 1}, gb[3] = {blocks, 1, 1}, gs[3] = {HEADS + 1, 1, 1};
+        CudaCmd *cmd = cuda_begin_command(cur->ctx);
+        if (fused) {
+            QStorePush qs;
+            memset(&qs, 0, sizeof qs);
+            qs.q.dim = DIM; qs.q.base = base; qs.q.rope_half = ROPE_HALF; qs.q.eps = EPS;
+            qs.key = kp;
+            qs.heads = HEADS;
+            CudaBuf *a[] = {d.b[B_Q], d.b[B_QN], d.b[B_FREQ], dk, dr};
+            cuda_dispatch(cmd, cur->q_store, gs, bdim, a, 5, &qs, sizeof qs, 0);
+        } else {
+            CudaBuf *a[] = {dk, dr};
+            cuda_dispatch(cmd, cur->store, gt, bdim, a, 2, &kp, sizeof kp, 0);
+        }
+        if (blocks) {
+            CudaBuf *a[] = {dr, d.b[B_POOLED], d.b[B_KN], d.b[B_FREQ]};
+            cuda_dispatch(cmd, cur->pool, gb, bdim, a, 4, &kp, sizeof kp, 0);
+        }
+        cuda_commit_and_wait(cmd);
+        if (*cuda_last_error()) fail("wrap launch");
+        raw[s] = host((size_t)rows * row);
+        pooled[s] = host(h.bytes[B_POOLED]);
+        cuda_download(cur->ctx, dr, raw[s], (size_t)rows * row);
+        cuda_download(cur->ctx, d.b[B_POOLED], pooled[s], h.bytes[B_POOLED]);
+        cuda_free_buffer(dk); cuda_free_buffer(dr);
+        release(&d);
+    }
+    char label[80];
+    snprintf(label, sizeof label, "ring of %u, T=%u at %u%s", ring, T, base, fused ? ", with the queries" : "");
+    compare("pooled keys", pooled[0], pooled[1], h.bytes[B_POOLED], label);
+    if (blocks && !memcmp(pooled[1], h.h[B_POOLED], h.bytes[B_POOLED])) fail("no block was pooled");
+    for (unsigned p = end - ring; p < end; p++)
+        compare("raw keys", (uint8_t *)raw[0] + (size_t)p * row, (uint8_t *)raw[1] + (size_t)(p % ring) * row, row, label);
+    for (int s = 0; s < 2; s++) { free(raw[s]); free(pooled[s]); }
+    free(k); free(wrapped);
+    for (int i = 0; i < NBUF; i++) free(h.h[i]);
     g_cases++;
 }
 
@@ -340,6 +408,15 @@ int main(int argc, char **argv) {
     check_store(&ref, &cur, 7, 2049);
     check_store(&ref, &cur, 16, 0);
     printf("PASS: %u cases; the fused prologue and this tree's dmmv_bf16, store, pool and query launches match the reference's word for word\n", g_cases);
+    g_cases = 0;
+    // Chunks that cross the wrap from inside a block and from a block's start,
+    // the longest one a ring takes, and single tokens after it.
+    check_wrap(&cur, 23, 3 * 64 - 5, 64, 0);
+    check_wrap(&cur, 32, 5 * 64 - 16, 64, 0);
+    check_wrap(&cur, 60, 7 * 64 - 30, 64, 0);
+    check_wrap(&cur, 2048, 2048, 2052, 0);
+    for (unsigned pos = 1024 - 2; pos < 1024 + 6; pos++) check_wrap(&cur, 1, pos, 512, 1);
+    printf("PASS: %u cases; raw keys kept in a wrapping ring store and pool as the full table does, word for word\n", g_cases);
 
     printf("\nmicroseconds per attention layer, a decode token past the budget (2,048 inputs, 128-wide keys):\n");
     printf("heads  five launches -> two and the pool\n");
