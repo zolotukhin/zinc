@@ -21,7 +21,7 @@ executable contains one backend.
 
 | Choose                                   | Qualified release hardware                               | Runtime requirements                                                       | Interfaces                  |
 | ---------------------------------------- | -------------------------------------------------------- | -------------------------------------------------------------------------- | --------------------------- |
-| **HIP / ROCm** (AMD RDNA), 0.5.1         | AMD Radeon AI PRO R9700 (`gfx1201`)                      | glibc 2.39+, ROCm 10.2.0 with HIP, hipRTC, hipBLAS and HIP/rocWMMA headers | CLI, browser chat, HTTP API |
+| **HIP / ROCm** (AMD RDNA4), 0.5.1        | AMD Radeon AI PRO R9700 (`gfx1201`)                      | glibc 2.39+, ROCm 10.2.0 with HIP, hipRTC, hipBLAS and HIP/rocWMMA headers | CLI, browser chat, HTTP API |
 | **Vulkan** (Intel; legacy on AMD), 0.5.1 | AMD Radeon AI PRO R9700 (0.4.0: Intel Arc Pro B70 / Xe2) | glibc 2.35+, Vulkan 1.3 loader and compatible GPU driver                   | CLI, browser chat, HTTP API |
 
 Vulkan archives include compiled shaders, so `glslc` is unnecessary. ROCm
@@ -41,7 +41,9 @@ Download the release installer and review it:
 curl -fL https://github.com/zolotukhin/zinc/releases/download/v0.5.1/install.sh -o install.sh
 ```
 
-For **AMD RDNA**, select the native **HIP / ROCm** archive:
+For **AMD RDNA4** (RX 9000 series, R9700), select the native **HIP / ROCm**
+archive. Its kernels do not build for older Radeon cards: those take the Vulkan
+archive below.
 
 ```bash
 ZINC_VERSION=v0.5.1 ZINC_BACKEND=rocm bash install.sh
@@ -72,6 +74,8 @@ installation. The version output identifies the selected backend.
 
 Pass the chosen backend explicitly for reproducible installs. The published
 installer can also select HIP on AMD-only Linux machines or Vulkan on Intel.
+Later installers select Vulkan when the machine's only Radeons predate RDNA4;
+0.5.1's selects HIP there, which cannot run.
 It requires an explicit choice when it detects AMD and another GPU vendor.
 Every HIP install checks for runtime-compilation headers. Install the GPU
 driver and runtime separately. Rollback uses the saved installation receipt.
@@ -156,8 +160,8 @@ Run these steps on the GPU host. This flow targets the published Linux build.
 
 1. Run `uname -s` and `uname -m`. On Linux `x86_64`, compare
    `getconf GNU_LIBC_VERSION` to the backend's minimum and check the intended
-   GPU's driver/runtime. Use `rocm` on supported AMD RDNA and `vulkan`
-   on Intel Arc; `vulkan` on AMD is the legacy path. On mixed-GPU hosts,
+   GPU's driver/runtime. Use `rocm` on AMD RDNA4 and `vulkan`
+   on Intel Arc or an older Radeon; `vulkan` on AMD is the legacy path. On mixed-GPU hosts,
    check the actual device selected by the runtime. If a prerequisite is
    missing, report it before downloading model weights. For Apple Silicon use
    the [preview or source guide](#build-from-source). [Backend table](#choose-your-backend) ·
