@@ -542,7 +542,13 @@ at its default, on 2026-12-18. The prompts are read from the start each time:
 | 393,216 |           28.7 GiB | 31.5 GiB |        5.19 s |       13.01 s |        22.57 s |
 | 524,288 |           30.4 GiB | 31.5 GiB |        5.37 s |       13.47 s |        23.50 s |
 
-A larger cache leaves less for the F16 weight cache, hence the slower prompts.
+A larger cache leaves less for the F16 weight cache, hence the slower prompts:
+a weight without a cached F16 copy is converted on every use. Builds after 0.5.1
+convert a block of 32 values at a time instead of one, 1.5 to 2.7 times as fast
+with the same result (`ZINC_F16_CONVERT_WIDE=0` keeps the old kernels), which
+reads a 16,384-token prompt 0.9% faster with the memory `-c 393216` leaves and
+2.5% faster with what `-c 524288` leaves.
+
 At `-c 393216` a 387,090-token prompt took 68.8 s and at `-c 524288` a
 510,743-token one 99.1 s, each with its three planted codes recalled. Before
 #301, a 389,185-token prompt at `-c 393216` took 368 s.

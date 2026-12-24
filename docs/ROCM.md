@@ -374,10 +374,13 @@ The abliterated Qwen4 and Swift download as two split parts and merge like
 the main Qwen4. Their MTP blocks are inside the model files, so there is no
 `mtp.gguf`. Both default to 393,216 tokens with the Q8 KV cache, like the main
 Qwen4 (262,144 before 0.5.1), and at that default each recalled the three
-codes planted in a 387,090-token prompt (R9700, 2026-12-24). They read prompts
-more slowly than the main model: that one took them 110 s against 71 s, since
-most of their routed experts are IQ4_XS, Q5_K or Q6_K instead of Q4_K, and
-their larger weights leave less memory for the F16 weight cache.
+codes planted in a 387,090-token prompt (R9700, 2026-12-24). In 0.5.1 they read
+prompts more slowly than the main model: that one took them 110 s against 71 s,
+since most of their routed experts are IQ4_XS, Q5_K or Q6_K instead of Q4_K.
+Builds after 0.5.1 have prompt kernels for those formats, and the abliterated
+Qwen4 reads it in 75 s, with the same output (`ZINC_MOE_MIXED_DIRECT=0` keeps
+the earlier kernels). Its larger weights still leave less memory for the F16
+weight cache.
 
 Uncensored Inkling stores its routed down experts as Q5_0, which the Vulkan
 Inkling engine does not read. Its Q4_K and Q5_0 matrices take a generic HIP
