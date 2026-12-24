@@ -19,6 +19,24 @@ pub const vulkan_memory_reserve = 256 * 1024 * 1024;
 /// which every backend's tests build, sizes what that engine allocates.
 pub const prefill_panel: u32 = 64;
 pub const attention_tile: u32 = 128;
+/// The fewest rows the ROCm prompt kernels give matrix tiles; fewer take
+/// row-wise kernels.
+pub const min_tile_rows: u32 = 8;
+
+/// Rows of the next prompt chunk when `remaining` rows are left and a chunk
+/// holds at most `batch` rows, a multiple of prefill_panel. Chunks start on
+/// panel boundaries, and every panel meets the kernels and FP32 GEMM shapes it
+/// would as a chunk of its own: the matrix kernels compute each row alone,
+/// the FP32 GEMMs split at 64 rows, and attention runs and tiles per panel.
+/// So any width gives the 64-row schedule's results. A last panel shorter
+/// than min_tile_rows takes the row-wise kernels in that schedule, so it
+/// stays a chunk of its own here too.
+pub fn promptChunkRows(remaining: usize, batch: u32) usize {
+    if (remaining > batch) return batch;
+    const tail = remaining % prefill_panel;
+    if (remaining > prefill_panel and tail != 0 and tail < min_tile_rows) return remaining - tail;
+    return remaining;
+}
 
 pub const Layout = struct {
     layers: u32,
@@ -293,4 +311,27 @@ test "an Inkling 2 Mini context's device bytes" {
     try std.testing.expectEqual(@as(u64, partials * 2048), layout.promptPartialBytes(262144));
     try std.testing.expectEqual(@as(u64, row * (8 * 262144 + 40 * 1087) + partials * 2048), layout.contextBytes(262144));
     try std.testing.expectEqual(@as(u64, row * 48 * 1000 + partials * 8), layout.contextBytes(1000));
+}
+
+test "prompt chunks keep 64-row panels and leave short tails alone" {
+    const cases = [_]struct { rows: usize, batch: u32, chunks: []const usize }{
+        .{ .rows = 53, .batch = 512, .chunks = &.{53} },
+        .{ .rows = 73, .batch = 512, .chunks = &.{73} },
+        .{ .rows = 67, .batch = 512, .chunks = &.{ 64, 3 } },
+        .{ .rows = 1027, .batch = 512, .chunks = &.{ 512, 512, 3 } },
+        .{ .rows = 579, .batch = 512, .chunks = &.{ 512, 64, 3 } },
+        .{ .rows = 4001, .batch = 1024, .chunks = &.{ 1024, 1024, 1024, 929 } },
+        .{ .rows = 200, .batch = 64, .chunks = &.{ 64, 64, 64, 8 } },
+        .{ .rows = 197, .batch = 64, .chunks = &.{ 64, 64, 64, 5 } },
+    };
+    for (cases) |case| {
+        var start: usize = 0;
+        for (case.chunks) |expected| {
+            const rows = promptChunkRows(case.rows - start, case.batch);
+            try std.testing.expectEqual(expected, rows);
+            try std.testing.expect(start % prefill_panel == 0);
+            start += rows;
+        }
+        try std.testing.expectEqual(case.rows, start);
+    }
 }
