@@ -193,7 +193,8 @@ const Pipes = struct {
     /// weights read before it waits (ROCm; State.hc_res).
     hc_norm_down_up_q8_res: CudaPipeline,
     hc_norm_down_up_bf16_res: CudaPipeline,
-    /// The one-token ones gone early beside the MoE launch
+    /// The one-token ones gone early beside the launch that wrote the block
+    /// output: the MoE launch or a recurrent layer's out projection
     /// (ForwardCuda.plainEarlyHc).
     hc_norm_down_up_q8_res_xw: CudaPipeline,
     hc_norm_down_up_bf16_res_xw: CudaPipeline,
