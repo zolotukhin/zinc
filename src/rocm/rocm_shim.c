@@ -34,12 +34,22 @@ struct CudaCtx {
     LtState* lt; // tuned hipBLASLt GEMMs (rocm_hgemm_tuned), NULL when off
 };
 
+// The parts of a cuda_create_buffer_split range: device memory, then system
+// memory. `mapped` counts the parts mapped so far, in that order.
+typedef struct {
+    size_t range;
+    size_t bytes[2];
+    hipMemGenericAllocationHandle_t handle[2];
+    int created, mapped;
+} SplitParts;
+
 struct CudaBuf {
     void* dptr;
     size_t size;
     void* host;
     int owns;
     int owns_host;
+    SplitParts* split;
 };
 
 struct CudaPipe {
@@ -239,6 +249,72 @@ CudaBuf* cuda_create_buffer(CudaCtx* ctx, size_t size) {
     return buf;
 }
 
+static void free_split(CudaBuf* buf) {
+    SplitParts* parts = buf->split;
+    if (!parts) return;
+    char* base = (char*)buf->dptr;
+    for (int i = 0; i < parts->mapped; i++) hipMemUnmap(base + (i ? parts->bytes[0] : 0), parts->bytes[i]);
+    for (int i = 0; i < parts->created; i++) hipMemRelease(parts->handle[i]);
+    if (base) hipMemAddressFree(base, parts->range);
+    free(parts);
+    buf->split = NULL;
+    buf->dptr = NULL;
+}
+
+CudaBuf* cuda_create_buffer_split(CudaCtx* ctx, size_t size, size_t device_bytes) {
+    if (!ctx || !hip_ok(hipSetDevice(ctx->device), "hipSetDevice")) return NULL;
+    hipMemAllocationProp prop[2];
+    memset(prop, 0, sizeof prop);
+    size_t granule = 0;
+    for (int i = 0; i < 2; i++) {
+        prop[i].type = hipMemAllocationTypePinned;
+        prop[i].location.type = i ? hipMemLocationTypeHost : hipMemLocationTypeDevice;
+        prop[i].location.id = i ? 0 : ctx->device;
+        size_t g = 0;
+        if (!hip_ok(hipMemGetAllocationGranularity(&g, &prop[i], hipMemAllocationGranularityRecommended), "hipMemGetAllocationGranularity")) return NULL;
+        if (g > granule) granule = g;
+    }
+    // Both parts are whole granules, and neither may be empty: a buffer that
+    // is all device memory is cuda_create_buffer's.
+    const size_t first = granule ? device_bytes / granule * granule : 0;
+    const size_t range = granule ? (size + granule - 1) / granule * granule : 0;
+    if (!first || first >= range) {
+        set_err("cuda_create_buffer_split", "a part is smaller than the allocation granule");
+        return NULL;
+    }
+    CudaBuf* buf = (CudaBuf*)calloc(1, sizeof *buf);
+    if (buf) buf->split = (SplitParts*)calloc(1, sizeof *buf->split);
+    if (!buf || !buf->split) {
+        free(buf);
+        set_err("cuda_create_buffer_split", "out of memory");
+        return NULL;
+    }
+    SplitParts* parts = buf->split;
+    parts->range = range;
+    parts->bytes[0] = first;
+    parts->bytes[1] = range - first;
+    hipMemAccessDesc access;
+    memset(&access, 0, sizeof access);
+    access.location = prop[0].location; // the device reaches both parts
+    access.flags = hipMemAccessFlagsProtReadWrite;
+    int ok = hip_ok(hipMemAddressReserve(&buf->dptr, range, 0, NULL, 0), "hipMemAddressReserve");
+    for (int i = 0; ok && i < 2; i++) {
+        void* at = (char*)buf->dptr + (i ? first : 0);
+        ok = hip_ok(hipMemCreate(&parts->handle[i], parts->bytes[i], &prop[i], 0), i ? "hipMemCreate(system memory)" : "hipMemCreate(device memory)");
+        if (ok) parts->created++;
+        ok = ok && hip_ok(hipMemMap(at, parts->bytes[i], 0, parts->handle[i], 0), "hipMemMap");
+        if (ok) parts->mapped++;
+        ok = ok && hip_ok(hipMemSetAccess(at, parts->bytes[i], &access, 1), "hipMemSetAccess");
+    }
+    if (!ok) {
+        free_split(buf);
+        free(buf);
+        return NULL;
+    }
+    buf->size = size;
+    return buf;
+}
+
 CudaBuf* cuda_create_buffer_staged(CudaCtx* ctx, size_t size, void** cpu_ptr) {
     CudaBuf* buf = cuda_create_buffer(ctx, size);
     if (!buf) return NULL;
@@ -320,6 +396,7 @@ void cuda_free_host(void* ptr) {
 void cuda_free_buffer(CudaBuf* buf) {
     if (!buf) return;
     // Alias handles leave the production allocation alive when released.
+    free_split(buf);
     if (buf->owns && buf->dptr) hipFree(buf->dptr);
     if (buf->owns_host && buf->host) hipHostFree(buf->host);
     free(buf);

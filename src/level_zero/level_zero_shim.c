@@ -532,6 +532,12 @@ void cuda_free_host(void* ptr) {
     if (ptr && g_context) zeMemFree(g_context, ptr);
 }
 
+CudaBuf* cuda_create_buffer_split(CudaCtx* ctx, size_t size, size_t device_bytes) {
+    (void)ctx; (void)size; (void)device_bytes;
+    set_err("cuda_create_buffer_split", "system memory behind a device range needs ROCm");
+    return NULL;
+}
+
 CudaBuf* cuda_create_buffer_staged(CudaCtx* ctx, size_t size, void** cpu_ptr) {
     CudaBuf* buf = cuda_create_buffer(ctx, size);
     if (!buf) return NULL;

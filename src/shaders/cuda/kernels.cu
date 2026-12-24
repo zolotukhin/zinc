@@ -22668,9 +22668,10 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_select_rows(const fl
 #define zinc_qsa_ws_hist3 4096u
 #define zinc_qsa_ws_state 5120u
 #define zinc_qsa_ws_eq 5124u
-// Mask words a split row can have (contexts up to 4096 * 32 blocks); the
-// last block keeps them in shared memory while it writes the list.
-#define zinc_qsa_split_max_words 4096u
+// Mask words a split row can have (contexts up to 8192 * 32 blocks: Qwen4's
+// 1,048,576 trained tokens); the last block keeps them in shared memory while
+// it writes the list.
+#define zinc_qsa_split_max_words 8192u
 struct QsaSelectSplitPush { unsigned t0, base, kpool, n_top, words, list_stride, slice_words, ws_stride, stride, pass; };
 
 // A word another block of this launch wrote, read past this compute unit's

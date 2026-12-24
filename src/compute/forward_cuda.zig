@@ -2512,6 +2512,8 @@ pub const ForwardCuda = struct {
         const q8_decode_v2_q4 = q8_kv_arith and q4kBtokV2On();
         const q8_decode_v2_q5 = q8_kv_arith and envFlag("ZINC_Q5K_BTOK_V2", true);
         log.info("KV cache: {s}, {d} bytes per K/V attention layer, {d} context tokens", .{ @tagName(kv_format), kv_bytes, max_ctx });
+        const kv_device_tokens = try kvDeviceTokens(ctx, model.config, kv_format, max_ctx);
+        const kv_device_bytes = try kv_format.bytes(kv_device_tokens, d.kv_dim);
 
         const src = try allocator.dupeSentinel(u8, KERNELS_CU, 0);
         defer allocator.free(src);
@@ -3121,14 +3123,18 @@ pub const ForwardCuda = struct {
                 if (model.getLayer(L, "ffn_gate_inp.weight")) |w| log.info("  ffn_gate_inp: type={} dims={any}", .{ w.info.type_, w.info.dims[0..@min(w.info.n_dims, 3)] });
             }
             if (self.layer_is_attn[li]) {
-                self.kv_k[li] = init_guard.createBuffer(kv_bytes) catch |err| {
-                    logKvDoesNotFit(kv_format, max_ctx);
-                    return err;
-                };
-                self.kv_v[li] = init_guard.createBuffer(kv_bytes) catch |err| {
-                    logKvDoesNotFit(kv_format, max_ctx);
-                    return err;
-                };
+                inline for (.{ &self.kv_k[li], &self.kv_v[li] }) |cache| {
+                    if (kv_device_tokens < max_ctx) {
+                        const split = buffer.createBufferSplit(ctx, kv_bytes, kv_device_bytes) catch |err| {
+                            log.err("ROCm could not keep {d} context tokens' K/V in system memory; -c {d} needs none", .{ max_ctx - kv_device_tokens, kv_device_tokens });
+                            return err;
+                        };
+                        cache.* = try init_guard.own(split);
+                    } else cache.* = init_guard.createBuffer(kv_bytes) catch |err| {
+                        logKvDoesNotFit(kv_format, max_ctx);
+                        return err;
+                    };
+                }
                 self.ssm_conv_state[li] = try init_guard.createBuffer(f4);
                 self.ssm_state[li] = try init_guard.createBuffer(f4);
             } else {
@@ -12408,6 +12414,45 @@ fn logSparseScratchDoesNotFit(state: *const qwen4_cuda.State, max_ctx: u32, free
 /// Device memory reserveRuntimeScratch leaves free for what loads lazily at
 /// run time, chiefly hipBLASLt's code objects (about 1 MB each).
 const runtime_headroom: usize = 64 * 1024 * 1024;
+
+/// How many of `max_ctx` tokens' K/V to keep in device memory, the rest going
+/// to pinned system memory (buffer.createBufferSplit): all of them unless this
+/// is a Q8 Qwen4 cache that does not fit beside the resident weights
+/// (native_memory_estimate.splitQwen4Context). ZINC_KV_DEVICE_TOKENS sets the
+/// number, to compare a split cache with a whole one at the same context.
+/// @returns `error.KvCacheDoesNotFit`, with the reason logged, when the system
+/// has too little memory available for its part.
+fn kvDeviceTokens(ctx: ?*shim.CudaCtx, config: @import("../model/config.zig").ModelConfig, format: kv_storage.Format, max_ctx: u32) !u32 {
+    if (comptime !is_rocm or is_level_zero) return max_ctx;
+    if (config.architecture != .qwen4 or format != .q8) return max_ctx;
+    const estimate = native_memory_estimate;
+    const forced = envU32("ZINC_KV_DEVICE_TOKENS", 0);
+    var split = (try estimate.splitQwen4Context(config, max_ctx, shim.cuda_free_memory(ctx))) orelse return max_ctx;
+    if (forced > 0 and forced < max_ctx) {
+        const token_bytes = (try estimate.estimate(config, 0, estimate.fit_granule, 1, .q8, false)).kv_bytes / estimate.fit_granule;
+        split = .{ .device_tokens = forced, .host_bytes = token_bytes * (max_ctx - forced) };
+    }
+    if (split.host_bytes == 0) return max_ctx;
+    const mib = 1024 * 1024;
+    if (hostMemAvailable()) |available| if (split.host_bytes +| estimate.qwen4_split_host_reserve_bytes > available) {
+        log.err("{d} context tokens keep {d} MiB of K/V in system memory, which has {d} MiB available ({d} MiB of it stay free): pass a smaller -c", .{
+            max_ctx, split.host_bytes / mib, available / mib, estimate.qwen4_split_host_reserve_bytes / mib,
+        });
+        return error.KvCacheDoesNotFit;
+    };
+    log.info("KV cache: the first {d} tokens in device memory, the other {d} in system memory ({d} MiB)", .{ split.device_tokens, max_ctx - split.device_tokens, split.host_bytes / mib });
+    return split.device_tokens;
+}
+
+/// System memory available to a new allocation; null where /proc/meminfo does
+/// not say.
+fn hostMemAvailable() ?u64 {
+    var text: [4096]u8 = undefined;
+    const file = std.Io.Dir.openFileAbsolute(host_io.io, "/proc/meminfo", .{}) catch return null;
+    defer file.close(host_io.io);
+    const n = file.readPositionalAll(host_io.io, &text, 0) catch return null;
+    return native_memory_estimate.memAvailableBytes(text[0..n]);
+}
 
 /// Say what to change when an attention layer's KV cache cannot be allocated.
 fn logKvDoesNotFit(format: kv_storage.Format, max_ctx: u32) void {
