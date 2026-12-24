@@ -5588,6 +5588,140 @@ typedef const __attribute__((address_space(4))) ZincF16* ZincScalarF16;
 #define ZINC_SUM8(x) (((x[0] + x[1]) + (x[2] + x[3])) + ((x[4] + x[5]) + (x[6] + x[7])))
 #define ZINC_V8(p) "v" #p "0", "v" #p "1", "v" #p "2", "v" #p "3", "v" #p "4", "v" #p "5", "v" #p "6", "v" #p "7", "v" #p "8", "v" #p "9"
 #define ZINC_S8(p) "s" #p "0", "s" #p "1", "s" #p "2", "s" #p "3", "s" #p "4", "s" #p "5", "s" #p "6", "s" #p "7", "s" #p "8", "s" #p "9"
+// What the scans in scalar registers have in common, for their asm. Each brings
+// its own ZSC_LOAD (rows to scalar registers), ZSC_ASK (rows ahead) and ZSC_GATE.
+#define ZINC_SCAN_MACROS \
+    /* Rows 2n and 2n+1 of 16: k d; s' = g s + k d; the two dot products. */ \
+    ".macro ZSC_KD to, k, n\n" \
+    "  v_dual_mul_f32 v[\\to+2*\\n], s[\\k+2*\\n], v64 :: v_dual_mul_f32 v[\\to+2*\\n+1], s[\\k+2*\\n+1], v129\n" \
+    ".endm\n" \
+    ".macro ZSC_UP from, to, g, n\n" \
+    "  v_dual_fmac_f32 v[\\to+2*\\n], s[\\g], v[\\from+2*\\n] :: v_dual_fmac_f32 v[\\to+2*\\n+1], s[\\g], v[\\from+2*\\n+1]\n" \
+    ".endm\n" \
+    ".macro ZSC_DOTS to, k, acc, n\n" \
+    "  v_dual_fmac_f32 v[195+\\acc+2*(\\n&1)], s[\\k+16+2*\\n], v[\\to+2*\\n] :: v_dual_fmac_f32 v[196+\\acc+2*(\\n&1)], s[\\k+17+2*\\n], v[\\to+2*\\n+1]\n" \
+    "  v_dual_fmac_f32 v[203+\\acc+2*(\\n&1)], s[\\k+32+2*\\n], v[\\to+2*\\n] :: v_dual_fmac_f32 v[204+\\acc+2*(\\n&1)], s[\\k+33+2*\\n], v[\\to+2*\\n+1]\n" \
+    ".endm\n" \
+    /* A half's accumulators: (a0+a1), (a2+a3); their sum; zero. */ \
+    ".macro ZSC_SUM1 acc\n" \
+    "  v_dual_add_f32 v223, v[195+\\acc], v[196+\\acc] :: v_dual_add_f32 v224, v[197+\\acc], v[198+\\acc]\n" \
+    "  v_dual_add_f32 v225, v[203+\\acc], v[204+\\acc] :: v_dual_add_f32 v226, v[205+\\acc], v[206+\\acc]\n" \
+    ".endm\n" \
+    ".macro ZSC_SUM2 q, k\n" \
+    "  v_dual_add_f32 v\\q, v223, v224 :: v_dual_add_f32 v\\k, v225, v226\n" \
+    ".endm\n" \
+    ".macro ZSC_ZERO acc\n" \
+    "  v_dual_mov_b32 v[195+\\acc], 0 :: v_dual_mov_b32 v[196+\\acc], 0\n" \
+    "  v_dual_mov_b32 v[197+\\acc], 0 :: v_dual_mov_b32 v[198+\\acc], 0\n" \
+    "  v_dual_mov_b32 v[203+\\acc], 0 :: v_dual_mov_b32 v[204+\\acc], 0\n" \
+    "  v_dual_mov_b32 v[205+\\acc], 0 :: v_dual_mov_b32 v[206+\\acc], 0\n" \
+    ".endm\n" \
+    /* Sixteen rows, each result used five cycles later or more. at is 4 for the \
+       first of a token's second half, 6 for the third. */ \
+    ".macro ZSC_ROWS from, to, k, acc, g, at, other, next\n" \
+    "  .irp n, 0, 1, 2, 3, 4, 5\n" \
+    "    ZSC_KD \\to, \\k, \\n\n" \
+    "  .endr\n" \
+    "  ZSC_UP \\from, \\to, \\g, 0\n" \
+    "  ZSC_UP \\from, \\to, \\g, 1\n" \
+    "  ZSC_KD \\to, \\k, 6\n" \
+    "  ZSC_KD \\to, \\k, 7\n" \
+    "  .if \\at == 4\n" \
+    "    ZSC_SUM1 \\other\n" \
+    "  .endif\n" \
+    "  ZSC_UP \\from, \\to, \\g, 2\n" \
+    "  ZSC_UP \\from, \\to, \\g, 3\n" \
+    "  ZSC_DOTS \\to, \\k, \\acc, 0\n" \
+    "  ZSC_DOTS \\to, \\k, \\acc, 1\n" \
+    "  ZSC_UP \\from, \\to, \\g, 4\n" \
+    "  ZSC_UP \\from, \\to, \\g, 5\n" \
+    "  .if \\at == 4\n" \
+    "    ZSC_SUM2 229, 230\n" \
+    "  .endif\n" \
+    "  ZSC_DOTS \\to, \\k, \\acc, 2\n" \
+    "  ZSC_DOTS \\to, \\k, \\acc, 3\n" \
+    "  ZSC_UP \\from, \\to, \\g, 6\n" \
+    "  ZSC_UP \\from, \\to, \\g, 7\n" \
+    "  ZSC_DOTS \\to, \\k, \\acc, 4\n" \
+    "  ZSC_DOTS \\to, \\k, \\acc, 5\n" \
+    "  .if \\at == 6\n" \
+    "    ZSC_GATE \\next\n" \
+    "  .endif\n" \
+    "  ZSC_DOTS \\to, \\k, \\acc, 6\n" \
+    "  ZSC_DOTS \\to, \\k, \\acc, 7\n" \
+    ".endm\n" \
+    /* Token i: the half in place f1 (accumulators and first rows a1, c1) to place \
+       t1, then the other half; zn is the token whose gate comes next. Leaves the \
+       token's output in v223 and S'k of the next token in v224. */ \
+    ".macro ZSC_PASS i, f1, t1, a1, c1, f2, t2, a2, c2\n" \
+    "  .set zg, 96+((\\i)&1)\n" \
+    "  .irp j, 0, 1, 2, 3, 4, 5, 6, 7\n" \
+    "    .set zk, (\\j&1)*48\n" \
+    "    .if \\j > 0\n" \
+    "      s_wait_kmcnt 0\n" \
+    "      .if \\j == 1\n" \
+    "        ZSC_ASK (\\i+zASK)\n" \
+    "      .endif\n" \
+    "      .if \\j < 3\n" \
+    "        ZSC_LOAD 48-zk, \\i, (\\c1+\\j+1)\n" \
+    "      .elseif \\j < 7\n" \
+    "        ZSC_LOAD 48-zk, \\i, (\\c2+\\j-3)\n" \
+    "      .else\n" \
+    "        ZSC_LOAD 0, (\\i+1), \\c2\n" \
+    "      .endif\n" \
+    "    .endif\n" \
+    "    .if \\j < 4\n" \
+    "      ZSC_ROWS (\\f1+\\j*16), (\\t1+\\j*16), zk, \\a1, zg, 0, 0, 0\n" \
+    "    .else\n" \
+    "      ZSC_ROWS (\\f2+(\\j-4)*16), (\\t2+(\\j-4)*16), zk, \\a2, zg, \\j, \\a1, zn\n" \
+    "    .endif\n" \
+    "  .endr\n" \
+    /* The sums: a chain of dependent steps, with what else a token needs in \
+       between. */ \
+    "  ZSC_ZERO \\a1\n" \
+    "  ZSC_SUM1 \\a2\n" \
+    "  s_wait_kmcnt 0\n" \
+    "  ZSC_LOAD 48, (\\i+1), (\\c2+1)\n" \
+    "  ZSC_SUM2 227, 228\n" \
+    "  ZSC_ZERO \\a2\n" \
+    "  v_dual_add_f32 v223, v229, v227 :: v_dual_add_f32 v224, v230, v228\n" \
+    ".endm\n" \
+    /* S k of the first token, whose rows are at `at`: v227 + v228. */ \
+    ".macro ZSC_FIRST at\n" \
+    "  .irp p, 0, 1, 2, 3, 4, 5, 6, 7\n" \
+    "    s_load_b512 s[0:15], \\at, 512+\\p*64\n" \
+    "    s_wait_kmcnt 0\n" \
+    "    .set zv, \\p*16+(\\p>>2)\n" \
+    "    .irp n, 0, 2, 4, 6, 8, 10, 12, 14\n" \
+    "      v_dual_fmac_f32 v[203+(\\p&4)+(\\n&2)], s[\\n], v[zv+\\n] :: v_dual_fmac_f32 v[204+(\\p&4)+(\\n&2)], s[\\n+1], v[zv+\\n+1]\n" \
+    "    .endr\n" \
+    "  .endr\n" \
+    "  v_dual_add_f32 v223, v203, v204 :: v_dual_add_f32 v224, v205, v206\n" \
+    "  v_dual_add_f32 v225, v207, v208 :: v_dual_add_f32 v226, v209, v210\n" \
+    "  ZSC_SUM2 227, 228\n" \
+    ".endm\n"
+// One token of a column, its 128 rows in s: returns the output.
+__device__ __forceinline__ float zinc_scan_token(float* s, ZincScalarF16 q, ZincScalarF16 k, float g, float b, float v) {
+    float a[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}, c[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (unsigned p = 0; p < 8u; ++p) {
+        const ZincF16 kp = k[p];
+#pragma unroll
+        for (unsigned j = 0; j < 16u; ++j) a[(p >> 2) * 4u + (j & 3u)] = fmaf(s[16u * p + j], kp[j], a[(p >> 2) * 4u + (j & 3u)]);
+    }
+    const float d = b * fmaf(-g, ZINC_SUM8(a), v);
+#pragma unroll
+    for (unsigned p = 0; p < 8u; ++p) {
+        const ZincF16 kp = k[p], qp = q[p];
+#pragma unroll
+        for (unsigned j = 0; j < 16u; ++j) {
+            s[16u * p + j] = fmaf(g, s[16u * p + j], kp[j] * d);
+            c[(p >> 2) * 4u + (j & 3u)] = fmaf(s[16u * p + j], qp[j], c[(p >> 2) * 4u + (j & 3u)]);
+        }
+    }
+    return ZINC_SUM8(c);
+}
+
 extern "C" __global__ __launch_bounds__(128) ZINC_LOW_OCCUPANCY void ssm_delta_net_sgpr(
     const float* __restrict__ conv_out, const float* __restrict__ gate, const float* __restrict__ beta,
     float* __restrict__ state, float* __restrict__ out_data, DeltaNetColWarpPush pc)
@@ -5609,24 +5743,7 @@ extern "C" __global__ __launch_bounds__(128) ZINC_LOW_OCCUPANCY void ssm_delta_n
             const float* row = conv_out + (size_t)t * ROW;
             const ZincScalarF16 q = (ZincScalarF16)(row + qk_at), k = q + D / 16u;
             const float v = row[v_at], g = gate[t * HEADS + h], b = beta[t * HEADS + h];
-            float a[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}, c[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-            for (unsigned p = 0; p < D / 16u; ++p) {
-                const ZincF16 kp = k[p];
-#pragma unroll
-                for (unsigned j = 0; j < 16u; ++j) a[(p >> 2) * 4u + (j & 3u)] = fmaf(s[16u * p + j], kp[j], a[(p >> 2) * 4u + (j & 3u)]);
-            }
-            const float d = b * fmaf(-g, ZINC_SUM8(a), v);
-#pragma unroll
-            for (unsigned p = 0; p < D / 16u; ++p) {
-                const ZincF16 kp = k[p], qp = q[p];
-#pragma unroll
-                for (unsigned j = 0; j < 16u; ++j) {
-                    s[16u * p + j] = fmaf(g, s[16u * p + j], kp[j] * d);
-                    c[(p >> 2) * 4u + (j & 3u)] = fmaf(s[16u * p + j], qp[j], c[(p >> 2) * 4u + (j & 3u)]);
-                }
-            }
-            out_data[(size_t)t * (HEADS * D) + h * D + col] = ZINC_SUM8(c);
+            out_data[(size_t)t * (HEADS * D) + h * D + col] = zinc_scan_token(s, q, k, g, b, v);
         }
 #pragma unroll
         for (unsigned r = 0; r < D; r += 4u) *(float4*)(srow + r) = make_float4(s[r], s[r + 1u], s[r + 2u], s[r + 3u]);
@@ -5639,7 +5756,7 @@ extern "C" __global__ __launch_bounds__(128) ZINC_LOW_OCCUPANCY void ssm_delta_n
     const unsigned long long out = (unsigned long long)(out_data + (size_t)odd * (HEADS * D));
     unsigned long long qk = (unsigned long long)(row + qk_at), pg = (unsigned long long)(gate + ab),
                        pb = (unsigned long long)(beta + ab);
-    asm volatile(R"(
+    asm volatile(ZINC_SCAN_MACROS R"(
 .set zROW, %c[row]
 .set zABS, %c[ab]
 .set zOUT, %c[out]
@@ -5675,108 +5792,22 @@ extern "C" __global__ __launch_bounds__(128) ZINC_LOW_OCCUPANCY void ssm_delta_n
   global_load_b32 v220, %[pg], off
   global_load_b32 v222, %[pb], off
 .endm
-// Rows 2n and 2n+1 of 16: k d; s' = g s + k d; the two dot products.
-.macro ZSC_KD to, k, n
-  v_dual_mul_f32 v[\to+2*\n], s[\k+2*\n], v64 :: v_dual_mul_f32 v[\to+2*\n+1], s[\k+2*\n+1], v129
-.endm
-.macro ZSC_UP from, to, g, n
-  v_dual_fmac_f32 v[\to+2*\n], s[\g], v[\from+2*\n] :: v_dual_fmac_f32 v[\to+2*\n+1], s[\g], v[\from+2*\n+1]
-.endm
-.macro ZSC_DOTS to, k, acc, n
-  v_dual_fmac_f32 v[195+\acc+2*(\n&1)], s[\k+16+2*\n], v[\to+2*\n] :: v_dual_fmac_f32 v[196+\acc+2*(\n&1)], s[\k+17+2*\n], v[\to+2*\n+1]
-  v_dual_fmac_f32 v[203+\acc+2*(\n&1)], s[\k+32+2*\n], v[\to+2*\n] :: v_dual_fmac_f32 v[204+\acc+2*(\n&1)], s[\k+33+2*\n], v[\to+2*\n+1]
-.endm
-// A half's accumulators: (a0+a1), (a2+a3); their sum; zero.
-.macro ZSC_SUM1 acc
-  v_dual_add_f32 v223, v[195+\acc], v[196+\acc] :: v_dual_add_f32 v224, v[197+\acc], v[198+\acc]
-  v_dual_add_f32 v225, v[203+\acc], v[204+\acc] :: v_dual_add_f32 v226, v[205+\acc], v[206+\acc]
-.endm
-.macro ZSC_SUM2 q, k
-  v_dual_add_f32 v\q, v223, v224 :: v_dual_add_f32 v\k, v225, v226
-.endm
-.macro ZSC_ZERO acc
-  v_dual_mov_b32 v[195+\acc], 0 :: v_dual_mov_b32 v[196+\acc], 0
-  v_dual_mov_b32 v[197+\acc], 0 :: v_dual_mov_b32 v[198+\acc], 0
-  v_dual_mov_b32 v[203+\acc], 0 :: v_dual_mov_b32 v[204+\acc], 0
-  v_dual_mov_b32 v[205+\acc], 0 :: v_dual_mov_b32 v[206+\acc], 0
-.endm
-// Sixteen rows, each result used five cycles later or more. at is 4 for the
-// first of a token's second half, 6 for the third.
-.macro ZSC_ROWS from, to, k, acc, g, at, other, next
-  .irp n, 0, 1, 2, 3, 4, 5
-    ZSC_KD \to, \k, \n
-  .endr
-  ZSC_UP \from, \to, \g, 0
-  ZSC_UP \from, \to, \g, 1
-  ZSC_KD \to, \k, 6
-  ZSC_KD \to, \k, 7
-  .if \at == 4
-    ZSC_SUM1 \other
+// The gate and beta of token next.
+.macro ZSC_GATE next
+  .if \next > 0
+    s_wait_loadcnt 9
+    v_readlane_b32 s[96+(\next&1)], v219, \next
+    v_readlane_b32 s101, v221, \next
+  .else
+    s_wait_loadcnt 7
+    v_readlane_b32 s96, v220, 0
+    v_readlane_b32 s101, v222, 0
   .endif
-  ZSC_UP \from, \to, \g, 2
-  ZSC_UP \from, \to, \g, 3
-  ZSC_DOTS \to, \k, \acc, 0
-  ZSC_DOTS \to, \k, \acc, 1
-  ZSC_UP \from, \to, \g, 4
-  ZSC_UP \from, \to, \g, 5
-  .if \at == 4
-    ZSC_SUM2 229, 230
-  .endif
-  ZSC_DOTS \to, \k, \acc, 2
-  ZSC_DOTS \to, \k, \acc, 3
-  ZSC_UP \from, \to, \g, 6
-  ZSC_UP \from, \to, \g, 7
-  ZSC_DOTS \to, \k, \acc, 4
-  ZSC_DOTS \to, \k, \acc, 5
-  .if \at == 6
-    .if \next > 0
-      s_wait_loadcnt 9
-      v_readlane_b32 s[96+(\next&1)], v219, \next
-      v_readlane_b32 s101, v221, \next
-    .else
-      s_wait_loadcnt 7
-      v_readlane_b32 s96, v220, 0
-      v_readlane_b32 s101, v222, 0
-    .endif
-  .endif
-  ZSC_DOTS \to, \k, \acc, 6
-  ZSC_DOTS \to, \k, \acc, 7
 .endm
-// Token i: the half in place f1 (accumulators and first rows a1, c1) to place
-// t1, then the other half.
+// Token i (ZSC_PASS), and d of the next one.
 .macro ZSC_TOKEN i, f1, t1, a1, c1, f2, t2, a2, c2
-  .set zg, 96+((\i)&1)
   .set zn, ((\i)+1)&7
-  .irp j, 0, 1, 2, 3, 4, 5, 6, 7
-    .set zk, (\j&1)*48
-    .if \j > 0
-      s_wait_kmcnt 0
-      .if \j == 1
-        ZSC_ASK (\i+zASK)
-      .endif
-      .if \j < 3
-        ZSC_LOAD 48-zk, \i, (\c1+\j+1)
-      .elseif \j < 7
-        ZSC_LOAD 48-zk, \i, (\c2+\j-3)
-      .else
-        ZSC_LOAD 0, (\i+1), \c2
-      .endif
-    .endif
-    .if \j < 4
-      ZSC_ROWS (\f1+\j*16), (\t1+\j*16), zk, \a1, zg, 0, 0, 0
-    .else
-      ZSC_ROWS (\f2+(\j-4)*16), (\t2+(\j-4)*16), zk, \a2, zg, \j, \a1, zn
-    .endif
-  .endr
-  // The sums, and d of the next token: a chain of dependent steps, with what
-  // else a token needs in between.
-  ZSC_ZERO \a1
-  ZSC_SUM1 \a2
-  s_wait_kmcnt 0
-  ZSC_LOAD 48, (\i+1), (\c2+1)
-  ZSC_SUM2 227, 228
-  ZSC_ZERO \a2
-  v_dual_add_f32 v223, v229, v227 :: v_dual_add_f32 v224, v230, v228
+  ZSC_PASS \i, \f1, \t1, \a1, \c1, \f2, \t2, \a2, \c2
   s_wait_alu depctr_va_sdst(0)
   v_fma_f32 v194, -s[96+(zn&1)], v224, v[211+zn]
   global_store_b32 %[oat], v223, vcc offset:(\i)*zOUT
@@ -5827,18 +5858,7 @@ s_wait_loadcnt 0
 v_mov_b32 v219, v220
 v_mov_b32 v221, v222
 ZSC_NEXT
-// S k of the first token.
-.irp p, 0, 1, 2, 3, 4, 5, 6, 7
-  s_load_b512 s[0:15], %[qk], 512+\p*64
-  s_wait_kmcnt 0
-  .set zv, \p*16+(\p>>2)
-  .irp n, 0, 2, 4, 6, 8, 10, 12, 14
-    v_dual_fmac_f32 v[203+(\p&4)+(\n&2)], s[\n], v[zv+\n] :: v_dual_fmac_f32 v[204+(\p&4)+(\n&2)], s[\n+1], v[zv+\n+1]
-  .endr
-.endr
-v_dual_add_f32 v223, v203, v204 :: v_dual_add_f32 v224, v205, v206
-v_dual_add_f32 v225, v207, v208 :: v_dual_add_f32 v226, v209, v210
-ZSC_SUM2 227, 228
+ZSC_FIRST %[qk]
 v_readlane_b32 s96, v219, 0
 v_readlane_b32 s101, v221, 0
 v_add_f32 v224, v227, v228
@@ -5878,7 +5898,7 @@ s_wait_loadcnt 0
   global_store_b128 %[st], v[\r:\r+3], off offset:\r*4
   global_store_b128 %[st], v[65+\r:65+\r+3], off offset:256+\r*4
 .endr
-.irp m, LOAD, ASK, AHEAD, GATES, KD, UP, DOTS, SUM1, SUM2, ZERO, ROWS, TOKEN, NEXT
+.irp m, KD, UP, DOTS, SUM1, SUM2, ZERO, ROWS, PASS, FIRST, LOAD, ASK, AHEAD, GATES, GATE, TOKEN, NEXT
   .purgem ZSC_\m
 .endr
 )"
@@ -5890,6 +5910,517 @@ s_wait_loadcnt 0
           ZINC_V8(10), ZINC_V8(11), ZINC_V8(12), ZINC_V8(13), ZINC_V8(14), ZINC_V8(15), ZINC_V8(16), ZINC_V8(17), ZINC_V8(18), ZINC_V8(19),
           ZINC_V8(20), ZINC_V8(21), ZINC_V8(22), "v230");
 }
+
+// A prompt chunk's delta-net block in one launch: bit for bit what
+// ssm_conv1d_prepare_par (qk_pairs), ssm_conv1d_state_tail,
+// ssm_delta_net_sgpr and ssm_gated_norm_batched_wave (flags 4 and 2: F16 out,
+// sigmoid gate) compute from the same inputs, NaNs aside. Those run one after
+// the other, and pass each other 96 MiB of rows through memory for 2,048 tokens.
+//
+// Here a head is a block of twelve waves that work side by side through the
+// chunk. Waves 0-3 scan, 32 columns each. The others come in pairs that take
+// turns at blocks of four tokens: 4 and 11 make q, 5 and 10 k, 6 and 9 v and
+// the gates, 7 and 8 norm the outputs. The dispatcher puts waves w and w + 4 on
+// one SIMD, so each SIMD gets one scan wave and the same share of the rest.
+//
+// v, gates and outputs pass through `rec`, a ring of 16 pairs of tokens. q and k
+// pass through a ring in the L2 cache, because the scan reads them with scalar
+// loads, which do not reach the LDS: 64 rows of 1 KiB a head, on a 64 KiB
+// boundary. Rings of heads next to each other start 8 KiB apart, so that heads
+// at the same token do not all read the same channels of the cache. Twice a
+// lap wave 0 empties the scalar cache, which would serve the lap before.
+//
+// lim[w] is the last pair of tokens that wave w lets the scan start: a scan wave
+// one more than the pair it is at, which keeps the four together; the makers
+// of rows the last pair whose rows, and those it asks for ahead, are all there;
+// the norm the last one that does not overwrite outputs it has yet to read.
+// A maker in turn waits until the scan is done with what its block replaces.
+// Every wait is for a wave of the same block, and those all run.
+//
+// Tokens are counted from -pad, so that blocks of four end with the chunk; the
+// scan does a first block that is not full in C++.
+//
+// Heads h and h + 16 read the same q and k channels and their history. seen
+// [groups * 2] has the number of the last launch in which one of the two was
+// done with it: the second then writes the next history. seq differs from
+// launch to launch and is never 0, which seen starts as.
+// rows: 2 MiB and 64 KiB of scratch. grid = 32, block = 384, one a WGP (an
+// evicted scalar cache costs most of the gain). Requires conv_channels == 8192,
+// d_inner == 4096, dt_rank == 32, n_group == 16, d_conv == 4 and d_state ==
+// head_v_dim == 128.
+struct SsmPromptFusedPush { unsigned n_tok, state_offset, kernel_is_f16, ssm_a_is_f16, dt_bias_is_f16, norm_per_head, seq; };
+
+// 1 + exp(-x) for |x| <= ZINC_SHORT_MAX: the steps expf takes there, without
+// its range checks. With the two quotients below, the same bits as the
+// expressions they stand for (all such x compared on gfx1201), except that
+// zinc_silu_short makes +0 of -0, which a sum that starts at +0 never is.
+#define ZINC_SHORT_MAX 87.25f
+__device__ __forceinline__ float zinc_one_plus_exp_short(float x) {
+#pragma clang fp contract(off)
+    const float hi = x * -0x1.715476p+0f; // -x / ln 2 in two parts
+    const float lo = __builtin_fmaf(x, -0x1.4ae0bep-26f, __builtin_fmaf(x, -0x1.715476p+0f, -hi));
+    const float whole = __builtin_rintf(hi);
+    return 1.0f + __builtin_amdgcn_ldexpf(__builtin_amdgcn_exp2f((hi - whole) + lo), (int)whole);
+}
+// x / (1 + expf(-x))
+__device__ __forceinline__ float zinc_silu_short(float x) {
+#pragma clang fp contract(off)
+    const float y = zinc_one_plus_exp_short(x), r = __builtin_amdgcn_rcpf(y), q = x * r;
+    return __builtin_fmaf(__builtin_fmaf(-y, q, x), r, q);
+}
+// 1 / (1 + expf(-x))
+__device__ __forceinline__ float zinc_gate_short(float x) {
+#pragma clang fp contract(off)
+    const float y = zinc_one_plus_exp_short(x), r = __builtin_amdgcn_rcpf(y);
+    return __builtin_fmaf(__builtin_fmaf(-y, r, 1.0f), r, r);
+}
+// Whether any lane of the wave has a value the short forms do not take.
+__device__ __forceinline__ bool zinc_beyond_short(float largest) { return __builtin_amdgcn_ballot_w32(!(largest <= ZINC_SHORT_MAX)) != 0u; }
+
+extern "C" __global__ __launch_bounds__(384) ZINC_LOW_OCCUPANCY void ssm_prompt_fused(
+    const float* __restrict__ x, const unsigned char* __restrict__ conv_kernel, float* __restrict__ conv_state, const unsigned char* __restrict__ dt_bias,
+    const float* __restrict__ alpha, const float* __restrict__ beta, const unsigned char* __restrict__ ssm_a, float* __restrict__ state,
+    const float* __restrict__ z, const float* __restrict__ norm_weight, half* __restrict__ out, float* rows, unsigned* seen, SsmPromptFusedPush pc)
+{
+    constexpr unsigned D = 128u, HEADS = 32u, GROUPS = 16u, C = (2u * GROUPS + HEADS) * D, DI = HEADS * D, DC = 4u, D1 = DC - 1u;
+    constexpr unsigned SCAN = 4u, WAVES = 12u;
+    constexpr unsigned TB = 4u, PB = TB / 2u;  // tokens and pairs of tokens in a block
+    constexpr unsigned PR = 16u, RB = PR / PB; // pairs and blocks in rec
+    constexpr unsigned REC = 5u * D;           // a pair's two rows of v, two of outputs, and in lanes 0-3 of a last row gate, beta, gate, beta
+    constexpr unsigned QROWS = 64u, QROW = 2u * D, QB = QROWS / TB; // the ring of q and k: rows, floats in one, blocks
+    constexpr unsigned ASK = 4u;               // tokens the scan asks for its rows ahead
+    constexpr int OPEN = 0x3fffffff;
+    __shared__ __attribute__((aligned(128))) float rec[PR][REC];
+    __shared__ __attribute__((aligned(128))) int lim[WAVES][32];
+    const unsigned h = blockIdx.x, col = threadIdx.x & 127u, lane = threadIdx.x & 31u, wid = threadIdx.x >> 5;
+    const unsigned T = pc.n_tok, pad = (TB - T % TB) % TB, B = (T + pad) / TB; // block b has the tokens TB * b - pad ..
+    const unsigned role = wid < 8u ? wid - SCAN : 11u - wid, turn = wid >> 3;  // from wave 4 on: q, k, v or norm, and its first block
+    const unsigned whole = pad != 0u ? 1u : 0u;                                // the scan's first whole block
+    float* ring = (float*)(((size_t)rows + 65535u) & ~(size_t)65535u) + (size_t)h * QROWS * QROW;
+    const auto slot = [&](unsigned b) -> size_t { return (size_t)((b + 2u * h) % QB) * TB * QROW; };
+    lim[wid][lane] = wid < SCAN ? (int)(PB * whole) : turn >= B ? OPEN : (int)(PB * turn) + (role < 3u ? -3 : (int)PR - 1);
+    __syncthreads();
+    const auto allow = [&](int n) { asm volatile("" ::: "memory"); __hip_atomic_store(&lim[wid][lane], n, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP); };
+    // Until all of `waves` waves let pair n start. Of the four scan waves: until they have started pair n - 1.
+    const auto wait = [&](unsigned waves, int n) {
+        while (__builtin_amdgcn_ballot_w32(__hip_atomic_load(&lim[lane % waves][lane], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP) < n) != 0u) __builtin_amdgcn_s_sleep(1);
+        asm volatile("" ::: "memory");
+    };
+
+    if (wid < SCAN) {
+        float* srow = state + ((size_t)h * D + col) * D;
+        if (pad != 0u) {
+            wait(WAVES, (int)PB - 1);
+            float s[D];
+#pragma unroll
+            for (unsigned r = 0; r < D; r += 4u) {
+                const float4 v4 = *(const float4*)(srow + r);
+                s[r] = v4.x; s[r + 1u] = v4.y; s[r + 2u] = v4.z; s[r + 3u] = v4.w;
+            }
+            for (unsigned t = pad; t < TB; ++t) {
+                const ZincScalarF16 q = (ZincScalarF16)(ring + slot(0u) + t * QROW), k = q + D / 16u;
+                const float* pair = rec[t / 2u];
+                const unsigned odd = t & 1u;
+                const float v = pair[odd * D + col], g = zinc_shfl_uniform(pair[4u * D + col], 2u * odd), b = zinc_shfl_uniform(pair[4u * D + col], 2u * odd + 1u);
+                rec[t / 2u][(2u + odd) * D + col] = zinc_scan_token(s, q, k, g, b, v);
+            }
+#pragma unroll
+            for (unsigned r = 0; r < D; r += 4u) *(float4*)(srow + r) = make_float4(s[r], s[r + 1u], s[r + 2u], s[r + 3u]);
+        }
+        unsigned n = PB * whole;
+        const unsigned end = PB * B;
+        if (n == end) { allow(OPEN); return; }
+        wait(WAVES, (int)n);
+        const unsigned long long row0 = (unsigned long long)(ring + slot(whole));
+        // Addresses in LDS: this column in rec, this wave's lim, and one of each wave's.
+        const auto at = [](const void* p) -> unsigned { return (unsigned)(size_t)(__attribute__((address_space(3))) const char*)p; };
+        const unsigned reca = at(rec) + 4u * col, limw = at(lim) + 128u * wid + 4u * lane, limr = at(lim) + 128u * (lane % WAVES) + 4u * lane;
+        asm volatile(ZINC_SCAN_MACROS R"(
+.set zROW, %c[row]
+.set zREC, %c[rec]
+.set zPR, %c[pr]
+.set zLAP, %c[lap]
+.set zASK, %c[ask]
+// Registers as in ssm_delta_net_sgpr, but: v211: the next token's v. v212, v213:
+//   this turn's record in rec and the next's. v219, v220: gates and betas of
+//   even and odd pairs. v231, v232: lim's next value, and what was read of it.
+// vcc, s98-99: rows of this turn's four tokens and of the next's. s100: which
+//   lanes read a lim that does not let the next pair start.
+//
+// Rows 16p.. of token tok's k and q and of token tok+1's k. Tokens from 4 on
+// are the next turn's.
+.macro ZSC_LOAD to, tok, p
+  .if (\tok) < 4
+    s_load_b512 s[\to:\to+15], vcc, (\tok)*zROW+512+(\p)*64
+    s_load_b512 s[\to+16:\to+31], vcc, (\tok)*zROW+(\p)*64
+  .else
+    s_load_b512 s[\to:\to+15], s[98:99], (\tok-4)*zROW+512+(\p)*64
+    s_load_b512 s[\to+16:\to+31], s[98:99], (\tok-4)*zROW+(\p)*64
+  .endif
+  .if (\tok+1) < 4
+    s_load_b512 s[\to+32:\to+47], vcc, (\tok+1)*zROW+512+(\p)*64
+  .else
+    s_load_b512 s[\to+32:\to+47], s[98:99], (\tok-3)*zROW+512+(\p)*64
+  .endif
+.endm
+.macro ZSC_ASK tok
+  .if (\tok) < 4
+    s_prefetch_data vcc, (\tok)*zROW, null, 7
+  .else
+    s_prefetch_data s[98:99], (\tok-4)*zROW, null, 7
+  .endif
+.endm
+// v of token i.
+.macro ZSC_AHEAD i
+  .if (\i) < 4
+    ds_load_b32 v211, v212 offset:((\i)/2)*zREC+((\i)&1)*512
+  .else
+    ds_load_b32 v211, v213
+  .endif
+.endm
+// The gates and betas of pair p, and those of token next to scalar registers.
+.macro ZSC_GATES p
+  .if (\p) < 2
+    ds_load_b32 v[219+(\p)], v212 offset:(\p)*zREC+2048
+  .else
+    ds_load_b32 v219, v213 offset:2048
+  .endif
+.endm
+.macro ZSC_GATE next
+  s_wait_dscnt 0
+  v_readlane_b32 s[96+(\next&1)], v[219+((\next/2)&1)], 2*(\next&1)
+  v_readlane_b32 s101, v[219+((\next/2)&1)], 2*(\next&1)+1
+.endm
+// The next turn's rows: four on, and around at the ring's end.
+.macro ZSC_ROWS_ON
+  s_wait_alu depctr_sa_sdst(0)
+  s_add_co_i32 s98, vcc_lo, 4*zROW
+  s_wait_alu depctr_sa_sdst(0)
+  s_pack_lh_b32_b16 s98, s98, vcc_lo
+.endm
+// Token i (ZSC_PASS), d of the next one, and in between what comes next.
+.macro ZSC_TOKEN i, f1, t1, a1, c1, f2, t2, a2, c2
+  .set zn, (\i)+1
+  ZSC_PASS \i, \f1, \t1, \a1, \c1, \f2, \t2, \a2, \c2
+  .if (zn&1) == 0 // may pair zn / 2 start?
+    v_add_nc_u32 v231, zn/2, %[n]
+    v_cmp_gt_i32_e64 s100, v231, v232
+    v_add_nc_u32 v231, 1, v231
+  .endif
+  .if zn == 1
+    v_add_nc_u32 v213, 2, %[n]
+    v_and_b32 v213, zPR-1, v213
+  .elseif zn == 4
+    s_mov_b32 vcc_lo, s98
+  .endif
+  s_wait_alu depctr_sa_sdst(0) depctr_va_sdst(0)
+  v_fma_f32 v194, -s[96+(zn&1)], v224, v211
+  ds_store_b32 v212, v223 offset:((\i)/2)*zREC+1024+((\i)&1)*512
+  .if zn == 1
+    v_mad_u32_u24 v213, v213, zREC, %[reca]
+  .elseif zn == 4
+    v_mov_b32 v212, v213
+    s_add_co_i32 %[n], %[n], 2
+    ZSC_ROWS_ON
+  .endif
+  v_mul_f32 v64, s101, v194
+  v_mul_f32 v129, s101, v194
+.endm
+
+// As in ssm_delta_net_sgpr, for what the compiler wrote last.
+s_wait_alu depctr_sa_sdst(0) depctr_va_sdst(0)
+.irp r, 0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60
+  global_load_b128 v[\r:\r+3], %[st], off offset:\r*4
+  global_load_b128 v[65+\r:65+\r+3], %[st], off offset:256+\r*4
+.endr
+v_readfirstlane_b32 vcc_lo, %[rowl]
+v_readfirstlane_b32 vcc_hi, %[rowh]
+v_mov_b32 v212, %[first]
+s_wait_alu depctr_va_sdst(0) depctr_va_vcc(0)
+s_mov_b32 s99, vcc_hi
+ZSC_ROWS_ON
+ZSC_GATES 0
+ZSC_AHEAD 0
+.set zi, 0
+.rept zASK
+  ZSC_ASK zi
+  .set zi, zi+1
+.endr
+ZSC_ZERO 0
+ZSC_ZERO 4
+s_wait_loadcnt 0
+s_wait_dscnt 0
+ZSC_FIRST vcc
+v_readlane_b32 s96, v219, 0
+v_readlane_b32 s101, v219, 1
+v_add_f32 v224, v227, v228
+s_wait_alu depctr_va_sdst(0)
+v_fma_f32 v194, -s96, v224, v211
+v_mul_f32 v64, s101, v194
+v_mul_f32 v129, s101, v194
+ZSC_ZERO 4
+ZSC_ZERO 0
+ZSC_LOAD 0, 0, 0
+s_wait_kmcnt 0
+ZSC_LOAD 48, 0, 1
+s_mov_b32 s100, -1 // reads lim before the first pair
+s_wait_alu depctr_sa_sdst(0)
+.p2align 6
+.Lzinc%=_turn:
+.irp p, 0, 1
+  s_wait_alu depctr_va_sdst(0)
+  s_cmp_eq_u32 s100, 0
+  s_cbranch_scc0 .Lzinc%=_wait\p
+  .Lzinc%=_go\p:
+  ds_store_b32 %[limw], v231
+  .if \p == 0
+    s_and_b32 s100, %[n], zLAP/2-1
+    s_cbranch_scc0 .Lzinc%=_lap
+    .Lzinc%=_same:
+  .endif
+  ZSC_GATES (\p+1)
+  ZSC_AHEAD (2*\p+1)
+  ZSC_TOKEN (2*\p), 0, 130, 0, 0, 65, 0, 4, 4
+  ZSC_AHEAD (2*\p+2)
+  ds_load_b32 v232, %[limr]
+  ZSC_TOKEN (2*\p+1), 0, 65, 4, 4, 130, 0, 0, 0
+.endr
+s_wait_alu depctr_sa_sdst(0) depctr_va_sdst(0)
+s_cmp_lg_u32 %[n], %[end]
+s_cbranch_scc1 .Lzinc%=_turn
+s_branch .Lzinc%=_done
+// Until every wave lets pair p of the turn start.
+.irp p, 0, 1
+  .Lzinc%=_wait\p:
+  v_add_nc_u32 v231, \p, %[n]
+  .Lzinc%=_again\p:
+  ds_load_b32 v232, %[limr]
+  s_wait_dscnt 0
+  v_cmp_gt_i32_e64 s100, v231, v232
+  s_wait_alu depctr_va_sdst(0)
+  s_cmp_eq_u32 s100, 0
+  s_cbranch_scc0 .Lzinc%=_again\p
+  v_add_nc_u32 v231, 1, v231
+  s_branch .Lzinc%=_go\p
+.endr
+// Half a lap on. The rows asked for already go out with the rest, so again.
+.Lzinc%=_lap:
+v_readfirstlane_b32 s100, %[wave]
+s_wait_alu depctr_va_sdst(0)
+s_cmp_lg_u32 s100, 0
+s_cbranch_scc1 .Lzinc%=_same
+s_dcache_inv
+.irp i, 0, 1, 2, 3
+  ZSC_ASK \i
+.endr
+s_branch .Lzinc%=_same
+.Lzinc%=_done:
+v_mov_b32 v232, 0x3fffffff
+ds_store_b32 %[limw], v232
+s_wait_dscnt 0
+s_wait_kmcnt 0
+.irp r, 0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60
+  global_store_b128 %[st], v[\r:\r+3], off offset:\r*4
+  global_store_b128 %[st], v[65+\r:65+\r+3], off offset:256+\r*4
+.endr
+.irp m, KD, UP, DOTS, SUM1, SUM2, ZERO, ROWS, PASS, FIRST, LOAD, ASK, AHEAD, GATES, GATE, ROWS_ON, TOKEN
+  .purgem ZSC_\m
+.endr
+)"
+            : [n] "+s"(n)
+            : [end] "s"(end), [rowl] "v"((unsigned)row0), [rowh] "v"((unsigned)(row0 >> 32)), [st] "v"(srow), [reca] "v"(reca),
+              [first] "v"(reca + (n % PR) * REC * 4u), [limw] "v"(limw), [limr] "v"(limr), [wave] "v"(wid),
+              [row] "i"(QROW * 4u), [rec] "i"(REC * 4u), [pr] "i"(PR), [lap] "i"(QROWS / 2u), [ask] "i"(ASK)
+            : "memory", "scc", "vcc", ZINC_S8(), ZINC_S8(1), ZINC_S8(2), ZINC_S8(3), ZINC_S8(4), ZINC_S8(5), ZINC_S8(6), ZINC_S8(7), ZINC_S8(8),
+              ZINC_S8(9), "s100", "s101", ZINC_V8(), ZINC_V8(1), ZINC_V8(2), ZINC_V8(3), ZINC_V8(4), ZINC_V8(5), ZINC_V8(6), ZINC_V8(7),
+              ZINC_V8(8), ZINC_V8(9), ZINC_V8(10), ZINC_V8(11), ZINC_V8(12), ZINC_V8(13), ZINC_V8(14), ZINC_V8(15), ZINC_V8(16), ZINC_V8(17),
+              ZINC_V8(18), ZINC_V8(19), ZINC_V8(20), ZINC_V8(21), ZINC_V8(22), "v230", "v231", "v232");
+        return;
+    }
+    if (turn >= B) return;
+
+    if (role < 3u) {
+        // q, k or v: lane l has the channels l, l + 32, l + 64 and l + 96 of the group, token j of its channels w at TB * w + j of y.
+        const unsigned grp = role < 2u ? role * GROUPS + h % GROUPS : 2u * GROUPS + h, ch = grp * D + lane;
+        const bool qk = role < 2u;
+        const float qs = sqrtf((float)D);
+        float kw[4][DC];
+#pragma unroll
+        for (unsigned w = 0; w < 4u; ++w)
+#pragma unroll
+            for (unsigned i = 0; i < DC; ++i) {
+                const unsigned at = (ch + 32u * w) * DC + i;
+                kw[w][i] = pc.kernel_is_f16 != 0u ? zinc_half_to_float(((const unsigned short*)conv_kernel)[at]) : ((const float*)conv_kernel)[at];
+            }
+        const float bias = pc.dt_bias_is_f16 != 0u ? zinc_half_to_float(((const unsigned short*)dt_bias)[h]) : ((const float*)dt_bias)[h];
+        const float rate = pc.ssm_a_is_f16 != 0u ? zinc_half_to_float(((const unsigned short*)ssm_a)[h]) : ((const float*)ssm_a)[h];
+        const unsigned tk = lane / 2u % TB; // an even lane has the gate of token tk, an odd one its beta
+        const float* ab = (lane & 1u) != 0u ? beta : alpha;
+        float win[4][D1 + TB], next[4][D1 + TB], abn = 0.0f; // the inputs of a block, with the three tokens before it, and of the wave's next
+#pragma unroll
+        for (unsigned w = 0; w < 4u; ++w)
+#pragma unroll
+            for (unsigned m = 0; m < D1 + TB; ++m) {
+                const int t = (int)(turn * TB + m) - (int)(pad + D1); // before the chunk: the history's slot
+                next[w][m] = t >= 0 ? x[(size_t)(unsigned)t * C + ch + 32u * w]
+                                    : t >= -(int)D1 ? conv_state[(size_t)((pc.state_offset + (unsigned)(t + (int)D1)) % D1) * C + ch + 32u * w] : 0.0f;
+            }
+        if (!qk && turn * TB + tk >= pad) abn = ab[(size_t)(turn * TB + tk - pad) * HEADS + h];
+        unsigned b = turn;
+#pragma unroll 1
+        for (;; b += 2u) {
+#pragma unroll
+            for (unsigned w = 0; w < 4u; ++w)
+#pragma unroll
+                for (unsigned m = 0; m < D1 + TB; ++m) win[w][m] = next[w][m];
+            const float abv = abn;
+            if (b + 2u < B) {
+                const float* from = x + (size_t)((b + 2u) * TB - pad - D1) * C + ch;
+#pragma unroll
+                for (unsigned m = 0; m < D1 + TB; ++m)
+#pragma unroll
+                    for (unsigned w = 0; w < 4u; ++w) next[w][m] = from[m * C + 32u * w];
+                if (!qk) abn = ab[(size_t)((b + 2u) * TB - pad + tk) * HEADS + h];
+            }
+            float y[4u * TB], sums[4u * TB], largest = 0.0f;
+#pragma unroll
+            for (unsigned w = 0; w < 4u; ++w)
+#pragma unroll
+                for (unsigned j = 0; j < TB; ++j) {
+                    float sum = 0.0f;
+#pragma unroll
+                    for (unsigned i = 0; i < DC; ++i) sum += kw[w][i] * win[w][j + i];
+                    sums[TB * w + j] = sum;
+                    y[TB * w + j] = zinc_silu_short(sum);
+                    largest = fmaxf(largest, fabsf(sum));
+                }
+            if (__builtin_expect(zinc_beyond_short(largest), 0))
+#pragma unroll
+                for (unsigned j = 0; j < 4u * TB; ++j) y[j] = sums[j] / (1.0f + expf(-sums[j]));
+            if (b >= RB) wait(SCAN, (int)(PB * (b - RB + 1u)) + 1);
+            if (qk) {
+                // The sums of squares as ssm_conv1d_prepare_par adds them: a tree over 32 channels whose first step is fused,
+                // fma(y, y, y * y of lane l + 16) in the lower lanes, then (0 + 2) + (1 + 3) over the four parts. Lane l ends the
+                // first tree with sum l / 2 of eight, so the last two steps leave it that of token l / 2 % 4.
+                float sq[2u * TB];
+                const bool upper = lane >= 16u;
+#pragma unroll
+                for (unsigned j = 0; j < 2u * TB; ++j) {
+                    const float own = upper ? y[j] * y[j] : y[2u * TB + j], got = zinc_shfl_xor(own, 16);
+                    const float a = upper ? got : y[j], c = upper ? y[2u * TB + j] * y[2u * TB + j] : got;
+                    sq[j] = fmaf(a, a, c);
+                }
+                zinc_warp_sums<(int)(2u * TB), 8u>(sq, lane);
+                float ss = sq[0];
+                ss += zinc_shfl_xor(ss, 16);
+                ss += zinc_shfl_xor(ss, 8);
+                const float f = role == 0u ? rsqrtf(fmaxf(ss, 1e-12f)) / qs : rsqrtf(fmaxf(ss, 1e-12f));
+                // The rows of the wave's last block have had the time to reach the cache: first let the scan have those.
+                asm volatile("s_wait_storecnt 0" ::: "memory");
+                allow((int)(PB * b) - 3);
+                float* to = ring + slot(b) + role * D + lane;
+#pragma unroll
+                for (unsigned j = 0; j < TB; ++j) {
+                    const float fj = zinc_shfl_uniform(f, 2u * j);
+#pragma unroll
+                    for (unsigned w = 0; w < 4u; ++w) __hip_atomic_store(to + j * QROW + 32u * w, y[TB * w + j] * fj, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                }
+            } else {
+                float* to = rec[b % RB * PB];
+#pragma unroll
+                for (unsigned j = 0; j < TB; ++j)
+#pragma unroll
+                    for (unsigned w = 0; w < 4u; ++w) to[(j / 2u) * REC + (j & 1u) * D + 32u * w + lane] = y[TB * w + j];
+                // The gates four times over, once for each scan wave: lanes 8 i .. 8 i + 7 write wave i's.
+                to[(tk / 2u) * REC + 4u * D + 2u * (tk & 1u) + (lane & 1u) + 32u * (lane >> 3)] =
+                    (lane & 1u) != 0u ? 1.0f / (1.0f + expf(-abv)) : expf(logf(1.0f + expf(abv + bias)) * rate);
+                allow((int)(PB * (b + 2u)) - 3);
+            }
+            if (b + 2u >= B) break;
+        }
+        asm volatile("s_wait_storecnt 0" ::: "memory");
+        allow(OPEN);
+        if (b + 1u != B) return;
+        // The chunk's last three inputs are the next one's history.
+        unsigned last = pc.seq;
+        if (qk && lane == 0u) last = __hip_atomic_exchange(seen + grp, pc.seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        if (!qk || zinc_shfl_uniform(last, 0u) == pc.seq)
+#pragma unroll
+            for (unsigned m = 0; m < D1; ++m)
+#pragma unroll
+                for (unsigned w = 0; w < 4u; ++w) conv_state[(size_t)((pc.state_offset + T + m) % D1) * C + ch + 32u * w] = win[w][TB + m];
+        return;
+    }
+
+    // The gated norm, lanes and tokens as above.
+    const size_t own = (size_t)h * D + lane;
+    float wv[4], next[4][TB];
+#pragma unroll
+    for (unsigned w = 0; w < 4u; ++w) wv[w] = norm_weight[(pc.norm_per_head != 0u ? h * D : 0u) + 32u * w + lane];
+#pragma unroll
+    for (unsigned j = 0; j < TB; ++j) {
+        const unsigned t = turn * TB + j;
+#pragma unroll
+        for (unsigned w = 0; w < 4u; ++w) next[w][j] = z[(size_t)(t > pad ? t - pad : 0u) * DI + own + 32u * w];
+    }
+#pragma unroll 1
+    for (unsigned b = turn; b < B; b += 2u) {
+        float gate[4][TB], zv[4][TB], v[4u * TB], sq[4u * TB], largest = 0.0f;
+#pragma unroll
+        for (unsigned w = 0; w < 4u; ++w)
+#pragma unroll
+            for (unsigned j = 0; j < TB; ++j) zv[w][j] = next[w][j];
+        if (b + 2u < B) {
+            const float* from = z + (size_t)((b + 2u) * TB - pad) * DI + own;
+#pragma unroll
+            for (unsigned j = 0; j < TB; ++j)
+#pragma unroll
+                for (unsigned w = 0; w < 4u; ++w) next[w][j] = from[j * DI + 32u * w];
+        }
+        wait(SCAN, (int)(PB * (b + 1u)) + 1);
+        const float* from = rec[b % RB * PB] + 2u * D;
+#pragma unroll
+        for (unsigned j = 0; j < TB; ++j)
+#pragma unroll
+            for (unsigned w = 0; w < 4u; ++w) v[TB * w + j] = __hip_atomic_load(from + (j / 2u) * REC + (j & 1u) * D + 32u * w + lane, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+        allow(b + 2u >= B ? OPEN : (int)(PB * (b + 2u) + PR - 1u));
+#pragma unroll
+        for (unsigned j = 0; j < 4u * TB; ++j) {
+            sq[j] = v[j] * v[j];
+            asm volatile("" : "+v"(sq[j])); // rounded before the first sum, as in ssm_gated_norm_batched_wave
+        }
+#pragma unroll
+        for (unsigned w = 0; w < 4u; ++w)
+#pragma unroll
+            for (unsigned j = 0; j < TB; ++j) { gate[w][j] = zinc_gate_short(zv[w][j]); largest = fmaxf(largest, fabsf(zv[w][j])); }
+        if (__builtin_expect(zinc_beyond_short(largest), 0))
+#pragma unroll
+            for (unsigned w = 0; w < 4u; ++w)
+#pragma unroll
+                for (unsigned j = 0; j < TB; ++j) gate[w][j] = zinc_gdn_gate(zv[w][j], 2u);
+        zinc_warp_sums<(int)(4u * TB)>(sq, lane); // lane l: sum l / 2, of token l / 2 % 4
+        float ss = sq[0];
+        ss += zinc_shfl_xor(ss, 16);
+        ss += zinc_shfl_xor(ss, 8);
+        const float rinv = rsqrtf(ss / (float)D + 1e-6f);
+        half* to = out + ((ptrdiff_t)(b * TB) - (ptrdiff_t)pad) * DI + own;
+#pragma unroll
+        for (unsigned j = 0; j < TB; ++j) {
+            const float rj = zinc_shfl_uniform(rinv, 2u * j);
+            half r16[4];
+#pragma unroll
+            for (unsigned w = 0; w < 4u; ++w) {
+                float nv = v[TB * w + j] * rj;
+                nv *= wv[w];
+                r16[w] = zinc_f32_stored_to_f16(nv * gate[w][j]);
+            }
+            if (b != 0u || j >= pad)
+#pragma unroll
+                for (unsigned w = 0; w < 4u; ++w) to[j * DI + 32u * w] = r16[w];
+        }
+    }
+}
+
 #undef ZINC_SUM8
 #undef ZINC_V8
 #undef ZINC_S8
@@ -6014,11 +6545,13 @@ extern "C" __global__ __launch_bounds__(128) ZINC_LOW_OCCUPANCY void ssm_delta_n
 #undef ZINC_CR_SUM
 #else
 extern "C" __global__ void ssm_delta_net_sgpr() {}
+extern "C" __global__ void ssm_prompt_fused() {}
 extern "C" __global__ void ssm_delta_net_col_regs() {}
 #endif
 #else
 extern "C" __global__ void ssm_delta_net_dpp() {}
 extern "C" __global__ void ssm_delta_net_sgpr() {}
+extern "C" __global__ void ssm_prompt_fused() {}
 extern "C" __global__ void ssm_delta_net_col_regs() {}
 #endif
 

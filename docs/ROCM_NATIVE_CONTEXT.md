@@ -679,6 +679,45 @@ It needs a workgroup processor for every head, which are 32 in Qwen4. Smaller
 cards such as the RX 9070 with its 28 keep the scan before it, and so does Qwen 3.8
 27B with 48 heads; `ZINC_SSM_SCAN_GROUPS` only concerns that one.
 
+### Convolution, scan and norm in one launch
+
+Around that scan stood three more launches. The convolution before it wrote q, k
+and v of the whole chunk to memory, 67 MB for 2,048 tokens, and the scan read
+them back; the norm after it did the same with the scan's outputs. And while the
+scan ran, 128 waves each at a chain of dependent sums, the vector units had
+little else to do.
+
+`ssm_prompt_fused` runs all of it side by side. A head has a workgroup of 12 waves
+on a workgroup processor of its own: four scan, and eight work around them on
+blocks of four tokens, two waves each for q, for k, for v with the gates, and for
+the norm. v and the outputs pass through shared memory, and q and k through a ring
+of 64 tokens that stays in the L2 cache, because the scan needs them in scalar
+registers. Every wave publishes how far the scan may go, or how far it has gone,
+and waits only for what it needs. In practice the scan hardly waits at all: the
+launch takes 436 us for 2,048 tokens, where the four took about 750.
+
+The arithmetic and its order are those of the four launches, so the results are bit
+for bit the same. The SiLU and the gate use a shorter exponential inside the range
+where it gives the same bits, checked for every float, and the old one outside.
+`tools/validate_rocm_prefill_twins.c` compares outputs, convolution history and
+state over chains of chunks of every length up to 72 tokens and up to 2,048.
+`ZINC_SSM_PROMPT_FUSED=0` goes back to separate launches. Medians of interleaved
+runs in one process with the default server's 2,691 MiB of F16 weights, the same
+logits from both:
+
+| Prompt | `ZINC_SSM_PROMPT_FUSED=0` |  Default |       |
+| -----: | ------------------------: | -------: | ----: |
+|    150 |                   41.7 ms |  40.9 ms | -1.9% |
+|    300 |                   52.9 ms |  51.7 ms | -2.3% |
+|    435 |                   62.4 ms |  61.0 ms | -2.2% |
+|    600 |                   74.8 ms |  73.0 ms | -2.4% |
+|  1,000 |                  107.7 ms | 103.8 ms | -3.6% |
+|  1,500 |                  153.6 ms | 147.9 ms | -3.7% |
+|  4,000 |                  384.3 ms | 367.3 ms | -4.4% |
+| 16,384 |                  1,643 ms | 1,574 ms | -4.2% |
+
+It runs wherever the scan in scalar registers does.
+
 ### The routed down projection in parts
 
 For a 2,048-token chunk the routed experts' down projection writes 128 MiB, and
@@ -749,19 +788,28 @@ a layer's gate or up projection for 2,048 tokens takes 357 us instead of 487, an
 its down projection 549 instead of 622 as one launch. `ZINC_MOE_M256=0` goes back.
 Weights of other types keep their own kernels.
 
-Prefill with the mixer in one launch and the expert blocks of 256 rows, medians of
-four to seven interleaved runs in one process with the default server's 2,691 MiB
-of F16 weights and the same logits from all of them:
+An expert's gate and up projections multiply the same tile of activations, and all
+that follows is their SwiGLU, packed to Q8 for the down projection.
+`gemm_q4k_experts_gate_up_q8_m256` does the three in one launch: both products come
+out of one loop with one staging of the activations, and only the 8 MB of packed rows
+go to memory, where two launches wrote 67 MB for a third to read. For 2,048 tokens
+that takes 716 us instead of 841, with the same words.
+`ZINC_MOE_GATE_UP_Q8=0` keeps the three launches, and so does `ZINC_MOE_M256=0`.
 
-| Prompt | Neither of the two | `ZINC_HC_MIXER=0` | `ZINC_MOE_M256=0` |  Default |        |
-| -----: | -----------------: | ----------------: | ----------------: | -------: | -----: |
-|    300 |            56.3 ms |           54.8 ms |           54.9 ms |  53.5 ms |  -5.0% |
-|    435 |            69.5 ms |           67.2 ms |           66.1 ms |  63.9 ms |  -8.1% |
-|    600 |            84.8 ms |           80.9 ms |           80.8 ms |  77.0 ms |  -9.2% |
-|  1,000 |           125.6 ms |          118.9 ms |          117.8 ms | 110.3 ms | -12.2% |
-|  1,500 |           181.5 ms |          169.0 ms |          170.7 ms | 158.2 ms | -12.8% |
-|  4,000 |           459.1 ms |          425.4 ms |          428.6 ms | 395.8 ms | -13.8% |
-| 16,384 |           1,945 ms |          1,805 ms |          1,826 ms | 1,690 ms | -13.1% |
+Prefill with the mixer in one launch, the expert blocks of 256 rows, and gate and up
+together, medians of five to seven interleaved runs in one process with the default
+server's 2,691 MiB of F16 weights and the same logits from all of them. These runs
+were made with the convolution, scan and norm still in separate launches:
+
+| Prompt | None of the three | `ZINC_HC_MIXER=0` | `ZINC_MOE_M256=0` | `ZINC_MOE_GATE_UP_Q8=0` | All three |        |
+| -----: | ----------------: | ----------------: | ----------------: | ----------------------: | --------: | -----: |
+|    300 |           56.2 ms |           54.2 ms |           54.9 ms |                 53.4 ms |   52.8 ms |  -6.0% |
+|    435 |           69.4 ms |           65.8 ms |           66.0 ms |                 64.0 ms |   62.4 ms | -10.1% |
+|    600 |           84.6 ms |           78.9 ms |           80.6 ms |                 77.1 ms |   75.0 ms | -11.3% |
+|  1,000 |          125.4 ms |          115.9 ms |          117.6 ms |                110.6 ms |  108.0 ms | -13.9% |
+|  1,500 |          180.4 ms |          164.8 ms |          170.4 ms |                158.3 ms |  154.5 ms | -14.4% |
+|  4,000 |          458.5 ms |          416.9 ms |          428.5 ms |                395.0 ms |  386.5 ms | -15.7% |
+| 16,384 |          1,943 ms |          1,773 ms |          1,826 ms |                1,693 ms |  1,655 ms | -14.8% |
 
 ### MTP with the Q8 cache
 

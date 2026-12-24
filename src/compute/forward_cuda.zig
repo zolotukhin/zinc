@@ -506,6 +506,9 @@ const ConcatRowsPush = extern struct { N: u32, T: u32 };
 const ConvBatchPush = extern struct { conv_channels: u32, d_conv: u32, kernel_is_f16: u32, n_tok: u32, state_offset: u32 };
 const ConvPrepareParPush = extern struct { conv: ConvBatchPush, dt_rank: u32, d_state: u32, n_group: u32, ssm_a_is_f16: u32, dt_bias_is_f16: u32, qk_pairs: u32 };
 const GatedNormBatchPush = extern struct { d_inner: u32, dt_rank: u32, head_v_dim: u32, d_state: u32, flags: u32, n_tok: u32 };
+const SsmPromptFusedPush = extern struct { n_tok: u32, state_offset: u32, kernel_is_f16: u32, ssm_a_is_f16: u32, dt_bias_is_f16: u32, norm_per_head: u32, seq: u32 };
+/// What ssm_prompt_fused needs of its `rows` scratch: 32 rings of 64 KiB, on a 64 KiB boundary.
+const ssm_prompt_rows_bytes: usize = 33 * 64 * 1024;
 // Effort 26 T0: batched attention-inner twins (grid.y = T).
 const DeintBatchPush = extern struct { head_dim: u32, n_head: u32, T: u32 };
 const RopeBatchPush = extern struct { stride: u32, rope_dim: u32, n_heads: u32, base_position: u32, freq_base_bits: u32, attn_scale_bits: u32 };
@@ -903,6 +906,7 @@ const Pipelines = struct {
     ssm_delta_net_regs: [3]CudaPipeline, // register-state prefill scan, 1/2/4 lanes per column
     ssm_delta_net_dpp: CudaPipeline, // the regs2 scan without LDS (DPP row broadcasts; ROCm)
     ssm_delta_net_sgpr: CudaPipeline, // the dpp scan, bit for bit, with q and k in scalar registers (ROCm)
+    ssm_prompt_fused: CudaPipeline, // conv prepare, that scan and the gated norm of a prompt chunk in one launch (ROCm)
     ssm_delta_net_col_regs: CudaPipeline, // col_warp's fast scan, bit for bit, in two lanes' registers (ROCm)
     ssm_conv1d_batched_par: CudaPipeline, // token-parallel prefill conv (Qwen4)
     ssm_conv1d_state_tail: CudaPipeline, // ring update after the parallel conv
@@ -961,6 +965,7 @@ const BatchScratch = struct {
     alpha: CudaBuffer, // [T, dt_rank]
     beta: CudaBuffer, // [T, dt_rank]
     delta_out: CudaBuffer, // [T, d_inner] delta-net scan output
+    ssm_seen: CudaBuffer, // [32] u32: by q and k group, the last ssm_prompt_fused launch (its seq) that read the conv history
     ssm_gn: CudaBuffer, // [T, d_inner] gated-norm output (ssm out-proj input)
     ffn_norm: CudaBuffer, // [T, n_embd]
     gate_ff: CudaBuffer, // [T, n_ff]
@@ -2279,6 +2284,8 @@ pub const ForwardCuda = struct {
     ssm_conv_state: []CudaBuffer,
     ssm_state: []CudaBuffer,
     conv_off: []u32, // per-layer circular conv state offset
+    /// Number of the last ssm_prompt_fused launch; 0 before the first.
+    ssm_prompt_seq: u32 = 0,
     layer_is_attn: []bool, // per-layer: true=attention, false=SSM (detected from tensor names)
 
     // Effort 26 T0: batched prefill (qwen). Lazily-allocated token-major scratch
@@ -2788,6 +2795,7 @@ pub const ForwardCuda = struct {
         pipes.ssm_conv1d_batched_par = try init_guard.createPipeline(src.ptr, "ssm_conv1d_batched_par");
         pipes.ssm_delta_net_dpp = try init_guard.createPipeline(src.ptr, "ssm_delta_net_dpp");
         pipes.ssm_delta_net_sgpr = try init_guard.createPipeline(src.ptr, "ssm_delta_net_sgpr");
+        pipes.ssm_prompt_fused = try init_guard.createPipeline(src.ptr, "ssm_prompt_fused");
         pipes.ssm_delta_net_col_regs = try init_guard.createPipeline(src.ptr, "ssm_delta_net_col_regs");
         pipes.ssm_conv1d_state_tail = try init_guard.createPipeline(src.ptr, "ssm_conv1d_state_tail");
         pipes.bf16_to_f16 = try init_guard.createPipeline(src.ptr, "bf16_to_f16");
@@ -7077,7 +7085,30 @@ pub const ForwardCuda = struct {
             d.d_state == 128 and d.d_conv == 4 and d.conv_channels == 2 * d.n_group * d.d_state + d.d_inner and
             d.d_inner % 128 == 0 and envFlag("ZINC_SSM_CONV_PREP", true);
         const sgpr_scan = conv_prep and use_col_warp and self.takesSgprScan(T);
-        if (fused) {
+        // When the out projection reads only the F16 activations (hipBLAS),
+        // the norm writes them, not F32 for a separate conversion.
+        const gn16 = !fused and self.q4 != null and envFlag("ZINC_GN_F16", true) and
+            self.projReadsAct16Only(wout, d.n_embd, d.d_inner, T);
+        const gn_flags = self.gatedNormFlags(wnorm) | @as(u32, if (gn16) 4 else 0);
+        // Then the convolution, the scan and the norm of a chunk run side by
+        // side in one launch, bit for bit what the separate ones compute, with
+        // conv_out as the scratch of its rings. ZINC_SSM_PROMPT_FUSED=0 keeps
+        // the separate launches.
+        const prompt_fused = sgpr_scan and !ssm_profile and gn_flags & 6 == 6 and
+            b.conv_out.size >= ssm_prompt_rows_bytes and envFlag("ZINC_SSM_PROMPT_FUSED", true);
+        if (prompt_fused) {
+            self.ssm_prompt_seq = @max(self.ssm_prompt_seq +% 1, 1);
+            const pf = SsmPromptFusedPush{
+                .n_tok = T,
+                .state_offset = self.conv_off[L],
+                .kernel_is_f16 = boolU32(wconv.info.type_ == .f16),
+                .ssm_a_is_f16 = boolU32(wa.info.type_ == .f16),
+                .dt_bias_is_f16 = boolU32(wdt.info.type_ == .f16),
+                .norm_per_head = gn_flags & 1,
+                .seq = self.ssm_prompt_seq,
+            };
+            cmd.dispatch(&self.pipes.ssm_prompt_fused, .{ d.dt_rank, 1, 1 }, .{ 384, 1, 1 }, &.{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &self.ssm_state[L], &b.z, &wnorm.gpu_buffer, &b.act_f16, &b.conv_out, &b.ssm_seen }, &pf, @sizeOf(SsmPromptFusedPush), 0);
+        } else if (fused) {
             const fp = SsmDecodeFusedPush{
                 .conv_channels = d.conv_channels,
                 .d_conv = d.d_conv,
@@ -7171,8 +7202,8 @@ pub const ForwardCuda = struct {
             cmd.dispatch(&self.pipes.ssm_delta_net_prepare, .{ d.n_group, T, 1 }, .{ d.d_state, 1, 1 }, &.{ &b.conv_out, &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer }, &prep, @sizeOf(DeltaNetPreparePush), 0);
         }
         var prof_scan: i64 = 0;
-        if (fused) {
-            // ssm_decode_fused scanned above.
+        if (fused or prompt_fused) {
+            // ssm_decode_fused or ssm_prompt_fused scanned above.
         } else if (use_chunked) {
             const dn_ch = DeltaNetChunkedPush{
                 .dt_rank = d.dt_rank,
@@ -7285,13 +7316,8 @@ pub const ForwardCuda = struct {
         }
 
         // === Post-scan: gated norm + output GEMM + residual ===
-        // When the out projection reads only the F16 activations (hipBLAS),
-        // the norm writes them, not F32 for a separate conversion.
-        const gn16 = !fused and self.q4 != null and envFlag("ZINC_GN_F16", true) and
-            self.projReadsAct16Only(wout, d.n_embd, d.d_inner, T);
-        const gn_flags = self.gatedNormFlags(wnorm) | @as(u32, if (gn16) 4 else 0);
         const gn = GatedNormBatchPush{ .d_inner = d.d_inner, .dt_rank = d.dt_rank, .head_v_dim = d.head_v_dim, .d_state = d.d_state, .flags = gn_flags, .n_tok = T };
-        if (!fused) {
+        if (!fused and !prompt_fused) {
             const gn_out = if (gn16) &b.act_f16 else &b.ssm_gn;
             // On ROCm (where it is measured) a wave per (head, token) runs
             // the same arithmetic as the 128-thread block (ZINC_GN_WAVE=0).
@@ -8871,6 +8897,8 @@ pub const ForwardCuda = struct {
         scratch.alpha = try buffer.createBuffer(ctx, T * d.dt_rank * f4);
         scratch.beta = try buffer.createBuffer(ctx, T * d.dt_rank * f4);
         scratch.delta_out = try buffer.createBuffer(ctx, T * d.d_inner * f4);
+        scratch.ssm_seen = try buffer.createBuffer(ctx, 32 * @sizeOf(u32));
+        buffer.upload(ctx, &scratch.ssm_seen, std.mem.asBytes(&std.mem.zeroes([32]u32)));
         scratch.ssm_gn = try buffer.createBuffer(ctx, T * d.d_inner * f4);
         scratch.ffn_norm = try buffer.createBuffer(ctx, T * d.n_embd * f4);
         scratch.gate_ff = try buffer.createBuffer(ctx, T * max_ff * f4);
@@ -8903,7 +8931,7 @@ pub const ForwardCuda = struct {
 
     fn freeBatch(self: *ForwardCuda) void {
         if (self.batch) |*bb| {
-            inline for (.{ &bb.hidden, &bb.norm, &bb.o, &bb.qfull, &bb.q, &bb.attn_gate, &bb.k, &bb.v, &bb.attn_out, &bb.qkv, &bb.conv_out, &bb.z, &bb.alpha, &bb.beta, &bb.delta_out, &bb.ssm_gn, &bb.ffn_norm, &bb.gate_ff, &bb.up_ff, &bb.swiglu_ff, &bb.act_f16, &bb.w_f16, &bb.act_q8, &bb.router_logits_e, &bb.router_table_e, &bb.gate_e, &bb.up_e, &bb.swiglu_e, &bb.down_e, &bb.gate_scalar_e, &bb.padded_order, &bb.tile_expert }) |buf| {
+            inline for (.{ &bb.hidden, &bb.norm, &bb.o, &bb.qfull, &bb.q, &bb.attn_gate, &bb.k, &bb.v, &bb.attn_out, &bb.qkv, &bb.conv_out, &bb.z, &bb.alpha, &bb.beta, &bb.delta_out, &bb.ssm_seen, &bb.ssm_gn, &bb.ffn_norm, &bb.gate_ff, &bb.up_ff, &bb.swiglu_ff, &bb.act_f16, &bb.w_f16, &bb.act_q8, &bb.router_logits_e, &bb.router_table_e, &bb.gate_e, &bb.up_e, &bb.swiglu_e, &bb.down_e, &bb.gate_scalar_e, &bb.padded_order, &bb.tile_expert }) |buf| {
                 buffer.freeBuffer(buf);
             }
             self.batch = null;
