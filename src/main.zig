@@ -3024,7 +3024,7 @@ test "a long default whose memory is not modelled serves one slot unless --paral
     try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 65536 }, try nativeServePlan(.{ .context_length = 65536 }, cfg, false, 65536, null));
     // Without a long default nothing changes.
     try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 2048 }, try nativeServePlan(.{}, cfg, false, 2048, null));
-    // It keeps F32 at its trained length.
+    // It keeps F32 at its default.
     try std.testing.expectEqual(kv_storage_mod.Format.f32, try planKvFormat(.{ .slots = 1, .context = 131072 }, cfg, 0, null, 0));
     try std.testing.expect(longDefaultSingleSlot(.{}, cfg, false, 131072));
     try std.testing.expect(!longDefaultSingleSlot(.{}, cfg, true, 131072));

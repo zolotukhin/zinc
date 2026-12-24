@@ -22,6 +22,10 @@
 
 // hip/hip_ext.h declares this with a bare `extern "C"` in ROCm 7.2.1, which a
 // C compiler rejects, so the one entry point used here is declared directly.
+// ROCm 10.2's (HIP 7.17) is valid C: there the compiler compares the two.
+#if HIP_VERSION >= 71700000
+#include <hip/hip_ext.h>
+#endif
 #ifndef hipExtAnyOrderLaunch
 #define hipExtAnyOrderLaunch 0x01
 #endif
@@ -355,8 +359,11 @@ int rocm_map_pages(CudaCtx* ctx, CudaBuf* buf, size_t at, size_t size, void** cp
         buf->pages = pages;
         buf->cap_pages = cap;
     }
-    // hipMemLocationTypeHost; ROCm 7.0's headers do not name it yet.
+    // hipMemLocationTypeHost, which ROCm 7.0's headers do not name yet.
     const hipMemLocationType host = (hipMemLocationType)2;
+#if HIP_VERSION >= 70200000
+    _Static_assert(hipMemLocationTypeHost == 2, "hipMemLocationTypeHost has another value");
+#endif
     char* const where = (char*)buf->dptr + at;
     hipMemAllocationProp prop = {0};
     prop.type = hipMemAllocationTypePinned;

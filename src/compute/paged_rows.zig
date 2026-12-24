@@ -42,7 +42,7 @@ pub const PagedRows = struct {
 
     /// The step before `rows` of them; the first step stays.
     pub fn before(self: *const PagedRows, rows: u32) u32 {
-        return @min(self.max, @max(step, std.mem.alignBackward(u32, rows - 1, step)));
+        return @min(self.max, @max(step, std.mem.alignBackward(u32, rows -| 1, step)));
     }
 
     /// Device memory of the first `rows` positions.
@@ -102,6 +102,7 @@ test "paged rows take whole pages, step by step, up to the context" {
     try std.testing.expectEqual(@as(u32, 6 * step), p.before(100000));
     try std.testing.expectEqual(@as(u32, step), p.before(2 * step));
     try std.testing.expectEqual(@as(u32, step), p.before(step));
+    try std.testing.expectEqual(@as(u32, step), p.before(0));
     // 9, 4 and 1 MiB in 2 MiB pages; the ring stops at 65,536 positions.
     try std.testing.expectEqual(@as(u64, (10 + 4 + 2) << 20), p.bytes(step));
     try std.testing.expectEqual(@as(u64, (18 + 8 + 2) << 20), p.bytes(2 * step));

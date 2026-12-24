@@ -948,7 +948,7 @@ pub const ForwardGemma = struct {
         const split_g16 = global_group > 8;
         const split_ok = (global_group <= 8 and hd_full <= 512) or (global_group <= 16 and hd_full <= 256);
         // Only the split-key kernels read a Q8 cache in decode. Muse Glimmer
-        // (trained to 131,072 positions) keeps one only on a 16 GB card, past
+        // keeps one only on a 16 GB card, past
         // native_memory_estimate.muse_small_card_f32_context. Past
         // 131,072 positions Q8 is the default only where F32 cannot fit the
         // card (native_memory_estimate.gemmaKeepsF32): Gemma 4 26B-A4B keeps

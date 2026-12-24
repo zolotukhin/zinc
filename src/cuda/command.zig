@@ -112,8 +112,9 @@ pub const CudaCommand = struct {
         self.dispatch_count += 1;
         dispatch_seq +%= 1;
         var c_bufs: [32]?*shim.CudaBuf = undefined;
-        for (bufs, c_bufs[0..bufs.len]) |b, *c| c.* = b.handle;
-        shim.rocm_dispatch_beside(self.handle, pipe.handle, &grid, &block, @ptrCast(&c_bufs), @intCast(bufs.len), push_data, push_size, 0);
+        const n_bufs: u32 = @intCast(@min(bufs.len, c_bufs.len));
+        for (bufs[0..n_bufs], c_bufs[0..n_bufs]) |b, *c| c.* = b.handle;
+        shim.rocm_dispatch_beside(self.handle, pipe.handle, &grid, &block, @ptrCast(&c_bufs), n_bufs, push_data, push_size, 0);
     }
 
     /// Make the launches after this one wait for the last `dispatchBeside`.

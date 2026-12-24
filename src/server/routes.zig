@@ -2704,9 +2704,11 @@ fn normalizeAtemAssistantOutput(text: []const u8, thinking_enabled: bool, buf: [
 
     if (!thinking_enabled or !analysis.found) {
         if (final.found) return final.body;
-        // Muse always reasons on the private `self` channel. An incomplete
-        // turn therefore has no user-visible content yet.
-        if (analysis.found or isPartialAtemEnvelope(text) or std.mem.indexOf(u8, text, atem_commentary_prefix) != null) return "";
+        // Muse always reasons on the private `self` channel, and 1.5 posts
+        // updates on `commentary`. A turn with either and no final message,
+        // complete or not, has no user-visible content.
+        const commentary = std.mem.indexOf(u8, text, atem_commentary_prefix) != null;
+        if (analysis.found or commentary or isPartialAtemEnvelope(text)) return "";
         return text;
     }
 
@@ -5980,6 +5982,9 @@ test "normalizeStructuredAssistantOutput never leaks Glimmer 1.5's commentary ch
             sent = sent_buf[0..now.len];
         }
         try std.testing.expectEqualStrings(if (thinking) "<think>\nr\n</think>\nDone." else "Done.", sent);
+        // A finished turn of commentary alone is an empty reply, not raw text.
+        for ([_][]const u8{ " to=commentary<|message|>Looking.<|eot|>", "<|start|>assistant to=commentary<|message|>Looking.<|eom|>" }) |only|
+            try std.testing.expectEqualStrings("", try normalizeStructuredAssistantOutput(&tok, only, thinking, &buf));
     }
 }
 

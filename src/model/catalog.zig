@@ -1028,8 +1028,8 @@ test "native default contexts are ROCm-only and multiples of 4,096 tokens" {
     }
     for ([_][]const u8{ "inkling-2-mini-q4-0", "inkling-2-mini-uncensored-ad-q4k" }) |id|
         try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(find(id).?.*, .rocm));
-    // Gemma 4 and Muse Glimmer serve their trained lengths, fitted to the
-    // card where their memory is modelled.
+    // Gemma 4 serves its trained length, fitted to the card, and Muse Glimmer
+    // 1.5 the longest measured one: it is trained for 1,048,576.
     try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(find("gemma4-31b-q4k-m").?.*, .rocm));
     try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(find("gemma4-26b-a4b-q4k-m").?.*, .rocm));
     try std.testing.expectEqual(@as(?u32, 131072), nativeDefaultContext(find("muse-glimmer-30b-q4k-m").?.*, .rocm));

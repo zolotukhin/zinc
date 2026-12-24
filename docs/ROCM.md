@@ -86,8 +86,8 @@ context and `--parallel 1` initially. Most ROCm models default to **2,048 tokens
 per slot**, even with `-c 0`. Managed Qwen4 35B-A3B defaults to 393,216 tokens
 (262,144 before 0.5.1), Qwen 3.5, 3.6 and 3.8 and Inkling to 262,144, managed
 Gemma 4 26B-A4B to 262,144 with F32 K/V, 31B to 262,144 with Q8 past 131,072
-tokens where F32 cannot fit, and managed Muse Glimmer 30B to its trained
-131,072 ([114,688 on a 16 GB card](#muse-glimmer-and-qwen-38-on-16-gb)).
+tokens where F32 cannot fit, and managed Muse Glimmer 30B to 131,072
+([114,688 on a 16 GB card](#muse-glimmer-and-qwen-38-on-16-gb)).
 Qwen 3.5-3.8, Inkling and Gemma 4 lower theirs to what fits the card, Inkling to
 no less than 4,096 ([Qwen](ROCM_NATIVE_CONTEXT.md#qwen-35-36-and-38-the-262144-token-default),
 [Inkling](ROCM_NATIVE_CONTEXT.md#inkling-2-mini-the-262144-token-default));

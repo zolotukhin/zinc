@@ -56,8 +56,8 @@ pub const f32_max_context: u32 = 131072;
 /// and Gemma 4, whose global layers take it (its sliding layers keep a
 /// window of F32 rows). Qwen4's request slots take it at any context
 /// (main.zig nativeServePlan); the others' Q8 cache serves one slot. Muse
-/// Glimmer, trained to 131,072 positions, keeps F32, except for a long context
-/// on a 16 GB card (native_memory_estimate.readsQ8).
+/// Glimmer keeps F32, except for a long context on a 16 GB card
+/// (native_memory_estimate.readsQ8).
 pub fn rocmQ8Architecture(arch: Architecture) bool {
     return arch == .qwen35 or arch == .qwen2_moe or arch == .qwen4 or arch == .gemma;
 }

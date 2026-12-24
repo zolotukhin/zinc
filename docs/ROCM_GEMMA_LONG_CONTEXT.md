@@ -1,9 +1,9 @@
 # Gemma 4 and Muse Glimmer long context on ROCm
 
 On ROCm, Gemma 4 31B and Gemma 4 26B-A4B run up to their trained **262,144
-tokens** with `-c`, and managed Muse Glimmer 30B defaults to its trained
-**131,072**, or to 114,688 on a 16 GB card. Muse is never extended past its
-trained length.
+tokens** with `-c`. Managed Muse Glimmer 1.5 30B defaults to **131,072**, or to
+114,688 on a 16 GB card. It is trained for 1,048,576 tokens; more than its
+default needs `-c` and has not been measured here.
 
 Managed Gemma 4 defaults to one slot from 262,144 tokens, fitted to the card.
 The 26B's default keeps F32 K/V, the most F32 holds, so its output is the F32
