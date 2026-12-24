@@ -508,6 +508,69 @@ Greedy continuations of 64 tokens after the 32,768- and 120,000-token prompts
 are the same in both orders, and three ~258K prompts with codes at 10%, 50%
 and 90% recalled all three each through the server.
 
+### Launches side by side
+
+A GPU launch normally waits for every launch before it. In a prompt chunk's MoE
+block several of them need nothing from the one just before, so on ROCm they
+start beside it (`hipExtAnyOrderLaunch`, as decode's fused launches do). The
+shared expert's GEMMs now run first, with the top-k and the expert order beside
+them; the routed up GEMM starts beside the gate GEMM, and both SwiGLUs and the
+shared expert's gate scalar beside the up GEMM. Two launches also got smaller:
+only the prompt's last chunk computes the output norm and head, since the
+others' token is never read, and the n-gram block's convolution runs a chunk in
+blocks of 16 tokens instead of walking it on one.
+
+Each kernel reads and writes what it always did, so the output is bit for bit
+the same: the logits after a prompt have the same hash with each part on and
+off, and `tools/validate_rocm_prefill_twins.c` compares the two convolutions
+word for word. Prefill on the R9700, medians of interleaved runs in one process:
+
+| Setting                  | Effect when set to `0`                            | 4,000 tokens | 16,384 tokens |
+| ------------------------ | ------------------------------------------------- | -----------: | ------------: |
+| `ZINC_MOE_OVERLAP`       | Every launch of the MoE block waits its turn      |        +1.2% |         +1.0% |
+| `ZINC_PLE_CONV_PAR`      | The n-gram convolution walks the chunk in a block |        +0.3% |         +0.4% |
+| `ZINC_PREFILL_SKIP_HEAD` | Every chunk computes the output norm and head     |        +0.2% |         +0.2% |
+| All three                | As before                                         |        +1.7% |         +1.6% |
+
+### An even share of the delta-net scan
+
+A prompt chunk's delta-net scan (`ssm_delta_net_dpp`) is the one launch whose
+work cannot be cut finer: each of Qwen4's 32 heads is eight groups of 16
+columns, and a wave carries one group through all the chunk's tokens in order.
+That makes 256 waves of the same length, exactly two for each of the R9700's 128
+SIMDs, so the launch lasts as long as the fullest SIMD. As 256 workgroups of one
+wave they often landed three on one SIMD and one on another. Nothing moves a
+wave once it runs, and a process that placed them so kept doing it in every
+layer: 1,320 us a launch and 280 us until the next one could start, against 977
+and 14 when they lie evenly.
+
+The scan now runs as 64 workgroups of four waves, each of which reserves half of
+a workgroup processor's 128 KiB of shared memory. A processor then has room for
+two of them and no more, which is its even share; the memory itself is not used.
+A model with 48 heads (Qwen 3.8 27B) reserves a third. The bits do not depend on
+the launch shape, which `tools/validate_rocm_delta_scan.c` compares.
+
+A 16,384-token prompt on the R9700, medians of four interleaved runs in one
+process, same logits:
+
+| F16 weight cache                 | One wave a workgroup | Four, sharing evenly |       |
+| -------------------------------- | -------------------: | -------------------: | ----: |
+| 2,691 MiB (the default server's) |             2,291 ms |             2,170 ms | -5.3% |
+| As much as fits (3,480 MiB)      |             2,257 ms |             2,134 ms | -5.4% |
+
+`ZINC_SSM_SCAN_GROUPS=0` goes back to one wave a workgroup.
+
+Both changes together, in one-request servers at the default 393,216 tokens:
+prompt processing alone, medians of three servers each, taken in turn, with the
+same replies from all nine. Of the three with one wave a workgroup, one placed
+them evenly and two did not:
+
+| Prompt | Launches in turn, one wave | Side by side, one wave       | Side by side, four waves |       |
+| -----: | -------------------------: | ---------------------------- | -----------------------: | ----: |
+|  4,191 |                     623 ms | 583, 615 and 616 ms          |                   584 ms | -6.3% |
+| 27,315 |                   4,136 ms | 3,879, 4,082 and 4,091 ms    |                 3,887 ms | -6.0% |
+| 68,085 |                  10,672 ms | 10,064, 10,552 and 10,571 ms |                10,067 ms | -5.7% |
+
 ### MTP with the Q8 cache
 
 Q8 is less forgiving than F32 of a verify that rounds differently from decode:
