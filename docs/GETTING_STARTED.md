@@ -126,7 +126,7 @@ model_id=qwen35-9b-q4k-m
 > **Qwen4 35B-A3B is ZINC's main model on a 32 GB card.** The ROCm archive
 > runs `qwen4-35b-a3b-q4k-m` on cards such as the R9700; follow
 > [Qwen4 on HIP](ROCM.md#qwen4-35b-a3b). It is a 34.9 GB download with a
-> 262,144-token default context (65,536 before 0.4.0), so leave out `-c 4096` below.
+> 393,216-token default context (262,144 before 0.5.1), so leave out `-c 4096` below.
 
 Pull the model you chose and check its fit at 4,096 tokens.
 

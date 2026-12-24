@@ -21,8 +21,8 @@ Check [model memory](HARDWARE_REQUIREMENTS.md#model-memory) and
 requires at least 4,000 context tokens; this recipe uses 16,384 for tools and history.
 
 On a 32 GB R9700 with the HIP archive, you can serve ZINC's main model
-[Qwen4 35B-A3B](ROCM.md#qwen4-35b-a3b) instead. It defaults to 262,144 tokens
-on one slot, and setup discovers the model ID and context from the server.
+[Qwen4 35B-A3B](ROCM.md#qwen4-35b-a3b) instead. It defaults to 393,216 tokens
+(262,144 before 0.5.1) on one slot, and setup discovers the model ID and context from the server.
 
 ```bash
 zinc model pull qwen4-35b-a3b-q4k-m

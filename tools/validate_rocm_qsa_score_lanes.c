@@ -10,16 +10,16 @@
 // and this tree's qwen4_qsa_score_lanes (a lane per block) on the same queries
 // and pooled keys: 1 to 16 tokens with 1 to 4 indexer heads, tokens that
 // straddle the first selecting position and the split selection's 16,384
-// blocks, tokens that start past t0, and the last positions of a 256K window,
-// each with one token per grid row, two, three, and all in one. Every word of
-// the scores buffer, unwritten guards included, must match. Then it times this
+// blocks, tokens that start past t0, and the last positions of 256K, 384K and
+// 512K windows, each with one token per grid row, two, three, and all in one.
+// Every word of the scores buffer, unwritten guards included, must match. Then it times this
 // tree's qwen4_qsa_score and qwen4_qsa_score_lanes per call, the lane kernel
 // with the grid qwen4_cuda.zig gives it, and marks where qwen4_cuda.zig uses it.
 //
 // Prefill's WMMA scores: this tree's qwen4_qsa_score_wmma_k8 (eight key groups
 // per wave, one staged query tile for 1,024 blocks) against its
 // qwen4_qsa_score_wmma (one group), on 1 to 4 heads, partial 16-token tiles,
-// rows at or under the selection budget, and the last rows of a 256K window.
+// rows at or under the selection budget, and the last rows of the same windows.
 // Every word, guards included, must match.
 #include "cuda_shim.h"
 #include <math.h>
@@ -31,7 +31,7 @@
 
 typedef struct { unsigned t0, base, heads, stride, kpool, n_top; float scale; } Push;
 typedef struct { unsigned t0, base, heads, stride, kpool, n_top; float scale; unsigned rows; } RowsPush;
-enum { KPOOL = 4, N_TOP = 512, MAX_BLOCKS = 65536, DIM = 128 };
+enum { KPOOL = 4, N_TOP = 512, MAX_BLOCKS = 131072, DIM = 128 };
 static const unsigned guard = 0x7FC0DEADu;
 
 static void fail(const char *what) {
@@ -229,6 +229,8 @@ int main(int argc, char **argv) {
         check(ref, cur, 0, 65530, heads, 8);     // rows straddle 16,384 blocks (the split selection's threshold)
         check(ref, cur, 2, 65529, heads, 6);
         check(ref, cur, 0, 262136, heads, 8);    // the last positions of a 256K window
+        check(ref, cur, 0, 393208, heads, 8);    // ... of a 384K window, past 2^16 blocks
+        check(ref, cur, 0, 524280, heads, 8);    // ... and of a 512K one
         check(ref, cur, 0, 100, heads, 3);       // no row selects: nothing written
         check(ref, cur, 5, 150000, heads, 11);   // two row groups from t0
     }
@@ -244,6 +246,8 @@ int main(int argc, char **argv) {
             check_wide(one, wide, 8, 0, 30001, heads, 300);
             check_wide(one, wide, 8, 16, 116736, heads, 48);
             check_wide(one, wide, 8, 0, 262144 - 40, heads, 40); // the last rows of a 256K window
+            check_wide(one, wide, 8, 0, 393216 - 40, heads, 40); // ... of a 384K window
+            check_wide(one, wide, 8, 0, 524288 - 40, heads, 40); // ... and of a 512K one
             check_wide(one, wide, 8, 0, 100, heads, 20);     // no row selects: nothing written
         }
         printf("PASS: %u cases; every word of qwen4_qsa_score_wmma_k8's scores, guards included, matches qwen4_qsa_score_wmma\n", g_wide_cases);
@@ -251,7 +255,7 @@ int main(int argc, char **argv) {
 
     printf("\nmicroseconds per call, 200 back to back, 4 heads: this tree's qwen4_qsa_score / qwen4_qsa_score_lanes (grid rows);\n"
            "* marks the kernel qwen4_cuda.zig uses\n");
-    const unsigned ctx[] = {4351, 8190, 12000, 16380, 24000, 32760, 48000, 65530, 98000, 131000, 180000, 239133, 262136};
+    const unsigned ctx[] = {4351, 8190, 12000, 16380, 24000, 32760, 48000, 65530, 98000, 131000, 180000, 239133, 262136, 393208, 524280};
     const unsigned trows[] = {1, 2, 3, 4, 6, 8};
     printf("  %7s", "context");
     for (unsigned r = 0; r < 6; r++) printf("  %13u token%s", trows[r], trows[r] > 1 ? "s" : " ");
