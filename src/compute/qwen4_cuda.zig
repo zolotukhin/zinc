@@ -754,9 +754,12 @@ pub const State = struct {
         // Complete blocks only: with sparseAttention's base + T check, a chunk
         // reaching into a final partial block takes the BLAS path.
         const max_blocks = max_ctx / kpool;
-        // A multiple of kpool, so a block's keys never straddle the wrap.
+        // The whole context up to raw_ring_max rows: position p is then row p
+        // and nothing wraps, whatever max_ctx is. A longer context reuses
+        // raw_ring_max rows, whole blocks, so a block's keys never straddle
+        // the wrap.
         const ring = @min(max_ctx, raw_ring_max);
-        comptime std.debug.assert(raw_ring_max % 64 == 0);
+        if (ring < max_ctx and ring % kpool != 0) return error.UnsupportedModel;
         const all_layers = model.config.n_layers + model.config.n_nextn_layers;
         const layers = try guard.alloc(?QsaLayer, all_layers);
         @memset(layers, null);
@@ -838,7 +841,12 @@ pub const State = struct {
         if (qsa.cap >= T) return;
         // A launch stores its T keys, then pools from up to kpool - 1 rows
         // before them: those rows must not wrap onto each other.
-        if (qsa.ring_wraps and T + qsa.kpool > qsa.ring) return error.OutOfMemory;
+        // Default chunks hold at most 4,096 tokens; only ZINC_PREFILL_CHUNK can
+        // ask for this many.
+        if (qsa.ring_wraps and T + qsa.kpool > qsa.ring) {
+            log.err("Qwen4 QSA: a {d}-token prefill chunk does not fit the {d} raw key rows; lower ZINC_PREFILL_CHUNK", .{ T, qsa.ring });
+            return error.PrefillChunkTooLarge;
+        }
         qsa.destroyTokens();
         errdefer qsa.destroyTokens();
         const t: usize = T;
