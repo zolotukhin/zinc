@@ -17,7 +17,15 @@
 //   gate, F32 or F16 output);
 // - build_expert_order_padded(_16)_scan against the loop forms: the same
 //   tile_expert, and in each expert's run the same routes. Within a run the
-//   routes land in atomicAdd order on both, so the runs are compared sorted.
+//   routes land in atomicAdd order on both, so the runs are compared sorted;
+// - qwen4_ple_conv_par followed by qwen4_ple_rewind in place against
+//   qwen4_ple_conv: the residual streams and the history they leave;
+// - qwen4_hc_combine_norm with its values kept in registers (f16_out bit 2)
+//   against the form that reads them back: the residual streams, the norm in
+//   F32 or F16, and 1/rms;
+// - the routed experts' down projection and its combine in parts by output row,
+//   each projection beside the combine of the part before, as the engine
+//   launches them (moeDownCombineParts), against one launch of each.
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -31,6 +39,11 @@ typedef struct { unsigned N, n_used, src_stride, a_tok_stride, b_tok_stride, rou
 typedef struct { unsigned N, n_used, src_stride, a_tok_stride, b_tok_stride, routing_stride, s_tok_stride, a_zero; } CombinePush;
 typedef struct { unsigned d_inner, dt_rank, head_v_dim, d_state, flags, n_tok; } GatedNormPush;
 typedef struct { unsigned T, n_used, n_experts, routing_stride, max_pos; } OrderPush;
+typedef struct { unsigned n, hc, T, kern, dil; float eps; unsigned w_f16; } PlePush;
+typedef struct { unsigned n, hc, rank, stride; float eps; unsigned f16_out; } HcPush;
+
+typedef struct { unsigned K, T; } QuantPush;
+typedef struct { unsigned M, K, T, base, expert_stride, dst_tok_stride, route_stride; } GroupedPush;
 
 static CudaCtx *ctx;
 static char *src;
@@ -272,6 +285,167 @@ static void order(unsigned T, unsigned R) {
     free(table); free(oa); free(ob); free(ta); free(tb);
 }
 
+// The PLE convolution of a chunk of T tokens: 4 taps `dil` tokens apart.
+static void ple(unsigned n, unsigned hc, unsigned T, unsigned dil, unsigned w_f16) {
+    static CudaPipe *walk, *par, *rewind;
+    if (!walk) {
+        walk = pipeline("qwen4_ple_conv");
+        par = pipeline("qwen4_ple_conv_par");
+        rewind = pipeline("qwen4_ple_rewind");
+    }
+    const unsigned width = hc * n, hist = 3u * dil;
+    const size_t rows = (size_t)T * width, hrows = (size_t)hist * width;
+    float *normed = allocate(rows * 4), *value = allocate((size_t)T * n * 4), *gate = allocate((size_t)T * hc * 4);
+    float *res = allocate(rows * 4), *state = allocate(hrows * 4);
+    unsigned short *w = allocate((size_t)width * 8);
+    for (size_t i = 0; i < rows; i++) { normed[i] = random_value() * (i % 11u == 0u ? 40.0f : 1.0f); res[i] = random_value() * 4.0f; }
+    for (size_t i = 0; i < (size_t)T * n; i++) value[i] = random_value() * 3.0f;
+    for (size_t i = 0; i < (size_t)T * hc; i++) gate[i] = 0.5f + 0.5f * random_value();
+    for (size_t i = 0; i < hrows; i++) state[i] = random_value();
+    for (size_t i = 0; i < (size_t)width * 4; i++) {
+        const float v = random_value();
+        uint32_t bits;
+        memcpy(&bits, &v, 4);
+        // BF16: the top half of a float. F16: any sign and mantissa, an exponent of 2^-7 to 2^2.
+        w[i] = w_f16 ? (unsigned short)((next() & 0x83ffu) | ((8u + next() % 10u) << 10)) : (unsigned short)(bits >> 16);
+    }
+    CudaBuf *nb = upload(normed, rows * 4), *vb = upload(value, (size_t)T * n * 4), *gb = upload(gate, (size_t)T * hc * 4);
+    CudaBuf *wb = upload(w, (size_t)width * 8);
+    CudaBuf *ra = upload(res, rows * 4), *rb = upload(res, rows * 4), *sa = upload(state, hrows * 4), *sb = upload(state, hrows * 4);
+    const PlePush pc = {n, hc, T, 4, dil, 1e-6f, w_f16};
+    const unsigned gx = (width + 255u) / 256u;
+    run(walk, gx, 1, 256, (CudaBuf *[]){nb, vb, gb, wb, sa, ra}, 6, &pc, sizeof pc);
+    run(par, gx, (T + 15u) / 16u, 256, (CudaBuf *[]){nb, vb, gb, wb, sb, rb}, 6, &pc, sizeof pc);
+    run(rewind, gx, 1, 256, (CudaBuf *[]){sb, nb, sb}, 3, &pc, sizeof pc);
+    float *xa = allocate(rows * 4), *xb = allocate(rows * 4), *ha = allocate(hrows * 4), *hb = allocate(hrows * 4);
+    download(ra, xa, rows * 4);
+    download(rb, xb, rows * 4);
+    download(sa, ha, hrows * 4);
+    download(sb, hb, hrows * 4);
+    char what[96];
+    snprintf(what, sizeof what, "qwen4_ple_conv_par n=%u hc=%u T=%u dil=%u %s", n, hc, T, dil, w_f16 ? "F16" : "BF16");
+    if (!memcmp(xa, res, rows * 4)) fail("qwen4_ple_conv wrote nothing");
+    same_bytes(what, xa, xb, rows * 4);
+    snprintf(what, sizeof what, "qwen4_ple_conv_par history n=%u hc=%u T=%u dil=%u %s", n, hc, T, dil, w_f16 ? "F16" : "BF16");
+    same_bytes(what, ha, hb, hrows * 4);
+    printf("PASS %s\n", what);
+    cases++;
+    cuda_free_buffer(nb); cuda_free_buffer(vb); cuda_free_buffer(gb); cuda_free_buffer(wb);
+    cuda_free_buffer(ra); cuda_free_buffer(rb); cuda_free_buffer(sa); cuda_free_buffer(sb);
+    free(normed); free(value); free(gate); free(res); free(state); free(w); free(xa); free(xb); free(ha); free(hb);
+}
+
+static void hc_norm(unsigned T, unsigned f16_out) {
+    static CudaPipe *p;
+    if (!p) p = pipeline("qwen4_hc_combine_norm");
+    const unsigned n = 2048, hc = 4, rank = 256, stride = rank + hc;
+    const size_t rows = (size_t)T * hc * n;
+    float *res = allocate(rows * 4), *out = allocate((size_t)T * n * 4), *lo = allocate((size_t)T * stride * 4), *w = allocate((size_t)hc * n * 4);
+    for (size_t i = 0; i < rows; i++) res[i] = random_value() * (i % 13u == 0u ? 50.0f : 2.0f);
+    for (size_t i = 0; i < (size_t)T * n; i++) out[i] = random_value() * (i % 17u == 0u ? 9.0f : 0.3f);
+    for (size_t i = 0; i < (size_t)T * stride; i++) lo[i] = random_value() * 3.0f;
+    for (size_t i = 0; i < (size_t)hc * n; i++) w[i] = 1.0f + 0.5f * random_value();
+    CudaBuf *ob = upload(out, (size_t)T * n * 4), *lb = upload(lo, (size_t)T * stride * 4), *wb = upload(w, (size_t)hc * n * 4);
+    float *zero = allocate(rows * 4), *a = allocate(rows * 4), *b = allocate(rows * 4);
+    memset(zero, 0x5a, rows * 4);
+    CudaBuf *r[2], *x[2], *h[2], *ri[2];
+    for (unsigned k = 0; k < 2; k++) {
+        r[k] = upload(res, rows * 4); x[k] = upload(zero, rows * 4); h[k] = upload(zero, rows * 2); ri[k] = upload(zero, (size_t)T * hc * 4);
+        const HcPush pc = {n, hc, rank, stride, 1e-6f, f16_out | (k ? 4u : 0u)};
+        run(p, hc, T, 1024, (CudaBuf *[]){r[k], ob, lb, wb, x[k], h[k], ri[k]}, 7, &pc, sizeof pc);
+    }
+    char what[96];
+    const char *names[4] = {"streams", "norm", "norm as F16", "1/rms"};
+    CudaBuf **pairs[4] = {r, x, h, ri};
+    const size_t sizes[4] = {rows * 4, rows * 4, rows * 2, (size_t)T * hc * 4};
+    for (unsigned i = 0; i < 4; i++) {
+        download(pairs[i][0], a, sizes[i]);
+        download(pairs[i][1], b, sizes[i]);
+        snprintf(what, sizeof what, "qwen4_hc_combine_norm kept T=%u f16_out=%u %s", T, f16_out, names[i]);
+        if (i == 0 && !memcmp(a, res, sizes[i])) fail("qwen4_hc_combine_norm wrote nothing");
+        same_bytes(what, a, b, sizes[i]);
+    }
+    printf("PASS qwen4_hc_combine_norm kept T=%u f16_out=%u\n", T, f16_out);
+    cases++;
+    for (unsigned k = 0; k < 2; k++) { cuda_free_buffer(r[k]); cuda_free_buffer(x[k]); cuda_free_buffer(h[k]); cuda_free_buffer(ri[k]); }
+    cuda_free_buffer(ob); cuda_free_buffer(lb); cuda_free_buffer(wb);
+    free(res); free(out); free(lo); free(w); free(zero); free(a); free(b);
+}
+
+static CudaBuf *view(CudaBuf *b, size_t offset, size_t n) {
+    CudaBuf *v = cuda_alias_buffer(b, offset, n);
+    if (!v) fail("buffer view");
+    return v;
+}
+static void down_parts(unsigned T, unsigned R, unsigned parts) {
+    const unsigned E = 32, N = 2048, K = 512, used = 8, rs = 2 * used, P = T * used, max_pos = P + R * E, tiles = max_pos / R;
+    const unsigned row_bytes = K / 256 * 144, slice = N * row_bytes;
+    CudaPipe *quant = pipeline("quantize_act_q8_0"), *sum = pipeline("moe_combine_shared_batched");
+    CudaPipe *order = pipeline(R == 16 ? "build_expert_order_padded_16" : "build_expert_order_padded");
+    CudaPipe *gemm = pipeline(R == 16 ? "gemm_q4k_experts_grouped_i8_t16_direct_v2" : "gemm_q4k_experts_grouped_i8_direct_v2");
+    // Q4_K weights: any 4-bit values and 6-bit scales, with two small F16 scales a block.
+    uint32_t *w = allocate((size_t)E * slice);
+    for (size_t i = 0; i < (size_t)E * slice / 4; i++) w[i] = next() ^ next() << 16;
+    for (size_t i = 0; i < (size_t)E * slice / 4; i += 36) w[i] = (0x0c00u + next() % 0x800u) | (0x0c00u + next() % 0x800u) << 16;
+    const size_t x_bytes = (size_t)P * K * 4, h_bytes = (size_t)T * N * 4, d_bytes = (size_t)P * N * 4;
+    float *x = allocate(x_bytes), *s = allocate(h_bytes), *c = allocate((size_t)T * 4), *h = allocate(h_bytes), *got = allocate(h_bytes);
+    for (size_t i = 0; i < (size_t)P * K; i++) x[i] = random_value() * (i % 19u == 0u ? 2.0f : 0.2f);
+    for (size_t i = 0; i < (size_t)T * N; i++) { s[i] = random_value(); h[i] = random_value() * 4.0f; }
+    uint32_t *table = allocate((size_t)T * rs * 4);
+    for (unsigned t = 0; t < T; t++) {
+        c[t] = random_value() * 6.0f;
+        const unsigned first = next(), step = 1u + 2u * (next() % 8u); // distinct experts a token, some likelier
+        for (unsigned j = 0; j < used; j++) {
+            const float share = (float)(next() & 0xffff) / 65536.0f;
+            table[t * rs + j] = t % 3u ? (first + j * step) % E : (first + j) % 12u;
+            memcpy(&table[t * rs + used + j], &share, 4);
+        }
+    }
+    CudaBuf *wb = upload(w, (size_t)E * slice), *xb = upload(x, x_bytes), *tb = upload(table, (size_t)T * rs * 4);
+    CudaBuf *sb = upload(s, h_bytes), *cb = upload(c, (size_t)T * 4), *whole = upload(h, h_bytes), *split = upload(h, h_bytes);
+    CudaBuf *qb = cuda_create_buffer(ctx, (size_t)P * K / 128 * 144), *ob = cuda_create_buffer(ctx, (size_t)max_pos * 4);
+    CudaBuf *eb = cuda_create_buffer(ctx, (size_t)tiles * 4), *db = cuda_create_buffer(ctx, d_bytes);
+    if (!qb || !ob || !eb || !db) fail("device allocation");
+    const QuantPush qp = {K, P};
+    const OrderPush op = {T, used, E, rs, max_pos};
+    run(quant, (K + 255) / 256, P, 256, (CudaBuf *[]){xb, qb}, 2, &qp, sizeof qp);
+    run(order, 1, 1, 256, (CudaBuf *[]){tb, ob, eb}, 3, &op, sizeof op);
+    for (unsigned pass = 0; pass < 2; pass++) {
+        const unsigned n = pass ? parts : 1, rows = N / n;
+        const size_t region = (size_t)P * rows * 4;
+        CudaCmd *cmd = cuda_begin_command(ctx);
+        if (!cmd) fail("command begin");
+        for (unsigned r = 0; r < n; r++) {
+            const size_t at = (size_t)r * rows * 4;
+            CudaBuf *d = view(db, r * region, region), *hv = view(pass ? split : whole, at, h_bytes - at), *sv = view(sb, at, h_bytes - at);
+            const GroupedPush gp = {rows, K, P, r * rows * row_bytes, slice, used * rows, used};
+            const CombinePush cp = {rows, used, rows, N, used * rows, rs, N, 0};
+            const uint32_t gg[] = {rows / 128, tiles, 1}, gb[] = {256, 1, 1}, cg[] = {(rows + 255) / 256, T, 1}, cl[] = {64, 1, 1};
+            (r ? rocm_dispatch_unordered : cuda_dispatch)(cmd, gemm, gg, gb, (CudaBuf *[]){wb, qb, ob, eb, d}, 5, &gp, sizeof gp, 0);
+            cuda_dispatch(cmd, sum, cg, cl, (CudaBuf *[]){hv, d, tb, sv, cb}, 5, &cp, sizeof cp, 0);
+            cuda_free_buffer(d); cuda_free_buffer(hv); cuda_free_buffer(sv);
+        }
+        cuda_commit_and_wait(cmd);
+        if (cuda_execution_failed(ctx)) fail("kernel launch");
+    }
+    download(whole, x, h_bytes);
+    download(split, got, h_bytes);
+    size_t moved = 0;
+    for (size_t i = 0; i < (size_t)T * N; i++) {
+        if (!isfinite(x[i])) fail("the down projection's test data overflows");
+        moved += x[i] != h[i];
+    }
+    if (moved < (size_t)T * N / 10 * 9) fail("the down projection and combine wrote too little");
+    char what[96];
+    snprintf(what, sizeof what, "routed down and combine in %u parts, T=%u, tiles of %u routes", parts, T, R);
+    same_bytes(what, x, got, h_bytes);
+    printf("PASS %s\n", what);
+    cases++;
+    cuda_free_buffer(wb); cuda_free_buffer(xb); cuda_free_buffer(tb); cuda_free_buffer(sb); cuda_free_buffer(cb);
+    cuda_free_buffer(whole); cuda_free_buffer(split); cuda_free_buffer(qb); cuda_free_buffer(ob); cuda_free_buffer(eb); cuda_free_buffer(db);
+    free(w); free(x); free(s); free(c); free(h); free(got); free(table);
+}
+
 int main(void) {
     src = source();
     ctx = cuda_init(0);
@@ -290,6 +464,17 @@ int main(void) {
     order(2048, 16);
     order(64, 64);
     order(2048, 64);
+    ple(2048, 4, 2048, 3, 0); // Qwen4 35B-A3B's shape, a full chunk
+    ple(2048, 4, 1777, 3, 0);
+    ple(2048, 4, 64, 3, 1);
+    ple(2048, 4, 9, 3, 0);    // as long as the history
+    ple(300, 3, 65, 2, 1);
+    ple(300, 3, 33, 5, 0);
+    for (unsigned f = 0; f < 4; f++) hc_norm(f == 3 ? 2048u : 61u, f);
+    down_parts(2048, 64, 4); // a full chunk as the engine splits it
+    down_parts(1100, 64, 4);
+    down_parts(300, 64, 16);
+    down_parts(61, 16, 2);
     printf("PASS %u prefill twin cases; every output matches the launches it replaces byte for byte\n", cases);
     return 0;
 }

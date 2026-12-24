@@ -43,6 +43,8 @@ const Kernel = enum {
     dspark_markov_update,
     dspark_markov_logits,
     dspark_pick,
+    dspark_argmax_mass,
+    dspark_pick_mass,
     inkling_norm,
     inkling_quantize,
     inkling_matvec,
@@ -54,6 +56,13 @@ const Kernel = enum {
     dmmv_q6k_btok6,
     dmmv_q6k_btok7,
     dmmv_q6k_btok8,
+    inkling_q6_rows_draft_1,
+    inkling_q6_rows_draft_2,
+    inkling_q6_rows_draft_3,
+    inkling_q6_rows_draft_4,
+    inkling_q6_rows_draft_5,
+    inkling_q6_rows_draft_6,
+    inkling_q6_rows_draft_7,
 };
 const kernel_fields = @typeInfo(Kernel).@"enum".field_names;
 const empty_pipeline = pipeline.CudaPipeline{ .handle = null, .max_threads = 0, .shared_mem = 0 };
@@ -71,8 +80,10 @@ const Norm = extern struct { width: u32, offset: u32 = 0, eps: f32, weighted: u3
 const Count = extern struct { n: u32 };
 const Quantize = extern struct { cols: u32 };
 const Markov = extern struct { width: u32, rank: u32, slot: u32 };
-const Head = extern struct { vocab: u32, rank: u32, slot: u32 };
+const Head = extern struct { vocab: u32, rank: u32, slot: u32, threshold: f32 = 0 };
 const Pick = extern struct { partials: u32, slot: u32 };
+const PickMass = extern struct { partials: u32, slot: u32, threshold: f32 };
+const MassArgmax = extern struct { vocab: u32, partials: u32, slot: u32, threshold: f32 };
 const Argmax = extern struct { vocab: u32, partials: u32, cap: f32 };
 
 const LayerWeights = struct {
@@ -234,6 +245,8 @@ const Scratch = struct {
     markov: Buffer = empty,
     candidates: Buffer = empty,
     tokens: Buffer = empty,
+    confidence: Buffer = empty,
+    cumulative: Buffer = empty,
 
     fn init(ctx: ?*shim.CudaCtx, max_ctx: u32, vocab: u32, target_batch: u32) !Scratch {
         const fp = @sizeOf(f32);
@@ -262,8 +275,10 @@ const Scratch = struct {
             .joint = 2 * (d_hidden + d_rank) * fp,
             .rnn = 3 * d_rank * fp,
             .markov = d_rank * fp,
-            .candidates = partials * 2 * u,
+            .candidates = partials * 4 * u,
             .tokens = block_rows * u,
+            .confidence = block_rows * fp,
+            .cumulative = block_rows * fp,
         };
         var result: Scratch = .{};
         errdefer result.deinit();
@@ -292,6 +307,9 @@ pub const Draft = struct {
     cache: [draft_layers]Cache = @splat(.{}),
     pipes: [kernel_fields.len]pipeline.CudaPipeline = @splat(empty_pipeline),
     position: u32 = 0,
+    /// Four head rows per workgroup (inkling_q6_rows_draft_N); the same
+    /// logits as dmmv_q6k_btokN.
+    head_rows: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx, path: []const u8, max_ctx: u32, vocab: u32, embed: *const loader.LoadedTensor, output: *const loader.LoadedTensor, target_batch: u32) !Draft {
         if (output.info.type_ != .q6_k or output.info.dims[0] != d_hidden or embed.info.dims[0] != d_hidden)
@@ -403,10 +421,16 @@ pub const Draft = struct {
         self.position = pos + count;
     }
 
-    pub fn propose(self: *const Draft, anchor: u32, pos: u32, out: []u32) !void {
+    /// Draft `out.len` tokens after `anchor`. With `confidence`, also return
+    /// the draft's own softmax probability of each pick (same length as
+    /// `out`); the picks themselves are the same either way. With a `cut`
+    /// above 0, the slots after the first whose cumulative probability falls
+    /// below it are skipped and return token 0 with probability 0.
+    pub fn propose(self: *const Draft, anchor: u32, pos: u32, out: []u32, confidence: ?[]f32, cut: f32) !void {
         const count: u32 = @intCast(out.len + 1);
         if (out.len == 0 or count > block_rows or anchor >= self.vocab or pos != self.position or pos + count > self.max_ctx)
             return error.InvalidDraftWindow;
+        if (confidence) |c| if (c.len != out.len) return error.InvalidDraftWindow;
         const s = &self.scratch;
         buffer.upload(self.ctx, &s.tokens, std.mem.asBytes(&anchor));
         var cmd = try command.beginCommand(self.ctx);
@@ -443,7 +467,18 @@ pub const Draft = struct {
             self.add(&cmd, &s.cur, &s.residual, count * d_hidden);
         }
         self.norm(&cmd, &s.cur, &self.weights.output_norm, &s.norm, count);
-        const head: Kernel = switch (count) {
+        // Only the draft rows' logits are read (the Markov step for slot s
+        // reads row s), so the four-row head skips the anchor row.
+        const head: Kernel = if (self.head_rows) switch (count - 1) {
+            1 => .inkling_q6_rows_draft_1,
+            2 => .inkling_q6_rows_draft_2,
+            3 => .inkling_q6_rows_draft_3,
+            4 => .inkling_q6_rows_draft_4,
+            5 => .inkling_q6_rows_draft_5,
+            6 => .inkling_q6_rows_draft_6,
+            7 => .inkling_q6_rows_draft_7,
+            else => unreachable,
+        } else switch (count) {
             2 => .dmmv_q6k_btok2,
             3 => .dmmv_q6k_btok3,
             4 => .dmmv_q6k_btok4,
@@ -453,21 +488,35 @@ pub const Draft = struct {
             8 => .dmmv_q6k_btok8,
             else => unreachable,
         };
-        self.dispatch(&cmd, head, .{ self.vocab, 1, 1 }, &.{ &self.output.gpu_buffer, &s.norm, &s.logits }, Dmmv{ .rows = self.vocab, .cols = d_hidden });
+        if (self.head_rows) {
+            self.dispatch(&cmd, head, .{ divCeil(self.vocab, 4), 1, 1 }, &.{ &self.output.gpu_buffer, &s.norm, &s.logits }, Dmmv{
+                .rows = self.vocab,
+                .cols = d_hidden,
+                .input_offset = d_hidden * @sizeOf(f32),
+                .out_offset = self.vocab * @sizeOf(f32),
+            });
+        } else {
+            self.dispatch(&cmd, head, .{ self.vocab, 1, 1 }, &.{ &self.output.gpu_buffer, &s.norm, &s.logits }, Dmmv{ .rows = self.vocab, .cols = d_hidden });
+        }
         var slot: u32 = 1;
-        while (slot < count) : (slot += 1) self.markovStep(&cmd, slot);
+        while (slot < count) : (slot += 1) self.markovStep(&cmd, slot, confidence != null, if (confidence != null) cut else 0);
         if (shim.rocm_commit_and_wait_checked(cmd.handle) == 0) return error.DraftDispatchFailed;
         var ids: [block_rows]u32 = @splat(0xffffffff);
         buffer.download(self.ctx, &s.tokens, std.mem.sliceAsBytes(ids[0..count]));
         for (ids[1..count]) |tok| if (tok >= self.vocab) return error.InvalidDraftToken;
         @memcpy(out, ids[1..count]);
+        if (confidence) |c| {
+            var values: [block_rows]f32 = @splat(0);
+            buffer.download(self.ctx, &s.confidence, std.mem.sliceAsBytes(values[0..count]));
+            @memcpy(c, values[1..count]);
+        }
     }
 
     fn add(self: *const Draft, cmd: *command.CudaCommand, dst: *const Buffer, src: *const Buffer, n: u32) void {
         self.dispatch(cmd, .dspark_add, .{ divCeil(n, 64), 1, 1 }, &.{ dst, src }, Count{ .n = n });
     }
 
-    fn markovStep(self: *const Draft, cmd: *command.CudaCommand, slot: u32) void {
+    fn markovStep(self: *const Draft, cmd: *command.CudaCommand, slot: u32, with_confidence: bool, cut: f32) void {
         const s = &self.scratch;
         const w = &self.weights;
         const m = Markov{ .width = d_hidden, .rank = d_rank, .slot = slot };
@@ -478,7 +527,12 @@ pub const Draft = struct {
             .kind = @backingInt(gguf.GGMLType.bf16),
         });
         self.dispatch(cmd, .dspark_markov_update, .{ divCeil(d_rank, 64), 1, 1 }, &.{ &s.rnn, &w.joint_bias, &s.state, &s.markov }, m);
-        self.dispatch(cmd, .dspark_markov_logits, .{ divCeil(self.vocab, 4), 1, 1 }, &.{ &w.markov_w2, &w.markov_bias, &s.markov, &s.logits, &s.bias_logits }, Head{ .vocab = self.vocab, .rank = d_rank, .slot = slot });
+        self.dispatch(cmd, .dspark_markov_logits, .{ divCeil(self.vocab, 4), 1, 1 }, &.{ &w.markov_w2, &w.markov_bias, &s.markov, &s.logits, &s.bias_logits, &s.cumulative }, Head{ .vocab = self.vocab, .rank = d_rank, .slot = slot, .threshold = cut });
+        if (with_confidence) {
+            self.dispatch(cmd, .dspark_argmax_mass, .{ partials, 1, 1 }, &.{ &s.bias_logits, &s.candidates, &s.cumulative }, MassArgmax{ .vocab = self.vocab, .partials = partials, .slot = slot, .threshold = cut });
+            self.dispatch(cmd, .dspark_pick_mass, .{ 1, 1, 1 }, &.{ &s.candidates, &s.tokens, &s.confidence, &s.cumulative }, PickMass{ .partials = partials, .slot = slot, .threshold = cut });
+            return;
+        }
         self.dispatch(cmd, .inkling_argmax_partial, .{ partials, 1, 1 }, &.{ &s.bias_logits, &s.candidates }, Argmax{ .vocab = self.vocab, .partials = partials, .cap = 0 });
         self.dispatch(cmd, .dspark_pick, .{ 1, 1, 1 }, &.{ &s.candidates, &s.tokens }, Pick{ .partials = partials, .slot = slot });
     }

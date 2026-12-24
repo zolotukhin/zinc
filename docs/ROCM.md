@@ -89,8 +89,8 @@ context and `--parallel 1` initially. Most ROCm models default to **2,048 tokens
 per slot**, even with `-c 0`. Managed Qwen4 35B-A3B defaults to 393,216 tokens
 (262,144 before 0.5.1), Qwen 3.5, 3.6 and 3.8 and Inkling to 262,144, managed
 Gemma 4 26B-A4B to 262,144 with F32 K/V, 31B to 262,144 with Q8 past 131,072
-tokens where F32 cannot fit, and managed Muse Glimmer 30B to its trained
-131,072.
+tokens where F32 cannot fit, and managed Muse Glimmer 30B to 131,072
+([114,688 on a 16 GB card](#muse-glimmer-and-qwen-38-on-16-gb)).
 Qwen 3.5-3.8, Inkling and Gemma 4 lower theirs to what fits the card, Inkling to
 no less than 4,096 ([Qwen](ROCM_NATIVE_CONTEXT.md#qwen-35-36-and-38-the-262144-token-default),
 [Inkling](ROCM_NATIVE_CONTEXT.md#inkling-2-mini-the-262144-token-default));
@@ -128,26 +128,102 @@ health, and installed-model switching. Qwen4 requests sample with
 
 ## Larger models on the RX 9070 XT
 
-Since 0.2.0, ZINC has a reduced-memory path for the RX 9070 XT. Start
-with a **2,048-token context and one request slot** for the managed Q4_K_M
-checkpoints.
+ZINC runs three models larger than the 16 GB RX 9070 XT on it, with one request
+slot. Leave the context at its default: each managed Q4_K_M checkpoint starts at
+the size tested on that card.
+
+| Model                    | Default context | What leaves the card                                               |
+| ------------------------ | --------------: | ------------------------------------------------------------------ |
+| `qwen4-35b-a3b-q4k-m`    |         393,216 | Routed experts, except those used last, and both vocabulary tables |
+| `muse-glimmer-30b-q4k-m` |         114,688 | Input embeddings                                                   |
+| `qwen38-27b-q4k-m`       |           2,048 | Input embeddings and the draft block                               |
 
 ```bash
 zinc model list
-zinc model pull qwen38-27b-q4k-m
-zinc serve --model-id qwen38-27b-q4k-m -c 2048 --parallel 1
+zinc model pull qwen4-35b-a3b-q4k-m
+zinc serve --model-id qwen4-35b-a3b-q4k-m --parallel 1
 ```
 
-Use `muse-glimmer-30b-q4k-m` to run Muse. Both models read input embeddings
-from the memory-mapped GGUF and keep decoder and output weights on the card.
-Bounded prefill batches keep later chunks at their absolute token positions.
-Qwen uses ordinary decoding on this path. Its optional NextN draft weights
-remain in the file mapping.
-
 Close other GPU workloads before loading these models. With the server context
-left at its default, switching to either of these models selects the reduced
-context. `/health`, `/v1/capabilities`, and `/v1/models` report the active
-window after a switch. Check it before configuring a client.
+left at its default, switching to one of these models selects the context
+above. `/health`, `/v1/capabilities`, and `/v1/models` report the active window
+after a switch. Check it before configuring a client.
+
+### Qwen4 on 16 GB
+
+This needs a build newer than 0.5.1. All 10,240 routed experts sit in pinned
+system memory, and the card keeps the ones used last, about 6,200 of them after
+loading. An expert that is not on the card is copied over PCIe before its layer
+runs, so replies are the same wherever the experts sit.
+
+- **System memory.** The experts and vocabulary tables pin 18 GiB. ZINC uses
+  this layout when 26 GiB is available at load, and the 11.5 GB n-gram table
+  wants page cache besides. With less, whole layers of experts move to system
+  memory instead: decode drops to about 20 tok/s, without drafting, and the
+  default context to about 110,000 tokens.
+- **Context.** K/V memory is taken from the cached experts as a conversation
+  grows, so the long default costs a short chat nothing. With all 393,216
+  tokens in use, about 3,400 experts stay on the card.
+- **Requests.** Leave `--parallel` at 1. Several slots evict each other's
+  experts: two requests took 5.0 s together on two slots and 3.6 s one after
+  the other, and four took 10.7 s against 5.7 s.
+- **Settings.** `ZINC_EXPERT_CACHE=0` turns the cache off, and a number caps it
+  in MiB. `ZINC_HOST_EXPERT_LAYERS=N` keeps the experts of the last N layers in
+  system memory instead.
+
+Measured on 2026-12-24 with ROCm 10.2.0 at the default context, with drafting on
+and greedy decoding. The two longest prompts are lists with three planted codes,
+all recalled, and the others are source code and prose:
+
+| Prompt tokens | Prefill (tok/s) | Decode (tok/s) |
+| ------------: | --------------: | -------------: |
+|            34 |             566 |            150 |
+|         2,222 |           1,950 |            133 |
+|         8,108 |           5,570 |            136 |
+|        21,316 |           5,690 |            128 |
+|        60,170 |           6,130 |            114 |
+|       384,970 |           3,660 |             47 |
+
+Decode varies by up to 10% between runs, because the number of drafts adapts to
+measured times. The first request after loading is slower, at 50 and 117 tok/s
+for the 34-token prompt, because the cache starts empty.
+
+Expert copies follow the PCIe link, so check that the slot runs at its full
+width; the card measured above ran at x4. This prints the link of the slot under
+load, and an x16 slot should not report `Width x4 (downgraded)`:
+
+```bash
+sudo lspci -vv -s <root-port> | grep LnkSta:
+```
+
+### Muse Glimmer and Qwen 3.8 on 16 GB
+
+Both read input embeddings from the memory-mapped GGUF and keep decoder and
+output weights on the card. Bounded prefill batches keep later chunks at their
+absolute token positions. Qwen 3.8 uses ordinary decoding on this path. Its
+optional NextN draft weights remain in the file mapping.
+
+In builds newer than 0.5.1, Muse Glimmer's default on this card is 114,688
+tokens. Its global layers then keep K/V in 8-bit blocks, which hold that many
+tokens in the memory F32 needs for 32,768; `-c 32768` or less keeps F32. Three
+codes planted in a 101,856-token prompt were all recalled, at 797 tok/s prefill
+and 30 tok/s decode. On five prompts of 162 to 23,246 tokens both settings gave
+the same replies, at 34 to 36 tok/s.
+
+Prompt attention on this card reads 16-bit copies of K and V on the sliding
+layers too, not only on the global ones. That doubles prefill: 1,180 against
+570 tok/s on a 7,966-token prompt. `ZINC_GEMMA_TILED_SWA=0` keeps those layers
+in 32 bits, and `ZINC_KV_CACHE=f32` or `q8` chooses the cache.
+
+Neither format costs measurable accuracy. Over 4,500 teacher-forced positions
+of ZINC's documentation and source code, after 6,000 to 28,000 tokens of
+context, both together moved the mean negative log-likelihood (1.107) by +0.001
+± 0.004, with the same most likely token at 97% of them. Only reordering the
+additions of the 32-bit kernels moved it by +0.004 ± 0.005, also with 97%.
+
+An installed Glimmer 1.0 keeps loading, with a warning at start, until
+`zinc model pull muse-glimmer-30b-q4k-m` replaces it with 1.5. It is 1 GB
+larger, so on this card its default stays at 2,048 tokens.
 
 Qwen 3.5 9B does not take this path. Its 262,144-token Q8 default plans about
 12.6 GiB, which fits a 16 GB card; that is computed, not measured on one.
@@ -155,7 +231,8 @@ Qwen 3.5 9B does not take this path. Its 262,144-token Q8 default plans about
 ## Qwen4 35B-A3B
 
 Qwen4 35B-A3B (GGUF architecture `qwen4exp`) is ZINC's main model on HIP. It
-needs a 32 GB card such as the R9700 and runs on HIP only. The 0.3.0 and later
+runs on HIP only, and is measured here on a 32 GB card, the R9700. A 16 GB card
+runs it with [its experts in system memory](#qwen4-on-16-gb). The 0.3.0 and later
 ROCm archives and source builds include the managed checkpoint; the v0.2.0 archives
 predate it.
 

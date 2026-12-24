@@ -71,6 +71,7 @@ their 262,144-token defaults are validated on `main`.
 | GPU and build                                         | Start with                                                         | Download                    | Memory                                    | Default context                      |
 | ----------------------------------------------------- | ------------------------------------------------------------------ | --------------------------- | ----------------------------------------- | ------------------------------------ |
 | 32 GB Radeon AI PRO R9700, 0.5.1 HIP archive          | [Qwen4 35B-A3B Q4_K_M](ROCM.md#qwen4-35b-a3b), ZINC's main model   | 34.9 GB, with its MTP block | 31 GiB VRAM, plus 11.5 GB host page cache | 393,216 (262,144 before 0.5.1)       |
+| 16 GB RX 9070 XT, HIP build newer than 0.5.1          | [Qwen4 35B-A3B Q4_K_M](ROCM.md#qwen4-on-16-gb)                     | 34.9 GB, with its MTP block | 16 GB VRAM, plus 26 GiB of free RAM       | 393,216                              |
 | RX 9070 XT or R9700, HIP archive                      | [Inkling 2 Mini Q4_0](RUNNING_ZINC.md#inkling-2-mini-on-amd-rdna4) | 14.9 GB                     | 15 GiB VRAM; 24.1 GiB at 262,144          | 4,096 on 16 GB, 262,144 on the R9700 |
 | Intel Arc Pro B70, Apple Silicon, or less free memory | Qwen 3.5 9B Q4_K_M                                                 | 5.7 GB                      | 7 GiB                                     | 4,096                                |
 

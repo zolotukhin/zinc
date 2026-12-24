@@ -1167,6 +1167,8 @@ const harmony_stop_strs = [_][]const u8{
 };
 const atem_analysis_prefix = "to=self<|message|>";
 const atem_final_prefix = "to=user<|message|>";
+/// Glimmer 1.5's updates while it keeps working. Replies leave them out.
+const atem_commentary_prefix = "to=commentary<|message|>";
 const atem_stop_strs = [_][]const u8{
     "<|eom|>",
     "<|eot|>",
@@ -1475,7 +1477,7 @@ const ChatTemplateKwargs = struct {
     reasoning_effort: ?[]const u8 = null,
     /// Qwen4's template variable: unset or true keeps every assistant turn's
     /// reasoning in the prompt, false only the turns from the last user turn
-    /// on (`normalizeQwen4History`).
+    /// on (`normalizeReasoningHistory`).
     preserve_thinking: ?bool = null,
 };
 
@@ -1535,7 +1537,7 @@ pub const ParsedChatRequest = struct {
     /// to templates that read that variable when `enable_thinking` is unset.
     template_enable_thinking: ?bool = null,
     /// The request's `reasoning_effort`, unchecked: templates that do not read
-    /// one ignore it. `checkReasoningEffort` validates it for Qwen4.
+    /// one ignore it. `checkReasoningEffort` validates it for those that do.
     reasoning_effort_text: ?[]const u8 = null,
     /// Set by request shaping for templates that state an effort (Qwen4).
     reasoning_effort: ?ReasoningEffort = null,
@@ -2208,14 +2210,18 @@ fn applyTemplateThinkingSwitch(parsed: *ParsedChatRequest, tokenizer: *const tok
     if (value) dropInjectedDefaultSystem(parsed, true);
 }
 
-/// The 400 message for a `reasoning_effort` that Qwen4 cannot honor: one that
-/// is neither a level its template names nor one of OpenAI's names for a level
-/// (`ReasoningEffort.fromRequest`), or one that contradicts the request's
-/// thinking switch. Other templates ignore the field, as before. Call before shaping.
+/// The 400 message for a `reasoning_effort` that Qwen4 or Muse Glimmer 1.5
+/// cannot honor: one that is neither a level a template names nor one of
+/// OpenAI's names for a level (`ReasoningEffort.fromRequest`), or, for Qwen4,
+/// one that contradicts the request's thinking switch. Glimmer always reasons,
+/// so there the switch only says whether the reply shows it. Other templates
+/// ignore the field, as before. Call before shaping.
 pub fn checkReasoningEffort(parsed: *const ParsedChatRequest, tokenizer: *const tokenizer_mod.Tokenizer) ?[]const u8 {
     const text = parsed.reasoning_effort_text orelse return null;
-    if (!tokenizer.isQwen4Template()) return null;
+    const qwen4 = tokenizer.isQwen4Template();
+    if (!qwen4 and !tokenizer.isMuseGlimmer15Template()) return null;
     const effort = ReasoningEffort.fromRequest(text) orelse return "reasoning_effort must be xhigh, high, medium, low, minimal, none or off";
+    if (!qwen4) return null;
     const thinking = parsed.enable_thinking orelse parsed.template_enable_thinking orelse return null;
     if (thinking != (effort != .off)) return "reasoning_effort conflicts with enable_thinking";
     return null;
@@ -2224,12 +2230,14 @@ pub fn checkReasoningEffort(parsed: *const ParsedChatRequest, tokenizer: *const 
 /// Qwen4 states its reasoning effort in the system turn: `off` turns thinking
 /// off and the others on, unless a thinking switch already decided (they
 /// agree; see `checkReasoningEffort`). Like the switch, turning thinking on
-/// drops the answer-directly turn.
+/// drops the answer-directly turn. Muse Glimmer 1.5 states it too, but reasons
+/// at every level: only `off` sets its switch, which hides the reasoning.
 fn applyReasoningEffort(parsed: *ParsedChatRequest, tokenizer: *const tokenizer_mod.Tokenizer) void {
-    if (!tokenizer.isQwen4Template()) return;
+    const qwen4 = tokenizer.isQwen4Template();
+    if (!qwen4 and !tokenizer.isMuseGlimmer15Template()) return;
     const effort = ReasoningEffort.fromRequest(parsed.reasoning_effort_text orelse return) orelse return;
     parsed.reasoning_effort = effort;
-    if (parsed.enable_thinking != null) return;
+    if (parsed.enable_thinking != null or (!qwen4 and effort != .off)) return;
     parsed.enable_thinking = effort != .off;
     if (effort != .off) dropInjectedDefaultSystem(parsed, true);
 }
@@ -2300,7 +2308,7 @@ pub fn shapeAcceleratorChatRequest(parsed: *ParsedChatRequest, tokenizer: *const
 /// SDK history is OpenAI JSON; render its assistant calls in the model's native
 /// XML dialect before tokenization so tools and follow-up results round-trip.
 pub fn prepareChatForTokenizer(parsed: *ParsedChatRequest, tokenizer: *const tokenizer_mod.Tokenizer) !void {
-    if (tokenizer.isQwen4Template()) try normalizeQwen4History(parsed);
+    if (tokenizer.isQwen4Template() or tokenizer.isMuseGlimmer15Template()) try normalizeReasoningHistory(parsed);
     const format = tool_format.forTokenizer(tokenizer);
     if (format.native_gemma) return prepareGemmaToolHistory(parsed);
     if (!format.native_xml) return;
@@ -2679,8 +2687,10 @@ fn isPartialAtemEnvelope(text: []const u8) bool {
     const envelopes = [_][]const u8{
         atem_analysis_prefix,
         atem_final_prefix,
+        atem_commentary_prefix,
         "<|start|>assistant to=self<|message|>",
         "<|start|>assistant to=user<|message|>",
+        "<|start|>assistant to=commentary<|message|>",
     };
     for (envelopes) |envelope| {
         if (trimmed.len <= envelope.len and std.mem.startsWith(u8, envelope, trimmed)) return true;
@@ -2692,17 +2702,13 @@ fn normalizeAtemAssistantOutput(text: []const u8, thinking_enabled: bool, buf: [
     const analysis = extractAtemMessage(text, atem_analysis_prefix);
     const final = extractAtemMessage(text, atem_final_prefix);
 
-    if (!thinking_enabled) {
+    if (!thinking_enabled or !analysis.found) {
         if (final.found) return final.body;
-        // Muse always reasons on the private `self` channel. An incomplete
-        // turn therefore has no user-visible content yet.
-        if (analysis.found or isPartialAtemEnvelope(text)) return "";
-        return text;
-    }
-
-    if (!analysis.found) {
-        if (final.found) return final.body;
-        if (isPartialAtemEnvelope(text)) return "";
+        // Muse always reasons on the private `self` channel, and 1.5 posts
+        // updates on `commentary`. A turn with either and no final message,
+        // complete or not, has no user-visible content.
+        const commentary = std.mem.indexOf(u8, text, atem_commentary_prefix) != null;
+        if (analysis.found or commentary or isPartialAtemEnvelope(text)) return "";
         return text;
     }
 
@@ -3052,7 +3058,8 @@ fn splitHistoryReasoning(content: []const u8) HistoryReasoning {
 }
 
 /// Qwen4 renders each assistant turn's reasoning inside that turn's think
-/// block, which `applyQwen4Template` reads from a leading `<think>...</think>`.
+/// block and Muse Glimmer 1.5 as a message of its own; their renderers read it
+/// from a leading `<think>...</think>`.
 /// Clients send that reasoning three ways: in a message field (`reasonings`),
 /// as such a block ahead of the answer, or, replaying a reply as it streamed,
 /// as text ahead of a bare `</think>`. Bring all three to the leading block.
@@ -3061,7 +3068,7 @@ fn splitHistoryReasoning(content: []const u8) HistoryReasoning {
 /// leading think block is dropped. Qwen4's template keeps every turn's
 /// reasoning unless `preserve_thinking` is false, which keeps it only on and
 /// after the last user turn.
-fn normalizeQwen4History(parsed: *ParsedChatRequest) !void {
+fn normalizeReasoningHistory(parsed: *ParsedChatRequest) !void {
     const a = parsed.arena.allocator();
     const ws = " \t\r\n";
     var keep_from: usize = 0;
@@ -5955,6 +5962,32 @@ test "normalizeStructuredAssistantOutput exposes ATEM self channel only when req
     try std.testing.expectEqualStrings("<think>\nWe need to answer briefly.\n</think>\nParis", cleaned);
 }
 
+test "normalizeStructuredAssistantOutput never leaks Glimmer 1.5's commentary channel" {
+    var tok = makeTestTokenizer("<atem:tool_call><|start|>{{ role }}<|message|>{{ content }}<|eot|>");
+    defer tok.token_to_id.deinit();
+    const pieces = [_][]const u8{ " to", "=comment", "ary", "<|message|>", "Look", "ing.", "<|eom|>", "<|start|>", "assistant", " to", "=self", "<|message|>", "r", "<|eom|>", "<|start|>", "assistant to", "=user", "<|message|>", "Do", "ne.", "<|eot|>" };
+    var buf: [256]u8 = undefined;
+    for ([_]bool{ false, true }) |thinking| {
+        // Token by token, as a stream sees it: what was sent only ever grows.
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(std.testing.allocator);
+        var sent: []const u8 = "";
+        var sent_buf: [256]u8 = undefined;
+        for (pieces) |piece| {
+            try text.appendSlice(std.testing.allocator, piece);
+            const now = try normalizeStructuredAssistantOutput(&tok, text.items, thinking, &buf);
+            try std.testing.expect(std.mem.startsWith(u8, now, sent));
+            try std.testing.expect(std.mem.indexOf(u8, now, "commentary") == null and std.mem.indexOf(u8, now, "Looking") == null);
+            @memcpy(sent_buf[0..now.len], now);
+            sent = sent_buf[0..now.len];
+        }
+        try std.testing.expectEqualStrings(if (thinking) "<think>\nr\n</think>\nDone." else "Done.", sent);
+        // A finished turn of commentary alone is an empty reply, not raw text.
+        for ([_][]const u8{ " to=commentary<|message|>Looking.<|eot|>", "<|start|>assistant to=commentary<|message|>Looking.<|eom|>" }) |only|
+            try std.testing.expectEqualStrings("", try normalizeStructuredAssistantOutput(&tok, only, thinking, &buf));
+    }
+}
+
 test "normalizeStructuredAssistantOutput buffers partial ATEM envelopes" {
     var tok = makeTestTokenizer("<atem:tool_call><|start|>{{ role }}<|message|>{{ content }}<|eot|>");
     defer tok.token_to_id.deinit();
@@ -6199,6 +6232,39 @@ test "Qwen4 reasoning_effort states the effort and sets the thinking switch on b
             }
         }
     }
+}
+
+test "Muse Glimmer 1.5 states the request's reasoning_effort and hides reasoning only when asked" {
+    var tok = makeTestTokenizer("{%- set reasoning_effort_map = {'low': 8} -%}<atem:function_calls><|start|>{{ role }}<|message|>{{ content }}<|eot|>");
+    defer tok.token_to_id.deinit();
+    const Case = struct { extra: []const u8, strength: []const u8, switch_: ?bool };
+    for ([_]Case{
+        .{ .extra = "", .strength = "512", .switch_ = null },
+        .{ .extra = ",\"reasoning_effort\":\"low\"", .strength = "8", .switch_ = null },
+        .{ .extra = ",\"reasoning_effort\":\"medium\"", .strength = "32", .switch_ = null },
+        .{ .extra = ",\"chat_template_kwargs\":{\"reasoning_effort\":\"high\"}", .strength = "256", .switch_ = null },
+        .{ .extra = ",\"reasoning_effort\":\"none\"", .strength = "8", .switch_ = false },
+        .{ .extra = ",\"enable_thinking\":false", .strength = "8", .switch_ = false },
+        // Reason hard but keep it out of the reply: no conflict here.
+        .{ .extra = ",\"enable_thinking\":false,\"reasoning_effort\":\"high\"", .strength = "256", .switch_ = false },
+    }) |case| {
+        const body = try std.fmt.allocPrint(std.testing.allocator, "{{\"messages\":[{{\"role\":\"user\",\"content\":\"u\"}}]{s}}}", .{case.extra});
+        defer std.testing.allocator.free(body);
+        var parsed = try parseChatRequest(std.testing.allocator, body);
+        defer parsed.deinit();
+        try std.testing.expect(checkReasoningEffort(&parsed, &tok) == null);
+        try prepareChatForTokenizer(&parsed, &tok);
+        const shape = shapeAcceleratorChatRequest(&parsed, &tok);
+        try std.testing.expectEqual(case.switch_, shape.enable_thinking);
+        const prompt = try allocChatPrompt(std.testing.allocator, &tok, parsed.roles, parsed.contents, shape.enable_thinking, shape.skip_thinking_template, parsed.tools, parsed.tool_choice, parsed.reasoning_effort);
+        defer std.testing.allocator.free(prompt);
+        const line = try std.fmt.allocPrint(std.testing.allocator, "\n\nReasoning strength: {s}.\n\n", .{case.strength});
+        defer std.testing.allocator.free(line);
+        try std.testing.expect(std.mem.indexOf(u8, prompt, line) != null);
+    }
+    var bad = try parseChatRequest(std.testing.allocator, "{\"messages\":[{\"role\":\"user\",\"content\":\"u\"}],\"reasoning_effort\":\"maximum\"}");
+    defer bad.deinit();
+    try std.testing.expect(checkReasoningEffort(&bad, &tok) != null);
 }
 
 test "reasoning_effort that Qwen4 would reject is a 400 there and ignored elsewhere" {

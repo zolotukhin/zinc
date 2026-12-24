@@ -1507,3 +1507,130 @@ ZINC_INKLING_VERIFY_HEAD(6)
 ZINC_INKLING_VERIFY_HEAD(7)
 ZINC_INKLING_VERIFY_HEAD(8)
 #undef ZINC_INKLING_VERIFY_HEAD
+
+// dmmv_q6k_btok_impl for `Rows` weight rows per workgroup. With several token
+// rows the single-row kernel spends its time re-reading the activations from
+// cache for every weight row; here each lane loads its activation slice once
+// per superblock and uses it for all `Rows` rows. Every (row, token) keeps the
+// lane mapping, the per-lane order across superblocks, the products and sums
+// inside a superblock and the block reduction of
+// dmmv_q6k_btok_impl<B, ScalarOrder>, so the results are bit-identical to it.
+//
+// The sums inside a superblock are spelled out with fmaf. Built with -O3 for
+// gfx1201, dmmv_q6k_btok_impl contracts every one of them the same way, for
+// every token count and both orders: the second product is rounded on its
+// own, then the first, third and fourth are fused onto it in that order.
+// Written as plain expressions, the four-row layout let the compiler fuse the
+// first product instead in some draft slots, which moved the draft's logits
+// in the last bits; the explicit form leaves the compiler no such choice.
+template<int B, int Rows, bool ScalarOrder>
+__device__ __forceinline__ void inkling_q6_rows_impl(const unsigned char* a, const float* x, float* y, DmmvPush pc) {
+    const unsigned first = blockIdx.x * Rows;
+    const unsigned bpr = pc.K >> 8;
+    const unsigned tid = threadIdx.x, itid = tid & 15u, ix = tid >> 4;
+    const unsigned half_id = itid >> 3, local_id = itid & 7u, e_start = local_id * 4u, is = e_start >> 4;
+    const unsigned xvib = (half_id * 128u + e_start) >> 2, ngrp = blockDim.x >> 4;
+    const unsigned xo = pc.x_offset >> 2;
+    const unsigned rows = min(unsigned(Rows), pc.M - first);
+    float sum[Rows][B];
+    #pragma unroll
+    for (int r = 0; r < Rows; r++)
+        #pragma unroll
+        for (int t = 0; t < B; t++) sum[r][t] = 0.0f;
+    for (unsigned bi = ix; bi < bpr; bi += ngrp) {
+        float ds[Rows][4], q1[Rows][4], q2[Rows][4], q3[Rows][4], q4[Rows][4];
+        #pragma unroll
+        for (int r = 0; r < Rows; r++) {
+            if (unsigned(r) >= rows) break;
+            const unsigned char* bb = a + pc.a_offset + ((size_t)(first + r) * bpr + bi) * 210u;
+            const float d = zinc_half_to_float((unsigned short)((unsigned)bb[208] | ((unsigned)bb[209] << 8)));
+            const unsigned char* ql = bb + half_id * 64u;
+            const unsigned char* qh = bb + 128u + half_id * 32u;
+            const signed char* sc = (const signed char*)(bb + 192u + half_id * 8u);
+            ds[r][0] = d * (float)sc[is]; ds[r][1] = d * (float)sc[is + 2];
+            ds[r][2] = d * (float)sc[is + 4]; ds[r][3] = d * (float)sc[is + 6];
+            #pragma unroll
+            for (unsigned li = 0; li < 4u; li++) {
+                const unsigned l = e_start + li, qllo = ql[l], qlhi = ql[l + 32u], qhv = qh[l];
+                q1[r][li] = (float)((qllo & 0xFu) | (((qhv >> 0) & 3u) << 4)) - 32.0f;
+                q2[r][li] = (float)((qlhi & 0xFu) | (((qhv >> 2) & 3u) << 4)) - 32.0f;
+                q3[r][li] = (float)((qllo >> 4) | (((qhv >> 4) & 3u) << 4)) - 32.0f;
+                q4[r][li] = (float)((qlhi >> 4) | (((qhv >> 6) & 3u) << 4)) - 32.0f;
+            }
+        }
+        const unsigned xb = (bi * 256u) / 4u + xvib;
+        #pragma unroll
+        for (int t = 0; t < B; t++) {
+            const float4* xv = (const float4*)(x + (unsigned)t * pc.K + xo);
+            const float4 bx0 = xv[xb], bx32 = xv[xb + 8u], bx64 = xv[xb + 16u], bx96 = xv[xb + 24u];
+            #pragma unroll
+            for (int r = 0; r < Rows; r++) {
+                if (unsigned(r) >= rows) break;
+                float s = ScalarOrder ? sum[r][t] : 0.0f;
+                #pragma unroll
+                for (unsigned li = 0; li < 4u; li++) {
+                    const float second = ds[r][1] * q2[r][li] * (&bx32.x)[li];
+                    s += fmaf(ds[r][3] * q4[r][li], (&bx96.x)[li],
+                              fmaf(ds[r][2] * q3[r][li], (&bx64.x)[li], fmaf(ds[r][0] * q1[r][li], (&bx0.x)[li], second)));
+                }
+                if constexpr (ScalarOrder) sum[r][t] = s;
+                else sum[r][t] += s;
+            }
+        }
+    }
+    // zinc_block_reduce_sum for each (row, token), with one barrier for all.
+    __shared__ float partial[Rows * B][2];
+    const unsigned lane = tid & 31u, wave = tid >> 5, waves = (blockDim.x + 31u) >> 5;
+    #pragma unroll
+    for (int r = 0; r < Rows; r++)
+        #pragma unroll
+        for (int t = 0; t < B; t++) {
+            const float v = zinc_warp_reduce_sum(sum[r][t]);
+            if (lane == 0) partial[r * B + t][wave] = v;
+        }
+    __syncthreads();
+    if (wave != 0) return;
+    #pragma unroll
+    for (int r = 0; r < Rows; r++) {
+        if (unsigned(r) >= rows) break;
+        #pragma unroll
+        for (int t = 0; t < B; t++) {
+            float v = lane < waves ? partial[r * B + t][lane] : 0.0f;
+            v = zinc_warp_reduce_sum(v);
+            if (lane == 0) {
+                const unsigned yi = (pc.y_offset >> 2) + (unsigned)t * pc.M + first + r;
+                if (pc.acc_mode != 0u) y[yi] += v; else y[yi] = v;
+            }
+        }
+    }
+}
+
+// Verification head (inkling_verify_q6_N's order) for 2-8 rows and draft head
+// (dmmv_q6k_btokN's order) for 1-7 rows: the draft head skips the anchor row.
+// Four weight rows per 64-thread workgroup.
+#define ZINC_INKLING_Q6_ROWS_VERIFY(n) \
+    extern "C" __global__ void inkling_q6_rows_verify_##n( \
+            const unsigned char* weights, const float* x, float* y, DmmvPush p) { \
+        inkling_q6_rows_impl<n, 4, true>(weights, x, y, p); \
+    }
+#define ZINC_INKLING_Q6_ROWS_DRAFT(n) \
+    extern "C" __global__ void inkling_q6_rows_draft_##n( \
+            const unsigned char* weights, const float* x, float* y, DmmvPush p) { \
+        inkling_q6_rows_impl<n, 4, false>(weights, x, y, p); \
+    }
+ZINC_INKLING_Q6_ROWS_VERIFY(2)
+ZINC_INKLING_Q6_ROWS_VERIFY(3)
+ZINC_INKLING_Q6_ROWS_VERIFY(4)
+ZINC_INKLING_Q6_ROWS_VERIFY(5)
+ZINC_INKLING_Q6_ROWS_VERIFY(6)
+ZINC_INKLING_Q6_ROWS_VERIFY(7)
+ZINC_INKLING_Q6_ROWS_VERIFY(8)
+ZINC_INKLING_Q6_ROWS_DRAFT(1)
+ZINC_INKLING_Q6_ROWS_DRAFT(2)
+ZINC_INKLING_Q6_ROWS_DRAFT(3)
+ZINC_INKLING_Q6_ROWS_DRAFT(4)
+ZINC_INKLING_Q6_ROWS_DRAFT(5)
+ZINC_INKLING_Q6_ROWS_DRAFT(6)
+ZINC_INKLING_Q6_ROWS_DRAFT(7)
+#undef ZINC_INKLING_Q6_ROWS_VERIFY
+#undef ZINC_INKLING_Q6_ROWS_DRAFT
