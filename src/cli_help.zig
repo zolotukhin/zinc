@@ -30,14 +30,15 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
     // Only ROCm runs Qwen4 and Inkling natively; those, Gemma 4 and Muse
     // Glimmer get the catalog's ROCm default context (main.zig
     // nativeDefaultContextFor) and one slot, unless given --parallel (main.zig
-    // nativeServePlan); Gemma 4's is fitted to the card (fitDefaultContext).
+    // nativeServePlan); all but Muse's are fitted to the card (fitDefaultContext
+    // before the load, fitLoadedQwen4Context after Qwen4's).
     // Vulkan sizes context to memory except Inkling's fixed default.
     const context_option = switch (backend) {
         .rocm =>
         \\  -c, --context <size>     Context tokens per slot (default: 2048; 0 = default)
         \\                           Managed Qwen4 defaults to 393216 tokens, Qwen 3.5-3.8,
         \\                           Inkling and Gemma 4 to 262144, Muse Glimmer to 131072;
-        \\                           Qwen 3.5-3.8, Inkling and Gemma 4 fit it to the card
+        \\                           all but Muse Glimmer lower it to fit the card
         \\                           (Gemma 4 31B with Q8 K/V: 253952 on a 32 GB card)
         \\
         ,
@@ -198,7 +199,7 @@ test "context and slot defaults match the models each backend runs" {
     try std.testing.expect(contains(rocm, "Context tokens per slot (default: 2048; 0 = default)\n"));
     try std.testing.expect(contains(rocm, "Managed Qwen4 defaults to 393216 tokens, Qwen 3.5-3.8,\n"));
     try std.testing.expect(contains(rocm, "Inkling and Gemma 4 to 262144, Muse Glimmer to 131072;\n"));
-    try std.testing.expect(contains(rocm, "Qwen 3.5-3.8, Inkling and Gemma 4 fit it to the card\n"));
+    try std.testing.expect(contains(rocm, "all but Muse Glimmer lower it to fit the card\n"));
     try std.testing.expect(contains(rocm, "(Gemma 4 31B with Q8 K/V: 253952 on a 32 GB card)\n"));
     try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(catalog.find("gemma4-31b-q4k-m").?.*, .rocm));
     try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(catalog.find("gemma4-26b-a4b-q4k-m").?.*, .rocm));
