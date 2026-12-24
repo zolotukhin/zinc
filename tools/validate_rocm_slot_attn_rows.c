@@ -44,6 +44,11 @@
 // table does not name keep their initial words. Tables mix split counts (256
 // keys, the least that splits, up to the 256-way cap) with naive rows and
 // name rows out of order.
+//
+// The raw keys' ring (Qsa.ring): slots that keep only their last `ring` raw
+// keys, over more than two wraps, against the reference kernels on slots that
+// keep every key: this tree's _rows kernels a decode pass at a time, and its
+// one-slot kernels over prefill passes that straddle the wrap.
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -419,6 +424,154 @@ static void check(Side *ref, Side *cur, const Cfg *c, const Rows *t, const char 
     g_cases++;
 }
 
+static CudaBuf *filled(CudaCtx *ctx, const void *x, size_t bytes) {
+    CudaBuf *b = cuda_create_buffer(ctx, bytes);
+    if (!b) fail("device allocation");
+    cuda_upload(ctx, b, x, bytes);
+    return b;
+}
+// key_push for a ring that wraps, which its own contexts never do.
+static KeyPush ring_push(unsigned pos, unsigned T, unsigned ring) {
+    KeyPush p = key_push(pos);
+    p.T = T;
+    p.ring = ring;
+    return p;
+}
+enum { RING_SLOTS = 8 };
+// The buffers of one ring case: the reference side keeps every key of `ctx`
+// positions a slot, this tree's side keeps `ring` rows a slot and one ring
+// after the last slot.
+typedef struct {
+    unsigned ctx, ring;
+    size_t full, held, pooled; // F16 words: reference raw keys, rings, pooled keys (either side)
+    uint16_t *full0, *held0, *pooled0;
+    CudaBuf *raw[2], *pool[2], *w[2], *freq[2];
+} Ring;
+static void ring_reset(Side *const side[2], Ring *r) {
+    cuda_upload(side[0]->ctx, r->raw[0], r->full0, r->full * 2);
+    cuda_upload(side[1]->ctx, r->raw[1], r->held0, r->held * 2);
+    for (int i = 0; i < 2; i++) cuda_upload(side[i]->ctx, r->pool[i], r->pooled0, r->pooled * 2);
+}
+// Both sides' pooled keys must match, the blocks after the last slot included.
+// Slots 0 .. n - 1 stored every position before `end`: their rings must hold
+// the reference's last `ring` keys. Every other ring keeps its initial words.
+static void ring_compare(Side *const side[2], const Ring *r, unsigned n, const unsigned *end, const char *label) {
+    uint16_t *a = host(r->full * 2), *b = host(r->held * 2), *x = host(r->pooled * 2), *y = host(r->pooled * 2);
+    cuda_download(side[0]->ctx, r->raw[0], a, r->full * 2);
+    cuda_download(side[1]->ctx, r->raw[1], b, r->held * 2);
+    cuda_download(side[0]->ctx, r->pool[0], x, r->pooled * 2);
+    cuda_download(side[1]->ctx, r->pool[1], y, r->pooled * 2);
+    if (*cuda_last_error()) fail("ring launch");
+    compare("pooled keys", x, y, r->pooled * 2, label);
+    for (unsigned sl = 0; sl < n; sl++)
+        for (unsigned pos = end[sl] - r->ring; pos < end[sl]; pos++)
+            compare("raw keys", a + ((size_t)sl * r->ctx + pos) * DIM, b + ((size_t)sl * r->ring + pos % r->ring) * DIM, DIM * 2, label);
+    const size_t used = (size_t)n * r->ring * DIM;
+    compare("another slot's raw keys", b + used, r->held0 + used, (r->held - used) * 2, label);
+    free(a); free(b); free(x); free(y);
+    g_cases++;
+}
+static void check_ring(Side *ref, Side *cur, unsigned ring) {
+    Side *const side[2] = {ref, cur};
+    // Slots start at a block's first key, at positions of their own and up to
+    // three passes late, so blocks complete in different passes.
+    static const unsigned start[RING_SLOTS] = {0, 12, 60, 64, 100, 124, 36, 8};
+    const unsigned passes = 2 * ring + ring / 2 + KPOOL;
+    Ring r = {.ctx = 124 + passes, .ring = ring};
+    const unsigned blocks = r.ctx / KPOOL;
+    r.full = (size_t)RING_SLOTS * r.ctx * DIM;
+    r.held = (size_t)(RING_SLOTS + 1) * ring * DIM;
+    r.pooled = (size_t)(RING_SLOTS + 1) * blocks * DIM;
+    r.full0 = host(r.full * 2); r.held0 = host(r.held * 2); r.pooled0 = host(r.pooled * 2);
+    fill_f16(r.full0, r.full); fill_f16(r.held0, r.held); fill_f16(r.pooled0, r.pooled);
+    const size_t nk = (size_t)passes * RING_SLOTS * DIM;
+    float *keys = host(nk * 4), w[DIM], freq[ROPE_HALF];
+    fill_f32(keys, nk, 1.0f);
+    for (unsigned i = 0; i < DIM; i++) w[i] = 1.0f + 0.2f * normal();
+    for (unsigned i = 0; i < ROPE_HALF; i++) freq[i] = powf(10000.0f, -(float)i / ROPE_HALF);
+    CudaBuf *k[2];
+    for (int i = 0; i < 2; i++) {
+        CudaCtx *x = side[i]->ctx;
+        k[i] = filled(x, keys, nk * 4);
+        r.w[i] = filled(x, w, sizeof w);
+        r.freq[i] = filled(x, freq, sizeof freq);
+        r.raw[i] = i ? filled(x, r.held0, r.held * 2) : filled(x, r.full0, r.full * 2);
+        r.pool[i] = filled(x, r.pooled0, r.pooled * 2);
+    }
+    const uint32_t b_dim[3] = {DIM, 1, 1}, one[3] = {1, 1, 1};
+    char label[64];
+
+    // Decode passes: the reference once per slot, the _rows kernels once.
+    unsigned end[RING_SLOTS];
+    memcpy(end, start, sizeof end);
+    for (unsigned t = 0; t < passes; t++) {
+        QsaRowsPush p;
+        memset(&p, 0, sizeof p);
+        p.key = ring_push(0, 1, ring);
+        p.raw_stride = ring * DIM;
+        p.pooled_stride = blocks * DIM;
+        unsigned pools = 0;
+        CudaCmd *cmd = cuda_begin_command(ref->ctx);
+        for (unsigned j = 0; j < RING_SLOTS; j++) {
+            const unsigned sl = (j * 3 + 1) % RING_SLOTS, row = (sl * 5 + 2) % RING_SLOTS;
+            if (t < sl % 4) continue;
+            const unsigned pos = end[sl]++;
+            p.t.row[p.t.n] = row; p.t.slot[p.t.n] = sl; p.t.pos[p.t.n++] = pos;
+            const KeyPush kp = ring_push(pos, 1, 0xFFFFFFFFu);
+            CudaBuf *hist = view(r.raw[0], (size_t)sl * r.ctx * DIM * 2, (size_t)r.ctx * DIM * 2);
+            CudaBuf *a0[] = {view(k[0], ((size_t)t * RING_SLOTS + row) * DIM * 4, DIM * 4), hist};
+            cuda_dispatch(cmd, ref->store, one, b_dim, a0, 2, &kp, sizeof kp, 0);
+            if ((pos + 1) % KPOOL) continue;
+            pools = 1;
+            CudaBuf *a1[] = {hist, view(r.pool[0], (size_t)sl * blocks * DIM * 2, (size_t)blocks * DIM * 2), r.w[0], r.freq[0]};
+            cuda_dispatch(cmd, ref->pool, one, b_dim, a1, 4, &kp, sizeof kp, 0);
+        }
+        cuda_commit_and_wait(cmd);
+        const uint32_t gn[3] = {p.t.n, 1, 1};
+        cmd = cuda_begin_command(cur->ctx);
+        CudaBuf *a0[] = {view(k[1], (size_t)t * RING_SLOTS * DIM * 4, (size_t)RING_SLOTS * DIM * 4), r.raw[1]};
+        cuda_dispatch(cmd, cur->r_store, gn, b_dim, a0, 2, &p, sizeof p, 0);
+        CudaBuf *a1[] = {r.raw[1], r.pool[1], r.w[1], r.freq[1]};
+        if (pools) cuda_dispatch(cmd, cur->r_pool, gn, b_dim, a1, 4, &p, sizeof p, 0);
+        cuda_commit_and_wait(cmd);
+        free_views();
+    }
+    snprintf(label, sizeof label, "ring of %u, decode passes", ring);
+    ring_compare(side, &r, RING_SLOTS, end, label);
+
+    // Prefill passes of slot 0 from position 0, through the one-slot kernels.
+    // A pass's first block may need the three keys before it, so the longest
+    // pass is ring - 3 tokens.
+    ring_reset(side, &r);
+    static const unsigned sizes[] = {1, 3, 4, 7, 16, 0, 2, 5, 13}; // 0: the longest pass
+    unsigned base = 0;
+    for (unsigned i = 0; base < passes; i++) {
+        unsigned T = sizes[i % (sizeof sizes / sizeof sizes[0])];
+        if (!T) T = ring - (KPOOL - 1);
+        if (T > passes - base) T = passes - base;
+        const uint32_t gt[3] = {T, 1, 1}, gp[3] = {(base + T) / KPOOL - base / KPOOL, 1, 1};
+        for (int s = 0; s < 2; s++) {
+            const KeyPush kp = ring_push(base, T, s ? ring : 0xFFFFFFFFu);
+            CudaCmd *cmd = cuda_begin_command(side[s]->ctx);
+            CudaBuf *a0[] = {view(k[s], (size_t)base * DIM * 4, (size_t)T * DIM * 4), r.raw[s]};
+            cuda_dispatch(cmd, side[s]->store, gt, b_dim, a0, 2, &kp, sizeof kp, 0);
+            CudaBuf *a1[] = {r.raw[s], r.pool[s], r.w[s], r.freq[s]};
+            if (gp[0]) cuda_dispatch(cmd, side[s]->pool, gp, b_dim, a1, 4, &kp, sizeof kp, 0);
+            cuda_commit_and_wait(cmd);
+        }
+        free_views();
+        base += T;
+    }
+    snprintf(label, sizeof label, "ring of %u, prefill passes", ring);
+    ring_compare(side, &r, 1, &base, label);
+
+    for (int i = 0; i < 2; i++) {
+        cuda_free_buffer(k[i]); cuda_free_buffer(r.w[i]); cuda_free_buffer(r.freq[i]);
+        cuda_free_buffer(r.raw[i]); cuda_free_buffer(r.pool[i]);
+    }
+    free(keys); free(r.full0); free(r.held0); free(r.pooled0);
+}
+
 // PLE: qwen4_ple_conv once per row (T = 1) on its row and slot, against
 // qwen4_ple_conv_rows once.
 static void check_ple(Side *ref, Side *cur, unsigned n, unsigned hc, unsigned kern, unsigned dil, unsigned w_f16,
@@ -758,6 +911,8 @@ int main(int argc, char **argv) {
             Rows t = rows_of(6, r, s, p);
             check(&ref, &cur, &c, &t, "small indexer");
         }
+    check_ring(&ref, &cur, 64);
+    check_ring(&ref, &cur, 256);
     // PLE convolution: Qwen4-like widths, history 3 and 6, BF16 and F16.
     {
         static const unsigned r[] = {0, 1, 2, 3, 4, 5, 6, 7}, s[] = {3, 0, 6, 1, 7, 2, 5, 4}, p[8] = {0};
@@ -800,7 +955,7 @@ int main(int argc, char **argv) {
             check_dense(&ref, &cur, 1024, 8, 8, q8, 1, &t, "dense, consecutive positions");
         }
     printf("PASS: %u cases; the indexer, split attention and PLE convolution of the rows kernels and of this tree's one-row kernels "
-           "match the reference's one-row launches word for word\n", g_cases);
+           "match the reference's one-row launches word for word, and a wrapping ring of raw keys pools what a full history does\n", g_cases);
 
     printf("\nmicroseconds per layer, Qwen4's shape, 8 rows of 8 slots (indexer from its projections' output, then attention):\n");
     printf("cache  positions      one-row launches -> rows kernels\n");

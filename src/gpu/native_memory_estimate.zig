@@ -496,6 +496,42 @@ pub fn checkInklingContext(layout: inkling.Layout, weights: u64, context: u32, d
     return .{ .refused = .{ .planned = planned, .fit = try fitInklingContext(layout, weights, context, device_bytes) } };
 }
 
+/// Bytes a context token takes in Qwen4's block-sparse attention beside its
+/// K/V: 704 of pooled indexer keys (128 half-precision values per 4-token
+/// block in each of 11 layers), the rest block scores, masks and tile lists.
+/// With the Q8 cache a token takes 13,696 in all, the slope of the memory in
+/// use after loading at 262,144, 393,216 and 524,288 tokens (R9700, ROCm 10.2).
+pub const qwen4_qsa_token_bytes: u64 = 1024;
+
+/// What a one-slot Qwen4 server takes beyond its weights and what grows with
+/// the context: the HIP runtime, kernels, the 2,048-token prefill batch, MTP,
+/// the LM head's 4-bit copy, the raw indexer keys' ring and the prompt
+/// checkpoint. The same three measurements give 3,003 MiB each, rounded up.
+pub const qwen4_runtime_bytes: u64 = 3 * 1024 * 1024 * 1024;
+
+/// Device memory `fitQwen4Context` leaves beyond the measured need. Smaller
+/// than fit_headroom_bytes: the need is measured after everything a request
+/// requires is allocated, and only the optional F16 weight cache comes later.
+pub const qwen4_fit_headroom_bytes: u64 = 256 * 1024 * 1024;
+
+/// The largest one-slot Qwen4 context, `ceiling` or a multiple of fit_granule
+/// below it, whose K/V, sparse-attention state and runtime fit `free_bytes`,
+/// the device memory left once the weights are resident (an attached NextN
+/// sidecar's too: `config.n_nextn_layers`). Each context takes the K/V format
+/// it resolves to (kv_storage.Format.resolve). Null when not even fit_granule
+/// tokens fit.
+pub fn fitQwen4Context(config: ModelConfig, ceiling: u32, kv_raw: ?[]const u8, free_bytes: u64) !?u32 {
+    var context = ceiling;
+    while (context >= fit_granule) {
+        const format = try kv_storage.Format.resolve(kv_raw, true, context);
+        const kv_bytes = (try estimate(config, 0, context, 1, format, false)).kv_bytes;
+        const need = kv_bytes +| qwen4_qsa_token_bytes * context +| qwen4_runtime_bytes +| qwen4_fit_headroom_bytes;
+        if (need <= free_bytes) return context;
+        context = if (context % fit_granule != 0) context / fit_granule * fit_granule else context - fit_granule;
+    }
+    return null;
+}
+
 fn mul(values: []const u64) !u64 {
     var product: u64 = 1;
     for (values) |value| product = try std.math.mul(u64, product, value);
@@ -749,6 +785,35 @@ test "context fitting tries the ceiling, then 4,096-token steps, and skips unmod
     qwen4.architecture = .qwen4;
     try std.testing.expectEqual(@as(?Fit, null), try fitContext(qwen4, 1000, 262144, 1, false, null, true, r9700_bytes));
     try std.testing.expectError(error.InvalidKvCacheFormat, fitContext(nine, 1000, 262144, 1, false, "q4", true, r9700_bytes));
+}
+
+test "Qwen4's default context is lowered to the memory free beside its weights" {
+    const gib: u64 = 1024 * 1024 * 1024;
+    var q4 = testHybrid(.b9, 1);
+    q4.architecture = .qwen4;
+    q4.n_layers = 40;
+    q4.n_kv_heads = 2;
+    // Ten attention layers and the NextN block: 12,672 bytes a token in Q8.
+    try std.testing.expectEqual(@as(u64, 12672 * 393216), (try estimate(q4, 0, 393216, 1, .q8, false)).kv_bytes);
+    // An idle R9700 beside the managed weights and their sidecar's NextN
+    // block, then beside the fine-tunes, whose files hold theirs: both keep
+    // 393,216.
+    const idle = r9700_bytes - gib / 4;
+    const managed = idle - 21_366_575_616 - 915_168_256;
+    const fine_tune = idle - 23_653_322_240;
+    for ([_]u64{ managed, fine_tune }) |free|
+        try std.testing.expectEqual(@as(?u32, 393216), try fitQwen4Context(q4, 393216, null, free));
+    // Another process holding 2 GiB costs only the fine-tunes context, 4 GiB both.
+    try std.testing.expectEqual(@as(?u32, 393216), try fitQwen4Context(q4, 393216, null, managed - 2 * gib));
+    try std.testing.expectEqual(@as(?u32, 335872), try fitQwen4Context(q4, 393216, null, fine_tune - 2 * gib));
+    try std.testing.expectEqual(@as(?u32, 282624), try fitQwen4Context(q4, 393216, null, managed - 4 * gib));
+    // Below 135,168 tokens the format is F32 again, at 3.4 times the memory a token.
+    try std.testing.expectEqual(@as(?u32, 135168), try fitQwen4Context(q4, 393216, null, 5 * gib));
+    try std.testing.expectEqual(@as(?u32, 36864), try fitQwen4Context(q4, 393216, null, 5 * gib - gib / 8));
+    // ZINC_KV_CACHE=f32 is sized as F32 at any context.
+    try std.testing.expectEqual(@as(?u32, 176128), try fitQwen4Context(q4, 393216, "f32", managed));
+    try std.testing.expectEqual(@as(?u32, null), try fitQwen4Context(q4, 393216, null, 3 * gib));
+    try std.testing.expectError(error.InvalidKvCacheFormat, fitQwen4Context(q4, 393216, "q4", managed));
 }
 
 test "Inkling's context fits by its caches and prompt partials" {
