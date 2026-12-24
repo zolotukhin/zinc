@@ -5455,15 +5455,15 @@ __device__ __forceinline__ float zinc_other_row(float v) {
     c1 = fmaf(s[4 * L + 1], zinc_row_share<L>(q4.y), c1);                        \
     c2 = fmaf(s[4 * L + 2], zinc_row_share<L>(q4.z), c2);                        \
     c3 = fmaf(s[4 * L + 3], zinc_row_share<L>(q4.w), c3);
-extern "C" __global__ __launch_bounds__(32) ZINC_LOW_OCCUPANCY void ssm_delta_net_dpp(
+extern "C" __global__ __launch_bounds__(128) ZINC_LOW_OCCUPANCY void ssm_delta_net_dpp(
     const float* __restrict__ conv_out, const float* __restrict__ gate, const float* __restrict__ beta,
     float* __restrict__ state, float* __restrict__ out_data, DeltaNetColWarpPush pc)
 {
     constexpr unsigned D = 128u, RPL = 64u;
     const unsigned h = blockIdx.x;
-    const unsigned lane = threadIdx.x;
+    const unsigned lane = threadIdx.x & 31u;
     const unsigned half = lane >> 4;
-    const unsigned col = blockIdx.y * 16u + (lane & 15u);
+    const unsigned col = (blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 16u + (lane & 15u);
     const unsigned qk_dim = D * pc.n_group;
     const unsigned group = (pc.n_group == pc.dt_rank) ? h : (h % pc.n_group);
     float* srow = state + ((size_t)h * D + col) * D + half * RPL;
@@ -21969,6 +21969,45 @@ __device__ __forceinline__ void zinc_qwen4_ple_conv(const float* normed, const f
 extern "C" __global__ void qwen4_ple_conv(const float* normed, const float* value, const float* gate,
                                           const unsigned short* w, float* state, float* res, Qwen4PlePush pc) {
     zinc_qwen4_ple_conv(normed, value, gate, w, state, res, pc);
+}
+
+// qwen4_ple_conv for a long batch with a 4-tap kernel: 16 consecutive tokens
+// of 256 channels a block, instead of one block walking all of them. A tap
+// that reaches back before the batch reads `state`, the others `normed`, and
+// every output sums the same products in the same order, so `res` gets the same
+// bits. The history is left as it was: qwen4_ple_rewind with old == state
+// writes it afterwards, which reads only `normed` when T covers the history.
+// grid = (ceil(hc*n/256), ceil(T/16)), block = 256. Requires kern == 4.
+extern "C" __global__ __launch_bounds__(256) void qwen4_ple_conv_par(const float* __restrict__ normed, const float* __restrict__ value,
+                                                                     const float* __restrict__ gate, const unsigned short* __restrict__ w,
+                                                                     const float* __restrict__ state, float* __restrict__ res, Qwen4PlePush pc) {
+    const unsigned width = pc.hc * pc.n;
+    const unsigned c = blockIdx.x * 256u + threadIdx.x;
+    if (c >= width) return;
+    const unsigned s = c / pc.n, i = c % pc.n;
+    const unsigned dil = pc.dil, hist = 3u * dil;
+    float wk[4];
+#pragma unroll
+    for (unsigned k = 0; k < 4u; ++k) {
+        const unsigned short wb = w[(size_t)c * 4u + k];
+        wk[k] = pc.w_f16 ? zinc_half_to_float(wb) : __uint_as_float((unsigned)wb << 16);
+    }
+    const unsigned t0 = blockIdx.y * 16u;
+    const unsigned t1 = t0 + 16u < pc.T ? t0 + 16u : pc.T;
+    for (unsigned t = t0; t < t1; ++t) {
+        const float x = normed[(size_t)t * width + c];
+        float acc = 0.0f;
+#pragma unroll
+        for (unsigned k = 0; k < 3u; ++k) {
+            const unsigned back = (3u - k) * dil;
+            const float h = t >= back ? normed[(size_t)(t - back) * width + c] : state[(size_t)(t + hist - back) * width + c];
+            acc += wk[k] * h;
+        }
+        acc += wk[3] * x;
+        const float gated = value[(size_t)t * pc.n + i] * gate[(size_t)t * pc.hc + s];
+        const float conv = acc / (1.0f + expf(-acc));
+        res[(size_t)t * width + c] += gated + conv;
+    }
 }
 
 // Qwen4's slot rows: qwen4_ple_conv for one token of each of several rows of a

@@ -161,6 +161,7 @@ const Pipes = struct {
     ple_gate: CudaPipeline,
     ple_norm: CudaPipeline,
     ple_conv: CudaPipeline,
+    ple_conv_par: CudaPipeline, // the same over blocks of tokens, for a prompt chunk
     ple_conv_rows: CudaPipeline,
     ple_rewind: CudaPipeline,
     mtp_input: CudaPipeline,
@@ -568,6 +569,7 @@ pub const State = struct {
             .ple_gate = try guard.createPipeline(src, "qwen4_ple_gate"),
             .ple_norm = try guard.createPipeline(src, "qwen4_ple_norm"),
             .ple_conv = try guard.createPipeline(src, "qwen4_ple_conv"),
+            .ple_conv_par = try guard.createPipeline(src, "qwen4_ple_conv_par"),
             .ple_conv_rows = try guard.createPipeline(src, "qwen4_ple_conv_rows"),
             .ple_rewind = try guard.createPipeline(src, "qwen4_ple_rewind"),
             .mtp_input = try guard.createPipeline(src, "qwen4_mtp_input"),
@@ -1739,6 +1741,15 @@ pub const State = struct {
         const p = if (self.ple) |*p| p else return;
         const hn = self.layout.hc * self.n;
         const push = self.plePush(T);
+        // A prompt chunk's tokens go over blocks of 16 (on ROCm, where it is
+        // measured), and the history is copied after them: the same bits as
+        // the kernel below, which walks the chunk on hn / 256 blocks.
+        // ZINC_PLE_CONV_PAR=0 keeps that one.
+        if (is_rocm and T >= 64 and self.layout.ple_conv == 4 and 3 * self.layout.ngram <= T and envOn("ZINC_PLE_CONV_PAR")) {
+            cmd.dispatch(&self.pipes.ple_conv_par, .{ ceilDiv(hn, 256), ceilDiv(T, 16), 1 }, .{ 256, 1, 1 }, &.{ normed, value, gate, &p.conv_w.gpu_buffer, &p.conv_state, res }, &push, @sizeOf(PlePush), 0);
+            cmd.dispatch(&self.pipes.ple_rewind, .{ ceilDiv(hn, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &p.conv_state, normed, &p.conv_state }, &push, @sizeOf(PlePush), 0);
+            return;
+        }
         cmd.dispatch(&self.pipes.ple_conv, .{ ceilDiv(hn, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ normed, value, gate, &p.conv_w.gpu_buffer, &p.conv_state, res }, &push, @sizeOf(PlePush), 0);
     }
 
