@@ -136,27 +136,54 @@ pub const entries = [_]CatalogEntry{
         },
     },
     .{
+        // Muse Glimmer 1.5 (2026-12-18) replaces 1.0 under the same id: same
+        // muse-glimmer architecture (52 blocks, GQA 32/2, head_dim 128, SWA 2048,
+        // vocab 202048; checked against the GGUF header), retrained INT4 QAD
+        // weights shipped as Q4_K. The id is kept so existing selections keep
+        // resolving. An installed 1.0 file is replaced by the next `model pull`
+        // (checksum mismatch); until then activation loads whatever
+        // `models/<id>/model.gguf` holds, because activation checks presence and
+        // fit, not the digest.
+        //
+        // Re-qualified 2026-12-18 on Radeon AI PRO R9700 (ROCm, ZINC b9258db9,
+        // F32 K/V). Performance suite at 4096: decode 35.4-35.8 tok/s, prefill
+        // 827-1121 tok/s, three runs each within 1%. A 104,140-token prompt at
+        // 131072: prefill 431 tok/s, decode 23 tok/s, and a two-needle request
+        // recalled both codes in its reasoning trace (still thinking at the
+        // 512-token cap). On the same build and context 1.0 decodes 6% slower
+        // and peaks 0.97 GiB higher.
         .id = "muse-glimmer-30b-q4k-m",
-        .display_name = "Muse Glimmer 30B Q4_K_M",
-        .release_date = "2026-08-09",
+        .display_name = "Muse Glimmer 1.5 30B Q4_K",
+        .release_date = "2026-12-18",
         .family = "muse-glimmer",
         .format = "gguf",
-        .quantization = "Q4_K_M",
-        .file_name = "Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf",
-        .homepage_url = "https://huggingface.co/meta-models/Muse-Glimmer-30B-GGUF",
-        .download_url = "https://huggingface.co/meta-models/Muse-Glimmer-30B-GGUF/resolve/b44f1072cf75e918a1b82a3a17b45c4389b076e7/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf?download=true",
-        .sha256 = "4cc57c0f51040a226e5a72cc47b7613f7772950e460a665f7083de89f183f60e",
-        .size_bytes = 16_756_683_904,
+        .quantization = "Q4_K",
+        .file_name = "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        .homepage_url = "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF",
+        .download_url = "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf?download=true",
+        .sha256 = "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+        .size_bytes = 15_686_273_440,
+        // 20 GiB admits the model at its default context with margin: 15.97 GiB
+        // measured there, 16.28 GiB at 4096. A 104k-token prefill at 131072
+        // peaks at 22.32 GiB; smaller cards get a shorter context from the
+        // runtime's memory fitting. Same figure as the other ~16 GiB dense
+        // entries.
         .required_vram_bytes = 20 * 1024 * 1024 * 1024,
+        // Conservative default carried over from the 1.0 entry: the context its
+        // 16 GB profile was qualified at.
         .default_context_length = 2048,
-        // Its trained length. One sequence keeps F32 K/V: 3.25 GiB on the
-        // 13 global layers, a 2,048-position ring on the sliding ones.
+        // Qualified 2026-12-18 on the 32 GB profile with a 104,140-token prompt.
+        // One sequence keeps F32 K/V: 3.25 GiB on the 13 global layers, a
+        // 2,048-position ring on the sliding ones, the layer layout of 1.0.
         .rocm_context_length = 131072,
+        // Carried over from 1.0, not re-run: no 16 GB card was available. 1.5
+        // needs no more memory than 1.0 at any context (same layer layout, a
+        // 1 GB smaller file), so what fit 1.0 there fits 1.5.
         .rocm_16gb_context_length = 2048,
         .recommended_for_chat = true,
         .thinking_stable = true,
         .status = .supported,
-        .tested_profiles = &.{"amd-rdna4-16gb"},
+        .tested_profiles = &.{ "amd-rdna4-32gb", "amd-rdna4-16gb" },
         .tested_backend = .rocm,
     },
     .{
