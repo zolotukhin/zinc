@@ -20602,7 +20602,8 @@ extern "C" __global__ void bf16_to_f16(const unsigned short* src, half* dst, Qwe
 // f16_out: the grouped norms also write xn as F16 for the prefill half GEMM.
 // f16_out bit 0: the grouped norms also write xn as F16 (xn16). Bit 1: they
 // write no F32 xn, only each row's 1/rms to rinv[t * hc + s], from which
-// qwen4_hc_up_mix_wmma recomputes xn bit for bit.
+// qwen4_hc_up_mix_wmma recomputes xn bit for bit. Bit 2: qwen4_hc_combine_norm
+// with two values a thread keeps them for its second pass (the same bits).
 struct Qwen4HcPush { unsigned n, hc, rank, stride; float eps; unsigned f16_out; };
 
 // The residual streams start as hc copies of the embedding. grid = (ceil(n/256), T).
@@ -20727,6 +20728,30 @@ extern "C" __global__ void qwen4_hc_combine_norm(float* res, const float* out, c
     const float inj = lo[t * pc.stride + pc.rank + s];
     const float scale = (1.0f / (1.0f + expf(-inj))) * 2.0f;
     const float* o = out + t * pc.n;
+    const bool f32_out = (pc.f16_out & 2u) == 0u;
+    if ((pc.f16_out & 4u) != 0u && pc.n == 2u * blockDim.x) {
+        // The loops below for two values a thread, which stay in registers. The
+        // fused operations are spelled out as the first loop contracts them:
+        // left to the compiler, r0 * r0 + r1 * r1 fuses the other product.
+        const unsigned i0 = threadIdx.x, i1 = i0 + blockDim.x;
+        const float r0 = fmaf(o[i0], scale, res[base + i0]), r1 = fmaf(o[i1], scale, res[base + i1]);
+        const float w0 = w[s * pc.n + i0], w1 = w[s * pc.n + i1];
+        res[base + i0] = r0;
+        res[base + i1] = r1;
+        const float sum = zinc_block_reduce_sum_all(fmaf(r1, r1, r0 * r0));
+        const float ri = rsqrtf(sum / (float)pc.n + pc.eps);
+        if (!f32_out && threadIdx.x == 0) rinv_out[t * pc.hc + s] = ri;
+        const float v0 = (r0 * ri) * w0, v1 = (r1 * ri) * w1;
+        if (f32_out) {
+            xn[base + i0] = v0;
+            xn[base + i1] = v1;
+        }
+        if ((pc.f16_out & 1u) != 0u) {
+            xn16[base + i0] = __float2half(v0);
+            xn16[base + i1] = __float2half(v1);
+        }
+        return;
+    }
     float ss = 0.0f;
     for (unsigned i = threadIdx.x; i < pc.n; i += blockDim.x) {
         const float r = res[base + i] + o[i] * scale;
@@ -20735,7 +20760,6 @@ extern "C" __global__ void qwen4_hc_combine_norm(float* res, const float* out, c
     }
     ss = zinc_block_reduce_sum_all(ss);
     const float rinv = rsqrtf(ss / (float)pc.n + pc.eps);
-    const bool f32_out = (pc.f16_out & 2u) == 0u;
     if (!f32_out && threadIdx.x == 0) rinv_out[t * pc.hc + s] = rinv;
     for (unsigned i = threadIdx.x; i < pc.n; i += blockDim.x) {
         const float v = (res[base + i] * rinv) * w[s * pc.n + i];

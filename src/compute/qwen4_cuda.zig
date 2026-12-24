@@ -1602,6 +1602,9 @@ pub const State = struct {
                 sc.xn32 = true;
                 return;
             }
+            // The two values each thread adds up stay in its registers for the
+            // norm (ZINC_HC_NORM_KEEP=0 reads them back): the same bits.
+            if (is_rocm and T > 1 and envOn("ZINC_HC_NORM_KEEP")) push.f16_out |= 4;
             cmd.dispatch(&self.pipes.hc_combine_norm, .{ self.layout.hc, T, 1 }, .{ hc_norm_threads, 1, 1 }, &.{ &sc.res, hidden, &sc.lo, &tensors.norm.gpu_buffer, &sc.xn, half orelse &sc.xn, &sc.rinv }, &push, @sizeOf(HcPush), 0);
             sc.xn_for = nx;
             sc.xn16 = half != null;

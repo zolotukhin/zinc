@@ -19,7 +19,10 @@
 //   tile_expert, and in each expert's run the same routes. Within a run the
 //   routes land in atomicAdd order on both, so the runs are compared sorted;
 // - qwen4_ple_conv_par followed by qwen4_ple_rewind in place against
-//   qwen4_ple_conv: the residual streams and the history they leave.
+//   qwen4_ple_conv: the residual streams and the history they leave;
+// - qwen4_hc_combine_norm with its values kept in registers (f16_out bit 2)
+//   against the form that reads them back: the residual streams, the norm in
+//   F32 or F16, and 1/rms.
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -34,6 +37,7 @@ typedef struct { unsigned N, n_used, src_stride, a_tok_stride, b_tok_stride, rou
 typedef struct { unsigned d_inner, dt_rank, head_v_dim, d_state, flags, n_tok; } GatedNormPush;
 typedef struct { unsigned T, n_used, n_experts, routing_stride, max_pos; } OrderPush;
 typedef struct { unsigned n, hc, T, kern, dil; float eps; unsigned w_f16; } PlePush;
+typedef struct { unsigned n, hc, rank, stride; float eps; unsigned f16_out; } HcPush;
 
 static CudaCtx *ctx;
 static char *src;
@@ -325,6 +329,43 @@ static void ple(unsigned n, unsigned hc, unsigned T, unsigned dil, unsigned w_f1
     free(normed); free(value); free(gate); free(res); free(state); free(w); free(xa); free(xb); free(ha); free(hb);
 }
 
+static void hc_norm(unsigned T, unsigned f16_out) {
+    static CudaPipe *p;
+    if (!p) p = pipeline("qwen4_hc_combine_norm");
+    const unsigned n = 2048, hc = 4, rank = 256, stride = rank + hc;
+    const size_t rows = (size_t)T * hc * n;
+    float *res = allocate(rows * 4), *out = allocate((size_t)T * n * 4), *lo = allocate((size_t)T * stride * 4), *w = allocate((size_t)hc * n * 4);
+    for (size_t i = 0; i < rows; i++) res[i] = random_value() * (i % 13u == 0u ? 50.0f : 2.0f);
+    for (size_t i = 0; i < (size_t)T * n; i++) out[i] = random_value() * (i % 17u == 0u ? 9.0f : 0.3f);
+    for (size_t i = 0; i < (size_t)T * stride; i++) lo[i] = random_value() * 3.0f;
+    for (size_t i = 0; i < (size_t)hc * n; i++) w[i] = 1.0f + 0.5f * random_value();
+    CudaBuf *ob = upload(out, (size_t)T * n * 4), *lb = upload(lo, (size_t)T * stride * 4), *wb = upload(w, (size_t)hc * n * 4);
+    float *zero = allocate(rows * 4), *a = allocate(rows * 4), *b = allocate(rows * 4);
+    memset(zero, 0x5a, rows * 4);
+    CudaBuf *r[2], *x[2], *h[2], *ri[2];
+    for (unsigned k = 0; k < 2; k++) {
+        r[k] = upload(res, rows * 4); x[k] = upload(zero, rows * 4); h[k] = upload(zero, rows * 2); ri[k] = upload(zero, (size_t)T * hc * 4);
+        const HcPush pc = {n, hc, rank, stride, 1e-6f, f16_out | (k ? 4u : 0u)};
+        run(p, hc, T, 1024, (CudaBuf *[]){r[k], ob, lb, wb, x[k], h[k], ri[k]}, 7, &pc, sizeof pc);
+    }
+    char what[96];
+    const char *names[4] = {"streams", "norm", "norm as F16", "1/rms"};
+    CudaBuf **pairs[4] = {r, x, h, ri};
+    const size_t sizes[4] = {rows * 4, rows * 4, rows * 2, (size_t)T * hc * 4};
+    for (unsigned i = 0; i < 4; i++) {
+        download(pairs[i][0], a, sizes[i]);
+        download(pairs[i][1], b, sizes[i]);
+        snprintf(what, sizeof what, "qwen4_hc_combine_norm kept T=%u f16_out=%u %s", T, f16_out, names[i]);
+        if (i == 0 && !memcmp(a, res, sizes[i])) fail("qwen4_hc_combine_norm wrote nothing");
+        same_bytes(what, a, b, sizes[i]);
+    }
+    printf("PASS qwen4_hc_combine_norm kept T=%u f16_out=%u\n", T, f16_out);
+    cases++;
+    for (unsigned k = 0; k < 2; k++) { cuda_free_buffer(r[k]); cuda_free_buffer(x[k]); cuda_free_buffer(h[k]); cuda_free_buffer(ri[k]); }
+    cuda_free_buffer(ob); cuda_free_buffer(lb); cuda_free_buffer(wb);
+    free(res); free(out); free(lo); free(w); free(zero); free(a); free(b);
+}
+
 int main(void) {
     src = source();
     ctx = cuda_init(0);
@@ -349,6 +390,7 @@ int main(void) {
     ple(2048, 4, 9, 3, 0);    // as long as the history
     ple(300, 3, 65, 2, 1);
     ple(300, 3, 33, 5, 0);
+    for (unsigned f = 0; f < 4; f++) hc_norm(f == 3 ? 2048u : 61u, f);
     printf("PASS %u prefill twin cases; every output matches the launches it replaces byte for byte\n", cases);
     return 0;
 }
