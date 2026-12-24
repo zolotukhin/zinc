@@ -557,12 +557,15 @@ them; the routed up GEMM starts beside the gate GEMM, and both SwiGLUs and the
 shared expert's gate scalar beside the up GEMM. Two launches also got smaller:
 only the prompt's last chunk computes the output norm and head, since the
 others' token is never read, and the n-gram block's convolution runs a chunk in
-blocks of 16 tokens instead of walking it on one.
+blocks of 16 tokens instead of walking it on one. The mixer's combine and norm,
+which moves so much data that it runs at the speed of the memory, no longer
+reads its result back between its two passes: each thread keeps its two values.
 
 Each kernel reads and writes what it always did, so the output is bit for bit
 the same: the logits after a prompt have the same hash with each part on and
-off, and `tools/validate_rocm_prefill_twins.c` compares the two convolutions
-word for word. Prefill on the R9700, medians of interleaved runs in one process:
+off, and `tools/validate_rocm_prefill_twins.c` compares the two convolutions and
+the two norms word for word. Prefill on the R9700, medians of interleaved runs in
+one process:
 
 | Setting                  | Effect when set to `0`                            | 4,000 tokens | 16,384 tokens |
 | ------------------------ | ------------------------------------------------- | -----------: | ------------: |
@@ -570,6 +573,9 @@ word for word. Prefill on the R9700, medians of interleaved runs in one process:
 | `ZINC_PLE_CONV_PAR`      | The n-gram convolution walks the chunk in a block |        +0.3% |         +0.4% |
 | `ZINC_PREFILL_SKIP_HEAD` | Every chunk computes the output norm and head     |        +0.2% |         +0.2% |
 | All three                | As before                                         |        +1.7% |         +1.6% |
+
+The norm came later: with it a 16,384-token prompt took 2,131 ms, one run, and
+without it 2,166 to 2,172, four runs. `ZINC_HC_NORM_KEEP=0` reads the values back.
 
 ### An even share of the delta-net scan
 
@@ -586,8 +592,9 @@ and 14 when they lie evenly.
 The scan now runs as 64 workgroups of four waves, each of which reserves half of
 a workgroup processor's 128 KiB of shared memory. A processor then has room for
 two of them and no more, which is its even share; the memory itself is not used.
-A model with 48 heads (Qwen 3.8 27B) reserves a third. The bits do not depend on
-the launch shape, which `tools/validate_rocm_delta_scan.c` compares.
+A model with 48 heads (Qwen 3.8 27B) reserves a third, and reads an 8,192-token
+prompt as fast as before. The bits do not depend on the launch shape, which
+`tools/validate_rocm_delta_scan.c` compares.
 
 A 16,384-token prompt on the R9700, medians of four interleaved runs in one
 process, same logits:
