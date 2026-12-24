@@ -137,6 +137,30 @@ const top_min_blocks: u32 = 8192;
 const top_rows: u32 = 2048;
 const top_pairs: u32 = 2048;
 
+/// How many of a chunk's `rows` tokens State.topDispatch selects for, where the
+/// score buffer holds `pass` tokens' scores: all but a last pass of under 16.
+/// Those have too few tokens for a WMMA tile and score with the per-token
+/// kernel, whose sums round differently and can select another block; they keep
+/// that path, so that topDispatch changes no selection. At a 393,216-token
+/// context a pass is 85 tokens and the last 8 of a 2,048-token chunk stay.
+fn topRows(rows: u32, pass: u32) u32 {
+    if (pass < 16) return 0;
+    const tail = rows % pass;
+    return if (tail < 16) rows - tail else rows;
+}
+
+test "a last score pass of under 16 tokens keeps the per-token kernel" {
+    // 85 tokens a pass at a 393,216-token context, 128 at 262,144.
+    try std.testing.expectEqual(@as(u32, 2040), topRows(2048, 85));
+    try std.testing.expectEqual(@as(u32, 2048), topRows(2048, 128));
+    try std.testing.expectEqual(@as(u32, 595), topRows(610, 85));
+    try std.testing.expectEqual(@as(u32, 1040), topRows(1040, 85));
+    try std.testing.expectEqual(@as(u32, 101), topRows(101, 85));
+    try std.testing.expectEqual(@as(u32, 85), topRows(100, 85));
+    try std.testing.expectEqual(@as(u32, 0), topRows(15, 85));
+    try std.testing.expectEqual(@as(u32, 0), topRows(2048, 8));
+}
+
 /// The blocks a 16-token tile lists: room for a tile whose tokens share none.
 /// The upper bounds let more blocks past the guess the longer the context.
 /// tools/validate_rocm_qsa_top.c (ucap) copies this rule: change both together.
@@ -1026,9 +1050,10 @@ pub const State = struct {
         }
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(qsa.dim)));
         var t0: u32 = if (base >= first) 0 else first - base;
-        if (qsa.top_ws.handle != null and T > Qsa.list_rows and T >= 16 and (base + t0 + 1) / qsa.kpool >= top_min_blocks and envOn("ZINC_QSA_TOP")) {
-            while (t0 < T) : (t0 += top_rows) self.topDispatch(cmd, ql, t0, @min(top_rows, T - t0), base, scale);
-            return true;
+        if (qsa.top_ws.handle != null and T > Qsa.list_rows and (base + t0 + 1) / qsa.kpool >= top_min_blocks and envOn("ZINC_QSA_TOP") and envOn("ZINC_QSA_SCORE_WMMA")) {
+            const end = t0 + topRows(T - t0, qsa.score_rows);
+            while (t0 < end) : (t0 += top_rows) self.topDispatch(cmd, ql, t0, @min(top_rows, end - t0), base, scale);
+            t0 = end;
         }
         while (t0 < T) : (t0 += qsa.score_rows) {
             const rows = @min(qsa.score_rows, T - t0);
@@ -1088,11 +1113,12 @@ pub const State = struct {
         cmd.dispatch(&self.pipes.qsa_top_full, .{ rows, 1, 1 }, block, &.{ &qsa.q, &ql.pooled, &qsa.top_ws, &qsa.mask }, &push, size, 0);
     }
 
-    /// Diagnostic (ZINC_QSA_DIAG): what the last topDispatch of layer `L`, over
-    /// `rows` tokens from position `at`, kept. The device must be idle.
-    pub fn topDiag(self: *const State, allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx, L: u32, at: u32, rows: u32) void {
+    /// Diagnostic (ZINC_QSA_DIAG): what the last topDispatch of layer `L`, for
+    /// the chunk of `T` tokens from position `at`, kept. The device must be idle.
+    pub fn topDiag(self: *const State, allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx, L: u32, at: u32, T: u32) void {
         const qsa = &self.qsa.?;
-        if (qsa.top_ws.handle == null or at / qsa.kpool < top_min_blocks or rows < 16 or rows > top_rows or !envOn("ZINC_QSA_TOP")) return;
+        const rows = topRows(T, qsa.score_rows);
+        if (qsa.top_ws.handle == null or at / qsa.kpool < top_min_blocks or rows == 0 or rows > top_rows or !envOn("ZINC_QSA_TOP")) return;
         const host = allocator.alloc(u32, 3 * top_rows + top_rows / 16) catch return;
         defer allocator.free(host);
         buffer.download(ctx, &qsa.top_ws, std.mem.sliceAsBytes(host));
