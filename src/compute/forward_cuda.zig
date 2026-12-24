@@ -878,6 +878,12 @@ const Pipelines = struct {
     gemm_q6k_experts_grouped_i8_t16_m32: CudaPipeline,
     gemm_iq4xs_experts_grouped_i8: CudaPipeline,
     gemm_iq4xs_experts_grouped_i8_t16: CudaPipeline,
+    gemm_iq4xs_experts_grouped_i8_direct: CudaPipeline, // weights in registers (ZINC_MOE_MIXED_DIRECT)
+    gemm_iq4xs_experts_grouped_i8_t16_direct: CudaPipeline,
+    gemm_q5k_experts_grouped_i8_direct: CudaPipeline,
+    gemm_q5k_experts_grouped_i8_t16_direct: CudaPipeline,
+    gemm_q6k_experts_grouped_i8_direct: CudaPipeline,
+    gemm_q6k_experts_grouped_i8_t16_direct: CudaPipeline,
     gemm_q5k_experts_grouped_tc: CudaPipeline,
     gemm_q6k_experts_grouped_tc: CudaPipeline, // down twin for the 4 Q6_K layers
     // Effort 26 T0: batched-prefill GEMM + SSM kernels (qwen prefillBatched).
@@ -885,6 +891,7 @@ const Pipelines = struct {
     dequant_q5k_to_f16: CudaPipeline, // full Q5_K weight [M,K] → fp16 for cuBLAS (qwen attn_qkv/ssm_out)
     dequant_q6k_to_f16: CudaPipeline, // full Q6_K weight [M,K] → fp16 for cuBLAS
     dequant_q8_0_to_f16: CudaPipeline, // full Q8_0 weight [M,K] → fp16 for cuBLAS (shexp)
+    dequant_q8_0_to_f16_blocks: CudaPipeline, // the same, a block a lane (q8ToF16)
     f32_to_f16: CudaPipeline, // activation downcast [T,K] → fp16 for cuBLAS
     zero_vec: CudaPipeline, // device fill with 0 (recurrent state reset)
     zero_vec_many: CudaPipeline, // zero_vec over up to 16 buffers in one launch
@@ -897,6 +904,7 @@ const Pipelines = struct {
     ssm_conv1d_batched_par: CudaPipeline, // token-parallel prefill conv (Qwen4)
     ssm_conv1d_state_tail: CudaPipeline, // ring update after the parallel conv
     bf16_to_f16: CudaPipeline, // BF16 weight → fp16 prefill cache (Qwen4)
+    bf16_to_f16_x8: CudaPipeline, // the same, eight values a lane
     add_inplace: CudaPipeline, // residual fold: hidden += projection
     copy_f32: CudaPipeline, // device-local state checkpoint / row copy
     concat_rows: CudaPipeline, // NextN [token embedding | trunk hidden] input
@@ -2744,6 +2752,12 @@ pub const ForwardCuda = struct {
         pipes.gemm_q6k_experts_grouped_i8_t16_m32 = try init_guard.createPipeline(src.ptr, "gemm_q6k_experts_grouped_i8_t16_m32");
         pipes.gemm_iq4xs_experts_grouped_i8 = try init_guard.createPipeline(src.ptr, "gemm_iq4xs_experts_grouped_i8");
         pipes.gemm_iq4xs_experts_grouped_i8_t16 = try init_guard.createPipeline(src.ptr, "gemm_iq4xs_experts_grouped_i8_t16");
+        pipes.gemm_iq4xs_experts_grouped_i8_direct = try init_guard.createPipeline(src.ptr, "gemm_iq4xs_experts_grouped_i8_direct");
+        pipes.gemm_iq4xs_experts_grouped_i8_t16_direct = try init_guard.createPipeline(src.ptr, "gemm_iq4xs_experts_grouped_i8_t16_direct");
+        pipes.gemm_q5k_experts_grouped_i8_direct = try init_guard.createPipeline(src.ptr, "gemm_q5k_experts_grouped_i8_direct");
+        pipes.gemm_q5k_experts_grouped_i8_t16_direct = try init_guard.createPipeline(src.ptr, "gemm_q5k_experts_grouped_i8_t16_direct");
+        pipes.gemm_q6k_experts_grouped_i8_direct = try init_guard.createPipeline(src.ptr, "gemm_q6k_experts_grouped_i8_direct");
+        pipes.gemm_q6k_experts_grouped_i8_t16_direct = try init_guard.createPipeline(src.ptr, "gemm_q6k_experts_grouped_i8_t16_direct");
         pipes.gemm_q5k_experts_grouped_tc = try init_guard.createPipeline(src.ptr, "gemm_q5k_experts_grouped_tc");
         pipes.gemm_q6k_experts_grouped_tc = try init_guard.createPipeline(src.ptr, "gemm_q6k_experts_grouped_tc");
         // Effort 26 T0: batched-prefill GEMM + SSM kernels.
@@ -2751,6 +2765,7 @@ pub const ForwardCuda = struct {
         pipes.dequant_q5k_to_f16 = try init_guard.createPipeline(src.ptr, "dequant_q5k_to_f16");
         pipes.dequant_q6k_to_f16 = try init_guard.createPipeline(src.ptr, "dequant_q6k_to_f16");
         pipes.dequant_q8_0_to_f16 = try init_guard.createPipeline(src.ptr, "dequant_q8_0_to_f16");
+        pipes.dequant_q8_0_to_f16_blocks = try init_guard.createPipeline(src.ptr, "dequant_q8_0_to_f16_blocks");
         pipes.f32_to_f16 = try init_guard.createPipeline(src.ptr, "f32_to_f16");
         pipes.zero_vec = try init_guard.createPipeline(src.ptr, "zero_vec");
         pipes.zero_vec_many = try init_guard.createPipeline(src.ptr, "zero_vec_many");
@@ -2767,6 +2782,7 @@ pub const ForwardCuda = struct {
         pipes.ssm_delta_net_col_regs = try init_guard.createPipeline(src.ptr, "ssm_delta_net_col_regs");
         pipes.ssm_conv1d_state_tail = try init_guard.createPipeline(src.ptr, "ssm_conv1d_state_tail");
         pipes.bf16_to_f16 = try init_guard.createPipeline(src.ptr, "bf16_to_f16");
+        pipes.bf16_to_f16_x8 = try init_guard.createPipeline(src.ptr, "bf16_to_f16_x8");
         pipes.add_inplace = try init_guard.createPipeline(src.ptr, "add_inplace");
         pipes.copy_f32 = try init_guard.createPipeline(src.ptr, "copy_f32");
         pipes.concat_rows = try init_guard.createPipeline(src.ptr, "concat_rows");
@@ -7671,6 +7687,31 @@ pub const ForwardCuda = struct {
         };
     }
 
+    /// The grouped expert GEMM on ROCm for the weights a mixed file has beside
+    /// Q4_K ones (Unsloth's dynamic Qwen4 quants), in 16- or 64-route tiles;
+    /// null for other types. The direct kernels keep a lane's weights in
+    /// registers and give the staged ones' output bit for bit
+    /// (tools/validate_rocm_mixed_experts.c); ZINC_MOE_MIXED_DIRECT=0 keeps those.
+    fn mixedExpertsPipe(self: *ForwardCuda, t: gguf.GGMLType, route16: bool) ?*CudaPipeline {
+        const p = &self.pipes;
+        const direct = envFlag("ZINC_MOE_MIXED_DIRECT", true);
+        return switch (t) {
+            .iq4_xs => if (direct)
+                (if (route16) &p.gemm_iq4xs_experts_grouped_i8_t16_direct else &p.gemm_iq4xs_experts_grouped_i8_direct)
+            else
+                (if (route16) &p.gemm_iq4xs_experts_grouped_i8_t16 else &p.gemm_iq4xs_experts_grouped_i8),
+            .q5_k => if (direct)
+                (if (route16) &p.gemm_q5k_experts_grouped_i8_t16_direct else &p.gemm_q5k_experts_grouped_i8_direct)
+            else
+                (if (route16) &p.gemm_q5k_experts_grouped_i8_t16 else &p.gemm_q5k_experts_grouped_i8),
+            .q6_k => if (direct)
+                (if (route16) &p.gemm_q6k_experts_grouped_i8_t16_direct else &p.gemm_q6k_experts_grouped_i8_direct)
+            else
+                (if (route16) &p.gemm_q6k_experts_grouped_i8_t16 else &p.gemm_q6k_experts_grouped_i8),
+            else => null,
+        };
+    }
+
     /// True when layer L's MoE block can run the token-batched prefill path: every
     /// routed expert tensor has a batched kernel and the router / shared gate-scalar
     /// weights are F32 (handled by dmmv_f32_batched). qwen36-35b-a3b is all-supported
@@ -7857,10 +7898,8 @@ pub const ForwardCuda = struct {
                 const use_m32 = route_tile == 16 and host_io.getenv("ZINC_MOE_M32") != null;
                 const use_m64 = route_tile == 16 and !use_m32 and host_io.getenv("ZINC_MOE_M64") != null;
                 const use_direct = route_tile == 16 and !use_m32 and !use_m64 and envFlag("ZINC_MOE_DIRECT_A", is_rocm);
-                const grouped_pipe = if (gate_up_q5k_grouped)
-                    (if (route_tile == 16) &self.pipes.gemm_q5k_experts_grouped_i8_t16 else &self.pipes.gemm_q5k_experts_grouped_i8)
-                else if (gate_up_iq4xs_grouped)
-                    (if (route_tile == 16) &self.pipes.gemm_iq4xs_experts_grouped_i8_t16 else &self.pipes.gemm_iq4xs_experts_grouped_i8)
+                const grouped_pipe = if (gate_up_q5k_grouped or gate_up_iq4xs_grouped)
+                    self.mixedExpertsPipe(wge.info.type_, route_tile == 16).?
                 else if (use_m32)
                     &self.pipes.gemm_q4k_experts_grouped_i8_t16_m32
                 else if (use_m64)
@@ -7920,21 +7959,13 @@ pub const ForwardCuda = struct {
                 (if (moeDirectV2On()) &self.pipes.gemm_q4k_experts_grouped_i8_direct_v2 else &self.pipes.gemm_q4k_experts_grouped_i8_direct)
             else
                 &self.pipes.gemm_q4k_experts_grouped_i8,
-            .q5_k => if (rocm_down_m32)
-                &self.pipes.gemm_q5k_experts_grouped_i8_t16_m32
-            else if (rocm_route16)
-                &self.pipes.gemm_q5k_experts_grouped_i8_t16
+            .q5_k => if (rocm_down_m32) &self.pipes.gemm_q5k_experts_grouped_i8_t16_m32 else self.mixedExpertsPipe(.q5_k, rocm_route16),
+            .q6_k => if (!moeDownQ6kTcOn())
+                null
+            else if (rocm_down_m32)
+                &self.pipes.gemm_q6k_experts_grouped_i8_t16_m32
             else
-                &self.pipes.gemm_q5k_experts_grouped_i8,
-            .q6_k => if (moeDownQ6kTcOn())
-                if (rocm_down_m32)
-                    &self.pipes.gemm_q6k_experts_grouped_i8_t16_m32
-                else if (rocm_route16)
-                    &self.pipes.gemm_q6k_experts_grouped_i8_t16
-                else
-                    &self.pipes.gemm_q6k_experts_grouped_i8
-            else
-                null,
+                self.mixedExpertsPipe(.q6_k, rocm_route16),
             else => null,
         } else null;
         // The ROCm down GEMMs read Q8 rows: SwiGLU writes them directly
@@ -8388,8 +8419,7 @@ pub const ForwardCuda = struct {
                             const dq = DequantQ6KPush{ .M = M, .K = K };
                             cmd.dispatch(&self.pipes.dequant_q6k_to_f16, .{ ceilDiv(M * K, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, &dq_buf }, &dq, @sizeOf(DequantQ6KPush), 0);
                         } else {
-                            const dq = DequantQ8_0Push{ .M = M, .K = K };
-                            cmd.dispatch(&self.pipes.dequant_q8_0_to_f16, .{ ceilDiv(M * K, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, &dq_buf }, &dq, @sizeOf(DequantQ8_0Push), 0);
+                            self.q8ToF16(cmd, &w.gpu_buffer, &dq_buf, M, K);
                         }
                         cache.putAssumeCapacity(key, dq_buf);
                         self.w_f16_cache_bytes += bytes;
@@ -8417,8 +8447,7 @@ pub const ForwardCuda = struct {
                     const dq = DequantQ6KPush{ .M = M, .K = K };
                     cmd.dispatch(&self.pipes.dequant_q6k_to_f16, .{ ceilDiv(M * K, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, &b.w_f16 }, &dq, @sizeOf(DequantQ6KPush), 0);
                 } else {
-                    const dq = DequantQ8_0Push{ .M = M, .K = K };
-                    cmd.dispatch(&self.pipes.dequant_q8_0_to_f16, .{ ceilDiv(M * K, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, &b.w_f16 }, &dq, @sizeOf(DequantQ8_0Push), 0);
+                    self.q8ToF16(cmd, &w.gpu_buffer, &b.w_f16, M, K);
                 }
                 w_f16_handle = b.w_f16.handle;
             }
@@ -9118,8 +9147,7 @@ pub const ForwardCuda = struct {
                         const dq = DequantQ6KPush{ .M = M, .K = K };
                         cmd.dispatch(&self.pipes.dequant_q6k_to_f16, .{ ceilDiv(M * K, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, dq_target }, &dq, @sizeOf(DequantQ6KPush), 0);
                     } else {
-                        const dq = DequantQ8_0Push{ .M = M, .K = K };
-                        cmd.dispatch(&self.pipes.dequant_q8_0_to_f16, .{ ceilDiv(M * K, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, dq_target }, &dq, @sizeOf(DequantQ8_0Push), 0);
+                        self.q8ToF16(cmd, &w.gpu_buffer, dq_target, M, K);
                     }
                 }
                 const cvt = F32ToF16Push{ .N = B * K };
@@ -11473,11 +11501,19 @@ pub const ForwardCuda = struct {
         const elems = M * K;
         if (w.info.type_ == .bf16) {
             const push = F32ToF16Push{ .N = elems };
-            cmd.dispatch(&self.pipes.bf16_to_f16, .{ ceilDiv(elems, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, dst }, &push, @sizeOf(F32ToF16Push), 0);
+            const wide = f16ConvertWide();
+            cmd.dispatch(if (wide) &self.pipes.bf16_to_f16_x8 else &self.pipes.bf16_to_f16, .{ ceilDiv(elems, if (wide) 2048 else 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, dst }, &push, @sizeOf(F32ToF16Push), 0);
         } else {
-            const dq = DequantQ8_0Push{ .M = M, .K = K };
-            cmd.dispatch(&self.pipes.dequant_q8_0_to_f16, .{ ceilDiv(elems, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, dst }, &dq, @sizeOf(DequantQ8_0Push), 0);
+            self.q8ToF16(cmd, &w.gpu_buffer, dst, M, K);
         }
+    }
+
+    /// Launch the conversion of a Q8_0 weight [M, K] to F16. Weights that do
+    /// not fit the prefill cache go through here on every use.
+    fn q8ToF16(self: *ForwardCuda, cmd: *command.CudaCommand, src: *const CudaBuffer, dst: *const CudaBuffer, M: u32, K: u32) void {
+        const dq = DequantQ8_0Push{ .M = M, .K = K };
+        const wide = f16ConvertWide();
+        cmd.dispatch(if (wide) &self.pipes.dequant_q8_0_to_f16_blocks else &self.pipes.dequant_q8_0_to_f16, .{ ceilDiv(M * K, if (wide) 8192 else 256), 1, 1 }, .{ 256, 1, 1 }, &.{ src, dst }, &dq, @sizeOf(DequantQ8_0Push), 0);
     }
 
     /// Cached F16 hi and lo halves of an F32 weight (see f32_split_f16), or
@@ -12651,6 +12687,13 @@ fn catchupSplitOn() bool {
 /// after every draft, as it does for the other models' MTP heads.
 fn draftChainOn() bool {
     return envFlag("ZINC_MTP_DRAFT_CHAIN", true);
+}
+
+/// Convert weights to F16 with a block of values a lane instead of one
+/// (dequant_q8_0_to_f16_blocks, bf16_to_f16_x8): the same bits on ROCm, where
+/// it was measured. ZINC_F16_CONVERT_WIDE=0 keeps the one-value kernels.
+fn f16ConvertWide() bool {
+    return is_rocm and !is_level_zero and envFlag("ZINC_F16_CONVERT_WIDE", true);
 }
 
 fn envFlag(name: []const u8, default: bool) bool {
