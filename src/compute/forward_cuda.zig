@@ -878,6 +878,12 @@ const Pipelines = struct {
     gemm_q6k_experts_grouped_i8_t16_m32: CudaPipeline,
     gemm_iq4xs_experts_grouped_i8: CudaPipeline,
     gemm_iq4xs_experts_grouped_i8_t16: CudaPipeline,
+    gemm_iq4xs_experts_grouped_i8_direct: CudaPipeline, // weights in registers (ZINC_MOE_MIXED_DIRECT)
+    gemm_iq4xs_experts_grouped_i8_t16_direct: CudaPipeline,
+    gemm_q5k_experts_grouped_i8_direct: CudaPipeline,
+    gemm_q5k_experts_grouped_i8_t16_direct: CudaPipeline,
+    gemm_q6k_experts_grouped_i8_direct: CudaPipeline,
+    gemm_q6k_experts_grouped_i8_t16_direct: CudaPipeline,
     gemm_q5k_experts_grouped_tc: CudaPipeline,
     gemm_q6k_experts_grouped_tc: CudaPipeline, // down twin for the 4 Q6_K layers
     // Effort 26 T0: batched-prefill GEMM + SSM kernels (qwen prefillBatched).
@@ -2744,6 +2750,12 @@ pub const ForwardCuda = struct {
         pipes.gemm_q6k_experts_grouped_i8_t16_m32 = try init_guard.createPipeline(src.ptr, "gemm_q6k_experts_grouped_i8_t16_m32");
         pipes.gemm_iq4xs_experts_grouped_i8 = try init_guard.createPipeline(src.ptr, "gemm_iq4xs_experts_grouped_i8");
         pipes.gemm_iq4xs_experts_grouped_i8_t16 = try init_guard.createPipeline(src.ptr, "gemm_iq4xs_experts_grouped_i8_t16");
+        pipes.gemm_iq4xs_experts_grouped_i8_direct = try init_guard.createPipeline(src.ptr, "gemm_iq4xs_experts_grouped_i8_direct");
+        pipes.gemm_iq4xs_experts_grouped_i8_t16_direct = try init_guard.createPipeline(src.ptr, "gemm_iq4xs_experts_grouped_i8_t16_direct");
+        pipes.gemm_q5k_experts_grouped_i8_direct = try init_guard.createPipeline(src.ptr, "gemm_q5k_experts_grouped_i8_direct");
+        pipes.gemm_q5k_experts_grouped_i8_t16_direct = try init_guard.createPipeline(src.ptr, "gemm_q5k_experts_grouped_i8_t16_direct");
+        pipes.gemm_q6k_experts_grouped_i8_direct = try init_guard.createPipeline(src.ptr, "gemm_q6k_experts_grouped_i8_direct");
+        pipes.gemm_q6k_experts_grouped_i8_t16_direct = try init_guard.createPipeline(src.ptr, "gemm_q6k_experts_grouped_i8_t16_direct");
         pipes.gemm_q5k_experts_grouped_tc = try init_guard.createPipeline(src.ptr, "gemm_q5k_experts_grouped_tc");
         pipes.gemm_q6k_experts_grouped_tc = try init_guard.createPipeline(src.ptr, "gemm_q6k_experts_grouped_tc");
         // Effort 26 T0: batched-prefill GEMM + SSM kernels.
@@ -7671,6 +7683,31 @@ pub const ForwardCuda = struct {
         };
     }
 
+    /// The grouped expert GEMM on ROCm for the weights a mixed file has beside
+    /// Q4_K ones (Unsloth's dynamic Qwen4 quants), in 16- or 64-route tiles;
+    /// null for other types. The direct kernels keep a lane's weights in
+    /// registers and give the staged ones' output bit for bit
+    /// (tools/validate_rocm_mixed_experts.c); ZINC_MOE_MIXED_DIRECT=0 keeps those.
+    fn mixedExpertsPipe(self: *ForwardCuda, t: gguf.GGMLType, route16: bool) ?*CudaPipeline {
+        const p = &self.pipes;
+        const direct = envFlag("ZINC_MOE_MIXED_DIRECT", true);
+        return switch (t) {
+            .iq4_xs => if (direct)
+                (if (route16) &p.gemm_iq4xs_experts_grouped_i8_t16_direct else &p.gemm_iq4xs_experts_grouped_i8_direct)
+            else
+                (if (route16) &p.gemm_iq4xs_experts_grouped_i8_t16 else &p.gemm_iq4xs_experts_grouped_i8),
+            .q5_k => if (direct)
+                (if (route16) &p.gemm_q5k_experts_grouped_i8_t16_direct else &p.gemm_q5k_experts_grouped_i8_direct)
+            else
+                (if (route16) &p.gemm_q5k_experts_grouped_i8_t16 else &p.gemm_q5k_experts_grouped_i8),
+            .q6_k => if (direct)
+                (if (route16) &p.gemm_q6k_experts_grouped_i8_t16_direct else &p.gemm_q6k_experts_grouped_i8_direct)
+            else
+                (if (route16) &p.gemm_q6k_experts_grouped_i8_t16 else &p.gemm_q6k_experts_grouped_i8),
+            else => null,
+        };
+    }
+
     /// True when layer L's MoE block can run the token-batched prefill path: every
     /// routed expert tensor has a batched kernel and the router / shared gate-scalar
     /// weights are F32 (handled by dmmv_f32_batched). qwen36-35b-a3b is all-supported
@@ -7857,10 +7894,8 @@ pub const ForwardCuda = struct {
                 const use_m32 = route_tile == 16 and host_io.getenv("ZINC_MOE_M32") != null;
                 const use_m64 = route_tile == 16 and !use_m32 and host_io.getenv("ZINC_MOE_M64") != null;
                 const use_direct = route_tile == 16 and !use_m32 and !use_m64 and envFlag("ZINC_MOE_DIRECT_A", is_rocm);
-                const grouped_pipe = if (gate_up_q5k_grouped)
-                    (if (route_tile == 16) &self.pipes.gemm_q5k_experts_grouped_i8_t16 else &self.pipes.gemm_q5k_experts_grouped_i8)
-                else if (gate_up_iq4xs_grouped)
-                    (if (route_tile == 16) &self.pipes.gemm_iq4xs_experts_grouped_i8_t16 else &self.pipes.gemm_iq4xs_experts_grouped_i8)
+                const grouped_pipe = if (gate_up_q5k_grouped or gate_up_iq4xs_grouped)
+                    self.mixedExpertsPipe(wge.info.type_, route_tile == 16).?
                 else if (use_m32)
                     &self.pipes.gemm_q4k_experts_grouped_i8_t16_m32
                 else if (use_m64)
@@ -7920,21 +7955,13 @@ pub const ForwardCuda = struct {
                 (if (moeDirectV2On()) &self.pipes.gemm_q4k_experts_grouped_i8_direct_v2 else &self.pipes.gemm_q4k_experts_grouped_i8_direct)
             else
                 &self.pipes.gemm_q4k_experts_grouped_i8,
-            .q5_k => if (rocm_down_m32)
-                &self.pipes.gemm_q5k_experts_grouped_i8_t16_m32
-            else if (rocm_route16)
-                &self.pipes.gemm_q5k_experts_grouped_i8_t16
+            .q5_k => if (rocm_down_m32) &self.pipes.gemm_q5k_experts_grouped_i8_t16_m32 else self.mixedExpertsPipe(.q5_k, rocm_route16),
+            .q6_k => if (!moeDownQ6kTcOn())
+                null
+            else if (rocm_down_m32)
+                &self.pipes.gemm_q6k_experts_grouped_i8_t16_m32
             else
-                &self.pipes.gemm_q5k_experts_grouped_i8,
-            .q6_k => if (moeDownQ6kTcOn())
-                if (rocm_down_m32)
-                    &self.pipes.gemm_q6k_experts_grouped_i8_t16_m32
-                else if (rocm_route16)
-                    &self.pipes.gemm_q6k_experts_grouped_i8_t16
-                else
-                    &self.pipes.gemm_q6k_experts_grouped_i8
-            else
-                null,
+                self.mixedExpertsPipe(.q6_k, rocm_route16),
             else => null,
         } else null;
         // The ROCm down GEMMs read Q8 rows: SwiGLU writes them directly
