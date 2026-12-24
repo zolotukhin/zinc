@@ -1,7 +1,8 @@
-# Qwen4 T=1 decode on ROCm: measured and not built
+# Qwen4 T=1 decode on ROCm: measured, built and set aside
 
 These are ideas for Qwen4 35B-A3B single-token decode on gfx1201 (R9700) that
-were measured or designed and then set aside, so they are not redone. Times
+were measured or designed. Most were set aside, and are written down so they
+are not redone; the resident mixer launches near the end were built. Times
 are from a per-kernel trace of one decode pass (549 launches, ~7.5 ms of
 kernel time, ~2.0 ms of gaps) and from standalone benches with weights
 streamed from DRAM.
@@ -135,3 +136,105 @@ them to win, so they were not merged:
 
 The bigger targets on that path are the verify's grouped gate/up (914 µs a
 committed token in that trace) and the launch gaps.
+
+## Resident one-token mixer launches (built)
+
+The one-token fused mixer launch (`qwen4_hc_norm_down_up_{q8,bf16}`: the
+pending combine and norm, the down projection and the up mix, roles by
+ticket) has more blocks than the R9700 runs at once. Its 256 up mix blocks
+alone fill the 256 slots for 256-thread blocks, so its last up mix blocks
+start only after the norm and down blocks end, and its down and up mix blocks
+read their weights a block at a time after their wait. The resident twins
+(`qwen4_hc_norm_down_up_{q8,bf16}_res`, `ZINC_HC_RESIDENT`) take four up mix
+columns a warp and four BF16 down rows a block. That is 133 blocks, all
+resident at once (`amdgpu_waves_per_eu(10)`; 116 and 111 VGPRs), and every
+block loads its weights into registers before it waits. In
+`tools/validate_rocm_hc_resident.c`, with the weights cold in the 64 MiB
+cache, the Q8_0 launch went from 23.3 to 18.9 µs and the BF16 one from 24.4
+to 21.8 µs.
+
+Because the whole grid is resident, the launch can also go early, beside the
+launch that writes its input (the `_xw` forms, sent as any-order launches).
+Its down and up mix blocks then load their weights while the producer runs,
+and only the four norm blocks wait for the producer:
+
+- the attention mixer goes early beside the MoE launch, whose expert down
+  blocks count themselves done (`moe_router_gu_down_wave_bf16_sig`,
+  `ZINC_PLAIN_EARLY_HC`). The MoE launch takes its blocks' roles by ticket
+  too and may still be drawing them, so the mixer draws its tickets from a
+  second counter (`chain_buf[48]`);
+- a recurrent layer's FFN mixer goes early beside the out projection, which
+  already goes early beside the SSM step (`dmmv_q8_0_dw_wait_sig`,
+  `ZINC_PLAIN_EARLY_FFN_HC`);
+- a short MTP verify (up to four rows) sends its plain B-row mixer launches
+  early beside their producers, as the slot passes do
+  (`ZINC_VERIFY_EARLY_HC`).
+
+Decode tok/s in the server, on main 9330bd06 and on that tree with these
+launches. Both used the default 393,216-token context. The configurations
+were interleaved, three visits each, and every visit ran eight prompts of 256
+tokens per sampling set. Each cell is the median visit, with the range over
+visits:
+
+| Path                    | main                | with these launches | Change | Without the FFN mixer early |
+| ----------------------- | ------------------- | ------------------- | ------ | --------------------------- |
+| MTP off                 | 133.4 (133.4-133.5) | 138.2 (138.1-138.3) | +3.6%  | 137.5 (137.1-137.6), +3.1%  |
+| MTP, 3 drafts           | 162.7 (162.5-162.7) | 164.4 (164.0-164.4) | +1.0%  | 163.9 (161.6-164.3), +0.7%  |
+| MTP, adaptive (default) | 170.3 (169.0-170.9) | 172.6 (172.5-173.4) | +1.4%  | 172.4 (172.0-172.5), +1.3%  |
+
+The FFN mixer going early (`ZINC_PLAIN_EARLY_FFN_HC`) is the last column's
+difference. With MTP off it adds 0.5%, and every visit with it beat every
+visit without it. With MTP it is no slower, so it is on by default. On a
+4,314-token prompt the time to first token stayed at 0.64 s.
+
+Every one of these is exact. The validator compares every word each form
+writes against the plain launches in order, and in the server the logits
+hashes at every position, the texts and, at three drafts, the accepted draft
+counts matched main.
+
+### Copying a kernel can change its rounding
+
+The first resident build differed from the plain launch at every position of
+a plain decode. hipcc and hipRTC contract `a * b + c` into an fma where they
+choose, and in `a * b + c * d` either product can be the fused one, so a
+copied expression can round differently in the copy:
+
+- the norm's sum of squares: the plain loop compiles to one fma a square,
+  chained from 0. With two squares unrolled, the compiler fused them as
+  `fma(r0, r0, r1 * r1)`;
+- the BF16 up mix dot: the plain launch computes a column pair as
+  `fma(lo, a_even, hi * a_odd)` with the odd product rounded first. The copy
+  fused the other product;
+- in the 2-4-row forms (not built, below), an F16 copy written as a product
+  and a conversion became one `v_fma_mixlo_f16`, which rounds once. An opaque
+  `asm` on the product kept the two roundings.
+
+The resident twins pin the plain launch's order with `__fmaf_rn` and
+`__fmul_rn`. Read the plain kernel's ISA to see what it computes, and compare
+words, not tolerances.
+
+## Other resident shapes (not built)
+
+Resident B-row forms (2-4 rows, the verify's) were exact but slower. In a
+decode trace the 4-row BF16 launch took 46.3 µs against about 24 µs for the
+plain one, and the server lost 1.1% with adaptive MTP and 3.9% at three
+drafts. The other shapes tried:
+
+- three columns and rows (155 Q8_0 or 177 BF16 blocks at
+  `amdgpu_waves_per_eu(12)`): faster in the validator for BF16 (21.4 against
+  22.3 µs), slower in the server (+3.1% against +4.1% with MTP off);
+- two rows a block: the BF16 grid is 262 blocks, more than the 256 that fit;
+- 5-8 rows (slot passes; a one-slot verify has at most four rows at the
+  default three drafts): the three-row BF16 grids are 193-205 blocks against
+  192 resident, and the 8-row Q8_0 form spills;
+- `__builtin_amdgcn_sched_barrier` between the steps after the wait, to stop
+  the compiler from starting every step's loads at once, made the spills
+  worse. An empty `asm volatile` with a memory clobber works.
+
+## FFN mixer early beside an attention layer's out projection (not built)
+
+The 10 attention layers' out projection (`dmmv_q8_0_dw`) does not count its
+blocks done, so their FFN mixer launch stays in order behind it. A signalling
+twin of `dmmv_q8_0_dw` would let it go early, as the attention mixer does
+beside the MoE launch. That covers 10 of the 40 FFN mixers a token; the 30
+recurrent layers' early FFN mixers gave 0.5% with MTP off.
