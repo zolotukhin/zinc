@@ -26763,6 +26763,615 @@ extern "C" __global__ void qwen4_qsa_attention_f32kv() {}
 extern "C" __global__ void qwen4_qsa_attention_q8kv() {}
 #endif
 
+// ---- qwen4_attn_front_kv_q8 and qwen4_qsa_attention_fused_q8kv ---------------
+// A prompt chunk's sparse attention over the Q8 cache in two launches (and the
+// tile lists between them), bit for bit what qwen_norm_rope_qkv_q8,
+// qwen4_qsa_attention_q8kv_skip, sigmoid_mul and f32_to_f16 compute:
+// - front_kv does the K and V heads of the first one and leaves each token's
+//   32 cosines and sines in turn [T, 32, 2];
+// - the attention norms and rotates its own queries out of the packed [Q | gate]
+//   projection, and writes its outputs gated and rounded to F16, which is what
+//   the out projection reads. So the queries, the gates and the F32 outputs,
+//   100 MB for 2,048 tokens, are not written and read back.
+// front_kv: grid = (2 * kv_heads, T), a K or V head of a token a block.
+// attention: grid = (kv_heads, ceil(T / 16)), a KV head and tile a block of 256.
+// Both need head_dim == 256, rope_dim == 64, kv_heads == 2, heads == 16, blocks
+// of 4 keys, the default scale 1 / 16, and a device with WMMA for gfx12.
+struct AttnFrontKvPush { float eps; unsigned position; };
+struct QsaAttnFusedPush { QsaAttnPush a; float eps; };
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
+extern "C" __global__ __launch_bounds__(256) void qwen4_attn_front_kv_q8(
+    const float* __restrict__ k, const float* __restrict__ v, const float* __restrict__ wk, const float* __restrict__ inv_freq,
+    float2* __restrict__ turn, ZincKvQ8* __restrict__ kd, ZincKvQ8* __restrict__ vd, AttnFrontKvPush pc) {
+    const unsigned t = blockIdx.y, h = blockIdx.x & 1u, warp = threadIdx.x >> 5, i = threadIdx.x;
+    const size_t row = (size_t)t * 512u + h * 256u, cache = ((size_t)pc.position + t) * 16u + h * 8u;
+    if (blockIdx.x >= 2u) {
+        zinc_kv_quantize(v + row + warp * 32u, vd + cache + warp);
+        return;
+    }
+    __shared__ float sh[256], rms_inv;
+    const float x = k[row + i];
+    float ss;
+    {
+        // Not fused into the sum's first addition: qwen_norm_rope_qkv_q8 rounds the squares.
+#pragma clang fp contract(off)
+        ss = x * x;
+    }
+    ss = zinc_block_reduce_sum(ss);
+    if (i == 0u) rms_inv = rsqrtf(ss / 256.0f + pc.eps);
+    __syncthreads();
+    sh[i] = wk[i] * (x * rms_inv);
+    __syncthreads();
+    if (i < 32u) {
+        // The fused forms qwen_norm_rope_qkv_q8's rotation compiles to.
+        const float a = sh[i], b = sh[i + 32u], theta = (float)(pc.position + t) * inv_freq[i], c = cosf(theta), s = sinf(theta);
+        sh[i] = __fmaf_rn(a, c, -(b * s));
+        sh[i + 32u] = __fmaf_rn(b, c, a * s);
+        if (h == 0u) turn[(size_t)t * 32u + i] = make_float2(c, s);
+    }
+    __syncthreads();
+    zinc_kv_quantize(sh + warp * 32u, kd + cache + warp);
+}
+
+// The attention's loop. It does zinc_qsa_attention<true, 2u>'s arithmetic in the
+// same order: a wave has two tokens of eight heads as its 16 columns (S^T = K Q^T,
+// then O^T += V^T P^T), and skips the 16-key halves of a step that neither token
+// sees. A step is 8 entries of the tile's list, 32 keys. Each wave brings one of
+// the 8 blocks from the cache into LDS as halves, for all of them:
+//   K at krd: 32 keys of 256 dimensions, 528 bytes apart;
+//   V at vrd: 4 x 16 rows of 16 dimensions of 8 keys, 272 bytes apart.
+// The gaps keep the lanes' 16-byte loads and stores on different LDS banks.
+// K and V take turns, so that neither waits: while a step's values go to LDS,
+// the next step's keys are on their way from memory, and the other way round.
+//   meet:  this step's keys are in LDS, and everyone has read the last values
+//          put this step's values in LDS; ask for the next keys; score the keys
+//   meet:  this step's values are in LDS, and everyone has read the keys. A wave
+//          says so and goes on to its softmax, which needs neither, then waits
+//          put the next keys in LDS; ask for the next values; add up the values
+// What the compiler did not reach: 240 vector registers rather than 254, so three
+// blocks share a workgroup processor and not two; most of the conversions two at
+// a time; and loads that overlap the matrix instructions.
+//   v0-127    O: 16 rows of 16 dimensions, 8 registers each
+//   v128-191  Q: 16 operands of 16 dimensions
+//   v192-207  the scores of 32 keys, then rows of values out of LDS
+//   v208-215  the step's weights P as halves; before that scratch
+//   v216-227  a block on its way from the cache: scales and words
+//   v228-230  scratch
+//   s40-55    this step's entries (block, tokens that see it); s56-71 the next
+//   s72-75    the entries' lane masks; s76, s77 whether the wave sees each half
+//   s82-88    the block this wave brings, entries left, whether a step follows
+//   s89-96    constants
+// Operands [koff] to [vrd] are byte addresses that stay the same: where a lane
+// reads in a block of the cache, writes in LDS and reads in LDS.
+#define ZINC_QSA_LOOP \
+    /* Two signed bytes of a word as two halves of value 1 + b / 2^k, subnormal F16 and all: FMAs below take the 1 away */ \
+    ".macro ZQA_EVEN e, w\n" \
+    "  v_bfi_b32 v[\\e], v[\\w], s89, s90\n" \
+    "  v_lshrrev_b32_e32 v[\\w], 8, v[\\w]\n" \
+    ".endm\n" \
+    ".macro ZQA_ODD w\n" \
+    "  v_bfi_b32 v[\\w], v[\\w], s89, s90\n" \
+    ".endm\n" \
+    ".macro ZQA_MIX part, d, x, hi, s, b\n" \
+    "  .if \\hi\n" \
+    "    v_fma_mix\\part\\()_f16 v[\\d], v[\\x], v[\\s], v[\\b] op_sel:[1,0,0] op_sel_hi:[1,0,0]\n" \
+    "  .else\n" \
+    "    v_fma_mix\\part\\()_f16 v[\\d], v[\\x], v[\\s], v[\\b] op_sel_hi:[1,0,0]\n" \
+    "  .endif\n" \
+    ".endm\n" \
+    ".macro ZQA_STAGE_K r\n" \
+    "  v_mul_f32_e32 v229, s92, v216\n" \
+    "  v_mul_f32_e32 v216, s91, v216\n" \
+    "  .irp h, 0, 4\n" \
+    "    .irp i, 0, 1, 2, 3\n" \
+    "      ZQA_EVEN 225+\\i, 217+\\h+\\i\n" \
+    "    .endr\n" \
+    "    .irp i, 0, 1, 2, 3\n" \
+    "      ZQA_ODD 217+\\h+\\i\n" \
+    "    .endr\n" \
+    "    .irp i, 0, 1, 2, 3\n" \
+    "      ZQA_MIX lo, \\r+2*\\i, 225+\\i, 0, 216, 229\n" \
+    "      ZQA_MIX lo, \\r+1+2*\\i, 225+\\i, 1, 216, 229\n" \
+    "    .endr\n" \
+    "    .irp i, 0, 1, 2, 3\n" \
+    "      ZQA_MIX hi, \\r+2*\\i, 217+\\h+\\i, 0, 216, 229\n" \
+    "      ZQA_MIX hi, \\r+1+2*\\i, 217+\\h+\\i, 1, 216, 229\n" \
+    "    .endr\n" \
+    "    ds_store_b128 %[kdst], v[\\r:\\r+3] offset:8*\\h\n" \
+    "    ds_store_b128 %[kdst], v[\\r+4:\\r+7] offset:8*\\h+16\n" \
+    "  .endr\n" \
+    ".endm\n" \
+    ".macro ZQA_ROW part, d, x, step, hi\n" \
+    "  .ifc \\part, lo\n" \
+    "    ZQA_MIX lo, \\d, \\x, \\hi, 224, 213\n" \
+    "    ZQA_MIX lo, \\d+1, \\x+2*\\step, \\hi, 226, 215\n" \
+    "  .else\n" \
+    "    ZQA_MIX hi, \\d, \\x+\\step, \\hi, 225, 212\n" \
+    "    ZQA_MIX hi, \\d+1, \\x+3*\\step, \\hi, 227, 214\n" \
+    "  .endif\n" \
+    ".endm\n" \
+    ".macro ZQA_STAGE_V\n" \
+    "  .irp j, 0, 1, 2, 3\n" \
+    "    v_mul_f32_e32 v[212+(\\j^1)], s92, v[224+\\j]\n" \
+    "    v_mul_f32_e32 v[224+\\j], s91, v[224+\\j]\n" \
+    "  .endr\n" \
+    "  .irp w, 0, 1\n" \
+    "    .irp j, 0, 1, 2, 3\n" \
+    "      ZQA_EVEN 208+\\j, 216+2*\\j+\\w\n" \
+    "    .endr\n" \
+    "    .irp j, 0, 1, 2, 3\n" \
+    "      ZQA_ODD 216+2*\\j+\\w\n" \
+    "    .endr\n" \
+    "    .irp p, lo, hi\n" \
+    "      ZQA_ROW \\p, 192+8*\\w, 208, 1, 0\n" \
+    "      ZQA_ROW \\p, 194+8*\\w, 216+\\w, 2, 0\n" \
+    "      ZQA_ROW \\p, 196+8*\\w, 208, 1, 1\n" \
+    "      ZQA_ROW \\p, 198+8*\\w, 216+\\w, 2, 1\n" \
+    "    .endr\n" \
+    "    ds_store_2addr_b64 %[vdst], v[192+8*\\w:193+8*\\w], v[194+8*\\w:195+8*\\w] offset0:8*\\w offset1:8*\\w+2\n" \
+    "    ds_store_2addr_b64 %[vdst], v[196+8*\\w:197+8*\\w], v[198+8*\\w:199+8*\\w] offset0:8*\\w+4 offset1:8*\\w+6\n" \
+    "  .endr\n" \
+    ".endm\n" \
+    ".macro ZQA_NEXT\n" \
+    "  s_wait_kmcnt 0x0\n" \
+    "  s_cmp_ge_i32 s84, 8\n" \
+    "  s_cbranch_scc1 .Lzqa_full\\@_%=\n" \
+    "  .irp i, 1, 2, 3, 4, 5, 6, 7\n" \
+    "    s_cmp_gt_i32 s84, \\i\n" \
+    "    s_cselect_b64 s[56+2*\\i:57+2*\\i], s[56+2*\\i:57+2*\\i], 0\n" \
+    "  .endr\n" \
+    ".Lzqa_full\\@_%=:\n" \
+    "  s_movrels_b32 s85, s56\n" \
+    "  s_mul_i32 s82, s85, 2304\n" \
+    ".endm\n" \
+    ".macro ZQA_ASK_K\n" \
+    "  s_add_nc_u64 s[78:79], %[k], s[82:83]\n" \
+    "  s_clause 0x2\n" \
+    "  global_load_b32 v216, %[koff], s[78:79]\n" \
+    "  global_load_b128 v[217:220], %[koff], s[78:79] offset:4\n" \
+    "  global_load_b128 v[221:224], %[koff], s[78:79] offset:20\n" \
+    ".endm\n" \
+    ".macro ZQA_ASK_V\n" \
+    "  s_add_nc_u64 s[80:81], %[v], s[82:83]\n" \
+    "  s_mov_b32 s88, s85\n" \
+    "  s_clause 0x7\n" \
+    "  .irp j, 0, 1, 2, 3\n" \
+    "    global_load_b64 v[216+2*\\j:217+2*\\j], %[vboff], s[80:81] offset:576*\\j\n" \
+    "    global_load_b32 v[224+\\j], %[vsoff], s[80:81] offset:576*\\j\n" \
+    "  .endr\n" \
+    ".endm\n" \
+    ".macro ZQA_MEET\n" \
+    "  s_wait_dscnt 0x0\n" \
+    "  s_barrier_signal -1\n" \
+    "  s_barrier_wait -1\n" \
+    ".endm\n" \
+    ".macro ZQA_KAT n, a, b\n" \
+    "  .if \\a && \\b\n" \
+    "    .set zqh, (\\n)&1\n" \
+    "    .set zqs, (\\n)>>1\n" \
+    "  .else\n" \
+    "    .set zqh, \\b\n" \
+    "    .set zqs, \\n\n" \
+    "  .endif\n" \
+    "  .set zqx, 208+4*((\\n)%%3)+10*(((\\n)%%3)/2)\n" \
+    ".endm\n" \
+    ".macro ZQA_KLOAD a, b\n" \
+    "  ZQA_KAT zqp, \\a, \\b\n" \
+    "  ds_load_b128 v[zqx:zqx+3], %[krd] offset:32*zqs+8448*zqh\n" \
+    "  .set zqp, zqp+1\n" \
+    ".endm\n" \
+    ".macro ZQA_KEYS a, b\n" \
+    "  .set zqp, 0\n" \
+    "  .set zqd, 0\n" \
+    "  .rept 3\n" \
+    "    ZQA_KLOAD \\a, \\b\n" \
+    "  .endr\n" \
+    "  .rept 16*(\\a+\\b)\n" \
+    "    s_wait_dscnt zqp-zqd-1\n" \
+    "    ZQA_KAT zqd, \\a, \\b\n" \
+    "    .if zqs == 0\n" \
+    "      v_wmma_f32_16x16x16_f16 v[192+8*zqh:199+8*zqh], v[zqx:zqx+3], v[128:131], 0\n" \
+    "    .else\n" \
+    "      v_wmma_f32_16x16x16_f16 v[192+8*zqh:199+8*zqh], v[zqx:zqx+3], v[128+4*zqs:131+4*zqs], v[192+8*zqh:199+8*zqh]\n" \
+    "    .endif\n" \
+    "    .set zqd, zqd+1\n" \
+    "    .if zqp < 16*(\\a+\\b)\n" \
+    "      ZQA_KLOAD \\a, \\b\n" \
+    "    .endif\n" \
+    "  .endr\n" \
+    ".endm\n" \
+    ".macro ZQA_VLOAD first\n" \
+    "  .set zqx, 192+4*((zqp+2)&3)\n" \
+    "  ds_load_b128 v[zqx:zqx+3], %[vrd] offset:272*(zqp&15)+8704*(\\first+(zqp>>4))\n" \
+    "  .set zqp, zqp+1\n" \
+    ".endm\n" \
+    ".macro ZQA_VALUES first, n\n" \
+    "  .set zqp, 0\n" \
+    "  .set zqd, 0\n" \
+    "  ZQA_VLOAD \\first\n" \
+    "  ZQA_VLOAD \\first\n" \
+    "  .irp i, 194, 195, 196, 197, 198\n" \
+    "    v_add_f32_e32 v192, v[\\i], v192\n" \
+    "    s_delay_alu instid0(VALU_DEP_1)\n" \
+    "  .endr\n" \
+    "  v_add_f32_e32 %[l], v199, v192\n" \
+    "  ZQA_VLOAD \\first\n" \
+    "  ZQA_VLOAD \\first\n" \
+    "  .rept \\n\n" \
+    "    s_wait_dscnt zqp-zqd-1\n" \
+    "    .set zqx, 192+4*((zqd+2)&3)\n" \
+    "    .set zqr, 8*(zqd&15)\n" \
+    "    .set zqh, \\first+(zqd>>4)\n" \
+    "    v_wmma_f32_16x16x16_f16 v[zqr:zqr+7], v[zqx:zqx+3], v[208+4*zqh:211+4*zqh], v[zqr:zqr+7]\n" \
+    "    .set zqd, zqd+1\n" \
+    "    .if zqp < \\n\n" \
+    "      ZQA_VLOAD \\first\n" \
+    "    .endif\n" \
+    "  .endr\n" \
+    ".endm\n" \
+    ".macro ZQA_AFTER p, e\n" \
+    "  v_mov_b32_e32 v229, s[40+2*(\\e)]\n" \
+    "  v_cndmask_b32_e64 v229, v229, s[44+2*(\\e)], s96\n" \
+    "  v_lshlrev_b32_e32 v229, 2, v229\n" \
+    "  v_sub_nc_u32_e32 v229, v228, v229\n" \
+    "  .irp i, 0, 1, 2, 3\n" \
+    "    v_cmp_gt_i32_e32 vcc_lo, \\i, v229\n" \
+    "    s_wait_alu depctr_va_vcc(0)\n" \
+    "    v_cndmask_b32_e32 v[192+4*\\p+\\i], v[192+4*\\p+\\i], v230, vcc_lo\n" \
+    "  .endr\n" \
+    ".endm\n" \
+    "s_mov_b32 m0, %[wave2]\n" \
+    "s_mov_b32 s83, 0\n" \
+    "s_mov_b32 s84, %[count]\n" \
+    "s_mov_b32 s89, 0x007f007f\n" \
+    "s_mov_b32 s90, 0x00800080\n" \
+    "s_mov_b32 s91, 0x4b800000\n" /* 2^24 */ \
+    "s_mov_b32 s92, 0xc3000000\n" /* -128 */ \
+    "s_mov_b32 s93, 0x3db8aa3b\n" /* log2(e) / 16 */ \
+    "s_mov_b32 s94, 0x76543210\n" \
+    "s_mov_b32 s95, 0xfedcba98\n" \
+    "s_mov_b32 s96, 0xffff0000\n" /* lanes 16-31 */ \
+    ".set zqx, 0\n" \
+    ".rept 64\n" \
+    "  v_dual_mov_b32 v[zqx], 0 :: v_dual_mov_b32 v[zqx+1], 0\n" \
+    "  .set zqx, zqx+2\n" \
+    ".endr\n" \
+    "v_mov_b32_e32 %[m], 0xff7fc99e\n" /* finite: a hidden key's -inf then weighs 0 even before a token's first key */ \
+    "v_mov_b32_e32 %[l], 0\n" \
+    "s_cmp_eq_u32 s84, 0\n" \
+    "s_cbranch_scc1 .Lzqa_out_%=\n" \
+    "s_load_b512 s[56:71], %[list], 0x0\n" \
+    "ZQA_NEXT\n" \
+    "s_wait_alu depctr_sa_sdst(0)\n" \
+    "ZQA_ASK_K\n" \
+    "s_wait_loadcnt 0x0\n" \
+    "ZQA_STAGE_K 208\n" \
+    "ZQA_ASK_V\n" \
+    ".p2align 6\n" \
+    ".Lzqa_step_%=:\n" \
+    "  .irp i, 0, 2, 4, 6, 8, 10, 12, 14\n" \
+    "    s_mov_b64 s[40+\\i:41+\\i], s[56+\\i:57+\\i]\n" \
+    "  .endr\n" \
+    "  s_add_nc_u64 %[list], %[list], 64\n" \
+    "  s_add_co_i32 s84, s84, -8\n" \
+    "  s_wait_alu depctr_sa_sdst(0)\n" \
+    "  s_cmp_gt_i32 s84, 0\n" \
+    "  s_cselect_b32 s86, 1, 0\n" \
+    "  s_cbranch_scc0 .Lzqa_a_%=\n" \
+    "  s_load_b512 s[56:71], %[list], 0x0\n" \
+    ".Lzqa_a_%=:\n" \
+    "  ZQA_MEET\n" /* this step's keys are in LDS, and the last step's values are read */ \
+    "  s_wait_loadcnt 0x0\n" \
+    "  s_lshl_b32 s87, s88, 2\n" \
+    "  s_add_co_i32 s87, s87, 3\n" \
+    "  .irp j, 3, 2, 1, 0\n" /* a position the prompt has not reached holds no value: it counts as 0 */ \
+    "    s_cmp_gt_u32 s87, %[last]\n" \
+    "    s_cbranch_scc0 .Lzqa_b_%=\n" \
+    "    v_mov_b32_e32 v[224+\\j], 0\n" \
+    "    s_add_co_i32 s87, s87, -1\n" \
+    "  .endr\n" \
+    ".Lzqa_b_%=:\n" \
+    "  ZQA_STAGE_V\n" \
+    "  s_cmp_eq_u32 s86, 0\n" \
+    "  s_cbranch_scc1 .Lzqa_c_%=\n" \
+    "  ZQA_NEXT\n" \
+    "  ZQA_ASK_K\n" \
+    ".Lzqa_c_%=:\n" \
+    "  s_pack_ll_b32_b16 s72, s41, s45\n" /* who sees which entry: a lane mask for every two */ \
+    "  s_pack_ll_b32_b16 s73, s43, s47\n" \
+    "  s_pack_ll_b32_b16 s74, s49, s53\n" \
+    "  s_pack_ll_b32_b16 s75, s51, s55\n" \
+    "  .irp r, 72, 73, 74, 75\n" \
+    "    s_lshr_b32 s[\\r], s[\\r], %[wave2]\n" \
+    "    s_and_b32 s[\\r], s[\\r], 0x00030003\n" \
+    "    s_mul_i32 s[\\r], s[\\r], 0x5555\n" \
+    "  .endr\n" \
+    "  s_or_b32 s76, s72, s73\n" \
+    "  s_or_b32 s77, s74, s75\n" \
+    "  s_cmp_eq_u32 s76, 0\n" \
+    "  s_cbranch_scc1 .Lzqa_d_%=\n" \
+    "  s_cmp_eq_u32 s77, 0\n" \
+    "  s_cbranch_scc1 .Lzqa_e_%=\n" \
+    "  ZQA_KEYS 1, 1\n" \
+    "  s_branch .Lzqa_f_%=\n" \
+    ".Lzqa_e_%=:\n" \
+    "  ZQA_KEYS 1, 0\n" \
+    "  s_branch .Lzqa_f_%=\n" \
+    ".Lzqa_d_%=:\n" \
+    "  s_cmp_eq_u32 s77, 0\n" \
+    "  s_cbranch_scc1 .Lzqa_f_%=\n" \
+    "  ZQA_KEYS 0, 1\n" \
+    ".Lzqa_f_%=:\n" \
+    "  s_wait_dscnt 0x0\n" \
+    "  s_barrier_signal -1\n" /* this wave's values are in LDS, and it has read its keys: the softmax needs neither */ \
+    "  s_or_b32 s87, s76, s77\n" \
+    "  s_cbranch_scc0 .Lzqa_j_%=\n" \
+    "  .irp p, 0, 1, 2, 3\n" \
+    "    s_mov_b32 vcc_lo, s[72+\\p]\n" \
+    "    s_wait_alu depctr_sa_sdst(0)\n" \
+    "    v_dual_cndmask_b32 v[192+4*\\p], 0xff800000, v[192+4*\\p] :: v_dual_cndmask_b32 v[193+4*\\p], 0xff800000, v[193+4*\\p]\n" \
+    "    v_dual_cndmask_b32 v[194+4*\\p], 0xff800000, v[194+4*\\p] :: v_dual_cndmask_b32 v[195+4*\\p], 0xff800000, v[195+4*\\p]\n" \
+    "  .endr\n" \
+    "  s_mov_b32 s87, s40\n" /* keys after the token: only in the tokens' own blocks, the last ones they see */ \
+    "  .irp i, 42, 44, 46, 48, 50, 52, 54\n" \
+    "    s_max_u32 s87, s87, s[\\i]\n" \
+    "  .endr\n" \
+    "  s_cmp_ge_u32 s87, %[own]\n" \
+    "  s_cbranch_scc0 .Lzqa_i_%=\n" \
+    "  s_mov_b32 vcc_lo, 0xaaaaaaaa\n" \
+    "  v_mov_b32_e32 v230, 0xff800000\n" \
+    "  v_mov_b32_e32 v229, 0\n" \
+    "  s_wait_alu depctr_sa_sdst(0)\n" \
+    "  v_add_co_ci_u32_e32 v228, vcc_lo, %[pos], v229, vcc_lo\n" \
+    "  ZQA_AFTER 0, 0\n" \
+    "  ZQA_AFTER 1, 1\n" \
+    "  ZQA_AFTER 2, 4\n" \
+    "  ZQA_AFTER 3, 5\n" \
+    ".Lzqa_i_%=:\n" \
+    "  v_max3_num_f32 v208, v192, v193, v194\n" \
+    "  v_max3_num_f32 v209, v195, v196, v197\n" \
+    "  v_max3_num_f32 v210, v198, v199, v200\n" \
+    "  v_max3_num_f32 v211, v201, v202, v203\n" \
+    "  v_max3_num_f32 v212, v204, v205, v206\n" \
+    "  s_delay_alu instid0(VALU_DEP_4)\n" \
+    "  v_max3_num_f32 v208, v208, v209, v207\n" \
+    "  s_delay_alu instid0(VALU_DEP_2)\n" \
+    "  v_max3_num_f32 v210, v210, v211, v212\n" \
+    "  s_delay_alu instid0(VALU_DEP_1)\n" \
+    "  v_max_num_f32_e32 v208, v208, v210\n" \
+    "  s_delay_alu instid0(VALU_DEP_1)\n" \
+    "  v_permlanex16_b32 v229, v208, s94, s95\n" /* the half's other eight keys */ \
+    "  s_delay_alu instid0(VALU_DEP_1)\n" \
+    "  v_max3_num_f32 v228, %[m], v208, v229\n" \
+    "  s_delay_alu instid0(VALU_DEP_1)\n" \
+    "  v_sub_f32_e32 v230, %[m], v228\n" \
+    "  v_mov_b32_e32 %[m], v228\n" \
+    "  v_mov_b32_e32 v229, v228\n" /* the sources of a pair lie in different banks */ \
+    "  .irp i, 192, 194, 196, 198, 200, 202, 204, 206\n" \
+    "    v_dual_sub_f32 v[\\i], v[\\i], v228 :: v_dual_sub_f32 v[\\i+1], v[\\i+1], v229\n" \
+    "  .endr\n" \
+    "  v_mul_f32_e32 v230, s93, v230\n" \
+    "  .irp i, 192, 194, 196, 198, 200, 202, 204, 206\n" \
+    "    v_dual_mul_f32 v[\\i], s93, v[\\i] :: v_dual_mul_f32 v[\\i+1], s93, v[\\i+1]\n" \
+    "  .endr\n" \
+    "  v_exp_f32_e32 v230, v230\n" \
+    "  .irp i, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207\n" \
+    "    v_exp_f32_e32 v[\\i], v[\\i]\n" \
+    "  .endr\n" \
+    "  .irp i, 0, 1, 2, 3, 4, 5, 6, 7\n" \
+    "    v_fma_mixlo_f16 v[208+\\i], v[192+2*\\i], 1.0, 0\n" \
+    "  .endr\n" \
+    "  .irp i, 0, 1, 2, 3, 4, 5, 6, 7\n" \
+    "    v_fma_mixhi_f16 v[208+\\i], v[193+2*\\i], 1.0, 0\n" \
+    "  .endr\n" \
+    "  .irp i, 192, 194, 196, 198\n" \
+    "    v_dual_add_f32 v[\\i], v[\\i], v[\\i+8] :: v_dual_add_f32 v[\\i+1], v[\\i+1], v[\\i+9]\n" \
+    "  .endr\n" \
+    "  v_mov_b32_e32 v229, v230\n" \
+    "  v_cmp_neq_f32_e32 vcc_lo, 1.0, v230\n" \
+    "  v_fmac_f32_e32 v192, %[l], v230\n" \
+    "  s_delay_alu instid0(VALU_DEP_1)\n" \
+    "  v_add_f32_e32 v192, v193, v192\n" \
+    "  s_wait_alu depctr_va_vcc(0)\n" \
+    "  s_cbranch_vccz .Lzqa_j_%=\n" \
+    "  .set zqx, 0\n" \
+    "  .rept 64\n" \
+    "    v_dual_mul_f32 v[zqx], v230, v[zqx] :: v_dual_mul_f32 v[zqx+1], v229, v[zqx+1]\n" \
+    "    .set zqx, zqx+2\n" \
+    "  .endr\n" \
+    ".Lzqa_j_%=:\n" \
+    "  s_barrier_wait -1\n" \
+    "  s_cmp_eq_u32 s86, 0\n" \
+    "  s_cbranch_scc1 .Lzqa_g_%=\n" \
+    "  s_wait_loadcnt 0x0\n" \
+    "  ZQA_STAGE_K 200\n" \
+    "  ZQA_ASK_V\n" \
+    ".Lzqa_g_%=:\n" \
+    "  s_or_b32 s87, s76, s77\n" \
+    "  s_cbranch_scc0 .Lzqa_h_%=\n" \
+    "  s_cmp_eq_u32 s76, 0\n" \
+    "  s_cbranch_scc1 .Lzqa_k_%=\n" \
+    "  s_cmp_eq_u32 s77, 0\n" \
+    "  s_cbranch_scc1 .Lzqa_l_%=\n" \
+    "  ZQA_VALUES 0, 32\n" \
+    "  s_branch .Lzqa_h_%=\n" \
+    ".Lzqa_l_%=:\n" \
+    "  ZQA_VALUES 0, 16\n" \
+    "  s_branch .Lzqa_h_%=\n" \
+    ".Lzqa_k_%=:\n" \
+    "  ZQA_VALUES 1, 16\n" \
+    ".Lzqa_h_%=:\n" \
+    "  s_cmp_lg_u32 s86, 0\n" \
+    "  s_cbranch_scc1 .Lzqa_step_%=\n" \
+    ".Lzqa_out_%=:\n" \
+    ".irp m, EVEN, ODD, MIX, STAGE_K, ROW, STAGE_V, NEXT, ASK_K, ASK_V, MEET, KAT, KLOAD, KEYS, VLOAD, VALUES, AFTER\n" \
+    "  .purgem ZQA_\\m\n" \
+    ".endr\n"
+
+#define ZQA_S10(a) "s" #a "0", "s" #a "1", "s" #a "2", "s" #a "3", "s" #a "4", "s" #a "5", "s" #a "6", "s" #a "7", "s" #a "8", "s" #a "9"
+#define ZQA_V10(a) "v" #a "0", "v" #a "1", "v" #a "2", "v" #a "3", "v" #a "4", "v" #a "5", "v" #a "6", "v" #a "7", "v" #a "8", "v" #a "9"
+typedef _Float16 zinc_qsa_h64 __attribute__((ext_vector_type(64)));
+typedef float zinc_qsa_f32 __attribute__((ext_vector_type(32)));
+
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_num_vgpr(240))) void qwen4_qsa_attention_fused_q8kv(
+    const float* __restrict__ qfull, const float* __restrict__ wq, const float2* __restrict__ turn,
+    const ZincKvQ8* __restrict__ k, const ZincKvQ8* __restrict__ v,
+    const unsigned* __restrict__ list, const unsigned* __restrict__ counts, const float* __restrict__ sinks,
+    half* __restrict__ out, QsaAttnFusedPush push) {
+#if __HIP_DEVICE_COMPILE__ // the host pass knows no AMDGPU registers
+#pragma clang fp contract(off)
+    const QsaAttnPush pc = push.a;
+    __shared__ __attribute__((aligned(16))) char lds[32u * 528u + 64u * 272u];
+    const unsigned k_lds = (unsigned)(size_t)(__attribute__((address_space(3))) char*)lds, v_lds = k_lds + 32u * 528u;
+    const unsigned kvh = blockIdx.x, tile = blockIdx.y;
+    const unsigned wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5), first = tile * 16u + wave * 2u;
+    zinc_qsa_h64 q0, q1;
+    zinc_qsa_f32 o0, o1, o2, o3;
+    float m16, l; // 16 times the largest score so far (the scale 1 / 16 comes in the exponentials), and half of the weights' sum
+    {
+        // Lane c + 16 h has column c, token c % 2 of head c / 2, and of each 16
+        // dimensions the eight from 8 h.
+        const unsigned lane = threadIdx.x & 31u, c = lane & 15u, h = lane >> 4, t = first + (c & 1u);
+        const bool tv = t < pc.T;
+        const unsigned tr = tv ? t : 0u, row = (tr * pc.heads + kvh * 8u + (c >> 1)) * 2048u + 32u * h;
+        float x[128];
+#pragma unroll
+        for (unsigned s = 0; s < 16u; ++s) {
+            const char* p = (const char*)qfull + (size_t)row + 64u * s;
+            const float4 a = *(const float4*)p, b = *(const float4*)(p + 16u);
+            x[8u * s] = a.x; x[8u * s + 1u] = a.y; x[8u * s + 2u] = a.z; x[8u * s + 3u] = a.w;
+            x[8u * s + 4u] = b.x; x[8u * s + 5u] = b.y; x[8u * s + 6u] = b.z; x[8u * s + 7u] = b.w;
+        }
+        // The sum of squares, added up in zinc_block_reduce_sum's order: within
+        // 32 dimensions those 16, 8, 4, 2 and 1 apart, then the eight sums.
+        float g[8];
+#pragma unroll
+        for (unsigned j = 0; j < 8u; ++j) {
+            float b[8];
+#pragma unroll
+            for (unsigned i = 0; i < 8u; ++i) {
+                const float u = x[16u * j + i], w = x[16u * j + 8u + i], uu = u * u, ww = w * w, s = uu + ww;
+                const int bits = __builtin_bit_cast(int, s);
+                b[i] = s + __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(bits, bits, 0x76543210, 0xfedcba98, false, false));
+            }
+            const float b0 = b[0] + b[4], b1 = b[1] + b[5], b2 = b[2] + b[6], b3 = b[3] + b[7];
+            const float d0 = b0 + b2, d1 = b1 + b3;
+            g[j] = d0 + d1;
+        }
+        const float g0 = g[0] + g[4], g1 = g[1] + g[5], g2 = g[2] + g[6], g3 = g[3] + g[7];
+        const float e0 = g0 + g2, e1 = g1 + g3, ss = e0 + e1;
+        const float rinv = rsqrtf(ss * 0.00390625f + push.eps);
+        // The norm, dimensions 0-31 turned with 32-63, and the F16 rounding of
+        // what the separate launches store as F32. A quarter at a time, for the
+        // registers' sake.
+        const char* wr = (const char*)wq + 32u * h;
+        const char* tt = (const char*)turn + (size_t)(tr * 256u) + 64u * h;
+#pragma unroll
+        for (unsigned part = 0; part < 4u; ++part) {
+#pragma unroll
+            for (unsigned s = 4u * part; s < 4u * part + 4u; ++s) {
+                const float4 a = *(const float4*)(wr + 64u * s), b = *(const float4*)(wr + 64u * s + 16u);
+                const float w[8] = { a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w };
+#pragma unroll
+                for (unsigned i = 0; i < 8u; ++i) {
+                    const float n = x[8u * s + i] * rinv;
+                    x[8u * s + i] = w[i] * n;
+                }
+            }
+            if (part == 0u) {
+#pragma unroll
+                for (unsigned j = 0; j < 8u; ++j) {
+                    const float4 cs = *(const float4*)(tt + 128u * (j >> 2) + 16u * (j & 3u));
+                    const float co[2] = { cs.x, cs.z }, si[2] = { cs.y, cs.w };
+#pragma unroll
+                    for (unsigned i = 0; i < 2u; ++i) {
+                        const float a = x[2u * j + i], b = x[2u * j + i + 16u], bs = b * si[i], as = a * si[i];
+                        x[2u * j + i] = __builtin_fmaf(a, co[i], -bs);
+                        x[2u * j + i + 16u] = __builtin_fmaf(b, co[i], as);
+                    }
+                }
+            }
+#pragma unroll
+            for (unsigned i = 32u * part; i < 32u * part + 32u; ++i) {
+                float s = tv ? x[i] : 0.0f;
+                asm volatile("" : "+v"(s)); // rounded to F32 first (see zinc_f32_stored_to_f16)
+                if (i < 64u) q0[i] = (_Float16)s; else q1[i - 64u] = (_Float16)s;
+            }
+            if (part == 1u) asm volatile("" : "+{v[128:159]}"(q0) :: "memory"); else asm volatile("" ::: "memory");
+        }
+        const unsigned v_block = kvh * 288u + (lane >> 2) * 36u;
+        const uint2* entries = (const uint2*)list + (size_t)tile * pc.stride;
+        // readfirstlane: a count the compiler takes for a lane's own would come in a vector register.
+        asm volatile(ZINC_QSA_LOOP
+            : "=&{v[0:31]}"(o0), "=&{v[32:63]}"(o1), "=&{v[64:95]}"(o2), "=&{v[96:127]}"(o3), [m] "=&{v238}"(m16), [l] "=&{v239}"(l), [list] "+&s"(entries)
+            : "{v[128:159]}"(q0), "{v[160:191]}"(q1), [k] "s"(k), [v] "s"(v), [count] "s"(__builtin_amdgcn_readfirstlane(counts[tile])), [wave2] "s"(2u * wave),
+              [last] "s"(pc.base + pc.T - 1u), [own] "s"((pc.base + first) >> 2), [pos] "s"(pc.base + first),
+              [koff] "{v231}"((lane >> 3) * 576u + kvh * 288u + (lane & 7u) * 36u), [vsoff] "{v232}"(v_block), [vboff] "{v233}"(v_block + 4u + 8u * (lane & 3u)),
+              [kdst] "{v234}"(k_lds + (wave * 4u + (lane >> 3)) * 528u + (lane & 7u) * 64u),
+              [vdst] "{v235}"(v_lds + ((wave >> 1) * 16u + (lane >> 1)) * 272u + (lane & 1u) * 128u + (wave & 1u) * 8u),
+              [krd] "{v236}"(k_lds + c * 528u + 16u * h), [vrd] "{v237}"(v_lds + h * 16u * 272u + c * 16u)
+            : "memory", "scc", "vcc", "m0", ZQA_S10(4), ZQA_S10(5), ZQA_S10(6), ZQA_S10(7), ZQA_S10(8), "s90", "s91", "s92", "s93", "s94", "s95", "s96",
+              "v192", "v193", "v194", "v195", "v196", "v197", "v198", "v199", ZQA_V10(20), ZQA_V10(21), ZQA_V10(22), "v230");
+    }
+    // Asked for again: the loop leaves no register for what the lanes knew.
+    unsigned lane;
+    asm volatile("v_mbcnt_lo_u32_b32 %0, -1, 0" : "=v"(lane));
+    const unsigned c = lane & 15u, h = lane >> 4, t = first + (c & 1u), head = kvh * 8u + (c >> 1);
+    if (t >= pc.T) return;
+    const float m = m16 * 0.0625f;
+    // Not the _sync form: its mask is every lane, and lanes past T have left.
+    float sum = l + __shfl_xor(l, 16);
+    float factor = 1.0f;
+    const float sink = sinks[pc.sink + head];
+    if (sink == sink) {
+#pragma clang fp contract(fast)
+        const float mm = fmaxf(m, sink);
+        factor = sum > 0.0f ? __expf(m - mm) : 0.0f;
+        sum = sum * factor + __expf(sink - mm);
+    }
+    factor = sum > 0.0f ? factor / sum : 0.0f;
+    const unsigned row = t * pc.heads + head;
+    const char* gates = (const char*)qfull + (size_t)(row * 2048u + 1024u + 32u * h);
+    _Float16* dst = (_Float16*)out + (size_t)(row * 256u + 8u * h);
+#pragma unroll
+    for (unsigned part = 0; part < 4u; ++part) {
+        const zinc_qsa_f32& o = part == 0u ? o0 : part == 1u ? o1 : part == 2u ? o2 : o3;
+        float gate[32];
+#pragma unroll
+        for (unsigned s = 0; s < 4u; ++s) {
+            const char* p = gates + 64u * (4u * part + s);
+            const float4 a = *(const float4*)p, b = *(const float4*)(p + 16u);
+            gate[8u * s] = a.x; gate[8u * s + 1u] = a.y; gate[8u * s + 2u] = a.z; gate[8u * s + 3u] = a.w;
+            gate[8u * s + 4u] = b.x; gate[8u * s + 5u] = b.y; gate[8u * s + 6u] = b.z; gate[8u * s + 7u] = b.w;
+        }
+        // Past 87.25 (ZINC_SHORT_MAX) the gate is 1; below -87.25 it is so
+        // small that the F16 product is a zero of the same sign either way.
+#pragma unroll
+        for (unsigned i = 0; i < 32u; ++i) gate[i] = zinc_gate_short(fminf(fmaxf(gate[i], -88.0f), 100.0f));
+#pragma unroll
+        for (unsigned s = 0; s < 4u; ++s) {
+            zinc_qsa_h8 y;
+#pragma unroll
+            for (unsigned i = 0; i < 8u; ++i) {
+                const float a = o[8u * s + i] * factor;
+                float p = a * gate[8u * s + i];
+                asm volatile("" : "+v"(p));
+                y[i] = (_Float16)p;
+            }
+            *(zinc_qsa_h8*)(dst + 16u * (4u * part + s)) = y;
+        }
+        asm volatile("" ::: "memory");
+    }
+#endif
+}
+#undef ZQA_S10
+#undef ZQA_V10
+#undef ZINC_QSA_LOOP
+#elif !defined(ZINC_INTEL)
+extern "C" __global__ void qwen4_attn_front_kv_q8() {}
+extern "C" __global__ void qwen4_qsa_attention_fused_q8kv() {}
+#endif
+
 #ifdef ZINC_INTEL
 // ---- zinc_intel_hgemm / zinc_intel_sgemm — BLAS stand-ins for Level Zero ----
 // The Intel backend has no vendor BLAS (oneMKL is outside ZINC's dependency

@@ -7069,8 +7069,8 @@ pub const ForwardCuda = struct {
             const reuse_q8_qkv = reuse_q8_qk and self.prefillUsesQ8(wv, d.kv_dim, T);
             self.gemmDispatchPrefillImpl(&cmd, wv, &b.norm, &b.v, d.kv_dim, d.n_embd, T, reuse_q8_qkv);
         }
-        self.endAct16Scope();
         if (self.q4_rows.len != 0) {
+            self.endAct16Scope();
             // Qwen4 slot rows: each row's front-end, QSA and attention are
             // decode's, at its own position on its own slot.
             std.debug.assert(!kv_only and T == self.q4_rows.len);
@@ -7096,8 +7096,10 @@ pub const ForwardCuda = struct {
             return;
         }
         // Qwen4 QSA: index these tokens' keys and select blocks for the
-        // tokens past the indexer budget.
+        // tokens past the indexer budget. The indexer's K and Q projections
+        // read the attention's input, so they are still in its act16 scope.
         const qsa = if (self.q4) |*state| state.qsaDispatch(self, &cmd, L, &b.norm, T, base_position, &self.inv_freq, d.rope_dim) else false;
+        self.endAct16Scope();
 
         // Effort 26 T0: batched attention inner — each of the per-token ops below
         // is collapsed into ONE launch over all T tokens (grid.y = T, or grid.x
@@ -7114,7 +7116,27 @@ pub const ForwardCuda = struct {
             self.use_mtp_fused_attn
         else
             self.q4 != null and envFlag("ZINC_PREFILL_FUSED_ATTN", true);
-        if (!kv_only and self.kv_format == .f32 and fused_rows and self.use_fused_attn_frontend) {
+        // A prompt chunk's sparse attention over the Q8 cache does the queries'
+        // part of that launch itself, and the gate and the F16 rounding of what
+        // the out projection reads (sparseAttentionFused, bit for bit the same).
+        const sparse_shape = qwen4_cuda.AttnShape{ .head_dim = d.head_dim, .n_head = d.n_head, .n_kv_head = d.n_kv_head, .scale_bits = 0, .sink_offset = L * d.n_head };
+        const attn_fused = !kv_only and fused_rows and self.kv_format == .q8 and self.use_fused_attn_frontend_q8 and T >= envU32("ZINC_QSA_SPARSE_ATTN_MIN_T", 16) and
+            self.q4 != null and self.q4.?.fusedAttentionTakes(sparse_shape, d.rope_dim, T, base_position) and self.projReadsAct16Only(wo, d.n_embd, d.q_dim, T);
+        if (attn_fused) {
+            self.q4.?.sparseAttentionFused(&cmd, .{
+                .q_gate = &b.qfull,
+                .k = &b.k,
+                .v = &b.v,
+                .q_norm = &wqn.gpu_buffer,
+                .k_norm = &wkn.gpu_buffer,
+                .inv_freq = &self.inv_freq,
+                .turn = &b.q, // no launch writes the queries out
+                .cache_k = &self.kv_k[L],
+                .cache_v = &self.kv_v[L],
+                .sinks = &self.sinks,
+                .out = &b.act_f16,
+            }, d.rms_eps, sparse_shape, T, base_position, qsa);
+        } else if (!kv_only and self.kv_format == .f32 and fused_rows and self.use_fused_attn_frontend) {
             const qkv = QwenQkvPush{
                 .head_dim = d.head_dim,
                 .eps = d.rms_eps,
@@ -7156,12 +7178,14 @@ pub const ForwardCuda = struct {
             return;
         }
         // Causal attention for all T queries (block (head, t), seq_len = t+1).
-        const attn = AttnBatchPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .T = T, .attn_scale_bits = 0, .sink_offset = L * d.n_head, .base_position = base_position };
-        const sparse_shape = qwen4_cuda.AttnShape{ .head_dim = d.head_dim, .n_head = d.n_head, .n_kv_head = d.n_kv_head, .scale_bits = attn.attn_scale_bits, .sink_offset = attn.sink_offset };
+        const attn = AttnBatchPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .T = T, .attn_scale_bits = sparse_shape.scale_bits, .sink_offset = sparse_shape.sink_offset, .base_position = base_position };
         // A verify's row attention also applies the attention gate
         // (verifyRowsAttention); ZINC_COMBINE_GATE=0 keeps sigmoid_mul's launch.
         var gated = false;
-        if (try self.verifyRowsAttention(&cmd, L, T, b, base_position, qsa, if (self.use_combine_gate) &b.attn_gate else null)) {
+        if (attn_fused) {
+            // Recorded above, gate and all, with its output in act_f16.
+            gated = true;
+        } else if (try self.verifyRowsAttention(&cmd, L, T, b, base_position, qsa, if (self.use_combine_gate) &b.attn_gate else null)) {
             // Decode's attention, one row per verified token.
             gated = self.use_combine_gate;
         } else if (self.q4 != null and T >= envU32("ZINC_QSA_SPARSE_ATTN_MIN_T", 16) and
@@ -7210,13 +7234,15 @@ pub const ForwardCuda = struct {
         } else {
             cmd.dispatch(&self.pipes.attention_causal_batched, .{ d.n_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &self.sinks, &b.attn_out }, &attn, @sizeOf(AttnBatchPush), (base_position + T) * 4);
         }
+        self.act16_ready = attn_fused;
         self.attentionLayerBatchedOut(&cmd, wo, T, b, gated);
         if (qsa and host_io.getenv("ZINC_QSA_DIAG") != null) self.qsaDiag(L, T, base_position);
     }
 
     /// The attention gate (unless the attention applied it: `gated`), the O
     /// projection into the residual stream and the block output for `T`
-    /// rows, then submit.
+    /// rows, then submit. With act16_ready the projection reads the gated
+    /// output from act_f16 instead of attn_out.
     fn attentionLayerBatchedOut(self: *ForwardCuda, cmd: *command.CudaCommand, wo: *const LoadedTensor, T: u32, b: *BatchScratch, gated: bool) void {
         const d = self.d;
         // Sigmoid attention gate, element-wise over all [T, q_dim].
@@ -7226,6 +7252,7 @@ pub const ForwardCuda = struct {
         }
         // O projection, folded into the residual stream.
         self.mixerOutPrefill(cmd, wo, &b.attn_out, b, d.q_dim, T);
+        self.act16_ready = false;
         self.blockOutputPrefill(cmd, T, b);
         self.submit(cmd.*);
     }
@@ -7463,8 +7490,9 @@ pub const ForwardCuda = struct {
         const gn_flags = self.gatedNormFlags(wnorm) | @as(u32, if (gn16) 4 else 0);
         // Then the convolution, the scan and the norm of a chunk run side by
         // side in one launch, bit for bit what the separate ones compute, with
-        // conv_out as the scratch of its rings. ZINC_SSM_PROMPT_FUSED=0 keeps
-        // the separate launches.
+        // conv_out as the scratch of its rings. sgpr_scan fixes every shape
+        // that the kernel has built in. ZINC_SSM_PROMPT_FUSED=0 keeps the
+        // separate launches.
         const prompt_fused = sgpr_scan and !ssm_profile and gn_flags & 6 == 6 and
             b.conv_out.size >= ssm_prompt_rows_bytes and envFlag("ZINC_SSM_PROMPT_FUSED", true);
         if (prompt_fused) {

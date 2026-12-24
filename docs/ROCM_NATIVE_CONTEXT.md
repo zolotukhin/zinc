@@ -405,7 +405,7 @@ attention, the QSA key-list forms of both, the BLAS path's F16 tile prepare
 attention, and the F16 staging that attention used to read
 (`ZINC_QSA_DIRECT_KV=0` still does). `tools/validate_rocm_q8kv_twins.c` runs
 each pair on one cache: the production writer's Q8 blocks, and for the F32
-kernel the values those blocks decode to. All 131 cases pass. Attention outputs
+kernel the values those blocks decode to. All 139 cases pass. Attention outputs
 are byte for byte the same in all 19 attention cases (decode, verify batches
 of 2 to 8 rows, split-key attention over up to 70,001 keys, QSA lists of up to
 8,195 keys) and agree with double-precision math. Of 277.9 million F16 copies,
@@ -423,7 +423,10 @@ eight of their cases. The plain kernel is also checked, at three tokens a case,
 against double-precision attention over exactly the keys each token selected:
 the worst error is 0.0011 × (1 + |exact value|). The own-block order's lists
 (below) hold the per-block list's entries, and its attention stays within
-0.00018 of the position-order result in those cases.
+0.00018 of the position-order result in those cases. The
+[prompt attention in two launches](#a-prompt-chunks-sparse-attention-in-two-launches)
+gives the separate launches' bytes in all eight of its cases (28 to 2,048 tokens,
+up to 266,240 positions), from the projections to the gated F16 output.
 
 Measured on the R9700 with the managed Q4_K_M GGUF and its MTP block loaded,
 one server slot, drafting off. Held after loading is with drafting at its
@@ -810,6 +813,77 @@ were made with the convolution, scan and norm still in separate launches:
 |  1,500 |          180.4 ms |          164.8 ms |          170.4 ms |                158.3 ms |  154.5 ms | -14.4% |
 |  4,000 |          458.5 ms |          416.9 ms |          428.5 ms |                395.0 ms |  386.5 ms | -15.7% |
 | 16,384 |          1,943 ms |          1,773 ms |          1,826 ms |                1,693 ms |  1,655 ms | -14.8% |
+
+### A prompt chunk's sparse attention in two launches
+
+Over the Q8 cache a prompt chunk's sparse attention took five launches: norm and
+rotate the queries and keys and write K and V, list the key blocks each tile of 16
+tokens needs, attend, apply the gate, and round the result to F16 for the out
+projection. The queries, the gates and the F32 results, 100 MB for 2,048 tokens,
+went through memory only to get from one launch to the next.
+
+`qwen4_qsa_attention_fused_q8kv` norms and rotates its own queries, keeps them in
+registers, and writes its results gated and in F16. In front of it only the K and V
+part of the first launch is left (`qwen4_attn_front_kv_q8`), with the tile lists
+beside it. The attention's loop is written in assembly:
+
+- Keys and values take turns. While a step's keys are multiplied, its values are on
+  their way from memory, and while the values are added up, the next step's keys
+  are.
+- A block's rows lie 528 and 272 bytes apart in LDS, so that the lanes of a load
+  or store use different banks.
+- A wave tells the others that it is done with a buffer, does work that needs
+  nothing from them, and only then waits for them.
+- As before, a wave skips the half steps that neither of its two tokens sees.
+
+One layer's attention for a 2,048-token chunk, from the norm to the F16 result, in
+traces of a 240,000-token prompt on the R9700:
+
+| Chunk at | Five launches |      Now |      |
+| -------: | ------------: | -------: | ---: |
+|        0 |      1,170 us |   473 us | -60% |
+|    2,048 |      2,165 us | 1,009 us | -53% |
+|   14,336 |      3,302 us | 1,741 us | -47% |
+|   61,440 |      4,356 us | 2,260 us | -48% |
+|  120,832 |      3,916 us | 2,042 us | -48% |
+|  237,568 |      5,313 us | 2,658 us | -50% |
+
+Every norm, softmax and sum adds up in the order it did, so the output is the same
+word for word. `ZINC_QSA_ATTN_FUSED=0` goes back to the separate launches. The F32
+cache, which contexts of up to 131,072 tokens use, still takes them, and so do
+fewer than 16 tokens at a time.
+
+Prefill over the Q8 cache, with the default server's F16 weight cache:
+
+| Prompt tokens |    Before |       Now |       |
+| ------------: | --------: | --------: | ----: |
+|           435 |   60.6 ms |   60.5 ms | -0.2% |
+|         1,000 |  102.6 ms |  102.7 ms | +0.1% |
+|         4,000 |    364 ms |    348 ms | -4.6% |
+|        16,384 |  1,571 ms |  1,480 ms | -5.8% |
+|       120,000 | 12,789 ms | 11,707 ms | -8.5% |
+|       240,000 | 26,406 ms | 23,982 ms | -9.2% |
+
+Whole requests to a default server (393,216 tokens of context, 128-token replies):
+
+| Prompt tokens |  Before |     Now |        |
+| ------------: | ------: | ------: | -----: |
+|           491 |  0.73 s |  0.73 s |   0.0% |
+|         4,191 |  1.16 s |  1.14 s |  -1.7% |
+|        27,315 |  3.61 s |  3.33 s |  -7.8% |
+|       131,793 | 15.56 s | 14.15 s |  -9.1% |
+|       361,935 | 44.57 s | 40.04 s | -10.2% |
+
+All logits and replies are the same, and so is the memory: 28.75 GiB held, 31.47 GiB
+at the peak. With the expert cache of a 16 GB card, 27,315 tokens take 3.83 s instead
+of 4.30 and 131,793 tokens 15.87 s instead of 17.45.
+
+Below 32,768 tokens QSA scores every key block for a group of tokens and then
+selects. How many tokens fit the 32 MiB score buffer at once was worked out for a
+full context: 85 at the default one. It now depends on the blocks the prompt has so
+far, which is a whole chunk up to 16,384 tokens. In a context just large enough for
+the prompt, where the old groups had 256 tokens, `ZINC_QSA_SCORE_ROUNDS=0` takes
+0.7% longer for 16,384 tokens and 0.4% for 4,000.
 
 ### MTP with the Q8 cache
 

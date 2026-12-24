@@ -25,6 +25,9 @@
 // in another order, and the skip kernel over them must stay within 4e-3 of
 // the plain kernel (its rounding changes with the order; the largest
 // difference is printed).
+// A prompt chunk runs qwen4_attn_front_kv_q8 and qwen4_qsa_attention_fused_q8kv
+// instead of qwen_norm_rope_qkv_q8, the skip kernel, sigmoid_mul and
+// f32_to_f16: the cache rows and the F16 outputs must be the same bytes.
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -44,6 +47,9 @@ typedef struct { unsigned hd, heads, kv_heads, rows, scale, sink, base, start, k
 typedef struct { unsigned blocks, kv_heads; } StagePush;
 typedef struct { unsigned T, base, kpool, n_top, words, stride, use_mask; } TileListPush;
 typedef struct { unsigned T, base, heads, kv_heads, stride, scale, sink; } QsaAttnPush;
+typedef struct { QsaAttnPush a; float eps; } QsaAttnFusedPush;
+typedef struct { unsigned head_dim; float eps; unsigned rope_dim, n_head, n_kv_head, position; } QkvQ8Push;
+typedef struct { float eps; unsigned position; } FrontKvPush;
 
 static CudaCtx *ctx;
 static char *src;
@@ -100,14 +106,18 @@ static CudaPipe *pipeline(const char *name) {
     if (!p) fail(name);
     return p;
 }
-static void run(CudaPipe *p, unsigned gx, unsigned gy, unsigned gz, CudaBuf **args, unsigned n,
-                const void *push, size_t push_size, unsigned shared) {
-    unsigned grid[] = {gx, gy, gz}, block[] = {256, 1, 1};
+static void run_threads(unsigned threads, CudaPipe *p, unsigned gx, unsigned gy, unsigned gz, CudaBuf **args, unsigned n,
+                        const void *push, size_t push_size, unsigned shared) {
+    unsigned grid[] = {gx, gy, gz}, block[] = {threads, 1, 1};
     CudaCmd *cmd = cuda_begin_command(ctx);
     if (!cmd) fail("command begin");
     cuda_dispatch(cmd, p, grid, block, args, n, push, push_size, shared);
     cuda_commit_and_wait(cmd);
     if (cuda_execution_failed(ctx)) fail("kernel launch");
+}
+static void run(CudaPipe *p, unsigned gx, unsigned gy, unsigned gz, CudaBuf **args, unsigned n,
+                const void *push, size_t push_size, unsigned shared) {
+    run_threads(256, p, gx, gy, gz, args, n, push, push_size, shared);
 }
 static float half_to_float(uint16_t h) {
     const unsigned sign = h >> 15, exponent = (h >> 10) & 31u, mantissa = h & 1023u;
@@ -660,6 +670,89 @@ static void qsa_variants(unsigned base, unsigned T, unsigned n_top, unsigned fil
     free(mask); free(q); free(a); free(b); free(la); free(lwb); free(ca); free(cwb);
 }
 
+// A prompt chunk from its Q, K and V projections to what the out projection
+// reads: the two launches of State.sparseAttentionFused against the four they
+// replace, `repeats` times (a missed wait would show only now and then). Both
+// sides keep a cache of their own, so that the chunk's own rows count too.
+static void qsa_fused(unsigned base, unsigned T, unsigned n_top, unsigned fill, unsigned use_mask, unsigned repeats) {
+    static CudaPipe *front, *skip, *gate_pipe, *to_f16, *list_pipe, *front_kv, *fused;
+    static CudaBuf *cache[2][2];
+    static unsigned char *side[2];
+    const size_t cache_bytes = (size_t)POSITIONS * STRIDE / 32 * sizeof(KvQ8);
+    if (!front) {
+        front = pipeline("qwen_norm_rope_qkv_q8");
+        skip = pipeline("qwen4_qsa_attention_q8kv_skip");
+        gate_pipe = pipeline("sigmoid_mul");
+        to_f16 = pipeline("f32_to_f16");
+        list_pipe = pipeline("qwen4_qsa_tile_list_quarters");
+        front_kv = pipeline("qwen4_attn_front_kv_q8");
+        fused = pipeline("qwen4_qsa_attention_fused_q8kv");
+        for (unsigned i = 0; i < 2; i++) {
+            cache[i][0] = upload(kq, cache_bytes);
+            cache[i][1] = upload(vq, cache_bytes);
+            side[i] = allocate(cache_bytes);
+        }
+    }
+    if (base + T > POSITIONS) fail("QSA case past the cache");
+    const unsigned tiles = ceil_div(T, 16), blocks = ceil_div(base + T, 4), words = ceil_div(blocks, 32), values = T * HEADS * HD;
+    unsigned *mask = allocate((size_t)T * words * 4);
+    for (size_t i = 0; i < (size_t)T * words; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        mask[i] = fill == 0 ? rng & (rng >> 3) : fill == 1 ? 0u : 0xFFFFFFFFu;
+    }
+    // Queries and gates; a token whose queries are 0, and gates far beyond the
+    // range that zinc_gate_short takes.
+    float *qg = allocate((size_t)values * 8), *kr = random_rows(T), *vr = random_rows(T), wq[HD], wk[HD], inv_freq[32];
+    for (size_t i = 0; i < (size_t)values * 2; i++) {
+        const unsigned t = (unsigned)(i / (2 * HEADS * HD)), is_gate = i / HD % 2;
+        qg[i] = random_value() * (is_gate ? 8.0f : 3.0f);
+        if (!is_gate && t == 1) qg[i] = 0.0f;
+        if (is_gate && i % 97 == 0) qg[i] = i % 5 ? copysignf(80.0f + 140.0f * fabsf(random_value()), qg[i]) : copysignf(0.0f, qg[i]);
+    }
+    for (unsigned i = 0; i < HD; i++) { wq[i] = 1.0f + 0.3f * random_value(); wk[i] = 1.0f + 0.3f * random_value(); }
+    for (unsigned i = 0; i < 32; i++) inv_freq[i] = (float)pow(1e6, -(double)i / 32);
+    // qwen_norm_rope_qkv_q8 turns the keys in place: it gets a copy.
+    CudaBuf *qb = upload(qg, (size_t)values * 8), *kb = upload(kr, (size_t)T * STRIDE * 4), *kt = upload(kr, (size_t)T * STRIDE * 4), *vb = upload(vr, (size_t)T * STRIDE * 4);
+    CudaBuf *wqb = upload(wq, sizeof wq), *wkb = upload(wk, sizeof wk), *fb = upload(inv_freq, sizeof inv_freq);
+    CudaBuf *mb = upload(mask, (size_t)T * words * 4), *lb = buffer(((size_t)tiles * blocks + 8) * 8), *cb = buffer((size_t)tiles * 4);
+    CudaBuf *q = buffer((size_t)values * 4), *gates = buffer((size_t)values * 4), *o = buffer((size_t)values * 4), *turn = buffer((size_t)T * 256);
+    // A tile of rows more than the chunk has, which nobody may write.
+    const size_t out_bytes = ((size_t)values + 16 * HEADS * HD) * 2;
+    unsigned char *a = allocate(out_bytes), *b = allocate(out_bytes);
+    memset(a, 0xFF, out_bytes);
+    CudaBuf *oa = upload(a, out_bytes);
+    const TileListPush lp = {T, base, 4, n_top, words, blocks, use_mask};
+    const QsaAttnPush ap = {T, base, HEADS, KV_HEADS, blocks, 0, 0};
+    const QkvQ8Push np = {HD, 1e-6f, 64, HEADS, KV_HEADS, base};
+    run(front, HEADS + 2 * KV_HEADS, T, 1, (CudaBuf *[]){qb, kt, vb, wqb, wkb, fb, q, gates, cache[0][0], cache[0][1]}, 10, &np, sizeof np, HD * 4);
+    run(list_pipe, tiles, 1, 1, (CudaBuf *[]){mb, lb, cb}, 3, &lp, sizeof lp, 0);
+    run(skip, tiles, KV_HEADS, 1, (CudaBuf *[]){q, cache[0][0], cache[0][1], lb, cb, sink_buf, o}, 7, &ap, sizeof ap, 0);
+    run_threads(64, gate_pipe, ceil_div(values, 64), 1, 1, (CudaBuf *[]){o, gates, o}, 3, &values, sizeof values, 0);
+    run(to_f16, ceil_div(values, 256), 1, 1, (CudaBuf *[]){o, oa}, 2, &values, sizeof values, 0);
+    download(oa, a, out_bytes);
+    for (size_t i = 0; i < values; i++) if (!isfinite(half_to_float(((uint16_t *)a)[i]))) fail("gated QSA attention output not finite");
+    for (unsigned r = 0; r < repeats; r++) {
+        memset(b, 0xFF, out_bytes);
+        CudaBuf *ob = upload(b, out_bytes);
+        const FrontKvPush fp = {np.eps, base};
+        const QsaAttnFusedPush up = {ap, np.eps};
+        run(front_kv, 2 * KV_HEADS, T, 1, (CudaBuf *[]){kb, vb, wkb, fb, turn, cache[1][0], cache[1][1]}, 7, &fp, sizeof fp, 0);
+        for (unsigned kv = 0; r == 0 && kv < 2; kv++) {
+            for (unsigned i = 0; i < 2; i++) download(cache[i][kv], side[i], cache_bytes);
+            same_bytes(kv ? "qwen4_attn_front_kv_q8 values" : "qwen4_attn_front_kv_q8 keys", (const float *)side[0], (const float *)side[1], cache_bytes);
+        }
+        run(fused, KV_HEADS, tiles, 1, (CudaBuf *[]){qb, wqb, turn, cache[1][0], cache[1][1], lb, cb, sink_buf, ob}, 9, &up, sizeof up, 0);
+        download(ob, b, out_bytes);
+        cuda_free_buffer(ob);
+        same_bytes("qwen4_qsa_attention_fused_q8kv", (const float *)a, (const float *)b, out_bytes);
+    }
+    printf("PASS qwen4_qsa_attention_fused_q8kv base=%u T=%u n_top=%u fill=%u use_mask=%u, %u times\n", base, T, n_top, fill, use_mask, repeats);
+    cases++;
+    CudaBuf *used[] = {qb, kb, kt, vb, wqb, wkb, fb, mb, lb, cb, q, gates, o, turn, oa};
+    for (unsigned i = 0; i < sizeof used / sizeof used[0]; i++) cuda_free_buffer(used[i]);
+    free(mask); free(qg); free(kr); free(vr); free(a); free(b);
+}
+
 int main(void) {
     src = source();
     ctx = cuda_init(0);
@@ -694,6 +787,14 @@ int main(void) {
     // Past 2^16 blocks (262,144 tokens), selected and every causal block.
     qsa_variants(POSITIONS - 1001, 1001, 512, 0, 1);
     qsa_variants(POSITIONS - 517, 517, 512, 0, 0);
+    qsa_fused(0, 28, 512, 0, 1, 3);
+    qsa_fused(2051, 2048, 512, 0, 1, 3);
+    qsa_fused(4099, 301, 512, 1, 1, 3);
+    qsa_fused(9001, 1023, 2048, 2, 1, 3);
+    qsa_fused(30001, 515, 512, 0, 0, 3);
+    qsa_fused(POSITIONS - 2001, 2001, 64, 0, 1, 3);
+    qsa_fused(POSITIONS - 1001, 1001, 512, 0, 1, 3);
+    qsa_fused(14336, 2048, 512, 0, 1, 60);
     printf("PASS %u Q8/F32 twin cases; %zu F16 copies one step nearer the exact value than the F32 twin's\n", cases, double_rounded);
     return 0;
 }
