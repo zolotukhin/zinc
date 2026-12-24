@@ -1934,6 +1934,8 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
         return err;
     };
     defer model.deinit();
+    if (config.context_length == null)
+        max_ctx = fitLoadedQwen4Context(model.config, max_ctx, host_io.getenv("ZINC_KV_CACHE"), device.freeMemory());
 
     if (requested_kv == .q8 and !kv_storage_mod.rocmQ8Architecture(model.config.architecture)) {
         log.err("q8 KV currently supports the ROCm Qwen hybrid, Qwen4 and Gemma 4 paths", .{});
@@ -2270,13 +2272,17 @@ const AcceleratorResources = struct {
             log.err("Failed to inspect {s}: {s}", .{ entry.path, @errorName(err) });
             return err;
         };
-        const plan = fittedServePlan(config, model.config, inspection.weights_bytes, model.placement.host_embeddings, max_ctx, kv_cache, device.totalMemory(), inspection.inkling) catch |err| switch (err) {
+        var plan = fittedServePlan(config, model.config, inspection.weights_bytes, model.placement.host_embeddings, max_ctx, kv_cache, device.totalMemory(), inspection.inkling) catch |err| switch (err) {
             error.ContextDoesNotFit => return err,
             else => |e| {
                 logServePlanError(e, config, kv_cache);
                 return e;
             },
         };
+        // Qwen4's default is fitted here, its weights being resident; `-c`
+        // and request slots, which share a fixed budget, are taken as asked.
+        if (config.context_length == null and plan.kv == null)
+            plan.context = fitLoadedQwen4Context(model.config, plan.context, kv_cache, device.freeMemory());
         const slot_ctx = plan.context;
         self.slot_ctx = slot_ctx;
         // The Q8 cache serves one slot, except Qwen4's. ForwardCuda.initKv and
@@ -2545,6 +2551,24 @@ fn fitDefaultContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes
         break :hybridContext if (fit) |f| f.context else @min(native_fallback_context, ceiling);
     };
     if (context != ceiling) log.info("{d} context tokens per slot fit this card's {d} MiB ({d} by default); pass -c to choose", .{ context, device_bytes / (1024 * 1024), ceiling });
+    return context;
+}
+
+/// Qwen4's default context once its weights are resident: `ceiling`, lowered
+/// in 4,096-token steps until its state fits `free_bytes`, the device memory
+/// left (native_memory_estimate.fitQwen4Context), else
+/// `native_fallback_context`. fitDefaultContext does not size Qwen4. Its
+/// default fits an idle 32 GB card, so this lowers it only where another
+/// process holds part of the card. Other models keep `ceiling`.
+fn fitLoadedQwen4Context(cfg: @import("model/config.zig").ModelConfig, ceiling: u32, kv_cache: ?[]const u8, free_bytes: u64) u32 {
+    if (!gpu.is_rocm or cfg.architecture != .qwen4 or ceiling <= native_memory_estimate.fit_granule) return ceiling;
+    const free_mib = free_bytes / (1024 * 1024);
+    const fit = native_memory_estimate.fitQwen4Context(cfg, ceiling, kv_cache, free_bytes) catch return ceiling;
+    const context = fit orelse {
+        log.warn("The {d} MiB free beside the weights plan less than {d} context tokens; trying {d}, pass -c to choose", .{ free_mib, native_memory_estimate.fit_granule, native_fallback_context });
+        return native_fallback_context;
+    };
+    if (context != ceiling) log.info("{d} context tokens fit the {d} MiB free beside the weights ({d} by default); pass -c to choose", .{ context, free_mib, ceiling });
     return context;
 }
 
