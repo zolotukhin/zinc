@@ -867,6 +867,7 @@ const Pipelines = struct {
     gemm_q4k_experts_grouped_i8_t16: CudaPipeline,
     gemm_q4k_experts_grouped_i8_t16_direct: CudaPipeline,
     gemm_q4k_experts_grouped_i8_direct_v2: CudaPipeline, // latency-tuned direct-A (ZINC_MOE_DIRECT_V2)
+    gemm_q4k_experts_grouped_i8_m256: CudaPipeline, // its words from blocks of 256 rows (ZINC_MOE_M256)
     gemm_q4k_experts_grouped_i8_t16_direct_v2: CudaPipeline,
     gemm_q4k_experts_grouped_i8_t16_m64: CudaPipeline,
     gemm_q4k_experts_grouped_i8_t16_m32: CudaPipeline,
@@ -2745,6 +2746,7 @@ pub const ForwardCuda = struct {
         pipes.gemm_q4k_experts_grouped_i8_t16 = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_i8_t16");
         pipes.gemm_q4k_experts_grouped_i8_t16_direct = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_i8_t16_direct");
         pipes.gemm_q4k_experts_grouped_i8_direct_v2 = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_i8_direct_v2");
+        pipes.gemm_q4k_experts_grouped_i8_m256 = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_i8_m256");
         pipes.gemm_q4k_experts_grouped_i8_t16_direct_v2 = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_i8_t16_direct_v2");
         pipes.gemm_q4k_experts_grouped_i8_t16_m64 = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_i8_t16_m64");
         pipes.gemm_q4k_experts_grouped_i8_t16_m32 = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_i8_t16_m32");
@@ -3363,6 +3365,7 @@ pub const ForwardCuda = struct {
         if (self.q4) |*state| state.startPrefault(allocator, model);
         self.checkFusedAttention();
         self.checkGroupedV2();
+        if (self.q4) |*state| state.checkMixerLaunch(&self);
         return self;
     }
 
@@ -3615,6 +3618,7 @@ pub const ForwardCuda = struct {
             if (words[2] != 0) log.warn("a kernel stopped waiting for its producer; ZINC_HC_DOWN_UP=0 ZINC_HC_NORM_DOWN_UP_TOK=0 ZINC_ROUTER_GU=0 ZINC_EARLY_SSM_OUT=0 " ++
                 "ZINC_SLOT_EARLY_SSM=0 ZINC_SLOT_EARLY_SSM_OUT=0 ZINC_SLOT_EARLY_HC=0 ZINC_SLOT_EARLY_ROUTER=0 turn the waits off", .{});
         }
+        if (self.q4) |*state| if (state.mixerGaveUp(self.ctx)) log.warn("a prompt mixer stopped waiting for its down projection; ZINC_HC_MIXER=0 turns that launch off", .{});
         // Before the ordinary state is released: it may hold views of slot buffers.
         self.releaseQ4Slots();
         self.freeBatch();
@@ -7732,6 +7736,19 @@ pub const ForwardCuda = struct {
         };
     }
 
+    /// `pipe`, an expert GEMM of `rows` x `K` on 64- or 16-route tiles, with
+    /// the shape of its blocks. On ROCm the direct V2 form of Q4_K on 64-route
+    /// tiles gives way to gemm_q4k_experts_grouped_i8_m256, which computes the
+    /// same words, when both sizes are whole blocks of 256
+    /// (ZINC_MOE_M256=0 keeps V2).
+    fn expertGemm(self: *const ForwardCuda, pipe: *const CudaPipeline, rows: u32, K: u32) ExpertGemm {
+        if (comptime is_rocm and !is_level_zero) {
+            if (pipe == &self.pipes.gemm_q4k_experts_grouped_i8_direct_v2 and rows % 256 == 0 and K % 256 == 0 and envFlag("ZINC_MOE_M256", true))
+                return .{ .pipe = &self.pipes.gemm_q4k_experts_grouped_i8_m256, .rows = 256, .threads = 512 };
+        }
+        return .{ .pipe = pipe, .rows = 128, .threads = 256 };
+    }
+
     /// The grouped expert GEMM on ROCm for the weights a mixed file has beside
     /// Q4_K ones (Unsloth's dynamic Qwen4 quants), in 16- or 64-route tiles;
     /// null for other types. The direct kernels keep a lane's weights in
@@ -7968,13 +7985,17 @@ pub const ForwardCuda = struct {
                 else
                     &self.pipes.gemm_q4k_experts_grouped_i8;
                 const own_kernel = gate_up_q5k_grouped or gate_up_iq4xs_grouped;
-                const grouped_rows: u32 = if (own_kernel) 128 else if (use_m32) 32 else if (use_m64) 64 else 128;
-                const grouped_threads: u32 = if (own_kernel) 256 else if (use_m32) 64 else if (use_m64) 128 else 256;
+                const gemm: ExpertGemm = if (!own_kernel and use_m32)
+                    .{ .pipe = grouped_pipe, .rows = 32, .threads = 64 }
+                else if (!own_kernel and use_m64)
+                    .{ .pipe = grouped_pipe, .rows = 64, .threads = 128 }
+                else
+                    self.expertGemm(grouped_pipe, ef, d.n_embd);
                 const pg = GroupedI8Push{ .M = ef, .K = d.n_embd, .T = T, .base = 0, .expert_stride = gate_slice, .dst_tok_stride = n_used * ef, .route_stride = 0 };
-                cmd.dispatch(grouped_pipe, .{ ceilDiv(ef, grouped_rows), max_tiles, 1 }, .{ grouped_threads, 1, 1 }, &.{ &wge.gpu_buffer, &b.act_q8, &b.padded_order, &b.tile_expert, &b.gate_e }, &pg, @sizeOf(GroupedI8Push), 0);
+                cmd.dispatch(gemm.pipe, .{ ceilDiv(ef, gemm.rows), max_tiles, 1 }, .{ gemm.threads, 1, 1 }, &.{ &wge.gpu_buffer, &b.act_q8, &b.padded_order, &b.tile_expert, &b.gate_e }, &pg, @sizeOf(GroupedI8Push), 0);
                 const pu = GroupedI8Push{ .M = ef, .K = d.n_embd, .T = T, .base = 0, .expert_stride = up_slice, .dst_tok_stride = n_used * ef, .route_stride = 0 };
                 // Beside the gate GEMM: its tiles fill the card while the gate's last ones finish.
-                dispatchBeside(&cmd, overlap, grouped_pipe, .{ ceilDiv(ef, grouped_rows), max_tiles, 1 }, .{ grouped_threads, 1, 1 }, &.{ &wue.gpu_buffer, &b.act_q8, &b.padded_order, &b.tile_expert, &b.up_e }, &pu, @sizeOf(GroupedI8Push), 0);
+                dispatchBeside(&cmd, overlap, gemm.pipe, .{ ceilDiv(ef, gemm.rows), max_tiles, 1 }, .{ gemm.threads, 1, 1 }, &.{ &wue.gpu_buffer, &b.act_q8, &b.padded_order, &b.tile_expert, &b.up_e }, &pu, @sizeOf(GroupedI8Push), 0);
             } else {
                 const pg = GroupedTCPush{ .M = ef, .K = d.n_embd, .base = 0, .gu_full = gate_slice, .dst_tok_stride = n_used * ef };
                 cmd.dispatch(&self.pipes.gemm_q4k_experts_grouped_tc, .{ ceilDiv(ef, 64), max_tiles, 1 }, .{ 256, 1, 1 }, &.{ &wge.gpu_buffer, &b.ffn_norm, &b.padded_order, &b.tile_expert, &b.gate_e }, &pg, @sizeOf(GroupedTCPush), 0);
@@ -8061,9 +8082,8 @@ pub const ForwardCuda = struct {
                 return;
             }
             const pd = GroupedI8Push{ .M = d.n_embd, .K = ef, .T = Pd, .base = 0, .expert_stride = down_slice, .dst_tok_stride = n_used * d.n_embd, .route_stride = n_used };
-            const down_rows: u32 = if (rocm_down_m32) 32 else 128;
-            const down_threads: u32 = if (rocm_down_m32) 64 else 256;
-            cmd.dispatch(dpipe, .{ ceilDiv(d.n_embd, down_rows), max_tiles_d, 1 }, .{ down_threads, 1, 1 }, &.{ &wde.gpu_buffer, &b.act_q8, &b.padded_order, &b.tile_expert, &b.down_e }, &pd, @sizeOf(GroupedI8Push), 0);
+            const gemm: ExpertGemm = if (rocm_down_m32) .{ .pipe = dpipe, .rows = 32, .threads = 64 } else self.expertGemm(dpipe, d.n_embd, ef);
+            cmd.dispatch(gemm.pipe, .{ ceilDiv(d.n_embd, gemm.rows), max_tiles_d, 1 }, .{ gemm.threads, 1, 1 }, &.{ &wde.gpu_buffer, &b.act_q8, &b.padded_order, &b.tile_expert, &b.down_e }, &pd, @sizeOf(GroupedI8Push), 0);
         } else if (down_tc_pipe) |dpipe| {
             const Pd = n_used * T;
             const max_pos_d = Pd + 64 * d.n_experts;
@@ -8099,6 +8119,7 @@ pub const ForwardCuda = struct {
         const n_used = d.n_experts_used;
         const rows = d.n_embd / parts;
         const region = @as(usize, T) * n_used * rows * @sizeOf(f32);
+        const gemm = self.expertGemm(dpipe, rows, d.n_ff);
         // hidden_unzeroed: the up mix left `hidden` to this combine.
         const a_zero = @intFromBool(self.hidden_unzeroed);
         self.hidden_unzeroed = false;
@@ -8112,7 +8133,7 @@ pub const ForwardCuda = struct {
             var shared = try buffer.aliasBuffer(&b.o, at, b.o.size - at);
             defer buffer.freeBuffer(&shared);
             const pd = GroupedI8Push{ .M = rows, .K = d.n_ff, .T = n_used * T, .base = expertSliceBytes(wde.info.type_, first, d.n_ff), .expert_stride = expertSliceBytes(wde.info.type_, d.n_embd, d.n_ff), .dst_tok_stride = n_used * rows, .route_stride = n_used };
-            dispatchBeside(cmd, part > 0, dpipe, .{ rows / 128, tiles, 1 }, .{ 256, 1, 1 }, &.{ &wde.gpu_buffer, &b.act_q8, &b.padded_order, &b.tile_expert, &down }, &pd, @sizeOf(GroupedI8Push), 0);
+            dispatchBeside(cmd, part > 0, gemm.pipe, .{ rows / gemm.rows, tiles, 1 }, .{ gemm.threads, 1, 1 }, &.{ &wde.gpu_buffer, &b.act_q8, &b.padded_order, &b.tile_expert, &down }, &pd, @sizeOf(GroupedI8Push), 0);
             const cp = MoeCombinePush{ .N = rows, .n_used = n_used, .src_stride = rows, .a_tok_stride = d.n_embd, .b_tok_stride = n_used * rows, .routing_stride = 2 * n_used, .s_tok_stride = d.n_embd, .a_zero = a_zero };
             cmd.dispatch(&self.pipes.moe_combine_shared_batched, .{ ceilDiv(rows, 256), T, 1 }, .{ 64, 1, 1 }, &.{ &hidden, &down, &b.router_table_e, &shared, &b.gate_scalar_e }, &cp, @sizeOf(MoeCombinePush), 0);
         }
@@ -11499,21 +11520,64 @@ pub const ForwardCuda = struct {
     /// one recorded before that call reads this copy.
     pub fn f16Weight(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, M: u32, K: u32) ?*const CudaBuffer {
         if (!self.f16WeightFits(w, M, K)) return null;
+        if (self.f16WeightHeld(cmd, w, M, K)) |held| return held;
         const b = &self.batch.?;
-        if (self.w_f16_cache) |*cache| cached: {
-            const key = @intFromPtr(w.gpu_buffer.handle);
-            if (cache.getPtr(key)) |hit| return hit;
-            const bytes = @as(usize, M) * K * @sizeOf(u16);
-            if (!self.weightCacheRoom(bytes)) break :cached;
-            cache.ensureUnusedCapacity(1) catch break :cached;
-            const half = self.weightCacheBuffer(bytes) orelse break :cached;
-            self.f16Convert(cmd, w, M, K, &half);
-            cache.putAssumeCapacity(key, half);
-            self.w_f16_cache_bytes += bytes;
-            return cache.getPtr(key).?;
-        }
         self.f16Convert(cmd, w, M, K, &b.w_f16);
         return &b.w_f16;
+    }
+
+    /// The persistent cache's F16 copy of `w`, made now if VRAM allows; null
+    /// when it has none and no room for one.
+    fn f16WeightHeld(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, M: u32, K: u32) ?*const CudaBuffer {
+        const cache = if (self.w_f16_cache) |*c| c else return null;
+        const key = @intFromPtr(w.gpu_buffer.handle);
+        if (cache.getPtr(key)) |hit| return hit;
+        const bytes = @as(usize, M) * K * @sizeOf(u16);
+        if (!self.weightCacheRoom(bytes)) return null;
+        cache.ensureUnusedCapacity(1) catch return null;
+        const half = self.weightCacheBuffer(bytes) orelse return null;
+        self.f16Convert(cmd, w, M, K, &half);
+        cache.putAssumeCapacity(key, half);
+        self.w_f16_cache_bytes += bytes;
+        return cache.getPtr(key).?;
+    }
+
+    /// The F16 copies of two weights that one launch reads (f16WeightPair).
+    pub const F16Pair = struct {
+        a: CudaBuffer,
+        b: CudaBuffer,
+        /// `b` is a view of the batch's weight scratch, released by deinit.
+        view: bool = false,
+
+        pub fn deinit(self: *F16Pair) void {
+            if (self.view) buffer.freeBuffer(&self.b);
+        }
+    };
+
+    /// Where the second copy of a pair starts in the weight scratch.
+    fn f16PairOffset(Ma: u32, Ka: u32) usize {
+        return std.mem.alignForward(usize, @as(usize, Ma) * Ka * @sizeOf(u16), 256);
+    }
+
+    /// Whether the batch's weight scratch holds the F16 copies of both
+    /// weights, a [Ma, Ka] and b [Mb, Kb]. A shape check, as f16WeightFits.
+    pub fn f16WeightPairFits(self: *const ForwardCuda, a: *const LoadedTensor, Ma: u32, Ka: u32, b: *const LoadedTensor, Mb: u32, Kb: u32) bool {
+        const batch = if (self.batch) |*bb| bb else return false;
+        return self.f16WeightFits(a, Ma, Ka) and self.f16WeightFits(b, Mb, Kb) and
+            f16PairOffset(Ma, Ka) + @as(usize, Mb) * Kb * @sizeOf(u16) <= batch.w_f16.size;
+    }
+
+    /// f16Weight for two weights that one launch reads: a copy that the cache
+    /// neither holds nor has room for is converted into the batch's weight
+    /// scratch, the second behind the first. Null when f16WeightPairFits is
+    /// false. Valid until the next call of either; deinit after recording.
+    pub fn f16WeightPair(self: *ForwardCuda, cmd: *command.CudaCommand, a: *const LoadedTensor, Ma: u32, Ka: u32, b: *const LoadedTensor, Mb: u32, Kb: u32) ?F16Pair {
+        if (!self.f16WeightPairFits(a, Ma, Ka, b, Mb, Kb)) return null;
+        const first = (self.f16Weight(cmd, a, Ma, Ka) orelse return null).*;
+        if (self.f16WeightHeld(cmd, b, Mb, Kb)) |held| return .{ .a = first, .b = held.* };
+        const second = buffer.aliasBuffer(&self.batch.?.w_f16, f16PairOffset(Ma, Ka), @as(usize, Mb) * Kb * @sizeOf(u16)) catch return null;
+        self.f16Convert(cmd, b, Mb, Kb, &second);
+        return .{ .a = first, .b = second, .view = true };
     }
 
     /// Whether the prefill weight cache may take `bytes` more: under its cap,
@@ -11567,6 +11631,12 @@ pub const ForwardCuda = struct {
         return true;
     }
 
+    /// Tokens of a Qwen4 prompt chunk before it is fitted to device memory.
+    pub fn requestedChunk(self: *const ForwardCuda) u32 {
+        _ = self;
+        return @max(@as(u32, 1), envU32("ZINC_PREFILL_CHUNK", qwen4_prefill_chunk));
+    }
+
     /// Size Qwen4's runtime scratch before the first prefill, while the F16
     /// weight cache is still empty: afterwards it takes the device memory
     /// left, so the only device allocations after this are its inserts (see
@@ -11582,7 +11652,7 @@ pub const ForwardCuda = struct {
         // Host-resident embeddings fit their chunk to each prompt (at most
         // rocm_memory_chunk rows), so their scratch stays lazy.
         if (self.q4 == null or self.q4_chunk != 0 or self.model.placement.host_embeddings) return;
-        const requested = @max(@as(u32, 1), envU32("ZINC_PREFILL_CHUNK", qwen4_prefill_chunk));
+        const requested = self.requestedChunk();
         const free_mib = shim.cuda_free_memory(self.ctx) / (1024 * 1024);
         const required = self.q4.?.sparseAttentionRequired();
         // hipBLASLt loads a GEMM's code object at its first call and, with no
@@ -11643,7 +11713,7 @@ pub const ForwardCuda = struct {
     }
 
     /// Record the F16 conversion of Q8_0 or BF16 weight `w` [M, K] into `dst`.
-    fn f16Convert(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, M: u32, K: u32, dst: *const CudaBuffer) void {
+    pub fn f16Convert(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, M: u32, K: u32, dst: *const CudaBuffer) void {
         const elems = M * K;
         if (w.info.type_ == .bf16) {
             const push = F32ToF16Push{ .N = elems };
@@ -11728,6 +11798,12 @@ pub const ForwardCuda = struct {
         self.act16_pre = null;
     }
 
+    /// K-slices of a narrow projection with a long K (hgemmAct16).
+    pub fn hgemmParts(self: *const ForwardCuda) u32 {
+        _ = self;
+        return envU32("ZINC_HGEMM_SPLITK", 4);
+    }
+
     /// y[T, M] = act_f16[T, K] . w16[M, K]^T. A narrow output with a long K
     /// (Qwen4's hc down projection, 260 x 8192) leaves most of the GPU idle
     /// as one GEMM, so with scratch it runs as `parts` K-slices batched into
@@ -11735,7 +11811,7 @@ pub const ForwardCuda = struct {
     fn hgemmAct16(self: *ForwardCuda, cmd: *command.CudaCommand, w16: anytype, y: *const CudaBuffer, M: u32, T: u32, K: u32) void {
         const b = &self.batch.?;
         if (self.splitk_scratch) |p| {
-            const parts = envU32("ZINC_HGEMM_SPLITK", 4);
+            const parts = self.hgemmParts();
             if (parts > 1 and M <= 512 and K >= 2048 and K % (parts * 64) == 0 and @as(usize, parts) * T * M * @sizeOf(f32) <= p.size) {
                 const kc = K / parts;
                 shim.cuda_cublas_hgemm_strided_batched(self.ctx, 1, 0, M, T, kc, w16, 0, K, kc, b.act_f16.handle, 0, K, kc, p.handle, 0, M, @as(i64, M) * T, parts, 0.0);
@@ -12910,6 +12986,9 @@ fn moeDirectV2On() bool {
 fn moeRoute16MaxT(qwen4_model: bool) u32 {
     return envU32("ZINC_MOE_ROUTE16_MAX_T", if (qwen4_model) 256 else 512);
 }
+
+/// A grouped expert GEMM's kernel, and the output rows and threads of a block.
+const ExpertGemm = struct { pipe: *const CudaPipeline, rows: u32, threads: u32 };
 
 /// `cmd.dispatch`, or with `beside` on ROCm `cmd.dispatchUnordered`: the kernel
 /// may then run beside the launches since the last ordered one. The caller

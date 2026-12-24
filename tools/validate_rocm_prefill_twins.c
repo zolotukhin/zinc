@@ -25,7 +25,12 @@
 //   F32 or F16, and 1/rms;
 // - the routed experts' down projection and its combine in parts by output row,
 //   each projection beside the combine of the part before, as the engine
-//   launches them (moeDownCombineParts), against one launch of each.
+//   launches them (moeDownCombineParts), against one launch of each;
+// - qwen4_hc_mixer(_q8) against the four launches of a prompt chunk's mixer:
+//   qwen4_hc_combine_norm, the down projection as four hipBLAS K-slices,
+//   qwen4_hc_lo_f16 and qwen4_hc_up_mix_wmma(_q8). Everything that a later
+//   launch reads. The order in which hipBLASLt adds up depends on the number of
+//   tokens; the engine finds it at start-up and this looks for it too.
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -44,6 +49,9 @@ typedef struct { unsigned n, hc, rank, stride; float eps; unsigned f16_out; } Hc
 
 typedef struct { unsigned K, T; } QuantPush;
 typedef struct { unsigned M, K, T, base, expert_stride, dst_tok_stride, route_stride; } GroupedPush;
+typedef struct { unsigned hc, rank, stride, parts, n_tot, act_off; } LoPush;
+typedef struct { unsigned n, T, rank, act_off, x16_mode, x16_lo, acc_zero; } UpMixPush;
+typedef struct { unsigned n, T, rank, stride; float eps; unsigned lag, k_shift, x16_mode, x16_lo, acc_zero; } MixerPush;
 
 static CudaCtx *ctx;
 static char *src;
@@ -446,6 +454,87 @@ static void down_parts(unsigned T, unsigned R, unsigned parts) {
     free(w); free(x); free(s); free(c); free(h); free(got); free(table);
 }
 
+// F16 values of 1/64 to 1, of either sign.
+static void random_halves(uint16_t *p, size_t n) {
+    for (size_t i = 0; i < n; i++) p[i] = (uint16_t)((next() & 0x8000u) | (9u + next() % 6u) << 10 | (next() & 0x3ffu));
+}
+// A token mixer (ffn 0: one F16 copy of its output) or an FFN mixer (ffn 1: two
+// F16 halves and Q8 rows); acc_zero: it also clears the block accumulator.
+// steep: activations so large that many outputs have all four gates below -87,
+// where the launch's short sigmoid is not the long one's equal.
+static void hc_mixer(unsigned T, unsigned ffn, unsigned acc_zero, unsigned steep) {
+    enum { RES, LO, RINV, MIXED, ACC, ACT16, Q8, KINDS };
+    static const char *names[KINDS] = {"streams", "inject values", "1/rms", "output", "block accumulator", "F16 output", "Q8 output"};
+    const unsigned n = 2048, hc = 4, hn = hc * n, rank = 256, stride = rank + hc, groups = (T + 31) / 32, lag = T > 1536 ? 10 : 24;
+    const unsigned x16_mode = ffn ? 2 : 1, act_off = 2 * T * n;
+    const size_t rows = T, part_bytes = (size_t)groups * 32 * hc * 272 * 4, sums_bytes = rows * stride * hc * 4;
+    const size_t sizes[KINDS] = {rows * hn * 4, rows * stride * 4, rows * hc * 4, rows * n * 4, rows * n * 4, rows * hn * 2, rows * n / 128 * 144};
+    // What later launches read of each.
+    const size_t used[KINDS] = {sizes[RES], sizes[LO], sizes[RINV], sizes[MIXED], sizes[ACC], rows * n * 2 * x16_mode, ffn ? sizes[Q8] : 0};
+    CudaPipe *combine = pipeline("qwen4_hc_combine_norm"), *low = pipeline("qwen4_hc_lo_f16");
+    CudaPipe *up = pipeline(ffn ? "qwen4_hc_up_mix_wmma_q8" : "qwen4_hc_up_mix_wmma"), *whole = pipeline(ffn ? "qwen4_hc_mixer_q8" : "qwen4_hc_mixer");
+    float *res = allocate(sizes[RES]), *lo = allocate(sizes[LO]), *h = allocate(sizes[MIXED]), *wn = allocate((size_t)hn * 4);
+    uint16_t *d = allocate((size_t)stride * hn * 2), *u = allocate((size_t)hn * rank * 2);
+    uint32_t *other = allocate(sizes[RES]), *a = allocate(sizes[RES]), *b = allocate(sizes[RES]), zero[160] = {0}, sync_words[160];
+    for (size_t i = 0; i < rows * hn; i++) res[i] = random_value() * (i % 13u == 0u ? 50.0f : 2.0f);
+    for (size_t i = 0; i < rows * n; i++) h[i] = random_value() * (i % 17u == 0u ? 9.0f : 0.3f);
+    for (size_t i = 0; i < rows * stride; i++) lo[i] = random_value() * 3.0f;
+    for (size_t i = 0; i < hn; i++) wn[i] = (1.0f + 0.5f * random_value()) * (steep ? 3.0f : 1.0f);
+    random_halves(d, (size_t)stride * hn);
+    random_halves(u, (size_t)hn * rank);
+    memset(other, 0x5a, sizes[RES]);
+    CudaBuf *hb = upload(h, sizes[MIXED]), *wb = upload(wn, (size_t)hn * 4), *db = upload(d, (size_t)stride * hn * 2), *ub = upload(u, (size_t)hn * rank * 2);
+    CudaBuf *act = cuda_create_buffer(ctx, rows * rank * 4), *sums = cuda_create_buffer(ctx, sums_bytes), *part = cuda_create_buffer(ctx, part_bytes), *sync = upload(zero, sizeof zero);
+    if (!act || !sums || !part) fail("device allocation");
+    CudaBuf *x[2][KINDS];
+    for (unsigned k = 0; k < 2; k++)
+        for (unsigned i = 0; i < KINDS; i++) x[k][i] = upload(i == RES ? (void *)res : i == LO ? (void *)lo : (void *)other, sizes[i]);
+    const HcPush cp = {n, hc, rank, stride, 1e-6f, 7};
+    const LoPush lp = {hc, rank, stride, hc, T * stride, act_off};
+    const UpMixPush up_push = {n, T, rank, act_off, x16_mode, T * n, acc_zero};
+    run(combine, hc, T, 1024, (CudaBuf *[]){x[0][RES], hb, x[0][LO], wb, x[0][MIXED], x[0][ACT16], x[0][RINV]}, 7, &cp, sizeof cp);
+    cuda_cublas_hgemm_strided_batched(ctx, 1, 0, stride, T, n, db, 0, hn, n, x[0][ACT16], 0, hn, n, sums, 0, stride, (long long)stride * T, hc, 0.0f);
+    run(low, (stride + 255) / 256, T, 256, (CudaBuf *[]){sums, x[0][LO], act, x[0][ACT16]}, 4, &lp, sizeof lp);
+    run(up, n / 128, groups, 256, (CudaBuf *[]){ub, x[0][ACT16], x[0][RES], x[0][RINV], wb, x[0][MIXED], x[0][ACC], x[0][ACT16], x[0][Q8]}, ffn ? 9 : 8, &up_push, sizeof up_push);
+    download(sums, a, sums_bytes);
+    unsigned shift = 6;
+    for (;; shift++) {
+        if (shift > 8) fail("hipBLASLt adds up the mixer's down projection in an order that qwen4_hc_mixer does not have");
+        cuda_upload(ctx, x[1][RES], res, sizes[RES]);
+        cuda_upload(ctx, x[1][LO], lo, sizes[LO]);
+        const MixerPush mp = {n, T, rank, stride, 1e-6f, lag, shift, x16_mode, T * n, acc_zero};
+        run(whole, 6 * (groups + lag), 1, 1024, (CudaBuf *[]){x[1][RES], hb, x[1][LO], wb, db, ub, x[1][RINV], part, sync, x[1][MIXED], x[1][ACC], x[1][ACT16], x[1][Q8]}, 13, &mp, sizeof mp);
+        download(sync, sync_words, sizeof sync_words);
+        if (memcmp(sync_words, zero, sizeof zero)) fail("qwen4_hc_mixer left a counter or gave up waiting");
+        download(part, b, part_bytes);
+        size_t differ = 0;
+        for (size_t t = 0; t < rows; t++)
+            for (unsigned s = 0; s < hc; s++) differ += memcmp(a + (s * rows + t) * stride, b + ((t / 32 * hc + s) * 32 + t % 32) * 272, (size_t)stride * 4) != 0;
+        if (!differ) break;
+    }
+    char what[112];
+    for (unsigned i = 0; i < KINDS; i++) {
+        if (!used[i]) continue;
+        download(x[0][i], a, sizes[i]);
+        download(x[1][i], b, sizes[i]);
+        // Of the low-rank rows only the inject values: the launch keeps the rest.
+        if (i == LO) for (size_t t = 0; t < rows; t++) { memset(a + t * stride, 0, rank * 4); memset(b + t * stride, 0, rank * 4); }
+        snprintf(what, sizeof what, "qwen4_hc_mixer%s T=%u %s", ffn ? "_q8" : "", T, names[i]);
+        if (i == ACC) for (size_t w = 0; w < sizes[i] / 4; w++) if (a[w] != (acc_zero ? 0u : 0x5a5a5a5au)) fail(what);
+        if (i == MIXED && !memcmp(a, other, sizes[i])) fail("qwen4_hc_up_mix_wmma wrote nothing");
+        same_bytes(what, a, b, used[i]);
+    }
+    size_t tiny = 0;
+    download(x[0][MIXED], a, sizes[MIXED]);
+    for (size_t w = 0; w < sizes[MIXED] / 4; w++) tiny += fabsf(((float *)a)[w]) < 1e-30f;
+    if (steep && tiny < 1000) fail("too few outputs that all four streams shut");
+    printf("PASS qwen4_hc_mixer%s T=%u acc_zero=%u (sums start 128 columns on every %u tokens; %zu outputs below 1e-30)\n", ffn ? "_q8" : "", T, acc_zero, 1u << shift, tiny);
+    cases++;
+    for (unsigned k = 0; k < 2; k++) for (unsigned i = 0; i < KINDS; i++) cuda_free_buffer(x[k][i]);
+    cuda_free_buffer(hb); cuda_free_buffer(wb); cuda_free_buffer(db); cuda_free_buffer(ub); cuda_free_buffer(act); cuda_free_buffer(sums); cuda_free_buffer(part); cuda_free_buffer(sync);
+    free(res); free(lo); free(h); free(wn); free(d); free(u); free(other); free(a); free(b);
+}
+
 int main(void) {
     src = source();
     ctx = cuda_init(0);
@@ -475,6 +564,8 @@ int main(void) {
     down_parts(1100, 64, 4);
     down_parts(300, 64, 16);
     down_parts(61, 16, 2);
+    const unsigned mixers[][4] = {{2048, 0, 0, 0}, {2048, 1, 1, 0}, {1537, 1, 0, 0}, {1000, 0, 1, 0}, {960, 1, 0, 0}, {800, 0, 0, 0}, {512, 1, 1, 0}, {257, 0, 0, 0}, {256, 1, 0, 0}, {2048, 0, 0, 1}, {700, 1, 0, 1}};
+    for (unsigned i = 0; i < sizeof mixers / sizeof mixers[0]; i++) hc_mixer(mixers[i][0], mixers[i][1], mixers[i][2], mixers[i][3]);
     printf("PASS %u prefill twin cases; every output matches the launches it replaces byte for byte\n", cases);
     return 0;
 }

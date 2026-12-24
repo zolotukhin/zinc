@@ -692,6 +692,77 @@ which `tools/validate_rocm_prefill_twins.c` compares.
 On the R9700 one launch each (`ZINC_MOE_DOWN_PARTS=1`) takes 2.0% longer for a
 16,384-token prompt, 1.7% for 1,500 tokens and 1.3% for 1,000.
 
+### A prompt chunk's mixer in one launch
+
+Before every token mixer and every MoE block a hyper-connection mixer turns four
+residual streams into the block's input. For a prompt chunk that took four
+launches: add the last block's output to the streams and normalize them, project
+their 8,192 columns down to 256, squash the result, and project it back up to
+gate the streams. Each did little arithmetic on a lot of memory. The streams of
+2,048 tokens are 67 MB, and they were read, written and read again, with a 34 MB
+F16 copy written and read in between.
+
+`qwen4_hc_mixer` does all four in one launch, 32 tokens at a time. A workgroup
+keeps one stream of its 32 tokens in registers from the addition to the
+projection, so the F16 copy is never written, and the way back up finds the
+streams' rows still in the last-level cache. The workgroups take their work in
+the order they start and count finished groups of tokens; the second half of a
+group's work follows ten steps behind the first, late enough that it seldom waits
+and early enough that its rows are still there.
+
+The down projection was a hipBLAS call, and floating-point sums depend on their
+order, so the kernel adds up in hipBLASLt's. That order changes with the number
+of tokens: hipBLASLt has kernels of 64, 128 and 256 tokens a workgroup, and every
+workgroup starts its sums at another column. At start-up the engine compares the
+partial sums for all lengths from 256 tokens to a full chunk, and whole mixers for
+three lengths. A length whose sums are not the same bits keeps the four launches,
+and so does every length if the check fails. The log says which.
+
+The way back up needs a sigmoid for every value of every stream. The kernel uses
+a shorter one that gives the same bits for every input above -87.3. Tiles with a
+gate below -87 are computed again with the long one, so the output is the same
+for any input.
+
+`ZINC_HC_MIXER=0` goes back to the four launches, which chunks of fewer than 256
+tokens always use. `tools/validate_rocm_prefill_twins.c` compares everything that
+later launches read.
+
+### The routed experts in blocks of 256 rows
+
+Multiplying Q4_K expert weights is the largest part of prompt processing. An
+expert's tokens are split into tiles of up to 64, and a workgroup multiplied 128
+rows of the expert with one tile. `gemm_q4k_experts_grouped_i8_m256` takes 256
+rows, so a tile's activations make half as many trips from memory, and its loop
+is written in assembly:
+
+- Three activation buffers take turns in LDS. A wave stores its share of the next
+  128 columns before it computes the current ones, and asks for the next weights
+  as soon as registers are free, so it seldom waits for either.
+- An activation row takes 144 bytes. LDS has 32 banks of four bytes, and at that
+  distance eight lanes that read eight rows at once use all of them.
+- The rows' scales stay in registers. They reach the lanes that need them by a
+  permute with fixed selectors, which costs no more than an addition.
+
+Every sum adds up in the order of the kernel before it, so the output is the same
+word for word; `tools/validate_rocm_mixed_experts.c` compares both. On the R9700
+a layer's gate or up projection for 2,048 tokens takes 357 us instead of 487, and
+its down projection 549 instead of 622 as one launch. `ZINC_MOE_M256=0` goes back.
+Weights of other types keep their own kernels.
+
+Prefill with the mixer in one launch and the expert blocks of 256 rows, medians of
+four to seven interleaved runs in one process with the default server's 2,691 MiB
+of F16 weights and the same logits from all of them:
+
+| Prompt | Neither of the two | `ZINC_HC_MIXER=0` | `ZINC_MOE_M256=0` |  Default |        |
+| -----: | -----------------: | ----------------: | ----------------: | -------: | -----: |
+|    300 |            56.3 ms |           54.8 ms |           54.9 ms |  53.5 ms |  -5.0% |
+|    435 |            69.5 ms |           67.2 ms |           66.1 ms |  63.9 ms |  -8.1% |
+|    600 |            84.8 ms |           80.9 ms |           80.8 ms |  77.0 ms |  -9.2% |
+|  1,000 |           125.6 ms |          118.9 ms |          117.8 ms | 110.3 ms | -12.2% |
+|  1,500 |           181.5 ms |          169.0 ms |          170.7 ms | 158.2 ms | -12.8% |
+|  4,000 |           459.1 ms |          425.4 ms |          428.6 ms | 395.8 ms | -13.8% |
+| 16,384 |           1,945 ms |          1,805 ms |          1,826 ms | 1,690 ms | -13.1% |
+
 ### MTP with the Q8 cache
 
 Q8 is less forgiving than F32 of a verify that rounds differently from decode:

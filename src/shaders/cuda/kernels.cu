@@ -15047,6 +15047,367 @@ extern "C" __global__ __launch_bounds__(256, 2) void gemm_q4k_experts_grouped_i8
     zinc_gemm_q4k_experts_grouped_i8_direct<4u, true>(a, xq, order, tile_expert, y, pc);
 }
 
+// gemm_q4k_experts_grouped_i8_m256 computes what gemm_q4k_experts_grouped_i8_
+// direct_v2 does, word for word, for 256 output rows a block instead of 128
+// (assembly, gfx12). K and M are multiples of 256. That kernel waits a lot:
+// twice every 128 K for the slowest wave of the block, and for activations it
+// asks for only then. Here
+// - three LDS buffers in turn hold the activations of 128 K each. A wave
+//   stores its share of the next 128 K before it computes these and asks
+//   memory for the ones after, so a block's waves may be 128 K apart
+//   (s_barrier_signal ... s_barrier_wait);
+// - twice the rows share one staging of the activations, and three blocks
+//   fit a WGP;
+// - a buffer's rows are 144 bytes apart, which spreads the eight lanes that
+//   read neighbouring rows over all 32 LDS banks (at 160 bytes they collide);
+// - row scales stay in registers, and v_permlane16 hands each lane the eight
+//   of its accumulator rows;
+// - dot products start from the bits of the inline constant 1 / (2 pi), so a
+//   result reads as that float plus the product x 2^-26, and an exact
+//   subtraction leaves the product. The row scales carry 2^26, or 2^22 for
+//   the odd groups, whose weights stay in the high nibbles (x 16).
+// The only rounding is that of the final fused multiply-add, as before.
+//
+// Vector registers: 0-31 the sums of four fragments of 16 routes, zgD the
+// dots, zgP row scale x token scale, zgX a group's row scales (banks 0-2),
+// zgS a fragment's token scale (bank 3), zgW a group's weights, zgA the
+// activations of this fragment and the next, zgQ a superblock's packed
+// weights, zgH its scale words, zgR the row scales a lane holds, zgN the
+// activations to store next. Banks (number mod 4) matter: a dual instruction
+// reads its operands from different ones.
+constexpr unsigned kM256Buffer = 4u * 2432u;           // 64 rows of 128 values and 4 F32 scales, then 64 x 4 F16: scale x sum of 32 values
+constexpr unsigned kM256Mins = 3u * kM256Buffer;       // [256 rows][8] F16 -min
+constexpr unsigned kM256Zeros = kM256Mins + 256u * 16u; // 16 bytes
+
+__device__ __forceinline__ void zinc_gemm_q4k_experts_m256(
+    const unsigned* __restrict__ a, const unsigned char* __restrict__ xq,
+    const unsigned* __restrict__ order, const unsigned* __restrict__ tile_expert,
+    float* __restrict__ y, GroupedI8Push pc) {
+    typedef float zinc_m256_f8 __attribute__((ext_vector_type(8)));
+    __shared__ __align__(16) char lds[kM256Zeros + 16u];
+    const unsigned INV = 0xFFFFFFFFu;
+    const unsigned expert = tile_expert[blockIdx.y];
+    if (expert == INV) return;
+    const unsigned tid = threadIdx.x, lane = tid & 31u, wid = tid >> 5;
+    const unsigned q = lane & 15u, hi = lane >> 4, odd = lane & 1u;
+    const unsigned m0 = blockIdx.x * 256u, t0 = blockIdx.y * 64u;
+    // An expert's routes fill a prefix of its last tile: fragments past the
+    // last route are skipped.
+    unsigned nf = 1u;
+    #pragma unroll
+    for (unsigned j = 1u; j < 4u; ++j) nf += order[t0 + j * 16u] != INV ? 1u : 0u;
+    nf = __builtin_amdgcn_readfirstlane(nf);
+    if (tid < 4u) ((unsigned*)(lds + kM256Zeros))[tid] = 0u;
+
+    // Activations: a thread moves 16 of the 128 values of one route, and one
+    // of its four scale words. A padding route takes row 0; nobody reads it.
+    const unsigned route = tid >> 3, piece = tid & 7u, scale = piece & 3u;
+    const unsigned packed = order[t0 + route];
+    const unsigned src = packed == INV ? 0u
+        : pc.route_stride != 0u ? (packed >> 16) * pc.route_stride + (packed & 0xFFFFu)
+        : packed >> 16;
+    const unsigned long long plane = (unsigned long long)pc.T * 144u;
+    const unsigned row_bytes = (pc.K >> 8) * 144u;
+    unsigned long long act = (unsigned long long)xq;
+    unsigned long long wgt = (unsigned long long)a
+        + (unsigned long long)(unsigned)__builtin_amdgcn_readfirstlane(expert) * pc.expert_stride
+        + pc.base + (unsigned long long)m0 * row_bytes;
+    // LDS addresses. The array starts at 0; passing its address keeps it.
+    const unsigned at = (unsigned)(size_t)(__attribute__((address_space(3))) char*)lds;
+    unsigned la = at + q * 144u + hi * 16u, ls = at + q * 144u + 128u, lm = at + 9216u + q * 8u;
+    unsigned sa = at + route * 144u + piece * 16u, ss = at + route * 144u + 128u + scale * 4u;
+    unsigned sm = at + 9216u + route * 8u + scale * 2u;
+    unsigned left = pc.K >> 8, rturn, wturn, step;
+    zinc_m256_f8 c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+    asm volatile(R"(
+.set zgBUF, %c[buf]
+.set zgMIN, %c[min]
+.set zgD, 33
+.set zgP, 42
+.set zgX, 52
+.set zgS, 55
+.set zgW, 64
+.set zgA, 68
+.set zgQ, 76
+.set zgH, 92
+.set zgR, 96
+.set zgN, 100
+// Ask memory for the next 128 K of activations.
+.macro ZGE_ASK
+  global_load_b128 v[zgN:zgN+3], %[va], %[act]
+  global_load_b32 v[zgN+4], %[vs], %[act]
+  s_add_nc_u64 %[act], %[act], %[plane]
+.endm
+// On to the next of the three buffers. A scalar register that vector
+// instructions read needs the wait before its next use of any kind.
+.macro ZGE_TURN turn, x, y, z
+  s_cmp_eq_u32 \turn, 2
+  s_cselect_b32 %[step], -2*zgBUF, %[buffer]
+  s_cselect_b32 \turn, -1, \turn
+  s_wait_alu depctr_sa_sdst(0)
+  s_add_co_i32 \turn, \turn, 1
+  v_add_nc_u32_e32 \x, %[step], \x
+  v_add_nc_u32_e32 \y, %[step], \y
+  v_add_nc_u32_e32 \z, %[step], \z
+  s_wait_alu depctr_sa_sdst(0)
+.endm
+// Store what ZGE_ASK brought, with the scales as F32, and say so.
+.macro ZGE_STORE
+  v_fma_mix_f32 v[zgD], v[zgN+4], 1.0, neg(0) op_sel_hi:[1,0,0]
+  ds_store_b128 %[sa], v[zgN:zgN+3]
+  ds_store_b32 %[ss], v[zgD]
+  ds_store_b16_d16_hi %[sm], v[zgN+4]
+  s_wait_dscnt 0x0
+  s_barrier_signal -1
+  ZGE_TURN %[wturn], %[sa], %[ss], %[sm]
+.endm
+// A row's eight 6-bit scales and mins, four each in two lanes (vcc: the odd
+// ones), times the superblock's F16 scale and min as v_mul_f16 rounds.
+.macro ZGE_SCALES
+  v_cndmask_b32_e32 v[zgD], v[zgH+1], v[zgH+3], vcc_lo
+  v_lshrrev_b32_e32 v[zgD+1], 4, v[zgH+3]
+  v_cndmask_b32_e64 v[zgD+2], 0, 2, vcc_lo
+  v_cndmask_b32_e32 v[zgD+1], v[zgH+2], v[zgD+1], vcc_lo
+  v_lshrrev_b32_e32 v[zgD+3], v[zgD+2], v[zgH+1]
+  v_lshrrev_b32_e32 v[zgD+4], v[zgD+2], v[zgH+2]
+  v_and_b32_e32 v[zgD], 0x0f0f0f0f, v[zgD]
+  v_and_b32_e32 v[zgD+1], 0x0f0f0f0f, v[zgD+1]
+  v_and_or_b32 v[zgD], v[zgD+3], 0x30303030, v[zgD]
+  v_and_or_b32 v[zgD+1], v[zgD+4], 0x30303030, v[zgD+1]
+  v_cvt_f32_ubyte0_e32 v[zgD+2], v[zgD]
+  v_cvt_f32_ubyte1_e32 v[zgD+3], v[zgD]
+  v_cvt_f32_ubyte2_e32 v[zgD+4], v[zgD]
+  v_cvt_f32_ubyte3_e32 v[zgD+5], v[zgD]
+  v_cvt_f32_ubyte0_e32 v[zgP], v[zgD+1]
+  v_cvt_f32_ubyte1_e32 v[zgP+1], v[zgD+1]
+  v_cvt_f32_ubyte2_e32 v[zgP+2], v[zgD+1]
+  v_cvt_f32_ubyte3_e32 v[zgP+3], v[zgD+1]
+  v_fma_mixlo_f16 v[zgP+4], v[zgH], v[zgD+2], neg(0) op_sel_hi:[1,0,0]
+  v_fma_mixlo_f16 v[zgP+5], v[zgH], v[zgD+4], neg(0) op_sel_hi:[1,0,0]
+  v_fma_mixlo_f16 v[zgP+6], v[zgH], -v[zgP], neg(0) op_sel:[1,0,0] op_sel_hi:[1,0,0]
+  v_fma_mixlo_f16 v[zgP+7], v[zgH], -v[zgP+2], neg(0) op_sel:[1,0,0] op_sel_hi:[1,0,0]
+  v_fma_mixhi_f16 v[zgP+4], v[zgH], v[zgD+3], neg(0) op_sel_hi:[1,0,0]
+  v_fma_mixhi_f16 v[zgP+5], v[zgH], v[zgD+5], neg(0) op_sel_hi:[1,0,0]
+  v_fma_mixhi_f16 v[zgP+6], v[zgH], -v[zgP+1], neg(0) op_sel:[1,0,0] op_sel_hi:[1,0,0]
+  v_fma_mixhi_f16 v[zgP+7], v[zgH], -v[zgP+3], neg(0) op_sel:[1,0,0] op_sel_hi:[1,0,0]
+  v_fma_mix_f32 v[zgR], v[zgP+4], %[even], neg(0) op_sel_hi:[1,0,0]
+  v_fma_mix_f32 v[zgR+1], v[zgP+4], %[odd], neg(0) op_sel:[1,0,0] op_sel_hi:[1,0,0]
+  v_fma_mix_f32 v[zgR+2], v[zgP+5], %[even], neg(0) op_sel_hi:[1,0,0]
+  v_fma_mix_f32 v[zgR+3], v[zgP+5], %[odd], neg(0) op_sel:[1,0,0] op_sel_hi:[1,0,0]
+  ds_store_b64 %[srm], v[zgP+6:zgP+7] offset:zgMIN
+.endm
+// Group g (of four) of a phase: fragment f's activations and token scales,
+.macro ZGE_LOAD g, f
+  ds_load_b128 v[zgA+4*((\f)&1):zgA+4*((\f)&1)+3], %[la] offset:(\f)*2304+(\g)*32
+  ds_load_b32 v[zgS+4*((\f)&1)], %[ls] offset:(\f)*2304+(\g)*4
+.endm
+// the scales of the wave's rows (row i of a half has its own in lane 2 i +
+// phase of that half),
+.macro ZGE_ROW h, g, i, to
+  v_permlane16_b32 v[zgX+\to], v[zgR+(\g)], (2*\i+\h)*0x11111111, (2*\i+\h)*0x11111111
+.endm
+.macro ZGE_ROWS h, g
+  ZGE_ROW \h, \g, 0, 0
+  ZGE_ROW \h, \g, 1, 1
+  ZGE_ROW \h, \g, 2, 2
+  ZGE_ROW \h, \g, 3, 4
+  ZGE_ROW \h, \g, 4, 5
+  ZGE_ROW \h, \g, 5, 6
+  ZGE_ROW \h, \g, 6, 8
+  ZGE_ROW \h, \g, 7, 9
+.endm
+// and its weights. Two groups share 16 bytes; after the second one the
+// registers take the next superblock's.
+.macro ZGE_NIBBLES h, g
+  .set zgq, zgQ+8*(\h)+4*((\g)/2)
+  .if ((\g)&1) == 0
+    .irp i, 0, 1, 2, 3
+      v_and_b32_e32 v[zgW+\i], 0x0f0f0f0f, v[zgq+\i]
+    .endr
+  .else
+    .irp i, 0, 1, 2, 3
+      v_and_b32_e32 v[zgW+\i], 0xf0f0f0f0, v[zgq+\i]
+    .endr
+    s_cmp_eq_u32 %[left], 1
+    s_cbranch_scc1 .Lzge_last\@_%=
+    global_load_b128 v[zgq:zgq+3], %[vw], %[wgt] offset:144+64*(\h)+32*((\g)/2)
+.Lzge_last\@_%=:
+  .endif
+.endm
+// 16 rows x 16 routes x 32 K. The fragment after this one loads meanwhile.
+.macro ZGE_UNIT g, f, out
+  .set zga, zgA+4*((\f)&1)
+  .set zgs, zgS+4*((\f)&1)
+  s_wait_dscnt 0x0
+  .if (\f) < 3
+    s_cmp_eq_u32 %[nf], (\f)+1
+    s_cbranch_scc1 .Lzge_only\@_%=
+    ZGE_LOAD \g, (\f)+1
+.Lzge_only\@_%=:
+  .endif
+  v_dual_mul_f32 v[zgP], v[zgX], v[zgs] :: v_dual_mul_f32 v[zgP+1], v[zgs], v[zgX+1]
+  v_dual_mul_f32 v[zgP+2], v[zgX+2], v[zgs] :: v_dual_mul_f32 v[zgP+3], v[zgs], v[zgX+4]
+  v_dual_mul_f32 v[zgP+4], v[zgX+5], v[zgs] :: v_dual_mul_f32 v[zgP+5], v[zgs], v[zgX+6]
+  v_dual_mul_f32 v[zgP+6], v[zgX+8], v[zgs] :: v_dual_mul_f32 v[zgP+7], v[zgs], v[zgX+9]
+  v_wmma_i32_16x16x16_iu8 v[zgD:zgD+7], v[zgW:zgW+1], v[zga:zga+1], 0.15915494 neg_lo:[0,1,0] clamp
+  v_wmma_i32_16x16x16_iu8 v[zgD:zgD+7], v[zgW+2:zgW+3], v[zga+2:zga+3], v[zgD:zgD+7] neg_lo:[0,1,0] clamp
+  s_delay_alu instid0(VALU_DEP_1)
+  .irp i, 0, 2, 4, 6
+    v_dual_subrev_f32 v[zgD+\i], 0.15915494, v[zgD+\i] :: v_dual_subrev_f32 v[zgD+\i+1], 0.15915494, v[zgD+\i+1]
+  .endr
+  s_delay_alu instid0(VALU_DEP_4)
+  .irp i, 0, 2, 4, 6
+    v_dual_fmac_f32 v[8*(\f)+\i], v[zgP+\i], v[zgD+\i] :: v_dual_fmac_f32 v[8*(\f)+\i+1], v[zgP+\i+1], v[zgD+\i+1]
+  .endr
+  .if (\f) < 3
+    s_cbranch_scc1 \out
+  .endif
+.endm
+.macro ZGE_GROUP h, g
+  ZGE_UNIT \g, 0, .Lzge_group\@_%=
+  ZGE_UNIT \g, 1, .Lzge_group\@_%=
+  ZGE_UNIT \g, 2, .Lzge_group\@_%=
+  ZGE_UNIT \g, 3, .Lzge_group\@_%=
+.Lzge_group\@_%=:
+  .if \g < 3
+    ZGE_LOAD (\g)+1, 0
+    ZGE_ROWS \h, (\g)+1
+    ZGE_NIBBLES \h, (\g)+1
+  .endif
+.endm
+// The min term of a phase: one F16 WMMA a fragment, its four groups as K 0-3
+// and lanes 16-31 zero. Its K 4-7 are zeros on the row side; the token side
+// has the next fragment's sums there, which are finite, or zeros.
+.macro ZGE_SUMS f, out
+  ds_load_b64 v[zgD+2*(\f):zgD+2*(\f)+1], %[lm] offset:(\f)*128
+  .if (\f) < 3
+    s_cmp_eq_u32 %[nf], (\f)+1
+    s_cbranch_scc0 .Lzge_more\@_%=
+  .endif
+  v_mov_b32_e32 v[zgD+2*(\f)+2], 0
+  v_mov_b32_e32 v[zgD+2*(\f)+3], 0
+  .if (\f) < 3
+    s_branch \out
+.Lzge_more\@_%=:
+  .endif
+.endm
+.macro ZGE_MIN f, out
+  v_wmma_f32_16x16x16_f16 v[8*(\f):8*(\f)+7], v[zgX:zgX+3], v[zgD+2*(\f):zgD+2*(\f)+3], v[8*(\f):8*(\f)+7]
+  .if (\f) < 3
+    s_cmp_eq_u32 %[nf], (\f)+1
+    s_cbranch_scc1 \out
+  .endif
+.endm
+.macro ZGE_MINS h
+  ds_load_b64 v[zgX:zgX+1], %[lrm] offset:8*(\h)
+  v_mov_b32_e32 v[zgX+2], 0
+  v_mov_b32_e32 v[zgX+3], 0
+  .irp f, 0, 1, 2, 3
+    ZGE_SUMS \f, .Lzge_sums\@_%=
+  .endr
+.Lzge_sums\@_%=:
+  s_wait_dscnt 0x0
+  .irp f, 0, 1, 2, 3
+    ZGE_MIN \f, .Lzge_mins\@_%=
+  .endr
+.Lzge_mins\@_%=:
+.endm
+.macro ZGE_PHASE h
+  ZGE_LOAD 0, 0
+  ZGE_ROWS \h, 0
+  ZGE_NIBBLES \h, 0
+  .irp g, 0, 1, 2, 3
+    ZGE_GROUP \h, \g
+  .endr
+  ZGE_MINS \h
+  ZGE_TURN %[rturn], %[la], %[ls], %[lm]
+.endm
+s_mov_b32 vcc_lo, 0xaaaaaaaa
+s_mov_b32 %[rturn], 0
+s_mov_b32 %[wturn], 0
+s_wait_alu depctr_sa_sdst(0) depctr_va_sdst(0) depctr_va_vcc(0)
+// Loads return in order. Asked for in this order, the ones after each
+// s_wait_loadcnt are the same in the first superblock as in the others.
+ZGE_ASK
+global_load_b128 v[zgH:zgH+3], %[vh], %[wgt]
+global_load_b128 v[zgQ:zgQ+3], %[vw], %[wgt]
+global_load_b128 v[zgQ+4:zgQ+7], %[vw], %[wgt] offset:32
+s_wait_loadcnt 3
+ZGE_STORE
+ZGE_ASK
+global_load_b128 v[zgQ+8:zgQ+11], %[vw], %[wgt] offset:64
+global_load_b128 v[zgQ+12:zgQ+15], %[vw], %[wgt] offset:96
+.p2align 6
+.Lzge_next_%=:
+  s_barrier_wait -1
+  s_wait_loadcnt 2
+  ZGE_STORE
+  s_cmp_eq_u32 %[left], 1
+  s_cbranch_scc1 .Lzge_a_%=
+  ZGE_ASK
+.Lzge_a_%=:
+  ZGE_SCALES
+  s_cmp_eq_u32 %[left], 1
+  s_cbranch_scc1 .Lzge_b_%=
+  global_load_b128 v[zgH:zgH+3], %[vh], %[wgt] offset:144
+.Lzge_b_%=:
+  ZGE_PHASE 0
+  s_barrier_wait -1
+  s_cmp_eq_u32 %[left], 1
+  s_cbranch_scc1 .Lzge_c_%=
+  s_wait_loadcnt 3
+  ZGE_STORE
+  ZGE_ASK
+  s_branch .Lzge_d_%=
+.Lzge_c_%=:
+  s_wait_loadcnt 0
+.Lzge_d_%=:
+  ZGE_PHASE 1
+  s_add_nc_u64 %[wgt], %[wgt], 144
+  s_add_co_i32 %[left], %[left], -1
+  s_wait_alu depctr_sa_sdst(0)
+  s_cmp_lg_u32 %[left], 0
+  s_cbranch_scc1 .Lzge_next_%=
+.irp m, ASK, TURN, STORE, SCALES, LOAD, ROW, ROWS, NIBBLES, UNIT, GROUP, SUMS, MIN, MINS, PHASE
+  .purgem ZGE_\m
+.endr
+)"
+        : "={v[0:7]}"(c0), "={v[8:15]}"(c1), "={v[16:23]}"(c2), "={v[24:31]}"(c3),
+          [wgt] "+&s"(wgt), [act] "+&s"(act), [left] "+&s"(left),
+          [rturn] "=&s"(rturn), [wturn] "=&s"(wturn), [step] "=&s"(step),
+          [la] "+&v"(la), [ls] "+&v"(ls), [lm] "+&v"(lm), [sa] "+&v"(sa), [ss] "+&v"(ss), [sm] "+&v"(sm)
+        : "{v[0:7]}"(c0), "{v[8:15]}"(c1), "{v[16:23]}"(c2), "{v[24:31]}"(c3),
+          [plane] "s"(plane), [nf] "s"(nf), [buffer] "s"(kM256Buffer),
+          [even] "s"(67108864.0f), [odd] "s"(4194304.0f), // 2^26, 2^22
+          [vw] "v"((wid * 16u + q) * row_bytes + 16u + hi * 16u), [vh] "v"((wid * 16u + (lane >> 1)) * row_bytes),
+          [va] "v"(src * 144u + 16u + piece * 16u), [vs] "v"(src * 144u + scale * 4u),
+          [lrm] "v"(at + (hi ? kM256Zeros : kM256Mins + (wid * 16u + q) * 16u)),
+          [srm] "v"(at + (wid * 16u + (lane >> 1)) * 16u + odd * 8u),
+          [buf] "i"(kM256Buffer), [min] "i"(kM256Mins)
+        : "memory", "scc", "vcc",
+          "v32", "v33", "v34", "v35", "v36", "v37", "v38", "v39", "v40", "v41", "v42", "v43", "v44", "v45", "v46",
+          "v47", "v48", "v49", "v50", "v51", "v52", "v53", "v54", "v55", "v56", "v57", "v58", "v59", "v60", "v61",
+          "v62", "v63", "v64", "v65", "v66", "v67", "v68", "v69", "v70", "v71", "v72", "v73", "v74", "v75", "v76",
+          "v77", "v78", "v79", "v80", "v81", "v82", "v83", "v84", "v85", "v86", "v87", "v88", "v89", "v90", "v91",
+          "v92", "v93", "v94", "v95", "v96", "v97", "v98", "v99", "v100", "v101", "v102", "v103", "v104");
+    const zinc_m256_f8 sums[4] = {c0, c1, c2, c3};
+    #pragma unroll
+    for (unsigned f = 0; f < 4u; ++f) {
+        if (f >= nf) break;
+        const unsigned to = order[t0 + f * 16u + q];
+        if (to == INV) continue;
+        float4* out = (float4*)(y + (size_t)(to >> 16) * pc.dst_tok_stride + (size_t)(to & 0xFFFFu) * pc.M + m0 + wid * 16u + hi * 8u);
+        out[0] = make_float4(sums[f][0], sums[f][1], sums[f][2], sums[f][3]);
+        out[1] = make_float4(sums[f][4], sums[f][5], sums[f][6], sums[f][7]);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_num_vgpr(120))) void gemm_q4k_experts_grouped_i8_m256(
+    const unsigned* a, const unsigned char* xq, const unsigned* order,
+    const unsigned* tile_expert, float* y, GroupedI8Push pc) {
+    zinc_gemm_q4k_experts_m256(a, xq, order, tile_expert, y, pc);
+}
+
 extern "C" __global__ __launch_bounds__(256, 2) void gemm_q4k_experts_grouped_i8_t16_direct_v2(
     const unsigned* a, const unsigned char* xq, const unsigned* order,
     const unsigned* tile_expert, float* y, GroupedI8Push pc) {
@@ -16061,6 +16422,7 @@ extern "C" __global__ void gemm_q4k_experts_grouped_i8_direct() {}
 extern "C" __global__ void gemm_q4k_experts_grouped_i8_t16() {}
 extern "C" __global__ void gemm_q4k_experts_grouped_i8_t16_direct() {}
 extern "C" __global__ void gemm_q4k_experts_grouped_i8_direct_v2() {}
+extern "C" __global__ void gemm_q4k_experts_grouped_i8_m256() {}
 extern "C" __global__ void gemm_q4k_experts_grouped_i8_t16_direct_v2() {}
 extern "C" __global__ void gemm_q4k_experts_grouped_i8_t16_m64() {}
 extern "C" __global__ void gemm_q4k_experts_grouped_i8_t16_m32() {}
@@ -21634,6 +21996,440 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_hc_up_mix_wmma_q8(
 #elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
 extern "C" __global__ void qwen4_hc_up_mix_wmma() {}
 extern "C" __global__ void qwen4_hc_up_mix_wmma_q8() {}
+#endif
+
+// ---- One launch for a prompt chunk's mixer ---------------------------------
+// qwen4_hc_combine_norm of the block before, the down projection (a hipBLAS
+// GEMM over four K-slices), qwen4_hc_lo_f16 and qwen4_hc_up_mix_wmma(_q8), for
+// groups of 32 tokens that pass through all four while they are in the cache.
+// As launches each of them starts from what the one before wrote for the whole
+// chunk: 67 MB of residual streams are read, written and read again, and their
+// 34 MB F16 copy is written and read, through the last-level cache or memory.
+// Here a stream's 32 rows stay in one block's registers from the combine to
+// the product, so the F16 copy never leaves the block, and the up mix finds
+// the streams' rows in the cache.
+//
+// Blocks take roles in the order they start (a ticket from sync[0]), and step
+// e of six tickets holds
+//   D(e, s), s = 0..3: group e, stream s. res += hidden * scale, the row's
+//     norm, and its F16 rows times the down weights: four partial sums over
+//     2,048 of the 8,192 columns, one a stream, into part.
+//   U(e - lag, h), h = 0..1: once the group's four D have counted themselves
+//     done, its low-rank values (part's four sums) and the up mix of 1,024
+//     of the 2,048 columns.
+// A U only waits for lower tickets, whose blocks run already, so the launch
+// cannot deadlock on any number of blocks. With lag steps between a group's
+// two roles it seldom has to wait. sync[32 + g] counts group g's D blocks, and
+// its U blocks in steps of 256. The last ticket and a group's last U put
+// their words back to 0 for the next launch; sync[1] is set if a wait gives up.
+//
+// Every value is the four launches', bit for bit:
+// - the sums and roundings are written as those kernels write them. Where they
+//   stored an F32 value and converted it later, an empty asm statement keeps the
+//   compiler from joining both roundings into one operation;
+// - the product adds up K in hipBLASLt's order for this problem (260 rows,
+//   from 193 tokens on, gfx1201): each 16 x 16 tile is one chain of matrix-core
+//   products over 128 steps of 16 K that starts at K = 128 * ((t >> k_shift) % 16)
+//   and wraps at 2,048. k_shift is 6, 7 or 8: hipBLASLt has kernels of 64, 128
+//   and 256 tokens a workgroup and picks one by the number of tokens. The
+//   host finds out which at start-up, and keeps the four launches for the
+//   lengths where none of the three gives hipBLASLt's sums.
+//
+// 1,024 threads: 32 waves, two columns of a stream a thread. With 96 vector
+// registers a wave two blocks fit a workgroup processor, 64 the R9700. The
+// pieces of asm that order the loads keep the compiler from gathering them,
+// which would take more registers than that.
+// grid = 6 * (ceil(T / 32) + lag), block = 1024. n == 2048, hc == 4, rank == 256,
+// stride == 260. part has room for whole groups: ceil(T / 32) * 32 * 4 * 272.
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL) // gfx12 WMMA: not built for Intel
+struct HcMixerPush { unsigned n, T, rank, stride; float eps; unsigned lag, k_shift, x16_mode, x16_lo, acc_zero; };
+typedef _Float16 ZincMixHalf8 __attribute__((ext_vector_type(8)));
+typedef float ZincMixFloat8 __attribute__((ext_vector_type(8)));
+typedef unsigned short ZincMixUshort8 __attribute__((ext_vector_type(8)));
+#define ZINC_MIX_WMMA(a, b, c) __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c)
+// Loads before it stay before it; with a value, that is also computed by then.
+#define ZINC_MIX_ORDER() asm volatile("" ::: "memory")
+#define ZINC_MIX_READY(v) asm volatile("" : "+v"(v) :: "memory")
+
+// 1 / (1 + expf(-x)) in 14 instructions instead of 24: the steps the compiler
+// makes of expf without its two range checks, and the reciprocal without
+// scaling. The same bits for every x from -87.3 up (all 2^32 inputs compared on
+// gfx1201). Below that the quotient is a denormal, which this makes 0, and a
+// NaN gives 0: zinc_mix_tile looks out for both.
+__device__ __forceinline__ float zinc_sigmoid_short(float x) {
+#pragma clang fp contract(off)
+    const float z = __builtin_amdgcn_fmed3f(x, -105.0f, 105.0f);
+    const float hi = z * -0x1.715476p+0f; // -z / ln 2 in two parts
+    const float lo = __builtin_fmaf(z, -0x1.4ae0bep-26f, __builtin_fmaf(z, -0x1.715476p+0f, -hi));
+    const float whole = __builtin_rintf(hi), frac = hi - whole, a = frac + lo;
+    const float y = 1.0f + __builtin_amdgcn_ldexpf(__builtin_amdgcn_exp2f(a), (int)whole);
+    const float q = __builtin_amdgcn_rcpf(y);
+    return __builtin_amdgcn_div_fixupf(__builtin_fmaf(__builtin_fmaf(-y, q, 1.0f), q, q), y, 1.0f);
+}
+
+// One stream's part in the up mix of a tile, 16 columns for a group's 32 tokens
+// (ta and tb = ta + 16 are a lane's two, va and vb whether the chunk has them),
+// added to sum. Returns the least of low and the lane's gates, or NaN if one is
+// NaN. LONG: with the sigmoid as qwen4_hc_up_mix_wmma writes it.
+struct ZincMixTile { const _Float16 *wr, *ba, *bb; const float *wn, *res, *rinv; unsigned ib, ta, tb; bool va, vb; };
+template <bool LONG>
+__device__ __forceinline__ float zinc_mix_stream(const ZincMixTile& x, unsigned s, float (&sum)[2][8], float low) {
+    constexpr unsigned N = 2048u, RANK = 256u;
+    const ZincMixHalf8 zero8 = {};
+    ZincMixFloat8 gate[2] = { (ZincMixFloat8){}, (ZincMixFloat8){} };
+    #pragma unroll 1
+    for (unsigned k = 0; k < RANK; k += 64u) {
+        #pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) {
+            const ZincMixHalf8 a = *(const ZincMixHalf8*)(x.wr + (size_t)s * N * RANK + k + 8u * j);
+            const ZincMixHalf8 b0 = x.va ? *(const ZincMixHalf8*)(x.ba + k + 8u * j) : zero8;
+            const ZincMixHalf8 b1 = x.vb ? *(const ZincMixHalf8*)(x.bb + k + 8u * j) : zero8;
+            gate[0] = ZINC_MIX_WMMA(a, b0, gate[0]);
+            gate[1] = ZINC_MIX_WMMA(a, b1, gate[1]);
+        }
+    }
+    const float4 w0 = *(const float4*)(x.wn + s * N + x.ib), w1 = *(const float4*)(x.wn + s * N + x.ib + 4u);
+    #pragma unroll
+    for (unsigned f = 0; f < 2u; ++f) {
+        if (!(f == 0u ? x.va : x.vb)) continue;
+        const unsigned t = f == 0u ? x.ta : x.tb;
+        const float* rr = x.res + (size_t)t * 4u * N + s * N + x.ib;
+        const float ri = x.rinv[(size_t)t * 4u + s];
+        const float4 r0 = *(const float4*)rr, r1 = *(const float4*)(rr + 4u);
+        const float xv[8] = { (r0.x * ri) * w0.x, (r0.y * ri) * w0.y, (r0.z * ri) * w0.z, (r0.w * ri) * w0.w,
+                              (r1.x * ri) * w1.x, (r1.y * ri) * w1.y, (r1.z * ri) * w1.z, (r1.w * ri) * w1.w };
+        #pragma unroll
+        for (unsigned l = 0; l < 8u; ++l) {
+            if constexpr (LONG) {
+                sum[f][l] += xv[l] * (1.0f / (1.0f + expf(-gate[f][l])));
+            } else {
+                sum[f][l] += xv[l] * zinc_sigmoid_short(gate[f][l]);
+                low = __builtin_elementwise_minimum(low, gate[f][l]);
+            }
+        }
+    }
+    return low;
+}
+
+template <bool Q8>
+__device__ __forceinline__ void zinc_hc_mixer(
+    float* __restrict__ res, const float* __restrict__ hidden, float* __restrict__ lo, const float* __restrict__ wn,
+    const half* __restrict__ d16, const half* __restrict__ u16, float* __restrict__ rinv, float* __restrict__ part,
+    unsigned* sync, float* __restrict__ mixed, float* __restrict__ acc, half* __restrict__ x16,
+    unsigned char* __restrict__ q8, HcMixerPush pc) {
+    constexpr unsigned N = 2048u, RANK = 256u, GT = 32u; // GT: tokens a group
+    constexpr unsigned PW = 272u;   // floats a row of part: 260 and 12 so that rows start on whole 64 bytes
+    constexpr unsigned LW = 264u;   // F16 values a token row in LDS: 256 and 8 against bank conflicts
+    constexpr unsigned AHEAD = 4u;  // steps the down weights are read before their product
+    __shared__ __attribute__((aligned(16))) _Float16 xl[2][GT * LW];
+    __shared__ float sh[GT][32];
+    __shared__ float rv[GT];
+    __shared__ unsigned tick;
+    // readfirstlane: the compiler then knows that a branch on it is the wave's.
+    const unsigned lane = threadIdx.x & 31u, wid = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+    const unsigned c = lane & 15u, h = lane >> 4; // a lane's column and row half of a 16 x 16 tile
+    const unsigned G = (pc.T + GT - 1u) / GT, total = 6u * (G + pc.lag);
+    if (threadIdx.x == 0u) {
+        tick = atomicAdd(sync, 1u);
+        if (tick + 1u == total) *(volatile unsigned*)sync = 0u; // the launch's last ticket
+    }
+    __syncthreads();
+    const unsigned step = tick / 6u, pos = tick % 6u;
+    unsigned* done = sync + 32u;
+    if (pos % 3u != 2u) {
+        // ---- D(g, s)
+        const unsigned g = step, s = pos / 3u * 2u + pos % 3u;
+        if (g >= G) return;
+        const unsigned t0 = g * GT, nt = pc.T - t0 < GT ? pc.T - t0 : GT;
+        const unsigned i0 = threadIdx.x, i1 = i0 + 1024u;
+        float* rs = res + (size_t)t0 * 4u * N + s * N;
+        const float* hs = hidden + (size_t)t0 * N;
+        // As qwen4_hc_combine_norm: lane t holds token t's scale.
+        const float inj = lo[(size_t)(t0 + (lane < nt ? lane : 0u)) * pc.stride + pc.rank + s];
+        const float scale = (1.0f / (1.0f + expf(-inj))) * 2.0f;
+        float r[GT][2], sq[GT];
+        #pragma unroll
+        for (unsigned t = 0; t < GT; ++t) {
+            if (t < nt) { r[t][0] = rs[(size_t)t * 4u * N + i0]; r[t][1] = rs[(size_t)t * 4u * N + i1]; }
+            else { r[t][0] = 0.0f; r[t][1] = 0.0f; }
+        }
+        #pragma unroll
+        for (unsigned t = 0; t < GT; ++t) {
+            const float sc = zinc_shfl_uniform(scale, t);
+            if (t < nt) {
+                r[t][0] = fmaf(hs[(size_t)t * N + i0], sc, r[t][0]);
+                r[t][1] = fmaf(hs[(size_t)t * N + i1], sc, r[t][1]);
+                rs[(size_t)t * 4u * N + i0] = r[t][0];
+                rs[(size_t)t * 4u * N + i1] = r[t][1];
+            }
+            sq[t] = fmaf(r[t][1], r[t][1], r[t][0] * r[t][0]);
+        }
+        // zinc_block_reduce_sum_all for the 32 rows at once: the wave sums
+        // first (row by lane), then wave t adds up row t's.
+        zinc_warp_sums<(int)GT>(sq, lane);
+        sh[zinc_warp_sums_base<(int)GT>(lane)][wid] = sq[0];
+        __syncthreads();
+        {
+            const float v = zinc_warp_reduce_sum_full(sh[wid][lane]);
+            if (lane == 0u) {
+                const float ri = rsqrtf(v / (float)pc.n + pc.eps);
+                rv[wid] = ri;
+                if (wid < nt) rinv[(size_t)(t0 + wid) * 4u + s] = ri;
+            }
+        }
+        __syncthreads();
+        const float w0 = wn[s * N + i0], w1 = wn[s * N + i1];
+        half2 x[GT];
+        #pragma unroll
+        for (unsigned t = 0; t < GT; ++t) {
+            const float ri = rv[t];
+            float v0 = (r[t][0] * ri) * w0, v1 = (r[t][1] * ri) * w1;
+            asm volatile("" : "+v"(v0), "+v"(v1)); // rounded to F32 first, as qwen4_hc_combine_norm does
+            x[t].x = __float2half(v0);
+            x[t].y = __float2half(v1);
+        }
+        // The product with the down weights' 2,048 columns of this stream. Eight
+        // stages of 256 columns: the eight waves that hold them put them in
+        // LDS, and 17 waves multiply one row tile of 16 each (the last has
+        // four rows) with both token tiles.
+        const unsigned k0 = 128u * ((t0 >> pc.k_shift) & 15u);
+        const bool busy = wid < 17u;
+        const _Float16* dr = (const _Float16*)d16 + (size_t)wid * 16u * 4u * N + s * N;
+        const unsigned doff = (wid < 16u || c < 4u ? c : 0u) * 8u * N + h * 16u; // bytes: row c, eight K a lane half
+        ZincMixFloat8 a0 = {}, a1 = {};
+        ZincMixHalf8 qa[AHEAD];
+        if (busy) {
+            #pragma unroll
+            for (unsigned i = 0; i < AHEAD; ++i) qa[i] = *(const ZincMixHalf8*)((const char*)(dr + ((k0 + 16u * i) & 2047u)) + doff);
+        }
+        #pragma unroll 1
+        for (unsigned st = 0; st < 8u; ++st) {
+            const unsigned ks = (k0 + 256u * st) & 2047u;
+            _Float16* xb = xl[st & 1u];
+            const unsigned e0 = (i0 - ks) & 2047u, e1 = (i1 - ks) & 2047u;
+            if (((wid * 32u - ks) & 2047u) < 256u) {
+                #pragma unroll
+                for (unsigned t = 0; t < GT; ++t) ((half*)xb)[t * LW + e0] = x[t].x;
+            }
+            if (((wid * 32u + 1024u - ks) & 2047u) < 256u) {
+                #pragma unroll
+                for (unsigned t = 0; t < GT; ++t) ((half*)xb)[t * LW + e1] = x[t].y;
+            }
+            __syncthreads();
+            if (busy) {
+                #pragma unroll
+                for (unsigned j = 0; j < 16u; ++j) {
+                    const ZincMixHalf8 b0 = *(const ZincMixHalf8*)(xb + c * LW + 16u * j + h * 8u);
+                    const ZincMixHalf8 b1 = *(const ZincMixHalf8*)(xb + (c + 16u) * LW + 16u * j + h * 8u);
+                    ZINC_MIX_ORDER();
+                    a0 = ZINC_MIX_WMMA(qa[j % AHEAD], b0, a0); ZINC_MIX_READY(a0);
+                    a1 = ZINC_MIX_WMMA(qa[j % AHEAD], b1, a1); ZINC_MIX_READY(a1);
+                    unsigned o = doff; // a value of its own here, or whole addresses stay in registers
+                    asm volatile("" : "+v"(o));
+                    qa[j % AHEAD] = *(const ZincMixHalf8*)((const char*)(dr + ((ks + 16u * (j + AHEAD)) & 2047u)) + o);
+                    ZINC_MIX_ORDER();
+                }
+            }
+        }
+        // part[g][s][token of the group][272]: a lane has column c, rows h * 8 on.
+        if (busy) {
+            float* p = part + (((size_t)g * 4u + s) * GT + c) * PW + wid * 16u + h * 8u;
+            *(float4*)p = make_float4(a0[0], a0[1], a0[2], a0[3]);
+            *(float4*)(p + 4u) = make_float4(a0[4], a0[5], a0[6], a0[7]);
+            p += 16u * PW;
+            *(float4*)p = make_float4(a1[0], a1[1], a1[2], a1[3]);
+            *(float4*)(p + 4u) = make_float4(a1[4], a1[5], a1[6], a1[7]);
+        }
+        zinc_chain_signal(done + g);
+        return;
+    }
+    // ---- U(g, half)
+    if (step < pc.lag) return;
+    const unsigned g = step - pc.lag, half_ = pos / 3u;
+    const unsigned t0 = g * GT;
+    if (threadIdx.x == 0u) {
+        unsigned spins = 0u;
+        while ((zinc_chain_load(done + g) & 255u) < 4u) {
+            __builtin_amdgcn_s_sleep(1);
+            if (++spins == (1u << 22)) { atomicOr(sync + 1, 1u); break; }
+        }
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    }
+    __syncthreads();
+    // As qwen4_hc_lo_f16: the four partial sums in slice order, a quarter of
+    // them, SiLU and F16 for the low-rank values (wave t: token t, eight values
+    // a lane), and the token's four inject values as they are.
+    _Float16* act = xl[0];
+    {
+        const float* pg = part + (size_t)g * 4u * GT * PW;
+        const unsigned t = threadIdx.x >> 5, j = lane * 8u;
+        #pragma unroll
+        for (unsigned q = 0; q < 2u; ++q) {
+            float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
+            #pragma unroll
+            for (unsigned z = 0; z < 4u; ++z) {
+                const float4 p = *(const float4*)(pg + ((size_t)z * GT + t) * PW + j + 4u * q);
+                sum.x += p.x; sum.y += p.y; sum.z += p.z; sum.w += p.w;
+            }
+            const float v[4] = { sum.x * 0.25f, sum.y * 0.25f, sum.z * 0.25f, sum.w * 0.25f };
+            #pragma unroll
+            for (unsigned e = 0; e < 4u; ++e) ((half*)act)[t * LW + j + 4u * q + e] = zinc_f32_stored_to_f16(v[e] / (1.0f + expf(-v[e])));
+        }
+        if (half_ == 0u && lane < 4u && t0 + t < pc.T) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (unsigned z = 0; z < 4u; ++z) sum += pg[((size_t)z * GT + t) * PW + RANK + lane];
+            lo[(size_t)(t0 + t) * pc.stride + pc.rank + lane] = sum * 0.25f;
+        }
+    }
+    __syncthreads();
+    // As zinc_hc_up_mix_wmma, for 32 columns a wave in two tiles of 16. Tokens
+    // past the chunk's end count as zero in the products and store nothing.
+    const unsigned kh = h * 32u;
+    const unsigned ta = t0 + c, tb = ta + 16u;
+    const bool va = ta < pc.T, vb = tb < pc.T;
+    const _Float16* ba = act + c * LW + kh;
+    const _Float16* bb = act + (c + 16u) * LW + kh;
+    float keep[2][8]; // the first tile's columns, for the quantizer
+    #pragma unroll
+    for (unsigned it = 0; it < 2u; ++it) {
+        const unsigned ir = half_ * 1024u + wid * 32u + it * 16u; // the tile's first column
+        const _Float16* wr = (const _Float16*)u16 + (size_t)(ir + c) * RANK + kh;
+        const unsigned ib = ir + h * 8u;
+        const ZincMixTile tile = { wr, ba, bb, wn, res, rinv, ib, ta, tb, va, vb };
+        float sum[2][8], low = 0.0f;
+        #pragma unroll
+        for (unsigned l = 0; l < 8u; ++l) { sum[0][l] = 0.0f; sum[1][l] = 0.0f; }
+        #pragma unroll
+        for (unsigned s = 0; s < 4u; ++s) low = zinc_mix_stream<false>(tile, s, sum, low);
+        // A gate the short sigmoid is not made for: the tile again with the
+        // long one. Only a column that all four streams shut (its output is
+        // about 1e-30 or less) could tell the difference.
+        if (__builtin_amdgcn_ballot_w32(!(low >= -87.0f)) != 0u) {
+            #pragma unroll
+            for (unsigned l = 0; l < 8u; ++l) { sum[0][l] = 0.0f; sum[1][l] = 0.0f; }
+            #pragma unroll 1
+            for (unsigned s = 0; s < 4u; ++s) zinc_mix_stream<true>(tile, s, sum, 0.0f);
+        }
+        #pragma unroll
+        for (unsigned f = 0; f < 2u; ++f) {
+            const unsigned t = f == 0u ? ta : tb;
+            float v[8];
+            #pragma unroll
+            for (unsigned l = 0; l < 8u; ++l) v[l] = sum[f][l] * 0.25f;
+            if (t < pc.T) {
+                const size_t o = (size_t)t * N + ib;
+                *(float4*)(mixed + o) = make_float4(v[0], v[1], v[2], v[3]);
+                *(float4*)(mixed + o + 4u) = make_float4(v[4], v[5], v[6], v[7]);
+                if (pc.x16_mode != 0u) {
+                    ZincMixUshort8 hi, lo8;
+                    #pragma unroll
+                    for (unsigned l = 0; l < 8u; ++l) {
+                        float x = v[l];
+                        asm volatile("" : "+v"(x)); // the stored F32 value, as f32_to_f16 reads it
+                        const half hv = __float2half_rn(x);
+                        hi[l] = __half_as_ushort(hv);
+                        lo8[l] = __half_as_ushort(__float2half_rn(x - __half2float(hv)));
+                    }
+                    *(ZincMixUshort8*)((unsigned short*)x16 + o) = hi;
+                    if (pc.x16_mode == 2u) *(ZincMixUshort8*)((unsigned short*)x16 + pc.x16_lo + o) = lo8;
+                }
+                if (pc.acc_zero != 0u) {
+                    *(float4*)(acc + o) = make_float4(0.f, 0.f, 0.f, 0.f);
+                    *(float4*)(acc + o + 4u) = make_float4(0.f, 0.f, 0.f, 0.f);
+                }
+            }
+            if constexpr (Q8) {
+                if (it == 0u) {
+                    #pragma unroll
+                    for (unsigned l = 0; l < 8u; ++l) keep[f][l] = v[l];
+                    continue;
+                }
+                // quantize_act_q8_0's steps for the wave's 32 columns. Its lane i
+                // is here tile i >> 4, lane half (i >> 3) & 1 and register i & 7,
+                // so its exchanges at distance 16, 4, 2 and 1 are between
+                // registers and the one at 8 between the lane halves.
+                float am = 0.0f, su[8];
+                #pragma unroll
+                for (unsigned l = 0; l < 8u; ++l) { am = fmaxf(am, fmaxf(fabsf(keep[f][l]), fabsf(v[l]))); su[l] = keep[f][l] + v[l]; }
+                am = fmaxf(am, zinc_shfl_xor(am, 16));
+                #pragma unroll
+                for (unsigned l = 0; l < 8u; ++l) su[l] += zinc_shfl_xor(su[l], 16);
+                float sv = ((su[0] + su[4]) + (su[2] + su[6])) + ((su[1] + su[5]) + (su[3] + su[7]));
+                float d = am / 127.0f;
+                const float qs = 127.0f / fmaxf(am, 1e-5f);
+                unsigned pk[4];
+                #pragma unroll
+                for (unsigned q = 0; q < 4u; ++q) {
+                    pk[q] = 0u;
+                    #pragma unroll
+                    for (unsigned e = 0; e < 4u; ++e) {
+                        const float val = q < 2u ? keep[f][q * 4u + e] : v[(q - 2u) * 4u + e];
+                        pk[q] |= ((unsigned)max(-127, min(127, __float2int_rn(val * qs))) & 255u) << (8u * e);
+                    }
+                }
+                if (t < pc.T) {
+                    const unsigned i32 = half_ * 1024u + wid * 32u, gq = (i32 >> 5) & 3u;
+                    unsigned char* ob = q8 + ((size_t)(i32 >> 7) * pc.T + t) * 144u;
+                    *(uint2*)(ob + 16u + gq * 32u + h * 8u) = make_uint2(pk[0], pk[1]);
+                    *(uint2*)(ob + 16u + gq * 32u + 16u + h * 8u) = make_uint2(pk[2], pk[3]);
+                    if (h == 0u) {
+                        asm volatile("" : "+v"(d), "+v"(sv));
+                        *(unsigned*)(ob + gq * 4u) = (unsigned)zinc_float_to_half(d) | (unsigned)zinc_float_to_half(sv) << 16;
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        if ((atomicAdd(done + g, 256u) >> 8) == 1u) *(volatile unsigned*)(done + g) = 0u; // both halves are done
+    }
+}
+#define ZINC_HC_MIXER(NAME, Q8) \
+    extern "C" __global__ __launch_bounds__(1024) __attribute__((amdgpu_num_vgpr(96))) void NAME( \
+        float* __restrict__ res, const float* __restrict__ hidden, float* __restrict__ lo, const float* __restrict__ wn, \
+        const half* __restrict__ d16, const half* __restrict__ u16, float* __restrict__ rinv, float* __restrict__ part, \
+        unsigned* sync, float* __restrict__ mixed, float* __restrict__ acc, half* __restrict__ x16, \
+        unsigned char* __restrict__ q8, HcMixerPush pc) { \
+        zinc_hc_mixer<Q8>(res, hidden, lo, wn, d16, u16, rinv, part, sync, mixed, acc, x16, q8, pc); \
+    }
+ZINC_HC_MIXER(qwen4_hc_mixer, false)
+ZINC_HC_MIXER(qwen4_hc_mixer_q8, true)
+#undef ZINC_HC_MIXER
+#undef ZINC_MIX_READY
+#undef ZINC_MIX_ORDER
+#undef ZINC_MIX_WMMA
+
+// The start-up check's comparisons: count[0] += words that differ, count[1] +=
+// words compared.
+// qwen4_hc_mixer's partial sums, part[g][s][32][272], against the K-slices of
+// the hipBLAS launch, sums[s][T][260]. grid = (ceil(T / 32), 4), block = 260.
+struct HcMixerSumsPush { unsigned T; };
+extern "C" __global__ void qwen4_hc_mixer_sums_differ(const unsigned* sums, const unsigned* part, unsigned* count, HcMixerSumsPush pc) {
+    const unsigned g = blockIdx.x, s = blockIdx.y, j = threadIdx.x, t0 = g * 32u, nt = pc.T - t0 < 32u ? pc.T - t0 : 32u;
+    unsigned differ = 0u;
+    for (unsigned t = 0; t < nt; ++t)
+        differ += sums[((size_t)s * pc.T + t0 + t) * 260u + j] != part[(((size_t)g * 4u + s) * 32u + t) * 272u + j];
+    if (differ) atomicAdd(count, differ);
+    if (j == 0u) atomicAdd(count + 1, nt * 260u);
+}
+// Columns first to first + cols of `rows` rows of `stride` words.
+// grid = ceil(rows * cols / 256), block = 256.
+struct RowsDifferPush { unsigned rows, cols, stride, first; };
+extern "C" __global__ void rows_differ(const unsigned* a, const unsigned* b, unsigned* count, RowsDifferPush pc) {
+    const unsigned n = pc.rows * pc.cols, base = blockIdx.x * 256u, i = base + threadIdx.x;
+    if (threadIdx.x == 0u) atomicAdd(count + 1, n - base < 256u ? n - base : 256u);
+    if (i >= n) return;
+    const size_t at = (size_t)(i / pc.cols) * pc.stride + pc.first + i % pc.cols;
+    if (a[at] != b[at]) atomicAdd(count, 1u);
+}
+#elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
+extern "C" __global__ void qwen4_hc_mixer() {}
+extern "C" __global__ void qwen4_hc_mixer_q8() {}
+extern "C" __global__ void qwen4_hc_mixer_sums_differ() {}
+extern "C" __global__ void rows_differ() {}
 #endif
 
 // Fused mixer tail for small token counts, replacing qwen4_hc_lo, the up
