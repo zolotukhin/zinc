@@ -2672,7 +2672,7 @@ const ServePlanError = error{ TooManyQwen4Slots, Qwen4SlotContextTooLarge, Inval
 /// `context` is what one slot gets: `-c`, else the model's default.
 /// `kv_cache` is ZINC_KV_CACHE.
 ///
-/// Qwen4 serves one slot (its 262,144-token default, the Q8 cache past
+/// Qwen4 serves one slot (its 393,216-token default, the Q8 cache past
 /// 131,072 tokens, drafting and the prompt cache) unless `--parallel N` asks
 /// for 2 to 8. Its N slots then take the Q8 cache and share
 /// `qwen4_q8_slot_budget` positions, or with ZINC_KV_CACHE=f32 the F32 cache
@@ -2873,8 +2873,9 @@ fn logServePlanError(err: ServePlanError, config: Config, kv_cache: ?[]const u8)
 test "Qwen4 serves one slot unless --parallel asks for 2 to 8, which split the Q8 budget" {
     var cfg = std.mem.zeroes(@import("model/config.zig").ModelConfig);
     cfg.architecture = .qwen4;
-    const default_ctx: u32 = 262144;
-    // The default --parallel 4 is not a request for slots: one 256K slot,
+    const default_ctx = catalog_mod.nativeDefaultContext(catalog_mod.find("qwen4-35b-a3b-q4k-m").?.*, .rocm).?;
+    try std.testing.expectEqual(@as(u32, 393216), default_ctx);
+    // The default --parallel 4 is not a request for slots: one 384K slot,
     // whose format resolves from its context as before.
     try std.testing.expectEqual(ServePlan{ .slots = 1, .context = default_ctx }, try nativeServePlan(.{}, cfg, false, default_ctx, null));
     try std.testing.expectEqual(ServePlan{ .slots = 1, .context = default_ctx }, try nativeServePlan(.{ .max_parallel = 1, .max_parallel_explicit = true }, cfg, false, default_ctx, null));
@@ -2904,8 +2905,8 @@ test "Qwen4 serves one slot unless --parallel asks for 2 to 8, which split the Q
     try std.testing.expectError(error.TooManyQwen4Slots, nativeServePlan(.{ .max_parallel = 9, .max_parallel_explicit = true }, cfg, false, default_ctx, null));
     // A card that keeps the embeddings in host memory serves one slot.
     try std.testing.expectEqual(@as(u32, 1), (try nativeServePlan(.{ .max_parallel = 4, .max_parallel_explicit = true }, cfg, true, 65536, null)).slots);
-    // The Q8 budget is the default single slot's context.
-    try std.testing.expectEqual(catalog_mod.nativeDefaultContext(catalog_mod.find("qwen4-35b-a3b-q4k-m").?.*, .rocm).?, kv_storage_mod.qwen4_q8_slot_budget);
+    // Slots share less than the default single slot holds.
+    try std.testing.expect(kv_storage_mod.qwen4_q8_slot_budget < default_ctx);
 }
 
 /// Gemma 4 31B's GGUF dimensions, sliding-window layout included, for the
