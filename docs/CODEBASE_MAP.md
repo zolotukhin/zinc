@@ -233,6 +233,7 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | Qwen4 MoE verify kernels against decode's, bit for bit            | `tools/validate_rocm_moe_grouped.c`                                                   |
 | Qwen4 QSA selection, single and split, vs a reference and the CPU | `tools/validate_rocm_qsa_select.c`                                                    |
 | Qwen4 K/V split over device and system memory, vs device memory   | `tools/validate_rocm_qsa_far.c`                                                       |
+| Qwen4 QSA selection without stored scores, vs the kernels above   | `tools/validate_rocm_qsa_top.c`                                                       |
 | Qwen4 hc up/mix kernels against a reference, decode and verify    | `tools/validate_rocm_hc_up_mix.c`                                                     |
 | Qwen4 prefill GEMM table: survey and generator                    | `tools/rocm_lt_gemm_survey.cpp`, `tools/rocm_lt_gemm_table.py`                        |
 | Qwen4 prefill GEMM table at every token count, vs hipBLAS         | `tools/validate_rocm_lt_gemm.c`                                                       |

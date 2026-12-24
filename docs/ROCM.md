@@ -371,18 +371,21 @@ Their greedy output was checked against llama.cpp on an R9700.
 
 | Managed id                           | Base                                  | Download |        Peak VRAM |
 | ------------------------------------ | ------------------------------------- | -------: | ---------------: |
-| `qwen4-35b-a3b-abliterated-ud-q4k-m` | Qwen4 35B-A3B, abliterated, UD-Q4_K_M |  35.2 GB | 31.6 GiB at 256K |
+| `qwen4-35b-a3b-abliterated-ud-q4k-m` | Qwen4 35B-A3B, abliterated, UD-Q4_K_M |  35.2 GB | 31.5 GiB at 384K |
 | `inkling-2-mini-uncensored-ad-q4k`   | Inkling 2 Mini, uncensored, AD-Q4_K   |  16.5 GB |   16.3 GiB at 4K |
-| `swift-qwen4-35b-a3b-q4k-m`          | Swift Qwen4 35B-A3B, Q4_K_M           |  35.2 GB | 31.6 GiB at 256K |
+| `swift-qwen4-35b-a3b-q4k-m`          | Swift Qwen4 35B-A3B, Q4_K_M           |  35.2 GB | 31.6 GiB at 384K |
 
 The abliterated Qwen4 and Swift download as two split parts and merge like
 the main Qwen4. Their MTP blocks are inside the model files, so there is no
 `mtp.gguf`. Both default to 393,216 tokens with the Q8 KV cache, like the main
-Qwen4 (262,144 before 0.5.1). With 262,144 tokens they recalled three
-passphrases from a 257,999-token prompt. They prefill more slowly than the
-main model: that prompt took them about 83 s against 59 s, because their
-larger weights leave the F16 weight cache 1.8 GiB instead of 3.1, and some of
-their routed experts are not Q4_K.
+Qwen4 (262,144 before 0.5.1), and at that default each recalled the three
+codes planted in a 387,090-token prompt (R9700, 2026-12-24). In 0.5.1 they read
+prompts more slowly than the main model: that one took them 110 s against 71 s,
+since most of their routed experts are IQ4_XS, Q5_K or Q6_K instead of Q4_K.
+Builds after 0.5.1 have prompt kernels for those formats, and the abliterated
+Qwen4 reads it in 75 s, with the same output (`ZINC_MOE_MIXED_DIRECT=0` keeps
+the earlier kernels). Its larger weights still leave less memory for the F16
+weight cache.
 
 Uncensored Inkling stores its routed down experts as Q5_0, which the Vulkan
 Inkling engine does not read. Its Q4_K and Q5_0 matrices take a generic HIP

@@ -78,6 +78,31 @@ ZINC_INKLING_DRAFT_MODEL=/path/to/dspark-Inkling-2-Mini-Q8_0.gguf \
   zinc chat --model-id inkling-2-mini-q4-0 --context 4096 --parallel 1
 ```
 
+ZINC verifies only the leading drafts that the drafter itself rates likely:
+their combined draft probability must stay at or above
+`ZINC_INKLING_DRAFT_CONFIDENCE` (default 0.6). When even the first draft
+falls below it, that step runs as ordinary decoding, and so do the next 1, 2,
+4 or up to `ZINC_INKLING_DRAFT_PAUSE` (default 8, `0` to never pause) steps
+while that repeats. The threshold and the pause change speed only; greedy
+output is the same with drafting on or off. Set the threshold to `0` to verify
+every draft. For comparisons, these switches restore the earlier
+paths with the same output: `ZINC_INKLING_DSPARK_GRAPH=0` records each
+drafting-mode step instead of replaying a HIP graph,
+`ZINC_INKLING_VERIFY_GROUPED_FROM=3` verifies one or two drafts row by row,
+and `ZINC_INKLING_DSPARK_HEAD=0` selects the previous output-head kernels.
+
+Decode speed with drafting, relative to drafting off, on an R9700 at the
+defaults (five drafts per cycle). The runs were interleaved on a busy host,
+so the table gives ratios, not absolute speeds.
+
+| Prompt                              | Defaults | Earlier builds (every draft verified) |
+| ----------------------------------- | -------: | ------------------------------------: |
+| core                                |     1.10 |                                  0.80 |
+| context-medium                      |     1.29 |                                  1.04 |
+| context-long                        |     1.18 |                                  0.91 |
+| decode-extended                     |     1.26 |                                  0.99 |
+| translation, where most drafts fail |     0.89 |                                  0.46 |
+
 Select MTP in browser chat or set `enable_mtp: true` on an API request.
 Use `ZINC_INKLING_DSPARK_DEFAULT=1` to enable it by default or to use it for
 terminal prompts. [Comparison with llama.cpp and long-context measurements](/blog/2026-11-26-inkling-2-mini-amd-rx-9070-xt-radeon-ai-pro-r9700-benchmarks/).

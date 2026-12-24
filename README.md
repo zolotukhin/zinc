@@ -27,6 +27,7 @@ Metal preview, a browser chat.
   as with it off on all four benchmark prompts.
 - **Serves a 393,216-token (384K) context by default.** It reads a
   387,090-token prompt in 68.8 seconds and recalled every code planted in it.
+  After a 334,811-token prompt it still decodes 118 tok/s, 165 with drafting.
 
 The first two are from the [matched benchmark](#benchmarks) at a 4,096-token
 context, the last from [Long context](#long-context).
@@ -207,11 +208,18 @@ Time to read a prompt, measured on 2026-12-18 with the code 0.5.1 ships:
 |                       | 387,090 tokens | 68.8 s | 5,624 tok/s |
 | 524,288               | 510,743 tokens | 99.1 s | 5,154 tok/s |
 
-- **Decode after long prompts:** 0.5.0, at its 262,144-token default, decoded
-  115 tok/s after a 239,133-token prompt, 178 with MTP drafting. These rows
-  have not been re-measured for 0.5.1. After short prompts 0.5.1 decodes 5%
-  faster without drafting and 8–13% faster with it
-  ([0.5.0 against 0.5.1's code](https://zolotukhin.ai/blog/2026-12-18-zinc-after-0-5-0-qwen4-eight-sampled-requests-r9700/)).
+- **Decode after long prompts** barely slows. Tokens per second for a 256-token
+  reply at the default context, without and with MTP drafting, against 0.5.0
+  at its own default of 262,144 tokens (measured 2026-12-24):
+
+  | After a prompt of | 0.5.1 (MTP off / on) | 0.5.0 (MTP off / on) |
+  | ----------------- | -------------------: | -------------------: |
+  | 4,283 tokens      |            131 / 186 |            124 / 175 |
+  | 26,409 tokens     |            129 / 186 |            123 / 167 |
+  | 145,378 tokens    |            122 / 187 |            116 / 166 |
+  | 228,954 tokens    |            120 / 168 |            115 / 160 |
+  | 334,811 tokens    |            118 / 165 |                    – |
+
 - **Recall:** in a 25-minute test of the default, codes were planted in 36
   prompts of up to about 380,000 tokens, and every one was recalled.
 
