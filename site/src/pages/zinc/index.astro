@@ -175,7 +175,7 @@ zinc serve --model-id inkling-2-mini-q4-0 -c 4096 --parallel 1`} />
       <h2 id="harness-heading">Use OpenClaw, OpenCode, Hermes Agent, or Pi.</h2>
       <p>Start ZINC on your GPU machine, then run the agent in a second terminal.</p>
       <p>Stop the earlier chat server before starting this one. The HIP / ROCm example serves Qwen 3.5 9B with a 16K context for OpenClaw, OpenCode, and Pi. The Hermes guide uses a separate 64K setup. Follow the <a href="/zinc/docs/rocm/">HIP guide</a> for runtime prerequisites and GPU selection.</p>
-      <p>On a 32 GB R9700 with a HIP build from <code>main</code>, serve <a href={qwen4Setup}>Qwen4 35B-A3B</a> instead: <code>zinc serve --model-id qwen4-35b-a3b-q4k-m --parallel 1 --port 9090</code>. Its 262,144-token default also meets Hermes Agent's 64K minimum.</p>
+      <p>On a 32 GB R9700 with a HIP build from <code>main</code>, serve <a href={qwen4Setup}>Qwen4 35B-A3B</a> instead: <code>zinc serve --model-id qwen4-35b-a3b-q4k-m --parallel 1 --port 9090</code>. Its 393,216-token default also meets Hermes Agent's 64K minimum.</p>
     </div>
     <div class="terminal-wrap" data-harness-server>
       <TerminalWindow title="1. Start a model server" density="compact" code={`zinc serve --model-id qwen35-9b-q4k-m \\

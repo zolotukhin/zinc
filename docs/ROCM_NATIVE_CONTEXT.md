@@ -314,7 +314,9 @@ Managed `inkling-2-mini-q4-0` and `inkling-2-mini-uncensored-ad-q4k` start at
 Without `-c`, ZINC lowers the default in 4,096-token steps until the weights,
 those buffers and 0.6 GiB for the rest of the engine fit the card with 1 GiB to
 spare. It never goes below 4,096, the context tested on 16 GB cards, so a
-16 GB card keeps 4,096. `--check` prints the plan.
+16 GB card keeps 4,096. `--check` prints the plan. Prompt chunks wider than 64
+tokens take their scratch, about 0.5 GiB at 1,024 tokens, only from memory
+beyond that plan; see [prompt chunk size](RUNNING_ZINC.md#prompt-chunk-size-on-rocm).
 
 The allocated context does not slow a short prompt. The same 3,935-token chat
 request and 4,660-token raw completion were measured on the R9700:

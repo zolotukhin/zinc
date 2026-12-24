@@ -22044,12 +22044,14 @@ extern "C" __global__ void qwen4_mtp_input(const float* __restrict__ emb, const 
 // complete blocks that end at or before it; once there are more than n_top, it
 // keeps the n_top blocks with the highest sum over indexer heads of
 // relu(q_h . pooled), plus its own incomplete block (the reference implementation's qwen4exp).
-struct QsaKeyPush { unsigned dim, base, T, g0, kpool, rope_half; float eps; };
+// `ring`: rows of raw keys, position p at row p % ring (Qsa.ring): a key is
+// read only to pool the block it completes.
+struct QsaKeyPush { unsigned dim, base, T, g0, kpool, rope_half; float eps; unsigned ring; };
 
-// raw[base + t] = half(k[t]). grid = T, block = dim.
+// raw[(base + t) % ring] = half(k[t]). grid = T, block = dim.
 __device__ __forceinline__ void zinc_qsa_store_key(const float* k, half* raw, const unsigned t, const QsaKeyPush& pc) {
     const unsigned d = threadIdx.x;
-    if (t < pc.T && d < pc.dim) raw[(size_t)(pc.base + t) * pc.dim + d] = __float2half_rn(k[(size_t)t * pc.dim + d]);
+    if (t < pc.T && d < pc.dim) raw[(size_t)((pc.base + t) % pc.ring) * pc.dim + d] = __float2half_rn(k[(size_t)t * pc.dim + d]);
 }
 extern "C" __global__ void qwen4_qsa_store_keys(const float* k, half* raw, QsaKeyPush pc) {
     zinc_qsa_store_key(k, raw, blockIdx.x, pc);
@@ -22099,7 +22101,7 @@ __device__ __forceinline__ void zinc_qsa_pool_block(const half* raw, half* poole
     const size_t first = (size_t)g * pc.kpool;
     float x = 0.0f;
     if (d < pc.dim) {
-        for (unsigned m = 0; m < pc.kpool; ++m) x += __half2float(raw[(first + m) * pc.dim + d]);
+        for (unsigned m = 0; m < pc.kpool; ++m) x += __half2float(raw[(size_t)((first + m) % pc.ring) * pc.dim + d]);
         x *= 1.0f / (float)pc.kpool;
     }
     const float ss = zinc_block_reduce_sum_all(d < pc.dim ? x * x : 0.0f);
@@ -22619,7 +22621,7 @@ extern "C" __global__ void qwen4_qsa_store_keys_rows(const float* k, half* raw, 
     const unsigned i = blockIdx.x, d = threadIdx.x;
     if (d >= pc.key.dim) return;
     raw += (size_t)pc.t.slot[i] * pc.raw_stride;
-    raw[(size_t)pc.t.pos[i] * pc.key.dim + d] = __float2half_rn(k[(size_t)pc.t.row[i] * pc.key.dim + d]);
+    raw[(size_t)(pc.t.pos[i] % pc.key.ring) * pc.key.dim + d] = __float2half_rn(k[(size_t)pc.t.row[i] * pc.key.dim + d]);
 }
 // grid = entries, block = dim: the block an entry's key completes, if any.
 extern "C" __global__ void qwen4_qsa_pool_rows(const half* raw, half* pooled, const float* w, const float* inv_freq, QsaRowsPush pc) {
@@ -22830,9 +22832,11 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_select_mask(const fl
 // indexer selected for it, every complete block while it has at most n_top
 // (or every block without `use_mask`), and its incomplete tail.
 //
-// qwen4_qsa_tile_list writes, for tile i, list[i * stride ..] = block | bits << 16
-// for each such block in order, bits marking the tile's tokens that see it, and
-// counts[i] = their number. Blocks are kpool keys; the block index needs < 2^16.
+// qwen4_qsa_tile_list writes, for tile i, the entries list[i * stride ..] =
+// (block, bits) for each such block in order, bits marking the tile's tokens
+// that see it, and counts[i] = their number. Blocks are kpool keys. An entry is
+// two words (uint2), so the block index has 32 bits: a context past 262,144
+// tokens has more than 2^16 blocks.
 // grid = (ceil(T / 16)), block = 256.
 struct QsaTileListPush { unsigned T, base, kpool, n_top, words, stride, use_mask; };
 extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_tile_list(const unsigned* mask, unsigned* list, unsigned* counts, QsaTileListPush pc) {
@@ -22840,7 +22844,7 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_tile_list(const unsi
     const unsigned tid = threadIdx.x, t0 = blockIdx.x * 16u;
     const unsigned tn = min(16u, pc.T - t0);
     const unsigned end = (pc.base + t0 + tn - 1u) / pc.kpool + 1u;
-    unsigned* out = list + (size_t)blockIdx.x * pc.stride;
+    uint2* out = (uint2*)list + (size_t)blockIdx.x * pc.stride;
     unsigned running = 0u;
     for (unsigned g0 = 0u; g0 < end; g0 += 256u) {
         const unsigned g = g0 + tid;
@@ -22857,7 +22861,7 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_tile_list(const unsi
         }
         unsigned total;
         const unsigned at = zinc_qsa_scan(bits != 0u ? 1u : 0u, scan, total);
-        if (bits != 0u) out[running + at] = g | (bits << 16);
+        if (bits != 0u) out[running + at] = make_uint2(g, bits);
         running += total;
     }
     if (tid == 0u) counts[blockIdx.x] = running;
@@ -22891,7 +22895,7 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_tile_list_words(cons
     const unsigned tn = min(16u, pc.T - t0);
     const unsigned end = (pc.base + t0 + tn - 1u) / pc.kpool + 1u;
     const unsigned nwords = (end + 31u) >> 5;
-    unsigned* out = list + (size_t)blockIdx.x * pc.stride;
+    uint2* __restrict__ out = (uint2*)list + (size_t)blockIdx.x * pc.stride;
     unsigned running = 0u;
     for (unsigned w0 = 0u; w0 < nwords; w0 += 256u) {
         const unsigned w = w0 + tid, lo = w * 32u;
@@ -22911,7 +22915,7 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_tile_list_words(cons
             unsigned bits = 0u;
 #pragma unroll
             for (unsigned j = 0; j < 16u; ++j) bits |= ((vis[j] >> b) & 1u) << j;
-            out[o++] = (lo + b) | (bits << 16);
+            out[o++] = make_uint2(lo + b, bits);
         }
         running += total;
     }
@@ -22936,7 +22940,7 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_tile_list_quarters(c
     const unsigned end = (pc.base + t0 + tn - 1u) / pc.kpool + 1u;
     const unsigned nwords = (end + 31u) >> 5;
     const unsigned per = (nwords + 255u) >> 8, w0 = min(nwords, tid * per), w1 = min(nwords, w0 + per);
-    unsigned* out = list + (size_t)blockIdx.x * pc.stride;
+    uint2* __restrict__ out = (uint2*)list + (size_t)blockIdx.x * pc.stride;
     // Set index k = 15 - quarters (k = 0: all four ... k = 14: the first alone).
     unsigned cnt[15];
 #pragma unroll
@@ -22991,7 +22995,7 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_tile_list_quarters(c
                 unsigned bits = 0u;
 #pragma unroll
                 for (unsigned j = 0; j < 16u; ++j) bits |= ((vis[j] >> bpos) & 1u) << j;
-                out[o[k]++] = (w * 32u + bpos) | (bits << 16);
+                out[o[k]++] = make_uint2(w * 32u + bpos, bits);
             }
         }
     }
@@ -23101,13 +23105,21 @@ template <typename Kv> struct ZincQsaDirect {
     }
 };
 // A QSA attention step's eight tile-list entries, the same for the whole
-// block: eight consecutive words at a uniform address, one scalar load. The
+// block: sixteen consecutive words at a uniform address, scalar loads. The
 // caller zeroes those past count (no block) when it uses them, a step later;
-// the list buffer has 8 words of slack past the last tile's stride
+// the list buffer has 8 entries of slack past the last tile's stride
 // (allocSparse), so the read stays inside it.
-__device__ __forceinline__ void zinc_qsa_entries(const unsigned* __restrict__ tl, unsigned c, unsigned (&e)[8]) {
+// The entries come apart into blocks b and token bits t: two arrays of words,
+// which stay in registers where one of uint2 went to scratch. Their users pick
+// an element as `cond ? a[i] : a[j]`, never `a[cond ? i : j]`: an index the
+// compiler cannot fold holds the array in vector registers (v_movrels).
+__device__ __forceinline__ void zinc_qsa_entries(const uint2* __restrict__ tl, unsigned c, unsigned (&b)[8], unsigned (&t)[8]) {
 #pragma unroll
-    for (unsigned k = 0; k < 8u; ++k) e[k] = tl[c + k];
+    for (unsigned k = 0; k < 8u; ++k) {
+        const uint2 e = tl[c + k];
+        b[k] = e.x;
+        t[k] = e.y;
+    }
 }
 // PIPE (qwen4_qsa_attention_pipe / _skip; ZINC_QSA_ATTN_PIPE=0 for the plain
 // kernels): the step's entries come a step ahead as scalar loads, and its
@@ -23129,7 +23141,7 @@ __device__ __forceinline__ void zinc_qsa_attention(
     constexpr unsigned KS = 264u; // halves per K row: 256 + 8 keeps b128 reads conflict-free
     __shared__ __attribute__((aligned(16))) _Float16 ks[32u * KS];
     __shared__ __attribute__((aligned(16))) _Float16 vt[4u * 256u * 8u];
-    __shared__ unsigned ent[PIPE ? 1u : 8u];
+    __shared__ uint2 ent[PIPE ? 1u : 8u];
     static_assert(TPW == 16u || (PIPE && (TPW == 2u || TPW == 4u || TPW == 8u)), "TPW");
     constexpr unsigned HPW = 16u / TPW, WPG = TPW / 2u; // heads a wave, waves a token group
     const unsigned tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5;
@@ -23140,6 +23152,7 @@ __device__ __forceinline__ void zinc_qsa_attention(
     const bool tv = t < pc.T;
     const unsigned position = pc.base + t;
     const unsigned last = pc.base + min(pc.T, blockIdx.x * 16u + 16u) - 1u;
+    const unsigned sh = tc + 16u * hh; // the lane's bit in a word of two entries' token bits (below)
     const size_t kv_stride = (size_t)pc.kv_heads * 256u;
     const float scale = pc.scale ? __uint_as_float(pc.scale) : 0.0625f;
 
@@ -23159,32 +23172,40 @@ __device__ __forceinline__ void zinc_qsa_attention(
     for (unsigned r = 0; r < 16u; ++r) o[r] = (f8){};
     float m = -3.4e38f, l = 0.0f;
     const unsigned count = counts[blockIdx.x];
-    const unsigned* tl = list + (size_t)blockIdx.x * pc.stride;
+    const uint2* tl = (const uint2*)list + (size_t)blockIdx.x * pc.stride;
     // Threads 128-255 (waves 4-7) stage the odd block of each pair below.
     const bool upper = __builtin_amdgcn_readfirstlane(wave) >= 4u;
-    unsigned nx[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
-    if (PIPE && count != 0u) zinc_qsa_entries(tl, 0u, nx);
+    // Entries: blocks eb and token bits et; bits 0 is no block (padding).
+    unsigned nb[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u }, nt[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+    if (PIPE && count != 0u) zinc_qsa_entries(tl, 0u, nb, nt);
     for (unsigned c = 0; c < count; c += 8u) {
-        unsigned entry[8];
+        unsigned eb[8], et[8];
         if constexpr (PIPE) {
 #pragma unroll
-            for (unsigned k = 0; k < 8u; ++k) entry[k] = c + k < count ? nx[k] : 0u;
+            for (unsigned k = 0; k < 8u; ++k) {
+                eb[k] = c + k < count ? nb[k] : 0u;
+                et[k] = c + k < count ? nt[k] : 0u;
+            }
             __syncthreads(); // the previous step's readers are done
-            if (c + 8u < count) zinc_qsa_entries(tl, c + 8u, nx);
+            if (c + 8u < count) zinc_qsa_entries(tl, c + 8u, nb, nt);
         } else {
             __syncthreads(); // the previous step's readers are done
-            if (tid < 8u) ent[tid] = c + tid < count ? tl[c + tid] : 0u;
+            if (tid < 8u) ent[tid] = c + tid < count ? tl[c + tid] : make_uint2(0u, 0u);
             __syncthreads();
 #pragma unroll
-            for (unsigned k = 0; k < 8u; ++k) entry[k] = ent[k];
+            for (unsigned k = 0; k < 8u; ++k) {
+                eb[k] = ent[k].x;
+                et[k] = ent[k].y;
+            }
         }
         // K rows: 32 keys x 32 pieces of 8.
 #pragma unroll
         for (unsigned j = 0; j < 4u; ++j) {
             const unsigned i = tid + 256u * j, key = i >> 5, part = i & 31u;
-            const unsigned e = upper ? entry[2u * j + 1u] : entry[2u * j]; // entry[key >> 2]
-            const unsigned kp = (e & 0xFFFFu) * 4u + (key & 3u);
-            const bool use = (e >> 16) != 0u && kp <= last;
+            // Entry key >> 2.
+            const unsigned blk = upper ? eb[2u * j + 1u] : eb[2u * j], bits = upper ? et[2u * j + 1u] : et[2u * j];
+            const unsigned kp = blk * 4u + (key & 3u);
+            const bool use = bits != 0u && kp <= last;
             h8 x = {};
             if constexpr (PIPE) {
                 // kp lies in the cache either way: a padding entry is block 0,
@@ -23207,8 +23228,8 @@ __device__ __forceinline__ void zinc_qsa_attention(
             for (unsigned j = 0; j < 2u; ++j)
 #pragma unroll
                 for (unsigned s = 0; s < 2u; ++s) {
-                    const unsigned e = upper ? entry[4u * j + 2u + s] : entry[4u * j + s]; // entry[2 g + s]
-                    vy[j][s] = src.value8(e & 0xFFFFu, pc.kv_heads, kvh, (tid + 256u * j) & 127u, kv_stride);
+                    const unsigned blk = upper ? eb[4u * j + 2u + s] : eb[4u * j + s]; // entry 2 g + s
+                    vy[j][s] = src.value8(blk, pc.kv_heads, kvh, (tid + 256u * j) & 127u, kv_stride);
                 }
 #pragma unroll
             for (unsigned j = 0; j < 2u; ++j) {
@@ -23216,10 +23237,11 @@ __device__ __forceinline__ void zinc_qsa_attention(
                 h8 x[2];
 #pragma unroll
                 for (unsigned s = 0; s < 2u; ++s) {
-                    const unsigned e = upper ? entry[4u * j + 2u + s] : entry[4u * j + s], blk = e & 0xFFFFu;
+                    const unsigned blk = upper ? eb[4u * j + 2u + s] : eb[4u * j + s];
+                    const unsigned bits = upper ? et[4u * j + 2u + s] : et[4u * j + s];
 #pragma unroll
                     for (unsigned k = 0; k < 4u; ++k) {
-                        const bool z = (e >> 16) == 0u || blk * 4u + k > last;
+                        const bool z = bits == 0u || blk * 4u + k > last;
                         x[s][k] = z ? (_Float16)0 : vy[j][s][k];
                         x[s][4u + k] = z ? (_Float16)0 : vy[j][s][4u + k];
                     }
@@ -23236,8 +23258,9 @@ __device__ __forceinline__ void zinc_qsa_attention(
                 h8 x[2];
 #pragma unroll
                 for (unsigned s = 0; s < 2u; ++s) {
-                    const unsigned e = upper ? entry[4u * j + 2u + s] : entry[4u * j + s], blk = e & 0xFFFFu; // entry[2 g + s]
-                    x[s] = (e >> 16) != 0u ? src.value8(blk, pc.kv_heads, kvh, dp, kv_stride) : (h8){};
+                    const unsigned blk = upper ? eb[4u * j + 2u + s] : eb[4u * j + s]; // entry 2 g + s
+                    const unsigned bits = upper ? et[4u * j + 2u + s] : et[4u * j + s];
+                    x[s] = bits != 0u ? src.value8(blk, pc.kv_heads, kvh, dp, kv_stride) : (h8){};
 #pragma unroll
                     for (unsigned k = 0; k < 4u; ++k) if (blk * 4u + k > last) { x[s][k] = 0; x[s][4u + k] = 0; }
                 }
@@ -23251,8 +23274,8 @@ __device__ __forceinline__ void zinc_qsa_attention(
         if constexpr (TPW < 16u) {
             unsigned seen = 0u;
 #pragma unroll
-            for (unsigned k = 0; k < 8u; ++k) seen |= entry[k];
-            if (((seen >> (16u + TPW * grp)) & ((1u << TPW) - 1u)) == 0u) continue;
+            for (unsigned k = 0; k < 8u; ++k) seen |= et[k];
+            if (((seen >> (TPW * grp)) & ((1u << TPW) - 1u)) == 0u) continue;
         }
         f8 s0 = {}, s1 = {};
 #pragma unroll
@@ -23263,14 +23286,18 @@ __device__ __forceinline__ void zinc_qsa_attention(
             s1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, qf[s], s1);
         }
         // Lane (qc, hh) holds keys 8 hh + k of each 16-key half: blocks 2 hh and 2 hh + 1.
+        // Token bits are 16 wide, so one scalar word holds both halves' (bit
+        // sh): the lane tests it without a chosen copy of its own.
+        const unsigned tb0[2] = { et[0] | (et[2] << 16), et[1] | (et[3] << 16) };
+        const unsigned tb1[2] = { et[4] | (et[6] << 16), et[5] | (et[7] << 16) };
         float x0[8], x1[8];
         float mx = -3.4e38f;
 #pragma unroll
         for (unsigned k = 0; k < 8u; ++k) {
-            const unsigned e0 = hh ? entry[2u + (k >> 2)] : entry[k >> 2], e1 = hh ? entry[6u + (k >> 2)] : entry[4u + (k >> 2)];
-            const unsigned p0 = (e0 & 0xFFFFu) * 4u + (k & 3u), p1 = (e1 & 0xFFFFu) * 4u + (k & 3u);
-            const bool v0 = tv && ((e0 >> (16u + tc)) & 1u) && p0 <= position;
-            const bool v1 = tv && ((e1 >> (16u + tc)) & 1u) && p1 <= position;
+            const unsigned b0 = hh ? eb[2u + (k >> 2)] : eb[k >> 2], b1 = hh ? eb[6u + (k >> 2)] : eb[4u + (k >> 2)];
+            const unsigned p0 = b0 * 4u + (k & 3u), p1 = b1 * 4u + (k & 3u);
+            const bool v0 = tv && ((tb0[k >> 2] >> sh) & 1u) && p0 <= position;
+            const bool v1 = tv && ((tb1[k >> 2] >> sh) & 1u) && p1 <= position;
             x0[k] = v0 ? s0[k] * scale : -3.4e38f;
             x1[k] = v1 ? s1[k] * scale : -3.4e38f;
             mx = fmaxf(mx, fmaxf(x0[k], x1[k]));

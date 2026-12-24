@@ -69,7 +69,7 @@ Vulkan archive, Gemma 4 26B-A4B and 31B, and Qwen3 0.6B at 2,048), while Qwen4 3
 
 | GPU and build                                         | Start with                                                         | Download                    | Memory                                    | Default context                      |
 | ----------------------------------------------------- | ------------------------------------------------------------------ | --------------------------- | ----------------------------------------- | ------------------------------------ |
-| 32 GB Radeon AI PRO R9700, 0.5.0 HIP archive          | [Qwen4 35B-A3B Q4_K_M](ROCM.md#qwen4-35b-a3b), ZINC's main model   | 34.9 GB, with its MTP block | 31 GiB VRAM, plus 11.5 GB host page cache | 262,144                              |
+| 32 GB Radeon AI PRO R9700, 0.5.0 HIP archive          | [Qwen4 35B-A3B Q4_K_M](ROCM.md#qwen4-35b-a3b), ZINC's main model   | 34.9 GB, with its MTP block | 31 GiB VRAM, plus 11.5 GB host page cache | 393,216 (262,144 before 0.5.1)       |
 | RX 9070 XT or R9700, HIP archive                      | [Inkling 2 Mini Q4_0](RUNNING_ZINC.md#inkling-2-mini-on-amd-rdna4) | 14.9 GB                     | 15 GiB VRAM; 24.1 GiB at 262,144          | 4,096 on 16 GB, 262,144 on the R9700 |
 | Intel Arc Pro B70, Apple Silicon, or less free memory | Qwen 3.5 9B Q4_K_M                                                 | 5.7 GB                      | 7 GiB                                     | 4,096                                |
 

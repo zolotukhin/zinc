@@ -507,6 +507,92 @@ extern "C" __global__ void inkling_q4_0_wmma(
     }
 }
 
+// inkling_q4_0_wmma for up to four 16-column fragments of one 64-column tile
+// (routes padded to 64 per expert). Each weight block is loaded and unpacked
+// once for all of them; every output keeps inkling_q4_0_wmma's arithmetic,
+// so the two kernels write the same bits. A fragment that starts with
+// padding holds no routes and is skipped.
+extern "C" __global__ void inkling_q4_0_wmma4(
+        const unsigned char* weights, const Q8Block* activations, const unsigned* order,
+        const unsigned* groups, float* output, MatrixTile p) {
+    constexpr unsigned missing = 0xffffffffu;
+    constexpr unsigned fragments = 4;
+    const unsigned expert = p.routes ? groups[blockIdx.y] : 0;
+    if (expert == missing) return;
+    const unsigned wave = threadIdx.x / 32;
+    const unsigned lane = threadIdx.x & 31;
+    const unsigned half = lane / 16;
+    const unsigned row_base = blockIdx.x * 32 + wave * 16;
+    const unsigned weight_row = row_base + (lane & 15);
+    const unsigned blocks = p.cols / 32;
+    unsigned active = 0;
+    unsigned routes[fragments];
+    bool valid[fragments];
+    const Q8Block* sources[fragments];
+    #pragma unroll
+    for (unsigned f = 0; f < fragments; ++f) {
+        const unsigned first = blockIdx.y * 64 + f * 16;
+        const bool any = p.routes ? order[first] != missing : first < p.count;
+        active += any ? 1 : 0;
+        const unsigned column = first + (lane & 15);
+        const unsigned packed_route = p.routes ? order[column] : 0;
+        valid[f] = p.routes ? packed_route != missing : column < p.count;
+        const unsigned token = p.routes ? packed_route >> 16 : column;
+        routes[f] = p.routes ? token * p.routes + (packed_route & 0xffff) : column;
+        sources[f] = activations + size_t(valid[f] ? (p.per_route ? routes[f] : token) : 0) * blocks;
+    }
+    const size_t row_index = size_t(expert) * p.rows + min(weight_row, p.rows - 1);
+    const auto* wr = weights + row_index * blocks * 18;
+
+    using I32x2 = __attribute__((__vector_size__(8))) int;
+    using I32x8 = __attribute__((__vector_size__(32))) int;
+    float accum[fragments][8] = {};
+    for (unsigned block = 0; block < blocks; ++block) {
+        float weight_scale;
+        unsigned bits0, bits1;
+        if (p.blocked) {
+            const auto* tile = blocked_q4_tile(weights, row_index, blocks, block);
+            const unsigned slot = (row_index & 3) * 4 + (block & 3);
+            const auto* words = reinterpret_cast<const unsigned*>(tile) + slot * 4 + half * 2;
+            bits0 = words[0];
+            bits1 = words[1];
+            weight_scale = zinc_half_to_float(reinterpret_cast<const unsigned short*>(tile + 256)[slot]);
+        } else {
+            const unsigned char* row = wr + block * 18;
+            bits0 = inkling_load_q4_word(row + 2 + half * 8);
+            bits1 = inkling_load_q4_word(row + 6 + half * 8);
+            weight_scale = half_at(row);
+        }
+        if (weight_row >= p.rows) weight_scale = 0.0f;
+        const I32x2 lo = {inkling_signed_nibbles(bits0), inkling_signed_nibbles(bits1)};
+        const I32x2 hi = {inkling_signed_nibbles(bits0 >> 4), inkling_signed_nibbles(bits1 >> 4)};
+        float d[8];
+        #pragma unroll
+        for (unsigned i = 0; i < 8; ++i) d[i] = __shfl(weight_scale, half * 8 + i, 32);
+        #pragma unroll
+        for (unsigned f = 0; f < fragments; ++f) {
+            if (f >= active) break;
+            const Q8Block* x = sources[f] + block;
+            const I32x2 xlo = {x->words[half * 2], x->words[half * 2 + 1]};
+            const I32x2 xhi = {x->words[half * 2 + 4], x->words[half * 2 + 5]};
+            I32x8 dot = {};
+            dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, lo, true, xlo, dot, true);
+            dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, hi, true, xhi, dot, true);
+            #pragma unroll
+            for (unsigned i = 0; i < 8; ++i) accum[f][i] = fmaf(d[i] * x->scale, float(dot[i]), accum[f][i]);
+        }
+    }
+    #pragma unroll
+    for (unsigned f = 0; f < fragments; ++f) {
+        if (f >= active || !valid[f]) continue;
+        #pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+            const unsigned row = row_base + half * 8 + i;
+            if (row < p.rows) output[size_t(routes[f]) * p.rows + row] = accum[f][i];
+        }
+    }
+}
+
 struct Embed { unsigned hidden, type; };
 extern "C" __global__ void inkling_embed(
         const unsigned char* embeddings, const unsigned* ids, float* out, Embed p) {
@@ -1096,6 +1182,169 @@ extern "C" __global__ void inkling_attention(
     if (p.tiles != 1 && threadIdx.x == 0) {
         partial[p.dim] = max_score;
         partial[p.dim + 1] = mass;
+    }
+}
+
+// inkling_attention for 128-wide heads with one key per lane. In
+// inkling_attention, 16 lanes split a key's dot product: lane l chains the
+// products of channels l, l + 16, ..., l + 112, adds its relative offset,
+// and the 16 lanes sum with a shfl_down tree (8, 4, 2, 1). Here each lane
+// takes the same chains for its own key and sums them in the same tree, and
+// each thread takes two adjacent channels of the weighted values; every
+// score and output takes the same operations in the same order, so the two
+// kernels write the same bits. Inkling 2 Mini's shape only: 128 channels
+// and 16 relative channels per head.
+constexpr unsigned lane_head = 128, lane_rel = 16;
+__device__ __forceinline__ float tree16(const float (&x)[16]) {
+    float s8[8];
+    #pragma unroll
+    for (unsigned l = 0; l < 8; ++l) s8[l] = x[l] + x[l + 8];
+    return ((s8[0] + s8[4]) + (s8[2] + s8[6])) + ((s8[1] + s8[5]) + (s8[3] + s8[7]));
+}
+
+extern "C" __global__ void inkling_attention_lanes(
+        const float* q, const float* rel, const float* bias, const __half* keys, const __half* values,
+        float* partial, const unsigned* step, const float* sink, const float* gate, float* output, Attention p) {
+    const unsigned head = blockIdx.x;
+    const unsigned row = p.first_row + blockIdx.y;
+    const unsigned query_pos = step[0] + row;
+    const unsigned history = p.window ? min(p.window, query_pos + 1) : query_pos + 1;
+    const unsigned first = query_pos + 1 - history + blockIdx.z * attention_tile;
+    const unsigned len = first <= query_pos ? min(attention_tile, query_pos + 1 - first) : 0;
+    const unsigned kv_head = head / (p.heads / p.kv_heads);
+    const unsigned kv_width = lane_head * p.kv_heads;
+    const size_t query_idx = size_t(row) * p.heads + head;
+    const size_t partial_idx = size_t(blockIdx.y) * p.heads + head;
+    q += query_idx * lane_head;
+    rel += query_idx * p.rel_dim;
+    partial += (partial_idx * p.tiles + blockIdx.z) * (lane_head + 2);
+    if (!len) {
+        if (threadIdx.x == 0) { partial[lane_head] = negative_infinity; partial[lane_head + 1] = 0.0f; }
+        return;
+    }
+
+    const unsigned first_slot = first < p.capacity ? first : first % p.capacity;
+    const unsigned contiguous = min(len, p.capacity - first_slot);
+    const size_t head_offset = kv_head * lane_head;
+    const size_t first_row = size_t(first_slot) * kv_width + head_offset;
+
+    __shared__ float4 query[lane_head / 4];
+    __shared__ float scores[attention_tile];
+    for (unsigned i = threadIdx.x; i < lane_head / 4; i += 64) query[i] = reinterpret_cast<const float4*>(q)[i];
+    __syncthreads();
+    const float scale = rsqrtf(float(lane_head));
+    // A thread takes keys threadIdx.x and threadIdx.x + 64 together, a
+    // 16-channel group (one product for each chain) per step.
+    const auto key_row = [&](unsigned i) {
+        i = min(i, len - 1);
+        return i < contiguous ? first_row + size_t(i) * kv_width : head_offset + size_t(i - contiguous) * kv_width;
+    };
+    const unsigned key0 = threadIdx.x, key1 = threadIdx.x + 64;
+    const auto* k0 = reinterpret_cast<const uint4*>(keys + key_row(key0));
+    const auto* k1 = reinterpret_cast<const uint4*>(keys + key_row(key1));
+    float dot0[16], dot1[16];
+    #pragma unroll
+    for (unsigned l = 0; l < 16; ++l) dot0[l] = dot1[l] = 0.0f;
+    #pragma unroll 1
+    for (unsigned j = 0; j < lane_head / 16; ++j) {
+        const uint4 a0 = k0[2 * j], b0 = k0[2 * j + 1], a1 = k1[2 * j], b1 = k1[2 * j + 1];
+        const unsigned w0[8] = {a0.x, a0.y, a0.z, a0.w, b0.x, b0.y, b0.z, b0.w};
+        const unsigned w1[8] = {a1.x, a1.y, a1.z, a1.w, b1.x, b1.y, b1.z, b1.w};
+        #pragma unroll
+        for (unsigned v = 0; v < 4; ++v) {
+            const float4 x = query[4 * j + v];
+            const float xs[4] = {x.x, x.y, x.z, x.w};
+            #pragma unroll
+            for (unsigned c = 0; c < 4; ++c) {
+                const unsigned l = 4 * v + c;
+                const unsigned short h0 = static_cast<unsigned short>(w0[l / 2] >> (16 * (l % 2)));
+                const unsigned short h1 = static_cast<unsigned short>(w1[l / 2] >> (16 * (l % 2)));
+                dot0[l] = fmaf(xs[c], __half2float(__ushort_as_half(h0)), dot0[l]);
+                dot1[l] = fmaf(xs[c], __half2float(__ushort_as_half(h1)), dot1[l]);
+            }
+        }
+    }
+    // With 16 relative channels, lane l's offset is the one product of
+    // channel l.
+    float4 rel4[4];
+    #pragma unroll
+    for (unsigned v = 0; v < 4; ++v) rel4[v] = reinterpret_cast<const float4*>(rel)[v];
+    const auto finish = [&](unsigned i, const float (&dot)[16]) {
+        if (i >= len) return;
+        const unsigned distance = query_pos - (first + i);
+        const bool near = distance < p.rel_extent;
+        const auto* tap = reinterpret_cast<const float4*>(bias + size_t(near ? distance : 0) * lane_rel);
+        float score[16];
+        #pragma unroll
+        for (unsigned v = 0; v < 4; ++v) {
+            const float4 t = tap[v];
+            const float rs[4] = {rel4[v].x, rel4[v].y, rel4[v].z, rel4[v].w};
+            const float ts[4] = {t.x, t.y, t.z, t.w};
+            #pragma unroll
+            for (unsigned c = 0; c < 4; ++c) {
+                const float offset = near ? fmaf(rs[c], ts[c], 0.0f) : 0.0f;
+                score[4 * v + c] = fmaf(dot[4 * v + c], scale, offset);
+            }
+        }
+        scores[i] = tree16(score);
+    };
+    finish(key0, dot0);
+    finish(key1, dot1);
+    __syncthreads();
+    float maximum = negative_infinity;
+    for (unsigned i = threadIdx.x; i < len; i += 64) maximum = fmaxf(maximum, scores[i]);
+    const float max0 = zinc_block_reduce_max(maximum);
+    __shared__ float max_score;
+    if (threadIdx.x == 0) max_score = max0;
+    __syncthreads();
+    float sum = 0.0f;
+    for (unsigned i = threadIdx.x; i < len; i += 64) {
+        scores[i] = expf(scores[i] - max_score);
+        sum += scores[i];
+    }
+    const float mass = zinc_block_reduce_sum(sum);
+    __shared__ float tile_weight, inv_mass;
+    if (p.tiles == 1 && threadIdx.x == 0) {
+        const float sink_score = sink[query_idx];
+        const float highest = fmaxf(max_score, sink_score);
+        tile_weight = expf(max_score - highest);
+        inv_mass = 1.0f / fmaf(tile_weight, mass, expf(sink_score - highest));
+    }
+    __syncthreads();
+    const unsigned d = 2 * threadIdx.x;
+    const auto value_at = [&](unsigned i) {
+        const unsigned slot = i < contiguous ? first_slot + i : i - contiguous;
+        return *reinterpret_cast<const __half2*>(values + size_t(slot) * kv_width + head_offset + d);
+    };
+    float out0 = 0.0f, out1 = 0.0f;
+    // Load eight keys' values ahead of their products, which stay in order.
+    unsigned i = 0;
+    for (; i + 8 <= len; i += 8) {
+        __half2 value[8];
+        #pragma unroll
+        for (unsigned u = 0; u < 8; ++u) value[u] = value_at(i + u);
+        #pragma unroll
+        for (unsigned u = 0; u < 8; ++u) {
+            out0 = fmaf(scores[i + u], __low2float(value[u]), out0);
+            out1 = fmaf(scores[i + u], __high2float(value[u]), out1);
+        }
+    }
+    for (; i < len; ++i) {
+        const __half2 value = value_at(i);
+        out0 = fmaf(scores[i], __low2float(value), out0);
+        out1 = fmaf(scores[i], __high2float(value), out1);
+    }
+    if (p.tiles == 1) {
+        const size_t idx = query_idx * lane_head + d;
+        output[idx] = out0 * tile_weight * inv_mass * sigmoid(gate[idx]);
+        output[idx + 1] = out1 * tile_weight * inv_mass * sigmoid(gate[idx + 1]);
+    } else {
+        partial[d] = out0;
+        partial[d + 1] = out1;
+    }
+    if (p.tiles != 1 && threadIdx.x == 0) {
+        partial[lane_head] = max_score;
+        partial[lane_head + 1] = mass;
     }
 }
 

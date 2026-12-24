@@ -8,7 +8,7 @@
 //
 // Runs this tree's qwen4_qsa_select and the reference source's on the same
 // block scores: decode rows, verify rows and prefill passes, from 4K to
-// 262,143 tokens, with continuous scores, relu sums and heavy ties. Every word
+// 524,288 tokens, with continuous scores, relu sums and heavy ties. Every word
 // of both mask and key-list buffers, guards included, must match, and both
 // must match an independent CPU selection (the n_top highest scores, ties to
 // the lower block). Every row with a key list also goes through this tree's
@@ -331,7 +331,7 @@ int main(int argc, char **argv) {
         g_split.ws = buffer(cur.ctx, z, (size_t)LIST_ROWS * WS_STRIDE * 4);
         free(z);
     }
-    const unsigned B256K = 65536; // max_blocks at -c 262144
+    const unsigned B256K = 65536, B384K = 98304, B512K = 131072; // max_blocks at -c 262144, 393216 and 524288
     unsigned count = 0;
     for (int gen = 0; gen < GENS; gen++) {
         test_case(cur, ref, gen, 100, 0, 1, 1, B256K);        // every block selected
@@ -348,8 +348,13 @@ int main(int argc, char **argv) {
         test_case(cur, ref, gen, 300001, 0, 3, 1, 80000);     // more than one 2,048-word segment
         test_case(cur, ref, gen, 65535, 0, 1, 1, B256K);      // decode at 64K
         test_case(cur, ref, gen, 2050, 0, 2, 1, B256K);       // a row's nv just past n_top
-        test_case(cur, ref, gen, 524287, 0, 1, 1, 131072);    // 4,096 mask words
-        count += 15;
+        test_case(cur, ref, gen, 524287, 0, 1, 1, B512K);     // 4,096 mask words
+        test_case(cur, ref, gen, 393215, 0, 1, 1, B384K);     // last position of a 384K window
+        test_case(cur, ref, gen, 387090, 0, 8, 1, B384K);     // verifies and prefill passes past 2^16 blocks
+        test_case(cur, ref, gen, 390000, 0, 64, 0, B384K);
+        test_case(cur, ref, gen, 524280, 0, 8, 1, B512K);
+        test_case(cur, ref, gen, 522000, 0, 64, 0, B512K);
+        count += 20;
     }
     printf("PASS: %u cases; masks, key lists and guards match the reference kernel and the CPU\n", count);
     printf("PASS: %u list cases through the split selection, three calls each, workspace clean after each\n", g_split_cases);

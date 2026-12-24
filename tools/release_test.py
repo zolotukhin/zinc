@@ -49,8 +49,8 @@ _launcher_spec.loader.exec_module(worker_launcher)
 # the tests compare against the same live file.
 LAUNCH_SCOPE = {"targets": ["linux-x86_64-vulkan", "linux-x86_64-rocm"],
                 "gpu_profiles": ["vulkan-intel-xe2", "rocm-rdna4"]}
-# The live 0.5.0 scope: the Intel host is unreachable, so the Vulkan archive
-# qualifies on the R9700 instead, as for 0.3.1.
+# The live 0.5.1 scope: the Intel host is still unreachable, so the Vulkan
+# archive qualifies on the R9700 instead, as for 0.3.1 and 0.5.0.
 LIVE_SCOPE = {"targets": ["linux-x86_64-vulkan", "linux-x86_64-rocm"],
               "gpu_profiles": ["vulkan-rdna4", "rocm-rdna4"]}
 _scope_patch = None
@@ -1552,7 +1552,7 @@ class ReleaseTest(unittest.TestCase):
         write_json(path, original)
 
     def test_allocation_failure_recovery_is_bound_to_the_frozen_candidate(self):
-        # The live 0.5.0 policy has no probe (see LiveReleaseScopeTest); the
+        # The live 0.5.1 policy has no probe (see LiveReleaseScopeTest); the
         # gate must still bind one to the candidate when a policy names it.
         data = read_json(release_lib.POLICY_PATH)
         # A probe replaces one resident model with another, so give the
@@ -3277,10 +3277,10 @@ class LiveReleaseScopeTest(unittest.TestCase):
     def test_live_scope_is_the_reviewed_two_archive_launch(self):
         # 0.3.0 shipped ROCm only while the Intel host was offline, and 0.3.1
         # qualified the Vulkan archive on the R9700's Vulkan profile instead.
-        # 0.4.0 qualified it on Intel again; 0.5.0 goes back to the R9700
-        # because the Intel host is unreachable. Pinned on purpose: a scope
-        # change is a release decision, so it must edit this test in the same
-        # reviewed change.
+        # 0.4.0 qualified it on Intel again; 0.5.0 and 0.5.1 go back to the
+        # R9700 because the Intel host is unreachable. Pinned on purpose: a
+        # scope change is a release decision, so it must edit this test in the
+        # same reviewed change.
         live = policy(ROOT / "config/release/targets.json")
         self.assertEqual(live["release"], LIVE_SCOPE)
         scoped = release_lib.release_policy(live)
