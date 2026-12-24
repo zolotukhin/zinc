@@ -499,7 +499,22 @@ block in 16, marks the blocks whose upper bound reaches a guess, and scores only
 those exactly. A token whose guess let through too few or too many blocks is
 selected from all its scores. The guess never decides which 512 blocks a token
 gets, only how they are found: `tools/validate_rocm_qsa_top.c` compares them
-with the full selection's, and `ZINC_QSA_TOP=0` restores that.
+with the full selection's, and `ZINC_QSA_TOP=0` restores that. Selecting for a
+2,048-token chunk in one layer, on the R9700:
+
+| Chunk at | Every score in memory |  Without |      |
+| -------: | --------------------: | -------: | ---: |
+|   32,768 |                779 us |   573 us | -26% |
+|  131,072 |              2,400 us | 1,221 us | -49% |
+|  262,144 |              5,277 us | 1,961 us | -63% |
+|  393,216 |             10,114 us | 2,724 us | -73% |
+|  524,288 |             13,690 us | 3,372 us | -75% |
+
+A score pass at the default 393,216-token context holds 85 tokens, which leaves
+8 of a chunk over. Those take the per-token kernels as before, whose sums round
+differently, and their pass comes on top of the table's times. At that context a
+131,793-token prompt with a 128-token reply took 21.0 s instead of 22.2, and a
+383,201-token one 63.9 instead of 71.3, with the same replies.
 
 Prefill attention past 2,051 tokens takes each 16-token tile through the key
 blocks any of its tokens selected, masking each token to its own. The tile's
