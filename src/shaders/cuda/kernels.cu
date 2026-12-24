@@ -15068,345 +15068,486 @@ extern "C" __global__ __launch_bounds__(256, 2) void gemm_q4k_experts_grouped_i8
 //   the odd groups, whose weights stay in the high nibbles (x 16).
 // The only rounding is that of the final fused multiply-add, as before.
 //
-// Vector registers: 0-31 the sums of four fragments of 16 routes, zgD the
-// dots, zgP row scale x token scale, zgX a group's row scales (banks 0-2),
-// zgS a fragment's token scale (bank 3), zgW a group's weights, zgA the
-// activations of this fragment and the next, zgQ a superblock's packed
-// weights, zgH its scale words, zgR the row scales a lane holds, zgN the
-// activations to store next. Banks (number mod 4) matter: a dual instruction
-// reads its operands from different ones.
-constexpr unsigned kM256Buffer = 4u * 2432u;           // 64 rows of 128 values and 4 F32 scales, then 64 x 4 F16: scale x sum of 32 values
-constexpr unsigned kM256Mins = 3u * kM256Buffer;       // [256 rows][8] F16 -min
-constexpr unsigned kM256Zeros = kM256Mins + 256u * 16u; // 16 bytes
+// gemm_q4k_experts_gate_up_q8_m256 multiplies a tile with two tensors, an
+// expert's gate and up, in one loop, so both share one staging, and then does
+// swiglu_quantize_act_q8_0's work on the products it holds: 8 MB of Q8 rows
+// go to the down projection where two launches wrote 67 MB for a third.
+//
+// Both use the loop below. zgTWO says whether there is a second tensor; the
+// kernel sets the first vector register of each group: zgD the dots, zgP row
+// scale x token scale, zgX a group's row scales (banks 0-2), zgS a fragment's
+// token scale (bank 3), zgW a group's weights, zgA the activations of this
+// fragment and the next, zgQ a superblock's packed weights, zgH its scale
+// words, zgR the row scales a lane holds, zgN the activations to store next,
+// and zgX1, zgW1, zgQ1, zgH1 and zgR1 those of the second tensor. Registers
+// 0-31 take the sums of four fragments of 16 routes, 32-63 the second
+// tensor's. Banks (number mod 4) matter: a dual instruction reads its
+// operands from different ones.
+constexpr unsigned kM256Buffer = 4u * 2432u;          // 64 rows of 128 values and 4 F32 scales, then 64 x 4 F16: scale x sum of 32 values
+constexpr unsigned kM256Mins = 3u * kM256Buffer;      // [256 rows][8] F16 -min, once a tensor
+constexpr unsigned kM256Tensor = 256u * 16u;
 
-__device__ __forceinline__ void zinc_gemm_q4k_experts_m256(
-    const unsigned* __restrict__ a, const unsigned char* __restrict__ xq,
-    const unsigned* __restrict__ order, const unsigned* __restrict__ tile_expert,
-    float* __restrict__ y, GroupedI8Push pc) {
-    typedef float zinc_m256_f8 __attribute__((ext_vector_type(8)));
-    __shared__ __align__(16) char lds[kM256Zeros + 16u];
+#define ZINC_M256_LOOP \
+    ".set zgBUF, %c[buf]\n" \
+    ".set zgMIN, %c[min]\n" \
+    /* Ask memory for the next 128 K of activations. */ \
+    ".macro ZGE_ASK\n" \
+    "  global_load_b128 v[zgN:zgN+3], %[va], %[act]\n" \
+    "  global_load_b32 v[zgN+4], %[vs], %[act]\n" \
+    "  s_add_nc_u64 %[act], %[act], %[plane]\n" \
+    ".endm\n" \
+    /* 16 bytes of each tensor's weights. */ \
+    ".macro ZGE_PULL to, to1, addr, at\n" \
+    "  global_load_b128 v[\\to:\\to+3], \\addr, %[wgt] offset:\\at\n" \
+    "  .if zgTWO\n" \
+    "    global_load_b128 v[\\to1:\\to1+3], \\addr, %[wgt1] offset:\\at\n" \
+    "  .endif\n" \
+    ".endm\n" \
+    /* On to the next of the three buffers. A scalar register that vector \
+       instructions read needs the wait before its next use of any kind. */ \
+    ".macro ZGE_TURN turn, x, y, z\n" \
+    "  s_cmp_eq_u32 \\turn, 2\n" \
+    "  s_cselect_b32 %[step], -2*zgBUF, %[buffer]\n" \
+    "  s_cselect_b32 \\turn, -1, \\turn\n" \
+    "  s_wait_alu depctr_sa_sdst(0)\n" \
+    "  s_add_co_i32 \\turn, \\turn, 1\n" \
+    "  v_add_nc_u32_e32 \\x, %[step], \\x\n" \
+    "  v_add_nc_u32_e32 \\y, %[step], \\y\n" \
+    "  v_add_nc_u32_e32 \\z, %[step], \\z\n" \
+    "  s_wait_alu depctr_sa_sdst(0)\n" \
+    ".endm\n" \
+    /* Store what ZGE_ASK brought, with the scales as F32, and say so. */ \
+    ".macro ZGE_STORE\n" \
+    "  v_fma_mix_f32 v[zgD], v[zgN+4], 1.0, neg(0) op_sel_hi:[1,0,0]\n" \
+    "  ds_store_b128 %[sa], v[zgN:zgN+3]\n" \
+    "  ds_store_b32 %[ss], v[zgD]\n" \
+    "  ds_store_b16_d16_hi %[sm], v[zgN+4]\n" \
+    "  s_wait_dscnt 0x0\n" \
+    "  s_barrier_signal -1\n" \
+    "  ZGE_TURN %[wturn], %[sa], %[ss], %[sm]\n" \
+    ".endm\n" \
+    /* A row's eight 6-bit scales and mins, four each in two lanes (vcc: the \
+       odd ones), times the superblock's F16 scale and min as v_mul_f16 \
+       rounds: scale words h, row scales r, mins at LDS offset at. */ \
+    ".macro ZGE_SCALES h, r, at\n" \
+    "  v_cndmask_b32_e32 v[zgD], v[\\h+1], v[\\h+3], vcc_lo\n" \
+    "  v_lshrrev_b32_e32 v[zgD+1], 4, v[\\h+3]\n" \
+    "  v_cndmask_b32_e64 v[zgD+2], 0, 2, vcc_lo\n" \
+    "  v_cndmask_b32_e32 v[zgD+1], v[\\h+2], v[zgD+1], vcc_lo\n" \
+    "  v_lshrrev_b32_e32 v[zgD+3], v[zgD+2], v[\\h+1]\n" \
+    "  v_lshrrev_b32_e32 v[zgD+4], v[zgD+2], v[\\h+2]\n" \
+    "  v_and_b32_e32 v[zgD], 0x0f0f0f0f, v[zgD]\n" \
+    "  v_and_b32_e32 v[zgD+1], 0x0f0f0f0f, v[zgD+1]\n" \
+    "  v_and_or_b32 v[zgD], v[zgD+3], 0x30303030, v[zgD]\n" \
+    "  v_and_or_b32 v[zgD+1], v[zgD+4], 0x30303030, v[zgD+1]\n" \
+    "  v_cvt_f32_ubyte0_e32 v[zgD+2], v[zgD]\n" \
+    "  v_cvt_f32_ubyte1_e32 v[zgD+3], v[zgD]\n" \
+    "  v_cvt_f32_ubyte2_e32 v[zgD+4], v[zgD]\n" \
+    "  v_cvt_f32_ubyte3_e32 v[zgD+5], v[zgD]\n" \
+    "  v_cvt_f32_ubyte0_e32 v[zgP], v[zgD+1]\n" \
+    "  v_cvt_f32_ubyte1_e32 v[zgP+1], v[zgD+1]\n" \
+    "  v_cvt_f32_ubyte2_e32 v[zgP+2], v[zgD+1]\n" \
+    "  v_cvt_f32_ubyte3_e32 v[zgP+3], v[zgD+1]\n" \
+    "  v_fma_mixlo_f16 v[zgP+4], v[\\h], v[zgD+2], neg(0) op_sel_hi:[1,0,0]\n" \
+    "  v_fma_mixlo_f16 v[zgP+5], v[\\h], v[zgD+4], neg(0) op_sel_hi:[1,0,0]\n" \
+    "  v_fma_mixlo_f16 v[zgP+6], v[\\h], -v[zgP], neg(0) op_sel:[1,0,0] op_sel_hi:[1,0,0]\n" \
+    "  v_fma_mixlo_f16 v[zgP+7], v[\\h], -v[zgP+2], neg(0) op_sel:[1,0,0] op_sel_hi:[1,0,0]\n" \
+    "  v_fma_mixhi_f16 v[zgP+4], v[\\h], v[zgD+3], neg(0) op_sel_hi:[1,0,0]\n" \
+    "  v_fma_mixhi_f16 v[zgP+5], v[\\h], v[zgD+5], neg(0) op_sel_hi:[1,0,0]\n" \
+    "  v_fma_mixhi_f16 v[zgP+6], v[\\h], -v[zgP+1], neg(0) op_sel:[1,0,0] op_sel_hi:[1,0,0]\n" \
+    "  v_fma_mixhi_f16 v[zgP+7], v[\\h], -v[zgP+3], neg(0) op_sel:[1,0,0] op_sel_hi:[1,0,0]\n" \
+    "  v_fma_mix_f32 v[\\r], v[zgP+4], %[even], neg(0) op_sel_hi:[1,0,0]\n" \
+    "  v_fma_mix_f32 v[\\r+1], v[zgP+4], %[odd], neg(0) op_sel:[1,0,0] op_sel_hi:[1,0,0]\n" \
+    "  v_fma_mix_f32 v[\\r+2], v[zgP+5], %[even], neg(0) op_sel_hi:[1,0,0]\n" \
+    "  v_fma_mix_f32 v[\\r+3], v[zgP+5], %[odd], neg(0) op_sel:[1,0,0] op_sel_hi:[1,0,0]\n" \
+    "  ds_store_b64 %[srm], v[zgP+6:zgP+7] offset:\\at\n" \
+    ".endm\n" \
+    /* Group g (of four) of a phase: fragment f's activations and token scales, */ \
+    ".macro ZGE_LOAD g, f\n" \
+    "  ds_load_b128 v[zgA+4*((\\f)&1):zgA+4*((\\f)&1)+3], %[la] offset:(\\f)*2304+(\\g)*32\n" \
+    "  ds_load_b32 v[zgS+4*((\\f)&1)], %[ls] offset:(\\f)*2304+(\\g)*4\n" \
+    ".endm\n" \
+    /* the scales of the wave's rows (row i of a half has its own in lane \
+       2 i + phase of that half), */ \
+    ".macro ZGE_ROW h, g, i, to\n" \
+    "  v_permlane16_b32 v[zgX+\\to], v[zgR+(\\g)], (2*\\i+\\h)*0x11111111, (2*\\i+\\h)*0x11111111\n" \
+    "  .if zgTWO\n" \
+    "    v_permlane16_b32 v[zgX1+\\to], v[zgR1+(\\g)], (2*\\i+\\h)*0x11111111, (2*\\i+\\h)*0x11111111\n" \
+    "  .endif\n" \
+    ".endm\n" \
+    ".macro ZGE_ROWS h, g\n" \
+    "  ZGE_ROW \\h, \\g, 0, 0\n" \
+    "  ZGE_ROW \\h, \\g, 1, 1\n" \
+    "  ZGE_ROW \\h, \\g, 2, 2\n" \
+    "  ZGE_ROW \\h, \\g, 3, 4\n" \
+    "  ZGE_ROW \\h, \\g, 4, 5\n" \
+    "  ZGE_ROW \\h, \\g, 5, 6\n" \
+    "  ZGE_ROW \\h, \\g, 6, 8\n" \
+    "  ZGE_ROW \\h, \\g, 7, 9\n" \
+    ".endm\n" \
+    /* and its weights. Two groups share 16 bytes; after the second one the \
+       registers take the next superblock's. */ \
+    ".macro ZGE_MASK m\n" \
+    "  .irp i, 0, 1, 2, 3\n" \
+    "    v_and_b32_e32 v[zgW+\\i], \\m, v[zgQ+zgq+\\i]\n" \
+    "    .if zgTWO\n" \
+    "      v_and_b32_e32 v[zgW1+\\i], \\m, v[zgQ1+zgq+\\i]\n" \
+    "    .endif\n" \
+    "  .endr\n" \
+    ".endm\n" \
+    ".macro ZGE_NIBBLES h, g\n" \
+    "  .set zgq, 8*(\\h)+4*((\\g)/2)\n" \
+    "  .if ((\\g)&1) == 0\n" \
+    "    ZGE_MASK 0x0f0f0f0f\n" \
+    "  .else\n" \
+    "    ZGE_MASK 0xf0f0f0f0\n" \
+    "    s_cmp_eq_u32 %[left], 1\n" \
+    "    s_cbranch_scc1 .Lzge_last\\@_%=\n" \
+    "    ZGE_PULL zgQ+zgq, zgQ1+zgq, %[vw], 144+64*(\\h)+32*((\\g)/2)\n" \
+    ".Lzge_last\\@_%=:\n" \
+    "  .endif\n" \
+    ".endm\n" \
+    /* 16 rows x 16 routes x 32 K: row scales x, weights w, sums from c on. */ \
+    ".macro ZGE_DOTS f, x, w, c\n" \
+    "  v_dual_mul_f32 v[zgP], v[\\x], v[zgs] :: v_dual_mul_f32 v[zgP+1], v[zgs], v[\\x+1]\n" \
+    "  v_dual_mul_f32 v[zgP+2], v[\\x+2], v[zgs] :: v_dual_mul_f32 v[zgP+3], v[zgs], v[\\x+4]\n" \
+    "  v_dual_mul_f32 v[zgP+4], v[\\x+5], v[zgs] :: v_dual_mul_f32 v[zgP+5], v[zgs], v[\\x+6]\n" \
+    "  v_dual_mul_f32 v[zgP+6], v[\\x+8], v[zgs] :: v_dual_mul_f32 v[zgP+7], v[zgs], v[\\x+9]\n" \
+    "  v_wmma_i32_16x16x16_iu8 v[zgD:zgD+7], v[\\w:\\w+1], v[zga:zga+1], 0.15915494 neg_lo:[0,1,0] clamp\n" \
+    "  v_wmma_i32_16x16x16_iu8 v[zgD:zgD+7], v[\\w+2:\\w+3], v[zga+2:zga+3], v[zgD:zgD+7] neg_lo:[0,1,0] clamp\n" \
+    "  s_delay_alu instid0(VALU_DEP_1)\n" \
+    "  .irp i, 0, 2, 4, 6\n" \
+    "    v_dual_subrev_f32 v[zgD+\\i], 0.15915494, v[zgD+\\i] :: v_dual_subrev_f32 v[zgD+\\i+1], 0.15915494, v[zgD+\\i+1]\n" \
+    "  .endr\n" \
+    "  s_delay_alu instid0(VALU_DEP_4)\n" \
+    "  .irp i, 0, 2, 4, 6\n" \
+    "    v_dual_fmac_f32 v[\\c+8*(\\f)+\\i], v[zgP+\\i], v[zgD+\\i] :: v_dual_fmac_f32 v[\\c+8*(\\f)+\\i+1], v[zgP+\\i+1], v[zgD+\\i+1]\n" \
+    "  .endr\n" \
+    ".endm\n" \
+    /* A fragment. The one after it loads meanwhile. */ \
+    ".macro ZGE_UNIT g, f, out\n" \
+    "  .set zga, zgA+4*((\\f)&1)\n" \
+    "  .set zgs, zgS+4*((\\f)&1)\n" \
+    "  s_wait_dscnt 0x0\n" \
+    "  .if (\\f) < 3\n" \
+    "    s_cmp_eq_u32 %[nf], (\\f)+1\n" \
+    "    s_cbranch_scc1 .Lzge_only\\@_%=\n" \
+    "    ZGE_LOAD \\g, (\\f)+1\n" \
+    ".Lzge_only\\@_%=:\n" \
+    "  .endif\n" \
+    "  ZGE_DOTS \\f, zgX, zgW, 0\n" \
+    "  .if zgTWO\n" \
+    "    ZGE_DOTS \\f, zgX1, zgW1, 32\n" \
+    "  .endif\n" \
+    "  .if (\\f) < 3\n" \
+    "    s_cbranch_scc1 \\out\n" \
+    "  .endif\n" \
+    ".endm\n" \
+    ".macro ZGE_GROUP h, g\n" \
+    "  ZGE_UNIT \\g, 0, .Lzge_group\\@_%=\n" \
+    "  ZGE_UNIT \\g, 1, .Lzge_group\\@_%=\n" \
+    "  ZGE_UNIT \\g, 2, .Lzge_group\\@_%=\n" \
+    "  ZGE_UNIT \\g, 3, .Lzge_group\\@_%=\n" \
+    ".Lzge_group\\@_%=:\n" \
+    "  .if \\g < 3\n" \
+    "    ZGE_LOAD (\\g)+1, 0\n" \
+    "    ZGE_ROWS \\h, (\\g)+1\n" \
+    "    ZGE_NIBBLES \\h, (\\g)+1\n" \
+    "  .endif\n" \
+    ".endm\n" \
+    /* The min term of a phase: one F16 WMMA a fragment, its four groups as \
+       K 0-3 and lanes 16-31 zero. Its K 4-7 are zeros on the row side; the \
+       token side has the next fragment's sums there, which are finite, or \
+       zeros. */ \
+    ".macro ZGE_SUMS f, out\n" \
+    "  ds_load_b64 v[zgD+2*(\\f):zgD+2*(\\f)+1], %[lm] offset:(\\f)*128\n" \
+    "  .if (\\f) < 3\n" \
+    "    s_cmp_eq_u32 %[nf], (\\f)+1\n" \
+    "    s_cbranch_scc0 .Lzge_more\\@_%=\n" \
+    "  .endif\n" \
+    "  v_mov_b32_e32 v[zgD+2*(\\f)+2], 0\n" \
+    "  v_mov_b32_e32 v[zgD+2*(\\f)+3], 0\n" \
+    "  .if (\\f) < 3\n" \
+    "    s_branch \\out\n" \
+    ".Lzge_more\\@_%=:\n" \
+    "  .endif\n" \
+    ".endm\n" \
+    ".macro ZGE_MIN f, out\n" \
+    "  v_wmma_f32_16x16x16_f16 v[8*(\\f):8*(\\f)+7], v[zgX:zgX+3], v[zgD+2*(\\f):zgD+2*(\\f)+3], v[8*(\\f):8*(\\f)+7]\n" \
+    "  .if zgTWO\n" \
+    "    v_wmma_f32_16x16x16_f16 v[32+8*(\\f):32+8*(\\f)+7], v[zgX1:zgX1+3], v[zgD+2*(\\f):zgD+2*(\\f)+3], v[32+8*(\\f):32+8*(\\f)+7]\n" \
+    "  .endif\n" \
+    "  .if (\\f) < 3\n" \
+    "    s_cmp_eq_u32 %[nf], (\\f)+1\n" \
+    "    s_cbranch_scc1 \\out\n" \
+    "  .endif\n" \
+    ".endm\n" \
+    ".macro ZGE_ROWMINS x, at\n" \
+    "  ds_load_b64 v[\\x:\\x+1], %[lrm] offset:\\at\n" \
+    "  v_mov_b32_e32 v[\\x+2], 0\n" \
+    "  v_mov_b32_e32 v[\\x+3], 0\n" \
+    ".endm\n" \
+    ".macro ZGE_MINS h\n" \
+    "  ZGE_ROWMINS zgX, 8*(\\h)\n" \
+    "  .if zgTWO\n" \
+    "    ZGE_ROWMINS zgX1, %c[tensor]+8*(\\h)\n" \
+    "  .endif\n" \
+    "  .irp f, 0, 1, 2, 3\n" \
+    "    ZGE_SUMS \\f, .Lzge_sums\\@_%=\n" \
+    "  .endr\n" \
+    ".Lzge_sums\\@_%=:\n" \
+    "  s_wait_dscnt 0x0\n" \
+    "  .irp f, 0, 1, 2, 3\n" \
+    "    ZGE_MIN \\f, .Lzge_mins\\@_%=\n" \
+    "  .endr\n" \
+    ".Lzge_mins\\@_%=:\n" \
+    ".endm\n" \
+    ".macro ZGE_PHASE h\n" \
+    "  ZGE_LOAD 0, 0\n" \
+    "  ZGE_ROWS \\h, 0\n" \
+    "  ZGE_NIBBLES \\h, 0\n" \
+    "  .irp g, 0, 1, 2, 3\n" \
+    "    ZGE_GROUP \\h, \\g\n" \
+    "  .endr\n" \
+    "  ZGE_MINS \\h\n" \
+    "  ZGE_TURN %[rturn], %[la], %[ls], %[lm]\n" \
+    ".endm\n" \
+    ".set zgi, 0\n" \
+    ".rept 16*(1+zgTWO)\n" \
+    "  v_dual_mov_b32 v[zgi], 0 :: v_dual_mov_b32 v[zgi+1], 0\n" \
+    "  .set zgi, zgi+2\n" \
+    ".endr\n" \
+    "s_mov_b32 vcc_lo, 0xaaaaaaaa\n" \
+    "s_mov_b32 %[rturn], 0\n" \
+    "s_mov_b32 %[wturn], 0\n" \
+    "s_wait_alu depctr_sa_sdst(0) depctr_va_sdst(0) depctr_va_vcc(0)\n" \
+    /* Loads return in order. Asked for in this order, the ones after each \
+       s_wait_loadcnt are the same in the first superblock as in the others. */ \
+    "ZGE_ASK\n" \
+    "ZGE_PULL zgH, zgH1, %[vh], 0\n" \
+    "ZGE_PULL zgQ, zgQ1, %[vw], 0\n" \
+    "ZGE_PULL zgQ+4, zgQ1+4, %[vw], 32\n" \
+    "s_wait_loadcnt 3*(1+zgTWO)\n" \
+    "ZGE_STORE\n" \
+    "ZGE_ASK\n" \
+    "ZGE_PULL zgQ+8, zgQ1+8, %[vw], 64\n" \
+    "ZGE_PULL zgQ+12, zgQ1+12, %[vw], 96\n" \
+    ".p2align 6\n" \
+    ".Lzge_next_%=:\n" \
+    "  s_barrier_wait -1\n" \
+    "  s_wait_loadcnt 2*(1+zgTWO)\n" \
+    "  ZGE_STORE\n" \
+    "  s_cmp_eq_u32 %[left], 1\n" \
+    "  s_cbranch_scc1 .Lzge_a_%=\n" \
+    "  ZGE_ASK\n" \
+    ".Lzge_a_%=:\n" \
+    "  ZGE_SCALES zgH, zgR, zgMIN\n" \
+    "  .if zgTWO\n" \
+    "    ZGE_SCALES zgH1, zgR1, zgMIN+%c[tensor]\n" \
+    "  .endif\n" \
+    "  s_cmp_eq_u32 %[left], 1\n" \
+    "  s_cbranch_scc1 .Lzge_b_%=\n" \
+    "  ZGE_PULL zgH, zgH1, %[vh], 144\n" \
+    ".Lzge_b_%=:\n" \
+    "  ZGE_PHASE 0\n" \
+    "  s_barrier_wait -1\n" \
+    "  s_cmp_eq_u32 %[left], 1\n" \
+    "  s_cbranch_scc1 .Lzge_c_%=\n" \
+    "  s_wait_loadcnt 3*(1+zgTWO)\n" \
+    "  ZGE_STORE\n" \
+    "  ZGE_ASK\n" \
+    "  s_branch .Lzge_d_%=\n" \
+    ".Lzge_c_%=:\n" \
+    "  s_wait_loadcnt 0\n" \
+    ".Lzge_d_%=:\n" \
+    "  ZGE_PHASE 1\n" \
+    "  s_add_nc_u64 %[wgt], %[wgt], 144\n" \
+    "  .if zgTWO\n" \
+    "    s_add_nc_u64 %[wgt1], %[wgt1], 144\n" \
+    "  .endif\n" \
+    "  s_add_co_i32 %[left], %[left], -1\n" \
+    "  s_wait_alu depctr_sa_sdst(0)\n" \
+    "  s_cmp_lg_u32 %[left], 0\n" \
+    "  s_cbranch_scc1 .Lzge_next_%=\n" \
+    ".irp m, ASK, PULL, TURN, STORE, SCALES, LOAD, ROW, ROWS, MASK, NIBBLES, DOTS, UNIT, GROUP, SUMS, MIN, ROWMINS, MINS, PHASE\n" \
+    "  .purgem ZGE_\\m\n" \
+    ".endr\n"
+
+// What a thread of a 512-thread block passes to the loop: a tile's activation
+// rows as scalar base and vector offsets, the weights, and LDS addresses.
+struct ZincM256 {
+    unsigned long long act, plane, slice;    // activations, their step per 128 K, the block's first weight row
+    unsigned nf, left, rturn, wturn, step;   // the tile's fragments, superblocks to go, buffers read and written
+    unsigned la, ls, lm, sa, ss, sm;         // LDS: values, scales and sums this lane reads, and those it stores
+    unsigned vw, vh, va, vs, lrm, srm;       // offsets of its weights, scale words, activations and scales; LDS: row mins
+};
+
+typedef float zinc_m256_f8 __attribute__((ext_vector_type(8)));
+
+// `rows_apart`: an activation row a route, rows (token x rows_apart + slot),
+// or 0: one a token. `zeros`: LDS offset of 16 zero bytes, and with a second
+// tensor of 16 more kM256Tensor behind them. The LDS array starts at 0;
+// passing its address keeps it.
+__device__ __forceinline__ ZincM256 zinc_m256_setup(char* lds, const unsigned char* xq, const unsigned* order,
+    unsigned expert, unsigned rows_apart, unsigned zeros, unsigned tensors, const GroupedI8Push& pc) {
     const unsigned INV = 0xFFFFFFFFu;
-    const unsigned expert = tile_expert[blockIdx.y];
-    if (expert == INV) return;
     const unsigned tid = threadIdx.x, lane = tid & 31u, wid = tid >> 5;
-    const unsigned q = lane & 15u, hi = lane >> 4, odd = lane & 1u;
-    const unsigned m0 = blockIdx.x * 256u, t0 = blockIdx.y * 64u;
+    const unsigned q = lane & 15u, hi = lane >> 4, t0 = blockIdx.y * 64u;
+    const unsigned at = (unsigned)(size_t)(__attribute__((address_space(3))) char*)lds;
+    ZincM256 m;
     // An expert's routes fill a prefix of its last tile: fragments past the
     // last route are skipped.
-    unsigned nf = 1u;
+    m.nf = 1u;
     #pragma unroll
-    for (unsigned j = 1u; j < 4u; ++j) nf += order[t0 + j * 16u] != INV ? 1u : 0u;
-    nf = __builtin_amdgcn_readfirstlane(nf);
-    if (tid < 4u) ((unsigned*)(lds + kM256Zeros))[tid] = 0u;
-
+    for (unsigned j = 1u; j < 4u; ++j) m.nf += order[t0 + j * 16u] != INV ? 1u : 0u;
+    m.nf = __builtin_amdgcn_readfirstlane(m.nf);
+    #pragma unroll
+    for (unsigned t = 0; t < tensors; ++t)
+        if (tid < 4u) ((unsigned*)(lds + zeros + t * kM256Tensor))[tid] = 0u;
     // Activations: a thread moves 16 of the 128 values of one route, and one
     // of its four scale words. A padding route takes row 0; nobody reads it.
     const unsigned route = tid >> 3, piece = tid & 7u, scale = piece & 3u;
     const unsigned packed = order[t0 + route];
-    const unsigned src = packed == INV ? 0u
-        : pc.route_stride != 0u ? (packed >> 16) * pc.route_stride + (packed & 0xFFFFu)
-        : packed >> 16;
-    const unsigned long long plane = (unsigned long long)pc.T * 144u;
+    const unsigned src = packed == INV ? 0u : rows_apart != 0u ? (packed >> 16) * rows_apart + (packed & 0xFFFFu) : packed >> 16;
     const unsigned row_bytes = (pc.K >> 8) * 144u;
-    unsigned long long act = (unsigned long long)xq;
-    unsigned long long wgt = (unsigned long long)a
-        + (unsigned long long)(unsigned)__builtin_amdgcn_readfirstlane(expert) * pc.expert_stride
-        + pc.base + (unsigned long long)m0 * row_bytes;
-    // LDS addresses. The array starts at 0; passing its address keeps it.
-    const unsigned at = (unsigned)(size_t)(__attribute__((address_space(3))) char*)lds;
-    unsigned la = at + q * 144u + hi * 16u, ls = at + q * 144u + 128u, lm = at + 9216u + q * 8u;
-    unsigned sa = at + route * 144u + piece * 16u, ss = at + route * 144u + 128u + scale * 4u;
-    unsigned sm = at + 9216u + route * 8u + scale * 2u;
-    unsigned left = pc.K >> 8, rturn, wturn, step;
-    zinc_m256_f8 c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
-    asm volatile(R"(
-.set zgBUF, %c[buf]
-.set zgMIN, %c[min]
-.set zgD, 33
-.set zgP, 42
-.set zgX, 52
-.set zgS, 55
-.set zgW, 64
-.set zgA, 68
-.set zgQ, 76
-.set zgH, 92
-.set zgR, 96
-.set zgN, 100
-// Ask memory for the next 128 K of activations.
-.macro ZGE_ASK
-  global_load_b128 v[zgN:zgN+3], %[va], %[act]
-  global_load_b32 v[zgN+4], %[vs], %[act]
-  s_add_nc_u64 %[act], %[act], %[plane]
-.endm
-// On to the next of the three buffers. A scalar register that vector
-// instructions read needs the wait before its next use of any kind.
-.macro ZGE_TURN turn, x, y, z
-  s_cmp_eq_u32 \turn, 2
-  s_cselect_b32 %[step], -2*zgBUF, %[buffer]
-  s_cselect_b32 \turn, -1, \turn
-  s_wait_alu depctr_sa_sdst(0)
-  s_add_co_i32 \turn, \turn, 1
-  v_add_nc_u32_e32 \x, %[step], \x
-  v_add_nc_u32_e32 \y, %[step], \y
-  v_add_nc_u32_e32 \z, %[step], \z
-  s_wait_alu depctr_sa_sdst(0)
-.endm
-// Store what ZGE_ASK brought, with the scales as F32, and say so.
-.macro ZGE_STORE
-  v_fma_mix_f32 v[zgD], v[zgN+4], 1.0, neg(0) op_sel_hi:[1,0,0]
-  ds_store_b128 %[sa], v[zgN:zgN+3]
-  ds_store_b32 %[ss], v[zgD]
-  ds_store_b16_d16_hi %[sm], v[zgN+4]
-  s_wait_dscnt 0x0
-  s_barrier_signal -1
-  ZGE_TURN %[wturn], %[sa], %[ss], %[sm]
-.endm
-// A row's eight 6-bit scales and mins, four each in two lanes (vcc: the odd
-// ones), times the superblock's F16 scale and min as v_mul_f16 rounds.
-.macro ZGE_SCALES
-  v_cndmask_b32_e32 v[zgD], v[zgH+1], v[zgH+3], vcc_lo
-  v_lshrrev_b32_e32 v[zgD+1], 4, v[zgH+3]
-  v_cndmask_b32_e64 v[zgD+2], 0, 2, vcc_lo
-  v_cndmask_b32_e32 v[zgD+1], v[zgH+2], v[zgD+1], vcc_lo
-  v_lshrrev_b32_e32 v[zgD+3], v[zgD+2], v[zgH+1]
-  v_lshrrev_b32_e32 v[zgD+4], v[zgD+2], v[zgH+2]
-  v_and_b32_e32 v[zgD], 0x0f0f0f0f, v[zgD]
-  v_and_b32_e32 v[zgD+1], 0x0f0f0f0f, v[zgD+1]
-  v_and_or_b32 v[zgD], v[zgD+3], 0x30303030, v[zgD]
-  v_and_or_b32 v[zgD+1], v[zgD+4], 0x30303030, v[zgD+1]
-  v_cvt_f32_ubyte0_e32 v[zgD+2], v[zgD]
-  v_cvt_f32_ubyte1_e32 v[zgD+3], v[zgD]
-  v_cvt_f32_ubyte2_e32 v[zgD+4], v[zgD]
-  v_cvt_f32_ubyte3_e32 v[zgD+5], v[zgD]
-  v_cvt_f32_ubyte0_e32 v[zgP], v[zgD+1]
-  v_cvt_f32_ubyte1_e32 v[zgP+1], v[zgD+1]
-  v_cvt_f32_ubyte2_e32 v[zgP+2], v[zgD+1]
-  v_cvt_f32_ubyte3_e32 v[zgP+3], v[zgD+1]
-  v_fma_mixlo_f16 v[zgP+4], v[zgH], v[zgD+2], neg(0) op_sel_hi:[1,0,0]
-  v_fma_mixlo_f16 v[zgP+5], v[zgH], v[zgD+4], neg(0) op_sel_hi:[1,0,0]
-  v_fma_mixlo_f16 v[zgP+6], v[zgH], -v[zgP], neg(0) op_sel:[1,0,0] op_sel_hi:[1,0,0]
-  v_fma_mixlo_f16 v[zgP+7], v[zgH], -v[zgP+2], neg(0) op_sel:[1,0,0] op_sel_hi:[1,0,0]
-  v_fma_mixhi_f16 v[zgP+4], v[zgH], v[zgD+3], neg(0) op_sel_hi:[1,0,0]
-  v_fma_mixhi_f16 v[zgP+5], v[zgH], v[zgD+5], neg(0) op_sel_hi:[1,0,0]
-  v_fma_mixhi_f16 v[zgP+6], v[zgH], -v[zgP+1], neg(0) op_sel:[1,0,0] op_sel_hi:[1,0,0]
-  v_fma_mixhi_f16 v[zgP+7], v[zgH], -v[zgP+3], neg(0) op_sel:[1,0,0] op_sel_hi:[1,0,0]
-  v_fma_mix_f32 v[zgR], v[zgP+4], %[even], neg(0) op_sel_hi:[1,0,0]
-  v_fma_mix_f32 v[zgR+1], v[zgP+4], %[odd], neg(0) op_sel:[1,0,0] op_sel_hi:[1,0,0]
-  v_fma_mix_f32 v[zgR+2], v[zgP+5], %[even], neg(0) op_sel_hi:[1,0,0]
-  v_fma_mix_f32 v[zgR+3], v[zgP+5], %[odd], neg(0) op_sel:[1,0,0] op_sel_hi:[1,0,0]
-  ds_store_b64 %[srm], v[zgP+6:zgP+7] offset:zgMIN
-.endm
-// Group g (of four) of a phase: fragment f's activations and token scales,
-.macro ZGE_LOAD g, f
-  ds_load_b128 v[zgA+4*((\f)&1):zgA+4*((\f)&1)+3], %[la] offset:(\f)*2304+(\g)*32
-  ds_load_b32 v[zgS+4*((\f)&1)], %[ls] offset:(\f)*2304+(\g)*4
-.endm
-// the scales of the wave's rows (row i of a half has its own in lane 2 i +
-// phase of that half),
-.macro ZGE_ROW h, g, i, to
-  v_permlane16_b32 v[zgX+\to], v[zgR+(\g)], (2*\i+\h)*0x11111111, (2*\i+\h)*0x11111111
-.endm
-.macro ZGE_ROWS h, g
-  ZGE_ROW \h, \g, 0, 0
-  ZGE_ROW \h, \g, 1, 1
-  ZGE_ROW \h, \g, 2, 2
-  ZGE_ROW \h, \g, 3, 4
-  ZGE_ROW \h, \g, 4, 5
-  ZGE_ROW \h, \g, 5, 6
-  ZGE_ROW \h, \g, 6, 8
-  ZGE_ROW \h, \g, 7, 9
-.endm
-// and its weights. Two groups share 16 bytes; after the second one the
-// registers take the next superblock's.
-.macro ZGE_NIBBLES h, g
-  .set zgq, zgQ+8*(\h)+4*((\g)/2)
-  .if ((\g)&1) == 0
-    .irp i, 0, 1, 2, 3
-      v_and_b32_e32 v[zgW+\i], 0x0f0f0f0f, v[zgq+\i]
-    .endr
-  .else
-    .irp i, 0, 1, 2, 3
-      v_and_b32_e32 v[zgW+\i], 0xf0f0f0f0, v[zgq+\i]
-    .endr
-    s_cmp_eq_u32 %[left], 1
-    s_cbranch_scc1 .Lzge_last\@_%=
-    global_load_b128 v[zgq:zgq+3], %[vw], %[wgt] offset:144+64*(\h)+32*((\g)/2)
-.Lzge_last\@_%=:
-  .endif
-.endm
-// 16 rows x 16 routes x 32 K. The fragment after this one loads meanwhile.
-.macro ZGE_UNIT g, f, out
-  .set zga, zgA+4*((\f)&1)
-  .set zgs, zgS+4*((\f)&1)
-  s_wait_dscnt 0x0
-  .if (\f) < 3
-    s_cmp_eq_u32 %[nf], (\f)+1
-    s_cbranch_scc1 .Lzge_only\@_%=
-    ZGE_LOAD \g, (\f)+1
-.Lzge_only\@_%=:
-  .endif
-  v_dual_mul_f32 v[zgP], v[zgX], v[zgs] :: v_dual_mul_f32 v[zgP+1], v[zgs], v[zgX+1]
-  v_dual_mul_f32 v[zgP+2], v[zgX+2], v[zgs] :: v_dual_mul_f32 v[zgP+3], v[zgs], v[zgX+4]
-  v_dual_mul_f32 v[zgP+4], v[zgX+5], v[zgs] :: v_dual_mul_f32 v[zgP+5], v[zgs], v[zgX+6]
-  v_dual_mul_f32 v[zgP+6], v[zgX+8], v[zgs] :: v_dual_mul_f32 v[zgP+7], v[zgs], v[zgX+9]
-  v_wmma_i32_16x16x16_iu8 v[zgD:zgD+7], v[zgW:zgW+1], v[zga:zga+1], 0.15915494 neg_lo:[0,1,0] clamp
-  v_wmma_i32_16x16x16_iu8 v[zgD:zgD+7], v[zgW+2:zgW+3], v[zga+2:zga+3], v[zgD:zgD+7] neg_lo:[0,1,0] clamp
-  s_delay_alu instid0(VALU_DEP_1)
-  .irp i, 0, 2, 4, 6
-    v_dual_subrev_f32 v[zgD+\i], 0.15915494, v[zgD+\i] :: v_dual_subrev_f32 v[zgD+\i+1], 0.15915494, v[zgD+\i+1]
-  .endr
-  s_delay_alu instid0(VALU_DEP_4)
-  .irp i, 0, 2, 4, 6
-    v_dual_fmac_f32 v[8*(\f)+\i], v[zgP+\i], v[zgD+\i] :: v_dual_fmac_f32 v[8*(\f)+\i+1], v[zgP+\i+1], v[zgD+\i+1]
-  .endr
-  .if (\f) < 3
-    s_cbranch_scc1 \out
-  .endif
-.endm
-.macro ZGE_GROUP h, g
-  ZGE_UNIT \g, 0, .Lzge_group\@_%=
-  ZGE_UNIT \g, 1, .Lzge_group\@_%=
-  ZGE_UNIT \g, 2, .Lzge_group\@_%=
-  ZGE_UNIT \g, 3, .Lzge_group\@_%=
-.Lzge_group\@_%=:
-  .if \g < 3
-    ZGE_LOAD (\g)+1, 0
-    ZGE_ROWS \h, (\g)+1
-    ZGE_NIBBLES \h, (\g)+1
-  .endif
-.endm
-// The min term of a phase: one F16 WMMA a fragment, its four groups as K 0-3
-// and lanes 16-31 zero. Its K 4-7 are zeros on the row side; the token side
-// has the next fragment's sums there, which are finite, or zeros.
-.macro ZGE_SUMS f, out
-  ds_load_b64 v[zgD+2*(\f):zgD+2*(\f)+1], %[lm] offset:(\f)*128
-  .if (\f) < 3
-    s_cmp_eq_u32 %[nf], (\f)+1
-    s_cbranch_scc0 .Lzge_more\@_%=
-  .endif
-  v_mov_b32_e32 v[zgD+2*(\f)+2], 0
-  v_mov_b32_e32 v[zgD+2*(\f)+3], 0
-  .if (\f) < 3
-    s_branch \out
-.Lzge_more\@_%=:
-  .endif
-.endm
-.macro ZGE_MIN f, out
-  v_wmma_f32_16x16x16_f16 v[8*(\f):8*(\f)+7], v[zgX:zgX+3], v[zgD+2*(\f):zgD+2*(\f)+3], v[8*(\f):8*(\f)+7]
-  .if (\f) < 3
-    s_cmp_eq_u32 %[nf], (\f)+1
-    s_cbranch_scc1 \out
-  .endif
-.endm
-.macro ZGE_MINS h
-  ds_load_b64 v[zgX:zgX+1], %[lrm] offset:8*(\h)
-  v_mov_b32_e32 v[zgX+2], 0
-  v_mov_b32_e32 v[zgX+3], 0
-  .irp f, 0, 1, 2, 3
-    ZGE_SUMS \f, .Lzge_sums\@_%=
-  .endr
-.Lzge_sums\@_%=:
-  s_wait_dscnt 0x0
-  .irp f, 0, 1, 2, 3
-    ZGE_MIN \f, .Lzge_mins\@_%=
-  .endr
-.Lzge_mins\@_%=:
-.endm
-.macro ZGE_PHASE h
-  ZGE_LOAD 0, 0
-  ZGE_ROWS \h, 0
-  ZGE_NIBBLES \h, 0
-  .irp g, 0, 1, 2, 3
-    ZGE_GROUP \h, \g
-  .endr
-  ZGE_MINS \h
-  ZGE_TURN %[rturn], %[la], %[ls], %[lm]
-.endm
-s_mov_b32 vcc_lo, 0xaaaaaaaa
-s_mov_b32 %[rturn], 0
-s_mov_b32 %[wturn], 0
-s_wait_alu depctr_sa_sdst(0) depctr_va_sdst(0) depctr_va_vcc(0)
-// Loads return in order. Asked for in this order, the ones after each
-// s_wait_loadcnt are the same in the first superblock as in the others.
-ZGE_ASK
-global_load_b128 v[zgH:zgH+3], %[vh], %[wgt]
-global_load_b128 v[zgQ:zgQ+3], %[vw], %[wgt]
-global_load_b128 v[zgQ+4:zgQ+7], %[vw], %[wgt] offset:32
-s_wait_loadcnt 3
-ZGE_STORE
-ZGE_ASK
-global_load_b128 v[zgQ+8:zgQ+11], %[vw], %[wgt] offset:64
-global_load_b128 v[zgQ+12:zgQ+15], %[vw], %[wgt] offset:96
-.p2align 6
-.Lzge_next_%=:
-  s_barrier_wait -1
-  s_wait_loadcnt 2
-  ZGE_STORE
-  s_cmp_eq_u32 %[left], 1
-  s_cbranch_scc1 .Lzge_a_%=
-  ZGE_ASK
-.Lzge_a_%=:
-  ZGE_SCALES
-  s_cmp_eq_u32 %[left], 1
-  s_cbranch_scc1 .Lzge_b_%=
-  global_load_b128 v[zgH:zgH+3], %[vh], %[wgt] offset:144
-.Lzge_b_%=:
-  ZGE_PHASE 0
-  s_barrier_wait -1
-  s_cmp_eq_u32 %[left], 1
-  s_cbranch_scc1 .Lzge_c_%=
-  s_wait_loadcnt 3
-  ZGE_STORE
-  ZGE_ASK
-  s_branch .Lzge_d_%=
-.Lzge_c_%=:
-  s_wait_loadcnt 0
-.Lzge_d_%=:
-  ZGE_PHASE 1
-  s_add_nc_u64 %[wgt], %[wgt], 144
-  s_add_co_i32 %[left], %[left], -1
-  s_wait_alu depctr_sa_sdst(0)
-  s_cmp_lg_u32 %[left], 0
-  s_cbranch_scc1 .Lzge_next_%=
-.irp m, ASK, TURN, STORE, SCALES, LOAD, ROW, ROWS, NIBBLES, UNIT, GROUP, SUMS, MIN, MINS, PHASE
-  .purgem ZGE_\m
-.endr
-)"
-        : "={v[0:7]}"(c0), "={v[8:15]}"(c1), "={v[16:23]}"(c2), "={v[24:31]}"(c3),
-          [wgt] "+&s"(wgt), [act] "+&s"(act), [left] "+&s"(left),
-          [rturn] "=&s"(rturn), [wturn] "=&s"(wturn), [step] "=&s"(step),
-          [la] "+&v"(la), [ls] "+&v"(ls), [lm] "+&v"(lm), [sa] "+&v"(sa), [ss] "+&v"(ss), [sm] "+&v"(sm)
-        : "{v[0:7]}"(c0), "{v[8:15]}"(c1), "{v[16:23]}"(c2), "{v[24:31]}"(c3),
-          [plane] "s"(plane), [nf] "s"(nf), [buffer] "s"(kM256Buffer),
-          [even] "s"(67108864.0f), [odd] "s"(4194304.0f), // 2^26, 2^22
-          [vw] "v"((wid * 16u + q) * row_bytes + 16u + hi * 16u), [vh] "v"((wid * 16u + (lane >> 1)) * row_bytes),
-          [va] "v"(src * 144u + 16u + piece * 16u), [vs] "v"(src * 144u + scale * 4u),
-          [lrm] "v"(at + (hi ? kM256Zeros : kM256Mins + (wid * 16u + q) * 16u)),
-          [srm] "v"(at + (wid * 16u + (lane >> 1)) * 16u + odd * 8u),
-          [buf] "i"(kM256Buffer), [min] "i"(kM256Mins)
-        : "memory", "scc", "vcc",
-          "v32", "v33", "v34", "v35", "v36", "v37", "v38", "v39", "v40", "v41", "v42", "v43", "v44", "v45", "v46",
-          "v47", "v48", "v49", "v50", "v51", "v52", "v53", "v54", "v55", "v56", "v57", "v58", "v59", "v60", "v61",
-          "v62", "v63", "v64", "v65", "v66", "v67", "v68", "v69", "v70", "v71", "v72", "v73", "v74", "v75", "v76",
-          "v77", "v78", "v79", "v80", "v81", "v82", "v83", "v84", "v85", "v86", "v87", "v88", "v89", "v90", "v91",
-          "v92", "v93", "v94", "v95", "v96", "v97", "v98", "v99", "v100", "v101", "v102", "v103", "v104");
+    m.act = (unsigned long long)xq;
+    m.plane = (unsigned long long)pc.T * 144u;
+    m.slice = (unsigned long long)(unsigned)__builtin_amdgcn_readfirstlane(expert) * pc.expert_stride
+        + pc.base + (unsigned long long)(blockIdx.x * 256u) * row_bytes;
+    m.left = pc.K >> 8;
+    m.la = at + q * 144u + hi * 16u; m.ls = at + q * 144u + 128u; m.lm = at + 9216u + q * 8u;
+    m.sa = at + route * 144u + piece * 16u; m.ss = at + route * 144u + 128u + scale * 4u; m.sm = at + 9216u + route * 8u + scale * 2u;
+    m.vw = (wid * 16u + q) * row_bytes + 16u + hi * 16u; m.vh = (wid * 16u + (lane >> 1)) * row_bytes;
+    m.va = src * 144u + 16u + piece * 16u; m.vs = src * 144u + scale * 4u;
+    m.lrm = at + (hi ? zeros : kM256Mins + (wid * 16u + q) * 16u);
+    m.srm = at + (wid * 16u + (lane >> 1)) * 16u + (lane & 1u) * 8u;
+    return m;
+}
+
+#define ZINC_M256_STATE \
+    [act] "+&s"(m.act), [left] "+&s"(m.left), [rturn] "=&s"(m.rturn), [wturn] "=&s"(m.wturn), [step] "=&s"(m.step), \
+    [la] "+&v"(m.la), [ls] "+&v"(m.ls), [lm] "+&v"(m.lm), [sa] "+&v"(m.sa), [ss] "+&v"(m.ss), [sm] "+&v"(m.sm)
+#define ZINC_M256_INPUTS \
+    [plane] "s"(m.plane), [nf] "s"(m.nf), [buffer] "s"(kM256Buffer), \
+    [even] "s"(67108864.0f), [odd] "s"(4194304.0f), /* 2^26, 2^22 */ \
+    [vw] "v"(m.vw), [vh] "v"(m.vh), [va] "v"(m.va), [vs] "v"(m.vs), [lrm] "v"(m.lrm), [srm] "v"(m.srm), \
+    [buf] "i"(kM256Buffer), [min] "i"(kM256Mins), [tensor] "i"(kM256Tensor)
+#define ZINC_V10(a) "v" #a "0", "v" #a "1", "v" #a "2", "v" #a "3", "v" #a "4", "v" #a "5", "v" #a "6", "v" #a "7", "v" #a "8", "v" #a "9"
+
+extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_num_vgpr(120))) void gemm_q4k_experts_grouped_i8_m256(
+    const unsigned* __restrict__ a, const unsigned char* __restrict__ xq, const unsigned* __restrict__ order,
+    const unsigned* __restrict__ tile_expert, float* __restrict__ y, GroupedI8Push pc) {
+    constexpr unsigned zeros = kM256Mins + kM256Tensor;
+    __shared__ __align__(16) char lds[zeros + 16u];
+    const unsigned expert = tile_expert[blockIdx.y];
+    if (expert == 0xFFFFFFFFu) return;
+    ZincM256 m = zinc_m256_setup(lds, xq, order, expert, pc.route_stride, zeros, 1u, pc);
+    unsigned long long wgt = (unsigned long long)a + m.slice;
+    zinc_m256_f8 c0, c1, c2, c3;
+    asm volatile(
+        ".set zgTWO, 0\n.set zgD, 33\n.set zgP, 42\n.set zgX, 52\n.set zgS, 55\n.set zgW, 64\n"
+        ".set zgA, 68\n.set zgQ, 76\n.set zgH, 92\n.set zgR, 96\n.set zgN, 100\n" ZINC_M256_LOOP
+        : "=&{v[0:7]}"(c0), "=&{v[8:15]}"(c1), "=&{v[16:23]}"(c2), "=&{v[24:31]}"(c3), [wgt] "+&s"(wgt), ZINC_M256_STATE
+        : [wgt1] "i"(0), ZINC_M256_INPUTS
+        : "memory", "scc", "vcc", "v32", "v33", "v34", "v35", "v36", "v37", "v38", "v39",
+          ZINC_V10(4), ZINC_V10(5), ZINC_V10(6), ZINC_V10(7), ZINC_V10(8), ZINC_V10(9), "v100", "v101", "v102", "v103", "v104");
     const zinc_m256_f8 sums[4] = {c0, c1, c2, c3};
+    const unsigned lane = threadIdx.x & 31u, row = blockIdx.x * 256u + (threadIdx.x >> 5) * 16u + (lane >> 4) * 8u;
     #pragma unroll
     for (unsigned f = 0; f < 4u; ++f) {
-        if (f >= nf) break;
-        const unsigned to = order[t0 + f * 16u + q];
-        if (to == INV) continue;
-        float4* out = (float4*)(y + (size_t)(to >> 16) * pc.dst_tok_stride + (size_t)(to & 0xFFFFu) * pc.M + m0 + wid * 16u + hi * 8u);
+        if (f >= m.nf) break;
+        const unsigned to = order[blockIdx.y * 64u + f * 16u + (lane & 15u)];
+        if (to == 0xFFFFFFFFu) continue;
+        float4* out = (float4*)(y + (size_t)(to >> 16) * pc.dst_tok_stride + (size_t)(to & 0xFFFFu) * pc.M + row);
         out[0] = make_float4(sums[f][0], sums[f][1], sums[f][2], sums[f][3]);
         out[1] = make_float4(sums[f][4], sums[f][5], sums[f][6], sums[f][7]);
     }
 }
 
-extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_num_vgpr(120))) void gemm_q4k_experts_grouped_i8_m256(
-    const unsigned* a, const unsigned char* xq, const unsigned* order,
-    const unsigned* tile_expert, float* y, GroupedI8Push pc) {
-    zinc_gemm_q4k_experts_m256(a, xq, order, tile_expert, y, pc);
+// out = swiglu_quantize_act_q8_0 of the gate and up products: rows (token x
+// route_stride + slot) of T x route_stride. One activation row a token; gate
+// and up have the same slices.
+extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_num_vgpr(192))) void gemm_q4k_experts_gate_up_q8_m256(
+    const unsigned* __restrict__ gate, const unsigned* __restrict__ up, const unsigned char* __restrict__ xq,
+    const unsigned* __restrict__ order, const unsigned* __restrict__ tile_expert, unsigned char* __restrict__ out, GroupedI8Push pc) {
+#pragma clang fp contract(off)
+    constexpr unsigned zeros = kM256Mins + 2u * kM256Tensor;
+    __shared__ __align__(16) char lds[65536]; // the products take all of it later
+    static_assert(zeros + kM256Tensor + 16u <= sizeof(lds), "the loop's LDS");
+    const unsigned INV = 0xFFFFFFFFu;
+    const unsigned expert = tile_expert[blockIdx.y];
+    if (expert == INV) return;
+    ZincM256 m = zinc_m256_setup(lds, xq, order, expert, 0u, zeros, 2u, pc);
+    unsigned long long wgt = (unsigned long long)gate + m.slice, wgt1 = (unsigned long long)up + m.slice;
+    zinc_m256_f8 c0, c1, c2, c3, c4, c5, c6, c7;
+    asm volatile(
+        ".set zgTWO, 1\n.set zgD, 65\n.set zgP, 74\n.set zgX, 84\n.set zgS, 87\n.set zgX1, 96\n.set zgW, 106\n.set zgW1, 110\n"
+        ".set zgA, 114\n.set zgQ, 122\n.set zgQ1, 138\n.set zgH, 154\n.set zgH1, 158\n.set zgR, 162\n.set zgR1, 166\n.set zgN, 170\n" ZINC_M256_LOOP
+        : "=&{v[0:7]}"(c0), "=&{v[8:15]}"(c1), "=&{v[16:23]}"(c2), "=&{v[24:31]}"(c3),
+          "=&{v[32:39]}"(c4), "=&{v[40:47]}"(c5), "=&{v[48:55]}"(c6), "=&{v[56:63]}"(c7),
+          [wgt] "+&s"(wgt), [wgt1] "+&s"(wgt1), ZINC_M256_STATE
+        : ZINC_M256_INPUTS
+        : "memory", "scc", "vcc", "v64", "v65", "v66", "v67", "v68", "v69", ZINC_V10(7), ZINC_V10(8), ZINC_V10(9),
+          ZINC_V10(10), ZINC_V10(11), ZINC_V10(12), ZINC_V10(13), ZINC_V10(14), ZINC_V10(15), ZINC_V10(16),
+          "v170", "v171", "v172", "v173", "v174");
+    const unsigned lane = threadIdx.x & 31u, wid = threadIdx.x >> 5, t0 = blockIdx.y * 64u;
+    // The products of 64 routes x 256 rows go through LDS, from a wave that
+    // has 16 rows of a route in two lanes to one that has 32 in one. Exclusive
+    // or with the route spreads the lanes over the LDS banks.
+    __syncthreads(); // the last activations are done with
+    {
+        const zinc_m256_f8 g[4] = {c0, c1, c2, c3}, u[4] = {c4, c5, c6, c7};
+        #pragma unroll
+        for (unsigned f = 0; f < 4u; ++f) {
+            if (f >= m.nf) break;
+            const unsigned r = f * 16u + (lane & 15u);
+            float v[8];
+            #pragma unroll
+            for (unsigned i = 0; i < 8u; ++i) { const float gv = g[f][i]; const float silu = gv / (1.0f + expf(-gv)); v[i] = silu * u[f][i]; }
+            #pragma unroll
+            for (unsigned h = 0; h < 2u; ++h)
+                ((float4*)lds)[r * 64u + ((wid * 4u + (lane >> 4) * 2u + h) ^ (r & 7u))] = make_float4(v[h * 4u], v[h * 4u + 1u], v[h * 4u + 2u], v[h * 4u + 3u]);
+        }
+    }
+    __syncthreads();
+    // Wave wid packs 32 values of 32 routes, a route a lane.
+    const unsigned r = (wid & 1u) * 32u + lane, part = wid >> 1;
+    if ((r >> 4) >= m.nf) return;
+    const unsigned to = order[t0 + r];
+    if (to == INV) return;
+    float v[32];
+    #pragma unroll
+    for (unsigned c = 0; c < 8u; ++c) {
+        const float4 x = ((const float4*)lds)[r * 64u + ((part * 8u + c) ^ (r & 7u))];
+        v[c * 4u] = x.x; v[c * 4u + 1u] = x.y; v[c * 4u + 2u] = x.z; v[c * 4u + 3u] = x.w;
+    }
+    // Largest magnitude and sum in the order of the wave that kernel uses.
+    float av[16], sv[16];
+    #pragma unroll
+    for (unsigned i = 0; i < 16u; ++i) { av[i] = fmaxf(fabsf(v[i]), fabsf(v[i + 16u])); sv[i] = v[i] + v[i + 16u]; }
+    #pragma unroll
+    for (unsigned o = 8u; o > 0u; o >>= 1)
+        #pragma unroll
+        for (unsigned i = 0; i < o; ++i) { av[i] = fmaxf(av[i], av[i + o]); sv[i] = sv[i] + sv[i + o]; }
+    const float d = av[0] / 127.0f, scale = 127.0f / fmaxf(av[0], 1e-5f);
+    unsigned w[8];
+    #pragma unroll
+    for (unsigned c = 0; c < 8u; ++c) {
+        w[c] = 0u;
+        #pragma unroll
+        for (unsigned i = 0; i < 4u; ++i) w[c] |= ((unsigned)max(-127, min(127, __float2int_rn(v[c * 4u + i] * scale))) & 0xFFu) << (8u * i);
+    }
+    const unsigned h = blockIdx.x * 2u + (part >> 2), row = (to >> 16) * pc.route_stride + (to & 0xFFFFu);
+    unsigned char* o = out + ((size_t)h * pc.T * pc.route_stride + row) * 144u;
+    ((unsigned*)o)[part & 3u] = (unsigned)zinc_float_to_half(d) | (unsigned)zinc_float_to_half(sv[0]) << 16;
+    uint4* q8 = (uint4*)(o + 16u + (part & 3u) * 32u);
+    q8[0] = make_uint4(w[0], w[1], w[2], w[3]);
+    q8[1] = make_uint4(w[4], w[5], w[6], w[7]);
 }
+#undef ZINC_M256_LOOP
+#undef ZINC_M256_STATE
+#undef ZINC_M256_INPUTS
+#undef ZINC_V10
 
 extern "C" __global__ __launch_bounds__(256, 2) void gemm_q4k_experts_grouped_i8_t16_direct_v2(
     const unsigned* a, const unsigned char* xq, const unsigned* order,
@@ -16423,6 +16564,7 @@ extern "C" __global__ void gemm_q4k_experts_grouped_i8_t16() {}
 extern "C" __global__ void gemm_q4k_experts_grouped_i8_t16_direct() {}
 extern "C" __global__ void gemm_q4k_experts_grouped_i8_direct_v2() {}
 extern "C" __global__ void gemm_q4k_experts_grouped_i8_m256() {}
+extern "C" __global__ void gemm_q4k_experts_gate_up_q8_m256() {}
 extern "C" __global__ void gemm_q4k_experts_grouped_i8_t16_direct_v2() {}
 extern "C" __global__ void gemm_q4k_experts_grouped_i8_t16_m64() {}
 extern "C" __global__ void gemm_q4k_experts_grouped_i8_t16_m32() {}

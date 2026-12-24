@@ -868,6 +868,7 @@ const Pipelines = struct {
     gemm_q4k_experts_grouped_i8_t16_direct: CudaPipeline,
     gemm_q4k_experts_grouped_i8_direct_v2: CudaPipeline, // latency-tuned direct-A (ZINC_MOE_DIRECT_V2)
     gemm_q4k_experts_grouped_i8_m256: CudaPipeline, // its words from blocks of 256 rows (ZINC_MOE_M256)
+    gemm_q4k_experts_gate_up_q8_m256: CudaPipeline, // gate, up and swiglu_quantize_act_q8 in one (ZINC_MOE_GATE_UP_Q8)
     gemm_q4k_experts_grouped_i8_t16_direct_v2: CudaPipeline,
     gemm_q4k_experts_grouped_i8_t16_m64: CudaPipeline,
     gemm_q4k_experts_grouped_i8_t16_m32: CudaPipeline,
@@ -2747,6 +2748,7 @@ pub const ForwardCuda = struct {
         pipes.gemm_q4k_experts_grouped_i8_t16_direct = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_i8_t16_direct");
         pipes.gemm_q4k_experts_grouped_i8_direct_v2 = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_i8_direct_v2");
         pipes.gemm_q4k_experts_grouped_i8_m256 = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_i8_m256");
+        pipes.gemm_q4k_experts_gate_up_q8_m256 = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_gate_up_q8_m256");
         pipes.gemm_q4k_experts_grouped_i8_t16_direct_v2 = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_i8_t16_direct_v2");
         pipes.gemm_q4k_experts_grouped_i8_t16_m64 = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_i8_t16_m64");
         pipes.gemm_q4k_experts_grouped_i8_t16_m32 = try init_guard.createPipeline(src.ptr, "gemm_q4k_experts_grouped_i8_t16_m32");
@@ -7935,15 +7937,57 @@ pub const ForwardCuda = struct {
         if (host_io.getenv("ZINC_PREFILL_PROFILE") != null and L < 2) {
             log.info("MoE layer {d}: gate={} up={} grouped={}", .{ L, wge.info.type_, wue.info.type_, use_tc });
         }
+        // Down projection: when gate/up take the grouped-TC path (use_tc), put down on
+        // TC too — reuse the SAME padded order/tile_expert (same routing) with a
+        // grouped-TC GEMM whose A is the per-work-item SwiGLU output. Down is 1/3 of
+        // expert FLOPs and the matvec re-reads each expert's whole down weight per
+        // routed token. qwen36-35b-a3b down = Q5_K ×36 + Q6_K ×4 — a per-quant kernel
+        // each (the Q6_K matvec is the heaviest, 6-bit weight traffic). Any other
+        // quant falls back to the matvec.
+        const down_tc_pipe: ?*CudaPipeline = if (!is_rocm and use_tc and moeDownTcOn()) switch (wde.info.type_) {
+            .q5_k => &self.pipes.gemm_q5k_experts_grouped_tc,
+            .q6_k => if (moeDownQ6kTcOn()) &self.pipes.gemm_q6k_experts_grouped_tc else null, // the 4 Q6_K layers
+            else => null,
+        } else null;
+        // gfx12 integer WMMA consumes native 16-route fragments. Avoid padding
+        // every short-prompt expert bucket to the CUDA path's 64-route tile.
+        // With 256 experts and eight routes/token, even a 322-token prompt
+        // averages only ten rows per expert. Keep the native 16-route tile
+        // through this sparse range; switching to 64 at T=256 padded most
+        // long-context buckets with zeros and halved useful throughput.
+        const rocm_route16 = is_rocm and T < moeRoute16MaxT(self.q4 != null);
+        const rocm_down_m32 = rocm_route16 and host_io.getenv("ZINC_MOE_M32") != null;
+        const rocm_down_pipe: ?*CudaPipeline = if (is_rocm and use_tc and moeDownTcOn()) switch (wde.info.type_) {
+            // Q4_K downs (Qwen4) take the gate/up kernels; the direct-A variant
+            // also reads the per-route SwiGLU rows through route_stride.
+            .q4_k => if (rocm_down_m32)
+                &self.pipes.gemm_q4k_experts_grouped_i8_t16_m32
+            else if (rocm_route16)
+                (if (envFlag("ZINC_MOE_DIRECT_A", true))
+                    (if (moeDirectV2On()) &self.pipes.gemm_q4k_experts_grouped_i8_t16_direct_v2 else &self.pipes.gemm_q4k_experts_grouped_i8_t16_direct)
+                else
+                    &self.pipes.gemm_q4k_experts_grouped_i8_t16)
+            else if (envFlag("ZINC_MOE_DIRECT_A", true))
+                (if (moeDirectV2On()) &self.pipes.gemm_q4k_experts_grouped_i8_direct_v2 else &self.pipes.gemm_q4k_experts_grouped_i8_direct)
+            else
+                &self.pipes.gemm_q4k_experts_grouped_i8,
+            .q5_k => if (rocm_down_m32) &self.pipes.gemm_q5k_experts_grouped_i8_t16_m32 else self.mixedExpertsPipe(.q5_k, rocm_route16),
+            .q6_k => if (!moeDownQ6kTcOn())
+                null
+            else if (rocm_down_m32)
+                &self.pipes.gemm_q6k_experts_grouped_i8_t16_m32
+            else
+                self.mixedExpertsPipe(.q6_k, rocm_route16),
+            else => null,
+        } else null;
+        // The ROCm down GEMMs read Q8 rows: SwiGLU writes them directly
+        // (ZINC_MOE_SWIGLU_Q8=0 keeps the F32 rows and a separate quantize).
+        const swiglu_q8 = rocm_down_pipe != null and envFlag("ZINC_MOE_SWIGLU_Q8", true);
+        // Where the ROCm down GEMMs find those rows: act_q8, which gate and up
+        // have read by then, or with one launch for all three gate_e.
+        var down_act: *const CudaBuffer = &b.act_q8;
         if (use_tc) {
             const P = n_used * T;
-            // gfx12 integer WMMA consumes native 16-route fragments. Avoid padding
-            // every short-prompt expert bucket to the CUDA path's 64-route tile.
-            // With 256 experts and eight routes/token, even a 322-token prompt
-            // averages only ten rows per expert. Keep the native 16-route tile
-            // through this sparse range; switching to 64 at T=256 padded most
-            // long-context buckets with zeros and halved useful throughput.
-            const rocm_route16 = is_rocm and T < moeRoute16MaxT(self.q4 != null);
             const route_tile: u32 = if (rocm_route16) 16 else 64;
             const max_pos = P + route_tile * d.n_experts;
             const max_tiles = max_pos / route_tile;
@@ -7991,11 +8035,20 @@ pub const ForwardCuda = struct {
                     .{ .pipe = grouped_pipe, .rows = 64, .threads = 128 }
                 else
                     self.expertGemm(grouped_pipe, ef, d.n_embd);
-                const pg = GroupedI8Push{ .M = ef, .K = d.n_embd, .T = T, .base = 0, .expert_stride = gate_slice, .dst_tok_stride = n_used * ef, .route_stride = 0 };
-                cmd.dispatch(gemm.pipe, .{ ceilDiv(ef, gemm.rows), max_tiles, 1 }, .{ gemm.threads, 1, 1 }, &.{ &wge.gpu_buffer, &b.act_q8, &b.padded_order, &b.tile_expert, &b.gate_e }, &pg, @sizeOf(GroupedI8Push), 0);
-                const pu = GroupedI8Push{ .M = ef, .K = d.n_embd, .T = T, .base = 0, .expert_stride = up_slice, .dst_tok_stride = n_used * ef, .route_stride = 0 };
-                // Beside the gate GEMM: its tiles fill the card while the gate's last ones finish.
-                dispatchBeside(&cmd, overlap, gemm.pipe, .{ ceilDiv(ef, gemm.rows), max_tiles, 1 }, .{ gemm.threads, 1, 1 }, &.{ &wue.gpu_buffer, &b.act_q8, &b.padded_order, &b.tile_expert, &b.up_e }, &pu, @sizeOf(GroupedI8Push), 0);
+                if (swiglu_q8 and gemm.pipe == &self.pipes.gemm_q4k_experts_grouped_i8_m256 and gate_slice == up_slice and envFlag("ZINC_MOE_GATE_UP_Q8", true)) {
+                    // Gate, up and the packing of their SwiGLU in one launch
+                    // (the same words). It writes to gate_e's memory because
+                    // it still reads act_q8.
+                    const gu = GroupedI8Push{ .M = ef, .K = d.n_embd, .T = T, .base = 0, .expert_stride = gate_slice, .dst_tok_stride = 0, .route_stride = n_used };
+                    cmd.dispatch(&self.pipes.gemm_q4k_experts_gate_up_q8_m256, .{ ef / 256, max_tiles, 1 }, .{ 512, 1, 1 }, &.{ &wge.gpu_buffer, &wue.gpu_buffer, &b.act_q8, &b.padded_order, &b.tile_expert, &b.gate_e }, &gu, @sizeOf(GroupedI8Push), 0);
+                    down_act = &b.gate_e;
+                } else {
+                    const pg = GroupedI8Push{ .M = ef, .K = d.n_embd, .T = T, .base = 0, .expert_stride = gate_slice, .dst_tok_stride = n_used * ef, .route_stride = 0 };
+                    cmd.dispatch(gemm.pipe, .{ ceilDiv(ef, gemm.rows), max_tiles, 1 }, .{ gemm.threads, 1, 1 }, &.{ &wge.gpu_buffer, &b.act_q8, &b.padded_order, &b.tile_expert, &b.gate_e }, &pg, @sizeOf(GroupedI8Push), 0);
+                    const pu = GroupedI8Push{ .M = ef, .K = d.n_embd, .T = T, .base = 0, .expert_stride = up_slice, .dst_tok_stride = n_used * ef, .route_stride = 0 };
+                    // Beside the gate GEMM: its tiles fill the card while the gate's last ones finish.
+                    dispatchBeside(&cmd, overlap, gemm.pipe, .{ ceilDiv(ef, gemm.rows), max_tiles, 1 }, .{ gemm.threads, 1, 1 }, &.{ &wue.gpu_buffer, &b.act_q8, &b.padded_order, &b.tile_expert, &b.up_e }, &pu, @sizeOf(GroupedI8Push), 0);
+                }
             } else {
                 const pg = GroupedTCPush{ .M = ef, .K = d.n_embd, .base = 0, .gu_full = gate_slice, .dst_tok_stride = n_used * ef };
                 cmd.dispatch(&self.pipes.gemm_q4k_experts_grouped_tc, .{ ceilDiv(ef, 64), max_tiles, 1 }, .{ 256, 1, 1 }, &.{ &wge.gpu_buffer, &b.ffn_norm, &b.padded_order, &b.tile_expert, &b.gate_e }, &pg, @sizeOf(GroupedTCPush), 0);
@@ -8008,46 +8061,6 @@ pub const ForwardCuda = struct {
             const pu = ExpertsBatchPush{ .M = ef, .K = d.n_embd, .slice = up_slice, .x_stride = 0, .n_used = n_used, .base = 0, .routing_stride = rt_stride, .x_tok_stride = d.n_embd, .y_tok_stride = n_used * ef };
             cmd.dispatch(up_pipe, .{ n_used * ef, T, 1 }, .{ 64, 1, 1 }, &.{ &wue.gpu_buffer, &b.ffn_norm, &b.up_e, &b.router_table_e }, &pu, @sizeOf(ExpertsBatchPush), 0);
         }
-        // Down projection: when the gate/up grouped-TC path ran (use_tc), put down on
-        // TC too — reuse the SAME padded order/tile_expert (same routing) with a
-        // grouped-TC GEMM whose A is the per-work-item SwiGLU output. Down is 1/3 of
-        // expert FLOPs and the matvec re-reads each expert's whole down weight per
-        // routed token. qwen36-35b-a3b down = Q5_K ×36 + Q6_K ×4 — a per-quant kernel
-        // each (the Q6_K matvec is the heaviest, 6-bit weight traffic). Any other
-        // quant falls back to the matvec.
-        const down_tc_pipe: ?*CudaPipeline = if (!is_rocm and use_tc and moeDownTcOn()) switch (wde.info.type_) {
-            .q5_k => &self.pipes.gemm_q5k_experts_grouped_tc,
-            .q6_k => if (moeDownQ6kTcOn()) &self.pipes.gemm_q6k_experts_grouped_tc else null, // the 4 Q6_K layers
-            else => null,
-        } else null;
-        const rocm_route16 = is_rocm and T < moeRoute16MaxT(self.q4 != null);
-        const rocm_down_m32 = rocm_route16 and host_io.getenv("ZINC_MOE_M32") != null;
-        const rocm_down_pipe: ?*CudaPipeline = if (is_rocm and use_tc and moeDownTcOn()) switch (wde.info.type_) {
-            // Q4_K downs (Qwen4) take the gate/up kernels; the direct-A variant
-            // also reads the per-route SwiGLU rows through route_stride.
-            .q4_k => if (rocm_down_m32)
-                &self.pipes.gemm_q4k_experts_grouped_i8_t16_m32
-            else if (rocm_route16)
-                (if (envFlag("ZINC_MOE_DIRECT_A", true))
-                    (if (moeDirectV2On()) &self.pipes.gemm_q4k_experts_grouped_i8_t16_direct_v2 else &self.pipes.gemm_q4k_experts_grouped_i8_t16_direct)
-                else
-                    &self.pipes.gemm_q4k_experts_grouped_i8_t16)
-            else if (envFlag("ZINC_MOE_DIRECT_A", true))
-                (if (moeDirectV2On()) &self.pipes.gemm_q4k_experts_grouped_i8_direct_v2 else &self.pipes.gemm_q4k_experts_grouped_i8_direct)
-            else
-                &self.pipes.gemm_q4k_experts_grouped_i8,
-            .q5_k => if (rocm_down_m32) &self.pipes.gemm_q5k_experts_grouped_i8_t16_m32 else self.mixedExpertsPipe(.q5_k, rocm_route16),
-            .q6_k => if (!moeDownQ6kTcOn())
-                null
-            else if (rocm_down_m32)
-                &self.pipes.gemm_q6k_experts_grouped_i8_t16_m32
-            else
-                self.mixedExpertsPipe(.q6_k, rocm_route16),
-            else => null,
-        } else null;
-        // The ROCm down GEMMs read Q8 rows: SwiGLU writes them directly
-        // (ZINC_MOE_SWIGLU_Q8=0 keeps the F32 rows and a separate quantize).
-        const swiglu_q8 = rocm_down_pipe != null and envFlag("ZINC_MOE_SWIGLU_Q8", true);
         if (!swiglu_q8) {
             const sg = SwigluPush{ .N = T * n_used * ef };
             cmd.dispatch(&self.pipes.swiglu, .{ ceilDiv(T * n_used * ef, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.gate_e, &b.up_e, &b.swiglu_e }, &sg, @sizeOf(SwigluPush), 0);
@@ -8067,23 +8080,29 @@ pub const ForwardCuda = struct {
             const route_tile: u32 = if (rocm_route16) 16 else 64;
             const max_pos_d = Pd + route_tile * d.n_experts;
             const max_tiles_d = max_pos_d / route_tile;
-            // Reuse act_q8 after gate/up: each routed SwiGLU row is now its own
-            // activation row, addressed through (token,slot) in padded_order.
-            const qp = QuantActPush{ .K = ef, .T = Pd };
-            if (swiglu_q8)
-                dispatchBeside(&cmd, overlap, &self.pipes.swiglu_quantize_act_q8, .{ ceilDiv(ef, 256), Pd, 1 }, .{ 256, 1, 1 }, &.{ &b.gate_e, &b.up_e, &b.act_q8 }, &qp, @sizeOf(QuantActPush), 0)
-            else
-                dispatchBeside(&cmd, overlap, &self.pipes.quantize_act_q8, .{ ceilDiv(ef, 256), Pd, 1 }, .{ 256, 1, 1 }, &.{ &b.swiglu_e, &b.act_q8 }, &qp, @sizeOf(QuantActPush), 0);
+            // Each routed SwiGLU row is its own activation row, addressed
+            // through (token,slot) in padded_order. gate_e has them in Q8
+            // already when one launch made gate, up and this; then the launch
+            // before the down GEMM is the shared expert's, which it neither
+            // reads nor disturbs, and may run beside.
+            const down_beside = overlap and down_act != &b.act_q8;
+            if (down_act == &b.act_q8) {
+                const qp = QuantActPush{ .K = ef, .T = Pd };
+                if (swiglu_q8)
+                    dispatchBeside(&cmd, overlap, &self.pipes.swiglu_quantize_act_q8, .{ ceilDiv(ef, 256), Pd, 1 }, .{ 256, 1, 1 }, &.{ &b.gate_e, &b.up_e, &b.act_q8 }, &qp, @sizeOf(QuantActPush), 0)
+                else
+                    dispatchBeside(&cmd, overlap, &self.pipes.quantize_act_q8, .{ ceilDiv(ef, 256), Pd, 1 }, .{ 256, 1, 1 }, &.{ &b.swiglu_e, &b.act_q8 }, &qp, @sizeOf(QuantActPush), 0);
+            }
             const parts = if (overlap and routed_in_shared and !rocm_down_m32) moeDownParts(T, n_used, d.n_embd) else 1;
             if (parts > 1) {
-                try self.moeDownCombineParts(&cmd, dpipe, wde, T, b, parts, max_tiles_d);
+                try self.moeDownCombineParts(&cmd, dpipe, wde, T, b, down_act, parts, max_tiles_d, down_beside);
                 self.blockOutputPrefill(&cmd, T, b);
                 self.submit(cmd);
                 return;
             }
             const pd = GroupedI8Push{ .M = d.n_embd, .K = ef, .T = Pd, .base = 0, .expert_stride = down_slice, .dst_tok_stride = n_used * d.n_embd, .route_stride = n_used };
             const gemm: ExpertGemm = if (rocm_down_m32) .{ .pipe = dpipe, .rows = 32, .threads = 64 } else self.expertGemm(dpipe, d.n_embd, ef);
-            cmd.dispatch(gemm.pipe, .{ ceilDiv(d.n_embd, gemm.rows), max_tiles_d, 1 }, .{ gemm.threads, 1, 1 }, &.{ &wde.gpu_buffer, &b.act_q8, &b.padded_order, &b.tile_expert, &b.down_e }, &pd, @sizeOf(GroupedI8Push), 0);
+            dispatchBeside(&cmd, down_beside, gemm.pipe, .{ ceilDiv(d.n_embd, gemm.rows), max_tiles_d, 1 }, .{ gemm.threads, 1, 1 }, &.{ &wde.gpu_buffer, down_act, &b.padded_order, &b.tile_expert, &b.down_e }, &pd, @sizeOf(GroupedI8Push), 0);
         } else if (down_tc_pipe) |dpipe| {
             const Pd = n_used * T;
             const max_pos_d = Pd + 64 * d.n_experts;
@@ -8113,8 +8132,9 @@ pub const ForwardCuda = struct {
     /// region of down_e, and all but the first run beside the combine of the
     /// part before, which waits for that part and nothing later. A row's
     /// arithmetic does not depend on its part. The shared expert's output and
-    /// gate scalar must be recorded before.
-    fn moeDownCombineParts(self: *ForwardCuda, cmd: *command.CudaCommand, dpipe: *const CudaPipeline, wde: *const LoadedTensor, T: u32, b: *BatchScratch, parts: u32, tiles: u32) !void {
+    /// gate scalar must be recorded before; with `beside` the first projection
+    /// may run beside their last launch. `act`: the routed rows in Q8.
+    fn moeDownCombineParts(self: *ForwardCuda, cmd: *command.CudaCommand, dpipe: *const CudaPipeline, wde: *const LoadedTensor, T: u32, b: *BatchScratch, act: *const CudaBuffer, parts: u32, tiles: u32, beside: bool) !void {
         const d = self.d;
         const n_used = d.n_experts_used;
         const rows = d.n_embd / parts;
@@ -8133,7 +8153,7 @@ pub const ForwardCuda = struct {
             var shared = try buffer.aliasBuffer(&b.o, at, b.o.size - at);
             defer buffer.freeBuffer(&shared);
             const pd = GroupedI8Push{ .M = rows, .K = d.n_ff, .T = n_used * T, .base = expertSliceBytes(wde.info.type_, first, d.n_ff), .expert_stride = expertSliceBytes(wde.info.type_, d.n_embd, d.n_ff), .dst_tok_stride = n_used * rows, .route_stride = n_used };
-            dispatchBeside(cmd, part > 0, gemm.pipe, .{ rows / gemm.rows, tiles, 1 }, .{ gemm.threads, 1, 1 }, &.{ &wde.gpu_buffer, &b.act_q8, &b.padded_order, &b.tile_expert, &down }, &pd, @sizeOf(GroupedI8Push), 0);
+            dispatchBeside(cmd, part > 0 or beside, gemm.pipe, .{ rows / gemm.rows, tiles, 1 }, .{ gemm.threads, 1, 1 }, &.{ &wde.gpu_buffer, act, &b.padded_order, &b.tile_expert, &down }, &pd, @sizeOf(GroupedI8Push), 0);
             const cp = MoeCombinePush{ .N = rows, .n_used = n_used, .src_stride = rows, .a_tok_stride = d.n_embd, .b_tok_stride = n_used * rows, .routing_stride = 2 * n_used, .s_tok_stride = d.n_embd, .a_zero = a_zero };
             cmd.dispatch(&self.pipes.moe_combine_shared_batched, .{ ceilDiv(rows, 256), T, 1 }, .{ 64, 1, 1 }, &.{ &hidden, &down, &b.router_table_e, &shared, &b.gate_scalar_e }, &cp, @sizeOf(MoeCombinePush), 0);
         }
