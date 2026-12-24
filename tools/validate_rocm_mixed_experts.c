@@ -243,7 +243,8 @@ int main(int argc, char **argv) {
         snprintf(name, sizeof name, "gemm_%s_experts_grouped_i8%s_direct%s", names[f], tile, f == Q4K ? "_v2" : "");
         if (!(direct[f][t16] = cuda_create_pipeline(ctx, src, name, NULL, 0))) fail(name);
     }
-    for (int f = IQ4XS; f < FORMATS; f++) for (unsigned R = 64; R >= 16; R -= 48) {
+    for (int f = IQ4XS; f < FORMATS; f++) for (int t16 = 0; t16 < 2; t16++) {
+        const unsigned R = t16 ? 16 : 64;
         check(f, 512, 2048, 32, 1, 8, R, 0, 0, 0, 0.8f);
         check(f, 512, 2048, 32, 129, 8, R, 0, 0, 0, 0.8f);
         check(f, 2048, 512, 32, 129, 8, R, 0, 0, 1, 0.8f);
