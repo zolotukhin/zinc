@@ -603,8 +603,8 @@ one process:
 | `ZINC_PREFILL_SKIP_HEAD` | Every chunk computes the output norm and head     |        +0.2% |         +0.2% |
 | All three                | As before                                         |        +1.7% |         +1.6% |
 
-The norm came later: with it a 16,384-token prompt took 2,131 ms, one run, and
-without it 2,166 to 2,172, four runs. `ZINC_HC_NORM_KEEP=0` reads the values back.
+The norm came later: `ZINC_HC_NORM_KEEP=0`, which reads the values back, takes
+1.3% longer at 16,384 tokens (medians of four interleaved runs).
 
 ### An even share of the delta-net scan
 
@@ -645,6 +645,52 @@ them evenly and two did not:
 |  4,191 |                     623 ms | 583, 615 and 616 ms          |                   584 ms | -6.3% |
 | 27,315 |                   4,136 ms | 3,879, 4,082 and 4,091 ms    |                 3,887 ms | -6.0% |
 | 68,085 |                  10,672 ms | 10,064, 10,552 and 10,571 ms |                10,067 ms | -5.7% |
+
+### The delta-net scan in scalar registers
+
+That scan still spent most of its time handing out numbers. Every step of a
+state column needs the token's 128 q and 128 k values, and the kernel spread a
+column over two lanes, so each value took a move of its own to reach them, at
+half the speed of other instructions. `ssm_delta_net_sgpr` gives a lane one whole
+column. All lanes of a wave then need the same q and k, which come through the
+scalar cache into scalar registers, and the paired instructions of RDNA4 read
+those at no extra cost.
+
+Each of the 128 waves has a SIMD to itself, so nothing hides a wait and the loop
+is written in assembly: a token's rows are asked for five tokens ahead, and a
+barrier at every second token keeps the four waves of a head together. They share
+each row while it is in the 16 KB scalar cache; a wave that fell behind would
+find it gone, run three times slower and stay behind.
+
+The sums are taken in the same order, so the output is bit for bit the same.
+`tools/validate_rocm_delta_scan.c` compares outputs and state word for word, and
+the logits after a prompt have the same hash. On the R9700 a 2,048-token scan
+takes 382 us instead of 977. Prefill, medians of four to nine interleaved runs in
+one process with the default server's 2,691 MiB of F16 weights:
+
+| Prompt | `ZINC_SSM_SGPR=0` |  Default |       |
+| -----: | ----------------: | -------: | ----: |
+|    150 |           42.6 ms |  41.7 ms | -2.1% |
+|  1,000 |          134.9 ms | 127.2 ms | -5.7% |
+|  1,500 |          193.8 ms | 181.4 ms | -6.4% |
+| 16,384 |          2,086 ms | 1,951 ms | -6.5% |
+
+It needs a workgroup processor for every head, which are 32 in Qwen4. Smaller
+cards such as the RX 9070 with its 28 keep the scan before it, and so does Qwen 3.8
+27B with 48 heads; `ZINC_SSM_SCAN_GROUPS` only concerns that one.
+
+### The routed down projection in parts
+
+For a 2,048-token chunk the routed experts' down projection writes 128 MiB, and
+the launch after it, their weighted sum, reads all of it back from memory. Both
+now run in four parts by output row. A part's 32 MiB are still in the 64 MiB
+last-level cache when the sum reads them, and the next part's projection starts
+beside that sum. Chunks of 513 to 1,024 tokens take two parts, shorter ones stay
+whole. A row's arithmetic does not depend on its part, so the bits are the same,
+which `tools/validate_rocm_prefill_twins.c` compares.
+
+On the R9700 one launch each (`ZINC_MOE_DOWN_PARTS=1`) takes 2.0% longer for a
+16,384-token prompt, 1.7% for 1,500 tokens and 1.3% for 1,000.
 
 ### MTP with the Q8 cache
 
