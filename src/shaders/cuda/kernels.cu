@@ -15099,6 +15099,291 @@ extern "C" __global__ __launch_bounds__(256, 2) void gemm_iq4xs_experts_grouped_
     zinc_gemm_iq4xs_experts_grouped_i8<1u>(a, xq, order, tile_expert, y, pc);
 }
 
+// The direct form for the other quantizations of a mixed file: Unsloth's
+// dynamic Qwen4 quants carry IQ4_XS, Q5_K and Q6_K experts beside Q4_K ones.
+// The staged kernels above unpack 128 rows of weights into a 38 KiB LDS tile,
+// so a WGP holds two blocks and most of a launch waits for memory. Here a lane
+// loads its own weights into registers at the start of a superblock, as in
+// zinc_gemm_q4k_experts_grouped_i8_direct's V2 form, and LDS keeps only the
+// activation tile and the row scales (13-17 KiB: seven blocks a WGP).
+// Bit for bit the staged kernels' outputs: each output takes the same float
+// operations in the same order. The products formed ahead (a Q6_K or IQ4_XS
+// scale times d) are exact in F32, and so is the conversion of the integer dot
+// products (below 2^22, added to the bits of 1.5 * 2^23).
+// FMT: 4 = IQ4_XS, 5 = Q5_K, 6 = Q6_K. Block = 256 threads.
+__device__ __forceinline__ uint2 zinc_load_u32x2_a2(const unsigned char* p) {
+    uint2 v;
+    __builtin_memcpy(&v, (const unsigned short*)p, 8u); // blocks of 210 bytes start on 2
+    return v;
+}
+template <unsigned FMT, unsigned NFRAG>
+__device__ __forceinline__ void zinc_gemm_mixed_experts_grouped_i8_direct(
+    const unsigned char* __restrict__ a,
+    const unsigned char* __restrict__ A_q8,
+    const unsigned* __restrict__ order,
+    const unsigned* __restrict__ tile_expert,
+    float* __restrict__ Y,
+    GroupedI8Push pc) {
+    static_assert(FMT == 4u || FMT == 5u || FMT == 6u, "IQ4_XS, Q5_K or Q6_K");
+    constexpr bool Q5 = FMT == 5u, Q6 = FMT == 6u;
+    constexpr unsigned BM = 128u, BT = NFRAG * 16u, B_STRIDE = 36u, ROWU = B_STRIDE / 4u;
+    constexpr unsigned NST = (BT * ROWU + 255u) / 256u;
+    constexpr unsigned BLOCK = Q5 ? 176u : Q6 ? 210u : 136u; // bytes per 256 values
+    constexpr unsigned SG = Q6 ? 16u : 8u;                   // scales per 256 values
+    constexpr unsigned INV = 0xFFFFFFFFu;
+    __shared__ __align__(16) int Btile[BT * B_STRIDE];
+    // [scale][row], so that a lane's eight accumulator rows are two 16-byte loads.
+    __shared__ __align__(16) float Sx[SG * BM];
+    __shared__ __align__(16) float Sy[Q5 ? SG * BM : 4u]; // Q5_K: -min
+
+    const unsigned expert = tile_expert[blockIdx.y];
+    if (expert == INV) return;
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid & 31u;
+    const unsigned wid = tid >> 5;
+    const unsigned m0 = blockIdx.x * BM;
+    const unsigned t0 = blockIdx.y * BT;
+    const unsigned nsuper = pc.K >> 8;
+    const unsigned khi = lane >> 4; // lanes 16-31 feed K values 8-15 of each 16
+    const unsigned row = m0 + wid * 16u + (lane & 15u);
+    const unsigned srow = m0 + wid * 16u + (lane >> 1), ksc = lane & 1u; // two lanes decode a row's scales
+    const unsigned char* const a0 = a + (size_t)expert * pc.expert_stride + pc.base;
+    const unsigned char* const wrow = a0 + (size_t)row * nsuper * BLOCK;
+    const unsigned char* const hrow = a0 + (size_t)srow * nsuper * BLOCK;
+    half2* const Bds = (half2*)Btile;
+
+    float accum[NFRAG * 8u];
+    #pragma unroll
+    for (unsigned i = 0; i < NFRAG * 8u; ++i) accum[i] = 0.0f;
+
+    using zinc_mixed_i32x2_t = __attribute__((__vector_size__(2 * sizeof(int)))) int;
+    using zinc_mixed_i32x8_t = __attribute__((__vector_size__(8 * sizeof(int)))) int;
+
+    // Fragments holding at least one route: a run fills a prefix of its last tile.
+    unsigned nf = NFRAG;
+    if constexpr (NFRAG > 1u) {
+        nf = 1u;
+        #pragma unroll
+        for (unsigned j = 1u; j < NFRAG; ++j) nf += order[t0 + j * 16u] != INV ? 1u : 0u;
+        nf = __builtin_amdgcn_readfirstlane(nf);
+    }
+
+    // Each thread's activation-staging sources, the same in every K plane:
+    // 16-byte pieces of the 144-byte rows (INV for a padding route or past the tile).
+    unsigned soff[NST];
+    #pragma unroll
+    for (unsigned i = 0; i < NST; ++i) {
+        const unsigned l = i * 256u + tid;
+        soff[i] = INV;
+        if (l < BT * ROWU) {
+            const unsigned local_t = l / ROWU;
+            const unsigned unit = l - local_t * ROWU;
+            const unsigned packed = order[t0 + local_t];
+            if (packed != INV) {
+                const unsigned tok = packed >> 16;
+                const unsigned slot = packed & 0xFFFFu;
+                const unsigned src_row = pc.route_stride != 0u ? tok * pc.route_stride + slot : tok;
+                soff[i] = src_row * ROWU + unit;
+            }
+        }
+    }
+
+    for (unsigned sb = 0; sb < nsuper; ++sb) {
+        const unsigned char* const w = wrow + sb * BLOCK;
+        // Row scales, as the staged kernels form them.
+        {
+            const unsigned char* const h = hrow + sb * BLOCK;
+            const unsigned at = wid * 16u + (lane >> 1);
+            if constexpr (Q5) {
+                float sx[4] = {0.0f, 0.0f, 0.0f, 0.0f}, sy[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                if (srow < pc.M) {
+                    const half2 dm = *(const half2*)h;
+                    const int* scales = (const int*)(h + 4u);
+                    const int sc32 = ((scales[ksc + (ksc != 0u)] >> (4u * (ksc & (ksc / 2u)))) & 0x0F0F0F0F) |
+                        ((scales[ksc / 2u] >> (2u * (ksc & 1u))) & 0x30303030);
+                    const unsigned mksc = ksc + 2u;
+                    const int mn32 = ((scales[(mksc & 1u) + (mksc != 0u)] >> (4u * (mksc & (mksc / 2u)))) & 0x0F0F0F0F) |
+                        ((scales[mksc / 2u] >> (2u * (mksc & 1u))) & 0x30303030);
+                    const unsigned char* sc8 = (const unsigned char*)&sc32;
+                    const unsigned char* mn8 = (const unsigned char*)&mn32;
+                    #pragma unroll
+                    for (unsigned i = 0; i < 4u; ++i) {
+                        const half2 v = __hmul2(dm, __floats2half2_rn((float)sc8[i], -(float)mn8[i]));
+                        sx[i] = __low2float(v);
+                        sy[i] = __high2float(v);
+                    }
+                }
+                #pragma unroll
+                for (unsigned i = 0; i < 4u; ++i) {
+                    Sx[(ksc * 4u + i) * BM + at] = sx[i];
+                    Sy[(ksc * 4u + i) * BM + at] = sy[i];
+                }
+            } else if constexpr (Q6) {
+                float d = 0.0f;
+                uint2 sc = make_uint2(0u, 0u);
+                if (srow < pc.M) {
+                    d = __half2float(*(const half*)(h + 208u));
+                    sc = zinc_load_u32x2_a2(h + 192u + ksc * 8u);
+                }
+                #pragma unroll
+                for (unsigned i = 0; i < 8u; ++i)
+                    Sx[(ksc * 8u + i) * BM + at] = (float)(signed char)(unsigned char)((i < 4u ? sc.x : sc.y) >> (8u * (i & 3u))) * d;
+            } else {
+                float d = 0.0f;
+                uint2 hd = make_uint2(0u, 0u);
+                if (srow < pc.M) {
+                    hd = *(const uint2*)h;
+                    d = zinc_half_to_float((unsigned short)(hd.x & 0xFFFFu));
+                }
+                #pragma unroll
+                for (unsigned i = 0; i < 4u; ++i) {
+                    const unsigned ib = ksc * 4u + i;
+                    const unsigned ls = ((hd.y >> (4u * ib)) & 15u) | (((hd.x >> (16u + 2u * ib)) & 3u) << 4);
+                    Sx[ib * BM + at] = (float)((int)ls - 32) * d;
+                }
+            }
+        }
+
+        #pragma unroll
+        for (unsigned ah = 0; ah < 2u; ++ah) {
+            // This lane's weights of the half. Q5_K: 16 bytes of the high-bit plane
+            // and of each 32-byte nibble run (a run holds two groups of 32 values).
+            // Q6_K and IQ4_XS: 8 bytes of every 16, one lane pair per scale.
+            uint4 q5[Q5 ? 3u : 1u];
+            uint2 q8[Q5 ? 1u : Q6 ? 6u : 4u];
+            if constexpr (Q5) {
+                #pragma unroll
+                for (unsigned j = 0; j < 3u; ++j) {
+                    q5[j] = make_uint4(0u, 0u, 0u, 0u);
+                    if (row < pc.M) q5[j] = *(const uint4*)(w + (j == 0u ? 16u : 16u + ah * 64u + j * 32u) + khi * 16u);
+                }
+            } else {
+                #pragma unroll
+                for (unsigned j = 0; j < (Q6 ? 6u : 4u); ++j) {
+                    q8[j] = make_uint2(0u, 0u);
+                    if (row < pc.M) q8[j] = zinc_load_u32x2_a2(w + (Q6 ? (j < 4u ? ah * 64u : 64u + ah * 32u) : 8u + ah * 64u) + j * 16u + khi * 8u);
+                }
+            }
+            // Every load is issued before the first store. Padding pieces read
+            // the plane's first piece and store zeros.
+            const uint4* plane = (const uint4*)A_q8 + (size_t)(sb * 2u + ah) * pc.T * ROWU;
+            uint4 piece[NST];
+            #pragma unroll
+            for (unsigned i = 0; i < NST; ++i) piece[i] = plane[soff[i] != INV ? soff[i] : 0u];
+            #pragma unroll
+            for (unsigned i = 0; i < NST; ++i) {
+                const unsigned l = i * 256u + tid;
+                if (l < BT * ROWU) ((uint4*)Btile)[l] = soff[i] != INV ? piece[i] : make_uint4(0u, 0u, 0u, 0u);
+            }
+            __syncthreads();
+
+            // This half's weights by value: an index computed in the loop below
+            // would put the arrays in scratch memory.
+            uint4 n0, n1, nh;
+            uint2 b0, b1, b2, b3, h0, h1;
+            if constexpr (Q5) { nh = q5[0]; n0 = q5[1u]; n1 = q5[2u]; }
+            else { b0 = q8[0u]; b1 = q8[1u]; b2 = q8[2u]; b3 = q8[3u]; }
+            if constexpr (Q6) { h0 = q8[4u]; h1 = q8[5u]; }
+            // Four groups of 32 values, one at a time: unrolled, their loads all
+            // move ahead and the registers for them leave room for fewer waves.
+            #pragma unroll 1
+            for (unsigned ag = 0; ag < 4u; ++ag) {
+                const bool odd = (ag & 1u) != 0u, upper = (ag & 2u) != 0u;
+                // Two WMMA operands: the group's K values 0-15 and 16-31.
+                zinc_mixed_i32x2_t av[2];
+                if constexpr (Q5) {
+                    const uint4 l = make_uint4(upper ? n1.x : n0.x, upper ? n1.y : n0.y, upper ? n1.z : n0.z, upper ? n1.w : n0.w), hb = nh;
+                    const unsigned ls = odd ? 4u : 0u, hs = ah * 4u + ag;
+                    av[0] = (zinc_mixed_i32x2_t){ (int)(((l.x >> ls) & 0x0F0F0F0Fu) | (((hb.x >> hs) & 0x01010101u) << 4)),
+                                                  (int)(((l.y >> ls) & 0x0F0F0F0Fu) | (((hb.y >> hs) & 0x01010101u) << 4)) };
+                    av[1] = (zinc_mixed_i32x2_t){ (int)(((l.z >> ls) & 0x0F0F0F0Fu) | (((hb.z >> hs) & 0x01010101u) << 4)),
+                                                  (int)(((l.w >> ls) & 0x0F0F0F0Fu) | (((hb.w >> hs) & 0x01010101u) << 4)) };
+                } else if constexpr (Q6) {
+                    const unsigned ls = upper ? 4u : 0u, hs = 2u * ag;
+                    const unsigned l0 = odd ? b2.x : b0.x, l1 = odd ? b2.y : b0.y, l2 = odd ? b3.x : b1.x, l3 = odd ? b3.y : b1.y;
+                    av[0] = (zinc_mixed_i32x2_t){ (int)zinc_q6_sub32x4(((l0 >> ls) & 0x0F0F0F0Fu) | (((h0.x >> hs) & 0x03030303u) << 4)),
+                                                  (int)zinc_q6_sub32x4(((l1 >> ls) & 0x0F0F0F0Fu) | (((h0.y >> hs) & 0x03030303u) << 4)) };
+                    av[1] = (zinc_mixed_i32x2_t){ (int)zinc_q6_sub32x4(((l2 >> ls) & 0x0F0F0F0Fu) | (((h1.x >> hs) & 0x03030303u) << 4)),
+                                                  (int)zinc_q6_sub32x4(((l3 >> ls) & 0x0F0F0F0Fu) | (((h1.y >> hs) & 0x03030303u) << 4)) };
+                } else {
+                    const uint2 l = make_uint2(upper ? (odd ? b3.x : b2.x) : (odd ? b1.x : b0.x), upper ? (odd ? b3.y : b2.y) : (odd ? b1.y : b0.y));
+                    av[0] = (zinc_mixed_i32x2_t){ (int)zinc_iq4nl_lut4(l.x & 0x0F0F0F0Fu), (int)zinc_iq4nl_lut4(l.y & 0x0F0F0F0Fu) };
+                    av[1] = (zinc_mixed_i32x2_t){ (int)zinc_iq4nl_lut4((l.x >> 4) & 0x0F0F0F0Fu), (int)zinc_iq4nl_lut4((l.y >> 4) & 0x0F0F0F0Fu) };
+                }
+                // A step adds one product: 32 values (Q5_K: one scale) or 16
+                // (Q6_K: a scale each; IQ4_XS: one scale, two steps).
+                #pragma unroll 1
+                for (unsigned kh = 0; kh < (Q5 ? 1u : 2u); ++kh) {
+                    const zinc_mixed_i32x2_t avk = kh != 0u ? av[1] : av[0];
+                    const unsigned sg = Q6 ? ah * 8u + ag * 2u + kh : ah * 4u + ag;
+                    const float4* const sxp = (const float4*)(Sx + sg * BM + wid * 16u + khi * 8u);
+                    const float4 x0 = sxp[0], x1 = sxp[1];
+                    const float sx[8] = { x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w };
+                    float sy[8] = {};
+                    if constexpr (Q5) {
+                        const float4* const syp = (const float4*)(Sy + sg * BM + wid * 16u + khi * 8u);
+                        const float4 y0 = syp[0], y1 = syp[1];
+                        sy[0] = y0.x; sy[1] = y0.y; sy[2] = y0.z; sy[3] = y0.w;
+                        sy[4] = y1.x; sy[5] = y1.y; sy[6] = y1.z; sy[7] = y1.w;
+                    }
+                    #pragma unroll
+                    for (unsigned jt = 0; jt < NFRAG; ++jt) {
+                        if (jt >= nf) break;
+                        const unsigned at = jt * 16u + (lane & 15u);
+                        const zinc_mixed_i32x2_t* const bp = (const zinc_mixed_i32x2_t*)(
+                            Btile + at * B_STRIDE + 4u + ag * 8u + (Q5 ? khi * 4u : kh * 4u + khi * 2u));
+                        const float2 dsB = __half22float2(Bds[at * B_STRIDE + ag]);
+                        constexpr int MAGIC = 0x4B400000;
+                        zinc_mixed_i32x8_t ci = { MAGIC, MAGIC, MAGIC, MAGIC, MAGIC, MAGIC, MAGIC, MAGIC };
+                        ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, avk, true, bp[0], ci, true);
+                        if constexpr (Q5) ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, av[1], true, bp[1], ci, true);
+                        const int* const cv = (const int*)&ci;
+                        #pragma unroll
+                        for (unsigned l = 0; l < 8u; ++l) {
+                            const float dot = __int_as_float(cv[l]) - 12582912.0f;
+                            if constexpr (Q5) {
+                                accum[jt * 8u + l] += sx[l] * dsB.x * dot;
+                                accum[jt * 8u + l] += sy[l] * dsB.y;
+                            } else {
+                                accum[jt * 8u + l] += dot * sx[l] * dsB.x;
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    #pragma unroll
+    for (unsigned frag = 0; frag < NFRAG; ++frag) {
+        const unsigned packed = order[t0 + frag * 16u + (lane & 15u)];
+        #pragma unroll
+        for (unsigned l = 0; l < 8u; ++l) {
+            const unsigned out_row = m0 + wid * 16u + khi * 8u + l;
+            if (packed != INV && out_row < pc.M) {
+                const unsigned tok = packed >> 16;
+                const unsigned slot = packed & 0xFFFFu;
+                Y[(size_t)tok * pc.dst_tok_stride + (size_t)slot * pc.M + out_row] = accum[frag * 8u + l];
+            }
+        }
+    }
+}
+
+#define ZINC_MIXED_EXPERTS(NAME, FMT, NFRAG) \
+extern "C" __global__ __launch_bounds__(256, 2) void NAME( \
+    const unsigned char* a, const unsigned char* xq, const unsigned* order, \
+    const unsigned* tile_expert, float* y, GroupedI8Push pc) { \
+    zinc_gemm_mixed_experts_grouped_i8_direct<FMT, NFRAG>(a, xq, order, tile_expert, y, pc); \
+}
+ZINC_MIXED_EXPERTS(gemm_iq4xs_experts_grouped_i8_direct, 4u, 4u)
+ZINC_MIXED_EXPERTS(gemm_iq4xs_experts_grouped_i8_t16_direct, 4u, 1u)
+ZINC_MIXED_EXPERTS(gemm_q5k_experts_grouped_i8_direct, 5u, 4u)
+ZINC_MIXED_EXPERTS(gemm_q5k_experts_grouped_i8_t16_direct, 5u, 1u)
+ZINC_MIXED_EXPERTS(gemm_q6k_experts_grouped_i8_direct, 6u, 4u)
+ZINC_MIXED_EXPERTS(gemm_q6k_experts_grouped_i8_t16_direct, 6u, 1u)
+#undef ZINC_MIXED_EXPERTS
+
 // Gemma's routed down weights use Q5_1 (32 values per block, affine d/m).
 // Accumulate the unsigned 5-bit integer dot with gfx12 WMMA and apply the
 // exact affine correction from Q8_1's stored activation sum once per block.
@@ -15434,6 +15719,12 @@ extern "C" __global__ void gemm_q6k_experts_grouped_i8_t16() {}
 extern "C" __global__ void gemm_q6k_experts_grouped_i8_t16_m32() {}
 extern "C" __global__ void gemm_iq4xs_experts_grouped_i8() {}
 extern "C" __global__ void gemm_iq4xs_experts_grouped_i8_t16() {}
+extern "C" __global__ void gemm_iq4xs_experts_grouped_i8_direct() {}
+extern "C" __global__ void gemm_iq4xs_experts_grouped_i8_t16_direct() {}
+extern "C" __global__ void gemm_q5k_experts_grouped_i8_direct() {}
+extern "C" __global__ void gemm_q5k_experts_grouped_i8_t16_direct() {}
+extern "C" __global__ void gemm_q6k_experts_grouped_i8_direct() {}
+extern "C" __global__ void gemm_q6k_experts_grouped_i8_t16_direct() {}
 extern "C" __global__ void gemm_q5_1_experts_grouped_i8() {}
 extern "C" __global__ void gemm_q5_1_experts_grouped_i8_t16() {}
 extern "C" __global__ void gemm_q5_1_experts_grouped_i8_t16_direct() {}
@@ -16175,6 +16466,33 @@ extern "C" __global__ void dequant_q8_0_to_f16(const unsigned char* a, half* Wf1
     const signed char* qs = (const signed char*)(blk + 2);
     Wf16[i] = __float2half(d * (float)qs[within]);
 }
+
+// The same conversion with a block of 32 values a lane: three loads for a
+// block, where the kernel above spends a lane, three byte loads and two 64-bit
+// divisions on every value. Same product, same rounding, so the same bits
+// (tools/validate_rocm_f16_convert.c runs every scale with every value). K is
+// a multiple of 32, so a row's blocks follow the last row's without a gap.
+// grid = ceil(M * K / 8192). ROCm only: a block starts on any even address.
+#ifdef ZINC_ROCM
+extern "C" __global__ void dequant_q8_0_to_f16_blocks(const unsigned char* a, half* Wf16, DequantQ8_0Push pc) {
+    const unsigned b = blockIdx.x * 256u + threadIdx.x;
+    if (b >= (pc.M * pc.K) >> 5) return;
+    const unsigned char* const blk = a + pc.a_offset + (size_t)b * 34u;
+    const float d = zinc_half_to_float(*(const unsigned short*)blk);
+    unsigned q[8];
+    __builtin_memcpy(q, (const unsigned short*)(blk + 2), 32u);
+    half2 v[16];
+    #pragma unroll
+    for (unsigned i = 0; i < 8u; ++i) {
+        const unsigned w = q[i];
+        v[i * 2u] = __floats2half2_rn(d * (float)(signed char)(w & 0xFFu), d * (float)(signed char)((w >> 8) & 0xFFu));
+        v[i * 2u + 1u] = __floats2half2_rn(d * (float)(signed char)((w >> 16) & 0xFFu), d * (float)(signed char)(w >> 24));
+    }
+    __builtin_memcpy((uint4*)Wf16 + (size_t)b * 4u, v, 64u);
+}
+#else
+extern "C" __global__ void dequant_q8_0_to_f16_blocks() {}
+#endif
 
 // ---- dequant_q5k_to_f16 (Effort 29 cycle 16: full-weight Q5_K -> fp16) --------
 // Q5_K analog of dequant_q4k/q6k/q8_0_to_f16: dequant a Q5_K weight W[M,K]
@@ -20595,6 +20913,27 @@ extern "C" __global__ void bf16_to_f16(const unsigned short* src, half* dst, Qwe
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < pc.n) dst[i] = __float2half(__uint_as_float((unsigned)src[i] << 16));
 }
+
+// The same with eight values a lane. grid = ceil(n / 2048). ROCm only, as measured.
+#ifdef ZINC_ROCM
+extern "C" __global__ void bf16_to_f16_x8(const unsigned short* src, half* dst, Qwen4CountPush pc) {
+    const unsigned at = (blockIdx.x * blockDim.x + threadIdx.x) * 8u;
+    if (at >= pc.n) return;
+    if (at + 8u > pc.n) { // the end of a count that eight does not divide
+        for (unsigned i = at; i < pc.n; ++i) dst[i] = __float2half(__uint_as_float((unsigned)src[i] << 16));
+        return;
+    }
+    const uint4 w = *(const uint4*)(src + at);
+    const unsigned in[4] = { w.x, w.y, w.z, w.w };
+    half2 v[4];
+    #pragma unroll
+    for (unsigned i = 0; i < 4u; ++i)
+        v[i] = __floats2half2_rn(__uint_as_float(in[i] << 16), __uint_as_float(in[i] & 0xFFFF0000u));
+    __builtin_memcpy((uint4*)(dst + at), v, 16u);
+}
+#else
+extern "C" __global__ void bf16_to_f16_x8() {}
+#endif
 
 // f16_out: the grouped norms also write xn as F16 for the prefill half GEMM.
 // f16_out bit 0: the grouped norms also write xn as F16 (xn16). Bit 1: they

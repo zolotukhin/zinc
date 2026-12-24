@@ -360,7 +360,7 @@ Streaming tool calls are emitted atomically as `delta.tool_calls` chunks, with
 
 #### Reasoning
 
-Development, on main after 0.5.0. When the chat prompt opens the model's
+In 0.5.1 and later, when the chat prompt opens the model's
 reasoning (Qwen with thinking on, which ends the prompt on `<think>`), the
 ROCm and CUDA servers return that reasoning apart from the answer, as other
 OpenAI-compatible servers do: in `message.reasoning_content`, with the answer
@@ -396,9 +396,9 @@ server's `zinc_finish_detail`. Set `ZINC_LOOP_CHECK=0` in the server's
 environment to turn the check off. The reasoning and the answer are judged
 differently:
 
-Development, on main after 0.5.0: the ROCm and CUDA check, the check of
-Inkling 2 Mini's chats and `ZINC_LOOP_CHECK`. The 0.5.0 archives check only
-on the Vulkan and Metal server, and not Inkling's chats.
+The check on ROCm and CUDA, the check of Inkling 2 Mini's chats and
+`ZINC_LOOP_CHECK` came with 0.5.1. The 0.5.0 archives check only on the Vulkan
+and Metal server, and not Inkling's chats.
 
 - **Reasoning** is cut when one block of at least 16 bytes and 8 letters
   repeats back to back at least four times over at least 2 KiB, or when a

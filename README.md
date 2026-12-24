@@ -25,8 +25,9 @@ Metal preview, a browser chat.
   fast.
 - **Reaches 174–226 tok/s with MTP drafting on,** with the same greedy text
   as with it off on all four benchmark prompts.
-- **Serves a 262,144-token (256K) context,** and still decodes 115 tok/s
-  (178 with MTP drafting) after a 239,133-token prompt.
+- **Serves a 393,216-token (384K) context by default.** It reads a
+  387,090-token prompt in 68.8 seconds and recalled every code planted in it.
+  After a 334,811-token prompt it still decodes 118 tok/s, 165 with drafting.
 
 The first two are from the [matched benchmark](#benchmarks) at a 4,096-token
 context, the last from [Long context](#long-context).
@@ -37,16 +38,16 @@ These steps install the published Linux release for an AMD Radeon card
 (HIP/ROCm). For Intel, macOS, NVIDIA or a source build, see
 [Install](#install).
 
-**1. Install ZINC 0.5.0.** Download the installer and read it first:
+**1. Install ZINC 0.5.1.** Download the installer and read it first:
 
 ```bash
-curl -fL https://github.com/zolotukhin/zinc/releases/download/v0.5.0/install.sh -o install.sh
+curl -fL https://github.com/zolotukhin/zinc/releases/download/v0.5.1/install.sh -o install.sh
 ```
 
 Then install and put `zinc` on your PATH:
 
 ```bash
-ZINC_VERSION=v0.5.0 ZINC_BACKEND=rocm bash install.sh
+ZINC_VERSION=v0.5.1 ZINC_BACKEND=rocm bash install.sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
@@ -87,7 +88,7 @@ zinc --model-id inkling-2-mini-q4-0 --context 4096 \
 
 | Your card                     | Model                                       | Tested context | Guide                                                                                     |
 | ----------------------------- | ------------------------------------------- | -------------- | ----------------------------------------------------------------------------------------- |
-| 32 GB, such as the R9700      | **Qwen4 35B-A3B** Q4_K_M (34.9 GB download) | 262,144 tokens | [Memory, context and MTP](docs/ROCM.md#qwen4-35b-a3b)                                     |
+| 32 GB, such as the R9700      | **Qwen4 35B-A3B** Q4_K_M (34.9 GB download) | 393,216 tokens | [Memory, context and MTP](docs/ROCM.md#qwen4-35b-a3b)                                     |
 | 16 GB, such as the RX 9070 XT | **Inkling 2 Mini** Q4_0                     | 4,096 tokens   | [Setup and the optional DSpark drafter](docs/RUNNING_ZINC.md#inkling-2-mini-on-amd-rdna4) |
 | 16 GB                         | Qwen 3.8 27B or Muse Glimmer 30B            | 2,048 tokens   | [Larger models on the RX 9070 XT](docs/ROCM.md#larger-models-on-the-rx-9070-xt)           |
 | Any supported card            | Qwen 3.5 9B, a smaller checkpoint           | 4,096 tokens   | [Memory requirements](https://zolotukhin.ai/zinc/docs/hardware-requirements/)             |
@@ -186,36 +187,40 @@ prompt of 73 to 92 tokens, then a 256-token reply):
 
 ### Long context
 
-Qwen4 defaults to a 262,144-token context, with the KV cache in 8-bit (Q8)
-blocks past 131,072 tokens. The model itself allows 1,048,576, but at 262,144
-ZINC already holds 27.4 GiB after loading and peaks at 31.0 GiB on the 32 GB
-R9700.
+Qwen4 defaults to a 393,216-token context (262,144 before 0.5.1), with the KV
+cache in 8-bit (Q8) blocks past 131,072 tokens. The model itself allows
+1,048,576. At the default ZINC holds 28.7 GiB after loading and peaks at
+31.5 GiB on the 32 GB R9700. `-c 524288` fits there as well.
 
-ZINC 0.5.0 at that default, 256-token replies at temperature 0, from the
-[0.5.0 release notes](https://github.com/zolotukhin/zinc/releases/tag/v0.5.0):
+Time to read a prompt, measured on 2026-12-18 with the code 0.5.1 ships:
 
-| Prompt         | Decode, MTP off | Decode, MTP on |              Prefill |
-| -------------- | --------------: | -------------: | -------------------: |
-| 51 tokens      |     130.0 tok/s |    173.9 tok/s |                      |
-| 4,351 tokens   |     124.4 tok/s |    197.3 tok/s |          6,026 tok/s |
-| 33,355 tokens  |     121.9 tok/s |    187.2 tok/s |          6,830 tok/s |
-| 239,133 tokens |     114.9 tok/s |    177.9 tok/s | 5,896 tok/s (40.6 s) |
+| Context (`-c`)        | Prompt         |   Time |     Prefill |
+| --------------------- | -------------- | -----: | ----------: |
+| 393,216 (the default) | 34,224 tokens  |  5.2 s | 6,601 tok/s |
+|                       | 142,016 tokens | 22.6 s | 6,292 tok/s |
+|                       | 387,090 tokens | 68.8 s | 5,624 tok/s |
+| 524,288               | 510,743 tokens | 99.1 s | 5,154 tok/s |
 
-- **Since 0.5.0,** `main` reaches the first token of a 257,716-token prompt
-  in 42.0 s instead of 45.2 s
-  ([#282](https://github.com/zolotukhin/zinc/pull/282),
-  [#283](https://github.com/zolotukhin/zinc/pull/283)). After short prompts
-  it decodes 5% faster without drafting and 8–13% faster with it
-  ([0.5.0 against `main`](https://zolotukhin.ai/blog/2026-12-18-zinc-after-0-5-0-qwen4-eight-sampled-requests-r9700/)).
-  The long-prompt decode rows have not been re-measured on `main`.
-- **Recall at 256K:** codes planted at 10%, 50% and 90% of three different
-  257,699- to 257,701-token prompts were recalled in all 9 runs with #283.
+- **Decode after long prompts** barely slows. Tokens per second for a 256-token
+  reply at the default context, without and with MTP drafting, against 0.5.0
+  at its own default of 262,144 tokens (measured 2026-12-24):
+
+  | After a prompt of | 0.5.1 (MTP off / on) | 0.5.0 (MTP off / on) |
+  | ----------------- | -------------------: | -------------------: |
+  | 4,283 tokens      |            131 / 186 |            124 / 175 |
+  | 26,409 tokens     |            129 / 186 |            123 / 167 |
+  | 145,378 tokens    |            122 / 187 |            116 / 166 |
+  | 228,954 tokens    |            120 / 168 |            115 / 160 |
+  | 334,811 tokens    |            118 / 165 |                    – |
+
+- **Recall:** in a 25-minute test of the default, codes were planted in 36
+  prompts of up to about 380,000 tokens, and every one was recalled.
 
 ### Several requests at once
 
-`--parallel 2` to `8` serves that many requests together. The slots share the
-262,144 tokens of Q8 KV cache that one request gets alone, so at
-`--parallel 8` each slot holds 32,768 tokens. Each request gets the reply it
+`--parallel 2` to `8` serves that many requests together. The slots share
+262,144 tokens of Q8 KV cache, so at `--parallel 8` each slot holds 32,768
+tokens. Each request gets the reply it
 would get alone: the same greedy tokens, and for a seeded sampled request the
 same draws. Measured on main `be6bea16` (2026-12-18) with 512-token replies
 after 68- to 73-token prompts. The total counts the tokens all clients received
@@ -253,18 +258,19 @@ for their second turn together, against 33.9 s without
 
 ## Install
 
-[Linux 0.5.0](https://github.com/zolotukhin/zinc/releases/tag/v0.5.0) ships
+[Linux 0.5.1](https://github.com/zolotukhin/zinc/releases/tag/v0.5.1) ships
 for HIP/ROCm on AMD and for Vulkan.
 
-- **What 0.5.0 was qualified on:** the HIP binary on the R9700 with ROCm
+- **What 0.5.1 was qualified on:** the HIP binary on the R9700 with ROCm
   10.2.0, and the Vulkan binary on the same R9700 with RADV. No Intel hardware
-  checked 0.5.0; 0.4.0 is the latest release qualified on the Intel Arc Pro
+  checked 0.5.1; 0.4.0 is the latest release qualified on the Intel Arc Pro
   B70. Both archives passed a clean install from the published release.
-- **Models qualified with the release:** Qwen 3.5 9B, 3.6 27B and 3.8 27B at
-  4,096 tokens on both archives. The Vulkan archive also qualified Gemma 4
-  26B-A4B and 31B at 4,096 tokens and Qwen3 0.6B at 2,048. Qwen4 35B-A3B and the 262,144-token defaults are validated on
-  `main`, outside the release rows. Details are in
-  [release validation](https://github.com/zolotukhin/zinc/releases/download/v0.5.0/validation.json).
+- **Models qualified with the release:** Qwen 3.8 27B at 4,096 tokens on both
+  archives. The Vulkan archive also qualified Gemma 4 26B-A4B and 31B at 4,096
+  tokens. Qwen4 35B-A3B at its 393,216-token default and the other models at
+  their 262,144-token defaults are validated on `main`, outside the release
+  rows. Details are in
+  [release validation](https://github.com/zolotukhin/zinc/releases/download/v0.5.1/validation.json).
 - **What you need:** your GPU driver and runtime. HIP/ROCm also needs its
   matching libraries and runtime-compilation headers
   ([HIP setup](docs/ROCM.md)). No Zig, Git or Python is needed.
@@ -291,11 +297,11 @@ and [GitHub Releases](https://github.com/zolotukhin/zinc/releases).
   it is the legacy path.
 
   ```bash
-  ZINC_VERSION=v0.5.0 ZINC_BACKEND=vulkan bash install.sh
+  ZINC_VERSION=v0.5.1 ZINC_BACKEND=vulkan bash install.sh
   zinc --check
   ```
 
-  0.5.0's Vulkan archive was not checked on Intel hardware. For 0.4.0, the
+  0.5.1's Vulkan archive was not checked on Intel hardware. For 0.4.0, the
   latest Intel-qualified release, run
   [0.4.0's installer](https://github.com/zolotukhin/zinc/releases/download/v0.4.0/install.sh)
   with `ZINC_VERSION=v0.4.0 ZINC_BACKEND=vulkan`.

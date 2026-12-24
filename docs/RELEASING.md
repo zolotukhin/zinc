@@ -45,7 +45,9 @@ injecting a failed allocation, is still to be done.
 **0.5.1 keeps 0.5.0's scope.** The Intel host was still unreachable when it was
 cut, so its Vulkan archive is qualified on `vulkan-rdna4` and no Intel hardware
 checked it: 0.4.0's Vulkan archive is the last one qualified on Intel. 0.5.1
-changes no Vulkan inference code. Its model rows are Qwen 3.8 27B at 4,096
+changes no Vulkan inference code. [Linux 0.5.1 is published](https://github.com/zolotukhin/zinc/releases/tag/v0.5.1),
+and its [validation report](/zinc/validation/release-candidate-0.5.1.json)
+identifies the certified archive bytes and hardware checks. Its model rows are Qwen 3.8 27B at 4,096
 tokens on both profiles, plus Gemma 4 26B-A4B and Gemma 4 31B at 4,096 tokens on
 `vulkan-rdna4`. Qwen 3.5 9B and Qwen 3.6 27B left the matrix with the published
 benchmarks, and Qwen3 0.6B left the catalog. Qwen4 35B-A3B and its 393,216-token
