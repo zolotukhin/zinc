@@ -95,13 +95,13 @@ Decode speed with drafting, relative to drafting off, on an R9700 at the
 defaults (five drafts per cycle). The runs were interleaved on a busy host,
 so the table gives ratios, not absolute speeds.
 
-| Prompt | Defaults | Earlier builds (every draft verified) |
-|---|---:|---:|
-| core | 1.10 | 0.80 |
-| context-medium | 1.29 | 1.04 |
-| context-long | 1.18 | 0.91 |
-| decode-extended | 1.26 | 0.99 |
-| translation, where most drafts fail | 0.89 | 0.46 |
+| Prompt                              | Defaults | Earlier builds (every draft verified) |
+| ----------------------------------- | -------: | ------------------------------------: |
+| core                                |     1.10 |                                  0.80 |
+| context-medium                      |     1.29 |                                  1.04 |
+| context-long                        |     1.18 |                                  0.91 |
+| decode-extended                     |     1.26 |                                  0.99 |
+| translation, where most drafts fail |     0.89 |                                  0.46 |
 
 Select MTP in browser chat or set `enable_mtp: true` on an API request.
 Use `ZINC_INKLING_DSPARK_DEFAULT=1` to enable it by default or to use it for
