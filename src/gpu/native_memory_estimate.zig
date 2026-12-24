@@ -532,10 +532,13 @@ pub fn fitQwen4Context(config: ModelConfig, ceiling: u32, kv_raw: ?[]const u8, f
     return null;
 }
 
-/// Most context tokens whose K/V a split Qwen4 cache keeps in device memory:
-/// the default context, so that a conversation up to it reads no system
-/// memory. What is left of the card goes to the F16 prefill weight cache.
-pub const qwen4_split_device_tokens: u32 = 393216;
+/// Most context tokens whose K/V a split Qwen4 cache keeps in device memory.
+/// More would fit a 32 GB card, but a 1,048,576-token server then has room for
+/// 2,235 MiB of the F16 copies its prompts use, and with this many for all of
+/// them. At `-c 393216` on the R9700, against the whole cache on the card, a
+/// split here read prompts of up to 233,567 tokens about 1% faster and one of
+/// 383,201 about 1% slower, and decoded 5% slower after that one.
+pub const qwen4_split_device_tokens: u32 = 262144;
 
 /// System memory a split cache must leave available to the rest of the host.
 pub const qwen4_split_host_reserve_bytes: u64 = 4 * 1024 * 1024 * 1024;
@@ -862,7 +865,7 @@ test "Qwen4's default context is lowered to the memory free beside its weights" 
     try std.testing.expectError(error.InvalidKvCacheFormat, fitQwen4Context(q4, 393216, "q4", managed));
 }
 
-test "a Qwen4 context past the card keeps its first 393,216 tokens' K/V there and the rest in system memory" {
+test "a Qwen4 context past the card keeps its first 262,144 tokens' K/V there and the rest in system memory" {
     const gib: u64 = 1024 * 1024 * 1024;
     var q4 = testHybrid(.b9, 1);
     q4.architecture = .qwen4;
@@ -872,7 +875,7 @@ test "a Qwen4 context past the card keeps its first 393,216 tokens' K/V there an
     // An idle R9700 holds 524,288 tokens whole, and the trained 1,048,576 split.
     for ([_]u32{ 4096, 262144, 393216, 524288 }) |context|
         try std.testing.expectEqual(Qwen4KvSplit{ .device_tokens = context, .host_bytes = 0 }, (try splitQwen4Context(q4, context, managed)).?);
-    try std.testing.expectEqual(Qwen4KvSplit{ .device_tokens = 393216, .host_bytes = 12672 * 655360 }, (try splitQwen4Context(q4, 1048576, managed)).?);
+    try std.testing.expectEqual(Qwen4KvSplit{ .device_tokens = 262144, .host_bytes = 12672 * 786432 }, (try splitQwen4Context(q4, 1048576, managed)).?);
     // Whole exactly when fitQwen4Context keeps the context.
     var context: u32 = 135168;
     while (context <= 1048576) : (context += 4096) {
