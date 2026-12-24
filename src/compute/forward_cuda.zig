@@ -1997,8 +1997,11 @@ pub const ForwardCuda = struct {
     /// x once and stream the weights, instead of dmmv_multi4_btok8_x4 (the
     /// same words). ROCm; ZINC_BTOK8_P=0 at init keeps the x4 kernel.
     use_btok8_p: bool = false,
-    /// dmmv_multi4_btok8_p's grid: two blocks per WGP (the unit HIP reports
-    /// as a compute unit on RDNA), each holding 64 KB of LDS.
+    /// Workgroup processors, of four SIMDs each (the unit HIP reports as a
+    /// compute unit on RDNA); the register scans are spread over them.
+    wgp_count: u32 = 0,
+    /// dmmv_multi4_btok8_p's grid: two blocks per WGP, each holding 64 KB of
+    /// LDS.
     btok8_p_grid: u32 = 0,
     /// Eight rows at K = 4096 (the out projections): dmmv_q8_0_btok8_ph,
     /// resident blocks of four tokens each, instead of dmmv_q8_0_btok8_r4x4
@@ -3048,6 +3051,7 @@ pub const ForwardCuda = struct {
             self.lightweight_rocm_commands = envFlag("ZINC_ROCM_LIGHT_COMMANDS", true);
             self.use_btok_lds = envFlag("ZINC_BTOK_LDS", true);
             if (comptime !is_level_zero) {
+                self.wgp_count = shim.cuda_sm_count(self.ctx);
                 self.btok8_p_grid = 2 * shim.cuda_sm_count(self.ctx);
                 self.use_btok8_p = self.use_btok_lds and self.btok8_p_grid > 0 and envFlag("ZINC_BTOK8_P", true);
                 self.btok8_ph_grid = 4 * shim.cuda_sm_count(self.ctx);
@@ -6904,6 +6908,21 @@ pub const ForwardCuda = struct {
         }
     }
 
+    /// A chunk's register scan (ssm_delta_net_dpp or ssm_delta_net_col_regs):
+    /// eight waves a head, each walking all of the chunk's tokens, so the launch
+    /// lasts as long as the fullest SIMD. As single-wave blocks they can land
+    /// three or four on one SIMD and one on another, and once they do, they do
+    /// so in every layer: Qwen4's 256 waves then take 1.6 times as long. Blocks
+    /// of four waves that each reserve a share of the LDS leave no workgroup
+    /// processor room for more than its even part (`scanBlockLds`). The bits do
+    /// not depend on the launch shape. ZINC_SSM_SCAN_GROUPS=0 keeps single waves.
+    fn deltaNetScan(self: *const ForwardCuda, cmd: *command.CudaCommand, pipe: *const CudaPipeline, bufs: []const *const CudaBuffer, push: *const DeltaNetColWarpPush) void {
+        const heads = push.dt_rank;
+        if (self.wgp_count > 0 and envFlag("ZINC_SSM_SCAN_GROUPS", true)) {
+            cmd.dispatch(pipe, .{ heads, 2, 1 }, .{ 128, 1, 1 }, bufs, push, @sizeOf(DeltaNetColWarpPush), scanBlockLds(2 * heads, self.wgp_count));
+        } else cmd.dispatch(pipe, .{ heads, 8, 1 }, .{ 32, 1, 1 }, bufs, push, @sizeOf(DeltaNetColWarpPush), 0);
+    }
+
     /// Token-major SSM (gated delta-net) block: pre-norm + qkv/z/alpha/beta + out
     /// projections via batched GEMM; conv1d in ONE batched launch (circular state
     /// advances internally); the delta-net scan in ONE launch (`n_tok=T`,
@@ -7181,7 +7200,7 @@ pub const ForwardCuda = struct {
             } else if (is_rocm and regs_lpc == 2 and d.d_state == 128 and d.head_v_dim == 128 and envFlag("ZINC_SSM_DPP", true)) {
                 // regs2's arithmetic with DPP broadcasts in place of LDS
                 // staging, whose bandwidth bounded it. ZINC_SSM_DPP=0 keeps regs2.
-                cmd.dispatch(&self.pipes.ssm_delta_net_dpp, .{ d.dt_rank, 8, 1 }, .{ 32, 1, 1 }, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
+                self.deltaNetScan(&cmd, &self.pipes.ssm_delta_net_dpp, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col);
             } else if (regs_idx != null and d.d_state == 128 and d.head_v_dim == 128) {
                 cmd.dispatch(&self.pipes.ssm_delta_net_regs[regs_idx.?], .{ d.dt_rank, 4 * regs_lpc, 1 }, .{ 32, 1, 1 }, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
             } else if (is_rocm and dn_col.fast_reduce != 0 and d.d_state == 128 and d.head_v_dim == 128 and
@@ -7191,7 +7210,7 @@ pub const ForwardCuda = struct {
                 // column: bit for bit col_warp with fast_reduce (see
                 // tools/validate_rocm_delta_scan.c). ZINC_SSM_COL_REGS=0 keeps
                 // the column warps.
-                cmd.dispatch(&self.pipes.ssm_delta_net_col_regs, .{ d.dt_rank, 8, 1 }, .{ 32, 1, 1 }, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
+                self.deltaNetScan(&cmd, &self.pipes.ssm_delta_net_col_regs, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col);
             } else {
                 cmd.dispatch(&self.pipes.ssm_delta_net_col_warp, .{ d.dt_rank, ceilDiv(d.head_v_dim, 4), 1 }, .{ 32, 4, 1 }, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
             }
@@ -12651,6 +12670,27 @@ fn logitsHashOn() bool {
 fn qwenMoeBatchedOn() bool {
     const v = host_io.getenv("ZINC_QWEN_MOE_BATCHED") orelse return true;
     return !(std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "off") or std.mem.eql(u8, v, "false") or std.mem.eql(u8, v, "no"));
+}
+
+/// LDS each four-wave block of a register scan reserves (deltaNetScan): with
+/// 128 KiB a workgroup processor, no more blocks fit one than its even share of
+/// the launch. A block can hold 64 KiB at most, so where there are fewer blocks
+/// than processors two may still share one.
+fn scanBlockLds(blocks: u32, wgps: u32) u32 {
+    const share = @max(1, ceilDiv(blocks, wgps));
+    return @min(64 * 1024, (128 * 1024 / share) & ~@as(u32, 1023));
+}
+
+test "a register scan's blocks reserve what keeps every workgroup processor at its even share" {
+    try std.testing.expectEqual(@as(u32, 64 * 1024), scanBlockLds(2 * 32, 32)); // Qwen4 on 32 processors
+    try std.testing.expectEqual(@as(u32, 42 * 1024), scanBlockLds(2 * 48, 32)); // Qwen 3.8 27B
+    try std.testing.expectEqual(@as(u32, 64 * 1024), scanBlockLds(2 * 8, 32));
+    for (1..129) |blocks| for ([_]u32{ 16, 28, 32, 48 }) |wgps| {
+        const share = ceilDiv(@intCast(blocks), wgps);
+        const lds = scanBlockLds(@intCast(blocks), wgps);
+        try std.testing.expect(share * lds <= 128 * 1024);
+        if (share > 1) try std.testing.expect((share + 1) * lds > 128 * 1024);
+    };
 }
 
 fn ceilDiv(a: u32, b: u32) u32 {

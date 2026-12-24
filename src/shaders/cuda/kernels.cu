@@ -5440,7 +5440,9 @@ __device__ __forceinline__ float zinc_other_row(float v) {
 // never staged through LDS, whose bandwidth bounded regs2. Every value is
 // computed in regs2's order (each half's four accumulators, then the two
 // halves summed), so the results are bit for bit those of regs2.
-// grid = (dt_rank, 8), block = 32. Requires d_state == head_v_dim == 128.
+// grid = (dt_rank, 8), block = 32, or four waves a block: (dt_rank, 2) and 128,
+// for a host that spreads the waves evenly (deltaNetScan). Requires d_state ==
+// head_v_dim == 128.
 #define ZINC_DN_DOT(L)                                                              \
     a0 = fmaf(s[4 * L], zinc_row_share<L>(k4.x), a0);                            \
     a1 = fmaf(s[4 * L + 1], zinc_row_share<L>(k4.y), a1);                        \
@@ -5455,15 +5457,15 @@ __device__ __forceinline__ float zinc_other_row(float v) {
     c1 = fmaf(s[4 * L + 1], zinc_row_share<L>(q4.y), c1);                        \
     c2 = fmaf(s[4 * L + 2], zinc_row_share<L>(q4.z), c2);                        \
     c3 = fmaf(s[4 * L + 3], zinc_row_share<L>(q4.w), c3);
-extern "C" __global__ __launch_bounds__(32) ZINC_LOW_OCCUPANCY void ssm_delta_net_dpp(
+extern "C" __global__ __launch_bounds__(128) ZINC_LOW_OCCUPANCY void ssm_delta_net_dpp(
     const float* __restrict__ conv_out, const float* __restrict__ gate, const float* __restrict__ beta,
     float* __restrict__ state, float* __restrict__ out_data, DeltaNetColWarpPush pc)
 {
     constexpr unsigned D = 128u, RPL = 64u;
     const unsigned h = blockIdx.x;
-    const unsigned lane = threadIdx.x;
+    const unsigned lane = threadIdx.x & 31u;
     const unsigned half = lane >> 4;
-    const unsigned col = blockIdx.y * 16u + (lane & 15u);
+    const unsigned col = (blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 16u + (lane & 15u);
     const unsigned qk_dim = D * pc.n_group;
     const unsigned group = (pc.n_group == pc.dt_rank) ? h : (h % pc.n_group);
     float* srow = state + ((size_t)h * D + col) * D + half * RPL;
@@ -5558,7 +5560,8 @@ extern "C" __global__ __launch_bounds__(32) ZINC_LOW_OCCUPANCY void ssm_delta_ne
 // as in ssm_delta_net_dpp: each lane loads eight of a vector's 128 values
 // and keeps the four of its parity, which DPP row_share broadcasts across
 // its 16-lane row; the next token's inputs load during the current one.
-// grid = (dt_rank, 8), block = 32. Requires d_state == head_v_dim == 128.
+// Launch shapes as for ssm_delta_net_dpp. Requires d_state == head_v_dim ==
+// 128.
 //
 // Row 2j + p of lane parity p is col_warp's lane p + 2u, register m, for
 // j = u + 16m; its q and k come from row lane j >> 2, kept value j & 3.
@@ -5585,15 +5588,15 @@ extern "C" __global__ __launch_bounds__(32) ZINC_LOW_OCCUPANCY void ssm_delta_ne
         const float z = ((w0 + w4) + (w2 + w6)) + ((w1 + w5) + (w3 + w7));             \
         OUT = z + zinc_other_row(z);                                                     \
     }
-extern "C" __global__ __launch_bounds__(32) ZINC_LOW_OCCUPANCY void ssm_delta_net_col_regs(
+extern "C" __global__ __launch_bounds__(128) ZINC_LOW_OCCUPANCY void ssm_delta_net_col_regs(
     const float* __restrict__ conv_out, const float* __restrict__ gate, const float* __restrict__ beta,
     float* __restrict__ state, float* __restrict__ out_data, DeltaNetColWarpPush pc)
 {
     constexpr unsigned D = 128u;
     const unsigned h = blockIdx.x;
-    const unsigned lane = threadIdx.x;
+    const unsigned lane = threadIdx.x & 31u;
     const unsigned par = lane >> 4;
-    const unsigned col = blockIdx.y * 16u + (lane & 15u);
+    const unsigned col = (blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 16u + (lane & 15u);
     const unsigned qk_dim = D * pc.n_group;
     const unsigned group = (pc.n_group == pc.dt_rank) ? h : (h % pc.n_group);
     float* srow = state + ((size_t)h * D + col) * D + par;

@@ -17,9 +17,11 @@
 // state (two calls a case, the second continuing the first's state), and
 // gates of exactly 1, tiny gates and zero inputs. The history twin also
 // compares every history row; ssm_delta_net_col_regs runs every 128-wide
-// case with fast_reduce on. Part 2 times the scans over one 4,096-token chunk
-// at the 9B's and the 27B's layouts, with ssm_delta_net_dpp (Qwen4's scan,
-// another summation order) for scale.
+// case with fast_reduce on, in single-wave blocks and in the engine's blocks of
+// four waves, which each reserve a share of the LDS (deltaNetScan).
+// ssm_delta_net_dpp (Qwen4's scan, another summation order) runs the same way
+// against the reference source's. Part 2 times the scans over one 4,096-token
+// chunk at the 9B's and the 27B's layouts.
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -32,9 +34,12 @@ typedef struct {
     unsigned dt_rank, head_v_dim, d_state, n_group;
     unsigned n_tok, conv_stride_tok, ab_stride_tok, y_stride_tok, fast_reduce;
 } ColPush;
-enum { SIDES = 3, GUARD = 256, HIST = 7 };
+enum { SIDES = 4, GUARD = 256, HIST = 7 };
+enum { SCANS, HISTORY, DPP }; // what a case runs
 static const uint32_t SENTINEL = 0x7fc0dead; // a NaN no kernel writes
-static const char *side_name[SIDES] = {"reference col_warp", "this tree's col_warp", "this tree's col_regs"};
+static const char *side_names[2][SIDES] = {
+    {"reference col_warp", "this tree's col_warp", "col_regs", "col_regs in blocks of 128"},
+    {"reference dpp", "this tree's dpp", "dpp in blocks of 128", ""}};
 
 static void fail(const char *what) {
     fprintf(stderr, "FAIL: %s (%s)\n", what, cuda_last_error());
@@ -78,7 +83,7 @@ static double now_us(void) {
 static uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
 
 static CudaCtx *ctx[2];
-static CudaPipe *col[2], *col_hist[2], *regs, *dpp;
+static CudaPipe *col[2], *col_hist[2], *regs, *dpp[2];
 static CudaCtx *side_ctx(int s) { return ctx[s == 0 ? 0 : 1]; }
 static unsigned g_cases, g_calls, g_regs_calls;
 
@@ -107,7 +112,7 @@ static void inputs(const Layout *l, unsigned T, float *conv, float *gate, float 
     }
 }
 
-static void same_words(CudaBuf *x[SIDES], int sides, size_t words, const char *what, const char *ctxt) {
+static void same_words(CudaBuf *x[SIDES], int sides, size_t words, const char *what, const char *ctxt, const char **side_name) {
     uint32_t *w[SIDES];
     for (int s = 0; s < sides; s++) {
         w[s] = host(words * 4);
@@ -125,27 +130,42 @@ static void same_words(CudaBuf *x[SIDES], int sides, size_t words, const char *w
     for (int s = 0; s < sides; s++) free(w[s]);
 }
 
-// The kernel side s runs: the reference column scan, this tree's, or this
-// tree's register scan; or the history twins (history = 1, sides 0 and 1).
-static void dispatch(int s, int history, const Layout *l, CudaBuf **a, const ColPush *pc) {
+// The LDS a block of 128 reserves, as scanBlockLds in forward_cuda.zig.
+static uint32_t block_lds(const Layout *l) {
+    const uint32_t share = ceil_div(2 * l->dt_rank, cuda_sm_count(ctx[1])), even = (128u * 1024u / share) & ~1023u;
+    return even < 65536u ? even : 65536u;
+}
+
+// The kernel side s runs. SCANS: the reference column scan, this tree's, or
+// this tree's register scan in one of its two launch shapes. HISTORY: the
+// history twins (sides 0 and 1). DPP: the reference's ssm_delta_net_dpp, then
+// this tree's in the same two shapes.
+static void dispatch(int s, int kind, const Layout *l, CudaBuf **a, const ColPush *pc) {
     const uint32_t grid_col[3] = {l->dt_rank, ceil_div(l->hv, 4), 1}, blk_col[3] = {32, 4, 1};
-    const uint32_t grid_regs[3] = {l->dt_rank, 8, 1}, blk_regs[3] = {32, 1, 1};
+    const uint32_t grid_one[3] = {l->dt_rank, 8, 1}, blk_one[3] = {32, 1, 1};
+    const uint32_t grid_four[3] = {l->dt_rank, 2, 1}, blk_four[3] = {128, 1, 1};
     CudaCmd *cmd = cuda_begin_command(side_ctx(s));
-    if (history) cuda_dispatch(cmd, col_hist[s], grid_col, blk_col, a, 5 + HIST, pc, sizeof *pc, 0);
-    else if (s == 2) cuda_dispatch(cmd, regs, grid_regs, blk_regs, a, 5, pc, sizeof *pc, 0);
-    else cuda_dispatch(cmd, col[s], grid_col, blk_col, a, 5, pc, sizeof *pc, 0);
+    CudaPipe *p = kind == DPP ? dpp[s == 0 ? 0 : 1] : regs;
+    const int four = kind == DPP ? s == 2 : s == 3; // four waves a block, or one
+    if (kind == HISTORY) cuda_dispatch(cmd, col_hist[s], grid_col, blk_col, a, 5 + HIST, pc, sizeof *pc, 0);
+    else if (kind == SCANS && s < 2) cuda_dispatch(cmd, col[s], grid_col, blk_col, a, 5, pc, sizeof *pc, 0);
+    else if (four) cuda_dispatch(cmd, p, grid_four, blk_four, a, 5, pc, sizeof *pc, block_lds(l));
+    else cuda_dispatch(cmd, p, grid_one, blk_one, a, 5, pc, sizeof *pc, 0);
     if (!rocm_commit_and_wait_checked(cmd)) fail("scan dispatch");
 }
 
 // One case: two calls of T and T2 tokens on the same state, through the
-// column scans (history = 0; with the register scan where heads are 128 wide
-// and fast_reduce is on) or the history twins (history = 1, T and T2 <= 8).
-static void run(const Layout *l, unsigned T, unsigned T2, unsigned fast, int history, int fresh) {
+// column scans (SCANS; with the register scan where heads are 128 wide and
+// fast_reduce is on), the history twins (HISTORY, T and T2 <= 8) or
+// ssm_delta_net_dpp (DPP, heads 128 wide).
+static void run(const Layout *l, unsigned T, unsigned T2, unsigned fast, int kind, int fresh) {
+    const int history = kind == HISTORY;
+    const char **side_name = side_names[kind == DPP];
     const unsigned qk_dim = l->hv * l->n_group, d_inner = l->dt_rank * l->hv;
     const unsigned stride = 2u * qk_dim + d_inner;
     const size_t state_words = (size_t)l->dt_rank * l->hv * l->hv;
     const unsigned Tmax = T > T2 ? T : T2;
-    const int sides = (!history && fast && l->hv == 128) ? 3 : 2;
+    const int sides = kind == DPP ? 3 : (!history && fast && l->hv == 128) ? 4 : 2;
     float *st = host((state_words + GUARD) * 4);
     for (size_t i = 0; i < state_words; i++) st[i] = fresh ? 0.0f : 0.3f * normal();
     for (size_t i = state_words; i < state_words + GUARD; i++) memcpy(&st[i], &SENTINEL, 4);
@@ -178,19 +198,19 @@ static void run(const Layout *l, unsigned T, unsigned T2, unsigned fast, int his
             cuda_upload(c, out[s], sent, out_words * 4);
             CudaBuf *a[5 + HIST] = {conv[s], gate[s], beta[s], state[s], out[s]};
             if (history) for (int j = 0; j < HIST; j++) a[5 + j] = hist[s][j];
-            dispatch(s, history, l, a, &pc);
+            dispatch(s, kind, l, a, &pc);
         }
         snprintf(ctxt, sizeof ctxt, "%s dt_rank %u n_group %u hv %u T %u call %d fast_reduce %u%s",
-                 history ? "history twins" : "scans", l->dt_rank, l->n_group, l->hv, n, call, fast, fresh ? " fresh state" : "");
-        same_words(out, sides, out_words, "output", ctxt);
-        same_words(state, sides, state_words + GUARD, "state", ctxt);
+                 history ? "history twins" : kind == DPP ? "dpp" : "scans", l->dt_rank, l->n_group, l->hv, n, call, fast, fresh ? " fresh state" : "");
+        same_words(out, sides, out_words, "output", ctxt, side_name);
+        same_words(state, sides, state_words + GUARD, "state", ctxt, side_name);
         if (history)
             for (int j = 0; j < HIST; j++) {
-                CudaBuf *h2[SIDES] = {hist[0][j], hist[1][j], NULL};
-                same_words(h2, 2, state_words + GUARD, "history row", ctxt);
+                CudaBuf *h2[SIDES] = {hist[0][j], hist[1][j]};
+                same_words(h2, 2, state_words + GUARD, "history row", ctxt, side_name);
             }
         g_calls++;
-        if (sides == 3) g_regs_calls++;
+        if (sides > 2) g_regs_calls++;
     }
     g_cases++;
     for (int s = 0; s < sides; s++) {
@@ -201,9 +221,10 @@ static void run(const Layout *l, unsigned T, unsigned T2, unsigned fast, int his
 }
 
 // Time one 4,096-token chunk: the reference column scan, this tree's column
-// and register scans, and ssm_delta_net_dpp (this tree) for scale.
+// scan, and both register scans in single-wave blocks and in the engine's
+// blocks of 128 threads.
 static void timing(const char *name, const Layout *l) {
-    enum { T = 4096, CALLS = 4, ROUNDS = 5, KINDS = 4 };
+    enum { T = 4096, CALLS = 4, ROUNDS = 5, KINDS = 6 };
     const unsigned qk_dim = l->hv * l->n_group, d_inner = l->dt_rank * l->hv, stride = 2u * qk_dim + d_inner;
     const size_t state_words = (size_t)l->dt_rank * l->hv * l->hv;
     float *cv = host((size_t)T * stride * 4), *gv = host((size_t)T * l->dt_rank * 4), *bv = host((size_t)T * l->dt_rank * 4);
@@ -219,20 +240,21 @@ static void timing(const char *name, const Layout *l) {
         out[s] = buffer(ctx[s], NULL, (size_t)T * d_inner * 4);
     }
     const ColPush pc = {l->dt_rank, l->hv, l->hv, l->n_group, T, stride, l->dt_rank, d_inner, 1};
-    double best[KINDS] = {1e30, 1e30, 1e30, 1e30};
-    static const char *kind_name[KINDS] = {"reference col_warp", "this tree's col_warp", "col_regs", "ssm_delta_net_dpp"};
+    double best[KINDS] = {1e30, 1e30, 1e30, 1e30, 1e30, 1e30};
+    static const char *kind_name[KINDS] = {"reference col_warp", "this tree's col_warp", "col_regs", "col_regs in blocks of 128", "dpp", "dpp in blocks of 128"};
     const uint32_t grid_col[3] = {l->dt_rank, ceil_div(l->hv, 4), 1}, blk_col[3] = {32, 4, 1};
-    const uint32_t grid_regs[3] = {l->dt_rank, 8, 1}, blk_regs[3] = {32, 1, 1};
+    const uint32_t grid_one[3] = {l->dt_rank, 8, 1}, blk_one[3] = {32, 1, 1}, grid_four[3] = {l->dt_rank, 2, 1}, blk_four[3] = {128, 1, 1};
     for (int round = 0; round < ROUNDS; round++)
         for (int kk = 0; kk < KINDS; kk++) {
             const int k = (round & 1) ? KINDS - 1 - kk : kk, s = k == 0 ? 0 : 1;
-            CudaPipe *p = k == 0 ? col[0] : k == 1 ? col[1] : k == 2 ? regs : dpp;
+            CudaPipe *p = k < 2 ? col[k] : k < 4 ? regs : dpp[1];
+            const int four = k == 3 || k == 5;
             CudaBuf *a[] = {conv[s], gate[s], beta[s], state[s], out[s]};
             cuda_upload(ctx[s], state[s], st, state_words * 4);
             const double t0 = now_us();
             CudaCmd *cmd = cuda_begin_command(ctx[s]);
             for (int i = 0; i < CALLS; i++)
-                cuda_dispatch(cmd, p, k >= 2 ? grid_regs : grid_col, k >= 2 ? blk_regs : blk_col, a, 5, &pc, sizeof pc, 0);
+                cuda_dispatch(cmd, p, k < 2 ? grid_col : four ? grid_four : grid_one, k < 2 ? blk_col : four ? blk_four : blk_one, a, 5, &pc, sizeof pc, four ? block_lds(l) : 0);
             if (!rocm_commit_and_wait_checked(cmd)) fail("timed scan");
             const double us = (now_us() - t0) / CALLS;
             if (round > 0 && us < best[k]) best[k] = us;
@@ -253,12 +275,13 @@ int main(int argc, char **argv) {
     ctx[1] = cuda_init(0);
     if (!ctx[0] || !ctx[1]) fail("GPU init");
     if (!(col[0] = cuda_create_pipeline(ctx[0], original, "ssm_delta_net_col_warp", NULL, 0)) ||
-        !(col_hist[0] = cuda_create_pipeline(ctx[0], original, "ssm_delta_net_col_warp_history", NULL, 0)))
+        !(col_hist[0] = cuda_create_pipeline(ctx[0], original, "ssm_delta_net_col_warp_history", NULL, 0)) ||
+        !(dpp[0] = cuda_create_pipeline(ctx[0], original, "ssm_delta_net_dpp", NULL, 0)))
         fail("compile the reference");
     if (!(col[1] = cuda_create_pipeline(ctx[1], current, "ssm_delta_net_col_warp", NULL, 0)) ||
         !(col_hist[1] = cuda_create_pipeline(ctx[1], current, "ssm_delta_net_col_warp_history", NULL, 0)) ||
         !(regs = cuda_create_pipeline(ctx[1], current, "ssm_delta_net_col_regs", NULL, 0)) ||
-        !(dpp = cuda_create_pipeline(ctx[1], current, "ssm_delta_net_dpp", NULL, 0)))
+        !(dpp[1] = cuda_create_pipeline(ctx[1], current, "ssm_delta_net_dpp", NULL, 0)))
         fail("compile this tree");
 
     printf("Part 1: the reference column scan against this tree's column and register scans, word for word\n");
@@ -271,13 +294,14 @@ int main(int argc, char **argv) {
         for (unsigned ti = 0; ti < sizeof toks / sizeof toks[0]; ti++) {
             const unsigned T = toks[ti];
             if (T == 4096 && li >= 2) continue;
-            for (unsigned fast = 0; fast < 2; fast++) run(l, T, T / 2 + 1, fast, 0, (ti + fast) % 3 == 0);
+            for (unsigned fast = 0; fast < 2; fast++) run(l, T, T / 2 + 1, fast, SCANS, (ti + fast) % 3 == 0);
+            if (l->hv == 128) run(l, T, T / 2 + 1, 0, DPP, ti % 3 == 0);
         }
         for (unsigned T = 1; T <= 8; T++)
-            for (unsigned fast = 0; fast < 2; fast++) run(l, T, 9 - T, fast, 1, T == 1);
+            for (unsigned fast = 0; fast < 2; fast++) run(l, T, 9 - T, fast, HISTORY, T == 1);
         printf("  dt_rank %u n_group %u hv %u: %u cases so far match\n", l->dt_rank, l->n_group, l->hv, g_cases);
     }
-    printf("PASS: %u cases, %u calls (%u with col_regs): outputs, state and history rows word for word, guards untouched\n", g_cases,
+    printf("PASS: %u cases, %u calls (%u with a register scan): outputs, state and history rows word for word, guards untouched\n", g_cases,
            g_calls, g_regs_calls);
 
     printf("Part 2: timing\n");
