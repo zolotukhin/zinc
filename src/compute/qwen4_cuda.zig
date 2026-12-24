@@ -89,6 +89,8 @@ const QsaScoreLanesPush = extern struct { t0: u32, base: u32, heads: u32, stride
 const QsaTopPush = extern struct { t0: u32, rows: u32, base: u32, heads: u32, kpool: u32, n_top: u32, words: u32, cap: u32, ucap: u32, scale: f32, kmax: f32 };
 const QsaTileListPush = extern struct { T: u32, base: u32, kpool: u32, n_top: u32, words: u32, stride: u32, use_mask: u32 };
 const QsaAttnPush = extern struct { T: u32, base: u32, heads: u32, kv_heads: u32, stride: u32, scale: u32, sink: u32 };
+const QsaAttnFusedPush = extern struct { a: QsaAttnPush, eps: f32 };
+const AttnFrontKvPush = extern struct { eps: f32, position: u32 };
 const QsaStagePush = extern struct { blocks: u32, kv_heads: u32 };
 const QsaSelectPush = extern struct { t0: u32, base: u32, kpool: u32, n_top: u32, stride: u32, words: u32, with_list: u32, list_stride: u32 };
 const QkvSelectPush = extern struct { K: u32, rows: [3]u32, select: u32, sel: QsaSelectPush };
@@ -119,6 +121,26 @@ const PleRowsPush = extern struct { pc: PlePush, state_stride: u32, t: SlotRows 
 /// Bound on the block scores one selection pass holds; longer contexts score
 /// fewer tokens per pass.
 const qsa_score_bytes: usize = 32 << 20;
+
+/// Tokens a prompt chunk scores and selects for at once: as many tiles of 16
+/// as `floats` scores hold in rows of `stride`, a row for each token.
+fn scoreRound(floats: usize, stride: u32, rows: u32) u32 {
+    return @intCast(@min(floats / stride, std.mem.alignForward(u32, rows, 16)) & ~@as(usize, 15));
+}
+test "scoreRound: whole tiles, as many as the buffer holds" {
+    const floats = qsa_score_bytes / @sizeOf(f32);
+    // Up to 16,384 tokens (4,096 blocks) 32 MiB hold a whole chunk of 2,048.
+    try std.testing.expectEqual(@as(u32, 2048), scoreRound(floats, 4096, 2048));
+    try std.testing.expectEqual(@as(u32, 1360), scoreRound(floats, 6144, 2048));
+    try std.testing.expectEqual(@as(u32, 1024), scoreRound(floats, 8192, 2048));
+    // The last tile of a shorter chunk is counted whole.
+    try std.testing.expectEqual(@as(u32, 608), scoreRound(floats, 4096, 595));
+    // At a 393,216-token context a row of the whole context leaves 85, no
+    // more than one round of score_rows.
+    try std.testing.expectEqual(@as(u32, 80), scoreRound(floats, 98304, 2048));
+    try std.testing.expectEqual(@as(u32, 0), scoreRound(15 * 64, 64, 2048));
+}
+
 /// qwen4_qsa_score_lanes scores a verify pass of 2 to 15 tokens from 2,048
 /// pooled blocks (8K tokens) when tokens x blocks is at least 7,168 (two
 /// tokens from 14K, four from 8K). Below that the per-token kernel's ~5 to
@@ -304,6 +326,10 @@ const Pipes = struct {
     /// the steps none of their tokens sees (skip); see qsa_attn.
     qsa_attention_pipe: CudaPipeline,
     qsa_attention_skip: CudaPipeline,
+    /// The Q8 cache's prompt attention with its front end, gate and F16 output
+    /// (sparseAttentionFused).
+    qsa_attention_fused: CudaPipeline,
+    attn_front_kv_q8: CudaPipeline,
     qsa_stage_kv: CudaPipeline,
 };
 
@@ -374,7 +400,8 @@ pub const Qsa = struct {
     stage_v: CudaBuffer = no_buffer,
     /// Values per cache position (kv_heads * head_dim).
     kv_dim: u32 = 0,
-    /// Block scores of up to `score_rows` tokens, or topDispatch's pairs.
+    /// Block scores of up to `score_rows` tokens for a whole context, of more
+    /// for the blocks a prompt has so far (scoreRound), or topDispatch's pairs.
     scores: CudaBuffer,
     score_rows: u32,
     /// topDispatch's workspace: guesses, counts, block lists and their bits
@@ -760,6 +787,8 @@ pub const State = struct {
             .qsa_attention = try guard.createPipeline(src, if (!qsa_direct) "qwen4_qsa_attention" else if (kv_q8) "qwen4_qsa_attention_q8kv" else "qwen4_qsa_attention_f32kv"),
             .qsa_attention_pipe = try guard.createPipeline(src, if (!qsa_direct) "qwen4_qsa_attention_pipe" else if (kv_q8) "qwen4_qsa_attention_q8kv_pipe" else "qwen4_qsa_attention_f32kv_pipe"),
             .qsa_attention_skip = try guard.createPipeline(src, if (!qsa_direct) "qwen4_qsa_attention_skip" else if (kv_q8) "qwen4_qsa_attention_q8kv_skip" else "qwen4_qsa_attention_f32kv_skip"),
+            .qsa_attention_fused = try guard.createPipeline(src, "qwen4_qsa_attention_fused_q8kv"),
+            .attn_front_kv_q8 = try guard.createPipeline(src, "qwen4_attn_front_kv_q8"),
             .qsa_stage_kv = try guard.createPipeline(src, if (kv_q8) "qwen4_qsa_stage_kv_q8kv" else "qwen4_qsa_stage_kv"),
         };
         const all_layers = model.config.n_layers + model.config.n_nextn_layers;
@@ -957,7 +986,7 @@ pub const State = struct {
             .q = try guard.createBuffer(@as(usize, layout.indexer_heads) * dim * f4),
             .k = try guard.createBuffer(@as(usize, dim) * f4),
             .mask = try guard.createBuffer(@as(usize, ceilDiv(max_blocks, 32)) * @sizeOf(u32)),
-            .scores = try guard.createBuffer(@max(@as(usize, score_rows) * max_blocks * f4, if (top) @as(usize, top_rows) * top_pairs * 2 * @sizeOf(u32) else 0)),
+            .scores = try guard.createBuffer(@max(@as(usize, score_rows) * max_blocks * f4, if (is_rocm) @min(qsa_score_bytes, @as(usize, top_rows) * max_blocks * f4) else 0, if (top) @as(usize, top_rows) * top_pairs * 2 * @sizeOf(u32) else 0)),
             .score_rows = score_rows,
             .top_ws = if (top) try guard.createBuffer(top_words * @sizeOf(u32)) else no_buffer,
             .kv_dim = model.config.n_kv_heads * model.config.head_dim,
@@ -1114,6 +1143,26 @@ pub const State = struct {
             while (t0 < end) : (t0 += top_rows) self.topDispatch(cmd, ql, t0, @min(top_rows, end - t0), base, scale);
             t0 = end;
         }
+        // A prompt chunk scores for as many tokens at once as the buffer holds
+        // when a token's row ends with the chunk's last block instead of the
+        // context's. The same tokens as below take the WMMA kernel (topRows),
+        // and what it computes for a token does not depend on its neighbours.
+        // ZINC_QSA_SCORE_ROUNDS=0 keeps score_rows tokens a round.
+        if (is_rocm and T > Qsa.list_rows and envOn("ZINC_QSA_SCORE_WMMA") and envOn("ZINC_QSA_SCORE_ROUNDS")) {
+            const stride = std.mem.alignForward(u32, @max((base + T) / qsa.kpool, 1), 64);
+            const end = t0 + topRows(T - t0, qsa.score_rows);
+            const round = scoreRound(qsa.scores.size / f4, stride, end - t0);
+            if (round > qsa.score_rows) {
+                while (t0 < end) : (t0 += round) {
+                    const rows = @min(round, end - t0);
+                    self.scoreWmmaDispatch(cmd, ql, t0, rows, base, stride, scale);
+                    var sel = selectPush(qsa, t0, base, T);
+                    sel.stride = stride;
+                    cmd.dispatch(&self.pipes.qsa_select, .{ rows, 1, 1 }, .{ 256, 1, 1 }, &.{ &qsa.scores, &qsa.mask, &qsa.list }, &sel, @sizeOf(QsaSelectPush), 0);
+                }
+                t0 = end;
+            }
+        }
         while (t0 < T) : (t0 += qsa.score_rows) {
             const rows = @min(qsa.score_rows, T - t0);
             const blocks = (base + t0 + rows) / qsa.kpool;
@@ -1123,11 +1172,7 @@ pub const State = struct {
             // per-token kernel's, bit for bit.
             const lanes_groups = if (is_rocm and rows < 16) qsaLanesGroups(rows, blocks) else null;
             if (is_rocm and rows >= 16 and envOn("ZINC_QSA_SCORE_WMMA")) {
-                const sp = QsaScoreWmmaPush{ .t0 = t0, .base = base, .heads = qsa.heads, .stride = qsa.max_blocks, .kpool = qsa.kpool, .n_top = qsa.n_top, .scale = scale, .rows = rows };
-                // _k8: each workgroup stages its 16 tokens' queries once for
-                // 1,024 key blocks instead of 128; the scores are the same.
-                const k8 = envOn("ZINC_QSA_SCORE_K8");
-                cmd.dispatch(if (k8) &self.pipes.qsa_score_wmma_k8 else &self.pipes.qsa_score_wmma, .{ ceilDiv(blocks, if (k8) 1024 else 128), ceilDiv(rows, 16), 1 }, .{ 256, 1, 1 }, &.{ &qsa.q, &ql.pooled, &qsa.scores }, &sp, @sizeOf(QsaScoreWmmaPush), 0);
+                self.scoreWmmaDispatch(cmd, ql, t0, rows, base, qsa.max_blocks, scale);
             } else if (lanes_groups != null and envOn("ZINC_QSA_SCORE_LANES")) {
                 const sp = QsaScoreLanesPush{ .t0 = t0, .base = base, .heads = qsa.heads, .stride = qsa.max_blocks, .kpool = qsa.kpool, .n_top = qsa.n_top, .scale = scale, .rows = rows };
                 cmd.dispatch(&self.pipes.qsa_score_lanes, .{ ceilDiv(blocks, 256), lanes_groups.?, 1 }, .{ 256, 1, 1 }, &.{ &qsa.q, &ql.pooled, &qsa.scores }, &sp, @sizeOf(QsaScoreLanesPush), 0);
@@ -1150,6 +1195,18 @@ pub const State = struct {
             cmd.dispatch(&self.pipes.qsa_select, .{ rows, 1, 1 }, .{ 256, 1, 1 }, &.{ &qsa.scores, &qsa.mask, &qsa.list }, &sel, @sizeOf(QsaSelectPush), 0);
         }
         return true;
+    }
+
+    /// Scores of every block the chunk tokens t0 .. t0 + rows - 1 of `ql`
+    /// see, in rows of `stride`, 16 tokens a WMMA tile.
+    fn scoreWmmaDispatch(self: *const State, cmd: *command.CudaCommand, ql: *const QsaLayer, t0: u32, rows: u32, base: u32, stride: u32, scale: f32) void {
+        const qsa = &self.qsa.?;
+        const blocks = (base + t0 + rows) / qsa.kpool;
+        const sp = QsaScoreWmmaPush{ .t0 = t0, .base = base, .heads = qsa.heads, .stride = stride, .kpool = qsa.kpool, .n_top = qsa.n_top, .scale = scale, .rows = rows };
+        // _k8: each workgroup stages its 16 tokens' queries once for 1,024
+        // key blocks instead of 128; the scores are the same.
+        const k8 = envOn("ZINC_QSA_SCORE_K8");
+        cmd.dispatch(if (k8) &self.pipes.qsa_score_wmma_k8 else &self.pipes.qsa_score_wmma, .{ ceilDiv(blocks, if (k8) 1024 else 128), ceilDiv(rows, 16), 1 }, .{ 256, 1, 1 }, &.{ &qsa.q, &ql.pooled, &qsa.scores }, &sp, @sizeOf(QsaScoreWmmaPush), 0);
     }
 
     /// Select blocks for the chunk tokens t0 .. t0 + rows - 1 of `ql` into
@@ -1317,30 +1374,74 @@ pub const State = struct {
     /// Returns false, recording nothing, when the kernel's shape limits are not
     /// met or ZINC_QSA_SPARSE_ATTN=0.
     pub fn sparseAttention(self: *const State, cmd: *command.CudaCommand, q: *const CudaBuffer, k: *const CudaBuffer, v: *const CudaBuffer, sinks: *const CudaBuffer, out: *const CudaBuffer, shape: AttnShape, T: u32, base: u32, masked: bool) bool {
-        const qsa = if (self.qsa) |*s| s else return false;
-        if (!sparseAttentionFits(qsa) or qsa.cap < T or qsa.tile_list.handle == null) return false;
-        if (shape.head_dim != 256 or shape.n_kv_head == 0 or shape.n_head != 8 * shape.n_kv_head) return false;
-        // Attention (and staging) read whole blocks, which must lie inside the cache.
-        if ((!qsa.direct and qsa.stage_k.handle == null) or qsa.kv_dim != shape.n_kv_head * shape.head_dim or base + T > qsa.max_blocks * qsa.kpool) return false;
-        const tiles = ceilDiv(T, 16);
+        if (!self.sparseTakes(shape, T, base)) return false;
+        const qsa = &self.qsa.?;
         if (!qsa.direct) {
             const sp = QsaStagePush{ .blocks = ceilDiv(base + T, qsa.kpool), .kv_heads = shape.n_kv_head };
             cmd.dispatch(&self.pipes.qsa_stage_kv, .{ ceilDiv(sp.blocks * sp.kv_heads * 128, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ k, v, &qsa.stage_k, &qsa.stage_v }, &sp, @sizeOf(QsaStagePush), 0);
         }
-        const lp = QsaTileListPush{ .T = T, .base = base, .kpool = qsa.kpool, .n_top = qsa.n_top, .words = qsa.words, .stride = qsa.max_blocks, .use_mask = @intFromBool(masked) };
-        // The order matters only where a selection makes the tokens' blocks differ.
-        const own = self.qsa_own_order and self.qsa_attn == .skip and masked and (base + T) / qsa.kpool > qsa.n_top;
-        const list_pipe = if (own) &self.pipes.qsa_tile_list_quarters else if (self.qsa_tile_words) &self.pipes.qsa_tile_list_words else &self.pipes.qsa_tile_list;
-        cmd.dispatch(list_pipe, .{ tiles, 1, 1 }, .{ 256, 1, 1 }, &.{ &qsa.mask, &qsa.tile_list, &qsa.tile_count }, &lp, @sizeOf(QsaTileListPush), 0);
-        const ap = QsaAttnPush{ .T = T, .base = base, .heads = shape.n_head, .kv_heads = shape.n_kv_head, .stride = qsa.max_blocks, .scale = shape.scale_bits, .sink = shape.sink_offset };
+        self.tileLists(cmd, T, base, masked, false);
+        const ap = attnPush(qsa, shape, T, base);
         const kv: [2]*const CudaBuffer = if (qsa.direct) .{ k, v } else .{ &qsa.stage_k, &qsa.stage_v };
         const attn_pipe = switch (self.qsa_attn) {
             .plain => &self.pipes.qsa_attention,
             .pipe => &self.pipes.qsa_attention_pipe,
             .skip => &self.pipes.qsa_attention_skip,
         };
-        cmd.dispatch(attn_pipe, .{ tiles, shape.n_kv_head, 1 }, .{ 256, 1, 1 }, &.{ q, kv[0], kv[1], &qsa.tile_list, &qsa.tile_count, sinks, out }, &ap, @sizeOf(QsaAttnPush), 0);
+        cmd.dispatch(attn_pipe, .{ ceilDiv(T, 16), shape.n_kv_head, 1 }, .{ 256, 1, 1 }, &.{ q, kv[0], kv[1], &qsa.tile_list, &qsa.tile_count, sinks, out }, &ap, @sizeOf(QsaAttnPush), 0);
         return true;
+    }
+
+    /// Whether the sparse attention serves `T` tokens at `base`: its kernels'
+    /// shapes, and lists and staging that hold them.
+    fn sparseTakes(self: *const State, shape: AttnShape, T: u32, base: u32) bool {
+        const qsa = if (self.qsa) |*s| s else return false;
+        if (!sparseAttentionFits(qsa) or qsa.cap < T or qsa.tile_list.handle == null) return false;
+        if (shape.head_dim != 256 or shape.n_kv_head == 0 or shape.n_head != 8 * shape.n_kv_head) return false;
+        // Attention (and staging) read whole blocks, which must lie inside the cache.
+        return (qsa.direct or qsa.stage_k.handle != null) and qsa.kv_dim == shape.n_kv_head * shape.head_dim and base + T <= qsa.max_blocks * qsa.kpool;
+    }
+
+    fn attnPush(qsa: *const Qsa, shape: AttnShape, T: u32, base: u32) QsaAttnPush {
+        return .{ .T = T, .base = base, .heads = shape.n_head, .kv_heads = shape.n_kv_head, .stride = qsa.max_blocks, .scale = shape.scale_bits, .sink = shape.sink_offset };
+    }
+
+    /// The sparse attention's list of blocks for each 16 tokens. With `beside`
+    /// it may run beside the launch before it, which must not write the
+    /// selection.
+    fn tileLists(self: *const State, cmd: *command.CudaCommand, T: u32, base: u32, masked: bool, beside: bool) void {
+        const qsa = &self.qsa.?;
+        const lp = QsaTileListPush{ .T = T, .base = base, .kpool = qsa.kpool, .n_top = qsa.n_top, .words = qsa.words, .stride = qsa.max_blocks, .use_mask = @intFromBool(masked) };
+        // The order matters only where a selection makes the tokens' blocks differ.
+        const own = self.qsa_own_order and self.qsa_attn == .skip and masked and (base + T) / qsa.kpool > qsa.n_top;
+        const list_pipe = if (own) &self.pipes.qsa_tile_list_quarters else if (self.qsa_tile_words) &self.pipes.qsa_tile_list_words else &self.pipes.qsa_tile_list;
+        const bufs = [_]*const CudaBuffer{ &qsa.mask, &qsa.tile_list, &qsa.tile_count };
+        if (comptime is_rocm) {
+            if (beside) return cmd.dispatchUnordered(list_pipe, .{ ceilDiv(T, 16), 1, 1 }, .{ 256, 1, 1 }, &bufs, &lp, @sizeOf(QsaTileListPush), 0);
+        }
+        cmd.dispatch(list_pipe, .{ ceilDiv(T, 16), 1, 1 }, .{ 256, 1, 1 }, &bufs, &lp, @sizeOf(QsaTileListPush), 0);
+    }
+
+    /// Whether sparseAttentionFused serves `T` prompt tokens at `base` over a
+    /// Q8 cache: where sparseAttention would run its default kernel, at the
+    /// only shape qwen4_qsa_attention_fused_q8kv is written for.
+    /// ZINC_QSA_ATTN_FUSED=0 keeps the separate launches.
+    pub fn fusedAttentionTakes(self: *const State, shape: AttnShape, rope_dim: u32, T: u32, base: u32) bool {
+        return envOn("ZINC_QSA_ATTN_FUSED") and self.qsa_attn == .skip and T >= 16 and self.sparseTakes(shape, T, base) and self.qsa.?.direct and
+            shape.n_head == 16 and shape.n_kv_head == 2 and rope_dim == 64 and shape.scale_bits == 0;
+    }
+
+    /// sparseAttention together with the launches around it, bit for bit: the
+    /// queries' and keys' norm and rotation, the Q8 cache's K and V, the
+    /// attention, its gate and the F16 rounding of what the out projection
+    /// reads. Only where fusedAttentionTakes.
+    pub fn sparseAttentionFused(self: *const State, cmd: *command.CudaCommand, bufs: FusedAttnBufs, eps: f32, shape: AttnShape, T: u32, base: u32, masked: bool) void {
+        const qsa = &self.qsa.?;
+        const fp = AttnFrontKvPush{ .eps = eps, .position = base };
+        cmd.dispatch(&self.pipes.attn_front_kv_q8, .{ 2 * shape.n_kv_head, T, 1 }, .{ 256, 1, 1 }, &.{ bufs.k, bufs.v, bufs.k_norm, bufs.inv_freq, bufs.turn, bufs.cache_k, bufs.cache_v }, &fp, @sizeOf(AttnFrontKvPush), 0);
+        self.tileLists(cmd, T, base, masked, true);
+        const ap = QsaAttnFusedPush{ .a = attnPush(qsa, shape, T, base), .eps = eps };
+        cmd.dispatch(&self.pipes.qsa_attention_fused, .{ shape.n_kv_head, ceilDiv(T, 16), 1 }, .{ 256, 1, 1 }, &.{ bufs.q_gate, bufs.q_norm, bufs.turn, bufs.cache_k, bufs.cache_v, &qsa.tile_list, &qsa.tile_count, bufs.sinks, bufs.out }, &ap, @sizeOf(QsaAttnFusedPush), 0);
     }
 
     /// Release what `init` allocated once the init guard has committed.
@@ -2336,6 +2437,25 @@ const hc_norm_threads: u32 = 1024;
 
 /// Head layout of a sparseAttention call.
 pub const AttnShape = struct { head_dim: u32, n_head: u32, n_kv_head: u32, scale_bits: u32, sink_offset: u32 };
+
+/// What State.sparseAttentionFused reads and writes, for T tokens.
+pub const FusedAttnBufs = struct {
+    /// The Q projection's output: [T, n_head, 2 * head_dim], a head's gates after its queries.
+    q_gate: *const CudaBuffer,
+    /// The K and V projections' outputs, [T, n_kv_head * head_dim].
+    k: *const CudaBuffer,
+    v: *const CudaBuffer,
+    q_norm: *const CudaBuffer,
+    k_norm: *const CudaBuffer,
+    inv_freq: *const CudaBuffer,
+    /// Scratch for the rotation's cosines and sines: 64 floats a token.
+    turn: *const CudaBuffer,
+    cache_k: *const CudaBuffer,
+    cache_v: *const CudaBuffer,
+    sinks: *const CudaBuffer,
+    /// The gated outputs in F16, [T, n_head * head_dim].
+    out: *const CudaBuffer,
+};
 
 /// Whether qwen4_qsa_attention can serve this QSA layout: ROCm (gfx12 WMMA)
 /// and blocks of four keys. Its tile-list entries carry 32-bit block indices,
