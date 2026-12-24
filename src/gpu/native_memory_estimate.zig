@@ -795,16 +795,17 @@ test "Qwen4's default context is lowered to the memory free beside its weights" 
     q4.n_kv_heads = 2;
     // Ten attention layers and the NextN block: 12,672 bytes a token in Q8.
     try std.testing.expectEqual(@as(u64, 12672 * 393216), (try estimate(q4, 0, 393216, 1, .q8, false)).kv_bytes);
-    // An idle R9700 beside the managed weights and their NextN block, then
-    // beside the fine-tunes' larger ones: both keep 393,216.
+    // An idle R9700 beside the managed weights and their sidecar's NextN
+    // block, then beside the fine-tunes, whose files hold theirs: both keep
+    // 393,216.
     const idle = r9700_bytes - gib / 4;
     const managed = idle - 21_366_575_616 - 915_168_256;
-    const fine_tune = idle - 23_653_322_240 - 915_168_256;
+    const fine_tune = idle - 23_653_322_240;
     for ([_]u64{ managed, fine_tune }) |free|
         try std.testing.expectEqual(@as(?u32, 393216), try fitQwen4Context(q4, 393216, null, free));
     // Another process holding 2 GiB costs only the fine-tunes context, 4 GiB both.
     try std.testing.expectEqual(@as(?u32, 393216), try fitQwen4Context(q4, 393216, null, managed - 2 * gib));
-    try std.testing.expectEqual(@as(?u32, 270336), try fitQwen4Context(q4, 393216, null, fine_tune - 2 * gib));
+    try std.testing.expectEqual(@as(?u32, 335872), try fitQwen4Context(q4, 393216, null, fine_tune - 2 * gib));
     try std.testing.expectEqual(@as(?u32, 282624), try fitQwen4Context(q4, 393216, null, managed - 4 * gib));
     // Below 135,168 tokens the format is F32 again, at 3.4 times the memory a token.
     try std.testing.expectEqual(@as(?u32, 135168), try fitQwen4Context(q4, 393216, null, 5 * gib));
