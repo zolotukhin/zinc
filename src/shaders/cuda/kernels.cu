@@ -5455,15 +5455,15 @@ __device__ __forceinline__ float zinc_other_row(float v) {
     c1 = fmaf(s[4 * L + 1], zinc_row_share<L>(q4.y), c1);                        \
     c2 = fmaf(s[4 * L + 2], zinc_row_share<L>(q4.z), c2);                        \
     c3 = fmaf(s[4 * L + 3], zinc_row_share<L>(q4.w), c3);
-extern "C" __global__ __launch_bounds__(128) ZINC_LOW_OCCUPANCY void ssm_delta_net_dpp(
+extern "C" __global__ __launch_bounds__(32) ZINC_LOW_OCCUPANCY void ssm_delta_net_dpp(
     const float* __restrict__ conv_out, const float* __restrict__ gate, const float* __restrict__ beta,
     float* __restrict__ state, float* __restrict__ out_data, DeltaNetColWarpPush pc)
 {
     constexpr unsigned D = 128u, RPL = 64u;
     const unsigned h = blockIdx.x;
-    const unsigned lane = threadIdx.x & 31u;
+    const unsigned lane = threadIdx.x;
     const unsigned half = lane >> 4;
-    const unsigned col = (blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 16u + (lane & 15u);
+    const unsigned col = blockIdx.y * 16u + (lane & 15u);
     const unsigned qk_dim = D * pc.n_group;
     const unsigned group = (pc.n_group == pc.dt_rank) ? h : (h % pc.n_group);
     float* srow = state + ((size_t)h * D + col) * D + half * RPL;

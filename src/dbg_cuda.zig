@@ -2894,12 +2894,12 @@ const PfbenchAb = struct {
     }
 
     fn apply(self: *const PfbenchAb, side: usize) void {
+        // Restore first: the same name may stand for several settings.
         for (0..self.n) |i| {
-            if (side == i + 1 or side > self.n) {
-                _ = setenv(self.name[i], self.value[i], 1);
-            } else if (self.before[i]) |v| {
-                _ = setenv(self.name[i], v, 1);
-            } else _ = unsetenv(self.name[i]);
+            _ = if (self.before[i]) |v| setenv(self.name[i], v, 1) else unsetenv(self.name[i]);
+        }
+        for (0..self.n) |i| {
+            if (side == i + 1 or side > self.n) _ = setenv(self.name[i], self.value[i], 1);
         }
     }
 };
