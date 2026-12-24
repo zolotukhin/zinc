@@ -34,10 +34,12 @@ semver() {
   fi
 }
 version_at_least() { awk -v actual="$1" -v required="$2" 'BEGIN { n=split(actual,a,"."); m=split(required,b,"."); for(i=1;i<=n||i<=m;i++){if(a[i]+0>b[i]+0)exit 0;if(a[i]+0<b[i]+0)exit 1}exit 0 }'; }
-# An AMD-only machine should get its native HIP backend. Mixed-vendor systems
-# need an explicit choice: an AMD display APU must not hide an Intel/NVIDIA GPU.
+# An AMD-only machine should get its native HIP backend, unless amdgpu reports
+# only targets before RDNA4 (gfx12), for which the HIP kernels do not build.
+# Mixed-vendor systems need an explicit choice: an AMD display APU must not hide
+# an Intel/NVIDIA GPU.
 linux_backend() {
-  local vendor_file vendor amd=0 other=0
+  local vendor_file vendor amd=0 other=0 node key value rdna4=0 older=0
   for vendor_file in "${ZINC_DRM_SYSFS_ROOT:-/sys/class/drm}"/card[0-9]*/device/vendor; do
     [ -r "$vendor_file" ] || continue
     read -r vendor < "$vendor_file" || true
@@ -49,6 +51,20 @@ linux_backend() {
   if [ "$amd" = 1 ] && [ "$other" = 1 ]; then
     printf '%s\n' 'Multiple GPU vendors detected; set ZINC_BACKEND=rocm for AMD or ZINC_BACKEND=vulkan for Intel.' >&2
     return 1
+  fi
+  for node in "${ZINC_KFD_SYSFS_ROOT:-/sys/class/kfd/kfd/topology/nodes}"/*/properties; do
+    [ -r "$node" ] || continue
+    while read -r key value; do
+      [ "$key" = gfx_target_version ] || continue
+      case "$value" in
+        1200??) rdna4=1 ;;
+        [1-9]*) older=1 ;;
+      esac
+    done < "$node"
+  done
+  if [ "$amd" = 1 ] && [ "$older" = 1 ] && [ "$rdna4" = 0 ]; then
+    printf '%s\n' 'No RDNA4 GPU found, which the HIP/ROCm archive needs: selecting the Vulkan archive.' >&2
+    amd=0
   fi
   if [ "$amd" = 1 ]; then printf '%s\n' rocm; else printf '%s\n' vulkan; fi
 }

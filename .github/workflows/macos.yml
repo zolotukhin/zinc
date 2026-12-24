@@ -1,14 +1,13 @@
 name: macOS
 
-# GitHub gives this repository few macOS runners, at times one, and cancels a
-# job that finds none within about 15 minutes. That fails the whole run, so the
-# checks of every push and pull request stay on Linux, where check-metal reads
-# the Metal build's Zig code. All work that needs a Mac is this one job, which
-# asks for one runner: every night, by hand, and when a pull request changes
-# Metal code.
+# GitHub has too few macOS runners ("capacity constraints", its notice says):
+# a job that finds none within about 15 minutes is cancelled, which fails the
+# whole run, even when it is the only one that waits. So the checks of every
+# push and pull request stay on Linux, where check-metal reads the Metal
+# build's Zig code, and no schedule starts this job, which would turn main red
+# on such a night. It has all the work that needs a Mac, asks for one runner,
+# and runs by hand and when a pull request changes Metal code.
 on:
-  schedule:
-    - cron: '17 9 * * *'
   workflow_dispatch:
   pull_request:
     paths: ['src/metal/**', 'src/shaders/metal/**', 'src/**/*metal*.zig', 'benchmarks/metal_*.zig']

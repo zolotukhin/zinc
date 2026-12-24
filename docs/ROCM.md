@@ -1,8 +1,11 @@
 # AMD HIP / ROCm setup
 
-HIP / ROCm is the backend for AMD RDNA. Use the separate `rocm` archive and
-verify that the installed runtime supports your GPU target. The Vulkan archive
-still runs on AMD as the legacy path. For installation and the
+HIP / ROCm is the backend for AMD RDNA4 (`gfx1200` and `gfx1201`: the RX 9060,
+RX 9070 and R9700 cards). Its kernels use RDNA4's integer matrix instructions,
+so they do not build for RDNA3 or older cards, on which `zinc --check` fails at
+"Compute target". Those cards need the Vulkan archive, which still runs on AMD
+as the legacy path. Use the separate `rocm` archive and verify that the
+installed runtime supports your GPU target. For installation and the
 first prompt, follow [Getting Started](GETTING_STARTED.md). For serving and
 clients, follow [Run models and connect apps](RUNNING_ZINC.md#start-the-api).
 
@@ -47,7 +50,7 @@ zinc --check
 The release reference is the Radeon AI PRO R9700 (`gfx1201`) with Linux kernel
 7.2.2. That kernel version records the measured machine; it is not a fixed build
 requirement. The running `amdgpu` driver, ROCr runtime and ROCm userspace must
-support the same GPU target. This evidence does not qualify every RDNA3/RDNA4
+support the same GPU target. This evidence does not qualify every RDNA4
 card. See the [0.5.1 release results](/zinc/validation/release-candidate-0.5.1.json).
 
 ### ROCm 7.2.x

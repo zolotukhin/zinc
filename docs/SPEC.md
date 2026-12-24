@@ -4,7 +4,7 @@ Last updated: 2026-12-10
 
 ZINC is a local-first LLM inference engine written primarily in Zig. It reads GGUF directly, runs single-model inference through a CLI and OpenAI-compatible HTTP API, and targets native consumer-GPU backends:
 
-- **ROCm/HIP** on Linux for AMD RDNA3/RDNA4 (validated on R9700 / `gfx1201`)
+- **ROCm/HIP** on Linux for AMD RDNA4 (validated on R9700 / `gfx1201`)
 - **Vulkan** on Linux for Intel Arc; it is also the legacy AMD RDNA path
 - **Metal** on macOS for Apple Silicon (build-from-source preview)
 - **CUDA** on NVIDIA as an experimental opt-in backend

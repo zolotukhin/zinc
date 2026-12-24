@@ -212,8 +212,16 @@ uint32_t cuda_sm_count(CudaCtx* ctx) {
     return ctx ? (uint32_t)ctx->props.multiProcessorCount : 0;
 }
 
+// Whether the kernel module builds for this GPU. Its integer matrix GEMMs are
+// RDNA4 instructions, and it compiles as one, so on any other target nothing
+// would run. Zig's side of the rule: rocmKernelsBuildFor (src/cuda/device.zig).
+static int kernels_build_for(const CudaCtx* ctx) {
+    return strncmp(ctx->props.gcnArchName, "gfx120", 6) == 0;
+}
+
 uint32_t cuda_compute_capability(CudaCtx* ctx) {
     if (!ctx) return 0;
+    if (!kernels_build_for(ctx)) return 1; // below any card that can run ZINC
     // CudaDevice.initBest ranks this value. CU count selects the discrete GPU
     // over an integrated adapter, while the cap keeps NVIDIA cubin loading off.
     uint32_t cus = (uint32_t)ctx->props.multiProcessorCount;
@@ -484,6 +492,12 @@ void cuda_free_buffer(CudaBuf* buf) {
 static int compile_kernel_module(CudaCtx* ctx, const char* source,
                                  const char* const* extra_opts, uint32_t n_extra_opts) {
     if (ctx->kernel_module) return 1;
+    if (!kernels_build_for(ctx)) {
+        char what[256];
+        snprintf(what, sizeof what, "they need RDNA4 (gfx1200 or gfx1201) and this GPU is %s; use ZINC's Vulkan build on it", ctx->props.gcnArchName);
+        set_err("ROCm kernels", what);
+        return 0;
+    }
 
     hiprtcProgram program;
     hiprtcResult result = hiprtcCreateProgram(&program, source, "zinc_kernels.hip", 0, NULL, NULL);

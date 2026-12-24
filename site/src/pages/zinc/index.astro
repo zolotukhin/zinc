@@ -134,9 +134,9 @@ const description = 'Run GGUF language models with native HIP / ROCm on AMD RDNA
     <div class="section-copy">
       <p class="eyebrow">Get running</p>
       <h2 id="start-heading">Start with one model.</h2>
-      <p><a href="/zinc/docs/getting-started/">Install Linux {STABLE_RELEASE}</a>, then download a model and start the API. The published HIP / ROCm and Vulkan archives include the executable and its runtime assets. <a href="/blog/2026-12-16-zinc-0-5-0-qwen4-eight-requests-256k-defaults/">Read the ZINC 0.5.0 release article</a>.</p>
+      <p><a href="/zinc/docs/getting-started/">Install Linux {STABLE_RELEASE}</a>, then download a model and start the API. The published HIP / ROCm and Vulkan archives include the executable and its runtime assets. <a href="/blog/2026-12-24-zinc-0-5-1-qwen4-393216-token-context-r9700/">Read the ZINC 0.5.1 release article</a>.</p>
       <p>Install your GPU driver/runtime first. You can run the release without Zig or a source checkout. Apple Silicon is an unsigned preview; see the <a href="/zinc/docs/getting-started/#build-from-source">source-build instructions</a> for development and experimental backends.</p>
-      <p class="setup-note">For AMD RDNA, start with <a href="/zinc/docs/rocm/">native HIP / ROCm</a> and its runtime prerequisites. Intel Arc uses the Vulkan archive, which also runs on AMD as the legacy path. The 0.5.1 Vulkan archive was qualified on the R9700, not on Intel hardware; 0.4.0 is the latest release qualified on the Intel Arc Pro B70.</p>
+      <p class="setup-note">For AMD RDNA4, start with <a href="/zinc/docs/rocm/">native HIP / ROCm</a> and its runtime prerequisites. Intel Arc uses the Vulkan archive, which also runs on AMD as the legacy path and is the one for Radeon cards older than RDNA4. The 0.5.1 Vulkan archive was qualified on the R9700, not on Intel hardware; 0.4.0 is the latest release qualified on the Intel Arc Pro B70.</p>
     </div>
     <div class="terminal-wrap">
       <TerminalWindow title="Install and serve · AMD HIP / ROCm" density="compact" code={`curl -fL https://github.com/zolotukhin/zinc/releases/download/v${STABLE_RELEASE}/install.sh -o install.sh
@@ -156,7 +156,7 @@ zinc serve --model-id inkling-2-mini-q4-0 -c 4096 --parallel 1`} />
     <div class="section-copy">
       <p class="eyebrow">Use your hardware</p>
       <h2 id="hardware-heading">Choose your GPU path.</h2>
-      <p>HIP / ROCm is the AMD RDNA backend; Vulkan on AMD is the legacy path. Linux {STABLE_RELEASE} qualifies both archives on the R9700; 0.4.0 is the latest qualified on Intel Arc. Metal stays an unsigned preview; CUDA is experimental. Other cards need their own runtime and model checks.</p>
+      <p>HIP / ROCm is the AMD RDNA4 backend; Vulkan on AMD is the legacy path. Linux {STABLE_RELEASE} qualifies both archives on the R9700; 0.4.0 is the latest qualified on Intel Arc. Metal stays an unsigned preview; CUDA is experimental. Other cards need their own runtime and model checks.</p>
       <a class="text-link" href="/zinc/docs/hardware-requirements/">Check hardware and memory requirements →</a>
     </div>
     <div class="platforms">
