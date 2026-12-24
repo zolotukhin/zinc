@@ -159,8 +159,8 @@ pub const Inventory = struct {
                 // than the startup model's context, as `nativeDefaultContextFor`
                 // does, and the server fits it to the card at load (main.zig
                 // fittedServePlan) where that model's memory is modelled.
-                const reduced_context = if (budget.bytes >= catalog.rocm_16gb_board_min_bytes) catalog.rocm16GbContext(model.*, budget.profile, backend) else null;
-                reduced_memory = reduced_context != null;
+                reduced_memory = budget.bytes >= catalog.rocm_16gb_board_min_bytes and catalog.rocm16GbContext(model.*, budget.profile, backend) != null;
+                const reduced_context = if (reduced_memory) catalog.rocm16GbFileContext(model.*, size) else null;
                 entry.preferred_context_length = reduced_context orelse catalog.nativeDefaultContext(model.*, backend);
             }
         }
@@ -421,9 +421,9 @@ test "the ROCm inventory advertises the tested context and fit independently of 
     defer inventory.deinit();
     // The reduced-memory path's tested 2,048 tokens win over Qwen 3.8's
     // 262,144-token default on a 16 GB board.
-    for ([_][]const u8{ qwen.id, muse.id }) |id| {
+    for ([_][]const u8{ qwen.id, muse.id }, [_]u32{ 2048, 114688 }) |id, context| {
         const entry = inventory.find(id).?;
-        try std.testing.expectEqual(@as(?u32, 2048), entry.preferred_context_length);
+        try std.testing.expectEqual(@as(?u32, context), entry.preferred_context_length);
         try std.testing.expect(entry.fits_current_gpu);
     }
     // A 32 GB board advertises the default.

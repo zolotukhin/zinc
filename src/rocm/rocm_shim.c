@@ -8,7 +8,6 @@
 #include "cuda_shim.h"
 
 #include <hip/hip_runtime_api.h>
-#include <hip/hip_ext.h>
 #include <hip/hiprtc.h>
 #include <hipblas/hipblas.h>
 
@@ -21,6 +20,20 @@
 
 #define MAX_DISPATCH_BUFS 32
 
+// hip/hip_ext.h declares this with a bare `extern "C"` in ROCm 7.2.1, which a
+// C compiler rejects, so the one entry point used here is declared directly.
+// ROCm 10.2's (HIP 7.17) is valid C: there the compiler compares the two.
+#if HIP_VERSION >= 71700000
+#include <hip/hip_ext.h>
+#endif
+#ifndef hipExtAnyOrderLaunch
+#define hipExtAnyOrderLaunch 0x01
+#endif
+hipError_t hipExtModuleLaunchKernel(hipFunction_t f, uint32_t global_x, uint32_t global_y, uint32_t global_z,
+                                    uint32_t local_x, uint32_t local_y, uint32_t local_z, size_t shared_bytes,
+                                    hipStream_t stream, void** params, void** extra, hipEvent_t start,
+                                    hipEvent_t stop, uint32_t flags);
+
 typedef struct LtState LtState;
 static void lt_free(CudaCtx* ctx);
 
@@ -32,7 +45,16 @@ struct CudaCtx {
     hipModule_t kernel_module;
     atomic_int execution_failed;
     LtState* lt; // tuned hipBLASLt GEMMs (rocm_hgemm_tuned), NULL when off
+    // rocm_dispatch_beside: its stream, and the events that order it with `stream`.
+    hipStream_t beside;
+    hipEvent_t beside_start, beside_done;
 };
+
+// What one rocm_map_pages put at byte `at` of its buffer.
+typedef struct {
+    hipMemGenericAllocationHandle_t memory;
+    size_t at, size;
+} Pages;
 
 struct CudaBuf {
     void* dptr;
@@ -40,6 +62,10 @@ struct CudaBuf {
     void* host;
     int owns;
     int owns_host;
+    // rocm_reserve_buffer: dptr is only addresses; the memory behind them.
+    int reserved;
+    Pages* pages;
+    uint32_t n_pages, cap_pages;
 };
 
 struct CudaPipe {
@@ -146,6 +172,10 @@ void cuda_destroy(CudaCtx* ctx) {
     if (!ctx) return;
     hipSetDevice(ctx->device);
     if (ctx->stream) hipStreamSynchronize(ctx->stream);
+    if (ctx->beside) hipStreamSynchronize(ctx->beside);
+    if (ctx->beside_start) hipEventDestroy(ctx->beside_start);
+    if (ctx->beside_done) hipEventDestroy(ctx->beside_done);
+    if (ctx->beside) hipStreamDestroy(ctx->beside);
     if (ctx->kernel_module) hipModuleUnload(ctx->kernel_module);
     lt_free(ctx);
     if (ctx->hipblas) hipblasDestroy(ctx->hipblas);
@@ -164,6 +194,18 @@ uint64_t cuda_free_memory(CudaCtx* ctx) {
     size_t total_bytes = 0;
     if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess) return 0;
     return (uint64_t)free_bytes;
+}
+
+uint64_t rocm_memory_in_use(CudaCtx* ctx) {
+    char bus[32], path[96];
+    if (!ctx || hipDeviceGetPCIBusId(bus, sizeof bus, ctx->device) != hipSuccess) return 0;
+    snprintf(path, sizeof path, "/sys/bus/pci/devices/%s/mem_info_vram_used", bus);
+    FILE* f = fopen(path, "r");
+    if (!f) return 0;
+    unsigned long long used = 0;
+    if (fscanf(f, "%llu", &used) != 1) used = 0;
+    fclose(f);
+    return used;
 }
 
 uint32_t cuda_sm_count(CudaCtx* ctx) {
@@ -261,6 +303,113 @@ CudaBuf* cuda_upload_mmap(CudaCtx* ctx, const void* host_ptr, size_t size) {
     return buf;
 }
 
+CudaBuf* cuda_upload_host_weights(CudaCtx* ctx, const void* host_ptr, size_t size) {
+    if (!ctx || !host_ptr) return NULL;
+    hipSetDevice(ctx->device);
+    CudaBuf* buf = (CudaBuf*)calloc(1, sizeof *buf);
+    if (!buf) {
+        set_err("cuda_upload_host_weights", "out of memory");
+        return NULL;
+    }
+    // Non-coherent: the weights never change after this copy, so the GPU may
+    // cache them between the reads of one kernel.
+    if (!hip_ok(hipHostMalloc(&buf->host, size ? size : 1, hipHostMallocMapped | hipHostMallocNonCoherent), "hipHostMalloc(weights)")) {
+        free(buf);
+        return NULL;
+    }
+    buf->owns_host = 1;
+    if (!hip_ok(hipHostGetDevicePointer(&buf->dptr, buf->host, 0), "hipHostGetDevicePointer(weights)")) {
+        cuda_free_buffer(buf);
+        return NULL;
+    }
+    memcpy(buf->host, host_ptr, size);
+    buf->size = size;
+    return buf;
+}
+
+CudaBuf* rocm_reserve_buffer(CudaCtx* ctx, size_t size) {
+    if (!ctx || !hip_ok(hipSetDevice(ctx->device), "hipSetDevice")) return NULL;
+    CudaBuf* buf = (CudaBuf*)calloc(1, sizeof *buf);
+    if (!buf) {
+        set_err("rocm_reserve_buffer", "out of memory");
+        return NULL;
+    }
+    if (!hip_ok(hipMemAddressReserve(&buf->dptr, size, 0, NULL, 0), "hipMemAddressReserve")) {
+        free(buf);
+        return NULL;
+    }
+    buf->size = size;
+    buf->reserved = 1;
+    return buf;
+}
+
+int rocm_map_pages(CudaCtx* ctx, CudaBuf* buf, size_t at, size_t size, void** cpu_ptr) {
+    if (!ctx || !buf || !buf->reserved || at > buf->size || size > buf->size - at) {
+        set_err("rocm_map_pages", "outside the reserved buffer");
+        return 0;
+    }
+    if (!hip_ok(hipSetDevice(ctx->device), "hipSetDevice")) return 0;
+    if (buf->n_pages == buf->cap_pages) {
+        const uint32_t cap = buf->cap_pages ? 2 * buf->cap_pages : 4;
+        Pages* pages = (Pages*)realloc(buf->pages, cap * sizeof *pages);
+        if (!pages) {
+            set_err("rocm_map_pages", "out of memory");
+            return 0;
+        }
+        buf->pages = pages;
+        buf->cap_pages = cap;
+    }
+    // hipMemLocationTypeHost, which ROCm 7.0's headers do not name yet.
+    const hipMemLocationType host = (hipMemLocationType)2;
+#if HIP_VERSION >= 70200000
+    _Static_assert(hipMemLocationTypeHost == 2, "hipMemLocationTypeHost has another value");
+#endif
+    char* const where = (char*)buf->dptr + at;
+    hipMemAllocationProp prop = {0};
+    prop.type = hipMemAllocationTypePinned;
+    prop.location.type = cpu_ptr ? host : hipMemLocationTypeDevice;
+    prop.location.id = cpu_ptr ? 0 : ctx->device;
+    Pages part = {.at = at, .size = size};
+    if (!hip_ok(hipMemCreate(&part.memory, size, &prop, 0), "hipMemCreate")) return 0;
+    if (!hip_ok(hipMemMap(where, size, 0, part.memory, 0), "hipMemMap")) {
+        hipMemRelease(part.memory);
+        return 0;
+    }
+    buf->pages[buf->n_pages++] = part;
+    // The device reads both kinds of memory, and the CPU fills its own.
+    for (int by_cpu = 0; by_cpu <= (cpu_ptr != NULL); by_cpu++) {
+        hipMemAccessDesc access = {0};
+        access.location.type = by_cpu ? host : hipMemLocationTypeDevice;
+        access.location.id = by_cpu ? 0 : ctx->device;
+        access.flags = hipMemAccessFlagsProtReadWrite;
+        if (!hip_ok(hipMemSetAccess(where, size, &access, 1), "hipMemSetAccess")) {
+            hipMemUnmap(where, size);
+            hipMemRelease(part.memory);
+            buf->n_pages--;
+            return 0;
+        }
+    }
+    if (cpu_ptr) *cpu_ptr = where;
+    return 1;
+}
+
+void rocm_unmap_pages(CudaCtx* ctx, CudaBuf* buf, size_t at) {
+    if (!buf || (ctx && !hip_ok(hipSetDevice(ctx->device), "hipSetDevice"))) return;
+    // As hipFree does, and hipMemUnmap does not.
+    hip_ok(hipDeviceSynchronize(), "hipDeviceSynchronize");
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < buf->n_pages; i++) {
+        const Pages part = buf->pages[i];
+        if (part.at < at) {
+            buf->pages[kept++] = part;
+            continue;
+        }
+        hip_ok(hipMemUnmap((char*)buf->dptr + part.at, part.size), "hipMemUnmap");
+        hip_ok(hipMemRelease(part.memory), "hipMemRelease");
+    }
+    buf->n_pages = kept;
+}
+
 int cuda_copy_mmap(CudaCtx* ctx, CudaBuf* buf, const void* host_ptr, size_t size) {
     if (!ctx || !buf || size > buf->size) return 0;
     if (!hip_ok(hipSetDevice(ctx->device), "hipSetDevice")) return 0;
@@ -322,6 +471,11 @@ void cuda_free_buffer(CudaBuf* buf) {
     // Alias handles leave the production allocation alive when released.
     if (buf->owns && buf->dptr) hipFree(buf->dptr);
     if (buf->owns_host && buf->host) hipHostFree(buf->host);
+    if (buf->reserved) {
+        rocm_unmap_pages(NULL, buf, 0);
+        hipMemAddressFree(buf->dptr, buf->size);
+        free(buf->pages);
+    }
     free(buf);
 }
 
@@ -483,7 +637,7 @@ uint32_t cuda_pipeline_shared_mem(CudaPipe* pipe) {
 }
 
 void cuda_pipeline_set_max_dynamic_shared(CudaPipe* pipe, uint32_t bytes) {
-    if (pipe) hipFuncSetAttribute(pipe->fn, HIP_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, (int)bytes);
+    if (pipe) hipFuncSetAttribute(pipe->fn, (hipFuncAttribute)HIP_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, (int)bytes);
 }
 
 void cuda_free_pipeline(CudaPipe* pipe) {
@@ -590,6 +744,31 @@ void rocm_dispatch_unordered(CudaCmd* cmd, CudaPipe* pipe,
     const int capturing = cmd && hipStreamIsCapturing(cmd->stream, &capture) == hipSuccess &&
                           capture != hipStreamCaptureStatusNone;
     dispatch_launch(cmd, pipe, grid, block, bufs, n_bufs, push_data, shared_bytes, !capturing);
+}
+
+void rocm_dispatch_beside(CudaCmd* cmd, CudaPipe* pipe,
+                          const uint32_t grid[3], const uint32_t block[3],
+                          CudaBuf** bufs, uint32_t n_bufs,
+                          const void* push_data, size_t push_size,
+                          uint32_t shared_bytes) {
+    (void)push_size;
+    if (!cmd || cmd->ctx->execution_failed) return;
+    CudaCtx* ctx = cmd->ctx;
+    if ((!ctx->beside && !execution_ok(ctx, hipStreamCreateWithFlags(&ctx->beside, hipStreamNonBlocking), "hipStreamCreateWithFlags(beside)")) ||
+        (!ctx->beside_start && !execution_ok(ctx, hipEventCreateWithFlags(&ctx->beside_start, hipEventDisableTiming), "hipEventCreateWithFlags(beside)")) ||
+        (!ctx->beside_done && !execution_ok(ctx, hipEventCreateWithFlags(&ctx->beside_done, hipEventDisableTiming), "hipEventCreateWithFlags(beside)")) ||
+        !execution_ok(ctx, hipEventRecord(ctx->beside_start, cmd->stream), "hipEventRecord(beside)") ||
+        !execution_ok(ctx, hipStreamWaitEvent(ctx->beside, ctx->beside_start, 0), "hipStreamWaitEvent(beside)"))
+        return;
+    CudaCmd beside = *cmd;
+    beside.stream = ctx->beside;
+    dispatch_launch(&beside, pipe, grid, block, bufs, n_bufs, push_data, shared_bytes, 0);
+    execution_ok(ctx, hipEventRecord(ctx->beside_done, ctx->beside), "hipEventRecord(beside)");
+}
+
+void rocm_join_beside(CudaCmd* cmd) {
+    if (cmd && cmd->ctx->beside_done && !cmd->ctx->execution_failed)
+        execution_ok(cmd->ctx, hipStreamWaitEvent(cmd->stream, cmd->ctx->beside_done, 0), "hipStreamWaitEvent(join)");
 }
 
 void cuda_barrier(CudaCmd* cmd) {

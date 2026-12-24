@@ -1,8 +1,9 @@
 # Gemma 4 and Muse Glimmer long context on ROCm
 
 On ROCm, Gemma 4 31B and Gemma 4 26B-A4B run up to their trained **262,144
-tokens** with `-c`, and managed Muse Glimmer 30B defaults to its trained
-**131,072**. Muse is never extended past its trained length.
+tokens** with `-c`. Managed Muse Glimmer 1.5 30B defaults to **131,072**, or to
+114,688 on a 16 GB card. It is trained for 1,048,576 tokens; more than its
+default needs `-c` and has not been measured here.
 
 Managed Gemma 4 defaults to one slot from 262,144 tokens, fitted to the card.
 The 26B's default keeps F32 K/V, the most F32 holds, so its output is the F32
@@ -57,7 +58,9 @@ to every position.
   headroom against its total memory, never the memory free. On a 32 GB card
   the 31B takes Q8 and the 26B keeps F32 at 262,144. Q8 is an f32 scale and
   32 signed bytes per block of 32 values, 36 bytes in all. `ZINC_KV_CACHE=f32`
-  or `q8` names the format. Muse keeps F32.
+  or `q8` names the format. Muse keeps F32, except past 32,768 tokens on
+  [a 16 GB card](ROCM.md#muse-glimmer-and-qwen-38-on-16-gb), where its default
+  is 114,688.
 
 | Model            | Context | Global K/V F32 | Global K/V Q8 | Sliding ring (mirrored) |
 | ---------------- | ------: | -------------: | ------------: | ----------------------: |

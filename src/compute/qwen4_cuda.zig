@@ -21,6 +21,7 @@ const gguf = @import("../model/gguf.zig");
 const loader = @import("../model/loader_cuda.zig");
 const qwen4 = @import("../model/qwen4.zig");
 const host_parallel = @import("host_parallel.zig");
+const paged_rows = @import("paged_rows.zig");
 const host_io = @import("host_io");
 const build_options = @import("build_options");
 const is_rocm = std.mem.eql(u8, build_options.backend, "rocm");
@@ -256,6 +257,15 @@ const Pipes = struct {
     /// hc_rr_rows a block (_rr; State.hc_rows_reg).
     hc_norm_down_up_tok_bf16_rr: [norm_down_up_tok_max - 1]CudaPipeline,
     hc_norm_down_up_tok_bf16_rr_xw: [norm_down_up_tok_max - 1]CudaPipeline,
+    /// The one-token launches with every block resident at once and its
+    /// weights read before it waits (ROCm; State.hc_res).
+    hc_norm_down_up_q8_res: CudaPipeline,
+    hc_norm_down_up_bf16_res: CudaPipeline,
+    /// The one-token ones gone early beside the launch that wrote the block
+    /// output: the MoE launch or a recurrent layer's out projection
+    /// (ForwardCuda.plainEarlyHc).
+    hc_norm_down_up_q8_res_xw: CudaPipeline,
+    hc_norm_down_up_bf16_res_xw: CudaPipeline,
     hc_combine_norm: CudaPipeline,
     qsa_store: CudaPipeline,
     qsa_pool: CudaPipeline,
@@ -534,6 +544,9 @@ pub const Scratch = struct {
     /// A combine not yet recorded: the mixer `next` runs it in its own launch
     /// (see State.combineDispatch). `xn_for` names that mixer meanwhile.
     pending: ?PendingCombine = null,
+    /// Another chunk's block follows each layer (ForwardCuda.prefillSpan), so
+    /// no combine normalizes the next layer's input: only `res` outlives a layer.
+    layer_major: bool = false,
     /// The last grouped norm also wrote `xn` to the forward pass's F16
     /// activation buffer.
     xn16: bool = false,
@@ -601,6 +614,11 @@ pub const State = struct {
     /// per hc_rr_rows rows, the same words (ZINC_HC_TOK_ROWS_REG=0 keeps a
     /// row a 256-thread block).
     hc_rows_reg: bool,
+    /// A one-token mixer's combine, norm, down projection and up mix run
+    /// as the resident launch (qwen4_hc_norm_down_up_*_res in kernels.cu):
+    /// every block resident at once, its weights read before it waits. The
+    /// same words (ZINC_HC_RESIDENT=0 keeps the plain launch).
+    hc_res: bool,
     /// A block's combine also runs the next mixer's grouped norm
     /// (ZINC_QWEN4_FUSED_COMBINE=0 keeps them apart).
     fused_combine: bool,
@@ -707,6 +725,10 @@ pub const State = struct {
                 inline for (.{ "2", "3", "4", "5", "6", "7", "8" }, 0..) |suf, i| tok[i] = try guard.createPipeline(src, "qwen4_hc_norm_down_up_tok" ++ suf ++ "_bf16_rr_xw");
                 break :blk tok;
             },
+            .hc_norm_down_up_q8_res = try guard.createPipeline(src, "qwen4_hc_norm_down_up_q8_res"),
+            .hc_norm_down_up_bf16_res = try guard.createPipeline(src, "qwen4_hc_norm_down_up_bf16_res"),
+            .hc_norm_down_up_q8_res_xw = try guard.createPipeline(src, "qwen4_hc_norm_down_up_q8_res_xw"),
+            .hc_norm_down_up_bf16_res_xw = try guard.createPipeline(src, "qwen4_hc_norm_down_up_bf16_res_xw"),
             .hc_combine_norm = try guard.createPipeline(src, "qwen4_hc_combine_norm"),
             .qsa_store = try guard.createPipeline(src, "qwen4_qsa_store_keys"),
             .qsa_pool = try guard.createPipeline(src, "qwen4_qsa_pool"),
@@ -812,6 +834,7 @@ pub const State = struct {
             .ple = ple,
             .fused_up_mix = envOn("ZINC_QWEN4_FUSED_MIX"),
             .hc_rows_reg = envOn("ZINC_HC_TOK_ROWS_REG"),
+            .hc_res = is_rocm and envOn("ZINC_HC_RESIDENT"),
             .fused_combine = envOn("ZINC_QWEN4_FUSED_COMBINE"),
             .fused_prologue = envOn("ZINC_QSA_PROLOGUE"),
             .qkv_select = envOn("ZINC_QKV_SELECT"),
@@ -883,8 +906,8 @@ pub const State = struct {
                 .k_proj = k_proj,
                 .q_norm = q_norm,
                 .k_norm = k_norm,
-                .raw = try guard.createBuffer(@as(usize, ring) * dim * 2),
-                .pooled = try guard.createBuffer(@as(usize, max_blocks) * dim * 2),
+                .raw = try paged_rows.createBuffer(guard, model, @as(usize, ring) * dim * 2),
+                .pooled = try paged_rows.createBuffer(guard, model, @as(usize, max_blocks) * dim * 2),
                 // The rotation and the rounding to F16 change it by under 0.06%.
                 .key_length = 1.001 * @sqrt(@as(f32, @floatFromInt(dim))) * largest,
             };
@@ -1596,13 +1619,33 @@ pub const State = struct {
             // launch (qwen4_hc_norm_down_up_*): hc norm blocks, then the
             // projection's, then the up mix's.
             const q8 = tensors.down.info.type_ == .q8_0;
-            const p_blocks = if (q8) ceilDiv(stride, 4) else stride;
-            const grid = 4 + p_blocks + ceilDiv(self.n, 8);
-            const ticket_base = fwd.chainTickets(grid);
+            // Resident (hc_res): hc_res_rows BF16 rows a block and up mix
+            // blocks of 8 * hc_res_cols columns, few enough for all blocks to
+            // run at once.
+            const res = self.resFits();
+            const rows: u32 = if (q8) 4 else if (res) hc_res_rows else 1;
+            const p_blocks = ceilDiv(stride, rows);
+            const up_blocks = ceilDiv(self.n, if (res) 8 * hc_res_cols else 8);
+            const grid = 4 + p_blocks + up_blocks;
+            // Resident, it may go early beside the launch that wrote the
+            // block output (the MoE launch, or a recurrent layer's out
+            // projection: ForwardCuda.plainEarlyHc), its tickets then from
+            // chain_buf[48].
+            const x_target: ?u32 = if (res and fwd.plainEarlyHc()) fwd.chainLiveNext(p.hidden) else null;
+            const ticket_base = if (x_target != null) fwd.chainTicketsEarly(grid) else fwd.chainTickets(grid);
             const norm_target = fwd.chainTarget(4);
             const push = NormDownUpPush{ .c = p.push, .d = .{ .M = stride, .K = hn }, .u = um, .p_blocks = p_blocks, .ticket_base = ticket_base, .norm_target = norm_target, .done_target = fwd.chainTarget(p_blocks), .signal = @intFromBool(signal) };
-            cmd.dispatch(if (q8) &self.pipes.hc_norm_down_up_q8 else &self.pipes.hc_norm_down_up_bf16, .{ grid, 1, 1 }, .{ 256, 1, 1 }, &.{ &sc.res, p.hidden, lo, &tensors.norm.gpu_buffer, xn, &tensors.down.gpu_buffer, &tensors.up.gpu_buffer, out, acc, &fwd.chain_buf }, &push, @sizeOf(NormDownUpPush), 0);
-            if (signal) self.liveUpMix(fwd, cmd, out);
+            const bufs = [_]*const CudaBuffer{ &sc.res, p.hidden, lo, &tensors.norm.gpu_buffer, xn, &tensors.down.gpu_buffer, &tensors.up.gpu_buffer, out, acc, &fwd.chain_buf };
+            if (x_target) |target| {
+                const xp = NormDownUpXPush{ .p = push, .x_target = target };
+                cmd.dispatchUnordered(if (q8) &self.pipes.hc_norm_down_up_q8_res_xw else &self.pipes.hc_norm_down_up_bf16_res_xw, .{ grid, 1, 1 }, .{ 256, 1, 1 }, &bufs, &xp, @sizeOf(NormDownUpXPush), 0);
+            } else {
+                const pipe = if (res)
+                    (if (q8) &self.pipes.hc_norm_down_up_q8_res else &self.pipes.hc_norm_down_up_bf16_res)
+                else if (q8) &self.pipes.hc_norm_down_up_q8 else &self.pipes.hc_norm_down_up_bf16;
+                cmd.dispatch(pipe, .{ grid, 1, 1 }, .{ 256, 1, 1 }, &bufs, &push, @sizeOf(NormDownUpPush), 0);
+            }
+            if (signal) self.liveUpMix(fwd, cmd, out, up_blocks);
             return true;
         }
         // One launch (qwen4_hc_down_up_*): its first blocks to start are the
@@ -1614,15 +1657,16 @@ pub const State = struct {
         const grid = p_blocks + ceilDiv(self.n, 8);
         const push = DownUpPush{ .d = .{ .M = stride, .K = hn }, .u = um, .p_blocks = p_blocks, .ticket_base = fwd.chainTickets(grid), .done_target = fwd.chainTarget(p_blocks), .signal = @intFromBool(signal) };
         cmd.dispatch(pipe, .{ grid, 1, 1 }, .{ 256, 1, 1 }, &.{ &tensors.down.gpu_buffer, xn, lo, &tensors.up.gpu_buffer, out, acc, &fwd.chain_buf }, &push, @sizeOf(DownUpPush), 0);
-        if (signal) self.liveUpMix(fwd, cmd, out);
+        if (signal) self.liveUpMix(fwd, cmd, out, ceilDiv(self.n, 8));
         return true;
     }
 
-    /// After a down/up launch with `signal`: its ceil(n/8) up mix blocks
+    /// After a down/up launch with `signal`: its `blocks` up mix blocks
     /// count themselves done once they have written `out`, and the next
     /// dispatch on `cmd` may wait for them (ForwardCuda.chain_live).
-    fn liveUpMix(self: *const State, fwd: anytype, cmd: *command.CudaCommand, out: *const CudaBuffer) void {
-        const target = fwd.chainTarget(ceilDiv(self.n, 8));
+    fn liveUpMix(self: *const State, fwd: anytype, cmd: *command.CudaCommand, out: *const CudaBuffer, blocks: u32) void {
+        _ = self;
+        const target = fwd.chainTarget(blocks);
         fwd.chain_live = .{ .cmd = @ptrCast(cmd.handle), .count = cmd.dispatch_count, .out = out, .seq = command.dispatch_seq, .target = target };
     }
 
@@ -1677,7 +1721,7 @@ pub const State = struct {
             const pipe = if (rr) &self.pipes.hc_norm_down_up_tok_bf16_rr[T - 2] else if (q8) &self.pipes.hc_norm_down_up_tok_q8[T - 2] else &self.pipes.hc_norm_down_up_tok_bf16[T - 2];
             cmd.dispatch(pipe, .{ grid, 1, 1 }, .{ 256, 1, 1 }, &bufs, &push, @sizeOf(NormDownUpPush), 0);
         }
-        if (signal) self.liveUpMix(fwd, cmd, out);
+        if (signal) self.liveUpMix(fwd, cmd, out, ceilDiv(self.n, 8));
         return true;
     }
 
@@ -1698,6 +1742,14 @@ pub const State = struct {
             .bf16 => hn % 8 == 0 and fwd.bf16_btok_threads == 256 and fwd.bf16BtokOn(),
             else => false,
         };
+    }
+
+    /// Whether a fusible mixer launch runs resident (hc_res): its kernels
+    /// hold a thread's weights in registers sized for Qwen4 35B-A3B's mixers,
+    /// n = 2048 with K = hc * n = 8192 (hc 4 and rank 256 the fusible checks
+    /// already require).
+    fn resFits(self: *const State) bool {
+        return self.hc_res and self.n == 2048 and self.layout.hc * self.n == 8192;
     }
 
     /// Whether a one-token mixer's down projection and up mix can run as one
@@ -1936,7 +1988,7 @@ pub const State = struct {
         // The decoder's last layer and the MTP block feed head mixers.
         const next: ?MixerRef = if (!self.fused_combine) null else if (sc.last) |l| switch (l.mixer) {
             .attn => MixerRef{ .L = l.L, .mixer = .ffn },
-            .ffn => if (l.L + 1 < self.n_layers and !self.isPleLayer(l.L + 1)) MixerRef{ .L = l.L + 1, .mixer = .attn } else null,
+            .ffn => if (!sc.layer_major and l.L + 1 < self.n_layers and !self.isPleLayer(l.L + 1)) MixerRef{ .L = l.L + 1, .mixer = .attn } else null,
             .head, .nextn_head => null,
         } else null;
         sc.last = null;
@@ -2312,6 +2364,12 @@ pub fn btokTrOn() bool {
 fn mtpInputPartsOn() bool {
     return envOn("ZINC_MTP_INPUT_PARTS");
 }
+
+/// The resident mixer launches' shape, which qwen4_hc_norm_down_up_*_res in
+/// kernels.cu are built for: BF16 down rows a block and up mix columns a
+/// warp.
+const hc_res_rows: u32 = 4;
+const hc_res_cols: u32 = 4;
 
 /// Default-on switch: only "0" turns it off.
 fn envOn(name: []const u8) bool {

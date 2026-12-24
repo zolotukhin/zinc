@@ -21,6 +21,7 @@ src/
 │   ├── elementwise.zig          # Fused elementwise ops (RMS norm, SwiGLU, etc.)
 │   ├── attention.zig            # Flash attention dispatch
 │   ├── argmax.zig               # Argmax / sampling dispatch
+│   ├── paged_rows.zig           # ROCm K/V whose memory is mapped as a conversation grows
 │   └── graph.zig                # Decode graph builder and exporter
 ├── model/
 │   ├── tokenizer.zig            # BPE tokenizer, chat templates, thinking toggle
@@ -32,6 +33,7 @@ src/
 │   ├── architecture.zig         # Architecture detection (Qwen, MoE, SSM, etc.)
 │   ├── config.zig               # Model configuration from GGUF metadata
 │   ├── gguf_split.zig           # Merge split GGUF parts while they download
+│   ├── q4k_quantize.zig         # Q4_K encoder for the draft block's experts on 16 GB cards
 │   ├── fitq.zig                 # FITQ weight files: header checks and exact decoding
 │   ├── fitq_experts.zig         # FITQ routed experts for a Qwen4 GGUF on ROCm (ZINC_FITQ_EXPERTS)
 │   └── managed.zig              # Managed model download, install, activation
@@ -44,6 +46,7 @@ src/
 │   ├── model_discovery.zig      # Minimal CUDA/ROCm loaded-model list serializer
 │   ├── capabilities.zig         # Shared build, backend and client-capability discovery
 │   ├── runtime.zig              # Backend runtime dispatch
+│   ├── memory_usage.zig         # Device memory figures reported by the native server
 │   └── session_reuse_policy.zig # Automatic chat session reuse policy
 ├── vulkan/
 │   ├── instance.zig             # Vulkan instance and device init
@@ -179,6 +182,7 @@ The Vulkan/Metal route/model-manager layer and native ROCm/CUDA transport have
 | Split GGUF downloads (merged)       | `src/model/gguf_split.zig`, called by `managed.zig`                                                                    |
 | FITQ weight files (reader)          | `src/model/fitq.zig`; fixtures and their licence in `src/model/fixtures/fitq/`                                         |
 | FITQ routed experts (ROCm Qwen4)    | `src/model/fitq_experts.zig` (device blobs), `fitq_*` kernels in `kernels.cu`, dispatch in `forward_cuda.zig`          |
+| Qwen4 expert cache (ROCm, 16 GB)    | `ExpertPool` in `loader_cuda.zig`, `ExpertSlots` in `forward_cuda.zig`, `expert_cache_*` kernels in `kernels.cu`       |
 | Vulkan model loading                | `src/model/loader.zig`                                                                                                 |
 | Metal and native ROCm/CUDA loading  | `src/model/loader_metal.zig`, `src/model/loader_cuda.zig`                                                              |
 | Vulkan inference                    | `src/compute/vulkan_inference.zig`, `src/compute/forward.zig`, `src/compute/forward_inkling_vulkan.zig`                |
@@ -238,6 +242,7 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | Qwen4 prefill GEMM table at every token count, vs hipBLAS         | `tools/validate_rocm_lt_gemm.c`                                                       |
 | hipBLASLt declarations against the real header, at compile time   | `tools/check_rocm_lt_abi.cpp`                                                         |
 | Exact-prefix cache parity                                         | `tools/validate_rocm_prompt_cache.mjs`                                                |
+| Qwen4 expert cache tables and copies against a CPU model          | `tools/validate_rocm_expert_cache.c`                                                  |
 | Qwen4 request slots against one request, bit for bit              | `tools/validate_rocm_qwen4_slots.mjs`                                                 |
 | Model-specific projection pipeline selection                      | `src/compute/projection_specializations.zig`, `src/compute/dmmv.zig`                  |
 | Bounded Vulkan model uploads and byte-copy planning               | `src/model/loader.zig`, `src/vulkan/buffer.zig`, `src/gpu/upload_plan.zig`            |

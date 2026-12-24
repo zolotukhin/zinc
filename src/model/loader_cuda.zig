@@ -25,6 +25,8 @@ const cuda_buffer = @import("../cuda/buffer.zig");
 const inkling = @import("inkling.zig");
 const qwen4 = @import("qwen4.zig");
 const fitq_experts = @import("fitq_experts.zig");
+const q4k_quantize = @import("q4k_quantize.zig");
+const host_parallel = @import("../compute/host_parallel.zig");
 const is_rocm = std.mem.eql(u8, @import("build_options").backend, "rocm");
 const is_level_zero = std.mem.eql(u8, @import("build_options").backend, "level_zero");
 const weight_alignment = 256;
@@ -71,6 +73,8 @@ pub const Model = struct {
     /// Routed experts from a FITQ file (ZINC_FITQ_EXPERTS); the GGUF's own
     /// routed-expert tensors then stay in the mapping, not on the device.
     fitq: ?fitq_experts.Experts = null,
+    /// The trunk's routed experts, when only some fit in VRAM at a time.
+    expert_pool: ?ExpertPool = null,
 
     const Sidecar = struct {
         /// Owns the names of `tensors`, which are keys of `tensor_map`.
@@ -125,7 +129,16 @@ pub const Model = struct {
         }
         try requireLevelZeroArchitecture(config);
 
-        const placement = modelPlacement(&gf, config, file_size, rocm_budget);
+        var placement = modelPlacement(&gf, config, file_size, rocm_budget, true);
+        var expert_pool: ?ExpertPool = null;
+        errdefer if (expert_pool) |*pool| pool.deinit();
+        if (comptime is_rocm) if (placement.expert_cache_bytes > 0) {
+            expert_pool = ExpertPool.load(ctx, &gf, config, mmap_data) catch |err| blk: {
+                log.warn("No expert cache ({s}): keeping whole layers of experts in host memory", .{@errorName(err)});
+                placement = modelPlacement(&gf, config, file_size, rocm_budget, false);
+                break :blk null;
+            };
+        };
         if (placement.omitted_nextn_layer != null) {
             config.n_nextn_layers = 0;
             log.info("Keeping the optional NextN block in the GGUF mapping for ordinary decode", .{});
@@ -133,7 +146,7 @@ pub const Model = struct {
         var arena: ?cuda_buffer.CudaBuffer = null;
         errdefer if (arena) |*allocation| cuda_buffer.freeBuffer(allocation);
         if (config.architecture == .inkling2_loop or placement.host_embeddings) {
-            const resident_bytes = try residentWeightBytes(gf.tensors.items, placement, true);
+            const resident_bytes = try residentWeightBytes(gf.tensors.items, placement, true) - placement.expert_cache_bytes;
             if (placement.host_embeddings) {
                 const free_bytes = shim.cuda_free_memory(ctx);
                 if (resident_bytes > free_bytes) {
@@ -170,6 +183,7 @@ pub const Model = struct {
         var uploaded_bytes: u64 = 0;
         var uploaded_count: usize = 0;
         var arena_offset: usize = 0;
+        var host_expert_bytes: u64 = 0;
         for (gf.tensors.items) |info| {
             const src_off: usize = @intCast(try std.math.add(u64, gf.tensor_data_offset, info.offset));
             const sz: usize = @intCast(info.sizeBytes());
@@ -184,6 +198,15 @@ pub const Model = struct {
             else if (host_embedding) blk: {
                 log.info("Keeping {s} in the GGUF mapping ({d} MiB)", .{ info.name, sz / (1024 * 1024) });
                 break :blk .{ .handle = null, .size = 0 };
+            } else if (expertOnHost(info.name, placement)) blk: {
+                if (comptime !is_rocm) unreachable;
+                if (expert_pool) |*pool| break :blk try pool.view(info.name, routedExpertLayer(info.name, config.n_layers).?);
+                host_expert_bytes += sz;
+                break :blk try cuda_buffer.uploadHostWeights(ctx, source, sz);
+            } else if (placement.tableOnHost(info.name)) blk: {
+                if (comptime !is_rocm) unreachable;
+                log.info("Keeping {s} in pinned host memory ({d} MiB)", .{ info.name, sz / (1024 * 1024) });
+                break :blk try cuda_buffer.uploadHostWeights(ctx, source, sz);
             } else if (arena) |*allocation| blk: {
                 arena_offset = std.mem.alignForward(usize, arena_offset, weight_alignment);
                 var view = try cuda_buffer.aliasBuffer(allocation, arena_offset, sz);
@@ -199,12 +222,13 @@ pub const Model = struct {
             // info.name is owned by the GGUF file (alive for the model lifetime),
             // so it is safe to use directly as the map key.
             tensor_map.putAssumeCapacity(slot.info.name, slot);
-            if (!host_embedding) {
+            if (!host_embedding and !expertOnHost(info.name, placement) and !placement.tableOnHost(info.name)) {
                 uploaded_bytes += sz;
                 uploaded_count += 1;
             }
         }
 
+        if (host_expert_bytes > 0) log.info("Routed experts of layers {d}-{d} stay in pinned host memory ({d} MiB)", .{ placement.host_expert_start.?, config.n_layers - 1, host_expert_bytes / (1024 * 1024) });
         log.info("Uploaded {d} tensors ({d} MB) to GPU", .{
             uploaded_count, uploaded_bytes / (1024 * 1024),
         });
@@ -238,16 +262,49 @@ pub const Model = struct {
             .view_names = view_names,
             .placement = placement,
             .fitq = fitq,
+            .expert_pool = expert_pool,
         };
         // ZINC_MTP_SIDECAR names a NextN GGUF to attach (see attachNextnSidecar);
         // a managed model's `mtp.gguf` beside its `model.gguf` attaches without
         // it, and ZINC_MTP_SIDECAR=off skips both. Without a sidecar, or when it
         // does not fit this model, MTP stays off.
         var sidecar_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        if (sidecarPath(path, host_io.getenv("ZINC_MTP_SIDECAR"), &sidecar_buf)) |side| model.attachNextnSidecar(side) catch |err| {
+        // Nor does an installed one attach by itself when whole layers of experts
+        // had to leave the device: it would push out more of them.
+        const side_env: ?[]const u8 = host_io.getenv("ZINC_MTP_SIDECAR") orelse
+            (if (placement.host_expert_start != null and expert_pool == null) @as([]const u8, "off") else null);
+        if (sidecarPath(path, side_env, &sidecar_buf)) |side| model.attachNextnSidecar(side) catch |err| {
             log.warn("Not attaching the NextN block from {s}: {s}", .{ side, @errorName(err) });
         };
         return model;
+    }
+
+    /// Change how many places in VRAM the expert pool has, a multiple of
+    /// expertStep; the ones both counts have keep their experts. Fewer frees
+    /// whole earlier additions, so it must be a count the pool had before, or 0.
+    /// With any, every layer's expert tensors view the whole pool, and the
+    /// caller turns expert ids into places in it (ForwardCuda.cacheExperts).
+    /// With none each views its own layer's experts, in host memory.
+    pub fn setExpertSlots(self: *Model, slots: u32) !void {
+        if (comptime !is_rocm) return;
+        const pool = &self.expert_pool.?;
+        const had = pool.slots;
+        if (slots == had) return;
+        errdefer for (&pool.tensors, pool.slices) |*t, slice| cuda_buffer.unmapPages(self.ctx, t, @as(usize, pool.base + had) * slice);
+        for (&pool.tensors, pool.slices) |*t, slice| {
+            if (slots > had) {
+                try cuda_buffer.mapPages(self.ctx, t, @as(usize, pool.base + had) * slice, @as(usize, slots - had) * slice);
+            } else cuda_buffer.unmapPages(self.ctx, t, @as(usize, pool.base + slots) * slice);
+        }
+        pool.slots = slots;
+        if ((had == 0) == (slots == 0)) return;
+        const side: []LoadedTensor = if (self.sidecar) |*sc| sc.tensors.items else &.{};
+        for ([_][]LoadedTensor{ self.tensors.items, side }) |tensors| for (tensors) |*t| {
+            const layer = routedExpertLayer(t.info.name, pool.experts / pool.per_layer) orelse continue;
+            const place = try pool.view(t.info.name, layer);
+            cuda_buffer.freeBuffer(&t.gpu_buffer);
+            t.gpu_buffer = place;
+        };
     }
 
     /// Bytes of the weights on the device, as `inspectModel` reports them
@@ -361,15 +418,35 @@ pub const Model = struct {
         try tensors.ensureTotalCapacityPrecise(self.allocator, count);
         try self.tensor_map.ensureUnusedCapacity(@intCast(count));
         var bytes: u64 = 0;
+        // With the expert cache, the block's experts join the trunk's in it.
+        var pooled: [3]?gguf.TensorInfo = @splat(null);
         for (gf.tensors.items) |info| {
             if (!std.mem.startsWith(u8, info.name, prefix)) continue;
             if (self.tensor_map.contains(info.name)) return error.IncompatibleSidecar;
             const off: usize = @intCast(try std.math.add(u64, gf.tensor_data_offset, info.offset));
             const sz: usize = @intCast(info.sizeBytes());
             if (sz == 0 or off > data.len or sz > data.len - off) return error.InvalidTensorRange;
+            if (self.expert_pool) |*pool| if (routedExpertLayer(info.name, blocks) != null and pool.takesDraft(info)) {
+                pooled[expertKind(info.name)] = info;
+                continue;
+            };
             const buf = try cuda_buffer.uploadMmap(self.ctx, data.ptr + off, sz);
             tensors.appendAssumeCapacity(.{ .info = info, .gpu_buffer = buf });
             bytes += sz;
+        }
+        if (pooled[0] != null or pooled[1] != null or pooled[2] != null) {
+            const pool = &self.expert_pool.?;
+            var q8: [3][]const u8 = undefined;
+            for (pooled, &q8) |info, *from| {
+                const t = info orelse return error.IncompatibleSidecar;
+                from.* = data[@intCast(gf.tensor_data_offset + t.offset)..][0..@intCast(t.sizeBytes())];
+            }
+            try pool.addDraftLayer(self.ctx, q8);
+            for (pooled) |info| {
+                var t = info.?;
+                t.type_ = .q4_k;
+                tensors.appendAssumeCapacity(.{ .info = t, .gpu_buffer = try pool.view(t.name, self.config.n_layers) });
+            }
         }
         for (tensors.items) |*t| self.tensor_map.putAssumeCapacity(t.info.name, t);
         self.sidecar = .{ .gguf_file = gf, .tensors = tensors, .mmap_data = data, .mmap_file = file };
@@ -395,6 +472,7 @@ pub const Model = struct {
             cuda_buffer.freeBuffer(&t.gpu_buffer);
         }
         if (self.weight_arena) |*allocation| cuda_buffer.freeBuffer(allocation);
+        if (self.expert_pool) |*pool| pool.deinit();
         self.tensors.deinit(self.allocator);
         self.tensor_map.deinit();
         for (self.view_names.items) |name| self.allocator.free(name);
@@ -491,19 +569,215 @@ pub const ModelInspection = struct {
     inkling: ?inkling.Layout = null,
 };
 
-fn modelPlacement(file: *const gguf.GGUFFile, config: ModelConfig, file_size: u64, rocm_budget: u64) RocmWeightPlacement {
+/// The kinds of routed-expert tensor, in ExpertPool's order.
+const expert_tensors = [3][]const u8{ "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" };
+
+/// Every routed expert in host memory, and places in VRAM for some of them
+/// (Model.setExpertSlots), which ForwardCuda moves there and back
+/// (kernels.cu expert_cache_*).
+pub const ExpertPool = struct {
+    /// Gate, up and down: every expert in host memory, layer by layer, then
+    /// `slots` places in VRAM from place `base` on.
+    tensors: [3]cuda_buffer.CudaBuffer,
+    /// Bytes of one expert's gate, up and down.
+    slices: [3]u32,
+    /// The trunk's, then a NextN block's once it is attached (addDraftLayer).
+    experts: u32,
+    per_layer: u32,
+    base: u32,
+    slots: u32 = 0,
+
+    /// The bytes of one expert's gate, up and down, if every trunk layer has
+    /// the same ones in Q4_K, the format whose kernels read experts by place.
+    fn sliceBytes(file: *const gguf.GGUFFile, config: ModelConfig) ?[3]u64 {
+        var slices: [3]u64 = undefined;
+        for (expert_tensors, &slices) |suffix, *slice| for (0..config.n_layers) |layer| {
+            var name: [64]u8 = undefined;
+            const t = file.findTensor(std.fmt.bufPrint(&name, "blk.{d}.{s}", .{ layer, suffix }) catch return null) orelse return null;
+            if (t.type_ != .q4_k or t.dims[2] != config.n_experts) return null;
+            const bytes = t.sizeBytes() / config.n_experts;
+            if (layer > 0 and bytes != slice.*) return null;
+            slice.* = bytes;
+        };
+        return slices;
+    }
+
+    fn load(ctx: ?*shim.CudaCtx, file: *const gguf.GGUFFile, config: ModelConfig, data: []const u8) !ExpertPool {
+        const slices = sliceBytes(file, config).?;
+        const step = RocmWeightPlacement.expertStep(slices, cuda_buffer.map_page);
+        const experts = config.n_layers * config.n_experts;
+        if (experts % step != 0 or config.n_experts % step != 0) return error.UnsupportedModel;
+        var self = ExpertPool{
+            .tensors = undefined,
+            .slices = undefined,
+            .experts = experts,
+            .per_layer = config.n_experts,
+            .base = experts + config.n_experts,
+        };
+        var made: usize = 0;
+        errdefer for (self.tensors[0..made]) |*t| cuda_buffer.freeBuffer(t);
+        var host: [3][]u8 = undefined;
+        for (slices, 0..) |slice, k| {
+            self.tensors[k] = try cuda_buffer.reserveBuffer(ctx, @intCast(2 * self.base * slice));
+            made += 1;
+            self.slices[k] = @intCast(slice);
+            host[k] = try cuda_buffer.mapHostPages(ctx, &self.tensors[k], 0, @intCast(experts * slice));
+        }
+        for (file.tensors.items) |info| {
+            const layer = routedExpertLayer(info.name, config.n_layers) orelse continue;
+            const k = expertKind(info.name);
+            const from: usize = @intCast(file.tensor_data_offset + info.offset);
+            const bytes: usize = config.n_experts * slices[k];
+            if (from > data.len or bytes > data.len - from) return error.InvalidTensorRange;
+            @memcpy(host[k][layer * bytes ..][0..bytes], data[from..][0..bytes]);
+        }
+        log.info("Routed experts: {d} in host memory ({d} MiB)", .{ experts, experts * self.expertBytes() >> 20 });
+        return self;
+    }
+
+    /// Whether addDraftLayer can take the expert tensor `info` of a NextN block.
+    fn takesDraft(self: *const ExpertPool, info: gguf.TensorInfo) bool {
+        return info.type_ == .q8_0 and info.dims[0] % 256 == 0 and info.dims[2] == self.per_layer and
+            info.numElements() / 256 * q4k_quantize.q4_k_bytes == @as(u64, self.per_layer) * self.slices[expertKind(info.name)];
+    }
+
+    /// Give a NextN block's Q8_0 experts (gate, up, down) the places after the
+    /// trunk's, in the trunk's Q4_K: its few drafts then hold only the VRAM
+    /// they use, and not 0.8 GiB.
+    fn addDraftLayer(self: *ExpertPool, ctx: ?*shim.CudaCtx, q8: [3][]const u8) !void {
+        std.debug.assert(self.slots == 0 and self.experts + self.per_layer == self.base);
+        const Part = struct {
+            src: []const u8,
+            dst: []u8,
+            fn run(p: *const @This(), begin: usize, end: usize) void {
+                q4k_quantize.fromQ8_0(p.src[begin * q4k_quantize.q8_0_bytes .. end * q4k_quantize.q8_0_bytes], p.dst[begin * q4k_quantize.q4_k_bytes .. end * q4k_quantize.q4_k_bytes]);
+            }
+        };
+        errdefer for (&self.tensors, self.slices) |*t, slice| cuda_buffer.unmapPages(ctx, t, @as(usize, self.experts) * slice);
+        for (&self.tensors, self.slices, q8) |*t, slice, src| {
+            const part = Part{ .src = src, .dst = try cuda_buffer.mapHostPages(ctx, t, @as(usize, self.experts) * slice, @as(usize, self.per_layer) * slice) };
+            host_parallel.forRanges(src.len / q4k_quantize.q8_0_bytes, 4096, &part, Part.run);
+        }
+        self.experts += self.per_layer;
+    }
+
+    /// Bytes of one expert.
+    pub fn expertBytes(self: *const ExpertPool) u64 {
+        return @as(u64, self.slices[0]) + self.slices[1] + self.slices[2];
+    }
+
+    /// What the expert tensor `name` of layer `layer` reads: without
+    /// places in VRAM its own layer's experts, else all of the pool.
+    fn view(self: *const ExpertPool, name: []const u8, layer: u32) !cuda_buffer.CudaBuffer {
+        const k = expertKind(name);
+        const t = &self.tensors[k];
+        if (self.slots > 0) return cuda_buffer.aliasBuffer(t, 0, t.size);
+        const bytes = @as(usize, self.per_layer) * self.slices[k];
+        return cuda_buffer.aliasBuffer(t, layer * bytes, bytes);
+    }
+
+    fn deinit(self: *ExpertPool) void {
+        for (&self.tensors) |*t| cuda_buffer.freeBuffer(t);
+    }
+};
+
+/// ZINC_EXPERT_CACHE: the most MiB of VRAM for cached experts. A number uses
+/// the cache on any card, 0 keeps whole layers on either side, and unset leaves
+/// both to the card.
+pub fn expertCacheMib() ?u64 {
+    return std.fmt.parseInt(u64, host_io.getenv("ZINC_EXPERT_CACHE") orelse return null, 10) catch null;
+}
+
+fn expertKind(name: []const u8) usize {
+    for (expert_tensors, 0..) |suffix, k| if (std.mem.endsWith(u8, name, suffix)) return k;
+    unreachable; // routedExpertLayer matched one of them
+}
+
+/// Whether host memory can hold `bytes` for good and leave the rest of the
+/// model's file, and the system, room.
+fn hostMemoryFits(bytes: u64) bool {
+    var buf: [4096]u8 = undefined;
+    const text = std.Io.Dir.cwd().readFile(host_io.io, "/proc/meminfo", &buf) catch return false;
+    return (memAvailable(text) orelse return false) >= bytes + (8 << 30);
+}
+
+fn memAvailable(meminfo: []const u8) ?u64 {
+    const key = "MemAvailable:";
+    const at = std.mem.indexOf(u8, meminfo, key) orelse return null;
+    var words = std.mem.tokenizeAny(u8, meminfo[at + key.len ..], " \n");
+    return (std.fmt.parseInt(u64, words.next() orelse return null, 10) catch return null) * 1024;
+}
+
+test "memAvailable reads the kernel's estimate" {
+    try std.testing.expectEqual(@as(?u64, 119877692 * 1024), memAvailable("MemTotal:       131806132 kB\nMemFree:  1 kB\nMemAvailable:   119877692 kB\nBuffers: 2 kB\n"));
+    try std.testing.expectEqual(@as(?u64, null), memAvailable("MemTotal: 1 kB\n"));
+}
+
+/// `cache`: allow the expert cache where experts do not all fit in VRAM.
+fn modelPlacement(file: *const gguf.GGUFFile, config: ModelConfig, file_size: u64, rocm_budget: u64, cache: bool) RocmWeightPlacement {
     if (!is_rocm or file.findTensor("token_embd.weight") == null) return .{};
-    return RocmWeightPlacement.choose(config, file_size, rocm_budget, file.findTensor("output.weight") != null);
+    var placement = RocmWeightPlacement.choose(config, file_size, rocm_budget, file.findTensor("output.weight") != null);
+    if (config.architecture == .qwen4 and host_io.getenv("ZINC_FITQ_EXPERTS") == null) {
+        // ZINC_HOST_EXPERT_LAYERS names a count of whole layers on any card.
+        const named: ?u32 = if (host_io.getenv("ZINC_HOST_EXPERT_LAYERS")) |raw| std.fmt.parseInt(u32, raw, 10) catch 0 else null;
+        var weights: u64 = 0;
+        var experts: u64 = 0;
+        for (file.tensors.items) |tensor| {
+            if (tensorStaysOnHost(tensor.name)) continue;
+            weights += tensor.sizeBytes();
+            if (routedExpertLayer(tensor.name, config.n_layers) != null) experts += tensor.sizeBytes();
+        }
+        const layers = @min(config.n_layers, named orelse RocmWeightPlacement.hostExpertLayers(weights, experts, config.n_layers, rocm_budget));
+        const mib = expertCacheMib();
+        if (cache and named == null and mib != 0 and (layers > 0 or mib != null)) if (ExpertPool.sliceBytes(file, config)) |slices| {
+            // Only the head's 4-bit pre-pass (ForwardCuda.initLmQ4) spares the
+            // 8-bit one from being read whole for every token.
+            const head = file.findTensor("output.weight");
+            const tables = if (head) |t| t.type_ == .q8_0 and config.hidden_dim % 32 == 0 and config.hidden_dim <= 2048 and !std.mem.eql(u8, host_io.getenv("ZINC_LM_Q4") orelse "1", "0") else false;
+            const table_bytes = if (tables) head.?.sizeBytes() + file.findTensor("token_embd.weight").?.sizeBytes() else 0;
+            if (hostMemoryFits(experts + table_bytes)) {
+                placement.host_expert_start = 0;
+                placement.trunk_layers = config.n_layers;
+                placement.expert_cache_bytes = RocmWeightPlacement.expert_cache_min_slots * (slices[0] + slices[1] + slices[2]);
+                placement.host_tables = tables;
+                return placement;
+            }
+        };
+        if (layers > 0) {
+            placement.host_expert_start = config.n_layers - layers;
+            placement.trunk_layers = config.n_layers;
+        }
+    }
+    return placement;
+}
+
+/// Whether `name` is a routed-expert tensor the placement keeps in pinned host
+/// memory. A NextN block's experts are past the trunk and are not moved.
+fn expertOnHost(name: []const u8, placement: RocmWeightPlacement) bool {
+    const start = placement.host_expert_start orelse return false;
+    return (routedExpertLayer(name, placement.trunk_layers) orelse return false) >= start;
 }
 
 fn residentWeightBytes(tensors: []const gguf.TensorInfo, placement: RocmWeightPlacement, use_arena: bool) !u64 {
-    var bytes: u64 = 0;
+    var bytes: u64 = placement.expert_cache_bytes;
     for (tensors) |tensor| {
-        if (placement.inputEmbeddingOnHost(tensor.name) or placement.omitNextnTensor(tensor.name) or tensorStaysOnHost(tensor.name)) continue;
+        if (placement.inputEmbeddingOnHost(tensor.name) or placement.omitNextnTensor(tensor.name) or tensorStaysOnHost(tensor.name) or expertOnHost(tensor.name, placement) or placement.tableOnHost(tensor.name)) continue;
         if (use_arena) bytes = try std.math.add(u64, bytes, (weight_alignment - bytes % weight_alignment) % weight_alignment);
         bytes = try std.math.add(u64, bytes, tensor.sizeBytes());
     }
     return bytes;
+}
+
+test "host experts leave the resident weight count, a NextN block's stay" {
+    const tensors = [_]gguf.TensorInfo{
+        .{ .name = "blk.0.ffn_up_exps.weight", .n_dims = 1, .dims = .{ 4, 1, 1, 1 }, .type_ = .f32, .offset = 0 },
+        .{ .name = "blk.1.ffn_up_exps.weight", .n_dims = 1, .dims = .{ 8, 1, 1, 1 }, .type_ = .f32, .offset = 32 },
+        .{ .name = "blk.1.ffn_up_shexp.weight", .n_dims = 1, .dims = .{ 1, 1, 1, 1 }, .type_ = .f32, .offset = 64 },
+        .{ .name = "blk.2.ffn_up_exps.weight", .n_dims = 1, .dims = .{ 2, 1, 1, 1 }, .type_ = .f32, .offset = 96 },
+    };
+    try std.testing.expectEqual(@as(u64, 60), try residentWeightBytes(&tensors, .{}, false));
+    try std.testing.expectEqual(@as(u64, 28), try residentWeightBytes(&tensors, .{ .host_expert_start = 1, .trunk_layers = 2 }, false));
+    try std.testing.expectEqual(@as(u64, 112), try residentWeightBytes(&tensors, .{ .host_expert_start = 0, .trunk_layers = 2, .expert_cache_bytes = 100, .host_tables = true }, false));
 }
 
 test "reduced-memory arena aligns resident tensors and excludes host weights" {
@@ -539,7 +813,7 @@ pub fn inspectModel(path: []const u8, allocator: std.mem.Allocator, rocm_budget:
 
     var config = try inspectParsedConfig(&gf, false);
     try requireLevelZeroArchitecture(config);
-    const placement = modelPlacement(&gf, config, stat.size, rocm_budget);
+    const placement = modelPlacement(&gf, config, stat.size, rocm_budget, true);
     if (placement.omitted_nextn_layer != null) config.n_nextn_layers = 0;
     return .{
         .config = config,
