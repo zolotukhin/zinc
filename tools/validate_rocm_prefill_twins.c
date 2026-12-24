@@ -22,7 +22,10 @@
 //   qwen4_ple_conv: the residual streams and the history they leave;
 // - qwen4_hc_combine_norm with its values kept in registers (f16_out bit 2)
 //   against the form that reads them back: the residual streams, the norm in
-//   F32 or F16, and 1/rms.
+//   F32 or F16, and 1/rms;
+// - the routed experts' down projection and its combine in parts by output row,
+//   each projection beside the combine of the part before, as the engine
+//   launches them (moeDownCombineParts), against one launch of each.
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -38,6 +41,9 @@ typedef struct { unsigned d_inner, dt_rank, head_v_dim, d_state, flags, n_tok; }
 typedef struct { unsigned T, n_used, n_experts, routing_stride, max_pos; } OrderPush;
 typedef struct { unsigned n, hc, T, kern, dil; float eps; unsigned w_f16; } PlePush;
 typedef struct { unsigned n, hc, rank, stride; float eps; unsigned f16_out; } HcPush;
+
+typedef struct { unsigned K, T; } QuantPush;
+typedef struct { unsigned M, K, T, base, expert_stride, dst_tok_stride, route_stride; } GroupedPush;
 
 static CudaCtx *ctx;
 static char *src;
@@ -366,6 +372,80 @@ static void hc_norm(unsigned T, unsigned f16_out) {
     free(res); free(out); free(lo); free(w); free(zero); free(a); free(b);
 }
 
+static CudaBuf *view(CudaBuf *b, size_t offset, size_t n) {
+    CudaBuf *v = cuda_alias_buffer(b, offset, n);
+    if (!v) fail("buffer view");
+    return v;
+}
+static void down_parts(unsigned T, unsigned R, unsigned parts) {
+    const unsigned E = 32, N = 2048, K = 512, used = 8, rs = 2 * used, P = T * used, max_pos = P + R * E, tiles = max_pos / R;
+    const unsigned row_bytes = K / 256 * 144, slice = N * row_bytes;
+    CudaPipe *quant = pipeline("quantize_act_q8_0"), *sum = pipeline("moe_combine_shared_batched");
+    CudaPipe *order = pipeline(R == 16 ? "build_expert_order_padded_16" : "build_expert_order_padded");
+    CudaPipe *gemm = pipeline(R == 16 ? "gemm_q4k_experts_grouped_i8_t16_direct_v2" : "gemm_q4k_experts_grouped_i8_direct_v2");
+    // Q4_K weights: any 4-bit values and 6-bit scales, with two small F16 scales a block.
+    uint32_t *w = allocate((size_t)E * slice);
+    for (size_t i = 0; i < (size_t)E * slice / 4; i++) w[i] = next() ^ next() << 16;
+    for (size_t i = 0; i < (size_t)E * slice / 4; i += 36) w[i] = (0x0c00u + next() % 0x800u) | (0x0c00u + next() % 0x800u) << 16;
+    const size_t x_bytes = (size_t)P * K * 4, h_bytes = (size_t)T * N * 4, d_bytes = (size_t)P * N * 4;
+    float *x = allocate(x_bytes), *s = allocate(h_bytes), *c = allocate((size_t)T * 4), *h = allocate(h_bytes), *got = allocate(h_bytes);
+    for (size_t i = 0; i < (size_t)P * K; i++) x[i] = random_value() * (i % 19u == 0u ? 2.0f : 0.2f);
+    for (size_t i = 0; i < (size_t)T * N; i++) { s[i] = random_value(); h[i] = random_value() * 4.0f; }
+    uint32_t *table = allocate((size_t)T * rs * 4);
+    for (unsigned t = 0; t < T; t++) {
+        c[t] = random_value() * 6.0f;
+        const unsigned first = next(), step = 1u + 2u * (next() % 8u); // distinct experts a token, some likelier
+        for (unsigned j = 0; j < used; j++) {
+            const float share = (float)(next() & 0xffff) / 65536.0f;
+            table[t * rs + j] = t % 3u ? (first + j * step) % E : (first + j) % 12u;
+            memcpy(&table[t * rs + used + j], &share, 4);
+        }
+    }
+    CudaBuf *wb = upload(w, (size_t)E * slice), *xb = upload(x, x_bytes), *tb = upload(table, (size_t)T * rs * 4);
+    CudaBuf *sb = upload(s, h_bytes), *cb = upload(c, (size_t)T * 4), *whole = upload(h, h_bytes), *split = upload(h, h_bytes);
+    CudaBuf *qb = cuda_create_buffer(ctx, (size_t)P * K / 128 * 144), *ob = cuda_create_buffer(ctx, (size_t)max_pos * 4);
+    CudaBuf *eb = cuda_create_buffer(ctx, (size_t)tiles * 4), *db = cuda_create_buffer(ctx, d_bytes);
+    if (!qb || !ob || !eb || !db) fail("device allocation");
+    const QuantPush qp = {K, P};
+    const OrderPush op = {T, used, E, rs, max_pos};
+    run(quant, (K + 255) / 256, P, 256, (CudaBuf *[]){xb, qb}, 2, &qp, sizeof qp);
+    run(order, 1, 1, 256, (CudaBuf *[]){tb, ob, eb}, 3, &op, sizeof op);
+    for (unsigned pass = 0; pass < 2; pass++) {
+        const unsigned n = pass ? parts : 1, rows = N / n;
+        const size_t region = (size_t)P * rows * 4;
+        CudaCmd *cmd = cuda_begin_command(ctx);
+        if (!cmd) fail("command begin");
+        for (unsigned r = 0; r < n; r++) {
+            const size_t at = (size_t)r * rows * 4;
+            CudaBuf *d = view(db, r * region, region), *hv = view(pass ? split : whole, at, h_bytes - at), *sv = view(sb, at, h_bytes - at);
+            const GroupedPush gp = {rows, K, P, r * rows * row_bytes, slice, used * rows, used};
+            const CombinePush cp = {rows, used, rows, N, used * rows, rs, N, 0};
+            const uint32_t gg[] = {rows / 128, tiles, 1}, gb[] = {256, 1, 1}, cg[] = {(rows + 255) / 256, T, 1}, cl[] = {64, 1, 1};
+            (r ? rocm_dispatch_unordered : cuda_dispatch)(cmd, gemm, gg, gb, (CudaBuf *[]){wb, qb, ob, eb, d}, 5, &gp, sizeof gp, 0);
+            cuda_dispatch(cmd, sum, cg, cl, (CudaBuf *[]){hv, d, tb, sv, cb}, 5, &cp, sizeof cp, 0);
+            cuda_free_buffer(d); cuda_free_buffer(hv); cuda_free_buffer(sv);
+        }
+        cuda_commit_and_wait(cmd);
+        if (cuda_execution_failed(ctx)) fail("kernel launch");
+    }
+    download(whole, x, h_bytes);
+    download(split, got, h_bytes);
+    size_t moved = 0;
+    for (size_t i = 0; i < (size_t)T * N; i++) {
+        if (!isfinite(x[i])) fail("the down projection's test data overflows");
+        moved += x[i] != h[i];
+    }
+    if (moved < (size_t)T * N / 10 * 9) fail("the down projection and combine wrote too little");
+    char what[96];
+    snprintf(what, sizeof what, "routed down and combine in %u parts, T=%u, tiles of %u routes", parts, T, R);
+    same_bytes(what, x, got, h_bytes);
+    printf("PASS %s\n", what);
+    cases++;
+    cuda_free_buffer(wb); cuda_free_buffer(xb); cuda_free_buffer(tb); cuda_free_buffer(sb); cuda_free_buffer(cb);
+    cuda_free_buffer(whole); cuda_free_buffer(split); cuda_free_buffer(qb); cuda_free_buffer(ob); cuda_free_buffer(eb); cuda_free_buffer(db);
+    free(w); free(x); free(s); free(c); free(h); free(got); free(table);
+}
+
 int main(void) {
     src = source();
     ctx = cuda_init(0);
@@ -391,6 +471,10 @@ int main(void) {
     ple(300, 3, 65, 2, 1);
     ple(300, 3, 33, 5, 0);
     for (unsigned f = 0; f < 4; f++) hc_norm(f == 3 ? 2048u : 61u, f);
+    down_parts(2048, 64, 4); // a full chunk as the engine splits it
+    down_parts(1100, 64, 4);
+    down_parts(300, 64, 16);
+    down_parts(61, 16, 2);
     printf("PASS %u prefill twin cases; every output matches the launches it replaces byte for byte\n", cases);
     return 0;
 }

@@ -504,7 +504,7 @@ const AddPush = extern struct { N: u32 };
 const CopyPush = extern struct { N: u32, src_offset: u32 = 0, dst_offset: u32 = 0 };
 const ConcatRowsPush = extern struct { N: u32, T: u32 };
 const ConvBatchPush = extern struct { conv_channels: u32, d_conv: u32, kernel_is_f16: u32, n_tok: u32, state_offset: u32 };
-const ConvPrepareParPush = extern struct { conv: ConvBatchPush, dt_rank: u32, d_state: u32, n_group: u32, ssm_a_is_f16: u32, dt_bias_is_f16: u32 };
+const ConvPrepareParPush = extern struct { conv: ConvBatchPush, dt_rank: u32, d_state: u32, n_group: u32, ssm_a_is_f16: u32, dt_bias_is_f16: u32, qk_pairs: u32 };
 const GatedNormBatchPush = extern struct { d_inner: u32, dt_rank: u32, head_v_dim: u32, d_state: u32, flags: u32, n_tok: u32 };
 // Effort 26 T0: batched attention-inner twins (grid.y = T).
 const DeintBatchPush = extern struct { head_dim: u32, n_head: u32, T: u32 };
@@ -900,6 +900,7 @@ const Pipelines = struct {
     swiglu_f16: CudaPipeline, // swiglu writing the F16 input of a half GEMM
     ssm_delta_net_regs: [3]CudaPipeline, // register-state prefill scan, 1/2/4 lanes per column
     ssm_delta_net_dpp: CudaPipeline, // the regs2 scan without LDS (DPP row broadcasts; ROCm)
+    ssm_delta_net_sgpr: CudaPipeline, // the dpp scan, bit for bit, with q and k in scalar registers (ROCm)
     ssm_delta_net_col_regs: CudaPipeline, // col_warp's fast scan, bit for bit, in two lanes' registers (ROCm)
     ssm_conv1d_batched_par: CudaPipeline, // token-parallel prefill conv (Qwen4)
     ssm_conv1d_state_tail: CudaPipeline, // ring update after the parallel conv
@@ -2782,6 +2783,7 @@ pub const ForwardCuda = struct {
         };
         pipes.ssm_conv1d_batched_par = try init_guard.createPipeline(src.ptr, "ssm_conv1d_batched_par");
         pipes.ssm_delta_net_dpp = try init_guard.createPipeline(src.ptr, "ssm_delta_net_dpp");
+        pipes.ssm_delta_net_sgpr = try init_guard.createPipeline(src.ptr, "ssm_delta_net_sgpr");
         pipes.ssm_delta_net_col_regs = try init_guard.createPipeline(src.ptr, "ssm_delta_net_col_regs");
         pipes.ssm_conv1d_state_tail = try init_guard.createPipeline(src.ptr, "ssm_conv1d_state_tail");
         pipes.bf16_to_f16 = try init_guard.createPipeline(src.ptr, "bf16_to_f16");
@@ -6940,6 +6942,19 @@ pub const ForwardCuda = struct {
         } else cmd.dispatch(pipe, .{ heads, 8, 1 }, .{ 32, 1, 1 }, bufs, push, @sizeOf(DeltaNetColWarpPush), 0);
     }
 
+    /// Whether a chunk of `tokens` rows takes ssm_delta_net_sgpr: Qwen4's scan
+    /// at Qwen4's layout, on a card with a workgroup processor for every head.
+    /// Two heads on one would push each other's rows out of its scalar cache,
+    /// so smaller cards keep ssm_delta_net_dpp, as do chunks too short to gain.
+    /// ZINC_SSM_SGPR=0 keeps it for all, and choosing another scan by
+    /// ZINC_SSM_REGS or ZINC_SSM_DPP still works.
+    fn takesSgprScan(self: *const ForwardCuda, tokens: u32) bool {
+        const d = self.d;
+        return is_rocm and self.q4 != null and tokens >= 32 and self.wgp_count >= d.dt_rank and
+            d.dt_rank == 32 and d.n_group == 16 and d.d_state == 128 and d.head_v_dim == 128 and
+            envU32("ZINC_SSM_REGS", 2) == 2 and envFlag("ZINC_SSM_DPP", true) and envFlag("ZINC_SSM_SGPR", true);
+    }
+
     /// Token-major SSM (gated delta-net) block: pre-norm + qkv/z/alpha/beta + out
     /// projections via batched GEMM; conv1d in ONE batched launch (circular state
     /// advances internally); the delta-net scan in ONE launch (`n_tok=T`,
@@ -7055,6 +7070,7 @@ pub const ForwardCuda = struct {
         const conv_prep = conv_par and !fused and !self.capture_spec_state and use_preprocessed and
             d.d_state == 128 and d.d_conv == 4 and d.conv_channels == 2 * d.n_group * d.d_state + d.d_inner and
             d.d_inner % 128 == 0 and envFlag("ZINC_SSM_CONV_PREP", true);
+        const sgpr_scan = conv_prep and use_col_warp and self.takesSgprScan(T);
         if (fused) {
             const fp = SsmDecodeFusedPush{
                 .conv_channels = d.conv_channels,
@@ -7111,6 +7127,7 @@ pub const ForwardCuda = struct {
                     .n_group = d.n_group,
                     .ssm_a_is_f16 = boolU32(wa.info.type_ == .f16),
                     .dt_bias_is_f16 = boolU32(wdt.info.type_ == .f16),
+                    .qk_pairs = boolU32(sgpr_scan),
                 };
                 cmd.dispatch(&self.pipes.ssm_conv1d_prepare_par, .{ d.conv_channels / 128, ceilDiv(T, 8), 1 }, .{ 128, 1, 1 }, &.{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &b.conv_out, &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer }, &cp, @sizeOf(ConvPrepareParPush), 0);
             } else {
@@ -7214,6 +7231,8 @@ pub const ForwardCuda = struct {
             if (self.capture_spec_state) {
                 const bufs = [_]*const CudaBuffer{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out } ++ specHistoryRows(&self.mtp.?.recurrent_rows, L);
                 cmd.dispatch(&self.pipes.ssm_delta_net_col_warp_history, .{ d.dt_rank, ceilDiv(d.head_v_dim, 4), 1 }, .{ 32, 4, 1 }, &bufs, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
+            } else if (sgpr_scan) {
+                cmd.dispatch(&self.pipes.ssm_delta_net_sgpr, .{ d.dt_rank, 1, 1 }, .{ 128, 1, 1 }, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
             } else if (is_rocm and regs_lpc == 2 and d.d_state == 128 and d.head_v_dim == 128 and envFlag("ZINC_SSM_DPP", true)) {
                 // regs2's arithmetic with DPP broadcasts in place of LDS
                 // staging, whose bandwidth bounded it. ZINC_SSM_DPP=0 keeps regs2.
@@ -8012,6 +8031,12 @@ pub const ForwardCuda = struct {
             const sg = SwigluPush{ .N = T * n_used * ef };
             cmd.dispatch(&self.pipes.swiglu, .{ ceilDiv(T * n_used * ef, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.gate_e, &b.up_e, &b.swiglu_e }, &sg, @sizeOf(SwigluPush), 0);
         }
+        // On ROCm (where it is measured) the shared expert's gated add also makes
+        // the routed experts' weighted combine, in the same pass
+        // (moe_combine_shared_batched, the same arithmetic); nothing between
+        // the down projection and there reads hidden or writes down_e.
+        // ZINC_MOE_COMBINE_FUSED=0 keeps the two launches.
+        const routed_in_shared = is_rocm and !is_level_zero and d.n_embd % 4 == 0 and envFlag("ZINC_MOE_COMBINE_FUSED", true);
         // The rest of the shared expert reads nothing of the routed ones: its
         // SwiGLU and gate scalar go beside the launches above, and the routed
         // SwiGLU below beside its down GEMM, which waits for all of them.
@@ -8028,6 +8053,13 @@ pub const ForwardCuda = struct {
                 dispatchBeside(&cmd, overlap, &self.pipes.swiglu_quantize_act_q8, .{ ceilDiv(ef, 256), Pd, 1 }, .{ 256, 1, 1 }, &.{ &b.gate_e, &b.up_e, &b.act_q8 }, &qp, @sizeOf(QuantActPush), 0)
             else
                 dispatchBeside(&cmd, overlap, &self.pipes.quantize_act_q8, .{ ceilDiv(ef, 256), Pd, 1 }, .{ 256, 1, 1 }, &.{ &b.swiglu_e, &b.act_q8 }, &qp, @sizeOf(QuantActPush), 0);
+            const parts = if (overlap and routed_in_shared and !rocm_down_m32) moeDownParts(T, n_used, d.n_embd) else 1;
+            if (parts > 1) {
+                try self.moeDownCombineParts(&cmd, dpipe, wde, T, b, parts, max_tiles_d);
+                self.blockOutputPrefill(&cmd, T, b);
+                self.submit(cmd);
+                return;
+            }
             const pd = GroupedI8Push{ .M = d.n_embd, .K = ef, .T = Pd, .base = 0, .expert_stride = down_slice, .dst_tok_stride = n_used * d.n_embd, .route_stride = n_used };
             const down_rows: u32 = if (rocm_down_m32) 32 else 128;
             const down_threads: u32 = if (rocm_down_m32) 64 else 256;
@@ -8043,11 +8075,6 @@ pub const ForwardCuda = struct {
             cmd.dispatch(down_pipe, .{ n_used * d.n_embd, T, 1 }, .{ 64, 1, 1 }, &.{ &wde.gpu_buffer, &b.swiglu_e, &b.down_e, &b.router_table_e }, &pd, @sizeOf(ExpertsBatchPush), 0);
         }
         // Weighted combine of each token's n_used routed-down slices → hidden +=.
-        // On ROCm (where it is measured) the shared expert's gated add does it
-        // in the same pass (moe_combine_shared_batched, the same arithmetic);
-        // nothing between here and there reads hidden or writes down_e.
-        // ZINC_MOE_COMBINE_FUSED=0 keeps the two launches.
-        const routed_in_shared = is_rocm and !is_level_zero and d.n_embd % 4 == 0 and envFlag("ZINC_MOE_COMBINE_FUSED", true);
         if (!routed_in_shared) {
             self.zeroHiddenIfUnset(&cmd, T, b);
             const ma = MoeAccBatchPush{ .N = d.n_embd, .n_used = n_used, .src_stride = d.n_embd, .a_tok_stride = d.n_embd, .b_tok_stride = n_used * d.n_embd, .routing_stride = rt_stride };
@@ -8059,6 +8086,36 @@ pub const ForwardCuda = struct {
             self.moeSharedDown(&cmd, L, T, b, false);
         }
         self.moeSharedCombine(cmd, T, b, routed_in_shared);
+    }
+
+    /// A prompt chunk's routed down projection and the combine that reads it,
+    /// in `parts` by output row (moeDownParts). Each projection writes its own
+    /// region of down_e, and all but the first run beside the combine of the
+    /// part before, which waits for that part and nothing later. A row's
+    /// arithmetic does not depend on its part. The shared expert's output and
+    /// gate scalar must be recorded before.
+    fn moeDownCombineParts(self: *ForwardCuda, cmd: *command.CudaCommand, dpipe: *const CudaPipeline, wde: *const LoadedTensor, T: u32, b: *BatchScratch, parts: u32, tiles: u32) !void {
+        const d = self.d;
+        const n_used = d.n_experts_used;
+        const rows = d.n_embd / parts;
+        const region = @as(usize, T) * n_used * rows * @sizeOf(f32);
+        // hidden_unzeroed: the up mix left `hidden` to this combine.
+        const a_zero = @intFromBool(self.hidden_unzeroed);
+        self.hidden_unzeroed = false;
+        for (0..parts) |part| {
+            const first = @as(u32, @intCast(part)) * rows;
+            const at = @as(usize, first) * @sizeOf(f32);
+            var down = try buffer.aliasBuffer(&b.down_e, part * region, region);
+            defer buffer.freeBuffer(&down);
+            var hidden = try buffer.aliasBuffer(&b.hidden, at, b.hidden.size - at);
+            defer buffer.freeBuffer(&hidden);
+            var shared = try buffer.aliasBuffer(&b.o, at, b.o.size - at);
+            defer buffer.freeBuffer(&shared);
+            const pd = GroupedI8Push{ .M = rows, .K = d.n_ff, .T = n_used * T, .base = expertSliceBytes(wde.info.type_, first, d.n_ff), .expert_stride = expertSliceBytes(wde.info.type_, d.n_embd, d.n_ff), .dst_tok_stride = n_used * rows, .route_stride = n_used };
+            dispatchBeside(cmd, part > 0, dpipe, .{ rows / 128, tiles, 1 }, .{ 256, 1, 1 }, &.{ &wde.gpu_buffer, &b.act_q8, &b.padded_order, &b.tile_expert, &down }, &pd, @sizeOf(GroupedI8Push), 0);
+            const cp = MoeCombinePush{ .N = rows, .n_used = n_used, .src_stride = rows, .a_tok_stride = d.n_embd, .b_tok_stride = n_used * rows, .routing_stride = 2 * n_used, .s_tok_stride = d.n_embd, .a_zero = a_zero };
+            cmd.dispatch(&self.pipes.moe_combine_shared_batched, .{ ceilDiv(rows, 256), T, 1 }, .{ 64, 1, 1 }, &.{ &hidden, &down, &b.router_table_e, &shared, &b.gate_scalar_e }, &cp, @sizeOf(MoeCombinePush), 0);
+        }
     }
 
     /// Whether a prompt chunk's MoE block launches its shared expert first
@@ -12862,6 +12919,44 @@ fn dispatchBeside(cmd: *command.CudaCommand, beside: bool, pipe: *const CudaPipe
         if (beside) return cmd.dispatchUnordered(pipe, grid, block, bufs, push, push_size, shared_bytes);
     }
     cmd.dispatch(pipe, grid, block, bufs, push, push_size, shared_bytes);
+}
+
+/// In how many parts by output row a prompt chunk's routed down projection and
+/// its combine run (moeDownCombineParts). For 2,048 Qwen4 tokens the projection
+/// writes 128 MiB, which the combine reads back from memory. In four parts it
+/// finds each in the R9700's 64 MiB last-level cache, and runs beside the next
+/// part's projection. ZINC_MOE_DOWN_PARTS sets the number; 1 keeps one launch
+/// each.
+fn moeDownParts(T: u32, n_used: u32, n_embd: u32) u32 {
+    return wholeTileParts(envU32("ZINC_MOE_DOWN_PARTS", partsOfAtMost32MiB(@as(u64, T) * n_used * n_embd * @sizeOf(f32))), n_embd);
+}
+
+/// Four parts, or the two or one that suffice for parts of up to 32 MiB: more
+/// launches than that cost time instead of saving it.
+fn partsOfAtMost32MiB(bytes: u64) u32 {
+    const mib = 1024 * 1024;
+    return if (bytes > 64 * mib) 4 else if (bytes > 32 * mib) 2 else 1;
+}
+
+/// `parts` when that divides `rows` into whole 128-row tiles, else 1.
+fn wholeTileParts(parts: u32, rows: u32) u32 {
+    return if (parts > 0 and rows % 128 == 0 and rows / 128 % parts == 0) parts else 1;
+}
+
+test "a down projection is only split into whole tiles" {
+    try std.testing.expectEqual(@as(u32, 4), wholeTileParts(4, 2048));
+    try std.testing.expectEqual(@as(u32, 1), wholeTileParts(3, 2048));
+    try std.testing.expectEqual(@as(u32, 1), wholeTileParts(0, 2048));
+    try std.testing.expectEqual(@as(u32, 1), wholeTileParts(4, 2560 + 64));
+    try std.testing.expectEqual(@as(u32, 1), wholeTileParts(32, 2048));
+}
+
+test "a chunk's down projection is split by the size of its output" {
+    const per_token = 8 * 2048 * @sizeOf(f32); // Qwen4: eight experts a token
+    try std.testing.expectEqual(@as(u32, 4), partsOfAtMost32MiB(2048 * per_token));
+    try std.testing.expectEqual(@as(u32, 4), partsOfAtMost32MiB(1025 * per_token));
+    try std.testing.expectEqual(@as(u32, 2), partsOfAtMost32MiB(1024 * per_token));
+    try std.testing.expectEqual(@as(u32, 1), partsOfAtMost32MiB(512 * per_token));
 }
 
 /// The routed experts' padded order finds each expert's first tile with a
