@@ -3405,6 +3405,27 @@ __device__ __forceinline__ float zinc_ssm_gdn_gate(float z, unsigned flags) {
 // previous one stored. The arithmetic is unchanged, value for value.
 __device__ __forceinline__ unsigned zinc_ssm_vec_stride(unsigned n_group) { return 3u * n_group * 128u + 2u * n_group; }
 
+// Store a thread's 64 values of the recurrent state.
+template <bool NT>
+__device__ __forceinline__ void zinc_ssm_put_state(const float (&s)[64], float* to) {
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
+    if constexpr (NT) {
+        // Non-temporal: the state is next read a token later, long after the
+        // caches have turned over, so its lines need not stay there dirty.
+        // Scalar stores, which the compiler merges into the same sixteen
+        // b128 stores (th:TH_STORE_NT) without a vector's extra registers.
+        // NVRTC has no __builtin_nontemporal_store, and the Intel route keeps
+        // the plain stores below.
+#pragma unroll
+        for (unsigned r = 0; r < 64u; ++r) __builtin_nontemporal_store(s[r], to + r);
+        return;
+    }
+#endif
+#pragma unroll
+    for (unsigned r = 0; r < 64u; r += 4u)
+        *(float4*)(to + r) = make_float4(s[r], s[r + 1u], s[r + 2u], s[r + 3u]);
+}
+
 template <int MODE, bool PF = false, bool NT = false, bool SIG = false, bool WAIT = false>
 __device__ __forceinline__ void ssm_decode_fused_impl(
     const float* __restrict__ current_input, const unsigned char* __restrict__ conv_kernel,
@@ -3464,17 +3485,6 @@ __device__ __forceinline__ void ssm_decode_fused_impl(
         const float4 v4 = *(const float4*)(srow + r);
         s[r] = v4.x; s[r + 1u] = v4.y; s[r + 2u] = v4.z; s[r + 3u] = v4.w;
     }
-#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
-    // WAIT: launched early beside the launch that writes this step's inputs
-    // (current_input, alpha, beta, z): everything above (the state, the conv
-    // taps and ring, the per-head constants) is this block's own, so it loads
-    // while that launch runs; the inputs are read only after its blocks have
-    // counted themselves done (zinc_chain_wait). The same values either way.
-    if constexpr (WAIT) {
-        zinc_chain_wait(chain, wait_target);
-        if constexpr (PF) ci_next = current_input[ch];
-    }
-#endif
     if (MODE == 2 && n_replay != 0u) {
         // ssm_state_rollback's replay of the previous verify's first n_replay
         // tokens from the state before it, value for value, then that state
@@ -3495,11 +3505,21 @@ __device__ __forceinline__ void ssm_decode_fused_impl(
                 s[r + 3u] = fmaf(gg, s[r + 3u], k4.w * d);
             }
         }
-#pragma unroll
-        for (unsigned r = 0; r < RPL; r += 4u)
-            *(float4*)(srow + r) = make_float4(s[r], s[r + 1u], s[r + 2u], s[r + 3u]);
+        zinc_ssm_put_state<NT>(s, srow);
         __syncthreads();
     }
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
+    // WAIT: launched early beside the launch that writes this step's inputs
+    // (current_input, alpha, beta, z): everything above (the state and its
+    // replay, the conv taps and ring, the per-head constants) is this block's
+    // own, so it runs while that launch does; the inputs are read only after
+    // its blocks have counted themselves done (zinc_chain_wait). The same
+    // values either way.
+    if constexpr (WAIT) {
+        zinc_chain_wait(chain, wait_target);
+        if constexpr (PF) ci_next = current_input[ch];
+    }
+#endif
 
     for (unsigned tok = 0; tok < pc.n_tok; ++tok) {
         // ssm_conv1d_prepare: convolution + SiLU of this thread's channel.
@@ -3668,23 +3688,7 @@ __device__ __forceinline__ void ssm_decode_fused_impl(
     // while this block stores the state (zinc_chain_signal).
     if constexpr (SIG) zinc_chain_signal(chain);
 #endif
-    float* const sout = MODE == 2 ? state_out + (srow - state) : srow;
-#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
-    if constexpr (NT) {
-        // Non-temporal: the state is next read a token later, long after the
-        // caches have turned over, so its lines need not stay there dirty.
-        // Scalar stores, which the compiler merges into the same sixteen
-        // b128 stores (th:TH_STORE_NT) without a vector's extra registers.
-        // NVRTC has no __builtin_nontemporal_store, and the Intel route keeps
-        // the plain stores below.
-#pragma unroll
-        for (unsigned r = 0; r < RPL; ++r) __builtin_nontemporal_store(s[r], sout + r);
-        return;
-    }
-#endif
-#pragma unroll
-    for (unsigned r = 0; r < RPL; r += 4u)
-        *(float4*)(sout + r) = make_float4(s[r], s[r + 1u], s[r + 2u], s[r + 3u]);
+    zinc_ssm_put_state<NT>(s, MODE == 2 ? state_out + (srow - state) : srow);
 }
 
 extern "C" __global__ __launch_bounds__(512) void ssm_decode_fused(
@@ -3896,6 +3900,36 @@ extern "C" __global__ __launch_bounds__(512) void ssm_decode_fused_pp_replay(
         ssm_decode_fused_impl<2>(current_input, conv_kernel, conv_state, dt_bias, alpha, beta, ssm_a, state, z,
                                  norm_weight, out, conv_hist, nullptr, rp.base, state_out, vec, rp.n_replay);
 }
+
+// ssm_decode_fused_pp_replay (n_replay 0: ssm_decode_fused_pp) launched early
+// beside the verify's input projections, whose blocks count themselves done:
+// each block loads its state and replays the rejection while they run, waits
+// for `target`, and counts itself done once its rows of `out` are written, so
+// the out projection launched early beside it can start while it stores the
+// state, with non-temporal stores (ssm_decode_fused_nt). The same values.
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
+struct SsmPpChainPush { SsmDecodeFusedPush base; unsigned n_replay, target; };
+#define ZINC_SSM_PP_CHAIN(NAME, NT) \
+    extern "C" __global__ __launch_bounds__(512) void NAME( \
+        const float* __restrict__ current_input, const unsigned char* __restrict__ conv_kernel, float* __restrict__ conv_state, \
+        const unsigned char* __restrict__ dt_bias, const float* __restrict__ alpha, const float* __restrict__ beta, \
+        const unsigned char* __restrict__ ssm_a, float* __restrict__ state, const float* __restrict__ z, \
+        const float* __restrict__ norm_weight, float* __restrict__ out, float* state_out, float* vec, float* conv_hist0, \
+        float* conv_hist1, float* conv_hist2, float* conv_hist3, float* conv_hist4, float* conv_hist5, float* conv_hist6, \
+        unsigned* chain, SsmPpChainPush pc) \
+    { \
+        float* const conv_hist[7] = {conv_hist0, conv_hist1, conv_hist2, conv_hist3, conv_hist4, conv_hist5, conv_hist6}; \
+        ssm_decode_fused_impl<2, true, NT, true, true>(current_input, conv_kernel, conv_state, dt_bias, alpha, beta, ssm_a, state, z, \
+                                                       norm_weight, out, conv_hist, nullptr, pc.base, state_out, vec, pc.n_replay, \
+                                                       chain, pc.target); \
+    }
+ZINC_SSM_PP_CHAIN(ssm_decode_fused_pp_chain, true)
+ZINC_SSM_PP_CHAIN(ssm_decode_fused_pp_chain_t, false)
+#undef ZINC_SSM_PP_CHAIN
+#elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
+extern "C" __global__ void ssm_decode_fused_pp_chain() {}
+extern "C" __global__ void ssm_decode_fused_pp_chain_t() {}
+#endif
 
 // The recurrent state after the first n_tok tokens of an ssm_decode_fused_pp
 // launch, from the state before it (src) and the vectors it kept: token by
