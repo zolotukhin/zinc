@@ -109,6 +109,13 @@ Pass `-Dbun-tests=false` to run only the Zig tests:
 ./scripts/zig.sh build test -Doptimize=ReleaseFast -Dbun-tests=false
 ```
 
+A change to shared code can break the Metal build. CI has few Macs, so it checks
+that build's Zig code on Linux, and you can too:
+
+```bash
+./scripts/zig.sh build check-metal
+```
+
 If you changed build logic, Vulkan setup, shaders, or platform support, include the exact build command and platform you validated.
 
 ## Privacy before publishing
