@@ -1910,6 +1910,13 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
     var name_buf: [256]u8 = undefined;
     if (comptime gpu.is_rocm) {
         log.info("ZINC ROCm backend — {s} ({d} CUs)", .{ device.name(&name_buf), device.smCount() });
+        // Before the weights load: they take a while, and no kernel would build.
+        var arch_buf: [64]u8 = undefined;
+        const arch = device.arch(&arch_buf);
+        if (!cuda_device_mod.rocmKernelsBuildFor(arch)) {
+            log.err("The HIP / ROCm build needs an RDNA4 GPU (gfx1200 or gfx1201), and this one is {s}. For other Radeon cards install the Vulkan archive: ZINC_BACKEND=vulkan bash install.sh", .{arch});
+            return error.UnsupportedGpu;
+        }
     } else if (comptime gpu.is_level_zero) {
         log.info("ZINC Level Zero backend (bring-up) — {s} ({d} Xe cores)", .{ device.name(&name_buf), device.smCount() });
     } else {
@@ -4871,7 +4878,12 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
     });
     if (comptime gpu.is_rocm) {
         var arch_buf: [64]u8 = undefined;
-        try printDiagnosticCheck(writer, report, .ok, "Compute target", "{s}; {d} CUs; wave{d}", .{ device.arch(&arch_buf), device.smCount(), device.warpSize() });
+        const arch = device.arch(&arch_buf);
+        if (!cuda_device_mod.rocmKernelsBuildFor(arch)) {
+            try printDiagnosticCheck(writer, report, .fail, "Compute target", "{s}; the HIP / ROCm build needs RDNA4 (gfx1200 or gfx1201): install the Vulkan archive on this GPU", .{arch});
+            return error.DiagnosticsFailed;
+        }
+        try printDiagnosticCheck(writer, report, .ok, "Compute target", "{s}; {d} CUs; wave{d}", .{ arch, device.smCount(), device.warpSize() });
     } else if (comptime gpu.is_level_zero) {
         var arch_buf: [64]u8 = undefined;
         try printDiagnosticCheck(writer, report, .ok, "Compute target", "{s}; {d} Xe cores; sub-group {d}", .{ device.arch(&arch_buf), device.smCount(), device.warpSize() });

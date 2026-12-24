@@ -8,7 +8,8 @@ import { spawnSync } from 'node:child_process';
 const script = readFileSync(join(import.meta.dir, '../scripts/install.sh'), 'utf8');
 const selector = script.match(/^linux_backend\(\) \{[\s\S]*?^\}/m)![0];
 
-function select(vendors: string[]) {
+// targets: the gfx_target_version of each KFD node; 0 is the CPU's.
+function select(vendors: string[], targets: string[] = []) {
   const root = mkdtempSync(join(tmpdir(), 'zinc-gpu-choice-'));
   try {
     vendors.forEach((vendor, index) => {
@@ -16,8 +17,20 @@ function select(vendors: string[]) {
       mkdirSync(device, { recursive: true });
       writeFileSync(join(device, 'vendor'), vendor + '\n');
     });
+    targets.forEach((target, index) => {
+      const node = join(root, 'nodes', String(index));
+      mkdirSync(node, { recursive: true });
+      writeFileSync(
+        join(node, 'properties'),
+        `cpu_cores_count 0\nsimd_count 128\ngfx_target_version ${target}\nvendor_id 4098\n`,
+      );
+    });
     return spawnSync('bash', ['-c', selector + '\nlinux_backend'], {
-      env: { ...process.env, ZINC_DRM_SYSFS_ROOT: root },
+      env: {
+        ...process.env,
+        ZINC_DRM_SYSFS_ROOT: root,
+        ZINC_KFD_SYSFS_ROOT: join(root, 'nodes'),
+      },
       encoding: 'utf8',
     });
   } finally {
@@ -30,6 +43,23 @@ test('Linux installer defaults to HIP on AMD-only machines, including multiple A
     const result = select(vendors);
     expect(result.status).toBe(0);
     expect(result.stdout.trim()).toBe('rocm');
+  }
+});
+
+test('the HIP archive goes only to machines with an RDNA4 GPU, where the kernel names the target', () => {
+  // CPU node, then: R9700; R9700 with an RDNA2 APU; RX 9060 XT.
+  for (const targets of [['0', '120001'], ['0', '120001', '100306'], ['0', '120000'], ['0']]) {
+    const result = select(['0x1002'], targets);
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim()).toBe('rocm');
+    expect(result.stderr).toBe('');
+  }
+  // RX 7900 XTX; Strix Halo; an APU alone; MI300.
+  for (const target of ['110000', '110501', '100306', '90402']) {
+    const result = select(['0x1002'], ['0', target]);
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim()).toBe('vulkan');
+    expect(result.stderr).toContain('RDNA4');
   }
 });
 
