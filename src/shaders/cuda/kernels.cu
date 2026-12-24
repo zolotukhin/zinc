@@ -16467,6 +16467,33 @@ extern "C" __global__ void dequant_q8_0_to_f16(const unsigned char* a, half* Wf1
     Wf16[i] = __float2half(d * (float)qs[within]);
 }
 
+// The same conversion with a block of 32 values a lane: three loads for a
+// block, where the kernel above spends a lane, three byte loads and two 64-bit
+// divisions on every value. Same product, same rounding, so the same bits
+// (tools/validate_rocm_f16_convert.c runs every scale with every value). K is
+// a multiple of 32, so a row's blocks follow the last row's without a gap.
+// grid = ceil(M * K / 8192). ROCm only: a block starts on any even address.
+#ifdef ZINC_ROCM
+extern "C" __global__ void dequant_q8_0_to_f16_blocks(const unsigned char* a, half* Wf16, DequantQ8_0Push pc) {
+    const unsigned b = blockIdx.x * 256u + threadIdx.x;
+    if (b >= (pc.M * pc.K) >> 5) return;
+    const unsigned char* const blk = a + pc.a_offset + (size_t)b * 34u;
+    const float d = zinc_half_to_float(*(const unsigned short*)blk);
+    unsigned q[8];
+    __builtin_memcpy(q, (const unsigned short*)(blk + 2), 32u);
+    half2 v[16];
+    #pragma unroll
+    for (unsigned i = 0; i < 8u; ++i) {
+        const unsigned w = q[i];
+        v[i * 2u] = __floats2half2_rn(d * (float)(signed char)(w & 0xFFu), d * (float)(signed char)((w >> 8) & 0xFFu));
+        v[i * 2u + 1u] = __floats2half2_rn(d * (float)(signed char)((w >> 16) & 0xFFu), d * (float)(signed char)(w >> 24));
+    }
+    __builtin_memcpy((uint4*)Wf16 + (size_t)b * 4u, v, 64u);
+}
+#else
+extern "C" __global__ void dequant_q8_0_to_f16_blocks() {}
+#endif
+
 // ---- dequant_q5k_to_f16 (Effort 29 cycle 16: full-weight Q5_K -> fp16) --------
 // Q5_K analog of dequant_q4k/q6k/q8_0_to_f16: dequant a Q5_K weight W[M,K]
 // (row-major, 256-elem superblocks = 176 BYTES each) to a dense fp16 buffer
@@ -20886,6 +20913,27 @@ extern "C" __global__ void bf16_to_f16(const unsigned short* src, half* dst, Qwe
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < pc.n) dst[i] = __float2half(__uint_as_float((unsigned)src[i] << 16));
 }
+
+// The same with eight values a lane. grid = ceil(n / 2048). ROCm only, as measured.
+#ifdef ZINC_ROCM
+extern "C" __global__ void bf16_to_f16_x8(const unsigned short* src, half* dst, Qwen4CountPush pc) {
+    const unsigned at = (blockIdx.x * blockDim.x + threadIdx.x) * 8u;
+    if (at >= pc.n) return;
+    if (at + 8u > pc.n) { // the end of a count that eight does not divide
+        for (unsigned i = at; i < pc.n; ++i) dst[i] = __float2half(__uint_as_float((unsigned)src[i] << 16));
+        return;
+    }
+    const uint4 w = *(const uint4*)(src + at);
+    const unsigned in[4] = { w.x, w.y, w.z, w.w };
+    half2 v[4];
+    #pragma unroll
+    for (unsigned i = 0; i < 4u; ++i)
+        v[i] = __floats2half2_rn(__uint_as_float(in[i] << 16), __uint_as_float(in[i] & 0xFFFF0000u));
+    __builtin_memcpy((uint4*)(dst + at), v, 16u);
+}
+#else
+extern "C" __global__ void bf16_to_f16_x8() {}
+#endif
 
 // f16_out: the grouped norms also write xn as F16 for the prefill half GEMM.
 // f16_out bit 0: the grouped norms also write xn as F16 (xn16). Bit 1: they
