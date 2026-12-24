@@ -69,9 +69,7 @@ const Kernel = enum {
     inkling_q4_0_q8,
     inkling_q4_shared_input,
     inkling_q4_verify_shared_input,
-    inkling_q4_verify_shared_input8,
     inkling_q4_0_q8_shared4,
-    inkling_q4_0_q8_shared8,
     inkling_q4_0_wmma,
     inkling_q4_0_wmma4,
     build_expert_order_padded,
@@ -542,7 +540,7 @@ pub const ForwardInkling = struct {
     draft_depth: ?DraftDepth = null,
     /// Verify only the leading drafts whose cumulative draft probability
     /// stays at or above this value (ZINC_INKLING_DRAFT_CONFIDENCE; 0 = all).
-    draft_confidence: f32 = 0.5,
+    draft_confidence: f32 = 0.6,
     /// Ordinary steps after proposals the cut emptied, doubling up to this
     /// many while they repeat (ZINC_INKLING_DRAFT_PAUSE; 0 = never pause).
     draft_pause: depth_policy.Pause = .{ .cap = 8 },
@@ -552,9 +550,6 @@ pub const ForwardInkling = struct {
     /// Compute four rows of the verification head per workgroup
     /// (ZINC_INKLING_DSPARK_HEAD); the same rows as inkling_verify_q6_N.
     head_rows: bool = true,
-    /// Read dense weights once for up to eight verification rows instead of
-    /// four (ZINC_INKLING_VERIFY_TILE8); the same rows either way.
-    tile8: bool = true,
     verifying: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, model: *loader.Model, max_ctx: u32) !ForwardInkling {
@@ -741,12 +736,10 @@ pub const ForwardInkling = struct {
             self.grouped_from = std.fmt.parseInt(u32, value, 10) catch return error.InvalidVerificationGrouping;
         self.draft_graph = tuningEnabled("ZINC_INKLING_DSPARK_GRAPH");
         self.head_rows = tuningEnabled("ZINC_INKLING_DSPARK_HEAD");
-        self.tile8 = tuningEnabled("ZINC_INKLING_VERIFY_TILE8");
         var verify = try Verification.init(self.ctx, self.d);
         errdefer verify.deinit();
         var draft = try dspark.Draft.init(self.allocator, self.ctx, host_io.getenv("ZINC_INKLING_DRAFT_MODEL").?, self.max_ctx, self.d.vocab, self.embed, self.output, self.prefill_batch);
         draft.head_rows = self.head_rows;
-        draft.dp4a = tuningEnabled("ZINC_INKLING_DSPARK_DP4A");
         self.draft = draft;
         self.verification = verify;
         self.draft_active = self.draft_active or self.mtpDefaultEnabled();
@@ -1099,9 +1092,8 @@ pub const ForwardInkling = struct {
     fn packedQ4(self: *const ForwardInkling, cmd: *command.CudaCommand, w: Weight, y: *const Buffer, p: Matrix, count: u32, use_wmma: bool) void {
         const s = &self.scratch;
         if (self.verifying and self.verification.?.mode == .grouped) {
-            const eight = p.routes == 0 and self.tile8 and count > 4;
-            const tiles = if (eight) groups(count, 8) else if (p.routes == 0) groups(count, 4) else expertGroups(count, p.routes, self.d.experts, 4);
-            self.dispatch(cmd, if (eight) .inkling_q4_0_q8_shared8 else .inkling_q4_0_q8_shared4, .{ groups(p.rows, 4), tiles, 1 }, &.{
+            const tiles = if (p.routes == 0) groups(count, 4) else expertGroups(count, p.routes, self.d.experts, 4);
+            self.dispatch(cmd, .inkling_q4_0_q8_shared4, .{ groups(p.rows, 4), tiles, 1 }, &.{
                 &w.gpu_buffer, &s.q8, &s.expert_order, &s.expert_groups, y,
             }, MatrixTile{ .rows = p.rows, .cols = p.cols, .count = count, .routes = p.routes, .per_route = p.per_route, .blocked = p.blocked });
             return;
@@ -1184,9 +1176,8 @@ pub const ForwardInkling = struct {
                 &self.scratch.inputs, &self.scratch.q8,
             }, QuantizeInputs{ .cols = params.cols, .tokens = count, .stride = self.prefill_batch * self.d.hidden, .first_input = @intCast(first_input) });
         }
-        const eight = grouped and self.tile8 and count > 4;
-        const kernel: Kernel = if (eight) .inkling_q4_verify_shared_input8 else if (grouped) .inkling_q4_verify_shared_input else .inkling_q4_shared_input;
-        self.dispatch(cmd, kernel, .{ end_group, if (eight) groups(count, 8) else if (grouped) groups(count, 4) else 1, 1 }, &.{&self.scratch.q8}, params);
+        const kernel: Kernel = if (grouped) .inkling_q4_verify_shared_input else .inkling_q4_shared_input;
+        self.dispatch(cmd, kernel, .{ end_group, if (grouped) groups(count, 4) else 1, 1 }, &.{&self.scratch.q8}, params);
         return true;
     }
 

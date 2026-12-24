@@ -88,41 +88,6 @@ extern "C" __global__ void dspark_q8_wmma(
     }
 }
 
-// dspark_q8_wmma's output for up to eight columns without matrix cores. Each
-// (row, column) gets the same exact integer dot per Q8_0 block and the same
-// fmaf accumulation in block order, so the result is bit-identical. A 16-lane
-// group owns one weight row: lane c of each half owns column c, the halves
-// take the even and odd blocks, and each odd block joins its even lane in
-// block order.
-extern "C" __global__ void dspark_q8_rows(
-        const unsigned char* weights, const inkling::Q8Block* activations, float* output, Matmul p) {
-    const unsigned row = blockIdx.x * 4 + threadIdx.x / 16;
-    const unsigned lane = threadIdx.x & 15;
-    const unsigned column = lane & 7, parity = lane >> 3;
-    const unsigned blocks = p.cols / 32;
-    const auto* wr = weights + size_t(min(row, p.rows - 1)) * blocks * 34;
-    const auto* src = activations + size_t(column < p.count ? column : 0) * blocks;
-    float accum = 0.0f;
-    for (unsigned base = 0; base < blocks; base += 2) {
-        const unsigned block = base + parity;
-        int dot = 0;
-        float scale = 0.0f;
-        if (block < blocks) {
-            const unsigned char* w = wr + block * 34;
-            const auto* x = src + block;
-            #pragma unroll
-            for (unsigned i = 0; i < 8; ++i)
-                dot = __dp4a(int(inkling::inkling_load_q4_word(w + 2 + 4 * i)), x->words[i], dot);
-            scale = inkling::half_at(w) * x->scale;
-        }
-        const int odd_dot = __shfl_down(dot, 8, 16);
-        const float odd_scale = __shfl_down(scale, 8, 16);
-        accum = fmaf(scale, float(dot), accum);
-        if (base + 1 < blocks) accum = fmaf(odd_scale, float(odd_dot), accum);
-    }
-    if (parity == 0 && row < p.rows && column < p.count) output[size_t(column) * p.rows + row] = accum;
-}
-
 struct Rope { unsigned heads, dim, position; float eps; };
 extern "C" __global__ void dspark_qk_rope(float* x, const float* norm, const float* frequencies, Rope p) {
     const unsigned i = threadIdx.x;

@@ -45,7 +45,6 @@ const Kernel = enum {
     dspark_pick,
     dspark_argmax_mass,
     dspark_pick_mass,
-    dspark_q8_rows,
     inkling_norm,
     inkling_quantize,
     inkling_matvec,
@@ -311,9 +310,6 @@ pub const Draft = struct {
     /// Four head rows per workgroup (inkling_q6_rows_draft_N); the same
     /// logits as dmmv_q6k_btokN.
     head_rows: bool = false,
-    /// Up to eight columns of a projection with dp4a (dspark_q8_rows); the
-    /// same output as the matrix-core kernel (ZINC_INKLING_DSPARK_DP4A).
-    dp4a: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx, path: []const u8, max_ctx: u32, vocab: u32, embed: *const loader.LoadedTensor, output: *const loader.LoadedTensor, target_batch: u32) !Draft {
         if (output.info.type_ != .q6_k or output.info.dims[0] != d_hidden or embed.info.dims[0] != d_hidden)
@@ -383,10 +379,6 @@ pub const Draft = struct {
     }
 
     fn matmul(self: *const Draft, cmd: *command.CudaCommand, w: *const Buffer, out: *const Buffer, rows: u32, cols: u32, count: u32) void {
-        if (self.dp4a and count <= 8) {
-            self.dispatch(cmd, .dspark_q8_rows, .{ divCeil(rows, 4), 1, 1 }, &.{ w, &self.scratch.q8, out }, Matmul{ .rows = rows, .cols = cols, .count = count });
-            return;
-        }
         self.dispatch(cmd, .dspark_q8_wmma, .{ divCeil(rows, 32), divCeil(count, 16), 1 }, &.{ w, &self.scratch.q8, out }, Matmul{
             .rows = rows,
             .cols = cols,

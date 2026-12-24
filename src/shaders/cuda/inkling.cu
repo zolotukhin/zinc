@@ -305,15 +305,11 @@ extern "C" __global__ void inkling_q4_0_q8(
 struct MatrixTile { unsigned rows, cols, count, routes, per_route, blocked; };
 
 // Map four draft rows to one weight row. Sparse rows are grouped by expert;
-// padding is skipped so weights and their scales are loaded just once. Dense
-// weights (no routes) may take `Slots` = 8 token rows per tile instead: each
-// row's dot products and reduction stay the same, the weights are read once
-// for up to eight rows.
-template<bool Routed, unsigned Slots = 4>
+// padding is skipped so weights and their scales are loaded just once.
+template<bool Routed>
 __device__ __forceinline__ void packed_q4_rows4(
         const unsigned char* weights, const Q8Block* x, const unsigned* order,
         const unsigned* groups, float* output, MatrixTile p, unsigned row) {
-    static_assert(Slots == 4 || (!Routed && Slots == 8), "routed tiles hold four rows");
     constexpr unsigned missing = 0xffffffffu;
     const bool routed = Routed && p.routes;
     const unsigned expert = routed ? groups[blockIdx.y] : 0;
@@ -335,11 +331,11 @@ __device__ __forceinline__ void packed_q4_rows4(
         return;
     }
     const auto* weight_data = weights + weight_row * blocks * 18;
-    const Q8Block* activations[Slots];
-    unsigned offsets[Slots];
+    const Q8Block* activations[4];
+    unsigned offsets[4];
     #pragma unroll
-    for (unsigned j = 0; j < Slots; ++j) {
-        const unsigned slot = blockIdx.y * Slots + j;
+    for (unsigned j = 0; j < 4; ++j) {
+        const unsigned slot = blockIdx.y * 4 + j;
         const unsigned packed = routed ? order[slot] : slot;
         const unsigned token = routed ? packed >> 16 : slot;
         const bool valid = routed ? packed != missing : slot < p.count;
@@ -347,7 +343,7 @@ __device__ __forceinline__ void packed_q4_rows4(
         offsets[j] = valid ? route : missing;
         activations[j] = x + size_t(valid ? (p.per_route ? route : token) : 0) * blocks;
     }
-    float sums[Slots] = {};
+    float sums[4] = {};
     for (unsigned i = lane / 4; i < blocks; i += 4) {
         unsigned packed;
         float scale;
@@ -364,7 +360,7 @@ __device__ __forceinline__ void packed_q4_rows4(
         const int lo = inkling_signed_nibbles(packed);
         const int hi = inkling_signed_nibbles(packed >> 4);
         #pragma unroll
-        for (unsigned j = 0; j < Slots; ++j) {
+        for (unsigned j = 0; j < 4; ++j) {
             if (offsets[j] == missing) continue;
             const auto* block = activations[j] + i;
             const int dot = __dp4a(hi, block->words[4 + word], __dp4a(lo, block->words[word], 0));
@@ -372,7 +368,7 @@ __device__ __forceinline__ void packed_q4_rows4(
         }
     }
     #pragma unroll
-    for (unsigned j = 0; j < Slots; ++j) {
+    for (unsigned j = 0; j < 4; ++j) {
         if (offsets[j] == missing) continue;
         for (unsigned step = 8; step; step >>= 1) sums[j] += __shfl_down(sums[j], step, 16);
         if (lane == 0) output[size_t(offsets[j]) * p.rows + row] = sums[j];
@@ -384,14 +380,6 @@ extern "C" __global__ void inkling_q4_0_q8_shared4(
         const unsigned* groups, float* output, MatrixTile p) {
     packed_q4_rows4<true>(weights, x, order, groups, output, p,
                          blockIdx.x * 4 + threadIdx.x / 16);
-}
-
-// Dense weights only, eight token rows per tile.
-extern "C" __global__ void inkling_q4_0_q8_shared8(
-        const unsigned char* weights, const Q8Block* x, const unsigned* order,
-        const unsigned* groups, float* output, MatrixTile p) {
-    packed_q4_rows4<false, 8>(weights, x, order, groups, output, p,
-                             blockIdx.x * 4 + threadIdx.x / 16);
 }
 
 struct ProjectionRegion {
@@ -406,7 +394,7 @@ struct SharedQ4 {
 };
 
 // Give each projection the same groups of four rows as a separate GEMV.
-template<bool Verify, unsigned Slots = 4>
+template<bool Verify>
 __device__ __forceinline__ void shared_q4_projections(const Q8Block* x, const SharedQ4& p) {
     unsigned start = 0;
     for (unsigned i = 0; i < p.count; ++i) {
@@ -416,8 +404,8 @@ __device__ __forceinline__ void shared_q4_projections(const Q8Block* x, const Sh
             if (row >= projection.rows) return;
             const auto* input = x + projection.input_block_offset;
             if constexpr (Verify) {
-                packed_q4_rows4<false, Slots>(projection.weights, input, nullptr, nullptr, projection.output,
-                                              MatrixTile{projection.rows, p.cols, p.tokens, 0, 0, 0}, row);
+                packed_q4_rows4<false>(projection.weights, input, nullptr, nullptr, projection.output,
+                                       MatrixTile{projection.rows, p.cols, p.tokens, 0, 0, 0}, row);
             } else {
                 const float sum = packed_q4_dot<false>(projection.weights, input, row, p.cols / 32);
                 if ((threadIdx.x & 15) == 0) projection.output[row] = sum;
@@ -434,10 +422,6 @@ extern "C" __global__ void inkling_q4_shared_input(const Q8Block* x, SharedQ4 p)
 
 extern "C" __global__ void inkling_q4_verify_shared_input(const Q8Block* x, SharedQ4 p) {
     shared_q4_projections<true>(x, p);
-}
-
-extern "C" __global__ void inkling_q4_verify_shared_input8(const Q8Block* x, SharedQ4 p) {
-    shared_q4_projections<true, 8>(x, p);
 }
 
 // Each wave computes 16 weight rows by 16 activation rows, sharing an
@@ -1528,9 +1512,17 @@ ZINC_INKLING_VERIFY_HEAD(8)
 // rows the single-row kernel spends its time re-reading the activations from
 // cache for every weight row; here each lane loads its activation slice once
 // per superblock and uses it for all `Rows` rows. Every (row, token) keeps the
-// lane mapping, the per-lane order across superblocks, the expression inside a
-// superblock and the block reduction of dmmv_q6k_btok_impl<B, ScalarOrder>,
-// so the results are bit-identical to it.
+// lane mapping, the per-lane order across superblocks, the products and sums
+// inside a superblock and the block reduction of
+// dmmv_q6k_btok_impl<B, ScalarOrder>, so the results are bit-identical to it.
+//
+// The sums inside a superblock are spelled out with fmaf. Built with -O3 for
+// gfx1201, dmmv_q6k_btok_impl contracts every one of them the same way, for
+// every token count and both orders: the second product is rounded on its
+// own, then the first, third and fourth are fused onto it in that order.
+// Written as plain expressions, the four-row layout let the compiler fuse the
+// first product instead in some draft slots, which moved the draft's logits
+// in the last bits; the explicit form leaves the compiler no such choice.
 template<int B, int Rows, bool ScalarOrder>
 __device__ __forceinline__ void inkling_q6_rows_impl(const unsigned char* a, const float* x, float* y, DmmvPush pc) {
     const unsigned first = blockIdx.x * Rows;
@@ -1576,9 +1568,11 @@ __device__ __forceinline__ void inkling_q6_rows_impl(const unsigned char* a, con
                 if (unsigned(r) >= rows) break;
                 float s = ScalarOrder ? sum[r][t] : 0.0f;
                 #pragma unroll
-                for (unsigned li = 0; li < 4u; li++)
-                    s += ds[r][0] * q1[r][li] * (&bx0.x)[li] + ds[r][1] * q2[r][li] * (&bx32.x)[li] +
-                         ds[r][2] * q3[r][li] * (&bx64.x)[li] + ds[r][3] * q4[r][li] * (&bx96.x)[li];
+                for (unsigned li = 0; li < 4u; li++) {
+                    const float second = ds[r][1] * q2[r][li] * (&bx32.x)[li];
+                    s += fmaf(ds[r][3] * q4[r][li], (&bx96.x)[li],
+                              fmaf(ds[r][2] * q3[r][li], (&bx64.x)[li], fmaf(ds[r][0] * q1[r][li], (&bx0.x)[li], second)));
+                }
                 if constexpr (ScalarOrder) sum[r][t] = s;
                 else sum[r][t] += s;
             }
