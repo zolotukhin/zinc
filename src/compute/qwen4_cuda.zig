@@ -68,6 +68,7 @@ const QsaScorePush = extern struct { t0: u32, base: u32, heads: u32, stride: u32
 /// Byte-match the kernels.cu push structs of the same names.
 const QsaScoreWmmaPush = extern struct { t0: u32, base: u32, heads: u32, stride: u32, kpool: u32, n_top: u32, scale: f32, rows: u32 };
 const QsaScoreLanesPush = extern struct { t0: u32, base: u32, heads: u32, stride: u32, kpool: u32, n_top: u32, scale: f32, rows: u32 };
+const QsaTopPush = extern struct { t0: u32, rows: u32, base: u32, heads: u32, kpool: u32, n_top: u32, words: u32, cap: u32, ucap: u32, scale: f32, kmax: f32 };
 const QsaTileListPush = extern struct { T: u32, base: u32, kpool: u32, n_top: u32, words: u32, stride: u32, use_mask: u32 };
 const QsaAttnPush = extern struct { T: u32, base: u32, heads: u32, kv_heads: u32, stride: u32, scale: u32, sink: u32 };
 const QsaStagePush = extern struct { blocks: u32, kv_heads: u32 };
@@ -125,6 +126,19 @@ fn qsaLanesGroups(rows: u32, blocks: u32) ?u32 {
     if (blocks < qsa_lanes_min_blocks or rows * blocks < qsa_lanes_min_work) return null;
     return if (blocks >= qsa_lanes_pair_blocks) ceilDiv(rows, 2) else rows;
 }
+/// From this many complete blocks (32K tokens) a ROCm prefill chunk selects
+/// without its scores in memory (State.topDispatch): the same blocks from six
+/// launches, where the score buffer holds fewer tokens a pass the longer the
+/// context. ZINC_QSA_TOP=0 keeps the scores.
+const top_min_blocks: u32 = 8192;
+/// Tokens one topDispatch selects for, the (block, score) pairs it keeps for
+/// each, and the blocks a 16-token tile lists. A token's guess lets about 1,024
+/// pairs through, so the list has room for a tile whose tokens share none; a
+/// token that needs more takes qwen4_qsa_top_full.
+const top_rows: u32 = 2048;
+const top_pairs: u32 = 2048;
+const top_listed: u32 = 16384;
+
 /// Fewest blocks (64K tokens) for which ROCm splits a decode or verify row's
 /// selection over several workgroups (Qsa.split_min_blocks). The split costs
 /// four launches and the last workgroups' serial steps, about 29 us however
@@ -210,6 +224,13 @@ const Pipes = struct {
     qsa_score_wmma: CudaPipeline,
     qsa_score_wmma_k8: CudaPipeline,
     qsa_score_lanes: CudaPipeline,
+    /// A prefill chunk's selection without its scores (State.topDispatch).
+    qsa_top_guess: CudaPipeline,
+    qsa_top_scan: CudaPipeline,
+    qsa_top_list: CudaPipeline,
+    qsa_top_rescore: CudaPipeline,
+    qsa_top_select: CudaPipeline,
+    qsa_top_full: CudaPipeline,
     qsa_tile_list: CudaPipeline,
     /// The same lists built a 32-block word at a time (see qsa_tile_words).
     qsa_tile_list_words: CudaPipeline,
@@ -235,6 +256,9 @@ const QsaLayer = struct {
     raw: CudaBuffer,
     /// F16 pooled key of every complete block of `kpool` positions.
     pooled: CudaBuffer,
+    /// An upper bound of a pooled key's length: qwen4_qsa_pool scales `dim`
+    /// values with an RMS of at most 1 by k_norm's weights, and rotates them.
+    key_length: f32,
 };
 
 /// QSA block selection (the reference implementation's `qwen4exp` k-pool indexer). A token at
@@ -287,9 +311,12 @@ pub const Qsa = struct {
     stage_v: CudaBuffer = no_buffer,
     /// Values per cache position (kv_heads * head_dim).
     kv_dim: u32 = 0,
-    /// Block scores of up to `score_rows` tokens.
+    /// Block scores of up to `score_rows` tokens, or topDispatch's pairs.
     scores: CudaBuffer,
     score_rows: u32,
+    /// topDispatch's workspace: guesses, counts, block lists and their bits
+    /// (kernels.cu's ZincQsaTopWs). Not made for a context too short to use it.
+    top_ws: CudaBuffer = no_buffer,
     /// Key lists of decode's token or a verify's first `list_rows` tokens,
     /// `listStride()` words each: their count, then their cache positions in
     /// order.
@@ -634,6 +661,12 @@ pub const State = struct {
             .qsa_score_wmma = try guard.createPipeline(src, "qwen4_qsa_score_wmma"),
             .qsa_score_wmma_k8 = try guard.createPipeline(src, "qwen4_qsa_score_wmma_k8"),
             .qsa_score_lanes = try guard.createPipeline(src, "qwen4_qsa_score_lanes"),
+            .qsa_top_guess = try guard.createPipeline(src, "qwen4_qsa_top_guess"),
+            .qsa_top_scan = try guard.createPipeline(src, "qwen4_qsa_top_scan"),
+            .qsa_top_list = try guard.createPipeline(src, "qwen4_qsa_top_list"),
+            .qsa_top_rescore = try guard.createPipeline(src, "qwen4_qsa_top_rescore"),
+            .qsa_top_select = try guard.createPipeline(src, "qwen4_qsa_top_select"),
+            .qsa_top_full = try guard.createPipeline(src, "qwen4_qsa_top_full"),
             .qsa_tile_list = try guard.createPipeline(src, "qwen4_qsa_tile_list"),
             .qsa_tile_list_words = try guard.createPipeline(src, "qwen4_qsa_tile_list_words"),
             .qsa_tile_list_quarters = try guard.createPipeline(src, "qwen4_qsa_tile_list_quarters"),
@@ -761,6 +794,8 @@ pub const State = struct {
         const ring = @min(max_ctx, raw_ring_max);
         if (ring < max_ctx and ring % kpool != 0) return error.UnsupportedModel;
         const all_layers = model.config.n_layers + model.config.n_nextn_layers;
+        const key_weights = try allocator.alloc(f32, dim);
+        defer allocator.free(key_weights);
         const layers = try guard.alloc(?QsaLayer, all_layers);
         @memset(layers, null);
         var count: u32 = 0;
@@ -775,6 +810,9 @@ pub const State = struct {
                 q_norm.info.type_ != .f32 or q_norm.info.numElements() != dim or
                 k_norm.info.type_ != .f32 or k_norm.info.numElements() != dim)
                 return error.InvalidQwen4Metadata;
+            buffer.download(guard.ctx, &k_norm.gpu_buffer, std.mem.sliceAsBytes(key_weights));
+            var largest: f32 = 0;
+            for (key_weights) |w| largest = @max(largest, @abs(w));
             layers[li] = .{
                 .q_proj = q_proj,
                 .k_proj = k_proj,
@@ -782,11 +820,15 @@ pub const State = struct {
                 .k_norm = k_norm,
                 .raw = try guard.createBuffer(@as(usize, ring) * dim * 2),
                 .pooled = try guard.createBuffer(@as(usize, max_blocks) * dim * 2),
+                // The rotation and the rounding to F16 change it by under 0.06%.
+                .key_length = 1.001 * @sqrt(@as(f32, @floatFromInt(dim))) * largest,
             };
             count += 1;
         }
         if (count == 0) return null;
         const score_rows: u32 = @intCast(std.math.clamp(qsa_score_bytes / (@as(usize, max_blocks) * f4), 1, 256));
+        const top = is_rocm and max_blocks >= top_min_blocks;
+        const top_words = 3 * @as(usize, top_rows) + ceilDiv(top_rows, 16) * (1 + @as(usize, top_listed) + ceilDiv(max_blocks, 32));
         log.info("QSA: {d} layers keep the top {d} of up to {d} blocks of {d} keys", .{ count, n_top, max_blocks, kpool });
         const words = ceilDiv(max_blocks, 32);
         // ROCm splits a long decode or verify row's selection over several
@@ -827,8 +869,9 @@ pub const State = struct {
             .q = try guard.createBuffer(@as(usize, layout.indexer_heads) * dim * f4),
             .k = try guard.createBuffer(@as(usize, dim) * f4),
             .mask = try guard.createBuffer(@as(usize, ceilDiv(max_blocks, 32)) * @sizeOf(u32)),
-            .scores = try guard.createBuffer(@as(usize, score_rows) * max_blocks * f4),
+            .scores = try guard.createBuffer(@max(@as(usize, score_rows) * max_blocks * f4, if (top) @as(usize, top_rows) * top_pairs * 2 * @sizeOf(u32) else 0)),
             .score_rows = score_rows,
+            .top_ws = if (top) try guard.createBuffer(top_words * @sizeOf(u32)) else no_buffer,
             .kv_dim = model.config.n_kv_heads * model.config.head_dim,
             .list = try guard.createBuffer(@as(usize, Qsa.list_rows) * (1 + @as(usize, n_top) * kpool + kpool - 1) * @sizeOf(u32)),
         };
@@ -978,6 +1021,10 @@ pub const State = struct {
         }
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(qsa.dim)));
         var t0: u32 = if (base >= first) 0 else first - base;
+        if (qsa.top_ws.handle != null and T > Qsa.list_rows and T >= 16 and (base + t0 + 1) / qsa.kpool >= top_min_blocks and envOn("ZINC_QSA_TOP")) {
+            while (t0 < T) : (t0 += top_rows) self.topDispatch(cmd, ql, t0, @min(top_rows, T - t0), base, scale);
+            return true;
+        }
         while (t0 < T) : (t0 += qsa.score_rows) {
             const rows = @min(qsa.score_rows, T - t0);
             const blocks = (base + t0 + rows) / qsa.kpool;
@@ -1014,6 +1061,46 @@ pub const State = struct {
             cmd.dispatch(&self.pipes.qsa_select, .{ rows, 1, 1 }, .{ 256, 1, 1 }, &.{ &qsa.scores, &qsa.mask, &qsa.list }, &sel, @sizeOf(QsaSelectPush), 0);
         }
         return true;
+    }
+
+    /// Select blocks for the chunk tokens t0 .. t0 + rows - 1 of `ql` into
+    /// `mask`, word for word as the score and select launches do, without
+    /// writing a score for every token and block: a sampled guess of each
+    /// token's threshold, an upper bound of every score from half the products,
+    /// exact scores of the blocks that may pass, and the selection among those.
+    /// The last launch finds the blocks of a token whose guess failed.
+    fn topDispatch(self: *const State, cmd: *command.CudaCommand, ql: *const QsaLayer, t0: u32, rows: u32, base: u32, scale: f32) void {
+        const qsa = &self.qsa.?;
+        const push = QsaTopPush{ .t0 = t0, .rows = rows, .base = base, .heads = qsa.heads, .kpool = qsa.kpool, .n_top = qsa.n_top, .words = qsa.words, .cap = top_pairs, .ucap = top_listed, .scale = scale, .kmax = ql.key_length };
+        const size = @sizeOf(QsaTopPush);
+        const tiles = ceilDiv(rows, 16);
+        const block = [3]u32{ 256, 1, 1 };
+        cmd.dispatch(&self.pipes.qsa_top_guess, .{ tiles, 1, 1 }, block, &.{ &qsa.q, &ql.pooled, &qsa.top_ws }, &push, size, 0);
+        cmd.dispatch(&self.pipes.qsa_top_scan, .{ ceilDiv((base + t0 + rows) / qsa.kpool, 4096), ceilDiv(rows, 128), 1 }, block, &.{ &qsa.q, &ql.pooled, &qsa.top_ws }, &push, size, 0);
+        cmd.dispatch(&self.pipes.qsa_top_list, .{ tiles, 1, 1 }, block, &.{&qsa.top_ws}, &push, size, 0);
+        cmd.dispatch(&self.pipes.qsa_top_rescore, .{ ceilDiv(top_listed, 1024), tiles, 1 }, block, &.{ &qsa.q, &ql.pooled, &qsa.top_ws, &qsa.scores }, &push, size, 0);
+        cmd.dispatch(&self.pipes.qsa_top_select, .{ rows, 1, 1 }, block, &.{ &qsa.scores, &qsa.top_ws, &qsa.mask }, &push, size, 0);
+        cmd.dispatch(&self.pipes.qsa_top_full, .{ rows, 1, 1 }, block, &.{ &qsa.q, &ql.pooled, &qsa.top_ws, &qsa.mask }, &push, size, 0);
+    }
+
+    /// Diagnostic (ZINC_QSA_DIAG): what the last topDispatch of layer `L`, over
+    /// `rows` tokens from position `at`, kept. The device must be idle.
+    pub fn topDiag(self: *const State, allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx, L: u32, at: u32, rows: u32) void {
+        const qsa = &self.qsa.?;
+        if (qsa.top_ws.handle == null or at / qsa.kpool < top_min_blocks or rows < 16 or rows > top_rows or !envOn("ZINC_QSA_TOP")) return;
+        const host = allocator.alloc(u32, 3 * top_rows + top_rows / 16) catch return;
+        defer allocator.free(host);
+        buffer.download(ctx, &qsa.top_ws, std.mem.sliceAsBytes(host));
+        var sums = [3]u64{ 0, 0, 0 };
+        var most = [3]u32{ 0, 0, 0 };
+        // Pairs a token, tokens selected from every score, blocks a tile.
+        for ([3][]const u32{ host[top_rows..][0..rows], host[2 * top_rows ..][0..rows], host[3 * top_rows ..][0..ceilDiv(rows, 16)] }, 0..) |part, i| {
+            for (part) |v| {
+                sums[i] += v;
+                most[i] = @max(most[i], v);
+            }
+        }
+        std.debug.print("QSATOP L={d} pos={d} tokens={d}: pairs mean {d} most {d}, listed mean {d} most {d}, in full {d}\n", .{ L, at, rows, sums[0] / rows, most[0], sums[2] / ceilDiv(rows, 16), most[2], sums[1] });
     }
 
     /// Whether the token at `pos` of layer `L` selects key blocks in one
@@ -1179,6 +1266,7 @@ pub const State = struct {
             };
             qsa.destroyTokens();
             buffer.freeBuffer(&qsa.scores);
+            buffer.freeBuffer(&qsa.top_ws);
             buffer.freeBuffer(&qsa.stage_k);
             buffer.freeBuffer(&qsa.stage_v);
             buffer.freeBuffer(&qsa.list);
