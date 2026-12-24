@@ -1,12 +1,41 @@
 import { expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+const directory = join(import.meta.dir, '..', '.github', 'workflows');
+
 function workflow(name: string): any {
-  return Bun.YAML.parse(
-    readFileSync(join(import.meta.dir, '..', '.github', 'workflows', name), 'utf8'),
-  );
+  return Bun.YAML.parse(readFileSync(join(directory, name), 'utf8'));
 }
+
+test('pushes and pull requests outside Metal code never wait for a macOS runner', () => {
+  const users = readdirSync(directory).filter((name) =>
+    Object.values(workflow(name).jobs).some((job: any) => `${job['runs-on']}`.includes('macos')),
+  );
+  expect(users.sort()).toEqual(['macos.yml', 'release-candidate.yml']);
+
+  const macos = workflow('macos.yml');
+  expect(Object.keys(macos.on).sort()).toEqual(['pull_request', 'schedule', 'workflow_dispatch']);
+  expect(macos.on.pull_request.paths.every((path: string) => path.includes('metal'))).toBe(true);
+  // One job without a matrix: one runner does all of it.
+  expect(Object.keys(macos.jobs)).toEqual(['macos']);
+  expect(macos.jobs.macos.strategy).toBeUndefined();
+
+  // The packaging matrix names its runners in config/release, so only a manual
+  // run may leave the platform open.
+  const policy = workflow('release-preview.yml').jobs.matrix.steps.find(
+    (step: any) => step.id === 'policy',
+  );
+  expect(policy.env.PLATFORM).toBe(
+    "${{ github.event_name != 'workflow_dispatch' && 'linux-x86_64' || '' }}",
+  );
+  expect(policy.run).toContain('matrix build --platform "$PLATFORM"');
+
+  // Linux type-checks the Metal build for all of them.
+  expect(
+    workflow('test.yml').jobs.test.steps.some((step: any) => step.run?.includes('check-metal')),
+  ).toBe(true);
+});
 
 test('PR packaging has no trusted GPU, signing or publication permissions', () => {
   const preview = workflow('release-preview.yml');
@@ -221,6 +250,7 @@ test('publication requires review of a candidate before the protected job and ve
 
 test('release actions use immutable commit references and no saved checkout credentials', () => {
   for (const name of [
+    'macos.yml',
     'release-preview.yml',
     'release-candidate.yml',
     'release-worker-check.yml',

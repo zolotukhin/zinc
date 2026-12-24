@@ -895,6 +895,35 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    if (!is_macos) {
+        // The Metal build's Zig code, executable and tests, checked for macOS
+        // from another system. Only a Mac can compile shim.m and link.
+        const metal_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .macos });
+        const check_options = b.addOptions();
+        check_options.addOption([]const u8, "version", build_version);
+        check_options.addOption([]const u8, "commit", build_commit);
+        check_options.addOption([]const u8, "target", metal_target.result.zigTriple(b.allocator) catch @panic("out of memory"));
+        check_options.addOption([]const u8, "optimize", @tagName(optimize));
+        check_options.addOption([]const u8, "backend", "metal");
+        const check_mod = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = metal_target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        check_mod.addImport("host_io", b.createModule(.{
+            .root_source_file = b.path("src/host_io.zig"),
+            .target = metal_target,
+            .optimize = optimize,
+            .link_libc = true,
+        }));
+        check_mod.addOptions("build_options", check_options);
+        addMetalBindings(b, metal_target, check_mod);
+        const check_step = b.step("check-metal", "Type-check the Metal build and its tests for macOS without a Mac or a GPU");
+        check_step.dependOn(&b.addExecutable(.{ .name = "zinc-metal-check", .root_module = check_mod }).step);
+        check_step.dependOn(&b.addTest(.{ .name = "zinc-metal-check-tests", .root_module = check_mod }).step);
+    }
+
     const analyzer_mod = createModule(b, .{
         .root_source_file = b.path("src/zig-struct-analyzer.zig"),
         .target = target,
