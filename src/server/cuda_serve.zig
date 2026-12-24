@@ -83,8 +83,8 @@ pub const Forward = union(enum) {
 
     fn computedPrefillTokens(self: Forward, total: usize) usize {
         return total -| switch (self) {
-            .gemma, .inkling => @as(usize, 0),
-            .qwen => |q| q.last_prefill_cached,
+            .inkling => @as(usize, 0),
+            inline .gemma, .qwen => |f| f.last_prefill_cached,
         };
     }
 

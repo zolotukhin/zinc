@@ -14,7 +14,12 @@
 // signed values) against the same reference over the dequantized values,
 // and the Q8 writers (kv_cache_write_q8, kv_cache_write_batched_q8,
 // gemma_kv_q8_store_seq) must produce the CPU's blocks byte for byte.
-// --long adds one 262,144-key case. Run it from the repository root.
+// For Muse it also checks a sliding layer's ring: decode over a ring that has
+// wrapped, the combine step that gates and packs the row (against combine
+// followed by sigmoid_mul_quant_q8_0, byte for byte), and the key-tiled
+// prefill of a chunk whose keys are part in the ring and part staged.
+// --long adds one 262,144-key case; --part N runs one of the ten shapes, so
+// they can run side by side. Run it from the repository root.
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -29,7 +34,7 @@ static CudaCtx *ctx;
 static int q8_mode;
 static uint32_t rng = 0x2b1d93c7;
 static unsigned checked;
-static double worst;
+static double worst, tolerance = 3e-4;
 
 static void fail(const char *what) {
     fprintf(stderr, "FAIL %s: %s\n", what, cuda_last_error());
@@ -106,7 +111,7 @@ static void plan(unsigned n, unsigned *chunk, unsigned *splits) {
 static void close_value(double expected, float actual, const char *what) {
     double error = fabs(expected - actual) / (1.0 + fabs(expected));
     if (error > worst) worst = error;
-    if (!isfinite(actual) || error > 3e-4) {
+    if (!isfinite(actual) || error > tolerance) {
         fprintf(stderr, "%s: expected=%.12g actual=%.9g\n", what, expected, actual);
         fail("numerical reference");
     }
@@ -207,6 +212,105 @@ static void seq_case(unsigned hd, unsigned heads, unsigned kv_heads, const unsig
     cuda_free_buffer(pb); cuda_free_buffer(sb); cuda_free_buffer(part);
 }
 
+// One Muse decode row at position `pos` over a ring of `window` rows, then the
+// same partials through the combine that also gates and packs.
+static void ring_decode_case(const char *src, unsigned window, unsigned pos) {
+    const unsigned hd = 128, heads = 32, kv_heads = 2, n = pos + 1 < window ? pos + 1 : window;
+    const size_t kv = (size_t)window * kv_heads * hd, qn = (size_t)heads * hd;
+    float *k = random_array(kv), *v = random_array(kv), *q = random_array(qn), *gate = random_array(qn), *out = allocate(qn * 4);
+    CudaPipe *fused = cuda_create_pipeline(ctx, src, "muse_attention_split_combine_q8", NULL, 0);
+    CudaPipe *pack = cuda_create_pipeline(ctx, src, "sigmoid_mul_quant_q8_0", NULL, 0);
+    if (!fused || !pack) fail("Muse combine compile");
+    const unsigned slot = 0;
+    for (unsigned block = 64; block <= 256; block *= 2) {
+        unsigned splits = (n + block - 1) / block;
+        SplitPush pc = {hd, heads, kv_heads, n, window, 0, block, splits};
+        CudaBuf *qb = upload(q, qn * 4), *kb = upload(k, kv * 4), *vb = upload(v, kv * 4), *gb = upload(gate, qn * 4);
+        CudaBuf *ob = upload(out, qn * 4), *pb = upload(&pos, 4), *sb = upload(&slot, 4);
+        CudaBuf *part = cuda_create_buffer(ctx, (size_t)heads * splits * (hd + 2) * 4);
+        const size_t packed = qn / 128 * 144;
+        CudaBuf *one = cuda_create_buffer(ctx, packed), *two = cuda_create_buffer(ctx, packed);
+        if (!part || !one || !two) fail("ring allocation");
+        CudaBuf *a[] = {qb, kb, vb, part, pb, sb}, *c[] = {part, ob, pb};
+        run(split_seq, kv_heads, splits, 1, a, 6, &pc, sizeof pc, 0);
+        run(combine_seq, heads, 1, 1, c, 3, &pc, sizeof pc, 0);
+        cuda_download(ctx, ob, out, qn * 4);
+        // Every ring row in [0, n) is live; order does not matter to the sum.
+        cpu_check(q, k, v, out, hd, heads, kv_heads, n, "ring decode");
+        const unsigned qp[2] = {(unsigned)qn, 1};
+        CudaBuf *pa[] = {ob, gb, two}, *f[] = {part, gb, one, pb};
+        run(pack, (unsigned)((qn + 255) / 256), 1, 1, pa, 3, qp, sizeof qp, 0);
+        run(fused, heads, 1, 1, f, 4, &pc, sizeof pc, 0);
+        unsigned char *x = allocate(packed), *y = allocate(packed);
+        cuda_download(ctx, one, x, packed);
+        cuda_download(ctx, two, y, packed);
+        if (memcmp(x, y, packed) != 0) fail("fused combine differs from combine + gate + pack");
+        checked += (unsigned)packed;
+        free(x); free(y);
+        cuda_free_buffer(qb); cuda_free_buffer(kb); cuda_free_buffer(vb); cuda_free_buffer(gb); cuda_free_buffer(ob);
+        cuda_free_buffer(pb); cuda_free_buffer(sb); cuda_free_buffer(part); cuda_free_buffer(one); cuda_free_buffer(two);
+    }
+    cuda_free_pipeline(fused); cuda_free_pipeline(pack);
+    free(k); free(v); free(q); free(gate); free(out);
+}
+
+typedef struct { unsigned hd, heads, kv_heads, rows, scale, sink, base, start, keys; } BlasPush;
+typedef struct { BlasPush b; unsigned window, ring, stage_base; } RingPush;
+// A chunk of `rows` Muse queries at positions base.. on a sliding layer, as
+// forward_cuda_gemma.zig tiledAttention runs it: earlier keys in the ring,
+// the chunk's own staged. The random inputs are exact in F16, so only the F16
+// probabilities separate this from the reference.
+static void ring_prefill_case(const char *src, unsigned window, unsigned base, unsigned rows) {
+    const unsigned hd = 128, heads = 32, kv_heads = 2, total = base + rows, G = heads / kv_heads;
+    const size_t kv_dim = (size_t)kv_heads * hd, qn = (size_t)rows * heads * hd;
+    float *k = random_array(total * kv_dim), *v = random_array(total * kv_dim), *q = random_array(qn), *out = allocate(qn * 4);
+    float *rk = allocate(window * kv_dim * 4), *rv = allocate(window * kv_dim * 4);
+    memset(rk, 0x7f, window * kv_dim * 4); memset(rv, 0x7f, window * kv_dim * 4);
+    for (unsigned p = base > window ? base - window : 0; p < base; p++) {
+        memcpy(rk + (p % window) * kv_dim, k + p * kv_dim, kv_dim * 4);
+        memcpy(rv + (p % window) * kv_dim, v + p * kv_dim, kv_dim * 4);
+    }
+    const char *names[] = {"q8_attention_prepare_q_f16", "f32_attention_prepare_kv_f16_ring", "q8_attention_softmax_f16_window", "q8_attention_finish"};
+    CudaPipe *p[4];
+    for (int i = 0; i < 4; i++) if (!(p[i] = cuda_create_pipeline(ctx, src, names[i], NULL, 0))) fail(names[i]);
+    const unsigned first = base + 1 > window ? base + 1 - window : 0, span = total - first, tiles = (span + 1023) / 1024;
+    unsigned keys = ((span + tiles - 1) / tiles + 63) / 64 * 64;
+    if (keys > 1024) keys = 1024;
+    float sinks[32];
+    for (int i = 0; i < 32; i++) sinks[i] = NAN;
+    const size_t qrows = (size_t)heads * rows;
+    CudaBuf *qb = upload(q, qn * 4), *kb = upload(rk, window * kv_dim * 4), *vb = upload(rv, window * kv_dim * 4);
+    CudaBuf *ks = upload(k + base * kv_dim, rows * kv_dim * 4), *vs = upload(v + base * kv_dim, rows * kv_dim * 4), *ob = upload(out, qn * 4), *nb = upload(sinks, sizeof sinks);
+    CudaBuf *q16 = cuda_create_buffer(ctx, qn * 2), *acc = cuda_create_buffer(ctx, qn * 4), *state = cuda_create_buffer(ctx, qrows * 8);
+    CudaBuf *scores = cuda_create_buffer(ctx, qrows * keys * 4), *probs = cuda_create_buffer(ctx, qrows * keys * 2);
+    CudaBuf *k16 = cuda_create_buffer(ctx, keys * kv_dim * 2), *v16 = cuda_create_buffer(ctx, keys * kv_dim * 2);
+    if (!q16 || !acc || !state || !scores || !probs || !k16 || !v16) fail("tile allocation");
+    RingPush rp = {{hd, heads, kv_heads, rows, 0, 0, base, first, keys}, window, window, base};
+    CudaBuf *a0[] = {qb, q16, acc, state}, *a1[] = {kb, vb, ks, vs, k16, v16}, *a2[] = {scores, acc, state, probs}, *a3[] = {acc, state, nb, ob};
+    run(p[0], (unsigned)((qn + 255) / 256), 1, 1, a0, 4, &rp.b, sizeof rp.b, 0);
+    const int64_t qs = (int64_t)G * rows * hd, ts = (int64_t)keys * hd, ss = (int64_t)G * rows * keys;
+    for (; rp.b.start < total; rp.b.start += keys) {
+        run(p[1], (unsigned)((keys * kv_dim + 1023) / 1024), 1, 1, a1, 6, &rp, sizeof rp, 0);
+        cuda_cublas_hgemm_strided_batched(ctx, 1, 0, (int)keys, (int)(G * rows), (int)hd, k16, 0, (int)hd, ts, q16, 0, (int)hd, qs, scores, 0, (int)keys, ss, (int)kv_heads, 0.0f);
+        run(p[2], heads, rows, 1, a2, 4, &rp, sizeof rp, 0);
+        cuda_cublas_hgemm_strided_batched(ctx, 0, 0, (int)hd, (int)(G * rows), (int)keys, v16, 0, (int)hd, ts, probs, 0, (int)keys, ss, acc, 0, (int)hd, qs, (int)kv_heads, 1.0f);
+    }
+    run(p[3], (unsigned)((qn + 255) / 256), 1, 1, a3, 4, &rp.b, sizeof rp.b, 0);
+    cuda_download(ctx, ob, out, qn * 4);
+    const double before = worst;
+    tolerance = 2e-3;
+    for (unsigned r = 0; r < rows; r += rows > 9 ? rows / 9 : 1) {
+        const unsigned end = base + r + 1, begin = end > window ? end - window : 0;
+        cpu_check(q + (size_t)r * heads * hd, k + begin * kv_dim, v + begin * kv_dim, out + (size_t)r * heads * hd, hd, heads, kv_heads, end - begin, "ring prefill");
+    }
+    tolerance = 3e-4;
+    if (worst < before) worst = before;
+    CudaBuf *all[] = {qb, kb, vb, ks, vs, ob, nb, q16, acc, state, scores, probs, k16, v16};
+    for (unsigned i = 0; i < sizeof all / sizeof all[0]; i++) cuda_free_buffer(all[i]);
+    for (int i = 0; i < 4; i++) cuda_free_pipeline(p[i]);
+    free(k); free(v); free(q); free(out); free(rk); free(rv);
+}
+
 static void expect_blocks(CudaBuf *b, const KvQ8 *want, size_t blocks, const char *what) {
     KvQ8 *got = allocate(blocks * sizeof(KvQ8));
     cuda_download(ctx, b, got, blocks * sizeof(KvQ8));
@@ -286,8 +390,12 @@ static void writer_case(const char *src, unsigned kv_dim) {
 }
 
 int main(int argc, char **argv) {
-    const int long_case = argc == 2 && !strcmp(argv[1], "--long");
-    if (argc > 2 || (argc == 2 && !long_case)) fail("usage: [--long]");
+    int long_case = 0, part = -1;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--long")) long_case = 1;
+        else if (!strcmp(argv[i], "--part") && i + 1 < argc) part = atoi(argv[++i]);
+        else fail("usage: [--long] [--part 0..9]");
+    }
     char *src = read_source("src/shaders/cuda/kernels.cu");
     ctx = cuda_init(0);
     if (!ctx) fail("GPU init");
@@ -295,12 +403,14 @@ int main(int argc, char **argv) {
     combine_seq = cuda_create_pipeline(ctx, src, "gemma_attention_split_combine_seq", NULL, 0);
     per_head = cuda_create_pipeline(ctx, src, "gemma_attention", NULL, 0);
     if (!combine1 || !combine_seq || !per_head) fail("kernel compile");
-    // Gemma 4 31B and 26B-A4B global layers, then Muse Glimmer's; F32 caches,
-    // then Q8.
-    const unsigned shapes[][3] = {{512, 32, 4}, {512, 16, 2}, {128, 32, 2}};
-    for (unsigned mi = 0; mi < 6; mi++) {
-        const unsigned si = mi % 3;
-        q8_mode = mi >= 3;
+    // Gemma 4 31B and 26B-A4B global layers, Muse Glimmer's, then two shapes
+    // whose groups do not fill their kernel; F32 caches, then Q8. --part runs
+    // one of the ten alone, so they can run side by side.
+    const unsigned shapes[][3] = {{512, 32, 4}, {512, 16, 2}, {128, 32, 2}, {256, 16, 8}, {64, 24, 2}};
+    for (unsigned mi = 0; mi < 10; mi++) {
+        if (part >= 0 && mi != (unsigned)part) continue;
+        const unsigned si = mi % 5;
+        q8_mode = mi >= 5;
         const unsigned hd = shapes[si][0], heads = shapes[si][1], kv_heads = shapes[si][2];
         const int g16 = heads / kv_heads > 8;
         char name[64];
@@ -315,6 +425,12 @@ int main(int argc, char **argv) {
         seq_case(hd, heads, kv_heads, rows, 4);
         if (long_case && si == 0) single_case(hd, heads, kv_heads, 262144);
         if (q8_mode) writer_case(src, hd * kv_heads);
+        if (!q8_mode && si == 2) {
+            const unsigned at[] = {0, 700, 2047, 2048, 5000, 30001};
+            for (unsigned i = 0; i < sizeof at / sizeof at[0]; i++) ring_decode_case(src, 2048, at[i]);
+            const unsigned chunks[][2] = {{0, 256}, {256, 256}, {1792, 256}, {2048, 256}, {7680, 190}, {30001, 256}, {4096, 1}};
+            for (unsigned i = 0; i < sizeof chunks / sizeof chunks[0]; i++) ring_prefill_case(src, 2048, chunks[i][0], chunks[i][1]);
+        }
         printf("%s hd=%u heads=%u kv_heads=%u: pass (worst relative error %.3g)\n", q8_mode ? "q8" : "f32", hd, heads, kv_heads, worst);
         fflush(stdout);
         cuda_free_pipeline(split1);

@@ -140,10 +140,10 @@ pub const entries = [_]CatalogEntry{
         // muse-glimmer architecture (52 blocks, GQA 32/2, head_dim 128, SWA 2048,
         // vocab 202048; checked against the GGUF header), retrained INT4 QAD
         // weights shipped as Q4_K. The id is kept so existing selections keep
-        // resolving. An installed 1.0 file is replaced by the next `model pull`
-        // (checksum mismatch); until then activation loads whatever
-        // `models/<id>/model.gguf` holds, because activation checks presence and
-        // fit, not the digest.
+        // resolving. An installed 1.0 file loads until the next `model pull`
+        // replaces it (checksum mismatch), with a warning that names the
+        // command (managed.warnIfOutdated) and, on a 16 GB card, from 2,048
+        // tokens (rocm16GbFileContext).
         //
         // Re-qualified 2026-12-18 on Radeon AI PRO R9700 (ROCm, ZINC b9258db9,
         // F32 K/V). Performance suite at 4096: decode 35.4-35.8 tok/s, prefill
@@ -176,10 +176,11 @@ pub const entries = [_]CatalogEntry{
         // One sequence keeps F32 K/V: 3.25 GiB on the 13 global layers, a
         // 2,048-position ring on the sliding ones, the layer layout of 1.0.
         .rocm_context_length = 131072,
-        // Carried over from 1.0, not re-run: no 16 GB card was available. 1.5
-        // needs no more memory than 1.0 at any context (same layer layout, a
-        // 1 GB smaller file), so what fit 1.0 there fits 1.5.
-        .rocm_16gb_context_length = 2048,
+        // Measured 2026-12-24 on an RX 9070 XT with a desktop session running:
+        // three codes recalled from a 101,856-token prompt, 15.75 GiB peak. Its
+        // K/V is Q8; `-c 32768` keeps F32 in the same memory
+        // (native_memory_estimate.muse_small_card_f32_context).
+        .rocm_16gb_context_length = 114688,
         .recommended_for_chat = true,
         .thinking_stable = true,
         .status = .supported,
@@ -352,6 +353,12 @@ pub const entries = [_]CatalogEntry{
         // less weight cache.
         .default_context_length = 393216,
         .rocm_context_length = 393216,
+        // A 16 GB card keeps every routed expert in pinned host memory and the
+        // ones used last in VRAM (loader_cuda.ExpertPool). K/V memory is taken
+        // from those as a conversation grows, so the whole default costs a
+        // short one nothing. Measured 2026-12-24 on an RX 9070 XT, drafting
+        // on: three codes recalled from a 384,970-token prompt.
+        .rocm_16gb_context_length = 393216,
         .recommended_for_chat = true,
         .thinking_stable = true,
         .status = .supported,
@@ -653,6 +660,17 @@ pub fn rocm16GbContext(entry: CatalogEntry, profile: []const u8, backend: Catalo
     return entry.rocm_16gb_context_length;
 }
 
+/// The context a 16 GB ROCm board starts from with a file of `file_bytes` for
+/// `entry`. Muse Glimmer's is the longest that fits beside the file it was
+/// measured with, and nothing fits it to the card at load. A larger file, such
+/// as the 1.0 weights an earlier version installed under the same id, starts
+/// from the entry's `default_context_length`.
+pub fn rocm16GbFileContext(entry: CatalogEntry, file_bytes: u64) ?u32 {
+    const tested = entry.rocm_16gb_context_length orelse return null;
+    if (entryArchitecture(entry) == .muse_glimmer and file_bytes > entry.size_bytes) return @min(tested, entry.default_context_length);
+    return tested;
+}
+
 /// Return whether the model's VRAM requirement fits within the given budget
 /// without enabling MoE offload. Strict — does not consider the offload escape
 /// hatch. Use `fitState` for the offload-aware tri-state assessment.
@@ -918,17 +936,24 @@ test "the existing release matrix remains selectable on an Intel Vulkan 32 GB bo
     }
 }
 
-test "16 GB qualification is scoped to ROCm and the two tested checkpoints" {
+test "16 GB qualification is scoped to ROCm and the tested checkpoints" {
     const qwen = find("qwen38-27b-q4k-m").?.*;
     const muse = find("muse-glimmer-30b-q4k-m").?.*;
     const small = find("qwen35-9b-q4k-m").?.*;
-    for ([_]CatalogEntry{ qwen, muse }) |entry| {
+    const qwen4 = find("qwen4-35b-a3b-q4k-m").?.*;
+    for ([_]CatalogEntry{ qwen, muse, qwen4 }, [_]u32{ 2048, 114688, 393216 }) |entry, context| {
         try std.testing.expect(supportsProfileForBackend(entry, "amd-rdna4-16gb", .rocm));
         try std.testing.expect(!supportsProfileForBackend(entry, "amd-rdna4-16gb", .vulkan));
-        try std.testing.expectEqual(@as(?u32, 2048), rocm16GbContext(entry, "amd-rdna4-16gb", .rocm));
+        try std.testing.expectEqual(@as(?u32, context), rocm16GbContext(entry, "amd-rdna4-16gb", .rocm));
         try std.testing.expect(rocm16GbContext(entry, "amd-rdna4-32gb", .rocm) == null);
     }
     try std.testing.expect(rocm16GbContext(small, "amd-rdna4-16gb", .rocm) == null);
+    // An installed Glimmer 1.0 is 1 GiB larger than 1.5: no room for its context.
+    try std.testing.expectEqual(@as(?u32, 114688), rocm16GbFileContext(muse, muse.size_bytes));
+    try std.testing.expectEqual(@as(?u32, 2048), rocm16GbFileContext(muse, 16_756_683_904));
+    // Qwen4's experts and K/V rows share what is left of the card.
+    try std.testing.expectEqual(@as(?u32, 393216), rocm16GbFileContext(qwen4, qwen4.size_bytes + 1));
+    try std.testing.expect(rocm16GbFileContext(small, small.size_bytes) == null);
 }
 
 test "Qwen4 35B-A3B is a ROCm-qualified split download with an MTP sidecar" {
@@ -938,7 +963,7 @@ test "Qwen4 35B-A3B is a ROCm-qualified split download with an MTP sidecar" {
     try std.testing.expect(supportsProfileForBackend(entry.*, "amd-rdna4-32gb", .rocm));
     for ([_]CatalogBackend{ .vulkan, .metal, .cuda }) |backend|
         try std.testing.expect(!supportsBackend(entry.*, backend));
-    try std.testing.expect(!supportsProfileForBackend(entry.*, "amd-rdna4-16gb", .rocm));
+    try std.testing.expectEqual(@as(?u32, 393216), rocm16GbContext(entry.*, "amd-rdna4-16gb", .rocm));
     try std.testing.expectEqual(@as(?u32, 393216), nativeDefaultContext(entry.*, .rocm));
     try std.testing.expectEqual(@as(usize, 3), entry.split_parts.len);
     try std.testing.expectEqualStrings(entry.split_parts[0].url, entry.download_url);

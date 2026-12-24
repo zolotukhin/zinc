@@ -105,6 +105,8 @@ const GemmaSplitPush = extern struct { head_dim: u32, n_heads: u32, n_kv_heads: 
 const split_max: u32 = 256;
 /// Key-tiled attention (q8_attention_* and f32_attention_prepare_kv_f16 in kernels.cu).
 const Q8BlasPush = extern struct { hd: u32, heads: u32, kv_heads: u32, rows: u32, scale: u32, sink: u32, base: u32, start: u32, keys: u32 };
+/// Key-tiled attention over a sliding layer (f32_attention_prepare_kv_f16_ring, q8_attention_softmax_f16_window).
+const RingBlasPush = extern struct { b: Q8BlasPush, window: u32, ring: u32, stage_base: u32 };
 /// Keys per tile of the key-tiled prefill attention.
 const tiled_max_keys: u32 = 1024;
 
@@ -302,12 +304,18 @@ const Pipelines = struct {
     gemma_kv_ring_store: CudaPipeline,
     gemma_attention_split: CudaPipeline,
     gemma_attention_split_seq: CudaPipeline,
+    /// The two above for sliding layers, whose ring is F32 beside a Q8 cache.
+    gemma_attention_split_swa: CudaPipeline,
+    gemma_attention_split_swa_seq: CudaPipeline,
     gemma_attention_split_combine: CudaPipeline,
     gemma_attention_split_combine_seq: CudaPipeline,
     tiled_prepare_q: CudaPipeline,
     tiled_prepare_kv: CudaPipeline,
     tiled_softmax: CudaPipeline,
     tiled_finish: CudaPipeline,
+    tiled_prepare_kv_ring: CudaPipeline,
+    tiled_softmax_window: CudaPipeline,
+    muse_attention_split_combine_q8: CudaPipeline,
     kv_write_q8: CudaPipeline,
     kv_write_batched_q8: CudaPipeline,
     kv_q8_store_seq: CudaPipeline,
@@ -507,6 +515,46 @@ const BatchScratch = struct {
     tile_expert: CudaBuffer, // [(P + 64*n_experts)/64] u32 (expert id per 64-tile or 0xFFFFFFFF)
 };
 
+/// The start of the last served prompt, for a next one that continues it (a
+/// chat resends its history every turn). Layers that keep position p in row p
+/// still hold it; a sliding layer's ring does not, once later positions wrap
+/// onto its rows, so the rings are kept as this prefix left them.
+const PromptCheckpoint = struct {
+    tokens: std.ArrayList(u32) = .empty,
+    /// Each ring layer's K, then its V, in pinned host memory.
+    rings: ?[]u8 = null,
+    /// The prefill chunk that reached it. Another would split the rest of the
+    /// prompt, and so round it, differently from a prefill in full.
+    chunk: u32 = 0,
+    valid: bool = false,
+
+    /// How many of `tokens` it saves: all it holds when they lead `tokens` and
+    /// leave at least one to prefill, else none.
+    fn reuse(self: *const PromptCheckpoint, tokens: []const u32, chunk: u32) usize {
+        const n = self.tokens.items.len;
+        if (!self.valid or self.chunk != chunk or n >= tokens.len) return 0;
+        return if (std.mem.eql(u32, self.tokens.items, tokens[0..n])) n else 0;
+    }
+
+    fn deinit(self: *PromptCheckpoint, a: std.mem.Allocator) void {
+        if (self.rings) |host| buffer.freeHost(host);
+        self.tokens.deinit(a);
+        self.* = .{};
+    }
+};
+
+test "a kept prompt serves only a longer one that starts with it" {
+    var held = PromptCheckpoint{ .chunk = 2, .valid = true };
+    defer held.tokens.deinit(std.testing.allocator);
+    try held.tokens.appendSlice(std.testing.allocator, &.{ 1, 2, 3, 4 });
+    try std.testing.expectEqual(@as(usize, 4), held.reuse(&.{ 1, 2, 3, 4, 5 }, 2));
+    for ([_][]const u32{ &.{ 1, 2, 3, 4 }, &.{ 1, 2, 3 }, &.{ 1, 2, 9, 4, 5 } }) |other|
+        try std.testing.expectEqual(@as(usize, 0), held.reuse(other, 2));
+    try std.testing.expectEqual(@as(usize, 0), held.reuse(&.{ 1, 2, 3, 4, 5 }, 4));
+    held.valid = false;
+    try std.testing.expectEqual(@as(usize, 0), held.reuse(&.{ 1, 2, 3, 4, 5 }, 2));
+}
+
 pub const ForwardGemma = struct {
     allocator: std.mem.Allocator,
     ctx: ?*shim.CudaCtx,
@@ -581,6 +629,22 @@ pub const ForwardGemma = struct {
     /// existing kernels run, so short contexts keep their results.
     /// ZINC_GEMMA_SPLIT_MIN overrides it.
     split_min: u32 = split_min_default,
+    /// Whether decode on sliding layers takes the split-key kernels too, and
+    /// whether the long prefill attends to them in key tiles. On for Muse on
+    /// the 16 GB placement (ZINC_GEMMA_SPLIT_SWA, ZINC_GEMMA_TILED_SWA). The
+    /// tiles hold F16 K/V, as the global layers' tiles do on every card. Over
+    /// 4,500 teacher-forced positions they moved Muse's mean NLL by +0.005 +-
+    /// 0.005, no more than the split kernels' reordered F32 sums (+0.004 +-
+    /// 0.005), and doubled prefill.
+    split_swa: bool = false,
+    tiled_swa: bool = false,
+    /// The fewest prompt tokens whose GEMMs quantize the activations, as
+    /// decode does; fewer take the F32 tile kernels. Those cost 2.2 ms a
+    /// matrix on a 9070 XT however few the tokens, so a prompt that left a
+    /// 7-token last chunk spent 0.9 s on it: 1 for Muse on the 16 GB placement.
+    q8_gemm_min_t: u32 = 16,
+    /// Keys per split block (ZINC_GEMMA_SPLIT_KEYS).
+    split_keys: u32 = split_keys_default,
     /// Split-key partials: rows x n_head x split_max x (head_dim + 2) floats.
     split_part: ?CudaBuffer = null,
     split_part_rows: u32 = 0,
@@ -626,6 +690,13 @@ pub const ForwardGemma = struct {
     kv_v_f16_slots: ?[]CudaBuffer = null,
     n_slots: u32 = 0,
     slot_ctx: u32 = 0,
+    /// Whether a served prompt that continues the last one skips what they
+    /// share: on for Muse on the 16 GB placement (ZINC_PROMPT_CACHE), with one
+    /// request slot.
+    prompt_cache_on: bool = false,
+    prompt_checkpoint: PromptCheckpoint = .{},
+    /// Tokens the last prefill took from `prompt_checkpoint`.
+    last_prefill_cached: usize = 0,
     // E28 degradation fix: persistent device scratch for the per-step batched
     // decode positions[]/slots[] uploads. Allocated ONCE alongside the slot KV
     // (sized to n_slots, the max batch ≥ B) and reused every `decodeBatch` step
@@ -876,8 +947,9 @@ pub const ForwardGemma = struct {
         // have 8 query heads per KV head of 512 dims, Muse's 16 of 128.
         const split_g16 = global_group > 8;
         const split_ok = (global_group <= 8 and hd_full <= 512) or (global_group <= 16 and hd_full <= 256);
-        // Only the split-key kernels read a Q8 cache in decode, and Muse
-        // Glimmer (trained to 131,072 positions) never needs one. Past
+        // Only the split-key kernels read a Q8 cache in decode. Muse Glimmer
+        // (trained to 131,072 positions) keeps one only on a 16 GB card, past
+        // native_memory_estimate.muse_small_card_f32_context. Past
         // 131,072 positions Q8 is the default only where F32 cannot fit the
         // card (native_memory_estimate.gemmaKeepsF32): Gemma 4 26B-A4B keeps
         // F32 at 262,144 on a 32 GB card, the 31B takes Q8. A server's plan
@@ -889,7 +961,8 @@ pub const ForwardGemma = struct {
             if (native_memory_estimate.gemmaKeepsF32(try model.deviceWeightBytes(), kvCacheBytes(geom, .f32, plain, max_ctx), shim.cuda_total_memory(ctx)))
                 requested_kv = .f32;
         }
-        const global_kv: kv_storage.Format = if (split_ok and !d.is_muse and hd_full % 32 == 0) requested_kv else .f32;
+        const small_muse = is_rocm and is_muse and model.placement.host_embeddings;
+        const global_kv: kv_storage.Format = if (split_ok and (!d.is_muse or small_muse) and hd_full % 32 == 0) requested_kv else .f32;
         if (requested_kv != global_kv) log.info("Gemma engine: this model keeps F32 K/V on every layer", .{});
         const q8 = global_kv == .q8;
         pipes.gemma_attention_split = try init_guard.createPipeline(src.ptr, if (split_g16)
@@ -898,6 +971,8 @@ pub const ForwardGemma = struct {
         pipes.gemma_attention_split_seq = try init_guard.createPipeline(src.ptr, if (split_g16)
             (if (q8) "gemma_attention_split_g16_q8kv_seq" else "gemma_attention_split_g16_seq")
         else if (q8) "gemma_attention_split_g8_q8kv_seq" else "gemma_attention_split_g8_seq");
+        pipes.gemma_attention_split_swa = try init_guard.createPipeline(src.ptr, if (split_g16) "gemma_attention_split_g16" else "gemma_attention_split_g8");
+        pipes.gemma_attention_split_swa_seq = try init_guard.createPipeline(src.ptr, if (split_g16) "gemma_attention_split_g16_seq" else "gemma_attention_split_g8_seq");
         pipes.gemma_attention_split_combine = try init_guard.createPipeline(src.ptr, "gemma_attention_split_combine");
         pipes.gemma_attention_split_combine_seq = try init_guard.createPipeline(src.ptr, "gemma_attention_split_combine_seq");
         // Key-tiled prefill attention for long prompts' global layers.
@@ -908,6 +983,9 @@ pub const ForwardGemma = struct {
         pipes.kv_q8_store_seq = try init_guard.createPipeline(src.ptr, "gemma_kv_q8_store_seq");
         pipes.tiled_softmax = try init_guard.createPipeline(src.ptr, "q8_attention_softmax_f16");
         pipes.tiled_finish = try init_guard.createPipeline(src.ptr, "q8_attention_finish");
+        pipes.tiled_prepare_kv_ring = try init_guard.createPipeline(src.ptr, "f32_attention_prepare_kv_f16_ring");
+        pipes.tiled_softmax_window = try init_guard.createPipeline(src.ptr, "q8_attention_softmax_f16_window");
+        pipes.muse_attention_split_combine_q8 = try init_guard.createPipeline(src.ptr, "muse_attention_split_combine_q8");
         pipes.geglu = try init_guard.createPipeline(src.ptr, "geglu");
         pipes.swiglu = try init_guard.createPipeline(src.ptr, "swiglu");
         pipes.sigmoid_mul = try init_guard.createPipeline(src.ptr, "sigmoid_mul");
@@ -1201,9 +1279,18 @@ pub const ForwardGemma = struct {
         self.mirror_plan_bytes = mirror_bytes;
         if (cache_groups.len > 0) self.q8_f16_cache = std.AutoHashMap(usize, CudaBuffer).init(allocator);
 
+        // The 16 GB placement has no room for the F16 K/V that Muse's hipBLAS
+        // decode reads, and the per-head kernels read a layer's K and V again
+        // for each of the 16 query heads that share them. So there the split
+        // kernels start much sooner and take the sliding layers as well.
+        self.split_swa = split_ok and sameHeads(geom) and envFlag("ZINC_GEMMA_SPLIT_SWA", small_muse);
+        self.tiled_swa = sameHeads(geom) and envFlag("ZINC_GEMMA_TILED_SWA", small_muse);
+        if (small_muse) self.q8_gemm_min_t = 1;
+        self.prompt_cache_on = envFlag("ZINC_PROMPT_CACHE", small_muse);
         // An override may only lower the threshold: past 16,384 keys the
         // per-head kernels' scores no longer fit their shared memory.
-        self.split_min = if (split_ok) @min(envU32("ZINC_GEMMA_SPLIT_MIN", split_min_default), split_min_default) else std.math.maxInt(u32);
+        self.split_min = if (split_ok) @min(envU32("ZINC_GEMMA_SPLIT_MIN", if (small_muse) split_min_small_card else split_min_default), split_min_default) else std.math.maxInt(u32);
+        self.split_keys = @max(32, envU32("ZINC_GEMMA_SPLIT_KEYS", if (self.split_swa) split_keys_small_card else split_keys_default));
         errdefer self.q8_f16_planned.deinit(allocator);
         try self.applyPrefillPlan(plan);
         if (max_ctx > self.split_min or global_kv == .q8) {
@@ -1296,8 +1383,13 @@ pub const ForwardGemma = struct {
     /// kernels: past `split_min`, and always on a Q8 cache, which only they
     /// read (init then builds their _q8kv twins as these pipelines).
     /// (ZINC_ROCM_DECODE_Q8_* quantize activations, not the cache.)
+    /// They read rows [0, span): on a sliding layer that is its window only
+    /// while nothing has left the window, or in a ring, which holds nothing
+    /// else (swaRingFor).
     fn useSplit(self: *const ForwardGemma, L: u32, seq_len: u32) bool {
-        return !self.geom[L].is_swa and (seq_len > self.split_min or self.global_kv == .q8);
+        if (!self.geom[L].is_swa) return seq_len > self.split_min or self.global_kv == .q8;
+        return self.split_swa and self.attnSpan(L, seq_len) > self.split_min and
+            (self.swa_ring != 0 or seq_len <= self.d.sliding_window);
     }
 
     /// The key count past which useSplit splits the global layers: none with
@@ -1359,27 +1451,33 @@ pub const ForwardGemma = struct {
     /// Split-key decode over layer L with `rows` query rows whose longest
     /// sequence has `max_seq_len` keys, into `out` [rows, n_head * head_dim].
     /// `seq`: each row's keys come from its slot and position buffers.
-    fn splitAttention(self: *ForwardGemma, cmd: *command.CudaCommand, L: u32, rows: u32, max_seq_len: u32, q: *const CudaBuffer, k: *const CudaBuffer, v: *const CudaBuffer, out: *const CudaBuffer, seq: ?[2]*const CudaBuffer, slot_ctx: u32) !void {
+    fn splitAttention(self: *ForwardGemma, cmd: *command.CudaCommand, L: u32, rows: u32, max_seq_len: u32, q: *const CudaBuffer, k: *const CudaBuffer, v: *const CudaBuffer, out: SplitOutput, seq: ?[2]*const CudaBuffer, slot_ctx: u32) !void {
         const g = self.geom[L];
         if (self.split_part == null or self.split_part_rows < rows) return error.SplitAttentionNotAllocated;
         const part = &self.split_part.?;
-        const plan = splitPlan(max_seq_len);
+        const keys = self.attnSpan(L, max_seq_len);
+        const plan = splitPlan(keys, self.split_keys);
         const push = GemmaSplitPush{
             .head_dim = g.head_dim,
             .n_heads = self.d.n_head,
             .n_kv_heads = g.n_kv_head,
-            .seq_len = max_seq_len,
+            .seq_len = keys,
             .slot_ctx = slot_ctx,
             .scale_bits = if (self.d.attn_scale != 0) @bitCast(self.d.attn_scale) else 0,
             .chunk = plan.chunk,
             .splits = plan.splits,
         };
         if (seq) |bufs| {
-            cmd.dispatch(&self.pipes.gemma_attention_split_seq, .{ g.n_kv_head, plan.splits, rows }, .{ 256, 1, 1 }, &.{ q, k, v, part, bufs[0], bufs[1] }, &push, @sizeOf(GemmaSplitPush), 0);
-            cmd.dispatch(&self.pipes.gemma_attention_split_combine_seq, .{ self.d.n_head, rows, 1 }, .{ 256, 1, 1 }, &.{ part, out, bufs[0] }, &push, @sizeOf(GemmaSplitPush), 0);
+            const pipe = if (g.is_swa) &self.pipes.gemma_attention_split_swa_seq else &self.pipes.gemma_attention_split_seq;
+            cmd.dispatch(pipe, .{ g.n_kv_head, plan.splits, rows }, .{ 256, 1, 1 }, &.{ q, k, v, part, bufs[0], bufs[1] }, &push, @sizeOf(GemmaSplitPush), 0);
+            switch (out) {
+                .row => |dst| cmd.dispatch(&self.pipes.gemma_attention_split_combine_seq, .{ self.d.n_head, rows, 1 }, .{ 256, 1, 1 }, &.{ part, dst, bufs[0] }, &push, @sizeOf(GemmaSplitPush), 0),
+                .muse_q8 => |m| cmd.dispatch(&self.pipes.muse_attention_split_combine_q8, .{ self.d.n_head, 1, 1 }, .{ 256, 1, 1 }, &.{ part, m.gate, m.packed_row, bufs[0] }, &push, @sizeOf(GemmaSplitPush), 0),
+            }
         } else {
-            cmd.dispatch(&self.pipes.gemma_attention_split, .{ g.n_kv_head, plan.splits, rows }, .{ 256, 1, 1 }, &.{ q, k, v, part }, &push, @sizeOf(GemmaSplitPush), 0);
-            cmd.dispatch(&self.pipes.gemma_attention_split_combine, .{ self.d.n_head, rows, 1 }, .{ 256, 1, 1 }, &.{ part, out }, &push, @sizeOf(GemmaSplitPush), 0);
+            const pipe = if (g.is_swa) &self.pipes.gemma_attention_split_swa else &self.pipes.gemma_attention_split;
+            cmd.dispatch(pipe, .{ g.n_kv_head, plan.splits, rows }, .{ 256, 1, 1 }, &.{ q, k, v, part }, &push, @sizeOf(GemmaSplitPush), 0);
+            cmd.dispatch(&self.pipes.gemma_attention_split_combine, .{ self.d.n_head, rows, 1 }, .{ 256, 1, 1 }, &.{ part, out.row }, &push, @sizeOf(GemmaSplitPush), 0);
         }
     }
 
@@ -1543,7 +1641,9 @@ pub const ForwardGemma = struct {
         // on one takes the long prefill, short ones included. Deliberate: a Q8
         // cache keeps one prefill path. Attending over the batch's staged F32
         // rows instead would be a second numerics path for short prompts.
+        self.last_prefill_cached = 0;
         if (tokens.len > self.long_prefill_min or self.global_kv == .q8) return self.prefillLong(tokens);
+        self.prompt_checkpoint.valid = false; // the paths below write rows from 0
         // Use the absolute-position chunked path when the model needs a smaller
         // scratch allocation. Allocate and retry before writing any KV.
         const constrained = self.model.placement.host_embeddings;
@@ -1579,14 +1679,73 @@ pub const ForwardGemma = struct {
         log.info("Gemma long prefill: {d} tokens per chunk for {d} prompt tokens", .{ capacity, tokens.len });
         self.long_prefill = true;
         defer self.long_prefill = false;
-        var start: usize = 0;
+        const keep = self.prompt_cache_on and self.n_slots == 1 and self.d.n_experts == 0;
+        const held = &self.prompt_checkpoint;
+        var start: usize = if (keep) held.reuse(tokens, capacity) else 0;
+        held.valid = start > 0;
+        errdefer held.valid = false;
+        if (start > 0) {
+            self.copyRings(start, .restore);
+            self.last_prefill_cached = start;
+            log.info("Reused {d}/{d} prompt tokens from the last request", .{ start, tokens.len });
+        }
+        // The end of the prompt opens the reply, which the next one replaces.
+        const checkpoint = if (keep) (tokens.len -| 64) / capacity * capacity else 0;
         var next: u32 = 0;
         while (start < tokens.len) {
             const end = @min(tokens.len, start + capacity);
             next = try self.prefillBatchedRange(tokens[start..end], @intCast(start), true, end == tokens.len);
+            if (end == checkpoint) self.keepPrompt(tokens[0..end], capacity);
             start = end;
         }
         return next;
+    }
+
+    /// Keeps the prompt prefix `tokens`, just prefilled in chunks of `chunk`,
+    /// for a next prompt that continues it. Short of memory, it prefills in full.
+    fn keepPrompt(self: *ForwardGemma, tokens: []const u32, chunk: u32) void {
+        const held = &self.prompt_checkpoint;
+        held.valid = false;
+        held.tokens.resize(self.allocator, tokens.len) catch return;
+        @memcpy(held.tokens.items, tokens);
+        if (held.rings == null) {
+            var bytes: usize = 0;
+            for (0..self.d.n_layers) |li| bytes += 2 * self.ringBytes(@intCast(li));
+            held.rings = buffer.allocHost(u8, bytes) catch {
+                log.warn("No host memory to keep the prompt for the next request ({d} MiB)", .{bytes >> 20});
+                return;
+            };
+        }
+        self.copyRings(tokens.len, .save);
+        held.chunk = chunk;
+        held.valid = true;
+    }
+
+    /// Bytes of layer L's K or V ring, mirror included; 0 without a ring.
+    fn ringBytes(self: *const ForwardGemma, L: u32) usize {
+        return if (self.ringOf(L) == 0) 0 else self.kvRows(L, self.slot_ctx) * self.kvRowBytes(L);
+    }
+
+    /// Copies every ring, as `n` prompt tokens left it, to `prompt_checkpoint`
+    /// or back. The copies take their place in the stream: ahead of the chunks
+    /// that overwrite or read these rows.
+    fn copyRings(self: *ForwardGemma, n: usize, way: enum { save, restore }) void {
+        var at: usize = 0;
+        for (0..self.d.n_layers) |li| {
+            const L: u32 = @intCast(li);
+            const room = self.ringBytes(L);
+            if (room == 0) continue;
+            // Before the ring wraps, position p is row p and the rest is unused.
+            const bytes = if (self.swa_mirror) room else @min(room, n * self.kvRowBytes(L));
+            for ([_]*const CudaBuffer{ &self.kv_k[li], &self.kv_v[li] }) |ring| {
+                const host = self.prompt_checkpoint.rings.?[at..][0..bytes];
+                switch (way) {
+                    .save => buffer.downloadAsync(self.ctx, ring, host),
+                    .restore => buffer.uploadAsync(self.ctx, ring, host),
+                }
+                at += room;
+            }
+        }
     }
 
     /// Batch scratch and key-tiled attention scratch for a long-prefill chunk
@@ -1657,15 +1816,21 @@ pub const ForwardGemma = struct {
     /// binds the BLAS handle to that stream when it creates the context
     /// (`hipblasSetStream` / `cublasSetStream`, the only calls that set it).
     /// `cmd` must come from `self.ctx`, whose handle the GEMMs use.
-    fn tiledAttention(self: *ForwardGemma, cmd: *command.CudaCommand, L: u32, T: u32, base: u32, b: *BatchScratch) !void {
+    /// A sliding layer's rows see only its window: `stage` holds the chunk's own
+    /// K/V when the cache is a ring that does not have them yet.
+    fn tiledAttention(self: *ForwardGemma, cmd: *command.CudaCommand, L: u32, T: u32, base: u32, b: *BatchScratch, stage: ?[2]*const CudaBuffer) !void {
         const d = self.d;
         const g = self.geom[L];
         const s = if (self.tiled) |*t| t else return error.TiledAttentionNotAllocated;
         if (s.capacity < T) return error.TiledAttentionNotAllocated;
         const total = base + T;
+        // From the first key the chunk's first row sees.
+        const window: u32 = if (g.is_swa) d.sliding_window else 0;
+        const first: u32 = if (window != 0) (base + 1) -| window else 0;
+        const span = total - first;
         // Equal key tiles: 1500 keys run as 2 x 768, not 1024 + a mostly masked 1024.
-        const keys = @min(tiled_max_keys, ceilDiv(ceilDiv(total, ceilDiv(total, tiled_max_keys)), 64) * 64);
-        var push = Q8BlasPush{ .hd = g.head_dim, .heads = d.n_head, .kv_heads = g.n_kv_head, .rows = T, .scale = if (d.attn_scale != 0) @bitCast(d.attn_scale) else 0, .sink = 0, .base = base, .start = 0, .keys = keys };
+        const keys = @min(tiled_max_keys, ceilDiv(ceilDiv(span, ceilDiv(span, tiled_max_keys)), 64) * 64);
+        var push = Q8BlasPush{ .hd = g.head_dim, .heads = d.n_head, .kv_heads = g.n_kv_head, .rows = T, .scale = if (d.attn_scale != 0) @bitCast(d.attn_scale) else 0, .sink = 0, .base = base, .start = first, .keys = keys };
         const n = d.n_head * T * g.head_dim;
         cmd.dispatch(&self.pipes.tiled_prepare_q, .{ ceilDiv(n, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &s.q, &s.acc, &s.state }, &push, @sizeOf(Q8BlasPush), 0);
         const rows = (d.n_head / g.n_kv_head) * T; // query rows per KV head
@@ -1673,9 +1838,20 @@ pub const ForwardGemma = struct {
         const kv_stride: i64 = @as(i64, keys) * g.head_dim;
         const score_stride: i64 = @as(i64, rows) * keys;
         while (push.start < total) : (push.start += keys) {
-            cmd.dispatch(&self.pipes.tiled_prepare_kv, .{ ceilDiv(g.n_kv_head * keys * g.head_dim, 1024), 1, 1 }, .{ 256, 1, 1 }, &.{ &self.kv_k[L], &self.kv_v[L], &s.k, &s.v }, &push, @sizeOf(Q8BlasPush), 0);
+            const ring_push = RingBlasPush{ .b = push, .window = window, .ring = self.ringOf(L), .stage_base = if (stage != null) base else no_kv_row };
+            const kv_grid = .{ ceilDiv(g.n_kv_head * keys * g.head_dim, 1024), 1, 1 };
+            if (window != 0) {
+                const staged: [2]*const CudaBuffer = stage orelse .{ &self.kv_k[L], &self.kv_v[L] };
+                cmd.dispatch(&self.pipes.tiled_prepare_kv_ring, kv_grid, .{ 256, 1, 1 }, &.{ &self.kv_k[L], &self.kv_v[L], staged[0], staged[1], &s.k, &s.v }, &ring_push, @sizeOf(RingBlasPush), 0);
+            } else {
+                cmd.dispatch(&self.pipes.tiled_prepare_kv, kv_grid, .{ 256, 1, 1 }, &.{ &self.kv_k[L], &self.kv_v[L], &s.k, &s.v }, &push, @sizeOf(Q8BlasPush), 0);
+            }
             shim.cuda_cublas_hgemm_strided_batched(self.ctx, 1, 0, keys, rows, g.head_dim, s.k.handle, 0, g.head_dim, kv_stride, s.q.handle, 0, g.head_dim, q_stride, s.scores.handle, 0, keys, score_stride, g.n_kv_head, 0);
-            cmd.dispatch(&self.pipes.tiled_softmax, .{ d.n_head, T, 1 }, .{ 256, 1, 1 }, &.{ &s.scores, &s.acc, &s.state, &s.probabilities }, &push, @sizeOf(Q8BlasPush), 0);
+            if (window != 0) {
+                cmd.dispatch(&self.pipes.tiled_softmax_window, .{ d.n_head, T, 1 }, .{ 256, 1, 1 }, &.{ &s.scores, &s.acc, &s.state, &s.probabilities }, &ring_push, @sizeOf(RingBlasPush), 0);
+            } else {
+                cmd.dispatch(&self.pipes.tiled_softmax, .{ d.n_head, T, 1 }, .{ 256, 1, 1 }, &.{ &s.scores, &s.acc, &s.state, &s.probabilities }, &push, @sizeOf(Q8BlasPush), 0);
+            }
             shim.cuda_cublas_hgemm_strided_batched(self.ctx, 0, 0, g.head_dim, rows, keys, s.v.handle, 0, g.head_dim, kv_stride, s.probabilities.handle, 0, keys, score_stride, s.acc.handle, 0, g.head_dim, q_stride, g.n_kv_head, 1);
         }
         cmd.dispatch(&self.pipes.tiled_finish, .{ ceilDiv(n, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &s.acc, &s.state, &s.sinks, &b.attn_out }, &push, @sizeOf(Q8BlasPush), 0);
@@ -2397,8 +2573,8 @@ pub const ForwardGemma = struct {
             const store = KvWriteBatchPush{ .kv_dim = g.kv_dim, .dst_base = base_position, .T = T };
             cmd.dispatch(&self.pipes.kv_write_batched_q8, .{ ceilDiv(g.kv_dim, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &k_dest, &self.kv_k[L], &v_dest, &self.kv_v[L] }, &store, @sizeOf(KvWriteBatchPush), 0);
         }
-        if (chunked and self.long_prefill and ring == 0 and !g.is_swa) {
-            try self.tiledAttention(&cmd, L, T, base_position, b);
+        if (chunked and self.long_prefill and (if (g.is_swa) self.tiled_swa else ring == 0)) {
+            try self.tiledAttention(&cmd, L, T, base_position, b, if (ring != 0) .{ &k_dest, &v_dest } else null);
         } else if (chunked) {
             // Treat query rows as a batch of positions in the same cache. This
             // existing kernel keeps causal/SWA limits absolute and launches all
@@ -2609,6 +2785,8 @@ pub const ForwardGemma = struct {
         if (self.kv_k_slots == null) return error.SlotKvNotAllocated;
         const B: u32 = @intCast(tokens.len);
         std.debug.assert(positions.len == B and slots.len == B and out_tokens.len == B);
+        // A prompt prefilled here token by token overwrites the kept one.
+        if (std.mem.min(u32, positions) < self.prompt_checkpoint.tokens.items.len) self.prompt_checkpoint.valid = false;
 
         // Effort 28 B==1 matvec fast path: when this step batches a single
         // sequence, route the per-layer projection/FFN GEMMs to the tuned matvec
@@ -2917,24 +3095,26 @@ pub const ForwardGemma = struct {
         const mirror: u32 = @intFromBool(ring != 0 and self.swa_mirror);
         // A Q8 layer's writer leaves each row's F32 K/V in staging row
         // slots[b] (one row a slot: slot_ctx 1, a ring of 1); the rows are
-        // quantized into the cache below. Muse never keeps a Q8 cache.
+        // quantized into the cache below.
         const q8_kv = self.layerQ8(L);
-        if (q8_kv and (d.is_muse or self.kv_stage_rows < self.n_slots)) return error.KvStageNotAllocated;
+        if (q8_kv and self.kv_stage_rows < self.n_slots) return error.KvStageNotAllocated;
+        const write_rows: u32 = if (q8_kv) 1 else slot_rows;
+        const write_ring: u32 = if (q8_kv) 1 else ring;
+        const k_dst: *const CudaBuffer = if (q8_kv) &self.kv_stage_k.? else &kk[L];
+        const v_dst: *const CudaBuffer = if (q8_kv) &self.kv_stage_v.? else &vv[L];
         if (d.is_muse) {
             const write_f16 = self.kv_k_f16_slots != null and self.kv_v_f16_slots != null;
             const k16: *const CudaBuffer = if (self.kv_k_f16_slots) |ks| &ks[L] else &b.act_f16;
             const v16: *const CudaBuffer = if (self.kv_v_f16_slots) |vs| &vs[L] else &b.act_f16;
-            const qkv = MuseQkvSeqPush{ .head_dim = g.head_dim, .eps = d.rms_eps, .rope_dim = g.rope_dim, .n_head = d.n_head, .n_kv_head = g.n_kv_head, .slot_ctx = slot_rows, .use_rope = @intFromBool(g.is_swa), .write_f16 = @intFromBool(write_f16), .ring = ring, .mirror = mirror };
-            cmd.dispatch(&self.pipes.muse_norm_qkv_seq, .{ d.n_head + 2 * g.n_kv_head, B, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &b.k, v_in, &wqn.gpu_buffer, &wkn.gpu_buffer, inv_freq, &b.q, &kk[L], &vv[L], &b.act_f16, k16, v16, pos_buf, slot_buf }, &qkv, @sizeOf(MuseQkvSeqPush), nr_sh);
+            const qkv = MuseQkvSeqPush{ .head_dim = g.head_dim, .eps = d.rms_eps, .rope_dim = g.rope_dim, .n_head = d.n_head, .n_kv_head = g.n_kv_head, .slot_ctx = write_rows, .use_rope = @intFromBool(g.is_swa), .write_f16 = @intFromBool(write_f16 and !q8_kv), .ring = write_ring, .mirror = mirror };
+            cmd.dispatch(&self.pipes.muse_norm_qkv_seq, .{ d.n_head + 2 * g.n_kv_head, B, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &b.k, v_in, &wqn.gpu_buffer, &wkn.gpu_buffer, inv_freq, &b.q, k_dst, v_dst, &b.act_f16, k16, v16, pos_buf, slot_buf }, &qkv, @sizeOf(MuseQkvSeqPush), nr_sh);
         } else {
-            const qkv = RmsRopeQkvSeqPush{ .head_dim = g.head_dim, .eps = d.rms_eps, .rope_dim = g.rope_dim, .n_head = d.n_head, .n_kv_head = g.n_kv_head, .slot_ctx = if (q8_kv) 1 else slot_rows, .ring = if (q8_kv) 1 else ring, .mirror = mirror };
-            const k_dst: *const CudaBuffer = if (q8_kv) &self.kv_stage_k.? else &kk[L];
-            const v_dst: *const CudaBuffer = if (q8_kv) &self.kv_stage_v.? else &vv[L];
+            const qkv = RmsRopeQkvSeqPush{ .head_dim = g.head_dim, .eps = d.rms_eps, .rope_dim = g.rope_dim, .n_head = d.n_head, .n_kv_head = g.n_kv_head, .slot_ctx = write_rows, .ring = write_ring, .mirror = mirror };
             cmd.dispatch(&self.pipes.rms_norm_rope_qkv_seq, .{ d.n_head + 2 * g.n_kv_head, B, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &b.k, v_in, &wqn.gpu_buffer, &wkn.gpu_buffer, inv_freq, &b.q, k_dst, v_dst, pos_buf, slot_buf }, &qkv, @sizeOf(RmsRopeQkvSeqPush), nr_sh);
-            if (q8_kv) {
-                const store = GemmaKvQ8RowsPush{ .kv_dim = g.kv_dim, .slot_ctx = slot_rows };
-                cmd.dispatch(&self.pipes.kv_q8_store_seq, .{ ceilDiv(g.kv_dim, 256), B, 1 }, .{ 256, 1, 1 }, &.{ k_dst, &kk[L], v_dst, &vv[L], pos_buf, slot_buf }, &store, @sizeOf(GemmaKvQ8RowsPush), 0);
-            }
+        }
+        if (q8_kv) {
+            const store = GemmaKvQ8RowsPush{ .kv_dim = g.kv_dim, .slot_ctx = slot_rows };
+            cmd.dispatch(&self.pipes.kv_q8_store_seq, .{ ceilDiv(g.kv_dim, 256), B, 1 }, .{ 256, 1, 1 }, &.{ k_dst, &kk[L], v_dst, &vv[L], pos_buf, slot_buf }, &store, @sizeOf(GemmaKvQ8RowsPush), 0);
         }
 
         // (3) ONE batched per-seq causal (sliding-window on SWA) softmax attention:
@@ -2954,10 +3134,11 @@ pub const ForwardGemma = struct {
         const use_gemma_blas_attn = !use_split and is_rocm and !d.is_muse and B == 1 and
             !self.capturing and self.kvWindowContiguous(L) and envFlag("ZINC_ROCM_GEMMA_ATTN_BLAS", is_rocm);
         if (use_split) {
-            try self.splitAttention(&cmd, L, B, max_seq_len, &b.q, &kk[L], &vv[L], &b.attn_out, .{ pos_buf, slot_buf }, slot_rows);
+            const muse_q8 = d.is_muse and q8_o;
+            try self.splitAttention(&cmd, L, B, max_seq_len, &b.q, &kk[L], &vv[L], if (muse_q8) .{ .muse_q8 = .{ .gate = &b.gate, .packed_row = &b.act_q8 } } else .{ .row = &b.attn_out }, .{ pos_buf, slot_buf }, slot_rows);
             const qp = QuantActPush{ .K = g.q_dim, .T = 1 };
-            if (d.is_muse and q8_o) {
-                cmd.dispatch(&self.pipes.sigmoid_mul_quant_q8, .{ ceilDiv(g.q_dim, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &b.attn_out, &b.gate, &b.act_q8 }, &qp, @sizeOf(QuantActPush), 0);
+            if (muse_q8) {
+                // Gated and packed by the split's combine step.
             } else if (d.is_muse) {
                 const sm = SigmoidMulPush{ .N = B * g.q_dim };
                 cmd.dispatch(&self.pipes.sigmoid_mul, .{ ceilDiv(B * g.q_dim, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.attn_out, &b.gate, &b.attn_out }, &sm, @sizeOf(SigmoidMulPush), 0);
@@ -3209,7 +3390,7 @@ pub const ForwardGemma = struct {
             // full-weight dequantization cost of hipBLAS on short/medium prompts.
             if (comptime is_rocm) {
                 const q8_wmma = envFlag("ZINC_ROCM_GEMMA_Q8_PREFILL", true);
-                if (T >= 16 and idx <= 3 and (idx != 3 or q8_wmma)) {
+                if (T >= self.q8_gemm_min_t and idx <= 3 and (idx != 3 or q8_wmma)) {
                     const b = &self.batch.?;
                     if (!a_preconv) {
                         const qp = QuantActPush{ .K = K, .T = T };
@@ -3245,14 +3426,15 @@ pub const ForwardGemma = struct {
                         2 => &self.pipes.gemm_q6k_wmma_i8,
                         else => &self.pipes.gemm_q8_0_wmma_i8,
                     };
-                    const tail = T % 112;
-                    const use_t16_tail = !use_t48 and !use_t64 and !use_t80 and T > 112 and tail > 0 and tail <= 16;
+                    // Fewer than 16 tokens are a tail with no tiles before it.
+                    const tail = if (T < 16) T else T % 112;
+                    const use_t16_tail = T < 16 or (!use_t48 and !use_t64 and !use_t80 and T > 112 and tail > 0 and tail <= 16);
                     const main_tiles = if (use_t16_tail) T / 112 else ceilDiv(T, 112);
                     const q8_m32 = use_t64 and idx == 3 and envFlag("ZINC_Q8_M32", false);
                     const q8_m64 = use_t64 and idx == 3 and !q8_m32 and envFlag("ZINC_Q8_M64", false);
                     const tile_rows: u32 = if (q8_m32) 32 else if (q8_m64) 64 else 128;
                     const threads: u32 = if (q8_m32) 64 else if (q8_m64) 128 else 256;
-                    cmd.dispatch(qpipe, .{ ceilDiv(M, tile_rows), main_tiles, 1 }, .{ threads, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, y }, &q8push, @sizeOf(GemmPush), 0);
+                    if (main_tiles > 0) cmd.dispatch(qpipe, .{ ceilDiv(M, tile_rows), main_tiles, 1 }, .{ threads, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, y }, &q8push, @sizeOf(GemmPush), 0);
                     if (use_t16_tail) {
                         const tail_pipe = switch (idx) {
                             0 => &self.pipes.gemm_q4k_wmma_i8_t16,
@@ -3608,6 +3790,7 @@ pub const ForwardGemma = struct {
             shim.cuda_graph_free(handle);
             graph.* = null;
         };
+        self.prompt_checkpoint.deinit(self.allocator);
         if (self.kv_k_slots) |ks| {
             for (ks) |*b| buffer.freeBuffer(b);
             self.allocator.free(ks);
@@ -3879,7 +4062,7 @@ pub const ForwardGemma = struct {
         const gqa2 = is_rocm and d.n_head == 2 * g.n_kv_head and
             envFlag("ZINC_ROCM_GEMMA_GQA2", is_rocm);
         if (use_split) {
-            try self.splitAttention(&cmd, L, 1, seq_len, &self.q_buf, &self.kv_k[L], &self.kv_v[L], &self.attn_out_buf, null, 0);
+            try self.splitAttention(&cmd, L, 1, seq_len, &self.q_buf, &self.kv_k[L], &self.kv_v[L], .{ .row = &self.attn_out_buf }, null, 0);
         } else if (use_blas_attn) {
             // Express GQA attention as two strided fp32 GEMMs. The KV cache and
             // decode Q already use fp32, so unlike the Muse fp16 BLAS path this
@@ -4877,6 +5060,12 @@ pub const ForwardGemma = struct {
     pub fn readHidden(self: *ForwardGemma, out: []f32) void {
         buffer.download(self.ctx, &self.hidden, std.mem.sliceAsBytes(out[0..self.d.n_embd]));
     }
+    /// Forget the last prompt, so that the next one is read in full from
+    /// position 0 (teacher_force.zig, kl_eval.zig). Nothing else carries over:
+    /// K/V rows are written before they are read.
+    pub fn resetState(self: *ForwardGemma) !void {
+        self.prompt_checkpoint.valid = false;
+    }
     pub fn readLogits(self: *ForwardGemma, out: []f32) void {
         buffer.download(self.ctx, &self.logits_buf, std.mem.sliceAsBytes(out[0..@min(out.len, self.d.vocab)]));
     }
@@ -5009,6 +5198,14 @@ pub fn quantizeActivationGrid(K: u32, rows: u32) [3]u32 {
 /// kernels (see `split_min`). The per-head kernels keep a score per key in
 /// 64 KiB of shared memory, so they stop at 16,384 keys anyway.
 const split_min_default: u32 = 16384;
+/// The same for Muse on the 16 GB placement, where the split kernels take the
+/// sliding layers too.
+const split_min_small_card: u32 = 512;
+/// Keys per split block (splitPlan).
+const split_keys_default: u32 = 256;
+/// The same there: more, shorter blocks (a 9070 XT runs Muse's 2,048-key
+/// layer, both launches, in 16 us at 32 to 64 keys a block, 33 us at 256).
+const split_keys_small_card: u32 = 32;
 
 /// Split-key partial rows `rows` query rows need when the longest has
 /// `max_seq_len` keys: one each past `split_min`, else none.
@@ -5038,6 +5235,14 @@ const muse_long_prefill_min: u32 = 4096;
 /// Muse's long-prefill chunk, as measured above. Its memory is not modelled
 /// (native_memory_estimate.scratchModelled), so the chunk stays this.
 const muse_long_prefill_chunk: u32 = 2048;
+/// Muse's long-prefill chunk on the reduced-memory placement. The largest
+/// chunk that allocates is the wrong one there: on an RX 9070 XT 1,024 tokens
+/// left tens of MiB free, and once the desktop asked for memory the driver
+/// moved the whole model to system memory and the prompt stalled. Two whole
+/// 112-token GEMM tiles: 1,231 tok/s at 3,528 tokens there, against 1,060 with
+/// 256 (three tiles, a quarter of them padding) and 1,282 with 336, which
+/// leaves about 100 MiB of the card free.
+const muse_small_card_chunk: u32 = rocm_memory_chunk;
 
 /// The prefill plan (native_memory_estimate.gemmaPrefillPlan) for `slots`
 /// sequences of `context` positions on this card, wishing for every group of
@@ -5053,6 +5258,12 @@ fn prefillPlan(model: *const loader.Model, context: u32, slots: u32, format: kv_
     const whole_start = if (is_muse) muse_long_prefill_min else split_min_default;
     var plan = try native_memory_estimate.gemmaPrefillPlan(model.config, try model.deviceWeightBytes(), context, slots, format, model.placement.host_embeddings, shim.cuda_total_memory(model.ctx), mirror_bytes, whole_start, want);
     if (is_muse) plan.chunk = muse_long_prefill_chunk;
+    if (is_muse and model.placement.host_embeddings) {
+        plan.chunk = muse_small_card_chunk;
+        plan.mirror = false;
+        // Every chunked prompt takes the key-tiled long prefill.
+        plan.whole_max = rocm_memory_chunk;
+    }
     if (host_io.getenv("ZINC_GEMMA_LONG_PREFILL_CHUNK") != null) plan.chunk = @max(@as(u32, 32), envU32("ZINC_GEMMA_LONG_PREFILL_CHUNK", plan.chunk));
     if (host_io.getenv("ZINC_GEMMA_LONG_PREFILL_MIN") != null) plan.whole_max = envU32("ZINC_GEMMA_LONG_PREFILL_MIN", plan.whole_max);
     return plan;
@@ -5174,21 +5385,37 @@ fn attnV2FromEnv() bool {
 
 const SplitPlan = struct { chunk: u32, splits: u32 };
 
+/// Where split-key decode leaves its rows: F32 attention output, or, for one
+/// row of Muse, that output gated and packed for the Q8 output projection.
+const SplitOutput = union(enum) {
+    row: *const CudaBuffer,
+    muse_q8: struct { gate: *const CudaBuffer, packed_row: *const CudaBuffer },
+};
+
+/// Whether every layer has the same heads, so the kernels and scratch chosen
+/// for the global layers serve the sliding ones (Muse; not Gemma).
+fn sameHeads(geom: []const LayerGeom) bool {
+    for (geom) |g| if (g.head_dim != geom[0].head_dim or g.n_kv_head != geom[0].n_kv_head) return false;
+    return true;
+}
+
 /// Keys per split block (a multiple of the kernel's 32-key tile) and the
-/// number of splits for `n` keys: about 256 keys a block, at most `split_max`.
-fn splitPlan(n: u32) SplitPlan {
-    const want = @max(@as(u32, 1), @min(split_max, ceilDiv(n, 256)));
+/// number of splits for `n` keys: about `block` keys a block, at most `split_max`.
+fn splitPlan(n: u32, block: u32) SplitPlan {
+    const want = @max(@as(u32, 1), @min(split_max, ceilDiv(n, block)));
     const chunk = ceilDiv(ceilDiv(n, want), 32) * 32;
     return .{ .chunk = chunk, .splits = ceilDiv(n, chunk) };
 }
 
 test "split decode plans cover every key with at most split_max blocks" {
     for ([_]u32{ 1, 31, 32, 255, 256, 257, 16385, 100_000, 131_072, 262_144, 300_000 }) |n| {
-        const plan = splitPlan(n);
-        try std.testing.expect(plan.chunk % 32 == 0);
-        try std.testing.expect(plan.splits >= 1 and plan.splits <= split_max);
-        try std.testing.expect(plan.chunk * plan.splits >= n);
-        try std.testing.expect(plan.chunk * (plan.splits - 1) < n);
+        for ([_]u32{ 64, 256 }) |block| {
+            const plan = splitPlan(n, block);
+            try std.testing.expect(plan.chunk % 32 == 0);
+            try std.testing.expect(plan.splits >= 1 and plan.splits <= split_max);
+            try std.testing.expect(plan.chunk * plan.splits >= n);
+            try std.testing.expect(plan.chunk * (plan.splits - 1) < n);
+        }
     }
 }
 

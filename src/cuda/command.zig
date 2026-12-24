@@ -95,6 +95,32 @@ pub const CudaCommand = struct {
         shim.rocm_dispatch_unordered(self.handle, pipe.handle, &grid, &block, @ptrCast(&c_bufs), n_bufs, push_data, push_size, shared_bytes);
     }
 
+    /// ROCm: `dispatch`, except that the kernel runs on a stream of its own once
+    /// the work recorded so far is done, and the launches after it do not wait
+    /// for it (rocm_dispatch_beside) until `joinBeside`. One at a time. Only
+    /// ROCm builds may reference this.
+    pub fn dispatchBeside(
+        self: *CudaCommand,
+        pipe: *const CudaPipeline,
+        grid: [3]u32,
+        block: [3]u32,
+        bufs: []const *const CudaBuffer,
+        push_data: ?*const anyopaque,
+        push_size: usize,
+    ) void {
+        if (self.handle == null or pipe.handle == null) return;
+        self.dispatch_count += 1;
+        dispatch_seq +%= 1;
+        var c_bufs: [32]?*shim.CudaBuf = undefined;
+        for (bufs, c_bufs[0..bufs.len]) |b, *c| c.* = b.handle;
+        shim.rocm_dispatch_beside(self.handle, pipe.handle, &grid, &block, @ptrCast(&c_bufs), @intCast(bufs.len), push_data, push_size, 0);
+    }
+
+    /// Make the launches after this one wait for the last `dispatchBeside`.
+    pub fn joinBeside(self: *CudaCommand) void {
+        if (self.handle) |h| shim.rocm_join_beside(h);
+    }
+
     /// Same-stream launches are implicitly ordered; no-op for a single stream.
     pub fn barrier(self: *CudaCommand) void {
         if (self.handle) |h| shim.cuda_barrier(h);

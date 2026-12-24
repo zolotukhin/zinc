@@ -84,9 +84,10 @@ no fault-injection setting.
 
 ## Reuse repeated prompt prefixes
 
-A single-slot Qwen4 server reuses repeated prompt prefixes by default. Other
-single-slot Qwen servers reuse them when started with `ZINC_PROMPT_CACHE=1`,
-and `ZINC_PROMPT_CACHE=0` turns reuse off for any model. Agent clients resend
+A single-slot Qwen4 server reuses repeated prompt prefixes by default, and so
+does Muse Glimmer on a 16 GB card. Other single-slot Qwen servers reuse them
+when started with `ZINC_PROMPT_CACHE=1`, and `ZINC_PROMPT_CACHE=0` turns reuse
+off for any model. Agent clients resend
 the whole conversation with every tool result, so without reuse each turn
 prefills the full history again.
 

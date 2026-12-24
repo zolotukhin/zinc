@@ -35,11 +35,62 @@ pub fn actQ8Bytes(tokens: usize, k: usize) usize {
 pub const RocmWeightPlacement = struct {
     host_embeddings: bool = false,
     omitted_nextn_layer: ?u32 = null,
+    /// Qwen4: trunk layers from this one on keep their routed experts in
+    /// pinned host memory, which the kernels read over PCIe.
+    host_expert_start: ?u32 = null,
+    /// The model's layers without a NextN block, set with host_expert_start.
+    trunk_layers: u32 = 0,
+    /// With the expert cache every trunk layer's experts are in host memory,
+    /// and the ones used last in the VRAM that the forward's own buffers leave
+    /// as well (ForwardCuda.initExpertSlots): at least this many bytes.
+    /// 0: whole layers stay on either side.
+    expert_cache_bytes: u64 = 0,
+    /// The embedding table and the 8-bit LM head are in pinned host memory
+    /// too: a token reads one row of the first, and about 12 of the second
+    /// after the head's 4-bit pre-pass.
+    host_tables: bool = false,
+
+    /// Device memory a 16 GB card keeps for everything but Qwen4's weights
+    /// when whole expert layers leave it: a 262,144-token Q8 cache, prompt
+    /// scratch, the runtime and a desktop session. Measured on an RX 9070 XT.
+    pub const qwen4_reserve_bytes: u64 = 5 * 1024 * 1024 * 1024 + 256 * 1024 * 1024;
+
+    /// The fewest experts worth a cache: a prompt chunk can use a whole layer's
+    /// 256, and a long prompt borrows up to 342 (ForwardCuda.prefillSpan).
+    pub const expert_cache_min_slots: u32 = 1024;
+
+    /// How many of `n_layers` equal expert layers must leave the device for
+    /// `weights` to fit beside qwen4_reserve_bytes on a card of `budget` bytes.
+    pub fn hostExpertLayers(weights: u64, expert_bytes: u64, n_layers: u32, budget: u64) u32 {
+        const room = budget -| qwen4_reserve_bytes;
+        if (budget == 0 or weights <= room or n_layers == 0 or expert_bytes < n_layers) return 0;
+        const per_layer = expert_bytes / n_layers;
+        return @intCast(@min(n_layers, std.math.divCeil(u64, weights - room, per_layer) catch unreachable));
+    }
+
+    /// The fewest experts of `slices` bytes (gate, up, down) that fill whole
+    /// pages of a power of two bytes in all three tensors.
+    pub fn expertStep(slices: [3]u64, page: u64) u32 {
+        var step: u64 = 1;
+        for (slices) |slice| step = @max(step, page / std.math.gcd(slice, page));
+        return @intCast(step);
+    }
+
+    /// How many of `experts` experts `room` bytes of VRAM hold, a multiple of
+    /// expertStep.
+    pub fn expertSlots(slices: [3]u64, experts: u32, room: u64, page: u64) u32 {
+        const step = expertStep(slices, page);
+        const fit = @min(experts, room / (slices[0] + slices[1] + slices[2]));
+        return @intCast(fit / step * step);
+    }
 
     pub fn choose(config: ModelConfig, file_bytes: u64, budget: u64, separate_output: bool) RocmWeightPlacement {
         const supported = config.architecture == .muse_glimmer or
             (config.architecture == .qwen35 and config.n_experts == 0);
-        if (!supported or !separate_output or budget == 0 or budget -| file_bytes >= 1024 * 1024 * 1024)
+        // Muse Glimmer 1.5's 15.7 GB file leaves 1.3 GiB of a 16 GB card, less
+        // than its K/V, scratch and a desktop need at any useful context.
+        const room: u64 = if (config.architecture == .muse_glimmer) 2 * 1024 * 1024 * 1024 else 1024 * 1024 * 1024;
+        if (!supported or !separate_output or budget == 0 or budget -| file_bytes >= room)
             return .{};
         return .{
             .host_embeddings = true,
@@ -48,6 +99,11 @@ pub const RocmWeightPlacement = struct {
             else
                 null,
         };
+    }
+
+    /// Whether `name` is one of the tables `host_tables` moves.
+    pub fn tableOnHost(self: RocmWeightPlacement, name: []const u8) bool {
+        return self.host_tables and (std.mem.eql(u8, name, "token_embd.weight") or std.mem.eql(u8, name, "output.weight"));
     }
 
     pub fn inputEmbeddingOnHost(self: RocmWeightPlacement, name: []const u8) bool {
@@ -101,12 +157,19 @@ pub fn scratchModelled(config: ModelConfig) bool {
 /// `estimate` counts for Gemma: a context that fits leaves at least that.
 pub const gemma_prefill_chunk_min: u32 = 256;
 
-/// Whether `estimate` sizes the cache from Gemma 4's per-layer layout.
-fn gemmaLayout(c: ModelConfig) bool {
-    return c.architecture == .gemma and c.swa_layer_count > 0 and c.swa_layer_count < c.n_layers and c.global_kv_dim > 0 and c.swa_kv_dim > 0;
+/// Whether the loader read which layers of a ForwardGemma model keep only a
+/// sliding window, so that `estimate` sizes the cache layer by layer.
+fn windowLayout(c: ModelConfig) bool {
+    return (c.architecture == .gemma or c.architecture == .muse_glimmer) and
+        c.swa_layer_count > 0 and c.swa_layer_count < c.n_layers and c.global_kv_dim > 0 and c.swa_kv_dim > 0;
 }
 
-/// One sequence's Gemma 4 cache (ForwardGemma): `format` rows of `context`
+/// Gemma 4 with that layout, whose scratch and runtime are modelled too.
+fn gemmaLayout(c: ModelConfig) bool {
+    return c.architecture == .gemma and windowLayout(c);
+}
+
+/// One sequence's Gemma 4 or Muse cache (ForwardGemma): `format` rows of `context`
 /// positions on the global layers, F32 rows on the sliding ones. A sliding
 /// layer keeps a ring of `window` rows, mirrored to twice that, once the
 /// context is longer than the mirrored ring (swaRingFor). The forward drops
@@ -296,7 +359,7 @@ pub fn estimate(config: ModelConfig, weights: u64, context: u32, slots: u32, for
     const decoder_kv_layers = memory_plan.kvLayerCount(decoder_config);
     const kv_layers = try std.math.add(u32, decoder_kv_layers, config.n_nextn_layers);
     const per_row: u64 = try format.rowBytes(kv_dim);
-    const kv_bytes = if (gemmaLayout(config))
+    const kv_bytes = if (windowLayout(config))
         try std.math.mul(u64, try gemmaKvBytes(config, context, format, slots > 1), copies)
     else
         try mul(&.{ per_row, context, kv_layers, 2, copies });
@@ -404,13 +467,37 @@ pub fn gemmaKeepsF32(weights: u64, f32_kv_bytes: u64, device_bytes: u64) bool {
     return need <= device_bytes;
 }
 
+/// The smallest card that holds all of Qwen4 35B-A3B's experts.
+const qwen4_full_card_bytes: u64 = 28 * 1024 * 1024 * 1024;
+
+/// Muse Glimmer's 15.7 GB file leaves a smaller card no room for F32 K/V of
+/// more than muse_small_card_f32_context positions.
+const muse_full_card_bytes: u64 = 18 * 1024 * 1024 * 1024;
+
+/// The longest context whose 13 global layers keep F32 K/V in Muse Glimmer on
+/// a 16 GB card: 832 MiB, in which Q8 holds 116,000 positions.
+pub const muse_small_card_f32_context: u32 = 32768;
+
+/// Whether the ROCm forward of `arch` reads a Q8 cache on a card of
+/// `device_bytes` (0: unknown): kv_storage.rocmQ8Architecture, and Muse
+/// Glimmer on a 16 GB card.
+pub fn readsQ8(arch: @import("../model/config.zig").Architecture, device_bytes: u64) bool {
+    return kv_storage.rocmQ8Architecture(arch) or
+        (arch == .muse_glimmer and device_bytes > 0 and device_bytes < muse_full_card_bytes);
+}
+
 /// The K/V format `slots` sequences of `context` positions take: `kv_raw`
 /// (ZINC_KV_CACHE) when set; else, where the context picks it (`auto_q8`),
 /// Q8 past kv_storage.f32_max_context, except that Gemma 4 keeps F32 there
 /// while its one-sequence F32 cache fits the card (`gemmaKeepsF32`), as
-/// ForwardGemma decides it without a plan.
+/// ForwardGemma decides it without a plan. Qwen4 takes Q8 at any context on a
+/// card below `qwen4_full_card_bytes`, where F32 would push more experts off it,
+/// and Muse Glimmer past `muse_small_card_f32_context` on a 16 GB card, else F32.
 pub fn resolveFormat(config: ModelConfig, weights: u64, context: u32, kv_raw: ?[]const u8, auto_q8: bool, device_bytes: u64) !kv_storage.Format {
     const format = try kv_storage.Format.resolve(kv_raw, auto_q8, context);
+    if (kv_raw == null and config.architecture == .muse_glimmer)
+        return if (auto_q8 and readsQ8(.muse_glimmer, device_bytes) and context > muse_small_card_f32_context) .q8 else .f32;
+    if (kv_raw == null and auto_q8 and config.architecture == .qwen4 and device_bytes < qwen4_full_card_bytes) return .q8;
     if (format != .q8 or kv_raw != null or !gemmaLayout(config)) return format;
     return if (gemmaKeepsF32(weights, try gemmaKvBytes(config, context, .f32, false), device_bytes)) .f32 else .q8;
 }
@@ -518,12 +605,12 @@ pub const qwen4_fit_headroom_bytes: u64 = 256 * 1024 * 1024;
 /// below it, whose K/V, sparse-attention state and runtime fit `free_bytes`,
 /// the device memory left once the weights are resident (an attached NextN
 /// sidecar's too: `config.n_nextn_layers`). Each context takes the K/V format
-/// it resolves to (kv_storage.Format.resolve). Null when not even fit_granule
-/// tokens fit.
-pub fn fitQwen4Context(config: ModelConfig, ceiling: u32, kv_raw: ?[]const u8, free_bytes: u64) !?u32 {
+/// it resolves to on a card of `device_bytes` (resolveFormat). Null when not
+/// even fit_granule tokens fit.
+pub fn fitQwen4Context(config: ModelConfig, ceiling: u32, kv_raw: ?[]const u8, free_bytes: u64, device_bytes: u64) !?u32 {
     var context = ceiling;
     while (context >= fit_granule) {
-        const format = try kv_storage.Format.resolve(kv_raw, true, context);
+        const format = try resolveFormat(config, 0, context, kv_raw, true, device_bytes);
         const kv_bytes = (try estimate(config, 0, context, 1, format, false)).kv_bytes;
         const need = kv_bytes +| qwen4_qsa_token_bytes * context +| qwen4_runtime_bytes +| qwen4_fit_headroom_bytes;
         if (need <= free_bytes) return context;
@@ -559,6 +646,57 @@ test "ROCm placement keeps tied embeddings and full-memory drafting resident" {
     const muse = RocmWeightPlacement.choose(config, 16 * gib, 16 * gib, true);
     try std.testing.expect(muse.host_embeddings);
     try std.testing.expectEqual(null, muse.omitted_nextn_layer);
+}
+
+test "Muse Glimmer 1.5 takes the 16 GB placement and not a 32 GB card's" {
+    var config = std.mem.zeroes(ModelConfig);
+    config.architecture = .muse_glimmer;
+    try std.testing.expect(RocmWeightPlacement.choose(config, 15_686_273_440, 17_095_983_104, true).host_embeddings);
+    try std.testing.expect(!RocmWeightPlacement.choose(config, 15_686_273_440, 34_208_743_424, true).host_embeddings);
+    // Only there does it take Q8 K/V, and only past 32,768 positions.
+    try std.testing.expectEqual(kv_storage.Format.f32, try resolveFormat(config, 0, 32768, null, true, 17_095_983_104));
+    try std.testing.expectEqual(kv_storage.Format.q8, try resolveFormat(config, 0, 36864, null, true, 17_095_983_104));
+    try std.testing.expectEqual(kv_storage.Format.f32, try resolveFormat(config, 0, 36864, "f32", true, 17_095_983_104));
+    try std.testing.expectEqual(kv_storage.Format.f32, try resolveFormat(config, 0, 131072, null, true, 34_208_743_424));
+    try std.testing.expectEqual(kv_storage.Format.f32, try resolveFormat(config, 0, 131072, null, false, 17_095_983_104));
+    try std.testing.expect(readsQ8(.muse_glimmer, 17_095_983_104) and !readsQ8(.muse_glimmer, 34_208_743_424));
+    try std.testing.expect(!readsQ8(.muse_glimmer, 0));
+    // 13 of its 52 layers keep the whole context, the others 2,048 rows.
+    config.n_layers = 52;
+    config.n_kv_heads = 2;
+    config.head_dim = 128;
+    config.sliding_window_size = 2048;
+    config.swa_layer_count = 39;
+    config.swa_kv_dim = 256;
+    config.global_kv_dim = 256;
+    const mib = 1024 * 1024;
+    try std.testing.expectEqual(@as(u64, (832 + 156) * mib), (try estimate(config, 0, 32768, 1, .f32, true)).kv_bytes);
+    try std.testing.expectEqual(@as(u64, (819 + 156) * mib), (try estimate(config, 0, 114688, 1, .q8, true)).kv_bytes);
+}
+
+test "Qwen4 moves only the expert layers a 16 GB card cannot hold" {
+    const mib = 1024 * 1024;
+    // Qwen4 35B-A3B Q4_K_M without its PLE table: 432 MiB of experts a layer.
+    const weights = 20376 * mib;
+    const experts = 40 * 432 * mib;
+    try std.testing.expectEqual(@as(u32, 22), RocmWeightPlacement.hostExpertLayers(weights, experts, 40, 17_095_983_104));
+    try std.testing.expectEqual(@as(u32, 0), RocmWeightPlacement.hostExpertLayers(weights, experts, 40, 0));
+    try std.testing.expectEqual(@as(u32, 0), RocmWeightPlacement.hostExpertLayers(weights, experts, 40, 34_208_743_424));
+    try std.testing.expectEqual(@as(u32, 40), RocmWeightPlacement.hostExpertLayers(weights, experts, 40, 1));
+    // Qwen4's slices are 9/32 of a 2 MiB page: slots come in groups of 32.
+    const slice = 589_824;
+    try std.testing.expectEqual(@as(u32, 32), RocmWeightPlacement.expertStep(@splat(slice), 2 << 20));
+    try std.testing.expectEqual(@as(u32, 5376), RocmWeightPlacement.expertSlots(@splat(slice), 10240, 5400 * 3 * slice, 2 << 20));
+    try std.testing.expectEqual(@as(u32, 0), RocmWeightPlacement.expertSlots(@splat(slice), 10240, 31 * 3 * slice, 2 << 20));
+    try std.testing.expectEqual(@as(u32, 10240), RocmWeightPlacement.expertSlots(@splat(slice), 10240, 32 << 30, 2 << 20));
+    const tables = RocmWeightPlacement{ .host_tables = true };
+    try std.testing.expect(tables.tableOnHost("output.weight") and tables.tableOnHost("token_embd.weight") and !tables.tableOnHost("output_norm.weight"));
+    try std.testing.expect(!(RocmWeightPlacement{}).tableOnHost("output.weight"));
+    var config = std.mem.zeroes(ModelConfig);
+    config.architecture = .qwen4;
+    try std.testing.expectEqual(kv_storage.Format.q8, try resolveFormat(config, weights, 65536, null, true, 17_095_983_104));
+    try std.testing.expectEqual(kv_storage.Format.f32, try resolveFormat(config, weights, 65536, "f32", true, 17_095_983_104));
+    try std.testing.expectEqual(kv_storage.Format.f32, try resolveFormat(config, weights, 65536, null, true, 34_208_743_424));
 }
 
 test "native memory includes context, additive serving slots and Q8 scales" {
@@ -802,18 +940,21 @@ test "Qwen4's default context is lowered to the memory free beside its weights" 
     const managed = idle - 21_366_575_616 - 915_168_256;
     const fine_tune = idle - 23_653_322_240;
     for ([_]u64{ managed, fine_tune }) |free|
-        try std.testing.expectEqual(@as(?u32, 393216), try fitQwen4Context(q4, 393216, null, free));
+        try std.testing.expectEqual(@as(?u32, 393216), try fitQwen4Context(q4, 393216, null, free, 32 * gib));
     // Another process holding 2 GiB costs only the fine-tunes context, 4 GiB both.
-    try std.testing.expectEqual(@as(?u32, 393216), try fitQwen4Context(q4, 393216, null, managed - 2 * gib));
-    try std.testing.expectEqual(@as(?u32, 335872), try fitQwen4Context(q4, 393216, null, fine_tune - 2 * gib));
-    try std.testing.expectEqual(@as(?u32, 282624), try fitQwen4Context(q4, 393216, null, managed - 4 * gib));
+    try std.testing.expectEqual(@as(?u32, 393216), try fitQwen4Context(q4, 393216, null, managed - 2 * gib, 32 * gib));
+    try std.testing.expectEqual(@as(?u32, 335872), try fitQwen4Context(q4, 393216, null, fine_tune - 2 * gib, 32 * gib));
+    try std.testing.expectEqual(@as(?u32, 282624), try fitQwen4Context(q4, 393216, null, managed - 4 * gib, 32 * gib));
     // Below 135,168 tokens the format is F32 again, at 3.4 times the memory a token.
-    try std.testing.expectEqual(@as(?u32, 135168), try fitQwen4Context(q4, 393216, null, 5 * gib));
-    try std.testing.expectEqual(@as(?u32, 36864), try fitQwen4Context(q4, 393216, null, 5 * gib - gib / 8));
+    try std.testing.expectEqual(@as(?u32, 135168), try fitQwen4Context(q4, 393216, null, 5 * gib, 32 * gib));
+    try std.testing.expectEqual(@as(?u32, 36864), try fitQwen4Context(q4, 393216, null, 5 * gib - gib / 8, 32 * gib));
     // ZINC_KV_CACHE=f32 is sized as F32 at any context.
-    try std.testing.expectEqual(@as(?u32, 176128), try fitQwen4Context(q4, 393216, "f32", managed));
-    try std.testing.expectEqual(@as(?u32, null), try fitQwen4Context(q4, 393216, null, 3 * gib));
-    try std.testing.expectError(error.InvalidKvCacheFormat, fitQwen4Context(q4, 393216, "q4", managed));
+    try std.testing.expectEqual(@as(?u32, 176128), try fitQwen4Context(q4, 393216, "f32", managed, 32 * gib));
+    try std.testing.expectEqual(@as(?u32, null), try fitQwen4Context(q4, 393216, null, 3 * gib, 32 * gib));
+    // A 16 GB card's cache is Q8 at any context: 4,690 MiB free beside the
+    // layers it holds (RX 9070 XT) fit 102,400 tokens, not the 32,768 of F32.
+    try std.testing.expectEqual(@as(?u32, 102400), try fitQwen4Context(q4, 393216, null, 4690 * 1024 * 1024, 16 * gib));
+    try std.testing.expectError(error.InvalidKvCacheFormat, fitQwen4Context(q4, 393216, "q4", managed, 32 * gib));
 }
 
 test "Inkling's context fits by its caches and prompt partials" {
