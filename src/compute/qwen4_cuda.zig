@@ -132,12 +132,17 @@ fn qsaLanesGroups(rows: u32, blocks: u32) ?u32 {
 /// context. ZINC_QSA_TOP=0 keeps the scores.
 const top_min_blocks: u32 = 8192;
 /// Tokens one topDispatch selects for, the (block, score) pairs it keeps for
-/// each, and the blocks a 16-token tile lists. A token's guess lets about 1,024
-/// pairs through, so the list has room for a tile whose tokens share none; a
-/// token that needs more takes qwen4_qsa_top_full.
+/// each. A token's guess lets about 1,024 pairs through; one that needs more
+/// takes qwen4_qsa_top_full.
 const top_rows: u32 = 2048;
 const top_pairs: u32 = 2048;
-const top_listed: u32 = 16384;
+
+/// The blocks a 16-token tile lists: room for a tile whose tokens share none.
+/// The upper bounds let more blocks past the guess the longer the context.
+/// tools/validate_rocm_qsa_top.c (ucap) copies this rule: change both together.
+fn topListed(max_blocks: u32) u32 {
+    return if (max_blocks > 65536) 32768 else 16384;
+}
 
 /// Fewest blocks (64K tokens) for which ROCm splits a decode or verify row's
 /// selection over several workgroups (Qsa.split_min_blocks). The split costs
@@ -828,7 +833,7 @@ pub const State = struct {
         if (count == 0) return null;
         const score_rows: u32 = @intCast(std.math.clamp(qsa_score_bytes / (@as(usize, max_blocks) * f4), 1, 256));
         const top = is_rocm and max_blocks >= top_min_blocks;
-        const top_words = 3 * @as(usize, top_rows) + ceilDiv(top_rows, 16) * (1 + @as(usize, top_listed) + ceilDiv(max_blocks, 32));
+        const top_words = 3 * @as(usize, top_rows) + ceilDiv(top_rows, 16) * (1 + @as(usize, topListed(max_blocks)) + ceilDiv(max_blocks, 32));
         log.info("QSA: {d} layers keep the top {d} of up to {d} blocks of {d} keys", .{ count, n_top, max_blocks, kpool });
         const words = ceilDiv(max_blocks, 32);
         // ROCm splits a long decode or verify row's selection over several
@@ -1071,14 +1076,14 @@ pub const State = struct {
     /// The last launch finds the blocks of a token whose guess failed.
     fn topDispatch(self: *const State, cmd: *command.CudaCommand, ql: *const QsaLayer, t0: u32, rows: u32, base: u32, scale: f32) void {
         const qsa = &self.qsa.?;
-        const push = QsaTopPush{ .t0 = t0, .rows = rows, .base = base, .heads = qsa.heads, .kpool = qsa.kpool, .n_top = qsa.n_top, .words = qsa.words, .cap = top_pairs, .ucap = top_listed, .scale = scale, .kmax = ql.key_length };
+        const push = QsaTopPush{ .t0 = t0, .rows = rows, .base = base, .heads = qsa.heads, .kpool = qsa.kpool, .n_top = qsa.n_top, .words = qsa.words, .cap = top_pairs, .ucap = topListed(qsa.max_blocks), .scale = scale, .kmax = ql.key_length };
         const size = @sizeOf(QsaTopPush);
         const tiles = ceilDiv(rows, 16);
         const block = [3]u32{ 256, 1, 1 };
         cmd.dispatch(&self.pipes.qsa_top_guess, .{ tiles, 1, 1 }, block, &.{ &qsa.q, &ql.pooled, &qsa.top_ws }, &push, size, 0);
         cmd.dispatch(&self.pipes.qsa_top_scan, .{ ceilDiv((base + t0 + rows) / qsa.kpool, 4096), ceilDiv(rows, 128), 1 }, block, &.{ &qsa.q, &ql.pooled, &qsa.top_ws }, &push, size, 0);
         cmd.dispatch(&self.pipes.qsa_top_list, .{ tiles, 1, 1 }, block, &.{&qsa.top_ws}, &push, size, 0);
-        cmd.dispatch(&self.pipes.qsa_top_rescore, .{ ceilDiv(top_listed, 1024), tiles, 1 }, block, &.{ &qsa.q, &ql.pooled, &qsa.top_ws, &qsa.scores }, &push, size, 0);
+        cmd.dispatch(&self.pipes.qsa_top_rescore, .{ ceilDiv(push.ucap, 1024), tiles, 1 }, block, &.{ &qsa.q, &ql.pooled, &qsa.top_ws, &qsa.scores }, &push, size, 0);
         cmd.dispatch(&self.pipes.qsa_top_select, .{ rows, 1, 1 }, block, &.{ &qsa.scores, &qsa.top_ws, &qsa.mask }, &push, size, 0);
         cmd.dispatch(&self.pipes.qsa_top_full, .{ rows, 1, 1 }, block, &.{ &qsa.q, &ql.pooled, &qsa.top_ws, &qsa.mask }, &push, size, 0);
     }

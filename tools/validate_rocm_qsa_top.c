@@ -24,7 +24,7 @@
 #include <string.h>
 #include <time.h>
 
-enum { KPOOL = 4, N_TOP = 512, HEADS = 4, DIM = 128, QN = HEADS * DIM, CAP = 2048, UCAP = 16384, MAX_T = 2048 };
+enum { KPOOL = 4, N_TOP = 512, HEADS = 4, DIM = 128, QN = HEADS * DIM, CAP = 2048, UCAP = 32768, MAX_T = 2048 };
 typedef struct { unsigned t0, base, heads, stride, kpool, n_top; float scale; unsigned rows; } ScorePush;
 typedef struct { unsigned t0, base, kpool, n_top, stride, words, with_list, list_stride; } SelectPush;
 typedef struct { unsigned t0, rows, base, heads, kpool, n_top, words, cap, ucap; float scale, kmax; } TopPush;
@@ -32,7 +32,7 @@ typedef struct { unsigned t0, rows, base, heads, kpool, n_top, words, cap, ucap;
 static CudaCtx *ctx;
 static char *src;
 static unsigned cases;
-static unsigned listed_max = UCAP; // blocks a tile may list
+static unsigned listed_max; // blocks a tile may list, or 0 for ucap's
 static uint64_t rng = 0x2545f4914f6cdd1dull;
 static CudaPipe *p_score, *p_select, *p_top[6];
 static const char *top_names[6] = {"guess", "scan", "list", "rescore", "select", "full"};
@@ -142,6 +142,8 @@ static void make_data(int kind, unsigned blocks, unsigned rows, uint16_t *keys, 
 
 static const unsigned block[] = {256, 1, 1};
 typedef struct { unsigned T, base, max_blocks, words, score_rows; CudaBuf *q, *keys, *scores, *mask, *dummy, *ws; TopPush top; } Chunk;
+// qwen4_cuda.zig topListed: the blocks a tile may list.
+static unsigned ucap(unsigned max_blocks) { return max_blocks > 65536 ? 32768 : 16384; }
 static size_t ws_words(unsigned words) { return 3 * 2048 + 128 + (size_t)128 * UCAP + (size_t)128 * words; }
 
 // What qwen4_cuda.zig records: scores and selections of as many tokens at a
@@ -178,7 +180,7 @@ static Chunk make_chunk(unsigned context, unsigned base, unsigned T, CudaBuf *q,
     c.mask = buffer(NULL, (size_t)(T + t0) * c.words * 4);
     c.dummy = buffer(NULL, 4096);
     c.ws = buffer(NULL, ws_words(c.words) * 4);
-    c.top = (TopPush){t0, T - t0, base, HEADS, KPOOL, N_TOP, c.words, CAP, listed_max, 1.0f / sqrtf((float)DIM), kmax};
+    c.top = (TopPush){t0, T - t0, base, HEADS, KPOOL, N_TOP, c.words, CAP, listed_max ? listed_max : ucap(c.words * 32), 1.0f / sqrtf((float)DIM), kmax};
     return c;
 }
 static void free_chunk(Chunk *c) {
@@ -270,7 +272,7 @@ int main(int argc, char **argv) {
         check(COPIES, 1048576, 1000000, 64);
         listed_max = 1024; // too few: every tile that lists more takes qwen4_qsa_top_full
         check(CLUSTERS, 131072, 100001, 200);
-        listed_max = UCAP;
+        listed_max = 0;
         printf("PASS %u cases: the same selections word for word\n", cases);
     }
     const unsigned contexts[] = {32768, 65536, 131072, 262144, 393216, 524288, 1048576};
