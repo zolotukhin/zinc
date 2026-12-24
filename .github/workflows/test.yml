@@ -182,7 +182,7 @@ jobs:
         run: ./scripts/zig.sh build -Doptimize=${{ matrix.optimize }} -Dinstall-hot-bench=true
 
       - name: Check CUDA, ROCm, Level Zero and Metal host code without a GPU
-        # check-metal stands in for a Mac: macos.yml runs on one every night.
+        # check-metal stands in for a Mac: macos.yml runs on one, by hand.
         run: ./scripts/zig.sh build check-cuda check-rocm check-level_zero check-metal -Doptimize=${{ matrix.optimize }}
 
       - name: Exercise the installed CLI outside a checkout without a GPU
