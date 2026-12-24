@@ -184,7 +184,12 @@ download is 34.9 GB.
 - **A larger or smaller window.** A token of context takes 13.4 KB of card
   memory that the F16 weight cache would otherwise use, so a larger window
   prefills every prompt a little slower. `-c 524288` fits the R9700 as well: a
-  510,743-token prompt prefilled in 99.1 s with all three codes recalled. At
+  510,743-token prompt prefilled in 99.1 s with all three codes recalled. Past
+  what the card holds, up to the model's 1,048,576 tokens, the cache of the
+  first 262,144 tokens stays on the card and the rest goes to pinned system
+  memory, mapped as a conversation gets that long: at most 9.3 GiB, and the
+  server does not start if that would leave less than 4 GiB available
+  ([Past what the card holds](ROCM_NATIVE_CONTEXT.md#past-what-the-card-holds)). At
   `-c 262144`, a 34K-token prompt prefills 3.5% faster than at the default and
   a 142K one 1.7%. `-c 131072` or less keeps the F32 cache: at 131,072 a
   126,931-token prompt recalled a passphrase from its first pages, and a
