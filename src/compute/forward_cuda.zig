@@ -6900,6 +6900,7 @@ pub const ForwardCuda = struct {
     fn qsaDiag(self: *ForwardCuda, L: u32, T: u32, base: u32) void {
         const sel = &self.q4.?.qsa.?;
         self.waitPending();
+        self.q4.?.topDiag(self.allocator, self.ctx, L, base, T);
         const host = self.allocator.alloc(u32, @as(usize, T) * sel.words) catch return;
         defer self.allocator.free(host);
         buffer.download(self.ctx, &sel.mask, std.mem.sliceAsBytes(host));
