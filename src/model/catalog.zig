@@ -136,27 +136,55 @@ pub const entries = [_]CatalogEntry{
         },
     },
     .{
+        // Muse Glimmer 1.5 (2026-12-18) replaces 1.0 under the same id: same
+        // muse-glimmer architecture (52 blocks, GQA 32/2, head_dim 128, SWA 2048,
+        // vocab 202048; checked against the GGUF header), retrained INT4 QAD
+        // weights shipped as Q4_K. The id is kept so existing selections keep
+        // resolving. An installed 1.0 file loads until the next `model pull`
+        // replaces it (checksum mismatch), with a warning that names the
+        // command (managed.warnIfOutdated) and, on a 16 GB card, from 2,048
+        // tokens (rocm16GbFileContext).
+        //
+        // Re-qualified 2026-12-18 on Radeon AI PRO R9700 (ROCm, ZINC b9258db9,
+        // F32 K/V). Performance suite at 4096: decode 35.4-35.8 tok/s, prefill
+        // 827-1121 tok/s, three runs each within 1%. A 104,140-token prompt at
+        // 131072: prefill 431 tok/s, decode 23 tok/s, and a two-needle request
+        // recalled both codes in its reasoning trace (still thinking at the
+        // 512-token cap). On the same build and context 1.0 decodes 6% slower
+        // and peaks 0.97 GiB higher.
         .id = "muse-glimmer-30b-q4k-m",
-        .display_name = "Muse Glimmer 30B Q4_K_M",
-        .release_date = "2026-08-09",
+        .display_name = "Muse Glimmer 1.5 30B Q4_K",
+        .release_date = "2026-12-18",
         .family = "muse-glimmer",
         .format = "gguf",
-        .quantization = "Q4_K_M",
-        .file_name = "Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf",
-        .homepage_url = "https://huggingface.co/meta-models/Muse-Glimmer-30B-GGUF",
-        .download_url = "https://huggingface.co/meta-models/Muse-Glimmer-30B-GGUF/resolve/b44f1072cf75e918a1b82a3a17b45c4389b076e7/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf?download=true",
-        .sha256 = "4cc57c0f51040a226e5a72cc47b7613f7772950e460a665f7083de89f183f60e",
-        .size_bytes = 16_756_683_904,
+        .quantization = "Q4_K",
+        .file_name = "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        .homepage_url = "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF",
+        .download_url = "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf?download=true",
+        .sha256 = "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+        .size_bytes = 15_686_273_440,
+        // 20 GiB admits the model at its default context with margin: 15.97 GiB
+        // measured there, 16.28 GiB at 4096. A 104k-token prefill at 131072
+        // peaks at 22.32 GiB; smaller cards get a shorter context from the
+        // runtime's memory fitting. Same figure as the other ~16 GiB dense
+        // entries.
         .required_vram_bytes = 20 * 1024 * 1024 * 1024,
+        // Conservative default carried over from the 1.0 entry: the context its
+        // 16 GB profile was qualified at.
         .default_context_length = 2048,
-        // Its trained length. One sequence keeps F32 K/V: 3.25 GiB on the
-        // 13 global layers, a 2,048-position ring on the sliding ones.
+        // Qualified 2026-12-18 on the 32 GB profile with a 104,140-token prompt.
+        // One sequence keeps F32 K/V: 3.25 GiB on the 13 global layers, a
+        // 2,048-position ring on the sliding ones, the layer layout of 1.0.
         .rocm_context_length = 131072,
-        .rocm_16gb_context_length = 2048,
+        // Measured 2026-12-24 on an RX 9070 XT with a desktop session running:
+        // three codes recalled from a 101,856-token prompt, 15.75 GiB peak. Its
+        // K/V is Q8; `-c 32768` keeps F32 in the same memory
+        // (native_memory_estimate.muse_small_card_f32_context).
+        .rocm_16gb_context_length = 114688,
         .recommended_for_chat = true,
         .thinking_stable = true,
         .status = .supported,
-        .tested_profiles = &.{"amd-rdna4-16gb"},
+        .tested_profiles = &.{ "amd-rdna4-32gb", "amd-rdna4-16gb" },
         .tested_backend = .rocm,
     },
     .{
@@ -325,6 +353,12 @@ pub const entries = [_]CatalogEntry{
         // less weight cache.
         .default_context_length = 393216,
         .rocm_context_length = 393216,
+        // A 16 GB card keeps every routed expert in pinned host memory and the
+        // ones used last in VRAM (loader_cuda.ExpertPool). K/V memory is taken
+        // from those as a conversation grows, so the whole default costs a
+        // short one nothing. Measured 2026-12-24 on an RX 9070 XT, drafting
+        // on: three codes recalled from a 384,970-token prompt.
+        .rocm_16gb_context_length = 393216,
         .recommended_for_chat = true,
         .thinking_stable = true,
         .status = .supported,
@@ -626,6 +660,17 @@ pub fn rocm16GbContext(entry: CatalogEntry, profile: []const u8, backend: Catalo
     return entry.rocm_16gb_context_length;
 }
 
+/// The context a 16 GB ROCm board starts from with a file of `file_bytes` for
+/// `entry`. Muse Glimmer's is the longest that fits beside the file it was
+/// measured with, and nothing fits it to the card at load. A larger file, such
+/// as the 1.0 weights an earlier version installed under the same id, starts
+/// from the entry's `default_context_length`.
+pub fn rocm16GbFileContext(entry: CatalogEntry, file_bytes: u64) ?u32 {
+    const tested = entry.rocm_16gb_context_length orelse return null;
+    if (entryArchitecture(entry) == .muse_glimmer and file_bytes > entry.size_bytes) return @min(tested, entry.default_context_length);
+    return tested;
+}
+
 /// Return whether the model's VRAM requirement fits within the given budget
 /// without enabling MoE offload. Strict — does not consider the offload escape
 /// hatch. Use `fitState` for the offload-aware tri-state assessment.
@@ -891,17 +936,24 @@ test "the existing release matrix remains selectable on an Intel Vulkan 32 GB bo
     }
 }
 
-test "16 GB qualification is scoped to ROCm and the two tested checkpoints" {
+test "16 GB qualification is scoped to ROCm and the tested checkpoints" {
     const qwen = find("qwen38-27b-q4k-m").?.*;
     const muse = find("muse-glimmer-30b-q4k-m").?.*;
     const small = find("qwen35-9b-q4k-m").?.*;
-    for ([_]CatalogEntry{ qwen, muse }) |entry| {
+    const qwen4 = find("qwen4-35b-a3b-q4k-m").?.*;
+    for ([_]CatalogEntry{ qwen, muse, qwen4 }, [_]u32{ 2048, 114688, 393216 }) |entry, context| {
         try std.testing.expect(supportsProfileForBackend(entry, "amd-rdna4-16gb", .rocm));
         try std.testing.expect(!supportsProfileForBackend(entry, "amd-rdna4-16gb", .vulkan));
-        try std.testing.expectEqual(@as(?u32, 2048), rocm16GbContext(entry, "amd-rdna4-16gb", .rocm));
+        try std.testing.expectEqual(@as(?u32, context), rocm16GbContext(entry, "amd-rdna4-16gb", .rocm));
         try std.testing.expect(rocm16GbContext(entry, "amd-rdna4-32gb", .rocm) == null);
     }
     try std.testing.expect(rocm16GbContext(small, "amd-rdna4-16gb", .rocm) == null);
+    // An installed Glimmer 1.0 is 1 GiB larger than 1.5: no room for its context.
+    try std.testing.expectEqual(@as(?u32, 114688), rocm16GbFileContext(muse, muse.size_bytes));
+    try std.testing.expectEqual(@as(?u32, 2048), rocm16GbFileContext(muse, 16_756_683_904));
+    // Qwen4's experts and K/V rows share what is left of the card.
+    try std.testing.expectEqual(@as(?u32, 393216), rocm16GbFileContext(qwen4, qwen4.size_bytes + 1));
+    try std.testing.expect(rocm16GbFileContext(small, small.size_bytes) == null);
 }
 
 test "Qwen4 35B-A3B is a ROCm-qualified split download with an MTP sidecar" {
@@ -911,7 +963,7 @@ test "Qwen4 35B-A3B is a ROCm-qualified split download with an MTP sidecar" {
     try std.testing.expect(supportsProfileForBackend(entry.*, "amd-rdna4-32gb", .rocm));
     for ([_]CatalogBackend{ .vulkan, .metal, .cuda }) |backend|
         try std.testing.expect(!supportsBackend(entry.*, backend));
-    try std.testing.expect(!supportsProfileForBackend(entry.*, "amd-rdna4-16gb", .rocm));
+    try std.testing.expectEqual(@as(?u32, 393216), rocm16GbContext(entry.*, "amd-rdna4-16gb", .rocm));
     try std.testing.expectEqual(@as(?u32, 393216), nativeDefaultContext(entry.*, .rocm));
     try std.testing.expectEqual(@as(usize, 3), entry.split_parts.len);
     try std.testing.expectEqualStrings(entry.split_parts[0].url, entry.download_url);
@@ -976,8 +1028,8 @@ test "native default contexts are ROCm-only and multiples of 4,096 tokens" {
     }
     for ([_][]const u8{ "inkling-2-mini-q4-0", "inkling-2-mini-uncensored-ad-q4k" }) |id|
         try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(find(id).?.*, .rocm));
-    // Gemma 4 and Muse Glimmer serve their trained lengths, fitted to the
-    // card where their memory is modelled.
+    // Gemma 4 serves its trained length, fitted to the card, and Muse Glimmer
+    // 1.5 the longest measured one: it is trained for 1,048,576.
     try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(find("gemma4-31b-q4k-m").?.*, .rocm));
     try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(find("gemma4-26b-a4b-q4k-m").?.*, .rocm));
     try std.testing.expectEqual(@as(?u32, 131072), nativeDefaultContext(find("muse-glimmer-30b-q4k-m").?.*, .rocm));

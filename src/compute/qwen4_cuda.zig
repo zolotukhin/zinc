@@ -21,6 +21,7 @@ const gguf = @import("../model/gguf.zig");
 const loader = @import("../model/loader_cuda.zig");
 const qwen4 = @import("../model/qwen4.zig");
 const host_parallel = @import("host_parallel.zig");
+const paged_rows = @import("paged_rows.zig");
 const host_io = @import("host_io");
 const build_options = @import("build_options");
 const is_rocm = std.mem.eql(u8, build_options.backend, "rocm");
@@ -520,6 +521,9 @@ pub const Scratch = struct {
     /// A combine not yet recorded: the mixer `next` runs it in its own launch
     /// (see State.combineDispatch). `xn_for` names that mixer meanwhile.
     pending: ?PendingCombine = null,
+    /// Another chunk's block follows each layer (ForwardCuda.prefillSpan), so
+    /// no combine normalizes the next layer's input: only `res` outlives a layer.
+    layer_major: bool = false,
     /// The last grouped norm also wrote `xn` to the forward pass's F16
     /// activation buffer.
     xn16: bool = false,
@@ -868,8 +872,8 @@ pub const State = struct {
                 .k_proj = k_proj,
                 .q_norm = q_norm,
                 .k_norm = k_norm,
-                .raw = try guard.createBuffer(@as(usize, ring) * dim * 2),
-                .pooled = try guard.createBuffer(@as(usize, max_blocks) * dim * 2),
+                .raw = try paged_rows.createBuffer(guard, model, @as(usize, ring) * dim * 2),
+                .pooled = try paged_rows.createBuffer(guard, model, @as(usize, max_blocks) * dim * 2),
                 // The rotation and the rounding to F16 change it by under 0.06%.
                 .key_length = 1.001 * @sqrt(@as(f32, @floatFromInt(dim))) * largest,
             };
@@ -1736,7 +1740,7 @@ pub const State = struct {
         // The decoder's last layer and the MTP block feed head mixers.
         const next: ?MixerRef = if (!self.fused_combine) null else if (sc.last) |l| switch (l.mixer) {
             .attn => MixerRef{ .L = l.L, .mixer = .ffn },
-            .ffn => if (l.L + 1 < self.n_layers and !self.isPleLayer(l.L + 1)) MixerRef{ .L = l.L + 1, .mixer = .attn } else null,
+            .ffn => if (!sc.layer_major and l.L + 1 < self.n_layers and !self.isPleLayer(l.L + 1)) MixerRef{ .L = l.L + 1, .mixer = .attn } else null,
             .head, .nextn_head => null,
         } else null;
         sc.last = null;

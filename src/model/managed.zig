@@ -294,6 +294,27 @@ pub fn isInstalled(model_id: []const u8, allocator: std.mem.Allocator) bool {
     return true;
 }
 
+/// Say so when `model_id` is about to load a file that this version's catalog
+/// has replaced under the same id (Muse Glimmer 1.0 by 1.5): it keeps loading
+/// until it is pulled again.
+pub fn warnIfOutdated(model_id: []const u8, allocator: std.mem.Allocator) void {
+    const entry = catalog.find(model_id) orelse return;
+    const manifest_path = resolveManifestPath(model_id, allocator) catch return;
+    defer allocator.free(manifest_path);
+    if (manifestOutdated(entry.*, manifest_path, allocator))
+        std.log.scoped(.managed).warn("The installed {s} is an earlier file than this version's {s}; `zinc model pull {s}` replaces it", .{ model_id, entry.display_name, model_id });
+}
+
+/// Whether the digest recorded when the installed file was pulled is another
+/// one than the catalog's. A manifest without a digest, as for a link to a
+/// local file, says nothing. The file itself is not read.
+fn manifestOutdated(entry: catalog.CatalogEntry, manifest_path: []const u8, allocator: std.mem.Allocator) bool {
+    var manifest = (readInstalledManifest(manifest_path, allocator) catch return false) orelse return false;
+    defer manifest.deinit(allocator);
+    const installed = manifest.sha256 orelse return false;
+    return installed.len > 0 and entry.sha256.len > 0 and !std.ascii.eqlIgnoreCase(installed, entry.sha256);
+}
+
 /// Reads the persisted active-model selection, or returns null if none is set.
 pub fn readActiveSelection(allocator: std.mem.Allocator) !?ActiveSelection {
     const path = try resolveActiveConfigPath(allocator);
@@ -1748,6 +1769,26 @@ test "describeFit uninstalled returns catalog estimate with fit_state populated"
     const small_fit = try describeFit(synthetic, 2 * 1024 * 1024 * 1024, std.testing.allocator);
     try std.testing.expectEqual(false, small_fit.fits_current_gpu);
     try std.testing.expectEqual(catalog.FitState.does_not_fit, small_fit.fit_state);
+}
+
+test "an installed file is outdated once the catalog pins another digest" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(host_io.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir_path);
+    const manifest_path = try std.fs.path.join(std.testing.allocator, &.{ dir_path, "manifest.json" });
+    defer std.testing.allocator.free(manifest_path);
+
+    const entry = catalog.find("muse-glimmer-30b-q4k-m").?.*;
+    try std.testing.expect(!manifestOutdated(entry, manifest_path, std.testing.allocator)); // no manifest
+    try writeManifest(manifest_path, entry, entry.size_bytes, 1, 0, std.testing.allocator);
+    try std.testing.expect(!manifestOutdated(entry, manifest_path, std.testing.allocator));
+    var earlier = entry;
+    earlier.sha256 = "4cc57c0f51040a226e5a72cc47b7613f7772950e460a665f7083de89f183f60e"; // 1.0
+    try writeManifest(manifest_path, earlier, 16_756_683_904, 1, 0, std.testing.allocator);
+    try std.testing.expect(manifestOutdated(entry, manifest_path, std.testing.allocator));
+    try tmp.dir.writeFile(host_io.io, .{ .sub_path = "manifest.json", .data = "{\"size_bytes\":5,\"download_url\":\"local\"}" });
+    try std.testing.expect(!manifestOutdated(entry, manifest_path, std.testing.allocator));
 }
 
 test "readInstalledManifest tolerates old format without offloadable_vram_bytes" {

@@ -83,6 +83,43 @@ pub fn uploadMmap(ctx: ?*shim.CudaCtx, host_ptr: *const anyopaque, size: usize) 
     return .{ .handle = handle, .size = size };
 }
 
+/// Copy weights to pinned host memory that kernels read over PCIe through the
+/// buffer's device pointer, using no VRAM. ROCm only.
+pub fn uploadHostWeights(ctx: ?*shim.CudaCtx, host_ptr: *const anyopaque, size: usize) !CudaBuffer {
+    const handle = shim.cuda_upload_host_weights(ctx, host_ptr, size);
+    if (handle == null) return error.HostWeightAllocFailed;
+    return .{ .handle = handle, .size = size };
+}
+
+/// Sizes and offsets of reserved buffers are multiples of this.
+pub const map_page: usize = 2 << 20;
+
+/// ROCm only: `size` bytes of GPU addresses with no memory behind them yet
+/// (mapPages).
+pub fn reserveBuffer(ctx: ?*shim.CudaCtx, size: usize) !CudaBuffer {
+    const handle = shim.rocm_reserve_buffer(ctx, size) orelse return error.CudaBufferAllocFailed;
+    return .{ .handle = handle, .size = size };
+}
+
+/// Put device memory behind bytes [at, at + size) of a reserved buffer.
+pub fn mapPages(ctx: ?*shim.CudaCtx, buf: *const CudaBuffer, at: usize, size: usize) !void {
+    if (shim.rocm_map_pages(ctx, buf.handle, at, size, null) == 0) return error.CudaBufferAllocFailed;
+}
+
+/// Put host memory there instead.
+/// @returns That memory, for the CPU to fill.
+pub fn mapHostPages(ctx: ?*shim.CudaCtx, buf: *const CudaBuffer, at: usize, size: usize) ![]u8 {
+    var cpu: ?*anyopaque = null;
+    if (shim.rocm_map_pages(ctx, buf.handle, at, size, &cpu) == 0) return error.HostWeightAllocFailed;
+    return @as([*]u8, @ptrCast(cpu.?))[0..size];
+}
+
+/// Free the memory of every mapPages at byte `at` or after it, once all launches
+/// are done.
+pub fn unmapPages(ctx: ?*shim.CudaCtx, buf: *const CudaBuffer, at: usize) void {
+    shim.rocm_unmap_pages(ctx, buf.handle, at);
+}
+
 /// Create a lightweight view into an existing buffer's device allocation.
 /// @param base   Parent buffer whose device memory is aliased.
 /// @param offset Byte offset from the start of `base`'s device allocation.

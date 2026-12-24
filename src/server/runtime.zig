@@ -1,5 +1,6 @@
 //! Backend-specific server runtime aliases and wrappers.
-//! Keeps the HTTP/routes layer shared across Vulkan and Metal backends.
+//! Keeps the HTTP/routes layer shared across Vulkan and Metal backends, and
+//! its parsing and formatting usable by the ROCm and CUDA server.
 //! @section API Server
 const std = @import("std");
 const gpu = @import("../gpu/interface.zig");
@@ -29,11 +30,21 @@ pub fn mtpRequestError(enabled: ?bool) ?[]const u8 {
 /// Tokenizer module (shared across all backends).
 pub const tokenizer_mod = @import("../model/tokenizer.zig");
 /// Forward-pass module, selected by the active backend.
-pub const forward_mod = if (gpu.is_metal) @import("../compute/forward_metal.zig") else @import("../compute/vulkan_inference.zig");
+pub const forward_mod = if (gpu.is_metal) @import("../compute/forward_metal.zig") else if (gpu.is_vulkan) @import("../compute/vulkan_inference.zig") else native;
 /// Model-loading module, selected by the active backend.
-pub const loader_mod = if (gpu.is_metal) @import("../model/loader_metal.zig") else @import("../model/loader.zig");
+pub const loader_mod = if (gpu.is_metal) @import("../model/loader_metal.zig") else if (gpu.is_vulkan) @import("../model/loader.zig") else native;
 /// Model-manager module, selected by the active backend.
-pub const model_manager_mod = if (gpu.is_metal) @import("model_manager_metal.zig") else @import("model_manager.zig");
+pub const model_manager_mod = if (gpu.is_metal) @import("model_manager_metal.zig") else if (gpu.is_vulkan) @import("model_manager.zig") else native;
+
+/// ROCm and CUDA serve through `runCudaServe` in main.zig, with their own
+/// engine and manager, and take only request parsing and response formatting
+/// from routes.zig. This is all that part needs from a manager; naming the
+/// Vulkan modules here instead pulled them into the ROCm test build.
+const native = struct {
+    pub const ModelManager = struct {
+        pub const MemoryUsage = @import("memory_usage.zig").MemoryUsage;
+    };
+};
 
 /// Backend-specific inference engine that runs the forward pass.
 pub const InferenceEngine = forward_mod.InferenceEngine;
