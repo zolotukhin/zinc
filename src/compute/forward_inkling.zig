@@ -714,8 +714,10 @@ pub const ForwardInkling = struct {
         var predictions: [verify_rows]u32 = undefined;
         var kept: u32 = 0;
         if (n == 0) {
-            // Not even the first draft is likely: one ordinary target step,
-            // which also hands its row to the draft.
+            // Not even the first draft is likely: one ordinary target step.
+            // propose leaves the draft's position alone (it takes a const
+            // Draft), and executeInput injects this row into the draft's
+            // context as for any ordinary step, so nothing is left to commit.
             predictions[0] = try self.runChunk(ids[0..1], pos, true);
         } else {
             self.verification.?.mode = if (n >= self.grouped_from) .grouped else .rowwise;
