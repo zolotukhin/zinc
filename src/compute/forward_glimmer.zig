@@ -46,8 +46,8 @@ pub const group_panels = 8;
 /// Bytes of a cache block: keys and values of 16 positions of a K/V head.
 pub const block_bytes = 8192;
 const partial_bytes = 8448;
-/// The global layers' spans load whole strides of four blocks.
-const spare_blocks = 4;
+/// Tokens of a slot's context without `-c`, where the card has room for them.
+const default_context = 262144;
 pub const rope_base = 500000.0;
 /// Turns attention scores into powers of two, for the exponential.
 pub const query_scale = std.math.log2e / @sqrt(@as(f32, head_dim));
@@ -246,12 +246,13 @@ pub const ForwardGlimmer = struct {
     /// Take over `model`'s matrices: each is repacked and its original freed.
     /// error.UnsupportedGlimmer means this engine cannot run the file, and
     /// leaves `model` as it was.
-    pub fn init(allocator: std.mem.Allocator, model: *loader.Model, max_ctx: u32, slots: u32) !*ForwardGlimmer {
+    /// @param context Tokens of each slot; null takes `default_context`, or what fits.
+    pub fn init(allocator: std.mem.Allocator, model: *loader.Model, context: ?u32, slots: u32) !*ForwardGlimmer {
         const c = model.config;
         if (c.architecture != .muse_glimmer or c.hidden_dim != width or c.intermediate_dim != inner or c.n_layers != n_layers or
             c.n_heads != heads or c.head_dim != head_dim or c.sliding_window_size != plan.window or model.placement.host_embeddings)
             return error.UnsupportedGlimmer;
-        if (max_ctx == 0 or slots == 0 or slots > plan.max_tree) return error.InvalidContext;
+        if ((context orelse 1) == 0 or slots == 0 or slots > plan.max_tree) return error.InvalidContext;
 
         const embed = &(try matrix(model, "token_embd.weight", c.vocab_size, width)).gpu_buffer;
         const output_norm = &(try tensor(model, "output_norm.weight", .f32, &.{width})).gpu_buffer;
@@ -270,14 +271,14 @@ pub const ForwardGlimmer = struct {
             .allocator = allocator,
             .ctx = model.ctx,
             .d = .{ .vocab = c.vocab_size },
-            .max_ctx = max_ctx,
+            .max_ctx = 0,
             .slots = slots,
             .eps = c.rms_norm_eps,
             .layers = undefined,
             .embed = embed,
             .output_norm = output_norm,
             .head_panels = std.mem.alignForward(u32, std.math.divCeil(u32, c.vocab_size, panel_rows) catch unreachable, group_panels),
-            .context_blocks = max_ctx / plan.block + 1 + spare_blocks,
+            .context_blocks = 0,
             .span_plan = span_plan,
             .drafter_path = model.drafter_path,
             .adjust = .of(c),
@@ -304,7 +305,12 @@ pub const ForwardGlimmer = struct {
         try self.checkWeights(model);
         try self.repackWeights(model);
         try self.allocateState();
-        log.info("Muse Glimmer 1.5, packed 4-bit weights: {d} context, {d} slot(s), {d} rows a pass", .{ max_ctx, slots, max_rows });
+        try self.makeRotations(c.context_length);
+        self.loadDrafter() catch |err| log.warn("Block drafter not loaded ({s}): replies come a token at a time", .{@errorName(err)});
+        // The caches take what everything else has left.
+        try self.fitContext(context, c.context_length);
+        try self.allocateCaches();
+        log.info("Muse Glimmer 1.5, packed 4-bit weights: {d} slot(s) of {d} tokens, {d} rows a pass", .{ slots, self.max_ctx, max_rows });
         return self;
     }
 
@@ -445,23 +451,53 @@ pub const ForwardGlimmer = struct {
 
     // ---- state --------------------------------------------------------------
 
-    fn allocateState(self: *ForwardGlimmer) !void {
+    /// Take `asked` tokens a slot, or as many as fit up to `default_context`.
+    fn fitContext(self: *ForwardGlimmer, asked: ?u32, trained: u32) !void {
+        const free = shim.cuda_free_memory(self.ctx);
+        const slot = plan.SlotMemory{ .fixed = sliding_layers * ring_bytes, .per_block = n_layers / 4 * kv_heads * block_bytes };
+        const mib = 1024 * 1024;
+        if (asked) |tokens| {
+            const most = slot.mostTokens(free -| 256 * mib, self.slots, trained);
+            if (tokens > most) {
+                log.err("-c {d} does not fit: the {d} MiB beside the weights hold {d} tokens for each of {d} slot(s); pass -c {d} or less, or a smaller --parallel", .{ tokens, free / mib, most, self.slots, most });
+                return error.ContextDoesNotFit;
+            }
+            self.max_ctx = tokens;
+        } else {
+            self.max_ctx = slot.mostTokens(free -| 1024 * mib, self.slots, @min(trained, default_context));
+            if (self.max_ctx == 0) {
+                log.err("The {d} MiB beside the weights are too few for {d} slot(s); pass a smaller --parallel", .{ free / mib, self.slots });
+                return error.ContextDoesNotFit;
+            }
+        }
+        self.context_blocks = plan.SlotMemory.blocksOf(self.max_ctx);
+    }
+
+    fn allocateCaches(self: *ForwardGlimmer) !void {
         const ctx = self.ctx;
-        const f = @sizeOf(f32);
         const sliding_layer: usize = @as(usize, self.slots) * ring_bytes;
         const global_layer: usize = @as(usize, self.slots) * kv_heads * self.context_blocks * block_bytes;
         self.sliding = try buffer.createBuffer(ctx, sliding_layers * sliding_layer);
         self.global = try buffer.createBuffer(ctx, n_layers / 4 * global_layer);
-        const record: usize = plan.max_tree * kv_heads * 512;
-        self.records = try buffer.createBuffer(ctx, n_layers * record);
-        self.tails = try buffer.createBuffer(ctx, plan.max_tree * kv_heads * 2 * block_bytes);
         for (&self.layers, 0..) |*layer, l| {
-            layer.record = try buffer.aliasBuffer(&self.records, l * record, record);
             layer.cache = if (kindOf(l) == .global)
                 try buffer.aliasBuffer(&self.global, l / 4 * global_layer, global_layer)
             else
                 try buffer.aliasBuffer(&self.sliding, (l - l / 4) * sliding_layer, sliding_layer);
         }
+        // Attention multiplies masked positions by zero, so they must hold numbers.
+        var cmd = try command.beginCommand(ctx);
+        for ([_]*const Buffer{ &self.sliding, &self.global, &self.tails, &self.records, &self.act_done }) |b| self.clear(&cmd, b);
+        try finishCommand(&cmd);
+    }
+
+    fn allocateState(self: *ForwardGlimmer) !void {
+        const ctx = self.ctx;
+        const f = @sizeOf(f32);
+        const record: usize = plan.max_tree * kv_heads * 512;
+        self.records = try buffer.createBuffer(ctx, n_layers * record);
+        self.tails = try buffer.createBuffer(ctx, plan.max_tree * kv_heads * 2 * block_bytes);
+        for (&self.layers, 0..) |*layer, l| layer.record = try buffer.aliasBuffer(&self.records, l * record, record);
         self.hidden = try buffer.createBuffer(ctx, max_rows * width * f);
         self.delta = try buffer.createBuffer(ctx, max_rows * width * f);
         self.x = try Input.init(ctx, width, max_rows);
@@ -477,19 +513,14 @@ pub const ForwardGlimmer = struct {
         self.row_plan = try buffer.createBuffer(ctx, max_rows * @sizeOf(plan.Row));
         for (&self.spans) |*b| b.* = try buffer.createBuffer(ctx, plan.max_tasks * @sizeOf(plan.Span));
         self.kept = try buffer.createBuffer(ctx, plan.max_tree * @sizeOf(plan.Kept));
-        try self.makeRotations();
-        // Attention multiplies masked positions by zero, so they must hold numbers.
-        var cmd = try command.beginCommand(ctx);
-        for ([_]*const Buffer{ &self.sliding, &self.global, &self.tails, &self.records, &self.act_done }) |b| self.clear(&cmd, b);
-        try finishCommand(&cmd);
     }
 
     /// cos and sin of position x frequency come from two tables by the
     /// addition formula: both are rounded once, however large the position.
-    fn makeRotations(self: *ForwardGlimmer) !void {
+    fn makeRotations(self: *ForwardGlimmer, positions: u32) !void {
         const pairs = head_dim / 2;
         const theta: f64 = rope_base;
-        const steps = [2]usize{ 1024, self.max_ctx / 1024 + 1 };
+        const steps = [2]usize{ 1024, positions / 1024 + 1 };
         for (steps, [_]f64{ 1, 1024 }, [_]*Buffer{ &self.fine, &self.coarse }) |count, stride, to| {
             const table = try self.allocator.alloc([2]f32, count * pairs);
             defer self.allocator.free(table);
@@ -906,8 +937,11 @@ pub const ForwardGlimmer = struct {
     }
 
     pub fn mtpPrepare(self: *ForwardGlimmer) !bool {
-        if (self.mtpUnavailableReason() != null) return false;
-        if (self.drafter != null) return true;
+        return self.drafter != null;
+    }
+
+    fn loadDrafter(self: *ForwardGlimmer) !void {
+        if (self.mtpUnavailableReason() != null) return;
         self.fresh = try buffer.createBuffer(self.ctx, max_rows * @sizeOf(plan.Kept));
         errdefer buffer.freeBuffer(&self.fresh);
         self.drafter = try drafting.Drafter.init(self.allocator, self.ctx, self.drafter_path.?, .{
@@ -924,7 +958,6 @@ pub const ForwardGlimmer = struct {
         @memset(self.drafting[0..self.slots], self.mtpDefaultEnabled());
         self.log_cycles = std.mem.eql(u8, host_io.getenv("ZINC_MTP_ADAPT_LOG") orelse "", "1");
         log.info("Block drafter loaded: trees of up to {d} drafts a cycle", .{tree.max_nodes});
-        return true;
     }
 
     /// The drafter saw the prompt as it went through the target.

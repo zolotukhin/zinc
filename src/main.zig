@@ -1972,9 +1972,9 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
         }
     }
 
-    if (try packedGlimmer(allocator, &model, max_ctx, 1)) |fwd| if (comptime gpu.is_rocm) {
+    if (try packedGlimmer(allocator, &model, config.context_length, 1)) |fwd| if (comptime gpu.is_rocm) {
         defer fwd.deinit();
-        return runCudaDecode(fwd, &model, config, max_ctx, allocator);
+        return runCudaDecode(fwd, &model, config, fwd.max_ctx, allocator);
     };
 
     // Build the forward state. max_ctx must cover prompt + generated tokens.
@@ -2309,6 +2309,12 @@ const AcceleratorResources = struct {
         // and request slots, which share a fixed budget, are taken as asked.
         if (config.context_length == null and plan.kv == null)
             plan.context = fitLoadedQwen4Context(model.config, plan.context, kv_cache, freeBesideQwen4(model, device), device.totalMemory());
+        // This engine fits its context to what its weights leave, whose slots
+        // --parallel or its default counts.
+        if (try packedGlimmer(allocator, model, config.context_length, cudaServeSlotCount(config.max_parallel, false))) |fwd| if (comptime gpu.is_rocm) {
+            self.fwd = .{ .glimmer = fwd };
+            plan = .{ .slots = fwd.slots, .context = fwd.max_ctx };
+        };
         const slot_ctx = plan.context;
         self.slot_ctx = slot_ctx;
         // The Q8 cache serves one slot, except Qwen4's. ForwardCuda.initKv and
@@ -2319,15 +2325,15 @@ const AcceleratorResources = struct {
             log.err("the Q8 KV cache serves one request slot; pass --parallel 1", .{});
             return err;
         };
-        if (gpu.is_rocm and model.config.architecture == .inkling2_loop) {
+        if (self.fwd != null) {
+            // Muse Glimmer's packed engine
+        } else if (gpu.is_rocm and model.config.architecture == .inkling2_loop) {
             const fwd = try allocator.create(forward_inkling_mod.ForwardInkling);
             fwd.* = forward_inkling_mod.ForwardInkling.init(allocator, model, slot_ctx) catch |err| {
                 allocator.destroy(fwd);
                 return err;
             };
             self.fwd = .{ .inkling = fwd };
-        } else if (try packedGlimmer(allocator, model, slot_ctx, plan.slots)) |fwd| {
-            self.fwd = .{ .glimmer = fwd };
         } else if (model.config.architecture == .gemma or model.config.architecture == .muse_glimmer) {
             const fwd = try allocator.create(forward_cuda_gemma_mod.ForwardGemma);
             fwd.* = forward_cuda_gemma_mod.ForwardGemma.initKv(allocator, model, slot_ctx, kv) catch |err| {
@@ -2357,6 +2363,8 @@ const AcceleratorResources = struct {
             // Each request evicts the others' experts. On an RX 9070 XT two took
             // 3.6 s on one slot and 5.0 s on two, and four 5.7 s and 10.7 s.
             if (nslots > 1) log.warn("This card holds only part of Qwen4's experts, and {d} request slots compete for them: requests finish sooner one after another, with --parallel 1", .{nslots});
+        } else if (self.fwd.? == .glimmer) {
+            log.info("{d} request slots of {d} tokens; pass --parallel or -c to choose", .{ nslots, slot_ctx });
         } else if (model.config.architecture == .qwen4 and nslots == 1 and !config.max_parallel_explicit)
             log.info("Qwen4 serves one request slot; pass --parallel 2 to {d} to decode requests together", .{kv_storage_mod.qwen4_max_slots})
         else if (longQ8SingleSlot(config, model.config, model.placement.host_embeddings, max_ctx) or gemmaDefaultSingleSlot(config, model.config, model.placement.host_embeddings, max_ctx))
@@ -2417,8 +2425,9 @@ const AcceleratorResources = struct {
 };
 
 /// Muse Glimmer 1.5's engine with packed weights, if ZINC_GLIMMER_PACKED asks
-/// for it and the model's file has a shape it runs.
-fn packedGlimmer(allocator: std.mem.Allocator, model: *loader_cuda_mod.Model, context: u32, slots: u32) !?(if (gpu.is_rocm) *forward_glimmer_mod.ForwardGlimmer else noreturn) {
+/// for it and the model's file has a shape it runs. `context` is `-c`; without
+/// it the engine takes what fits the card.
+fn packedGlimmer(allocator: std.mem.Allocator, model: *loader_cuda_mod.Model, context: ?u32, slots: u32) !?(if (gpu.is_rocm) *forward_glimmer_mod.ForwardGlimmer else noreturn) {
     if (comptime !gpu.is_rocm) return null;
     if (model.config.architecture != .muse_glimmer or !forward_glimmer_mod.ForwardGlimmer.wanted()) return null;
     return forward_glimmer_mod.ForwardGlimmer.init(allocator, model, context, slots) catch |err| {

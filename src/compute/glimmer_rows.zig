@@ -25,6 +25,28 @@ const sliding_shift = 7;
 /// one span more than a row can have.
 pub const max_tasks = max_rows * (max_spans + 1);
 
+/// The global layers' spans load whole strides of four blocks.
+const spare_blocks = 4;
+
+/// Device memory of a request slot's caches: `fixed` bytes for the rings, and
+/// `per_block` bytes for every `block` positions of the layers that keep all.
+pub const SlotMemory = struct {
+    fixed: u64,
+    per_block: u64,
+
+    /// Blocks for `tokens` positions, and for rows of a pass that are dropped again.
+    pub fn blocksOf(tokens: u32) u32 {
+        return tokens / block + 1 + spare_blocks;
+    }
+
+    /// Positions that `slots` slots can each have in `bytes`, up to `most`, in steps of 4,096.
+    pub fn mostTokens(self: SlotMemory, bytes: u64, slots: u32, most: u32) u32 {
+        const blocks = ((bytes / slots) -| self.fixed) / self.per_block -| (1 + spare_blocks);
+        if (blocks * block >= most) return most;
+        return @intCast(blocks * block / 4096 * 4096);
+    }
+};
+
 pub const Kind = enum(u1) { sliding, global };
 
 /// `tail`: the first block that holds a position of the row's path which is
@@ -177,4 +199,23 @@ test "tiles" {
         try std.testing.expectEqual(c[1], t.count);
         try std.testing.expectEqual(c[2], t.width);
     }
+}
+
+test "slots share what the card has left" {
+    const gib = 1 << 30;
+    const slot = SlotMemory{ .fixed = 39 * 2 * 256 * 8192, .per_block = 13 * 2 * 8192 };
+    // An R9700 beside the weights: 16.1 GiB.
+    try std.testing.expectEqual(@as(u32, 262144), slot.mostTokens(15 * gib, 4, 262144));
+    try std.testing.expectEqual(@as(u32, 1048576), slot.mostTokens(15 * gib, 1, 1048576));
+    try std.testing.expectEqual(@as(u32, 135168), slot.mostTokens(15 * gib, 8, 262144));
+    // A card with little left, and one with too little.
+    try std.testing.expectEqual(@as(u32, 0), slot.mostTokens(gib, 8, 262144));
+    try std.testing.expectEqual(@as(u32, 5000), slot.mostTokens(gib, 1, 5000));
+    for ([_]u64{ gib / 2, gib, 3 * gib, 7 * gib + 12345, 15 * gib }) |bytes| for (1..9) |n| {
+        const slots: u32 = @intCast(n);
+        const most = slot.mostTokens(bytes, slots, 1 << 20);
+        try std.testing.expect(most % 4096 == 0);
+        if (most > 0) try std.testing.expect(slots * (slot.fixed + slot.per_block * SlotMemory.blocksOf(most)) <= bytes);
+        if (most < 1 << 20) try std.testing.expect(slots * (slot.fixed + slot.per_block * SlotMemory.blocksOf(most + 4096)) > bytes);
+    };
 }
