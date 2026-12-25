@@ -82,6 +82,8 @@ const inkling_rocm_context: u32 = 262144;
 
 /// File name of an installed entry's `mtp_sidecar`, beside `model.gguf`.
 pub const mtp_sidecar_file_name = "mtp.gguf";
+/// File name of a block drafter for the model beside it (qwen4_dflash.zig).
+pub const block_drafter_file_name = "dflash.gguf";
 
 /// VRAM-fit assessment for a catalog entry against a specific GPU budget.
 pub const FitState = enum {

@@ -115,6 +115,45 @@ pub const DraftCount = struct {
     }
 };
 
+/// How many of a block drafter's proposals to verify. It proposes `max_draft`
+/// tokens at once and says how likely each is if those before it are right, so
+/// every cycle takes the count with the most expected tokens per millisecond.
+pub const BlockCount = struct {
+    /// Running time of a verify of k drafts (ms), index k; seeded from R9700
+    /// timings, which give the curve's shape where a count was not timed.
+    verify_ms: [max_draft + 1]f32 = .{ 0, 7.1, 7.5, 8.3, 10.0, 10.6, 11.2, 11.8 },
+    /// Running time of a draft (ms).
+    draft_ms: f32 = 1.0,
+
+    /// The count for proposals with these chances; `limit` is 1 or more.
+    pub fn choose(self: *const BlockCount, chance: []const f32, limit: u32) u32 {
+        var top: u32 = 1;
+        var top_rate: f32 = 0;
+        var expected: f32 = 1;
+        var reach: f32 = 1;
+        for (chance[0..@min(limit, chance.len)], 1..) |p, k| {
+            // The drafter is a little too sure of itself: a power of 1.5 of
+            // its chances predicts the accepted tokens best.
+            reach *= p * @sqrt(p);
+            expected += reach;
+            const rate = expected / (self.verify_ms[k] + self.draft_ms);
+            if (rate > top_rate) {
+                top_rate = rate;
+                top = @intCast(k);
+            }
+        }
+        return top;
+    }
+
+    /// Fold in a cycle that verified `k` drafts in `verify_ms`.
+    pub fn observe(self: *BlockCount, k: u32, verify_ms: f32, draft_ms: f32) void {
+        if (k == 0 or k > max_draft) return;
+        const ratio = std.math.clamp(verify_ms / self.verify_ms[k], 0.5, 2);
+        for (self.verify_ms[1..], 1..) |*ms, i| ms.* *= 1 + (ratio - 1) * @as(f32, if (i == k) alpha else alpha / 8);
+        self.draft_ms += (std.math.clamp(draft_ms, self.draft_ms / 2, self.draft_ms * 2) - self.draft_ms) * alpha;
+    }
+};
+
 test "the seeds pick three drafts, and probes alternate one more and one fewer" {
     var d: DraftCount = .{};
     for (0..31) |_| try std.testing.expectEqual(@as(u32, 3), d.choose(max_draft));
@@ -201,4 +240,17 @@ test "cheap cycles and high acceptance favor more drafts" {
     var e: DraftCount = .{};
     for (0..40) |_| e.observe(3, 0, 13.0);
     try std.testing.expectEqual(@as(u32, 1), e.best(max_draft));
+}
+
+test "a block draft's count follows its chances" {
+    var b: BlockCount = .{};
+    try std.testing.expectEqual(@as(u32, 7), b.choose(&@as([7]f32, @splat(1)), 7));
+    try std.testing.expectEqual(@as(u32, 3), b.choose(&@as([7]f32, @splat(1)), 3));
+    try std.testing.expectEqual(@as(u32, 1), b.choose(&@as([7]f32, @splat(0.05)), 7));
+    // Three sure tokens, then a guess: the step to a fifth row costs more than it brings.
+    try std.testing.expectEqual(@as(u32, 3), b.choose(&.{ 1, 1, 1, 0.3, 0.3, 0.3, 0.3 }, 7));
+    // Where every further row is dear, fewer.
+    for (0..200) |_| b.observe(3, 24, 1);
+    try std.testing.expect(b.verify_ms[3] > 23 and b.verify_ms[7] > 11.8);
+    try std.testing.expect(b.choose(&.{ 0.9, 0.8, 0.8, 0.3, 0.3, 0.3, 0.3 }, 7) < 3);
 }

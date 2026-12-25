@@ -17,6 +17,7 @@
 const std = @import("std");
 const host_io = @import("host_io");
 const gguf = @import("gguf.zig");
+const catalog = @import("catalog.zig");
 const config_mod = @import("config.zig");
 const ModelConfig = config_mod.ModelConfig;
 const GGMLType = gguf.GGMLType;
@@ -75,6 +76,8 @@ pub const Model = struct {
     fitq: ?fitq_experts.Experts = null,
     /// The trunk's routed experts, when only some fit in VRAM at a time.
     expert_pool: ?ExpertPool = null,
+    /// Qwen4's block drafter: the GGUF that ForwardCuda loads it from.
+    drafter_path: ?[]const u8 = null,
 
     const Sidecar = struct {
         /// Owns the names of `tensors`, which are keys of `tensor_map`.
@@ -269,11 +272,15 @@ pub const Model = struct {
         // it, and ZINC_MTP_SIDECAR=off skips both. Without a sidecar, or when it
         // does not fit this model, MTP stays off.
         var sidecar_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        // ZINC_DFLASH and `dflash.gguf` do the same for Qwen4's block drafter.
+        if (is_rocm and config.architecture == .qwen4) if (companionPath(path, host_io.getenv("ZINC_DFLASH"), catalog.block_drafter_file_name, &sidecar_buf)) |drafter| {
+            model.drafter_path = try allocator.dupe(u8, drafter);
+        };
         // Nor does an installed one attach by itself when whole layers of experts
         // had to leave the device: it would push out more of them.
         const side_env: ?[]const u8 = host_io.getenv("ZINC_MTP_SIDECAR") orelse
             (if (placement.host_expert_start != null and expert_pool == null) @as([]const u8, "off") else null);
-        if (sidecarPath(path, side_env, &sidecar_buf)) |side| model.attachNextnSidecar(side) catch |err| {
+        if (companionPath(path, side_env, catalog.mtp_sidecar_file_name, &sidecar_buf)) |side| model.attachNextnSidecar(side) catch |err| {
             log.warn("Not attaching the NextN block from {s}: {s}", .{ side, @errorName(err) });
         };
         return model;
@@ -456,6 +463,8 @@ pub const Model = struct {
 
     /// Release device buffers, the GGUF metadata, the name map, and the mapping.
     pub fn deinit(self: *Model) void {
+        if (self.drafter_path) |p| self.allocator.free(p);
+        self.drafter_path = null;
         if (self.fitq) |*f| {
             f.deinit();
             self.fitq = null;
@@ -1170,10 +1179,11 @@ test "a GGUF without the sliding-window keys loads as before, with an empty layo
     }
 }
 
-/// The NextN sidecar to attach to the model at `model_path`: the operator's
-/// `ZINC_MTP_SIDECAR`, else an installed `mtp.gguf` beside a managed
-/// `model.gguf`. `off`, `0` or an empty value attaches none.
-fn sidecarPath(model_path: []const u8, configured: ?[]const u8, buf: []u8) ?[]const u8 {
+/// A file that goes with the model at `model_path`: the operator's choice (the
+/// NextN block's `ZINC_MTP_SIDECAR`, the block drafter's `ZINC_DFLASH`), else
+/// `installed` beside a managed `model.gguf`, if it is there. `off`, `0` or an
+/// empty value means none.
+fn companionPath(model_path: []const u8, configured: ?[]const u8, installed: []const u8, buf: []u8) ?[]const u8 {
     if (configured) |value| {
         const off = [_][]const u8{ "", "0", "off", "false", "no" };
         for (off) |word| if (std.ascii.eqlIgnoreCase(value, word)) return null;
@@ -1181,12 +1191,12 @@ fn sidecarPath(model_path: []const u8, configured: ?[]const u8, buf: []u8) ?[]co
     }
     if (!std.mem.eql(u8, std.fs.path.basename(model_path), "model.gguf")) return null;
     const dir = std.fs.path.dirname(model_path) orelse ".";
-    const candidate = std.fmt.bufPrint(buf, "{s}" ++ std.fs.path.sep_str ++ "{s}", .{ dir, @import("catalog.zig").mtp_sidecar_file_name }) catch return null;
+    const candidate = std.fmt.bufPrint(buf, "{s}" ++ std.fs.path.sep_str ++ "{s}", .{ dir, installed }) catch return null;
     std.Io.Dir.cwd().access(host_io.io, candidate, .{}) catch return null;
     return candidate;
 }
 
-test "managed models attach an installed mtp.gguf unless the operator overrides it" {
+test "managed models take an installed companion file unless the operator overrides it" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const allocator = std.testing.allocator;
@@ -1195,17 +1205,20 @@ test "managed models attach an installed mtp.gguf unless the operator overrides 
     defer allocator.free(dir);
     const model = try std.fs.path.join(allocator, &.{ dir, "model.gguf" });
     defer allocator.free(model);
+    const mtp = catalog.mtp_sidecar_file_name;
+    const drafter = catalog.block_drafter_file_name;
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    try std.testing.expect(sidecarPath(model, null, &buf) == null);
-    try tmp.dir.writeFile(host_io.io, .{ .sub_path = "mtp.gguf", .data = "s" });
-    const found = sidecarPath(model, null, &buf) orelse return error.TestExpectedEqual;
-    try std.testing.expectEqualStrings("mtp.gguf", std.fs.path.basename(found));
-    try std.testing.expect(sidecarPath(model, "off", &buf) == null);
-    try std.testing.expectEqualStrings("/x/other.gguf", sidecarPath(model, "/x/other.gguf", &buf).?);
+    try std.testing.expect(companionPath(model, null, mtp, &buf) == null);
+    try tmp.dir.writeFile(host_io.io, .{ .sub_path = mtp, .data = "s" });
+    const found = companionPath(model, null, mtp, &buf) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings(mtp, std.fs.path.basename(found));
+    try std.testing.expect(companionPath(model, null, drafter, &buf) == null);
+    try std.testing.expect(companionPath(model, "off", mtp, &buf) == null);
+    try std.testing.expectEqualStrings("/x/other.gguf", companionPath(model, "/x/other.gguf", mtp, &buf).?);
     // A file by path, not the managed layout, needs the variable.
     const other = try std.fs.path.join(allocator, &.{ dir, "Qwen4.gguf" });
     defer allocator.free(other);
-    try std.testing.expect(sidecarPath(other, null, &buf) == null);
+    try std.testing.expect(companionPath(other, null, mtp, &buf) == null);
 }
 
 /// Return the layer of a routed-expert tensor below `n_layers`

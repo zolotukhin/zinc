@@ -667,6 +667,77 @@ would bring about 2%, so seven and eight requests share passes without drafts.
 `tools/validate_rocm_qwen4_slots.mjs` compares the logits of every row with those
 of the request on its own.
 
+## The block drafter
+
+The MTP block drafts one token a pass, so three drafts are three passes. A
+DFlash2 drafter proposes seven tokens in one: five layers of width 2,048 run over
+eight positions, the last token and seven masks, and attend to up to 2,032
+positions before them. The keys and values there come from the target: the inputs
+of its recurrent layers 20, 24, 28, 32 and 36, which each verify leaves behind,
+are mixed into one row a position and projected once. The head is the target's
+own. Then the host walks from token to token: of the 16 best candidates it takes
+the one with the highest logit plus a score for how well it follows the token
+before (two tables of 256 values a token), and the softmax over the 16 says how
+sure that is.
+
+`qwen4_dflash.zig` and `qwen4_dflash.cu` run it in about 0.73 ms, 41 launches:
+
+- The weights are a 4-bit copy made from the Q8_0 file at load (150 MB), and the
+  activations int8. In a simulation on recorded activations that proposes as well
+  as the file's own weights: 5.1 tokens a cycle against 5.0 on code, and 5.3 on a
+  math problem and 3.3 on an explanation with both. Nothing has to repeat another
+  kernel's words here, since the target checks every proposal.
+- Proposals are scored over the first 98,304 token ids with the head's 2-bit copy.
+  With 65,536, what the MTP head uses, the explanation gets an eighth fewer tokens
+  a cycle; the full vocabulary gains nothing more.
+- Keys and values live in rings of 4,096 positions (21 MB). A prompt's last 2,048
+  tokens go through them as well, a chunk at a time, and a prompt that repeats
+  earlier text keeps what the rings have of it.
+- How many of the seven to verify follows from their chances: the count with the
+  most expected tokens per millisecond, given the measured time of a verify of
+  that many rows. A power of 1.5 of the drafter's own chances predicts the
+  accepted tokens best.
+
+Medians on the R9700, the draft included:
+
+| Proposals verified | Cycle, ms |
+| ------------------ | --------- |
+| 1                  | 7.75      |
+| 2                  | 8.11      |
+| 3                  | 8.92      |
+| 4                  | 10.53     |
+| 5                  | 11.14     |
+| 6                  | 11.90     |
+| 7                  | 12.58     |
+
+An MTP cycle takes 7.45 ms with one draft, 8.11 with two and 9.5 with three.
+Greedy replies of 256 tokens on the default server, tokens per second; every reply
+is the one without drafts:
+
+| Prompt                          | MTP block | Block drafter | Change |
+| ------------------------------- | --------- | ------------- | ------ |
+| A Python class                  | 334       | 416           | +25%   |
+| A math problem                  | 326       | 461           | +41%   |
+| An explanation                  | 305       | 332           | +9%    |
+| A story                         | 208       | 209           | 0%     |
+| An edit of a file in the prompt | 1,004     | 1,047         | +4%    |
+| A larger edit                   | 490       | 510           | +4%    |
+
+Eight essays of 600 tokens go from 236 to 231 tok/s, replies at temperature 0.7
+from 234 to 230 and at temperature 1 from 230 to 223: where one or two proposals
+hold, the MTP block's cheaper cycle wins. While the block drafter is loaded the MTP
+block's scratch is not allocated and prompts are not primed for it.
+
+Where the activations are taken matters. The drafter expects what a layer's mixer
+makes of the four residual streams, as SGLang gives it. With the streams' mean from
+before the mixer, the simulation accepts 3.4 tokens of code a cycle instead of 5.0,
+and 4.6 of an edit instead of 7.7.
+
+A variant of the drafter fine-tuned on long contexts
+([incoai](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2)) has the same shapes
+and works too. It was about 1% slower at 30,000 and at 200,000 tokens of context,
+4% slower on the math problem and within 2% on the other short prompts.
+
 ## Other resident shapes (not built)
 
 Resident B-row forms (2-4 rows, the verify's) were exact but slower. In a

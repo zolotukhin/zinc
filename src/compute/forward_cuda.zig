@@ -54,6 +54,7 @@ const qwen4_cuda = @import("qwen4_cuda.zig");
 const host_parallel = @import("host_parallel.zig");
 const prompt_lookup = @import("prompt_lookup.zig");
 const qwen4_draft_count = @import("qwen4_draft_count.zig");
+const qwen4_dflash = @import("qwen4_dflash.zig");
 const candidate_sampler = @import("candidate_sampler.zig");
 
 // ---- kernel push-constant structs (must byte-match kernels.cu) --------------
@@ -1513,6 +1514,8 @@ const Q4Mtp = struct {
     ple_snap: CudaBuffer,
     /// The MTP head's adaptive draft count (its estimates outlive requests).
     adapt: qwen4_draft_count.DraftCount = .{},
+    /// How many of the block drafter's proposals to verify (`dflash`).
+    block: qwen4_draft_count.BlockCount = .{},
     /// ZINC_MTP_ADAPT_LOG=1: print every MTP head cycle's draft count,
     /// acceptance and time, and the estimates every 32 cycles, to stderr.
     adapt_log: bool = false,
@@ -2916,6 +2919,9 @@ pub const ForwardCuda = struct {
     force_block_ssm: bool = false,
     // Number of prompt rows already primed while bounded prefill chunks ran.
     mtp_prefill_tokens: usize = 0,
+    /// Qwen4's block drafter, and whether loading it was tried.
+    dflash: ?qwen4_dflash.Drafter = null,
+    dflash_tried: bool = false,
     last_prefill_cached: usize = 0,
     // Opt-in, single-slot prefix checkpoint. KV before the checkpoint remains
     // in place; recurrent/conv state and the NextN cross-input are copied out
@@ -4240,6 +4246,7 @@ pub const ForwardCuda = struct {
         if (self.q8_attention) |*scratch| scratch.deinit();
         if (self.f32_attention) |*scratch| scratch.deinit();
         if (self.prompt_cache) |*cache| cache.deinit(a);
+        if (self.dflash) |*df| df.deinit();
         if (self.mtp) |*state| state.deinit(a);
         if (self.q4) |*state| state.deinit(a);
         if (self.fitq) |*scratch| scratch.deinit();
@@ -5741,6 +5748,7 @@ pub const ForwardCuda = struct {
         // Leave the changing assistant/template suffix outside the checkpoint.
         // Fixed chunk boundaries preserve the uncached operation order exactly.
         const checkpoint = ((tokens.len -| 64) / chunk) * chunk;
+        if (self.dflash) |*df| df.startText(tokens);
         var next: u32 = 0;
         var start: usize = self.last_prefill_cached;
         while (start < tokens.len) {
@@ -5752,6 +5760,7 @@ pub const ForwardCuda = struct {
                 continue;
             };
             const end = @min(tokens.len, start + chunk);
+            if (self.dflash) |*df| df.openPrompt(@intCast(start), @intCast(end - start), @intCast(tokens.len));
             next = try self.prefillBatchedRange(tokens[start..end], @intCast(start), end == tokens.len);
             if (prime_chunks) {
                 _ = try self.mtpPrimeRange(tokens[start..end], @intCast(start));
@@ -5868,7 +5877,7 @@ pub const ForwardCuda = struct {
     /// residual where one is needed: the state a checkpoint can carry.
     fn mtpCheckpointable(self: *const ForwardCuda) bool {
         const m = if (self.mtp) |*m| m else return false;
-        if (!m.primed or self.force_block_ssm) return false;
+        if (!m.primed or self.force_block_ssm or self.dflash != null) return false;
         return self.q4 == null or m.q4 != null;
     }
 
@@ -5899,7 +5908,9 @@ pub const ForwardCuda = struct {
     fn restorePromptPrefix(self: *ForwardCuda, tokens: []const u32, prime_mtp: bool) !usize {
         const cache = if (self.promptCacheSlot().*) |*c| c else return 0;
         const n = cache.tokens.len;
-        const mtp_ready = !prime_mtp or (cache.mtp_primed and self.mtp != null and (self.q4 == null or self.mtp.?.q4 != null));
+        // The block drafter takes the head's place and asks nothing of a
+        // checkpoint: it knows itself which positions it has seen (startText).
+        const mtp_ready = !prime_mtp or self.dflash != null or (cache.mtp_primed and self.mtp != null and (self.q4 == null or self.mtp.?.q4 != null));
         if (!cache.valid or n == 0 or n >= tokens.len or cache.force_block != self.force_block_ssm or !mtp_ready or
             !std.mem.eql(u32, cache.tokens, tokens[0..@min(n, tokens.len)]))
         {
@@ -6365,11 +6376,14 @@ pub const ForwardCuda = struct {
 
     fn ensureMtpState(self: *ForwardCuda) !*MtpState {
         if (self.mtp) |*state| return state;
+        self.loadBlockDrafter();
 
         const d = self.d;
         const a = self.allocator;
         const f4 = @sizeOf(f32);
         const n_layers: usize = @intCast(d.n_layers);
+        // What only a draft of the MTP head uses.
+        const head_drafts = self.dflash == null;
 
         var recurrent: [spec_history_rows][]CudaBuffer = @splat(&.{});
         var conv: [spec_history_rows][]CudaBuffer = @splat(&.{});
@@ -6418,7 +6432,7 @@ pub const ForwardCuda = struct {
         }
         // Qwen4 drafts from all hc residual streams.
         const h_width: usize = if (self.q4) |*st| @as(usize, st.layout.hc) * st.n else d.n_embd;
-        const h_input = try buffer.createBuffer(self.ctx, h_width * f4);
+        const h_input = if (head_drafts) try buffer.createBuffer(self.ctx, h_width * f4) else std.mem.zeroes(CudaBuffer);
         errdefer {
             var b = h_input;
             buffer.freeBuffer(&b);
@@ -6429,18 +6443,20 @@ pub const ForwardCuda = struct {
             const none = std.mem.zeroes(CudaBuffer);
             var q: Q4Mtp = .{ .sc = null, .cap = cap, .ehin = none, .pending = none, .target = none, .zero = none, .ple_snap = none, .adapt_log = envFlag("ZINC_MTP_ADAPT_LOG", false) };
             errdefer q.deinit(a);
-            q.sc = try st.createScratch(self.ctx, cap);
-            q.ehin = try buffer.createBuffer(self.ctx, @as(usize, cap) * h_width * 2 * f4);
-            q.pending = try buffer.createBuffer(self.ctx, h_width * f4);
-            q.target = try buffer.createBuffer(self.ctx, @as(usize, q4_rows) * h_width * f4);
-            q.zero = try buffer.createBuffer(self.ctx, h_width * f4);
             q.ple_snap = try buffer.createBuffer(self.ctx, @max(@as(usize, 1), st.pleStateLen()) * f4);
             if (long_verifies) try self.allocStateRow(&q.snap_rec, &q.snap_conv, true);
-            const zeros = try a.alloc(f32, h_width);
-            defer a.free(zeros);
-            @memset(zeros, 0);
-            buffer.upload(self.ctx, &q.zero, std.mem.sliceAsBytes(zeros));
-            buffer.upload(self.ctx, &q.pending, std.mem.sliceAsBytes(zeros));
+            if (head_drafts) {
+                q.sc = try st.createScratch(self.ctx, cap);
+                q.ehin = try buffer.createBuffer(self.ctx, @as(usize, cap) * h_width * 2 * f4);
+                q.pending = try buffer.createBuffer(self.ctx, h_width * f4);
+                q.target = try buffer.createBuffer(self.ctx, @as(usize, q4_rows) * h_width * f4);
+                q.zero = try buffer.createBuffer(self.ctx, h_width * f4);
+                const zeros = try a.alloc(f32, h_width);
+                defer a.free(zeros);
+                @memset(zeros, 0);
+                buffer.upload(self.ctx, &q.zero, std.mem.sliceAsBytes(zeros));
+                buffer.upload(self.ctx, &q.pending, std.mem.sliceAsBytes(zeros));
+            }
             q4 = q;
         }
         errdefer if (q4) |*q| q.deinit(a);
@@ -6509,6 +6525,31 @@ pub const ForwardCuda = struct {
             s.drafts = try Q4SlotDrafts.init(self.ctx, s.n, self.q4MtpWidth());
         };
         return true;
+    }
+
+    /// Load the model's block drafter, once. Without one, or where it cannot
+    /// run, the MTP head drafts.
+    fn loadBlockDrafter(self: *ForwardCuda) void {
+        if (comptime !is_rocm or is_level_zero) return;
+        if (self.dflash != null or self.dflash_tried) return;
+        self.dflash_tried = true;
+        const path = self.model.drafter_path orelse return;
+        const embed = self.model.get("token_embd.weight");
+        if (self.n_slots > 1) {
+            log.warn("Block drafter not used: it drafts for one request slot", .{});
+            return;
+        }
+        // Its kernels hold the target's width, and it drafts from the head's
+        // 2-bit copy and the 8-bit token table on the device.
+        if (self.q4 == null or self.d.n_embd != 2048 or self.lmq2 == null or embed == null or embed.?.info.type_ != .q8_0 or self.embedRowsGather() == null) {
+            log.warn("Block drafter not used: it needs Qwen4 35B-A3B with its head and token table in VRAM", .{});
+            return;
+        }
+        self.dflash = qwen4_dflash.Drafter.init(self.allocator, self.ctx, path, self.d.vocab, self.max_ctx) catch |err| {
+            log.warn("Block drafter not loaded ({s}); the MTP head drafts", .{@errorName(err)});
+            return;
+        };
+        log.info("Block drafter loaded: up to {d} drafts a cycle, {d} MiB", .{ qwen4_dflash.max_drafts, self.dflash.?.deviceBytes() / (1024 * 1024) });
     }
 
     /// The active sequence starts over: nothing drafting knew of it holds.
@@ -7479,6 +7520,7 @@ pub const ForwardCuda = struct {
             self.copyDispatch(&cmd, &self.ssm_state[li], &q.snap_rec[li], d.ssm_state_len);
             self.copyDispatch(&cmd, &self.ssm_conv_state[li], &q.snap_conv[li], d.conv_state_len);
         };
+        if (self.dflash) |*df| try df.openTaps(&cmd, pos, T);
         self.submit(cmd);
 
         const saved_spec = self.use_spec_btok;
@@ -7514,7 +7556,7 @@ pub const ForwardCuda = struct {
         };
         defer for (norm_rows[0..n_norm]) |*nr| buffer.freeBuffer(nr);
         cmd = try command.beginCommand(self.ctx);
-        self.copyDispatch(&cmd, &sc.res, &q.target, T * self.q4MtpWidth());
+        if (self.dflash == null) self.copyDispatch(&cmd, &sc.res, &q.target, T * self.q4MtpWidth());
         st.mixDispatch(self, &cmd, sc, T, 0, .head, &b.norm, &b.hidden);
         if (self.activeSampler()) |s| {
             // Rows sample in order; each accepts its draft when the sample
@@ -7723,6 +7765,10 @@ pub const ForwardCuda = struct {
         const m = &self.mtp.?;
         const q = &m.q4.?;
         const T: u32 = @intCast(tokens.len);
+        if (self.dflash != null) {
+            m.primed = true; // it drafts instead, and has seen the prompt
+            return true;
+        }
         if (st.batch == null or st.batch.?.cap < T) return false;
         // A copy of the handle: the catch-up swaps the scratch the optional holds.
         const res_buf = st.batch.?.res;
@@ -7747,6 +7793,36 @@ pub const ForwardCuda = struct {
         m.primed = true;
         log.info("Qwen4 MTP enabled: {d} prompt rows primed, up to {d} drafts per cycle", .{ T, q4_mtp_head_max_draft });
         return true;
+    }
+
+    /// Draft the tokens after tokens[0], the token at `pos`, with the block
+    /// drafter: as many as should pay off, through the first EOS.
+    /// @returns The number of drafts in `tokens`.
+    fn q4BlockDraft(self: *ForwardCuda, pos: u32, limit: u32, eos_id: u32, tokens: *[mtp_max_verify]u32) !u32 {
+        const d = self.d;
+        const df = &self.dflash.?;
+        const m = &self.mtp.?;
+        const gather = self.embedRowsGather() orelse return error.MissingTensor;
+        const head = self.model.get("output.weight") orelse return error.MissingTensor;
+        const target = qwen4_dflash.Target{ .embed_pipe = gather.pipe, .embed = gather.weight, .head = &head.gpu_buffer, .vocab = d.vocab };
+        const n = qwen4_dflash.max_drafts;
+        const rows = @max(m.draft_vocab.draftRows(), @min(d.vocab, qwen4_dflash.draft_vocab));
+        var cmd = try command.beginCommand(self.ctx);
+        df.record(&cmd, target, tokens[0], pos);
+        self.lmQ2Dispatch(&cmd, &df.rows, &m.verify_logits, n, rows, true, null);
+        const sp = LmQ4SamplePush{ .V = rows, .K = d.n_embd, .T = n, .k = 0, .cap = 0, .margin = 0, .anchor = 0 };
+        cmd.dispatch(&self.pipes.lmq4_sample_top, .{ ceilDiv(rows, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &self.lmq2.?.est, &df.work.best, &df.work.best_row }, &sp, @sizeOf(LmQ4SamplePush), 0);
+        df.finish(&cmd, target, rows);
+        cmd.commitAndWait();
+        self.drainPending();
+        try self.checkExecution();
+
+        var chance: [n]f32 = undefined;
+        df.pick(tokens[0], tokens[1..][0..n], &chance);
+        const fixed = envU32("ZINC_MTP_DRAFTS", 0);
+        const count = if (fixed > 0) @min(fixed, limit, n) else m.q4.?.block.choose(&chance, @min(limit, n));
+        for (tokens[1..][0..count], 1..) |t, i| if (t == eos_id) return @intCast(i);
+        return count;
     }
 
     fn q4MtpCycle(self: *ForwardCuda, seed: u32, pos: u32, max_drafts: u32, eos_id: u32) !MtpCycleResult {
@@ -7775,8 +7851,14 @@ pub const ForwardCuda = struct {
         var lookup = false;
         var cmd: command.CudaCommand = undefined;
         var head_started = false;
+        var block = false;
         if (n_copied > 0 and q.lookup.trusted()) {
             lookup = true;
+        } else if (self.dflash != null) {
+            n_drafted = try self.q4BlockDraft(pos, limit, eos_id, &tokens);
+            lookup = n_copied > 0 and tokens[1] == copied[0];
+            block = !lookup;
+            q.lookup_vetoed += @intFromBool(n_copied > 0 and block);
         } else if (n_copied > 0) {
             cmd = try command.beginCommand(self.ctx);
             self.copyDispatch(&cmd, pending, &m.h_input, width);
@@ -7794,7 +7876,7 @@ pub const ForwardCuda = struct {
         if (lookup) {
             @memcpy(tokens[1 .. 1 + n_copied], copied[0..n_copied]);
             n_drafted = n_copied;
-        } else if (n_drafted == 0 or tokens[n_drafted] != eos_id) {
+        } else if (!block and (n_drafted == 0 or tokens[n_drafted] != eos_id)) {
             const head_limit = @min(limit, q4_mtp_head_max_draft);
             const n_limit: u32 = if (host_io.getenv("ZINC_MTP_DRAFTS") != null)
                 @min(head_limit, @max(@as(u32, 1), envU32("ZINC_MTP_DRAFTS", q4_mtp_head_max_draft)))
@@ -7819,16 +7901,19 @@ pub const ForwardCuda = struct {
                 if (draft == eos_id) break;
             }
         }
-        m.draft_ns += timer.lap();
+        const draft_ns = timer.lap();
+        m.draft_ns += draft_ns;
 
         const verify_rows = n_drafted + 1;
         var predictions: [mtp_max_verify]u32 = @splat(0);
         try self.q4MtpVerify(tokens[0..verify_rows], pos, &predictions);
-        m.target_ns += timer.lap();
+        const target_ns = timer.lap();
+        m.target_ns += target_ns;
 
         var accepted: u32 = 0;
         while (accepted < n_drafted and predictions[accepted] == tokens[accepted + 1]) : (accepted += 1) {}
         const committed = accepted + 1;
+        if (self.dflash) |*df| df.keepTaps(tokens[0..committed]);
         if (committed < verify_rows and verify_rows > q4_verify_btok_max_rows) {
             try self.q4MtpReplay(tokens[0..committed], pos);
         } else if (committed < verify_rows) {
@@ -7843,10 +7928,12 @@ pub const ForwardCuda = struct {
         // with the verify rows before them. Nothing here is read back: the
         // next draft's or verify's stream sync covers it, so the host moves on
         // (restore and catch-up times count host work only).
-        try self.q4MtpCatchup(.{ .host = tokens[0..committed] }, pending, 0, &q.target, 0, pos, false);
-        cmd = try command.beginCommand(self.ctx);
-        try self.copyRangeDispatch(&cmd, &q.target, @as(usize, committed - 1) * width, pending, 0, width);
-        self.submit(cmd);
+        if (self.dflash == null) {
+            try self.q4MtpCatchup(.{ .host = tokens[0..committed] }, pending, 0, &q.target, 0, pos, false);
+            cmd = try command.beginCommand(self.ctx);
+            try self.copyRangeDispatch(&cmd, &q.target, @as(usize, committed - 1) * width, pending, 0, width);
+            self.submit(cmd);
+        }
         if (self.q4_slots) |s| if (s.drafts) |*dr| {
             dr.slot[s.active].covered = pos + committed;
             std.debug.assert(dr.slot[s.active].rows == 1);
@@ -7861,6 +7948,9 @@ pub const ForwardCuda = struct {
             q.lookup_drafted += n_drafted;
             q.lookup_accepted += accepted;
             if (q.adapt_log) std.debug.print("mtp-lookup drafts={d} accepted={d} ms={d:.3}\n", .{ n_drafted, accepted, @as(f32, @floatFromInt(cycle_timer.read())) / 1e6 });
+        } else if (block) {
+            q.block.observe(n_drafted, @as(f32, @floatFromInt(target_ns)) / 1e6, @as(f32, @floatFromInt(draft_ns)) / 1e6);
+            if (q.adapt_log) std.debug.print("block-draft drafts={d} accepted={d} draft_ms={d:.3} ms={d:.3}\n", .{ n_drafted, accepted, @as(f32, @floatFromInt(draft_ns)) / 1e6, @as(f32, @floatFromInt(cycle_timer.read())) / 1e6 });
         } else {
             // The MTP head's cost and acceptance estimates see its own cycles only.
             const elapsed_ms = @as(f32, @floatFromInt(cycle_timer.read())) / 1e6;
@@ -8389,7 +8479,10 @@ pub const ForwardCuda = struct {
 
         // === Pre-scan: RMS norm + GEMMs + conv1d ===
         const wqkv_uses_q8 = self.prefillUsesQ8(wqkv, d.conv_channels, T);
-        const norm_q8_ready = self.blockInputPrefill(&cmd, L, "attn_norm.weight", .attn, T, b, &b.norm, wqkv_uses_q8);
+        // The block drafter keeps some layers' input.
+        const norm = if (self.dflash) |*df| df.tap(L) orelse &b.norm else &b.norm;
+        const norm_q8_ready = self.blockInputPrefill(&cmd, L, "attn_norm.weight", .attn, T, b, norm, wqkv_uses_q8);
+        if (self.dflash) |*df| try df.promptTap(&cmd, L, norm);
         const reuse_q8_qkv_z = prefillQ8ReuseOn() and
             wqkv_uses_q8 and self.prefillUsesQ8(wz, d.d_inner, T);
         const use_spec_qkv_z_pair = self.use_spec_btok and T >= 2 and T <= mtp_qwen3_max_verify and mtpQ8TypeOn(0) and reuse_q8_qkv_z and
@@ -8407,12 +8500,12 @@ pub const ForwardCuda = struct {
             // and so may a short verify's (verifyEarlySsm).
             self.slot_in_signal = (self.use_slot_early_ssm and self.q4_rows.len == T) or self.verifyEarlySsm(T);
             defer self.slot_in_signal = false;
-            self.multi4BtokDispatch(&cmd, .{ &wqkv.gpu_buffer, &wz.gpu_buffer, &walpha.gpu_buffer, &wbeta.gpu_buffer }, &b.norm, .{ &b.qkv, &b.z, &b.alpha, &b.beta }, mp, T);
+            self.multi4BtokDispatch(&cmd, .{ &wqkv.gpu_buffer, &wz.gpu_buffer, &walpha.gpu_buffer, &wbeta.gpu_buffer }, norm, .{ &b.qkv, &b.z, &b.alpha, &b.beta }, mp, T);
         } else if (use_spec_qkv_z_pair) {
             self.dmmvQ4PairQ8Spec(&cmd, &wqkv.gpu_buffer, &wz.gpu_buffer, &b.qkv, &b.z, d.conv_channels, d.d_inner, d.n_embd, T);
         } else {
-            self.gemmDispatchPrefillImpl(&cmd, wqkv, &b.norm, &b.qkv, d.conv_channels, d.n_embd, T, norm_q8_ready);
-            self.gemmDispatchPrefillImpl(&cmd, wz, &b.norm, &b.z, d.d_inner, d.n_embd, T, reuse_q8_qkv_z);
+            self.gemmDispatchPrefillImpl(&cmd, wqkv, norm, &b.qkv, d.conv_channels, d.n_embd, T, norm_q8_ready);
+            self.gemmDispatchPrefillImpl(&cmd, wz, norm, &b.z, d.d_inner, d.n_embd, T, reuse_q8_qkv_z);
         }
         const use_spec_ab_pair = self.use_spec_btok and T >= 2 and T <= mtp_qwen3_max_verify and
             self.use_fused_ssm_f32 and walpha.info.type_ == .f32 and wbeta.info.type_ == .f32;
@@ -8426,13 +8519,13 @@ pub const ForwardCuda = struct {
                 else => unreachable,
             };
             const ab = DmmvPush{ .M = d.dt_rank, .K = d.n_embd };
-            cmd.dispatch(pipe, .{ d.dt_rank, 1, 1 }, .{ 256, 1, 1 }, &.{ &walpha.gpu_buffer, &wbeta.gpu_buffer, &b.norm, &b.alpha, &b.beta }, &ab, @sizeOf(DmmvPush), 0);
+            cmd.dispatch(pipe, .{ d.dt_rank, 1, 1 }, .{ 256, 1, 1 }, &.{ &walpha.gpu_buffer, &wbeta.gpu_buffer, norm, &b.alpha, &b.beta }, &ab, @sizeOf(DmmvPush), 0);
         } else {
             // Decode runs Qwen4's BF16 alpha/beta rows in dmmv_multi4's 64-thread blocks.
             if (self.q4 != null and walpha.info.type_ == .bf16 and envFlag("ZINC_SSM_IN_MULTI", true)) self.bf16_btok_threads = 64;
             defer self.bf16_btok_threads = 256;
-            self.gemmDispatchPrefill(&cmd, walpha, &b.norm, &b.alpha, d.dt_rank, d.n_embd, T);
-            self.gemmDispatchPrefill(&cmd, wbeta, &b.norm, &b.beta, d.dt_rank, d.n_embd, T);
+            self.gemmDispatchPrefill(&cmd, walpha, norm, &b.alpha, d.dt_rank, d.n_embd, T);
+            self.gemmDispatchPrefill(&cmd, wbeta, norm, &b.beta, d.dt_rank, d.n_embd, T);
         }
         self.endAct16Scope();
         if (self.q4_rows.len != 0) {
