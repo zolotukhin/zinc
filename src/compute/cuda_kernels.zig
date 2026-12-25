@@ -10,6 +10,7 @@ const is_rocm = std.mem.eql(u8, @import("build_options").backend, "rocm");
 /// Files that only the ROCm module has.
 const rocm_only = "\n" ++ @embedFile("../shaders/cuda/inkling.cu") ++
     "\n" ++ @embedFile("../shaders/cuda/inkling_dspark.cu") ++
-    "\n" ++ @embedFile("../shaders/cuda/qwen4_rows.cu");
+    "\n" ++ @embedFile("../shaders/cuda/qwen4_rows.cu") ++
+    "\n" ++ @embedFile("../shaders/cuda/qwen4_wide_rows.cu");
 
 pub const source = @embedFile("../shaders/cuda/kernels.cu") ++ if (is_rocm) rocm_only else "";
