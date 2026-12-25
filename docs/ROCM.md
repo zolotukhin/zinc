@@ -309,7 +309,12 @@ download is 34.9 GB.
   decoded without drafting, except after a prompt-lookup draft of more than
   7 tokens, whose verify runs the prompt-processing kernels and can round a
   near-tie differently; `ZINC_MTP_LOOKUP_MAX=7` keeps every verify on
-  decode's arithmetic. `ZINC_MTP=0` turns drafting off;
+  decode's arithmetic. Prompt lookup drafts text that repeats the prompt or
+  the reply (code under edit, quotes) by copying it, 7 tokens a cycle and,
+  in builds after 0.5.1, up to 63 once 21 in a row were right. Before, the
+  count grew step by step through 15, 23 and 47, whose verifies take as long
+  as one of 63: eight editing tasks decode at 553 tok/s on the R9700 instead
+  of 449. `ZINC_MTP=0` turns drafting off;
   `ZINC_MTP_SIDECAR=off` skips loading the block. For a GGUF loaded by path,
   set `ZINC_MTP_SIDECAR` to the downloaded `mtp-Qwen4-35B-A3B-Q8_0.gguf`.
   Drafts score only the first 65,536 token ids (frequent English and code

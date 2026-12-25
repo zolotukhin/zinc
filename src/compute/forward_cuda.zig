@@ -1520,12 +1520,8 @@ const Q4Mtp = struct {
     /// cycle positions; prompt lookup drafts from them.
     history: std.ArrayList(u32) = .empty,
     history_ok: bool = false,
-    /// Prompt-lookup drafts per cycle, one of q4_lookup_sizes, from the last
-    /// lookup cycle's acceptance.
-    lookup_drafts: u32 = 7,
-    /// Set where routed experts come over the bus (loader_cuda.ExpertPool):
-    /// the run of copied tokens then picks lookup_drafts.
-    lookup_run: ?LookupRun = null,
+    /// Prompt-lookup drafts per cycle, from the run of copied tokens.
+    lookup: LookupRun = .{},
     /// Consecutive lookup cycles that accepted nothing, and cycles left
     /// before lookup is tried again after two of them.
     lookup_misses: u32 = 0,
@@ -1547,8 +1543,7 @@ const Q4Mtp = struct {
         self.history.appendSlice(allocator, prompt) catch {
             self.history_ok = false;
         };
-        self.lookup_drafts = 7;
-        if (self.lookup_run) |*run| run.* = .{};
+        self.lookup = .{};
         self.lookup_misses = 0;
         self.lookup_cooldown = 0;
     }
@@ -1575,24 +1570,24 @@ const Q4Mtp = struct {
         // ZINC_MTP_LOOKUP_MAX=7 keeps every verify on the bit-identical
         // multi-token decode kernels; longer ones run prefill's.
         const cap = @max(@as(u32, 1), envU32("ZINC_MTP_LOOKUP_MAX", mtp_max_draft));
-        const n = @min(limit, self.lookup_drafts, cap, @as(u32, @intCast(out.len)));
+        const n = @min(limit, self.lookup.drafts, cap, @as(u32, @intCast(out.len)));
         _ = prompt_lookup.copyContinuation(self.history.items, match, out[0..n]);
         for (out[0..n], 0..) |t, i| if (t == eos_id) return @intCast(i + 1);
         return n;
     }
 
-    /// Commit a cycle's accepted drafts; for a lookup cycle, adjust the next
-    /// lookup's draft count and back off after repeated misses.
-    fn commitDrafts(self: *Q4Mtp, allocator: std.mem.Allocator, accepted: []const u32, lookup: bool) void {
+    /// Commit a cycle's accepted drafts; for a lookup cycle of `drafted`
+    /// tokens, adjust the next one's draft count and back off after repeated
+    /// misses.
+    fn commitDrafts(self: *Q4Mtp, allocator: std.mem.Allocator, accepted: []const u32, lookup: bool, drafted: u32) void {
         if (self.history_ok) self.history.appendSlice(allocator, accepted) catch {
             self.history_ok = false;
         };
         if (!lookup) {
-            if (self.lookup_run) |*run| self.lookup_drafts = run.stop(self.lookup_drafts);
+            self.lookup.stop();
             return;
         }
-        const n: u32 = @intCast(accepted.len);
-        self.lookup_drafts = if (self.lookup_run) |*run| run.next(self.lookup_drafts, n) else nextLookupDrafts(self.lookup_drafts, n);
+        self.lookup.commit(drafted, @intCast(accepted.len));
         if (accepted.len > 0) {
             self.lookup_misses = 0;
         } else {
@@ -1612,84 +1607,86 @@ const Q4Mtp = struct {
     }
 };
 
-/// Prompt-lookup draft counts. Verifies past 8 rows run prefill's kernels,
-/// which on the R9700 cost about the same at 16 and 24 rows, and at 48, but
-/// more at 9-15 and 25-47.
-const q4_lookup_sizes = [_]u32{ 3, 7, 15, 23, 47, 63 };
-
-/// The next lookup draft count: one size up after every draft was accepted,
-/// otherwise the largest size the accepted count reaches (at least 3).
-fn nextLookupDrafts(drafted: u32, accepted: u32) u32 {
-    if (accepted >= drafted) {
-        for (q4_lookup_sizes) |n| if (n > drafted) return n;
-        return q4_lookup_sizes[q4_lookup_sizes.len - 1];
-    }
-    var best: u32 = q4_lookup_sizes[0];
-    for (q4_lookup_sizes) |n| if (n <= accepted) {
-        best = n;
-    };
-    return best;
-}
-
-test "prompt lookup grows its drafts after full acceptance and shrinks to what was accepted" {
-    try std.testing.expectEqual(@as(u32, 15), nextLookupDrafts(7, 7));
-    try std.testing.expectEqual(@as(u32, 63), nextLookupDrafts(47, 47));
-    try std.testing.expectEqual(@as(u32, 63), nextLookupDrafts(63, 63));
-    try std.testing.expectEqual(@as(u32, 23), nextLookupDrafts(63, 30));
-    try std.testing.expectEqual(@as(u32, 7), nextLookupDrafts(15, 7));
-    try std.testing.expectEqual(@as(u32, 3), nextLookupDrafts(15, 1));
-    try std.testing.expectEqual(@as(u32, 7), nextLookupDrafts(5, 5));
-}
-
-/// Lookup draft counts where routed experts are fetched over the bus. On an
-/// RX 9070 XT (PCIe 4.0 x4) a verify of 8 rows takes 36-60 ms, one of 16 or 24
-/// rows 95-130 ms and one of 64 rows 140-175 ms, and a rejection past 8 rows
-/// runs the accepted ones again. So lookup stays at 7 drafts until enough
-/// tokens in a row were copied, and then drafts the most at once.
+/// Prompt lookup's draft count. A verify of up to 8 rows runs decode's
+/// kernels, a longer one prefill's, which take about as long for 16 rows as
+/// for 64: on the R9700 45 to 50 ms against 14 for 8 rows, and on an RX 9070 XT
+/// that fetches its experts over PCIe 4.0 x4 95 to 175 ms against 36 to 60. A
+/// rejection in a long one also runs the accepted rows again. So lookup stays
+/// at 7 drafts until enough tokens in a row were copied, and then drafts the
+/// most at once.
 const LookupRun = struct {
+    /// Drafts of the next lookup cycle.
+    drafts: u32 = short,
     /// Lookup tokens accepted since a cycle last rejected one.
     tokens: u32 = 0,
     /// Tokens in a row before a long verify: doubles each time one fails.
     long_after: u32 = first_long,
 
+    const least = 3;
     const short = 7;
-    const long = q4_lookup_sizes[q4_lookup_sizes.len - 1];
+    const long = mtp_max_draft;
     const first_long = 3 * short;
 
-    /// The next lookup draft count after `accepted` of `drafted` were.
-    fn next(self: *LookupRun, drafted: u32, accepted: u32) u32 {
+    /// Whether the last cycle copied enough to do without the MTP head's word.
+    fn trusted(self: *const LookupRun) bool {
+        return self.tokens >= short;
+    }
+
+    /// A lookup cycle had `accepted` of its `drafted` tokens accepted.
+    fn commit(self: *LookupRun, drafted: u32, accepted: u32) void {
         if (accepted < drafted) {
             if (drafted > short) self.long_after *|= 2;
             self.tokens = 0;
-            return if (accepted < short) q4_lookup_sizes[0] else short;
+            self.drafts = if (accepted < short) least else short;
+            return;
         }
         if (drafted > short) self.long_after = first_long;
         self.tokens +|= accepted;
-        return if (self.tokens >= self.long_after) long else short;
+        self.drafts = if (self.tokens >= self.long_after) long else short;
     }
 
     /// A cycle that copied nothing ends the run.
-    fn stop(self: *LookupRun, drafts: u32) u32 {
+    fn stop(self: *LookupRun) void {
         self.tokens = 0;
-        return @min(drafts, short);
+        self.drafts = @min(self.drafts, short);
     }
 };
 
-test "lookup over the bus drafts the most only after a run of copied tokens" {
+test "prompt lookup drafts the most only after a run of copied tokens" {
     var run: LookupRun = .{};
-    try std.testing.expectEqual(@as(u32, 7), run.next(7, 7));
-    try std.testing.expectEqual(@as(u32, 7), run.next(7, 7));
-    try std.testing.expectEqual(@as(u32, 63), run.next(7, 7));
-    try std.testing.expectEqual(@as(u32, 63), run.next(63, 63));
-    // A rejection ends the run, and the next long verify waits twice as long.
-    try std.testing.expectEqual(@as(u32, 7), run.next(63, 30));
-    for (0..5) |_| try std.testing.expectEqual(@as(u32, 7), run.next(7, 7));
-    try std.testing.expectEqual(@as(u32, 63), run.next(7, 7));
+    try std.testing.expect(!run.trusted());
+    for ([_][3]u32{
+        // drafted, accepted, then the next count
+        .{ 7, 7, 7 },
+        .{ 7, 7, 7 },
+        .{ 7, 7, 63 },
+        .{ 63, 63, 63 },
+        // A rejection ends the run, and the next long verify waits twice as long.
+        .{ 63, 30, 7 },
+        .{ 7, 7, 7 },
+        .{ 7, 7, 7 },
+        .{ 7, 7, 7 },
+        .{ 7, 7, 7 },
+        .{ 7, 7, 7 },
+        .{ 7, 7, 63 },
+    }) |c| {
+        run.commit(c[0], c[1]);
+        try std.testing.expectEqual(c[2], run.drafts);
+        try std.testing.expectEqual(c[0] == c[1], run.trusted());
+    }
     // So does a cycle that copied nothing.
-    try std.testing.expectEqual(@as(u32, 7), run.stop(63));
-    try std.testing.expectEqual(@as(u32, 7), run.next(7, 7));
-    try std.testing.expectEqual(@as(u32, 3), run.next(7, 2));
-    try std.testing.expectEqual(@as(u32, 7), run.next(3, 3));
+    run.stop();
+    try std.testing.expectEqual(@as(u32, 7), run.drafts);
+    try std.testing.expect(!run.trusted());
+    run.commit(7, 2);
+    try std.testing.expectEqual(@as(u32, 3), run.drafts);
+    run.commit(3, 3);
+    try std.testing.expectEqual(@as(u32, 7), run.drafts);
+    // Where a limit keeps the cycles short, a run stays one.
+    run = .{};
+    for (0..9) |_| run.commit(7, 7);
+    try std.testing.expectEqual(@as(u32, 63), run.drafts);
+    try std.testing.expect(run.trusted());
 }
 
 /// Free per-layer device buffers (allocLayerBuffers) and empty the slice.
@@ -1712,9 +1709,6 @@ fn freeStateRow(allocator: std.mem.Allocator, rec: *[]CudaBuffer, conv: *[]CudaB
 /// Prompt lookup drafts only from an earlier occurrence of at least this many
 /// of the latest tokens: shorter matches in fresh text mostly mispredict.
 const q4_lookup_min_len: u32 = 8;
-/// Lookup drafts are used without the MTP head's agreement once a lookup
-/// cycle with more drafts than this was fully accepted.
-const q4_lookup_trusted_after: u32 = 7;
 /// How far back (tokens) prompt lookup searches.
 const q4_lookup_window: usize = 1 << 17;
 
@@ -6426,7 +6420,6 @@ pub const ForwardCuda = struct {
             const cap = q4_mtp_catchup_rows;
             const none = std.mem.zeroes(CudaBuffer);
             var q: Q4Mtp = .{ .sc = null, .cap = cap, .ehin = none, .pending = none, .target = none, .zero = none, .ple_snap = none, .adapt_log = envFlag("ZINC_MTP_ADAPT_LOG", false) };
-            if (self.model.expert_pool != null) q.lookup_run = .{};
             errdefer q.deinit(a);
             q.sc = try st.createScratch(self.ctx, cap);
             q.ehin = try buffer.createBuffer(self.ctx, @as(usize, cap) * h_width * 2 * f4);
@@ -7774,7 +7767,7 @@ pub const ForwardCuda = struct {
         var lookup = false;
         var cmd: command.CudaCommand = undefined;
         var head_started = false;
-        if (n_copied > 0 and q.lookup_drafts > q4_lookup_trusted_after) {
+        if (n_copied > 0 and q.lookup.trusted()) {
             lookup = true;
         } else if (n_copied > 0) {
             cmd = try command.beginCommand(self.ctx);
@@ -7853,7 +7846,7 @@ pub const ForwardCuda = struct {
         };
         m.catchup_ns += timer.lap();
 
-        q.commitDrafts(self.allocator, tokens[1..committed], lookup);
+        q.commitDrafts(self.allocator, tokens[1..committed], lookup, n_drafted);
         m.draft_vocab.observe(tokens[0..committed]);
         if (lookup) {
             q.lookup_cycles += 1;
