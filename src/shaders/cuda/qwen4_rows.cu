@@ -21,6 +21,19 @@
 #if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
 namespace qwen4_rows {
 
+// Bring the next KB kilobytes of this kernel's code into the instruction cache.
+// The first instruction lets the scalar cache's prefetches through (MODE.SCALAR_PREFETCH_EN).
+template<int KB> __device__ __forceinline__ void prefetch_code() {
+    asm volatile("s_setreg_imm32_b32 hwreg(HW_REG_MODE, 24, 1), 1");
+#pragma unroll
+    for (int k = 0; k < KB / 4; ++k) asm volatile("s_prefetch_inst_pc_rel %0, null, 31" :: "n"(k * 4096));
+}
+// zinc_chain_wait in a mixer or input projection of B rows.
+template<int B> __device__ __forceinline__ void wait_for(unsigned* chain, unsigned target) {
+    if (B == 3) prefetch_code<8>();
+    zinc_chain_wait(chain, target);
+}
+
 // A compute unit works its loads off in order, whichever wave they are from. With
 // every weight load of a wave issued at once, a wave whose input is ready waits
 // for hundreds of others' weights before it gets it. So a wave has at most three
@@ -71,7 +84,7 @@ enum { kDownRows = 8, kDownBlocks = 256 / kDownRows, kUpColumns = 4 };
 // zinc_hc_combine_norm_1024_t for stream s of token t, without its F16 copy, which
 // no launch of these passes reads. The combined values stay in registers for the
 // second pass.
-__device__ __forceinline__ void combine_norm(float* res, const float* out, const float* lo, const float* w, float* xn, const Qwen4HcPush& pc,
+template<int B> __device__ __forceinline__ void combine_norm(float* res, const float* out, const float* lo, const float* w, float* xn, const Qwen4HcPush& pc,
                                              unsigned s, unsigned t, unsigned* chain, unsigned streams_target, unsigned x_target) {
     __shared__ float shs[32];
     const unsigned lane = threadIdx.x & 31u, wid = threadIdx.x >> 5;
@@ -79,11 +92,11 @@ __device__ __forceinline__ void combine_norm(float* res, const float* out, const
     const float* wr = w + (size_t)s * 2048u + threadIdx.x;
     const float* o = out + (size_t)t * 2048u + threadIdx.x;
     float wv[8], rv[8], ov[8], ss[4];
-    zinc_chain_wait(chain, streams_target);
+    wait_for<B>(chain, streams_target);
 #pragma unroll
     for (unsigned j = 0; j < 8u; ++j) { rv[j] = res[base + 256u * j]; wv[j] = wr[256u * j]; }
     const float inj = lo[(size_t)t * pc.stride + 256u + s];
-    zinc_chain_wait(chain, x_target);
+    wait_for<B>(chain, x_target);
 #pragma unroll
     for (unsigned j = 0; j < 8u; ++j) ov[j] = o[256u * j];
     const float scale = (1.0f / (1.0f + expf(-inj))) * 2.0f;
@@ -150,7 +163,7 @@ __device__ __forceinline__ void down_q8(const unsigned char* wd, const float* xn
             pace();
         }
     }
-    zinc_chain_wait(chain, target);
+    wait_for<B>(chain, target);
     const float4* x4 = (const float4*)xn + 8u * v;
     float sum[C];
     clear(sum);
@@ -202,7 +215,7 @@ __device__ __forceinline__ void down_bf16(const unsigned short* wd, const float*
         for (unsigned s = 0; s < 4u; ++s) w[r][s] = p[256u * s];
         pace();
     }
-    zinc_chain_wait(chain, target);
+    wait_for<B>(chain, target);
     const float4* x4 = (const float4*)xn + 2u * threadIdx.x;
     float sum[C];
     clear(sum);
@@ -253,7 +266,7 @@ __device__ __forceinline__ void up_mix(const unsigned char* w, const float* lo, 
         }
         pace();
     }
-    zinc_chain_wait(chain, target);
+    wait_for<B>(chain, target);
     const unsigned base = zinc_warp_sums_base<C>(lane);
     float xv[F][4], la[B], a[B][8], sum[F];
 #pragma unroll
@@ -331,7 +344,7 @@ __device__ __forceinline__ void mixer(float* res, const float* hid, float* lo, c
     const bool norm = r < 4u * (unsigned)B;
     unsigned q = r - 4u * (unsigned)B;
     if (norm) {
-        combine_norm(res, hid, lo, wn, xn, pc.c, r & 3u, r >> 2, chain, px.streams_target, px.x_target);
+        combine_norm<B>(res, hid, lo, wn, xn, pc.c, r & 3u, r >> 2, chain, px.streams_target, px.x_target);
         zinc_chain_signal(chain);
         if (r != 0u) return;
         q = kDownBlocks;
@@ -339,7 +352,7 @@ __device__ __forceinline__ void mixer(float* res, const float* hid, float* lo, c
     if (norm || q < pc.p_blocks) {
         if constexpr (Q8) down_q8<B>(wd, xn, lo, pc.d.M, q, norm, chain, pc.norm_target);
         else down_bf16<B>((const unsigned short*)wd, xn, lo, pc.d.M, q, norm, chain, pc.norm_target);
-        if (norm) zinc_chain_wait(chain, pc.done_target);
+        if (norm) wait_for<B>(chain, pc.done_target);
     } else {
         up_mix<B, !Q8>(wu, lo, xn, mixed, acc, chain, pc.u.stride, q - pc.p_blocks, pc.done_target);
     }
@@ -412,7 +425,7 @@ __device__ __forceinline__ void projections(const unsigned char* w0, const unsig
                 __builtin_memcpy(&q[h][r][1], blk + 18, 16);
                 pace();
             }
-        zinc_chain_wait(chain, pc.target);
+        wait_for<B>(chain, pc.target);
         stage_blocks<B>(xs, x);
         float sum[2][C];
         clear(sum[0]);
@@ -451,7 +464,7 @@ __device__ __forceinline__ void projections(const unsigned char* w0, const unsig
                 for (unsigned c = 0; c < 4u; ++c) q[h][r][c] = ((const uint4*)w)[(size_t)(row0 + r) * 256u + lane + 32u * h + 64u * c];
                 pace();
             }
-        zinc_chain_wait(chain, pc.target);
+        wait_for<B>(chain, pc.target);
         stage_blocks<B>(xs, x);
         float sum[2][C];
         clear(sum[0]);

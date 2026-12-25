@@ -190,7 +190,7 @@ The Vulkan/Metal route/model-manager layer and native ROCm/CUDA transport have
 | ROCm/CUDA inference                 | `src/compute/forward_cuda.zig`, `src/compute/forward_cuda_gemma.zig`, `src/compute/forward_inkling.zig` (ROCm Inkling) |
 | Qwen4 (`qwen4exp`) metadata and PLE | `src/model/qwen4.zig`                                                                                                  |
 | Qwen4 hyper-connections, PLE, QSA   | `src/compute/qwen4_cuda.zig` (state owned by `forward_cuda.zig`)                                                       |
-| Qwen4 layers of 2-4 rows (ROCm)     | `src/shaders/cuda/qwen4_rows.cu`; `rowsKernels` in `forward_cuda.zig`, `rowsMixer` in `qwen4_cuda.zig`                 |
+| Qwen4 layers of 2-8 rows (ROCm)     | `qwen4_rows.cu` (2-4), `qwen4_wide_rows.cu` (5-8); `rowsKernels` (`forward_cuda.zig`), `rowsMixer` (`qwen4_cuda.zig`)  |
 | ZINC_RT inference                   | `src/compute/forward_zinc_rt.zig`, `src/zinc_rt/`                                                                      |
 
 The conceptual request path is: tokenize → load/activate model → prefill prompt →
@@ -244,7 +244,7 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | Qwen4 QSA selection without stored scores, vs the kernels above   | `tools/validate_rocm_qsa_top.c`                                                       |
 | Qwen4 QSA indexer beside the projections against the order before | `tools/validate_rocm_qsa_early.c`                                                     |
 | The LM head's 2-bit and 4-bit copies against the full head        | `tools/validate_rocm_lm_head.c`                                                       |
-| Qwen4 layers of 2-4 rows against the plain launches in order      | `tools/validate_rocm_qwen4_rows.c`                                                    |
+| Qwen4 layers of 2-8 rows against the plain launches in order      | `tools/validate_rocm_qwen4_rows.c`                                                    |
 | Qwen4 hc up/mix kernels against a reference, decode and verify    | `tools/validate_rocm_hc_up_mix.c`                                                     |
 | Qwen4 prefill GEMM table: survey and generator                    | `tools/rocm_lt_gemm_survey.cpp`, `tools/rocm_lt_gemm_table.py`                        |
 | Qwen4 prefill GEMM table at every token count, vs hipBLAS         | `tools/validate_rocm_lt_gemm.c`                                                       |

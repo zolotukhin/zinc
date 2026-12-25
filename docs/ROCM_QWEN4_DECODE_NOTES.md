@@ -554,14 +554,65 @@ The rings take 11 MB a slot. `ZINC_SLOT_RINGS=0` writes the state every pass
 again. `tools/validate_rocm_ssm_slot_rows.c` compares random chains of passes,
 with rejected tokens and trips home, word for word with decode's step.
 
-## Two requests draft in one pass (built)
+## Five to eight rows on kernels of their own (built)
 
-A pass of several slots used to hold one token a request. Two more rows cost
+A pass of eight rows, eight requests' or four requests' with a draft each, still
+ran the older kernels. A layer whose rows use 46 experts took 388 us, though its
+weights need only 246 of the memory's time. `src/shaders/cuda/qwen4_wide_rows.cu` has the
+launches of the table above for five to eight rows, one kernel a role for all
+four counts: a token past the last repeats the last one's work and stores
+nothing. The layer now takes 328 us. The design for fewer rows had to change in
+three ways:
+
+- **The input goes through shared memory.** Eight rows of input do not fit a
+  wave's registers beside whole rows of weights. A block reads 1,024 values of
+  each token at a time, with the next ones always on their way.
+- **The code has to be small.** A processor (WGP) has 32 KB of instruction cache,
+  a launch runs its code once, and code that is not in the cache costs the
+  processor about 100 ns for every 128 bytes. The FFN mixer's down projection,
+  written out for eight tokens, took 25 us from its input to its sums, and 3 as a
+  loop. So the rounds are loops that pick their weights by register index
+  (`v_movrels`), and a kernel asks for the code behind a wait before it waits.
+  `s_prefetch_inst_pc_rel` does that, but only with MODE.SCALAR_PREFETCH_EN set.
+- **A mixer's blocks choose their roles by where they land.** When two of the 32
+  down blocks shared a processor, one of them ended about 5 us late, and the
+  whole launch waited for it. Now a launch's first block on each processor takes a
+  down role and the others mix (`role_of`): 8 us a layer less than roles in order
+  of arrival. It needs 32 processors that take at most three blocks each, so
+  smaller cards keep the order of arrival.
+
+The gate and up launch is the old one, which already reads its experts at the
+memory's rate. `tools/validate_rocm_qwen4_rows.c` covers two to eight rows: 2,296
+outputs, every word the same as from the launches in order.
+
+Greedy 400-token replies on the R9700, tokens per second in total, both builds in
+one GPU window, every reply the same:
+
+| Requests | Before | Now   | Change |
+| -------- | ------ | ----- | ------ |
+| 5        | 409.1  | 443.4 | +8.4%  |
+| 6        | 454.8  | 494.0 | +8.6%  |
+| 7        | 467.7  | 539.3 | +15.3% |
+| 8        | 506.9  | 583.3 | +15.1% |
+
+At temperature 1 eight requests decode 563 in total, and 571 at 0.7 (top-p 0.95,
+top-k 20). Of an eight-row pass's 14.0 ms, the gate and up launches take 30% and the
+expert down launches 16%.
+
+The mixers and input projections of three rows, a one-request cycle's, now ask
+for their code early too, which takes 1.0% off such a cycle. The gain also covers a
+loss: where the linker places a kernel moves its time by up to 2%, and the new
+file had made these cycles 0.7% slower.
+
+## Two to four requests draft in one pass (built)
+
+A pass of several slots used to hold one token a request. More rows cost
 little: a pass of two takes 7.4 ms and one of four 8.8, since both read the same
-weights except for the experts. So with two requests, `slotDraftCycle` has the
-MTP block draft the next token of each, and gives each request two rows, its last
-token and the draft. On the R9700 such a cycle takes 9.3 ms and yields 3.28
-tokens.
+weights except for the experts. So with two to four requests, `slotDraftCycle`
+has the MTP block draft the next token of each, and gives each request two rows,
+its last token and the draft. On the R9700 such a cycle takes 9.3 ms for two
+requests and yields 3.28 tokens, 12.0 ms for three (4.83 tokens) and 13.7 ms for
+four (6.44).
 
 Nothing about a request's reply depends on the draft. Its rows use the kernels
 that a pass without drafts uses, and the second row counts only if its token is
@@ -573,28 +624,36 @@ for a row that does not count. A wrong draft leaves little behind:
 - the K/V and indexer keys are overwritten by the token that takes its place;
 - only PLE's convolution history has to go back, to a copy from before the pass.
 
-The drafts take 0.50 ms of the cycle. The MTP block runs once over both requests'
-tokens, and over the drafts that the last cycle accepted, which it has not seen
-yet. Drafting one after the other took 0.80 ms.
+The drafts take 0.50 ms of the cycle for two requests and 0.90 for four. The MTP
+block runs once over all the requests' tokens, and over the drafts that the last
+cycle accepted, which it has not seen yet. Drafting for two one after the other
+took 0.80 ms.
 
 A verify of four rows takes about 0.5 ms less for one request than for two. The
 difference is in the experts: two texts agree on fewer of them, so the gate and up
 projections take 57 µs a layer instead of 48, and the down projection 32 instead
 of 29.
 
-Greedy replies on the R9700, both requests together, tokens per second. Every
+Greedy replies on the R9700, all requests together, tokens per second. Every
 reply is the one that the request gets alone:
 
-| Prompt tokens | Without drafts | With drafts | Change |
-| ------------- | -------------- | ----------- | ------ |
-| 70            | 270            | 353         | +31%   |
-| 9,000         | 250            | 352         | +41%   |
-| 84,000        | 227            | 285         | +26%   |
+| Requests | Prompt tokens | Without drafts | With drafts | Change |
+| -------- | ------------- | -------------- | ----------- | ------ |
+| 2        | 70            | 270            | 353         | +31%   |
+| 2        | 9,000         | 250            | 352         | +41%   |
+| 2        | 84,000        | 227            | 285         | +26%   |
+| 3        | 70            | 364            | 401         | +10%   |
+| 4        | 70            | 417            | 469         | +12%   |
+| 4        | 9,000         | 392            | 481         | +23%   |
+| 4        | 40,000        | 382            | 471         | +23%   |
 
-At temperature 1 two 70-token prompts get 341, and at 0.7 (top-p 0.95, top-k 20) 360. Three requests or more still share passes without drafts: a pass of eight
-rows takes 1.7 times as long as one of four, so four requests with drafts would be
-no faster than without. `ZINC_SLOT_MTP_REQUESTS=1` turns the shared drafting
-off, and `ZINC_SLOT_DRAFT_PASS=0` drafts one after the other.
+At temperature 1, 70-token prompts get 341 for two requests, 398 for three and
+468 for four, and at 0.7 (top-p 0.95, top-k 20) 360, 414 and 488. Three and four
+requests draft only since the kernels for eight rows: with the older ones they
+would have gained nothing. Five requests or more share passes without drafts,
+since eight rows are the most in a pass. `ZINC_SLOT_MTP_REQUESTS=N` lets at most
+N requests draft together, and `ZINC_SLOT_DRAFT_PASS=0` drafts one after the
+other.
 `tools/validate_rocm_qwen4_slots.mjs` compares the logits of every row with those
 of the request on its own.
 

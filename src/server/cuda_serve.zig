@@ -575,7 +575,7 @@ pub const ServeEngine = struct {
     }
 
     /// The Qwen4 forward when its several request slots draft: a request does
-    /// while it decodes alone (`draftSlot`) or with one other (`draftSlots`).
+    /// while it decodes alone (`draftSlot`) or with up to three others (`draftSlots`).
     /// Null on a server with one slot, whose requests take `runMtpRequest`.
     fn slotDrafting(self: *const ServeEngine) ?*forwardcuda.ForwardCuda {
         if (self.sched.slots.len == 1 or !self.mtp_capability.supports_mtp) return null;
@@ -1180,8 +1180,8 @@ pub const ServeEngine = struct {
                 dec_buf[ndec] = slot_id;
                 ndec += 1;
             }
-            // A request that decodes alone drafts, and so do two together, a
-            // cycle a turn.
+            // A request that decodes alone drafts, and so do up to four
+            // together, a cycle a turn.
             if (ndec == 1 and self.draftSlot(dec_buf[0], &timer_opt)) continue;
             if (self.draftSlots(dec_buf[0..ndec], &timer_opt)) continue;
             if (ndec > 0) if (fwd.slotPipeline(ndec)) |q| {

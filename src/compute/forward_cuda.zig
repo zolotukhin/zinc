@@ -178,14 +178,20 @@ const DmmvMultiPPush = extern struct { p: DmmvMultiPush, target: u32, flags: u32
 /// ZINC_CHAIN_WAIT and ZINC_CHAIN_SIGNAL in kernels.cu.
 const chain_wait: u32 = 1;
 const chain_signal: u32 = 2;
-/// The blocks of qwen4_rows.cu's router, and the rows of a block of its output
-/// and expert down projections.
+/// The blocks of qwen4_rows.cu's and qwen4_wide_rows.cu's routers, and the rows
+/// of a block of their output and expert down projections.
 const rows_router_blocks: u32 = 16;
 const rows_out_rows: u32 = 32;
+const rows_wide_out_rows: u32 = 16;
 const rows_down_rows: u32 = 16;
+/// chain_buf's words. Behind the counters, words 64 on are where
+/// qwen4_wide_rows.cu's mixers note which processors a launch has reached: 256
+/// for the token mixers and 256 for the others.
+const chain_words = 64 + 2 * 256;
 
-/// The blocks of qwen4_rows.cu's input projections, 32 rows of a Q8_0 matrix or
-/// 16 of a BF16 one each; null where the matrices do not divide so.
+/// The blocks of qwen4_rows.cu's and qwen4_wide_rows.cu's input projections, 32
+/// rows of a Q8_0 matrix or 16 of a BF16 one each; null where the matrices do
+/// not divide so.
 fn rowsInputBlocks(mp: DmmvMultiPush) ?u32 {
     if (mp.K != 2048) return null;
     var blocks: u32 = 0;
@@ -2631,10 +2637,12 @@ pub const ForwardCuda = struct {
     /// (moe_group_words u32); its word 1 is a counter, 0 between launches.
     moe_group_buf: CudaBuffer,
     /// The counters of launches whose blocks wait for other blocks
-    /// (zinc_chain_* in kernels.cu), 64 u32: [0] counts producer blocks done
-    /// (mod 2^32; chain_total is the host's count of the producers
+    /// (zinc_chain_* in kernels.cu), chain_words u32: [0] counts producer blocks
+    /// done (mod 2^32; chain_total is the host's count of the producers
     /// recorded), [2] is set if a wait gave up, [32] counts tickets
-    /// (chain_tickets).
+    /// (chain_tickets). [1] and [3] are the same for chainInject, and [8], [9]
+    /// and the words from 64 on give qwen4_wide_rows.cu's mixer blocks their
+    /// roles.
     chain_buf: CudaBuffer,
     /// Per layer (MTP layers included), the BF16 copy of an F32 router whose
     /// values are all BF16 values, read by moe_router_topk_bf16 (the same
@@ -2675,7 +2683,7 @@ pub const ForwardCuda = struct {
     use_slot_early_hc: bool = false,
     /// A short MTP verify's mixer launches go early the same way (and its
     /// expert down and Q8_0 out projections count their blocks done for
-    /// them), up to 4 rows (verify_early_hc). ZINC_VERIFY_EARLY_HC=0 keeps
+    /// them; verify_early_hc). ZINC_VERIFY_EARLY_HC=0 keeps
     /// them ordered. ROCm only. Read once at init.
     use_verify_early_hc: bool = false,
     /// q4MtpVerify sets it for its layers when use_verify_early_hc holds.
@@ -2706,12 +2714,18 @@ pub const ForwardCuda = struct {
     /// count themselves done (moe_router_topk_bf16_wait).
     /// ZINC_SLOT_EARLY_ROUTER=0 keeps it ordered. ROCm only. Read once at init.
     use_slot_early_router: bool = false,
-    /// The layers of a pass of 2 to 4 rows (a short verify, or that many
-    /// request slots) run on qwen4_rows.cu's kernels: each reads its weights
-    /// while the launch that it waits for still computes. The same words.
-    /// ZINC_QWEN4_ROWS=0 keeps the plain kernels. ROCm only, Qwen4 35B-A3B's
-    /// sizes only. Read once at init.
+    /// The layers of a pass of 2 to 8 rows (a short verify, or that many
+    /// request slots) run on qwen4_rows.cu's and qwen4_wide_rows.cu's kernels:
+    /// each reads its weights while the launch that it waits for still
+    /// computes. The same words. ZINC_QWEN4_ROWS=0 keeps the plain kernels. ROCm
+    /// only, Qwen4 35B-A3B's sizes only. Read once at init.
     use_rows_kernels: bool = false,
+    /// qwen4_wide_rows.cu's mixer blocks take their roles by the processor that
+    /// they land on. That needs a processor for each of the 32 blocks of the
+    /// down projection, or the launch would wait for blocks that cannot start:
+    /// false for smaller cards, and when the environment keeps ROCm's queues
+    /// off some of a card's processors.
+    rows_spread: bool = false,
     /// The serving worker records a slot pass before it publishes the last
     /// pass's tokens, and records the next pass's first layers, reading
     /// their tokens on the device, before it waits for them
@@ -2754,6 +2768,8 @@ pub const ForwardCuda = struct {
     /// token mixer launch, while the one before or after it may still be
     /// drawing from chain_buf[32] (chainTicketsEarly).
     chain_tickets_early: u32 = 0,
+    /// The mixers of five rows or more launched so far (mod 2^32; chainInject).
+    chain_injects: u32 = 0,
     /// Set by a token mixer's down/up launch whose up mix blocks count
     /// themselves done (use_early_in_proj): the command and its dispatch
     /// count right after it. The layer's input projections launch early
@@ -3519,7 +3535,7 @@ pub const ForwardCuda = struct {
             .gate_scalar_buf = try init_guard.createBuffer(moe_verify_max_t * f4),
             .router_done_buf = try init_guard.createBuffer(moe_verify_max_t * @sizeOf(u32)),
             .moe_group_buf = try init_guard.createBuffer(moe_group_words * @sizeOf(u32)),
-            .chain_buf = try init_guard.createBuffer(64 * @sizeOf(u32)),
+            .chain_buf = try init_guard.createBuffer(chain_words * @sizeOf(u32)),
             .moe_verify_act = try init_guard.createBuffer(if (d.n_experts > 0) moe_verify_max_t * moe_act * f4 else f4),
             .host_embed = try buffer.allocHost(f32, d.n_embd),
             .host_tok = try buffer.allocHost(u32, 1),
@@ -3681,6 +3697,7 @@ pub const ForwardCuda = struct {
         self.use_slot_early_router = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_EARLY_ROUTER", true);
         self.use_rows_kernels = is_rocm and !is_level_zero and envFlag("ZINC_QWEN4_ROWS", true) and d.n_embd == 2048 and
             d.n_experts == 256 and d.n_experts_used == 8 and d.n_ff == 512 and d.shexp_ff == 512;
+        self.rows_spread = self.wgp_count >= qwen4_cuda.rows_down_blocks and host_io.getenv("HSA_CU_MASK") == null and host_io.getenv("ROC_GLOBAL_CU_MASK") == null;
         self.use_slot_pipeline = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_PIPELINE", true);
         self.use_direct_launches = is_rocm and !is_level_zero and envFlag("ZINC_DIRECT_LAUNCHES", true);
         self.use_slot_attn_gate = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_ATTN_GATE", true);
@@ -3763,7 +3780,7 @@ pub const ForwardCuda = struct {
         buffer.upload(ctx, &self.router_done_buf, std.mem.asBytes(&zero_counters));
         const zero_group: [moe_group_words]u32 = @splat(0);
         buffer.upload(ctx, &self.moe_group_buf, std.mem.asBytes(&zero_group));
-        const chain_init: [64]u32 = @splat(0);
+        const chain_init: [chain_words]u32 = @splat(0);
         buffer.upload(ctx, &self.chain_buf, std.mem.asBytes(&chain_init));
 
         // sinks: all NaN → attention sink disabled.
@@ -4219,7 +4236,7 @@ pub const ForwardCuda = struct {
         {
             var words: [4]u32 = @splat(0);
             buffer.download(self.ctx, &self.chain_buf, std.mem.asBytes(&words));
-            if (words[2] != 0) log.warn("a kernel stopped waiting for its producer; ZINC_HC_DOWN_UP=0 ZINC_HC_NORM_DOWN_UP_TOK=0 ZINC_ROUTER_GU=0 ZINC_EARLY_SSM_OUT=0 " ++
+            if (words[2] != 0 or words[3] != 0) log.warn("a kernel stopped waiting for its producer; ZINC_HC_DOWN_UP=0 ZINC_HC_NORM_DOWN_UP_TOK=0 ZINC_ROUTER_GU=0 ZINC_EARLY_SSM_OUT=0 " ++
                 "ZINC_SLOT_EARLY_SSM=0 ZINC_SLOT_EARLY_SSM_OUT=0 ZINC_SLOT_EARLY_HC=0 ZINC_SLOT_EARLY_ROUTER=0 ZINC_VERIFY_EARLY_HC=0 ZINC_VERIFY_EARLY_SSM=0 ZINC_PLAIN_EARLY_HC=0 ZINC_PLAIN_EARLY_FFN_HC=0 ZINC_QSA_EARLY=0 ZINC_QWEN4_ROWS=0 ZINC_LM_Q2=0 turn the waits off", .{});
         }
         if (self.q4) |*state| if (state.mixerGaveUp(self.ctx)) log.warn("a prompt mixer stopped waiting for its down projection; ZINC_HC_MIXER=0 turns that launch off", .{});
@@ -4523,11 +4540,11 @@ pub const ForwardCuda = struct {
         return self.q4PassFinish(out);
     }
 
-    /// Most requests that draft together: with a draft each, two fill a pass
-    /// of four rows, the most that the kernels for few rows take
-    /// (qwen4_rows.cu). ZINC_SLOT_MTP_REQUESTS=1 leaves drafting to a request
-    /// that decodes alone.
-    pub const slot_draft_requests = 2;
+    /// Most requests that draft together: with a draft each, four fill a pass
+    /// of eight rows, the most that rowsKernels' kernels take.
+    /// ZINC_SLOT_MTP_REQUESTS=N lowers it; 1 leaves drafting to a request that
+    /// decodes alone.
+    pub const slot_draft_requests = 4;
 
     /// One request of slotDraftCycle.
     pub const SlotDraftRequest = struct {
@@ -7474,8 +7491,9 @@ pub const ForwardCuda = struct {
         // A short verify's block combines may run in the next mixer's launch.
         self.hc_tok_fuse = !long and self.use_hc_norm_down_up_tok;
         defer self.hc_tok_fuse = false;
-        // Up to 4 rows its mixer launches may go early (verify_early_hc).
-        self.verify_early_hc = !long and T <= 4 and self.use_verify_early_hc;
+        // Its mixer launches may go early (verify_early_hc), past 4 rows only
+        // with qwen4_wide_rows.cu's kernels.
+        self.verify_early_hc = !long and (T <= 4 or self.use_rows_kernels) and self.use_verify_early_hc;
         defer self.verify_early_hc = false;
         // The tail below is stream-ordered behind the layers; its sync covers them.
         try self.prefillLayersBatched(tokens, pos, false);
@@ -8240,8 +8258,8 @@ pub const ForwardCuda = struct {
         if (self.rowsKernels(T)) if (rowsInputBlocks(mp)) |blocks| {
             const at = self.rowsTarget(x);
             const signal = self.slot_in_signal;
-            const pp = DmmvMultiPPush{ .p = mp, .target = at.target, .flags = if (signal) chain_signal else 0 };
-            self.rowsDispatch(cmd, &self.q4.?.pipes.rows_in[T - qwen4_cuda.rows_min], blocks, &.{ w[0], w[1], w[2], w[3], x, y[0], y[1], y[2], y[3], &self.chain_buf }, &pp, @sizeOf(DmmvMultiPPush), at.early);
+            const pp = DmmvMultiPPush{ .p = mp, .target = at.target, .flags = T << 8 | if (signal) chain_signal else 0 };
+            self.rowsDispatch(cmd, qwen4_cuda.rowsPipe(&self.q4.?.pipes.rows_in, T), blocks, &.{ w[0], w[1], w[2], w[3], x, y[0], y[1], y[2], y[3], &self.chain_buf }, &pp, @sizeOf(DmmvMultiPPush), at.early);
             if (signal) self.chainLiveSet(cmd, blocks, y[0]);
             return;
         };
@@ -9014,6 +9032,17 @@ pub const ForwardCuda = struct {
         return self.use_plain_early_hc and !self.capturing;
     }
 
+    /// The mixers of five rows or more launched before this one. Each counts the
+    /// inject values that it writes last in chain_buf[1], and the next one waits
+    /// for them there. Only a layer's FFN mixer can start while its token mixer
+    /// still writes them, and both have as many rows: any other two mixers have
+    /// a launch in stream order between them, the experts' gate/up.
+    pub fn chainInject(self: *ForwardCuda) u32 {
+        const before = self.chain_injects;
+        self.chain_injects +%= 1;
+        return before;
+    }
+
     /// The ticket count before a launch of `blocks` blocks that each take
     /// one ticket from chain_buf[32] (zinc_chain_ticket).
     pub fn chainTickets(self: *ForwardCuda, blocks: u32) u32 {
@@ -9046,13 +9075,14 @@ pub const ForwardCuda = struct {
         self.chain_live = .{ .cmd = @ptrCast(cmd.handle), .count = cmd.dispatch_count, .out = out, .seq = command.dispatch_seq, .target = target };
     }
 
-    /// Whether a pass of `T` rows, a short verify's or request slots', runs
-    /// its layers on qwen4_rows.cu's kernels (use_rows_kernels).
+    /// Whether a pass of `T` rows, a short verify's or request slots', runs its
+    /// layers on qwen4_rows.cu's or qwen4_wide_rows.cu's kernels
+    /// (use_rows_kernels).
     pub fn rowsKernels(self: *const ForwardCuda, T: u32) bool {
         return self.use_rows_kernels and !self.capturing and T >= qwen4_cuda.rows_min and T <= qwen4_cuda.rows_max and (self.q4_rows.len == T or self.verify_early_hc);
     }
 
-    /// When a qwen4_rows.cu kernel that reads `x` may start: `early`, beside
+    /// When one of rowsKernels' kernels that reads `x` may start: `early`, beside
     /// the launch that writes `x` and counts itself done (chainLiveNext), or in
     /// order, where the count that it waits for is already reached.
     pub fn rowsTarget(self: *ForwardCuda, x: *const CudaBuffer) struct { target: u32, early: bool } {
@@ -9060,7 +9090,7 @@ pub const ForwardCuda = struct {
         return .{ .target = self.chain_total, .early = false };
     }
 
-    /// Launch `blocks` blocks of a qwen4_rows.cu kernel.
+    /// Launch `blocks` blocks of one of rowsKernels' kernels.
     pub fn rowsDispatch(_: *const ForwardCuda, cmd: *command.CudaCommand, pipe: *const CudaPipeline, blocks: u32, bufs: []const *const CudaBuffer, push: *const anyopaque, push_size: usize, early: bool) void {
         if (comptime !is_rocm or is_level_zero) return;
         if (early)
@@ -9374,7 +9404,7 @@ pub const ForwardCuda = struct {
 
     /// moe_router_topk over `T` tokens of `x` for layer L's router, reading
     /// its BF16 copy when router16 holds one (the same logits and top-k), with
-    /// qwen4_rows.cu's kernel for two to four rows (rowsKernels).
+    /// a kernel of qwen4_rows.cu or qwen4_wide_rows.cu for a few rows (rowsKernels).
     fn routerTopkDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, logits: *const CudaBuffer, out: *const CudaBuffer, T: u32, rp: *const RouterTopkPush) void {
         const d = self.d;
         const bf16 = L < self.router16.len and self.router16[L].size != 0;
@@ -9382,8 +9412,9 @@ pub const ForwardCuda = struct {
         if (bf16 and self.rowsKernels(T)) {
             // Writes the expert table whatever `rp` says.
             const at = self.rowsTarget(x);
-            const wp = RouterTopkWaitPush{ .r = rp.*, .target = at.target };
-            self.rowsDispatch(cmd, &self.q4.?.pipes.rows_router[T - qwen4_cuda.rows_min], rows_router_blocks, &.{ w, x, logits, out, &self.router_done_buf, &self.moe_group_buf, &self.chain_buf }, &wp, @sizeOf(RouterTopkWaitPush), at.early);
+            var wp = RouterTopkWaitPush{ .r = rp.*, .target = at.target };
+            wp.r.group_t = T;
+            self.rowsDispatch(cmd, qwen4_cuda.rowsPipe(&self.q4.?.pipes.rows_router, T), rows_router_blocks, &.{ w, x, logits, out, &self.router_done_buf, &self.moe_group_buf, &self.chain_buf }, &wp, @sizeOf(RouterTopkWaitPush), at.early);
             return;
         }
         const pipe = if (bf16) &self.pipes.moe_router_topk_bf16 else &self.pipes.moe_router_topk;
@@ -9579,7 +9610,7 @@ pub const ForwardCuda = struct {
             if (rows_down) {
                 const dg = ExpertsGroupPush{ .M = d.n_embd, .K = ef, .slice_a = down_slice, .slice_b = 0, .n_used = n_used, .sh_rows = 1, .T = T };
                 const blocks = d.n_embd / rows_down_rows;
-                self.rowsDispatch(&cmd, &self.q4.?.pipes.rows_down[T - qwen4_cuda.rows_min], blocks, &.{ by_expert[2], &self.moe_verify_act, &b.hidden, &b.router_table_e, sh_down, &self.gate_scalar_buf, &self.moe_group_buf, &self.chain_buf }, &dg, @sizeOf(ExpertsGroupPush), false);
+                self.rowsDispatch(&cmd, qwen4_cuda.rowsPipe(&self.q4.?.pipes.rows_down, T), blocks, &.{ by_expert[2], &self.moe_verify_act, &b.hidden, &b.router_table_e, sh_down, &self.gate_scalar_buf, &self.moe_group_buf, &self.chain_buf }, &dg, @sizeOf(ExpertsGroupPush), false);
                 self.chainLiveSet(&cmd, blocks, &b.hidden);
             } else if (grouped and wde.info.type_ == .q4_k and ef == 512 and downGroupedOn()) {
                 // With the router's expert table, down runs grouped by expert
@@ -10044,15 +10075,16 @@ pub const ForwardCuda = struct {
     /// chainLiveNext), and counting its own blocks done for the FFN mixer's
     /// launch (use_slot_early_hc). Each block computes what the plain kernel
     /// does, so y holds the same words. False, recording nothing, when
-    /// neither applies or another kernel takes the projection. Two to four
-    /// rows, a verify's too, take qwen4_rows.cu's kernel (rowsKernels).
+    /// neither applies or another kernel takes the projection. A few rows, a
+    /// verify's too, take rowsKernels' kernel.
     fn slotChainProj(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, x: *const CudaBuffer, y: *const CudaBuffer, M: u32, K: u32, T: u32) bool {
         if (comptime !is_rocm or is_level_zero) return false;
         if (self.rowsKernels(T) and w.info.type_ == .q8_0 and K == 4096 and M % rows_out_rows == 0) {
             const at = self.rowsTarget(x);
-            const push = DmmvChainPush{ .p = .{ .M = M, .K = K, .acc_mode = self.spec_acc_mode }, .target = at.target, .flags = 0 };
-            self.rowsDispatch(cmd, &self.q4.?.pipes.rows_out[T - qwen4_cuda.rows_min], M / rows_out_rows, &.{ &w.gpu_buffer, x, y, &self.chain_buf }, &push, @sizeOf(DmmvChainPush), at.early);
-            self.chainLiveSet(cmd, M / rows_out_rows, y);
+            const blocks = M / if (T >= qwen4_cuda.rows_wide_min) rows_wide_out_rows else rows_out_rows;
+            const push = DmmvChainPush{ .p = .{ .M = M, .K = K, .acc_mode = self.spec_acc_mode }, .target = at.target, .flags = T << 8 };
+            self.rowsDispatch(cmd, qwen4_cuda.rowsPipe(&self.q4.?.pipes.rows_out, T), blocks, &.{ &w.gpu_buffer, x, y, &self.chain_buf }, &push, @sizeOf(DmmvChainPush), at.early);
+            self.chainLiveSet(cmd, blocks, y);
             return true;
         }
         const k = self.slotChainProjKernel(w, M, T) orelse return false;

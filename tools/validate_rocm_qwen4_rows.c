@@ -5,8 +5,9 @@
 //   -lamdhip64 -lhiprtc -lhipblas -lm -o /tmp/validate-rocm-qwen4-rows
 // ROCR_VISIBLE_DEVICES=<device> /tmp/validate-rocm-qwen4-rows [reps]
 //
-// qwen4_rows.cu's kernels for 2, 3 and 4 rows against the launches whose words
-// they write, at Qwen4 35B-A3B's shapes on random weights and inputs:
+// qwen4_rows.cu's kernels for 2, 3 and 4 rows and qwen4_wide_rows.cu's for 5 to 8
+// against the launches whose words they write, at Qwen4 35B-A3B's shapes on random
+// weights and inputs:
 //   mixer   qwen4_hc_combine_norm, dmmv_q8_0_btok<B>_tr or dmmv_bf16_btok<B>_tr,
 //           qwen4_hc_up_mix_tok<B>_tr
 //   in      dmmv_multi4_btok<B>_tr, for a recurrent block's four matrices and an
@@ -19,8 +20,11 @@
 // verify runs them, each launch early beside the one that it waits for
 // (hipExtAnyOrderLaunch), with rejected drafts for the recurrent step to replay,
 // and the head mixer after them. Every output must agree word for word, no wait
-// may give up, and the count must be the host's. Last, what a layer takes in both
-// forms. The kernels come from the engine's own module (cuda_kernels.zig).
+// may give up, and the counts must be the host's. The mixers for 5 rows and more
+// run both with roles by the processor that a block lands on, for which the card
+// needs 32 of them, and with roles in the order in which blocks start. Last, what a
+// layer takes in both forms. The kernels come from the engine's own module
+// (cuda_kernels.zig).
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -47,9 +51,10 @@ typedef struct {
 // groups of two 128 x 128 states; 256 experts of 512, of which a token uses 8.
 enum { NE = 2048, HC = 4, HN = HC * NE, RANK = 256, STRIDE = RANK + HC, CC = 8192, DI = 4096, DTR = 32, NG = 16, DS = 128 };
 enum { E = 256, NU = 8, EF = 512, SLICE_GU = EF * (NE / 256) * 144, SLICE_DOWN = NE * (EF / 256) * 144 };
-enum { STATE = 2 * NG * DS * DS, CONV = 3 * CC, VEC = 3 * NG * DS + 2 * NG, HIST = 7, LAYERS = 6, BMAX = 4, SIGNAL = 2 };
+enum { STATE = 2 * NG * DS * DS, CONV = 3 * CC, VEC = 3 * NG * DS + 2 * NG, HIST = 7, LAYERS = 6, BMAX = 8, WIDE = 5, CHAIN = 576, SIGNAL = 2 };
 
 static CudaCtx *ctx;
+static unsigned roomy; // whether the card has a processor for each of a wide mixer's 32 down blocks
 static char *src;
 static unsigned checks, fails;
 
@@ -62,12 +67,12 @@ static void *host(size_t bytes) {
     if (!p) fail("host allocation");
     return p;
 }
-// The engine's module: kernels.cu, inkling.cu, inkling_dspark.cu, qwen4_rows.cu.
+// The engine's module: kernels.cu and the files that only ROCm has.
 static char *module(void) {
-    static const char *const names[] = {"kernels", "inkling", "inkling_dspark", "qwen4_rows"};
+    static const char *const names[] = {"kernels", "inkling", "inkling_dspark", "qwen4_rows", "qwen4_wide_rows"};
     char *all = NULL;
     size_t n = 0;
-    for (int i = 0; i < 4; i++) {
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
         char file[96];
         snprintf(file, sizeof file, "src/shaders/cuda/%s.cu", names[i]);
         FILE *f = fopen(file, "rb");
@@ -194,7 +199,8 @@ typedef struct {
 static Layer layer[LAYERS];
 static CudaBuf *conv_kernel, *dt_bias, *ssm_a, *gn_norm, *sh_gi;
 static CudaBuf *res, *hid, *lo, *xn, *rinv, *mixed, *qkv, *zz, *alpha, *beta, *gn, *logits, *routing, *counter, *group, *act, *gate_scalar, *chain;
-static unsigned total, streams, tickets[2]; // the counts so far, those once the last mixer's streams were written, and the tickets drawn
+static unsigned total, streams, tickets[2], injects; // the counts so far, those once the last mixer's streams were written, the tickets drawn, and the wide mixers launched
+static unsigned spread; // whether the wide mixers' blocks take their roles by processor
 
 typedef struct { CudaPipe *norm, *down[2], *up, *in, *step, *out, *router, *gu, *exps; } Plain;
 typedef struct { CudaPipe *mixer[2], *in, *step, *out, *router, *gu, *exps; } Rows;
@@ -212,6 +218,14 @@ static void mixer(CudaCmd *c, unsigned B, int fast, const Layer *l, int ffn, uns
     const HcPush hp = {NE, HC, RANK, STRIDE, 1e-6f, 0};
     const DmmvPush dp = {m, HN, 0, 0, 0, 0};
     const UpMixPush up = {NE, HC, RANK, m, (unsigned)ffn};
+    if (fast && B >= WIDE) {
+        const MixerPush p = {hp, dp, up, 32, injects++, total + 32, total + 64, (ffn ? 1u : 3u) | B << 8 | spread << 16, total, early ? streams : total};
+        CudaBuf *a[] = {res, hid, lo, l->mix_norm, xn, l->mix_down[ffn], l->mix_up[ffn], mixed, hid, chain};
+        launch(c, rows[B].mixer[ffn], 96, 1, 256, a, 10, &p, sizeof p, early);
+        total += 32 + 32 + 64;
+        streams = total;
+        return;
+    }
     if (fast) {
         const unsigned blocks = 4 * B + 32 + 64;
         const MixerPush p = {hp, dp, up, 32, tickets[!ffn], total + 4 * B, total + 4 * B + 32, ffn ? 1 : 3, total, early ? streams : total};
@@ -233,7 +247,7 @@ static void inputs(CudaCmd *c, unsigned B, int fast, const Layer *l, int attenti
     const MultiPush recurrent = {NE, {CC, DI, DTR, DTR}, {0, 0, 1, 1}}, three = {NE, {CC, 512, 512, 0}, {0, 0, 0, 0}}, mp = attention ? three : recurrent;
     CudaBuf *a[] = {l->qkv, l->z, attention ? l->qkv : l->alpha, l->beta, mixed, qkv, zz, alpha, beta, chain};
     if (fast) {
-        const MultiChainPush p = {mp, total, SIGNAL};
+        const MultiChainPush p = {mp, total, SIGNAL | B << 8};
         const unsigned blocks = (mp.rows[0] + mp.rows[1]) / 32 + (attention ? mp.rows[2] / 32 : (mp.rows[2] + mp.rows[3]) / 16);
         launch(c, rows[B].in, blocks, 1, 256, a, 10, &p, sizeof p, early);
         total += blocks;
@@ -251,9 +265,10 @@ static void step(CudaCmd *c, unsigned B, int fast, Layer *l, unsigned offset, un
     l->live = !l->live;
 }
 static void output(CudaCmd *c, unsigned B, int fast, const Layer *l, int early) {
-    const DmmvChainPush p = {{NE, DI, 0, 0, 0, 0}, total, 0};
+    const DmmvChainPush p = {{NE, DI, 0, 0, 0, 0}, total, B << 8};
+    const unsigned blocks = NE / (B >= WIDE ? 16 : 32);
     CudaBuf *a[] = {l->out, gn, hid, chain};
-    if (fast) launch(c, rows[B].out, NE / 32, 1, 256, a, 4, &p, sizeof p, early), total += NE / 32;
+    if (fast) launch(c, rows[B].out, blocks, 1, 256, a, 4, &p, sizeof p, early), total += blocks;
     else launch(c, plain[B].out, NE / 4, 1, 64, a, 3, &p.p, sizeof p.p, 0);
 }
 static void router(CudaCmd *c, unsigned B, int fast, const Layer *l, int early) {
@@ -305,20 +320,21 @@ static void reset(void) {
         put(layer[l].conv, h_conv, (size_t)CONV * 4);
         layer[l].live = 0;
     }
-    const uint32_t zero[64] = {0};
+    static const uint32_t zero[CHAIN];
     put(chain, zero, sizeof zero);
     put(counter, zero, 32);
-    total = streams = tickets[0] = tickets[1] = 0;
+    total = streams = tickets[0] = tickets[1] = injects = 0;
 }
 static void finish(CudaCmd *c) {
     if (!rocm_commit_and_wait_checked(c)) fail("launch");
 }
-// Compare `got` with `ref` and free both; the chain must hold the host's count.
+// Compare `got` with `ref` and free both; the chain must hold the host's counts.
 static void report(const char *what, Words *ref, Words *got) {
     uint32_t words[64];
     cuda_download(ctx, chain, words, sizeof words);
-    int bad = words[0] != total || words[2] != 0;
-    if (bad) printf("%s: count %u of %u, %s\n", what, words[0], total, words[2] ? "a wait gave up" : "no wait gave up");
+    const int gave_up = words[2] != 0 || words[3] != 0;
+    int bad = words[0] != total || words[1] != injects || gave_up;
+    if (bad) printf("%s: counts %u of %u and %u of %u, %s\n", what, words[0], total, words[1], injects, gave_up ? "a wait gave up" : "no wait gave up");
     for (unsigned k = 0; k < ref->k; k++) {
         size_t differ = 0, not_finite = 0;
         for (size_t i = 0; i < ref->n[k]; i++) {
@@ -356,6 +372,7 @@ static void alone(unsigned B, unsigned rep) {
         for (int fast = 0; fast < 2; fast++) {
             Words *w = &o[fast];
             reset();
+            spread = roomy && rep % 2 == 0;
             CudaCmd *c = cuda_begin_command(ctx);
             if (kind < 3) mixer(c, B, fast, l, kind == 1, kind == 2 ? RANK : STRIDE, 0);
             if (kind == 3 || kind == 4) inputs(c, B, fast, l, kind == 4, 0);
@@ -420,6 +437,7 @@ static void whole(unsigned B, unsigned rep) {
     char what[96];
     Words o[2] = {{.k = 0}, {.k = 0}};
     draw();
+    spread = roomy && rep / 2 % 2 == 0;
     for (int fast = 0; fast < 2; fast++) {
         Words *w = &o[fast];
         reset();
@@ -458,6 +476,7 @@ static void timings(unsigned B) {
     enum { RUNS = 15, CYCLES = 4 };
     double t[2][RUNS];
     draw();
+    spread = roomy;
     for (int r = -8; r < RUNS; r++)
         for (int fast = 0; fast < 2; fast++) {
             reset();
@@ -474,6 +493,7 @@ static void timings(unsigned B) {
            t[0][RUNS / 2], t[1][RUNS / 2], t[1][0], t[1][RUNS - 1]);
 }
 
+// Kernel `fmt` for B rows; qwen4_wide_rows.cu's are named after the most rows that they take.
 static CudaPipe *pipe_(const char *fmt, unsigned B) {
     char name[96];
     snprintf(name, sizeof name, fmt, B);
@@ -485,15 +505,17 @@ int main(int argc, char **argv) {
     const unsigned reps = argc > 1 ? (unsigned)atoi(argv[1]) : 8;
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (!(ctx = cuda_init(0))) fail("GPU init");
+    roomy = cuda_sm_count(ctx) >= 32;
     src = module();
     for (unsigned B = 2; B <= BMAX; B++) {
         plain[B] = (Plain){.norm = pipe_("qwen4_hc_combine_norm", B), .down = {pipe_("dmmv_q8_0_btok%u_tr", B), pipe_("dmmv_bf16_btok%u_tr", B)},
                            .up = pipe_("qwen4_hc_up_mix_tok%u_tr", B), .in = pipe_("dmmv_multi4_btok%u_tr", B), .step = pipe_("ssm_decode_fused_pp_replay", B),
                            .out = pipe_("dmmv_q8_0_btok%u_r4_tr", B), .router = pipe_("moe_router_topk_bf16", B),
                            .gu = pipe_("dmmv_q4k_experts_gu_grouped_v2", B), .exps = pipe_("dmmv_q4k_experts_down_grouped_v2", B)};
-        rows[B] = (Rows){.mixer = {pipe_("qwen4_rows%u_mixer_q8", B), pipe_("qwen4_rows%u_mixer_bf16", B)}, .in = pipe_("qwen4_rows%u_in", B),
-                         .step = pipe_("ssm_decode_fused_pp_wait", B), .out = pipe_("qwen4_rows%u_out", B), .router = pipe_("qwen4_rows%u_router", B),
-                         .exps = pipe_("qwen4_rows%u_down", B)};
+        const unsigned R = B < WIDE ? B : BMAX;
+        rows[B] = (Rows){.mixer = {pipe_("qwen4_rows%u_mixer_q8", R), pipe_("qwen4_rows%u_mixer_bf16", R)}, .in = pipe_("qwen4_rows%u_in", R),
+                         .step = pipe_("ssm_decode_fused_pp_wait", R), .out = pipe_("qwen4_rows%u_out", R), .router = pipe_("qwen4_rows%u_router", R),
+                         .exps = pipe_("qwen4_rows%u_down", R)};
     }
     rocm_direct_launches(ctx, 1); // as the engine launches a verify
 
@@ -535,7 +557,7 @@ int main(int argc, char **argv) {
     xn = buffer((size_t)BMAX * HN * 4); rinv = buffer((size_t)BMAX * HC * 4); mixed = buffer((size_t)BMAX * NE * 4);
     qkv = buffer((size_t)BMAX * CC * 4); zz = buffer((size_t)BMAX * DI * 4); alpha = buffer((size_t)BMAX * 512 * 4); beta = buffer((size_t)BMAX * DTR * 4);
     gn = buffer((size_t)BMAX * DI * 4); logits = buffer((size_t)BMAX * E * 4); routing = buffer((size_t)BMAX * 2 * NU * 4); counter = buffer(32);
-    group = buffer((4 + 4 * 64) * 4); act = buffer((size_t)BMAX * (NU + 1) * EF * 4); gate_scalar = buffer(32); chain = buffer(64 * 4);
+    group = buffer((4 + 4 * 64) * 4); act = buffer((size_t)BMAX * (NU + 1) * EF * 4); gate_scalar = buffer(32); chain = buffer(CHAIN * 4);
 
     for (unsigned B = 2; B <= BMAX; B++) {
         for (unsigned r = 0; r < reps; r++) alone(B, r);

@@ -333,17 +333,18 @@ download is 34.9 GB.
   context and cache format, bit for bit. A request that asks for a
   temperature samples with its own sampler and seed (see Sampling), so a
   seeded reply does not depend on which requests share its passes. The
-  slots draft only in builds after 0.5.1, and there only while one or two
-  requests decode. One drafts as it would on a one-slot server. Two decode
-  in one pass that holds each one's last token and a draft of the next.
-  Three or more share passes without drafts.
+  slots draft only in builds after 0.5.1, and there only while one to four
+  requests decode. One drafts as it would on a one-slot server. Two to four
+  decode in one pass that holds each one's last token and a draft of the next.
+  Five or more share passes without drafts.
   On the R9700, a request alone on a 4-slot server decodes at 232 tok/s
-  greedy (400-token replies) instead of about 154, and two together at 353
-  in all instead of 270. Every reply is the
+  greedy (400-token replies) instead of about 154, two together at 345
+  in all instead of 270, three at 400 instead of 364, and four at 470 instead
+  of 417. Every reply is the
   same with and without drafts, whichever requests come and go. The draft
   head reads each prompt too, which adds 1 to 2% to its time.
-  `ZINC_SLOT_MTP_REQUESTS=1` leaves drafting to a request on its own, and
-  `ZINC_SLOT_MTP=0` turns it off. A shared pass writes what its tokens
+  `ZINC_SLOT_MTP_REQUESTS=N` lets at most N requests draft together, and
+  `ZINC_SLOT_MTP=0` turns drafting off. A shared pass writes what its tokens
   change in each slot's recurrent state, 25 KB a layer, and stores the whole
   2 MB state only every sixth pass. `ZINC_SLOT_RINGS=0` stores it every pass:
   the same replies, 2 to 4% slower. Each slot keeps its own prompt
@@ -619,9 +620,9 @@ next pass needs the drawn token. On the R9700 at main `be6bea16` (512-token repl
 total at temperature 0.7, top-p 0.95 and top-k 20, and 459.1 at temperature 1
 with the default top-k 64, against 466.5 greedy. Four slots decode 342.8 at
 temperature 1 against 348.8 greedy, and two 225.0 against 226.9. With the 2-bit
-copy, which came later, eight slots decode 480 at temperature 1 against 491
-greedy (400-token replies), and with the kernels for a few rows four decode 389
-against 399. A slot pass reads each rescored head row once for
+copy and the kernels for a few rows, which came later, eight slots decode 563 at
+temperature 1 against 581 greedy (400-token replies), and four, which then draft,
+468 against 470. A slot pass reads each rescored head row once for
 all the rows that list it. `ZINC_SLOT_SAMPLING=0` decodes slot rows greedily,
 as earlier servers did. With the 4-bit copy, `ZINC_SLOT_SAMPLE_SHARED=0` reads a
 head row again for each row that lists it (both are read at startup).
