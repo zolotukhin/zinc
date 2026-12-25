@@ -255,6 +255,8 @@ const SsmDecodeFusedPush = extern struct {
 const SsmRollbackPush = extern struct { n_group: u32, n_tok: u32 };
 /// Byte-matches `SsmReplayFusedPush` in kernels.cu (ssm_decode_fused_pp_replay).
 const SsmReplayFusedPush = extern struct { base: SsmDecodeFusedPush, n_replay: u32 };
+/// Byte-matches `SsmPpWaitPush` in kernels.cu (ssm_decode_fused_pp_wait).
+const SsmPpWaitPush = extern struct { base: SsmDecodeFusedPush, n_replay: u32, target: u32 };
 /// Floats of one token's update vectors from ssm_decode_fused_pp
 /// (zinc_ssm_vec_stride in kernels.cu): the group's normalized K, each
 /// head column's d, each head's decay.
@@ -822,6 +824,7 @@ const Pipelines = struct {
     ssm_decode_fused_pp: CudaPipeline, // ... keeping each verify row's update vectors instead
     ssm_state_rollback: CudaPipeline, // the state after a verify's first rows, from those vectors
     ssm_decode_fused_pp_replay: CudaPipeline, // ssm_state_rollback for the previous verify, then ssm_decode_fused_pp
+    ssm_decode_fused_pp_wait: CudaPipeline, // either, launched early beside the input projections (ROCm)
     ssm_delta_net: CudaPipeline,
     ssm_delta_net_prepare: CudaPipeline, // normalize Q/K + activate gate/beta once per token/head
     ssm_delta_net_col_warp: CudaPipeline, // block-compatible state scan using four wave32 columns
@@ -2309,6 +2312,11 @@ pub const ForwardCuda = struct {
     use_verify_early_hc: bool = false,
     /// q4MtpVerify sets it for its layers when use_verify_early_hc holds.
     verify_early_hc: bool = false,
+    /// In such a verify the SSM step, with the rejection it may have to
+    /// replay, launches early beside its input projections
+    /// (ssm_decode_fused_pp_wait). ZINC_VERIFY_EARLY_SSM=0 keeps it behind
+    /// them. ROCm only. Read once at init.
+    use_verify_early_ssm: bool = false,
     /// One-token decode: the attention mixer's launch goes early beside the
     /// MoE launch before it (moe_router_gu_down_wave_bf16_sig), resident
     /// (qwen4_cuda State.hc_res), drawing its tickets from chain_buf[48].
@@ -2319,8 +2327,9 @@ pub const ForwardCuda = struct {
     /// (ssmEarlyOutDispatch, dmmv_q8_0_dw_wait_sig). ZINC_PLAIN_EARLY_FFN_HC=0
     /// keeps it ordered. ROCm only. Read once at init.
     use_plain_early_ffn_hc: bool = false,
-    /// A slot pass's MoE router launches early beside the FFN mixer's launch,
-    /// whose up mix blocks count themselves done (moe_router_topk_bf16_wait).
+    /// The MoE router of a slot pass, or of a short verify (verify_early_hc),
+    /// launches early beside the FFN mixer's launch, whose up mix blocks
+    /// count themselves done (moe_router_topk_bf16_wait).
     /// ZINC_SLOT_EARLY_ROUTER=0 keeps it ordered. ROCm only. Read once at init.
     use_slot_early_router: bool = false,
     /// The serving worker records a slot pass before it publishes the last
@@ -2791,6 +2800,7 @@ pub const ForwardCuda = struct {
         pipes.ssm_decode_fused_pp = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_pp");
         pipes.ssm_state_rollback = try init_guard.createPipeline(src.ptr, "ssm_state_rollback");
         pipes.ssm_decode_fused_pp_replay = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_pp_replay");
+        pipes.ssm_decode_fused_pp_wait = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_pp_wait");
         pipes.ssm_delta_net = try init_guard.createPipeline(src.ptr, "ssm_delta_net");
         pipes.ssm_delta_net_prepare = try init_guard.createPipeline(src.ptr, "ssm_delta_net_prepare");
         pipes.ssm_delta_net_col_warp = try init_guard.createPipeline(src.ptr, "ssm_delta_net_col_warp");
@@ -3266,6 +3276,7 @@ pub const ForwardCuda = struct {
         self.use_slot_early_ssm = self.use_slot_ssm_nt and envFlag("ZINC_SLOT_EARLY_SSM", true);
         self.use_slot_early_hc = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_EARLY_HC", true);
         self.use_verify_early_hc = is_rocm and !is_level_zero and envFlag("ZINC_VERIFY_EARLY_HC", true);
+        self.use_verify_early_ssm = is_rocm and !is_level_zero and envFlag("ZINC_VERIFY_EARLY_SSM", true);
         self.use_slot_early_router = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_EARLY_ROUTER", true);
         self.use_slot_pipeline = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_PIPELINE", true);
         self.use_slot_attn_gate = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_ATTN_GATE", true);
@@ -3805,7 +3816,7 @@ pub const ForwardCuda = struct {
             var words: [4]u32 = @splat(0);
             buffer.download(self.ctx, &self.chain_buf, std.mem.asBytes(&words));
             if (words[2] != 0) log.warn("a kernel stopped waiting for its producer; ZINC_HC_DOWN_UP=0 ZINC_HC_NORM_DOWN_UP_TOK=0 ZINC_ROUTER_GU=0 ZINC_EARLY_SSM_OUT=0 " ++
-                "ZINC_SLOT_EARLY_SSM=0 ZINC_SLOT_EARLY_SSM_OUT=0 ZINC_SLOT_EARLY_HC=0 ZINC_SLOT_EARLY_ROUTER=0 ZINC_VERIFY_EARLY_HC=0 ZINC_PLAIN_EARLY_HC=0 ZINC_PLAIN_EARLY_FFN_HC=0 turn the waits off", .{});
+                "ZINC_SLOT_EARLY_SSM=0 ZINC_SLOT_EARLY_SSM_OUT=0 ZINC_SLOT_EARLY_HC=0 ZINC_SLOT_EARLY_ROUTER=0 ZINC_VERIFY_EARLY_HC=0 ZINC_VERIFY_EARLY_SSM=0 ZINC_PLAIN_EARLY_HC=0 ZINC_PLAIN_EARLY_FFN_HC=0 turn the waits off", .{});
         }
         if (self.q4) |*state| if (state.mixerGaveUp(self.ctx)) log.warn("a prompt mixer stopped waiting for its down projection; ZINC_HC_MIXER=0 turns that launch off", .{});
         // Before the ordinary state is released: it may hold views of slot buffers.
@@ -7047,12 +7058,17 @@ pub const ForwardCuda = struct {
         // alone for a catch-up) in one launch, as decode does (dmmv_multi4),
         // instead of a launch per projection: the same values, bit for bit
         // (multi4BtokDispatch). ZINC_QKV_MULTI=0 keeps the separate launches.
-        const qkv_multi = self.q4 != null and self.use_qkv_multi and self.use_spec_btok and T >= 2 and T <= 8 and
+        // A catch-up of one token, after a rejected first draft, takes
+        // decode's launch: its separate launches are hipBLAS's, on weights
+        // converted for each call, and sum in another order.
+        const qkv_multi = self.q4 != null and self.use_qkv_multi and self.use_spec_btok and (T >= 2 or kv_only) and T <= 8 and
             !norm_q8_ready and (kv_only or wq.info.type_ == .q8_0) and wk.info.type_ == .q8_0 and wv.info.type_ == .q8_0 and
             d.n_embd % 32 == 0 and (2 * d.q_dim) % 4 == 0 and d.kv_dim % 4 == 0;
         if (qkv_multi) {
             const mp = DmmvMultiPush{ .K = d.n_embd, .rows = if (kv_only) .{ 0, d.kv_dim, d.kv_dim, 0 } else .{ 2 * d.q_dim, d.kv_dim, d.kv_dim, 0 }, .types = .{ 0, 0, 0, 0 } };
-            self.multi4BtokDispatch(&cmd, .{ &wq.gpu_buffer, &wk.gpu_buffer, &wv.gpu_buffer, &wv.gpu_buffer }, &b.norm, .{ &b.qfull, &b.k, &b.v, &b.v }, mp, T);
+            const w = [4]*const CudaBuffer{ &wq.gpu_buffer, &wk.gpu_buffer, &wv.gpu_buffer, &wv.gpu_buffer };
+            const y = [4]*const CudaBuffer{ &b.qfull, &b.k, &b.v, &b.v };
+            if (T == 1) self.multi4Dispatch(&cmd, &mp, w, &b.norm, y) else self.multi4BtokDispatch(&cmd, w, &b.norm, y, mp, T);
         } else if (!kv_only) self.gemmDispatchPrefillImpl(&cmd, wq, &b.norm, &b.qfull, 2 * d.q_dim, d.n_embd, T, norm_q8_ready);
         // Without the Q projection the K one quantizes the activations itself,
         // unless the norm already did.
@@ -7408,8 +7424,9 @@ pub const ForwardCuda = struct {
         self.beginAct16Scope();
         if (multi_in_spec) {
             const mp = DmmvMultiPush{ .K = d.n_embd, .rows = .{ d.conv_channels, d.d_inner, d.dt_rank, d.dt_rank }, .types = .{ 0, 0, 1, 1 } };
-            // A slot pass's SSM step may launch beside these (ssmRowsDispatch).
-            self.slot_in_signal = self.use_slot_early_ssm and self.q4_rows.len == T;
+            // A slot pass's SSM step may launch beside these (ssmRowsDispatch),
+            // and so may a short verify's (verifyEarlySsm).
+            self.slot_in_signal = (self.use_slot_early_ssm and self.q4_rows.len == T) or self.verifyEarlySsm(T);
             defer self.slot_in_signal = false;
             self.multi4BtokDispatch(&cmd, .{ &wqkv.gpu_buffer, &wz.gpu_buffer, &walpha.gpu_buffer, &wbeta.gpu_buffer }, &b.norm, .{ &b.qkv, &b.z, &b.alpha, &b.beta }, mp, T);
         } else if (use_spec_qkv_z_pair) {
@@ -7524,7 +7541,19 @@ pub const ForwardCuda = struct {
             };
             if (self.capture_spec_state and self.mtp.?.pp_prev.len > 0) {
                 const m = &self.mtp.?;
-                if (m.pp_pending > 0 and m.pp_pending_layer[L]) {
+                const early: ?u32 = if (self.verifyEarlySsm(T) and fp.gn_flags & 4 != 0) self.chainLiveNext(&b.qkv) else null;
+                if (early) |target| {
+                    // Beside the input projections: either launch below in its
+                    // _wait form.
+                    const replay = m.pp_pending > 0 and m.pp_pending_layer[L];
+                    const before = if (replay) &m.pp_prev[L] else &self.ssm_state[L];
+                    const after = if (replay) &self.ssm_state[L] else &m.pp_prev[L];
+                    const bufs = [_]*const CudaBuffer{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, before, &b.z, &wnorm.gpu_buffer, &b.ssm_gn, after, &m.pp_vec[L] } ++
+                        specHistoryRows(&m.conv_rows, L) ++ [_]*const CudaBuffer{&self.chain_buf};
+                    const wp = SsmPpWaitPush{ .base = fp, .n_replay = if (replay) m.pp_pending else 0, .target = target };
+                    if (comptime is_rocm and !is_level_zero) cmd.dispatchUnordered(&self.pipes.ssm_decode_fused_pp_wait, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &bufs, &wp, @sizeOf(SsmPpWaitPush), 0);
+                    if (replay) m.pp_pending_layer[L] = false else std.mem.swap(CudaBuffer, &m.pp_prev[L], &self.ssm_state[L]);
+                } else if (m.pp_pending > 0 and m.pp_pending_layer[L]) {
                     // The last verify's rejection is still to replay: the
                     // scan replays it from pp_prev in place, then writes the
                     // state after this verify over the live one, so the
@@ -8063,11 +8092,17 @@ pub const ForwardCuda = struct {
         return self.use_slot_early_hc and !self.capturing and T >= 2 and T <= slot_early_hc_max_rows and (self.q4_rows.len == T or self.verify_early_hc);
     }
 
-    /// A slot pass of `T` rows whose MoE router goes early beside the FFN
-    /// mixer's launch (use_slot_early_router): the router16 copy's kernel
-    /// has the wait form.
+    /// A slot pass of `T` rows, or a short verify, whose MoE router goes
+    /// early beside the FFN mixer's launch (use_slot_early_router): the
+    /// router16 copy's kernel has the wait form.
     pub fn slotEarlyRouter(self: *const ForwardCuda, T: u32) bool {
-        return self.use_slot_early_router and !self.capturing and T >= 2 and self.q4_rows.len == T;
+        return self.use_slot_early_router and !self.capturing and T >= 2 and (self.q4_rows.len == T or self.verify_early_hc);
+    }
+
+    /// A verify whose SSM step may launch early beside its input projections
+    /// (use_verify_early_ssm).
+    fn verifyEarlySsm(self: *const ForwardCuda, T: u32) bool {
+        return self.use_verify_early_ssm and self.verify_early_hc and !self.capturing and self.q4_rows.len == 0 and T >= 2;
     }
 
     /// Make router16: each layer's F32 router [n_experts, n_embd] converted to
