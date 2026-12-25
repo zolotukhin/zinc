@@ -1972,15 +1972,10 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
         }
     }
 
-    if (comptime gpu.is_rocm) {
-        if (model.config.architecture == .muse_glimmer and forward_glimmer_mod.ForwardGlimmer.wanted()) {
-            if (forward_glimmer_mod.ForwardGlimmer.init(allocator, &model, max_ctx, 1)) |fwd| {
-                defer fwd.deinit();
-                return runCudaDecode(fwd, &model, config, max_ctx, allocator);
-            } else |err| if (err != error.UnsupportedGlimmer) return err;
-            log.warn("ZINC_GLIMMER_PACKED: this file does not fit the packed engine; using the ordinary one", .{});
-        }
-    }
+    if (try packedGlimmer(allocator, &model, max_ctx, 1)) |fwd| if (comptime gpu.is_rocm) {
+        defer fwd.deinit();
+        return runCudaDecode(fwd, &model, config, max_ctx, allocator);
+    };
 
     // Build the forward state. max_ctx must cover prompt + generated tokens.
     // gemma4 and Muse Glimmer use the dense transformer forward path
@@ -2331,6 +2326,8 @@ const AcceleratorResources = struct {
                 return err;
             };
             self.fwd = .{ .inkling = fwd };
+        } else if (try packedGlimmer(allocator, model, slot_ctx, plan.slots)) |fwd| {
+            self.fwd = .{ .glimmer = fwd };
         } else if (model.config.architecture == .gemma or model.config.architecture == .muse_glimmer) {
             const fwd = try allocator.create(forward_cuda_gemma_mod.ForwardGemma);
             fwd.* = forward_cuda_gemma_mod.ForwardGemma.initKv(allocator, model, slot_ctx, kv) catch |err| {
@@ -2409,6 +2406,7 @@ const AcceleratorResources = struct {
                 ptr.deinit();
                 self.allocator.destroy(ptr);
             } else unreachable,
+            .glimmer => |ptr| if (comptime gpu.is_rocm) ptr.deinit() else unreachable,
         };
         if (self.model) |model| {
             model.deinit();
@@ -2417,6 +2415,18 @@ const AcceleratorResources = struct {
         self.allocator.destroy(self);
     }
 };
+
+/// Muse Glimmer 1.5's engine with packed weights, if ZINC_GLIMMER_PACKED asks
+/// for it and the model's file has a shape it runs.
+fn packedGlimmer(allocator: std.mem.Allocator, model: *loader_cuda_mod.Model, context: u32, slots: u32) !?(if (gpu.is_rocm) *forward_glimmer_mod.ForwardGlimmer else noreturn) {
+    if (comptime !gpu.is_rocm) return null;
+    if (model.config.architecture != .muse_glimmer or !forward_glimmer_mod.ForwardGlimmer.wanted()) return null;
+    return forward_glimmer_mod.ForwardGlimmer.init(allocator, model, context, slots) catch |err| {
+        if (err != error.UnsupportedGlimmer) return err;
+        log.warn("ZINC_GLIMMER_PACKED: this file does not fit the packed engine; using the ordinary one", .{});
+        return null;
+    };
+}
 
 const AcceleratorManager = struct {
     allocator: std.mem.Allocator,

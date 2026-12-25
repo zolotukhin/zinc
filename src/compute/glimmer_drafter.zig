@@ -47,10 +47,9 @@ const ring = 4096;
 /// Pieces a head's keys go through attention in, and bytes of each one's result.
 const parts = 16;
 const partial_bytes = 8448;
-/// Rows of the target's head that drafts are scored over.
-const draft_vocab = 98_304;
-/// Head rows of a launch group, and the ones of them it passes on.
-const head_block = 128;
+/// Rows of the target's head that a launch group scores, and the best ones it
+/// passes on (all 16 candidates come from fewer groups only now and then).
+const head_block = engine.panel_rows * engine.group_panels;
 const head_best = 2;
 /// Texts that one pass drafts for.
 pub const max_texts = 4;
@@ -127,6 +126,7 @@ pub const Drafter = struct {
     ctx: ?*shim.CudaCtx,
     shared: Shared,
     slots: u32,
+    vocab: u32,
     eps: f32 = 1e-5,
     pipes: [@typeInfo(Kernel).@"enum".field_names.len]pipeline.CudaPipeline = @splat(.{ .handle = null, .max_threads = 0, .shared_mem = 0 }),
     layers: [n_layers]Layer = @splat(.{}),
@@ -176,12 +176,12 @@ pub const Drafter = struct {
         defer g.deinit();
         try check(&g);
 
-        var self: Drafter = .{ .allocator = allocator, .ctx = ctx, .shared = shared, .slots = slots };
+        var self: Drafter = .{ .allocator = allocator, .ctx = ctx, .shared = shared, .slots = slots, .vocab = vocab };
         errdefer self.deinit();
         for (@typeInfo(Kernel).@"enum".field_names, &self.pipes) |name, *pipe|
             pipe.* = try pipeline.createModulePipeline(ctx, engine.kernel_module, engine.source, name);
         self.top = try buffer.createBuffer(ctx, max_texts * block_rows * tree.candidates * 8);
-        try self.loadWeights(.{ .g = &g, .mapped = mapped, .drafter = &self }, vocab);
+        try self.loadWeights(.{ .g = &g, .mapped = mapped, .drafter = &self });
         try self.createBuffers();
         return self;
     }
@@ -301,7 +301,7 @@ pub const Drafter = struct {
         }
     };
 
-    fn loadWeights(self: *Drafter, file: File, vocab: u32) !void {
+    fn loadWeights(self: *Drafter, file: File) !void {
         const attn = heads * head_dim;
         const kv = kv_heads * head_dim;
         self.front = try engine.panels(self.ctx, n_layers * (attn + 2 * kv), width);
@@ -331,7 +331,7 @@ pub const Drafter = struct {
         self.out_norm = try file.vector(null, "output_norm.weight", &.{width});
         self.selector = try file.quantize(null, "selector_hidden.weight", width, rank);
         for ([_]*Buffer{ &self.before, &self.after }, [_][]const u8{ "selector_predecessor.weight", "selector_successor.weight" }) |to, name| {
-            const data = try file.bytes(null, name, .bf16, &.{ rank, vocab });
+            const data = try file.bytes(null, name, .bf16, &.{ rank, self.vocab });
             to.* = try buffer.uploadMmap(self.ctx, data.ptr, data.len);
         }
     }
@@ -355,7 +355,7 @@ pub const Drafter = struct {
         self.xq = try Input.init(ctx, width, rows);
         self.queries = try buffer.createBuffer(ctx, max_texts * heads * 4096);
         self.own = try buffer.createBuffer(ctx, max_texts * kv_heads * engine.block_bytes);
-        self.best = try buffer.createBuffer(ctx, rows * (draft_vocab / head_block) * head_best * 8);
+        self.best = try buffer.createBuffer(ctx, rows * self.headBlocks() * head_best * 8);
         self.selected = try buffer.createBuffer(ctx, rows * rank * f4);
         self.proposals = try buffer.createBuffer(ctx, max_texts * @sizeOf(tree.Proposal));
         std.debug.assert(self.shared.partials.size >= max_texts * heads * parts * partial_bytes);
@@ -438,15 +438,19 @@ pub const Drafter = struct {
         }
         self.norm(cmd, base, &self.out_norm, rows, t.count);
         self.product(cmd, &self.selector, &self.xq, &self.selected, .{ .columns = width, .to = rank, .rows = rows });
-        const blocks = draft_vocab / head_block;
+        const blocks = self.headBlocks();
         self.launch(cmd, engine.wide(Kernel, "glimmer_draft_head", t.width), .{ t.count / t.width, blocks, 1 }, 256, &.{ s.head, &self.xq.values, &self.xq.scales, &self.best }, engine.HeadPush{
             .tiles = t.count,
             .rows = rows,
-            .vocab = draft_vocab,
+            .vocab = self.vocab,
             .blocks = blocks,
         });
-        self.launch(cmd, .glimmer_draft_top, .{ rows, 1, 1 }, 512, &.{ &self.best, &self.top }, @as(u32, blocks * head_best));
+        self.launch(cmd, .glimmer_draft_top, .{ rows, 1, 1 }, 512, &.{ &self.best, &self.top }, blocks * head_best);
         self.launch(cmd, .glimmer_draft_pairs, .{ rows, 1, 1 }, 256, &.{ &self.top, &self.ids, &self.selected, &self.before, &self.after, &self.proposals }, @as(u32, rank));
+    }
+
+    fn headBlocks(self: *const Drafter) u32 {
+        return divCeil(self.vocab, head_block);
     }
 
     /// The last draft's proposals, one for each of its texts.

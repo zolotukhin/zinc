@@ -37,6 +37,7 @@ const scheduler = @import("../scheduler/scheduler.zig");
 const forwardgemma = @import("../compute/forward_cuda_gemma.zig");
 const is_rocm = std.mem.eql(u8, @import("build_options").backend, "rocm");
 const Inkling = if (is_rocm) @import("../compute/forward_inkling.zig").ForwardInkling else noreturn;
+const Glimmer = if (is_rocm) @import("../compute/forward_glimmer.zig").ForwardGlimmer else noreturn;
 const forwardcuda = @import("../compute/forward_cuda.zig");
 const prefill_policy = @import("../compute/prefill_policy.zig");
 const shim = @import("../cuda/c.zig").shim;
@@ -73,19 +74,21 @@ pub const Forward = union(enum) {
     gemma: *forwardgemma.ForwardGemma,
     qwen: *forwardcuda.ForwardCuda,
     inkling: if (is_rocm) *Inkling else noreturn,
+    /// Muse Glimmer 1.5 with packed weights (ZINC_GLIMMER_PACKED).
+    glimmer: if (is_rocm) *Glimmer else noreturn,
 
     fn checkExecution(self: Forward) !void {
         const ctx = switch (self) {
             .gemma => |g| g.ctx,
             .qwen => |q| q.ctx,
-            .inkling => |model| if (comptime is_rocm) model.ctx else unreachable,
+            inline .inkling, .glimmer => |model| if (comptime is_rocm) model.ctx else unreachable,
         };
         if (shim.cuda_execution_failed(ctx) != 0) return error.GpuExecutionFailed;
     }
 
     fn computedPrefillTokens(self: Forward, total: usize) usize {
         return total -| switch (self) {
-            .inkling => @as(usize, 0),
+            .inkling, .glimmer => @as(usize, 0),
             inline .gemma, .qwen => |f| f.last_prefill_cached,
         };
     }
@@ -99,14 +102,19 @@ pub const Forward = union(enum) {
                 // Inkling's forward pass already owns one fixed-size sequence.
                 if (nslots != 1 or slot_ctx != model.max_ctx) return error.InvalidParallelism;
             },
+            .glimmer => |model| {
+                if (comptime !is_rocm) unreachable;
+                // Its caches were made for these slots.
+                if (nslots != model.slots or slot_ctx != model.max_ctx) return error.InvalidParallelism;
+            },
         }
     }
     fn freeSlots(self: Forward) void {
         switch (self) {
             .gemma => |g| g.freeSlotKv(),
             .qwen => |q| q.freeSlotState(),
-            // ForwardInkling.deinit releases the single sequence's buffers.
-            .inkling => {},
+            // Their deinit releases the sequences' buffers.
+            .inkling, .glimmer => {},
         }
     }
     fn decodeBatch(self: Forward, tokens: []const u32, positions: []const u32, slots: []const u32, out: []u32) !void {
@@ -114,7 +122,7 @@ pub const Forward = union(enum) {
         switch (self) {
             .gemma => |g| try g.decodeBatch(tokens, positions, slots, out),
             .qwen => |q| try q.decodeBatch(tokens, positions, slots, out),
-            .inkling => |model| if (comptime is_rocm) try model.decodeBatch(tokens, positions, slots, out) else unreachable,
+            inline .inkling, .glimmer => |model| if (comptime is_rocm) try model.decodeBatch(tokens, positions, slots, out) else unreachable,
         }
         try self.checkExecution();
     }
@@ -122,7 +130,7 @@ pub const Forward = union(enum) {
     fn slotsMayDraft(self: Forward) bool {
         return switch (self) {
             .qwen => |q| q.q4_slots != null,
-            .gemma, .inkling => false,
+            .gemma, .inkling, .glimmer => false,
         };
     }
     /// The Qwen4 forward when `B` rows' slot passes may overlap
@@ -130,7 +138,7 @@ pub const Forward = union(enum) {
     fn slotPipeline(self: Forward, B: usize) ?*forwardcuda.ForwardCuda {
         return switch (self) {
             .qwen => |q| if (B >= 2 and B <= slot_pipeline.max_rows and q.slotPipelineOk(@intCast(B))) q else null,
-            .gemma, .inkling => null,
+            .gemma, .inkling, .glimmer => null,
         };
     }
     /// Clear a reused slot's accumulated state before a new request prefills into
@@ -141,7 +149,7 @@ pub const Forward = union(enum) {
         switch (self) {
             .gemma => {},
             .qwen => |q| try q.resetSlot(slot),
-            .inkling => |model| if (comptime is_rocm) try model.resetSlot(slot) else unreachable,
+            inline .inkling, .glimmer => |model| if (comptime is_rocm) try model.resetSlot(slot) else unreachable,
         }
         try self.checkExecution();
     }
@@ -152,7 +160,7 @@ pub const Forward = union(enum) {
         const tok = switch (self) {
             .gemma => |g| try g.prefillBatchedSlot(tokens, slot),
             .qwen => |q| try q.prefillBatchedSlot(tokens, slot),
-            .inkling => |model| if (comptime is_rocm) try model.prefillBatchedSlot(tokens, slot) else unreachable,
+            inline .inkling, .glimmer => |model| if (comptime is_rocm) try model.prefillBatchedSlot(tokens, slot) else unreachable,
         };
         try self.checkExecution();
         return tok;
@@ -276,7 +284,7 @@ pub const ServeEngine = struct {
         else switch (fwd) {
             .gemma => .{ .unavailable_reason = "This model architecture does not expose the supported NextN/MTP layer." },
             .qwen => |q| prepareMtp(q),
-            .inkling => |model| if (comptime is_rocm) prepareMtp(model) else unreachable,
+            inline .inkling, .glimmer => |model| if (comptime is_rocm) prepareMtp(model) else unreachable,
         };
         log.info("CUDA serve engine ready: {d} slots × {d} ctx, eos={d}, eot={?d}, mtp_supported={}, mtp_default={}", .{
             nslots, slot_ctx, eos, eot, capability.supports_mtp, capability.default_enabled,
@@ -303,7 +311,7 @@ pub const ServeEngine = struct {
     pub fn reserveRuntimeScratch(self: *ServeEngine) !void {
         switch (self.fwd) {
             .qwen => |q| try q.reserveRuntimeScratch(),
-            .gemma, .inkling => {},
+            .gemma, .inkling, .glimmer => {},
         }
     }
 
@@ -316,7 +324,7 @@ pub const ServeEngine = struct {
     pub fn samplingSupported(self: *const ServeEngine) bool {
         return switch (self.fwd) {
             .qwen => |q| q.samplingSupported(),
-            .gemma, .inkling => false,
+            .gemma, .inkling, .glimmer => false,
         };
     }
 
@@ -533,7 +541,7 @@ pub const ServeEngine = struct {
     fn beginSampling(self: *ServeEngine, slot_id: u32, id: u64) void {
         const q = switch (self.fwd) {
             .qwen => |q| q,
-            .gemma, .inkling => return,
+            .gemma, .inkling, .glimmer => return,
         };
         self.mutex.lock();
         const request = if (self.registry.get(id)) |chan| chan.sampling else null;
@@ -559,7 +567,7 @@ pub const ServeEngine = struct {
                 q.logSampling(sampler);
                 q.setSlotSampler(slot_id, null) catch {};
             },
-            .gemma, .inkling => {},
+            .gemma, .inkling, .glimmer => {},
         }
         self.samplers.end(self.allocator, slot_id);
     }
@@ -570,7 +578,7 @@ pub const ServeEngine = struct {
         const sampler = self.samplers.get(slot_id) orelse return;
         switch (self.fwd) {
             .qwen => |q| q.setSlotSampler(slot_id, if (paused) null else sampler) catch {},
-            .gemma, .inkling => {},
+            .gemma, .inkling, .glimmer => {},
         }
     }
 
@@ -581,7 +589,7 @@ pub const ServeEngine = struct {
         if (self.sched.slots.len == 1 or !self.mtp_capability.supports_mtp) return null;
         return switch (self.fwd) {
             .qwen => |q| q,
-            .gemma, .inkling => null,
+            .gemma, .inkling, .glimmer => null,
         };
     }
 
@@ -921,7 +929,7 @@ pub const ServeEngine = struct {
         if (self.sched.slots.len != 1) return false;
         return switch (self.fwd) {
             .qwen => |q| self.runMtpWith(q, slot_id, timer_opt),
-            .inkling => |model| if (comptime is_rocm) self.runMtpWith(model, slot_id, timer_opt) else unreachable,
+            inline .inkling, .glimmer => |model| if (comptime is_rocm) self.runMtpWith(model, slot_id, timer_opt) else unreachable,
             .gemma => false,
         };
     }
@@ -1085,9 +1093,9 @@ pub const ServeEngine = struct {
                 // A/B toggle: ZINC_BATCHED_PREFILL=0 disables (uses per-token fallback).
                 const cli_moe_short = switch (fwd) {
                     .qwen => |q| q.useCliMoeSlotPrefill(np),
-                    .gemma, .inkling => false,
+                    .gemma, .inkling, .glimmer => false,
                 };
-                const use_batched = (np >= prefill_policy.batch_threshold or cli_moe_short or fwd == .inkling) and
+                const use_batched = (np >= prefill_policy.batch_threshold or cli_moe_short or fwd == .inkling or fwd == .glimmer) and
                     (host_io.getenv("ZINC_BATCHED_PREFILL") == null or
                         !std.mem.eql(u8, host_io.getenv("ZINC_BATCHED_PREFILL").?, "0"));
                 const batched = if (use_batched)

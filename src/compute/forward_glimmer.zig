@@ -187,6 +187,8 @@ pub const ForwardGlimmer = struct {
     tree_size: tree.Size = .{ .ms = .{ 27.8, 28.9, 32.1 } },
     perf: struct { cycles: u32 = 0, draft_ms: f64 = 0, target_ms: f64 = 0, restore_ms: f64 = 0, catchup_ms: f64 = 0 } = .{},
     log_cycles: bool = false,
+    /// Whether the text in slot 0 drafts now (setMtpExecutionOverride).
+    drafting: bool = false,
 
     /// Whether ZINC_GLIMMER_PACKED asks for this engine.
     pub fn wanted() bool {
@@ -467,7 +469,7 @@ pub const ForwardGlimmer = struct {
         const settling = self.uploadPending();
         // Rows that are part of their text for certain; a tree's wait for `keep`.
         var n_fresh: u32 = 0;
-        if (self.drafter != null and parents == null) {
+        if (self.drafts() and parents == null) {
             var fresh: [max_rows]plan.Kept = undefined;
             for (tokens, 0..) |t, i| if (t.pos >= self.draft_from) {
                 fresh[n_fresh] = .{ .row = @intCast(i), .pos = t.pos, .slot = t.slot };
@@ -475,7 +477,7 @@ pub const ForwardGlimmer = struct {
             };
             if (n_fresh > 0) buffer.upload(ctx, &self.fresh, std.mem.sliceAsBytes(fresh[0..n_fresh]));
         }
-        const tapped = n_fresh > 0 or (self.drafter != null and parents != null);
+        const tapped = n_fresh > 0 or (self.drafts() and parents != null);
 
         const t = plan.tiles(n);
         const across = t.count / t.width;
@@ -562,7 +564,7 @@ pub const ForwardGlimmer = struct {
             .window_blocks = plan.ring / plan.block,
             .context_blocks = self.context_blocks,
         });
-        if (self.drafter) |*d| d.addText(cmd, &self.kept, n);
+        if (self.drafts()) self.drafter.?.addText(cmd, &self.kept, n);
         self.n_pending = 0;
     }
 
@@ -658,6 +660,14 @@ pub const ForwardGlimmer = struct {
         return self.mtpUnavailableReason() == null;
     }
 
+    /// A request's own choice; without drafts the drafter sees no text either.
+    /// @returns The setting before.
+    pub fn setMtpExecutionOverride(self: *ForwardGlimmer, enabled: bool) bool {
+        const before = self.drafting;
+        self.drafting = enabled;
+        return before;
+    }
+
     pub fn draftLimit(self: *const ForwardGlimmer) u32 {
         _ = self;
         return tree.max_depth;
@@ -679,6 +689,7 @@ pub const ForwardGlimmer = struct {
             .act_done = &self.act_done,
             .partials = &self.partials,
         }, self.d.vocab, self.slots);
+        self.drafting = self.drafting or self.mtpDefaultEnabled();
         self.log_cycles = std.mem.eql(u8, host_io.getenv("ZINC_MTP_ADAPT_LOG") orelse "", "1");
         log.info("Block drafter loaded: trees of up to {d} drafts a cycle", .{tree.max_nodes});
         return true;
@@ -687,7 +698,11 @@ pub const ForwardGlimmer = struct {
     /// The drafter saw the prompt as it went through the target.
     pub fn mtpPrime(self: *const ForwardGlimmer, prompt: []const u32) !bool {
         _ = prompt;
-        return self.drafter != null;
+        return self.drafts();
+    }
+
+    fn drafts(self: *const ForwardGlimmer) bool {
+        return self.drafter != null and self.drafting;
     }
 
     pub fn mtpPerf(self: *const ForwardGlimmer) @FieldType(ForwardGlimmer, "perf") {

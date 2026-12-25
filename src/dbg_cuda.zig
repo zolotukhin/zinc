@@ -2896,6 +2896,30 @@ fn glimmerMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_path: []
         check.report("trees");
     }
 
+    // A greedy reply: a token a pass, then with drafts (ZINC_DFLASH names the drafter).
+    if (try fwd.mtpPrepare()) {
+        const prompt = ids[0..@min(ids.len, 300)];
+        var plain: [400]u32 = undefined;
+        _ = fwd.setMtpExecutionOverride(false);
+        plain[0] = try fwd.prefillBatched(prompt);
+        for (plain[1..], plain[0 .. plain.len - 1], prompt.len..) |*next, id, pos| next.* = try fwd.decodeStep(id, @intCast(pos), true);
+        _ = fwd.setMtpExecutionOverride(true);
+        var check: Check = .{};
+        var n: usize = 0;
+        var cycles: usize = 0;
+        var next = try fwd.prefillBatched(prompt);
+        while (n < plain.len) : (cycles += 1) {
+            const cycle = try fwd.mtpCycle(next, @intCast(prompt.len + n), 15, std.math.maxInt(u32));
+            for ([_][]const u32{ &.{next}, cycle.drafts[0..cycle.n_accepted] }) |part| for (part) |id| if (n < plain.len) {
+                check.compare("with drafts", n, .{ .token = plain[n], .logit = 0 }, .{ .token = id, .logit = 0 });
+                n += 1;
+            };
+            next = cycle.next_token;
+        }
+        check.report("reply with drafts");
+        std.debug.print("GLIMMER {d} tokens in {d} cycles\n", .{ n, cycles });
+    }
+
     // The time of a pass.
     for ([_]usize{ 1, 8, 16, 32, 48, 64, 128, 256 }) |rows| for ([_]bool{ false, true }) |late| {
         const reps = 15;
