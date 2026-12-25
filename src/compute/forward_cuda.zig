@@ -5945,13 +5945,13 @@ pub const ForwardCuda = struct {
         return promptPrefixReuse(cache, tokens);
     }
 
-    /// Tokens Qwen4 request slot `slot`'s checkpoint holds: what admitting a
-    /// conversation that does not continue it would discard.
-    pub fn slotCheckpointTokens(self: *const ForwardCuda, slot: u32) usize {
+    /// Tokens of Qwen4 request slot `slot`'s checkpoint that a prefill of
+    /// `tokens` discards: all it holds, unless `tokens` continue it.
+    pub fn slotPrefixLoss(self: *const ForwardCuda, slot: u32, tokens: []const u32) usize {
         const s = self.q4_slots orelse return 0;
         if (slot >= s.n) return 0;
         const cache = if (s.prompt_caches[slot]) |*c| c else return 0;
-        return if (cache.valid) cache.tokens.len else 0;
+        return if (cache.valid and promptPrefixReuse(cache, tokens) == 0) cache.tokens.len else 0;
     }
 
     /// `final_chunk`: the prompt's last chunk, whose token is the one emitted

@@ -377,7 +377,10 @@ download is 34.9 GB.
   checkpoint, about 60 MB, and the
   server sends a returning conversation to the free slot that holds its
   prefix, so a turn prefills only what is new, with the reply it would get
-  from a full prefill. Four 52K to 56K-token conversations took 1.4 s for
+  from a full prefill. A new conversation takes an empty slot, or else the one
+  with the fewest tokens to read again. A slot nobody returns to counts for
+  less with every conversation given up elsewhere, so a long one that is over
+  does not keep its slot for good. Four 52K to 56K-token conversations took 1.4 s for
   their second turn together, against 33.9 s without the checkpoints
   (`ZINC_PROMPT_CACHE=0`).
   On the R9700 with the drafting sidecar attached, as a managed install has
