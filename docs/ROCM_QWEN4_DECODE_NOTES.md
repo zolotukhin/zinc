@@ -233,12 +233,13 @@ orders, so a later draft may differ, but a reply does not: the verify decides
 every token.
 
 Times on the R9700, in one server whose cycles took turns between the
-configurations, over greedy replies of 800 tokens at the default context:
+configurations, over ten greedy replies of 800 tokens at the default context
+(800 cycles of each kind):
 
 | Cycle            | Verify, main | Cycle, main | Early step and router     | And the one-row catch-up  |
 | ---------------- | ------------ | ----------- | ------------------------- | ------------------------- |
-| 2 drafts, 3 rows | 9,445 us     | 10,679 us   | verify -2.3%, cycle -2.4% | verify -2.5%, cycle -2.6% |
-| 3 drafts, 4 rows | 10,599 us    | 12,201 us   | verify -2.3%, cycle -2.5% | verify -2.3%, cycle -2.9% |
+| 2 drafts, 3 rows | 9,502 us     | 10,672 us   | verify -2.3%, cycle -2.8% | verify -2.3%, cycle -3.4% |
+| 3 drafts, 4 rows | 10,619 us    | 12,235 us   | verify -2.1%, cycle -2.5% | verify -2.0%, cycle -2.9% |
 
 `tools/validate_rocm_slot_chain.c` compares every word of a layer's early step
 with the launches in order, `tools/validate_rocm_ssm_replay.c` does so for
