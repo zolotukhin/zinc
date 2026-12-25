@@ -293,6 +293,67 @@ Two relatives were tried and dropped:
   (`dmmv_multi4_wait`) have a block a row, so 12,352 blocks count themselves
   done, where a verify's have four rows a block.
 
+## The sparse-attention indexer beside the projections (built)
+
+Past 2,051 tokens each attention layer first runs its indexer: it projects the
+token's key and queries, pools the key blocks that the token completes, scores
+every block of the context and picks the best 512. Decode and short verifies (up
+to four rows) ran those launches in order with the layer's Q, K and V
+projections. The projections only stream weights, and take 42 us whatever the
+context is. The indexer's time grows with it.
+
+The indexer's four launches (`qwen4_qsa_early_proj`, `_norm`, `_score` and
+`_pick`) now go first, each waiting inside the kernel for the one before it, and
+the projections start beside them. `ZINC_QSA_EARLY=0` keeps the old order.
+Microseconds for one layer, from the attention's input to the end of its
+projections and indexer (`tools/validate_rocm_qsa_early.c`):
+
+| Tokens in the context | 1 row, in order | 1 row, early | 3 rows, in order | 3 rows, early |
+| --------------------- | --------------- | ------------ | ---------------- | ------------- |
+| 4,000                 | 59.1            | 54.2         | 80.1             | 55.3          |
+| 30,000                | 68.7            | 57.1         | 95.4             | 60.9          |
+| 100,000               | 105.2           | 69.8         | 121.9            | 72.4          |
+| 200,000               | 117.1           | 80.5         | 144.6            | 86.7          |
+| 390,000               | 142.6           | 101.1        | 177.6            | 113.3         |
+
+**Picking from guesses.** The threshold that separates the best 512 blocks is
+close to the least one of the layer's last launch: over a reply at 30,000 tokens
+their ratio is 0.60 at the 1st percentile, 1.03 at the median and 1.76 at the
+99th, and at 200,000 tokens 0.62, 1.02 and 1.66. So while it scores, the score
+kernel also stores how many of eight bounds each block reaches, from 1.6 down to
+0.51 times that last threshold. The pick takes the highest bound that at least
+512 blocks reach and finds the best 512 among those blocks alone, if there are at
+most 4,096. Otherwise it selects from all the scores as before, which happened
+for 0.4% of the rows at 30,000 tokens and 0.5% at 200,000. The guesses decide how
+the blocks are found, never which: the lists are the same words.
+
+A single bound at 0.8 times the last threshold was not enough. It served 76% of
+the rows at 30,000 tokens and 47% at 200,000, where the full selections of the
+others cost more than the order had saved.
+
+The MTP block's catch-up pass only fills the caches, yet it also projected,
+scored and selected for its rows. It now stops after the pooled keys.
+
+MTP cycles at two drafts, in one server whose cycles took turns between the two
+orders:
+
+| Context        | Cycles of each kind | Cycle, in order | Cycle, early |       |
+| -------------- | ------------------- | --------------- | ------------ | ----- |
+| Short          | 1,220               | 10,124 us       | 10,043 us    | -0.8% |
+| 30,000 tokens  | 570                 | 10,986 us       | 10,594 us    | -3.6% |
+| 200,000 tokens | 310                 | 11,781 us       | 11,047 us    | -6.2% |
+
+Whole greedy replies in one GPU window, the same texts from both builds:
+
+| Reply                        | Before      | With the early indexer |       |
+| ---------------------------- | ----------- | ---------------------- | ----- |
+| 10 x 800 tokens, MTP         | 192.2 tok/s | 192.7 tok/s            | +0.3% |
+| After 30,000 tokens, MTP     | 206.6 tok/s | 222.0 tok/s            | +7.5% |
+| After 200,000 tokens, MTP    | 201.6 tok/s | 218.6 tok/s            | +8.4% |
+| 4 x 500 tokens, no MTP       | 144.0 tok/s | 147.5 tok/s            | +2.4% |
+| After 30,000 tokens, no MTP  | 136.7 tok/s | 141.9 tok/s            | +3.8% |
+| After 200,000 tokens, no MTP | 128.2 tok/s | 138.2 tok/s            | +7.8% |
+
 ## Other resident shapes (not built)
 
 Resident B-row forms (2-4 rows, the verify's) were exact but slower. In a

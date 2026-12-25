@@ -24987,15 +24987,26 @@ extern "C" __global__ void qwen4_qsa_q_store(float* q, const float* w, const flo
 }
 
 // Pool block g0 + blockIdx.x (NEOX RoPE over the first 2 * rope_half values).
-// grid = blocks, block = dim (a multiple of 32, at most 256).
+// grid = blocks, block = dim (a multiple of 32, at most 256). With FRESH the
+// keys of positions from pc.base on are not stored yet: they come from k, as
+// zinc_qsa_store_key rounds them.
+template <bool FRESH = false>
 __device__ __forceinline__ void zinc_qsa_pool_block(const half* raw, half* pooled, const float* w, const float* inv_freq,
-                                                    const unsigned g, const QsaKeyPush& pc) {
+                                                    const unsigned g, const QsaKeyPush& pc, const float* k = nullptr) {
     __shared__ float v[256];
     const unsigned d = threadIdx.x;
     const size_t first = (size_t)g * pc.kpool;
     float x = 0.0f;
     if (d < pc.dim) {
-        for (unsigned m = 0; m < pc.kpool; ++m) x += __half2float(raw[(size_t)((first + m) % pc.ring) * pc.dim + d]);
+        for (unsigned m = 0; m < pc.kpool; ++m) {
+            if constexpr (FRESH) {
+                if (first + m >= pc.base) {
+                    x += __half2float(__float2half_rn(k[(first + m - pc.base) * pc.dim + d]));
+                    continue;
+                }
+            }
+            x += __half2float(raw[(size_t)((first + m) % pc.ring) * pc.dim + d]);
+        }
         x *= 1.0f / (float)pc.kpool;
     }
     const float ss = zinc_block_reduce_sum_all(d < pc.dim ? x * x : 0.0f);
@@ -25231,21 +25242,29 @@ extern "C" __global__ void qwen4_qsa_score_wmma_k8() {}
 #endif
 
 // Exclusive prefix sum of one value per thread over a 256-thread block; also
-// returns the total. Uses (and leaves synchronized) the 256-entry buffer.
+// returns the total. The whole block calls it. In a warp, each exchange with
+// the lane o away adds that half's sum to the lanes above it; the warps' sums
+// go through buf[0 .. 8), which is free again when it returns.
 __device__ __forceinline__ unsigned zinc_qsa_scan(unsigned v, unsigned* buf, unsigned& total) {
-    const unsigned tid = threadIdx.x;
-    buf[tid] = v;
-    __syncthreads();
-    for (unsigned off = 1u; off < 256u; off <<= 1) {
-        const unsigned add = tid >= off ? buf[tid - off] : 0u;
-        __syncthreads();
-        buf[tid] += add;
-        __syncthreads();
+    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    unsigned before = 0u, sum = v;
+    #pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const unsigned other = zinc_shfl_xor(sum, o);
+        if (lane & (unsigned)o) before += other;
+        sum += other;
     }
-    total = buf[255];
-    const unsigned exclusive = buf[tid] - v;
+    if (lane == 0u) buf[warp] = sum;
     __syncthreads();
-    return exclusive;
+    total = 0u;
+    #pragma unroll
+    for (unsigned w = 0u; w < 8u; ++w) {
+        const unsigned s = buf[w];
+        if (w < warp) before += s;
+        total += s;
+    }
+    __syncthreads();
+    return before;
 }
 
 // The lanes of a wave32 whose predicate holds, as one word. RDNA4 runs HIP
@@ -25320,8 +25339,9 @@ __device__ __forceinline__ void zinc_qsa_find_bucket(const unsigned* hist, unsig
 #define zinc_qsa_batch 16u
 struct QsaSelectPush { unsigned t0, base, kpool, n_top, stride, words, with_list, list_stride; };
 // The selection of the token at `position` from its scores `row`, into its
-// mask row and (with_list) its key list.
-__device__ __forceinline__ void zinc_qsa_select_row(const float* row, unsigned* mrow, unsigned* list, const unsigned position,
+// mask row (if any) and (with_list) its key list. Returns the bits of the
+// n_top-th highest score.
+__device__ __forceinline__ unsigned zinc_qsa_select_row(const float* row, unsigned* mrow, unsigned* list, const unsigned position,
                                                     const QsaSelectPush& pc) {
     __shared__ unsigned lds[2u * zinc_qsa_seg_words], scan[256];
     __shared__ unsigned s_bucket, s_remaining;
@@ -25414,7 +25434,7 @@ __device__ __forceinline__ void zinc_qsa_select_row(const float* row, unsigned* 
         }
         eq_carry += eq_total;
         __syncthreads();
-        for (unsigned w = tid; w < sn; w += 256u) mrow[s0 + w] = s_gt[w];
+        if (mrow) for (unsigned w = tid; w < sn; w += 256u) mrow[s0 + w] = s_gt[w];
         if (pc.with_list) {
             unsigned sel_total;
             unsigned out = 1u + (sel_carry + zinc_qsa_scan(sel_local, scan, sel_total)) * pc.kpool;
@@ -25434,12 +25454,347 @@ __device__ __forceinline__ void zinc_qsa_select_row(const float* row, unsigned* 
         for (unsigned key = nv * pc.kpool; key <= position; ++key) list[n++] = key;
         list[0] = n - 1u;
     }
+    return thr;
 }
 extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_select(const float* scores, unsigned* mask, unsigned* list, QsaSelectPush pc) {
     const unsigned tl = blockIdx.x, t = pc.t0 + tl;
     zinc_qsa_select_row(scores + (size_t)tl * pc.stride, mask + (size_t)t * pc.words,
                         pc.with_list ? list + (size_t)t * pc.list_stride : list, pc.base + t, pc);
 }
+
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
+// ---- The indexer beside the Q, K and V projections --------------------------
+// The indexer of a decode token or a short verify reads only the attention's
+// input, so it need not wait for the layer's Q, K and V projections. These
+// launches go ahead of theirs on the queue, each beside the one before it
+// (zinc_chain_wait, zinc_chain_signal), and work while the projections do:
+//   qwen4_qsa_early_proj    the K and Q projections, four rows a block, each
+//                           as dmmv_bf16 computes it at 256 threads
+//   qwen4_qsa_early_norm    qwen4_qsa_q, qwen4_qsa_store_keys and
+//                           qwen4_qsa_pool side by side
+//   qwen4_qsa_early_score   qwen4_qsa_score_lanes
+//   qwen4_qsa_early_pick    the key lists qwen4_qsa_select writes, from the
+//                           scores that can be among the n_top highest
+// Every value they write is that of the launches they stand for, bit for bit
+// (tools/validate_rocm_qsa_early.c).
+//
+// A pointer to read through only after zinc_chain_wait. The compiler may take
+// memory behind a const kernel argument, or in the constant address space, as
+// the same for the whole launch, and so read it before the wait.
+template <typename V> __device__ __forceinline__ V* zinc_after_wait(V* p) {
+    unsigned long long u = (unsigned long long)p;
+    asm volatile("" : "+s"(u));
+    return (V*)(__attribute__((address_space(1))) V*)u;
+}
+
+// Rows 0 .. rows_k of wk into k and the rows after them of wq into q, for T
+// (1..4) tokens. grid = all rows / 4, block = 256, K = 2048: a thread has one
+// 16-byte piece of a row, as in zinc_dmmv_bf16_row, and loads its four rows'
+// pieces before it waits. rows_q is also q's row stride (0: no such rows).
+struct QsaEarlyProjPush { unsigned rows_k, rows_q, T, target; };
+template <int C>
+__device__ __forceinline__ void zinc_qsa_early_sums(const uint4 (&w)[4], const float4* x4, float* y, const unsigned M,
+                                                    const unsigned r0, const unsigned T, float* shared) {
+    float v[C];
+    #pragma unroll
+    for (int t = 0; t < C / 4; ++t) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) v[4 * t + r] = 0.0f;
+        if ((unsigned)t < T) {
+            const float4 a = x4[(size_t)t * 512u + 2u * threadIdx.x], b = x4[(size_t)t * 512u + 2u * threadIdx.x + 1u];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const uint4 q = w[r];
+                v[4 * t + r] += __uint_as_float(q.x << 16) * a.x + __uint_as_float(q.x & 0xffff0000u) * a.y +
+                                __uint_as_float(q.y << 16) * a.z + __uint_as_float(q.y & 0xffff0000u) * a.w +
+                                __uint_as_float(q.z << 16) * b.x + __uint_as_float(q.z & 0xffff0000u) * b.y +
+                                __uint_as_float(q.w << 16) * b.z + __uint_as_float(q.w & 0xffff0000u) * b.w;
+            }
+        }
+    }
+    zinc_block_sums<C>(v, (float (*)[C])shared, [&](unsigned i, float sum) {
+        if ((i >> 2) < T) y[(size_t)(i >> 2) * M + r0 + (i & 3u)] = sum;
+    });
+}
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_early_proj(const unsigned short* wk, const unsigned short* wq, const float* x,
+                                                                       float* k, float* q, unsigned* chain, QsaEarlyProjPush pc) {
+    __shared__ float shared[32 * 16];
+    const unsigned row0 = blockIdx.x * 4u;
+    const bool keys = row0 < pc.rows_k;
+    const unsigned r0 = keys ? row0 : row0 - pc.rows_k, M = keys ? pc.rows_k : pc.rows_q;
+    const uint4* wr = (const uint4*)(keys ? wk : wq) + (size_t)r0 * 256u;
+    uint4 w[4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) w[r] = wr[r * 256 + threadIdx.x];
+    zinc_chain_wait(chain, pc.target);
+    const float4* x4 = (const float4*)zinc_after_wait(x);
+    float* y = keys ? k : q;
+    if (pc.T == 1u) zinc_qsa_early_sums<4>(w, x4, y, M, r0, pc.T, shared);
+    else if (pc.T == 2u) zinc_qsa_early_sums<8>(w, x4, y, M, r0, pc.T, shared);
+    else zinc_qsa_early_sums<16>(w, x4, y, M, r0, pc.T, shared);
+    zinc_chain_signal(chain);
+}
+
+// Blocks 0 .. heads * T: qwen4_qsa_q's heads, token by token (none when the
+// tokens select nothing: heads = 0); then the T keys' stores; then the pooled
+// blocks the tokens complete, which take this launch's keys from k. grid =
+// heads * T + T + completed, block = dim.
+struct QsaEarlyNormPush { QsaKeyPush key; unsigned heads, target; };
+extern "C" __global__ void qwen4_qsa_early_norm(float* q, const float* q_norm, const float* inv_freq, const float* k, half* raw,
+                                                half* pooled, const float* k_norm, unsigned* chain, QsaEarlyNormPush pc) {
+    zinc_chain_wait(chain, pc.target);
+    k = zinc_after_wait(k);
+    const unsigned b = blockIdx.x, qn = pc.heads * pc.key.T;
+    if (b < qn) {
+        const QsaQPush qp = {pc.key.dim, pc.key.base, pc.key.rope_half, pc.key.eps};
+        zinc_qsa_q_head(zinc_after_wait(q) + (size_t)b * qp.dim, q_norm, inv_freq, qp.base + b / pc.heads, qp);
+    } else if (b - qn < pc.key.T) {
+        zinc_qsa_store_key(k, raw, b - qn, pc.key);
+    } else {
+        zinc_qsa_pool_block<true>(raw, pooled, k_norm, inv_freq, pc.key.g0 + (b - qn - pc.key.T), pc.key, k);
+    }
+    zinc_chain_signal(chain);
+}
+
+// cand: for each layer, the n_top-th highest scores of the tokens of its last
+// launch (4 words); then for each of up to 4 tokens, 4 * `words` words: for
+// every block how many of zinc_qsa_levels bounds its score reaches, a number
+// of 4 bits, the 32 blocks of a warp's bit i together in word i. The bounds
+// are multiples, 1.6 to 0.51, of the least of the last launch's: a token's own
+// is nearly always among them, and the highest one that n_top blocks reach
+// leaves about twice as many. Bounds that all miss only cost time
+// (qwen4_qsa_early_pick).
+constexpr unsigned zinc_qsa_cand_bits = 4u * 64u, zinc_qsa_levels = 8u;
+
+// Every token of the launch in every lane, over any number of workgroups:
+// grid = groups, block = 256. A lane takes every (groups * 256)th block, so a
+// long context's scoring leaves room for the projections, and a warp 32 blocks
+// in a row, four words of cand. words = 0: none.
+struct QsaEarlyScorePush { QsaScoreLanesPush p; unsigned target, words, layer; };
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_early_score(const float* q, const half* pooled, float* scores, unsigned* cand,
+                                                                        unsigned* chain, QsaEarlyScorePush ps) {
+    zinc_chain_wait(chain, ps.target);
+    const QsaScoreLanesPush& pc = ps.p;
+    const unsigned qn = pc.heads * 128u;
+    const ZincQsaQ qs = (ZincQsaQ)(zinc_after_wait(q) + (size_t)pc.t0 * qn);
+    const uint4* keys = (const uint4*)zinc_after_wait(pooled);
+    const float4 last = *(const float4*)(zinc_after_wait(cand) + 4u * ps.layer);
+    float bound[zinc_qsa_levels]; // the highest first
+    bound[0] = 1.6f * __uint_as_float(zinc_shfl_uniform(__float_as_uint(fminf(fminf(last.x, last.y), fminf(last.z, last.w))), 0u));
+    #pragma unroll
+    for (unsigned k = 1; k < zinc_qsa_levels; ++k) bound[k] = 0.85f * bound[k - 1u];
+    const unsigned nv_last = (pc.base + pc.t0 + pc.rows) / pc.kpool;
+    for (unsigned g = blockIdx.x * 256u + threadIdx.x; (g & ~31u) < nv_last; g += gridDim.x * 256u) {
+        uint4 kw[16];
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) kw[i] = keys[(size_t)min(g, nv_last - 1u) * 16u + i];
+        for (unsigned tl = 0; tl < pc.rows; ++tl) {
+            const unsigned nv = (pc.base + pc.t0 + tl + 1u) / pc.kpool;
+            float s[4][6];
+            ZincQsaLanesLeaf<0>::run(s, qs + tl * qn, kw, pc.heads);
+            float sum = 0.0f;
+            #pragma unroll
+            for (int h = 0; h < 4; ++h)
+                if (h < (int)pc.heads) sum += fmaxf(s[h][5], 0.0f);
+            sum *= pc.scale;
+            if (g < nv) scores[(size_t)tl * pc.stride + g] = sum;
+            if (ps.words != 0u) {
+                unsigned m[zinc_qsa_levels]; // each within the next
+                #pragma unroll
+                for (unsigned k = 0; k < zinc_qsa_levels; ++k) m[k] = zinc_ballot32(g < nv && sum >= bound[k]);
+                const uint4 reached = make_uint4((m[7] & ~m[6]) | (m[5] & ~m[4]) | (m[3] & ~m[2]) | (m[1] & ~m[0]),
+                                                 (m[6] & ~m[4]) | (m[2] & ~m[0]), m[4] & ~m[0], m[0]);
+                if ((threadIdx.x & 31u) == 0u) ((uint4*)(cand + zinc_qsa_cand_bits))[tl * ps.words + (g >> 5)] = reached;
+            }
+        }
+    }
+    zinc_chain_signal(chain);
+}
+
+// Token t0 + blockIdx.x's key list as qwen4_qsa_select writes it (no mask),
+// and its n_top-th highest score into cand. The n_top highest scores are among
+// those that reach any bound, if at least n_top do. With up to
+// zinc_qsa_pick_max blocks every one is taken; beyond, those that reach the
+// highest bound that n_top of them do (cand).
+// Either way each thread then holds its candidates in registers, in block
+// order over the threads, and a radix select over the range they span needs no
+// more loads. Too few or too many of them: the whole of qwen4_qsa_select.
+// grid = tokens, block = 256, kpool = 4, blocks <= 8192 words' bits.
+constexpr unsigned zinc_qsa_pick_max = 4096u, zinc_qsa_pick_each = zinc_qsa_pick_max / 256u;
+struct QsaEarlyPickPush { QsaSelectPush p; unsigned target, layer; };
+// The least and the greatest value over the block: every thread's lo and hi.
+__device__ __forceinline__ void zinc_qsa_range(unsigned& lo, unsigned& hi, unsigned* buf) {
+    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    #pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        lo = min(lo, zinc_shfl_xor(lo, o));
+        hi = max(hi, zinc_shfl_xor(hi, o));
+    }
+    if (lane == 0u) { buf[warp] = lo; buf[8u + warp] = hi; }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned w = 0u; w < 8u; ++w) { lo = min(lo, buf[w]); hi = max(hi, buf[8u + w]); }
+    __syncthreads();
+}
+// Which of 32 blocks reach `level` or more bounds: their numbers' bits less
+// the level's, carried up from the lowest.
+__device__ __forceinline__ unsigned zinc_qsa_reach(const uint4& bits, const unsigned level) {
+    const unsigned b[4] = {bits.x, bits.y, bits.z, bits.w};
+    unsigned reach = 0xFFFFFFFFu;
+    #pragma unroll
+    for (unsigned i = 0u; i < 4u; ++i) reach = ((level >> i) & 1u) != 0u ? b[i] & reach : b[i] | reach;
+    return reach;
+}
+extern "C" __global__ __launch_bounds__(256) void qwen4_qsa_early_pick(const float* scores, unsigned* cand, unsigned* list, unsigned* chain,
+                                                                       QsaEarlyPickPush ps) {
+    __shared__ unsigned lds[zinc_qsa_pick_max], buf[16];
+    __shared__ unsigned s_bucket, s_need;
+    zinc_chain_wait(chain, ps.target);
+    const QsaSelectPush& pc = ps.p;
+    const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    const unsigned tl = blockIdx.x, position = pc.base + pc.t0 + tl, nv = (position + 1u) / 4u;
+    const float* row = zinc_after_wait(scores) + (size_t)tl * pc.stride;
+    list += (size_t)(pc.t0 + tl) * pc.list_stride;
+    // n candidates; candidate i is block i, or lds[i].
+    const bool marked = nv > zinc_qsa_pick_max;
+    unsigned n = nv;
+    if (marked) {
+        const uint4* bits = (const uint4*)(zinc_after_wait(cand) + zinc_qsa_cand_bits) + (size_t)tl * pc.words;
+        const unsigned nw = (nv + 31u) >> 5, per = (nw + 255u) >> 8, w0 = min(nw, tid * per), wn = min(nw, w0 + per) - w0;
+        constexpr unsigned at_once = 16u;
+        unsigned c[zinc_qsa_levels]; // the blocks that reach level 8 - k, in this thread's words
+        #pragma unroll
+        for (unsigned k = 0u; k < zinc_qsa_levels; ++k) c[k] = 0u;
+        for (unsigned o = 0u; o < per; o += at_once) {
+            uint4 b[at_once];
+            #pragma unroll
+            for (unsigned i = 0u; i < at_once; ++i) b[i] = o + i < wn ? bits[w0 + o + i] : make_uint4(0u, 0u, 0u, 0u);
+            #pragma unroll
+            for (unsigned i = 0u; i < at_once; ++i)
+                #pragma unroll
+                for (unsigned k = 0u; k < zinc_qsa_levels; ++k) c[k] += (unsigned)__popc(zinc_qsa_reach(b[i], zinc_qsa_levels - k));
+        }
+        // The block's counts, two a word: a warp's are at most 2^15.
+        #pragma unroll
+        for (unsigned j = 0u; j < zinc_qsa_levels / 2u; ++j) {
+            unsigned two = c[2u * j] | c[2u * j + 1u] << 16;
+            #pragma unroll
+            for (int d = 1; d < 32; d <<= 1) two += zinc_shfl_xor(two, d);
+            if (lane == 0u) lds[j * 8u + warp] = two;
+        }
+        __syncthreads();
+        unsigned level = 0u, mine = 0u;
+        n = 0u;
+        #pragma unroll
+        for (unsigned k = 0u; k < zinc_qsa_levels; ++k) {
+            unsigned sum = 0u;
+            #pragma unroll
+            for (unsigned w = 0u; w < 8u; ++w) sum += (lds[(k / 2u) * 8u + w] >> (16u * (k & 1u))) & 0xFFFFu;
+            if (level == 0u && sum >= pc.n_top) { level = zinc_qsa_levels - k; n = sum; mine = c[k]; }
+        }
+        level = zinc_shfl_uniform(level, 0u);
+        __syncthreads();
+        if (n >= pc.n_top && n <= zinc_qsa_pick_max) {
+            unsigned at = zinc_qsa_scan(mine, buf, n);
+            for (unsigned o = 0u; o < per; o += at_once) {
+                uint4 b[at_once];
+                #pragma unroll
+                for (unsigned i = 0u; i < at_once; ++i) b[i] = o + i < wn ? bits[w0 + o + i] : make_uint4(0u, 0u, 0u, 0u);
+                #pragma unroll
+                for (unsigned i = 0u; i < at_once; ++i)
+                    if (o + i < wn)
+                        for (unsigned m = zinc_qsa_reach(b[i], level); m != 0u; m &= m - 1u) lds[at++] = (w0 + o + i) * 32u + (unsigned)__ffs((int)m) - 1u;
+            }
+            __syncthreads();
+        }
+    }
+    unsigned thr;
+    if (n < pc.n_top || n > zinc_qsa_pick_max) {
+        thr = zinc_qsa_select_row(row, nullptr, list, position, pc);
+    } else {
+        unsigned g[zinc_qsa_pick_each], u[zinc_qsa_pick_each], lo = 0xFFFFFFFFu, hi = 0u;
+        #pragma unroll
+        for (unsigned k = 0u; k < zinc_qsa_pick_each; ++k) {
+            const unsigned i = k * 256u + tid;
+            g[k] = i < n ? (marked ? lds[i] : i) : 0u;
+        }
+        #pragma unroll
+        for (unsigned k = 0u; k < zinc_qsa_pick_each; ++k) u[k] = k * 256u + tid < n ? __float_as_uint(row[g[k]]) : 0u;
+        #pragma unroll
+        for (unsigned k = 0u; k < zinc_qsa_pick_each; ++k)
+            if (k * 256u + tid < n) { lo = min(lo, u[k]); hi = max(hi, u[k]); }
+        zinc_qsa_range(lo, hi, buf);
+        // Scores are >= 0: their bits order like the values. Each round counts
+        // the values from lo to hi in 2,048 bins and keeps the bin of the
+        // need-th highest, until it holds one value.
+        unsigned need = pc.n_top;
+        while (lo != hi) {
+            const unsigned span = hi - lo, shift = span < 2048u ? 0u : 21u - (unsigned)__clz((int)span);
+            #pragma unroll
+            for (unsigned i = 0u; i < 8u; ++i) lds[i * 256u + tid] = 0u;
+            __syncthreads();
+            #pragma unroll
+            for (unsigned k = 0u; k < zinc_qsa_pick_each; ++k)
+                if (k * 256u + tid < n && u[k] - lo <= span) atomicAdd(&lds[(u[k] - lo) >> shift], 1u);
+            __syncthreads();
+            zinc_qsa_find_bucket(lds, 2048u, need, buf, &s_bucket, &s_need);
+            const unsigned first = lo + (s_bucket << shift);
+            need = s_need;
+            lo = 0xFFFFFFFFu;
+            hi = 0u;
+            #pragma unroll
+            for (unsigned k = 0u; k < zinc_qsa_pick_each; ++k)
+                if (k * 256u + tid < n && u[k] - first < (1u << shift)) { lo = min(lo, u[k]); hi = max(hi, u[k]); }
+            zinc_qsa_range(lo, hi, buf);
+        }
+        thr = lo;
+        // The candidates above it and the first `need` of those at it, a word
+        // a warp and k, in block order.
+        unsigned* const s_sel = lds;
+        unsigned* const s_at = lds + 8u * zinc_qsa_pick_each;
+        #pragma unroll
+        for (unsigned k = 0u; k < zinc_qsa_pick_each; ++k) {
+            const bool in = k * 256u + tid < n;
+            const unsigned gt = zinc_ballot32(in && u[k] > thr), eq = zinc_ballot32(in && u[k] == thr);
+            if (lane == 0u) { s_sel[k * 8u + warp] = gt; s_at[k * 8u + warp] = eq; }
+        }
+        __syncthreads();
+        const bool owner = tid < 8u * zinc_qsa_pick_each;
+        unsigned sel = owner ? s_sel[tid] : 0u, eq = owner ? s_at[tid] : 0u, total;
+        for (unsigned rank = zinc_qsa_scan((unsigned)__popc(eq), buf, total); eq != 0u && rank < need; ++rank) {
+            sel |= eq & (0u - eq);
+            eq &= eq - 1u;
+        }
+        const unsigned at = zinc_qsa_scan((unsigned)__popc(sel), buf, total);
+        if (owner) { s_sel[tid] = sel; s_at[tid] = at; }
+        __syncthreads();
+        #pragma unroll
+        for (unsigned k = 0u; k < zinc_qsa_pick_each; ++k) {
+            const unsigned m = s_sel[k * 8u + warp];
+            if ((m >> lane) & 1u) {
+                unsigned* const out = list + 1u + 4u * (s_at[k * 8u + warp] + (unsigned)__popc(m & ((1u << lane) - 1u)));
+                #pragma unroll
+                for (unsigned j = 0u; j < 4u; ++j) out[j] = g[k] * 4u + j;
+            }
+        }
+        if (tid == 0u) {
+            unsigned len = pc.n_top * 4u;
+            for (unsigned key = nv * 4u; key <= position; ++key) list[++len] = key;
+            list[0] = len;
+        }
+    }
+    // Rows the next launch has and this one does not count for nothing.
+    if (tid == 0u) {
+        cand[4u * ps.layer + tl] = thr;
+        if (tl == 0u) for (unsigned r = gridDim.x; r < 4u; ++r) cand[4u * ps.layer + r] = 0x7F800000u;
+    }
+}
+#elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
+extern "C" __global__ void qwen4_qsa_early_proj() {}
+extern "C" __global__ void qwen4_qsa_early_norm() {}
+extern "C" __global__ void qwen4_qsa_early_score() {}
+extern "C" __global__ void qwen4_qsa_early_pick() {}
+#endif
 
 // ---- A prefill chunk's selection without its scores in memory ----------------
 // qwen4_qsa_score_wmma and qwen4_qsa_select write a score for every (token,

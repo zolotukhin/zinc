@@ -95,6 +95,26 @@ const QsaStagePush = extern struct { blocks: u32, kv_heads: u32 };
 const QsaSelectPush = extern struct { t0: u32, base: u32, kpool: u32, n_top: u32, stride: u32, words: u32, with_list: u32, list_stride: u32 };
 const QkvSelectPush = extern struct { K: u32, rows: [3]u32, select: u32, sel: QsaSelectPush };
 const QsaSelectSplitPush = extern struct { t0: u32, base: u32, kpool: u32, n_top: u32, words: u32, list_stride: u32, slice_words: u32, ws_stride: u32, stride: u32, pass: u32 };
+/// Byte-match kernels.cu's push structs of the qwen4_qsa_early_* kernels.
+const QsaEarlyProjPush = extern struct { rows_k: u32, rows_q: u32, T: u32, target: u32 };
+const QsaEarlyNormPush = extern struct { key: QsaKeyPush, heads: u32, target: u32 };
+const QsaEarlyScorePush = extern struct { p: QsaScoreLanesPush, target: u32, words: u32, layer: u32 };
+const QsaEarlyPickPush = extern struct { p: QsaSelectPush, target: u32, layer: u32 };
+/// The most tokens whose indexer launches early (State.qsaDispatchEarly): a
+/// verify's rows at the default draft counts.
+pub const qsa_early_rows: u32 = 4;
+/// The most workgroups that score for them. A longer context gives a lane
+/// several blocks, so that the projections beside them find room.
+const qsa_early_score_groups: u32 = 96;
+/// Rows with more blocks than this have the ones to pick from marked while
+/// they are scored (kernels.cu's zinc_qsa_pick_max): 4 bits a block
+/// (`qsa_cand_word_bits` words for each of at most `qsa_cand_max_words` words
+/// of 32 blocks), behind the thresholds of `qsa_cand_layers` layers
+/// (zinc_qsa_cand_bits words).
+const qsa_pick_max: u32 = 4096;
+const qsa_cand_max_words: u32 = 8192;
+const qsa_cand_word_bits: u32 = 4;
+const qsa_cand_layers: u32 = 64;
 
 /// The rows of a Qwen4 multi-slot decode pass that one launch takes (kernels.cu's
 /// ZincSlotRows): entry i is pass row `row[i]`, of slot `slot[i]`, at `pos[i]`.
@@ -296,6 +316,11 @@ const Pipes = struct {
     qsa_select: CudaPipeline,
     qsa_select_hist: CudaPipeline,
     qsa_select_mask: CudaPipeline,
+    // The indexer of a decode token or a short verify, beside its Q, K and V projections (qsaDispatchEarly).
+    qsa_early_proj: CudaPipeline,
+    qsa_early_norm: CudaPipeline,
+    qsa_early_score: CudaPipeline,
+    qsa_early_pick: CudaPipeline,
     /// qsa_store, _pool, _q, _score and _select for the rows of a slot pass.
     qsa_store_rows: CudaPipeline,
     qsa_pool_rows: CudaPipeline,
@@ -411,6 +436,11 @@ pub const Qsa = struct {
     /// `listStride()` words each: their count, then their cache positions in
     /// order.
     list: CudaBuffer,
+    /// For the early indexer (kernels.cu's qwen4_qsa_early_score and _pick):
+    /// each layer's last thresholds, then which blocks reach which guesses of
+    /// the next, for up to `qsa_early_rows` tokens. Zeros to start with: the
+    /// first guesses take every block. ROCm only.
+    cand: CudaBuffer = no_buffer,
     /// Workspace of the split selection (qwen4_qsa_select_hist and _mask),
     /// `ws_stride` words per list row, zeroed once: each call leaves it ready
     /// for the next. Not made (ws_stride 0) when a row has more mask words
@@ -764,6 +794,10 @@ pub const State = struct {
             .qsa_select = try guard.createPipeline(src, "qwen4_qsa_select"),
             .qsa_select_hist = try guard.createPipeline(src, "qwen4_qsa_select_hist"),
             .qsa_select_mask = try guard.createPipeline(src, "qwen4_qsa_select_mask"),
+            .qsa_early_proj = try guard.createPipeline(src, "qwen4_qsa_early_proj"),
+            .qsa_early_norm = try guard.createPipeline(src, "qwen4_qsa_early_norm"),
+            .qsa_early_score = try guard.createPipeline(src, "qwen4_qsa_early_score"),
+            .qsa_early_pick = try guard.createPipeline(src, "qwen4_qsa_early_pick"),
             .qsa_store_rows = try guard.createPipeline(src, "qwen4_qsa_store_keys_rows"),
             .qsa_pool_rows = try guard.createPipeline(src, "qwen4_qsa_pool_rows"),
             .qsa_q_rows = try guard.createPipeline(src, "qwen4_qsa_q_rows"),
@@ -967,8 +1001,17 @@ pub const State = struct {
             buffer.upload(guard.ctx, &ws, std.mem.sliceAsBytes(zeros));
             log.info("QSA: decode and verify rows of {d} or more blocks ({d} tokens) split their selection over workgroups", .{ split_min_blocks, @as(u64, split_min_blocks) * kpool });
         }
+        var cand: CudaBuffer = no_buffer;
+        if (is_rocm and kpool == 4 and words <= qsa_cand_max_words) {
+            const zeros = try allocator.alloc(u32, 4 * qsa_cand_layers + @as(usize, qsa_early_rows) * qsa_cand_word_bits * words);
+            defer allocator.free(zeros);
+            @memset(zeros, 0);
+            cand = try guard.createBuffer(zeros.len * @sizeOf(u32));
+            buffer.upload(guard.ctx, &cand, std.mem.sliceAsBytes(zeros));
+        }
         return .{
             .direct = direct,
+            .cand = cand,
             .ws = ws,
             .ws_stride = ws_stride,
             .split_min_blocks = split_min_blocks,
@@ -1057,7 +1100,8 @@ pub const State = struct {
     /// blocks they complete, and, for tokens that select, score the blocks.
     /// Prefill marks the selected blocks of token t in `qsa.mask` row t; decode
     /// and verifies (`T` <= list_rows) also write each token's key list to
-    /// `qsa.list`.
+    /// `qsa.list`. With `keys_only` it stops after the pooled blocks, for a
+    /// pass that only fills the caches.
     /// @returns True when some token selects, so attention must honor the selection.
     /// Whether qsaDispatch runs a decode token's indexer prologue fused:
     /// one token past the indexer budget, with both projections BF16 (the
@@ -1068,8 +1112,72 @@ pub const State = struct {
             ql.k_proj.info.type_ == .bf16 and ql.q_proj.info.type_ == .bf16;
     }
 
-    pub fn qsaDispatch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, T: u32, base: u32, inv_freq: *const CudaBuffer, rope_dim: u32) bool {
-        return self.qsaRecord(fwd, cmd, L, x, T, base, inv_freq, rope_dim, null);
+    pub fn qsaDispatch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, T: u32, base: u32, inv_freq: *const CudaBuffer, rope_dim: u32, keys_only: bool) bool {
+        return self.qsaRecord(fwd, cmd, L, x, T, base, inv_freq, rope_dim, keys_only, null);
+    }
+
+    /// qsaDispatch for a decode token or a short verify, recorded before the
+    /// Q, K and V projections of the same `x` and launched beside them
+    /// (kernels.cu's qwen4_qsa_early_*). Each launch waits for the blocks of
+    /// the one before it, the first for the mixer launch that wrote `x` if
+    /// that counts its blocks done (chainLiveNext) and else in order; the
+    /// record left in chain_live lets the projections start beside them all
+    /// (multi4Dispatch, multi4BtokDispatch). The attention's next launch in
+    /// order waits for everything. The words are those of qsaDispatch's
+    /// launches, but for `qsa.mask`, which these do not write: at so few rows
+    /// attention reads the key lists only.
+    /// @returns What qsaDispatch would, or null, recording nothing, for a
+    /// token count, position or shapes these kernels do not take.
+    pub fn qsaDispatchEarly(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, T: u32, base: u32, inv_freq: *const CudaBuffer, rope_dim: u32, keys_only: bool) ?bool {
+        if (comptime !is_rocm) return null;
+        const qsa = if (self.qsa) |*q| q else return null;
+        const ql = if (qsa.layers[L]) |*l| l else return null;
+        if (!fwd.earlyIndexer(T) or T > qsa_early_rows or T > qsa.cap or T > qsa.score_rows or qsa.cand.handle == null or L >= qsa_cand_layers) return null;
+        if (self.n != 2048 or qsa.dim != 128 or qsa.heads > 4 or ql.k_proj.info.type_ != .bf16 or ql.q_proj.info.type_ != .bf16) return null;
+        const block = [3]u32{ 256, 1, 1 };
+        const first = qsa.firstSparse();
+        const selects = !keys_only and base + T > first;
+        const heads: u32 = if (selects) qsa.heads else 0;
+        const chain = &fwd.chain_buf;
+
+        const live: ?u32 = fwd.chainLiveNext(x);
+        const x_target = live orelse fwd.chain_total;
+        const pp = QsaEarlyProjPush{ .rows_k = qsa.dim, .rows_q = heads * qsa.dim, .T = T, .target = x_target };
+        const proj_blocks = (pp.rows_k + pp.rows_q) / 4;
+        const proj_bufs = [_]*const CudaBuffer{ &ql.k_proj.gpu_buffer, &ql.q_proj.gpu_buffer, x, &qsa.k, &qsa.q, chain };
+        if (live != null) {
+            cmd.dispatchUnordered(&self.pipes.qsa_early_proj, .{ proj_blocks, 1, 1 }, block, &proj_bufs, &pp, @sizeOf(QsaEarlyProjPush), 0);
+        } else {
+            cmd.dispatch(&self.pipes.qsa_early_proj, .{ proj_blocks, 1, 1 }, block, &proj_bufs, &pp, @sizeOf(QsaEarlyProjPush), 0);
+        }
+
+        const g0 = base / qsa.kpool;
+        const np = QsaEarlyNormPush{
+            .key = .{ .dim = qsa.dim, .base = base, .T = T, .g0 = g0, .kpool = qsa.kpool, .rope_half = @min(rope_dim, qsa.dim) / 2, .eps = self.eps, .ring = qsa.ring },
+            .heads = heads,
+            .target = fwd.chainTarget(proj_blocks),
+        };
+        const norm_blocks = (heads + 1) * T + (base + T) / qsa.kpool - g0;
+        cmd.dispatchUnordered(&self.pipes.qsa_early_norm, .{ norm_blocks, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ &qsa.q, &ql.q_norm.gpu_buffer, inv_freq, &qsa.k, &ql.raw, &ql.pooled, &ql.k_norm.gpu_buffer, chain }, &np, @sizeOf(QsaEarlyNormPush), 0);
+        const done = fwd.chainTarget(norm_blocks);
+
+        if (selects) {
+            const t0: u32 = if (base >= first) 0 else first - base;
+            const rows = T - t0;
+            const blocks = (base + T) / qsa.kpool;
+            const groups = @min(ceilDiv(blocks, 256), qsa_early_score_groups);
+            const sp = QsaEarlyScorePush{
+                .p = .{ .t0 = t0, .base = base, .heads = qsa.heads, .stride = qsa.max_blocks, .kpool = qsa.kpool, .n_top = qsa.n_top, .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(qsa.dim))), .rows = rows },
+                .target = done,
+                .words = if (blocks > qsa_pick_max) qsa.words else 0,
+                .layer = L,
+            };
+            cmd.dispatchUnordered(&self.pipes.qsa_early_score, .{ groups, 1, 1 }, block, &.{ &qsa.q, &ql.pooled, &qsa.scores, &qsa.cand, chain }, &sp, @sizeOf(QsaEarlyScorePush), 0);
+            const ep = QsaEarlyPickPush{ .p = selectPush(qsa, t0, base, T), .target = fwd.chainTarget(groups), .layer = L };
+            cmd.dispatchUnordered(&self.pipes.qsa_early_pick, .{ rows, 1, 1 }, block, &.{ &qsa.scores, &qsa.cand, &qsa.list, chain }, &ep, @sizeOf(QsaEarlyPickPush), 0);
+        }
+        fwd.chain_live = .{ .cmd = @ptrCast(cmd.handle), .count = cmd.dispatch_count, .out = x, .seq = command.dispatch_seq, .target = x_target };
+        return selects;
     }
 
     /// Whether decode runs the selection of the token at `pos` of layer `L`
@@ -1086,7 +1194,7 @@ pub const State = struct {
     /// selects nothing, or splits its selection, gets everything here.
     pub fn qsaDispatchScores(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, pos: u32, inv_freq: *const CudaBuffer, rope_dim: u32) struct { qsa: bool, deferred: bool } {
         var deferred = false;
-        const qsa = self.qsaRecord(fwd, cmd, L, x, 1, pos, inv_freq, rope_dim, &deferred);
+        const qsa = self.qsaRecord(fwd, cmd, L, x, 1, pos, inv_freq, rope_dim, false, &deferred);
         return .{ .qsa = qsa, .deferred = deferred };
     }
 
@@ -1107,7 +1215,7 @@ pub const State = struct {
 
     /// qsaDispatch; with `deferred`, a single token whose selection takes one
     /// workgroup gets none (qkvSelectDispatch runs it), and `deferred` is set.
-    fn qsaRecord(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, T: u32, base: u32, inv_freq: *const CudaBuffer, rope_dim: u32, deferred: ?*bool) bool {
+    fn qsaRecord(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, T: u32, base: u32, inv_freq: *const CudaBuffer, rope_dim: u32, keys_only: bool, deferred: ?*bool) bool {
         const qsa = if (self.qsa) |*q| q else return false;
         const ql = if (qsa.layers[L]) |*l| l else return false;
         std.debug.assert(T <= qsa.cap);
@@ -1116,7 +1224,7 @@ pub const State = struct {
         const qp = QsaQPush{ .dim = qsa.dim, .base = base, .rope_half = rope_half, .eps = self.eps };
         const completed = (base + T) / qsa.kpool - kp.g0;
         const first = qsa.firstSparse();
-        if (self.fusedPrologue(ql, T, base)) {
+        if (!keys_only and self.fusedPrologue(ql, T, base)) {
             // Decode past the budget: the K and Q projections in one launch
             // (each matrix's dmmv_bf16 rows, as projDispatch launches them
             // for one token), then the key's store beside the query heads'
@@ -1132,7 +1240,7 @@ pub const State = struct {
             cmd.dispatch(&self.pipes.qsa_store, .{ T, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ &qsa.k, &ql.raw }, &kp, @sizeOf(QsaKeyPush), 0);
             if (completed > 0)
                 cmd.dispatch(&self.pipes.qsa_pool, .{ completed, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ &ql.raw, &ql.pooled, &ql.k_norm.gpu_buffer, inv_freq }, &kp, @sizeOf(QsaKeyPush), 0);
-            if (base + T <= first) return false;
+            if (keys_only or base + T <= first) return false;
             fwd.projDispatch(cmd, ql.q_proj, x, &qsa.q, qsa.heads * qsa.dim, self.n, T);
             cmd.dispatch(&self.pipes.qsa_q, .{ qsa.heads, T, 1 }, .{ qsa.dim, 1, 1 }, &.{ &qsa.q, &ql.q_norm.gpu_buffer, inv_freq }, &qp, @sizeOf(QsaQPush), 0);
         }
@@ -1461,6 +1569,7 @@ pub const State = struct {
             buffer.freeBuffer(&qsa.stage_k);
             buffer.freeBuffer(&qsa.stage_v);
             buffer.freeBuffer(&qsa.list);
+            buffer.freeBuffer(&qsa.cand);
             buffer.freeBuffer(&qsa.ws);
             allocator.free(qsa.layers);
         }
