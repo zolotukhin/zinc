@@ -1,10 +1,15 @@
 //! Kernel source shared by accelerator forwards because the context caches one module.
 //! @section CUDA Runtime
 //!
-//! The HIP compiler resolves both the common kernels and Inkling's text
-//! kernels from this module, including after a server model switch.
+//! The HIP compiler resolves the common kernels, Inkling's text kernels and
+//! Qwen4's kernels for a few rows from this module, including after a server
+//! model switch.
 const std = @import("std");
 const is_rocm = std.mem.eql(u8, @import("build_options").backend, "rocm");
 
-pub const source = @embedFile("../shaders/cuda/kernels.cu") ++
-    if (is_rocm) "\n" ++ @embedFile("../shaders/cuda/inkling.cu") ++ "\n" ++ @embedFile("../shaders/cuda/inkling_dspark.cu") else "";
+/// Files that only the ROCm module has.
+const rocm_only = "\n" ++ @embedFile("../shaders/cuda/inkling.cu") ++
+    "\n" ++ @embedFile("../shaders/cuda/inkling_dspark.cu") ++
+    "\n" ++ @embedFile("../shaders/cuda/qwen4_rows.cu");
+
+pub const source = @embedFile("../shaders/cuda/kernels.cu") ++ if (is_rocm) rocm_only else "";

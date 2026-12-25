@@ -4497,8 +4497,9 @@ extern "C" __global__ __launch_bounds__(512) void ssm_decode_fused_pp_replay(
 // ssm_decode_fused_pp_replay (n_replay 0: ssm_decode_fused_pp) launched early
 // beside the verify's input projections, whose blocks count themselves done:
 // each block loads its state and replays the rejection while they run, then
-// waits for `target` of them. Its state stores are non-temporal
-// (ssm_decode_fused_nt). The same values.
+// waits for `target` of them. Each counts itself done for the output projection
+// beside it. Its state stores are non-temporal (ssm_decode_fused_nt). The same
+// values.
 #if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
 struct SsmPpWaitPush { SsmDecodeFusedPush base; unsigned n_replay, target; };
 extern "C" __global__ __launch_bounds__(512) void ssm_decode_fused_pp_wait(
@@ -4510,9 +4511,9 @@ extern "C" __global__ __launch_bounds__(512) void ssm_decode_fused_pp_wait(
     unsigned* chain, SsmPpWaitPush pc)
 {
     float* const conv_hist[7] = {conv_hist0, conv_hist1, conv_hist2, conv_hist3, conv_hist4, conv_hist5, conv_hist6};
-    ssm_decode_fused_impl<2, true, true, false, true>(current_input, conv_kernel, conv_state, dt_bias, alpha, beta, ssm_a, state, z,
-                                                      norm_weight, out, conv_hist, nullptr, pc.base, state_out, vec, pc.n_replay,
-                                                      chain, pc.target);
+    ssm_decode_fused_impl<2, true, true, true, true>(current_input, conv_kernel, conv_state, dt_bias, alpha, beta, ssm_a, state, z,
+                                                     norm_weight, out, conv_hist, nullptr, pc.base, state_out, vec, pc.n_replay,
+                                                     chain, pc.target);
 }
 #elif !defined(ZINC_INTEL) // NVRTC builds a no-argument stub
 extern "C" __global__ void ssm_decode_fused_pp_wait() {}
