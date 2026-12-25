@@ -2,8 +2,8 @@
 //! logits.
 //!
 //! The ROCm Qwen4 head does not read back the whole vocabulary to sample. Its
-//! 4-bit pre-pass bounds every row's logit, the GPU rescores exactly the rows
-//! that can matter, and then lists the rows `listRanks` describes (see
+//! pre-pass bounds every row's logit, the GPU rescores exactly the rows that
+//! can matter, and then lists the rows `listRanks` describes (see
 //! `lmq4_sample_*` in kernels.cu): the exact top `top_k` within
 //! `margin(temperature)` of the best. A row left out is either outside the
 //! top `top_k`, which the sampler drops anyway, or less likely than the best
@@ -438,7 +438,7 @@ test "a threshold from the exact logits of the best rows by score lists what the
     const V = 4096;
     const group = 256;
     const J = 4;
-    const extra = 32; // ZINC_LMQ4_TOP_EXTRA
+    const extra = 64; // ZINC_LMQ4_TOP_EXTRA
     var prng = std.Random.DefaultPrng.init(2026);
     const r = prng.random();
     var logits: [V]f32 = undefined;

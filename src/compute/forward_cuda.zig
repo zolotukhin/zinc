@@ -479,6 +479,36 @@ const LmQ4 = struct {
     }
 };
 const lmq4_max_t: u32 = 8;
+/// Byte-match LmQ2Push in kernels.cu; `rows` is the copy's, `V` or more.
+const LmQ2Push = extern struct { V: u32, T: u32, flags: u32, target: u32 = 0, rows: u32 };
+const lmq2_keep: u32 = 1; // ZINC_LMQ2_KEEP: pass 1 stores the scores beside their bounds
+const lmq2_chain: u32 = 2; // ZINC_LMQ2_CHAIN: the launch counts itself done, or starts early and waits
+/// The most blocks of a pass 2 launch: about as many as the card runs at once.
+const lmq2_pass2_max_blocks: u32 = 256;
+
+/// The same head through a 2-bit copy (lmq2_* in kernels.cu), which reads
+/// under half the 4-bit one's bytes for a token. The 4-bit copy's error bound
+/// always holds, this one but for a chance of 6e-16 a token.
+const LmQ2 = struct {
+    codes: CudaBuffer, // [ceil(vocab / 32)] groups of 32 rows: scales, norms and 2-bit codes
+    fine: CudaBuffer, // two more bits a weight, for the rows the first two leave in reach
+    input: CudaBuffer, // [lmq4_max_t] the rows of x in 8 bits, with their block sums
+    est: CudaBuffer, // [lmq4_max_t][vocab] f32 scores without their bound, for sampling
+    thr: CudaBuffer, // [lmq4_max_t][4] f32: threshold logit
+    keys: CudaBuffer, // [lmq4_max_t] u64
+    done: CudaBuffer, // two u32: blocks of pass 1 and of pass 2 that are done
+
+    // Sizes in kernels.cu: ZINC_LMQ2_GROUP words a group, a row's second
+    // layer (32 blocks of a uint4 and a byte), and LmQ2Input.
+    const n_embd = 2048;
+    const group_bytes = (64 + 4 * 32 * 4 + 32 * 32 * 4) * 4;
+    const fine_bytes = 32 * 16 + 32;
+    const input_bytes = n_embd + 32 * 16 + 64;
+
+    fn deinit(self: *LmQ2) void {
+        inline for (.{ &self.codes, &self.fine, &self.input, &self.est, &self.thr, &self.keys, &self.done }) |b| buffer.freeBuffer(b);
+    }
+};
 /// Rows lmq4_sample_top keeps per 256-row group (ZINC_LMQ4_TOP_J in kernels.cu).
 const lmq4_top_j: u32 = 4;
 const LmQ4SamplePush = extern struct { V: u32, K: u32, T: u32, k: u32, cap: u32, margin: f32, anchor: u32 };
@@ -497,7 +527,7 @@ const LmQ4SampleRowsPush = extern struct {
 /// (k <= 128 plus the tokens a repetition penalty has seen), and ties.
 const lmq4_sample_cap: u32 = 2048;
 
-/// Sampling through the 4-bit head (lmq4_sample_* in kernels.cu): candidate
+/// Sampling through the head's copy (lmq4_sample_* in kernels.cu): candidate
 /// lists for up to one verify's rows, and their pinned host copies. Built on
 /// the first sampled request.
 const LmQ4Sample = struct {
@@ -855,6 +885,12 @@ const Pipelines = struct {
     lmq4_sample_tau_top_rows: CudaPipeline, // slot pass sampling: tau_top with each row's settings
     lmq4_sample_select_tau: CudaPipeline, // sampling: select among the rescored rows at or above tau
     lmq4_sample_select_tau_rows: CudaPipeline, // slot pass sampling: select_tau with each row's settings
+    // The 2-bit copy's; ROCm only.
+    lmq2_quantize: CudaPipeline, // one-time 2-bit copy of a Q8_0 LM head
+    lmq2_input: CudaPipeline, // the head's inputs in 8 bits
+    lmq2_pass1: [5]CudaPipeline, // 2-bit scores and their bounds for 1, 2, 3, 4, <=8 rows
+    lmq2_pass2: CudaPipeline, // exact rescoring of the candidates, and the argmax
+    lmq2_cand: [3]CudaPipeline, // sampling: exact logits of the rows that can matter for 1, <=4, <=8 rows
     embed_q4k: CudaPipeline, // GPU-side Q4_K embedding-row dequant (Effort 25 c5)
     embed_q8_0: CudaPipeline, // GPU-side Q8_0 embedding-row gather (prefill)
     // MoE (qwen2_moe). Compiled unconditionally; only dispatched when n_experts>0.
@@ -2019,6 +2055,8 @@ pub const ForwardCuda = struct {
     use_argmax_v2: bool = false,
     /// The greedy LM head's 4-bit pre-pass (Qwen4), when built.
     lmq4: ?LmQ4 = null,
+    /// Its 2-bit one, built in its place on ROCm. ZINC_LM_Q2=0 builds the other.
+    lmq2: ?LmQ2 = null,
     /// The current request's sampler; null decodes greedily (see setSampler).
     sampler: ?*candidate_sampler.Sampler = null,
     /// With Qwen4's request slots, each slot's request's sampler, by slot
@@ -2028,12 +2066,12 @@ pub const ForwardCuda = struct {
     /// ZINC_SLOT_SAMPLING=0 decodes every slot row greedily, as before.
     /// Read once at init.
     use_slot_sampling: bool = true,
-    /// Slot passes rescore a head row once for all the rows that list it
-    /// (lmq4_sample_cand_rows), with the same logits as lmq4_sample_cand.
+    /// With the 4-bit copy, slot passes rescore a head row once for all the rows that
+    /// list it (lmq4_sample_cand_rows), with the same logits as lmq4_sample_cand.
     /// ZINC_SLOT_SAMPLE_SHARED=0 uses lmq4_sample_cand. Read once at init.
     use_slot_sample_shared: bool = true,
-    /// Sampling thresholds come from the exact logits of the best rows by
-    /// 4-bit score (lmq4_sample_top, _tau_top), not one row per group:
+    /// With the 4-bit copy, sampling thresholds come from the exact logits of the
+    /// best rows by score (lmq4_sample_top, _tau_top), not one row per group:
     /// fewer rows rescored, the same lists. ZINC_SAMPLE_TAU_TOP=0 keeps
     /// lmq4_sample_bound and _tau. Read once at init.
     use_sample_tau_top: bool = true,
@@ -2997,12 +3035,23 @@ pub const ForwardCuda = struct {
             pipes.f32_blas_qk_softmax = try init_guard.createPipeline(src.ptr, "f32_attention_qk_softmax_f16");
             pipes.f32_blas_prepare_kv_vtiles = try init_guard.createPipeline(src.ptr, if (kv_format == .q8) "f32_attention_prepare_kv_f16_q8kv_steps_vtiles" else "f32_attention_prepare_kv_f16_steps_vtiles");
             pipes.f32_blas_qk_softmax_pv = try init_guard.createPipeline(src.ptr, "f32_attention_qk_softmax_pv_f16");
+            pipes.lmq2_quantize = try init_guard.createPipeline(src.ptr, "lmq2_quantize");
+            pipes.lmq2_input = try init_guard.createPipeline(src.ptr, "lmq2_input");
+            inline for (.{ "lmq2_pass1_t1", "lmq2_pass1_t2", "lmq2_pass1_t3", "lmq2_pass1_t4", "lmq2_pass1_t8" }, 0..) |name, i| pipes.lmq2_pass1[i] = try init_guard.createPipeline(src.ptr, name);
+            pipes.lmq2_pass2 = try init_guard.createPipeline(src.ptr, "lmq2_pass2");
+            inline for (.{ "lmq2_cand_t1", "lmq2_cand_t4", "lmq2_cand_t8" }, 0..) |name, i| pipes.lmq2_cand[i] = try init_guard.createPipeline(src.ptr, name);
         } else {
-            // The kernels are gfx12 WMMA, not in the CUDA or Level Zero module.
-            pipes.f32_blas_prepare_kv_steps = .{ .handle = null, .max_threads = 0, .shared_mem = 0 };
-            pipes.f32_blas_qk_softmax = .{ .handle = null, .max_threads = 0, .shared_mem = 0 };
-            pipes.f32_blas_prepare_kv_vtiles = .{ .handle = null, .max_threads = 0, .shared_mem = 0 };
-            pipes.f32_blas_qk_softmax_pv = .{ .handle = null, .max_threads = 0, .shared_mem = 0 };
+            // Kernels for gfx12, not in the CUDA or Level Zero module.
+            const none: CudaPipeline = .{ .handle = null, .max_threads = 0, .shared_mem = 0 };
+            pipes.f32_blas_prepare_kv_steps = none;
+            pipes.f32_blas_qk_softmax = none;
+            pipes.f32_blas_prepare_kv_vtiles = none;
+            pipes.f32_blas_qk_softmax_pv = none;
+            pipes.lmq2_quantize = none;
+            pipes.lmq2_input = none;
+            pipes.lmq2_pass1 = @splat(none);
+            pipes.lmq2_pass2 = none;
+            pipes.lmq2_cand = @splat(none);
         }
         pipes.f32_blas_softmax_qsa = try init_guard.createPipeline(src.ptr, "q8_attention_softmax_f16_qsa");
         pipes.q8_attention_finish = try init_guard.createPipeline(src.ptr, "q8_attention_finish");
@@ -3572,7 +3621,7 @@ pub const ForwardCuda = struct {
         }
 
         init_guard.commit();
-        if (self.q4 != null) self.initLmQ4();
+        if (self.q4 != null) self.initHeadCopy();
         if (self.q4) |*state| state.startPrefault(allocator, model);
         self.checkFusedAttention();
         self.checkGroupedV2();
@@ -3822,12 +3871,12 @@ pub const ForwardCuda = struct {
         // A consumer that waited ~a second for its producer gave up and went on
         // (zinc_chain_wait): a pairing bug, so say so.
         if (self.chain_buf.handle != null and (self.use_early_ssm_out or self.use_hc_down_up or self.use_hc_norm_down_up_tok or self.use_router_gu or
-            self.use_slot_ssm_nt or self.use_slot_early_hc or self.use_slot_early_router or self.use_verify_early_hc or self.use_plain_early_hc or self.use_plain_early_ffn_hc or self.use_early_indexer))
+            self.use_slot_ssm_nt or self.use_slot_early_hc or self.use_slot_early_router or self.use_verify_early_hc or self.use_plain_early_hc or self.use_plain_early_ffn_hc or self.use_early_indexer or self.lmq2 != null))
         {
             var words: [4]u32 = @splat(0);
             buffer.download(self.ctx, &self.chain_buf, std.mem.asBytes(&words));
             if (words[2] != 0) log.warn("a kernel stopped waiting for its producer; ZINC_HC_DOWN_UP=0 ZINC_HC_NORM_DOWN_UP_TOK=0 ZINC_ROUTER_GU=0 ZINC_EARLY_SSM_OUT=0 " ++
-                "ZINC_SLOT_EARLY_SSM=0 ZINC_SLOT_EARLY_SSM_OUT=0 ZINC_SLOT_EARLY_HC=0 ZINC_SLOT_EARLY_ROUTER=0 ZINC_VERIFY_EARLY_HC=0 ZINC_VERIFY_EARLY_SSM=0 ZINC_PLAIN_EARLY_HC=0 ZINC_PLAIN_EARLY_FFN_HC=0 ZINC_QSA_EARLY=0 turn the waits off", .{});
+                "ZINC_SLOT_EARLY_SSM=0 ZINC_SLOT_EARLY_SSM_OUT=0 ZINC_SLOT_EARLY_HC=0 ZINC_SLOT_EARLY_ROUTER=0 ZINC_VERIFY_EARLY_HC=0 ZINC_VERIFY_EARLY_SSM=0 ZINC_PLAIN_EARLY_HC=0 ZINC_PLAIN_EARLY_FFN_HC=0 ZINC_QSA_EARLY=0 ZINC_LM_Q2=0 turn the waits off", .{});
         }
         if (self.q4) |*state| if (state.mixerGaveUp(self.ctx)) log.warn("a prompt mixer stopped waiting for its down projection; ZINC_HC_MIXER=0 turns that launch off", .{});
         // Before the ordinary state is released: it may hold views of slot buffers.
@@ -3845,6 +3894,7 @@ pub const ForwardCuda = struct {
         }
         if (self.paged) |*p| a.free(p.bufs);
         if (self.lmq4) |*lq| lq.deinit();
+        if (self.lmq2) |*lq| lq.deinit();
         if (self.lmq4_sample) |*ls| ls.deinit(a);
         if (self.graph) |g| shim.cuda_graph_free(g);
         buffer.freeBuffer(&self.attn_split);
@@ -4041,9 +4091,9 @@ pub const ForwardCuda = struct {
 
     /// Whether `q4DecodeRows` can reproduce this model's solo decode: it runs
     /// each row's SSM step with decode's fused kernel, which needs ROCm and
-    /// the layout ssmDecodeFusedOk checks, and scores with the 4-bit head.
+    /// the layout ssmDecodeFusedOk checks, and scores with the head's copy.
     fn q4RowsSupported(self: *ForwardCuda) bool {
-        if (self.lmq4 == null) return false;
+        if (!self.hasHeadCopy()) return false;
         for (0..self.d.n_layers) |li| {
             if (self.layer_is_attn[li]) continue;
             if (!self.ssmDecodeFusedOk(self.layer(@intCast(li), "ssm_out.weight").info.type_)) return false;
@@ -4296,8 +4346,8 @@ pub const ForwardCuda = struct {
         }
         var cmd = try command.beginCommand(ctx);
         st.mixDispatch(self, &cmd, sc, B, 0, .head, &b.norm, &b.hidden);
-        self.lmQ4ArgmaxDispatch(&cmd, &b.norm, &s.logits, B, d.vocab, &s.argmax);
-        if (any_sampled) self.lmQ4SampleRowsDispatch(&cmd, &b.norm, &s.logits, samplers[0..B]);
+        self.headArgmaxDispatch(&cmd, &b.norm, &s.logits, B, d.vocab, any_sampled, &s.argmax);
+        if (any_sampled) self.headSampleRowsDispatch(&cmd, &b.norm, &s.logits, samplers[0..B]);
         self.submit(cmd);
         if (self.q4_tok_host.len == 0) self.q4_tok_host = try buffer.allocHost(u32, 2 * q4_max_slots);
         const half = self.q4_tok_half;
@@ -4428,7 +4478,7 @@ pub const ForwardCuda = struct {
         self.submit(cmd);
     }
 
-    /// Log hashes of a decoded row's head input and 4-bit head scores
+    /// Log hashes of a decoded row's head input and pre-pass scores
     /// (ZINC_LOGITS_HASH): equal hashes for a row decoded alone and in a
     /// multi-slot pass mean bit-identical results.
     fn logLogitsHash(self: *ForwardCuda, x: *const CudaBuffer, scores: *const CudaBuffer, pos: u32, slot: u32, rows: u32, token: u32) void {
@@ -4855,9 +4905,9 @@ pub const ForwardCuda = struct {
         // TAIL: final rms_norm → LM head → argmax (or the sampler's draw).
         var cmd = try command.beginCommand(ctx);
         if (sampler != null) {
-            // activeSampler implies Qwen4 with the 4-bit head.
+            // activeSampler implies Qwen4 with the head's copy.
             self.q4.?.mixDispatch(self, &cmd, &self.q4.?.one, 1, 0, .head, &self.norm_buf, &self.hidden);
-            try self.lmQ4SampleDispatch(&cmd, sampler.?, &self.norm_buf, &self.logits_buf, 1, 0);
+            try self.headSampleDispatch(&cmd, sampler.?, &self.norm_buf, &self.logits_buf, 1, 0);
             self.queueSampleReadback(1);
         } else self.tailDispatch(&cmd, &out_norm.gpu_buffer, &lm_head.gpu_buffer, lm_head.info.type_);
         // Qwen4: the token comes back in this wait. Its copy into the pinned
@@ -4878,7 +4928,7 @@ pub const ForwardCuda = struct {
         var tok: u32 = 0;
         if (one_sync) tok = self.host_tok[0] else buffer.download(ctx, &self.argmax_buf, std.mem.asBytes(&tok));
         try self.checkExecution();
-        if (self.q4 != null and self.lmq4 != null and logitsHashOn())
+        if (self.q4 != null and self.hasHeadCopy() and logitsHashOn())
             self.logLogitsHash(&self.norm_buf, &self.logits_buf, pos, if (self.q4_slots) |qs| qs.active else 0, 1, tok);
         return tok;
     }
@@ -5490,7 +5540,7 @@ pub const ForwardCuda = struct {
         var cmd = try command.beginCommand(self.ctx);
         state.mixDispatch(self, &cmd, &row, 1, 0, .head, &self.norm_buf, &self.hidden);
         if (if (sample) self.activeSampler() else null) |s| {
-            try self.lmQ4SampleDispatch(&cmd, s, &self.norm_buf, &self.logits_buf, 1, 0);
+            try self.headSampleDispatch(&cmd, s, &self.norm_buf, &self.logits_buf, 1, 0);
             self.queueSampleReadback(1);
             cmd.commitAndWait();
             var sampled: [1]u32 = undefined;
@@ -5498,8 +5548,8 @@ pub const ForwardCuda = struct {
             try self.checkExecution();
             return sampled[0];
         }
-        if (self.lmq4 != null) {
-            self.lmQ4ArgmaxDispatch(&cmd, &self.norm_buf, &self.logits_buf, 1, self.d.vocab, &self.argmax_buf);
+        if (self.hasHeadCopy()) {
+            self.headArgmaxDispatch(&cmd, &self.norm_buf, &self.logits_buf, 1, self.d.vocab, false, &self.argmax_buf);
         } else {
             self.lmHeadDispatch(&cmd, &lm_head.gpu_buffer, lm_head.info.type_, false);
             self.argmaxDispatch(&cmd, &self.argmax_buf);
@@ -6491,8 +6541,8 @@ pub const ForwardCuda = struct {
         // Drafts are only proposals: score the most frequent ids, or all of
         // them for a request whose text lies outside those.
         const rows = m.draft_vocab.draftRows();
-        if (self.lmq4 != null) {
-            self.lmQ4ArgmaxDispatch(&cmd, &self.norm_buf, &self.logits_buf, 1, rows, out);
+        if (self.hasHeadCopy()) {
+            self.headArgmaxDispatch(&cmd, &self.norm_buf, &self.logits_buf, 1, rows, false, out);
         } else {
             self.lmHeadDispatchRows(&cmd, &head.gpu_buffer, head.info.type_, false, rows);
             self.argmaxDispatchFromN(&cmd, &self.logits_buf, out, rows);
@@ -6606,7 +6656,7 @@ pub const ForwardCuda = struct {
                 defer buffer.freeBuffer(&x_rows);
                 var score_rows = try buffer.aliasBuffer(&m.verify_logits, @as(usize, r) * d.vocab * @sizeOf(f32), @as(usize, n) * d.vocab * @sizeOf(f32));
                 defer buffer.freeBuffer(&score_rows);
-                try self.lmQ4SampleDispatch(&cmd, s, &x_rows, &score_rows, n, r);
+                try self.headSampleDispatch(&cmd, s, &x_rows, &score_rows, n, r);
             }
             self.queueSampleReadback(T);
             cmd.commitAndWait();
@@ -6615,10 +6665,10 @@ pub const ForwardCuda = struct {
             try self.checkExecution();
             return;
         }
-        if (self.lmq4 != null and T <= lmq4_max_t) {
-            self.lmQ4ArgmaxDispatch(&cmd, &b.norm, &m.verify_logits, T, d.vocab, &m.verify_argmax);
-        } else if (self.lmq4 != null) {
-            // Lookup drafts can verify more rows than one 4-bit launch scores:
+        if (self.hasHeadCopy() and T <= lmq4_max_t) {
+            self.headArgmaxDispatch(&cmd, &b.norm, &m.verify_logits, T, d.vocab, false, &m.verify_argmax);
+        } else if (self.hasHeadCopy()) {
+            // Lookup drafts can verify more rows than one pre-pass scores:
             // score them in blocks. The full head's hipBLAS GEMM would need a
             // ~1 GB F16 copy of it, which a 128K context leaves no room for.
             var r: u32 = 0;
@@ -6632,7 +6682,7 @@ pub const ForwardCuda = struct {
                     return err;
                 };
                 n_alias += 1;
-                self.lmQ4ArgmaxDispatch(&cmd, &norm_rows[n_norm - 1], &logits_rows[n_alias - 1], n, d.vocab, &argmax_rows[n_alias - 1]);
+                self.headArgmaxDispatch(&cmd, &norm_rows[n_norm - 1], &logits_rows[n_alias - 1], n, d.vocab, false, &argmax_rows[n_alias - 1]);
             }
         } else {
             self.gemmDispatchPrefillImpl(&cmd, head, &b.norm, &m.verify_logits, d.vocab, d.n_embd, T, false);
@@ -6652,7 +6702,7 @@ pub const ForwardCuda = struct {
         try self.checkExecution();
         // Each verify row is meant to match a decode step at its position bit
         // for bit: the hashes line up with a plain decode's (rows=1) lines.
-        if (logitsHashOn() and self.lmq4 != null and T <= lmq4_max_t) for (0..T) |r| {
+        if (logitsHashOn() and self.hasHeadCopy() and T <= lmq4_max_t) for (0..T) |r| {
             var xr = try buffer.aliasBuffer(&b.norm, r * d.n_embd * @sizeOf(f32), d.n_embd * @sizeOf(f32));
             defer buffer.freeBuffer(&xr);
             var sr = try buffer.aliasBuffer(&m.verify_logits, r * d.vocab * @sizeOf(f32), d.vocab * @sizeOf(f32));
@@ -11004,8 +11054,8 @@ pub const ForwardCuda = struct {
         const want_q8 = self.use_decode_q8_lm and lm_type == .q6_k;
         const norm_q8_ready = if (self.q4) |*state| blk: {
             state.mixDispatch(self, cmd, &state.one, 1, 0, .head, &self.norm_buf, &self.hidden);
-            if (self.lmq4 != null) {
-                self.lmQ4ArgmaxDispatch(cmd, &self.norm_buf, &self.logits_buf, 1, d.vocab, &self.argmax_buf);
+            if (self.hasHeadCopy()) {
+                self.headArgmaxDispatch(cmd, &self.norm_buf, &self.logits_buf, 1, d.vocab, false, &self.argmax_buf);
                 return;
             }
             break :blk false;
@@ -12489,7 +12539,7 @@ pub const ForwardCuda = struct {
                     };
             } else if (self.n_slots == 1) _ = self.ensurePromptCache() catch |err| log.warn("prompt checkpoint unavailable ({s})", .{@errorName(err)});
         }
-        if (self.lmq4 != null and self.samplingSupported())
+        if (self.samplingSupported())
             self.ensureLmQ4Sample() catch |err| log.warn("sampling scratch unavailable ({s})", .{@errorName(err)});
         // Last: the expert cache takes the device memory all of that left, but
         // for a headroom of its own.
@@ -12867,70 +12917,129 @@ pub const ForwardCuda = struct {
         return self.gatedNormFlags(wnorm) | prefetch;
     }
 
-    /// Build the LM head's 4-bit copy (Qwen4 with a Q8_0 head) when the device
+    /// Whether the LM head goes through a small copy of itself (LmQ4, LmQ2),
+    /// which slot passes and sampling need.
+    fn hasHeadCopy(self: *const ForwardCuda) bool {
+        return self.lmq4 != null or self.lmq2 != null;
+    }
+
+    /// Build the LM head's small copy (Qwen4 with a Q8_0 head) when the device
     /// keeps 1 GiB free beyond it; otherwise the full head stays in use.
-    /// ZINC_LM_Q4=0 keeps the full head.
-    fn initLmQ4(self: *ForwardCuda) void {
+    /// ZINC_LM_Q4=0 keeps the full head, ZINC_LM_Q2=0 the 4-bit copy where the
+    /// 2-bit one is the default.
+    fn initHeadCopy(self: *ForwardCuda) void {
         const d = self.d;
         const head = self.model.get("output.weight") orelse return;
         if (head.info.type_ != .q8_0 or d.n_embd % 32 != 0 or d.n_embd > 2048 or !envFlag("ZINC_LM_Q4", true)) return;
-        const rows_alloc = (d.vocab + 31) / 32 * 32;
-        const blocks = @as(usize, rows_alloc) * (d.n_embd / 32);
-        const bytes = blocks * 20 + @as(usize, rows_alloc) * 8;
+        const two = is_rocm and !is_level_zero and d.n_embd == LmQ2.n_embd and envFlag("ZINC_LM_Q2", true);
+        const bits: u32 = if (two) 2 else 4;
+        const rows: usize = (d.vocab + 31) / 32 * 32;
+        const blocks = rows * (d.n_embd / 32);
+        const sizes = if (two)
+            [7]usize{ rows / 32 * LmQ2.group_bytes, rows * LmQ2.fine_bytes, lmq4_max_t * LmQ2.input_bytes, @as(usize, lmq4_max_t) * d.vocab * @sizeOf(f32), lmq4_max_t * 4 * 4, lmq4_max_t * 8, 64 }
+        else
+            [7]usize{ blocks * 16, blocks * 4, rows * 8, @as(usize, lmq4_max_t) * ceilDiv(d.vocab, 256) * 8, lmq4_max_t * 4 * 4, lmq4_max_t * 8, 64 };
+        const bytes = sizes[0] + sizes[1] + sizes[2] + sizes[3];
         const reserve: u64 = 1024 * 1024 * 1024;
         if (shim.cuda_free_memory(self.ctx) < @as(u64, bytes) + reserve) {
-            log.info("LM head: full Q8_0 head (no room for its {d} MiB 4-bit copy)", .{bytes >> 20});
+            log.info("LM head: full Q8_0 head (no room for its {d} MiB {d}-bit copy)", .{ bytes >> 20, bits });
             return;
         }
         var bufs: [7]CudaBuffer = undefined;
-        const sizes = [7]usize{ blocks * 16, blocks * 4, @as(usize, rows_alloc) * 8, lmq4_max_t * 4 * 4, @as(usize, lmq4_max_t) * ceilDiv(d.vocab, 256) * 8, lmq4_max_t * 8, 64 };
         var n: usize = 0;
         while (n < sizes.len) : (n += 1) {
             bufs[n] = buffer.createBuffer(self.ctx, sizes[n]) catch {
                 for (bufs[0..n]) |*b| buffer.freeBuffer(b);
-                log.info("LM head: full Q8_0 head (4-bit copy allocation failed)", .{});
+                log.info("LM head: full Q8_0 head ({d}-bit copy allocation failed)", .{bits});
                 return;
             };
         }
         const zeros: [16]u32 = @splat(0);
         buffer.upload(self.ctx, &bufs[5], std.mem.sliceAsBytes(zeros[0 .. lmq4_max_t * 2]));
-        buffer.upload(self.ctx, &bufs[6], std.mem.sliceAsBytes(zeros[0..1]));
+        buffer.upload(self.ctx, &bufs[6], std.mem.sliceAsBytes(zeros[0..2]));
         var cmd = command.beginCommand(self.ctx) catch {
             for (&bufs) |*b| buffer.freeBuffer(b);
             return;
         };
-        const push = LmQ4Push{ .V = d.vocab, .K = d.n_embd, .T = 0 };
-        // The searched copy has a smaller |r|_2, so fewer rows reach pass 2 and
-        // the sampling rescoring; every result is the same (lmq4_quantize_search).
-        // ZINC_LM_Q4_SEARCH=0 keeps the min/max copy.
-        const quantize = if (envFlag("ZINC_LM_Q4_SEARCH", true)) &self.pipes.lmq4_quantize_search else &self.pipes.lmq4_quantize;
-        cmd.dispatch(quantize, .{ rows_alloc / 32, 1, 1 }, .{ 32, 1, 1 }, &.{ &head.gpu_buffer, &bufs[0], &bufs[1], &bufs[2] }, &push, @sizeOf(LmQ4Push), 0);
+        const grid = [3]u32{ @intCast(rows / 32), 1, 1 };
+        const block = [3]u32{ 32, 1, 1 };
+        if (two) {
+            const push = LmQ2Push{ .V = d.vocab, .T = 0, .flags = 0, .rows = @intCast(rows) };
+            cmd.dispatch(&self.pipes.lmq2_quantize, grid, block, &.{ &head.gpu_buffer, &bufs[0], &bufs[1] }, &push, @sizeOf(LmQ2Push), 0);
+            self.lmq2 = .{ .codes = bufs[0], .fine = bufs[1], .input = bufs[2], .est = bufs[3], .thr = bufs[4], .keys = bufs[5], .done = bufs[6] };
+        } else {
+            const push = LmQ4Push{ .V = d.vocab, .K = d.n_embd, .T = 0 };
+            // The searched copy has a smaller |r|_2, so fewer rows reach pass 2 and
+            // the sampling rescoring; every result is the same (lmq4_quantize_search).
+            // ZINC_LM_Q4_SEARCH=0 keeps the min/max copy.
+            const quantize = if (envFlag("ZINC_LM_Q4_SEARCH", true)) &self.pipes.lmq4_quantize_search else &self.pipes.lmq4_quantize;
+            cmd.dispatch(quantize, grid, block, &.{ &head.gpu_buffer, &bufs[0], &bufs[1], &bufs[2] }, &push, @sizeOf(LmQ4Push), 0);
+            self.lmq4 = .{ .nib = bufs[0], .sc = bufs[1], .rowce = bufs[2], .part = bufs[3], .thr = bufs[4], .keys = bufs[5], .done = bufs[6] };
+        }
         cmd.commitAndWait();
-        self.lmq4 = .{ .nib = bufs[0], .sc = bufs[1], .rowce = bufs[2], .thr = bufs[3], .part = bufs[4], .keys = bufs[5], .done = bufs[6] };
-        log.info("LM head: exact greedy argmax through a {d} MiB 4-bit pre-pass (ZINC_LM_Q4=0 for the full Q8_0 head)", .{bytes >> 20});
+        log.info("LM head: exact logits for the rows that a {d} MiB {d}-bit pre-pass finds (ZINC_LM_Q4=0 for the full Q8_0 head)", .{ bytes >> 20, bits });
     }
 
     /// Greedy argmax of the LM head for the `T` rows of `x` (stride n_embd)
     /// over the first `rows` vocabulary rows, into the u32s of `out`; `scores`
-    /// (T * rows floats) receives the 4-bit scores, so it no longer holds logits.
-    fn lmQ4ArgmaxDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, x: *const CudaBuffer, scores: *const CudaBuffer, T: u32, rows: u32, out: *const CudaBuffer) void {
+    /// (T * rows floats) receives the pre-pass scores, so it no longer holds
+    /// logits. `sampled`: headSampleRowsDispatch over the same rows follows.
+    fn headArgmaxDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, x: *const CudaBuffer, scores: *const CudaBuffer, T: u32, rows: u32, sampled: bool, out: *const CudaBuffer) void {
+        if (scores.handle == self.logits_buf.handle) self.logits_stale = true;
+        if (self.lmq2 != null) return self.lmQ2Dispatch(cmd, x, scores, T, rows, sampled, out);
         const lq = &self.lmq4.?;
         const head = self.model.get("output.weight").?;
         const push = LmQ4Push{ .V = rows, .K = self.d.n_embd, .T = T };
         const nb = ceilDiv(rows, 256);
-        const p1 = &self.pipes.lmq4_pass1[if (T == 1) 0 else if (T <= 4) 1 else 2];
-        cmd.dispatch(p1, .{ nb, 1, 1 }, .{ 256, 1, 1 }, &.{ &lq.nib, &lq.sc, x, &head.gpu_buffer, scores, &lq.keys, &lq.done, &lq.thr }, &push, @sizeOf(LmQ4Push), 0);
+        self.lmQ4Pass1Dispatch(cmd, x, scores, T, rows);
         cmd.dispatch(&self.pipes.lmq4_pass2, .{ nb, 1, 1 }, .{ 256, 1, 1 }, &.{ scores, &lq.rowce, &lq.thr, &head.gpu_buffer, x, &lq.part }, &push, @sizeOf(LmQ4Push), 0);
         const fp = LmQ4FinalPush{ .nb = nb };
         cmd.dispatch(&self.pipes.lmq4_finalize, .{ T, 1, 1 }, .{ 256, 1, 1 }, &.{ &lq.part, out }, &fp, @sizeOf(LmQ4FinalPush), 0);
-        if (scores.handle == self.logits_buf.handle) self.logits_stale = true;
+    }
+
+    /// The 4-bit copy's scores of `T` rows of `x`, and their thresholds.
+    fn lmQ4Pass1Dispatch(self: *ForwardCuda, cmd: *command.CudaCommand, x: *const CudaBuffer, scores: *const CudaBuffer, T: u32, rows: u32) void {
+        const lq = &self.lmq4.?;
+        const head = self.model.get("output.weight").?;
+        const push = LmQ4Push{ .V = rows, .K = self.d.n_embd, .T = T };
+        const pipe = &self.pipes.lmq4_pass1[if (T == 1) 0 else if (T <= 4) 1 else 2];
+        cmd.dispatch(pipe, .{ ceilDiv(rows, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &lq.nib, &lq.sc, x, &head.gpu_buffer, scores, &lq.keys, &lq.done, &lq.thr }, &push, @sizeOf(LmQ4Push), 0);
+    }
+
+    /// The 2-bit copy's launches. `bounds` receives each row's upper bound;
+    /// `keep` leaves the scores alone in `est`; `out`, when given, the argmax.
+    /// Each pass starts while the launch before it still runs and waits for it
+    /// on the card (zinc_chain_wait).
+    fn lmQ2Dispatch(self: *ForwardCuda, cmd: *command.CudaCommand, x: *const CudaBuffer, bounds: *const CudaBuffer, T: u32, rows: u32, keep: bool, out: ?*const CudaBuffer) void {
+        if (comptime !is_rocm or is_level_zero) unreachable; // initHeadCopy
+        std.debug.assert(T >= 1 and T <= lmq4_max_t);
+        const lq = &self.lmq2.?;
+        const head = self.model.get("output.weight").?;
+        const early = !self.capturing;
+        const launch = if (early) &command.CudaCommand.dispatchUnordered else &command.CudaCommand.dispatch;
+        const block = [3]u32{ 256, 1, 1 };
+        var push = LmQ2Push{
+            .V = rows,
+            .T = T,
+            .flags = @as(u32, if (keep) lmq2_keep else 0) | @as(u32, if (early) lmq2_chain else 0),
+            .rows = (self.d.vocab + 31) / 32 * 32,
+        };
+        cmd.dispatch(&self.pipes.lmq2_input, .{ T, 1, 1 }, block, &.{ x, &lq.input, &self.chain_buf }, &push, @sizeOf(LmQ2Push), 0);
+        if (early) push.target = self.chainTarget(T);
+        const pass1 = &self.pipes.lmq2_pass1[if (T <= 4) T - 1 else 4];
+        launch(cmd, pass1, .{ ceilDiv(rows, 256), 1, 1 }, block, &.{ &lq.codes, &lq.input, x, &head.gpu_buffer, bounds, &lq.est, &lq.keys, &lq.done, &lq.thr, &self.chain_buf }, &push, @sizeOf(LmQ2Push), 0);
+        // Counted whether or not pass 2 waits for it.
+        if (early) push.target = self.chainTarget(1);
+        const argmax = out orelse return;
+        const blocks = @min(ceilDiv(T * ceilDiv(rows, 32), 64), lmq2_pass2_max_blocks);
+        launch(cmd, &self.pipes.lmq2_pass2, .{ blocks, 1, 1 }, block, &.{ &lq.codes, &lq.fine, &lq.input, bounds, &lq.thr, &head.gpu_buffer, x, &lq.keys, &lq.done, argmax, &self.chain_buf }, &push, @sizeOf(LmQ2Push), 0);
     }
 
     /// Whether `setSampler` and `setSlotSampler` take effect: Qwen4 through
-    /// the 4-bit head. Slot passes sample each row with its own slot's
+    /// the head's copy. Slot passes sample each row with its own slot's
     /// sampler unless ZINC_SLOT_SAMPLING=0, which decodes them greedily.
     pub fn samplingSupported(self: *const ForwardCuda) bool {
-        return self.q4 != null and self.lmq4 != null and (self.n_slots <= 1 or self.use_slot_sampling);
+        return self.q4 != null and self.hasHeadCopy() and (self.n_slots <= 1 or self.use_slot_sampling);
     }
 
     /// Sample the tokens that follow with `sampler`, or decode greedily with
@@ -13036,16 +13145,14 @@ pub const ForwardCuda = struct {
         };
     }
 
-    /// The sampling counterpart of lmQ4ArgmaxDispatch: pass 1 over the `T`
+    /// The sampling counterpart of headArgmaxDispatch: pass 1 over the `T`
     /// rows of `x`, then their exact candidate lists for `s` into sample rows
-    /// `base .. base + T`. `scores` receives the 4-bit scores. T <= lmq4_max_t.
-    fn lmQ4SampleDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, s: *const candidate_sampler.Sampler, x: *const CudaBuffer, scores: *const CudaBuffer, T: u32, base: u32) !void {
+    /// `base .. base + T`. `scores` receives the pre-pass scores. T <= lmq4_max_t.
+    fn headSampleDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, s: *const candidate_sampler.Sampler, x: *const CudaBuffer, scores: *const CudaBuffer, T: u32, base: u32) !void {
         std.debug.assert(T >= 1 and T <= lmq4_max_t and base + T <= mtp_max_verify);
-        const lq = &self.lmq4.?;
         const ls = &self.lmq4_sample.?;
         const head = self.model.get("output.weight").?;
         const V = self.d.vocab;
-        const nb = ceilDiv(V, 256);
         var tau = try buffer.aliasBuffer(&ls.tau, @as(usize, base) * @sizeOf(f32), @as(usize, T) * @sizeOf(f32));
         defer buffer.freeBuffer(&tau);
         var count = try buffer.aliasBuffer(&ls.count, @as(usize, base) * @sizeOf(u32), @as(usize, T) * @sizeOf(u32));
@@ -13056,9 +13163,8 @@ pub const ForwardCuda = struct {
         var cand = try buffer.aliasBuffer(&ls.cand, @as(usize, base) * row_bytes, @as(usize, T) * row_bytes);
         defer buffer.freeBuffer(&cand);
 
-        const push = LmQ4Push{ .V = V, .K = self.d.n_embd, .T = T };
-        const p1 = &self.pipes.lmq4_pass1[if (T == 1) 0 else if (T <= 4) 1 else 2];
-        cmd.dispatch(p1, .{ nb, 1, 1 }, .{ 256, 1, 1 }, &.{ &lq.nib, &lq.sc, x, &head.gpu_buffer, scores, &lq.keys, &lq.done, &lq.thr }, &push, @sizeOf(LmQ4Push), 0);
+        if (scores.handle == self.logits_buf.handle) self.logits_stale = true;
+        if (self.lmq2 != null) self.lmQ2Dispatch(cmd, x, scores, T, V, true, null) else self.lmQ4Pass1Dispatch(cmd, x, scores, T, V);
         // Any of these T rows samples after at most T more seen tokens.
         const ranks = candidate_sampler.listRanks(s.params, s.seen_count +| T);
         const sp = LmQ4SamplePush{
@@ -13070,37 +13176,68 @@ pub const ForwardCuda = struct {
             .margin = s.logitMargin(),
             .anchor = ranks.anchor,
         };
-        if (self.use_sample_tau_top) {
-            cmd.dispatch(&self.pipes.lmq4_sample_top, .{ nb, 1, 1 }, .{ 256, 1, 1 }, &.{ scores, &ls.gmax, &ls.garg }, &sp, @sizeOf(LmQ4SamplePush), 0);
-            cmd.dispatch(&self.pipes.lmq4_sample_tau_top, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.gmax, &ls.garg, &lq.thr, &head.gpu_buffer, x, &tau, &count, &listed }, &sp, @sizeOf(LmQ4SamplePush), 0);
-        } else {
-            cmd.dispatch(&self.pipes.lmq4_sample_bound, .{ nb, 1, 1 }, .{ 256, 1, 1 }, &.{ scores, &lq.rowce, &lq.thr, &ls.gmax, &ls.garg }, &sp, @sizeOf(LmQ4SamplePush), 0);
-            cmd.dispatch(&self.pipes.lmq4_sample_tau, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.gmax, &ls.garg, &lq.thr, &head.gpu_buffer, x, &tau, &count, &listed }, &sp, @sizeOf(LmQ4SamplePush), 0);
-        }
-        cmd.dispatch(&self.pipes.lmq4_sample_cand, .{ nb, 1, 1 }, .{ 256, 1, 1 }, &.{ scores, &lq.rowce, &lq.thr, &tau, &head.gpu_buffer, x, &ls.all, &count }, &sp, @sizeOf(LmQ4SamplePush), 0);
+        const top = self.sampleTopDispatch(cmd, scores, &sp);
+        const tau_pipe = if (top) &self.pipes.lmq4_sample_tau_top else &self.pipes.lmq4_sample_tau;
+        cmd.dispatch(tau_pipe, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.gmax, &ls.garg, self.headThreshold(), &head.gpu_buffer, x, &tau, &count, &listed }, &sp, @sizeOf(LmQ4SamplePush), 0);
+        self.sampleCandDispatch(cmd, x, scores, &tau, &count, &sp, false);
         if (self.use_sample_select_tau) {
             cmd.dispatch(&self.pipes.lmq4_sample_select_tau, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.all, &count, &tau, &cand, &listed }, &sp, @sizeOf(LmQ4SamplePush), 0);
         } else {
             cmd.dispatch(&self.pipes.lmq4_sample_select, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.all, &count, &cand, &listed }, &sp, @sizeOf(LmQ4SamplePush), 0);
         }
-        if (scores.handle == self.logits_buf.handle) self.logits_stale = true;
+    }
+
+    /// Pass 1's threshold logits, first of each token's four words.
+    fn headThreshold(self: *const ForwardCuda) *const CudaBuffer {
+        return if (self.lmq2) |*lq| &lq.thr else &self.lmq4.?.thr;
+    }
+
+    /// Each 256-row group's best rows into `gmax` and `garg`, for the
+    /// threshold. True when they are the best by score (lmq4_sample_top),
+    /// false when by lower bound (use_sample_tau_top).
+    fn sampleTopDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, scores: *const CudaBuffer, sp: *const LmQ4SamplePush) bool {
+        const ls = &self.lmq4_sample.?;
+        const grid = [3]u32{ ceilDiv(sp.V, 256), 1, 1 };
+        if (self.lmq2 == null and !self.use_sample_tau_top) {
+            const lq = &self.lmq4.?;
+            cmd.dispatch(&self.pipes.lmq4_sample_bound, grid, .{ 256, 1, 1 }, &.{ scores, &lq.rowce, &lq.thr, &ls.gmax, &ls.garg }, sp, @sizeOf(LmQ4SamplePush), 0);
+            return false;
+        }
+        const est = if (self.lmq2) |*lq| &lq.est else scores;
+        cmd.dispatch(&self.pipes.lmq4_sample_top, grid, .{ 256, 1, 1 }, &.{ est, &ls.gmax, &ls.garg }, sp, @sizeOf(LmQ4SamplePush), 0);
+        return true;
+    }
+
+    /// The exact logits of the rows that can reach `tau`, into `all`.
+    /// `shared`: a row several tokens list is read once.
+    fn sampleCandDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, x: *const CudaBuffer, scores: *const CudaBuffer, tau: *const CudaBuffer, count: *const CudaBuffer, sp: *const LmQ4SamplePush, shared: bool) void {
+        const ls = &self.lmq4_sample.?;
+        const head = self.model.get("output.weight").?;
+        const grid = [3]u32{ ceilDiv(sp.V, 256), 1, 1 };
+        if (self.lmq2) |*lq| {
+            const push = LmQ2Push{ .V = sp.V, .T = sp.T, .flags = 0, .rows = (sp.V + 31) / 32 * 32 };
+            const pipe = &self.pipes.lmq2_cand[if (sp.T == 1) 0 else if (sp.T <= 4) 1 else 2];
+            cmd.dispatch(pipe, grid, .{ 256, 1, 1 }, &.{ &lq.codes, &lq.fine, &lq.input, scores, &lq.est, tau, &head.gpu_buffer, x, &ls.all, count }, &push, @sizeOf(LmQ2Push), 0);
+            return;
+        }
+        const lq = &self.lmq4.?;
+        const pipe = if (shared) &self.pipes.lmq4_sample_cand_rows else &self.pipes.lmq4_sample_cand;
+        cmd.dispatch(pipe, grid, .{ 256, 1, 1 }, &.{ scores, &lq.rowce, &lq.thr, tau, &head.gpu_buffer, x, &ls.all, count }, sp, @sizeOf(LmQ4SamplePush), 0);
     }
 
     /// A slot pass's candidate lists, into sample rows 0 .. T: row r's for
     /// `samplers[r]`, with the ranks and margin that sampler's request takes
-    /// decoding alone (lmQ4SampleDispatch at T = 1), so the list does not
+    /// decoding alone (headSampleDispatch at T = 1), so the list does not
     /// depend on the other rows; a null row decodes greedily and lists
-    /// nothing. lmQ4ArgmaxDispatch over the same `T` rows of `x` into
-    /// `scores` must be recorded just before: these launches read its
-    /// pass 1 scores and norms.
-    fn lmQ4SampleRowsDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, x: *const CudaBuffer, scores: *const CudaBuffer, samplers: []const ?*candidate_sampler.Sampler) void {
+    /// nothing. headArgmaxDispatch with `sampled` over the same `T` rows of
+    /// `x` into `scores` must be recorded just before: these launches read
+    /// its pass 1 scores and thresholds.
+    fn headSampleRowsDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, x: *const CudaBuffer, scores: *const CudaBuffer, samplers: []const ?*candidate_sampler.Sampler) void {
         const T: u32 = @intCast(samplers.len);
         std.debug.assert(T >= 1 and T <= lmq4_max_t);
-        const lq = &self.lmq4.?;
         const ls = &self.lmq4_sample.?;
         const head = self.model.get("output.weight").?;
         const V = self.d.vocab;
-        const nb = ceilDiv(V, 256);
         var rp = LmQ4SampleRowsPush{ .V = V, .K = self.d.n_embd, .T = T, .cap = lmq4_sample_cap };
         for (samplers, 0..) |sampler, r| if (sampler) |s| {
             const ranks = s.nextListRanks();
@@ -13109,23 +13246,17 @@ pub const ForwardCuda = struct {
             rp.anchor[r] = ranks.anchor;
             rp.margin[r] = s.logitMargin();
         };
-        // lmq4_sample_bound, _top and _cand(_rows) read no per-row setting: only T and V.
+        // The kernels before and after tau read no row's settings: only T and V.
         const sp = LmQ4SamplePush{ .V = V, .K = self.d.n_embd, .T = T, .k = 0, .cap = lmq4_sample_cap, .margin = 0, .anchor = 0 };
-        if (self.use_sample_tau_top) {
-            cmd.dispatch(&self.pipes.lmq4_sample_top, .{ nb, 1, 1 }, .{ 256, 1, 1 }, &.{ scores, &ls.gmax, &ls.garg }, &sp, @sizeOf(LmQ4SamplePush), 0);
-            cmd.dispatch(&self.pipes.lmq4_sample_tau_top_rows, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.gmax, &ls.garg, &lq.thr, &head.gpu_buffer, x, &ls.tau, &ls.count, &ls.listed }, &rp, @sizeOf(LmQ4SampleRowsPush), 0);
-        } else {
-            cmd.dispatch(&self.pipes.lmq4_sample_bound, .{ nb, 1, 1 }, .{ 256, 1, 1 }, &.{ scores, &lq.rowce, &lq.thr, &ls.gmax, &ls.garg }, &sp, @sizeOf(LmQ4SamplePush), 0);
-            cmd.dispatch(&self.pipes.lmq4_sample_tau_rows, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.gmax, &ls.garg, &lq.thr, &head.gpu_buffer, x, &ls.tau, &ls.count, &ls.listed }, &rp, @sizeOf(LmQ4SampleRowsPush), 0);
-        }
-        const cand = if (self.use_slot_sample_shared) &self.pipes.lmq4_sample_cand_rows else &self.pipes.lmq4_sample_cand;
-        cmd.dispatch(cand, .{ nb, 1, 1 }, .{ 256, 1, 1 }, &.{ scores, &lq.rowce, &lq.thr, &ls.tau, &head.gpu_buffer, x, &ls.all, &ls.count }, &sp, @sizeOf(LmQ4SamplePush), 0);
+        const top = self.sampleTopDispatch(cmd, scores, &sp);
+        const tau_pipe = if (top) &self.pipes.lmq4_sample_tau_top_rows else &self.pipes.lmq4_sample_tau_rows;
+        cmd.dispatch(tau_pipe, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.gmax, &ls.garg, self.headThreshold(), &head.gpu_buffer, x, &ls.tau, &ls.count, &ls.listed }, &rp, @sizeOf(LmQ4SampleRowsPush), 0);
+        self.sampleCandDispatch(cmd, x, scores, &ls.tau, &ls.count, &sp, self.use_slot_sample_shared);
         if (self.use_sample_select_tau) {
             cmd.dispatch(&self.pipes.lmq4_sample_select_tau_rows, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.all, &ls.count, &ls.tau, &ls.cand, &ls.listed }, &rp, @sizeOf(LmQ4SampleRowsPush), 0);
         } else {
             cmd.dispatch(&self.pipes.lmq4_sample_select_rows, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.all, &ls.count, &ls.cand, &ls.listed }, &rp, @sizeOf(LmQ4SampleRowsPush), 0);
         }
-        if (scores.handle == self.logits_buf.handle) self.logits_stale = true;
     }
 
     /// Queue the copy of sample rows 0 .. rows to the host behind the
