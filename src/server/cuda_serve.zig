@@ -88,7 +88,8 @@ pub const Forward = union(enum) {
 
     fn computedPrefillTokens(self: Forward, total: usize) usize {
         return total -| switch (self) {
-            .inkling, .glimmer => @as(usize, 0),
+            .inkling => @as(usize, 0),
+            .glimmer => |model| if (comptime is_rocm) model.last_prefill_cached else unreachable,
             inline .gemma, .qwen => |f| f.last_prefill_cached,
         };
     }
@@ -207,22 +208,26 @@ pub const Chunk = struct {
     failed: bool,
 };
 
-/// Ranks a free slot for a request (`Scheduler.admitNextRanked`). A Qwen4
-/// slot whose prompt checkpoint the request continues ranks by the tokens it
-/// saves; any other by how few its checkpoint holds, so a new conversation
+/// Ranks a free slot for a request (`Scheduler.admitNextRanked`). A Qwen4 or
+/// packed Glimmer slot whose text the request continues ranks by the tokens it
+/// saves; any other by how few its text holds, so a new conversation
 /// displaces the least work. Other forwards rank every slot alike, which
 /// keeps first-free admission.
 const SlotRanker = struct {
     fwd: Forward,
 
     pub fn rank(self: SlotRanker, slot: u32, tokens: []const u32) i64 {
-        const q = switch (self.fwd) {
-            .qwen => |q| q,
-            else => return 0,
+        return switch (self.fwd) {
+            .qwen => |q| rankWith(q, slot, tokens),
+            .glimmer => |model| if (comptime is_rocm) rankWith(model, slot, tokens) else unreachable,
+            .gemma, .inkling => 0,
         };
-        const reuse = q.slotPrefixReuse(slot, tokens);
+    }
+
+    fn rankWith(fwd: anytype, slot: u32, tokens: []const u32) i64 {
+        const reuse = fwd.slotPrefixReuse(slot, tokens);
         if (reuse > 0) return @intCast(reuse);
-        return -@as(i64, @intCast(q.slotCheckpointTokens(slot)));
+        return -@as(i64, @intCast(fwd.slotCheckpointTokens(slot)));
     }
 };
 

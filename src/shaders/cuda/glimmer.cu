@@ -642,7 +642,7 @@ __device__ __forceinline__ void finish(const u8* partials, const float* gates, c
 }
 
 // Accepted rows' keys and values from the records of the last pass to the caches. grid = {accepted, layers}, 256 threads.
-struct Kept { unsigned row, pos, slot, unused; };
+struct Kept { unsigned row, pos, slot, first; };
 struct CommitPush { unsigned record_rows, slots, window_blocks, context_blocks; }; // blocks of a K/V head in a sliding and a global layer
 __device__ __forceinline__ void commit(const u8* records, u8* sliding, u8* global, const Kept* kept, CommitPush pc) {
     const unsigned tid = threadIdx.x, item = tid & 63u, kv_head = tid >> 6 & 1u, layer = blockIdx.y; // the last 128 threads do the values
@@ -933,7 +933,8 @@ __device__ __forceinline__ void draft_attention(const u8* __restrict__ queries, 
     __shared__ unsigned stage[2][2048];
     const unsigned tid = threadIdx.x, lane = tid & 31u, half = lane >> 4, j = lane & 15u, wave = tid >> 5, text = blockIdx.x, kv_head = blockIdx.y / kDraftParts, part = blockIdx.y % kDraftParts;
     const unsigned pos = uniform(places[text * 16u].pos), slot = uniform(places[text * 16u].slot);
-    const unsigned from = pos > pc.window ? pos - pc.window : 0u, old = pos == 0u ? 0u : ((pos - 1u) >> 4) - (from >> 4) + 1u, count = old + 1u;
+    const unsigned seen = uniform(places[text * 16u].first), near_enough = pos > pc.window ? pos - pc.window : 0u, from = seen > near_enough ? seen : near_enough;
+    const unsigned old = pos == 0u ? 0u : ((pos - 1u) >> 4) - (from >> 4) + 1u, count = old + 1u;
     const u8* kept = cache + (((size_t)pc.layer * pc.slots + slot) * kDraftKv + kv_head) * pc.head_blocks * 8192u;
     const u8* mine = own + ((size_t)text * kDraftKv + kv_head) * 8192u;
     const u8* q_at = queries + ((size_t)text * kDraftHeads + kv_head * 4u + wave) * 4096u + lane * 16u;

@@ -118,8 +118,9 @@ pub const Shared = struct {
     partials: *const Buffer,
 };
 
-/// A text's last token, which is not in any cache yet.
-pub const Text = struct { token: u32, pos: u32, slot: u32 };
+/// A text's last token, which is not in any cache yet, and the first position
+/// from which on the drafter has seen all before it.
+pub const Text = struct { token: u32, pos: u32, slot: u32, first: u32 };
 
 pub const Drafter = struct {
     allocator: std.mem.Allocator,
@@ -406,7 +407,7 @@ pub const Drafter = struct {
         var places: [max_texts * block_rows]plan.Kept = undefined;
         for (texts, 0..) |text, i| {
             ids[i * block_rows] = text.token;
-            for (places[i * block_rows ..][0..block_rows], 0..) |*p, k| p.* = .{ .row = 0, .pos = text.pos + @as(u32, @intCast(k)), .slot = text.slot };
+            for (places[i * block_rows ..][0..block_rows], 0..) |*p, k| p.* = .{ .row = 0, .pos = text.pos + @as(u32, @intCast(k)), .slot = text.slot, .first = text.first };
         }
         buffer.upload(self.ctx, &self.ids, std.mem.sliceAsBytes(ids[0..rows]));
         buffer.upload(self.ctx, &self.places, std.mem.sliceAsBytes(places[0..rows]));
@@ -451,6 +452,13 @@ pub const Drafter = struct {
 
     fn headBlocks(self: *const Drafter) u32 {
         return divCeil(self.vocab, head_block);
+    }
+
+    /// Bytes of a slot's rings in one layer, and the layers' rings of `slot` in `cache`.
+    pub const ring_bytes = kv_heads * (ring / plan.block) * engine.block_bytes;
+    pub const ring_layers = n_layers;
+    pub fn ringOf(self: *const Drafter, layer: usize, slot: u32) !Buffer {
+        return buffer.aliasBuffer(&self.cache, (layer * self.slots + slot) * ring_bytes, ring_bytes);
     }
 
     /// The last draft's proposals, one for each of its texts.

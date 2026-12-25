@@ -34,8 +34,9 @@ pub const Kind = enum(u1) { sliding, global };
 pub const Row = extern struct { pos: u32, slot: u32, tail: u32 = none, kept: u32 = 0, below: [2]u32 = @splat(0), spans: [2]u32 };
 /// Keys `key`..`end` for rows `row`..`row` + `rows`, in a grid of 1 << `shift` keys.
 pub const Span = extern struct { row: u32, rows: u32, slot: u32, key: u32, end: u32, shift: u32, unused: [2]u32 = @splat(0) };
-/// A row of the last pass whose keys and values go to the caches.
-pub const Kept = extern struct { row: u32, pos: u32, slot: u32, unused: u32 = 0 };
+/// A row of the last pass whose keys and values go to the caches, or a row of
+/// a draft: `first` is the first position of its text that the drafter has seen.
+pub const Kept = extern struct { row: u32, pos: u32, slot: u32, first: u32 = 0 };
 pub const none = std.math.maxInt(u32);
 
 pub const Token = struct { id: u32, pos: u32, slot: u32 = 0 };

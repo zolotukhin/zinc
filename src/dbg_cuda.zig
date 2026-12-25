@@ -2772,7 +2772,7 @@ fn glimmerMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_path: []
     var model = try loader.Model.load(allocator, dev.ctx, model_path);
     defer model.deinit();
     var timer = try host_io.Timer.start();
-    const fwd = try forward_glimmer.ForwardGlimmer.init(allocator, &model, @intCast(ids.len + 64), 3);
+    const fwd = try forward_glimmer.ForwardGlimmer.init(allocator, &model, @intCast(2 * ids.len + 64), 3);
     defer fwd.deinit();
     const shim = @import("cuda/c.zig").shim;
     std.debug.print("GLIMMER engine ready in {d} ms, {d:.2} GiB free\n", .{ timer.read() / 1_000_000, @as(f64, @floatFromInt(shim.cuda_free_memory(dev.ctx))) / (1 << 30) });
@@ -2894,6 +2894,36 @@ fn glimmerMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_path: []
             }
         }
         check.report("trees");
+    }
+
+    // A conversation: each prompt has the one before and then other tokens than
+    // the reply had. It goes on where the last prompt ended, from the ring after a
+    // short reply and from its copy after a long one, and must end like the text
+    // read in one go.
+    if (ids.len >= 5000) {
+        var check = Check{};
+        const turns = [_][2]usize{ .{ 1500, 700 }, .{ 2500, 2600 }, .{ 3300, 1700 }, .{ 4000, 5000 }, .{ 4001, 30 }, .{ 5000, 0 } };
+        var ended: usize = 0;
+        for (turns) |turn| {
+            const end = turn[0];
+            timer = try host_io.Timer.start();
+            _ = try fwd.prefillBatchedSlot(ids[0..end], 1);
+            const ms = @as(f64, @floatFromInt(timer.read())) / 1e6;
+            check.compare("after a reused prefix", end - 1, want[end - 1], fwd.host.next[0]);
+            if (fwd.last_prefill_cached != ended) {
+                std.debug.print("GLIMMER a prompt of {d} went on at {d}, not {d}\n", .{ end, fwd.last_prefill_cached, ended });
+                check.different += 1;
+            }
+            std.debug.print("GLIMMER prompt of {d}, {d} of them there: {d:.1} ms\n", .{ end, fwd.last_prefill_cached, ms });
+            ended = end;
+            // The reply: other text, in passes of 50.
+            at = 0;
+            while (at < turn[1]) : (at += 50) {
+                for (tokens[0..50], at..) |*t, i| t.* = .{ .id = ids[(i * 7) % ids.len], .pos = @intCast(end + i), .slot = 1 };
+                try fwd.step(tokens[0..50], null, got[0..1]);
+            }
+        }
+        check.report("a conversation");
     }
 
     // Three replies, each alone and a token a pass, then all in the same passes
