@@ -194,8 +194,9 @@ static int direct_open(CudaCtx* ctx) {
     if (dq->hsa_system_get_major_extension_table(HSA_EXTENSION_AMD_LOADER, 1, sizeof dq->loader, &dq->loader) != HSA_STATUS_SUCCESS ||
         !dq->loader.hsa_ven_amd_loader_iterate_executables)
         goto refused;
-    // The HSA agent of HIP's device is the one that owns HIP's memory.
-    if (hipMalloc(&probe, 256) != hipSuccess) goto refused;
+    // The HSA agent of HIP's device is the one that owns HIP's memory. HIP
+    // keeps a current device for each thread, and this may be a new one.
+    if (hipSetDevice(ctx->device) != hipSuccess || hipMalloc(&probe, 256) != hipSuccess) goto refused;
     hsa_amd_pointer_info_t info = {.size = sizeof info};
     const hsa_status_t known = dq->hsa_amd_pointer_info(probe, &info, NULL, NULL, NULL);
     hipFree(probe);
@@ -241,9 +242,11 @@ static void direct_fence(void) {
 #endif
 }
 
-static void direct_put(DirectQueue* dq, const void* packet, uint16_t header) {
+static void direct_put(CudaCtx* ctx, const void* packet, uint16_t header) {
+    DirectQueue* dq = ctx->dq;
     const uint64_t at = dq->hsa_queue_add_write_index_relaxed(dq->queue, 1);
-    while (at - dq->hsa_queue_load_read_index_scacquire(dq->queue) >= dq->queue->size) {}
+    while (at - dq->hsa_queue_load_read_index_scacquire(dq->queue) >= dq->queue->size)
+        if (ctx->execution_failed) return; // a queue in error takes no more packets
     char* slot = (char*)dq->queue->base_address + 64 * (at & (dq->queue->size - 1));
     uint32_t first;
     memcpy(&first, packet, sizeof first);
@@ -285,7 +288,7 @@ static uint64_t direct_ticket(CudaCtx* ctx) {
     hsa_barrier_and_packet_t packet;
     memset(&packet, 0, sizeof packet);
     packet.completion_signal = dq->ticket[ticket % DIRECT_TICKETS];
-    direct_put(dq, &packet, direct_header(HSA_PACKET_TYPE_BARRIER_AND, 1, HSA_FENCE_SCOPE_NONE, HSA_FENCE_SCOPE_SYSTEM));
+    direct_put(ctx, &packet, direct_header(HSA_PACKET_TYPE_BARRIER_AND, 1, HSA_FENCE_SCOPE_NONE, HSA_FENCE_SCOPE_SYSTEM));
     dq->issued = ticket;
     dq->open = 0;
     return ticket;
@@ -395,7 +398,7 @@ static int direct_launch(CudaCtx* ctx, CudaPipe* pipe, const uint32_t grid[3], c
     packet.kernarg_address = at;
     const int fresh = dq->fresh, behind = ordered || fresh || dq->after_copy;
     dq->fresh = dq->after_copy = 0;
-    direct_put(dq, &packet,
+    direct_put(ctx, &packet,
                direct_header(HSA_PACKET_TYPE_KERNEL_DISPATCH, behind, fresh ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_AGENT,
                              HSA_FENCE_SCOPE_NONE));
     dq->open = 1;
