@@ -234,7 +234,7 @@ every token.
 
 Times on the R9700, in one server whose cycles took turns between the
 configurations, over ten greedy replies of 800 tokens at the default context
-(800 cycles of each kind):
+(740 to 810 cycles of each kind):
 
 | Cycle            | Verify, main | Cycle, main | Early step and router     | And the one-row catch-up  |
 | ---------------- | ------------ | ----------- | ------------------------- | ------------------------- |
