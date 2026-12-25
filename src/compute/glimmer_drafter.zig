@@ -65,6 +65,7 @@ const Kernel = enum {
     glimmer_gate_up_t1,
     glimmer_gate_up_t2,
     glimmer_gate_up_t4,
+    glimmer_gate_up_wide,
     glimmer_draft_front_t1,
     glimmer_draft_front_t2,
     glimmer_draft_front_t4,
@@ -431,7 +432,8 @@ pub const Drafter = struct {
             self.product(cmd, &l.out, s.x_out, &self.y, .{ .columns = heads * head_dim, .to = width, .rows = rows });
             self.norm(cmd, &l.attn_base, &l.ffn_norm, rows, t.count);
             self.mix(cmd, &l.ffn_mix, &l.ffn_base, rows, t.count);
-            self.launch(cmd, engine.wide(Kernel, "glimmer_gate_up", t.width), .{ t.count / t.width, 2 * inner / engine.panel_rows / engine.group_panels, 1 }, 256, &.{
+            const gate_up = engine.gateUp(Kernel, t);
+            self.launch(cmd, gate_up.kernel, .{ t.count / t.width, gate_up.blocks, 1 }, 256, &.{
                 &l.gate_up, &self.xq.values, &self.xq.scales, s.act, &s.x_down.values, &s.x_down.scales, s.act_done,
             }, engine.ProductPush{ .groups = width / 256, .tiles = t.count, .rows = rows, .stride = inner });
             self.product(cmd, &l.down, s.x_down, &self.y, .{ .columns = inner, .to = width, .rows = rows });

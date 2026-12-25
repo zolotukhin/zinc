@@ -26,7 +26,7 @@ const LogitAdjust = @import("kl_eval.zig").LogitAdjust;
 const log = std.log.scoped(.forward_glimmer);
 const Buffer = buffer.CudaBuffer;
 const Token = plan.Token;
-pub const source = @embedFile("../shaders/cuda/glimmer.cu");
+pub const source = @embedFile("../shaders/cuda/glimmer_loops.cu") ++ "\n" ++ @embedFile("../shaders/cuda/glimmer.cu");
 /// This engine's module in the context (rocm_create_pipeline).
 pub const kernel_module = 1;
 
@@ -67,6 +67,7 @@ const Kernel = enum {
     glimmer_gate_up_t1,
     glimmer_gate_up_t2,
     glimmer_gate_up_t4,
+    glimmer_gate_up_wide,
     glimmer_head_t1,
     glimmer_head_t2,
     glimmer_head_t4,
@@ -100,7 +101,7 @@ pub const Input = struct {
         const tiles = rows / 16;
         var self: Input = .{ .values = try buffer.createBuffer(ctx, groups * tiles * 4096) };
         errdefer buffer.freeBuffer(&self.values);
-        self.scales = try buffer.createBuffer(ctx, (groups + 1) / 2 * tiles * 256);
+        self.scales = try buffer.createBuffer(ctx, groups * tiles * 256);
         return self;
     }
 
@@ -642,7 +643,8 @@ pub const ForwardGlimmer = struct {
             });
             self.product(&cmd, &layer.out, &self.x_out, attn_width, n, t);
             self.norm(&cmd, layer.after_attn, layer.ffn_norm, .{ .rows = n, .tiles = t.count });
-            self.launch(&cmd, wide(Kernel, "glimmer_gate_up", t.width), .{ across, 2 * inner / panel_rows / group_panels, 1 }, 256, &.{
+            const gate_up = gateUp(Kernel, t);
+            self.launch(&cmd, gate_up.kernel, .{ across, gate_up.blocks, 1 }, 256, &.{
                 &layer.gate_up, &self.x.values, &self.x.scales, &self.act, &self.x_down.values, &self.x_down.scales, &self.act_done,
             }, ProductPush{ .groups = width / 256, .tiles = t.count, .rows = n, .stride = inner });
             self.product(&cmd, &layer.down, &self.x_down, inner, n, t);
@@ -1111,8 +1113,16 @@ pub const ForwardGlimmer = struct {
 
 /// Room for a matrix in the kernels' panels of 16 rows.
 pub fn panels(ctx: ?*shim.CudaCtx, rows: usize, columns: usize) !Buffer {
-    const groups = columns / 256;
-    return buffer.createBuffer(ctx, rows / panel_rows * ((groups + 7) / 8 * 512 + groups * 2048));
+    const pairs = @divExact(columns, 512);
+    return buffer.createBuffer(ctx, rows / panel_rows * pairs * (128 + 2 * 2048));
+}
+
+/// The kernel for the gate and up products of `t`, and its blocks a tile block. Above 64 rows two panels a wave are
+/// quicker: they read the inputs from shared memory half as often, and there are still enough blocks for all processors.
+pub fn gateUp(comptime Kernels: type, t: @TypeOf(plan.tiles(1))) struct { kernel: Kernels, blocks: u32 } {
+    const blocks = 2 * inner / panel_rows / group_panels;
+    if (t.count > 4) return .{ .kernel = .glimmer_gate_up_wide, .blocks = blocks / 2 };
+    return .{ .kernel = wide(Kernels, "glimmer_gate_up", t.width), .blocks = blocks };
 }
 
 /// The kernel of a family for products of 16, 32 or 64 rows a launch group.
