@@ -22,8 +22,8 @@
 // The cases cover Qwen4's shape and two small ones, F32 and F16 conv
 // kernels, A and dt bias, every gated-norm flag with and without the
 // prefetch (d_conv 4), and 2 to 8 rows per verify. With the prefetch they run
-// again with ssm_decode_fused_pp_chain in place of both of this tree's scans,
-// its wait already met; it must count its n_group blocks done each time.
+// again with ssm_decode_fused_pp_wait in place of both of this tree's scans,
+// its wait already met.
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -37,7 +37,7 @@ typedef struct {
     unsigned ssm_a_is_f16, dt_bias_is_f16, gn_flags, n_tok;
 } FusedPush;
 typedef struct { FusedPush base; unsigned n_replay; } ReplayPush;
-typedef struct { FusedPush base; unsigned n_replay, target; } ChainPush;
+typedef struct { FusedPush base; unsigned n_replay, target; } WaitPush;
 typedef struct { unsigned n_group, n_tok; } RollbackPush;
 enum { D = 128, TOK_MAX = 8, HIST = 7, GUARD = 1024, REF = 0, CUR = 1 };
 
@@ -92,9 +92,8 @@ static Dims dims(Shape s) {
 }
 
 static CudaCtx *ctx[2];
-static CudaPipe *pp[2], *rollback, *replay, *chained;
+static CudaPipe *pp[2], *rollback, *replay, *waiting;
 static CudaBuf *chain_buf;
-static unsigned chain_total;
 static unsigned g_cases, g_verifies;
 
 static CudaBuf *buffer(CudaCtx *c, const void *data, size_t bytes) {
@@ -116,7 +115,7 @@ static void dispatch(CudaCmd *cmd, CudaPipe *p, Side *v, CudaBuf *state, CudaBuf
     CudaBuf *a[21] = {v->qkv, v->kernel, v->conv, v->dt, v->alpha, v->beta, v->a, state, v->z, v->norm, v->out, state_out, v->vec};
     for (int i = 0; i < HIST; i++) a[13 + i] = v->hist[i];
     a[20] = chain_buf;
-    cuda_dispatch(cmd, p, grid, blk, a, p == chained ? 21 : 20, push, size, 0);
+    cuda_dispatch(cmd, p, grid, blk, a, p == waiting ? 21 : 20, push, size, 0);
 }
 
 static void same(CudaBuf *x, CudaBuf *y, size_t words, const char *what, unsigned verify, const float *guard) {
@@ -141,7 +140,7 @@ static void same(CudaBuf *x, CudaBuf *y, size_t words, const char *what, unsigne
     free(b);
 }
 
-static void check(Shape sh, int kernel_f16, int ab_f16, unsigned gn, unsigned chain, int use_chained) {
+static void check(Shape sh, int kernel_f16, int ab_f16, unsigned gn, unsigned chain, int use_waiting) {
     const Dims d = dims(sh);
     const size_t nk = (size_t)d.conv_channels * sh.d_conv;
     const size_t kernel_bytes = nk * (kernel_f16 ? 2 : 4), ab_bytes = (size_t)d.dt_rank * (ab_f16 ? 2 : 4);
@@ -223,9 +222,9 @@ static void check(Shape sh, int kernel_f16, int ab_f16, unsigned gn, unsigned ch
         // the roles as they are; otherwise the plain scan and the swap.
         {
             CudaCmd *cmd = cuda_begin_command(ctx[CUR]);
-            const ChainPush cp = {p, pending, chain_total};
-            if (use_chained) {
-                dispatch(cmd, chained, &v[CUR], pending ? v[CUR].prev : v[CUR].live, pending ? v[CUR].live : v[CUR].prev, sh.n_group, &cp, sizeof cp);
+            if (use_waiting) {
+                const WaitPush wp = {p, pending, 0};
+                dispatch(cmd, waiting, &v[CUR], pending ? v[CUR].prev : v[CUR].live, pending ? v[CUR].live : v[CUR].prev, sh.n_group, &wp, sizeof wp);
             } else if (pending) {
                 const ReplayPush rp = {p, pending};
                 dispatch(cmd, replay, &v[CUR], v[CUR].prev, v[CUR].live, sh.n_group, &rp, sizeof rp);
@@ -237,15 +236,6 @@ static void check(Shape sh, int kernel_f16, int ab_f16, unsigned gn, unsigned ch
             pending = 0;
         }
         if (*cuda_last_error()) fail("scan");
-        if (use_chained) {
-            unsigned c[3];
-            chain_total += sh.n_group;
-            cuda_download(ctx[CUR], chain_buf, c, sizeof c);
-            if (c[0] != chain_total || c[2]) {
-                fprintf(stderr, "FAIL: %u blocks counted themselves done, not %u, or a wait gave up\n", c[0], chain_total);
-                exit(1);
-            }
-        }
         // The live state holds the state after the verify, pp_prev the one
         // before it. Its guard is the one of whichever host array it began as.
         same(v[REF].out, v[CUR].out, (size_t)T * d.d_inner, "output", k, NULL);
@@ -310,8 +300,8 @@ int main(int argc, char **argv) {
     }
     rollback = cuda_create_pipeline(ctx[REF], src[REF], "ssm_state_rollback", NULL, 0);
     replay = cuda_create_pipeline(ctx[CUR], src[CUR], "ssm_decode_fused_pp_replay", NULL, 0);
-    chained = cuda_create_pipeline(ctx[CUR], src[CUR], "ssm_decode_fused_pp_chain", NULL, 0);
-    if (!rollback || !replay || !chained) fail("compile rollback, replay or the chained scan");
+    waiting = cuda_create_pipeline(ctx[CUR], src[CUR], "ssm_decode_fused_pp_wait", NULL, 0);
+    if (!rollback || !replay || !waiting) fail("compile rollback, replay or the waiting scan");
     {
         const unsigned zero[64] = {0};
         chain_buf = buffer(ctx[CUR], zero, sizeof zero);
@@ -323,7 +313,7 @@ int main(int argc, char **argv) {
             for (int ab = 0; ab < 2; ab++)
                 for (unsigned gn = 0; gn < 8; gn++) {
                     if ((gn & 4u) && shapes[si].d_conv != 4) continue; // the prefetch needs d_conv 4
-                    for (int chained_too = 0; chained_too <= ((gn & 4u) != 0u); chained_too++) check(shapes[si], kf, ab, gn, si == 0 ? 6 : 4, chained_too);
+                    for (int w = 0; w <= ((gn & 4u) != 0u); w++) check(shapes[si], kf, ab, gn, si == 0 ? 6 : 4, w);
                 }
     printf("PASS: %u cases, %u verifies; the replaying scan matches the reference's rollback and scan word for word\n", g_cases, g_verifies);
     return 0;

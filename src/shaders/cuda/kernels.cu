@@ -3903,32 +3903,26 @@ extern "C" __global__ __launch_bounds__(512) void ssm_decode_fused_pp_replay(
 
 // ssm_decode_fused_pp_replay (n_replay 0: ssm_decode_fused_pp) launched early
 // beside the verify's input projections, whose blocks count themselves done:
-// each block loads its state and replays the rejection while they run, waits
-// for `target`, and counts itself done once its rows of `out` are written, so
-// the out projection launched early beside it can start while it stores the
-// state, with non-temporal stores (ssm_decode_fused_nt). The same values.
+// each block loads its state and replays the rejection while they run, then
+// waits for `target` of them. Its state stores are non-temporal
+// (ssm_decode_fused_nt). The same values.
 #if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
-struct SsmPpChainPush { SsmDecodeFusedPush base; unsigned n_replay, target; };
-#define ZINC_SSM_PP_CHAIN(NAME, NT) \
-    extern "C" __global__ __launch_bounds__(512) void NAME( \
-        const float* __restrict__ current_input, const unsigned char* __restrict__ conv_kernel, float* __restrict__ conv_state, \
-        const unsigned char* __restrict__ dt_bias, const float* __restrict__ alpha, const float* __restrict__ beta, \
-        const unsigned char* __restrict__ ssm_a, float* __restrict__ state, const float* __restrict__ z, \
-        const float* __restrict__ norm_weight, float* __restrict__ out, float* state_out, float* vec, float* conv_hist0, \
-        float* conv_hist1, float* conv_hist2, float* conv_hist3, float* conv_hist4, float* conv_hist5, float* conv_hist6, \
-        unsigned* chain, SsmPpChainPush pc) \
-    { \
-        float* const conv_hist[7] = {conv_hist0, conv_hist1, conv_hist2, conv_hist3, conv_hist4, conv_hist5, conv_hist6}; \
-        ssm_decode_fused_impl<2, true, NT, true, true>(current_input, conv_kernel, conv_state, dt_bias, alpha, beta, ssm_a, state, z, \
-                                                       norm_weight, out, conv_hist, nullptr, pc.base, state_out, vec, pc.n_replay, \
-                                                       chain, pc.target); \
-    }
-ZINC_SSM_PP_CHAIN(ssm_decode_fused_pp_chain, true)
-ZINC_SSM_PP_CHAIN(ssm_decode_fused_pp_chain_t, false)
-#undef ZINC_SSM_PP_CHAIN
-#elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
-extern "C" __global__ void ssm_decode_fused_pp_chain() {}
-extern "C" __global__ void ssm_decode_fused_pp_chain_t() {}
+struct SsmPpWaitPush { SsmDecodeFusedPush base; unsigned n_replay, target; };
+extern "C" __global__ __launch_bounds__(512) void ssm_decode_fused_pp_wait(
+    const float* __restrict__ current_input, const unsigned char* __restrict__ conv_kernel, float* __restrict__ conv_state,
+    const unsigned char* __restrict__ dt_bias, const float* __restrict__ alpha, const float* __restrict__ beta,
+    const unsigned char* __restrict__ ssm_a, float* __restrict__ state, const float* __restrict__ z,
+    const float* __restrict__ norm_weight, float* __restrict__ out, float* state_out, float* vec, float* conv_hist0,
+    float* conv_hist1, float* conv_hist2, float* conv_hist3, float* conv_hist4, float* conv_hist5, float* conv_hist6,
+    unsigned* chain, SsmPpWaitPush pc)
+{
+    float* const conv_hist[7] = {conv_hist0, conv_hist1, conv_hist2, conv_hist3, conv_hist4, conv_hist5, conv_hist6};
+    ssm_decode_fused_impl<2, true, true, false, true>(current_input, conv_kernel, conv_state, dt_bias, alpha, beta, ssm_a, state, z,
+                                                      norm_weight, out, conv_hist, nullptr, pc.base, state_out, vec, pc.n_replay,
+                                                      chain, pc.target);
+}
+#elif !defined(ZINC_INTEL) // NVRTC builds a no-argument stub
+extern "C" __global__ void ssm_decode_fused_pp_wait() {}
 #endif
 
 // The recurrent state after the first n_tok tokens of an ssm_decode_fused_pp
