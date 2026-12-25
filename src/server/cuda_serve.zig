@@ -575,7 +575,7 @@ pub const ServeEngine = struct {
     }
 
     /// The Qwen4 forward when its several request slots draft: a request does
-    /// while it decodes alone (`draftSlot`) or with up to three others (`draftSlots`).
+    /// while it decodes alone (`draftSlot`) or with a few others (`draftSlots`).
     /// Null on a server with one slot, whose requests take `runMtpRequest`.
     fn slotDrafting(self: *const ServeEngine) ?*forwardcuda.ForwardCuda {
         if (self.sched.slots.len == 1 or !self.mtp_capability.supports_mtp) return null;
@@ -845,15 +845,22 @@ pub const ServeEngine = struct {
         return true;
     }
 
-    /// One cycle for the requests in `slots`, all that decode: a token for
+    /// One cycle for the requests in `active`, all that decode: a token for
     /// each, and a second one for each whose draft proves right. The worker
     /// looks for new requests between cycles.
     /// @returns False when none of them can draft: they take ordinary passes.
-    fn draftSlots(self: *ServeEngine, slots: []const u32, timer_opt: *?host_io.Timer) bool {
+    fn draftSlots(self: *ServeEngine, active: []const u32, timer_opt: *?host_io.Timer) bool {
         const Qwen4 = forwardcuda.ForwardCuda;
         const q = self.slotDrafting() orelse return false;
-        const n = slots.len;
+        const n = active.len;
         if (n < 2 or n > Qwen4.slot_draft_requests) return false;
+        // Where a pass has no room for a draft each, the oldest requests draft.
+        // They leave sooner, and the others keep one long backlog for the MTP
+        // block instead of many short ones.
+        var by_age: [Qwen4.slot_draft_requests]u32 = undefined;
+        const slots = by_age[0..n];
+        @memcpy(slots, active);
+        std.mem.sort(u32, slots, self, olderRequest);
         var requests: [Qwen4.slot_draft_requests]Qwen4.SlotDraftRequest = undefined;
         for (slots, requests[0..n]) |slot, *r| {
             const req = &self.sched.slots[slot].?;
@@ -888,6 +895,10 @@ pub const ServeEngine = struct {
         }
         self.publishRows(slots, live[0..n], rows[0..n], if (timer_opt.*) |*tm| tm.read() - t0 else null);
         return true;
+    }
+
+    fn olderRequest(self: *ServeEngine, a: u32, b: u32) bool {
+        return self.sched.slots[a].?.id < self.sched.slots[b].?.id;
     }
 
     fn mtpLimits(self: *const ServeEngine, q: anytype, slot_id: u32) mtp_policy.DecodeLimits {
@@ -1180,8 +1191,8 @@ pub const ServeEngine = struct {
                 dec_buf[ndec] = slot_id;
                 ndec += 1;
             }
-            // A request that decodes alone drafts, and so do up to four
-            // together, a cycle a turn.
+            // A request that decodes alone drafts, and so do a few together, a
+            // cycle a turn.
             if (ndec == 1 and self.draftSlot(dec_buf[0], &timer_opt)) continue;
             if (self.draftSlots(dec_buf[0..ndec], &timer_opt)) continue;
             if (ndec > 0) if (fwd.slotPipeline(ndec)) |q| {

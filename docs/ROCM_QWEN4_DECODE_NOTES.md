@@ -604,7 +604,7 @@ for their code early too, which takes 1.0% off such a cycle. The gain also cover
 loss: where the linker places a kernel moves its time by up to 2%, and the new
 file had made these cycles 0.7% slower.
 
-## Two to four requests draft in one pass (built)
+## Two to six requests draft in one pass (built)
 
 A pass of several slots used to hold one token a request. More rows cost
 little: a pass of two takes 7.4 ms and one of four 8.8, since both read the same
@@ -646,14 +646,24 @@ reply is the one that the request gets alone:
 | 4        | 70            | 417            | 469         | +12%   |
 | 4        | 9,000         | 392            | 481         | +23%   |
 | 4        | 40,000        | 382            | 471         | +23%   |
+| 5        | 70            | 441            | 488         | +11%   |
+| 6        | 70            | 494            | 522         | +6%    |
 
 At temperature 1, 70-token prompts get 341 for two requests, 398 for three and
 468 for four, and at 0.7 (top-p 0.95, top-k 20) 360, 414 and 488. Three and four
 requests draft only since the kernels for eight rows: with the older ones they
-would have gained nothing. Five requests or more share passes without drafts,
-since eight rows are the most in a pass. `ZINC_SLOT_MTP_REQUESTS=N` lets at most
-N requests draft together, and `ZINC_SLOT_DRAFT_PASS=0` drafts one after the
-other.
+would have gained nothing.
+
+Eight rows are the most in a pass, so of five requests three draft and of six two:
+the oldest, because they leave sooner. Such a pass takes 14.0 ms for 6.83 tokens
+with five requests and 13.8 ms for 7.27 with six. Meanwhile the requests without a
+draft wait that long for each token instead of 11.3 and 12.2 ms, and catch up once
+the others have left: the last of five equal replies ends after 4.5 s instead of
+4.7, the last of six after 4.9 instead of 5.1. Their tokens wait for the MTP block
+until a slot has 248 of them or it gets to draft. One draft beside seven requests
+would bring about 2%, so seven and eight requests share passes without drafts.
+`ZINC_SLOT_MTP_REQUESTS=N` drafts only while at most N requests decode, and
+`ZINC_SLOT_DRAFT_PASS=0` drafts one after the other.
 `tools/validate_rocm_qwen4_slots.mjs` compares the logits of every row with those
 of the request on its own.
 
