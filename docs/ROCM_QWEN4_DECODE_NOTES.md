@@ -247,6 +247,52 @@ The resident twins pin the plain launch's order with `__fmaf_rn` and
 `__fmul_rn`. Read the plain kernel's ISA to see what it computes, and compare
 words, not tolerances.
 
+## A verify's SSM step and router beside their producers (built)
+
+A short MTP verify (two to four rows) sends two more launches early, each
+beside the launch that writes its input:
+
+- the recurrent layers' SSM step beside their input projections
+  (`ssm_decode_fused_pp_wait`, `ZINC_VERIFY_EARLY_SSM`). Each block loads its
+  state while the projections run, replays the last verify's rejection if there
+  is one, and only then waits for them. It stores the state non-temporally, as
+  decode's step does;
+- the MoE router beside the FFN mixer's launch, as the slot passes send it
+  (`ZINC_SLOT_EARLY_ROUTER`).
+
+When a verify rejects its first draft, the MTP block has one row to catch up
+on. Its K and V projections now take decode's launch (`dmmv_multi4`) instead of
+two hipBLAS calls on weights converted for each. The two sum in different
+orders, so a later draft may differ, but a reply does not: the verify decides
+every token.
+
+Times on the R9700, in one server whose cycles took turns between the
+configurations, over ten greedy replies of 800 tokens at the default context
+(740 to 810 cycles of each kind):
+
+| Cycle            | Verify, main | Cycle, main | Early step and router     | And the one-row catch-up  |
+| ---------------- | ------------ | ----------- | ------------------------- | ------------------------- |
+| 2 drafts, 3 rows | 9,502 us     | 10,672 us   | verify -2.3%, cycle -2.8% | verify -2.3%, cycle -3.4% |
+| 3 drafts, 4 rows | 10,619 us    | 12,235 us   | verify -2.1%, cycle -2.5% | verify -2.0%, cycle -2.9% |
+
+`tools/validate_rocm_slot_chain.c` compares every word of a layer's early step
+with the launches in order, `tools/validate_rocm_ssm_replay.c` does so for
+chains of verifies and rejections, and the replies match main's.
+
+Two relatives were tried and dropped:
+
+- **The gate rows of the input projections after the SSM step.** The step reads
+  them last, so they were launched behind it, which let it start sooner: about
+  0.6% to 1% more of a cycle. But then a launch waits for one that is behind it
+  in the queue, and any packet between the two with its barrier bit set makes
+  each wait for the other. That happened, and the step gave up its wait with
+  wrong results. **A launch may only wait for launches ahead of it in the
+  queue.**
+- **One-token decode's step beside its input projections.** Exact, but slower:
+  138.6 tok/s with MTP off against 141.2 with the switch off. Those projections
+  (`dmmv_multi4_wait`) have a block a row, so 12,352 blocks count themselves
+  done, where a verify's have four rows a block.
+
 ## Other resident shapes (not built)
 
 Resident B-row forms (2-4 rows, the verify's) were exact but slower. In a
