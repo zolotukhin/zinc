@@ -200,6 +200,7 @@ comptime {
     _ = @import("compute/candidate_sampler.zig");
     _ = @import("server/http.zig");
     _ = @import("server/runtime.zig");
+    _ = @import("server/slot_choice.zig");
     _ = @import("server/slot_pipeline.zig");
     _ = @import("server/slot_samplers.zig");
     if (builtin.is_test) {
