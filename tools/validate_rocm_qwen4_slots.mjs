@@ -12,9 +12,16 @@
 // from the head's compressed copy (ZINC_LOGITS_HASH). The serial and batched
 // hash multisets must equal solo's, and every reply must equal solo's. Slot
 // servers run without other settings, so the serving policy alone must pick the
-// context, the Q8 cache, no drafting and no prompt cache; --kv-cache f32 checks
-// the F32 slots ZINC_KV_CACHE=f32 asks for instead, and --sidecar attaches a
-// NextN block to check that drafting stays off with one present.
+// context, the Q8 cache and no prompt cache; --kv-cache f32 checks the F32
+// slots ZINC_KV_CACHE=f32 asks for instead.
+//
+// --sidecar attaches a NextN block, with which a slot's request drafts while it
+// decodes alone. Serial must not draft, batched runs with ZINC_SLOT_MTP=0, and
+// a fourth server drafts:
+//   drafting --parallel N, the requests 150 ms apart, so that they decode alone
+//            and together by turns
+// Its replies must equal solo's too, and solo's row hashes must all be among
+// its own, which also hold the rows of drafts that were rejected.
 //
 // --fill fills every slot at once: each prompt takes 85 to 95% of its slot's
 // context, so all N caches are nearly full together, the case that needs the
@@ -138,8 +145,11 @@ function multiset(rows) {
   return counts;
 }
 
-/** Throws unless `rows` holds exactly `reference`'s row hashes, in any order. */
-export function compareHashes(name, reference, rows) {
+/**
+ * Throws unless `rows` holds exactly `reference`'s row hashes, in any order;
+ * with `rejected`, it may hold more: the rows of rejected drafts.
+ */
+export function compareHashes(name, reference, rows, rejected = false) {
   if (reference.length === 0) throw new Error(`${name}: the reference logged no row hashes`);
   const want = multiset(reference);
   const got = multiset(rows);
@@ -147,19 +157,40 @@ export function compareHashes(name, reference, rows) {
   for (const [key, n] of want) missing += Math.max(0, n - (got.get(key) ?? 0));
   let extra = 0;
   for (const [key, n] of got) extra += Math.max(0, n - (want.get(key) ?? 0));
-  if (missing || extra)
+  if (missing || (extra && !rejected))
     throw new Error(
       `${name}: ${missing} of ${reference.length} solo row hashes missing, ${extra} unexpected`,
     );
 }
 
-/** Throws unless the run looks as its mode must: batched rows ran together, serial and solo alone. */
+/**
+ * Throws unless the run looks as its mode must: batched rows ran together,
+ * serial and solo alone, and drafting did both.
+ */
 export function checkPasses(name, rows, mode) {
   if (rows.length === 0) throw new Error(`${name}: the server logged no row hashes`);
   const widest = Math.max(0, ...rows.map((r) => r.rows));
-  if (mode === 'batched' && widest < 2)
-    throw new Error(`${name}: no row decoded in a batched pass`);
-  if (mode !== 'batched' && widest !== 1) throw new Error(`${name}: rows decoded together`);
+  if (mode === 'batched' || mode === 'drafting') {
+    if (widest < 2) throw new Error(`${name}: no row decoded in a batched pass`);
+  } else if (widest !== 1) throw new Error(`${name}: rows decoded together`);
+  if (mode !== 'drafting') return;
+  // Each pass logs its rows one after another. A verify's are all of one slot.
+  let shared = 0;
+  let verifies = 0;
+  for (let i = 0; i < rows.length; i += rows[i].rows) {
+    const slots = new Set(rows.slice(i, i + rows[i].rows).map((r) => r.slot));
+    if (slots.size > 1) shared++;
+    else if (rows[i].rows > 1) verifies++;
+  }
+  if (!shared || !verifies)
+    throw new Error(`${name}: ${shared} passes of several slots and ${verifies} verifies`);
+}
+
+/** Throws unless the replies' `mtp` results show drafting only where the mode drafts. */
+export function checkDrafts(name, results, mode) {
+  const cycles = results.reduce((sum, r) => sum + (r?.cycles ?? 0), 0);
+  if (mode === 'drafting' ? cycles === 0 : cycles > 0)
+    throw new Error(`${name}: ${cycles} drafting cycles`);
 }
 
 /**
@@ -365,8 +396,17 @@ export async function validate(opts) {
       args: ['--parallel', String(opts.slots)],
       env: { ZINC_QWEN4_SLOTS: 'serial', ...slotEnv },
     },
-    { mode: 'batched', args: ['--parallel', String(opts.slots)], env: slotEnv },
-  ].filter((m) => !((opts.fill || opts.turns) && m.mode === 'serial'));
+    {
+      mode: 'batched',
+      args: ['--parallel', String(opts.slots)],
+      env: { ...slotEnv, ...(opts.sidecar ? { ZINC_SLOT_MTP: '0' } : {}) },
+    },
+    { mode: 'drafting', args: ['--parallel', String(opts.slots)], env: slotEnv },
+  ].filter(
+    (m) =>
+      !((opts.fill || opts.turns) && m.mode === 'serial') &&
+      (opts.sidecar || m.mode !== 'drafting'),
+  );
   try {
     for (const { mode, args, env } of modes) {
       if (interrupted) throw new Error('Interrupted');
@@ -389,6 +429,7 @@ export async function validate(opts) {
         'ZINC_QWEN4_SLOTS',
         'ZINC_KV_CACHE',
         'ZINC_MTP_SIDECAR',
+        'ZINC_SLOT_MTP',
       ])
         delete inherited[key];
       server = spawn(binary, ['-m', model, '-d', '0', '-p', String(port), ...args], {
@@ -441,9 +482,11 @@ export async function validate(opts) {
           }, 200);
         }
         const asked = [];
+        const drafts = [];
         const ask = (messages, i) =>
           call('/v1/chat/completions', request(messages, opts.tokens)).then((r) => {
             asked[i] = r.usage?.prompt_tokens ?? null;
+            drafts[i] = r.mtp ?? null;
             return r.choices?.[0]?.message?.content ?? null;
           });
         const n = texts.length;
@@ -454,7 +497,10 @@ export async function validate(opts) {
             for (const [i, text] of texts.entries())
               run.replies.push(await ask(followUp(text, run.replies[i]), n + i));
         } else {
-          run.replies = await Promise.all(texts.map(ask));
+          const apart = mode === 'drafting' ? 150 : 0;
+          run.replies = await Promise.all(
+            texts.map((text, i) => sleep(i * apart).then(() => ask(text, i))),
+          );
           if (opts.turns) {
             // Last conversation first, 100 ms apart, so admission order
             // differs from the first turn's.
@@ -468,6 +514,7 @@ export async function validate(opts) {
         }
         run.seconds = Math.round(performance.now() - started) / 1000;
         run.prompt_tokens = asked;
+        run.mtp = drafts;
         console.log(`${mode}: ${run.replies.length} replies in ${run.seconds} s`);
       } finally {
         clearInterval(vramTimer);
@@ -504,14 +551,15 @@ export async function validate(opts) {
       if (run.memory_fallbacks.length)
         throw new Error(`${mode}: ${run.memory_fallbacks.length} device memory fallbacks logged`);
       if (mode !== 'solo') {
-        const pass = mode === 'batched' ? 'together' : 'one after another';
+        const pass = mode === 'serial' ? 'one after another' : 'together';
         const want = `${opts.slots} request slots of ${context} tokens, ${kv} KV cache, decoded ${pass}`;
         if (!diagnostics.includes(want))
           throw new Error(`${mode}: the server did not report ${want}`);
         // ForwardCuda logs this when a prefill primes drafting.
-        if (diagnostics.includes('Qwen4 MTP enabled'))
+        if (mode !== 'drafting' && diagnostics.includes('Qwen4 MTP enabled'))
           throw new Error(`${mode}: a slot primed drafting`);
       }
+      checkDrafts(mode, run.mtp, mode);
       run.hashes = parseHashes(diagnostics);
       run.replies_sha256 = run.replies.map((reply) => hash(String(reply)));
     }
@@ -520,7 +568,7 @@ export async function validate(opts) {
     for (const run of slots) {
       checkPasses(run.mode, run.hashes, run.mode);
       compareReplies(run.mode, solo.replies, run.replies);
-      compareHashes(run.mode, solo.hashes, run.hashes);
+      compareHashes(run.mode, solo.hashes, run.hashes, run.mode === 'drafting');
     }
     report.status = 'passed';
     return report;
@@ -564,6 +612,7 @@ if (import.meta.main) {
             : [run.vram_held_gib, run.vram_peak_gib].map((g) => Math.round(g * 100) / 100),
         ),
         row_hashes: report.runs.map((run) => run.row_hashes),
+        mtp_cycles: report.runs.map((run) => run.mtp.reduce((n, r) => n + (r?.cycles ?? 0), 0)),
         bit_identical_to_solo: true,
       }),
     );

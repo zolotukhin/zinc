@@ -146,6 +146,9 @@ pub const slot_rows_max = 8;
 /// Byte-match kernels.cu's QsaRowsPush and Qwen4PleRowsPush.
 const QsaRowsPush = extern struct { key: QsaKeyPush, q: QsaQPush, score: QsaScorePush, sel: QsaSelectPush, raw_stride: u32, pooled_stride: u32, t: SlotRows };
 const PleRowsPush = extern struct { pc: PlePush, state_stride: u32, t: SlotRows };
+/// Byte-matches kernels.cu's Qwen4KeepRowsPush: `t.pos` is a row's place in
+/// its slot's backlog of `cap` rows, `id` its token.
+pub const KeepRowsPush = extern struct { width: u32, cap: u32, id: [slot_rows_max]u32 = @splat(0), t: SlotRows = .{} };
 
 /// Bound on the block scores one selection pass holds; longer contexts score
 /// fewer tokens per pass.
@@ -275,6 +278,7 @@ const Pipes = struct {
     ple_conv: CudaPipeline,
     ple_conv_par: CudaPipeline, // the same over blocks of tokens, for a prompt chunk
     ple_conv_rows: CudaPipeline,
+    keep_rows: CudaPipeline,
     ple_rewind: CudaPipeline,
     mtp_input: CudaPipeline,
     bf16_to_f32: CudaPipeline,
@@ -758,6 +762,7 @@ pub const State = struct {
             .ple_conv = try guard.createPipeline(src, "qwen4_ple_conv"),
             .ple_conv_par = try guard.createPipeline(src, "qwen4_ple_conv_par"),
             .ple_conv_rows = try guard.createPipeline(src, "qwen4_ple_conv_rows"),
+            .keep_rows = try guard.createPipeline(src, "qwen4_slot_keep_rows"),
             .ple_rewind = try guard.createPipeline(src, "qwen4_ple_rewind"),
             .mtp_input = try guard.createPipeline(src, "qwen4_mtp_input"),
             .bf16_to_f32 = try guard.createPipeline(src, "bf16_to_f32"),
@@ -2476,6 +2481,18 @@ pub const State = struct {
         const hn = self.layout.hc * self.n;
         const push = PleRowsPush{ .pc = self.plePush(1), .state_stride = state_stride, .t = t.* };
         cmd.dispatch(&self.pipes.ple_conv_rows, .{ ceilDiv(hn, 256), t.n, 1 }, .{ 256, 1, 1 }, &.{ &sc.ple_normed, &sc.ple_value, &sc.ple_gate, &p.conv_w.gpu_buffer, state, &sc.res }, &push, @sizeOf(PleRowsPush), 0);
+    }
+
+    /// Copy rows of the residual streams, and their tokens' ids, to their
+    /// slots' backlogs. Nothing recorded after the streams' last writer may
+    /// still run when the launch before this one starts: it waits for none.
+    pub fn keepRowsDispatch(self: *const State, cmd: *command.CudaCommand, sc: *const Scratch, rows: *const CudaBuffer, ids: *const CudaBuffer, push: *const KeepRowsPush) void {
+        const bufs = [_]*const CudaBuffer{ &sc.res, rows, ids };
+        const grid = [3]u32{ ceilDiv(push.width, 1024), push.t.n, 1 };
+        if (comptime is_rocm)
+            cmd.dispatchUnordered(&self.pipes.keep_rows, grid, .{ 256, 1, 1 }, &bufs, push, @sizeOf(KeepRowsPush), 0)
+        else
+            cmd.dispatch(&self.pipes.keep_rows, grid, .{ 256, 1, 1 }, &bufs, push, @sizeOf(KeepRowsPush), 0);
     }
 
     fn plePush(self: *const State, T: u32) PlePush {

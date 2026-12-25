@@ -478,7 +478,8 @@ and current experimental CUDA.
 Native HIP/ROCm and experimental CUDA serving report `supports_mtp`,
 `mtp_default_enabled`, `mtp_request_control`, and `mtp_unavailable_reason` on
 `/health` and the active `/v1/models` entry. Support requires a model with a
-compatible NextN/MTP block (Qwen 3.8 27B, Qwen4 35B-A3B), one request slot, and successfully prepared GPU state. ROCm defaults
+compatible NextN/MTP block (Qwen 3.8 27B, Qwen4 35B-A3B), one request slot (Qwen4 drafts with 2 to 8
+slots too in builds after 0.5.1), and successfully prepared GPU state. ROCm defaults
 on; CUDA defaults off. An explicit `ZINC_MTP=0` remains an operator kill switch.
 
 ROCm builds from ZINC 0.1.3 onward also expose this control for
@@ -519,6 +520,10 @@ policy. `used` and the counters describe execution, so enabling MTP does not by
 itself justify showing it as active. A request that falls back to ordinary
 decoding reports `used: false` and a `fallback_reason`. No speedup is implied by
 support, activation, or draft acceptance alone.
+
+With several Qwen4 slots a request drafts only while no other request decodes,
+so its counters cover that part of the reply. One that never decoded alone
+reports `used: false` and `Decoded together with other requests, without drafts.`
 
 ## POST /v1/completions
 
