@@ -3988,7 +3988,8 @@ __device__ __forceinline__ float zinc_ssm_gdn_gate(float z, unsigned flags) {
 
 // MODE 0: decode. 1: keep the state after each token but the last in
 // state_hist. 2: keep each such token's update vectors in vec (stride
-// zinc_ssm_vec_stride) and write the final state to state_out.
+// zinc_ssm_vec_stride) and write the final state to state_out. 3: a slot
+// pass's rows, whose state lies in rings by position (SsmRingArgs).
 // PF (d_conv == 4; gn_flags bit 2 in the kernels below): the scan issues its
 // global loads ahead of the values' use, which the plain path waits on token
 // after token: the next token's input during this one, alpha, beta and z at
@@ -4019,6 +4020,22 @@ __device__ __forceinline__ void zinc_ssm_put_state(const float (&s)[64], float* 
         *(float4*)(to + r) = make_float4(s[r], s[r + 1u], s[r + 2u], s[r + 3u]);
 }
 
+// MODE 3. `state` holds the recurrent state after the tokens before position
+// pos - n_replay. The update vectors of the tokens since then lie in `vec`,
+// and the convolution's inputs in `conv`, each token's at row (position %
+// rows). So this step replays those n_replay tokens in registers, value for
+// value (ssm_state_rollback), adds its own tokens' rows to the rings and
+// leaves `state` as it is: tokens a verify rejects need no undoing, the next
+// step just replays fewer. With `store` the replayed state, all of it from
+// accepted tokens, goes back to `state`. The convolution's oldest home_taps
+// inputs are still in the ordinary ring, from its row home_first on.
+#define ZINC_SSM_REPLAY_MAX 7u
+struct SsmRingArgs {
+    float* conv;
+    float* vec;
+    unsigned conv_rows, vec_rows, pos, n_replay, store, home_taps, home_first;
+};
+
 template <int MODE, bool PF = false, bool NT = false, bool SIG = false, bool WAIT = false>
 __device__ __forceinline__ void ssm_decode_fused_impl(
     const float* __restrict__ current_input, const unsigned char* __restrict__ conv_kernel,
@@ -4027,7 +4044,7 @@ __device__ __forceinline__ void ssm_decode_fused_impl(
     float* __restrict__ state, const float* __restrict__ z, const float* __restrict__ norm_weight,
     float* __restrict__ out, float* const* conv_hist, float* const* state_hist, SsmDecodeFusedPush pc,
     float* state_out = nullptr, float* __restrict__ vec = nullptr, unsigned n_replay = 0u, unsigned* chain = nullptr,
-    unsigned wait_target = 0u)
+    unsigned wait_target = 0u, SsmRingArgs ra = {})
 {
     constexpr unsigned D = 128u, RPL = 64u;
     __shared__ __align__(16) float qk[2u * D]; // normalized Q, then K
@@ -4036,6 +4053,7 @@ __device__ __forceinline__ void ssm_decode_fused_impl(
     __shared__ float red[16];
     __shared__ float tot[4];
     __shared__ float gb[4];
+    __shared__ __align__(16) float rl[MODE == 3 ? ZINC_SSM_REPLAY_MAX * (3u * D + 4u) : 1u];
     const unsigned g = blockIdx.x, t = threadIdx.x, lane = t & 31u, wid = t >> 5;
     const unsigned qk_dim = D * pc.n_group;
     ConvPreparePush cp = {pc.conv_channels, pc.d_conv, pc.kernel_is_f16, pc.state_offset,
@@ -4058,10 +4076,23 @@ __device__ __forceinline__ void ssm_decode_fused_impl(
             cw[ki] = pc.kernel_is_f16 != 0u ? zinc_half_to_float(((const unsigned short*)conv_kernel)[k_idx])
                                             : ((const float*)conv_kernel)[k_idx];
         }
-        const unsigned o0 = pc.state_offset, o1 = o0 + 1u >= 3u ? o0 - 2u : o0 + 1u, o2 = o0 + 2u >= 3u ? o0 - 1u : o0 + 2u;
-        ring0 = conv_state[(size_t)o0 * pc.conv_channels + ch];
-        ring1 = conv_state[(size_t)o1 * pc.conv_channels + ch];
-        ring2 = conv_state[(size_t)o2 * pc.conv_channels + ch];
+        if constexpr (MODE == 3) {
+            float tap[3];
+#pragma unroll
+            for (unsigned k = 0; k < 3u; ++k) {
+                const float* from = k < ra.home_taps ? conv_state + (size_t)((ra.home_first + k) % 3u) * pc.conv_channels
+                                                     : ra.conv + (size_t)((ra.pos + ra.conv_rows - 3u + k) % ra.conv_rows) * pc.conv_channels;
+                tap[k] = from[ch];
+            }
+            ring0 = tap[0];
+            ring1 = tap[1];
+            ring2 = tap[2];
+        } else {
+            const unsigned o0 = pc.state_offset, o1 = o0 + 1u >= 3u ? o0 - 2u : o0 + 1u, o2 = o0 + 2u >= 3u ? o0 - 1u : o0 + 2u;
+            ring0 = conv_state[(size_t)o0 * pc.conv_channels + ch];
+            ring1 = conv_state[(size_t)o1 * pc.conv_channels + ch];
+            ring2 = conv_state[(size_t)o2 * pc.conv_channels + ch];
+        }
         // WAIT: the input is the producer's; it is read after the wait below.
         if constexpr (!WAIT) ci_next = current_input[ch];
         if (t == 0u || t == 32u) {
@@ -4071,6 +4102,18 @@ __device__ __forceinline__ void ssm_decode_fused_impl(
                                              : ((const float*)ssm_a)[gh];
         }
         if (t < 2u * D) nw_pf = norm_weight[((pc.gn_flags & 1u) != 0u) ? (g_base + g_i) : (g_i % pc.d_state)];
+    }
+    // MODE 3: the vectors to replay, one value of each a thread: the group's K,
+    // then each head's d, then their decays. They go through LDS, since every
+    // lane of a wave reads the same K.
+    float rv[ZINC_SSM_REPLAY_MAX];
+    if constexpr (MODE == 3) {
+        const unsigned at = t < D ? g * D + t : t < 3u * D ? qk_dim + (g + ((t - D) >> 7) * pc.n_group) * D + (t & 127u)
+                                              : 3u * qk_dim + g + (t & 1u) * pc.n_group;
+#pragma unroll
+        for (unsigned k = 0; k < ZINC_SSM_REPLAY_MAX; ++k)
+            if (k < ra.n_replay && t < 3u * D + 2u)
+                rv[k] = ra.vec[(size_t)((ra.pos - ra.n_replay + k) % ra.vec_rows) * zinc_ssm_vec_stride(pc.n_group) + at];
     }
     float s[RPL];
 #pragma unroll
@@ -4100,6 +4143,30 @@ __device__ __forceinline__ void ssm_decode_fused_impl(
         }
         zinc_ssm_put_state<NT>(s, srow);
         __syncthreads();
+    }
+    if constexpr (MODE == 3) {
+        // The same replay from the staged vectors, and nothing to order: this
+        // launch writes other rows of the ring than it replays.
+        if (ra.n_replay != 0u) {
+#pragma unroll
+            for (unsigned k = 0; k < ZINC_SSM_REPLAY_MAX; ++k)
+                if (k < ra.n_replay && t < 3u * D + 2u) rl[k * (3u * D + 4u) + t] = rv[k];
+            __syncthreads();
+            for (unsigned k = 0; k < ra.n_replay; ++k) {
+                const float* tv = rl + k * (3u * D + 4u);
+                const float* kk = tv + sub * RPL;
+                const float d = tv[D + hh * D + col], gg = tv[3u * D + hh];
+#pragma unroll
+                for (unsigned r = 0; r < RPL; r += 4u) {
+                    const float4 k4 = *(const float4*)(kk + r);
+                    s[r] = fmaf(gg, s[r], k4.x * d);
+                    s[r + 1u] = fmaf(gg, s[r + 1u], k4.y * d);
+                    s[r + 2u] = fmaf(gg, s[r + 2u], k4.z * d);
+                    s[r + 3u] = fmaf(gg, s[r + 3u], k4.w * d);
+                }
+            }
+        }
+        if (ra.store != 0u) zinc_ssm_put_state<NT>(s, srow);
     }
 #if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
     // WAIT: launched early beside the launch that writes this step's inputs
@@ -4132,7 +4199,8 @@ __device__ __forceinline__ void ssm_decode_fused_impl(
             sum += cw[1] * ring1;
             sum += cw[2] * ring2;
             sum += cw[3] * ci;
-            conv_state[(size_t)cp.state_offset * pc.conv_channels + ch] = ci;
+            if constexpr (MODE == 3) ra.conv[(size_t)((ra.pos + tok) % ra.conv_rows) * pc.conv_channels + ch] = ci;
+            else conv_state[(size_t)cp.state_offset * pc.conv_channels + ch] = ci;
             val = sum / (1.0f + expf(-sum));
             ring0 = ring1;
             ring1 = ring2;
@@ -4141,9 +4209,10 @@ __device__ __forceinline__ void ssm_decode_fused_impl(
             val = zinc_ssm_conv_silu(ch, current_input + (size_t)tok * pc.conv_channels, conv_kernel, conv_state, cp);
         }
         cp.state_offset = cp.state_offset + 1u == pc.d_conv - 1u ? 0u : cp.state_offset + 1u;
-        const bool keep = MODE != 0 && tok + 1u < pc.n_tok;
-        float* const tv = MODE == 2 ? vec + (size_t)tok * zinc_ssm_vec_stride(pc.n_group) : nullptr;
-        if (keep) {
+        const bool keep = MODE == 3 || (MODE != 0 && tok + 1u < pc.n_tok);
+        float* const tv = MODE == 3 ? ra.vec + (size_t)((ra.pos + tok) % ra.vec_rows) * zinc_ssm_vec_stride(pc.n_group)
+                          : MODE == 2 ? vec + (size_t)tok * zinc_ssm_vec_stride(pc.n_group) : nullptr;
+        if (MODE != 3 && keep) {
             float* ring = conv_hist[tok];
             if constexpr (PF) {
                 // The ring after this token, oldest first from the new offset.
@@ -4181,7 +4250,7 @@ __device__ __forceinline__ void ssm_decode_fused_impl(
             const unsigned o = t == 0u ? 0u : 2u;
             gb[o] = expf(sp * ssm_a_val);
             gb[o + 1u] = 1.0f / (1.0f + expf(-beta_v));
-            if (MODE == 2 && keep) tv[3u * qk_dim + h] = gb[o];
+            if ((MODE == 2 || MODE == 3) && keep) tv[3u * qk_dim + h] = gb[o];
         }
         __syncthreads();
         if (wid < 2u) {
@@ -4193,7 +4262,7 @@ __device__ __forceinline__ void ssm_decode_fused_impl(
         if (t < D) qk[t] = val * (rsqrtf(fmaxf(tot[0], 1e-12f)) / sqrtf((float)pc.d_state));
         else if (t < 2u * D) {
             qk[t] = val * rsqrtf(fmaxf(tot[1], 1e-12f));
-            if (MODE == 2 && keep) tv[g * D + (t - D)] = qk[t];
+            if ((MODE == 2 || MODE == 3) && keep) tv[g * D + (t - D)] = qk[t];
         } else vv[t - 2u * D] = val;
         __syncthreads();
 
@@ -4217,6 +4286,11 @@ __device__ __forceinline__ void ssm_decode_fused_impl(
             float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;
 #pragma unroll
             for (unsigned r = 0; r < RPL; r += 4u) {
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
+                // K and Q load a quarter at a time: 192 VGPRs then do, which
+                // lets two blocks share a WGP.
+                if (MODE == 3 && r % (RPL / 4u) == 0u) asm volatile("" : : : "memory");
+#endif
                 const float4 k4 = *(const float4*)(kk + r);
                 const float4 q4 = *(const float4*)(qq + r);
                 s[r] = fmaf(gg, s[r], k4.x * d);
@@ -4231,7 +4305,7 @@ __device__ __forceinline__ void ssm_decode_fused_impl(
             float o = (c0 + c1) + (c2 + c3);
             o += __shfl_xor_sync(0xffffffffu, o, 1);
             if (sub == 0u) ob[hh * D + col] = o;
-            if (MODE == 2 && keep && sub == 0u) tv[qk_dim + (g + hh * pc.n_group) * D + col] = d;
+            if ((MODE == 2 || MODE == 3) && keep && sub == 0u) tv[qk_dim + (g + hh * pc.n_group) * D + col] = d;
             if (MODE == 1 && keep) {
                 float* row = state_hist[tok] + (srow - state);
 #pragma unroll
@@ -4281,7 +4355,7 @@ __device__ __forceinline__ void ssm_decode_fused_impl(
     // while this block stores the state (zinc_chain_signal).
     if constexpr (SIG) zinc_chain_signal(chain);
 #endif
-    zinc_ssm_put_state<NT>(s, MODE == 2 ? state_out + (srow - state) : srow);
+    if constexpr (MODE != 3) zinc_ssm_put_state<NT>(s, MODE == 2 ? state_out + (srow - state) : srow);
 }
 
 extern "C" __global__ __launch_bounds__(512) void ssm_decode_fused(
@@ -4426,6 +4500,94 @@ extern "C" __global__ void ssm_decode_fused_rows_nt() {}
 extern "C" __global__ void ssm_decode_fused_rows_nt_sig() {}
 extern "C" __global__ void ssm_decode_fused_rows_nt_wait() {}
 extern "C" __global__ void ssm_decode_fused_rows_nt_wait_sig() {}
+#endif
+
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
+// Qwen4's slot rows with the slots' recurrent state in rings by position
+// (MODE 3 of ssm_decode_fused_impl): the step of every entry, some slot's
+// n_tok consecutive rows of the pass, in one launch. Each layer keeps its
+// slots' regions one after another in `state` (state_stride floats apart),
+// `conv_home` (the ordinary three-row rings), `conv_ring` and `vec_ring`.
+// flags: tokens | replayed tokens << 8 | store << 16 | home taps << 20 |
+// first home row << 24. Each block waits for `target` producers of its inputs
+// after its own loads, and counts itself done once its rows' `out` is written.
+// Each row's values are ssm_decode_fused's. grid = (n_group, entries),
+// block = 512. Requires d_conv == 4.
+struct SsmSlotRowsPush {
+    SsmDecodeFusedPush base;  // state_offset and n_tok are per entry
+    unsigned state_stride, conv_rows, vec_rows, target;
+    unsigned slot[ZINC_SSM_ROWS_MAX], row[ZINC_SSM_ROWS_MAX], pos[ZINC_SSM_ROWS_MAX], flags[ZINC_SSM_ROWS_MAX];
+};
+extern "C" __global__ __launch_bounds__(512) void ssm_decode_slot_rows(
+    const float* __restrict__ current_input, const unsigned char* __restrict__ conv_kernel, float* __restrict__ conv_home,
+    const unsigned char* __restrict__ dt_bias, const float* __restrict__ alpha, const float* __restrict__ beta,
+    const unsigned char* __restrict__ ssm_a, float* __restrict__ state, const float* __restrict__ z,
+    const float* __restrict__ norm_weight, float* __restrict__ out, float* conv_ring, float* vec_ring, unsigned* chain,
+    SsmSlotRowsPush pc) {
+    const unsigned e = blockIdx.y, slot = pc.slot[e], r = pc.row[e], flags = pc.flags[e];
+    SsmDecodeFusedPush p = pc.base;
+    p.n_tok = flags & 255u;
+    const SsmRingArgs ra = {conv_ring + (size_t)slot * pc.conv_rows * p.conv_channels,
+                            vec_ring + (size_t)slot * pc.vec_rows * zinc_ssm_vec_stride(p.n_group),
+                            pc.conv_rows, pc.vec_rows, pc.pos[e], (flags >> 8) & 255u, (flags >> 16) & 1u,
+                            (flags >> 20) & 3u, (flags >> 24) & 3u};
+    ssm_decode_fused_impl<3, true, true, true, true>(
+        current_input + (size_t)r * p.conv_channels, conv_kernel, conv_home + (size_t)slot * 3u * p.conv_channels, dt_bias,
+        alpha + (size_t)r * p.dt_rank, beta + (size_t)r * p.dt_rank, ssm_a, state + (size_t)slot * pc.state_stride,
+        z + (size_t)r * p.d_inner, norm_weight, out + (size_t)r * p.d_inner, nullptr, nullptr, p, nullptr, nullptr, 0u, chain,
+        pc.target, ra);
+}
+
+// Take a slot's state out of the rings: `state` gets the tokens before `pos`
+// it lags behind (n_replay), and the ordinary convolution ring, from row 0
+// on, the last three inputs, of which home_taps are still in it. The state
+// is then what ssm_decode_fused leaves with its next offset 0.
+// grid = n_group, block = 512; conv_channels == 512 * n_group.
+struct SsmSlotHomePush {
+    unsigned conv_channels, n_group, conv_rows, vec_rows, pos, n_replay, home_taps, home_first;
+};
+extern "C" __global__ __launch_bounds__(512) void ssm_slot_rows_home(float* state, float* conv_home, const float* conv_ring,
+                                                                     const float* vec_ring, SsmSlotHomePush pc) {
+    constexpr unsigned D = 128u, RPL = 64u;
+    const unsigned g = blockIdx.x, t = threadIdx.x;
+    const unsigned hh = t >> 8, col = (t & 255u) >> 1, sub = t & 1u;
+    const unsigned head = g + hh * pc.n_group, qk_dim = D * pc.n_group, ch = g * 512u + t;
+    float tap[3];
+#pragma unroll
+    for (unsigned k = 0; k < 3u; ++k) {
+        const float* from = k < pc.home_taps ? conv_home + (size_t)((pc.home_first + k) % 3u) * pc.conv_channels
+                                             : conv_ring + (size_t)((pc.pos + pc.conv_rows - 3u + k) % pc.conv_rows) * pc.conv_channels;
+        tap[k] = from[ch];
+    }
+#pragma unroll
+    for (unsigned k = 0; k < 3u; ++k) conv_home[(size_t)k * pc.conv_channels + ch] = tap[k];
+    if (pc.n_replay == 0u) return;
+    float* srow = state + ((size_t)head * D + col) * D + sub * RPL;
+    float s[RPL];
+#pragma unroll
+    for (unsigned r = 0; r < RPL; r += 4u) {
+        const float4 v4 = *(const float4*)(srow + r);
+        s[r] = v4.x; s[r + 1u] = v4.y; s[r + 2u] = v4.z; s[r + 3u] = v4.w;
+    }
+    for (unsigned tok = 0; tok < pc.n_replay; ++tok) {
+        const float* tv = vec_ring + (size_t)((pc.pos - pc.n_replay + tok) % pc.vec_rows) * zinc_ssm_vec_stride(pc.n_group);
+        const float* kk = tv + g * D + sub * RPL;
+        const float d = tv[qk_dim + head * D + col], gg = tv[3u * qk_dim + head];
+#pragma unroll
+        for (unsigned r = 0; r < RPL; r += 4u) {
+            const float4 k4 = *(const float4*)(kk + r);
+            s[r] = fmaf(gg, s[r], k4.x * d);
+            s[r + 1u] = fmaf(gg, s[r + 1u], k4.y * d);
+            s[r + 2u] = fmaf(gg, s[r + 2u], k4.z * d);
+            s[r + 3u] = fmaf(gg, s[r + 3u], k4.w * d);
+        }
+    }
+#pragma unroll
+    for (unsigned r = 0; r < RPL; r += 4u) *(float4*)(srow + r) = make_float4(s[r], s[r + 1u], s[r + 2u], s[r + 3u]);
+}
+#elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
+extern "C" __global__ void ssm_decode_slot_rows() {}
+extern "C" __global__ void ssm_slot_rows_home() {}
 #endif
 
 extern "C" __global__ __launch_bounds__(512) void ssm_decode_fused_history(

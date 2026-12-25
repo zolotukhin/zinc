@@ -341,14 +341,18 @@ download is 34.9 GB.
   greedy (400-token replies) instead of about 154, and every reply is the
   same with and without drafts, whichever requests come and go. The draft
   head reads each prompt too, which adds 1 to 2% to its time.
-  `ZINC_SLOT_MTP=0` turns this off. Each slot keeps its own prompt checkpoint, about 60 MB, and the
+  `ZINC_SLOT_MTP=0` turns this off. A shared pass writes what its tokens
+  change in each slot's recurrent state, 25 KB a layer, and stores the whole
+  2 MB state only every sixth pass. `ZINC_SLOT_RINGS=0` stores it every pass:
+  the same replies, 2 to 4% slower. Each slot keeps its own prompt
+  checkpoint, about 60 MB, and the
   server sends a returning conversation to the free slot that holds its
   prefix, so a turn prefills only what is new, with the reply it would get
   from a full prefill. Four 52K to 56K-token conversations took 1.4 s for
   their second turn together, against 33.9 s without the checkpoints
   (`ZINC_PROMPT_CACHE=0`).
   On the R9700 with the drafting sidecar attached, as a managed install has
-  it, 4 and 8 Q8 slots hold 27.7 and 28.1 GiB once loaded, checkpoints
+  it, 4 and 8 Q8 slots hold 27.9 and 28.4 GiB once loaded, checkpoints
   included. With every slot nearly full at once (four prompts of 56K to 62K
   tokens, or eight of 28K to 31K), they reach at most 31.5 GiB of 31.9, as
   the F16 weight cache fills, and log no allocation outside it and no
