@@ -2,12 +2,18 @@
 // short kernels (a Qwen4 decode step has about 380 in a row). Included by
 // rocm_shim.c only.
 //
-// Between two dependent kernels on RDNA4, most of the time goes to HIP's
+// Between two dependent kernels on RDNA4, much of the time goes to HIP's
 // packet, not to the order of the launches. HIP (10.2, gfx12.0) gives every
 // packet a system-scope acquire fence and keeps kernel arguments in host
-// memory, so each launch waits for a cache invalidation and then for a read
+// memory, so each launch waits for a cache invalidation and then for reads
 // over PCIe. Here the arguments sit in video memory, which the CPU writes
-// through the PCIe aperture, and the fence covers this GPU only.
+// through the PCIe aperture, and the fence covers this GPU only. On an R9700
+// two dependent kernels follow each other in 2.4 us instead of 4.3.
+//
+// The argument memory is cached, so the L2 may hold what a block of the ring
+// held a lap ago, and an agent-scope acquire keeps the L2. The first launch of
+// every lap therefore acquires at system scope, behind everything before it
+// (fresh); a block is written once a lap.
 //
 // The queue runs next to HIP's stream, and nothing orders the two but the
 // host: whichever is used next first waits until the other is idle
@@ -27,7 +33,6 @@
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
 #include <hsa/hsa_ven_amd_loader.h>
-#include <pthread.h>
 
 #define DIRECT_API(X)                       \
     X(hsa_init)                             \
@@ -71,7 +76,6 @@ struct DirectQueue {
     void* lib;
     int inited;
     hsa_ven_amd_loader_1_03_pfn_t loader;
-    pthread_mutex_t lock;
     hsa_agent_t gpu, cpu;
     hsa_amd_memory_pool_t vram;
     hsa_queue_t* queue;
@@ -158,7 +162,6 @@ static void direct_free(CudaCtx* ctx) {
     if (dq->landing) hipHostFree(dq->landing);
     if (dq->inited) dq->hsa_shut_down();
     if (dq->lib) dlclose(dq->lib);
-    pthread_mutex_destroy(&dq->lock);
     free(dq);
     ctx->dq = NULL;
     if (direct_ctx == ctx) direct_ctx = NULL;
@@ -170,7 +173,6 @@ static int direct_open(CudaCtx* ctx) {
     ctx->dq_refused = 1; // until everything below has worked
     DirectQueue* dq = (DirectQueue*)calloc(1, sizeof *dq);
     if (!dq) return 0;
-    pthread_mutex_init(&dq->lock, NULL);
     ctx->dq = dq;
     void* probe = NULL;
     dq->lib = dlopen("libhsa-runtime64.so.1", RTLD_NOW | RTLD_NOLOAD);
@@ -202,9 +204,9 @@ static int direct_open(CudaCtx* ctx) {
     hsa_amd_memory_pool_access_t access = HSA_AMD_MEMORY_POOL_ACCESS_NEVER_ALLOWED;
     dq->hsa_amd_agent_memory_pool_get_info(dq->cpu, dq->vram, HSA_AMD_AGENT_MEMORY_POOL_INFO_ACCESS, &access);
     if (access == HSA_AMD_MEMORY_POOL_ACCESS_NEVER_ALLOWED) goto refused;
-    // Uncached, as argument memory always is on a discrete GPU: the L2 does
-    // not see the CPU's writes.
-    if (dq->hsa_amd_memory_pool_allocate(dq->vram, DIRECT_ARGS, HSA_AMD_MEMORY_POOL_UNCACHED_FLAG, (void**)&dq->args) != HSA_STATUS_SUCCESS ||
+    // Cached: see the note on laps at the top. Uncached memory
+    // (HSA_AMD_MEMORY_POOL_UNCACHED_FLAG) costs every launch 0.5 us more.
+    if (dq->hsa_amd_memory_pool_allocate(dq->vram, DIRECT_ARGS, 0, (void**)&dq->args) != HSA_STATUS_SUCCESS ||
         dq->hsa_amd_agents_allow_access(1, &dq->cpu, NULL, dq->args) != HSA_STATUS_SUCCESS)
         goto refused;
     if (hipHostMalloc((void**)&dq->landing, DIRECT_COPY_MAX, hipHostMallocDefault) != hipSuccess) goto refused;
@@ -225,6 +227,16 @@ refused:
 
 // ---- Packets ----------------------------------------------------------------
 
+// The packet ring may be video memory too (HSA_ALLOCATE_QUEUE_DEV_MEM=1),
+// where the CPU's stores are write-combined and only a fence orders them.
+static void direct_fence(void) {
+#if defined(__x86_64__)
+    __builtin_ia32_sfence();
+#else
+    atomic_thread_fence(memory_order_seq_cst);
+#endif
+}
+
 static void direct_put(DirectQueue* dq, const void* packet, uint16_t header) {
     const uint64_t at = dq->hsa_queue_add_write_index_relaxed(dq->queue, 1);
     while (at - dq->hsa_queue_load_read_index_scacquire(dq->queue) >= dq->queue->size) {}
@@ -233,7 +245,9 @@ static void direct_put(DirectQueue* dq, const void* packet, uint16_t header) {
     memcpy(&first, packet, sizeof first);
     memcpy(slot + 4, (const char*)packet + 4, 60);
     // The header goes last: it makes the packet valid.
+    direct_fence();
     atomic_store_explicit((_Atomic uint32_t*)slot, (first & 0xffff0000u) | header, memory_order_release);
+    direct_fence();
     dq->hsa_signal_store_screlease(dq->queue->doorbell_signal, (hsa_signal_value_t)at);
 }
 
@@ -279,7 +293,7 @@ static char* direct_block(CudaCtx* ctx, size_t size) {
     DirectQueue* dq = ctx->dq;
     uint64_t at = (dq->args_at + DIRECT_ALIGN - 1) & ~(uint64_t)(DIRECT_ALIGN - 1);
     if (at % DIRECT_ARGS + size > DIRECT_ARGS) at += DIRECT_ARGS - at % DIRECT_ARGS;
-    // A scalar cache may still hold what an earlier lap left here.
+    // The caches may still hold what an earlier lap left here.
     if (at % DIRECT_ARGS == 0) dq->fresh = 1;
     while (at + size > dq->args_done + DIRECT_ARGS)
         if (!direct_wait(ctx, dq->done < dq->issued ? dq->done + 1 : direct_ticket(ctx))) return NULL;
