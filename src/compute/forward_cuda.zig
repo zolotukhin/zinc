@@ -4534,11 +4534,15 @@ pub const ForwardCuda = struct {
         return self.q4PassFinish(out);
     }
 
-    /// Most requests that draft together: with a draft each, four fill a pass
-    /// of eight rows, the most that rowsKernels' kernels take.
+    /// Most requests in a pass that holds drafts too. A pass has at most eight
+    /// rows, the most that rowsKernels' kernels take: with a draft each, four
+    /// requests fill it, and of five or six the first ones draft in the rows
+    /// that are left. One draft beside seven requests would not pay for itself.
     /// ZINC_SLOT_MTP_REQUESTS=N lowers it; 1 leaves drafting to a request that
     /// decodes alone.
-    pub const slot_draft_requests = 4;
+    pub const slot_draft_requests = 6;
+    /// Most drafts in such a pass.
+    const slot_drafts = qwen4_cuda.rows_max / 2;
 
     /// One request of slotDraftCycle.
     pub const SlotDraftRequest = struct {
@@ -4581,9 +4585,11 @@ pub const ForwardCuda = struct {
 
     /// Decode the next token of each of `requests` in one pass, and the token
     /// after it for each whose draft proves right: such a request has two rows
-    /// in the pass, its last token and the draft. A request's tokens are the
-    /// ones it gets alone. A wrong draft costs its slot nothing: the recurrent
-    /// state is in the rings (Q4SlotRings), where the next pass passes it over.
+    /// in the pass, its last token and the draft. The first of `requests` that
+    /// can draft do, as many as the pass has rows for. A request's tokens are
+    /// the ones it gets alone. A wrong draft costs its slot nothing: the
+    /// recurrent state is in the rings (Q4SlotRings), where the next pass passes
+    /// it over.
     pub fn slotDraftCycle(self: *ForwardCuda, requests: []const SlotDraftRequest, out: []SlotDraftTokens) !void {
         const s = self.q4_slots orelse return error.SlotStateNotAllocated;
         std.debug.assert(requests.len <= slot_draft_requests and out.len == requests.len);
@@ -4599,8 +4605,10 @@ pub const ForwardCuda = struct {
         var slots: [q4_max_slots]u32 = undefined;
         var first: [slot_draft_requests]u32 = undefined;
         var B: u32 = 0;
+        var free = qwen4_cuda.rows_max - @as(u32, @intCast(requests.len));
         for (requests, out, first[0..requests.len]) |*r, *o, *row| {
-            o.* = .{ .drafted = self.slotDrafts(r) };
+            o.* = .{ .drafted = free > 0 and self.slotDrafts(r) };
+            free -= @intFromBool(o.drafted);
             row.* = B;
             for (0..if (o.drafted) 2 else 1) |k| {
                 tokens[B] = r.output[r.output.len - 1];
@@ -4649,11 +4657,11 @@ pub const ForwardCuda = struct {
         // An MTP block with other expert types runs a token at a time.
         // ZINC_SLOT_DRAFT_PASS=0 does so with any.
         const together = self.moeWaveOk(L) and self.moeFusedRouterOk(L) and envFlag("ZINC_SLOT_DRAFT_PASS", true);
-        try self.ensureEmbedTokCap(2 * slot_draft_requests);
-        var rows: [2 * slot_draft_requests]Q4Row = undefined;
+        try self.ensureEmbedTokCap(2 * slot_drafts);
+        var rows: [2 * slot_drafts]Q4Row = undefined;
         // The residual row before each of them, among its slot's rows.
         var before: qwen4_cuda.SlotRows = .{};
-        var vocab: [slot_draft_requests]mtp_draft_vocab.DraftVocab = undefined;
+        var vocab: [slot_drafts]mtp_draft_vocab.DraftVocab = undefined;
         var n: u32 = 0;
         for (requests, out, first) |*r, o, row| {
             if (!o.drafted) continue;
