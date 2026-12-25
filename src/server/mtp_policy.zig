@@ -64,7 +64,7 @@ pub const DecodeLimits = struct {
     draft_limit: u32 = 3,
 
     /// Tokens the reply may have in this context.
-    fn outputTokens(self: DecodeLimits) u32 {
+    pub fn outputTokens(self: DecodeLimits) u32 {
         return @min(self.max_tokens, self.max_context -| self.initial_position);
     }
 };

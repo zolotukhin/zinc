@@ -521,8 +521,8 @@ itself justify showing it as active. A request that falls back to ordinary
 decoding reports `used: false` and a `fallback_reason`. No speedup is implied by
 support, activation, or draft acceptance alone.
 
-With several Qwen4 slots a request drafts only while no other request decodes,
-so its counters cover that part of the reply. One that never decoded alone
+With several Qwen4 slots a request drafts only while at most one other request
+decodes, so its counters cover that part of the reply. One that never drafted
 reports `used: false` and `Decoded together with other requests, without drafts.`
 
 ## POST /v1/completions

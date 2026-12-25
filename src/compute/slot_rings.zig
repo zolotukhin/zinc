@@ -55,6 +55,13 @@ pub const Ring = struct {
         return .{ .pos = pos, .tokens = tokens, .replay = replay, .store = store, .home = self.home(pos, conv_off) };
     }
 
+    /// The last token was a wrong draft. The next step replays the ones
+    /// before it, and writes over its rows.
+    pub fn reject(self: *Ring) void {
+        std.debug.assert(self.on and self.next > self.enter);
+        self.next -= 1;
+    }
+
     /// Where the convolution finds the three inputs before `pos`.
     pub fn home(self: *const Ring, pos: u32, conv_off: u32) HomeTaps {
         const since = pos - self.enter;

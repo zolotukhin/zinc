@@ -573,7 +573,8 @@ static void check_ring(Side *ref, Side *cur, unsigned ring) {
 }
 
 // PLE: qwen4_ple_conv once per row (T = 1) on its row and slot, against
-// qwen4_ple_conv_rows once.
+// qwen4_ple_conv_rows once. An entry's `pos` is its number of consecutive
+// rows, from `row` on: a slot's newest token and the draft after it.
 static void check_ple(Side *ref, Side *cur, unsigned n, unsigned hc, unsigned kern, unsigned dil, unsigned w_f16,
                       const Rows *t, unsigned B, unsigned slots) {
     const unsigned width = hc * n, hist = (kern - 1) * dil;
@@ -602,13 +603,14 @@ static void check_ple(Side *ref, Side *cur, unsigned n, unsigned hc, unsigned ke
     }
     const uint32_t grid[3] = {(width + 255) / 256, 1, 1}, blk[3] = {256, 1, 1};
     CudaCmd *cmd = cuda_begin_command(ref->ctx);
-    for (unsigned i = 0; i < t->n; i++) {
-        const unsigned r = t->row[i];
-        CudaBuf *a[] = {view(x[0], (size_t)r * width * 4, (size_t)width * 4), view(x[1], (size_t)r * n * 4, (size_t)n * 4),
-                        view(x[2], (size_t)r * hc * 4, (size_t)hc * 4), x[3],
-                        view(x[4], t->slot[i] * st_len * 4, st_len * 4), view(x[5], (size_t)r * width * 4, (size_t)width * 4)};
-        cuda_dispatch(cmd, ref->ple, grid, blk, a, 6, &pc, sizeof pc, 0);
-    }
+    for (unsigned i = 0; i < t->n; i++)
+        for (unsigned r = t->row[i]; r < t->row[i] + t->pos[i]; r++) {
+            if (r >= B) fail("a PLE row past the pass");
+            CudaBuf *a[] = {view(x[0], (size_t)r * width * 4, (size_t)width * 4), view(x[1], (size_t)r * n * 4, (size_t)n * 4),
+                            view(x[2], (size_t)r * hc * 4, (size_t)hc * 4), x[3],
+                            view(x[4], t->slot[i] * st_len * 4, st_len * 4), view(x[5], (size_t)r * width * 4, (size_t)width * 4)};
+            cuda_dispatch(cmd, ref->ple, grid, blk, a, 6, &pc, sizeof pc, 0);
+        }
     cuda_commit_and_wait(cmd);
     free_views();
     PleRowsPush rp;
@@ -915,13 +917,21 @@ int main(int argc, char **argv) {
     check_ring(&ref, &cur, 256);
     // PLE convolution: Qwen4-like widths, history 3 and 6, BF16 and F16.
     {
-        static const unsigned r[] = {0, 1, 2, 3, 4, 5, 6, 7}, s[] = {3, 0, 6, 1, 7, 2, 5, 4}, p[8] = {0};
+        static const unsigned r[] = {0, 1, 2, 3, 4, 5, 6, 7}, s[] = {3, 0, 6, 1, 7, 2, 5, 4}, p[] = {1, 1, 1, 1, 1, 1, 1, 1};
         Rows t = rows_of(8, r, s, p);
         check_ple(&ref, &cur, 2048, 4, 4, 1, 0, &t, 8, 8);
         check_ple(&ref, &cur, 2048, 4, 4, 2, 1, &t, 8, 8);
         static const unsigned r2[] = {2, 0}, s2[] = {1, 0};
         t = rows_of(2, r2, s2, p);
         check_ple(&ref, &cur, 512, 4, 3, 2, 0, &t, 3, 2);
+        // Slots with two rows each, one with its token alone, one with four.
+        static const unsigned r3[] = {5, 0, 2, 7}, s3[] = {1, 4, 0, 6}, p3[] = {2, 2, 2, 1};
+        t = rows_of(4, r3, s3, p3);
+        check_ple(&ref, &cur, 2048, 4, 4, 1, 0, &t, 8, 8);
+        check_ple(&ref, &cur, 2048, 4, 4, 2, 1, &t, 8, 8);
+        static const unsigned r4[] = {4, 0}, s4[] = {2, 1}, p4[] = {4, 3};
+        t = rows_of(2, r4, s4, p4);
+        check_ple(&ref, &cur, 2048, 4, 4, 1, 1, &t, 8, 4);
     }
     // Dense rows: every key, decode's split. 256 keys (16 splits) up to the
     // 256-way cap (4,096 keys and past it), and the first selecting position

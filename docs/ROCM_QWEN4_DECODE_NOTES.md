@@ -554,6 +554,50 @@ The rings take 11 MB a slot. `ZINC_SLOT_RINGS=0` writes the state every pass
 again. `tools/validate_rocm_ssm_slot_rows.c` compares random chains of passes,
 with rejected tokens and trips home, word for word with decode's step.
 
+## Two requests draft in one pass (built)
+
+A pass of several slots used to hold one token a request. Two more rows cost
+little: a pass of two takes 7.4 ms and one of four 8.8, since both read the same
+weights except for the experts. So with two requests, `slotDraftCycle` has the
+MTP block draft the next token of each, and gives each request two rows, its last
+token and the draft. On the R9700 such a cycle takes 9.3 ms and yields 3.28
+tokens.
+
+Nothing about a request's reply depends on the draft. Its rows use the kernels
+that a pass without drafts uses, and the second row counts only if its token is
+the one that the first row produced. A sampled request draws the second row's
+token after the first one's, with the same sampler and seed, and draws nothing
+for a row that does not count. A wrong draft leaves little behind:
+
+- the recurrent state is in the rings, whose next pass skips the row;
+- the K/V and indexer keys are overwritten by the token that takes its place;
+- only PLE's convolution history has to go back, to a copy from before the pass.
+
+The drafts take 0.50 ms of the cycle. The MTP block runs once over both requests'
+tokens, and over the drafts that the last cycle accepted, which it has not seen
+yet. Drafting one after the other took 0.80 ms.
+
+A verify of four rows takes about 0.5 ms less for one request than for two. The
+difference is in the experts: two texts agree on fewer of them, so the gate and up
+projections take 57 µs a layer instead of 48, and the down projection 32 instead
+of 29.
+
+Greedy replies on the R9700, both requests together, tokens per second. Every
+reply is the one that the request gets alone:
+
+| Prompt tokens | Without drafts | With drafts | Change |
+| ------------- | -------------- | ----------- | ------ |
+| 70            | 270            | 353         | +31%   |
+| 9,000         | 250            | 352         | +41%   |
+| 84,000        | 227            | 285         | +26%   |
+
+At temperature 1 two 70-token prompts get 341, and at 0.7 (top-p 0.95, top-k 20) 360. Three requests or more still share passes without drafts: a pass of eight
+rows takes 1.7 times as long as one of four, so four requests with drafts would be
+no faster than without. `ZINC_SLOT_MTP_REQUESTS=1` turns the shared drafting
+off, and `ZINC_SLOT_DRAFT_PASS=0` drafts one after the other.
+`tools/validate_rocm_qwen4_slots.mjs` compares the logits of every row with those
+of the request on its own.
+
 ## Other resident shapes (not built)
 
 Resident B-row forms (2-4 rows, the verify's) were exact but slower. In a

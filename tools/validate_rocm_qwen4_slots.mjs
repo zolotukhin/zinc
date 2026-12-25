@@ -15,9 +15,9 @@
 // context, the Q8 cache and no prompt cache; --kv-cache f32 checks the F32
 // slots ZINC_KV_CACHE=f32 asks for instead.
 //
-// --sidecar attaches a NextN block, with which a slot's request drafts while it
-// decodes alone. Serial must not draft, batched runs with ZINC_SLOT_MTP=0, and
-// a fourth server drafts:
+// --sidecar attaches a NextN block, with which one request drafts, and two that
+// decode together. Serial must not draft, batched runs with ZINC_SLOT_MTP=0,
+// and a fourth server drafts:
 //   drafting --parallel N, the requests 150 ms apart, so that they decode alone
 //            and together by turns
 // Its replies must equal solo's too, and solo's row hashes must all be among
@@ -165,7 +165,8 @@ export function compareHashes(name, reference, rows, rejected = false) {
 
 /**
  * Throws unless the run looks as its mode must: batched rows ran together,
- * serial and solo alone, and drafting did both.
+ * serial and solo alone, and drafting did both, with one request's drafts and
+ * with two requests'.
  */
 export function checkPasses(name, rows, mode) {
   if (rows.length === 0) throw new Error(`${name}: the server logged no row hashes`);
@@ -174,16 +175,18 @@ export function checkPasses(name, rows, mode) {
     if (widest < 2) throw new Error(`${name}: no row decoded in a batched pass`);
   } else if (widest !== 1) throw new Error(`${name}: rows decoded together`);
   if (mode !== 'drafting') return;
-  // Each pass logs its rows one after another. A verify's are all of one slot.
-  let shared = 0;
+  // Each pass logs its rows one after another. A verify's are all of one slot,
+  // and a slot that drafts in a shared pass has two.
   let verifies = 0;
+  let pairs = 0;
   for (let i = 0; i < rows.length; i += rows[i].rows) {
     const slots = new Set(rows.slice(i, i + rows[i].rows).map((r) => r.slot));
-    if (slots.size > 1) shared++;
-    else if (rows[i].rows > 1) verifies++;
+    if (rows[i].rows === slots.size) continue;
+    if (slots.size > 1) pairs++;
+    else verifies++;
   }
-  if (!shared || !verifies)
-    throw new Error(`${name}: ${shared} passes of several slots and ${verifies} verifies`);
+  if (!verifies || !pairs)
+    throw new Error(`${name}: ${verifies} verifies and ${pairs} passes with several slots' drafts`);
 }
 
 /** Throws unless the replies' `mtp` results show drafting only where the mode drafts. */
