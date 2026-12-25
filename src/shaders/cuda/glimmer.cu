@@ -663,16 +663,24 @@ __device__ __forceinline__ void commit(const u8* records, u8* sliding, u8* globa
 
 // ---- the head --------------------------------------------------------------------------------------------------------------
 
-struct HeadPush { unsigned tiles, rows, vocab, blocks; };
+struct HeadPush { unsigned tiles, rows, vocab, blocks, keep; };
 
-// The best of a block's 128 vocabulary rows for each row of the pass, to best[row][block]. grid = {tiles / TILES, blocks}, 256 threads.
+// The best of a block's 128 vocabulary rows for each row of the pass, to best[row][block], and with pc.keep every logit to
+// logits[row][blocks x 128]. grid = {tiles / TILES, blocks}, 256 threads.
 template <unsigned TILES>
-__device__ __forceinline__ void head(const u8* w, const u8* x, const u8* xs, float2* best, HeadPush pc) {
+__device__ __forceinline__ void head(const u8* w, const u8* x, const u8* xs, float2* best, float* logits, HeadPush pc) {
     __shared__ unsigned stage[2][TILES][1024];
     const unsigned tid = threadIdx.x, lane = tid & 31u, half = lane >> 4, j = lane & 15u, wave = tid >> 5;
     const unsigned first = blockIdx.x * TILES, panel = blockIdx.y * 8u + wave;
     float F[TILES][8];
     product<TILES>(w, x, xs, kWidth / 256u, pc.tiles, first, panel, stage, F);
+    if (pc.keep) for (unsigned t = 0; t < TILES; ++t) {
+        const unsigned row = (first + t) * 16u + j;
+        float4* to = (float4*)(logits + (size_t)row * pc.blocks * 128u + panel * 16u + half * 8u);
+        if (row >= pc.rows) continue;
+        to[0] = make_float4(F[t][0], F[t][1], F[t][2], F[t][3]);
+        to[1] = make_float4(F[t][4], F[t][5], F[t][6], F[t][7]);
+    }
     float2 (*tops)[TILES][32] = (float2 (*)[TILES][32])stage;
     __syncthreads();
     #pragma unroll
@@ -720,6 +728,103 @@ __device__ __forceinline__ void best_token(const float2* best, unsigned* out, un
         __syncthreads();
     }
     if (tid == 0u) *(uint2*)(out + row * 2u) = make_uint2(id, __float_as_uint(value));
+}
+
+// How many threads of the workgroup's have `n` of something, in all: every thread gets the sum. Two barriers.
+__device__ __forceinline__ unsigned group_total(unsigned* total, unsigned n) {
+    if (threadIdx.x == 0u) *total = 0u;
+    __syncthreads();
+    if (n) atomicAdd(total, n);
+    __syncthreads();
+    const unsigned sum = *total;
+    __syncthreads();
+    return sum;
+}
+
+// A bound that at least `want` of the group's values reach, and few more: halves the range from `low`, which that many reach,
+// to `high` until it fits or 40 halvings show that many values are equal.
+template <typename F> __device__ __forceinline__ float bound_for(unsigned* total, float low, float high, unsigned want, unsigned most, F count) {
+    #pragma nounroll
+    for (unsigned step = 0; step < 40u; ++step) {
+        const float mid = 0.5f * low + 0.5f * high;
+        const unsigned n = group_total(total, count(mid));
+        if (n >= want) low = mid; else high = mid;
+        if (n >= want && n <= most) break;
+    }
+    return low;
+}
+
+// A row's `want` largest logits and a few more, for the host to sample from: list[row] = {count, 0}, then (logit, token) in
+// no order. A count above `room` says that the list is not complete, and the host reads the row instead.
+// grid = rows, 256 threads.
+struct TopPush { unsigned blocks, vocab, want, room; };
+__device__ __forceinline__ void top_list(const float2* best, const float* logits, float2* list, TopPush pc) {
+    constexpr unsigned kMost = 2048u, kMine = 8u; // values held at a time; a thread's blocks
+    __shared__ float2 found[kMost];
+    __shared__ unsigned short wide[kMine * 256u];
+    __shared__ unsigned total[3];
+    __shared__ float range[8][2];
+    const unsigned tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5, row = blockIdx.x;
+    float mine[kMine], low = __builtin_inff(), high = -__builtin_inff();
+    #pragma unroll
+    for (unsigned i = 0; i < kMine; ++i) {
+        const unsigned b = i * 256u + tid;
+        const float v = b < pc.blocks ? best[(size_t)row * pc.blocks + b].x : -__builtin_inff();
+        mine[i] = v;
+        if (b < pc.blocks) low = fminf(low, v);
+        high = fmaxf(high, v);
+    }
+    high = half_max(high); high = fmaxf(high, across(high));
+    low = -half_max(-low); low = fminf(low, across(low));
+    if (lane == 0u) { range[wave][0] = low; range[wave][1] = high; }
+    if (tid == 0u) total[1] = total[2] = 0u;
+    __syncthreads();
+    for (unsigned k = 0; k < 8; ++k) { low = fminf(low, range[k][0]); high = fmaxf(high, range[k][1]); }
+    // The row's `want` largest logits lie in blocks whose best reaches a bound that `want` blocks' bests reach.
+    const float bound = bound_for(total, low, high, pc.want, pc.want + pc.want / 4u, [&](float v) {
+        unsigned n = 0u;
+        for (unsigned i = 0; i < kMine; ++i) n += mine[i] >= v ? 1u : 0u;
+        return n;
+    });
+    unsigned at = 0u;
+    for (unsigned i = 0; i < kMine; ++i) if (i * 256u + tid < pc.blocks && mine[i] >= bound) wide[atomicAdd(&total[1], 1u)] = (unsigned short)(i * 256u + tid);
+    __syncthreads();
+    const unsigned blocks = total[1];
+    #pragma nounroll
+    for (unsigned k = wave; k < blocks; k += 8u) {
+        const unsigned token = (unsigned)wide[k] * 128u + lane * 4u;
+        const float4 v = *(const float4*)(logits + (size_t)row * pc.blocks * 128u + token);
+        const float four[4] = {v.x, v.y, v.z, v.w};
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) if (four[i] >= bound && token + i < pc.vocab) {
+            at = atomicAdd(&total[2], 1u);
+            if (at < kMost) found[at] = make_float2(four[i], __uint_as_float(token + i));
+        }
+    }
+    __syncthreads();
+    const unsigned have = total[2];
+    float2* out = list + (size_t)row * (pc.room + 1u);
+    if (have > kMost) {
+        if (tid == 0u) out[0] = make_float2(__uint_as_float(~0u), 0.0f);
+        return;
+    }
+    float least = bound;
+    if (have > pc.room) least = bound_for(total, bound, high, pc.want, pc.room, [&](float v) {
+        unsigned n = 0u;
+        for (unsigned k = tid; k < have; k += 256u) n += found[k].x >= v ? 1u : 0u;
+        return n;
+    });
+    if (tid == 0u) total[1] = 0u;
+    __syncthreads();
+    #pragma nounroll
+    for (unsigned k = tid; k < have; k += 256u) {
+        const float2 c = found[k];
+        if (c.x < least) continue;
+        at = atomicAdd(&total[1], 1u);
+        if (at < pc.room) out[1u + at] = c;
+    }
+    __syncthreads();
+    if (tid == 0u) out[0] = make_float2(__uint_as_float(total[1]), 0.0f);
 }
 
 // ---- the block drafter -----------------------------------------------------------------------------------------------------
@@ -1133,8 +1238,8 @@ __device__ __forceinline__ void clear(u8* out, unsigned long long bytes) {
         unsigned char* out_scales, unsigned* done, glimmer::ProductPush pc) { glimmer::gate_up<T>(w, x, xs, act, out, out_scales, done, pc); }           \
     GLIMMER_KERNEL(glimmer_product_t##T, 256, WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, float* y, glimmer::ProductPush pc) { \
         glimmer::plain<T>(w, x, xs, y, pc); }                                                                                                       \
-    GLIMMER_KERNEL(glimmer_head_t##T, 256, WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, float2* best, glimmer::HeadPush pc) { \
-        glimmer::head<T>(w, x, xs, best, pc); }                                                                                                     \
+    GLIMMER_KERNEL(glimmer_head_t##T, 256, WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, float2* best, float* logits, glimmer::HeadPush pc) { \
+        glimmer::head<T>(w, x, xs, best, logits, pc); }                                                                                                  \
     GLIMMER_KERNEL(glimmer_draft_front_t##T, 256, FRONT_WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, const glimmer::Kept* places, \
         const float* q_norm, const float* k_norm, const float2* fine, const float2* coarse, unsigned char* queries, unsigned char* own, unsigned char* cache, \
         glimmer::DraftFrontPush pc) { glimmer::draft_front<T>(w, x, xs, places, q_norm, k_norm, fine, coarse, queries, own, cache, pc); }           \
@@ -1157,6 +1262,7 @@ GLIMMER_KERNEL(glimmer_commit, 256, 10)(const unsigned char* records, unsigned c
     glimmer::commit(records, sliding, global, kept, pc);
 }
 GLIMMER_KERNEL(glimmer_best_token, 256, 10)(const float2* best, unsigned* out, unsigned blocks) { glimmer::best_token(best, out, blocks); }
+GLIMMER_KERNEL(glimmer_top_list, 256, 10)(const float2* best, const float* logits, float2* list, glimmer::TopPush pc) { glimmer::top_list(best, logits, list, pc); }
 GLIMMER_KERNEL(glimmer_check, 256, 10)(const unsigned char* a, unsigned* bad, glimmer::CheckPush pc) { glimmer::check(a, bad, pc); }
 GLIMMER_KERNEL(glimmer_repack, 128, 10)(const unsigned char* a, const unsigned char* b, unsigned char* out, glimmer::RepackPush pc) { glimmer::repack(a, b, out, pc); }
 GLIMMER_KERNEL(glimmer_quantize, 256, 10)(const unsigned short* a, unsigned char* out, unsigned groups) { glimmer::quantize(a, out, groups); }

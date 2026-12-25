@@ -52,7 +52,7 @@ const partial_bytes = 8448;
 const head_block = engine.panel_rows * engine.group_panels;
 const head_best = 2;
 /// Texts that one pass drafts for.
-pub const max_texts = 4;
+pub const max_texts = 8;
 /// The last tokens of a prompt that a draft gets to see.
 pub const prompt_rows = window + block_rows;
 

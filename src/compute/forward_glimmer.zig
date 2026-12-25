@@ -19,6 +19,8 @@ const shim = @import("../cuda/c.zig").shim;
 const plan = @import("glimmer_rows.zig");
 const tree = @import("draft_tree.zig");
 const drafting = @import("glimmer_drafter.zig");
+const sampling = @import("candidate_sampler.zig");
+const LogitAdjust = @import("kl_eval.zig").LogitAdjust;
 
 const log = std.log.scoped(.forward_glimmer);
 const Buffer = buffer.CudaBuffer;
@@ -67,6 +69,7 @@ const Kernel = enum {
     glimmer_head_t2,
     glimmer_head_t4,
     glimmer_best_token,
+    glimmer_top_list,
     glimmer_commit,
     glimmer_check,
     glimmer_repack,
@@ -79,7 +82,8 @@ const FrontPush = extern struct { tiles: u32, rows: u32, rope: u32, eps: f32, qu
 const AttentionPush = extern struct { window: u32, slot_blocks: u32, head_blocks: u32, block_mask: u32, spans: u32 };
 const FinishPush = extern struct { tiles: u32, spans: u32, kind: u32 };
 pub const ProductPush = extern struct { groups: u32, tiles: u32, rows: u32, stride: u32 };
-pub const HeadPush = extern struct { tiles: u32, rows: u32, vocab: u32, blocks: u32 };
+pub const HeadPush = extern struct { tiles: u32, rows: u32, vocab: u32, blocks: u32, keep: u32 = 0 };
+const TopPush = extern struct { blocks: u32, vocab: u32, want: u32, room: u32 };
 const CommitPush = extern struct { record_rows: u32, slots: u32, window_blocks: u32, context_blocks: u32 };
 pub const CheckPush = extern struct { superblocks: u32, rounded: u32 = 0 };
 pub const RepackPush = extern struct { groups: u32, first_panel: u32, split: u32, paired: u32 = 0 };
@@ -128,6 +132,18 @@ const none = Buffer{ .handle = null, .size = 0 };
 /// soft cap.
 pub const Next = extern struct { token: u32, logit: f32 };
 
+/// What a pass leaves for the host. `lists`, where requests sample: for each
+/// row a count, then that many of its logits, the largest among them.
+const Results = extern struct {
+    next: [max_heads]Next,
+    lists: [max_heads * (roomFor(sampling.max_top_k) + 1)]sampling.Candidate,
+
+    /// A list's places for the `want` largest logits and a few more.
+    fn roomFor(want: u32) u32 {
+        return want + want / 4 + 8;
+    }
+};
+
 pub const ForwardGlimmer = struct {
     allocator: std.mem.Allocator,
     ctx: ?*shim.CudaCtx,
@@ -162,8 +178,12 @@ pub const ForwardGlimmer = struct {
     gates: Buffer = none,
     partials: Buffer = none,
     best: Buffer = none,
-    next: Buffer = none,
+    /// `Results`, and the part of it that has the lists.
+    results: Buffer = none,
+    lists: Buffer = none,
+    /// Every logit of the last pass's rows where a request samples, and views of each row.
     logits: Buffer = none,
+    logit_rows: [max_heads]Buffer = @splat(none),
     /// Cosines and sines of positions 0..1023, and of every 1024th.
     fine: Buffer = none,
     coarse: Buffer = none,
@@ -184,11 +204,25 @@ pub const ForwardGlimmer = struct {
     /// position it wants to know of.
     fresh: Buffer = none,
     draft_from: u32 = 0,
-    tree_size: tree.Size = .{ .ms = .{ 27.8, 28.9, 32.1 } },
+    /// Whether the drafter's taps hold the last tree's rows.
+    tapped: bool = false,
+    trees: [drafting.max_texts]tree.Tree = @splat(.{ .steps = .{}, .depth = 0 }),
+    proposals: [drafting.max_texts]tree.Proposal = undefined,
+    tree_size: tree.Size = .{ .ms = .{ 28.8, 30, 33 } },
     perf: struct { cycles: u32 = 0, draft_ms: f64 = 0, target_ms: f64 = 0, restore_ms: f64 = 0, catchup_ms: f64 = 0 } = .{},
     log_cycles: bool = false,
-    /// Whether the text in slot 0 drafts now (setMtpExecutionOverride).
-    drafting: bool = false,
+    /// Whether the text in each slot drafts.
+    drafting: [plan.max_tree]bool = @splat(false),
+
+    /// The samplers of the slots whose requests do not take the likeliest token.
+    samplers: [plan.max_tree]?*sampling.Sampler = @splat(null),
+    adjust: LogitAdjust,
+    /// The host's copy of `results`, the places of a list in it, and room for a
+    /// row's logits and for what a sampler can draw of them.
+    host: Results = undefined,
+    room: u32 = 0,
+    row: []f32 = &.{},
+    listed: []sampling.Candidate = &.{},
 
     /// Whether ZINC_GLIMMER_PACKED asks for this engine.
     pub fn wanted() bool {
@@ -222,6 +256,7 @@ pub const ForwardGlimmer = struct {
             .context_blocks = max_ctx / plan.block + 1 + spare_blocks,
             .span_plan = span_plan,
             .drafter_path = model.drafter_path,
+            .adjust = .of(c),
         };
         errdefer self.release();
         for (&self.layers, 0..) |*layer, i| {
@@ -237,7 +272,8 @@ pub const ForwardGlimmer = struct {
         }
         for (@typeInfo(Kernel).@"enum".field_names, &self.pipes) |name, *pipe|
             pipe.* = try pipeline.createModulePipeline(self.ctx, kernel_module, source, name);
-        self.next = try buffer.createBuffer(self.ctx, max_heads * @sizeOf(Next));
+        self.results = try buffer.createBuffer(self.ctx, @sizeOf(Results));
+        self.lists = try buffer.aliasBuffer(&self.results, @offsetOf(Results, "lists"), @sizeOf(@FieldType(Results, "lists")));
         try self.checkWeights(model);
         try self.repackWeights(model);
         try self.allocateState();
@@ -256,13 +292,16 @@ pub const ForwardGlimmer = struct {
         if (self.drafter) |*d| d.deinit();
         for (&self.layers) |*layer| for ([_]*Buffer{ &layer.front, &layer.out, &layer.gate_up, &layer.down, &layer.cache, &layer.record }) |b| buffer.freeBuffer(b);
         for ([_]*Input{ &self.x, &self.x_out, &self.x_down }) |input| input.deinit();
+        for (&self.logit_rows) |*b| buffer.freeBuffer(b);
         for ([_]*Buffer{
-            &self.head,     &self.sliding, &self.global,   &self.records,  &self.tails,    &self.hidden, &self.delta,  &self.act,
-            &self.act_done, &self.queries, &self.gates,    &self.partials, &self.best,     &self.next,   &self.logits, &self.fine,
-            &self.coarse,   &self.ids,     &self.row_plan, &self.spans[0], &self.spans[1], &self.kept,   &self.fresh,
+            &self.lists,    &self.head,     &self.sliding,  &self.global,   &self.records, &self.tails,   &self.hidden, &self.delta, &self.act,
+            &self.act_done, &self.queries,  &self.gates,    &self.partials, &self.best,    &self.results, &self.logits, &self.fine,  &self.coarse,
+            &self.ids,      &self.row_plan, &self.spans[0], &self.spans[1], &self.kept,    &self.fresh,
         }) |b| buffer.freeBuffer(b);
         for (&self.pipes) |*pipe| pipeline.freePipeline(pipe);
         self.allocator.free(self.span_plan);
+        self.allocator.free(self.row);
+        self.allocator.free(self.listed);
     }
 
     // ---- weights ------------------------------------------------------------
@@ -306,14 +345,14 @@ pub const ForwardGlimmer = struct {
 
     /// A panel has room for one scale and one offset for 256 values.
     fn checkWeights(self: *ForwardGlimmer, model: *loader.Model) !void {
-        buffer.upload(self.ctx, &self.next, std.mem.asBytes(&@as(u32, 0)));
+        buffer.upload(self.ctx, &self.results, std.mem.asBytes(&@as(u32, 0)));
         var cmd = try command.beginCommand(self.ctx);
         for (0..n_layers) |l| for (layer_parts) |part|
             self.check(&cmd, try layerPart(model, @intCast(l), part), part.rows, part.columns);
         self.check(&cmd, try matrix(model, "output.weight", self.d.vocab, width), self.d.vocab, width);
         try finishCommand(&cmd);
         var bad: u32 = 0;
-        buffer.download(self.ctx, &self.next, std.mem.asBytes(&bad));
+        buffer.download(self.ctx, &self.results, std.mem.asBytes(&bad));
         if (bad != 0) {
             log.info("{d} superblocks have more than one scale: not a file for the packed engine", .{bad});
             return error.UnsupportedGlimmer;
@@ -322,7 +361,7 @@ pub const ForwardGlimmer = struct {
 
     fn check(self: *ForwardGlimmer, cmd: *command.CudaCommand, t: *const loader.LoadedTensor, rows: u32, columns: u32) void {
         const superblocks = rows * (columns / 256);
-        self.launch(cmd, .glimmer_check, .{ groupsOf(superblocks, 4096), 1, 1 }, 256, &.{ &t.gpu_buffer, &self.next }, CheckPush{ .superblocks = superblocks });
+        self.launch(cmd, .glimmer_check, .{ groupsOf(superblocks, 4096), 1, 1 }, 256, &.{ &t.gpu_buffer, &self.results }, CheckPush{ .superblocks = superblocks });
     }
 
     fn repackWeights(self: *ForwardGlimmer, model: *loader.Model) !void {
@@ -467,17 +506,25 @@ pub const ForwardGlimmer = struct {
             buffer.upload(ctx, &self.spans[@backingInt(kind)], std.mem.sliceAsBytes(spans));
         }
         const settling = self.uploadPending();
-        // Rows that are part of their text for certain; a tree's wait for `keep`.
+        // Rows that the drafter wants to know of. They are part of their texts
+        // for certain; which of a tree's are, `keep` says.
+        var fresh: [max_rows]plan.Kept = undefined;
         var n_fresh: u32 = 0;
-        if (self.drafts() and parents == null) {
-            var fresh: [max_rows]plan.Kept = undefined;
-            for (tokens, 0..) |t, i| if (t.pos >= self.draft_from) {
-                fresh[n_fresh] = .{ .row = @intCast(i), .pos = t.pos, .slot = t.slot };
-                n_fresh += 1;
-            };
-            if (n_fresh > 0) buffer.upload(ctx, &self.fresh, std.mem.sliceAsBytes(fresh[0..n_fresh]));
+        if (self.drafter != null) for (tokens, 0..) |t, i| if (self.drafting[t.slot] and t.pos >= self.draft_from) {
+            fresh[n_fresh] = .{ .row = @intCast(i), .pos = t.pos, .slot = t.slot };
+            n_fresh += 1;
+        };
+        const tapped = n_fresh > 0;
+        if (parents != null) {
+            self.tapped = tapped;
+            n_fresh = 0;
         }
-        const tapped = n_fresh > 0 or (self.drafts() and parents != null);
+        if (n_fresh > 0) buffer.upload(ctx, &self.fresh, std.mem.sliceAsBytes(fresh[0..n_fresh]));
+        var want: u32 = 0;
+        for (tokens[n - out.len ..]) |t| if (self.samplerOf(t.slot)) |s| {
+            want = @max(want, s.params.effectiveTopK());
+        };
+        if (want > 0) try self.prepareSampling();
 
         const t = plan.tiles(n);
         const across = t.count / t.width;
@@ -528,19 +575,70 @@ pub const ForwardGlimmer = struct {
             const h = plan.tiles(count);
             const blocks = self.head_panels / group_panels;
             self.norm(&cmd, self.layers[n_layers - 1].after_ffn, self.output_norm, .{ .rows = count, .tiles = h.count, .first = n - count });
-            self.launch(&cmd, wide(Kernel, "glimmer_head", h.width), .{ h.count / h.width, blocks, 1 }, 256, &.{ &self.head, &self.x.values, &self.x.scales, &self.best }, HeadPush{
+            self.launch(&cmd, wide(Kernel, "glimmer_head", h.width), .{ h.count / h.width, blocks, 1 }, 256, &.{ &self.head, &self.x.values, &self.x.scales, &self.best, if (want > 0) &self.logits else &self.best }, HeadPush{
                 .tiles = h.count,
                 .rows = count,
                 .vocab = self.d.vocab,
                 .blocks = blocks,
+                .keep = @intFromBool(want > 0),
             });
-            self.launch(&cmd, .glimmer_best_token, .{ count, 1, 1 }, 256, &.{ &self.best, &self.next }, blocks);
+            self.launch(&cmd, .glimmer_best_token, .{ count, 1, 1 }, 256, &.{ &self.best, &self.results }, blocks);
+            self.room = Results.roomFor(want);
+            if (want > 0) self.launch(&cmd, .glimmer_top_list, .{ count, 1, 1 }, 256, &.{ &self.best, &self.logits, &self.lists }, TopPush{
+                .blocks = blocks,
+                .vocab = self.d.vocab,
+                .want = want,
+                .room = self.room,
+            });
         }
         if (n_fresh > 0) self.drafter.?.addText(&cmd, &self.fresh, n_fresh);
         try finishCommand(&cmd);
         if (out.len == 0) return;
-        buffer.download(ctx, &self.next, std.mem.sliceAsBytes(out));
+        const lists = if (want > 0) out.len * (self.room + 1) else 0;
+        buffer.download(ctx, &self.results, std.mem.asBytes(&self.host)[0 .. @offsetOf(Results, "lists") + lists * @sizeOf(sampling.Candidate)]);
+        @memcpy(out, self.host.next[0..out.len]);
         for (out) |next| if (next.token >= self.d.vocab) return error.InvalidGlimmerOutput;
+    }
+
+    fn samplerOf(self: *const ForwardGlimmer, slot: u32) ?*sampling.Sampler {
+        const s = self.samplers[slot] orelse return null;
+        return if (s.samples()) s else null;
+    }
+
+    /// The next token after a row, one of those that the last pass had one for:
+    /// the likeliest, or a draw if the request in `slot` samples. Each token of
+    /// a reply takes one draw, so drafts change nothing about what is drawn.
+    fn nextToken(self: *ForwardGlimmer, row: usize, slot: u32) !u32 {
+        const s = self.samplerOf(slot) orelse return self.host.next[row].token;
+        const list = self.host.lists[row * (self.room + 1) ..][0 .. self.room + 1];
+        const count: u32 = @bitCast(list[0].value);
+        const drawable = if (count <= self.room and !s.params.usesPenalty()) list[1..][0..count] else whole: {
+            // Many equal logits, or tokens from anywhere that a penalty puts back.
+            buffer.download(self.ctx, &self.logit_rows[row], std.mem.sliceAsBytes(self.row));
+            s.stats.overflows += 1;
+            break :whole s.listRow(self.row, self.listed);
+        };
+        if (drawable.len == 0) return error.InvalidGlimmerOutput;
+        for (drawable) |*c| self.adjust.apply((&c.value)[0..1]);
+        s.stats.add(0, @intCast(drawable.len));
+        return s.draw(drawable);
+    }
+
+    /// Take the memory that sampling needs now rather than with the first request that samples.
+    pub const reserveSampling = prepareSampling;
+
+    fn prepareSampling(self: *ForwardGlimmer) !void {
+        try self.allocateLogits();
+        if (self.row.len == 0) self.row = try self.allocator.alloc(f32, self.d.vocab);
+        if (self.listed.len == 0) self.listed = try self.allocator.alloc(sampling.Candidate, self.d.vocab + sampling.max_top_k);
+    }
+
+    fn allocateLogits(self: *ForwardGlimmer) !void {
+        if (self.logits.handle != null) return;
+        const bytes: usize = @as(usize, self.head_panels) * panel_rows * @sizeOf(f32);
+        self.logits = try buffer.createBuffer(self.ctx, max_heads * bytes);
+        errdefer buffer.freeBuffer(&self.logits);
+        for (&self.logit_rows, 0..) |*b, i| b.* = try buffer.aliasBuffer(&self.logits, i * bytes, self.d.vocab * @sizeOf(f32));
     }
 
     /// The right rows of the last tree, from the root down. Their keys and
@@ -564,7 +662,7 @@ pub const ForwardGlimmer = struct {
             .window_blocks = plan.ring / plan.block,
             .context_blocks = self.context_blocks,
         });
-        if (self.drafts()) self.drafter.?.addText(cmd, &self.kept, n);
+        if (self.tapped) self.drafter.?.addText(cmd, &self.kept, n);
         self.n_pending = 0;
     }
 
@@ -599,7 +697,7 @@ pub const ForwardGlimmer = struct {
         if (!run_layers) return error.GlimmerRequiresFullStep;
         var out: [1]Next = undefined;
         try self.step(&.{.{ .id = id, .pos = pos }}, null, &out);
-        return out[0].token;
+        return self.nextToken(0, 0);
     }
 
     pub fn prefillStep(self: *ForwardGlimmer, id: u32, pos: u32) !void {
@@ -613,7 +711,7 @@ pub const ForwardGlimmer = struct {
         for (tokens[0..ids.len], ids, positions, slots) |*t, id, pos, slot| t.* = .{ .id = id, .pos = pos, .slot = slot };
         var found: [max_heads]Next = undefined;
         try self.step(tokens[0..ids.len], null, found[0..ids.len]);
-        for (out[0..ids.len], found[0..ids.len]) |*id, next| id.* = next.token;
+        for (out[0..ids.len], slots, 0..) |*id, slot, row| id.* = try self.nextToken(row, slot);
     }
 
     pub fn prefillBatched(self: *ForwardGlimmer, ids: []const u32) !u32 {
@@ -634,21 +732,52 @@ pub const ForwardGlimmer = struct {
             at += count;
             try self.step(tokens[0..count], null, if (at == ids.len) &out else out[0..0]);
         }
-        return out[0].token;
+        return self.nextToken(0, slot);
     }
 
     pub fn resetSlot(self: *ForwardGlimmer, slot: u32) !void {
         if (slot >= self.slots) return error.InvalidSlot;
-        self.n_pending = 0;
+        var n: u32 = 0;
+        for (self.pending[0..self.n_pending]) |kept| if (kept.slot != slot) {
+            self.pending[n] = kept;
+            n += 1;
+        };
+        self.n_pending = n;
     }
 
     pub fn resetState(self: *ForwardGlimmer) !void {
         self.n_pending = 0;
     }
 
+    pub fn samplingSupported(self: *const ForwardGlimmer) bool {
+        _ = self;
+        return true;
+    }
+
+    /// Draw the tokens of the text in `slot` from now on, or, with null, take the likeliest.
+    pub fn setSlotSampler(self: *ForwardGlimmer, slot: u32, sampler: ?*sampling.Sampler) !void {
+        if (slot >= self.slots) return error.InvalidSlot;
+        if (sampler != null) try self.prepareSampling();
+        self.samplers[slot] = sampler;
+    }
+
+    pub fn logSampling(self: *const ForwardGlimmer, sampler: *const sampling.Sampler) void {
+        _ = self;
+        const t = sampler.stats;
+        if (t.rows > 0) log.debug("Sampled {d} tokens from {d:.1} logits each, {d} from a whole row", .{ t.rows, @as(f64, @floatFromInt(t.total_listed)) / @as(f64, @floatFromInt(t.rows)), t.overflows });
+    }
+
     // ---- drafts -------------------------------------------------------------
 
+    /// What a text's pass gave: the drafts taken, then the token after them.
     pub const Cycle = struct { next_token: u32, n_drafted: u32, n_accepted: u32, drafts: [tree.max_depth]u32 };
+
+    /// The most tokens a text gets from a cycle.
+    pub const max_cycle_tokens = tree.max_depth + 1;
+
+    /// A text to go on with: its last token, which no pass has had yet, and how
+    /// many drafts it may take.
+    pub const Text = struct { slot: u32 = 0, seed: u32, pos: u32, budget: u32 };
 
     pub fn mtpUnavailableReason(self: *const ForwardGlimmer) ?[]const u8 {
         if (!@import("forward_cuda.zig").ForwardCuda.readMtpProcessPolicy().operator_allowed) return "MTP was disabled by the server's ZINC_MTP setting.";
@@ -660,12 +789,16 @@ pub const ForwardGlimmer = struct {
         return self.mtpUnavailableReason() == null;
     }
 
-    /// A request's own choice; without drafts the drafter sees no text either.
+    /// Whether the text in `slot` drafts. Its drafter sees the text only while
+    /// it does, so this belongs before the prompt.
     /// @returns The setting before.
+    pub fn setSlotDrafting(self: *ForwardGlimmer, slot: u32, enabled: bool) bool {
+        defer self.drafting[slot] = enabled;
+        return self.drafting[slot];
+    }
+
     pub fn setMtpExecutionOverride(self: *ForwardGlimmer, enabled: bool) bool {
-        const before = self.drafting;
-        self.drafting = enabled;
-        return before;
+        return self.setSlotDrafting(0, enabled);
     }
 
     pub fn draftLimit(self: *const ForwardGlimmer) u32 {
@@ -689,7 +822,7 @@ pub const ForwardGlimmer = struct {
             .act_done = &self.act_done,
             .partials = &self.partials,
         }, self.d.vocab, self.slots);
-        self.drafting = self.drafting or self.mtpDefaultEnabled();
+        @memset(self.drafting[0..self.slots], self.mtpDefaultEnabled());
         self.log_cycles = std.mem.eql(u8, host_io.getenv("ZINC_MTP_ADAPT_LOG") orelse "", "1");
         log.info("Block drafter loaded: trees of up to {d} drafts a cycle", .{tree.max_nodes});
         return true;
@@ -698,70 +831,111 @@ pub const ForwardGlimmer = struct {
     /// The drafter saw the prompt as it went through the target.
     pub fn mtpPrime(self: *const ForwardGlimmer, prompt: []const u32) !bool {
         _ = prompt;
-        return self.drafts();
-    }
-
-    fn drafts(self: *const ForwardGlimmer) bool {
-        return self.drafter != null and self.drafting;
+        return self.drafter != null and self.drafting[0];
     }
 
     pub fn mtpPerf(self: *const ForwardGlimmer) @FieldType(ForwardGlimmer, "perf") {
         return self.perf;
     }
 
-    /// Draft what follows `seed`, the text's last token, and check a tree of
-    /// it: the seed and the drafts that are what the target says are in the
-    /// text now, and its next token is known.
+    /// `cycle` for the one text in slot 0.
     /// @param budget How many drafts may be taken.
     pub fn mtpCycle(self: *ForwardGlimmer, seed: u32, pos: u32, budget: u32, eos: u32) !Cycle {
-        const d = if (self.drafter) |*d| d else return error.DraftUnavailable;
-        if (seed >= self.d.vocab or pos >= self.max_ctx or budget == 0) return error.InvalidGlimmerToken;
-        const depth = @min(budget, tree.max_depth, self.max_ctx - 1 - pos);
+        if (self.drafter == null) return error.DraftUnavailable;
+        var out: [1]Cycle = undefined;
+        try self.cycle(&.{.{ .seed = seed, .pos = pos, .budget = budget }}, eos, &out);
+        return out[0];
+    }
+
+    /// One pass for all `texts`, each in its own slot. What each goes on with is
+    /// drafted first, where its slot drafts, and the pass checks the likeliest
+    /// drafts of all as trees that hang on the texts' last tokens. Those and the
+    /// drafts that are what the target says are in the texts now, and each
+    /// text's next token is known.
+    pub fn cycle(self: *ForwardGlimmer, texts: []const Text, eos: u32, out: []Cycle) !void {
+        if (texts.len == 0 or texts.len > max_heads or out.len != texts.len) return error.InvalidGlimmerPass;
+        for (texts) |t| if (t.seed >= self.d.vocab or t.pos >= self.max_ctx or t.slot >= self.slots) return error.InvalidGlimmerToken;
         var timer = try host_io.Timer.start();
-        _ = shim.rocm_direct_launches(self.ctx, 1);
-        const settling = self.uploadPending();
-        d.place(&.{.{ .token = seed, .pos = pos, .slot = 0 }});
-        var cmd = try command.beginCommand(self.ctx);
-        self.settle(&cmd, settling);
-        d.draft(&cmd, 1);
-        try finishCommand(&cmd);
-        var proposal: [1]tree.Proposal = undefined;
-        d.read(&proposal);
-        var room: [tree.max_nodes]tree.Node = undefined;
-        const grown = tree.grow(&proposal[0], depth, &room);
-        const nodes = grown[0..self.tree_size.choose(grown)];
+        var tree_of: [max_heads]?u32 = @splat(null);
+        const n_trees = try self.draftFor(texts, &tree_of);
         const draft_ms = @as(f64, @floatFromInt(timer.read())) / 1e6;
+        var take: [drafting.max_texts]u32 = undefined;
+        self.tree_size.choose(self.trees[0..n_trees], @intCast(texts.len), take[0..n_trees]);
 
         var tokens: [plan.max_tree]Token = undefined;
         var parents: [plan.max_tree]?u32 = undefined;
+        var roots: [max_heads]u32 = undefined;
+        var n: u32 = 0;
+        for (texts, tree_of[0..texts.len], roots[0..texts.len]) |t, which, *root| {
+            root.* = n;
+            tokens[n] = .{ .id = t.seed, .pos = t.pos, .slot = t.slot };
+            parents[n] = null;
+            n += 1;
+            if (which) |w| for (self.trees[w].nodes()[0..take[w]]) |node| {
+                tokens[n] = .{ .id = node.token, .pos = t.pos + node.depth, .slot = t.slot };
+                parents[n] = if (node.parent) |p| root.* + 1 + p else root.*;
+                n += 1;
+            };
+        }
+        const drafted = n > texts.len;
         var found: [plan.max_tree]Next = undefined;
-        tokens[0] = .{ .id = seed, .pos = pos };
-        parents[0] = null;
-        for (nodes, tokens[1..][0..nodes.len], parents[1..][0..nodes.len]) |node, *token, *parent| {
-            token.* = .{ .id = node.token, .pos = pos + node.depth };
-            parent.* = if (node.parent) |p| p + 1 else 0;
-        }
-        try self.step(tokens[0 .. 1 + nodes.len], parents[0 .. 1 + nodes.len], found[0 .. 1 + nodes.len]);
+        try self.step(tokens[0..n], if (drafted) parents[0..n] else null, found[0..n]);
 
-        var cycle: Cycle = .{ .next_token = found[0].token, .n_drafted = @intCast(nodes.len), .n_accepted = 0, .drafts = undefined };
-        var path: [1 + tree.max_depth]u32 = undefined;
-        path[0] = 0;
-        var at: ?u32 = null;
-        while (cycle.next_token != eos) {
-            at = tree.child(nodes, at, cycle.next_token) orelse break;
-            cycle.drafts[cycle.n_accepted] = cycle.next_token;
-            cycle.n_accepted += 1;
-            path[cycle.n_accepted] = at.? + 1;
-            cycle.next_token = found[at.? + 1].token;
+        for (texts, tree_of[0..texts.len], roots[0..texts.len], out) |t, which, root, *c| {
+            const nodes: []const tree.Node = if (which) |w| self.trees[w].nodes()[0..take[w]] else &.{};
+            c.* = .{ .next_token = try self.nextToken(root, t.slot), .n_drafted = @intCast(nodes.len), .n_accepted = 0, .drafts = undefined };
+            var path: [1 + tree.max_depth]u32 = undefined;
+            path[0] = root;
+            var at: ?u32 = null;
+            while (c.next_token != eos) {
+                at = tree.child(nodes, at, c.next_token) orelse break;
+                c.drafts[c.n_accepted] = c.next_token;
+                c.n_accepted += 1;
+                path[c.n_accepted] = root + 1 + at.?;
+                c.next_token = try self.nextToken(path[c.n_accepted], t.slot);
+            }
+            if (drafted) self.keep(tokens[0..n], path[0 .. 1 + c.n_accepted]);
         }
-        self.keep(tokens[0 .. 1 + nodes.len], path[0 .. 1 + cycle.n_accepted]);
+        if (n_trees == 0) return;
         const ms = @as(f64, @floatFromInt(timer.read())) / 1e6;
-        self.tree_size.learn(cycle.n_drafted, @floatCast(ms));
+        self.tree_size.learn(n, @floatCast(ms));
         self.perf.cycles += 1;
         self.perf.draft_ms += draft_ms;
         self.perf.target_ms += ms - draft_ms;
-        if (self.log_cycles) log.info("block-draft drafts={d} accepted={d} draft_ms={d:.3} ms={d:.3}", .{ cycle.n_drafted, cycle.n_accepted, draft_ms, ms });
-        return cycle;
+        if (!self.log_cycles) return;
+        var accepted: u32 = 0;
+        for (out) |c| accepted += c.n_accepted;
+        log.info("block-draft texts={d} drafts={d} accepted={d} draft_ms={d:.3} ms={d:.3}", .{ texts.len, n - texts.len, accepted, draft_ms, ms });
+    }
+
+    /// Draft what follows each of the texts that may, up to as many as the
+    /// drafter takes, and start a tree for each: `tree_of` says which.
+    fn draftFor(self: *ForwardGlimmer, texts: []const Text, tree_of: []?u32) !u32 {
+        const d = if (self.drafter) |*d| d else return 0;
+        // The texts alone may take every row of a pass.
+        if (texts.len == plan.max_tree) return 0;
+        var asked: [drafting.max_texts]drafting.Text = undefined;
+        var depth: [drafting.max_texts]u32 = undefined;
+        var n: u32 = 0;
+        for (texts, tree_of[0..texts.len]) |t, *which| {
+            const most = @min(t.budget, tree.max_depth, self.max_ctx - 1 - t.pos);
+            if (n == asked.len or most == 0 or !self.drafting[t.slot]) continue;
+            asked[n] = .{ .token = t.seed, .pos = t.pos, .slot = t.slot };
+            depth[n] = most;
+            which.* = n;
+            n += 1;
+        }
+        if (n == 0) return 0;
+        _ = shim.rocm_direct_launches(self.ctx, 1);
+        const settling = self.uploadPending();
+        d.place(asked[0..n]);
+        var cmd = try command.beginCommand(self.ctx);
+        self.settle(&cmd, settling);
+        d.draft(&cmd, n);
+        try finishCommand(&cmd);
+        d.read(self.proposals[0..n]);
+        for (self.trees[0..n], self.proposals[0..n], depth[0..n]) |*t, *proposal, most| t.start(proposal, most);
+        return n;
     }
 
     /// The head's output for the first row that the last pass had a next token
@@ -776,7 +950,7 @@ pub const ForwardGlimmer = struct {
 
     fn computeLogits(self: *ForwardGlimmer) !void {
         const stride = self.head_panels * panel_rows;
-        if (self.logits.handle == null) self.logits = try buffer.createBuffer(self.ctx, @as(usize, stride) * @sizeOf(f32));
+        try self.allocateLogits();
         var cmd = try command.beginCommand(self.ctx);
         self.launch(&cmd, .glimmer_product_t1, .{ 1, self.head_panels / group_panels, 1 }, 256, &.{ &self.head, &self.x.values, &self.x.scales, &self.logits }, ProductPush{
             .groups = width / 256,

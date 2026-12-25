@@ -28,49 +28,76 @@ pub const Node = struct { token: u32, parent: ?u32, depth: u32, chance: f32, can
 /// A drafter is surer than its hits justify; its scores are scaled down by this.
 const sharpness = 0.65;
 
-/// Fill `out` with the likeliest drafts, best first, none deeper than `depth`.
-/// Any number of the first ones is a tree too.
-/// @returns The part of `out` that was filled: all, unless drafts ran out.
-pub fn grow(proposal: *const Proposal, depth: u32, out: []Node) []Node {
-    std.debug.assert(depth <= max_depth and out.len <= max_nodes);
-    if (depth == 0) return out[0..0];
-    var steps: Steps = .{ .proposal = proposal };
-    // Each entry stands for a draft and, less likely than it, its later siblings.
-    var open: [2 * max_nodes + 1]Entry = undefined;
-    open[0] = .{ .parent = null, .depth = 0, .from = 0, .rank = 0, .reach = 1, .chance = steps.get(0, 0).chance[0] };
-    var n_open: usize = 1;
-    var n: usize = 0;
-    while (n < out.len and n_open > 0) : (n += 1) {
-        var best: usize = 0;
-        for (open[0..n_open], 0..) |entry, i| if (entry.chance > open[best].chance) {
-            best = i;
-        };
-        const at = open[best];
-        n_open -= 1;
-        open[best] = open[n_open];
-        const step = steps.get(at.depth, at.from);
-        const candidate = step.order[at.rank];
-        out[n] = .{ .token = proposal.tokens[at.depth][candidate], .parent = at.parent, .depth = at.depth + 1, .chance = at.chance, .candidate = candidate };
-        if (at.rank + 1 < candidates) {
-            open[n_open] = at;
-            open[n_open].rank += 1;
-            open[n_open].chance = at.reach * step.chance[at.rank + 1];
-            n_open += 1;
-        }
-        if (at.depth + 1 < depth) {
-            open[n_open] = .{
-                .parent = @intCast(n),
-                .depth = at.depth + 1,
-                .from = candidate,
-                .rank = 0,
-                .reach = at.chance,
-                .chance = at.chance * steps.get(at.depth + 1, candidate).chance[0],
-            };
-            n_open += 1;
-        }
+/// Drafts that follow a text's last token, taken one at a time, the likeliest
+/// first: at any time the ones taken are a tree.
+pub const Tree = struct {
+    steps: Steps,
+    /// The deepest draft it may take.
+    depth: u32,
+    room: [max_nodes]Node = undefined,
+    n: u32 = 0,
+    /// Each entry stands for a draft and, less likely than it, its later siblings.
+    open: [2 * max_nodes + 1]Entry = undefined,
+    n_open: u32 = 0,
+    /// The entry of the likeliest draft not taken.
+    best: u32 = 0,
+
+    /// @param proposal Must outlive the tree.
+    pub fn start(self: *Tree, proposal: *const Proposal, depth: u32) void {
+        std.debug.assert(depth <= max_depth);
+        self.steps.proposal = proposal;
+        self.steps.known = @splat(0);
+        self.depth = depth;
+        self.n = 0;
+        self.n_open = 0;
+        if (depth == 0) return;
+        self.open[0] = .{ .parent = null, .depth = 0, .from = 0, .rank = 0, .reach = 1, .chance = self.steps.get(0, 0).chance[0] };
+        self.n_open = 1;
+        self.best = 0;
     }
-    return out[0..n];
-}
+
+    pub fn nodes(self: *const Tree) []const Node {
+        return self.room[0..self.n];
+    }
+
+    /// How likely the text takes the next draft; zero when none is left.
+    pub fn chance(self: *const Tree) f32 {
+        return if (self.n_open == 0 or self.n == max_nodes) 0 else self.open[self.best].chance;
+    }
+
+    pub fn take(self: *Tree) void {
+        const at = self.open[self.best];
+        self.n_open -= 1;
+        self.open[self.best] = self.open[self.n_open];
+        const step = self.steps.get(at.depth, at.from);
+        const candidate = step.order[at.rank];
+        self.room[self.n] = .{ .token = self.steps.proposal.tokens[at.depth][candidate], .parent = at.parent, .depth = at.depth + 1, .chance = at.chance, .candidate = candidate };
+        self.n += 1;
+        if (at.rank + 1 < candidates) {
+            var next = at;
+            next.rank += 1;
+            next.chance = at.reach * step.chance[next.rank];
+            self.push(next);
+        }
+        if (at.depth + 1 < self.depth) self.push(.{
+            .parent = self.n - 1,
+            .depth = at.depth + 1,
+            .from = candidate,
+            .rank = 0,
+            .reach = at.chance,
+            .chance = at.chance * self.steps.get(at.depth + 1, candidate).chance[0],
+        });
+        self.best = 0;
+        for (self.open[0..self.n_open], 0..) |entry, i| if (entry.chance > self.open[self.best].chance) {
+            self.best = @intCast(i);
+        };
+    }
+
+    fn push(self: *Tree, entry: Entry) void {
+        self.open[self.n_open] = entry;
+        self.n_open += 1;
+    }
+};
 
 /// The draft after `parent` that proposes `token`, if the tree has it.
 pub fn child(nodes: []const Node, parent: ?u32, token: u32) ?u32 {
@@ -79,34 +106,43 @@ pub fn child(nodes: []const Node, parent: ?u32, token: u32) ?u32 {
     return null;
 }
 
-/// A tile (16 rows) more costs a pass little, two or four times as much a bit
-/// more: how many drafts to check, from the time a cycle takes with each
-/// count and the tokens the tree's chances promise.
+/// 16 rows more cost a pass little, two or four times as many a bit more: how
+/// many drafts to check, from the time a cycle takes with each count of rows
+/// and the tokens that the drafts' chances promise.
 pub const Size = struct {
-    /// Drafts that fill one, two and four tiles with the last token.
-    pub const counts = [_]u32{ 15, 31, 63 };
-    /// Milliseconds a cycle takes with each count, as measured so far.
-    ms: [counts.len]f32,
+    pub const rows = [_]u32{ 16, 32, 64 };
+    /// Milliseconds a cycle takes with each count of rows, as measured so far.
+    ms: [rows.len]f32,
 
-    pub fn choose(self: *const Size, nodes: []const Node) u32 {
-        var best: u32 = 0;
+    /// Fill the pass with drafts, whichever text they are for, the likeliest
+    /// first, and say how many of each tree's to check. The last token of each
+    /// of `texts` texts has a row of its own, drafts or not.
+    pub fn choose(self: *const Size, trees: []Tree, texts: u32, take: []u32) void {
+        std.debug.assert(take.len == trees.len and texts >= trees.len);
+        @memset(take, 0);
         var rate: f32 = 0;
-        var tokens: f32 = 1;
-        var at: usize = 0;
-        for (counts, self.ms) |count, ms| {
-            const to = @min(count, nodes.len);
-            for (nodes[at..to]) |node| tokens += node.chance;
-            at = to;
-            if (tokens / ms > rate) {
-                rate = tokens / ms;
-                best = @intCast(to);
+        var tokens: f32 = @floatFromInt(texts);
+        var used = texts;
+        for (rows, self.ms) |count, ms| {
+            if (texts > count) continue;
+            while (used < count) : (used += 1) {
+                var most: f32 = 0;
+                var next: ?*Tree = null;
+                for (trees) |*tree| if (tree.chance() > most) {
+                    most = tree.chance();
+                    next = tree;
+                };
+                (next orelse break).take();
+                tokens += most;
             }
+            if (tokens / ms <= rate) continue;
+            rate = tokens / ms;
+            for (take, trees) |*n, tree| n.* = tree.n;
         }
-        return best;
     }
 
-    pub fn learn(self: *Size, drafts: u32, ms: f32) void {
-        for (counts, &self.ms) |count, *known| if (drafts <= count) {
+    pub fn learn(self: *Size, used: u32, ms: f32) void {
+        for (rows, &self.ms) |count, *known| if (used <= count) {
             // A stall says nothing about the next cycle.
             if (ms < 2 * known.*) known.* += (ms - known.*) / 16;
             return;
@@ -119,7 +155,7 @@ const Entry = struct { parent: ?u32, depth: u32, from: u8, rank: u8, reach: f32,
 /// A position's candidates after one candidate of the position before, best first.
 const Step = struct { order: [candidates]u8, chance: [candidates]f32 };
 const Steps = struct {
-    proposal: *const Proposal,
+    proposal: *const Proposal = undefined,
     known: [max_depth]u16 = @splat(0),
     table: [max_depth][candidates]Step = undefined,
 
@@ -159,10 +195,16 @@ fn testProposal(seed: u64) Proposal {
     return p;
 }
 
+fn testGrow(tree: *Tree, p: *const Proposal, depth: u32) []const Node {
+    tree.start(p, depth);
+    while (tree.chance() > 0) tree.take();
+    return tree.nodes();
+}
+
 test "a tree holds the likeliest drafts, each after its parent" {
     const p = testProposal(7);
-    var room: [max_nodes]Node = undefined;
-    const nodes = grow(&p, max_depth, &room);
+    var tree: Tree = .{ .steps = .{}, .depth = 0 };
+    const nodes = testGrow(&tree, &p, max_depth);
     try std.testing.expectEqual(max_nodes, nodes.len);
     var last: f32 = 1;
     for (nodes, 0..) |node, i| {
@@ -191,26 +233,50 @@ test "a tree holds the likeliest drafts, each after its parent" {
 
 test "a tree's depth is kept" {
     const p = testProposal(8);
-    var room: [max_nodes]Node = undefined;
-    for (grow(&p, 2, &room)) |node| try std.testing.expect(node.depth <= 2);
-    try std.testing.expectEqual(@as(usize, 0), grow(&p, 0, &room).len);
+    var tree: Tree = .{ .steps = .{}, .depth = 0 };
+    for (testGrow(&tree, &p, 2)) |node| try std.testing.expect(node.depth <= 2);
+    try std.testing.expectEqual(@as(usize, 0), testGrow(&tree, &p, 0).len);
     // One position has only its candidates.
-    try std.testing.expectEqual(@as(usize, candidates), grow(&p, 1, &room).len);
+    try std.testing.expectEqual(@as(usize, candidates), testGrow(&tree, &p, 1).len);
 }
 
-test "a tree's size follows what its drafts promise" {
-    var nodes: [max_nodes]Node = undefined;
+test "a pass's size follows what its drafts promise" {
+    // One likely draft after another, or 16 guesses at each position.
+    var sure: Proposal = undefined;
+    for (&sure.tokens, 0..) |*row, d| for (row, 0..) |*token, i| {
+        token.* = @intCast(100 * d + i);
+    };
+    var guess = sure;
+    for (&sure.scores) |*from| for (from) |*row| for (row, 0..) |*score, i| {
+        score.* = if (i == 0) 20 else 0;
+    };
+    guess.scores = @splat(@splat(@splat(0)));
+    var trees: [3]Tree = @splat(.{ .steps = .{}, .depth = 0 });
+    var take: [3]u32 = undefined;
     var size: Size = .{ .ms = .{ 27, 29, 33 } };
-    for (&nodes) |*node| node.* = .{ .token = 0, .parent = null, .depth = 1, .chance = 0.001, .candidate = 0 };
-    try std.testing.expectEqual(@as(u32, 15), size.choose(&nodes));
-    for (&nodes) |*node| node.chance = 0.2;
-    try std.testing.expectEqual(@as(u32, 63), size.choose(&nodes));
-    for (nodes[31..]) |*node| node.chance = 0.01;
-    try std.testing.expectEqual(@as(u32, 31), size.choose(&nodes));
-    try std.testing.expectEqual(@as(u32, 9), size.choose(nodes[0..9]));
+    // Sure drafts fill a tile; beyond them only guesses are left.
+    trees[0].start(&sure, max_depth);
+    size.choose(trees[0..1], 1, take[0..1]);
+    try std.testing.expectEqual(@as(u32, 15), take[0]);
+    // Guesses, 1 in 16 each, are not worth the time of more rows.
+    trees[0].start(&guess, max_depth);
+    size.choose(trees[0..1], 1, take[0..1]);
+    try std.testing.expectEqual(@as(u32, 15), take[0]);
+    // Two sure texts want two tiles, and a third that only guesses gets what is left.
+    trees[0].start(&sure, max_depth);
+    trees[1].start(&guess, max_depth);
+    trees[2].start(&sure, max_depth);
+    size.choose(&trees, 3, &take);
+    try std.testing.expectEqual(@as(u32, 15), take[0]);
+    try std.testing.expectEqual(@as(u32, 0), take[1]);
+    try std.testing.expectEqual(@as(u32, 14), take[2]);
+    // Beside eleven texts that do not draft, 16 rows are too few for the sure
+    // drafts; the second tile's other rows cost nothing, so guesses fill them.
+    trees[0].start(&sure, max_depth);
+    size.choose(trees[0..1], 12, take[0..1]);
+    try std.testing.expectEqual(@as(u32, 20), take[0]);
     for (0..200) |_| size.learn(31, 40);
     try std.testing.expectApproxEqAbs(@as(f32, 40), size.ms[1], 0.1);
     size.learn(31, 400);
     try std.testing.expectApproxEqAbs(@as(f32, 40), size.ms[1], 0.1);
-    try std.testing.expectEqual(@as(u32, 63), size.choose(&nodes));
 }
