@@ -7,9 +7,9 @@
 // Layouts (a "lane" is a thread of a 32-lane wave; h = lane / 16, j = lane % 16; a "tile" is 16 rows)
 //   weights      panels of 16 matrix rows. A panel is, for each 8 groups of 256 columns, 512 bytes of scales and
 //                8 x 2,048 bytes of codes (the last block holds the groups that are left).
-//                scales: lane l, 16 bytes: matrix row 8h + j % 8, groups 4 (j / 8) + 0..3, each (F16 scale, F16 offset).
+//                scales: lane l, 16 bytes: matrix row 8h + j % 8, groups 4 (j / 8) + 0..3, each (F16 scale, F16 -zero point).
 //                codes:  64 columns c, lane l, 16 bytes: word s has columns 16 s + 8 h + 0..7 of row j, 0..3 in the low
-//                nibbles and 4..7 in the high ones. A weight is scale x code + offset.
+//                nibbles and 4..7 in the high ones. A weight is scale x (code - zero point).
 //   inputs       [group][tile] 4,096 bytes: 64 columns c, half p, lane l, 16 bytes: row j, columns 32 p + 8 h + 0..7 and
 //                32 p + 16 + 8 h + 0..7, int8.
 //   input scales [group / 2][tile] 256 bytes: row j, 16 bytes: two groups of (scale, scale x the group's sum).
@@ -149,12 +149,9 @@ __device__ __forceinline__ void product(const u8* __restrict__ w, const u8* __re
         #pragma unroll
         for (unsigned i = 0; i < 8; ++i) {
             const unsigned pair = pick(scale, from + i);
-            const float d = half_to_float(pair), m = half_to_float(pair >> 16);
+            const float d = half_to_float(pair), z = half_to_float(pair >> 16);
             #pragma unroll
-            for (unsigned t = 0; t < TILES; ++t) {
-                F[t][i] = __fmaf_rn(d, __fmul_rn((float)I[t][i], sx[t]), F[t][i]);
-                F[t][i] = __fmaf_rn(m, so[t], F[t][i]);
-            }
+            for (unsigned t = 0; t < TILES; ++t) F[t][i] = __fmaf_rn(d, __fmaf_rn(z, so[t], __fmul_rn((float)I[t][i], sx[t])), F[t][i]);
         }
         for (unsigned t = 0; t < TILES; ++t) I[t] = I32x8{};
     }
@@ -216,6 +213,59 @@ __device__ __forceinline__ void plain(const u8* w, const u8* x, const u8* xs, fl
 
 // ---- queries, gates, keys and values ---------------------------------------------------------------------------------
 
+// A block of threads holds a head's 128 values for 16 TILES rows: wave w, half h, value i is dimension 16 w + 8 h + i. Norm
+// them, and turn pairs 2 i, 2 i + 1 for the rows' positions. Positions split in 1024s, so two short tables serve any context.
+template <unsigned TILES>
+__device__ __forceinline__ void norm_and_turn(float (&F)[TILES][8], float (*sums)[TILES][16], const float* weight, const unsigned (&pos)[TILES], bool turned,
+                                              const float2* fine, const float2* coarse, float eps) {
+    const unsigned lane = threadIdx.x & 31u, wave = threadIdx.x >> 5, half = lane >> 4, j = lane & 15u;
+    __syncthreads();
+    #pragma unroll
+    for (unsigned t = 0; t < TILES; ++t) {
+        float ss = 0.0f;
+        for (unsigned i = 0; i < 8; ++i) ss = __fmaf_rn(F[t][i], F[t][i], ss);
+        ss += across(ss);
+        if (half == 0u) sums[wave][t][j] = ss;
+    }
+    __syncthreads();
+    float n[8];
+    for (unsigned i = 0; i < 8; ++i) n[i] = weight[wave * 16u + half * 8u + i];
+    #pragma unroll
+    for (unsigned t = 0; t < TILES; ++t) {
+        float ss = 0.0f;
+        for (unsigned k = 0; k < 8; ++k) ss += sums[k][t][j];
+        const float inverse = __builtin_amdgcn_rsqf(__fmaf_rn(ss, 1.0f / (float)kHead, eps));
+        for (unsigned i = 0; i < 8; ++i) F[t][i] = __fmul_rn(n[i], __fmul_rn(F[t][i], inverse));
+        if (!turned) continue;
+        const unsigned pair = wave * 8u + half * 4u;
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            const float2 a = fine[(pos[t] & 1023u) * 64u + pair + i], b = coarse[(pos[t] >> 10) * 64u + pair + i];
+            const float c = __fmaf_rn(a.x, b.x, -__fmul_rn(a.y, b.y)), s = __fmaf_rn(a.y, b.x, __fmul_rn(a.x, b.y));
+            const float v0 = F[t][2u * i], v1 = F[t][2u * i + 1u];
+            F[t][2u * i] = __fmaf_rn(v0, c, -__fmul_rn(v1, s));
+            F[t][2u * i + 1u] = __fmaf_rn(v0, s, __fmul_rn(v1, c));
+        }
+    }
+}
+__device__ __forceinline__ uint4 eight_halves(const float (&v)[8], float by) {
+    return make_uint4(halves(v[0] * by, v[1] * by), halves(v[2] * by, v[3] * by), halves(v[4] * by, v[5] * by), halves(v[6] * by, v[7] * by));
+}
+// Where in a block of keys and values this thread's eight dimensions go for position `at` of its 16, and how.
+__device__ __forceinline__ unsigned block_place(bool value, unsigned at) {
+    const unsigned lane = threadIdx.x & 31u, wave = threadIdx.x >> 5, half = lane >> 4;
+    return value ? 4096u + wave * 512u + ((at >> 3) * 16u + half * 8u) * 16u + (at & 7u) * 2u : wave * 512u + (half * 16u + at) * 16u;
+}
+__device__ __forceinline__ void put_eight(u8* to, bool value, uint4 packed) {
+    if (!value) {
+        *(uint4*)to = packed;
+        return;
+    }
+    unsigned short* v = (unsigned short*)to;
+    v[0] = packed.x; v[8] = packed.x >> 16; v[16] = packed.y; v[24] = packed.y >> 16;
+    v[32] = packed.z; v[40] = packed.z >> 16; v[48] = packed.w; v[56] = packed.w >> 16;
+}
+
 struct FrontPush {
     unsigned tiles, rows, rope;
     float eps, query_scale;
@@ -248,70 +298,31 @@ __device__ __forceinline__ void front(const u8* w, const u8* x, const u8* xs, co
     }
     const bool query = head < 32u, value = head >= 66u;
     if (!value) {
-        float (*sums)[TILES][16] = (float (*)[TILES][16])stage;
-        __syncthreads();
-        #pragma unroll
-        for (unsigned t = 0; t < TILES; ++t) {
-            float ss = 0.0f;
-            for (unsigned i = 0; i < 8; ++i) ss = __fmaf_rn(F[t][i], F[t][i], ss);
-            ss += across(ss);
-            if (half == 0u) sums[wave][t][j] = ss;
-        }
-        __syncthreads();
-        const float* weight = (query ? q_norm : k_norm) + wave * 16u + half * 8u;
-        float n[8];
-        for (unsigned i = 0; i < 8; ++i) n[i] = weight[i];
-        #pragma unroll
+        unsigned pos[TILES];
         for (unsigned t = 0; t < TILES; ++t) {
             const unsigned row = (first + t) * 16u + j;
-            const unsigned pos = row < pc.rows ? rows[row].pos : 0u;
-            float ss = 0.0f;
-            for (unsigned k = 0; k < 8; ++k) ss += sums[k][t][j];
-            const float inverse = __builtin_amdgcn_rsqf(__fmaf_rn(ss, 1.0f / (float)kHead, pc.eps));
-            for (unsigned i = 0; i < 8; ++i) F[t][i] = __fmul_rn(n[i], __fmul_rn(F[t][i], inverse));
-            if (pc.rope) {
-                const unsigned pair = wave * 8u + half * 4u;
-                #pragma unroll
-                for (unsigned i = 0; i < 4; ++i) {
-                    const float2 a = fine[(pos & 1023u) * 64u + pair + i], b = coarse[(pos >> 10) * 64u + pair + i];
-                    const float c = __fmaf_rn(a.x, b.x, -__fmul_rn(a.y, b.y)), s = __fmaf_rn(a.y, b.x, __fmul_rn(a.x, b.y));
-                    const float v0 = F[t][2u * i], v1 = F[t][2u * i + 1u];
-                    F[t][2u * i] = __fmaf_rn(v0, c, -__fmul_rn(v1, s));
-                    F[t][2u * i + 1u] = __fmaf_rn(v0, s, __fmul_rn(v1, c));
-                }
-            }
+            pos[t] = row < pc.rows ? rows[row].pos : 0u;
         }
+        norm_and_turn<TILES>(F, (float (*)[TILES][16])stage, query ? q_norm : k_norm, pos, pc.rope != 0u, fine, coarse, pc.eps);
     }
     #pragma unroll
     for (unsigned t = 0; t < TILES; ++t) {
         const unsigned row = (first + t) * 16u + j;
         if (row >= pc.rows) continue;
-        const float by = query ? pc.query_scale : 1.0f;
-        const uint4 packed = make_uint4(halves(F[t][0] * by, F[t][1] * by), halves(F[t][2] * by, F[t][3] * by), halves(F[t][4] * by, F[t][5] * by), halves(F[t][6] * by, F[t][7] * by));
+        const uint4 packed = eight_halves(F[t], query ? pc.query_scale : 1.0f);
         if (query) {
             *(uint4*)(queries + ((size_t)row * 2u + head / 16u) * 4096u + wave * 512u + (half * 16u + head % 16u) * 16u) = packed;
             continue;
         }
         const Row r = rows[row];
-        const unsigned kv_head = head & 1u, at = r.pos & 15u, block = r.pos >> 4;
-        const unsigned place = value ? 4096u + wave * 512u + ((at >> 3) * 16u + half * 8u) * 16u + (at & 7u) * 2u : wave * 512u + (half * 16u + at) * 16u;
-        u8* to = cache + ((size_t)r.slot * pc.slot_blocks + kv_head * pc.head_blocks + (block & pc.block_mask)) * 8192u + place;
-        unsigned below[2] = {1u, 0u}; // the cache: one place
-        if (r.tail != ~0u) {
-            *(uint4*)(record + ((size_t)row * 2u + kv_head) * 512u + (value ? 256u : 0u) + wave * 32u + half * 16u) = packed;
-            below[0] = r.below[0];
-            below[1] = r.below[1];
+        const unsigned kv_head = head & 1u, block = r.pos >> 4, place = block_place(value, r.pos & 15u);
+        if (r.tail == ~0u) {
+            put_eight(cache + ((size_t)r.slot * pc.slot_blocks + kv_head * pc.head_blocks + (block & pc.block_mask)) * 8192u + place, value, packed);
+            continue;
         }
-        for (unsigned k = 0; k < 2; ++k) for (unsigned bits = below[k]; bits != 0u; bits &= bits - 1u) {
-            if (r.tail != ~0u) to = tails + ((size_t)(k * 32u + __ffs((int)bits) - 1) * 4u + kv_head * 2u + (block - r.tail)) * 8192u + place;
-            if (!value) {
-                *(uint4*)to = packed;
-                continue;
-            }
-            unsigned short* v = (unsigned short*)to;
-            v[0] = packed.x; v[8] = packed.x >> 16; v[16] = packed.y; v[24] = packed.y >> 16;
-            v[32] = packed.z; v[40] = packed.z >> 16; v[48] = packed.w; v[56] = packed.w >> 16;
-        }
+        *(uint4*)(record + ((size_t)row * 2u + kv_head) * 512u + (value ? 256u : 0u) + wave * 32u + half * 16u) = packed;
+        for (unsigned k = 0; k < 2; ++k) for (unsigned bits = r.below[k]; bits != 0u; bits &= bits - 1u)
+            put_eight(tails + ((size_t)(k * 32u + __ffs((int)bits) - 1) * 4u + kv_head * 2u + (block - r.tail)) * 8192u + place, value, packed);
     }
 }
 
@@ -396,30 +407,34 @@ __device__ __forceinline__ void norm(float* hidden, const float* delta, const fl
     put_group(v, x, xs, tid >> 4, pc.tiles, row);
 }
 
-// A row's token out of the embedding table (4-bit superblocks as they are in the file), over its root mean square.
+// The zero point of a superblock whose blocks share one scale and one minimum (`top`: its first 16 bytes). The model's
+// weights are scale x (code - zero point) with an F16 scale and an F16 zero point; the file keeps the product of the two as
+// an F16 number times a 6-bit one, which is close enough to give the zero point back.
+__device__ __forceinline__ float zero_point(uint4 top) { return __fmul_rn(half_to_float(top.x >> 16), (float)(top.z & 63u)) / half_to_float(top.x); }
+
+// A row's token out of the embedding table (4-bit superblocks as they are in the file), over its root mean square unless
+// pc.raw is set.
 // grid = rows, 416 threads.
-struct EmbedPush { float eps; };
+struct EmbedPush { float eps; unsigned raw; };
 __device__ __forceinline__ void embed(const u8* table, const unsigned* tokens, float* hidden, EmbedPush pc) {
     __shared__ float sums[kWidth / 512u];
-    const unsigned tid = threadIdx.x, row = blockIdx.x, g = tid >> 4, j = tid & 15u, block = j >> 1;
+    const unsigned tid = threadIdx.x, row = blockIdx.x, g = tid >> 4, j = tid & 15u;
     const u8* sb = table + (size_t)tokens[row] * (kWidth / 256u * 144u) + g * 144u;
-    const uint4 head = *(const uint4*)sb;
+    const uint4 top = *(const uint4*)sb;
     // 64 values to 32 bytes: 0..31 in the low nibbles, 32..63 in the high ones.
     const u8* codes = sb + 16u + (j >> 2) * 32u + (j & 1u) * 8u;
     const uint2 c0 = *(const uint2*)codes, c1 = *(const uint2*)(codes + 16);
-    const unsigned word[4] = {c0.x, c0.y, c1.x, c1.y}, nibble = (block & 1u) * 4u;
-    // Six bits a block: scales in bytes 0..3 and minimums in 4..7; for blocks 4..7 the top bits of those and bytes 8..11.
-    const unsigned at = (block & 3u) * 8u, high = head.w >> at;
-    const unsigned scale = block < 4u ? head.y >> at & 63u : (high & 15u) | (head.y >> at & 0xc0u) >> 2;
-    const unsigned least = block < 4u ? head.z >> at & 63u : (high >> 4 & 15u) | (head.z >> at & 0xc0u) >> 2;
-    const float d = __fmul_rn(half_to_float(head.x), (float)scale), m = __fmul_rn(half_to_float(head.x >> 16), (float)least);
+    const unsigned word[4] = {c0.x, c0.y, c1.x, c1.y}, nibble = (j >> 1 & 1u) * 4u;
+    const float d = half_to_float(top.x), z = half_to_float(float_to_half(zero_point(top)));
     float v[16], ss = 0.0f;
     for (unsigned i = 0; i < 16; ++i) {
-        v[i] = __fmaf_rn(d, (float)(word[i >> 2] >> ((i & 3u) * 8u + nibble) & 15u), -m);
+        v[i] = __fmul_rn(d, (float)(word[i >> 2] >> ((i & 3u) * 8u + nibble) & 15u) - z);
         ss = __fmaf_rn(v[i], v[i], ss);
     }
-    const float inverse = inverse_rms(ss, sums, pc.eps);
-    for (unsigned i = 0; i < 16; ++i) v[i] = __fmul_rn(v[i], inverse);
+    if (!pc.raw) {
+        const float inverse = inverse_rms(ss, sums, pc.eps);
+        for (unsigned i = 0; i < 16; ++i) v[i] = __fmul_rn(v[i], inverse);
+    }
     store_group(hidden + (size_t)row * kWidth + g * 256u + group_column(j), v);
 }
 
@@ -707,28 +722,359 @@ __device__ __forceinline__ void best_token(const float2* best, unsigned* out, un
     if (tid == 0u) *(uint2*)(out + row * 2u) = make_uint2(id, __float_as_uint(value));
 }
 
+// ---- the block drafter -----------------------------------------------------------------------------------------------------
+
+// Meta's drafter for the model (DFlash2): five layers of the same shape, but with 8 K/V heads and a small convolution before
+// and after each half. It fills in a block of 16 positions at once, the last token and 15 masks. A block's rows see each
+// other and the 2,032 positions before the block, whose keys and values come from the model's residual stream at five depths
+// (the taps). A tile of a draft pass is one text's block. Only the model decides what is accepted, so rounding is free here.
+
+constexpr unsigned kDraftKv = 8u, kDraftHeads = 32u, kDraftParts = 16u, kMix = 1664u; // kMix: 2 convolutions x 2 taps x 416 groups of 16 columns
+
+// The taps of a pass's rows as the drafter's first product's input, 5 x 6,656 wide. grid = {rows, 5}, 416 threads.
+struct GatherPush { unsigned tiles, tap_rows; };
+__device__ __forceinline__ void draft_input(const float* taps, const Kept* kept, u8* x, u8* xs, GatherPush pc) {
+    const unsigned tid = threadIdx.x, row = blockIdx.x, tap = blockIdx.y;
+    float v[16];
+    load_group(taps + ((size_t)tap * pc.tap_rows + kept[row].row) * kWidth + (tid >> 4) * 256u + group_column(tid & 15u), v);
+    put_group(v, x, xs, tap * 26u + (tid >> 4), pc.tiles, row);
+}
+
+// 16 values of a row through one of the block's convolutions: over the row and the one before it, with weights base + dyn.
+__device__ __forceinline__ void mixed(const float* x, const float* dyn, const float* base, unsigned side, unsigned row, unsigned column, float (&v)[16]) {
+    float before[16], b0[16], b1[16];
+    load_group(x + (size_t)row * kWidth + column, v);
+    if (row & 15u) load_group(x + (size_t)(row - 1u) * kWidth + column, before);
+    else for (unsigned i = 0; i < 16; ++i) before[i] = 0.0f;
+    load_group(base + side * 2u * kWidth + column, b0);
+    load_group(base + (side * 2u + 1u) * kWidth + column, b1);
+    const float* d = dyn + (size_t)row * kMix + side * 832u + column / 16u;
+    const float2 d0 = *(const float2*)d, d1 = *(const float2*)(d + 416);
+    for (unsigned i = 0; i < 16; ++i) v[i] = fmaf(b0[i] + (i < 8u ? d0.x : d0.y), v[i], (b1[i] + (i < 8u ? d1.x : d1.y)) * before[i]);
+}
+
+// h += the last product's rows through the second convolution (pc.add), then x = norm(h) x weight, as floats for the first
+// convolution and quantized for the product that makes its weights. grid = rows, 416 threads.
+struct DraftNormPush { unsigned tiles; float eps; unsigned add; };
+__device__ __forceinline__ void draft_norm(float* h, const float* y, const float* dyn, const float* base, const float* weight, float* x, u8* xq, u8* xs, DraftNormPush pc) {
+    __shared__ float sums[kWidth / 512u];
+    const unsigned tid = threadIdx.x, row = blockIdx.x, column = (tid >> 4) * 256u + group_column(tid & 15u);
+    float v[16], a[16], ss = 0.0f;
+    load_group(h + (size_t)row * kWidth + column, v);
+    if (pc.add) {
+        mixed(y, dyn, base, 1u, row, column, a);
+        for (unsigned i = 0; i < 16; ++i) v[i] += a[i];
+        store_group(h + (size_t)row * kWidth + column, v);
+    }
+    for (unsigned i = 0; i < 16; ++i) ss = fmaf(v[i], v[i], ss);
+    load_group(weight + column, a);
+    const float inverse = inverse_rms(ss, sums, pc.eps);
+    for (unsigned i = 0; i < 16; ++i) v[i] = v[i] * inverse * a[i];
+    store_group(x + (size_t)row * kWidth + column, v);
+    put_group(v, xq, xs, tid >> 4, pc.tiles, row);
+}
+
+// The first convolution's output as the next product's input. grid = rows, 416 threads.
+__device__ __forceinline__ void draft_mix(const float* x, const float* dyn, const float* base, u8* xq, u8* xs, unsigned tiles) {
+    const unsigned tid = threadIdx.x;
+    float v[16];
+    mixed(x, dyn, base, 0u, blockIdx.x, (tid >> 4) * 256u + group_column(tid & 15u), v);
+    put_group(v, xq, xs, tid >> 4, tiles, blockIdx.x);
+}
+
+// A layer's q (32 heads), k and v (8 heads each) rows for blocks of drafts; or, with pc.layer ~0, all layers' k and v rows
+// for tokens of the text, which go to the drafter's caches. `places` has each row's position and slot.
+// queries: [text][head] 4,096 bytes as in the model's layers, j a row of the block; own: [text][K/V head] a block of 16 keys
+// and values. grid = {tiles / TILES, 48} or {tiles / TILES, 80}, 256 threads.
+struct DraftFrontPush { unsigned tiles, rows; float eps, query_scale; unsigned layer, slots, head_blocks; };
+template <unsigned TILES>
+__device__ __forceinline__ void draft_front(const u8* w, const u8* x, const u8* xs, const Kept* places, const float* q_norm, const float* k_norm, const float2* fine,
+                                            const float2* coarse, u8* queries, u8* own, u8* cache, DraftFrontPush pc) {
+    __shared__ unsigned stage[2][TILES][1024];
+    const unsigned lane = threadIdx.x & 31u, wave = threadIdx.x >> 5, half = lane >> 4, j = lane & 15u, first = blockIdx.x * TILES;
+    const bool text = pc.layer == ~0u;
+    const unsigned layer = text ? blockIdx.y / 16u : pc.layer, head = text ? 32u + blockIdx.y % 16u : blockIdx.y, kv_head = head & 7u;
+    float F[TILES][8];
+    product<TILES>(w, x, xs, kWidth / 256u, pc.tiles, first, layer * 384u + head * 8u + wave, stage, F);
+    const bool query = head < 32u, value = head >= 40u;
+    if (!value) {
+        unsigned pos[TILES];
+        for (unsigned t = 0; t < TILES; ++t) {
+            const unsigned row = (first + t) * 16u + j;
+            pos[t] = row < pc.rows ? places[row].pos : 0u;
+        }
+        norm_and_turn<TILES>(F, (float (*)[TILES][16])stage, (query ? q_norm : k_norm) + layer * kHead, pos, true, fine, coarse, pc.eps);
+    }
+    #pragma unroll
+    for (unsigned t = 0; t < TILES; ++t) {
+        const unsigned row = (first + t) * 16u + j;
+        if (row >= pc.rows) continue;
+        const uint4 packed = eight_halves(F[t], query ? pc.query_scale : 1.0f);
+        if (query) {
+            *(uint4*)(queries + ((size_t)(first + t) * kDraftHeads + head) * 4096u + wave * 512u + lane * 16u) = packed;
+            continue;
+        }
+        const Kept r = places[row];
+        const size_t block = text ? (((size_t)layer * pc.slots + r.slot) * kDraftKv + kv_head) * pc.head_blocks + (r.pos >> 4 & (pc.head_blocks - 1u)) : (size_t)(first + t) * kDraftKv + kv_head;
+        put_eight((text ? cache : own) + block * 8192u + block_place(value, text ? r.pos & 15u : j), value, packed);
+    }
+}
+
+// Four heads' 16 rows of a block against one K/V head's keys, every 16th block of 16 of them. grid = {texts, 8 K/V heads x 16
+// parts}, 128 threads: a wave is a head. Partial results as in `attention`, [text][head][part], with rows for queries.
+struct DraftAttentionPush { unsigned window, layer, slots, head_blocks; };
+__device__ __forceinline__ void draft_attention(const u8* __restrict__ queries, const u8* __restrict__ own, const u8* __restrict__ cache, const Kept* places, u8* __restrict__ partials,
+                                                DraftAttentionPush pc) {
+    __shared__ unsigned stage[2][2048];
+    const unsigned tid = threadIdx.x, lane = tid & 31u, half = lane >> 4, j = lane & 15u, wave = tid >> 5, text = blockIdx.x, kv_head = blockIdx.y / kDraftParts, part = blockIdx.y % kDraftParts;
+    const unsigned pos = uniform(places[text * 16u].pos), slot = uniform(places[text * 16u].unused);
+    const unsigned from = pos > pc.window ? pos - pc.window : 0u, old = pos == 0u ? 0u : ((pos - 1u) >> 4) - (from >> 4) + 1u, count = old + 1u;
+    const u8* kept = cache + (((size_t)pc.layer * pc.slots + slot) * kDraftKv + kv_head) * pc.head_blocks * 8192u;
+    const u8* mine = own + ((size_t)text * kDraftKv + kv_head) * 8192u;
+    const u8* q_at = queries + ((size_t)text * kDraftHeads + kv_head * 4u + wave) * 4096u + lane * 16u;
+    F16x8 q[8];
+    for (unsigned s = 0; s < 8; ++s) q[s] = as_halves(load4(q_at + s * 512u));
+    F32x8 sum[8];
+    for (unsigned s = 0; s < 8; ++s) sum[s] = F32x8{};
+    float top = -3.4e38f, total = 0.0f;
+    uint4 ahead[4];
+    #pragma nounroll
+    for (unsigned n = part, turn = 0u; n < count; n += kDraftParts, turn ^= 1u) {
+        const unsigned base = (from >> 4) + n;
+        if (n == part) { // the first block; later ones are on their way
+            const u8* p = n < old ? kept + (size_t)(base & (pc.head_blocks - 1u)) * 8192u : mine;
+            for (unsigned k = 0; k < 4; ++k) ahead[k] = load4(p + k * 2048u + tid * 16u);
+            for (unsigned k = 0; k < 4; ++k) *(uint4*)&stage[0][k * 512u + tid * 4u] = ahead[k];
+        }
+        const unsigned next = n + kDraftParts;
+        if (next < count) {
+            const u8* p = next < old ? kept + (size_t)(base + kDraftParts & (pc.head_blocks - 1u)) * 8192u : mine;
+            for (unsigned k = 0; k < 4; ++k) ahead[k] = load4(p + k * 2048u + tid * 16u);
+        }
+        __syncthreads();
+        float score[8];
+        F16x8 weight;
+        F32x8 v = F32x8{};
+        #pragma unroll
+        for (unsigned s = 0; s < 8; ++s) v = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(as_halves(*(const uint4*)&stage[turn][s * 128u + lane * 4u]), q[s], v);
+        for (unsigned i = 0; i < 8; ++i) {
+            const unsigned at = base * 16u + half * 8u + i;
+            score[i] = n < old && (at < from || at >= pos) ? -__builtin_inff() : v[i];
+        }
+        float grown = top;
+        for (unsigned i = 0; i < 8; ++i) grown = fmaxf(grown, score[i]);
+        grown = fmaxf(grown, across(grown));
+        const float by = exp2_fast(top - grown), turned = half ? near<8>(by) : by;
+        total *= by;
+        #pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+            const float f = pick(turned, i);
+            for (unsigned s = 0; s < 8; ++s) sum[s][i] *= f;
+        }
+        top = grown;
+        for (unsigned i = 0; i < 8; ++i) {
+            weight[i] = (_Float16)exp2_fast(score[i] - top);
+            total += (float)weight[i];
+        }
+        #pragma unroll
+        for (unsigned s = 0; s < 8; ++s) sum[s] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(weight, as_halves(*(const uint4*)&stage[turn][1024u + s * 128u + lane * 4u]), sum[s]);
+        __syncthreads();
+        if (next < count) for (unsigned k = 0; k < 4; ++k) *(uint4*)&stage[turn ^ 1u][k * 512u + tid * 4u] = ahead[k];
+    }
+    total += across(total);
+    u8* out = partials + (((size_t)text * kDraftHeads + kv_head * 4u + wave) * kDraftParts + part) * kPartial;
+    for (unsigned s = 0; s < 8; ++s) {
+        float4* to = (float4*)(out + s * 1024u + lane * 32u);
+        to[0] = make_float4(sum[s][0], sum[s][1], sum[s][2], sum[s][3]);
+        to[1] = make_float4(sum[s][4], sum[s][5], sum[s][6], sum[s][7]);
+    }
+    if (half == 0u) *(float2*)(out + 8192u + j * 8u) = make_float2(top, total);
+}
+
+// Two heads of a block: their parts together, quantized as the output product's input. grid = {texts, 16}, 512 threads.
+__device__ __forceinline__ void draft_finish(const u8* partials, u8* x, u8* xs, unsigned tiles) {
+    __shared__ float2 fold[kDraftParts][32]; // [part][16 head + row]
+    __shared__ float y[16][256];
+    const unsigned tid = threadIdx.x, lane = tid & 31u, half = lane >> 4, j = lane & 15u, wave = tid >> 5, head = wave >> 3, s = wave & 7u;
+    const u8* from = partials + ((size_t)blockIdx.x * kDraftHeads + blockIdx.y * 2u) * kDraftParts * kPartial;
+    fold[wave][lane] = *(const float2*)(from + ((size_t)half * kDraftParts + wave) * kPartial + 8192u + j * 8u);
+    __syncthreads();
+    if (wave == 0u) {
+        float2 p[kDraftParts];
+        float top = -3.4e38f, total = 0.0f;
+        for (unsigned n = 0; n < kDraftParts; ++n) { p[n] = fold[n][lane]; top = fmaxf(top, p[n].x); }
+        for (unsigned n = 0; n < kDraftParts; ++n) { p[n].x = exp2_fast(p[n].x - top); total = fmaf(p[n].x, p[n].y, total); }
+        const float inverse = __builtin_amdgcn_rcpf(total);
+        for (unsigned n = 0; n < kDraftParts; ++n) fold[n][lane].x = p[n].x * inverse;
+    }
+    __syncthreads();
+    float v[8];
+    for (unsigned i = 0; i < 8; ++i) v[i] = 0.0f;
+    const u8* mine = from + (size_t)head * kDraftParts * kPartial + s * 1024u + lane * 32u;
+    #pragma unroll 1
+    for (unsigned n = 0; n < kDraftParts; n += 8u) {
+        float4 part[8][2];
+        for (unsigned k = 0; k < 8; ++k) for (unsigned i = 0; i < 2; ++i) part[k][i] = *(const float4*)(mine + (size_t)(n + k) * kPartial + i * 16u);
+        #pragma unroll
+        for (unsigned k = 0; k < 8; ++k) {
+            const float f = fold[n + k][head * 16u + half * 8u + (j & 7u)].x;
+            const float4 a = part[k][0], b = part[k][1];
+            const float p[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+            #pragma unroll
+            for (unsigned i = 0; i < 8; ++i) v[i] = fmaf(p[i], pick(f, i), v[i]);
+        }
+    }
+    for (unsigned i = 0; i < 8; ++i) y[half * 8u + i][head * 128u + s * 16u + j] = v[i];
+    __syncthreads();
+    if (tid >= 256u) return;
+    const unsigned row = tid >> 4, column = group_column(j);
+    float out[16];
+    for (unsigned k = 0; k < 4; ++k) for (unsigned i = 0; i < 4; ++i) out[k * 4u + i] = y[row][column + (k & 1u) * 4u + (k >> 1) * 16u + i];
+    put_group(out, x, xs, blockIdx.y, tiles, blockIdx.x * 16u + row);
+}
+
+// The best two of a block's 128 vocabulary rows for each row, to best[row][block][2]. grid = {tiles / TILES, blocks}, 256 threads.
+template <unsigned TILES>
+__device__ __forceinline__ void draft_head(const u8* w, const u8* x, const u8* xs, float2* best, HeadPush pc) {
+    __shared__ unsigned stage[2][TILES][1024];
+    const unsigned tid = threadIdx.x, lane = tid & 31u, half = lane >> 4, j = lane & 15u, wave = tid >> 5;
+    const unsigned first = blockIdx.x * TILES, panel = blockIdx.y * 8u + wave;
+    float F[TILES][8];
+    product<TILES>(w, x, xs, kWidth / 256u, pc.tiles, first, panel, stage, F);
+    float4 (*tops)[TILES][32] = (float4 (*)[TILES][32])stage; // a lane's best two: (value, id, value, id)
+    __syncthreads();
+    #pragma unroll
+    for (unsigned t = 0; t < TILES; ++t) {
+        float a = -__builtin_inff(), b = -__builtin_inff();
+        unsigned ia = 0u, ib = 0u;
+        for (unsigned i = 0; i < 8; ++i) {
+            const unsigned token = panel * 16u + half * 8u + i;
+            const float v = token < pc.vocab ? F[t][i] : -__builtin_inff();
+            const bool over = v > a, second = !over && v > b;
+            b = over ? a : second ? v : b;
+            ib = over ? ia : second ? token : ib;
+            a = over ? v : a;
+            ia = over ? token : ia;
+        }
+        tops[wave][t][lane] = make_float4(a, __uint_as_float(ia), b, __uint_as_float(ib));
+    }
+    __syncthreads();
+    if (wave >= TILES || half != 0u) return;
+    float a = -__builtin_inff(), b = -__builtin_inff();
+    unsigned ia = 0u, ib = 0u;
+    for (unsigned k = 0; k < 32; ++k) {
+        const float4 c = tops[k >> 2][wave][(k >> 1 & 1u) * 16u + j];
+        const float cx = c.x, cy = c.y, cz = c.z, cw = c.w, v = k & 1u ? cz : cx;
+        const unsigned token = __float_as_uint(k & 1u ? cw : cy);
+        const bool over = v > a, second = !over && v > b;
+        b = over ? a : second ? v : b;
+        ib = over ? ia : second ? token : ib;
+        a = over ? v : a;
+        ia = over ? token : ia;
+    }
+    const unsigned row = (first + wave) * 16u + j;
+    if (row < pc.rows) *(float4*)(best + ((size_t)row * pc.blocks + blockIdx.y) * 2u) = make_float4(a, __uint_as_float(ia), b, __uint_as_float(ib));
+}
+
+// A row's 16 best of the blocks' best: each wave finds four among its share, the 64 are ranked. top[row][16] = (logit, id).
+// grid = rows, 512 threads.
+__device__ __forceinline__ void draft_top(const float2* best, float2* top, unsigned entries) {
+    __shared__ float2 found[64];
+    constexpr unsigned kMine = 8u;
+    const unsigned tid = threadIdx.x, wave = tid >> 5, lane = tid & 31u, row = blockIdx.x;
+    float mine[kMine];
+    unsigned ids[kMine];
+    #pragma unroll
+    for (unsigned i = 0; i < kMine; ++i) {
+        const unsigned e = i * 512u + tid;
+        const float2 c = e < entries ? best[(size_t)row * entries + e] : make_float2(-__builtin_inff(), 0.0f);
+        mine[i] = c.x;
+        ids[i] = __float_as_uint(c.y);
+    }
+    #pragma unroll
+    for (unsigned k = 0; k < 4; ++k) {
+        float value = -__builtin_inff();
+        unsigned id = 0u, who = 0u;
+        for (unsigned i = 0; i < kMine; ++i) {
+            const bool over = mine[i] > value;
+            value = over ? mine[i] : value;
+            id = over ? ids[i] : id;
+            who = over ? i : who;
+        }
+        float most = half_max(value);
+        most = fmaxf(most, across(most));
+        const unsigned holders = __builtin_amdgcn_ballot_w32(value == most), holder = holders ? (unsigned)__ffs((int)holders) - 1u : 0u;
+        const unsigned token = (unsigned)__builtin_amdgcn_readlane((int)id, (int)holder);
+        for (unsigned i = 0; i < kMine; ++i) mine[i] = lane == holder && i == who ? -__builtin_inff() : mine[i];
+        if (lane == 0u) found[wave * 4u + k] = make_float2(most, __uint_as_float(token));
+    }
+    __syncthreads();
+    if (tid >= 64u) return;
+    const float2 me = found[tid];
+    unsigned rank = 0u;
+    #pragma unroll
+    for (unsigned i = 0; i < 64u; ++i) {
+        const float v = found[i].x;
+        rank += v > me.x || (v == me.x && i < tid) ? 1u : 0u;
+    }
+    if (rank < 16u) top[(size_t)row * 16u + rank] = me;
+}
+
+// What the host grows a tree of drafts from: for each of a block's 15 open positions the 16 candidates, and each one's score
+// after each candidate of the position before (after the last token, for the first). grid = rows, 256 threads.
+struct Proposal { unsigned tokens[15][16]; float scores[15][16][16]; };
+__device__ __forceinline__ void draft_pairs(const float2* top, const unsigned* tokens, const float* hidden, const unsigned short* before, const unsigned short* after, Proposal* out) {
+    const unsigned row = blockIdx.x, at = row & 15u, p = threadIdx.x >> 4, c = threadIdx.x & 15u;
+    if (at == 0u) return;
+    const float2 mine = top[(size_t)row * 16u + c];
+    const unsigned token = __float_as_uint(mine.y), last = at == 1u ? tokens[row - 1u] : __float_as_uint(top[(size_t)(row - 1u) * 16u + p].y);
+    const uint4* a = (const uint4*)(before + (size_t)last * 256u);
+    const uint4* b = (const uint4*)(after + (size_t)token * 256u);
+    const float4* h = (const float4*)(hidden + (size_t)row * 256u);
+    float score = mine.x;
+    #pragma unroll 4
+    for (unsigned k = 0; k < 32u; ++k) {
+        const uint4 x = a[k], y = b[k];
+        const float4 h0 = h[k * 2u], h1 = h[k * 2u + 1u];
+        const float hs[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+        const unsigned xs[4] = {x.x, x.y, x.z, x.w}, ys[4] = {y.x, y.y, y.z, y.w};
+        for (unsigned i = 0; i < 4; ++i) {
+            score = fmaf(__uint_as_float(xs[i] << 16) * hs[2u * i], __uint_as_float(ys[i] << 16), score);
+            score = fmaf(__uint_as_float(xs[i] & 0xffff0000u) * hs[2u * i + 1u], __uint_as_float(ys[i] & 0xffff0000u), score);
+        }
+    }
+    Proposal* to = out + row / 16u;
+    to->scores[at - 1u][p][c] = score;
+    if (p == 0u) to->tokens[at - 1u][c] = token;
+}
+
 // ---- weights ---------------------------------------------------------------------------------------------------------------
 
-// How many of a 4-bit matrix's superblocks have blocks with scales or minimums of their own: a panel has room for one of
-// each for all 256 values. grid = superblocks / 4096, 256 threads.
+// How many of a 4-bit matrix's superblocks a panel cannot hold: their blocks have scales or minimums of their own, or the
+// zero point is not an F16 number (an error of the file's product moves it by up to a fifth of the last place).
+// grid = superblocks / 4096, 256 threads.
 __device__ __forceinline__ void check(const u8* a, unsigned* bad, unsigned superblocks) {
     unsigned odd = 0u;
     for (unsigned k = 0; k < 16u; ++k) {
         const unsigned at = blockIdx.x * 4096u + k * 256u + threadIdx.x;
         if (at >= superblocks) break;
         const uint4 top = *(const uint4*)(a + (size_t)at * 144u);
-        if (top.y != 0x01010101u || top.z != 0x01010101u || top.w != 0x11111111u) ++odd;
+        const unsigned m = top.z & 63u; // six bits a block; for blocks 4..7 in the top bits of the first four and in top.w
+        const bool same = top.y == 0x01010101u && top.z == (m | (m >> 4) << 6) * 0x01010101u && top.w == (1u | (m & 15u) << 4) * 0x01010101u;
+        const float z = zero_point(top);
+        if (!same || !(fabsf(z - half_to_float(float_to_half(z))) <= fabsf(z) * 0x1p-12f)) ++odd;
     }
     if (odd != 0u) atomicAdd(bad, odd);
 }
 
 // The file's superblocks as panels. `split`: rows 0..7 of a panel are matrix a's and 8..15 matrix b's, else all are a's.
-// grid = {panels, groups}, 128 threads.
-struct RepackPush { unsigned groups, first_panel, split; };
+// `paired`: rows 2 i and 2 i + 1 of a head of 128 are the file's i and i + 64. grid = {panels, groups}, 128 threads.
+struct RepackPush { unsigned groups, first_panel, split, paired; };
 __device__ __forceinline__ void repack(const u8* a, const u8* b, u8* out, RepackPush pc) {
     const unsigned tid = threadIdx.x, lane = tid & 31u, chunk = tid >> 5, half = lane >> 4, j = lane & 15u, g = blockIdx.y;
     const u8* from = pc.split && j >= 8u ? b : a;
-    const unsigned row = pc.split ? blockIdx.x * 8u + (j & 7u) : blockIdx.x * 16u + j;
+    const unsigned r = pc.split ? blockIdx.x * 8u + (j & 7u) : blockIdx.x * 16u + j;
+    const unsigned row = pc.paired ? (r & ~127u) | (r & 1u) << 6 | (r & 127u) >> 1 : r;
     const u8* sb = from + ((size_t)row * pc.groups + g) * 144u;
     u8* panel = out + (size_t)(pc.first_panel + blockIdx.x) * panel_bytes(pc.groups);
     unsigned word[4];
@@ -741,7 +1087,29 @@ __device__ __forceinline__ void repack(const u8* a, const u8* b, u8* out, Repack
     }
     *(uint4*)(panel + group_offset(g) + chunk * 512u + lane * 16u) = make_uint4(word[0], word[1], word[2], word[3]);
     if (tid >= 16u) return;
-    *(unsigned*)(panel + group_offset(g & ~7u) - 512u + ((j >> 3) * 16u + (j & 7u) + (g >> 2 & 1u) * 8u) * 16u + (g & 3u) * 4u) = *(const unsigned*)sb ^ 0x80000000u;
+    const uint4 top = *(const uint4*)sb;
+    *(unsigned*)(panel + group_offset(g & ~7u) - 512u + ((j >> 3) * 16u + (j & 7u) + (g >> 2 & 1u) * 8u) * 16u + (g & 3u) * 4u) = (top.x & 0xffffu) | float_to_half(-zero_point(top)) << 16;
+}
+
+// A BF16 matrix as panels: for each 256 weights a scale and a zero point that reach from their least to their largest.
+// grid = {panels, groups}, 256 threads: a half wave does a row.
+__device__ __forceinline__ void quantize(const unsigned short* a, u8* out, unsigned groups) {
+    const unsigned j = threadIdx.x >> 4, k = threadIdx.x & 15u, g = blockIdx.y;
+    const unsigned short* from = a + ((size_t)blockIdx.x * 16u + j) * groups * 256u + g * 256u + group_column(k);
+    float v[16];
+    for (unsigned i = 0; i < 16; ++i) v[i] = __uint_as_float((unsigned)from[(i & 7u) + (i >> 3) * 16u] << 16);
+    float low = v[0], high = v[0];
+    for (unsigned i = 1; i < 16; ++i) { low = fminf(low, v[i]); high = fmaxf(high, v[i]); }
+    high = half_max(high);
+    low = -half_max(-low);
+    const unsigned scale = float_to_half(fmaxf((high - low) / 15.0f, 0x1p-24f)), zero = float_to_half(low / half_to_float(scale));
+    const float d = half_to_float(scale), z = half_to_float(zero);
+    unsigned word[2] = {0u, 0u};
+    #pragma unroll
+    for (unsigned i = 0; i < 16; ++i) word[i >> 3] |= (unsigned)fminf(fmaxf(rintf(v[i] / d - z), 0.0f), 15.0f) << ((i & 3u) * 8u + (i & 4u));
+    u8* panel = out + (size_t)blockIdx.x * panel_bytes(groups);
+    *(uint2*)(panel + group_offset(g) + (k >> 2) * 512u + ((k & 1u) * 16u + j) * 16u + (k >> 1 & 1u) * 8u) = make_uint2(word[0], word[1]);
+    if (k == 0u) *(unsigned*)(panel + group_offset(g & ~7u) - 512u + ((j >> 3) * 16u + (j & 7u) + (g >> 2 & 1u) * 8u) * 16u + (g & 3u) * 4u) = scale | zero << 16;
 }
 
 // Zero `bytes` from the start. grid = bytes / 64 KB, 256 threads.
@@ -763,7 +1131,12 @@ __device__ __forceinline__ void clear(u8* out, unsigned long long bytes) {
     GLIMMER_KERNEL(glimmer_product_t##T, 256, WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, float* y, glimmer::ProductPush pc) { \
         glimmer::plain<T>(w, x, xs, y, pc); }                                                                                                       \
     GLIMMER_KERNEL(glimmer_head_t##T, 256, WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, float2* best, glimmer::HeadPush pc) { \
-        glimmer::head<T>(w, x, xs, best, pc); }
+        glimmer::head<T>(w, x, xs, best, pc); }                                                                                                     \
+    GLIMMER_KERNEL(glimmer_draft_front_t##T, 256, FRONT_WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, const glimmer::Kept* places, \
+        const float* q_norm, const float* k_norm, const float2* fine, const float2* coarse, unsigned char* queries, unsigned char* own, unsigned char* cache, \
+        glimmer::DraftFrontPush pc) { glimmer::draft_front<T>(w, x, xs, places, q_norm, k_norm, fine, coarse, queries, own, cache, pc); }           \
+    GLIMMER_KERNEL(glimmer_draft_head_t##T, 256, WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, float2* best, glimmer::HeadPush pc) { \
+        glimmer::draft_head<T>(w, x, xs, best, pc); }
 GLIMMER_TILES(1, 12, 12)
 GLIMMER_TILES(2, 9, 9)
 GLIMMER_TILES(4, 6, 6)
@@ -783,6 +1156,21 @@ GLIMMER_KERNEL(glimmer_commit, 256, 10)(const unsigned char* records, unsigned c
 GLIMMER_KERNEL(glimmer_best_token, 256, 10)(const float2* best, unsigned* out, unsigned blocks) { glimmer::best_token(best, out, blocks); }
 GLIMMER_KERNEL(glimmer_check, 256, 10)(const unsigned char* a, unsigned* bad, unsigned superblocks) { glimmer::check(a, bad, superblocks); }
 GLIMMER_KERNEL(glimmer_repack, 128, 10)(const unsigned char* a, const unsigned char* b, unsigned char* out, glimmer::RepackPush pc) { glimmer::repack(a, b, out, pc); }
+GLIMMER_KERNEL(glimmer_quantize, 256, 10)(const unsigned short* a, unsigned char* out, unsigned groups) { glimmer::quantize(a, out, groups); }
+GLIMMER_KERNEL(glimmer_draft_input, 416, 10)(const float* taps, const glimmer::Kept* kept, unsigned char* x, unsigned char* xs, glimmer::GatherPush pc) {
+    glimmer::draft_input(taps, kept, x, xs, pc);
+}
+GLIMMER_KERNEL(glimmer_draft_norm, 416, 10)(float* h, const float* y, const float* dyn, const float* base, const float* weight, float* x, unsigned char* xq, unsigned char* xs,
+    glimmer::DraftNormPush pc) { glimmer::draft_norm(h, y, dyn, base, weight, x, xq, xs, pc); }
+GLIMMER_KERNEL(glimmer_draft_mix, 416, 10)(const float* x, const float* dyn, const float* base, unsigned char* xq, unsigned char* xs, unsigned tiles) {
+    glimmer::draft_mix(x, dyn, base, xq, xs, tiles);
+}
+GLIMMER_KERNEL(glimmer_draft_attention, 128, 8)(const unsigned char* queries, const unsigned char* own, const unsigned char* cache, const glimmer::Kept* places, unsigned char* partials,
+    glimmer::DraftAttentionPush pc) { glimmer::draft_attention(queries, own, cache, places, partials, pc); }
+GLIMMER_KERNEL(glimmer_draft_finish, 512, 8)(const unsigned char* partials, unsigned char* x, unsigned char* xs, unsigned tiles) { glimmer::draft_finish(partials, x, xs, tiles); }
+GLIMMER_KERNEL(glimmer_draft_top, 512, 10)(const float2* best, float2* top, unsigned entries) { glimmer::draft_top(best, top, entries); }
+GLIMMER_KERNEL(glimmer_draft_pairs, 256, 10)(const float2* top, const unsigned* tokens, const float* hidden, const unsigned short* before, const unsigned short* after,
+    glimmer::Proposal* out) { glimmer::draft_pairs(top, tokens, hidden, before, after, out); }
 GLIMMER_KERNEL(glimmer_clear, 256, 10)(unsigned char* out, unsigned long long bytes) { glimmer::clear(out, bytes); }
 #undef GLIMMER_KERNEL
 // The shim's own queue copies with it (rocm_direct.h); kernels.cu has the same.
