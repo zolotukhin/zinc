@@ -25472,6 +25472,20 @@ extern "C" __global__ void qwen4_ple_conv_rows(const float* normed, const float*
                         state + (size_t)pc.t.slot[blockIdx.y] * pc.state_stride, res + r * width, pc.pc);
 }
 
+// Qwen4's slot rows: what the MTP block needs of a row's token once its
+// request drafts again. Entry i's residual streams, `width` floats at row
+// row[i] of `res`, go to row pos[i] of its slot's backlog of `cap` rows, and
+// its token to the same row of `ids`. grid = (ceil(width / 1024), entries),
+// block = 256.
+struct Qwen4KeepRowsPush { unsigned width, cap; unsigned id[ZINC_SLOT_ROWS_MAX]; ZincSlotRows t; };
+extern "C" __global__ __launch_bounds__(256) void qwen4_slot_keep_rows(const float4* __restrict__ res, float4* __restrict__ rows,
+                                                                       unsigned* __restrict__ ids, Qwen4KeepRowsPush pc) {
+    const unsigned i = blockIdx.y, q = blockIdx.x * 256u + threadIdx.x, n = pc.width / 4u;
+    const size_t to = (size_t)pc.t.slot[i] * pc.cap + pc.t.pos[i];
+    if (q < n) rows[to * n + q] = res[(size_t)pc.t.row[i] * n + q];
+    if (q == 0u) ids[to] = pc.id[i];
+}
+
 // The convolution history after the first T tokens of a batch: the newest
 // (kern-1)*dil of the history before it (`old`) followed by those tokens'
 // inputs (`normed`). Undoes the rejected tail of a speculative batch.

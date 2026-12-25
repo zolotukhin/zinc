@@ -62,6 +62,11 @@ pub const DecodeLimits = struct {
     eos: u32,
     eot: ?u32 = null,
     draft_limit: u32 = 3,
+
+    /// Tokens the reply may have in this context.
+    fn outputTokens(self: DecodeLimits) u32 {
+        return @min(self.max_tokens, self.max_context -| self.initial_position);
+    }
 };
 
 fn stops(token: u32, limits: DecodeLimits) bool {
@@ -77,38 +82,48 @@ fn stops(token: u32, limits: DecodeLimits) bool {
 /// tokens count as decode output, even when a verified prefix hits a stop early.
 pub fn runDecode(ctx: anytype, limits: DecodeLimits, seed: u32, stats: *Result) !void {
     if (limits.initial_position >= limits.max_context) return error.ContextTooSmall;
-    const max_tokens = @min(limits.max_tokens, limits.max_context - limits.initial_position);
-    if (max_tokens == 0 or ctx.isCancelled()) return;
+    if (limits.outputTokens() == 0 or ctx.isCancelled()) return;
+    var at: Progress = .{ .next = seed, .position = limits.initial_position, .produced = 1 };
+    try ctx.emit(seed, false);
+    if (stops(seed, limits)) return;
+    while (try decodeCycle(ctx, limits, &at, stats)) {}
+}
 
-    var next = seed;
-    var position = limits.initial_position;
-    var produced: u32 = 1;
-    try ctx.emit(next, false);
-    if (stops(next, limits)) return;
+/// Where a request stands between two cycles.
+pub const Progress = struct {
+    /// Its last emitted token, which no pass has decoded yet, and that token's position.
+    next: u32,
+    position: u32,
+    /// Tokens emitted so far.
+    produced: u32,
+};
 
-    while (produced < max_tokens) {
-        if (ctx.isCancelled()) return;
-        const budget = draftBudgetForLimit(limits.draft_limit, max_tokens - produced, position, limits.max_context);
-        if (budget == 0) return;
-        const result = try ctx.cycle(next, position, budget, limits.eos);
-        stats.used = true;
-        stats.cycles += 1;
-        stats.drafted += result.n_drafted;
-        stats.accepted += result.n_accepted;
-        position += 1 + result.n_accepted;
+/// One cycle of runDecode, for a caller that has other work between cycles.
+/// @returns Whether the request goes on: false once it is cancelled, emitted a
+/// stop token or used up its tokens.
+pub fn decodeCycle(ctx: anytype, limits: DecodeLimits, at: *Progress, stats: *Result) !bool {
+    const max_tokens = limits.outputTokens();
+    if (at.produced >= max_tokens or ctx.isCancelled()) return false;
+    const budget = draftBudgetForLimit(limits.draft_limit, max_tokens - at.produced, at.position, limits.max_context);
+    if (budget == 0) return false;
+    const result = try ctx.cycle(at.next, at.position, budget, limits.eos);
+    stats.used = true;
+    stats.cycles += 1;
+    stats.drafted += result.n_drafted;
+    stats.accepted += result.n_accepted;
+    at.position += 1 + result.n_accepted;
 
-        var i: u32 = 0;
-        while (i < result.n_accepted) : (i += 1) {
-            if (ctx.isCancelled()) return;
-            const token = result.drafts[i];
-            try ctx.emit(token, true);
-            produced += 1;
-            if (produced >= max_tokens or stops(token, limits)) return;
-        }
-        if (ctx.isCancelled()) return;
-        next = result.next_token;
-        try ctx.emit(next, true);
-        produced += 1;
-        if (stops(next, limits)) return;
+    var i: u32 = 0;
+    while (i < result.n_accepted) : (i += 1) {
+        if (ctx.isCancelled()) return false;
+        const token = result.drafts[i];
+        try ctx.emit(token, true);
+        at.produced += 1;
+        if (at.produced >= max_tokens or stops(token, limits)) return false;
     }
+    if (ctx.isCancelled()) return false;
+    at.next = result.next_token;
+    try ctx.emit(at.next, true);
+    at.produced += 1;
+    return at.produced < max_tokens and !stops(at.next, limits);
 }

@@ -37,6 +37,7 @@
 //! changes another request's tokens.
 
 const std = @import("std");
+const mtp_policy = @import("mtp_policy.zig");
 
 /// Most rows one pass may hold here; the forward pass has its own limit.
 pub const max_rows = 64;
@@ -198,6 +199,8 @@ const FakeDevice = struct {
     inflight_n: usize = 0,
     passes: usize = 0,
     ahead: usize = 0,
+    /// Draft and verify cycles of requests that decoded alone (FakeDrafting).
+    cycles: usize = 0,
     fail_at_pass: ?usize = null,
 
     fn beginHost(self: *FakeDevice, tokens: []const u32, positions: []const u32, slots: []const u32) !void {
@@ -325,6 +328,54 @@ const FakeHost = struct {
     }
 };
 
+/// The worker's drafting side (cuda_serve.zig's MtpDecodeContext): a cycle
+/// for the request in `slot`, whose drafts are right three times in four. The
+/// verifier decodes them on the slot's own state, up to the first wrong one.
+const FakeDrafting = struct {
+    dev: *FakeDevice,
+    host: *FakeHost,
+    slot: u32,
+    luck: std.Random,
+
+    const Cycle = struct { next_token: u32, n_drafted: u32 = 0, n_accepted: u32 = 0, drafts: [7]u32 = @splat(0) };
+
+    pub fn cycle(self: *FakeDrafting, seed: u32, pos: u32, budget: u32, eos: u32) !Cycle {
+        try std.testing.expect(!self.dev.open and !self.dev.inflight and budget > 0);
+        self.dev.cycles += 1;
+        var c: Cycle = .{ .next_token = self.decode(pos, seed) };
+        const want = self.luck.intRangeAtMost(u32, 1, budget);
+        while (c.n_drafted < want) {
+            const right = self.luck.uintLessThan(u32, 4) != 0;
+            c.drafts[c.n_drafted] = if (right) c.next_token else (c.next_token + 1) % FakeModel.vocab;
+            c.n_drafted += 1;
+            if (!right) break;
+            c.n_accepted += 1;
+            const drafted = c.next_token;
+            c.next_token = self.decode(pos + c.n_accepted, drafted);
+            if (drafted == eos) break;
+        }
+        return c;
+    }
+
+    fn decode(self: *FakeDrafting, pos: u32, token: u32) u32 {
+        const argmax = self.dev.model.step(self.slot, pos, token);
+        return if (self.dev.samplers[self.slot]) |*smp| smp.draw(argmax) else argmax;
+    }
+
+    pub fn emit(self: *FakeDrafting, token: u32, is_decode: bool) !void {
+        try std.testing.expect(is_decode);
+        const req = self.host.slot_req[self.slot].?;
+        try req.tokens.append(self.host.allocator, token);
+        if (req.cancel_after) |n| if (req.tokens.items.len >= n) {
+            req.cancelled = true;
+        };
+    }
+
+    pub fn isCancelled(self: *FakeDrafting) bool {
+        return self.host.slot_req[self.slot].?.cancelled;
+    }
+};
+
 /// A request decoded alone: what every request must emit when it shares
 /// passes with others.
 fn soloTokens(allocator: std.mem.Allocator, req: FakeRequest) ![]u32 {
@@ -353,6 +404,11 @@ fn soloTokens(allocator: std.mem.Allocator, req: FakeRequest) ![]u32 {
 /// one-token prefill), then run the batch with `run` (overlapped) or pass
 /// by pass, until all are done.
 fn serve(allocator: std.mem.Allocator, reqs: []FakeRequest, nslots: u32, overlapped: bool, fail_at_pass: ?usize) !FakeDevice {
+    return serveDrafting(allocator, reqs, nslots, overlapped, fail_at_pass, null);
+}
+
+/// `serve`, where a request that decodes alone drafts when `luck` is given.
+fn serveDrafting(allocator: std.mem.Allocator, reqs: []FakeRequest, nslots: u32, overlapped: bool, fail_at_pass: ?usize, luck: ?std.Random) !FakeDevice {
     var model: FakeModel = .{};
     var samplers: [max_rows]?FakeSampler = @splat(null);
     var dev: FakeDevice = .{ .model = &model, .samplers = &samplers, .fail_at_pass = fail_at_pass };
@@ -398,6 +454,19 @@ fn serve(allocator: std.mem.Allocator, reqs: []FakeRequest, nslots: u32, overlap
             if (next_req == reqs.len) break;
             continue;
         }
+        if (n == 1) if (luck) |random| {
+            const req = host.slot_req[slots[0]].?;
+            var drafting: FakeDrafting = .{ .dev = &dev, .host = &host, .slot = slots[0], .luck = random };
+            const produced: u32 = @intCast(req.tokens.items.len);
+            var at: mtp_policy.Progress = .{ .next = toks[0], .position = pos[0], .produced = produced };
+            var stats: mtp_policy.Result = .{ .enabled = true };
+            const limits: mtp_policy.DecodeLimits = .{ .max_tokens = @intCast(req.max_tokens), .initial_position = prompt_pos[slots[0]], .max_context = 1 << 20, .eos = FakeModel.eos, .draft_limit = 7 };
+            if (!try mtp_policy.decodeCycle(&drafting, limits, &at, &stats)) {
+                req.done = true;
+                host.leave(slots[0]);
+            }
+            continue;
+        };
         if (overlapped) {
             run(&dev, &host, slots[0..n], toks[0..n], pos[0..n]);
         } else {
@@ -486,6 +555,24 @@ test "sampled rows are not run ahead and draw what each request draws alone" {
             defer for (&seq) |*r| r.tokens.deinit(a);
             _ = try serve(a, &seq, nslots, false, null);
             try expectSolo(a, &seq);
+        }
+    }
+}
+
+test "a request that decodes alone drafts between shared passes and emits what it emits alone" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(3);
+    for ([_]u16{ 0, 0x555, 0x7FF }) |pattern| {
+        for ([_]u32{ 1, 2, 3, 4 }) |nslots| {
+            for (0..20) |_| {
+                var reqs = sampledRequests(pattern);
+                defer for (&reqs) |*r| r.tokens.deinit(a);
+                const dev = try serveDrafting(a, &reqs, nslots, true, null, prng.random());
+                try expectSolo(a, &reqs);
+                try std.testing.expect(dev.cycles > 0);
+                // One slot shares no pass; with several, requests do both.
+                try std.testing.expectEqual(nslots > 1, dev.passes > 0);
+            }
         }
     }
 }

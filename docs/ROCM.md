@@ -333,7 +333,15 @@ download is 34.9 GB.
   context and cache format, bit for bit. A request that asks for a
   temperature samples with its own sampler and seed (see Sampling), so a
   seeded reply does not depend on which requests share its passes. The
-  slots decode without drafting. Each slot keeps its own prompt checkpoint, about 60 MB, and the
+  slots draft only in builds after 0.5.1, and there only while a single
+  request decodes: it drafts as it would on a one-slot server and keeps
+  drafting until another request starts decoding beside it, then again once
+  it is alone. Requests that decode together share passes without drafts.
+  On the R9700, a request alone on a 4-slot server decodes at 232 tok/s
+  greedy (400-token replies) instead of about 154, and every reply is the
+  same with and without drafts, whichever requests come and go. The draft
+  head reads each prompt too, which adds 1 to 2% to its time.
+  `ZINC_SLOT_MTP=0` turns this off. Each slot keeps its own prompt checkpoint, about 60 MB, and the
   server sends a returning conversation to the free slot that holds its
   prefix, so a turn prefills only what is new, with the reply it would get
   from a full prefill. Four 52K to 56K-token conversations took 1.4 s for
@@ -544,6 +552,7 @@ it added 0.3 to 0.9% to the 9B's prompt rate and nothing on the 27Bs.
 - [Qwen3.8 MTP results](ROCM_MTP_0_17.md) record model-native drafting,
   controls and matched measurements. Eligible Qwen3.8 models with a NextN
   block use MTP in CLI and single-slot serving; `ZINC_MTP=0` disables it.
+  Qwen4 also drafts [with several slots](#qwen4-35b-a3b).
 - [Gemma bounded prefill](ROCM_GEMMA_BOUNDED_PREFILL.md),
   [Gemma MoE prefill](ROCM_GEMMA_MOE_PREFILL.md) and
   [single-slot correctness](ROCM_SINGLE_SLOT_CORRECTNESS.md) preserve the
