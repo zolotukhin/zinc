@@ -861,7 +861,7 @@ pub const ForwardGlimmer = struct {
             at += count;
             try self.step(tokens[0..count], null, if (at == ids.len) &out else out[0..0]);
         }
-        held.prompt_end = @intCast(ids.len);
+        held.prompted(@intCast(ids.len));
         return self.nextToken(0, slot);
     }
 
@@ -870,9 +870,9 @@ pub const ForwardGlimmer = struct {
         return if (self.reuse) self.held[slot].startOf(prompt).at else 0;
     }
 
-    /// How long the text is that a slot's next prompt replaces.
-    pub fn slotCheckpointTokens(self: *const ForwardGlimmer, slot: u32) usize {
-        return if (self.reuse) self.held[slot].tokens.items.len else 0;
+    /// Tokens the slot's own text would have to read again after `prompt` ran here.
+    pub fn slotPrefixLoss(self: *const ForwardGlimmer, slot: u32, prompt: []const u32) usize {
+        return if (self.reuse) self.held[slot].lossTo(prompt) else 0;
     }
 
     /// The slot's request is over. Its text stays for a next prompt to go on from.

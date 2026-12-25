@@ -217,6 +217,7 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | Teacher-forced reply scoring            | `src/compute/teacher_force.zig` (`ZINC_TF_SCORE`), `tools/teacher_force.py`          |
 | CUDA/ROCm scheduler and slot lifecycle  | `src/server/cuda_serve.zig`                                                          |
 | Overlapped multi-slot decode passes     | `src/server/slot_pipeline.zig` (`ZINC_SLOT_PIPELINE`)                                |
+| Which free slot a prompt goes to        | `src/server/slot_choice.zig`                                                         |
 | Per-slot request samplers               | `src/server/slot_samplers.zig` (`ZINC_SLOT_SAMPLING`)                                |
 | Slots' recurrent state by position      | `src/compute/slot_rings.zig` (`ZINC_SLOT_RINGS`)                                     |
 | Backend abstraction and memory planning | `src/gpu/`                                                                           |

@@ -36,6 +36,11 @@ pub const Rings = struct {
     }
 };
 
+fn common(a: []const u32, b: []const u32) u32 {
+    const most = @min(a.len, b.len);
+    return @intCast(std.mem.findDiff(u32, a[0..most], b[0..most]) orelse most);
+}
+
 pub const Start = struct {
     /// Tokens that need not run again.
     at: u32,
@@ -48,7 +53,9 @@ pub const HeldText = struct {
     tokens: std.ArrayList(u32) = .empty,
     rings: Rings = .{},
     copy: ?Rings = null,
-    /// Where the last prompt ended, until its window has been copied.
+    /// The length of the last prompt, which the text begins with.
+    asked: u32 = 0,
+    /// The same, until the window at its end has been copied.
     prompt_end: ?u32 = null,
 
     pub fn deinit(self: *HeldText, allocator: std.mem.Allocator) void {
@@ -57,11 +64,17 @@ pub const HeldText = struct {
 
     /// Where `prompt` can go on. At least its last token runs, for the token after it.
     pub fn startOf(self: *const HeldText, prompt: []const u32) Start {
-        const most = @min(self.tokens.items.len, prompt.len -| 1);
-        const shared: u32 = @intCast(std.mem.findDiff(u32, self.tokens.items[0..most], prompt[0..most]) orelse most);
+        const shared = common(self.tokens.items, prompt[0..prompt.len -| 1]);
         const live = self.rings.resumeAt(shared);
         const older = if (self.copy) |copy| copy.resumeAt(shared) else 0;
         return if (older > live) .{ .at = older, .restore = true } else .{ .at = live, .restore = false };
+    }
+
+    /// How many tokens of the last prompt the next one of that conversation
+    /// has to read again if `prompt` runs here: those the two do not share.
+    pub fn lossTo(self: *const HeldText, prompt: []const u32) u32 {
+        const asked = self.tokens.items[0..@min(self.asked, self.tokens.items.len)];
+        return @intCast(asked.len - common(asked, prompt));
     }
 
     /// The slot goes on from `start` with another text.
@@ -72,7 +85,14 @@ pub const HeldText = struct {
         self.tokens.shrinkRetainingCapacity(@min(self.tokens.items.len, start.at));
         self.rings.cut(start.at);
         if (self.copy) |*copy| copy.cut(start.at);
+        self.asked = 0;
         self.prompt_end = null;
+    }
+
+    /// The prompt has run: the text is its `len` tokens.
+    pub fn prompted(self: *HeldText, len: u32) void {
+        self.asked = len;
+        self.prompt_end = len;
     }
 
     /// The caches hold nothing that can be told.
@@ -80,6 +100,7 @@ pub const HeldText = struct {
         self.tokens.clearRetainingCapacity();
         self.rings = .{};
         self.copy = null;
+        self.asked = 0;
         self.prompt_end = null;
     }
 
@@ -144,7 +165,7 @@ const Model = struct {
             for (pos -| window..pos) |key| try std.testing.expectEqual([2]u32{ @intCast(key), prompt[key] }, self.rings[key % ring]);
         }
         for (prompt, self.global[0..prompt.len]) |token, have| try std.testing.expectEqual(token, have);
-        self.held.prompt_end = @intCast(prompt.len);
+        self.held.prompted(@intCast(prompt.len));
         return start.at;
     }
 };
@@ -167,6 +188,12 @@ test "a next prompt goes on where the last one ended, however long the reply was
         for (0..200 + reply / 8) |_| try text.append(allocator, random.random().uintLessThan(u32, 50));
         try std.testing.expectEqual(end, try model.run(text.items));
     }
+    // Another conversation would cost this one its last prompt, but not the reply.
+    const asked: u32 = @intCast(text.items.len);
+    try model.write(asked, 77);
+    try std.testing.expectEqual(asked, model.held.lossTo(&.{ 1, 2, 3 }));
+    try std.testing.expectEqual(asked - 200, model.held.lossTo(text.items[0..200]));
+    try std.testing.expectEqual(@as(u32, 0), model.held.lossTo(text.items));
     // The same prompt again, then one that parts from it a little earlier.
     try std.testing.expectEqual(@as(u32, @intCast(text.items.len - 1)), try model.run(text.items));
     text.items[text.items.len - 200] = 5000;

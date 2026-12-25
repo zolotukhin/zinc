@@ -43,6 +43,7 @@ const prefill_policy = @import("../compute/prefill_policy.zig");
 const shim = @import("../cuda/c.zig").shim;
 const mtp_policy = @import("mtp_policy.zig");
 const candidate_sampler = @import("../compute/candidate_sampler.zig");
+const slot_choice = @import("slot_choice.zig");
 const slot_pipeline = @import("slot_pipeline.zig");
 const slot_samplers = @import("slot_samplers.zig");
 
@@ -135,6 +136,18 @@ pub const Forward = union(enum) {
             .gemma, .inkling => false,
         };
     }
+    /// What a prompt finds in a free slot. Only the slots of Qwen4 and of the
+    /// packed Glimmer engine keep prompts; the others are all alike, which
+    /// keeps first-free admission.
+    fn slotFit(self: Forward, slot: u32, tokens: []const u32) slot_choice.Fit {
+        return switch (self) {
+            inline .qwen, .glimmer => |f| if (comptime @TypeOf(f) != noreturn) .{
+                .saved = f.slotPrefixReuse(slot, tokens),
+                .lost = f.slotPrefixLoss(slot, tokens),
+            } else unreachable,
+            .gemma, .inkling => .{},
+        };
+    }
     /// The Qwen4 forward when `B` rows' slot passes may overlap
     /// (ForwardCuda.slotPipelineOk), else null.
     fn slotPipeline(self: Forward, B: usize) ?*forwardcuda.ForwardCuda {
@@ -208,26 +221,14 @@ pub const Chunk = struct {
     failed: bool,
 };
 
-/// Ranks a free slot for a request (`Scheduler.admitNextRanked`). A Qwen4 or
-/// packed Glimmer slot whose text the request continues ranks by the tokens it
-/// saves; any other by how few its text holds, so a new conversation
-/// displaces the least work. Other forwards rank every slot alike, which
-/// keeps first-free admission.
+/// Ranks a free slot for a request (`Scheduler.admitNextRanked`) by what its
+/// prompt finds there (slot_choice.zig).
 const SlotRanker = struct {
     fwd: Forward,
+    choice: *const slot_choice.SlotChoice(scheduler_max),
 
     pub fn rank(self: SlotRanker, slot: u32, tokens: []const u32) i64 {
-        return switch (self.fwd) {
-            .qwen => |q| rankWith(q, slot, tokens),
-            .glimmer => |model| if (comptime is_rocm) rankWith(model, slot, tokens) else unreachable,
-            .gemma, .inkling => 0,
-        };
-    }
-
-    fn rankWith(fwd: anytype, slot: u32, tokens: []const u32) i64 {
-        const reuse = fwd.slotPrefixReuse(slot, tokens);
-        if (reuse > 0) return @intCast(reuse);
-        return -@as(i64, @intCast(fwd.slotCheckpointTokens(slot)));
+        return self.choice.rank(slot, self.fwd.slotFit(slot, tokens));
     }
 };
 
@@ -248,6 +249,8 @@ pub const ServeEngine = struct {
     /// With several slots that draft, each running request's MTP choice and
     /// counters; worker-only.
     slot_mtp: [scheduler_max]?MtpResult = @splat(null),
+    /// Which free slot a prompt goes to; worker-only.
+    choice: slot_choice.SlotChoice(scheduler_max) = .{},
 
     mutex: host_io.Mutex = .{},
     cond: host_io.Condition = .{},
@@ -644,6 +647,7 @@ pub const ServeEngine = struct {
         }
         self.mutex.unlock();
         self.cond.broadcast();
+        self.choice.leave(slot_id);
         self.sched.release(slot_id); // worker-only; frees the slot for a waiter
     }
 
@@ -661,6 +665,7 @@ pub const ServeEngine = struct {
         }
         self.mutex.unlock();
         self.cond.broadcast();
+        self.choice.leave(slot_id);
         self.sched.release(slot_id);
     }
 
@@ -1137,8 +1142,10 @@ pub const ServeEngine = struct {
                 break;
             }
             // Admit every pending arrival that fits a free slot, each into
-            // the slot that keeps most of its prompt.
-            while ((self.sched.admitNextRanked(SlotRanker{ .fwd = self.fwd }) catch null) != null) {}
+            // the slot that spares the most reading.
+            while (self.sched.admitNextRanked(SlotRanker{ .fwd = fwd, .choice = &self.choice }) catch null) |slot| {
+                self.choice.take(slot, fwd.slotFit(slot, self.sched.slots[slot].?.prompt_tokens));
+            }
             self.mutex.unlock();
 
             // PREFILL each freshly-admitted slot (per-token B=1 decodeBatch into
