@@ -619,6 +619,7 @@ likely token.
 | Missing shared library or runtime compilation header | Install the matching HIP/hipRTC/hipBLAS development files and HIP/rocWMMA headers.                              |
 | Custom ROCm location no longer resolves              | Use the matching toolkit's `lib` in `LD_LIBRARY_PATH`, or rebuild for its new location.                         |
 | Out of memory or long-prompt failure                 | Reduce context, use one slot and inspect the model-specific context report above. Preserve logs for GPU errors. |
+| A GPU or HSA queue error while decoding              | Set `ZINC_DIRECT_LAUNCHES=0`, which launches decode through HIP's stream again, and report the log.             |
 | JSON parser fails on a completion                    | ROCm servers up to 0.2.0 stream when a request omits `stream`; send `"stream": false`.                          |
 
 The standard `/opt/rocm` source build records its library location. A different

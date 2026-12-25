@@ -20,6 +20,7 @@
 // The queue runs next to HIP's stream, and nothing orders the two but the
 // host: whichever is used next first waits until the other is idle
 // (direct_turn, hip_turn). So the launches of a pass should all go one way.
+// Like the rest of the shim, it takes work from one thread at a time.
 //
 // The HSA functions come from the libhsa-runtime64 that HIP has loaded
 // already. Without them, without an aperture over the video memory, or for a
@@ -91,6 +92,7 @@ struct DirectQueue {
     uint64_t issued, done;
     int open;  // launches since the last completion packet
     int fresh; // the next packet needs a system-scope acquire
+    int after_copy; // the next launch waits for a copy, whatever its order
     char* landing; // pinned memory for cuda_download
     CudaPipe copy; // copy_f32
 };
@@ -391,10 +393,10 @@ static int direct_launch(CudaCtx* ctx, CudaPipe* pipe, const uint32_t grid[3], c
     packet.group_segment_size = shared_bytes ? ((pipe->group_size + 15) & ~15u) + shared_bytes : pipe->group_size;
     packet.kernel_object = pipe->object;
     packet.kernarg_address = at;
-    const int fresh = dq->fresh;
-    dq->fresh = 0;
+    const int fresh = dq->fresh, behind = ordered || fresh || dq->after_copy;
+    dq->fresh = dq->after_copy = 0;
     direct_put(dq, &packet,
-               direct_header(HSA_PACKET_TYPE_KERNEL_DISPATCH, ordered || fresh, fresh ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_AGENT,
+               direct_header(HSA_PACKET_TYPE_KERNEL_DISPATCH, behind, fresh ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_AGENT,
                              HSA_FENCE_SCOPE_NONE));
     dq->open = 1;
     return 1;
@@ -404,7 +406,9 @@ static int direct_copy(CudaCtx* ctx, void* dst, const void* src, size_t size) {
     const uint32_t n = (uint32_t)(size / 4), push[3] = {n, 0, 0}; // CopyPush
     const uint32_t grid[3] = {(n + 255) / 256, 1, 1}, block[3] = {256, 1, 1};
     void* const pointers[2] = {(void*)(uintptr_t)src, dst};
-    return direct_launch(ctx, &ctx->dq->copy, grid, block, pointers, 2, push, sizeof push, 0, 1);
+    const int launched = direct_launch(ctx, &ctx->dq->copy, grid, block, pointers, 2, push, sizeof push, 0, 1);
+    ctx->dq->after_copy = launched; // HIP's uploads are over on return, too
+    return launched;
 }
 
 // Copies of whole words, up to DIRECT_COPY_MAX bytes. They return 0 when the

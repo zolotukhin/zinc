@@ -934,6 +934,10 @@ ROCR_VISIBLE_DEVICES="${ZINC_GPU:?Set your visible GPU selector}" \
   /tmp/validate-rocm-q8kv-twins
 ```
 
+So does `tools/validate_rocm_direct.c`, which checks the shim's own launch queue
+against a model on the CPU. Its arguments are the number of random launches
+(100,000 by default) and a seed.
+
 For a matched native-capacity comparison, the canonical runner can explicitly
 select quantized KV for the baseline too:
 

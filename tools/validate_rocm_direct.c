@@ -2,10 +2,11 @@
 //
 // 1. Random work on one buffer: copies between its two halves with new push
 //    constants every time, launches that share nothing and need no order,
-//    uploads and downloads of all sizes, and now and then a change from one
-//    queue to the other. A model on the CPU does the same; every download and
-//    the whole buffer at the end must match it. Many times more launches than
-//    the argument ring holds, so stale arguments or lost order show up.
+//    uploads and downloads of all sizes, half of the uploads read at once by
+//    a launch without order, and now and then a change from one queue to the
+//    other. A model on the CPU does the same; every download and the whole
+//    buffer at the end must match it. Many times more launches than the
+//    argument ring holds, so stale arguments or lost order show up.
 // 2. Commands committed asynchronously and waited for later.
 // 3. The time of a launch in a chain of dependent ones, on both queues.
 //
@@ -106,6 +107,12 @@ int main(int argc, char** argv) {
             cuda_upload(ctx, view, host, 4 * (size_t)words);
             cuda_free_buffer(view);
             uploads++;
+            if (next(2)) {
+                const uint32_t most = words < WINDOW ? words : WINDOW, m = at < HALF && at + most > HALF ? HALF - at : most;
+                const uint32_t dst = (at < HALF ? HALF : 0) + next(HALF - WINDOW);
+                launch(cmd, at, dst, m, 0);
+                memcpy(model + dst, model + at, 4 * m);
+            }
         } else if (kind < 70) {
             const uint32_t words = 1 + next(next(4) ? 2048 : 40000), at = next(WORDS - words);
             CudaBuf* view = cuda_alias_buffer(buf, 4 * (size_t)at, 4 * (size_t)words);
