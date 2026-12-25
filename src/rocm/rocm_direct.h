@@ -13,7 +13,9 @@
 // The argument memory is cached, so the L2 may hold what a block of the ring
 // held a lap ago, and an agent-scope acquire keeps the L2. The first launch of
 // every lap therefore acquires at system scope, behind everything before it
-// (fresh); a block is written once a lap.
+// (fresh); a block is written once a lap. After that a line of the L2 must
+// not come in before the CPU has written all of it, so each block has lines
+// of its own (DIRECT_ALIGN).
 //
 // The queue runs next to HIP's stream, and nothing orders the two but the
 // host: whichever is used next first waits until the other is idle
@@ -66,7 +68,7 @@ enum {
     DIRECT_ARGS = 1 << 20,     // the ring of argument blocks and small uploads
     DIRECT_ARGS_MAX = 1024,    // one launch's arguments
     DIRECT_COPY_MAX = 1 << 17, // larger copies take HIP's stream
-    DIRECT_ALIGN = 128,        // an L2 line, so no two launches share one
+    DIRECT_ALIGN = 256,        // an L2 line of gfx12, so no two launches share one
 };
 
 struct DirectQueue {
