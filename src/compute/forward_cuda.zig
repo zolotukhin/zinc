@@ -1863,11 +1863,16 @@ const Q4SlotRings = struct {
     base: []u32 = &.{},
     /// Each layer's number among the recurrent ones.
     order: []u32 = &.{},
+    /// Every slot's PLE convolution history from before the last pass that had
+    /// drafts (pleQ4Rows), and one slot's part of it.
+    ple_before: CudaBuffer = .{ .handle = null, .size = 0 },
+    view_ple_before: [q4_max_slots]CudaBuffer = @splat(.{ .handle = null, .size = 0 }),
 
-    fn init(allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx, n: u32, layer_is_attn: []const bool, d: Derived) !Q4SlotRings {
+    fn init(allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx, n: u32, layer_is_attn: []const bool, d: Derived, ple_state_len: u32) !Q4SlotRings {
         const layers = layer_is_attn.len;
         var self: Q4SlotRings = .{};
         errdefer self.deinit(allocator);
+        if (ple_state_len > 0) try Q4Slots.split(ctx, n, @as(usize, ple_state_len) * @sizeOf(f32), &self.ple_before, &self.view_ple_before, 0, 1);
         inline for (.{ &self.conv, &self.vec }) |field| field.* = try Q4Slots.zeroed(allocator, layers);
         inline for (.{ &self.view_conv, &self.view_vec }) |field| field.* = try Q4Slots.zeroed(allocator, n * layers);
         self.base = try allocator.alloc(u32, n * layers);
@@ -1889,6 +1894,8 @@ const Q4SlotRings = struct {
             for (field.*) |*b| buffer.freeBuffer(b);
             allocator.free(field.*);
         }
+        for (&self.view_ple_before) |*b| buffer.freeBuffer(b);
+        buffer.freeBuffer(&self.ple_before);
         allocator.free(self.base);
         allocator.free(self.order);
         self.* = .{};
@@ -1900,21 +1907,24 @@ const Q4SlotRings = struct {
 /// may grow by a row for each slot before them.
 const q4_backlog_rows: u32 = q4_mtp_catchup_rows;
 const q4_backlog_run: u32 = q4_backlog_rows - q4_max_slots;
+/// The backlog's rows and the one before them.
+const q4_slot_rows: u32 = 1 + q4_backlog_rows;
 
 /// What Qwen4's request slots need to draft. MtpState's buffers serve the one
 /// slot that runs drafting cycles, a request that decodes alone; its K/V and
-/// indexer keys are the slot's own like every layer's. A pass of several slots
-/// does not draft, but the MTP block must still see each of its tokens beside
-/// the residual row before it. So the pass keeps both in the slots' backlogs
-/// (`keepSlotRows`), which run through the block many rows at a time
-/// (`drainSlotBacklog`), at the latest when the slot drafts again.
+/// indexer keys are the slot's own like every layer's. The MTP block must also
+/// see each token of a pass of several slots beside the residual row before
+/// it. So the pass keeps both in the slots' backlogs (`keepSlotRows`), which
+/// run through the block many rows at a time (`drainSlotBacklog`), at the
+/// latest when the slot drafts again: alone, or with the other requests
+/// (`slotDraftCycle`).
 const Q4SlotDrafts = struct {
-    /// [slots][hc * n_embd]: the residual row before the block's next token.
-    pending: CudaBuffer = .{ .handle = null, .size = 0 },
-    /// The backlogs: [slots][q4_backlog_rows] residual rows and their tokens.
+    /// [slots][q4_slot_rows]: residual rows of hc * n_embd values and their
+    /// tokens (Q4SlotDraft.rows).
     rows: CudaBuffer = .{ .handle = null, .size = 0 },
     ids: CudaBuffer = .{ .handle = null, .size = 0 },
-    /// Non-owning views of one slot's part of each.
+    /// Non-owning views of one slot's part of each, and of its first row: the
+    /// residual row before the block's next token.
     view_pending: [q4_max_slots]CudaBuffer = @splat(.{ .handle = null, .size = 0 }),
     view_rows: [q4_max_slots]CudaBuffer = @splat(.{ .handle = null, .size = 0 }),
     view_ids: [q4_max_slots]CudaBuffer = @splat(.{ .handle = null, .size = 0 }),
@@ -1928,9 +1938,9 @@ const Q4SlotDrafts = struct {
         var self: Q4SlotDrafts = .{};
         errdefer self.deinit();
         const row = @as(usize, width) * @sizeOf(f32);
-        try Q4Slots.split(ctx, n, row, &self.pending, &self.view_pending, 0, 1);
-        try Q4Slots.split(ctx, n, q4_backlog_rows * row, &self.rows, &self.view_rows, 0, 1);
-        try Q4Slots.split(ctx, n, @as(usize, q4_backlog_rows) * @sizeOf(u32), &self.ids, &self.view_ids, 0, 1);
+        try Q4Slots.split(ctx, n, q4_slot_rows * row, &self.rows, &self.view_rows, 0, 1);
+        try Q4Slots.split(ctx, n, @as(usize, q4_slot_rows) * @sizeOf(u32), &self.ids, &self.view_ids, 0, 1);
+        for (self.view_pending[0..n], self.view_rows[0..n]) |*p, *r| p.* = try buffer.aliasBuffer(r, 0, row);
         return self;
     }
 
@@ -1940,7 +1950,6 @@ const Q4SlotDrafts = struct {
             buffer.freeBuffer(r);
             buffer.freeBuffer(i);
         }
-        buffer.freeBuffer(&self.pending);
         buffer.freeBuffer(&self.rows);
         buffer.freeBuffer(&self.ids);
     }
@@ -1953,52 +1962,132 @@ const Q4SlotDraft = struct {
     ready: bool = false,
     /// Positions the block has seen.
     covered: u32 = 0,
-    /// Rows in the backlog: the tokens at `covered` and after it.
-    waiting: u32 = 0,
+    /// Residual rows kept: those of the positions from covered - 1 on, the
+    /// first of which the token at `covered` needs. None between the block's
+    /// pass over the slot's newest token and the target's.
+    rows: u32 = 0,
     /// The draft vocabulary's state after the prompt.
     vocab: mtp_draft_vocab.DraftVocab = .{ .rows = 0, .vocab = 0 },
+    /// And after the reply's tokens before position `vocab_now_at`, once
+    /// `vocabAt` ran (0: it did not).
+    vocab_now: mtp_draft_vocab.DraftVocab = .{ .rows = 0, .vocab = 0 },
+    vocab_now_at: u32 = 0,
 
-    /// Take the row of the token at `pos`: its place in the backlog. A row
-    /// that leaves a gap, or finds no room, ends the slot's drafting.
+    /// Take the row of the token at `pos`: its place among the slot's rows. A
+    /// row that leaves a gap, or finds no room, ends the slot's drafting.
     fn keep(self: *Q4SlotDraft, pos: u32) ?u32 {
         if (!self.ready) return null;
-        if (self.covered + self.waiting != pos or self.waiting == q4_backlog_rows) {
+        if (self.covered + self.rows != pos + 1 or self.rows == q4_slot_rows) {
             self.ready = false;
             return null;
         }
-        defer self.waiting += 1;
-        return self.waiting;
+        defer self.rows += 1;
+        return self.rows;
+    }
+
+    /// The backlog: tokens from `covered` on whose rows are here, and which
+    /// the block has not seen.
+    fn waiting(self: *const Q4SlotDraft) u32 {
+        return self.rows -| 1;
     }
 
     /// Whether the slot can draft for the token at `pos`.
     fn reaches(self: *const Q4SlotDraft, pos: u32) bool {
-        return self.ready and self.covered + self.waiting == pos;
+        return self.ready and self.rows > 0 and self.covered + self.waiting() == pos;
     }
 
-    /// The block has seen the whole backlog.
+    /// The block has seen the whole backlog, and the last row moved to the
+    /// first place.
     fn drained(self: *Q4SlotDraft) void {
-        self.covered += self.waiting;
-        self.waiting = 0;
+        self.covered += self.waiting();
+        self.rows = 1;
+    }
+
+    /// The block has seen the token at `pos` too, whose row the target's next
+    /// pass makes.
+    fn drafted(self: *Q4SlotDraft, pos: u32) void {
+        self.covered = pos + 1;
+        self.rows = 0;
+    }
+
+    /// The newest row was a wrong draft's: the next one takes its place.
+    fn rejected(self: *Q4SlotDraft) void {
+        if (!self.ready) return;
+        std.debug.assert(self.rows > 1);
+        self.rows -= 1;
+    }
+
+    /// The draft vocabulary's state before the last token of `output`, the
+    /// reply to a prompt of `prompt_len` tokens.
+    fn vocabAt(self: *Q4SlotDraft, prompt_len: u32, output: []const u32) mtp_draft_vocab.DraftVocab {
+        const at = prompt_len + @as(u32, @intCast(output.len)) - 1;
+        if (self.vocab_now_at < prompt_len or self.vocab_now_at > at) {
+            self.vocab_now = self.vocab;
+            self.vocab_now_at = prompt_len;
+        }
+        self.vocab_now.observe(output[self.vocab_now_at - prompt_len .. output.len - 1]);
+        self.vocab_now_at = at;
+        return self.vocab_now;
     }
 };
 
 test "a slot's backlog keeps consecutive rows and ends at a gap or without room" {
     var d: Q4SlotDraft = .{};
     try std.testing.expectEqual(@as(?u32, null), d.keep(10)); // not primed
-    d = .{ .ready = true, .covered = 10 };
+    // After a prompt of ten tokens: the last one's row is there.
+    d = .{ .ready = true, .covered = 10, .rows = 1 };
     try std.testing.expect(d.reaches(10) and !d.reaches(11));
-    try std.testing.expectEqual(@as(?u32, 0), d.keep(10));
-    try std.testing.expectEqual(@as(?u32, 1), d.keep(11));
+    try std.testing.expectEqual(@as(?u32, 1), d.keep(10));
+    try std.testing.expectEqual(@as(?u32, 2), d.keep(11));
     try std.testing.expect(d.reaches(12));
+    try std.testing.expectEqual(@as(u32, 2), d.waiting());
     d.drained();
     try std.testing.expectEqual(@as(u32, 12), d.covered);
     try std.testing.expect(d.reaches(12));
-    for (0..q4_backlog_rows) |i| try std.testing.expectEqual(@as(?u32, @intCast(i)), d.keep(12 + @as(u32, @intCast(i))));
+    for (0..q4_backlog_rows) |i| try std.testing.expectEqual(@as(?u32, @intCast(1 + i)), d.keep(12 + @as(u32, @intCast(i))));
     try std.testing.expectEqual(@as(?u32, null), d.keep(12 + q4_backlog_rows));
     try std.testing.expect(!d.ready);
-    d = .{ .ready = true, .covered = 5 };
+    d = .{ .ready = true, .covered = 5, .rows = 1 };
     try std.testing.expectEqual(@as(?u32, null), d.keep(6));
     try std.testing.expect(!d.ready and !d.reaches(5));
+}
+
+test "a rejected draft's row makes room for the token that takes its place" {
+    var d: Q4SlotDraft = .{ .ready = true, .covered = 10, .rows = 1 };
+    // The block drafts for the token at 10; its row and the draft's follow.
+    d.drafted(10);
+    try std.testing.expect(!d.reaches(10) and !d.reaches(11));
+    try std.testing.expectEqual(@as(?u32, 0), d.keep(10));
+    try std.testing.expectEqual(@as(?u32, 1), d.keep(11));
+    d.rejected();
+    // The next token stands at 11, and the block has seen all before it.
+    try std.testing.expect(d.reaches(11) and !d.reaches(12));
+    try std.testing.expectEqual(@as(u32, 0), d.waiting());
+    // Its draft proves right: the block has yet to see that one.
+    d.drafted(11);
+    _ = d.keep(11);
+    _ = d.keep(12);
+    try std.testing.expect(d.reaches(13));
+    try std.testing.expectEqual(@as(u32, 1), d.waiting());
+    d.drained();
+    try std.testing.expectEqual(@as(u32, 13), d.covered);
+    // A slot that does not draft keeps nothing to take back.
+    d.ready = false;
+    d.rejected();
+    try std.testing.expectEqual(@as(u32, 1), d.rows);
+}
+
+test "a slot's draft vocabulary follows its reply, from the prompt again for another reply" {
+    var d: Q4SlotDraft = .{ .vocab = .{ .rows = 100, .vocab = 1000 } };
+    const output: [40]u32 = @splat(500); // outside the 100 frequent ids
+    try std.testing.expect(!d.vocabAt(7, output[0..1]).full);
+    // Fifteen tokens before the last do not decide yet, sixteen do.
+    try std.testing.expect(!d.vocabAt(7, output[0..10]).full);
+    try std.testing.expect(!d.vocabAt(7, output[0..16]).full);
+    try std.testing.expect(d.vocabAt(7, output[0..17]).full);
+    try std.testing.expectEqual(@as(u32, 7 + 16), d.vocab_now_at);
+    // A shorter reply is another one.
+    try std.testing.expect(!d.vocabAt(7, output[0..5]).full);
 }
 
 /// One row of a Qwen4 multi-slot decode pass: the slot it decodes and the
@@ -2044,7 +2133,7 @@ const Q4RowViews = struct {
         v.beta = try rowView(&b.beta, r, d.dt_rank);
         v.z = try rowView(&b.z, r, d.d_inner);
         v.ssm_gn = try rowView(&b.ssm_gn, r, d.d_inner);
-        if (st.ple != null) {
+        if (sc.ple_normed.handle != null) { // the MTP block's scratch has none
             const hn = st.layout.hc * st.n;
             v.ple_normed = try rowView(&sc.ple_normed, r, hn);
             v.ple_value = try rowView(&sc.ple_value, r, st.n);
@@ -2117,6 +2206,8 @@ const Q4PassInFlight = struct {
     B: u32,
     half: u1,
     slots: [q4_max_slots]u32 = undefined,
+    /// Its input tokens.
+    tokens: [q4_max_slots]u32 = undefined,
     sampled: [q4_max_slots]bool = @splat(false),
 
     fn anySampled(self: *const Q4PassInFlight) bool {
@@ -4358,17 +4449,20 @@ pub const ForwardCuda = struct {
         try self.q4PassBegin(.{ .host = tokens }, positions, slots);
         try self.q4PassContinue(tokens);
         try self.q4PassFinish(out);
-        if (logitsHashOn()) {
-            const d = self.d;
-            const s = self.q4_slots.?;
-            const b = &self.batch.?;
-            for (positions, slots, 0..) |pos, slot, r| {
-                var x = try buffer.aliasBuffer(&b.norm, r * d.n_embd * @sizeOf(f32), d.n_embd * @sizeOf(f32));
-                defer buffer.freeBuffer(&x);
-                var scores = try buffer.aliasBuffer(&s.logits, r * d.vocab * @sizeOf(f32), d.vocab * @sizeOf(f32));
-                defer buffer.freeBuffer(&scores);
-                self.logLogitsHash(&x, &scores, pos, slot, @intCast(positions.len), out[r]);
-            }
+        if (logitsHashOn()) try self.logPassHashes(positions, slots, out);
+    }
+
+    /// logLogitsHash for every row of the slot pass that has just finished.
+    fn logPassHashes(self: *ForwardCuda, positions: []const u32, slots: []const u32, tokens: []const u32) !void {
+        const d = self.d;
+        const s = self.q4_slots.?;
+        const b = &self.batch.?;
+        for (positions, slots, tokens, 0..) |pos, slot, token, r| {
+            var x = try buffer.aliasBuffer(&b.norm, r * d.n_embd * @sizeOf(f32), d.n_embd * @sizeOf(f32));
+            defer buffer.freeBuffer(&x);
+            var scores = try buffer.aliasBuffer(&s.logits, r * d.vocab * @sizeOf(f32), d.vocab * @sizeOf(f32));
+            defer buffer.freeBuffer(&scores);
+            self.logLogitsHash(&x, &scores, pos, slot, @intCast(positions.len), token);
         }
     }
 
@@ -4427,6 +4521,260 @@ pub const ForwardCuda = struct {
     /// Wait for the recorded pass's tokens and copy them to `out`.
     pub fn slotPassFinish(self: *ForwardCuda, out: []u32) !void {
         return self.q4PassFinish(out);
+    }
+
+    /// Most requests that draft together: with a draft each, two fill a pass
+    /// of four rows, the most that the kernels for few rows take
+    /// (qwen4_rows.cu). ZINC_SLOT_MTP_REQUESTS=1 leaves drafting to a request
+    /// that decodes alone.
+    pub const slot_draft_requests = 2;
+
+    /// One request of slotDraftCycle.
+    pub const SlotDraftRequest = struct {
+        slot: u32,
+        prompt_len: u32,
+        /// Its reply so far. No pass has decoded the last token yet.
+        output: []const u32,
+        /// Whether it wants its next token drafted, and has room for two.
+        draft: bool,
+
+        fn position(self: *const SlotDraftRequest) u32 {
+            return self.prompt_len + @as(u32, @intCast(self.output.len)) - 1;
+        }
+    };
+
+    /// What slotDraftCycle decoded for a request: its next token, and the one
+    /// after it where the draft was right.
+    pub const SlotDraftTokens = struct {
+        tokens: [2]u32 = @splat(0),
+        n: u32 = 1,
+        drafted: bool = false,
+    };
+
+    /// Whether slotDraftCycle can draft for one of `requests`, or more.
+    pub fn slotDraftOk(self: *ForwardCuda, requests: []const SlotDraftRequest) bool {
+        const s = self.q4_slots orelse return false;
+        if (requests.len < 2 or requests.len > @min(slot_draft_requests, envU32("ZINC_SLOT_MTP_REQUESTS", slot_draft_requests))) return false;
+        if (s.rings == null or s.drafts == null or self.mtp == null or self.embedRowsGather() == null) return false;
+        for (requests) |*r| if (self.slotDrafts(r)) return true;
+        return false;
+    }
+
+    fn slotDrafts(self: *const ForwardCuda, r: *const SlotDraftRequest) bool {
+        const s = self.q4_slots.?;
+        const pos = r.position();
+        // QSA's first selecting row reads keys that the last dense row would
+        // store after it in the same pass.
+        return r.draft and pos + 1 < s.ctx and s.drafts.?.slot[r.slot].reaches(pos) and self.q4.?.qsaSelects(pos) == self.q4.?.qsaSelects(pos + 1);
+    }
+
+    /// Decode the next token of each of `requests` in one pass, and the token
+    /// after it for each whose draft proves right: such a request has two rows
+    /// in the pass, its last token and the draft. A request's tokens are the
+    /// ones it gets alone. A wrong draft costs its slot nothing: the recurrent
+    /// state is in the rings (Q4SlotRings), where the next pass passes it over.
+    pub fn slotDraftCycle(self: *ForwardCuda, requests: []const SlotDraftRequest, out: []SlotDraftTokens) !void {
+        const s = self.q4_slots orelse return error.SlotStateNotAllocated;
+        std.debug.assert(requests.len <= slot_draft_requests and out.len == requests.len);
+        if (self.q4_open != null or self.q4_inflight != null) return error.SlotPassRunning;
+        errdefer self.slotPassAbort();
+        self.directLaunches(true);
+        var timer = try host_io.Timer.start();
+        // A drafting cycle of one request may have left its state elsewhere.
+        try self.homeQ4Slot(.keep);
+
+        var tokens: [q4_max_slots]u32 = undefined;
+        var positions: [q4_max_slots]u32 = undefined;
+        var slots: [q4_max_slots]u32 = undefined;
+        var first: [slot_draft_requests]u32 = undefined;
+        var B: u32 = 0;
+        for (requests, out, first[0..requests.len]) |*r, *o, *row| {
+            o.* = .{ .drafted = self.slotDrafts(r) };
+            row.* = B;
+            for (0..if (o.drafted) 2 else 1) |k| {
+                tokens[B] = r.output[r.output.len - 1];
+                positions[B] = r.position() + @as(u32, @intCast(k));
+                slots[B] = r.slot;
+                B += 1;
+            }
+            // As slotPassBegin: these rows may overwrite a checkpoint's.
+            if (s.prompt_caches[r.slot]) |*cache| if (r.position() < cache.tokens.len) {
+                cache.valid = false;
+            };
+        }
+        try self.q4SlotDraftTokens(requests, out, first[0..requests.len], &tokens);
+        const draft_ns = timer.read();
+
+        var next: [q4_max_slots]u32 = undefined;
+        try self.q4PassBegin(.{ .host = tokens[0..B] }, positions[0..B], slots[0..B]);
+        try self.q4PassContinue(tokens[0..B]);
+        try self.q4PassFinish(next[0..B]);
+        if (logitsHashOn()) try self.logPassHashes(positions[0..B], slots[0..B], next[0..B]);
+        for (requests, out, first[0..requests.len]) |*r, *o, row| {
+            o.tokens[0] = next[row];
+            if (!o.drafted) continue;
+            if (next[row] == tokens[row + 1]) {
+                o.tokens[1] = next[row + 1];
+                o.n = 2;
+            } else try self.rejectSlotRow(r.slot, row + 1);
+        }
+        if (self.mtp.?.q4.?.adapt_log) {
+            var kept: u32 = 0;
+            for (out) |o| kept += o.n;
+            std.debug.print("mtp-slots requests={d} rows={d} tokens={d} draft_ms={d:.3} ms={d:.3}\n", .{ requests.len, B, kept, @as(f32, @floatFromInt(draft_ns)) / 1e6, @as(f32, @floatFromInt(timer.read())) / 1e6 });
+        }
+    }
+
+    /// Draft the token after the last one of each request marked `drafted`: row
+    /// `first` + 1 of `tokens` gets the draft for row `first`. The MTP block
+    /// takes all of them in one pass (q4SlotDraftPass), with the drafts that
+    /// the last cycle accepted, which it has not seen yet. Waits for the
+    /// drafts.
+    fn q4SlotDraftTokens(self: *ForwardCuda, requests: []const SlotDraftRequest, out: []const SlotDraftTokens, first: []const u32, tokens: *[q4_max_slots]u32) !void {
+        const L = self.d.n_layers;
+        const m = &self.mtp.?;
+        const dr = &self.q4_slots.?.drafts.?;
+        const gather = self.embedRowsGather() orelse return error.SlotPipelineUnavailable;
+        // An MTP block with other expert types runs a token at a time.
+        // ZINC_SLOT_DRAFT_PASS=0 does so with any.
+        const together = self.moeWaveOk(L) and self.moeFusedRouterOk(L) and envFlag("ZINC_SLOT_DRAFT_PASS", true);
+        try self.ensureEmbedTokCap(2 * slot_draft_requests);
+        var rows: [2 * slot_draft_requests]Q4Row = undefined;
+        // The residual row before each of them, among its slot's rows.
+        var before: qwen4_cuda.SlotRows = .{};
+        var vocab: [slot_draft_requests]mtp_draft_vocab.DraftVocab = undefined;
+        var n: u32 = 0;
+        for (requests, out, first) |*r, o, row| {
+            if (!o.drafted) continue;
+            const sd = &dr.slot[r.slot];
+            if (!together or sd.waiting() > 1) try self.drainSlotBacklog(r.slot);
+            self.host_tok_rows[n] = tokens[row];
+            rows[n] = .{ .slot = r.slot, .pos = r.position() };
+            before.add(n, r.slot, sd.waiting());
+            vocab[n] = sd.vocabAt(r.prompt_len, r.output);
+            n += 1;
+        }
+        if (n == 0) return;
+        const drafts = n;
+        for (rows[0..drafts]) |row| if (dr.slot[row.slot].waiting() == 1) {
+            const output = for (requests) |*r| {
+                if (r.slot == row.slot) break r.output;
+            } else unreachable;
+            self.host_tok_rows[n] = output[output.len - 2];
+            rows[n] = .{ .slot = row.slot, .pos = row.pos - 1 };
+            before.add(n, row.slot, 0);
+            n += 1;
+        };
+        buffer.uploadAsync(self.ctx, &self.embed_tok_buf, std.mem.sliceAsBytes(self.host_tok_rows[0..n]));
+        // What MtpState follows is one request's text no longer.
+        dr.history_slot = null;
+        var cmd: command.CudaCommand = undefined;
+        if (together and n >= qwen4_cuda.rows_min) {
+            // The head scores what the most demanding of them needs.
+            m.draft_vocab = vocab[0];
+            for (vocab[1..drafts]) |v| if (v.draftRows() > m.draft_vocab.draftRows()) {
+                m.draft_vocab = v;
+            };
+            cmd = try self.q4SlotDraftPass(rows[0..n], drafts, &before, gather);
+        } else for (rows[0..n], vocab[0..n], 0..) |row, v, i| {
+            self.selectQ4Slot(row.slot);
+            m.draft_vocab = v;
+            var token = try buffer.aliasBuffer(&self.embed_tok_buf, i * @sizeOf(u32), @sizeOf(u32));
+            defer buffer.freeBuffer(&token);
+            var draft = try buffer.aliasBuffer(&m.verify_tokens, i * @sizeOf(u32), @sizeOf(u32));
+            defer buffer.freeBuffer(&draft);
+            cmd = try command.beginCommand(self.ctx);
+            self.copyDispatch(&cmd, &dr.view_pending[row.slot], &m.h_input, self.q4MtpWidth());
+            self.submit(cmd);
+            cmd = try self.q4MtpDraftRecord(.{ .device = .{ .ids = &token, .gather = gather } }, row.pos, &draft);
+            if (i + 1 < n) self.submit(cmd);
+        }
+        for (rows[0..drafts]) |row| dr.slot[row.slot].drafted(row.pos);
+        if (self.host_preds.len == 0) self.host_preds = try buffer.allocHost(u32, mtp_max_verify);
+        buffer.downloadAsync(self.ctx, &m.verify_tokens, std.mem.sliceAsBytes(self.host_preds[0..drafts]));
+        cmd.commitAndWait();
+        self.drainPending();
+        try self.checkExecution();
+        var k: u32 = 0;
+        for (out, first) |o, row| if (o.drafted) {
+            tokens[row + 1] = self.host_preds[k];
+            k += 1;
+        };
+    }
+
+    /// One pass of the MTP block over tokens of several slots, whose ids stand
+    /// in embed_tok_buf: `rows` names each one's slot and position and `before`
+    /// the residual row of the token before it in Q4SlotDrafts.rows. The first
+    /// `drafts` of them, each another slot's, get a draft in
+    /// MtpState.verify_tokens, scored over MtpState.draft_vocab's rows; the
+    /// others only leave their keys and values. The pass runs the kernels of a
+    /// target pass over as many rows. The MTP block's rounding may differ from
+    /// q4MtpDraftRecord's, so a draft may too, but never a reply. Returns the
+    /// open command.
+    fn q4SlotDraftPass(self: *ForwardCuda, rows: []const Q4Row, drafts: u32, before: *const qwen4_cuda.SlotRows, gather: EmbedGather) !command.CudaCommand {
+        const d = self.d;
+        const L = d.n_layers;
+        const T: u32 = @intCast(rows.len);
+        const st = &self.q4.?;
+        const s = self.q4_slots.?;
+        const dr = &s.drafts.?;
+        const m = &self.mtp.?;
+        const q = &m.q4.?;
+        const b = try self.ensureBatch(T * st.layout.hc);
+        // The block runs on its own scratch; the target's stays readable.
+        std.mem.swap(?qwen4_cuda.Scratch, &st.batch, &q.sc);
+        defer std.mem.swap(?qwen4_cuda.Scratch, &st.batch, &q.sc);
+        const sc = &st.batch.?;
+        std.debug.assert(T >= qwen4_cuda.rows_min and T <= qwen4_cuda.rows_max and T <= sc.cap);
+        var views: [qwen4_cuda.rows_max]Q4RowViews = @splat(.{});
+        defer for (&views) |*v| v.deinit();
+        for (views[0..T], 0..) |*v, r| v.* = try Q4RowViews.init(b, sc, @intCast(r), d, st);
+        const saved_spec = self.use_spec_btok;
+        const saved_fuse = self.hc_tok_fuse;
+        self.q4_rows = rows;
+        self.q4_row_views = views[0..T];
+        self.use_spec_btok = true;
+        self.hc_tok_fuse = self.use_hc_norm_down_up_tok and self.use_slot_hc_fuse;
+        defer {
+            self.q4_rows = &.{};
+            self.q4_row_views = &.{};
+            self.use_spec_btok = saved_spec;
+            self.hc_tok_fuse = saved_fuse;
+        }
+
+        var cmd = try command.beginCommand(self.ctx);
+        const push = EmbedPush{ .K = d.n_embd, .vocab = d.vocab };
+        cmd.dispatch(gather.pipe, .{ d.n_embd / 256, T, 1 }, .{ 256, 1, 1 }, &.{ gather.weight, &self.embed_tok_buf, &b.hidden }, &push, @sizeOf(EmbedPush), 0);
+        st.mtpInputRowsDispatch(&cmd, &b.hidden, &dr.rows, q4_slot_rows, &self.layer(L, "nextn.enorm.weight").gpu_buffer, &self.layer(L, "nextn.hnorm.weight").gpu_buffer, &q.ehin, before);
+        try self.q4MtpProjection(&cmd, &sc.res, T);
+        qwen4_cuda.State.resetScratch(sc);
+        self.submit(cmd);
+        try self.attentionLayerBatched(L, T, b, 0);
+        try self.moeFfnBlockBatched(L, T, b);
+
+        cmd = try command.beginCommand(self.ctx);
+        st.mixDispatch(self, &cmd, sc, drafts, L, .nextn_head, &b.norm, &b.hidden);
+        self.headArgmaxDispatch(&cmd, &b.norm, &s.logits, drafts, m.draft_vocab.draftRows(), false, &m.verify_tokens);
+        return cmd;
+    }
+
+    /// Row `row` of the last pass decoded a wrong draft, its slot's newest
+    /// token: the slot stands where it did before it. Its K/V and indexer keys
+    /// stay until the token at that position overwrites them.
+    fn rejectSlotRow(self: *ForwardCuda, slot: u32, row: u32) !void {
+        const s = self.q4_slots.?;
+        const st = &self.q4.?;
+        const rings = &s.rings.?;
+        rings.slot[slot].reject();
+        s.drafts.?.slot[slot].rejected();
+        if (st.ple == null) return;
+        // The history from before the pass, and the slot's row before this one.
+        const width = @as(usize, self.q4MtpWidth()) * @sizeOf(f32);
+        var normed = try buffer.aliasBuffer(&st.batch.?.ple_normed, (row - 1) * width, width);
+        defer buffer.freeBuffer(&normed);
+        var cmd = try command.beginCommand(self.ctx);
+        st.pleRewindRows(&cmd, &normed, &rings.view_ple_before[slot], &s.view_ple_conv[slot], 1);
+        self.submit(cmd);
     }
 
     /// Drop any slot pass begun or in flight after an error: wait for the
@@ -4495,8 +4843,8 @@ pub const ForwardCuda = struct {
         // that no pass waits for all of them.
         if (s.drafts) |*dr| {
             var longest: ?u32 = null;
-            for (slots) |slot| if (slot < s.n and dr.slot[slot].waiting >= q4_backlog_run) {
-                if (longest == null or dr.slot[slot].waiting > dr.slot[longest.?].waiting) longest = slot;
+            for (slots) |slot| if (slot < s.n and dr.slot[slot].waiting() >= q4_backlog_run) {
+                if (longest == null or dr.slot[slot].rows > dr.slot[longest.?].rows) longest = slot;
             };
             if (longest) |slot| try self.drainSlotBacklog(slot);
         }
@@ -4626,6 +4974,7 @@ pub const ForwardCuda = struct {
         if (any_sampled) self.queueSampleReadback(B);
         var inflight: Q4PassInFlight = .{ .done = null, .B = B, .half = half };
         for (inflight.slots[0..B], open.rows[0..B]) |*slot, row| slot.* = row.slot;
+        @memcpy(inflight.tokens[0..B], tokens);
         for (inflight.sampled[0..B], samplers[0..B]) |*sampled, sampler| sampled.* = sampler != null;
         if (command.beginCommand(ctx)) |done_| {
             var done = done_;
@@ -4645,7 +4994,7 @@ pub const ForwardCuda = struct {
     /// streams are final when this one starts beside the rest.
     fn keepSlotRows(self: *ForwardCuda, cmd: *command.CudaCommand, sc: *const qwen4_cuda.Scratch, tokens: []const u32) void {
         const dr = if (self.q4_slots.?.drafts) |*dr| dr else return;
-        var push: qwen4_cuda.KeepRowsPush = .{ .width = self.q4MtpWidth(), .cap = q4_backlog_rows };
+        var push: qwen4_cuda.KeepRowsPush = .{ .width = self.q4MtpWidth(), .cap = q4_slot_rows };
         for (self.q4_rows, tokens, 0..) |row, token, r| {
             const at = dr.slot[row.slot].keep(row.pos) orelse continue;
             push.id[push.t.n] = token;
@@ -4671,8 +5020,13 @@ pub const ForwardCuda = struct {
         // score again. A row whose request ended since slotPassContinue has
         // no sampler: its token is dropped anyway.
         std.debug.assert(self.q4_open == null);
+        var wrong_draft = false;
         for (out, f.slots[0..f.B], f.sampled[0..f.B], 0..) |*tok, slot, sampled, r| {
-            if (!sampled) continue;
+            // A slot's second row decoded a draft. Where that is not what the
+            // first row drew, the row does not count, and draws nothing.
+            const later = r > 0 and f.slots[r - 1] == slot;
+            wrong_draft = later and (wrong_draft or out[r - 1] != f.tokens[r]);
+            if (!sampled or wrong_draft) continue;
             const smp = self.slot_samplers[slot] orelse continue;
             tok.* = try self.drawSampleRow(smp, &self.batch.?.norm, @intCast(r));
         }
@@ -4742,20 +5096,23 @@ pub const ForwardCuda = struct {
         st.uploadPle(self.ctx, sc, B, true);
         var cmd = try command.beginCommand(self.ctx);
         st.pleMixDispatch(self, &cmd, sc, B);
-        // Each row's convolution on its own slot's history: one launch for all
-        // rows when their slots differ, else one per row. ZINC_PLE_ROWS=0
-        // keeps one per row.
+        // Each row's convolution on its own slot's history: one launch, an
+        // entry a slot, unless a slot has rows apart from each other. Then,
+        // and with ZINC_PLE_ROWS=0, one launch a row.
         var t: qwen4_cuda.SlotRows = .{};
         var seen: u32 = 0;
-        for (self.q4_rows, 0..) |row, r| {
+        const together = for (self.q4_rows, 0..) |row, r| {
             const bit = @as(u32, 1) << @intCast(row.slot);
-            if (seen & bit != 0) break;
+            if (r > 0 and self.q4_rows[r - 1].slot == row.slot) {
+                t.pos[t.n - 1] += 1;
+            } else if (seen & bit == 0) t.add(@intCast(r), row.slot, 1) else break false;
             seen |= bit;
-            t.add(@intCast(r), row.slot, row.pos);
-        }
+        } else true;
         const s = self.q4_slots.?;
-        if (t.n == B and self.use_ple_rows) {
-            st.pleConvRowsDispatch(&cmd, sc, &t, &s.ple_conv, st.ple.?.conv_state_len);
+        // A slot's second row is a draft: rejectSlotRow goes back to this.
+        if (t.n < B) if (s.rings) |*rings| self.copyDispatch(&cmd, &s.ple_conv, &rings.ple_before, s.n * st.pleStateLen());
+        if (together and self.use_ple_rows) {
+            st.pleConvRowsDispatch(&cmd, sc, &t, &s.ple_conv, st.pleStateLen());
         } else for (self.q4_rows, self.q4_row_views) |row, *v| {
             self.selectQ4Slot(row.slot);
             st.pleConvDispatch(&cmd, &v.ple_normed, &v.ple_value, &v.ple_gate, &v.res, 1);
@@ -4781,8 +5138,8 @@ pub const ForwardCuda = struct {
     /// Allocate Qwen4's state for `n` > 1 slots of `slot_ctx` positions and
     /// make slot 0 the active one. Each slot's K and V take the run's cache
     /// format (`kv_format`), laid out as one slot's: Q8 by default, F32 with
-    /// ZINC_KV_CACHE=f32. A request drafts while it is the only one that
-    /// decodes (Q4SlotDrafts); requests that decode together do not.
+    /// ZINC_KV_CACHE=f32. Requests draft while they are the only one that
+    /// decodes (mtpCycle) or the only two (slotDraftCycle).
     fn allocQ4Slots(self: *ForwardCuda, n: u32, slot_ctx: u32) !void {
         std.debug.assert(self.q4_slots == null);
         if (n > q4_max_slots) {
@@ -4840,7 +5197,7 @@ pub const ForwardCuda = struct {
                 // The step's shape: a four-tap convolution over 512 channels a
                 // group, inputs loaded ahead (ssmFusedFlags).
                 if (self.use_slot_rings and self.use_ssm_prefetch and d.d_conv == 4 and d.conv_channels == 512 * d.n_group) {
-                    s.rings = Q4SlotRings.init(a, ctx, n, self.layer_is_attn[0..layers], d) catch |err| none: {
+                    s.rings = Q4SlotRings.init(a, ctx, n, self.layer_is_attn[0..layers], d, q4.pleStateLen()) catch |err| none: {
                         log.warn("Qwen4: no memory for the slots' state rings ({s}); each pass writes their whole recurrent state", .{@errorName(err)});
                         break :none null;
                     };
@@ -6165,7 +6522,7 @@ pub const ForwardCuda = struct {
             return false;
         }
         try self.useQ4Slot(slot);
-        if (d.waiting > 0) try self.drainSlotBacklog(slot);
+        try self.drainSlotBacklog(slot);
         // They follow one request's tokens: maybe another slot's, or without
         // those that passes of several slots decoded since.
         if (dr.history_slot != slot or dr.history_len != pos) {
@@ -6201,34 +6558,31 @@ pub const ForwardCuda = struct {
         const s = self.q4_slots.?;
         const dr = &s.drafts.?;
         const d = &dr.slot[slot];
-        if (d.waiting == 0) return;
+        const waiting = d.waiting();
+        if (waiting == 0) return;
         // The block has K/V and indexer keys, so the slot's recurrent state may
         // stay in the rings.
         if (slot != s.active) try self.homeQ4Slot(.keep);
         self.selectQ4Slot(slot);
         const width = self.q4MtpWidth();
         const rows = &dr.view_rows[slot];
-        const pending = &dr.view_pending[slot];
         const gather = self.embedRowsGather() orelse return error.MtpNotPrimed;
         // As q4MtpPrimeRange: passes that fit the scratch, which a pass still
         // in flight reads.
         const batch = if (self.batch) |*b| b else return error.MtpNotPrimed;
         const most = @max(@as(u32, 1), @min(self.mtp.?.q4.?.cap, batch.t_cap / self.q4.?.layout.hc));
         var start: u32 = 0;
-        while (start < d.waiting) {
-            const n = @min(d.waiting - start, most);
-            var ids = try buffer.aliasBuffer(&dr.view_ids[slot], @as(usize, start) * @sizeOf(u32), @as(usize, n) * @sizeOf(u32));
+        while (start < waiting) {
+            const n = @min(waiting - start, most);
+            // Token `start` of the backlog lies at row 1 + start, after the row
+            // of the token before it.
+            var ids = try buffer.aliasBuffer(&dr.view_ids[slot], @as(usize, 1 + start) * @sizeOf(u32), @as(usize, n) * @sizeOf(u32));
             defer buffer.freeBuffer(&ids);
-            const tokens: CatchupTokens = .{ .device = .{ .ids = &ids, .n = n, .gather = gather } };
-            if (start == 0) {
-                try self.q4MtpCatchup(tokens, pending, 0, rows, 0, d.covered, false);
-            } else {
-                try self.q4MtpCatchup(tokens, rows, start - 1, rows, start, d.covered + start, false);
-            }
+            try self.q4MtpCatchup(.{ .device = .{ .ids = &ids, .n = n, .gather = gather } }, rows, start, rows, start + 1, d.covered + start, false);
             start += n;
         }
         var cmd = try command.beginCommand(self.ctx);
-        try self.copyRangeDispatch(&cmd, rows, @as(usize, d.waiting - 1) * width, pending, 0, width);
+        try self.copyRangeDispatch(&cmd, rows, @as(usize, waiting) * width, rows, 0, width);
         self.submit(cmd);
         d.drained();
     }
@@ -6594,7 +6948,7 @@ pub const ForwardCuda = struct {
                 // slotMtpResume starts the history: another slot's request may
                 // come before this one's first cycle.
                 const dr = if (s.drafts) |*dr| dr else return false;
-                dr.slot[s.active] = .{ .ready = true, .covered = @intCast(prompt_tokens.len), .vocab = m.draft_vocab };
+                dr.slot[s.active] = .{ .ready = true, .covered = @intCast(prompt_tokens.len), .rows = 1, .vocab = m.draft_vocab };
                 dr.history_slot = null;
             } else if (m.q4) |*q| q.resetHistory(self.allocator, prompt_tokens);
         }
@@ -7304,39 +7658,7 @@ pub const ForwardCuda = struct {
 
         var cmd = try command.beginCommand(self.ctx);
         st.mtpInputDispatch(&cmd, &b.hidden, h0, h0_row, h, h_row, &self.layer(L, "nextn.enorm.weight").gpu_buffer, &self.layer(L, "nextn.hnorm.weight").gpu_buffer, &q.ehin, T);
-        const eh = self.layer(L, "nextn.eh_proj.weight");
-        const hc = st.layout.hc;
-        const rows = T * hc;
-        // Each btok row's sum is dmmv_q8_0_fast's whatever the row count, so
-        // the projection may run in launches of any size with the same bits.
-        // Past 8 rows the single-row btok kernels re-read every row's
-        // activations per weight row (281 us for 16 rows on the R9700), while
-        // the four-row r4 kernel takes 4 rows in about 20 us: a catch-up of 3
-        // or more tokens runs one launch per token's hc rows instead.
-        // ZINC_MTP_CATCHUP_SPLIT=0 keeps one launch.
-        // use_spec_btok caps rows at q4_catchup_btok_max_rows and a part holds
-        // hc >= 2 of them, so this has room for every part.
-        var parts: [q4_catchup_btok_max_rows][2]CudaBuffer = undefined;
-        var n_parts: usize = 0;
-        defer for (parts[0..n_parts]) |*p| {
-            buffer.freeBuffer(&p[0]);
-            buffer.freeBuffer(&p[1]);
-        };
-        if (self.use_spec_btok and rows > 8 and hc >= 2 and hc <= 8 and eh.info.type_ == .q8_0 and catchupSplitOn()) {
-            const f4 = @sizeOf(f32);
-            var r: u32 = 0;
-            while (r < rows) : (r += hc) {
-                parts[n_parts][0] = try buffer.aliasBuffer(&q.ehin, @as(usize, r) * 2 * d.n_embd * f4, @as(usize, hc) * 2 * d.n_embd * f4);
-                parts[n_parts][1] = buffer.aliasBuffer(&sc.res, @as(usize, r) * d.n_embd * f4, @as(usize, hc) * d.n_embd * f4) catch |err| {
-                    buffer.freeBuffer(&parts[n_parts][0]);
-                    return err;
-                };
-                n_parts += 1;
-                self.gemmDispatchPrefill(&cmd, eh, &parts[n_parts - 1][0], &parts[n_parts - 1][1], d.n_embd, 2 * d.n_embd, hc);
-            }
-        } else {
-            self.gemmDispatchPrefill(&cmd, eh, &q.ehin, &sc.res, d.n_embd, 2 * d.n_embd, rows);
-        }
+        try self.q4MtpProjection(&cmd, &sc.res, T);
         qwen4_cuda.State.resetScratch(sc);
         self.submit(cmd);
         // Only the K/V and indexer keys persist, so the pass stops there.
@@ -7344,6 +7666,34 @@ pub const ForwardCuda = struct {
         defer self.attn_kv_only = false;
         try self.attentionLayerBatched(L, T, b, base);
         if (sync) self.waitPending();
+    }
+
+    /// The MTP block's eh_proj over the `T` tokens in `Q4Mtp.ehin`, into their
+    /// residual streams `res`. Each btok row's sum is dmmv_q8_0_fast's
+    /// whatever the row count, so it may run in launches of any size with the
+    /// same bits. Past 8 rows the single-row btok kernels re-read every row's
+    /// activations per weight row (281 us for 16 rows on the R9700), while the
+    /// four-row r4 kernel takes 4 rows in about 20 us: 3 tokens or more run one
+    /// launch per token's hc rows instead. ZINC_MTP_CATCHUP_SPLIT=0 keeps one
+    /// launch.
+    fn q4MtpProjection(self: *ForwardCuda, cmd: *command.CudaCommand, res: *const CudaBuffer, T: u32) !void {
+        const n = self.d.n_embd;
+        const hc = self.q4.?.layout.hc;
+        const x = &self.mtp.?.q4.?.ehin;
+        const eh = self.layer(self.d.n_layers, "nextn.eh_proj.weight");
+        const rows = T * hc;
+        if (!self.use_spec_btok or rows <= 8 or hc < 2 or hc > 8 or eh.info.type_ != .q8_0 or !catchupSplitOn()) {
+            self.gemmDispatchPrefill(cmd, eh, x, res, n, 2 * n, rows);
+            return;
+        }
+        const part = @as(usize, hc) * n * @sizeOf(f32);
+        for (0..T) |t| {
+            var from = try buffer.aliasBuffer(x, t * 2 * part, 2 * part);
+            defer buffer.freeBuffer(&from);
+            var to = try buffer.aliasBuffer(res, t * part, part);
+            defer buffer.freeBuffer(&to);
+            self.gemmDispatchPrefill(cmd, eh, &from, &to, n, 2 * n, hc);
+        }
     }
 
     /// Prime the MTP block over prompt positions [base, base + len) from the
@@ -7480,6 +7830,7 @@ pub const ForwardCuda = struct {
         self.submit(cmd);
         if (self.q4_slots) |s| if (s.drafts) |*dr| {
             dr.slot[s.active].covered = pos + committed;
+            std.debug.assert(dr.slot[s.active].rows == 1);
             dr.history_len = pos + committed;
         };
         m.catchup_ns += timer.lap();
@@ -9156,9 +9507,10 @@ pub const ForwardCuda = struct {
         const gate_slice = expertSliceBytes(wge.info.type_, ef, d.n_embd);
         const up_slice = expertSliceBytes(wue.info.type_, ef, d.n_embd);
         const down_slice = expertSliceBytes(wde.info.type_, d.n_embd, ef);
-        const gate_pipe = self.expertsPipeBatched(wge.info.type_).?;
-        const up_pipe = self.expertsPipeBatched(wue.info.type_).?;
-        const down_pipe = self.expertsPipeBatched(wde.info.type_).?;
+        // Null for Q8_0, an MTP block's, whose few rows take the wave kernels.
+        const gate_pipe = self.expertsPipeBatched(wge.info.type_);
+        const up_pipe = self.expertsPipeBatched(wue.info.type_);
+        const down_pipe = self.expertsPipeBatched(wde.info.type_);
 
         var cmd = try command.beginCommand(ctx);
         // --- Router: batched rms_norm → F32 logits → per-token top-k softmax. -----
@@ -9415,9 +9767,9 @@ pub const ForwardCuda = struct {
         } else {
             self.cacheExperts(&cmd, L, T, &b.router_table_e, false, null, 0);
             const pg = ExpertsBatchPush{ .M = ef, .K = d.n_embd, .slice = gate_slice, .x_stride = 0, .n_used = n_used, .base = 0, .routing_stride = rt_stride, .x_tok_stride = d.n_embd, .y_tok_stride = n_used * ef };
-            cmd.dispatch(gate_pipe, .{ n_used * ef, T, 1 }, .{ 64, 1, 1 }, &.{ &wge.gpu_buffer, &b.ffn_norm, &b.gate_e, &b.router_table_e }, &pg, @sizeOf(ExpertsBatchPush), 0);
+            cmd.dispatch(gate_pipe.?, .{ n_used * ef, T, 1 }, .{ 64, 1, 1 }, &.{ &wge.gpu_buffer, &b.ffn_norm, &b.gate_e, &b.router_table_e }, &pg, @sizeOf(ExpertsBatchPush), 0);
             const pu = ExpertsBatchPush{ .M = ef, .K = d.n_embd, .slice = up_slice, .x_stride = 0, .n_used = n_used, .base = 0, .routing_stride = rt_stride, .x_tok_stride = d.n_embd, .y_tok_stride = n_used * ef };
-            cmd.dispatch(up_pipe, .{ n_used * ef, T, 1 }, .{ 64, 1, 1 }, &.{ &wue.gpu_buffer, &b.ffn_norm, &b.up_e, &b.router_table_e }, &pu, @sizeOf(ExpertsBatchPush), 0);
+            cmd.dispatch(up_pipe.?, .{ n_used * ef, T, 1 }, .{ 64, 1, 1 }, &.{ &wue.gpu_buffer, &b.ffn_norm, &b.up_e, &b.router_table_e }, &pu, @sizeOf(ExpertsBatchPush), 0);
         }
         if (!swiglu_q8) {
             const sg = SwigluPush{ .N = T * n_used * ef };
@@ -9469,7 +9821,7 @@ pub const ForwardCuda = struct {
             cmd.dispatch(dpipe, .{ ceilDiv(d.n_embd, 64), max_tiles_d, 1 }, .{ 256, 1, 1 }, &.{ &wde.gpu_buffer, &b.swiglu_e, &b.padded_order, &b.tile_expert, &b.down_e }, &pd, @sizeOf(GroupedTCDownPush), 0);
         } else {
             const pd = ExpertsBatchPush{ .M = d.n_embd, .K = ef, .slice = down_slice, .x_stride = ef, .n_used = n_used, .base = 0, .routing_stride = rt_stride, .x_tok_stride = n_used * ef, .y_tok_stride = n_used * d.n_embd };
-            cmd.dispatch(down_pipe, .{ n_used * d.n_embd, T, 1 }, .{ 64, 1, 1 }, &.{ &wde.gpu_buffer, &b.swiglu_e, &b.down_e, &b.router_table_e }, &pd, @sizeOf(ExpertsBatchPush), 0);
+            cmd.dispatch(down_pipe.?, .{ n_used * d.n_embd, T, 1 }, .{ 64, 1, 1 }, &.{ &wde.gpu_buffer, &b.swiglu_e, &b.down_e, &b.router_table_e }, &pd, @sizeOf(ExpertsBatchPush), 0);
         }
         // Weighted combine of each token's n_used routed-down slices → hidden +=.
         if (!routed_in_shared) {
@@ -11757,11 +12109,12 @@ pub const ForwardCuda = struct {
         var t: qwen4_cuda.SlotRows = .{};
         var seen: u32 = 0;
         for (rows, 0..) |row, r| {
-            // Only a slot's first row may be taken: a later row on the slot
-            // attends over the keys of the rows before it, which the one-row
-            // path writes after this launch.
+            // A later row on a slot attends over the keys of the rows before
+            // it. With the front-end done for all rows they are there, or are
+            // stored below for all rows first; else the one-row path writes
+            // them after this launch.
             const bit = @as(u32, 1) << @intCast(row.slot);
-            const first = seen & bit == 0;
+            const first = front_done or seen & bit == 0;
             seen |= bit;
             if (!first or !st.qsaRowSelects(L, row.pos)) continue;
             t.add(@intCast(r), row.slot, row.pos);
@@ -11807,9 +12160,8 @@ pub const ForwardCuda = struct {
     /// (attention_split_dense_rows, attention_split_combine_dense_rows) for
     /// rows of attn_split_min_keys keys or more, each split as decode splits
     /// it, and naive_attention_rows for the others. The front-end must have
-    /// run for every row (q4RowsFrontend). Returns the rows it took: each
-    /// slot's first row (a later row on the slot would read keys the one-row
-    /// path writes after these launches).
+    /// run for every row (q4RowsFrontend), so a slot's later row finds the
+    /// keys of the rows before it. Returns the rows it took.
     fn q4RowsDense(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, b: *BatchScratch, taken_before: u32, gate: ?*const CudaBuffer) u32 {
         const d = self.d;
         const s = self.q4_slots.?;
@@ -11824,12 +12176,8 @@ pub const ForwardCuda = struct {
         var naive: qwen4_cuda.SlotRows = .{};
         var stride: u32 = 0;
         var most: u32 = 0;
-        var seen: u32 = 0;
         for (rows, 0..) |row, r| {
-            const bit = @as(u32, 1) << @intCast(row.slot);
-            const first = seen & bit == 0;
-            seen |= bit;
-            if (!first or taken_before & (@as(u32, 1) << @intCast(r)) != 0) continue;
+            if (taken_before & (@as(u32, 1) << @intCast(r)) != 0) continue;
             const keys = row.pos + 1;
             if (indexed and keys > st.qsa.?.firstSparse()) continue;
             all.add(@intCast(r), row.slot, row.pos);
@@ -13881,7 +14229,10 @@ pub const ForwardCuda = struct {
         const V = self.d.vocab;
         var rp = LmQ4SampleRowsPush{ .V = V, .K = self.d.n_embd, .T = T, .cap = lmq4_sample_cap };
         for (samplers, 0..) |sampler, r| if (sampler) |s| {
-            const ranks = s.nextListRanks();
+            // The slot's rows before this one are drawn first.
+            var ahead: u32 = 0;
+            for (samplers[0..r]) |other| ahead += @intFromBool(other == s);
+            const ranks = s.listRanksAfter(ahead);
             // A rank of 0 would read as a greedy row; listRanks never gives one.
             rp.k[r] = @max(ranks.k, 1);
             rp.anchor[r] = ranks.anchor;

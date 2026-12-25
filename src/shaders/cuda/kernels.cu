@@ -25621,15 +25621,16 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_ple_conv_par(const float
     }
 }
 
-// Qwen4's slot rows: qwen4_ple_conv for one token of each of several rows of a
-// decode pass (pc.T is 1), each on its own slot's history, state_stride floats
-// apart. grid = (ceil(hc*n/256), entries); entry i is pass row row[i]. The
-// slots must differ.
+// Qwen4's slot rows: qwen4_ple_conv for the rows of a decode pass, each slot's
+// on its own history, state_stride floats apart. grid = (ceil(hc*n/256),
+// entries); entry i is slot slot[i], whose pos[i] consecutive tokens are the
+// pass's rows from row[i] on. The slots must differ.
 struct Qwen4PleRowsPush { Qwen4PlePush pc; unsigned state_stride; ZincSlotRows t; };
 extern "C" __global__ void qwen4_ple_conv_rows(const float* normed, const float* value, const float* gate,
                                                const unsigned short* w, float* state, float* res, Qwen4PleRowsPush pc) {
     const unsigned r = pc.t.row[blockIdx.y];
     const size_t width = (size_t)pc.pc.hc * pc.pc.n;
+    pc.pc.T = pc.t.pos[blockIdx.y];
     zinc_qwen4_ple_conv(normed + r * width, value + (size_t)r * pc.pc.n, gate + (size_t)r * pc.pc.hc, w,
                         state + (size_t)pc.t.slot[blockIdx.y] * pc.state_stride, res + r * width, pc.pc);
 }
@@ -25672,33 +25673,49 @@ extern "C" __global__ void qwen4_ple_rewind(const float* old, const float* norme
 // output pairs. A draft has one token, so a single block used to walk all
 // of them; the loads go out several at a time now (unrolled, restrict) and
 // parts spread the writes.
+// The block's part of one token: `e` is its embedding, `ht` the row h_t and
+// `o` its hc output rows.
+__device__ __forceinline__ void zinc_qwen4_mtp_input(const float* __restrict__ e, const float* __restrict__ ht, const float* __restrict__ we,
+                                                     const float* __restrict__ wh, float* __restrict__ o, const unsigned n, const unsigned hc, const float eps) {
+    const unsigned hn = hc * n;
+    float se = 0.0f, sh = 0.0f;
+#pragma unroll 8
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) se += e[i] * e[i];
+#pragma unroll 8
+    for (unsigned i = threadIdx.x; i < hn; i += blockDim.x) sh += ht[i] * ht[i];
+    se = zinc_block_reduce_sum_all(se);
+    sh = zinc_block_reduce_sum_all(sh);
+    const float re = rsqrtf(se / (float)n + eps);
+    const float rh = rsqrtf(sh / (float)hn + eps);
+    const unsigned share = (hn + gridDim.y - 1u) / gridDim.y;
+    const unsigned end = min(hn, (blockIdx.y + 1u) * share);
+#pragma unroll 4
+    for (unsigned i = blockIdx.y * share + threadIdx.x; i < end; i += blockDim.x) {
+        const unsigned s = i / n, j = i - s * n;
+        float* row = o + (size_t)s * 2u * n;
+        row[j] = we[j] * (e[j] * re);
+        row[n + j] = wh[i] * (ht[i] * rh);
+    }
+}
 struct Qwen4MtpInPush { unsigned n, hc, h0_row, h_row; float eps; };
 extern "C" __global__ void qwen4_mtp_input(const float* __restrict__ emb, const float* __restrict__ h0, const float* __restrict__ h,
                                            const float* __restrict__ we, const float* __restrict__ wh,
                                            float* __restrict__ out, Qwen4MtpInPush pc) {
     const unsigned t = blockIdx.x;
-    const unsigned hn = pc.hc * pc.n;
-    const float* e = emb + (size_t)t * pc.n;
-    const float* ht = t == 0 ? h0 + (size_t)pc.h0_row * hn : h + (size_t)(pc.h_row + t - 1u) * hn;
-    float se = 0.0f, sh = 0.0f;
-#pragma unroll 8
-    for (unsigned i = threadIdx.x; i < pc.n; i += blockDim.x) se += e[i] * e[i];
-#pragma unroll 8
-    for (unsigned i = threadIdx.x; i < hn; i += blockDim.x) sh += ht[i] * ht[i];
-    se = zinc_block_reduce_sum_all(se);
-    sh = zinc_block_reduce_sum_all(sh);
-    const float re = rsqrtf(se / (float)pc.n + pc.eps);
-    const float rh = rsqrtf(sh / (float)hn + pc.eps);
-    float* o = out + (size_t)t * hn * 2u;
-    const unsigned share = (hn + gridDim.y - 1u) / gridDim.y;
-    const unsigned end = min(hn, (blockIdx.y + 1u) * share);
-#pragma unroll 4
-    for (unsigned i = blockIdx.y * share + threadIdx.x; i < end; i += blockDim.x) {
-        const unsigned s = i / pc.n, j = i - s * pc.n;
-        float* row = o + (size_t)s * 2u * pc.n;
-        row[j] = we[j] * (e[j] * re);
-        row[pc.n + j] = wh[i] * (ht[i] * rh);
-    }
+    const size_t hn = (size_t)pc.hc * pc.n;
+    zinc_qwen4_mtp_input(emb + (size_t)t * pc.n, t == 0 ? h0 + pc.h0_row * hn : h + (pc.h_row + t - 1u) * hn, we, wh, out + t * hn * 2u, pc.n, pc.hc, pc.eps);
+}
+
+// The same for tokens of several request slots: entry i's embedding and output
+// are row row[i], and the row before the token is row pos[i] of the `cap` rows
+// that slot slot[i] has in `rows` (qwen4_slot_keep_rows). grid = (entries,
+// parts), block = 256.
+struct Qwen4MtpInRowsPush { unsigned n, hc, cap; float eps; ZincSlotRows t; };
+extern "C" __global__ void qwen4_mtp_input_rows(const float* __restrict__ emb, const float* __restrict__ rows, const float* __restrict__ we,
+                                                const float* __restrict__ wh, float* __restrict__ out, Qwen4MtpInRowsPush pc) {
+    const unsigned i = blockIdx.x, t = pc.t.row[i];
+    const size_t hn = (size_t)pc.hc * pc.n;
+    zinc_qwen4_mtp_input(emb + (size_t)t * pc.n, rows + ((size_t)pc.t.slot[i] * pc.cap + pc.t.pos[i]) * hn, we, wh, out + t * hn * 2u, pc.n, pc.hc, pc.eps);
 }
 
 // ---- Qwen4 QSA indexer ------------------------------------------------------

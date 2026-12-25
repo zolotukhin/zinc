@@ -108,10 +108,11 @@ pub const Sampler = struct {
         return self.params.temperature > min_temperature;
     }
 
-    /// The ranks the GPU lists for the next token (listRanks): one more
-    /// token may be seen before it is drawn.
-    pub fn nextListRanks(self: *const Sampler) ListRanks {
-        return listRanks(self.params, self.seen_count +| 1);
+    /// The ranks the GPU lists (listRanks) for the token drawn after `ahead`
+    /// others whose lists are already recorded. One more token may be seen
+    /// before those are drawn.
+    pub fn listRanksAfter(self: *const Sampler, ahead: u32) ListRanks {
+        return listRanks(self.params, self.seen_count +| 1 +| ahead);
     }
 
     pub fn init(allocator: std.mem.Allocator, vocab: u32, params: Params, seed: u64) !Sampler {

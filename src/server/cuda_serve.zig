@@ -28,7 +28,8 @@
 //!   * Each sequence's tokens depend only on its own slot KV + position (proven
 //!     isolated in increment 1), so the nondeterministic admit/interleave ORDER
 //!     across handler threads cannot change any sequence's output. Drafting
-//!     (`draftSlot`) emits only what the verifier would have, so it cannot either.
+//!     (`draftSlot`, `draftSlots`) emits only what the verifier would have, so
+//!     it cannot either.
 
 const std = @import("std");
 const host_io = @import("host_io");
@@ -117,7 +118,7 @@ pub const Forward = union(enum) {
         }
         try self.checkExecution();
     }
-    /// Whether several request slots may draft here: Qwen4's do, one at a time.
+    /// Whether several request slots may draft here: Qwen4's do (slotDrafting).
     fn slotsMayDraft(self: Forward) bool {
         return switch (self) {
             .qwen => |q| q.q4_slots != null,
@@ -574,8 +575,8 @@ pub const ServeEngine = struct {
     }
 
     /// The Qwen4 forward when its several request slots draft: a request does
-    /// while it is the only one that decodes (`draftSlot`). Null on a server
-    /// with one slot, whose requests take `runMtpRequest`.
+    /// while it decodes alone (`draftSlot`) or with one other (`draftSlots`).
+    /// Null on a server with one slot, whose requests take `runMtpRequest`.
     fn slotDrafting(self: *const ServeEngine) ?*forwardcuda.ForwardCuda {
         if (self.sched.slots.len == 1 or !self.mtp_capability.supports_mtp) return null;
         return switch (self.fwd) {
@@ -644,6 +645,66 @@ pub const ServeEngine = struct {
         return req.generated_tokens.items[req.generated_tokens.items.len - 1] == eot;
     }
 
+    /// Append to the request of each live row what a pass decoded for it, and
+    /// publish that: `tokens[r]` for slot `slots[r]`. One lock and one
+    /// broadcast do it for all rows, record the pass's decode time (null
+    /// without a timer) and read the cancel flags. A request ends at its end
+    /// token or its budget and drops what the pass decoded past that. It, or a
+    /// cancelled one, frees its slot and clears its `live`.
+    fn publishRows(self: *ServeEngine, slots: []const u32, live: []bool, tokens: []const []const u32, elapsed: ?u64) void {
+        var count: [slot_pipeline.max_rows]usize = @splat(0);
+        var ended: [slot_pipeline.max_rows]bool = @splat(false);
+        var rows: u64 = 0;
+        var appended: u64 = 0;
+        for (slots, live, tokens, 0..) |slot, *alive, row, r| {
+            if (!alive.*) continue;
+            const req = &self.sched.slots[slot].?;
+            for (row) |tok| {
+                req.appendToken(tok) catch {
+                    self.failSlot(slot);
+                    alive.* = false;
+                    break;
+                };
+                count[r] += 1;
+                ended[r] = self.requestEnded(req);
+                if (ended[r]) break;
+            }
+            if (!alive.*) continue;
+            rows += 1;
+            appended += count[r];
+        }
+        self.mutex.lock();
+        for (slots, live, tokens, 0..) |slot, alive, row, r| {
+            if (!alive) continue;
+            const req = &self.sched.slots[slot].?;
+            const chan = self.registry.get(req.id) orelse {
+                ended[r] = true;
+                continue;
+            };
+            chan.tokens.appendSlice(self.allocator, row[0..count[r]]) catch {
+                chan.failed = true;
+            };
+            if (elapsed) |ns| if (ns != 0) {
+                chan.decode_tokens += count[r];
+                chan.decode_wall_ns += ns;
+            };
+            if (chan.cancelled) ended[r] = true;
+        }
+        self.mutex.unlock();
+        self.cond.broadcast();
+        if (elapsed) |ns| {
+            _ = self.decode_wall_ns.fetchAdd(ns, .monotonic);
+            _ = self.decode_tokens.fetchAdd(appended, .monotonic);
+            _ = self.decode_steps.fetchAdd(1, .monotonic);
+            if (rows > self.peak_batch.load(.monotonic)) self.peak_batch.store(rows, .monotonic);
+        }
+        for (slots, live, 0..) |slot, *alive, r| {
+            if (!alive.* or !ended[r]) continue;
+            self.finishSlot(slot);
+            alive.* = false;
+        }
+    }
+
     /// slot_pipeline's device: the Qwen4 forward's slot passes.
     const SlotPassDevice = struct {
         q: *forwardcuda.ForwardCuda,
@@ -696,59 +757,15 @@ pub const ServeEngine = struct {
         }
 
         pub fn publish(self: *SlotPassHost, slots: []const u32, live: []bool, out: []const u32) void {
-            const e = self.engine;
-            var elapsed: u64 = 0;
+            var elapsed: ?u64 = null;
             if (self.timer.*) |*tm| {
                 const now = tm.read();
                 elapsed = now -| self.last_ns;
                 self.last_ns = now;
             }
-            var appended: u64 = 0;
-            for (slots, live, out) |slot, *alive, tok| {
-                if (!alive.*) continue;
-                const req = &e.sched.slots[slot].?;
-                req.appendToken(tok) catch {
-                    e.failSlot(slot);
-                    alive.* = false;
-                    continue;
-                };
-                appended += 1;
-            }
-            // One lock and one broadcast publish every row's token, record
-            // its decode time and read its cancel flag.
-            var cancelled: [slot_pipeline.max_rows]bool = @splat(false);
-            e.mutex.lock();
-            for (slots, live, out, 0..) |slot, alive, tok, r| {
-                if (!alive) continue;
-                const req = &e.sched.slots[slot].?;
-                const chan = e.registry.get(req.id) orelse {
-                    cancelled[r] = true;
-                    continue;
-                };
-                chan.tokens.append(e.allocator, tok) catch {
-                    chan.failed = true;
-                };
-                if (elapsed != 0) {
-                    chan.decode_tokens += 1;
-                    chan.decode_wall_ns += elapsed;
-                }
-                cancelled[r] = chan.cancelled;
-            }
-            e.mutex.unlock();
-            e.cond.broadcast();
-            if (self.timer.* != null) {
-                _ = e.decode_wall_ns.fetchAdd(elapsed, .monotonic);
-                _ = e.decode_tokens.fetchAdd(appended, .monotonic);
-                _ = e.decode_steps.fetchAdd(1, .monotonic);
-                if (appended > e.peak_batch.load(.monotonic)) e.peak_batch.store(appended, .monotonic);
-            }
-            for (slots, live, 0..) |slot, *alive, r| {
-                if (!alive.*) continue;
-                if (cancelled[r] or e.requestEnded(&e.sched.slots[slot].?)) {
-                    e.finishSlot(slot);
-                    alive.* = false;
-                }
-            }
+            var rows: [slot_pipeline.max_rows][]const u32 = undefined;
+            for (rows[0..out.len], 0..) |*row, r| row.* = out[r..][0..1];
+            self.engine.publishRows(slots, live, rows[0..out.len], elapsed);
         }
 
         pub fn fail(self: *SlotPassHost, slots: []const u32, live: []bool, err: anyerror) void {
@@ -825,6 +842,51 @@ pub const ServeEngine = struct {
             return true;
         };
         if (!more) self.finishSlot(slot_id);
+        return true;
+    }
+
+    /// One cycle for the requests in `slots`, all that decode: a token for
+    /// each, and a second one for each whose draft proves right. The worker
+    /// looks for new requests between cycles.
+    /// @returns False when none of them can draft: they take ordinary passes.
+    fn draftSlots(self: *ServeEngine, slots: []const u32, timer_opt: *?host_io.Timer) bool {
+        const Qwen4 = forwardcuda.ForwardCuda;
+        const q = self.slotDrafting() orelse return false;
+        const n = slots.len;
+        if (n < 2 or n > Qwen4.slot_draft_requests) return false;
+        var requests: [Qwen4.slot_draft_requests]Qwen4.SlotDraftRequest = undefined;
+        for (slots, requests[0..n]) |slot, *r| {
+            const req = &self.sched.slots[slot].?;
+            const output = req.generated_tokens.items;
+            const wants = if (self.slot_mtp[slot]) |mtp| mtp.enabled else false;
+            // A draft is of use when the reply has room for two more tokens.
+            r.* = .{ .slot = slot, .prompt_len = @intCast(req.prompt_tokens.len), .output = output, .draft = wants and output.len + 2 <= self.mtpLimits(q, slot).outputTokens() };
+        }
+        if (!q.slotDraftOk(requests[0..n])) return false;
+        const t0 = if (timer_opt.*) |*tm| tm.read() else 0;
+        var decoded: [Qwen4.slot_draft_requests]Qwen4.SlotDraftTokens = undefined;
+        q.slotDraftCycle(requests[0..n], decoded[0..n]) catch |err| {
+            log.err("MTP decoding failed for {d} active request(s): {s}", .{ n, @errorName(err) });
+            for (slots) |slot| {
+                if (self.slot_mtp[slot]) |*mtp| if (mtp.enabled) {
+                    mtp.fallback_reason = "MTP decoding failed after generation began.";
+                };
+                self.failSlot(slot);
+            }
+            return true;
+        };
+        var live: [Qwen4.slot_draft_requests]bool = @splat(true);
+        var rows: [Qwen4.slot_draft_requests][]const u32 = undefined;
+        for (slots, decoded[0..n], rows[0..n]) |slot, *d, *row| {
+            row.* = d.tokens[0..d.n];
+            if (!d.drafted) continue;
+            const mtp = &self.slot_mtp[slot].?;
+            mtp.used = true;
+            mtp.cycles += 1;
+            mtp.drafted += 1;
+            mtp.accepted += d.n - 1;
+        }
+        self.publishRows(slots, live[0..n], rows[0..n], if (timer_opt.*) |*tm| tm.read() - t0 else null);
         return true;
     }
 
@@ -1118,8 +1180,10 @@ pub const ServeEngine = struct {
                 dec_buf[ndec] = slot_id;
                 ndec += 1;
             }
-            // A request that decodes alone drafts, a cycle a turn.
+            // A request that decodes alone drafts, and so do two together, a
+            // cycle a turn.
             if (ndec == 1 and self.draftSlot(dec_buf[0], &timer_opt)) continue;
+            if (self.draftSlots(dec_buf[0..ndec], &timer_opt)) continue;
             if (ndec > 0) if (fwd.slotPipeline(ndec)) |q| {
                 // Qwen4 slot rows: overlap the passes until the batch changes
                 // (slot_pipeline.zig). ZINC_SLOT_PIPELINE=0 takes the

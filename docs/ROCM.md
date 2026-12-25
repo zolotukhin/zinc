@@ -333,15 +333,17 @@ download is 34.9 GB.
   context and cache format, bit for bit. A request that asks for a
   temperature samples with its own sampler and seed (see Sampling), so a
   seeded reply does not depend on which requests share its passes. The
-  slots draft only in builds after 0.5.1, and there only while a single
-  request decodes: it drafts as it would on a one-slot server and keeps
-  drafting until another request starts decoding beside it, then again once
-  it is alone. Requests that decode together share passes without drafts.
+  slots draft only in builds after 0.5.1, and there only while one or two
+  requests decode. One drafts as it would on a one-slot server. Two decode
+  in one pass that holds each one's last token and a draft of the next.
+  Three or more share passes without drafts.
   On the R9700, a request alone on a 4-slot server decodes at 232 tok/s
-  greedy (400-token replies) instead of about 154, and every reply is the
+  greedy (400-token replies) instead of about 154, and two together at 353
+  in all instead of 270. Every reply is the
   same with and without drafts, whichever requests come and go. The draft
   head reads each prompt too, which adds 1 to 2% to its time.
-  `ZINC_SLOT_MTP=0` turns this off. A shared pass writes what its tokens
+  `ZINC_SLOT_MTP_REQUESTS=1` leaves drafting to a request on its own, and
+  `ZINC_SLOT_MTP=0` turns it off. A shared pass writes what its tokens
   change in each slot's recurrent state, 25 KB a layer, and stores the whole
   2 MB state only every sixth pass. `ZINC_SLOT_RINGS=0` stores it every pass:
   the same replies, 2 to 4% slower. Each slot keeps its own prompt

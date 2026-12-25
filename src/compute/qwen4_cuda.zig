@@ -281,6 +281,7 @@ const Pipes = struct {
     keep_rows: CudaPipeline,
     ple_rewind: CudaPipeline,
     mtp_input: CudaPipeline,
+    mtp_input_rows: CudaPipeline,
     bf16_to_f32: CudaPipeline,
     hc_up_mix: CudaPipeline,
     /// hc_up_mix over 2..8 tokens per block (bit-identical).
@@ -765,6 +766,7 @@ pub const State = struct {
             .keep_rows = try guard.createPipeline(src, "qwen4_slot_keep_rows"),
             .ple_rewind = try guard.createPipeline(src, "qwen4_ple_rewind"),
             .mtp_input = try guard.createPipeline(src, "qwen4_mtp_input"),
+            .mtp_input_rows = try guard.createPipeline(src, "qwen4_mtp_input_rows"),
             .bf16_to_f32 = try guard.createPipeline(src, "bf16_to_f32"),
             .hc_up_mix = try guard.createPipeline(src, "qwen4_hc_up_mix"),
             .hc_up_mix_tok = blk: {
@@ -1403,6 +1405,13 @@ pub const State = struct {
         const qsa = if (self.qsa) |*q| q else return false;
         if (qsa.layers[L] == null or pos + 1 <= qsa.firstSparse()) return false;
         return qsa.splitSlices(1, (pos + 1) / qsa.kpool) == null;
+    }
+
+    /// Whether the indexer selects keys for a token at `pos` (in the layers
+    /// that have one).
+    pub fn qsaSelects(self: *const State, pos: u32) bool {
+        const qsa = if (self.qsa) |*q| q else return false;
+        return pos + 1 > qsa.firstSparse();
     }
 
     /// Whether layer `L` has QSA's indexer (its decode token stores a key).
@@ -2403,6 +2412,15 @@ pub const State = struct {
         cmd.dispatch(&self.pipes.mtp_input, .{ T, parts, 1 }, .{ 256, 1, 1 }, &.{ emb, h0, h, enorm, hnorm, out }, &push, @sizeOf(MtpInPush), 0);
     }
 
+    /// mtpInputDispatch for the tokens of a pass over several request slots:
+    /// entry i of `t` is row t.row[i] of `emb` and `out`, and the residual row
+    /// before that token is row t.pos[i] of the `cap` rows of slot t.slot[i]
+    /// in `rows`.
+    pub fn mtpInputRowsDispatch(self: *const State, cmd: *command.CudaCommand, emb: *const CudaBuffer, rows: *const CudaBuffer, cap: u32, enorm: *const CudaBuffer, hnorm: *const CudaBuffer, out: *const CudaBuffer, t: *const SlotRows) void {
+        const push = MtpInRowsPush{ .n = self.n, .hc = self.layout.hc, .cap = cap, .eps = self.eps, .t = t.* };
+        cmd.dispatch(&self.pipes.mtp_input_rows, .{ t.n, 8, 1 }, .{ 256, 1, 1 }, &.{ emb, rows, enorm, hnorm, out }, &push, @sizeOf(MtpInRowsPush), 0);
+    }
+
     /// Values of the PLE convolution history, or zero without PLE.
     pub fn pleStateLen(self: *const State) u32 {
         return if (self.ple) |p| p.conv_state_len else 0;
@@ -2425,8 +2443,14 @@ pub const State = struct {
     /// history `snapshot` from before it.
     pub fn pleRewind(self: *const State, cmd: *command.CudaCommand, sc: *const Scratch, snapshot: *const CudaBuffer, kept: u32) void {
         const p = if (self.ple) |*p| p else return;
+        self.pleRewindRows(cmd, &sc.ple_normed, snapshot, &p.conv_state, kept);
+    }
+
+    /// pleRewind for one slot of a pass of several: `normed` starts at the
+    /// slot's first row there, and `state` is its history.
+    pub fn pleRewindRows(self: *const State, cmd: *command.CudaCommand, normed: *const CudaBuffer, snapshot: *const CudaBuffer, state: *const CudaBuffer, kept: u32) void {
         const push = PlePush{ .n = self.n, .hc = self.layout.hc, .T = kept, .kern = self.layout.ple_conv, .dil = self.layout.ngram, .eps = self.eps };
-        cmd.dispatch(&self.pipes.ple_rewind, .{ ceilDiv(self.layout.hc * self.n, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ snapshot, &sc.ple_normed, &p.conv_state }, &push, @sizeOf(PlePush), 0);
+        cmd.dispatch(&self.pipes.ple_rewind, .{ ceilDiv(self.layout.hc * self.n, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ snapshot, normed, state }, &push, @sizeOf(PlePush), 0);
     }
 
     /// True when layer `L` adds the PLE embedding before its token mixer.
@@ -2472,10 +2496,11 @@ pub const State = struct {
         cmd.dispatch(&self.pipes.ple_conv, .{ ceilDiv(hn, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ normed, value, gate, &p.conv_w.gpu_buffer, &p.conv_state, res }, &push, @sizeOf(PlePush), 0);
     }
 
-    /// pleConvDispatch for one token of each entry of `t`, rows of one Qwen4
-    /// multi-slot decode pass, in one launch: entry i reads and writes row
-    /// t.row[i] of the scratch and steps its slot's history in `state` (all
-    /// slots' histories, `state_stride` floats apart). The slots must differ.
+    /// pleConvDispatch for the rows of one Qwen4 multi-slot decode pass, in
+    /// one launch: entry i of `t` is a slot whose t.pos[i] consecutive tokens
+    /// are the rows from t.row[i] on. It reads and writes them in the scratch
+    /// and steps its slot's history in `state` (all slots' histories,
+    /// `state_stride` floats apart). The slots must differ.
     pub fn pleConvRowsDispatch(self: *const State, cmd: *command.CudaCommand, sc: *const Scratch, t: *const SlotRows, state: *const CudaBuffer, state_stride: u32) void {
         const p = if (self.ple) |*p| p else return;
         const hn = self.layout.hc * self.n;
@@ -2519,6 +2544,7 @@ const DeviceMaker = struct {
 };
 
 const MtpInPush = extern struct { n: u32, hc: u32, h0_row: u32, h_row: u32, eps: f32 };
+const MtpInRowsPush = extern struct { n: u32, hc: u32, cap: u32, eps: f32, t: SlotRows };
 
 const MixerTensors = struct { norm: *const LoadedTensor, down: *const LoadedTensor, up: *const LoadedTensor };
 

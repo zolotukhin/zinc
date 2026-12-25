@@ -96,10 +96,21 @@ test('a batched run must show a batched pass and the others none', () => {
   expect(() => checkPasses('serial', [], 'serial')).toThrow('no row hashes');
   expect(() => checkPasses('batched', [], 'batched')).toThrow('no row hashes');
   const verify = parseHashes([line(1, 1, 2, 1, a, a), line(2, 1, 2, 1, a, a)].join('\n'));
-  const mixed = [...single, ...pair, ...verify];
+  // Two requests of which one drafts, then both.
+  const drafts = parseHashes(
+    [
+      ...[line(1, 0, 3, 1, a, a), line(2, 0, 3, 1, a, a), line(1, 1, 3, 1, a, a)],
+      ...[0, 1].flatMap((slot) => [line(3, slot, 4, 1, a, a), line(4, slot, 4, 1, a, a)]),
+    ].join('\n'),
+  );
+  const mixed = [...single, ...pair, ...verify, ...drafts];
   expect(() => checkPasses('drafting', mixed, 'drafting')).not.toThrow();
-  expect(() => checkPasses('drafting', [...single, ...verify], 'drafting')).toThrow('0 passes of');
-  expect(() => checkPasses('drafting', [...single, ...pair], 'drafting')).toThrow('0 verifies');
+  expect(() => checkPasses('drafting', [...pair, ...verify], 'drafting')).toThrow(
+    '1 verifies and 0',
+  );
+  expect(() => checkPasses('drafting', [...pair, ...drafts], 'drafting')).toThrow(
+    '0 verifies and 2',
+  );
   expect(() => checkPasses('drafting', single, 'drafting')).toThrow('batched pass');
 });
 
