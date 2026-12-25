@@ -827,7 +827,7 @@ __device__ __forceinline__ void draft_attention(const u8* __restrict__ queries, 
                                                 DraftAttentionPush pc) {
     __shared__ unsigned stage[2][2048];
     const unsigned tid = threadIdx.x, lane = tid & 31u, half = lane >> 4, j = lane & 15u, wave = tid >> 5, text = blockIdx.x, kv_head = blockIdx.y / kDraftParts, part = blockIdx.y % kDraftParts;
-    const unsigned pos = uniform(places[text * 16u].pos), slot = uniform(places[text * 16u].unused);
+    const unsigned pos = uniform(places[text * 16u].pos), slot = uniform(places[text * 16u].slot);
     const unsigned from = pos > pc.window ? pos - pc.window : 0u, old = pos == 0u ? 0u : ((pos - 1u) >> 4) - (from >> 4) + 1u, count = old + 1u;
     const u8* kept = cache + (((size_t)pc.layer * pc.slots + slot) * kDraftKv + kv_head) * pc.head_blocks * 8192u;
     const u8* mine = own + ((size_t)text * kDraftKv + kv_head) * 8192u;
@@ -1023,17 +1023,18 @@ __device__ __forceinline__ void draft_top(const float2* best, float2* top, unsig
 // What the host grows a tree of drafts from: for each of a block's 15 open positions the 16 candidates, and each one's score
 // after each candidate of the position before (after the last token, for the first). grid = rows, 256 threads.
 struct Proposal { unsigned tokens[15][16]; float scores[15][16][16]; };
-__device__ __forceinline__ void draft_pairs(const float2* top, const unsigned* tokens, const float* hidden, const unsigned short* before, const unsigned short* after, Proposal* out) {
+__device__ __forceinline__ void draft_pairs(const float2* top, const unsigned* tokens, const float* hidden, const unsigned short* before, const unsigned short* after, Proposal* out,
+                                            unsigned rank) {
     const unsigned row = blockIdx.x, at = row & 15u, p = threadIdx.x >> 4, c = threadIdx.x & 15u;
     if (at == 0u) return;
     const float2 mine = top[(size_t)row * 16u + c];
     const unsigned token = __float_as_uint(mine.y), last = at == 1u ? tokens[row - 1u] : __float_as_uint(top[(size_t)(row - 1u) * 16u + p].y);
-    const uint4* a = (const uint4*)(before + (size_t)last * 256u);
-    const uint4* b = (const uint4*)(after + (size_t)token * 256u);
-    const float4* h = (const float4*)(hidden + (size_t)row * 256u);
+    const uint4* a = (const uint4*)(before + (size_t)last * rank);
+    const uint4* b = (const uint4*)(after + (size_t)token * rank);
+    const float4* h = (const float4*)(hidden + (size_t)row * rank);
     float score = mine.x;
     #pragma unroll 4
-    for (unsigned k = 0; k < 32u; ++k) {
+    for (unsigned k = 0; k < rank / 8u; ++k) {
         const uint4 x = a[k], y = b[k];
         const float4 h0 = h[k * 2u], h1 = h[k * 2u + 1u];
         const float hs[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
@@ -1051,18 +1052,20 @@ __device__ __forceinline__ void draft_pairs(const float2* top, const unsigned* t
 // ---- weights ---------------------------------------------------------------------------------------------------------------
 
 // How many of a 4-bit matrix's superblocks a panel cannot hold: their blocks have scales or minimums of their own, or the
-// zero point is not an F16 number (an error of the file's product moves it by up to a fifth of the last place).
+// zero point is not an F16 number (an error of the file's product moves it by up to a fifth of the last place). With
+// pc.rounded any zero point will do: the drafter's, which nothing depends on.
 // grid = superblocks / 4096, 256 threads.
-__device__ __forceinline__ void check(const u8* a, unsigned* bad, unsigned superblocks) {
+struct CheckPush { unsigned superblocks, rounded; };
+__device__ __forceinline__ void check(const u8* a, unsigned* bad, CheckPush pc) {
     unsigned odd = 0u;
     for (unsigned k = 0; k < 16u; ++k) {
         const unsigned at = blockIdx.x * 4096u + k * 256u + threadIdx.x;
-        if (at >= superblocks) break;
+        if (at >= pc.superblocks) break;
         const uint4 top = *(const uint4*)(a + (size_t)at * 144u);
         const unsigned m = top.z & 63u; // six bits a block; for blocks 4..7 in the top bits of the first four and in top.w
         const bool same = top.y == 0x01010101u && top.z == (m | (m >> 4) << 6) * 0x01010101u && top.w == (1u | (m & 15u) << 4) * 0x01010101u;
         const float z = zero_point(top);
-        if (!same || !(fabsf(z - half_to_float(float_to_half(z))) <= fabsf(z) * 0x1p-12f)) ++odd;
+        if (!same || (pc.rounded == 0u && !(fabsf(z - half_to_float(float_to_half(z))) <= fabsf(z) * 0x1p-12f))) ++odd;
     }
     if (odd != 0u) atomicAdd(bad, odd);
 }
@@ -1098,8 +1101,8 @@ __device__ __forceinline__ void quantize(const unsigned short* a, u8* out, unsig
     const unsigned short* from = a + ((size_t)blockIdx.x * 16u + j) * groups * 256u + g * 256u + group_column(k);
     float v[16];
     for (unsigned i = 0; i < 16; ++i) v[i] = __uint_as_float((unsigned)from[(i & 7u) + (i >> 3) * 16u] << 16);
-    float low = v[0], high = v[0];
-    for (unsigned i = 1; i < 16; ++i) { low = fminf(low, v[i]); high = fmaxf(high, v[i]); }
+    float low = 0.0f, high = 0.0f; // zero stays within the range, so the zero point fits F16
+    for (unsigned i = 0; i < 16; ++i) { low = fminf(low, v[i]); high = fmaxf(high, v[i]); }
     high = half_max(high);
     low = -half_max(-low);
     const unsigned scale = float_to_half(fmaxf((high - low) / 15.0f, 0x1p-24f)), zero = float_to_half(low / half_to_float(scale));
@@ -1154,7 +1157,7 @@ GLIMMER_KERNEL(glimmer_commit, 256, 10)(const unsigned char* records, unsigned c
     glimmer::commit(records, sliding, global, kept, pc);
 }
 GLIMMER_KERNEL(glimmer_best_token, 256, 10)(const float2* best, unsigned* out, unsigned blocks) { glimmer::best_token(best, out, blocks); }
-GLIMMER_KERNEL(glimmer_check, 256, 10)(const unsigned char* a, unsigned* bad, unsigned superblocks) { glimmer::check(a, bad, superblocks); }
+GLIMMER_KERNEL(glimmer_check, 256, 10)(const unsigned char* a, unsigned* bad, glimmer::CheckPush pc) { glimmer::check(a, bad, pc); }
 GLIMMER_KERNEL(glimmer_repack, 128, 10)(const unsigned char* a, const unsigned char* b, unsigned char* out, glimmer::RepackPush pc) { glimmer::repack(a, b, out, pc); }
 GLIMMER_KERNEL(glimmer_quantize, 256, 10)(const unsigned short* a, unsigned char* out, unsigned groups) { glimmer::quantize(a, out, groups); }
 GLIMMER_KERNEL(glimmer_draft_input, 416, 10)(const float* taps, const glimmer::Kept* kept, unsigned char* x, unsigned char* xs, glimmer::GatherPush pc) {
@@ -1170,7 +1173,7 @@ GLIMMER_KERNEL(glimmer_draft_attention, 128, 8)(const unsigned char* queries, co
 GLIMMER_KERNEL(glimmer_draft_finish, 512, 8)(const unsigned char* partials, unsigned char* x, unsigned char* xs, unsigned tiles) { glimmer::draft_finish(partials, x, xs, tiles); }
 GLIMMER_KERNEL(glimmer_draft_top, 512, 10)(const float2* best, float2* top, unsigned entries) { glimmer::draft_top(best, top, entries); }
 GLIMMER_KERNEL(glimmer_draft_pairs, 256, 10)(const float2* top, const unsigned* tokens, const float* hidden, const unsigned short* before, const unsigned short* after,
-    glimmer::Proposal* out) { glimmer::draft_pairs(top, tokens, hidden, before, after, out); }
+    glimmer::Proposal* out, unsigned rank) { glimmer::draft_pairs(top, tokens, hidden, before, after, out, rank); }
 GLIMMER_KERNEL(glimmer_clear, 256, 10)(unsigned char* out, unsigned long long bytes) { glimmer::clear(out, bytes); }
 #undef GLIMMER_KERNEL
 // The shim's own queue copies with it (rocm_direct.h); kernels.cu has the same.
