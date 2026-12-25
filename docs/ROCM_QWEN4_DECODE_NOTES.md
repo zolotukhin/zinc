@@ -71,7 +71,41 @@ prologue.
 A dependent launch costs ~2.6-2.7 µs of wall time. None of these changed it:
 `AMD_OPT_FLUSH`, `HIP_FORCE_DEV_KERNARG`, `ROC_USE_FGS_KERNARG` (worse at 64
 blocks), `DEBUG_CLR_AQL_BARRIER_OPT`, `ROC_SYSTEM_SCOPE_SIGNAL`,
-`AMD_DIRECT_DISPATCH`. Fewer launches is the only lever found.
+`AMD_DIRECT_DISPATCH`. Two things do: fewer launches, and packets of our own.
+
+### Packets of our own (built)
+
+HIP 10.2 gives every packet on gfx12.0 a system-scope acquire fence and keeps
+kernel arguments in host memory. So a launch first waits for a cache
+invalidation, then for reads over PCIe. The launches of decode passes now go
+through an HSA queue that the shim opens itself (`src/rocm/rocm_direct.h`), with
+an agent-scope fence and the arguments in video memory. In a chain of dependent
+launches of 16 workgroups each, a launch then takes 2.35 us instead of 4.28.
+
+| Pass                         | HIP's stream | The shim's queue |       |
+| ---------------------------- | ------------ | ---------------- | ----- |
+| One-token decode             | 141.0 tok/s  | 145.4 tok/s      | +3.1% |
+| MTP cycle at 2 drafts        | 10,672 us    | 10,438 us        | -2.2% |
+| MTP cycle at 3 drafts        | 12,235 us    | 11,957 us        | -2.3% |
+| Eight slots, 400 tokens each | 468 tok/s    | 476 tok/s        | +1.6% |
+
+What it took to be exact:
+
+- **Arguments in cached memory need care.** The L2 may still hold what the
+  argument ring held a lap ago, and an agent-scope fence does not empty it. The
+  first launch of each lap therefore acquires at system scope, behind everything
+  before it.
+- **No two launches may share an L2 line, and those have 256 bytes.** With
+  blocks of 128 bytes, a launch brought its neighbor's half of the line into the
+  L2 before the CPU had written it. `tools/validate_rocm_direct.c` found that
+  within 200,000 launches.
+- Packets without any acquire fence gave wrong replies and saved nothing.
+- Uncached argument memory costs 0.5 us a launch. The packet ring in video
+  memory brought nothing.
+
+`ZINC_DIRECT_LAUNCHES=0` keeps decode on HIP's stream, and
+`ZINC_ROCM_DIRECT=0` never opens the queue. Prompt passes stay on HIP's stream:
+hipBLAS needs it, and their launches are long.
 
 ## Expert down with its loads up front
 

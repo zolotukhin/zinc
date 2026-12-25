@@ -207,6 +207,7 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | Metal infrastructure                    | `src/metal/`, `src/shaders/metal/*.metal`                                            |
 | Shared ROCm/CUDA infrastructure         | `src/cuda/`                                                                          |
 | ROCm C ABI and execution errors         | `src/rocm/rocm_shim.c`, `src/rocm/rocm_lt_*.h`, `src/cuda/command.zig`               |
+| ROCm decode launches on their own queue | `src/rocm/rocm_direct.h`                                                             |
 | Level Zero (Intel) C ABI and kernels    | `src/level_zero/level_zero_shim.c`, `tools/level_zero_kernels.zig`                   |
 | Qwen chunked prefill and prompt reuse   | `src/compute/forward_cuda.zig`                                                       |
 | ROCm Qwen KV storage accounting         | `src/compute/kv_storage.zig`                                                         |
@@ -231,6 +232,7 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | Qwen4 2-7-row persistent multi4 and out projection against main   | `tools/validate_rocm_btok_persistent_rows.c`                                          |
 | Qwen4 verify launch folds against main's launches                 | `tools/validate_rocm_verify_folds.c`                                                  |
 | Qwen4 verify scan replaying a rejection, against main's rollback  | `tools/validate_rocm_ssm_replay.c`                                                    |
+| ROCm launches on the shim's own queue against a CPU model         | `tools/validate_rocm_direct.c`                                                        |
 | Qwen4 Q8 KV kernels against their F32 twins                       | `tools/validate_rocm_q8kv_twins.c`                                                    |
 | ROCm DPP warp sums against main, kernel by kernel                 | `tools/validate_rocm_warp_dpp.c`                                                      |
 | ROCm packed matrix CPU/GPU and verifier row checks                | `tools/validate_rocm_q8_matvec.c`                                                     |
