@@ -1951,7 +1951,7 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
     };
     defer model.deinit();
     if (config.context_length == null)
-        max_ctx = fitLoadedQwen4Context(model.config, max_ctx, host_io.getenv("ZINC_KV_CACHE"), device.freeMemory() -| model.placement.expert_cache_bytes, device.totalMemory());
+        max_ctx = fitLoadedQwen4Context(model.config, max_ctx, host_io.getenv("ZINC_KV_CACHE"), freeBesideQwen4(&model, &device), device.totalMemory());
 
     if (requested_kv == .q8 and !native_memory_estimate.readsQ8(model.config.architecture, device.totalMemory())) {
         log.err("q8 KV currently supports the ROCm Qwen hybrid, Qwen4 and Gemma 4 paths, and Muse Glimmer on a 16 GB card", .{});
@@ -2302,7 +2302,7 @@ const AcceleratorResources = struct {
         // Qwen4's default is fitted here, its weights being resident; `-c`
         // and request slots, which share a fixed budget, are taken as asked.
         if (config.context_length == null and plan.kv == null)
-            plan.context = fitLoadedQwen4Context(model.config, plan.context, kv_cache, device.freeMemory() -| model.placement.expert_cache_bytes, device.totalMemory());
+            plan.context = fitLoadedQwen4Context(model.config, plan.context, kv_cache, freeBesideQwen4(model, device), device.totalMemory());
         const slot_ctx = plan.context;
         self.slot_ctx = slot_ctx;
         // The Q8 cache serves one slot, except Qwen4's. ForwardCuda.initKv and
@@ -2577,6 +2577,13 @@ fn fitDefaultContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes
     };
     if (context != ceiling) log.info("{d} context tokens per slot fit this card's {d} MiB ({d} by default); pass -c to choose", .{ context, device_bytes / (1024 * 1024), ceiling });
     return context;
+}
+
+/// The device memory left for the state of a loaded Qwen4: its expert cache and
+/// its block drafter still take theirs.
+fn freeBesideQwen4(model: *const loader_cuda_mod.Model, device: *const cuda_device_mod.CudaDevice) u64 {
+    const drafter: u64 = if (model.drafter_path != null) native_memory_estimate.qwen4_drafter_bytes else 0;
+    return device.freeMemory() -| model.placement.expert_cache_bytes -| drafter;
 }
 
 /// Qwen4's default context once its weights are resident: `ceiling`, lowered

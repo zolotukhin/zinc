@@ -191,6 +191,7 @@ The Vulkan/Metal route/model-manager layer and native ROCm/CUDA transport have
 | Qwen4 (`qwen4exp`) metadata and PLE | `src/model/qwen4.zig`                                                                                                  |
 | Qwen4 hyper-connections, PLE, QSA   | `src/compute/qwen4_cuda.zig` (state owned by `forward_cuda.zig`)                                                       |
 | Qwen4 layers of 2-8 rows (ROCm)     | `qwen4_rows.cu` (2-4), `qwen4_wide_rows.cu` (5-8); `rowsKernels` (`forward_cuda.zig`), `rowsMixer` (`qwen4_cuda.zig`)  |
+| Qwen4 block drafter (ROCm)          | `src/compute/qwen4_dflash.zig`, `qwen4_dflash.cu`; `q4BlockDraft` (`forward_cuda.zig`)                                 |
 | ZINC_RT inference                   | `src/compute/forward_zinc_rt.zig`, `src/zinc_rt/`                                                                      |
 
 The conceptual request path is: tokenize → load/activate model → prefill prompt →

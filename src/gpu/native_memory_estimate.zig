@@ -596,6 +596,10 @@ pub const qwen4_qsa_token_bytes: u64 = 1024;
 /// checkpoint. The same three measurements give 3,003 MiB each, rounded up.
 pub const qwen4_runtime_bytes: u64 = 3 * 1024 * 1024 * 1024;
 
+/// What a block drafter's weights, keys, values and scratch add to it
+/// (compute/qwen4_dflash.zig, `ZINC_DFLASH`).
+pub const qwen4_drafter_bytes: u64 = 208 * 1024 * 1024;
+
 /// Device memory `fitQwen4Context` leaves beyond the measured need. Smaller
 /// than fit_headroom_bytes: the need is measured after everything a request
 /// requires is allocated, and only the optional F16 weight cache comes later.

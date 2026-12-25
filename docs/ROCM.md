@@ -327,6 +327,25 @@ download is 34.9 GB.
   cycle (1 to 7) adapts to the measured cycle times and acceptance;
   `ZINC_MTP_DRAFTS=N` fixes it. From 0.5.1, `ZINC_MTP_ADAPT_LOG=1` prints each
   cycle's count, acceptance and time, and the estimates, to stderr.
+- **Block drafter.** Opt-in, in builds after 0.5.1: `ZINC_DFLASH` names the GGUF
+  of a DFlash2 drafter, five small layers that propose seven tokens in one pass,
+  and with one request slot (or on the command line) it drafts in place of the
+  MTP block. The kernels are written for
+  [RadixArk's](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (Apache
+  2.0) as
+  [`dflash2-Qwen4-35B-A3B-Q8_0.gguf`](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF),
+  431 MB, SHA256
+  `1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a`, whose
+  tensors are the published weights in Q8_0. A `dflash.gguf` beside a managed
+  `model.gguf` is found without the variable, and `ZINC_DFLASH=off` ignores it.
+  The target checks every proposal, so replies stay the same. On the R9700, code
+  decodes at 416 tok/s instead of 334, a math solution at 461 instead of 326 and
+  an explanation at 332 instead of 305; stories stay at 209, and long essays and
+  sampled replies are 2-3% slower. It holds 193 MiB of VRAM. The MTP block still
+  has to be there, and it drafts wherever the block drafter cannot: with several
+  slots, for a GGUF whose token table or head is not Q8_0, and on 16 GB cards.
+  How it works is in the
+  [decode notes](ROCM_QWEN4_DECODE_NOTES.md#the-block-drafter).
 - **Serving.** Qwen4 serves one request at a time unless `--parallel N`
   asks for 2 to 8 slots. These share 262,144 tokens of Q8 cache: each slot
   gets the share rounded down to 4,096, which is 131,072 tokens at N = 2,
