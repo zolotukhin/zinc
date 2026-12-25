@@ -730,7 +730,7 @@ fn modelPlacement(file: *const gguf.GGUFFile, config: ModelConfig, file_size: u6
         const layers = @min(config.n_layers, named orelse RocmWeightPlacement.hostExpertLayers(weights, experts, config.n_layers, rocm_budget));
         const mib = expertCacheMib();
         if (cache and named == null and mib != 0 and (layers > 0 or mib != null)) if (ExpertPool.sliceBytes(file, config)) |slices| {
-            // Only the head's 4-bit pre-pass (ForwardCuda.initLmQ4) spares the
+            // Only the head's pre-pass (ForwardCuda.initHeadCopy) spares the
             // 8-bit one from being read whole for every token.
             const head = file.findTensor("output.weight");
             const tables = if (head) |t| t.type_ == .q8_0 and config.hidden_dim % 32 == 0 and config.hidden_dim <= 2048 and !std.mem.eql(u8, host_io.getenv("ZINC_LM_Q4") orelse "1", "0") else false;

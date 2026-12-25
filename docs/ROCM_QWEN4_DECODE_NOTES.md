@@ -354,6 +354,78 @@ Whole greedy replies in one GPU window, the same texts from both builds:
 | After 30,000 tokens, no MTP  | 136.7 tok/s | 141.9 tok/s            | +3.8% |
 | After 200,000 tokens, no MTP | 128.2 tok/s | 138.2 tok/s            | +7.8% |
 
+## The output head from a 2-bit copy (built)
+
+The greedy token of a row is found in two passes. The first one bounds the logit
+of all 248,320 vocabulary rows from a compressed copy of the head, the second
+scores exactly those rows whose bound reaches the best score. The first pass
+used a 4-bit copy and lasted as long as memory needs for its 318 MB: 555 us of
+a decoded token, 600 us of a three-row verify.
+
+It now reads 145 MB: two bits a weight, and for each block of 64 weights a
+minimum and a step of one byte each. A second layer of two more bits a weight
+stays aside for the rows that the first one leaves in reach. Both together
+(280 MB) take a little less video memory than the 4-bit copy did.
+
+**The bound.** The 4-bit copy bounds a row's error by the Cauchy-Schwarz
+inequality. That always holds, but it assumes that every weight's error points
+the same way as the input. With two bits the errors are so large that such a
+bound leaves most rows in reach. So the copy is quantized with a subtractive
+dither: a pseudo-random offset per column is added before rounding and taken
+off afterwards. A weight's error is then uniform and independent from column to
+column whatever the weight is, and the error of a row's score has a known
+deviation: the root of the sum of `(D x)^2 / 12`. The bound is 8.5 of those
+deviations, plus outright bounds for the float roundings. The input, rounded to
+eight bits, has a dither of its own.
+
+**What that means for exactness.** Every row that the second pass scores gets
+its exact logit, so the token is wrong only if the best row's bound came out
+below its logit. The chance of that is at most `3 exp(-8.5^2 / 2)`, or 6e-16, a
+token: once in 1.6e15 tokens, or in 250,000 years at 200 tokens a second. A
+sampled token's list of k rows has about k times that chance. The 4-bit copy
+has none. `ZINC_LM_Q2=0` goes back to it, and
+`ZINC_LM_Q4=0` scores the full head.
+
+`tools/validate_rocm_lm_head.c` compares both with the full head. Over 1,823
+inputs taken from real replies no token differed, no row's logit exceeded its
+bound (the largest error was 0.64 of it) and none of 1,334 sampling lists
+differed. A greedy token leaves a median of 22 rows in reach of its first
+layer, and 344 on average.
+
+Microseconds for the whole head, from the input to the token, with those inputs:
+
+| Rows of x | Draft head, 4-bit | 2-bit | Whole head, 4-bit | 2-bit | Top 20 sampled, 4-bit | 2-bit |
+| --------- | ----------------- | ----- | ----------------- | ----- | --------------------- | ----- |
+| 1         | 143.9             | 38.4  | 554.7             | 246.3 | 605.2                 | 316.8 |
+| 2         | 149.1             | 36.4  | 573.6             | 255.1 | 623.2                 | 335.1 |
+| 3         | 157.5             | 38.3  | 601.3             | 262.5 | 657.8                 | 357.0 |
+| 4         | 172.5             | 42.6  | 636.8             | 268.7 | 698.8                 | 374.4 |
+| 8         | 241.0             | 62.4  | 746.9             | 291.7 | 835.7                 | 431.2 |
+
+The draft head scores the first 65,536 rows only. The passes also start early
+now: the second waits inside the kernel for the first one's blocks, and the
+first for the input's, which saves two gaps between launches.
+
+Whole replies on the R9700, tokens per second, each pair from one run with the
+same text:
+
+| Server                                                      | 4-bit | 2-bit | Change |
+| ----------------------------------------------------------- | ----- | ----- | ------ |
+| One request, greedy, MTP                                    | 196.0 | 206.6 | +5.4%  |
+| One request, greedy, no MTP                                 | 147.6 | 154.0 | +4.3%  |
+| One request, temperature 0.7, top-p 0.95, top-k 20          | 191.9 | 202.7 | +5.6%  |
+| One request, temperature 1, top-k 64                        | 184.0 | 195.8 | +6.4%  |
+| One request, temperature 1, top-k 0, repetition penalty 1.1 | 171.1 | 184.6 | +7.9%  |
+| One request, greedy, MTP, the 16 GB cards' layout           | 176.9 | 188.3 | +6.4%  |
+| Eight requests, greedy                                      | 477.4 | 491.1 | +2.9%  |
+| Eight requests, temperature 1, top-k 64                     | 466.3 | 480.5 | +3.0%  |
+
+Two variants lost. A bound from each row's largest step instead of every block's
+own needs less arithmetic, but left a median of 304 rows in reach instead of 22.
+And scoring those rows exactly at once, without the second layer, was no faster
+on the real head. It would also read them all from host memory in the 16 GB
+layout, where the exact head stays there.
+
 ## Other resident shapes (not built)
 
 Resident B-row forms (2-4 rows, the verify's) were exact but slower. In a

@@ -8,13 +8,13 @@
 //            request at a time
 //   serial   --parallel N with ZINC_QWEN4_SLOTS=serial, all N at once
 //   batched  --parallel N, the default, all N at once
-// Every server logs a hash of each decoded row's head input and 4-bit head
-// scores (ZINC_LOGITS_HASH). The serial and batched hash multisets must equal
-// solo's, and every reply must equal solo's. Slot servers run without other
-// settings, so the serving policy alone must pick the context, the Q8 cache,
-// no drafting and no prompt cache; --kv-cache f32 checks the F32 slots
-// ZINC_KV_CACHE=f32 asks for instead, and --sidecar attaches a NextN block to
-// check that drafting stays off with one present.
+// Every server logs a hash of each decoded row's head input and of its scores
+// from the head's compressed copy (ZINC_LOGITS_HASH). The serial and batched
+// hash multisets must equal solo's, and every reply must equal solo's. Slot
+// servers run without other settings, so the serving policy alone must pick the
+// context, the Q8 cache, no drafting and no prompt cache; --kv-cache f32 checks
+// the F32 slots ZINC_KV_CACHE=f32 asks for instead, and --sidecar attaches a
+// NextN block to check that drafting stays off with one present.
 //
 // --fill fills every slot at once: each prompt takes 85 to 95% of its slot's
 // context, so all N caches are nearly full together, the case that needs the

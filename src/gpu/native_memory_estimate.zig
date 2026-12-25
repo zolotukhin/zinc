@@ -47,7 +47,7 @@ pub const RocmWeightPlacement = struct {
     expert_cache_bytes: u64 = 0,
     /// The embedding table and the 8-bit LM head are in pinned host memory
     /// too: a token reads one row of the first, and about 12 of the second
-    /// after the head's 4-bit pre-pass.
+    /// after the head's pre-pass.
     host_tables: bool = false,
 
     /// Device memory a 16 GB card keeps for everything but Qwen4's weights
@@ -592,7 +592,7 @@ pub const qwen4_qsa_token_bytes: u64 = 1024;
 
 /// What a one-slot Qwen4 server takes beyond its weights and what grows with
 /// the context: the HIP runtime, kernels, the 2,048-token prefill batch, MTP,
-/// the LM head's 4-bit copy, the raw indexer keys' ring and the prompt
+/// the LM head's small copy, the raw indexer keys' ring and the prompt
 /// checkpoint. The same three measurements give 3,003 MiB each, rounded up.
 pub const qwen4_runtime_bytes: u64 = 3 * 1024 * 1024 * 1024;
 
