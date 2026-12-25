@@ -198,6 +198,9 @@ comptime {
     _ = @import("compute/prompt_lookup.zig");
     _ = @import("compute/mtp_draft_vocab.zig");
     _ = @import("compute/slot_rings.zig");
+    _ = @import("compute/glimmer_rows.zig");
+    _ = @import("compute/draft_tree.zig");
+    _ = @import("compute/held_text.zig");
     _ = @import("compute/candidate_sampler.zig");
     _ = @import("server/http.zig");
     _ = @import("server/runtime.zig");
@@ -2364,7 +2367,7 @@ const AcceleratorResources = struct {
             // 3.6 s on one slot and 5.0 s on two, and four 5.7 s and 10.7 s.
             if (nslots > 1) log.warn("This card holds only part of Qwen4's experts, and {d} request slots compete for them: requests finish sooner one after another, with --parallel 1", .{nslots});
         } else if (self.fwd.? == .glimmer) {
-            log.info("{d} request slots of {d} tokens; pass --parallel or -c to choose", .{ nslots, slot_ctx });
+            log.info("{d} request slot{s} of {d} tokens; pass --parallel or -c to choose", .{ nslots, if (nslots == 1) "" else "s", slot_ctx });
         } else if (model.config.architecture == .qwen4 and nslots == 1 and !config.max_parallel_explicit)
             log.info("Qwen4 serves one request slot; pass --parallel 2 to {d} to decode requests together", .{kv_storage_mod.qwen4_max_slots})
         else if (longQ8SingleSlot(config, model.config, model.placement.host_embeddings, max_ctx) or gemmaDefaultSingleSlot(config, model.config, model.placement.host_embeddings, max_ctx))
