@@ -34,6 +34,10 @@ hipError_t hipExtModuleLaunchKernel(hipFunction_t f, uint32_t global_x, uint32_t
                                     hipStream_t stream, void** params, void** extra, hipEvent_t start,
                                     hipEvent_t stop, uint32_t flags);
 
+// The kernel sources of rocm_create_pipeline: kernels.cu with its companions, and
+// the engines that have a file of their own.
+#define ROCM_MODULES 2
+
 typedef struct LtState LtState;
 static void lt_free(CudaCtx* ctx);
 typedef struct DirectQueue DirectQueue; // rocm_direct.h
@@ -43,7 +47,7 @@ struct CudaCtx {
     hipStream_t stream;
     hipblasHandle_t hipblas;
     hipDeviceProp_t props;
-    hipModule_t kernel_module;
+    hipModule_t modules[ROCM_MODULES]; // compiled when their first pipeline is created
     atomic_int execution_failed;
     LtState* lt; // tuned hipBLASLt GEMMs (rocm_hgemm_tuned), NULL when off
     // rocm_dispatch_beside: its stream, and the events that order it with `stream`.
@@ -250,7 +254,8 @@ void cuda_destroy(CudaCtx* ctx) {
     if (ctx->beside_start) hipEventDestroy(ctx->beside_start);
     if (ctx->beside_done) hipEventDestroy(ctx->beside_done);
     if (ctx->beside) hipStreamDestroy(ctx->beside);
-    if (ctx->kernel_module) hipModuleUnload(ctx->kernel_module);
+    for (int i = 0; i < ROCM_MODULES; ++i)
+        if (ctx->modules[i]) hipModuleUnload(ctx->modules[i]);
     lt_free(ctx);
     if (ctx->hipblas) hipblasDestroy(ctx->hipblas);
     if (ctx->stream) hipStreamDestroy(ctx->stream);
@@ -590,9 +595,9 @@ void cuda_free_buffer(CudaBuf* buf) {
 
 // ---- Pipeline management (hipRTC) ------------------------------------------
 
-static int compile_kernel_module(CudaCtx* ctx, const char* source,
+static int compile_kernel_module(CudaCtx* ctx, hipModule_t* module, const char* source,
                                  const char* const* extra_opts, uint32_t n_extra_opts) {
-    if (ctx->kernel_module) return 1;
+    if (*module) return 1;
     if (!kernels_build_for(ctx)) {
         char what[256];
         snprintf(what, sizeof what, "they need RDNA4 (gfx1200 or gfx1201) and this GPU is %s; use ZINC's Vulkan build on it", ctx->props.gcnArchName);
@@ -674,23 +679,22 @@ static int compile_kernel_module(CudaCtx* ctx, const char* source,
             fclose(dump);
         }
     }
-    hipError_t load_result = hipModuleLoadData(&ctx->kernel_module, code);
+    hipError_t load_result = hipModuleLoadData(module, code);
     free(code);
     return hip_ok(load_result, "hipModuleLoadData");
 }
 
-CudaPipe* cuda_create_pipeline(CudaCtx* ctx, const char* source, const char* fn_name,
-                               const char* const* opts, uint32_t n_opts) {
-    if (!ctx || !source || !fn_name) return NULL;
+static CudaPipe* create_pipeline(CudaCtx* ctx, hipModule_t* module, const char* source, const char* fn_name,
+                                 const char* const* opts, uint32_t n_opts) {
     hipSetDevice(ctx->device);
-    if (!compile_kernel_module(ctx, source, opts, n_opts)) return NULL;
+    if (!compile_kernel_module(ctx, module, source, opts, n_opts)) return NULL;
 
     CudaPipe* pipe = (CudaPipe*)calloc(1, sizeof *pipe);
     if (!pipe) {
         set_err("cuda_create_pipeline", "out of memory");
         return NULL;
     }
-    if (!hip_ok(hipModuleGetFunction(&pipe->fn, ctx->kernel_module, fn_name), fn_name)) {
+    if (!hip_ok(hipModuleGetFunction(&pipe->fn, *module, fn_name), fn_name)) {
         free(pipe);
         return NULL;
     }
@@ -709,6 +713,17 @@ CudaPipe* cuda_create_pipeline(CudaCtx* ctx, const char* source, const char* fn_
                 fn_name, regs, local, shared, max_threads);
     }
     return pipe;
+}
+
+CudaPipe* cuda_create_pipeline(CudaCtx* ctx, const char* source, const char* fn_name,
+                               const char* const* opts, uint32_t n_opts) {
+    if (!ctx || !source || !fn_name) return NULL;
+    return create_pipeline(ctx, &ctx->modules[0], source, fn_name, opts, n_opts);
+}
+
+CudaPipe* rocm_create_pipeline(CudaCtx* ctx, uint32_t module, const char* source, const char* fn_name) {
+    if (!ctx || module >= ROCM_MODULES || !source || !fn_name) return NULL;
+    return create_pipeline(ctx, &ctx->modules[module], source, fn_name, NULL, 0);
 }
 
 CudaPipe* cuda_create_pipeline_from_image(CudaCtx* ctx, const void* image, size_t image_size,

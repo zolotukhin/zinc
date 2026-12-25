@@ -1,0 +1,179 @@
+//! The rows of a packed Muse Glimmer pass: which keys each attends to, and in what pieces.
+//! @section Inference Runtime
+//!
+//! A row is one token of one text at its position. Rows of several texts, a
+//! stretch of a prompt, or a tree of drafts go through a pass together, and
+//! each gets the result it would get alone: how its keys are cut into spans
+//! depends on its position only. The structs are glimmer.cu's.
+const std = @import("std");
+
+/// The most rows of a pass, and of a pass over a tree of drafts.
+pub const max_rows = 256;
+pub const max_tree = 64;
+/// Keys a sliding layer's row sees, itself included.
+pub const window = 2048;
+/// Positions of a block of the K/V caches, and of a sliding layer's ring.
+pub const block = 16;
+pub const ring = 4096;
+/// Rows that share one launch group of attention.
+pub const group = 16;
+/// The most spans a row has.
+pub const max_spans = 32;
+/// Keys of a sliding layer's span, as a power of two.
+const sliding_shift = 7;
+/// Room for a pass's spans of one kind of layer: every group touches at most
+/// one span more than a row can have.
+pub const max_tasks = max_rows * (max_spans + 1);
+
+pub const Kind = enum(u1) { sliding, global };
+
+/// `tail`: the first block that holds a position of the row's path which is
+/// not in the caches (none: all are, as in a prompt). `kept`: how many of its
+/// positions are. `below`: the rows whose paths this row is on, itself among
+/// them. `spans`: how many spans the row has, by kind of layer.
+pub const Row = extern struct { pos: u32, slot: u32, tail: u32 = none, kept: u32 = 0, below: [2]u32 = @splat(0), spans: [2]u32 };
+/// Keys `key`..`end` for rows `row`..`row` + `rows`, in a grid of 1 << `shift` keys.
+pub const Span = extern struct { row: u32, rows: u32, slot: u32, key: u32, end: u32, shift: u32, unused: [2]u32 = @splat(0) };
+/// A row of the last pass whose keys and values go to the caches.
+pub const Kept = extern struct { row: u32, pos: u32, slot: u32, unused: u32 = 0 };
+pub const none = std.math.maxInt(u32);
+
+pub const Token = struct { id: u32, pos: u32, slot: u32 = 0 };
+
+/// The length of a row's spans as a power of two: 128 keys in a sliding layer;
+/// in a global one as many as it takes to have no more than `max_spans`.
+pub fn spanShift(kind: Kind, pos: u32) u5 {
+    var shift: u5 = sliding_shift;
+    if (kind == .global) while (pos >> shift >= max_spans) : (shift += 1) {};
+    return shift;
+}
+
+/// The first key a row at `pos` sees.
+pub fn firstKey(kind: Kind, pos: u32) u32 {
+    return if (kind == .global) 0 else (pos + 1) -| window;
+}
+
+fn spanCount(kind: Kind, pos: u32) u32 {
+    const shift = spanShift(kind, pos);
+    return (pos >> shift) - (firstKey(kind, pos) >> shift) + 1;
+}
+
+/// A row whose earlier keys are all in the caches, or go there in this pass.
+pub fn plainRow(token: Token) Row {
+    return .{ .pos = token.pos, .slot = token.slot, .spans = .{ spanCount(.sliding, token.pos), spanCount(.global, token.pos) } };
+}
+
+/// Rows of a tree of drafts that hangs on the token at `root`, the first one
+/// not in the caches. `parents[i]` is the row that row i continues, an earlier
+/// one, or null for the root itself. No path may have more than 17 rows: a
+/// row's own keys and values have room for two blocks.
+pub fn treeRows(tokens: []const Token, parents: []const ?u32, out: []Row) void {
+    std.debug.assert(tokens.len <= max_tree and parents.len == tokens.len and out.len == tokens.len);
+    for (out, tokens) |*row, token| row.* = plainRow(token);
+    for (0..out.len) |i| {
+        var at: u32 = @intCast(i);
+        while (true) {
+            out[at].below[i / 32] |= @as(u32, 1) << @intCast(i % 32);
+            at = parents[at] orelse break;
+        }
+        const root = tokens[at].pos;
+        std.debug.assert(tokens[i].pos - root <= block);
+        out[i].tail = root / block;
+        out[i].kept = root % block;
+    }
+}
+
+/// The spans of one kind of layer for a pass's rows, which are in the order of
+/// their texts. Rows of one text with spans of one length share groups.
+/// @returns The part of `out` that was filled.
+pub fn planSpans(kind: Kind, rows: []const Row, out: []Span) []Span {
+    var n: usize = 0;
+    var from: usize = 0;
+    while (from < rows.len) {
+        const shift = spanShift(kind, rows[from].pos);
+        var first = firstKey(kind, rows[from].pos);
+        var last = rows[from].pos;
+        var to = from + 1;
+        while (to < rows.len and to - from < group and rows[to].slot == rows[from].slot and spanShift(kind, rows[to].pos) == shift) : (to += 1) {
+            first = @min(first, firstKey(kind, rows[to].pos));
+            last = @max(last, rows[to].pos);
+        }
+        var span = first >> shift;
+        while (span <= last >> shift) : (span += 1) {
+            out[n] = .{
+                .row = @intCast(from),
+                .rows = @intCast(to - from),
+                .slot = rows[from].slot,
+                .key = span << shift,
+                .end = @min((span + 1) << shift, last + 1),
+                .shift = shift,
+            };
+            n += 1;
+        }
+        from = to;
+    }
+    return out[0..n];
+}
+
+/// Rows of 16 a pass's products work on, and how many of them one launch
+/// group takes: 1, 2 or 4.
+pub fn tiles(rows: usize) struct { count: u32, width: u32 } {
+    const count: u32 = @intCast(std.math.divCeil(usize, rows, 16) catch unreachable);
+    const width: u32 = if (count == 1) 1 else if (count == 2) 2 else 4;
+    return .{ .count = std.mem.alignForward(u32, count, width), .width = width };
+}
+
+test "a row's spans cover its keys once, however the pass is made up" {
+    var out: [max_tasks]Span = undefined;
+    var rows: [max_rows]Row = undefined;
+    for ([_]u32{ 0, 100, 2000, 2040, 4090, 8190, 131000, 1048300 }) |start| {
+        for (&rows, 0..) |*row, i| row.* = plainRow(.{ .id = 0, .pos = start + @as(u32, @intCast(i)), .slot = @intCast(i / 100) });
+        for ([_]Kind{ .sliding, .global }) |kind| {
+            const spans = planSpans(kind, &rows, &out);
+            for (rows, 0..) |row, i| {
+                const shift = spanShift(kind, row.pos);
+                const first = firstKey(kind, row.pos);
+                var seen: u32 = 0;
+                var keys: u32 = 0;
+                for (spans) |span| {
+                    if (i < span.row or i >= span.row + span.rows) continue;
+                    try std.testing.expectEqual(row.slot, span.slot);
+                    try std.testing.expectEqual(@as(u32, shift), span.shift);
+                    if (span.key > row.pos or span.key >> shift < first >> shift) continue;
+                    try std.testing.expectEqual(seen, (span.key >> shift) - (first >> shift));
+                    seen += 1;
+                    keys += @min(span.end, row.pos + 1) - @max(span.key, first);
+                }
+                try std.testing.expectEqual(row.spans[@backingInt(kind)], seen);
+                try std.testing.expect(seen <= max_spans);
+                try std.testing.expectEqual(row.pos - first + 1, keys);
+            }
+        }
+    }
+}
+
+test "a tree's rows know the rows below them" {
+    //      0 - 1 - 3
+    //        \ 2 - 4 - 5
+    const parents = [_]?u32{ null, 0, 0, 1, 2, 4 };
+    const depth = [_]u32{ 0, 1, 1, 2, 2, 3 };
+    var tokens: [parents.len]Token = undefined;
+    for (&tokens, depth) |*token, k| token.* = .{ .id = 0, .pos = 1000 + k };
+    var rows: [parents.len]Row = undefined;
+    treeRows(&tokens, &parents, &rows);
+    const below = [_]u32{ 0b111111, 0b001010, 0b110100, 0b001000, 0b110000, 0b100000 };
+    for (rows, below) |row, want| {
+        try std.testing.expectEqual(want, row.below[0]);
+        try std.testing.expectEqual(@as(u32, 0), row.below[1]);
+        try std.testing.expectEqual(@as(u32, 1000 / 16), row.tail);
+        try std.testing.expectEqual(@as(u32, 1000 % 16), row.kept);
+    }
+}
+
+test "tiles" {
+    for ([_][3]u32{ .{ 1, 1, 1 }, .{ 16, 1, 1 }, .{ 17, 2, 2 }, .{ 33, 4, 4 }, .{ 64, 4, 4 }, .{ 65, 8, 4 }, .{ 256, 16, 4 } }) |c| {
+        const t = tiles(c[0]);
+        try std.testing.expectEqual(c[1], t.count);
+        try std.testing.expectEqual(c[2], t.width);
+    }
+}

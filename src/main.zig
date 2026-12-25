@@ -61,6 +61,7 @@ const kv_storage_mod = @import("compute/kv_storage.zig");
 const native_memory_estimate = @import("gpu/native_memory_estimate.zig");
 const forward_cuda_gemma_mod = if (gpu.is_cuda) @import("compute/forward_cuda_gemma.zig") else struct {};
 const forward_inkling_mod = if (gpu.is_rocm) @import("compute/forward_inkling.zig") else struct {};
+const forward_glimmer_mod = if (gpu.is_rocm) @import("compute/forward_glimmer.zig") else struct {};
 const inkling_model = @import("model/inkling.zig");
 // CUDA/ROCm batched serving engine; inactive on Vulkan and Metal.
 const cuda_serve_mod = if (gpu.is_cuda) @import("server/cuda_serve.zig") else struct {};
@@ -1968,6 +1969,16 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
             var fwd = try forward_inkling_mod.ForwardInkling.init(allocator, &model, max_ctx);
             defer fwd.deinit();
             return runCudaDecode(&fwd, &model, config, max_ctx, allocator);
+        }
+    }
+
+    if (comptime gpu.is_rocm) {
+        if (model.config.architecture == .muse_glimmer and forward_glimmer_mod.ForwardGlimmer.wanted()) {
+            if (forward_glimmer_mod.ForwardGlimmer.init(allocator, &model, max_ctx, 1)) |fwd| {
+                defer fwd.deinit();
+                return runCudaDecode(fwd, &model, config, max_ctx, allocator);
+            } else |err| if (err != error.UnsupportedGlimmer) return err;
+            log.warn("ZINC_GLIMMER_PACKED: this file does not fit the packed engine; using the ordinary one", .{});
         }
     }
 

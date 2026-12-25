@@ -1,0 +1,794 @@
+// Muse Glimmer 1.5 on RDNA4 (gfx12, wave32): its 4-bit weights times 8-bit activations with the integer matrix instruction.
+//
+// A pass takes any number of rows (a row is one token of one text at its position) and gives each row the same bits
+// whatever rows go with it: every float sum runs over one row's values in an order its position fixes, and the products
+// of codes add up as whole numbers.
+//
+// Layouts (a "lane" is a thread of a 32-lane wave; h = lane / 16, j = lane % 16; a "tile" is 16 rows)
+//   weights      panels of 16 matrix rows. A panel is, for each 8 groups of 256 columns, 512 bytes of scales and
+//                8 x 2,048 bytes of codes (the last block holds the groups that are left).
+//                scales: lane l, 16 bytes: matrix row 8h + j % 8, groups 4 (j / 8) + 0..3, each (F16 scale, F16 offset).
+//                codes:  64 columns c, lane l, 16 bytes: word s has columns 16 s + 8 h + 0..7 of row j, 0..3 in the low
+//                nibbles and 4..7 in the high ones. A weight is scale x code + offset.
+//   inputs       [group][tile] 4,096 bytes: 64 columns c, half p, lane l, 16 bytes: row j, columns 32 p + 8 h + 0..7 and
+//                32 p + 16 + 8 h + 0..7, int8.
+//   input scales [group / 2][tile] 256 bytes: row j, 16 bytes: two groups of (scale, scale x the group's sum).
+//   queries      [row][K/V head] 4,096 bytes: 16 dimensions s, lane l, 16 bytes: query j, dimensions 16 s + 8 h + 0..7, F16.
+//   keys/values  [K/V head][16 positions] 8,192 bytes: keys as the queries, j a position; then values: 16 dimensions s,
+//                lane l, 16 bytes: dimension 16 s + j of positions 8 h + 0..7, F16.
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
+#include <hip/hip_runtime.h>
+#pragma clang fp contract(off)
+
+namespace glimmer {
+
+typedef unsigned char u8;
+typedef int I8x8 __attribute__((__vector_size__(8)));   // eight int8
+typedef int I32x8 __attribute__((__vector_size__(32))); // eight int32
+typedef _Float16 F16x8 __attribute__((ext_vector_type(8)));
+typedef float F32x8 __attribute__((ext_vector_type(8)));
+
+constexpr unsigned kWidth = 6656, kInner = 19968, kHeads = 32, kHead = 128, kAttn = kHeads * kHead;
+constexpr float kLog2E = 1.4426950408889634f;
+
+__device__ __forceinline__ float half_to_float(unsigned v) { return (float)__builtin_bit_cast(_Float16, (unsigned short)v); }
+// A float's F16 bits. The empty asm keeps the compiler from rounding a product and this conversion in one step.
+__device__ __forceinline__ unsigned float_to_half(float v) {
+    asm volatile("" : "+v"(v));
+    return __builtin_bit_cast(unsigned short, (_Float16)v);
+}
+__device__ __forceinline__ unsigned halves(float a, float b) { return float_to_half(a) | float_to_half(b) << 16; }
+__device__ __forceinline__ uint4 load4(const void* p) { return *(const uint4*)p; }
+__device__ __forceinline__ float exp2_fast(float v) { return __builtin_amdgcn_exp2f(v); }
+__device__ __forceinline__ float sigmoid(float v) { return __builtin_amdgcn_rcpf(__fadd_rn(1.0f, exp2_fast(v * -kLog2E))); }
+
+// Lane `sel` of each half of the wave, for the whole half; `sel` is the same in every lane.
+__device__ __forceinline__ unsigned pick(unsigned v, unsigned sel) {
+    return __builtin_amdgcn_permlane16(0u, v, sel * 0x11111111u, sel * 0x11111111u, true, false);
+}
+__device__ __forceinline__ float pick(float v, unsigned sel) { return __uint_as_float(pick(__float_as_uint(v), sel)); }
+// The lane 16 away.
+__device__ __forceinline__ unsigned across(unsigned v) { return __builtin_amdgcn_permlanex16(0u, v, 0x76543210u, 0xfedcba98u, true, false); }
+__device__ __forceinline__ float across(float v) { return __uint_as_float(across(__float_as_uint(v))); }
+// The lane X away within the half: X = 8, 4, 2 or 1.
+template <unsigned X> __device__ __forceinline__ unsigned near(unsigned v) {
+    constexpr unsigned lo = X == 8 ? 0xfedcba98u : X == 4 ? 0x32107654u : X == 2 ? 0x54761032u : 0x67452301u;
+    constexpr unsigned hi = X == 8 ? 0x76543210u : X == 4 ? 0xba98fedcu : X == 2 ? 0xdcfe98bau : 0xefcdab89u;
+    return __builtin_amdgcn_permlane16(0u, v, lo, hi, true, false);
+}
+template <unsigned X> __device__ __forceinline__ float near(float v) { return __uint_as_float(near<X>(__float_as_uint(v))); }
+__device__ __forceinline__ float half_sum(float v) { v += near<8>(v); v += near<4>(v); v += near<2>(v); return v + near<1>(v); }
+__device__ __forceinline__ float wave_sum(float v) { v = half_sum(v); return v + across(v); }
+__device__ __forceinline__ int half_sum(int v) {
+    v += (int)near<8>((unsigned)v); v += (int)near<4>((unsigned)v); v += (int)near<2>((unsigned)v);
+    return v + (int)near<1>((unsigned)v);
+}
+__device__ __forceinline__ float half_max(float v) {
+    v = fmaxf(v, near<8>(v)); v = fmaxf(v, near<4>(v)); v = fmaxf(v, near<2>(v));
+    return fmaxf(v, near<1>(v));
+}
+
+// One row of a pass. A row may continue rows of its own pass (its path) instead of the cache: rows of a tree of drafts.
+struct Row {
+    unsigned pos;        // the token's position
+    unsigned slot;       // the text's place in the caches
+    unsigned tail;       // the first block of 16 positions the path reaches into; ~0: the path is all in the cache
+    unsigned kept;       // positions of block `tail` that come from the cache
+    unsigned below[2];   // the pass's rows whose paths this row is on, itself among them
+    unsigned spans[2];   // key spans that end at this row, for a sliding and for a global layer
+};
+
+// ---- the product ---------------------------------------------------------------------------------------------------
+
+__device__ __forceinline__ unsigned panel_bytes(unsigned groups) { return (groups + 7u) / 8u * 512u + groups * 2048u; }
+__device__ __forceinline__ unsigned group_offset(unsigned g) { return (g / 8u + 1u) * 512u + g * 2048u; }
+
+// Rows 8h + i of `panel` times rows j of tiles first..first + TILES - 1. The weights stream once from memory, a group
+// ahead; the inputs go through shared memory in two alternating groups. Integer products of a group are exact.
+template <unsigned TILES>
+__device__ __forceinline__ void product(const u8* __restrict__ w, const u8* __restrict__ x, const u8* __restrict__ xs, unsigned groups,
+                                        unsigned tiles, unsigned first, unsigned panel, unsigned (*stage)[TILES][1024], float (&F)[TILES][8]) {
+    const unsigned tid = threadIdx.x, lane = tid & 31u, j = lane & 15u;
+    const u8* wp = w + (size_t)panel * panel_bytes(groups) + lane * 16u;
+    const u8* xp = x + (size_t)first * 4096u + tid * 16u;
+    const u8* sp = xs + (size_t)first * 256u + j * 16u;
+    I32x8 I[TILES];
+    uint4 nx[TILES], W[4], S[TILES], nS[TILES];
+    for (unsigned t = 0; t < TILES; ++t) {
+        I[t] = I32x8{};
+        for (unsigned i = 0; i < 8; ++i) F[t][i] = 0.0f;
+    }
+    for (unsigned t = 0; t < TILES; ++t) nx[t] = load4(xp + t * 4096u);
+    uint4 scales = {}, next_scales = load4(wp);
+    for (unsigned t = 0; t < TILES; ++t) nS[t] = load4(sp + t * 256u);
+    for (unsigned c = 0; c < 4; ++c) W[c] = load4(wp + 512u + c * 512u);
+    for (unsigned t = 0; t < TILES; ++t) *(uint4*)&stage[0][t][tid * 4u] = nx[t];
+    if (groups > 1u) for (unsigned t = 0; t < TILES; ++t) nx[t] = load4(xp + ((size_t)tiles + t) * 4096u);
+    #pragma nounroll
+    for (unsigned g = 0; g < groups; ++g) {
+        const unsigned in_block = g & 7u;
+        if (in_block == 0u) {
+            scales = next_scales;
+            if (g + 8u < groups) next_scales = load4(wp + group_offset(g + 8u) - 512u);
+        }
+        if ((g & 1u) == 0u) for (unsigned t = 0; t < TILES; ++t) {
+            S[t] = nS[t];
+            if (g + 2u < groups) nS[t] = load4(sp + ((size_t)(g / 2u + 1u) * tiles + t) * 256u);
+        }
+        __syncthreads();
+        if (g + 1u < groups) {
+            for (unsigned t = 0; t < TILES; ++t) *(uint4*)&stage[(g + 1u) & 1u][t][tid * 4u] = nx[t];
+            if (g + 2u < groups) for (unsigned t = 0; t < TILES; ++t) nx[t] = load4(xp + ((size_t)(g + 2u) * tiles + t) * 4096u);
+        }
+        const unsigned next = group_offset(g + 1u);
+        #pragma unroll
+        for (unsigned c = 0; c < 4; ++c) {
+            const uint4 ww = W[c];
+            if (g + 1u < groups) W[c] = load4(wp + next + c * 512u);
+            const I8x8 w0 = {(int)(ww.x & 0x0f0f0f0fu), (int)(ww.x >> 4 & 0x0f0f0f0fu)}, w1 = {(int)(ww.y & 0x0f0f0f0fu), (int)(ww.y >> 4 & 0x0f0f0f0fu)};
+            const I8x8 w2 = {(int)(ww.z & 0x0f0f0f0fu), (int)(ww.z >> 4 & 0x0f0f0f0fu)}, w3 = {(int)(ww.w & 0x0f0f0f0fu), (int)(ww.w >> 4 & 0x0f0f0f0fu)};
+            #pragma unroll
+            for (unsigned t = 0; t < TILES; ++t) {
+                const uint4 p = *(const uint4*)&stage[g & 1u][t][c * 256u + lane * 4u], q = *(const uint4*)&stage[g & 1u][t][c * 256u + 128u + lane * 4u];
+                I[t] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, w0, true, I8x8{(int)p.x, (int)p.y}, I[t], true);
+                I[t] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, w1, true, I8x8{(int)p.z, (int)p.w}, I[t], true);
+                I[t] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, w2, true, I8x8{(int)q.x, (int)q.y}, I[t], true);
+                I[t] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, w3, true, I8x8{(int)q.z, (int)q.w}, I[t], true);
+            }
+        }
+        const unsigned word = in_block & 3u, w0123[4] = {scales.x, scales.y, scales.z, scales.w};
+        unsigned scale = w0123[0];
+        for (unsigned k = 1; k < 4; ++k) { const unsigned other = w0123[k]; scale = word == k ? other : scale; }
+        const unsigned from = in_block & 4u ? 8u : 0u;
+        float sx[TILES], so[TILES];
+        for (unsigned t = 0; t < TILES; ++t) { // picked by value: a choice between two array elements would put the array in memory
+            const unsigned a = S[t].x, b = S[t].y, c = S[t].z, d = S[t].w;
+            sx[t] = __uint_as_float(g & 1u ? c : a);
+            so[t] = __uint_as_float(g & 1u ? d : b);
+        }
+        #pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+            const unsigned pair = pick(scale, from + i);
+            const float d = half_to_float(pair), m = half_to_float(pair >> 16);
+            #pragma unroll
+            for (unsigned t = 0; t < TILES; ++t) {
+                F[t][i] = __fmaf_rn(d, __fmul_rn((float)I[t][i], sx[t]), F[t][i]);
+                F[t][i] = __fmaf_rn(m, so[t], F[t][i]);
+            }
+        }
+        for (unsigned t = 0; t < TILES; ++t) I[t] = I32x8{};
+    }
+}
+
+// Quantize 256 values of one row and store them as a product's input. The 16 lanes of a half wave hold 16 values each:
+// lane j columns 64 (j / 4) + 32 (j / 2 % 2) + 8 (j % 2) + 0..7 and + 16..23.
+__device__ __forceinline__ void put_group(const float (&v)[16], u8* __restrict__ x, u8* __restrict__ xs, unsigned g, unsigned tiles, unsigned row) {
+    const unsigned j = threadIdx.x & 15u, tile = row / 16u, r = row % 16u;
+    float top = 0.0f;
+    for (unsigned i = 0; i < 16; ++i) top = fmaxf(top, fabsf(v[i]));
+    top = half_max(top);
+    const float inverse = top > 0.0f ? 127.0f * __builtin_amdgcn_rcpf(top) : 0.0f, scale = top * (1.0f / 127.0f);
+    uint4 out;
+    int sum = 0;
+    #pragma unroll
+    for (unsigned k = 0; k < 4; ++k) {
+        unsigned b[4];
+        // Adding 1.5 x 2^23 rounds to a whole number and leaves it in the low byte.
+        for (unsigned i = 0; i < 4; ++i) b[i] = __float_as_uint(__fmaf_rn(v[k * 4u + i], inverse, 12582912.0f));
+        const unsigned packed = (b[0] & 255u) | (b[1] & 255u) << 8 | (b[2] & 255u) << 16 | b[3] << 24;
+        sum = __builtin_amdgcn_sudot4(true, (int)packed, true, 0x01010101, sum, false);
+        (k == 0u ? out.x : k == 1u ? out.y : k == 2u ? out.z : out.w) = packed;
+    }
+    sum = half_sum(sum);
+    *(uint4*)(x + ((size_t)g * tiles + tile) * 4096u + (j >> 1) * 512u + ((j & 1u) * 16u + r) * 16u) = out;
+    if (j == 0u) *(float2*)(xs + ((size_t)(g / 2u) * tiles + tile) * 256u + r * 16u + (g & 1u) * 8u) = make_float2(scale, __fmul_rn(scale, (float)sum));
+}
+// The first of the 16 columns lane j of a half wave holds within a group; the others follow it and start 16 after it.
+__device__ __forceinline__ unsigned group_column(unsigned j) { return (j >> 2) * 64u + (j >> 1 & 1u) * 32u + (j & 1u) * 8u; }
+__device__ __forceinline__ void load_group(const float* p, float (&v)[16]) { // p: the lane's first column
+    for (unsigned k = 0; k < 4; ++k) {
+        const float4 f = *(const float4*)(p + (k & 1u) * 4u + (k >> 1) * 16u);
+        v[k * 4u] = f.x; v[k * 4u + 1u] = f.y; v[k * 4u + 2u] = f.z; v[k * 4u + 3u] = f.w;
+    }
+}
+__device__ __forceinline__ void store_group(float* p, const float (&v)[16]) {
+    for (unsigned k = 0; k < 4; ++k) *(float4*)(p + (k & 1u) * 4u + (k >> 1) * 16u) = make_float4(v[k * 4u], v[k * 4u + 1u], v[k * 4u + 2u], v[k * 4u + 3u]);
+}
+
+struct ProductPush { unsigned groups, tiles, rows, stride; };
+
+// Plain rows: y[row][matrix row]. grid = {tiles / TILES, panels / 8}, 256 threads.
+template <unsigned TILES>
+__device__ __forceinline__ void plain(const u8* w, const u8* x, const u8* xs, float* y, ProductPush pc) {
+    __shared__ unsigned stage[2][TILES][1024];
+    const unsigned lane = threadIdx.x & 31u, first = blockIdx.x * TILES, panel = blockIdx.y * 8u + (threadIdx.x >> 5);
+    float F[TILES][8];
+    product<TILES>(w, x, xs, pc.groups, pc.tiles, first, panel, stage, F);
+    #pragma unroll
+    for (unsigned t = 0; t < TILES; ++t) {
+        const unsigned row = (first + t) * 16u + (lane & 15u);
+        if (row >= pc.rows) continue;
+        float* out = y + (size_t)row * pc.stride + panel * 16u + (lane >> 4) * 8u;
+        *(float4*)out = make_float4(F[t][0], F[t][1], F[t][2], F[t][3]);
+        *(float4*)(out + 4) = make_float4(F[t][4], F[t][5], F[t][6], F[t][7]);
+    }
+}
+
+// ---- queries, gates, keys and values ---------------------------------------------------------------------------------
+
+struct FrontPush {
+    unsigned tiles, rows, rope;
+    float eps, query_scale;
+    unsigned slot_blocks, head_blocks, block_mask; // a slot's and a K/V head's place in the cache, in blocks of 16 positions
+};
+
+// The product of one layer's q (32 heads), gate, k and v (2 heads each) rows, 128 of them to a block of threads, and what
+// follows it: a query or key is normed and turned, a gate goes through the sigmoid, keys and values go to the cache or,
+// for rows of a tree, to the row's own record and to the tails of the rows below it.
+// grid = {tiles / TILES, 68}, 256 threads.
+template <unsigned TILES>
+__device__ __forceinline__ void front(const u8* w, const u8* x, const u8* xs, const Row* rows, const float* q_norm, const float* k_norm, const float2* fine,
+                                      const float2* coarse, u8* queries, float* gates, u8* cache, u8* record, u8* tails, FrontPush pc) {
+    __shared__ unsigned stage[2][TILES][1024];
+    const unsigned lane = threadIdx.x & 31u, wave = threadIdx.x >> 5, half = lane >> 4, j = lane & 15u;
+    const unsigned first = blockIdx.x * TILES, head = blockIdx.y;
+    float F[TILES][8];
+    product<TILES>(w, x, xs, kWidth / 256u, pc.tiles, first, head * 8u + wave, stage, F);
+    if (head >= 32u && head < 64u) {
+        #pragma unroll
+        for (unsigned t = 0; t < TILES; ++t) {
+            const unsigned row = (first + t) * 16u + j;
+            if (row >= pc.rows) continue;
+            for (unsigned i = 0; i < 8; ++i) F[t][i] = sigmoid(F[t][i]);
+            float* out = gates + (size_t)row * kAttn + (head - 32u) * kHead + wave * 16u + half * 8u;
+            *(float4*)out = make_float4(F[t][0], F[t][1], F[t][2], F[t][3]);
+            *(float4*)(out + 4) = make_float4(F[t][4], F[t][5], F[t][6], F[t][7]);
+        }
+        return;
+    }
+    const bool query = head < 32u, value = head >= 66u;
+    if (!value) {
+        float (*sums)[TILES][16] = (float (*)[TILES][16])stage;
+        __syncthreads();
+        #pragma unroll
+        for (unsigned t = 0; t < TILES; ++t) {
+            float ss = 0.0f;
+            for (unsigned i = 0; i < 8; ++i) ss = __fmaf_rn(F[t][i], F[t][i], ss);
+            ss += across(ss);
+            if (half == 0u) sums[wave][t][j] = ss;
+        }
+        __syncthreads();
+        const float* weight = (query ? q_norm : k_norm) + wave * 16u + half * 8u;
+        float n[8];
+        for (unsigned i = 0; i < 8; ++i) n[i] = weight[i];
+        #pragma unroll
+        for (unsigned t = 0; t < TILES; ++t) {
+            const unsigned row = (first + t) * 16u + j;
+            const unsigned pos = row < pc.rows ? rows[row].pos : 0u;
+            float ss = 0.0f;
+            for (unsigned k = 0; k < 8; ++k) ss += sums[k][t][j];
+            const float inverse = __builtin_amdgcn_rsqf(__fmaf_rn(ss, 1.0f / (float)kHead, pc.eps));
+            for (unsigned i = 0; i < 8; ++i) F[t][i] = __fmul_rn(n[i], __fmul_rn(F[t][i], inverse));
+            if (pc.rope) {
+                const unsigned pair = wave * 8u + half * 4u;
+                #pragma unroll
+                for (unsigned i = 0; i < 4; ++i) {
+                    const float2 a = fine[(pos & 1023u) * 64u + pair + i], b = coarse[(pos >> 10) * 64u + pair + i];
+                    const float c = __fmaf_rn(a.x, b.x, -__fmul_rn(a.y, b.y)), s = __fmaf_rn(a.y, b.x, __fmul_rn(a.x, b.y));
+                    const float v0 = F[t][2u * i], v1 = F[t][2u * i + 1u];
+                    F[t][2u * i] = __fmaf_rn(v0, c, -__fmul_rn(v1, s));
+                    F[t][2u * i + 1u] = __fmaf_rn(v0, s, __fmul_rn(v1, c));
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned t = 0; t < TILES; ++t) {
+        const unsigned row = (first + t) * 16u + j;
+        if (row >= pc.rows) continue;
+        const float by = query ? pc.query_scale : 1.0f;
+        const uint4 packed = make_uint4(halves(F[t][0] * by, F[t][1] * by), halves(F[t][2] * by, F[t][3] * by), halves(F[t][4] * by, F[t][5] * by), halves(F[t][6] * by, F[t][7] * by));
+        if (query) {
+            *(uint4*)(queries + ((size_t)row * 2u + head / 16u) * 4096u + wave * 512u + (half * 16u + head % 16u) * 16u) = packed;
+            continue;
+        }
+        const Row r = rows[row];
+        const unsigned kv_head = head & 1u, at = r.pos & 15u, block = r.pos >> 4;
+        const unsigned place = value ? 4096u + wave * 512u + ((at >> 3) * 16u + half * 8u) * 16u + (at & 7u) * 2u : wave * 512u + (half * 16u + at) * 16u;
+        u8* to = cache + ((size_t)r.slot * pc.slot_blocks + kv_head * pc.head_blocks + (block & pc.block_mask)) * 8192u + place;
+        unsigned below[2] = {1u, 0u}; // the cache: one place
+        if (r.tail != ~0u) {
+            *(uint4*)(record + ((size_t)row * 2u + kv_head) * 512u + (value ? 256u : 0u) + wave * 32u + half * 16u) = packed;
+            below[0] = r.below[0];
+            below[1] = r.below[1];
+        }
+        for (unsigned k = 0; k < 2; ++k) for (unsigned bits = below[k]; bits != 0u; bits &= bits - 1u) {
+            if (r.tail != ~0u) to = tails + ((size_t)(k * 32u + __ffs((int)bits) - 1) * 4u + kv_head * 2u + (block - r.tail)) * 8192u + place;
+            if (!value) {
+                *(uint4*)to = packed;
+                continue;
+            }
+            unsigned short* v = (unsigned short*)to;
+            v[0] = packed.x; v[8] = packed.x >> 16; v[16] = packed.y; v[24] = packed.y >> 16;
+            v[32] = packed.z; v[40] = packed.z >> 16; v[48] = packed.w; v[56] = packed.w >> 16;
+        }
+    }
+}
+
+// ---- the feed-forward block's first half -------------------------------------------------------------------------------
+
+// Panels of 8 gate and 8 up rows: silu(gate) x up of 64 inner rows to a block of threads. The last of the four blocks that
+// make 256 inner rows quantizes them as the next product's input, so that needs no launch of its own.
+// `done`: a counter for each 256 inner rows and block of tiles, never reset (it moves by 4 a layer).
+// grid = {tiles / TILES, 312}, 256 threads.
+template <unsigned TILES>
+__device__ __forceinline__ void gate_up(const u8* w, const u8* x, const u8* xs, float* act, u8* out, u8* out_scales, unsigned* done, ProductPush pc) {
+    __shared__ unsigned stage[2][TILES][1024];
+    const unsigned tid = threadIdx.x, lane = tid & 31u, half = lane >> 4, j = lane & 15u;
+    const unsigned first = blockIdx.x * TILES, panel = blockIdx.y * 8u + (tid >> 5);
+    float F[TILES][8];
+    product<TILES>(w, x, xs, kWidth / 256u, pc.tiles, first, panel, stage, F);
+    #pragma unroll
+    for (unsigned t = 0; t < TILES; ++t) {
+        const unsigned row = (first + t) * 16u + j;
+        float a[4];
+        // Lanes 0..15 hold the gates, 16..31 the ups: each half makes four of the eight products.
+        for (unsigned i = 0; i < 4; ++i) {
+            const float other = across(half ? F[t][i] : F[t][i + 4u]);
+            const float g = half ? other : F[t][i], u = half ? F[t][i + 4u] : other;
+            a[i] = __fmul_rn(__fmul_rn(g, sigmoid(g)), u);
+        }
+        if (row < pc.rows) *(float4*)(act + (size_t)row * kInner + panel * 8u + half * 4u) = make_float4(a[0], a[1], a[2], a[3]);
+    }
+    const unsigned g = blockIdx.y / 4u;
+    __threadfence();
+    __syncthreads();
+    if (tid == 0u) stage[0][0][0] = atomicAdd(done + g * ((pc.tiles + TILES - 1u) / TILES) + blockIdx.x, 1u) & 3u;
+    __syncthreads();
+    if (stage[0][0][0] != 3u) return;
+    __threadfence();
+    #pragma unroll 1
+    for (unsigned t = 0; t < TILES; ++t) {
+        const unsigned row = (first + t) * 16u + (tid >> 4);
+        float v[16];
+        load_group(act + (size_t)row * kInner + g * 256u + group_column(j), v);
+        put_group(v, out, out_scales, g, pc.tiles, row);
+    }
+}
+
+// ---- norms ---------------------------------------------------------------------------------------------------------------
+
+struct NormPush { unsigned tiles; float eps_after, eps; unsigned after, first, tap; };
+
+// One row: hidden += norm(delta) x after (unless pc.after is 0), then norm(hidden) x before, quantized as the next
+// product's input. `tap` gets the hidden row when pc.tap is set. Launch row r is row pc.first + r of the pass.
+// grid = rows, 416 threads.
+__device__ __forceinline__ float inverse_rms(float ss, float* sums, float eps) {
+    const unsigned tid = threadIdx.x;
+    ss = wave_sum(ss);
+    __syncthreads();
+    if ((tid & 31u) == 0u) sums[tid >> 5] = ss;
+    __syncthreads();
+    ss = 0.0f;
+    for (unsigned k = 0; k < kWidth / 512u; ++k) ss += sums[k];
+    return __builtin_amdgcn_rsqf(__fmaf_rn(ss, 1.0f / (float)kWidth, eps));
+}
+__device__ __forceinline__ void norm(float* hidden, const float* delta, const float* after, const float* before, u8* x, u8* xs, float* tap, NormPush pc) {
+    __shared__ float sums[kWidth / 512u];
+    const unsigned tid = threadIdx.x, row = blockIdx.x, column = (tid >> 4) * 256u + group_column(tid & 15u);
+    float h[16], v[16];
+    load_group(hidden + (size_t)(pc.first + row) * kWidth + column, h);
+    if (pc.after) {
+        float d[16], ss = 0.0f;
+        load_group(delta + (size_t)(pc.first + row) * kWidth + column, d);
+        load_group(after + column, v);
+        for (unsigned i = 0; i < 16; ++i) ss = __fmaf_rn(d[i], d[i], ss);
+        const float inverse = inverse_rms(ss, sums, pc.eps_after);
+        for (unsigned i = 0; i < 16; ++i) h[i] = __fmaf_rn(__fmul_rn(d[i], inverse), v[i], h[i]);
+        store_group(hidden + (size_t)(pc.first + row) * kWidth + column, h);
+    }
+    if (pc.tap) store_group(tap + (size_t)(pc.first + row) * kWidth + column, h);
+    float ss = 0.0f;
+    for (unsigned i = 0; i < 16; ++i) ss = __fmaf_rn(h[i], h[i], ss);
+    load_group(before + column, v);
+    const float inverse = inverse_rms(ss, sums, pc.eps);
+    for (unsigned i = 0; i < 16; ++i) v[i] = __fmul_rn(__fmul_rn(h[i], inverse), v[i]);
+    put_group(v, x, xs, tid >> 4, pc.tiles, row);
+}
+
+// A row's token out of the embedding table (4-bit superblocks as they are in the file), over its root mean square.
+// grid = rows, 416 threads.
+struct EmbedPush { float eps; };
+__device__ __forceinline__ void embed(const u8* table, const unsigned* tokens, float* hidden, EmbedPush pc) {
+    __shared__ float sums[kWidth / 512u];
+    const unsigned tid = threadIdx.x, row = blockIdx.x, g = tid >> 4, j = tid & 15u, block = j >> 1;
+    const u8* sb = table + (size_t)tokens[row] * (kWidth / 256u * 144u) + g * 144u;
+    const uint4 head = *(const uint4*)sb;
+    // 64 values to 32 bytes: 0..31 in the low nibbles, 32..63 in the high ones.
+    const u8* codes = sb + 16u + (j >> 2) * 32u + (j & 1u) * 8u;
+    const uint2 c0 = *(const uint2*)codes, c1 = *(const uint2*)(codes + 16);
+    const unsigned word[4] = {c0.x, c0.y, c1.x, c1.y}, nibble = (block & 1u) * 4u;
+    // Six bits a block: scales in bytes 0..3 and minimums in 4..7; for blocks 4..7 the top bits of those and bytes 8..11.
+    const unsigned at = (block & 3u) * 8u, high = head.w >> at;
+    const unsigned scale = block < 4u ? head.y >> at & 63u : (high & 15u) | (head.y >> at & 0xc0u) >> 2;
+    const unsigned least = block < 4u ? head.z >> at & 63u : (high >> 4 & 15u) | (head.z >> at & 0xc0u) >> 2;
+    const float d = __fmul_rn(half_to_float(head.x), (float)scale), m = __fmul_rn(half_to_float(head.x >> 16), (float)least);
+    float v[16], ss = 0.0f;
+    for (unsigned i = 0; i < 16; ++i) {
+        v[i] = __fmaf_rn(d, (float)(word[i >> 2] >> ((i & 3u) * 8u + nibble) & 15u), -m);
+        ss = __fmaf_rn(v[i], v[i], ss);
+    }
+    const float inverse = inverse_rms(ss, sums, pc.eps);
+    for (unsigned i = 0; i < 16; ++i) v[i] = __fmul_rn(v[i], inverse);
+    store_group(hidden + (size_t)row * kWidth + g * 256u + group_column(j), v);
+}
+
+// ---- attention -----------------------------------------------------------------------------------------------------------
+
+// Keys key..end - 1 for up to 16 rows of one text. Spans begin at multiples of their length, 1 << shift, which depends on a
+// row's position alone. A row's scores in a span are weighed against their largest and its values added up in the keys'
+// order; `finish` puts the row's spans together, in order too.
+struct Span { unsigned row, rows, slot, key, end, shift, unused[2]; };
+struct AttentionPush { unsigned window, slot_blocks, head_blocks, block_mask, spans; }; // window 0: every key; spans: partial results a row has room for
+
+constexpr unsigned kPartial = 8448u; // bytes: 8 x 16 dimensions of 16 queries, then (largest score, sum) of each query
+__device__ __forceinline__ unsigned uniform(unsigned v) { return (unsigned)__builtin_amdgcn_readfirstlane((int)v); }
+__device__ __forceinline__ F16x8 as_halves(uint4 v) { return __builtin_bit_cast(F16x8, v); }
+
+// This thread's 32 of the 16 KB of keys (or values, at 4,096) of the four blocks of 16 positions from `block` on.
+__device__ __forceinline__ void load_stride(uint4 (&out)[2], const u8* cache, unsigned block, unsigned mask, unsigned at) {
+    const unsigned tid = threadIdx.x, offset = at + (tid & 255u) * 16u;
+    out[0] = load4(cache + (size_t)(block + (tid >> 8) & mask) * 8192u + offset);
+    out[1] = load4(cache + (size_t)(block + 2u + (tid >> 8) & mask) * 8192u + offset);
+}
+__device__ __forceinline__ void stage_stride(unsigned (&stage)[4096], const uint4 (&in)[2]) {
+    const unsigned tid = threadIdx.x;
+    *(uint4*)&stage[tid * 4u] = in[0];
+    *(uint4*)&stage[2048u + tid * 4u] = in[1];
+}
+
+// grid = {spans, 2 K/V heads}, 512 threads: a wave is a row's 16 queries.
+__device__ __forceinline__ void attention(const u8* __restrict__ queries, const u8* __restrict__ cache, const u8* __restrict__ tails, const Row* rows,
+                                          const Span* spans, u8* __restrict__ partials, AttentionPush pc) {
+    __shared__ unsigned stage[2][4096];
+    const unsigned tid = threadIdx.x, lane = tid & 31u, half = lane >> 4, j = lane & 15u, wave = tid >> 5, kv_head = blockIdx.y;
+    const Span span = spans[blockIdx.x];
+    const unsigned key = uniform(span.key), shift = uniform(span.shift), row = uniform(span.row + (wave < span.rows ? wave : 0u));
+    const unsigned pos = uniform(rows[row].pos), tail = uniform(rows[row].tail), kept = uniform(rows[row].kept);
+    const unsigned from = pc.window != 0u && pos + 1u > pc.window ? pos + 1u - pc.window : 0u;
+    const bool used = wave < uniform(span.rows) && key <= pos && (key >> shift) >= (from >> shift);
+    const unsigned strides = uniform(span.end) - key + 63u >> 6;
+    const u8* own = cache + ((size_t)uniform(span.slot) * pc.slot_blocks + kv_head * pc.head_blocks) * 8192u;
+    F16x8 q[8];
+    if (used) for (unsigned s = 0; s < 8; ++s) q[s] = as_halves(load4(queries + ((size_t)row * 2u + kv_head) * 4096u + s * 512u + lane * 16u));
+    F32x8 sum[8];
+    for (unsigned s = 0; s < 8; ++s) sum[s] = F32x8{};
+    float top = -3.4e38f, total = 0.0f;
+    uint4 ahead[2];
+    load_stride(ahead, own, key >> 4, pc.block_mask, 0u);
+    stage_stride(stage[0], ahead);
+    load_stride(ahead, own, key >> 4, pc.block_mask, 4096u);
+    #pragma nounroll
+    for (unsigned n = 0; n < strides; ++n) {
+        const unsigned block = (key >> 4) + n * 4u;
+        float score[4][8];
+        F16x8 weight[4];
+        __syncthreads();
+        stage_stride(stage[1], ahead);
+        if (n + 1u < strides) load_stride(ahead, own, block + 4u, pc.block_mask, 0u);
+        if (used) {
+            #pragma unroll
+            for (unsigned b = 0; b < 4; ++b) {
+                const unsigned first = (block + b) * 16u;
+                for (unsigned i = 0; i < 8; ++i) score[b][i] = -__builtin_inff();
+                if (first > pos || first + 15u < from) continue;
+                uint4 k[8];
+                if (block + b < tail) {
+                    for (unsigned s = 0; s < 8; ++s) k[s] = *(const uint4*)&stage[0][b * 1024u + s * 128u + lane * 4u];
+                } else { // the row's own block; its first `kept` positions are the cache's
+                    const u8* from_tail = tails + ((size_t)row * 4u + kv_head * 2u + (block + b - tail)) * 8192u;
+                    const u8* p = block + b == tail && j < kept ? own + (size_t)(tail & pc.block_mask) * 8192u : from_tail;
+                    for (unsigned s = 0; s < 8; ++s) k[s] = load4(p + s * 512u + lane * 16u);
+                }
+                F32x8 v = F32x8{};
+                #pragma unroll
+                for (unsigned s = 0; s < 8; ++s) v = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(as_halves(k[s]), q[s], v);
+                for (unsigned i = 0; i < 8; ++i) score[b][i] = v[i];
+                if (first + 15u > pos || first < from) for (unsigned i = 0; i < 8; ++i) {
+                    const unsigned at = first + half * 8u + i;
+                    if (at > pos || at < from) score[b][i] = -__builtin_inff();
+                }
+            }
+            float grown = top;
+            for (unsigned b = 0; b < 4; ++b) for (unsigned i = 0; i < 8; ++i) grown = fmaxf(grown, score[b][i]);
+            grown = fmaxf(grown, across(grown));
+            if (n != 0u && __builtin_amdgcn_ballot_w32(grown != top) != 0u) {
+                const float by = exp2_fast(top - grown), turned = half ? near<8>(by) : by;
+                total = __fmul_rn(total, by);
+                #pragma unroll
+                for (unsigned i = 0; i < 8; ++i) {
+                    const float f = pick(turned, i);
+                    for (unsigned s = 0; s < 8; ++s) sum[s][i] = __fmul_rn(sum[s][i], f);
+                }
+            }
+            top = grown;
+            #pragma unroll
+            for (unsigned b = 0; b < 4; ++b) for (unsigned i = 0; i < 8; ++i) {
+                weight[b][i] = (_Float16)exp2_fast(score[b][i] - top);
+                total = __fadd_rn(total, (float)weight[b][i]);
+            }
+        }
+        __syncthreads();
+        if (n + 1u < strides) {
+            stage_stride(stage[0], ahead);
+            load_stride(ahead, own, block + 4u, pc.block_mask, 4096u);
+        }
+        if (used) {
+            #pragma unroll
+            for (unsigned b = 0; b < 4; ++b) {
+                const unsigned first = (block + b) * 16u;
+                if (first > pos || first + 15u < from) continue;
+                uint4 v[8];
+                if (block + b < tail) {
+                    for (unsigned s = 0; s < 8; ++s) v[s] = *(const uint4*)&stage[1][b * 1024u + s * 128u + lane * 4u];
+                } else {
+                    const u8* p = tails + ((size_t)row * 4u + kv_head * 2u + (block + b - tail)) * 8192u + 4096u;
+                    for (unsigned s = 0; s < 8; ++s) v[s] = load4(p + s * 512u + lane * 16u);
+                    if (block + b == tail && kept != 0u) {
+                        const u8* old = own + (size_t)(tail & pc.block_mask) * 8192u + 4096u;
+                        unsigned mask[4];
+                        for (unsigned w = 0; w < 4; ++w) {
+                            const unsigned at = half * 8u + w * 2u;
+                            mask[w] = (at < kept ? 0xffffu : 0u) | (at + 1u < kept ? 0xffff0000u : 0u);
+                        }
+                        uint4 c[8];
+                        for (unsigned s = 0; s < 8; ++s) c[s] = load4(old + s * 512u + lane * 16u);
+                        for (unsigned s = 0; s < 8; ++s) v[s] = make_uint4((c[s].x & mask[0]) | (v[s].x & ~mask[0]), (c[s].y & mask[1]) | (v[s].y & ~mask[1]),
+                                                                           (c[s].z & mask[2]) | (v[s].z & ~mask[2]), (c[s].w & mask[3]) | (v[s].w & ~mask[3]));
+                    }
+                }
+                #pragma unroll
+                for (unsigned s = 0; s < 8; ++s) sum[s] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(weight[b], as_halves(v[s]), sum[s]);
+            }
+        }
+    }
+    if (!used) return;
+    total = __fadd_rn(total, across(total));
+    u8* out = partials + (((size_t)row * pc.spans + ((key >> shift) - (from >> shift))) * 2u + kv_head) * kPartial;
+    for (unsigned s = 0; s < 8; ++s) {
+        float4* to = (float4*)(out + s * 1024u + lane * 32u);
+        to[0] = make_float4(sum[s][0], sum[s][1], sum[s][2], sum[s][3]);
+        to[1] = make_float4(sum[s][4], sum[s][5], sum[s][6], sum[s][7]);
+    }
+    if (half == 0u) *(float2*)(out + 8192u + j * 8u) = make_float2(top, total);
+}
+
+struct FinishPush { unsigned tiles, spans, kind; }; // kind: 0 sliding, 1 global
+
+// One row: its spans' values together, over the sum of their weights, times the gate, quantized as the output product's
+// input. grid = rows, 512 threads.
+__device__ __forceinline__ void finish(const u8* partials, const float* gates, const Row* rows, u8* x, u8* xs, FinishPush pc) {
+    constexpr unsigned kMost = 32u, kAhead = 8u; // spans a row has at most; partials on their way at a time
+    __shared__ float2 fold[kMost][kHeads];
+    __shared__ float whole[kHeads], y[kAttn];
+    const unsigned tid = threadIdx.x, lane = tid & 31u, half = lane >> 4, j = lane & 15u, wave = tid >> 5, row = blockIdx.x;
+    const unsigned count = uniform(rows[row].spans[pc.kind]);
+    const u8* from = partials + (size_t)row * pc.spans * 2u * kPartial;
+    const u8* mine = from + (wave >> 3) * kPartial + (wave & 7u) * 1024u + lane * 32u;
+    for (unsigned n = wave; n < count; n += 16u) fold[n][lane] = *(const float2*)(from + ((size_t)n * 2u + half) * kPartial + 8192u + j * 8u);
+    float4 part[kAhead][2];
+    for (unsigned k = 0; k < kAhead; ++k) if (k < count) for (unsigned i = 0; i < 2; ++i) part[k][i] = *(const float4*)(mine + (size_t)k * 2u * kPartial + i * 16u);
+    __syncthreads();
+    if (wave == 0u) {
+        float top = -3.4e38f, total = 0.0f;
+        #pragma nounroll
+        for (unsigned n = 0; n < count; ++n) {
+            const float2 p = fold[n][lane];
+            const float grown = fmaxf(top, p.x), a = exp2_fast(top - grown), b = exp2_fast(p.x - grown);
+            total = __fmaf_rn(total, a, __fmul_rn(p.y, b));
+            top = grown;
+            fold[n][lane] = make_float2(a, b);
+        }
+        whole[lane] = __builtin_amdgcn_rcpf(total);
+    }
+    __syncthreads();
+    float v[8];
+    const unsigned query = (wave >> 3) * 16u + half * 8u;
+    for (unsigned i = 0; i < 8; ++i) v[i] = 0.0f;
+    #pragma nounroll
+    for (unsigned n = 0; n < count; n += kAhead) {
+        float4 now[kAhead][2];
+        #pragma unroll
+        for (unsigned k = 0; k < kAhead; ++k) for (unsigned i = 0; i < 2; ++i) {
+            now[k][i] = part[k][i];
+            if (n + kAhead + k < count) part[k][i] = *(const float4*)(mine + (size_t)(n + kAhead + k) * 2u * kPartial + i * 16u);
+        }
+        #pragma unroll
+        for (unsigned k = 0; k < kAhead; ++k) {
+            if (n + k >= count) break;
+            const float2 f = fold[n + k][query + (j & 7u)];
+            #pragma unroll
+            for (unsigned i = 0; i < 8; ++i) {
+                const float4 p = now[k][i >> 2];
+                const float w = (i & 3u) == 0u ? p.x : (i & 3u) == 1u ? p.y : (i & 3u) == 2u ? p.z : p.w;
+                v[i] = __fmaf_rn(v[i], pick(f.x, i), __fmul_rn(w, pick(f.y, i)));
+            }
+        }
+    }
+    const float part_of = whole[query + (j & 7u)];
+    for (unsigned i = 0; i < 8; ++i) y[(query + i) * kHead + (wave & 7u) * 16u + j] = __fmul_rn(v[i], pick(part_of, i));
+    __syncthreads();
+    if (tid >= 256u) return;
+    const unsigned g = tid >> 4, column = g * 256u + group_column(j);
+    float gate[16], out[16];
+    load_group(gates + (size_t)row * kAttn + column, gate);
+    for (unsigned k = 0; k < 4; ++k) for (unsigned i = 0; i < 4; ++i) out[k * 4u + i] = __fmul_rn(y[column + (k & 1u) * 4u + (k >> 1) * 16u + i], gate[k * 4u + i]);
+    put_group(out, x, xs, g, pc.tiles, row);
+}
+
+// Accepted rows' keys and values from the records of the last pass to the caches. grid = {accepted, layers}, 256 threads.
+struct Kept { unsigned row, pos, slot, unused; };
+struct CommitPush { unsigned record_rows, slots, window_blocks, context_blocks; }; // blocks of a K/V head in a sliding and a global layer
+__device__ __forceinline__ void commit(const u8* records, u8* sliding, u8* global, const Kept* kept, CommitPush pc) {
+    const unsigned tid = threadIdx.x, item = tid & 63u, kv_head = tid >> 6 & 1u, layer = blockIdx.y; // the last 128 threads do the values
+    const Kept k = kept[blockIdx.x];
+    const bool all = (layer & 3u) == 3u, value = tid >= 128u;
+    const unsigned blocks = all ? pc.context_blocks : pc.window_blocks, index = all ? layer >> 2 : layer - (layer >> 2), at = k.pos & 15u;
+    const u8* from = records + (((size_t)layer * pc.record_rows + k.row) * 2u + kv_head) * 512u;
+    u8* to = (all ? global : sliding) + ((((size_t)index * pc.slots + k.slot) * 2u + kv_head) * blocks + (all ? k.pos >> 4 : (k.pos >> 4) & (blocks - 1u))) * 8192u;
+    if (!value) { // 16 bytes to a thread: 8 dimensions of the key
+        if (item < 16u) *(uint4*)(to + (item >> 1) * 512u + ((item & 1u) * 16u + at) * 16u) = load4(from + item * 16u);
+        return;
+    }
+    const unsigned pair = *(const unsigned*)(from + 256u + item * 4u); // dimensions 2 item and 2 item + 1 of the value
+    unsigned short* v = (unsigned short*)(to + 4096u + (item >> 3) * 512u + ((at >> 3) * 16u + (item & 7u) * 2u) * 16u + (at & 7u) * 2u);
+    v[0] = pair;
+    v[8] = pair >> 16;
+}
+
+// ---- the head --------------------------------------------------------------------------------------------------------------
+
+struct HeadPush { unsigned tiles, rows, vocab, blocks; };
+
+// The best of a block's 128 vocabulary rows for each row of the pass, to best[row][block]. grid = {tiles / TILES, blocks}, 256 threads.
+template <unsigned TILES>
+__device__ __forceinline__ void head(const u8* w, const u8* x, const u8* xs, float2* best, HeadPush pc) {
+    __shared__ unsigned stage[2][TILES][1024];
+    const unsigned tid = threadIdx.x, lane = tid & 31u, half = lane >> 4, j = lane & 15u, wave = tid >> 5;
+    const unsigned first = blockIdx.x * TILES, panel = blockIdx.y * 8u + wave;
+    float F[TILES][8];
+    product<TILES>(w, x, xs, kWidth / 256u, pc.tiles, first, panel, stage, F);
+    float2 (*tops)[TILES][32] = (float2 (*)[TILES][32])stage;
+    __syncthreads();
+    #pragma unroll
+    for (unsigned t = 0; t < TILES; ++t) {
+        float value = -__builtin_inff();
+        unsigned id = 0u;
+        for (unsigned i = 0; i < 8; ++i) {
+            const unsigned token = panel * 16u + half * 8u + i;
+            if (token < pc.vocab && F[t][i] > value) { value = F[t][i]; id = token; }
+        }
+        tops[wave][t][lane] = make_float2(value, __uint_as_float(id));
+    }
+    __syncthreads();
+    if (wave >= TILES) return; // wave t: tile t, a row for each two lanes
+    float value = -__builtin_inff();
+    unsigned id = 0u;
+    for (unsigned k = 0; k < 16; ++k) {
+        const float2 c = tops[k >> 1][wave][(k & 1u) * 16u + j];
+        if (c.x > value) { value = c.x; id = __float_as_uint(c.y); }
+    }
+    const unsigned row = (first + wave) * 16u + j;
+    if (half == 0u && row < pc.rows) best[(size_t)row * pc.blocks + blockIdx.y] = make_float2(value, __uint_as_float(id));
+}
+
+// The best of a row's blocks. out[row] = (token, its raw logit). grid = rows, 256 threads.
+__device__ __forceinline__ void best_token(const float2* best, unsigned* out, unsigned blocks) {
+    __shared__ float2 tops[256];
+    const unsigned tid = threadIdx.x, row = blockIdx.x;
+    float value = -__builtin_inff();
+    unsigned id = 0u;
+    for (unsigned b = tid; b < blocks; b += 256u) {
+        const float2 c = best[(size_t)row * blocks + b];
+        const unsigned token = __float_as_uint(c.y);
+        if (c.x > value) { value = c.x; id = token; }
+    }
+    #pragma unroll
+    for (unsigned step = 128u; step != 0u; step >>= 1) {
+        tops[tid] = make_float2(value, __uint_as_float(id));
+        __syncthreads();
+        if (tid < step) {
+            const float2 c = tops[tid + step];
+            const unsigned token = __float_as_uint(c.y);
+            if (c.x > value || (c.x == value && token < id)) { value = c.x; id = token; }
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) *(uint2*)(out + row * 2u) = make_uint2(id, __float_as_uint(value));
+}
+
+// ---- weights ---------------------------------------------------------------------------------------------------------------
+
+// How many of a 4-bit matrix's superblocks have blocks with scales or minimums of their own: a panel has room for one of
+// each for all 256 values. grid = superblocks / 4096, 256 threads.
+__device__ __forceinline__ void check(const u8* a, unsigned* bad, unsigned superblocks) {
+    unsigned odd = 0u;
+    for (unsigned k = 0; k < 16u; ++k) {
+        const unsigned at = blockIdx.x * 4096u + k * 256u + threadIdx.x;
+        if (at >= superblocks) break;
+        const uint4 top = *(const uint4*)(a + (size_t)at * 144u);
+        if (top.y != 0x01010101u || top.z != 0x01010101u || top.w != 0x11111111u) ++odd;
+    }
+    if (odd != 0u) atomicAdd(bad, odd);
+}
+
+// The file's superblocks as panels. `split`: rows 0..7 of a panel are matrix a's and 8..15 matrix b's, else all are a's.
+// grid = {panels, groups}, 128 threads.
+struct RepackPush { unsigned groups, first_panel, split; };
+__device__ __forceinline__ void repack(const u8* a, const u8* b, u8* out, RepackPush pc) {
+    const unsigned tid = threadIdx.x, lane = tid & 31u, chunk = tid >> 5, half = lane >> 4, j = lane & 15u, g = blockIdx.y;
+    const u8* from = pc.split && j >= 8u ? b : a;
+    const unsigned row = pc.split ? blockIdx.x * 8u + (j & 7u) : blockIdx.x * 16u + j;
+    const u8* sb = from + ((size_t)row * pc.groups + g) * 144u;
+    u8* panel = out + (size_t)(pc.first_panel + blockIdx.x) * panel_bytes(pc.groups);
+    unsigned word[4];
+    #pragma unroll
+    for (unsigned s = 0; s < 4; ++s) {
+        // The file has 64 columns to 32 bytes: 0..31 in the low nibbles, 32..63 in the high ones.
+        const unsigned nibble = (s >> 1) * 4u;
+        const uint2 bytes = *(const uint2*)(sb + 16u + chunk * 32u + (s & 1u) * 16u + half * 8u);
+        word[s] = (bytes.x >> nibble & 0x0f0f0f0fu) | (bytes.y >> nibble & 0x0f0f0f0fu) << 4;
+    }
+    *(uint4*)(panel + group_offset(g) + chunk * 512u + lane * 16u) = make_uint4(word[0], word[1], word[2], word[3]);
+    if (tid >= 16u) return;
+    *(unsigned*)(panel + group_offset(g & ~7u) - 512u + ((j >> 3) * 16u + (j & 7u) + (g >> 2 & 1u) * 8u) * 16u + (g & 3u) * 4u) = *(const unsigned*)sb ^ 0x80000000u;
+}
+
+// Zero `bytes` from the start. grid = bytes / 64 KB, 256 threads.
+__device__ __forceinline__ void clear(u8* out, unsigned long long bytes) {
+    for (unsigned k = 0; k < 16u; ++k) {
+        const size_t at = ((size_t)blockIdx.x * 4096u + k * 256u + threadIdx.x) * 16u;
+        if (at + 16u <= bytes) *(uint4*)(out + at) = make_uint4(0u, 0u, 0u, 0u);
+    }
+}
+
+} // namespace glimmer
+#define GLIMMER_KERNEL(NAME, THREADS, WAVES) extern "C" __global__ __launch_bounds__(THREADS) __attribute__((amdgpu_waves_per_eu(WAVES))) void NAME
+#define GLIMMER_TILES(T, FRONT_WAVES, WAVES)                                                                                                       \
+    GLIMMER_KERNEL(glimmer_front_t##T, 256, FRONT_WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, const glimmer::Row* rows, const float* q_norm, \
+        const float* k_norm, const float2* fine, const float2* coarse, unsigned char* queries, float* gates, unsigned char* cache, unsigned char* record, \
+        unsigned char* tails, glimmer::FrontPush pc) { glimmer::front<T>(w, x, xs, rows, q_norm, k_norm, fine, coarse, queries, gates, cache, record, tails, pc); } \
+    GLIMMER_KERNEL(glimmer_gate_up_t##T, 256, WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, float* act, unsigned char* out, \
+        unsigned char* out_scales, unsigned* done, glimmer::ProductPush pc) { glimmer::gate_up<T>(w, x, xs, act, out, out_scales, done, pc); }           \
+    GLIMMER_KERNEL(glimmer_product_t##T, 256, WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, float* y, glimmer::ProductPush pc) { \
+        glimmer::plain<T>(w, x, xs, y, pc); }                                                                                                       \
+    GLIMMER_KERNEL(glimmer_head_t##T, 256, WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, float2* best, glimmer::HeadPush pc) { \
+        glimmer::head<T>(w, x, xs, best, pc); }
+GLIMMER_TILES(1, 12, 12)
+GLIMMER_TILES(2, 9, 9)
+GLIMMER_TILES(4, 6, 6)
+#undef GLIMMER_TILES
+GLIMMER_KERNEL(glimmer_norm, 416, 10)(float* hidden, const float* delta, const float* after, const float* before, unsigned char* x, unsigned char* xs, float* tap, glimmer::NormPush pc) {
+    glimmer::norm(hidden, delta, after, before, x, xs, tap, pc);
+}
+GLIMMER_KERNEL(glimmer_embed, 416, 10)(const unsigned char* table, const unsigned* tokens, float* hidden, glimmer::EmbedPush pc) { glimmer::embed(table, tokens, hidden, pc); }
+GLIMMER_KERNEL(glimmer_attention, 512, 8)(const unsigned char* queries, const unsigned char* cache, const unsigned char* tails, const glimmer::Row* rows, const glimmer::Span* spans,
+    unsigned char* partials, glimmer::AttentionPush pc) { glimmer::attention(queries, cache, tails, rows, spans, partials, pc); }
+GLIMMER_KERNEL(glimmer_finish, 512, 8)(const unsigned char* partials, const float* gates, const glimmer::Row* rows, unsigned char* x, unsigned char* xs, glimmer::FinishPush pc) {
+    glimmer::finish(partials, gates, rows, x, xs, pc);
+}
+GLIMMER_KERNEL(glimmer_commit, 256, 10)(const unsigned char* records, unsigned char* sliding, unsigned char* global, const glimmer::Kept* kept, glimmer::CommitPush pc) {
+    glimmer::commit(records, sliding, global, kept, pc);
+}
+GLIMMER_KERNEL(glimmer_best_token, 256, 10)(const float2* best, unsigned* out, unsigned blocks) { glimmer::best_token(best, out, blocks); }
+GLIMMER_KERNEL(glimmer_check, 256, 10)(const unsigned char* a, unsigned* bad, unsigned superblocks) { glimmer::check(a, bad, superblocks); }
+GLIMMER_KERNEL(glimmer_repack, 128, 10)(const unsigned char* a, const unsigned char* b, unsigned char* out, glimmer::RepackPush pc) { glimmer::repack(a, b, out, pc); }
+GLIMMER_KERNEL(glimmer_clear, 256, 10)(unsigned char* out, unsigned long long bytes) { glimmer::clear(out, bytes); }
+#undef GLIMMER_KERNEL
+// The shim's own queue copies with it (rocm_direct.h); kernels.cu has the same.
+struct CopyPush { unsigned N, src_offset, dst_offset; };
+extern "C" __global__ void copy_f32(const float* src, float* dst, CopyPush pc) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < pc.N) dst[(size_t)pc.dst_offset + i] = src[(size_t)pc.src_offset + i];
+}
+#endif
