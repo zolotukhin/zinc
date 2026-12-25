@@ -2938,15 +2938,22 @@ fn glimmerMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_path: []
         for (&checks, alone, texts) |*check, reply, text| check.compare("the first token", 0, .{ .token = reply[0], .logit = 0 }, .{ .token = text.seed, .logit = 0 });
         var cycles: usize = 0;
         while (std.mem.min(usize, &done) < length) : (cycles += 1) {
+            var active: [settings.len]Glimmer.Text = undefined;
+            var n_active: usize = 0;
+            for (texts, done) |text, n| if (n < length) {
+                active[n_active] = text;
+                n_active += 1;
+            };
             var out: [settings.len]Glimmer.Cycle = undefined;
-            try fwd.cycle(&texts, std.math.maxInt(u32), &out);
-            for (&texts, &out, &checks, &done, alone) |*text, c, *check, *n, reply| {
-                for ([_][]const u32{ c.drafts[0..c.n_accepted], &.{c.next_token} }) |part| for (part) |id| if (n.* < length) {
-                    check.compare("a reply with drafts", n.*, .{ .token = reply[n.*], .logit = 0 }, .{ .token = id, .logit = 0 });
-                    n.* += 1;
+            try fwd.cycle(active[0..n_active], std.math.maxInt(u32), out[0..n_active]);
+            for (active[0..n_active], out[0..n_active]) |text, c| {
+                const i = text.slot;
+                for ([_][]const u32{ c.drafts[0..c.n_accepted], &.{c.next_token} }) |part| for (part) |id| if (done[i] < length) {
+                    checks[i].compare("a reply with drafts", done[i], .{ .token = alone[i][done[i]], .logit = 0 }, .{ .token = id, .logit = 0 });
+                    done[i] += 1;
                 };
-                text.seed = c.next_token;
-                text.pos += 1 + c.n_accepted;
+                texts[i].seed = c.next_token;
+                texts[i].pos += 1 + c.n_accepted;
             }
         }
         for (&checks, [_][]const u8{ "likeliest tokens with drafts", "draws with drafts", "draws with a penalty and drafts" }) |*check, what| check.report(what);
