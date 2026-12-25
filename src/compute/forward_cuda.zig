@@ -2317,6 +2317,12 @@ pub const ForwardCuda = struct {
     /// (ssm_decode_fused_pp_wait). ZINC_VERIFY_EARLY_SSM=0 keeps it behind
     /// them. ROCm only. Read once at init.
     use_verify_early_ssm: bool = false,
+    /// Qwen4's sparse-attention indexer, for one decode token or a verify of
+    /// up to qwen4_cuda.qsa_early_rows rows, launches beside the layer's Q, K
+    /// and V projections instead of after or before them
+    /// (qwen4_cuda.State.qsaDispatchEarly). ZINC_QSA_EARLY=0 keeps its
+    /// launches in order. ROCm only. Read once at init.
+    use_early_indexer: bool = false,
     /// One-token decode: the attention mixer's launch goes early beside the
     /// MoE launch before it (moe_router_gu_down_wave_bf16_sig), resident
     /// (qwen4_cuda State.hc_res), drawing its tickets from chain_buf[48].
@@ -3280,6 +3286,7 @@ pub const ForwardCuda = struct {
         self.use_slot_early_hc = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_EARLY_HC", true);
         self.use_verify_early_hc = is_rocm and !is_level_zero and envFlag("ZINC_VERIFY_EARLY_HC", true);
         self.use_verify_early_ssm = is_rocm and !is_level_zero and envFlag("ZINC_VERIFY_EARLY_SSM", true);
+        self.use_early_indexer = is_rocm and !is_level_zero and envFlag("ZINC_QSA_EARLY", true);
         self.use_slot_early_router = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_EARLY_ROUTER", true);
         self.use_slot_pipeline = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_PIPELINE", true);
         self.use_direct_launches = is_rocm and !is_level_zero and envFlag("ZINC_DIRECT_LAUNCHES", true);
@@ -3815,12 +3822,12 @@ pub const ForwardCuda = struct {
         // A consumer that waited ~a second for its producer gave up and went on
         // (zinc_chain_wait): a pairing bug, so say so.
         if (self.chain_buf.handle != null and (self.use_early_ssm_out or self.use_hc_down_up or self.use_hc_norm_down_up_tok or self.use_router_gu or
-            self.use_slot_ssm_nt or self.use_slot_early_hc or self.use_slot_early_router or self.use_verify_early_hc or self.use_plain_early_hc or self.use_plain_early_ffn_hc))
+            self.use_slot_ssm_nt or self.use_slot_early_hc or self.use_slot_early_router or self.use_verify_early_hc or self.use_plain_early_hc or self.use_plain_early_ffn_hc or self.use_early_indexer))
         {
             var words: [4]u32 = @splat(0);
             buffer.download(self.ctx, &self.chain_buf, std.mem.asBytes(&words));
             if (words[2] != 0) log.warn("a kernel stopped waiting for its producer; ZINC_HC_DOWN_UP=0 ZINC_HC_NORM_DOWN_UP_TOK=0 ZINC_ROUTER_GU=0 ZINC_EARLY_SSM_OUT=0 " ++
-                "ZINC_SLOT_EARLY_SSM=0 ZINC_SLOT_EARLY_SSM_OUT=0 ZINC_SLOT_EARLY_HC=0 ZINC_SLOT_EARLY_ROUTER=0 ZINC_VERIFY_EARLY_HC=0 ZINC_VERIFY_EARLY_SSM=0 ZINC_PLAIN_EARLY_HC=0 ZINC_PLAIN_EARLY_FFN_HC=0 turn the waits off", .{});
+                "ZINC_SLOT_EARLY_SSM=0 ZINC_SLOT_EARLY_SSM_OUT=0 ZINC_SLOT_EARLY_HC=0 ZINC_SLOT_EARLY_ROUTER=0 ZINC_VERIFY_EARLY_HC=0 ZINC_VERIFY_EARLY_SSM=0 ZINC_PLAIN_EARLY_HC=0 ZINC_PLAIN_EARLY_FFN_HC=0 ZINC_QSA_EARLY=0 turn the waits off", .{});
         }
         if (self.q4) |*state| if (state.mixerGaveUp(self.ctx)) log.warn("a prompt mixer stopped waiting for its down projection; ZINC_HC_MIXER=0 turns that launch off", .{});
         // Before the ordinary state is released: it may hold views of slot buffers.
@@ -7081,6 +7088,10 @@ pub const ForwardCuda = struct {
         const qkv_multi = self.q4 != null and self.use_qkv_multi and self.use_spec_btok and (T >= 2 or kv_only) and T <= 8 and
             !norm_q8_ready and (kv_only or wq.info.type_ == .q8_0) and wk.info.type_ == .q8_0 and wv.info.type_ == .q8_0 and
             d.n_embd % 32 == 0 and (2 * d.q_dim) % 4 == 0 and d.kv_dim % 4 == 0;
+        // Qwen4 QSA: index these tokens' keys and select blocks for the
+        // tokens past the indexer budget. A short verify's indexer launches
+        // beside the projections, ahead of them.
+        const indexed: ?bool = if (qkv_multi and self.q4_rows.len == 0) self.q4.?.qsaDispatchEarly(self, &cmd, L, &b.norm, T, base_position, &self.inv_freq, d.rope_dim, kv_only) else null;
         if (qkv_multi) {
             const mp = DmmvMultiPush{ .K = d.n_embd, .rows = if (kv_only) .{ 0, d.kv_dim, d.kv_dim, 0 } else .{ 2 * d.q_dim, d.kv_dim, d.kv_dim, 0 }, .types = .{ 0, 0, 0, 0 } };
             const w = [4]*const CudaBuffer{ &wq.gpu_buffer, &wk.gpu_buffer, &wv.gpu_buffer, &wv.gpu_buffer };
@@ -7128,10 +7139,9 @@ pub const ForwardCuda = struct {
             self.attentionLayerBatchedOut(&cmd, wo, T, b, gate != null);
             return;
         }
-        // Qwen4 QSA: index these tokens' keys and select blocks for the
-        // tokens past the indexer budget. The indexer's K and Q projections
-        // read the attention's input, so they are still in its act16 scope.
-        const qsa = if (self.q4) |*state| state.qsaDispatch(self, &cmd, L, &b.norm, T, base_position, &self.inv_freq, d.rope_dim) else false;
+        // The indexer's K and Q projections read the attention's input, so
+        // they are still in its act16 scope.
+        const qsa = indexed orelse if (self.q4) |*state| state.qsaDispatch(self, &cmd, L, &b.norm, T, base_position, &self.inv_freq, d.rope_dim, kv_only) else false;
         self.endAct16Scope();
 
         // Effort 26 T0: batched attention inner — each of the per-token ops below
@@ -7326,10 +7336,10 @@ pub const ForwardCuda = struct {
             // slot_in_signal: the blocks also count themselves done for the
             // SSM step launched early beside them (ssmRowsDispatch).
             const signal = self.slot_in_signal;
-            const wp = DmmvMultiWaitPush{ .p = mp, .target = self.chain_total };
+            const wp = DmmvMultiWaitPush{ .p = mp, .target = l.target };
             const bufs = [_]*const CudaBuffer{ w[0], w[1], w[2], w[3], x, y[0], y[1], y[2], y[3], &self.chain_buf };
             if (p_pipe) |pipe| {
-                const pp = DmmvMultiPPush{ .p = mp, .target = self.chain_total, .flags = chain_wait | (if (signal) chain_signal else 0) };
+                const pp = DmmvMultiPPush{ .p = mp, .target = l.target, .flags = chain_wait | (if (signal) chain_signal else 0) };
                 cmd.dispatchUnordered(pipe, .{ p_grid, 1, 1 }, .{ p_block, 1, 1 }, &bufs, &pp, @sizeOf(DmmvMultiPPush), 0);
                 if (signal) self.chainLiveSet(cmd, p_grid, y[0]);
                 return;
@@ -8120,6 +8130,15 @@ pub const ForwardCuda = struct {
     /// (use_verify_early_ssm).
     fn verifyEarlySsm(self: *const ForwardCuda, T: u32) bool {
         return self.use_verify_early_ssm and self.verify_early_hc and !self.capturing and self.q4_rows.len == 0 and T >= 2;
+    }
+
+    /// Whether the indexer of `T` decode or verify tokens may launch beside
+    /// their projections (use_early_indexer): qwen4_qsa_early_proj has the
+    /// arithmetic of dmmv_bf16 at 256 threads, which one token always takes
+    /// (projDispatch) and a verify's rows with these settings
+    /// (bf16ProjectionPrefill).
+    pub fn earlyIndexer(self: *const ForwardCuda, T: u32) bool {
+        return self.use_early_indexer and !self.capturing and (T == 1 or (self.use_spec_btok and self.bf16_btok_threads == 256 and self.bf16BtokOn()));
     }
 
     /// Make router16: each layer's F32 router [n_experts, n_embd] converted to
@@ -11245,7 +11264,7 @@ pub const ForwardCuda = struct {
     fn attentionDecodeCore(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, pos: u32, wqn: *const CudaBuffer, wkn: *const CudaBuffer, front: bool, gate: ?*const CudaBuffer, indexed: ?bool) bool {
         const d = self.d;
         if (front) self.attentionFrontendDispatch(cmd, wqn, wkn, &self.kv_k[L], &self.kv_v[L], pos);
-        const qsa = indexed orelse (if (self.q4) |*state| state.qsaDispatch(self, cmd, L, &self.norm_buf, 1, pos, &self.inv_freq, d.rope_dim) else false);
+        const qsa = indexed orelse (if (self.q4) |*state| state.qsaDispatch(self, cmd, L, &self.norm_buf, 1, pos, &self.inv_freq, d.rope_dim, false) else false);
         // attention: out → attn_out_buf
         const seq_len = pos + 1;
         const attn = AttnPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = seq_len, .attn_scale_bits = 0, .sink_offset = L * d.n_head };
@@ -11320,15 +11339,16 @@ pub const ForwardCuda = struct {
         // (dmmvDispatch), bit for bit.
         const qkv_multi = self.use_qkv_multi and self.q4 != null and !norm_q8_ready and wq.info.type_ == .q8_0 and
             wk.info.type_ == .q8_0 and wv.info.type_ == .q8_0 and d.n_embd % 32 == 0;
-        // A token that selects key blocks in one workgroup runs its QSA
-        // indexer first (it reads only norm_buf), then that workgroup inside
-        // the projections' launch, beside their rows (ZINC_QKV_SELECT=0 keeps
-        // the selection after them). The merged launch follows only when the
-        // indexer reports it left the selection. Never in a captured graph:
-        // the choice depends on the position.
-        var indexed: ?bool = null;
+        // The token's QSA indexer reads only norm_buf: it launches beside the
+        // projections, ahead of them (qsaDispatchEarly). Without that, a token
+        // that selects key blocks in one workgroup runs its indexer first,
+        // then that workgroup inside the projections' launch, beside their
+        // rows (ZINC_QKV_SELECT=0 keeps the selection after them). The merged
+        // launch follows only when the indexer reports it left the selection.
+        // Never in a captured graph: the choice depends on the position.
+        var indexed: ?bool = if (qkv_multi) self.q4.?.qsaDispatchEarly(self, &cmd, L, &self.norm_buf, 1, pos, &self.inv_freq, d.rope_dim, false) else null;
         var merged = false;
-        if (qkv_multi and !self.capturing and self.q4.?.qkvSelects(L, pos)) {
+        if (indexed == null and qkv_multi and !self.capturing and self.q4.?.qkvSelects(L, pos)) {
             const r = self.q4.?.qsaDispatchScores(self, &cmd, L, &self.norm_buf, pos, &self.inv_freq, d.rope_dim);
             indexed = r.qsa;
             merged = r.deferred;
@@ -11422,7 +11442,7 @@ pub const ForwardCuda = struct {
         const live = self.chain_live;
         self.chain_live = null;
         if (comptime is_rocm) if (live) |l| if (l.cmd == @as(?*anyopaque, @ptrCast(cmd.handle)) and l.count == cmd.dispatch_count and l.out == x and !self.capturing) {
-            const wp = DmmvMultiWaitPush{ .p = mp.*, .target = self.chain_total };
+            const wp = DmmvMultiWaitPush{ .p = mp.*, .target = l.target };
             cmd.dispatchUnordered(&self.pipes.dmmv_multi4_wait, .{ rows, 1, 1 }, .{ dmmv_fast_block, 1, 1 }, &.{ w[0], w[1], w[2], w[3], x, y[0], y[1], y[2], y[3], &self.chain_buf }, &wp, @sizeOf(DmmvMultiWaitPush), 0);
             return;
         };
