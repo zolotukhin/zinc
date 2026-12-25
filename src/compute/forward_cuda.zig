@@ -48,6 +48,7 @@ const kv_storage = @import("kv_storage.zig");
 const paged_rows = @import("paged_rows.zig");
 const prefill_policy = @import("prefill_policy.zig");
 const mtp_draft_vocab = @import("mtp_draft_vocab.zig");
+const slot_rings = @import("slot_rings.zig");
 const tokenizer = @import("../model/tokenizer.zig");
 const qwen4_cuda = @import("qwen4_cuda.zig");
 const host_parallel = @import("host_parallel.zig");
@@ -296,6 +297,32 @@ const ssm_rows_max = 8;
 /// Byte-matches `SsmRowsChainPush` in kernels.cu: ssm_decode_fused_rows_nt's
 /// push and, for its _wait forms, the producers' total to wait for.
 const SsmRowsChainPush = extern struct { r: SsmDecodeRowsPush, target: u32 };
+/// Byte-matches `SsmSlotRowsPush` in kernels.cu (ssm_decode_slot_rows): decode's
+/// push for the layer, the sizes of a slot's regions, the producers' total to
+/// wait for, and each entry's slot, first row of the pass, position and
+/// slot_rings.Step.flags.
+const SsmSlotRowsPush = extern struct {
+    base: SsmDecodeFusedPush,
+    state_stride: u32,
+    conv_rows: u32 = slot_rings.conv_rows,
+    vec_rows: u32 = slot_rings.vec_rows,
+    target: u32 = 0,
+    slot: [ssm_rows_max]u32 = @splat(0),
+    row: [ssm_rows_max]u32 = @splat(0),
+    pos: [ssm_rows_max]u32 = @splat(0),
+    flags: [ssm_rows_max]u32 = @splat(0),
+};
+/// Byte-matches `SsmSlotHomePush` in kernels.cu (ssm_slot_rows_home).
+const SsmSlotHomePush = extern struct {
+    conv_channels: u32,
+    n_group: u32,
+    conv_rows: u32 = slot_rings.conv_rows,
+    vec_rows: u32 = slot_rings.vec_rows,
+    pos: u32,
+    n_replay: u32,
+    home_taps: u32,
+    home_first: u32,
+};
 
 /// Most tokens one ssm_decode_fused launch scans (a speculative verify). Its
 /// 16 blocks scan one token after another, so prefill keeps the wide kernels.
@@ -868,6 +895,8 @@ const Pipelines = struct {
     ssm_decode_fused_rows_nt_sig: CudaPipeline, // ... counting its blocks done for an early out projection (ROCm)
     ssm_decode_fused_rows_nt_wait: CudaPipeline, // ... launched early beside the input projections (ROCm)
     ssm_decode_fused_rows_nt_wait_sig: CudaPipeline, // both (ROCm)
+    ssm_decode_slot_rows: CudaPipeline, // the slots' states in rings by position (Q4SlotRings, ROCm)
+    ssm_slot_rows_home: CudaPipeline, // a slot's state out of those rings (ROCm)
     ssm_decode_fused_history: CudaPipeline, // ... keeping each verify row's state
     ssm_decode_fused_pp: CudaPipeline, // ... keeping each verify row's update vectors instead
     ssm_state_rollback: CudaPipeline, // the state after a verify's first rows, from those vectors
@@ -1777,10 +1806,14 @@ const Q4Slots = struct {
     can_draft: bool = false,
     /// Made by `mtpPrepare`.
     drafts: ?Q4SlotDrafts = null,
+    /// The recurrent state's form in shared passes (use_slot_rings).
+    rings: ?Q4SlotRings = null,
 
     fn deinit(self: *Q4Slots, allocator: std.mem.Allocator) void {
         if (self.drafts) |*dr| dr.deinit();
         self.drafts = null;
+        if (self.rings) |*rings| rings.deinit(allocator);
+        self.rings = null;
         inline for (.{ &self.view_kv_k, &self.view_kv_v, &self.view_ssm_state, &self.view_ssm_conv, &self.view_qsa_raw, &self.view_qsa_pooled, &self.view_ple_conv, &self.kv_k, &self.kv_v, &self.ssm_state, &self.ssm_conv, &self.qsa_raw, &self.qsa_pooled }) |field| {
             for (field.*) |*b| buffer.freeBuffer(b);
             allocator.free(field.*);
@@ -1809,6 +1842,56 @@ const Q4Slots = struct {
     fn split(ctx: ?*shim.CudaCtx, n: u32, stride: usize, backing: *CudaBuffer, views: []CudaBuffer, at: usize, step: usize) !void {
         backing.* = try buffer.createBuffer(ctx, @as(usize, n) * stride);
         for (0..n) |slot| views[slot * step + at] = try buffer.aliasBuffer(backing, slot * stride, stride);
+    }
+};
+
+/// The slots' recurrent state while they decode in shared passes, for each
+/// recurrent layer: a ring of update vectors and one of convolution inputs a
+/// slot, beside the state itself (slot_rings.zig). A slot enters at its first
+/// shared pass (enterSlotRings) and leaves them when something reads or
+/// replaces its ordinary state (settleSlotRings, dropSlotRings).
+const Q4SlotRings = struct {
+    /// [slots][slot_rings.conv_rows][conv_channels] and
+    /// [slots][slot_rings.vec_rows][ssmVecStride], one buffer a recurrent layer.
+    conv: []CudaBuffer = &.{},
+    vec: []CudaBuffer = &.{},
+    /// Non-owning views of one slot's rings, [slot * layers + L].
+    view_conv: []CudaBuffer = &.{},
+    view_vec: []CudaBuffer = &.{},
+    slot: [q4_max_slots]slot_rings.Ring = @splat(.{}),
+    /// The position each layer's state stands at, [slot * layers + L].
+    base: []u32 = &.{},
+    /// Each layer's number among the recurrent ones.
+    order: []u32 = &.{},
+
+    fn init(allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx, n: u32, layer_is_attn: []const bool, d: Derived) !Q4SlotRings {
+        const layers = layer_is_attn.len;
+        var self: Q4SlotRings = .{};
+        errdefer self.deinit(allocator);
+        inline for (.{ &self.conv, &self.vec }) |field| field.* = try Q4Slots.zeroed(allocator, layers);
+        inline for (.{ &self.view_conv, &self.view_vec }) |field| field.* = try Q4Slots.zeroed(allocator, n * layers);
+        self.base = try allocator.alloc(u32, n * layers);
+        @memset(self.base, 0);
+        self.order = try allocator.alloc(u32, layers);
+        var count: u32 = 0;
+        for (layer_is_attn, self.order, 0..) |attn, *order, li| {
+            order.* = count;
+            if (attn) continue;
+            count += 1;
+            try Q4Slots.split(ctx, n, @as(usize, slot_rings.conv_rows) * d.conv_channels * @sizeOf(f32), &self.conv[li], self.view_conv, li, layers);
+            try Q4Slots.split(ctx, n, @as(usize, slot_rings.vec_rows) * ssmVecStride(d.n_group) * @sizeOf(f32), &self.vec[li], self.view_vec, li, layers);
+        }
+        return self;
+    }
+
+    fn deinit(self: *Q4SlotRings, allocator: std.mem.Allocator) void {
+        inline for (.{ &self.view_conv, &self.view_vec, &self.conv, &self.vec }) |field| {
+            for (field.*) |*b| buffer.freeBuffer(b);
+            allocator.free(field.*);
+        }
+        allocator.free(self.base);
+        allocator.free(self.order);
+        self.* = .{};
     }
 };
 
@@ -2488,6 +2571,11 @@ pub const ForwardCuda = struct {
     /// (ssm_decode_fused_rows_nt_wait*). ZINC_SLOT_EARLY_SSM=0 keeps the step
     /// ordered. Read once at init.
     use_slot_early_ssm: bool = false,
+    /// With use_slot_ssm_nt, a slot pass keeps the slots' recurrent state in
+    /// rings by position (Q4SlotRings, ssm_decode_slot_rows): it writes each
+    /// token's vectors instead of the state. ZINC_SLOT_RINGS=0 writes the state
+    /// every pass. Read once at init.
+    use_slot_rings: bool = false,
     /// A slot pass's mixer launch (qwen4_hc_norm_down_up_tok<B>) goes early
     /// beside the out projection or expert down that writes its block
     /// output, whose blocks count themselves done (x_wait in kernels.cu), at
@@ -3061,6 +3149,8 @@ pub const ForwardCuda = struct {
         pipes.ssm_decode_fused_rows_nt_sig = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_rows_nt_sig");
         pipes.ssm_decode_fused_rows_nt_wait = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_rows_nt_wait");
         pipes.ssm_decode_fused_rows_nt_wait_sig = try init_guard.createPipeline(src.ptr, "ssm_decode_fused_rows_nt_wait_sig");
+        pipes.ssm_decode_slot_rows = try init_guard.createPipeline(src.ptr, "ssm_decode_slot_rows");
+        pipes.ssm_slot_rows_home = try init_guard.createPipeline(src.ptr, "ssm_slot_rows_home");
         pipes.dmmv_q8_0_btok8_r4x4_chain = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_btok8_r4x4_chain");
         inline for (.{ "2", "3", "4", "5", "6", "7" }, 0..) |suf, i| pipes.dmmv_q8_0_btok_r4_chain[i] = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_btok" ++ suf ++ "_r4_tr_chain");
         pipes.moe_router_topk_bf16_wait = try init_guard.createPipeline(src.ptr, "moe_router_topk_bf16_wait");
@@ -3492,6 +3582,7 @@ pub const ForwardCuda = struct {
         self.use_slot_ssm_nt = is_rocm and !is_level_zero and self.use_ssm_nt and envFlag("ZINC_SLOT_SSM_NT", true);
         self.use_slot_early_ssm_out = self.use_slot_ssm_nt and envFlag("ZINC_SLOT_EARLY_SSM_OUT", true);
         self.use_slot_early_ssm = self.use_slot_ssm_nt and envFlag("ZINC_SLOT_EARLY_SSM", true);
+        self.use_slot_rings = self.use_slot_ssm_nt and self.use_ssm_rows and envFlag("ZINC_SLOT_RINGS", true);
         self.use_slot_early_hc = is_rocm and !is_level_zero and envFlag("ZINC_SLOT_EARLY_HC", true);
         self.use_verify_early_hc = is_rocm and !is_level_zero and envFlag("ZINC_VERIFY_EARLY_HC", true);
         self.use_verify_early_ssm = is_rocm and !is_level_zero and envFlag("ZINC_VERIFY_EARLY_SSM", true);
@@ -4438,6 +4529,11 @@ pub const ForwardCuda = struct {
             if (pos >= s.ctx) return error.ContextOverflow;
             row.* = .{ .slot = slot, .pos = pos };
         }
+        if (s.rings) |*rings| for (slots, positions, 0..) |slot, pos, r| {
+            // A slot's rows are neighbours at consecutive positions.
+            if (r > 0 and slots[r - 1] == slot) std.debug.assert(positions[r - 1] + 1 == pos) else try self.enterSlotRings(slot, pos);
+            rings.slot[slot].next = pos + 1;
+        };
 
         const b = try self.ensureBatch(B);
         const sc = try st.batchScratch(ctx, B);
@@ -4741,6 +4837,14 @@ pub const ForwardCuda = struct {
                 // ZINC_SLOT_MTP=0: no drafting with several slots. A backlog's
                 // tokens are embedded from the device (drainSlotBacklog).
                 s.can_draft = !is_level_zero and self.q4MtpUnavailableReason() == null and self.embedRowsGather() != null and envFlag("ZINC_SLOT_MTP", true);
+                // The step's shape: a four-tap convolution over 512 channels a
+                // group, inputs loaded ahead (ssmFusedFlags).
+                if (self.use_slot_rings and self.use_ssm_prefetch and d.d_conv == 4 and d.conv_channels == 512 * d.n_group) {
+                    s.rings = Q4SlotRings.init(a, ctx, n, self.layer_is_attn[0..layers], d) catch |err| none: {
+                        log.warn("Qwen4: no memory for the slots' state rings ({s}); each pass writes their whole recurrent state", .{@errorName(err)});
+                        break :none null;
+                    };
+                }
             } else log.warn("Qwen4: this model or backend has no batched slot decode; slots decode one after another", .{});
         }
         if (q4.ple) |*p| {
@@ -4815,6 +4919,51 @@ pub const ForwardCuda = struct {
         if (slot >= s.n) return error.SlotStateNotAllocated;
         if (slot != s.active) try self.homeQ4Slot(.keep);
         self.selectQ4Slot(slot);
+        try self.settleSlotRings(slot);
+    }
+
+    /// `slot` decodes in a shared pass from `pos` on, `tokens` rows of it: its
+    /// state goes into the rings unless it is there. Its ordinary state must be
+    /// home (homeQ4Slot).
+    fn enterSlotRings(self: *ForwardCuda, slot: u32, pos: u32) !void {
+        const s = self.q4_slots.?;
+        const rings = if (s.rings) |*r| r else return;
+        // As the ordinary state would, it goes on from whatever it holds.
+        if (rings.slot[slot].on and rings.slot[slot].next != pos) try self.settleSlotRings(slot);
+        if (rings.slot[slot].on) return;
+        rings.slot[slot] = slot_rings.Ring.begin(pos);
+        @memset(rings.base[@as(usize, slot) * s.layers ..][0..s.layers], pos);
+    }
+
+    /// Give `slot` its ordinary recurrent state back, for whatever reads it:
+    /// the tokens it lags behind and the convolution's last inputs
+    /// (ssm_slot_rows_home). Returns after recording.
+    fn settleSlotRings(self: *ForwardCuda, slot: u32) !void {
+        const s = self.q4_slots orelse return;
+        const rings = if (s.rings) |*r| r else return;
+        const ring = &rings.slot[slot];
+        if (!ring.on) return;
+        const d = self.d;
+        const at = @as(usize, slot) * s.layers;
+        if (ring.next != ring.enter) {
+            var cmd = try command.beginCommand(self.ctx);
+            for (0..s.layers) |li| {
+                if (self.layer_is_attn[li]) continue;
+                const off = if (slot == s.active) &self.conv_off[li] else &s.conv_off[at + li];
+                const taps = ring.home(ring.next, off.*);
+                const push = SsmSlotHomePush{ .conv_channels = d.conv_channels, .n_group = d.n_group, .pos = ring.next, .n_replay = ring.next - rings.base[at + li], .home_taps = taps.taps, .home_first = taps.first };
+                cmd.dispatch(&self.pipes.ssm_slot_rows_home, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &.{ &s.view_ssm_state[at + li], &s.view_ssm_conv[at + li], &rings.view_conv[at + li], &rings.view_vec[at + li] }, &push, @sizeOf(SsmSlotHomePush), 0);
+                off.* = 0;
+            }
+            self.submit(cmd);
+        }
+        ring.on = false;
+    }
+
+    /// Forget what `slot` has in the rings: its state is of no further use.
+    fn dropSlotRings(self: *ForwardCuda, slot: u32) void {
+        const s = self.q4_slots orelse return;
+        if (s.rings) |*rings| rings.slot[slot].on = false;
     }
 
     /// Give the active slot its own regions back. A drafting cycle trades the
@@ -4903,7 +5052,10 @@ pub const ForwardCuda = struct {
     pub fn resetSlot(self: *ForwardCuda, slot: u32) !void {
         if (self.q4 != null) {
             // Clears the active state, so point it at the slot first.
-            if (self.q4_slots) |s| if (s.active == slot) try self.homeQ4Slot(.drop);
+            if (self.q4_slots) |s| if (slot < s.n) {
+                if (s.active == slot) try self.homeQ4Slot(.drop);
+                self.dropSlotRings(slot);
+            };
             try self.useQ4Slot(slot);
             return self.resetState();
         }
@@ -6034,8 +6186,9 @@ pub const ForwardCuda = struct {
     /// cycle traded goes back without a copy.
     pub fn slotMtpEnd(self: *ForwardCuda, slot: u32) void {
         const s = self.q4_slots orelse return;
-        const dr = if (s.drafts) |*dr| dr else return;
         if (slot >= s.n) return;
+        self.dropSlotRings(slot);
+        const dr = if (s.drafts) |*dr| dr else return;
         dr.slot[slot].ready = false;
         if (slot == s.active) self.homeQ4Slot(.drop) catch |err| log.err("request slot {d}: {s}", .{ slot, @errorName(err) });
     }
@@ -6049,7 +6202,10 @@ pub const ForwardCuda = struct {
         const dr = &s.drafts.?;
         const d = &dr.slot[slot];
         if (d.waiting == 0) return;
-        try self.useQ4Slot(slot);
+        // The block has K/V and indexer keys, so the slot's recurrent state may
+        // stay in the rings.
+        if (slot != s.active) try self.homeQ4Slot(.keep);
+        self.selectQ4Slot(slot);
         const width = self.q4MtpWidth();
         const rows = &dr.view_rows[slot];
         const pending = &dr.view_pending[slot];
@@ -11958,6 +12114,10 @@ pub const ForwardCuda = struct {
         const s = self.q4_slots.?;
         const rows = self.q4_rows;
         if (rows.len > ssm_rows_max or !self.use_ssm_rows) return false;
+        if (comptime is_rocm and !is_level_zero) if (s.rings) |*rings| {
+            self.ssmRingRowsDispatch(cmd, L, b, s, rings);
+            return true;
+        };
         var seen: u32 = 0;
         for (rows) |row| {
             const bit = @as(u32, 1) << @intCast(row.slot);
@@ -12020,6 +12180,62 @@ pub const ForwardCuda = struct {
         };
         cmd.dispatch(&self.pipes.ssm_decode_fused_rows, .{ d.n_group, B, 1 }, .{ 512, 1, 1 }, &.{ &b.qkv, &wconv.gpu_buffer, &s.ssm_conv[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &s.ssm_state[L], &b.z, &wnorm.gpu_buffer, &b.ssm_gn }, &push, @sizeOf(SsmDecodeRowsPush), 0);
         return true;
+    }
+
+    /// ssmRowsDispatch with the slots' state in rings by position
+    /// (ssm_decode_slot_rows): one entry a slot, with all its rows of the pass.
+    /// Early beside the input projections when they count their blocks done;
+    /// it counts its own for the out projection.
+    fn ssmRingRowsDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, b: *BatchScratch, s: *const Q4Slots, rings: *Q4SlotRings) void {
+        const d = self.d;
+        const wconv = self.layer(L, "ssm_conv1d.weight");
+        const wdt = self.layer(L, "ssm_dt.bias");
+        const wa = self.layer(L, "ssm_a");
+        const wnorm = self.layer(L, "ssm_norm.weight");
+        var push = SsmSlotRowsPush{
+            .base = .{
+                .conv_channels = d.conv_channels,
+                .d_conv = d.d_conv,
+                .kernel_is_f16 = boolU32(wconv.info.type_ == .f16),
+                .state_offset = 0,
+                .dt_rank = d.dt_rank,
+                .d_inner = d.d_inner,
+                .d_state = d.d_state,
+                .n_group = d.n_group,
+                .ssm_a_is_f16 = boolU32(wa.info.type_ == .f16),
+                .dt_bias_is_f16 = boolU32(wdt.info.type_ == .f16),
+                .gn_flags = self.ssmFusedFlags(wnorm),
+                .n_tok = 0,
+            },
+            .state_stride = d.ssm_state_len,
+        };
+        const rows = self.q4_rows;
+        var n: u32 = 0;
+        var r: usize = 0;
+        while (r < rows.len) : (n += 1) {
+            const slot = rows[r].slot;
+            var tokens: u32 = 1;
+            while (r + tokens < rows.len and rows[r + tokens].slot == slot) tokens += 1;
+            const at = @as(usize, slot) * s.layers + L;
+            // The active slot's offsets live in conv_off; the others' in the
+            // slots' copy (selectQ4Slot swaps them).
+            const off = if (slot == s.active) self.conv_off[L] else s.conv_off[at];
+            const step = rings.slot[slot].step(&rings.base[at], rows[r].pos, tokens, rings.order[L] + slot, off);
+            push.slot[n] = slot;
+            push.row[n] = @intCast(r);
+            push.pos[n] = step.pos;
+            push.flags[n] = step.flags();
+            r += tokens;
+        }
+        const live: ?u32 = if (self.use_slot_early_ssm) self.chainLiveNext(&b.qkv) else null;
+        push.target = live orelse self.chain_total;
+        const bufs = [_]*const CudaBuffer{ &b.qkv, &wconv.gpu_buffer, &s.ssm_conv[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &s.ssm_state[L], &b.z, &wnorm.gpu_buffer, &b.ssm_gn, &rings.conv[L], &rings.vec[L], &self.chain_buf };
+        if (comptime !is_rocm or is_level_zero) return;
+        if (live != null)
+            cmd.dispatchUnordered(&self.pipes.ssm_decode_slot_rows, .{ d.n_group, n, 1 }, .{ 512, 1, 1 }, &bufs, &push, @sizeOf(SsmSlotRowsPush), 0)
+        else
+            cmd.dispatch(&self.pipes.ssm_decode_slot_rows, .{ d.n_group, n, 1 }, .{ 512, 1, 1 }, &bufs, &push, @sizeOf(SsmSlotRowsPush), 0);
+        self.chainLiveSet(cmd, d.n_group * n, &b.ssm_gn);
     }
 
     fn ssmLayer(self: *ForwardCuda, L: u32) !void {

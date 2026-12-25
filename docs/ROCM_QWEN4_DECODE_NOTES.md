@@ -515,6 +515,45 @@ projection gains nothing. It is nearly idle for the 14 us in which the token mix
 computes, for the 11 us from the FFN mixer's input to the router's result, and for
 about 4 us before and at the start of either expert launch.
 
+## Several slots: the recurrent state in rings (built)
+
+A recurrent layer keeps 2 MB of state for each slot. Every shared pass read that
+state and wrote it back, one token further: at eight slots 34 MB a layer, more
+than the 27 MB of the layer's four input projections. But a token changes the
+state only by one key and value vector a head, 25 KB in all.
+
+`ssm_decode_slot_rows` therefore writes those vectors and the token's convolution
+input into two small rings by position, and leaves the state alone. The next pass
+loads the state, replays in registers the vectors of the tokens since then (at
+most seven), runs its own token and again writes only vectors. Every sixth pass
+also stores the replayed state. Layers and slots take turns, so each pass stores
+about a sixth of them. The replay repeats the step's fused multiply-adds in the
+same order, so every value is the one that a store and a load would have given.
+
+Two things follow from finding rows by position. A token that a verify rejects
+needs no undoing, because the next pass replays only the accepted ones and writes
+over the rest. And a slot can leave the rings at any time:
+`ssm_slot_rows_home` replays what is pending and gives back the ordinary state,
+which drafting alone and prompts still use.
+
+The first version took 235 vector registers, so that only one of its 512-thread
+blocks fitted a workgroup processor. The replayed vectors now go through local
+memory and the step loads its key and query a quarter at a time, which takes 192
+registers and fits two.
+
+Greedy 400-token replies on the R9700, tokens per second in total, both builds in
+one GPU window, every reply the same:
+
+| Requests | Before | Now   | Change |
+| -------- | ------ | ----- | ------ |
+| 2        | 262.1  | 270.1 | +3.1%  |
+| 4        | 401.4  | 418.7 | +4.3%  |
+| 8        | 491.9  | 502.6 | +2.2%  |
+
+The rings take 11 MB a slot. `ZINC_SLOT_RINGS=0` writes the state every pass
+again. `tools/validate_rocm_ssm_slot_rows.c` compares random chains of passes,
+with rejected tokens and trips home, word for word with decode's step.
+
 ## Other resident shapes (not built)
 
 Resident B-row forms (2-4 rows, the verify's) were exact but slower. In a

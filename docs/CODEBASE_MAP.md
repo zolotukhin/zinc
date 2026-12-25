@@ -217,6 +217,7 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | CUDA/ROCm scheduler and slot lifecycle  | `src/server/cuda_serve.zig`                                                          |
 | Overlapped multi-slot decode passes     | `src/server/slot_pipeline.zig` (`ZINC_SLOT_PIPELINE`)                                |
 | Per-slot request samplers               | `src/server/slot_samplers.zig` (`ZINC_SLOT_SAMPLING`)                                |
+| Slots' recurrent state by position      | `src/compute/slot_rings.zig` (`ZINC_SLOT_RINGS`)                                     |
 | Backend abstraction and memory planning | `src/gpu/`                                                                           |
 
 ### Tests and performance tooling
@@ -233,6 +234,7 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | Qwen4 2-7-row persistent multi4 and out projection against main   | `tools/validate_rocm_btok_persistent_rows.c`                                          |
 | Qwen4 verify launch folds against main's launches                 | `tools/validate_rocm_verify_folds.c`                                                  |
 | Qwen4 verify scan replaying a rejection, against main's rollback  | `tools/validate_rocm_ssm_replay.c`                                                    |
+| Qwen4 slot rows with the state in rings, against decode's step    | `tools/validate_rocm_ssm_slot_rows.c`                                                 |
 | ROCm launches on the shim's own queue against a CPU model         | `tools/validate_rocm_direct.c`                                                        |
 | Qwen4 Q8 KV kernels against their F32 twins                       | `tools/validate_rocm_q8kv_twins.c`                                                    |
 | ROCm DPP warp sums against main, kernel by kernel                 | `tools/validate_rocm_warp_dpp.c`                                                      |
