@@ -17,6 +17,11 @@ pub const block = 16;
 pub const ring = 4096;
 /// Rows that share one launch group of attention.
 pub const group = 16;
+/// Rows of a fold: a group that walks through all keys of its rows.
+pub const fold_group = 8;
+/// A pass over that many rows or more, all of whose keys are in the caches,
+/// takes folds. With fewer of them, many processors would have nothing to do.
+pub const fold_rows = 96;
 /// The most spans a row has.
 pub const max_spans = 32;
 /// Keys of a sliding layer's span, as a power of two.
@@ -106,34 +111,71 @@ pub fn treeRows(tokens: []const Token, parents: []const ?u32, out: []Row) void {
     }
 }
 
+/// The first rows of `rows`, up to `most`, that can share a group: of one text,
+/// with spans of one length; and the keys `first`..`last` that they see.
+const Group = struct {
+    rows: u32,
+    first: u32,
+    last: u32,
+    shift: u5,
+
+    fn of(kind: Kind, rows: []const Row, most: usize) Group {
+        const shift = spanShift(kind, rows[0].pos);
+        var g = Group{ .rows = 0, .first = none, .last = 0, .shift = shift };
+        for (rows[0..@min(rows.len, most)]) |row| {
+            if (row.slot != rows[0].slot or spanShift(kind, row.pos) != shift) break;
+            g.first = @min(g.first, firstKey(kind, row.pos));
+            g.last = @max(g.last, row.pos);
+            g.rows += 1;
+        }
+        return g;
+    }
+};
+
 /// The spans of one kind of layer for a pass's rows, which are in the order of
-/// their texts. Rows of one text with spans of one length share groups.
+/// their texts.
 /// @returns The part of `out` that was filled.
 pub fn planSpans(kind: Kind, rows: []const Row, out: []Span) []Span {
     var n: usize = 0;
-    var from: usize = 0;
+    var from: u32 = 0;
     while (from < rows.len) {
-        const shift = spanShift(kind, rows[from].pos);
-        var first = firstKey(kind, rows[from].pos);
-        var last = rows[from].pos;
-        var to = from + 1;
-        while (to < rows.len and to - from < group and rows[to].slot == rows[from].slot and spanShift(kind, rows[to].pos) == shift) : (to += 1) {
-            first = @min(first, firstKey(kind, rows[to].pos));
-            last = @max(last, rows[to].pos);
-        }
-        var span = first >> shift;
-        while (span <= last >> shift) : (span += 1) {
+        const g = Group.of(kind, rows[from..], group);
+        var span = g.first >> g.shift;
+        while (span <= g.last >> g.shift) : (span += 1) {
             out[n] = .{
-                .row = @intCast(from),
-                .rows = @intCast(to - from),
+                .row = from,
+                .rows = g.rows,
                 .slot = rows[from].slot,
-                .key = span << shift,
-                .end = @min((span + 1) << shift, last + 1),
-                .shift = shift,
+                .key = span << g.shift,
+                .end = @min((span + 1) << g.shift, g.last + 1),
+                .shift = g.shift,
             };
             n += 1;
         }
-        from = to;
+        from += g.rows;
+    }
+    return out[0..n];
+}
+
+/// The same rows' keys as folds: one entry a group, for all of its spans. Every
+/// row then has one partial result, which `spans` says.
+/// @returns The part of `out` that was filled.
+pub fn planFolds(kind: Kind, rows: []Row, out: []Span) []Span {
+    var n: usize = 0;
+    var from: u32 = 0;
+    while (from < rows.len) {
+        const g = Group.of(kind, rows[from..], fold_group);
+        out[n] = .{
+            .row = from,
+            .rows = g.rows,
+            .slot = rows[from].slot,
+            .key = g.first >> g.shift << g.shift,
+            .end = g.last + 1,
+            .shift = g.shift,
+        };
+        for (rows[from..][0..g.rows]) |*row| row.spans[@backingInt(kind)] = 1;
+        n += 1;
+        from += g.rows;
     }
     return out[0..n];
 }
@@ -171,6 +213,31 @@ test "a row's spans cover its keys once, however the pass is made up" {
                 try std.testing.expect(seen <= max_spans);
                 try std.testing.expectEqual(row.pos - first + 1, keys);
             }
+        }
+    }
+}
+
+test "a row is in one fold, which has all of its keys" {
+    var out: [max_rows]Span = undefined;
+    var rows: [max_rows]Row = undefined;
+    for ([_]u32{ 0, 100, 2040, 4090, 8190, 131000, 1048300 }) |start| {
+        for (&rows, 0..) |*row, i| row.* = plainRow(.{ .id = 0, .pos = start + @as(u32, @intCast(i)), .slot = @intCast(i / 100) });
+        for ([_]Kind{ .sliding, .global }) |kind| {
+            const folds = planFolds(kind, &rows, &out);
+            var next: u32 = 0;
+            for (folds) |fold| {
+                try std.testing.expectEqual(next, fold.row);
+                try std.testing.expect(fold.rows > 0 and fold.rows <= fold_group);
+                try std.testing.expectEqual(@as(u32, 0), fold.key % (@as(u32, 1) << @intCast(fold.shift)));
+                for (rows[fold.row..][0..fold.rows]) |row| {
+                    try std.testing.expectEqual(row.slot, fold.slot);
+                    try std.testing.expectEqual(@as(u32, spanShift(kind, row.pos)), fold.shift);
+                    try std.testing.expect(fold.key <= firstKey(kind, row.pos) and fold.end > row.pos);
+                    try std.testing.expectEqual(@as(u32, 1), row.spans[@backingInt(kind)]);
+                }
+                next += fold.rows;
+            }
+            try std.testing.expectEqual(@as(u32, max_rows), next);
         }
     }
 }

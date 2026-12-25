@@ -59,6 +59,7 @@ const Kernel = enum {
     glimmer_front_t2,
     glimmer_front_t4,
     glimmer_attention,
+    glimmer_attention_fold,
     glimmer_finish,
     glimmer_product_t1,
     glimmer_product_t2,
@@ -218,6 +219,8 @@ pub const ForwardGlimmer = struct {
     /// position it wants to know of.
     fresh: Buffer = none,
     draft_from: u32 = 0,
+    /// Passes over that many rows of prompts or more fold their attention.
+    fold_from: u32 = plan.fold_rows,
     /// Whether the drafter's taps hold the last tree's rows.
     tapped: bool = false,
     trees: [drafting.max_texts]tree.Tree = @splat(.{ .steps = .{}, .depth = 0 }),
@@ -562,13 +565,14 @@ pub const ForwardGlimmer = struct {
         errdefer for (self.held) |*held| held.forget();
         _ = shim.rocm_direct_launches(ctx, 1);
         buffer.upload(ctx, &self.ids, std.mem.sliceAsBytes(ids[0..n]));
-        buffer.upload(ctx, &self.row_plan, std.mem.sliceAsBytes(rows[0..n]));
+        const folds = parents == null and n >= self.fold_from;
         var span_count: [2]u32 = undefined;
         for ([_]plan.Kind{ .sliding, .global }, &span_count) |kind, *count| {
-            const spans = plan.planSpans(kind, rows[0..n], self.span_plan);
+            const spans = if (folds) plan.planFolds(kind, rows[0..n], self.span_plan) else plan.planSpans(kind, rows[0..n], self.span_plan);
             count.* = @intCast(spans.len);
             buffer.upload(ctx, &self.spans[@backingInt(kind)], std.mem.sliceAsBytes(spans));
         }
+        buffer.upload(ctx, &self.row_plan, std.mem.sliceAsBytes(rows[0..n]));
         if (parents == null) for (tokens) |t| self.beforeWrite(t.slot, t.pos);
         const settling = self.uploadPending();
         // Rows that the drafter wants to know of. They are part of their texts
@@ -618,13 +622,19 @@ pub const ForwardGlimmer = struct {
                 .block_mask = block_mask,
             });
             const spans = &self.spans[@backingInt(kind)];
-            self.launch(&cmd, .glimmer_attention, .{ span_count[@backingInt(kind)], kv_heads, 1 }, 512, &.{ &self.queries, &layer.cache, &self.tails, &self.row_plan, spans, &self.partials }, AttentionPush{
+            const attend = AttentionPush{
                 .window = if (kind == .sliding) plan.window else 0,
                 .slot_blocks = kv_heads * head_blocks,
                 .head_blocks = head_blocks,
                 .block_mask = block_mask,
                 .spans = plan.max_spans,
-            });
+            };
+            const tasks = [3]u32{ span_count[@backingInt(kind)], kv_heads, 1 };
+            if (folds) {
+                self.launch(&cmd, .glimmer_attention_fold, tasks, 256, &.{ &self.queries, &layer.cache, &self.row_plan, spans, &self.partials }, attend);
+            } else {
+                self.launch(&cmd, .glimmer_attention, tasks, 512, &.{ &self.queries, &layer.cache, &self.tails, &self.row_plan, spans, &self.partials }, attend);
+            }
             self.launch(&cmd, .glimmer_finish, .{ n, 1, 1 }, 512, &.{ &self.partials, &self.gates, &self.row_plan, &self.x_out.values, &self.x_out.scales }, FinishPush{
                 .tiles = t.count,
                 .spans = plan.max_spans,

@@ -578,6 +578,331 @@ __device__ __forceinline__ void attention(const u8* __restrict__ queries, const 
     if (half == 0u) *(float2*)(out + 8192u + j * 8u) = make_float2(top, total);
 }
 
+#define GLIMMER_V10(a) "v" #a "0", "v" #a "1", "v" #a "2", "v" #a "3", "v" #a "4", "v" #a "5", "v" #a "6", "v" #a "7", "v" #a "8", "v" #a "9"
+// The loop of `attention_fold`, by hand: a compiler that has all but ten registers in use copies them back and forth.
+// v0-63 the rows' results so far, v66-129 the span's sums, both [8 x 16 dimensions][8 queries]; v130-161 the queries;
+// v164-195 a stride's 32 scores, then their weights in the first 16; v196-227 two half blocks of keys or values;
+// v228-243 what this thread stages next; v64 and v65 the largest score and the sum of the weights since the span's
+// start, v249 and v250 of all before it. s44: nothing is in the sums yet. Dual instructions, and those with three
+// operands, read faster from registers whose numbers differ modulo 4.
+#define GLIMMER_FOLD_LOOP \
+    ".set gfW, 0\n" \
+    ".set gfS, 66\n" \
+    ".set gfQ, 130\n" \
+    ".set gfC, 164\n" \
+    ".set gfK, 196\n" \
+    ".set gfA, 228\n" \
+    /* This thread's 64 bytes of the stride d further on, if there is one: of its keys (kv 0) or values (4,096). */ \
+    ".macro GLF_FETCH d, kv\n" \
+    "  s_cmp_gt_u32 %[left], \\d\n" \
+    "  s_cselect_b32 s42, 64*\\d, 0\n" \
+    "  s_add_co_i32 s42, s42, %[key]\n" \
+    "  s_lshl_b32 s42, s42, 9\n" \
+    "  s_and_b32 s42, s42, %[ring]\n" \
+    "  s_add_nc_u64 s[40:41], %[own], s[42:43]\n" \
+    "  s_wait_alu depctr_sa_sdst(0)\n" \
+    "  v_and_b32_e32 v[gfA], 0xfff, %[ls]\n" \
+    "  global_load_b128 v[gfA+4:gfA+7], v[gfA], s[40:41] offset:8192+\\kv\n" \
+    "  global_load_b128 v[gfA+8:gfA+11], v[gfA], s[40:41] offset:16384+\\kv\n" \
+    "  global_load_b128 v[gfA+12:gfA+15], v[gfA], s[40:41] offset:24576+\\kv\n" \
+    "  global_load_b128 v[gfA:gfA+3], v[gfA], s[40:41] offset:\\kv\n" \
+    ".endm\n" \
+    ".macro GLF_STORE at\n" \
+    "  s_wait_loadcnt 0x0\n" \
+    "  ds_store_b128 %[ls], v[gfA:gfA+3] offset:\\at\n" \
+    "  ds_store_b128 %[ls], v[gfA+4:gfA+7] offset:4096+\\at\n" \
+    "  ds_store_b128 %[ls], v[gfA+8:gfA+11] offset:8192+\\at\n" \
+    "  ds_store_b128 %[ls], v[gfA+12:gfA+15] offset:12288+\\at\n" \
+    ".endm\n" \
+    /* Four of the eight 512-byte slices of 16 positions, half block h of eight. */ \
+    ".macro GLF_SLICES h, at\n" \
+    "  .irp i, 0, 1, 2, 3\n" \
+    "    ds_load_b128 v[gfK+16*((\\h)&1)+4*\\i:gfK+16*((\\h)&1)+4*\\i+3], %[lr] offset:\\at+2048*(\\h)+512*\\i\n" \
+    "  .endr\n" \
+    ".endm\n" \
+    /* v (one value a query) to eight registers from `to` on: those of the queries this half wave has sums of. */ \
+    ".macro GLF_SPREAD v, to\n" \
+    "  v_permlane16_b32 v246, \\v, 0xfedcba98, %[sel] op_sel:[1,0]\n" \
+    "  v_cndmask_b32_e64 v246, \\v, v246, %[upper]\n" \
+    "  .irp i, 0, 1, 2, 3, 4, 5, 6, 7\n" \
+    "    v_permlane16_b32 v[\\to+\\i], v246, 0x11111111*\\i, 0x11111111*\\i\n" \
+    "  .endr\n" \
+    ".endm\n" \
+    /* Every sum times its query's factor, of eight from `by` on. */ \
+    ".macro GLF_SCALE by\n" \
+    "  .set gfi, 0\n" \
+    "  .rept 32\n" \
+    "    v_dual_mul_f32 v[gfS+gfi], v[\\by+(gfi&7)], v[gfS+gfi] :: v_dual_mul_f32 v[gfS+gfi+1], v[\\by+(gfi&7)+1], v[gfS+gfi+1]\n" \
+    "    .set gfi, gfi+2\n" \
+    "  .endr\n" \
+    ".endm\n" \
+    ".macro GLF_SCORE h\n" \
+    "  .if (\\h) < 7\n" \
+    "    s_wait_dscnt 0x4\n" \
+    "  .else\n" \
+    "    s_wait_dscnt 0x0\n" \
+    "  .endif\n" \
+    "  .irp i, 0, 1, 2, 3\n" \
+    "    .if ((\\h)&1)+\\i == 0\n" \
+    "      v_wmma_f32_16x16x16_f16 v[gfC+4*(\\h):gfC+4*(\\h)+7], v[gfK:gfK+3], v[gfQ:gfQ+3], 0\n" \
+    "    .else\n" \
+    "      v_wmma_f32_16x16x16_f16 v[gfC+8*((\\h)/2):gfC+8*((\\h)/2)+7], v[gfK+16*((\\h)&1)+4*\\i:gfK+16*((\\h)&1)+4*\\i+3], v[gfQ+16*((\\h)&1)+4*\\i:gfQ+16*((\\h)&1)+4*\\i+3], v[gfC+8*((\\h)/2):gfC+8*((\\h)/2)+7]\n" \
+    "    .endif\n" \
+    "    .if (\\h) > 1 && (\\i&1)\n" \
+    "      .set gfi, gfC+8*((\\h)/2-1)+4*((\\h)&1)+(\\i&2)\n" \
+    "      .if (\\h) == 2 && \\i == 1\n" \
+    "        v_max3_num_f32 v244, v64, v[gfi], v[gfi+1]\n" \
+    "      .else\n" \
+    "        v_max3_num_f32 v244, v244, v[gfi], v[gfi+1]\n" \
+    "      .endif\n" \
+    "    .endif\n" \
+    "  .endr\n" \
+    "  .if (\\h) < 6\n" \
+    "    GLF_SLICES (\\h)+2, 0\n" \
+    "  .endif\n" \
+    ".endm\n" \
+    /* fresh 1: the sums start here. */ \
+    ".macro GLF_VALUE h, fresh\n" \
+    "  .if (\\h) < 7\n" \
+    "    s_wait_dscnt 0x4\n" \
+    "  .else\n" \
+    "    s_wait_dscnt 0x0\n" \
+    "  .endif\n" \
+    "  .irp i, 0, 1, 2, 3\n" \
+    "    .set gfs, gfS+32*((\\h)&1)+8*\\i\n" \
+    "    .if \\fresh\n" \
+    "      v_wmma_f32_16x16x16_f16 v[gfs:gfs+7], v[gfC+4*((\\h)/2):gfC+4*((\\h)/2)+3], v[gfK+16*((\\h)&1)+4*\\i:gfK+16*((\\h)&1)+4*\\i+3], 0\n" \
+    "    .else\n" \
+    "      v_wmma_f32_16x16x16_f16 v[gfs:gfs+7], v[gfC+4*((\\h)/2):gfC+4*((\\h)/2)+3], v[gfK+16*((\\h)&1)+4*\\i:gfK+16*((\\h)&1)+4*\\i+3], v[gfs:gfs+7]\n" \
+    "    .endif\n" \
+    "    .if \\i&1\n" \
+    "      v_fma_mix_f32 v65, v[gfC+2*(\\h)+\\i/2], 1.0, v65 op_sel:[1,0,0] op_sel_hi:[1,0,0]\n" \
+    "    .else\n" \
+    "      v_fma_mix_f32 v65, v[gfC+2*(\\h)+\\i/2], 1.0, v65 op_sel_hi:[1,0,0]\n" \
+    "    .endif\n" \
+    "  .endr\n" \
+    "  .if (\\h) < 6\n" \
+    "    GLF_SLICES (\\h)+2, 16384\n" \
+    "  .endif\n" \
+    ".endm\n" \
+    "  s_mov_b32 s43, 0\n" \
+    "  s_mov_b32 s44, 1\n" \
+    "  .irp i, 0, 1, 2, 3, 4, 5, 6, 7\n" \
+    "    global_load_b128 v[gfQ+4*\\i:gfQ+4*\\i+3], %[lr], %[queries] offset:512*\\i\n" \
+    "  .endr\n" \
+    "  .set gfi, 0\n" \
+    "  .rept 32\n" \
+    "    v_dual_mov_b32 v[gfW+gfi], 0 :: v_dual_mov_b32 v[gfW+gfi+1], 0\n" \
+    "    .set gfi, gfi+2\n" \
+    "  .endr\n" \
+    "  v_mov_b32_e32 v64, %[least]\n" \
+    "  v_mov_b32_e32 v65, 0\n" \
+    "  v_mov_b32_e32 v249, %[least]\n" \
+    "  v_mov_b32_e32 v250, 0\n" \
+    "  GLF_FETCH 0, 0\n" \
+    "  GLF_STORE 0\n" \
+    "  GLF_FETCH 0, 4096\n" \
+    "  GLF_STORE 16384\n" \
+    "  GLF_FETCH 1, 0\n" \
+    "  v_xor_b32_e32 %[ls], 0x8000, %[ls]\n" \
+    "  s_wait_dscnt 0x0\n" \
+    "  s_barrier_signal -1\n" \
+    ".p2align 6\n" \
+    ".Lglf_next_%=:\n" \
+    /* The keys. What this thread stored for the next half stride, and read of the last one, is done. */ \
+    "  s_barrier_wait -1\n" \
+    "  s_wait_dscnt 0x0\n" \
+    "  s_barrier_signal -1\n" \
+    "  GLF_STORE 0\n" \
+    "  GLF_FETCH 1, 4096\n" \
+    "  s_add_co_i32 s46, %[key], 63\n" \
+    "  s_cmp_ge_u32 s46, %[from]\n" \
+    "  s_cselect_b32 s47, 1, 0\n" \
+    "  s_cmp_le_u32 %[key], %[pos]\n" \
+    "  s_cselect_b32 s47, s47, 0\n" \
+    "  s_cmp_eq_u32 s47, 0\n" \
+    "  s_cbranch_scc1 .Lglf_scored_%=\n" \
+    "  GLF_SLICES 0, 0\n" \
+    "  GLF_SLICES 1, 0\n" \
+    "  .irp h, 0, 1, 2, 3, 4, 5, 6, 7\n" \
+    "    GLF_SCORE \\h\n" \
+    "  .endr\n" \
+    "  s_cmp_lt_u32 %[key], %[from]\n" \
+    "  s_cbranch_scc1 .Lglf_edge_%=\n" \
+    "  s_cmp_le_u32 s46, %[pos]\n" \
+    "  s_cbranch_scc1 .Lglf_inside_%=\n" \
+    ".Lglf_edge_%=:\n" /* some of the keys are not this row's */ \
+    "  s_sub_co_i32 s48, %[key], %[from]\n" \
+    "  s_sub_co_i32 s49, %[pos], %[from]\n" \
+    "  s_wait_alu depctr_sa_sdst(0)\n" \
+    "  v_mov_b32_e32 v248, 0xff800000\n" \
+    "  v_lshrrev_b32_e32 v244, 5, %[lr]\n" \
+    "  v_and_b32_e32 v244, 8, v244\n" \
+    "  v_add_nc_u32_e32 v244, s48, v244\n" \
+    "  .irp b, 0, 1, 2, 3\n" \
+    "    .irp i, 0, 1, 2, 3, 4, 5, 6, 7\n" \
+    "      v_add_nc_u32_e32 v246, 16*\\b+\\i, v244\n" \
+    "      v_cmp_lt_u32_e64 s[50+\\i], s49, v246\n" \
+    "    .endr\n" \
+    "    s_wait_alu depctr_va_sdst(0)\n" \
+    "    .irp i, 0, 1, 2, 3, 4, 5, 6, 7\n" \
+    "      v_cndmask_b32_e64 v[gfC+8*\\b+\\i], v[gfC+8*\\b+\\i], v248, s[50+\\i]\n" \
+    "    .endr\n" \
+    "  .endr\n" \
+    "  v_max3_num_f32 v244, v64, v[gfC], v[gfC+1]\n" \
+    "  .set gfi, 2\n" \
+    "  .rept 11\n" \
+    "    v_max3_num_f32 v244, v244, v[gfC+gfi], v[gfC+gfi+1]\n" \
+    "    .set gfi, gfi+2\n" \
+    "  .endr\n" \
+    ".Lglf_inside_%=:\n" \
+    "  v_max3_num_f32 v245, v[gfC+24], v[gfC+25], v[gfC+26]\n" \
+    "  v_max3_num_f32 v246, v[gfC+27], v[gfC+28], v[gfC+29]\n" \
+    "  v_max3_num_f32 v244, v244, v[gfC+30], v[gfC+31]\n" \
+    "  s_delay_alu instid0(VALU_DEP_1)\n" \
+    "  v_max3_num_f32 v244, v244, v245, v246\n" \
+    "  s_delay_alu instid0(VALU_DEP_1)\n" \
+    "  v_permlanex16_b32 v246, v244, %[sel], 0xfedcba98 op_sel:[1,0]\n" \
+    "  s_delay_alu instid0(VALU_DEP_1)\n" \
+    "  v_max_num_f32_e32 v247, v244, v246\n" \
+    "  s_cmp_lg_u32 s44, 0\n" \
+    "  s_cbranch_scc1 .Lglf_steady_%=\n" \
+    "  v_cmp_neq_f32_e32 vcc_lo, v247, v64\n" \
+    "  s_cbranch_vccz .Lglf_steady_%=\n" \
+    "  v_sub_f32_e32 v244, v64, v247\n" \
+    "  v_exp_f32_e32 v244, v244\n" \
+    "  v_mul_f32_e32 v65, v65, v244\n" \
+    "  GLF_SPREAD v244, gfK\n" \
+    "  GLF_SCALE gfK\n" \
+    ".Lglf_steady_%=:\n" \
+    "  v_mov_b32_e32 v64, v247\n" \
+    "  v_mov_b32_e32 v245, v247\n" \
+    "  .set gfi, 0\n" \
+    "  .rept 8\n" \
+    "    v_dual_sub_f32 v[gfC+gfi], v[gfC+gfi], v247 :: v_dual_subrev_f32 v[gfC+gfi+1], v247, v[gfC+gfi+1]\n" \
+    "    v_dual_sub_f32 v[gfC+gfi+2], v[gfC+gfi+2], v245 :: v_dual_subrev_f32 v[gfC+gfi+3], v245, v[gfC+gfi+3]\n" \
+    "    .set gfi, gfi+4\n" \
+    "  .endr\n" \
+    "  .set gfi, 0\n" \
+    "  .rept 32\n" \
+    "    v_exp_f32_e32 v[gfC+gfi], v[gfC+gfi]\n" \
+    "    .set gfi, gfi+1\n" \
+    "  .endr\n" \
+    "  .set gfi, 0\n" \
+    "  .rept 16\n" \
+    "    v_fma_mixlo_f16 v[gfC+gfi], v[gfC+2*gfi], 1.0, 0\n" \
+    "    v_fma_mixhi_f16 v[gfC+gfi], v[gfC+2*gfi+1], 1.0, 0\n" \
+    "    .set gfi, gfi+1\n" \
+    "  .endr\n" \
+    ".Lglf_scored_%=:\n" \
+    /* The values. */ \
+    "  s_barrier_wait -1\n" \
+    "  s_wait_dscnt 0x0\n" \
+    "  s_cmp_eq_u32 %[left], 1\n" \
+    "  s_cbranch_scc1 .Lglf_last_%=\n" \
+    "  s_barrier_signal -1\n" \
+    ".Lglf_last_%=:\n" \
+    "  GLF_STORE 16384\n" \
+    "  GLF_FETCH 2, 0\n" \
+    "  s_cmp_eq_u32 s47, 0\n" \
+    "  s_cbranch_scc1 .Lglf_done_%=\n" \
+    "  GLF_SLICES 0, 16384\n" \
+    "  GLF_SLICES 1, 16384\n" \
+    "  s_cmp_eq_u32 s44, 0\n" \
+    "  s_cbranch_scc1 .Lglf_going_%=\n" \
+    "  GLF_VALUE 0, 1\n" \
+    "  GLF_VALUE 1, 1\n" \
+    "  s_mov_b32 s44, 0\n" \
+    "  s_branch .Lglf_more_%=\n" \
+    ".Lglf_going_%=:\n" \
+    "  GLF_VALUE 0, 0\n" \
+    "  GLF_VALUE 1, 0\n" \
+    ".Lglf_more_%=:\n" \
+    "  .irp h, 2, 3, 4, 5, 6, 7\n" \
+    "    GLF_VALUE \\h, 0\n" \
+    "  .endr\n" \
+    "  s_add_co_i32 s46, %[key], 64\n" \
+    "  s_and_b32 s48, s46, %[span]\n" \
+    "  s_cbranch_scc0 .Lglf_fold_%=\n" \
+    "  s_cmp_le_u32 s46, %[pos]\n" \
+    "  s_cbranch_scc1 .Lglf_done_%=\n" \
+    ".Lglf_fold_%=:\n" /* the end of a span: what `finish` does with its partial result */ \
+    "  v_permlanex16_b32 v244, v65, %[sel], 0xfedcba98 op_sel:[1,0]\n" \
+    "  v_max_num_f32_e32 v163, v249, v64\n" \
+    "  v_add_f32_e32 v65, v65, v244\n" \
+    "  v_sub_f32_e32 v244, v249, v163\n" \
+    "  v_sub_f32_e32 v248, v64, v163\n" \
+    "  v_exp_f32_e32 v244, v244\n" \
+    "  v_exp_f32_e32 v248, v248\n" \
+    "  v_mov_b32_e32 v249, v163\n" \
+    "  v_mul_f32_e32 v65, v65, v248\n" \
+    "  v_fma_f32 v250, v250, v244, v65\n" \
+    "  GLF_SPREAD v248, gfK\n" \
+    "  GLF_SPREAD v244, gfK+9\n" \
+    "  GLF_SCALE gfK\n" \
+    "  .set gfi, 0\n" \
+    "  .rept 64\n" \
+    "    v_fma_f32 v[gfW+gfi], v[gfW+gfi], v[gfK+9+(gfi&7)], v[gfS+gfi]\n" \
+    "    .set gfi, gfi+1\n" \
+    "  .endr\n" \
+    "  v_mov_b32_e32 v64, %[least]\n" \
+    "  v_mov_b32_e32 v65, 0\n" \
+    "  s_mov_b32 s44, 1\n" \
+    ".Lglf_done_%=:\n" \
+    "  v_xor_b32_e32 %[lr], 0x8000, %[lr]\n" \
+    "  v_xor_b32_e32 %[ls], 0x8000, %[ls]\n" \
+    "  s_add_co_i32 %[key], %[key], 64\n" \
+    "  s_add_co_i32 %[left], %[left], -1\n" \
+    "  s_wait_alu depctr_sa_sdst(0)\n" \
+    "  s_cmp_lg_u32 %[left], 0\n" \
+    "  s_cbranch_scc1 .Lglf_next_%=\n" \
+    ".irp m, FETCH, STORE, SLICES, SPREAD, SCALE, SCORE, VALUE\n" \
+    "  .purgem GLF_\\m\n" \
+    ".endr\n"
+
+// Rows of a prompt, whose keys are all in the caches. A tile of them needs the same window, so a group walks through it once
+// and puts each row's spans together in registers, by the same sums in the same order as `attention` and `finish`: the
+// partial results of a pass's 256 rows would not fit into the last-level cache. A row leaves one partial result.
+// Shared memory holds the keys and values of this stride of 64 and of the next. A thread stores its part of the half
+// stride after the next one before it computes, so a group's waves may be half a stride apart.
+// Two groups fit a WGP, and each then has one of the two halves of its shared memory to itself.
+// grid = {folds, 2 K/V heads}, 256 threads: a wave is a row's 16 queries.
+__device__ __forceinline__ void attention_fold(const u8* __restrict__ queries, const u8* __restrict__ cache, const Row* rows, const Span* spans, u8* __restrict__ partials,
+                                               AttentionPush pc) {
+    __shared__ __align__(16) char stage[4 * 16384];
+    const unsigned tid = threadIdx.x, wave = tid >> 5, kv_head = blockIdx.y;
+    const Span span = spans[blockIdx.x];
+    const bool present = wave < uniform(span.rows);
+    const unsigned row = uniform(span.row + (present ? wave : 0u)), at = uniform(rows[row].pos);
+    // A wave without a row takes part in no stride: none has keys from ~0 to 0.
+    const unsigned pos = present ? at : 0u, from = !present ? ~0u : pc.window != 0u && at + 1u > pc.window ? at + 1u - pc.window : 0u;
+    unsigned key = uniform(span.key), left = uniform(span.end) - key + 63u >> 6;
+    const unsigned shared = (unsigned)(size_t)(__attribute__((address_space(3))) char*)stage;
+    unsigned long long out = (unsigned long long)partials + ((size_t)row * pc.spans * 2u + kv_head) * kPartial;
+    unsigned read = shared + (tid & 31u) * 16u, write = shared + tid * 16u;
+    F32x8 whole[8];
+    float top, total;
+    asm volatile(GLIMMER_FOLD_LOOP
+        : "=&{v[0:7]}"(whole[0]), "=&{v[8:15]}"(whole[1]), "=&{v[16:23]}"(whole[2]), "=&{v[24:31]}"(whole[3]), "=&{v[32:39]}"(whole[4]), "=&{v[40:47]}"(whole[5]),
+          "=&{v[48:55]}"(whole[6]), "=&{v[56:63]}"(whole[7]), "=&{v249}"(top), "=&{v250}"(total),
+          [key] "+&s"(key), [left] "+&s"(left), "+&s"(out), [lr] "+&v"(read), [ls] "+&v"(write)
+        : [own] "s"((unsigned long long)cache + ((unsigned long long)uniform(span.slot) * pc.slot_blocks + kv_head * pc.head_blocks) * 8192u),
+          [queries] "s"((unsigned long long)queries + ((unsigned long long)row * 2u + kv_head) * 4096u), [from] "s"(from), [pos] "s"(pos),
+          [ring] "s"(pc.block_mask * 8192u), [span] "s"((1u << uniform(span.shift)) - 1u), [sel] "s"(0x76543210u), [upper] "s"(0xffff0000u), [least] "s"(-3.4e38f),
+          "v"(read)
+        : "memory", "scc", "vcc", "s40", "s41", "s42", "s43", "s44", "s46", "s47", "s48", "s49", "s50", "s51", "s52", "s53", "s54", "s55", "s56", "s57", "v64", "v65", GLIMMER_V10(7), GLIMMER_V10(8), GLIMMER_V10(9), GLIMMER_V10(10),
+          GLIMMER_V10(11), GLIMMER_V10(12), GLIMMER_V10(13), GLIMMER_V10(14), GLIMMER_V10(15), GLIMMER_V10(16), GLIMMER_V10(17), GLIMMER_V10(18), GLIMMER_V10(19), GLIMMER_V10(20),
+          GLIMMER_V10(21), GLIMMER_V10(22), "v66", "v67", "v68", "v69", GLIMMER_V10(23), "v240", "v241", "v242", "v243", "v244", "v245", "v246", "v247", "v248");
+    if (!present) return;
+    const unsigned lane = read >> 4 & 31u, half = lane >> 4;
+    for (unsigned s = 0; s < 8; ++s) {
+        auto* to = (__attribute__((address_space(1))) float4*)(out + s * 1024u + lane * 32u);
+        to[0] = make_float4(whole[s][0], whole[s][1], whole[s][2], whole[s][3]);
+        to[1] = make_float4(whole[s][4], whole[s][5], whole[s][6], whole[s][7]);
+    }
+    if (half == 0u) *(__attribute__((address_space(1))) float2*)(out + 8192u + lane * 8u) = make_float2(top, total);
+}
+
 struct FinishPush { unsigned tiles, spans, kind; }; // kind: 0 sliding, 1 global
 
 // One row: its spans' values together, over the sum of their weights, times the gate, quantized as the output product's
@@ -1256,6 +1581,8 @@ GLIMMER_KERNEL(glimmer_norm, 416, 10)(float* hidden, const float* delta, const f
 GLIMMER_KERNEL(glimmer_embed, 416, 10)(const unsigned char* table, const unsigned* tokens, float* hidden, glimmer::EmbedPush pc) { glimmer::embed(table, tokens, hidden, pc); }
 GLIMMER_KERNEL(glimmer_attention, 512, 8)(const unsigned char* queries, const unsigned char* cache, const unsigned char* tails, const glimmer::Row* rows, const glimmer::Span* spans,
     unsigned char* partials, glimmer::AttentionPush pc) { glimmer::attention(queries, cache, tails, rows, spans, partials, pc); }
+GLIMMER_KERNEL(glimmer_attention_fold, 256, 5)(const unsigned char* queries, const unsigned char* cache, const glimmer::Row* rows, const glimmer::Span* spans, unsigned char* partials,
+    glimmer::AttentionPush pc) { glimmer::attention_fold(queries, cache, rows, spans, partials, pc); }
 GLIMMER_KERNEL(glimmer_finish, 512, 8)(const unsigned char* partials, const float* gates, const glimmer::Row* rows, unsigned char* x, unsigned char* xs, glimmer::FinishPush pc) {
     glimmer::finish(partials, gates, rows, x, xs, pc);
 }
