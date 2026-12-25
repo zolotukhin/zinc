@@ -404,7 +404,10 @@ Microseconds for the whole head, from the input to the token, with those inputs:
 
 The draft head scores the first 65,536 rows only. The passes also start early
 now: the second waits inside the kernel for the first one's blocks, and the
-first for the input's, which saves two gaps between launches.
+first for the input's, which saves two gaps between launches. These times come
+from a loop over the head alone. That leaves the draft head's 38 MB in the
+card's 64 MB last-level cache. In a real cycle the verify before it has replaced
+them, and it takes 73 to 88 us.
 
 Whole replies on the R9700, tokens per second, each pair from one run with the
 same text:
@@ -425,6 +428,92 @@ own needs less arithmetic, but left a median of 304 rows in reach instead of 22.
 And scoring those rows exactly at once, without the second layer, was no faster
 on the real head. It would also read them all from host memory in the 16 GB
 layout, where the exact head stays there.
+
+## A few rows' layers read their weights before they wait (built)
+
+A pass of two to four rows, a short verify's or that many request slots', is
+nearly all weights to read. Three rows of a recurrent layer that use 18 experts
+need 93 MB, 148 us of the R9700's memory, and took 213 us. The launches already
+started early, but a block read most of its weights only when its input was
+there, so the memory idled whenever one launch ended and the next began.
+
+The kernels in `src/shaders/cuda/qwen4_rows.cu` turn that around. A wave owns
+whole rows of a weight matrix, reads all of them into registers, and only then
+waits for the launch that writes its input. A layer is now this chain
+(`ZINC_QWEN4_ROWS=0` keeps the plain kernels):
+
+| Launch             | Blocks (3 rows) | Starts beside                | Waits for                              |
+| ------------------ | --------------- | ---------------------------- | -------------------------------------- |
+| Token mixer        | 108             | The last layer's expert down | The last mixer's streams, its input    |
+| Input projections  | 388             | The token mixer              | The token mixer                        |
+| SSM step           | 16              | The input projections        | The input projections                  |
+| Output projection  | 64              | The SSM step                 | The SSM step                           |
+| FFN mixer          | 108             | The output projection        | The token mixer, the output projection |
+| Router             | 16              | The FFN mixer                | The FFN mixer                          |
+| Expert gate and up | 1,601           | Nothing: it stays in order   |                                        |
+| Expert down        | 128             | Nothing: it stays in order   |                                        |
+
+Three things made the difference between an early launch that helps and one that
+does not:
+
+- **At most three weight loads on the way per wave.** A compute unit works its
+  loads off in order, whichever wave they are from. When every wave issued all of
+  its loads at once, one whose input was ready still waited for the others'
+  weights before it got that input. `s_wait_loadcnt 3` after each group of loads
+  took a layer from 192.9 to 187.1 us; 1, 6 and 12 were all slower.
+- **What a block reads before its wait needs a wait of its own.** The FFN mixer
+  reads the streams and the inject values early, which the token mixer writes.
+  Its blocks now count those writes done too, and the FFN mixer waits for that
+  count first. In the bench the order had always come out right by chance.
+- **Two ticket counters.** A mixer's blocks take their roles in the order in which
+  they start. An FFN mixer's may start before the token mixer's have all drawn a
+  ticket, so the two draw from different words.
+
+Starting the expert launches early as well gained at most 0.4% and is left out.
+Mixers split into three launches of their own lost 6% to the one launch.
+
+`tools/validate_rocm_qwen4_rows.c` compares each kernel, then whole layers
+launched as a verify launches them, with the plain launches in order: 1,476
+outputs, every word the same. Speculative cycles on the R9700, in one server
+whose cycles took turns between the old kernels and these:
+
+| Cycle            | Cycles of each kind | Verify, before | Verify, now    | Whole cycle |
+| ---------------- | ------------------- | -------------- | -------------- | ----------- |
+| 1 draft, 2 rows  | 912                 | 8,022 us       | 7,073 us, -12% | -11.2%      |
+| 2 drafts, 3 rows | 1,221               | 8,593 us       | 7,544 us, -12% | -11.2%      |
+| 3 drafts, 4 rows | 700                 | 9,623 us       | 8,306 us, -14% | -12.1%      |
+
+Whole replies, tokens per second in total, both builds in one GPU window and the
+same text in every pair:
+
+| Server                                                      | Before | Now   | Change |
+| ----------------------------------------------------------- | ------ | ----- | ------ |
+| One request, greedy, MTP                                    | 207.2  | 235.0 | +13.4% |
+| One request, temperature 0.7, top-p 0.95, top-k 20          | 200.7  | 230.9 | +15.0% |
+| One request, temperature 1, top-k 64                        | 192.4  | 222.7 | +15.7% |
+| One request, temperature 1, top-k 0, repetition penalty 1.1 | 184.5  | 208.7 | +13.1% |
+| One request after 30,000 tokens                             | 223.4  | 248.2 | +11.1% |
+| One request after 200,000 tokens                            | 229.9  | 259.4 | +12.8% |
+| One request, the 16 GB cards' layout                        | 188.4  | 210.2 | +11.6% |
+| Two requests                                                | 240.7  | 262.0 | +8.8%  |
+| Three requests                                              | 312.1  | 349.8 | +12.1% |
+| Four requests                                               | 369.1  | 398.8 | +8.0%  |
+| Four requests, temperature 1                                | 360.7  | 388.5 | +7.7%  |
+
+The layer with 18 experts now takes 181 us. In a trace of three-row verifies in a
+server, where 15 experts are more usual, a recurrent layer takes 174 us: 12 in the
+token mixer once the last layer's experts are done, 48 in the input projections,
+28 in the SSM step and the output projection, 13 in the FFN mixer and the router,
+and 72 in the two expert launches with the gaps before them. An attention layer
+takes 202 us. Its attention launches and its output projection still run one after
+another, 61 us in all.
+
+Time stamps from inside the kernels show where a recurrent layer still loses the
+33 us between 181 and the 148 that its weights need. From the input projections
+to the FFN mixer's weights the memory is busy, so faster arithmetic in the output
+projection gains nothing. It is nearly idle for the 14 us in which the token mixer
+computes, for the 11 us from the FFN mixer's input to the router's result, and for
+about 4 us before and at the start of either expert launch.
 
 ## Other resident shapes (not built)
 

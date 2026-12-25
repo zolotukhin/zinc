@@ -584,9 +584,9 @@ list's floor. Only rescored logits at or above that threshold are ranked. On
 the R9700 a sampled token rescores about 170 of the 248K rows at top-k 20, 900
 at top-k 64, and 10K at top-k 0 with a repetition penalty (2.6K, 12K and 61K
 with the 4-bit copy). The default one-slot server (MTP drafting, 500-token
-replies) decodes 202.7 tok/s at temperature 0.7, top-p 0.95 and top-k 20, 195.8
-at temperature 1 and top-k 64, and 184.6 at temperature 1, top-k 0 and a
-repetition penalty of 1.1. Greedy, with 800-token replies, it decodes 206.6.
+replies) decodes 230.9 tok/s at temperature 0.7, top-p 0.95 and top-k 20, 222.7
+at temperature 1 and top-k 64, and 208.7 at temperature 1, top-k 0 and a
+repetition penalty of 1.1. Greedy, with 800-token replies, it decodes 235.0.
 Sampling costs more with drafting because a draft must match the sample.
 `ZINC_SAMPLE_SELECT_TAU=0` restores the earlier select. With the 4-bit copy,
 `ZINC_SAMPLE_TAU_TOP=0` and `ZINC_LM_Q4_SEARCH=0` restore its earlier threshold
@@ -605,7 +605,8 @@ total at temperature 0.7, top-p 0.95 and top-k 20, and 459.1 at temperature 1
 with the default top-k 64, against 466.5 greedy. Four slots decode 342.8 at
 temperature 1 against 348.8 greedy, and two 225.0 against 226.9. With the 2-bit
 copy, which came later, eight slots decode 480 at temperature 1 against 491
-greedy (400-token replies). A slot pass reads each rescored head row once for
+greedy (400-token replies), and with the kernels for a few rows four decode 389
+against 399. A slot pass reads each rescored head row once for
 all the rows that list it. `ZINC_SLOT_SAMPLING=0` decodes slot rows greedily,
 as earlier servers did. With the 4-bit copy, `ZINC_SLOT_SAMPLE_SHARED=0` reads a
 head row again for each row that lists it (both are read at startup).

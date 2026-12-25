@@ -46,6 +46,15 @@ const NormDownUpPush = extern struct { c: HcPush, d: MatvecPush, u: UpMixPush, p
 /// Byte-matches `Qwen4NormDownUpXPush` in kernels.cu: a slot pass's B-row
 /// launch gone early beside its block output's producer (fusedNormDownUpTok).
 const NormDownUpXPush = extern struct { p: NormDownUpPush, x_target: u32 };
+/// Byte-matches `MixerPush` in qwen4_rows.cu.
+const RowsMixerPush = extern struct { p: NormDownUpPush, x_target: u32, streams_target: u32 };
+/// The rows of a pass that qwen4_rows.cu has kernels for (ForwardCuda.rowsKernels),
+/// and its mixer's blocks for the down projection and the up mix.
+pub const rows_min: u32 = 2;
+pub const rows_max: u32 = 4;
+const RowsPipes = [rows_max - rows_min + 1]CudaPipeline;
+const rows_down_blocks: u32 = 32;
+const rows_up_blocks: u32 = 64;
 /// A combine that combineDispatch left for the next mixer's launch
 /// (qwen4_hc_norm_down_up_*): the block output, the combine's push (the
 /// inject values' stride), the mixer whose norm it applies, its token rows
@@ -308,6 +317,13 @@ const Pipes = struct {
     /// (ForwardCuda.plainEarlyHc).
     hc_norm_down_up_q8_res_xw: CudaPipeline,
     hc_norm_down_up_bf16_res_xw: CudaPipeline,
+    /// qwen4_rows.cu's kernels, one for each number of rows (ROCm).
+    rows_mixer_q8: RowsPipes,
+    rows_mixer_bf16: RowsPipes,
+    rows_in: RowsPipes,
+    rows_out: RowsPipes,
+    rows_router: RowsPipes,
+    rows_down: RowsPipes,
     hc_combine_norm: CudaPipeline,
     qsa_store: CudaPipeline,
     qsa_pool: CudaPipeline,
@@ -642,6 +658,16 @@ pub const Scratch = struct {
     }
 };
 
+/// qwen4_rows.cu's kernel `role` for every number of rows; only the ROCm module
+/// has that file.
+fn rowsPipes(guard: anytype, src: [*:0]const u8, comptime role: []const u8) !RowsPipes {
+    var pipes: RowsPipes = @splat(.{ .handle = null, .max_threads = 0, .shared_mem = 0 });
+    if (comptime is_rocm) inline for (&pipes, rows_min..) |*p, rows| {
+        p.* = try guard.createPipeline(src, std.fmt.comptimePrint("qwen4_rows{d}_{s}", .{ rows, role }));
+    };
+    return pipes;
+}
+
 pub const State = struct {
     layout: qwen4.Layout,
     n: u32,
@@ -786,6 +812,12 @@ pub const State = struct {
             .hc_norm_down_up_bf16_res = try guard.createPipeline(src, "qwen4_hc_norm_down_up_bf16_res"),
             .hc_norm_down_up_q8_res_xw = try guard.createPipeline(src, "qwen4_hc_norm_down_up_q8_res_xw"),
             .hc_norm_down_up_bf16_res_xw = try guard.createPipeline(src, "qwen4_hc_norm_down_up_bf16_res_xw"),
+            .rows_mixer_q8 = try rowsPipes(guard, src, "mixer_q8"),
+            .rows_mixer_bf16 = try rowsPipes(guard, src, "mixer_bf16"),
+            .rows_in = try rowsPipes(guard, src, "in"),
+            .rows_out = try rowsPipes(guard, src, "out"),
+            .rows_router = try rowsPipes(guard, src, "router"),
+            .rows_down = try rowsPipes(guard, src, "down"),
             .hc_combine_norm = try guard.createPipeline(src, "qwen4_hc_combine_norm"),
             .qsa_store = try guard.createPipeline(src, "qwen4_qsa_store_keys"),
             .qsa_pool = try guard.createPipeline(src, "qwen4_qsa_pool"),
@@ -1665,6 +1697,9 @@ pub const State = struct {
     /// inputs to `out`. Layer mixers also clear `acc`, where the block then
     /// accumulates its output.
     pub fn mixDispatch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, sc: *Scratch, T: u32, L: u32, mixer: Mixer, out: *const CudaBuffer, acc: *const CudaBuffer) void {
+        // Whichever launches below write the streams, the next mixer finds
+        // them written at this count (rowsMixer).
+        defer fwd.chain_streams = fwd.chain_total;
         // A combine left for this mixer runs in its launch below; one left
         // for another mixer (not expected) is recorded first.
         var pending: ?PendingCombine = if (sc.pending) |p| if (p.T == T and p.next.L == L and p.next.mixer == mixer) p else blk: {
@@ -1895,6 +1930,10 @@ pub const State = struct {
             self.flushCombine(cmd, sc);
             return false;
         }
+        if (fwd.rowsKernels(T) and self.mixerFitsRegisters() and tensors.up.info.type_ == tensors.down.info.type_) {
+            self.rowsMixer(fwd, cmd, sc, p, tensors, stride, mixer, out, acc);
+            return true;
+        }
         const hn = self.layout.hc * self.n;
         const q8 = tensors.down.info.type_ == .q8_0;
         // _rr: BF16 down weights, hc_rr_rows a block.
@@ -1935,6 +1974,36 @@ pub const State = struct {
         return true;
     }
 
+    /// fusedNormDownUpTok's launch as qwen4_rows.cu has it: every block is
+    /// resident at once and reads its weights before it waits. It goes early
+    /// whenever the launch that wrote the block output counts itself done. It
+    /// leaves out the norm's F16 copy: only this mixer could read that.
+    fn rowsMixer(self: *const State, fwd: anytype, cmd: *command.CudaCommand, sc: *Scratch, p: PendingCombine, tensors: MixerTensors, stride: u32, mixer: Mixer, out: *const CudaBuffer, acc: *const CudaBuffer) void {
+        const at = fwd.rowsTarget(p.hidden);
+        const grid = 4 * p.T + rows_down_blocks + rows_up_blocks;
+        // A layer's FFN mixer starts beside its token mixer, whose blocks may
+        // not all have drawn their tickets yet: the two count in different words.
+        const own_tickets = mixer == .attn;
+        const push = RowsMixerPush{
+            .p = .{
+                .c = p.push,
+                .d = .{ .M = stride, .K = self.layout.hc * self.n },
+                .u = .{ .n = self.n, .hc = 4, .rank = 256, .stride = stride, .wtype = @intFromBool(tensors.up.info.type_ == .bf16) },
+                .p_blocks = rows_down_blocks,
+                .ticket_base = if (own_tickets) fwd.chainTicketsEarly(grid) else fwd.chainTickets(grid),
+                .norm_target = fwd.chainTarget(4 * p.T),
+                .done_target = fwd.chainTarget(rows_down_blocks),
+                .signal = if (own_tickets) 3 else 1,
+            },
+            .x_target = at.target,
+            .streams_target = if (at.early) fwd.chain_streams else at.target,
+        };
+        const pipes = if (tensors.down.info.type_ == .q8_0) &self.pipes.rows_mixer_q8 else &self.pipes.rows_mixer_bf16;
+        fwd.rowsDispatch(cmd, &pipes[p.T - rows_min], grid, &.{ &sc.res, p.hidden, &sc.lo, &tensors.norm.gpu_buffer, &sc.xn, &tensors.down.gpu_buffer, &tensors.up.gpu_buffer, out, acc, &fwd.chain_buf }, &push, @sizeOf(RowsMixerPush), at.early);
+        // The up mix, and the block that wrote the inject values.
+        self.liveUpMix(fwd, cmd, out, rows_up_blocks + 1);
+    }
+
     /// Whether a mixer of `T` = 2..8 rows takes the B-token kernels
     /// fusedNormDownUpTok mirrors: ROCm, not under capture, the up mix
     /// as qwen4_hc_up_mix_tok<T>_tr (hc 4, rank 256, Q8_0 or BF16 up
@@ -1954,12 +2023,17 @@ pub const State = struct {
         };
     }
 
-    /// Whether a fusible mixer launch runs resident (hc_res): its kernels
-    /// hold a thread's weights in registers sized for Qwen4 35B-A3B's mixers,
-    /// n = 2048 with K = hc * n = 8192 (hc 4 and rank 256 the fusible checks
-    /// already require).
+    /// Whether a fusible mixer launch runs resident (hc_res).
     fn resFits(self: *const State) bool {
-        return self.hc_res and self.n == 2048 and self.layout.hc * self.n == 8192;
+        return self.hc_res and self.mixerFitsRegisters();
+    }
+
+    /// Whether a fusible mixer has the size of Qwen4 35B-A3B's, for which the
+    /// kernels that hold a thread's weights in registers are made: n = 2048
+    /// with K = hc * n = 8192 (hc 4 and rank 256 the fusible checks already
+    /// require).
+    fn mixerFitsRegisters(self: *const State) bool {
+        return self.n == 2048 and self.layout.hc * self.n == 8192;
     }
 
     /// Whether a one-token mixer's down projection and up mix can run as one

@@ -606,7 +606,7 @@ static void check_step(void) {
             }
             char w[64];
             snprintf(w, sizeof w, "early SSM step T=%u rep %u", T, rep);
-            report(w, &o[0], &o[1], blocks);
+            report(w, &o[0], &o[1], blocks + NG);
             drop(&o[0]);
             drop(&o[1]);
         }
