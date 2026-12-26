@@ -313,6 +313,10 @@ pub const Draft = struct {
     /// Four head rows per workgroup (inkling_q6_rows_draft_N); the same
     /// logits as dmmv_q6k_btokN.
     head_rows: bool = false,
+    /// Read the global layer's keys once for all rows and the heads that share
+    /// them (inkling_attention_far). It scales the products before it adds them
+    /// up, so a draft can differ in a near tie, but never a reply.
+    shared_keys: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx, path: []const u8, max_ctx: u32, vocab: u32, embed: *const loader.LoadedTensor, output: *const loader.LoadedTensor, target_batch: u32) !Draft {
         if (output.info.type_ != .q6_k or output.info.dims[0] != d_hidden or embed.info.dims[0] != d_hidden)
@@ -453,9 +457,10 @@ pub const Draft = struct {
             self.store(&cmd, &s.noise_keys, &s.noise_values, count, 0, block_rows);
             const first = if (cache.window == 0) 0 else (pos + 1) -| cache.window;
             const tiles = divCeil(pos + count - first, attn_tile);
-            // The target's kernel reads whole tiles of the global layer's cache
-            // once for all rows and the heads that share them.
-            const far = if (cache.window == 0 and pos >= 64 * attn_tile) pos / attn_tile else 0;
+            // The target's kernel takes whole tiles of the global layer. It
+            // expects this drafter's heads and their size, which Weights.load
+            // checks, and a cache that holds the whole context.
+            const far = if (self.shared_keys and cache.window == 0 and pos >= 64 * attn_tile) pos / attn_tile else 0;
             if (far != 0) self.dispatch(&cmd, .inkling_attention_far, .{ d_kv_heads, divCeil(count, 8), far }, &.{ &s.q, &cache.k, &cache.v, &s.partial, &s.tokens }, FarAttention{
                 .dim = d_head,
                 .heads = d_heads,

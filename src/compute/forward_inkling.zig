@@ -843,6 +843,7 @@ pub const ForwardInkling = struct {
         errdefer verify.deinit();
         var draft = try dspark.Draft.init(self.allocator, self.ctx, host_io.getenv("ZINC_INKLING_DRAFT_MODEL").?, self.max_ctx, self.d.vocab, self.embed, self.output, self.prefill_batch);
         draft.head_rows = self.head_rows;
+        draft.shared_keys = self.attention_shared;
         self.draft = draft;
         self.verification = verify;
         self.draft_active = self.draft_active or self.mtpDefaultEnabled();
@@ -1680,7 +1681,8 @@ pub const ForwardInkling = struct {
 
     /// Tiles to launch inkling_attention_far for, out of `tiles`: those whose
     /// keys all lie at least `relative_extent` tokens before a prompt panel's
-    /// first row, at `position`. A decode step or a verification launches its
+    /// first row, at `position`. Global visits' caches hold the whole context,
+    /// so a tile is in one piece. A decode step or a verification launches its
     /// whole budget, because its graph replays at later positions; the blocks
     /// find out for themselves. Too few to be worth a launch count as none.
     fn farTiles(self: *const ForwardInkling, tiles: u32, replayed: bool, position: u32) u32 {
