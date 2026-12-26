@@ -1,16 +1,20 @@
 // Run only on a GPU test host. No model is loaded.
 // cc -O2 -std=c11 -D_POSIX_C_SOURCE=200809L -D__HIP_PLATFORM_AMD__=1
-//   -Isrc/cuda -I/opt/rocm/include tools/validate_rocm_inkling_q4.c
+//   -Isrc/cuda -I/opt/rocm/include tools/validate_rocm_inkling_prompt.c
 //   src/rocm/rocm_shim.c -L/opt/rocm/lib -Wl,-rpath,/opt/rocm/lib
-//   -lamdhip64 -lhiprtc -lhipblas -lm -o /tmp/validate-rocm-inkling-q4
-// ROCR_VISIBLE_DEVICES=<device> /tmp/validate-rocm-inkling-q4
+//   -lamdhip64 -lhiprtc -lhipblas -lm -o /tmp/validate-rocm-inkling-prompt
+// ROCR_VISIBLE_DEVICES=<device> /tmp/validate-rocm-inkling-prompt
 //
-// Inkling's 4-bit prompt products with a tile's activations fetched once for
-// 256 rows (inkling_q4_0_panel) against inkling_q4_0_wmma4, whose waves fetch
-// them again and again. Every word must match, those of columns without a
-// route included, which neither may write: projections and routed experts, in
-// both layouts of the weights, with 1 to 1,024 tokens. Then it times both at
-// the sizes of the model.
+// Inkling's prompt kernels against the simpler ones they stand in for. Every
+// word must match.
+// - The 4-bit products: inkling_q4_0_panel, which fetches a tile's activations
+//   once for 256 rows, launched in parts as the engine does, against
+//   inkling_q4_0_wmma4, whose waves fetch them again and again. Projections and
+//   routed experts, in both layouts of the weights, with 1 to 1,024 tokens;
+//   neither may write the columns without a route.
+// - The convolution: inkling_conv_prefill, which reads whole rows, against
+//   inkling_conv, with its history before and after.
+// Then it times the first two at the sizes of the model, and the convolution.
 #include "cuda_shim.h"
 #include <math.h>
 #include <stdint.h>
@@ -20,7 +24,11 @@
 #include <time.h>
 
 typedef struct { float scale; int8_t x[32]; } Q8Block;
-typedef struct { unsigned rows, cols, count, routes, per_route, blocked; } Tile;
+typedef struct { unsigned rows, cols, count, routes, per_route, blocked, first_tile; } Tile;
+typedef struct {
+    unsigned channels, taps, count, history_offset, dynamic_head_dim, residual, trace_offset, trace_stride;
+    float scale;
+} Convolution;
 enum { ROUTES = 8, MISSING = -1 };
 
 static void fail(const char *what) {
@@ -63,7 +71,7 @@ static double seconds(void) {
     return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;
 }
 
-typedef struct { CudaCtx *ctx; CudaPipe *waves, *panel; } Gpu;
+typedef struct { CudaCtx *ctx; CudaPipe *waves, *panel, *conv, *rows; } Gpu;
 static CudaPipe *pipe(CudaCtx *ctx, const char *src, const char *name) {
     CudaPipe *p = cuda_create_pipeline(ctx, src, name, NULL, 0);
     if (!p) { fprintf(stderr, "compile %s\n", name); fail("compile"); }
@@ -130,12 +138,19 @@ static unsigned route(unsigned count, unsigned experts, unsigned *order, unsigne
     return tiles;
 }
 
-static void run(Gpu *g, int panel, unsigned tiles, CudaBuf *const *args, const Tile *p, unsigned times) {
-    const uint32_t grid[3] = {panel ? (p->rows + 255) / 256 : (p->rows + 31) / 32, tiles, 1}, block[3] = {panel ? 512 : 64, 1, 1};
-    CudaCmd *cmd = cuda_begin_command(g->ctx);
-    for (unsigned i = 0; i < times; i++) cuda_dispatch(cmd, panel ? g->panel : g->waves, grid, block, args, 5, p, sizeof *p, 0);
+static void finish(Gpu *g, CudaCmd *cmd) {
     cuda_commit_and_wait(cmd);
     if (cuda_execution_failed(g->ctx)) fail("run");
+}
+static void run(Gpu *g, int panel, unsigned tiles, unsigned parts, CudaBuf **args, Tile p, unsigned times) {
+    const uint32_t block[3] = {panel ? 512 : 64, 1, 1};
+    const unsigned share = (tiles + parts - 1) / parts;
+    CudaCmd *cmd = cuda_begin_command(g->ctx);
+    for (unsigned i = 0; i < times; i++) for (p.first_tile = 0; p.first_tile < tiles; p.first_tile += share) {
+        const uint32_t grid[3] = {panel ? (p.rows + 255) / 256 : (p.rows + 31) / 32, smaller(share, tiles - p.first_tile), 1};
+        (p.first_tile ? rocm_dispatch_unordered : cuda_dispatch)(cmd, panel ? g->panel : g->waves, grid, block, args, 5, &p, sizeof p, 0);
+    }
+    finish(g, cmd);
 }
 
 static unsigned long long g_words;
@@ -153,10 +168,10 @@ static int check(Gpu *g, Tile p, unsigned experts, int timed) {
     for (size_t i = 0; i < words; i++) none[i] = -7.5f;
     CudaBuf *args[] = {upload(g->ctx, w, weight_bytes), upload(g->ctx, x, (size_t)inputs * blocks * sizeof *x),
                        upload(g->ctx, order, (size_t)tiles * 256), upload(g->ctx, groups, (size_t)tiles * 4), upload(g->ctx, none, words * 4)};
-    run(g, 0, tiles, args, &p, 1);
+    run(g, 0, tiles, 1, args, p, 1);
     cuda_download(g->ctx, args[4], a, words * 4);
     cuda_upload(g->ctx, args[4], none, words * 4);
-    run(g, 1, tiles, args, &p, 1);
+    run(g, 1, tiles, 1 + rnd() % 3, args, p, 1);
     cuda_download(g->ctx, args[4], b, words * 4);
     g_words += words;
     size_t differ = 0, first = 0;
@@ -169,7 +184,8 @@ static int check(Gpu *g, Tile p, unsigned experts, int timed) {
         double best[2] = {1e9, 1e9};
         for (int round = 0; round < 5; round++) for (int k = 0; k < 2; k++) {
             const double t = seconds();
-            run(g, k, tiles, args, &p, 30);
+            // ForwardInkling.packedQ4's part_weights.
+            run(g, k, tiles, k ? (unsigned)((uint64_t)tiles * p.rows * p.cols / (512u << 20)) + 1 : 1, args, p, 30);
             best[k] = fmin(best[k], (seconds() - t) / 30);
         }
         printf("%-7s %4u x %4u, %4u tokens, %3u tiles: %7.1f us before, %7.1f us now, %.2fx\n",
@@ -181,33 +197,97 @@ static int check(Gpu *g, Tile p, unsigned experts, int timed) {
     return differ != 0;
 }
 
+// A few zeros of either sign among numbers of very different sizes.
+static float *numbers(size_t n) {
+    float *x = host(n * 4);
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t r = rnd();
+        x[i] = ldexpf(1.0f + (float)(r >> 9) / 8388608.0f, (int)(rnd() % 13) - 9) * (r % 97 ? 1.0f : 0.0f) * (r & 1 ? -1.0f : 1.0f);
+    }
+    return x;
+}
+static int convolution(Gpu *g, Convolution p, unsigned position, int timed) {
+    const size_t words = (size_t)p.count * p.channels, past = ((size_t)p.history_offset + p.channels + 5) * 3;
+    const size_t dynamic = p.dynamic_head_dim ? (size_t)p.count * (p.channels / p.dynamic_head_dim) * 4 : 4;
+    float *data[] = {numbers(words), numbers((size_t)p.channels * 4), numbers(dynamic), numbers(past), numbers(words), host(words * 4)};
+    const size_t bytes[] = {words * 4, (size_t)p.channels * 16, dynamic * 4, past * 4, words * 4, words * 4};
+    memset(data[5], 0x55, words * 4);
+    float *out[2], *history[2];
+    CudaBuf *args[8];
+    for (int i = 0; i < 6; i++) args[i] = upload(g->ctx, data[i], bytes[i]);
+    args[6] = args[7] = upload(g->ctx, &position, 4);
+    const uint32_t block[3] = {64, 1, 1}, grid[2][3] = {{p.channels / 64, 1, 1}, {p.channels / 64, (p.count + 63) / 64, 1}};
+    for (int k = 0; k < 2; k++) {
+        cuda_upload(g->ctx, args[3], data[3], bytes[3]);
+        cuda_upload(g->ctx, args[5], data[5], bytes[5]);
+        CudaCmd *cmd = cuda_begin_command(g->ctx);
+        cuda_dispatch(cmd, k ? g->rows : g->conv, grid[k], block, args, 8, &p, sizeof p, 0);
+        finish(g, cmd);
+        cuda_download(g->ctx, args[5], out[k] = host(words * 4), words * 4);
+        cuda_download(g->ctx, args[3], history[k] = host(past * 4), past * 4);
+    }
+    const int bad = memcmp(out[0], out[1], words * 4) || memcmp(history[0], history[1], past * 4);
+    if (bad) printf("%u channels, %u rows at %u, dynamic %u, residual %u: DIFFERENT\n", p.channels, p.count, position, p.dynamic_head_dim, p.residual);
+    g_words += words + past;
+    if (timed) {
+        double best = 1e9;
+        for (int round = 0; round < 5; round++) {
+            CudaCmd *cmd = cuda_begin_command(g->ctx);
+            const double t = seconds();
+            for (int i = 0; i < 100; i++) cuda_dispatch(cmd, g->rows, grid[1], block, args, 8, &p, sizeof p, 0);
+            finish(g, cmd);
+            best = fmin(best, (seconds() - t) / 100);
+        }
+        printf("convolution of %u rows and %u channels%s: %.1f us\n", p.count, p.channels, p.dynamic_head_dim ? " with its own taps for each row" : "", 1e6 * best);
+    }
+    for (int i = 0; i < 7; i++) cuda_free_buffer(args[i]);
+    for (int i = 0; i < 6; i++) free(data[i]);
+    for (int k = 0; k < 2; k++) { free(out[k]); free(history[k]); }
+    return bad;
+}
+static int convolutions(Gpu *g) {
+    static const unsigned channels[] = {128, 1024, 2304}, counts[] = {32, 33, 47, 63, 64, 65, 80, 100, 128, 500, 1023, 1024}, positions[] = {0, 1, 2, 3, 64, 5000};
+    int bad = 0, cases = 0;
+    g_words = 0;
+    for (int c = 0; c < 3; c++) for (int n = 0; n < 12; n++) for (int at = 0; at < 6; at++) for (int kind = 0; kind < 3; kind++, cases++)
+        bad += convolution(g, (Convolution){channels[c], 4, counts[n], rnd() % 300, kind == 1 ? 128 : 0, kind == 2, 0, 0, 0.4472136f}, positions[at], 0);
+    printf("%d convolutions, %llu words: %s\n", cases, g_words, bad ? "DIFFERENT" : "no difference");
+    bad += convolution(g, (Convolution){2304, 4, 1024, 0, 0, 1, 0, 0, 0.4472136f}, 5000, 1);
+    bad += convolution(g, (Convolution){1024, 4, 1024, 0, 0, 0, 0, 0, 0.4472136f}, 5000, 1);
+    bad += convolution(g, (Convolution){1024, 4, 1024, 0, 128, 0, 0, 0, 0.3333333f}, 5000, 1);
+    return bad;
+}
+
 int main(void) {
     Gpu g = {.ctx = cuda_init(0)};
     if (!g.ctx) fail("no device");
     char *src = source();
     g.waves = pipe(g.ctx, src, "inkling_q4_0_wmma4");
     g.panel = pipe(g.ctx, src, "inkling_q4_0_panel");
+    g.conv = pipe(g.ctx, src, "inkling_conv");
+    g.rows = pipe(g.ctx, src, "inkling_conv_prefill");
     static const unsigned rows[] = {16, 240, 384, 1024, 2304, 3072}, cols[] = {128, 1152, 2304, 3072};
     static const unsigned counts[] = {1, 15, 16, 17, 33, 48, 63, 64, 65, 130, 301, 1024};
     int bad = 0, panels = 0;
     for (unsigned r = 0; r < 6; r++) for (unsigned c = 0; c < 4; c++) for (unsigned n = 0; n < 12; n++) {
-        bad += check(&g, (Tile){rows[r], cols[c], counts[n], 0, 0, 0}, 1, 0);
+        bad += check(&g, (Tile){rows[r], cols[c], counts[n], 0, 0, 0, 0}, 1, 0);
         panels++;
         if (rows[r] * cols[c] > 2304 * 1152 || counts[n] > 301) continue;
         for (unsigned kind = 0; kind < 4; kind++) {
-            bad += check(&g, (Tile){rows[r], cols[c], counts[n], ROUTES, kind & 1, kind >> 1}, 24, 0);
+            bad += check(&g, (Tile){rows[r], cols[c], counts[n], ROUTES, kind & 1, kind >> 1, 0}, 24, 0);
             panels++;
         }
     }
     printf("%d matrices, %llu words: %s\n", panels, g_words, bad ? "DIFFERENT" : "no difference");
-    bad += check(&g, (Tile){3072, 2304, 1024, 0, 0, 0}, 1, 1);
-    bad += check(&g, (Tile){2304, 3072, 1024, 0, 0, 0}, 1, 1);
-    bad += check(&g, (Tile){1024, 2304, 1024, 0, 0, 0}, 1, 1);
-    bad += check(&g, (Tile){384, 2304, 1024, 0, 0, 0}, 1, 1);
-    bad += check(&g, (Tile){2304, 2304, 1024, ROUTES, 0, 1}, 128, 1);
-    bad += check(&g, (Tile){2304, 1152, 1024, ROUTES, 1, 1}, 128, 1);
-    bad += check(&g, (Tile){2304, 2304, 200, ROUTES, 0, 1}, 128, 1);
-    bad += check(&g, (Tile){2304, 1152, 200, ROUTES, 1, 1}, 128, 1);
+    bad += check(&g, (Tile){3072, 2304, 1024, 0, 0, 0, 0}, 1, 1);
+    bad += check(&g, (Tile){2304, 3072, 1024, 0, 0, 0, 0}, 1, 1);
+    bad += check(&g, (Tile){1024, 2304, 1024, 0, 0, 0, 0}, 1, 1);
+    bad += check(&g, (Tile){384, 2304, 1024, 0, 0, 0, 0}, 1, 1);
+    bad += check(&g, (Tile){2304, 2304, 1024, ROUTES, 0, 1, 0}, 128, 1);
+    bad += check(&g, (Tile){2304, 1152, 1024, ROUTES, 1, 1, 0}, 128, 1);
+    bad += check(&g, (Tile){2304, 2304, 200, ROUTES, 0, 1, 0}, 128, 1);
+    bad += check(&g, (Tile){2304, 1152, 200, ROUTES, 1, 1, 0}, 128, 1);
+    bad += convolutions(&g);
     puts(bad ? "FAILED" : "PASSED");
     free(src);
     return bad != 0;

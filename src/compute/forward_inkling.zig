@@ -28,7 +28,17 @@ const threads = 64;
 /// inkling_q4_0_panel's block: 16 waves with 16 weight rows each.
 const panel_threads = 512;
 const panel_rows = 256;
-const conv_prefill_channels = 8;
+/// Linux gives the card to a queue for a millisecond at a time. A launch that
+/// takes longer to hand out its blocks loses the card when it ends, for about
+/// 0.26 ms (R9700, Linux 7.2). Long ones therefore go out in parts, which may
+/// overlap: at most this many weights times tiles of 64 tokens, or this many
+/// tiles of keys for 64 rows. Either takes the R9700 half a millisecond.
+const part_weights: u64 = 512 * 1024 * 1024;
+const part_far_tiles = 64;
+/// The rows of an inkling_conv_prefill block.
+const conv_rows = 64;
+/// The block that sorts a prompt chunk's routes by expert.
+const order_threads = 256;
 const mini_width = 2304;
 const q8_block_bytes = 36;
 const prefill_panel = inkling.prefill_panel;
@@ -79,9 +89,9 @@ const Kernel = enum {
     inkling_q4_0_wmma,
     inkling_q4_0_wmma4,
     inkling_q4_0_panel,
-    build_expert_order_padded,
+    build_expert_order_padded_scan,
     build_expert_order_padded_4,
-    build_expert_order_padded_16,
+    build_expert_order_padded_16_scan,
     inkling_conv,
     inkling_conv_prefill,
     inkling_restore_conv,
@@ -127,7 +137,7 @@ const empty_pipeline = pipeline.CudaPipeline{ .handle = null, .max_threads = 0, 
 const Matrix = extern struct { rows: u32, cols: u32, kind: u32, routes: u32, per_route: u32, blocked: u32 = 0 };
 const ProjectionRegion = extern struct { weights: u64, output: u64, rows: u32, end_group: u32, input_block_offset: u32 };
 const SharedQ4 = extern struct { regions: [8]ProjectionRegion, cols: u32, count: u32, tokens: u32 };
-const MatrixTile = extern struct { rows: u32, cols: u32, count: u32, routes: u32, per_route: u32, blocked: u32 };
+const MatrixTile = extern struct { rows: u32, cols: u32, count: u32, routes: u32, per_route: u32, blocked: u32, first_tile: u32 = 0 };
 const Repack = extern struct { blocks: u32 };
 const ExpertOrder = extern struct { count: u32, used: u32, experts: u32, stride: u32, padded: u32 };
 const Quantize = extern struct { cols: u32 };
@@ -431,7 +441,7 @@ const Scratch = struct {
             .logits = @as(usize, d.vocab) * 4,
             .candidates = logit_partials * 2 * 4,
             .next = 4,
-            .q8 = if (q8) @as(usize, batch) * @max(d.hidden, d.heads * d.head_dim, d.active * d.expert_width) / 32 * q8_block_bytes else 0,
+            .q8 = if (q8) @as(usize, batch) * @max(3 * d.hidden, d.heads * d.head_dim, d.active * d.expert_width) / 32 * q8_block_bytes else 0,
         };
         var out: [scratch_fields.len]usize = undefined;
         inline for (scratch_fields, 0..) |field, i| out[i] = @field(named, field);
@@ -619,6 +629,8 @@ pub const ForwardInkling = struct {
     output_query: Weight,
     scratch: Scratch,
     in: [3]Buffer = @splat(empty_buffer),
+    /// The rows of `in` in Q8: a third of scratch.q8 each.
+    packs: [3]Buffer = @splat(empty_buffer),
     messages: [4]Buffer = @splat(empty_buffer),
     pipes: [kernel_fields.len]pipeline.CudaPipeline = @splat(empty_pipeline),
     next_position: u32 = 0,
@@ -773,6 +785,10 @@ pub const ForwardInkling = struct {
         const row_size = @as(usize, d.hidden) * prefill_batch * @sizeOf(f32);
         for (&self.in, 0..) |*view, i| view.* = try buffer.aliasBuffer(&self.scratch.inputs, i * row_size, row_size);
         for (&self.messages, 0..) |*view, i| view.* = try buffer.aliasBuffer(&self.scratch.messages, i * row_size, row_size);
+        const pack_size = self.scratch.q8.size / self.packs.len;
+        if (use_q8) for (&self.packs, 0..) |*view, i| {
+            view.* = try buffer.aliasBuffer(&self.scratch.q8, i * pack_size, pack_size);
+        };
         inline for (kernel_fields, 0..) |field, i| {
             self.pipes[i] = try pipeline.createPipeline(model.ctx, @import("cuda_kernels.zig").source, field);
         }
@@ -828,6 +844,7 @@ pub const ForwardInkling = struct {
 
     fn freeViewsAndPipelines(self: *ForwardInkling) void {
         for (&self.in) |*view| buffer.freeBuffer(view);
+        for (&self.packs) |*view| buffer.freeBuffer(view);
         for (&self.messages) |*view| buffer.freeBuffer(view);
         for (&self.pipes) |*pipe| pipeline.freePipeline(pipe);
         if (self.whole_chunks) |*whole| whole.deinit(self.allocator);
@@ -1246,7 +1263,7 @@ pub const ForwardInkling = struct {
             defer buffer.freeBuffer(&near);
             var far = try buffer.aliasBuffer(self.host, to, size);
             defer buffer.freeBuffer(&far);
-            self.fwd.copy(&self.cmd, if (self.save) &near else &far, if (self.save) &far else &near, @intCast(size / @sizeOf(f32)));
+            self.fwd.copy(&self.cmd, if (self.save) &near else &far, if (self.save) &far else &near, @intCast(size / @sizeOf(f32)), .ordered);
         }
 
         fn finish(self: *Move) !void {
@@ -1314,8 +1331,20 @@ pub const ForwardInkling = struct {
         if (self.draft_active) try self.draft.?.inject(start, committed);
     }
 
+    /// Whether a launch waits for all earlier ones, or may run alongside those
+    /// since the last ordered one, with which it shares no written memory.
+    const Order = enum { ordered, alongside };
+
     fn dispatch(self: *const ForwardInkling, cmd: *command.CudaCommand, kernel: Kernel, grid: [3]u32, args: []const *const Buffer, params: anytype) void {
-        cmd.dispatch(&self.pipes[@backingInt(kernel)], grid, .{ threads, 1, 1 }, args, &params, @sizeOf(@TypeOf(params)), 0);
+        self.launch(cmd, .ordered, kernel, grid, threads, args, params);
+    }
+
+    fn launch(self: *const ForwardInkling, cmd: *command.CudaCommand, order: Order, kernel: Kernel, grid: [3]u32, block: u32, args: []const *const Buffer, params: anytype) void {
+        const pipe = &self.pipes[@backingInt(kernel)];
+        switch (order) {
+            .ordered => cmd.dispatch(pipe, grid, .{ block, 1, 1 }, args, &params, @sizeOf(@TypeOf(params)), 0),
+            .alongside => cmd.dispatchUnordered(pipe, grid, .{ block, 1, 1 }, args, &params, @sizeOf(@TypeOf(params)), 0),
+        }
     }
 
     /// The graph cache entry for this chunk, or null to record it directly.
@@ -1406,7 +1435,7 @@ pub const ForwardInkling = struct {
             .hidden = d.hidden,
             .kind = @backingInt(self.embed.info.type_),
         });
-        self.norm(cmd, &s.cur, self.embed_norm, &s.cur, count, 0);
+        self.norm(cmd, &s.cur, self.embed_norm, &s.cur, count, 0, .ordered);
 
         var active: Depth = .{};
         var prelude: Depth = .{};
@@ -1421,18 +1450,18 @@ pub const ForwardInkling = struct {
 
             if (visit == d.core_start) {
                 prelude = active;
-                self.copy(cmd, &s.cur, &s.prelude, count * d.hidden);
+                self.copy(cmd, &s.cur, &s.prelude, count * d.hidden, .ordered);
             } else if (uses_message and physical == d.core_start) {
                 bank = .{};
                 for (active.slice()[prelude.len + 1 ..]) |block_id| bank.append(block_id);
-                self.copy(cmd, &s.cur, &s.previous_pass, count * d.hidden);
-                self.copy(cmd, &s.prelude, &s.cur, count * d.hidden);
+                self.copy(cmd, &s.cur, &s.previous_pass, count * d.hidden, .ordered);
+                self.copy(cmd, &s.prelude, &s.cur, count * d.hidden, .ordered);
                 active = prelude;
             }
             if (self.draft_active) self.draft.?.capture(cmd, &s.cur, count, visit);
             const layer = &self.layers[physical];
             if (uses_message) {
-                self.mix(cmd, &s.previous_pass, layer.loop.?.query, .{ .raw = &s.messages }, bank, count, 4, 0);
+                self.mix(cmd, &s.previous_pass, layer.loop.?.query, .{ .raw = &s.messages }, bank, count, 4, 0, .ordered);
             }
 
             const at_block_start = physical % d.block_size == 0;
@@ -1440,14 +1469,14 @@ pub const ForwardInkling = struct {
             self.attention(cmd, layer, cache, active, local, uses_message, at_block_start, position, tiles, count);
             if (at_block_start) {
                 const id = visit / d.block_size;
-                self.norm(cmd, &s.cur, null, &s.saved, count, id * self.prefill_batch);
+                self.norm(cmd, &s.cur, null, &s.saved, count, id * self.prefill_batch, .alongside);
                 active.append(id);
             }
             self.ffn(cmd, layer, cache, active, uses_message, count);
         }
 
         if (self.draft_active) {
-            self.mix(cmd, &s.cur, self.output_query, .{ .normalized_inputs = @splat(self.output_norm) }, active, count, 1, 0);
+            self.mix(cmd, &s.cur, self.output_query, .{ .normalized_inputs = @splat(self.output_norm) }, active, count, 1, 0, .ordered);
             self.draft.?.capture(cmd, &self.in[0], count, d.visitCount());
         }
         if (sample) {
@@ -1459,7 +1488,7 @@ pub const ForwardInkling = struct {
             // DSpark already captured these normalized target rows when the
             // head evaluates the entire chunk.
             if (!self.draft_active or rows != count) {
-                self.mix(cmd, &s.cur, self.output_query, .{ .normalized_inputs = @splat(self.output_norm) }, active, rows, 1, count - rows);
+                self.mix(cmd, &s.cur, self.output_query, .{ .normalized_inputs = @splat(self.output_norm) }, active, rows, 1, count - rows, .ordered);
             }
             if (self.output.info.type_ == .q6_k) {
                 const shared = verify != null and verify.?.mode != .rowwise;
@@ -1516,8 +1545,8 @@ pub const ForwardInkling = struct {
 
         const use_wmma = tile == 16 or tile == 64 or (routes == 0 and self.useMatrixTiles(count));
         if (self.use_q8 and w.info.type_ == .q4_0 and (count == 1 or use_wmma or params.blocked != 0 or self.verifying)) {
-            self.packQ8(cmd, x, params.cols, if (per_route) count * routes else count);
-            self.packedQ4(cmd, w, y, params, count, use_wmma);
+            self.packQ8(cmd, x, &s.q8, params.cols, if (per_route) count * routes else count, .ordered);
+            self.packedQ4(cmd, w, &s.q8, y, params, count, use_wmma, .ordered);
         } else if (tile == 4) {
             const tiles = expertGroups(count, routes, self.d.experts, 4);
             self.dispatch(cmd, .inkling_experts4, .{ groups(rows, 4), tiles, 1 }, &.{
@@ -1530,33 +1559,39 @@ pub const ForwardInkling = struct {
         }
     }
 
-    fn packQ8(self: *const ForwardInkling, cmd: *command.CudaCommand, x: *const Buffer, cols: u32, count: u32) void {
-        self.dispatch(cmd, .inkling_quantize, .{ groups(cols, threads), count, 1 }, &.{ x, &self.scratch.q8 }, Quantize{ .cols = cols });
+    fn packQ8(self: *const ForwardInkling, cmd: *command.CudaCommand, x: *const Buffer, q8: *const Buffer, cols: u32, count: u32, order: Order) void {
+        self.launch(cmd, order, .inkling_quantize, .{ groups(cols, threads), count, 1 }, threads, &.{ x, q8 }, Quantize{ .cols = cols });
     }
 
-    fn packedQ4(self: *const ForwardInkling, cmd: *command.CudaCommand, w: Weight, y: *const Buffer, p: Matrix, count: u32, use_wmma: bool) void {
+    fn packedQ4(self: *const ForwardInkling, cmd: *command.CudaCommand, w: Weight, q8: *const Buffer, y: *const Buffer, p: Matrix, count: u32, use_wmma: bool, order: Order) void {
         const s = &self.scratch;
         if (self.verifying and self.verification.?.mode == .grouped) {
             const tiles = if (p.routes == 0) groups(count, 4) else expertGroups(count, p.routes, self.d.experts, 4);
             self.dispatch(cmd, .inkling_q4_0_q8_shared4, .{ groups(p.rows, 4), tiles, 1 }, &.{
-                &w.gpu_buffer, &s.q8, &s.expert_order, &s.expert_groups, y,
+                &w.gpu_buffer, q8, &s.expert_order, &s.expert_groups, y,
             }, MatrixTile{ .rows = p.rows, .cols = p.cols, .count = count, .routes = p.routes, .per_route = p.per_route, .blocked = p.blocked });
             return;
         }
         if (!use_wmma) {
-            self.dispatch(cmd, .inkling_q4_0_q8, .{ groups(p.rows, 4), count * @max(p.routes, 1), 1 }, &.{
-                &w.gpu_buffer, &s.q8, &s.route_ids, y,
+            self.launch(cmd, order, .inkling_q4_0_q8, .{ groups(p.rows, 4), count * @max(p.routes, 1), 1 }, threads, &.{
+                &w.gpu_buffer, q8, &s.route_ids, y,
             }, p);
         } else {
             const columns: u32 = if (self.wideTiles(count, p.routes)) 64 else 16;
             const tiles = if (p.routes == 0) groups(count, columns) else expertGroups(count, p.routes, self.d.experts, columns);
-            const params = MatrixTile{ .rows = p.rows, .cols = p.cols, .count = count, .routes = p.routes, .per_route = p.per_route, .blocked = p.blocked };
-            const bindings = [_]*const Buffer{ &w.gpu_buffer, &s.q8, &s.expert_order, &s.expert_groups, y };
+            var params = MatrixTile{ .rows = p.rows, .cols = p.cols, .count = count, .routes = p.routes, .per_route = p.per_route, .blocked = p.blocked };
+            const bindings = [_]*const Buffer{ &w.gpu_buffer, q8, &s.expert_order, &s.expert_groups, y };
             if (columns == 64 and self.q4_panels and p.rows % 16 == 0 and p.cols % 128 == 0) {
-                cmd.dispatch(&self.pipes[@backingInt(Kernel.inkling_q4_0_panel)], .{ groups(p.rows, panel_rows), tiles, 1 }, .{ panel_threads, 1, 1 }, &bindings, &params, @sizeOf(MatrixTile), 0);
+                const parts: u32 = @intCast(@as(u64, tiles) * p.rows * p.cols / part_weights + 1);
+                const share = groups(tiles, parts);
+                while (params.first_tile < tiles) : (params.first_tile += share) {
+                    self.launch(cmd, if (params.first_tile == 0) order else .alongside, .inkling_q4_0_panel, .{
+                        groups(p.rows, panel_rows), @min(share, tiles - params.first_tile), 1,
+                    }, panel_threads, &bindings, params);
+                }
                 return;
             }
-            self.dispatch(cmd, if (columns == 64) .inkling_q4_0_wmma4 else .inkling_q4_0_wmma, .{ groups(p.rows, 32), tiles, 1 }, &bindings, params);
+            self.launch(cmd, order, if (columns == 64) .inkling_q4_0_wmma4 else .inkling_q4_0_wmma, .{ groups(p.rows, 32), tiles, 1 }, threads, &bindings, params);
         }
     }
 
@@ -1568,25 +1603,41 @@ pub const ForwardInkling = struct {
         if (self.projectSharedQ4(cmd, input, &.{projects}, count)) return;
 
         const x = &self.in[input];
+        const q8 = &self.scratch.q8;
         var prepared = false;
         for (projects) |p| {
             if (self.use_q8 and (count == 1 or count >= 8 or self.verifying) and p.weight.info.type_ == .q4_0) {
-                const cols: u32 = @intCast(p.weight.info.dims[0]);
-                if (!prepared) {
-                    self.packQ8(cmd, x, cols, count);
-                    prepared = true;
-                }
-                self.packedQ4(cmd, p.weight, p.out, .{
-                    .rows = @intCast(p.weight.info.dims[1]),
-                    .cols = cols,
-                    .kind = @backingInt(gguf.GGMLType.q4_0),
-                    .routes = 0,
-                    .per_route = 0,
-                }, count, self.useMatrixTiles(count));
+                if (!prepared) self.packQ8(cmd, x, q8, self.d.hidden, count, .ordered);
+                self.packedQ4(cmd, p.weight, q8, p.out, denseQ4(p.weight), count, self.useMatrixTiles(count), if (prepared) .alongside else .ordered);
+                prepared = true;
             } else {
                 self.project(cmd, p.weight, x, p.out, count);
             }
         }
+    }
+
+    /// Every input's products. A prompt's inputs are packed side by side
+    /// first, so that no product waits for another input.
+    fn projectInputs(self: *const ForwardInkling, cmd: *command.CudaCommand, input_groups: []const []const Projection, count: u32) void {
+        if (self.projectSharedQ4(cmd, 0, input_groups, count)) return;
+        var apart = self.use_q8 and !self.verifying and self.useMatrixTiles(count);
+        for (input_groups) |projects| for (projects) |p| {
+            apart = apart and p.weight.info.type_ == .q4_0;
+        };
+        if (!apart) {
+            for (input_groups, 0..) |projects, input| self.projectSharedInput(cmd, input, projects, count);
+            return;
+        }
+        var order: Order = .ordered;
+        for (input_groups, 0..) |_, input| {
+            self.packQ8(cmd, &self.in[input], &self.packs[input], self.d.hidden, count, order);
+            order = .alongside;
+        }
+        order = .ordered;
+        for (input_groups, 0..) |projects, input| for (projects) |p| {
+            self.packedQ4(cmd, p.weight, &self.packs[input], p.out, denseQ4(p.weight), count, true, order);
+            order = .alongside;
+        };
     }
 
     fn projectSharedQ4(self: *const ForwardInkling, cmd: *command.CudaCommand, first_input: usize, input_groups: []const []const Projection, count: u32) bool {
@@ -1619,7 +1670,7 @@ pub const ForwardInkling = struct {
         if (params.count < 2) return false;
 
         if (input_groups.len == 1) {
-            self.packQ8(cmd, &self.in[first_input], params.cols, count);
+            self.packQ8(cmd, &self.in[first_input], &self.scratch.q8, params.cols, count, .ordered);
         } else {
             self.dispatch(cmd, .inkling_quantize_inputs, .{ groups(params.cols, threads), count, @intCast(input_groups.len) }, &.{
                 &self.scratch.inputs, &self.scratch.q8,
@@ -1630,8 +1681,8 @@ pub const ForwardInkling = struct {
         return true;
     }
 
-    fn norm(self: *const ForwardInkling, cmd: *command.CudaCommand, x: *const Buffer, w: ?Weight, y: *const Buffer, count: u32, offset: u32) void {
-        self.dispatch(cmd, .inkling_norm, .{ count, 1, 1 }, &.{ x, if (w) |weight| &weight.gpu_buffer else x, y }, Norm{
+    fn norm(self: *const ForwardInkling, cmd: *command.CudaCommand, x: *const Buffer, w: ?Weight, y: *const Buffer, count: u32, offset: u32, order: Order) void {
+        self.launch(cmd, order, .inkling_norm, .{ count, 1, 1 }, threads, &.{ x, if (w) |weight| &weight.gpu_buffer else x, y }, Norm{
             .width = self.d.hidden,
             .offset = offset,
             .eps = if (w != null) self.d.eps else 1e-6,
@@ -1639,11 +1690,11 @@ pub const ForwardInkling = struct {
         });
     }
 
-    fn copy(self: *const ForwardInkling, cmd: *command.CudaCommand, x: *const Buffer, y: *const Buffer, len: u32) void {
-        self.dispatch(cmd, .inkling_copy, .{ groups(len, threads), 1, 1 }, &.{ x, y }, Count{ .n = len });
+    fn copy(self: *const ForwardInkling, cmd: *command.CudaCommand, x: *const Buffer, y: *const Buffer, len: u32, order: Order) void {
+        self.launch(cmd, order, .inkling_copy, .{ groups(len, threads), 1, 1 }, threads, &.{ x, y }, Count{ .n = len });
     }
 
-    fn mix(self: *const ForwardInkling, cmd: *command.CudaCommand, cur: *const Buffer, query: Weight, target: MixOutput, depth: Depth, count: u32, queries: u32, first_token: u32) void {
+    fn mix(self: *const ForwardInkling, cmd: *command.CudaCommand, cur: *const Buffer, query: Weight, target: MixOutput, depth: Depth, count: u32, queries: u32, first_token: u32, order: Order) void {
         var params = Mix{
             .hidden = self.d.hidden,
             .capacity = self.prefill_batch,
@@ -1658,7 +1709,7 @@ pub const ForwardInkling = struct {
             .normalized_inputs => |weights| blk: {
                 const inputs = &self.scratch.inputs;
                 if (self.d.hidden == mini_width) {
-                    self.dispatch(cmd, .inkling_mix_norm, grid, &.{
+                    self.launch(cmd, order, .inkling_mix_norm, grid, threads, &.{
                         cur,                    &self.scratch.saved,    &query.gpu_buffer,      inputs,
                         &weights[0].gpu_buffer, &weights[1].gpu_buffer, &weights[2].gpu_buffer,
                     }, MixNorm{ .mix = params, .eps = self.d.eps });
@@ -1667,19 +1718,19 @@ pub const ForwardInkling = struct {
                 break :blk inputs;
             },
         };
-        self.dispatch(cmd, .inkling_mix, grid, &.{ cur, &self.scratch.saved, &query.gpu_buffer, out }, params);
+        self.launch(cmd, order, .inkling_mix, grid, threads, &.{ cur, &self.scratch.saved, &query.gpu_buffer, out }, params);
         if (target == .normalized_inputs) {
             for (target.normalized_inputs[0..queries], 0..) |weight, index| {
                 const input = &self.in[index];
-                self.norm(cmd, input, weight, input, count, 0);
+                self.norm(cmd, input, weight, input, count, 0, if (index == 0) .ordered else .alongside);
             }
         }
     }
 
-    fn control(self: *const ForwardInkling, cmd: *command.CudaCommand, weights: Controller, x: *const Buffer, index: usize, count: u32) void {
+    fn control(self: *const ForwardInkling, cmd: *command.CudaCommand, weights: Controller, x: *const Buffer, index: usize, count: u32, order: Order) void {
         const s = &self.scratch;
         const msg = &self.messages[index];
-        self.dispatch(cmd, .inkling_pair_norm, .{ count, 2, 1 }, &.{ x, msg, &s.paired }, PairNorm{ .hidden = self.d.hidden });
+        self.launch(cmd, order, .inkling_pair_norm, .{ count, 2, 1 }, threads, &.{ x, msg, &s.paired }, PairNorm{ .hidden = self.d.hidden });
         self.project(cmd, weights.down, &s.paired, &s.rank, count);
         if ((count == 1 or self.verifying) and weights.gain.info.type_ == .f32 and weights.forget.info.type_ == .f32) {
             self.dispatch(cmd, .inkling_control_rows, .{ groups(self.d.hidden, 4), count, 1 }, &.{
@@ -1730,14 +1781,13 @@ pub const ForwardInkling = struct {
         return true;
     }
 
-    fn conv(self: *const ForwardInkling, cmd: *command.CudaCommand, cache: *const Cache, x: *const Buffer, w: Weight, dynamic: ?*const Buffer, residual: ?*const Buffer, y: *const Buffer, offset: u32, count: u32) void {
+    fn conv(self: *const ForwardInkling, cmd: *command.CudaCommand, cache: *const Cache, x: *const Buffer, w: Weight, dynamic: ?*const Buffer, residual: ?*const Buffer, y: *const Buffer, offset: u32, count: u32, order: Order) void {
         const taps = self.d.taps;
         const n: u32 = @intCast(w.info.dims[1]);
         const trace = if (self.verifying) &self.verification.?.convolution else &cache.convolution;
-        const parallel = !self.verifying and count >= 32 and n % conv_prefill_channels == 0;
+        const parallel = !self.verifying and count >= 32 and n % threads == 0 and taps == 4;
         const kernel: Kernel = if (parallel) .inkling_conv_prefill else .inkling_conv;
-        const columns: u32 = if (parallel) conv_prefill_channels else threads;
-        self.dispatch(cmd, kernel, .{ groups(n, columns), 1, 1 }, &.{
+        self.launch(cmd, order, kernel, .{ groups(n, threads), if (parallel) groups(count, conv_rows) else 1, 1 }, threads, &.{
             x, &w.gpu_buffer, dynamic orelse x, &cache.convolution, residual orelse x, y, &self.scratch.tokens, trace,
         }, Conv{
             .channels = n,
@@ -1771,24 +1821,27 @@ pub const ForwardInkling = struct {
         const queries: u32 = if (local) 1 else 3;
         if (l.attn_query) |query| {
             const target: MixOutput = if (with_message) .{ .raw = &s.inputs } else .{ .normalized_inputs = l.input_norms };
-            self.mix(cmd, &s.cur, query, target, depth, count, queries, 0);
+            // The messages, mixed just before, take nothing from this visit.
+            self.mix(cmd, &s.cur, query, target, depth, count, queries, 0, if (with_message) .alongside else .ordered);
         } else {
-            self.copy(cmd, &s.cur, &self.in[0], count * d.hidden);
+            self.copy(cmd, &s.cur, &self.in[0], count * d.hidden, .ordered);
             if (!local) {
-                self.copy(cmd, &s.cur, &self.in[1], count * d.hidden);
-                self.copy(cmd, &s.cur, &self.in[2], count * d.hidden);
+                self.copy(cmd, &s.cur, &self.in[1], count * d.hidden, .alongside);
+                self.copy(cmd, &s.cur, &self.in[2], count * d.hidden, .alongside);
             }
         }
         if (local and with_message) {
-            self.copy(cmd, &self.in[0], &self.in[1], count * d.hidden);
-            self.copy(cmd, &self.in[0], &self.in[2], count * d.hidden);
+            self.copy(cmd, &self.in[0], &self.in[1], count * d.hidden, .ordered);
+            self.copy(cmd, &self.in[0], &self.in[2], count * d.hidden, .alongside);
         }
         const distinct = !local or with_message;
         const grouped_controls = with_message and self.controlAttentionInputs(cmd, l, count);
         if (!grouped_controls and (with_message or l.attn_query == null)) {
             for (0..if (distinct) @as(usize, 3) else 1) |i| {
-                if (with_message) self.control(cmd, l.loop.?.controls[i], &self.in[i], i, count);
-                self.norm(cmd, &self.in[i], l.input_norms[i], &self.in[i], count, 0);
+                // Each input has a row buffer of its own.
+                const order: Order = if (i == 0) .ordered else .alongside;
+                if (with_message) self.control(cmd, l.loop.?.controls[i], &self.in[i], i, count, order);
+                self.norm(cmd, &self.in[i], l.input_norms[i], &self.in[i], count, 0, if (with_message) .ordered else order);
             }
         }
         const query = [_]Projection{
@@ -1803,13 +1856,10 @@ pub const ForwardInkling = struct {
             const key = [_]Projection{ key_projection, .{ .weight = l.k_conv_proj orelse l.k, .out = &s.k_taps } };
             const value = [_]Projection{ value_projection, .{ .weight = l.v_conv_proj orelse l.v, .out = &s.v_taps } };
             const projection_count = if (local) @as(usize, 1) else 2;
-            const input_groups = [_][]const Projection{ &query, key[0..projection_count], value[0..projection_count] };
-            if (!self.projectSharedQ4(cmd, 0, &input_groups, count)) {
-                for (input_groups, 0..) |projections, input| self.projectSharedInput(cmd, input, projections, count);
-            }
+            self.projectInputs(cmd, &.{ &query, key[0..projection_count], value[0..projection_count] }, count);
         } else {
             const all = query ++ [_]Projection{ key_projection, value_projection };
-            self.projectSharedInput(cmd, 0, &all, count);
+            self.projectInputs(cmd, &.{&all}, count);
         }
         self.finishAttentionInputs(cmd, l, cache, local, count);
         var params = Attention{
@@ -1825,11 +1875,12 @@ pub const ForwardInkling = struct {
         // Consume one panel before storing the next panel's keys and values.
         // This keeps both the sliding cache and the partials sized for 64 rows.
         var first: u32 = 0;
-        if (!self.verifying and count >= 16 and position % prefill_panel == 0) {
-            if (self.whole_chunks) |*whole| {
-                self.chunkAttention(cmd, whole, cache, local, position, count);
-                first = count;
-            }
+        var merging = false;
+        const whole = self.whole_chunks != null and !self.verifying and count >= 16 and position % prefill_panel == 0;
+        const stored = whole and local;
+        if (whole) {
+            self.chunkAttention(cmd, cache, local, position, count);
+            first = count;
         }
         while (first < count) {
             const rows = @min(prefill_panel, count - first);
@@ -1840,7 +1891,8 @@ pub const ForwardInkling = struct {
             const budget = inkling.panelTiles(tile_budget, count == 1 or self.verifying, position + first + rows);
             const tiles = if (local) @min(budget, groups(d.window, attn_tile)) else budget;
             params.tiles = tiles;
-            if (count != 1) self.dispatch(cmd, .inkling_kv, .{ d.kv_heads, rows, 1 }, &.{ &s.k, &s.v, &cache.k, &cache.v, &s.tokens }, KvWrite{
+            // The last panel's merge reads neither keys nor values.
+            if (count != 1) self.launch(cmd, if (merging) .alongside else .ordered, .inkling_kv, .{ d.kv_heads, rows, 1 }, threads, &.{ &s.k, &s.v, &cache.k, &cache.v, &s.tokens }, KvWrite{
                 .dim = d.head_dim,
                 .heads = d.kv_heads,
                 .capacity = cache.capacity,
@@ -1859,10 +1911,17 @@ pub const ForwardInkling = struct {
             const shared = self.attention_shared and full and d.kv_heads == 8 and d.heads == 24 and tiles > 1;
             const far = if (local or !shared) 0 else self.farTiles(tiles, replayed, position + first);
             params.split = @intFromBool(replayed and far != 0);
-            if (far != 0) self.dispatch(cmd, .inkling_attention_far, .{ d.kv_heads, groups(rows, 8), far }, &.{ &s.q, &cache.k, &cache.v, &s.attn_partial, &s.tokens }, params);
+            // Decode's few rows stay one launch, whose blocks turn back early.
+            const part = if (replayed) far else part_far_tiles;
+            params.first_tile = 0;
+            while (params.first_tile < far) : (params.first_tile += part) {
+                self.launch(cmd, if (params.first_tile == 0) .ordered else .alongside, .inkling_attention_far, .{
+                    d.kv_heads, groups(rows, 8), @min(far - params.first_tile, part),
+                }, threads, &.{ &s.q, &cache.k, &cache.v, &s.attn_partial, &s.tokens }, params);
+            }
             params.first_tile = if (replayed) 0 else far;
             if (shared) {
-                self.dispatch(cmd, .inkling_attention_near, .{ d.kv_heads, groups(rows, 8), tiles - params.first_tile }, &.{
+                self.launch(cmd, if (far == 0) .ordered else .alongside, .inkling_attention_near, .{ d.kv_heads, groups(rows, 8), tiles - params.first_tile }, threads, &.{
                     &s.q, &s.relative, &l.rel_bias.gpu_buffer, &cache.k, &cache.v, &s.attn_partial, &s.tokens,
                 }, params);
             } else self.dispatch(cmd, if (lanes) .inkling_attention_lanes else .inkling_attention, .{ d.heads, rows, tiles - params.first_tile }, &.{
@@ -1870,22 +1929,25 @@ pub const ForwardInkling = struct {
                 &s.attn_partial, &s.tokens,   &s.sink,                &s.gate,  &s.attention,
             }, params);
             const long = shared and tiles > 32 and tiles <= 4096;
-            if (tiles > 1) self.dispatch(cmd, if (long) .inkling_attention_merge_long else .inkling_attention_merge, .{ d.heads, rows, 1 }, &.{
+            merging = tiles > 1;
+            if (merging) self.dispatch(cmd, if (long) .inkling_attention_merge_long else .inkling_attention_merge, .{ d.heads, rows, 1 }, &.{
                 &s.attn_partial, &s.sink, &s.gate, &s.attention,
             }, params);
             first += rows;
         }
         self.project(cmd, l.output, &s.attention, &s.attn_raw, count);
-        self.conv(cmd, cache, &s.attn_raw, l.attn_post, null, if (block_start) null else &s.cur, &s.attn_hidden, 2 * kv, count);
+        if (stored) self.storeRing(cmd, cache, count);
+        self.conv(cmd, cache, &s.attn_raw, l.attn_post, null, if (block_start) null else &s.cur, &s.attn_hidden, 2 * kv, count, .ordered);
     }
 
     /// Every row of a prompt chunk in two launches: the keys at least 1,024
     /// tokens before each panel of 64 rows, then the others and the rest of the
-    /// softmax. A sliding visit's ring gets the chunk's keys and values last,
-    /// because they replace some that its first rows still see.
-    fn chunkAttention(self: *const ForwardInkling, cmd: *command.CudaCommand, whole: *const WholeChunks, cache: *const Cache, local: bool, position: u32, count: u32) void {
+    /// softmax. A sliding visit's ring gets the chunk's keys and values last
+    /// (storeRing), because they replace some that its first rows still see.
+    fn chunkAttention(self: *const ForwardInkling, cmd: *command.CudaCommand, cache: *const Cache, local: bool, position: u32, count: u32) void {
         const d = self.d;
         const s = &self.scratch;
+        const whole = &self.whole_chunks.?;
         const panels = groups(count, prefill_panel);
         self.dispatch(cmd, .inkling_kv, .{ d.kv_heads, count, 1 }, &.{
             &s.k, &s.v, if (local) &whole.keys else &cache.k, if (local) &whole.values else &cache.v, &s.tokens,
@@ -1902,19 +1964,22 @@ pub const ForwardInkling = struct {
         const slots: u32 = if (local or position + (panels - 1) * prefill_panel <= d.relative_extent)
             0
         else if (count > 512) 1 else if (count > 128) 2 else 4;
-        const block = [3]u32{ chunk_threads, 1, 1 };
-        if (slots != 0) {
-            const p = FarChunk{ .heads = d.heads, .position = position, .rows = count, .slots = slots };
-            cmd.dispatch(&self.pipes[@backingInt(Kernel.inkling_attention_far_chunk)], .{ d.kv_heads, panels, slots }, block, &.{
-                &s.q, &cache.k, &cache.v, &whole.partial,
-            }, &p, @sizeOf(FarChunk), 0);
-        }
-        const p = NearChunk{ .heads = d.heads, .position = position, .rows = count, .capacity = cache.capacity, .sliding = @intFromBool(local), .slots = slots };
-        cmd.dispatch(&self.pipes[@backingInt(Kernel.inkling_attention_near_chunk)], .{ d.kv_heads, panels, 1 }, block, &.{
+        if (slots != 0) self.launch(cmd, .ordered, .inkling_attention_far_chunk, .{ d.kv_heads, panels, slots }, chunk_threads, &.{
+            &s.q, &cache.k, &cache.v, &whole.partial,
+        }, FarChunk{ .heads = d.heads, .position = position, .rows = count, .slots = slots });
+        self.launch(cmd, .ordered, .inkling_attention_near_chunk, .{ d.kv_heads, panels, 1 }, chunk_threads, &.{
             &s.q,          &s.relative,    &whole.offsets[d.physicalLayer(cache.index)], &cache.k, &cache.v,     &whole.keys,
             &whole.values, &whole.partial, &s.sink,                                      &s.gate,  &s.attention,
-        }, &p, @sizeOf(NearChunk), 0);
-        if (local) self.dispatch(cmd, .inkling_ring_store, .{ count, 1, 1 }, &.{ &whole.keys, &whole.values, &cache.k, &cache.v, &s.tokens }, Count{ .n = cache.capacity });
+        }, NearChunk{ .heads = d.heads, .position = position, .rows = count, .capacity = cache.capacity, .sliding = @intFromBool(local), .slots = slots });
+    }
+
+    /// Runs alongside the attention's output projection, which reads neither
+    /// the ring nor the chunk's keys and values.
+    fn storeRing(self: *const ForwardInkling, cmd: *command.CudaCommand, cache: *const Cache, count: u32) void {
+        const whole = &self.whole_chunks.?;
+        self.launch(cmd, .alongside, .inkling_ring_store, .{ count, 1, 1 }, threads, &.{
+            &whole.keys, &whole.values, &cache.k, &cache.v, &self.scratch.tokens,
+        }, Count{ .n = cache.capacity });
     }
 
     fn finishAttentionInputs(self: *const ForwardInkling, cmd: *command.CudaCommand, l: *const Layer, cache: *const Cache, local: bool, count: u32) void {
@@ -1943,16 +2008,16 @@ pub const ForwardInkling = struct {
             });
             return;
         }
-        self.conv(cmd, cache, &s.k_raw, l.k_conv, if (local) null else &s.k_taps, null, &s.k, 0, count);
-        self.conv(cmd, cache, &s.v_raw, l.v_conv, if (local) null else &s.v_taps, null, &s.v, d.kv_heads * d.head_dim, count);
-        self.dispatch(cmd, .inkling_clip, .{ d.heads, count, 1 }, &.{ &s.q, &l.q_clip.gpu_buffer, &s.tokens }, Clip{
+        self.conv(cmd, cache, &s.k_raw, l.k_conv, if (local) null else &s.k_taps, null, &s.k, 0, count, .ordered);
+        self.conv(cmd, cache, &s.v_raw, l.v_conv, if (local) null else &s.v_taps, null, &s.v, d.kv_heads * d.head_dim, count, .alongside);
+        self.launch(cmd, .alongside, .inkling_clip, .{ d.heads, count, 1 }, threads, &.{ &s.q, &l.q_clip.gpu_buffer, &s.tokens }, Clip{
             .dim = d.head_dim,
             .heads = d.heads,
             .scale_floor = d.scale_floor,
             .limit = d.qk_clip,
             .alpha = alpha,
         });
-        self.dispatch(cmd, .inkling_clip, .{ d.heads, count, 1 }, &.{ &s.relative, &l.rel_clip.gpu_buffer, &s.tokens }, Clip{
+        self.launch(cmd, .alongside, .inkling_clip, .{ d.heads, count, 1 }, threads, &.{ &s.relative, &l.rel_clip.gpu_buffer, &s.tokens }, Clip{
             .dim = d.relative_dim,
             .heads = d.heads,
             .scale_floor = d.scale_floor,
@@ -1965,10 +2030,10 @@ pub const ForwardInkling = struct {
         const d = self.d;
         const s = &self.scratch;
         const target: MixOutput = if (with_message) .{ .raw = &s.inputs } else .{ .normalized_inputs = @splat(l.ffn_norm) };
-        self.mix(cmd, &s.attn_hidden, l.ffn_query, target, depth, count, 1, 0);
+        self.mix(cmd, &s.attn_hidden, l.ffn_query, target, depth, count, 1, 0, .ordered);
         if (with_message) {
-            self.control(cmd, l.loop.?.controls[3], &self.in[0], 3, count);
-            self.norm(cmd, &self.in[0], l.ffn_norm, &self.in[0], count, 0);
+            self.control(cmd, l.loop.?.controls[3], &self.in[0], 3, count, .ordered);
+            self.norm(cmd, &self.in[0], l.ffn_norm, &self.in[0], count, 0, .ordered);
         }
         self.project(cmd, l.router, &self.in[0], &s.route_logits, count);
         self.dispatch(cmd, .inkling_route, .{ count, 1, 1 }, &.{
@@ -1989,12 +2054,12 @@ pub const ForwardInkling = struct {
             4;
         if (tile != 0) {
             const tiles = expertGroups(count, d.active, d.experts, tile);
-            const order: Kernel = switch (tile) {
-                64 => .build_expert_order_padded,
-                16 => .build_expert_order_padded_16,
+            const kernel: Kernel = switch (tile) {
+                64 => .build_expert_order_padded_scan,
+                16 => .build_expert_order_padded_16_scan,
                 else => .build_expert_order_padded_4,
             };
-            self.dispatch(cmd, order, .{ 1, 1, 1 }, &.{
+            self.launch(cmd, .ordered, kernel, .{ 1, 1, 1 }, if (tile == 4) threads else order_threads, &.{
                 &s.route_ids, &s.expert_order, &s.expert_groups,
             }, ExpertOrder{
                 .count = count,
@@ -2004,7 +2069,20 @@ pub const ForwardInkling = struct {
                 .padded = tiles * tile,
             });
         }
-        self.matrix(cmd, l.gate_up, &self.in[0], &s.gate_up, 2 * d.expert_width, count, d.active, false, tile);
+        const blocked = @intFromBool(self.blocked_experts);
+        const q4_0 = @backingInt(gguf.GGMLType.q4_0);
+        if (tile >= 16) {
+            // The order of the experts' rows can be found meanwhile.
+            self.packQ8(cmd, &self.in[0], &s.q8, d.hidden, count, .alongside);
+            self.packedQ4(cmd, l.gate_up, &s.q8, &s.gate_up, .{
+                .rows = 2 * d.expert_width,
+                .cols = d.hidden,
+                .kind = q4_0,
+                .routes = d.active,
+                .per_route = 0,
+                .blocked = blocked,
+            }, count, true, .ordered);
+        } else self.matrix(cmd, l.gate_up, &self.in[0], &s.gate_up, 2 * d.expert_width, count, d.active, false, tile);
         const activation = Situ{
             .width = d.expert_width,
             .beta = d.situ_beta,
@@ -2016,14 +2094,14 @@ pub const ForwardInkling = struct {
         const packed_down = count == 1 or self.verifying or (self.situ_q8 and (tile >= 16 or self.blocked_experts));
         if (packed_down and self.use_q8 and l.down.info.type_ == .q4_0) {
             self.dispatch(cmd, .inkling_situ_q8, activation_grid, &.{ &s.gate_up, &s.q8 }, activation);
-            self.packedQ4(cmd, l.down, &s.expert_result, .{
+            self.packedQ4(cmd, l.down, &s.q8, &s.expert_result, .{
                 .rows = d.hidden,
                 .cols = d.expert_width,
-                .kind = @backingInt(gguf.GGMLType.q4_0),
+                .kind = q4_0,
                 .routes = d.active,
                 .per_route = 1,
-                .blocked = @intFromBool(self.blocked_experts),
-            }, count, tile >= 16);
+                .blocked = blocked,
+            }, count, tile >= 16, .ordered);
         } else {
             self.dispatch(cmd, .inkling_situ, activation_grid, &.{ &s.gate_up, &s.expert_hidden }, activation);
             self.matrix(cmd, l.down, &s.expert_hidden, &s.expert_result, d.hidden, count, d.active, true, tile);
@@ -2040,7 +2118,7 @@ pub const ForwardInkling = struct {
         self.dispatch(cmd, .inkling_combine, .{ groups(d.hidden, threads), count, 1 }, &.{
             &s.expert_result, &s.route_weights, &s.ffn_raw,
         }, combine);
-        self.conv(cmd, cache, &s.ffn_raw, l.ffn_post, null, &s.attn_hidden, &s.cur, offset, count);
+        self.conv(cmd, cache, &s.ffn_raw, l.ffn_post, null, &s.attn_hidden, &s.cur, offset, count, .ordered);
     }
 
     fn wideTiles(self: *const ForwardInkling, count: u32, routes: u32) bool {
@@ -2095,6 +2173,16 @@ fn tuningEnabled(name: [:0]const u8) bool {
 
 fn groups(n: u32, width: u32) u32 {
     return (n + width - 1) / width;
+}
+
+fn denseQ4(w: Weight) Matrix {
+    return .{
+        .rows = @intCast(w.info.dims[1]),
+        .cols = @intCast(w.info.dims[0]),
+        .kind = @backingInt(gguf.GGMLType.q4_0),
+        .routes = 0,
+        .per_route = 0,
+    };
 }
 
 fn expertGroups(count: u32, active: u32, experts: u32, tile: u32) u32 {

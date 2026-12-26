@@ -127,15 +127,15 @@ static void each_query(CudaCmd *cmd, CudaPipe *kernel, Case *c) {
 // As a prompt's panel launches them (ForwardInkling.attention).
 static void shared(CudaCmd *cmd, Gpu *g, Case *c, unsigned far) {
     Attention p = c->p;
-    if (far) {
+    for (p.first_tile = 0; p.first_tile < far; p.first_tile += 64) {
         CudaBuf *b[] = {c->q, c->k, c->v, c->part, c->step};
-        const uint32_t grid[3] = {KV, (p.rows + 7) / 8, far};
-        cuda_dispatch(cmd, g->far, grid, block, b, 5, &p, sizeof p, 0);
+        const uint32_t grid[3] = {KV, (p.rows + 7) / 8, far - p.first_tile < 64 ? far - p.first_tile : 64};
+        (p.first_tile ? rocm_dispatch_unordered : cuda_dispatch)(cmd, g->far, grid, block, b, 5, &p, sizeof p, 0);
     }
     p.first_tile = far;
     CudaBuf *b[] = {c->q, c->rel, c->bias, c->k, c->v, c->part, c->step};
     const uint32_t grid[3] = {KV, (p.rows + 7) / 8, p.tiles - far};
-    cuda_dispatch(cmd, g->near, grid, block, b, 7, &p, sizeof p, 0);
+    (far ? rocm_dispatch_unordered : cuda_dispatch)(cmd, g->near, grid, block, b, 7, &p, sizeof p, 0);
 }
 static void merge(CudaCmd *cmd, CudaPipe *kernel, Case *c) {
     CudaBuf *b[] = {c->part, c->sink, c->gate, c->out};

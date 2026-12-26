@@ -239,7 +239,7 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | Qwen4 verify scan replaying a rejection, against main's rollback  | `tools/validate_rocm_ssm_replay.c`                                                    |
 | Qwen4 slot rows with the state in rings, against decode's step    | `tools/validate_rocm_ssm_slot_rows.c`                                                 |
 | Inkling attention that reads keys once for 24 queries, vs before  | `tools/validate_rocm_inkling_attention.c`                                             |
-| Inkling 4-bit products that fetch inputs once for 256 rows        | `tools/validate_rocm_inkling_q4.c`                                                    |
+| Inkling's 4-bit products and convolution for prompts              | `tools/validate_rocm_inkling_prompt.c`                                                |
 | Inkling attention of whole prompt chunks, against doubles         | `tools/validate_rocm_inkling_chunk_attention.c`                                       |
 | ROCm launches on the shim's own queue against a CPU model         | `tools/validate_rocm_direct.c`                                                        |
 | ROCm memory mapped where other memory was, against the CPU        | `tools/validate_rocm_remap.c`                                                         |
