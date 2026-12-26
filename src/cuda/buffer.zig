@@ -149,6 +149,28 @@ pub fn aliasBuffer(base: *const CudaBuffer, offset: usize, size: usize) !CudaBuf
     return .{ .handle = handle, .size = size, .owns_handle = false };
 }
 
+/// Buffers cut one after another from one allocation. The driver gives device
+/// memory in steps of 2 MiB, so buffers of 3 to 5 MiB with allocations of their
+/// own take up to a half more than they hold. A card that a model's weights
+/// fill does not have that.
+pub const Block = struct {
+    memory: CudaBuffer,
+    used: usize = 0,
+
+    /// What a buffer of `size` bytes takes of a block.
+    pub fn bytes(size: usize) usize {
+        return std.mem.alignForward(usize, size, 4096);
+    }
+
+    /// The next `size` bytes, a view to free before the block's memory.
+    pub fn take(self: *Block, size: usize) !CudaBuffer {
+        const at = self.used;
+        if (at + size > self.memory.size) return error.CudaBufferAllocFailed;
+        self.used = at + bytes(size);
+        return aliasBuffer(&self.memory, at, size);
+    }
+};
+
 /// Free a buffer handle (the shim only releases device memory if this buffer
 /// owns it — aliases just free the wrapper). Safe with a null handle.
 pub fn freeBuffer(buf: *CudaBuffer) void {

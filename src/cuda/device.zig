@@ -7,6 +7,7 @@
 const std = @import("std");
 const host_io = @import("host_io");
 const shim = @import("c.zig").shim;
+const LoadedCard = @import("loaded_card.zig").LoadedCard;
 const is_rocm = std.mem.eql(u8, @import("build_options").backend, "rocm");
 
 /// Capability snapshot queried once from the active CUDA device.
@@ -51,6 +52,15 @@ test "HIP runtimes before ROCm 10.2.0 are too old" {
     try std.testing.expectEqual([2]u32{ 7, 2 }, hipTooOld(70253211).?);
     try std.testing.expectEqual([2]u32{ 7, 16 }, hipTooOld(71699999).?);
     for ([_]u32{ 0, 71700000, 71726434, 80000000 }) |version| try std.testing.expectEqual(null, hipTooOld(version));
+}
+
+/// What the programs on the card of `ctx` hold now. HIP counts only compute
+/// programs, the driver a desktop too.
+pub fn loadedCardOf(ctx: ?*shim.CudaCtx) LoadedCard {
+    const free = if (ctx) |c| shim.cuda_free_memory(c) else 0;
+    if (comptime !is_rocm) return .{ .unused = free };
+    const unused = @min(free, shim.cuda_total_memory(ctx) -| shim.rocm_memory_in_use(ctx));
+    return .{ .unused = unused, .others = free - unused };
 }
 
 /// Active CUDA device wrapper plus capability metadata used by the backend.
@@ -138,6 +148,11 @@ pub const CudaDevice = struct {
     pub fn freeMemory(self: *const CudaDevice) u64 {
         if (self.ctx) |ctx| return shim.cuda_free_memory(ctx);
         return 0;
+    }
+
+    /// What the card's programs hold now.
+    pub fn loadedCard(self: *const CudaDevice) LoadedCard {
+        return loadedCardOf(self.ctx);
     }
 
     /// Compute capability encoded as `major*10 + minor` (e.g. 120 = sm_120).

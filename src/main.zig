@@ -1971,8 +1971,11 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
     defer model.deinit();
     // One prompt takes one request slot, whatever --parallel says.
     if (config.model_id) |id| suggestBlockDrafter(id, &model, 1);
-    if (config.context_length == null)
+    if (config.context_length == null) {
         max_ctx = fitLoadedQwen4Context(model.config, max_ctx, host_io.getenv("ZINC_KV_CACHE"), freeBesideQwen4(&model, &device), device.totalMemory());
+        const layout = if (model.config.architecture == .inkling2_loop) try inkling_model.Layout.read(&model.gguf_file) else null;
+        max_ctx = fitLoadedContext(model.config, layout, model.placement.host_embeddings, 1, max_ctx, default_ctx, host_io.getenv("ZINC_KV_CACHE"), device.loadedCard());
+    }
 
     if (requested_kv == .q8 and !native_memory_estimate.readsQ8(model.config.architecture, device.totalMemory())) {
         log.err("q8 KV currently supports the ROCm Qwen hybrid, Qwen4 and Gemma 4 paths, and Muse Glimmer on a 16 GB card", .{});
@@ -2341,8 +2344,10 @@ const AcceleratorResources = struct {
         };
         // Qwen4's default is fitted here, its weights being resident; `-c`
         // and request slots, which share a fixed budget, are taken as asked.
-        if (config.context_length == null and plan.kv == null)
+        if (config.context_length == null and plan.kv == null) {
             plan.context = fitLoadedQwen4Context(model.config, plan.context, kv_cache, freeBesideQwen4(model, device), device.totalMemory());
+            plan.context = fitLoadedContext(model.config, inspection.inkling, model.placement.host_embeddings, plan.slots, plan.context, max_ctx, kv_cache, device.loadedCard());
+        }
         const slot_ctx = plan.context;
         self.slot_ctx = slot_ctx;
         // The Q8 cache serves one slot, except Qwen4's. ForwardCuda.initKv and
@@ -2591,14 +2596,14 @@ const ServeGenerateCtx = struct {
 /// Context a ROCm/CUDA run starts from without `-c`: the catalog's ROCm
 /// default for models qualified with one (catalog.nativeDefaultContext), else
 /// `native_fallback_context`. fitDefaultContext then fits it to the card.
-/// `small_card`: a 16 GB RDNA4 board, where a model whose memory
-/// fitDefaultContext does not model starts from its tested 16 GB context.
+/// `small_card`: a 16 GB RDNA4 board, where a model with a context tested on
+/// one starts from that.
 fn nativeDefaultContextFor(model_id: ?[]const u8, model_path: []const u8, small_card: bool) u32 {
     const entry = catalog_mod.findForLoadedModel(model_id, model_path, "") orelse return native_fallback_context;
-    if (small_card) if (catalog_mod.entryArchitecture(entry.*)) |arch| if (arch == .muse_glimmer or arch == .qwen4) {
+    if (small_card and entry.rocm_16gb_context_length != null) {
         const file_bytes = if (std.Io.Dir.cwd().statFile(host_io.io, model_path, .{})) |stat| stat.size else |_| 0;
         if (catalog_mod.rocm16GbFileContext(entry.*, file_bytes)) |context| return context;
-    };
+    }
     return catalog_mod.nativeDefaultContext(entry.*, managed_mod.catalog_backend) orelse native_fallback_context;
 }
 
@@ -2634,7 +2639,7 @@ fn fitDefaultContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes
         const floor = @min(ceiling, inkling_model.default_context_length);
         const fit = native_memory_estimate.fitInklingContext(layout, weights_bytes, ceiling, device_bytes) catch return ceiling;
         break :inklingContext fit orelse {
-            log.warn("This card's {d} MiB plans less than {d} context tokens beside the weights; keeping the {d} tested on 16 GB cards, pass -c to choose", .{ device_bytes / (1024 * 1024), native_memory_estimate.fit_granule, floor });
+            log.info("This card's {d} MiB plans less than {d} context tokens beside the weights; keeping at least the {d} tested on 16 GB cards, pass -c to choose", .{ device_bytes / (1024 * 1024), native_memory_estimate.fit_granule, floor });
             return floor;
         };
     } else hybridContext: {
@@ -2708,6 +2713,25 @@ fn fitLoadedQwen4Context(cfg: @import("model/config.zig").ModelConfig, ceiling: 
         return native_fallback_context;
     };
     if (context != ceiling) log.info("{d} context tokens fit the {d} MiB free beside the weights ({d} by default); pass -c to choose", .{ context, free_mib, ceiling });
+    return context;
+}
+
+/// The default context of a model whose weights leave little of the card, once
+/// they are resident: `planned` (fitDefaultContext, from the card's size alone),
+/// raised up to `ceiling`, the model's default, to what fits `card`. An RX 9070
+/// XT with a text console runs Inkling at 24,576 tokens where the plan keeps
+/// 4,096, and Qwen 3.8 27B at 11,264 instead of 2,048. A drafter's memory is not
+/// planned, so `planned` stays with one.
+fn fitLoadedContext(cfg: @import("model/config.zig").ModelConfig, inkling: ?inkling_model.Layout, host_embeddings: bool, slots: u32, planned: u32, ceiling: u32, kv_cache: ?[]const u8, card: @import("cuda/loaded_card.zig").LoadedCard) u32 {
+    if (!gpu.is_rocm or planned >= ceiling) return planned;
+    const context = if (inkling) |layout| inklingContext: {
+        if (host_io.getenv("ZINC_INKLING_DRAFT_MODEL") != null) return planned;
+        break :inklingContext native_memory_estimate.fitLoadedInklingContext(layout, planned, ceiling, card.unused);
+    } else if (host_embeddings and slots == 1 and kv_storage_mod.isHybrid(cfg.architecture))
+        native_memory_estimate.fitLoadedHybridContext(cfg, planned, ceiling, kv_cache, card) catch return planned
+    else
+        return planned;
+    if (context != planned) log.info("Context raised from {d} to {d} tokens: the weights leave {d} MiB of the card; pass -c to choose", .{ planned, context, card.unused / (1024 * 1024) });
     return context;
 }
 
@@ -5170,6 +5194,7 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
         return error.DiagnosticsFailed;
     };
     defer device.deinit();
+    const card_before = device.loadedCard();
     device.open();
     var name_buf: [256]u8 = undefined;
     const free = device.freeMemory();
@@ -5229,6 +5254,11 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
         // The context the run would take: the default fitted to the card.
         if (config.context_length == null and plan.kv == null)
             plan.context = fitDefaultContext(cfg, inspection.weights_bytes, inspection.placement.host_embeddings, plan.context, plan.slots, kv_cache, device.totalMemory(), inspection.inkling);
+        if (config.context_length == null and plan.kv == null) {
+            const host_embeddings = inspection.placement.host_embeddings;
+            const unused = card_before.unused -| inspection.weights_bytes -| native_memory_estimate.loaded_runtime_bytes;
+            plan.context = fitLoadedContext(cfg, inspection.inkling, host_embeddings, plan.slots, plan.context, one_slot_context, kv_cache, .{ .unused = unused, .others = card_before.others });
+        }
         // And the slots a server would.
         if (!config.max_parallel_explicit and plan.kv == null)
             plan.slots = fitSlotCount(cfg, inspection.weights_bytes, inspection.placement.host_embeddings, plan.context, plan.slots, kv_cache, device.totalMemory());
@@ -5250,11 +5280,18 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
             native_memory_estimate.estimateSharedSlots(cfg, inspection.weights_bytes, context, slots, shared_tokens)
         else
             native_memory_estimate.estimate(cfg, inspection.weights_bytes, context, slots, format, inspection.placement.host_embeddings);
-        const estimate = planned catch |err| {
+        var estimate = planned catch |err| {
             try printDiagnosticCheck(writer, report, .fail, "Memory estimate", "{s}", .{@errorName(err)});
             return error.DiagnosticsFailed;
         };
-        try reportMemoryEstimate(estimate, free, writer, report);
+        // Weights that fill the card leave the runtime less than the usual
+        // reserve (rocm_open_small), and `free` is without what this check opened.
+        const fills_card = gpu.is_rocm and inspection.placement.host_embeddings and kv_storage_mod.isHybrid(cfg.architecture);
+        if (fills_card) {
+            estimate.estimated_total_bytes -= estimate.runtime_reserve_bytes - native_memory_estimate.loaded_runtime_bytes;
+            estimate.runtime_reserve_bytes = native_memory_estimate.loaded_runtime_bytes;
+        }
+        try reportMemoryEstimate(estimate, if (fills_card) card_before.unused else free, writer, report);
         if (shares) try printDiagnosticCheck(writer, report, .ok, "Request slots", "{d} of {d} tokens each share GPU memory for {d}; longer conversations take system memory", .{ slots, context, shared_tokens });
     } else if (check_target.managed_model) |managed| {
         try printDiagnosticCheck(writer, report, .warn, "Model fit (catalog)", "{s}: {d:.2} GiB catalog requirement vs {d:.2} GiB free; pull the model for a context/slot estimate", .{ managed.id, bytesToGiBf(managed.required_vram_bytes), bytesToGiBf(free) });

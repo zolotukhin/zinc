@@ -86,8 +86,8 @@ void     rocm_unmap_pages(CudaCtx* ctx, CudaBuf* buf, size_t at, size_t end);
 // is what a model can have. rocm_open_small, before anything else runs, is for a
 // model that only just fits: it keeps the runtime from reserving 140 MiB of
 // scratch memory, which a kernel that needs some then takes at its launch. An
-// engine without GEMMs saves 95 MiB more without hipBLAS (`blas` 0). Neither is
-// needed for anything to work.
+// engine without GEMMs saves 95 MiB more without hipBLAS (`blas` 0), others 31
+// MiB of its workspace. Neither is needed for anything to work.
 void     rocm_open(CudaCtx* ctx);
 void     rocm_open_small(CudaCtx* ctx, int blas);
 // ROCm only: bytes of device memory in use by every program on the machine, or
