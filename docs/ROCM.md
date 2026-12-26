@@ -244,8 +244,9 @@ zinc chat --model-id qwen4-35b-a3b-q4k-m --parallel 1
 The upstream Q4_K_M is published as three split parts. `zinc model pull`
 streams them into one `model.gguf`, byte for byte as `llama-gguf-split --merge`
 writes it, and checks the merged file's SHA256. No second copy is staged. It
-also installs the Q8_0 MTP draft block as `mtp.gguf` beside the model. The
-download is 34.9 GB.
+also installs the Q8_0 MTP draft block as `mtp.gguf` beside the model and, in
+builds after 0.5.1, the block drafter (below) as `dflash.gguf`. The download is
+34.9 GB, or 35.3 GB with the drafter.
 
 - **Memory.** About 21 GB of weights go to the card, plus 2 GB for the MTP
   block. The 11.5 GB per-layer n-gram table stays in the file mapping and is
@@ -327,17 +328,18 @@ download is 34.9 GB.
   cycle (1 to 7) adapts to the measured cycle times and acceptance;
   `ZINC_MTP_DRAFTS=N` fixes it. From 0.5.1, `ZINC_MTP_ADAPT_LOG=1` prints each
   cycle's count, acceptance and time, and the estimates, to stderr.
-- **Block drafter.** Opt-in, in builds after 0.5.1: `ZINC_DFLASH` names the GGUF
-  of a DFlash2 drafter, five small layers that propose seven tokens in one pass,
-  and with one request slot (or on the command line) it drafts in place of the
-  MTP block. The kernels are written for
+- **Block drafter.** In builds after 0.5.1, `zinc model pull` also installs a
+  DFlash2 drafter, five small layers that propose seven tokens in one pass. With
+  one request slot (or on the command line) it drafts in place of the MTP block.
+  For a model that is already installed, pull it again: only the drafter, 431 MB,
+  is downloaded. `ZINC_DFLASH=off` goes back to the MTP block, and for a GGUF
+  loaded by path `ZINC_DFLASH` names the drafter's file. It is
   [RadixArk's](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (Apache
   2.0) as
   [`dflash2-Qwen4-35B-A3B-Q8_0.gguf`](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF),
-  431 MB, SHA256
+  SHA256
   `1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a`, whose
-  tensors are the published weights in Q8_0. A `dflash.gguf` beside a managed
-  `model.gguf` is found without the variable, and `ZINC_DFLASH=off` ignores it.
+  tensors are the published weights in Q8_0.
   The target checks every proposal, so replies stay the same. On the R9700, code
   decodes at 416 tok/s instead of 334, a math solution at 461 instead of 326 and
   an explanation at 332 instead of 305; stories stay at 209, and long essays and
