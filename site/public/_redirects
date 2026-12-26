@@ -55,6 +55,18 @@
 /zinc/docs/performance-gap-analysis/ /zinc/benchmarks/         301
 /zinc/docs/decode-throughput-plan   /zinc/benchmarks/          301
 /zinc/docs/decode-throughput-plan/  /zinc/benchmarks/          301
+/zinc/docs/delta-net-llamacpp-analysis          /zinc/docs/                                 301
+/zinc/docs/delta-net-llamacpp-analysis/         /zinc/docs/                                 301
+/zinc/docs/multi-hour-effort-muse-metal-perf    /zinc/docs/                                 301
+/zinc/docs/multi-hour-effort-muse-metal-perf/   /zinc/docs/                                 301
+/zinc/docs/prefill-gap-closure-plan             /zinc/docs/cuda-backend/                    301
+/zinc/docs/prefill-gap-closure-plan/            /zinc/docs/cuda-backend/                    301
+/zinc/docs/mmq-v2-design                        /zinc/docs/cuda-backend/                    301
+/zinc/docs/mmq-v2-design/                       /zinc/docs/cuda-backend/                    301
+/zinc/docs/gpu-memory-scaling-plan              /zinc/docs/hardware-requirements/           301
+/zinc/docs/gpu-memory-scaling-plan/             /zinc/docs/hardware-requirements/           301
+/zinc/docs/metal-performance-plan               /zinc/docs/apple-silicon-metal-enablement/  301
+/zinc/docs/metal-performance-plan/              /zinc/docs/apple-silicon-metal-enablement/  301
 /zinc/docs/qwen35-debug             /zinc/docs/                301
 /zinc/docs/qwen35-debug/            /zinc/docs/                301
 

@@ -36,26 +36,6 @@ ZINC_DEBUG=1 ./zig-out/bin/zinc -m model.gguf --prompt "Hello" [-d device_id] [-
 glslc --target-env=vulkan1.3 -O -o out.spv src/shaders/name.comp
 ```
 
-### Agent harness scripts (`loops/`)
-
-Run-to-completion and autonomous harnesses that spawn `claude` or `codex` subagents. See file headers for full flags.
-
-```bash
-# One-shot: run a single prompt to completion with pre/post benchmarks,
-# auto-retry on regressions (up to 3x) before reverting.
-bun loops/guided_change.ts --prompt "..."          # inline prompt
-bun loops/guided_change.ts --prompt-file plan.md   # from file
-echo "..." | bun loops/guided_change.ts            # from stdin
-
-# Autonomous multi-cycle loops (run until killed):
-bun loops/optimize_zinc.ts          # rsync → build → run → agent → keep/revert on RDNA4 test node
-bun loops/optimize_llm_tps.ts --agent claude "..."  # iterate on llama.cpp throughput
-bun loops/optimize_perf.ts --effort N               # execute loops/efforts/MULTI_HOUR_EFFORT_N.md
-bun loops/implement_metal.ts        # iteratively build out the Metal backend
-bun loops/zinc_rt_autopilot.ts      # overnight A/B: legacy_vulkan vs ZINC_RT on RDNA4
-                                    # see docs/ZINC_RT_DESIGN.md for the project this drives
-```
-
 ### Managed models and cache
 
 For local Apple Silicon work, always prefer ZINC's managed model cache over ad hoc GGUF paths.
@@ -210,6 +190,7 @@ An RDNA4 test node (AMD Radeon AI PRO R9700, 32GB, 576 GB/s) is available via SS
 
 Before benchmark or performance work, read
 [docs/AGENT_BENCHMARKS.md](docs/AGENT_BENCHMARKS.md) and the active backend guide.
-Use `tools/performance_suite.mjs` for headline RDNA comparisons: one reusable
-server per engine/model, identical GGUF and scenarios, matching warmups and run
-counts. One-shot CLI runs are diagnostics only.
+Published numbers are ZINC's own: the same prompts with drafting on and with
+`ZINC_MTP=0`, not another engine's. Use one reusable server per model and
+setting, identical GGUF and scenarios, matching warmups and run counts. One-shot
+CLI runs are diagnostics only.

@@ -90,19 +90,6 @@ benchmarks/
 ├── metal_inference.zig          # Metal inference benchmark + CPU-only CLI contract tests
 └── metal_q8_shapes.zig          # Exact-shape Metal q8 benchmark suite
 
-loops/                           # Self-improving optimization loops
-├── guided_change.ts             # Guided single-change optimization loop
-├── guided_change.test.ts        # Tests for guided_change
-├── implement_metal.ts           # Metal implementation loop
-├── implement_metal.test.ts      # Tests for implement_metal
-├── optimize_llm_tps.ts          # LLM-throughput optimization loop
-├── optimize_llm_tps.test.ts     # Tests for optimize_llm_tps
-├── optimize_perf.ts             # Performance optimization loop
-├── optimize_perf.test.ts        # Tests for optimize_perf
-├── optimize_zinc.ts             # ZINC loop: rsync → build → run → agent → keep/revert
-├── optimize_zinc.test.ts        # Tests for optimize_zinc
-└── zinc_rt_autopilot.ts         # Overnight A/B vs legacy_vulkan; drives docs/ZINC_RT_DESIGN.md
-
 docs/                            # Technical documentation (published to site)
 ├── API.md                       # OpenAI-compatible API spec
 ├── APPLE_METAL_REFERENCE.md     # Metal/MSL kernel reference
@@ -112,7 +99,6 @@ docs/                            # Technical documentation (published to site)
 ├── GETTING_STARTED.md           # First run guide
 ├── AMD_GPU_REFERENCE.md         # RDNA3/RDNA4 hardware reference
 ├── HARDWARE_REQUIREMENTS.md     # GPU and host sizing guidance
-├── METAL_PERFORMANCE_PLAN.md    # Metal performance work plan
 ├── RDNA4_TUNING.md              # RDNA4-specific optimizations
 ├── ROADMAP.md                   # Project roadmap
 ├── RUNNING_ZINC.md              # CLI usage and server mode
@@ -145,7 +131,7 @@ tests/                           # TypeScript integration/smoke tests
 └── test_qwen_smoke.test.ts
 
 assets/                          # Shared repo/media assets
-research/                        # Analysis notes and external comparisons
+research/                        # Notes on ZINC_RT experiments
 scripts/                         # Deployment scripts
 writing/                         # Blog guide and post template
 ```
@@ -270,7 +256,6 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | OpenCode preview CLI regressions                                  | `tools/setup_opencode_preview.test.ts`                                                |
 | Hermes Agent project setup and tool protocol                      | `tools/setup_hermes.mjs`, `tools/setup_hermes.test.ts`                                |
 | Pi project profile and tool protocol                              | `tools/setup_pi.mjs`, `tools/setup_pi.test.ts`                                        |
-| Optimization harnesses                                            | `loops/`                                                                              |
 | Binary release policy, packaging, GPU certification and promotion | `config/release/targets.json`, `tools/release*.py`, `docs/RELEASING.md`               |
 | Verified installation and rollback                                | `scripts/install.sh`, `tools/release_test.py`                                         |
 | Restricted Intel SSH qualification transport                      | `tools/release_ssh.py`, `docs/RELEASE_SSH_WORKER.md`                                  |

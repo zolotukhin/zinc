@@ -1614,9 +1614,8 @@ pub const InferenceEngine = struct {
     // impact is bounded; the win comes later when the same shader feeds
     // the per-prompt-token MoE phase via Step 2 (MUL_MAT_ID variant).
     use_mul_mm_lm_head: bool = false,
-    // Effort-6 Step 5 wire-in (deferred from cycle 40, called out in
-    // loops/optimize_perf.ts structuralSwingIdeas as the mul_mm_q4k
-    // projection prefill amortization). Default ON when the
+    // Effort-6 Step 5 wire-in (deferred from cycle 40): the mul_mm_q4k
+    // projection prefill amortization. Default ON when the
     // mul_mm_q4k pipeline is loaded and push descriptors are available;
     // opt out via ZINC_MUL_MM_PROJ=0. Routes Q4_K projection batches
     // (Q/K/V/O/gate/up/down) through the tiled 32×16 GEMM when
@@ -18719,9 +18718,8 @@ pub const InferenceEngine = struct {
             self.endProfilePhase(.ssm_proj_beta, ssm_proj_beta_phase);
             // Note: tried fusing alpha+beta into one fused-gate-up dispatch
             // (commit considered but reverted) — no measurable change because
-            // the four SSM proj DMMVs already overlap on RDNA4. See
-            // loops/efforts/MULTI_HOUR_EFFORT_10_QWEN36_DECODE.md for the
-            // bigger Qwen 3.6 levers (Q4_K × Q8_1 mmq, batched MoE prefill).
+            // the four SSM proj DMMVs already overlap on RDNA4. The bigger
+            // Qwen 3.6 levers were Q4_K × Q8_1 mmq and batched MoE prefill.
         }
         const ssm_prefill_validate_capture = self.use_qwen36_ssm_prefill_validate and
             self.prefill_active and
@@ -21239,7 +21237,7 @@ pub const InferenceEngine = struct {
 
     // A3B tail pipelining was measured slower/noisier on the ~154-token
     // no-profile diagnostic (median 557 vs 768 tok/s off), which is why it
-    // was made opt-in in the first place (see MULTI_HOUR_EFFORT_6). That
+    // was made opt-in in the first place. That
     // change also silently regressed the much shorter published "core"
     // scenario (36 tokens): before, A3B got tail pipelining for free through
     // a blanket isAmdRdna() branch; after, it lost it entirely, dropping

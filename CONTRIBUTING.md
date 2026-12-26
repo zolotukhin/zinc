@@ -99,7 +99,7 @@ ZINC_API_BASE_URL=http://localhost:8080/v1 \
 To run the CPU-only Bun suites by themselves:
 
 ```bash
-bun test loops/ tools/ site/src/ tests/chat_ui_markdown.test.ts
+bun test tools/ site/src/ tests/chat_ui_markdown.test.ts
 ```
 
 The Bun suite does not depend on `-Doptimize`, so CI runs it in one mode.

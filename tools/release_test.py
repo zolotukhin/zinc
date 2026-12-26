@@ -2017,7 +2017,7 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn('capabilities.browser_ui', notes)
         # Public notes are generated independently of the preparation brief;
         # keep its known limitation and source-frozen evidence visible there.
-        self.assertIn("slower decode than llama.cpp on all seven models", notes)
+        self.assertIn("checked for correct results more than tuned for speed", notes)
         self.assertIn("https://github.com/zolotukhin/zinc/blob/" + COMMIT + "/docs/INTEL_PERFORMANCE.md", notes)
         self.assertNotIn("native Windows have no 0.1.0 archive", notes)
 

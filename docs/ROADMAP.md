@@ -6,7 +6,7 @@ This is a lightweight public roadmap for contributors. It is not a guarantee of 
 
 Current priorities:
 
-- keep Qwen4 35B-A3B, the main ROCm model on the R9700, correct and fast: MTP drafting, prompt processing and 64K–128K context
+- keep Qwen4 35B-A3B, the main ROCm model on the R9700, correct and fast: drafting, prompt processing and contexts of up to 1,048,576 tokens
 - make the core Linux AMD path more stable on real hardware
 - keep source builds and packages reliable across the documented Linux and macOS targets
 - harden the OpenAI-compatible server path

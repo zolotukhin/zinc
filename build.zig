@@ -695,9 +695,9 @@ pub fn build(b: *std.Build) void {
         // mul_mm_q6k_full + mul_mm_q4k_gate_up_swiglu_full in cycles 43/44) and
         // wired into forward.zig/dmmv.zig, but were never added here — so clean
         // builds silently ran fallback kernels and the benchmark measured the
-        // wrong code (the effort-15 79.63 tok/s artifact). The shader-install
-        // parity guard in loops/optimize_perf.ts now fails loud if any
-        // src/shaders/*.comp is missing from this list.
+        // wrong code (the effort-15 79.63 tok/s artifact).
+        // tests/source_hygiene.test.ts fails if any src/shaders/*.comp is
+        // missing here.
         "dmmv_f32_dual_batch",
         "ssm_conv1d_batched",
         "ssm_conv1d_batched_hist",
@@ -1528,21 +1528,6 @@ pub fn build(b: *std.Build) void {
     const bun_test_vars = [_][]const u8{
         full_tests_var,
         "ZINC_REQUIRE_STRUCT_LAYOUTS=1",
-        // Keep implement_metal.ts prompt tests deterministic under the outer
-        // optimization harness. Those tests construct Qwen/Gemma states directly,
-        // so parent-process model and metric env must not decide their branch.
-        "ZINC_MODEL_ID=qwen36-35b-a3b-q4k-xl",
-        "ZINC_MODEL=",
-        "ZINC_METRIC_MODE=decode",
-        // Pin ZINC_TARGET_TOK_PER_SEC to the implement_metal.ts default (50)
-        // so the harness's parent-process value (e.g. 26) does not leak into
-        // the buildPrompt unit tests in loops/implement_metal.test.ts, which
-        // rely on tokPerSec=36 falling under target to render the "below
-        // target" diagnosis (samples list + variance warning). Without this,
-        // two tests ("includes benchmark samples in diagnosis", "warns when
-        // benchmark samples are too noisy for direction") fail with a
-        // "TARGET REACHED" prompt instead.
-        "ZINC_TARGET_TOK_PER_SEC=50",
     };
     const bun_test_files: []const LiveEnvFile = if (upload_contract_bin) |path|
         &.{.{ .name = "ZINC_UPLOAD_COPY_CONTRACT_BIN", .path = path }}
@@ -1566,12 +1551,12 @@ pub fn build(b: *std.Build) void {
             addLiveEnvCommand(b, bun_exe, &bun_test_vars, bun_test_files, &.{ bun_exe, "test" })
         else
             addLiveEnvCommand(b, bun_exe, &bun_test_vars, bun_test_files, &.{
-                bun_exe,                              "test",
-                "loops/",                             "tools/",
-                "site/src/",                          "tests/chat_ui_markdown.test.ts",
-                "tests/chat_ui_interactions.test.ts", "tests/chat_ui_models.test.ts",
-                "tests/chat_ui_highlighting.test.ts", "tests/mtp_ui_propagation.test.ts",
-                "tests/source_hygiene.test.ts",       "tests/managed_model_root.test.ts",
+                bun_exe,                            "test",
+                "tools/",                           "site/src/",
+                "tests/chat_ui_markdown.test.ts",   "tests/chat_ui_interactions.test.ts",
+                "tests/chat_ui_models.test.ts",     "tests/chat_ui_highlighting.test.ts",
+                "tests/mtp_ui_propagation.test.ts", "tests/source_hygiene.test.ts",
+                "tests/managed_model_root.test.ts",
             });
         run_bun_tests.setCwd(b.path("."));
         print_summary.step.dependOn(&run_bun_tests.step);

@@ -3,15 +3,7 @@ import { mergedDocs } from './docs-navigation';
 type DocLinkTarget = { slug: string; sourcePath: string };
 type DocLinkOptions = { sourcePath: string; docs: readonly DocLinkTarget[] };
 
-const repositoryDirectories = [
-  'src/',
-  'benchmarks/',
-  'tools/',
-  'scripts/',
-  'tests/',
-  'loops/',
-  'site/',
-];
+const repositoryDirectories = ['src/', 'benchmarks/', 'tools/', 'scripts/', 'tests/', 'site/'];
 const repositoryFiles = new Set([
   'build.zig',
   'build.zig.zon',
