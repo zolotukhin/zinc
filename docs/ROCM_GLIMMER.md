@@ -2,9 +2,9 @@
 
 In builds after 0.5.1, `ZINC_GLIMMER_PACKED=1` runs Muse Glimmer 1.5 30B on an
 engine of its own, written for the 4-bit weights Meta trained and for Meta's
-block drafter. On an R9700, one request decodes at about 215 tok/s instead of
-34, eight at 781 in all instead of 54, and a 24,000-token prompt goes in at
-3,400 tok/s instead of about 1,000.
+block drafter. On an R9700, one request decodes at about 218 tok/s instead of
+34, eight at 781 in all instead of 54, and a prompt of 129,000 tokens is read in
+51 seconds, where the default engine needs four minutes for 104,000.
 
 It is opt-in because it rounds differently from the default engine, so a reply
 can have other words. It is no less accurate: over nine texts it is slightly
@@ -52,13 +52,28 @@ the end of a prompt is kept in host memory (248 MB a slot, taken at first use).
 ## Speed
 
 An R9700 at its 300 W limit, ROCm 10.2.0, sampled at temperature 0.7, top-p 0.95
-and top-k 20, with the drafter.
+and top-k 20, with the drafter. The prompts are those of
+[BetterBench](https://github.com/GGZ14/BetterBench) 26.12.1.1, sent by a client of
+ours that follows its rules.
 
-Several requests at once: 48 requests over the 29 prompts of
-[BetterBench](https://github.com/GGZ14/BetterBench) 26.12.1.1 (all of its
-categories in turn, 20,878 tokens, `--parallel 8 -c 16384`), sent by a client of
-ours that follows its rules. The total counts all output tokens over the whole
-time, prompts included.
+One request at a time (`--parallel 1 -c 16384`): the median of 20 replies a
+category, in tok/s from the first token on. Drafts are guessed more easily in some
+texts than in others. Thinking is the model's default; without it the prompt ends
+with the answer already begun.
+
+| Category                       | With thinking | Without |
+| ------------------------------ | ------------- | ------- |
+| Code                           | 202           | 267     |
+| Reasoning                      | 174           | 133     |
+| Prose                          | 168           | 102     |
+| JSON                           | 281           | 371     |
+| File edits                     | 251           | 319     |
+| Summaries                      | 300           | 347     |
+| Weighted (30/20/15/15/10/10 %) | 218           | 244     |
+
+Several at once: 48 requests over all 29 prompts in turn, 20,878 tokens,
+`--parallel 8 -c 16384`. The total counts all output tokens over the whole time,
+prompts included.
 
 | Requests at once | All, tok/s | Each, tok/s | First token |
 | ---------------- | ---------- | ----------- | ----------- |
@@ -77,11 +92,15 @@ Prompts, in one slot, 256 tokens a pass:
 | 6,367         | 3,561 | 1.79 s      |
 | 24,343        | 3,398 | 7.17 s      |
 | 64,762        | 2,971 | 21.8 s      |
+| 129,408       | 2,518 | 51.5 s      |
 | 255,955       | 1,942 | 131.9 s     |
 
-Behind the last of these, four further questions about the text decode at 83 to
-238 tok/s (median 95), their first token comes after 0.16 s, and three codes
-hidden in the text are found.
+Three codes hidden in each of the last two texts are found. Four further questions
+about them decode at a median of 143 and 95 tok/s, and their first tokens come
+after 0.10 and 0.16 s.
+
+The default engine reads prompts of 70 to 330 tokens at 810 to 1,060 tok/s and one
+of 104,140 tokens at 431.
 
 ## Accuracy
 
