@@ -386,14 +386,14 @@ whose engine it kept:
 
 | Prompt tokens | Read in | Prefill | 0.5.1 | Decode after it | 0.5.1 | Recall |
 | ------------: | ------: | ------: | ----: | --------------: | ----: | ------ |
-|         4,096 |   1.5 s |   2,739 |   847 |            85.3 |  78.0 | 3/3    |
-|        32,768 |  15.4 s |   2,133 |   564 |            74.2 |  62.8 | 3/3    |
-|       131,072 |   112 s |   1,172 |   267 |            51.2 |  35.5 | 3/3    |
-|       258,000 |   345 s |     727 |   156 |            34.6 |  22.2 | 3/3    |
+|         4,096 |   1.4 s |   3,009 |   847 |            85.4 |  78.0 | 3/3    |
+|        32,768 |  14.1 s |   2,331 |   564 |            74.4 |  62.8 | 3/3    |
+|       131,072 |   105 s |   1,246 |   267 |            51.3 |  35.5 | 3/3    |
+|       258,000 |   334 s |     751 |   156 |            34.7 |  22.2 | 3/3    |
 
 Rates are tokens per second. The longest prompt began with 7,168 tokens the
 server still had from the one before, so it read 250,539. The server held
-24.7 GiB after loading and as much after that prompt.
+24.6 GiB after loading and as much after that prompt.
 
 On a 16 GB RX 9070 XT at its default of 24,576 tokens, with 512-token chunks and
 15.5 GiB held (2026-12-26, decode over 128 tokens):
@@ -429,7 +429,7 @@ the last bit:
 `tools/validate_rocm_inkling_attention.c` and `tools/validate_rocm_inkling_prompt.c`
 compare the new kernels with the earlier ones word for word.
 
-`ZINC_INKLING_WHOLE_CHUNKS=1` reads prompts 1.5 to 3 times as fast again. A
+`ZINC_INKLING_WHOLE_CHUNKS=1` reads prompts 1.6 to 3.1 times as fast again. A
 chunk's 1,024 tokens then go through attention in one piece, on the GPU's matrix
 units (`inkling_attention_far_chunk` and `inkling_attention_near_chunk`), and
 through each hipBLAS product in one call instead of 16. The same server and
@@ -437,10 +437,10 @@ prompts:
 
 | Prompt tokens | Read in | Prefill | Default | Recall |
 | ------------: | ------: | ------: | ------: | ------ |
-|         4,096 |   1.0 s |   4,139 |   2,739 | 3/3    |
-|        32,768 |   8.2 s |   3,977 |   2,133 | 3/3    |
-|       131,072 |  44.1 s |   2,971 |   1,172 | 3/3    |
-|       258,000 |   114 s |   2,206 |     727 | 3/3    |
+|         4,096 |   0.9 s |   4,775 |   3,009 | 3/3    |
+|        32,768 |   7.2 s |   4,544 |   2,331 | 3/3    |
+|       131,072 |  40.2 s |   3,260 |   1,246 | 3/3    |
+|       258,000 |   107 s |   2,344 |     751 | 3/3    |
 
 It is off by default because it adds the same numbers in another order, which
 changes the last bits of the logits: where two next tokens are nearly as likely,
