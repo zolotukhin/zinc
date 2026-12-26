@@ -213,6 +213,10 @@ comptime {
     _ = @import("server/slot_choice.zig");
     _ = @import("server/slot_pipeline.zig");
     _ = @import("server/slot_samplers.zig");
+    _ = @import("image/picture.zig");
+    _ = @import("image/png.zig");
+    _ = @import("image/jpeg.zig");
+    _ = @import("image/resize.zig");
     if (builtin.is_test) {
         _ = @import("server/mtp_policy_test.zig");
         _ = accelerator_catalog;
