@@ -28,8 +28,8 @@ Metal preview, a browser chat.
   1,048,576 tokens the model was trained for. It reads a 392,959-token prompt in
   41 seconds and after it still decodes 139 tok/s, 255 with drafting.
 
-This is `main` on its way to 0.6.0. The first two are from the
-[benchmarks](#benchmarks), the last from [Long context](#long-context).
+The first two are from the [benchmarks](#benchmarks), the last from
+[Long context](#long-context).
 
 ## Quick start
 
@@ -37,16 +37,16 @@ These steps install the published Linux release for an AMD Radeon card
 (HIP/ROCm). For Intel, macOS, NVIDIA or a source build, see
 [Install](#install).
 
-**1. Install ZINC 0.5.1.** Download the installer and read it first:
+**1. Install ZINC 0.6.0.** Download the installer and read it first:
 
 ```bash
-curl -fL https://github.com/zolotukhin/zinc/releases/download/v0.5.1/install.sh -o install.sh
+curl -fL https://github.com/zolotukhin/zinc/releases/download/v0.6.0/install.sh -o install.sh
 ```
 
 Then install and put `zinc` on your PATH:
 
 ```bash
-ZINC_VERSION=v0.5.1 ZINC_BACKEND=rocm bash install.sh
+ZINC_VERSION=v0.6.0 ZINC_BACKEND=rocm bash install.sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
@@ -65,7 +65,7 @@ zinc chat --model-id qwen4-35b-a3b-q4k-m --parallel 1
 
 # 16 GB card, such as the Radeon RX 9070 XT
 zinc model pull inkling-2-mini-q4-0
-zinc chat --model-id inkling-2-mini-q4-0 --context 4096 --parallel 1
+zinc chat --model-id inkling-2-mini-q4-0 --parallel 1
 ```
 
 `zinc chat` starts the browser chat at `http://127.0.0.1:9090/` and the API
@@ -87,17 +87,16 @@ zinc --model-id inkling-2-mini-q4-0 --context 4096 \
 
 | Your card                     | Model                                                | Tested context | Guide                                                                                     |
 | ----------------------------- | ---------------------------------------------------- | -------------- | ----------------------------------------------------------------------------------------- |
-| 32 GB, such as the R9700      | **Qwen4 35B-A3B** Q4_K_M (34.9 GB download)          | 393,216 tokens | [Memory, context and MTP](docs/ROCM.md#qwen4-35b-a3b)                                     |
+| 32 GB, such as the R9700      | **Qwen4 35B-A3B** Q4_K_M (35.3 GB download)          | 393,216 tokens | [Memory, context and MTP](docs/ROCM.md#qwen4-35b-a3b)                                     |
 | 16 GB, such as the RX 9070 XT | **Qwen4 35B-A3B**, with 26 GiB of system memory free | 393,216 tokens | [Qwen4 on 16 GB](docs/ROCM.md#qwen4-on-16-gb)                                             |
 | 16 GB                         | Muse Glimmer 1.5 30B, on its packed engine           | 262,144 tokens | [Glimmer on 16 GB](docs/ROCM_GLIMMER.md#on-a-16-gb-card)                                  |
 | 16 GB                         | Inkling 2 Mini Q4_0, all of it on the card           | 24,576 tokens  | [Setup and the optional DSpark drafter](docs/RUNNING_ZINC.md#inkling-2-mini-on-amd-rdna4) |
 | Any supported card            | Qwen 3.5 9B, a smaller checkpoint                    | 4,096 tokens   | [Memory requirements](https://zolotukhin.ai/zinc/docs/hardware-requirements/)             |
 
-- On 16 GB, Qwen4, Glimmer 1.5 and Inkling's context need a build newer than
-  0.5.1. Qwen 3.8 27B runs there too, with
+- The rows for 16 GB cards need 0.6.0 or newer. Qwen 3.8 27B runs there too, with
   [11,264 tokens](docs/ROCM.md#larger-models-on-the-rx-9070-xt).
 - Qwen4's download is three upstream parts, merged into one GGUF as they
-  arrive, plus its 2 GB MTP block.
+  arrive, plus its 2 GB MTP block and a 0.4 GB block drafter.
 - `zinc model list` browses the catalog. `-m /path/to/model.gguf` loads a file
   you already have.
 
@@ -122,7 +121,7 @@ The chart shows the Quick chat prompt. The tables below add the longer
 workloads.
 
 **How it was measured** (2026-12-26, ZINC `main` at `0dc174a1`, Inkling at `1bc3e977`,
-on its way to 0.6.0):
+shortly before 0.6.0):
 
 - One reusable server per model and drafting mode answered all four prompts.
 - Each model had its whole default context: 393,216 tokens for Qwen4 and
@@ -136,11 +135,11 @@ in one pass, so one step can produce several tokens. Greedy text stays the same
 as with drafting off, apart from
 [one documented exception](docs/ROCM.md#qwen4-35b-a3b).
 
-- **Qwen4** drafts by default. From 0.6.0, a small block drafter proposes seven
-  tokens at once. Where it cannot run, and before 0.6.0, the model's own MTP
-  block (multi-token prediction) drafts. `ZINC_MTP=0` turns drafting off.
+- **Qwen4** drafts by default. A small block drafter proposes seven tokens at
+  once. Where it cannot run, the model's own MTP block (multi-token prediction)
+  drafts. `ZINC_MTP=0` turns drafting off.
 - **Muse Glimmer 1.5** has a block drafter for its
-  [packed engine](docs/ROCM_GLIMMER.md), also from 0.6.0.
+  [packed engine](docs/ROCM_GLIMMER.md).
 - **Qwen 3.8 27B** has an MTP head in its own file, and **Inkling 2 Mini** can
   use the separate DSpark model.
 
@@ -173,7 +172,7 @@ tokens, then a 256-token reply):
 
 - Drafting changed no text: every model wrote the same reply with it on and
   off, for all four prompts.
-- **Muse Glimmer 1.5 30B** ran on its packed engine, the default from 0.6.0.
+- **Muse Glimmer 1.5 30B** ran on its packed engine, the default since 0.6.0.
   Over the four workloads it decodes at 119–154 tok/s with drafting and 45
   without.
 - **Inkling 2 Mini** gains least: 91–103 tok/s with DSpark over the four
@@ -190,9 +189,9 @@ Qwen4 defaults to a 393,216-token context (262,144 before 0.5.1), with the KV
 cache in 8-bit (Q8) blocks past 131,072 tokens. ZINC then holds 28.8 GiB after
 loading and peaks at 31.5 GiB on the 32 GB R9700.
 
-Builds from `main` after 0.5.1 also take `-c 1048576`, the model's whole window.
-The cache of the first 262,144 tokens stays on the card, and longer
-conversations keep the rest in system memory, up to 9.3 GiB of it
+Since 0.6.0, `-c 1048576` gives it the whole window it was trained for. The
+cache of the first 262,144 tokens stays on the card, and longer conversations
+keep the rest in system memory, up to 9.3 GiB of it
 ([details](docs/ROCM_NATIVE_CONTEXT.md#past-what-the-card-holds)).
 
 Time to read a prompt with `-c 1048576`, and tokens per second for a greedy reply
@@ -257,19 +256,19 @@ Each slot keeps its conversation, and a returning one prefills only its new turn
 
 ## Install
 
-[Linux 0.5.1](https://github.com/zolotukhin/zinc/releases/tag/v0.5.1) ships
+[Linux 0.6.0](https://github.com/zolotukhin/zinc/releases/tag/v0.6.0) ships
 for HIP/ROCm on AMD and for Vulkan.
 
-- **What 0.5.1 was qualified on:** the HIP binary on the R9700 with ROCm
+- **What 0.6.0 was qualified on:** the HIP binary on the R9700 with ROCm
   10.2.0, and the Vulkan binary on the same R9700 with RADV. No Intel hardware
-  checked 0.5.1; 0.4.0 is the latest release qualified on the Intel Arc Pro
+  checked 0.6.0; 0.4.0 is the latest release qualified on the Intel Arc Pro
   B70. Both archives passed a clean install from the published release.
 - **Models qualified with the release:** Qwen 3.8 27B at 4,096 tokens on both
   archives. The Vulkan archive also qualified Gemma 4 26B-A4B and 31B at 4,096
-  tokens. Qwen4 35B-A3B at its 393,216-token default and the other models at
-  their 262,144-token defaults are validated on `main`, outside the release
-  rows. Details are in
-  [release validation](https://github.com/zolotukhin/zinc/releases/download/v0.5.1/validation.json).
+  tokens. Qwen4 35B-A3B at up to 1,048,576 tokens and the other models at their
+  262,144-token defaults are validated on `main`, outside the release rows.
+  Details are in
+  [release validation](https://github.com/zolotukhin/zinc/releases/download/v0.6.0/validation.json).
 - **What you need:** your GPU driver and runtime. HIP/ROCm needs
   ROCm 10.2.0 or newer with its libraries and runtime-compilation headers
   ([HIP setup](docs/ROCM.md)). No Zig, Git or Python is needed.
@@ -297,11 +296,11 @@ and [GitHub Releases](https://github.com/zolotukhin/zinc/releases).
   it is the legacy path.
 
   ```bash
-  ZINC_VERSION=v0.5.1 ZINC_BACKEND=vulkan bash install.sh
+  ZINC_VERSION=v0.6.0 ZINC_BACKEND=vulkan bash install.sh
   zinc --check
   ```
 
-  0.5.1's Vulkan archive was not checked on Intel hardware. For 0.4.0, the
+  0.6.0's Vulkan archive was not checked on Intel hardware. For 0.4.0, the
   latest Intel-qualified release, run
   [0.4.0's installer](https://github.com/zolotukhin/zinc/releases/download/v0.4.0/install.sh)
   with `ZINC_VERSION=v0.4.0 ZINC_BACKEND=vulkan`.

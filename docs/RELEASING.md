@@ -57,7 +57,9 @@ with another, and one ROCm model is left.
 
 **0.6.0 keeps 0.5.1's scope.** The Intel host was unreachable again when it was
 cut, so its Vulkan archive is qualified on `vulkan-rdna4` and no Intel hardware
-checked it. 0.6.0 changes no Vulkan inference code. Its model rows are those of
+checked it. 0.6.0 changes no Vulkan inference code. [Linux 0.6.0 is published](https://github.com/zolotukhin/zinc/releases/tag/v0.6.0),
+and its [validation report](/zinc/validation/release-candidate-0.6.0.json)
+identifies the certified archive bytes and hardware checks. Its model rows are those of
 0.5.1: Qwen 3.8 27B at 4,096 tokens on both profiles, plus Gemma 4 26B-A4B and
 Gemma 4 31B at 4,096 tokens on `vulkan-rdna4`. Qwen4 35B-A3B at up to 1,048,576
 tokens and Muse Glimmer 1.5 are validated on `main` and are not
@@ -123,7 +125,7 @@ Archives contain `bin/zinc`, CPU-only `bin/zinc-tokenize`, matching runtime asse
 Use dedicated workers with generic role labels. Set these repository variables to JSON arrays of labels, without hostnames, addresses, serials or private machine names:
 
 Only `ZINC_RUNNER_RDNA4` (ROCm) and `ZINC_RUNNER_INTEL_XE2` (Vulkan) block this
-launch; for 0.3.1, 0.5.0 and 0.5.1, `ZINC_RUNNER_RDNA4` alone qualifies both archives. The RDNA4
+launch; for 0.3.1, 0.5.0, 0.5.1 and 0.6.0, `ZINC_RUNNER_RDNA4` alone qualifies both archives. The RDNA4
 role also serves the legacy Vulkan profile with one shared reservation. The other roles below, including the legacy AMD Vulkan profiles,
 remain available for preview readiness checks and do not block a release; adding
 one to the release scope requires its complete packaged qualification. Missing preview

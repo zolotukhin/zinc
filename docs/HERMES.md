@@ -39,9 +39,8 @@ sessions on one card, serve as many slots. Each takes up to 262,144 tokens
 zinc serve --model-id qwen4-35b-a3b-q4k-m --parallel 4 --port 9090
 ```
 
-The four slots decode together, each session at its own sampling settings
-and without drafting. In builds after 0.5.1 the sessions draft while only
-one or two of them decode. Each slot keeps its session's conversation between turns, so a
+The four slots decode and draft together, each session at its own sampling
+settings. Each slot keeps its session's conversation between turns, so a
 turn prefills only what it adds. On the R9700, four 52K to 56K-token
 conversations took 35 s for their first turn together and 1.4 s for the
 next, then decoded at 57 tok/s each, against 110 for one alone. Sessions of
