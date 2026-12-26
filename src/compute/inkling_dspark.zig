@@ -49,6 +49,7 @@ const Kernel = enum {
     inkling_quantize,
     inkling_matvec,
     inkling_argmax_partial,
+    inkling_attention_far,
     dmmv_q6k_btok2,
     dmmv_q6k_btok3,
     dmmv_q6k_btok4,
@@ -75,7 +76,9 @@ const Matvec = extern struct { rows: u32, cols: u32, kind: u32, routes: u32 = 0,
 const Dmmv = extern struct { rows: u32, cols: u32, weights_offset: u32 = 0, input_offset: u32 = 0, out_offset: u32 = 0, accum: u32 = 0 };
 const Rope = extern struct { heads: u32, dim: u32, position: u32, eps: f32 };
 const Kv = extern struct { width: u32, position: u32, capacity: u32 };
-const Attention = extern struct { dim: u32, heads: u32, kv_heads: u32, position: u32, capacity: u32, first: u32, rows: u32, tiles: u32 };
+/// inkling.cu's Attention, for inkling_attention_far.
+const FarAttention = extern struct { dim: u32, heads: u32, kv_heads: u32, capacity: u32, window: u32 = 0, rel_dim: u32, rel_extent: u32 = 0, tiles: u32, first_row: u32 = 0, rows: u32, first_tile: u32 = 0, split: u32 = 0 };
+const Attention = extern struct { dim: u32, heads: u32, kv_heads: u32, position: u32, capacity: u32, first: u32, rows: u32, tiles: u32, first_tile: u32 = 0 };
 const Norm = extern struct { width: u32, offset: u32 = 0, eps: f32, weighted: u32 = 1 };
 const Count = extern struct { n: u32 };
 const Quantize = extern struct { cols: u32 };
@@ -450,8 +453,20 @@ pub const Draft = struct {
             self.store(&cmd, &s.noise_keys, &s.noise_values, count, 0, block_rows);
             const first = if (cache.window == 0) 0 else (pos + 1) -| cache.window;
             const tiles = divCeil(pos + count - first, attn_tile);
-            const a = Attention{ .dim = d_head, .heads = d_heads, .kv_heads = d_kv_heads, .position = pos, .capacity = cache.capacity, .first = first, .rows = count, .tiles = tiles };
-            self.dispatch(&cmd, .dspark_attention, .{ d_heads, count, tiles }, &.{ &s.q, &cache.k, &cache.v, &s.noise_keys, &s.noise_values, &s.partial }, a);
+            // The target's kernel reads whole tiles of the global layer's cache
+            // once for all rows and the heads that share them.
+            const far = if (cache.window == 0 and pos >= 64 * attn_tile) pos / attn_tile else 0;
+            if (far != 0) self.dispatch(&cmd, .inkling_attention_far, .{ d_kv_heads, divCeil(count, 8), far }, &.{ &s.q, &cache.k, &cache.v, &s.partial, &s.tokens }, FarAttention{
+                .dim = d_head,
+                .heads = d_heads,
+                .kv_heads = d_kv_heads,
+                .capacity = cache.capacity,
+                .rel_dim = 16,
+                .tiles = tiles,
+                .rows = count,
+            });
+            const a = Attention{ .dim = d_head, .heads = d_heads, .kv_heads = d_kv_heads, .position = pos, .capacity = cache.capacity, .first = first, .rows = count, .tiles = tiles, .first_tile = far };
+            self.dispatch(&cmd, .dspark_attention, .{ d_heads, count, tiles - far }, &.{ &s.q, &cache.k, &cache.v, &s.noise_keys, &s.noise_values, &s.partial }, a);
             self.dispatch(&cmd, .dspark_attention_merge, .{ d_heads, count, 1 }, &.{ &s.partial, &s.reduced }, a);
             self.pack(&cmd, &s.reduced, d_heads * d_head, count);
             self.matmul(&cmd, &w.o, &s.residual, d_hidden, d_heads * d_head, count);

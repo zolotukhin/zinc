@@ -332,29 +332,42 @@ checkpoint is slower at every context because its Q4_K and Q5_0 experts take
 the generic kernels; only Q4_0 experts are repacked for the Q8-activation path.
 
 Measured on the R9700 with the managed Q4_0 GGUF, one server at the default
-context, prompt cache off; prefill and decode are the server's own timings,
-decode over 128 tokens (180 at 258K).
+context (2026-12-26). Each prompt is documentation with three passphrases to
+find; prefill and decode are the server's own timings, decode over the greedy
+reply of 529 to 1,024 tokens. 0.5.1's rates are from the 0.5.0 measurements,
+whose engine it kept:
 
-| Held / peak     | Prefill 4K / 32K / 128K / 258K | Decode after 4K / 32K / 128K / 258K | Recall at 258K                         | Parity vs llama.cpp                  |
-| --------------- | ------------------------------ | ----------------------------------- | -------------------------------------- | ------------------------------------ |
-| 24.1 / 24.1 GiB | 847 / 564 / 267 / 156 tok/s    | 78.0 / 62.8 / 35.5 / 22.2 tok/s     | 3/3 and 3/3; a third looped, see below | 32K: same 32 tokens; 200K: see below |
+| Prompt tokens | Read in | Prefill | 0.5.1 | Decode after it | 0.5.1 | Recall |
+| ------------: | ------: | ------: | ----: | --------------: | ----: | ------ |
+|         4,096 |   1.9 s |   2,177 |   847 |            85.5 |  78.0 | 3/3    |
+|        32,768 |  18.7 s |   1,756 |   564 |            74.4 |  62.8 | 3/3    |
+|       131,072 |   126 s |   1,038 |   267 |            51.2 |  35.5 | 3/3    |
+|       258,000 |   374 s |     670 |   156 |            34.7 |  22.2 | 3/3    |
 
-Prompt processing slows with length: a 258,000-token prompt takes about 28
-minutes. llama.cpp 2ce91a907 on the same card and GGUF prefilled 1,535 tok/s
-at 32K and 598 at 200K, against ZINC's 570 and 192. It decoded 38.4 tok/s
-after 200K against ZINC's 25.1, while ZINC led after 32K, 63.9 to 58.7.
-Closing the long-prompt gap is follow-up work.
+Rates are tokens per second. The longest prompt began with 7,168 tokens the
+server still had from the one before, so it read 250,539. The server held
+24.7 GiB after loading and as much after that prompt.
 
-Parity compares the 32 greedy tokens of a raw completion with llama.cpp's,
-both with F16 caches. At 32K they are identical. At 200K they part at the
-fourth token, where llama.cpp's top three were within 0.36 of each other in
-log probability (`DRAFT` −1.21, `FULL` −1.29, `VOC` −1.56) and ZINC took
+Every global visit reads all keys before a token, so the rates fall with length.
+Builds after 0.5.1 are faster through two changes, both with the same logits to
+the last bit. Prompts come in chunks of 1,024 tokens instead of 64. And attention
+reads 128 keys from memory once for 24 queries (8 tokens and the 3 heads that
+share a K/V head), where each query used to read them for itself:
+`inkling_attention_far` and `inkling_attention_near` in
+`src/shaders/cuda/inkling.cu`, which `tools/validate_rocm_inkling_attention.c`
+compares with the earlier kernel word for word. `ZINC_INKLING_ATTN_SHARED=0`
+goes back to the earlier kernels, for comparison.
+
+In 0.5.0 the 32 greedy tokens of a raw completion were compared with llama.cpp's
+(2ce91a907), both with F16 caches. At 32K they are identical. At 200K they part
+at the fourth token, where llama.cpp's top three were within 0.36 of each other
+in log probability (`DRAFT` −1.21, `FULL` −1.29, `VOC` −1.56) and ZINC took
 `VOC`; both continue coherently.
 
-Recall used three greedy chat requests at about 258,000 tokens, each asking
-for three passphrases placed near tokens 27,800, 129,400 and 232,900. The two
-that ask only for the passphrases answered 3/3 after about 180 tokens. The
-third also asks for a detailed summary of the documents. ZINC's reasoning
+Recall was tested further with three greedy chat requests at about 258,000
+tokens, each asking for three passphrases placed near tokens 27,800, 129,400 and
+232,900. The two that ask only for the passphrases answered 3/3 after about 180
+tokens. The third also asks for a detailed summary of the documents. ZINC's reasoning
 names all three passphrases in its first 500 characters, as llama.cpp's does,
 but its greedy path then falls into a repeating list of the documents'
 sections and spends the 4,096-token budget there, while llama.cpp's answers

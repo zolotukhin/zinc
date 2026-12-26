@@ -62,6 +62,14 @@ pub fn panelTiles(recorded: u32, replayed: bool, keys: u32) u32 {
     return if (replayed) recorded else keyTiles(keys);
 }
 
+/// The leading tiles whose keys all lie at least `extent` tokens before the
+/// row at `position`. In a global visit no relative offset applies to them, and
+/// the ROCm engine reads their keys once for several rows and heads
+/// (inkling_attention_far).
+pub fn farTiles(position: u32, extent: u32) u32 {
+    return (position + 1 -| extent) / attention_tile;
+}
+
 pub const Layout = struct {
     layers: u32,
     hidden: u32,
@@ -335,6 +343,18 @@ test "an Inkling 2 Mini context's device bytes" {
     try std.testing.expectEqual(@as(u64, partials * 2048), layout.promptPartialBytes(262144));
     try std.testing.expectEqual(@as(u64, row * (8 * 262144 + 40 * 1087) + partials * 2048), layout.contextBytes(262144));
     try std.testing.expectEqual(@as(u64, row * 48 * 1000 + partials * 8), layout.contextBytes(1000));
+}
+
+test "far tiles end the relative extent before a panel's first row" {
+    try std.testing.expectEqual(@as(u32, 0), farTiles(0, 1024));
+    try std.testing.expectEqual(@as(u32, 0), farTiles(1150, 1024));
+    // Key 127 is 1,024 tokens before position 1151.
+    try std.testing.expectEqual(@as(u32, 1), farTiles(1151, 1024));
+    for ([_]u32{ 1152, 4096, 9001, 262143 }) |position| for ([_]u32{ 256, 1024 }) |extent| {
+        const next = farTiles(position, extent) * attention_tile;
+        try std.testing.expect(position - (next - 1) >= extent);
+        try std.testing.expect(position + 1 < next + attention_tile + extent);
+    };
 }
 
 test "prompt chunks keep 64-row panels and leave short tails alone" {

@@ -1065,6 +1065,18 @@ extern "C" __global__ void inkling_qkv_decode(
 constexpr unsigned attention_tile = 128;
 struct Attention {
     unsigned dim, heads, kv_heads, capacity, window, rel_dim, rel_extent, tiles, first_row;
+    // The panel's rows, and the first tile of a launch. With `split`, the
+    // launches of a recorded graph cover its whole budget of tiles, and each
+    // block finds out whether its tile is far, for inkling_attention_far.
+    unsigned rows, first_tile, split;
+
+    // Tiles whose keys all lie at least rel_extent tokens before the panel's
+    // first row, so that they are there for every row and no relative offset
+    // applies to them.
+    __device__ __forceinline__ unsigned far_tiles(const unsigned* step) const {
+        const unsigned next = step[0] + first_row + 1;
+        return next > rel_extent ? (next - rel_extent) / 128 : 0;
+    }
 };
 
 extern "C" __global__ void inkling_attention(
@@ -1074,7 +1086,9 @@ extern "C" __global__ void inkling_attention(
     const unsigned row = p.first_row + blockIdx.y;
     const unsigned query_pos = step[0] + row;
     const unsigned history = p.window ? min(p.window, query_pos + 1) : query_pos + 1;
-    const unsigned first = query_pos + 1 - history + blockIdx.z * attention_tile;
+    const unsigned tile = p.first_tile + blockIdx.z;
+    if (p.split && tile < p.far_tiles(step)) return;
+    const unsigned first = query_pos + 1 - history + tile * attention_tile;
     const unsigned len = first <= query_pos ? min(attention_tile, query_pos + 1 - first) : 0;
     const unsigned kv_head = head / (p.heads / p.kv_heads);
     const unsigned kv_width = p.dim * p.kv_heads;
@@ -1083,7 +1097,7 @@ extern "C" __global__ void inkling_attention(
     const unsigned lane = threadIdx.x & 15;
     q += query_idx * p.dim;
     rel += query_idx * p.rel_dim;
-    partial += (partial_idx * p.tiles + blockIdx.z) * (p.dim + 2);
+    partial += (partial_idx * p.tiles + tile) * (p.dim + 2);
     if (!len) {
         if (threadIdx.x == 0) { partial[p.dim] = negative_infinity; partial[p.dim + 1] = 0.0f; }
         return;
@@ -1193,7 +1207,9 @@ extern "C" __global__ void inkling_attention_lanes(
     const unsigned row = p.first_row + blockIdx.y;
     const unsigned query_pos = step[0] + row;
     const unsigned history = p.window ? min(p.window, query_pos + 1) : query_pos + 1;
-    const unsigned first = query_pos + 1 - history + blockIdx.z * attention_tile;
+    const unsigned tile = p.first_tile + blockIdx.z;
+    if (p.split && tile < p.far_tiles(step)) return;
+    const unsigned first = query_pos + 1 - history + tile * attention_tile;
     const unsigned len = first <= query_pos ? min(attention_tile, query_pos + 1 - first) : 0;
     const unsigned kv_head = head / (p.heads / p.kv_heads);
     const unsigned kv_width = lane_head * p.kv_heads;
@@ -1201,7 +1217,7 @@ extern "C" __global__ void inkling_attention_lanes(
     const size_t partial_idx = size_t(blockIdx.y) * p.heads + head;
     q += query_idx * lane_head;
     rel += query_idx * p.rel_dim;
-    partial += (partial_idx * p.tiles + blockIdx.z) * (lane_head + 2);
+    partial += (partial_idx * p.tiles + tile) * (lane_head + 2);
     if (!len) {
         if (threadIdx.x == 0) { partial[lane_head] = negative_infinity; partial[lane_head + 1] = 0.0f; }
         return;
@@ -1332,6 +1348,380 @@ extern "C" __global__ void inkling_attention_lanes(
     }
 }
 
+// The far tiles (Attention::far_tiles) of a panel in a global visit. The
+// kernels above read a tile's keys and values again for each head and row; a
+// block here reads them once for the three heads of a K/V head and eight
+// rows. A score still chains the products of channels l, l + 16, ..., l + 112
+// and sums the 16 chains in tree16's order, a tile's mass adds what
+// zinc_block_reduce_sum adds in the same order, and the values follow in the
+// order of their keys: the same bits.
+constexpr unsigned far_rows = 8, far_heads = 3, far_queries = far_rows * far_heads, kv_width = 8 * lane_head;
+
+// sum + x * a half of w, rounded once. In assembly because the compiler, left to
+// convert the halves, does that ahead of the loops and runs out of registers.
+typedef float Query16 __attribute__((ext_vector_type(16)));
+typedef const __attribute__((address_space(4))) Query16* ScalarQuery16;
+__device__ __forceinline__ float add_low(float sum, float x, unsigned w) {
+    asm("v_fma_mix_f32 %0, %1, %2, %0 op_sel_hi:[0,1,0]" : "+v"(sum) : "v"(x), "v"(w));
+    return sum;
+}
+__device__ __forceinline__ float add_high(float sum, float x, unsigned w) {
+    asm("v_fma_mix_f32 %0, %1, %2, %0 op_sel:[0,1,0] op_sel_hi:[0,1,0]" : "+v"(sum) : "v"(x), "v"(w));
+    return sum;
+}
+
+// The same for an x that all threads share, in a scalar register. Only the
+// compiler's own instructions get the waits that reading one takes, so this is
+// plain C++. The empty assembly makes w a new value, which keeps the conversion
+// here; w stays in its register.
+__device__ __forceinline__ void add_pair_same(float& low, float& high, float x0, float x1, unsigned& w) {
+    asm volatile("" : "+v"(w));
+    low = fmaf(x0, __half2float(__ushort_as_half(static_cast<unsigned short>(w))), low);
+    high = fmaf(x1, __half2float(__ushort_as_half(static_cast<unsigned short>(w >> 16))), high);
+}
+
+extern "C" __global__ __launch_bounds__(64) void inkling_attention_far(
+        const float* q, const __half* keys, const __half* values, float* partial, const unsigned* step, Attention p) {
+    #pragma clang fp contract(off)
+    // A recorded graph has room for later positions' tiles.
+    if (p.split && blockIdx.z >= p.far_tiles(step)) return;
+    const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const unsigned top = blockIdx.y * far_rows, count = min(far_rows, p.rows - top) * far_heads;
+    const size_t at = size_t(blockIdx.z) * attention_tile * kv_width + blockIdx.x * lane_head;
+    keys += at;
+    values += at;
+    // Query s: row top + s / 3 of the panel, head 3 * blockIdx.x + s % 3.
+    const auto place = [&](unsigned s) { return size_t(top + s / far_heads) * p.heads + blockIdx.x * far_heads + s % far_heads; };
+
+    // A thread scores keys threadIdx.x and threadIdx.x + 64 for every query.
+    unsigned key0[lane_head / 2], key1[lane_head / 2];
+    #pragma unroll
+    for (unsigned v = 0; v < lane_head / 8; ++v) {
+        const uint4 a = reinterpret_cast<const uint4*>(keys + size_t(threadIdx.x) * kv_width)[v];
+        const uint4 b = reinterpret_cast<const uint4*>(keys + size_t(threadIdx.x + 64) * kv_width)[v];
+        key0[4 * v] = a.x; key0[4 * v + 1] = a.y; key0[4 * v + 2] = a.z; key0[4 * v + 3] = a.w;
+        key1[4 * v] = b.x; key1[4 * v + 1] = b.y; key1[4 * v + 2] = b.z; key1[4 * v + 3] = b.w;
+    }
+    __shared__ float4 score4[far_queries][attention_tile / 4];
+    // A query is the same for all threads: it comes through the scalar cache,
+    // thirty-two channels while the products of the thirty-two before run.
+    const float* const queries = q + (size_t(p.first_row) * p.heads + place(0)) * lane_head;
+    const auto ask = [&](unsigned s, unsigned g) {
+        return reinterpret_cast<ScalarQuery16>(reinterpret_cast<unsigned long long>(queries + (size_t(s / far_heads) * p.heads + s % far_heads) * lane_head))[g];
+    };
+    const float scale = rsqrtf(float(lane_head));
+    Query16 now[2] = {ask(0, 0), ask(0, 1)};
+    #pragma unroll 1
+    for (unsigned s = 0; s < count; ++s) {
+        float dot0[16], dot1[16];
+        #pragma unroll
+        for (unsigned l = 0; l < 16; ++l) dot0[l] = dot1[l] = 0.0f;
+        #pragma unroll
+        for (unsigned g = 0; g < lane_head / 16; g += 2) {
+            asm volatile("" :: "s"(now[0]), "s"(now[1]));
+            const bool last = g + 2 == lane_head / 16;
+            const unsigned from = last ? min(s + 1, count - 1) : s;
+            const Query16 next[2] = {ask(from, last ? 0 : g + 2), ask(from, last ? 1 : g + 3)};
+            __builtin_amdgcn_sched_barrier(0);
+            #pragma unroll
+            for (unsigned h = 0; h < 2; ++h) {
+                #pragma unroll
+                for (unsigned l = 0; l < 16; l += 2) {
+                    const unsigned word = 8 * (g + h) + l / 2;
+                    add_pair_same(dot0[l], dot0[l + 1], now[h][l], now[h][l + 1], key0[word]);
+                    add_pair_same(dot1[l], dot1[l + 1], now[h][l], now[h][l + 1], key1[word]);
+                }
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            now[0] = next[0];
+            now[1] = next[1];
+        }
+        // inkling_attention_lanes adds an offset of zero to each product.
+        #pragma unroll
+        for (unsigned l = 0; l < 16; ++l) {
+            dot0[l] = fmaf(dot0[l], scale, 0.0f);
+            dot1[l] = fmaf(dot1[l], scale, 0.0f);
+        }
+        float* score = reinterpret_cast<float*>(score4[s]);
+        score[threadIdx.x] = tree16(dot0);
+        score[threadIdx.x + 64] = tree16(dot1);
+    }
+    __syncthreads();
+
+    // A thread weighs channels 2 * threadIdx.x and the next for every query.
+    const unsigned channel = 2 * threadIdx.x;
+    unsigned value[attention_tile];
+    #pragma unroll
+    for (unsigned i = 0; i < attention_tile; ++i) value[i] = *reinterpret_cast<const unsigned*>(values + size_t(i) * kv_width + channel);
+
+    // The waves take turns with the queries' softmax.
+    for (unsigned s = wave; s < count; s += 2) {
+        float* score = reinterpret_cast<float*>(score4[s]);
+        float e[4];
+        #pragma unroll
+        for (unsigned u = 0; u < 4; ++u) e[u] = score[lane + 32 * u];
+        float highest = fmaxf(fmaxf(e[0], e[1]), fmaxf(e[2], e[3]));
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) highest = fmaxf(highest, zinc_shfl_xor(highest, o));
+        #pragma unroll
+        for (unsigned u = 0; u < 4; ++u) score[lane + 32 * u] = e[u] = expf(e[u] - highest);
+        const float low = zinc_warp_reduce_sum_full(e[0] + e[2]), high = zinc_warp_reduce_sum_full(e[1] + e[3]);
+        if (lane == 0) *reinterpret_cast<float2*>(partial + (place(s) * p.tiles + blockIdx.z) * (lane_head + 2) + lane_head) = make_float2(highest, low + high);
+    }
+    __syncthreads();
+    // Four queries at a time, four keys a step, with the weights of the next
+    // eight keys on their way.
+    #pragma unroll 1
+    for (unsigned first = 0; first < count; first += 4) {
+        constexpr unsigned steps = attention_tile / 4;
+        float low[4], high[4];
+        #pragma unroll
+        for (unsigned u = 0; u < 4; ++u) low[u] = high[u] = 0.0f;
+        float4 e4[steps][4];
+        #pragma unroll
+        for (unsigned i = 0; i < steps + 2; ++i) {
+            if (i < steps) {
+                #pragma unroll
+                for (unsigned u = 0; u < 4; ++u) e4[i][u] = score4[first + u][i];
+            }
+            if (i < 2) continue;
+            __builtin_amdgcn_sched_barrier(0);
+            #pragma unroll
+            for (unsigned k = 0; k < 4; ++k) {
+                #pragma unroll
+                for (unsigned u = 0; u < 4; ++u) {
+                    const float e[4] = {e4[i - 2][u].x, e4[i - 2][u].y, e4[i - 2][u].z, e4[i - 2][u].w};
+                    low[u] = add_low(low[u], e[k], value[4 * (i - 2) + k]);
+                    high[u] = add_high(high[u], e[k], value[4 * (i - 2) + k]);
+                }
+            }
+        }
+        #pragma unroll
+        for (unsigned u = 0; u < 4; ++u) {
+            if (first + u < count) *reinterpret_cast<float2*>(partial + (place(first + u) * p.tiles + blockIdx.z) * (lane_head + 2) + channel) = make_float2(low[u], high[u]);
+        }
+    }
+}
+
+// The other tiles of a panel: a global visit's keys that take a relative offset,
+// and a sliding visit's, where each row's tiles start one key after those of the
+// row before. A block covers one tile of eight rows, which is up to seven keys
+// more than a tile, and reads these keys once for the 24 queries. Every row
+// keeps its own 128 keys in the order of inkling_attention_lanes, the others
+// get no weight: the same bits.
+constexpr unsigned near_keys = attention_tile + far_rows, near_taps = near_keys + far_rows;
+
+// The compiler may not move what computes these sums past this place.
+__device__ __forceinline__ void keep(const float (&x)[16]) {
+    asm volatile("" :: "v"(x[0]), "v"(x[1]), "v"(x[2]), "v"(x[3]), "v"(x[4]), "v"(x[5]), "v"(x[6]), "v"(x[7]),
+                       "v"(x[8]), "v"(x[9]), "v"(x[10]), "v"(x[11]), "v"(x[12]), "v"(x[13]), "v"(x[14]), "v"(x[15]));
+}
+
+extern "C" __global__ __launch_bounds__(64) void inkling_attention_near(
+        const float* q, const float* rel, const float* bias, const __half* keys, const __half* values,
+        float* partial, const unsigned* step, Attention p) {
+    #pragma clang fp contract(off)
+    const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32, tile = p.first_tile + blockIdx.z;
+    if (p.split && tile < p.far_tiles(step)) return;
+    const unsigned top = blockIdx.y * far_rows, rows = min(far_rows, p.rows - top), count = rows * far_heads;
+    // Query s: row top + s / 3 of the panel, head 3 * blockIdx.x + s % 3.
+    const auto place = [&](unsigned s) { return size_t(top + s / far_heads) * p.heads + blockIdx.x * far_heads + s % far_heads; };
+    const auto result = [&](unsigned s) { return partial + (place(s) * p.tiles + tile) * (lane_head + 2); };
+    // The tokens before the block's first row, that one included, and the
+    // panel's last token, whose keys are in the cache already.
+    const unsigned seen = step[0] + p.first_row + top + 1, end = step[0] + p.first_row + p.rows;
+    // The first key of row r in this tile.
+    const auto begin = [&](unsigned r) { return (p.window && seen + r > p.window ? seen + r - p.window : 0) + tile * attention_tile; };
+    const unsigned base = begin(0);
+    if (begin(rows - 1) >= seen + rows - 1) {
+        for (unsigned s = threadIdx.x; s < count; s += 64) *reinterpret_cast<float2*>(result(s) + lane_head) = make_float2(negative_infinity, 0.0f);
+        return;
+    }
+    // Where key base + k is, in a cache that starts again at its end. Keys
+    // after the panel's last count as that one, without weight.
+    const unsigned first = base < p.capacity ? base : base % p.capacity, last = end - 1 - base;
+    const auto at = [&](unsigned k) {
+        const unsigned slot = first + min(k, last);
+        return size_t(slot < p.capacity ? slot : slot - p.capacity) * kv_width + blockIdx.x * lane_head;
+    };
+
+    // A thread scores keys threadIdx.x and threadIdx.x + 64. As the rows go on,
+    // the first keys leave the tile, and the threads that have scored them take
+    // over the ones that enter it, from here.
+    __shared__ uint4 entering[far_rows * lane_head / 8];
+    for (unsigned i = threadIdx.x; i < far_rows * lane_head / 8; i += 64) {
+        entering[i] = reinterpret_cast<const uint4*>(keys + at(attention_tile + i / (lane_head / 8)))[i % (lane_head / 8)];
+    }
+    // The offsets' factors by distance: entry j is for a key that lies
+    // seen - 1 - base + j - (near_keys - 1) tokens back.
+    __shared__ float4 taps[4][near_taps];
+    for (unsigned j = threadIdx.x; j < near_taps; j += 64) {
+        const unsigned distance = seen - 1 - base + j - (near_keys - 1);
+        const bool counts = distance < p.rel_extent;
+        const auto* tap = reinterpret_cast<const float4*>(bias + size_t(counts ? distance : 0) * lane_rel);
+        #pragma unroll
+        for (unsigned v = 0; v < 4; ++v) {
+            const float4 t = tap[v];
+            taps[v][j] = counts ? t : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+    unsigned key0[lane_head / 2], key1[lane_head / 2];
+    const auto* const from0 = reinterpret_cast<const uint4*>(keys + at(threadIdx.x));
+    const auto* const from1 = reinterpret_cast<const uint4*>(keys + at(threadIdx.x + 64));
+    #pragma unroll
+    for (unsigned v = 0; v < lane_head / 8; ++v) {
+        const uint4 a = from0[v], b = from1[v];
+        key0[4 * v] = a.x; key0[4 * v + 1] = a.y; key0[4 * v + 2] = a.z; key0[4 * v + 3] = a.w;
+        key1[4 * v] = b.x; key1[4 * v + 1] = b.y; key1[4 * v + 2] = b.z; key1[4 * v + 3] = b.w;
+    }
+    __syncthreads();
+
+    __shared__ float4 score4[far_queries][near_keys / 4];
+    const float* const queries = q + (size_t(p.first_row) * p.heads + place(0)) * lane_head;
+    const float* const offsets = rel + (size_t(p.first_row) * p.heads + place(0)) * lane_rel;
+    const auto ask = [&](const float* values, unsigned s, unsigned width, unsigned g) {
+        return reinterpret_cast<ScalarQuery16>(reinterpret_cast<unsigned long long>(values + (size_t(s / far_heads) * p.heads + s % far_heads) * width))[g];
+    };
+    const float scale = rsqrtf(float(lane_head));
+    float4 tap0[4], tap1[4];
+    const auto take_taps = [&](unsigned r, unsigned shift) {
+        const unsigned slot = threadIdx.x < shift ? threadIdx.x + attention_tile : threadIdx.x;
+        #pragma unroll
+        for (unsigned v = 0; v < 4; ++v) {
+            tap0[v] = taps[v][r + near_keys - 1 - slot];
+            tap1[v] = taps[v][r + near_keys - 1 - 64 - threadIdx.x];
+        }
+    };
+    take_taps(0, 0);
+    // The queries come through the scalar cache, sixteen channels while the
+    // products of the sixteen before run, and after a query's last its offsets.
+    Query16 now = ask(queries, 0, lane_head, 0);
+    #pragma unroll 1
+    for (unsigned s = 0; s < count; ++s) {
+        const unsigned r = s / far_heads, shift = begin(r) - base;
+        // After the row's last head.
+        const bool turn = s % far_heads == far_heads - 1;
+        const bool leaves = turn && begin(r + 1) - base > shift && threadIdx.x == shift;
+        float dot0[16], dot1[16];
+        #pragma unroll
+        for (unsigned l = 0; l < 16; ++l) dot0[l] = dot1[l] = 0.0f;
+        #pragma unroll
+        for (unsigned g = 0; g < lane_head / 16; ++g) {
+            asm volatile("" :: "s"(now));
+            const Query16 next = g + 1 < lane_head / 16 ? ask(queries, s, lane_head, g + 1) : ask(offsets, s, lane_rel, 0);
+            __builtin_amdgcn_sched_barrier(0);
+            #pragma unroll
+            for (unsigned l = 0; l < 16; l += 2) {
+                const unsigned word = 8 * g + l / 2;
+                add_pair_same(dot0[l], dot0[l + 1], now[l], now[l + 1], key0[word]);
+                add_pair_same(dot1[l], dot1[l + 1], now[l], now[l + 1], key1[word]);
+            }
+            keep(dot0);
+            keep(dot1);
+            __builtin_amdgcn_sched_barrier(0);
+            if (leaves) {
+                #pragma unroll
+                for (unsigned v = 0; v < 2; ++v) {
+                    const uint4 a = entering[threadIdx.x * (lane_head / 8) + 2 * g + v];
+                    key0[8 * g + 4 * v] = a.x; key0[8 * g + 4 * v + 1] = a.y; key0[8 * g + 4 * v + 2] = a.z; key0[8 * g + 4 * v + 3] = a.w;
+                }
+            }
+            now = next;
+        }
+        asm volatile("" :: "s"(now));
+        const Query16 following = ask(queries, min(s + 1, count - 1), lane_head, 0);
+        __builtin_amdgcn_sched_barrier(0);
+        #pragma unroll
+        for (unsigned v = 0; v < 4; ++v) {
+            const float t0[4] = {tap0[v].x, tap0[v].y, tap0[v].z, tap0[v].w}, t1[4] = {tap1[v].x, tap1[v].y, tap1[v].z, tap1[v].w};
+            #pragma unroll
+            for (unsigned c = 0; c < 4; ++c) {
+                const unsigned l = 4 * v + c;
+                dot0[l] = fmaf(dot0[l], scale, now[l] * t0[c]);
+                dot1[l] = fmaf(dot1[l], scale, now[l] * t1[c]);
+            }
+        }
+        __builtin_amdgcn_sched_barrier(0);
+        now = following;
+        // The row's keys end with its own token, which may lie before the tile.
+        const unsigned stop = seen + r > base ? seen + r - base : 0;
+        const unsigned slot = threadIdx.x < shift ? threadIdx.x + attention_tile : threadIdx.x;
+        float* score = reinterpret_cast<float*>(score4[s]);
+        score[slot] = slot < stop ? tree16(dot0) : negative_infinity;
+        score[threadIdx.x + 64] = threadIdx.x + 64 < stop ? tree16(dot1) : negative_infinity;
+        if (threadIdx.x < far_rows) score[slot ^ attention_tile] = 0.0f;
+        if (turn) take_taps(r + 1, begin(r + 1) - base);
+    }
+    __syncthreads();
+
+    // A thread weighs channels 2 * threadIdx.x and the next for every query.
+    const unsigned channel = 2 * threadIdx.x;
+    unsigned value[near_keys];
+    if (last >= near_keys - 1 && first + near_keys <= p.capacity) {
+        const __half* const from = values + size_t(first) * kv_width + blockIdx.x * lane_head + channel;
+        #pragma unroll
+        for (unsigned i = 0; i < near_keys; ++i) value[i] = *reinterpret_cast<const unsigned*>(from + size_t(i) * kv_width);
+        // Keeps the compiler from merging the two branches' loads into one of
+        // 136 addresses.
+        asm volatile("" : "+v"(value[0]));
+    } else {
+        #pragma unroll
+        for (unsigned i = 0; i < near_keys; ++i) {
+            value[i] = *reinterpret_cast<const unsigned*>(values + at(i) + channel);
+            if (i % 8 == 7) __builtin_amdgcn_sched_barrier(0);
+        }
+    }
+
+    // The waves take turns with the queries' softmax.
+    for (unsigned s = wave; s < count; s += 2) {
+        float* score = reinterpret_cast<float*>(score4[s]) + (begin(s / far_heads) - base);
+        float e[4];
+        #pragma unroll
+        for (unsigned u = 0; u < 4; ++u) e[u] = score[lane + 32 * u];
+        float highest = fmaxf(fmaxf(e[0], e[1]), fmaxf(e[2], e[3]));
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) highest = fmaxf(highest, zinc_shfl_xor(highest, o));
+        // A row without keys in the tile has no weights either.
+        const float ceiling = fmaxf(highest, -3.4028234663852886e+38f);
+        #pragma unroll
+        for (unsigned u = 0; u < 4; ++u) score[lane + 32 * u] = e[u] = expf(e[u] - ceiling);
+        const float low = zinc_warp_reduce_sum_full(e[0] + e[2]), high = zinc_warp_reduce_sum_full(e[1] + e[3]);
+        if (lane == 0) *reinterpret_cast<float2*>(result(s) + lane_head) = make_float2(highest, low + high);
+    }
+    __syncthreads();
+    // As in inkling_attention_far.
+    #pragma unroll 1
+    for (unsigned group = 0; group < count; group += 4) {
+        constexpr unsigned steps = near_keys / 4;
+        float low[4], high[4];
+        #pragma unroll
+        for (unsigned u = 0; u < 4; ++u) low[u] = high[u] = 0.0f;
+        float4 e4[steps][4];
+        #pragma unroll
+        for (unsigned i = 0; i < steps + 2; ++i) {
+            if (i < steps) {
+                #pragma unroll
+                for (unsigned u = 0; u < 4; ++u) e4[i][u] = score4[group + u][i];
+            }
+            if (i < 2) continue;
+            __builtin_amdgcn_sched_barrier(0);
+            #pragma unroll
+            for (unsigned k = 0; k < 4; ++k) {
+                #pragma unroll
+                for (unsigned u = 0; u < 4; ++u) {
+                    const float e[4] = {e4[i - 2][u].x, e4[i - 2][u].y, e4[i - 2][u].z, e4[i - 2][u].w};
+                    low[u] = add_low(low[u], e[k], value[4 * (i - 2) + k]);
+                    high[u] = add_high(high[u], e[k], value[4 * (i - 2) + k]);
+                }
+            }
+        }
+        #pragma unroll
+        for (unsigned u = 0; u < 4; ++u) {
+            if (group + u < count) *reinterpret_cast<float2*>(result(group + u) + channel) = make_float2(low[u], high[u]);
+        }
+    }
+}
+
 extern "C" __global__ void inkling_attention_merge(
         const float* partial, const float* sink, const float* gate, float* out, Attention p) {
     const size_t partial_idx = size_t(blockIdx.y) * p.heads + blockIdx.x;
@@ -1359,6 +1749,76 @@ extern "C" __global__ void inkling_attention_merge(
         const size_t idx = query_idx * p.dim + d;
         out[idx] = weighted * inv_mass * sigmoid(gate[idx]);
     }
+}
+
+// inkling_attention_merge for up to 4,096 tiles of 128 channels: the tiles'
+// weights are computed once, and a thread loads its two channels of sixteen
+// tiles before it adds them, in the same order. Tiles without keys, which a
+// recorded graph's budget may end with, have no mass.
+constexpr unsigned long_tiles = 4096;
+extern "C" __global__ void inkling_attention_merge_long(
+        const float* partial, const float* sink, const float* gate, float* out, Attention p) {
+    #pragma clang fp contract(off)
+    constexpr unsigned stride = lane_head + 2, ahead = 16;
+    const size_t query_idx = size_t(p.first_row + blockIdx.y) * p.heads + blockIdx.x;
+    partial += (size_t(blockIdx.y) * p.heads + blockIdx.x) * p.tiles * stride;
+    __shared__ float4 weight4[long_tiles / 4];
+    __shared__ float mass[long_tiles];
+    __shared__ float maximum, inv_mass;
+    __shared__ unsigned filled;
+    float* weight = reinterpret_cast<float*>(weight4);
+    float highest = negative_infinity;
+    unsigned held = 0;
+    for (unsigned i = threadIdx.x; i < p.tiles; i += 64) {
+        const float2 tile = *reinterpret_cast<const float2*>(partial + i * stride + lane_head);
+        weight[i] = tile.x;
+        mass[i] = tile.y;
+        highest = fmaxf(highest, tile.x);
+        held += tile.y > 0.0f;
+    }
+    highest = zinc_block_reduce_max(highest);
+    const float total = zinc_block_reduce_sum(float(held));
+    if (threadIdx.x == 0) {
+        maximum = fmaxf(highest, sink[query_idx]);
+        filled = unsigned(total);
+    }
+    __syncthreads();
+    const float top = maximum;
+    const unsigned tiles = filled;
+    for (unsigned i = threadIdx.x; i < tiles; i += 64) weight[i] = expf(weight[i] - top);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float denom = expf(sink[query_idx] - top);
+        for (unsigned i = 0; i < tiles; ++i) denom = fmaf(weight[i], mass[i], denom);
+        inv_mass = 1.0f / denom;
+    }
+    const unsigned channel = 2 * threadIdx.x;
+    float low = 0.0f, high = 0.0f;
+    unsigned i = 0;
+    for (; i + ahead <= tiles; i += ahead) {
+        float2 value[ahead];
+        #pragma unroll
+        for (unsigned u = 0; u < ahead; ++u) value[u] = *reinterpret_cast<const float2*>(partial + (i + u) * stride + channel);
+        #pragma unroll
+        for (unsigned v = 0; v < ahead / 4; ++v) {
+            const float4 w4 = weight4[i / 4 + v];
+            const float w[4] = {w4.x, w4.y, w4.z, w4.w};
+            #pragma unroll
+            for (unsigned c = 0; c < 4; ++c) {
+                low = fmaf(w[c], value[4 * v + c].x, low);
+                high = fmaf(w[c], value[4 * v + c].y, high);
+            }
+        }
+    }
+    for (; i < tiles; ++i) {
+        const float2 value = *reinterpret_cast<const float2*>(partial + i * stride + channel);
+        low = fmaf(weight[i], value.x, low);
+        high = fmaf(weight[i], value.y, high);
+    }
+    __syncthreads();
+    const size_t idx = query_idx * lane_head + channel;
+    out[idx] = low * inv_mass * sigmoid(gate[idx]);
+    out[idx + 1] = high * inv_mass * sigmoid(gate[idx + 1]);
 }
 
 struct Route { unsigned experts, active, biased; float scale; };

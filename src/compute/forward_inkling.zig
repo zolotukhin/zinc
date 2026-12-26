@@ -86,7 +86,10 @@ const Kernel = enum {
     inkling_qkv_decode,
     inkling_attention,
     inkling_attention_lanes,
+    inkling_attention_far,
+    inkling_attention_near,
     inkling_attention_merge,
+    inkling_attention_merge_long,
     inkling_route,
     inkling_situ,
     inkling_situ_q8,
@@ -169,6 +172,9 @@ const Attention = extern struct {
     rel_extent: u32,
     tiles: u32,
     first_row: u32 = 0,
+    rows: u32 = 0,
+    first_tile: u32 = 0,
+    split: u32 = 0,
 };
 const Route = extern struct { experts: u32, active: u32, biased: u32, scale: f32 };
 const Situ = extern struct { width: u32, beta: f32, linear_beta: f32 };
@@ -600,6 +606,10 @@ pub const ForwardInkling = struct {
     /// (inkling_attention) in place of one (inkling_attention_lanes), which
     /// writes the same bits with fewer instructions.
     attention_lanes: bool,
+    /// Test switch: without it, attention reads a tile's keys and values again
+    /// for each head and row, not once for 24 (inkling_attention_far and
+    /// inkling_attention_near). The outputs are the same to the last bit.
+    attention_shared: bool,
     /// ZINC_INKLING_SITU_Q8=0 computes a prompt chunk's expert activation
     /// and packs it to Q8 in two kernels, as before; the bits are the same.
     situ_q8: bool,
@@ -717,6 +727,7 @@ pub const ForwardInkling = struct {
             .wide_dense_rows = rowsSetting("ZINC_INKLING_WIDE_DENSE", default_wide_dense_rows),
             .wide_expert_rows = rowsSetting("ZINC_INKLING_WIDE_EXPERTS", default_wide_expert_rows),
             .attention_lanes = tuningEnabled("ZINC_INKLING_ATTN_LANES"),
+            .attention_shared = tuningEnabled("ZINC_INKLING_ATTN_SHARED"),
             .situ_q8 = !std.mem.eql(u8, host_io.getenv("ZINC_INKLING_SITU_Q8") orelse "1", "0"),
         };
         errdefer self.freeViewsAndPipelines();
@@ -1667,6 +1678,17 @@ pub const ForwardInkling = struct {
         });
     }
 
+    /// Tiles to launch inkling_attention_far for, out of `tiles`: those whose
+    /// keys all lie at least `relative_extent` tokens before a prompt panel's
+    /// first row, at `position`. A decode step or a verification launches its
+    /// whole budget, because its graph replays at later positions; the blocks
+    /// find out for themselves. Too few to be worth a launch count as none.
+    fn farTiles(self: *const ForwardInkling, tiles: u32, replayed: bool, position: u32) u32 {
+        if (replayed) return if (tiles < 64) 0 else tiles;
+        const far = inkling.farTiles(position, self.d.relative_extent);
+        return if (far < 4) 0 else far;
+    }
+
     fn attention(self: *const ForwardInkling, cmd: *command.CudaCommand, l: *const Layer, cache: *const Cache, depth: Depth, local: bool, with_message: bool, block_start: bool, position: u32, tile_budget: u32, count: u32) void {
         const d = self.d;
         const s = &self.scratch;
@@ -1746,12 +1768,28 @@ pub const ForwardInkling = struct {
                 .first_row = first,
             });
             params.first_row = first;
-            const lanes = self.attention_lanes and count != 1 and !self.verifying and d.head_dim == 128 and d.relative_dim == 16;
-            self.dispatch(cmd, if (lanes) .inkling_attention_lanes else .inkling_attention, .{ d.heads, rows, tiles }, &.{
+            params.rows = rows;
+            const replayed = count == 1 or self.verifying;
+            const full = d.head_dim == 128 and d.relative_dim == 16;
+            const lanes = self.attention_lanes and !replayed and full;
+            // Two kernels read a tile once for eight rows and the three heads
+            // of a K/V head: one takes the keys far before the panel, the other
+            // all others. A single tile is its own result, without a merge.
+            const shared = self.attention_shared and full and d.kv_heads == 8 and d.heads == 24 and tiles > 1;
+            const far = if (local or !shared) 0 else self.farTiles(tiles, replayed, position + first);
+            params.split = @intFromBool(replayed and far != 0);
+            if (far != 0) self.dispatch(cmd, .inkling_attention_far, .{ d.kv_heads, groups(rows, 8), far }, &.{ &s.q, &cache.k, &cache.v, &s.attn_partial, &s.tokens }, params);
+            params.first_tile = if (replayed) 0 else far;
+            if (shared) {
+                self.dispatch(cmd, .inkling_attention_near, .{ d.kv_heads, groups(rows, 8), tiles - params.first_tile }, &.{
+                    &s.q, &s.relative, &l.rel_bias.gpu_buffer, &cache.k, &cache.v, &s.attn_partial, &s.tokens,
+                }, params);
+            } else self.dispatch(cmd, if (lanes) .inkling_attention_lanes else .inkling_attention, .{ d.heads, rows, tiles - params.first_tile }, &.{
                 &s.q,            &s.relative, &l.rel_bias.gpu_buffer, &cache.k, &cache.v,
                 &s.attn_partial, &s.tokens,   &s.sink,                &s.gate,  &s.attention,
             }, params);
-            if (tiles > 1) self.dispatch(cmd, .inkling_attention_merge, .{ d.heads, rows, 1 }, &.{
+            const long = shared and tiles > 32 and tiles <= 4096;
+            if (tiles > 1) self.dispatch(cmd, if (long) .inkling_attention_merge_long else .inkling_attention_merge, .{ d.heads, rows, 1 }, &.{
                 &s.attn_partial, &s.sink, &s.gate, &s.attention,
             }, params);
             first += rows;
