@@ -250,6 +250,10 @@ const none = Buffer{ .handle = null, .size = 0 };
 /// Bytes of a slot's ring in one sliding layer, and how many layers slide.
 const ring_bytes = kv_heads * (plan.ring / plan.block) * block_bytes;
 const sliding_layers = n_layers - n_layers / 4;
+const slot_memory = plan.SlotMemory{ .fixed = sliding_layers * ring_bytes, .per_block = n_layers / 4 * kv_heads * block_bytes };
+
+/// Bytes of a layer's packed matrices: front, out, gate_up and down.
+const layer_sizes = [_]usize{ panelBytes(2 * attn_width + 2 * kv_heads * head_dim, width), panelBytes(width, attn_width), panelBytes(2 * inner, width), panelBytes(width, inner) };
 
 /// A row's most likely next token, and its logit before the model's scale and
 /// soft cap.
@@ -414,7 +418,7 @@ pub const ForwardGlimmer = struct {
             .eps = c.rms_norm_eps,
             .layers = undefined,
             .output_norm = output_norm,
-            .head_panels = std.mem.alignForward(u32, std.math.divCeil(u32, c.vocab_size, panel_rows) catch unreachable, group_panels),
+            .head_panels = headPanels(c.vocab_size),
             .context_blocks = 0,
             .span_plan = span_plan,
             .drafter_path = model.drafter_path,
@@ -560,7 +564,7 @@ pub const ForwardGlimmer = struct {
         defer for (&from) |*b| buffer.freeBuffer(b);
         for (&from, data[0]) |*b, bytes| b.* = try buffer.createBuffer(ctx, bytes.len);
         for (&self.layers, &data, 0..) |*layer, *of, l| {
-            const sizes = [_]usize{ panelBytes(2 * attn_width + 2 * kv_heads * head_dim, width), panelBytes(width, attn_width), panelBytes(2 * inner, width) };
+            const sizes = layer_sizes[0..3];
             const each = sizes[0] + sizes[1] + sizes[2];
             const share = &self.together[l / layers_together];
             var at = l % layers_together * each;
@@ -619,20 +623,17 @@ pub const ForwardGlimmer = struct {
     /// their memory as the texts grow, and matrices make room for them.
     fn fitContext(self: *ForwardGlimmer, asked: ?u32, trained: u32) !void {
         const free = self.freeMemory();
-        const slot = plan.SlotMemory{ .fixed = sliding_layers * ring_bytes, .per_block = n_layers / 4 * kv_heads * block_bytes };
-        const mib = 1024 * 1024;
         const want = asked orelse @min(trained, default_context);
-        const spare: u64 = if (asked == null) 1024 * mib else 256 * mib;
-        if (self.matrices.away == 0 and self.least_away == 0 and want <= slot.mostTokens(shim.cuda_free_memory(self.ctx) -| spare, self.slots, trained)) {
+        if (self.matrices.away == 0 and self.least_away == 0 and fitsWhole(shim.cuda_free_memory(self.ctx), want, asked != null, self.slots, trained)) {
             self.max_ctx = want;
             self.context_blocks = plan.SlotMemory.blocksOf(want);
             return;
         }
-        self.cache_room = free - @as(i64, @intCast(self.slots * slot.fixed));
-        const leave: i64 = if (loader.hostMemoryFits(n_layers * self.matrices.bytes)) @intCast(self.matrices.mostFreed()) else 0;
+        self.cache_room = free - @as(i64, @intCast(self.slots * slot_memory.fixed));
+        const leave: i64 = if (loader.hostMemoryFits(most_away_bytes)) @intCast(self.matrices.mostFreed()) else 0;
         const most = memory.Pages.mostTokens(@intCast(@max(0, self.cache_room + leave)), self.slots, trained);
         if (most == 0) {
-            log.err("The {d} MiB beside the weights are too few for {d} slot(s); pass a smaller --parallel", .{ @divTrunc(free, mib), self.slots });
+            log.err("The {d} MiB beside the weights are too few for {d} slot(s); pass a smaller --parallel", .{ @divTrunc(free, 1 << 20), self.slots });
             return error.ContextDoesNotFit;
         }
         if (asked) |tokens| if (tokens > most) {
@@ -645,6 +646,59 @@ pub const ForwardGlimmer = struct {
         // What every slot's whole context takes: no text shall fail for want of host memory once it runs.
         const all = self.slots * self.pages.?.bytesOf(memory.Pages.stepsFor(self.max_ctx));
         try self.matrices.copyOut(self.awayWith(all) orelse return error.ContextDoesNotFit);
+    }
+
+    /// Whether `slots` slots of `tokens` each fit `free` bytes and leave some
+    /// for later: more if nobody asked for so many.
+    fn fitsWhole(free: u64, tokens: u32, asked: bool, slots: u32, trained: u32) bool {
+        const spare = @as(u64, if (asked) 256 else 1024) << 20;
+        return tokens <= slot_memory.mostTokens(free -| spare, slots, trained);
+    }
+
+    /// What a server takes once every slot's text is as long as its context, for
+    /// `zinc --check`, which loads nothing.
+    pub const Planned = struct {
+        context: u32,
+        /// On the card: the weights with the drafter's, the slots' caches, and
+        /// everything else. What HIP holds already when a program has started is
+        /// not counted; on a 16 GB card a server gives some of it back
+        /// (rocm_open_small).
+        weights: u64,
+        caches: u64,
+        state: u64,
+        /// Host memory for the matrices that make room and the vocabulary's tables.
+        host: u64,
+    };
+
+    /// All matrices that can leave the card.
+    pub const most_away_bytes = n_layers * layer_sizes[3];
+
+    /// Null if that is too much. `free`: the card's memory now. `host_fits`:
+    /// whether the host can hold `most_away_bytes`.
+    pub fn planned(vocab: u32, trained: u32, asked: ?u32, slots: u32, free: u64, small_card: bool, drafts: bool, host_fits: bool) ?Planned {
+        const Drafter = drafting.Drafter;
+        const matrices = memory.Matrices{ .ctx = null, .home = undefined, .bytes = layer_sizes[3] };
+        const tables = vocab * (width / 256 * 144 + @as(u64, if (drafts) Drafter.table_columns else 0));
+        var p = Planned{ .context = asked orelse @min(trained, default_context), .weights = 0, .caches = 0, .state = if (small_card) 32 << 20 else 160 << 20, .host = 0 };
+        p.weights = panelBytes(headPanels(vocab) * panel_rows, width) + if (small_card) 0 else tables;
+        for (layer_sizes) |bytes| p.weights += n_layers * bytes;
+        if (drafts) p.weights += Drafter.weight_bytes;
+        const rings = slots * (slot_memory.fixed + @as(u64, if (drafts) Drafter.ring_layers * Drafter.ring_bytes else 0));
+        const left = free -| (p.weights + p.state + rings);
+        var room = left -| headroom;
+        const whole = fitsWhole(left + slots * slot_memory.fixed, p.context, asked != null, slots, trained);
+        if (!whole) {
+            const most = memory.Pages.mostTokens(room + if (host_fits) matrices.mostFreed() else 0, slots, trained);
+            // What this misses by a step or two may fit the engine's own numbers.
+            if (most == 0 or (asked orelse 0) > most + 8192) return null;
+            p.context = asked orelse @min(p.context, most);
+        } else room = std.math.maxInt(u64);
+        const texts = slots * slot_memory.per_block * plan.SlotMemory.blocksOf(p.context);
+        p.caches = rings + texts;
+        const away = matrices.awayFor(texts -| room) orelse n_layers;
+        p.weights -= (away -| memory.places) * matrices.bytes;
+        p.host = away * matrices.bytes + if (small_card) tables else 0;
+        return p;
     }
 
     /// Device memory that this engine can still take if every matrix is on it.
@@ -1441,6 +1495,11 @@ pub fn panels(ctx: ?*shim.CudaCtx, rows: usize, columns: usize) !Buffer {
     return buffer.createBuffer(ctx, panelBytes(rows, columns));
 }
 
+/// Panels of the output head: whole launch groups.
+fn headPanels(vocab: u32) u32 {
+    return std.mem.alignForward(u32, std.math.divCeil(u32, vocab, panel_rows) catch unreachable, group_panels);
+}
+
 fn panelBytes(rows: usize, columns: usize) usize {
     return rows / panel_rows * @divExact(columns, 512) * (128 + 2 * 2048);
 }
@@ -1470,4 +1529,32 @@ pub fn finishCommand(cmd: *command.CudaCommand) !void {
 
 fn groupsOf(n: u32, size: u32) u32 {
     return std.math.divCeil(u32, n, size) catch unreachable;
+}
+
+test "the plan of `zinc --check` is what the engine takes" {
+    const Case = struct { asked: ?u32 = null, slots: u32, free: f64, small: bool = false, context: u32, held: f64, host: f64 = 0 };
+    // GiB that servers held on 2026-12-26, on an R9700 and an RX 9070 XT, less
+    // the 0.25 that were taken when `zinc --check` had started. The last three
+    // fill the card.
+    for ([_]Case{
+        .{ .slots = 4, .free = 31.6, .context = 262144, .held = 29.23 },
+        .{ .slots = 1, .free = 31.6, .context = 262144, .held = 18.78 },
+        .{ .asked = 1048576, .slots = 1, .free = 31.6, .context = 1048576, .held = 28.53 },
+        .{ .asked = 16384, .slots = 8, .free = 31.6, .context = 16384, .held = 18.78 },
+        .{ .slots = 8, .free = 31.6, .context = 176128, .held = 31.45, .host = 3.26 },
+        .{ .slots = 1, .free = 15.62, .small = true, .context = 262144, .held = 15.45, .host = 3.3 },
+        .{ .slots = 3, .free = 15.62, .small = true, .context = 98304, .held = 15.45, .host = 4.2 },
+    }) |case| {
+        const gib = 1 << 30;
+        const p = ForwardGlimmer.planned(202048, 1048576, case.asked, case.slots, @trunc(case.free * gib), case.small, true, true).?;
+        const held = @as(f64, @floatFromInt(p.weights + p.caches + p.state)) / gib;
+        const host = @as(f64, @floatFromInt(p.host)) / gib;
+        errdefer std.debug.print("{d} slot(s): {d} tokens, {d:.2} GiB, {d:.2} GiB in the host\n", .{ case.slots, p.context, held, host });
+        try std.testing.expectEqual(case.context, p.context);
+        try std.testing.expectApproxEqAbs(case.held, held, 0.05);
+        try std.testing.expectApproxEqAbs(case.host, host, 0.3);
+    }
+    try std.testing.expect(ForwardGlimmer.planned(202048, 1048576, 400000, 1, 15 << 30, true, true, true) == null);
+    // Without memory in the host, only what fits beside all weights.
+    try std.testing.expectEqual(77824, ForwardGlimmer.planned(202048, 1048576, null, 1, 15995 << 20, true, true, false).?.context);
 }

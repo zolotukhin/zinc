@@ -58,6 +58,7 @@ const cuda_device_mod = if (gpu.is_cuda) @import("cuda/device.zig") else struct 
 const loader_cuda_mod = if (gpu.is_cuda) @import("model/loader_cuda.zig") else struct {};
 const forward_cuda_mod = if (gpu.is_cuda) @import("compute/forward_cuda.zig") else struct {};
 const kv_storage_mod = @import("compute/kv_storage.zig");
+const host_memory = @import("gpu/host_memory.zig");
 const native_memory_estimate = @import("gpu/native_memory_estimate.zig");
 const forward_cuda_gemma_mod = if (gpu.is_cuda) @import("compute/forward_cuda_gemma.zig") else struct {};
 const forward_inkling_mod = if (gpu.is_rocm) @import("compute/forward_inkling.zig") else struct {};
@@ -1994,6 +1995,7 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
         defer fwd.deinit();
         return runCudaDecode(fwd, &model, config, fwd.max_ctx, allocator);
     };
+    max_ctx = ordinaryContext(config, model.config, max_ctx, model.placement.host_embeddings);
 
     // Build the forward state. max_ctx must cover prompt + generated tokens.
     // gemma4 and Muse Glimmer use the dense transformer forward path
@@ -2327,7 +2329,8 @@ const AcceleratorResources = struct {
                 self.fwd = .{ .glimmer = fwd };
                 break :plan ServePlan{ .slots = fwd.slots, .context = fwd.max_ctx };
             };
-            break :plan fittedServePlan(config, model.config, inspection.weights_bytes, model.placement, max_ctx, kv_cache, device.totalMemory(), inspection.inkling) catch |err| switch (err) {
+            const context = ordinaryContext(config, model.config, max_ctx, model.placement.host_embeddings);
+            break :plan fittedServePlan(config, model.config, inspection.weights_bytes, model.placement, context, kv_cache, device.totalMemory(), inspection.inkling) catch |err| switch (err) {
                 error.ContextDoesNotFit => return err,
                 else => |e| {
                     logServePlanError(e, config, model.config, model.placement, kv_cache);
@@ -2449,18 +2452,26 @@ const AcceleratorResources = struct {
     }
 };
 
-/// Muse Glimmer 1.5's engine with packed weights, if ZINC_GLIMMER_PACKED asks
-/// for it and the model's file has a shape it runs. `context` is `-c`; without
-/// it the engine takes what fits the card.
+/// Muse Glimmer 1.5's engine with packed weights, unless ZINC_GLIMMER_PACKED=0
+/// or the model's file has a shape it does not run, as 1.0's has. `context` is
+/// `-c`; without it the engine takes what fits the card.
 fn packedGlimmer(allocator: std.mem.Allocator, model: *loader_cuda_mod.Model, context: ?u32, slots: u32) !?(if (gpu.is_rocm) *forward_glimmer_mod.ForwardGlimmer else noreturn) {
     if (comptime !gpu.is_rocm) return null;
     if (!loader_cuda_mod.packsGlimmer(model.config)) return null;
     return forward_glimmer_mod.ForwardGlimmer.init(allocator, model, context, slots) catch |err| {
         if (err != error.UnsupportedGlimmer) return err;
-        log.warn("ZINC_GLIMMER_PACKED: this file does not fit the packed engine; using the ordinary one", .{});
+        log.info("Muse Glimmer 1.5's own engine does not run this file; using the ordinary one, which is slower", .{});
         try model.uploadMatrices();
         return null;
     };
+}
+
+/// `context` for a model that no engine of its own runs. Muse Glimmer's default is
+/// for the packed one: the ordinary engine starts with the longest context
+/// measured on it, on a 16 GB card with Q8 K/V.
+fn ordinaryContext(config: Config, cfg: @import("model/config.zig").ModelConfig, context: u32, small_card: bool) u32 {
+    if (cfg.architecture != .muse_glimmer or config.context_length != null) return context;
+    return @min(context, @as(u32, if (small_card) 114688 else 131072));
 }
 
 const AcceleratorManager = struct {
@@ -2503,7 +2514,7 @@ const AcceleratorManager = struct {
         if (!catalog_mod.backendLoadsArchitecture(managed_mod.catalog_backend, cfg.architecture)) return error.UnsupportedModelArchitecture;
         // The plan and format AcceleratorResources.load resolves, so the budget matches the load.
         const kv_cache = host_io.getenv("ZINC_KV_CACHE");
-        const plan: ServePlan = if (loader_cuda_mod.packsGlimmer(cfg)) .{ .slots = 1, .context = native_fallback_context } else fittedServePlan(self.config, cfg, inspection.weights_bytes, inspection.placement, self.slotContext(entry), kv_cache, self.device.totalMemory(), inspection.inkling) catch |err| switch (err) {
+        const plan: ServePlan = if (loader_cuda_mod.packsGlimmer(cfg)) .{ .slots = 1, .context = native_fallback_context } else fittedServePlan(self.config, cfg, inspection.weights_bytes, inspection.placement, ordinaryContext(self.config, cfg, self.slotContext(entry), inspection.placement.host_embeddings), kv_cache, self.device.totalMemory(), inspection.inkling) catch |err| switch (err) {
             error.ContextDoesNotFit => return error.ModelDoesNotFit,
             else => |e| {
                 logServePlanError(e, self.config, cfg, inspection.placement, kv_cache);
@@ -2637,9 +2648,14 @@ fn fitDefaultContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes
 
 /// The block drafter that would draft for the managed model `id` but is not
 /// installed, as when an earlier version pulled the model. Nothing where none
-/// can run: with several request slots, or with part of the model in host memory.
-fn missingBlockDrafter(id: []const u8, placement: native_memory_estimate.RocmWeightPlacement, slots: u32) ?catalog_mod.DownloadArtifact {
-    if (slots > 1 or placement.host_embeddings or placement.host_expert_start != null or placement.expert_cache_bytes > 0) return null;
+/// can run: Qwen4's needs one request slot and the whole model on the card,
+/// Muse Glimmer's only the packed engine.
+fn missingBlockDrafter(id: []const u8, cfg: @import("model/config.zig").ModelConfig, placement: native_memory_estimate.RocmWeightPlacement, slots: u32) ?catalog_mod.DownloadArtifact {
+    const drafts = if (cfg.architecture == .muse_glimmer)
+        gpu.is_rocm and loader_cuda_mod.packsGlimmer(cfg)
+    else
+        slots <= 1 and !placement.host_embeddings and placement.host_expert_start == null and placement.expert_cache_bytes == 0;
+    if (!drafts) return null;
     return (catalog_mod.find(id) orelse return null).block_drafter;
 }
 
@@ -2647,20 +2663,26 @@ fn missingBlockDrafter(id: []const u8, placement: native_memory_estimate.RocmWei
 /// drafters run on ROCm only.
 fn suggestBlockDrafter(id: []const u8, model: *const loader_cuda_mod.Model, slots: u32) void {
     if (!gpu.is_rocm or model.drafter_path != null or host_io.getenv("ZINC_DFLASH") != null) return;
-    const file = missingBlockDrafter(id, model.placement, slots) orelse return;
+    const file = missingBlockDrafter(id, model.config, model.placement, slots) orelse return;
     log.info("{s} is installed without its block drafter, which speeds up replies; `zinc model pull {s}` adds it ({d} MB)", .{ id, id, file.size_bytes / 1_000_000 });
 }
 
 test "a managed model without its block drafter gets a hint where one can draft" {
     const id = "qwen4-35b-a3b-q4k-m";
-    try std.testing.expectEqualStrings(catalog_mod.find(id).?.block_drafter.?.url, missingBlockDrafter(id, .{}, 1).?.url);
+    var cfg = std.mem.zeroes(@import("model/config.zig").ModelConfig);
+    cfg.architecture = .qwen4;
+    try std.testing.expectEqualStrings(catalog_mod.find(id).?.block_drafter.?.url, missingBlockDrafter(id, cfg, .{}, 1).?.url);
     // The drafter needs one request slot and the whole model on the card.
-    try std.testing.expect(missingBlockDrafter(id, .{}, 2) == null);
-    try std.testing.expect(missingBlockDrafter(id, .{ .host_embeddings = true }, 1) == null);
-    try std.testing.expect(missingBlockDrafter(id, .{ .expert_cache_bytes = 1 << 30 }, 1) == null);
+    try std.testing.expect(missingBlockDrafter(id, cfg, .{}, 2) == null);
+    try std.testing.expect(missingBlockDrafter(id, cfg, .{ .host_embeddings = true }, 1) == null);
+    try std.testing.expect(missingBlockDrafter(id, cfg, .{ .expert_cache_bytes = 1 << 30 }, 1) == null);
     // Models without one, and files that are not in the catalog.
-    try std.testing.expect(missingBlockDrafter("qwen38-27b-q4k-m", .{}, 1) == null);
-    try std.testing.expect(missingBlockDrafter("my-model", .{}, 1) == null);
+    try std.testing.expect(missingBlockDrafter("qwen38-27b-q4k-m", cfg, .{}, 1) == null);
+    try std.testing.expect(missingBlockDrafter("my-model", cfg, .{}, 1) == null);
+    // Muse Glimmer's packed engine drafts in every slot, on a 16 GB card too.
+    cfg.architecture = .muse_glimmer;
+    for ([_]u32{ 1, 8 }) |slots|
+        try std.testing.expectEqual(gpu.is_rocm, missingBlockDrafter("muse-glimmer-30b-q4k-m", cfg, .{ .host_embeddings = true }, slots) != null);
 }
 
 /// The device memory left for the state of a loaded Qwen4: its expert cache and
@@ -5168,7 +5190,9 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
             return;
         }
         try printDiagnosticCheck(writer, report, .ok, "Model", "{s}; {d} layers", .{ @tagName(cfg.architecture), cfg.n_layers });
-        const one_slot_context = config.context_length orelse nativeDefaultContextFor(config.model_id, path, nativeRocmBudget(&device) != 0);
+        if (comptime gpu.is_rocm) if (loader_cuda_mod.packsGlimmer(cfg)) return checkPackedGlimmer(config, path, inspection, free, writer, report);
+        const default_context = nativeDefaultContextFor(config.model_id, path, nativeRocmBudget(&device) != 0);
+        const one_slot_context = ordinaryContext(config, cfg, config.context_length orelse default_context, inspection.placement.host_embeddings);
         const kv_cache = host_io.getenv("ZINC_KV_CACHE");
         var plan: ServePlan = if (config.prompt != null) .{ .slots = 1, .context = one_slot_context } else placedServePlan(config, cfg, inspection.placement, one_slot_context, kv_cache) catch |err| {
             switch (err) {
@@ -5206,34 +5230,70 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
             try printDiagnosticCheck(writer, report, .fail, "Memory estimate", "{s}", .{@errorName(err)});
             return error.DiagnosticsFailed;
         };
-        report.memory = .{
-            .source = .estimate,
-            .weights_bytes = estimate.weights_bytes,
-            .runtime_bytes = estimate.recurrent_bytes + estimate.scratch_bytes + estimate.runtime_reserve_bytes,
-            .kv_bytes = estimate.kv_bytes,
-            .total_bytes = estimate.estimated_total_bytes,
-            .budget_bytes = free,
-            .context_length = estimate.context_length,
-            .slots = estimate.slots,
-            .recurrent_bytes = estimate.recurrent_bytes,
-            .runtime_reserve_bytes = estimate.runtime_reserve_bytes,
-        };
-        try printDiagnosticCheck(writer, report, if (estimate.weights_bytes > free) .fail else .warn, "Memory estimate", "{d:.2} GiB weights + {d:.2} GiB KV + {d:.2} GiB recurrent/scratch/runtime reserve = {d:.2} GiB vs {d:.2} GiB free; context {d}, slots {d}. Lazy scratch/JIT/cache costs vary; inference has not been tested", .{
-            bytesToGiBf(estimate.weights_bytes),         bytesToGiBf(estimate.kv_bytes), bytesToGiBf(estimate.recurrent_bytes + estimate.scratch_bytes + estimate.runtime_reserve_bytes),
-            bytesToGiBf(estimate.estimated_total_bytes), bytesToGiBf(free),              estimate.context_length,
-            estimate.slots,
-        });
+        try reportMemoryEstimate(estimate, free, writer, report);
         if (shares) try printDiagnosticCheck(writer, report, .ok, "Request slots", "{d} of {d} tokens each share GPU memory for {d}; longer conversations take system memory", .{ slots, context, shared_tokens });
-        if (estimate.estimated_total_bytes > free and estimate.weights_bytes <= free) {
-            try printDiagnosticCheck(writer, report, .warn, "Estimated budget exceeded", "Reduce --context or --parallel before inference; this is an estimate, not an allocation test", .{});
-        }
     } else if (check_target.managed_model) |managed| {
         try printDiagnosticCheck(writer, report, .warn, "Model fit (catalog)", "{s}: {d:.2} GiB catalog requirement vs {d:.2} GiB free; pull the model for a context/slot estimate", .{ managed.id, bytesToGiBf(managed.required_vram_bytes), bytesToGiBf(free) });
     } else {
         try printDiagnosticCheck(writer, report, .skip, "Model fit", "No model selected; only device readiness was checked", .{});
     }
+    return endCheck(writer, report);
+}
+
+fn endCheck(writer: *std.Io.Writer, report: *const diagnostic_report.Report) !void {
     try writer.print("\nVerdict: {s}\n", .{@tagName(report.result())});
     if (report.fail != 0) return error.DiagnosticsFailed;
+}
+
+/// Record what a model would take of the card's `free` bytes, and print it.
+fn reportMemoryEstimate(estimate: native_memory_estimate.Estimate, free: u64, writer: *std.Io.Writer, report: *diagnostic_report.Report) !void {
+    report.memory = .{
+        .source = .estimate,
+        .weights_bytes = estimate.weights_bytes,
+        .runtime_bytes = estimate.recurrent_bytes + estimate.scratch_bytes + estimate.runtime_reserve_bytes,
+        .kv_bytes = estimate.kv_bytes,
+        .total_bytes = estimate.estimated_total_bytes,
+        .budget_bytes = free,
+        .context_length = estimate.context_length,
+        .slots = estimate.slots,
+        .recurrent_bytes = estimate.recurrent_bytes,
+        .runtime_reserve_bytes = estimate.runtime_reserve_bytes,
+    };
+    try printDiagnosticCheck(writer, report, if (estimate.weights_bytes > free) .fail else .warn, "Memory estimate", "{d:.2} GiB weights + {d:.2} GiB KV + {d:.2} GiB recurrent/scratch/runtime reserve = {d:.2} GiB vs {d:.2} GiB free; context {d}, slots {d}. Lazy scratch/JIT/cache costs vary; inference has not been tested", .{
+        bytesToGiBf(estimate.weights_bytes),         bytesToGiBf(estimate.kv_bytes), bytesToGiBf(estimate.recurrent_bytes + estimate.scratch_bytes + estimate.runtime_reserve_bytes),
+        bytesToGiBf(estimate.estimated_total_bytes), bytesToGiBf(free),              estimate.context_length,
+        estimate.slots,
+    });
+    if (estimate.estimated_total_bytes > free and estimate.weights_bytes <= free) {
+        try printDiagnosticCheck(writer, report, .warn, "Estimated budget exceeded", "Reduce --context or --parallel before inference; this is an estimate, not an allocation test", .{});
+    }
+}
+
+/// The rest of the check for Muse Glimmer's packed engine, which plans its own
+/// slots and context.
+fn checkPackedGlimmer(config: Config, path: []const u8, inspection: loader_cuda_mod.ModelInspection, free: u64, writer: *std.Io.Writer, report: *diagnostic_report.Report) !void {
+    const Engine = forward_glimmer_mod.ForwardGlimmer;
+    const cfg = inspection.config;
+    const small_card = inspection.placement.host_embeddings;
+    const slots = if (config.prompt != null) 1 else cudaServeSlotCount(config.max_parallel, small_card and !config.max_parallel_explicit);
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const drafts = loader_cuda_mod.drafterPath(path, cfg, inspection.placement, false, &buf) != null;
+    const plan = Engine.planned(cfg.vocab_size, cfg.context_length, config.context_length, slots, free, small_card, drafts, loader_cuda_mod.hostMemoryFits(Engine.most_away_bytes)) orelse {
+        try printDiagnosticCheck(writer, report, .fail, "Memory estimate", "{d} slot(s) of this context do not fit the card; pass a smaller -c or --parallel", .{slots});
+        return endCheck(writer, report);
+    };
+    try reportMemoryEstimate(.{
+        .weights_bytes = plan.weights,
+        .kv_bytes = plan.caches,
+        .recurrent_bytes = 0,
+        .runtime_reserve_bytes = plan.state,
+        .estimated_total_bytes = plan.weights + plan.caches + plan.state,
+        .context_length = plan.context,
+        .slots = slots,
+    }, free, writer, report);
+    if (plan.host > 0)
+        try printDiagnosticCheck(writer, report, .ok, "System memory", "{d:.2} GiB for the vocabulary's tables and the weights that make room for long texts; {d:.2} GiB available, of which 8 GiB stay free", .{ bytesToGiBf(plan.host), bytesToGiBf(host_memory.available() orelse 0) });
+    return endCheck(writer, report);
 }
 
 // JSON mode buffers the human rendering but records checks at their source.

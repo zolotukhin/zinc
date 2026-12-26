@@ -278,15 +278,8 @@ pub const Model = struct {
         // it, and ZINC_MTP_SIDECAR=off skips both. Without a sidecar, or when it
         // does not fit this model, MTP stays off.
         var sidecar_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        // ZINC_DFLASH and `dflash.gguf` do the same for a block drafter, which
-        // cannot draft while experts or the token table are in host memory,
-        // except on the packed Glimmer engine: there an installed one is left alone.
-        const drafter_env: ?[]const u8 = host_io.getenv("ZINC_DFLASH") orelse
-            (if (placement.host_expert_start != null or expert_pool != null or (placement.host_embeddings and !repacks)) @as([]const u8, "off") else null);
-        const drafts = config.architecture == .qwen4 or config.architecture == .muse_glimmer;
-        if (is_rocm and drafts) if (companionPath(path, drafter_env, catalog.block_drafter_file_name, &sidecar_buf)) |drafter| {
-            model.drafter_path = try allocator.dupe(u8, drafter);
-        };
+        // ZINC_DFLASH and `dflash.gguf` do the same for a block drafter.
+        if (drafterPath(path, config, placement, expert_pool != null, &sidecar_buf)) |drafter| model.drafter_path = try allocator.dupe(u8, drafter);
         // Nor does an installed one attach by itself when whole layers of experts
         // had to leave the device: it would push out more of them.
         const side_env: ?[]const u8 = host_io.getenv("ZINC_MTP_SIDECAR") orelse
@@ -739,11 +732,22 @@ fn expertKind(name: []const u8) usize {
     unreachable; // routedExpertLayer matched one of them
 }
 
-/// Whether ZINC_GLIMMER_PACKED asks for the engine that repacks Muse Glimmer
-/// 1.5's matrices (forward_glimmer.zig). It takes them from the GGUF mapping,
-/// so the loader uploads none.
+/// Whether Muse Glimmer starts on the engine that repacks 1.5's matrices
+/// (forward_glimmer.zig): ZINC_GLIMMER_PACKED=0 keeps the ordinary one. It takes
+/// them from the GGUF mapping, so the loader uploads none.
 pub fn packsGlimmer(config: ModelConfig) bool {
-    return is_rocm and config.architecture == .muse_glimmer and std.mem.eql(u8, host_io.getenv("ZINC_GLIMMER_PACKED") orelse "", "1");
+    return is_rocm and config.architecture == .muse_glimmer and !saysOff(host_io.getenv("ZINC_GLIMMER_PACKED") orelse "");
+}
+
+/// Whether the value of an environment switch means no.
+fn saysOff(value: []const u8) bool {
+    for ([_][]const u8{ "0", "off", "false", "no" }) |word| if (std.ascii.eqlIgnoreCase(value, word)) return true;
+    return false;
+}
+
+test "a switch is off with 0, off, false or no" {
+    for ([_][]const u8{ "0", "off", "OFF", "False", "no" }) |value| try std.testing.expect(saysOff(value));
+    for ([_][]const u8{ "", "1", "on", "true", "/models/dflash.gguf" }) |value| try std.testing.expect(!saysOff(value));
 }
 
 /// Whether host memory can hold `bytes` for good and leave the rest of the
@@ -1209,15 +1213,23 @@ test "a GGUF without the sliding-window keys loads as before, with an empty layo
     }
 }
 
+/// The block drafter that loads with the model at `path`, if any. It cannot
+/// draft while experts or the token table are in host memory, except on the
+/// packed Glimmer engine: there an installed one is left alone.
+pub fn drafterPath(path: []const u8, config: ModelConfig, placement: RocmWeightPlacement, pooled: bool, buf: []u8) ?[]const u8 {
+    if (!is_rocm or (config.architecture != .qwen4 and config.architecture != .muse_glimmer)) return null;
+    const configured: ?[]const u8 = host_io.getenv("ZINC_DFLASH") orelse
+        (if (placement.host_expert_start != null or pooled or (placement.host_embeddings and !packsGlimmer(config))) @as([]const u8, "off") else null);
+    return companionPath(path, configured, catalog.block_drafter_file_name, buf);
+}
+
 /// A file that goes with the model at `model_path`: the operator's choice (the
 /// NextN block's `ZINC_MTP_SIDECAR`, the block drafter's `ZINC_DFLASH`), else
 /// `installed` beside a managed `model.gguf`, if it is there. `off`, `0` or an
 /// empty value means none.
 fn companionPath(model_path: []const u8, configured: ?[]const u8, installed: []const u8, buf: []u8) ?[]const u8 {
     if (configured) |value| {
-        const off = [_][]const u8{ "", "0", "off", "false", "no" };
-        for (off) |word| if (std.ascii.eqlIgnoreCase(value, word)) return null;
-        return value;
+        return if (value.len == 0 or saysOff(value)) null else value;
     }
     if (!std.mem.eql(u8, std.fs.path.basename(model_path), "model.gguf")) return null;
     const dir = std.fs.path.dirname(model_path) orelse ".";

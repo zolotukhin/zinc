@@ -206,9 +206,14 @@ pub const Drafter = struct {
         self.* = undefined;
     }
 
+    /// About what one takes of the device's memory without its rings and tables,
+    /// and the bytes a token has in those.
+    pub const weight_bytes = 1_640_000_000;
+    pub const table_columns = 2 * rank * 2;
+
     /// About what loading one takes of the device's memory for `slots` texts, without its tables.
     pub fn deviceBytes(slots: u32) i64 {
-        return 1_640_000_000 + @as(i64, slots) * ring_layers * ring_bytes;
+        return weight_bytes + @as(i64, slots) * ring_layers * ring_bytes;
     }
 
     /// Whether the GGUF is the drafter that the kernels are written for.

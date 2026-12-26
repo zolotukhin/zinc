@@ -159,7 +159,7 @@ pub const Inventory = struct {
                 // A board that runs the model on the reduced-memory path
                 // advertises that path's tested context. Otherwise a switch to
                 // a model with its own ROCm default (393,216 for Qwen4; 262,144
-                // for Qwen 3.5-3.8 and Gemma 4; 131,072 for Muse Glimmer) uses it rather
+                // for Qwen 3.5-3.8, Gemma 4 and Muse Glimmer) uses it rather
                 // than the startup model's context, as `nativeDefaultContextFor`
                 // does, and the server fits it to the card at load (main.zig
                 // fittedServePlan) where that model's memory is modelled.
@@ -409,7 +409,7 @@ test "a native switch to Qwen4 uses its own 384K default context" {
     const entry = inventory.find(qwen4.id).?;
     try std.testing.expectEqual(@as(?u32, 393216), entry.preferred_context_length);
     try std.testing.expect(entry.fits_current_gpu and entry.supported_on_current_gpu);
-    try std.testing.expectEqual(@as(?u32, 131072), inventory.find(other.id).?.preferred_context_length);
+    try std.testing.expectEqual(@as(?u32, 262144), inventory.find(other.id).?.preferred_context_length);
     // CUDA keeps its 2,048-token default (`nativeDefaultContextFor`).
     var cuda = try Inventory.collect(allocator, path, .{ .bytes = board.bytes, .profile = "nvidia-cuda", .backend = .cuda }, false);
     defer cuda.deinit();
@@ -435,7 +435,7 @@ test "the ROCm inventory advertises the tested context and fit independently of 
     defer inventory.deinit();
     // The reduced-memory path's tested 2,048 tokens win over Qwen 3.8's
     // 262,144-token default on a 16 GB board.
-    for ([_][]const u8{ qwen.id, muse.id }, [_]u32{ 2048, 114688 }) |id, context| {
+    for ([_][]const u8{ qwen.id, muse.id }, [_]u32{ 2048, 262144 }) |id, context| {
         const entry = inventory.find(id).?;
         try std.testing.expectEqual(@as(?u32, context), entry.preferred_context_length);
         try std.testing.expect(entry.fits_current_gpu);
@@ -444,7 +444,7 @@ test "the ROCm inventory advertises the tested context and fit independently of 
     var full = try Inventory.collect(allocator, path, .{ .bytes = 32 * 1024 * 1024 * 1024, .profile = "amd-rdna4-32gb", .backend = .rocm }, false);
     defer full.deinit();
     try std.testing.expectEqual(@as(?u32, 262144), full.find(qwen.id).?.preferred_context_length);
-    try std.testing.expectEqual(@as(?u32, 131072), full.find(muse.id).?.preferred_context_length);
+    try std.testing.expectEqual(@as(?u32, 262144), full.find(muse.id).?.preferred_context_length);
     var vulkan = try Inventory.collect(allocator, path, .{ .bytes = board.bytes, .profile = board.profile, .backend = .vulkan }, false);
     defer vulkan.deinit();
     try std.testing.expectEqual(@as(?u32, null), vulkan.find(qwen.id).?.preferred_context_length);

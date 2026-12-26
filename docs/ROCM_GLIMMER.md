@@ -1,32 +1,33 @@
 # Muse Glimmer 1.5 on ROCm: the packed engine
 
-In builds after 0.5.1, `ZINC_GLIMMER_PACKED=1` runs Muse Glimmer 1.5 30B on an
-engine of its own, written for the 4-bit weights Meta trained and for Meta's
-block drafter. On an R9700, one request decodes at about 234 tok/s instead of
-34, eight at 818 in all instead of 54, and a prompt of 129,000 tokens is read in
-51 seconds, where the default engine needs four minutes for 104,000. The 16 GB
-RX 9070 XT runs it too, with the same context of 262,144 tokens
+Builds after 0.5.1 run Muse Glimmer 1.5 30B on an engine of its own, written for
+the 4-bit weights Meta trained and for Meta's block drafter. On an R9700, one
+request decodes at about 234 tok/s, where ZINC's ordinary engine reaches 34, eight
+at 818 in all instead of 54, and a prompt of 129,000 tokens is read in 51 seconds,
+where the ordinary engine needs four minutes for 104,000. The 16 GB RX 9070 XT
+runs it too, with the same context of 262,144 tokens
 ([On a 16 GB card](#on-a-16-gb-card)).
 
-It is opt-in because it rounds differently from the default engine, so a reply
-can have other words. It is no less accurate: over nine texts it is slightly
-closer to Meta's full-precision model ([Accuracy](#accuracy)).
+It rounds differently from the ordinary engine, so a reply can have other words
+than one from 0.5.1. It is no less accurate: over nine texts it is slightly closer to
+Meta's full-precision model ([Accuracy](#accuracy)). `ZINC_GLIMMER_PACKED=0` goes
+back to the ordinary engine, with one slot of 131,072 tokens, or of 114,688 on a
+16 GB card.
 
 ## Set it up
 
-Pull the model, put the drafter beside it, and start a server:
+Pull the model and start a server:
 
 ```bash
 zinc model pull muse-glimmer-30b-q4k-m
-cd ~/.cache/zinc/models/models/muse-glimmer-30b-q4k-m
-curl -L -o dflash.gguf https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
-echo "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2  dflash.gguf" | sha256sum -c
-ZINC_GLIMMER_PACKED=1 zinc --model-id muse-glimmer-30b-q4k-m
+zinc serve --model-id muse-glimmer-30b-q4k-m --port 9090
 ```
 
-The drafter is Meta's (1.9 GB, Apache 2.0). For a model given with `-m`, name
-its file with `ZINC_DFLASH=/path/to/file.gguf`. Without a drafter the engine
-still runs, a token at a time, at 45 tok/s.
+The pull installs the model (15.7 GB) and Meta's drafter (1.9 GB, Apache 2.0) as
+`dflash.gguf` beside it. An installation from an earlier build gets the drafter with
+the next pull, and until then the log says so. For a model given with `-m`, name the
+drafter's file with `ZINC_DFLASH=/path/to/file.gguf`. Without a drafter the engine still
+runs, a token at a time, at 45 tok/s.
 
 The log then says `Block drafter loaded: trees of up to 63 drafts a cycle` and
 `Muse Glimmer 1.5, packed 4-bit weights: 4 slot(s) of 262144 tokens, 256 rows a
@@ -75,7 +76,7 @@ with the others. That changes no bit of a result.
 Measured on 2026-12-26 with ROCm 10.2.0 over PCIe 4.0 x16, which brings 28.7 GB/s:
 one greedy request with the drafter, ZINC's documentation and source code as the text,
 and 500 tokens of a story that has nothing to do with it as the reply. A reply that
-quotes the text is faster, at up to 1,400 tok/s. The default engine writes 34 tok/s on
+quotes the text is faster, at up to 1,400 tok/s. The ordinary engine writes 34 tok/s on
 this card, with a context of 114,688 tokens. In other texts, of 15,000 to 255,856
 tokens, three planted codes were all recalled.
 
@@ -128,7 +129,7 @@ prompts included.
 | 4                | 572        | 187         | 88 ms       |
 | 8                | 818        | 148         | 103 ms      |
 
-The default engine decodes 160-token essays at 35, 45, 49 and 54 tok/s.
+The ordinary engine decodes 160-token essays at 35, 45, 49 and 54 tok/s.
 
 Prompts, in one slot, 256 tokens a pass, the last two with `-c 524288`:
 
@@ -145,7 +146,7 @@ Three codes hidden in each of the last two texts are found. Four further questio
 about them decode at a median of 154 and 133 tok/s, and their first tokens come
 after 0.08 and 0.10 s.
 
-The default engine reads prompts of 70 to 330 tokens at 810 to 1,060 tok/s and one
+The ordinary engine reads prompts of 70 to 330 tokens at 810 to 1,060 tok/s and one
 of 104,140 tokens at 431.
 
 ## Accuracy
@@ -153,22 +154,22 @@ of 104,140 tokens at 431.
 Mean KL divergence from the BF16 model, 1,023 positions a text, as
 `llama-perplexity --kl-divergence` counts it:
 
-| Text                 | Packed engine | Default engine |
-| -------------------- | ------------- | -------------- |
-| Wikipedia, 3 texts   | 0.0484        | 0.0500         |
-| Code, 3 texts        | 0.0252        | 0.0255         |
-| Agent transcripts, 3 | 0.0266        | 0.0281         |
-| All nine             | 0.0334        | 0.0345         |
+| Text                 | Packed engine | Ordinary engine |
+| -------------------- | ------------- | --------------- |
+| Wikipedia, 3 texts   | 0.0484        | 0.0500          |
+| Code, 3 texts        | 0.0252        | 0.0255          |
+| Agent transcripts, 3 | 0.0266        | 0.0281          |
+| All nine             | 0.0334        | 0.0345          |
 
-What differs from the default engine:
+What differs from the ordinary engine:
 
 - **Weights.** Meta's 4-bit weights have one scale and one zero point, both 16-bit
   floats, for 256 values. The GGUF's Q4_K blocks can only come near the zero
   point; the engine recovers it exactly and checks that every block has this form.
-  A file with ordinary Q4_K weights, such as Glimmer 1.0's, runs on the default
-  engine, with a warning.
+  A file with ordinary Q4_K weights, such as Glimmer 1.0's, runs on the ordinary
+  engine, and the log says so.
 - **Activations.** The input of every matrix is rounded to 8 bits with one scale
-  for 256 values, the output head's too. The default engine takes a scale for 32
+  for 256 values, the output head's too. The ordinary engine takes a scale for 32
   values and does not round the head's input. Meta's reference takes one scale for
   a whole token. In a trial on three of the texts that gave 0.0400, 256 values gave
   0.0316, and activations that are not rounded 0.0301.
@@ -204,7 +205,7 @@ its position.
 
 | Variable                | Effect                                                                   |
 | ----------------------- | ------------------------------------------------------------------------ |
-| `ZINC_GLIMMER_PACKED=1` | Use this engine for Muse Glimmer 1.5                                     |
+| `ZINC_GLIMMER_PACKED=0` | Use the ordinary engine for Muse Glimmer 1.5                             |
 | `ZINC_DFLASH=FILE`      | The drafter's GGUF; `off` for none, also when `dflash.gguf` is installed |
 | `ZINC_MTP=0`            | No drafts                                                                |
 | `ZINC_MTP_LOOKUP=0`     | No copies of earlier text as drafts                                      |
