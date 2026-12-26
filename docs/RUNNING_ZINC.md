@@ -99,10 +99,10 @@ and without drafting:
 
 | Benchmark prompt | Prompt tokens | Drafting off |          On | Change |
 | ---------------- | ------------: | -----------: | ----------: | -----: |
-| core             |            53 |   86.8 tok/s |  90.5 tok/s |    +4% |
-| context-medium   |           213 |   89.6 tok/s | 102.2 tok/s |   +14% |
-| context-long     |           336 |   89.4 tok/s |  96.6 tok/s |    +8% |
-| decode-extended  |            73 |   88.5 tok/s | 102.6 tok/s |   +16% |
+| core             |            53 |   87.0 tok/s |  90.7 tok/s |    +4% |
+| context-medium   |           213 |   89.9 tok/s | 102.3 tok/s |   +14% |
+| context-long     |           336 |   89.6 tok/s |  96.9 tok/s |    +8% |
+| decode-extended  |            73 |   88.8 tok/s | 102.8 tok/s |   +16% |
 
 On a translation prompt, where most drafts fail, drafting costs 11%. 0.5.1
 verified every draft, and was slower with drafting on three of these four prompts.
@@ -132,7 +132,7 @@ ZINC_INKLING_PREFILL_BATCH=256 \
   zinc chat --model-id inkling-2-mini-q4-0 --context 8192 --parallel 1
 ```
 
-`ZINC_INKLING_WHOLE_CHUNKS=1` reads prompts 1.5 to 3 times as fast. Its logits differ
+`ZINC_INKLING_WHOLE_CHUNKS=1` reads prompts 1.6 to 3.1 times as fast. Its logits differ
 from the default's in the last bits, so a reply can take another word where two are
 nearly as likely.
 [Measurements and accuracy](ROCM_NATIVE_CONTEXT.md#inkling-2-mini-the-262144-token-default).
