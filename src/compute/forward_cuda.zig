@@ -2651,9 +2651,11 @@ pub const ForwardCuda = struct {
     /// launches (gemmDispatchPrefillTo). ROCm; ZINC_PREFILL_WMMA_M256=0 keeps
     /// blocks of 128 rows. Read once at init.
     prefill_wmma_m256: bool = false,
-    /// A long prompt's WMMA tail launch runs beside its main launch
-    /// (gemmDispatchPrefillTo), and a projection beside the one before it that
-    /// reads the same activations (gemmDispatchPrefillNext). ROCm;
+    /// A long prompt's WMMA tail launch and the parts of its main launch run
+    /// beside each other (gemmDispatchPrefillTo), and a projection beside the
+    /// one before it that reads the same activations
+    /// (gemmDispatchPrefillNext). It was off by default until the engine relied
+    /// on the same queue rules in every decode step. ROCm;
     /// ZINC_PREFILL_WMMA_OVERLAP=0 launches them one after the other. Read
     /// once at init.
     prefill_wmma_overlap: bool = false,
@@ -11077,7 +11079,11 @@ pub const ForwardCuda = struct {
     /// gemmDispatchPrefillImpl for a projection right after another one of the
     /// same activations. With `reuse_q8` the ROCm int8 WMMA GEMMs run beside
     /// the other projection's launches, which write another buffer: 2 to 9%
-    /// less time for the two at 130 to 1,000 tokens, up to 1% at 4,096.
+    /// less time for the two at 130 to 1,000 tokens, up to 1% at 4,096. They
+    /// cannot start before the activations are quantized: the first launch of
+    /// the other projection waits for that, and a queue starts its launches in
+    /// order (gemmDispatchPrefillTo; the validator quantizes, multiplies and
+    /// multiplies again beside it in one queue).
     fn gemmDispatchPrefillNext(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, x: *const CudaBuffer, y: *const CudaBuffer, M: u32, K: u32, T: u32, reuse_q8: bool) void {
         _ = self.gemmDispatchPrefillTo(cmd, w, x, y, M, K, T, reuse_q8, null, reuse_q8 and self.prefill_wmma_overlap);
     }
@@ -11354,10 +11360,10 @@ pub const ForwardCuda = struct {
                                 const grid = [3]u32{ ceilDiv(M, 256), @min(share, plan.main.tiles - first), 1 };
                                 // The parts write different tokens, so only the first waits for the launches before it. The rules
                                 // this relies on are the tail's below.
-                                if (first == 0 and !beside)
-                                    cmd.dispatch(&self.pipes.gemm_wmma_i8_m256[idx], grid, .{ 512, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, out }, &part, @sizeOf(GemmPush), 0)
+                                if (beside or (first > 0 and self.prefill_wmma_overlap))
+                                    cmd.dispatchUnordered(&self.pipes.gemm_wmma_i8_m256[idx], grid, .{ 512, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, out }, &part, @sizeOf(GemmPush), 0)
                                 else
-                                    cmd.dispatchUnordered(&self.pipes.gemm_wmma_i8_m256[idx], grid, .{ 512, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, out }, &part, @sizeOf(GemmPush), 0);
+                                    cmd.dispatch(&self.pipes.gemm_wmma_i8_m256[idx], grid, .{ 512, 1, 1 }, &.{ &w.gpu_buffer, x, &b.act_q8, out }, &part, @sizeOf(GemmPush), 0);
                             }
                         } else {
                             const main_pipe = self.wmmaPipe(idx, plan.main.tile);
@@ -11402,7 +11408,9 @@ pub const ForwardCuda = struct {
                             //   packet order and the barrier bits stay the same.
                             // - A projection beside this one
                             //   (gemmDispatchPrefillNext) reads the same
-                            //   act_q8 and writes another buffer.
+                            //   act_q8 and writes another buffer. Its main
+                            //   launch is unordered too, but comes behind this
+                            //   one's in the queue, so act_q8 is complete.
                             // - Each other. The main launch writes the token
                             //   columns [0, tail.first) of `out` and the tail
                             //   [tail.first, T) (wmmaLaunches; a prefill_policy

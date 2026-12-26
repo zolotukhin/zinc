@@ -604,14 +604,14 @@ and the three projection paths apply at any context. The attention softmax
 applies at the 262,144-token default, and also to Gemma 4's tiled prompt
 attention, which shares it. Six have a switch back for comparison:
 
-| Setting                     | Default | Effect when set to `0`                                                                                |
-| --------------------------- | ------- | ----------------------------------------------------------------------------------------------------- |
-| `ZINC_CONV_PAR`             | `1`     | The delta-net layers' convolution walks each chunk one token at a time                                |
-| `ZINC_FFN_SWIGLU_Q8`        | `1`     | SwiGLU writes F32 rows, and the down projection quantizes them in a second pass                       |
-| `ZINC_SSM_COL_REGS`         | `1`     | The delta-net scan spreads each state column across a 32-lane warp                                    |
-| `ZINC_PREFILL_WMMA_ACC`     | `1`     | The FFN down and mixer output GEMMs write a scratch that a second pass adds to the residual           |
-| `ZINC_PREFILL_WMMA_M256`    | `1`     | The Q4_K, Q5_K and Q6_K GEMMs unpack 128 rows of weights at a time through shared memory              |
-| `ZINC_PREFILL_WMMA_OVERLAP` | `1`     | A prompt's last partial token tile and a GEMM of the same activations wait for the launch before them |
+| Setting                     | Default | Effect when set to `0`                                                                        |
+| --------------------------- | ------- | --------------------------------------------------------------------------------------------- |
+| `ZINC_CONV_PAR`             | `1`     | The delta-net layers' convolution walks each chunk one token at a time                        |
+| `ZINC_FFN_SWIGLU_Q8`        | `1`     | SwiGLU writes F32 rows, and the down projection quantizes them in a second pass               |
+| `ZINC_SSM_COL_REGS`         | `1`     | The delta-net scan spreads each state column across a 32-lane warp                            |
+| `ZINC_PREFILL_WMMA_ACC`     | `1`     | The FFN down and mixer output GEMMs write a scratch that a second pass adds to the residual   |
+| `ZINC_PREFILL_WMMA_M256`    | `1`     | The Q4_K, Q5_K and Q6_K GEMMs unpack 128 rows of weights at a time through shared memory      |
+| `ZINC_PREFILL_WMMA_OVERLAP` | `1`     | The parts of a long GEMM, its partial last tile and a GEMM of the same activations take turns |
 
 The seventh, an attention softmax that keeps each 1,024-key row in registers,
 has none. On Qwen 3.5 9B the convolution, SwiGLU and softmax paths took the

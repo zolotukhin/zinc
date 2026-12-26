@@ -115,7 +115,7 @@ static const Kind kinds[KINDS] = {
 };
 
 static CudaCtx *ctx[2];
-static CudaPipe *gemm[2][KINDS][MAXV], *quant, *add[2];
+static CudaPipe *gemm[2][KINDS][MAXV], *quant[2], *add[2];
 static unsigned g_cases, g_launches;
 
 // Random quantized rows with finite scales.
@@ -161,9 +161,12 @@ static int plan(int k, unsigned M, unsigned T, Launch out[2]) {
     return 2;
 }
 
-// A tail launch (x_tok > 0) is unordered when `overlap` is set, as the
-// backend's is unless ZINC_PREFILL_WMMA_OVERLAP=0: it may run beside the main
-// launch. The parts of a long M256 launch always may, as the backend's do.
+// How a launch waits. ORDERED: for all before it. OVERLAP: a tail launch
+// (x_tok > 0) and the later parts of a long M256 launch may run beside the
+// launch before them, as the backend's do unless ZINC_PREFILL_WMMA_OVERLAP=0.
+// BESIDE: every one may, as a projection's that reads the same activations as
+// the one before it (gemmDispatchPrefillNext).
+enum { ORDERED, OVERLAP, BESIDE };
 static void launch(CudaCmd *cmd, int s, int k, const Launch *l, unsigned M, unsigned K, unsigned T, unsigned acc,
                    CudaBuf *w, CudaBuf *x, CudaBuf *xq, CudaBuf *y, int overlap) {
     const int vi = l->v == M256 && s == 0 ? 0 : l->v;
@@ -175,7 +178,7 @@ static void launch(CudaCmd *cmd, int s, int k, const Launch *l, unsigned M, unsi
         const GemmPush pc = {M, K, T, 0, (l->x_tok + first * v->bt) * K * 4u, 0, acc, K / 32u * 36u};
         const uint32_t grid[3] = {ceil_div(M, v->bm), l->tiles - first < share ? l->tiles - first : share, 1}, blk[3] = {v->threads, 1, 1};
         CudaBuf *a[4] = {w, x, xq, y};
-        if (first > 0 || (overlap && l->x_tok > 0)) rocm_dispatch_unordered(cmd, gemm[s][k][vi], grid, blk, a, 4, &pc, sizeof pc, 0);
+        if (overlap == BESIDE || (overlap == OVERLAP && (first > 0 || l->x_tok > 0))) rocm_dispatch_unordered(cmd, gemm[s][k][vi], grid, blk, a, 4, &pc, sizeof pc, 0);
         else cuda_dispatch(cmd, gemm[s][k][vi], grid, blk, a, 4, &pc, sizeof pc, 0);
         g_launches++;
     }
@@ -243,13 +246,16 @@ static void shape_close(Shape *sh) {
     free(sh->h_init); free(sh->sent);
 }
 
-// Quantize T rows once (the reference's kernel) and give both sides the bytes.
-static void quantize(Shape *sh, unsigned T) {
+static void quantize_launch(CudaCmd *cmd, int s, Shape *sh, unsigned T) {
     const QuantActPush qp = {sh->K, T};
     const uint32_t grid[3] = {ceil_div(sh->K, 256), T, 1}, blk[3] = {256, 1, 1};
-    CudaBuf *a[2] = {sh->x[0], sh->xq[0]};
+    CudaBuf *a[2] = {sh->x[s], sh->xq[s]};
+    cuda_dispatch(cmd, quant[s], grid, blk, a, 2, &qp, sizeof qp, 0);
+}
+// Quantize T rows once (the reference's kernel) and give both sides the bytes.
+static void quantize(Shape *sh, unsigned T) {
     CudaCmd *cmd = cuda_begin_command(ctx[0]);
-    cuda_dispatch(cmd, quant, grid, blk, a, 2, &qp, sizeof qp, 0);
+    quantize_launch(cmd, 0, sh, T);
     commit(cmd, "quantize activations");
     const size_t qbytes = (size_t)ceil_div(sh->K, 128) * T * 144u;
     unsigned char *q = host(qbytes);
@@ -260,36 +266,48 @@ static void quantize(Shape *sh, unsigned T) {
 
 // One case: the launches `ls` over T tokens. The reference writes o and adds
 // it into h; this tree writes o (acc_mode 0), then adds into h (acc_mode 1).
+// Of the two GEMMs of this tree, each waits for the one before it on the first
+// pass. On the second the activations are zeroed and quantized again in the
+// same queue, and the second GEMM runs beside the first: one that started too
+// early would read zeros.
 static void run(Shape *sh, int k, const Launch *ls, int nl, unsigned T, const char *label) {
     const size_t yw = (size_t)sh->Tmax * sh->M + GUARD, words = (size_t)T * sh->M;
     // The residual's T rows, then sentinel guard words; o is all sentinels.
     float *hrow = host((words + GUARD) * 4);
     memcpy(hrow, sh->h_init, words * 4);
     memcpy(hrow + words, sh->sent, GUARD * 4);
-    for (int s = 0; s < 2; s++) {
-        cuda_upload(ctx[s], sh->o[s], sh->sent, yw * 4);
-        cuda_upload(ctx[s], sh->h[s], hrow, (words + GUARD) * 4);
-    }
-    free(hrow);
+    cuda_upload(ctx[0], sh->o[0], sh->sent, yw * 4);
+    cuda_upload(ctx[0], sh->h[0], hrow, (words + GUARD) * 4);
 
     CudaCmd *cmd = cuda_begin_command(ctx[0]);
-    for (int i = 0; i < nl; i++) launch(cmd, 0, k, &ls[i], sh->M, sh->K, T, 0, sh->w[0], sh->x[0], sh->xq[0], sh->o[0], 0);
+    for (int i = 0; i < nl; i++) launch(cmd, 0, k, &ls[i], sh->M, sh->K, T, 0, sh->w[0], sh->x[0], sh->xq[0], sh->o[0], ORDERED);
     const AddPush ap = {(unsigned)words};
     const uint32_t ag[3] = {ceil_div((uint32_t)words, 256), 1, 1}, ab[3] = {256, 1, 1};
     CudaBuf *aa[2] = {sh->h[0], sh->o[0]};
     cuda_dispatch(cmd, add[0], ag, ab, aa, 2, &ap, sizeof ap, 0);
     commit(cmd, "reference GEMM and add");
 
-    cmd = cuda_begin_command(ctx[1]);
-    for (int i = 0; i < nl; i++) launch(cmd, 1, k, &ls[i], sh->M, sh->K, T, 0, sh->w[1], sh->x[1], sh->xq[1], sh->o[1], 1);
-    for (int i = 0; i < nl; i++) launch(cmd, 1, k, &ls[i], sh->M, sh->K, T, 1, sh->w[1], sh->x[1], sh->xq[1], sh->h[1], 1);
-    commit(cmd, "this tree's GEMMs");
+    const size_t qbytes = (size_t)ceil_div(sh->K, 128) * T * 144u;
+    unsigned char *zeros = calloc(qbytes, 1);
+    if (!zeros) fail("host allocation");
+    for (int beside = 0; beside < 2; beside++) {
+        cuda_upload(ctx[1], sh->o[1], sh->sent, yw * 4);
+        cuda_upload(ctx[1], sh->h[1], hrow, (words + GUARD) * 4);
+        if (beside) cuda_upload(ctx[1], sh->xq[1], zeros, qbytes);
+        cmd = cuda_begin_command(ctx[1]);
+        if (beside) quantize_launch(cmd, 1, sh, T);
+        for (int i = 0; i < nl; i++) launch(cmd, 1, k, &ls[i], sh->M, sh->K, T, 0, sh->w[1], sh->x[1], sh->xq[1], sh->o[1], OVERLAP);
+        for (int i = 0; i < nl; i++)
+            launch(cmd, 1, k, &ls[i], sh->M, sh->K, T, 1, sh->w[1], sh->x[1], sh->xq[1], sh->h[1], beside ? BESIDE : OVERLAP);
+        commit(cmd, "this tree's GEMMs");
 
-    char ctxt[256];
-    snprintf(ctxt, sizeof ctxt, "%s %s M %u K %u T %u", kinds[k].name, label, sh->M, sh->K, T);
-    same_words(sh->o[0], sh->o[1], words + GUARD, "projection (acc_mode 0)", ctxt);
-    same_words(sh->h[0], sh->h[1], words + GUARD, "residual (acc_mode 1 against GEMM + add_inplace)", ctxt);
-    g_cases++;
+        char ctxt[256];
+        snprintf(ctxt, sizeof ctxt, "%s %s M %u K %u T %u%s", kinds[k].name, label, sh->M, sh->K, T, beside ? ", side by side" : "");
+        same_words(sh->o[0], sh->o[1], words + GUARD, "projection (acc_mode 0)", ctxt);
+        same_words(sh->h[0], sh->h[1], words + GUARD, "residual (acc_mode 1 against GEMM + add_inplace)", ctxt);
+        g_cases++;
+    }
+    free(zeros); free(hrow);
 }
 
 // Time one 4,096-token chunk at a shape: the reference's GEMM plus add, this
@@ -319,12 +337,12 @@ static void timing(const char *name, int k, unsigned M, unsigned K, unsigned T) 
             for (int c = 0; c < CALLS; c++) {
                 if (way >= 3 && way <= 5) {
                     const Launch *l = way == 3 ? &whole : &ls[way == 4 ? 0 : nl - 1];
-                    launch(cmd, s, k, l, M, K, T, 1, sh.w[s], sh.x[s], sh.xq[s], sh.h[s], 0);
+                    launch(cmd, s, k, l, M, K, T, 1, sh.w[s], sh.x[s], sh.xq[s], sh.h[s], ORDERED);
                     continue;
                 }
                 const int adding = way == 2 || way == 6;
                 for (int i = 0; i < nl; i++)
-                    launch(cmd, s, k, &ls[i], M, K, T, adding, sh.w[s], sh.x[s], sh.xq[s], adding ? sh.h[s] : sh.o[s], way == 6);
+                    launch(cmd, s, k, &ls[i], M, K, T, adding, sh.w[s], sh.x[s], sh.xq[s], adding ? sh.h[s] : sh.o[s], way == 6 ? OVERLAP : ORDERED);
                 if (way < 2) {
                     CudaBuf *aa[2] = {sh.h[s], sh.o[s]};
                     cuda_dispatch(cmd, add[s], ag, ab, aa, 2, &ap, sizeof ap, 0);
@@ -355,8 +373,8 @@ int main(int argc, char **argv) {
                 if (!(gemm[s][k][v] = cuda_create_pipeline(ctx[s], src, kinds[k].v[v].name, NULL, 0))) fail(kinds[k].v[v].name);
             }
         if (!(add[s] = cuda_create_pipeline(ctx[s], src, "add_inplace", NULL, 0))) fail("add_inplace");
+        if (!(quant[s] = cuda_create_pipeline(ctx[s], src, "quantize_act_q8_0", NULL, 0))) fail("quantize_act_q8_0");
     }
-    if (!(quant = cuda_create_pipeline(ctx[0], original, "quantize_act_q8_0", NULL, 0))) fail("quantize_act_q8_0");
 
     printf("Part 1: every variant on its own, partial and whole token tiles\n");
     const unsigned toks1[] = {1, 15, 16, 17, 33, 48, 64, 80, 100, 112, 113, 250, 300};
