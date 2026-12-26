@@ -83,7 +83,7 @@ pub const LongCopies = struct {
             return null;
         };
         _ = copyContinuation(text, match, out);
-        return if (self.whole) .{ .first = 0.99, .next = 0.99 } else .{ .first = 0.95, .next = 0.97 };
+        return if (self.whole) .{ .first = 0.99, .next = 0.985 } else .{ .first = 0.92, .next = 0.96 };
     }
 
     /// The first `right` of `checked` copied tokens were. After a copy that broke

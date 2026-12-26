@@ -3036,13 +3036,15 @@ fn glimmerMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_path: []
             var check = Check{};
             for (prompts, &alone, 0..) |prompt, *reply, slot| {
                 const next = try std.mem.concat(arena, u32, &.{ prompt, reply, ids[0..30] });
+                // The reply's last token is not in the caches if no pass went on after it.
+                const there = @min(texts[slot].pos, prompt.len + length);
                 var ends: [2]Next = undefined;
                 for (&ends, [_]bool{ true, false }) |*end, reuse| {
                     fwd.reuse = reuse;
                     _ = try fwd.prefillBatchedSlot(next, @intCast(slot));
                     end.* = fwd.host.next[0];
-                    if (reuse and fwd.last_prefill_cached != prompt.len + length) {
-                        std.debug.print("GLIMMER the prompt after a reply went on at {d}, not {d}\n", .{ fwd.last_prefill_cached, prompt.len + length });
+                    if (reuse and fwd.last_prefill_cached != there) {
+                        std.debug.print("GLIMMER the prompt after a reply went on at {d}, not {d}\n", .{ fwd.last_prefill_cached, there });
                         check.different += 1;
                     }
                 }

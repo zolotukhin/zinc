@@ -1216,7 +1216,9 @@ pub const ForwardGlimmer = struct {
     /// occurred before: `tree_of` says which.
     /// @returns How many there are.
     fn copyFor(self: *ForwardGlimmer, texts: []const Text, tree_of: []?u32) u32 {
-        if (!self.looks_up or texts.len == plan.max_tree) return 0;
+        // A copy's only advantage over the drafter's trees is that it can be longer. With more
+        // texts none has the rows for that, and a copy takes them from the others' trees.
+        if (!self.looks_up or texts.len > 2) return 0;
         var n: u32 = 0;
         for (texts, tree_of[0..texts.len]) |t, *which| {
             const most = @min(t.budget, tree.max_nodes, self.max_ctx - 1 - t.pos);
