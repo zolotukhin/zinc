@@ -577,6 +577,188 @@ extern "C" __global__ void inkling_q4_0_wmma4(
     }
 }
 
+// inkling_q4_0_wmma4's products with the activations in shared memory. A block
+// computes 256 weight rows of one 64-column tile. Its 16 waves fetch the
+// tile's activations once, `panel_step` quant blocks at a time, laid out the
+// way the matrix unit takes them; before, every wave fetched them for itself.
+// Each output is the same sum in the same order, so both kernels write the
+// same bits.
+//
+// The dot products come out as floats without a conversion: the 4-bit weights
+// go in unsigned (8 too much each) on top of `panel_magic`, the bits of the
+// float 3 * 2^22, and `bias` is 3 * 2^22 + 8 * (the activations' sum). Both lie
+// between 2^23 and 2^24, where the next bit pattern is the next integer, so
+// their difference is the signed dot exactly.
+constexpr unsigned panel_waves = 16;
+constexpr unsigned panel_step = 24;
+constexpr unsigned panel_magic = 0x4b400000u;
+struct PanelInput { float scale, bias; };
+struct __attribute__((packed)) Loose64 { unsigned long long bits; };
+struct __attribute__((packed)) Loose32 { unsigned bits; };
+struct Words4 { int w[4]; };
+
+// Lane `from` of each 16 lanes, for all of them.
+__device__ __forceinline__ float panel_share(float v, unsigned from) {
+    return __builtin_bit_cast(float, __builtin_amdgcn_permlane16(0u, __builtin_bit_cast(unsigned, v), from * 0x11111111u, from * 0x11111111u, true, false));
+}
+
+// Four quant blocks of a wave's 16 rows. A lane has eight columns of each
+// block's 16 bytes, and two of the scales: those of blocks 0 and 1 in the
+// first eight lanes of a half, of blocks 2 and 3 in the others.
+struct PanelWeights { uint2 words[4]; unsigned scales; };
+
+template<bool Blocked>
+__device__ __forceinline__ PanelWeights panel_weights(const unsigned char* words, const unsigned char* scales) {
+    PanelWeights w;
+    constexpr unsigned apart = Blocked ? 16 : 18;
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        const unsigned long long v = reinterpret_cast<const Loose64*>(words + j * apart)->bits;
+        w.words[j] = make_uint2(unsigned(v), unsigned(v >> 32));
+    }
+    if constexpr (Blocked) w.scales = *reinterpret_cast<const unsigned*>(scales);
+    else w.scales = unsigned(*reinterpret_cast<const unsigned short*>(scales)) |
+                    unsigned(*reinterpret_cast<const unsigned short*>(scales + 18)) << 16;
+    return w;
+}
+
+template<unsigned Fragments, bool Blocked>
+__device__ __forceinline__ void q4_panel(
+        const unsigned char* weights, const Q8Block* const source, const bool filled,
+        const unsigned (&routes)[4], const bool (&valid)[4], float* output, MatrixTile p,
+        int4 (&x)[4][panel_step][32], PanelInput (&in)[4][panel_step][16]) {
+    using I32x2 = __attribute__((__vector_size__(8))) int;
+    using I32x8 = __attribute__((__vector_size__(32))) int;
+    const unsigned wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 32), lane = threadIdx.x & 31;
+    const unsigned half = lane / 16, column = lane & 15;
+    const unsigned blocks = p.cols / 32, row_base = (blockIdx.x * panel_waves + wave) * 16;
+    const bool busy = row_base < p.rows;
+    constexpr unsigned quad = Blocked ? 4 * 72 : 4 * 18;
+    // This lane's part of a row's 16 bytes, and of the row's scales.
+    const unsigned char *words = weights, *scales = weights;
+    {
+        const unsigned row = row_base + column, scale_row = row_base + half * 8 + (lane & 7), later = (lane >> 3) & 1;
+        if constexpr (Blocked) {
+            words += size_t(row / 4) * blocks * 72 + (row & 3) * 64 + half * 8;
+            scales += size_t(scale_row / 4) * blocks * 72 + 256 + (scale_row & 3) * 8 + later * 4;
+        } else {
+            words += size_t(row) * blocks * 18 + 2 + half * 8;
+            scales += size_t(scale_row) * blocks * 18 + later * 36;
+        }
+    }
+    unsigned m = panel_magic;
+    asm("" : "+v"(m));
+    const I32x8 magic = {int(m), int(m), int(m), int(m), int(m), int(m), int(m), int(m)};
+    float accum[Fragments][8] = {};
+    PanelWeights next;
+    if (busy) next = panel_weights<Blocked>(words, scales);
+    #pragma unroll 1
+    for (unsigned first = 0; first < blocks; first += panel_step) {
+        if (first) __syncthreads();
+        // A wave brings four of the tile's columns.
+        if (wave / 4 < Fragments && filled) {
+            const unsigned slot = wave % 4 * 4 + lane / 8, fragment = wave / 4;
+            #pragma unroll
+            for (unsigned j = 0; j < panel_step / 8; ++j) {
+                const unsigned at = j * 8 + (lane & 7);
+                if (first + at >= blocks) break;
+                const Q8Block* const from = source + first + at;
+                const Words4 a = *reinterpret_cast<const Words4*>(from->words), b = *reinterpret_cast<const Words4*>(from->words + 4);
+                int sum = 0;
+                #pragma unroll
+                for (unsigned k = 0; k < 4; ++k) sum = __dp4a(a.w[k], 0x01010101, __dp4a(b.w[k], 0x01010101, sum));
+                x[fragment][at][slot] = make_int4(a.w[0], a.w[1], b.w[0], b.w[1]);
+                x[fragment][at][16 + slot] = make_int4(a.w[2], a.w[3], b.w[2], b.w[3]);
+                in[fragment][at][slot] = {from->scale, __builtin_bit_cast(float, panel_magic + 8 * sum)};
+            }
+        }
+        __syncthreads();
+        if (!busy) continue;
+        #pragma unroll 1
+        for (unsigned at = 0; at < panel_step && first + at < blocks; at += 4) {
+            const PanelWeights w = next;
+            words += quad;
+            scales += quad;
+            if (first + at + 4 < blocks) next = panel_weights<Blocked>(words, scales);
+            const float s[2] = {zinc_half_to_float(static_cast<unsigned short>(w.scales)), zinc_half_to_float(static_cast<unsigned short>(w.scales >> 16))};
+            #pragma unroll
+            for (unsigned j = 0; j < 4; ++j) {
+                const I32x2 lo = {int(w.words[j].x & 0x0f0f0f0fu), int(w.words[j].y & 0x0f0f0f0fu)};
+                const I32x2 hi = {int(w.words[j].x >> 4 & 0x0f0f0f0fu), int(w.words[j].y >> 4 & 0x0f0f0f0fu)};
+                float d[8];
+                #pragma unroll
+                for (unsigned i = 0; i < 8; ++i) d[i] = panel_share(s[j & 1], i + 8 * (j >> 1));
+                #pragma unroll
+                for (unsigned f = 0; f < Fragments; ++f) {
+                    const int4 a = x[f][at + j][lane];
+                    const PanelInput c = in[f][at + j][column];
+                    const I32x2 xlo = {a.x, a.y}, xhi = {a.z, a.w};
+                    I32x8 dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, lo, true, xlo, magic, false);
+                    dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, hi, true, xhi, dot, false);
+                    #pragma unroll
+                    for (unsigned i = 0; i < 8; ++i)
+                        accum[f][i] = fmaf(d[i] * c.scale, __builtin_bit_cast(float, int(dot[i])) - c.bias, accum[f][i]);
+                }
+            }
+        }
+    }
+    if (!busy) return;
+    #pragma unroll
+    for (unsigned f = 0; f < Fragments; ++f) {
+        if (!valid[f]) continue;
+        float4* const to = reinterpret_cast<float4*>(output + size_t(routes[f]) * p.rows + row_base + half * 8);
+        to[0] = make_float4(accum[f][0], accum[f][1], accum[f][2], accum[f][3]);
+        to[1] = make_float4(accum[f][4], accum[f][5], accum[f][6], accum[f][7]);
+    }
+}
+
+// The rows are a multiple of 16 and the columns of 128.
+extern "C" __global__ __launch_bounds__(512) void inkling_q4_0_panel(
+        const unsigned char* weights, const Q8Block* activations, const unsigned* order,
+        const unsigned* groups, float* output, MatrixTile p) {
+    constexpr unsigned missing = 0xffffffffu;
+    __shared__ __attribute__((aligned(16))) int4 x[4][panel_step][32];
+    __shared__ PanelInput in[4][panel_step][16];
+    const unsigned expert = p.routes ? groups[blockIdx.y] : 0;
+    if (expert == missing) return;
+    const unsigned lane = threadIdx.x & 31, wave = threadIdx.x / 32;
+    unsigned active = 0, routes[4];
+    bool valid[4];
+    const auto route_of = [&](unsigned at, unsigned& token) {
+        const unsigned packed = p.routes ? order[at] : 0;
+        token = p.routes ? packed >> 16 : at;
+        return p.routes ? (packed == missing ? missing : token * p.routes + (packed & 0xffff)) : (at < p.count ? at : missing);
+    };
+    unsigned token;
+    #pragma unroll
+    for (unsigned f = 0; f < 4; ++f) {
+        const unsigned first = blockIdx.y * 64 + f * 16;
+        active += (p.routes ? order[first] != missing : first < p.count) ? 1 : 0;
+        routes[f] = route_of(first + (lane & 15), token);
+        valid[f] = routes[f] != missing;
+    }
+    // The column whose activations this lane fetches.
+    const unsigned mine = route_of(blockIdx.y * 64 + (wave & 15) * 4 + lane / 8, token);
+    const bool filled = mine != missing;
+    const Q8Block* const source = activations + size_t(filled ? (p.per_route ? mine : token) : 0) * (p.cols / 32);
+    weights += size_t(expert) * p.rows * (p.cols / 32) * 18;
+    if (p.blocked) {
+        switch (active) {
+            case 1: q4_panel<1, true>(weights, source, filled, routes, valid, output, p, x, in); break;
+            case 2: q4_panel<2, true>(weights, source, filled, routes, valid, output, p, x, in); break;
+            case 3: q4_panel<3, true>(weights, source, filled, routes, valid, output, p, x, in); break;
+            default: q4_panel<4, true>(weights, source, filled, routes, valid, output, p, x, in);
+        }
+    } else {
+        switch (active) {
+            case 1: q4_panel<1, false>(weights, source, filled, routes, valid, output, p, x, in); break;
+            case 2: q4_panel<2, false>(weights, source, filled, routes, valid, output, p, x, in); break;
+            case 3: q4_panel<3, false>(weights, source, filled, routes, valid, output, p, x, in); break;
+            default: q4_panel<4, false>(weights, source, filled, routes, valid, output, p, x, in);
+        }
+    }
+}
+
 struct Embed { unsigned hidden, type; };
 extern "C" __global__ void inkling_embed(
         const unsigned char* embeddings, const unsigned* ids, float* out, Embed p) {
