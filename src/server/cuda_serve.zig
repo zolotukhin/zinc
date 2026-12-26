@@ -95,13 +95,44 @@ pub const Forward = union(enum) {
         };
     }
 
-    /// Have memory for the K/V of a prompt of `tokens` tokens and the start of
-    /// its reply. Only a one-slot Qwen4 cache takes it as conversations grow
+    /// Have memory for the K/V of the prompt `tokens` and the start of its
+    /// reply. Only Qwen4's cache takes it as conversations grow
     /// (ForwardCuda.holdPrompt).
-    fn holdPrompt(self: Forward, tokens: usize) !void {
+    fn holdPrompt(self: Forward, slot: u32, tokens: []const u32) !void {
         switch (self) {
             .gemma, .inkling, .glimmer => {},
-            .qwen => |q| try q.holdPrompt(tokens),
+            .qwen => |q| try q.holdPrompt(slot, tokens),
+        }
+    }
+
+    /// Have memory for the first `end` positions of `slot`, which decodes, or
+    /// say whether it is there. Between passes: Qwen4's slots may share theirs,
+    /// and then another's rows move.
+    fn holdSlot(self: Forward, slot: u32, end: u32) !void {
+        switch (self) {
+            .gemma, .inkling, .glimmer => {},
+            .qwen => |q| try q.holdSlot(slot, end),
+        }
+    }
+    fn slotHasRows(self: Forward, slot: u32, end: usize) bool {
+        return switch (self) {
+            .gemma, .inkling, .glimmer => true,
+            .qwen => |q| q.slotHasRows(slot, @intCast(end)),
+        };
+    }
+
+    /// A request takes `slot`, or ended there: only a conversation that waits
+    /// for its next turn gives up memory for others.
+    fn enterSlot(self: Forward, slot: u32) void {
+        switch (self) {
+            .gemma, .inkling, .glimmer => {},
+            .qwen => |q| q.enterSlot(slot),
+        }
+    }
+    fn leaveSlot(self: Forward, slot: u32) void {
+        switch (self) {
+            .gemma, .inkling, .glimmer => {},
+            .qwen => |q| q.leaveSlot(slot),
         }
     }
 
@@ -683,6 +714,7 @@ pub const ServeEngine = struct {
         self.mutex.unlock();
         self.cond.broadcast();
         self.choice.leave(slot_id);
+        self.fwd.leaveSlot(slot_id);
         self.sched.release(slot_id); // worker-only; frees the slot for a waiter
     }
 
@@ -712,6 +744,7 @@ pub const ServeEngine = struct {
         self.mutex.unlock();
         self.cond.broadcast();
         self.choice.leave(slot_id);
+        self.fwd.leaveSlot(slot_id);
         self.sched.release(slot_id);
     }
 
@@ -834,6 +867,8 @@ pub const ServeEngine = struct {
                     .max_tokens = req.params.max_tokens,
                     .cancelled = if (e.registry.get(req.id)) |chan| chan.cancelled else true,
                     .samples = e.samplers.samples(slot),
+                    // The pass in flight has the token before the next one's.
+                    .room = e.fwd.slotHasRows(slot, req.prompt_tokens.len + req.generated_tokens.items.len + 1),
                 };
             }
             return slot_pipeline.runAheadAllowed(rows[0..slots.len], e.sched.pending.items.len != 0 and e.sched.hasFreeSlot());
@@ -1195,6 +1230,7 @@ pub const ServeEngine = struct {
             // the slot that spares the most reading.
             while (self.sched.admitNextRanked(SlotRanker{ .fwd = fwd, .choice = &self.choice }) catch null) |slot| {
                 self.choice.take(slot, fwd.slotFit(slot, self.sched.slots[slot].?.prompt_tokens));
+                fwd.enterSlot(slot);
             }
             self.mutex.unlock();
 
@@ -1217,7 +1253,7 @@ pub const ServeEngine = struct {
                 defer fwd.watchPrompt(null);
                 // Before any of the prompt runs: without this memory no
                 // fallback below could finish it either.
-                fwd.holdPrompt(np) catch |err| {
+                fwd.holdPrompt(slot_id, req.prompt_tokens) catch |err| {
                     log.err("request {d} refused, {d} prompt tokens: {s}", .{ req.id, np, @errorName(err) });
                     self.failSlotWith(slot_id, err);
                     continue;
@@ -1343,8 +1379,15 @@ pub const ServeEngine = struct {
                     continue;
                 }
                 const gen_n = req.generated_tokens.items.len;
+                const pos: u32 = @intCast(req.prompt_tokens.len + gen_n - 1);
+                // Here rather than in a pass, which would fail for all of them.
+                fwd.holdSlot(slot_id, pos + 1 + rows_ahead) catch |err| {
+                    log.err("request {d} ended after {d} tokens of context: {s}", .{ req.id, pos + 1, @errorName(err) });
+                    self.failSlotWith(slot_id, err);
+                    continue;
+                };
                 tks[ndec] = req.generated_tokens.items[gen_n - 1];
-                pss[ndec] = @intCast(req.prompt_tokens.len + gen_n - 1);
+                pss[ndec] = pos;
                 sls[ndec] = slot_id;
                 dec_buf[ndec] = slot_id;
                 ndec += 1;
@@ -1396,6 +1439,10 @@ pub const ServeEngine = struct {
         log.info("CUDA serve worker exited", .{});
     }
 };
+
+/// Positions past its next token that a request has memory for when it goes
+/// into a pass: more than any drafting cycle writes.
+const rows_ahead: u32 = 256;
 
 /// Upper bound on concurrent slots the worker's stack buffers can hold. The
 /// scheduler enforces the real limit (`max_parallel`); this just sizes the

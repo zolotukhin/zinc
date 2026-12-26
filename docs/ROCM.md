@@ -359,12 +359,14 @@ builds after 0.5.1, the block drafter (below) as `dflash.gguf`. The download is
   How it works is in the
   [decode notes](ROCM_QWEN4_DECODE_NOTES.md#the-block-drafter).
 - **Serving.** Qwen4 serves one request at a time unless `--parallel N`
-  asks for 2 to 8 slots. These share 262,144 tokens of Q8 cache: each slot
-  gets the share rounded down to 4,096, which is 131,072 tokens at N = 2,
-  65,536 at 4 and 32,768 at 8.
-  `ZINC_KV_CACHE=f32` gives them the F32 cache instead, which holds
-  98,304 tokens in all: 49,152 at N = 2, 24,576 at 4 and 12,288 at 8. `-c` sets a smaller context per slot; a larger one is
-  refused with the largest that fits. The slots decode together in one
+  asks for 2 to 8 slots. Each slot takes conversations of up to 262,144
+  tokens, or what `-c` says, up to 1,048,576. The slots share GPU memory for
+  262,144 tokens of Q8 cache, and what their conversations need past that
+  takes [system memory](ROCM_NATIVE_CONTEXT.md#request-slots-that-share-their-memory).
+  In 0.5.1 each slot had a fixed part of the 262,144: 131,072 tokens at N = 2,
+  65,536 at 4 and 32,768 at 8. `ZINC_KV_CACHE=f32` still splits its cache so,
+  98,304 tokens in all: 49,152 at N = 2, 24,576 at 4 and 12,288 at 8. A `-c`
+  that is too large is refused with the largest that fits. The slots decode together in one
   pass, and each request gets the tokens it would get alone at the same
   context and cache format, bit for bit. A request that asks for a
   temperature samples with its own sampler and seed (see Sampling), so a
@@ -396,19 +398,14 @@ builds after 0.5.1, the block drafter (below) as `dflash.gguf`. The download is
   their second turn together, against 33.9 s without the checkpoints
   (`ZINC_PROMPT_CACHE=0`).
   On the R9700 with the drafting sidecar attached, as a managed install has
-  it, 4 and 8 Q8 slots hold 27.9 and 28.4 GiB once loaded, checkpoints
-  included. With every slot nearly full at once (four prompts of 56K to 62K
-  tokens, or eight of 28K to 31K), they reach at most 31.5 GiB of 31.9, as
-  the F16 weight cache fills, and log no allocation outside it and no
-  scratch fallback. On main `be6bea16` (2026-12-18), eight 512-token replies
-  after 68- to 73-token prompts decode at 466.5 tok/s in total, counting the
-  tokens all clients receive per second while every request decodes, and
-  eight 256-token replies after 3,239- to 4,314-token prompts at 444.1. Each
-  request is slower (57.6 tok/s at N = 8), and one request alone drafts
-  (about 184 tok/s greedy on the default server), so one user is better
-  served by one slot. The 0.5.0 documentation's 443.7 tok/s added up the
-  server's per-request decode rates, a different measure; counted at the
-  client, 0.5.0 decodes 379.5.
+  it, 2, 4 and 8 slots hold 27.4, 28.0 and 28.7 GiB once loaded, all the
+  memory they share included. Prompts then fill the F16 weight cache, up to
+  31.6 GiB of 31.9 at most. On 2026-12-26, eight 512-token replies after 57- to
+  61-token prompts decode at 573 tok/s in total, counting the tokens all
+  clients receive per second while every request decodes (0.5.1: 467), four
+  at 472 (346) and two at 352 (226). Each request is slower than one alone, at
+  70 tok/s with eight, and a one-slot server also has the block drafter, so one
+  user is better served by one slot.
   `ZINC_QWEN4_SLOTS=serial` decodes the slots one after another, the
   reference `tools/validate_rocm_qwen4_slots.mjs` checks the pass against.
   Past 2,051 tokens the attention layers switch to QSA sparse attention,

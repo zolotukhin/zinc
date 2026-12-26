@@ -628,6 +628,48 @@ server held 27.8 GiB after loading and peaked at 31.4 GiB. At the default
 393,216 tokens (28.6 and 31.5 GiB) the first four prompts read at 10,387, 9,887,
 9,722 and 9,339 tok/s, so the longer window hardly slows shorter prompts.
 
+### Request slots that share their memory
+
+With `--parallel 2` to `8` each slot used to get a fixed part of 262,144 tokens,
+32,768 of them with eight slots, however long or short the conversations were. Now
+each slot has addresses for a whole context, 262,144 tokens unless `-c` says
+otherwise, and gets memory for it in steps of 16,384 tokens (286 MiB) as its
+conversation grows. All slots together have GPU memory for 262,144 tokens, as
+before. When a conversation needs a step and none is free, in this order:
+
+1. Steps that no conversation uses any more move over from another slot.
+2. A conversation that waits for its next turn gives up K/V rows, the longest
+   unused first: they move to system memory, from the end.
+3. A longer conversation that is being answered gives up some of its rows.
+4. The conversation keeps its own later rows in system memory.
+
+Attention reads the rows in system memory as described above: a prompt's chunks
+copy the blocks they need to the card first (up to 32,768 of them, 144 MiB), and
+decode reads them over the bus. The index keys stay on the card, a quarter of a
+step, because every token reads all of them. When a waiting conversation goes on,
+its rows come back if there is room or if others only wait. The server always
+leaves 4 GiB of the available system memory alone. Before it would go below, it
+gives up the conversation that has waited longest, whose next turn is then read
+anew, and with none left it answers a request that does not fit with a 503.
+
+Moving the K/V of a step takes 10 to 20 ms. One server with `--parallel 4 -c 1048576` on the
+R9700, on 2026-12-26, whose conversations held 1,217,000 tokens in the end, with
+12.4 GiB of them in system memory. Each reply is 160 tokens, greedy:
+
+| Requests                                    | Prompt tokens           | First token after      |
+| ------------------------------------------- | ----------------------- | ---------------------- |
+| Three new conversations at once             | 94,678, 90,912, 371,256 | 9.4 s, 18.4 s, 61.1 s  |
+| Their second turns at once                  | 94,862, 91,096, 371,440 | 0.13 s, 0.22 s, 0.31 s |
+| A fourth conversation, which moves them out | 660,002                 | 79.8 s                 |
+| The first three's third turns at once       | 95,043, 91,277, 371,621 | 0.24 s, 0.43 s, 0.60 s |
+
+Every reply was the one a server with one slot gives. The server held 28.1 GiB
+after loading and peaked at 31.6 GiB.
+
+None of this changes a reply. `tools/validate_rocm_qwen4_slots.mjs` compares every
+row the slots decode with the same request alone, bit for bit; `--device-tokens`
+makes the shared part small, so that rows move all the time.
+
 ### Launches side by side
 
 A GPU launch normally waits for every launch before it. In a prompt chunk's MoE

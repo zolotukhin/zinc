@@ -12,6 +12,7 @@ import {
   paddingTokens,
   parseArgs,
   parseHashes,
+  parseMoves,
   parseReuse,
   prompts,
   slotContext,
@@ -21,9 +22,9 @@ import {
 const line = (pos: number, slot: number, rows: number, token: number, x: string, scores: string) =>
   `info(cuda_fwd): logits hash pos=${pos} slot=${slot} rows=${rows} token=${token} x=${x} scores=${scores}`;
 
-test('slot contexts split the Q8 or F32 budget, rounded down to 4096', () => {
+test('Q8 slots share their memory, and F32 slots split theirs, rounded down to 4096', () => {
   const n = [2, 3, 4, 5, 6, 7, 8];
-  expect(n.map((s) => slotContext(s))).toEqual([131072, 86016, 65536, 49152, 40960, 36864, 32768]);
+  expect(n.map((s) => slotContext(s))).toEqual(n.map(() => 262144));
   expect(n.map((s) => slotContext(s, 'f32'))).toEqual([
     49152, 32768, 24576, 16384, 16384, 12288, 12288,
   ]);
@@ -37,6 +38,9 @@ test('model-loading validator requires explicit inputs and 2 to 8 slots', () => 
   expect(parseArgs([...args, '--kv-cache', 'f32']).kvCache).toBe('f32');
   expect(parseArgs([...args, '--fill', '--slots', '2']).fill).toBe(true);
   expect(parseArgs([...args, '--turns']).turns).toBe(true);
+  expect(parseArgs([...args, '--context', '65536']).context).toBe(65536);
+  expect(parseArgs([...args, '--device-tokens', '32768']).deviceTokens).toBe(32768);
+  expect(() => parseArgs([...args, '--context', '100'])).toThrow();
   expect(() => parseArgs([...args, '--fill', '--turns'])).toThrow();
   expect(parseArgs([...args, '--slots', '2', '--lengths', '1960,70000']).lengths).toEqual([
     1960, 70000,
@@ -199,4 +203,19 @@ test('prompts of given lengths come out near them', () => {
     expect(tokens[i + 1]).toBeLessThanOrEqual(n);
     expect(tokens[i + 1]).toBeGreaterThan(n - paddingTokens);
   }
+});
+
+test('rows the slot pool moved are read from its log lines', () => {
+  const log = [
+    'info(forward): Qwen4: slot 2 has memory for 49152 tokens: the K/V of 32768 tokens moved to system memory, that of 0 back, 0 conversations dropped, in 81.4 ms; the slots use 396 MiB of system memory',
+    'info(forward): Qwen4: slot 0 has memory for 16384 tokens: the K/V of 16384 tokens moved to system memory, that of 16384 back, 1 conversations dropped, in 60.1 ms; the slots use 396 MiB of system memory',
+  ].join('\n');
+  expect(parseMoves(log)).toEqual({
+    holds: 2,
+    to_system: 49152,
+    to_device: 16384,
+    dropped: 1,
+    ms: 141.5,
+  });
+  expect(parseMoves('').holds).toBe(0);
 });

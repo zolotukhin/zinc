@@ -497,7 +497,7 @@ static int flush_translations(void) {
     return 1;
 }
 
-void rocm_unmap_pages(CudaCtx* ctx, CudaBuf* buf, size_t at) {
+void rocm_unmap_pages(CudaCtx* ctx, CudaBuf* buf, size_t at, size_t end) {
     if (!buf || (ctx && !hip_ok(hipSetDevice(ctx->device), "hipSetDevice"))) return;
     direct_idle();
     // As hipFree does, and hipMemUnmap does not.
@@ -505,7 +505,7 @@ void rocm_unmap_pages(CudaCtx* ctx, CudaBuf* buf, size_t at) {
     uint32_t kept = 0;
     for (uint32_t i = 0; i < buf->n_pages; i++) {
         const Pages part = buf->pages[i];
-        if (part.at >= at) {
+        if (part.at >= at && part.at < end) {
             hip_ok(hipMemUnmap((char*)buf->dptr + part.at, part.size), "hipMemUnmap");
             continue;
         }
@@ -611,7 +611,7 @@ void cuda_free_buffer(CudaBuf* buf) {
     if (buf->owns && buf->dptr) hipFree(buf->dptr);
     if (buf->owns_host && buf->host) hipHostFree(buf->host);
     if (buf->reserved) {
-        rocm_unmap_pages(NULL, buf, 0);
+        rocm_unmap_pages(NULL, buf, 0, buf->size);
         hipMemAddressFree(buf->dptr, buf->size);
         free(buf->pages);
     }

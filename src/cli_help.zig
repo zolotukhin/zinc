@@ -57,8 +57,10 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
         \\                           Gemma MoE and Inkling use one slot; Qwen 3.5-3.8 and
         \\                           Gemma 4 31B use one past 131072 tokens unless given more,
         \\                           each then F32;
-        \\                           Qwen4 uses one unless given 2 to 8, which share 262144 Q8 tokens
-        \\                           (98304 with ZINC_KV_CACHE=f32)
+        \\                           Qwen4 uses one unless given 2 to 8, each of 262144 tokens;
+        \\                           they share GPU memory for 262144, and what conversations
+        \\                           need past that takes system memory
+        \\                           (98304 split evenly with ZINC_KV_CACHE=f32)
         \\                           Muse uses one at its long default; with --parallel,
         \\                           2048 per slot unless -c is given
         \\                           Single-slot MTP needs --parallel 1
@@ -212,11 +214,13 @@ test "context and slot defaults match the models each backend runs" {
     try std.testing.expect(contains(rocm, "Gemma 4 31B use one past 131072 tokens unless given more,\n"));
     for ([_][]const u8{ "qwen35-9b-q4k-m", "qwen36-27b-q4k-m", "qwen38-27b-q4k-m" }) |id|
         try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(catalog.find(id).?.*, .rocm));
-    // The help's numbers are the budgets the slots share.
+    // The help's numbers are each slot's context and the budgets they share.
+    try std.testing.expectEqual(@as(u32, 262144), @import("compute/kv_storage.zig").qwen4_shared_slot_context);
     try std.testing.expectEqual(@as(u32, 262144), @import("compute/kv_storage.zig").qwen4_q8_slot_budget);
     try std.testing.expectEqual(@as(u32, 98304), @import("compute/kv_storage.zig").qwen4_f32_slot_budget);
-    try std.testing.expect(contains(rocm, "Qwen4 uses one unless given 2 to 8, which share 262144 Q8 tokens\n"));
-    try std.testing.expect(contains(rocm, "(98304 with ZINC_KV_CACHE=f32)\n"));
+    try std.testing.expect(contains(rocm, "Qwen4 uses one unless given 2 to 8, each of 262144 tokens;\n"));
+    try std.testing.expect(contains(rocm, "they share GPU memory for 262144, and what conversations\n"));
+    try std.testing.expect(contains(rocm, "(98304 split evenly with ZINC_KV_CACHE=f32)\n"));
     try std.testing.expect(!contains(rocm, "0 also uses 2048"));
 
     // CUDA loads neither Qwen4 nor Inkling, so its fixed default holds.
