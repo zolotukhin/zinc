@@ -73,7 +73,21 @@ pub const CatalogEntry = struct {
     /// A NextN/MTP draft block published as its own GGUF. It is installed
     /// beside the model as `mtp.gguf` and attached when the model loads.
     mtp_sidecar: ?DownloadArtifact = null,
+    /// A block drafter published as its own GGUF, installed beside the model as
+    /// `dflash.gguf`. It drafts in place of the MTP block where it can.
+    block_drafter: ?DownloadArtifact = null,
+
+    /// The files installed beside `model.gguf`.
+    pub fn companions(self: *const CatalogEntry) [2]?Companion {
+        return .{
+            if (self.mtp_sidecar) |file| .{ .what = "MTP draft block", .file_name = mtp_sidecar_file_name, .artifact = file } else null,
+            if (self.block_drafter) |file| .{ .what = "Block drafter", .file_name = block_drafter_file_name, .artifact = file } else null,
+        };
+    }
 };
+
+/// A file that is installed beside an entry's `model.gguf`.
+pub const Companion = struct { what: []const u8, file_name: []const u8, artifact: DownloadArtifact };
 
 /// Inkling 2 Mini's ROCm default context, fitted to the card at load
 /// (native_memory_estimate.fitInklingContext). Vulkan keeps
@@ -371,6 +385,12 @@ pub const entries = [_]CatalogEntry{
             .url = "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/mtp-Qwen4-35B-A3B-Q8_0.gguf?download=true",
             .sha256 = "26cf4dec3de9cbca3ed3f5a72278b091f86ab90320d4eaffc2b1557b744f7eb2",
             .size_bytes = 2_006_806_176,
+        },
+        // RadixArk's DFlash2 drafter (Apache 2.0) with its tensors in Q8_0.
+        .block_drafter = .{
+            .url = "https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/resolve/90c21e219ee542ceaf02bb5e55adaf34688e7c56/dflash2-Qwen4-35B-A3B-Q8_0.gguf?download=true",
+            .sha256 = "1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a",
+            .size_bytes = 431_124_512,
         },
     },
     // Community fine-tunes, kept for users who want them. They run on ROCm
@@ -958,7 +978,7 @@ test "16 GB qualification is scoped to ROCm and the tested checkpoints" {
     try std.testing.expect(rocm16GbFileContext(small, small.size_bytes) == null);
 }
 
-test "Qwen4 35B-A3B is a ROCm-qualified split download with an MTP sidecar" {
+test "Qwen4 35B-A3B is a ROCm-qualified split download with an MTP sidecar and a block drafter" {
     const entry = find("qwen4-35b-a3b-q4k-m") orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("qwen4exp", ggufArchForFamily(entry.family).?);
     try std.testing.expect(entry.status == .supported and entry.recommended_for_chat);
@@ -979,7 +999,10 @@ test "Qwen4 35B-A3B is a ROCm-qualified split download with an MTP sidecar" {
     var parts_total: u64 = 0;
     for (entry.split_parts) |part| parts_total += part.size_bytes;
     try std.testing.expect(entry.size_bytes < parts_total and entry.size_bytes > parts_total - entry.split_parts[0].size_bytes);
-    try std.testing.expect(entry.mtp_sidecar != null);
+    const companions = entry.companions();
+    try std.testing.expectEqualStrings(mtp_sidecar_file_name, companions[0].?.file_name);
+    try std.testing.expectEqualStrings(block_drafter_file_name, companions[1].?.file_name);
+    for (companions) |companion| try std.testing.expectEqual(@as(usize, 64), companion.?.artifact.sha256.len);
     // Installed as <id>/model.gguf; a by-path file with the upstream merged name also matches.
     try std.testing.expectEqualStrings(entry.id, findForLoadedModel(null, "/cache/models/qwen4-35b-a3b-q4k-m/model.gguf", "").?.id);
     try std.testing.expectEqualStrings(entry.id, findForLoadedModel(null, "/models/Qwen4-35B-A3B-Q4_K_M.gguf", "").?.id);
@@ -995,7 +1018,7 @@ test "community Qwen4 and Inkling fine-tunes are ROCm-only and not recommended" 
         for ([_]CatalogBackend{ .vulkan, .metal, .cuda }) |backend|
             try std.testing.expect(!supportsBackend(entry.*, backend));
         try std.testing.expect(fitState(entry.*, 34_208_743_424) == .fits);
-        try std.testing.expect(entry.mtp_sidecar == null);
+        for (entry.companions()) |companion| try std.testing.expect(companion == null);
     }
     // The Q4_0 Inkling stays qualified on Vulkan.
     try std.testing.expect(supportsBackend(find("inkling-2-mini-q4-0").?.*, .vulkan));
