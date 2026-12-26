@@ -143,6 +143,13 @@ request's last token included. A cycle of draft and pass takes 27 ms with 16 row
 and 31 with 64; how many it gets is chosen from the drafts' chances and the times
 measured so far.
 
+Where the end of a text, eight tokens or more, occurred in it before, the text often
+goes on as it did then: a file that is being edited, a function that is called again.
+With one or two requests at work, such a cycle needs no drafter. The model checks up to
+63 tokens copied from the earlier place, in the time of a tree of 15. After a copy that
+broke off early, the next one needs a longer match. With more requests, trees make
+better use of the rows.
+
 A reply is what the model would have written without drafts, token for token, at
 any temperature: a draft counts only if it is the token that the sampler draws at
 its position.
@@ -154,6 +161,7 @@ its position.
 | `ZINC_GLIMMER_PACKED=1` | Use this engine for Muse Glimmer 1.5                                     |
 | `ZINC_DFLASH=FILE`      | The drafter's GGUF; `off` for none, also when `dflash.gguf` is installed |
 | `ZINC_MTP=0`            | No drafts                                                                |
+| `ZINC_MTP_LOOKUP=0`     | No copies of earlier text as drafts                                      |
 | `ZINC_PROMPT_CACHE=0`   | Read every prompt in full                                                |
 | `ZINC_MTP_ADAPT_LOG=1`  | Print each cycle's requests, drafts, accepted drafts and times           |
 
@@ -211,7 +219,8 @@ the card's last-level cache.
 **Trees.** The keys and values of a tree's rows stay in records of their own. The
 next pass first copies those of the accepted rows into the caches, and gives the
 drafter what it needs of them: the hidden rows that enter layers 2, 14, 26, 38
-and 50.
+and 50. A copy is one line, not a tree. Its rows go straight into the caches, like a
+prompt's, and those after the last right one are written over.
 
 **Slots.** The sliding layers keep the last 4,096 positions in a ring, twice what
 a row sees, so a text can go back a little without a copy.
@@ -222,7 +231,7 @@ prompt can go on, `src/server/slot_choice.zig` which slot it goes to.
 
 `rocm-dbg` compares the engine with itself: prompts in chunks of 1 to 256 tokens,
 beside other texts, trees, a conversation that goes back and forth, and replies
-with drafts, sampled and greedy. It needs a file of at least 5,000 token ids
+with drafts and copies, sampled and greedy. It needs a file of at least 5,000 token ids
 separated by commas, and every line must end in `0 different`:
 
 ```bash

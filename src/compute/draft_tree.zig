@@ -25,6 +25,11 @@ pub const Proposal = extern struct {
 /// text's last token. `chance`: how likely the text takes the path to it.
 pub const Node = struct { token: u32, parent: ?u32, depth: u32, chance: f32, candidate: u8 };
 
+/// Drafts taken from an earlier part of the text itself: a tree that is one
+/// path. `chance`: how likely the next of them is right, those before it
+/// included. `next`: how likely each one after that, if the one before it is.
+pub const Copy = struct { tokens: []const u32, chance: f32, next: f32 };
+
 /// A drafter is surer than its hits justify; its scores are scaled down by this.
 const sharpness = 0.65;
 
@@ -41,10 +46,20 @@ pub const Tree = struct {
     n_open: u32 = 0,
     /// The entry of the likeliest draft not taken.
     best: u32 = 0,
+    /// Where the drafts come from instead, if they are a copy.
+    copy: ?Copy = null,
+
+    /// @param copy Its tokens must outlive the tree.
+    pub fn startCopy(self: *Tree, copy: Copy) void {
+        std.debug.assert(copy.tokens.len <= max_nodes);
+        self.copy = copy;
+        self.n = 0;
+    }
 
     /// @param proposal Must outlive the tree.
     pub fn start(self: *Tree, proposal: *const Proposal, depth: u32) void {
         std.debug.assert(depth <= max_depth);
+        self.copy = null;
         self.steps.proposal = proposal;
         self.steps.known = @splat(0);
         self.depth = depth;
@@ -62,10 +77,17 @@ pub const Tree = struct {
 
     /// How likely the text takes the next draft; zero when none is left.
     pub fn chance(self: *const Tree) f32 {
+        if (self.copy) |copy| return if (self.n == copy.tokens.len) 0 else copy.chance;
         return if (self.n_open == 0 or self.n == max_nodes) 0 else self.open[self.best].chance;
     }
 
     pub fn take(self: *Tree) void {
+        if (self.copy) |*copy| {
+            self.room[self.n] = .{ .token = copy.tokens[self.n], .parent = if (self.n == 0) null else self.n - 1, .depth = self.n + 1, .chance = copy.chance, .candidate = 0 };
+            self.n += 1;
+            copy.chance *= copy.next;
+            return;
+        }
         const at = self.open[self.best];
         self.n_open -= 1;
         self.open[self.best] = self.open[self.n_open];
@@ -238,6 +260,47 @@ test "a tree's depth is kept" {
     try std.testing.expectEqual(@as(usize, 0), testGrow(&tree, &p, 0).len);
     // One position has only its candidates.
     try std.testing.expectEqual(@as(usize, candidates), testGrow(&tree, &p, 1).len);
+}
+
+test "a copy is one path, and shares a pass with trees" {
+    var sure = testProposal(9);
+    for (&sure.scores) |*from| for (from) |*row| for (row, 0..) |*score, i| {
+        score.* = if (i == 0) 20 else 0;
+    };
+    var tokens: [40]u32 = undefined;
+    for (&tokens, 0..) |*token, i| token.* = @intCast(7 * i);
+    var trees: [2]Tree = @splat(.{ .steps = .{}, .depth = 0 });
+    // The same tree object goes from drafts to a copy and back.
+    trees[0].start(&sure, max_depth);
+    trees[0].take();
+    trees[0].startCopy(.{ .tokens = &tokens, .chance = 0.9, .next = 0.95 });
+    var last: f32 = 1;
+    while (trees[0].chance() > 0) {
+        try std.testing.expect(trees[0].chance() < last);
+        last = trees[0].chance();
+        trees[0].take();
+    }
+    var at: ?u32 = null;
+    for (tokens, 0..) |token, i| {
+        at = child(trees[0].nodes(), at, token);
+        try std.testing.expectEqual(@as(?u32, @intCast(i)), at);
+        try std.testing.expectEqual(@as(u32, @intCast(i + 1)), trees[0].nodes()[i].depth);
+    }
+    try std.testing.expectEqual(tokens.len, trees[0].nodes().len);
+    // Beside 15 sure drafts it gets the rest of the rows. Alone, a sure one gets all it can use.
+    const size: Size = .{ .ms = .{ 27, 28, 31 } };
+    var take: [2]u32 = undefined;
+    trees[0].startCopy(.{ .tokens = &tokens, .chance = 0.9, .next = 0.95 });
+    trees[1].start(&sure, max_depth);
+    size.choose(&trees, 2, &take);
+    try std.testing.expect(take[0] >= 32 and take[1] >= 15);
+    trees[0].startCopy(.{ .tokens = &tokens, .chance = 0.99, .next = 0.99 });
+    size.choose(trees[0..1], 1, take[0..1]);
+    try std.testing.expectEqual(@as(u32, tokens.len), take[0]);
+    trees[0].start(&sure, 1);
+    try std.testing.expectEqual(@as(u32, 0), trees[0].n);
+    trees[0].take();
+    try std.testing.expectEqual(sure.tokens[0][0], trees[0].nodes()[0].token);
 }
 
 test "a pass's size follows what its drafts promise" {

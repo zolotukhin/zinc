@@ -82,11 +82,16 @@ pub const HeldText = struct {
         if (start.restore) self.rings = self.copy.?;
         // Nothing before position 0 is read, so what the ring holds is no limit.
         if (start.at == 0) self.rings = .{};
-        self.tokens.shrinkRetainingCapacity(@min(self.tokens.items.len, start.at));
-        self.rings.cut(start.at);
-        if (self.copy) |*copy| copy.cut(start.at);
+        self.cut(start.at);
         self.asked = 0;
         self.prompt_end = null;
+    }
+
+    /// The text ends at `at`. What the caches hold beyond is of no text.
+    pub fn cut(self: *HeldText, at: u32) void {
+        self.tokens.shrinkRetainingCapacity(@min(self.tokens.items.len, at));
+        self.rings.cut(at);
+        if (self.copy) |*copy| copy.cut(at);
     }
 
     /// The prompt has run: the text is its `len` tokens.
@@ -119,10 +124,7 @@ pub const HeldText = struct {
     pub fn add(self: *HeldText, allocator: std.mem.Allocator, pos: u32, token: u32, seen: bool) void {
         if (pos != self.tokens.items.len) {
             // Not the next position: what comes after `pos` is of another text.
-            if (pos > self.tokens.items.len) self.tokens.clearRetainingCapacity();
-            self.tokens.shrinkRetainingCapacity(@min(pos, self.tokens.items.len));
-            self.rings.cut(@intCast(self.tokens.items.len));
-            if (self.copy) |*copy| copy.cut(@intCast(self.tokens.items.len));
+            self.cut(if (pos > self.tokens.items.len) 0 else pos);
         }
         self.rings.reach = @max(self.rings.reach, pos + 1);
         if (seen) {
