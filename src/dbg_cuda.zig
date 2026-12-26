@@ -2788,7 +2788,7 @@ fn glimmerMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_path: []
     const Read = struct {
         fn chunk(engine: *forward_glimmer.ForwardGlimmer, text: []const u32, at: usize, n: usize, slot: u32, buf: []Token, out: []Next) !void {
             for (buf[0..n], text[at..][0..n], at..) |*t, id, pos| t.* = .{ .id = id, .pos = @intCast(pos), .slot = slot };
-            try engine.step(buf[0..n], null, out);
+            try engine.step(buf[0..n], out);
         }
     };
     const from: usize = if (long) ids.len - 1024 else 0;
@@ -2840,7 +2840,7 @@ fn glimmerMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_path: []
                 n += 1;
                 d.* += 1;
             };
-            try fwd.step(tokens[0..n], null, got[0..n]);
+            try fwd.step(tokens[0..n], got[0..n]);
             for (tokens[0..n], got[0..n]) |t, next| check.compare("beside other texts", t.pos, alone[t.slot][t.pos], next);
         }
         check.report("beside other texts");
@@ -2866,20 +2866,24 @@ fn glimmerMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_path: []
                 var depth: usize = 1;
                 right[0] = 0;
                 parents[0] = null;
-                tokens[0] = .{ .id = ids[at], .pos = @intCast(at) };
+                tokens[0] = .{ .id = ids[at], .pos = @intCast(at), .place = .root };
                 for (1..rows) |i| {
                     const next_right = i % 4 == 1 and depth < 12;
                     var parent: u32 = if (next_right) right[depth - 1] else random.random().uintLessThan(u32, @intCast(i));
                     while (tokens[parent].pos - at >= 15) parent = parents[parent].?;
                     parents[i] = parent;
-                    tokens[i] = .{ .id = if (next_right) ids[at + depth] else random.random().uintLessThan(u32, 100_000), .pos = tokens[parent].pos + 1 };
+                    tokens[i] = .{
+                        .id = if (next_right) ids[at + depth] else random.random().uintLessThan(u32, 100_000),
+                        .pos = tokens[parent].pos + 1,
+                        .place = .{ .after = parent },
+                    };
                     if (next_right) {
                         right[depth] = @intCast(i);
                         depth += 1;
                     }
                 }
                 const tree = tokens;
-                try fwd.step(tree[0..rows], parents[0..rows], got[0..rows]);
+                try fwd.step(tree[0..rows], got[0..rows]);
                 const found = got;
                 fwd.keep(&tree, right[0..depth]);
                 // The next pass takes the right rows into the cache.
@@ -2891,10 +2895,11 @@ fn glimmerMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_path: []
                     var up: ?u32 = @intCast(i);
                     while (up) |row| : (up = parents[row]) {
                         path[length] = tree[row];
+                        path[length].place = .text;
                         length += 1;
                     }
                     std.mem.reverse(Token, path[0..length]);
-                    try fwd.step(path[0..length], null, got[0..1]);
+                    try fwd.step(path[0..length], got[0..1]);
                     check.compare("in a tree", tree[i].pos, got[0], found[i]);
                 }
                 for (right[0..depth], at..) |row, pos| check.compare("the right path", pos, want[pos], found[row]);
@@ -2934,6 +2939,8 @@ fn glimmerMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_path: []
                 fwd.reuse = false;
                 defer fwd.reuse = true;
                 _ = try fwd.prefillBatchedSlot(ids[0..end], 2);
+                fwd.looks_up = false;
+                defer fwd.looks_up = true;
                 var out: [2]@TypeOf(fwd.*).Cycle = undefined;
                 var texts: [2]@TypeOf(fwd.*).Text = undefined;
                 for (&texts, 1..) |*text, slot| text.* = .{ .slot = @intCast(slot), .seed = seed, .pos = @intCast(end), .budget = 15 };
@@ -2948,7 +2955,7 @@ fn glimmerMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_path: []
             at = 0;
             while (at < turn[1]) : (at += 50) {
                 for (tokens[0..50], at..) |*t, i| t.* = .{ .id = ids[(i * 7) % ids.len], .pos = @intCast(end + i), .slot = 1 };
-                try fwd.step(tokens[0..50], null, got[0..1]);
+                try fwd.step(tokens[0..50], got[0..1]);
             }
         }
         check.report("a conversation");
@@ -2957,7 +2964,8 @@ fn glimmerMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_path: []
 
     // Three replies, each alone and a token a pass, then all in the same passes
     // with drafts (ZINC_DFLASH names the drafter): the likeliest tokens, draws,
-    // and draws with a repetition penalty.
+    // and draws with a repetition penalty. Then again with a first and a last
+    // prompt that start over, so that their replies are copies for a while.
     if (try fwd.mtpPrepare() and !long) {
         const sampling = @import("compute/candidate_sampler.zig");
         const settings = [_]sampling.Params{
@@ -2967,58 +2975,89 @@ fn glimmerMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_path: []
         };
         const Glimmer = @TypeOf(fwd.*);
         const length = 300;
-        var prompts: [settings.len][]const u32 = undefined;
-        var alone: [settings.len][length]u32 = undefined;
-        var samplers: [settings.len]sampling.Sampler = undefined;
-        for (&prompts, &alone, settings, &samplers, 0..) |*prompt, *reply, params, *sampler, i| {
-            prompt.* = ids[i * 700 ..][0 .. 300 - i * 80];
-            sampler.* = try .init(allocator, fwd.d.vocab, params, 17 + i);
-            const slot: u32 = @intCast(i);
-            // The drafter sees the text even when nobody asks it for drafts.
-            _ = fwd.setSlotDrafting(slot, true);
-            try fwd.setSlotSampler(slot, sampler);
-            try fwd.resetSlot(slot);
-            reply[0] = try fwd.prefillBatchedSlot(prompt.*, slot);
-            for (reply[1..], reply[0 .. length - 1], prompt.len..) |*next, id, pos|
-                try fwd.decodeBatch(&.{id}, &.{@intCast(pos)}, &.{slot}, next[0..1]);
-            sampler.deinit(allocator);
-        }
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
         var texts: [settings.len]Glimmer.Text = undefined;
-        for (prompts, settings, &samplers, &texts, 0..) |prompt, params, *sampler, *text, i| {
-            const slot: u32 = @intCast(i);
-            sampler.* = try .init(allocator, fwd.d.vocab, params, 17 + i);
-            _ = fwd.setSlotDrafting(slot, true);
-            try fwd.setSlotSampler(slot, sampler);
-            try fwd.resetSlot(slot);
-            text.* = .{ .slot = slot, .seed = try fwd.prefillBatchedSlot(prompt, slot), .pos = @intCast(prompt.len), .budget = 15 };
+        var samplers: [settings.len]sampling.Sampler = undefined;
+        for ([_]bool{ false, true }) |over| {
+            var prompts: [settings.len][]const u32 = undefined;
+            var alone: [settings.len][length]u32 = undefined;
+            for (&prompts, &alone, settings, &samplers, 0..) |*prompt, *reply, params, *sampler, i| {
+                const part = ids[i * 700 ..][0 .. 300 - i * 80];
+                prompt.* = if (over and i != 1) try std.mem.concat(arena, u32, &.{ part, part[0..60] }) else part;
+                sampler.* = try .init(allocator, fwd.d.vocab, params, 17 + i);
+                const slot: u32 = @intCast(i);
+                // The drafter sees the text even when nobody asks it for drafts.
+                _ = fwd.setSlotDrafting(slot, true);
+                try fwd.setSlotSampler(slot, sampler);
+                try fwd.resetSlot(slot);
+                reply[0] = try fwd.prefillBatchedSlot(prompt.*, slot);
+                for (reply[1..], reply[0 .. length - 1], prompt.len..) |*next, id, pos|
+                    try fwd.decodeBatch(&.{id}, &.{@intCast(pos)}, &.{slot}, next[0..1]);
+                sampler.deinit(allocator);
+            }
+            for (prompts, settings, &samplers, &texts, 0..) |prompt, params, *sampler, *text, i| {
+                const slot: u32 = @intCast(i);
+                sampler.* = try .init(allocator, fwd.d.vocab, params, 17 + i);
+                try fwd.setSlotSampler(slot, sampler);
+                try fwd.resetSlot(slot);
+                text.* = .{ .slot = slot, .seed = try fwd.prefillBatchedSlot(prompt, slot), .pos = @intCast(prompt.len), .budget = fwd.draftLimit() };
+            }
+            var checks: [settings.len]Check = @splat(.{});
+            var done: [settings.len]usize = @splat(1);
+            for (&checks, alone, texts) |*check, reply, text| check.compare("the first token", 0, .{ .token = reply[0], .logit = 0 }, .{ .token = text.seed, .logit = 0 });
+            const before = fwd.mtpPerf();
+            while (std.mem.min(usize, &done) < length) {
+                var active: [settings.len]Glimmer.Text = undefined;
+                var n_active: usize = 0;
+                for (texts, done) |text, n| if (n < length) {
+                    active[n_active] = text;
+                    n_active += 1;
+                };
+                var out: [settings.len]Glimmer.Cycle = undefined;
+                try fwd.cycle(active[0..n_active], std.math.maxInt(u32), out[0..n_active]);
+                for (active[0..n_active], out[0..n_active]) |text, c| {
+                    const i = text.slot;
+                    for ([_][]const u32{ c.drafts[0..c.n_accepted], &.{c.next_token} }) |part| for (part) |id| if (done[i] < length) {
+                        checks[i].compare("a reply with drafts", done[i], .{ .token = alone[i][done[i]], .logit = 0 }, .{ .token = id, .logit = 0 });
+                        done[i] += 1;
+                    };
+                    texts[i].seed = c.next_token;
+                    texts[i].pos += 1 + c.n_accepted;
+                }
+            }
+            const perf = fwd.mtpPerf();
+            for (&checks, [_][]const u8{ "likeliest tokens with drafts", "draws with drafts", "draws with a penalty and drafts" }) |*check, what| check.report(what);
+            std.debug.print("GLIMMER 3 replies of {d} tokens in {d} cycles, {d} of {d} copied tokens right in {d} copies\n", .{
+                length, perf.cycles - before.cycles, perf.lookup_accepted - before.lookup_accepted, perf.lookup_drafted - before.lookup_drafted, perf.lookup_cycles - before.lookup_cycles,
+            });
+            // What the slots hold after drafts, right ones and wrong ones, must do for a next prompt.
+            var check = Check{};
+            for (prompts, &alone, 0..) |prompt, *reply, slot| {
+                const next = try std.mem.concat(arena, u32, &.{ prompt, reply, ids[0..30] });
+                var ends: [2]Next = undefined;
+                for (&ends, [_]bool{ true, false }) |*end, reuse| {
+                    fwd.reuse = reuse;
+                    _ = try fwd.prefillBatchedSlot(next, @intCast(slot));
+                    end.* = fwd.host.next[0];
+                    if (reuse and fwd.last_prefill_cached != prompt.len + length) {
+                        std.debug.print("GLIMMER the prompt after a reply went on at {d}, not {d}\n", .{ fwd.last_prefill_cached, prompt.len + length });
+                        check.different += 1;
+                    }
+                }
+                check.compare("a prompt after a reply", next.len - 1, ends[1], ends[0]);
+                texts[slot].seed = ends[0].token;
+                texts[slot].pos = @intCast(next.len);
+            }
+            fwd.reuse = true;
+            check.report("prompts after replies");
+            if (!over) for (&samplers) |*sampler| sampler.deinit(allocator);
         }
         defer for (&samplers) |*sampler| sampler.deinit(allocator);
-        var checks: [settings.len]Check = @splat(.{});
-        var done: [settings.len]usize = @splat(1);
-        for (&checks, alone, texts) |*check, reply, text| check.compare("the first token", 0, .{ .token = reply[0], .logit = 0 }, .{ .token = text.seed, .logit = 0 });
-        var cycles: usize = 0;
-        while (std.mem.min(usize, &done) < length) : (cycles += 1) {
-            var active: [settings.len]Glimmer.Text = undefined;
-            var n_active: usize = 0;
-            for (texts, done) |text, n| if (n < length) {
-                active[n_active] = text;
-                n_active += 1;
-            };
-            var out: [settings.len]Glimmer.Cycle = undefined;
-            try fwd.cycle(active[0..n_active], std.math.maxInt(u32), out[0..n_active]);
-            for (active[0..n_active], out[0..n_active]) |text, c| {
-                const i = text.slot;
-                for ([_][]const u32{ c.drafts[0..c.n_accepted], &.{c.next_token} }) |part| for (part) |id| if (done[i] < length) {
-                    checks[i].compare("a reply with drafts", done[i], .{ .token = alone[i][done[i]], .logit = 0 }, .{ .token = id, .logit = 0 });
-                    done[i] += 1;
-                };
-                texts[i].seed = c.next_token;
-                texts[i].pos += 1 + c.n_accepted;
-            }
-        }
-        for (&checks, [_][]const u8{ "likeliest tokens with drafts", "draws with drafts", "draws with a penalty and drafts" }) |*check, what| check.report(what);
-        std.debug.print("GLIMMER 3 replies of {d} tokens in {d} cycles\n", .{ length, cycles });
         // The time of drafts for some of the texts, which includes making keys and values of the tokens just taken.
+        fwd.looks_up = false;
+        defer fwd.looks_up = true;
         for (1..settings.len + 1) |n| {
             const before = fwd.mtpPerf();
             for (0..25) |_| {

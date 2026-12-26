@@ -19,6 +19,7 @@ const shim = @import("../cuda/c.zig").shim;
 const plan = @import("glimmer_rows.zig");
 const launch_chain = @import("launch_chain.zig");
 const tree = @import("draft_tree.zig");
+const LongCopies = @import("prompt_lookup.zig").LongCopies;
 const drafting = @import("glimmer_drafter.zig");
 const sampling = @import("candidate_sampler.zig");
 const HeldText = @import("held_text.zig").HeldText;
@@ -326,8 +327,23 @@ pub const ForwardGlimmer = struct {
     tapped: bool = false,
     trees: [drafting.max_texts]tree.Tree = @splat(.{ .steps = .{}, .depth = 0 }),
     proposals: [drafting.max_texts]tree.Proposal = undefined,
+    /// When each slot's text goes on as a copy of an earlier part of itself, and the tokens of the copies in a pass.
+    /// ZINC_MTP_LOOKUP=0: never.
+    repeats: [plan.max_tree]LongCopies = @splat(.{}),
+    repeated: [drafting.max_texts][tree.max_nodes]u32 = undefined,
+    looks_up: bool,
     tree_size: tree.Size = .{ .ms = .{ 28.8, 30, 33 } },
-    perf: struct { cycles: u32 = 0, draft_ms: f64 = 0, target_ms: f64 = 0, restore_ms: f64 = 0, catchup_ms: f64 = 0 } = .{},
+    perf: struct {
+        cycles: u32 = 0,
+        draft_ms: f64 = 0,
+        target_ms: f64 = 0,
+        restore_ms: f64 = 0,
+        catchup_ms: f64 = 0,
+        lookup_cycles: u32 = 0,
+        lookup_drafted: u32 = 0,
+        lookup_accepted: u32 = 0,
+        lookup_vetoed: u32 = 0,
+    } = .{},
     log_cycles: bool = false,
     /// Whether the text in each slot drafts.
     drafting: [plan.max_tree]bool = @splat(false),
@@ -389,6 +405,7 @@ pub const ForwardGlimmer = struct {
             .held = held,
             .copies = copies,
             .reuse = !std.mem.eql(u8, host_io.getenv("ZINC_PROMPT_CACHE") orelse "", "0"),
+            .looks_up = !std.mem.eql(u8, host_io.getenv("ZINC_MTP_LOOKUP") orelse "", "0"),
         };
         errdefer self.releaseBuffers();
         for (&self.layers, 0..) |*layer, i| {
@@ -661,10 +678,10 @@ pub const ForwardGlimmer = struct {
         return command.beginCommand(self.ctx);
     }
 
-    /// Run a pass and give the next tokens of its last `out.len` rows. With
-    /// `parents` the rows are a tree of drafts (glimmer_rows.treeRows), whose
-    /// keys and values stay out of the caches until `keep` says which are right.
-    pub fn step(self: *ForwardGlimmer, tokens: []const Token, parents: ?[]const ?u32, out: []Next) !void {
+    /// Run a pass and give the next tokens of its last `out.len` rows. The keys
+    /// and values of trees' rows stay out of the caches until `keep` says which
+    /// are right. Rows of a text that turn out wrong are cut off (HeldText.cut).
+    pub fn step(self: *ForwardGlimmer, tokens: []const Token, out: []Next) !void {
         const ctx = self.ctx;
         const n: u32 = @intCast(tokens.len);
         if (n == 0 or n > max_rows or out.len > @min(n, max_heads)) return error.InvalidGlimmerPass;
@@ -674,7 +691,7 @@ pub const ForwardGlimmer = struct {
             if (t.id >= self.d.vocab or t.pos >= self.max_ctx or t.slot >= self.slots) return error.InvalidGlimmerToken;
             ids[i] = t.id;
         }
-        if (parents) |p| plan.treeRows(tokens, p, rows[0..n]) else for (tokens, rows[0..n]) |t, *row| row.* = plan.plainRow(t);
+        const trees = plan.planRows(tokens, rows[0..n]);
         // After a pass that failed, no slot's caches are known.
         errdefer {
             for (self.held) |*held| held.forget();
@@ -682,7 +699,7 @@ pub const ForwardGlimmer = struct {
         }
         _ = shim.rocm_direct_launches(ctx, 1);
         buffer.upload(ctx, &self.ids, std.mem.sliceAsBytes(ids[0..n]));
-        const folds = parents == null and n >= self.fold_from;
+        const folds = !trees and n >= self.fold_from;
         var span_count: [2]u32 = undefined;
         for ([_]plan.Kind{ .sliding, .global }, &span_count) |kind, *count| {
             const spans = if (folds) plan.planFolds(kind, rows[0..n], self.span_plan) else plan.planSpans(kind, rows[0..n], self.span_plan);
@@ -690,22 +707,23 @@ pub const ForwardGlimmer = struct {
             buffer.upload(ctx, &self.spans[@backingInt(kind)], std.mem.sliceAsBytes(spans));
         }
         buffer.upload(ctx, &self.row_plan, std.mem.sliceAsBytes(rows[0..n]));
-        if (parents == null) for (tokens) |t| self.beforeWrite(t.slot, t.pos);
+        for (tokens) |t| if (t.place == .text) self.beforeWrite(t.slot, t.pos);
         const settling = self.uploadPending();
-        // Rows that the drafter wants to know of. They are part of their texts
-        // for certain; which of a tree's are, `keep` says.
+        // Rows that the drafter wants to know of: it gets those of texts with
+        // this pass, and those of trees that `keep` chooses with the next.
         var fresh: [max_rows]plan.Kept = undefined;
         var n_fresh: u32 = 0;
+        var tapped = false;
         for (tokens, 0..) |t, i| {
             const wants = self.drafter != null and self.drafting[t.slot] and t.pos >= self.draft_from;
+            tapped = tapped or wants;
+            if (t.place != .text) continue;
             if (wants) {
                 fresh[n_fresh] = .{ .row = @intCast(i), .pos = t.pos, .slot = t.slot };
                 n_fresh += 1;
             }
-            if (parents == null) self.held[t.slot].add(self.allocator, t.pos, t.id, wants);
+            self.held[t.slot].add(self.allocator, t.pos, t.id, wants);
         }
-        const tapped = n_fresh > 0;
-        if (parents != null) n_fresh = 0;
         if (n_fresh > 0) buffer.upload(ctx, &self.fresh, std.mem.sliceAsBytes(fresh[0..n_fresh]));
         var want: u32 = 0;
         for (tokens[n - out.len ..]) |t| if (self.samplerOf(t.slot)) |s| {
@@ -718,7 +736,7 @@ pub const ForwardGlimmer = struct {
         var cmd = try self.beginCommand();
         self.settle(&cmd, settling);
         self.launcher.pass(n);
-        if (parents != null) self.tapped = tapped;
+        if (trees) self.tapped = tapped;
         self.launch(&cmd, .glimmer_embed, .{ n, 1, 1 }, width / 16, &.{ self.embed, &self.ids, &self.hidden }, EmbedPush{ .eps = self.eps });
         for (&self.layers, 0..) |*layer, l| {
             const kind = kindOf(l);
@@ -847,7 +865,7 @@ pub const ForwardGlimmer = struct {
         for (&self.logit_rows, 0..) |*b, i| b.* = try buffer.aliasBuffer(&self.logits, i * bytes, self.d.vocab * @sizeOf(f32));
     }
 
-    /// The right rows of the last tree, from the root down. Their keys and
+    /// The right rows of a tree of the last pass, from the root down. Their keys and
     /// values go to the caches with the next pass.
     pub fn keep(self: *ForwardGlimmer, tokens: []const Token, rows: []const u32) void {
         for (rows, self.pending[self.n_pending..][0..rows.len], self.pending_ids[self.n_pending..][0..rows.len]) |row, *kept, *id| {
@@ -945,12 +963,12 @@ pub const ForwardGlimmer = struct {
     pub fn decodeStep(self: *ForwardGlimmer, id: u32, pos: u32, run_layers: bool) !u32 {
         if (!run_layers) return error.GlimmerRequiresFullStep;
         var out: [1]Next = undefined;
-        try self.step(&.{.{ .id = id, .pos = pos }}, null, &out);
+        try self.step(&.{.{ .id = id, .pos = pos }}, &out);
         return self.nextToken(0, 0);
     }
 
     pub fn prefillStep(self: *ForwardGlimmer, id: u32, pos: u32) !void {
-        try self.step(&.{.{ .id = id, .pos = pos }}, null, &.{});
+        try self.step(&.{.{ .id = id, .pos = pos }}, &.{});
     }
 
     /// One step of several texts: each row's next token.
@@ -959,7 +977,7 @@ pub const ForwardGlimmer = struct {
         var tokens: [max_heads]Token = undefined;
         for (tokens[0..ids.len], ids, positions, slots) |*t, id, pos, slot| t.* = .{ .id = id, .pos = pos, .slot = slot };
         var found: [max_heads]Next = undefined;
-        try self.step(tokens[0..ids.len], null, found[0..ids.len]);
+        try self.step(tokens[0..ids.len], found[0..ids.len]);
         for (out[0..ids.len], slots, 0..) |*id, slot, row| id.* = try self.nextToken(row, slot);
     }
 
@@ -974,6 +992,7 @@ pub const ForwardGlimmer = struct {
         const start: @import("held_text.zig").Start = if (self.reuse) held.startOf(ids) else .{ .at = 0, .restore = false };
         if (start.restore) try self.copyRings(slot, .restore);
         held.begin(start);
+        self.repeats[slot] = .{};
         self.last_prefill_cached = start.at;
         if (start.at > 0) log.info("Reused {d}/{d} prompt tokens{s}", .{ start.at, ids.len, if (start.restore) " (from the copy)" else "" });
         var tokens: [max_rows]Token = undefined;
@@ -986,7 +1005,7 @@ pub const ForwardGlimmer = struct {
             const count = @min(ids.len - at, max_rows);
             for (tokens[0..count], ids[at..][0..count], at..) |*t, id, pos| t.* = .{ .id = id, .pos = @intCast(pos), .slot = slot };
             at += count;
-            try self.step(tokens[0..count], null, if (at == ids.len) &out else out[0..0]);
+            try self.step(tokens[0..count], if (at == ids.len) &out else out[0..0]);
         }
         held.prompted(@intCast(ids.len));
         return self.nextToken(0, slot);
@@ -1039,10 +1058,10 @@ pub const ForwardGlimmer = struct {
     // ---- drafts -------------------------------------------------------------
 
     /// What a text's pass gave: the drafts taken, then the token after them.
-    pub const Cycle = struct { next_token: u32, n_drafted: u32, n_accepted: u32, drafts: [tree.max_depth]u32 };
+    pub const Cycle = struct { next_token: u32, n_drafted: u32, n_accepted: u32, drafts: [tree.max_nodes]u32 };
 
     /// The most tokens a text gets from a cycle.
-    pub const max_cycle_tokens = tree.max_depth + 1;
+    pub const max_cycle_tokens = tree.max_nodes + 1;
 
     /// A text to go on with: its last token, which no pass has had yet, and how
     /// many drafts it may take.
@@ -1072,7 +1091,7 @@ pub const ForwardGlimmer = struct {
 
     pub fn draftLimit(self: *const ForwardGlimmer) u32 {
         _ = self;
-        return tree.max_depth;
+        return tree.max_nodes;
     }
 
     pub fn mtpPrepare(self: *ForwardGlimmer) !bool {
@@ -1120,43 +1139,47 @@ pub const ForwardGlimmer = struct {
     }
 
     /// One pass for all `texts`, each in its own slot. What each goes on with is
-    /// drafted first, where its slot drafts, and the pass checks the likeliest
-    /// drafts of all as trees that hang on the texts' last tokens. Those and the
-    /// drafts that are what the target says are in the texts now, and each
-    /// text's next token is known.
+    /// drafted first, where its slot drafts: copied, if its last tokens occurred
+    /// before, or as a tree that hangs on its last token. The pass checks the
+    /// likeliest drafts of all. The last tokens and the drafts that are what the
+    /// target says are in the texts now, and each text's next token is known.
     pub fn cycle(self: *ForwardGlimmer, texts: []const Text, eos: u32, out: []Cycle) !void {
         if (texts.len == 0 or texts.len > max_heads or out.len != texts.len) return error.InvalidGlimmerPass;
         for (texts) |t| if (t.seed >= self.d.vocab or t.pos >= self.max_ctx or t.slot >= self.slots) return error.InvalidGlimmerToken;
         var timer = try host_io.Timer.start();
+        // The first `copies` of the trees are copies.
         var tree_of: [max_heads]?u32 = @splat(null);
-        const n_trees = try self.draftFor(texts, &tree_of);
+        const copies = self.copyFor(texts, &tree_of);
+        const n_trees = try self.draftFor(texts, copies, &tree_of);
         const draft_ms = @as(f64, @floatFromInt(timer.read())) / 1e6;
         var take: [drafting.max_texts]u32 = undefined;
         self.tree_size.choose(self.trees[0..n_trees], @intCast(texts.len), take[0..n_trees]);
+        // A copy's rows go into the caches at once, as those of a pass without any trees do.
+        const trees = for (take[copies..n_trees]) |count| {
+            if (count > 0) break true;
+        } else false;
 
         var tokens: [plan.max_tree]Token = undefined;
-        var parents: [plan.max_tree]?u32 = undefined;
         var roots: [max_heads]u32 = undefined;
         var n: u32 = 0;
         for (texts, tree_of[0..texts.len], roots[0..texts.len]) |t, which, *root| {
+            const hangs = trees and (which orelse copies) >= copies;
             root.* = n;
-            tokens[n] = .{ .id = t.seed, .pos = t.pos, .slot = t.slot };
-            parents[n] = null;
+            tokens[n] = .{ .id = t.seed, .pos = t.pos, .slot = t.slot, .place = if (hangs) .root else .text };
             n += 1;
             if (which) |w| for (self.trees[w].nodes()[0..take[w]]) |node| {
-                tokens[n] = .{ .id = node.token, .pos = t.pos + node.depth, .slot = t.slot };
-                parents[n] = if (node.parent) |p| root.* + 1 + p else root.*;
+                const parent = if (node.parent) |p| root.* + 1 + p else root.*;
+                tokens[n] = .{ .id = node.token, .pos = t.pos + node.depth, .slot = t.slot, .place = if (hangs) .{ .after = parent } else .text };
                 n += 1;
             };
         }
-        const drafted = n > texts.len;
         var found: [plan.max_tree]Next = undefined;
-        try self.step(tokens[0..n], if (drafted) parents[0..n] else null, found[0..n]);
+        try self.step(tokens[0..n], found[0..n]);
 
         for (texts, tree_of[0..texts.len], roots[0..texts.len], out) |t, which, root, *c| {
             const nodes: []const tree.Node = if (which) |w| self.trees[w].nodes()[0..take[w]] else &.{};
             c.* = .{ .next_token = try self.nextToken(root, t.slot), .n_drafted = @intCast(nodes.len), .n_accepted = 0, .drafts = undefined };
-            var path: [1 + tree.max_depth]u32 = undefined;
+            var path: [1 + tree.max_nodes]u32 = undefined;
             path[0] = root;
             var at: ?u32 = null;
             while (c.next_token != eos) {
@@ -1166,38 +1189,76 @@ pub const ForwardGlimmer = struct {
                 path[c.n_accepted] = root + 1 + at.?;
                 c.next_token = try self.nextToken(path[c.n_accepted], t.slot);
             }
-            if (drafted) self.keep(tokens[0..n], path[0 .. 1 + c.n_accepted]);
+            if (tokens[root].place != .text) {
+                self.keep(tokens[0..n], path[0 .. 1 + c.n_accepted]);
+            } else if (nodes.len > 0) {
+                self.held[t.slot].cut(t.pos + 1 + c.n_accepted);
+                self.repeats[t.slot].learn(c.n_drafted, c.n_accepted);
+                self.perf.lookup_cycles += 1;
+                self.perf.lookup_drafted += c.n_drafted;
+                self.perf.lookup_accepted += c.n_accepted;
+            }
         }
         if (n_trees == 0) return;
         const ms = @as(f64, @floatFromInt(timer.read())) / 1e6;
-        self.tree_size.learn(n, @floatCast(ms));
+        // The times it learns include a draft.
+        if (n_trees > copies) self.tree_size.learn(n, @floatCast(ms));
         self.perf.cycles += 1;
         self.perf.draft_ms += draft_ms;
         self.perf.target_ms += ms - draft_ms;
         if (!self.log_cycles) return;
         var accepted: u32 = 0;
         for (out) |c| accepted += c.n_accepted;
-        log.info("block-draft texts={d} drafts={d} accepted={d} draft_ms={d:.3} ms={d:.3}", .{ texts.len, n - texts.len, accepted, draft_ms, ms });
+        log.info("block-draft texts={d} drafts={d} accepted={d} draft_ms={d:.3} ms={d:.3} copies={d}", .{ texts.len, n - texts.len, accepted, draft_ms, ms, copies });
     }
 
-    /// Draft what follows each of the texts that may, up to as many as the
-    /// drafter takes, and start a tree for each: `tree_of` says which.
-    fn draftFor(self: *ForwardGlimmer, texts: []const Text, tree_of: []?u32) !u32 {
-        const d = if (self.drafter) |*d| d else return 0;
+    /// Start a copy for each of the texts that drafts and whose last tokens
+    /// occurred before: `tree_of` says which.
+    /// @returns How many there are.
+    fn copyFor(self: *ForwardGlimmer, texts: []const Text, tree_of: []?u32) u32 {
+        if (!self.looks_up or texts.len == plan.max_tree) return 0;
+        var n: u32 = 0;
+        for (texts, tree_of[0..texts.len]) |t, *which| {
+            const most = @min(t.budget, tree.max_nodes, self.max_ctx - 1 - t.pos);
+            if (n == self.trees.len or most == 0 or !self.drafting[t.slot]) continue;
+            // The text with what the caches do not have yet: the rows of the last tree and the last token.
+            const text = &self.held[t.slot].tokens;
+            const known = text.items.len;
+            defer text.shrinkRetainingCapacity(known);
+            for (self.pending[0..self.n_pending], self.pending_ids[0..self.n_pending]) |kept, id| {
+                if (kept.slot == t.slot) text.append(self.allocator, id) catch break;
+            }
+            text.append(self.allocator, t.seed) catch continue;
+            if (text.items.len != t.pos + 1) continue;
+            const copied = self.repeated[n][0..most];
+            const chances = self.repeats[t.slot].find(text.items, copied) orelse continue;
+            self.trees[n].startCopy(.{ .tokens = copied, .chance = chances.first, .next = chances.next });
+            which.* = n;
+            n += 1;
+        }
+        return n;
+    }
+
+    /// Draft what follows each of the other texts that may, as long as there
+    /// are trees, and start one for each: `tree_of` says which.
+    /// @param copies The trees that are taken.
+    /// @returns How many are now.
+    fn draftFor(self: *ForwardGlimmer, texts: []const Text, copies: u32, tree_of: []?u32) !u32 {
+        const d = if (self.drafter) |*d| d else return copies;
         // The texts alone may take every row of a pass.
-        if (texts.len == plan.max_tree) return 0;
+        if (texts.len == plan.max_tree) return copies;
         var asked: [drafting.max_texts]drafting.Text = undefined;
         var depth: [drafting.max_texts]u32 = undefined;
         var n: u32 = 0;
         for (texts, tree_of[0..texts.len]) |t, *which| {
             const most = @min(t.budget, tree.max_depth, self.max_ctx - 1 - t.pos);
-            if (n == asked.len or most == 0 or !self.drafting[t.slot]) continue;
+            if (which.* != null or copies + n == self.trees.len or most == 0 or !self.drafting[t.slot]) continue;
             asked[n] = .{ .token = t.seed, .pos = t.pos, .slot = t.slot, .first = undefined };
             depth[n] = most;
-            which.* = n;
+            which.* = copies + n;
             n += 1;
         }
-        if (n == 0) return 0;
+        if (n == 0) return copies;
         errdefer {
             for (self.held) |*held| held.forget();
             self.launcher.restart(self.ctx);
@@ -1214,8 +1275,8 @@ pub const ForwardGlimmer = struct {
         d.draft(&cmd, n);
         try finishCommand(&cmd);
         d.read(self.proposals[0..n]);
-        for (self.trees[0..n], self.proposals[0..n], depth[0..n]) |*t, *proposal, most| t.start(proposal, most);
-        return n;
+        for (self.trees[copies..][0..n], self.proposals[0..n], depth[0..n]) |*t, *proposal, most| t.start(proposal, most);
+        return copies + n;
     }
 
     /// The head's output for the first row that the last pass had a next token
