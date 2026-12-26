@@ -1,6 +1,6 @@
 # Muse Glimmer 1.5 on ROCm: the packed engine
 
-Builds after 0.5.1 run Muse Glimmer 1.5 30B on an engine of its own, written for
+Since 0.6.0, Muse Glimmer 1.5 30B runs on an engine of its own, written for
 the 4-bit weights Meta trained and for Meta's block drafter. On an R9700, one
 request decodes at about 234 tok/s, where ZINC's ordinary engine reaches 34, eight
 at 818 in all instead of 54, and a prompt of 129,000 tokens is read in 51 seconds,

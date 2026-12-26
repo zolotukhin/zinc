@@ -264,7 +264,7 @@ matched at 126 or 127 of 128 positions, the others near-ties.
 `ZINC_F32_ATTN_BLAS=0` keeps the F32 cache's own prompt kernels.
 
 An F32 cache, and a Q8 cache of 131,072 tokens or fewer, split decode attention
-in builds after 0.5.1. Before, one workgroup per head read every key, so a reply
+since 0.6.0. Before, one workgroup per head read every key, so a reply
 slowed down behind a long text. Qwen 3.5 9B on an RX 9070 XT, milliseconds a
 token at `-c 40960` for one request and `-c 18432` for each of several:
 
@@ -358,7 +358,7 @@ Managed `inkling-2-mini-q4-0` and `inkling-2-mini-uncensored-ad-q4k` start at
 Without `-c`, ZINC lowers the default in 4,096-token steps until the weights,
 those buffers and 0.6 GiB for the rest of the engine fit the card with 1 GiB to
 spare. It never goes below 4,096, which is all that plan finds on a 16 GB card.
-Builds after 0.5.1 therefore fit it again once the weights are loaded, in
+0.6.0 therefore fits it again once the weights are loaded, in
 1,024-token steps and with 256 MiB to spare: an RX 9070 XT gets 24,576 tokens,
 or 19,456 with 200 MiB in use by a desktop. With a DSpark drafter it keeps
 4,096. `--check` prints the plan. Prompt chunks wider than 64 tokens take their
@@ -410,7 +410,7 @@ chunks, where builds that kept 64-token chunks there read it at 1,038. It found
 all three passphrases in a prompt of 19,221 tokens.
 
 Every global visit reads all keys before a token, so the rates fall with length.
-Builds after 0.5.1 are faster through four changes, all with the same logits to
+0.6.0 is faster through four changes, all with the same logits to
 the last bit:
 
 - Prompts come in chunks of 1,024 tokens instead of 64.
@@ -680,8 +680,8 @@ at its default, on 2026-12-18. The prompts are read from the start each time:
 | 524,288 |           30.4 GiB | 31.5 GiB |        5.37 s |       13.47 s |        23.50 s |
 
 A larger cache leaves less for the F16 weight cache, hence the slower prompts:
-a weight without a cached F16 copy is converted on every use. Builds after 0.5.1
-convert a block of 32 values at a time instead of one, 1.5 to 2.7 times as fast
+a weight without a cached F16 copy is converted on every use. 0.6.0
+converts a block of 32 values at a time instead of one, 1.5 to 2.7 times as fast
 with the same result (`ZINC_F16_CONVERT_WIDE=0` keeps the old kernels), which
 reads a 16,384-token prompt 0.9% faster with the memory `-c 393216` leaves and
 2.5% faster with what `-c 524288` leaves.

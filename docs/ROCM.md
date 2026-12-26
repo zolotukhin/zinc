@@ -19,19 +19,18 @@ The ROCm archive needs Linux x86_64 with **glibc 2.39+** and **ROCm 10.2.0 or
 newer**: HIP, hipRTC, hipBLAS, HIP headers and rocWMMA headers. Releases are
 qualified on ROCm 10.2.0 with Ubuntu 24.04.
 
-Archives newer than 0.5.1 carry their GPU kernels compiled for RDNA4, so the first
-start takes seconds. 0.5.1 and ordinary source builds compile them at the first
-start of a version, which takes a minute or more, and need the headers for that.
+Since 0.6.0 the archives carry their GPU kernels compiled for RDNA4, so the first
+start takes seconds. Ordinary source builds compile them at the first start of a
+version, which takes a minute or more, and need the headers for that.
 `zinc --check` says which kind a build is. `ZINC_ROCM_COMPILE_KERNELS=1` compiles
 them on your machine all the same, for instance to try the compiler of a newer
 ROCm.
 
-On an older ROCm, builds newer than 0.5.1 stop at start-up and name the version
-they found, `zinc --check` shows it as a failure, and the installer refuses
-before it downloads anything. HIP has its own numbers: ROCm 10.2.0 contains HIP
-7.17. The stable 0.5.1 archive still starts on ROCm 7.2.x with a warning, but the
-hipBLASLt there can return wrong results while a prompt is read, so upgrade ROCm
-for it too.
+On an older ROCm, ZINC stops at start-up and names the version it found,
+`zinc --check` shows it as a failure, and the installer refuses before it downloads
+anything. HIP has its own numbers: ROCm 10.2.0 contains HIP 7.17. Archives up to
+0.5.1 still start on ROCm 7.2.x with a warning, but the hipBLASLt there can return
+wrong results while a prompt is read, so upgrade ROCm for them too.
 
 On Ubuntu 24.04, AMD's ROCm 10.2 apt repository provides everything ZINC needs
 in one per-GPU package. For the R9700 and RX 9070 series (`gfx1201`):
@@ -61,7 +60,7 @@ The release reference is the Radeon AI PRO R9700 (`gfx1201`) with Linux kernel
 7.2.2. That kernel version records the measured machine; it is not a fixed build
 requirement. The running `amdgpu` driver, ROCr runtime and ROCm userspace must
 support the same GPU target. This evidence does not qualify every RDNA4
-card. See the [0.5.1 release results](/zinc/validation/release-candidate-0.5.1.json).
+card. See the [0.6.0 release results](/zinc/validation/release-candidate-0.6.0.json).
 
 ## Select a GPU
 
@@ -90,8 +89,8 @@ Qwen 3.5-3.8, Inkling and Gemma 4 lower theirs to what fits the card
 ([Qwen](ROCM_NATIVE_CONTEXT.md#qwen-35-36-and-38-the-262144-token-default),
 [Inkling](ROCM_NATIVE_CONTEXT.md#inkling-2-mini-the-262144-token-default));
 on a 32 GB card the Gemma 4 26B keeps 262,144 and the 31B 253,952. On a 16 GB
-card that is 24,576 tokens for Inkling and 11,264 for Qwen 3.8 27B in builds
-after 0.5.1, which fit both once more when the weights are loaded.
+card that is 24,576 tokens for Inkling and 11,264 for Qwen 3.8 27B, which are
+fitted once more when the weights are loaded.
 Qwen4 keeps its default on a 32 GB card with nothing else running. When another
 process holds part of the card, it lowers the default to what fits beside its
 weights and logs the size.
@@ -110,10 +109,10 @@ not fit the card, the 31B on a 32 GB card
 Inkling and Gemma 4 26B-A4B use one slot. So does Qwen4 unless `--parallel`
 asks for 2 to 8 ([serving](#qwen4-35b-a3b)), and Qwen 3.5-3.8 and Gemma 4 31B
 past 131,072 tokens, or at its default, unless it asks for more; those slots
-keep F32 K/V at the context that fits beside each other. In builds after 0.5.1,
+keep F32 K/V at the context that fits beside each other. Since 0.6.0,
 Muse Glimmer 1.5 has [an engine of its own](ROCM_GLIMMER.md) with four slots of
 262,144 tokens on a 32 GB card and one on a 16 GB card. On the ordinary engine,
-which 0.5.1 uses, it has one slot; given `--parallel`, each gets 2,048 tokens
+which `ZINC_GLIMMER_PACKED=0` selects, it has one slot; given `--parallel`, each gets 2,048 tokens
 unless `-c` says otherwise.
 Without `--parallel`, Qwen 3.5-3.8 take as many of the default four slots as the
 card holds with room to read prompts, and Gemma 4 the most that fit where four
@@ -153,7 +152,7 @@ after a switch. Check it before configuring a client.
 
 ### Qwen4 on 16 GB
 
-This needs a build newer than 0.5.1. All 10,240 routed experts sit in pinned
+This needs 0.6.0 or newer. All 10,240 routed experts sit in pinned
 system memory, and the card keeps the ones used last, about 6,200 of them after
 loading. An expert that is not on the card is copied over PCIe before its layer
 runs, so replies are the same wherever the experts sit.
@@ -208,7 +207,7 @@ optional NextN draft weights remain in the file mapping.
 
 Qwen 3.8's weights leave about 0.7 GiB of the card. Its default context is what
 fits in that with a Q8 cache: 11,264 tokens beside a text console and 12,288
-without one, against 2,048 up to 0.5.1. It then reads prompts at about 1,150 to
+without one. It then reads prompts at about 1,150 to
 1,200 tok/s and replies at 30. Builds up to 0.5.1 could also fail there with an
 error 500, or read a long prompt at 60 tok/s, because hipBLAS had no room to
 load its kernels.
@@ -220,10 +219,10 @@ processor's own graphics. A larger `-c` is taken as asked. Where the desktop
 then finds the card full, the driver moves the model out for a moment, and a
 reply stalls for about three seconds.
 
-Builds newer than 0.5.1 run Glimmer 1.5 [on an engine of its
+Since 0.6.0, Glimmer 1.5 runs [on an engine of its
 own](ROCM_GLIMMER.md#on-a-16-gb-card), at 160 to 210 tok/s and with 262,144 tokens
 of context. The rest of this section is about the ordinary engine, which writes 34
-tok/s: 0.5.1 uses it, and so does `ZINC_GLIMMER_PACKED=0`.
+tok/s and which `ZINC_GLIMMER_PACKED=0` selects.
 
 With that setting, Glimmer's default on this card is 114,688 tokens. Its global
 layers then keep K/V in 8-bit blocks, which hold that many
@@ -268,9 +267,8 @@ zinc chat --model-id qwen4-35b-a3b-q4k-m --parallel 1
 The upstream Q4_K_M is published as three split parts. `zinc model pull`
 streams them into one `model.gguf`, byte for byte as `llama-gguf-split --merge`
 writes it, and checks the merged file's SHA256. No second copy is staged. It
-also installs the Q8_0 MTP draft block as `mtp.gguf` beside the model and, in
-builds after 0.5.1, the block drafter (below) as `dflash.gguf`. The download is
-34.9 GB, or 35.3 GB with the drafter.
+also installs the Q8_0 MTP draft block as `mtp.gguf` beside the model and, since
+0.6.0, the block drafter (below) as `dflash.gguf`. The download is 35.3 GB in all.
 
 - **Memory.** About 21 GB of weights go to the card, plus 2 GB for the MTP
   block. The 11.5 GB per-layer n-gram table stays in the file mapping and is
@@ -342,7 +340,7 @@ builds after 0.5.1, the block drafter (below) as `dflash.gguf`. The download is
   near-tie differently; `ZINC_MTP_LOOKUP_MAX=7` keeps every verify on
   decode's arithmetic. Prompt lookup drafts text that repeats the prompt or
   the reply (code under edit, quotes) by copying it, 7 tokens a cycle and,
-  in builds after 0.5.1, up to 63 once 21 in a row were right. Before, the
+  since 0.6.0, up to 63 once 21 in a row were right. Before, the
   count grew step by step through 15, 23 and 47, whose verifies take as long
   as one of 63: eight editing tasks decode at 553 tok/s on the R9700 instead
   of 449. `ZINC_MTP=0` turns drafting off;
@@ -358,7 +356,7 @@ builds after 0.5.1, the block drafter (below) as `dflash.gguf`. The download is
   cycle (1 to 7) adapts to the measured cycle times and acceptance;
   `ZINC_MTP_DRAFTS=N` fixes it. From 0.5.1, `ZINC_MTP_ADAPT_LOG=1` prints each
   cycle's count, acceptance and time, and the estimates, to stderr.
-- **Block drafter.** In builds after 0.5.1, `zinc model pull` also installs a
+- **Block drafter.** Since 0.6.0, `zinc model pull` also installs a
   DFlash2 drafter, five small layers that propose seven tokens in one pass. With
   one request slot (or on the command line) it drafts in place of the MTP block.
   For a model that is already installed, pull it again: only the drafter, 431 MB,
@@ -390,9 +388,8 @@ builds after 0.5.1, the block drafter (below) as `dflash.gguf`. The download is
   pass, and each request gets the tokens it would get alone at the same
   context and cache format, bit for bit. A request that asks for a
   temperature samples with its own sampler and seed (see Sampling), so a
-  seeded reply does not depend on which requests share its passes. The
-  slots draft only in builds after 0.5.1, and there only while one to six
-  requests decode. One drafts as it would on a one-slot server. Two to four
+  seeded reply does not depend on which requests share its passes. Since
+  0.6.0 the slots also draft, while one to six requests decode. One drafts as it would on a one-slot server. Two to four
   decode in one pass that holds each one's last token and a draft of the next.
   A pass has at most eight rows, so of five requests the three oldest draft
   and of six the two oldest; until those are done, the others get a token every
@@ -552,7 +549,7 @@ Qwen4 (262,144 before 0.5.1), and at that default each recalled the three
 codes planted in a 387,090-token prompt (R9700, 2026-12-24). In 0.5.1 they read
 prompts more slowly than the main model: that one took them 110 s against 71 s,
 since most of their routed experts are IQ4_XS, Q5_K or Q6_K instead of Q4_K.
-Builds after 0.5.1 have prompt kernels for those formats, and the abliterated
+0.6.0 has prompt kernels for those formats, and the abliterated
 Qwen4 reads it in 75 s, with the same output (`ZINC_MOE_MIXED_DIRECT=0` keeps
 the earlier kernels). Its larger weights still leave less memory for the F16
 weight cache.
@@ -563,7 +560,7 @@ path, so it prefills and decodes more slowly than the Q4_0 Inkling.
 
 ## Browser chat on HIP
 
-The stable 0.5.1 archive serves browser chat at `/` and `/chat`. Start with an
+The stable 0.6.0 archive serves browser chat at `/` and `/chat`. Start with an
 installed model. On the RX 9070 XT or R9700, start with Inkling 2 Mini when
 it appears in your supported model list.
 
@@ -575,7 +572,7 @@ This interface supports installed-model switching and unload/reload when the
 server advertises them. Install weights with the model CLI first. Thinking and
 MTP controls follow the active model's capabilities, and so does sampling.
 Use `--no-browser` over SSH and forward the server port to your computer.
-The [release record](/zinc/validation/release-candidate-0.5.1.json) includes the R9700 browser and API checks.
+The [release record](/zinc/validation/release-candidate-0.6.0.json) includes the R9700 browser and API checks.
 
 The [R9700 browser/API preview check](/zinc/validation/rocm-browser-chat-2026-11-17.json)
 records 64K F32 capacity, a 21,040-token synthetic retrieval and a fresh request
@@ -594,7 +591,7 @@ cover memory, recall, parity and speed on the 32 GB R9700. The Q8 cache
 applies from the first token, so a short prompt at the default context can
 differ slightly from F32 output. An explicit `-c` of 131,072 or less takes the
 F32 cache where that leaves 1 GiB of the card free, and Q8 for one slot where it
-does not. Builds after 0.5.1 also decode up to four times faster behind long
+does not. Since 0.6.0 it also decodes up to four times faster behind long
 prompts in an F32 cache, in another order of additions, so a reply can be worded
 differently than before.
 F32 KV at 64K uses about 8.5 GiB for Qwen 3.8 27B including the NextN

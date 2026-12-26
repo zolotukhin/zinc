@@ -31,7 +31,7 @@ before increasing the window. Over SSH, use `--no-browser` and forward port 9090
 ## Qwen4 35B-A3B on AMD RDNA4
 
 Qwen4 35B-A3B is the main model for HIP on a 32 GB card such as the Radeon AI
-PRO R9700. It runs on the 0.5.1 ROCm archive and on source builds with
+PRO R9700. It runs on the 0.6.0 ROCm archive and on source builds with
 `-Dbackend=rocm`. [Install ZINC](GETTING_STARTED.md#install-zinc).
 
 ```bash
@@ -39,10 +39,10 @@ zinc model pull qwen4-35b-a3b-q4k-m
 zinc chat --model-id qwen4-35b-a3b-q4k-m --parallel 1
 ```
 
-The managed id defaults to a 393,216-token context (262,144 before 0.5.1) and one request slot, and
-drafts with the model's own MTP block. Greedy output is the same with and
-without drafting. With `--parallel 2` to `8`, builds after 0.5.1 also draft
-while up to six requests decode. For an API-only server, use `zinc serve` with the same
+The managed id defaults to a 393,216-token context and one request slot, and
+drafts with the block drafter that the pull installs beside it. Greedy output is
+the same with and without drafting. With `--parallel 2` to `8`, it drafts with
+the model's own MTP block while up to six requests decode. For an API-only server, use `zinc serve` with the same
 arguments. Memory, context and MTP controls are in the
 [HIP guide](ROCM.md#qwen4-35b-a3b).
 
@@ -52,7 +52,7 @@ Inkling is available in stable ZINC for Linux ROCm, the AMD backend. The
 16 GB Radeon RX 9070 XT and 32 GB Radeon AI PRO R9700 both ran the Q4_0 text
 checkpoint at 4,096 tokens. Start with one request slot. Without `--context`,
 ROCm starts it at 262,144 tokens on the R9700 and at what fits beside the weights
-on a smaller card: 24,576 on an RX 9070 XT, or 4,096 up to 0.5.1
+on a smaller card: 24,576 on an RX 9070 XT
 ([measurements](ROCM_NATIVE_CONTEXT.md#inkling-2-mini-the-262144-token-default)).
 
 The final v0.2.0 archives completed chat and processed a 4,064-token prompt on
@@ -281,14 +281,14 @@ removed with `zinc model rm qwen36-35b-a3b-q4k-xl`, which frees 22 GB.
 
 ## Device, context and KV settings
 
-| Setting                              | Use                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `-d <index>`                         | Override Vulkan GPU selection; inspect `vulkaninfo --summary` and `zinc --check`.                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `ROCR_VISIBLE_DEVICES`               | Select visible ROCm devices before launch; native HIP indices differ from Vulkan.                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `CUDA_VISIBLE_DEVICES`               | Select visible CUDA devices before launch.                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `-c <tokens>` / `--context <tokens>` | Explicit context capacity. Vulkan/Metal otherwise auto-size; ROCm/CUDA default to 2,048 per slot, including with `-c 0`, except Qwen4 (393,216, less when another process holds part of the card), Qwen 3.5-3.8 and Inkling 2 Mini (262,144, fitted to the card), Gemma 4 (262,144, fitted to the card: the 26B with F32, the 31B with Q8 where F32 cannot fit, 253,952 on a 32 GB card) and Muse Glimmer 1.5 (262,144 in each of four slots, 131,072 in one up to 0.5.1, 114,688 on a 16 GB card). |
-| `--parallel 1`                       | One request slot. Vulkan/Metal serialize generation; a higher value does not multiply decode throughput. Native backends can batch, subject to model and memory limits.                                                                                                                                                                                                                                                                                                                             |
-| `--port <port>`                      | Explicit port. Plain server mode defaults to 8080; `chat` defaults to 9090.                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Setting                              | Use                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `-d <index>`                         | Override Vulkan GPU selection; inspect `vulkaninfo --summary` and `zinc --check`.                                                                                                                                                                                                                                                                                                                                                                                         |
+| `ROCR_VISIBLE_DEVICES`               | Select visible ROCm devices before launch; native HIP indices differ from Vulkan.                                                                                                                                                                                                                                                                                                                                                                                         |
+| `CUDA_VISIBLE_DEVICES`               | Select visible CUDA devices before launch.                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `-c <tokens>` / `--context <tokens>` | Explicit context capacity. Vulkan/Metal otherwise auto-size; ROCm/CUDA default to 2,048 per slot, including with `-c 0`, except Qwen4 (393,216, less when another process holds part of the card), Qwen 3.5-3.8 and Inkling 2 Mini (262,144, fitted to the card), Gemma 4 (262,144, fitted to the card: the 26B with F32, the 31B with Q8 where F32 cannot fit, 253,952 on a 32 GB card) and Muse Glimmer 1.5 (262,144 in each of four slots, or in one on a 16 GB card). |
+| `--parallel 1`                       | One request slot. Vulkan/Metal serialize generation; a higher value does not multiply decode throughput. Native backends can batch, subject to model and memory limits.                                                                                                                                                                                                                                                                                                   |
+| `--port <port>`                      | Explicit port. Plain server mode defaults to 8080; `chat` defaults to 9090.                                                                                                                                                                                                                                                                                                                                                                                               |
 
 ROCm/CUDA ignore `-d`; confirm the selected native device with `zinc --check`.
 `--kv-quant` is a reserved compatibility option with **no runtime effect**.

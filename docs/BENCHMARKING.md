@@ -17,7 +17,7 @@ The R9700 ROCm rows were measured on December 26, 2026: ZINC `main` at
 `0dc174a1`, Inkling at `1bc3e977`, under ROCm 10.2.0, each model with its
 whole default context (393,216 tokens for Qwen4, 262,144 for the others) and with
 prompt caching off. The host was quiet: its load average before and after the runs
-was at most 1.2 on 16 threads. Each rate is the median of nine requests in three
+was at most 1.3 on 16 threads. Each rate is the median of nine requests in three
 rounds.
 
 - **Drafting changed no text.** With it on, every model wrote byte for byte what it

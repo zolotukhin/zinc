@@ -2,7 +2,7 @@
 
 On ROCm, Gemma 4 31B and Gemma 4 26B-A4B run up to their trained **262,144
 tokens** with `-c`. Muse Glimmer 1.5 30B, trained for 1,048,576 tokens, runs on
-[an engine of its own](ROCM_GLIMMER.md) in builds after 0.5.1, with 262,144 tokens
+[an engine of its own](ROCM_GLIMMER.md) since 0.6.0, with 262,144 tokens
 in each of four slots or all 1,048,576 in one. What this page says of Muse is about
 the ordinary engine, which 0.5.1 and `ZINC_GLIMMER_PACKED=0` use: **131,072** tokens
 by default, or 114,688 on a 16 GB card. More than that has not been measured there.
