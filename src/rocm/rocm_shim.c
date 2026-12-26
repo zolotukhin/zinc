@@ -255,6 +255,17 @@ void rocm_open(CudaCtx* ctx) {
     if (ctx) open_blas(ctx);
 }
 
+// Give back rocBLAS's workspace, 32 MiB at the start. A call that needs more
+// than is left makes it larger again.
+static void shrink_blas_workspace(CudaCtx* ctx) {
+    typedef int (*GetSize)(void*, size_t*);
+    typedef int (*SetSize)(void*, size_t);
+    GetSize get = (GetSize)dlsym(RTLD_DEFAULT, "rocblas_get_device_memory_size");
+    SetSize set = (SetSize)dlsym(RTLD_DEFAULT, "rocblas_set_device_memory_size");
+    size_t bytes = 0;
+    if (ctx->hipblas && get && set && get(ctx->hipblas, &bytes) == 0 && bytes == (size_t)32 << 20) set(ctx->hipblas, (size_t)1 << 20);
+}
+
 void rocm_open_small(CudaCtx* ctx, int blas) {
     if (!ctx || hipSetDevice(ctx->device) != hipSuccess) return;
     if (ctx->hipblas && !blas) {
@@ -279,9 +290,9 @@ void rocm_open_small(CudaCtx* ctx, int blas) {
         if (waits < 50 && hipMalloc(&rest, free_bytes - leave) != hipSuccess) rest = NULL;
     }
     open_stream(ctx);
-    if (blas) open_blas(ctx);
+    if (blas && open_blas(ctx)) shrink_blas_workspace(ctx);
 #ifdef ZINC_ROCM_DIRECT
-    else direct_open(ctx);
+    if (!blas) direct_open(ctx);
 #endif
     if (!rest) return;
     // The driver gets memory back a little after HIP. Weights that need it

@@ -433,9 +433,9 @@ test "the ROCm inventory advertises the tested context and fit independently of 
     const board = DeviceBudget{ .bytes = catalog.rocm_16gb_board_min_bytes, .profile = "amd-rdna4-16gb", .backend = .rocm };
     var inventory = try Inventory.collect(allocator, path, board, false);
     defer inventory.deinit();
-    // The reduced-memory path's tested 2,048 tokens win over Qwen 3.8's
+    // The reduced-memory path's tested 12,288 tokens win over Qwen 3.8's
     // 262,144-token default on a 16 GB board.
-    for ([_][]const u8{ qwen.id, muse.id }, [_]u32{ 2048, 262144 }) |id, context| {
+    for ([_][]const u8{ qwen.id, muse.id }, [_]u32{ 12288, 262144 }) |id, context| {
         const entry = inventory.find(id).?;
         try std.testing.expectEqual(@as(?u32, context), entry.preferred_context_length);
         try std.testing.expect(entry.fits_current_gpu);

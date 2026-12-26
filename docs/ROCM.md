@@ -86,10 +86,12 @@ per slot**, even with `-c 0`. Managed Qwen4 35B-A3B defaults to 393,216 tokens
 Gemma 4 26B-A4B to 262,144 with F32 K/V, 31B to 262,144 with Q8 past 131,072
 tokens where F32 cannot fit, and Muse Glimmer 1.5 30B to 262,144 in each of four
 slots, or in one on a 16 GB card.
-Qwen 3.5-3.8, Inkling and Gemma 4 lower theirs to what fits the card, Inkling to
-no less than 4,096 ([Qwen](ROCM_NATIVE_CONTEXT.md#qwen-35-36-and-38-the-262144-token-default),
+Qwen 3.5-3.8, Inkling and Gemma 4 lower theirs to what fits the card
+([Qwen](ROCM_NATIVE_CONTEXT.md#qwen-35-36-and-38-the-262144-token-default),
 [Inkling](ROCM_NATIVE_CONTEXT.md#inkling-2-mini-the-262144-token-default));
-on a 32 GB card the Gemma 4 26B keeps 262,144 and the 31B 253,952.
+on a 32 GB card the Gemma 4 26B keeps 262,144 and the 31B 253,952. On a 16 GB
+card that is 24,576 tokens for Inkling and 11,264 for Qwen 3.8 27B in builds
+after 0.5.1, which fit both once more when the weights are loaded.
 Qwen4 keeps its default on a 32 GB card with nothing else running. When another
 process holds part of the card, it lowers the default to what fits beside its
 weights and logs the size.
@@ -113,8 +115,9 @@ Muse Glimmer 1.5 has [an engine of its own](ROCM_GLIMMER.md) with four slots of
 262,144 tokens on a 32 GB card and one on a 16 GB card. On the ordinary engine,
 which 0.5.1 uses, it has one slot; given `--parallel`, each gets 2,048 tokens
 unless `-c` says otherwise.
-Without `--parallel`, Qwen 3.5-3.8 and Gemma 4 take the most slots that fit
-where the default four would not allocate.
+Without `--parallel`, Qwen 3.5-3.8 take as many of the default four slots as the
+card holds with room to read prompts, and Gemma 4 the most that fit where four
+would not allocate.
 
 The ROCm server provides CLI and browser chat, HTTP chat and raw completions,
 health, and installed-model switching. Qwen4 requests sample with
@@ -129,13 +132,13 @@ health, and installed-model switching. Qwen4 requests sample with
 
 ZINC runs three models larger than the 16 GB RX 9070 XT on it, with one request
 slot. Leave the context at its default: each managed Q4_K_M checkpoint starts at
-the size tested on that card.
+a size tested on that card.
 
 | Model                    | Default context | What leaves the card                                               |
 | ------------------------ | --------------: | ------------------------------------------------------------------ |
 | `qwen4-35b-a3b-q4k-m`    |         393,216 | Routed experts, except those used last, and both vocabulary tables |
 | `muse-glimmer-30b-q4k-m` |         262,144 | Its input embeddings, and some weights while the text is long      |
-| `qwen38-27b-q4k-m`       |           2,048 | Input embeddings and the draft block                               |
+| `qwen38-27b-q4k-m`       |          11,264 | Input embeddings and the draft block                               |
 
 ```bash
 zinc model list
@@ -201,10 +204,21 @@ sudo lspci -vv -s <root-port> | grep LnkSta:
 Both read input embeddings from the memory-mapped GGUF and keep decoder and
 output weights on the card. Bounded prefill batches keep later chunks at their
 absolute token positions. Qwen 3.8 uses ordinary decoding on this path. Its
-optional NextN draft weights remain in the file mapping. It fills the card to the
-last 50 MiB, so close other programs that use it. Builds up to 0.5.1 could fail
-there with an error 500, or read a long prompt at 60 tok/s instead of 1,000,
-because hipBLAS had no room to load its kernels.
+optional NextN draft weights remain in the file mapping.
+
+Qwen 3.8's weights leave about 0.7 GiB of the card. Its default context is what
+fits in that with a Q8 cache: 11,264 tokens beside a text console and 12,288
+without one, against 2,048 up to 0.5.1. It then reads prompts at about 1,150 to
+1,200 tok/s and replies at 30. Builds up to 0.5.1 could also fail there with an
+error 500, or read a long prompt at 60 tok/s, because hipBLAS had no room to
+load its kernels.
+
+A desktop on the same card takes some of that memory, and the default leaves it
+256 MiB more for its windows. With 200 MiB in use by a desktop, 2,048 tokens
+remain; Inkling keeps about 19,500. Best close it, or connect the screen to the
+processor's own graphics. A larger `-c` is taken as asked. Where the desktop
+then finds the card full, the driver moves the model out for a moment, and a
+reply stalls for about three seconds.
 
 Builds newer than 0.5.1 run Glimmer 1.5 [on an engine of its
 own](ROCM_GLIMMER.md#on-a-16-gb-card), at 160 to 210 tok/s and with 262,144 tokens

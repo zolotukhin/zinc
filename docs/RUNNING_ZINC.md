@@ -51,8 +51,9 @@ arguments. Memory, context and MTP controls are in the
 Inkling is available in stable ZINC for Linux ROCm, the AMD backend. The
 16 GB Radeon RX 9070 XT and 32 GB Radeon AI PRO R9700 both ran the Q4_0 text
 checkpoint at 4,096 tokens. Start with one request slot. Without `--context`,
-ROCm starts it at 262,144 tokens on the R9700 and lowers that to what fits the
-card, so a 16 GB card keeps 4,096 ([measurements](ROCM_NATIVE_CONTEXT.md#inkling-2-mini-the-262144-token-default)).
+ROCm starts it at 262,144 tokens on the R9700 and at what fits beside the weights
+on a smaller card: 24,576 on an RX 9070 XT, or 4,096 up to 0.5.1
+([measurements](ROCM_NATIVE_CONTEXT.md#inkling-2-mini-the-262144-token-default)).
 
 The final v0.2.0 archives completed chat and processed a 4,064-token prompt on
 the R9700 with ROCm and with the legacy Vulkan path. ROCm DSpark kept the same greedy answer and token

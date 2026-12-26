@@ -90,11 +90,12 @@ zinc --model-id inkling-2-mini-q4-0 --context 4096 \
 | 32 GB, such as the R9700      | **Qwen4 35B-A3B** Q4_K_M (34.9 GB download)          | 393,216 tokens | [Memory, context and MTP](docs/ROCM.md#qwen4-35b-a3b)                                     |
 | 16 GB, such as the RX 9070 XT | **Qwen4 35B-A3B**, with 26 GiB of system memory free | 393,216 tokens | [Qwen4 on 16 GB](docs/ROCM.md#qwen4-on-16-gb)                                             |
 | 16 GB                         | Muse Glimmer 1.5 30B, on its packed engine           | 262,144 tokens | [Glimmer on 16 GB](docs/ROCM_GLIMMER.md#on-a-16-gb-card)                                  |
-| 16 GB                         | Inkling 2 Mini Q4_0, all of it on the card           | 4,096 tokens   | [Setup and the optional DSpark drafter](docs/RUNNING_ZINC.md#inkling-2-mini-on-amd-rdna4) |
+| 16 GB                         | Inkling 2 Mini Q4_0, all of it on the card           | 24,576 tokens  | [Setup and the optional DSpark drafter](docs/RUNNING_ZINC.md#inkling-2-mini-on-amd-rdna4) |
 | Any supported card            | Qwen 3.5 9B, a smaller checkpoint                    | 4,096 tokens   | [Memory requirements](https://zolotukhin.ai/zinc/docs/hardware-requirements/)             |
 
-- On 16 GB, Qwen4 and Glimmer 1.5 need a build newer than 0.5.1. Qwen 3.8 27B runs
-  there too, with [2,048 tokens](docs/ROCM.md#larger-models-on-the-rx-9070-xt).
+- On 16 GB, Qwen4, Glimmer 1.5 and Inkling's context need a build newer than
+  0.5.1. Qwen 3.8 27B runs there too, with
+  [11,264 tokens](docs/ROCM.md#larger-models-on-the-rx-9070-xt).
 - Qwen4's download is three upstream parts, merged into one GGUF as they
   arrive, plus its 2 GB MTP block.
 - `zinc model list` browses the catalog. `-m /path/to/model.gguf` loads a file

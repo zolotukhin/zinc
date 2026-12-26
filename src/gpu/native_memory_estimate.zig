@@ -375,7 +375,7 @@ pub fn estimate(config: ModelConfig, weights: u64, context: u32, slots: u32, for
     var scratch_bytes: u64 = if (gemmaLayout(config))
         try gemmaScratchBytes(config, context, gemma_prefill_chunk_min)
     else if (scratchModelled(config))
-        try hybridScratchBytes(config, if (host_embeddings) hybrid_host_embedding_chunk else hybrid_prefill_chunk, !host_embeddings)
+        try hybridScratchBytes(config, if (host_embeddings) hybrid_host_embedding_chunk else hybrid_prefill_chunk, host_embeddings)
     else
         0;
     // A hybrid's NextN drafting state (ForwardCuda.ensureMtpState): every SSM
@@ -404,12 +404,18 @@ pub fn estimateSharedSlots(config: ModelConfig, weights: u64, context: u32, slot
     return e;
 }
 
+/// The scratch of a `T`-token prompt chunk with host-resident input embeddings.
+pub fn hostChunkBytes(c: ModelConfig, T: u64) !u64 {
+    return hybridScratchBytes(c, T, true);
+}
+
 /// The hybrid Qwen forward's largest scratch: one prefill batch of `T` tokens
-/// (ForwardCuda.allocBatch, with `weight_staging` for its F16 weight buffer)
-/// and the larger of its two tiled attention scratches for those rows
-/// (allocF32AttentionScratch, q8BlasAttention, 1,024 keys a tile). Neither
-/// grows with the context.
-fn hybridScratchBytes(c: ModelConfig, T: u64, weight_staging: bool) !u64 {
+/// (ForwardCuda.allocBatch) and the larger of its two tiled attention scratches
+/// for those rows (allocF32AttentionScratch, q8BlasAttention, 1,024 keys a
+/// tile). Neither grows with the context. With `host_embeddings` the batch has
+/// no F16 weight buffer, its blocks share their buffers' memory, and attention
+/// takes only the first scratch.
+fn hybridScratchBytes(c: ModelConfig, T: u64, host_embeddings: bool) !u64 {
     const q_dim: u64 = @as(u64, c.n_heads) * c.head_dim;
     const kv_dim: u64 = @as(u64, c.n_kv_heads) * c.head_dim;
     const conv: u64 = @as(u64, c.ssm_d_inner) + 2 * @as(u64, c.ssm_n_group) * c.ssm_d_state;
@@ -420,13 +426,16 @@ fn hybridScratchBytes(c: ModelConfig, T: u64, weight_staging: bool) !u64 {
     const max_k = @max(@max(n_embd, q_dim), @max(d_inner, n_ff));
     const nu: u64 = @max(1, c.n_experts_used);
     // Per token: hidden, norm, o and ffn_norm; qfull (2x), q, attn_gate and
-    // attn_out; k and v; qkv and conv_out; z, delta_out and ssm_gn; alpha
-    // and beta; gate, up and swiglu.
-    const floats = 4 * n_embd + 5 * q_dim + 2 * kv_dim + 2 * conv + 3 * d_inner + 2 * @as(u64, c.ssm_dt_rank) + 3 * max_ff;
+    // attn_out, k and v; qkv and conv_out, z, delta_out and ssm_gn, alpha and
+    // beta; gate, up and swiglu.
+    const attention = 5 * q_dim + 2 * kv_dim;
+    const ssm = 2 * conv + 3 * d_inner + 2 * @as(u64, c.ssm_dt_rank);
+    const ffn = 3 * max_ff;
+    const floats = 4 * n_embd + if (host_embeddings) @max(attention, @max(ssm, ffn)) else attention + ssm + ffn;
     var bytes = try mul(&.{ T, floats, 4 });
     bytes = try std.math.add(u64, bytes, try mul(&.{ T, max_k, 2 })); // act_f16
     bytes = try std.math.add(u64, bytes, try mul(&.{ T, @max(max_k, nu * n_ff) / 32, 36 }) + wmma_act_q8_slack); // act_q8
-    if (weight_staging) {
+    if (!host_embeddings) {
         const max_w = try mul(&.{ @max(@max(conv, 2 * q_dim), n_ff), @max(n_embd, n_ff) });
         bytes = try std.math.add(u64, bytes, try mul(&.{ max_w, 2 }));
     }
@@ -442,6 +451,7 @@ fn hybridScratchBytes(c: ModelConfig, T: u64, weight_staging: bool) !u64 {
     // F32 cache: F16 queries, F32 accumulator and softmax state, F32 scores
     // and F16 probabilities, F16 key and value tiles per KV head.
     const f32_attention = try std.math.add(u64, try mul(&.{ rows, @as(u64, c.head_dim) * 6 + 8 + keys * 6 }), try mul(&.{ 2, c.n_kv_heads, keys, c.head_dim, 2 }));
+    if (host_embeddings) return std.math.add(u64, bytes, f32_attention);
     // Q8 cache: F32 queries and accumulator, F32 scores, F32 key and value
     // tiles per query head.
     const q8_attention = try std.math.add(u64, try mul(&.{ rows, @as(u64, c.head_dim) * 8 + 8 + keys * 4 }), try mul(&.{ 2, c.n_heads, keys, c.head_dim, 4 }));
@@ -581,6 +591,76 @@ pub fn fitInklingContext(layout: inkling.Layout, weights: u64, ceiling: u32, dev
         context = if (context % fit_granule != 0) context / fit_granule * fit_granule else context - fit_granule;
     }
     return null;
+}
+
+/// Device memory the ROCm forward keeps free beside its prompt scratch while it
+/// fits that: hipBLASLt loads a GEMM's kernels at its first call and needs
+/// memory for them.
+pub const runtime_headroom_bytes: u64 = 64 * 1024 * 1024;
+
+/// What the queues and hipBLAS take of a 16 GB card until a model's weights are
+/// resident (RX 9070 XT, ROCm 10.2), for a plan made before they do. The loader
+/// opens them without a scratch reserve there (rocm_open_small).
+pub const loaded_runtime_bytes: u64 = 152 * 1024 * 1024;
+
+/// Steps of a default context that is fitted to a card with its weights: the
+/// keys of one prompt-attention tile.
+const loaded_fit_granule: u32 = 1024;
+
+const LoadedCard = @import("../cuda/loaded_card.zig").LoadedCard;
+
+/// What a default context leaves for a desktop. It takes more as windows open,
+/// and where it finds none the driver moves the whole model to system memory:
+/// replies stall for seconds.
+fn desktopRoom(card: LoadedCard) u64 {
+    return if (card.hasDesktop()) qwen4_fit_headroom_bytes else 0;
+}
+
+/// The default context of a hybrid whose weights fill the card (RocmWeightPlacement
+/// `host_embeddings`: Qwen 3.8 27B on 16 GB) once they are resident: the most up
+/// to `ceiling` whose state fits beside prompt chunks of half their size and a
+/// desktop's room, and never less than `planned`. Chunks of 112 tokens read 965
+/// tokens/s where 224 read 1,217; the context is worth more.
+pub fn fitLoadedHybridContext(config: ModelConfig, planned: u32, ceiling: u32, kv_raw: ?[]const u8, card: LoadedCard) !u32 {
+    // The scratch, runtime_headroom_bytes, ZINC's kernels and the decode scratch.
+    const fixed = try hybridScratchBytes(config, hybrid_host_embedding_chunk / 2, true) + runtime_headroom_bytes + 34 * 1024 * 1024 + desktopRoom(card);
+    var context = ceiling / loaded_fit_granule * loaded_fit_granule;
+    while (context > planned) : (context -= loaded_fit_granule) {
+        const e = try estimate(config, 0, context, 1, try kv_storage.Format.resolve(kv_raw orelse "q8", true, context), true);
+        if (e.kv_bytes + e.recurrent_bytes + fixed <= card.unused) return context;
+    }
+    return planned;
+}
+
+/// What Inkling's engine allocates once its weights are resident, beside its
+/// caches and prompt partials and with 64-token prompt chunks: 221 MiB on an
+/// RX 9070 XT (ROCm 10.2), rounded up. The HIP runtime has its memory by then.
+const inkling_loaded_bytes: u64 = 240 * 1024 * 1024;
+
+/// The scratch of a wider prompt chunk, for each token past the 64
+/// (forward_inkling.zig Scratch: 34 MiB at 128 tokens, 237 at 512).
+const inkling_chunk_token_bytes: u64 = 544 * 1024;
+
+/// The context fitLoadedInklingContext gives before it narrows prompt chunks.
+const inkling_chunk_context: u32 = 16384;
+
+/// Inkling's default context once its weights are resident, where the plan made
+/// from the card's size alone (fitInklingContext) stays below `ceiling`: the
+/// most that leaves qwen4_fit_headroom_bytes of `unused`, the device memory no
+/// program holds, and never less than `planned`. That is a desktop's room too.
+/// Prompts read twice as fast in chunks of 512 tokens as in chunks of 64, so
+/// those keep room beside a context of inkling_chunk_context tokens; below it
+/// the context comes first.
+pub fn fitLoadedInklingContext(layout: inkling.Layout, planned: u32, ceiling: u32, unused: u64) u32 {
+    var best = planned;
+    for ([_]u64{ 512, 256, 128, 64 }) |chunk| {
+        const fixed = inkling_loaded_bytes + (chunk - 64) * inkling_chunk_token_bytes + qwen4_fit_headroom_bytes;
+        var context = ceiling / loaded_fit_granule * loaded_fit_granule;
+        while (context > best and layout.contextBytes(context) + fixed > unused) context -= loaded_fit_granule;
+        best = @max(best, context);
+        if (best >= inkling_chunk_context) break;
+    }
+    return best;
 }
 
 /// How an explicit Inkling context sits on a card, by the rule the other
@@ -867,9 +947,11 @@ test "hybrid Qwen scratch is one prefill batch and one attention tile set" {
     const mtp_state: u64 = 3 * 48 * (3 * (6144 + 2 * 16 * 128) * 4 + 48 * 128 * 128 * 4) + 64 * 248320 * 4;
     try std.testing.expectEqual(mtp_state, at_256k.scratch_bytes - (try estimate(testHybrid(.b27, 0), 1000, 262144, 1, .q8, false)).scratch_bytes);
     // The reduced-memory placement prefills 224 tokens a batch without F16
-    // weight staging, and keeps the NextN block on the host, so inspection
-    // reports no NextN layer and nothing drafts.
-    try std.testing.expect((try estimate(testHybrid(.b27, 0), 15 * gib, 2048, 1, .f32, true)).scratch_bytes < gib / 4);
+    // weight staging, in buffers that a layer's blocks share, and keeps the
+    // NextN block on the host, so inspection reports no NextN layer and nothing
+    // drafts. The engine allocates these bytes for its batch, and for its
+    // attention tiles these rounded up to pages.
+    try std.testing.expectEqual(@as(u64, 77_344_768 + 45_524_992), (try estimate(testHybrid(.b27, 0), 15 * gib, 2048, 1, .f32, true)).scratch_bytes);
     // Forwards whose scratch is not modelled report none, as before.
     var qwen4 = q38;
     qwen4.architecture = .qwen4;
@@ -1004,6 +1086,30 @@ test "a hybrid takes Q8 at a shorter context where the F32 cache leaves no headr
     try std.testing.expect(fit.context > 2 * (try fitContext(q38, 17_106_775_008, 262144, 1, false, "f32", true, card24)).?.context);
 }
 
+test "the default context of a hybrid that fills its card takes the memory its loaded weights leave" {
+    const q38 = testHybrid(.b27, 0);
+    const mib: u64 = 1024 * 1024;
+    for ([_]struct { unused: u64, others: u64 = 100, context: u32 }{
+        // An RX 9070 XT with a 4K text console, without, and with another program.
+        .{ .unused = 715, .context = 11264 },
+        .{ .unused = 751, .others = 64, .context = 12288 },
+        .{ .unused = 515, .context = 5120 },
+        .{ .unused = 420, .context = 3072 },
+        .{ .unused = 0, .context = 2048 },
+        // A desktop keeps room for its windows.
+        .{ .unused = 715 - 60, .others = 160, .context = 9216 },
+        .{ .unused = 715 - 61, .others = 161, .context = 2048 },
+        .{ .unused = 715 - 350, .others = 450, .context = 2048 },
+        .{ .unused = 715 + 256, .others = 450, .context = 11264 },
+    }) |c| try std.testing.expectEqual(c.context, try fitLoadedHybridContext(q38, 2048, 262144, null, .{ .unused = c.unused * mib, .others = c.others * mib }));
+    // An F32 cache holds less in the same memory, and no context passes the ceiling.
+    try std.testing.expectEqual(@as(u32, 3072), try fitLoadedHybridContext(q38, 2048, 262144, "f32", .{ .unused = 715 * mib }));
+    try std.testing.expectEqual(@as(u32, 8192), try fitLoadedHybridContext(q38, 2048, 8192, null, .{ .unused = 715 * mib }));
+    // The plan before the weights load sees the same memory.
+    const idle = 16204 * mib;
+    try std.testing.expectEqual(@as(u32, 11264), try fitLoadedHybridContext(q38, 2048, 262144, null, .{ .unused = idle - 16_091_095_040 - loaded_runtime_bytes }));
+}
+
 test "context fitting tries the ceiling, then 4,096-token steps, and skips unmodelled forwards" {
     const nine = testHybrid(.b9, 0);
     // A ceiling between steps is tried as is when it fits.
@@ -1093,8 +1199,8 @@ test "a Qwen4 context past the card keeps its first 262,144 tokens' K/V there an
     try std.testing.expectEqual(@as(?Qwen4KvSplit, null), try splitQwen4Context(q4, 1048576, 4 * gib));
 }
 
-test "Inkling's context fits by its caches and prompt partials" {
-    const gib: u64 = 1024 * 1024 * 1024;
+/// The fields of Inkling 2 Mini's layout that size its context.
+fn testInklingLayout() inkling.Layout {
     var layout: inkling.Layout = undefined;
     layout.layers = 24;
     layout.core_start = 6;
@@ -1106,6 +1212,12 @@ test "Inkling's context fits by its caches and prompt partials" {
     layout.window = 1024;
     layout.sliding = @splat(true);
     for ([_]u32{ 5, 11, 17, 23 }) |global| layout.sliding[global] = false;
+    return layout;
+}
+
+test "Inkling's context fits by its caches and prompt partials" {
+    const gib: u64 = 1024 * 1024 * 1024;
+    const layout = testInklingLayout();
     const weights = 13 * gib;
     const full = try inklingEstimate(layout, weights, 262144);
     try std.testing.expectEqual(layout.cacheBytes(262144), full.kv_bytes);
@@ -1124,19 +1236,28 @@ test "Inkling's context fits by its caches and prompt partials" {
     try std.testing.expectEqual(@as(?u32, 4096), try fitInklingContext(layout, q4_0_weights, 262144, 16304 * 1024 * 1024));
 }
 
+test "Inkling's default context takes the memory its loaded weights leave" {
+    const layout = testInklingLayout();
+    const mib: u64 = 1024 * 1024;
+    for ([_]struct { unused: u64, context: u32 }{
+        // An RX 9070 XT without a desktop, and with one of 250 MiB: room for
+        // 512-token chunks beside the context.
+        .{ .unused = 1850, .context = 24576 },
+        .{ .unused = 1600, .context = 18432 },
+        // Below 16,384 tokens the context goes before wider chunks.
+        .{ .unused = 1300, .context = 16384 },
+        .{ .unused = 981, .context = 8192 },
+        // Never below the plan made from the card's size.
+        .{ .unused = 500, .context = 4096 },
+        .{ .unused = 0, .context = 4096 },
+        .{ .unused = 17 * 1024, .context = 262144 },
+    }) |c| try std.testing.expectEqual(c.context, fitLoadedInklingContext(layout, 4096, 262144, c.unused * mib));
+    try std.testing.expectEqual(@as(u32, 12288), fitLoadedInklingContext(layout, 12288, 262144, 981 * mib));
+}
+
 test "an explicit Inkling context is refused only when its weights and caches exceed the card" {
     const gib: u64 = 1024 * 1024 * 1024;
-    var layout: inkling.Layout = undefined;
-    layout.layers = 24;
-    layout.core_start = 6;
-    layout.core_end = 18;
-    layout.passes = 3;
-    layout.heads = 24;
-    layout.kv_heads = 8;
-    layout.head_dim = 128;
-    layout.window = 1024;
-    layout.sliding = @splat(true);
-    for ([_]u32{ 5, 11, 17, 23 }) |global| layout.sliding[global] = false;
+    const layout = testInklingLayout();
     const weights = 13 * gib;
     const full = try inklingEstimate(layout, weights, 262144);
     try std.testing.expectEqual(InklingExplicitFit.fits, try checkInklingContext(layout, weights, 262144, full.estimated_total_bytes + fit_headroom_bytes));

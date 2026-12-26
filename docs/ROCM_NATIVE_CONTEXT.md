@@ -331,9 +331,16 @@ the longest prompt:
 |       131,154 |          3,185 |                   47.6 |
 |       261,947 |          2,411 |                   34.0 |
 
-The 27B models take the
-[reduced-memory placement](ROCM.md#larger-models-on-the-rx-9070-xt) there and
-its tested 2,048 tokens.
+The 27B models take the [reduced-memory
+placement](ROCM.md#larger-models-on-the-rx-9070-xt) there. Their default, up to
+12,288 tokens, is what the weights leave once they are loaded: 11,264 on that
+card. The scratch of a prompt chunk and the caches are cut from a few
+allocations, because ROCm hands out device memory in steps of 2 MiB, and the
+buffers of an attention, delta-net or feed-forward block use the same memory.
+Chunks have 224 tokens, or fewer where less is free. A 10,224-token prompt was
+read at 1,182 tok/s, and the reply after it came at 30 tok/s. Logits behind a
+1,200-token prompt are the same to the last bit at 2,048, 8,192 and 11,264
+tokens.
 
 ## Inkling 2 Mini: the 262,144-token default
 
@@ -350,10 +357,13 @@ Managed `inkling-2-mini-q4-0` and `inkling-2-mini-uncensored-ad-q4k` start at
 
 Without `-c`, ZINC lowers the default in 4,096-token steps until the weights,
 those buffers and 0.6 GiB for the rest of the engine fit the card with 1 GiB to
-spare. It never goes below 4,096, the context tested on 16 GB cards, so a
-16 GB card keeps 4,096. `--check` prints the plan. Prompt chunks wider than 64
-tokens take their scratch, about 0.5 GiB at 1,024 tokens, only from memory
-beyond that plan; see [prompt chunk size](RUNNING_ZINC.md#prompt-chunk-size-on-rocm).
+spare. It never goes below 4,096, which is all that plan finds on a 16 GB card.
+Builds after 0.5.1 therefore fit it again once the weights are loaded, in
+1,024-token steps and with 256 MiB to spare: an RX 9070 XT gets 24,576 tokens,
+or 19,456 with 200 MiB in use by a desktop. With a DSpark drafter it keeps
+4,096. `--check` prints the plan. Prompt chunks wider than 64 tokens take their
+scratch, about 0.5 GiB at 1,024 tokens, only from memory beyond that plan; see
+[prompt chunk size](RUNNING_ZINC.md#prompt-chunk-size-on-rocm).
 
 The allocated context does not slow a short prompt. The same 3,935-token chat
 request and 4,660-token raw completion were measured on the R9700:
@@ -384,6 +394,20 @@ whose engine it kept:
 Rates are tokens per second. The longest prompt began with 7,168 tokens the
 server still had from the one before, so it read 250,539. The server held
 24.7 GiB after loading and as much after that prompt.
+
+On a 16 GB RX 9070 XT at its default of 24,576 tokens, with 512-token chunks and
+15.5 GiB held (2026-12-26, decode over 128 tokens):
+
+| Prompt tokens | Prefill | Decode after it |
+| ------------: | ------: | --------------: |
+|         1,022 |   2,965 |            84.2 |
+|         4,171 |   2,651 |            84.1 |
+|        12,252 |   2,497 |            80.4 |
+|        19,692 |   2,327 |            77.2 |
+
+At `-c 4096` the same card reads a 3,161-token prompt at 2,955 tok/s in 1,024-token
+chunks, where builds that kept 64-token chunks there read it at 1,038. It found
+all three passphrases in a prompt of 19,221 tokens.
 
 Every global visit reads all keys before a token, so the rates fall with length.
 Builds after 0.5.1 are faster through four changes, all with the same logits to

@@ -139,7 +139,9 @@ pub const entries = [_]CatalogEntry{
         .default_context_length = 4096,
         // The model's own window; Q8 KV past 131,072 tokens (kv_storage.f32_max_context).
         .rocm_context_length = 262144,
-        .rocm_16gb_context_length = 2048,
+        // What fits beside the weights of an RX 9070 XT without a desktop; the
+        // server lowers it to the memory it finds (main.zig fitLoadedContext).
+        .rocm_16gb_context_length = 12288,
         .recommended_for_chat = true,
         .thinking_stable = true,
         .status = .supported,
@@ -970,7 +972,7 @@ test "16 GB qualification is scoped to ROCm and the tested checkpoints" {
     const muse = find("muse-glimmer-30b-q4k-m").?.*;
     const small = find("qwen35-9b-q4k-m").?.*;
     const qwen4 = find("qwen4-35b-a3b-q4k-m").?.*;
-    for ([_]CatalogEntry{ qwen, muse, qwen4 }, [_]u32{ 2048, 262144, 393216 }) |entry, context| {
+    for ([_]CatalogEntry{ qwen, muse, qwen4 }, [_]u32{ 12288, 262144, 393216 }) |entry, context| {
         try std.testing.expect(supportsProfileForBackend(entry, "amd-rdna4-16gb", .rocm));
         try std.testing.expect(!supportsProfileForBackend(entry, "amd-rdna4-16gb", .vulkan));
         try std.testing.expectEqual(@as(?u32, context), rocm16GbContext(entry, "amd-rdna4-16gb", .rocm));

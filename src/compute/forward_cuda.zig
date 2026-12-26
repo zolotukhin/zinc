@@ -14,6 +14,7 @@ const std = @import("std");
 const host_io = @import("host_io");
 const build_options = @import("build_options");
 const buffer = @import("../cuda/buffer.zig");
+const cuda_device = @import("../cuda/device.zig");
 const pipeline = @import("../cuda/pipeline.zig");
 const command = @import("../cuda/command.zig");
 const shim = @import("../cuda/c.zig").shim;
@@ -1102,6 +1103,22 @@ const Pipelines = struct {
     f32_blas_qk_softmax_pv: CudaPipeline, // f32_blas_qk_softmax and the tile's P.V GEMM in one kernel
     f32_blas_softmax_qsa: CudaPipeline,
 };
+
+/// What buffers of `sizes`, a struct of byte counts, take of a buffer.Block.
+fn blockBytes(sizes: anytype) usize {
+    var sum: usize = 0;
+    inline for (@typeInfo(@TypeOf(sizes)).@"struct".field_names) |name| sum += buffer.Block.bytes(@field(sizes, name));
+    return sum;
+}
+
+/// Make the buffers of `sizes`, each in the field of `into` with its name: views
+/// into `block` or, without one, allocations of their own.
+fn makeBuffers(ctx: ?*shim.CudaCtx, into: anytype, sizes: anytype, block: ?*buffer.Block) !void {
+    inline for (@typeInfo(@TypeOf(sizes)).@"struct".field_names) |name| {
+        const size: usize = @field(sizes, name);
+        @field(into, name) = if (block) |b| try b.take(size) else try buffer.createBuffer(ctx, size);
+    }
+}
 
 /// Token-major scratch for the batched prefill path (Effort 26 T0). Allocated
 /// lazily by `ensureBatch(T)`; one buffer per [T, dim] activation. Buffers are
@@ -2428,9 +2445,11 @@ const Q8AttentionScratch = struct {
     probabilities: CudaBuffer = std.mem.zeroes(CudaBuffer),
     acc: CudaBuffer = std.mem.zeroes(CudaBuffer),
     state: CudaBuffer = std.mem.zeroes(CudaBuffer),
+    /// The memory of the others, if they are views (allocF32AttentionScratch).
+    memory: CudaBuffer = std.mem.zeroes(CudaBuffer),
 
     fn deinit(self: *Q8AttentionScratch) void {
-        inline for (.{ &self.q, &self.k, &self.v, &self.scores, &self.probabilities, &self.acc, &self.state }) |b| buffer.freeBuffer(b);
+        inline for (.{ &self.q, &self.k, &self.v, &self.scores, &self.probabilities, &self.acc, &self.state, &self.memory }) |b| buffer.freeBuffer(b);
     }
 };
 
@@ -2969,6 +2988,8 @@ pub const ForwardCuda = struct {
     // SSM state per layer (only ssm layers populated)
     ssm_conv_state: []CudaBuffer,
     ssm_state: []CudaBuffer,
+    /// The memory of the caches and states above, where they are views (weightsFillCard).
+    layer_memory: CudaBuffer = std.mem.zeroes(CudaBuffer),
     conv_off: []u32, // per-layer circular conv state offset
     /// Number of the last ssm_prompt_fused launch; 0 before the first.
     ssm_prompt_seq: u32 = 0,
@@ -3097,6 +3118,9 @@ pub const ForwardCuda = struct {
     /// Qwen4's bounded-prefill chunk, fitted once by reserveRuntimeScratch
     /// before the first prefill; 0 until then.
     q4_chunk: u32 = 0,
+    /// The prompt chunk of a model whose embeddings stay in host memory, at
+    /// most rocm_memory_chunk tokens, fitted once by reserveHostScratch.
+    host_chunk: u32 = 0,
     /// Set by a Qwen4 mixer for its next projection only: the batch `act_f16`
     /// already holds that projection's input, so skip the F16 conversion.
     act16_ready: bool = false,
@@ -3885,12 +3909,25 @@ pub const ForwardCuda = struct {
 
         // Per-layer KV / SSM state, sized only for the layer type. We still
         // allocate a tiny stub for the "wrong" type so deinit is uniform.
+        // Detect layer type from tensor presence: attention layers have
+        // attn_q.weight, SSM layers have attn_qkv.weight.
+        for (self.layer_is_attn, 0..) |*attn, li| attn.* = model.getLayer(@intCast(li), "attn_q.weight") != null;
+        // Where the weights fill the card, the caches and states are cut from
+        // one allocation (buffer.Block): 96 MiB less for the 80 of Qwen 3.8 27B
+        // at 4,096 tokens.
+        var block: ?buffer.Block = null;
+        if (self.weightsFillCard()) {
+            var bytes: usize = 0;
+            for (self.layer_is_attn) |attn| bytes += if (attn) 2 * buffer.Block.bytes(kv_bytes) else buffer.Block.bytes(d.conv_state_len * f4) + buffer.Block.bytes(d.ssm_state_len * f4);
+            self.layer_memory = init_guard.createBuffer(bytes) catch |err| {
+                logKvDoesNotFit(kv_format, max_ctx);
+                return err;
+            };
+            block = .{ .memory = self.layer_memory };
+        }
         for (0..state_layers) |li| {
             const L: u32 = @intCast(li);
             self.conv_off[li] = 0;
-            // Detect layer type from tensor presence: attention layers have
-            // attn_q.weight, SSM layers have attn_qkv.weight.
-            self.layer_is_attn[li] = model.getLayer(L, "attn_q.weight") != null;
             if (li < 8 or li >= d.n_layers) log.info("  layer {d}: {s}", .{ li, if (self.layer_is_attn[li]) "attention" else "SSM" });
             if (li == 0 and d.n_experts > 0) {
                 if (model.getLayer(L, "ffn_gate_exps.weight")) |w| log.info("  ffn_gate_exps: type={} dims={any}", .{ w.info.type_, w.info.dims[0..@min(w.info.n_dims, 3)] });
@@ -3900,11 +3937,11 @@ pub const ForwardCuda = struct {
                 if (model.getLayer(L, "ffn_gate_inp.weight")) |w| log.info("  ffn_gate_inp: type={} dims={any}", .{ w.info.type_, w.info.dims[0..@min(w.info.n_dims, 3)] });
             }
             if (self.layer_is_attn[li]) {
-                self.kv_k[li] = paged_rows.createBuffer(&init_guard, model, kv_bytes, kv_device_bytes) catch |err| {
+                self.kv_k[li] = (if (block) |*b| layerView(&init_guard, b, kv_bytes) else paged_rows.createBuffer(&init_guard, model, kv_bytes, kv_device_bytes)) catch |err| {
                     logKvDoesNotFit(kv_format, max_ctx);
                     return err;
                 };
-                self.kv_v[li] = paged_rows.createBuffer(&init_guard, model, kv_bytes, kv_device_bytes) catch |err| {
+                self.kv_v[li] = (if (block) |*b| layerView(&init_guard, b, kv_bytes) else paged_rows.createBuffer(&init_guard, model, kv_bytes, kv_device_bytes)) catch |err| {
                     logKvDoesNotFit(kv_format, max_ctx);
                     return err;
                 };
@@ -3913,8 +3950,8 @@ pub const ForwardCuda = struct {
             } else {
                 self.kv_k[li] = try init_guard.createBuffer(f4);
                 self.kv_v[li] = try init_guard.createBuffer(f4);
-                self.ssm_conv_state[li] = try init_guard.createBuffer(d.conv_state_len * f4);
-                self.ssm_state[li] = try init_guard.createBuffer(d.ssm_state_len * f4);
+                self.ssm_conv_state[li] = try if (block) |*b| layerView(&init_guard, b, d.conv_state_len * f4) else init_guard.createBuffer(d.conv_state_len * f4);
+                self.ssm_state[li] = try if (block) |*b| layerView(&init_guard, b, d.ssm_state_len * f4) else init_guard.createBuffer(d.ssm_state_len * f4);
                 // zero-init the SSM state
                 try zeroBuffer(allocator, ctx, &self.ssm_conv_state[li], d.conv_state_len);
                 try zeroBuffer(allocator, ctx, &self.ssm_state[li], d.ssm_state_len);
@@ -4152,6 +4189,9 @@ pub const ForwardCuda = struct {
             self.attn_split = try init_guard.createBuffer(@as(usize, d.n_head) * attn_max_splits * (d.head_dim + 2) * f4);
         }
 
+        // Before the self-check below, whose memory the driver takes back late.
+        // It holds nothing if it fails.
+        if (self.weightsFillCard()) try self.reserveHostScratch();
         init_guard.commit();
         if (self.q4 != null) self.initHeadCopy();
         if (self.q4) |*state| state.startPrefault(allocator, model);
@@ -4276,7 +4316,7 @@ pub const ForwardCuda = struct {
         const t0 = host_io.milliTimestamp();
         const d = self.d;
         const G = d.n_head / d.n_kv_head;
-        const chunk = @max(1, envU32("ZINC_PREFILL_CHUNK", native_memory_estimate.hybrid_prefill_chunk));
+        const chunk = if (self.host_chunk != 0) self.host_chunk else @max(1, envU32("ZINC_PREFILL_CHUNK", native_memory_estimate.hybrid_prefill_chunk));
         const t_min = @max(envU32("ZINC_F32_ATTN_BLAS_MIN_T", 64), ceilDiv(1024, G));
         if (chunk < t_min) {
             log.info("prefill attention: GEMM + softmax per key tile (the prefill chunk, {d} rows, is below the fused kernel's {d})", .{ chunk, t_min });
@@ -4443,6 +4483,7 @@ pub const ForwardCuda = struct {
         for (self.kv_v) |*b| buffer.freeBuffer(b);
         for (self.ssm_conv_state) |*b| buffer.freeBuffer(b);
         for (self.ssm_state) |*b| buffer.freeBuffer(b);
+        buffer.freeBuffer(&self.layer_memory);
         if (self.decode_batch) |*db| db.free();
         if (self.serve_wcache) |*cache| {
             var it = cache.valueIterator();
@@ -6149,8 +6190,8 @@ pub const ForwardCuda = struct {
         // MTP state (mtpPrepare) after init, so its memory comes first as before.
         try self.reserveRuntimeScratch();
         const requested = @max(@as(u32, 1), envU32("ZINC_PREFILL_CHUNK", if (self.q4 != null) qwen4_prefill_chunk else native_memory_estimate.hybrid_prefill_chunk));
-        const chunk: usize = if (self.model.placement.host_embeddings)
-            try bounded_prefill.fit(self, @min(@as(u32, @intCast(tokens.len)), requested, rocm_memory_chunk), ensureBatch)
+        const chunk: usize = if (self.host_chunk != 0)
+            self.host_chunk
         else if (self.q4 != null)
             // Fitted once, before the first prefill (reserveRuntimeScratch).
             self.q4_chunk
@@ -11426,47 +11467,41 @@ pub const ForwardCuda = struct {
             if (comptime @TypeOf(@field(scratch, name)) == CudaBuffer) buffer.freeBuffer(&@field(scratch, name));
         };
         scratch.t_cap = T;
-        scratch.hidden = try buffer.createBuffer(ctx, T * d.n_embd * f4);
-        scratch.norm = try buffer.createBuffer(ctx, T * d.n_embd * f4);
-        scratch.o = try buffer.createBuffer(ctx, T * d.n_embd * f4);
         scratch.ssm_seen = try buffer.createBuffer(ctx, 32 * @sizeOf(u32));
         buffer.upload(ctx, &scratch.ssm_seen, std.mem.asBytes(&std.mem.zeroes([32]u32)));
-        scratch.ffn_norm = try buffer.createBuffer(ctx, T * d.n_embd * f4);
-        scratch.gate_ff = try buffer.createBuffer(ctx, T * max_ff * f4);
-        scratch.up_ff = try buffer.createBuffer(ctx, T * max_ff * f4);
-        scratch.swiglu_ff = try buffer.createBuffer(ctx, T * max_ff * f4);
-        scratch.act_f16 = try buffer.createBuffer(ctx, T * max_k * @sizeOf(u16));
         if (!self.model.placement.host_embeddings)
             scratch.w_f16 = try buffer.createBuffer(ctx, max_w * @sizeOf(u16));
-        scratch.act_q8 = try buffer.createBuffer(ctx, native_memory_estimate.actQ8Bytes(T, @max(max_k, nu * d.n_ff)));
         scratch.router_logits_e = try buffer.createBuffer(ctx, if (moe) T * d.n_experts * f4 else f4);
         scratch.router_table_e = try buffer.createBuffer(ctx, if (moe) T * 2 * nu * f4 else f4);
-        // Three groups of buffers that live only inside a block: attention's,
-        // the SSM's and the routed experts'. Blocks run one after another, so
-        // beside the expert cache, where memory is short, all three use the
-        // same: 0.38 GiB less at 2,048 tokens.
+        // What a chunk keeps from block to block.
+        const row = T * d.n_embd * f4;
+        const kept = .{ .hidden = row, .norm = row, .o = row, .ffn_norm = row, .act_f16 = T * max_k * @sizeOf(u16), .act_q8 = native_memory_estimate.actQ8Bytes(T, @max(max_k, nu * d.n_ff)) };
+        // Four groups of buffers that live only inside a block: attention's,
+        // the SSM's, the routed experts' and a dense feed-forward's, which is
+        // the shared expert's where there are routed ones. Blocks run one after
+        // another, so where memory is short they use the same: the first three
+        // beside the expert cache, 0.38 GiB less at 2,048 tokens, and all four
+        // in a dense model whose weights fill the card, 62 MiB less at 224.
         const groups = .{
             .{ .qfull = T * 2 * d.q_dim * f4, .q = T * d.q_dim * f4, .attn_gate = T * d.q_dim * f4, .k = T * d.kv_dim * f4, .v = T * d.kv_dim * f4, .attn_out = T * d.q_dim * f4 },
             .{ .qkv = T * d.conv_channels * f4, .conv_out = T * d.conv_channels * f4, .z = T * d.d_inner * f4, .alpha = T * d.dt_rank * f4, .beta = T * d.dt_rank * f4, .delta_out = T * d.d_inner * f4, .ssm_gn = T * d.d_inner * f4 },
             .{ .gate_e = e_gu, .up_e = e_gu, .swiglu_e = e_gu, .down_e = e_dn },
+            .{ .gate_ff = T * max_ff * f4, .up_ff = T * max_ff * f4, .swiglu_ff = T * max_ff * f4 },
         };
-        const share = self.model.expert_pool != null;
-        const page = 4096;
+        const dense = self.weightsFillCard();
+        const shared: usize = if (dense) 4 else if (self.model.expert_pool != null) 3 else 0;
         var most: usize = 0;
-        inline for (groups) |group| {
-            var size: usize = 0;
-            inline for (@typeInfo(@TypeOf(group)).@"struct".field_names) |name| size += std.mem.alignForward(usize, @field(group, name), page);
-            most = @max(most, size);
+        inline for (groups, 0..) |group, i| {
+            if (i < shared) most = @max(most, blockBytes(group));
         }
-        if (share) scratch.blocks = try buffer.createBuffer(ctx, most);
-        inline for (groups) |group| {
-            var at: usize = 0;
-            inline for (@typeInfo(@TypeOf(group)).@"struct".field_names) |name| {
-                const size: usize = @field(group, name);
-                @field(scratch, name) = if (share) try buffer.aliasBuffer(&scratch.blocks, at, size) else try buffer.createBuffer(ctx, size);
-                at += std.mem.alignForward(usize, size, page);
-            }
+        if (shared > 0) scratch.blocks = try buffer.createBuffer(ctx, most + if (dense) blockBytes(kept) else 0);
+        var block = buffer.Block{ .memory = scratch.blocks };
+        inline for (groups, 0..) |group, i| {
+            block.used = 0;
+            try makeBuffers(ctx, &scratch, group, if (i < shared) &block else null);
         }
+        block.used = most;
+        try makeBuffers(ctx, &scratch, kept, if (dense) &block else null);
         scratch.gate_scalar_e = try buffer.createBuffer(ctx, if (moe) T * f4 else f4);
         scratch.padded_order = try buffer.createBuffer(ctx, if (moe) @max(@as(u32, 1), T * nu + 64 * d.n_experts) * @sizeOf(u32) else f4);
         scratch.tile_expert = try buffer.createBuffer(ctx, if (moe) @max(@as(u32, 1), (T * nu >> 4) + d.n_experts + 2) * @sizeOf(u32) else f4);
@@ -12503,13 +12538,13 @@ pub const ForwardCuda = struct {
         var scratch = Q8AttentionScratch{ .capacity = T };
         errdefer scratch.deinit();
         const rows = @as(usize, d.n_head) * T;
-        scratch.q = try buffer.createBuffer(self.ctx, rows * d.head_dim * 2);
-        scratch.acc = try buffer.createBuffer(self.ctx, rows * d.head_dim * 4);
-        scratch.state = try buffer.createBuffer(self.ctx, rows * 2 * 4);
-        scratch.scores = try buffer.createBuffer(self.ctx, rows * max_keys * 4);
-        scratch.probabilities = try buffer.createBuffer(self.ctx, rows * max_keys * 2);
-        scratch.k = try buffer.createBuffer(self.ctx, @as(usize, d.n_kv_head) * max_keys * d.head_dim * 2);
-        scratch.v = try buffer.createBuffer(self.ctx, @as(usize, d.n_kv_head) * max_keys * d.head_dim * 2);
+        const kv = @as(usize, d.n_kv_head) * max_keys * d.head_dim * 2;
+        const sizes = .{ .q = rows * d.head_dim * 2, .acc = rows * d.head_dim * 4, .state = rows * 2 * 4, .scores = rows * max_keys * 4, .probabilities = rows * max_keys * 2, .k = kv, .v = kv };
+        if (self.weightsFillCard()) {
+            scratch.memory = try buffer.createBuffer(self.ctx, blockBytes(sizes));
+            var block = buffer.Block{ .memory = scratch.memory };
+            try makeBuffers(self.ctx, &scratch, sizes, &block);
+        } else try makeBuffers(self.ctx, &scratch, sizes, null);
         return scratch;
     }
 
@@ -14352,6 +14387,48 @@ pub const ForwardCuda = struct {
         return true;
     }
 
+    /// Whether this is the reduced-memory placement of a dense hybrid, which a
+    /// card gets that its weights nearly fill (RocmWeightPlacement.choose):
+    /// Qwen 3.8 27B on 16 GB.
+    fn weightsFillCard(self: *const ForwardCuda) bool {
+        return self.q4 == null and self.model.placement.host_embeddings;
+    }
+
+    /// Fit `host_chunk`: the batch and attention scratch of a prompt chunk,
+    /// halved until runtime_headroom is left beside them (see
+    /// reserveRuntimeScratch). These weights fill the card: without that rest
+    /// hipBLASLt cannot load its kernels, and a prompt that had memory for its
+    /// scratch alone read 31 tokens/s where it now reads 1,217 (Qwen 3.8 27B at
+    /// 8,192 tokens on an RX 9070 XT). An allocation that finds no memory pushes
+    /// a desktop's out of the card, so beside one the chunk starts from what is
+    /// unused.
+    fn reserveHostScratch(self: *ForwardCuda) !void {
+        var guard: ?CudaBuffer = buffer.createBuffer(self.ctx, runtime_headroom) catch null;
+        defer if (guard) |*g| buffer.freeBuffer(g);
+        const card = cuda_device.loadedCardOf(self.ctx);
+        var most = self.hostChunkLimit();
+        if (card.hasDesktop()) while (most > 1 and try native_memory_estimate.hostChunkBytes(self.model.config, most) > card.unused) {
+            most /= 2;
+        };
+        self.host_chunk = bounded_prefill.fit(self, most, ensureHostScratch) catch |err| {
+            log.err("{d} context tokens leave no device memory to read a prompt: pass a smaller -c", .{self.max_ctx});
+            return err;
+        };
+        log.info("Prompt chunks of {d} tokens fit beside the weights", .{self.host_chunk});
+    }
+
+    fn hostChunkLimit(self: *const ForwardCuda) u32 {
+        return std.math.clamp(envU32("ZINC_PREFILL_CHUNK", rocm_memory_chunk), 1, @min(rocm_memory_chunk, self.max_ctx));
+    }
+
+    /// The scratch of a `T`-token chunk, or none of it.
+    fn ensureHostScratch(self: *ForwardCuda, T: u32) !void {
+        _ = try self.ensureBatch(T);
+        errdefer self.freeBatch();
+        const tiled = cublasDefaultOn() and self.d.head_dim % 4 == 0 and envFlag("ZINC_F32_ATTN_BLAS", true) and T >= envU32("ZINC_F32_ATTN_BLAS_MIN_T", 64);
+        if (tiled and self.f32_attention == null) self.f32_attention = try self.allocF32AttentionScratch(T, 1024);
+    }
+
     /// Tokens of a Qwen4 prompt chunk before it is fitted to device memory.
     pub fn requestedChunk(self: *const ForwardCuda) u32 {
         _ = self;
@@ -14370,9 +14447,7 @@ pub const ForwardCuda = struct {
     /// The server calls this once its MTP state is made, so a context whose
     /// required scratch does not fit stops the load, not the first request.
     pub fn reserveRuntimeScratch(self: *ForwardCuda) !void {
-        // Host-resident embeddings fit their chunk to each prompt (at most
-        // rocm_memory_chunk rows), so their scratch stays lazy.
-        if (self.q4 == null or self.q4_chunk != 0 or self.model.placement.host_embeddings) return;
+        if (self.q4 == null or self.q4_chunk != 0) return;
         const requested = self.requestedChunk();
         const free_mib = shim.cuda_free_memory(self.ctx) / (1024 * 1024);
         const required = self.q4.?.sparseAttentionRequired();
@@ -15477,7 +15552,7 @@ fn logSparseScratchDoesNotFit(state: *const qwen4_cuda.State, max_ctx: u32, free
 
 /// Device memory reserveRuntimeScratch leaves free for what loads lazily at
 /// run time, chiefly hipBLASLt's code objects (about 1 MB each).
-const runtime_headroom: usize = 64 * 1024 * 1024;
+const runtime_headroom: usize = native_memory_estimate.runtime_headroom_bytes;
 
 /// How many of `max_ctx` tokens' K/V device memory holds, the rest going to
 /// system memory once a conversation is that long (paged_rows.PagedRows): all
@@ -15524,6 +15599,11 @@ comptime {
 /// each takes a few tens of milliseconds, and leaves a token at most the reads
 /// of 26 MB over the bus.
 const slot_exchanges: u32 = 4;
+
+/// The next `size` bytes of the layers' block, owned by `guard` until the engine is up.
+fn layerView(guard: anytype, block: *buffer.Block, size: usize) !CudaBuffer {
+    return guard.own(try block.take(size));
+}
 
 /// Say what to change when an attention layer's KV cache cannot be allocated.
 fn logKvDoesNotFit(format: kv_storage.Format, max_ctx: u32) void {

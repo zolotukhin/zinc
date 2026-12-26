@@ -1785,7 +1785,7 @@ test "ROCm batch Q8 activation scratch carries the WMMA GEMMs' staging slack" {
     // GEMM tile's staging reads").
     const forward = @embedFile("compute/forward_cuda.zig");
     const gemma = @embedFile("compute/forward_cuda_gemma.zig");
-    try expectContains(forward, "scratch.act_q8 = try buffer.createBuffer(ctx, native_memory_estimate.actQ8Bytes(T, ");
+    try expectContains(forward, ".act_q8 = native_memory_estimate.actQ8Bytes(T, ");
     try expectContains(gemma, "batch.act_q8 = try buffer.createBuffer(ctx, native_memory_estimate.actQ8Bytes(T, ");
 }
 

@@ -137,8 +137,10 @@ pub const Model = struct {
         var placement = modelPlacement(&gf, config, file_size, rocm_budget, true);
         // A model that leaves its token table to the host fills the card so far
         // that hipBLAS could not load its kernels beside a scratch reserve, and
-        // Qwen 3.8 27B's longer prompts failed. No launch of these needs scratch.
-        if (is_rocm) if (placement.host_embeddings) shim.rocm_open_small(ctx, @intFromBool(!repacks)) else if (!repacks) shim.rocm_open(ctx);
+        // Qwen 3.8 27B's longer prompts failed. Without it Inkling holds a longer
+        // context on a 16 GB card. No launch of these needs scratch.
+        const small = placement.host_embeddings or (rocm_budget != 0 and config.architecture == .inkling2_loop);
+        if (is_rocm) if (small) shim.rocm_open_small(ctx, @intFromBool(!repacks)) else if (!repacks) shim.rocm_open(ctx);
         var expert_pool: ?ExpertPool = null;
         errdefer if (expert_pool) |*pool| pool.deinit();
         if (comptime is_rocm) if (placement.expert_cache_bytes > 0) {

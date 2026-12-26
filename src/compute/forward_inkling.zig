@@ -7,9 +7,11 @@ const std = @import("std");
 const host_io = @import("host_io");
 const gguf = @import("../model/gguf.zig");
 const inkling = @import("../model/inkling.zig");
+const native_memory_estimate = @import("../gpu/native_memory_estimate.zig");
 const loader = @import("../model/loader_cuda.zig");
 const pipeline = @import("../cuda/pipeline.zig");
 const buffer = @import("../cuda/buffer.zig");
+const cuda_device = @import("../cuda/device.zig");
 const command = @import("../cuda/command.zig");
 const shim = @import("../cuda/c.zig").shim;
 const dspark = @import("inkling_dspark.zig");
@@ -57,6 +59,10 @@ const default_wide_expert_rows = 128;
 /// native_memory_estimate.inkling_runtime_bytes, which plans 64-row scratch)
 /// and the context fit's 1 GiB headroom.
 const wide_prefill_reserve: u64 = 1536 * 1024 * 1024;
+/// The same where that much is not there for any wider chunk, as on a 16 GB
+/// card, and no drafter follows: the engine then allocates 32 MiB more, beside
+/// the headroom of native_memory_estimate.fitLoadedInklingContext.
+const small_prefill_reserve: u64 = 40 * 1024 * 1024 + native_memory_estimate.qwen4_fit_headroom_bytes;
 const attn_tile = inkling.attention_tile;
 const logit_partials = 128;
 const verify_rows = 8;
@@ -737,17 +743,21 @@ pub const ForwardInkling = struct {
         // Wider chunks need the packed Q8 path, whose kernels give every
         // panel the same result in a chunk of any width (inkling.promptChunkRows).
         // They take scratch that the context fit does not plan for, so they
-        // narrow until wide_prefill_reserve stays free beside it.
+        // narrow until wide_prefill_reserve stays free beside it, or
+        // small_prefill_reserve.
         const requested = try prefillBatchSetting();
         var prefill_batch: u32 = prefill_panel;
         if (use_q8) {
-            const free = shim.cuda_free_memory(model.ctx);
+            const free = cuda_device.loadedCardOf(model.ctx).unused;
             const cap = @min(requested, max_ctx / prefill_panel * prefill_panel);
+            const small = host_io.getenv("ZINC_INKLING_DRAFT_MODEL") == null and
+                Scratch.bytes(d, max_ctx, use_q8, 2 * prefill_panel) + wide_prefill_reserve > free;
+            const reserve = if (small) small_prefill_reserve else wide_prefill_reserve;
             var rows = cap;
-            while (rows > prefill_panel and Scratch.bytes(d, max_ctx, use_q8, rows) + wide_prefill_reserve > free)
+            while (rows > prefill_panel and Scratch.bytes(d, max_ctx, use_q8, rows) + reserve > free)
                 rows = rows / 2 / prefill_panel * prefill_panel;
             prefill_batch = @max(rows, prefill_panel);
-            if (prefill_batch < cap) log.info("Inkling prefill chunks narrowed to {d} rows to leave {d} MiB free", .{ prefill_batch, wide_prefill_reserve >> 20 });
+            if (prefill_batch < cap) log.info("Inkling prefill chunks narrowed to {d} rows to leave {d} MiB free", .{ prefill_batch, reserve >> 20 });
         }
         const wide = prefill_batch > prefill_panel;
         var scratch = Scratch.init(model.ctx, d, max_ctx, use_q8, prefill_batch) catch |err| blk: {
