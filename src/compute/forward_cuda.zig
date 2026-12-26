@@ -5756,7 +5756,7 @@ pub const ForwardCuda = struct {
         self.last_prefill_cached = if (cache_on) try self.restorePromptPrefix(tokens, prime_chunks) else 0;
         // Nothing needs the rows past the prompt: after a longer conversation
         // the experts or the system get their memory back.
-        try self.holdPrompt(tokens.len);
+        try self.setRows(self.promptRows(tokens.len));
         // Leave the changing assistant/template suffix outside the checkpoint.
         // Fixed chunk boundaries preserve the uncached operation order exactly.
         const checkpoint = ((tokens.len -| 64) / chunk) * chunk;
@@ -9401,10 +9401,16 @@ pub const ForwardCuda = struct {
         cmd.dispatch(&self.pipes.expert_cache_lend, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &.{ &c.slot, &c.owner, &c.stamp }, &push, @sizeOf(ExpertCachePush), 0);
     }
 
-    /// Give a prompt of `tokens` tokens and the start of its reply K/V memory
-    /// (setRows).
+    /// Rows for a prompt of `tokens` tokens and the start of its reply.
+    fn promptRows(self: *const ForwardCuda, tokens: usize) u32 {
+        return @intCast(@min(self.max_ctx, tokens + reply_rows));
+    }
+
+    /// Make sure a prompt of `tokens` tokens and the start of its reply have
+    /// K/V memory. The rows past them keep theirs until prefillBatched knows
+    /// that no checkpoint needs them.
     pub fn holdPrompt(self: *ForwardCuda, tokens: usize) !void {
-        try self.setRows(@intCast(@min(self.max_ctx, tokens + reply_rows)));
+        try self.holdRows(self.promptRows(tokens));
     }
 
     /// Make sure positions [0, end) have K/V memory.
