@@ -117,6 +117,7 @@ extern "C" __global__ void dspark_store_kv(
 constexpr unsigned tile_size = 128;
 struct Attention {
     unsigned dim, heads, kv_heads, position, capacity, first, rows, tiles;
+    unsigned first_tile; // inkling_attention_far has those before it
 };
 
 __device__ __forceinline__ const __half* kv_row(
@@ -131,11 +132,12 @@ extern "C" __global__ void dspark_attention(
         const __half* block_keys, const __half* block_values,
         float* partial, Attention p) {
     const unsigned kv_head = blockIdx.x / (p.heads / p.kv_heads);
-    const unsigned first = p.first + blockIdx.z * tile_size;
+    const unsigned tile = p.first_tile + blockIdx.z;
+    const unsigned first = p.first + tile * tile_size;
     const unsigned len = min(tile_size, p.position + p.rows - first);
     const size_t row = size_t(blockIdx.y) * p.heads + blockIdx.x;
     q += row * p.dim;
-    partial += (row * p.tiles + blockIdx.z) * (p.dim + 2);
+    partial += (row * p.tiles + tile) * (p.dim + 2);
 
     const unsigned lane = threadIdx.x & 15;
     __shared__ float scores[tile_size];
