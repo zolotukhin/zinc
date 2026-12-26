@@ -38,7 +38,10 @@
 //
 // --lengths a,b,... gives each prompt's length in tokens, about, instead of
 // the default set: for example prompts whose decode crosses a position where
-// a kernel changes path.
+// a kernel changes path, or prompts long enough to pause between two chunks
+// while other requests decode. A long prompt is then still being read while
+// the shorter ones' replies are written, so these ask for an essay, and
+// --tokens (32, or 512 with --lengths) must let two replies overlap.
 //
 // --context gives each slot that many tokens instead of the default. The Q8
 // slots share GPU memory for 262,144 positions: past it their K/V moves to
@@ -61,6 +64,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const hash = (value) => createHash('sha256').update(value).digest('hex');
 
 export const maxSlots = 8; // kv_storage.qwen4_max_slots
+const maxTokens = 2048; // of a reply
 const sharedContext = 262144; // kv_storage.qwen4_shared_slot_context
 const f32Budget = 98304; // kv_storage.qwen4_f32_slot_budget
 
@@ -76,7 +80,6 @@ export function parseArgs(argv) {
   const opts = {
     zinc: './zig-out/bin/zinc',
     slots: '4',
-    tokens: '32',
     kvCache: 'q8',
     fill: false,
     turns: false,
@@ -108,7 +111,7 @@ export function parseArgs(argv) {
   }
   opts.gpu ??= process.env.ZINC_GPU;
   opts.slots = Number(opts.slots);
-  opts.tokens = Number(opts.tokens);
+  opts.tokens = Number(opts.tokens ?? (opts.lengths === undefined ? 32 : 512));
   if (opts.lengths !== undefined) opts.lengths = opts.lengths.split(',').map(Number);
   for (const key of ['context', 'deviceTokens'])
     if (opts[key] !== undefined) opts[key] = Number(opts[key]);
@@ -121,7 +124,7 @@ export function parseArgs(argv) {
     opts.slots > maxSlots ||
     !Number.isSafeInteger(opts.tokens) ||
     opts.tokens < 2 ||
-    opts.tokens > 256 ||
+    opts.tokens > maxTokens ||
     !['q8', 'f32'].includes(opts.kvCache) ||
     ![opts.context, opts.deviceTokens].every(
       (n) => n === undefined || (Number.isSafeInteger(n) && n >= 4096),
@@ -134,7 +137,7 @@ export function parseArgs(argv) {
         !opts.lengths.every((n) => Number.isSafeInteger(n) && n >= 30)))
   )
     throw new Error(
-      'A model, GPU, fresh output directory, 2 to 8 slots, 2 to 256 tokens, a q8 or f32 cache, at most one of --fill, --turns and --lengths, one length of 30 or more per slot, and at least 4096 tokens for --context and --device-tokens are required',
+      'A model, GPU, fresh output directory, 2 to 8 slots, 2 to 2048 tokens, a q8 or f32 cache, at most one of --fill, --turns and --lengths, one length of 30 or more per slot, and at least 4096 tokens for --context and --device-tokens are required',
     );
   return opts;
 }
@@ -188,7 +191,8 @@ export function checkPasses(name, rows, mode) {
   if (rows.length === 0) throw new Error(`${name}: the server logged no row hashes`);
   const widest = Math.max(0, ...rows.map((r) => r.rows));
   if (mode === 'batched' || mode === 'drafting') {
-    if (widest < 2) throw new Error(`${name}: no row decoded in a batched pass`);
+    if (widest < 2)
+      throw new Error(`${name}: no row decoded in a batched pass; longer --tokens may overlap`);
   } else if (widest !== 1) throw new Error(`${name}: rows decoded together`);
   if (mode !== 'drafting') return;
   // Each pass logs its rows one after another. A verify's are all of one slot,
@@ -292,7 +296,9 @@ export function turnPrompts(n) {
 
 /** Prompts of about `lengths` tokens each (30 at least, the opening alone). */
 export function lengthPrompts(lengths) {
-  const heads = prompts(lengths.length).map((p) => p.split('.')[0]);
+  const heads = prompts(lengths.length).map((p) =>
+    p.split('.')[0].replace('a short paragraph', 'a long essay'),
+  );
   return lengths.map(
     (n, i) =>
       `${heads[i]}.${' The weather was unremarkable that day.'.repeat(Math.max(0, Math.floor((n - 30) / paddingTokens)))}`,
@@ -329,6 +335,13 @@ export function parseMoves(text) {
     sum.ms += +m[4];
   }
   return sum;
+}
+
+const pauseLine = /(\d+) prompt tokens read, with (\d+) pauses for other requests/g;
+
+/** The prompts a server read with pauses, as [tokens, pauses] pairs. */
+export function parsePauses(text) {
+  return [...text.matchAll(pauseLine)].map((m) => [+m[1], +m[2]]);
 }
 
 function request(messages, tokens) {
@@ -594,6 +607,7 @@ export async function validate(opts) {
       run.memory_fallbacks = memoryFallbacks(diagnostics);
       run.weight_cache_full_mib = weightCacheFull(diagnostics);
       run.moves = parseMoves(diagnostics);
+      run.pauses = parsePauses(diagnostics);
       if (run.memory_fallbacks.length)
         throw new Error(`${mode}: ${run.memory_fallbacks.length} device memory fallbacks logged`);
       if (mode !== 'solo') {
@@ -651,6 +665,7 @@ if (import.meta.main) {
         fill: report.fill,
         turns: report.turns,
         reused: report.runs.map((run) => run.reused ?? []),
+        pauses: report.runs.map((run) => run.pauses ?? []),
         seconds: report.runs.map((run) => run.seconds),
         vram_gib: report.runs.map((run) =>
           run.vram_held_gib === undefined

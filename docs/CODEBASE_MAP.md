@@ -212,6 +212,7 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | CUDA/ROCm scheduler and slot lifecycle  | `src/server/cuda_serve.zig`                                                          |
 | Overlapped multi-slot decode passes     | `src/server/slot_pipeline.zig` (`ZINC_SLOT_PIPELINE`)                                |
 | Which free slot a prompt goes to        | `src/server/slot_choice.zig`                                                         |
+| Prompts and replies taking turns        | `src/server/prompt_turns.zig` (`ZINC_PROMPT_TURN_MS`)                                |
 | Per-slot request samplers               | `src/server/slot_samplers.zig` (`ZINC_SLOT_SAMPLING`)                                |
 | Slots' recurrent state by position      | `src/compute/slot_rings.zig` (`ZINC_SLOT_RINGS`)                                     |
 | Memory the slots' conversations share   | `src/compute/slot_pool.zig` (`ZINC_KV_DEVICE_TOKENS`)                                |

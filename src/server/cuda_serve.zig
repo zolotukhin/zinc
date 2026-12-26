@@ -43,6 +43,7 @@ const prefill_policy = @import("../compute/prefill_policy.zig");
 const shim = @import("../cuda/c.zig").shim;
 const mtp_policy = @import("mtp_policy.zig");
 const candidate_sampler = @import("../compute/candidate_sampler.zig");
+const prompt_turns = @import("prompt_turns.zig");
 const slot_choice = @import("slot_choice.zig");
 const slot_pipeline = @import("slot_pipeline.zig");
 const slot_samplers = @import("slot_samplers.zig");
@@ -137,13 +138,30 @@ pub const Forward = union(enum) {
     }
 
     /// Between a prompt's chunks, ask `watch` whether to go on reading it
-    /// (error.PromptStopped); null reads every prompt to its end, as the other
-    /// models always do.
+    /// (error.PromptStopped, error.PromptPaused); null reads every prompt to
+    /// its end, as the other models always do.
     fn watchPrompt(self: Forward, watch: ?*PromptWatch) void {
         switch (self) {
             .gemma, .inkling, .glimmer => {},
-            .qwen => |q| q.prefill_stop = if (watch) |w| .{ .context = w, .stop = PromptWatch.gone } else null,
+            .qwen => |q| q.prefill_check = if (watch) |w| .{ .context = w, .ask = PromptWatch.ask, .paused_at = w.paused_at } else null,
         }
+    }
+
+    /// How many tokens of its prompt the request had read when it paused.
+    fn promptPausedAt(self: Forward) usize {
+        return switch (self) {
+            .gemma, .inkling, .glimmer => unreachable,
+            .qwen => |q| q.prefill_paused_at,
+        };
+    }
+
+    /// Whether a prompt can pause between two chunks for other requests: it
+    /// goes on from a checkpoint, which Qwen4's request slots keep.
+    fn promptsPause(self: Forward) bool {
+        return switch (self) {
+            .gemma, .inkling, .glimmer => false,
+            .qwen => |q| q.q4_slots != null and q.n_slots > 1 and (host_io.getenv("ZINC_PROMPT_CACHE") == null or !std.mem.eql(u8, host_io.getenv("ZINC_PROMPT_CACHE").?, "0")),
+        };
     }
 
     fn allocSlots(self: Forward, nslots: u32, slot_ctx: u32) !void {
@@ -267,15 +285,36 @@ pub const ReqChannel = struct {
     decode_wall_ns: u64 = 0,
 };
 
-/// Whether the request whose prompt is being read is still wanted. Its client
-/// is checked every second meanwhile (nextChunkTimed).
+/// How far the prompt in a slot has been read.
+const PromptProgress = struct {
+    /// When its request got the slot.
+    since: u64 = 0,
+    /// Tokens that need not run again.
+    read: usize = 0,
+    /// How often it paused, and where the last time.
+    pauses: u32 = 0,
+    paused_at: usize = 0,
+};
+
+/// Whether to go on reading a request's prompt. Its client is checked every
+/// second meanwhile (nextChunkTimed), and other requests may want the device.
 pub const PromptWatch = struct {
     engine: *ServeEngine,
     id: u64,
+    /// Where the prompt paused last, 0 if it has not.
+    paused_at: usize = 0,
+    /// With `clock`, when its turn began and whether replies wait for theirs.
+    clock: ?*host_io.Timer = null,
+    since: u64 = 0,
+    replies: bool = false,
 
-    pub fn gone(context: *anyopaque) bool {
+    pub fn ask(context: *anyopaque) forwardcuda.PromptNext {
         const self: *PromptWatch = @ptrCast(@alignCast(context));
-        return self.engine.requestCancelled(self.id);
+        const engine = self.engine;
+        if (engine.requestCancelled(self.id)) return .give_up;
+        const clock = self.clock orelse return .go_on;
+        if (engine.arrivalFits()) return .pause;
+        return if (self.replies and engine.turns.over(self.since, clock.read())) .pause else .go_on;
     }
 };
 
@@ -317,6 +356,10 @@ pub const ServeEngine = struct {
     slot_mtp: [scheduler_max]?MtpResult = @splat(null),
     /// Which free slot a prompt goes to; worker-only.
     choice: slot_choice.SlotChoice(scheduler_max) = .{},
+    /// How prompts and replies share the device, and what each slot's prompt
+    /// still has to read; worker-only.
+    turns: prompt_turns.Turns = .{ .read_ns = 0 },
+    prompts: [scheduler_max]PromptProgress = @splat(.{}),
 
     mutex: host_io.Mutex = .{},
     cond: host_io.Condition = .{},
@@ -364,7 +407,23 @@ pub const ServeEngine = struct {
         log.info("CUDA serve engine ready: {d} slots × {d} ctx, eos={d}, eot={?d}, mtp_supported={}, mtp_default={}", .{
             nslots, slot_ctx, eos, eot, capability.supports_mtp, capability.default_enabled,
         });
-        return .{ .allocator = allocator, .fwd = fwd, .sched = sched, .eos = eos, .eot = eot, .slot_ctx = slot_ctx, .mtp_capability = capability };
+        return .{
+            .allocator = allocator,
+            .fwd = fwd,
+            .sched = sched,
+            .eos = eos,
+            .eot = eot,
+            .slot_ctx = slot_ctx,
+            .mtp_capability = capability,
+            .turns = .{ .read_ns = if (fwd.promptsPause()) promptTurnNs(host_io.getenv("ZINC_PROMPT_TURN_MS")) else 0 },
+        };
+    }
+
+    /// ZINC_PROMPT_TURN_MS: how long a prompt is read while replies wait. 0
+    /// reads it to its end.
+    fn promptTurnNs(raw: ?[]const u8) u64 {
+        const ms = std.fmt.parseInt(u32, raw orelse return prompt_turns.Turns.default_read_ns, 10) catch return prompt_turns.Turns.default_read_ns;
+        return @as(u64, ms) * std.time.ns_per_ms;
     }
 
     fn prepareMtp(model: anytype) MtpCapability {
@@ -871,7 +930,14 @@ pub const ServeEngine = struct {
                     .room = e.fwd.slotHasRows(slot, req.prompt_tokens.len + req.generated_tokens.items.len + 1),
                 };
             }
-            return slot_pipeline.runAheadAllowed(rows[0..slots.len], e.sched.pending.items.len != 0 and e.sched.hasFreeSlot());
+            const arrival = e.sched.pending.items.len != 0 and e.sched.hasFreeSlot();
+            return slot_pipeline.runAheadAllowed(rows[0..slots.len], arrival or self.promptDue());
+        }
+
+        /// Whether a prompt waits whose turn has come.
+        fn promptDue(self: *SlotPassHost) bool {
+            const tm = if (self.timer.*) |*tm| tm else return false;
+            return self.engine.sched.pendingPrefill().len != 0 and self.engine.turns.mayRead(tm.read());
         }
 
         pub fn publish(self: *SlotPassHost, slots: []const u32, live: []bool, out: []const u32) void {
@@ -1205,11 +1271,185 @@ pub const ServeEngine = struct {
         };
     }
 
+    /// Admit every pending arrival that fits a free slot, each into the slot
+    /// that spares the most reading.
+    fn admit(self: *ServeEngine, timer_opt: *?host_io.Timer) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (self.sched.admitNextRanked(SlotRanker{ .fwd = self.fwd, .choice = &self.choice }) catch null) |slot| {
+            const fit = self.fwd.slotFit(slot, self.sched.slots[slot].?.prompt_tokens);
+            self.choice.take(slot, fit);
+            self.fwd.enterSlot(slot);
+            self.prompts[slot] = .{ .since = if (timer_opt.*) |*tm| tm.read() else 0, .read = fit.saved };
+        }
+    }
+
+    /// Whether a request waits that a free slot could take.
+    fn arrivalFits(self: *ServeEngine) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.sched.pending.items.len != 0 and self.sched.hasFreeSlot();
+    }
+
+    /// The slot whose prompt to read next, if one waits (prompt_turns.zig).
+    fn nextPrompt(self: *ServeEngine) ?u32 {
+        var waiting: [scheduler_max]prompt_turns.Waiting = undefined;
+        const slots = self.sched.pendingPrefill();
+        for (slots, waiting[0..slots.len]) |slot, *w| w.* = .{
+            .slot = slot,
+            .since = self.prompts[slot].since,
+            .tokens = self.sched.slots[slot].?.prompt_tokens.len -| self.prompts[slot].read,
+        };
+        return if (prompt_turns.first(waiting[0..slots.len])) |w| w.slot else null;
+    }
+
+    /// Read the prompt in `slot_id` (batched, or token by token), publish the
+    /// first generated token and promote the request to .decoding. Where
+    /// prompts pause, it may take several calls: with `replies`, the turn that
+    /// began at `since` ends when `turns` says so.
+    fn readPrompt(self: *ServeEngine, slot_id: u32, timer_opt: *?host_io.Timer, since: u64, replies: bool) void {
+        const fwd = self.fwd;
+        const req = &self.sched.slots[slot_id].?;
+        const np = req.prompt_tokens.len;
+        if (self.requestCancelled(req.id)) {
+            self.finishSlot(slot_id);
+            return;
+        }
+        const progress = &self.prompts[slot_id];
+        const resumed = progress.pauses != 0;
+        if (!resumed) self.beginSampling(slot_id, req.id);
+        var watch = PromptWatch{ .engine = self, .id = req.id, .paused_at = progress.paused_at, .since = since, .replies = replies };
+        if (self.turns.read_ns != 0) if (timer_opt.*) |*tm| {
+            watch.clock = tm;
+        };
+        fwd.watchPrompt(&watch);
+        defer fwd.watchPrompt(null);
+        // Before any of the prompt runs: without this memory no
+        // fallback below could finish it either.
+        fwd.holdPrompt(slot_id, req.prompt_tokens) catch |err| {
+            log.err("request {d} refused, {d} prompt tokens: {s}", .{ req.id, np, @errorName(err) });
+            self.failSlotWith(slot_id, err);
+            return;
+        };
+        if (!resumed and (self.slotDrafting() != null or fwd == .glimmer)) self.slot_mtp[slot_id] = self.requestMtpResult(req.id);
+        if (self.runMtpRequest(slot_id, timer_opt)) return;
+        const pf_t0 = if (timer_opt.*) |*tm| tm.read() else 0;
+        // Clear any accumulated state from this slot's previous request
+        // BEFORE prefilling the new one from pos=0 (qwen SSM recurrent state;
+        // no-op for gemma). Slots are reused when nslots < concurrent clients.
+        fwd.resetSlot(slot_id) catch |err| {
+            log.err("request {d} slot reset failed: {s}", .{ req.id, @errorName(err) });
+            self.failSlot(slot_id);
+            return;
+        };
+        // Short single-slot MoE uses the same batched prefill and SSM
+        // reduction as CLI. Other short prompts keep per-token prefill;
+        // long prompts retain the existing batched path.
+        // A/B toggle: ZINC_BATCHED_PREFILL=0 disables (uses per-token fallback).
+        const cli_moe_short = switch (fwd) {
+            .qwen => |q| q.useCliMoeSlotPrefill(np),
+            .gemma, .inkling, .glimmer => false,
+        };
+        const use_batched = (np >= prefill_policy.batch_threshold or cli_moe_short or fwd == .inkling or fwd == .glimmer) and
+            (host_io.getenv("ZINC_BATCHED_PREFILL") == null or
+                !std.mem.eql(u8, host_io.getenv("ZINC_BATCHED_PREFILL").?, "0"));
+        const batched = if (use_batched)
+            (self.prefillSlot(slot_id, req.prompt_tokens) catch |err| blk: {
+                if (err == error.PromptStopped) {
+                    self.finishSlot(slot_id);
+                    return;
+                }
+                if (err == error.PromptPaused) {
+                    progress.pauses += 1;
+                    progress.paused_at = fwd.promptPausedAt();
+                    progress.read = progress.paused_at;
+                    self.countPrefill(req.id, fwd.computedPrefillTokens(progress.read), pf_t0, timer_opt, false);
+                    return;
+                }
+                log.warn("request {d} batched slot prefill failed ({s}); resetting before fallback", .{ req.id, @errorName(err) });
+                // A failed chunk/layer may already have advanced the
+                // recurrent state. Restart the fallback at position 0
+                // only after clearing that partial state. A poisoned
+                // GPU context fails reset and never enters fallback.
+                fwd.resetSlot(slot_id) catch |reset_err| {
+                    log.err("request {d} fallback reset failed: {s}", .{ req.id, @errorName(reset_err) });
+                    self.failSlot(slot_id);
+                    return;
+                };
+                break :blk null;
+            })
+        else
+            null;
+        // The MTP block sees a prompt only in a batched prefill.
+        if (batched == null) if (self.slot_mtp[slot_id]) |*mtp| if (mtp.enabled) {
+            mtp.fallback_reason = "The prompt was read token by token; used ordinary decoding.";
+        };
+        if (batched) |first| {
+            self.countPrefill(req.id, fwd.computedPrefillTokens(np), pf_t0, timer_opt, first.primed);
+            if (resumed) log.info("request {d}: {d} prompt tokens read, with {d} pauses for other requests", .{ req.id, np, progress.pauses });
+            req.appendToken(first.token) catch {
+                self.failSlot(slot_id);
+                return;
+            };
+            req.transition(.decoding) catch {};
+            self.publish(req.id, first.token);
+            if (self.requestShouldStop(req)) self.finishSlot(slot_id);
+        } else {
+            // Fallback: per-token B=1 decodeBatch prefill (gemma or error).
+            // A long prompt can spend minutes here after a failed
+            // batched prefill, so a cancelled request (a client that
+            // hung up) stops between tokens.
+            var pos: u32 = 0;
+            var tok: u32 = 0;
+            var k: usize = 0;
+            self.pausePromptSampling(slot_id, np > 1);
+            while (k < np) : (k += 1) {
+                if (self.requestCancelled(req.id)) {
+                    // The handler that cancelled has set write_failed and only
+                    // drains, and this prefill publishes no tokens, so no
+                    // partial reply reaches a client.
+                    log.info("request {d} cancelled during prefill at token {d}/{d}", .{ req.id, k, np });
+                    self.finishSlot(slot_id);
+                    break;
+                }
+                if (k + 1 == np and np > 1) self.pausePromptSampling(slot_id, false);
+                var tk = [_]u32{req.prompt_tokens[k]};
+                var ps = [_]u32{pos};
+                var sl = [_]u32{slot_id};
+                var ot = [_]u32{0};
+                fwd.decodeBatch(&tk, &ps, &sl, &ot) catch |err| {
+                    log.err("request {d} prefill failed at token {d}/{d}: {s}", .{ req.id, k + 1, np, @errorName(err) });
+                    self.failSlot(slot_id);
+                    break;
+                };
+                tok = ot[0];
+                pos += 1;
+            } else {
+                self.countPrefill(req.id, np, pf_t0, timer_opt, false);
+                req.appendToken(tok) catch {
+                    self.failSlot(slot_id);
+                    return;
+                };
+                req.transition(.decoding) catch {};
+                self.publish(req.id, tok);
+                if (self.requestShouldStop(req)) self.finishSlot(slot_id);
+            }
+        }
+    }
+
+    /// `tokens` prompt tokens of request `id` ran since `since`.
+    fn countPrefill(self: *ServeEngine, id: u64, tokens: usize, since: u64, timer_opt: *?host_io.Timer, primed: bool) void {
+        const tm = if (timer_opt.*) |*tm| tm else return;
+        const elapsed = tm.read() - since;
+        _ = self.prefill_wall_ns.fetchAdd(elapsed, .monotonic);
+        _ = self.prefill_tokens.fetchAdd(tokens, .monotonic);
+        self.recordPrefillTiming(id, tokens, elapsed, primed);
+    }
+
     fn workerLoop(self: *ServeEngine) void {
         const fwd = self.fwd;
         // Local copies of the scratch slot-id slices (scratch is reused across
         // pendingPrefill/activeDecoding; copying decouples iteration from it).
-        var prefill_buf: [scheduler_max]u32 = undefined;
         var dec_buf: [scheduler_max]u32 = undefined;
         var tks: [scheduler_max]u32 = undefined;
         var pss: [scheduler_max]u32 = undefined;
@@ -1226,145 +1466,19 @@ pub const ServeEngine = struct {
                 self.mutex.unlock();
                 break;
             }
-            // Admit every pending arrival that fits a free slot, each into
-            // the slot that spares the most reading.
-            while (self.sched.admitNextRanked(SlotRanker{ .fwd = fwd, .choice = &self.choice }) catch null) |slot| {
-                self.choice.take(slot, fwd.slotFit(slot, self.sched.slots[slot].?.prompt_tokens));
-                fwd.enterSlot(slot);
-            }
             self.mutex.unlock();
+            self.admit(&timer_opt);
 
-            // PREFILL each freshly-admitted slot (per-token B=1 decodeBatch into
-            // its slot), publish the first generated token, promote to .decoding.
-            // `pendingPrefill` aliases sched.scratch → snapshot it first.
-            const pf = self.sched.pendingPrefill();
-            const npf = pf.len;
-            @memcpy(prefill_buf[0..npf], pf);
-            for (prefill_buf[0..npf]) |slot_id| {
-                const req = &self.sched.slots[slot_id].?;
-                const np = req.prompt_tokens.len;
-                if (self.requestCancelled(req.id)) {
-                    self.finishSlot(slot_id);
-                    continue;
-                }
-                self.beginSampling(slot_id, req.id);
-                var watch = PromptWatch{ .engine = self, .id = req.id };
-                fwd.watchPrompt(&watch);
-                defer fwd.watchPrompt(null);
-                // Before any of the prompt runs: without this memory no
-                // fallback below could finish it either.
-                fwd.holdPrompt(slot_id, req.prompt_tokens) catch |err| {
-                    log.err("request {d} refused, {d} prompt tokens: {s}", .{ req.id, np, @errorName(err) });
-                    self.failSlotWith(slot_id, err);
-                    continue;
-                };
-                if (self.slotDrafting() != null or fwd == .glimmer) self.slot_mtp[slot_id] = self.requestMtpResult(req.id);
-                if (self.runMtpRequest(slot_id, &timer_opt)) continue;
-                const pf_t0 = if (timer_opt) |*tm| tm.read() else 0;
-                // Clear any accumulated state from this slot's previous request
-                // BEFORE prefilling the new one from pos=0 (qwen SSM recurrent state;
-                // no-op for gemma). Slots are reused when nslots < concurrent clients.
-                fwd.resetSlot(slot_id) catch |err| {
-                    log.err("request {d} slot reset failed: {s}", .{ req.id, @errorName(err) });
-                    self.failSlot(slot_id);
-                    continue;
-                };
-                // Short single-slot MoE uses the same batched prefill and SSM
-                // reduction as CLI. Other short prompts keep per-token prefill;
-                // long prompts retain the existing batched path.
-                // A/B toggle: ZINC_BATCHED_PREFILL=0 disables (uses per-token fallback).
-                const cli_moe_short = switch (fwd) {
-                    .qwen => |q| q.useCliMoeSlotPrefill(np),
-                    .gemma, .inkling, .glimmer => false,
-                };
-                const use_batched = (np >= prefill_policy.batch_threshold or cli_moe_short or fwd == .inkling or fwd == .glimmer) and
-                    (host_io.getenv("ZINC_BATCHED_PREFILL") == null or
-                        !std.mem.eql(u8, host_io.getenv("ZINC_BATCHED_PREFILL").?, "0"));
-                const batched = if (use_batched)
-                    (self.prefillSlot(slot_id, req.prompt_tokens) catch |err| blk: {
-                        if (err == error.PromptStopped) {
-                            self.finishSlot(slot_id);
-                            continue;
-                        }
-                        log.warn("request {d} batched slot prefill failed ({s}); resetting before fallback", .{ req.id, @errorName(err) });
-                        // A failed chunk/layer may already have advanced the
-                        // recurrent state. Restart the fallback at position 0
-                        // only after clearing that partial state. A poisoned
-                        // GPU context fails reset and never enters fallback.
-                        fwd.resetSlot(slot_id) catch |reset_err| {
-                            log.err("request {d} fallback reset failed: {s}", .{ req.id, @errorName(reset_err) });
-                            self.failSlot(slot_id);
-                            continue;
-                        };
-                        break :blk null;
-                    })
-                else
-                    null;
-                // The MTP block sees a prompt only in a batched prefill.
-                if (batched == null) if (self.slot_mtp[slot_id]) |*mtp| if (mtp.enabled) {
-                    mtp.fallback_reason = "The prompt was read token by token; used ordinary decoding.";
-                };
-                if (batched) |first| {
-                    const computed_tokens = fwd.computedPrefillTokens(np);
-                    if (timer_opt) |*tm| {
-                        const elapsed = tm.read() - pf_t0;
-                        _ = self.prefill_wall_ns.fetchAdd(elapsed, .monotonic);
-                        _ = self.prefill_tokens.fetchAdd(computed_tokens, .monotonic);
-                        self.recordPrefillTiming(req.id, computed_tokens, elapsed, first.primed);
-                    }
-                    req.appendToken(first.token) catch {
-                        self.failSlot(slot_id);
-                        continue;
-                    };
-                    req.transition(.decoding) catch {};
-                    self.publish(req.id, first.token);
-                    if (self.requestShouldStop(req)) self.finishSlot(slot_id);
-                } else {
-                    // Fallback: per-token B=1 decodeBatch prefill (gemma or error).
-                    // A long prompt can spend minutes here after a failed
-                    // batched prefill, so a cancelled request (a client that
-                    // hung up) stops between tokens.
-                    var pos: u32 = 0;
-                    var tok: u32 = 0;
-                    var k: usize = 0;
-                    self.pausePromptSampling(slot_id, np > 1);
-                    while (k < np) : (k += 1) {
-                        if (self.requestCancelled(req.id)) {
-                            // The handler that cancelled has set write_failed and only
-                            // drains, and this prefill publishes no tokens, so no
-                            // partial reply reaches a client.
-                            log.info("request {d} cancelled during prefill at token {d}/{d}", .{ req.id, k, np });
-                            self.finishSlot(slot_id);
-                            break;
-                        }
-                        if (k + 1 == np and np > 1) self.pausePromptSampling(slot_id, false);
-                        var tk = [_]u32{req.prompt_tokens[k]};
-                        var ps = [_]u32{pos};
-                        var sl = [_]u32{slot_id};
-                        var ot = [_]u32{0};
-                        fwd.decodeBatch(&tk, &ps, &sl, &ot) catch |err| {
-                            log.err("request {d} prefill failed at token {d}/{d}: {s}", .{ req.id, k + 1, np, @errorName(err) });
-                            self.failSlot(slot_id);
-                            break;
-                        };
-                        tok = ot[0];
-                        pos += 1;
-                    } else {
-                        if (timer_opt) |*tm| {
-                            const elapsed = tm.read() - pf_t0;
-                            _ = self.prefill_wall_ns.fetchAdd(elapsed, .monotonic);
-                            _ = self.prefill_tokens.fetchAdd(np, .monotonic);
-                            self.recordPrefillTiming(req.id, np, elapsed, false);
-                        }
-                        req.appendToken(tok) catch {
-                            self.failSlot(slot_id);
-                            continue;
-                        };
-                        req.transition(.decoding) catch {};
-                        self.publish(req.id, tok);
-                        if (self.requestShouldStop(req)) self.finishSlot(slot_id);
-                    }
-                }
+            // PREFILL: read the prompts that wait, the most urgent first, until
+            // the replies are due their turn. A request that comes meanwhile
+            // may be more urgent than the one that was being read.
+            while (self.nextPrompt()) |slot_id| {
+                const replies = self.sched.activeDecoding().len != 0;
+                const since = if (timer_opt) |*tm| tm.read() else 0;
+                if (replies and !self.turns.mayRead(since)) break;
+                self.readPrompt(slot_id, &timer_opt, since, replies);
+                if (timer_opt) |*tm| self.turns.readFor(since, tm.read());
+                self.admit(&timer_opt);
             }
 
             // DECODE one batched step over the whole running batch (mixed

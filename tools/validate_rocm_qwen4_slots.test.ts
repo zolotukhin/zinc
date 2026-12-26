@@ -13,6 +13,7 @@ import {
   parseArgs,
   parseHashes,
   parseMoves,
+  parsePauses,
   parseReuse,
   prompts,
   slotContext,
@@ -55,6 +56,10 @@ test('model-loading validator requires explicit inputs and 2 to 8 slots', () => 
   expect(() => parseArgs([...args, '--slots', '1'])).toThrow();
   expect(() => parseArgs([...args, '--slots', '9'])).toThrow();
   expect(() => parseArgs([...args, '--tokens', '1'])).toThrow();
+  expect(() => parseArgs([...args, '--tokens', '2049'])).toThrow();
+  expect(parseArgs(args).tokens).toBe(32);
+  expect(parseArgs([...args, '--lengths', '40,50,60,70']).tokens).toBe(512);
+  expect(parseArgs([...args, '--lengths', '40,50,60,70', '--tokens', '64']).tokens).toBe(64);
   expect(() => parseArgs([...args, '--model'])).toThrow();
   expect(() => parseArgs(['--gpu', 'selected-device', '--output', 'fresh-results'])).toThrow();
 });
@@ -203,6 +208,18 @@ test('prompts of given lengths come out near them', () => {
     expect(tokens[i + 1]).toBeLessThanOrEqual(n);
     expect(tokens[i + 1]).toBeGreaterThan(n - paddingTokens);
   }
+});
+
+test('prompts that paused are read from the server log', () => {
+  const log = [
+    'info(cuda_serve): request 3: 70012 prompt tokens read, with 5 pauses for other requests',
+    'info(cuda_serve): request 1: 110034 prompt tokens read, with 12 pauses for other requests',
+  ].join('\n');
+  expect(parsePauses(log)).toEqual([
+    [70012, 5],
+    [110034, 12],
+  ]);
+  expect(parsePauses('Reused 2048/3101 prompt tokens')).toEqual([]);
 });
 
 test('rows the slot pool moved are read from its log lines', () => {

@@ -397,6 +397,18 @@ builds after 0.5.1, the block drafter (below) as `dflash.gguf`. The download is
   does not keep its slot for good. Four 52K to 56K-token conversations took 1.4 s for
   their second turn together, against 33.9 s without the checkpoints
   (`ZINC_PROMPT_CACHE=0`).
+  A long prompt does not hold up the other requests until it is read. While
+  others decode, it is read for 0.3 to 0.5 s at a time and then waits 0.1 s for
+  their replies, and it makes way for a new request that a free slot can take:
+  of several prompts, the one goes first that would have been read first if each
+  had the card to itself. It goes on from the checkpoint it left, with the
+  chunks it would have had, so its reply stays the same too.
+  While a 191,928-token prompt was read on the R9700, another request's reply
+  paused for 0.44 s at most instead of 19.35, and two short questions had
+  their first tokens after 0.05 and 0.15 s instead of 15.4 and 10.3. The long
+  prompt's own came after 24.2 s instead of 19.3.
+  `ZINC_PROMPT_TURN_MS` sets the time to read (300), of which the replies get a
+  third; 0 reads every prompt to its end first, as 0.5.1 does.
   On the R9700 with the drafting sidecar attached, as a managed install has
   it, 2, 4 and 8 slots hold 27.4, 28.0 and 28.7 GiB once loaded, all the
   memory they share included. Prompts then fill the F16 weight cache, up to
