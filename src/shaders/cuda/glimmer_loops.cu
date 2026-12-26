@@ -2,7 +2,7 @@
 // a wave, GLIMMER_LOOP_2 for two, and the registers they expect their operands in.
 // Written by tools/glimmer_loops.py, which explains them and tests them on made-up numbers. Do not edit.
 
-#define GLIMMER_LOOP_1_SUMS(F) "=&{v[1:8]}"(F[0]), "=&{v[9:16]}"(F[1]), "=&{v[17:24]}"(F[2]), "=&{v[25:32]}"(F[3])
+#define GLIMMER_LOOP_1_SUMS(F) "+&{v[1:8]}"(F[0]), "+&{v[9:16]}"(F[1]), "+&{v[17:24]}"(F[2]), "+&{v[25:32]}"(F[3])
 #define GLIMMER_LOOP_1_LANES(A) "{v149}"((A).lane16), "{v152}"((A).thread16), "{v153}"((A).token16), "{v156}"((A).lane4)
 #define GLIMMER_LOOP_1_CLOBBERS \
     "v0", "v33", "v34", "v35", "v36", "v37", "v38", "v39", "v40", "v41", "v42", "v43", "v44", "v45", "v46", "v47", \
@@ -25,23 +25,7 @@
     "global_load_b128 v[93:96], v149, %[w0] offset:1664\n" \
     "global_load_b32 v148, v156, %[w0] offset:0\n" \
     "global_load_b128 v[132:135], v153, %[s0] offset:0\n" \
-    "v_dual_mov_b32 v0, 0 :: v_dual_mov_b32 v1, 0\n" \
-    "v_dual_mov_b32 v2, 0 :: v_dual_mov_b32 v3, 0\n" \
-    "v_dual_mov_b32 v4, 0 :: v_dual_mov_b32 v5, 0\n" \
-    "v_dual_mov_b32 v6, 0 :: v_dual_mov_b32 v7, 0\n" \
-    "v_dual_mov_b32 v8, 0 :: v_dual_mov_b32 v9, 0\n" \
-    "v_dual_mov_b32 v10, 0 :: v_dual_mov_b32 v11, 0\n" \
-    "v_dual_mov_b32 v12, 0 :: v_dual_mov_b32 v13, 0\n" \
-    "v_dual_mov_b32 v14, 0 :: v_dual_mov_b32 v15, 0\n" \
-    "v_dual_mov_b32 v16, 0 :: v_dual_mov_b32 v17, 0\n" \
-    "v_dual_mov_b32 v18, 0 :: v_dual_mov_b32 v19, 0\n" \
-    "v_dual_mov_b32 v20, 0 :: v_dual_mov_b32 v21, 0\n" \
-    "v_dual_mov_b32 v22, 0 :: v_dual_mov_b32 v23, 0\n" \
-    "v_dual_mov_b32 v24, 0 :: v_dual_mov_b32 v25, 0\n" \
-    "v_dual_mov_b32 v26, 0 :: v_dual_mov_b32 v27, 0\n" \
-    "v_dual_mov_b32 v28, 0 :: v_dual_mov_b32 v29, 0\n" \
-    "v_dual_mov_b32 v30, 0 :: v_dual_mov_b32 v31, 0\n" \
-    "v_dual_mov_b32 v32, 0 :: v_dual_mov_b32 v113, 0\n" \
+    "v_dual_mov_b32 v0, 0 :: v_dual_mov_b32 v113, 0\n" \
     "v_dual_mov_b32 v114, 0 :: v_dual_mov_b32 v115, 0\n" \
     "v_dual_mov_b32 v124, 0 :: v_dual_mov_b32 v125, 0\n" \
     "v_dual_mov_b32 v126, 0 :: v_dual_mov_b32 v127, 0\n" \
@@ -662,7 +646,7 @@
 #define GLIMMER_LOOP_1 ""
 #endif
 
-#define GLIMMER_LOOP_2_SUMS(F) "=&{v[1:8]}"(F[0][0]), "=&{v[9:16]}"(F[0][1]), "=&{v[17:24]}"(F[0][2]), "=&{v[25:32]}"(F[0][3]), "=&{v[33:40]}"(F[1][0]), "=&{v[41:48]}"(F[1][1]), "=&{v[49:56]}"(F[1][2]), "=&{v[57:64]}"(F[1][3])
+#define GLIMMER_LOOP_2_SUMS(F) "+&{v[1:8]}"(F[0][0]), "+&{v[9:16]}"(F[0][1]), "+&{v[17:24]}"(F[0][2]), "+&{v[25:32]}"(F[0][3]), "+&{v[33:40]}"(F[1][0]), "+&{v[41:48]}"(F[1][1]), "+&{v[49:56]}"(F[1][2]), "+&{v[57:64]}"(F[1][3])
 #define GLIMMER_LOOP_2_LANES(A) "{v220}"((A).lane16), "{v221}"((A).thread16), "{v224}"((A).token16), "{v225}"((A).lane4)
 #define GLIMMER_LOOP_2_CLOBBERS \
     "v0", "v65", "v66", "v67", "v68", "v69", "v70", "v71", "v72", "v73", "v74", "v75", "v76", "v77", "v78", "v79", \
@@ -691,38 +675,6 @@
     "global_load_b32 v216, v225, %[w0] offset:0\n" \
     "global_load_b32 v217, v225, %[w1] offset:0\n" \
     "global_load_b128 v[188:191], v224, %[s0] offset:0\n" \
-    "v_dual_mov_b32 v2, 0 :: v_dual_mov_b32 v1, 0\n" \
-    "v_dual_mov_b32 v4, 0 :: v_dual_mov_b32 v3, 0\n" \
-    "v_dual_mov_b32 v6, 0 :: v_dual_mov_b32 v5, 0\n" \
-    "v_dual_mov_b32 v8, 0 :: v_dual_mov_b32 v7, 0\n" \
-    "v_dual_mov_b32 v10, 0 :: v_dual_mov_b32 v9, 0\n" \
-    "v_dual_mov_b32 v12, 0 :: v_dual_mov_b32 v11, 0\n" \
-    "v_dual_mov_b32 v14, 0 :: v_dual_mov_b32 v13, 0\n" \
-    "v_dual_mov_b32 v16, 0 :: v_dual_mov_b32 v15, 0\n" \
-    "v_dual_mov_b32 v18, 0 :: v_dual_mov_b32 v17, 0\n" \
-    "v_dual_mov_b32 v20, 0 :: v_dual_mov_b32 v19, 0\n" \
-    "v_dual_mov_b32 v22, 0 :: v_dual_mov_b32 v21, 0\n" \
-    "v_dual_mov_b32 v24, 0 :: v_dual_mov_b32 v23, 0\n" \
-    "v_dual_mov_b32 v26, 0 :: v_dual_mov_b32 v25, 0\n" \
-    "v_dual_mov_b32 v28, 0 :: v_dual_mov_b32 v27, 0\n" \
-    "v_dual_mov_b32 v30, 0 :: v_dual_mov_b32 v29, 0\n" \
-    "v_dual_mov_b32 v32, 0 :: v_dual_mov_b32 v31, 0\n" \
-    "v_dual_mov_b32 v34, 0 :: v_dual_mov_b32 v33, 0\n" \
-    "v_dual_mov_b32 v36, 0 :: v_dual_mov_b32 v35, 0\n" \
-    "v_dual_mov_b32 v38, 0 :: v_dual_mov_b32 v37, 0\n" \
-    "v_dual_mov_b32 v40, 0 :: v_dual_mov_b32 v39, 0\n" \
-    "v_dual_mov_b32 v42, 0 :: v_dual_mov_b32 v41, 0\n" \
-    "v_dual_mov_b32 v44, 0 :: v_dual_mov_b32 v43, 0\n" \
-    "v_dual_mov_b32 v46, 0 :: v_dual_mov_b32 v45, 0\n" \
-    "v_dual_mov_b32 v48, 0 :: v_dual_mov_b32 v47, 0\n" \
-    "v_dual_mov_b32 v50, 0 :: v_dual_mov_b32 v49, 0\n" \
-    "v_dual_mov_b32 v52, 0 :: v_dual_mov_b32 v51, 0\n" \
-    "v_dual_mov_b32 v54, 0 :: v_dual_mov_b32 v53, 0\n" \
-    "v_dual_mov_b32 v56, 0 :: v_dual_mov_b32 v55, 0\n" \
-    "v_dual_mov_b32 v58, 0 :: v_dual_mov_b32 v57, 0\n" \
-    "v_dual_mov_b32 v60, 0 :: v_dual_mov_b32 v59, 0\n" \
-    "v_dual_mov_b32 v62, 0 :: v_dual_mov_b32 v61, 0\n" \
-    "v_dual_mov_b32 v64, 0 :: v_dual_mov_b32 v63, 0\n" \
     "v_dual_mov_b32 v180, 0 :: v_dual_mov_b32 v181, 0\n" \
     "v_dual_mov_b32 v182, 0 :: v_dual_mov_b32 v183, 0\n" \
     "v_dual_mov_b32 v184, 0 :: v_dual_mov_b32 v185, 0\n" \

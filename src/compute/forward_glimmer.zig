@@ -17,12 +17,14 @@ const buffer = @import("../cuda/buffer.zig");
 const command = @import("../cuda/command.zig");
 const shim = @import("../cuda/c.zig").shim;
 const plan = @import("glimmer_rows.zig");
+const launch_chain = @import("launch_chain.zig");
 const tree = @import("draft_tree.zig");
 const drafting = @import("glimmer_drafter.zig");
 const sampling = @import("candidate_sampler.zig");
 const HeldText = @import("held_text.zig").HeldText;
 const LogitAdjust = @import("kl_eval.zig").LogitAdjust;
 
+const is_rocm = std.mem.eql(u8, @import("build_options").backend, "rocm");
 const log = std.log.scoped(.forward_glimmer);
 const Buffer = buffer.CudaBuffer;
 const Token = plan.Token;
@@ -49,6 +51,15 @@ const partial_bytes = 8448;
 /// Tokens of a slot's context without `-c`, where the card has room for them.
 const default_context = 262144;
 pub const rope_base = 500000.0;
+/// Rows of a pass whose launches start early. With more, the launches are so
+/// long that the time between them no longer counts, and blocks that wait for
+/// their turn cost more than that.
+const chained_rows = 64;
+/// Blocks of threads that share a feed-forward launch, four to a processor, and
+/// the ticket from which on they work on its second product (feed_forward in
+/// glimmer.cu). Too early, they wait for the first; too late, the last ones end alone.
+pub const feed_blocks = 128;
+const feed_early = 275;
 /// Turns attention scores into powers of two, for the exponential.
 pub const query_scale = std.math.log2e / @sqrt(@as(f32, head_dim));
 
@@ -68,6 +79,9 @@ const Kernel = enum {
     glimmer_gate_up_t2,
     glimmer_gate_up_t4,
     glimmer_gate_up_wide,
+    glimmer_feed_t1,
+    glimmer_feed_t2,
+    glimmer_feed_t4,
     glimmer_head_t1,
     glimmer_head_t2,
     glimmer_head_t4,
@@ -85,6 +99,7 @@ const FrontPush = extern struct { tiles: u32, rows: u32, rope: u32, eps: f32, qu
 const AttentionPush = extern struct { window: u32, slot_blocks: u32, head_blocks: u32, block_mask: u32, spans: u32 };
 const FinishPush = extern struct { tiles: u32, spans: u32, kind: u32 };
 pub const ProductPush = extern struct { groups: u32, tiles: u32, rows: u32, stride: u32 };
+const FeedPush = extern struct { tiles: u32, rows: u32, early: u32, ticket: u32, ready: u32 };
 pub const HeadPush = extern struct { tiles: u32, rows: u32, vocab: u32, blocks: u32, keep: u32 = 0 };
 const TopPush = extern struct { blocks: u32, vocab: u32, want: u32, room: u32 };
 const CommitPush = extern struct { record_rows: u32, slots: u32, window_blocks: u32, context_blocks: u32 };
@@ -108,6 +123,90 @@ pub const Input = struct {
     pub fn deinit(self: *Input) void {
         buffer.freeBuffer(&self.values);
         buffer.freeBuffer(&self.scales);
+    }
+};
+
+/// Launches the kernels of a pass, in passes of up to `chained_rows` rows so
+/// that they start early (launch_chain.zig).
+pub const Launcher = struct {
+    /// Blocks done, and whether one ever ran before its turn (take_turn in
+    /// glimmer.cu); then the counts of `feed`.
+    counts: Buffer = none,
+    chain: launch_chain.Chain = .{},
+    early: bool = false,
+    /// The next launch waits in the queue for all before it.
+    ordered: bool = true,
+    /// The matrix that the next product reads.
+    matrix: ?*const Buffer = null,
+    /// What the feed-forward launches so far have moved their counts by.
+    tickets: u32 = 0,
+    ready: u32 = 0,
+
+    pub fn init(ctx: ?*shim.CudaCtx) !Launcher {
+        var self = Launcher{ .counts = try buffer.createBuffer(ctx, 64) };
+        self.restart(ctx);
+        return self;
+    }
+
+    /// Count from zero, after a pass that did not run to its end.
+    pub fn restart(self: *Launcher, ctx: ?*shim.CudaCtx) void {
+        buffer.upload(ctx, &self.counts, std.mem.asBytes(&@as([16]u32, @splat(0))));
+        self.chain.total = 0;
+        self.tickets = 0;
+        self.ready = 0;
+    }
+
+    /// The launches that follow belong to a pass of `rows` rows.
+    pub fn pass(self: *Launcher, rows: u32) void {
+        self.early = is_rocm and rows <= chained_rows;
+    }
+
+    /// Before the first launch of a command, or behind one that is no part of the chain.
+    pub fn begin(self: *Launcher) void {
+        self.ordered = true;
+        self.matrix = null;
+        self.chain.begin();
+    }
+
+    /// The next product reads `matrix`: launches up to it may ask for its first pages.
+    pub fn expect(self: *Launcher, matrix: *const Buffer) void {
+        self.expectPart(matrix, 0, matrix.size);
+    }
+
+    /// The same for a product that reads `bytes` bytes from byte `first` on.
+    pub fn expectPart(self: *Launcher, matrix: *const Buffer, first: usize, bytes: usize) void {
+        if (!self.early) return;
+        self.matrix = matrix;
+        self.chain.expect(first, bytes);
+    }
+
+    pub fn launch(self: *Launcher, cmd: *command.CudaCommand, pipe: *const pipeline.CudaPipeline, grid: [3]u32, threads: u32, buffers: []const *const Buffer, push: anytype) void {
+        const Push = extern struct { push: @TypeOf(push), turn: launch_chain.Turn };
+        const blocks = grid[0] * grid[1] * grid[2];
+        const ahead = self.matrix orelse &self.counts;
+        const is_product = buffers[0] == ahead;
+        const all: Push = .{ .push = push, .turn = self.chain.next(blocks, is_product) };
+        if (is_product) self.matrix = null;
+        var list: [20]*const Buffer = undefined;
+        @memcpy(list[0..buffers.len], buffers);
+        list[buffers.len..][0..2].* = .{ &self.counts, ahead };
+        const block = [3]u32{ threads, 1, 1 };
+        if (comptime is_rocm) {
+            if (self.early and !self.ordered)
+                return cmd.dispatchUnordered(pipe, grid, block, list[0 .. buffers.len + 2], &all, @sizeOf(Push), if (is_product) launch_chain.padding(blocks, @intCast(pipe.shared_mem)) else 0);
+        }
+        self.ordered = false;
+        cmd.dispatch(pipe, grid, block, list[0 .. buffers.len + 2], &all, @sizeOf(Push), 0);
+    }
+
+    /// What tells the blocks of the next launch of `glimmer_feed`, `feed_blocks`
+    /// of them, their work: both products of a feed-forward block, for up to 64 rows.
+    pub fn feed(self: *Launcher, rows: u32, tiles: u32) FeedPush {
+        const push = FeedPush{ .tiles = tiles, .rows = rows, .early = feed_early, .ticket = self.tickets, .ready = self.ready };
+        // Every block draws one ticket too many before it ends.
+        self.tickets +%= (2 * inner + width) / panel_rows / group_panels + feed_blocks;
+        self.ready +%= inner / 256 / 3;
+        return push;
     }
 };
 
@@ -159,6 +258,7 @@ pub const ForwardGlimmer = struct {
     slots: u32,
     eps: f32,
     pipes: [@typeInfo(Kernel).@"enum".field_names.len]pipeline.CudaPipeline = @splat(.{ .handle = null, .max_threads = 0, .shared_mem = 0 }),
+    launcher: Launcher = .{},
     layers: [n_layers]Layer,
     embed: *const Buffer,
     output_norm: *const Buffer,
@@ -304,6 +404,7 @@ pub const ForwardGlimmer = struct {
         }
         for (@typeInfo(Kernel).@"enum".field_names, &self.pipes) |name, *pipe|
             pipe.* = try pipeline.createModulePipeline(self.ctx, kernel_module, source, name);
+        self.launcher = try Launcher.init(self.ctx);
         self.results = try buffer.createBuffer(self.ctx, @sizeOf(Results));
         self.lists = try buffer.aliasBuffer(&self.results, @offsetOf(Results, "lists"), @sizeOf(@FieldType(Results, "lists")));
         try self.checkWeights(model);
@@ -335,9 +436,9 @@ pub const ForwardGlimmer = struct {
         for ([_]*Input{ &self.x, &self.x_out, &self.x_down }) |input| input.deinit();
         for (&self.logit_rows) |*b| buffer.freeBuffer(b);
         for ([_]*Buffer{
-            &self.lists,    &self.head,     &self.sliding,  &self.global,   &self.records, &self.tails,   &self.hidden, &self.delta, &self.act,
-            &self.act_done, &self.queries,  &self.gates,    &self.partials, &self.best,    &self.results, &self.logits, &self.fine,  &self.coarse,
-            &self.ids,      &self.row_plan, &self.spans[0], &self.spans[1], &self.kept,    &self.fresh,
+            &self.lists,    &self.head,     &self.sliding,  &self.global,   &self.records, &self.tails,   &self.hidden,          &self.delta, &self.act,
+            &self.act_done, &self.queries,  &self.gates,    &self.partials, &self.best,    &self.results, &self.logits,          &self.fine,  &self.coarse,
+            &self.ids,      &self.row_plan, &self.spans[0], &self.spans[1], &self.kept,    &self.fresh,   &self.launcher.counts,
         }) |b| buffer.freeBuffer(b);
         for (&self.pipes) |*pipe| pipeline.freePipeline(pipe);
         for (self.copies) |copy| if (copy) |bytes| buffer.freeHost(bytes);
@@ -402,7 +503,7 @@ pub const ForwardGlimmer = struct {
 
     fn check(self: *ForwardGlimmer, cmd: *command.CudaCommand, t: *const loader.LoadedTensor, rows: u32, columns: u32) void {
         const superblocks = rows * (columns / 256);
-        self.launch(cmd, .glimmer_check, .{ groupsOf(superblocks, 4096), 1, 1 }, 256, &.{ &t.gpu_buffer, &self.results }, CheckPush{ .superblocks = superblocks });
+        self.launchAlone(cmd, .glimmer_check, .{ groupsOf(superblocks, 4096), 1, 1 }, 256, &.{ &t.gpu_buffer, &self.results }, CheckPush{ .superblocks = superblocks });
     }
 
     fn repackWeights(self: *ForwardGlimmer, model: *loader.Model) !void {
@@ -441,7 +542,7 @@ pub const ForwardGlimmer = struct {
     }
 
     fn repack(self: *ForwardGlimmer, cmd: *command.CudaCommand, a: *const Buffer, b: *const Buffer, to: *const Buffer, rows: u32, columns: u32, first_panel: u32, split: bool) void {
-        self.launch(cmd, .glimmer_repack, .{ rows / panel_rows, columns / 256, 1 }, 128, &.{ a, b, to }, RepackPush{
+        self.launchAlone(cmd, .glimmer_repack, .{ rows / panel_rows, columns / 256, 1 }, 128, &.{ a, b, to }, RepackPush{
             .groups = columns / 256,
             .first_panel = first_panel,
             .split = @intFromBool(split),
@@ -450,7 +551,7 @@ pub const ForwardGlimmer = struct {
 
     fn clear(self: *ForwardGlimmer, cmd: *command.CudaCommand, b: *const Buffer) void {
         const bytes: u64 = b.size;
-        self.launch(cmd, .glimmer_clear, .{ @intCast(std.math.divCeil(u64, bytes, 65536) catch unreachable), 1, 1 }, 256, &.{b}, bytes);
+        self.launchAlone(cmd, .glimmer_clear, .{ @intCast(std.math.divCeil(u64, bytes, 65536) catch unreachable), 1, 1 }, 256, &.{b}, bytes);
     }
 
     // ---- state --------------------------------------------------------------
@@ -544,8 +645,20 @@ pub const ForwardGlimmer = struct {
 
     // ---- passes -------------------------------------------------------------
 
-    fn launch(self: *const ForwardGlimmer, cmd: *command.CudaCommand, kernel: Kernel, grid: [3]u32, threads: u32, buffers: []const *const Buffer, push: anytype) void {
+    /// The next launch of a pass.
+    fn launch(self: *ForwardGlimmer, cmd: *command.CudaCommand, kernel: Kernel, grid: [3]u32, threads: u32, buffers: []const *const Buffer, push: anytype) void {
+        self.launcher.launch(cmd, &self.pipes[@backingInt(kernel)], grid, threads, buffers, push);
+    }
+
+    /// A launch that is no part of the chain: it and the next one wait in the queue.
+    fn launchAlone(self: *ForwardGlimmer, cmd: *command.CudaCommand, kernel: Kernel, grid: [3]u32, threads: u32, buffers: []const *const Buffer, push: anytype) void {
+        self.launcher.begin();
         cmd.dispatch(&self.pipes[@backingInt(kernel)], grid, .{ threads, 1, 1 }, buffers, &push, @sizeOf(@TypeOf(push)), 0);
+    }
+
+    fn beginCommand(self: *ForwardGlimmer) !command.CudaCommand {
+        self.launcher.begin();
+        return command.beginCommand(self.ctx);
     }
 
     /// Run a pass and give the next tokens of its last `out.len` rows. With
@@ -563,7 +676,10 @@ pub const ForwardGlimmer = struct {
         }
         if (parents) |p| plan.treeRows(tokens, p, rows[0..n]) else for (tokens, rows[0..n]) |t, *row| row.* = plan.plainRow(t);
         // After a pass that failed, no slot's caches are known.
-        errdefer for (self.held) |*held| held.forget();
+        errdefer {
+            for (self.held) |*held| held.forget();
+            self.launcher.restart(ctx);
+        }
         _ = shim.rocm_direct_launches(ctx, 1);
         buffer.upload(ctx, &self.ids, std.mem.sliceAsBytes(ids[0..n]));
         const folds = parents == null and n >= self.fold_from;
@@ -599,8 +715,9 @@ pub const ForwardGlimmer = struct {
 
         const t = plan.tiles(n);
         const across = t.count / t.width;
-        var cmd = try command.beginCommand(ctx);
+        var cmd = try self.beginCommand();
         self.settle(&cmd, settling);
+        self.launcher.pass(n);
         if (parents != null) self.tapped = tapped;
         self.launch(&cmd, .glimmer_embed, .{ n, 1, 1 }, width / 16, &.{ self.embed, &self.ids, &self.hidden }, EmbedPush{ .eps = self.eps });
         for (&self.layers, 0..) |*layer, l| {
@@ -608,6 +725,7 @@ pub const ForwardGlimmer = struct {
             const head_blocks: u32 = if (kind == .global) self.context_blocks else plan.ring / plan.block;
             const block_mask: u32 = if (kind == .global) std.math.maxInt(u32) else plan.ring / plan.block - 1;
             const tap = if (tapped) self.drafter.?.tapOf(l) else null;
+            self.launcher.expect(&layer.front);
             self.norm(&cmd, if (l > 0) self.layers[l - 1].after_ffn else null, layer.attn_norm, .{ .rows = n, .tiles = t.count, .tap = tap });
             self.launch(&cmd, wide(Kernel, "glimmer_front", t.width), .{ across, 2 * heads + 2 * kv_heads, 1 }, 256, &.{
                 &layer.front, &self.x.values, &self.x.scales, &self.row_plan, layer.q_norm,  layer.k_norm, &self.fine,
@@ -631,6 +749,7 @@ pub const ForwardGlimmer = struct {
                 .spans = plan.max_spans,
             };
             const tasks = [3]u32{ span_count[@backingInt(kind)], kv_heads, 1 };
+            self.launcher.expect(&layer.out);
             if (folds) {
                 self.launch(&cmd, .glimmer_attention_fold, tasks, 256, &.{ &self.queries, &layer.cache, &self.row_plan, spans, &self.partials }, attend);
             } else {
@@ -642,7 +761,14 @@ pub const ForwardGlimmer = struct {
                 .kind = @backingInt(kind),
             });
             self.product(&cmd, &layer.out, &self.x_out, attn_width, n, t);
+            self.launcher.expect(&layer.gate_up);
             self.norm(&cmd, layer.after_attn, layer.ffn_norm, .{ .rows = n, .tiles = t.count });
+            if (across == 1) {
+                self.launch(&cmd, wide(Kernel, "glimmer_feed", t.width), .{ feed_blocks, 1, 1 }, 256, &.{
+                    &layer.gate_up, &layer.down, &self.x.values, &self.x.scales, &self.act, &self.x_down.values, &self.x_down.scales, &self.act_done, &self.delta,
+                }, self.launcher.feed(n, t.count));
+                continue;
+            }
             const gate_up = gateUp(Kernel, t);
             self.launch(&cmd, gate_up.kernel, .{ across, gate_up.blocks, 1 }, 256, &.{
                 &layer.gate_up, &self.x.values, &self.x.scales, &self.act, &self.x_down.values, &self.x_down.scales, &self.act_done,
@@ -653,6 +779,7 @@ pub const ForwardGlimmer = struct {
             const count: u32 = @intCast(out.len);
             const h = plan.tiles(count);
             const blocks = self.head_panels / group_panels;
+            self.launcher.expect(&self.head);
             self.norm(&cmd, self.layers[n_layers - 1].after_ffn, self.output_norm, .{ .rows = count, .tiles = h.count, .first = n - count });
             self.launch(&cmd, wide(Kernel, "glimmer_head", h.width), .{ h.count / h.width, blocks, 1 }, 256, &.{ &self.head, &self.x.values, &self.x.scales, &self.best, if (want > 0) &self.logits else &self.best }, HeadPush{
                 .tiles = h.count,
@@ -778,7 +905,7 @@ pub const ForwardGlimmer = struct {
     /// Give the caches, and the drafter, the `n` rows that `keep` chose from the last pass.
     fn settle(self: *ForwardGlimmer, cmd: *command.CudaCommand, n: u32) void {
         if (n == 0) return;
-        self.launch(cmd, .glimmer_commit, .{ n, n_layers, 1 }, 256, &.{ &self.records, &self.sliding, &self.global, &self.kept }, CommitPush{
+        self.launchAlone(cmd, .glimmer_commit, .{ n, n_layers, 1 }, 256, &.{ &self.records, &self.sliding, &self.global, &self.kept }, CommitPush{
             .record_rows = plan.max_tree,
             .slots = self.slots,
             .window_blocks = plan.ring / plan.block,
@@ -792,7 +919,7 @@ pub const ForwardGlimmer = struct {
 
     /// hidden += norm(delta) x `after`, then norm(hidden) x `before` as the
     /// next product's input. `tap` gets the hidden rows.
-    fn norm(self: *const ForwardGlimmer, cmd: *command.CudaCommand, after: ?*const Buffer, before: *const Buffer, r: Rows) void {
+    fn norm(self: *ForwardGlimmer, cmd: *command.CudaCommand, after: ?*const Buffer, before: *const Buffer, r: Rows) void {
         self.launch(cmd, .glimmer_norm, .{ r.rows, 1, 1 }, width / 16, &.{ &self.hidden, &self.delta, after orelse before, before, &self.x.values, &self.x.scales, r.tap orelse &self.delta }, NormPush{
             .tiles = r.tiles,
             .eps_after = 1e-8,
@@ -804,7 +931,7 @@ pub const ForwardGlimmer = struct {
     }
 
     /// delta = a matrix with `width` rows times `x`.
-    fn product(self: *const ForwardGlimmer, cmd: *command.CudaCommand, w: *const Buffer, x: *const Input, columns: u32, rows: u32, t: @TypeOf(plan.tiles(1))) void {
+    fn product(self: *ForwardGlimmer, cmd: *command.CudaCommand, w: *const Buffer, x: *const Input, columns: u32, rows: u32, t: @TypeOf(plan.tiles(1))) void {
         self.launch(cmd, wide(Kernel, "glimmer_product", t.width), .{ t.count / t.width, width / panel_rows / group_panels, 1 }, 256, &.{ w, &x.values, &x.scales, &self.delta }, ProductPush{
             .groups = columns / 256,
             .tiles = t.count,
@@ -966,6 +1093,7 @@ pub const ForwardGlimmer = struct {
             .act = &self.act,
             .act_done = &self.act_done,
             .partials = &self.partials,
+            .launcher = &self.launcher,
         }, self.d.vocab, self.slots);
         @memset(self.drafting[0..self.slots], self.mtpDefaultEnabled());
         self.log_cycles = std.mem.eql(u8, host_io.getenv("ZINC_MTP_ADAPT_LOG") orelse "", "1");
@@ -1070,7 +1198,10 @@ pub const ForwardGlimmer = struct {
             n += 1;
         }
         if (n == 0) return 0;
-        errdefer for (self.held) |*held| held.forget();
+        errdefer {
+            for (self.held) |*held| held.forget();
+            self.launcher.restart(self.ctx);
+        }
         _ = shim.rocm_direct_launches(self.ctx, 1);
         const settling = self.uploadPending();
         for (asked[0..n]) |*text| {
@@ -1078,7 +1209,7 @@ pub const ForwardGlimmer = struct {
             text.first = if (seen[1] == text.pos) seen[0] else text.pos;
         }
         d.place(asked[0..n]);
-        var cmd = try command.beginCommand(self.ctx);
+        var cmd = try self.beginCommand();
         self.settle(&cmd, settling);
         d.draft(&cmd, n);
         try finishCommand(&cmd);
@@ -1100,7 +1231,8 @@ pub const ForwardGlimmer = struct {
     fn computeLogits(self: *ForwardGlimmer) !void {
         const stride = self.head_panels * panel_rows;
         try self.allocateLogits();
-        var cmd = try command.beginCommand(self.ctx);
+        var cmd = try self.beginCommand();
+        self.launcher.pass(1);
         self.launch(&cmd, .glimmer_product_t1, .{ 1, self.head_panels / group_panels, 1 }, 256, &.{ &self.head, &self.x.values, &self.x.scales, &self.logits }, ProductPush{
             .groups = width / 256,
             .tiles = 1,

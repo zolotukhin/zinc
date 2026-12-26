@@ -3018,6 +3018,20 @@ fn glimmerMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_path: []
         }
         for (&checks, [_][]const u8{ "likeliest tokens with drafts", "draws with drafts", "draws with a penalty and drafts" }) |*check, what| check.report(what);
         std.debug.print("GLIMMER 3 replies of {d} tokens in {d} cycles\n", .{ length, cycles });
+        // The time of drafts for some of the texts, which includes making keys and values of the tokens just taken.
+        for (1..settings.len + 1) |n| {
+            const before = fwd.mtpPerf();
+            for (0..25) |_| {
+                var out: [settings.len]Glimmer.Cycle = undefined;
+                try fwd.cycle(texts[0..n], std.math.maxInt(u32), out[0..n]);
+                for (texts[0..n], out[0..n]) |*text, c| {
+                    text.seed = c.next_token;
+                    text.pos += 1 + c.n_accepted;
+                }
+            }
+            const perf = fwd.mtpPerf();
+            std.debug.print("GLIMMER drafts for {d} texts: {d:.2} ms, their checks {d:.2} ms\n", .{ n, (perf.draft_ms - before.draft_ms) / 25, (perf.target_ms - before.target_ms) / 25 });
+        }
         for (0..settings.len) |i| {
             try fwd.setSlotSampler(@intCast(i), null);
             _ = fwd.setSlotDrafting(@intCast(i), false);

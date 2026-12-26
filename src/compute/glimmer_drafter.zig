@@ -66,6 +66,9 @@ const Kernel = enum {
     glimmer_gate_up_t2,
     glimmer_gate_up_t4,
     glimmer_gate_up_wide,
+    glimmer_feed_t1,
+    glimmer_feed_t2,
+    glimmer_feed_t4,
     glimmer_draft_front_t1,
     glimmer_draft_front_t2,
     glimmer_draft_front_t4,
@@ -117,6 +120,7 @@ pub const Shared = struct {
     act: *const Buffer,
     act_done: *const Buffer,
     partials: *const Buffer,
+    launcher: *engine.Launcher,
 };
 
 /// A text's last token, which is not in any cache yet, and the first position
@@ -259,9 +263,9 @@ pub const Drafter = struct {
             buffer.upload(d.ctx, &d.top, std.mem.asBytes(&@as(u32, 0)));
             var cmd = try command.beginCommand(d.ctx);
             for ([_]*const Buffer{ &from[0], second }) |b|
-                d.launch(&cmd, .glimmer_check, .{ divCeil(rows * groups, 4096), 1, 1 }, 256, &.{ b, &d.top }, engine.CheckPush{ .superblocks = rows * groups, .rounded = 1 });
+                d.launchAlone(&cmd, .glimmer_check, .{ divCeil(rows * groups, 4096), 1, 1 }, 256, &.{ b, &d.top }, engine.CheckPush{ .superblocks = rows * groups, .rounded = 1 });
             const both: u32 = if (order.split) 2 else 1;
-            d.launch(&cmd, .glimmer_repack, .{ both * rows / engine.panel_rows, groups, 1 }, 128, &.{ &from[0], second, to }, engine.RepackPush{
+            d.launchAlone(&cmd, .glimmer_repack, .{ both * rows / engine.panel_rows, groups, 1 }, 128, &.{ &from[0], second, to }, engine.RepackPush{
                 .groups = groups,
                 .first_panel = first,
                 .split = @intFromBool(order.split),
@@ -282,7 +286,7 @@ pub const Drafter = struct {
             var to = try engine.panels(d.ctx, rows, columns);
             errdefer buffer.freeBuffer(&to);
             var cmd = try command.beginCommand(d.ctx);
-            d.launch(&cmd, .glimmer_quantize, .{ rows / engine.panel_rows, columns / 256, 1 }, 256, &.{ &from, &to }, columns / 256);
+            d.launchAlone(&cmd, .glimmer_quantize, .{ rows / engine.panel_rows, columns / 256, 1 }, 256, &.{ &from, &to }, columns / 256);
             try engine.finishCommand(&cmd);
             return to;
         }
@@ -364,13 +368,19 @@ pub const Drafter = struct {
         // Attention multiplies the positions it hides by zero, so they must hold numbers.
         var cmd = try command.beginCommand(ctx);
         for ([_]*const Buffer{ &self.cache, &self.own }) |b|
-            self.launch(&cmd, .glimmer_clear, .{ @intCast(std.math.divCeil(usize, b.size, 65536) catch unreachable), 1, 1 }, 256, &.{b}, @as(u64, b.size));
+            self.launchAlone(&cmd, .glimmer_clear, .{ @intCast(std.math.divCeil(usize, b.size, 65536) catch unreachable), 1, 1 }, 256, &.{b}, @as(u64, b.size));
         try engine.finishCommand(&cmd);
     }
 
     // ---- passes -------------------------------------------------------------
 
+    /// The next launch of a pass, part of the engine's chain.
     fn launch(self: *const Drafter, cmd: *command.CudaCommand, kernel: Kernel, grid: [3]u32, threads: u32, buffers: []const *const Buffer, push: anytype) void {
+        self.shared.launcher.launch(cmd, &self.pipes[@backingInt(kernel)], grid, threads, buffers, push);
+    }
+
+    fn launchAlone(self: *const Drafter, cmd: *command.CudaCommand, kernel: Kernel, grid: [3]u32, threads: u32, buffers: []const *const Buffer, push: anytype) void {
+        self.shared.launcher.begin();
         cmd.dispatch(&self.pipes[@backingInt(kernel)], grid, .{ threads, 1, 1 }, buffers, &push, @sizeOf(@TypeOf(push)), 0);
     }
 
@@ -384,11 +394,17 @@ pub const Drafter = struct {
     /// are in place: `kept` says which, and where in which text.
     pub fn addText(self: *const Drafter, cmd: *command.CudaCommand, kept: *const Buffer, n: u32) void {
         const t = plan.tiles(n);
+        const chain = self.shared.launcher;
+        chain.pass(n);
+        chain.expect(&self.tap_mix);
         self.launch(cmd, .glimmer_draft_input, .{ n, n_layers, 1 }, width / 16, &.{ &self.taps, kept, &self.text_in.values, &self.text_in.scales }, GatherPush{
             .tiles = t.count,
             .tap_rows = plan.max_rows,
         });
         self.product(cmd, &self.tap_mix, &self.text_in, &self.text, .{ .columns = n_layers * width, .to = width, .rows = n });
+        // Its keys and values take some rows of every layer's: the first layer's are enough to read ahead.
+        const layer_bytes = self.front.size / n_layers;
+        chain.expectPart(&self.front, layer_bytes * heads / (heads + 2 * kv_heads), layer_bytes * 2 * kv_heads / (heads + 2 * kv_heads));
         self.launch(cmd, .glimmer_norm, .{ n, 1, 1 }, width / 16, &.{ &self.text, &self.text, &self.text_norm, &self.text_norm, &self.text_x.values, &self.text_x.scales, &self.text }, engine.NormPush{
             .tiles = t.count,
             .eps_after = 0,
@@ -420,25 +436,42 @@ pub const Drafter = struct {
         const rows = n * block_rows;
         const s = self.shared;
         const t = plan.tiles(rows);
+        const chain = s.launcher;
+        const layer_bytes = self.front.size / n_layers;
+        chain.pass(rows);
         self.launch(cmd, .glimmer_embed, .{ rows, 1, 1 }, width / 16, &.{ s.embed, &self.ids, &self.h }, engine.EmbedPush{ .eps = self.eps, .raw = 1 });
         var base: ?*const Buffer = null;
         for (&self.layers, 0..) |*l, i| {
             const layer: u32 = @intCast(i);
+            chain.expect(&l.attn_mix);
             self.norm(cmd, base, &l.attn_norm, rows, t.count);
-            self.mix(cmd, &l.attn_mix, &l.attn_base, rows, t.count);
+            self.product(cmd, &l.attn_mix, &self.xq, &self.dyn, .{ .columns = width, .to = mix_rows, .rows = rows });
+            chain.expectPart(&self.front, i * layer_bytes, layer_bytes);
+            self.mix(cmd, &l.attn_base, rows, t.count);
             self.fronts(cmd, &self.xq, &self.places, rows, layer);
+            chain.expect(&l.out);
             self.launch(cmd, .glimmer_draft_attention, .{ n, kv_heads * parts, 1 }, 128, &.{ &self.queries, &self.own, &self.cache, &self.places, s.partials }, DraftAttentionPush{ .layer = layer, .slots = self.slots });
             self.launch(cmd, .glimmer_draft_finish, .{ n, heads / 2, 1 }, 512, &.{ s.partials, &s.x_out.values, &s.x_out.scales }, t.count);
             self.product(cmd, &l.out, s.x_out, &self.y, .{ .columns = heads * head_dim, .to = width, .rows = rows });
+            chain.expect(&l.ffn_mix);
             self.norm(cmd, &l.attn_base, &l.ffn_norm, rows, t.count);
-            self.mix(cmd, &l.ffn_mix, &l.ffn_base, rows, t.count);
-            const gate_up = engine.gateUp(Kernel, t);
-            self.launch(cmd, gate_up.kernel, .{ t.count / t.width, gate_up.blocks, 1 }, 256, &.{
-                &l.gate_up, &self.xq.values, &self.xq.scales, s.act, &s.x_down.values, &s.x_down.scales, s.act_done,
-            }, engine.ProductPush{ .groups = width / 256, .tiles = t.count, .rows = rows, .stride = inner });
-            self.product(cmd, &l.down, s.x_down, &self.y, .{ .columns = inner, .to = width, .rows = rows });
+            self.product(cmd, &l.ffn_mix, &self.xq, &self.dyn, .{ .columns = width, .to = mix_rows, .rows = rows });
+            chain.expect(&l.gate_up);
+            self.mix(cmd, &l.ffn_base, rows, t.count);
+            if (t.count == t.width) {
+                self.launch(cmd, engine.wide(Kernel, "glimmer_feed", t.width), .{ engine.feed_blocks, 1, 1 }, 256, &.{
+                    &l.gate_up, &l.down, &self.xq.values, &self.xq.scales, s.act, &s.x_down.values, &s.x_down.scales, s.act_done, &self.y,
+                }, chain.feed(rows, t.count));
+            } else {
+                const gate_up = engine.gateUp(Kernel, t);
+                self.launch(cmd, gate_up.kernel, .{ t.count / t.width, gate_up.blocks, 1 }, 256, &.{
+                    &l.gate_up, &self.xq.values, &self.xq.scales, s.act, &s.x_down.values, &s.x_down.scales, s.act_done,
+                }, engine.ProductPush{ .groups = width / 256, .tiles = t.count, .rows = rows, .stride = inner });
+                self.product(cmd, &l.down, s.x_down, &self.y, .{ .columns = inner, .to = width, .rows = rows });
+            }
             base = &l.ffn_base;
         }
+        chain.expect(s.head);
         self.norm(cmd, base, &self.out_norm, rows, t.count);
         self.product(cmd, &self.selector, &self.xq, &self.selected, .{ .columns = width, .to = rank, .rows = rows });
         const blocks = self.headBlocks();
@@ -489,9 +522,8 @@ pub const Drafter = struct {
         });
     }
 
-    /// The next block's convolutions' weights, and its input through the first.
-    fn mix(self: *const Drafter, cmd: *command.CudaCommand, weights: *const Buffer, base: *const Buffer, rows: u32, tiles: u32) void {
-        self.product(cmd, weights, &self.xq, &self.dyn, .{ .columns = width, .to = mix_rows, .rows = rows });
+    /// The next block's input through its first convolution, whose weights are in `dyn`.
+    fn mix(self: *const Drafter, cmd: *command.CudaCommand, base: *const Buffer, rows: u32, tiles: u32) void {
         self.launch(cmd, .glimmer_draft_mix, .{ rows, 1, 1 }, width / 16, &.{ &self.x, &self.dyn, base, &self.xq.values, &self.xq.scales }, tiles);
     }
 
