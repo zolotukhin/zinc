@@ -276,6 +276,8 @@ class Loop:
 
     def prologue(self):
         P = self.panels
+        # The compiler does not see that these instructions read scalar registers it may have just written.
+        self.scalar("s_wait_alu depctr_sa_sdst(0)")
         self.load_stage(0, 0)
         for p in range(P):
             self.load_weights(p, 0, ahead=0)

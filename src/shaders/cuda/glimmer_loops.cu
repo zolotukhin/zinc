@@ -15,6 +15,7 @@
     "v144", "v145", "v146", "v147", "v148", "v150", "v151", "v154", "v155", "v158", "v159"
 #if __HIP_DEVICE_COMPILE__
 #define GLIMMER_LOOP_1 \
+    "s_wait_alu depctr_sa_sdst(0)\n" \
     "global_load_b128 v[33:36], v152, %[x0] offset:0\n" \
     "global_load_b128 v[37:40], v152, %[x0] offset:4096\n" \
     "global_load_b128 v[41:44], v152, %[x0] offset:8192\n" \
@@ -662,6 +663,7 @@
     "v230", "v231", "v234", "v235", "v238", "v239"
 #if __HIP_DEVICE_COMPILE__
 #define GLIMMER_LOOP_2 \
+    "s_wait_alu depctr_sa_sdst(0)\n" \
     "global_load_b128 v[65:68], v221, %[x0] offset:0\n" \
     "global_load_b128 v[69:72], v221, %[x0] offset:4096\n" \
     "global_load_b128 v[105:108], v220, %[w0] offset:128\n" \
