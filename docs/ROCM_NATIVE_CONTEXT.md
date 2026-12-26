@@ -296,13 +296,16 @@ mean and largest |Δ log p| of llama.cpp's top token.
 
 | Model                  | Held / peak     | Prefill 4K / 32K / 128K / 258K      | Decode after 4K / 32K / 128K / 258K | Recall at 258K | 200K parity                 |
 | ---------------------- | --------------- | ----------------------------------- | ----------------------------------- | -------------- | --------------------------- |
-| Qwen 3.5 9B            | 10.3 / 12.9 GiB | 2,693 / 2,759 / 1,687 / 1,098 tok/s | 86.9 / 74.4 / 49.4 / 34.7 tok/s     | 9 of 9         | 32/32, 0.019 mean, 0.23 max |
+| Qwen 3.5 9B            | 10.3 / 12.9 GiB | 5,084 / 4,634 / 3,436 / 2,562 tok/s | 86.9 / 74.4 / 49.4 / 34.7 tok/s     | 9 of 9         | 32/32, 0.019 mean, 0.23 max |
 | Qwen 3.6 27B           | 25.5 / 29.2 GiB | 957 / 863 / 536 / 353 tok/s         | 31.8 / 27.8 / 19.3 / 14.0 tok/s     | 9 of 9         | 32/32, 0.012 mean, 0.17 max |
-| Qwen 3.8 27B, NextN on | 27.0 / 30.8 GiB | 952 / 844 / 528 / 350 tok/s         | 70.4 / 47.2 / 23.7 / 18.3 tok/s     | 9 of 9         | 32/32, 0.012 mean, 0.14 max |
+| Qwen 3.8 27B, NextN on | 27.0 / 30.8 GiB | 1,436 / 1,338 / 995 / 741 tok/s     | 70.4 / 47.2 / 23.7 / 18.3 tok/s     | 9 of 9         | 32/32, 0.012 mean, 0.14 max |
 
-The 3.8 row drafts with its NextN block. With `ZINC_MTP=0` its 128K reply is
-the same text and decodes at 19.3 tok/s. With `--parallel 4` the 3.8 server
-fits four F32 slots of 12,288 tokens.
+The prefill of the 9B and of 3.8 27B was measured again after 0.6.0, on prompts of
+4,081, 29,251, 121,061 and 243,404 tokens: the longest takes the 27B 328 seconds.
+Everything else, and the 3.6 row, is from before 0.5.0. The 3.8 row drafts with
+its NextN block. With `ZINC_MTP=0` its 128K reply is the same text and decodes at
+19.3 tok/s. With `--parallel 4` the 3.8 server fits four F32 slots of 12,288
+tokens.
 
 A short prompt at the default context still runs on the Q8 cache and the two
 kernels above, so its output differs slightly from F32's. The rows below are

@@ -46,6 +46,33 @@ pub fn wmmaLaunches(T: u32, o: WmmaTiles) struct { main: WmmaLaunch, tail: ?Wmma
     return .{ .main = .{ .tile = 112, .tiles = T / 112, .first = 0 }, .tail = .{ .tile = tile, .tiles = 1, .first = T - rest } };
 }
 
+/// How many token tiles one launch of the 256-row WMMA GEMMs takes. A launch
+/// that needs more than 1 ms to hand out its blocks uses up the driver's time
+/// slice, and the R9700 then idles for 0.26 ms (Linux 7.2). A long product
+/// therefore goes out in parts. They write different tokens, so they need no
+/// order between them.
+pub fn wmmaTilesPerLaunch(M: u32, K: u32) u32 {
+    const values: u64 = 450_000_000;
+    return @intCast(@max(1, values / (@as(u64, M) * K)));
+}
+
+/// Whether the 112-token tiles of a product of `M` rows run in blocks of 256
+/// rows instead of 128. Such a block takes 1.85 times as long as one of 128
+/// rows, and 1.42 times with Q6_K weights (R9700). That pays unless the `wgps`
+/// processors need more rounds for it: 40 blocks take 32 processors two
+/// rounds, as long as 3.7 rounds with 128 rows, and the 80 blocks of 128 rows
+/// need three.
+pub fn wmmaWideBlocks(M: u32, tiles: u32, six_bits: bool, wgps: u32) bool {
+    if (wgps == 0) return true;
+    const wide: u64 = wmmaRounds(M, 256, tiles, wgps);
+    const narrow: u64 = wmmaRounds(M, 128, tiles, wgps);
+    return wide * @as(u64, if (six_bits) 142 else 185) < narrow * 100;
+}
+
+fn wmmaRounds(M: u32, block: u32, tiles: u32, wgps: u32) u32 {
+    return ((M + block - 1) / block * tiles + wgps - 1) / wgps;
+}
+
 pub const SlotOptions = struct {
     rocm: bool,
     moe: bool,
@@ -222,6 +249,37 @@ test "the Q8_1 scratch covers every WMMA GEMM tile's staging reads" {
             try std.testing.expect(end <= rows + 4720);
         }
         try std.testing.expectEqualSlices(u32, want, crossed[0..n]);
+    }
+}
+
+test "long 256-row WMMA GEMMs go out in parts, short ones whole" {
+    // The projections of Qwen 3.8 27B in a chunk of 36 tiles, and of the 9B.
+    try std.testing.expectEqual(@as(u32, 5), wmmaTilesPerLaunch(17408, 5120));
+    try std.testing.expectEqual(@as(u32, 14), wmmaTilesPerLaunch(6144, 5120));
+    try std.testing.expect(wmmaTilesPerLaunch(1024, 5120) >= 36);
+    try std.testing.expectEqual(@as(u32, 8), wmmaTilesPerLaunch(12288, 4096));
+    try std.testing.expectEqual(@as(u32, 1), wmmaTilesPerLaunch(1 << 18, 1 << 13));
+}
+
+test "few blocks of a WMMA GEMM keep 128 rows where 256 cost another round" {
+    // Measured on the R9700 (32 processors) as one launch of whole tiles, us
+    // with 128 and with 256 rows: 27B ffn_down (5120 x 17408) at 224 tokens
+    // 530 / 660 and at 300 708 / 660, its Q6_K form at 224 874 / 765; 27B
+    // attn_q (6144 x 5120) at 241 261 / 290 and at 349 316 / 295; 9B
+    // ssm_out-sized (4096 x 4096) at 112 63 / 89 and at 508 215 / 235.
+    try std.testing.expect(!wmmaWideBlocks(5120, 2, false, 32));
+    try std.testing.expect(wmmaWideBlocks(5120, 3, false, 32));
+    try std.testing.expect(wmmaWideBlocks(5120, 2, true, 32));
+    try std.testing.expect(!wmmaWideBlocks(6144, 3, false, 32));
+    try std.testing.expect(wmmaWideBlocks(6144, 4, false, 32));
+    try std.testing.expect(!wmmaWideBlocks(4096, 1, false, 32));
+    try std.testing.expect(!wmmaWideBlocks(4096, 5, false, 32));
+    // Long prompts always take 256 rows, and so does a device that does not
+    // say how many processors it has.
+    for ([_]u32{ 1024, 4096, 5120, 6144, 10240, 12288, 17408 }) |M| {
+        var tiles: u32 = 56;
+        while (tiles <= 74) : (tiles += 1) try std.testing.expect(wmmaWideBlocks(M, tiles, false, 32));
+        try std.testing.expect(wmmaWideBlocks(M, 1, false, 0));
     }
 }
 
