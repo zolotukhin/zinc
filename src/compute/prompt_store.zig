@@ -14,6 +14,24 @@ const std = @import("std");
 /// Cache rows per piece of system memory.
 pub const segment_rows: u32 = 4096;
 
+/// How much system memory to give the prompts of an engine with `context`
+/// tokens, whose pieces take `piece` bytes: 8 GiB, or room for two whole
+/// contexts if they take more, but no more than a quarter of what is
+/// `available`. In whole MiB.
+pub fn defaultBudget(piece: usize, context: u32, available: u64) usize {
+    const contexts = 2 * piece * (std.math.divCeil(usize, context, segment_rows) catch unreachable);
+    return @as(usize, @intCast(@min(@max(8 << 30, contexts), available / 4))) >> 20 << 20;
+}
+
+test "prompts set aside get room for two contexts, but a quarter of the memory at most" {
+    const mib = 1 << 20;
+    // 64 pieces hold a context of 262,144 tokens.
+    try std.testing.expectEqual(@as(usize, 2 * 64 * 144 * mib), defaultBudget(144 * mib, 262144, 128 << 30));
+    try std.testing.expectEqual(@as(usize, 8192 * mib), defaultBudget(144 * mib, 4096, 128 << 30));
+    try std.testing.expectEqual(@as(usize, 4096 * mib), defaultBudget(144 * mib, 262144, (16 << 30) + 5));
+    try std.testing.expectEqual(@as(usize, 0), defaultBudget(144 * mib, 262144, 0));
+}
+
 /// `Device` moves rows and holds what a checkpoint keeps besides them:
 /// - `State`: that part, with `bytes() usize`, `deinit(Device) void`, and
 ///   `covers(*const State) bool`: whether the rows of a prompt with this state

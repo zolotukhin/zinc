@@ -90,8 +90,7 @@ pub const Forward = union(enum) {
 
     fn computedPrefillTokens(self: Forward, total: usize) usize {
         return total -| switch (self) {
-            .inkling => @as(usize, 0),
-            .glimmer => |model| if (comptime is_rocm) model.last_prefill_cached else unreachable,
+            inline .inkling, .glimmer => |model| if (comptime is_rocm) model.last_prefill_cached else unreachable,
             inline .gemma, .qwen => |f| f.last_prefill_cached,
         };
     }
@@ -142,8 +141,10 @@ pub const Forward = union(enum) {
     /// its end, as the other models always do.
     fn watchPrompt(self: Forward, watch: ?*PromptWatch) void {
         switch (self) {
-            .gemma, .inkling, .glimmer => {},
-            .qwen => |q| q.prefill_check = if (watch) |w| .{ .context = w, .ask = PromptWatch.ask, .paused_at = w.paused_at } else null,
+            .gemma, .glimmer => {},
+            inline .qwen, .inkling => |f| if (comptime @TypeOf(f) != noreturn) {
+                f.prefill_check = if (watch) |w| .{ .context = w, .ask = PromptWatch.ask, .paused_at = w.paused_at } else null;
+            },
         }
     }
 
@@ -404,6 +405,8 @@ pub const ServeEngine = struct {
             .qwen => |q| prepareMtp(q),
             inline .inkling, .glimmer => |model| if (comptime is_rocm) prepareMtp(model) else unreachable,
         };
+        // Once its drafter is there, whose caches count too.
+        if (comptime is_rocm) if (fwd == .inkling) fwd.inkling.keepPrompts();
         log.info("CUDA serve engine ready: {d} slots × {d} ctx, eos={d}, eot={?d}, mtp_supported={}, mtp_default={}", .{
             nslots, slot_ctx, eos, eot, capability.supports_mtp, capability.default_enabled,
         });

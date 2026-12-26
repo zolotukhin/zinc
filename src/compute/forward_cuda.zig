@@ -55,6 +55,7 @@ const tokenizer = @import("../model/tokenizer.zig");
 const qwen4_cuda = @import("qwen4_cuda.zig");
 const host_parallel = @import("host_parallel.zig");
 const prompt_lookup = @import("prompt_lookup.zig");
+const prompt_memory = @import("prompt_memory.zig");
 const prompt_store = @import("prompt_store.zig");
 const qwen4_draft_count = @import("qwen4_draft_count.zig");
 const qwen4_dflash = @import("qwen4_dflash.zig");
@@ -2380,9 +2381,7 @@ const PromptDevice = struct {
 
     /// Null also when the host would be left short.
     pub fn alloc(self: PromptDevice, bytes: usize) ?CudaBuffer {
-        if (comptime !is_rocm or is_level_zero) return null;
-        if (host_memory.available()) |available| if (bytes +| native_memory_estimate.qwen4_split_host_reserve_bytes > available) return null;
-        return buffer.createHostBuffer(self.fwd.ctx, bytes) catch null;
+        return if (comptime is_rocm and !is_level_zero) prompt_memory.alloc(self.fwd.ctx, bytes) else null;
     }
 
     pub fn free(_: PromptDevice, memory: *CudaBuffer) void {
@@ -3065,7 +3064,7 @@ pub const ForwardCuda = struct {
     /// (error.PromptPaused: the same call reads on after `prefill_paused_at`).
     prefill_check: ?PromptCheck = null,
     prefill_paused_at: usize = 0,
-    // Opt-in, single-slot prefix checkpoint. KV before the checkpoint remains
+    // The one slot's prefix checkpoint (promptCacheOn). KV before it remains
     // in place; recurrent/conv state and the NextN cross-input are copied out
     // before decode can advance them. Exact token equality guards every reuse.
     prompt_cache: ?PromptCache = null,
@@ -4584,6 +4583,12 @@ pub const ForwardCuda = struct {
         self.argmax_scratch = try buffer.createBuffer(ctx, @as(usize, n_slots) * @sizeOf(u32));
         self.tok_scratch = try buffer.createBuffer(ctx, @as(usize, n_slots) * @sizeOf(u32));
         self.embed_host = try self.allocator.alloc(f32, @as(usize, n_slots) * d.n_embd);
+        if (reuse_single and self.promptCacheOn()) {
+            // Now rather than at the first prompt, so that the F16 weight cache
+            // leaves room for it.
+            _ = self.ensurePromptCache() catch |err| log.warn("prompt checkpoint unavailable ({s})", .{@errorName(err)});
+            try self.keepPrompts();
+        }
     }
 
     pub fn freeSlotState(self: *ForwardCuda) void {
@@ -6154,10 +6159,9 @@ pub const ForwardCuda = struct {
             requested;
         const prime_chunks = tokens.len > chunk and self.mtpEnabled() and !self.force_block_ssm;
         // A served conversation resends its history every turn: an agent loop
-        // otherwise prefills the whole of it again for each tool result. Qwen4
-        // checkpoints by default, one checkpoint per request slot; other
-        // hybrids keep the opt-in, with one slot.
-        const cache_on = (self.n_slots == 1 or self.q4_slots != null) and envFlag("ZINC_PROMPT_CACHE", self.q4 != null);
+        // otherwise prefills the whole of it again for each tool result. A
+        // one-slot server checkpoints it, and so does each of Qwen4's slots.
+        const cache_on = (self.n_slots == 1 or self.q4_slots != null) and self.promptCacheOn();
         if (cache_on) self.recallPrompt(tokens, prime_chunks);
         self.last_prefill_cached = if (cache_on) try self.restorePromptPrefix(tokens, prime_chunks) else 0;
         self.own_rows = @intCast(self.last_prefill_cached);
@@ -6231,21 +6235,24 @@ pub const ForwardCuda = struct {
         return next;
     }
 
-    /// Keep prompts that lose the cache to another request, in at most
-    /// ZINC_PROMPT_CACHE_MB of system memory. By default that is 8 GiB, or room
-    /// for two whole contexts if they take more, but no more than a quarter of
-    /// what is available. 0 keeps none.
+    /// Whether a prompt leaves a checkpoint, from which the conversation's next
+    /// turn goes on. ZINC_PROMPT_CACHE=0 reads every prompt in full, and =1
+    /// checkpoints also on CUDA and where only the reduced-memory placement
+    /// fits the card, which leaves no room for one.
+    fn promptCacheOn(self: *const ForwardCuda) bool {
+        return envFlag("ZINC_PROMPT_CACHE", self.q4 != null or (is_rocm and !is_level_zero and !self.model.placement.host_embeddings));
+    }
+
+    /// Keep prompts that lose the cache to another request, in as much system
+    /// memory as prompt_memory.budget says.
     fn keepPrompts(self: *ForwardCuda) !void {
         if (comptime !is_rocm or is_level_zero) return;
-        if (self.prompts != null or !envFlag("ZINC_PROMPT_CACHE", self.q4 != null)) return;
-        const mib = 1024 * 1024;
+        if (self.prompts != null or !self.promptCacheOn()) return;
         const piece = try self.promptPieceBytes();
-        const contexts = 2 * piece * (std.math.divCeil(usize, self.max_ctx, prompt_store.segment_rows) catch unreachable);
-        const default = @min(@max(8192, contexts / mib), (host_memory.available() orelse 0) / 4 / mib);
-        const budget = @as(usize, envU32("ZINC_PROMPT_CACHE_MB", @intCast(default))) * mib;
+        const budget = prompt_memory.budget(piece, self.max_ctx);
         if (budget == 0) return;
         self.prompts = .{ .allocator = self.allocator, .budget = budget, .segment_bytes = piece };
-        log.info("Prompt cache: prompts that lose the KV cache to another request keep up to {d} MiB of system memory", .{budget / mib});
+        log.info("Prompt cache: prompts that lose the KV cache to another request keep up to {d} MiB of system memory", .{budget >> 20});
     }
 
     fn freePrompts(self: *ForwardCuda) void {
@@ -7818,6 +7825,7 @@ pub const ForwardCuda = struct {
         };
         const n_limit: u32 = @min(max_drafts, @min(mtp_qwen3_max_draft, want_drafts));
         std.debug.assert(n_limit > 0);
+        try self.holdRows(@min(self.max_ctx, pos + n_limit + 1));
 
         var phase_timer = try host_io.Timer.start();
         buffer.upload(self.ctx, &self.mtp.?.h_input, std.mem.sliceAsBytes(self.mtp.?.pending_h));
@@ -11517,6 +11525,8 @@ pub const ForwardCuda = struct {
         const d = self.d;
         const ctx = self.ctx;
         if (self.kv_k_slots == null) return error.SlotStateNotAllocated;
+        // Prompts set aside may have rows where this one writes.
+        if (self.n_slots == 1) for (positions) |pos| try self.holdRows(pos + 1);
         const B: u32 = @intCast(tokens.len);
         std.debug.assert(positions.len == B and slots.len == B and out.len == B);
         const f4 = @sizeOf(f32);

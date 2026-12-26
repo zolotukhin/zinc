@@ -430,7 +430,8 @@ builds after 0.5.1, the block drafter (below) as `dflash.gguf`. The download is
   when it had to be read again. `ZINC_PROMPT_CACHE_MB` sets the memory this
   may take (by default enough for two whole contexts and at least 8192, but
   at most a quarter of what is available; `0` turns it off). See
-  [Conversations that take turns](ROCM_AGENT_CONTEXT.md#conversations-that-take-turns).
+  [Conversations that take turns](ROCM_AGENT_CONTEXT.md#conversations-that-take-turns),
+  which also has Qwen 3.5-3.8 and Inkling.
 - **Thinking.** `enable_thinking: true` sets the template's reasoning effort to
   `high`; false or unset sets it to `off`. On ROCm the reply carries the
   model's reasoning inline, ending at `</think>`, as it does for the other

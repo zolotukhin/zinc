@@ -14,6 +14,9 @@ const command = @import("../cuda/command.zig");
 const shim = @import("../cuda/c.zig").shim;
 const dspark = @import("inkling_dspark.zig");
 const depth_policy = @import("inkling_draft_depth.zig");
+const prompt_memory = @import("prompt_memory.zig");
+const prompt_store = @import("prompt_store.zig");
+const PromptCheck = @import("forward_cuda.zig").PromptCheck;
 const DraftDepth = depth_policy.Depth;
 
 const log = std.log.scoped(.forward_inkling);
@@ -485,6 +488,81 @@ const Verification = struct {
     }
 };
 
+/// The state after a prompt's first tokens, but for their rows in the global
+/// visits' caches: every visit's convolution history and the sliding visits'
+/// rings, and the drafter's rings when it read the tokens too.
+const PromptState = struct {
+    /// One after the other in system memory (ForwardInkling.movePromptState).
+    memory: Buffer,
+    drafted: bool,
+
+    pub fn bytes(self: *const PromptState) usize {
+        return self.memory.size;
+    }
+
+    pub fn deinit(self: *PromptState, _: PromptDevice) void {
+        buffer.freeBuffer(&self.memory);
+    }
+
+    /// The drafter has rows of a prompt only when it read it.
+    pub fn covers(self: *const PromptState, other: *const PromptState) bool {
+        return self.accepts(other.drafted);
+    }
+
+    /// Whether a prompt can go on from here, with a drafter or without.
+    fn accepts(self: *const PromptState, drafting: bool) bool {
+        return self.drafted or !drafting;
+    }
+};
+
+/// The device caches and the system memory behind `ForwardInkling.prompts`.
+const PromptDevice = struct {
+    fwd: *ForwardInkling,
+
+    pub const State = PromptState;
+    /// System memory that kernels read and write over the bus.
+    pub const Memory = Buffer;
+
+    pub fn alloc(self: PromptDevice, bytes: usize) ?Buffer {
+        return prompt_memory.alloc(self.fwd.ctx, bytes);
+    }
+
+    pub fn free(_: PromptDevice, memory: *Buffer) void {
+        buffer.freeBuffer(memory);
+    }
+
+    pub fn saveRows(self: PromptDevice, to: *const Buffer, first: u32, count: u32) !void {
+        try self.fwd.movePromptRows(to, first, count, true);
+    }
+
+    pub fn loadRows(self: PromptDevice, from: *const Buffer, first: u32, count: u32) !void {
+        try self.fwd.movePromptRows(from, first, count, false);
+    }
+};
+
+const Prompts = prompt_store.PromptStore(PromptDevice);
+
+/// What a prompt asks of a state it is to go on from.
+const PromptNeed = struct {
+    drafting: bool,
+
+    pub fn accepts(self: PromptNeed, state: *const PromptState) bool {
+        return state.accepts(self.drafting);
+    }
+};
+
+/// The current prompt's first tokens and the state after them, from which its
+/// conversation's next turn goes on.
+const Checkpoint = struct {
+    tokens: []const u32,
+    state: PromptState,
+
+    /// Whether `ids` begin with its tokens and go on.
+    fn leads(self: *const Checkpoint, ids: []const u32) bool {
+        return self.tokens.len < ids.len and std.mem.startsWith(u32, ids, self.tokens);
+    }
+};
+
 pub const ForwardInkling = struct {
     const Cycle = struct {
         next_token: u32,
@@ -551,6 +629,18 @@ pub const ForwardInkling = struct {
     /// (ZINC_INKLING_DSPARK_HEAD); the same rows as inkling_verify_q6_N.
     head_rows: bool = true,
     verifying: bool = false,
+    /// A server's prompts leave a checkpoint (keepPrompts).
+    keeps_prompts: bool = false,
+    checkpoint: ?Checkpoint = null,
+    /// Prompts that lost the caches to another one, or may.
+    /// Null without system memory for them (ZINC_PROMPT_CACHE_MB).
+    prompts: ?Prompts = null,
+    /// Below this row, no global cache holds a kept prompt's only copy.
+    own_rows: u32 = 0,
+    /// Tokens of the last prompt that a checkpoint spared.
+    last_prefill_cached: usize = 0,
+    /// Asked between a prompt's chunks. Only `give_up` changes anything here.
+    prefill_check: ?PromptCheck = null,
 
     pub fn init(allocator: std.mem.Allocator, model: *loader.Model, max_ctx: u32) !ForwardInkling {
         const d = try Layout.read(&model.gguf_file);
@@ -669,6 +759,8 @@ pub const ForwardInkling = struct {
     }
 
     pub fn deinit(self: *ForwardInkling) void {
+        self.dropCheckpoint();
+        if (self.prompts) |*store| store.deinit(.{ .fwd = self });
         if (self.draft) |*draft| draft.deinit();
         if (self.verification) |*verify| verify.deinit();
         for (self.graphs) |graph| shim.cuda_graph_free(graph);
@@ -801,17 +893,286 @@ pub const ForwardInkling = struct {
         return self.prefillBatched(ids);
     }
 
+    /// Read a prompt. With keepPrompts, from the last chunk border up to which
+    /// the caches or a prompt set aside hold the same tokens: the chunks after
+    /// it are those of a prompt read in full, and so are their results.
     pub fn prefillBatched(self: *ForwardInkling, ids: []const u32) !u32 {
         if (ids.len == 0 or ids.len > self.max_ctx) return error.InvalidInklingBatch;
-        var start: usize = 0;
-        while (start < ids.len) {
-            const end = start + inkling.promptChunkRows(ids.len - start, self.prefill_batch);
+        const batch = self.prefill_batch;
+        const kept = if (self.keeps_prompts) try self.resumePrompt(ids) else 0;
+        self.last_prefill_cached = kept;
+        // The template's end and the start of the reply change with the next
+        // turn: they stay behind the checkpoint.
+        const checkpoint = if (self.keeps_prompts) (ids.len -| 64) / batch * batch else 0;
+        if (kept > 0 and checkpoint <= kept and self.checkpoint == null) self.keepState(ids[0..kept]);
+        // Prompts of one application begin alike, with its instructions and
+        // tools. Where this one parts from one set aside, the next may too.
+        const shared: usize = if (self.prompts) |*store| store.commonPrefix(ids) / batch * batch else 0;
+        var start = kept;
+        while (true) {
+            if (start > kept) {
+                if (self.prefill_check) |check| if (check.ask(check.context) == .give_up) {
+                    // What was read serves the client's next try.
+                    if (self.keeps_prompts) self.keepState(ids[0..start]);
+                    log.info("Stopped reading a prompt after {d} of {d} tokens", .{ start, ids.len });
+                    return error.PromptStopped;
+                };
+                if (start == checkpoint) self.keepState(ids[0..start]) else if (start == shared and start < checkpoint) self.sharePrompt(ids[0..start]);
+            }
+            const end = start + inkling.promptChunkRows(ids.len - start, batch);
             const result = try self.runChunk(ids[start..end], @intCast(start), end == ids.len);
             if (end == ids.len) return result;
             start = end;
         }
-        unreachable;
     }
+
+    /// A server calls this once, when its drafter is there: prompts leave a
+    /// checkpoint, from which their conversation's next turn goes on instead of
+    /// reading everything again, also after other requests.
+    pub fn keepPrompts(self: *ForwardInkling) void {
+        if (std.mem.eql(u8, host_io.getenv("ZINC_PROMPT_CACHE") orelse "1", "0")) return;
+        self.keeps_prompts = true;
+        const piece = self.promptPieceBytes();
+        const budget = prompt_memory.budget(piece, self.max_ctx);
+        if (budget == 0) return;
+        self.prompts = .{ .allocator = self.allocator, .budget = budget, .segment_bytes = piece };
+        log.info("Prompt cache: prompts that lose the KV cache to another request keep up to {d} MiB of system memory", .{budget >> 20});
+    }
+
+    /// Bring the device to the state after the most tokens of `ids` that a
+    /// checkpoint holds, and return how many. The current prompt is set aside
+    /// unless `ids` go on from its own.
+    fn resumePrompt(self: *ForwardInkling, ids: []const u32) !usize {
+        const need = PromptNeed{ .drafting = self.draft_active };
+        const here = if (self.checkpoint) |*c| (if (c.leads(ids) and need.accepts(&c.state)) c.tokens.len else 0) else 0;
+        if (self.prompts) |*store| {
+            const wanted = store.find(ids, need);
+            if (here == 0 or (wanted != null and wanted.?.tokens.len > here)) {
+                // Making room for the current prompt costs the oldest their place.
+                if (wanted) |prompt| store.touch(prompt);
+                self.setAsidePrompt();
+                return if (store.find(ids, need)) |prompt| self.bringBackPrompt(store, prompt) else 0;
+            }
+        }
+        if (here == 0) return 0;
+        const c = &self.checkpoint.?;
+        try self.movePromptState(&c.state, false);
+        self.goOnFrom(@intCast(here), c.state.drafted);
+        log.info("Reused {d}/{d} prompt tokens from a checkpoint", .{ here, ids.len });
+        return here;
+    }
+
+    /// Make `prompt` the current one: its rows are in the caches again, and the
+    /// device in the state after its last token. 0 when that failed.
+    fn bringBackPrompt(self: *ForwardInkling, store: *Prompts, prompt: *Prompts.Prompt) usize {
+        const device = PromptDevice{ .fwd = self };
+        const n = prompt.tokens.len;
+        const saved = prompt.rows.count;
+        const drafted = prompt.state.drafted;
+        var timer: ?host_io.Timer = host_io.Timer.start() catch null;
+        const ok = if (self.loadPrompt(store, prompt)) true else |err| failed: {
+            log.warn("A prompt set aside did not come back ({s}); reading it again", .{@errorName(err)});
+            break :failed false;
+        };
+        store.release(device, prompt, ok);
+        if (!ok) return 0;
+        self.goOnFrom(@intCast(n), drafted);
+        log.info("Prompt cache: {d} tokens are back, {d} of them from system memory, in {d:.1} ms", .{ n, saved, milliseconds(&timer) });
+        return n;
+    }
+
+    fn loadPrompt(self: *ForwardInkling, store: *Prompts, prompt: *Prompts.Prompt) !void {
+        try store.bringBack(.{ .fwd = self }, prompt);
+        try self.movePromptState(&prompt.state, false);
+    }
+
+    /// The device holds the state after `n` tokens of the text that follows.
+    fn goOnFrom(self: *ForwardInkling, n: u32, drafted: bool) void {
+        self.next_position = n;
+        self.own_rows = n;
+        if (drafted) self.draft.?.position = n;
+    }
+
+    /// Make the state after `tokens`, which the device holds, the current
+    /// prompt's checkpoint. Without memory for it the prompt has none.
+    fn keepState(self: *ForwardInkling, tokens: []const u32) void {
+        // Its memory serves again. The rows before it stay as they are.
+        const last = self.checkpoint;
+        self.checkpoint = null;
+        if (last) |c| self.allocator.free(c.tokens);
+        const state = self.savePromptState(if (last) |c| c.state.memory else null) catch |err| {
+            log.warn("Prompt checkpoint unavailable ({s}); continuing without reuse", .{@errorName(err)});
+            return;
+        };
+        const own = self.allocator.dupe(u32, tokens) catch {
+            var memory = state.memory;
+            return buffer.freeBuffer(&memory);
+        };
+        self.checkpoint = .{ .tokens = own, .state = state };
+    }
+
+    /// Keep the beginning `tokens`, up to which the prompt was read, for others
+    /// that start with it.
+    fn sharePrompt(self: *ForwardInkling, tokens: []const u32) void {
+        const store = &self.prompts.?;
+        const state = self.savePromptState(null) catch return;
+        store.addShared(.{ .fwd = self }, tokens, state) catch return;
+        log.info("Prompt cache: kept the {d} tokens this prompt begins with, as another did", .{tokens.len});
+    }
+
+    /// Copy the device's state to `into`, which held one, or to new memory.
+    fn savePromptState(self: *ForwardInkling, into: ?Buffer) !PromptState {
+        const state = PromptState{
+            .memory = into orelse prompt_memory.alloc(self.ctx, self.promptStateBytes()) orelse return error.OutOfMemory,
+            .drafted = self.draft_active and self.draft.?.position == self.next_position,
+        };
+        errdefer {
+            var memory = state.memory;
+            buffer.freeBuffer(&memory);
+        }
+        try self.movePromptState(&state, true);
+        return state;
+    }
+
+    /// Another text takes the caches: the current prompt goes to the store, or
+    /// is forgotten.
+    fn setAsidePrompt(self: *ForwardInkling) void {
+        self.own_rows = 0;
+        const store = if (self.prompts) |*store| store else return self.dropCheckpoint();
+        const device = PromptDevice{ .fwd = self };
+        const c = self.checkpoint orelse return store.forgetCurrent(device);
+        self.checkpoint = null;
+        store.setAside(device, c.tokens, c.state) catch |err|
+            log.debug("Prompt cache: a prompt was not kept ({s})", .{@errorName(err)});
+    }
+
+    fn dropCheckpoint(self: *ForwardInkling) void {
+        if (self.checkpoint) |*c| {
+            c.state.deinit(.{ .fwd = self });
+            self.allocator.free(c.tokens);
+        }
+        self.checkpoint = null;
+    }
+
+    /// The current text is about to write cache rows up to `end`: none of them
+    /// may stay the only copy of a prompt set aside.
+    fn claimRows(self: *ForwardInkling, end: u32) void {
+        if (end <= self.own_rows) return;
+        const store = if (self.prompts) |*store| store else return;
+        const reach = @min(self.max_ctx, std.mem.alignForward(u32, end, prompt_store.segment_rows));
+        const from = self.own_rows;
+        const before = store.copied;
+        self.own_rows = reach;
+        var timer: ?host_io.Timer = host_io.Timer.start() catch null;
+        store.protect(.{ .fwd = self }, from, reach);
+        if (store.copied > before) log.info("Prompt cache: copied the rows of {d} tokens to system memory in {d:.1} ms; it holds {d} MiB", .{ store.copied - before, milliseconds(&timer), store.held >> 20 });
+    }
+
+    /// The K and V caches with a row for every position of the context: the
+    /// global visits', then the drafter's.
+    const WholeCaches = struct {
+        fwd: *const ForwardInkling,
+        next_visit: usize = 0,
+        next_draft: usize = 0,
+
+        fn next(self: *WholeCaches) ?[2]*const Buffer {
+            const fwd = self.fwd;
+            while (self.next_visit < fwd.visits.len) {
+                const visit = &fwd.visits[self.next_visit];
+                self.next_visit += 1;
+                if (!fwd.d.sliding[fwd.d.physicalLayer(visit.index)]) return .{ &visit.k, &visit.v };
+            }
+            const draft = if (fwd.draft) |*draft| draft else return null;
+            while (self.next_draft < draft.cache.len) {
+                const cache = &draft.cache[self.next_draft];
+                self.next_draft += 1;
+                if (cache.window == 0) return .{ &cache.k, &cache.v };
+            }
+            return null;
+        }
+    };
+
+    /// Memory that a piece of a prompt set aside takes (movePromptRows).
+    fn promptPieceBytes(self: *const ForwardInkling) usize {
+        var caches = WholeCaches{ .fwd = self };
+        var row: usize = 0;
+        while (caches.next()) |pair| for (pair) |cache| {
+            row += cache.size / self.max_ctx;
+        };
+        return std.mem.alignForward(usize, prompt_store.segment_rows * row, buffer.map_page);
+    }
+
+    /// Copy rows [first, first + count) of the whole-context caches, all in one
+    /// piece, to `piece` or back.
+    fn movePromptRows(self: *ForwardInkling, piece: *const Buffer, first: u32, count: u32, save: bool) !void {
+        const rows = prompt_store.segment_rows;
+        var move = try Move.begin(self, piece, save);
+        var caches = WholeCaches{ .fwd = self };
+        while (caches.next()) |pair| for (pair) |cache| {
+            const row = cache.size / self.max_ctx;
+            try move.copy(cache, first * row, move.at + first % rows * row, count * row);
+            move.at += rows * row;
+        };
+        try move.finish();
+    }
+
+    /// Memory for the state after a prompt's tokens (movePromptState).
+    fn promptStateBytes(self: *const ForwardInkling) usize {
+        var bytes: usize = 0;
+        for (self.visits) |*visit| {
+            bytes += visit.convolution.size;
+            if (self.d.sliding[self.d.physicalLayer(visit.index)]) bytes += visit.k.size + visit.v.size;
+        }
+        if (self.draft) |*draft| for (&draft.cache) |*cache| if (cache.window != 0) {
+            bytes += cache.k.size + cache.v.size;
+        };
+        return bytes;
+    }
+
+    /// Copy what PromptState holds between the device and its memory.
+    fn movePromptState(self: *ForwardInkling, state: *const PromptState, save: bool) !void {
+        var move = try Move.begin(self, &state.memory, save);
+        for (self.visits) |*visit| {
+            try move.whole(&visit.convolution);
+            if (self.d.sliding[self.d.physicalLayer(visit.index)]) for ([2]*const Buffer{ &visit.k, &visit.v }) |ring| try move.whole(ring);
+        }
+        if (state.drafted) for (&self.draft.?.cache) |*cache| if (cache.window != 0) for ([2]*const Buffer{ &cache.k, &cache.v }) |ring| try move.whole(ring);
+        try move.finish();
+    }
+
+    /// Copies between device buffers and one piece of system memory, by
+    /// kernels: HIP's own do not take it.
+    const Move = struct {
+        fwd: *ForwardInkling,
+        cmd: command.CudaCommand,
+        host: *const Buffer,
+        save: bool,
+        /// Where the next buffer goes in `host`.
+        at: usize = 0,
+
+        fn begin(fwd: *ForwardInkling, host: *const Buffer, save: bool) !Move {
+            return .{ .fwd = fwd, .cmd = try command.beginCommand(fwd.ctx), .host = host, .save = save };
+        }
+
+        fn whole(self: *Move, device: *const Buffer) !void {
+            try self.copy(device, 0, self.at, device.size);
+            self.at += device.size;
+        }
+
+        /// `size` bytes from byte `from` of `device` to byte `to` of the system
+        /// memory, or back.
+        fn copy(self: *Move, device: *const Buffer, from: usize, to: usize, size: usize) !void {
+            var near = try buffer.aliasBuffer(device, from, size);
+            defer buffer.freeBuffer(&near);
+            var far = try buffer.aliasBuffer(self.host, to, size);
+            defer buffer.freeBuffer(&far);
+            self.fwd.copy(&self.cmd, if (self.save) &near else &far, if (self.save) &far else &near, @intCast(size / @sizeOf(f32)));
+        }
+
+        fn finish(self: *Move) !void {
+            if (shim.rocm_commit_and_wait_checked(self.cmd.handle) == 0) return error.InklingDispatchFailed;
+        }
+    };
 
     pub fn prefillStep(self: *ForwardInkling, id: u32, position: u32) !void {
         _ = try self.runChunk(&.{id}, position, false);
@@ -907,6 +1268,9 @@ pub const ForwardInkling = struct {
         for (ids) |id| if (id >= self.d.vocab) return error.InvalidInklingToken;
 
         const count: u32 = @intCast(ids.len);
+        // A text that starts over takes the caches from the one before it.
+        if (position == 0) self.setAsidePrompt();
+        self.claimRows(position + count);
         var input: [max_prefill_batch + 1]u32 = undefined;
         input[0] = position;
         @memcpy(input[1..][0..count], ids);
@@ -1562,6 +1926,10 @@ fn prefillBatchSetting() !u32 {
         return error.InvalidInklingPrefillBatch;
     }
     return rows;
+}
+
+fn milliseconds(timer: *?host_io.Timer) f64 {
+    return if (timer.*) |*t| @as(f64, @floatFromInt(t.read())) / std.time.ns_per_ms else 0;
 }
 
 fn tuningEnabled(name: [:0]const u8) bool {
