@@ -55,6 +55,14 @@ default are validated on `main` and are not release-qualification rows. 0.5.1
 has no allocation failure probe either: the probe replaces one resident model
 with another, and one ROCm model is left.
 
+**0.6.0 keeps 0.5.1's scope.** The Intel host was unreachable again when it was
+cut, so its Vulkan archive is qualified on `vulkan-rdna4` and no Intel hardware
+checked it. 0.6.0 changes no Vulkan inference code. Its model rows are those of
+0.5.1: Qwen 3.8 27B at 4,096 tokens on both profiles, plus Gemma 4 26B-A4B and
+Gemma 4 31B at 4,096 tokens on `vulkan-rdna4`. Qwen4 35B-A3B at up to 1,048,576
+tokens and Muse Glimmer 1.5 are validated on `main` and are not
+release-qualification rows.
+
 A scope without a Vulkan profile is still
 supported: the release notes then leave out the Vulkan install and Intel
 sections.
