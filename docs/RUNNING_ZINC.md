@@ -92,21 +92,30 @@ drafting-mode step instead of replaying a HIP graph,
 `ZINC_INKLING_VERIFY_GROUPED_FROM=3` verifies one or two drafts row by row,
 and `ZINC_INKLING_DSPARK_HEAD=0` selects the previous output-head kernels.
 
-Decode speed with drafting, relative to drafting off, on an R9700 at the
-defaults (five drafts per cycle). The runs were interleaved on a busy host,
-so the table gives ratios, not absolute speeds.
+Decode speed on an R9700 at the defaults (five drafts per cycle), one greedy
+request at a time, medians of nine (2026-12-26). The replies are the same with
+and without drafting:
 
-| Prompt                              | Defaults | Earlier builds (every draft verified) |
-| ----------------------------------- | -------: | ------------------------------------: |
-| core                                |     1.10 |                                  0.80 |
-| context-medium                      |     1.29 |                                  1.04 |
-| context-long                        |     1.18 |                                  0.91 |
-| decode-extended                     |     1.26 |                                  0.99 |
-| translation, where most drafts fail |     0.89 |                                  0.46 |
+| Benchmark prompt | Prompt tokens | Drafting off |          On | Change |
+| ---------------- | ------------: | -----------: | ----------: | -----: |
+| core             |            53 |   84.8 tok/s |  89.6 tok/s |    +6% |
+| context-medium   |           213 |   81.2 tok/s |  98.6 tok/s |   +21% |
+| context-long     |           336 |   81.1 tok/s |  93.2 tok/s |   +15% |
+| decode-extended  |            73 |   81.8 tok/s | 100.9 tok/s |   +23% |
+
+On a translation prompt, where most drafts fail, drafting costs 11%. 0.5.1
+verified every draft, and was slower with drafting on three of these four prompts.
 
 Select MTP in browser chat or set `enable_mtp: true` on an API request.
 Use `ZINC_INKLING_DSPARK_DEFAULT=1` to enable it by default or to use it for
-terminal prompts. [Comparison with llama.cpp and long-context measurements](/blog/2026-11-26-inkling-2-mini-amd-rx-9070-xt-radeon-ai-pro-r9700-benchmarks/).
+terminal prompts. [Long-context measurements of November](/blog/2026-11-26-inkling-2-mini-amd-rx-9070-xt-radeon-ai-pro-r9700-benchmarks/).
+
+### Long conversations on ROCm
+
+The next turn of a conversation reads only what is new, from the last multiple of
+1,024 tokens on, also when other requests came in between: the second turn of a
+33,000-token conversation starts after 2.7 seconds on an R9700 instead of 41.
+[How that works](ROCM_AGENT_CONTEXT.md#reuse-repeated-prompt-prefixes).
 
 ### Prompt chunk size on ROCm
 

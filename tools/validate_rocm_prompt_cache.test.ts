@@ -11,7 +11,7 @@ function results(hits: number[]) {
 
 test('cache validator rejects changed responses, usage, and stale prefix reuse', () => {
   const control = results([0, 0, 0, 0, 0, 0]);
-  const cached = results([0, 8192, 0, 8192, 0, 0]);
+  const cached = results([0, 8192, 0, 8192, 0, 8192]);
   expect(() => validateResults(control, cached)).not.toThrow();
   const changed = structuredClone(cached);
   changed[1]!.content_sha256 = 'different';
@@ -19,8 +19,10 @@ test('cache validator rejects changed responses, usage, and stale prefix reuse',
   const undercounted = structuredClone(cached);
   undercounted[1]!.usage.prompt_tokens -= 8192;
   expect(() => validateResults(control, undercounted)).toThrow('output or usage');
-  const stale = results([0, 8192, 8192, 8192, 0, 0]);
+  const stale = results([0, 8192, 8192, 8192, 0, 8192]);
   expect(() => validateResults(control, stale)).toThrow('invalidation');
+  const forgotten = results([0, 8192, 0, 8192, 0, 0]);
+  expect(() => validateResults(control, forgotten)).toThrow('accounting');
   expect(() => validateResults(control.slice(1), cached)).toThrow('Missing');
 });
 
@@ -32,6 +34,9 @@ test('model-loading validator requires explicit inputs and a usable context', ()
   expect(() => parseArgs([...args, '--kv-cache', 'q4'])).toThrow();
   expect(() => parseArgs([...args, '--context', '8192'])).toThrow();
   expect(() => parseArgs([...args, '--mtp', 'invalid'])).toThrow();
+  expect(parseArgs(args).maxTokens).toBe(20);
+  expect(parseArgs([...args, '--max-tokens', '400']).maxTokens).toBe(400);
+  expect(() => parseArgs([...args, '--max-tokens', '4'])).toThrow();
   expect(() => parseArgs([...args, '--model'])).toThrow();
   expect(() => parseArgs(['--gpu', 'selected-device', '--output', 'fresh-results'])).toThrow();
 });

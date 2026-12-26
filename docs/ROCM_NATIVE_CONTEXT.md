@@ -81,17 +81,17 @@ per warp reuse reconstructed K/V values. An eight-query path and the general
 tiled kernel cover smaller batches, tails and other supported head dimensions.
 Prompt scratch is bounded by `ZINC_PREFILL_CHUNK`, defaulting to 4,096.
 
-| Setting                  | Default         | Effect                                                                                                      |
-| ------------------------ | --------------- | ----------------------------------------------------------------------------------------------------------- |
-| `ZINC_KV_CACHE`          | by context      | `f32` or `q8` chooses the cache; unset, Q8 past 131,072 tokens                                              |
-| `ZINC_Q8_ATTN_BLAS`      | `1`             | Set `0` to compare scalar Q8 prefill                                                                        |
-| `ZINC_Q8_ATTN_F16`       | `0`             | Set `1` for FP16 matrix inputs and probabilities; scores, online-softmax state and accumulation remain FP32 |
-| `ZINC_PREFILL_CHUNK`     | `4096`          | Bounds prompt scratch; larger chunks use more VRAM                                                          |
-| `ZINC_ATTN_SPLIT`        | `1`             | Past 131,072 tokens, set `0` for one decode workgroup per head instead of split keys                        |
-| `ZINC_F32_ATTN_BLAS`     | `1`             | Set `0` for the Q8 BLAS prompt path past 131,072 tokens, or the F32 cache's own kernels at or below it      |
-| `ZINC_F32_ATTN_FUSED`    | `1`             | Set `0` to keep the GEMM and separate softmax for every F16 key tile (ROCm)                                 |
-| `ZINC_F32_ATTN_FUSED_PV` | `1`             | Set `0` to keep the P.V GEMM after fused F16 key tiles (ROCm)                                               |
-| `ZINC_PROMPT_CACHE`      | backend default | The native-capacity validation explicitly disables prefix checkpoints with `0`                              |
+| Setting                  | Default    | Effect                                                                                                      |
+| ------------------------ | ---------- | ----------------------------------------------------------------------------------------------------------- |
+| `ZINC_KV_CACHE`          | by context | `f32` or `q8` chooses the cache; unset, Q8 past 131,072 tokens                                              |
+| `ZINC_Q8_ATTN_BLAS`      | `1`        | Set `0` to compare scalar Q8 prefill                                                                        |
+| `ZINC_Q8_ATTN_F16`       | `0`        | Set `1` for FP16 matrix inputs and probabilities; scores, online-softmax state and accumulation remain FP32 |
+| `ZINC_PREFILL_CHUNK`     | `4096`     | Bounds prompt scratch; larger chunks use more VRAM                                                          |
+| `ZINC_ATTN_SPLIT`        | `1`        | Past 131,072 tokens, set `0` for one decode workgroup per head instead of split keys                        |
+| `ZINC_F32_ATTN_BLAS`     | `1`        | Set `0` for the Q8 BLAS prompt path past 131,072 tokens, or the F32 cache's own kernels at or below it      |
+| `ZINC_F32_ATTN_FUSED`    | `1`        | Set `0` to keep the GEMM and separate softmax for every F16 key tile (ROCm)                                 |
+| `ZINC_F32_ATTN_FUSED_PV` | `1`        | Set `0` to keep the P.V GEMM after fused F16 key tiles (ROCm)                                               |
+| `ZINC_PROMPT_CACHE`      | `1`        | Set `0` to read every prompt in full, as the native-capacity validation does                                |
 
 ## Precision is an explicit choice
 

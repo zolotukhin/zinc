@@ -11,7 +11,13 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const hash = (value) => createHash('sha256').update(value).digest('hex');
 
 export function parseArgs(argv) {
-  const opts = { zinc: './zig-out/bin/zinc', context: 16384, mtp: '1', kvCache: 'f32' };
+  const opts = {
+    zinc: './zig-out/bin/zinc',
+    context: 16384,
+    mtp: '1',
+    kvCache: 'f32',
+    maxTokens: 20,
+  };
   for (let i = 0; i < argv.length; i++) {
     const key = {
       '--zinc': 'zinc',
@@ -21,33 +27,39 @@ export function parseArgs(argv) {
       '--context': 'context',
       '--mtp': 'mtp',
       '--kv-cache': 'kvCache',
+      '--max-tokens': 'maxTokens',
     }[argv[i]];
     if (!key || !argv[i + 1] || argv[i + 1].startsWith('--'))
       throw new Error(
-        'Use --model FILE --gpu DEVICE --output DIR [--zinc BIN --context N --mtp 0|1 --kv-cache f32|q8]',
+        'Use --model FILE --gpu DEVICE --output DIR [--zinc BIN --context N --mtp 0|1 --kv-cache f32|q8 --max-tokens N]',
       );
     opts[key] = argv[++i];
   }
   opts.gpu ??= process.env.ZINC_GPU;
   opts.context = Number(opts.context);
+  opts.maxTokens = Number(opts.maxTokens);
   if (
     !opts.model ||
     !opts.gpu ||
     !opts.output ||
     !Number.isSafeInteger(opts.context) ||
     opts.context < 16384 ||
+    !Number.isSafeInteger(opts.maxTokens) ||
+    opts.maxTokens < 8 ||
     !['0', '1'].includes(opts.mtp) ||
     !['f32', 'q8'].includes(opts.kvCache)
   )
     throw new Error(
-      'A model, GPU, fresh output directory, context >= 16384, MTP 0|1, and KV f32|q8 are required',
+      'A model, GPU, fresh output directory, context >= 16384, MTP 0|1, KV f32|q8, and at least 8 reply tokens are required',
     );
   return opts;
 }
 
 export function validateResults(control, cached) {
   if (control.length !== 6 || cached.length !== 6) throw new Error('Missing validation cases');
-  const expectedHits = [0, 8192, 0, 8192, 0, 0];
+  // The short request takes the cache from the long one before it, whose prompt
+  // the server sets aside for the last case.
+  const expectedHits = [0, 8192, 0, 8192, 0, 8192];
   for (let i = 0; i < control.length; i++) {
     if (control[i].cached_prompt_tokens !== 0 || cached[i].cached_prompt_tokens !== expectedHits[i])
       throw new Error('Cache hit/invalidation accounting failed');
@@ -67,11 +79,11 @@ export function answerMatches(content, expected) {
   return new RegExp(expected.source, expected.flags.replace(/[gy]/g, '')).test(text);
 }
 
-function body(padding, key) {
-  const content = `Remember the exact answer key ${key}. The padding is irrelevant.\n${' alpha'.repeat(padding)}\nReturn the answer key exactly as written, preserving every character, and nothing else.`;
+function body(padding, key, maxTokens) {
+  const content = `Remember the exact answer key ${key}. The padding is irrelevant.\n${' alpha'.repeat(padding)}\nWhat is the answer key given in the first line? Reply with the key only.`;
   return {
     messages: [{ role: 'user', content }],
-    max_tokens: 20,
+    max_tokens: maxTokens,
     stream: false,
     temperature: 0,
     enable_thinking: false,
@@ -140,16 +152,17 @@ export async function validate(opts) {
     if (!response.ok) throw new Error(`API check failed with HTTP ${response.status}`);
     return response.json();
   }
+  const { maxTokens } = opts;
   const cases = [
-    ['cold', body(8500, 'MANGO_7391'), 'MANGO_7391'],
-    ['shared prefix', body(8700, 'MANGO_7391'), 'MANGO_7391'],
-    ['changed prefix', body(8700, 'BERRY_5826'), 'BERRY_5826'],
-    ['second shared prefix', body(8800, 'BERRY_5826'), 'BERRY_5826'],
+    ['cold', body(8500, 'MANGO_7391', maxTokens), 'MANGO_7391'],
+    ['shared prefix', body(8700, 'MANGO_7391', maxTokens), 'MANGO_7391'],
+    ['changed prefix', body(8700, 'BERRY_5826', maxTokens), 'BERRY_5826'],
+    ['second shared prefix', body(8800, 'BERRY_5826', maxTokens), 'BERRY_5826'],
     [
       'short reset',
       {
         messages: [{ role: 'user', content: 'Reply with OK.' }],
-        max_tokens: 8,
+        max_tokens: maxTokens,
         stream: false,
         temperature: 0,
         enable_thinking: false,
@@ -157,7 +170,7 @@ export async function validate(opts) {
       // Qwen4 ends the word with a period; older Qwen models do not.
       /^OK\.?$/,
     ],
-    ['long after reset', body(8800, 'BERRY_5826'), 'BERRY_5826'],
+    ['long after reset', body(8800, 'BERRY_5826', maxTokens), 'BERRY_5826'],
   ];
   try {
     for (const enabled of [false, true]) {

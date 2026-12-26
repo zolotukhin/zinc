@@ -84,57 +84,65 @@ no fault-injection setting.
 
 ## Reuse repeated prompt prefixes
 
-A single-slot Qwen4 server reuses repeated prompt prefixes by default, and so
-does Muse Glimmer on a 16 GB card. Other single-slot Qwen servers reuse them
-when started with `ZINC_PROMPT_CACHE=1`, and `ZINC_PROMPT_CACHE=0` turns reuse
-off for any model. Agent clients resend
-the whole conversation with every tool result, so without reuse each turn
-prefills the full history again.
+Agent clients resend the whole conversation with every tool result, and so do
+chats with every message. A one-slot server of Qwen 3.5, 3.6, 3.8, Qwen4 or
+Inkling reads only what is new, and so does each Qwen4 slot with `--parallel N`,
+[Muse Glimmer's packed engine](ROCM_GLIMMER.md) and its ordinary one on a 16 GB
+card. `ZINC_PROMPT_CACHE=0` reads every prompt in full. `ZINC_PROMPT_CACHE=1`
+turns reuse on where it is off: for Glimmer's ordinary engine on larger cards, and
+for Qwen's 27B models on 16 GB, which leave little room for a checkpoint. In
+0.5.1, Qwen 3.5 to 3.8 needed it on every card, and Inkling read every prompt in
+full.
 
-At a fixed prefill-chunk boundary (every 2,048 tokens for Qwen4), ZINC saves
-the recurrent state, convolution history/offsets, and NextN boundary state;
-for Qwen4 also its PLE convolution history and MTP head residual. The
-attention KV prefix stays in place. A later request must have the exact
-same token prefix and execution mode to restore that checkpoint. A failed
-prefill invalidates it.
-This keeps chunk boundaries and floating-point operation order unchanged.
+At a fixed prefill-chunk boundary, ZINC saves what the model keeps besides its
+rows in the KV cache, which stay in place:
 
-The checkpoint consumes an additional recurrent-state allocation in VRAM.
-It is not a disk cache. With `--parallel N`, each Qwen4 slot has its own. The
-API still reports the complete prompt length in usage; `/stats` and the prefill
-timing log count only tokens actually computed.
+| Model        | Boundary, tokens | What is saved                                                                       | Where                     |
+| ------------ | ---------------: | ----------------------------------------------------------------------------------- | ------------------------- |
+| Qwen 3.5-3.8 |            4,096 | recurrent state, convolution history and offsets, NextN boundary state              | VRAM, 157 MB for the 27B  |
+| Qwen4        |            2,048 | the same, its PLE convolution history and its MTP head's residual                   | VRAM, 66 MB a slot        |
+| Inkling      |            1,024 | convolution histories, the sliding windows' rows, and its drafter's if it read them | system memory, 182-190 MB |
+
+A later request must have the exact same token prefix and execution mode to
+restore that checkpoint. A failed prefill invalidates it. This keeps chunk
+boundaries and floating-point operation order unchanged, so a reply is the one a
+full read gives.
+
+It is not a disk cache. The API still reports the complete prompt length in
+usage; `/stats` and the prefill timing log count only tokens actually computed.
 
 ### Conversations that take turns
 
-The KV cache holds one conversation. A request that does not continue it, such
-as a chat title, a subagent's task or a second chat, used to cost it its rows,
-and its next turn read the whole history again. A one-slot Qwen4 server on ROCm
-now sets such a conversation aside:
+The KV cache of a one-slot server holds one conversation. A request that does
+not continue it, such as a chat title, a subagent's task or a second chat, used
+to cost it its rows, and its next turn read the whole history again. A Qwen or
+Inkling server on ROCm now sets such a conversation aside:
 
 - **Its rows stay in VRAM.** Only those the next request writes over are copied
-  to system memory first, 13,376 bytes a token with the Q8 cache. The
-  checkpoint's state, about 66 MB, is copied as well.
+  to system memory first: 13,376 bytes a token for Qwen4 with the Q8 cache,
+  39,168 for Qwen 3.8 27B with it, and 32,768 for Inkling, 36,864 with its
+  drafter. The checkpoint's state goes there as well.
 - **Its next turn copies them back** and goes on from the checkpoint, with the
   reply it would get had nothing come between.
 - **Prompts that begin alike share the copies.** When a prompt parts from an
-  earlier one, the server also keeps a checkpoint at the last 2,048-token
-  boundary they share. The next prompt with that beginning, such as another
+  earlier one, the server also keeps a checkpoint at the last chunk boundary
+  they share. The next prompt with that beginning, such as another
   subagent's with the same instructions, starts from there.
 - **A client that hangs up** while its prompt is read frees the server at the
-  next 2,048-token boundary. What was read is kept for its next try.
+  next chunk boundary. What was read is kept for its next try.
 
 `ZINC_PROMPT_CACHE_MB` sets how much system memory this may take. The default is
-enough for two whole contexts, 10,368 at 393,216 tokens, and never less than
-8192, but at most a quarter of what is available when the server starts; `0`
+enough for two whole contexts, 10,368 for Qwen4 at 393,216 tokens, and never less
+than 8192, but at most a quarter of what is available when the server starts; `0`
 keeps only the last conversation. The conversations used longest ago go first,
 and 4 GiB always stay free for the rest of the system. In a container or a
 service with a memory limit, what the limit leaves is what is available. Lines
 that start with `Prompt cache:` in the server log show what was copied, and how
 long it took.
 
-Time to the first token on an R9700 at the default 393,216-token context, with
-drafting on (2026-12-26). Every reply was the one the same conversation got on a
-server that read each prompt in full:
+Time to Qwen4's first token on an R9700 at the default 393,216-token context,
+with drafting on (2026-12-26). Every reply was the one the same conversation got
+on a server that read each prompt in full:
 
 | Request                                  | What came between                      | Reading it all |    Now |
 | ---------------------------------------- | -------------------------------------- | -------------: | -----: |
@@ -148,6 +156,22 @@ With `-c 1048576`, two conversations of 660,367 and 371,440 tokens took turns th
 same way: their next turns started after 0.62 and 0.31 seconds, against 76.7 and
 39.7 when they are read in full. The default budget holds both on that machine,
 which has 91 GiB of memory.
+
+Qwen 3.8 27B with its NextN block and Inkling 2 Mini, each at its default of
+262,144 tokens, on the same day. Their replies were also the ones of a full read:
+
+| Request                          | What came between                     | Reading it all |   Now |
+| -------------------------------- | ------------------------------------- | -------------: | ----: |
+| Qwen: a turn of 9,684 tokens     | a title request                       |          7.6 s | 1.3 s |
+| Qwen: a turn of 25,252 tokens    | a title request                       |         21.1 s | 0.7 s |
+| Qwen: a turn of 10,039 tokens    | another conversation of 25,252 tokens |          8.0 s | 1.6 s |
+| Inkling: a turn of 11,510 tokens | a title request                       |          9.1 s | 1.3 s |
+| Inkling: a turn of 33,171 tokens | a title request                       |         40.7 s | 2.7 s |
+| Inkling: a turn of 12,346 tokens | another conversation of 33,171 tokens |         10.0 s | 1.2 s |
+
+A turn reads again what follows the last boundary: up to 4,096 tokens for Qwen
+3.8, and for Inkling its last reply and the end of the prompt before it. With its
+drafter on, Inkling accepted as many drafts as after a full read.
 
 ### Measurements of the checkpoint
 
@@ -189,7 +213,8 @@ bun tools/validate_rocm_prompt_cache.mjs \
   --context 32768 --mtp 1 --output /tmp/zinc-prefix-validation
 ```
 
-Use `--mtp 0` for a model without a NextN block. The validator owns sequential
+Use `--mtp 0` for a model without a NextN block, and `--max-tokens 400` for
+Inkling, which reasons before its visible answer. The validator owns sequential
 cache-off/cache-on servers, checks exact response/usage parity and computed
 prefill counters, and stops both servers. Its public result JSON omits local
 paths and device selectors; raw server logs stay in the chosen directory.
