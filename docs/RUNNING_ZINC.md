@@ -98,10 +98,10 @@ and without drafting:
 
 | Benchmark prompt | Prompt tokens | Drafting off |          On | Change |
 | ---------------- | ------------: | -----------: | ----------: | -----: |
-| core             |            53 |   84.8 tok/s |  89.6 tok/s |    +6% |
-| context-medium   |           213 |   81.2 tok/s |  98.6 tok/s |   +21% |
-| context-long     |           336 |   81.1 tok/s |  93.2 tok/s |   +15% |
-| decode-extended  |            73 |   81.8 tok/s | 100.9 tok/s |   +23% |
+| core             |            53 |   86.8 tok/s |  90.5 tok/s |    +4% |
+| context-medium   |           213 |   89.6 tok/s | 102.2 tok/s |   +14% |
+| context-long     |           336 |   89.4 tok/s |  96.6 tok/s |    +8% |
+| decode-extended  |            73 |   88.5 tok/s | 102.6 tok/s |   +16% |
 
 On a translation prompt, where most drafts fail, drafting costs 11%. 0.5.1
 verified every draft, and was slower with drafting on three of these four prompts.
@@ -114,7 +114,7 @@ terminal prompts. [Long-context measurements of November](/blog/2026-11-26-inkli
 
 The next turn of a conversation reads only what is new, from the last multiple of
 1,024 tokens on, also when other requests came in between: the second turn of a
-33,000-token conversation starts after 2.7 seconds on an R9700 instead of 41.
+33,000-token conversation starts after 0.8 seconds on an R9700 instead of 19.
 [How that works](ROCM_AGENT_CONTEXT.md#reuse-repeated-prompt-prefixes).
 
 ### Prompt chunk size on ROCm
