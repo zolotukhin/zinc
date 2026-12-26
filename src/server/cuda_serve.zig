@@ -27,7 +27,9 @@
 //!     append / release) and the scratch slices are worker-only and lock-free.
 //!   * Each sequence's tokens depend only on its own slot KV + position (proven
 //!     isolated in increment 1), so the nondeterministic admit/interleave ORDER
-//!     across handler threads cannot change any sequence's output.
+//!     across handler threads cannot change any sequence's output. Drafting
+//!     (`draftSlot`, `draftSlots`) emits only what the verifier would have, so
+//!     it cannot either.
 
 const std = @import("std");
 const host_io = @import("host_io");
@@ -35,11 +37,13 @@ const scheduler = @import("../scheduler/scheduler.zig");
 const forwardgemma = @import("../compute/forward_cuda_gemma.zig");
 const is_rocm = std.mem.eql(u8, @import("build_options").backend, "rocm");
 const Inkling = if (is_rocm) @import("../compute/forward_inkling.zig").ForwardInkling else noreturn;
+const Glimmer = if (is_rocm) @import("../compute/forward_glimmer.zig").ForwardGlimmer else noreturn;
 const forwardcuda = @import("../compute/forward_cuda.zig");
 const prefill_policy = @import("../compute/prefill_policy.zig");
 const shim = @import("../cuda/c.zig").shim;
 const mtp_policy = @import("mtp_policy.zig");
 const candidate_sampler = @import("../compute/candidate_sampler.zig");
+const slot_choice = @import("slot_choice.zig");
 const slot_pipeline = @import("slot_pipeline.zig");
 const slot_samplers = @import("slot_samplers.zig");
 
@@ -71,30 +75,33 @@ pub const Forward = union(enum) {
     gemma: *forwardgemma.ForwardGemma,
     qwen: *forwardcuda.ForwardCuda,
     inkling: if (is_rocm) *Inkling else noreturn,
+    /// Muse Glimmer 1.5 with packed weights (ZINC_GLIMMER_PACKED).
+    glimmer: if (is_rocm) *Glimmer else noreturn,
 
     fn checkExecution(self: Forward) !void {
         const ctx = switch (self) {
             .gemma => |g| g.ctx,
             .qwen => |q| q.ctx,
-            .inkling => |model| if (comptime is_rocm) model.ctx else unreachable,
+            inline .inkling, .glimmer => |model| if (comptime is_rocm) model.ctx else unreachable,
         };
         if (shim.cuda_execution_failed(ctx) != 0) return error.GpuExecutionFailed;
     }
 
     fn computedPrefillTokens(self: Forward, total: usize) usize {
         return total -| switch (self) {
-            .gemma, .inkling => @as(usize, 0),
-            .qwen => |q| q.last_prefill_cached,
+            .inkling => @as(usize, 0),
+            .glimmer => |model| if (comptime is_rocm) model.last_prefill_cached else unreachable,
+            inline .gemma, .qwen => |f| f.last_prefill_cached,
         };
     }
 
-    /// Have memory behind the K/V of a prompt of `tokens` tokens and the first
-    /// reply tokens. Only a Qwen4 cache split between device and system memory
-    /// may have to map some (ForwardCuda.backKv).
-    fn backContext(self: Forward, tokens: usize) !void {
+    /// Have memory for the K/V of a prompt of `tokens` tokens and the start of
+    /// its reply. Only a one-slot Qwen4 cache takes it as conversations grow
+    /// (ForwardCuda.holdPrompt).
+    fn holdPrompt(self: Forward, tokens: usize) !void {
         switch (self) {
-            .gemma, .inkling => {},
-            .qwen => |q| try q.backKv(@as(u32, @intCast(tokens)) +| forwardcuda.kv_step_rows),
+            .gemma, .inkling, .glimmer => {},
+            .qwen => |q| try q.holdPrompt(tokens),
         }
     }
 
@@ -107,14 +114,19 @@ pub const Forward = union(enum) {
                 // Inkling's forward pass already owns one fixed-size sequence.
                 if (nslots != 1 or slot_ctx != model.max_ctx) return error.InvalidParallelism;
             },
+            .glimmer => |model| {
+                if (comptime !is_rocm) unreachable;
+                // Its caches were made for these slots.
+                if (nslots != model.slots or slot_ctx != model.max_ctx) return error.InvalidParallelism;
+            },
         }
     }
     fn freeSlots(self: Forward) void {
         switch (self) {
             .gemma => |g| g.freeSlotKv(),
             .qwen => |q| q.freeSlotState(),
-            // ForwardInkling.deinit releases the single sequence's buffers.
-            .inkling => {},
+            // Their deinit releases the sequences' buffers.
+            .inkling, .glimmer => {},
         }
     }
     fn decodeBatch(self: Forward, tokens: []const u32, positions: []const u32, slots: []const u32, out: []u32) !void {
@@ -122,16 +134,36 @@ pub const Forward = union(enum) {
         switch (self) {
             .gemma => |g| try g.decodeBatch(tokens, positions, slots, out),
             .qwen => |q| try q.decodeBatch(tokens, positions, slots, out),
-            .inkling => |model| if (comptime is_rocm) try model.decodeBatch(tokens, positions, slots, out) else unreachable,
+            inline .inkling, .glimmer => |model| if (comptime is_rocm) try model.decodeBatch(tokens, positions, slots, out) else unreachable,
         }
         try self.checkExecution();
+    }
+    /// Whether several request slots may draft here: Qwen4's do (slotDrafting).
+    fn slotsMayDraft(self: Forward) bool {
+        return switch (self) {
+            .qwen => |q| q.q4_slots != null,
+            .glimmer => true,
+            .gemma, .inkling => false,
+        };
+    }
+    /// What a prompt finds in a free slot. Only the slots of Qwen4 and of the
+    /// packed Glimmer engine keep prompts; the others are all alike, which
+    /// keeps first-free admission.
+    fn slotFit(self: Forward, slot: u32, tokens: []const u32) slot_choice.Fit {
+        return switch (self) {
+            inline .qwen, .glimmer => |f| if (comptime @TypeOf(f) != noreturn) .{
+                .saved = f.slotPrefixReuse(slot, tokens),
+                .lost = f.slotPrefixLoss(slot, tokens),
+            } else unreachable,
+            .gemma, .inkling => .{},
+        };
     }
     /// The Qwen4 forward when `B` rows' slot passes may overlap
     /// (ForwardCuda.slotPipelineOk), else null.
     fn slotPipeline(self: Forward, B: usize) ?*forwardcuda.ForwardCuda {
         return switch (self) {
             .qwen => |q| if (B >= 2 and B <= slot_pipeline.max_rows and q.slotPipelineOk(@intCast(B))) q else null,
-            .gemma, .inkling => null,
+            .gemma, .inkling, .glimmer => null,
         };
     }
     /// Clear a reused slot's accumulated state before a new request prefills into
@@ -142,7 +174,7 @@ pub const Forward = union(enum) {
         switch (self) {
             .gemma => {},
             .qwen => |q| try q.resetSlot(slot),
-            .inkling => |model| if (comptime is_rocm) try model.resetSlot(slot) else unreachable,
+            inline .inkling, .glimmer => |model| if (comptime is_rocm) try model.resetSlot(slot) else unreachable,
         }
         try self.checkExecution();
     }
@@ -153,7 +185,7 @@ pub const Forward = union(enum) {
         const tok = switch (self) {
             .gemma => |g| try g.prefillBatchedSlot(tokens, slot),
             .qwen => |q| try q.prefillBatchedSlot(tokens, slot),
-            .inkling => |model| if (comptime is_rocm) try model.prefillBatchedSlot(tokens, slot) else unreachable,
+            inline .inkling, .glimmer => |model| if (comptime is_rocm) try model.prefillBatchedSlot(tokens, slot) else unreachable,
         };
         try self.checkExecution();
         return tok;
@@ -202,22 +234,14 @@ pub const Chunk = struct {
     failed: bool,
 };
 
-/// Ranks a free slot for a request (`Scheduler.admitNextRanked`). A Qwen4
-/// slot whose prompt checkpoint the request continues ranks by the tokens it
-/// saves; any other by how few its checkpoint holds, so a new conversation
-/// displaces the least work. Other forwards rank every slot alike, which
-/// keeps first-free admission.
+/// Ranks a free slot for a request (`Scheduler.admitNextRanked`) by what its
+/// prompt finds there (slot_choice.zig).
 const SlotRanker = struct {
     fwd: Forward,
+    choice: *const slot_choice.SlotChoice(scheduler_max),
 
     pub fn rank(self: SlotRanker, slot: u32, tokens: []const u32) i64 {
-        const q = switch (self.fwd) {
-            .qwen => |q| q,
-            else => return 0,
-        };
-        const reuse = q.slotPrefixReuse(slot, tokens);
-        if (reuse > 0) return @intCast(reuse);
-        return -@as(i64, @intCast(q.slotCheckpointTokens(slot)));
+        return self.choice.rank(slot, self.fwd.slotFit(slot, tokens));
     }
 };
 
@@ -235,6 +259,11 @@ pub const ServeEngine = struct {
     /// Each slot's sampling request's sampler while it runs (only Qwen4
     /// samples); worker-only.
     samplers: slot_samplers.SlotSamplers(scheduler_max) = .{},
+    /// With several slots that draft, each running request's MTP choice and
+    /// counters; worker-only.
+    slot_mtp: [scheduler_max]?MtpResult = @splat(null),
+    /// Which free slot a prompt goes to; worker-only.
+    choice: slot_choice.SlotChoice(scheduler_max) = .{},
 
     mutex: host_io.Mutex = .{},
     cond: host_io.Condition = .{},
@@ -272,12 +301,12 @@ pub const ServeEngine = struct {
         try fwd.allocSlots(nslots, slot_ctx);
         errdefer fwd.freeSlots();
         const sched = try scheduler.Scheduler.init(allocator, nslots);
-        const capability: MtpCapability = if (nslots != 1)
+        const capability: MtpCapability = if (nslots != 1 and !fwd.slotsMayDraft())
             .{ .unavailable_reason = "MTP currently requires exactly one request slot." }
         else switch (fwd) {
             .gemma => .{ .unavailable_reason = "This model architecture does not expose the supported NextN/MTP layer." },
             .qwen => |q| prepareMtp(q),
-            .inkling => |model| if (comptime is_rocm) prepareMtp(model) else unreachable,
+            inline .inkling, .glimmer => |model| if (comptime is_rocm) prepareMtp(model) else unreachable,
         };
         log.info("CUDA serve engine ready: {d} slots × {d} ctx, eos={d}, eot={?d}, mtp_supported={}, mtp_default={}", .{
             nslots, slot_ctx, eos, eot, capability.supports_mtp, capability.default_enabled,
@@ -304,6 +333,7 @@ pub const ServeEngine = struct {
     pub fn reserveRuntimeScratch(self: *ServeEngine) !void {
         switch (self.fwd) {
             .qwen => |q| try q.reserveRuntimeScratch(),
+            .glimmer => |model| if (comptime is_rocm) try model.reserveSampling() else unreachable,
             .gemma, .inkling => {},
         }
     }
@@ -317,6 +347,7 @@ pub const ServeEngine = struct {
     pub fn samplingSupported(self: *const ServeEngine) bool {
         return switch (self.fwd) {
             .qwen => |q| q.samplingSupported(),
+            .glimmer => |model| if (comptime is_rocm) model.samplingSupported() else unreachable,
             .gemma, .inkling => false,
         };
     }
@@ -532,10 +563,14 @@ pub const ServeEngine = struct {
     /// request gets its own sampler and seed, so its draws do not depend on
     /// the other requests decoding beside it.
     fn beginSampling(self: *ServeEngine, slot_id: u32, id: u64) void {
-        const q = switch (self.fwd) {
-            .qwen => |q| q,
-            .gemma, .inkling => return,
-        };
+        switch (self.fwd) {
+            .qwen => |q| self.beginSamplingWith(q, slot_id, id),
+            .glimmer => |model| if (comptime is_rocm) self.beginSamplingWith(model, slot_id, id) else unreachable,
+            .gemma, .inkling => {},
+        }
+    }
+
+    fn beginSamplingWith(self: *ServeEngine, q: anytype, slot_id: u32, id: u64) void {
         self.mutex.lock();
         const request = if (self.registry.get(id)) |chan| chan.sampling else null;
         self.mutex.unlock();
@@ -560,6 +595,10 @@ pub const ServeEngine = struct {
                 q.logSampling(sampler);
                 q.setSlotSampler(slot_id, null) catch {};
             },
+            .glimmer => |model| if (comptime is_rocm) {
+                model.logSampling(sampler);
+                model.setSlotSampler(slot_id, null) catch {};
+            } else unreachable,
             .gemma, .inkling => {},
         }
         self.samplers.end(self.allocator, slot_id);
@@ -571,25 +610,62 @@ pub const ServeEngine = struct {
         const sampler = self.samplers.get(slot_id) orelse return;
         switch (self.fwd) {
             .qwen => |q| q.setSlotSampler(slot_id, if (paused) null else sampler) catch {},
+            .glimmer => |model| if (comptime is_rocm) model.setSlotSampler(slot_id, if (paused) null else sampler) catch {} else unreachable,
             .gemma, .inkling => {},
         }
+    }
+
+    /// The Qwen4 forward when its several request slots draft: a request does
+    /// while it decodes alone (`draftSlot`) or with a few others (`draftSlots`).
+    /// Null on a server with one slot, whose requests take `runMtpRequest`.
+    fn slotDrafting(self: *const ServeEngine) ?*forwardcuda.ForwardCuda {
+        if (self.sched.slots.len == 1 or !self.mtp_capability.supports_mtp) return null;
+        return switch (self.fwd) {
+            .qwen => |q| q,
+            .gemma, .inkling, .glimmer => null,
+        };
+    }
+
+    /// The packed Glimmer engine. Its passes hold every running request, each
+    /// with a tree of drafts if it drafts (`decodeGlimmer`).
+    fn glimmer(self: *const ServeEngine) ?*Glimmer {
+        if (comptime !is_rocm) return null;
+        return if (self.fwd == .glimmer) self.fwd.glimmer else null;
+    }
+
+    /// The request in `slot_id` drafts no more (worker-only).
+    /// @returns Its MTP result, or null where `runMtpRequest` records it.
+    fn endSlotMtp(self: *ServeEngine, slot_id: u32) ?MtpResult {
+        var result = self.slot_mtp[slot_id] orelse return null;
+        self.slot_mtp[slot_id] = null;
+        if (self.slotDrafting()) |q| q.slotMtpEnd(slot_id);
+        if (result.cycles > 0) logMtpAcceptance(result.drafted, result.accepted, result.cycles);
+        // Its tokens after the first came from passes it shared.
+        if (result.enabled and !result.used and result.fallback_reason == null and self.sched.slots[slot_id].?.generated_tokens.items.len > 1)
+            result.fallback_reason = "Decoded together with other requests, without drafts.";
+        return result;
     }
 
     /// Mark a request finished (worker-only): flip its channel `done`, free the slot.
     fn finishSlot(self: *ServeEngine, slot_id: u32) void {
         self.endSampling(slot_id);
+        const mtp = self.endSlotMtp(slot_id);
         const req = &self.sched.slots[slot_id].?;
         const id = req.id;
         req.transition(.completed) catch {};
         self.mutex.lock();
-        if (self.registry.get(id)) |chan| chan.done = true;
+        if (self.registry.get(id)) |chan| {
+            if (mtp) |result| chan.mtp = result;
+            chan.done = true;
+        }
         self.mutex.unlock();
         self.cond.broadcast();
+        self.choice.leave(slot_id);
         self.sched.release(slot_id); // worker-only; frees the slot for a waiter
     }
 
     /// `failSlot`, telling the client when `err` is a conversation that needs
-    /// more memory than the system has available.
+    /// more memory than there is.
     fn failSlotWith(self: *ServeEngine, slot_id: u32, err: anyerror) void {
         if (err == error.KvCacheDoesNotFit) {
             self.mutex.lock();
@@ -602,13 +678,18 @@ pub const ServeEngine = struct {
     /// Mark a request failed (worker-only) and free its slot.
     fn failSlot(self: *ServeEngine, slot_id: u32) void {
         self.endSampling(slot_id);
+        const mtp = self.endSlotMtp(slot_id);
         const req = &self.sched.slots[slot_id].?;
         const id = req.id;
         req.transition(.failed) catch {};
         self.mutex.lock();
-        if (self.registry.get(id)) |chan| chan.failed = true;
+        if (self.registry.get(id)) |chan| {
+            if (mtp) |result| chan.mtp = result;
+            chan.failed = true;
+        }
         self.mutex.unlock();
         self.cond.broadcast();
+        self.choice.leave(slot_id);
         self.sched.release(slot_id);
     }
 
@@ -623,6 +704,66 @@ pub const ServeEngine = struct {
         const eot = self.eot orelse return false;
         if (req.generated_tokens.items.len == 0) return false;
         return req.generated_tokens.items[req.generated_tokens.items.len - 1] == eot;
+    }
+
+    /// Append to the request of each live row what a pass decoded for it, and
+    /// publish that: `tokens[r]` for slot `slots[r]`. One lock and one
+    /// broadcast do it for all rows, record the pass's decode time (null
+    /// without a timer) and read the cancel flags. A request ends at its end
+    /// token or its budget and drops what the pass decoded past that. It, or a
+    /// cancelled one, frees its slot and clears its `live`.
+    fn publishRows(self: *ServeEngine, slots: []const u32, live: []bool, tokens: []const []const u32, elapsed: ?u64) void {
+        var count: [slot_pipeline.max_rows]usize = @splat(0);
+        var ended: [slot_pipeline.max_rows]bool = @splat(false);
+        var rows: u64 = 0;
+        var appended: u64 = 0;
+        for (slots, live, tokens, 0..) |slot, *alive, row, r| {
+            if (!alive.*) continue;
+            const req = &self.sched.slots[slot].?;
+            for (row) |tok| {
+                req.appendToken(tok) catch {
+                    self.failSlot(slot);
+                    alive.* = false;
+                    break;
+                };
+                count[r] += 1;
+                ended[r] = self.requestEnded(req);
+                if (ended[r]) break;
+            }
+            if (!alive.*) continue;
+            rows += 1;
+            appended += count[r];
+        }
+        self.mutex.lock();
+        for (slots, live, tokens, 0..) |slot, alive, row, r| {
+            if (!alive) continue;
+            const req = &self.sched.slots[slot].?;
+            const chan = self.registry.get(req.id) orelse {
+                ended[r] = true;
+                continue;
+            };
+            chan.tokens.appendSlice(self.allocator, row[0..count[r]]) catch {
+                chan.failed = true;
+            };
+            if (elapsed) |ns| if (ns != 0) {
+                chan.decode_tokens += count[r];
+                chan.decode_wall_ns += ns;
+            };
+            if (chan.cancelled) ended[r] = true;
+        }
+        self.mutex.unlock();
+        self.cond.broadcast();
+        if (elapsed) |ns| {
+            _ = self.decode_wall_ns.fetchAdd(ns, .monotonic);
+            _ = self.decode_tokens.fetchAdd(appended, .monotonic);
+            _ = self.decode_steps.fetchAdd(1, .monotonic);
+            if (rows > self.peak_batch.load(.monotonic)) self.peak_batch.store(rows, .monotonic);
+        }
+        for (slots, live, 0..) |slot, *alive, r| {
+            if (!alive.* or !ended[r]) continue;
+            self.finishSlot(slot);
+            alive.* = false;
+        }
     }
 
     /// slot_pipeline's device: the Qwen4 forward's slot passes.
@@ -677,59 +818,15 @@ pub const ServeEngine = struct {
         }
 
         pub fn publish(self: *SlotPassHost, slots: []const u32, live: []bool, out: []const u32) void {
-            const e = self.engine;
-            var elapsed: u64 = 0;
+            var elapsed: ?u64 = null;
             if (self.timer.*) |*tm| {
                 const now = tm.read();
                 elapsed = now -| self.last_ns;
                 self.last_ns = now;
             }
-            var appended: u64 = 0;
-            for (slots, live, out) |slot, *alive, tok| {
-                if (!alive.*) continue;
-                const req = &e.sched.slots[slot].?;
-                req.appendToken(tok) catch {
-                    e.failSlot(slot);
-                    alive.* = false;
-                    continue;
-                };
-                appended += 1;
-            }
-            // One lock and one broadcast publish every row's token, record
-            // its decode time and read its cancel flag.
-            var cancelled: [slot_pipeline.max_rows]bool = @splat(false);
-            e.mutex.lock();
-            for (slots, live, out, 0..) |slot, alive, tok, r| {
-                if (!alive) continue;
-                const req = &e.sched.slots[slot].?;
-                const chan = e.registry.get(req.id) orelse {
-                    cancelled[r] = true;
-                    continue;
-                };
-                chan.tokens.append(e.allocator, tok) catch {
-                    chan.failed = true;
-                };
-                if (elapsed != 0) {
-                    chan.decode_tokens += 1;
-                    chan.decode_wall_ns += elapsed;
-                }
-                cancelled[r] = chan.cancelled;
-            }
-            e.mutex.unlock();
-            e.cond.broadcast();
-            if (self.timer.* != null) {
-                _ = e.decode_wall_ns.fetchAdd(elapsed, .monotonic);
-                _ = e.decode_tokens.fetchAdd(appended, .monotonic);
-                _ = e.decode_steps.fetchAdd(1, .monotonic);
-                if (appended > e.peak_batch.load(.monotonic)) e.peak_batch.store(appended, .monotonic);
-            }
-            for (slots, live, 0..) |slot, *alive, r| {
-                if (!alive.*) continue;
-                if (cancelled[r] or e.requestEnded(&e.sched.slots[slot].?)) {
-                    e.finishSlot(slot);
-                    alive.* = false;
-                }
-            }
+            var rows: [slot_pipeline.max_rows][]const u32 = undefined;
+            for (rows[0..out.len], 0..) |*row, r| row.* = out[r..][0..1];
+            self.engine.publishRows(slots, live, rows[0..out.len], elapsed);
         }
 
         pub fn fail(self: *SlotPassHost, slots: []const u32, live: []bool, err: anyerror) void {
@@ -742,14 +839,206 @@ pub const ServeEngine = struct {
         }
     };
 
+    /// What prefillSlot leaves: the reply's first token, and whether the MTP
+    /// block has seen the prompt too.
+    const SlotPrefill = struct { token: u32, primed: bool = false };
+
+    /// Prefill `prompt` into slot `slot_id`. With several slots that draft, a
+    /// request that wants MTP also primes the slot's drafting.
+    fn prefillSlot(self: *ServeEngine, slot_id: u32, prompt: []const u32) !SlotPrefill {
+        if (comptime is_rocm) if (self.glimmer()) |model| {
+            const drafts = if (self.slot_mtp[slot_id]) |mtp| mtp.enabled else false;
+            _ = model.setSlotDrafting(slot_id, drafts);
+            return .{ .token = try self.fwd.prefillSlot(prompt, slot_id), .primed = drafts };
+        };
+        const q = self.slotDrafting() orelse return .{ .token = try self.fwd.prefillSlot(prompt, slot_id) };
+        const mtp = if (self.slot_mtp[slot_id]) |*r| r else return .{ .token = try self.fwd.prefillSlot(prompt, slot_id) };
+        const previous = q.setMtpExecutionOverride(mtp.enabled);
+        defer _ = q.setMtpExecutionOverride(previous);
+        const token = try self.fwd.prefillSlot(prompt, slot_id);
+        if (!mtp.enabled) return .{ .token = token };
+        const primed = q.mtpPrime(prompt) catch |err| blk: {
+            try self.fwd.checkExecution();
+            log.warn("slot {d}: MTP priming failed ({s}); using ordinary slot decoding", .{ slot_id, @errorName(err) });
+            break :blk false;
+        };
+        if (!primed) mtp.fallback_reason = "MTP priming failed; used ordinary decoding.";
+        return .{ .token = token, .primed = primed };
+    }
+
+    /// One draft and verify cycle for the request in `slot_id`, the only one
+    /// that decodes, with several slots that draft. The worker looks for new
+    /// requests between cycles.
+    /// @returns False when the request takes an ordinary step instead.
+    fn draftSlot(self: *ServeEngine, slot_id: u32, timer_opt: *?host_io.Timer) bool {
+        const q = self.slotDrafting() orelse return false;
+        const mtp = if (self.slot_mtp[slot_id]) |*r| r else return false;
+        if (!mtp.enabled) return false;
+        const req = &self.sched.slots[slot_id].?;
+        const output = req.generated_tokens.items;
+        const t0 = if (timer_opt.*) |*tm| tm.read() else 0;
+        const ready = q.slotMtpResume(slot_id, req.prompt_tokens, output) catch |err| {
+            log.err("request {d} MTP decoding failed: {s}", .{ req.id, @errorName(err) });
+            mtp.fallback_reason = "MTP decoding failed after generation began.";
+            self.failSlot(slot_id);
+            return true;
+        };
+        if (!ready) {
+            if (mtp.fallback_reason == null) {
+                log.warn("request {d}: its slot cannot draft; using ordinary slot decoding", .{req.id});
+                mtp.fallback_reason = "The slot could not draft; used ordinary decoding.";
+            }
+            return false;
+        }
+        if (timer_opt.*) |*tm| {
+            const elapsed = tm.read() - t0;
+            _ = self.decode_wall_ns.fetchAdd(elapsed, .monotonic);
+            self.recordDecodeTimingCount(req.id, 0, elapsed);
+        }
+        var at: mtp_policy.Progress = .{
+            .next = output[output.len - 1],
+            .position = @intCast(req.prompt_tokens.len + output.len - 1),
+            .produced = @intCast(output.len),
+        };
+        var context = MtpDecodeContext(forwardcuda.ForwardCuda){ .engine = self, .q = q, .slot_id = slot_id, .timer = timer_opt };
+        const more = mtp_policy.decodeCycle(&context, self.mtpLimits(q, slot_id), &at, mtp) catch |err| {
+            log.err("request {d} MTP decoding failed: {s}", .{ req.id, @errorName(err) });
+            mtp.fallback_reason = "MTP decoding failed after generation began.";
+            self.failSlot(slot_id);
+            return true;
+        };
+        if (!more) self.finishSlot(slot_id);
+        return true;
+    }
+
+    /// One cycle for the requests in `active`, all that decode: a token for
+    /// each, and a second one for each whose draft proves right. The worker
+    /// looks for new requests between cycles.
+    /// @returns False when none of them can draft: they take ordinary passes.
+    fn draftSlots(self: *ServeEngine, active: []const u32, timer_opt: *?host_io.Timer) bool {
+        const Qwen4 = forwardcuda.ForwardCuda;
+        const q = self.slotDrafting() orelse return false;
+        const n = active.len;
+        if (n < 2 or n > Qwen4.slot_draft_requests) return false;
+        // Where a pass has no room for a draft each, the oldest requests draft.
+        // They leave sooner, and the others keep one long backlog for the MTP
+        // block instead of many short ones.
+        var by_age: [Qwen4.slot_draft_requests]u32 = undefined;
+        const slots = by_age[0..n];
+        @memcpy(slots, active);
+        std.mem.sort(u32, slots, self, olderRequest);
+        var requests: [Qwen4.slot_draft_requests]Qwen4.SlotDraftRequest = undefined;
+        for (slots, requests[0..n]) |slot, *r| {
+            const req = &self.sched.slots[slot].?;
+            const output = req.generated_tokens.items;
+            const wants = if (self.slot_mtp[slot]) |mtp| mtp.enabled else false;
+            // A draft is of use when the reply has room for two more tokens.
+            r.* = .{ .slot = slot, .prompt_len = @intCast(req.prompt_tokens.len), .output = output, .draft = wants and output.len + 2 <= self.mtpLimits(q, slot).outputTokens() };
+        }
+        if (!q.slotDraftOk(requests[0..n])) return false;
+        const t0 = if (timer_opt.*) |*tm| tm.read() else 0;
+        var decoded: [Qwen4.slot_draft_requests]Qwen4.SlotDraftTokens = undefined;
+        q.slotDraftCycle(requests[0..n], decoded[0..n]) catch |err| {
+            log.err("MTP decoding failed for {d} active request(s): {s}", .{ n, @errorName(err) });
+            for (slots) |slot| {
+                if (self.slot_mtp[slot]) |*mtp| if (mtp.enabled) {
+                    mtp.fallback_reason = "MTP decoding failed after generation began.";
+                };
+                self.failSlot(slot);
+            }
+            return true;
+        };
+        var live: [Qwen4.slot_draft_requests]bool = @splat(true);
+        var rows: [Qwen4.slot_draft_requests][]const u32 = undefined;
+        for (slots, decoded[0..n], rows[0..n]) |slot, *d, *row| {
+            row.* = d.tokens[0..d.n];
+            if (!d.drafted) continue;
+            const mtp = &self.slot_mtp[slot].?;
+            mtp.used = true;
+            mtp.cycles += 1;
+            mtp.drafted += 1;
+            mtp.accepted += d.n - 1;
+        }
+        self.publishRows(slots, live[0..n], rows[0..n], if (timer_opt.*) |*tm| tm.read() - t0 else null);
+        return true;
+    }
+
+    /// One pass for all running requests of a Glimmer server.
+    fn decodeGlimmer(self: *ServeEngine, active: []const u32, timer_opt: *?host_io.Timer) bool {
+        if (comptime !is_rocm) return false;
+        const model = self.glimmer() orelse return false;
+        if (active.len == 0) return true;
+        const n = active.len;
+        // The oldest draft where not all can.
+        var by_age: [scheduler_max]u32 = undefined;
+        const slots = by_age[0..n];
+        @memcpy(slots, active);
+        std.mem.sort(u32, slots, self, olderRequest);
+        var texts: [scheduler_max]Glimmer.Text = undefined;
+        for (slots, texts[0..n]) |slot, *t| {
+            const req = &self.sched.slots[slot].?;
+            const output = req.generated_tokens.items;
+            const pos: u32 = @intCast(req.prompt_tokens.len + output.len - 1);
+            const wants = if (self.slot_mtp[slot]) |mtp| mtp.enabled else false;
+            const limits = self.mtpLimits(model, slot);
+            t.* = .{ .slot = slot, .seed = output[output.len - 1], .pos = pos, .budget = if (wants) limits.draftBudget(@intCast(output.len), pos) else 0 };
+        }
+        const t0 = if (timer_opt.*) |*tm| tm.read() else 0;
+        var cycles: [scheduler_max]Glimmer.Cycle = undefined;
+        model.cycle(texts[0..n], self.eos, cycles[0..n]) catch |err| {
+            log.err("decoding failed for {d} active request(s): {s}", .{ n, @errorName(err) });
+            for (slots) |slot| {
+                if (self.slot_mtp[slot]) |*mtp| if (mtp.enabled) {
+                    mtp.fallback_reason = "MTP decoding failed after generation began.";
+                };
+                self.failSlot(slot);
+            }
+            return true;
+        };
+        var live: [scheduler_max]bool = @splat(true);
+        var tokens: [scheduler_max][Glimmer.max_cycle_tokens]u32 = undefined;
+        var rows: [scheduler_max][]const u32 = undefined;
+        for (slots, cycles[0..n], tokens[0..n], rows[0..n]) |slot, c, *to, *row| {
+            @memcpy(to[0..c.n_accepted], c.drafts[0..c.n_accepted]);
+            to[c.n_accepted] = c.next_token;
+            row.* = to[0 .. c.n_accepted + 1];
+            if (c.n_drafted == 0) continue;
+            const mtp = &self.slot_mtp[slot].?;
+            mtp.used = true;
+            mtp.cycles += 1;
+            mtp.drafted += c.n_drafted;
+            mtp.accepted += c.n_accepted;
+        }
+        self.publishRows(slots, live[0..n], rows[0..n], if (timer_opt.*) |*tm| tm.read() - t0 else null);
+        return true;
+    }
+
+    fn olderRequest(self: *ServeEngine, a: u32, b: u32) bool {
+        return self.sched.slots[a].?.id < self.sched.slots[b].?.id;
+    }
+
+    fn mtpLimits(self: *const ServeEngine, q: anytype, slot_id: u32) mtp_policy.DecodeLimits {
+        const req = &self.sched.slots[slot_id].?;
+        return .{
+            .max_tokens = req.params.max_tokens,
+            .initial_position = @intCast(req.prompt_tokens.len),
+            .max_context = @min(self.slot_ctx, q.max_ctx),
+            .eos = self.eos,
+            .eot = self.eot,
+            .draft_limit = if (comptime @hasDecl(@TypeOf(q.*), "draftLimit")) q.draftLimit() else 3,
+        };
+    }
+
     /// MTP owns the single-sequence KV while ordinary requests use slot KV.
     /// Reset and prefill the corresponding state at every request boundary.
     /// Every metadata update completes before finishSlot/failSlot wakes a reader.
     fn runMtpRequest(self: *ServeEngine, slot_id: u32, timer_opt: *?host_io.Timer) bool {
+        // Several slots: prefillSlot and draftSlot.
+        if (self.sched.slots.len != 1) return false;
         return switch (self.fwd) {
             .qwen => |q| self.runMtpWith(q, slot_id, timer_opt),
             .inkling => |model| if (comptime is_rocm) self.runMtpWith(model, slot_id, timer_opt) else unreachable,
-            .gemma => false,
+            .gemma, .glimmer => false,
         };
     }
 
@@ -805,14 +1094,7 @@ pub const ServeEngine = struct {
         }
         req.transition(.decoding) catch {};
         var context = MtpDecodeContext(@TypeOf(q.*)){ .engine = self, .q = q, .slot_id = slot_id, .timer = timer_opt };
-        mtp_policy.runDecode(&context, .{
-            .max_tokens = req.params.max_tokens,
-            .initial_position = @intCast(req.prompt_tokens.len),
-            .max_context = @min(self.slot_ctx, q.max_ctx),
-            .eos = self.eos,
-            .eot = self.eot,
-            .draft_limit = if (comptime @hasDecl(@TypeOf(q.*), "draftLimit")) q.draftLimit() else 3,
-        }, seed, &result) catch |err| {
+        mtp_policy.runDecode(&context, self.mtpLimits(q, slot_id), seed, &result) catch |err| {
             log.err("request {d} MTP decoding failed: {s}", .{ id, @errorName(err) });
             result.fallback_reason = "MTP decoding failed after generation began.";
             self.recordMtpResult(id, result);
@@ -884,8 +1166,10 @@ pub const ServeEngine = struct {
                 break;
             }
             // Admit every pending arrival that fits a free slot, each into
-            // the slot that keeps most of its prompt.
-            while ((self.sched.admitNextRanked(SlotRanker{ .fwd = self.fwd }) catch null) != null) {}
+            // the slot that spares the most reading.
+            while (self.sched.admitNextRanked(SlotRanker{ .fwd = fwd, .choice = &self.choice }) catch null) |slot| {
+                self.choice.take(slot, fwd.slotFit(slot, self.sched.slots[slot].?.prompt_tokens));
+            }
             self.mutex.unlock();
 
             // PREFILL each freshly-admitted slot (per-token B=1 decodeBatch into
@@ -904,11 +1188,12 @@ pub const ServeEngine = struct {
                 self.beginSampling(slot_id, req.id);
                 // Before any of the prompt runs: without this memory no
                 // fallback below could finish it either.
-                fwd.backContext(np) catch |err| {
+                fwd.holdPrompt(np) catch |err| {
                     log.err("request {d} refused, {d} prompt tokens: {s}", .{ req.id, np, @errorName(err) });
                     self.failSlotWith(slot_id, err);
                     continue;
                 };
+                if (self.slotDrafting() != null or fwd == .glimmer) self.slot_mtp[slot_id] = self.requestMtpResult(req.id);
                 if (self.runMtpRequest(slot_id, &timer_opt)) continue;
                 const pf_t0 = if (timer_opt) |*tm| tm.read() else 0;
                 // Clear any accumulated state from this slot's previous request
@@ -925,13 +1210,13 @@ pub const ServeEngine = struct {
                 // A/B toggle: ZINC_BATCHED_PREFILL=0 disables (uses per-token fallback).
                 const cli_moe_short = switch (fwd) {
                     .qwen => |q| q.useCliMoeSlotPrefill(np),
-                    .gemma, .inkling => false,
+                    .gemma, .inkling, .glimmer => false,
                 };
-                const use_batched = (np >= prefill_policy.batch_threshold or cli_moe_short or fwd == .inkling) and
+                const use_batched = (np >= prefill_policy.batch_threshold or cli_moe_short or fwd == .inkling or fwd == .glimmer) and
                     (host_io.getenv("ZINC_BATCHED_PREFILL") == null or
                         !std.mem.eql(u8, host_io.getenv("ZINC_BATCHED_PREFILL").?, "0"));
-                const batched_tok = if (use_batched)
-                    (fwd.prefillSlot(req.prompt_tokens, slot_id) catch |err| blk: {
+                const batched = if (use_batched)
+                    (self.prefillSlot(slot_id, req.prompt_tokens) catch |err| blk: {
                         log.warn("request {d} batched slot prefill failed ({s}); resetting before fallback", .{ req.id, @errorName(err) });
                         // A failed chunk/layer may already have advanced the
                         // recurrent state. Restart the fallback at position 0
@@ -946,20 +1231,24 @@ pub const ServeEngine = struct {
                     })
                 else
                     null;
-                if (batched_tok) |tok| {
+                // The MTP block sees a prompt only in a batched prefill.
+                if (batched == null) if (self.slot_mtp[slot_id]) |*mtp| if (mtp.enabled) {
+                    mtp.fallback_reason = "The prompt was read token by token; used ordinary decoding.";
+                };
+                if (batched) |first| {
                     const computed_tokens = fwd.computedPrefillTokens(np);
                     if (timer_opt) |*tm| {
                         const elapsed = tm.read() - pf_t0;
                         _ = self.prefill_wall_ns.fetchAdd(elapsed, .monotonic);
                         _ = self.prefill_tokens.fetchAdd(computed_tokens, .monotonic);
-                        self.recordPrefillTiming(req.id, computed_tokens, elapsed, false);
+                        self.recordPrefillTiming(req.id, computed_tokens, elapsed, first.primed);
                     }
-                    req.appendToken(tok) catch {
+                    req.appendToken(first.token) catch {
                         self.failSlot(slot_id);
                         continue;
                     };
                     req.transition(.decoding) catch {};
-                    self.publish(req.id, tok);
+                    self.publish(req.id, first.token);
                     if (self.requestShouldStop(req)) self.finishSlot(slot_id);
                 } else {
                     // Fallback: per-token B=1 decodeBatch prefill (gemma or error).
@@ -1027,6 +1316,11 @@ pub const ServeEngine = struct {
                 dec_buf[ndec] = slot_id;
                 ndec += 1;
             }
+            if (self.decodeGlimmer(dec_buf[0..ndec], &timer_opt)) continue;
+            // A request that decodes alone drafts, and so do a few together, a
+            // cycle a turn.
+            if (ndec == 1 and self.draftSlot(dec_buf[0], &timer_opt)) continue;
+            if (self.draftSlots(dec_buf[0..ndec], &timer_opt)) continue;
             if (ndec > 0) if (fwd.slotPipeline(ndec)) |q| {
                 // Qwen4 slot rows: overlap the passes until the batch changes
                 // (slot_pipeline.zig). ZINC_SLOT_PIPELINE=0 takes the

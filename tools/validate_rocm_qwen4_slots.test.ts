@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
 import {
+  checkDrafts,
   checkPasses,
   compareHashes,
   compareReplies,
@@ -75,6 +76,13 @@ test('row hashes parse from server logs and compare as multisets', () => {
   );
   expect(() => compareHashes('batched', solo, batched.slice(1))).toThrow('missing');
   expect(() => compareHashes('batched', [], batched)).toThrow('no row hashes');
+  // A drafting run also logs the rows of rejected drafts, but misses none.
+  const rejected = parseHashes(line(12, 0, 3, 5, b, b));
+  expect(() => compareHashes('drafting', solo, [...batched, ...rejected], true)).not.toThrow();
+  expect(() => compareHashes('batched', solo, [...batched, ...rejected])).toThrow('1 unexpected');
+  expect(() => compareHashes('drafting', solo, [...changed, ...rejected], true)).toThrow(
+    '1 of 3 solo row hashes missing',
+  );
 });
 
 test('a batched run must show a batched pass and the others none', () => {
@@ -87,6 +95,32 @@ test('a batched run must show a batched pass and the others none', () => {
   expect(() => checkPasses('serial', pair, 'serial')).toThrow('together');
   expect(() => checkPasses('serial', [], 'serial')).toThrow('no row hashes');
   expect(() => checkPasses('batched', [], 'batched')).toThrow('no row hashes');
+  const verify = parseHashes([line(1, 1, 2, 1, a, a), line(2, 1, 2, 1, a, a)].join('\n'));
+  // Two requests of which one drafts, then both.
+  const drafts = parseHashes(
+    [
+      ...[line(1, 0, 3, 1, a, a), line(2, 0, 3, 1, a, a), line(1, 1, 3, 1, a, a)],
+      ...[0, 1].flatMap((slot) => [line(3, slot, 4, 1, a, a), line(4, slot, 4, 1, a, a)]),
+    ].join('\n'),
+  );
+  const mixed = [...single, ...pair, ...verify, ...drafts];
+  expect(() => checkPasses('drafting', mixed, 'drafting')).not.toThrow();
+  expect(() => checkPasses('drafting', [...pair, ...verify], 'drafting')).toThrow(
+    '1 verifies and 0',
+  );
+  expect(() => checkPasses('drafting', [...pair, ...drafts], 'drafting')).toThrow(
+    '0 verifies and 2',
+  );
+  expect(() => checkPasses('drafting', single, 'drafting')).toThrow('batched pass');
+});
+
+test('only the drafting run may report drafting cycles, and it must', () => {
+  const drafted = { cycles: 3 };
+  const shared = { cycles: 0 };
+  expect(() => checkDrafts('drafting', [drafted, shared], 'drafting')).not.toThrow();
+  expect(() => checkDrafts('drafting', [shared, null], 'drafting')).toThrow('0 drafting cycles');
+  expect(() => checkDrafts('batched', [shared, null], 'batched')).not.toThrow();
+  expect(() => checkDrafts('batched', [drafted], 'batched')).toThrow('3 drafting cycles');
 });
 
 test('replies must equal solo for each prompt, and prompts differ in length', () => {

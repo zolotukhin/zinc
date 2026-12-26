@@ -28,7 +28,9 @@
 //   the FFN mixer's launch (plain and _rr) -> the router, early;
 //   the FFN sublayer as a pass runs it: the FFN mixer's launch -> router
 //   (early) -> gate/up -> down -> the next mixer's launch (early), plain and
-//   _rr FFN mixer.
+//   _rr FFN mixer;
+//   a 2..4-row verify's SSM layer: the input projections -> the SSM step,
+//   early (ssm_decode_fused_pp_wait).
 // A wait that gives up (zinc_chain_wait's flag) fails the run. Last, it times
 // the BF16 fused mixer launch per row count, plain against _rr.
 #include "cuda_shim.h"
@@ -55,6 +57,7 @@ typedef struct { SsmPush base; unsigned conv_stride, state_stride, slot[8], offs
 typedef struct { SsmRowsPush r; unsigned target; } SsmRowsChainPush;
 typedef struct { unsigned K, rows[4], types[4]; } MultiPush;
 typedef struct { MultiPush p; unsigned target; } MultiWaitPush;
+typedef struct { SsmPush p; unsigned n_replay, target; } SsmPpWaitPush;
 
 // Qwen4 35B-A3B: hidden 2048, 16 groups of 128 (32 value heads), 8,192 conv
 // channels, 256 experts (8 used) of 512, shared expert 512, hc 4 / rank 256.
@@ -556,6 +559,60 @@ static void check_multi4(void) {
     }
 }
 
+// A verify's SSM layer (2..4 rows), its step launched early beside the input
+// projections, against the layer in order.
+static void check_step(void) {
+    enum { VEC = 3 * NG * DS + 2 * NG };
+    CudaBuf *after = buffer((size_t)SST * 4), *vec = buffer((size_t)4 * VEC * 4), *hist[7];
+    for (int i = 0; i < 7; i++) hist[i] = buffer((size_t)CST * 4);
+    CudaPipe *step = pipe("ssm_decode_fused_pp"), *step_wait = pipe("ssm_decode_fused_pp_wait");
+    for (unsigned T = 2; T <= 4; T++) {
+        const unsigned blocks = (CC + DI + 2 * DTR) / 4;
+        CudaPipe *in = pipef("dmmv_multi4_btok%u_tr%s", T, ""), *in_sig = pipef("dmmv_multi4_btok%u_tr%s", T, "_wait_sig");
+        for (unsigned rep = 0; rep < 4 * g_reps; rep++) {
+            fill_f32(xin, (size_t)T * NE, 2e-3f);
+            const SsmPush sp = {CC, 4, 0, rnd() % 3u, DTR, DI, DS, NG, 0, 0, 6, T};
+            Words o[2] = {{.k = 0}, {.k = 0}};
+            for (int early = 0; early < 2; early++) {
+                chain_reset(0);
+                ssm_reset();
+                fill_byte(qkv, 0xff, (size_t)8 * CC * 4);
+                fill_byte(zz, 0xff, (size_t)8 * DI * 4);
+                fill_byte(after, 0xff, (size_t)SST * 4);
+                fill_byte(vec, 0xff, (size_t)4 * VEC * 4);
+                for (int i = 0; i < 7; i++) fill_byte(hist[i], 0xff, (size_t)CST * 4);
+                CudaBuf *a[] = {wq, wz, wa, wb, xin, qkv, zz, al, be, chain};
+                CudaBuf *r[21] = {qkv, ck, conv, dtb, al, be, sa, state, zz, nw, gn, after, vec};
+                for (int i = 0; i < 7; i++) r[13 + i] = hist[i];
+                r[20] = chain;
+                CudaCmd *cmd = cuda_begin_command(ctx);
+                if (!early) {
+                    launch(cmd, in, blocks, 1, 64, a, 9, &m4push, sizeof m4push, 0);
+                    launch(cmd, step, NG, 1, 512, r, 20, &sp, sizeof sp, 0);
+                } else {
+                    const MultiWaitPush ip = {m4push, 0};
+                    const SsmPpWaitPush vp = {sp, 0, blocks};
+                    launch(cmd, in_sig, blocks, 1, 64, a, 10, &ip, sizeof ip, 0);
+                    launch(cmd, step_wait, NG, 1, 512, r, 21, &vp, sizeof vp, 1);
+                }
+                if (!rocm_commit_and_wait_checked(cmd)) fail("launch");
+                multi4_take(&o[early], T);
+                take(&o[early], gn, (size_t)T * DI, "out");
+                take(&o[early], state, SST, "state");
+                take(&o[early], conv, CST, "conv");
+                take(&o[early], after, SST, "state after");
+                take(&o[early], vec, (size_t)4 * VEC, "vectors");
+                for (unsigned i = 0; i + 1 < T; i++) take(&o[early], hist[i], CST, "ring");
+            }
+            char w[64];
+            snprintf(w, sizeof w, "early SSM step T=%u rep %u", T, rep);
+            report(w, &o[0], &o[1], blocks + NG);
+            drop(&o[0]);
+            drop(&o[1]);
+        }
+    }
+}
+
 // The pass's early launches against the same work in order.
 static void check_pairs(void) {
     const unsigned bs[2] = {4, 8};
@@ -842,6 +899,7 @@ int main(int argc, char **argv) {
     check_mixer();
     check_multi4();
     check_pairs();
+    check_step();
     if (g_fails) {
         printf("FAIL: %u of %u checks\n", g_fails, g_checks);
         return 1;

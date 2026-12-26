@@ -5,16 +5,16 @@
 //   -lamdhip64 -lhiprtc -lhipblas -lm -o /tmp/validate-rocm-qsa-far
 // ROCR_VISIBLE_DEVICES=<device> /tmp/validate-rocm-qsa-far
 //
-// A Qwen4 K/V cache split between device and system memory
-// (cuda_create_buffer_split) must give the results of one in device memory.
+// A Qwen4 K/V cache split between device and system memory (rocm_map_pages with
+// and without cpu_ptr) must give the results of one in device memory.
 // 1. A split buffer keeps what it holds while system memory is mapped behind
-//    more of it (cuda_grow_buffer_split), and copies to, from and within it
-//    keep every byte, at the boundary too.
+//    more of it, and copies to, from and within it keep every byte, at the
+//    boundary too. Unmapping the later part leaves the earlier one.
 // 2. Prompt attention over the split cache gives the bytes it gives over a
 //    device copy of the same blocks: read over the bus
-//    (qwen4_qsa_attention_q8kv_skip), and with the blocks past the split
+//    (qwen4_qsa_attention_fused_q8kv), and with the blocks past the split
 //    staged in device slots (qwen4_qsa_far_mark, _slots, _copy, _entries, then
-//    qwen4_qsa_attention_q8kv_far), with enough slots and with too few.
+//    qwen4_qsa_attention_far_q8kv), with enough slots and with too few.
 //    With enough, the system memory is overwritten between the staging and the
 //    attention, so a block read from there shows.
 // 3. The launches copy each distinct block once: their count is the CPU's, and
@@ -32,14 +32,15 @@ enum { HD = 256, HEADS = 16, KV_HEADS = 2, STRIDE = HD * KV_HEADS, KPOOL = 4, RO
 typedef struct { float scale; signed char values[32]; } KvQ8;
 _Static_assert(sizeof(KvQ8) == 36 && BLOCK == 2304, "KV block ABI");
 typedef struct { unsigned T, base, kpool, n_top, words, stride, use_mask; } TileListPush;
-typedef struct { unsigned T, base, heads, kv_heads, stride, scale, sink; } AttnPush;
+typedef struct { unsigned T, base, heads, kv_heads, stride, scale, sink; float eps; } AttnPush;
 typedef struct { unsigned stride, first, words, cap; } FarPush;
 
 static CudaCtx *ctx;
 static char *src;
 static unsigned cases;
 static uint32_t rng = 0x5eed4321;
-static CudaPipe *p_list, *p_skip, *p_mark, *p_slots, *p_copy, *p_entries, *p_far;
+static CudaPipe *p_list, *p_fused, *p_mark, *p_slots, *p_copy, *p_entries, *p_far;
+static const size_t page = 2 << 20; // cuda/buffer.zig's map_page
 
 static void fail(const char *what) {
     fprintf(stderr, "FAIL: %s\n", what);
@@ -121,6 +122,13 @@ static CudaBuf *kd, *vd, *ks, *vs;
 static size_t cache_bytes(void) { return (size_t)positions * ROW; }
 static size_t first_byte(void) { return (size_t)first * BLOCK; }
 
+// Put memory behind bytes [from, to) of both split buffers, whole pages.
+static void map(size_t from, size_t to, int system) {
+    void *cpu;
+    if (from % page || to % page) fail("a part of the cache is no whole number of pages");
+    if (!rocm_map_pages(ctx, ks, from, to - from, system ? &cpu : NULL) || !rocm_map_pages(ctx, vs, from, to - from, system ? &cpu : NULL)) fail("mapping a part of the cache");
+}
+
 static void make_cache(unsigned tokens, unsigned device_tokens) {
     positions = tokens;
     first = device_tokens / KPOOL;
@@ -142,25 +150,31 @@ static void make_cache(unsigned tokens, unsigned device_tokens) {
     }
     kd = upload(kh, cache_bytes());
     vd = upload(vh, cache_bytes());
-    ks = cuda_create_buffer_split(ctx, cache_bytes(), first_byte());
-    vs = cuda_create_buffer_split(ctx, cache_bytes(), first_byte());
+    ks = rocm_reserve_buffer(ctx, cache_bytes());
+    vs = rocm_reserve_buffer(ctx, cache_bytes());
     if (!ks || !vs) fail("split buffer");
     // Fill each step's bytes as soon as they have memory: the device part, a
-    // third of the rest, then all of it, asking for the last step twice.
-    const size_t steps[] = {first_byte(), (first_byte() + (cache_bytes() - first_byte()) / 3) & ~(size_t)3, cache_bytes()};
-    for (unsigned i = 0; i < 3; i++) {
-        const size_t from = i ? steps[i - 1] : 0;
-        for (unsigned again = 0; i && again < 2; again++)
-            if (!cuda_grow_buffer_split(ctx, ks, steps[i]) || !cuda_grow_buffer_split(ctx, vs, steps[i])) fail("growing a split buffer");
+    // third of the rest, then all of it. The last step goes once more.
+    char *back = allocate(cache_bytes());
+    const size_t steps[] = {0, first_byte(), first_byte() + (cache_bytes() - first_byte()) / 3 / page * page, cache_bytes(), cache_bytes()};
+    for (unsigned i = 1; i < 5; i++) {
+        size_t from = steps[i - 1];
+        if (i == 4) {
+            from = steps[2];
+            rocm_unmap_pages(ctx, ks, from);
+            rocm_unmap_pages(ctx, vs, from);
+            get(ks, 0, back, from);
+            if (memcmp(back, kh, from)) fail("split buffer: what an unmap must leave");
+        }
+        map(from, steps[i], i > 1);
         put(ks, from, (char *)kh + from, steps[i] - from);
         put(vs, from, (char *)vh + from, steps[i] - from);
     }
-    char *back = allocate(cache_bytes());
     get(ks, 0, back, cache_bytes());
     if (memcmp(back, kh, cache_bytes())) fail("split buffer: whole copy");
     get(vs, 0, back, cache_bytes());
     if (memcmp(back, vh, cache_bytes())) fail("split buffer: whole copy");
-    // Ranges around the boundary, whatever the granule rounded it to.
+    // Ranges around the boundary.
     for (unsigned i = 0; i < 64; i++) {
         const size_t span = 4 * (1 + next() % (1u << 20)), at = (first_byte() - (4u << 20) + 4 * (size_t)(next() % (1u << 20))) & ~(size_t)3;
         if (at + span > cache_bytes()) continue;
@@ -174,15 +188,15 @@ static void make_cache(unsigned tokens, unsigned device_tokens) {
     get(vs, 0, back, cache_bytes());
     if (memcmp(back, vh, cache_bytes())) fail("split buffer: bytes around a copy changed");
     free(back);
-    printf("PASS split buffers: %u positions, blocks from %u in system memory, mapped in two steps\n", positions, first);
+    printf("PASS split buffers: %u positions, blocks from %u in system memory, mapped in steps\n", positions, first);
     cases++;
 }
 
-static void same_bytes(const char *what, const float *a, const float *b, size_t bytes) {
+static void same_bytes(const char *what, const uint16_t *a, const uint16_t *b, size_t bytes) {
     if (!memcmp(a, b, bytes)) return;
     size_t differ = 0;
-    for (size_t i = 0; i < bytes / 4; i++) differ += memcmp(a + i, b + i, 4) != 0;
-    fprintf(stderr, "%s: %zu of %zu values differ\n", what, differ, bytes / 4);
+    for (size_t i = 0; i < bytes / 2; i++) differ += a[i] != b[i];
+    fprintf(stderr, "%s: %zu of %zu values differ\n", what, differ, bytes / 2);
     fail("the split cache changed the attention");
 }
 
@@ -190,7 +204,7 @@ static void same_bytes(const char *what, const float *a, const float *b, size_t 
 // `pool` of them (a real chunk's tokens select many of the same blocks).
 typedef struct {
     unsigned T, base, tiles, stride, words, distinct, listed;
-    CudaBuf *q, *mask, *list, *counts, *sinks, *out;
+    CudaBuf *q, *norm, *turn, *mask, *list, *counts, *sinks, *out; // q: queries and gates, as the projection leaves them
     size_t out_bytes;
     TileListPush lp;
     AttnPush ap;
@@ -217,12 +231,21 @@ static Chunk make_chunk(unsigned base, unsigned T, unsigned n_top, unsigned pool
     c.list = buffer(((size_t)c.tiles * c.stride + 8) * 8);
     c.counts = buffer((size_t)c.tiles * 4);
     c.lp = (TileListPush){T, base, KPOOL, n_top, c.words, c.stride, 1};
-    c.ap = (AttnPush){T, base, HEADS, KV_HEADS, c.stride, 0, 0};
-    c.out_bytes = (size_t)T * HEADS * HD * 4;
-    float *q = allocate(c.out_bytes), sinks[HEADS];
-    for (size_t i = 0; i < c.out_bytes / 4; i++) q[i] = (float)(int32_t)next() / 2147483648.0f;
+    c.ap = (AttnPush){T, base, HEADS, KV_HEADS, c.stride, 0, 0, 1e-6f};
+    const size_t values = (size_t)T * HEADS * HD;
+    c.out_bytes = values * 2;
+    float *q = allocate(values * 8), *turn = allocate((size_t)T * 256), norm[HD], sinks[HEADS];
+    for (size_t i = 0; i < values * 2; i++) q[i] = (float)(int32_t)next() / 2147483648.0f;
+    for (size_t i = 0; i < (size_t)T * 32; i++) {
+        const double angle = next() / 4294967296.0 * 6.283185307179586;
+        turn[2 * i] = (float)cos(angle);
+        turn[2 * i + 1] = (float)sin(angle);
+    }
+    for (unsigned i = 0; i < HD; i++) norm[i] = 1.0f + 0.3f * (float)(int32_t)next() / 2147483648.0f;
     for (unsigned h = 0; h < HEADS; h++) sinks[h] = h % 2 ? NAN : -0.25f;
-    c.q = upload(q, c.out_bytes);
+    c.q = upload(q, values * 8);
+    c.norm = upload(norm, sizeof norm);
+    c.turn = upload(turn, (size_t)T * 256);
     c.sinks = upload(sinks, sizeof sinks);
     c.out = buffer(c.out_bytes);
     CudaCmd *cmd = begin();
@@ -241,21 +264,21 @@ static Chunk make_chunk(unsigned base, unsigned T, unsigned n_top, unsigned pool
             if (g >= first) { c.listed++; c.distinct += !seen[g]; seen[g] = 1; }
         }
     }
-    free(mask); free(from); free(q); free(list); free(counts); free(seen);
+    free(mask); free(from); free(q); free(turn); free(list); free(counts); free(seen);
     return c;
 }
 static void free_chunk(Chunk *c) {
-    CudaBuf *all[] = {c->q, c->mask, c->list, c->counts, c->sinks, c->out};
-    for (unsigned i = 0; i < 6; i++) cuda_free_buffer(all[i]);
+    CudaBuf *all[] = {c->q, c->norm, c->turn, c->mask, c->list, c->counts, c->sinks, c->out};
+    for (unsigned i = 0; i < sizeof all / sizeof all[0]; i++) cuda_free_buffer(all[i]);
 }
 static void attend(CudaCmd *cmd, const Chunk *c, CudaBuf *k, CudaBuf *v) {
-    launch(cmd, p_skip, c->tiles, KV_HEADS, (CudaBuf *[]){c->q, k, v, c->list, c->counts, c->sinks, c->out}, 7, &c->ap, sizeof c->ap);
+    launch(cmd, p_fused, KV_HEADS, c->tiles, (CudaBuf *[]){c->q, c->norm, c->turn, k, v, c->list, c->counts, c->sinks, c->out}, 9, &c->ap, sizeof c->ap);
 }
 typedef struct { unsigned cap; CudaBuf *k, *v, *ws; FarPush pc; } Far;
 static Far make_far(unsigned cap) {
-    Far f = {.cap = cap, .k = buffer((size_t)cap * BLOCK), .v = buffer((size_t)cap * BLOCK)};
+    Far f = {.cap = cap, .k = buffer(((size_t)cap + 1) * BLOCK), .v = buffer(((size_t)cap + 1) * BLOCK)};
     f.pc = (FarPush){0, first, ceil_div(positions / KPOOL - first, 32), cap};
-    const size_t n = 3 * (size_t)f.pc.words + 4 + cap;
+    const size_t n = 3 * (size_t)f.pc.words + 2 + cap;
     unsigned *zeros = calloc(n, 4);
     if (!zeros) fail("host allocation");
     f.ws = upload(zeros, n * 4);
@@ -271,7 +294,7 @@ static void stage(CudaCmd *cmd, const Chunk *c, Far *f) {
     launch(cmd, p_entries, c->tiles, 1, (CudaBuf *[]){c->list, c->counts, f->ws}, 3, &f->pc, sizeof f->pc);
 }
 static void attend_far(CudaCmd *cmd, const Chunk *c, const Far *f) {
-    launch(cmd, p_far, c->tiles, KV_HEADS, (CudaBuf *[]){c->q, ks, vs, f->k, f->v, c->list, c->counts, c->sinks, c->out}, 9, &c->ap, sizeof c->ap);
+    launch(cmd, p_far, KV_HEADS, c->tiles, (CudaBuf *[]){c->q, c->norm, c->turn, ks, vs, f->k, f->v, c->list, c->counts, c->sinks, c->out}, 11, &c->ap, sizeof c->ap);
 }
 static void relist(CudaCmd *cmd, const Chunk *c) {
     launch(cmd, p_list, c->tiles, 1, (CudaBuf *[]){c->mask, c->list, c->counts}, 3, &c->lp, sizeof c->lp);
@@ -279,12 +302,12 @@ static void relist(CudaCmd *cmd, const Chunk *c) {
 
 static void check(unsigned base, unsigned T, unsigned n_top, unsigned pool, unsigned cap) {
     Chunk c = make_chunk(base, T, n_top, pool);
-    float *want = allocate(c.out_bytes), *got = allocate(c.out_bytes);
+    uint16_t *want = allocate(c.out_bytes), *got = allocate(c.out_bytes);
     CudaCmd *cmd = begin();
     attend(cmd, &c, kd, vd);
     finish(cmd);
     get(c.out, 0, want, c.out_bytes);
-    for (size_t i = 0; i < c.out_bytes / 4; i++) if (!isfinite(want[i])) fail("attention output not finite");
+    for (size_t i = 0; i < c.out_bytes / 2; i++) if ((want[i] & 0x7C00u) == 0x7C00u) fail("attention output not finite");
     memset(got, 0xFF, c.out_bytes);
     put(c.out, 0, got, c.out_bytes);
     cmd = begin();
@@ -303,7 +326,7 @@ static void check(unsigned base, unsigned T, unsigned n_top, unsigned pool, unsi
         stage(cmd, &c, &f);
         finish(cmd);
         const size_t host = first_byte(), host_bytes = cache_bytes() - host;
-        if (whole && round == 1 && host_bytes) { // the granule may start system memory a little earlier
+        if (whole && round == 1 && host_bytes) {
             char *junk = allocate(host_bytes);
             memset(junk, 0x7F, host_bytes);
             put(ks, host, junk, host_bytes);
@@ -319,8 +342,8 @@ static void check(unsigned base, unsigned T, unsigned n_top, unsigned pool, unsi
             put(vs, host, (char *)vh + host, host_bytes);
         }
         same_bytes("staged", want, got, c.out_bytes);
-        unsigned *ws = allocate((3 * (size_t)f.pc.words + 4) * 4);
-        get(f.ws, 0, ws, (3 * (size_t)f.pc.words + 4) * 4);
+        unsigned *ws = allocate((3 * (size_t)f.pc.words + 2) * 4);
+        get(f.ws, 0, ws, (3 * (size_t)f.pc.words + 2) * 4);
         for (unsigned w = 0; w < f.pc.words; w++) if (ws[w]) fail("marks left set");
         const unsigned *state = ws + 3 * (size_t)f.pc.words;
         if (state[1] != c.distinct || state[0] != (whole ? c.distinct : cap)) {
@@ -367,12 +390,12 @@ int main(void) {
     ctx = cuda_init(0);
     if (!ctx) fail("GPU init");
     p_list = pipeline("qwen4_qsa_tile_list_quarters");
-    p_skip = pipeline("qwen4_qsa_attention_q8kv_skip");
+    p_fused = pipeline("qwen4_qsa_attention_fused_q8kv");
     p_mark = pipeline("qwen4_qsa_far_mark");
     p_slots = pipeline("qwen4_qsa_far_slots");
     p_copy = pipeline("qwen4_qsa_far_copy");
     p_entries = pipeline("qwen4_qsa_far_entries");
-    p_far = pipeline("qwen4_qsa_attention_q8kv_far");
+    p_far = pipeline("qwen4_qsa_attention_far_q8kv");
     make_cache(393216, 65536);
     // Selections across the split, chunks that straddle it, and chunks whose
     // own blocks lie past it.

@@ -39,7 +39,8 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
         \\                           Managed Qwen4 defaults to 393216 tokens, Qwen 3.5-3.8,
         \\                           Inkling and Gemma 4 to 262144, Muse Glimmer to 131072;
         \\                           all but Muse Glimmer lower it to fit the card
-        \\                           (Gemma 4 31B with Q8 K/V: 253952 on a 32 GB card)
+        \\                           (Gemma 4 31B with Q8 K/V: 253952 on a 32 GB card);
+        \\                           Muse Glimmer takes 114688 on a 16 GB card
         \\
         ,
         .cuda, .level_zero => "  -c, --context <size>     Context tokens per slot (default: 2048; 0 also uses 2048)\n",
@@ -200,7 +201,9 @@ test "context and slot defaults match the models each backend runs" {
     try std.testing.expect(contains(rocm, "Managed Qwen4 defaults to 393216 tokens, Qwen 3.5-3.8,\n"));
     try std.testing.expect(contains(rocm, "Inkling and Gemma 4 to 262144, Muse Glimmer to 131072;\n"));
     try std.testing.expect(contains(rocm, "all but Muse Glimmer lower it to fit the card\n"));
-    try std.testing.expect(contains(rocm, "(Gemma 4 31B with Q8 K/V: 253952 on a 32 GB card)\n"));
+    try std.testing.expectEqual(@as(?u32, 114688), catalog.rocm16GbContext(catalog.find("muse-glimmer-30b-q4k-m").?.*, "amd-rdna4-16gb", .rocm));
+    try std.testing.expect(contains(rocm, "Muse Glimmer takes 114688 on a 16 GB card\n"));
+    try std.testing.expect(contains(rocm, "(Gemma 4 31B with Q8 K/V: 253952 on a 32 GB card);\n"));
     try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(catalog.find("gemma4-31b-q4k-m").?.*, .rocm));
     try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(catalog.find("gemma4-26b-a4b-q4k-m").?.*, .rocm));
     try std.testing.expect(contains(rocm, "Muse uses one at its long default; with --parallel,\n"));

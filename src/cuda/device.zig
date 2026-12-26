@@ -19,6 +19,18 @@ pub const CudaCapabilities = struct {
     total_memory: u64,
 };
 
+/// Whether the HIP kernels build for a native target. The module uses RDNA4's
+/// integer matrix instructions and compiles as one, so on another Radeon
+/// nothing in it would run. rocm_shim.c refuses to compile by the same rule.
+pub fn rocmKernelsBuildFor(target: []const u8) bool {
+    return std.mem.startsWith(u8, target, "gfx120");
+}
+
+test "the HIP kernels build for RDNA4 only" {
+    for ([_][]const u8{ "gfx1200", "gfx1201", "gfx1201:sramecc-:xnack-" }) |t| try std.testing.expect(rocmKernelsBuildFor(t));
+    for ([_][]const u8{ "gfx1036", "gfx1100", "gfx1151", "gfx1250", "gfx942", "" }) |t| try std.testing.expect(!rocmKernelsBuildFor(t));
+}
+
 /// Active CUDA device wrapper plus capability metadata used by the backend.
 pub const CudaDevice = struct {
     ctx: ?*shim.CudaCtx,

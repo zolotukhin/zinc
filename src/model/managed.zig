@@ -294,6 +294,27 @@ pub fn isInstalled(model_id: []const u8, allocator: std.mem.Allocator) bool {
     return true;
 }
 
+/// Say so when `model_id` is about to load a file that this version's catalog
+/// has replaced under the same id (Muse Glimmer 1.0 by 1.5): it keeps loading
+/// until it is pulled again.
+pub fn warnIfOutdated(model_id: []const u8, allocator: std.mem.Allocator) void {
+    const entry = catalog.find(model_id) orelse return;
+    const manifest_path = resolveManifestPath(model_id, allocator) catch return;
+    defer allocator.free(manifest_path);
+    if (manifestOutdated(entry.*, manifest_path, allocator))
+        std.log.scoped(.managed).warn("The installed {s} is an earlier file than this version's {s}; `zinc model pull {s}` replaces it", .{ model_id, entry.display_name, model_id });
+}
+
+/// Whether the digest recorded when the installed file was pulled is another
+/// one than the catalog's. A manifest without a digest, as for a link to a
+/// local file, says nothing. The file itself is not read.
+fn manifestOutdated(entry: catalog.CatalogEntry, manifest_path: []const u8, allocator: std.mem.Allocator) bool {
+    var manifest = (readInstalledManifest(manifest_path, allocator) catch return false) orelse return false;
+    defer manifest.deinit(allocator);
+    const installed = manifest.sha256 orelse return false;
+    return installed.len > 0 and entry.sha256.len > 0 and !std.ascii.eqlIgnoreCase(installed, entry.sha256);
+}
+
 /// Reads the persisted active-model selection, or returns null if none is set.
 pub fn readActiveSelection(allocator: std.mem.Allocator) !?ActiveSelection {
     const path = try resolveActiveConfigPath(allocator);
@@ -529,16 +550,23 @@ pub fn removeInstalledModel(model_id: []const u8, allocator: std.mem.Allocator) 
     defer allocator.free(model_path);
     const manifest_path = try resolveManifestPath(model_id, allocator);
     defer allocator.free(manifest_path);
-    const sidecar_path = try std.fs.path.join(allocator, &.{ model_dir, catalog.mtp_sidecar_file_name });
-    defer allocator.free(sidecar_path);
 
-    const result = try removeInstalledModelAtPaths(model_dir, model_path, manifest_path);
-    if (!result.removed_dir and try deleteFileIfExistsAbsolute(sidecar_path)) {
-        var retried = result;
-        retried.removed_dir = deleteDirIfEmptyAbsolute(model_dir) catch false;
-        return retried;
-    }
+    var result = try removeInstalledModelAtPaths(model_dir, model_path, manifest_path);
+    if (!result.removed_dir and try removeCompanions(model_dir, allocator))
+        result.removed_dir = deleteDirIfEmptyAbsolute(model_dir) catch false;
     return result;
+}
+
+/// Delete the draft files installed beside a model.
+/// @returns Whether there was one.
+fn removeCompanions(model_dir: []const u8, allocator: std.mem.Allocator) !bool {
+    var any = false;
+    for ([_][]const u8{ catalog.mtp_sidecar_file_name, catalog.block_drafter_file_name }) |name| {
+        const path = try std.fs.path.join(allocator, &.{ model_dir, name });
+        defer allocator.free(path);
+        if (try deleteFileIfExistsAbsolute(path)) any = true;
+    }
+    return any;
 }
 
 /// Downloads and installs a model from the catalog, verifying its sha256 checksum.
@@ -572,7 +600,7 @@ pub fn pullModelWithObserver(
     const manifest_path = try std.fs.path.join(allocator, &.{ models_dir, "manifest.json" });
     defer allocator.free(manifest_path);
 
-    if (entry.split_parts.len > 0 or entry.mtp_sidecar != null)
+    if (entry.split_parts.len > 0 or entry.mtp_sidecar != null or entry.block_drafter != null)
         return pullCompositeModel(entry, allocator, writer, observer, paths.cache_root, models_dir, final_path, manifest_path);
 
     if (isInstalled(entry.id, allocator)) {
@@ -1033,12 +1061,12 @@ fn downloadMerged(
 }
 
 /// Compare each file the pull needs against upstream's size and digest.
-fn preflightComposite(client: *std.http.Client, entry: catalog.CatalogEntry, need_sidecar: bool, need_model: bool, total: *u64, writer: anytype) !void {
-    if (need_sidecar) {
-        const sidecar = entry.mtp_sidecar.?;
-        try preflightArtifactDrift(sidecar.sha256, sidecar.size_bytes, try fetchUpstreamArtifactMetadata(client, try std.Uri.parse(sidecar.url)), writer);
-        total.* += sidecar.size_bytes;
-    }
+fn preflightComposite(client: *std.http.Client, entry: catalog.CatalogEntry, companions: []const ?catalog.Companion, need_model: bool, total: *u64, writer: anytype) !void {
+    for (companions) |needed| if (needed) |companion| {
+        const file = companion.artifact;
+        try preflightArtifactDrift(file.sha256, file.size_bytes, try fetchUpstreamArtifactMetadata(client, try std.Uri.parse(file.url)), writer);
+        total.* += file.size_bytes;
+    };
     if (need_model) {
         if (entry.split_parts.len == 0) {
             try preflightCatalogDrift(entry, try fetchUpstreamArtifactMetadata(client, try std.Uri.parse(entry.download_url)), writer);
@@ -1051,9 +1079,10 @@ fn preflightComposite(client: *std.http.Client, entry: catalog.CatalogEntry, nee
     }
 }
 
-/// Pull an entry published as split parts and/or with an MTP sidecar. Every
-/// file is pinned; the sidecar is fetched first so an installed `model.gguf`
-/// always has its companion.
+/// Pull an entry published as split parts and/or with draft files. Every file
+/// is pinned; the draft files are fetched first so an installed `model.gguf`
+/// always has its companions. A model installed before its entry had one gets
+/// only what is missing.
 fn pullCompositeModel(
     entry: catalog.CatalogEntry,
     allocator: std.mem.Allocator,
@@ -1065,12 +1094,15 @@ fn pullCompositeModel(
     manifest_path: []const u8,
 ) !void {
     if (entry.sha256.len == 0) return error.MissingPinnedChecksum;
-    const sidecar_path = try std.fs.path.join(allocator, &.{ models_dir, catalog.mtp_sidecar_file_name });
-    defer allocator.free(sidecar_path);
-
-    const need_sidecar = if (entry.mtp_sidecar) |sidecar| !try installedFileMatches(sidecar_path, sidecar.sha256, allocator, writer) else false;
+    var needed = entry.companions();
+    var complete = true;
+    for (&needed) |*slot| if (slot.*) |companion| {
+        const path = try std.fs.path.join(allocator, &.{ models_dir, companion.file_name });
+        defer allocator.free(path);
+        if (try installedFileMatches(path, companion.artifact.sha256, allocator, writer)) slot.* = null else complete = false;
+    };
     const need_model = !try installedFileMatches(final_path, entry.sha256, allocator, writer);
-    if (!need_sidecar and !need_model) {
+    if (complete and !need_model) {
         try writer.print("Already installed: {s}\n", .{final_path});
         return;
     }
@@ -1081,7 +1113,7 @@ fn pullCompositeModel(
         // Downloads open their own connections; this one only checks pins.
         var client: std.http.Client = .{ .allocator = allocator, .io = host_io.io };
         defer client.deinit();
-        try preflightComposite(&client, entry, need_sidecar, need_model, &total, writer);
+        try preflightComposite(&client, entry, &needed, need_model, &total, writer);
     }
 
     const downloads_dir = try std.fs.path.join(allocator, &.{ cache_root, "downloads" });
@@ -1096,14 +1128,16 @@ fn pullCompositeModel(
     var progress = PullProgress{ .observer = observer, .total = total, .timer = try host_io.Timer.start() };
     try writeDownloadProgress(writer, 0, total, 0, false);
 
-    if (need_sidecar) {
-        const name = try std.fmt.allocPrint(allocator, "{s}.mtp.partial", .{entry.id});
+    for (needed) |slot| if (slot) |companion| {
+        const name = try std.fmt.allocPrint(allocator, "{s}.{s}.partial", .{ entry.id, std.fs.path.stem(companion.file_name) });
         defer allocator.free(name);
         const partial = try std.fs.path.join(allocator, &.{ downloads_dir, name });
         defer allocator.free(partial);
-        try writer.print("\rDownloading MTP draft block: {s}\n", .{entry.mtp_sidecar.?.url});
-        try downloadVerified(entry.mtp_sidecar.?.url, entry.mtp_sidecar.?.sha256, partial, sidecar_path, &progress, writer, allocator);
-    }
+        const path = try std.fs.path.join(allocator, &.{ models_dir, companion.file_name });
+        defer allocator.free(path);
+        try writer.print("\r{s}: {s}\n", .{ companion.what, companion.artifact.url });
+        try downloadVerified(companion.artifact.url, companion.artifact.sha256, partial, path, &progress, writer, allocator);
+    };
     if (need_model) {
         const name = try std.fmt.allocPrint(allocator, "{s}.partial", .{entry.id});
         defer allocator.free(name);
@@ -1125,7 +1159,8 @@ fn pullCompositeModel(
         if (obs.on_complete) |cb| cb(obs.context, progress.done);
     }
     try writer.print("sha256 verified\nInstalled: {s}\n", .{final_path});
-    if (entry.mtp_sidecar != null) try writer.print("MTP draft block: {s}\n", .{sidecar_path});
+    for (entry.companions()) |slot| if (slot) |companion|
+        try writer.print("{s}: {s}" ++ std.fs.path.sep_str ++ "{s}\n", .{ companion.what, models_dir, companion.file_name });
 }
 
 /// Converts a byte count to gibibytes (GiB) as a floating-point value.
@@ -1748,6 +1783,26 @@ test "describeFit uninstalled returns catalog estimate with fit_state populated"
     const small_fit = try describeFit(synthetic, 2 * 1024 * 1024 * 1024, std.testing.allocator);
     try std.testing.expectEqual(false, small_fit.fits_current_gpu);
     try std.testing.expectEqual(catalog.FitState.does_not_fit, small_fit.fit_state);
+}
+
+test "an installed file is outdated once the catalog pins another digest" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(host_io.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir_path);
+    const manifest_path = try std.fs.path.join(std.testing.allocator, &.{ dir_path, "manifest.json" });
+    defer std.testing.allocator.free(manifest_path);
+
+    const entry = catalog.find("muse-glimmer-30b-q4k-m").?.*;
+    try std.testing.expect(!manifestOutdated(entry, manifest_path, std.testing.allocator)); // no manifest
+    try writeManifest(manifest_path, entry, entry.size_bytes, 1, 0, std.testing.allocator);
+    try std.testing.expect(!manifestOutdated(entry, manifest_path, std.testing.allocator));
+    var earlier = entry;
+    earlier.sha256 = "4cc57c0f51040a226e5a72cc47b7613f7772950e460a665f7083de89f183f60e"; // 1.0
+    try writeManifest(manifest_path, earlier, 16_756_683_904, 1, 0, std.testing.allocator);
+    try std.testing.expect(manifestOutdated(entry, manifest_path, std.testing.allocator));
+    try tmp.dir.writeFile(host_io.io, .{ .sub_path = "manifest.json", .data = "{\"size_bytes\":5,\"download_url\":\"local\"}" });
+    try std.testing.expect(!manifestOutdated(entry, manifest_path, std.testing.allocator));
 }
 
 test "readInstalledManifest tolerates old format without offloadable_vram_bytes" {

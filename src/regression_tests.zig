@@ -1924,7 +1924,9 @@ test "Gemma long prompts prefill in chunks with key-tiled global attention" {
     // plan fits, take the long prefill.
     try expectContains(gemma, "const whole_start = if (is_muse) muse_long_prefill_min else split_min_default;");
     try expectContains(gemma, "if (host_io.getenv(\"ZINC_GEMMA_LONG_PREFILL_MIN\") != null) plan.whole_max = envU32(\"ZINC_GEMMA_LONG_PREFILL_MIN\", plan.whole_max);");
-    try expectContains(gemma, "if (chunked and self.long_prefill and ring == 0 and !g.is_swa) {\n            try self.tiledAttention(&cmd, L, T, base_position, b);");
+    // Sliding layers do too where `tiled_swa` is on; a ring gets the chunk's
+    // K/V only afterwards, so they read those from staging.
+    try expectContains(gemma, "if (chunked and self.long_prefill and (if (g.is_swa) self.tiled_swa else ring == 0)) {\n            try self.tiledAttention(&cmd, L, T, base_position, b, if (ring != 0) .{ &k_dest, &v_dest } else null);");
     try expectContains(gemma, "bounded_prefill.fit(self, @min(@as(u32, @intCast(tokens.len)), self.long_prefill_chunk), ensureLongBatch)");
 }
 
@@ -1932,15 +1934,16 @@ test "Gemma global layers keep Q8 K/V past 131,072 positions on ROCm" {
     // At 262,144 positions the 31B's ten global layers take 40 GiB of F32
     // K/V and 11.25 GiB of Q8. Only the split-key decode and key-tiled
     // prefill read a Q8 cache, so a Q8 layer always takes them; Muse
-    // (trained to 131,072 positions) keeps F32.
+    // (trained to 131,072 positions) keeps F32, except on a 16 GB card.
     const gemma = @embedFile("compute/forward_cuda_gemma.zig");
     const kernels = @embedFile("shaders/cuda/kernels.cu");
     try expectContains(gemma, "kv orelse try kv_storage.Format.resolve(kv_env, is_rocm and kv_storage.rocmQ8Architecture(c.architecture), max_ctx)");
     // Unless named, Q8 only where the F32 cache does not fit the card: never
     // by the memory free, and never where main's F32 cache runs.
     try expectContains(gemma, "if (native_memory_estimate.gemmaKeepsF32(try model.deviceWeightBytes(), kvCacheBytes(geom, .f32, plain, max_ctx), shim.cuda_total_memory(ctx)))");
-    try expectContains(gemma, "if (split_ok and !d.is_muse and hd_full % 32 == 0) requested_kv else .f32");
-    try expectContains(gemma, "return !self.geom[L].is_swa and (seq_len > self.split_min or self.global_kv == .q8);");
+    try expectContains(gemma, "const small_muse = is_rocm and is_muse and model.placement.host_embeddings;");
+    try expectContains(gemma, "if (split_ok and (!d.is_muse or small_muse) and hd_full % 32 == 0) requested_kv else .f32");
+    try expectContains(gemma, "if (!self.geom[L].is_swa) return seq_len > self.split_min or self.global_kv == .q8;");
     // Writers produce the F32 row in staging, then quantize it into the cache.
     try expectContains(gemma, "cmd.dispatch(&self.pipes.kv_write_q8,");
     try expectContains(gemma, "cmd.dispatch(&self.pipes.kv_write_batched_q8,");

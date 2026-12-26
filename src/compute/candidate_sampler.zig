@@ -2,8 +2,8 @@
 //! logits.
 //!
 //! The ROCm Qwen4 head does not read back the whole vocabulary to sample. Its
-//! 4-bit pre-pass bounds every row's logit, the GPU rescores exactly the rows
-//! that can matter, and then lists the rows `listRanks` describes (see
+//! pre-pass bounds every row's logit, the GPU rescores exactly the rows that
+//! can matter, and then lists the rows `listRanks` describes (see
 //! `lmq4_sample_*` in kernels.cu): the exact top `top_k` within
 //! `margin(temperature)` of the best. A row left out is either outside the
 //! top `top_k`, which the sampler drops anyway, or less likely than the best
@@ -108,10 +108,11 @@ pub const Sampler = struct {
         return self.params.temperature > min_temperature;
     }
 
-    /// The ranks the GPU lists for the next token (listRanks): one more
-    /// token may be seen before it is drawn.
-    pub fn nextListRanks(self: *const Sampler) ListRanks {
-        return listRanks(self.params, self.seen_count +| 1);
+    /// The ranks the GPU lists (listRanks) for the token drawn after `ahead`
+    /// others whose lists are already recorded. One more token may be seen
+    /// before those are drawn.
+    pub fn listRanksAfter(self: *const Sampler, ahead: u32) ListRanks {
+        return listRanks(self.params, self.seen_count +| 1 +| ahead);
     }
 
     pub fn init(allocator: std.mem.Allocator, vocab: u32, params: Params, seed: u64) !Sampler {
@@ -127,6 +128,36 @@ pub const Sampler = struct {
     /// The raw-logit distance below the best row from which rows are left out.
     pub fn logitMargin(self: *const Sampler) f32 {
         return margin(self.params.temperature);
+    }
+
+    /// The rows of a whole vocabulary's `logits` that this sampler can draw:
+    /// the best ones it has not seen, as many as its top-k, and all it has.
+    /// @param out Room for `max_top_k` rows and those seen.
+    pub fn listRow(self: *const Sampler, logits: []const f32, out: []Candidate) []Candidate {
+        const k = self.params.effectiveTopK();
+        const seen: ?*const std.DynamicBitSetUnmanaged = if (self.params.usesPenalty()) &self.seen else null;
+        var n: usize = 0;
+        for (logits, 0..) |value, i| {
+            // Most rows are below all that are listed.
+            if (n == k and !(value > out[n - 1].value)) continue;
+            const row: u32 = @intCast(i);
+            if (!std.math.isFinite(value) or (seen != null and row < seen.?.bit_length and seen.?.isSet(row))) continue;
+            var at = n;
+            while (at > 0 and before(value, row, out[at - 1])) : (at -= 1) {}
+            if (at >= k) continue;
+            if (n < k) n += 1;
+            var j = n - 1;
+            while (j > at) : (j -= 1) out[j] = out[j - 1];
+            out[at] = .{ .value = value, .row = row };
+        }
+        if (seen) |set| {
+            var it = set.iterator(.{});
+            while (it.next()) |i| if (i < logits.len and std.math.isFinite(logits[i])) {
+                out[n] = .{ .value = logits[i], .row = @intCast(i) };
+                n += 1;
+            };
+        }
+        return out[0..n];
     }
 
     /// Sample the next token from `candidates` and record it as generated.
@@ -438,7 +469,7 @@ test "a threshold from the exact logits of the best rows by score lists what the
     const V = 4096;
     const group = 256;
     const J = 4;
-    const extra = 32; // ZINC_LMQ4_TOP_EXTRA
+    const extra = 64; // ZINC_LMQ4_TOP_EXTRA
     var prng = std.Random.DefaultPrng.init(2026);
     const r = prng.random();
     var logits: [V]f32 = undefined;
@@ -506,4 +537,31 @@ test "the margin scales with temperature" {
     try std.testing.expectEqual(@as(u32, max_top_k), (Params{ .temperature = 1, .top_k = 0 }).effectiveTopK());
     try std.testing.expectEqual(@as(u32, 20), (Params{ .temperature = 1, .top_k = 20 }).effectiveTopK());
     try std.testing.expectEqual(@as(u32, max_top_k), (Params{ .temperature = 1, .top_k = 4096 }).effectiveTopK());
+}
+
+test "a whole row's list samples as all of its logits do" {
+    const V = 400;
+    var prng = std.Random.DefaultPrng.init(5);
+    var logits: [V]f32 = undefined;
+    var all: [V]Candidate = undefined;
+    var room: [max_top_k + V]Candidate = undefined;
+    for ([_]Params{
+        .{ .temperature = 1.0, .top_p = 0.95, .top_k = 20 },
+        .{ .temperature = 0.7, .top_k = 1 },
+        .{ .temperature = 1.3, .top_k = 0, .repetition_penalty = 1.4 },
+    }) |params| {
+        var a = try Sampler.init(std.testing.allocator, V, params, 11);
+        defer a.deinit(std.testing.allocator);
+        var b = try Sampler.init(std.testing.allocator, V, params, 11);
+        defer b.deinit(std.testing.allocator);
+        for (0..300) |step| {
+            // Few distinct values: ties go to the lower row either way.
+            for (&logits, &all, 0..) |*v, *c, i| {
+                v.* = @round(prng.random().floatNorm(f32) * 12) / 4;
+                if (step % 7 == 0 and i % 5 == 0) v.* = -std.math.inf(f32);
+                c.* = .{ .value = v.*, .row = @intCast(i) };
+            }
+            try std.testing.expectEqual(a.draw(&all), b.draw(b.listRow(&logits, &room)));
+        }
+    }
 }

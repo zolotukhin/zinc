@@ -1,8 +1,11 @@
 # AMD HIP / ROCm setup
 
-HIP / ROCm is the backend for AMD RDNA. Use the separate `rocm` archive and
-verify that the installed runtime supports your GPU target. The Vulkan archive
-still runs on AMD as the legacy path. For installation and the
+HIP / ROCm is the backend for AMD RDNA4 (`gfx1200` and `gfx1201`: the RX 9060,
+RX 9070 and R9700 cards). Its kernels use RDNA4's integer matrix instructions,
+so they do not build for RDNA3 or older cards, on which `zinc --check` fails at
+"Compute target". Those cards need the Vulkan archive, which still runs on AMD
+as the legacy path. Use the separate `rocm` archive and verify that the
+installed runtime supports your GPU target. For installation and the
 first prompt, follow [Getting Started](GETTING_STARTED.md). For serving and
 clients, follow [Run models and connect apps](RUNNING_ZINC.md#start-the-api).
 
@@ -47,7 +50,7 @@ zinc --check
 The release reference is the Radeon AI PRO R9700 (`gfx1201`) with Linux kernel
 7.2.2. That kernel version records the measured machine; it is not a fixed build
 requirement. The running `amdgpu` driver, ROCr runtime and ROCm userspace must
-support the same GPU target. This evidence does not qualify every RDNA3/RDNA4
+support the same GPU target. This evidence does not qualify every RDNA4
 card. See the [0.5.1 release results](/zinc/validation/release-candidate-0.5.1.json).
 
 ### ROCm 7.2.x
@@ -86,8 +89,8 @@ context and `--parallel 1` initially. Most ROCm models default to **2,048 tokens
 per slot**, even with `-c 0`. Managed Qwen4 35B-A3B defaults to 393,216 tokens
 (262,144 before 0.5.1), Qwen 3.5, 3.6 and 3.8 and Inkling to 262,144, managed
 Gemma 4 26B-A4B to 262,144 with F32 K/V, 31B to 262,144 with Q8 past 131,072
-tokens where F32 cannot fit, and managed Muse Glimmer 30B to its trained
-131,072.
+tokens where F32 cannot fit, and managed Muse Glimmer 30B to 131,072
+([114,688 on a 16 GB card](#muse-glimmer-and-qwen-38-on-16-gb)).
 Qwen 3.5-3.8, Inkling and Gemma 4 lower theirs to what fits the card, Inkling to
 no less than 4,096 ([Qwen](ROCM_NATIVE_CONTEXT.md#qwen-35-36-and-38-the-262144-token-default),
 [Inkling](ROCM_NATIVE_CONTEXT.md#inkling-2-mini-the-262144-token-default));
@@ -111,13 +114,17 @@ Inkling and Gemma 4 26B-A4B use one slot. So does Qwen4 unless `--parallel`
 asks for 2 to 8 ([serving](#qwen4-35b-a3b)), and Qwen 3.5-3.8 and Gemma 4 31B
 past 131,072 tokens, or at its default, unless it asks for more; those slots
 keep F32 K/V at the context that fits beside each other. Muse uses one at its default context;
-given `--parallel`, each slot gets 2,048 tokens unless `-c` says otherwise.
+given `--parallel`, each slot gets 2,048 tokens unless `-c` says otherwise. The
+opt-in [packed engine](ROCM_GLIMMER.md) for Muse Glimmer 1.5, in builds after
+0.5.1, has 4 slots of 262,144 tokens on a 32 GB card and decodes several times
+faster.
 Without `--parallel`, Qwen 3.5-3.8 and Gemma 4 take the most slots that fit
 where the default four would not allocate.
 
 The ROCm server provides CLI and browser chat, HTTP chat and raw completions,
 health, and installed-model switching. Qwen4 requests sample with
-`temperature`, `top_p`, `top_k` and `seed`; other models decode greedily
+`temperature`, `top_p`, `top_k` and `seed`, and so do those of Muse Glimmer's
+packed engine; other models decode greedily
 ([sampling](#sampling)). A request without
 `stream` gets one JSON response (servers up to 0.2.0 streamed); send
 `"stream": true` for SSE. The
@@ -125,26 +132,102 @@ health, and installed-model switching. Qwen4 requests sample with
 
 ## Larger models on the RX 9070 XT
 
-Since 0.2.0, ZINC has a reduced-memory path for the RX 9070 XT. Start
-with a **2,048-token context and one request slot** for the managed Q4_K_M
-checkpoints.
+ZINC runs three models larger than the 16 GB RX 9070 XT on it, with one request
+slot. Leave the context at its default: each managed Q4_K_M checkpoint starts at
+the size tested on that card.
+
+| Model                    | Default context | What leaves the card                                               |
+| ------------------------ | --------------: | ------------------------------------------------------------------ |
+| `qwen4-35b-a3b-q4k-m`    |         393,216 | Routed experts, except those used last, and both vocabulary tables |
+| `muse-glimmer-30b-q4k-m` |         114,688 | Input embeddings                                                   |
+| `qwen38-27b-q4k-m`       |           2,048 | Input embeddings and the draft block                               |
 
 ```bash
 zinc model list
-zinc model pull qwen38-27b-q4k-m
-zinc serve --model-id qwen38-27b-q4k-m -c 2048 --parallel 1
+zinc model pull qwen4-35b-a3b-q4k-m
+zinc serve --model-id qwen4-35b-a3b-q4k-m --parallel 1
 ```
 
-Use `muse-glimmer-30b-q4k-m` to run Muse. Both models read input embeddings
-from the memory-mapped GGUF and keep decoder and output weights on the card.
-Bounded prefill batches keep later chunks at their absolute token positions.
-Qwen uses ordinary decoding on this path. Its optional NextN draft weights
-remain in the file mapping.
-
 Close other GPU workloads before loading these models. With the server context
-left at its default, switching to either of these models selects the reduced
-context. `/health`, `/v1/capabilities`, and `/v1/models` report the active
-window after a switch. Check it before configuring a client.
+left at its default, switching to one of these models selects the context
+above. `/health`, `/v1/capabilities`, and `/v1/models` report the active window
+after a switch. Check it before configuring a client.
+
+### Qwen4 on 16 GB
+
+This needs a build newer than 0.5.1. All 10,240 routed experts sit in pinned
+system memory, and the card keeps the ones used last, about 6,200 of them after
+loading. An expert that is not on the card is copied over PCIe before its layer
+runs, so replies are the same wherever the experts sit.
+
+- **System memory.** The experts and vocabulary tables pin 18 GiB. ZINC uses
+  this layout when 26 GiB is available at load, and the 11.5 GB n-gram table
+  wants page cache besides. With less, whole layers of experts move to system
+  memory instead: decode drops to about 20 tok/s, without drafting, and the
+  default context to about 110,000 tokens.
+- **Context.** K/V memory is taken from the cached experts as a conversation
+  grows, so the long default costs a short chat nothing. With all 393,216
+  tokens in use, about 3,400 experts stay on the card.
+- **Requests.** Leave `--parallel` at 1. Several slots evict each other's
+  experts: two requests took 5.0 s together on two slots and 3.6 s one after
+  the other, and four took 10.7 s against 5.7 s.
+- **Settings.** `ZINC_EXPERT_CACHE=0` turns the cache off, and a number caps it
+  in MiB. `ZINC_HOST_EXPERT_LAYERS=N` keeps the experts of the last N layers in
+  system memory instead.
+
+Measured on 2026-12-24 with ROCm 10.2.0 at the default context, with drafting on
+and greedy decoding. The two longest prompts are lists with three planted codes,
+all recalled, and the others are source code and prose:
+
+| Prompt tokens | Prefill (tok/s) | Decode (tok/s) |
+| ------------: | --------------: | -------------: |
+|            34 |             566 |            150 |
+|         2,222 |           1,950 |            133 |
+|         8,108 |           5,570 |            136 |
+|        21,316 |           5,690 |            128 |
+|        60,170 |           6,130 |            114 |
+|       384,970 |           3,660 |             47 |
+
+Decode varies by up to 10% between runs, because the number of drafts adapts to
+measured times. The first request after loading is slower, at 50 and 117 tok/s
+for the 34-token prompt, because the cache starts empty.
+
+Expert copies follow the PCIe link, so check that the slot runs at its full
+width; the card measured above ran at x4. This prints the link of the slot under
+load, and an x16 slot should not report `Width x4 (downgraded)`:
+
+```bash
+sudo lspci -vv -s <root-port> | grep LnkSta:
+```
+
+### Muse Glimmer and Qwen 3.8 on 16 GB
+
+Both read input embeddings from the memory-mapped GGUF and keep decoder and
+output weights on the card. Bounded prefill batches keep later chunks at their
+absolute token positions. Qwen 3.8 uses ordinary decoding on this path. Its
+optional NextN draft weights remain in the file mapping.
+
+In builds newer than 0.5.1, Muse Glimmer's default on this card is 114,688
+tokens. Its global layers then keep K/V in 8-bit blocks, which hold that many
+tokens in the memory F32 needs for 32,768; `-c 32768` or less keeps F32. Three
+codes planted in a 101,856-token prompt were all recalled, at 797 tok/s prefill
+and 30 tok/s decode. On five prompts of 162 to 23,246 tokens both settings gave
+the same replies, at 34 to 36 tok/s.
+
+Prompt attention on this card reads 16-bit copies of K and V on the sliding
+layers too, not only on the global ones. That doubles prefill: 1,180 against
+570 tok/s on a 7,966-token prompt. `ZINC_GEMMA_TILED_SWA=0` keeps those layers
+in 32 bits, and `ZINC_KV_CACHE=f32` or `q8` chooses the cache.
+
+Neither format costs measurable accuracy. Over 4,500 teacher-forced positions
+of ZINC's documentation and source code, after 6,000 to 28,000 tokens of
+context, both together moved the mean negative log-likelihood (1.107) by +0.001
+± 0.004, with the same most likely token at 97% of them. Only reordering the
+additions of the 32-bit kernels moved it by +0.004 ± 0.005, also with 97%.
+
+An installed Glimmer 1.0 keeps loading, with a warning at start, until
+`zinc model pull muse-glimmer-30b-q4k-m` replaces it with 1.5. It is 1 GB
+larger, so on this card its default stays at 2,048 tokens.
 
 Qwen 3.5 9B does not take this path. Its 262,144-token Q8 default plans about
 12.6 GiB, which fits a 16 GB card; that is computed, not measured on one.
@@ -152,7 +235,8 @@ Qwen 3.5 9B does not take this path. Its 262,144-token Q8 default plans about
 ## Qwen4 35B-A3B
 
 Qwen4 35B-A3B (GGUF architecture `qwen4exp`) is ZINC's main model on HIP. It
-needs a 32 GB card such as the R9700 and runs on HIP only. The 0.3.0 and later
+runs on HIP only, and is measured here on a 32 GB card, the R9700. A 16 GB card
+runs it with [its experts in system memory](#qwen4-on-16-gb). The 0.3.0 and later
 ROCm archives and source builds include the managed checkpoint; the v0.2.0 archives
 predate it.
 
@@ -164,8 +248,9 @@ zinc chat --model-id qwen4-35b-a3b-q4k-m --parallel 1
 The upstream Q4_K_M is published as three split parts. `zinc model pull`
 streams them into one `model.gguf`, byte for byte as `llama-gguf-split --merge`
 writes it, and checks the merged file's SHA256. No second copy is staged. It
-also installs the Q8_0 MTP draft block as `mtp.gguf` beside the model. The
-download is 34.9 GB.
+also installs the Q8_0 MTP draft block as `mtp.gguf` beside the model and, in
+builds after 0.5.1, the block drafter (below) as `dflash.gguf`. The download is
+34.9 GB, or 35.3 GB with the drafter.
 
 - **Memory.** About 21 GB of weights go to the card, plus 2 GB for the MTP
   block. The 11.5 GB per-layer n-gram table stays in the file mapping and is
@@ -234,7 +319,12 @@ download is 34.9 GB.
   decoded without drafting, except after a prompt-lookup draft of more than
   7 tokens, whose verify runs the prompt-processing kernels and can round a
   near-tie differently; `ZINC_MTP_LOOKUP_MAX=7` keeps every verify on
-  decode's arithmetic. `ZINC_MTP=0` turns drafting off;
+  decode's arithmetic. Prompt lookup drafts text that repeats the prompt or
+  the reply (code under edit, quotes) by copying it, 7 tokens a cycle and,
+  in builds after 0.5.1, up to 63 once 21 in a row were right. Before, the
+  count grew step by step through 15, 23 and 47, whose verifies take as long
+  as one of 63: eight editing tasks decode at 553 tok/s on the R9700 instead
+  of 449. `ZINC_MTP=0` turns drafting off;
   `ZINC_MTP_SIDECAR=off` skips loading the block. For a GGUF loaded by path,
   set `ZINC_MTP_SIDECAR` to the downloaded `mtp-Qwen4-35B-A3B-Q8_0.gguf`.
   Drafts score only the first 65,536 token ids (frequent English and code
@@ -247,6 +337,26 @@ download is 34.9 GB.
   cycle (1 to 7) adapts to the measured cycle times and acceptance;
   `ZINC_MTP_DRAFTS=N` fixes it. From 0.5.1, `ZINC_MTP_ADAPT_LOG=1` prints each
   cycle's count, acceptance and time, and the estimates, to stderr.
+- **Block drafter.** In builds after 0.5.1, `zinc model pull` also installs a
+  DFlash2 drafter, five small layers that propose seven tokens in one pass. With
+  one request slot (or on the command line) it drafts in place of the MTP block.
+  For a model that is already installed, pull it again: only the drafter, 431 MB,
+  is downloaded. `ZINC_DFLASH=off` goes back to the MTP block, and for a GGUF
+  loaded by path `ZINC_DFLASH` names the drafter's file. It is
+  [RadixArk's](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (Apache
+  2.0) as
+  [`dflash2-Qwen4-35B-A3B-Q8_0.gguf`](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF),
+  SHA256
+  `1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a`, whose
+  tensors are the published weights in Q8_0.
+  The target checks every proposal, so replies stay the same. On the R9700, code
+  decodes at 416 tok/s instead of 334, a math solution at 461 instead of 326 and
+  an explanation at 332 instead of 305; stories stay at 209, and long essays and
+  sampled replies are 2-3% slower. It holds 193 MiB of VRAM. The MTP block still
+  has to be there, and it drafts wherever the block drafter cannot: with several
+  slots, for a GGUF whose token table or head is not Q8_0, and on 16 GB cards.
+  How it works is in the
+  [decode notes](ROCM_QWEN4_DECODE_NOTES.md#the-block-drafter).
 - **Serving.** Qwen4 serves one request at a time unless `--parallel N`
   asks for 2 to 8 slots. These share 262,144 tokens of Q8 cache: each slot
   gets the share rounded down to 4,096, which is 131,072 tokens at N = 2,
@@ -258,14 +368,34 @@ download is 34.9 GB.
   context and cache format, bit for bit. A request that asks for a
   temperature samples with its own sampler and seed (see Sampling), so a
   seeded reply does not depend on which requests share its passes. The
-  slots decode without drafting. Each slot keeps its own prompt checkpoint, about 60 MB, and the
+  slots draft only in builds after 0.5.1, and there only while one to six
+  requests decode. One drafts as it would on a one-slot server. Two to four
+  decode in one pass that holds each one's last token and a draft of the next.
+  A pass has at most eight rows, so of five requests the three oldest draft
+  and of six the two oldest; until those are done, the others get a token every
+  14 ms instead of 11 to 12. Seven or eight share passes without drafts.
+  On the R9700, a request alone on a 4-slot server decodes at 232 tok/s
+  greedy (400-token replies) instead of about 154, two together at 345
+  in all instead of 270, three at 400 instead of 364, four at 470 instead
+  of 417, five at 488 instead of 441 and six at 522 instead of 494. Every reply is the
+  same with and without drafts, whichever requests come and go. The draft
+  head reads each prompt too, which adds 1 to 2% to its time.
+  `ZINC_SLOT_MTP_REQUESTS=N` drafts only while at most N requests decode, and
+  `ZINC_SLOT_MTP=0` turns drafting off. A shared pass writes what its tokens
+  change in each slot's recurrent state, 25 KB a layer, and stores the whole
+  2 MB state only every sixth pass. `ZINC_SLOT_RINGS=0` stores it every pass:
+  the same replies, 2 to 4% slower. Each slot keeps its own prompt
+  checkpoint, about 60 MB, and the
   server sends a returning conversation to the free slot that holds its
   prefix, so a turn prefills only what is new, with the reply it would get
-  from a full prefill. Four 52K to 56K-token conversations took 1.4 s for
+  from a full prefill. A new conversation takes an empty slot, or else the one
+  with the fewest tokens to read again. A slot nobody returns to counts for
+  less with every conversation given up elsewhere, so a long one that is over
+  does not keep its slot for good. Four 52K to 56K-token conversations took 1.4 s for
   their second turn together, against 33.9 s without the checkpoints
   (`ZINC_PROMPT_CACHE=0`).
   On the R9700 with the drafting sidecar attached, as a managed install has
-  it, 4 and 8 Q8 slots hold 27.7 and 28.1 GiB once loaded, checkpoints
+  it, 4 and 8 Q8 slots hold 27.9 and 28.4 GiB once loaded, checkpoints
   included. With every slot nearly full at once (four prompts of 56K to 62K
   tokens, or eight of 28K to 31K), they reach at most 31.5 GiB of 31.9, as
   the F16 weight cache fills, and log no allocation outside it and no
@@ -469,6 +599,7 @@ it added 0.3 to 0.9% to the 9B's prompt rate and nothing on the 27Bs.
 - [Qwen3.8 MTP results](ROCM_MTP_0_17.md) record model-native drafting,
   controls and matched measurements. Eligible Qwen3.8 models with a NextN
   block use MTP in CLI and single-slot serving; `ZINC_MTP=0` disables it.
+  Qwen4 also drafts [with several slots](#qwen4-35b-a3b).
 - [Gemma bounded prefill](ROCM_GEMMA_BOUNDED_PREFILL.md),
   [Gemma MoE prefill](ROCM_GEMMA_MOE_PREFILL.md) and
   [single-slot correctness](ROCM_SINGLE_SLOT_CORRECTNESS.md) preserve the
@@ -483,31 +614,41 @@ stable archive. Current performance is on the [ROCm benchmark dashboard](/zinc/b
 Qwen4 requests with a `temperature` above 0 sample. The `repetition_penalty`
 (default 1.0) applies first, then `top_k` (default 64, at most 128), the
 temperature and `top_p`; `seed` repeats a reply. A request without a
-temperature and every other model on HIP decode greedily.
+temperature decodes greedily, and so does every other model on HIP but Muse
+Glimmer 1.5 on its [packed engine](ROCM_GLIMMER.md), which takes the same
+settings.
 `GET /v1/capabilities` reports `capabilities.sampling` for the loaded model.
 
-The 4-bit LM-head pre-pass that finds the greedy token also finds the
-candidates. It bounds every vocabulary row's logit, rescores exactly the rows
-that can be among the top k, and keeps on the GPU the exact top k within
-`30 × temperature` logits of the best. The host draws from those k rows. A
-row left out is either outside the top k or less than e^-30 as likely as the
-best. With a repetition penalty, the list widens by the number of tokens
-generated so far, since the penalty can push only those rows down. A request
-with `ZINC_SAMPLE_CHECK=1` in the server's environment also scores every
+The LM-head pre-pass that finds the greedy token also finds the candidates.
+From a compressed copy of the head it bounds every vocabulary row's logit. It
+rescores exactly the rows that can be among the top k, and keeps on the GPU the
+exact top k within `30 × temperature` logits of the best. The host draws from
+those k rows. A row left out is either outside the top k or less than e^-30 as
+likely as the best. With a repetition penalty, the list widens by the number of
+tokens generated so far, since the penalty can push only those rows down. A
+request with `ZINC_SAMPLE_CHECK=1` in the server's environment also scores every
 sampled token with the full head and logs any list that differs from it.
 
+The copy has 2 bits a weight. Its bounds rest on a pseudo-random dither, so
+they can fail in principle: a greedy token is wrong with a chance of at most
+6e-16, once in 250,000 years at 200 tokens a second, and a list of k rows with
+about k times that. [The decode notes](ROCM_QWEN4_DECODE_NOTES.md#the-output-head-from-a-2-bit-copy-built)
+derive this. `ZINC_LM_Q2=0` goes back to the 4-bit copy of earlier versions,
+whose bounds always hold, and `ZINC_LM_Q4=0` to the full head.
+
 The rows to rescore are those whose bound reaches the k-th largest exact
-logit among the best rows by 4-bit score, which stays at or below the list's
-floor. Only rescored logits at or above that threshold are ranked. On the R9700
-a sampled token rescores about 3K of the 248K rows at top-k 20, 15K at top-k 64,
-and 30–33K at top-k 0 or with a repetition penalty. The default one-slot server
-(MTP drafting, 256-token replies, prefill included) decodes 167.7 tok/s at
-temperature 0.7, top-p 0.95 and top-k 20, 162.5 at temperature 1 and top-k 64,
-160.1 at top-k 0 and 161.4 with a repetition penalty of 1.1, against 179.2
-greedy. Sampling costs more with drafting because a draft must match the
-sample. `ZINC_SAMPLE_TAU_TOP=0`, `ZINC_SAMPLE_SELECT_TAU=0` and
-`ZINC_LM_Q4_SEARCH=0` restore the earlier threshold, select and 4-bit copy
-(read at startup). None of them changes a list.
+logit among the best rows by estimated score, which stays at or below the
+list's floor. Only rescored logits at or above that threshold are ranked. On
+the R9700 a sampled token rescores about 170 of the 248K rows at top-k 20, 900
+at top-k 64, and 10K at top-k 0 with a repetition penalty (2.6K, 12K and 61K
+with the 4-bit copy). The default one-slot server (MTP drafting, 500-token
+replies) decodes 230.9 tok/s at temperature 0.7, top-p 0.95 and top-k 20, 222.7
+at temperature 1 and top-k 64, and 208.7 at temperature 1, top-k 0 and a
+repetition penalty of 1.1. Greedy, with 800-token replies, it decodes 235.0.
+Sampling costs more with drafting because a draft must match the sample.
+`ZINC_SAMPLE_SELECT_TAU=0` restores the earlier select. With the 4-bit copy,
+`ZINC_SAMPLE_TAU_TOP=0` and `ZINC_LM_Q4_SEARCH=0` restore its earlier threshold
+and scales. All are read at startup, and none of them changes a list.
 
 With `--parallel` slots, each request samples with its own sampler, which
 it takes when it gets a slot and frees when it ends, is cancelled or fails.
@@ -520,9 +661,12 @@ next pass needs the drawn token. On the R9700 at main `be6bea16` (512-token repl
 68- to 73-token prompts, every slot busy), eight slots decode 468.1 tok/s in
 total at temperature 0.7, top-p 0.95 and top-k 20, and 459.1 at temperature 1
 with the default top-k 64, against 466.5 greedy. Four slots decode 342.8 at
-temperature 1 against 348.8 greedy, and two 225.0 against 226.9. A slot pass reads each rescored head
-row once for all the rows that list it. `ZINC_SLOT_SAMPLING=0` decodes slot
-rows greedily, as earlier servers did, and `ZINC_SLOT_SAMPLE_SHARED=0` reads a
+temperature 1 against 348.8 greedy, and two 225.0 against 226.9. With the 2-bit
+copy and the kernels for a few rows, which came later, eight slots decode 563 at
+temperature 1 against 581 greedy (400-token replies), and four, which then draft,
+468 against 470. A slot pass reads each rescored head row once for
+all the rows that list it. `ZINC_SLOT_SAMPLING=0` decodes slot rows greedily,
+as earlier servers did. With the 4-bit copy, `ZINC_SLOT_SAMPLE_SHARED=0` reads a
 head row again for each row that lists it (both are read at startup).
 
 MTP drafting does not change sampled text. Drafts are the draft head's most
@@ -544,6 +688,7 @@ likely token.
 | Missing shared library or runtime compilation header | Install the matching HIP/hipRTC/hipBLAS development files and HIP/rocWMMA headers.                              |
 | Custom ROCm location no longer resolves              | Use the matching toolkit's `lib` in `LD_LIBRARY_PATH`, or rebuild for its new location.                         |
 | Out of memory or long-prompt failure                 | Reduce context, use one slot and inspect the model-specific context report above. Preserve logs for GPU errors. |
+| A GPU or HSA queue error while decoding              | Set `ZINC_DIRECT_LAUNCHES=0`, which launches decode through HIP's stream again, and report the log.             |
 | JSON parser fails on a completion                    | ROCm servers up to 0.2.0 stream when a request omits `stream`; send `"stream": false`.                          |
 
 The standard `/opt/rocm` source build records its library location. A different

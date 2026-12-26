@@ -184,7 +184,9 @@ def verify(args):
 def matrix(args):
     data = policy() if args.kind == "build" else release_policy(policy())
     if args.kind == "build":
-        result = {"include": data["targets"]}
+        platform = getattr(args, "platform", None)
+        result = {"include": [t for t in data["targets"] if not platform or t["platform"] == platform]}
+        require(result["include"], "no build target for platform " + str(platform))
     else:
         variables = json.loads(os.environ.get("RELEASE_VARIABLES", "{}"))
         missing = [p["runner_variable"] for p in data["gpu_profiles"] if not variables.get(p["runner_variable"])]
@@ -516,6 +518,7 @@ def main():
     check.set_defaults(run=verify)
     mat = sub.add_parser("matrix")
     mat.add_argument("kind", choices=["build", "gpu"])
+    mat.add_argument("--platform", help="build only this platform's targets, such as linux-x86_64 (empty: all)")
     mat.set_defaults(run=matrix)
     resolver = sub.add_parser("resolve")
     resolver.add_argument("--version", required=True)

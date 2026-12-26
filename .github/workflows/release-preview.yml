@@ -54,7 +54,12 @@ jobs:
         with:
           persist-credentials: false
       - id: policy
-        run: echo "targets=$(python3 tools/release.py matrix build)" >> "$GITHUB_OUTPUT"
+        # Pushes and pull requests package Linux only: macOS runners are scarce
+        # (see macos.yml, which packages Metal). A manual run builds every
+        # target.
+        env:
+          PLATFORM: ${{ github.event_name != 'workflow_dispatch' && 'linux-x86_64' || '' }}
+        run: echo "targets=$(python3 tools/release.py matrix build --platform "$PLATFORM")" >> "$GITHUB_OUTPUT"
 
   package:
     needs: matrix

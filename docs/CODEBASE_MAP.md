@@ -21,6 +21,7 @@ src/
 │   ├── elementwise.zig          # Fused elementwise ops (RMS norm, SwiGLU, etc.)
 │   ├── attention.zig            # Flash attention dispatch
 │   ├── argmax.zig               # Argmax / sampling dispatch
+│   ├── paged_rows.zig           # ROCm K/V whose memory is mapped as a conversation grows
 │   └── graph.zig                # Decode graph builder and exporter
 ├── model/
 │   ├── tokenizer.zig            # BPE tokenizer, chat templates, thinking toggle
@@ -32,6 +33,7 @@ src/
 │   ├── architecture.zig         # Architecture detection (Qwen, MoE, SSM, etc.)
 │   ├── config.zig               # Model configuration from GGUF metadata
 │   ├── gguf_split.zig           # Merge split GGUF parts while they download
+│   ├── q4k_quantize.zig         # Q4_K encoder for the draft block's experts on 16 GB cards
 │   ├── fitq.zig                 # FITQ weight files: header checks and exact decoding
 │   ├── fitq_experts.zig         # FITQ routed experts for a Qwen4 GGUF on ROCm (ZINC_FITQ_EXPERTS)
 │   └── managed.zig              # Managed model download, install, activation
@@ -44,6 +46,7 @@ src/
 │   ├── model_discovery.zig      # Minimal CUDA/ROCm loaded-model list serializer
 │   ├── capabilities.zig         # Shared build, backend and client-capability discovery
 │   ├── runtime.zig              # Backend runtime dispatch
+│   ├── memory_usage.zig         # Device memory figures reported by the native server
 │   └── session_reuse_policy.zig # Automatic chat session reuse policy
 ├── vulkan/
 │   ├── instance.zig             # Vulkan instance and device init
@@ -179,6 +182,7 @@ The Vulkan/Metal route/model-manager layer and native ROCm/CUDA transport have
 | Split GGUF downloads (merged)       | `src/model/gguf_split.zig`, called by `managed.zig`                                                                    |
 | FITQ weight files (reader)          | `src/model/fitq.zig`; fixtures and their licence in `src/model/fixtures/fitq/`                                         |
 | FITQ routed experts (ROCm Qwen4)    | `src/model/fitq_experts.zig` (device blobs), `fitq_*` kernels in `kernels.cu`, dispatch in `forward_cuda.zig`          |
+| Qwen4 expert cache (ROCm, 16 GB)    | `ExpertPool` in `loader_cuda.zig`, `ExpertSlots` in `forward_cuda.zig`, `expert_cache_*` kernels in `kernels.cu`       |
 | Vulkan model loading                | `src/model/loader.zig`                                                                                                 |
 | Metal and native ROCm/CUDA loading  | `src/model/loader_metal.zig`, `src/model/loader_cuda.zig`                                                              |
 | Vulkan inference                    | `src/compute/vulkan_inference.zig`, `src/compute/forward.zig`, `src/compute/forward_inkling_vulkan.zig`                |
@@ -186,6 +190,13 @@ The Vulkan/Metal route/model-manager layer and native ROCm/CUDA transport have
 | ROCm/CUDA inference                 | `src/compute/forward_cuda.zig`, `src/compute/forward_cuda_gemma.zig`, `src/compute/forward_inkling.zig` (ROCm Inkling) |
 | Qwen4 (`qwen4exp`) metadata and PLE | `src/model/qwen4.zig`                                                                                                  |
 | Qwen4 hyper-connections, PLE, QSA   | `src/compute/qwen4_cuda.zig` (state owned by `forward_cuda.zig`)                                                       |
+| Qwen4 layers of 2-8 rows (ROCm)     | `qwen4_rows.cu` (2-4), `qwen4_wide_rows.cu` (5-8); `rowsKernels` (`forward_cuda.zig`), `rowsMixer` (`qwen4_cuda.zig`)  |
+| Qwen4 block drafter (ROCm)          | `src/compute/qwen4_dflash.zig`, `qwen4_dflash.cu`; `q4BlockDraft` (`forward_cuda.zig`)                                 |
+| Muse Glimmer packed engine (ROCm)   | `src/compute/forward_glimmer.zig`, `glimmer_rows.zig`, `glimmer.cu`; [guide](ROCM_GLIMMER.md)                          |
+| Glimmer block drafter and trees     | `src/compute/glimmer_drafter.zig`, `src/compute/draft_tree.zig`, `glimmer_draft_*` kernels in `glimmer.cu`             |
+| Glimmer product loops (assembly)    | `tools/glimmer_loops.py` writes `src/shaders/cuda/glimmer_loops.cu`                                                    |
+| What a slot of Glimmer holds        | `src/compute/held_text.zig` (prefix reuse, ring copies)                                                                |
+| Early launches of a Glimmer pass    | `src/compute/launch_chain.zig`; `Launcher` in `forward_glimmer.zig`, `take_turn` and `feed_forward` in `glimmer.cu`    |
 | ZINC_RT inference                   | `src/compute/forward_zinc_rt.zig`, `src/zinc_rt/`                                                                      |
 
 The conceptual request path is: tokenize → load/activate model → prefill prompt →
@@ -203,6 +214,7 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | Metal infrastructure                    | `src/metal/`, `src/shaders/metal/*.metal`                                            |
 | Shared ROCm/CUDA infrastructure         | `src/cuda/`                                                                          |
 | ROCm C ABI and execution errors         | `src/rocm/rocm_shim.c`, `src/rocm/rocm_lt_*.h`, `src/cuda/command.zig`               |
+| ROCm decode launches on their own queue | `src/rocm/rocm_direct.h`                                                             |
 | Level Zero (Intel) C ABI and kernels    | `src/level_zero/level_zero_shim.c`, `tools/level_zero_kernels.zig`                   |
 | Qwen chunked prefill and prompt reuse   | `src/compute/forward_cuda.zig`                                                       |
 | ROCm Qwen KV storage accounting         | `src/compute/kv_storage.zig`                                                         |
@@ -210,7 +222,9 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | Teacher-forced reply scoring            | `src/compute/teacher_force.zig` (`ZINC_TF_SCORE`), `tools/teacher_force.py`          |
 | CUDA/ROCm scheduler and slot lifecycle  | `src/server/cuda_serve.zig`                                                          |
 | Overlapped multi-slot decode passes     | `src/server/slot_pipeline.zig` (`ZINC_SLOT_PIPELINE`)                                |
+| Which free slot a prompt goes to        | `src/server/slot_choice.zig`                                                         |
 | Per-slot request samplers               | `src/server/slot_samplers.zig` (`ZINC_SLOT_SAMPLING`)                                |
+| Slots' recurrent state by position      | `src/compute/slot_rings.zig` (`ZINC_SLOT_RINGS`)                                     |
 | Backend abstraction and memory planning | `src/gpu/`                                                                           |
 
 ### Tests and performance tooling
@@ -227,6 +241,8 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | Qwen4 2-7-row persistent multi4 and out projection against main   | `tools/validate_rocm_btok_persistent_rows.c`                                          |
 | Qwen4 verify launch folds against main's launches                 | `tools/validate_rocm_verify_folds.c`                                                  |
 | Qwen4 verify scan replaying a rejection, against main's rollback  | `tools/validate_rocm_ssm_replay.c`                                                    |
+| Qwen4 slot rows with the state in rings, against decode's step    | `tools/validate_rocm_ssm_slot_rows.c`                                                 |
+| ROCm launches on the shim's own queue against a CPU model         | `tools/validate_rocm_direct.c`                                                        |
 | Qwen4 Q8 KV kernels against their F32 twins                       | `tools/validate_rocm_q8kv_twins.c`                                                    |
 | ROCm DPP warp sums against main, kernel by kernel                 | `tools/validate_rocm_warp_dpp.c`                                                      |
 | ROCm packed matrix CPU/GPU and verifier row checks                | `tools/validate_rocm_q8_matvec.c`                                                     |
@@ -234,11 +250,15 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | Qwen4 QSA selection, single and split, vs a reference and the CPU | `tools/validate_rocm_qsa_select.c`                                                    |
 | Qwen4 K/V split over device and system memory, vs device memory   | `tools/validate_rocm_qsa_far.c`                                                       |
 | Qwen4 QSA selection without stored scores, vs the kernels above   | `tools/validate_rocm_qsa_top.c`                                                       |
+| Qwen4 QSA indexer beside the projections against the order before | `tools/validate_rocm_qsa_early.c`                                                     |
+| The LM head's 2-bit and 4-bit copies against the full head        | `tools/validate_rocm_lm_head.c`                                                       |
+| Qwen4 layers of 2-8 rows against the plain launches in order      | `tools/validate_rocm_qwen4_rows.c`                                                    |
 | Qwen4 hc up/mix kernels against a reference, decode and verify    | `tools/validate_rocm_hc_up_mix.c`                                                     |
 | Qwen4 prefill GEMM table: survey and generator                    | `tools/rocm_lt_gemm_survey.cpp`, `tools/rocm_lt_gemm_table.py`                        |
 | Qwen4 prefill GEMM table at every token count, vs hipBLAS         | `tools/validate_rocm_lt_gemm.c`                                                       |
 | hipBLASLt declarations against the real header, at compile time   | `tools/check_rocm_lt_abi.cpp`                                                         |
 | Exact-prefix cache parity                                         | `tools/validate_rocm_prompt_cache.mjs`                                                |
+| Qwen4 expert cache tables and copies against a CPU model          | `tools/validate_rocm_expert_cache.c`                                                  |
 | Qwen4 request slots against one request, bit for bit              | `tools/validate_rocm_qwen4_slots.mjs`                                                 |
 | Model-specific projection pipeline selection                      | `src/compute/projection_specializations.zig`, `src/compute/dmmv.zig`                  |
 | Bounded Vulkan model uploads and byte-copy planning               | `src/model/loader.zig`, `src/vulkan/buffer.zig`, `src/gpu/upload_plan.zig`            |

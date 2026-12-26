@@ -50,8 +50,7 @@ pub fn Guard(comptime Ops: type) type {
             return self.own(try Ops.createBuffer(self.ctx, size));
         }
 
-        /// Track a buffer that another constructor made. It is freed here if
-        /// it cannot be tracked.
+        /// Take over a buffer made another way.
         pub fn own(self: *Self, made: Ops.Buffer) !Ops.Buffer {
             var value = made;
             errdefer Ops.freeBuffer(&value);

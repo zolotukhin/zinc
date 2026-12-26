@@ -61,6 +61,7 @@ const kv_storage_mod = @import("compute/kv_storage.zig");
 const native_memory_estimate = @import("gpu/native_memory_estimate.zig");
 const forward_cuda_gemma_mod = if (gpu.is_cuda) @import("compute/forward_cuda_gemma.zig") else struct {};
 const forward_inkling_mod = if (gpu.is_rocm) @import("compute/forward_inkling.zig") else struct {};
+const forward_glimmer_mod = if (gpu.is_rocm) @import("compute/forward_glimmer.zig") else struct {};
 const inkling_model = @import("model/inkling.zig");
 // CUDA/ROCm batched serving engine; inactive on Vulkan and Metal.
 const cuda_serve_mod = if (gpu.is_cuda) @import("server/cuda_serve.zig") else struct {};
@@ -165,6 +166,7 @@ comptime {
     _ = @import("model/gguf.zig");
     _ = @import("model/gguf_split.zig");
     _ = @import("model/fitq.zig");
+    _ = @import("model/q4k_quantize.zig");
     _ = @import("model/tokenizer.zig");
     _ = @import("compute/graph.zig");
     _ = @import("compute/launch_sizes.zig");
@@ -195,9 +197,15 @@ comptime {
     _ = @import("compute/bounded_prefill.zig");
     _ = @import("compute/prompt_lookup.zig");
     _ = @import("compute/mtp_draft_vocab.zig");
+    _ = @import("compute/slot_rings.zig");
+    _ = @import("compute/glimmer_rows.zig");
+    _ = @import("compute/draft_tree.zig");
+    _ = @import("compute/held_text.zig");
+    _ = @import("compute/launch_chain.zig");
     _ = @import("compute/candidate_sampler.zig");
     _ = @import("server/http.zig");
     _ = @import("server/runtime.zig");
+    _ = @import("server/slot_choice.zig");
     _ = @import("server/slot_pipeline.zig");
     _ = @import("server/slot_samplers.zig");
     if (builtin.is_test) {
@@ -748,6 +756,13 @@ fn promptFingerprint(text: []const u8) u64 {
     return std.hash.Wyhash.hash(0, text);
 }
 
+/// Room for a CLI chat of `text_len` bytes in any template: Muse Glimmer 1.5's
+/// system turn takes about 900 bytes, and its escaping can lengthen the text
+/// by half (`Tokenizer.appendMuseText`).
+fn cliChatCapacity(text_len: usize) usize {
+    return text_len + text_len / 2 + 1536;
+}
+
 fn prepareCliPrompt(
     tokenizer: *const tokenizer_mod.Tokenizer,
     prompt: []const u8,
@@ -770,8 +785,7 @@ fn prepareCliPrompt(
         const roles = [_][]const u8{ "system", "user" };
         const system_content = system_prompt orelse "You are a helpful assistant.";
         const contents = [_][]const u8{ system_content, prompt };
-        const chat_capacity = prompt.len + system_content.len + 512;
-        const chat_buf = try allocator.alloc(u8, chat_capacity);
+        const chat_buf = try allocator.alloc(u8, cliChatCapacity(prompt.len + system_content.len));
         errdefer allocator.free(chat_buf);
         const formatted = try tokenizer.applyChatTemplate(&roles, &contents, chat_buf);
         return .{ .text = formatted, .owned_buf = chat_buf };
@@ -798,8 +812,7 @@ fn prepareCliPrompt(
 
     const roles = [_][]const u8{"user"};
     const contents = [_][]const u8{prompt_for_template};
-    const chat_capacity = prompt_for_template.len + 256;
-    const chat_buf = try allocator.alloc(u8, chat_capacity);
+    const chat_buf = try allocator.alloc(u8, cliChatCapacity(prompt_for_template.len));
     errdefer allocator.free(chat_buf);
 
     const formatted = if (use_gemma_turn_template)
@@ -872,6 +885,7 @@ fn resolveStartupModel(config: Config, allocator: std.mem.Allocator) !ResolvedSt
 
     if (config.model_id) |model_id| {
         const path = try managed_mod.resolveInstalledModelPath(model_id, allocator);
+        managed_mod.warnIfOutdated(model_id, allocator);
         const model_id_copy = try allocator.dupe(u8, model_id);
         return .{
             .spec = .{
@@ -894,6 +908,7 @@ fn resolveStartupModel(config: Config, allocator: std.mem.Allocator) !ResolvedSt
     const active = try managed_mod.readActiveSelection(allocator);
     if (active) |selection| {
         const path = try managed_mod.resolveInstalledModelPath(selection.model_id, allocator);
+        managed_mod.warnIfOutdated(selection.model_id, allocator);
         return .{
             .spec = .{
                 .model_path = path,
@@ -1902,6 +1917,13 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
     var name_buf: [256]u8 = undefined;
     if (comptime gpu.is_rocm) {
         log.info("ZINC ROCm backend — {s} ({d} CUs)", .{ device.name(&name_buf), device.smCount() });
+        // Before the weights load: they take a while, and no kernel would build.
+        var arch_buf: [64]u8 = undefined;
+        const arch = device.arch(&arch_buf);
+        if (!cuda_device_mod.rocmKernelsBuildFor(arch)) {
+            log.err("The HIP / ROCm build needs an RDNA4 GPU (gfx1200 or gfx1201), and this one is {s}. For other Radeon cards install the Vulkan archive: ZINC_BACKEND=vulkan bash install.sh", .{arch});
+            return error.UnsupportedGpu;
+        }
     } else if (comptime gpu.is_level_zero) {
         log.info("ZINC Level Zero backend (bring-up) — {s} ({d} Xe cores)", .{ device.name(&name_buf), device.smCount() });
     } else {
@@ -1912,7 +1934,7 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
 
     // The server owns its model resources so unload and activation can replace
     // them while retaining the same selected device and HTTP listener.
-    const default_ctx: u32 = config.context_length orelse nativeDefaultContextFor(config.model_id, model_path);
+    const default_ctx: u32 = config.context_length orelse nativeDefaultContextFor(config.model_id, model_path, nativeRocmBudget(&device) != 0);
     // The server fits each model's context as it loads (fittedServePlan).
     // A scoring run (ZINC_TF_SCORE, ZINC_KL_BASE) reads its tokens from a
     // file and needs no prompt; anything else without one serves.
@@ -1935,10 +1957,10 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
     };
     defer model.deinit();
     if (config.context_length == null)
-        max_ctx = fitLoadedQwen4Context(model.config, max_ctx, host_io.getenv("ZINC_KV_CACHE"), device.freeMemory());
+        max_ctx = fitLoadedQwen4Context(model.config, max_ctx, host_io.getenv("ZINC_KV_CACHE"), freeBesideQwen4(&model, &device), device.totalMemory());
 
-    if (requested_kv == .q8 and !kv_storage_mod.rocmQ8Architecture(model.config.architecture)) {
-        log.err("q8 KV currently supports the ROCm Qwen hybrid, Qwen4 and Gemma 4 paths", .{});
+    if (requested_kv == .q8 and !native_memory_estimate.readsQ8(model.config.architecture, device.totalMemory())) {
+        log.err("q8 KV currently supports the ROCm Qwen hybrid, Qwen4 and Gemma 4 paths, and Muse Glimmer on a 16 GB card", .{});
         return error.UnsupportedKvCacheFormat;
     }
 
@@ -1954,6 +1976,11 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
             return runCudaDecode(&fwd, &model, config, max_ctx, allocator);
         }
     }
+
+    if (try packedGlimmer(allocator, &model, config.context_length, 1)) |fwd| if (comptime gpu.is_rocm) {
+        defer fwd.deinit();
+        return runCudaDecode(fwd, &model, config, fwd.max_ctx, allocator);
+    };
 
     // Build the forward state. max_ctx must cover prompt + generated tokens.
     // gemma4 and Muse Glimmer use the dense transformer forward path
@@ -1974,7 +2001,8 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
         return runCudaDecode(&fwd, &model, config, max_ctx, allocator);
     }
 
-    var fwd = forward_cuda_mod.ForwardCuda.init(allocator, &model, max_ctx) catch |err| {
+    const kv = native_memory_estimate.resolveFormat(model.config, try model.deviceWeightBytes(), max_ctx, host_io.getenv("ZINC_KV_CACHE"), autoQ8(model.config, 1), device.totalMemory()) catch return error.InvalidKvCacheFormat;
+    var fwd = forward_cuda_mod.ForwardCuda.initKv(allocator, &model, max_ctx, kv) catch |err| {
         log.err("Failed to init {s} forward pass: {s}", .{ accelerator_name, @errorName(err) });
         return err;
     };
@@ -2072,6 +2100,9 @@ fn runCudaDecode(fwd: anytype, model: *loader_cuda_mod.Model, config: Config, ma
             break :blk false;
         };
     }
+    // So is Qwen4's prompt scratch, and the expert cache that takes what the
+    // rest leaves of the card.
+    if (comptime @hasDecl(@TypeOf(fwd.*), "reserveRuntimeScratch")) try fwd.reserveRuntimeScratch();
 
     // PREFILL: build the KV cache for every prompt token, but only the LAST
     // prompt token needs logits — its argmax is the first generated token.
@@ -2284,7 +2315,13 @@ const AcceleratorResources = struct {
         // Qwen4's default is fitted here, its weights being resident; `-c`
         // and request slots, which share a fixed budget, are taken as asked.
         if (config.context_length == null and plan.kv == null)
-            plan.context = fitLoadedQwen4Context(model.config, plan.context, kv_cache, device.freeMemory());
+            plan.context = fitLoadedQwen4Context(model.config, plan.context, kv_cache, freeBesideQwen4(model, device), device.totalMemory());
+        // This engine fits its context to what its weights leave, whose slots
+        // --parallel or its default counts.
+        if (try packedGlimmer(allocator, model, config.context_length, cudaServeSlotCount(config.max_parallel, false))) |fwd| if (comptime gpu.is_rocm) {
+            self.fwd = .{ .glimmer = fwd };
+            plan = .{ .slots = fwd.slots, .context = fwd.max_ctx };
+        };
         const slot_ctx = plan.context;
         self.slot_ctx = slot_ctx;
         // The Q8 cache serves one slot, except Qwen4's. ForwardCuda.initKv and
@@ -2295,7 +2332,9 @@ const AcceleratorResources = struct {
             log.err("the Q8 KV cache serves one request slot; pass --parallel 1", .{});
             return err;
         };
-        if (gpu.is_rocm and model.config.architecture == .inkling2_loop) {
+        if (self.fwd != null) {
+            // Muse Glimmer's packed engine
+        } else if (gpu.is_rocm and model.config.architecture == .inkling2_loop) {
             const fwd = try allocator.create(forward_inkling_mod.ForwardInkling);
             fwd.* = forward_inkling_mod.ForwardInkling.init(allocator, model, slot_ctx) catch |err| {
                 allocator.destroy(fwd);
@@ -2327,7 +2366,13 @@ const AcceleratorResources = struct {
         if (host_io.getenv("ZINC_SCHED_EOS")) |v| eos = std.fmt.parseInt(u32, std.mem.trim(u8, v, " \n\r\t"), 10) catch eos;
         const eot = if (self.debug_ids) null else if (tool_format_mod.forTokenizer(tokenizer).native_gemma) tokenizer.token_to_id.get("<|tool_response>") else if (tokenizer.detectTemplateKind() == .atem) tokenizer.eot_id else null;
         const nslots = plan.slots;
-        if (model.config.architecture == .qwen4 and nslots == 1 and !config.max_parallel_explicit)
+        if (model.placement.expert_cache_bytes > 0) {
+            // Each request evicts the others' experts. On an RX 9070 XT two took
+            // 3.6 s on one slot and 5.0 s on two, and four 5.7 s and 10.7 s.
+            if (nslots > 1) log.warn("This card holds only part of Qwen4's experts, and {d} request slots compete for them: requests finish sooner one after another, with --parallel 1", .{nslots});
+        } else if (self.fwd.? == .glimmer) {
+            log.info("{d} request slot{s} of {d} tokens; pass --parallel or -c to choose", .{ nslots, if (nslots == 1) "" else "s", slot_ctx });
+        } else if (model.config.architecture == .qwen4 and nslots == 1 and !config.max_parallel_explicit)
             log.info("Qwen4 serves one request slot; pass --parallel 2 to {d} to decode requests together", .{kv_storage_mod.qwen4_max_slots})
         else if (longQ8SingleSlot(config, model.config, model.placement.host_embeddings, max_ctx) or gemmaDefaultSingleSlot(config, model.config, model.placement.host_embeddings, max_ctx))
             log.info("{s} serves one request slot at {d} tokens; pass --parallel 2 or more to decode requests together, with shorter F32 contexts", .{ @tagName(model.config.architecture), plan.context })
@@ -2376,6 +2421,7 @@ const AcceleratorResources = struct {
                 ptr.deinit();
                 self.allocator.destroy(ptr);
             } else unreachable,
+            .glimmer => |ptr| if (comptime gpu.is_rocm) ptr.deinit() else unreachable,
         };
         if (self.model) |model| {
             model.deinit();
@@ -2384,6 +2430,19 @@ const AcceleratorResources = struct {
         self.allocator.destroy(self);
     }
 };
+
+/// Muse Glimmer 1.5's engine with packed weights, if ZINC_GLIMMER_PACKED asks
+/// for it and the model's file has a shape it runs. `context` is `-c`; without
+/// it the engine takes what fits the card.
+fn packedGlimmer(allocator: std.mem.Allocator, model: *loader_cuda_mod.Model, context: ?u32, slots: u32) !?(if (gpu.is_rocm) *forward_glimmer_mod.ForwardGlimmer else noreturn) {
+    if (comptime !gpu.is_rocm) return null;
+    if (model.config.architecture != .muse_glimmer or !forward_glimmer_mod.ForwardGlimmer.wanted()) return null;
+    return forward_glimmer_mod.ForwardGlimmer.init(allocator, model, context, slots) catch |err| {
+        if (err != error.UnsupportedGlimmer) return err;
+        log.warn("ZINC_GLIMMER_PACKED: this file does not fit the packed engine; using the ordinary one", .{});
+        return null;
+    };
+}
 
 const AcceleratorManager = struct {
     allocator: std.mem.Allocator,
@@ -2433,7 +2492,7 @@ const AcceleratorManager = struct {
             },
         };
         const format = planKvFormat(plan, cfg, inspection.weights_bytes, kv_cache, self.device.totalMemory()) catch return error.UnsupportedKvCacheConfiguration;
-        if (format == .q8 and (!gpu.is_rocm or !kv_storage_mod.rocmQ8Architecture(cfg.architecture))) return error.UnsupportedKvCacheConfiguration;
+        if (format == .q8 and (!gpu.is_rocm or !native_memory_estimate.readsQ8(cfg.architecture, self.device.totalMemory()))) return error.UnsupportedKvCacheConfiguration;
         checkKvSlots(format, plan.slots, cfg.architecture == .qwen4) catch |err| return err;
         const estimate = native_memory_estimate.estimate(cfg, inspection.weights_bytes, plan.context, plan.slots, format, inspection.placement.host_embeddings) catch return error.InvalidModel;
         try validateAcceleratorMemoryBudget(estimate, self.device.totalMemory());
@@ -2501,8 +2560,14 @@ const ServeGenerateCtx = struct {
 /// Context a ROCm/CUDA run starts from without `-c`: the catalog's ROCm
 /// default for models qualified with one (catalog.nativeDefaultContext), else
 /// `native_fallback_context`. fitDefaultContext then fits it to the card.
-fn nativeDefaultContextFor(model_id: ?[]const u8, model_path: []const u8) u32 {
+/// `small_card`: a 16 GB RDNA4 board, where a model whose memory
+/// fitDefaultContext does not model starts from its tested 16 GB context.
+fn nativeDefaultContextFor(model_id: ?[]const u8, model_path: []const u8, small_card: bool) u32 {
     const entry = catalog_mod.findForLoadedModel(model_id, model_path, "") orelse return native_fallback_context;
+    if (small_card) if (catalog_mod.entryArchitecture(entry.*)) |arch| if (arch == .muse_glimmer or arch == .qwen4) {
+        const file_bytes = if (std.Io.Dir.cwd().statFile(host_io.io, model_path, .{})) |stat| stat.size else |_| 0;
+        if (catalog_mod.rocm16GbFileContext(entry.*, file_bytes)) |context| return context;
+    };
     return catalog_mod.nativeDefaultContext(entry.*, managed_mod.catalog_backend) orelse native_fallback_context;
 }
 
@@ -2513,9 +2578,10 @@ const native_fallback_context: u32 = 2048;
 /// Whether the context picks the KV format (kv_storage.Format.resolve): on
 /// ROCm, for a model whose forward reads the Q8 cache, serving one slot or
 /// Qwen4's slots. The hybrids' Q8 cache serves one slot, so their request
-/// slots keep F32 at any context.
+/// slots keep F32 at any context. For Muse Glimmer the card decides as well
+/// (native_memory_estimate.resolveFormat).
 fn autoQ8(cfg: @import("model/config.zig").ModelConfig, slots: u32) bool {
-    return gpu.is_rocm and kv_storage_mod.rocmQ8Architecture(cfg.architecture) and (slots == 1 or cfg.architecture == .qwen4);
+    return gpu.is_rocm and (kv_storage_mod.rocmQ8Architecture(cfg.architecture) or cfg.architecture == .muse_glimmer) and (slots == 1 or cfg.architecture == .qwen4);
 }
 
 /// The context `slots` slots of a native model get without `-c`: `ceiling`,
@@ -2529,12 +2595,6 @@ fn autoQ8(cfg: @import("model/config.zig").ModelConfig, slots: u32) bool {
 /// (native_memory_estimate.resolveFormat): its F32 cache holds 69,632 tokens
 /// on a 32 GB card, its Q8 cache 253,952.
 fn fitDefaultContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, host_embeddings: bool, ceiling: u32, slots: u32, kv_cache: ?[]const u8, device_bytes: u64, inkling: ?inkling_model.Layout) u32 {
-    // A long default whose memory is not modelled is sized for the full
-    // card; the reduced-memory placement keeps its tested context.
-    if (gpu.is_rocm and inkling == null and host_embeddings and !native_memory_estimate.scratchModelled(cfg) and ceiling > native_fallback_context) {
-        log.info("{d} context tokens per slot on the reduced-memory path ({d} by default); pass -c to choose", .{ native_fallback_context, ceiling });
-        return native_fallback_context;
-    }
     if (!gpu.is_rocm or ceiling <= native_memory_estimate.fit_granule) return ceiling;
     const context = if (inkling) |layout| inklingContext: {
         // Never below the size tested on every card, 16 GB ones included. A
@@ -2556,16 +2616,23 @@ fn fitDefaultContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes
     return context;
 }
 
+/// The device memory left for the state of a loaded Qwen4: its expert cache and
+/// its block drafter still take theirs.
+fn freeBesideQwen4(model: *const loader_cuda_mod.Model, device: *const cuda_device_mod.CudaDevice) u64 {
+    const drafter: u64 = if (model.drafter_path != null) native_memory_estimate.qwen4_drafter_bytes else 0;
+    return device.freeMemory() -| model.placement.expert_cache_bytes -| drafter;
+}
+
 /// Qwen4's default context once its weights are resident: `ceiling`, lowered
 /// in 4,096-token steps until its state fits `free_bytes`, the device memory
 /// left (native_memory_estimate.fitQwen4Context), else
 /// `native_fallback_context`. fitDefaultContext does not size Qwen4. Its
 /// default fits an idle 32 GB card, so this lowers it only where another
 /// process holds part of the card. Other models keep `ceiling`.
-fn fitLoadedQwen4Context(cfg: @import("model/config.zig").ModelConfig, ceiling: u32, kv_cache: ?[]const u8, free_bytes: u64) u32 {
+fn fitLoadedQwen4Context(cfg: @import("model/config.zig").ModelConfig, ceiling: u32, kv_cache: ?[]const u8, free_bytes: u64, device_bytes: u64) u32 {
     if (!gpu.is_rocm or cfg.architecture != .qwen4 or ceiling <= native_memory_estimate.fit_granule) return ceiling;
     const free_mib = free_bytes / (1024 * 1024);
-    const fit = native_memory_estimate.fitQwen4Context(cfg, ceiling, kv_cache, free_bytes) catch return ceiling;
+    const fit = native_memory_estimate.fitQwen4Context(cfg, ceiling, kv_cache, free_bytes, device_bytes) catch return ceiling;
     const context = fit orelse {
         log.warn("The {d} MiB free beside the weights plan less than {d} context tokens; trying {d}, pass -c to choose", .{ free_mib, native_memory_estimate.fit_granule, native_fallback_context });
         return native_fallback_context;
@@ -3009,7 +3076,7 @@ test "a long default whose memory is not modelled serves one slot unless --paral
     try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 65536 }, try nativeServePlan(.{ .context_length = 65536 }, cfg, false, 65536, null));
     // Without a long default nothing changes.
     try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 2048 }, try nativeServePlan(.{}, cfg, false, 2048, null));
-    // It keeps F32 at its trained length.
+    // It keeps F32 at its default.
     try std.testing.expectEqual(kv_storage_mod.Format.f32, try planKvFormat(.{ .slots = 1, .context = 131072 }, cfg, 0, null, 0));
     try std.testing.expect(longDefaultSingleSlot(.{}, cfg, false, 131072));
     try std.testing.expect(!longDefaultSingleSlot(.{}, cfg, true, 131072));
@@ -3980,6 +4047,7 @@ fn handleAcceleratorAction(manager: *AcceleratorManager, conn: *http_mod.Connect
             try conn.sendError(400, "invalid_request_error", "This model is not supported or does not fit the current GPU");
             return;
         }
+        if (entry.managed) managed_mod.warnIfOutdated(entry.id, manager.allocator);
         manager.activate(entry) catch |err| {
             log.warn("Model activation failed: {s}", .{@errorName(err)});
             const invalid = err == error.InvalidModel or err == error.UnsupportedModelArchitecture or err == error.UnsupportedKvCacheConfiguration or err == error.ModelDoesNotFit;
@@ -4856,7 +4924,12 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
     });
     if (comptime gpu.is_rocm) {
         var arch_buf: [64]u8 = undefined;
-        try printDiagnosticCheck(writer, report, .ok, "Compute target", "{s}; {d} CUs; wave{d}", .{ device.arch(&arch_buf), device.smCount(), device.warpSize() });
+        const arch = device.arch(&arch_buf);
+        if (!cuda_device_mod.rocmKernelsBuildFor(arch)) {
+            try printDiagnosticCheck(writer, report, .fail, "Compute target", "{s}; the HIP / ROCm build needs RDNA4 (gfx1200 or gfx1201): install the Vulkan archive on this GPU", .{arch});
+            return error.DiagnosticsFailed;
+        }
+        try printDiagnosticCheck(writer, report, .ok, "Compute target", "{s}; {d} CUs; wave{d}", .{ arch, device.smCount(), device.warpSize() });
     } else if (comptime gpu.is_level_zero) {
         var arch_buf: [64]u8 = undefined;
         try printDiagnosticCheck(writer, report, .ok, "Compute target", "{s}; {d} Xe cores; sub-group {d}", .{ device.arch(&arch_buf), device.smCount(), device.warpSize() });
@@ -4881,7 +4954,7 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
             return;
         }
         try printDiagnosticCheck(writer, report, .ok, "Model", "{s}; {d} layers", .{ @tagName(cfg.architecture), cfg.n_layers });
-        const one_slot_context = config.context_length orelse nativeDefaultContextFor(config.model_id, path);
+        const one_slot_context = config.context_length orelse nativeDefaultContextFor(config.model_id, path, nativeRocmBudget(&device) != 0);
         const kv_cache = host_io.getenv("ZINC_KV_CACHE");
         var plan: ServePlan = if (config.prompt != null) .{ .slots = 1, .context = one_slot_context } else nativeServePlan(config, cfg, inspection.placement.host_embeddings, one_slot_context, kv_cache) catch |err| {
             switch (err) {
@@ -4903,7 +4976,7 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
             return error.DiagnosticsFailed;
         };
         const slots = plan.slots;
-        if (format == .q8 and (!gpu.is_rocm or !kv_storage_mod.rocmQ8Architecture(cfg.architecture) or (slots != 1 and cfg.architecture != .qwen4))) {
+        if (format == .q8 and (!gpu.is_rocm or !native_memory_estimate.readsQ8(cfg.architecture, device.totalMemory()) or (slots != 1 and cfg.architecture != .qwen4))) {
             try printDiagnosticCheck(writer, report, .fail, "KV format", "Q8 requires a supported ROCm Qwen or Gemma 4 model and --parallel 1", .{});
             return error.DiagnosticsFailed;
         }

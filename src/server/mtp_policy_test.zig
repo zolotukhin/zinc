@@ -175,6 +175,31 @@ test "MTP decode advances seed and position by target-committed tokens between c
     try std.testing.expectEqual(@as(u64, 2), stats.accepted);
 }
 
+test "MTP cycles run one at a time continue where the request stands" {
+    var ctx = FakeContext{ .scripted_cycles = &.{
+        .{ .drafts = .{ 10, 998, 997 }, .n_drafted = 3, .n_accepted = 1, .next_token = 20 },
+        .{ .drafts = .{ 30, 31, 0 }, .n_drafted = 2, .n_accepted = 2, .next_token = 40 },
+    } };
+    var stats = freshResult();
+    // Six tokens of ten are out, the last at position 25.
+    var at: mtp.Progress = .{ .next = 5, .position = 25, .produced = 6 };
+    try std.testing.expect(try mtp.decodeCycle(&ctx, limits(10), &at, &stats));
+    try std.testing.expectEqual(mtp.Progress{ .next = 20, .position = 27, .produced = 8 }, at);
+    try std.testing.expectEqualSlices(u32, &.{ 10, 20 }, ctx.emitted());
+    // Two are left: both come from accepted drafts, and the request ends.
+    try std.testing.expect(!try mtp.decodeCycle(&ctx, limits(10), &at, &stats));
+    try std.testing.expectEqualSlices(u32, &.{ 10, 20, 30, 31 }, ctx.emitted());
+    try std.testing.expectEqual(@as(u32, 2), ctx.calls[1].budget);
+    try std.testing.expect(ctx.is_decode[0] and ctx.is_decode[3]);
+    // A request without tokens left, or cancelled, runs no cycle.
+    try std.testing.expect(!try mtp.decodeCycle(&ctx, limits(10), &at, &stats));
+    ctx.cancel_after = 0;
+    at.produced = 6;
+    try std.testing.expect(!try mtp.decodeCycle(&ctx, limits(10), &at, &stats));
+    try std.testing.expectEqual(@as(usize, 2), ctx.call_count);
+    try std.testing.expectEqual(@as(u64, 2), stats.cycles);
+}
+
 test "MTP decode stops at EOS and EOT before later accepted drafts or target prediction" {
     const cycle = Cycle{ .drafts = .{ 10, 11, 12 }, .n_drafted = 3, .n_accepted = 3, .next_token = 20 };
     var eos = FakeContext{ .scripted_cycles = &.{cycle} };

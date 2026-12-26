@@ -1,0 +1,235 @@
+# Muse Glimmer 1.5 on ROCm: the packed engine
+
+In builds after 0.5.1, `ZINC_GLIMMER_PACKED=1` runs Muse Glimmer 1.5 30B on an
+engine of its own, written for the 4-bit weights Meta trained and for Meta's
+block drafter. On an R9700, one request decodes at about 218 tok/s instead of
+34, eight at 781 in all instead of 54, and a prompt of 129,000 tokens is read in
+51 seconds, where the default engine needs four minutes for 104,000.
+
+It is opt-in because it rounds differently from the default engine, so a reply
+can have other words. It is no less accurate: over nine texts it is slightly
+closer to Meta's full-precision model ([Accuracy](#accuracy)).
+
+## Set it up
+
+Pull the model, put the drafter beside it, and start a server:
+
+```bash
+zinc model pull muse-glimmer-30b-q4k-m
+cd ~/.cache/zinc/models/models/muse-glimmer-30b-q4k-m
+curl -L -o dflash.gguf https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+echo "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2  dflash.gguf" | sha256sum -c
+ZINC_GLIMMER_PACKED=1 zinc --model-id muse-glimmer-30b-q4k-m
+```
+
+The drafter is Meta's (1.9 GB, Apache 2.0). For a model given with `-m`, name
+its file with `ZINC_DFLASH=/path/to/file.gguf`. Without a drafter the engine
+still runs, a token at a time, at 42 tok/s.
+
+The log then says `Block drafter loaded: trees of up to 63 drafts a cycle` and
+`Muse Glimmer 1.5, packed 4-bit weights: 4 slot(s) of 262144 tokens, 256 rows a
+pass`.
+
+## Context and memory
+
+A slot takes 248 MB, and 13.3 KB for each token of context. Without `-c` every
+slot gets 262,144 tokens, or as many as fit; a `-c` that does not fit is refused
+with the largest that does. The model was trained to 1,048,576. On a 32 GB card
+with nothing else running:
+
+| Options                   | Context of a slot | VRAM held |
+| ------------------------- | ----------------- | --------- |
+| none (4 slots)            | 262,144           | 29.9 GiB  |
+| `--parallel 8`            | 131,072           | 30.8 GiB  |
+| `--parallel 1`            | 262,144           | 19.4 GiB  |
+| `--parallel 1 -c 1048576` | 1,048,576         | 29.2 GiB  |
+| `--parallel 8 -c 16384`   | 16,384            | 19.4 GiB  |
+
+A conversation's next prompt goes on from where the last one ended in its slot,
+also after the reply has left the model's sliding window behind: the window at
+the end of a prompt is kept in host memory (248 MB a slot, taken at first use).
+
+## Speed
+
+An R9700 at its 300 W limit, ROCm 10.2.0, sampled at temperature 0.7, top-p 0.95
+and top-k 20, with the drafter. The prompts are those of
+[BetterBench](https://github.com/GGZ14/BetterBench) 26.12.1.1, sent by a client of
+ours that follows its rules.
+
+One request at a time (`--parallel 1 -c 16384`): the median of 20 replies a
+category, in tok/s from the first token on. Drafts are guessed more easily in some
+texts than in others. Thinking is the model's default; without it the prompt ends
+with the answer already begun.
+
+| Category                       | With thinking | Without |
+| ------------------------------ | ------------- | ------- |
+| Code                           | 202           | 267     |
+| Reasoning                      | 174           | 133     |
+| Prose                          | 168           | 102     |
+| JSON                           | 281           | 371     |
+| File edits                     | 251           | 319     |
+| Summaries                      | 300           | 347     |
+| Weighted (30/20/15/15/10/10 %) | 218           | 244     |
+
+Several at once: 48 requests over all 29 prompts in turn, 20,878 tokens,
+`--parallel 8 -c 16384`. The total counts all output tokens over the whole time,
+prompts included.
+
+| Requests at once | All, tok/s | Each, tok/s | First token |
+| ---------------- | ---------- | ----------- | ----------- |
+| 1                | 193        | 230         | 62 ms       |
+| 2                | 335        | 209         | 94 ms       |
+| 4                | 551        | 179         | 95 ms       |
+| 8                | 781        | 139         | 106 ms      |
+
+The default engine decodes 160-token essays at 35, 45, 49 and 54 tok/s.
+
+Prompts, in one slot, 256 tokens a pass:
+
+| Prompt tokens | tok/s | First token |
+| ------------- | ----- | ----------- |
+| 2,207         | 3,640 | 0.61 s      |
+| 6,367         | 3,561 | 1.79 s      |
+| 24,343        | 3,398 | 7.17 s      |
+| 64,762        | 2,971 | 21.8 s      |
+| 129,408       | 2,518 | 51.5 s      |
+| 255,955       | 1,942 | 131.9 s     |
+
+Three codes hidden in each of the last two texts are found. Four further questions
+about them decode at a median of 143 and 95 tok/s, and their first tokens come
+after 0.10 and 0.16 s.
+
+The default engine reads prompts of 70 to 330 tokens at 810 to 1,060 tok/s and one
+of 104,140 tokens at 431.
+
+## Accuracy
+
+Mean KL divergence from the BF16 model, 1,023 positions a text, as
+`llama-perplexity --kl-divergence` counts it:
+
+| Text                 | Packed engine | Default engine |
+| -------------------- | ------------- | -------------- |
+| Wikipedia, 3 texts   | 0.0484        | 0.0500         |
+| Code, 3 texts        | 0.0252        | 0.0255         |
+| Agent transcripts, 3 | 0.0266        | 0.0281         |
+| All nine             | 0.0334        | 0.0345         |
+
+What differs from the default engine:
+
+- **Weights.** Meta's 4-bit weights have one scale and one zero point, both 16-bit
+  floats, for 256 values. The GGUF's Q4_K blocks can only come near the zero
+  point; the engine recovers it exactly and checks that every block has this form.
+  A file with ordinary Q4_K weights, such as Glimmer 1.0's, runs on the default
+  engine, with a warning.
+- **Activations.** The input of every matrix is rounded to 8 bits with one scale
+  for 256 values, the output head's too. The default engine takes a scale for 32
+  values and does not round the head's input. Meta's reference takes one scale for
+  a whole token. In a trial on three of the texts that gave 0.0400, 256 values gave
+  0.0316, and activations that are not rounded 0.0301.
+- **Attention.** Keys, values and attention weights are 16-bit floats.
+
+Within the engine nothing depends on how the work is cut up: a token's result has
+the same bits whether its prompt was read in one piece or continued from an earlier
+turn, whether other requests run beside it, and with or without drafts. So a
+request repeated with its `seed` gives the same reply on a busy server too.
+
+## Drafts
+
+The drafter proposes 15 positions in one pass of five small layers (4.1 ms for one
+request, 6.1 for eight). Each position has 16 candidates, and a score for every
+pair of neighbours. From them the engine grows a tree of the likeliest drafts for
+each request. The model checks all trees in one pass of up to 64 rows, each
+request's last token included. A cycle of draft and pass takes 27 ms with 16 rows
+and 31 with 64; how many it gets is chosen from the drafts' chances and the times
+measured so far.
+
+A reply is what the model would have written without drafts, token for token, at
+any temperature: a draft counts only if it is the token that the sampler draws at
+its position.
+
+## Settings
+
+| Variable                | Effect                                                                   |
+| ----------------------- | ------------------------------------------------------------------------ |
+| `ZINC_GLIMMER_PACKED=1` | Use this engine for Muse Glimmer 1.5                                     |
+| `ZINC_DFLASH=FILE`      | The drafter's GGUF; `off` for none, also when `dflash.gguf` is installed |
+| `ZINC_MTP=0`            | No drafts                                                                |
+| `ZINC_PROMPT_CACHE=0`   | Read every prompt in full                                                |
+| `ZINC_MTP_ADAPT_LOG=1`  | Print each cycle's requests, drafts, accepted drafts and times           |
+
+A request can turn drafts off for itself with `enable_mtp: false`. Requests
+sample with `temperature`, `top_p`, `top_k`, `repetition_penalty` and `seed`, like
+[Qwen4's](ROCM.md#sampling); without a temperature they decode greedily.
+
+## Limits
+
+- Measured on the R9700 only. The kernels use RDNA4's matrix instructions, and
+  all weights have to be on the card, so the 16 GB RX 9070 XT keeps the
+  [default engine](ROCM.md#muse-glimmer-and-qwen-38-on-16-gb).
+- A long prompt is read in one go. Requests that are decoding wait for it, about
+  7 seconds for 24,000 tokens.
+- The first start compiles the engine's kernels, which takes 3 seconds more.
+
+## How it works
+
+`src/compute/forward_glimmer.zig` runs the passes, `src/shaders/cuda/glimmer.cu`
+has the kernels.
+
+**A pass** takes up to 256 rows, a row being one token of one text, and streams
+each layer's weights from VRAM once. That alone takes about 21.5 of the 22.5 ms of a
+one-row pass, so 16 rows cost little more than one. Rows can be a stretch of a prompt,
+the last tokens of several requests, or trees of drafts.
+
+**Launches.** Such a pass is 368 kernel launches, each in need of what the one before
+it made. In order, each would begin about 2.5 µs after the last one's end. In passes
+of up to 64 rows they start early instead: their blocks of threads take whatever
+room there is and wait in the kernel until a counter says that it is their turn
+(`take_turn`). Meanwhile they ask for the first 3 MB of the next weight matrix, since
+the small launches between the products leave the memory idle. A product's blocks
+also reserve shared memory that they do not use, so that every processor gets the same
+number of them. The two feed-forward products are one launch, whose 128 blocks stay
+and draw one piece of work after another. All this saves 1.5 ms a pass. The
+arithmetic is in `src/compute/launch_chain.zig`; nothing in it changes a result.
+
+**Products** run on the 4-bit matrix instruction, which multiplies 16 rows by 16
+matrix rows, 32 values deep. The 8-bit inputs go through it as two halves of 4
+bits. A wave takes a panel of 16 matrix rows with their weights beside their
+scales, and eight waves share one copy of the inputs in shared memory. In passes
+of more than 64 rows a wave takes two panels for the feed-forward gate and up
+matrices: it loads the inputs half as often, which matters because such a pass
+runs into the card's power limit. The loops are assembly, written by
+`tools/glimmer_loops.py`, which also checks their register use and simulates them;
+change the generator, not `glimmer_loops.cu`.
+
+**Attention** splits a row's keys into spans that depend on its position only, 128
+keys each in the 39 sliding layers and up to 32 spans in the 13 global ones, and
+adds the spans' partial results in order. Passes of 96 rows and more, which are
+always prompts, fold the spans of eight rows in one launch group
+(`glimmer_attention_fold`), because the partial results of 256 rows would not fit
+the card's last-level cache.
+
+**Trees.** The keys and values of a tree's rows stay in records of their own. The
+next pass first copies those of the accepted rows into the caches, and gives the
+drafter what it needs of them: the hidden rows that enter layers 2, 14, 26, 38
+and 50.
+
+**Slots.** The sliding layers keep the last 4,096 positions in a ring, twice what
+a row sees, so a text can go back a little without a copy.
+`src/compute/held_text.zig` tracks what a slot's caches hold and from where a new
+prompt can go on, `src/server/slot_choice.zig` which slot it goes to.
+
+### Check a change
+
+`rocm-dbg` compares the engine with itself: prompts in chunks of 1 to 256 tokens,
+beside other texts, trees, a conversation that goes back and forth, and replies
+with drafts, sampled and greedy. It needs a file of at least 5,000 token ids
+separated by commas, and every line must end in `0 different`:
+
+```bash
+ZINC_DFLASH=dflash.gguf ./scripts/zig.sh build rocm-dbg -Dbackend=rocm \
+  -Doptimize=ReleaseFast -- glimmer @ids.txt model.gguf
+```
+
+For the arithmetic, score a text against reference logits with `ZINC_KL_BASE`
+([codebase map](CODEBASE_MAP.md#gpu-operations)). Texts 1, 4 and 7 of the table
+above have 0.048199, 0.021217 and 0.019139; an exact change gives these digits again.

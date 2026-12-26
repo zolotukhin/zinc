@@ -22,6 +22,7 @@ const loader = @import("../model/loader_cuda.zig");
 const qwen4 = @import("../model/qwen4.zig");
 const host_parallel = @import("host_parallel.zig");
 const kv_storage = @import("kv_storage.zig");
+const paged_rows = @import("paged_rows.zig");
 const host_io = @import("host_io");
 const build_options = @import("build_options");
 const is_rocm = std.mem.eql(u8, build_options.backend, "rocm");
@@ -46,6 +47,23 @@ const NormDownUpPush = extern struct { c: HcPush, d: MatvecPush, u: UpMixPush, p
 /// Byte-matches `Qwen4NormDownUpXPush` in kernels.cu: a slot pass's B-row
 /// launch gone early beside its block output's producer (fusedNormDownUpTok).
 const NormDownUpXPush = extern struct { p: NormDownUpPush, x_target: u32 };
+/// Byte-matches `MixerPush` in qwen4_rows.cu.
+const RowsMixerPush = extern struct { p: NormDownUpPush, x_target: u32, streams_target: u32 };
+/// The rows of a pass that qwen4_rows.cu (up to four) and qwen4_wide_rows.cu (from
+/// rows_wide_min) have kernels for (ForwardCuda.rowsKernels), and their mixers'
+/// blocks for the down projection and the up mix.
+pub const rows_min: u32 = 2;
+pub const rows_max: u32 = 8;
+pub const rows_wide_min: u32 = 5;
+pub const rows_down_blocks: u32 = 32;
+const rows_up_blocks: u32 = 64;
+/// A kernel each for two, three and four rows, and one for five to eight.
+const rows_kernels = [_]u32{ 2, 3, 4, 8 };
+const RowsPipes = [rows_kernels.len]CudaPipeline;
+/// The kernel of `pipes` for a pass of `T` rows.
+pub fn rowsPipe(pipes: *const RowsPipes, T: u32) *const CudaPipeline {
+    return &pipes[@min(T, rows_wide_min) - rows_min];
+}
 /// A combine that combineDispatch left for the next mixer's launch
 /// (qwen4_hc_norm_down_up_*): the block output, the combine's push (the
 /// inject values' stride), the mixer whose norm it applies, its token rows
@@ -59,6 +77,23 @@ const norm_down_up_tok_max: u32 = 8;
 /// (kZincHcRrRows in kernels.cu).
 const hc_rr_rows: u32 = 2;
 const HcUpMixWmmaPush = extern struct { n: u32, T: u32, rank: u32, act_off: u32 = 0, x16_mode: u32 = 0, x16_lo: u32 = 0, acc_zero: u32 = 1 };
+const HcMixerPush = extern struct { n: u32, T: u32, rank: u32, stride: u32, eps: f32, lag: u32, k_shift: u32, x16_mode: u32 = 0, x16_lo: u32 = 0, acc_zero: u32 = 0 };
+const HcMixerSumsPush = extern struct { T: u32 };
+const RowsDifferPush = extern struct { rows: u32, cols: u32, stride: u32, first: u32 = 0 };
+/// Fewest and most tokens whose mixer runs as one launch (State.mixerLaunch).
+/// At 200 the four launches are as fast.
+const mixer_launch_min: u32 = 256;
+const mixer_launch_max: u32 = 4096;
+/// Chunk lengths of one entry in State.mixer_shift.
+const mixer_class: u32 = 16;
+/// Token groups of qwen4_hc_mixer, and floats of a row of its partial sums.
+const mixer_group: u32 = 32;
+const mixer_part_row: u32 = 272;
+/// K-slices of the down projection, one a residual stream: hgemmAct16's.
+const mixer_parts: u32 = 4;
+/// Words of qwen4_hc_mixer's sync buffer: a ticket counter, a give-up flag and,
+/// from word 32, a counter for each group of a chunk.
+const mixer_sync_words: u32 = 32 + mixer_launch_max / mixer_group;
 const QsaKeyPush = extern struct { dim: u32, base: u32, T: u32, g0: u32, kpool: u32, rope_half: u32, eps: f32, ring: u32 };
 const QsaQPush = extern struct { dim: u32, base: u32, rope_half: u32, eps: f32 };
 /// Byte-match kernels.cu's QsaQStorePush, DmmvPush and DmmvBf16PairPush.
@@ -72,11 +107,33 @@ const QsaScoreLanesPush = extern struct { t0: u32, base: u32, heads: u32, stride
 const QsaTopPush = extern struct { t0: u32, rows: u32, base: u32, heads: u32, kpool: u32, n_top: u32, words: u32, cap: u32, ucap: u32, scale: f32, kmax: f32 };
 const QsaTileListPush = extern struct { T: u32, base: u32, kpool: u32, n_top: u32, words: u32, stride: u32, use_mask: u32 };
 const QsaAttnPush = extern struct { T: u32, base: u32, heads: u32, kv_heads: u32, stride: u32, scale: u32, sink: u32 };
+const QsaAttnFusedPush = extern struct { a: QsaAttnPush, eps: f32 };
+const AttnFrontKvPush = extern struct { eps: f32, position: u32 };
 const QsaStagePush = extern struct { blocks: u32, kv_heads: u32 };
 const QsaFarPush = extern struct { stride: u32, first: u32, words: u32, cap: u32 };
 const QsaSelectPush = extern struct { t0: u32, base: u32, kpool: u32, n_top: u32, stride: u32, words: u32, with_list: u32, list_stride: u32 };
 const QkvSelectPush = extern struct { K: u32, rows: [3]u32, select: u32, sel: QsaSelectPush };
 const QsaSelectSplitPush = extern struct { t0: u32, base: u32, kpool: u32, n_top: u32, words: u32, list_stride: u32, slice_words: u32, ws_stride: u32, stride: u32, pass: u32 };
+/// Byte-match kernels.cu's push structs of the qwen4_qsa_early_* kernels.
+const QsaEarlyProjPush = extern struct { rows_k: u32, rows_q: u32, T: u32, target: u32 };
+const QsaEarlyNormPush = extern struct { key: QsaKeyPush, heads: u32, target: u32 };
+const QsaEarlyScorePush = extern struct { p: QsaScoreLanesPush, target: u32, words: u32, layer: u32 };
+const QsaEarlyPickPush = extern struct { p: QsaSelectPush, target: u32, layer: u32 };
+/// The most tokens whose indexer launches early (State.qsaDispatchEarly): a
+/// verify's rows at the default draft counts.
+pub const qsa_early_rows: u32 = 4;
+/// The most workgroups that score for them. A longer context gives a lane
+/// several blocks, so that the projections beside them find room.
+const qsa_early_score_groups: u32 = 96;
+/// Rows with more blocks than this have the ones to pick from marked while
+/// they are scored (kernels.cu's zinc_qsa_pick_max): 4 bits a block
+/// (`qsa_cand_word_bits` words for each of at most `qsa_cand_max_words` words
+/// of 32 blocks), behind the thresholds of `qsa_cand_layers` layers
+/// (zinc_qsa_cand_bits words).
+const qsa_pick_max: u32 = 4096;
+const qsa_cand_max_words: u32 = 8192;
+const qsa_cand_word_bits: u32 = 4;
+const qsa_cand_layers: u32 = 64;
 
 /// The rows of a Qwen4 multi-slot decode pass that one launch takes (kernels.cu's
 /// ZincSlotRows): entry i is pass row `row[i]`, of slot `slot[i]`, at `pos[i]`.
@@ -99,10 +156,33 @@ pub const slot_rows_max = 8;
 /// Byte-match kernels.cu's QsaRowsPush and Qwen4PleRowsPush.
 const QsaRowsPush = extern struct { key: QsaKeyPush, q: QsaQPush, score: QsaScorePush, sel: QsaSelectPush, raw_stride: u32, pooled_stride: u32, t: SlotRows };
 const PleRowsPush = extern struct { pc: PlePush, state_stride: u32, t: SlotRows };
+/// Byte-matches kernels.cu's Qwen4KeepRowsPush: `t.pos` is a row's place in
+/// its slot's backlog of `cap` rows, `id` its token.
+pub const KeepRowsPush = extern struct { width: u32, cap: u32, id: [slot_rows_max]u32 = @splat(0), t: SlotRows = .{} };
 
 /// Bound on the block scores one selection pass holds; longer contexts score
 /// fewer tokens per pass.
 const qsa_score_bytes: usize = 32 << 20;
+
+/// Tokens a prompt chunk scores and selects for at once: as many tiles of 16
+/// as `floats` scores hold in rows of `stride`, a row for each token.
+fn scoreRound(floats: usize, stride: u32, rows: u32) u32 {
+    return @intCast(@min(floats / stride, std.mem.alignForward(u32, rows, 16)) & ~@as(usize, 15));
+}
+test "scoreRound: whole tiles, as many as the buffer holds" {
+    const floats = qsa_score_bytes / @sizeOf(f32);
+    // Up to 16,384 tokens (4,096 blocks) 32 MiB hold a whole chunk of 2,048.
+    try std.testing.expectEqual(@as(u32, 2048), scoreRound(floats, 4096, 2048));
+    try std.testing.expectEqual(@as(u32, 1360), scoreRound(floats, 6144, 2048));
+    try std.testing.expectEqual(@as(u32, 1024), scoreRound(floats, 8192, 2048));
+    // The last tile of a shorter chunk is counted whole.
+    try std.testing.expectEqual(@as(u32, 608), scoreRound(floats, 4096, 595));
+    // At a 393,216-token context a row of the whole context leaves 85, no
+    // more than one round of score_rows.
+    try std.testing.expectEqual(@as(u32, 80), scoreRound(floats, 98304, 2048));
+    try std.testing.expectEqual(@as(u32, 0), scoreRound(15 * 64, 64, 2048));
+}
+
 /// qwen4_qsa_score_lanes scores a verify pass of 2 to 15 tokens from 2,048
 /// pooled blocks (8K tokens) when tokens x blocks is at least 7,168 (two
 /// tokens from 14K, four from 8K). Below that the per-token kernel's ~5 to
@@ -208,14 +288,22 @@ const Pipes = struct {
     ple_conv: CudaPipeline,
     ple_conv_par: CudaPipeline, // the same over blocks of tokens, for a prompt chunk
     ple_conv_rows: CudaPipeline,
+    keep_rows: CudaPipeline,
     ple_rewind: CudaPipeline,
     mtp_input: CudaPipeline,
+    mtp_input_rows: CudaPipeline,
     bf16_to_f32: CudaPipeline,
     hc_up_mix: CudaPipeline,
     /// hc_up_mix over 2..8 tokens per block (bit-identical).
     hc_up_mix_tok: [7]CudaPipeline,
     hc_up_mix_wmma: CudaPipeline,
     hc_up_mix_wmma_q8: CudaPipeline,
+    /// A block combine and the next mixer over a prompt chunk in one launch (ROCm).
+    hc_mixer: CudaPipeline,
+    hc_mixer_q8: CudaPipeline,
+    /// Compare its results with those of the launches it replaces.
+    hc_mixer_sums_differ: CudaPipeline,
+    rows_differ: CudaPipeline,
     /// A one-token mixer's down projection and up mix in one launch (ROCm).
     hc_down_up_q8: CudaPipeline,
     hc_down_up_bf16: CudaPipeline,
@@ -244,6 +332,13 @@ const Pipes = struct {
     /// (ForwardCuda.plainEarlyHc).
     hc_norm_down_up_q8_res_xw: CudaPipeline,
     hc_norm_down_up_bf16_res_xw: CudaPipeline,
+    /// qwen4_rows.cu's and qwen4_wide_rows.cu's kernels (ROCm; rowsPipe).
+    rows_mixer_q8: RowsPipes,
+    rows_mixer_bf16: RowsPipes,
+    rows_in: RowsPipes,
+    rows_out: RowsPipes,
+    rows_router: RowsPipes,
+    rows_down: RowsPipes,
     hc_combine_norm: CudaPipeline,
     qsa_store: CudaPipeline,
     qsa_pool: CudaPipeline,
@@ -252,6 +347,11 @@ const Pipes = struct {
     qsa_select: CudaPipeline,
     qsa_select_hist: CudaPipeline,
     qsa_select_mask: CudaPipeline,
+    // The indexer of a decode token or a short verify, beside its Q, K and V projections (qsaDispatchEarly).
+    qsa_early_proj: CudaPipeline,
+    qsa_early_norm: CudaPipeline,
+    qsa_early_score: CudaPipeline,
+    qsa_early_pick: CudaPipeline,
     /// qsa_store, _pool, _q, _score and _select for the rows of a slot pass.
     qsa_store_rows: CudaPipeline,
     qsa_pool_rows: CudaPipeline,
@@ -282,8 +382,12 @@ const Pipes = struct {
     /// the steps none of their tokens sees (skip); see qsa_attn.
     qsa_attention_pipe: CudaPipeline,
     qsa_attention_skip: CudaPipeline,
-    /// Staging of a split cache's system-memory blocks, and qsa_attention_skip
-    /// reading them from it (see State.farDispatch).
+    /// The Q8 cache's prompt attention with its front end, gate and F16 output
+    /// (sparseAttentionFused).
+    qsa_attention_fused: CudaPipeline,
+    attn_front_kv_q8: CudaPipeline,
+    /// Staging of the blocks in system memory, and qsa_attention_fused reading
+    /// them from there (stageBlocks).
     qsa_far_mark: CudaPipeline,
     qsa_far_slots: CudaPipeline,
     qsa_far_copy: CudaPipeline,
@@ -361,20 +465,21 @@ pub const Qsa = struct {
     /// transposed per block.
     stage_k: CudaBuffer = no_buffer,
     stage_v: CudaBuffer = no_buffer,
-    /// First block whose keys and values lie in system memory, when the
-    /// cache is split (ForwardCuda's kv_device_tokens); max_blocks otherwise.
+    /// The first block whose K/V system memory holds (paged_rows.PagedRows);
+    /// max_blocks when device memory holds the whole cache.
     far_first: u32,
-    /// Device slots for blocks past the split, which a prompt chunk's
-    /// attention reads instead of the cache (farDispatch): their keys and
-    /// values, and the marks, numbers and block list that fill them. 0 reads
-    /// every such block over the bus, as often as the chunk's tiles list it.
+    /// Device slots for such blocks, which a prompt chunk's attention reads
+    /// instead of the cache (stageBlocks): their keys and values, and the
+    /// marks, numbers and block list that fill them. 0 reads every such block
+    /// over the bus, as often as the chunk's tiles list it.
     far_slots: u32 = 0,
     far_k: CudaBuffer = no_buffer,
     far_v: CudaBuffer = no_buffer,
     far_ws: CudaBuffer = no_buffer,
     /// Values per cache position (kv_heads * head_dim).
     kv_dim: u32 = 0,
-    /// Block scores of up to `score_rows` tokens, or topDispatch's pairs.
+    /// Block scores of up to `score_rows` tokens for a whole context, of more
+    /// for the blocks a prompt has so far (scoreRound), or topDispatch's pairs.
     scores: CudaBuffer,
     score_rows: u32,
     /// topDispatch's workspace: guesses, counts, block lists and their bits
@@ -384,6 +489,11 @@ pub const Qsa = struct {
     /// `listStride()` words each: their count, then their cache positions in
     /// order.
     list: CudaBuffer,
+    /// For the early indexer (kernels.cu's qwen4_qsa_early_score and _pick):
+    /// each layer's last thresholds, then which blocks reach which guesses of
+    /// the next, for up to `qsa_early_rows` tokens. Zeros to start with: the
+    /// first guesses take every block. ROCm only.
+    cand: CudaBuffer = no_buffer,
     /// Workspace of the split selection (qwen4_qsa_select_hist and _mask),
     /// `ws_stride` words per list row, zeroed once: each call leaves it ready
     /// for the next. Not made (ws_stride 0) when a row has more mask words
@@ -439,7 +549,7 @@ pub const Qsa = struct {
         return self.n_top * self.kpool + self.kpool - 1;
     }
 
-    /// Words with one bit for each block past the split.
+    /// Words with one bit for each block in system memory.
     fn farWords(self: *const Qsa) u32 {
         return ceilDiv(self.max_blocks - self.far_first, 32);
     }
@@ -553,6 +663,9 @@ pub const Scratch = struct {
     /// A combine not yet recorded: the mixer `next` runs it in its own launch
     /// (see State.combineDispatch). `xn_for` names that mixer meanwhile.
     pending: ?PendingCombine = null,
+    /// Another chunk's block follows each layer (ForwardCuda.prefillSpan), so
+    /// no combine normalizes the next layer's input: only `res` outlives a layer.
+    layer_major: bool = false,
     /// The last grouped norm also wrote `xn` to the forward pass's F16
     /// activation buffer.
     xn16: bool = false,
@@ -591,6 +704,16 @@ pub const Scratch = struct {
     }
 };
 
+/// The kernels `role` of qwen4_rows.cu and qwen4_wide_rows.cu; only the ROCm
+/// module has those files.
+fn rowsPipes(guard: anytype, src: [*:0]const u8, comptime role: []const u8) !RowsPipes {
+    var pipes: RowsPipes = @splat(.{ .handle = null, .max_threads = 0, .shared_mem = 0 });
+    if (comptime is_rocm) inline for (&pipes, rows_kernels) |*p, rows| {
+        p.* = try guard.createPipeline(src, std.fmt.comptimePrint("qwen4_rows{d}_{s}", .{ rows, role }));
+    };
+    return pipes;
+}
+
 pub const State = struct {
     layout: qwen4.Layout,
     n: u32,
@@ -628,6 +751,13 @@ pub const State = struct {
     /// A block's combine also runs the next mixer's grouped norm
     /// (ZINC_QWEN4_FUSED_COMBINE=0 keeps them apart).
     fused_combine: bool,
+    /// The chunk lengths whose block combine runs with the next mixer as one
+    /// launch (mixerLaunch): entry i is for 16 (i - 1) + 1 to 16 i tokens and
+    /// holds HcMixerPush.k_shift, or 0 where that launch has not given the
+    /// same words as the four it replaces (checkMixerLaunch).
+    mixer_shift: [mixer_launch_max / mixer_class + 1]u8 = @splat(0),
+    /// That launch's tickets and counters, all 0 between launches.
+    mixer_sync: CudaBuffer = no_buffer,
     /// A decode token's indexer K and Q projections in one launch, then its
     /// key's store with the query heads (ZINC_QSA_PROLOGUE=0 keeps four).
     fused_prologue: bool,
@@ -674,8 +804,10 @@ pub const State = struct {
             .ple_conv = try guard.createPipeline(src, "qwen4_ple_conv"),
             .ple_conv_par = try guard.createPipeline(src, "qwen4_ple_conv_par"),
             .ple_conv_rows = try guard.createPipeline(src, "qwen4_ple_conv_rows"),
+            .keep_rows = try guard.createPipeline(src, "qwen4_slot_keep_rows"),
             .ple_rewind = try guard.createPipeline(src, "qwen4_ple_rewind"),
             .mtp_input = try guard.createPipeline(src, "qwen4_mtp_input"),
+            .mtp_input_rows = try guard.createPipeline(src, "qwen4_mtp_input_rows"),
             .bf16_to_f32 = try guard.createPipeline(src, "bf16_to_f32"),
             .hc_up_mix = try guard.createPipeline(src, "qwen4_hc_up_mix"),
             .hc_up_mix_tok = blk: {
@@ -686,6 +818,10 @@ pub const State = struct {
             },
             .hc_up_mix_wmma = try guard.createPipeline(src, "qwen4_hc_up_mix_wmma"),
             .hc_up_mix_wmma_q8 = try guard.createPipeline(src, "qwen4_hc_up_mix_wmma_q8"),
+            .hc_mixer = try guard.createPipeline(src, "qwen4_hc_mixer"),
+            .hc_mixer_q8 = try guard.createPipeline(src, "qwen4_hc_mixer_q8"),
+            .hc_mixer_sums_differ = try guard.createPipeline(src, "qwen4_hc_mixer_sums_differ"),
+            .rows_differ = try guard.createPipeline(src, "rows_differ"),
             .hc_down_up_q8 = try guard.createPipeline(src, "qwen4_hc_down_up_q8"),
             .hc_down_up_bf16 = try guard.createPipeline(src, "qwen4_hc_down_up_bf16"),
             .hc_norm_down_up_q8 = try guard.createPipeline(src, "qwen4_hc_norm_down_up_q8"),
@@ -724,6 +860,12 @@ pub const State = struct {
             .hc_norm_down_up_bf16_res = try guard.createPipeline(src, "qwen4_hc_norm_down_up_bf16_res"),
             .hc_norm_down_up_q8_res_xw = try guard.createPipeline(src, "qwen4_hc_norm_down_up_q8_res_xw"),
             .hc_norm_down_up_bf16_res_xw = try guard.createPipeline(src, "qwen4_hc_norm_down_up_bf16_res_xw"),
+            .rows_mixer_q8 = try rowsPipes(guard, src, "mixer_q8"),
+            .rows_mixer_bf16 = try rowsPipes(guard, src, "mixer_bf16"),
+            .rows_in = try rowsPipes(guard, src, "in"),
+            .rows_out = try rowsPipes(guard, src, "out"),
+            .rows_router = try rowsPipes(guard, src, "router"),
+            .rows_down = try rowsPipes(guard, src, "down"),
             .hc_combine_norm = try guard.createPipeline(src, "qwen4_hc_combine_norm"),
             .qsa_store = try guard.createPipeline(src, "qwen4_qsa_store_keys"),
             .qsa_pool = try guard.createPipeline(src, "qwen4_qsa_pool"),
@@ -732,6 +874,10 @@ pub const State = struct {
             .qsa_select = try guard.createPipeline(src, "qwen4_qsa_select"),
             .qsa_select_hist = try guard.createPipeline(src, "qwen4_qsa_select_hist"),
             .qsa_select_mask = try guard.createPipeline(src, "qwen4_qsa_select_mask"),
+            .qsa_early_proj = try guard.createPipeline(src, "qwen4_qsa_early_proj"),
+            .qsa_early_norm = try guard.createPipeline(src, "qwen4_qsa_early_norm"),
+            .qsa_early_score = try guard.createPipeline(src, "qwen4_qsa_early_score"),
+            .qsa_early_pick = try guard.createPipeline(src, "qwen4_qsa_early_pick"),
             .qsa_store_rows = try guard.createPipeline(src, "qwen4_qsa_store_keys_rows"),
             .qsa_pool_rows = try guard.createPipeline(src, "qwen4_qsa_pool_rows"),
             .qsa_q_rows = try guard.createPipeline(src, "qwen4_qsa_q_rows"),
@@ -755,11 +901,13 @@ pub const State = struct {
             .qsa_attention = try guard.createPipeline(src, if (!qsa_direct) "qwen4_qsa_attention" else if (kv_q8) "qwen4_qsa_attention_q8kv" else "qwen4_qsa_attention_f32kv"),
             .qsa_attention_pipe = try guard.createPipeline(src, if (!qsa_direct) "qwen4_qsa_attention_pipe" else if (kv_q8) "qwen4_qsa_attention_q8kv_pipe" else "qwen4_qsa_attention_f32kv_pipe"),
             .qsa_attention_skip = try guard.createPipeline(src, if (!qsa_direct) "qwen4_qsa_attention_skip" else if (kv_q8) "qwen4_qsa_attention_q8kv_skip" else "qwen4_qsa_attention_f32kv_skip"),
+            .qsa_attention_fused = try guard.createPipeline(src, "qwen4_qsa_attention_fused_q8kv"),
+            .attn_front_kv_q8 = try guard.createPipeline(src, "qwen4_attn_front_kv_q8"),
             .qsa_far_mark = try guard.createPipeline(src, "qwen4_qsa_far_mark"),
             .qsa_far_slots = try guard.createPipeline(src, "qwen4_qsa_far_slots"),
             .qsa_far_copy = try guard.createPipeline(src, "qwen4_qsa_far_copy"),
             .qsa_far_entries = try guard.createPipeline(src, "qwen4_qsa_far_entries"),
-            .qsa_attention_far = try guard.createPipeline(src, "qwen4_qsa_attention_q8kv_far"),
+            .qsa_attention_far = try guard.createPipeline(src, "qwen4_qsa_attention_far_q8kv"),
             .qsa_stage_kv = try guard.createPipeline(src, if (kv_q8) "qwen4_qsa_stage_kv_q8kv" else "qwen4_qsa_stage_kv"),
         };
         const all_layers = model.config.n_layers + model.config.n_nextn_layers;
@@ -911,8 +1059,8 @@ pub const State = struct {
                 .k_proj = k_proj,
                 .q_norm = q_norm,
                 .k_norm = k_norm,
-                .raw = try guard.createBuffer(@as(usize, ring) * dim * 2),
-                .pooled = try guard.createBuffer(@as(usize, max_blocks) * dim * 2),
+                .raw = try keyBuffer(guard, model, @as(usize, ring) * dim * 2),
+                .pooled = try keyBuffer(guard, model, @as(usize, max_blocks) * dim * 2),
                 // The rotation and the rounding to F16 change it by under 0.06%.
                 .key_length = 1.001 * @sqrt(@as(f32, @floatFromInt(dim))) * largest,
             };
@@ -943,8 +1091,17 @@ pub const State = struct {
             buffer.upload(guard.ctx, &ws, std.mem.sliceAsBytes(zeros));
             log.info("QSA: decode and verify rows of {d} or more blocks ({d} tokens) split their selection over workgroups", .{ split_min_blocks, @as(u64, split_min_blocks) * kpool });
         }
+        var cand: CudaBuffer = no_buffer;
+        if (is_rocm and kpool == 4 and words <= qsa_cand_max_words) {
+            const zeros = try allocator.alloc(u32, 4 * qsa_cand_layers + @as(usize, qsa_early_rows) * qsa_cand_word_bits * words);
+            defer allocator.free(zeros);
+            @memset(zeros, 0);
+            cand = try guard.createBuffer(zeros.len * @sizeOf(u32));
+            buffer.upload(guard.ctx, &cand, std.mem.sliceAsBytes(zeros));
+        }
         return .{
             .direct = direct,
+            .cand = cand,
             .ws = ws,
             .ws_stride = ws_stride,
             .split_min_blocks = split_min_blocks,
@@ -964,7 +1121,7 @@ pub const State = struct {
             .q = try guard.createBuffer(@as(usize, layout.indexer_heads) * dim * f4),
             .k = try guard.createBuffer(@as(usize, dim) * f4),
             .mask = try guard.createBuffer(@as(usize, ceilDiv(max_blocks, 32)) * @sizeOf(u32)),
-            .scores = try guard.createBuffer(@max(@as(usize, score_rows) * max_blocks * f4, if (top) @as(usize, top_rows) * top_pairs * 2 * @sizeOf(u32) else 0)),
+            .scores = try guard.createBuffer(@max(@as(usize, score_rows) * max_blocks * f4, if (is_rocm) @min(qsa_score_bytes, @as(usize, top_rows) * max_blocks * f4) else 0, if (top) @as(usize, top_rows) * top_pairs * 2 * @sizeOf(u32) else 0)),
             .score_rows = score_rows,
             .top_ws = if (top) try guard.createBuffer(top_words * @sizeOf(u32)) else no_buffer,
             .kv_dim = model.config.n_kv_heads * model.config.head_dim,
@@ -972,10 +1129,16 @@ pub const State = struct {
         };
     }
 
-    /// Keep device slots for the blocks past the first `device_tokens` cache
-    /// positions, which lie in system memory (ForwardCuda splits the cache).
-    /// ZINC_QSA_FAR_SLOTS sets how many; 0 reads them over the bus. Call once,
-    /// while the owner initializes.
+    /// The indexer reads every key for every token: all of them are in device
+    /// memory, whatever the K/V cache does.
+    fn keyBuffer(guard: anytype, model: *const loader.Model, size: usize) !CudaBuffer {
+        return paged_rows.createBuffer(guard, model, size, size);
+    }
+
+    /// Keep device slots for the K/V blocks from cache position `device_tokens`
+    /// on, which system memory holds (paged_rows.PagedRows). ZINC_QSA_FAR_SLOTS
+    /// sets how many; 0 reads them over the bus. Call once, while the owner
+    /// initializes.
     pub fn stageFar(self: *State, guard: anytype, allocator: std.mem.Allocator, device_tokens: u32) !void {
         const qsa = if (self.qsa) |*q| q else return;
         qsa.far_first = device_tokens / qsa.kpool;
@@ -985,10 +1148,11 @@ pub const State = struct {
         const slots = @min(wanted, Qsa.max_far_slots, qsa.max_blocks - qsa.far_first);
         if (slots == 0) return;
         const block_bytes = try kv_storage.Format.q8.bytes(qsa.kpool, qsa.kv_dim);
-        qsa.far_k = try guard.createBuffer(slots * block_bytes);
-        qsa.far_v = try guard.createBuffer(slots * block_bytes);
+        // Slot 0 stays empty: an entry holds its slot plus one.
+        qsa.far_k = try guard.createBuffer((@as(usize, slots) + 1) * block_bytes);
+        qsa.far_v = try guard.createBuffer((@as(usize, slots) + 1) * block_bytes);
         // The marks start, and each use leaves them, clear.
-        const zeros = try allocator.alloc(u32, 3 * @as(usize, qsa.farWords()) + 4 + slots);
+        const zeros = try allocator.alloc(u32, 3 * @as(usize, qsa.farWords()) + 2 + slots);
         defer allocator.free(zeros);
         @memset(zeros, 0);
         qsa.far_ws = try guard.createBuffer(zeros.len * @sizeOf(u32));
@@ -997,23 +1161,9 @@ pub const State = struct {
         log.info("QSA: prompt chunks stage up to {d} key blocks past {d} tokens in device memory", .{ slots, device_tokens });
     }
 
-    /// The most, and the sum over layers and chunks, of the blocks past the
-    /// split that prompt chunks attended to (ZINC_QSA_FAR_LOG). Waits for the
-    /// device.
-    pub fn farBlocks(self: *const State, ctx: ?*shim.CudaCtx) ?[2]u32 {
-        const qsa = if (self.qsa) |*q| q else return null;
-        if (qsa.far_slots == 0) return null;
-        const at = 3 * @as(usize, qsa.farWords()) + 2;
-        var out: [2]u32 = undefined;
-        var view = buffer.aliasBuffer(&qsa.far_ws, at * @sizeOf(u32), @sizeOf(@TypeOf(out))) catch return null;
-        defer buffer.freeBuffer(&view);
-        buffer.download(ctx, &view, std.mem.asBytes(&out));
-        return out;
-    }
-
-    /// Record the launches that copy the system-memory blocks the chunk's
-    /// `tiles` list to device slots and point the entries there.
-    fn farDispatch(self: *const State, cmd: *command.CudaCommand, k: *const CudaBuffer, v: *const CudaBuffer, tiles: u32) void {
+    /// Copy the blocks in system memory that the `tiles` tile lists name to
+    /// device slots, once each, and note the slots in the entries.
+    fn stageBlocks(self: *const State, cmd: *command.CudaCommand, k: *const CudaBuffer, v: *const CudaBuffer, tiles: u32) void {
         const qsa = &self.qsa.?;
         const push = QsaFarPush{ .stride = qsa.tile_stride, .first = qsa.far_first, .words = qsa.farWords(), .cap = qsa.far_slots };
         const size = @sizeOf(QsaFarPush);
@@ -1086,7 +1236,8 @@ pub const State = struct {
     /// blocks they complete, and, for tokens that select, score the blocks.
     /// Prefill marks the selected blocks of token t in `qsa.mask` row t; decode
     /// and verifies (`T` <= list_rows) also write each token's key list to
-    /// `qsa.list`.
+    /// `qsa.list`. With `keys_only` it stops after the pooled blocks, for a
+    /// pass that only fills the caches.
     /// @returns True when some token selects, so attention must honor the selection.
     /// Whether qsaDispatch runs a decode token's indexer prologue fused:
     /// one token past the indexer budget, with both projections BF16 (the
@@ -1097,8 +1248,72 @@ pub const State = struct {
             ql.k_proj.info.type_ == .bf16 and ql.q_proj.info.type_ == .bf16;
     }
 
-    pub fn qsaDispatch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, T: u32, base: u32, inv_freq: *const CudaBuffer, rope_dim: u32) bool {
-        return self.qsaRecord(fwd, cmd, L, x, T, base, inv_freq, rope_dim, null);
+    pub fn qsaDispatch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, T: u32, base: u32, inv_freq: *const CudaBuffer, rope_dim: u32, keys_only: bool) bool {
+        return self.qsaRecord(fwd, cmd, L, x, T, base, inv_freq, rope_dim, keys_only, null);
+    }
+
+    /// qsaDispatch for a decode token or a short verify, recorded before the
+    /// Q, K and V projections of the same `x` and launched beside them
+    /// (kernels.cu's qwen4_qsa_early_*). Each launch waits for the blocks of
+    /// the one before it, the first for the mixer launch that wrote `x` if
+    /// that counts its blocks done (chainLiveNext) and else in order; the
+    /// record left in chain_live lets the projections start beside them all
+    /// (multi4Dispatch, multi4BtokDispatch). The attention's next launch in
+    /// order waits for everything. The words are those of qsaDispatch's
+    /// launches, but for `qsa.mask`, which these do not write: at so few rows
+    /// attention reads the key lists only.
+    /// @returns What qsaDispatch would, or null, recording nothing, for a
+    /// token count, position or shapes these kernels do not take.
+    pub fn qsaDispatchEarly(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, T: u32, base: u32, inv_freq: *const CudaBuffer, rope_dim: u32, keys_only: bool) ?bool {
+        if (comptime !is_rocm) return null;
+        const qsa = if (self.qsa) |*q| q else return null;
+        const ql = if (qsa.layers[L]) |*l| l else return null;
+        if (!fwd.earlyIndexer(T) or T > qsa_early_rows or T > qsa.cap or T > qsa.score_rows or qsa.cand.handle == null or L >= qsa_cand_layers) return null;
+        if (self.n != 2048 or qsa.dim != 128 or qsa.heads > 4 or ql.k_proj.info.type_ != .bf16 or ql.q_proj.info.type_ != .bf16) return null;
+        const block = [3]u32{ 256, 1, 1 };
+        const first = qsa.firstSparse();
+        const selects = !keys_only and base + T > first;
+        const heads: u32 = if (selects) qsa.heads else 0;
+        const chain = &fwd.chain_buf;
+
+        const live: ?u32 = fwd.chainLiveNext(x);
+        const x_target = live orelse fwd.chain_total;
+        const pp = QsaEarlyProjPush{ .rows_k = qsa.dim, .rows_q = heads * qsa.dim, .T = T, .target = x_target };
+        const proj_blocks = (pp.rows_k + pp.rows_q) / 4;
+        const proj_bufs = [_]*const CudaBuffer{ &ql.k_proj.gpu_buffer, &ql.q_proj.gpu_buffer, x, &qsa.k, &qsa.q, chain };
+        if (live != null) {
+            cmd.dispatchUnordered(&self.pipes.qsa_early_proj, .{ proj_blocks, 1, 1 }, block, &proj_bufs, &pp, @sizeOf(QsaEarlyProjPush), 0);
+        } else {
+            cmd.dispatch(&self.pipes.qsa_early_proj, .{ proj_blocks, 1, 1 }, block, &proj_bufs, &pp, @sizeOf(QsaEarlyProjPush), 0);
+        }
+
+        const g0 = base / qsa.kpool;
+        const np = QsaEarlyNormPush{
+            .key = .{ .dim = qsa.dim, .base = base, .T = T, .g0 = g0, .kpool = qsa.kpool, .rope_half = @min(rope_dim, qsa.dim) / 2, .eps = self.eps, .ring = qsa.ring },
+            .heads = heads,
+            .target = fwd.chainTarget(proj_blocks),
+        };
+        const norm_blocks = (heads + 1) * T + (base + T) / qsa.kpool - g0;
+        cmd.dispatchUnordered(&self.pipes.qsa_early_norm, .{ norm_blocks, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ &qsa.q, &ql.q_norm.gpu_buffer, inv_freq, &qsa.k, &ql.raw, &ql.pooled, &ql.k_norm.gpu_buffer, chain }, &np, @sizeOf(QsaEarlyNormPush), 0);
+        const done = fwd.chainTarget(norm_blocks);
+
+        if (selects) {
+            const t0: u32 = if (base >= first) 0 else first - base;
+            const rows = T - t0;
+            const blocks = (base + T) / qsa.kpool;
+            const groups = @min(ceilDiv(blocks, 256), qsa_early_score_groups);
+            const sp = QsaEarlyScorePush{
+                .p = .{ .t0 = t0, .base = base, .heads = qsa.heads, .stride = qsa.max_blocks, .kpool = qsa.kpool, .n_top = qsa.n_top, .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(qsa.dim))), .rows = rows },
+                .target = done,
+                .words = if (blocks > qsa_pick_max) qsa.words else 0,
+                .layer = L,
+            };
+            cmd.dispatchUnordered(&self.pipes.qsa_early_score, .{ groups, 1, 1 }, block, &.{ &qsa.q, &ql.pooled, &qsa.scores, &qsa.cand, chain }, &sp, @sizeOf(QsaEarlyScorePush), 0);
+            const ep = QsaEarlyPickPush{ .p = selectPush(qsa, t0, base, T), .target = fwd.chainTarget(groups), .layer = L };
+            cmd.dispatchUnordered(&self.pipes.qsa_early_pick, .{ rows, 1, 1 }, block, &.{ &qsa.scores, &qsa.cand, &qsa.list, chain }, &ep, @sizeOf(QsaEarlyPickPush), 0);
+        }
+        fwd.chain_live = .{ .cmd = @ptrCast(cmd.handle), .count = cmd.dispatch_count, .out = x, .seq = command.dispatch_seq, .target = x_target };
+        return selects;
     }
 
     /// Whether decode runs the selection of the token at `pos` of layer `L`
@@ -1115,7 +1330,7 @@ pub const State = struct {
     /// selects nothing, or splits its selection, gets everything here.
     pub fn qsaDispatchScores(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, pos: u32, inv_freq: *const CudaBuffer, rope_dim: u32) struct { qsa: bool, deferred: bool } {
         var deferred = false;
-        const qsa = self.qsaRecord(fwd, cmd, L, x, 1, pos, inv_freq, rope_dim, &deferred);
+        const qsa = self.qsaRecord(fwd, cmd, L, x, 1, pos, inv_freq, rope_dim, false, &deferred);
         return .{ .qsa = qsa, .deferred = deferred };
     }
 
@@ -1136,7 +1351,7 @@ pub const State = struct {
 
     /// qsaDispatch; with `deferred`, a single token whose selection takes one
     /// workgroup gets none (qkvSelectDispatch runs it), and `deferred` is set.
-    fn qsaRecord(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, T: u32, base: u32, inv_freq: *const CudaBuffer, rope_dim: u32, deferred: ?*bool) bool {
+    fn qsaRecord(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, T: u32, base: u32, inv_freq: *const CudaBuffer, rope_dim: u32, keys_only: bool, deferred: ?*bool) bool {
         const qsa = if (self.qsa) |*q| q else return false;
         const ql = if (qsa.layers[L]) |*l| l else return false;
         std.debug.assert(T <= qsa.cap);
@@ -1145,7 +1360,7 @@ pub const State = struct {
         const qp = QsaQPush{ .dim = qsa.dim, .base = base, .rope_half = rope_half, .eps = self.eps };
         const completed = (base + T) / qsa.kpool - kp.g0;
         const first = qsa.firstSparse();
-        if (self.fusedPrologue(ql, T, base)) {
+        if (!keys_only and self.fusedPrologue(ql, T, base)) {
             // Decode past the budget: the K and Q projections in one launch
             // (each matrix's dmmv_bf16 rows, as projDispatch launches them
             // for one token), then the key's store beside the query heads'
@@ -1161,7 +1376,7 @@ pub const State = struct {
             cmd.dispatch(&self.pipes.qsa_store, .{ T, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ &qsa.k, &ql.raw }, &kp, @sizeOf(QsaKeyPush), 0);
             if (completed > 0)
                 cmd.dispatch(&self.pipes.qsa_pool, .{ completed, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ &ql.raw, &ql.pooled, &ql.k_norm.gpu_buffer, inv_freq }, &kp, @sizeOf(QsaKeyPush), 0);
-            if (base + T <= first) return false;
+            if (keys_only or base + T <= first) return false;
             fwd.projDispatch(cmd, ql.q_proj, x, &qsa.q, qsa.heads * qsa.dim, self.n, T);
             cmd.dispatch(&self.pipes.qsa_q, .{ qsa.heads, T, 1 }, .{ qsa.dim, 1, 1 }, &.{ &qsa.q, &ql.q_norm.gpu_buffer, inv_freq }, &qp, @sizeOf(QsaQPush), 0);
         }
@@ -1172,6 +1387,26 @@ pub const State = struct {
             while (t0 < end) : (t0 += top_rows) self.topDispatch(cmd, ql, t0, @min(top_rows, end - t0), base, scale);
             t0 = end;
         }
+        // A prompt chunk scores for as many tokens at once as the buffer holds
+        // when a token's row ends with the chunk's last block instead of the
+        // context's. The same tokens as below take the WMMA kernel (topRows),
+        // and what it computes for a token does not depend on its neighbours.
+        // ZINC_QSA_SCORE_ROUNDS=0 keeps score_rows tokens a round.
+        if (is_rocm and T > Qsa.list_rows and envOn("ZINC_QSA_SCORE_WMMA") and envOn("ZINC_QSA_SCORE_ROUNDS")) {
+            const stride = std.mem.alignForward(u32, @max((base + T) / qsa.kpool, 1), 64);
+            const end = t0 + topRows(T - t0, qsa.score_rows);
+            const round = scoreRound(qsa.scores.size / f4, stride, end - t0);
+            if (round > qsa.score_rows) {
+                while (t0 < end) : (t0 += round) {
+                    const rows = @min(round, end - t0);
+                    self.scoreWmmaDispatch(cmd, ql, t0, rows, base, stride, scale);
+                    var sel = selectPush(qsa, t0, base, T);
+                    sel.stride = stride;
+                    cmd.dispatch(&self.pipes.qsa_select, .{ rows, 1, 1 }, .{ 256, 1, 1 }, &.{ &qsa.scores, &qsa.mask, &qsa.list }, &sel, @sizeOf(QsaSelectPush), 0);
+                }
+                t0 = end;
+            }
+        }
         while (t0 < T) : (t0 += qsa.score_rows) {
             const rows = @min(qsa.score_rows, T - t0);
             const blocks = (base + t0 + rows) / qsa.kpool;
@@ -1181,11 +1416,7 @@ pub const State = struct {
             // per-token kernel's, bit for bit.
             const lanes_groups = if (is_rocm and rows < 16) qsaLanesGroups(rows, blocks) else null;
             if (is_rocm and rows >= 16 and envOn("ZINC_QSA_SCORE_WMMA")) {
-                const sp = QsaScoreWmmaPush{ .t0 = t0, .base = base, .heads = qsa.heads, .stride = qsa.max_blocks, .kpool = qsa.kpool, .n_top = qsa.n_top, .scale = scale, .rows = rows };
-                // _k8: each workgroup stages its 16 tokens' queries once for
-                // 1,024 key blocks instead of 128; the scores are the same.
-                const k8 = envOn("ZINC_QSA_SCORE_K8");
-                cmd.dispatch(if (k8) &self.pipes.qsa_score_wmma_k8 else &self.pipes.qsa_score_wmma, .{ ceilDiv(blocks, if (k8) 1024 else 128), ceilDiv(rows, 16), 1 }, .{ 256, 1, 1 }, &.{ &qsa.q, &ql.pooled, &qsa.scores }, &sp, @sizeOf(QsaScoreWmmaPush), 0);
+                self.scoreWmmaDispatch(cmd, ql, t0, rows, base, qsa.max_blocks, scale);
             } else if (lanes_groups != null and envOn("ZINC_QSA_SCORE_LANES")) {
                 const sp = QsaScoreLanesPush{ .t0 = t0, .base = base, .heads = qsa.heads, .stride = qsa.max_blocks, .kpool = qsa.kpool, .n_top = qsa.n_top, .scale = scale, .rows = rows };
                 cmd.dispatch(&self.pipes.qsa_score_lanes, .{ ceilDiv(blocks, 256), lanes_groups.?, 1 }, .{ 256, 1, 1 }, &.{ &qsa.q, &ql.pooled, &qsa.scores }, &sp, @sizeOf(QsaScoreLanesPush), 0);
@@ -1208,6 +1439,18 @@ pub const State = struct {
             cmd.dispatch(&self.pipes.qsa_select, .{ rows, 1, 1 }, .{ 256, 1, 1 }, &.{ &qsa.scores, &qsa.mask, &qsa.list }, &sel, @sizeOf(QsaSelectPush), 0);
         }
         return true;
+    }
+
+    /// Scores of every block the chunk tokens t0 .. t0 + rows - 1 of `ql`
+    /// see, in rows of `stride`, 16 tokens a WMMA tile.
+    fn scoreWmmaDispatch(self: *const State, cmd: *command.CudaCommand, ql: *const QsaLayer, t0: u32, rows: u32, base: u32, stride: u32, scale: f32) void {
+        const qsa = &self.qsa.?;
+        const blocks = (base + t0 + rows) / qsa.kpool;
+        const sp = QsaScoreWmmaPush{ .t0 = t0, .base = base, .heads = qsa.heads, .stride = stride, .kpool = qsa.kpool, .n_top = qsa.n_top, .scale = scale, .rows = rows };
+        // _k8: each workgroup stages its 16 tokens' queries once for 1,024
+        // key blocks instead of 128; the scores are the same.
+        const k8 = envOn("ZINC_QSA_SCORE_K8");
+        cmd.dispatch(if (k8) &self.pipes.qsa_score_wmma_k8 else &self.pipes.qsa_score_wmma, .{ ceilDiv(blocks, if (k8) 1024 else 128), ceilDiv(rows, 16), 1 }, .{ 256, 1, 1 }, &.{ &qsa.q, &ql.pooled, &qsa.scores }, &sp, @sizeOf(QsaScoreWmmaPush), 0);
     }
 
     /// Select blocks for the chunk tokens t0 .. t0 + rows - 1 of `ql` into
@@ -1259,6 +1502,13 @@ pub const State = struct {
         const qsa = if (self.qsa) |*q| q else return false;
         if (qsa.layers[L] == null or pos + 1 <= qsa.firstSparse()) return false;
         return qsa.splitSlices(1, (pos + 1) / qsa.kpool) == null;
+    }
+
+    /// Whether the indexer selects keys for a token at `pos` (in the layers
+    /// that have one).
+    pub fn qsaSelects(self: *const State, pos: u32) bool {
+        const qsa = if (self.qsa) |*q| q else return false;
+        return pos + 1 > qsa.firstSparse();
     }
 
     /// Whether layer `L` has QSA's indexer (its decode token stores a key).
@@ -1375,37 +1625,81 @@ pub const State = struct {
     /// Returns false, recording nothing, when the kernel's shape limits are not
     /// met or ZINC_QSA_SPARSE_ATTN=0.
     pub fn sparseAttention(self: *const State, cmd: *command.CudaCommand, q: *const CudaBuffer, k: *const CudaBuffer, v: *const CudaBuffer, sinks: *const CudaBuffer, out: *const CudaBuffer, shape: AttnShape, T: u32, base: u32, masked: bool) bool {
-        const qsa = if (self.qsa) |*s| s else return false;
-        if (!sparseAttentionFits(qsa) or qsa.cap < T or qsa.tile_list.handle == null) return false;
-        if (shape.head_dim != 256 or shape.n_kv_head == 0 or shape.n_head != 8 * shape.n_kv_head) return false;
-        // Attention (and staging) read whole blocks, which must lie inside the cache.
-        if ((!qsa.direct and qsa.stage_k.handle == null) or qsa.kv_dim != shape.n_kv_head * shape.head_dim or base + T > qsa.max_blocks * qsa.kpool) return false;
-        // Without a selection a tile lists every block.
-        if (!masked and ceilDiv(base + T, qsa.kpool) > qsa.tile_stride) return false;
-        const tiles = ceilDiv(T, 16);
+        if (!self.sparseTakes(shape, T, base, masked)) return false;
+        const qsa = &self.qsa.?;
         if (!qsa.direct) {
             const sp = QsaStagePush{ .blocks = ceilDiv(base + T, qsa.kpool), .kv_heads = shape.n_kv_head };
             cmd.dispatch(&self.pipes.qsa_stage_kv, .{ ceilDiv(sp.blocks * sp.kv_heads * 128, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ k, v, &qsa.stage_k, &qsa.stage_v }, &sp, @sizeOf(QsaStagePush), 0);
         }
-        const lp = QsaTileListPush{ .T = T, .base = base, .kpool = qsa.kpool, .n_top = qsa.n_top, .words = qsa.words, .stride = qsa.tile_stride, .use_mask = @intFromBool(masked) };
-        // The order matters only where a selection makes the tokens' blocks differ.
-        const own = self.qsa_own_order and self.qsa_attn == .skip and masked and (base + T) / qsa.kpool > qsa.n_top;
-        const list_pipe = if (own) &self.pipes.qsa_tile_list_quarters else if (self.qsa_tile_words) &self.pipes.qsa_tile_list_words else &self.pipes.qsa_tile_list;
-        cmd.dispatch(list_pipe, .{ tiles, 1, 1 }, .{ 256, 1, 1 }, &.{ &qsa.mask, &qsa.tile_list, &qsa.tile_count }, &lp, @sizeOf(QsaTileListPush), 0);
-        const ap = QsaAttnPush{ .T = T, .base = base, .heads = shape.n_head, .kv_heads = shape.n_kv_head, .stride = qsa.tile_stride, .scale = shape.scale_bits, .sink = shape.sink_offset };
-        if (qsa.far_slots > 0 and self.qsa_attn == .skip and ceilDiv(base + T, qsa.kpool) > qsa.far_first) {
-            self.farDispatch(cmd, k, v, tiles);
-            cmd.dispatch(&self.pipes.qsa_attention_far, .{ tiles, shape.n_kv_head, 1 }, .{ 256, 1, 1 }, &.{ q, k, v, &qsa.far_k, &qsa.far_v, &qsa.tile_list, &qsa.tile_count, sinks, out }, &ap, @sizeOf(QsaAttnPush), 0);
-            return true;
-        }
+        self.tileLists(cmd, T, base, masked, false);
+        const ap = attnPush(qsa, shape, T, base);
         const kv: [2]*const CudaBuffer = if (qsa.direct) .{ k, v } else .{ &qsa.stage_k, &qsa.stage_v };
         const attn_pipe = switch (self.qsa_attn) {
             .plain => &self.pipes.qsa_attention,
             .pipe => &self.pipes.qsa_attention_pipe,
             .skip => &self.pipes.qsa_attention_skip,
         };
-        cmd.dispatch(attn_pipe, .{ tiles, shape.n_kv_head, 1 }, .{ 256, 1, 1 }, &.{ q, kv[0], kv[1], &qsa.tile_list, &qsa.tile_count, sinks, out }, &ap, @sizeOf(QsaAttnPush), 0);
+        cmd.dispatch(attn_pipe, .{ ceilDiv(T, 16), shape.n_kv_head, 1 }, .{ 256, 1, 1 }, &.{ q, kv[0], kv[1], &qsa.tile_list, &qsa.tile_count, sinks, out }, &ap, @sizeOf(QsaAttnPush), 0);
         return true;
+    }
+
+    /// Whether the sparse attention serves `T` tokens at `base`: its kernels'
+    /// shapes, and lists and staging that hold them.
+    fn sparseTakes(self: *const State, shape: AttnShape, T: u32, base: u32, masked: bool) bool {
+        const qsa = if (self.qsa) |*s| s else return false;
+        if (!sparseAttentionFits(qsa) or qsa.cap < T or qsa.tile_list.handle == null) return false;
+        if (shape.head_dim != 256 or shape.n_kv_head == 0 or shape.n_head != 8 * shape.n_kv_head) return false;
+        // Without a selection a tile lists every block.
+        if (!masked and ceilDiv(base + T, qsa.kpool) > qsa.tile_stride) return false;
+        // Attention (and staging) read whole blocks, which must lie inside the cache.
+        return (qsa.direct or qsa.stage_k.handle != null) and qsa.kv_dim == shape.n_kv_head * shape.head_dim and base + T <= qsa.max_blocks * qsa.kpool;
+    }
+
+    fn attnPush(qsa: *const Qsa, shape: AttnShape, T: u32, base: u32) QsaAttnPush {
+        return .{ .T = T, .base = base, .heads = shape.n_head, .kv_heads = shape.n_kv_head, .stride = qsa.tile_stride, .scale = shape.scale_bits, .sink = shape.sink_offset };
+    }
+
+    /// The sparse attention's list of blocks for each 16 tokens. With `beside`
+    /// it may run beside the launch before it, which must not write the
+    /// selection.
+    fn tileLists(self: *const State, cmd: *command.CudaCommand, T: u32, base: u32, masked: bool, beside: bool) void {
+        const qsa = &self.qsa.?;
+        const lp = QsaTileListPush{ .T = T, .base = base, .kpool = qsa.kpool, .n_top = qsa.n_top, .words = qsa.words, .stride = qsa.tile_stride, .use_mask = @intFromBool(masked) };
+        // The order matters only where a selection makes the tokens' blocks differ.
+        const own = self.qsa_own_order and self.qsa_attn == .skip and masked and (base + T) / qsa.kpool > qsa.n_top;
+        const list_pipe = if (own) &self.pipes.qsa_tile_list_quarters else if (self.qsa_tile_words) &self.pipes.qsa_tile_list_words else &self.pipes.qsa_tile_list;
+        const bufs = [_]*const CudaBuffer{ &qsa.mask, &qsa.tile_list, &qsa.tile_count };
+        if (comptime is_rocm) {
+            if (beside) return cmd.dispatchUnordered(list_pipe, .{ ceilDiv(T, 16), 1, 1 }, .{ 256, 1, 1 }, &bufs, &lp, @sizeOf(QsaTileListPush), 0);
+        }
+        cmd.dispatch(list_pipe, .{ ceilDiv(T, 16), 1, 1 }, .{ 256, 1, 1 }, &bufs, &lp, @sizeOf(QsaTileListPush), 0);
+    }
+
+    /// Whether sparseAttentionFused serves `T` prompt tokens at `base` over a
+    /// Q8 cache: where sparseAttention would run its default kernel, at the
+    /// only shape qwen4_qsa_attention_fused_q8kv is written for.
+    /// ZINC_QSA_ATTN_FUSED=0 keeps the separate launches.
+    pub fn fusedAttentionTakes(self: *const State, shape: AttnShape, rope_dim: u32, T: u32, base: u32, masked: bool) bool {
+        return envOn("ZINC_QSA_ATTN_FUSED") and self.qsa_attn == .skip and T >= 16 and self.sparseTakes(shape, T, base, masked) and self.qsa.?.direct and
+            shape.n_head == 16 and shape.n_kv_head == 2 and rope_dim == 64 and shape.scale_bits == 0;
+    }
+
+    /// sparseAttention together with the launches around it, bit for bit: the
+    /// queries' and keys' norm and rotation, the Q8 cache's K and V, the
+    /// attention, its gate and the F16 rounding of what the out projection
+    /// reads. Only where fusedAttentionTakes.
+    pub fn sparseAttentionFused(self: *const State, cmd: *command.CudaCommand, bufs: FusedAttnBufs, eps: f32, shape: AttnShape, T: u32, base: u32, masked: bool) void {
+        const qsa = &self.qsa.?;
+        const fp = AttnFrontKvPush{ .eps = eps, .position = base };
+        cmd.dispatch(&self.pipes.attn_front_kv_q8, .{ 2 * shape.n_kv_head, T, 1 }, .{ 256, 1, 1 }, &.{ bufs.k, bufs.v, bufs.k_norm, bufs.inv_freq, bufs.turn, bufs.cache_k, bufs.cache_v }, &fp, @sizeOf(AttnFrontKvPush), 0);
+        self.tileLists(cmd, T, base, masked, true);
+        const ap = QsaAttnFusedPush{ .a = attnPush(qsa, shape, T, base), .eps = eps };
+        const grid = [3]u32{ shape.n_kv_head, ceilDiv(T, 16), 1 };
+        if (qsa.far_slots > 0 and ceilDiv(base + T, qsa.kpool) > qsa.far_first) {
+            self.stageBlocks(cmd, bufs.cache_k, bufs.cache_v, grid[1]);
+            return cmd.dispatch(&self.pipes.qsa_attention_far, grid, .{ 256, 1, 1 }, &.{ bufs.q_gate, bufs.q_norm, bufs.turn, bufs.cache_k, bufs.cache_v, &qsa.far_k, &qsa.far_v, &qsa.tile_list, &qsa.tile_count, bufs.sinks, bufs.out }, &ap, @sizeOf(QsaAttnFusedPush), 0);
+        }
+        cmd.dispatch(&self.pipes.qsa_attention_fused, grid, .{ 256, 1, 1 }, &.{ bufs.q_gate, bufs.q_norm, bufs.turn, bufs.cache_k, bufs.cache_v, &qsa.tile_list, &qsa.tile_count, bufs.sinks, bufs.out }, &ap, @sizeOf(QsaAttnFusedPush), 0);
     }
 
     /// Release what `init` allocated once the init guard has committed.
@@ -1424,12 +1718,17 @@ pub const State = struct {
             buffer.freeBuffer(&qsa.top_ws);
             buffer.freeBuffer(&qsa.stage_k);
             buffer.freeBuffer(&qsa.stage_v);
+            buffer.freeBuffer(&qsa.far_k);
+            buffer.freeBuffer(&qsa.far_v);
+            buffer.freeBuffer(&qsa.far_ws);
             buffer.freeBuffer(&qsa.list);
+            buffer.freeBuffer(&qsa.cand);
             buffer.freeBuffer(&qsa.ws);
             allocator.free(qsa.layers);
         }
         self.one.destroy();
         if (self.batch) |*sc| sc.destroy();
+        buffer.freeBuffer(&self.mixer_sync);
         buffer.freeBuffer(&self.wide);
         allocator.free(self.mixers);
         if (self.ple) |*p| {
@@ -1519,9 +1818,12 @@ pub const State = struct {
     /// inputs to `out`. Layer mixers also clear `acc`, where the block then
     /// accumulates its output.
     pub fn mixDispatch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, sc: *Scratch, T: u32, L: u32, mixer: Mixer, out: *const CudaBuffer, acc: *const CudaBuffer) void {
+        // Whichever launches below write the streams, the next mixer finds
+        // them written at this count (rowsMixer).
+        defer fwd.chain_streams = fwd.chain_total;
         // A combine left for this mixer runs in its launch below; one left
         // for another mixer (not expected) is recorded first.
-        const pending: ?PendingCombine = if (sc.pending) |p| if (p.T == T and p.next.L == L and p.next.mixer == mixer) p else blk: {
+        var pending: ?PendingCombine = if (sc.pending) |p| if (p.T == T and p.next.L == L and p.next.mixer == mixer) p else blk: {
             self.flushCombine(cmd, sc);
             break :blk null;
         } else null;
@@ -1569,6 +1871,17 @@ pub const State = struct {
         const act_off: u32 = if (x16_mode != 0) 2 * T * self.n else 0;
         fwd.act16_pre = null;
         fwd.act_q8_pre = 0;
+        if (pending) |p| if (T >= mixer_launch_min) {
+            if (self.mixerLaunch(fwd, cmd, sc, p, tensors, L, mixer, x16_mode, out, acc)) {
+                fwd.splitk_scratch = null;
+                fwd.act16_ready = false;
+                return;
+            }
+            // The four launches then: the combine and norm is the first.
+            sc.pending = p;
+            self.flushCombine(cmd, sc);
+            pending = null;
+        };
         const fused = if (T == 1) self.fusedDownUp(fwd, cmd, sc, pending, tensors, stride, mixer, out, acc, &sc.xn, &sc.lo) else if (pending) |p| self.fusedNormDownUpTok(fwd, cmd, sc, p, tensors, stride, mixer, out, acc) else false;
         if (fused) {
             fwd.splitk_defer = false;
@@ -1738,6 +2051,10 @@ pub const State = struct {
             self.flushCombine(cmd, sc);
             return false;
         }
+        if (fwd.rowsKernels(T) and self.mixerFitsRegisters() and tensors.up.info.type_ == tensors.down.info.type_) {
+            self.rowsMixer(fwd, cmd, sc, p, tensors, stride, mixer, out, acc);
+            return true;
+        }
         const hn = self.layout.hc * self.n;
         const q8 = tensors.down.info.type_ == .q8_0;
         // _rr: BF16 down weights, hc_rr_rows a block.
@@ -1778,6 +2095,42 @@ pub const State = struct {
         return true;
     }
 
+    /// fusedNormDownUpTok's launch as qwen4_rows.cu and qwen4_wide_rows.cu have
+    /// it: every block is resident at once and reads its weights before it
+    /// waits. It goes early whenever the launch that wrote the block output
+    /// counts itself done. It leaves out the norm's F16 copy: only this mixer
+    /// could read that.
+    fn rowsMixer(self: *const State, fwd: anytype, cmd: *command.CudaCommand, sc: *Scratch, p: PendingCombine, tensors: MixerTensors, stride: u32, mixer: Mixer, out: *const CudaBuffer, acc: *const CudaBuffer) void {
+        const at = fwd.rowsTarget(p.hidden);
+        // From five rows the down projection's blocks have the combines too, and
+        // the inject values count apart (ForwardCuda.chainInject).
+        const wide = p.T >= rows_wide_min;
+        const norm_blocks = if (wide) rows_down_blocks else 4 * p.T;
+        const grid = (if (wide) 0 else norm_blocks) + rows_down_blocks + rows_up_blocks;
+        // A layer's FFN mixer starts beside its token mixer, whose blocks may
+        // not all have drawn their tickets yet: the two count in different words.
+        const own_tickets = mixer == .attn;
+        const wide_flags = p.T << 8 | @as(u32, @intFromBool(fwd.rows_spread)) << 16;
+        const push = RowsMixerPush{
+            .p = .{
+                .c = p.push,
+                .d = .{ .M = stride, .K = self.layout.hc * self.n },
+                .u = .{ .n = self.n, .hc = 4, .rank = 256, .stride = stride, .wtype = @intFromBool(tensors.up.info.type_ == .bf16) },
+                .p_blocks = rows_down_blocks,
+                .ticket_base = if (wide) fwd.chainInject() else if (own_tickets) fwd.chainTicketsEarly(grid) else fwd.chainTickets(grid),
+                .norm_target = fwd.chainTarget(norm_blocks),
+                .done_target = fwd.chainTarget(rows_down_blocks),
+                .signal = @as(u32, if (own_tickets) 3 else 1) | if (wide) wide_flags else 0,
+            },
+            .x_target = at.target,
+            .streams_target = if (at.early) fwd.chain_streams else at.target,
+        };
+        const pipes = if (tensors.down.info.type_ == .q8_0) &self.pipes.rows_mixer_q8 else &self.pipes.rows_mixer_bf16;
+        fwd.rowsDispatch(cmd, rowsPipe(pipes, p.T), grid, &.{ &sc.res, p.hidden, &sc.lo, &tensors.norm.gpu_buffer, &sc.xn, &tensors.down.gpu_buffer, &tensors.up.gpu_buffer, out, acc, &fwd.chain_buf }, &push, @sizeOf(RowsMixerPush), at.early);
+        // The up mix, and up to four rows the block that wrote the inject values.
+        self.liveUpMix(fwd, cmd, out, if (wide) rows_up_blocks else rows_up_blocks + 1);
+    }
+
     /// Whether a mixer of `T` = 2..8 rows takes the B-token kernels
     /// fusedNormDownUpTok mirrors: ROCm, not under capture, the up mix
     /// as qwen4_hc_up_mix_tok<T>_tr (hc 4, rank 256, Q8_0 or BF16 up
@@ -1797,12 +2150,17 @@ pub const State = struct {
         };
     }
 
-    /// Whether a fusible mixer launch runs resident (hc_res): its kernels
-    /// hold a thread's weights in registers sized for Qwen4 35B-A3B's mixers,
-    /// n = 2048 with K = hc * n = 8192 (hc 4 and rank 256 the fusible checks
-    /// already require).
+    /// Whether a fusible mixer launch runs resident (hc_res).
     fn resFits(self: *const State) bool {
-        return self.hc_res and self.n == 2048 and self.layout.hc * self.n == 8192;
+        return self.hc_res and self.mixerFitsRegisters();
+    }
+
+    /// Whether a fusible mixer has the size of Qwen4 35B-A3B's, for which the
+    /// kernels that hold a thread's weights in registers are made: n = 2048
+    /// with K = hc * n = 8192 (hc 4 and rank 256 the fusible checks already
+    /// require).
+    fn mixerFitsRegisters(self: *const State) bool {
+        return self.n == 2048 and self.layout.hc * self.n == 8192;
     }
 
     /// Whether a one-token mixer's down projection and up mix can run as one
@@ -1819,6 +2177,208 @@ pub const State = struct {
             .bf16 => true,
             else => false,
         };
+    }
+
+    /// Whether a block of a prompt mixer's launch gave up waiting for the ones
+    /// before it (a bug: they run already when it starts) and went on.
+    pub fn mixerGaveUp(self: *const State, ctx: ?*shim.CudaCtx) bool {
+        if (self.mixer_sync.handle == null) return false;
+        var words: [2]u32 = @splat(0);
+        buffer.download(ctx, &self.mixer_sync, std.mem.asBytes(&words));
+        return words[1] != 0;
+    }
+
+    /// HcMixerPush.k_shift for a chunk of `T` tokens, 0 for four launches.
+    fn mixerShift(self: *const State, T: u32) u32 {
+        return if (T >= mixer_launch_min and T <= mixer_launch_max) self.mixer_shift[ceilDiv(T, mixer_class)] else 0;
+    }
+
+    /// Whether a chunk of `T` tokens leaves a block's combine to the next
+    /// mixer's launch (mixerLaunch): settings and shapes, never free VRAM.
+    /// Only on the batch scratch, whose next recording is that mixer's
+    /// (the prefill layer loop; see combineDispatch).
+    fn mixerLaunchOn(self: *const State, fwd: anytype, sc: *const Scratch, T: u32, tensors: MixerTensors, stride: u32) bool {
+        if (self.mixerShift(T) == 0 or self.batch == null or @intFromPtr(sc) != @intFromPtr(&self.batch.?)) return false;
+        const hn = self.layout.hc * self.n;
+        return envOn("ZINC_HC_MIXER") and fwd.hgemmParts() == mixer_parts and mixerPartBytes(T) <= sc.gate.size and
+            fwd.f16WeightPairFits(tensors.down, stride, hn, tensors.up, hn, self.layout.hc_rank);
+    }
+
+    /// The combine and norm that combineDispatch left pending, this mixer's
+    /// down projection, its low-rank activation and its up mix over a prompt
+    /// chunk in one launch (qwen4_hc_mixer, ZINC_HC_MIXER): groups of 32
+    /// tokens go through all of it while they are in the cache. The same words
+    /// as the four launches, except that the normalized F16 rows and the
+    /// low-rank values, which nothing reads after the mixer, stay on the
+    /// chip. The partial sums go into `gate`, free until the next mixer.
+    /// Returns false, with nothing but weight conversions recorded, when the
+    /// weights' copies cannot be had.
+    fn mixerLaunch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, sc: *Scratch, p: PendingCombine, tensors: MixerTensors, L: u32, mixer: Mixer, x16_mode: u32, out: *const CudaBuffer, acc: *const CudaBuffer) bool {
+        const T = p.T;
+        const hn = self.layout.hc * self.n;
+        const act16 = p.half orelse return false;
+        var w = fwd.f16WeightPair(cmd, tensors.down, p.push.stride, hn, tensors.up, hn, self.layout.hc_rank) orelse return false;
+        defer w.deinit();
+        const skip_acc = fwd.accSkippable(acc, mixer == .ffn, L, T); // see mixDispatch
+        const push = HcMixerPush{ .n = self.n, .T = T, .rank = self.layout.hc_rank, .stride = p.push.stride, .eps = self.eps, .lag = mixerLag(T), .k_shift = self.mixerShift(T), .x16_mode = x16_mode, .x16_lo = T * self.n, .acc_zero = @intFromBool(!skip_acc) };
+        const q8: ?*const CudaBuffer = if (mixer == .ffn and envOn("ZINC_QWEN4_UP_MIX_Q8")) fwd.q8Activations() else null;
+        cmd.dispatch(if (q8 != null) &self.pipes.hc_mixer_q8 else &self.pipes.hc_mixer, mixerGrid(T), .{ 1024, 1, 1 }, &.{ &sc.res, p.hidden, &sc.lo, &tensors.norm.gpu_buffer, &w.a, &w.b, &sc.rinv, &sc.gate, &self.mixer_sync, out, acc, act16, q8 orelse act16 }, &push, @sizeOf(HcMixerPush), 0);
+        if (skip_acc) fwd.hidden_unzeroed = true;
+        if (q8 != null) fwd.act_q8_pre = @intFromPtr(out.handle);
+        if (x16_mode != 0) fwd.act16_pre = .{ .src = @intFromPtr(out.handle), .n = T * self.n, .split = x16_mode == 2 };
+        return true;
+    }
+
+    /// Fill in mixer_shift: the chunk lengths for which one launch gives the
+    /// same words here as the four it replaces. Its down projection adds up
+    /// in hipBLASLt's order, which is hipBLASLt's own business: it depends on
+    /// the length, and another version or card may do it differently. A length
+    /// whose order is not one of the kernel's three keeps the four launches,
+    /// and so do all of them after an error, with a log line. ZINC_HC_MIXER=0
+    /// keeps them without a check.
+    pub fn checkMixerLaunch(self: *State, fwd: anytype) void {
+        if (comptime !is_rocm) return;
+        if (!envOn("ZINC_HC_MIXER") or !self.fused_combine or !hcUpMixWmmaOn() or
+            self.layout.hc != 4 or self.n != 2048 or self.layout.hc_rank != 256) return;
+        for ([_]*const LoadedTensor{ self.mixers[0].down, self.mixers[0].up }) |w| if (w.info.type_ != .q8_0 and w.info.type_ != .bf16) return;
+        self.findMixerShifts(fwd) catch |err| {
+            self.mixer_shift = @splat(0);
+            log.warn("prompt mixers: four launches each (the check of the single one failed: {s})", .{@errorName(err)});
+        };
+    }
+
+    /// checkMixerLaunch's work, on the first layer's token mixer and
+    /// pseudo-random streams: the partial sums for the longest and shortest
+    /// length of every entry, then whole mixers. Frees everything it
+    /// allocates but mixer_sync.
+    fn findMixerShifts(self: *State, fwd: anytype) !void {
+        const t0 = host_io.milliTimestamp();
+        const ctx = fwd.ctx;
+        const n = self.n;
+        const hc = self.layout.hc;
+        const hn = hc * n;
+        const rank = self.layout.hc_rank;
+        const stride = rank + hc;
+        const tensors = self.mixers[0];
+        const longest = @min(fwd.requestedChunk(), mixer_launch_max);
+        if (longest < mixer_launch_min) return;
+        const rows: usize = longest;
+
+        self.mixer_sync = try buffer.createBuffer(ctx, mixer_sync_words * f4);
+        const zeros: [mixer_sync_words]u32 = @splat(0);
+        buffer.upload(ctx, &self.mixer_sync, std.mem.asBytes(&zeros));
+
+        var bufs = CheckBuffers{ .ctx = ctx };
+        defer bufs.deinit();
+        const down16 = try bufs.make(@as(usize, stride) * hn * 2);
+        const up16 = try bufs.make(@as(usize, hn) * rank * 2);
+        const hidden = try bufs.make(rows * n * f4);
+        const act16 = try bufs.make(rows * hn * 2);
+        const sums = try bufs.make(rows * stride * mixer_parts * f4);
+        const part = try bufs.make(mixerPartBytes(longest));
+        const count = try bufs.make(2 * f4);
+        buffer.upload(ctx, count, std.mem.asBytes(zeros[0..2]));
+        // What the four launches (first) and the one work on.
+        const Form = struct { res: *CudaBuffer, lo: *CudaBuffer, rinv: *CudaBuffer, out: *CudaBuffer };
+        var forms: [2]Form = undefined;
+        for (&forms) |*f| f.* = .{ .res = try bufs.make(rows * hn * f4), .lo = try bufs.make(rows * stride * f4), .rinv = try bufs.make(rows * hc * f4), .out = try bufs.make(rows * n * f4) };
+        const four, const one = forms;
+
+        // Streams and inject values, the same again every 128 tokens: what
+        // changes from one block of tokens to the next is where its sums start.
+        const values = try fwd.allocator.alloc(f32, rows * hn);
+        defer fwd.allocator.free(values);
+        const period = 128 * @as(usize, hn);
+        var prng = std.Random.DefaultPrng.init(0x5eed_4a11);
+        const rnd = prng.random();
+        for (values[0..period]) |*x| x.* = rnd.float(f32) * 2.0 - 1.0;
+        var at = period;
+        while (at < values.len) : (at += period) @memcpy(values[at..][0..@min(period, values.len - at)], values[0..@min(period, values.len - at)]);
+        const inject = std.mem.sliceAsBytes(values[0 .. rows * stride]);
+        for (forms) |f| {
+            buffer.upload(ctx, f.res, std.mem.sliceAsBytes(values));
+            buffer.upload(ctx, f.lo, inject);
+        }
+        const block_out = std.mem.sliceAsBytes(values[0 .. rows * n]);
+
+        const norm = &tensors.norm.gpu_buffer;
+        const combine: HcPush = push: {
+            var push = self.hcPush(stride);
+            push.f16_out = 7;
+            break :push push;
+        };
+        // First the order of the sums. A block output of zeros leaves the
+        // streams as they are, so every launch starts from the same ones and
+        // their normalized rows are needed once.
+        {
+            const nothing = try fwd.allocator.alloc(u8, block_out.len);
+            defer fwd.allocator.free(nothing);
+            @memset(nothing, 0);
+            buffer.upload(ctx, hidden, nothing);
+            var cmd = try command.beginCommand(ctx);
+            fwd.f16Convert(&cmd, tensors.down, stride, hn, down16);
+            fwd.f16Convert(&cmd, tensors.up, hn, rank, up16);
+            cmd.dispatch(&self.pipes.hc_combine_norm, .{ hc, longest, 1 }, .{ hc_norm_threads, 1, 1 }, &.{ four.res, hidden, four.lo, norm, four.out, act16, four.rinv }, &combine, @sizeOf(HcPush), 0);
+            cmd.commitAndWait();
+            try fwd.checkExecution();
+        }
+        var counted = [2]u32{ 0, 0 };
+        var lengths: u32 = 0;
+        var last: u32 = 6;
+        for (ceilDiv(mixer_launch_min, mixer_class)..ceilDiv(longest, mixer_class) + 1) |class| {
+            const most: u32 = @min(@as(u32, @intCast(class)) * mixer_class, longest);
+            const fewest: u32 = @max((@as(u32, @intCast(class)) - 1) * mixer_class + 1, mixer_launch_min);
+            const shift: u32 = for ([_]u32{ last, 6, 7, 8 }, 0..) |s, i| {
+                if (i != 0 and s == last) continue;
+                const same = for ([_]u32{ most, fewest }) |T| {
+                    var cmd = try command.beginCommand(ctx);
+                    downSums(ctx, down16, act16, sums, stride, hn, T);
+                    const push = HcMixerPush{ .n = n, .T = T, .rank = rank, .stride = stride, .eps = self.eps, .lag = mixerLag(T), .k_shift = s };
+                    cmd.dispatch(&self.pipes.hc_mixer, mixerGrid(T), .{ 1024, 1, 1 }, &.{ one.res, hidden, one.lo, norm, down16, up16, one.rinv, part, &self.mixer_sync, one.out, one.out, act16, act16 }, &push, @sizeOf(HcMixerPush), 0);
+                    cmd.dispatch(&self.pipes.hc_mixer_sums_differ, .{ ceilDiv(T, mixer_group), mixer_parts, 1 }, .{ stride, 1, 1 }, &.{ sums, part, count }, &HcMixerSumsPush{ .T = T }, @sizeOf(HcMixerSumsPush), 0);
+                    cmd.commitAndWait();
+                    if (!try sameWords(fwd, count, &counted, T * mixer_parts * stride)) break false;
+                } else true;
+                if (same) break s;
+            } else 0;
+            self.mixer_shift[class] = @intCast(shift);
+            if (shift == 0) continue;
+            last = shift;
+            lengths += most - fewest + 1;
+        }
+
+        // Then whole mixers, with a block output to combine: the streams, the
+        // inject values, 1/rms and the output. Both start from the same inject
+        // values again (each launch above left its own mixer's in `one`), and
+        // the next length goes on from what this one leaves, equal by then.
+        buffer.upload(ctx, hidden, block_out);
+        for (forms) |f| buffer.upload(ctx, f.lo, inject);
+        for ([_]u32{ longest, 1000, 257 }) |T| {
+            if (T > longest or self.mixerShift(T) == 0) continue;
+            var cmd = try command.beginCommand(ctx);
+            cmd.dispatch(&self.pipes.hc_combine_norm, .{ hc, T, 1 }, .{ hc_norm_threads, 1, 1 }, &.{ four.res, hidden, four.lo, norm, four.out, act16, four.rinv }, &combine, @sizeOf(HcPush), 0);
+            downSums(ctx, down16, act16, sums, stride, hn, T);
+            const lp = HcLoF16Push{ .hc = hc, .rank = rank, .stride = stride, .parts = mixer_parts, .n_tot = T * stride };
+            cmd.dispatch(&self.pipes.hc_lo_f16, .{ ceilDiv(stride, 256), T, 1 }, .{ 256, 1, 1 }, &.{ sums, four.lo, four.out, act16 }, &lp, @sizeOf(HcLoF16Push), 0);
+            const up = HcUpMixWmmaPush{ .n = n, .T = T, .rank = rank, .acc_zero = 0 };
+            cmd.dispatch(&self.pipes.hc_up_mix_wmma, .{ n / 128, ceilDiv(T, 32), 1 }, .{ 256, 1, 1 }, &.{ up16, act16, four.res, four.rinv, norm, four.out, four.out, act16 }, &up, @sizeOf(HcUpMixWmmaPush), 0);
+            const push = HcMixerPush{ .n = n, .T = T, .rank = rank, .stride = stride, .eps = self.eps, .lag = mixerLag(T), .k_shift = self.mixerShift(T) };
+            cmd.dispatch(&self.pipes.hc_mixer, mixerGrid(T), .{ 1024, 1, 1 }, &.{ one.res, hidden, one.lo, norm, down16, up16, one.rinv, part, &self.mixer_sync, one.out, one.out, act16, act16 }, &push, @sizeOf(HcMixerPush), 0);
+            const parts = [_]struct { *const CudaBuffer, *const CudaBuffer, RowsDifferPush }{
+                .{ four.res, one.res, .{ .rows = T, .cols = hn, .stride = hn } },
+                .{ four.lo, one.lo, .{ .rows = T, .cols = hc, .stride = stride, .first = rank } },
+                .{ four.rinv, one.rinv, .{ .rows = T, .cols = hc, .stride = hc } },
+                .{ four.out, one.out, .{ .rows = T, .cols = n, .stride = n } },
+            };
+            var words: u32 = 0;
+            for (parts) |c| {
+                cmd.dispatch(&self.pipes.rows_differ, .{ ceilDiv(c[2].rows * c[2].cols, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ c[0], c[1], count }, &c[2], @sizeOf(RowsDifferPush), 0);
+                words += c[2].rows * c[2].cols;
+            }
+            cmd.commitAndWait();
+            if (!try sameWords(fwd, count, &counted, words)) return error.WordsDiffer;
+        }
+        log.info("prompt mixers: one launch each, the same words as the four it replaces, for {d} of the {d} lengths from {d} to {d} tokens (the check held {d} MiB and took {d} ms)", .{ lengths, longest - mixer_launch_min + 1, mixer_launch_min, longest, bufs.bytes >> 20, host_io.milliTimestamp() - t0 });
     }
 
     /// Record a combine that combineDispatch left pending on `sc`, as it
@@ -1839,7 +2399,7 @@ pub const State = struct {
         // The decoder's last layer and the MTP block feed head mixers.
         const next: ?MixerRef = if (!self.fused_combine) null else if (sc.last) |l| switch (l.mixer) {
             .attn => MixerRef{ .L = l.L, .mixer = .ffn },
-            .ffn => if (l.L + 1 < self.n_layers and !self.isPleLayer(l.L + 1)) MixerRef{ .L = l.L + 1, .mixer = .attn } else null,
+            .ffn => if (!sc.layer_major and l.L + 1 < self.n_layers and !self.isPleLayer(l.L + 1)) MixerRef{ .L = l.L + 1, .mixer = .attn } else null,
             .head, .nextn_head => null,
         } else null;
         sc.last = null;
@@ -1875,6 +2435,14 @@ pub const State = struct {
             // The two values each thread adds up stay in its registers for the
             // norm (ZINC_HC_NORM_KEEP=0 reads them back): the same bits.
             if (is_rocm and T > 1 and envOn("ZINC_HC_NORM_KEEP")) push.f16_out |= 4;
+            // A prompt chunk's go into the next mixer's launch (mixerLaunch).
+            if (push.f16_out & 3 == 3 and self.mixerLaunchOn(fwd, sc, T, tensors, push.stride)) {
+                sc.pending = .{ .next = nx, .hidden = hidden, .push = push, .T = T, .half = half };
+                sc.xn_for = nx;
+                sc.xn16 = true;
+                sc.xn32 = false;
+                return;
+            }
             cmd.dispatch(&self.pipes.hc_combine_norm, .{ self.layout.hc, T, 1 }, .{ hc_norm_threads, 1, 1 }, &.{ &sc.res, hidden, &sc.lo, &tensors.norm.gpu_buffer, &sc.xn, half orelse &sc.xn, &sc.rinv }, &push, @sizeOf(HcPush), 0);
             sc.xn_for = nx;
             sc.xn16 = half != null;
@@ -1957,6 +2525,15 @@ pub const State = struct {
         cmd.dispatch(&self.pipes.mtp_input, .{ T, parts, 1 }, .{ 256, 1, 1 }, &.{ emb, h0, h, enorm, hnorm, out }, &push, @sizeOf(MtpInPush), 0);
     }
 
+    /// mtpInputDispatch for the tokens of a pass over several request slots:
+    /// entry i of `t` is row t.row[i] of `emb` and `out`, and the residual row
+    /// before that token is row t.pos[i] of the `cap` rows of slot t.slot[i]
+    /// in `rows`.
+    pub fn mtpInputRowsDispatch(self: *const State, cmd: *command.CudaCommand, emb: *const CudaBuffer, rows: *const CudaBuffer, cap: u32, enorm: *const CudaBuffer, hnorm: *const CudaBuffer, out: *const CudaBuffer, t: *const SlotRows) void {
+        const push = MtpInRowsPush{ .n = self.n, .hc = self.layout.hc, .cap = cap, .eps = self.eps, .t = t.* };
+        cmd.dispatch(&self.pipes.mtp_input_rows, .{ t.n, 8, 1 }, .{ 256, 1, 1 }, &.{ emb, rows, enorm, hnorm, out }, &push, @sizeOf(MtpInRowsPush), 0);
+    }
+
     /// Values of the PLE convolution history, or zero without PLE.
     pub fn pleStateLen(self: *const State) u32 {
         return if (self.ple) |p| p.conv_state_len else 0;
@@ -1979,8 +2556,14 @@ pub const State = struct {
     /// history `snapshot` from before it.
     pub fn pleRewind(self: *const State, cmd: *command.CudaCommand, sc: *const Scratch, snapshot: *const CudaBuffer, kept: u32) void {
         const p = if (self.ple) |*p| p else return;
+        self.pleRewindRows(cmd, &sc.ple_normed, snapshot, &p.conv_state, kept);
+    }
+
+    /// pleRewind for one slot of a pass of several: `normed` starts at the
+    /// slot's first row there, and `state` is its history.
+    pub fn pleRewindRows(self: *const State, cmd: *command.CudaCommand, normed: *const CudaBuffer, snapshot: *const CudaBuffer, state: *const CudaBuffer, kept: u32) void {
         const push = PlePush{ .n = self.n, .hc = self.layout.hc, .T = kept, .kern = self.layout.ple_conv, .dil = self.layout.ngram, .eps = self.eps };
-        cmd.dispatch(&self.pipes.ple_rewind, .{ ceilDiv(self.layout.hc * self.n, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ snapshot, &sc.ple_normed, &p.conv_state }, &push, @sizeOf(PlePush), 0);
+        cmd.dispatch(&self.pipes.ple_rewind, .{ ceilDiv(self.layout.hc * self.n, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ snapshot, normed, state }, &push, @sizeOf(PlePush), 0);
     }
 
     /// True when layer `L` adds the PLE embedding before its token mixer.
@@ -2026,15 +2609,28 @@ pub const State = struct {
         cmd.dispatch(&self.pipes.ple_conv, .{ ceilDiv(hn, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ normed, value, gate, &p.conv_w.gpu_buffer, &p.conv_state, res }, &push, @sizeOf(PlePush), 0);
     }
 
-    /// pleConvDispatch for one token of each entry of `t`, rows of one Qwen4
-    /// multi-slot decode pass, in one launch: entry i reads and writes row
-    /// t.row[i] of the scratch and steps its slot's history in `state` (all
-    /// slots' histories, `state_stride` floats apart). The slots must differ.
+    /// pleConvDispatch for the rows of one Qwen4 multi-slot decode pass, in
+    /// one launch: entry i of `t` is a slot whose t.pos[i] consecutive tokens
+    /// are the rows from t.row[i] on. It reads and writes them in the scratch
+    /// and steps its slot's history in `state` (all slots' histories,
+    /// `state_stride` floats apart). The slots must differ.
     pub fn pleConvRowsDispatch(self: *const State, cmd: *command.CudaCommand, sc: *const Scratch, t: *const SlotRows, state: *const CudaBuffer, state_stride: u32) void {
         const p = if (self.ple) |*p| p else return;
         const hn = self.layout.hc * self.n;
         const push = PleRowsPush{ .pc = self.plePush(1), .state_stride = state_stride, .t = t.* };
         cmd.dispatch(&self.pipes.ple_conv_rows, .{ ceilDiv(hn, 256), t.n, 1 }, .{ 256, 1, 1 }, &.{ &sc.ple_normed, &sc.ple_value, &sc.ple_gate, &p.conv_w.gpu_buffer, state, &sc.res }, &push, @sizeOf(PleRowsPush), 0);
+    }
+
+    /// Copy rows of the residual streams, and their tokens' ids, to their
+    /// slots' backlogs. Nothing recorded after the streams' last writer may
+    /// still run when the launch before this one starts: it waits for none.
+    pub fn keepRowsDispatch(self: *const State, cmd: *command.CudaCommand, sc: *const Scratch, rows: *const CudaBuffer, ids: *const CudaBuffer, push: *const KeepRowsPush) void {
+        const bufs = [_]*const CudaBuffer{ &sc.res, rows, ids };
+        const grid = [3]u32{ ceilDiv(push.width, 1024), push.t.n, 1 };
+        if (comptime is_rocm)
+            cmd.dispatchUnordered(&self.pipes.keep_rows, grid, .{ 256, 1, 1 }, &bufs, push, @sizeOf(KeepRowsPush), 0)
+        else
+            cmd.dispatch(&self.pipes.keep_rows, grid, .{ 256, 1, 1 }, &bufs, push, @sizeOf(KeepRowsPush), 0);
     }
 
     fn plePush(self: *const State, T: u32) PlePush {
@@ -2061,6 +2657,7 @@ const DeviceMaker = struct {
 };
 
 const MtpInPush = extern struct { n: u32, hc: u32, h0_row: u32, h_row: u32, eps: f32 };
+const MtpInRowsPush = extern struct { n: u32, hc: u32, cap: u32, eps: f32, t: SlotRows };
 
 const MixerTensors = struct { norm: *const LoadedTensor, down: *const LoadedTensor, up: *const LoadedTensor };
 
@@ -2115,6 +2712,63 @@ fn ceilDiv(a: u32, b: u32) u32 {
     return (a + b - 1) / b;
 }
 
+/// Device buffers that live as long as a start-up check.
+const CheckBuffers = struct {
+    ctx: ?*shim.CudaCtx,
+    list: [16]CudaBuffer = @splat(no_buffer),
+    len: usize = 0,
+    bytes: usize = 0,
+
+    fn make(self: *CheckBuffers, size: usize) !*CudaBuffer {
+        self.list[self.len] = try buffer.createBuffer(self.ctx, size);
+        self.len += 1;
+        self.bytes += size;
+        return &self.list[self.len - 1];
+    }
+
+    fn deinit(self: *CheckBuffers) void {
+        for (self.list[0..self.len]) |*b| buffer.freeBuffer(b);
+    }
+};
+
+/// Whether the comparisons since `counted` was last read found no difference
+/// in `words` words. `count` holds the running totals of differing and of
+/// compared words.
+fn sameWords(fwd: anytype, count: *const CudaBuffer, counted: *[2]u32, words: u32) !bool {
+    try fwd.checkExecution();
+    var now: [2]u32 = undefined;
+    buffer.download(fwd.ctx, count, std.mem.asBytes(&now));
+    defer counted.* = now;
+    if (now[1] -% counted[1] != words) return error.ComparisonIncomplete;
+    return now[0] == counted[0];
+}
+
+/// A mixer's down projection of `T` tokens as hgemmAct16 runs it: four
+/// K-slices of `k` / 4 columns, their partial sums one after another.
+fn downSums(ctx: ?*shim.CudaCtx, w16: *const CudaBuffer, act16: *const CudaBuffer, sums: *const CudaBuffer, m: u32, k: u32, T: u32) void {
+    const slice = k / mixer_parts;
+    shim.cuda_cublas_hgemm_strided_batched(ctx, 1, 0, m, T, slice, w16.handle, 0, k, slice, act16.handle, 0, k, slice, sums.handle, 0, m, @as(i64, m) * T, mixer_parts, 0.0);
+}
+
+/// Blocks of qwen4_hc_mixer: six a step, a group's roles `lag` steps apart.
+fn mixerGrid(T: u32) [3]u32 {
+    return .{ 6 * (ceilDiv(T, mixer_group) + mixerLag(T)), 1, 1 };
+}
+
+/// Bytes of qwen4_hc_mixer's partial sums for `T` tokens, in whole groups.
+fn mixerPartBytes(T: u32) usize {
+    return @as(usize, ceilDiv(T, mixer_group)) * mixer_group * mixer_parts * mixer_part_row * f4;
+}
+
+/// Steps of six blocks from a token group's combines to its up mix in
+/// qwen4_hc_mixer. The R9700 runs 64 blocks at a time: ten steps on, the
+/// combines are done and most of their rows still cached. A shorter chunk's
+/// rows all fit the last-level cache, so its up mixes can come later and
+/// never wait.
+fn mixerLag(T: u32) u32 {
+    return if (T > 1536) 10 else 24;
+}
+
 /// Threads of the grouped-norm kernels (one block per stream and token). Both
 /// use the same count so the fused and separate paths reduce in the same order;
 /// 1024 shortens the decode passes, where only hc blocks run.
@@ -2122,6 +2776,25 @@ const hc_norm_threads: u32 = 1024;
 
 /// Head layout of a sparseAttention call.
 pub const AttnShape = struct { head_dim: u32, n_head: u32, n_kv_head: u32, scale_bits: u32, sink_offset: u32 };
+
+/// What State.sparseAttentionFused reads and writes, for T tokens.
+pub const FusedAttnBufs = struct {
+    /// The Q projection's output: [T, n_head, 2 * head_dim], a head's gates after its queries.
+    q_gate: *const CudaBuffer,
+    /// The K and V projections' outputs, [T, n_kv_head * head_dim].
+    k: *const CudaBuffer,
+    v: *const CudaBuffer,
+    q_norm: *const CudaBuffer,
+    k_norm: *const CudaBuffer,
+    inv_freq: *const CudaBuffer,
+    /// Scratch for the rotation's cosines and sines: 64 floats a token.
+    turn: *const CudaBuffer,
+    cache_k: *const CudaBuffer,
+    cache_v: *const CudaBuffer,
+    sinks: *const CudaBuffer,
+    /// The gated outputs in F16, [T, n_head * head_dim].
+    out: *const CudaBuffer,
+};
 
 /// Whether qwen4_qsa_attention can serve this QSA layout: ROCm (gfx12 WMMA)
 /// and blocks of four keys. Its tile-list entries carry 32-bit block indices,

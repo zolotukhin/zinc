@@ -117,28 +117,9 @@ pub const ModelManager = struct {
         removed: managed_mod.RemoveInstalledModelResult,
     };
 
-    /// VRAM and context-budget breakdown for the active model.
-    /// All byte fields reflect the Metal unified-memory budget; token fields reflect the
-    /// context window reserved at load time.
-    pub const MemoryUsage = struct {
-        weights_bytes: u64,
-        runtime_device_local_bytes: u64,
-        context_reserved_bytes: u64,
-        context_capacity_tokens: u32,
-        context_bytes_per_token: u64,
-        device_local_bytes: u64,
-        device_local_budget_bytes: u64,
-
-        /// Clamp an active-request token count to the loaded model's capacity.
-        pub fn activeContextTokens(self: @This(), requested_tokens: u32) u32 {
-            return @min(requested_tokens, self.context_capacity_tokens);
-        }
-
-        /// Return the bytes consumed by the clamped active context token count.
-        pub fn activeContextBytes(self: @This(), requested_tokens: u32) u64 {
-            return @as(u64, self.activeContextTokens(requested_tokens)) * self.context_bytes_per_token;
-        }
-    };
+    /// VRAM accounting for the currently loaded model: byte fields reflect the
+    /// Metal unified-memory budget, token fields the window reserved at load.
+    pub const MemoryUsage = @import("memory_usage.zig").MemoryUsage;
 
     /// Create a manager and eagerly load the model described by `spec`.
     ///

@@ -92,7 +92,7 @@ Agent policy:
 - **Bun 1.4.4 minimum** — JavaScript tooling; `.bun-version` pins CI. Use `bun fmt` for supported files, with configuration in `bunfig.toml`. Do not add Prettier.
 - **GLSL 460** — compute shaders compiled to SPIR-V via `glslc` (Vulkan backend)
 - **MSL** — Metal Shading Language compute shaders (Apple Silicon backend)
-- **HIP / ROCm** — GPU API for AMD RDNA3/RDNA4 (default AMD backend)
+- **HIP / ROCm** — GPU API for AMD RDNA4 (default AMD backend)
 - **Vulkan 1.3** — GPU API for Intel Arc; legacy path for AMD RDNA
 - **Metal** — GPU API for Apple Silicon (M1–M5)
 - **GGUF** — model format (parsed natively in Zig)

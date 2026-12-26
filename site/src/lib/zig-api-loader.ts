@@ -190,6 +190,9 @@ function computeStructExtractorExcluded(fileContents: Map<string, string>): Set<
       /(?:^|\/)\w*cuda\w*\.zig$/.test(path) ||
       path === 'src/compute/forward_inkling.zig' ||
       path === 'src/compute/inkling_dspark.zig' ||
+      path === 'src/compute/qwen4_dflash.zig' ||
+      path === 'src/compute/forward_glimmer.zig' ||
+      path === 'src/compute/glimmer_drafter.zig' ||
       path === 'src/model/fitq_experts.zig'
     ) {
       excluded.add(path);

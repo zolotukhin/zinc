@@ -293,7 +293,8 @@ and [GitHub Releases](https://github.com/zolotukhin/zinc/releases).
 
 | Hardware                   | Backend             | Setup                                                                           |
 | -------------------------- | ------------------- | ------------------------------------------------------------------------------- |
-| AMD Radeon RDNA3 / RDNA4   | **HIP / ROCm**      | [HIP setup; R9700 (`gfx1201`) qualified](https://zolotukhin.ai/zinc/docs/rocm/) |
+| AMD Radeon RDNA4           | **HIP / ROCm**      | [HIP setup; R9700 (`gfx1201`) qualified](https://zolotukhin.ai/zinc/docs/rocm/) |
+| AMD Radeon RDNA3 and older | Vulkan · legacy     | Not qualified; the HIP kernels need RDNA4                                       |
 | Apple Silicon              | Metal · preview     | [macOS](https://zolotukhin.ai/zinc/docs/getting-started/#macos-apple-silicon)   |
 | Intel Arc Xe2 / Battlemage | Vulkan              | [Intel setup](https://zolotukhin.ai/zinc/docs/getting-started/#install-zinc)    |
 | NVIDIA RTX                 | CUDA · experimental | [Requirements](https://zolotukhin.ai/zinc/docs/hardware-requirements/)          |

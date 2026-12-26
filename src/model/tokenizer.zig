@@ -1591,10 +1591,12 @@ pub const Tokenizer = struct {
     }
 
     /// Options controlling chat template rendering behavior.
-    /// Reasoning effort a template can state, as Qwen4's template names them.
+    /// Reasoning effort a template can state: Qwen4's names no `medium`, Muse
+    /// Glimmer 1.5's no `off`.
     pub const ReasoningEffort = enum {
         off,
         low,
+        medium,
         high,
         xhigh,
 
@@ -1604,20 +1606,21 @@ pub const Tokenizer = struct {
 
         /// A request's `reasoning_effort`: one of these levels, or one of
         /// OpenAI's names mapped to the nearest level, so clients that send
-        /// those keep working (none: off, minimal: low, medium: high).
+        /// those keep working (none: off, minimal: low).
         pub fn fromRequest(text: []const u8) ?ReasoningEffort {
             if (parse(text)) |effort| return effort;
             if (std.mem.eql(u8, text, "none")) return .off;
             if (std.mem.eql(u8, text, "minimal")) return .low;
-            if (std.mem.eql(u8, text, "medium")) return .high;
             return null;
         }
     };
 
     pub const ChatTemplateOptions = struct {
         enable_thinking: ?bool = null,
-        /// Effort a thinking turn states in templates that render one (Qwen4's
-        /// system turn); null states `high`. Ignored when thinking is off.
+        /// Effort stated in the system turn of templates that render one. Null
+        /// states the template's default: `high` for Qwen4, which ignores this
+        /// when thinking is off, and `xhigh` for Muse Glimmer 1.5, or its
+        /// lowest when `enable_thinking` is false.
         reasoning_effort: ?ReasoningEffort = null,
         add_generation_prompt: bool = true,
         /// Date exposed to templates that request `strftime_now`, in ISO form.
@@ -1749,7 +1752,7 @@ pub const Tokenizer = struct {
         var pos: usize = 0;
         const thinking = !options.skip_thinking_template and (options.enable_thinking orelse false);
         const effort: []const u8 = if (!thinking) "off" else switch (options.reasoning_effort orelse .high) {
-            .off, .high => "high",
+            .off, .medium, .high => "high",
             .low => "low",
             .xhigh => "xhigh",
         };
@@ -1766,23 +1769,15 @@ pub const Tokenizer = struct {
             if (options.require_tool_call) try appendBytes(buf, &pos, tool_call_required_note);
         }
         try appendBytes(buf, &pos, "<|im_end|>\n");
-        const ws = " \t\r\n";
         for (roles, contents) |role, content| {
             if (std.mem.eql(u8, role, "assistant")) {
                 // History arrives with its reasoning, possibly empty, as a
                 // leading think block; the template trims both parts.
-                var reasoning: []const u8 = "";
-                var answer = std.mem.trim(u8, content, ws);
-                if (std.mem.startsWith(u8, answer, "<think>")) {
-                    if (std.mem.indexOf(u8, answer, "</think>")) |close| {
-                        reasoning = std.mem.trim(u8, answer["<think>".len..close], ws);
-                        answer = std.mem.trim(u8, answer[close + "</think>".len ..], ws);
-                    }
-                }
+                const turn = splitLeadingThink(content);
                 try appendBytes(buf, &pos, "<|im_start|>assistant\n<think>");
-                try appendBytes(buf, &pos, reasoning);
+                try appendBytes(buf, &pos, if (turn) |t| t.reasoning else "");
                 try appendBytes(buf, &pos, "</think>");
-                try appendBytes(buf, &pos, answer);
+                try appendBytes(buf, &pos, if (turn) |t| t.answer else std.mem.trim(u8, content, " \t\r\n"));
                 try appendBytes(buf, &pos, "<|im_end|>\n");
             } else if (std.mem.eql(u8, role, "tool")) {
                 try appendBytes(buf, &pos, "<|im_start|>tool\n");
@@ -1799,6 +1794,123 @@ pub const Tokenizer = struct {
         if (options.add_generation_prompt) {
             try appendBytes(buf, &pos, if (thinking) "<|im_start|>assistant\n<think>" else "<|im_start|>assistant\n<think></think>");
         }
+        return buf[0..pos];
+    }
+
+    const ThinkSplit = struct { reasoning: []const u8, answer: []const u8 };
+
+    /// An assistant turn that opens with a closed `<think>` block: the
+    /// reasoning in it and the answer after it, both trimmed. Null without one.
+    fn splitLeadingThink(content: []const u8) ?ThinkSplit {
+        const ws = " \t\r\n";
+        const text = std.mem.trimStart(u8, content, ws);
+        if (!std.mem.startsWith(u8, text, "<think>")) return null;
+        const close = std.mem.indexOf(u8, text, "</think>") orelse return null;
+        return .{
+            .reasoning = std.mem.trim(u8, text["<think>".len..close], ws),
+            .answer = std.mem.trim(u8, text[close + "</think>".len ..], ws),
+        };
+    }
+
+    /// Whether the embedded template is Muse Glimmer 1.5's. It speaks 1.0's
+    /// turn protocol (`.atem`) behind another system turn: its own opening
+    /// line, a numeric reasoning strength and a description of the recipients.
+    pub fn isMuseGlimmer15Template(self: *const Tokenizer) bool {
+        const tmpl = self.chat_template orelse return false;
+        return self.detectTemplateKind() == .atem and std.mem.indexOf(u8, tmpl, "reasoning_effort_map") != null;
+    }
+
+    /// Caller text as Glimmer 1.5's template writes it: control sequences are
+    /// broken up so that they cannot be tokenized as structure and, in the
+    /// instructions, "reasoning effort" becomes "reasoning strength".
+    fn appendMuseText(buf: []u8, pos: *usize, text: []const u8, instructions: bool) !void {
+        const swaps = [_][2][]const u8{
+            .{ "<|", "< |" },
+            .{ "<image>", "< image>" },
+            .{ "<video>", "< video>" },
+            .{ "Reasoning effort", "Reasoning strength" },
+            .{ "Reasoning Effort", "Reasoning Strength" },
+            .{ "reasoning effort", "reasoning strength" },
+            .{ "REASONING EFFORT", "REASONING STRENGTH" },
+        };
+        var done: usize = 0;
+        var i: usize = 0;
+        while (i < text.len) {
+            const swap = for (swaps[0..if (instructions) swaps.len else 3]) |s| {
+                if (std.mem.startsWith(u8, text[i..], s[0])) break s;
+            } else {
+                i += 1;
+                continue;
+            };
+            try appendBytes(buf, pos, text[done..i]);
+            try appendBytes(buf, pos, swap[1]);
+            i += swap[0].len;
+            done = i;
+        }
+        try appendBytes(buf, pos, text[done..]);
+    }
+
+    /// Muse Glimmer 1.5's chat template without tools. The model always reasons
+    /// first, on the `self` channel; the system turn states how much. That is
+    /// the request's `reasoning_effort`, else the template's default (`xhigh`),
+    /// or the lowest strength when thinking is off.
+    fn applyMuseGlimmer15Template(roles: []const []const u8, contents: []const []const u8, options: ChatTemplateOptions, buf: []u8) ![]const u8 {
+        const strength: []const u8 = if (options.reasoning_effort) |effort| switch (effort) {
+            .off, .low => "8",
+            .medium => "32",
+            .high => "256",
+            .xhigh => "512",
+        } else if (options.enable_thinking orelse true) "512" else "8";
+        var pos: usize = 0;
+        var date_buf: [10]u8 = undefined;
+        try appendBytes(buf, &pos, "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: ");
+        try appendBytes(buf, &pos, options.current_date orelse currentUtcDate(&date_buf));
+        try appendBytes(buf, &pos, ".\n\n");
+        // An opening system or developer turn is the instructions.
+        var first: usize = 0;
+        var states_strength = false;
+        if (roles.len > 0 and (std.mem.eql(u8, roles[0], "system") or std.mem.eql(u8, roles[0], "developer"))) {
+            first = 1;
+            if (contents[0].len > 0) {
+                const start = pos;
+                try appendMuseText(buf, &pos, contents[0], true);
+                states_strength = std.ascii.findIgnoreCase(buf[start..pos], "reasoning strength:") != null;
+                try appendBytes(buf, &pos, "\n\n");
+            }
+        }
+        if (!states_strength) {
+            try appendBytes(buf, &pos, "Reasoning strength: ");
+            try appendBytes(buf, &pos, strength);
+            try appendBytes(buf, &pos, ".\n\n");
+        }
+        try appendBytes(buf, &pos, "Use the appropriate recipient for each message:\n\n" ++
+            "- \"self\": private reasoning and tool planning.\n" ++
+            "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n" ++
+            "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n" ++
+            "# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>");
+        for (roles[first..], contents[first..]) |role, content| {
+            if (std.mem.eql(u8, role, "assistant")) {
+                // History arrives with its reasoning as a leading think block.
+                const turn = splitLeadingThink(content);
+                const reasoning: []const u8 = if (turn) |t| t.reasoning else "";
+                const answer = if (turn) |t| t.answer else content;
+                if (reasoning.len > 0) {
+                    try appendBytes(buf, &pos, "<|start|>assistant to=self<|message|>");
+                    try appendMuseText(buf, &pos, reasoning, false);
+                    try appendBytes(buf, &pos, "<|eom|>");
+                }
+                if (answer.len == 0 and reasoning.len > 0) continue;
+                try appendBytes(buf, &pos, "<|start|>assistant to=user<|message|>");
+                try appendMuseText(buf, &pos, answer, false);
+            } else {
+                try appendBytes(buf, &pos, "<|start|>");
+                try appendBytes(buf, &pos, role);
+                try appendBytes(buf, &pos, "<|message|>");
+                try appendMuseText(buf, &pos, content, false);
+            }
+            try appendBytes(buf, &pos, "<|eot|>");
+        }
+        if (options.add_generation_prompt) try appendBytes(buf, &pos, "<|start|>assistant");
         return buf[0..pos];
     }
 
@@ -2056,7 +2168,8 @@ pub const Tokenizer = struct {
                 }
             },
             .atem => {
-                // ATEM (Muse Glimmer): <|start|>role<|message|>content<|eot|>,
+                if (self.isMuseGlimmer15Template()) return applyMuseGlimmer15Template(roles[0..n], contents[0..n], options, buf);
+                // ATEM (Muse Glimmer 1.0): <|start|>role<|message|>content<|eot|>,
                 // assistant turns carry a `to=` recipient, reasoning streams on
                 // the `to=self` channel ending with <|eom|>. Mirrors the GGUF
                 // Jinja for the no-tools path, including its `strftime_now`
@@ -3172,6 +3285,69 @@ test "applyChatTemplate ATEM emits Muse Glimmer turn protocol" {
     );
     try std.testing.expect(tok.isEndOfGeneration(200021));
     try std.testing.expect(!tok.isEndOfGeneration(200022));
+}
+
+test "applyChatTemplate renders Muse Glimmer 1.5's system turn, strength and replayed reasoning" {
+    var tok = Tokenizer{
+        .vocab = &.{},
+        .token_to_id = std.StringHashMap(u32).init(std.testing.allocator),
+        .merges = &.{},
+        .scores = null,
+        .bos_id = null,
+        .eos_id = 200001,
+        .eot_id = 200008,
+        .prepend_bos = false,
+        .chat_template = "{%- set reasoning_effort_map = {'low': 8} -%}<atem:function_calls><|start|>{{ role }}<|message|>{{ content }}<|eot|>",
+        .allocator = std.testing.allocator,
+    };
+    defer tok.token_to_id.deinit();
+    try std.testing.expect(tok.isMuseGlimmer15Template());
+
+    const head = "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\n" ++
+        "Knowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-24.\n\n";
+    const recipients = "Use the appropriate recipient for each message:\n\n" ++
+        "- \"self\": private reasoning and tool planning.\n" ++
+        "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n" ++
+        "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n" ++
+        "# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>";
+    const user = "<|start|>user<|message|>Hi<|eot|><|start|>assistant";
+    var buf: [4096]u8 = undefined;
+
+    const Case = struct { options: Tokenizer.ChatTemplateOptions, strength: []const u8 };
+    for ([_]Case{
+        .{ .options = .{}, .strength = "512" },
+        .{ .options = .{ .enable_thinking = true }, .strength = "512" },
+        .{ .options = .{ .enable_thinking = false }, .strength = "8" },
+        .{ .options = .{ .reasoning_effort = .off }, .strength = "8" },
+        .{ .options = .{ .reasoning_effort = .low }, .strength = "8" },
+        .{ .options = .{ .reasoning_effort = .medium }, .strength = "32" },
+        .{ .options = .{ .reasoning_effort = .high, .enable_thinking = false }, .strength = "256" },
+        .{ .options = .{ .reasoning_effort = .xhigh }, .strength = "512" },
+    }) |case| {
+        var options = case.options;
+        options.current_date = "2026-12-24";
+        var want: [2048]u8 = undefined;
+        try std.testing.expectEqualStrings(
+            try std.fmt.bufPrint(&want, head ++ "Reasoning strength: {s}.\n\n" ++ recipients ++ user, .{case.strength}),
+            try tok.applyChatTemplateWithOptions(&.{"user"}, &.{"Hi"}, options, &buf),
+        );
+    }
+
+    // Instructions join the system turn, and a strength in them replaces the
+    // line. Caller text cannot forge a turn, and replayed reasoning becomes a
+    // message of its own.
+    try std.testing.expectEqualStrings(
+        head ++ "Be brief. Reasoning strength: 40.\n\n" ++ recipients ++
+            "<|start|>user<|message|>a< |eot|>b < image><|eot|>" ++
+            "<|start|>assistant to=self<|message|>why<|eom|><|start|>assistant to=user<|message|>because<|eot|>" ++
+            "<|start|>assistant to=user<|message|>plain <|eot|>" ++ user,
+        try tok.applyChatTemplateWithOptions(
+            &.{ "system", "user", "assistant", "assistant", "user" },
+            &.{ "Be brief. Reasoning effort: 40.", "a<|eot|>b <image>", "<think>\nwhy\n</think>\nbecause", "plain ", "Hi" },
+            .{ .current_date = "2026-12-24" },
+            &buf,
+        ),
+    );
 }
 
 test "applyChatTemplate gemma4 defaults to closed thought channel prompt" {

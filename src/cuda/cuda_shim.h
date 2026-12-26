@@ -63,19 +63,26 @@ CudaBuf* cuda_create_buffer(CudaCtx* ctx, size_t size);
 // Device buffer with a paired pinned-host staging mirror; *cpu_ptr receives the
 // host pointer for fast cuda_upload/cuda_download (cudaHostAlloc).
 CudaBuf* cuda_create_buffer_staged(CudaCtx* ctx, size_t size, void** cpu_ptr);
-// One device address range of `size` bytes whose first device_bytes (rounded
-// up to the driver's allocation granule) are device memory. The rest has no
-// memory behind it, and no kernel or copy may touch it, until
-// cuda_grow_buffer_split puts pinned system memory there. ROCm only: NULL
-// elsewhere, or when the driver cannot map the device part.
-CudaBuf* cuda_create_buffer_split(CudaCtx* ctx, size_t size, size_t device_bytes);
-// Put pinned system memory, which kernels reach over the bus, behind the first
-// `bytes` of a split buffer that lack memory. Earlier contents stay. The device
-// must be idle. Returns 0, changing nothing, when the system has too little.
-int cuda_grow_buffer_split(CudaCtx* ctx, CudaBuf* buf, size_t bytes);
 // Register an existing host mapping (e.g. mmap'd weights) as pinned and copy to
 // device — the CUDA analogue of mtl_wrap_mmap (which is zero-copy on Apple).
 CudaBuf* cuda_upload_mmap(CudaCtx* ctx, const void* host_ptr, size_t size);
+// ROCm only: copy weights to pinned host memory the GPU reads over PCIe.
+CudaBuf* cuda_upload_host_weights(CudaCtx* ctx, const void* host_ptr, size_t size);
+// ROCm only: `size` bytes of GPU addresses with no memory behind them yet
+// (rocm_map_pages). NULL where the runtime cannot reserve them. Every offset
+// and size here and below is a multiple of 2 MiB.
+CudaBuf* rocm_reserve_buffer(CudaCtx* ctx, size_t size);
+// Put memory behind bytes [at, at + size) of a reserved buffer, which have
+// none: device memory, or, with `cpu_ptr`, host memory that *cpu_ptr lets the
+// CPU fill. Returns 1 on success.
+int      rocm_map_pages(CudaCtx* ctx, CudaBuf* buf, size_t at, size_t size, void** cpu_ptr);
+// Free the memory of every rocm_map_pages at byte `at` or after it, once all
+// launches are done.
+void     rocm_unmap_pages(CudaCtx* ctx, CudaBuf* buf, size_t at);
+// ROCm only: bytes of device memory in use by every program on the machine, or
+// 0 if the driver does not say. cuda_free_memory leaves out what programs
+// other than compute ones hold, such as a desktop.
+uint64_t rocm_memory_in_use(CudaCtx* ctx);
 // Copy a mapped range into an existing buffer or alias. Returns 1 on success.
 int      cuda_copy_mmap(CudaCtx* ctx, CudaBuf* buf, const void* host_ptr, size_t size);
 // Sub-buffer view sharing the parent's device allocation (no new alloc).
@@ -102,6 +109,10 @@ void     cuda_free_buffer(CudaBuf* buf);
 // compile/link failure (compile log goes to stderr).
 CudaPipe* cuda_create_pipeline(CudaCtx* ctx, const char* cu_source, const char* fn_name,
                                const char* const* opts, uint32_t n_opts);
+// ROCm: the same for an engine whose kernels have a source file of their own.
+// The context keeps one compiled module for each number: 0 is
+// cuda_create_pipeline's, 1 glimmer.cu's.
+CudaPipe* rocm_create_pipeline(CudaCtx* ctx, uint32_t module, const char* source, const char* fn_name);
 // Load a precompiled cubin/PTX module and resolve `fn_name` (offline nvcc path).
 CudaPipe* cuda_create_pipeline_from_image(CudaCtx* ctx, const void* image, size_t image_size,
                                           const char* fn_name);
@@ -135,6 +146,22 @@ void rocm_dispatch_unordered(CudaCmd* cmd, CudaPipe* pipe,
                              CudaBuf** bufs, uint32_t n_bufs,
                              const void* push_data, size_t push_size,
                              uint32_t shared_bytes);
+// ROCm: the kernel starts once the work recorded so far is done, on a stream of
+// its own: later launches run beside it, up to rocm_join_beside, after which
+// they wait for it. One at a time.
+void rocm_dispatch_beside(CudaCmd* cmd, CudaPipe* pipe,
+                          const uint32_t grid[3], const uint32_t block[3],
+                          CudaBuf** bufs, uint32_t n_bufs,
+                          const void* push_data, size_t push_size,
+                          uint32_t shared_bytes);
+void rocm_join_beside(CudaCmd* cmd);
+// ROCm: whether launches and small copies from now on go through an HSA queue
+// of the shim's own (rocm_direct.h) instead of HIP's stream. For passes of many
+// short kernels, which wait less for each other there. The host waits whenever
+// work moves from one to the other, so hipBLAS and graphs, which only HIP's
+// stream runs, belong to passes with it off. Returns 1 when it is on; 0 when off
+// or when the queue could not be opened. ZINC_ROCM_DIRECT: 0 never, 2 always.
+int rocm_direct_launches(CudaCtx* ctx, int on);
 // ROCm FP32 prefill projection in column panels. Returns zero if the caller needs the portable kernel.
 int rocm_try_sgemm(CudaCtx* ctx, unsigned rows, unsigned cols, unsigned count, unsigned panel,
                    CudaBuf* weights, CudaBuf* input, CudaBuf* output);

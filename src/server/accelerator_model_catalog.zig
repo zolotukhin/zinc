@@ -159,8 +159,8 @@ pub const Inventory = struct {
                 // than the startup model's context, as `nativeDefaultContextFor`
                 // does, and the server fits it to the card at load (main.zig
                 // fittedServePlan) where that model's memory is modelled.
-                const reduced_context = if (budget.bytes >= catalog.rocm_16gb_board_min_bytes) catalog.rocm16GbContext(model.*, budget.profile, backend) else null;
-                reduced_memory = reduced_context != null;
+                reduced_memory = budget.bytes >= catalog.rocm_16gb_board_min_bytes and catalog.rocm16GbContext(model.*, budget.profile, backend) != null;
+                const reduced_context = if (reduced_memory) catalog.rocm16GbFileContext(model.*, size) else null;
                 entry.preferred_context_length = reduced_context orelse catalog.nativeDefaultContext(model.*, backend);
             }
         }
@@ -191,10 +191,15 @@ fn isGguf(name: []const u8) bool {
     return name.len > 5 and std.ascii.eqlIgnoreCase(name[name.len - 5 ..], ".gguf");
 }
 
-/// MTP draft blocks sit beside their model (a managed `mtp.gguf`, upstream's
-/// `mtp-<model>.gguf`) and cannot be loaded on their own.
+/// MTP draft blocks and block drafters sit beside their model (a managed
+/// `mtp.gguf` or `dflash.gguf`, upstream's `mtp-<model>.gguf`, `dflash-<model>.gguf`
+/// or `dflash2-<model>.gguf`) and cannot be loaded on their own.
 fn isDraftBlock(name: []const u8) bool {
-    return std.mem.eql(u8, name, catalog.mtp_sidecar_file_name) or std.ascii.startsWithIgnoreCase(name, "mtp-");
+    for ([_][]const u8{ catalog.mtp_sidecar_file_name, catalog.block_drafter_file_name }) |installed|
+        if (std.mem.eql(u8, name, installed)) return true;
+    for ([_][]const u8{ "mtp-", "dflash-", "dflash2-" }) |prefix|
+        if (std.ascii.startsWithIgnoreCase(name, prefix)) return true;
+    return false;
 }
 
 /// Iteration checks the directory entry itself, so a symlink named `*.gguf`
@@ -365,11 +370,11 @@ test "explicit managed startup keeps its catalog id when the cache link targets 
     try std.testing.expectEqualStrings(blob, inventory.find(known.id).?.path);
 }
 
-test "MTP draft blocks beside a model are not offered as models" {
+test "draft files beside a model are not offered as models" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][]const u8{ "model.gguf", "mtp.gguf", "mtp-Qwen4-35B-A3B-Q8_0.gguf", "other.gguf" }) |name|
+    for ([_][]const u8{ "model.gguf", "mtp.gguf", "mtp-Qwen4-35B-A3B-Q8_0.gguf", "dflash.gguf", "dflash2-Qwen4-35B-A3B-Q8_0.gguf", "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "other.gguf" }) |name|
         try tmp.dir.writeFile(host_io.io, .{ .sub_path = name, .data = "fixture" });
     const path = try tmp.dir.realPathFileAlloc(host_io.io, "model.gguf", allocator);
     defer allocator.free(path);
@@ -421,9 +426,9 @@ test "the ROCm inventory advertises the tested context and fit independently of 
     defer inventory.deinit();
     // The reduced-memory path's tested 2,048 tokens win over Qwen 3.8's
     // 262,144-token default on a 16 GB board.
-    for ([_][]const u8{ qwen.id, muse.id }) |id| {
+    for ([_][]const u8{ qwen.id, muse.id }, [_]u32{ 2048, 114688 }) |id, context| {
         const entry = inventory.find(id).?;
-        try std.testing.expectEqual(@as(?u32, 2048), entry.preferred_context_length);
+        try std.testing.expectEqual(@as(?u32, context), entry.preferred_context_length);
         try std.testing.expect(entry.fits_current_gpu);
     }
     // A 32 GB board advertises the default.

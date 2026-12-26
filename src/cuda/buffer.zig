@@ -70,31 +70,6 @@ pub fn createBufferStaged(ctx: ?*shim.CudaCtx, size: usize) !CudaBuffer {
     return .{ .handle = handle, .size = size, .host_ptr = @ptrCast(cpu_ptr) };
 }
 
-/// A buffer at one contiguous device address whose first `device_bytes`,
-/// rounded up to the driver's allocation granule, are device memory. The rest
-/// has no memory behind it until `growBufferSplit` maps pinned system memory
-/// there, which kernels reach over the bus. ROCm only.
-/// @param ctx          Context that owns the allocation.
-/// @param size         Bytes the buffer holds.
-/// @param device_bytes How many of them to keep in device memory: at least one, at most `size`.
-/// @returns A buffer like any other: where it has memory, kernels, copies and `aliasBuffer` need not know which kind.
-/// @note Returns `error.CudaBufferAllocFailed` when the device part cannot be allocated or mapped.
-pub fn createBufferSplit(ctx: ?*shim.CudaCtx, size: usize, device_bytes: usize) !CudaBuffer {
-    const handle = shim.cuda_create_buffer_split(ctx, size, device_bytes);
-    if (handle == null) return error.CudaBufferAllocFailed;
-    return .{ .handle = handle, .size = size };
-}
-
-/// Map pinned system memory behind the first `bytes` of a `createBufferSplit`
-/// buffer that have none yet. What the buffer holds stays.
-/// @param ctx   Context that owns the allocation. The device must be idle.
-/// @param buf   The split buffer.
-/// @param bytes How many bytes from its start must have memory behind them.
-/// @note Returns `error.CudaBufferAllocFailed`, leaving the buffer as it was, when the system memory cannot be allocated or mapped.
-pub fn growBufferSplit(ctx: ?*shim.CudaCtx, buf: *CudaBuffer, bytes: usize) !void {
-    if (shim.cuda_grow_buffer_split(ctx, buf.handle, bytes) == 0) return error.CudaBufferAllocFailed;
-}
-
 /// Copy an existing host mapping (e.g. mmap'd weights) to a new device-local buffer.
 /// Unlike Metal's zero-copy wrapMmap, this performs a full host-to-device copy.
 /// @param ctx      CUDA context that will own the resulting device allocation.
@@ -106,6 +81,43 @@ pub fn uploadMmap(ctx: ?*shim.CudaCtx, host_ptr: *const anyopaque, size: usize) 
     const handle = shim.cuda_upload_mmap(ctx, host_ptr, size);
     if (handle == null) return error.CudaMmapUploadFailed;
     return .{ .handle = handle, .size = size };
+}
+
+/// Copy weights to pinned host memory that kernels read over PCIe through the
+/// buffer's device pointer, using no VRAM. ROCm only.
+pub fn uploadHostWeights(ctx: ?*shim.CudaCtx, host_ptr: *const anyopaque, size: usize) !CudaBuffer {
+    const handle = shim.cuda_upload_host_weights(ctx, host_ptr, size);
+    if (handle == null) return error.HostWeightAllocFailed;
+    return .{ .handle = handle, .size = size };
+}
+
+/// Sizes and offsets of reserved buffers are multiples of this.
+pub const map_page: usize = 2 << 20;
+
+/// ROCm only: `size` bytes of GPU addresses with no memory behind them yet
+/// (mapPages).
+pub fn reserveBuffer(ctx: ?*shim.CudaCtx, size: usize) !CudaBuffer {
+    const handle = shim.rocm_reserve_buffer(ctx, size) orelse return error.CudaBufferAllocFailed;
+    return .{ .handle = handle, .size = size };
+}
+
+/// Put device memory behind bytes [at, at + size) of a reserved buffer.
+pub fn mapPages(ctx: ?*shim.CudaCtx, buf: *const CudaBuffer, at: usize, size: usize) !void {
+    if (shim.rocm_map_pages(ctx, buf.handle, at, size, null) == 0) return error.CudaBufferAllocFailed;
+}
+
+/// Put host memory there instead.
+/// @returns That memory, for the CPU to fill.
+pub fn mapHostPages(ctx: ?*shim.CudaCtx, buf: *const CudaBuffer, at: usize, size: usize) ![]u8 {
+    var cpu: ?*anyopaque = null;
+    if (shim.rocm_map_pages(ctx, buf.handle, at, size, &cpu) == 0) return error.HostWeightAllocFailed;
+    return @as([*]u8, @ptrCast(cpu.?))[0..size];
+}
+
+/// Free the memory of every mapPages at byte `at` or after it, once all launches
+/// are done.
+pub fn unmapPages(ctx: ?*shim.CudaCtx, buf: *const CudaBuffer, at: usize) void {
+    shim.rocm_unmap_pages(ctx, buf.handle, at);
 }
 
 /// Create a lightweight view into an existing buffer's device allocation.
