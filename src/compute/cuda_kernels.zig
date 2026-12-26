@@ -1,17 +1,57 @@
-//! Kernel source shared by accelerator forwards because the context caches one module.
+//! Kernel source shared by accelerator forwards because the context caches one module,
+//! and the kernels that a build with -Dembed-kernels=true compiled from it.
 //! @section CUDA Runtime
 //!
 //! The HIP compiler resolves the common kernels, Inkling's text kernels, and
 //! Qwen4's kernels for a few rows and for its block drafter from this module,
 //! including after a server model switch.
 const std = @import("std");
-const is_rocm = std.mem.eql(u8, @import("build_options").backend, "rocm");
+const options = @import("build_options");
+const files = @import("../shaders/cuda/sources.zig");
+const shim = @import("../cuda/c.zig").shim;
+const is_rocm = std.mem.eql(u8, options.backend, "rocm");
 
-/// Files that only the ROCm module has.
-const rocm_only = "\n" ++ @embedFile("../shaders/cuda/inkling.cu") ++
-    "\n" ++ @embedFile("../shaders/cuda/inkling_dspark.cu") ++
-    "\n" ++ @embedFile("../shaders/cuda/qwen4_rows.cu") ++
-    "\n" ++ @embedFile("../shaders/cuda/qwen4_wide_rows.cu") ++
-    "\n" ++ @embedFile("../shaders/cuda/qwen4_dflash.cu");
+pub const source = joined(files.shared[0..if (is_rocm) files.shared.len else 1]);
 
-pub const source = @embedFile("../shaders/cuda/kernels.cu") ++ if (is_rocm) rocm_only else "";
+/// The packed Muse Glimmer engine's, a module of its own.
+pub const glimmer = joined(&files.glimmer);
+
+fn joined(comptime names: []const []const u8) [:0]const u8 {
+    comptime {
+        var text: [:0]const u8 = "";
+        for (names[1..]) |name| text = text ++ "\n" ++ @embedFile("../shaders/cuda/" ++ name);
+        return @embedFile("../shaders/cuda/" ++ names[0]) ++ text;
+    }
+}
+
+/// The GPU architectures whose kernels this build carries, `source` and
+/// `glimmer` for each, as tools/rocm_kernels.c compiled them.
+const built_in = if (@hasDecl(options, "rocm_kernels")) options.rocm_kernels else [0][]const u8{};
+const modules = .{ .{ "rocm-kernels-", source }, .{ "rocm-kernels-glimmer-", glimmer } };
+
+/// Let pipelines load the kernels this build carries instead of compiling them
+/// at the first start. Call it once, before the first pipeline.
+pub fn offerBuiltIn() void {
+    inline for (built_in) |arch| inline for (modules) |module| {
+        const kernels = @embedFile(module[0] ++ arch);
+        shim.rocm_offer_kernels(std.fmt.comptimePrint("{s}", .{arch}), kernels.ptr, kernels.len);
+    };
+}
+
+/// Whether this build carries the kernels for a GPU such as gfx1201. They start
+/// with their source's fingerprint, by which rocm_shim.c picks them.
+pub fn builtInFor(arch: []const u8) bool {
+    inline for (built_in) |name| if (std.mem.eql(u8, name, arch)) {
+        inline for (modules) |module| {
+            const kernels = @embedFile(module[0] ++ name);
+            if (std.mem.readInt(u64, kernels[0..8], .little) != std.hash.Fnv1a_64.hash(module[1])) return false;
+        }
+        return true;
+    };
+    return false;
+}
+
+test "a build carries the kernels of its own sources, or none" {
+    inline for (built_in) |arch| try std.testing.expect(builtInFor(arch));
+    try std.testing.expect(!builtInFor("gfx1100"));
+}

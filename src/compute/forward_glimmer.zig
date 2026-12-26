@@ -31,7 +31,7 @@ const is_rocm = std.mem.eql(u8, @import("build_options").backend, "rocm");
 const log = std.log.scoped(.forward_glimmer);
 const Buffer = buffer.CudaBuffer;
 const Token = plan.Token;
-pub const source = @embedFile("../shaders/cuda/glimmer_loops.cu") ++ "\n" ++ @embedFile("../shaders/cuda/glimmer.cu");
+pub const source = @import("cuda_kernels.zig").glimmer;
 /// This engine's module in the context (rocm_create_pipeline).
 pub const kernel_module = 1;
 

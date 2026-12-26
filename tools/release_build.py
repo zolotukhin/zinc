@@ -100,6 +100,8 @@ tar -xf /input/source.tar -C /tmp/source
 if [ "$ZINC_RELEASE_BACKEND" = rocm ]; then
   bash /tmp/source/scripts/rocm_userspace.sh /tmp/source/config/release/targets.json
   export LD_LIBRARY_PATH=/opt/rocm/lib
+  # Compile the GPU kernels here, so that a first start need not.
+  embed=-Dembed-kernels=true
 else
   apt_install libvulkan-dev
   export ZINC_VULKAN_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu
@@ -113,7 +115,7 @@ else
 fi
 cd /tmp/source
 export ZIG_GLOBAL_CACHE_DIR=/tmp/zig-global-cache
-./scripts/zig.sh build -Dtarget="$ZINC_RELEASE_TARGET" -Dcpu=baseline -Dbackend="$ZINC_RELEASE_BACKEND" -Dshaders=false -Doptimize=ReleaseFast -Dversion="$ZINC_RELEASE_VERSION" -Dcommit="$ZINC_RELEASE_COMMIT" --prefix /out
+./scripts/zig.sh build -Dtarget="$ZINC_RELEASE_TARGET" -Dcpu=baseline -Dbackend="$ZINC_RELEASE_BACKEND" -Dshaders=false -Doptimize=ReleaseFast -Dversion="$ZINC_RELEASE_VERSION" -Dcommit="$ZINC_RELEASE_COMMIT" ${embed:-} --prefix /out
 ./scripts/zig.sh build tokenize-tool -Dtarget="$ZINC_RELEASE_TARGET" -Dcpu=baseline -Dbackend="$ZINC_RELEASE_BACKEND" -Dshaders=false -Doptimize=ReleaseFast --prefix /out
 # A build-shell library path must not hide a broken standalone archive.
 unset LD_LIBRARY_PATH

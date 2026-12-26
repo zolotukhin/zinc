@@ -71,6 +71,14 @@ def inspect_binary(binary, spec):
     return {"libraries": sorted(libraries), "required_glibc": maximum, "runtime_paths": rpaths}
 
 
+def packaged_license(backend):
+    notices = [ROOT / "LICENSE"]
+    # The compiled GPU kernels hold parts of ROCm, whose notices go along.
+    if backend == "rocm":
+        notices.append(ROOT / "third_party/rocm/LICENSE")
+    return "\n".join(notice.read_text() for notice in notices)
+
+
 def package(args):
     release_version = version(args.version)
     commit = source_sha(args.commit or command_output(["git", "rev-parse", "HEAD"]).strip())
@@ -112,7 +120,7 @@ def package(args):
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, dest)
         shutil.copyfile(ROOT / "docs/releases/BINARY_README.md", tree / "README.md")
-        shutil.copyfile(ROOT / "LICENSE", tree / "LICENSE")
+        (tree / "LICENSE").write_text(packaged_license(spec["backend"]))
         signing = {"status": "unsigned"}
         if args.notary_receipt:
             require(spec["backend"] == "metal", "notarization is only valid for Metal")

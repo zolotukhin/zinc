@@ -24,9 +24,11 @@ executable contains one backend.
 | **HIP / ROCm** (AMD RDNA4), 0.5.1        | AMD Radeon AI PRO R9700 (`gfx1201`)                      | glibc 2.39+, ROCm 10.2.0 or newer with HIP, hipRTC, hipBLAS and HIP/rocWMMA headers | CLI, browser chat, HTTP API |
 | **Vulkan** (Intel; legacy on AMD), 0.5.1 | AMD Radeon AI PRO R9700 (0.4.0: Intel Arc Pro B70 / Xe2) | glibc 2.35+, Vulkan 1.3 loader and compatible GPU driver                            | CLI, browser chat, HTTP API |
 
-Vulkan archives include compiled shaders, so `glslc` is unnecessary. ROCm
-compiles kernels at runtime and still needs its development libraries and
-headers; use the [ROCm prerequisites](ROCM.md#runtime-prerequisites).
+Vulkan archives include compiled shaders, so `glslc` is unnecessary. HIP archives
+newer than 0.5.1 include compiled kernels as well; 0.5.1 compiles them at its
+first start, which takes a minute or more. The installer asks for ROCm's development
+libraries and headers either way; use the
+[ROCm prerequisites](ROCM.md#runtime-prerequisites).
 
 These are the release's tested GPU profiles, not a promise for every card with
 the same architecture. Other AMD GPUs, Metal previews and experimental CUDA

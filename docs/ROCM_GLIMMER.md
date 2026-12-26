@@ -222,7 +222,7 @@ sample with `temperature`, `top_p`, `top_k`, `repetition_penalty` and `seed`, li
   instructions.
 - A long prompt is read in one go. Requests that are decoding wait for it, about
   7 seconds for 24,000 tokens.
-- The first start compiles the engine's kernels, which takes 3 seconds more.
+- A source build compiles the engine's kernels at its first start, 3 seconds more.
 
 ## How it works
 

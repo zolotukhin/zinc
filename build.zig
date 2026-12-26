@@ -163,6 +163,38 @@ fn configureRocmModule(
     module.linkSystemLibrary("hipblas", .{});
 }
 
+/// The GPUs whose kernels -Dembed-kernels=true compiles: all that ZINC's ROCm
+/// build runs on (rocmKernelsBuildFor in src/cuda/device.zig).
+const rocm_kernel_archs = [_][]const u8{ "gfx1200", "gfx1201" };
+
+/// Compile the HIP kernels as a first start would, for `modules` to embed
+/// (offerBuiltIn in src/compute/cuda_kernels.zig). Needs hipRTC and no GPU.
+fn addRocmKernels(b: *std.Build, modules: []const *std.Build.Module) void {
+    const rocm_home = rocmHome(b);
+    const compiler = b.createModule(.{ .target = b.graph.host, .optimize = .ReleaseSafe, .link_libc = true });
+    compiler.addCSourceFile(.{ .file = b.path("tools/rocm_kernels.c"), .flags = &.{ "-std=c11", "-D__HIP_PLATFORM_AMD__=1" } });
+    compiler.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ rocm_home, "include" }) });
+    compiler.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ rocm_home, "lib" }) });
+    compiler.addRPath(.{ .cwd_relative = b.pathJoin(&.{ rocm_home, "lib" }) });
+    compiler.linkSystemLibrary("hiprtc", .{});
+    const tool = addExecutable(b, .{ .name = "zinc-rocm-kernels", .root_module = compiler });
+    const sources = @import("src/shaders/cuda/sources.zig");
+    const sets = [_]struct { []const u8, []const []const u8 }{
+        .{ "rocm-kernels-", &sources.shared },
+        .{ "rocm-kernels-glimmer-", &sources.glimmer },
+    };
+    for (rocm_kernel_archs) |arch| for (sets) |set| {
+        const name = b.fmt("{s}{s}", .{ set[0], arch });
+        const run = b.addRunArtifact(tool);
+        run.setName(b.fmt("compile {s}", .{name}));
+        run.setEnvironmentVariable("ROCM_PATH", rocm_home);
+        run.addArg(arch);
+        const kernels = run.addOutputFileArg(name);
+        for (set[1]) |file| run.addFileArg(b.path(b.fmt("src/shaders/cuda/{s}", .{file})));
+        for (modules) |module| module.addAnonymousImport(name, .{ .root_source_file = kernels });
+    };
+}
+
 fn configureLevelZeroModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -405,6 +437,7 @@ pub fn build(b: *std.Build) void {
     const bun_tests = full_tests or (b.option(bool, "bun-tests", "Run the Bun test suite in `zig build test` (default: true)") orelse true);
     const requested_gpu_tests = b.option(bool, "gpu-tests", "Enable hardware unit tests on a dedicated GPU worker") orelse false;
     const gpu_tests = full_tests or requested_gpu_tests;
+    const embed_kernels = b.option(bool, "embed-kernels", "ROCm: compile the GPU kernels now and carry them in the binary, so that a first start need not (default: false; release builds set it)") orelse false;
     const install_hot_bench = b.option(bool, "install-hot-bench", "Install the zinc-hot-bench binary as part of the default install step") orelse false;
 
     const is_linux = target.result.os.tag == .linux;
@@ -438,6 +471,9 @@ pub fn build(b: *std.Build) void {
     if (selected_backend == .level_zero and !is_linux) {
         @panic("-Dbackend=level_zero currently requires a Linux target (Intel GPU + Level Zero loader)");
     }
+    if (embed_kernels and selected_backend != .rocm) {
+        @panic("-Dembed-kernels=true is for -Dbackend=rocm");
+    }
 
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", build_version);
@@ -453,6 +489,7 @@ pub fn build(b: *std.Build) void {
     );
     build_options.addOption([]const u8, "optimize", @tagName(optimize));
     build_options.addOption([]const u8, "backend", @tagName(selected_backend));
+    if (embed_kernels) build_options.addOption([]const []const u8, "rocm_kernels", &rocm_kernel_archs);
 
     _ = b.addModule("host_io", .{
         .root_source_file = b.path("src/host_io.zig"),
@@ -1407,6 +1444,7 @@ pub fn build(b: *std.Build) void {
         configureVulkanModule(b, target, test_mod);
     }
 
+    if (embed_kernels) addRocmKernels(b, &.{ exe_mod, test_mod });
     const unit_tests = addTest(b, .{
         .root_module = test_mod,
     });

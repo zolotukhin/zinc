@@ -599,7 +599,18 @@ class ReleaseTest(unittest.TestCase):
         with patch.object(release_gpu, "output") as compile_tool, self.assertRaisesRegex(ValueError, "kernel source differs"):
             release_gpu.rocm_kernel_reference(self.root, self.root, self.root, 3, self.root, {})
         compile_tool.assert_not_called()
-        binary.write_bytes(b"binary prefix" + (ROOT / "src/shaders/cuda/kernels.cu").read_bytes() + b"\0suffix")
+        source = b"binary prefix" + (ROOT / "src/shaders/cuda/kernels.cu").read_bytes() + b"\0suffix"
+        def compiled(sources, *machines):
+            return b"".join(release_gpu.rocm_kernel_fingerprint(sources) + b"\x7fELF" + bytes(44) + bytes([machine, 0, 0, 0])
+                            for machine in machines)
+        for carried in (b"", compiled("shared", 0x4E) + compiled("glimmer", 0x48, 0x4E), compiled("shared", 0x48, 0x4E),
+                        compiled("shared", 0x48, 0x4E) + compiled("glimmer", 0x48, 0x48)):
+            binary.write_bytes(source + carried)
+            with patch.object(release_gpu, "output") as compile_tool, self.assertRaisesRegex(ValueError, "does not carry this source's compiled kernels"):
+                release_gpu.rocm_kernel_reference(self.root, self.root, self.root, 3, self.root, {})
+            compile_tool.assert_not_called()
+        # The fingerprint alone, as in the code that compares it, does not count.
+        binary.write_bytes(source + compiled("shared", 0x48, 0x4E) + compiled("glimmer", 0x48, 0x4E) + release_gpu.rocm_kernel_fingerprint("shared"))
         marker = "PASS 305 ROCm partial-tile/native-reference/route/quantizer/guard cases"
         for status, text in ((1, marker), (0, "PASS 304 ROCm partial-tile/native-reference/route/quantizer/guard cases"), (0, marker)):
             reaped = []
@@ -1301,6 +1312,14 @@ class ReleaseTest(unittest.TestCase):
         extracted = extract_archive(archive, self.root / "extract", "9.8.7", NATIVE, COMMIT)
         self.assertEqual(check_metadata(extracted, "9.8.7", NATIVE)["commit"], COMMIT)
         self.assertTrue((extracted / "bin/zinc").stat().st_mode & 0o111)
+
+    def test_rocm_archive_carries_the_notices_of_its_compiled_kernels(self):
+        own = (ROOT / "LICENSE").read_text()
+        self.assertEqual(release.packaged_license("vulkan"), own)
+        text = release.packaged_license("rocm")
+        self.assertTrue(text.startswith(own))
+        for part in ("rocWMMA: Copyright", "ROCm-Device-Libs Release License"):
+            self.assertIn(part, text)
 
     def test_package_refuses_source_identity_mismatch_and_existing_archive(self):
         tree = self.tree()
