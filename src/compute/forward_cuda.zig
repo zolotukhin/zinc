@@ -2316,10 +2316,21 @@ const PromptCache = struct {
     }
 };
 
-/// Asked between the chunks of a prompt whether to stop reading it.
-pub const PrefillStop = struct {
+/// What to do between two chunks of a prompt.
+pub const PromptNext = enum {
+    go_on,
+    /// Leave the device to others and come back for the rest.
+    pause,
+    /// Nobody waits for the reply any more.
+    give_up,
+};
+
+/// Asked between the chunks of a prompt.
+pub const PromptCheck = struct {
     context: *anyopaque,
-    stop: *const fn (*anyopaque) bool,
+    ask: *const fn (*anyopaque) PromptNext,
+    /// Where the prompt paused last, 0 if it has not.
+    paused_at: usize = 0,
 };
 
 /// What `PromptCache` holds besides its tokens, in system memory.
@@ -3050,8 +3061,10 @@ pub const ForwardCuda = struct {
     dflash_tried: bool = false,
     last_prefill_cached: usize = 0,
     /// Set for a served request, whose client may leave while its prompt is
-    /// read: prefillBatched then returns error.PromptStopped.
-    prefill_stop: ?PrefillStop = null,
+    /// read (error.PromptStopped), or whose prompt may have to wait for others
+    /// (error.PromptPaused: the same call reads on after `prefill_paused_at`).
+    prefill_check: ?PromptCheck = null,
+    prefill_paused_at: usize = 0,
     // Opt-in, single-slot prefix checkpoint. KV before the checkpoint remains
     // in place; recurrent/conv state and the NextN cross-input are copied out
     // before decode can advance them. Exact token equality guards every reuse.
@@ -6167,13 +6180,29 @@ pub const ForwardCuda = struct {
         const share = shared > self.last_prefill_cached and shared < checkpoint;
         var next: u32 = 0;
         var start: usize = self.last_prefill_cached;
+        // A prompt that lost its checkpoint while it paused is read to its end.
+        var may_pause = cache_on and (if (self.prefill_check) |check| self.last_prefill_cached >= check.paused_at else false);
         while (start < tokens.len) {
-            if (start > self.last_prefill_cached) if (self.prefill_stop) |check| if (check.stop(check.context)) {
-                // What was read serves the client's next try.
-                if (cache_on and start != checkpoint) self.checkpointPrompt(tokens[0..start]) catch {};
-                log.info("Stopped reading a prompt after {d} of {d} tokens", .{ start, tokens.len });
-                stopped = true;
-                return error.PromptStopped;
+            if (start > self.last_prefill_cached) if (self.prefill_check) |check| switch (check.ask(check.context)) {
+                .go_on => {},
+                .give_up => {
+                    // What was read serves the client's next try.
+                    if (cache_on and start != checkpoint) self.checkpointPrompt(tokens[0..start]) catch {};
+                    log.info("Stopped reading a prompt after {d} of {d} tokens", .{ start, tokens.len });
+                    stopped = true;
+                    return error.PromptStopped;
+                },
+                .pause => if (may_pause) {
+                    // Fails only if the device has (checkpointPrompt). Without
+                    // memory for the checkpoint the prompt is read on.
+                    if (start != checkpoint) try self.checkpointPrompt(tokens[0..start]);
+                    may_pause = self.promptContinues(tokens, prime_chunks) == start;
+                    if (may_pause) {
+                        self.prefill_paused_at = start;
+                        stopped = true;
+                        return error.PromptPaused;
+                    }
+                },
             };
             const span = self.spanChunks((if (share and start < shared) shared else tokens.len) - start, chunk);
             if (comptime is_rocm and !is_level_zero) if (span > 1) {
@@ -6540,18 +6569,25 @@ pub const ForwardCuda = struct {
         cache.valid = true;
     }
 
-    /// `prime_mtp`: this prefill primes the MTP head chunk by chunk, so the
-    /// checkpoint must carry a primed head (Qwen4: its residual and the MTP
-    /// KV rows of the prefix, written by the prefill that captured it).
-    fn restorePromptPrefix(self: *ForwardCuda, tokens: []const u32, prime_mtp: bool) !usize {
+    /// How many of `tokens` the checkpoint holds, if a prefill of them can go
+    /// on from it, else 0. `prime_mtp` as in restorePromptPrefix.
+    fn promptContinues(self: *ForwardCuda, tokens: []const u32, prime_mtp: bool) usize {
         const cache = if (self.promptCacheSlot().*) |*c| c else return 0;
         const n = cache.tokens.len;
         // The block drafter takes the head's place and asks nothing of a
         // checkpoint: it knows itself which positions it has seen (startText).
         const mtp_ready = !prime_mtp or self.dflash != null or (cache.mtp_primed and self.mtp != null and (self.q4 == null or self.mtp.?.q4 != null));
-        if (!cache.valid or n == 0 or n >= tokens.len or cache.force_block != self.force_block_ssm or !mtp_ready or
-            !std.mem.eql(u32, cache.tokens, tokens[0..@min(n, tokens.len)]))
-        {
+        if (!cache.valid or n >= tokens.len or cache.force_block != self.force_block_ssm or !mtp_ready) return 0;
+        return if (std.mem.eql(u32, cache.tokens, tokens[0..n])) n else 0;
+    }
+
+    /// `prime_mtp`: this prefill primes the MTP head chunk by chunk, so the
+    /// checkpoint must carry a primed head (Qwen4: its residual and the MTP
+    /// KV rows of the prefix, written by the prefill that captured it).
+    fn restorePromptPrefix(self: *ForwardCuda, tokens: []const u32, prime_mtp: bool) !usize {
+        const cache = if (self.promptCacheSlot().*) |*c| c else return 0;
+        const n = self.promptContinues(tokens, prime_mtp);
+        if (n == 0) {
             // A cold prefill will overwrite prefix KV, invalidating the backup.
             cache.valid = false;
             return 0;
@@ -6568,7 +6604,8 @@ pub const ForwardCuda = struct {
             // prefillBatched advances this count from here, as for a cold prefill.
             if (self.q4 != null) self.mtp_prefill_tokens = n;
         }
-        log.info("Reused {d}/{d} prompt tokens from a recurrent checkpoint", .{ n, tokens.len });
+        const paused_at = if (self.prefill_check) |check| check.paused_at else 0;
+        if (n != paused_at) log.info("Reused {d}/{d} prompt tokens from a recurrent checkpoint", .{ n, tokens.len });
         return n;
     }
 

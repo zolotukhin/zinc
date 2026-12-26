@@ -2071,7 +2071,7 @@ test "every cache-reading attention pipeline is created by the KV format" {
 
 test "the server's per-token prefill fallback stops for a cancelled request" {
     const serve = @embedFile("server/cuda_serve.zig");
-    try expectContainsNear(serve, "// Fallback: per-token B=1 decodeBatch prefill", "while (k < np) : (k += 1) {\n                        if (self.requestCancelled(req.id)) {", 600);
+    try expectContainsNear(serve, "// Fallback: per-token B=1 decodeBatch prefill", "while (k < np) : (k += 1) {\n                if (self.requestCancelled(req.id)) {", 600);
     // The handler wakes during the prefill to check its client and cancels
     // the request once the client has gone.
     const main_src = @embedFile("main.zig");

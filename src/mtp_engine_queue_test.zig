@@ -6,11 +6,15 @@ const serving = @import("server/cuda_serve.zig");
 const Scheduler = @import("scheduler/scheduler.zig").Scheduler;
 
 fn fixture(capability: serving.MtpCapability) !serving.ServeEngine {
+    return fixtureSlots(capability, 1);
+}
+
+fn fixtureSlots(capability: serving.MtpCapability, slots: u32) !serving.ServeEngine {
     return .{
         .allocator = std.testing.allocator,
         // Queue operations must not touch the GPU forward.
         .fwd = .{ .qwen = undefined },
-        .sched = try Scheduler.init(std.testing.allocator, 1),
+        .sched = try Scheduler.init(std.testing.allocator, slots),
         .eos = 999,
         .eot = null,
         .slot_ctx = 16,
@@ -188,13 +192,44 @@ test "a prompt is read on only while its client waits for it" {
     var other = serving.ReqChannel{};
     var watch = serving.PromptWatch{ .engine = &engine, .id = try engine.submit(&.{ 1, 2 }, 4, &chan) };
     _ = try engine.submit(&.{ 3, 4 }, 4, &other);
-    try std.testing.expect(!serving.PromptWatch.gone(&watch));
+    try std.testing.expectEqual(.go_on, serving.PromptWatch.ask(&watch));
     engine.cancel(&other);
-    try std.testing.expect(!serving.PromptWatch.gone(&watch));
+    try std.testing.expectEqual(.go_on, serving.PromptWatch.ask(&watch));
     engine.cancel(&chan);
-    try std.testing.expect(serving.PromptWatch.gone(&watch));
+    try std.testing.expectEqual(.give_up, serving.PromptWatch.ask(&watch));
     // A request that is no longer registered has no one waiting either.
     chan.cancelled = false;
     engine.finish(watch.id, &chan);
-    try std.testing.expect(serving.PromptWatch.gone(&watch));
+    try std.testing.expectEqual(.give_up, serving.PromptWatch.ask(&watch));
+}
+
+test "a prompt pauses for replies once its turn is over, and for a request that a free slot could take" {
+    var engine = try fixtureSlots(.{ .unavailable_reason = "" }, 2);
+    defer destroyFixture(&engine);
+    var clock = try host_io.Timer.start();
+    var chans: [3]serving.ReqChannel = @splat(.{});
+    const id = try engine.submit(&.{ 1, 2 }, 4, &chans[0]);
+    try std.testing.expect(try engine.sched.admitNext() != null);
+    var watch = serving.PromptWatch{ .engine = &engine, .id = id, .clock = &clock, .since = clock.read() };
+    const ask = serving.PromptWatch.ask;
+    // Alone, or within its turn, it is read on.
+    engine.turns.read_ns = std.time.ns_per_hour;
+    try std.testing.expectEqual(.go_on, ask(&watch));
+    watch.replies = true;
+    try std.testing.expectEqual(.go_on, ask(&watch));
+    engine.turns.read = std.time.ns_per_hour;
+    try std.testing.expectEqual(.pause, ask(&watch));
+    watch.replies = false;
+    try std.testing.expectEqual(.go_on, ask(&watch));
+    // A second request finds the other slot free, a third finds none.
+    _ = try engine.submit(&.{ 3, 4 }, 4, &chans[1]);
+    try std.testing.expectEqual(.pause, ask(&watch));
+    try std.testing.expect(try engine.sched.admitNext() != null);
+    try std.testing.expectEqual(.go_on, ask(&watch));
+    _ = try engine.submit(&.{ 5, 6 }, 4, &chans[2]);
+    try std.testing.expectEqual(.go_on, ask(&watch));
+    // Without a clock prompts take no turns.
+    watch.clock = null;
+    watch.replies = true;
+    try std.testing.expectEqual(.go_on, ask(&watch));
 }
