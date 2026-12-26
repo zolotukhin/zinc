@@ -276,6 +276,8 @@ class Loop:
 
     def prologue(self):
         P = self.panels
+        # The compiler does not see that these instructions read scalar registers it may have just written.
+        self.scalar("s_wait_alu depctr_sa_sdst(0)")
         self.load_stage(0, 0)
         for p in range(P):
             self.load_weights(p, 0, ahead=0)
@@ -283,8 +285,7 @@ class Loop:
             self.load_packed(p, 0, ahead=0)
         self.load_scales(0, 0)
         # The first chain finishes one that never ran: zeros.
-        sums = [r for panel in self.sums for first in panel for r in range(first, first + 8)]
-        self.zero(sums + list(range(self.chains[1], self.chains[1] + 8)) + list(range(self.scales[1], self.scales[1] + 4)) + self.z[-1] + self.d[-1])
+        self.zero(list(range(self.chains[1], self.chains[1] + 8)) + list(range(self.scales[1], self.scales[1] + 4)) + self.z[-1] + self.d[-1])
         for r in range(self.rounds):
             self.store_stage(r, 0)
             self.load_stage(*((r + 1, 0) if r + 1 < self.rounds else (0, 1)))
@@ -388,6 +389,7 @@ class Loop:
         signalled, passed, step = None, None, {}
         inputs = lambda name: 2 * step.get(name, 0) + int(name[1])
         constants = {"4": 16, "%[c0]": 16 * 987654321}
+        value.update((first + j, made_up("before", first + j)) for panel in self.sums for first in panel for j in range(8))
         for number, item in self.trace(groups):
             kind = item["kind"]
             if waits is not None:
@@ -479,7 +481,7 @@ class Loop:
             for t in range(TILES):
                 products = [[sum((w % 2 + 1) * made_up("W", p, g, c, w) * made_up("X", g, t, plane, c, w) for c in range(4) for w in range(4)) for plane in (0, 1)] for g in range(groups)]
                 for j in range(8):
-                    want = 0
+                    want = made_up("before", self.sums[p][t] + j)
                     for g, (high, low) in enumerate(products):
                         whole = (j + 1) * (16 * 3 * high + 5 * low)
                         want += made_up("d", p, g, j) * (made_up("z", p, g, j) * made_up("so", g, t) - whole * made_up("sx", g, t))
@@ -531,7 +533,7 @@ class Loop:
         """The text, and the operands that must sit where it expects them."""
         name = "GLIMMER_LOOP_%d" % self.panels
         sums = [("[%d]" % p if self.panels > 1 else "") + "[%d]" % t for p in range(self.panels) for t in range(TILES)]
-        results = ", ".join('"=&{%s}"(F%s)' % (names(first, 8), at) for first, at in zip((r for panel in self.sums for r in panel), sums))
+        results = ", ".join('"+&{%s}"(F%s)' % (names(first, 8), at) for first, at in zip((r for panel in self.sums for r in panel), sums))
         lanes = ((self.lane16, "lane16"), (self.thread16, "thread16"), (self.token16, "token16"), (self.lane4, "lane4"))
         inputs = ", ".join('"{v%d}"((A).%s)' % lane for lane in lanes)
         kept = {r for r, _ in lanes} | {r for bank in self.free for r in bank} | {r for panel in self.sums for first in panel for r in range(first, first + 8)}

@@ -78,28 +78,105 @@ struct Row {
     unsigned spans[2];   // key spans that end at this row, for a sliding and for a global layer
 };
 
-// ---- the product ---------------------------------------------------------------------------------------------------
+// ---- a pass as a chain of launches --------------------------------------------------------------------------------------
 
 __device__ __forceinline__ unsigned uniform(unsigned v) { return (unsigned)__builtin_amdgcn_readfirstlane((int)v); }
+
+__device__ __forceinline__ unsigned long long uniform64(unsigned long long v) { return (unsigned long long)uniform((unsigned)(v >> 32)) << 32 | uniform((unsigned)v); }
+
+// A pass is some 370 launches, each in need of what those before it made. Launched in order, each would begin 2.5 us after
+// the last one's end. So launches do not wait for each other; their blocks do, in here, until `after` blocks have counted
+// themselves done in chain[0]. A queue places the blocks of its launches in order, so blocks only wait for blocks that
+// run. chain[2] is set if a wait gives up, which `best_token` reports.
+// While the blocks wait and the launches before them read no matrix, the memory is idle: once `from` blocks are done, the
+// first `askers` blocks ask for `pieces` x 4 KB each of what a matrix product is about to read, from page `page` of
+// `ahead` on, one piece every `pace` clocks. The product then finds that in the last-level cache.
+// launch_chain.zig works all of that out.
+struct Turn { unsigned after, from, page, pieces, askers, pace; };
+template <typename P> struct Chained { P push; Turn turn; };
+
+__device__ __forceinline__ unsigned shader_clock() {
+    unsigned c;
+    asm volatile("s_getreg_b32 %0, hwreg(HW_REG_SHADER_CYCLES_LO)" : "=s"(c));
+    return c;
+}
+__device__ __forceinline__ void take_turn(unsigned* chain, const u8* ahead, const Turn& turn) {
+    if (uniform(threadIdx.x) == 0u) { // a branch for a whole wave: past any other the compiler puts what it knows of the arguments into vector registers
+        const unsigned block = blockIdx.x + gridDim.x * (blockIdx.y + gridDim.y * blockIdx.z), pieces = block < turn.askers ? turn.pieces : 0u;
+        if (pieces != 0u) asm volatile("s_setreg_imm32_b32 hwreg(HW_REG_MODE, 24, 1), 1"); // or s_prefetch_data does nothing
+        unsigned asked = 0u, since = 0u, polls = 0u;
+        for (;;) {
+            const unsigned done = uniform(__hip_atomic_load(chain, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+            if ((int)(done - turn.after) >= 0) break;
+            const unsigned clock = shader_clock();
+            if ((int)(done - turn.from) < 0) since = clock;
+            else if (asked < pieces && clock - since >= asked * turn.pace) {
+                asm volatile("s_wait_alu depctr_sa_sdst(0)\n\ts_prefetch_data %0, 0, null, 31" : :
+                             "s"(uniform64((unsigned long long)ahead + (unsigned long long)(turn.page + asked * turn.askers + block) * 4096ull)));
+                ++asked;
+                continue;
+            }
+            __builtin_amdgcn_s_sleep(1);
+            if (++polls == 1u << 22) {
+                atomicOr(chain + 2, 1u);
+                break;
+            }
+        }
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    }
+    __syncthreads();
+}
+// The same within a launch, for what other blocks of it do: go on when `count` has come to `to`.
+__device__ __forceinline__ void wait_for(const unsigned* count, unsigned to, unsigned* chain) {
+    if (uniform(threadIdx.x) == 0u) {
+        for (unsigned polls = 0u; (int)(uniform(__hip_atomic_load(count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) - to) < 0;) {
+            __builtin_amdgcn_s_sleep(1);
+            if (++polls == 1u << 22) {
+                atomicOr(chain + 2, 1u);
+                break;
+            }
+        }
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    }
+    __syncthreads();
+}
+// The end of a block, after everything it writes.
+__device__ __forceinline__ void count_done(unsigned* chain) {
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        atomicAdd(chain, 1u);
+    }
+}
+// Memory that an earlier launch of the chain writes. The compiler takes what is behind a kernel argument that this kernel
+// only reads for the same all along, and could read it before the wait.
+template <typename V> __device__ __forceinline__ V* fresh(V* p) {
+    unsigned long long u = (unsigned long long)p;
+    asm volatile("" : "+s"(u));
+    return (V*)(__attribute__((address_space(1))) V*)u;
+}
+
+// ---- the product ---------------------------------------------------------------------------------------------------
+
 __device__ __forceinline__ unsigned panel_bytes(unsigned groups) { return groups / 2u * 4224u; }
 __device__ __forceinline__ unsigned group_offset(unsigned g) { return g / 2u * 4224u + 128u + (g & 1u) * 2048u; }
 
-// Rows 8h + i of `panel` times rows j of tiles first..first + TILES - 1. The weights stream once from memory, a group
+// Where a product begins and ends: groups from..to of `panel`, which has `all` of them. Both are even.
+struct Stretch { unsigned all, from, to; };
+
+// F += rows 8h + i of `panel` times rows j of tiles first..first + TILES - 1. The weights stream once from memory, a group
 // ahead; the inputs go through shared memory in two alternating groups. Integer products of a group are exact.
 template <unsigned TILES>
-__device__ __forceinline__ void product(const u8* __restrict__ w, const u8* __restrict__ x, const u8* __restrict__ xs, unsigned groups,
-                                        unsigned tiles, unsigned first, unsigned panel, unsigned (*stage)[TILES][1024], float (&F)[TILES][8]) {
-    const unsigned tid = threadIdx.x, lane = tid & 31u, j = lane & 15u;
-    const u8* wp = w + (size_t)panel * panel_bytes(groups);
-    const u8* xp = x + (size_t)first * 4096u + tid * 16u;
-    const u8* sp = xs + (size_t)first * 256u + j * 16u + 4u;
+__device__ __forceinline__ void add_product(const u8* __restrict__ w, const u8* __restrict__ x, const u8* __restrict__ xs, Stretch along,
+                                            unsigned tiles, unsigned first, unsigned panel, unsigned (*stage)[TILES][1024], float (&F)[TILES][8]) {
+    const unsigned tid = threadIdx.x, lane = tid & 31u, j = lane & 15u, groups = along.to - along.from;
+    const u8* wp = w + (size_t)panel * panel_bytes(along.all) + panel_bytes(along.from);
+    const u8* xp = x + ((size_t)along.from * tiles + first) * 4096u + tid * 16u;
+    const u8* sp = xs + ((size_t)along.from * tiles + first) * 256u + j * 16u + 4u;
     I32x8 H[TILES], L[TILES];
     uint4 nx[TILES], W[4];
     float2 S[TILES], nS[TILES];
-    for (unsigned t = 0; t < TILES; ++t) {
-        H[t] = L[t] = I32x8{};
-        for (unsigned i = 0; i < 8; ++i) F[t][i] = 0.0f;
-    }
+    for (unsigned t = 0; t < TILES; ++t) H[t] = L[t] = I32x8{};
     for (unsigned t = 0; t < TILES; ++t) nx[t] = load4(xp + t * 4096u);
     unsigned scales = 0u, next_scales = *(const unsigned*)(wp + lane * 4u);
     for (unsigned t = 0; t < TILES; ++t) nS[t] = *(const float2*)(sp + t * 256u);
@@ -156,18 +233,18 @@ struct LoopPlace {
     unsigned lane16, thread16, token16, lane4, pairs;
     unsigned long long w, x0, x1, s0, s1, xstep, sstep;
 };
-__device__ __forceinline__ LoopPlace loop_place(const u8* w, const u8* x, const u8* xs, unsigned groups, unsigned tiles, unsigned first, unsigned panel, const void* stage) {
+__device__ __forceinline__ LoopPlace loop_place(const u8* w, const u8* x, const u8* xs, Stretch along, unsigned tiles, unsigned first, unsigned panel, const void* stage) {
     const unsigned tid = threadIdx.x, lane = tid & 31u, shared = (unsigned)(size_t)(const __attribute__((address_space(3))) char*)stage;
     LoopPlace a;
     a.lane16 = shared + lane * 16u;
     a.thread16 = shared + tid * 16u;
     a.token16 = (lane & 15u) * 16u;
     a.lane4 = shared + lane * 4u;
-    a.pairs = groups / 2u;
-    a.w = (unsigned long long)w + (unsigned long long)uniform(panel) * panel_bytes(groups) - shared;
-    a.x0 = (unsigned long long)x + first * 4096ull - shared;
+    a.pairs = (along.to - along.from) / 2u;
+    a.w = (unsigned long long)w + (unsigned long long)uniform(panel) * panel_bytes(along.all) + panel_bytes(along.from) - shared;
+    a.x0 = (unsigned long long)x + (along.from * tiles + first) * 4096ull - shared;
     a.x1 = a.x0 + tiles * 4096ull;
-    a.s0 = (unsigned long long)xs + first * 256ull;
+    a.s0 = (unsigned long long)xs + (along.from * tiles + first) * 256ull;
     a.s1 = a.s0 + tiles * 256ull;
     a.xstep = tiles * 8192ull;
     a.sstep = tiles * 512ull;
@@ -180,14 +257,22 @@ __device__ __forceinline__ LoopPlace loop_place(const u8* w, const u8* x, const 
 
 #ifndef GLIMMER_PLAIN_LOOPS
 template <>
-__device__ __forceinline__ void product<4>(const u8* __restrict__ w, const u8* __restrict__ x, const u8* __restrict__ xs, unsigned groups, unsigned tiles,
-                                           unsigned first, unsigned panel, unsigned (*stage)[4][1024], float (&F)[4][8]) {
-    LoopPlace a = loop_place(w, x, xs, groups, tiles, first, panel, stage);
+__device__ __forceinline__ void add_product<4>(const u8* __restrict__ w, const u8* __restrict__ x, const u8* __restrict__ xs, Stretch along, unsigned tiles,
+                                               unsigned first, unsigned panel, unsigned (*stage)[4][1024], float (&F)[4][8]) {
+    LoopPlace a = loop_place(w, x, xs, along, tiles, first, panel, stage);
     F32x8 R[4];
+    for (unsigned t = 0; t < 4; ++t) for (unsigned i = 0; i < 8; ++i) R[t][i] = F[t][i];
     asm volatile(GLIMMER_LOOP_1 : GLIMMER_LOOP_1_SUMS(R), GLIMMER_LOOP_OPERANDS(a) : GLIMMER_LOOP_INPUTS(a), GLIMMER_LOOP_1_LANES(a) : "memory", "scc", GLIMMER_LOOP_1_CLOBBERS);
     for (unsigned t = 0; t < 4; ++t) for (unsigned i = 0; i < 8; ++i) F[t][i] = R[t][i];
 }
 #endif
+
+template <unsigned TILES>
+__device__ __forceinline__ void product(const u8* __restrict__ w, const u8* __restrict__ x, const u8* __restrict__ xs, unsigned groups, unsigned tiles,
+                                        unsigned first, unsigned panel, unsigned (*stage)[TILES][1024], float (&F)[TILES][8]) {
+    for (unsigned t = 0; t < TILES; ++t) for (unsigned i = 0; i < 8; ++i) F[t][i] = 0.0f;
+    add_product<TILES>(w, x, xs, {groups, 0u, groups}, tiles, first, panel, stage, F);
+}
 
 // The same for PANELS neighbouring panels a wave: F[panel][tile]. Two panels read a tile's inputs from shared memory once,
 // which saves time and power, but leave half as many blocks to spread over the processors.
@@ -197,9 +282,9 @@ __device__ __forceinline__ void products(const u8* __restrict__ w, const u8* __r
     if constexpr (PANELS == 1) product<TILES>(w, x, xs, groups, tiles, first, panel, stage, F[0]);
     else {
         static_assert(TILES == 4 && PANELS == 2);
-        LoopPlace a = loop_place(w, x, xs, groups, tiles, first, panel, stage);
+        LoopPlace a = loop_place(w, x, xs, {groups, 0u, groups}, tiles, first, panel, stage);
         unsigned long long second = a.w + panel_bytes(groups);
-        F32x8 R[2][4];
+        F32x8 R[2][4] = {};
         asm volatile(GLIMMER_LOOP_2 : GLIMMER_LOOP_2_SUMS(R), GLIMMER_LOOP_OPERANDS(a), [w1] "+&s"(second) : GLIMMER_LOOP_INPUTS(a), GLIMMER_LOOP_2_LANES(a) : "memory", "scc", GLIMMER_LOOP_2_CLOBBERS);
         for (unsigned p = 0; p < 2; ++p) for (unsigned t = 0; t < 4; ++t) for (unsigned i = 0; i < 8; ++i) F[p][t][i] = R[p][t][i];
     }
@@ -246,23 +331,30 @@ __device__ __forceinline__ void store_group(float* p, const float (&v)[16]) {
     for (unsigned k = 0; k < 4; ++k) *(float4*)(p + (k & 1u) * 4u + (k >> 1) * 16u) = make_float4(v[k * 4u], v[k * 4u + 1u], v[k * 4u + 2u], v[k * 4u + 3u]);
 }
 
-struct ProductPush { unsigned groups, tiles, rows, stride; };
-
-// Plain rows: y[row][matrix row]. grid = {tiles / TILES, panels / 8}, 256 threads.
+// Plain rows: y[row][matrix row].
 template <unsigned TILES>
-__device__ __forceinline__ void plain(const u8* w, const u8* x, const u8* xs, float* y, ProductPush pc) {
-    __shared__ unsigned stage[2][TILES][1024];
-    const unsigned lane = threadIdx.x & 31u, first = blockIdx.x * TILES, panel = blockIdx.y * 8u + (threadIdx.x >> 5);
-    float F[TILES][8];
-    product<TILES>(w, x, xs, pc.groups, pc.tiles, first, panel, stage, F);
+__device__ __forceinline__ void put_plain(const float (&F)[TILES][8], float* y, unsigned stride, unsigned panel, unsigned first, unsigned rows) {
+    const unsigned lane = threadIdx.x & 31u;
     #pragma unroll
     for (unsigned t = 0; t < TILES; ++t) {
         const unsigned row = (first + t) * 16u + (lane & 15u);
-        if (row >= pc.rows) continue;
-        float* out = y + (size_t)row * pc.stride + panel * 16u + (lane >> 4) * 8u;
+        if (row >= rows) continue;
+        float* out = y + (size_t)row * stride + panel * 16u + (lane >> 4) * 8u;
         *(float4*)out = make_float4(F[t][0], F[t][1], F[t][2], F[t][3]);
         *(float4*)(out + 4) = make_float4(F[t][4], F[t][5], F[t][6], F[t][7]);
     }
+}
+
+struct ProductPush { unsigned groups, tiles, rows, stride; };
+
+// grid = {tiles / TILES, panels / 8}, 256 threads.
+template <unsigned TILES>
+__device__ __forceinline__ void plain(const u8* w, const u8* x, const u8* xs, float* y, ProductPush pc) {
+    __shared__ unsigned stage[2][TILES][1024];
+    const unsigned first = blockIdx.x * TILES, panel = blockIdx.y * 8u + (threadIdx.x >> 5);
+    float F[TILES][8];
+    product<TILES>(w, x, xs, pc.groups, pc.tiles, first, panel, stage, F);
+    put_plain(F, y, pc.stride, panel, first, pc.rows);
 }
 
 // ---- queries, gates, keys and values ---------------------------------------------------------------------------------
@@ -382,6 +474,19 @@ __device__ __forceinline__ void front(const u8* w, const u8* x, const u8* xs, co
 
 // ---- the feed-forward block's first half -------------------------------------------------------------------------------
 
+// silu(gate) x up, from the sums of a panel of 8 gate and 8 up rows. Lanes 0..15 hold the gates, 16..31 the ups: each half
+// makes four of the eight products.
+__device__ __forceinline__ float4 gated(const float (&sums)[8]) {
+    const bool half = (threadIdx.x & 16u) != 0u;
+    float a[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        const float other = across(half ? sums[i] : sums[i + 4u]);
+        const float g = half ? other : sums[i], u = half ? sums[i + 4u] : other;
+        a[i] = __fmul_rn(__fmul_rn(g, sigmoid(g)), u);
+    }
+    return make_float4(a[0], a[1], a[2], a[3]);
+}
+
 // Panels of 8 gate and 8 up rows: silu(gate) x up of 64 x PANELS inner rows to a block of threads. The last of the blocks
 // that make 256 inner rows quantizes them as the next product's input, so that needs no launch of its own.
 // `done`: a counter for each 256 inner rows and block of tiles, never reset (it moves by 4 a layer).
@@ -398,14 +503,8 @@ __device__ __forceinline__ void gate_up(const u8* w, const u8* x, const u8* xs, 
         #pragma unroll
         for (unsigned t = 0; t < TILES; ++t) {
             const unsigned row = (first + t) * 16u + j;
-            float a[4];
-            // Lanes 0..15 hold the gates, 16..31 the ups: each half makes four of the eight products.
-            for (unsigned i = 0; i < 4; ++i) {
-                const float other = across(half ? F[p][t][i] : F[p][t][i + 4u]);
-                const float g = half ? other : F[p][t][i], u = half ? F[p][t][i + 4u] : other;
-                a[i] = __fmul_rn(__fmul_rn(g, sigmoid(g)), u);
-            }
-            if (row < pc.rows) *(float4*)(act + (size_t)row * kInner + (panel + p) * 8u + half * 4u) = make_float4(a[0], a[1], a[2], a[3]);
+            const float4 a = gated(F[p][t]);
+            if (row < pc.rows) *(float4*)(act + (size_t)row * kInner + (panel + p) * 8u + half * 4u) = a;
         }
     const unsigned g = blockIdx.y * PANELS / 4u;
     __threadfence();
@@ -420,6 +519,77 @@ __device__ __forceinline__ void gate_up(const u8* w, const u8* x, const u8* xs, 
         float v[16];
         load_group(act + (size_t)row * kInner + g * 256u + group_column(j), v);
         put_group(v, out, out_scales, g, pc.tiles, row);
+    }
+}
+
+// ---- the feed-forward block in one launch ------------------------------------------------------------------------------
+
+// A launch's end leaves processors idle one after another, and the next cannot begin before the last block is done. The
+// feed-forward block's two products are most of a pass, so for up to 64 rows one launch does both. Its blocks stay and draw
+// tickets from work[0]: 312 units of 8 panels of gate and up rows (gate_up above), and 52 units of 8 panels of down rows.
+// Ticket `early` is the first for a unit of down rows. Such a unit goes along its 78 groups in stretches of 26 and waits
+// before each, until work[1 + stretch] says that the groups are there.
+// grid = blocks, 256 threads.
+struct FeedPush { unsigned tiles, rows, early, ticket, ready; }; // work[0] and work[1..3] before this launch
+template <unsigned TILES>
+__device__ __forceinline__ void feed_forward(const u8* gate_up, const u8* down, const u8* x, const u8* xs, float* act, u8* mid, u8* mid_scales, unsigned* done,
+                                             float* y, unsigned* chain, FeedPush pc) {
+    constexpr unsigned kGroups = kInner / 256u, kStretch = kGroups / 3u, kGateUps = 4u * kGroups, kDowns = kWidth / 128u;
+    __shared__ unsigned stage[2][TILES][1024];
+    unsigned* const note = &stage[1][0][0]; // free from the end of a product to the first barrier of the next one
+    unsigned* const work = chain + 8;
+    const unsigned tid = threadIdx.x, lane = tid & 31u, half = lane >> 4, j = lane & 15u;
+    if (tid == 0u) note[0] = atomicAdd(work, 1u) - pc.ticket;
+    __syncthreads();
+    unsigned ticket = uniform(note[0]), at = 0u;
+    float F[TILES][8] = {};
+    #pragma nounroll
+    while (ticket < kGateUps + kDowns) {
+        const bool downs = ticket - pc.early < kDowns;
+        const unsigned unit = downs ? ticket - pc.early : ticket < pc.early ? ticket : ticket - kDowns, panel = unit * 8u + (tid >> 5);
+        if (downs) wait_for(work + 1u + at / kStretch, pc.ready + kStretch, chain);
+        const Stretch along = downs ? Stretch{kGroups, at, at + kStretch} : Stretch{kWidth / 256u, 0u, kWidth / 256u};
+        add_product<TILES>(downs ? down : gate_up, downs ? mid : x, downs ? mid_scales : xs, along, pc.tiles, 0u, panel, stage, F);
+        if (downs) {
+            at += kStretch;
+            if (at < kGroups) continue;
+            at = 0u;
+            put_plain(F, y, kWidth, panel, 0u, pc.rows);
+            __syncthreads();
+            if (tid == 0u) note[0] = atomicAdd(work, 1u) - pc.ticket;
+            __syncthreads();
+            ticket = uniform(note[0]);
+        } else {
+            #pragma unroll
+            for (unsigned t = 0; t < TILES; ++t) {
+                const float4 a = gated(F[t]);
+                const unsigned row = t * 16u + j;
+                if (row < pc.rows) *(float4*)(act + (size_t)row * kInner + panel * 8u + half * 4u) = a;
+            }
+            const unsigned g = unit / 4u;
+            __threadfence();
+            __syncthreads();
+            if (tid == 0u) {
+                note[0] = atomicAdd(work, 1u) - pc.ticket;
+                note[1] = atomicAdd(done + g, 1u) & 3u;
+            }
+            __syncthreads();
+            ticket = uniform(note[0]);
+            if (uniform(note[1]) == 3u) {
+                __threadfence();
+                #pragma unroll 1
+                for (unsigned t = 0; t < TILES; ++t) {
+                    const unsigned row = t * 16u + (tid >> 4);
+                    float v[16];
+                    load_group(act + (size_t)row * kInner + g * 256u + group_column(j), v);
+                    put_group(v, mid, mid_scales, g, pc.tiles, row);
+                }
+                __threadfence();
+                __syncthreads();
+                if (tid == 0u) atomicAdd(work + 1u + g / kStretch, 1u);
+            }
+        }
+        for (unsigned t = 0; t < TILES; ++t) for (unsigned i = 0; i < 8; ++i) F[t][i] = 0.0f;
     }
 }
 
@@ -1085,8 +1255,9 @@ __device__ __forceinline__ void head(const u8* w, const u8* x, const u8* xs, flo
     if (half == 0u && row < pc.rows) best[(size_t)row * pc.blocks + blockIdx.y] = make_float2(value, __uint_as_float(id));
 }
 
-// The best of a row's blocks. out[row] = (token, its raw logit). grid = rows, 256 threads.
-__device__ __forceinline__ void best_token(const float2* best, unsigned* out, unsigned blocks) {
+// The best of a row's blocks. out[row] = (token, its raw logit); no token if a block of the chain ran before its turn.
+// grid = rows, 256 threads.
+__device__ __forceinline__ void best_token(const float2* best, unsigned* out, const unsigned* chain, unsigned blocks) {
     __shared__ float2 tops[256];
     const unsigned tid = threadIdx.x, row = blockIdx.x;
     float value = -__builtin_inff();
@@ -1107,7 +1278,7 @@ __device__ __forceinline__ void best_token(const float2* best, unsigned* out, un
         }
         __syncthreads();
     }
-    if (tid == 0u) *(uint2*)(out + row * 2u) = make_uint2(id, __float_as_uint(value));
+    if (tid == 0u) *(uint2*)(out + row * 2u) = make_uint2(__hip_atomic_load(chain + 2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) ? ~0u : id, __float_as_uint(value));
 }
 
 // How many threads of the workgroup's have `n` of something, in all: every thread gets the sum. Two barriers.
@@ -1611,64 +1782,82 @@ __device__ __forceinline__ void clear(u8* out, unsigned long long bytes) {
 
 } // namespace glimmer
 #define GLIMMER_KERNEL(NAME, THREADS, WAVES) extern "C" __global__ __launch_bounds__(THREADS) __attribute__((amdgpu_waves_per_eu(WAVES))) void NAME
+// The last arguments and the body of a kernel whose launches are part of a chain.
+#define GLIMMER_CHAIN(PUSH) unsigned* chain, const unsigned char* ahead, glimmer::Chained<PUSH> pc
+#define GLIMMER_IN_TURN(...) { glimmer::take_turn(chain, ahead, pc.turn); __VA_ARGS__; glimmer::count_done(chain); }
 #define GLIMMER_TILES(T, FRONT_WAVES, WAVES)                                                                                                       \
     GLIMMER_KERNEL(glimmer_front_t##T, 256, FRONT_WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, const glimmer::Row* rows, const float* q_norm, \
         const float* k_norm, const float2* fine, const float2* coarse, unsigned char* queries, float* gates, unsigned char* cache, unsigned char* record, \
-        unsigned char* tails, glimmer::FrontPush pc) { glimmer::front<T>(w, x, xs, rows, q_norm, k_norm, fine, coarse, queries, gates, cache, record, tails, pc); } \
-    GLIMMER_KERNEL(glimmer_product_t##T, 256, WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, float* y, glimmer::ProductPush pc) { \
-        glimmer::plain<T>(w, x, xs, y, pc); }                                                                                                       \
-    GLIMMER_KERNEL(glimmer_head_t##T, 256, WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, float2* best, float* logits, glimmer::HeadPush pc) { \
-        glimmer::head<T>(w, x, xs, best, logits, pc); }                                                                                                  \
+        unsigned char* tails, GLIMMER_CHAIN(glimmer::FrontPush))                                                                                   \
+        GLIMMER_IN_TURN(glimmer::front<T>(w, glimmer::fresh(x), glimmer::fresh(xs), rows, q_norm, k_norm, fine, coarse, queries, gates, cache, record, tails, pc.push)) \
+    GLIMMER_KERNEL(glimmer_product_t##T, 256, WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, float* y, GLIMMER_CHAIN(glimmer::ProductPush)) \
+        GLIMMER_IN_TURN(glimmer::plain<T>(w, glimmer::fresh(x), glimmer::fresh(xs), y, pc.push))                                                    \
+    GLIMMER_KERNEL(glimmer_head_t##T, 256, WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, float2* best, float* logits, \
+        GLIMMER_CHAIN(glimmer::HeadPush)) GLIMMER_IN_TURN(glimmer::head<T>(w, glimmer::fresh(x), glimmer::fresh(xs), best, logits, pc.push))        \
     GLIMMER_KERNEL(glimmer_draft_front_t##T, 256, FRONT_WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, const glimmer::Kept* places, \
         const float* q_norm, const float* k_norm, const float2* fine, const float2* coarse, unsigned char* queries, unsigned char* own, unsigned char* cache, \
-        glimmer::DraftFrontPush pc) { glimmer::draft_front<T>(w, x, xs, places, q_norm, k_norm, fine, coarse, queries, own, cache, pc); }           \
-    GLIMMER_KERNEL(glimmer_draft_head_t##T, 256, WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, float2* best, glimmer::HeadPush pc) { \
-        glimmer::draft_head<T>(w, x, xs, best, pc); }
+        GLIMMER_CHAIN(glimmer::DraftFrontPush))                                                                                                    \
+        GLIMMER_IN_TURN(glimmer::draft_front<T>(w, glimmer::fresh(x), glimmer::fresh(xs), places, q_norm, k_norm, fine, coarse, queries, own, cache, pc.push)) \
+    GLIMMER_KERNEL(glimmer_draft_head_t##T, 256, WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, float2* best, \
+        GLIMMER_CHAIN(glimmer::HeadPush)) GLIMMER_IN_TURN(glimmer::draft_head<T>(w, glimmer::fresh(x), glimmer::fresh(xs), best, pc.push))
+#define GLIMMER_FEED(T, WAVES)                                                                                                                      \
+    GLIMMER_KERNEL(glimmer_feed_t##T, 256, WAVES)(const unsigned char* gate_up, const unsigned char* down, const unsigned char* x, const unsigned char* xs, float* act, \
+        unsigned char* mid, unsigned char* mid_scales, unsigned* done, float* y, GLIMMER_CHAIN(glimmer::FeedPush))                                  \
+        GLIMMER_IN_TURN(glimmer::feed_forward<T>(gate_up, down, glimmer::fresh(x), glimmer::fresh(xs), act, glimmer::fresh(mid), glimmer::fresh(mid_scales), done, y, chain, pc.push))
+GLIMMER_FEED(1, 12)
+GLIMMER_FEED(2, 9)
+GLIMMER_FEED(4, 8)
+#undef GLIMMER_FEED
 GLIMMER_TILES(1, 12, 12)
 GLIMMER_TILES(2, 9, 9)
 GLIMMER_TILES(4, 6, 6)
 #undef GLIMMER_TILES
 #define GLIMMER_GATE_UP(NAME, T, PANELS, WAVES)                                                                                                    \
     GLIMMER_KERNEL(NAME, 256, WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, float* act, unsigned char* out,       \
-        unsigned char* out_scales, unsigned* done, glimmer::ProductPush pc) { glimmer::gate_up<T, PANELS>(w, x, xs, act, out, out_scales, done, pc); }
+        unsigned char* out_scales, unsigned* done, GLIMMER_CHAIN(glimmer::ProductPush))                                                             \
+        GLIMMER_IN_TURN(glimmer::gate_up<T, PANELS>(w, glimmer::fresh(x), glimmer::fresh(xs), act, out, out_scales, done, pc.push))
 GLIMMER_GATE_UP(glimmer_gate_up_t1, 1, 1, 12)
 GLIMMER_GATE_UP(glimmer_gate_up_t2, 2, 1, 9)
 GLIMMER_GATE_UP(glimmer_gate_up_t4, 4, 1, 6)
 GLIMMER_GATE_UP(glimmer_gate_up_wide, 4, 2, 6)
 #undef GLIMMER_GATE_UP
-GLIMMER_KERNEL(glimmer_norm, 416, 10)(float* hidden, const float* delta, const float* after, const float* before, unsigned char* x, unsigned char* xs, float* tap, glimmer::NormPush pc) {
-    glimmer::norm(hidden, delta, after, before, x, xs, tap, pc);
-}
-GLIMMER_KERNEL(glimmer_embed, 416, 10)(const unsigned char* table, const unsigned* tokens, float* hidden, glimmer::EmbedPush pc) { glimmer::embed(table, tokens, hidden, pc); }
+GLIMMER_KERNEL(glimmer_norm, 416, 10)(float* hidden, const float* delta, const float* after, const float* before, unsigned char* x, unsigned char* xs, float* tap,
+    GLIMMER_CHAIN(glimmer::NormPush)) GLIMMER_IN_TURN(glimmer::norm(glimmer::fresh(hidden), glimmer::fresh(delta), after, before, x, xs, tap, pc.push))
+GLIMMER_KERNEL(glimmer_embed, 416, 10)(const unsigned char* table, const unsigned* tokens, float* hidden, GLIMMER_CHAIN(glimmer::EmbedPush))
+    GLIMMER_IN_TURN(glimmer::embed(table, tokens, hidden, pc.push))
 GLIMMER_KERNEL(glimmer_attention, 512, 8)(const unsigned char* queries, const unsigned char* cache, const unsigned char* tails, const glimmer::Row* rows, const glimmer::Span* spans,
-    unsigned char* partials, glimmer::AttentionPush pc) { glimmer::attention(queries, cache, tails, rows, spans, partials, pc); }
+    unsigned char* partials, GLIMMER_CHAIN(glimmer::AttentionPush))
+    GLIMMER_IN_TURN(glimmer::attention(glimmer::fresh(queries), glimmer::fresh(cache), glimmer::fresh(tails), rows, spans, partials, pc.push))
 GLIMMER_KERNEL(glimmer_attention_fold, 256, 5)(const unsigned char* queries, const unsigned char* cache, const glimmer::Row* rows, const glimmer::Span* spans, unsigned char* partials,
-    glimmer::AttentionPush pc) { glimmer::attention_fold(queries, cache, rows, spans, partials, pc); }
-GLIMMER_KERNEL(glimmer_finish, 512, 8)(const unsigned char* partials, const float* gates, const glimmer::Row* rows, unsigned char* x, unsigned char* xs, glimmer::FinishPush pc) {
-    glimmer::finish(partials, gates, rows, x, xs, pc);
-}
+    GLIMMER_CHAIN(glimmer::AttentionPush)) GLIMMER_IN_TURN(glimmer::attention_fold(glimmer::fresh(queries), glimmer::fresh(cache), rows, spans, partials, pc.push))
+GLIMMER_KERNEL(glimmer_finish, 512, 8)(const unsigned char* partials, const float* gates, const glimmer::Row* rows, unsigned char* x, unsigned char* xs,
+    GLIMMER_CHAIN(glimmer::FinishPush)) GLIMMER_IN_TURN(glimmer::finish(glimmer::fresh(partials), glimmer::fresh(gates), rows, x, xs, pc.push))
+GLIMMER_KERNEL(glimmer_best_token, 256, 10)(const float2* best, unsigned* out, GLIMMER_CHAIN(unsigned)) GLIMMER_IN_TURN(glimmer::best_token(glimmer::fresh(best), out, chain, pc.push))
+GLIMMER_KERNEL(glimmer_top_list, 256, 10)(const float2* best, const float* logits, float2* list, GLIMMER_CHAIN(glimmer::TopPush))
+    GLIMMER_IN_TURN(glimmer::top_list(glimmer::fresh(best), glimmer::fresh(logits), list, pc.push))
+GLIMMER_KERNEL(glimmer_draft_input, 416, 10)(const float* taps, const glimmer::Kept* kept, unsigned char* x, unsigned char* xs, GLIMMER_CHAIN(glimmer::GatherPush))
+    GLIMMER_IN_TURN(glimmer::draft_input(glimmer::fresh(taps), kept, x, xs, pc.push))
+GLIMMER_KERNEL(glimmer_draft_norm, 416, 10)(float* h, const float* y, const float* dyn, const float* base, const float* weight, float* x, unsigned char* xq, unsigned char* xs,
+    GLIMMER_CHAIN(glimmer::DraftNormPush))
+    GLIMMER_IN_TURN(glimmer::draft_norm(glimmer::fresh(h), glimmer::fresh(y), glimmer::fresh(dyn), base, weight, x, xq, xs, pc.push))
+GLIMMER_KERNEL(glimmer_draft_mix, 416, 10)(const float* x, const float* dyn, const float* base, unsigned char* xq, unsigned char* xs, GLIMMER_CHAIN(unsigned))
+    GLIMMER_IN_TURN(glimmer::draft_mix(glimmer::fresh(x), glimmer::fresh(dyn), base, xq, xs, pc.push))
+GLIMMER_KERNEL(glimmer_draft_attention, 128, 8)(const unsigned char* queries, const unsigned char* own, const unsigned char* cache, const glimmer::Kept* places, unsigned char* partials,
+    GLIMMER_CHAIN(glimmer::DraftAttentionPush))
+    GLIMMER_IN_TURN(glimmer::draft_attention(glimmer::fresh(queries), glimmer::fresh(own), glimmer::fresh(cache), places, partials, pc.push))
+GLIMMER_KERNEL(glimmer_draft_finish, 512, 8)(const unsigned char* partials, unsigned char* x, unsigned char* xs, GLIMMER_CHAIN(unsigned))
+    GLIMMER_IN_TURN(glimmer::draft_finish(glimmer::fresh(partials), x, xs, pc.push))
+GLIMMER_KERNEL(glimmer_draft_top, 512, 10)(const float2* best, float2* top, GLIMMER_CHAIN(unsigned)) GLIMMER_IN_TURN(glimmer::draft_top(glimmer::fresh(best), top, pc.push))
+GLIMMER_KERNEL(glimmer_draft_pairs, 256, 10)(const float2* top, const unsigned* tokens, const float* hidden, const unsigned short* before, const unsigned short* after,
+    glimmer::Proposal* out, GLIMMER_CHAIN(unsigned)) GLIMMER_IN_TURN(glimmer::draft_pairs(glimmer::fresh(top), tokens, glimmer::fresh(hidden), before, after, out, pc.push))
+#undef GLIMMER_CHAIN
+#undef GLIMMER_IN_TURN
 GLIMMER_KERNEL(glimmer_commit, 256, 10)(const unsigned char* records, unsigned char* sliding, unsigned char* global, const glimmer::Kept* kept, glimmer::CommitPush pc) {
     glimmer::commit(records, sliding, global, kept, pc);
 }
-GLIMMER_KERNEL(glimmer_best_token, 256, 10)(const float2* best, unsigned* out, unsigned blocks) { glimmer::best_token(best, out, blocks); }
-GLIMMER_KERNEL(glimmer_top_list, 256, 10)(const float2* best, const float* logits, float2* list, glimmer::TopPush pc) { glimmer::top_list(best, logits, list, pc); }
 GLIMMER_KERNEL(glimmer_check, 256, 10)(const unsigned char* a, unsigned* bad, glimmer::CheckPush pc) { glimmer::check(a, bad, pc); }
 GLIMMER_KERNEL(glimmer_repack, 128, 10)(const unsigned char* a, const unsigned char* b, unsigned char* out, glimmer::RepackPush pc) { glimmer::repack(a, b, out, pc); }
 GLIMMER_KERNEL(glimmer_quantize, 256, 10)(const unsigned short* a, unsigned char* out, unsigned groups) { glimmer::quantize(a, out, groups); }
-GLIMMER_KERNEL(glimmer_draft_input, 416, 10)(const float* taps, const glimmer::Kept* kept, unsigned char* x, unsigned char* xs, glimmer::GatherPush pc) {
-    glimmer::draft_input(taps, kept, x, xs, pc);
-}
-GLIMMER_KERNEL(glimmer_draft_norm, 416, 10)(float* h, const float* y, const float* dyn, const float* base, const float* weight, float* x, unsigned char* xq, unsigned char* xs,
-    glimmer::DraftNormPush pc) { glimmer::draft_norm(h, y, dyn, base, weight, x, xq, xs, pc); }
-GLIMMER_KERNEL(glimmer_draft_mix, 416, 10)(const float* x, const float* dyn, const float* base, unsigned char* xq, unsigned char* xs, unsigned tiles) {
-    glimmer::draft_mix(x, dyn, base, xq, xs, tiles);
-}
-GLIMMER_KERNEL(glimmer_draft_attention, 128, 8)(const unsigned char* queries, const unsigned char* own, const unsigned char* cache, const glimmer::Kept* places, unsigned char* partials,
-    glimmer::DraftAttentionPush pc) { glimmer::draft_attention(queries, own, cache, places, partials, pc); }
-GLIMMER_KERNEL(glimmer_draft_finish, 512, 8)(const unsigned char* partials, unsigned char* x, unsigned char* xs, unsigned tiles) { glimmer::draft_finish(partials, x, xs, tiles); }
-GLIMMER_KERNEL(glimmer_draft_top, 512, 10)(const float2* best, float2* top, unsigned entries) { glimmer::draft_top(best, top, entries); }
-GLIMMER_KERNEL(glimmer_draft_pairs, 256, 10)(const float2* top, const unsigned* tokens, const float* hidden, const unsigned short* before, const unsigned short* after,
-    glimmer::Proposal* out, unsigned rank) { glimmer::draft_pairs(top, tokens, hidden, before, after, out, rank); }
 GLIMMER_KERNEL(glimmer_clear, 256, 10)(unsigned char* out, unsigned long long bytes) { glimmer::clear(out, bytes); }
 #undef GLIMMER_KERNEL
 // The shim's own queue copies with it (rocm_direct.h); kernels.cu has the same.

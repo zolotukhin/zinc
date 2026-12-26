@@ -139,8 +139,8 @@ The drafter proposes 15 positions in one pass of five small layers (4.1 ms for o
 request, 6.1 for eight). Each position has 16 candidates, and a score for every
 pair of neighbours. From them the engine grows a tree of the likeliest drafts for
 each request. The model checks all trees in one pass of up to 64 rows, each
-request's last token included. A cycle of draft and pass takes 29 ms with 16 rows
-and 33 with 64; how many it gets is chosen from the drafts' chances and the times
+request's last token included. A cycle of draft and pass takes 27 ms with 16 rows
+and 31 with 64; how many it gets is chosen from the drafts' chances and the times
 measured so far.
 
 A reply is what the model would have written without drafts, token for token, at
@@ -176,9 +176,20 @@ sample with `temperature`, `top_p`, `top_k`, `repetition_penalty` and `seed`, li
 has the kernels.
 
 **A pass** takes up to 256 rows, a row being one token of one text, and streams
-each layer's weights from VRAM once. That alone takes 22 of the 24 ms of a one-row
-pass, so 16 rows cost as much as one. Rows can be a stretch of a prompt, the last
-tokens of several requests, or trees of drafts.
+each layer's weights from VRAM once. That alone takes about 21.5 of the 22.5 ms of a
+one-row pass, so 16 rows cost little more than one. Rows can be a stretch of a prompt,
+the last tokens of several requests, or trees of drafts.
+
+**Launches.** Such a pass is 368 kernel launches, each in need of what the one before
+it made. In order, each would begin about 2.5 µs after the last one's end. In passes
+of up to 64 rows they start early instead: their blocks of threads take whatever
+room there is and wait in the kernel until a counter says that it is their turn
+(`take_turn`). Meanwhile they ask for the first 3 MB of the next weight matrix, since
+the small launches between the products leave the memory idle. A product's blocks
+also reserve shared memory that they do not use, so that every processor gets the same
+number of them. The two feed-forward products are one launch, whose 128 blocks stay
+and draw one piece of work after another. All this saves 1.5 ms a pass. The
+arithmetic is in `src/compute/launch_chain.zig`; nothing in it changes a result.
 
 **Products** run on the 4-bit matrix instruction, which multiplies 16 rows by 16
 matrix rows, 32 values deep. The 8-bit inputs go through it as two halves of 4
