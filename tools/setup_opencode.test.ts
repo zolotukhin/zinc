@@ -33,6 +33,18 @@ async function temp() {
   return dir;
 }
 
+/** Whether process `pid` is gone, or a zombie that init has yet to reap. A killed
+ *  process goes when the scheduler gets to it, on a busy machine a moment later. */
+async function stopped(pid: number) {
+  for (let i = 0; i < 100; i++) {
+    const status = Bun.spawnSync(['ps', '-p', String(pid), '-o', 'stat=']);
+    const state = status.stdout.toString().trim();
+    if (state === '' || state.startsWith('Z')) return true;
+    await Bun.sleep(20);
+  }
+  return false;
+}
+
 describe('portable OpenCode setup', () => {
   test('has only the local provider, bounded context, and no captured environment', () => {
     const config = buildConfig();
@@ -878,10 +890,7 @@ setInterval(() => {}, 1000);
         expect(code).toBe(0);
         toolPid = Number(await readFile(path.join(dir, 'tool.pid'), 'utf8'));
         expect(toolPid).toBeGreaterThan(0);
-        // A reparented Linux zombie is already stopped and may await init's reap.
-        const status = Bun.spawnSync(['ps', '-p', String(toolPid), '-o', 'stat=']);
-        const state = status.stdout.toString().trim();
-        expect(state === '' || state.startsWith('Z')).toBe(true);
+        expect(await stopped(toolPid)).toBe(true);
       } finally {
         if (toolPid) {
           try {
@@ -968,9 +977,7 @@ process.exit(0);
         );
         toolPid = Number(await readFile(path.join(dir, 'tool.pid'), 'utf8'));
         expect(checked.code).toBe(0);
-        const status = Bun.spawnSync(['ps', '-p', String(toolPid), '-o', 'stat=']);
-        const state = status.stdout.toString().trim();
-        expect(state === '' || state.startsWith('Z')).toBe(true);
+        expect(await stopped(toolPid)).toBe(true);
       } finally {
         if (toolPid) {
           try {
