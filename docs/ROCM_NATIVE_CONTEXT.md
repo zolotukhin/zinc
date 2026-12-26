@@ -364,6 +364,33 @@ the last bit:
 `tools/validate_rocm_inkling_attention.c` and `tools/validate_rocm_inkling_q4.c`
 compare the new kernels with the earlier ones word for word.
 
+`ZINC_INKLING_WHOLE_CHUNKS=1` reads prompts 1.5 to 3 times as fast again. A
+chunk's 1,024 tokens then go through attention in one piece, on the GPU's matrix
+units (`inkling_attention_far_chunk` and `inkling_attention_near_chunk`), and
+through each hipBLAS product in one call instead of 16. The same server and
+prompts:
+
+| Prompt tokens | Read in | Prefill | Default | Recall |
+| ------------: | ------: | ------: | ------: | ------ |
+|         4,096 |   1.0 s |   4,139 |   2,739 | 3/3    |
+|        32,768 |   8.2 s |   3,977 |   2,133 | 3/3    |
+|       131,072 |  44.1 s |   2,971 |   1,172 | 3/3    |
+|       258,000 |   114 s |   2,206 |     727 | 3/3    |
+
+It is off by default because it adds the same numbers in another order, which
+changes the last bits of the logits: where two next tokens are nearly as likely,
+a reply can take the other one. How much that is:
+
+- Over 84 random prompt chunks, attention's results are within 0.8 millionths of
+  double precision (root mean square), and within 0.4 millionths with the
+  default's kernels: `tools/validate_rocm_inkling_chunk_attention.c`.
+- Over 2,000 tokens of real text after 15,000, 60,000 and 120,000 others, the
+  mean log loss moves by -0.001, -0.002 and +0.005, and another token is the most
+  likely one at 38, 70 and 47 places. Adding the default's own partial sums in
+  reverse order does as much: +0.002, 0.000 and +0.003, at 40, 74 and 53 places.
+
+Decoding, drafting and prompts of fewer than 16 tokens stay as they are.
+
 In 0.5.0 the 32 greedy tokens of a raw completion were compared with llama.cpp's
 (2ce91a907), both with F16 caches. At 32K they are identical. At 200K they part
 at the fourth token, where llama.cpp's top three were within 0.36 of each other

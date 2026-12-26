@@ -94,6 +94,10 @@ const Kernel = enum {
     inkling_attention_near,
     inkling_attention_merge,
     inkling_attention_merge_long,
+    inkling_attention_far_chunk,
+    inkling_attention_near_chunk,
+    inkling_split_offsets,
+    inkling_ring_store,
     inkling_route,
     inkling_situ,
     inkling_situ_q8,
@@ -180,6 +184,11 @@ const Attention = extern struct {
     first_tile: u32 = 0,
     split: u32 = 0,
 };
+/// The two whole-chunk attention kernels' parameters, and the threads of their
+/// blocks.
+const FarChunk = extern struct { heads: u32, position: u32, rows: u32, slots: u32 };
+const NearChunk = extern struct { heads: u32, position: u32, rows: u32, capacity: u32, sliding: u32, slots: u32 };
+const chunk_threads = 384;
 const Route = extern struct { experts: u32, active: u32, biased: u32, scale: f32 };
 const Situ = extern struct { width: u32, beta: f32, linear_beta: f32 };
 const Combine = extern struct { hidden: u32, active: u32 };
@@ -573,6 +582,22 @@ const Checkpoint = struct {
     }
 };
 
+/// What chunkAttention needs beside the scratch: a chunk's own keys and values
+/// in a sliding visit, the far keys' partial results, and each stored layer's
+/// relative offsets as pairs of halves.
+const WholeChunks = struct {
+    keys: Buffer = empty_buffer,
+    values: Buffer = empty_buffer,
+    partial: Buffer = empty_buffer,
+    offsets: []Buffer,
+
+    fn deinit(self: *WholeChunks, allocator: std.mem.Allocator) void {
+        for ([_]*Buffer{ &self.keys, &self.values, &self.partial }) |b| buffer.freeBuffer(b);
+        for (self.offsets) |*b| buffer.freeBuffer(b);
+        allocator.free(self.offsets);
+    }
+};
+
 pub const ForwardInkling = struct {
     const Cycle = struct {
         next_token: u32,
@@ -618,6 +643,11 @@ pub const ForwardInkling = struct {
     /// for each head and row, not once for 24 (inkling_attention_far and
     /// inkling_attention_near). The outputs are the same to the last bit.
     attention_shared: bool,
+    /// ZINC_INKLING_WHOLE_CHUNKS=1 gives a prompt chunk's attention to the
+    /// matrix units, all rows at once (chunkAttention), and each of its F32
+    /// projections to hipBLAS in one call. Both add in another order than the
+    /// panels of 64 rows do, so the last bits of the results differ.
+    whole_chunks: ?WholeChunks = null,
     /// ZINC_INKLING_SITU_Q8=0 computes a prompt chunk's expert activation
     /// and packs it to Q8 in two kernels, as before; the bits are the same.
     situ_q8: bool,
@@ -749,8 +779,32 @@ pub const ForwardInkling = struct {
         if (use_q8 and tuningEnabled("ZINC_INKLING_BLOCK_Q4") and model.inkling_expert_layout == .original)
             try self.repackExperts(model);
         self.blocked_experts = model.inkling_expert_layout == .blocked;
+        if (use_q8 and std.mem.eql(u8, host_io.getenv("ZINC_INKLING_WHOLE_CHUNKS") orelse "0", "1")) try self.initWholeChunks();
         log.info("Inkling 2 Mini: {d} stored layers, {d} layer visits, {d} context, {d} prefill rows", .{ d.layers, d.visitCount(), max_ctx, prefill_batch });
         return self;
+    }
+
+    fn initWholeChunks(self: *ForwardInkling) !void {
+        const d = self.d;
+        // The kernels are written for the released model's shape.
+        if (d.heads != 24 or d.kv_heads != 8 or d.head_dim != 128 or d.relative_dim != 16 or d.relative_extent != 1024 or d.window != 1024) return;
+        const offsets = try self.allocator.alloc(Buffer, self.layers.len);
+        @memset(offsets, empty_buffer);
+        self.whole_chunks = .{ .offsets = offsets };
+        const whole = &self.whole_chunks.?;
+        const kv = @as(usize, self.prefill_batch) * d.kv_heads * d.head_dim * @sizeOf(f16);
+        whole.keys = try buffer.createBuffer(self.ctx, kv);
+        whole.values = try buffer.createBuffer(self.ctx, kv);
+        // A chunk of at most 128, 512 or 1,024 rows has 4, 2 or 1 results a query.
+        whole.partial = try buffer.createBuffer(self.ctx, @as(usize, max_prefill_batch) * d.heads * (d.head_dim + 2) * @sizeOf(f32));
+        var cmd = try command.beginCommand(self.ctx);
+        for (self.layers, offsets) |layer, *halves| {
+            // 64 rows of zeros at both ends.
+            const values = (d.relative_extent + 2 * 64) * d.relative_dim;
+            halves.* = try buffer.createBuffer(self.ctx, @as(usize, values) * 2 * @sizeOf(f16));
+            self.dispatch(&cmd, .inkling_split_offsets, .{ groups(values, threads), 1, 1 }, &.{ &layer.rel_bias.gpu_buffer, halves }, Count{ .n = d.relative_extent });
+        }
+        if (shim.rocm_commit_and_wait_checked(cmd.handle) == 0) return error.InklingDispatchFailed;
     }
 
     fn repackExperts(self: *const ForwardInkling, model: *loader.Model) !void {
@@ -776,6 +830,7 @@ pub const ForwardInkling = struct {
         for (&self.in) |*view| buffer.freeBuffer(view);
         for (&self.messages) |*view| buffer.freeBuffer(view);
         for (&self.pipes) |*pipe| pipeline.freePipeline(pipe);
+        if (self.whole_chunks) |*whole| whole.deinit(self.allocator);
     }
 
     pub fn deinit(self: *ForwardInkling) void {
@@ -1454,8 +1509,9 @@ pub const ForwardInkling = struct {
             self.dispatch(cmd, .inkling_f32_decode, .{ groups(rows, 2), count, 1 }, &.{ &w.gpu_buffer, x, y }, params);
             return;
         }
+        const panel = if (self.whole_chunks != null) count else prefill_panel;
         if (self.use_q8 and count >= 8 and routes == 0 and w.info.type_ == .f32 and
-            shim.rocm_try_sgemm(self.ctx, rows, params.cols, count, prefill_panel, w.gpu_buffer.handle, x.handle, y.handle) != 0)
+            shim.rocm_try_sgemm(self.ctx, rows, params.cols, count, panel, w.gpu_buffer.handle, x.handle, y.handle) != 0)
             return;
 
         const use_wmma = tile == 16 or tile == 64 or (routes == 0 and self.useMatrixTiles(count));
@@ -1769,6 +1825,12 @@ pub const ForwardInkling = struct {
         // Consume one panel before storing the next panel's keys and values.
         // This keeps both the sliding cache and the partials sized for 64 rows.
         var first: u32 = 0;
+        if (!self.verifying and count >= 16 and position % prefill_panel == 0) {
+            if (self.whole_chunks) |*whole| {
+                self.chunkAttention(cmd, whole, cache, local, position, count);
+                first = count;
+            }
+        }
         while (first < count) {
             const rows = @min(prefill_panel, count - first);
             // Decode steps and verifications keep the budget they were
@@ -1815,6 +1877,44 @@ pub const ForwardInkling = struct {
         }
         self.project(cmd, l.output, &s.attention, &s.attn_raw, count);
         self.conv(cmd, cache, &s.attn_raw, l.attn_post, null, if (block_start) null else &s.cur, &s.attn_hidden, 2 * kv, count);
+    }
+
+    /// Every row of a prompt chunk in two launches: the keys at least 1,024
+    /// tokens before each panel of 64 rows, then the others and the rest of the
+    /// softmax. A sliding visit's ring gets the chunk's keys and values last,
+    /// because they replace some that its first rows still see.
+    fn chunkAttention(self: *const ForwardInkling, cmd: *command.CudaCommand, whole: *const WholeChunks, cache: *const Cache, local: bool, position: u32, count: u32) void {
+        const d = self.d;
+        const s = &self.scratch;
+        const panels = groups(count, prefill_panel);
+        self.dispatch(cmd, .inkling_kv, .{ d.kv_heads, count, 1 }, &.{
+            &s.k, &s.v, if (local) &whole.keys else &cache.k, if (local) &whole.values else &cache.v, &s.tokens,
+        }, KvWrite{
+            .dim = d.head_dim,
+            .heads = d.kv_heads,
+            .capacity = if (local) 0 else cache.capacity,
+            .clip = d.qk_clip,
+            .eps = d.eps,
+            .first_row = 0,
+        });
+        // Fewer rows go to more blocks, each with a share of the far keys, so
+        // that the card stays busy.
+        const slots: u32 = if (local or position + (panels - 1) * prefill_panel <= d.relative_extent)
+            0
+        else if (count > 512) 1 else if (count > 128) 2 else 4;
+        const block = [3]u32{ chunk_threads, 1, 1 };
+        if (slots != 0) {
+            const p = FarChunk{ .heads = d.heads, .position = position, .rows = count, .slots = slots };
+            cmd.dispatch(&self.pipes[@backingInt(Kernel.inkling_attention_far_chunk)], .{ d.kv_heads, panels, slots }, block, &.{
+                &s.q, &cache.k, &cache.v, &whole.partial,
+            }, &p, @sizeOf(FarChunk), 0);
+        }
+        const p = NearChunk{ .heads = d.heads, .position = position, .rows = count, .capacity = cache.capacity, .sliding = @intFromBool(local), .slots = slots };
+        cmd.dispatch(&self.pipes[@backingInt(Kernel.inkling_attention_near_chunk)], .{ d.kv_heads, panels, 1 }, block, &.{
+            &s.q,          &s.relative,    &whole.offsets[d.physicalLayer(cache.index)], &cache.k, &cache.v,     &whole.keys,
+            &whole.values, &whole.partial, &s.sink,                                      &s.gate,  &s.attention,
+        }, &p, @sizeOf(NearChunk), 0);
+        if (local) self.dispatch(cmd, .inkling_ring_store, .{ count, 1, 1 }, &.{ &whole.keys, &whole.values, &cache.k, &cache.v, &s.tokens }, Count{ .n = cache.capacity });
     }
 
     fn finishAttentionInputs(self: *const ForwardInkling, cmd: *command.CudaCommand, l: *const Layer, cache: *const Cache, local: bool, count: u32) void {
