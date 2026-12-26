@@ -2670,6 +2670,8 @@ fn missingBlockDrafter(id: []const u8, cfg: @import("model/config.zig").ModelCon
 fn suggestBlockDrafter(id: []const u8, model: *const loader_cuda_mod.Model, slots: u32) void {
     if (!gpu.is_rocm or model.drafter_path != null or host_io.getenv("ZINC_DFLASH") != null) return;
     const file = missingBlockDrafter(id, model.config, model.placement, slots) orelse return;
+    // A pull would replace an earlier file rather than add to it, as warnIfOutdated says.
+    if (managed_mod.isOutdated(id, model.allocator)) return;
     log.info("{s} is installed without its block drafter, which speeds up replies; `zinc model pull {s}` adds it ({d} MB)", .{ id, id, file.size_bytes / 1_000_000 });
 }
 

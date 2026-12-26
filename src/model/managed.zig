@@ -294,15 +294,20 @@ pub fn isInstalled(model_id: []const u8, allocator: std.mem.Allocator) bool {
     return true;
 }
 
-/// Say so when `model_id` is about to load a file that this version's catalog
-/// has replaced under the same id (Muse Glimmer 1.0 by 1.5): it keeps loading
-/// until it is pulled again.
-pub fn warnIfOutdated(model_id: []const u8, allocator: std.mem.Allocator) void {
-    const entry = catalog.find(model_id) orelse return;
-    const manifest_path = resolveManifestPath(model_id, allocator) catch return;
+/// Whether `model_id` is installed as a file that this version's catalog has
+/// replaced under the same id (Muse Glimmer 1.0 by 1.5): it keeps loading until
+/// it is pulled again.
+pub fn isOutdated(model_id: []const u8, allocator: std.mem.Allocator) bool {
+    const entry = catalog.find(model_id) orelse return false;
+    const manifest_path = resolveManifestPath(model_id, allocator) catch return false;
     defer allocator.free(manifest_path);
-    if (manifestOutdated(entry.*, manifest_path, allocator))
-        std.log.scoped(.managed).warn("The installed {s} is an earlier file than this version's {s}; `zinc model pull {s}` replaces it", .{ model_id, entry.display_name, model_id });
+    return manifestOutdated(entry.*, manifest_path, allocator);
+}
+
+/// Say so when such a file is about to load.
+pub fn warnIfOutdated(model_id: []const u8, allocator: std.mem.Allocator) void {
+    if (!isOutdated(model_id, allocator)) return;
+    std.log.scoped(.managed).warn("The installed {s} is an earlier file than this version's {s}; `zinc model pull {s}` replaces it", .{ model_id, catalog.find(model_id).?.display_name, model_id });
 }
 
 /// Whether the digest recorded when the installed file was pulled is another
