@@ -1165,7 +1165,8 @@ extern "C" __global__ void inkling_kv(
     const unsigned width = p.dim * p.heads;
     const unsigned row = p.first_row + blockIdx.y;
     const size_t input = size_t(row) * width + blockIdx.x * p.dim;
-    const size_t output = size_t((step[0] + row) % p.capacity) * width + blockIdx.x * p.dim;
+    // Without a ring (capacity 0) the rows go one after another.
+    const size_t output = size_t(p.capacity ? (step[0] + row) % p.capacity : row) * width + blockIdx.x * p.dim;
     float sum_k = 0.0f, sum_v = 0.0f;
     for (unsigned i = threadIdx.x; i < p.dim; i += 64) {
         sum_k = fmaf(k[input + i], k[input + i], sum_k);
@@ -2001,6 +2002,373 @@ extern "C" __global__ void inkling_attention_merge_long(
     const size_t idx = query_idx * lane_head + channel;
     out[idx] = low * inv_mass * sigmoid(gate[idx]);
     out[idx + 1] = high * inv_mass * sigmoid(gate[idx + 1]);
+}
+
+// ---- a whole prompt chunk's attention on the matrix units ----
+//
+// inkling_attention_far_chunk and inkling_attention_near_chunk do the prompt
+// attention of up to 1,024 rows in two launches. A block of 12 waves takes one
+// K/V head and a panel of 64 rows whose first position is a multiple of 64;
+// each wave has 16 rows of one of the three heads that share the K/V head. 64
+// keys at a time go through shared memory, a part: the keys as they are and
+// the values turned over, channels first.
+//
+// The matrix instruction multiplies F16 by F16 and adds in F32. The keys and
+// values are F16 already. Queries, relative factors, offsets and weights go in
+// as two halves each, x = high + low, so that the products keep the accuracy
+// of F32. Only the order of the additions differs from inkling_attention, and
+// with it the last bits.
+typedef _Float16 Halves8 __attribute__((ext_vector_type(8)));
+typedef float Floats8 __attribute__((ext_vector_type(8)));
+constexpr unsigned part_keys = 64, chunk_rows = 64, chunk_reach = 1024;
+constexpr float log2_e = 1.4426950408889634f;
+// Weights are scaled so that the F16 halves hold them down to 2^-39 of the
+// highest.
+constexpr float weight_up = 32768.0f;
+
+__device__ __forceinline__ float other_half(float x) {
+    return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(0u, __builtin_bit_cast(unsigned, x), 0x76543210u, 0xfedcba98u, false, false));
+}
+__device__ __forceinline__ void split_halves(const Floats8& x, Halves8& high, Halves8& low) {
+    #pragma unroll
+    for (unsigned e = 0; e < 8; ++e) {
+        const _Float16 h = static_cast<_Float16>(x[e]);
+        high[e] = h;
+        low[e] = static_cast<_Float16>(x[e] - static_cast<float>(h));
+    }
+}
+__device__ __forceinline__ Floats8 floats8(const float* from) {
+    const float4 a = reinterpret_cast<const float4*>(from)[0], b = reinterpret_cast<const float4*>(from)[1];
+    return Floats8{a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+}
+__device__ __forceinline__ void put8(float* to, const Floats8& x) {
+    reinterpret_cast<float4*>(to)[0] = make_float4(x[0], x[1], x[2], x[3]);
+    reinterpret_cast<float4*>(to)[1] = make_float4(x[4], x[5], x[6], x[7]);
+}
+// acc + a * b for 16 x 16 x 16. Lane (c, hh) of a wave, lane = 16 * hh + c, has
+// channels 8 * hh and the seven after it: of result column c in `a`, of row c
+// in `b`. It gets row c's columns 8 * hh and the seven after it.
+__device__ __forceinline__ Floats8 product16(const Halves8& a, const Halves8& b, const Floats8& acc) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc);
+}
+// The instruction rounds once for every four products, and always a little
+// downwards: by about a ninth of the last bit on average. Over 4,096 products
+// that is an error of 6e-6, nearly all of it in one direction. So the sums
+// change their sign now and then and the errors cancel. A score does so after
+// five of its eight steps, when half of its error is made: chunk_queries turns
+// the last three steps' channels. A row's sum of values does so with every
+// part (ChunkSum::up). The signs are turned within multiplications that are
+// there anyway: a sign on the instruction's own third operand would make it
+// wait for the one before.
+constexpr unsigned turned = 5;
+
+// Threads 0 to 255 bring a part of 64 keys: thread id brings the key in row
+// `row`, its id % 64th, channels 32 * (id / 64) and the 31 after it.
+__device__ __forceinline__ void put_key(_Float16* kt, _Float16* vt, unsigned u, const uint4& a, const Halves8& b) {
+    const unsigned k = threadIdx.x % part_keys, ch = 32 * (threadIdx.x / part_keys) + 8 * u;
+    *reinterpret_cast<uint4*>(kt + (k / 16 * 8 + ch / 16) * 256 + k % 16 * 16 + ch % 16) = a;
+    _Float16* const to = vt + (ch / 16 * 4 + k / 16) * 256 + ch % 16 * 16 + k % 16;
+    #pragma unroll
+    for (unsigned e = 0; e < 8; ++e) to[16 * e] = b[e];
+}
+__device__ __forceinline__ void bring_key(const __half* keys, const __half* values, size_t row, unsigned head, _Float16* kt, _Float16* vt) {
+    const size_t at = row * kv_width + head * lane_head + 32 * (threadIdx.x / part_keys);
+    const uint4* const k = reinterpret_cast<const uint4*>(keys + at);
+    const Halves8* const v = reinterpret_cast<const Halves8*>(values + at);
+    const uint4 k0 = k[0], k1 = k[1], k2 = k[2], k3 = k[3];
+    const Halves8 v0 = v[0], v1 = v[1], v2 = v[2], v3 = v[3];
+    put_key(kt, vt, 0, k0, v0);
+    put_key(kt, vt, 1, k1, v1);
+    put_key(kt, vt, 2, k2, v2);
+    put_key(kt, vt, 3, k3, v3);
+}
+
+// A wave's running softmax over the parts it has seen: its rows' sums of the
+// values, weighted by exp(score - highest) * up, and the weights' sum. The
+// highest score starts as a finite number, so that rows without keys stay
+// clear of infinity minus infinity.
+struct ChunkSum {
+    Floats8 sum[8];
+    float highest, mass, up; // up is weight_up or its negative
+    __device__ __forceinline__ void clear() {
+        #pragma unroll
+        for (unsigned r = 0; r < 8; ++r) sum[r] = 0.0f;
+        highest = -3.4028234663852886e+38f;
+        mass = 0.0f;
+        up = weight_up;
+    }
+    // The factor that takes `up` out of the sums.
+    __device__ __forceinline__ float down() const { return up * (1.0f / (weight_up * weight_up)); }
+    // Adds a part. Lane (c, hh) has row c's scores for keys 16 * t + 8 * hh and
+    // the seven after it.
+    __device__ __forceinline__ void add(const Floats8 (&score)[4], const _Float16* vt, unsigned c, unsigned hh) {
+        float m = highest;
+        #pragma unroll
+        for (unsigned t = 0; t < 4; ++t) {
+            #pragma unroll
+            for (unsigned e = 0; e < 8; ++e) m = fmaxf(m, score[t][e]);
+        }
+        m = fmaxf(m, other_half(m));
+        const float keep_share = __builtin_amdgcn_exp2f((highest - m) * log2_e);
+        highest = m;
+        up = -up;
+        float added = 0.0f;
+        Halves8 high[4], low[4];
+        #pragma unroll
+        for (unsigned t = 0; t < 4; ++t) {
+            Floats8 x;
+            #pragma unroll
+            for (unsigned e = 0; e < 8; ++e) {
+                const float w = __builtin_amdgcn_exp2f((score[t][e] - m) * log2_e);
+                added += w;
+                x[e] = w * up;
+            }
+            split_halves(x, high[t], low[t]);
+        }
+        mass = mass * keep_share + (added + other_half(added));
+        // Lane (c, hh) has channels 16 * r + 8 * hh and the seven after it.
+        #pragma unroll
+        for (unsigned r = 0; r < 8; ++r) {
+            Floats8 acc = sum[r] * -keep_share;
+            #pragma unroll
+            for (unsigned t = 0; t < 4; ++t) {
+                const Halves8 v = *reinterpret_cast<const Halves8*>(vt + (r * 4 + t) * 256 + c * 16 + hh * 8);
+                acc = product16(v, high[t], acc);
+                acc = product16(v, low[t], acc);
+            }
+            sum[r] = acc;
+        }
+    }
+};
+
+// A wave's queries as halves, the channels from step `turned` on negated.
+__device__ __forceinline__ void chunk_queries(const float* q, size_t row, unsigned heads, unsigned head, unsigned hh, Halves8 (&high)[8], Halves8 (&low)[8]) {
+    const float* const from = q + (row * heads + head) * lane_head + 8 * hh;
+    #pragma unroll
+    for (unsigned s = 0; s < 8; ++s) {
+        split_halves(floats8(from + 16 * s), high[s], low[s]);
+        if (s >= turned) high[s] = -high[s], low[s] = -low[s];
+    }
+}
+// Minus the products of 16 rows' queries with keys 16 * t to 16 * t + 15 of a
+// part.
+__device__ __forceinline__ Floats8 turned_products(const _Float16* kt, unsigned t, unsigned c, unsigned hh, const Halves8 (&high)[8], const Halves8 (&low)[8]) {
+    Floats8 acc = 0.0f;
+    #pragma unroll
+    for (unsigned g = 0; g < 8; ++g) {
+        const Halves8 k = *reinterpret_cast<const Halves8*>(kt + (t * 8 + g) * 256 + c * 16 + hh * 8);
+        acc = product16(k, high[g], g == turned ? -acc : acc);
+        acc = product16(k, low[g], acc);
+    }
+    return acc;
+}
+
+// A global visit's keys at least 1,024 tokens before a panel's first row: all
+// its rows see them, and no relative offset applies. The blocks with the same
+// panel and head share them out (`slots`), and each writes one partial result
+// a query: the sums, the highest score and the weights' sum. After every 4,096
+// keys a block adds what it has to its result in memory, so that no sum grows
+// long.
+struct FarChunk { unsigned heads, position, rows, slots; };
+extern "C" __global__ __launch_bounds__(384) void inkling_attention_far_chunk(
+        const float* q, const __half* keys, const __half* values, float* partial, FarChunk p) {
+    const unsigned id = threadIdx.x, wave = __builtin_amdgcn_readfirstlane(id / 32), lane = id % 32, c = lane % 16, hh = lane / 16;
+    const unsigned head = blockIdx.x * 3 + wave % 3, first_row = blockIdx.y * chunk_rows, rows = min(chunk_rows, p.rows - first_row), top = wave / 3 * 16;
+    const unsigned start = p.position + first_row, parts = start > chunk_reach ? (start - chunk_reach) / part_keys : 0;
+    const unsigned each = (parts + p.slots - 1) / p.slots, first = min(parts, blockIdx.z * each), last = min(parts, first + each);
+    const bool busy = top < rows, mine = top + c < rows;
+    // Two parts: the next one comes while the waves work on this one.
+    __shared__ __attribute__((aligned(16))) _Float16 kt[2][part_keys * lane_head], vt[2][lane_head * part_keys];
+    float* const to = partial + ((size_t(first_row + top + c) * p.heads + head) * p.slots + blockIdx.z) * (lane_head + 2);
+    if (first == last) {
+        if (mine && hh == 0) *reinterpret_cast<float2*>(to + lane_head) = make_float2(negative_infinity, 0.0f);
+        return;
+    }
+    const auto bring = [&](unsigned part) {
+        if (id < 256) bring_key(keys, values, size_t(part) * part_keys + id % part_keys, blockIdx.x, kt[part & 1], vt[part & 1]);
+    };
+    Halves8 high[8], low[8];
+    if (busy) chunk_queries(q, first_row + min(top + c, rows - 1), p.heads, head, hh, high, low);
+    const float scale = rsqrtf(float(lane_head));
+    ChunkSum s;
+    s.clear();
+    constexpr unsigned stretch = 4096 / part_keys;
+    bring(first);
+    __syncthreads();
+    #pragma unroll 1
+    for (unsigned part = first; part < last; ++part) {
+        if (part + 1 < last) bring(part + 1);
+        if (busy) {
+            Floats8 score[4];
+            #pragma unroll
+            for (unsigned t = 0; t < 4; ++t) score[t] = turned_products(kt[part & 1], t, c, hh, high, low) * -scale;
+            s.add(score, vt[part & 1], c, hh);
+            const unsigned done = part + 1 - first;
+            if (mine && (done % stretch == 0 || part + 1 == last)) {
+                const bool begun = done > stretch;
+                float2 before = make_float2(negative_infinity, 0.0f);
+                if (begun) before = *reinterpret_cast<const float2*>(to + lane_head);
+                const float m = fmaxf(before.x, s.highest), old_share = begun ? __builtin_amdgcn_exp2f((before.x - m) * log2_e) : 0.0f;
+                const float share = __builtin_amdgcn_exp2f((s.highest - m) * log2_e), down = share * s.down();
+                #pragma unroll
+                for (unsigned r = 0; r < 8; ++r) {
+                    float* const at = to + 16 * r + 8 * hh;
+                    Floats8 x = s.sum[r] * down;
+                    if (begun) x += floats8(at) * old_share;
+                    put8(at, x);
+                }
+                if (hh == 0) *reinterpret_cast<float2*>(to + lane_head) = make_float2(m, s.mass * share + before.y * old_share);
+                s.clear();
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// The last 1,024 keys before each panel and the panel's own, 17 parts, with the
+// relative offsets; then the far partial results, the sink and the gate. A
+// sliding visit takes the keys before the chunk from its ring and the chunk's
+// own from `fresh`, and each row sees 1,024 of them. A global visit has them
+// all in its cache, and `slots` partial results a query.
+//
+// The offset term for row r and the key d tokens before it is rel[r] . bias[d].
+// The matrix instruction gives it for 16 rows and 16 distances, but the same 16
+// keys lie at other distances for each row. So a wave keeps the terms of two
+// blocks of 16 distances in shared memory, and each lane picks its own keys'.
+struct NearChunk { unsigned heads, position, rows, capacity, sliding, slots; };
+extern "C" __global__ __launch_bounds__(384) void inkling_attention_near_chunk(
+        const float* q, const float* rel, const _Float16* bias, const __half* keys, const __half* values,
+        const __half* fresh_keys, const __half* fresh_values, const float* partial, const float* sink, const float* gate,
+        float* out, NearChunk p) {
+    const unsigned id = threadIdx.x, wave = __builtin_amdgcn_readfirstlane(id / 32), lane = id % 32, c = lane % 16, hh = lane / 16;
+    const unsigned head = blockIdx.x * 3 + wave % 3, first_row = blockIdx.y * chunk_rows, rows = min(chunk_rows, p.rows - first_row), top = wave / 3 * 16;
+    const unsigned start = p.position + first_row;
+    const bool busy = top < rows;
+    __shared__ __attribute__((aligned(16))) _Float16 kt[part_keys * lane_head], vt[lane_head * part_keys];
+    __shared__ __attribute__((aligned(16))) float terms[12][16][32];
+    const size_t row = first_row + min(top + c, rows - 1);
+    Halves8 high[8], low[8], rel_high, rel_low;
+    if (busy) {
+        chunk_queries(q, row, p.heads, head, hh, high, low);
+        split_halves(floats8(rel + (row * p.heads + head) * lane_rel + 8 * hh), rel_high, rel_low);
+    }
+    const float scale = rsqrtf(float(lane_head));
+    // The terms of distances 16 * m to 16 * m + 15, for m from -4 to 67: the
+    // table has 64 rows of zeros at both ends (inkling_split_offsets).
+    float* const mine = terms[wave][c];
+    const auto offset_terms = [&](int m) {
+        const _Float16* const from = bias + size_t((m + 4) * 16 + int(c)) * (2 * lane_rel) + 8 * hh;
+        const Halves8 bh = *reinterpret_cast<const Halves8*>(from), bl = *reinterpret_cast<const Halves8*>(from + lane_rel);
+        Floats8 acc = 0.0f;
+        acc = product16(bh, rel_low, acc);
+        acc = product16(bl, rel_high, acc);
+        acc = product16(bh, rel_high, acc);
+        put8(mine + (m & 1) * 16 + 8 * hh, acc);
+        asm volatile("" ::: "memory");
+    };
+    // Where they are: key j of 16 lies c - j tokens beyond distance 16 * m, for
+    // even and for odd m.
+    unsigned slot[2][8];
+    #pragma unroll
+    for (unsigned e = 0; e < 8; ++e) {
+        slot[0][e] = (c - 8 * hh - e) & 31;
+        slot[1][e] = 16 + c - 8 * hh - e;
+    }
+    ChunkSum s;
+    s.clear();
+    const unsigned skipped = start < chunk_reach ? (chunk_reach - start) / part_keys : 0;
+    constexpr unsigned near_parts = chunk_reach / part_keys + 1;
+    if (busy) offset_terms(int(chunk_reach / 16) - 4 * int(skipped) + int(top / 16));
+    #pragma unroll 1
+    for (unsigned part = skipped; part < near_parts; ++part) {
+        const unsigned base = start + part * part_keys - chunk_reach;
+        if (id < 256) {
+            const bool fresh = p.sliding && base >= p.position;
+            // Keys after the chunk's last count as that one, and get no weight.
+            const unsigned k = min(id % part_keys, p.position + p.rows - 1 - base);
+            const size_t at = fresh ? base - p.position + k : p.sliding ? (base + k) % p.capacity : base + k;
+            bring_key(fresh ? fresh_keys : keys, fresh ? fresh_values : values, at, blockIdx.x, kt, vt);
+        }
+        __syncthreads();
+        if (busy) {
+            const bool newest = part + 1 == near_parts, oldest = p.sliding && part == 0;
+            Floats8 score[4];
+            #pragma unroll
+            for (unsigned t = 0; t < 4; ++t) {
+                const int m = int(chunk_reach / 16) - 4 * int(part) + int(top / 16) - int(t);
+                offset_terms(m - 1);
+                Floats8 term;
+                #pragma unroll
+                for (unsigned e = 0; e < 8; ++e) term[e] = mine[m & 1 ? slot[1][e] : slot[0][e]];
+                score[t] = turned_products(kt, t, c, hh, high, low) * -scale + term;
+                if (newest || oldest) {
+                    // The newest part ends with each row's own key; a sliding
+                    // row's oldest key comes after that place.
+                    #pragma unroll
+                    for (unsigned e = 0; e < 8; ++e) {
+                        const bool reached = 16 * t + 8 * hh + e <= top + c;
+                        if (reached != newest) score[t][e] = negative_infinity;
+                    }
+                }
+            }
+            s.add(score, vt, c, hh);
+        }
+        __syncthreads();
+    }
+    if (!busy || top + c >= rows) return;
+    const size_t query = row * p.heads + head;
+    partial += query * p.slots * (lane_head + 2);
+    float most = fmaxf(s.highest, sink[query]);
+    #pragma unroll 1
+    for (unsigned i = 0; i < p.slots; ++i) most = fmaxf(most, partial[i * (lane_head + 2) + lane_head]);
+    const float share = __builtin_amdgcn_exp2f((s.highest - most) * log2_e);
+    float mass = s.mass * share + __builtin_amdgcn_exp2f((sink[query] - most) * log2_e);
+    #pragma unroll
+    for (unsigned r = 0; r < 8; ++r) s.sum[r] = s.sum[r] * (share * s.down());
+    #pragma unroll 1
+    for (unsigned i = 0; i < p.slots; ++i) {
+        const float* const from = partial + i * (lane_head + 2);
+        const float2 end = *reinterpret_cast<const float2*>(from + lane_head);
+        if (end.y <= 0.0f) continue;
+        const float w = __builtin_amdgcn_exp2f((end.x - most) * log2_e);
+        mass += end.y * w;
+        #pragma unroll
+        for (unsigned r = 0; r < 8; ++r) s.sum[r] += floats8(from + 16 * r + 8 * hh) * w;
+    }
+    const float down = 1.0f / mass;
+    #pragma unroll
+    for (unsigned r = 0; r < 8; ++r) {
+        const size_t at = query * lane_head + 16 * r + 8 * hh;
+        const Floats8 g = floats8(gate + at);
+        Floats8 x;
+        #pragma unroll
+        for (unsigned e = 0; e < 8; ++e) x[e] = s.sum[r][e] * down * sigmoid(g[e]);
+        put8(out + at, x);
+    }
+}
+
+// A layer's relative offsets as two halves each, high then low, with 64 rows of
+// zeros before and after them, for inkling_attention_near_chunk.
+struct SplitOffsets { unsigned rows; };
+extern "C" __global__ void inkling_split_offsets(const float* bias, _Float16* out, SplitOffsets p) {
+    const unsigned i = blockIdx.x * 64 + threadIdx.x, row = i / lane_rel, c = i % lane_rel;
+    const float x = row >= 64 && row < 64 + p.rows ? bias[size_t(row - 64) * lane_rel + c] : 0.0f;
+    const _Float16 high = static_cast<_Float16>(x);
+    out[(2 * row) * lane_rel + c] = high;
+    out[(2 * row + 1) * lane_rel + c] = static_cast<_Float16>(x - static_cast<float>(high));
+}
+
+// A chunk's keys and values go into a sliding visit's ring once the attention
+// has read what they replace: one row a block.
+struct RingStore { unsigned capacity; };
+extern "C" __global__ void inkling_ring_store(
+        const __half* fresh_keys, const __half* fresh_values, __half* keys, __half* values, const unsigned* step, RingStore p) {
+    const size_t from = size_t(blockIdx.x) * kv_width + threadIdx.x * 16, to = size_t((step[0] + blockIdx.x) % p.capacity) * kv_width + threadIdx.x * 16;
+    #pragma unroll
+    for (unsigned u = 0; u < 2; ++u) {
+        reinterpret_cast<uint4*>(keys + to)[u] = reinterpret_cast<const uint4*>(fresh_keys + from)[u];
+        reinterpret_cast<uint4*>(values + to)[u] = reinterpret_cast<const uint4*>(fresh_values + from)[u];
+    }
 }
 
 struct Route { unsigned experts, active, biased; float scale; };

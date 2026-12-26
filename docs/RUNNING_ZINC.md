@@ -131,6 +131,11 @@ ZINC_INKLING_PREFILL_BATCH=256 \
   zinc chat --model-id inkling-2-mini-q4-0 --context 8192 --parallel 1
 ```
 
+`ZINC_INKLING_WHOLE_CHUNKS=1` reads prompts 1.5 to 3 times as fast. Its logits differ
+from the default's in the last bits, so a reply can take another word where two are
+nearly as likely.
+[Measurements and accuracy](ROCM_NATIVE_CONTEXT.md#inkling-2-mini-the-262144-token-default).
+
 ## Terminal prompts
 
 Run one prompt and exit:
