@@ -15949,6 +15949,351 @@ extern "C" __global__ __launch_bounds__(256, 2) void gemm_q6k_wmma_i8_t16(
     zinc_gemm_q6k_wmma_i8<1u>(a, x, xq, y, pc);
 }
 
+// ---- gemm_q4k_wmma_i8_m256, gemm_q5k_wmma_i8_m256, gemm_q6k_wmma_i8_m256 ---
+// gemm_q4k_wmma_i8, gemm_q5k_wmma_i8 and gemm_q6k_wmma_i8 bit for bit, from
+// blocks of 256 rows x 112 tokens (16 waves).
+// - A wave loads its 16 rows' weights straight into registers, a superblock
+//   ahead. Only activations go through shared memory, a superblock at a time,
+//   and 256 rows share them.
+// - The matrix instructions add to the bits of the float 3 * 2^22 instead of
+//   to 0. Their sums stay between 2^23 and 2^24, where neighbouring bit
+//   patterns are neighbouring integers. Read as floats, less that start, they
+//   are the dots exactly. A subtraction can share an instruction with another
+//   operation, a conversion from an integer cannot.
+// - Q4_K's high nibbles are not shifted down. Their dots are 16 times as
+//   large, and their scales a 16th.
+// - Q6_K's weights are 0..63 less 32. The subtraction also takes off 32 times
+//   the sum of the activations.
+// Tokens from T on are neither read nor written. M is a multiple of 16.
+// tools/validate_rocm_wmma_acc.c compares every word with the kernels above.
+constexpr unsigned zinc_m256_start = 0x4b400000u;
+struct ZincM256Tile {
+    int4 x[8][7][32];    // activations: group of 32 values, fragment of 16 tokens, lane
+    float2 in[8][7][16]; // their scale and sum
+};
+struct ZincM256Tile6 {
+    int4 x[8][7][32];
+    float2 start[8][7][16]; // what to take off the dots of a group's halves
+    float scale[8][7][16];
+};
+struct __attribute__((packed)) ZincLoose64 { uint2 v; };
+struct __attribute__((packed)) ZincLoose16 { unsigned short v; };
+using ZincI32x2 = __attribute__((__vector_size__(8))) int;
+using ZincI32x8 = __attribute__((__vector_size__(32))) int;
+
+// Lane `from` of each 16 lanes, for all of them.
+__device__ __forceinline__ float zinc_share16(float v, unsigned from) {
+    from *= 0x11111111u;
+    return __uint_as_float(__builtin_amdgcn_permlane16(0u, __float_as_uint(v), from, from, true, false));
+}
+
+// What a thread carries from the quantized activations to the tile for every
+// superblock: 16 bytes of tokens t and t + 64 for both halves of the
+// superblock and, for 224 threads, one token's four scales and sums of a half.
+struct ZincM256Stage {
+    const unsigned char *bytes, *pairs;
+    size_t half_; // from a half of a superblock to the next
+    unsigned t, piece, s, pair_token;
+    bool here, there, scales;
+    uint4 v[4], pair;
+    __device__ __forceinline__ ZincM256Stage(const unsigned char* xq, unsigned t0, unsigned T, unsigned tid)
+        : half_((size_t)T * 144u), t(tid >> 3), piece(tid & 7u), s(tid - 256u) {
+        pair_token = s < 112u ? s : s - 112u;
+        here = t0 + t < T;
+        there = t < 48u && t0 + t + 64u < T;
+        scales = s < 224u && t0 + pair_token < T;
+        bytes = xq + (size_t)(t0 + t) * 144u + 16u + piece * 16u;
+        pairs = xq + (size_t)(t0 + pair_token) * 144u + (s < 112u ? (size_t)0 : half_);
+    }
+    __device__ __forceinline__ void load() {
+        asm volatile("" : "=v"(v[0]), "=v"(v[1]), "=v"(v[2]), "=v"(v[3]), "=v"(pair)); // unread ones need no value
+        if (here) { v[0] = *(const uint4*)bytes; v[1] = *(const uint4*)(bytes + half_); }
+        if (there) { v[2] = *(const uint4*)(bytes + 64u * 144u); v[3] = *(const uint4*)(bytes + half_ + 64u * 144u); }
+        if (scales) pair = *(const uint4*)pairs;
+        bytes += 2u * half_; pairs += 2u * half_;
+    }
+};
+
+// A wave's 16 rows x 112 tokens; lane (c, h) holds rows 8h..8h+7 of the
+// tokens c of each fragment.
+__device__ __forceinline__ void zinc_m256_store(float* __restrict__ Y, const float (&acc)[7][8], unsigned t0, unsigned row0, GemmPush pc) {
+#pragma clang fp contract(off)
+    const unsigned lane = threadIdx.x & 31u;
+#pragma unroll
+    for (unsigned f = 0; f < 7u; ++f) {
+        const unsigned tok = t0 + f * 16u + (lane & 15u);
+        if (tok >= pc.T) continue;
+        float4* const out = (float4*)(Y + (size_t)tok * pc.M + row0 + (lane >> 4) * 8u);
+#pragma unroll
+        for (unsigned j = 0; j < 2u; ++j) {
+            float4 v = make_float4(acc[f][4 * j], acc[f][4 * j + 1], acc[f][4 * j + 2], acc[f][4 * j + 3]);
+            if (pc.acc_mode) { const float4 o = out[j]; v.x = o.x + v.x; v.y = o.y + v.y; v.z = o.z + v.z; v.w = o.w + v.w; }
+            out[j] = v;
+        }
+    }
+}
+
+template <unsigned Bits> struct ZincM256Weights { uint4 low[4]; uint4 high; uint4 header; };
+template <> struct ZincM256Weights<4> { uint4 low[4]; uint4 header; };
+
+template <unsigned Bits>
+__device__ __forceinline__ void zinc_gemm_q45k_m256(
+    const unsigned char* __restrict__ a, const unsigned char* __restrict__ xq, float* __restrict__ Y, GemmPush pc, ZincM256Tile& tile) {
+#pragma clang fp contract(off)
+    constexpr unsigned super = Bits == 5 ? 176u : 144u;
+    const unsigned tid = threadIdx.x, lane = tid & 31u, h16 = lane >> 4, token = lane & 15u, nsuper = pc.K >> 8;
+    const unsigned t0 = pc.x_offset / (pc.K * 4u) + blockIdx.y * 112u, row0 = blockIdx.x * 256u + (tid >> 5) * 16u;
+    const bool busy = row0 < pc.M;
+    // Lanes 0..15 hold the first 16 bytes of each 32 of their row, lanes 16..31
+    // the others. Lanes r and r + 8 of a half hold the header of its row r.
+    const unsigned char* words = a + (size_t)(row0 + token) * nsuper * super + (Bits == 5 ? 48u : 16u) + h16 * 16u;
+    const unsigned char* heads = a + (size_t)(row0 + h16 * 8u + (lane & 7u)) * nsuper * super;
+    auto fetch = [&]() {
+        ZincM256Weights<Bits> w;
+#pragma unroll
+        for (unsigned p = 0; p < 4u; ++p) w.low[p] = *(const uint4*)(words + 32u * p);
+        if constexpr (Bits == 5) w.high = *(const uint4*)(words - 32);
+        w.header = *(const uint4*)heads;
+        words += super; heads += super;
+        return w;
+    };
+    float acc[7][8];
+#pragma unroll
+    for (unsigned i = 0; i < 56u; ++i) acc[i >> 3][i & 7u] = 0.0f;
+    int from = (int)zinc_m256_start;
+    asm("" : "+v"(from));
+    const ZincI32x8 start = {from, from, from, from, from, from, from, from};
+    ZincM256Weights<Bits> next;
+    if (busy) next = fetch();
+    ZincM256Stage stage(xq, t0, pc.T, tid);
+    stage.load();
+    uint4* const to = (uint4*)&tile.x[stage.piece >> 1][stage.t >> 4][(stage.piece & 1u) * 16u + (stage.t & 15u)];
+#pragma unroll 1
+    for (unsigned sb = 0; sb < nsuper; ++sb) {
+        if (sb) __syncthreads(); // no wave reads the tile any more
+        to[0] = stage.v[0]; to[4 * 7 * 32] = stage.v[1];
+        if (stage.t < 48u) { to[4 * 32] = stage.v[2]; to[4 * 7 * 32 + 4 * 32] = stage.v[3]; }
+        if (stage.s < 224u) {
+            const unsigned v[4] = {stage.pair.x, stage.pair.y, stage.pair.z, stage.pair.w};
+            float2* const in = &tile.in[stage.s < 112u ? 0 : 4][stage.pair_token >> 4][stage.pair_token & 15u];
+#pragma unroll
+            for (unsigned g = 0; g < 4u; ++g)
+                in[g * 7u * 16u] = make_float2(zinc_half_to_float((unsigned short)v[g]), zinc_half_to_float((unsigned short)(v[g] >> 16)));
+        }
+        __syncthreads();
+        const bool more = sb + 1u < nsuper;
+        if (more) stage.load();
+        if (!busy) continue;
+        ZincM256Weights<Bits> w = next;
+        if (more) next = fetch();
+        // (d * scale, -dmin * min) of this lane's row and four groups, rounded to halves like above.
+        float hx[4], hy[4];
+        const half2 dm = __builtin_bit_cast(half2, w.header.x);
+        const bool second = (lane >> 3) & 1u;
+        const unsigned sc = second ? (w.header.w & 0x0f0f0f0fu) | (w.header.y >> 2 & 0x30303030u) : w.header.y & 0x3f3f3f3fu;
+        const unsigned mn = second ? (w.header.w >> 4 & 0x0f0f0f0fu) | (w.header.z >> 2 & 0x30303030u) : w.header.z & 0x3f3f3f3fu;
+#pragma unroll
+        for (unsigned g = 0; g < 4u; ++g) {
+            const float2 pair = __half22float2(__hmul2(dm, __floats2half2_rn((float)(sc >> 8u * g & 255u), -(float)(mn >> 8u * g & 255u))));
+            hx[g] = Bits == 4 && (g & 1u) ? pair.x * 0.0625f : pair.x;
+            hy[g] = pair.y;
+        }
+#pragma unroll 1
+        for (unsigned h = 0; h < 2u; ++h) {
+            // Q4_K reads the activations one step of the loop below ahead. Q5_K gains nothing from that.
+            constexpr unsigned ahead = Bits == 4 ? 1u : 0u;
+            struct Step { int4 b; float2 c; };
+            Step step[2];
+            auto read = [&](unsigned at) { return Step{tile.x[h * 4u + at / 7u][at % 7u][lane], tile.in[h * 4u + at / 7u][at % 7u][token]}; };
+            if (ahead) step[0] = read(0u);
+#pragma unroll
+            for (unsigned g = 0; g < 4u; ++g) {
+                const uint4 q = w.low[g >> 1];
+                auto unpack = [&](unsigned lo, unsigned hi) {
+                    if constexpr (Bits == 4) return (int)(lo & (g & 1u ? 0xf0f0f0f0u : 0x0f0f0f0fu));
+                    else return (int)((lo >> (g & 1u) * 4u & 0x0f0f0f0fu) | ((hi >> (h * 4u + g) & 0x01010101u) << 4));
+                };
+                uint4 hi = {};
+                if constexpr (Bits == 5) hi = w.high;
+                const ZincI32x2 w0 = {unpack(q.x, hi.x), unpack(q.y, hi.y)}, w1 = {unpack(q.z, hi.z), unpack(q.w, hi.w)};
+                float rx[8], ry[8];
+#pragma unroll
+                for (unsigned r = 0; r < 8u; ++r) { rx[r] = zinc_share16(hx[g], r + 8u * h); ry[r] = zinc_share16(hy[g], r + 8u * h); }
+#pragma unroll
+                for (unsigned f = 0; f < 7u; ++f) {
+                    if (g * 7u + f + ahead < 28u) step[ahead] = read(g * 7u + f + ahead);
+                    if (ahead) __builtin_amdgcn_sched_barrier(0);
+                    const int4 b = step[0].b;
+                    const float2 c = step[0].c;
+                    if (ahead) step[0] = step[1];
+                    ZincI32x8 dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, w0, true, ZincI32x2{b.x, b.y}, start, false);
+                    dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, w1, true, ZincI32x2{b.z, b.w}, dot, false);
+                    // Fours of one kind: the compiler finds partners for dual instructions.
+#pragma unroll
+                    for (unsigned l0 = 0; l0 < 8u; l0 += 4u) {
+                        float d[4], v[4];
+#pragma unroll
+                        for (unsigned l = 0; l < 4u; ++l) d[l] = __int_as_float(dot[l0 + l]) - 12582912.0f;
+                        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+                        for (unsigned l = 0; l < 4u; ++l) v[l] = c.x * rx[l0 + l];
+                        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+                        for (unsigned l = 0; l < 4u; ++l) acc[f][l0 + l] = __builtin_fmaf(v[l], d[l], acc[f][l0 + l]);
+                        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+                        for (unsigned l = 0; l < 4u; ++l) acc[f][l0 + l] = __builtin_fmaf(c.y, ry[l0 + l], acc[f][l0 + l]);
+                        __builtin_amdgcn_sched_barrier(0);
+                    }
+                }
+            }
+            w.low[0] = w.low[2]; w.low[1] = w.low[3];
+        }
+    }
+    if (busy) zinc_m256_store(Y, acc, t0, row0, pc);
+}
+
+// Q6_K has a scale for every 16 values, so for each matrix instruction. Of a
+// group of 32 values a lane holds 8 bytes of the first 16 and 8 of the others.
+// The weights come in halves of a superblock.
+__device__ __forceinline__ void zinc_gemm_q6k_m256(
+    const unsigned char* __restrict__ a, const unsigned char* __restrict__ xq, float* __restrict__ Y, GemmPush pc, ZincM256Tile6& tile) {
+#pragma clang fp contract(off)
+    constexpr unsigned super = 210u;
+    const unsigned tid = threadIdx.x, lane = tid & 31u, h16 = lane >> 4, token = lane & 15u, nsuper = pc.K >> 8;
+    const unsigned t0 = pc.x_offset / (pc.K * 4u) + blockIdx.y * 112u, row0 = blockIdx.x * 256u + (tid >> 5) * 16u;
+    const bool busy = row0 < pc.M;
+    const unsigned char* words = a + (size_t)(row0 + token) * nsuper * super + h16 * 8u;
+    const unsigned char* heads = a + (size_t)(row0 + h16 * 8u + (lane & 7u)) * nsuper * super + 192u;
+    struct Weights { uint2 low[4], high[2]; };
+    struct Header { uint2 scales; unsigned d; };
+    auto fetch = [&](unsigned h) { // half h of the superblock at words
+        Weights w;
+#pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) w.low[j] = ((const ZincLoose64*)(words + 64u * h + 16u * j))->v;
+#pragma unroll
+        for (unsigned j = 0; j < 2u; ++j) w.high[j] = ((const ZincLoose64*)(words + 128u + 32u * h + 16u * j))->v;
+        return w;
+    };
+    auto header = [&]() {
+        Header x;
+        x.scales = ((const ZincLoose64*)(heads + (lane & 8u)))->v;
+        x.d = ((const ZincLoose16*)(heads + 16u))->v;
+        heads += super;
+        return x;
+    };
+    float acc[7][8];
+#pragma unroll
+    for (unsigned i = 0; i < 56u; ++i) acc[i >> 3][i & 7u] = 0.0f;
+    int from = (int)zinc_m256_start;
+    asm("" : "+v"(from));
+    const ZincI32x8 start = {from, from, from, from, from, from, from, from};
+    Weights next; Header next_header;
+    if (busy) { next = fetch(0); next_header = header(); }
+    ZincM256Stage stage(xq, t0, pc.T, tid);
+    stage.load();
+    uint2* const to = (uint2*)&tile.x[stage.piece >> 1][stage.t >> 4][stage.t & 15u] + (stage.piece & 1u);
+    float* const to_start = &tile.start[stage.piece >> 1][stage.t >> 4][stage.t & 15u].x + (stage.piece & 1u);
+    // Sixteen values: 8 bytes for a lane below 16, 8 for its partner, and the bits of 3 * 2^22 + 32 * their sum.
+    auto put = [&](const uint4& v, unsigned at) { // at: groups and fragments past this thread's first
+        to[at * 64u] = make_uint2(v.x, v.y);
+        to[at * 64u + 32u] = make_uint2(v.z, v.w);
+        int sum = __dp4a((int)v.w, 0x01010101, 0);
+        sum = __dp4a((int)v.z, 0x01010101, sum); sum = __dp4a((int)v.y, 0x01010101, sum); sum = __dp4a((int)v.x, 0x01010101, sum);
+        to_start[at * 32u] = __uint_as_float(zinc_m256_start + 32u * (unsigned)sum);
+    };
+#pragma unroll 1
+    for (unsigned sb = 0; sb < nsuper; ++sb) {
+        if (sb) __syncthreads(); // no wave reads the tile any more
+        put(stage.v[0], 0u); put(stage.v[1], 4u * 7u);
+        if (stage.t < 48u) { put(stage.v[2], 4u); put(stage.v[3], 4u * 7u + 4u); }
+        if (stage.s < 224u) {
+            const unsigned v[4] = {stage.pair.x, stage.pair.y, stage.pair.z, stage.pair.w};
+            float* const in = &tile.scale[stage.s < 112u ? 0 : 4][stage.pair_token >> 4][stage.pair_token & 15u];
+#pragma unroll
+            for (unsigned g = 0; g < 4u; ++g) in[g * 7u * 16u] = zinc_half_to_float((unsigned short)v[g]);
+        }
+        __syncthreads();
+        const bool more = sb + 1u < nsuper;
+        if (more) stage.load();
+        if (!busy) continue;
+        float hx[8]; // scale * d of this lane's row and eight groups of 16: exact
+        const float d = zinc_half_to_float((unsigned short)next_header.d);
+#pragma unroll
+        for (unsigned g = 0; g < 8u; ++g)
+            hx[g] = (float)((int)((g < 4u ? next_header.scales.x : next_header.scales.y) << (24u - 8u * (g & 3u))) >> 24) * d;
+        if (more) next_header = header();
+#pragma unroll 1
+        for (unsigned h = 0; h < 2u; ++h) {
+            const Weights w = next;
+            if (h) words += super;
+            if (!h || more) next = fetch(h ^ 1u);
+            struct Step { int4 b; float2 zero; float c; };
+            Step step[2]; // the activations, read one step of the loop below ahead
+            auto read = [&](unsigned at) {
+                return Step{tile.x[h * 4u + at / 7u][at % 7u][lane], tile.start[h * 4u + at / 7u][at % 7u][token], tile.scale[h * 4u + at / 7u][at % 7u][token]};
+            };
+            step[0] = read(0u);
+#pragma unroll
+            for (unsigned g = 0; g < 4u; ++g) {
+                auto unpack = [&](unsigned lo, unsigned hi) { return (int)((lo >> (g & 2u) * 2u & 0x0f0f0f0fu) | ((hi >> 2u * g & 0x03030303u) << 4)); };
+                ZincI32x2 u[2];
+                float rx[2][8];
+#pragma unroll
+                for (unsigned p = 0; p < 2u; ++p) {
+                    const uint2 lo = w.low[(g & 1u) * 2u + p], hi = w.high[p];
+                    u[p] = ZincI32x2{unpack(lo.x, hi.x), unpack(lo.y, hi.y)};
+#pragma unroll
+                    for (unsigned r = 0; r < 8u; ++r) rx[p][r] = zinc_share16(hx[2u * g + p], r + 8u * h);
+                }
+#pragma unroll
+                for (unsigned f = 0; f < 7u; ++f) {
+                    if (g * 7u + f < 27u) step[1] = read(g * 7u + f + 1u);
+                    __builtin_amdgcn_sched_barrier(0);
+                    const int4 b = step[0].b;
+                    const float2 zero = step[0].zero;
+                    const float c = step[0].c;
+                    step[0] = step[1];
+#pragma unroll
+                    for (unsigned p = 0; p < 2u; ++p) {
+                        const ZincI32x8 dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                            false, u[p], true, p ? ZincI32x2{b.z, b.w} : ZincI32x2{b.x, b.y}, start, false);
+#pragma unroll
+                        for (unsigned l0 = 0; l0 < 8u; l0 += 4u) {
+                            float v[4];
+#pragma unroll
+                            for (unsigned l = 0; l < 4u; ++l) v[l] = __int_as_float(dot[l0 + l]) - (p ? zero.y : zero.x);
+                            __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+                            for (unsigned l = 0; l < 4u; ++l) v[l] = v[l] * rx[p][l0 + l];
+                            __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+                            for (unsigned l = 0; l < 4u; ++l) acc[f][l0 + l] = __builtin_fmaf(c, v[l], acc[f][l0 + l]);
+                            __builtin_amdgcn_sched_barrier(0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (busy) zinc_m256_store(Y, acc, t0, row0, pc);
+}
+extern "C" __global__ __launch_bounds__(1024) void gemm_q4k_wmma_i8_m256(
+    const unsigned char* a, const float* x, const unsigned char* xq, float* y, GemmPush pc) {
+    __shared__ __align__(16) ZincM256Tile tile;
+    zinc_gemm_q45k_m256<4>(a, xq, y, pc, tile);
+}
+extern "C" __global__ __launch_bounds__(1024) void gemm_q5k_wmma_i8_m256(
+    const unsigned char* a, const float* x, const unsigned char* xq, float* y, GemmPush pc) {
+    __shared__ __align__(16) ZincM256Tile tile;
+    zinc_gemm_q45k_m256<5>(a, xq, y, pc, tile);
+}
+extern "C" __global__ __launch_bounds__(1024) void gemm_q6k_wmma_i8_m256(
+    const unsigned char* a, const float* x, const unsigned char* xq, float* y, GemmPush pc) {
+    __shared__ __align__(16) ZincM256Tile6 tile;
+    zinc_gemm_q6k_m256(a, xq, y, pc, tile);
+}
+
 // Q8_0 weights are already signed int8. Pair them directly with the Q8_1
 // activation tile and keep only the per-32-value d multipliers around WMMA.
 template <unsigned NFRAG, unsigned BM = 128u>
@@ -16097,6 +16442,9 @@ extern "C" __global__ __launch_bounds__(256, 2) void gemm_q8_0_wmma_i8_t16(
 extern "C" __global__ void gemm_q4k_wmma_i8() {}
 extern "C" __global__ void gemm_q5k_wmma_i8() {}
 extern "C" __global__ void gemm_q6k_wmma_i8() {}
+extern "C" __global__ void gemm_q4k_wmma_i8_m256() {}
+extern "C" __global__ void gemm_q5k_wmma_i8_m256() {}
+extern "C" __global__ void gemm_q6k_wmma_i8_m256() {}
 extern "C" __global__ void gemm_q4k_wmma_i8_t48() {}
 extern "C" __global__ void gemm_q4k_wmma_i8_t48_direct() {}
 extern "C" __global__ void gemm_q5k_wmma_i8_t48() {}

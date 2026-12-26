@@ -598,20 +598,22 @@ F32 KV at 64K uses about 8.5 GiB for Qwen 3.8 27B including the NextN
 attention block, in addition to weights and runtime memory. Fit and an
 advertised capacity do not prove long-task quality.
 
-Five exact paths speed up the hybrids' prompt processing: their output is bit
+Seven exact paths speed up the hybrids' prompt processing: their output is bit
 for bit what the earlier kernels give. The convolution, SwiGLU, delta-net scan
-and projection paths apply at any context. The attention softmax applies at the
-262,144-token default, and also to Gemma 4's tiled prompt attention, which
-shares it. Four have a switch back for comparison:
+and the three projection paths apply at any context. The attention softmax
+applies at the 262,144-token default, and also to Gemma 4's tiled prompt
+attention, which shares it. Six have a switch back for comparison:
 
-| Setting                 | Default | Effect when set to `0`                                                                      |
-| ----------------------- | ------- | ------------------------------------------------------------------------------------------- |
-| `ZINC_CONV_PAR`         | `1`     | The delta-net layers' convolution walks each chunk one token at a time                      |
-| `ZINC_FFN_SWIGLU_Q8`    | `1`     | SwiGLU writes F32 rows, and the down projection quantizes them in a second pass             |
-| `ZINC_SSM_COL_REGS`     | `1`     | The delta-net scan spreads each state column across a 32-lane warp                          |
-| `ZINC_PREFILL_WMMA_ACC` | `1`     | The FFN down and mixer output GEMMs write a scratch that a second pass adds to the residual |
+| Setting                     | Default | Effect when set to `0`                                                                                |
+| --------------------------- | ------- | ----------------------------------------------------------------------------------------------------- |
+| `ZINC_CONV_PAR`             | `1`     | The delta-net layers' convolution walks each chunk one token at a time                                |
+| `ZINC_FFN_SWIGLU_Q8`        | `1`     | SwiGLU writes F32 rows, and the down projection quantizes them in a second pass                       |
+| `ZINC_SSM_COL_REGS`         | `1`     | The delta-net scan spreads each state column across a 32-lane warp                                    |
+| `ZINC_PREFILL_WMMA_ACC`     | `1`     | The FFN down and mixer output GEMMs write a scratch that a second pass adds to the residual           |
+| `ZINC_PREFILL_WMMA_M256`    | `1`     | The Q4_K, Q5_K and Q6_K GEMMs unpack 128 rows of weights at a time through shared memory              |
+| `ZINC_PREFILL_WMMA_OVERLAP` | `1`     | A prompt's last partial token tile and a GEMM of the same activations wait for the launch before them |
 
-The fifth, an attention softmax that keeps each 1,024-key row in registers,
+The seventh, an attention softmax that keeps each 1,024-key row in registers,
 has none. On Qwen 3.5 9B the convolution, SwiGLU and softmax paths took the
 server's prompt rate from 3,418 to 3,704 tokens/s at 4K, from 2,763 to 3,115 at
 32K and from 2,260 to 2,635 at 65K; on Qwen 3.6 27B from 1,048 to 1,115 at 4K,
@@ -624,11 +626,11 @@ the projections that add into the residual took the 9B from 4,236 to 4,304 at
 the scan, they took Qwen 3.6 27B from 1,112 to 1,127, from 950 to 957 and from
 812 to 817.
 
-One more exact path is opt-in. With `ZINC_PREFILL_WMMA_OVERLAP=1`, a long
-prompt's last partial token tile runs alongside the rest of its GEMM instead of
-after it (`hipExtAnyOrderLaunch`). That relies on the HSA queue's ordering
-rules, so it stays off until it is validated across ROCm versions. On ROCm 10.2
-it added 0.3 to 0.9% to the 9B's prompt rate and nothing on the 27Bs.
+The 256-row GEMMs and the launches side by side then took Qwen 3.8 27B from 1,281
+to 1,436 tokens/s at 4K, from 1,165 to 1,338 at 32K and from 904 to 995 at 128K,
+at the default context. A prompt of 1,000 tokens takes 0.68 seconds instead of
+0.80, and 0.19 instead of 0.23 on Qwen 3.5 9B; over twelve lengths from 60 to
+3,000 tokens both models take 15% less time.
 
 - [Agent context validation](ROCM_AGENT_CONTEXT.md) covers bounded prefill,
   long prompts, recovery and repository-task limits. Keep tool outputs and
