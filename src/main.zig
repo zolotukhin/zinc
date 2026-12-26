@@ -156,6 +156,7 @@ comptime {
         _ = @import("model/fitq_experts.zig");
         _ = @import("compute/forward_cuda.zig");
         _ = @import("compute/forward_cuda_gemma.zig");
+        if (gpu.is_rocm) _ = @import("compute/glimmer_memory.zig");
         _ = @import("model/catalog.zig");
         _ = @import("model/managed.zig");
     }
@@ -1059,6 +1060,7 @@ fn resolveManagedGpuSupport(device_index: u32, allocator: std.mem.Allocator) !Ma
         // Total VRAM identifies the board's tier; free VRAM is the fit budget.
         var device = try cuda_device_mod.CudaDevice.initBest(allocator);
         defer device.deinit();
+        device.open();
 
         var arch_buf: [64]u8 = undefined;
         const profile = nativeGpuProfile(&device, &arch_buf);
@@ -1955,7 +1957,7 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
         const kv_cache = host_io.getenv("ZINC_KV_CACHE");
         if (config.context_length == null)
             max_ctx = fitDefaultContext(inspection.config, inspection.weights_bytes, inspection.placement.host_embeddings, default_ctx, 1, kv_cache, device.totalMemory(), inspection.inkling)
-        else
+        else if (!loader_cuda_mod.packsGlimmer(inspection.config)) // which fits its own
             try checkExplicitContext(inspection.config, inspection.weights_bytes, inspection.placement.host_embeddings, max_ctx, 1, kv_cache, device.totalMemory(), inspection.inkling);
     } else |err| log.warn("Could not inspect {s} ({s}); loading at {d} tokens without fitting them to the card", .{ model_path, @errorName(err), default_ctx });
 
@@ -2316,23 +2318,27 @@ const AcceleratorResources = struct {
             log.err("Failed to inspect {s}: {s}", .{ entry.path, @errorName(err) });
             return err;
         };
-        var plan = fittedServePlan(config, model.config, inspection.weights_bytes, model.placement, max_ctx, kv_cache, device.totalMemory(), inspection.inkling) catch |err| switch (err) {
-            error.ContextDoesNotFit => return err,
-            else => |e| {
-                logServePlanError(e, config, model.config, model.placement, kv_cache);
-                return e;
-            },
+        var plan = plan: {
+            // Muse Glimmer's packed engine fits its context to what its weights
+            // leave, whose slots --parallel or its default counts: one on a 16 GB
+            // card, where others would leave less of the weights on the card.
+            const slots = cudaServeSlotCount(config.max_parallel, model.placement.host_embeddings and !config.max_parallel_explicit);
+            if (try packedGlimmer(allocator, model, config.context_length, slots)) |fwd| if (comptime gpu.is_rocm) {
+                self.fwd = .{ .glimmer = fwd };
+                break :plan ServePlan{ .slots = fwd.slots, .context = fwd.max_ctx };
+            };
+            break :plan fittedServePlan(config, model.config, inspection.weights_bytes, model.placement, max_ctx, kv_cache, device.totalMemory(), inspection.inkling) catch |err| switch (err) {
+                error.ContextDoesNotFit => return err,
+                else => |e| {
+                    logServePlanError(e, config, model.config, model.placement, kv_cache);
+                    return e;
+                },
+            };
         };
         // Qwen4's default is fitted here, its weights being resident; `-c`
         // and request slots, which share a fixed budget, are taken as asked.
         if (config.context_length == null and plan.kv == null)
             plan.context = fitLoadedQwen4Context(model.config, plan.context, kv_cache, freeBesideQwen4(model, device), device.totalMemory());
-        // This engine fits its context to what its weights leave, whose slots
-        // --parallel or its default counts.
-        if (try packedGlimmer(allocator, model, config.context_length, cudaServeSlotCount(config.max_parallel, false))) |fwd| if (comptime gpu.is_rocm) {
-            self.fwd = .{ .glimmer = fwd };
-            plan = .{ .slots = fwd.slots, .context = fwd.max_ctx };
-        };
         const slot_ctx = plan.context;
         self.slot_ctx = slot_ctx;
         // The Q8 cache serves one slot, except Qwen4's. ForwardCuda.initKv and
@@ -2448,10 +2454,11 @@ const AcceleratorResources = struct {
 /// it the engine takes what fits the card.
 fn packedGlimmer(allocator: std.mem.Allocator, model: *loader_cuda_mod.Model, context: ?u32, slots: u32) !?(if (gpu.is_rocm) *forward_glimmer_mod.ForwardGlimmer else noreturn) {
     if (comptime !gpu.is_rocm) return null;
-    if (model.config.architecture != .muse_glimmer or !forward_glimmer_mod.ForwardGlimmer.wanted()) return null;
+    if (!loader_cuda_mod.packsGlimmer(model.config)) return null;
     return forward_glimmer_mod.ForwardGlimmer.init(allocator, model, context, slots) catch |err| {
         if (err != error.UnsupportedGlimmer) return err;
         log.warn("ZINC_GLIMMER_PACKED: this file does not fit the packed engine; using the ordinary one", .{});
+        try model.uploadMatrices();
         return null;
     };
 }
@@ -2496,7 +2503,7 @@ const AcceleratorManager = struct {
         if (!catalog_mod.backendLoadsArchitecture(managed_mod.catalog_backend, cfg.architecture)) return error.UnsupportedModelArchitecture;
         // The plan and format AcceleratorResources.load resolves, so the budget matches the load.
         const kv_cache = host_io.getenv("ZINC_KV_CACHE");
-        const plan = fittedServePlan(self.config, cfg, inspection.weights_bytes, inspection.placement, self.slotContext(entry), kv_cache, self.device.totalMemory(), inspection.inkling) catch |err| switch (err) {
+        const plan: ServePlan = if (loader_cuda_mod.packsGlimmer(cfg)) .{ .slots = 1, .context = native_fallback_context } else fittedServePlan(self.config, cfg, inspection.weights_bytes, inspection.placement, self.slotContext(entry), kv_cache, self.device.totalMemory(), inspection.inkling) catch |err| switch (err) {
             error.ContextDoesNotFit => return error.ModelDoesNotFit,
             else => |e| {
                 logServePlanError(e, self.config, cfg, inspection.placement, kv_cache);
@@ -5122,6 +5129,7 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
         return error.DiagnosticsFailed;
     };
     defer device.deinit();
+    device.open();
     var name_buf: [256]u8 = undefined;
     const free = device.freeMemory();
     try report.setDevice(device.name(&name_buf), free);

@@ -32,6 +32,7 @@ const std = @import("std");
 const host_io = @import("host_io");
 const device = @import("cuda/device.zig");
 const loader = @import("model/loader_cuda.zig");
+const catalog = @import("model/catalog.zig");
 const forward = @import("compute/forward_cuda.zig");
 const forwardgemma = @import("compute/forward_cuda_gemma.zig");
 const pipeline = @import("cuda/pipeline.zig");
@@ -2771,7 +2772,10 @@ fn glimmerMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_path: []
     defer allocator.free(ids);
     var dev = try device.CudaDevice.initBest(allocator);
     defer dev.deinit();
-    var model = try loader.Model.load(allocator, dev.ctx, model_path);
+    // As the command line loads it: a 16 GB card leaves the token table to the host.
+    var arch: [64]u8 = undefined;
+    const small = std.mem.eql(u8, catalog.profileForRocm(dev.arch(&arch), dev.totalMemory()), "amd-rdna4-16gb");
+    var model = try loader.Model.loadWithRocmBudget(allocator, dev.ctx, model_path, if (small) dev.totalMemory() else 0);
     defer model.deinit();
     var timer = try host_io.Timer.start();
     const long = ids.len > 20_000;

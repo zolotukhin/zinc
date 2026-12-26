@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <threads.h>
 
 #define MAX_DISPATCH_BUFS 32
 
@@ -39,6 +40,7 @@ typedef struct DirectQueue DirectQueue; // rocm_direct.h
 
 struct CudaCtx {
     int device;
+    // NULL until something needs them (open_stream, open_blas).
     hipStream_t stream;
     hipblasHandle_t hipblas;
     hipDeviceProp_t props;
@@ -132,6 +134,19 @@ static int execution_ok(CudaCtx* ctx, hipError_t result, const char* where) {
 
 #include "rocm_direct.h"
 
+static int open_stream(CudaCtx* ctx) {
+    return ctx->stream || (execution_ok(ctx, hipSetDevice(ctx->device), "hipSetDevice") &&
+                           execution_ok(ctx, hipStreamCreateWithFlags(&ctx->stream, hipStreamNonBlocking), "hipStreamCreateWithFlags"));
+}
+
+static hipblasHandle_t open_blas(CudaCtx* ctx) {
+    if (!ctx->hipblas && open_stream(ctx)) {
+        if (hipblasCreate(&ctx->hipblas) == HIPBLAS_STATUS_SUCCESS) hipblasSetStream(ctx->hipblas, ctx->stream);
+        else ctx->hipblas = NULL;
+    }
+    return ctx->hipblas;
+}
+
 // Wait for the direct queue.
 static void direct_idle(void) {
 #ifdef ZINC_ROCM_DIRECT
@@ -143,12 +158,13 @@ static void direct_idle(void) {
 // direct queue come first.
 static void hip_turn(CudaCtx* ctx) {
     direct_idle();
+    open_stream(ctx);
     ctx->hip_busy = 1;
 }
 
 // Wait for HIP's streams.
 static int hip_idle(CudaCtx* ctx, const char* where) {
-    if (!execution_ok(ctx, hipStreamSynchronize(ctx->stream), where)) return 0;
+    if (ctx->stream && !execution_ok(ctx, hipStreamSynchronize(ctx->stream), where)) return 0;
     if (ctx->beside && !execution_ok(ctx, hipStreamSynchronize(ctx->beside), where)) return 0;
     ctx->hip_busy = 0;
     return 1;
@@ -185,6 +201,27 @@ int rocm_direct_launches(CudaCtx* ctx, int on) {
 #endif
 }
 
+uint64_t rocm_fill(CudaCtx* ctx, CudaBuf* buf, const void* src, size_t size, uint64_t after) {
+#ifdef ZINC_ROCM_DIRECT
+    if (ctx && buf && size <= buf->size && !ctx->execution_failed && direct_turn(ctx)) return direct_fill(ctx, buf->dptr, src, size, after);
+#endif
+    return 0;
+}
+
+void rocm_read_fill(CudaCtx* ctx, uint64_t number) {
+#ifdef ZINC_ROCM_DIRECT
+    if (ctx && ctx->dq && number) ctx->dq->reading = &ctx->dq->fill[number % DIRECT_FILLS];
+#endif
+}
+
+void rocm_end_fills(CudaCtx* ctx) {
+#ifdef ZINC_ROCM_DIRECT
+    if (!ctx || !ctx->dq) return;
+    direct_idle();
+    direct_end_fills(ctx);
+#endif
+}
+
 // ---- Device lifecycle -------------------------------------------------------
 
 CudaCtx* cuda_init(int device_index) {
@@ -203,28 +240,61 @@ CudaCtx* cuda_init(int device_index) {
     }
     ctx->device = device_index;
     atomic_init(&ctx->execution_failed, 0);
-    if (!hip_ok(hipGetDeviceProperties(&ctx->props, device_index), "hipGetDeviceProperties") ||
-        !hip_ok(hipStreamCreateWithFlags(&ctx->stream, hipStreamNonBlocking), "hipStreamCreateWithFlags")) {
+    if (!hip_ok(hipGetDeviceProperties(&ctx->props, device_index), "hipGetDeviceProperties")) {
         free(ctx);
         return NULL;
-    }
-
-    // hipBLAS is used only by the optional large-prefill path. Failure is
-    // non-fatal because the ROCm milestone defaults to portable matvec kernels.
-    if (hipblasCreate(&ctx->hipblas) == HIPBLAS_STATUS_SUCCESS) {
-        hipblasSetStream(ctx->hipblas, ctx->stream);
-    } else {
-        ctx->hipblas = NULL;
     }
     ctx->hip_busy = 1;
     rocm_direct_launches(ctx, 0);
     return ctx;
 }
 
+void rocm_open(CudaCtx* ctx) {
+    // Without hipBLAS, prefill takes portable kernels.
+    if (ctx) open_blas(ctx);
+}
+
+void rocm_open_small(CudaCtx* ctx, int blas) {
+    if (!ctx || hipSetDevice(ctx->device) != hipSuccess) return;
+    if (ctx->hipblas && !blas) {
+        hipblasDestroy(ctx->hipblas);
+        ctx->hipblas = NULL;
+    }
+    // The first queue that sees more than 8 times 140 MiB free makes the
+    // runtime set that much aside for scratch memory, for good. So the queues
+    // open here, while something else holds the rest of the card. HIP does not
+    // see what a desktop has there: do not push that out.
+    void* rest = NULL;
+    size_t free_bytes = 0, total_bytes = 0;
+    const size_t leave = (size_t)1080 << 20;
+    if (!ctx->stream && hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess && free_bytes > leave) {
+        // Linux takes up to 0.2 s after a server's end to free its memory, and
+        // the next one often starts sooner. Other programs keep theirs.
+        int waits = 0;
+        while (free_bytes - leave + rocm_memory_in_use(ctx) > total_bytes && waits < 50) {
+            thrd_sleep(&(struct timespec){.tv_nsec = 20 * 1000 * 1000}, NULL);
+            ++waits;
+        }
+        if (waits < 50 && hipMalloc(&rest, free_bytes - leave) != hipSuccess) rest = NULL;
+    }
+    open_stream(ctx);
+    if (blas) open_blas(ctx);
+#ifdef ZINC_ROCM_DIRECT
+    else direct_open(ctx);
+#endif
+    if (!rest) return;
+    // The driver gets memory back a little after HIP. Weights that need it
+    // sooner would push a desktop's memory out of the card.
+    const uint64_t held = rocm_memory_in_use(ctx);
+    hipFree(rest);
+    for (int waits = 0; waits < 100 && rocm_memory_in_use(ctx) + (free_bytes - leave) / 2 > held; ++waits)
+        thrd_sleep(&(struct timespec){.tv_nsec = 5 * 1000 * 1000}, NULL);
+}
+
 void cuda_destroy(CudaCtx* ctx) {
     if (!ctx) return;
     hipSetDevice(ctx->device);
-    hip_turn(ctx);
+    direct_idle();
 #ifdef ZINC_ROCM_DIRECT
     direct_free(ctx);
 #endif
@@ -501,7 +571,8 @@ int cuda_copy_mmap(CudaCtx* ctx, CudaBuf* buf, const void* host_ptr, size_t size
     if (!ctx || !buf || size > buf->size) return 0;
     if (!hip_ok(hipSetDevice(ctx->device), "hipSetDevice")) return 0;
     hip_turn(ctx);
-    return hip_ok(hipMemcpy(buf->dptr, host_ptr, size, hipMemcpyHostToDevice), "hipMemcpy(mmap)");
+    // Not plain hipMemcpy, whose stream would open a hardware queue of its own.
+    return hip_ok(hipMemcpyWithStream(buf->dptr, host_ptr, size, hipMemcpyHostToDevice, ctx->stream), "hipMemcpyWithStream(mmap)");
 }
 
 CudaBuf* cuda_alias_buffer(CudaBuf* base, size_t offset, size_t size) {
@@ -785,6 +856,10 @@ CudaCmd* cuda_begin_command(CudaCtx* ctx) {
         set_err("cuda_begin_command", "out of memory");
         return NULL;
     }
+    if (!open_stream(ctx)) {
+        free(cmd);
+        return NULL;
+    }
     cmd->stream = ctx->stream;
     cmd->ctx = ctx;
     return cmd;
@@ -821,6 +896,11 @@ static void dispatch_launch(CudaCmd* cmd, CudaPipe* pipe,
     if (cmd->stream == cmd->ctx->stream && direct_turn(cmd->ctx) &&
         direct_launch(cmd->ctx, pipe, grid, block, device_ptrs, n_bufs, push_data, push_size, shared_bytes, !unordered))
         return;
+    if (cmd->ctx->dq && cmd->ctx->dq->reading) { // HIP's stream does not wait for a fill
+        set_err(pipe->name, "a launch that reads a fill has to take the direct queue");
+        cmd->ctx->execution_failed = 1;
+        return;
+    }
 #endif
     hip_turn(cmd->ctx);
 
@@ -1193,7 +1273,7 @@ uint64_t rocm_hgemm_tuned_calls(CudaCtx* ctx) {
 void cuda_cublas_hgemm(CudaCtx* ctx, unsigned M, unsigned N, unsigned K,
                        CudaBuf* W, CudaBuf* A, CudaBuf* Y, float beta) {
     if (ctx && ctx->execution_failed) return;
-    if (!ctx || !ctx->hipblas || !W || !A || !Y) {
+    if (!ctx || !open_blas(ctx) || !W || !A || !Y) {
         if (ctx) ctx->execution_failed = 1;
         set_err("cuda_cublas_hgemm", "hipBLAS unavailable");
         return;
@@ -1218,7 +1298,7 @@ void cuda_cublas_hgemm_strided_batched(CudaCtx* ctx, unsigned trans_a, unsigned 
                                        CudaBuf* C, size_t c_offset, unsigned ldc, int64_t stride_c,
                                        unsigned batch_count, float beta) {
     if (ctx && ctx->execution_failed) return;
-    if (!ctx || !ctx->hipblas || !A || !B || !C) {
+    if (!ctx || !open_blas(ctx) || !A || !B || !C) {
         if (ctx) ctx->execution_failed = 1;
         set_err("cuda_cublas_hgemm_strided_batched", "hipBLAS unavailable");
         return;
@@ -1247,7 +1327,7 @@ void cuda_cublas_sgemm_strided_batched(CudaCtx* ctx, unsigned trans_a, unsigned 
                                        CudaBuf* C, size_t c_offset, unsigned ldc, int64_t stride_c,
                                        unsigned batch_count, float beta) {
     if (ctx && ctx->execution_failed) return;
-    if (!ctx || !ctx->hipblas || !A || !B || !C) {
+    if (!ctx || !open_blas(ctx) || !A || !B || !C) {
         if (ctx) ctx->execution_failed = 1;
         set_err("cuda_cublas_sgemm_strided_batched", "hipBLAS unavailable");
         return;
@@ -1271,7 +1351,7 @@ void cuda_cublas_sgemm_strided_batched(CudaCtx* ctx, unsigned trans_a, unsigned 
 
 int rocm_try_sgemm(CudaCtx* ctx, unsigned rows, unsigned cols, unsigned count, unsigned panel,
                    CudaBuf* weights, CudaBuf* input, CudaBuf* output) {
-    if (!ctx || !ctx->hipblas || !weights || !input || !output || !panel) return 0;
+    if (!ctx || !open_blas(ctx) || !weights || !input || !output || !panel) return 0;
     hip_turn(ctx);
     const float one = 1.0f, zero = 0.0f;
     // Keep the GEMM shape for each panel. The selected hipBLAS kernel and

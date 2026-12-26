@@ -81,6 +81,15 @@ int      rocm_map_pages(CudaCtx* ctx, CudaBuf* buf, size_t at, size_t size, void
 // Free the memory of every rocm_map_pages from byte `at` on and before byte
 // `end`, once all launches are done. Later ones may map other memory there.
 void     rocm_unmap_pages(CudaCtx* ctx, CudaBuf* buf, size_t at, size_t end);
+// ROCm only. HIP's stream and hipBLAS open when something needs them, and hold
+// 294 MiB of the card then. rocm_open does it at once, so that cuda_free_memory
+// is what a model can have. rocm_open_small, before anything else runs, is for a
+// model that only just fits: it keeps the runtime from reserving 140 MiB of
+// scratch memory, which a kernel that needs some then takes at its launch. An
+// engine without GEMMs saves 95 MiB more without hipBLAS (`blas` 0). Neither is
+// needed for anything to work.
+void     rocm_open(CudaCtx* ctx);
+void     rocm_open_small(CudaCtx* ctx, int blas);
 // ROCm only: bytes of device memory in use by every program on the machine, or
 // 0 if the driver does not say. cuda_free_memory leaves out what programs
 // other than compute ones hold, such as a desktop.
@@ -164,6 +173,18 @@ void rocm_join_beside(CudaCmd* cmd);
 // stream runs, belong to passes with it off. Returns 1 when it is on; 0 when off
 // or when the queue could not be opened. ZINC_ROCM_DIRECT: 0 never, 2 always.
 int rocm_direct_launches(CudaCtx* ctx, int on);
+// ROCm: copy `size` bytes of pinned host memory (cuda_alloc_host) into `buf` by
+// the GPU's copy engine, beside the launches, once the launch that reads fill
+// `after` is done (0: at once). Returns the fill's number, or 0 where launches
+// do not take the direct queue: cuda_upload_async then copies in their order.
+// Up to 255 fills may be ahead of their launches.
+uint64_t rocm_fill(CudaCtx* ctx, CudaBuf* buf, const void* src, size_t size, uint64_t after);
+// The next launch reads what fill `number` brings, and waits for it. Each fill
+// has one such launch.
+void rocm_read_fill(CudaCtx* ctx, uint64_t number);
+// After the last launch: wait for the copies, and forget the fills that no
+// launch has read.
+void rocm_end_fills(CudaCtx* ctx);
 // ROCm FP32 prefill projection in column panels. Returns zero if the caller needs the portable kernel.
 int rocm_try_sgemm(CudaCtx* ctx, unsigned rows, unsigned cols, unsigned count, unsigned panel,
                    CudaBuf* weights, CudaBuf* input, CudaBuf* output);

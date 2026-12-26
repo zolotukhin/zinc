@@ -121,6 +121,8 @@ pub const Shared = struct {
     act_done: *const Buffer,
     partials: *const Buffer,
     launcher: *engine.Launcher,
+    /// Whether the token table is in host memory, where this drafter's own go too then.
+    tables_on_host: bool,
 };
 
 /// A text's last token, which is not in any cache yet, and the first position
@@ -202,6 +204,11 @@ pub const Drafter = struct {
         };
         for (&self.pipes) |*p| pipeline.freePipeline(p);
         self.* = undefined;
+    }
+
+    /// About what loading one takes of the device's memory for `slots` texts, without its tables.
+    pub fn deviceBytes(slots: u32) i64 {
+        return 1_640_000_000 + @as(i64, slots) * ring_layers * ring_bytes;
     }
 
     /// Whether the GGUF is the drafter that the kernels are written for.
@@ -338,7 +345,8 @@ pub const Drafter = struct {
         self.selector = try file.quantize(null, "selector_hidden.weight", width, rank);
         for ([_]*Buffer{ &self.before, &self.after }, [_][]const u8{ "selector_predecessor.weight", "selector_successor.weight" }) |to, name| {
             const data = try file.bytes(null, name, .bf16, &.{ rank, self.vocab });
-            to.* = try buffer.uploadMmap(self.ctx, data.ptr, data.len);
+            // A draft reads some 500 of their rows, 512 bytes each.
+            to.* = try (if (self.shared.tables_on_host) buffer.uploadHostWeights(self.ctx, data.ptr, data.len) else buffer.uploadMmap(self.ctx, data.ptr, data.len));
         }
     }
 

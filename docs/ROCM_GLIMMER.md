@@ -2,9 +2,11 @@
 
 In builds after 0.5.1, `ZINC_GLIMMER_PACKED=1` runs Muse Glimmer 1.5 30B on an
 engine of its own, written for the 4-bit weights Meta trained and for Meta's
-block drafter. On an R9700, one request decodes at about 218 tok/s instead of
-34, eight at 781 in all instead of 54, and a prompt of 129,000 tokens is read in
-51 seconds, where the default engine needs four minutes for 104,000.
+block drafter. On an R9700, one request decodes at about 234 tok/s instead of
+34, eight at 818 in all instead of 54, and a prompt of 129,000 tokens is read in
+51 seconds, where the default engine needs four minutes for 104,000. The 16 GB
+RX 9070 XT runs it too, with the same context of 262,144 tokens
+([On a 16 GB card](#on-a-16-gb-card)).
 
 It is opt-in because it rounds differently from the default engine, so a reply
 can have other words. It is no less accurate: over nine texts it is slightly
@@ -24,7 +26,7 @@ ZINC_GLIMMER_PACKED=1 zinc --model-id muse-glimmer-30b-q4k-m
 
 The drafter is Meta's (1.9 GB, Apache 2.0). For a model given with `-m`, name
 its file with `ZINC_DFLASH=/path/to/file.gguf`. Without a drafter the engine
-still runs, a token at a time, at 42 tok/s.
+still runs, a token at a time, at 45 tok/s.
 
 The log then says `Block drafter loaded: trees of up to 63 drafts a cycle` and
 `Muse Glimmer 1.5, packed 4-bit weights: 4 slot(s) of 262144 tokens, 256 rows a
@@ -37,22 +39,66 @@ slot gets 262,144 tokens, or as many as fit; a `-c` that does not fit is refused
 with the largest that does. The model was trained to 1,048,576. On a 32 GB card
 with nothing else running:
 
-| Options                   | Context of a slot | VRAM held |
-| ------------------------- | ----------------- | --------- |
-| none (4 slots)            | 262,144           | 29.9 GiB  |
-| `--parallel 8`            | 131,072           | 30.8 GiB  |
-| `--parallel 1`            | 262,144           | 19.4 GiB  |
-| `--parallel 1 -c 1048576` | 1,048,576         | 29.2 GiB  |
-| `--parallel 8 -c 16384`   | 16,384            | 19.4 GiB  |
+| Options                   | Context of a slot | VRAM held             |
+| ------------------------- | ----------------- | --------------------- |
+| none (4 slots)            | 262,144           | 29.5 GiB              |
+| `--parallel 8`            | 176,128           | 17.4 GiB at the start |
+| `--parallel 1`            | 262,144           | 19.0 GiB              |
+| `--parallel 1 -c 1048576` | 1,048,576         | 28.8 GiB              |
+| `--parallel 8 -c 16384`   | 16,384            | 19.0 GiB              |
+
+Eight slots take memory as their texts grow. Together they hold more tokens than fit
+beside the weights, about 145,000 each, so past that, part of the weights moves to
+system memory, as [on a 16 GB card](#on-a-16-gb-card).
 
 A conversation's next prompt goes on from where the last one ended in its slot,
 also after the reply has left the model's sliding window behind: the window at
 the end of a prompt is kept in host memory (248 MB a slot, taken at first use).
 
+## On a 16 GB card
+
+The weights, the drafter and a text of up to 81,920 tokens fit an RX 9070 XT
+together. A longer text takes the place of weights: one matrix after another moves to
+system memory, and in every pass the card fetches those over PCIe while it computes
+with the others. That changes no bit of a result.
+
+| Text in tokens | Prompt, tok/s | Reply, tok/s | Matrices fetched, of 52 |
+| -------------: | ------------: | -----------: | ----------------------: |
+|            168 |         3,163 |          193 |                       0 |
+|         14,655 |         3,708 |          185 |                       0 |
+|         39,787 |         3,413 |          208 |                       0 |
+|         77,817 |         3,028 |          170 |                       0 |
+|        107,425 |         2,835 |          162 |                       8 |
+|        130,828 |         2,674 |          168 |                      13 |
+|        231,685 |         2,128 |           62 |                      32 |
+
+Measured on 2026-12-26 with ROCm 10.2.0 over PCIe 4.0 x16, which brings 28.7 GB/s:
+one greedy request with the drafter, ZINC's documentation and source code as the text,
+and 500 tokens of a story that has nothing to do with it as the reply. A reply that
+quotes the text is faster, at up to 1,400 tok/s. The default engine writes 34 tok/s on
+this card, with a context of 114,688 tokens. In other texts, of 15,000 to 255,856
+tokens, three planted codes were all recalled.
+
+- **PCIe.** Fetching a matrix takes 2.4 ms on this link, and a pass without any
+  about 24 ms, so the first 9 or so arrive while the card computes anyway. A slower
+  link brings fewer of them for free, and each further one costs more.
+- **System memory.** 3.5 GB are taken at the start, for every matrix that the
+  longest text would push out and for the vocabulary's tables. With less than 12 GB
+  available the context ends where the weights would have to go.
+- **Other programs.** What a desktop holds of the card is left to it, and a quarter
+  more. With 1 GB in use, 4 matrices make room for a short text, which costs next to
+  nothing, and the context is 249,856 tokens. With 2.5 GB it is 36 matrices, a third
+  of the speed, and 86,016 tokens.
+- **Several requests.** Without `--parallel` there is one slot, because every further
+  one takes 248 MB before its first token. `--parallel 3` gives three slots of 98,304
+  tokens; three short requests get 360 tok/s together.
+
+`-c` takes up to 339,968 tokens for one slot.
+
 ## Speed
 
-An R9700 at its 300 W limit, ROCm 10.2.0, sampled at temperature 0.7, top-p 0.95
-and top-k 20, with the drafter. The prompts are those of
+Measured on 2026-12-26 on an R9700 at its 300 W limit with ROCm 10.2.0, sampled at
+temperature 0.7, top-p 0.95 and top-k 20, with the drafter. The prompts are those of
 [BetterBench](https://github.com/GGZ14/BetterBench) 26.12.1.1, sent by a client of
 ours that follows its rules.
 
@@ -63,41 +109,41 @@ with the answer already begun.
 
 | Category                       | With thinking | Without |
 | ------------------------------ | ------------- | ------- |
-| Code                           | 202           | 267     |
-| Reasoning                      | 174           | 133     |
-| Prose                          | 168           | 102     |
-| JSON                           | 281           | 371     |
-| File edits                     | 251           | 319     |
-| Summaries                      | 300           | 347     |
-| Weighted (30/20/15/15/10/10 %) | 218           | 244     |
+| Code                           | 204           | 308     |
+| Reasoning                      | 195           | 140     |
+| Prose                          | 176           | 117     |
+| JSON                           | 273           | 400     |
+| File edits                     | 301           | 333     |
+| Summaries                      | 364           | 329     |
+| Weighted (30/20/15/15/10/10 %) | 234           | 264     |
 
-Several at once: 48 requests over all 29 prompts in turn, 20,878 tokens,
+Several at once: 48 requests over all 29 prompts in turn, 21,063 tokens,
 `--parallel 8 -c 16384`. The total counts all output tokens over the whole time,
 prompts included.
 
 | Requests at once | All, tok/s | Each, tok/s | First token |
 | ---------------- | ---------- | ----------- | ----------- |
-| 1                | 193        | 230         | 62 ms       |
-| 2                | 335        | 209         | 94 ms       |
-| 4                | 551        | 179         | 95 ms       |
-| 8                | 781        | 139         | 106 ms      |
+| 1                | 205        | 237         | 57 ms       |
+| 2                | 355        | 217         | 86 ms       |
+| 4                | 572        | 187         | 88 ms       |
+| 8                | 818        | 148         | 103 ms      |
 
 The default engine decodes 160-token essays at 35, 45, 49 and 54 tok/s.
 
-Prompts, in one slot, 256 tokens a pass:
+Prompts, in one slot, 256 tokens a pass, the last two with `-c 524288`:
 
 | Prompt tokens | tok/s | First token |
 | ------------- | ----- | ----------- |
-| 2,207         | 3,640 | 0.61 s      |
-| 6,367         | 3,561 | 1.79 s      |
-| 24,343        | 3,398 | 7.17 s      |
-| 64,762        | 2,971 | 21.8 s      |
-| 129,408       | 2,518 | 51.5 s      |
-| 255,955       | 1,942 | 131.9 s     |
+| 2,207         | 3,687 | 0.60 s      |
+| 6,367         | 3,587 | 1.78 s      |
+| 24,343        | 3,409 | 7.15 s      |
+| 64,762        | 2,993 | 21.6 s      |
+| 129,408       | 2,532 | 51.1 s      |
+| 255,955       | 1,948 | 131.5 s     |
 
 Three codes hidden in each of the last two texts are found. Four further questions
-about them decode at a median of 143 and 95 tok/s, and their first tokens come
-after 0.10 and 0.16 s.
+about them decode at a median of 154 and 133 tok/s, and their first tokens come
+after 0.08 and 0.10 s.
 
 The default engine reads prompts of 70 to 330 tokens at 810 to 1,060 tok/s and one
 of 104,140 tokens at 431.
@@ -135,12 +181,12 @@ request repeated with its `seed` gives the same reply on a busy server too.
 
 ## Drafts
 
-The drafter proposes 15 positions in one pass of five small layers (4.1 ms for one
-request, 6.1 for eight). Each position has 16 candidates, and a score for every
+The drafter proposes 15 positions in one pass of five small layers (3.9 ms for one
+request, 6.2 for eight). Each position has 16 candidates, and a score for every
 pair of neighbours. From them the engine grows a tree of the likeliest drafts for
 each request. The model checks all trees in one pass of up to 64 rows, each
 request's last token included. A cycle of draft and pass takes 27 ms with 16 rows
-and 31 with 64; how many it gets is chosen from the drafts' chances and the times
+and 30 with 64; how many it gets is chosen from the drafts' chances and the times
 measured so far.
 
 Where the end of a text, eight tokens or more, occurred in it before, the text often
@@ -163,6 +209,7 @@ its position.
 | `ZINC_MTP=0`            | No drafts                                                                |
 | `ZINC_MTP_LOOKUP=0`     | No copies of earlier text as drafts                                      |
 | `ZINC_PROMPT_CACHE=0`   | Read every prompt in full                                                |
+| `ZINC_GLIMMER_AWAY=N`   | Fetch at least N matrices over PCIe, to try it out on any card           |
 | `ZINC_MTP_ADAPT_LOG=1`  | Print each cycle's requests, drafts, accepted drafts and times           |
 
 A request can turn drafts off for itself with `enable_mtp: false`. Requests
@@ -171,9 +218,8 @@ sample with `temperature`, `top_p`, `top_k`, `repetition_penalty` and `seed`, li
 
 ## Limits
 
-- Measured on the R9700 only. The kernels use RDNA4's matrix instructions, and
-  all weights have to be on the card, so the 16 GB RX 9070 XT keeps the
-  [default engine](ROCM.md#muse-glimmer-and-qwen-38-on-16-gb).
+- Measured on the R9700 and the RX 9070 XT. The kernels use RDNA4's matrix
+  instructions.
 - A long prompt is read in one go. Requests that are decoding wait for it, about
   7 seconds for 24,000 tokens.
 - The first start compiles the engine's kernels, which takes 3 seconds more.
@@ -184,11 +230,11 @@ sample with `temperature`, `top_p`, `top_k`, `repetition_penalty` and `seed`, li
 has the kernels.
 
 **A pass** takes up to 256 rows, a row being one token of one text, and streams
-each layer's weights from VRAM once. That alone takes about 21.5 of the 22.5 ms of a
+each layer's weights from VRAM once. That alone takes about 21.5 of the 22 ms of a
 one-row pass, so 16 rows cost little more than one. Rows can be a stretch of a prompt,
 the last tokens of several requests, or trees of drafts.
 
-**Launches.** Such a pass is 368 kernel launches, each in need of what the one before
+**Launches.** Such a pass is 316 kernel launches, each in need of what the one before
 it made. In order, each would begin about 2.5 µs after the last one's end. In passes
 of up to 64 rows they start early instead: their blocks of threads take whatever
 room there is and wait in the kernel until a counter says that it is their turn
@@ -233,12 +279,27 @@ a row sees, so a text can go back a little without a copy.
 `src/compute/held_text.zig` tracks what a slot's caches hold and from where a new
 prompt can go on, `src/server/slot_choice.zig` which slot it goes to.
 
+**Weights in system memory.** Where the caches do not fit beside the weights, the
+global layers' caches are only addresses at first, and get memory in steps of 4,096
+tokens as a text grows (`Pages` in `src/compute/glimmer_memory.zig`). When none is
+left, the second feed-forward matrices of evenly spread layers make room, 69 MB each
+(`Matrices`). Two of their places stay and take turns: while a pass reads one, the
+card's copy engine fills the other with the matrix that comes next. Each launch that
+reads one waits for its copy, and each copy for the launch that read the place last;
+the card does that by itself, so the host still sends a whole pass at once. After a
+long text, a short one gets its weights back in 50 ms.
+
+The runtime's own use of the card counts, too: ZINC opens its queues while the rest
+of the card is taken, which keeps the runtime from setting 140 MiB aside for scratch
+memory that no kernel of this engine uses, and leaves hipBLAS closed (95 MiB).
+
 ### Check a change
 
 `rocm-dbg` compares the engine with itself: prompts in chunks of 1 to 256 tokens,
 beside other texts, trees, a conversation that goes back and forth, and replies
 with drafts and copies, sampled and greedy. It needs a file of at least 5,000 token ids
-separated by commas, and every line must end in `0 different`:
+separated by commas, and every line must end in `0 different`, with `ZINC_GLIMMER_AWAY=20`
+as well:
 
 ```bash
 ZINC_DFLASH=dflash.gguf ./scripts/zig.sh build rocm-dbg -Dbackend=rocm \
