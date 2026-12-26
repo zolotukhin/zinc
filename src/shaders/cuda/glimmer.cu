@@ -803,8 +803,368 @@ __device__ __forceinline__ void attention(const u8* __restrict__ queries, const 
     if (half == 0u) *(float2*)(out + 8192u + j * 8u) = make_float2(top, total);
 }
 
+struct FinishPush { unsigned tiles, spans, kind; }; // kind: 0 sliding, 1 global
+
+// One row: its spans' values together, over the sum of their weights, times the gate, quantized as the output product's
+// input. grid = rows, 512 threads.
+__device__ __forceinline__ void finish(const u8* partials, const float* gates, const Row* rows, u8* x, u8* xs, FinishPush pc) {
+    constexpr unsigned kMost = 32u, kAhead = 8u; // spans a row has at most; partials on their way at a time
+    __shared__ float2 fold[kMost][kHeads];
+    __shared__ float whole[kHeads], y[kAttn];
+    const unsigned tid = threadIdx.x, lane = tid & 31u, half = lane >> 4, j = lane & 15u, wave = tid >> 5, row = blockIdx.x;
+    const unsigned count = uniform(rows[row].spans[pc.kind]);
+    const u8* from = partials + (size_t)row * pc.spans * 2u * kPartial;
+    const u8* mine = from + (wave >> 3) * kPartial + (wave & 7u) * 1024u + lane * 32u;
+    for (unsigned n = wave; n < count; n += 16u) fold[n][lane] = *(const float2*)(from + ((size_t)n * 2u + half) * kPartial + 8192u + j * 8u);
+    float4 part[kAhead][2];
+    for (unsigned k = 0; k < kAhead; ++k) if (k < count) for (unsigned i = 0; i < 2; ++i) part[k][i] = *(const float4*)(mine + (size_t)k * 2u * kPartial + i * 16u);
+    __syncthreads();
+    if (wave == 0u) {
+        float top = -3.4e38f, total = 0.0f;
+        #pragma nounroll
+        for (unsigned n = 0; n < count; ++n) {
+            const float2 p = fold[n][lane];
+            const float grown = fmaxf(top, p.x), a = exp2_fast(top - grown), b = exp2_fast(p.x - grown);
+            total = __fmaf_rn(total, a, __fmul_rn(p.y, b));
+            top = grown;
+            fold[n][lane] = make_float2(a, b);
+        }
+        whole[lane] = __builtin_amdgcn_rcpf(total);
+    }
+    __syncthreads();
+    float v[8];
+    const unsigned query = (wave >> 3) * 16u + half * 8u;
+    for (unsigned i = 0; i < 8; ++i) v[i] = 0.0f;
+    #pragma nounroll
+    for (unsigned n = 0; n < count; n += kAhead) {
+        float4 now[kAhead][2];
+        #pragma unroll
+        for (unsigned k = 0; k < kAhead; ++k) for (unsigned i = 0; i < 2; ++i) {
+            now[k][i] = part[k][i];
+            if (n + kAhead + k < count) part[k][i] = *(const float4*)(mine + (size_t)(n + kAhead + k) * 2u * kPartial + i * 16u);
+        }
+        #pragma unroll
+        for (unsigned k = 0; k < kAhead; ++k) {
+            if (n + k >= count) break;
+            const float2 f = fold[n + k][query + (j & 7u)];
+            #pragma unroll
+            for (unsigned i = 0; i < 8; ++i) {
+                const float4 p = now[k][i >> 2];
+                const float w = (i & 3u) == 0u ? p.x : (i & 3u) == 1u ? p.y : (i & 3u) == 2u ? p.z : p.w;
+                v[i] = __fmaf_rn(v[i], pick(f.x, i), __fmul_rn(w, pick(f.y, i)));
+            }
+        }
+    }
+    const float part_of = whole[query + (j & 7u)];
+    for (unsigned i = 0; i < 8; ++i) y[(query + i) * kHead + (wave & 7u) * 16u + j] = __fmul_rn(v[i], pick(part_of, i));
+    __syncthreads();
+    if (tid >= 256u) return;
+    const unsigned g = tid >> 4, column = g * 256u + group_column(j);
+    float gate[16], out[16];
+    load_group(gates + (size_t)row * kAttn + column, gate);
+    for (unsigned k = 0; k < 4; ++k) for (unsigned i = 0; i < 4; ++i) out[k * 4u + i] = __fmul_rn(y[column + (k & 1u) * 4u + (k >> 1) * 16u + i], gate[k * 4u + i]);
+    put_group(out, x, xs, g, pc.tiles, row);
+}
+
+// The same for one or two rows of one text without partial results in memory. A fold is those rows and all keys of one K/V
+// head that they see. Its 8 waves walk through those in strides of 64 and put each row's spans together in registers, by
+// the same sums in the same order as `attention` and `finish`; then they write the output product's input.
+// Waves share the work by what they read: wave k < 4 scores block k of every stride's four for all rows, wave 4 + v adds
+// up slices 2 v and 2 v + 1 of the values. So keys and values go from the cache straight into registers, once a fold, and
+// only the rows' weights pass through shared memory.
+template <unsigned ROWS> struct FoldSpace { // room for folds of up to ROWS rows
+    uint4 weights[3][4][ROWS][32]; // [stride % 3][block][row][lane]
+    float4 tops[2][4][32];         // [stride % 2][block][lane]: the rows' largest scores
+    float factors[3][ROWS][3][16]; // [stride % 3][row]: a query's factors for its sums so far, for all spans before, for this span
+    unsigned grown[3][4];          // [stride % 3][row]: whether the first of them is not 1 for some query
+    float parts[ROWS][16];         // [row]: 1 / the sum of a query's weights
+};
+struct FoldPush { unsigned window, slot_blocks, head_blocks, block_mask, tiles; };
+
+// The two halves of a barrier. The waves of keys arrive when a stride's largest scores and the weights of the stride before
+// are in shared memory, and need all scores to go on; those of values wait for a stride's weights and may be two strides
+// behind, which is why the weights have three places.
+__device__ __forceinline__ void arrive() { asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1" : : : "memory"); }
+__device__ __forceinline__ void await() { asm volatile("s_barrier_wait -1" : : : "memory"); }
+
+template <unsigned R> struct FoldPlan {
+    const u8 *own, *tails;
+    unsigned row, pos[R], from[R], from_most, pos_least; // the rows' keys: from..pos
+    unsigned tail, kept;                                 // as in Row, the same for all
+    unsigned base, strides, plain, ring, kv_head, mask;  // the first `plain` strides are in the cache; mask: keys of a span - 1
+    __device__ __forceinline__ FoldPlan(const u8* cache, const u8* own_blocks, const Row* rows, const Span& span, unsigned head, FoldPush pc) {
+        kv_head = head;
+        own = cache + ((size_t)uniform(span.slot) * pc.slot_blocks + kv_head * pc.head_blocks) * 8192u;
+        tails = own_blocks;
+        ring = pc.block_mask;
+        row = uniform(span.row);
+        from_most = 0u; pos_least = ~0u;
+        unsigned from_least = ~0u, pos_most = 0u;
+        #pragma unroll
+        for (unsigned r = 0; r < R; ++r) {
+            pos[r] = uniform(rows[row + r].pos);
+            from[r] = pc.window != 0u && pos[r] + 1u > pc.window ? pos[r] + 1u - pc.window : 0u;
+            from_most = from[r] > from_most ? from[r] : from_most; from_least = from[r] < from_least ? from[r] : from_least;
+            pos_least = pos[r] < pos_least ? pos[r] : pos_least; pos_most = pos[r] > pos_most ? pos[r] : pos_most;
+        }
+        tail = uniform(rows[row].tail);
+        kept = uniform(rows[row].kept);
+        base = from_least >> 6;
+        strides = (pos_most >> 6) - base + 1u;
+        const unsigned first = tail / 4u;
+        plain = tail == ~0u ? strides : first <= base ? 0u : first - base < strides ? first - base : strides;
+        mask = (1u << uniform(span.shift)) - 1u;
+    }
+    __device__ __forceinline__ unsigned block(unsigned n) const { return (base + n) * 4u; }
+    __device__ __forceinline__ const u8* cached(unsigned block) const { return own + (block & ring) * 8192ull; }
+    __device__ __forceinline__ const u8* tailed(unsigned r, unsigned block) const { return tails + ((size_t)(row + r) * 4u + kv_head * 2u + (block - tail)) * 8192u; }
+    // The first block of the stride after n; the last one's again after that.
+    __device__ __forceinline__ unsigned next(unsigned n) const { return block(n + 1u < strides ? n + 1u : n); }
+    // Whether a span begins or ends with stride n.
+    __device__ __forceinline__ bool fresh(unsigned n) const { return n == 0u || ((base + n) * 64u & mask) == 0u; }
+    __device__ __forceinline__ bool last(unsigned n) const { return n + 1u == strides || ((base + n + 1u) * 64u & mask) == 0u; }
+};
+
+template <unsigned R> struct FoldKeys {
+    F16x8 q[R][8];
+    uint4 key[8]; // block k of the next stride
+    float top[R], all; // the largest score of the span so far, and of the spans before it, of row k
+};
+template <unsigned R, bool TAIL, unsigned ROWS>
+__device__ __forceinline__ void fold_keys(FoldKeys<R>& z, const FoldPlan<R>& a, unsigned k, unsigned n, unsigned slot, FoldSpace<ROWS>& space) {
+    const unsigned lane = threadIdx.x & 31u, half = lane >> 4, block = a.block(n) + k, at = block * 16u;
+    const u8* ahead = a.cached(a.next(n) + k) + lane * 16u;
+    F32x8 score[R];
+    #pragma unroll
+    for (unsigned s = 0; s < 8; ++s) {
+        #pragma unroll
+        for (unsigned r = 0; r < R; ++r) score[r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(as_halves(z.key[s]), z.q[r][s], s ? score[r] : F32x8{});
+        z.key[s] = load4(ahead + s * 512u);
+    }
+    if (TAIL && block - a.tail < 2u) { // a block of the row's own; the first `kept` positions of the first are the cache's
+        const unsigned kept = block == a.tail ? a.kept : 0u;
+        #pragma unroll
+        for (unsigned r = 0; r < R; ++r) {
+            const u8* p = a.tailed(r, block) + lane * 16u;
+            F32x8 mine = F32x8{};
+            #pragma unroll
+            for (unsigned s = 0; s < 8; ++s) mine = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(as_halves(load4(p + s * 512u)), z.q[r][s], mine);
+            #pragma unroll
+            for (unsigned i = 0; i < 8; ++i) if (half * 8u + i >= kept) score[r][i] = mine[i];
+        }
+    }
+    if (at < a.from_most || at + 15u > a.pos_least) {
+        #pragma unroll
+        for (unsigned r = 0; r < R; ++r)
+            #pragma unroll
+            for (unsigned i = 0; i < 8; ++i) if (at + half * 8u + i - a.from[r] > a.pos[r] - a.from[r]) score[r][i] = -__builtin_inff();
+    }
+    float4* tops = &space.tops[n & 1u][0][lane];
+    float most[4] = {};
+    #pragma unroll
+    for (unsigned r = 0; r < R; ++r) {
+        float m = score[r][0];
+        #pragma unroll
+        for (unsigned i = 1; i < 8; ++i) m = fmaxf(m, score[r][i]);
+        most[r] = fmaxf(m, across(m));
+    }
+    tops[k * 32u] = make_float4(most[0], most[1], most[2], most[3]);
+    arrive();
+    await();
+    const float4 m0 = tops[0], m1 = tops[32], m2 = tops[64], m3 = tops[96];
+    const float found[4][4] = {{m0.x, m1.x, m2.x, m3.x}, {m0.y, m1.y, m2.y, m3.y}, {m0.z, m1.z, m2.z, m3.z}, {m0.w, m1.w, m2.w, m3.w}};
+    const bool fresh = a.fresh(n);
+    #pragma unroll
+    for (unsigned r = 0; r < R; ++r) {
+        const float before = fresh ? -3.4e38f : z.top[r];
+        const float now = fmaxf(fmaxf(fmaxf(before, found[r][0]), found[r][1]), fmaxf(found[r][2], found[r][3]));
+        F16x8 weight;
+        #pragma unroll
+        for (unsigned i = 0; i < 8; ++i) weight[i] = (_Float16)exp2_fast(score[r][i] - now);
+        space.weights[slot][k][r][lane] = __builtin_bit_cast(uint4, weight);
+        z.top[r] = now;
+        if (r != k) continue;
+        const float whole = fmaxf(z.all, now);
+        space.grown[slot][r] = __builtin_amdgcn_ballot_w32(now != before);
+        if (half == 0u) {
+            space.factors[slot][r][0][lane] = exp2_fast(before - now);
+            space.factors[slot][r][1][lane] = exp2_fast(z.all - whole);
+            space.factors[slot][r][2][lane] = exp2_fast(now - whole);
+        }
+        if (a.last(n)) z.all = whole;
+    }
+}
+
+template <unsigned R> struct FoldValues {
+    F32x8 sum[R][2], whole[R][2]; // of the span, and of all spans before it
+    uint4 value[4][2];            // the next stride's
+    float total, whole_total;     // the sums of row v's weights, a half wave's in the span
+};
+// Eight queries' values times a factor each, plus eight others if there are any.
+__device__ __forceinline__ void scale_eight(F32x8& v, const float* by) {
+    const float4 a = *(const float4*)by, b = *(const float4*)(by + 4);
+    v[0] = __fmul_rn(v[0], a.x); v[1] = __fmul_rn(v[1], a.y); v[2] = __fmul_rn(v[2], a.z); v[3] = __fmul_rn(v[3], a.w);
+    v[4] = __fmul_rn(v[4], b.x); v[5] = __fmul_rn(v[5], b.y); v[6] = __fmul_rn(v[6], b.z); v[7] = __fmul_rn(v[7], b.w);
+}
+__device__ __forceinline__ void scale_add_eight(F32x8& v, const float* by, const F32x8& more) {
+    const float4 a = *(const float4*)by, b = *(const float4*)(by + 4);
+    v[0] = __fmaf_rn(v[0], a.x, more[0]); v[1] = __fmaf_rn(v[1], a.y, more[1]); v[2] = __fmaf_rn(v[2], a.z, more[2]); v[3] = __fmaf_rn(v[3], a.w, more[3]);
+    v[4] = __fmaf_rn(v[4], b.x, more[4]); v[5] = __fmaf_rn(v[5], b.y, more[5]); v[6] = __fmaf_rn(v[6], b.z, more[6]); v[7] = __fmaf_rn(v[7], b.w, more[7]);
+}
+// Keep the compiler from interleaving what comes before with what comes after: it would need more registers than there are.
+__device__ __forceinline__ void in_order() { asm volatile("" : : : "memory"); }
+
+template <unsigned R, bool TAIL, unsigned ROWS>
+__device__ __forceinline__ void fold_values(FoldValues<R>& z, const FoldPlan<R>& a, unsigned v, unsigned n, unsigned slot, const FoldSpace<ROWS>& space) {
+    const unsigned lane = threadIdx.x & 31u, half = lane >> 4, j = lane & 15u, block = a.block(n), offset = 4096u + v * 1024u + lane * 16u;
+    const u8* ahead = a.cached(a.next(n)) + offset;
+    await(); // stride n's weights are there
+    if (n + 1u < a.strides) arrive();
+    if (!a.fresh(n)) {
+        const uint4 grown = *(const uint4*)&space.grown[slot][0];
+        const unsigned any[4] = {uniform(grown.x), uniform(grown.y), uniform(grown.z), uniform(grown.w)};
+        #pragma unroll
+        for (unsigned r = 0; r < R; ++r) if (any[r] != 0u) for (unsigned t = 0; t < 2; ++t) scale_eight(z.sum[r][t], &space.factors[slot][r][0][half * 8u]);
+        if (v < R) z.total = __fmul_rn(z.total, space.factors[slot][v][0][j]);
+    }
+    #pragma unroll
+    for (unsigned b = 0; b < 4; ++b) {
+        F16x8 weight[R];
+        #pragma unroll
+        for (unsigned r = 0; r < R; ++r) weight[r] = as_halves(space.weights[slot][b][r][lane]);
+        const F16x8 mine = as_halves(space.weights[slot][b][v < R ? v : 0u][lane]);
+        if (TAIL && block + b - a.tail < 2u) {
+            const unsigned kept = block + b == a.tail ? a.kept : 0u;
+            #pragma unroll
+            for (unsigned r = 0; r < R; ++r) {
+                const u8* p = a.tailed(r, block + b) + offset;
+                #pragma unroll
+                for (unsigned t = 0; t < 2; ++t) {
+                    // One product for a block that is partly the cache's, or its sums would round differently.
+                    const uint4 old = z.value[b][t], own = load4(p + t * 512u);
+                    const unsigned was[4] = {old.x, old.y, old.z, old.w}, is[4] = {own.x, own.y, own.z, own.w};
+                    unsigned both[4];
+                    #pragma unroll
+                    for (unsigned w = 0; w < 4; ++w) {
+                        const unsigned at = half * 8u + w * 2u, mask = (at < kept ? 0xffffu : 0u) | (at + 1u < kept ? 0xffff0000u : 0u);
+                        both[w] = (was[w] & mask) | (is[w] & ~mask);
+                    }
+                    z.sum[r][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(weight[r], as_halves(make_uint4(both[0], both[1], both[2], both[3])), z.sum[r][t]);
+                }
+                in_order();
+            }
+        } else {
+            #pragma unroll
+            for (unsigned t = 0; t < 2; ++t)
+                #pragma unroll
+                for (unsigned r = 0; r < R; ++r) z.sum[r][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(weight[r], as_halves(z.value[b][t]), z.sum[r][t]);
+        }
+        for (unsigned t = 0; t < 2; ++t) z.value[b][t] = load4(ahead + b * 8192u + t * 512u);
+        #pragma unroll
+        for (unsigned i = 0; i < 8; ++i) z.total = __fadd_rn(z.total, (float)mine[i]);
+    }
+    if (!a.last(n)) return;
+    #pragma unroll
+    for (unsigned r = 0; r < R; ++r) {
+        #pragma unroll
+        for (unsigned t = 0; t < 2; ++t) {
+            scale_eight(z.sum[r][t], &space.factors[slot][r][2][half * 8u]);
+            scale_add_eight(z.whole[r][t], &space.factors[slot][r][1][half * 8u], z.sum[r][t]);
+            z.sum[r][t] = F32x8{};
+        }
+        if (r & 1u) in_order();
+    }
+    if (v < R) z.whole_total = __fmaf_rn(z.whole_total, space.factors[slot][v][1][j], __fmul_rn(__fadd_rn(z.total, across(z.total)), space.factors[slot][v][2][j]));
+    z.total = 0.0f;
+}
+
+// A K/V head's share of rows row..row + rows, which is in shared memory as [row][16 queries x 128 dimensions], times the
+// gates: the output product's input.
+__device__ __forceinline__ void put_sums(const float (*y)[2048], unsigned rows, unsigned row, unsigned kv_head, const float* gates, u8* x, u8* xs, unsigned tiles) {
+    const unsigned tid = threadIdx.x;
+    #pragma nounroll
+    for (unsigned at = tid >> 4; at < rows * 8u; at += 16u) {
+        const unsigned r = at >> 3, column = (at & 7u) * 256u + group_column(tid & 15u);
+        float value[16], gate[16];
+        load_group(&y[r][column], value);
+        load_group(gates + (size_t)(row + r) * kAttn + kv_head * 2048u + column, gate);
+        for (unsigned i = 0; i < 16; ++i) value[i] = __fmul_rn(value[i], gate[i]);
+        put_group(value, x, xs, kv_head * 8u + (at & 7u), tiles, row + r);
+    }
+}
+
+template <unsigned R, unsigned ROWS>
+__device__ __forceinline__ void fold_rows(const u8* queries, const FoldPlan<R>& a, const float* gates, u8* x, u8* xs, unsigned tiles, FoldSpace<ROWS>& space) {
+    const unsigned tid = threadIdx.x, lane = tid & 31u, half = lane >> 4, j = lane & 15u, wave = uniform(tid >> 5);
+    float (*y)[2048] = (float (*)[2048])&space; // after the walk: [row][16 queries x 128 dimensions]
+    unsigned n = 0u, slot = 0u;
+    if (wave < 4u) {
+        asm volatile("s_setprio 3"); // the waves of values have more to spare
+        FoldKeys<R> z;
+        #pragma unroll
+        for (unsigned r = 0; r < R; ++r)
+            #pragma unroll
+            for (unsigned s = 0; s < 8; ++s) z.q[r][s] = as_halves(load4(queries + ((size_t)(a.row + r) * 2u + a.kv_head) * 4096u + s * 512u + lane * 16u));
+        const u8* p = a.cached(a.block(0u) + wave) + lane * 16u;
+        #pragma unroll
+        for (unsigned s = 0; s < 8; ++s) z.key[s] = load4(p + s * 512u);
+        #pragma unroll
+        for (unsigned r = 0; r < R; ++r) z.top[r] = -3.4e38f;
+        z.all = -3.4e38f;
+        #pragma nounroll
+        for (; n < a.plain; ++n, slot = slot == 2u ? 0u : slot + 1u) fold_keys<R, false>(z, a, wave, n, slot, space);
+        #pragma nounroll
+        for (; n < a.strides; ++n, slot = slot == 2u ? 0u : slot + 1u) fold_keys<R, true>(z, a, wave, n, slot, space);
+        for (unsigned k = 0; k < 3; ++k) { // the last weights are there; they are read; the sums of the weights are there
+            arrive();
+            await();
+        }
+    } else {
+        const unsigned v = wave - 4u;
+        FoldValues<R> z;
+        #pragma unroll
+        for (unsigned r = 0; r < R; ++r) for (unsigned t = 0; t < 2; ++t) z.sum[r][t] = z.whole[r][t] = F32x8{};
+        z.total = z.whole_total = 0.0f;
+        const u8* p = a.cached(a.block(0u)) + 4096u + v * 1024u + lane * 16u;
+        #pragma unroll
+        for (unsigned b = 0; b < 4; ++b) for (unsigned t = 0; t < 2; ++t) z.value[b][t] = load4(p + b * 8192u + t * 512u);
+        arrive();
+        await();
+        arrive();
+        #pragma nounroll
+        for (; n < a.plain; ++n, slot = slot == 2u ? 0u : slot + 1u) fold_values<R, false>(z, a, v, n, slot, space);
+        #pragma nounroll
+        for (; n < a.strides; ++n, slot = slot == 2u ? 0u : slot + 1u) fold_values<R, true>(z, a, v, n, slot, space);
+        if (v < R && half == 0u) space.parts[v][j] = __builtin_amdgcn_rcpf(z.whole_total);
+        arrive();
+        await();
+        #pragma unroll
+        for (unsigned r = 0; r < R; ++r) for (unsigned t = 0; t < 2; ++t) scale_eight(z.whole[r][t], &space.parts[r][half * 8u]);
+        arrive();
+        await();
+        #pragma unroll
+        for (unsigned r = 0; r < R; ++r) for (unsigned t = 0; t < 2; ++t)
+            #pragma unroll
+            for (unsigned i = 0; i < 8; ++i) y[r][(half * 8u + i) * 128u + (v * 2u + t) * 16u + j] = z.whole[r][t][i];
+    }
+    __syncthreads();
+    put_sums(y, R, a.row, a.kv_head, gates, x, xs, tiles);
+}
+// grid = {folds, 2 K/V heads}, 256 threads. A fold has ROWS rows, or one: ROWS is 1 or 2.
+template <unsigned ROWS>
+__device__ __forceinline__ void attention_fold(const u8* __restrict__ queries, const u8* __restrict__ cache, const u8* __restrict__ tails, const Row* rows, const Span* spans,
+                                               const float* __restrict__ gates, u8* __restrict__ x, u8* __restrict__ xs, FoldPush pc) {
+    constexpr unsigned kWalk = sizeof(FoldSpace<ROWS>), kSums = ROWS * 8192u;
+    __shared__ __align__(16) char room[kWalk > kSums ? kWalk : kSums];
+    FoldSpace<ROWS>& space = *(FoldSpace<ROWS>*)room;
+    const Span& span = spans[blockIdx.x];
+    const unsigned n = uniform(span.rows), head = blockIdx.y;
+    if (ROWS > 1u && n == ROWS) fold_rows(queries, FoldPlan<ROWS>(cache, tails, rows, span, head, pc), gates, x, xs, pc.tiles, space);
+    else fold_rows(queries, FoldPlan<1>(cache, tails, rows, span, head, pc), gates, x, xs, pc.tiles, space);
+}
+
 #define GLIMMER_V10(a) "v" #a "0", "v" #a "1", "v" #a "2", "v" #a "3", "v" #a "4", "v" #a "5", "v" #a "6", "v" #a "7", "v" #a "8", "v" #a "9"
-// The loop of `attention_fold`, by hand: a compiler that has all but ten registers in use copies them back and forth.
+// The loop of `fold_eight`, by hand: a compiler that has all but ten registers in use copies them back and forth.
 // v0-63 the rows' results so far, v66-129 the span's sums, both [8 x 16 dimensions][8 queries]; v130-161 the queries;
 // v164-195 a stride's 32 scores, then their weights in the first 16; v196-227 two half blocks of keys or values;
 // v228-243 what this thread stages next; v64 and v65 the largest score and the sum of the weights since the span's
@@ -1085,32 +1445,31 @@ __device__ __forceinline__ void attention(const u8* __restrict__ queries, const 
     "  .purgem GLF_\\m\n" \
     ".endr\n"
 
-// Rows of a prompt, whose keys are all in the caches. A tile of them needs the same window, so a group walks through it once
-// and puts each row's spans together in registers, by the same sums in the same order as `attention` and `finish`: the
-// partial results of a pass's 256 rows would not fit into the last-level cache. A row leaves one partial result.
-// Shared memory holds the keys and values of this stride of 64 and of the next. A thread stores its part of the half
-// stride after the next one before it computes, so a group's waves may be half a stride apart.
+// Eight rows of a prompt, whose keys are all in the caches. Here a wave is a row's 16 queries, and all read the keys and
+// values from shared memory, which holds those of this stride of 64 and of the next: they come from the cache once for eight
+// rows, not for four, which counts once a row has many keys. A thread stores its part of the half stride after the next one
+// before it computes, so a group's waves may be half a stride apart.
 // Two groups fit a WGP, and each then has one of the two halves of its shared memory to itself.
-// grid = {folds, 2 K/V heads}, 256 threads: a wave is a row's 16 queries.
-__device__ __forceinline__ void attention_fold(const u8* __restrict__ queries, const u8* __restrict__ cache, const Row* rows, const Span* spans, u8* __restrict__ partials,
-                                               AttentionPush pc) {
+__device__ __forceinline__ void fold_eight(const u8* __restrict__ queries, const u8* __restrict__ cache, const Row* rows, const Span* spans, const float* __restrict__ gates,
+                                           u8* __restrict__ x, u8* __restrict__ xs, FoldPush pc) {
     __shared__ __align__(16) char stage[4 * 16384];
-    const unsigned tid = threadIdx.x, wave = tid >> 5, kv_head = blockIdx.y;
+    unsigned tid = threadIdx.x;
+    const unsigned kv_head = blockIdx.y;
     const Span span = spans[blockIdx.x];
-    const bool present = wave < uniform(span.rows);
-    const unsigned row = uniform(span.row + (present ? wave : 0u)), at = uniform(rows[row].pos);
+    const unsigned count = uniform(span.rows), first = uniform(span.row);
+    const bool present = tid >> 5 < count;
+    const unsigned row = uniform(first + (present ? tid >> 5 : 0u)), at = uniform(rows[row].pos);
     // A wave without a row takes part in no stride: none has keys from ~0 to 0.
     const unsigned pos = present ? at : 0u, from = !present ? ~0u : pc.window != 0u && at + 1u > pc.window ? at + 1u - pc.window : 0u;
     unsigned key = uniform(span.key), left = uniform(span.end) - key + 63u >> 6;
     const unsigned shared = (unsigned)(size_t)(__attribute__((address_space(3))) char*)stage;
-    unsigned long long out = (unsigned long long)partials + ((size_t)row * pc.spans * 2u + kv_head) * kPartial;
     unsigned read = shared + (tid & 31u) * 16u, write = shared + tid * 16u;
     F32x8 whole[8];
     float top, total;
     asm volatile(GLIMMER_FOLD_LOOP
         : "=&{v[0:7]}"(whole[0]), "=&{v[8:15]}"(whole[1]), "=&{v[16:23]}"(whole[2]), "=&{v[24:31]}"(whole[3]), "=&{v[32:39]}"(whole[4]), "=&{v[40:47]}"(whole[5]),
           "=&{v[48:55]}"(whole[6]), "=&{v[56:63]}"(whole[7]), "=&{v249}"(top), "=&{v250}"(total),
-          [key] "+&s"(key), [left] "+&s"(left), "+&s"(out), [lr] "+&v"(read), [ls] "+&v"(write)
+          [key] "+&s"(key), [left] "+&s"(left), [lr] "+&v"(read), [ls] "+&v"(write)
         : [own] "s"((unsigned long long)cache + ((unsigned long long)uniform(span.slot) * pc.slot_blocks + kv_head * pc.head_blocks) * 8192u),
           [queries] "s"((unsigned long long)queries + ((unsigned long long)row * 2u + kv_head) * 4096u), [from] "s"(from), [pos] "s"(pos),
           [ring] "s"(pc.block_mask * 8192u), [span] "s"((1u << uniform(span.shift)) - 1u), [sel] "s"(0x76543210u), [upper] "s"(0xffff0000u), [least] "s"(-3.4e38f),
@@ -1118,77 +1477,24 @@ __device__ __forceinline__ void attention_fold(const u8* __restrict__ queries, c
         : "memory", "scc", "vcc", "s40", "s41", "s42", "s43", "s44", "s46", "s47", "s48", "s49", "s50", "s51", "s52", "s53", "s54", "s55", "s56", "s57", "v64", "v65", GLIMMER_V10(7), GLIMMER_V10(8), GLIMMER_V10(9), GLIMMER_V10(10),
           GLIMMER_V10(11), GLIMMER_V10(12), GLIMMER_V10(13), GLIMMER_V10(14), GLIMMER_V10(15), GLIMMER_V10(16), GLIMMER_V10(17), GLIMMER_V10(18), GLIMMER_V10(19), GLIMMER_V10(20),
           GLIMMER_V10(21), GLIMMER_V10(22), "v66", "v67", "v68", "v69", GLIMMER_V10(23), "v240", "v241", "v242", "v243", "v244", "v245", "v246", "v247", "v248");
-    if (!present) return;
-    const unsigned lane = read >> 4 & 31u, half = lane >> 4;
-    for (unsigned s = 0; s < 8; ++s) {
-        auto* to = (__attribute__((address_space(1))) float4*)(out + s * 1024u + lane * 32u);
-        to[0] = make_float4(whole[s][0], whole[s][1], whole[s][2], whole[s][3]);
-        to[1] = make_float4(whole[s][4], whole[s][5], whole[s][6], whole[s][7]);
-    }
-    if (half == 0u) *(__attribute__((address_space(1))) float2*)(out + 8192u + lane * 8u) = make_float2(top, total);
-}
-
-struct FinishPush { unsigned tiles, spans, kind; }; // kind: 0 sliding, 1 global
-
-// One row: its spans' values together, over the sum of their weights, times the gate, quantized as the output product's
-// input. grid = rows, 512 threads.
-__device__ __forceinline__ void finish(const u8* partials, const float* gates, const Row* rows, u8* x, u8* xs, FinishPush pc) {
-    constexpr unsigned kMost = 32u, kAhead = 8u; // spans a row has at most; partials on their way at a time
-    __shared__ float2 fold[kMost][kHeads];
-    __shared__ float whole[kHeads], y[kAttn];
-    const unsigned tid = threadIdx.x, lane = tid & 31u, half = lane >> 4, j = lane & 15u, wave = tid >> 5, row = blockIdx.x;
-    const unsigned count = uniform(rows[row].spans[pc.kind]);
-    const u8* from = partials + (size_t)row * pc.spans * 2u * kPartial;
-    const u8* mine = from + (wave >> 3) * kPartial + (wave & 7u) * 1024u + lane * 32u;
-    for (unsigned n = wave; n < count; n += 16u) fold[n][lane] = *(const float2*)(from + ((size_t)n * 2u + half) * kPartial + 8192u + j * 8u);
-    float4 part[kAhead][2];
-    for (unsigned k = 0; k < kAhead; ++k) if (k < count) for (unsigned i = 0; i < 2; ++i) part[k][i] = *(const float4*)(mine + (size_t)k * 2u * kPartial + i * 16u);
-    __syncthreads();
-    if (wave == 0u) {
-        float top = -3.4e38f, total = 0.0f;
-        #pragma nounroll
-        for (unsigned n = 0; n < count; ++n) {
-            const float2 p = fold[n][lane];
-            const float grown = fmaxf(top, p.x), a = exp2_fast(top - grown), b = exp2_fast(p.x - grown);
-            total = __fmaf_rn(total, a, __fmul_rn(p.y, b));
-            top = grown;
-            fold[n][lane] = make_float2(a, b);
-        }
-        whole[lane] = __builtin_amdgcn_rcpf(total);
-    }
-    __syncthreads();
-    float v[8];
-    const unsigned query = (wave >> 3) * 16u + half * 8u;
-    for (unsigned i = 0; i < 8; ++i) v[i] = 0.0f;
-    #pragma nounroll
-    for (unsigned n = 0; n < count; n += kAhead) {
-        float4 now[kAhead][2];
+    float (*y)[2048] = (float (*)[2048])stage;
+    // The slowest wave has read the last stride.
+    arrive();
+    await();
+    asm volatile("" : "+v"(tid)); // what follows from it is not to be kept over the loop, which has the registers
+    const unsigned wave = tid >> 5, half = tid >> 4 & 1u, j = tid & 15u;
+    if (wave < count) {
+        const float part = __builtin_amdgcn_rcpf(total), mine = half ? near<8>(part) : part; // lanes 0-7: this half's queries
         #pragma unroll
-        for (unsigned k = 0; k < kAhead; ++k) for (unsigned i = 0; i < 2; ++i) {
-            now[k][i] = part[k][i];
-            if (n + kAhead + k < count) part[k][i] = *(const float4*)(mine + (size_t)(n + kAhead + k) * 2u * kPartial + i * 16u);
-        }
-        #pragma unroll
-        for (unsigned k = 0; k < kAhead; ++k) {
-            if (n + k >= count) break;
-            const float2 f = fold[n + k][query + (j & 7u)];
+        for (unsigned i = 0; i < 8; ++i) {
+            const float by = pick(mine, i);
             #pragma unroll
-            for (unsigned i = 0; i < 8; ++i) {
-                const float4 p = now[k][i >> 2];
-                const float w = (i & 3u) == 0u ? p.x : (i & 3u) == 1u ? p.y : (i & 3u) == 2u ? p.z : p.w;
-                v[i] = __fmaf_rn(v[i], pick(f.x, i), __fmul_rn(w, pick(f.y, i)));
-            }
+            for (unsigned s = 0; s < 8; ++s) y[wave][(half * 8u + i) * 128u + s * 16u + j] = __fmul_rn(whole[s][i], by);
         }
     }
-    const float part_of = whole[query + (j & 7u)];
-    for (unsigned i = 0; i < 8; ++i) y[(query + i) * kHead + (wave & 7u) * 16u + j] = __fmul_rn(v[i], pick(part_of, i));
-    __syncthreads();
-    if (tid >= 256u) return;
-    const unsigned g = tid >> 4, column = g * 256u + group_column(j);
-    float gate[16], out[16];
-    load_group(gates + (size_t)row * kAttn + column, gate);
-    for (unsigned k = 0; k < 4; ++k) for (unsigned i = 0; i < 4; ++i) out[k * 4u + i] = __fmul_rn(y[column + (k & 1u) * 4u + (k >> 1) * 16u + i], gate[k * 4u + i]);
-    put_group(out, x, xs, g, pc.tiles, row);
+    arrive();
+    await();
+    put_sums(y, count, first, kv_head, gates, x, xs, pc.tiles);
 }
 
 // Accepted rows' keys and values from the records of the last pass to the caches. grid = {accepted, layers}, 256 threads.
@@ -1828,10 +2134,17 @@ GLIMMER_KERNEL(glimmer_embed, 416, 10)(const unsigned char* table, const unsigne
 GLIMMER_KERNEL(glimmer_attention, 512, 8)(const unsigned char* queries, const unsigned char* cache, const unsigned char* tails, const glimmer::Row* rows, const glimmer::Span* spans,
     unsigned char* partials, GLIMMER_CHAIN(glimmer::AttentionPush))
     GLIMMER_IN_TURN(glimmer::attention(glimmer::fresh(queries), glimmer::fresh(cache), glimmer::fresh(tails), rows, spans, partials, pc.push))
-GLIMMER_KERNEL(glimmer_attention_fold, 256, 5)(const unsigned char* queries, const unsigned char* cache, const glimmer::Row* rows, const glimmer::Span* spans, unsigned char* partials,
-    GLIMMER_CHAIN(glimmer::AttentionPush)) GLIMMER_IN_TURN(glimmer::attention_fold(glimmer::fresh(queries), glimmer::fresh(cache), rows, spans, partials, pc.push))
 GLIMMER_KERNEL(glimmer_finish, 512, 8)(const unsigned char* partials, const float* gates, const glimmer::Row* rows, unsigned char* x, unsigned char* xs,
     GLIMMER_CHAIN(glimmer::FinishPush)) GLIMMER_IN_TURN(glimmer::finish(glimmer::fresh(partials), glimmer::fresh(gates), rows, x, xs, pc.push))
+#define GLIMMER_FOLD(ROWS, WAVES)                                                                                                                    \
+    GLIMMER_KERNEL(glimmer_attention_fold_r##ROWS, 256, WAVES)(const unsigned char* queries, const unsigned char* cache, const unsigned char* tails, \
+        const glimmer::Row* rows, const glimmer::Span* spans, const float* gates, unsigned char* x, unsigned char* xs, GLIMMER_CHAIN(glimmer::FoldPush)) \
+        GLIMMER_IN_TURN(glimmer::attention_fold<ROWS>(glimmer::fresh(queries), glimmer::fresh(cache), glimmer::fresh(tails), rows, spans, glimmer::fresh(gates), x, xs, pc.push))
+GLIMMER_FOLD(1, 10)
+GLIMMER_FOLD(2, 8)
+GLIMMER_KERNEL(glimmer_attention_fold_r8, 256, 5)(const unsigned char* queries, const unsigned char* cache, const unsigned char* tails, const glimmer::Row* rows,
+    const glimmer::Span* spans, const float* gates, unsigned char* x, unsigned char* xs, GLIMMER_CHAIN(glimmer::FoldPush))
+    GLIMMER_IN_TURN(glimmer::fold_eight(glimmer::fresh(queries), glimmer::fresh(cache), rows, spans, glimmer::fresh(gates), x, xs, pc.push))
 GLIMMER_KERNEL(glimmer_best_token, 256, 10)(const float2* best, unsigned* out, GLIMMER_CHAIN(unsigned)) GLIMMER_IN_TURN(glimmer::best_token(glimmer::fresh(best), out, chain, pc.push))
 GLIMMER_KERNEL(glimmer_top_list, 256, 10)(const float2* best, const float* logits, float2* list, GLIMMER_CHAIN(glimmer::TopPush))
     GLIMMER_IN_TURN(glimmer::top_list(glimmer::fresh(best), glimmer::fresh(logits), list, pc.push))
