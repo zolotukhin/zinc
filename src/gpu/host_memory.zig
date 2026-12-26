@@ -1,5 +1,9 @@
 //! How much system memory is left for this process to take.
 //! @section Inference Runtime
+//!
+//! Plans that keep part of a model, of its K/V cache or earlier conversations
+//! in system memory ask here, so that the memory limit of a container or a
+//! service counts as well as what the machine has.
 const std = @import("std");
 const host_io = @import("host_io");
 
@@ -51,7 +55,8 @@ fn leftInGroups(groups: std.Io.Dir, leaf: []const u8, most: u64) u64 {
         const limit = @min(number(groupFile(groups, group, "max", &small)) orelse none, number(groupFile(groups, group, "high", &small)) orelse none);
         if (limit == none) continue;
         const used = number(groupFile(groups, group, "current", &small)) orelse continue;
-        var stat: [4096]u8 = undefined; // the lines of the page cache are among its first
+        // The file may be longer: the page cache's lines are among its first.
+        var stat: [4096]u8 = undefined;
         bytes = @min(bytes, limit -| (used -| pageCache(groupFile(groups, group, "stat", &stat))));
     }
 }
