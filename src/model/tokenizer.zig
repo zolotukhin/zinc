@@ -1592,9 +1592,10 @@ pub const Tokenizer = struct {
 
     /// Options controlling chat template rendering behavior.
     /// Reasoning effort a template can state: Qwen4's names no `medium`, Muse
-    /// Glimmer 1.5's no `off`.
+    /// Glimmer 1.5's no `off`, and only Inkling 2's a `minimal`.
     pub const ReasoningEffort = enum {
         off,
+        minimal,
         low,
         medium,
         high,
@@ -1604,13 +1605,13 @@ pub const Tokenizer = struct {
             return std.meta.stringToEnum(ReasoningEffort, text);
         }
 
-        /// A request's `reasoning_effort`: one of these levels, or one of
-        /// OpenAI's names mapped to the nearest level, so clients that send
-        /// those keep working (none: off, minimal: low).
+        /// A request's `reasoning_effort`: one of these levels, OpenAI's
+        /// `none` for `off`, or `max` for the highest. A template that lacks a
+        /// level states its nearest one.
         pub fn fromRequest(text: []const u8) ?ReasoningEffort {
             if (parse(text)) |effort| return effort;
             if (std.mem.eql(u8, text, "none")) return .off;
-            if (std.mem.eql(u8, text, "minimal")) return .low;
+            if (std.mem.eql(u8, text, "max")) return .xhigh;
             return null;
         }
     };
@@ -1753,7 +1754,7 @@ pub const Tokenizer = struct {
         const thinking = !options.skip_thinking_template and (options.enable_thinking orelse false);
         const effort: []const u8 = if (!thinking) "off" else switch (options.reasoning_effort orelse .high) {
             .off, .medium, .high => "high",
-            .low => "low",
+            .minimal, .low => "low",
             .xhigh => "xhigh",
         };
         try appendBytes(buf, &pos, "<|im_start|>system\nReasoning effort is set to ");
@@ -1820,6 +1821,11 @@ pub const Tokenizer = struct {
         return self.detectTemplateKind() == .atem and std.mem.indexOf(u8, tmpl, "reasoning_effort_map") != null;
     }
 
+    /// Whether the chat template states a request's `reasoning_effort`.
+    pub fn statesReasoningEffort(self: *const Tokenizer) bool {
+        return self.isQwen4Template() or self.isMuseGlimmer15Template() or self.detectTemplateKind() == .inkling2;
+    }
+
     /// Caller text as Glimmer 1.5's template writes it: control sequences are
     /// broken up so that they cannot be tokenized as structure and, in the
     /// instructions, "reasoning effort" becomes "reasoning strength".
@@ -1850,13 +1856,28 @@ pub const Tokenizer = struct {
         try appendBytes(buf, pos, text[done..]);
     }
 
-    /// Muse Glimmer 1.5's chat template without tools. The model always reasons
+    /// The tools for the prompt of a model that gives every call a message of
+    /// its own (`channel_tools.zig`).
+    fn channelTools(options: ChatTemplateOptions) []const tool_format_mod.ToolDefinition {
+        const format = options.tool_format orelse return &.{};
+        return if (format.channel_calls) options.tools else &.{};
+    }
+
+    fn appendToolDefinitions(buf: []u8, pos: *usize, dialect: tool_format_mod.channel_tools.Dialect, tools: []const tool_format_mod.ToolDefinition, options: ChatTemplateOptions) !void {
+        const a = options.tool_render_allocator orelse return error.MissingToolRenderAllocator;
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(a);
+        try tool_format_mod.channel_tools.appendDefinitions(dialect, &text, a, tools, options.require_tool_call);
+        try appendBytes(buf, pos, text.items);
+    }
+
+    /// Muse Glimmer 1.5's chat template. The model always reasons
     /// first, on the `self` channel; the system turn states how much. That is
     /// the request's `reasoning_effort`, else the template's default (`xhigh`),
     /// or the lowest strength when thinking is off.
     fn applyMuseGlimmer15Template(roles: []const []const u8, contents: []const []const u8, options: ChatTemplateOptions, buf: []u8) ![]const u8 {
         const strength: []const u8 = if (options.reasoning_effort) |effort| switch (effort) {
-            .off, .low => "8",
+            .off, .minimal, .low => "8",
             .medium => "32",
             .high => "256",
             .xhigh => "512",
@@ -1878,6 +1899,11 @@ pub const Tokenizer = struct {
                 try appendBytes(buf, &pos, "\n\n");
             }
         }
+        const tools = channelTools(options);
+        if (tools.len > 0) {
+            try appendToolDefinitions(buf, &pos, .glimmer, tools, options);
+            try appendBytes(buf, &pos, "\n\n");
+        }
         if (!states_strength) {
             try appendBytes(buf, &pos, "Reasoning strength: ");
             try appendBytes(buf, &pos, strength);
@@ -1885,10 +1911,22 @@ pub const Tokenizer = struct {
         }
         try appendBytes(buf, &pos, "Use the appropriate recipient for each message:\n\n" ++
             "- \"self\": private reasoning and tool planning.\n" ++
-            "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n" ++
-            "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n" ++
-            "# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>");
+            "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n");
+        if (tools.len > 0) try appendBytes(buf, &pos, "- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+        try appendBytes(buf, &pos, "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n" ++
+            "# Valid recipients: \"self\", \"commentary\", ");
+        if (tools.len > 0) {
+            try appendBytes(buf, &pos, "\"[func_name] (e.g., ");
+            try appendMuseText(buf, &pos, tools[0].name, false);
+            try appendBytes(buf, &pos, ")\", ");
+        }
+        try appendBytes(buf, &pos, "\"user\".<|eot|>");
         for (roles[first..], contents[first..]) |role, content| {
+            if (role.len == 0) {
+                // A turn that is whole already: calls and their results.
+                try appendBytes(buf, &pos, content);
+                continue;
+            }
             if (std.mem.eql(u8, role, "assistant")) {
                 // History arrives with its reasoning as a leading think block.
                 const turn = splitLeadingThink(content);
@@ -1912,6 +1950,20 @@ pub const Tokenizer = struct {
         }
         if (options.add_generation_prompt) try appendBytes(buf, &pos, "<|start|>assistant");
         return buf[0..pos];
+    }
+
+    /// The level Inkling 2's template states: the request's `reasoning_effort`,
+    /// else `high`, or none when thinking is off. The model reasons a little
+    /// even at 0.
+    fn inklingEffort(options: ChatTemplateOptions) []const u8 {
+        return if (options.reasoning_effort) |effort| switch (effort) {
+            .off => "0",
+            .minimal => "0.1",
+            .low => "0.2",
+            .medium => "0.7",
+            .high => "0.9",
+            .xhigh => "0.99",
+        } else if (options.enable_thinking orelse true) "0.9" else "0";
     }
 
     fn appendInklingEffort(buf: []u8, effort: []const u8) !usize {
@@ -2221,14 +2273,21 @@ pub const Tokenizer = struct {
                 }
             },
             .inkling2 => {
+                const tools = channelTools(options);
+                if (tools.len > 0) try appendToolDefinitions(buf, &pos, .inkling, tools, options);
                 var effort_emitted = false;
-                const effort = if (options.enable_thinking orelse true) "0.9" else "0";
+                const effort = inklingEffort(options);
                 for (0..n) |i| {
                     const role = roles[i];
                     const system = std.mem.eql(u8, role, "system") or std.mem.eql(u8, role, "developer");
                     if (!system and !effort_emitted) {
                         pos += try appendInklingEffort(buf[pos..], effort);
                         effort_emitted = true;
+                    }
+                    if (role.len == 0) {
+                        // A turn that is whole already: calls and their results.
+                        try appendBytes(buf, &pos, contents[i]);
+                        continue;
                     }
                     const speaker: []const u8 = if (system)
                         "system"
@@ -2240,9 +2299,21 @@ pub const Tokenizer = struct {
                         "tool"
                     else
                         return error.InvalidChatRole;
-                    const end = if (std.mem.eql(u8, speaker, "model")) "<|content_model_end_sampling|>" else "";
-                    const line = std.fmt.bufPrint(buf[pos..], "<|message_{s}|><|content_text|>{s}<|end_message|>{s}", .{ speaker, contents[i], end }) catch return error.BufferTooSmall;
-                    pos += line.len;
+                    const model = std.mem.eql(u8, speaker, "model");
+                    // History arrives with its reasoning as a leading think block.
+                    const turn: ?ThinkSplit = if (model) splitLeadingThink(contents[i]) else null;
+                    const text = if (turn) |t| t.answer else contents[i];
+                    const reasoning = if (turn) |t| t.reasoning else "";
+                    if (reasoning.len > 0) {
+                        try appendBytes(buf, &pos, "<|message_model|><|content_thinking|>");
+                        try appendBytes(buf, &pos, reasoning);
+                        try appendBytes(buf, &pos, "<|end_message|>");
+                    }
+                    if (text.len > 0 or reasoning.len == 0) {
+                        const line = std.fmt.bufPrint(buf[pos..], "<|message_{s}|><|content_text|>{s}<|end_message|>", .{ speaker, text }) catch return error.BufferTooSmall;
+                        pos += line.len;
+                    }
+                    if (model) try appendBytes(buf, &pos, "<|content_model_end_sampling|>");
                 }
                 if (!effort_emitted) pos += try appendInklingEffort(buf[pos..], effort);
             },

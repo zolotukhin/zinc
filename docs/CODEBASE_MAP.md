@@ -41,6 +41,8 @@ src/
 ├── server/
 │   ├── routes.zig               # OpenAI-compatible API, streaming, stop detection
 │   ├── loop_detect.zig          # Detects a generation loop that chat requests end on
+│   ├── tool_format.zig          # Tool definitions and calls in the chat formats that support them
+│   ├── channel_tools.zig        # Replies and tool calls of Muse Glimmer 1.5 and Inkling 2
 │   ├── chat.html                # Built-in chat UI (embedded at compile time)
 │   ├── http.zig                 # HTTP server and connection handling
 │   ├── model_manager.zig        # Hot model switching and catalog view
