@@ -37,10 +37,9 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
         .rocm =>
         \\  -c, --context <size>     Context tokens per slot (default: 2048; 0 = default)
         \\                           Managed Qwen4 defaults to 393216 tokens, Qwen 3.5-3.8,
-        \\                           Inkling and Gemma 4 to 262144, Muse Glimmer to 131072;
-        \\                           all but Muse Glimmer lower it to fit the card
-        \\                           (Gemma 4 31B with Q8 K/V: 253952 on a 32 GB card);
-        \\                           Muse Glimmer takes 114688 on a 16 GB card
+        \\                           Inkling, Gemma 4 and Muse Glimmer 1.5 to 262144;
+        \\                           all lower it to fit the card
+        \\                           (Gemma 4 31B with Q8 K/V: 253952 on a 32 GB card)
         \\
         ,
         .cuda, .level_zero => "  -c, --context <size>     Context tokens per slot (default: 2048; 0 also uses 2048)\n",
@@ -61,8 +60,7 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
         \\                           they share GPU memory for 262144, and what conversations
         \\                           need past that takes system memory
         \\                           (98304 split evenly with ZINC_KV_CACHE=f32)
-        \\                           Muse uses one at its long default; with --parallel,
-        \\                           2048 per slot unless -c is given
+        \\                           Muse Glimmer 1.5 uses 4, which draft together, or 1 on a 16 GB card
         \\                           Single-slot MTP needs --parallel 1
         \\
     else
@@ -194,21 +192,20 @@ test "context and slot defaults match the models each backend runs" {
     const inkling = catalog.find("inkling-2-mini-q4-0").?.*;
     // The numbers in the help are the catalog's native defaults.
     try std.testing.expectEqual(@as(?u32, 393216), catalog.nativeDefaultContext(qwen4, .rocm));
-    try std.testing.expectEqual(@as(?u32, 131072), catalog.nativeDefaultContext(catalog.find("muse-glimmer-30b-q4k-m").?.*, .rocm));
+    try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(catalog.find("muse-glimmer-30b-q4k-m").?.*, .rocm));
     try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(inkling, .rocm));
     try std.testing.expectEqual(@as(u32, 4096), @import("model/inkling.zig").default_context_length);
 
     const rocm = render(.rocm, false);
     try std.testing.expect(contains(rocm, "Context tokens per slot (default: 2048; 0 = default)\n"));
     try std.testing.expect(contains(rocm, "Managed Qwen4 defaults to 393216 tokens, Qwen 3.5-3.8,\n"));
-    try std.testing.expect(contains(rocm, "Inkling and Gemma 4 to 262144, Muse Glimmer to 131072;\n"));
-    try std.testing.expect(contains(rocm, "all but Muse Glimmer lower it to fit the card\n"));
-    try std.testing.expectEqual(@as(?u32, 114688), catalog.rocm16GbContext(catalog.find("muse-glimmer-30b-q4k-m").?.*, "amd-rdna4-16gb", .rocm));
-    try std.testing.expect(contains(rocm, "Muse Glimmer takes 114688 on a 16 GB card\n"));
-    try std.testing.expect(contains(rocm, "(Gemma 4 31B with Q8 K/V: 253952 on a 32 GB card);\n"));
+    try std.testing.expect(contains(rocm, "Inkling, Gemma 4 and Muse Glimmer 1.5 to 262144;\n"));
+    try std.testing.expect(contains(rocm, "all lower it to fit the card\n"));
+    try std.testing.expectEqual(@as(?u32, 262144), catalog.rocm16GbContext(catalog.find("muse-glimmer-30b-q4k-m").?.*, "amd-rdna4-16gb", .rocm));
+    try std.testing.expect(contains(rocm, "(Gemma 4 31B with Q8 K/V: 253952 on a 32 GB card)\n"));
     try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(catalog.find("gemma4-31b-q4k-m").?.*, .rocm));
     try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(catalog.find("gemma4-26b-a4b-q4k-m").?.*, .rocm));
-    try std.testing.expect(contains(rocm, "Muse uses one at its long default; with --parallel,\n"));
+    try std.testing.expect(contains(rocm, "Muse Glimmer 1.5 uses 4, which draft together, or 1 on a 16 GB card\n"));
     try std.testing.expect(contains(rocm, "Request slots (default: 4, or as many as fit); supported\n"));
     try std.testing.expect(contains(rocm, "Gemma MoE and Inkling use one slot; Qwen 3.5-3.8 and\n"));
     try std.testing.expect(contains(rocm, "Gemma 4 31B use one past 131072 tokens unless given more,\n"));

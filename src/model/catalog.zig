@@ -188,20 +188,27 @@ pub const entries = [_]CatalogEntry{
         // Conservative default carried over from the 1.0 entry: the context its
         // 16 GB profile was qualified at.
         .default_context_length = 2048,
-        // Qualified 2026-12-18 on the 32 GB profile with a 104,140-token prompt.
-        // One sequence keeps F32 K/V: 3.25 GiB on the 13 global layers, a
-        // 2,048-position ring on the sliding ones, the layer layout of 1.0.
-        .rocm_context_length = 131072,
-        // Measured 2026-12-24 on an RX 9070 XT with a desktop session running:
-        // three codes recalled from a 101,856-token prompt, 15.75 GiB peak. Its
-        // K/V is Q8; `-c 32768` keeps F32 in the same memory
-        // (native_memory_estimate.muse_small_card_f32_context).
-        .rocm_16gb_context_length = 114688,
+        // What each of four request slots gets on a 32 GB card
+        // (forward_glimmer.zig): three codes were recalled from a
+        // 255,955-token prompt. The ordinary engine, which 1.0 files take,
+        // starts with 131,072 (main.zig ordinaryContext).
+        .rocm_context_length = 262144,
+        // One slot on an RX 9070 XT, where matrices move to host memory as the
+        // text grows (glimmer_memory.zig): three codes recalled from 255,856
+        // tokens on 2026-12-26. The ordinary engine starts with 114,688 there,
+        // of which it was measured with 101,856, in Q8 (main.zig ordinaryContext).
+        .rocm_16gb_context_length = 262144,
         .recommended_for_chat = true,
         .thinking_stable = true,
         .status = .supported,
         .tested_profiles = &.{ "amd-rdna4-32gb", "amd-rdna4-16gb" },
         .tested_backend = .rocm,
+        // Meta's own drafter (Apache 2.0), from the model's repository.
+        .block_drafter = .{
+            .url = "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf?download=true",
+            .sha256 = "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
+            .size_bytes = 1_883_980_192,
+        },
     },
     .{
         .id = "qwen36-27b-q4k-m",
@@ -963,7 +970,7 @@ test "16 GB qualification is scoped to ROCm and the tested checkpoints" {
     const muse = find("muse-glimmer-30b-q4k-m").?.*;
     const small = find("qwen35-9b-q4k-m").?.*;
     const qwen4 = find("qwen4-35b-a3b-q4k-m").?.*;
-    for ([_]CatalogEntry{ qwen, muse, qwen4 }, [_]u32{ 2048, 114688, 393216 }) |entry, context| {
+    for ([_]CatalogEntry{ qwen, muse, qwen4 }, [_]u32{ 2048, 262144, 393216 }) |entry, context| {
         try std.testing.expect(supportsProfileForBackend(entry, "amd-rdna4-16gb", .rocm));
         try std.testing.expect(!supportsProfileForBackend(entry, "amd-rdna4-16gb", .vulkan));
         try std.testing.expectEqual(@as(?u32, context), rocm16GbContext(entry, "amd-rdna4-16gb", .rocm));
@@ -971,7 +978,7 @@ test "16 GB qualification is scoped to ROCm and the tested checkpoints" {
     }
     try std.testing.expect(rocm16GbContext(small, "amd-rdna4-16gb", .rocm) == null);
     // An installed Glimmer 1.0 is 1 GiB larger than 1.5: no room for its context.
-    try std.testing.expectEqual(@as(?u32, 114688), rocm16GbFileContext(muse, muse.size_bytes));
+    try std.testing.expectEqual(@as(?u32, 262144), rocm16GbFileContext(muse, muse.size_bytes));
     try std.testing.expectEqual(@as(?u32, 2048), rocm16GbFileContext(muse, 16_756_683_904));
     // Qwen4's experts and K/V rows share what is left of the card.
     try std.testing.expectEqual(@as(?u32, 393216), rocm16GbFileContext(qwen4, qwen4.size_bytes + 1));
@@ -1054,10 +1061,10 @@ test "native default contexts are ROCm-only and multiples of 4,096 tokens" {
     for ([_][]const u8{ "inkling-2-mini-q4-0", "inkling-2-mini-uncensored-ad-q4k" }) |id|
         try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(find(id).?.*, .rocm));
     // Gemma 4 serves its trained length, fitted to the card, and Muse Glimmer
-    // 1.5 the longest measured one: it is trained for 1,048,576.
+    // 1.5 what each of four slots gets: it is trained for 1,048,576.
     try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(find("gemma4-31b-q4k-m").?.*, .rocm));
     try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(find("gemma4-26b-a4b-q4k-m").?.*, .rocm));
-    try std.testing.expectEqual(@as(?u32, 131072), nativeDefaultContext(find("muse-glimmer-30b-q4k-m").?.*, .rocm));
+    try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(find("muse-glimmer-30b-q4k-m").?.*, .rocm));
 }
 
 test "qwen3.6 family reuses qwen35 gguf architecture mapping" {

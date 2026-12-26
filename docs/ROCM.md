@@ -84,8 +84,8 @@ context and `--parallel 1` initially. Most ROCm models default to **2,048 tokens
 per slot**, even with `-c 0`. Managed Qwen4 35B-A3B defaults to 393,216 tokens
 (262,144 before 0.5.1), Qwen 3.5, 3.6 and 3.8 and Inkling to 262,144, managed
 Gemma 4 26B-A4B to 262,144 with F32 K/V, 31B to 262,144 with Q8 past 131,072
-tokens where F32 cannot fit, and managed Muse Glimmer 30B to 131,072
-([114,688 on a 16 GB card](#muse-glimmer-and-qwen-38-on-16-gb)).
+tokens where F32 cannot fit, and Muse Glimmer 1.5 30B to 262,144 in each of four
+slots, or in one on a 16 GB card.
 Qwen 3.5-3.8, Inkling and Gemma 4 lower theirs to what fits the card, Inkling to
 no less than 4,096 ([Qwen](ROCM_NATIVE_CONTEXT.md#qwen-35-36-and-38-the-262144-token-default),
 [Inkling](ROCM_NATIVE_CONTEXT.md#inkling-2-mini-the-262144-token-default));
@@ -108,18 +108,18 @@ not fit the card, the 31B on a 32 GB card
 Inkling and Gemma 4 26B-A4B use one slot. So does Qwen4 unless `--parallel`
 asks for 2 to 8 ([serving](#qwen4-35b-a3b)), and Qwen 3.5-3.8 and Gemma 4 31B
 past 131,072 tokens, or at its default, unless it asks for more; those slots
-keep F32 K/V at the context that fits beside each other. Muse uses one at its default context;
-given `--parallel`, each slot gets 2,048 tokens unless `-c` says otherwise. The
-opt-in [packed engine](ROCM_GLIMMER.md) for Muse Glimmer 1.5, in builds after
-0.5.1, has 4 slots of 262,144 tokens on a 32 GB card and decodes several times
-faster.
+keep F32 K/V at the context that fits beside each other. In builds after 0.5.1,
+Muse Glimmer 1.5 has [an engine of its own](ROCM_GLIMMER.md) with four slots of
+262,144 tokens on a 32 GB card and one on a 16 GB card. On the ordinary engine,
+which 0.5.1 uses, it has one slot; given `--parallel`, each gets 2,048 tokens
+unless `-c` says otherwise.
 Without `--parallel`, Qwen 3.5-3.8 and Gemma 4 take the most slots that fit
 where the default four would not allocate.
 
 The ROCm server provides CLI and browser chat, HTTP chat and raw completions,
 health, and installed-model switching. Qwen4 requests sample with
-`temperature`, `top_p`, `top_k` and `seed`, and so do those of Muse Glimmer's
-packed engine; other models decode greedily
+`temperature`, `top_p`, `top_k` and `seed`, and so do those of Muse Glimmer
+1.5 on its own engine; other models decode greedily
 ([sampling](#sampling)). A request without
 `stream` gets one JSON response (servers up to 0.2.0 streamed); send
 `"stream": true` for SSE. The
@@ -134,7 +134,7 @@ the size tested on that card.
 | Model                    | Default context | What leaves the card                                               |
 | ------------------------ | --------------: | ------------------------------------------------------------------ |
 | `qwen4-35b-a3b-q4k-m`    |         393,216 | Routed experts, except those used last, and both vocabulary tables |
-| `muse-glimmer-30b-q4k-m` |         114,688 | Input embeddings                                                   |
+| `muse-glimmer-30b-q4k-m` |         262,144 | Its input embeddings, and some weights while the text is long      |
 | `qwen38-27b-q4k-m`       |           2,048 | Input embeddings and the draft block                               |
 
 ```bash
@@ -206,13 +206,13 @@ last 50 MiB, so close other programs that use it. Builds up to 0.5.1 could fail
 there with an error 500, or read a long prompt at 60 tok/s instead of 1,000,
 because hipBLAS had no room to load its kernels.
 
-For Glimmer 1.5 there is a much faster choice in builds newer than 0.5.1:
-`ZINC_GLIMMER_PACKED=1` runs it [on an engine of its own](ROCM_GLIMMER.md#on-a-16-gb-card),
-at 160 to 210 tok/s instead of 34 and with 262,144 tokens of context. The rest of
-this section is about the default engine.
+Builds newer than 0.5.1 run Glimmer 1.5 [on an engine of its
+own](ROCM_GLIMMER.md#on-a-16-gb-card), at 160 to 210 tok/s and with 262,144 tokens
+of context. The rest of this section is about the ordinary engine, which writes 34
+tok/s: 0.5.1 uses it, and so does `ZINC_GLIMMER_PACKED=0`.
 
-In builds newer than 0.5.1, Muse Glimmer's default on this card is 114,688
-tokens. Its global layers then keep K/V in 8-bit blocks, which hold that many
+With that setting, Glimmer's default on this card is 114,688 tokens. Its global
+layers then keep K/V in 8-bit blocks, which hold that many
 tokens in the memory F32 needs for 32,768; `-c 32768` or less keeps F32. Three
 codes planted in a 101,856-token prompt were all recalled, at 797 tok/s prefill
 and 30 tok/s decode. On five prompts of 162 to 23,246 tokens both settings gave
@@ -644,8 +644,7 @@ Qwen4 requests with a `temperature` above 0 sample. The `repetition_penalty`
 (default 1.0) applies first, then `top_k` (default 64, at most 128), the
 temperature and `top_p`; `seed` repeats a reply. A request without a
 temperature decodes greedily, and so does every other model on HIP but Muse
-Glimmer 1.5 on its [packed engine](ROCM_GLIMMER.md), which takes the same
-settings.
+Glimmer 1.5 on its [own engine](ROCM_GLIMMER.md), which takes the same settings.
 `GET /v1/capabilities` reports `capabilities.sampling` for the loaded model.
 
 The LM-head pre-pass that finds the greedy token also finds the candidates.
