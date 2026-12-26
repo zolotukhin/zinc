@@ -8,6 +8,7 @@ const Tokenizer = @import("../model/tokenizer.zig").Tokenizer;
 
 const log = std.log.scoped(.tool_format);
 pub const gemma = @import("gemma_tools.zig");
+pub const channel_tools = @import("channel_tools.zig");
 
 var global_tool_call_id = std.atomic.Value(u64).init(0);
 
@@ -30,6 +31,8 @@ pub const ToolDefinition = struct {
     description: []const u8,
     /// Raw JSON object representing the parameters schema. Not validated.
     parameters_json: []const u8,
+    /// The whole tool as a request sent it, for templates that print it.
+    sent: ?std.json.Value = null,
 };
 
 /// One parsed tool call extracted from assistant output.
@@ -197,6 +200,11 @@ pub const ToolFormat = struct {
     native_gemma: bool = false,
     gemma_legacy_tool_template: bool = false,
     supports_tools: bool = false,
+    /// Set for models that address every message of a reply to a channel. Only
+    /// the ROCm/CUDA server reads their calls, so `supports_tools` stays false.
+    channels: ?channel_tools.Dialect = null,
+    /// Whether the template of such a model has a form for tools.
+    channel_calls: bool = false,
 
     pub fn usesJsonPrefill(self: ToolFormat) bool {
         return self.supports_tools and !self.native_xml and !self.native_gemma;
@@ -357,7 +365,19 @@ pub fn forTokenizer(tokenizer: *const Tokenizer) ToolFormat {
         format.native_xml = true;
         return format;
     }
-    return forTemplate(tokenizer.detectTemplateKind());
+    var format = forTemplate(tokenizer.detectTemplateKind());
+    switch (tokenizer.detectTemplateKind()) {
+        .atem => {
+            format.channels = .glimmer;
+            format.channel_calls = tokenizer.isMuseGlimmer15Template();
+        },
+        .inkling2 => {
+            format.channels = .inkling;
+            format.channel_calls = std.mem.indexOf(u8, tokenizer.chat_template orelse "", "<|content_invoke_tool_json|>") != null;
+        },
+        else => {},
+    }
+    return format;
 }
 
 // ============================================================
@@ -412,6 +432,24 @@ fn schemaAllowsString(schema: std.json.Value, depth: u8) bool {
     return true;
 }
 
+/// The value of argument `key` that a model wrote as `raw` text between tags.
+/// It is a string unless the function's schema rules that out.
+pub fn argumentValue(schema: std.json.Value, key: []const u8, raw: []const u8, arena: std.mem.Allocator) std.json.Value {
+    const text: std.json.Value = .{ .string = raw };
+    if (schema != .object) return text;
+    const properties = schema.object.get("properties") orelse return text;
+    if (properties != .object) return text;
+    if (schemaAllowsString(properties.object.get(key) orelse return text, 8)) return text;
+    // Native Qwen/Jinja XML also spells scalar booleans True/False and null as
+    // None. Decode these only when the schema excludes strings, preserving
+    // source-code and JSON-looking string arguments.
+    const scalar = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(scalar, "true")) return .{ .bool = true };
+    if (std.ascii.eqlIgnoreCase(scalar, "false")) return .{ .bool = false };
+    if (std.mem.eql(u8, scalar, "None")) return .null;
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{ .parse_numbers = false }) catch text;
+}
+
 fn stripXmlEnvelopeNewlines(value: []const u8) []const u8 {
     var out = value;
     if (std.mem.startsWith(u8, out, "\r\n")) out = out[2..] else if (std.mem.startsWith(u8, out, "\n")) out = out[1..];
@@ -419,7 +457,8 @@ fn stripXmlEnvelopeNewlines(value: []const u8) []const u8 {
     return out;
 }
 
-fn parsedCall(allocator: std.mem.Allocator, name: []const u8, args: std.json.Value) !?ToolCall {
+/// A call with an ID of its own; null without a name. The caller owns it.
+pub fn parsedCall(allocator: std.mem.Allocator, name: []const u8, args: std.json.Value) !?ToolCall {
     if (name.len == 0) return null;
     const id = try allocToolCallId(allocator);
     errdefer allocator.free(id);
@@ -471,31 +510,7 @@ fn parseCallInner(inner: []const u8, tools: []const ToolDefinition, allocator: s
         const value_start = key_end + 1;
         const value_end = std.mem.indexOfPos(u8, inner, value_start, "</parameter>") orelse return null;
         const raw = stripXmlEnvelopeNewlines(inner[value_start..value_end]);
-        var value: std.json.Value = .{ .string = raw };
-        if (schema == .object) {
-            if (schema.object.get("properties")) |properties| {
-                if (properties == .object) {
-                    if (properties.object.get(key)) |property| {
-                        if (!schemaAllowsString(property, 8)) {
-                            // Native Qwen/Jinja XML also spells scalar booleans
-                            // True/False and null as None. Decode these only
-                            // when the schema excludes strings, preserving
-                            // source-code and JSON-looking string arguments.
-                            const scalar = std.mem.trim(u8, raw, " \t\r\n");
-                            value = if (std.ascii.eqlIgnoreCase(scalar, "true"))
-                                .{ .bool = true }
-                            else if (std.ascii.eqlIgnoreCase(scalar, "false"))
-                                .{ .bool = false }
-                            else if (std.mem.eql(u8, scalar, "None"))
-                                .null
-                            else
-                                std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{ .parse_numbers = false }) catch .{ .string = raw };
-                        }
-                    }
-                }
-            }
-        }
-        try args.object.put(a, key, value);
+        try args.object.put(a, key, argumentValue(schema, key, raw, a));
         cursor = value_end + "</parameter>".len;
     }
 }
@@ -620,6 +635,10 @@ fn chatml_xml_render_defs(_: *anyopaque, tools: []const ToolDefinition, buf: *st
 /// The templates print it with `tool | tojson`, so the parameters schema is
 /// written with the same `", "` and `": "` separators.
 fn appendChatmlSignature(tool: ToolDefinition, buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
+    if (tool.sent) |sent| {
+        try appendTojson(sent, buf, allocator);
+        return buf.append(allocator, '\n');
+    }
     const name_json = try std.json.Stringify.valueAlloc(allocator, tool.name, .{});
     defer allocator.free(name_json);
     const description_json = try std.json.Stringify.valueAlloc(allocator, tool.description, .{});
@@ -641,7 +660,7 @@ fn appendChatmlSignature(tool: ToolDefinition, buf: *std.ArrayList(u8), allocato
 /// Write `value` as Jinja's `tojson` does in the Qwen chat templates (Python's
 /// `json.dumps` defaults): `", "` between items, `": "` after keys, key order
 /// kept, non-ASCII text unescaped. Numbers are written as parsed text.
-fn appendTojson(value: std.json.Value, buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
+pub fn appendTojson(value: std.json.Value, buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
     switch (value) {
         .null => try buf.appendSlice(allocator, "null"),
         .bool => |b| try buf.appendSlice(allocator, if (b) "true" else "false"),

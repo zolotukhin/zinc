@@ -99,6 +99,12 @@ CONVERSATIONS = {
         tool_call("call_1", "get_weather", {"location": "Paris"}),
         {"role": "tool", "tool_call_id": "call_1", "content": "Sunny, 21 C"},
     ], [WEATHER]),
+    "empty-tool-result": ([
+        {"role": "system", "content": SYSTEM},
+        {"role": "user", "content": "What's the weather in Paris?"},
+        tool_call("call_1", "get_weather", {"location": "Paris"}),
+        {"role": "tool", "tool_call_id": "call_1", "content": ""},
+    ], [WEATHER]),
     "rich-tool-history": ([
         {"role": "system", "content": SYSTEM},
         {"role": "user", "content": "Read a.txt"},

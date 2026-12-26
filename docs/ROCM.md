@@ -434,8 +434,8 @@ builds after 0.5.1, the block drafter (below) as `dflash.gguf`. The download is
   which also has Qwen 3.5-3.8 and Inkling.
 - **Thinking.** `enable_thinking: true` sets the template's reasoning effort to
   `high`; false or unset sets it to `off`. On ROCm the reply carries the
-  model's reasoning inline, ending at `</think>`, as it does for the other
-  Qwen models.
+  model's reasoning in `reasoning_content`, as it does for the other Qwen
+  models.
 
 To load a file you already have instead:
 

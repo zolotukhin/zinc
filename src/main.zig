@@ -4385,6 +4385,9 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
     }
 
     const template_kind = ctx.tokenizer.detectTemplateKind();
+    // Models that write every message of a reply to a channel: reasoning, text
+    // and calls are read from there.
+    const channels = if (is_chat and !ctx.debug_ids) tool_format_mod.forTokenizer(ctx.tokenizer).channels else null;
     const structured_chat = is_chat and !ctx.debug_ids and
         (template_kind == .atem or template_kind == .openai_moe or template_kind == .inkling2);
     // ATEM models always begin on their private reasoning channel. Expose that
@@ -4400,6 +4403,14 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
     const split_reasoning = is_chat and !ctx.debug_ids and !structured_chat and prompt_opens_reasoning and
         forced_tool_name == null and reasoning_format_splits;
     var reasoning_stream: routes_mod.ReasoningStream = .{};
+    var channel_reply: ServeChannelReply = .{
+        .stream = .{ .dialect = channels orelse .glimmer },
+        .reasoning = if (!thinking_enabled) .hidden else if (reasoning_format_splits) .field else .tagged,
+        // A request without tools, or that turned them off, gets no calls.
+        .tools = if (tools_active) tool_definitions else &.{},
+        .allocator = allocator,
+    };
+    defer channel_reply.controls.deinit(allocator);
 
     if (prompt_tokens.len == 0) {
         try conn.sendError(400, "invalid_request_error", "empty prompt");
@@ -4414,7 +4425,7 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
     if (max_tokens == 0 or max_tokens > room) max_tokens = room;
 
     const structured_capacity = @max(@as(usize, 64 * 1024), @as(usize, ctx.slot_ctx) * 32 + 256);
-    const structured_buf: ?[]u8 = if (structured_chat) try allocator.alloc(u8, structured_capacity) else null;
+    const structured_buf: ?[]u8 = if (structured_chat and channels == null) try allocator.alloc(u8, structured_capacity) else null;
     defer if (structured_buf) |buf_to_free| allocator.free(buf_to_free);
 
     // ── Submit + stream ──────────────────────────────────────────────────────
@@ -4537,7 +4548,12 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
                         continue;
                     };
                 } else {
-                    output.appendSlice(allocator, ctx.tokenizer.decodeToken(tok, &dec_buf)) catch {
+                    const text = ctx.tokenizer.decodeToken(tok, &dec_buf);
+                    if (channels != null) channel_reply.note(text, output.items.len) catch {
+                        write_failed = true;
+                        continue;
+                    };
+                    output.appendSlice(allocator, text) catch {
                         write_failed = true;
                         continue;
                     };
@@ -4545,6 +4561,19 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
             } else if (ctx.debug_ids) {
                 const payload = std.fmt.bufPrint(&json_buf, "{d}", .{tok}) catch continue;
                 conn.writeSseEvent(payload) catch {
+                    write_failed = true;
+                };
+            } else if (channels != null) {
+                const text = ctx.tokenizer.decodeToken(tok, &dec_buf);
+                channel_reply.note(text, output.items.len) catch {
+                    write_failed = true;
+                    continue;
+                };
+                output.appendSlice(allocator, text) catch {
+                    write_failed = true;
+                    continue;
+                };
+                channel_reply.write(conn, routes_mod.completeUtf8Prefix(output.items), false) catch {
                     write_failed = true;
                 };
             } else if (tools_active) {
@@ -4673,6 +4702,12 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
         return;
     }
     if (stream_response) {
+        if (!write_failed and channels != null) {
+            channel_reply.write(conn, routes_mod.completeUtf8Prefix(output.items), true) catch {
+                write_failed = true;
+            };
+            any_tool_call_emitted = channel_reply.calls > 0;
+        }
         if (!write_failed and split_reasoning) {
             // Send what the split held back: the reply is complete.
             const piece = reasoning_stream.next(routes_mod.completeUtf8Prefix(if (detector.native_gemma) tool_format_mod.gemma.visibleText(output.items) else output.items), true);
@@ -4681,7 +4716,7 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
             };
         }
         if (!write_failed) {
-            if (tools_active) {
+            if (tools_active and channels == null) {
                 if (forced_tool_name != null) {
                     var arena = std.heap.ArenaAllocator.init(allocator);
                     defer arena.deinit();
@@ -4717,7 +4752,9 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
         return;
     }
 
-    const response_output = routes_mod.completeUtf8Prefix(if (structured_chat)
+    const response_output = routes_mod.completeUtf8Prefix(if (channels != null)
+        output.items
+    else if (structured_chat)
         routes_mod.normalizeStructuredAssistantOutput(ctx.tokenizer, output.items, thinking_enabled, structured_buf.?) catch ""
     else
         (if (tool_format_mod.forTokenizer(ctx.tokenizer).native_gemma and is_chat) tool_format_mod.gemma.visibleText(output.items) else output.items));
@@ -4734,18 +4771,31 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
     }
     var fallback_content: ?[]u8 = null;
     defer if (fallback_content) |value| allocator.free(value);
-    if (tools_active) {
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const parsed_tools = try routes_mod.parsePrefilledToolOutput(a, tool_format_mod.forTokenizer(ctx.tokenizer), tool_definitions, forced_tool_name, forced_tool_first_arg, response_content);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var channel_calls: []const tool_format_mod.ToolCall = &.{};
+    if (channels) |dialect| {
+        const reply = try tool_format_mod.channel_tools.readReply(dialect, channel_reply.written(response_output), channel_reply.reasoning, channel_reply.tools, a);
+        response_content = reply.text;
+        if (reply.reasoning.len > 0) response_reasoning = reply.reasoning;
+        channel_calls = reply.calls;
+    }
+    if (tools_active or channel_calls.len > 0) {
+        const parsed_tools: tool_format_mod.ParsedAssistantOutput = if (channels != null)
+            .{ .text_content = response_content, .tool_calls = channel_calls }
+        else
+            try routes_mod.parsePrefilledToolOutput(a, tool_format_mod.forTokenizer(ctx.tokenizer), tool_definitions, forced_tool_name, forced_tool_first_arg, response_content);
         if (parsed_tools.tool_calls.len > 0) {
             const ApiTool = struct { id: []const u8, type: []const u8 = "function", function: struct { name: []const u8, arguments: []const u8 } };
             const api_tools = try a.alloc(ApiTool, parsed_tools.tool_calls.len);
             for (parsed_tools.tool_calls, api_tools) |tc, *api_tc| {
                 api_tc.* = .{ .id = tc.id, .function = .{ .name = tc.name, .arguments = tc.arguments_json } };
             }
+            const text = std.mem.trim(u8, parsed_tools.text_content, " \t\r\n");
             const ToolMessage = struct {
+                /// What the model wrote ahead of the calls.
+                content: ?[]const u8,
                 reasoning: ?[]const u8,
                 tool_calls: []const ApiTool,
                 pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -4753,7 +4803,7 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
                     try jw.objectField("role");
                     try jw.write("assistant");
                     try jw.objectField("content");
-                    try jw.write(null);
+                    try jw.write(self.content);
                     if (self.reasoning) |reasoning| {
                         try jw.objectField("reasoning_content");
                         try jw.write(reasoning);
@@ -4768,7 +4818,7 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
                 .object = "chat.completion",
                 .created = 0,
                 .model = "zinc",
-                .choices = .{.{ .index = 0, .message = ToolMessage{ .reasoning = response_reasoning, .tool_calls = api_tools }, .finish_reason = "tool_calls" }},
+                .choices = .{.{ .index = 0, .message = ToolMessage{ .content = if (text.len > 0) text else null, .reasoning = response_reasoning, .tool_calls = api_tools }, .finish_reason = "tool_calls" }},
                 .usage = usage,
                 .mtp = chan.mtp,
                 .timings = timings,
@@ -4877,6 +4927,61 @@ fn writeServeReasoningPiece(
         try writeServeContent(conn, piece.content, true);
     }
 }
+
+/// Streams the reply of a model that writes every message to a channel:
+/// reasoning and text as they come, each call once it is whole.
+const ServeChannelReply = struct {
+    stream: tool_format_mod.channel_tools.ReplyStream,
+    reasoning: tool_format_mod.channel_tools.Reasoning,
+    tools: []const tool_format_mod.ToolDefinition,
+    allocator: std.mem.Allocator,
+    /// Where the control tokens of the reply begin.
+    controls: std.ArrayList(usize) = .empty,
+    /// Calls sent so far.
+    calls: u32 = 0,
+
+    /// A token that `at` bytes of the reply came before.
+    fn note(self: *ServeChannelReply, token: []const u8, at: usize) !void {
+        if (tool_format_mod.channel_tools.Written.isControl(token)) try self.controls.append(self.allocator, at);
+    }
+
+    /// `text`, the whole reply so far, with its structure.
+    fn written(self: *const ServeChannelReply, text: []const u8) tool_format_mod.channel_tools.Written {
+        return .{ .text = text, .controls = self.controls.items };
+    }
+
+    /// Send what `text`, the whole reply so far, adds; with `final` all of it.
+    fn write(self: *ServeChannelReply, conn: *http_mod.Connection, text: []const u8, final: bool) !void {
+        const channel_tools = tool_format_mod.channel_tools;
+        while (self.stream.next(self.written(text), final)) |piece| switch (piece.kind) {
+            .reasoning => switch (self.reasoning) {
+                .field => try writeServePiece(conn, piece, "reasoning_content"),
+                .tagged => {
+                    if (piece.first) try writeServeContent(conn, channel_tools.think_open, true);
+                    try writeServeContent(conn, piece.text, true);
+                    if (piece.last) try writeServeContent(conn, channel_tools.think_close, true);
+                },
+                .hidden => {},
+            },
+            .text => try writeServePiece(conn, piece, "content"),
+            .call => {
+                var arena = std.heap.ArenaAllocator.init(self.allocator);
+                defer arena.deinit();
+                const calls = try channel_tools.parseCalls(self.stream.dialect, piece.text, self.tools, arena.allocator());
+                if (calls.len == 0) try writeServePiece(conn, piece, "content");
+                for (calls) |call| {
+                    try conn.writeSseEvent(try routes_mod.formatStreamingToolCallChunk(arena.allocator(), "chatcmpl-zinc", 0, "zinc", self.calls, call.id, call.name, call.arguments_json));
+                    self.calls += 1;
+                }
+            },
+        };
+    }
+
+    fn writeServePiece(conn: *http_mod.Connection, piece: tool_format_mod.channel_tools.ReplyStream.Piece, field: []const u8) !void {
+        if (piece.again and piece.text.len > 0) try writeServeDelta(conn, tool_format_mod.channel_tools.message_gap, true, field);
+        try writeServeDelta(conn, piece.text, true, field);
+    }
+};
 
 /// Minimal JSON string escaper for SSE token payloads (truncates on overflow).
 fn jsonEscape(buf: []u8, s: []const u8) []const u8 {
