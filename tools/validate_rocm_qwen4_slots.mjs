@@ -40,6 +40,12 @@
 // the default set: for example prompts whose decode crosses a position where
 // a kernel changes path.
 //
+// --context gives each slot that many tokens instead of the default. The Q8
+// slots share GPU memory for 262,144 positions: past it their K/V moves to
+// system memory and back as requests come and go, which must not change a bit.
+// --device-tokens lowers that number for the slot servers, so that short
+// prompts are enough to make rows move.
+//
 // --vram-file names a file that reads as
 // the device's used memory in bytes (amdgpu's mem_info_vram_used): each run
 // then reports what its server held once ready and the most it reached.
@@ -54,13 +60,16 @@ import { once } from 'node:events';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const hash = (value) => createHash('sha256').update(value).digest('hex');
 
-/** Cache positions the slots share, by KV format (kv_storage.qwen4_q8_slot_budget, qwen4_f32_slot_budget). */
-export const slotBudget = { q8: 262144, f32: 98304 };
 export const maxSlots = 8; // kv_storage.qwen4_max_slots
+const sharedContext = 262144; // kv_storage.qwen4_shared_slot_context
+const f32Budget = 98304; // kv_storage.qwen4_f32_slot_budget
 
-/** Each slot's context when --parallel asks for `slots` (main.zig qwen4SlotContextLimit). */
+/**
+ * Each slot's context when --parallel asks for `slots` (main.zig
+ * placedServePlan): Q8 slots share their memory, F32 slots split it.
+ */
 export function slotContext(slots, kv = 'q8') {
-  return Math.floor(slotBudget[kv] / slots / 4096) * 4096;
+  return kv === 'q8' ? sharedContext : Math.floor(f32Budget / slots / 4096) * 4096;
 }
 
 export function parseArgs(argv) {
@@ -88,10 +97,12 @@ export function parseArgs(argv) {
       '--kv-cache': 'kvCache',
       '--vram-file': 'vramFile',
       '--lengths': 'lengths',
+      '--context': 'context',
+      '--device-tokens': 'deviceTokens',
     }[argv[i]];
     if (!key || !argv[i + 1] || argv[i + 1].startsWith('--'))
       throw new Error(
-        'Use --model FILE --gpu DEVICE --output DIR [--zinc BIN --slots 2-8 --tokens N --kv-cache q8|f32 --fill|--turns --lengths A,B,... --sidecar FILE --vram-file FILE]',
+        'Use --model FILE --gpu DEVICE --output DIR [--zinc BIN --slots 2-8 --tokens N --kv-cache q8|f32 --fill|--turns --lengths A,B,... --context N --device-tokens N --sidecar FILE --vram-file FILE]',
       );
     opts[key] = argv[++i];
   }
@@ -99,6 +110,8 @@ export function parseArgs(argv) {
   opts.slots = Number(opts.slots);
   opts.tokens = Number(opts.tokens);
   if (opts.lengths !== undefined) opts.lengths = opts.lengths.split(',').map(Number);
+  for (const key of ['context', 'deviceTokens'])
+    if (opts[key] !== undefined) opts[key] = Number(opts[key]);
   if (
     !opts.model ||
     !opts.gpu ||
@@ -109,7 +122,10 @@ export function parseArgs(argv) {
     !Number.isSafeInteger(opts.tokens) ||
     opts.tokens < 2 ||
     opts.tokens > 256 ||
-    !(opts.kvCache in slotBudget) ||
+    !['q8', 'f32'].includes(opts.kvCache) ||
+    ![opts.context, opts.deviceTokens].every(
+      (n) => n === undefined || (Number.isSafeInteger(n) && n >= 4096),
+    ) ||
     (opts.fill && opts.turns) ||
     (opts.lengths !== undefined &&
       (opts.fill ||
@@ -118,7 +134,7 @@ export function parseArgs(argv) {
         !opts.lengths.every((n) => Number.isSafeInteger(n) && n >= 30)))
   )
     throw new Error(
-      'A model, GPU, fresh output directory, 2 to 8 slots, 2 to 256 tokens, a q8 or f32 cache, at most one of --fill, --turns and --lengths, and one length of 30 or more per slot are required',
+      'A model, GPU, fresh output directory, 2 to 8 slots, 2 to 256 tokens, a q8 or f32 cache, at most one of --fill, --turns and --lengths, one length of 30 or more per slot, and at least 4096 tokens for --context and --device-tokens are required',
     );
   return opts;
 }
@@ -299,6 +315,22 @@ export function parseReuse(text) {
   return [...text.matchAll(reuseLine)].map((m) => [+m[1], +m[2]]);
 }
 
+const moveLine =
+  /K\/V of (\d+) tokens moved to system memory, that of (\d+) back, (\d+) conversations dropped, in ([\d.]+) ms/g;
+
+/** What the slots' memory pool logged: rows moved each way, and conversations it dropped. */
+export function parseMoves(text) {
+  const sum = { holds: 0, to_system: 0, to_device: 0, dropped: 0, ms: 0 };
+  for (const m of text.matchAll(moveLine)) {
+    sum.holds++;
+    sum.to_system += +m[1];
+    sum.to_device += +m[2];
+    sum.dropped += +m[3];
+    sum.ms += +m[4];
+  }
+  return sum;
+}
+
 function request(messages, tokens) {
   return {
     messages: typeof messages === 'string' ? [{ role: 'user', content: messages }] : messages,
@@ -317,7 +349,7 @@ export async function validate(opts) {
   const binary = path.resolve(opts.zinc);
   const model = path.resolve(opts.model);
   const kv = opts.kvCache;
-  const context = slotContext(opts.slots, kv);
+  const context = opts.context ?? slotContext(opts.slots, kv);
   const probe = net.createServer();
   probe.listen(0, '127.0.0.1');
   await once(probe, 'listening');
@@ -337,6 +369,7 @@ export async function validate(opts) {
     model: path.basename(model),
     slots: opts.slots,
     slot_context: context,
+    device_tokens: opts.deviceTokens ?? null,
     kv_cache: kv,
     fill: opts.fill,
     turns: opts.turns,
@@ -387,7 +420,15 @@ export async function validate(opts) {
   // (one slot at these contexts would otherwise resolve to F32), without
   // drafting or the prompt cache, which slots do not use either. The slot
   // servers name a format only for F32, which is not their default.
-  const slotEnv = kv === 'f32' ? { ZINC_KV_CACHE: 'f32' } : {};
+  const slotEnv = {
+    ...(kv === 'f32' ? { ZINC_KV_CACHE: 'f32' } : {}),
+    ...(opts.deviceTokens ? { ZINC_KV_DEVICE_TOKENS: String(opts.deviceTokens) } : {}),
+  };
+  const slotArgs = [
+    '--parallel',
+    String(opts.slots),
+    ...(opts.context ? ['-c', String(opts.context)] : []),
+  ];
   const modes = [
     {
       mode: 'solo',
@@ -396,15 +437,15 @@ export async function validate(opts) {
     },
     {
       mode: 'serial',
-      args: ['--parallel', String(opts.slots)],
+      args: slotArgs,
       env: { ZINC_QWEN4_SLOTS: 'serial', ...slotEnv },
     },
     {
       mode: 'batched',
-      args: ['--parallel', String(opts.slots)],
+      args: slotArgs,
       env: { ...slotEnv, ...(opts.sidecar ? { ZINC_SLOT_MTP: '0' } : {}) },
     },
-    { mode: 'drafting', args: ['--parallel', String(opts.slots)], env: slotEnv },
+    { mode: 'drafting', args: slotArgs, env: slotEnv },
   ].filter(
     (m) =>
       !((opts.fill || opts.turns) && m.mode === 'serial') &&
@@ -431,6 +472,7 @@ export async function validate(opts) {
         'ZINC_PROMPT_CACHE',
         'ZINC_QWEN4_SLOTS',
         'ZINC_KV_CACHE',
+        'ZINC_KV_DEVICE_TOKENS',
         'ZINC_MTP_SIDECAR',
         'ZINC_SLOT_MTP',
       ])
@@ -551,6 +593,7 @@ export async function validate(opts) {
         )?.[0] ?? null;
       run.memory_fallbacks = memoryFallbacks(diagnostics);
       run.weight_cache_full_mib = weightCacheFull(diagnostics);
+      run.moves = parseMoves(diagnostics);
       if (run.memory_fallbacks.length)
         throw new Error(`${mode}: ${run.memory_fallbacks.length} device memory fallbacks logged`);
       if (mode !== 'solo') {

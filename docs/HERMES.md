@@ -31,9 +31,9 @@ zinc serve --model-id qwen4-35b-a3b-q4k-m --parallel 1 --port 9090
 ```
 
 For one Hermes session, keep `--parallel 1`: that one slot has the whole
-context, drafts and samples at the request's temperature. For up to four
-sessions on one card, serve four slots of 65,536 tokens each, which meets the
-floor:
+context, drafts and samples at the request's temperature. For up to eight
+sessions on one card, serve as many slots. Each takes up to 262,144 tokens
+(in 0.5.1, four slots had 65,536 each, and more had less than the floor):
 
 ```bash
 zinc serve --model-id qwen4-35b-a3b-q4k-m --parallel 4 --port 9090
@@ -44,8 +44,8 @@ and without drafting. In builds after 0.5.1 the sessions draft while only
 one or two of them decode. Each slot keeps its session's conversation between turns, so a
 turn prefills only what it adds. On the R9700, four 52K to 56K-token
 conversations took 35 s for their first turn together and 1.4 s for the
-next, then decoded at 57 tok/s each, against 110 for one alone. With more
-than four slots, each slot gets less than the Hermes floor
+next, then decoded at 57 tok/s each, against 110 for one alone. Sessions of
+more than 262,144 tokens together use system memory for the rest
 ([serving](ROCM.md#qwen4-35b-a3b)).
 
 ## Install Hermes and connect the project

@@ -83,12 +83,20 @@ test "a hybrid takes its long-context kernels only with a Q8 cache past 131,072 
     try std.testing.expect(!hybridLongQ8(.q8, .gemma, 262144));
 }
 
-/// Q8 cache positions Qwen4's request slots share when `--parallel` asks for
-/// 2 to 8 of them, as they do by default: each slot gets this over N,
-/// rounded down to 4,096 (131,072 tokens for 2, 65,536 for 4, 32,768 for 8).
-/// The default single slot holds more (393,216): its raw indexer keys take one
-/// 65,536-row ring (qwen4_cuda raw_ring_max), the slots' one each.
+/// Q8 cache positions Qwen4's request slots have in device memory together
+/// when `--parallel` asks for 2 to 8 of them. On ROCm each slot may use any of
+/// them (compute/slot_pool.zig). On other backends, and beside the expert
+/// cache of a 16 GB card, each gets this over N, rounded down to 4,096:
+/// 131,072 tokens for 2, 65,536 for 4, 32,768 for 8. The default single slot
+/// holds more (393,216): its raw indexer keys take one 65,536-row ring
+/// (qwen4_cuda raw_ring_max), the slots' one each.
 pub const qwen4_q8_slot_budget: u32 = 262144;
+
+/// The context of each request slot where they share that memory. `-c` takes
+/// it up to the model's trained length. What it costs before a conversation
+/// is that long is its share of the index's scratch: 24 MiB for 262,144
+/// positions, whatever the number of slots.
+pub const qwen4_shared_slot_context: u32 = 262144;
 
 /// F32 cache positions Qwen4's request slots share with ZINC_KV_CACHE=f32:
 /// 49,152 tokens for 2 slots, 24,576 for 4, 12,288 for 8. On the R9700, 2, 4

@@ -393,6 +393,17 @@ pub fn estimate(config: ModelConfig, weights: u64, context: u32, slots: u32, for
     return .{ .weights_bytes = weights, .kv_bytes = kv_bytes, .recurrent_bytes = recurrent_bytes, .scratch_bytes = scratch_bytes, .runtime_reserve_bytes = reserve, .estimated_total_bytes = total, .context_length = context, .slots = slots };
 }
 
+/// `estimate` for Qwen4 request slots whose conversations share the device
+/// memory of `tokens` positions (compute/slot_pool.zig), each up to `context`.
+pub fn estimateSharedSlots(config: ModelConfig, weights: u64, context: u32, slots: u32, tokens: u32) !Estimate {
+    const kv = try estimate(config, weights, tokens, 1, .q8, false);
+    var e = try estimate(config, weights, tokens, slots, .q8, false);
+    e.estimated_total_bytes = e.estimated_total_bytes - e.kv_bytes + kv.kv_bytes;
+    e.kv_bytes = kv.kv_bytes;
+    e.context_length = context;
+    return e;
+}
+
 /// The hybrid Qwen forward's largest scratch: one prefill batch of `T` tokens
 /// (ForwardCuda.allocBatch, with `weight_staging` for its F16 weight buffer)
 /// and the larger of its two tiled attention scratches for those rows
@@ -973,6 +984,23 @@ test "context fitting tries the ceiling, then 4,096-token steps, and skips unmod
     qwen4.architecture = .qwen4;
     try std.testing.expectEqual(@as(?Fit, null), try fitContext(qwen4, 1000, 262144, 1, false, null, true, r9700_bytes));
     try std.testing.expectError(error.InvalidKvCacheFormat, fitContext(nine, 1000, 262144, 1, false, "q4", true, r9700_bytes));
+}
+
+test "Qwen4's request slots count the memory they share once" {
+    var q4 = testHybrid(.b9, 1);
+    q4.architecture = .qwen4;
+    q4.n_layers = 40;
+    q4.n_kv_heads = 2;
+    const one = try estimate(q4, 1000, 262144, 1, .q8, false);
+    for ([_]u32{ 2, 8 }) |n| for ([_]u32{ 262144, 1048576 }) |context| {
+        const e = try estimateSharedSlots(q4, 1000, context, n, 262144);
+        try std.testing.expectEqual(one.kv_bytes, e.kv_bytes);
+        try std.testing.expectEqual(context, e.context_length);
+        try std.testing.expectEqual(n, e.slots);
+        // Every slot has its own recurrent state.
+        try std.testing.expectEqual(one.recurrent_bytes * (n + 1), e.recurrent_bytes);
+        try std.testing.expectEqual(e.weights_bytes + e.kv_bytes + e.recurrent_bytes + e.scratch_bytes + e.runtime_reserve_bytes, e.estimated_total_bytes);
+    };
 }
 
 test "Qwen4's default context is lowered to the memory free beside its weights" {

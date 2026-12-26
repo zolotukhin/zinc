@@ -76,9 +76,9 @@ CudaBuf* rocm_reserve_buffer(CudaCtx* ctx, size_t size);
 // none: device memory, or, with `cpu_ptr`, host memory that *cpu_ptr lets the
 // CPU fill. Returns 1 on success.
 int      rocm_map_pages(CudaCtx* ctx, CudaBuf* buf, size_t at, size_t size, void** cpu_ptr);
-// Free the memory of every rocm_map_pages at byte `at` or after it, once all
-// launches are done. Later ones may map other memory there.
-void     rocm_unmap_pages(CudaCtx* ctx, CudaBuf* buf, size_t at);
+// Free the memory of every rocm_map_pages from byte `at` on and before byte
+// `end`, once all launches are done. Later ones may map other memory there.
+void     rocm_unmap_pages(CudaCtx* ctx, CudaBuf* buf, size_t at, size_t end);
 // ROCm only: bytes of device memory in use by every program on the machine, or
 // 0 if the driver does not say. cuda_free_memory leaves out what programs
 // other than compute ones hold, such as a desktop.

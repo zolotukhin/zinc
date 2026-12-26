@@ -22,6 +22,7 @@ src/
 │   ├── attention.zig            # Flash attention dispatch
 │   ├── argmax.zig               # Argmax / sampling dispatch
 │   ├── paged_rows.zig           # ROCm K/V whose memory is mapped as a conversation grows
+│   ├── slot_pool.zig            # How Qwen4's request slots share that memory
 │   └── graph.zig                # Decode graph builder and exporter
 ├── model/
 │   ├── tokenizer.zig            # BPE tokenizer, chat templates, thinking toggle
@@ -213,6 +214,7 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | Which free slot a prompt goes to        | `src/server/slot_choice.zig`                                                         |
 | Per-slot request samplers               | `src/server/slot_samplers.zig` (`ZINC_SLOT_SAMPLING`)                                |
 | Slots' recurrent state by position      | `src/compute/slot_rings.zig` (`ZINC_SLOT_RINGS`)                                     |
+| Memory the slots' conversations share   | `src/compute/slot_pool.zig` (`ZINC_KV_DEVICE_TOKENS`)                                |
 | Backend abstraction and memory planning | `src/gpu/`                                                                           |
 
 ### Tests and performance tooling

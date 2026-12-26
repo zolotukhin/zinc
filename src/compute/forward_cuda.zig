@@ -49,6 +49,7 @@ const kv_storage = @import("kv_storage.zig");
 const paged_rows = @import("paged_rows.zig");
 const prefill_policy = @import("prefill_policy.zig");
 const mtp_draft_vocab = @import("mtp_draft_vocab.zig");
+const slot_pool = @import("slot_pool.zig");
 const slot_rings = @import("slot_rings.zig");
 const tokenizer = @import("../model/tokenizer.zig");
 const qwen4_cuda = @import("qwen4_cuda.zig");
@@ -1766,6 +1767,11 @@ const Q4Slots = struct {
     n: u32,
     /// Positions each slot holds.
     ctx: u32,
+    /// Positions from one slot's K/V and pooled index keys to the next one's,
+    /// and from its raw index keys: `ctx` and what it keeps of them, unless
+    /// `pool` needs whole pages.
+    stride: u32,
+    raw_stride: u32,
     /// State layers: the decoder's and any NextN block's.
     layers: u32,
     active: u32 = 0,
@@ -1813,8 +1819,20 @@ const Q4Slots = struct {
     drafts: ?Q4SlotDrafts = null,
     /// The recurrent state's form in shared passes (use_slot_rings).
     rings: ?Q4SlotRings = null,
+    /// Which slot has memory for how many of its rows, where the slots' whole
+    /// contexts do not fit the device (slotsShareMemory). Null when each has
+    /// memory for all of its own.
+    pool: ?slot_pool.SlotPool = null,
+    pool_bufs: []paged_rows.Buf = &.{},
+    /// Device memory that rows pass through when they move (moveSlotRows).
+    stage: CudaBuffer = .{ .handle = null, .size = 0 },
 
     fn deinit(self: *Q4Slots, allocator: std.mem.Allocator) void {
+        if (self.pool) |*pool| pool.deinit(allocator);
+        self.pool = null;
+        allocator.free(self.pool_bufs);
+        self.pool_bufs = &.{};
+        buffer.freeBuffer(&self.stage);
         if (self.drafts) |*dr| dr.deinit();
         self.drafts = null;
         if (self.rings) |*rings| rings.deinit(allocator);
@@ -1848,7 +1866,38 @@ const Q4Slots = struct {
         backing.* = try buffer.createBuffer(ctx, @as(usize, n) * stride);
         for (0..n) |slot| views[slot * step + at] = try buffer.aliasBuffer(backing, slot * stride, stride);
     }
+
+    /// `split` for a cache: with `shared`, the buffer has addresses only, and
+    /// `pool` gives them memory.
+    fn splitCache(ctx: ?*shim.CudaCtx, shared: bool, n: u32, stride: usize, backing: *CudaBuffer, views: []CudaBuffer, at: usize, step: usize) !void {
+        if (comptime is_rocm and !is_level_zero) if (shared) {
+            backing.* = try buffer.reserveBuffer(ctx, @as(usize, n) * stride);
+            for (0..n) |slot| views[slot * step + at] = try buffer.aliasBuffer(backing, slot * stride, stride);
+            return;
+        };
+        return split(ctx, n, stride, backing, views, at, step);
+    }
 };
+
+/// Positions whose K/V several Qwen4 request slots keep in device memory
+/// together. ZINC_KV_DEVICE_TOKENS sets fewer, to test how they share them.
+fn slotDeviceTokens() u32 {
+    const forced = std.mem.alignForward(u32, envU32("ZINC_KV_DEVICE_TOKENS", 0), paged_rows.step);
+    return if (forced > 0) forced else kv_storage.qwen4_q8_slot_budget;
+}
+
+/// Whether `n` Qwen4 request slots of `slot_ctx` positions share the memory of
+/// slotDeviceTokens (slot_pool.zig) instead of having all of theirs.
+fn slotsShareMemory(model: *const loader.Model, format: kv_storage.Format, n: u32, slot_ctx: u32) bool {
+    if (comptime !is_rocm or is_level_zero) return false;
+    return model.config.architecture == .qwen4 and model.expert_pool == null and format == .q8 and n > 1 and
+        @as(u64, n) * slot_ctx > slotDeviceTokens();
+}
+
+/// Device slots for the K/V blocks a prompt reads from system memory, where
+/// request slots share device memory: 144 MiB. Prompts read the blocks past
+/// them over the bus.
+const slot_far_blocks: u32 = 32768;
 
 /// The slots' recurrent state while they decode in shared passes, for each
 /// recurrent layer: a ring of update vectors and one of convolution inputs a
@@ -3151,6 +3200,12 @@ pub const ForwardCuda = struct {
     /// ZINC_KV_CACHE and `max_ctx`: Qwen4's request slots take the Q8 cache
     /// at contexts where one slot would keep F32 (main.zig nativeServePlan).
     pub fn initKv(allocator: std.mem.Allocator, model: *loader.Model, max_ctx: u32, kv: ?kv_storage.Format) !ForwardCuda {
+        return initSlots(allocator, model, max_ctx, kv, 1);
+    }
+
+    /// `initKv` for a server that will ask allocSlotState for `n_slots` slots
+    /// of `max_ctx` positions.
+    pub fn initSlots(allocator: std.mem.Allocator, model: *loader.Model, max_ctx: u32, kv: ?kv_storage.Format, n_slots: u32) !ForwardCuda {
         const ctx = model.ctx;
         var init_guard = @import("native_init_guard.zig").Native.init(allocator, ctx);
         defer init_guard.deinit();
@@ -3175,8 +3230,11 @@ pub const ForwardCuda = struct {
         }
         const kv_bytes = try kv_format.bytes(max_ctx, d.kv_dim);
         // Positions whose K/V device memory holds; system memory holds that of
-        // the others once a conversation is that long.
-        const kv_device_tokens = try kvDeviceTokens(ctx, model, kv_format, max_ctx);
+        // the others once a conversation is that long. Request slots that share
+        // their memory bring their own, so the one sequence made here has none
+        // to begin with.
+        const slots_share = slotsShareMemory(model, kv_format, n_slots, max_ctx);
+        const kv_device_tokens = if (slots_share) 0 else try kvDeviceTokens(ctx, model, kv_format, max_ctx);
         const kv_device_bytes = try kv_format.bytes(kv_device_tokens, d.kv_dim);
         const q8_attention_half = envFlag("ZINC_Q8_ATTN_F16", false);
         const q8_kv_arith = kv_format == .q8 and model.config.architecture != .qwen4;
@@ -3997,7 +4055,11 @@ pub const ForwardCuda = struct {
 
         if (model.config.architecture == .qwen4) {
             self.q4 = try qwen4_cuda.State.init(allocator, &init_guard, model, src.ptr, max_ctx, kv_format == .q8);
-            if (kv_device_tokens < max_ctx) try self.q4.?.stageFar(&init_guard, allocator, kv_device_tokens);
+            if (slots_share) {
+                // Any row of a slot may move to system memory.
+                try self.q4.?.stageFar(&init_guard, allocator, 0, slot_far_blocks);
+                self.q4.?.farFrom(max_ctx);
+            } else if (kv_device_tokens < max_ctx) try self.q4.?.stageFar(&init_guard, allocator, kv_device_tokens, qwen4_cuda.Qsa.max_far_slots);
             if (comptime is_rocm and !is_level_zero) if (model.expert_pool != null or kv_device_tokens < max_ctx) {
                 const row = try kv_format.rowBytes(d.kv_dim);
                 var n = 2 * std.mem.count(bool, self.layer_is_attn, &.{true});
@@ -4022,9 +4084,9 @@ pub const ForwardCuda = struct {
                     n += 2;
                 };
                 std.debug.assert(n == bufs.len);
-                self.paged = .{ .bufs = bufs, .max = max_ctx, .device = kv_device_tokens };
+                self.paged = .{ .bufs = bufs, .max = max_ctx, .device = if (slots_share) max_ctx else kv_device_tokens };
                 // The K/V's device part has its memory (paged_rows.createBuffer).
-                if (!keys_paged) {
+                if (!keys_paged and !slots_share) {
                     self.paged.?.least = kv_device_tokens;
                     self.paged.?.rows = kv_device_tokens;
                 }
@@ -4954,13 +5016,17 @@ pub const ForwardCuda = struct {
         const B: u32 = @intCast(positions.len);
         std.debug.assert(B >= 2 and B <= q4_max_slots and !self.capturing and slots.len == B);
         if (self.q4_open != null) return error.SlotPassOpen;
+        const s = self.q4_slots.?;
+        for (positions, slots) |pos, slot| {
+            if (pos >= s.ctx) return error.ContextOverflow;
+            try self.holdSlot(slot, pos + 1);
+        }
         self.directLaunches(true);
         // A sampled row's token is drawn on the host from candidates that
         // its pass's batch rows still back (a list that overflowed is scored
         // again from them), and is not the token on the device: that pass
         // must be finished before another begins.
         if (self.q4_inflight) |*f| if (f.anySampled()) return error.SlotPassSampled;
-        const s = self.q4_slots.?;
         const st = &self.q4.?;
         // The rows read every slot's state in the slot's own regions.
         try self.homeQ4Slot(.keep);
@@ -4998,10 +5064,7 @@ pub const ForwardCuda = struct {
             .saved_tc_forced = self.tc_experts_forced,
             .saved_tc_min_t = self.moe_tc_min_t,
         };
-        for (pass.rows[0..B], positions, slots) |*row, pos, slot| {
-            if (pos >= s.ctx) return error.ContextOverflow;
-            row.* = .{ .slot = slot, .pos = pos };
-        }
+        for (pass.rows[0..B], positions, slots) |*row, pos, slot| row.* = .{ .slot = slot, .pos = pos };
         if (s.rings) |*rings| for (slots, positions, 0..) |slot, pos, r| {
             // A slot's rows are neighbours at consecutive positions.
             if (r > 0 and slots[r - 1] == slot) std.debug.assert(positions[r - 1] + 1 == pos) else try self.enterSlotRings(slot, pos);
@@ -5280,7 +5343,15 @@ pub const ForwardCuda = struct {
         std.debug.assert(self.conv_off.len == layers);
         const f4 = @sizeOf(f32);
         const s = try a.create(Q4Slots);
-        s.* = .{ .n = n, .ctx = slot_ctx, .layers = layers };
+        const shared = slotsShareMemory(self.model, self.kv_format, n, slot_ctx);
+        const raw = if (q4.qsa) |*qsa| qsa.rawPositions(slot_ctx) else 0;
+        s.* = .{
+            .n = n,
+            .ctx = slot_ctx,
+            .layers = layers,
+            .stride = if (shared) std.mem.alignForward(u32, slot_ctx, slot_page_rows) else slot_ctx,
+            .raw_stride = if (shared) std.mem.alignForward(u32, raw, slot_page_rows) else raw,
+        };
         errdefer {
             s.deinit(a);
             a.destroy(s);
@@ -5295,9 +5366,9 @@ pub const ForwardCuda = struct {
         @memset(s.prompt_caches, null);
         for (0..layers) |li| {
             if (self.layer_is_attn[li]) {
-                const kv_stride = try self.kv_format.bytes(slot_ctx, d.kv_dim);
-                try Q4Slots.split(ctx, n, kv_stride, &s.kv_k[li], s.view_kv_k, li, layers);
-                try Q4Slots.split(ctx, n, kv_stride, &s.kv_v[li], s.view_kv_v, li, layers);
+                const kv_stride = try self.kv_format.bytes(s.stride, d.kv_dim);
+                try Q4Slots.splitCache(ctx, shared, n, kv_stride, &s.kv_k[li], s.view_kv_k, li, layers);
+                try Q4Slots.splitCache(ctx, shared, n, kv_stride, &s.kv_v[li], s.view_kv_v, li, layers);
             } else {
                 try Q4Slots.split(ctx, n, @as(usize, d.ssm_state_len) * f4, &s.ssm_state[li], s.view_ssm_state, li, layers);
                 try Q4Slots.split(ctx, n, @as(usize, d.conv_state_len) * f4, &s.ssm_conv[li], s.view_ssm_conv, li, layers);
@@ -5305,8 +5376,8 @@ pub const ForwardCuda = struct {
                 try zeroBuffer(a, ctx, &s.ssm_conv[li], n * d.conv_state_len);
             }
             if (q4.qsa) |*qsa| if (qsa.layers[li] != null) {
-                try Q4Slots.split(ctx, n, @as(usize, qsa.rawPositions(slot_ctx)) * qsa.dim * 2, &s.qsa_raw[li], s.view_qsa_raw, li, layers);
-                try Q4Slots.split(ctx, n, @as(usize, slot_ctx / qsa.kpool) * qsa.dim * 2, &s.qsa_pooled[li], s.view_qsa_pooled, li, layers);
+                try Q4Slots.splitCache(ctx, shared, n, @as(usize, s.raw_stride) * qsa.dim * 2, &s.qsa_raw[li], s.view_qsa_raw, li, layers);
+                try Q4Slots.splitCache(ctx, shared, n, @as(usize, s.stride / qsa.kpool) * qsa.dim * 2, &s.qsa_pooled[li], s.view_qsa_pooled, li, layers);
             };
         }
         if (qwen4SlotsBatched(host_io.getenv("ZINC_QWEN4_SLOTS"))) {
@@ -5335,6 +5406,7 @@ pub const ForwardCuda = struct {
             s.ple_tokens = try a.alloc(u32, @as(usize, n) * slot_ctx);
             @memset(s.ple_tokens, 0);
         }
+        if (shared) try self.shareSlotMemory(s);
 
         // Nothing below fails: release the ordinary per-sequence buffers and
         // stand slot 0 in for them. The prompt cache held that state's prefix.
@@ -5358,12 +5430,241 @@ pub const ForwardCuda = struct {
             s.ple_tokens_own = p.tokens;
         }
         if (self.paged) |*p| a.free(p.bufs);
-        self.paged = null; // every slot's rows have memory
+        self.paged = null; // the slots' rows have theirs, or s.pool
         self.q4_slots = s;
         self.installQ4Slot(0);
         self.n_slots = n;
         self.slot_ctx = slot_ctx;
         log.info("Qwen4: {d} request slots of {d} tokens, {s} KV cache, decoded {s}", .{ n, slot_ctx, @tagName(self.kv_format), if (s.batched) "together" else "one after another" });
+        if (s.pool) |*pool| log.info("Qwen4: the slots share {d} MiB of device memory for {d} tokens; longer conversations take system memory as they grow", .{ pool.budget / (1024 * 1024), slotDeviceTokens() });
+    }
+
+    /// Give the slots of `s` the device memory they share, the same to each to
+    /// begin with, so that nothing else takes it.
+    fn shareSlotMemory(self: *ForwardCuda, s: *Q4Slots) !void {
+        if (comptime !is_rocm or is_level_zero) return error.UnsupportedKvSlotCount;
+        const a = self.allocator;
+        const row = try self.kv_format.rowBytes(self.d.kv_dim);
+        const qsa = if (self.q4.?.qsa) |*qsa| qsa else null;
+        var each: usize = 0;
+        for (0..s.layers) |li| {
+            if (self.layer_is_attn[li]) each += 2;
+            if (qsa) |q| if (q.layers[li] != null) {
+                each += 2;
+            };
+        }
+        s.pool_bufs = try a.alloc(paged_rows.Buf, each * s.n);
+        var n: usize = 0;
+        for (0..s.n) |slot| for (0..s.layers) |li| {
+            if (self.layer_is_attn[li]) {
+                const base = slot * s.stride * row;
+                s.pool_bufs[n..][0..2].* = .{
+                    .{ .buf = &s.kv_k[li], .base = base, .row = row, .most = s.ctx, .spills = true },
+                    .{ .buf = &s.kv_v[li], .base = base, .row = row, .most = s.ctx, .spills = true },
+                };
+                n += 2;
+            }
+            if (qsa) |q| if (q.layers[li] != null) {
+                const key = @as(usize, q.dim) * 2;
+                s.pool_bufs[n..][0..2].* = .{
+                    .{ .buf = &s.qsa_raw[li], .base = slot * s.raw_stride * key, .row = key, .most = q.rawPositions(s.ctx) },
+                    .{ .buf = &s.qsa_pooled[li], .base = slot * (s.stride / q.kpool) * key, .row = key, .per = q.kpool, .most = q.max_blocks * q.kpool },
+                };
+                n += 2;
+            };
+        };
+        std.debug.assert(n == s.pool_bufs.len);
+        s.stage = try buffer.createBuffer(self.ctx, s.pool_bufs[0].bytes(paged_rows.step));
+        s.pool = try slot_pool.SlotPool.init(a, s.pool_bufs, s.n, s.ctx);
+        const pool = &s.pool.?;
+        for (pool.slots, 0..) |*p, slot| p.grow(self.ctx, pool.share(@intCast(slot), slotDeviceTokens())) catch |err| {
+            log.err("Qwen4: {d} request slots need device memory for {d} tokens, and {d} MiB are free: pass a smaller --parallel or -c", .{ s.n, slotDeviceTokens(), shim.cuda_free_memory(self.ctx) / (1024 * 1024) });
+            return err;
+        };
+        pool.budget = pool.deviceBytes();
+    }
+
+    /// The pool the request slots' rows get their memory from, if they share it.
+    fn slotPool(self: *const ForwardCuda) ?*slot_pool.SlotPool {
+        if (comptime !is_rocm or is_level_zero) return null;
+        const s = self.q4_slots orelse return null;
+        return if (s.pool) |*pool| pool else null;
+    }
+
+    /// A request takes `slot`: whatever other slots need now, its conversation
+    /// keeps its memory.
+    pub fn enterSlot(self: *ForwardCuda, slot: u32) void {
+        if (self.slotPool()) |pool| pool.enter(slot);
+    }
+
+    /// The request in `slot` ended. Its checkpoint's rows wait for the
+    /// conversation's next turn; the others are free for other slots.
+    pub fn leaveSlot(self: *ForwardCuda, slot: u32) void {
+        const pool = self.slotPool() orelse return;
+        const kept: u32 = if (self.q4_slots.?.prompt_caches[slot]) |*c| (if (c.valid) @intCast(c.tokens.len) else 0) else 0;
+        pool.leave(slot, kept);
+        // The system gets back what the next turn does not need.
+        const p = &pool.slots[slot];
+        if (p.device < p.rows) self.shrinkSlot(slot, @max(p.device, p.atLeast(kept)));
+    }
+
+    /// Whether `slot` has memory for its first `end` positions.
+    pub fn slotHasRows(self: *const ForwardCuda, slot: u32, end: u32) bool {
+        const pool = self.slotPool() orelse return true;
+        return !pool.short(slot, end);
+    }
+
+    /// Make sure `slot` has memory for its first `end` positions, for its next
+    /// tokens. Between passes: rows of other slots may move.
+    /// @returns `error.KvCacheDoesNotFit`, with the reason logged, when neither
+    /// the device nor the system has room.
+    pub fn holdSlot(self: *ForwardCuda, slot: u32, end: u32) !void {
+        const pool = self.slotPool() orelse return;
+        if (slot >= pool.slots.len) return error.SlotStateNotAllocated;
+        pool.enter(slot);
+        pool.used[slot] = @max(pool.used[slot], @min(end, self.q4_slots.?.ctx));
+        if (!pool.short(slot, end)) return;
+        defer self.farRowsChanged(slot);
+        errdefer pool.moved(slot, pool.slots[slot].device);
+        var work: SlotMoves = .{};
+        while (try self.nextSlotMove(pool, slot, end)) |action| try self.moveSlots(pool, slot, action, &work);
+        work.report(slot, pool);
+    }
+
+    fn nextSlotMove(self: *ForwardCuda, pool: *slot_pool.SlotPool, slot: u32, end: u32) !?slot_pool.Action {
+        return pool.next(slot, end, slotHostRoom()) catch |err| {
+            const mib = 1024 * 1024;
+            log.err("Qwen4: no memory for the K/V of {d} tokens in slot {d}: the slots use their {d} MiB of device memory and {d} MiB of system memory, which has {d} MiB available ({d} MiB of it stay free)", .{
+                end, slot, pool.budget / mib, pool.hostBytes() / mib, (host_memory.available() orelse 0) / mib, native_memory_estimate.qwen4_split_host_reserve_bytes / mib,
+            });
+            try self.checkExecution();
+            return err;
+        };
+    }
+
+    /// System memory that K/V rows may still take.
+    fn slotHostRoom() u64 {
+        const available = host_memory.available() orelse return std.math.maxInt(u64);
+        return available -| native_memory_estimate.qwen4_split_host_reserve_bytes;
+    }
+
+    /// What it took to give a slot its memory.
+    const SlotMoves = struct {
+        to_host: u32 = 0,
+        to_device: u32 = 0,
+        dropped: u32 = 0,
+        timer: ?host_io.Timer = null,
+
+        fn report(self: *SlotMoves, slot: u32, pool: *const slot_pool.SlotPool) void {
+            if (self.to_host + self.to_device + self.dropped == 0) return;
+            log.info("Qwen4: slot {d} has memory for {d} tokens: the K/V of {d} tokens moved to system memory, that of {d} back, {d} conversations dropped, in {d:.1} ms; the slots use {d} MiB of system memory", .{
+                slot, pool.slots[slot].rows, self.to_host, self.to_device, self.dropped, if (self.timer) |*t| @as(f64, @floatFromInt(t.read())) / std.time.ns_per_ms else 0, pool.hostBytes() / (1024 * 1024),
+            });
+        }
+    };
+
+    /// Do one of the pool's actions, for `slot`.
+    fn moveSlots(self: *ForwardCuda, pool: *slot_pool.SlotPool, slot: u32, action: slot_pool.Action, work: *SlotMoves) !void {
+        if (comptime !is_rocm or is_level_zero) return;
+        if (work.timer == null) work.timer = host_io.Timer.start() catch null;
+        switch (action) {
+            .grow => |rows| pool.slots[slot].grow(self.ctx, rows) catch {
+                log.err("Qwen4: no memory for the K/V rows of {d} tokens ({d} MiB of GPU memory free)", .{ rows, shim.cuda_free_memory(self.ctx) / (1024 * 1024) });
+                return error.KvCacheDoesNotFit;
+            },
+            .trim => |t| self.shrinkSlot(t.slot, t.rows),
+            .spill => |span| {
+                try self.moveSlotRows(pool, span, .host);
+                work.to_host += span.to - span.from;
+            },
+            .fetch => |span| {
+                try self.moveSlotRows(pool, span, .device);
+                work.to_device += span.to - span.from;
+            },
+            .drop => |other| {
+                self.forgetSlot(pool, other);
+                self.shrinkSlot(other, 0);
+                work.dropped += 1;
+            },
+        }
+    }
+
+    /// The conversation that `slot` keeps is of no more use.
+    fn forgetSlot(self: *ForwardCuda, pool: *slot_pool.SlotPool, slot: u32) void {
+        if (self.q4_slots.?.prompt_caches[slot]) |*cache| cache.valid = false;
+        pool.used[slot] = 0;
+    }
+
+    /// Free the memory of `slot`'s positions from `rows` on.
+    fn shrinkSlot(self: *ForwardCuda, slot: u32, rows: u32) void {
+        if (comptime !is_rocm or is_level_zero) return;
+        const pool = self.slotPool().?;
+        const p = &pool.slots[slot];
+        p.shrink(self.ctx, rows); // once every launch is done
+        pool.moved(slot, p.device);
+        self.farRowsChanged(slot);
+    }
+
+    /// Prompts of the active slot stage the blocks it has in system memory.
+    fn farRowsChanged(self: *ForwardCuda, slot: u32) void {
+        const s = self.q4_slots orelse return;
+        const pool = if (s.pool) |*pool| pool else return;
+        if (slot != s.active) return;
+        const p = &pool.slots[slot];
+        self.q4.?.farFrom(if (p.device < p.rows) p.device else p.max);
+    }
+
+    /// Move the K/V rows of `span` to the other memory: one buffer after
+    /// another, through `stage`, to new pages at the same addresses.
+    fn moveSlotRows(self: *ForwardCuda, pool: *slot_pool.SlotPool, span: slot_pool.Span, to: enum { device, host }) !void {
+        if (comptime !is_rocm or is_level_zero) return;
+        const stage = &self.q4_slots.?.stage;
+        const f4 = @sizeOf(f32);
+        self.directLaunches(false);
+        for (pool.slots[span.slot].bufs) |b| {
+            if (!b.spills) continue;
+            const at = b.base + b.bytes(span.from);
+            const size = b.base + b.bytes(span.to) - at;
+            if (size == 0) continue;
+            const n: u32 = @intCast(size / f4);
+            var out = try command.beginCommand(self.ctx);
+            try self.copyRangeDispatch(&out, b.buf, at / f4, stage, 0, n);
+            out.commitAndWait();
+            self.drainPending();
+            try self.checkExecution();
+            buffer.unmapRange(self.ctx, b.buf, at, at + size);
+            const mapped = switch (to) {
+                .host => if (buffer.mapHostPages(self.ctx, b.buf, at, size)) |_| true else |_| false,
+                .device => if (buffer.mapPages(self.ctx, b.buf, at, size)) true else |_| false,
+            };
+            // Without the memory the rows go back to what they had. Without
+            // that too, nothing is behind these addresses any more.
+            if (!mapped) switch (to) {
+                .host => try buffer.mapPages(self.ctx, b.buf, at, size),
+                .device => _ = try buffer.mapHostPages(self.ctx, b.buf, at, size),
+            };
+            var in = try command.beginCommand(self.ctx);
+            try self.copyRangeDispatch(&in, stage, 0, b.buf, at / f4, n);
+            in.commitAndWait();
+            self.drainPending();
+            try self.checkExecution();
+            if (!mapped) return error.KvCacheDoesNotFit;
+        }
+        pool.moved(span.slot, if (to == .host) span.from else span.to);
+        self.farRowsChanged(span.slot);
+    }
+
+    /// Bring K/V rows of `slot` back to the device before it reads a prompt:
+    /// all that find room, and up to `slot_exchanges` steps in the place of
+    /// rows that wait.
+    fn fetchSlotRows(self: *ForwardCuda, slot: u32) !void {
+        const pool = self.slotPool() orelse return;
+        var work: SlotMoves = .{};
+        while (pool.back(slot, slotHostRoom())) |action| {
+            if (action == .spill and work.to_host >= slot_exchanges * paged_rows.step) break;
+            try self.moveSlots(pool, slot, action, &work);
+        }
+        work.report(slot, pool);
     }
 
     /// Point the ordinary decode state at `slot`'s regions.
@@ -5390,6 +5691,7 @@ pub const ForwardCuda = struct {
             p.tokens = s.ple_tokens[@as(usize, slot) * s.ctx ..][0..s.ctx];
         }
         s.active = slot;
+        self.farRowsChanged(slot);
     }
 
     /// Make `slot` the sequence that Qwen4's prefill and decode run on.
@@ -5847,8 +6149,13 @@ pub const ForwardCuda = struct {
         self.last_prefill_cached = if (cache_on) try self.restorePromptPrefix(tokens, prime_chunks) else 0;
         self.own_rows = @intCast(self.last_prefill_cached);
         // This prompt needs no rows past its own: after a longer conversation
-        // the experts or the system get their memory back.
-        try self.setRows(self.promptRows(tokens.len));
+        // the experts, the system or other request slots get their memory back.
+        if (self.slotPool()) |pool| {
+            const slot = self.q4_slots.?.active;
+            pool.used[slot] = self.own_rows;
+            try self.holdSlot(slot, self.promptRows(tokens.len));
+            try self.fetchSlotRows(slot);
+        } else try self.setRows(self.promptRows(tokens.len));
         self.claimRows(@intCast(tokens.len));
         // Leave the changing assistant/template suffix outside the checkpoint.
         // Fixed chunk boundaries preserve the uncached operation order exactly.
@@ -9725,20 +10032,32 @@ pub const ForwardCuda = struct {
         return @intCast(@min(self.max_ctx, tokens + reply_rows));
     }
 
-    /// Make sure a prompt of `tokens` tokens and the start of its reply have
-    /// K/V memory. The rows past them keep theirs until prefillBatched knows
-    /// that no checkpoint needs them. This writes no row, so prompts set aside
-    /// keep all of theirs on the device: claimRows copies them once a prompt is
-    /// about to overwrite them.
-    pub fn holdPrompt(self: *ForwardCuda, tokens: usize) !void {
+    /// Make sure the prompt `tokens` and the start of its reply have K/V memory
+    /// in request slot `slot`. The rows past them keep theirs until
+    /// prefillBatched knows that no checkpoint needs them. This writes no row,
+    /// so prompts set aside keep all of theirs on the device: claimRows copies
+    /// them once a prompt is about to overwrite them.
+    pub fn holdPrompt(self: *ForwardCuda, slot: u32, tokens: []const u32) !void {
+        const end = self.promptRows(tokens.len);
+        if (self.slotPool()) |pool| {
+            pool.enter(slot);
+            // A prompt that does not go on from the slot's conversation takes
+            // its place, but not in system memory.
+            if (self.slotPrefixReuse(slot, tokens) == 0) {
+                self.forgetSlot(pool, slot);
+                const p = &pool.slots[slot];
+                if (p.device < p.rows) self.shrinkSlot(slot, p.device);
+            }
+            return self.holdSlot(slot, end);
+        }
         const p = if (self.paged) |*p| p else return;
-        const end = self.promptRows(tokens);
         if (end > p.rows) try self.setRows(end);
     }
 
     /// Make sure positions [0, end) have K/V memory for the current sequence
     /// to write.
     fn holdRows(self: *ForwardCuda, end: u32) !void {
+        if (self.q4_slots) |s| return self.holdSlot(s.active, end);
         if (self.paged) |*p| if (end > p.rows) try self.setRows(end);
         self.claimRows(end);
     }
@@ -12562,7 +12881,7 @@ pub const ForwardCuda = struct {
         const rows = self.q4_rows;
         const f32_front = self.kv_format == .f32 and self.use_fused_attn_frontend;
         if (!self.use_qkv_rows or rows.len > qwen4_cuda.slot_rows_max or !(f32_front or self.use_fused_attn_frontend_q8)) return false;
-        const kv_stride = self.kv_format.bytes(s.ctx, d.kv_dim) catch return false;
+        const kv_stride = self.kv_format.bytes(s.stride, d.kv_dim) catch return false;
         if (kv_stride > std.math.maxInt(u32)) return false;
         var t: qwen4_cuda.SlotRows = .{};
         for (rows, 0..) |row, r| t.add(@intCast(r), row.slot, row.pos);
@@ -12608,7 +12927,7 @@ pub const ForwardCuda = struct {
             t.add(@intCast(r), row.slot, row.pos);
         }
         if (t.n == 0) return 0;
-        const kv_stride = self.kv_format.bytes(s.ctx, d.kv_dim) catch return 0;
+        const kv_stride = self.kv_format.bytes(s.stride, d.kv_dim) catch return 0;
         if (kv_stride > std.math.maxInt(u32)) return 0;
         var taken: u32 = 0;
         for (t.row[0..t.n]) |r| {
@@ -12620,7 +12939,7 @@ pub const ForwardCuda = struct {
             self.attentionFrontendDispatch(cmd, wqn, wkn, &self.kv_k[L], &self.kv_v[L], rows[r].pos);
             v.swapDecodeScratch(self);
         }
-        st.qsaRowsDispatch(self, cmd, L, &b.norm, B, &t, &s.qsa_raw[L], &s.qsa_pooled[L], qsa.rawPositions(s.ctx) * qsa.dim, s.ctx / qsa.kpool * qsa.dim, &self.inv_freq, d.rope_dim);
+        st.qsaRowsDispatch(self, cmd, L, &b.norm, B, &t, &s.qsa_raw[L], &s.qsa_pooled[L], s.raw_stride * qsa.dim, s.stride / qsa.kpool * qsa.dim, &self.inv_freq, d.rope_dim);
         // Decode's split over a key list: maxKeys keys, whatever the row.
         const keys = qsa.maxKeys();
         const splits = attnSplits(keys);
@@ -12678,13 +12997,13 @@ pub const ForwardCuda = struct {
             }
         }
         if (all.n == 0) return 0;
-        const kv_stride = self.kv_format.bytes(s.ctx, d.kv_dim) catch return 0;
+        const kv_stride = self.kv_format.bytes(s.stride, d.kv_dim) catch return 0;
         if (kv_stride > std.math.maxInt(u32)) return 0;
         if (indexed) {
             // qsaDispatch's work for a token before the indexer selects: its
             // key into the slot's raw keys, and the pooled block it completes.
             const qsa = &st.qsa.?;
-            st.qsaRowsKeysDispatch(self, cmd, L, &b.norm, B, &all, &s.qsa_raw[L], &s.qsa_pooled[L], qsa.rawPositions(s.ctx) * qsa.dim, s.ctx / qsa.kpool * qsa.dim, &self.inv_freq, d.rope_dim);
+            st.qsaRowsKeysDispatch(self, cmd, L, &b.norm, B, &all, &s.qsa_raw[L], &s.qsa_pooled[L], s.raw_stride * qsa.dim, s.stride / qsa.kpool * qsa.dim, &self.inv_freq, d.rope_dim);
         }
         if (split.n != 0) {
             // Each entry's own split (zinc_attention_split_row's row path with
@@ -15098,6 +15417,19 @@ fn kvDeviceTokens(ctx: ?*shim.CudaCtx, model: *const loader.Model, format: kv_st
 comptime {
     std.debug.assert(native_memory_estimate.qwen4_split_granule % paged_rows.step == 0);
 }
+
+/// Request slots that share memory begin at multiples of so many positions, so
+/// that no page belongs to two of them: 18 MiB of K, 2 MiB of pooled and 8 MiB
+/// of raw index keys.
+const slot_page_rows: u32 = 32768;
+comptime {
+    for ([_]usize{ 576, 256 / 4, 256 }) |bytes| std.debug.assert(slot_page_rows * bytes % buffer.map_page == 0);
+}
+
+/// Most steps of K/V that change places when a prompt starts (fetchSlotRows):
+/// each takes a few tens of milliseconds, and leaves a token at most the reads
+/// of 26 MB over the bus.
+const slot_exchanges: u32 = 4;
 
 /// Say what to change when an attention layer's KV cache cannot be allocated.
 fn logKvDoesNotFit(format: kv_storage.Format, max_ctx: u32) void {

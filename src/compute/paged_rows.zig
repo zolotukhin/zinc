@@ -19,6 +19,9 @@ pub const step: u32 = 16384;
 /// One buffer: `row` bytes for every `per` positions, for up to `most` of them.
 pub const Buf = struct {
     buf: *const buffer.CudaBuffer,
+    /// Where the sequence's rows start in it, a multiple of buffer.map_page:
+    /// request slots share a buffer.
+    base: usize = 0,
     row: usize,
     per: u32 = 1,
     most: u32,
@@ -26,7 +29,8 @@ pub const Buf = struct {
     /// memory: a K/V cache, of which a token reads a few blocks.
     spills: bool = false,
 
-    fn bytes(self: Buf, rows: u32) usize {
+    /// Memory of the first `rows` positions.
+    pub fn bytes(self: Buf, rows: u32) usize {
         const n = std.math.divCeil(usize, @min(rows, self.most), self.per) catch unreachable;
         return std.mem.alignForward(usize, n * self.row, buffer.map_page);
     }
@@ -39,7 +43,7 @@ pub const PagedRows = struct {
     /// Positions of the context.
     max: u32,
     /// Positions whose K/V device memory can hold: a multiple of `step`, or the
-    /// whole context.
+    /// whole context. Slots share theirs, so there it moves (slot_pool.zig).
     device: u32,
     /// Positions that keep their memory whatever is in use.
     least: u32 = step,
@@ -83,8 +87,8 @@ pub const PagedRows = struct {
                 const more = b.bytes(next) - at;
                 if (more == 0) continue;
                 if (b.spills and self.rows >= self.device) {
-                    _ = try buffer.mapHostPages(ctx, b.buf, at, more);
-                } else try buffer.mapPages(ctx, b.buf, at, more);
+                    _ = try buffer.mapHostPages(ctx, b.buf, b.base + at, more);
+                } else try buffer.mapPages(ctx, b.buf, b.base + at, more);
             }
             self.rows = next;
         }
@@ -98,7 +102,7 @@ pub const PagedRows = struct {
     }
 
     fn unmap(self: *const PagedRows, ctx: anytype, rows: u32) void {
-        for (self.bufs) |b| buffer.unmapPages(ctx, b.buf, b.bytes(rows));
+        for (self.bufs) |b| buffer.unmapRange(ctx, b.buf, b.base + b.bytes(rows), b.base + b.bytes(self.max));
     }
 };
 
@@ -108,7 +112,7 @@ pub const PagedRows = struct {
 pub fn createBuffer(guard: anytype, model: anytype, size: usize, device: usize) !buffer.CudaBuffer {
     if (comptime is_rocm) if (model.expert_pool != null or device < size) {
         const buf = try guard.own(try buffer.reserveBuffer(guard.ctx, std.mem.alignForward(usize, size, buffer.map_page)));
-        if (model.expert_pool == null) try buffer.mapPages(guard.ctx, &buf, 0, std.mem.alignForward(usize, device, buffer.map_page));
+        if (model.expert_pool == null and device > 0) try buffer.mapPages(guard.ctx, &buf, 0, std.mem.alignForward(usize, device, buffer.map_page));
         return buf;
     };
     return guard.createBuffer(size);

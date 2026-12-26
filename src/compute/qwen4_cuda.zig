@@ -485,8 +485,12 @@ pub const Qsa = struct {
     stage_k: CudaBuffer = no_buffer,
     stage_v: CudaBuffer = no_buffer,
     /// The first block whose K/V system memory holds (paged_rows.PagedRows);
-    /// max_blocks when device memory holds the whole cache.
+    /// max_blocks when device memory holds the whole cache. Request slots each
+    /// have their own (farFrom).
     far_first: u32,
+    /// Words of `far_ws` with one bit for each block that may be in system
+    /// memory. Its other parts follow them, so this stays.
+    far_words: u32 = 0,
     /// Device slots for such blocks, which a prompt chunk's attention reads
     /// instead of the cache (stageBlocks): their keys and values, and the
     /// marks, numbers and block list that fill them. 0 reads every such block
@@ -546,7 +550,7 @@ pub const Qsa = struct {
     /// without a slot cross the bus once for every tile that lists them: on the
     /// R9700 an 863,706-token prompt took 105.4 s with this many slots, 116.6
     /// with 32,768 and 133.5 with 16,384.
-    const max_far_slots: u32 = 65535;
+    pub const max_far_slots: u32 = 65535;
 
     /// Workgroups to split the selection of `rows` list rows over, the last
     /// of which has `blocks` blocks, and the mask words each scans; null for
@@ -573,11 +577,6 @@ pub const Qsa = struct {
     /// Most keys a selecting token attends to: its blocks and its tail.
     pub fn maxKeys(self: *const Qsa) u32 {
         return self.n_top * self.kpool + self.kpool - 1;
-    }
-
-    /// Words with one bit for each block in system memory.
-    fn farWords(self: *const Qsa) u32 {
-        return ceilDiv(self.max_blocks - self.far_first, 32);
     }
 
     /// Words per token in `list`: the key count, then up to maxKeys keys.
@@ -1163,23 +1162,24 @@ pub const State = struct {
     }
 
     /// Keep device slots for the K/V blocks from cache position `device_tokens`
-    /// on, which system memory holds (paged_rows.PagedRows). ZINC_QSA_FAR_SLOTS
-    /// sets how many; 0 reads them over the bus. Call once, while the owner
-    /// initializes.
-    pub fn stageFar(self: *State, guard: anytype, allocator: std.mem.Allocator, device_tokens: u32) !void {
+    /// on, which system memory holds (paged_rows.PagedRows): `most` of them, or
+    /// ZINC_QSA_FAR_SLOTS. 0 reads the blocks over the bus. Call once, while
+    /// the owner initializes.
+    pub fn stageFar(self: *State, guard: anytype, allocator: std.mem.Allocator, device_tokens: u32, most: u32) !void {
         const qsa = if (self.qsa) |*q| q else return;
-        qsa.far_first = device_tokens / qsa.kpool;
+        self.farFrom(device_tokens);
         // qwen4_qsa_far_copy moves blocks of four keys of two 256-wide heads.
         if (!sparseAttentionFits(qsa) or !qsa.direct or qsa.far_first >= qsa.max_blocks or qsa.kpool != 4 or qsa.kv_dim != 512) return;
-        const wanted = if (host_io.getenv("ZINC_QSA_FAR_SLOTS")) |v| std.fmt.parseInt(u32, v, 10) catch Qsa.max_far_slots else Qsa.max_far_slots;
+        const wanted = if (host_io.getenv("ZINC_QSA_FAR_SLOTS")) |v| std.fmt.parseInt(u32, v, 10) catch most else most;
         const slots = @min(wanted, Qsa.max_far_slots, qsa.max_blocks - qsa.far_first);
         if (slots == 0) return;
+        qsa.far_words = ceilDiv(qsa.max_blocks - qsa.far_first, 32);
         const block_bytes = try kv_storage.Format.q8.bytes(qsa.kpool, qsa.kv_dim);
         // Slot 0 stays empty: an entry holds its slot plus one.
         qsa.far_k = try guard.createBuffer((@as(usize, slots) + 1) * block_bytes);
         qsa.far_v = try guard.createBuffer((@as(usize, slots) + 1) * block_bytes);
         // The marks start, and each use leaves them, clear.
-        const zeros = try allocator.alloc(u32, 3 * @as(usize, qsa.farWords()) + 2 + slots);
+        const zeros = try allocator.alloc(u32, 3 * @as(usize, qsa.far_words) + 2 + slots);
         defer allocator.free(zeros);
         @memset(zeros, 0);
         qsa.far_ws = try guard.createBuffer(zeros.len * @sizeOf(u32));
@@ -1188,11 +1188,17 @@ pub const State = struct {
         log.info("QSA: prompt chunks stage up to {d} key blocks past {d} tokens in device memory", .{ slots, device_tokens });
     }
 
+    /// System memory holds the K/V of the current sequence from position
+    /// `device_tokens` on: no earlier one than stageFar was given.
+    pub fn farFrom(self: *State, device_tokens: u32) void {
+        if (self.qsa) |*qsa| qsa.far_first = @min(qsa.max_blocks, device_tokens / qsa.kpool);
+    }
+
     /// Copy the blocks in system memory that the `tiles` tile lists name to
     /// device slots, once each, and note the slots in the entries.
     fn stageBlocks(self: *const State, cmd: *command.CudaCommand, k: *const CudaBuffer, v: *const CudaBuffer, tiles: u32) void {
         const qsa = &self.qsa.?;
-        const push = QsaFarPush{ .stride = qsa.tile_stride, .first = qsa.far_first, .words = qsa.farWords(), .cap = qsa.far_slots };
+        const push = QsaFarPush{ .stride = qsa.tile_stride, .first = qsa.far_first, .words = qsa.far_words, .cap = qsa.far_slots };
         const size = @sizeOf(QsaFarPush);
         cmd.dispatch(&self.pipes.qsa_far_mark, .{ tiles, 1, 1 }, .{ 256, 1, 1 }, &.{ &qsa.tile_list, &qsa.tile_count, &qsa.far_ws }, &push, size, 0);
         cmd.dispatch(&self.pipes.qsa_far_slots, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &.{&qsa.far_ws}, &push, size, 0);

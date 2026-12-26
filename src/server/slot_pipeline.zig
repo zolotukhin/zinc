@@ -55,6 +55,9 @@ pub const RowState = struct {
     /// The request draws its tokens on the host (it asked for a
     /// temperature), so its next input token is not on the device.
     samples: bool = false,
+    /// Its cache has memory for the next pass's token. Rows of other requests
+    /// may move to give it some, which waits until no pass is in flight.
+    room: bool = true,
 };
 
 /// Whether the next pass may be recorded before the pass in flight is
@@ -64,7 +67,7 @@ pub const RowState = struct {
 pub fn runAheadAllowed(rows: []const RowState, admission_waiting: bool) bool {
     if (admission_waiting) return false;
     for (rows) |row| {
-        if (!row.live or row.cancelled) return false;
+        if (!row.live or row.cancelled or !row.room) return false;
         // The pass in flight appends one token; the request ends there if
         // that reaches its budget.
         if (row.generated + 1 >= row.max_tokens) return false;
@@ -127,6 +130,9 @@ test "runAheadAllowed only when the batch cannot change but by an end token" {
     var cancelled = ok;
     cancelled.cancelled = true;
     try std.testing.expect(!runAheadAllowed(&.{ cancelled, ok }, false));
+    var full = ok;
+    full.room = false;
+    try std.testing.expect(!runAheadAllowed(&.{ ok, full }, false));
     // The pass in flight brings the request to 9 of 10: the next still runs.
     var near = ok;
     near.generated = 8;

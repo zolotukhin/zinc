@@ -124,10 +124,15 @@ pub fn createHostBuffer(ctx: ?*shim.CudaCtx, size: usize) !CudaBuffer {
     return buf;
 }
 
-/// Free the memory of every mapPages at byte `at` or after it, once all launches
-/// are done.
+/// Free the memory of every mapPages that starts at byte `at` or after it, once
+/// all launches are done.
 pub fn unmapPages(ctx: ?*shim.CudaCtx, buf: *const CudaBuffer, at: usize) void {
-    shim.rocm_unmap_pages(ctx, buf.handle, at);
+    unmapRange(ctx, buf, at, buf.size);
+}
+
+/// unmapPages, for those that start before byte `end`.
+pub fn unmapRange(ctx: ?*shim.CudaCtx, buf: *const CudaBuffer, at: usize, end: usize) void {
+    shim.rocm_unmap_pages(ctx, buf.handle, at, end);
 }
 
 /// Create a lightweight view into an existing buffer's device allocation.
