@@ -35,6 +35,7 @@ const is_rocm = std.mem.eql(u8, build_options.backend, "rocm") or is_level_zero;
 const bounded_prefill = @import("bounded_prefill.zig");
 // The prefill batches whose scratch native_memory_estimate plans for: the
 // default chunk, and the reduced-memory placement's smaller one.
+const host_memory = @import("../gpu/host_memory.zig");
 const native_memory_estimate = @import("../gpu/native_memory_estimate.zig");
 const rocm_memory_chunk = native_memory_estimate.hybrid_host_embedding_chunk;
 // Kept as one constant because all decode call sites must use the same launch
@@ -2320,7 +2321,7 @@ const PromptDevice = struct {
     /// Null also when the host would be left short.
     pub fn alloc(self: PromptDevice, bytes: usize) ?CudaBuffer {
         if (comptime !is_rocm or is_level_zero) return null;
-        if (hostMemAvailable()) |available| if (bytes +| native_memory_estimate.qwen4_split_host_reserve_bytes > available) return null;
+        if (host_memory.available()) |available| if (bytes +| native_memory_estimate.qwen4_split_host_reserve_bytes > available) return null;
         return buffer.createHostBuffer(self.fwd.ctx, bytes) catch null;
     }
 
@@ -5904,7 +5905,7 @@ pub const ForwardCuda = struct {
         const mib = 1024 * 1024;
         const piece = try self.promptPieceBytes();
         const contexts = 2 * piece * (std.math.divCeil(usize, self.max_ctx, prompt_store.segment_rows) catch unreachable);
-        const default = @min(@max(8192, contexts / mib), (hostMemAvailable() orelse 0) / 4 / mib);
+        const default = @min(@max(8192, contexts / mib), (host_memory.available() orelse 0) / 4 / mib);
         const budget = @as(usize, envU32("ZINC_PROMPT_CACHE_MB", @intCast(default))) * mib;
         if (budget == 0) return;
         self.prompts = .{ .allocator = self.allocator, .budget = budget, .segment_bytes = piece };
@@ -9761,7 +9762,7 @@ pub const ForwardCuda = struct {
         if (rows == had) return;
         const mib = 1024 * 1024;
         const host_bytes = p.hostBytes(rows) -| p.hostBytes(had);
-        if (host_bytes > 0) while (hostMemAvailable()) |available| {
+        if (host_bytes > 0) while (host_memory.available()) |available| {
             if (host_bytes +| native_memory_estimate.qwen4_split_host_reserve_bytes <= available) break;
             // Prompts set aside give way to the conversation that grows.
             if (self.prompts) |*store| if (store.shrink(.{ .fwd = self })) continue;
@@ -15084,7 +15085,7 @@ fn kvDeviceTokens(ctx: ?*shim.CudaCtx, model: *const loader.Model, format: kv_st
     if (forced > 0 and forced < max_ctx) split = try estimate.qwen4KvSplit(model.config, max_ctx, forced);
     if (split.host_bytes == 0) return max_ctx;
     const mib = 1024 * 1024;
-    if (hostMemAvailable()) |available| if (split.host_bytes +| estimate.qwen4_split_host_reserve_bytes > available) {
+    if (host_memory.available()) |available| if (split.host_bytes +| estimate.qwen4_split_host_reserve_bytes > available) {
         log.err("{d} context tokens keep {d} MiB of K/V in system memory, which has {d} MiB available ({d} MiB of it stay free): pass a smaller -c", .{
             max_ctx, split.host_bytes / mib, available / mib, estimate.qwen4_split_host_reserve_bytes / mib,
         });
@@ -15096,16 +15097,6 @@ fn kvDeviceTokens(ctx: ?*shim.CudaCtx, model: *const loader.Model, format: kv_st
 
 comptime {
     std.debug.assert(native_memory_estimate.qwen4_split_granule % paged_rows.step == 0);
-}
-
-/// System memory available to a new allocation; null where /proc/meminfo does
-/// not say.
-fn hostMemAvailable() ?u64 {
-    var text: [4096]u8 = undefined;
-    const file = std.Io.Dir.openFileAbsolute(host_io.io, "/proc/meminfo", .{}) catch return null;
-    defer file.close(host_io.io);
-    const n = file.readPositionalAll(host_io.io, &text, 0) catch return null;
-    return native_memory_estimate.memAvailableBytes(text[0..n]);
 }
 
 /// Say what to change when an attention layer's KV cache cannot be allocated.

@@ -68,6 +68,7 @@ src/
 ├── zinc_rt/                     # Native GPU runtime, IR, rings, and ISA
 ├── gpu/
 │   ├── interface.zig            # Compile-time Vulkan / Metal / ROCm / CUDA selection
+│   ├── host_memory.zig          # System memory left, container limits included
 │   ├── memory_plan.zig          # Cross-backend memory planning
 │   ├── native_memory_estimate.zig # Metadata-only native context/slot preflight
 │   ├── upload_plan.zig          # Bounded Vulkan staging windows and shared host tests

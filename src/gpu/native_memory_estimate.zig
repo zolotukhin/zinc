@@ -669,19 +669,6 @@ pub fn splitQwen4Context(config: ModelConfig, context: u32, free_bytes: u64) !?Q
     return if (device == 0) null else try qwen4KvSplit(config, context, device);
 }
 
-/// The MemAvailable line of /proc/meminfo in bytes: what the host can give a
-/// new allocation without swapping, page cache it can drop included.
-pub fn memAvailableBytes(meminfo: []const u8) ?u64 {
-    var lines = std.mem.tokenizeScalar(u8, meminfo, '\n');
-    while (lines.next()) |line| {
-        if (!std.mem.startsWith(u8, line, "MemAvailable:")) continue;
-        var words = std.mem.tokenizeAny(u8, line["MemAvailable:".len..], " \t");
-        const kib = std.fmt.parseUnsigned(u64, words.next() orelse return null, 10) catch return null;
-        return std.math.mul(u64, kib, 1024) catch null;
-    }
-    return null;
-}
-
 fn mul(values: []const u64) !u64 {
     var product: u64 = 1;
     for (values) |value| product = try std.math.mul(u64, product, value);
@@ -1042,14 +1029,6 @@ test "a Qwen4 context past the card keeps its first 262,144 tokens' K/V there an
     try std.testing.expectEqual(@as(u32, 212992), tight.device_tokens);
     try std.testing.expectEqual(@as(u64, 12672 * (1048576 - 212992)), tight.host_bytes);
     try std.testing.expectEqual(@as(?Qwen4KvSplit, null), try splitQwen4Context(q4, 1048576, 4 * gib));
-}
-
-test "MemAvailable is read from /proc/meminfo" {
-    const text = "MemTotal:       95826700 kB\nMemFree:        35010220 kB\nMemAvailable:   85012344 kB\nBuffers:          301224 kB\n";
-    try std.testing.expectEqual(@as(?u64, 85012344 * 1024), memAvailableBytes(text));
-    try std.testing.expectEqual(@as(?u64, null), memAvailableBytes("MemTotal: 95826700 kB\n"));
-    try std.testing.expectEqual(@as(?u64, null), memAvailableBytes("MemAvailable: unknown\n"));
-    try std.testing.expectEqual(@as(?u64, null), memAvailableBytes(""));
 }
 
 test "Inkling's context fits by its caches and prompt partials" {
