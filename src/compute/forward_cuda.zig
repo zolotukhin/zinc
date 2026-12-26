@@ -2457,13 +2457,11 @@ pub const ForwardCuda = struct {
     /// policies to the arithmetic its MTP verifier shares. Qwen4 keeps the
     /// F32-cache arithmetic: there a Q8 cache changes only the cache.
     q8_kv_arith: bool = false,
-    /// A hybrid's (not Qwen4's) Q8 cache past kv_storage.f32_max_context, as
-    /// its long default context takes: decode attention splits each head's
-    /// keys over workgroups as Qwen4's does (naive_attention below 256 keys),
-    /// a speculative verify attends with decode's kernels, and prefill
-    /// attention runs on F16 GEMMs over the cache (f32BlasAttention). Shorter
-    /// contexts, including an explicit ZINC_KV_CACHE=q8 at them, keep their
-    /// kernels.
+    /// A hybrid's (not Qwen4's) Q8 cache with the kernels of its long default
+    /// context (kv_storage.hybridLongQ8: at any length on ROCm): prefill
+    /// attention runs on F16 GEMMs over the cache (f32BlasAttention), and
+    /// decode takes naive_attention where it does not split the keys
+    /// (attn_split), as a speculative verify does.
     long_q8: bool = false,
     q8_attention: ?Q8AttentionScratch = null,
     f32_attention: ?Q8AttentionScratch = null,
@@ -3668,7 +3666,7 @@ pub const ForwardCuda = struct {
             .max_ctx = max_ctx,
             .kv_format = kv_format,
             .q8_kv_arith = q8_kv_arith,
-            .long_q8 = kv_storage.hybridLongQ8(kv_format, model.config.architecture, max_ctx),
+            .long_q8 = kv_storage.hybridLongQ8(kv_format, model.config.architecture, max_ctx, is_rocm and !is_level_zero),
             .q8_attention_half = q8_attention_half,
             .q8_decode_v2_q4 = q8_decode_v2_q4,
             .q8_decode_v2_q5 = q8_decode_v2_q5,
@@ -4146,10 +4144,11 @@ pub const ForwardCuda = struct {
             // Long-context decode attention splits each head's keys across blocks.
             if (attnSplitShape(d) and envFlag("ZINC_ATTN_SPLIT", true))
                 self.attn_split = try init_guard.createBuffer(@as(usize, d.n_head) * attn_max_splits * (d.head_dim + 2) * f4);
-        } else if (self.long_q8 and attnSplitShape(d) and envFlag("ZINC_ATTN_SPLIT", true)) {
-            // A hybrid's long Q8 context (never Qwen4's: hybridLongQ8) splits
-            // decode attention as Qwen4's does: one workgroup per head would
-            // read every key of a 262,144-token cache alone.
+        } else if ((self.long_q8 or (is_rocm and !is_level_zero)) and attnSplitShape(d) and envFlag("ZINC_ATTN_SPLIT", true)) {
+            // A hybrid (never Qwen4) splits decode attention as Qwen4 does, on
+            // ROCm in either cache: one workgroup per head would read every
+            // key alone, 28 ms a token behind 8,671 of them on an RX 9070 XT
+            // where the split takes 12 (Qwen 3.5 9B).
             self.attn_split = try init_guard.createBuffer(@as(usize, d.n_head) * attn_max_splits * (d.head_dim + 2) * f4);
         }
 
@@ -4247,9 +4246,9 @@ pub const ForwardCuda = struct {
         if (comptime !is_rocm or is_level_zero) return;
         const d = self.d;
         // prefillLayersBatched's two non-Qwen4 branches into f32BlasAttention,
-        // a long Q8 context and an F32 cache, both on by default. (It sets
-        // use_cublas from cublasDefaultOn at each prefill.)
-        const blas = cublasDefaultOn() and (self.long_q8 or self.kv_format == .f32) and envFlag("ZINC_F32_ATTN_BLAS", true);
+        // for a Q8 and an F32 cache, both on by default. (It sets use_cublas
+        // from cublasDefaultOn at each prefill.)
+        const blas = cublasDefaultOn() and envFlag("ZINC_F32_ATTN_BLAS", true);
         if (self.q4 != null or !blas or d.head_dim != 256 or d.n_kv_head == 0 or d.n_head % d.n_kv_head != 0) return;
         if (!envFlag("ZINC_F32_ATTN_FUSED", true)) {
             log.info("prefill attention: GEMM + softmax per key tile (ZINC_F32_ATTN_FUSED=0)", .{});
@@ -8962,15 +8961,12 @@ pub const ForwardCuda = struct {
             T >= envU32("ZINC_F32_ATTN_BLAS_MIN_T", 64) and envFlag("ZINC_F32_ATTN_BLAS", true) and
             self.f32BlasAttention(&cmd, &b.q, &self.kv_k[L], &self.kv_v[L], &b.attn_out, attn, false))
         {
-            // A long Q8 context's prompt: F16 GEMMs over key tiles expanded
-            // once per KV head, with F32 scores and softmax state. Without
-            // its scratch, q8BlasAttention below. This makes FP16 matrix
-            // inputs the default past 131,072 tokens, where FP16 stayed
-            // opt-in before: at 200K tokens these tiles agreed with the
-            // reference's Q8 cache more closely than the FP32-input path
+            // A Q8 cache's prompt: F16 GEMMs over key tiles expanded once per
+            // KV head, with F32 scores and softmax state. Without its scratch,
+            // q8BlasAttention below. At 200K tokens these tiles agreed with
+            // the reference's Q8 cache more closely than the FP32-input path
             // (mean |dlogp| 0.019 against 0.028 on Qwen 3.5 9B) and ran
-            // 1.5x faster. ZINC_F32_ATTN_BLAS=0 restores q8BlasAttention, and
-            // a context of 131,072 or less never takes this branch.
+            // 1.5x faster. ZINC_F32_ATTN_BLAS=0 restores q8BlasAttention.
         } else if (self.kv_format == .q8 and self.q4 == null and T >= 256 and envFlag("ZINC_Q8_ATTN_BLAS", true)) {
             try self.q8BlasAttention(&cmd, &b.q, &self.kv_k[L], &self.kv_v[L], &b.attn_out, attn);
         } else if ((self.kv_format == .f32 or self.q4 != null) and is_rocm and self.use_cublas and d.head_dim % 4 == 0 and
@@ -11639,8 +11635,6 @@ pub const ForwardCuda = struct {
         const slot_buf = &self.slots_scratch.?;
         buffer.upload(ctx, pos_buf, std.mem.sliceAsBytes(positions));
         buffer.upload(ctx, slot_buf, std.mem.sliceAsBytes(slots));
-        var max_seq_len: u32 = 1;
-        for (positions) |p| max_seq_len = @max(max_seq_len, p + 1);
 
         // Effort 28 CUDA-graph replay (opt-in): the batched-decode step is sync-free
         // after the launch-collapse, so capture the whole layer chain + tail into a
@@ -11655,7 +11649,7 @@ pub const ForwardCuda = struct {
             (self.moe_graph_capturable and self.moe_shared_batched and self.moe_collapse);
         const use_graph = shim.cuda_graph_supported() != 0 and moe_graph_ok and self.decode_collapse and (self.batch_graph_force orelse self.batch_graph_on);
         if (use_graph) {
-            return try self.decodeBatchGraph(B, db, pos_buf, slot_buf, max_seq_len, &out_norm.gpu_buffer, &lm_head.gpu_buffer, lm_head.info.type_, out);
+            return try self.decodeBatchGraph(B, db, pos_buf, slot_buf, positions, slots, &out_norm.gpu_buffer, &lm_head.gpu_buffer, lm_head.info.type_, out);
         }
 
         // Layer-major: each block reads/writes db.hidden over ALL B rows. The big
@@ -11666,7 +11660,7 @@ pub const ForwardCuda = struct {
         var L: u32 = 0;
         while (L < d.n_layers) : (L += 1) {
             if (self.layer_is_attn[L]) {
-                try self.attentionLayerBatchedDecode(L, B, db, pos_buf, slot_buf, max_seq_len);
+                try self.attentionLayerBatchedDecode(L, B, db, pos_buf, slot_buf, positions, slots);
             } else {
                 try self.ssmLayerBatchedDecode(L, B, db, pos_buf, slot_buf);
             }
@@ -11758,7 +11752,7 @@ pub const ForwardCuda = struct {
     /// Dense OR MoE (MoE gated by the caller on `moe_graph_capturable` — every layer
     /// reads expert ids GPU-side, no host readback — plus `moe_shared_batched` +
     /// `moe_collapse` so the routed+shared path is the no-sync batched form).
-    fn decodeBatchGraph(self: *ForwardCuda, B: u32, db: *DecodeBatch, pos_buf: *const CudaBuffer, slot_buf: *const CudaBuffer, max_seq_len: u32, out_norm: *const CudaBuffer, lm_head: *const CudaBuffer, lm_type: gguf.GGMLType, out: []u32) !void {
+    fn decodeBatchGraph(self: *ForwardCuda, B: u32, db: *DecodeBatch, pos_buf: *const CudaBuffer, slot_buf: *const CudaBuffer, positions: []const u32, slots: []const u32, out_norm: *const CudaBuffer, lm_head: *const CudaBuffer, lm_type: gguf.GGMLType, out: []u32) !void {
         const d = self.d;
         const ctx = self.ctx;
         const f4 = @sizeOf(f32);
@@ -11773,12 +11767,12 @@ pub const ForwardCuda = struct {
         if (shim.cuda_graph_begin(ctx) == 0) return error.GpuExecutionFailed;
         // Layer chain — each batched block rides the async `submit` ring, which under
         // `capturing` records onto the captured stream with no event/sync. The
-        // attention smem is sized at the constant slot_ctx (not data-dependent
-        // max_seq_len) so the captured kernel-node shape is invariant across steps.
+        // attention smem is sized at the constant slot_ctx (not at the longest
+        // row) so the captured kernel-node shape is invariant across steps.
         var L: u32 = 0;
         while (L < d.n_layers) : (L += 1) {
             if (self.layer_is_attn[L]) {
-                try self.attentionLayerBatchedDecode(L, B, db, pos_buf, slot_buf, max_seq_len);
+                try self.attentionLayerBatchedDecode(L, B, db, pos_buf, slot_buf, positions, slots);
             } else {
                 try self.ssmLayerBatchedDecode(L, B, db, pos_buf, slot_buf);
             }
@@ -11946,13 +11940,14 @@ pub const ForwardCuda = struct {
     ///   2. qwen_norm_rope_qkv_seq — fused deinterleave + per-head q/k norm + RoPE
     ///      + slot KV write + gate extract over (n_head+2*n_kv_head, B) at per-seq
     ///      positions[]/slots[] (device buffers)
-    ///   3. naive_attention_batched_seq — per-(head,b) softmax(QK^T)V + sink over
-    ///      each row's slot KV history, seq_len=positions[b]+1
+    ///   3. slotRowsSplitAttention, or without it naive_attention_batched_seq —
+    ///      per-(head,b) softmax(QK^T)V + sink over each row's slot KV history,
+    ///      seq_len=positions[b]+1
     ///   4. sigmoid_mul — sigmoid-z gate over all B rows (token-major [B,q_dim])
     ///   5. batched O projection, accumulate into db.hidden (residual)
     /// Per-(head,b) arithmetic is copied from the per-row kernels → token-identical
     /// to N serial runs (ARGMAX-identical given the GEMM reduction order).
-    fn attentionLayerBatchedDecode(self: *ForwardCuda, L: u32, B: u32, db: *DecodeBatch, pos_buf: *const CudaBuffer, slot_buf: *const CudaBuffer, max_seq_len: u32) !void {
+    fn attentionLayerBatchedDecode(self: *ForwardCuda, L: u32, B: u32, db: *DecodeBatch, pos_buf: *const CudaBuffer, slot_buf: *const CudaBuffer, positions: []const u32, slots: []const u32) !void {
         const d = self.d;
         const ctx = self.ctx;
         const wq = self.layer(L, "attn_q.weight");
@@ -11985,7 +11980,10 @@ pub const ForwardCuda = struct {
         // so the captured kernel-node smem size is invariant as positions grow →
         // the cached exec updates in place instead of re-instantiating each step.
         // The kernel still uses only seq_len entries (mirrors the serial path).
-        if (max_seq_len > 8192) {
+        const max_seq_len = std.mem.max(u32, positions) + 1;
+        if (self.slotRowsSplitAttention(&cmd, L, db, positions, slots)) {
+            // Each row attends as its slot would alone (attentionLayerSlot).
+        } else if (max_seq_len > 8192) {
             cmd.dispatch(&self.pipes.attention_batched_seq_tiled, .{ d.n_head, B, ceilDiv(d.head_dim, 256) }, .{ 256, 1, 1 }, &.{ &db.q, &self.kv_k_slots.?[L], &self.kv_v_slots.?[L], &self.sinks, &db.attn_out, pos_buf, slot_buf }, &attn, @sizeOf(AttnSlotPush), 0);
         } else {
             const attn_smem: u32 = (if (self.capturing) @min(self.slot_ctx, 8192) else max_seq_len) * 4;
@@ -12551,9 +12549,9 @@ pub const ForwardCuda = struct {
         self.attentionFrontendDispatch(&cmd, &wqn.gpu_buffer, &wkn.gpu_buffer, &kk, &vv, pos);
         const seq_len = pos + 1;
         const attn = AttnPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = seq_len, .attn_scale_bits = 0, .sink_offset = L * d.n_head };
-        if (self.long_q8 and self.splitDecodeAttention(&cmd, L, &kk, &vv, seq_len)) {
-            // A long Q8 context's server slot attends as decodeStep does
-            // (attentionDecodeCore), so a request decodes with the CLI's kernels.
+        if (self.splitDecodeAttention(&cmd, L, &kk, &vv, seq_len)) {
+            // A server slot attends as decodeStep does (attentionDecodeCore),
+            // so a request decodes with the CLI's kernels.
         } else if ((self.kv_format == .q8 and !self.long_q8) or seq_len > 8192) {
             cmd.dispatch(&self.pipes.attention_tiled, .{ d.n_head, 1, ceilDiv(d.head_dim, 256) }, .{ 256, 1, 1 }, &.{ &self.q_buf, &kk, &vv, &self.sinks, &self.attn_out_buf }, &attn, @sizeOf(AttnPush), 0);
         } else {
@@ -13123,9 +13121,9 @@ pub const ForwardCuda = struct {
         } else if ((self.kv_format == .q8 and self.q4 == null and !self.long_q8) or seq_len > 8192) {
             cmd.dispatch(&self.pipes.attention_tiled, .{ d.n_head, 1, ceilDiv(d.head_dim, 256) }, .{ 256, 1, 1 }, &.{ &self.q_buf, &self.kv_k[L], &self.kv_v[L], &self.sinks, &self.attn_out_buf }, &attn, @sizeOf(AttnPush), 0);
         } else {
-            // Qwen4 under either cache, and a hybrid's long Q8 context: the
-            // kernel verifyRowsAttention runs, so MTP's verified tokens match
-            // plain greedy decode.
+            // Too few keys to split, in either cache: the kernel
+            // verifyRowsAttention runs, so MTP's verified tokens match plain
+            // greedy decode.
             const attn_smem: u32 = (if (self.capturing) @min(self.max_ctx, 8192) else seq_len) * 4;
             cmd.dispatch(&self.pipes.naive_attention, .{ d.n_head, 1, 1 }, .{ 256, 1, 1 }, &.{ &self.q_buf, &self.kv_k[L], &self.kv_v[L], &self.sinks, &self.attn_out_buf }, &attn, @sizeOf(AttnPush), attn_smem);
         }
@@ -13147,6 +13145,55 @@ pub const ForwardCuda = struct {
         const sp = AttnSplitPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = seq_len, .attn_scale_bits = 0, .sink_offset = L * d.n_head, .chunk = ceilDiv(seq_len, splits), .splits = splits };
         cmd.dispatch(&self.pipes.attention_split, .{ d.n_kv_head, splits, 1 }, .{ 256, 1, 1 }, &.{ &self.q_buf, k, v, &self.attn_split }, &sp, @sizeOf(AttnSplitPush), 0);
         cmd.dispatch(&self.pipes.attention_split_combine, .{ d.n_head, 1, 1 }, .{ 256, 1, 1 }, &.{ &self.attn_split, &self.sinks, &self.attn_out_buf }, &sp, @sizeOf(AttnSplitPush), 0);
+        return true;
+    }
+
+    /// splitDecodeAttention for the rows of a batched slot step
+    /// (attentionLayerBatchedDecode), each on its slot's cache with its own
+    /// split, in launches of up to verify_attn_max_rows rows. Rows with too
+    /// few keys to split take naive_attention, as decode does. False, with
+    /// nothing launched, without split attention or under graph capture.
+    fn slotRowsSplitAttention(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, db: *DecodeBatch, positions: []const u32, slots: []const u32) bool {
+        const d = self.d;
+        if (self.attn_split.size == 0 or self.capturing) return false;
+        const kv_stride = self.kv_format.bytes(self.slot_ctx, d.kv_dim) catch return false;
+        if (kv_stride > std.math.maxInt(u32)) return false;
+        if (self.attn_split_rows.size == 0)
+            self.attn_split_rows = buffer.createBuffer(self.ctx, @as(usize, verify_attn_max_rows) * self.attn_split.size) catch return false;
+        var at: usize = 0;
+        while (at < positions.len) : (at += verify_attn_max_rows) {
+            const end = @min(positions.len, at + verify_attn_max_rows);
+            var split: qwen4_cuda.SlotRows = .{};
+            var naive: qwen4_cuda.SlotRows = .{};
+            var stride: u32 = 0;
+            var most: u32 = 0;
+            for (positions[at..end], slots[at..end], at..) |pos, slot, row| {
+                if (pos + 1 >= attn_split_min_keys) {
+                    split.add(@intCast(row), slot, pos);
+                    stride = @max(stride, attnSplits(pos + 1));
+                } else {
+                    naive.add(@intCast(row), slot, pos);
+                    most = @max(most, pos + 1);
+                }
+            }
+            if (split.n != 0) {
+                const sp = AttnSplitRowsPush{
+                    .a = .{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = 0, .attn_scale_bits = 0, .sink_offset = L * d.n_head, .chunk = 0, .splits = stride, .row_block_keys = attn_split_block_keys, .row_max_splits = attn_max_splits },
+                    .kv_stride = @intCast(kv_stride),
+                    .t = split,
+                };
+                cmd.dispatch(&self.pipes.attention_split_dense_rows, .{ d.n_kv_head, stride, split.n }, .{ 256, 1, 1 }, &.{ &db.q, &self.kv_k_slots.?[L], &self.kv_v_slots.?[L], &self.attn_split_rows }, &sp, @sizeOf(AttnSplitRowsPush), 0);
+                cmd.dispatch(&self.pipes.attention_split_combine_dense_rows, .{ d.n_head, split.n, 1 }, .{ 256, 1, 1 }, &.{ &self.attn_split_rows, &self.sinks, &db.attn_out }, &sp, @sizeOf(AttnSplitRowsPush), 0);
+            }
+            if (naive.n != 0) {
+                const np = AttnRowsPush{
+                    .a = .{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = 0, .attn_scale_bits = 0, .sink_offset = L * d.n_head },
+                    .kv_stride = @intCast(kv_stride),
+                    .t = naive,
+                };
+                cmd.dispatch(&self.pipes.naive_attention_rows, .{ d.n_head, naive.n, 1 }, .{ 256, 1, 1 }, &.{ &db.q, &self.kv_k_slots.?[L], &self.kv_v_slots.?[L], &self.sinks, &db.attn_out }, &np, @sizeOf(AttnRowsPush), most * 4);
+            }
+        }
         return true;
     }
 
@@ -14642,7 +14689,7 @@ pub const ForwardCuda = struct {
     /// true, the caller's sigmoid_mul is done.
     fn verifyRowsAttention(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, T: u32, b: *BatchScratch, base: u32, qsa: bool, gate: ?*const CudaBuffer) !bool {
         const d = self.d;
-        if (!is_rocm or (self.q4 == null and !self.long_q8) or !self.capture_spec_state or T > verify_attn_max_rows) return false;
+        if (!is_rocm or (self.q4 == null and !self.long_q8 and self.attn_split.size == 0) or !self.capture_spec_state or T > verify_attn_max_rows) return false;
         if (self.capturing or !envFlag("ZINC_VERIFY_ROW_ATTN", true)) return false;
         const split = self.attn_split.size != 0;
         // Without split attention, decode's QSA kernel has no row form.
@@ -14655,7 +14702,7 @@ pub const ForwardCuda = struct {
             return true;
         }
         // `qsa` comes from Qwen4's qsaDispatch and is false whenever q4 is
-        // null, so a hybrid's long Q8 verify never reaches this unwrap.
+        // null, so a hybrid's verify never reaches this unwrap.
         const sel: ?*const qwen4_cuda.Qsa = if (qsa) &self.q4.?.qsa.? else null;
         const sparse: ?launch_sizes.VerifySparse = if (sel) |s| .{ .first = s.firstSparse(), .max_keys = s.maxKeys() } else null;
         const plan = launch_sizes.verifyRowPlan(base, T, sparse) orelse return false;

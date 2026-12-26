@@ -504,11 +504,19 @@ pub fn readsQ8(arch: @import("../model/config.zig").Architecture, device_bytes: 
 /// ForwardGemma decides it without a plan. Qwen4 takes Q8 at any context on a
 /// card below `qwen4_full_card_bytes`, where F32 would push more experts off it,
 /// and Muse Glimmer past `muse_small_card_f32_context` on a 16 GB card, else F32.
-pub fn resolveFormat(config: ModelConfig, weights: u64, context: u32, kv_raw: ?[]const u8, auto_q8: bool, device_bytes: u64) !kv_storage.Format {
+/// A Qwen 3.5-3.8 hybrid takes Q8 at a shorter context too where one
+/// sequence's plan with the F32 cache leaves less than `fit_headroom_bytes` of
+/// the card (`host_embeddings` as in `estimate`): that cache starts, but leaves
+/// a prompt no memory to be read in batches.
+pub fn resolveFormat(config: ModelConfig, weights: u64, context: u32, kv_raw: ?[]const u8, auto_q8: bool, host_embeddings: bool, device_bytes: u64) !kv_storage.Format {
     const format = try kv_storage.Format.resolve(kv_raw, auto_q8, context);
     if (kv_raw == null and config.architecture == .muse_glimmer)
         return if (auto_q8 and readsQ8(.muse_glimmer, device_bytes) and context > muse_small_card_f32_context) .q8 else .f32;
     if (kv_raw == null and auto_q8 and config.architecture == .qwen4 and device_bytes < qwen4_full_card_bytes) return .q8;
+    if (kv_raw == null and auto_q8 and format == .f32 and kv_storage.isHybrid(config.architecture)) {
+        const planned = try estimate(config, weights, context, 1, .f32, host_embeddings);
+        return if (planned.estimated_total_bytes +| fit_headroom_bytes <= device_bytes) .f32 else .q8;
+    }
     if (format != .q8 or kv_raw != null or !gemmaLayout(config)) return format;
     return if (gemmaKeepsF32(weights, try gemmaKvBytes(config, context, .f32, false), device_bytes)) .f32 else .q8;
 }
@@ -530,7 +538,7 @@ pub fn fitContext(config: ModelConfig, weights: u64, ceiling: u32, slots: u32, h
     if (!scratchModelled(config) or ceiling < fit_granule) return null;
     var context = ceiling;
     while (context >= fit_granule) {
-        const format = try resolveFormat(config, weights, context, kv_raw, auto_q8, device_bytes);
+        const format = try resolveFormat(config, weights, context, kv_raw, auto_q8, host_embeddings, device_bytes);
         const planned = try estimate(config, weights, context, slots, format, host_embeddings);
         if (planned.estimated_total_bytes <= device_bytes -| fit_headroom_bytes)
             return .{ .context = context, .format = format, .estimate = planned };
@@ -625,7 +633,7 @@ pub const qwen4_fit_headroom_bytes: u64 = 256 * 1024 * 1024;
 pub fn fitQwen4Context(config: ModelConfig, ceiling: u32, kv_raw: ?[]const u8, free_bytes: u64, device_bytes: u64) !?u32 {
     var context = ceiling;
     while (context >= fit_granule) {
-        const format = try resolveFormat(config, 0, context, kv_raw, true, device_bytes);
+        const format = try resolveFormat(config, 0, context, kv_raw, true, false, device_bytes);
         const kv_bytes = (try estimate(config, 0, context, 1, format, false)).kv_bytes;
         const need = kv_bytes +| qwen4_qsa_token_bytes * context +| qwen4_runtime_bytes +| qwen4_fit_headroom_bytes;
         if (need <= free_bytes) return context;
@@ -715,11 +723,11 @@ test "Muse Glimmer 1.5 takes the 16 GB placement and not a 32 GB card's" {
     try std.testing.expect(RocmWeightPlacement.choose(config, 15_686_273_440, 17_095_983_104, true).host_embeddings);
     try std.testing.expect(!RocmWeightPlacement.choose(config, 15_686_273_440, 34_208_743_424, true).host_embeddings);
     // Only there does it take Q8 K/V, and only past 32,768 positions.
-    try std.testing.expectEqual(kv_storage.Format.f32, try resolveFormat(config, 0, 32768, null, true, 17_095_983_104));
-    try std.testing.expectEqual(kv_storage.Format.q8, try resolveFormat(config, 0, 36864, null, true, 17_095_983_104));
-    try std.testing.expectEqual(kv_storage.Format.f32, try resolveFormat(config, 0, 36864, "f32", true, 17_095_983_104));
-    try std.testing.expectEqual(kv_storage.Format.f32, try resolveFormat(config, 0, 131072, null, true, 34_208_743_424));
-    try std.testing.expectEqual(kv_storage.Format.f32, try resolveFormat(config, 0, 131072, null, false, 17_095_983_104));
+    try std.testing.expectEqual(kv_storage.Format.f32, try resolveFormat(config, 0, 32768, null, true, false, 17_095_983_104));
+    try std.testing.expectEqual(kv_storage.Format.q8, try resolveFormat(config, 0, 36864, null, true, false, 17_095_983_104));
+    try std.testing.expectEqual(kv_storage.Format.f32, try resolveFormat(config, 0, 36864, "f32", true, false, 17_095_983_104));
+    try std.testing.expectEqual(kv_storage.Format.f32, try resolveFormat(config, 0, 131072, null, true, false, 34_208_743_424));
+    try std.testing.expectEqual(kv_storage.Format.f32, try resolveFormat(config, 0, 131072, null, false, false, 17_095_983_104));
     try std.testing.expect(readsQ8(.muse_glimmer, 17_095_983_104) and !readsQ8(.muse_glimmer, 34_208_743_424));
     try std.testing.expect(!readsQ8(.muse_glimmer, 0));
     // 13 of its 52 layers keep the whole context, the others 2,048 rows.
@@ -755,9 +763,9 @@ test "Qwen4 moves only the expert layers a 16 GB card cannot hold" {
     try std.testing.expect(!(RocmWeightPlacement{}).tableOnHost("output.weight"));
     var config = std.mem.zeroes(ModelConfig);
     config.architecture = .qwen4;
-    try std.testing.expectEqual(kv_storage.Format.q8, try resolveFormat(config, weights, 65536, null, true, 17_095_983_104));
-    try std.testing.expectEqual(kv_storage.Format.f32, try resolveFormat(config, weights, 65536, "f32", true, 17_095_983_104));
-    try std.testing.expectEqual(kv_storage.Format.f32, try resolveFormat(config, weights, 65536, null, true, 34_208_743_424));
+    try std.testing.expectEqual(kv_storage.Format.q8, try resolveFormat(config, weights, 65536, null, true, false, 17_095_983_104));
+    try std.testing.expectEqual(kv_storage.Format.f32, try resolveFormat(config, weights, 65536, "f32", true, false, 17_095_983_104));
+    try std.testing.expectEqual(kv_storage.Format.f32, try resolveFormat(config, weights, 65536, null, true, false, 34_208_743_424));
 }
 
 test "native memory includes context, additive serving slots and Q8 scales" {
@@ -793,7 +801,7 @@ test "native memory includes context, additive serving slots and Q8 scales" {
 
 /// GGUF dimensions of the managed Qwen 3.5 9B (`nextn` 0) and Qwen 3.6/3.8
 /// 27B (3.8: one NextN block), for the fit tests below.
-fn testHybrid(comptime size: enum { b9, b27 }, nextn: u32) ModelConfig {
+pub fn testHybrid(comptime size: enum { b9, b27 }, nextn: u32) ModelConfig {
     var c = std.mem.zeroes(ModelConfig);
     c.architecture = .qwen35;
     c.n_nextn_layers = nextn;
@@ -970,12 +978,38 @@ test "a 16 GB card fits the 9B's 262,144 tokens with Q8 and not the 27B's 4,096"
     try std.testing.expectEqual(@as(?Fit, null), try fitContext(testHybrid(.b27, 1), 15_000_000_000, 262144, 1, true, null, true, rdna4_16gb_bytes));
 }
 
+test "a hybrid takes Q8 at a shorter context where the F32 cache leaves no headroom" {
+    const nine = testHybrid(.b9, 0);
+    const q38 = testHybrid(.b27, 1);
+    const Case = struct { config: ModelConfig, weights: u64, context: u32, small: bool, card: u64, format: kv_storage.Format };
+    for ([_]Case{
+        // The most F32 tokens each card plans beside the weights, and the next step.
+        .{ .config = nine, .weights = 5_680_522_464, .context = 110592, .small = false, .card = rdna4_16gb_bytes, .format = .f32 },
+        .{ .config = nine, .weights = 5_680_522_464, .context = 114688, .small = false, .card = rdna4_16gb_bytes, .format = .q8 },
+        .{ .config = nine, .weights = 5_680_522_464, .context = 131072, .small = false, .card = r9700_bytes, .format = .f32 },
+        .{ .config = q38, .weights = 17_106_775_008, .context = 77824, .small = false, .card = r9700_bytes, .format = .f32 },
+        .{ .config = q38, .weights = 17_106_775_008, .context = 81920, .small = false, .card = r9700_bytes, .format = .q8 },
+        // The 27B fills a 16 GB card with its embeddings in system memory.
+        .{ .config = q38, .weights = 16_090_000_000, .context = 2048, .small = true, .card = rdna4_16gb_bytes, .format = .q8 },
+    }) |c| {
+        try std.testing.expectEqual(c.format, try resolveFormat(c.config, c.weights, c.context, null, true, c.small, c.card));
+        // Asked-for formats and request slots (no `auto_q8`) stay as they are.
+        try std.testing.expectEqual(kv_storage.Format.f32, try resolveFormat(c.config, c.weights, c.context, "f32", true, c.small, c.card));
+        try std.testing.expectEqual(kv_storage.Format.f32, try resolveFormat(c.config, c.weights, c.context, null, false, c.small, c.card));
+    }
+    // So a long context fits where F32 would stop: the 27B on a 24 GB card.
+    const card24 = 24 * 1024 * 1024 * 1024 - 32 * 1024 * 1024;
+    const fit = (try fitContext(q38, 17_106_775_008, 262144, 1, false, null, true, card24)).?;
+    try std.testing.expectEqual(kv_storage.Format.q8, fit.format);
+    try std.testing.expect(fit.context > 2 * (try fitContext(q38, 17_106_775_008, 262144, 1, false, "f32", true, card24)).?.context);
+}
+
 test "context fitting tries the ceiling, then 4,096-token steps, and skips unmodelled forwards" {
     const nine = testHybrid(.b9, 0);
     // A ceiling between steps is tried as is when it fits.
     try std.testing.expectEqual(@as(u32, 200000), (try fitContext(nine, 5_680_522_464, 200000, 1, false, null, true, rdna4_16gb_bytes)).?.context);
     // When it does not, the next context is the step below it.
-    const tight = (try fitContext(nine, 5_680_522_464, 130000, 1, false, null, true, rdna4_16gb_bytes)).?;
+    const tight = (try fitContext(nine, 5_680_522_464, 130000, 1, false, "f32", true, rdna4_16gb_bytes)).?;
     try std.testing.expectEqual(@as(u32, 110592), tight.context);
     try std.testing.expectEqual(@as(u32, 0), tight.context % fit_granule);
     try std.testing.expectEqual(@as(?Fit, null), try fitContext(nine, 5_680_522_464, 2048, 1, false, null, true, r9700_bytes));
