@@ -217,10 +217,13 @@ static void panel(CudaCmd *cmd, const Device *d, unsigned first) {
         return;
     }
     CudaBuf *a[] = {d->q, d->keys, d->values, d->tiles, d->step};
-    if (far) cuda_dispatch(cmd, g_tiles_far, (uint32_t[3]){KV, (rows + 7) / 8, far}, block, a, 5, &p, sizeof p, 0);
+    for (; p.first_tile < far; p.first_tile += 64) {
+        const unsigned part = far - p.first_tile < 64 ? far - p.first_tile : 64;
+        (p.first_tile ? rocm_dispatch_unordered : cuda_dispatch)(cmd, g_tiles_far, (uint32_t[3]){KV, (rows + 7) / 8, part}, block, a, 5, &p, sizeof p, 0);
+    }
     p.first_tile = far;
     CudaBuf *b[] = {d->q, d->rel, d->bias, d->keys, d->values, d->tiles, d->step};
-    cuda_dispatch(cmd, g_tiles_near, (uint32_t[3]){KV, (rows + 7) / 8, tiles - far}, block, b, 7, &p, sizeof p, 0);
+    (far ? rocm_dispatch_unordered : cuda_dispatch)(cmd, g_tiles_near, (uint32_t[3]){KV, (rows + 7) / 8, tiles - far}, block, b, 7, &p, sizeof p, 0);
     CudaBuf *m[] = {d->tiles, d->sink, d->gate, d->out};
     cuda_dispatch(cmd, tiles > 32 ? g_merge_long : g_merge, (uint32_t[3]){HEADS, rows, 1}, block, m, 4, &p, sizeof p, 0);
 }
@@ -296,13 +299,14 @@ static int check(unsigned position, unsigned rows, int sliding, int timed) {
         best[3] = fmin(best[3], (seconds() - t) / times);
     }
 
-    // The reference is slow: a sample of the rows, the last one included.
-    const unsigned step = position > 20000 ? 201 : rows > 200 ? 37 : 5;
+    // The reference is slow: all results of up to 100 rows, else a sample of
+    // rows and heads, the last row included.
+    const unsigned step = position > 20000 ? 201 : rows > 200 ? 37 : 1, heads = step == 1 ? 1 : 5;
     Error e[2];
     memset(e, 0, sizeof e);
     for (unsigned at = 0; at < rows + step; at += step) {
         const unsigned r = at < rows ? at : rows - 1;
-        for (unsigned h = r % 5; h < HEADS; h += 5) {
+        for (unsigned h = r % heads; h < HEADS; h += heads) {
             double want[DIM];
             reference(&v, r, h, want);
             for (int i = 0; i < 2; i++) add(&e[i], want, got[i] + ((size_t)r * HEADS + h) * DIM);

@@ -302,7 +302,8 @@ extern "C" __global__ void inkling_q4_0_q8(
     if ((threadIdx.x & 15) == 0) y[size_t(route) * p.rows + row] = sum;
 }
 
-struct MatrixTile { unsigned rows, cols, count, routes, per_route, blocked; };
+// `first_tile` is where a launch starts (inkling_q4_0_panel).
+struct MatrixTile { unsigned rows, cols, count, routes, per_route, blocked, first_tile; };
 
 // Map four draft rows to one weight row. Sparse rows are grouped by expert;
 // padding is skipped so weights and their scales are loaded just once.
@@ -719,7 +720,7 @@ extern "C" __global__ __launch_bounds__(512) void inkling_q4_0_panel(
     constexpr unsigned missing = 0xffffffffu;
     __shared__ __attribute__((aligned(16))) int4 x[4][panel_step][32];
     __shared__ PanelInput in[4][panel_step][16];
-    const unsigned expert = p.routes ? groups[blockIdx.y] : 0;
+    const unsigned tile = p.first_tile + blockIdx.y, expert = p.routes ? groups[tile] : 0;
     if (expert == missing) return;
     const unsigned lane = threadIdx.x & 31, wave = threadIdx.x / 32;
     unsigned active = 0, routes[4];
@@ -732,13 +733,13 @@ extern "C" __global__ __launch_bounds__(512) void inkling_q4_0_panel(
     unsigned token;
     #pragma unroll
     for (unsigned f = 0; f < 4; ++f) {
-        const unsigned first = blockIdx.y * 64 + f * 16;
+        const unsigned first = tile * 64 + f * 16;
         active += (p.routes ? order[first] != missing : first < p.count) ? 1 : 0;
         routes[f] = route_of(first + (lane & 15), token);
         valid[f] = routes[f] != missing;
     }
     // The column whose activations this lane fetches.
-    const unsigned mine = route_of(blockIdx.y * 64 + (wave & 15) * 4 + lane / 8, token);
+    const unsigned mine = route_of(tile * 64 + (wave & 15) * 4 + lane / 8, token);
     const bool filled = mine != missing;
     const Q8Block* const source = activations + size_t(filled ? (p.per_route ? mine : token) : 0) * (p.cols / 32);
     weights += size_t(expert) * p.rows * (p.cols / 32) * 18;
@@ -1084,42 +1085,73 @@ extern "C" __global__ void inkling_conv(
     }
 }
 
+// inkling_conv for a prompt chunk and four taps. A block takes 64 channels, which
+// are one line of memory a row, and up to conv_rows rows. Each thread walks down
+// its channel with the last inputs in registers, so that a row is read once. The
+// sums are inkling_conv's, in the same order.
+constexpr unsigned conv_rows = 64;
+
+template<bool Dynamic, bool Residual>
+__device__ __forceinline__ void convolve_rows(
+        const float* raw, const float* kernel, const float* dynamic_taps, const float* residual, float* output,
+        float (&before)[3], int first, int end, unsigned position, unsigned dynamic_stride, Convolution p) {
+    constexpr int step = 16;
+    #pragma unroll 1
+    for (int t = first; t < end; t += step) {
+        float x[3 + step], rest[step];
+        float4 taps[step];
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) x[i] = before[i];
+        #pragma unroll
+        for (int i = 0; i < step; ++i) {
+            // Past the last row the last one stands in, and nothing is stored.
+            const size_t row = size_t(min(t + i, end - 1));
+            x[3 + i] = raw[row * p.channels];
+            if constexpr (Residual) rest[i] = residual[row * p.channels];
+            if constexpr (Dynamic) taps[i] = *reinterpret_cast<const float4*>(dynamic_taps + row * dynamic_stride);
+        }
+        #pragma unroll
+        for (int i = 0; i < step; ++i) {
+            const float4 d = Dynamic ? taps[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float out = fmaf(x[3 + i], kernel[3] + d.x, x[3 + i]);
+            const float one = fmaf(x[2 + i], kernel[2] + d.y, out);
+            out = position + t + i >= 1 ? one : out;
+            const float two = fmaf(x[1 + i], kernel[1] + d.z, out);
+            out = position + t + i >= 2 ? two : out;
+            const float three = fmaf(x[i], kernel[0] + d.w, out);
+            out = position + t + i >= 3 ? three : out;
+            if (t + i < end) output[size_t(t + i) * p.channels] = fmaf(out, p.scale, Residual ? rest[i] : 0.0f);
+        }
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) before[i] = x[step + i];
+    }
+}
+
 extern "C" __global__ void inkling_conv_prefill(
         const float* raw, const float* taps, const float* dynamic_taps, float* history,
         const float* residual, float* output, const unsigned* step, float*, Convolution p) {
-    // The host launches full groups of eight channels. Eight workers per
-    // channel can read the same input and previous history independently.
-    constexpr unsigned channels_per_group = 8;
-    constexpr unsigned workers = 64 / channels_per_group;
-    const unsigned c = blockIdx.x * channels_per_group + threadIdx.x % channels_per_group;
-    const unsigned worker = threadIdx.x / channels_per_group;
-    history += (size_t(p.history_offset) + c) * (p.taps - 1);
-    const unsigned dynamic_stride = p.dynamic_head_dim ? (p.channels / p.dynamic_head_dim) * p.taps : 0;
-    const unsigned dynamic_channel = p.dynamic_head_dim ? (c / p.dynamic_head_dim) * p.taps : 0;
-    const float* kernel = taps + c * p.taps;
+    const unsigned c = blockIdx.x * 64 + threadIdx.x;
+    const int first = int(blockIdx.y * conv_rows), end = min(first + int(conv_rows), int(p.count));
+    history += (size_t(p.history_offset) + c) * 3;
+    const unsigned dynamic_stride = p.dynamic_head_dim ? p.channels / p.dynamic_head_dim * 4 : 0;
+    if (p.dynamic_head_dim) dynamic_taps += c / p.dynamic_head_dim * 4;
+    raw += c;
+    residual += c;
+    output += c;
+    float kernel[4], before[3];
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i) kernel[i] = taps[size_t(c) * 4 + i];
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) before[i] = first ? raw[size_t(first - 3 + i) * p.channels] : history[i];
+    // The history is read: a chunk of at least 32 rows leaves only its own there.
+    if (first == 0) {
+        #pragma unroll
+        for (unsigned i = 0; i < 3; ++i) history[i] = raw[size_t(p.count - 3 + i) * p.channels];
+    }
     const unsigned position = step[0];
-    for (int t = int(worker); t < int(p.count); t += workers) {
-        const size_t idx = size_t(t) * p.channels + c;
-        float out = raw[idx];
-        for (unsigned lag = 0; lag < p.taps && lag <= position + t; ++lag) {
-            const int src = t - int(lag);
-            const float x = src >= 0 ? raw[size_t(src) * p.channels + c] : history[int(p.taps - 1) + src];
-            const float tap = kernel[p.taps - 1 - lag] +
-                (dynamic_stride ? dynamic_taps[size_t(t) * dynamic_stride + dynamic_channel + lag] : 0.0f);
-            out = fmaf(x, tap, out);
-        }
-        output[idx] = out * p.scale + (p.residual ? residual[idx] : 0.0f);
-    }
-
-    // Finish every history read before one worker per channel rolls it forward.
-    __syncthreads();
-    if (worker != 0) return;
-    for (unsigned i = 0; i + 1 < p.taps; ++i) {
-        const int src = int(p.count + i) - int(p.taps - 1);
-        if (src >= 0) history[i] = raw[size_t(src) * p.channels + c];
-        else if (int(position) + src >= 0) history[i] = history[p.count + i];
-        else history[i] = 0.0f;
-    }
+    if (dynamic_stride) convolve_rows<true, false>(raw, kernel, dynamic_taps, residual, output, before, first, end, position, dynamic_stride, p);
+    else if (p.residual) convolve_rows<false, true>(raw, kernel, dynamic_taps, residual, output, before, first, end, position, 0, p);
+    else convolve_rows<false, false>(raw, kernel, dynamic_taps, residual, output, before, first, end, position, 0, p);
 }
 
 struct RestoreConv { unsigned channels, history_rows, offset, committed; };
@@ -1566,11 +1598,12 @@ __device__ __forceinline__ void add_pair_same(float& low, float& high, float x0,
 extern "C" __global__ __launch_bounds__(64) void inkling_attention_far(
         const float* q, const __half* keys, const __half* values, float* partial, const unsigned* step, Attention p) {
     #pragma clang fp contract(off)
+    const unsigned tile = p.first_tile + blockIdx.z;
     // A recorded graph has room for later positions' tiles.
-    if (p.split && blockIdx.z >= p.far_tiles(step)) return;
+    if (p.split && tile >= p.far_tiles(step)) return;
     const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32;
     const unsigned top = blockIdx.y * far_rows, count = min(far_rows, p.rows - top) * far_heads;
-    const size_t at = size_t(blockIdx.z) * attention_tile * kv_width + blockIdx.x * lane_head;
+    const size_t at = size_t(tile) * attention_tile * kv_width + blockIdx.x * lane_head;
     keys += at;
     values += at;
     // Query s: row top + s / 3 of the panel, head 3 * blockIdx.x + s % 3.
@@ -1649,7 +1682,7 @@ extern "C" __global__ __launch_bounds__(64) void inkling_attention_far(
         #pragma unroll
         for (unsigned u = 0; u < 4; ++u) score[lane + 32 * u] = e[u] = expf(e[u] - highest);
         const float low = zinc_warp_reduce_sum_full(e[0] + e[2]), high = zinc_warp_reduce_sum_full(e[1] + e[3]);
-        if (lane == 0) *reinterpret_cast<float2*>(partial + (place(s) * p.tiles + blockIdx.z) * (lane_head + 2) + lane_head) = make_float2(highest, low + high);
+        if (lane == 0) *reinterpret_cast<float2*>(partial + (place(s) * p.tiles + tile) * (lane_head + 2) + lane_head) = make_float2(highest, low + high);
     }
     __syncthreads();
     // Four queries at a time, four keys a step, with the weights of the next
@@ -1681,7 +1714,7 @@ extern "C" __global__ __launch_bounds__(64) void inkling_attention_far(
         }
         #pragma unroll
         for (unsigned u = 0; u < 4; ++u) {
-            if (first + u < count) *reinterpret_cast<float2*>(partial + (place(first + u) * p.tiles + blockIdx.z) * (lane_head + 2) + channel) = make_float2(low[u], high[u]);
+            if (first + u < count) *reinterpret_cast<float2*>(partial + (place(first + u) * p.tiles + tile) * (lane_head + 2) + channel) = make_float2(low[u], high[u]);
         }
     }
 }

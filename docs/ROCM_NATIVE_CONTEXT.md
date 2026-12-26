@@ -349,7 +349,7 @@ server still had from the one before, so it read 250,539. The server held
 24.7 GiB after loading and as much after that prompt.
 
 Every global visit reads all keys before a token, so the rates fall with length.
-Builds after 0.5.1 are faster through three changes, all with the same logits to
+Builds after 0.5.1 are faster through four changes, all with the same logits to
 the last bit:
 
 - Prompts come in chunks of 1,024 tokens instead of 64.
@@ -360,8 +360,12 @@ the last bit:
 - The 4-bit matrix products, most of them the experts', fetch the inputs of 64
   tokens once for 256 rows of weights, where every 16 rows used to fetch them:
   `inkling_q4_0_panel`. `ZINC_INKLING_Q4_PANELS=0` goes back.
+- Launches that need nothing from each other run side by side, and the longest two
+  go out in parts: a launch that takes more than 1 ms to hand out is interrupted
+  by the driver, and the card then idles for a quarter of a millisecond. A
+  convolution takes 64 tokens at a time: `inkling_conv_prefill`.
 
-`tools/validate_rocm_inkling_attention.c` and `tools/validate_rocm_inkling_q4.c`
+`tools/validate_rocm_inkling_attention.c` and `tools/validate_rocm_inkling_prompt.c`
 compare the new kernels with the earlier ones word for word.
 
 `ZINC_INKLING_WHOLE_CHUNKS=1` reads prompts 1.5 to 3 times as fast again. A
