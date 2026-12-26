@@ -114,7 +114,7 @@ terminal prompts. [Long-context measurements of November](/blog/2026-11-26-inkli
 
 The next turn of a conversation reads only what is new, from the last multiple of
 1,024 tokens on, also when other requests came in between: the second turn of a
-33,000-token conversation starts after 0.8 seconds on an R9700 instead of 19.
+33,000-token conversation starts after 0.7 seconds on an R9700 instead of 15.
 [How that works](ROCM_AGENT_CONTEXT.md#reuse-repeated-prompt-prefixes).
 
 ### Prompt chunk size on ROCm

@@ -25,6 +25,9 @@ const Weight = *const loader.LoadedTensor;
 const Layout = inkling.Layout;
 const empty_buffer = Buffer{ .handle = null, .size = 0 };
 const threads = 64;
+/// inkling_q4_0_panel's block: 16 waves with 16 weight rows each.
+const panel_threads = 512;
+const panel_rows = 256;
 const conv_prefill_channels = 8;
 const mini_width = 2304;
 const q8_block_bytes = 36;
@@ -75,6 +78,7 @@ const Kernel = enum {
     inkling_q4_0_q8_shared4,
     inkling_q4_0_wmma,
     inkling_q4_0_wmma4,
+    inkling_q4_0_panel,
     build_expert_order_padded,
     build_expert_order_padded_4,
     build_expert_order_padded_16,
@@ -602,6 +606,10 @@ pub const ForwardInkling = struct {
     /// same bits, each weight block read once for up to 64 rows. 0 never.
     wide_dense_rows: u32,
     wide_expert_rows: u32,
+    /// Test switch: without it, the 64-column tiles go through
+    /// inkling_q4_0_wmma4, whose waves each fetch a tile's activations;
+    /// inkling_q4_0_panel fetches them once for 256 rows. The same bits.
+    q4_panels: bool,
     /// ZINC_INKLING_ATTN_LANES=0 gives prompt attention 16 lanes per key
     /// (inkling_attention) in place of one (inkling_attention_lanes), which
     /// writes the same bits with fewer instructions.
@@ -726,6 +734,7 @@ pub const ForwardInkling = struct {
             .use_graphs = use_graphs,
             .wide_dense_rows = rowsSetting("ZINC_INKLING_WIDE_DENSE", default_wide_dense_rows),
             .wide_expert_rows = rowsSetting("ZINC_INKLING_WIDE_EXPERTS", default_wide_expert_rows),
+            .q4_panels = tuningEnabled("ZINC_INKLING_Q4_PANELS"),
             .attention_lanes = tuningEnabled("ZINC_INKLING_ATTN_LANES"),
             .attention_shared = tuningEnabled("ZINC_INKLING_ATTN_SHARED"),
             .situ_q8 = !std.mem.eql(u8, host_io.getenv("ZINC_INKLING_SITU_Q8") orelse "1", "0"),
@@ -917,6 +926,10 @@ pub const ForwardInkling = struct {
         // turn: they stay behind the checkpoint.
         const checkpoint = if (self.keeps_prompts) (ids.len -| 64) / batch * batch else 0;
         if (kept > 0 and checkpoint <= kept and self.checkpoint == null) self.keepState(ids[0..kept]);
+        // Take all the rows it will write from the prompts set aside now, not
+        // chunk by chunk (executeInput finds nothing left to copy).
+        if (kept == 0) self.setAsidePrompt();
+        self.claimRows(@intCast(ids.len));
         // Prompts of one application begin alike, with its instructions and
         // tools. Where this one parts from one set aside, the next may too.
         const shared: usize = if (self.prompts) |*store| store.commonPrefix(ids) / batch * batch else 0;
@@ -1481,9 +1494,13 @@ pub const ForwardInkling = struct {
         } else {
             const columns: u32 = if (self.wideTiles(count, p.routes)) 64 else 16;
             const tiles = if (p.routes == 0) groups(count, columns) else expertGroups(count, p.routes, self.d.experts, columns);
-            self.dispatch(cmd, if (columns == 64) .inkling_q4_0_wmma4 else .inkling_q4_0_wmma, .{ groups(p.rows, 32), tiles, 1 }, &.{
-                &w.gpu_buffer, &s.q8, &s.expert_order, &s.expert_groups, y,
-            }, MatrixTile{ .rows = p.rows, .cols = p.cols, .count = count, .routes = p.routes, .per_route = p.per_route, .blocked = p.blocked });
+            const params = MatrixTile{ .rows = p.rows, .cols = p.cols, .count = count, .routes = p.routes, .per_route = p.per_route, .blocked = p.blocked };
+            const bindings = [_]*const Buffer{ &w.gpu_buffer, &s.q8, &s.expert_order, &s.expert_groups, y };
+            if (columns == 64 and self.q4_panels and p.rows % 16 == 0 and p.cols % 128 == 0) {
+                cmd.dispatch(&self.pipes[@backingInt(Kernel.inkling_q4_0_panel)], .{ groups(p.rows, panel_rows), tiles, 1 }, .{ panel_threads, 1, 1 }, &bindings, &params, @sizeOf(MatrixTile), 0);
+                return;
+            }
+            self.dispatch(cmd, if (columns == 64) .inkling_q4_0_wmma4 else .inkling_q4_0_wmma, .{ groups(p.rows, 32), tiles, 1 }, &bindings, params);
         }
     }
 

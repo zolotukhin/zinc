@@ -165,9 +165,9 @@ Qwen 3.8 27B with its NextN block and Inkling 2 Mini, each at its default of
 | Qwen: a turn of 9,684 tokens     | a title request                       |          7.6 s | 1.3 s |
 | Qwen: a turn of 25,252 tokens    | a title request                       |         21.1 s | 0.7 s |
 | Qwen: a turn of 10,039 tokens    | another conversation of 25,252 tokens |          8.0 s | 1.6 s |
-| Inkling: a turn of 11,104 tokens | a title request                       |          5.4 s | 0.5 s |
-| Inkling: a turn of 32,765 tokens | a title request                       |         19.0 s | 0.8 s |
-| Inkling: a turn of 11,125 tokens | another conversation of 32,765 tokens |          5.4 s | 0.5 s |
+| Inkling: a turn of 11,104 tokens | a title request                       |          4.2 s | 0.4 s |
+| Inkling: a turn of 32,765 tokens | a title request                       |         15.3 s | 0.7 s |
+| Inkling: a turn of 11,125 tokens | another conversation of 32,765 tokens |          4.2 s | 0.4 s |
 
 A turn reads again what follows the last boundary: up to 4,096 tokens for Qwen
 3.8, and for Inkling its last reply and the end of the prompt before it. With its
