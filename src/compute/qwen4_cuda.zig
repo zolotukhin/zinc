@@ -517,9 +517,13 @@ pub const Qsa = struct {
     /// the most workgroups a row is split over.
     const split_slice_blocks: u32 = 2048;
     const split_max_slices: u32 = 32;
-    /// Default `far_slots`: 72 MiB for Qwen4's 4,608-byte blocks.
-    const default_far_slots: u32 = 16384;
-    /// An entry's upper 16 bits hold a slot plus one.
+    /// Most `far_slots`, and how many there are unless fewer blocks lie past
+    /// the split: an entry's upper 16 bits hold a slot plus one. They take
+    /// 288 MiB for Qwen4's 4,608-byte blocks. Far into a long prompt one layer
+    /// of a chunk attends to up to 67,000 blocks past 262,144 tokens, and those
+    /// without a slot cross the bus once for every tile that lists them: on the
+    /// R9700 an 863,706-token prompt took 105.4 s with this many slots, 116.6
+    /// with 32,768 and 133.5 with 16,384.
     const max_far_slots: u32 = 65535;
 
     /// Workgroups to split the selection of `rows` list rows over, the last
@@ -1144,7 +1148,7 @@ pub const State = struct {
         qsa.far_first = device_tokens / qsa.kpool;
         // qwen4_qsa_far_copy moves blocks of four keys of two 256-wide heads.
         if (!sparseAttentionFits(qsa) or !qsa.direct or qsa.far_first >= qsa.max_blocks or qsa.kpool != 4 or qsa.kv_dim != 512) return;
-        const wanted = if (host_io.getenv("ZINC_QSA_FAR_SLOTS")) |v| std.fmt.parseInt(u32, v, 10) catch Qsa.default_far_slots else Qsa.default_far_slots;
+        const wanted = if (host_io.getenv("ZINC_QSA_FAR_SLOTS")) |v| std.fmt.parseInt(u32, v, 10) catch Qsa.max_far_slots else Qsa.max_far_slots;
         const slots = @min(wanted, Qsa.max_far_slots, qsa.max_blocks - qsa.far_first);
         if (slots == 0) return;
         const block_bytes = try kv_storage.Format.q8.bytes(qsa.kpool, qsa.kv_dim);

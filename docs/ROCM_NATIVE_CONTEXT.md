@@ -589,36 +589,28 @@ copies of the weights that prompts use need the room: with 393,216 tokens on the
 card, a 1,048,576-token server had space for 2,235 MiB of them, with 262,144 for
 all.
 
-- Each K and V buffer is one address range. Its system part is mapped 65,536
-  tokens (792 MiB) at a time, when a conversation gets that long, and stays
-  mapped until the server stops. The whole window takes 9.3 GiB. A shorter
-  conversation takes none.
+- Each K and V buffer is one address range, with card memory behind its first
+  part. System memory goes behind the rest 16,384 tokens (198 MiB) at a time
+  when a conversation gets that long, and back to the system when a shorter one
+  follows. The whole window takes 9.3 GiB.
 - Loading fails with an explanation when the system part would leave less than
   4 GiB of the memory available at that moment. When memory runs short later, a
   conversation that needs more gets a 503 before any of its prompt runs, and
   shorter ones keep working.
-- Sparse attention reads only the 512 blocks a token selects. A prompt chunk
-  copies each selected block of the system part once into 16,384 device slots
-  (`ZINC_QSA_FAR_SLOTS`; 0 reads over the bus instead) and then attends as
-  usual. Decode reads its blocks over the bus.
+- Sparse attention reads only the 512 blocks a token selects, and the tokens of
+  a prompt chunk select many of the same ones. A chunk copies each block of the
+  system part that it needs once into one of 65,535 slots on the card (288 MiB)
+  and then attends as usual. `ZINC_QSA_FAR_SLOTS` sets how many slots there are;
+  with 0 every read crosses the bus. Decode reads its blocks over the bus.
 
 Where the cache lives does not change the output. `tools/validate_rocm_qsa_far.c`
 compares the attention over a split cache, staged and over the bus, with the
-same cache in device memory, byte for byte. At `-c 262144`, four prompts of
-4,176 to 233,782 tokens gave the same 256-token greedy replies with the whole
-cache on the card and with only the first 65,536 tokens there
-(`ZINC_KV_DEVICE_TOKENS=65536`); the longest took 44.4 s instead of 38.9.
+same cache in device memory, byte for byte. Greedy 128-token replies to prompts
+of up to 382,571 tokens were the same with the whole cache on the card, with the
+first 262,144, 131,072 or 65,536 tokens there (`ZINC_KV_DEVICE_TOKENS`), and at
+`-c 1048576`.
 
-One managed Qwen4 server on the R9700 at `-c 1048576`, drafting on, on
-2026-12-24. It held 27.6 GiB after loading and peaked at 31.2. The three codes
-planted in the longest prompt were all recalled:
-
-| Prompt tokens | Time to read |     Prefill | Decode, 128 tokens |
-| ------------: | -----------: | ----------: | -----------------: |
-|       128,041 |       19.0 s | 6,740 tok/s |          188 tok/s |
-|       345,718 |       56.5 s | 6,121 tok/s |          167 tok/s |
-|       423,599 |       71.9 s | 5,895 tok/s |          167 tok/s |
-|       942,552 |      228.8 s | 4,119 tok/s |                    |
+@@TABLE@@
 
 ### Launches side by side
 
