@@ -191,10 +191,15 @@ fn isGguf(name: []const u8) bool {
     return name.len > 5 and std.ascii.eqlIgnoreCase(name[name.len - 5 ..], ".gguf");
 }
 
-/// MTP draft blocks sit beside their model (a managed `mtp.gguf`, upstream's
-/// `mtp-<model>.gguf`) and cannot be loaded on their own.
+/// MTP draft blocks and block drafters sit beside their model (a managed
+/// `mtp.gguf` or `dflash.gguf`, upstream's `mtp-<model>.gguf`, `dflash-<model>.gguf`
+/// or `dflash2-<model>.gguf`) and cannot be loaded on their own.
 fn isDraftBlock(name: []const u8) bool {
-    return std.mem.eql(u8, name, catalog.mtp_sidecar_file_name) or std.ascii.startsWithIgnoreCase(name, "mtp-");
+    for ([_][]const u8{ catalog.mtp_sidecar_file_name, catalog.block_drafter_file_name }) |installed|
+        if (std.mem.eql(u8, name, installed)) return true;
+    for ([_][]const u8{ "mtp-", "dflash-", "dflash2-" }) |prefix|
+        if (std.ascii.startsWithIgnoreCase(name, prefix)) return true;
+    return false;
 }
 
 /// Iteration checks the directory entry itself, so a symlink named `*.gguf`
@@ -365,11 +370,11 @@ test "explicit managed startup keeps its catalog id when the cache link targets 
     try std.testing.expectEqualStrings(blob, inventory.find(known.id).?.path);
 }
 
-test "MTP draft blocks beside a model are not offered as models" {
+test "draft files beside a model are not offered as models" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][]const u8{ "model.gguf", "mtp.gguf", "mtp-Qwen4-35B-A3B-Q8_0.gguf", "other.gguf" }) |name|
+    for ([_][]const u8{ "model.gguf", "mtp.gguf", "mtp-Qwen4-35B-A3B-Q8_0.gguf", "dflash.gguf", "dflash2-Qwen4-35B-A3B-Q8_0.gguf", "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "other.gguf" }) |name|
         try tmp.dir.writeFile(host_io.io, .{ .sub_path = name, .data = "fixture" });
     const path = try tmp.dir.realPathFileAlloc(host_io.io, "model.gguf", allocator);
     defer allocator.free(path);

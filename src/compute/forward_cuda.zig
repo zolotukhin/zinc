@@ -6536,7 +6536,7 @@ pub const ForwardCuda = struct {
         const path = self.model.drafter_path orelse return;
         const embed = self.model.get("token_embd.weight");
         if (self.n_slots > 1) {
-            log.warn("Block drafter not used: it drafts for one request slot", .{});
+            log.info("Block drafter not used: it drafts for one request slot, the MTP head for several", .{});
             return;
         }
         // Its kernels hold the target's width, and it drafts from the head's

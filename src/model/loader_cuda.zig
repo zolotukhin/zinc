@@ -272,8 +272,13 @@ pub const Model = struct {
         // it, and ZINC_MTP_SIDECAR=off skips both. Without a sidecar, or when it
         // does not fit this model, MTP stays off.
         var sidecar_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        // ZINC_DFLASH and `dflash.gguf` do the same for a block drafter.
-        if (is_rocm and (config.architecture == .qwen4 or config.architecture == .muse_glimmer)) if (companionPath(path, host_io.getenv("ZINC_DFLASH"), catalog.block_drafter_file_name, &sidecar_buf)) |drafter| {
+        // ZINC_DFLASH and `dflash.gguf` do the same for a block drafter, which
+        // cannot draft while experts or the token table are in host memory:
+        // there an installed one is left alone.
+        const drafter_env: ?[]const u8 = host_io.getenv("ZINC_DFLASH") orelse
+            (if (placement.host_expert_start != null or expert_pool != null or placement.host_embeddings) @as([]const u8, "off") else null);
+        const drafts = config.architecture == .qwen4 or config.architecture == .muse_glimmer;
+        if (is_rocm and drafts) if (companionPath(path, drafter_env, catalog.block_drafter_file_name, &sidecar_buf)) |drafter| {
             model.drafter_path = try allocator.dupe(u8, drafter);
         };
         // Nor does an installed one attach by itself when whole layers of experts
