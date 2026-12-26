@@ -2133,6 +2133,8 @@ fn runCudaDecode(fwd: anytype, model: *loader_cuda_mod.Model, config: Config, ma
                 pos = @intCast(prompt_tokens.len);
                 used_batched = true;
             } else |err| {
+                // The per-token path would run out of the same memory.
+                if (err == error.KvCacheDoesNotFit) return err;
                 log.warn("batched prefill failed ({s}); falling back to per-token", .{@errorName(err)});
             }
         }
@@ -4568,7 +4570,8 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
     logServeTimings(@intCast(chan.prefill_tokens), generated_tokens, chan.prefill_wall_ns, chan.decode_wall_ns);
     if (generation_failed) {
         log.warn("request {d} failed during GPU generation", .{id});
-        const metadata = try buildCudaServeErrorJson(allocator, "GPU generation failed", chan.mtp);
+        const message = if (chan.out_of_memory) "The system has too little free memory for a conversation this long" else "GPU generation failed";
+        const metadata = try buildCudaServeErrorJson(allocator, message, chan.mtp);
         defer allocator.free(metadata);
         if (stream_response) {
             if (!write_failed) {
@@ -4576,7 +4579,7 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
                 conn.writeSseDone() catch {};
             }
         } else {
-            try conn.sendJson(500, metadata);
+            try conn.sendJson(if (chan.out_of_memory) 503 else 500, metadata);
         }
         return;
     }

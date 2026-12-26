@@ -623,6 +623,65 @@ pub fn fitQwen4Context(config: ModelConfig, ceiling: u32, kv_raw: ?[]const u8, f
     return null;
 }
 
+/// Most context tokens whose K/V a split Qwen4 cache keeps in device memory.
+/// More would fit a 32 GB card, but a 1,048,576-token server then has room for
+/// 2,235 MiB of the F16 copies its prompts use, and with this many for all of
+/// them. On the R9700 it read 863,706 tokens in 104.8 s with 393,216 on the
+/// card and in 105.4 s with this many, and shorter prompts want the copies.
+pub const qwen4_split_device_tokens: u32 = 262144;
+
+/// A split cache's device part is a multiple of this: paged_rows.step.
+pub const qwen4_split_granule: u32 = 16384;
+
+/// System memory a split cache must leave available to the rest of the host.
+pub const qwen4_split_host_reserve_bytes: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Where a one-slot Qwen4 server keeps the Q8 K/V of its context tokens.
+pub const Qwen4KvSplit = struct {
+    /// The first tokens, in device memory: the whole context unless it is split.
+    device_tokens: u32,
+    /// System memory for the K/V of the others.
+    host_bytes: u64,
+};
+
+/// The split of `context` tokens' Q8 K/V that keeps `device_tokens` of them on
+/// the device.
+pub fn qwen4KvSplit(config: ModelConfig, context: u32, device_tokens: u32) !Qwen4KvSplit {
+    return .{ .device_tokens = device_tokens, .host_bytes = try qwen4KvTokenBytes(config) * (context - device_tokens) };
+}
+
+fn qwen4KvTokenBytes(config: ModelConfig) !u64 {
+    return (try estimate(config, 0, fit_granule, 1, .q8, false)).kv_bytes / fit_granule;
+}
+
+/// Split the Q8 K/V of `context` tokens for `free_bytes` of device memory, the
+/// memory left once the weights are resident. All of it stays there when it
+/// fits by the need `fitQwen4Context` uses. Otherwise the first
+/// `qwen4_split_device_tokens` tokens stay, or the largest multiple of
+/// `qwen4_split_granule` below that which fits, and the rest goes to system
+/// memory. The sparse-attention state grows with the whole context and stays on
+/// the device. Null when not even one granule fits there.
+pub fn splitQwen4Context(config: ModelConfig, context: u32, free_bytes: u64) !?Qwen4KvSplit {
+    const other = qwen4_qsa_token_bytes * context +| qwen4_runtime_bytes +| qwen4_fit_headroom_bytes;
+    const room = (free_bytes -| other) / try qwen4KvTokenBytes(config);
+    if (room >= context) return try qwen4KvSplit(config, context, context);
+    const device: u32 = @intCast(@min(room, qwen4_split_device_tokens) / qwen4_split_granule * qwen4_split_granule);
+    return if (device == 0) null else try qwen4KvSplit(config, context, device);
+}
+
+/// The MemAvailable line of /proc/meminfo in bytes: what the host can give a
+/// new allocation without swapping, page cache it can drop included.
+pub fn memAvailableBytes(meminfo: []const u8) ?u64 {
+    var lines = std.mem.tokenizeScalar(u8, meminfo, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "MemAvailable:")) continue;
+        var words = std.mem.tokenizeAny(u8, line["MemAvailable:".len..], " \t");
+        const kib = std.fmt.parseUnsigned(u64, words.next() orelse return null, 10) catch return null;
+        return std.math.mul(u64, kib, 1024) catch null;
+    }
+    return null;
+}
+
 fn mul(values: []const u64) !u64 {
     var product: u64 = 1;
     for (values) |value| product = try std.math.mul(u64, product, value);
@@ -959,6 +1018,38 @@ test "Qwen4's default context is lowered to the memory free beside its weights" 
     // layers it holds (RX 9070 XT) fit 102,400 tokens, not the 32,768 of F32.
     try std.testing.expectEqual(@as(?u32, 102400), try fitQwen4Context(q4, 393216, null, 4690 * 1024 * 1024, 16 * gib));
     try std.testing.expectError(error.InvalidKvCacheFormat, fitQwen4Context(q4, 393216, "q4", managed, 32 * gib));
+}
+
+test "a Qwen4 context past the card keeps its first 262,144 tokens' K/V there and the rest in system memory" {
+    const gib: u64 = 1024 * 1024 * 1024;
+    var q4 = testHybrid(.b9, 1);
+    q4.architecture = .qwen4;
+    q4.n_layers = 40;
+    q4.n_kv_heads = 2;
+    const managed = r9700_bytes - gib / 4 - 21_366_575_616 - 915_168_256;
+    // An idle R9700 holds 524,288 tokens whole, and the trained 1,048,576 split.
+    for ([_]u32{ 4096, 262144, 393216, 524288 }) |context|
+        try std.testing.expectEqual(Qwen4KvSplit{ .device_tokens = context, .host_bytes = 0 }, (try splitQwen4Context(q4, context, managed)).?);
+    try std.testing.expectEqual(Qwen4KvSplit{ .device_tokens = 262144, .host_bytes = 12672 * 786432 }, (try splitQwen4Context(q4, 1048576, managed)).?);
+    // Whole exactly when fitQwen4Context keeps the context.
+    var context: u32 = 135168;
+    while (context <= 1048576) : (context += 4096) {
+        const whole = (try splitQwen4Context(q4, context, managed)).?.host_bytes == 0;
+        try std.testing.expectEqual(whole, (try fitQwen4Context(q4, context, null, managed, 32 * gib)).? == context);
+    }
+    // With less of the card free, fewer tokens stay on it, in whole steps.
+    const tight = (try splitQwen4Context(q4, 1048576, managed - 4 * gib)).?;
+    try std.testing.expectEqual(@as(u32, 212992), tight.device_tokens);
+    try std.testing.expectEqual(@as(u64, 12672 * (1048576 - 212992)), tight.host_bytes);
+    try std.testing.expectEqual(@as(?Qwen4KvSplit, null), try splitQwen4Context(q4, 1048576, 4 * gib));
+}
+
+test "MemAvailable is read from /proc/meminfo" {
+    const text = "MemTotal:       95826700 kB\nMemFree:        35010220 kB\nMemAvailable:   85012344 kB\nBuffers:          301224 kB\n";
+    try std.testing.expectEqual(@as(?u64, 85012344 * 1024), memAvailableBytes(text));
+    try std.testing.expectEqual(@as(?u64, null), memAvailableBytes("MemTotal: 95826700 kB\n"));
+    try std.testing.expectEqual(@as(?u64, null), memAvailableBytes("MemAvailable: unknown\n"));
+    try std.testing.expectEqual(@as(?u64, null), memAvailableBytes(""));
 }
 
 test "Inkling's context fits by its caches and prompt partials" {

@@ -1,17 +1,19 @@
-//! Context-sized buffers that get device memory as a conversation grows.
+//! Context-sized buffers that get memory as a conversation grows.
 //! @section Inference Runtime
 //! With Qwen4's expert cache (loader_cuda.ExpertPool) every byte of the card
 //! that nothing else needs holds experts. The K/V cache and the index keys then
 //! start as addresses for the whole context, and take memory from the experts
-//! only for the positions in use (ForwardCuda.setRows).
+//! only for the positions in use (ForwardCuda.setRows). A context whose K/V the
+//! card cannot hold keeps that of its first positions there and takes system
+//! memory, which kernels read over the bus, for the later ones in use.
 const std = @import("std");
 const build_options = @import("build_options");
 const buffer = @import("../cuda/buffer.zig");
 
 const is_rocm = std.mem.eql(u8, build_options.backend, "rocm");
 
-/// Positions that get their memory together: a step maps in about 4 ms, and
-/// Qwen4's takes 200 to 260 MiB, about 140 experts.
+/// Positions that get their memory together: a step of device memory maps in
+/// about 4 ms, and Qwen4's takes 200 to 260 MiB, about 140 experts.
 pub const step: u32 = 16384;
 
 /// One buffer: `row` bytes for every `per` positions, for up to `most` of them.
@@ -20,6 +22,9 @@ pub const Buf = struct {
     row: usize,
     per: u32 = 1,
     most: u32,
+    /// Whether positions from PagedRows.device on have their rows in system
+    /// memory: a K/V cache, of which a token reads a few blocks.
+    spills: bool = false,
 
     fn bytes(self: Buf, rows: u32) usize {
         const n = std.math.divCeil(usize, @min(rows, self.most), self.per) catch unreachable;
@@ -33,22 +38,37 @@ pub const PagedRows = struct {
     bufs: []Buf,
     /// Positions of the context.
     max: u32,
+    /// Positions whose K/V device memory can hold: a multiple of `step`, or the
+    /// whole context.
+    device: u32,
+    /// Positions that keep their memory whatever is in use.
+    least: u32 = step,
     rows: u32 = 0,
 
     /// The positions to have memory for so that the first `end` do.
     pub fn atLeast(self: *const PagedRows, end: u32) u32 {
-        return @min(self.max, std.mem.alignForward(u32, @max(end, 1), step));
+        return @min(self.max, @max(self.least, std.mem.alignForward(u32, end, step)));
     }
 
-    /// The step before `rows` of them; the first step stays.
+    /// The step before `rows` of them.
     pub fn before(self: *const PagedRows, rows: u32) u32 {
-        return @min(self.max, @max(step, std.mem.alignBackward(u32, rows -| 1, step)));
+        return @min(self.max, @max(self.least, std.mem.alignBackward(u32, rows -| 1, step)));
     }
 
     /// Device memory of the first `rows` positions.
     pub fn bytes(self: *const PagedRows, rows: u32) u64 {
         var sum: u64 = 0;
-        for (self.bufs) |b| sum += b.bytes(rows);
+        for (self.bufs) |b| sum += b.bytes(if (b.spills) @min(rows, self.device) else rows);
+        return sum;
+    }
+
+    /// System memory of the first `rows` positions.
+    pub fn hostBytes(self: *const PagedRows, rows: u32) u64 {
+        if (rows <= self.device) return 0;
+        var sum: u64 = 0;
+        for (self.bufs) |b| if (b.spills) {
+            sum += b.bytes(rows) - b.bytes(self.device);
+        };
         return sum;
     }
 
@@ -60,7 +80,11 @@ pub const PagedRows = struct {
             errdefer self.unmap(ctx, self.rows);
             for (self.bufs) |b| {
                 const at = b.bytes(self.rows);
-                if (b.bytes(next) > at) try buffer.mapPages(ctx, b.buf, at, b.bytes(next) - at);
+                const more = b.bytes(next) - at;
+                if (more == 0) continue;
+                if (b.spills and self.rows >= self.device) {
+                    _ = try buffer.mapHostPages(ctx, b.buf, at, more);
+                } else try buffer.mapPages(ctx, b.buf, at, more);
             }
             self.rows = next;
         }
@@ -78,11 +102,15 @@ pub const PagedRows = struct {
     }
 };
 
-/// A context-sized buffer of `size` bytes through `guard`: with an expert pool
-/// only its addresses, else its memory too.
-pub fn createBuffer(guard: anytype, model: anytype, size: usize) !buffer.CudaBuffer {
-    if (comptime is_rocm) if (model.expert_pool != null)
-        return guard.own(try buffer.reserveBuffer(guard.ctx, std.mem.alignForward(usize, size, buffer.map_page)));
+/// A context-sized buffer of `size` bytes through `guard`, the first `device`
+/// of them for positions device memory can hold: with an expert pool only its
+/// addresses, else with the memory of those.
+pub fn createBuffer(guard: anytype, model: anytype, size: usize, device: usize) !buffer.CudaBuffer {
+    if (comptime is_rocm) if (model.expert_pool != null or device < size) {
+        const buf = try guard.own(try buffer.reserveBuffer(guard.ctx, std.mem.alignForward(usize, size, buffer.map_page)));
+        if (model.expert_pool == null) try buffer.mapPages(guard.ctx, &buf, 0, std.mem.alignForward(usize, device, buffer.map_page));
+        return buf;
+    };
     return guard.createBuffer(size);
 }
 
@@ -94,7 +122,7 @@ test "paged rows take whole pages, step by step, up to the context" {
         .{ .buf = undefined, .row = 256, .most = 65536 },
         .{ .buf = undefined, .row = 256, .per = 4, .most = 100000 },
     };
-    const p = PagedRows{ .bufs = &bufs, .max = 100000 };
+    const p = PagedRows{ .bufs = &bufs, .max = 100000, .device = 100000 };
     try std.testing.expectEqual(@as(u32, step), p.atLeast(0));
     try std.testing.expectEqual(@as(u32, step), p.atLeast(step));
     try std.testing.expectEqual(@as(u32, 2 * step), p.atLeast(step + 1));
@@ -111,6 +139,28 @@ test "paged rows take whole pages, step by step, up to the context" {
     var rows: u32 = p.atLeast(1);
     while (true) : (rows = p.atLeast(rows + 1)) {
         for (bufs) |b| try std.testing.expect(b.bytes(rows) * b.per >= @min(rows, b.most) * b.row);
+        try std.testing.expectEqual(@as(u64, 0), p.hostBytes(rows));
         if (rows == p.max) break;
     }
+}
+
+test "K/V past the card's share is counted as system memory, and index keys never are" {
+    // Qwen4's trained context, with the K/V of 262,144 tokens on the card.
+    var bufs = [_]Buf{
+        .{ .buf = undefined, .row = 576, .most = 1048576, .spills = true },
+        .{ .buf = undefined, .row = 256, .per = 4, .most = 1048576 },
+    };
+    const p = PagedRows{ .bufs = &bufs, .max = 1048576, .device = 262144, .least = 262144 };
+    // The card's share stays, and longer conversations grow in steps.
+    try std.testing.expectEqual(@as(u32, 262144), p.atLeast(1));
+    try std.testing.expectEqual(@as(u32, 262144), p.atLeast(262144));
+    try std.testing.expectEqual(@as(u32, 262144 + step), p.atLeast(262145));
+    try std.testing.expectEqual(@as(u32, 262144), p.before(262144 + step));
+    try std.testing.expectEqual(@as(u32, 262144), p.before(262144));
+    try std.testing.expectEqual(@as(u32, 1048576), p.atLeast(1048576));
+    try std.testing.expectEqual(@as(u64, 144 << 20), p.bytes(262144) - bufs[1].bytes(262144));
+    try std.testing.expectEqual(@as(u64, 0), p.hostBytes(262144));
+    // 432 MiB of the buffer's 576 lie in system memory.
+    try std.testing.expectEqual(@as(u64, 432 << 20), p.hostBytes(1048576));
+    try std.testing.expectEqual(@as(u64, (144 + 64) << 20), p.bytes(1048576));
 }

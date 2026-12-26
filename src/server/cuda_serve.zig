@@ -95,6 +95,16 @@ pub const Forward = union(enum) {
         };
     }
 
+    /// Have memory for the K/V of a prompt of `tokens` tokens and the start of
+    /// its reply. Only a one-slot Qwen4 cache takes it as conversations grow
+    /// (ForwardCuda.holdPrompt).
+    fn holdPrompt(self: Forward, tokens: usize) !void {
+        switch (self) {
+            .gemma, .inkling, .glimmer => {},
+            .qwen => |q| try q.holdPrompt(tokens),
+        }
+    }
+
     fn allocSlots(self: Forward, nslots: u32, slot_ctx: u32) !void {
         switch (self) {
             .gemma => |g| try g.allocSlotKv(nslots, slot_ctx),
@@ -197,6 +207,9 @@ pub const ReqChannel = struct {
     done: bool = false,
     /// True if generation errored on the worker (GPU/alloc failure).
     failed: bool = false,
+    /// Why, when the conversation outgrew the memory available for its K/V: a
+    /// shorter one still works. Written before `failed` is published.
+    out_of_memory: bool = false,
     /// Transport disconnected or reached a stop sequence. The worker observes
     /// this under the mutex and releases the slot at the next token boundary.
     cancelled: bool = false,
@@ -651,6 +664,17 @@ pub const ServeEngine = struct {
         self.sched.release(slot_id); // worker-only; frees the slot for a waiter
     }
 
+    /// `failSlot`, telling the client when `err` is a conversation that needs
+    /// more memory than there is.
+    fn failSlotWith(self: *ServeEngine, slot_id: u32, err: anyerror) void {
+        if (err == error.KvCacheDoesNotFit) {
+            self.mutex.lock();
+            if (self.registry.get(self.sched.slots[slot_id].?.id)) |chan| chan.out_of_memory = true;
+            self.mutex.unlock();
+        }
+        self.failSlot(slot_id);
+    }
+
     /// Mark a request failed (worker-only) and free its slot.
     fn failSlot(self: *ServeEngine, slot_id: u32) void {
         self.endSampling(slot_id);
@@ -1074,7 +1098,7 @@ pub const ServeEngine = struct {
             log.err("request {d} MTP decoding failed: {s}", .{ id, @errorName(err) });
             result.fallback_reason = "MTP decoding failed after generation began.";
             self.recordMtpResult(id, result);
-            self.failSlot(slot_id);
+            self.failSlotWith(slot_id, err);
             return true;
         };
         self.recordMtpResult(id, result);
@@ -1162,6 +1186,13 @@ pub const ServeEngine = struct {
                     continue;
                 }
                 self.beginSampling(slot_id, req.id);
+                // Before any of the prompt runs: without this memory no
+                // fallback below could finish it either.
+                fwd.holdPrompt(np) catch |err| {
+                    log.err("request {d} refused, {d} prompt tokens: {s}", .{ req.id, np, @errorName(err) });
+                    self.failSlotWith(slot_id, err);
+                    continue;
+                };
                 if (self.slotDrafting() != null or fwd == .glimmer) self.slot_mtp[slot_id] = self.requestMtpResult(req.id);
                 if (self.runMtpRequest(slot_id, &timer_opt)) continue;
                 const pf_t0 = if (timer_opt) |*tm| tm.read() else 0;
@@ -1304,7 +1335,7 @@ pub const ServeEngine = struct {
                 fwd.decodeBatch(tks[0..ndec], pss[0..ndec], sls[0..ndec], out[0..ndec]) catch |err| {
                     log.err("batched decode failed for {d} active request(s): {s}", .{ ndec, @errorName(err) });
                     for (dec_buf[0..ndec]) |slot_id| {
-                        if (self.sched.slots[slot_id] != null) self.failSlot(slot_id);
+                        if (self.sched.slots[slot_id] != null) self.failSlotWith(slot_id, err);
                     }
                     continue;
                 };

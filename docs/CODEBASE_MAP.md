@@ -248,6 +248,7 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | ROCm packed matrix CPU/GPU and verifier row checks                | `tools/validate_rocm_q8_matvec.c`                                                     |
 | Qwen4 MoE verify kernels against decode's, bit for bit            | `tools/validate_rocm_moe_grouped.c`                                                   |
 | Qwen4 QSA selection, single and split, vs a reference and the CPU | `tools/validate_rocm_qsa_select.c`                                                    |
+| Qwen4 K/V split over device and system memory, vs device memory   | `tools/validate_rocm_qsa_far.c`                                                       |
 | Qwen4 QSA selection without stored scores, vs the kernels above   | `tools/validate_rocm_qsa_top.c`                                                       |
 | Qwen4 QSA indexer beside the projections against the order before | `tools/validate_rocm_qsa_early.c`                                                     |
 | The LM head's 2-bit and 4-bit copies against the full head        | `tools/validate_rocm_lm_head.c`                                                       |

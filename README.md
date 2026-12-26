@@ -192,6 +192,14 @@ cache in 8-bit (Q8) blocks past 131,072 tokens. The model itself allows
 1,048,576. At the default ZINC holds 28.7 GiB after loading and peaks at
 31.5 GiB on the 32 GB R9700. `-c 524288` fits there as well.
 
+Builds from `main` after 0.5.1 also take `-c 1048576`, the model's whole window.
+The cache of the first 262,144 tokens stays on the card, and longer
+conversations keep the rest in system memory, up to 9.3 GiB of it. A
+1,015,125-token prompt took 130 s to read, and all three codes planted in it
+were recalled. Replies after prompts of 34,000 to 1,015,125 tokens ran at 241 to
+268 tok/s with MTP drafting and at 148 to 121 tok/s without
+([details](docs/ROCM_NATIVE_CONTEXT.md#past-what-the-card-holds)).
+
 Time to read a prompt, measured on 2026-12-18 with the code 0.5.1 ships:
 
 | Context (`-c`)        | Prompt         |   Time |     Prefill |

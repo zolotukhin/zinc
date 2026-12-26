@@ -15,7 +15,7 @@
 // pooled keys, the scores, the key lists with their guards, and the Q, K and V
 // projections. The positions cover contexts before the indexer selects, the
 // first token that does, passes that straddle it, a wrap of the raw keys'
-// ring, and up to 393,216 tokens. One set of keys has 700 different blocks
+// ring, and up to 1,048,576 tokens. One set of keys has 700 different blocks
 // only, so that many scores tie at the threshold.
 //
 // A long context's selection starts from guesses at multiples of the least
@@ -53,7 +53,7 @@ typedef struct { ScoreLanesPush p; unsigned target, words, layer; } EarlyScorePu
 typedef struct { SelectPush p; unsigned target, layer; } EarlyPickPush;
 
 enum { NE = 2048, DIM = 128, HEADS = 4, KPOOL = 4, N_TOP = 512, RING = 65536, TMAX = 4, SETS = 4 };
-enum { BLOCKS = 98304, WORDS = BLOCKS / 32, LIST_STRIDE = 1 + N_TOP * KPOOL + KPOOL - 1, FIRST = (N_TOP + 1) * KPOOL - 1 };
+enum { BLOCKS = 262144, WORDS = BLOCKS / 32, LIST_STRIDE = 1 + N_TOP * KPOOL + KPOOL - 1, FIRST = (N_TOP + 1) * KPOOL - 1 };
 enum { QROWS = 8192, KROWS = 512, SPLIT_MIN = 16384, SCORE_GROUPS = 96, PICK_MAX = 4096 };    // qwen4_cuda.zig
 enum { CAND_BITS = 256, LEVELS = 8, CAND_WORDS = CAND_BITS + TMAX * WORDS * 4 };            // kernels.cu, qwen4_cuda.zig
 enum { WS_STATE = 5120, WS_HEAD = 5124, WS_STRIDE = (WS_HEAD + WORDS + 63) / 64 * 64 };  // kernels.cu
@@ -494,7 +494,7 @@ int main(int argc, char **argv) {
         free(zero);
     }
 
-    const unsigned bases[] = {0, 5, 1023, 2046, 2047, 2048, 2049, 2050, 2051, 2052, 4095, 7001, 14000, 30002, 65531, 65533, 65535, 100001, 131070, 200003, 239133, 393209, 393212};
+    const unsigned bases[] = {0, 5, 1023, 2046, 2047, 2048, 2049, 2050, 2051, 2052, 4095, 7001, 14000, 30002, 65531, 65533, 65535, 100001, 131070, 200003, 239133, 393209, 393212, 524286, 700001, 1048569, 1048572};
     for (unsigned rep = 0; rep < reps; rep++)
         for (unsigned i = 0; i < sizeof bases / sizeof bases[0]; i++)
             for (unsigned T = 1; T <= TMAX; T++)
@@ -507,7 +507,7 @@ int main(int argc, char **argv) {
     printf("; selected in full after too many %u, too few %u\n", g_many, g_few);
 
     printf("\nus a layer, input to projections and indexer: projections alone, in order, early\n");
-    const unsigned at[] = {1000, 4000, 14000, 30000, 60000, 100000, 200000, 390000};
+    const unsigned at[] = {1000, 4000, 14000, 30000, 60000, 100000, 200000, 390000, 1000000};
     for (unsigned T = 1; T <= TMAX; T++) {
         if (T == 2) continue;
         for (unsigned i = 0; i < sizeof at / sizeof at[0]; i++) {

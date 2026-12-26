@@ -3088,6 +3088,10 @@ pub const ForwardCuda = struct {
             return error.UnsupportedKvCacheFormat;
         }
         const kv_bytes = try kv_format.bytes(max_ctx, d.kv_dim);
+        // Positions whose K/V device memory holds; system memory holds that of
+        // the others once a conversation is that long.
+        const kv_device_tokens = try kvDeviceTokens(ctx, model, kv_format, max_ctx);
+        const kv_device_bytes = try kv_format.bytes(kv_device_tokens, d.kv_dim);
         const q8_attention_half = envFlag("ZINC_Q8_ATTN_F16", false);
         const q8_kv_arith = kv_format == .q8 and model.config.architecture != .qwen4;
         const q8_decode_v2_q4 = q8_kv_arith and q4kBtokV2On();
@@ -3742,11 +3746,11 @@ pub const ForwardCuda = struct {
                 if (model.getLayer(L, "ffn_gate_inp.weight")) |w| log.info("  ffn_gate_inp: type={} dims={any}", .{ w.info.type_, w.info.dims[0..@min(w.info.n_dims, 3)] });
             }
             if (self.layer_is_attn[li]) {
-                self.kv_k[li] = paged_rows.createBuffer(&init_guard, model, kv_bytes) catch |err| {
+                self.kv_k[li] = paged_rows.createBuffer(&init_guard, model, kv_bytes, kv_device_bytes) catch |err| {
                     logKvDoesNotFit(kv_format, max_ctx);
                     return err;
                 };
-                self.kv_v[li] = paged_rows.createBuffer(&init_guard, model, kv_bytes) catch |err| {
+                self.kv_v[li] = paged_rows.createBuffer(&init_guard, model, kv_bytes, kv_device_bytes) catch |err| {
                     logKvDoesNotFit(kv_format, max_ctx);
                     return err;
                 };
@@ -3907,21 +3911,24 @@ pub const ForwardCuda = struct {
 
         if (model.config.architecture == .qwen4) {
             self.q4 = try qwen4_cuda.State.init(allocator, &init_guard, model, src.ptr, max_ctx, kv_format == .q8);
-            if (comptime is_rocm and !is_level_zero) if (model.expert_pool != null) {
+            if (kv_device_tokens < max_ctx) try self.q4.?.stageFar(&init_guard, allocator, kv_device_tokens);
+            if (comptime is_rocm and !is_level_zero) if (model.expert_pool != null or kv_device_tokens < max_ctx) {
                 const row = try kv_format.rowBytes(d.kv_dim);
                 var n = 2 * std.mem.count(bool, self.layer_is_attn, &.{true});
                 const kv_bufs = n;
-                if (self.q4.?.qsa) |*qsa| for (qsa.layers) |l| {
+                // Every token reads all index keys: they stay on the device.
+                const keys_paged = model.expert_pool != null;
+                if (keys_paged) if (self.q4.?.qsa) |*qsa| for (qsa.layers) |l| {
                     if (l != null) n += 2;
                 };
                 const bufs = try init_guard.alloc(paged_rows.Buf, n);
                 n = 0;
                 for (self.layer_is_attn, self.kv_k, self.kv_v) |attention, *k, *v| if (attention) {
-                    bufs[n..][0..2].* = .{ .{ .buf = k, .row = row, .most = max_ctx }, .{ .buf = v, .row = row, .most = max_ctx } };
+                    bufs[n..][0..2].* = .{ .{ .buf = k, .row = row, .most = max_ctx, .spills = true }, .{ .buf = v, .row = row, .most = max_ctx, .spills = true } };
                     n += 2;
                 };
                 std.debug.assert(n == kv_bufs);
-                if (self.q4.?.qsa) |*qsa| for (qsa.layers) |*layer_keys| if (layer_keys.*) |*l| {
+                if (keys_paged) if (self.q4.?.qsa) |*qsa| for (qsa.layers) |*layer_keys| if (layer_keys.*) |*l| {
                     bufs[n..][0..2].* = .{
                         .{ .buf = &l.raw, .row = qsa.dim * 2, .most = qsa.ring },
                         .{ .buf = &l.pooled, .row = qsa.dim * 2, .per = qsa.kpool, .most = qsa.max_blocks * qsa.kpool },
@@ -3929,7 +3936,12 @@ pub const ForwardCuda = struct {
                     n += 2;
                 };
                 std.debug.assert(n == bufs.len);
-                self.paged = .{ .bufs = bufs, .max = max_ctx };
+                self.paged = .{ .bufs = bufs, .max = max_ctx, .device = kv_device_tokens };
+                // The K/V's device part has its memory (paged_rows.createBuffer).
+                if (!keys_paged) {
+                    self.paged.?.least = kv_device_tokens;
+                    self.paged.?.rows = kv_device_tokens;
+                }
             };
             if (self.q4.?.ple) |*p| try zeroBuffer(allocator, ctx, &p.conv_state, p.conv_state_len);
             if (envFlag("ZINC_ROUTER_BF16", true)) try self.initRouter16();
@@ -5743,8 +5755,8 @@ pub const ForwardCuda = struct {
         const cache_on = (self.n_slots == 1 or self.q4_slots != null) and envFlag("ZINC_PROMPT_CACHE", self.q4 != null);
         self.last_prefill_cached = if (cache_on) try self.restorePromptPrefix(tokens, prime_chunks) else 0;
         // Nothing needs the rows past the prompt: after a longer conversation
-        // the experts get their memory back.
-        try self.setRows(@intCast(@min(self.max_ctx, tokens.len + reply_rows)));
+        // the experts or the system get their memory back.
+        try self.setRows(self.promptRows(tokens.len));
         // Leave the changing assistant/template suffix outside the checkpoint.
         // Fixed chunk boundaries preserve the uncached operation order exactly.
         const checkpoint = ((tokens.len -| 64) / chunk) * chunk;
@@ -8198,7 +8210,7 @@ pub const ForwardCuda = struct {
         // the out projection reads (sparseAttentionFused, bit for bit the same).
         const sparse_shape = qwen4_cuda.AttnShape{ .head_dim = d.head_dim, .n_head = d.n_head, .n_kv_head = d.n_kv_head, .scale_bits = 0, .sink_offset = L * d.n_head };
         const attn_fused = !kv_only and fused_rows and self.kv_format == .q8 and self.use_fused_attn_frontend_q8 and T >= envU32("ZINC_QSA_SPARSE_ATTN_MIN_T", 16) and
-            self.q4 != null and self.q4.?.fusedAttentionTakes(sparse_shape, d.rope_dim, T, base_position) and self.projReadsAct16Only(wo, d.n_embd, d.q_dim, T);
+            self.q4 != null and self.q4.?.fusedAttentionTakes(sparse_shape, d.rope_dim, T, base_position, qsa) and self.projReadsAct16Only(wo, d.n_embd, d.q_dim, T);
         if (attn_fused) {
             self.q4.?.sparseAttentionFused(&cmd, .{
                 .q_gate = &b.qfull,
@@ -9389,6 +9401,18 @@ pub const ForwardCuda = struct {
         cmd.dispatch(&self.pipes.expert_cache_lend, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &.{ &c.slot, &c.owner, &c.stamp }, &push, @sizeOf(ExpertCachePush), 0);
     }
 
+    /// Rows for a prompt of `tokens` tokens and the start of its reply.
+    fn promptRows(self: *const ForwardCuda, tokens: usize) u32 {
+        return @intCast(@min(self.max_ctx, tokens + reply_rows));
+    }
+
+    /// Make sure a prompt of `tokens` tokens and the start of its reply have
+    /// K/V memory. The rows past them keep theirs until prefillBatched knows
+    /// that no checkpoint needs them.
+    pub fn holdPrompt(self: *ForwardCuda, tokens: usize) !void {
+        try self.holdRows(self.promptRows(tokens));
+    }
+
     /// Make sure positions [0, end) have K/V memory.
     fn holdRows(self: *ForwardCuda, end: u32) !void {
         const p = if (self.paged) |*p| p else return;
@@ -9396,14 +9420,23 @@ pub const ForwardCuda = struct {
     }
 
     /// Give positions [0, end), rounded up to a step, K/V memory and no others:
-    /// what a longer conversation needs comes from the expert cache, and goes
-    /// back to it for a shorter one.
+    /// what a longer conversation needs comes from the expert cache, or for
+    /// positions past `paged.device` from the system, and goes back there for a
+    /// shorter one.
+    /// @returns `error.KvCacheDoesNotFit`, with the reason logged, when there is
+    /// too little: a shorter conversation still works.
     fn setRows(self: *ForwardCuda, end: u32) !void {
         if (comptime !is_rocm or is_level_zero) return;
         const p = if (self.paged) |*p| p else return;
         const rows = p.atLeast(end);
         if (rows == p.rows) return;
         const had = p.rows;
+        const mib = 1024 * 1024;
+        const host_bytes = p.hostBytes(rows) -| p.hostBytes(had);
+        if (host_bytes > 0) if (hostMemAvailable()) |available| if (host_bytes +| native_memory_estimate.qwen4_split_host_reserve_bytes > available) {
+            log.err("Qwen4: the K/V of {d} tokens needs {d} MiB more of system memory, which has {d} MiB available ({d} MiB of it stay free)", .{ rows, host_bytes / mib, available / mib, native_memory_estimate.qwen4_split_host_reserve_bytes / mib });
+            return error.KvCacheDoesNotFit;
+        };
         if (rows < had) {
             var cmd = try command.beginCommand(self.ctx);
             cmd.commitAndWait();
@@ -9416,9 +9449,9 @@ pub const ForwardCuda = struct {
             defer p.rows = had;
             try self.fitSlots();
         }
-        p.grow(self.ctx, rows) catch |err| {
-            log.err("Qwen4: no GPU memory for the K/V rows of {d} tokens ({d} MiB free); free some and retry", .{ rows, shim.cuda_free_memory(self.ctx) / (1024 * 1024) });
-            return err;
+        p.grow(self.ctx, rows) catch {
+            log.err("Qwen4: no memory for the K/V rows of {d} tokens ({d} MiB of GPU memory free); free some and retry", .{ rows, shim.cuda_free_memory(self.ctx) / mib });
+            return error.KvCacheDoesNotFit;
         };
     }
 
@@ -14703,6 +14736,49 @@ fn logSparseScratchDoesNotFit(state: *const qwen4_cuda.State, max_ctx: u32, free
 /// Device memory reserveRuntimeScratch leaves free for what loads lazily at
 /// run time, chiefly hipBLASLt's code objects (about 1 MB each).
 const runtime_headroom: usize = 64 * 1024 * 1024;
+
+/// How many of `max_ctx` tokens' K/V device memory holds, the rest going to
+/// system memory once a conversation is that long (paged_rows.PagedRows): all
+/// of them unless this is a Q8 Qwen4 cache that does not fit beside the
+/// resident weights (native_memory_estimate.splitQwen4Context).
+/// ZINC_KV_DEVICE_TOKENS sets the number, to compare a split cache with a whole
+/// one at the same context.
+/// @returns `error.KvCacheDoesNotFit`, with the reason logged, when the system
+/// has too little memory available for its part.
+fn kvDeviceTokens(ctx: ?*shim.CudaCtx, model: *const loader.Model, format: kv_storage.Format, max_ctx: u32) !u32 {
+    if (comptime !is_rocm or is_level_zero) return max_ctx;
+    if (model.config.architecture != .qwen4 or format != .q8) return max_ctx;
+    const estimate = native_memory_estimate;
+    // The expert cache gives up slots for K/V rows, all but the fewest it needs.
+    const free = shim.cuda_free_memory(ctx) -| if (model.expert_pool) |*pool| pool.expertBytes() * estimate.RocmWeightPlacement.expert_cache_min_slots else 0;
+    var split = (try estimate.splitQwen4Context(model.config, max_ctx, free)) orelse return max_ctx;
+    const forced = std.mem.alignForward(u32, envU32("ZINC_KV_DEVICE_TOKENS", 0), paged_rows.step);
+    if (forced > 0 and forced < max_ctx) split = try estimate.qwen4KvSplit(model.config, max_ctx, forced);
+    if (split.host_bytes == 0) return max_ctx;
+    const mib = 1024 * 1024;
+    if (hostMemAvailable()) |available| if (split.host_bytes +| estimate.qwen4_split_host_reserve_bytes > available) {
+        log.err("{d} context tokens keep {d} MiB of K/V in system memory, which has {d} MiB available ({d} MiB of it stay free): pass a smaller -c", .{
+            max_ctx, split.host_bytes / mib, available / mib, estimate.qwen4_split_host_reserve_bytes / mib,
+        });
+        return error.KvCacheDoesNotFit;
+    };
+    log.info("KV cache: the first {d} tokens in device memory; a longer conversation takes system memory as it grows, up to {d} MiB for the other {d}", .{ split.device_tokens, split.host_bytes / mib, max_ctx - split.device_tokens });
+    return split.device_tokens;
+}
+
+comptime {
+    std.debug.assert(native_memory_estimate.qwen4_split_granule % paged_rows.step == 0);
+}
+
+/// System memory available to a new allocation; null where /proc/meminfo does
+/// not say.
+fn hostMemAvailable() ?u64 {
+    var text: [4096]u8 = undefined;
+    const file = std.Io.Dir.openFileAbsolute(host_io.io, "/proc/meminfo", .{}) catch return null;
+    defer file.close(host_io.io);
+    const n = file.readPositionalAll(host_io.io, &text, 0) catch return null;
+    return native_memory_estimate.memAvailableBytes(text[0..n]);
+}
 
 /// Say what to change when an attention layer's KV cache cannot be allocated.
 fn logKvDoesNotFit(format: kv_storage.Format, max_ctx: u32) void {

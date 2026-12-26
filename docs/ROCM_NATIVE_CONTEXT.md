@@ -579,6 +579,55 @@ At `-c 393216` a 387,090-token prompt took 68.8 s and at `-c 524288` a
 510,743-token one 99.1 s, each with its three planted codes recalled. Before
 #301, a 389,185-token prompt at `-c 393216` took 368 s.
 
+### Past what the card holds
+
+Qwen4 was trained for 1,048,576 tokens, and with a Q8 cache `-c` may ask for
+any context up to that. Past what fits beside the weights, ZINC keeps the K/V of
+the first 262,144 tokens in device memory (fewer when something else holds part
+of the card) and the rest in pinned system memory. More would fit, but the F16
+copies of the weights that prompts use need the room: with 393,216 tokens on the
+card, a 1,048,576-token server had space for 2,235 MiB of them, with 262,144 for
+all, and read an 863,706-token prompt as fast (104.8 and 105.4 s).
+
+- Each K and V buffer is one address range, with card memory behind its first
+  part. System memory goes behind the rest 16,384 tokens (198 MiB) at a time
+  when a conversation gets that long, and back to the system when a shorter one
+  follows. The whole window takes 9.3 GiB.
+- Loading fails with an explanation when the system part would leave less than
+  4 GiB of the memory available at that moment. When memory runs short later, a
+  conversation that needs more gets a 503 before any of its prompt runs, and
+  shorter ones keep working.
+- Sparse attention reads only the 512 blocks a token selects, and the tokens of
+  a prompt chunk select many of the same ones. A chunk copies each block of the
+  system part that it needs once into one of 65,535 slots on the card (288 MiB)
+  and then attends as usual. `ZINC_QSA_FAR_SLOTS` sets how many slots there are;
+  with 0 every read crosses the bus. Decode reads its blocks over the bus.
+
+Where the cache lives does not change the output. `tools/validate_rocm_qsa_far.c`
+compares the attention over a split cache, staged and over the bus, with the
+same cache in device memory, byte for byte. Greedy 128-token replies to prompts
+of up to 392,959 tokens were the same with the whole cache on the card, with the
+first 262,144, 131,072 or 65,536 tokens there (`ZINC_KV_DEVICE_TOKENS`), and at
+`-c 1048576`.
+
+One server at `-c 1048576` on the R9700, on 2026-12-26, with MTP at its default
+and again with `ZINC_MTP=0`. Every prompt is read from its start and gets a
+greedy reply of 128 tokens, the last one of 41:
+
+| Prompt tokens | Time to read |      Prefill | Decode, MTP on | Decode, MTP off |
+| ------------: | -----------: | -----------: | -------------: | --------------: |
+|        34,443 |        3.3 s | 10,460 tok/s |      267 tok/s |       148 tok/s |
+|       142,013 |       14.2 s |  9,967 tok/s |      268 tok/s |       146 tok/s |
+|       190,984 |       19.5 s |  9,795 tok/s |      247 tok/s |       145 tok/s |
+|       392,959 |       42.4 s |  9,259 tok/s |      241 tok/s |       137 tok/s |
+|       657,297 |       76.2 s |  8,623 tok/s |      241 tok/s |       132 tok/s |
+|     1,015,125 |      129.8 s |  7,819 tok/s |      265 tok/s |       121 tok/s |
+
+Both servers recalled all three codes planted in the longest prompt. With MTP the
+server held 27.8 GiB after loading and peaked at 31.4 GiB. At the default
+393,216 tokens (28.6 and 31.5 GiB) the first four prompts read at 10,387, 9,887,
+9,722 and 9,339 tok/s, so the longer window hardly slows shorter prompts.
+
 ### Launches side by side
 
 A GPU launch normally waits for every launch before it. In a prompt chunk's MoE
