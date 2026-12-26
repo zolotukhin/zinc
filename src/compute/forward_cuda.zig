@@ -13158,7 +13158,7 @@ pub const ForwardCuda = struct {
         } else {
             // Too few keys to split, in either cache: the kernel
             // verifyRowsAttention runs, so MTP's verified tokens match plain
-            // greedy decode.
+            // greedy decode (not with a hybrid's F32 cache, see there).
             const attn_smem: u32 = (if (self.capturing) @min(self.max_ctx, 8192) else seq_len) * 4;
             cmd.dispatch(&self.pipes.naive_attention, .{ d.n_head, 1, 1 }, .{ 256, 1, 1 }, &.{ &self.q_buf, &self.kv_k[L], &self.kv_v[L], &self.sinks, &self.attn_out_buf }, &attn, @sizeOf(AttnPush), attn_smem);
         }
@@ -14755,8 +14755,8 @@ pub const ForwardCuda = struct {
     /// take naive_attention, the rest split attention, and rows that select
     /// QSA blocks (`qsa`) split attention over the key lists qsaDispatch wrote,
     /// so a verify reads only the selected keys, as decode does. False (the
-    /// rows keep the batched kernels) outside a verify. ZINC_VERIFY_ROW_ATTN=0
-    /// turns it off.
+    /// rows keep the batched kernels) outside a verify, and for a hybrid's F32
+    /// cache below the split threshold. ZINC_VERIFY_ROW_ATTN=0 turns it off.
     /// With `gate` ([T, q_dim], the rows' attention gates), every row's output
     /// is also multiplied by sigmoid(gate) as sigmoid_mul would, in the
     /// attention's last launch (naive_attention_gate or
@@ -14766,6 +14766,10 @@ pub const ForwardCuda = struct {
         const d = self.d;
         if (!is_rocm or (self.q4 == null and !self.long_q8 and self.attn_split.size == 0) or !self.capture_spec_state or T > verify_attn_max_rows) return false;
         if (self.capturing or !envFlag("ZINC_VERIFY_ROW_ATTN", true)) return false;
+        // Until a row has the keys that decode splits, a hybrid's F32 cache keeps
+        // the batched kernels: naive_attention adds in another order, which
+        // changes words of short replies without being needed for speed.
+        if (self.q4 == null and !self.long_q8 and base + T < attn_split_min_keys) return false;
         const split = self.attn_split.size != 0;
         // Without split attention, decode's QSA kernel has no row form.
         if (qsa and !split) return false;
