@@ -94,7 +94,7 @@ struct DirectQueue {
     int fresh; // the next packet needs a system-scope acquire
     int after_copy; // the next launch waits for a copy, whatever its order
     char* landing; // pinned memory for cuda_download
-    CudaPipe copy; // copy_f32
+    CudaPipe copy; // copy_f32, which every module has
 };
 
 // The context whose queue is open. One at a time: freeing memory waits for it.
@@ -335,7 +335,8 @@ static hsa_status_t direct_in_executable(hsa_executable_t executable, void* data
 }
 
 // Look the kernel up in the code HIP has loaded. A name that two modules
-// define is ambiguous, so that kernel stays with HIP.
+// define is ambiguous, so that kernel stays with HIP; copy_f32 is the same in
+// all of them.
 static int direct_kernel(CudaCtx* ctx, CudaPipe* pipe) {
     if (pipe->direct) return pipe->direct > 0;
     pipe->direct = -1;
@@ -344,7 +345,7 @@ static int direct_kernel(CudaCtx* ctx, CudaPipe* pipe) {
     if (!pipe->name || pipe->owned_module || snprintf(name, sizeof name, "%s.kd", pipe->name) >= (int)sizeof name) return 0;
     DirectFind find = {.dq = dq, .name = name};
     dq->loader.hsa_ven_amd_loader_iterate_executables(direct_in_executable, &find);
-    if (find.found != 1 ||
+    if (find.found < 1 || (find.found > 1 && pipe != &dq->copy) ||
         dq->hsa_executable_symbol_get_info(find.symbol, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_OBJECT, &pipe->object) != HSA_STATUS_SUCCESS ||
         dq->hsa_executable_symbol_get_info(find.symbol, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_GROUP_SEGMENT_SIZE, &pipe->group_size) != HSA_STATUS_SUCCESS ||
         dq->hsa_executable_symbol_get_info(find.symbol, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_PRIVATE_SEGMENT_SIZE, &pipe->private_size) != HSA_STATUS_SUCCESS ||

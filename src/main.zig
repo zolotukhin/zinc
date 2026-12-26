@@ -61,6 +61,7 @@ const kv_storage_mod = @import("compute/kv_storage.zig");
 const native_memory_estimate = @import("gpu/native_memory_estimate.zig");
 const forward_cuda_gemma_mod = if (gpu.is_cuda) @import("compute/forward_cuda_gemma.zig") else struct {};
 const forward_inkling_mod = if (gpu.is_rocm) @import("compute/forward_inkling.zig") else struct {};
+const forward_glimmer_mod = if (gpu.is_rocm) @import("compute/forward_glimmer.zig") else struct {};
 const inkling_model = @import("model/inkling.zig");
 // CUDA/ROCm batched serving engine; inactive on Vulkan and Metal.
 const cuda_serve_mod = if (gpu.is_cuda) @import("server/cuda_serve.zig") else struct {};
@@ -197,6 +198,9 @@ comptime {
     _ = @import("compute/prompt_lookup.zig");
     _ = @import("compute/mtp_draft_vocab.zig");
     _ = @import("compute/slot_rings.zig");
+    _ = @import("compute/glimmer_rows.zig");
+    _ = @import("compute/draft_tree.zig");
+    _ = @import("compute/held_text.zig");
     _ = @import("compute/candidate_sampler.zig");
     _ = @import("server/http.zig");
     _ = @import("server/runtime.zig");
@@ -1972,6 +1976,11 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
         }
     }
 
+    if (try packedGlimmer(allocator, &model, config.context_length, 1)) |fwd| if (comptime gpu.is_rocm) {
+        defer fwd.deinit();
+        return runCudaDecode(fwd, &model, config, fwd.max_ctx, allocator);
+    };
+
     // Build the forward state. max_ctx must cover prompt + generated tokens.
     // gemma4 and Muse Glimmer use the dense transformer forward path
     // (forward_cuda_gemma.zig); the
@@ -2304,6 +2313,12 @@ const AcceleratorResources = struct {
         // and request slots, which share a fixed budget, are taken as asked.
         if (config.context_length == null and plan.kv == null)
             plan.context = fitLoadedQwen4Context(model.config, plan.context, kv_cache, freeBesideQwen4(model, device), device.totalMemory());
+        // This engine fits its context to what its weights leave, whose slots
+        // --parallel or its default counts.
+        if (try packedGlimmer(allocator, model, config.context_length, cudaServeSlotCount(config.max_parallel, false))) |fwd| if (comptime gpu.is_rocm) {
+            self.fwd = .{ .glimmer = fwd };
+            plan = .{ .slots = fwd.slots, .context = fwd.max_ctx };
+        };
         const slot_ctx = plan.context;
         self.slot_ctx = slot_ctx;
         // The Q8 cache serves one slot, except Qwen4's. ForwardCuda.initKv and
@@ -2314,7 +2329,9 @@ const AcceleratorResources = struct {
             log.err("the Q8 KV cache serves one request slot; pass --parallel 1", .{});
             return err;
         };
-        if (gpu.is_rocm and model.config.architecture == .inkling2_loop) {
+        if (self.fwd != null) {
+            // Muse Glimmer's packed engine
+        } else if (gpu.is_rocm and model.config.architecture == .inkling2_loop) {
             const fwd = try allocator.create(forward_inkling_mod.ForwardInkling);
             fwd.* = forward_inkling_mod.ForwardInkling.init(allocator, model, slot_ctx) catch |err| {
                 allocator.destroy(fwd);
@@ -2350,6 +2367,8 @@ const AcceleratorResources = struct {
             // Each request evicts the others' experts. On an RX 9070 XT two took
             // 3.6 s on one slot and 5.0 s on two, and four 5.7 s and 10.7 s.
             if (nslots > 1) log.warn("This card holds only part of Qwen4's experts, and {d} request slots compete for them: requests finish sooner one after another, with --parallel 1", .{nslots});
+        } else if (self.fwd.? == .glimmer) {
+            log.info("{d} request slot{s} of {d} tokens; pass --parallel or -c to choose", .{ nslots, if (nslots == 1) "" else "s", slot_ctx });
         } else if (model.config.architecture == .qwen4 and nslots == 1 and !config.max_parallel_explicit)
             log.info("Qwen4 serves one request slot; pass --parallel 2 to {d} to decode requests together", .{kv_storage_mod.qwen4_max_slots})
         else if (longQ8SingleSlot(config, model.config, model.placement.host_embeddings, max_ctx) or gemmaDefaultSingleSlot(config, model.config, model.placement.host_embeddings, max_ctx))
@@ -2399,6 +2418,7 @@ const AcceleratorResources = struct {
                 ptr.deinit();
                 self.allocator.destroy(ptr);
             } else unreachable,
+            .glimmer => |ptr| if (comptime gpu.is_rocm) ptr.deinit() else unreachable,
         };
         if (self.model) |model| {
             model.deinit();
@@ -2407,6 +2427,19 @@ const AcceleratorResources = struct {
         self.allocator.destroy(self);
     }
 };
+
+/// Muse Glimmer 1.5's engine with packed weights, if ZINC_GLIMMER_PACKED asks
+/// for it and the model's file has a shape it runs. `context` is `-c`; without
+/// it the engine takes what fits the card.
+fn packedGlimmer(allocator: std.mem.Allocator, model: *loader_cuda_mod.Model, context: ?u32, slots: u32) !?(if (gpu.is_rocm) *forward_glimmer_mod.ForwardGlimmer else noreturn) {
+    if (comptime !gpu.is_rocm) return null;
+    if (model.config.architecture != .muse_glimmer or !forward_glimmer_mod.ForwardGlimmer.wanted()) return null;
+    return forward_glimmer_mod.ForwardGlimmer.init(allocator, model, context, slots) catch |err| {
+        if (err != error.UnsupportedGlimmer) return err;
+        log.warn("ZINC_GLIMMER_PACKED: this file does not fit the packed engine; using the ordinary one", .{});
+        return null;
+    };
+}
 
 const AcceleratorManager = struct {
     allocator: std.mem.Allocator,
