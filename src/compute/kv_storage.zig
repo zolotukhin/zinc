@@ -62,25 +62,31 @@ pub fn rocmQ8Architecture(arch: Architecture) bool {
     return arch == .qwen35 or arch == .qwen2_moe or arch == .qwen4 or arch == .gemma;
 }
 
-/// Whether a Qwen 3.5-3.8 hybrid runs its long-context kernels
-/// (ForwardCuda.long_q8: split decode attention and F16 prompt tiles): its
-/// cache is Q8 and longer than `f32_max_context`. Qwen4 and Gemma 4 have their
-/// own long-context paths. An explicit ZINC_KV_CACHE=q8 at `f32_max_context` or
-/// less keeps the short-context kernels, as before the hybrids' 262,144-token
-/// default.
-pub fn hybridLongQ8(format: Format, arch: Architecture, max_ctx: u32) bool {
-    return format == .q8 and (arch == .qwen35 or arch == .qwen2_moe) and max_ctx > f32_max_context;
+/// Whether `arch` is a Qwen 3.5, 3.6 or 3.8 hybrid.
+pub fn isHybrid(arch: Architecture) bool {
+    return arch == .qwen35 or arch == .qwen2_moe;
 }
 
-test "a hybrid takes its long-context kernels only with a Q8 cache past 131,072 tokens" {
-    try std.testing.expect(hybridLongQ8(.q8, .qwen35, 262144));
-    try std.testing.expect(hybridLongQ8(.q8, .qwen2_moe, f32_max_context + 1));
-    // An explicit Q8 cache at or below the F32 limit keeps the short-context kernels.
-    try std.testing.expect(!hybridLongQ8(.q8, .qwen35, f32_max_context));
-    try std.testing.expect(!hybridLongQ8(.q8, .qwen35, 8192));
-    try std.testing.expect(!hybridLongQ8(.f32, .qwen35, 262144));
-    try std.testing.expect(!hybridLongQ8(.q8, .qwen4, 262144));
-    try std.testing.expect(!hybridLongQ8(.q8, .gemma, 262144));
+/// Whether a Qwen 3.5-3.8 hybrid's Q8 cache takes the kernels of its long
+/// default context (ForwardCuda.long_q8): on ROCm (`rocm`) at any length, so
+/// that a prompt reads and decodes alike whatever `-c` says; elsewhere past
+/// `f32_max_context`, where the cache is always an asked-for one. Qwen4 and
+/// Gemma 4 have their own long-context paths.
+pub fn hybridLongQ8(format: Format, arch: Architecture, max_ctx: u32, rocm: bool) bool {
+    return format == .q8 and isHybrid(arch) and (rocm or max_ctx > f32_max_context);
+}
+
+test "a hybrid's Q8 cache takes the long-context kernels at any length on ROCm" {
+    for ([_]Architecture{ .qwen35, .qwen2_moe }) |arch| {
+        try std.testing.expect(hybridLongQ8(.q8, arch, 262144, true));
+        try std.testing.expect(hybridLongQ8(.q8, arch, 2048, true));
+        // Elsewhere an asked-for Q8 cache at or below the F32 limit keeps the short-context kernels.
+        try std.testing.expect(hybridLongQ8(.q8, arch, f32_max_context + 1, false));
+        try std.testing.expect(!hybridLongQ8(.q8, arch, f32_max_context, false));
+        try std.testing.expect(!hybridLongQ8(.f32, arch, 262144, true));
+    }
+    try std.testing.expect(!hybridLongQ8(.q8, .qwen4, 262144, true));
+    try std.testing.expect(!hybridLongQ8(.q8, .gemma, 262144, true));
 }
 
 /// Q8 cache positions Qwen4's request slots have in device memory together

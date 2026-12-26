@@ -8,13 +8,13 @@ the largest capacity the engine could allocate.
 
 The ROCm Qwen cache format Q8 stores 32 values with one FP32 scale in each
 36-byte block. It changes the runtime KV representation; the GGUF file and
-weight quantization stay the same. Up to 131,072 tokens the cache is F32. Past
-that, one sequence or request slot of the Qwen 3.5, 3.6 and 3.8 hybrids and of
-[Qwen4 35B-A3B](#qwen4-35b-a3b) takes Q8 unless `ZINC_KV_CACHE` names a
-format: `f32` or `q8`. The hybrids' Q8 cache supports a single request slot, so
-their slots keep F32, and head dimensions must be divisible by 32. CUDA
-hardware, other model families, and multi-slot hybrid Q8 serving are outside
-this validation.
+weight quantization stay the same. Up to 131,072 tokens the cache is F32 where
+the card has room for it. Past that, one sequence or request slot of the Qwen
+3.5, 3.6 and 3.8 hybrids and of [Qwen4 35B-A3B](#qwen4-35b-a3b) takes Q8 unless
+`ZINC_KV_CACHE` names a format: `f32` or `q8`. The hybrids' Q8 cache supports a
+single request slot, so their slots keep F32, and head dimensions must be
+divisible by 32. CUDA hardware, other model families, and multi-slot hybrid Q8
+serving are outside this validation.
 
 Since the [262,144-token default](#qwen-35-36-and-38-the-262144-token-default),
 a managed Qwen 3.5, 3.6 or 3.8 model starts at its native window on ROCm:
@@ -66,14 +66,15 @@ Attention reconstructs values while reading the cache; it never allocates a
 second full F32 copy. Slot aliases use the active row size, including scales.
 NextN catch-up and speculative verification use the same format.
 
-Past 131,072 tokens decode splits each head's keys across workgroups (see
-[the default](#qwen-35-36-and-38-the-262144-token-default)); an explicit Q8
-cache at a shorter context keeps tiled online softmax. Prompt attention defaults
-to BLAS for batches of at least 256 queries. It packs queries by head, expands
-one 1,024-key Q8 tile at a time, computes QKᵀ, updates the running softmax and
-accumulates PV. The score buffer is bounded by query chunk size × heads ×
-1,024, rather than query chunk size × total context. GQA expansion is temporary
-and bounded by that key tile. No second full F32 cache is allocated.
+Decode splits each head's keys across workgroups in either cache, and prompt
+attention multiplies F16 tiles for batches of at least 64 queries; see [the
+default](#qwen-35-36-and-38-the-262144-token-default) for both.
+`ZINC_F32_ATTN_BLAS=0` gives a Q8 cache its earlier BLAS path back, for batches
+of at least 256 queries. It packs queries by head, expands one 1,024-key Q8 tile
+at a time, computes QKᵀ, updates the running softmax and accumulates PV. The
+score buffer is bounded by query chunk size × heads × 1,024, rather than query
+chunk size × total context. GQA expansion is temporary and bounded by that key
+tile. No second full F32 cache is allocated.
 
 Smaller batches use scalar tiled kernels. For 256-dimensional prompt attention,
 32 queries share a compressed 128-key tile in GPU shared memory. Four queries
@@ -83,12 +84,12 @@ Prompt scratch is bounded by `ZINC_PREFILL_CHUNK`, defaulting to 4,096.
 
 | Setting                  | Default    | Effect                                                                                                      |
 | ------------------------ | ---------- | ----------------------------------------------------------------------------------------------------------- |
-| `ZINC_KV_CACHE`          | by context | `f32` or `q8` chooses the cache; unset, Q8 past 131,072 tokens                                              |
+| `ZINC_KV_CACHE`          | by context | `f32` or `q8` chooses the cache; unset, Q8 past 131,072 tokens and where F32 leaves too little of the card  |
 | `ZINC_Q8_ATTN_BLAS`      | `1`        | Set `0` to compare scalar Q8 prefill                                                                        |
 | `ZINC_Q8_ATTN_F16`       | `0`        | Set `1` for FP16 matrix inputs and probabilities; scores, online-softmax state and accumulation remain FP32 |
 | `ZINC_PREFILL_CHUNK`     | `4096`     | Bounds prompt scratch; larger chunks use more VRAM                                                          |
-| `ZINC_ATTN_SPLIT`        | `1`        | Past 131,072 tokens, set `0` for one decode workgroup per head instead of split keys                        |
-| `ZINC_F32_ATTN_BLAS`     | `1`        | Set `0` for the Q8 BLAS prompt path past 131,072 tokens, or the F32 cache's own kernels at or below it      |
+| `ZINC_ATTN_SPLIT`        | `1`        | Set `0` for one decode workgroup per head instead of split keys                                             |
+| `ZINC_F32_ATTN_BLAS`     | `1`        | Set `0` for the Q8 BLAS prompt path, or an F32 cache's own kernels                                          |
 | `ZINC_F32_ATTN_FUSED`    | `1`        | Set `0` to keep the GEMM and separate softmax for every F16 key tile (ROCm)                                 |
 | `ZINC_F32_ATTN_FUSED_PV` | `1`        | Set `0` to keep the P.V GEMM after fused F16 key tiles (ROCm)                                               |
 | `ZINC_PROMPT_CACHE`      | `1`        | Set `0` to read every prompt in full, as the native-capacity validation does                                |
@@ -105,12 +106,12 @@ FP16 matrix inputs introduce another precision change. The first mixed-precision
 trial failed the original FP32-reference guard. That guard was not relaxed.
 Instead, the mode remained off by default and is checked against a separately
 declared reference: IEEE FP16 Q/K/V and unnormalized probabilities, with FP32
-softmax state and accumulation. (Past 131,072 tokens a Qwen 3.5-3.8 cache now
-takes F16 prompt tiles; see [the default](#qwen-35-36-and-38-the-262144-token-default).) It passes the same tolerance against that
-reference. Against FP32 matrix inputs over the same reconstructed Q8 cache,
-24,064 sampled outputs had
-**0.000183 RMSE** and **0.00296 maximum absolute error**. These are measurements
-of the sampled kernels, not a bound on model quality or all possible inputs.
+softmax state and accumulation. (Qwen 3.5-3.8 prompts now take F16 tiles by
+default; see [the default](#qwen-35-36-and-38-the-262144-token-default).) It
+passes the same tolerance against that reference. Against FP32 matrix inputs
+over the same reconstructed Q8 cache, 24,064 sampled outputs had **0.000183
+RMSE** and **0.00296 maximum absolute error**. These are measurements of the
+sampled kernels, not a bound on model quality or all possible inputs.
 
 A Q8 response need not match F32 byte for byte. Tool calls, streaming, retrieval
 and repository coding require separate model-level checks.
@@ -218,21 +219,25 @@ individual samples, failed trials and cleanup results.
 
 Managed `qwen35-9b-q4k-m`, `qwen36-27b-q4k-m` and `qwen38-27b-q4k-m` start at
 their native 262,144 tokens on ROCm when no `-c` is given. Past 131,072 tokens
-the cache is Q8, so a default start is a Q8 start; `ZINC_KV_CACHE=f32` and any
-`-c` of 131,072 or less keep F32. Without `-c`, ZINC lowers the default in
-4,096-token steps until the weights, KV cache, recurrent state, prefill and
-attention scratch and, with a NextN block, drafting state fit the card with
-1 GiB to spare; `--check` prints that plan. A server at such a context has one
-request slot. `--parallel 2` or more gives each slot an F32 cache of the
-longest context that fits.
+the cache is Q8, so a default start is a Q8 start. A shorter `-c` takes F32
+while the whole plan leaves 1 GiB of the card free, so that prompts can be read
+in chunks: up to 110,592 tokens of the 9B on a 16 GB card, or 77,824 of the 3.8
+27B on a 32 GB card. Above that one slot takes Q8 too. `ZINC_KV_CACHE=f32` or
+`q8` decides it instead. Without `-c`, ZINC lowers the default in 4,096-token
+steps until the weights, KV cache, recurrent state, prefill and attention
+scratch and, with a NextN block, drafting state fit the card with 1 GiB to
+spare; `--check` prints that plan. A server at such a context has one request
+slot. `--parallel 2` or more gives each slot an F32 cache of the longest context
+that fits. With a shorter `-c` and no `--parallel`, it takes as many of the
+usual four slots as the card holds with that room to spare: the 9B gets four
+slots of 16,384 tokens on a 16 GB card, three of 24,576 or two of 32,768.
 
-A long Q8 context also changes two kernels:
+Two kernels read either cache:
 
 - Decode attention splits each head's keys over up to 256 workgroups and
-  combines them, as Qwen4's does. That holds in the CLI, in a server slot and
-  in a NextN verify, which attends row by row with the same kernels, so
-  drafting keeps greedy output. `ZINC_ATTN_SPLIT=0` keeps one workgroup per
-  head.
+  combines them, as Qwen4's does. That holds in the CLI, in one or several
+  server slots and in a NextN verify, which attends row by row with the same
+  kernels. `ZINC_ATTN_SPLIT=0` keeps one workgroup per head.
 - Prompt attention multiplies F16 tiles of 1,024 keys, expanded once per KV
   head, with F32 scores and softmax state: Qwen4's prompt attention.
   `ZINC_F32_ATTN_BLAS=0` returns to the Q8 BLAS path with FP32 inputs. That
@@ -257,6 +262,27 @@ mean negative log-likelihood went from 0.3007 to 0.2954 (Qwen 3.8, 4K), 0.2459
 to 0.2443 (Qwen 3.8, 32K) and 0.1548 to 0.1547 (Qwen 3.6, 32K); the top token
 matched at 126 or 127 of 128 positions, the others near-ties.
 `ZINC_F32_ATTN_BLAS=0` keeps the F32 cache's own prompt kernels.
+
+An F32 cache, and a Q8 cache of 131,072 tokens or fewer, split decode attention
+in builds after 0.5.1. Before, one workgroup per head read every key, so a reply
+slowed down behind a long text. Qwen 3.5 9B on an RX 9070 XT, milliseconds a
+token at `-c 40960` for one request and `-c 18432` for each of several:
+
+| Tokens before the reply | About 50 | 1,900 | 4,430 | 8,680 | 15,000 | 26,209 |
+| ----------------------- | -------: | ----: | ----: | ----: | -----: | -----: |
+| One request, before     |     11.0 |  11.7 |  12.7 |  27.8 |   39.2 |   57.3 |
+| One request             |     11.0 |  11.3 |  11.7 |  12.2 |   12.9 |   14.0 |
+| Two at once, before     |     15.1 |  16.7 |  18.7 |  32.0 |   42.0 |        |
+| Two at once             |     15.1 |  15.7 |  16.4 |  17.4 |   18.6 |        |
+| Four at once, before    |     25.8 |  27.7 |  29.7 |  42.4 |   52.3 |        |
+| Four at once            |     25.7 |  26.8 |  28.1 |  30.0 |   32.3 |        |
+
+On the R9700, Qwen 3.8 27B went from 72 to 34 ms a token behind 10,900 tokens
+without drafting, and from 28.7 to 16.4 ms with it. The split adds the same
+products in another order, so a reply can be worded differently than before.
+Teacher-forced over 2,056 tokens of documentation, source code, blog posts and
+JSON, the 9B's mean negative log-likelihood was 1.305 before and 1.306 after,
+and its first choice was right 1,401 to 1,403 times with either.
 
 Measured on the R9700 with the managed Q4_K_M GGUFs, one server at the
 default context, prompt cache off. Prefill is the server's own prompt timing
@@ -293,10 +319,21 @@ token agrees, and the mean |Δ log p| of the second-named side's top token.
 llama.cpp's own `q8_0` cache kept its f16 greedy text for between 2 and 32 of
 the 32 tokens on the same prompts.
 
-On a 16 GB card the plan keeps 262,144 Q8 tokens of the 9B (about 12.6 GiB);
-the 27B models take the [reduced-memory placement](ROCM.md#larger-models-on-the-rx-9070-xt)
-and its tested 2,048 tokens. That is the computed plan; no 16 GB card was
-available to measure it.
+A 16 GB card keeps all 262,144 tokens of the 9B. The table is from an RX 9070 XT
+at that default, measured as above with ROCm 10.2 (2026-12-26). The server held
+10.4 GiB after loading and at most 12.9 GiB, and named all three passphrases of
+the longest prompt:
+
+| Prompt tokens | Prefill, tok/s | Decode after it, tok/s |
+| ------------: | -------------: | ---------------------: |
+|         4,160 |          4,588 |                   79.6 |
+|        32,110 |          4,230 |                   69.9 |
+|       131,154 |          3,185 |                   47.6 |
+|       261,947 |          2,411 |                   34.0 |
+
+The 27B models take the
+[reduced-memory placement](ROCM.md#larger-models-on-the-rx-9070-xt) there and
+its tested 2,048 tokens.
 
 ## Inkling 2 Mini: the 262,144-token default
 

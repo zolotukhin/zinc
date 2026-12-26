@@ -227,8 +227,10 @@ An installed Glimmer 1.0 keeps loading, with a warning at start, until
 `zinc model pull muse-glimmer-30b-q4k-m` replaces it with 1.5. It is 1 GB
 larger, so on this card its default stays at 2,048 tokens.
 
-Qwen 3.5 9B does not take this path. With its default of 262,144 tokens in Q8 it
-held 13.0 GiB of an RX 9070 XT at most, and wrote 76 to 88 tok/s.
+Qwen 3.5 9B does not need this: all of it fits a 16 GB card at its default of
+262,144 tokens. On the RX 9070 XT it reads a 32,110-token prompt at 4,230 tok/s
+and replies at 70 to 80 tok/s behind up to 32K tokens, 34 behind 262K
+([measurements](ROCM_NATIVE_CONTEXT.md#qwen-35-36-and-38-the-262144-token-default)).
 
 ## Qwen4 35B-A3B
 
@@ -570,8 +572,11 @@ cache and one request slot, lowered to what fits the card; the
 [measurements](ROCM_NATIVE_CONTEXT.md#qwen-35-36-and-38-the-262144-token-default)
 cover memory, recall, parity and speed on the 32 GB R9700. The Q8 cache
 applies from the first token, so a short prompt at the default context can
-differ slightly from F32 output. An explicit `-c` of 131,072 or less keeps the
-F32 cache and its kernels, so its output is what it was before this default.
+differ slightly from F32 output. An explicit `-c` of 131,072 or less takes the
+F32 cache where that leaves 1 GiB of the card free, and Q8 for one slot where it
+does not. Builds after 0.5.1 also decode up to four times faster behind long
+prompts in an F32 cache, in another order of additions, so a reply can be worded
+differently than before.
 F32 KV at 64K uses about 8.5 GiB for Qwen 3.8 27B including the NextN
 attention block, in addition to weights and runtime memory. Fit and an
 advertised capacity do not prove long-task quality.
@@ -613,7 +618,7 @@ it added 0.3 to 0.9% to the 9B's prompt rate and nothing on the 27Bs.
   instructions small even when the model advertises a large native window.
 - [Native context and Q8 KV](ROCM_NATIVE_CONTEXT.md) documents the Q8 cache
   that the Qwen models take past 131,072 tokens, `ZINC_KV_CACHE`, and the
-  hybrids' single-slot requirement. Shorter contexts keep F32 KV.
+  hybrids' single-slot requirement. Shorter contexts keep F32 KV where it fits.
 - [Qwen3.8 MTP results](ROCM_MTP_0_17.md) record model-native drafting,
   controls and matched measurements. Eligible Qwen3.8 models with a NextN
   block use MTP in CLI and single-slot serving; `ZINC_MTP=0` disables it.
