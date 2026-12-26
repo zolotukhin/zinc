@@ -218,6 +218,7 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | Level Zero (Intel) C ABI and kernels    | `src/level_zero/level_zero_shim.c`, `tools/level_zero_kernels.zig`                   |
 | Qwen chunked prefill and prompt reuse   | `src/compute/forward_cuda.zig`                                                       |
 | ROCm Qwen KV storage accounting         | `src/compute/kv_storage.zig`                                                         |
+| Prompts kept when they lose the cache   | `src/compute/prompt_store.zig`                                                       |
 | KL divergence vs reference logits       | `src/compute/kl_eval.zig` (`ZINC_KL_BASE`, native CUDA/ROCm CLI)                     |
 | Teacher-forced reply scoring            | `src/compute/teacher_force.zig` (`ZINC_TF_SCORE`), `tools/teacher_force.py`          |
 | CUDA/ROCm scheduler and slot lifecycle  | `src/server/cuda_serve.zig`                                                          |

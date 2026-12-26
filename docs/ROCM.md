@@ -413,6 +413,15 @@ builds after 0.5.1, the block drafter (below) as `dflash.gguf`. The download is
   reference `tools/validate_rocm_qwen4_slots.mjs` checks the pass against.
   Past 2,051 tokens the attention layers switch to QSA sparse attention,
   which has its own kernels for either KV cache.
+- **Conversations that take turns.** With one slot, a request that does not
+  continue the cached conversation (a title, a subagent, a second chat) no
+  longer costs it its cache. The rows the new request writes over are copied
+  to system memory, and back when the conversation goes on: on the R9700 one
+  of 371,621 tokens starts its next reply after 0.21 seconds, against 39.3
+  when it had to be read again. `ZINC_PROMPT_CACHE_MB` sets the memory this
+  may take (by default enough for two whole contexts and at least 8192, but
+  at most a quarter of what is available; `0` turns it off). See
+  [Conversations that take turns](ROCM_AGENT_CONTEXT.md#conversations-that-take-turns).
 - **Thinking.** `enable_thinking: true` sets the template's reasoning effort to
   `high`; false or unset sets it to `off`. On ROCm the reply carries the
   model's reasoning inline, ending at `</think>`, as it does for the other

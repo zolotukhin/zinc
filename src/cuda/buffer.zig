@@ -114,6 +114,16 @@ pub fn mapHostPages(ctx: ?*shim.CudaCtx, buf: *const CudaBuffer, at: usize, size
     return @as([*]u8, @ptrCast(cpu.?))[0..size];
 }
 
+/// ROCm only: `size` bytes of host memory that kernels read and write over the
+/// bus. HIP's own copies do not take it.
+pub fn createHostBuffer(ctx: ?*shim.CudaCtx, size: usize) !CudaBuffer {
+    const whole = std.mem.alignForward(usize, size, map_page);
+    var buf = try reserveBuffer(ctx, whole);
+    errdefer freeBuffer(&buf);
+    _ = try mapHostPages(ctx, &buf, 0, whole);
+    return buf;
+}
+
 /// Free the memory of every mapPages at byte `at` or after it, once all launches
 /// are done.
 pub fn unmapPages(ctx: ?*shim.CudaCtx, buf: *const CudaBuffer, at: usize) void {

@@ -180,3 +180,21 @@ test "a handler's timed wait returns empty while the request prefills, then its 
     try std.testing.expectEqual(@as(usize, 0), last.n);
     try std.testing.expect(last.finished);
 }
+
+test "a prompt is read on only while its client waits for it" {
+    var engine = try fixture(.{ .unavailable_reason = "" });
+    defer destroyFixture(&engine);
+    var chan = serving.ReqChannel{};
+    var other = serving.ReqChannel{};
+    var watch = serving.PromptWatch{ .engine = &engine, .id = try engine.submit(&.{ 1, 2 }, 4, &chan) };
+    _ = try engine.submit(&.{ 3, 4 }, 4, &other);
+    try std.testing.expect(!serving.PromptWatch.gone(&watch));
+    engine.cancel(&other);
+    try std.testing.expect(!serving.PromptWatch.gone(&watch));
+    engine.cancel(&chan);
+    try std.testing.expect(serving.PromptWatch.gone(&watch));
+    // A request that is no longer registered has no one waiting either.
+    chan.cancelled = false;
+    engine.finish(watch.id, &chan);
+    try std.testing.expect(serving.PromptWatch.gone(&watch));
+}

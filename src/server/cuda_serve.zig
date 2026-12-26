@@ -105,6 +105,16 @@ pub const Forward = union(enum) {
         }
     }
 
+    /// Between a prompt's chunks, ask `watch` whether to go on reading it
+    /// (error.PromptStopped); null reads every prompt to its end, as the other
+    /// models always do.
+    fn watchPrompt(self: Forward, watch: ?*PromptWatch) void {
+        switch (self) {
+            .gemma, .inkling, .glimmer => {},
+            .qwen => |q| q.prefill_stop = if (watch) |w| .{ .context = w, .stop = PromptWatch.gone } else null,
+        }
+    }
+
     fn allocSlots(self: Forward, nslots: u32, slot_ctx: u32) !void {
         switch (self) {
             .gemma => |g| try g.allocSlotKv(nslots, slot_ctx),
@@ -224,6 +234,18 @@ pub const ReqChannel = struct {
     prefill_includes_draft_priming: bool = false,
     decode_tokens: u64 = 0,
     decode_wall_ns: u64 = 0,
+};
+
+/// Whether the request whose prompt is being read is still wanted. Its client
+/// is checked every second meanwhile (nextChunkTimed).
+pub const PromptWatch = struct {
+    engine: *ServeEngine,
+    id: u64,
+
+    pub fn gone(context: *anyopaque) bool {
+        const self: *PromptWatch = @ptrCast(@alignCast(context));
+        return self.engine.requestCancelled(self.id);
+    }
 };
 
 /// Result of `nextChunk`: how many fresh tokens were copied into the caller's
@@ -1058,6 +1080,10 @@ pub const ServeEngine = struct {
         };
         const pf_t0 = if (timer_opt.*) |*tm| tm.read() else 0;
         const seed = q.prefillBatched(req.prompt_tokens) catch |err| {
+            if (@as(anyerror, err) == error.PromptStopped) {
+                self.finishSlot(slot_id);
+                return true;
+            }
             self.fwd.checkExecution() catch {
                 result.fallback_reason = "GPU execution failed during MTP prefill.";
                 self.recordMtpResult(id, result);
@@ -1186,6 +1212,9 @@ pub const ServeEngine = struct {
                     continue;
                 }
                 self.beginSampling(slot_id, req.id);
+                var watch = PromptWatch{ .engine = self, .id = req.id };
+                fwd.watchPrompt(&watch);
+                defer fwd.watchPrompt(null);
                 // Before any of the prompt runs: without this memory no
                 // fallback below could finish it either.
                 fwd.holdPrompt(np) catch |err| {
@@ -1217,6 +1246,10 @@ pub const ServeEngine = struct {
                         !std.mem.eql(u8, host_io.getenv("ZINC_BATCHED_PREFILL").?, "0"));
                 const batched = if (use_batched)
                     (self.prefillSlot(slot_id, req.prompt_tokens) catch |err| blk: {
+                        if (err == error.PromptStopped) {
+                            self.finishSlot(slot_id);
+                            continue;
+                        }
                         log.warn("request {d} batched slot prefill failed ({s}); resetting before fallback", .{ req.id, @errorName(err) });
                         // A failed chunk/layer may already have advanced the
                         // recurrent state. Restart the fallback at position 0
