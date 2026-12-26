@@ -66,7 +66,13 @@ pub const Span = extern struct { row: u32, rows: u32, slot: u32, key: u32, end: 
 pub const Kept = extern struct { row: u32, pos: u32, slot: u32, first: u32 = 0 };
 pub const none = std.math.maxInt(u32);
 
-pub const Token = struct { id: u32, pos: u32, slot: u32 = 0 };
+/// One row's token. `place` says where its keys and values go.
+pub const Token = struct { id: u32, pos: u32, slot: u32 = 0, place: Place = .text };
+
+/// A row of a text goes into the caches with its pass. The rows of a tree of
+/// drafts stay out of them until it is known which are right. A tree hangs on
+/// one token of its text, the root, and each draft continues a row before it.
+pub const Place = union(enum) { text, root, after: u32 };
 
 /// The length of a row's spans as a power of two: 128 keys in a sliding layer;
 /// in a global one as many as it takes to have no more than `max_spans`.
@@ -91,24 +97,34 @@ pub fn plainRow(token: Token) Row {
     return .{ .pos = token.pos, .slot = token.slot, .spans = .{ spanCount(.sliding, token.pos), spanCount(.global, token.pos) } };
 }
 
-/// Rows of a tree of drafts that hangs on the token at `root`, the first one
-/// not in the caches. `parents[i]` is the row that row i continues, an earlier
-/// one, or null for the root itself. No path may have more than 17 rows: a
-/// row's own keys and values have room for two blocks.
-pub fn treeRows(tokens: []const Token, parents: []const ?u32, out: []Row) void {
-    std.debug.assert(tokens.len <= max_tree and parents.len == tokens.len and out.len == tokens.len);
+/// The rows of a pass. Those of trees must be among the first `max_tree`, and
+/// a tree's root is the first token of its text that is not in the caches. No
+/// path of a tree may have more than 17 rows: a row's own keys and values have
+/// room for two blocks.
+/// @returns Whether any row is part of a tree.
+pub fn planRows(tokens: []const Token, out: []Row) bool {
+    std.debug.assert(out.len == tokens.len);
     for (out, tokens) |*row, token| row.* = plainRow(token);
-    for (0..out.len) |i| {
+    var trees = false;
+    for (tokens, 0..) |token, i| {
+        if (token.place == .text) continue;
+        std.debug.assert(i < max_tree);
+        trees = true;
         var at: u32 = @intCast(i);
         while (true) {
             out[at].below[i / 32] |= @as(u32, 1) << @intCast(i % 32);
-            at = parents[at] orelse break;
+            at = switch (tokens[at].place) {
+                .after => |row| row,
+                .root => break,
+                .text => unreachable,
+            };
         }
         const root = tokens[at].pos;
-        std.debug.assert(tokens[i].pos - root <= block);
+        std.debug.assert(token.pos - root <= block);
         out[i].tail = root / block;
         out[i].kept = root % block;
     }
+    return trees;
 }
 
 /// The first rows of `rows`, up to `most`, that can share a group: of one text,
@@ -245,18 +261,28 @@ test "a row is in one fold, which has all of its keys" {
 test "a tree's rows know the rows below them" {
     //      0 - 1 - 3
     //        \ 2 - 4 - 5
-    const parents = [_]?u32{ null, 0, 0, 1, 2, 4 };
+    const places = [_]Place{ .root, .{ .after = 0 }, .{ .after = 0 }, .{ .after = 1 }, .{ .after = 2 }, .{ .after = 4 } };
     const depth = [_]u32{ 0, 1, 1, 2, 2, 3 };
-    var tokens: [parents.len]Token = undefined;
-    for (&tokens, depth) |*token, k| token.* = .{ .id = 0, .pos = 1000 + k };
-    var rows: [parents.len]Row = undefined;
-    treeRows(&tokens, &parents, &rows);
     const below = [_]u32{ 0b111111, 0b001010, 0b110100, 0b001000, 0b110000, 0b100000 };
-    for (rows, below) |row, want| {
-        try std.testing.expectEqual(want, row.below[0]);
-        try std.testing.expectEqual(@as(u32, 0), row.below[1]);
-        try std.testing.expectEqual(@as(u32, 1000 / 16), row.tail);
-        try std.testing.expectEqual(@as(u32, 1000 % 16), row.kept);
+    // Alone, and behind rows of another text.
+    for ([_]u32{ 0, 5 }) |first| {
+        var tokens: [5 + places.len]Token = undefined;
+        for (tokens[0..first], 0..) |*token, i| token.* = .{ .id = 0, .pos = 70 + @as(u32, @intCast(i)), .slot = 1 };
+        for (tokens[first..][0..places.len], places, depth) |*token, place, k| token.* = .{ .id = 0, .pos = 1000 + k, .place = switch (place) {
+            .after => |row| .{ .after = first + row },
+            else => place,
+        } };
+        var rows: [tokens.len]Row = undefined;
+        const n = first + places.len;
+        try std.testing.expect(planRows(tokens[0..n], rows[0..n]));
+        for (rows[first..n], below) |row, want| {
+            try std.testing.expectEqual(want << @intCast(first), row.below[0]);
+            try std.testing.expectEqual(@as(u32, 0), row.below[1]);
+            try std.testing.expectEqual(@as(u32, 1000 / 16), row.tail);
+            try std.testing.expectEqual(@as(u32, 1000 % 16), row.kept);
+        }
+        for (rows[0..first], tokens[0..first]) |row, token| try std.testing.expectEqual(plainRow(token), row);
+        if (first > 0) try std.testing.expect(!planRows(tokens[0..first], rows[0..first]));
     }
 }
 
