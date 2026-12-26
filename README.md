@@ -20,16 +20,15 @@ Metal preview, a browser chat.
 
 **Qwen4 35B-A3B on one 32 GB Radeon AI PRO R9700 (ROCm):**
 
-- **Decodes nearly twice as fast as llama.cpp** with drafting off on both
-  (135.8–137.3 against 68.5–69.1 tok/s), and processes prompts 2.8–3.2× as
-  fast.
+- **Decodes 136–137 tok/s with drafting off** and processes the benchmark
+  prompts at 1,977–5,259 tok/s.
 - **Reaches 174–226 tok/s with MTP drafting on,** with the same greedy text
   as with it off on all four benchmark prompts.
 - **Serves a 393,216-token (384K) context by default.** It reads a
   387,090-token prompt in 68.8 seconds and recalled every code planted in it.
   After a 334,811-token prompt it still decodes 118 tok/s, 165 with drafting.
 
-The first two are from the [matched benchmark](#benchmarks) at a 4,096-token
+The first two are from the [benchmarks](#benchmarks) at a 4,096-token
 context, the last from [Long context](#long-context).
 
 ## Quick start
@@ -105,27 +104,28 @@ zinc --model-id inkling-2-mini-q4-0 --context 4096 \
 
 ### Latest results
 
-All results here are from one **Radeon AI PRO R9700 with ROCm on both
-engines**. Orange is ZINC, blue is llama.cpp, and each badge is ZINC's speed
-divided by llama.cpp's.
+All results here are from one **Radeon AI PRO R9700 with ROCm**. Each model
+has a bar with drafting off and, where such a run was recorded, one with
+drafting on.
 
 <a href="https://zolotukhin.ai/zinc/benchmarks/#rdna-rocm">
   <picture>
     <source media="(max-width: 767px) and (prefers-color-scheme: dark)" srcset="assets/rocm-r9700-benchmark-mobile-dark.svg">
     <source media="(max-width: 767px)" srcset="assets/rocm-r9700-benchmark-mobile.svg">
     <source media="(prefers-color-scheme: dark)" srcset="assets/rocm-r9700-benchmark-dark.svg">
-    <img src="assets/rocm-r9700-benchmark.svg" alt="Qwen4 35B-A3B and the other active models on Radeon AI PRO R9700 with ROCm and drafting off. Paired bars show ZINC and llama.cpp prefill and decode rates, with per-model dates and builds." width="100%">
+    <img src="assets/rocm-r9700-benchmark.svg" alt="ZINC speed on a Radeon AI PRO R9700 with ROCm, Quick chat prompt. Qwen4 35B-A3B processes the prompt at 1977.0 tok/s and generates 137.3 tok/s, 174.0 with MTP drafting. Inkling 2 Mini, Muse Glimmer 30B and Qwen 3.8 27B follow." width="100%">
   </picture>
 </a>
 
-The chart shows the Quick chat prompt with drafting off on both engines. The
-tables below add MTP on and off.
+The chart shows the Quick chat prompt. The tables below add the longer
+workloads.
 
 **How it was measured** (2026-12-18, ZINC `main` at `be6bea16`, on its way to
-0.5.1, against llama.cpp build 13438, `ce045362e`):
+0.5.1):
 
-- Each engine ran one reusable server per model, with the same GGUF, prompts,
-  context and KV cache format.
+- One reusable server per model and drafting mode answered all four prompts.
+- The context was 4,096 tokens (2,048 for Muse Glimmer 30B), with an F32 KV
+  cache (F16 for Inkling 2 Mini).
 - Greedy decoding, one warmup, then the median of three runs.
 
 ### MTP: what it is
@@ -141,52 +141,45 @@ one step can produce several tokens.
 
 ### Qwen4 35B-A3B, MTP off and on
 
-Decode speed in tokens per second, at a 4,096-token context:
+Tokens per second, at a 4,096-token context:
 
-| Workload          | Prompt → reply tokens | ZINC, MTP off | ZINC, MTP on | llama.cpp, MTP off | llama.cpp, MTP on |
-| ----------------- | --------------------- | ------------: | -----------: | -----------------: | ----------------: |
-| Quick chat        | 69 → 96               |         137.3 |    **174.0** |               69.1 |             115.0 |
-| Coding review     | 194 → 160             |         136.1 |    **210.6** |               68.6 |             118.7 |
-| Incident context  | 360 → 128             |         136.1 |    **204.8** |               68.5 |             115.7 |
-| Long coding draft | 91 → 256              |         135.8 |    **226.4** |               68.9 |             128.4 |
+| Workload          | Prompt → reply tokens | Prefill | Decode, MTP off | Decode, MTP on |
+| ----------------- | --------------------- | ------: | --------------: | -------------: |
+| Quick chat        | 69 → 96               |   1,977 |           137.3 |      **174.0** |
+| Coding review     | 194 → 160             |   3,778 |           136.1 |      **210.6** |
+| Incident context  | 360 → 128             |   5,259 |           136.1 |      **204.8** |
+| Long coding draft | 91 → 256              |   2,409 |           135.8 |      **226.4** |
 
-- **MTP off:** ZINC decodes 1.97–1.99× faster than llama.cpp and processes
-  prompts 2.8–3.2× faster (1,977–5,259 against 651–1,626 tok/s).
-- **MTP on:** each engine's MTP head drafts 3 tokens per step from the
-  model's Q8_0 MTP block. ZINC also drafts from earlier context when the
-  output repeats it, as it does by default.
-- **Effect on ZINC:** drafting made it 1.27–1.67× faster than with drafting
-  off, with identical text on all four prompts. It accepted 43–59% of drafted
-  tokens; the Quick chat reply accepts the fewest, so it gains the least.
-- llama.cpp's text changed with drafting on, so the dashboard gives no
-  ZINC/llama.cpp ratio for the MTP-on columns.
+- **Prefill** is with MTP off. With MTP on it is about 1% lower.
+- **MTP on:** the model's Q8_0 MTP block drafts 3 tokens per step. ZINC also
+  drafts from earlier context when the output repeats it, as it does by
+  default.
+- **Effect:** decode is 1.27–1.67× as fast as with drafting off, with
+  identical text on all four prompts. ZINC accepted 43–59% of drafted tokens;
+  the Quick chat reply accepts the fewest, so it gains the least.
 
 ### All measured models, MTP off and on
 
-Decode speed in tokens per second for the Long coding draft workload (a
-prompt of 73 to 92 tokens, then a 256-token reply):
+Tokens per second for the Long coding draft workload (a prompt of 73 to 92
+tokens, then a 256-token reply):
 
-| Model               | ZINC, MTP off | ZINC, MTP on | llama.cpp, MTP off | llama.cpp, MTP on |
-| ------------------- | ------------: | -----------: | -----------------: | ----------------: |
-| Qwen4 35B-A3B       |         135.8 |        226.4 |               68.9 |             128.4 |
-| Qwen 3.8 27B        |          32.7 |         79.6 |               32.4 |              61.4 |
-| Muse Glimmer 30B    |          33.3 |            — |               31.8 |                 — |
-| Inkling 2 Mini Q4_0 |          81.9 |         82.5 |               73.9 |             100.8 |
+| Model               | Prefill | Decode, MTP off | Decode, MTP on |
+| ------------------- | ------: | --------------: | -------------: |
+| Qwen4 35B-A3B       |   2,409 |           135.8 |          226.4 |
+| Qwen 3.8 27B        |     783 |            32.7 |           79.6 |
+| Muse Glimmer 30B    |     843 |            33.3 |              — |
+| Inkling 2 Mini Q4_0 |     781 |            81.9 |           82.5 |
 
-- **Qwen 3.8 27B:** drafting changed ZINC's greedy text on three of the
-  four prompts, so its MTP-on rows carry a caution on the dashboard.
-- **Muse Glimmer 30B** was measured with drafting off only, at a 2,048-token
-  context.
+- **Qwen 3.8 27B:** drafting changed the greedy text on three of the four
+  prompts, including this one. Those MTP-on rows carry a caution on the
+  dashboard.
+- **Muse Glimmer 30B** was measured with drafting off only.
 - **Inkling 2 Mini** drafts with the separate DSpark model rather than an MTP
-  block. On these short prompts DSpark gains ZINC little or nothing: 69–86
-  tok/s across the four workloads, against 81–85 with drafting off.
-  llama.cpp gains more from DSpark (71–101 tok/s) and is ahead of ZINC with
-  drafting on. Its text stayed the same on the Quick chat prompt and changed
-  on the other three. llama.cpp also processes Inkling's 213- and 336-token
-  prompts faster than ZINC (1,329 and 1,262 against 984 and 1,008 tok/s).
-- The [benchmark dashboard](https://zolotukhin.ai/zinc/benchmarks/) has
-  every workload, the sample spread and each build, including rows where
-  llama.cpp is ahead.
+  block. On these short prompts DSpark does not pay off: 69–86 tok/s across
+  the four workloads, against 81–85 with drafting off.
+- The [benchmark dashboard](https://zolotukhin.ai/zinc/benchmarks/) has every
+  GPU and workload, the slowest and fastest run behind each median, and the
+  build and date of each result.
 
 ### Long context
 
@@ -255,13 +248,10 @@ for their second turn together, against 33.9 s without
 
 ### Reproduce or read more
 
-- [Reproduce the suite](docs/BENCHMARKING.md). New campaigns
-  [refresh llama.cpp and pair MTP on/on and off/off](docs/BENCHMARKING.md#latest-llamacpp-and-matched-mtp-pairs).
+- [Reproduce the suite](docs/BENCHMARKING.md) on your own card.
 - Regenerate the chart from
   [`zinc-performance.json`](site/src/data/zinc-performance.json) with
   `bun tools/render_benchmark_svg.mjs --readme`.
-- [Matched 27B MTP comparison](docs/MATCHED_MTP_LLAMA_CPP.md) against current
-  llama.cpp, including the output differences still under investigation.
 - [Inkling 2 Mini on the RX 9070 XT and R9700](https://zolotukhin.ai/blog/2026-11-26-inkling-2-mini-amd-rx-9070-xt-radeon-ai-pro-r9700-benchmarks/):
   prefill, decode and DSpark.
 - [Zig 0.17 MTP optimization study](docs/ROCM_MTP_0_17.md), comparing two

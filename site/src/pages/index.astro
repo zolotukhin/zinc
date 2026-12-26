@@ -2,7 +2,7 @@
 import BaseLayout from '../layouts/BaseLayout.astro';
 import { getCollection } from 'astro:content';
 import benchmarkData from '../data/zinc-performance.json';
-import { rowsFor, scenarioOrder, overallRatio } from '../lib/benchmark-view';
+import { draftingMethod, formatNumber, metric, rowsFor, sampleCount, scenarioNames } from '../lib/benchmark-view';
 import { STABLE_RELEASE } from '../lib/docs-release-status';
 
 const allPosts = (await getCollection('posts', ({ data }) => !data.draft))
@@ -10,9 +10,6 @@ const allPosts = (await getCollection('posts', ({ data }) => !data.draft))
 const posts = allPosts.slice(0, 5);
 
 const rocmTarget = benchmarkData.targets.find((target: any) => target.id === 'rdna-rocm');
-const museGlimmer = rocmTarget?.models?.find((model: any) => model.id === 'muse-glimmer-30b-q4k-m');
-const median = (metric: any) => metric?.median ?? metric?.avg ?? null;
-const formatRate = (value: number | null, digits = 1) => value == null ? 'n/a' : value.toFixed(digits);
 const formatDate = (date: Date) => new Intl.DateTimeFormat('en-US', {
   month: 'short',
   day: 'numeric',
@@ -20,17 +17,14 @@ const formatDate = (date: Date) => new Intl.DateTimeFormat('en-US', {
   timeZone: 'UTC',
 }).format(date);
 
-const qwenRows = rocmTarget ? scenarioOrder.flatMap((scenario) =>
-  rowsFor(rocmTarget, scenario, 'off').filter((row) => row.model.id === 'qwen38-27b-q4k-m')
-) : [];
-const qwenCore = qwenRows.find((row) => row.id === 'core');
-const qwenComparable = qwenCore?.zinc;
-const qwenDecode = median(qwenComparable?.decode_tps);
-const qwenLlamaDecode = median(qwenCore?.baseline?.decode_tps);
-const qwenPrefill = median(qwenComparable?.prefill_tps);
-const qwenLlamaPrefill = median(qwenCore?.baseline?.prefill_tps);
-const qwenWorkloads = qwenRows.length;
-const qwenWins = qwenRows.filter((row) => (overallRatio(row) ?? 0) >= 1).length;
+const measuredWorkload = 'core';
+const measured = (id: string, mode: 'off' | 'on') => rocmTarget
+  ? rowsFor(rocmTarget, measuredWorkload, mode).find((row) => row.model.id === id && !row.zinc.unavailable_reason)
+  : undefined;
+const plain = measured('qwen4-35b-a3b-q4k-m', 'off');
+const drafted = measured('qwen4-35b-a3b-q4k-m', 'on');
+const museMode = measured('muse-glimmer-30b-q4k-m', 'off') ? 'off' : 'on';
+const muse = measured('muse-glimmer-30b-q4k-m', museMode);
 
 const modelWork = [
   {
@@ -42,7 +36,7 @@ const modelWork = [
   {
     name: 'Muse Glimmer 30B',
     kind: 'Local / dense',
-    note: `${formatRate(median(museGlimmer?.zinc?.decode_tps))} tok/s decode in the published ROCm suite.`,
+    note: `${formatNumber(metric(muse?.zinc.decode_tps))} tok/s decode with drafting ${museMode} in the published ROCm suite.`,
     href: 'https://huggingface.co/meta-models/Muse-Glimmer-30B-GGUF/blob/main/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf',
     external: true,
   },
@@ -97,25 +91,27 @@ const modelWork = [
         <p class="hardware-line">AMD / ROCm&nbsp;&nbsp;·&nbsp;&nbsp; Intel / Vulkan&nbsp;&nbsp;·&nbsp;&nbsp; Apple / Metal</p>
       </div>
 
-      <dl class="measurements">
-        <div>
-          <dt>Qwen 3.8 decode</dt>
-          <dd><strong>{formatRate(qwenDecode, 2)}</strong> tok/s</dd>
-          <small>{formatRate(qwenLlamaDecode, 2)} in llama.cpp</small>
-        </div>
-        <div>
-          <dt>Qwen 3.8 prefill</dt>
-          <dd><strong>{formatRate(qwenPrefill, 1)}</strong> tok/s</dd>
-          <small>{formatRate(qwenLlamaPrefill, 1)} in llama.cpp</small>
-        </div>
-        <div>
-          <dt>Workloads ahead</dt>
-          <dd><strong>{qwenWins}/{qwenWorkloads}</strong></dd>
-          <small>R9700 ROCm suite</small>
-        </div>
-      </dl>
+      {rocmTarget && plain && drafted && <>
+        <dl class="measurements">
+          <div>
+            <dt>Qwen4 prefill</dt>
+            <dd><strong>{formatNumber(metric(plain.zinc.prefill_tps))}</strong> tok/s</dd>
+            <small>{plain.zinc.prompt_tokens}-token prompt</small>
+          </div>
+          <div>
+            <dt>Qwen4 decode</dt>
+            <dd><strong>{formatNumber(metric(plain.zinc.decode_tps))}</strong> tok/s</dd>
+            <small>Drafting off</small>
+          </div>
+          <div>
+            <dt>Qwen4 decode</dt>
+            <dd><strong>{formatNumber(metric(drafted.zinc.decode_tps))}</strong> tok/s</dd>
+            <small>{draftingMethod(drafted.zinc)} drafting on</small>
+          </div>
+        </dl>
 
-      <p class="measurement-note">Same Radeon AI PRO R9700, model file, prompts, and reusable-server method. Speculative decoding is off for both engines. <a href="/zinc/benchmarks/#rdna-rocm">See the complete run and method →</a></p>
+        <p class="measurement-note">Qwen4 35B-A3B {plain.model.quant} on an {rocmTarget.machine.gpu} with {rocmTarget.methodology.zinc_backend}. {scenarioNames[measuredWorkload]} workload, medians of {sampleCount(plain.zinc.decode_tps)} runs at ZINC <code>{plain.provenance.zinc.commit.slice(0, 12)}</code>, measured {formatDate(new Date(plain.measured_at))}. <a href="/zinc/benchmarks/#rdna-rocm">See every model and workload →</a></p>
+      </>}
     </div>
   </section>
 

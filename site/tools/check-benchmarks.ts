@@ -7,14 +7,17 @@ import data from '../src/data/zinc-performance.json';
 import inklingPrefill from '../src/data/inkling-rx9070xt-prefill.json';
 import {
   aggregate,
+  draftingLabel,
+  formatDate,
+  formatDuration,
   formatNumber,
-  formatRatio,
-  hasMtpVariants,
-  overallRatio,
+  hasDraftingRuns,
+  phaseSeconds,
+  phaseWork,
   rowNotes,
   rowsFor,
   scenarioOrder,
-  speculationPair,
+  tokenSpan,
 } from '../src/lib/benchmark-view';
 
 // Run against a dev or production-preview server. External services are blocked
@@ -59,6 +62,18 @@ try {
   assert.equal(await page.locator('[data-benchmarks] h1').textContent(), 'Benchmarks');
   assert.equal(await page.locator('[data-bench-target-panel]:visible').count(), 1);
 
+  // The page presents ZINC's own runs. Recorded prompts and replies are shown
+  // verbatim and may name other software.
+  assert.match(await page.title(), /^ZINC Benchmarks\b/);
+  const ownText = await page.evaluate(() => {
+    const copy = document.documentElement.cloneNode(true) as HTMLElement;
+    copy
+      .querySelectorAll('[data-benchmarks] .prompt, [data-benchmarks] .preview')
+      .forEach((el) => el.remove());
+    return copy.outerHTML;
+  });
+  assert.doesNotMatch(ownText, /llama\.?cpp|llama-server/i);
+
   const jsonResponse = await context.request.get(`${base}/zinc/benchmarks.json`);
   assert.equal(jsonResponse.status(), 200);
   assert.match(jsonResponse.headers()['content-type'], /application\/json/);
@@ -96,9 +111,20 @@ try {
     await page.locator(`[data-bench-target-tab="${target.id}"]`).click();
     const panel = page.locator(`[data-bench-target-panel="${target.id}"]`);
     assert.equal(await panel.isVisible(), true);
-    assert.match(await panel.locator('.backend-comparison').innerText(), /ZINC:.*llama.cpp:/s);
-    for (const mode of hasMtpVariants(target) ? (['off', 'on'] as const) : (['off'] as const)) {
-      if (hasMtpVariants(target)) await panel.locator(`[data-mtp-mode="${mode}"]`).click();
+    // Machine, backend, commit and date lead every panel.
+    const heading = await panel.locator('.panel-header').innerText();
+    for (const text of [
+      target.machine.gpu,
+      target.machine.memory,
+      target.machine.os,
+      `${target.methodology.zinc_backend} backend`,
+      target.provenance.zinc.commit.slice(0, 12),
+      formatDate(target.generated_at),
+    ])
+      assert.ok(heading.includes(text), `${target.id}: ${text}`);
+    const modes = hasDraftingRuns(target) ? (['off', 'on'] as const) : (['off'] as const);
+    for (const mode of modes) {
+      if (modes.length > 1) await panel.locator(`[data-mtp-mode="${mode}"]`).click();
       for (const scenarioId of scenarioOrder) {
         const button = panel.locator(`[data-bench-scenario="${scenarioId}"]`);
         if ((await button.count()) === 0) continue;
@@ -107,28 +133,39 @@ try {
         assert.equal(await visible.count(), 1);
         const rows = rowsFor(target, scenarioId, mode);
         const summary = aggregate(rows);
-        assert.match(
-          await visible.locator('[data-summary="prefill"]').innerText(),
-          new RegExp(formatNumber(summary.prefill).replace('.', '\\.')),
-        );
-        assert.match(
-          await visible.locator('[data-summary="decode"]').innerText(),
-          new RegExp(formatNumber(summary.decode).replace('.', '\\.')),
-        );
+        for (const phase of ['prefill', 'decode'] as const) {
+          const average = summary[phase];
+          assert.equal(
+            (await visible.locator(`[data-summary="${phase}"]`).innerText()).replace(/\s+/g, ' '),
+            average == null ? '—' : `${formatNumber(average)} tok/s`,
+          );
+        }
+        const promptTokens = tokenSpan(rows, 'prompt_tokens');
         assert.equal(
-          await visible.locator('[data-summary="overall"]').innerText(),
-          summary.overall == null ? '—' : formatRatio(summary.overall),
+          (await visible.locator('[data-summary="tokens"]').innerText()).replace(/\s+/g, ' '),
+          promptTokens ? `${promptTokens} → ${tokenSpan(rows, 'generated_tokens')} tokens` : '—',
+        );
+        // Bars share one scale per phase across every row of both drafting modes.
+        const scale = Object.fromEntries(
+          (['prefill_tps', 'decode_tps'] as const).map((phase) => [
+            phase,
+            Math.max(
+              ...modes
+                .flatMap((other) => rowsFor(target, scenarioId, other))
+                .map((row) => row.zinc?.[phase]?.median ?? 0),
+            ),
+          ]),
         );
         for (const row of rows) {
           const card = visible.locator(`[data-bench-model="${row.model.id}"]`);
           const notes = rowNotes(row);
-          const comparisonNotes = card.locator('[data-comparison-notes]');
-          assert.equal(await comparisonNotes.count(), notes.length ? 1 : 0);
+          const recorded = card.locator('[data-row-notes]');
+          assert.equal(await recorded.count(), notes.length ? 1 : 0);
           if (notes.length) {
-            const text = await comparisonNotes.innerText();
+            const text = await recorded.innerText();
             for (const note of notes) assert.ok(text.includes(note.text));
             const notesAboveRates = await card.evaluate((model) => {
-              const note = model.querySelector('[data-comparison-notes]');
+              const note = model.querySelector('[data-row-notes]');
               const phase = model.querySelector('[data-phase]');
               return (
                 note != null &&
@@ -136,22 +173,29 @@ try {
                 note.getBoundingClientRect().bottom <= phase.getBoundingClientRect().top + 1
               );
             });
-            assert.ok(notesAboveRates, 'comparison notes must appear above rates');
+            assert.ok(notesAboveRates, 'row notes must appear above rates');
           }
-          for (const phase of ['prefill_tps', 'decode_tps']) {
-            for (const engine of ['zinc', 'baseline']) {
-              const value = row[engine]?.[phase]?.median ?? row[engine]?.[phase]?.avg;
-              assert.equal(
-                await card.locator(`[data-phase="${phase}"] [data-engine="${engine}"]`).innerText(),
-                value == null ? '—' : value.toFixed(1),
-              );
+          for (const phase of ['prefill_tps', 'decode_tps'] as const) {
+            const value = row.zinc?.[phase]?.median ?? row.zinc?.[phase]?.avg;
+            const cell = card.locator(`[data-phase="${phase}"]`);
+            assert.equal(
+              await cell.locator('[data-rate]').innerText(),
+              value == null ? '—' : value.toFixed(1),
+            );
+            const work = phaseWork(row.zinc, phase);
+            if (work) {
+              const text = await cell.locator('.phase-work').innerText();
+              assert.ok(text.startsWith(`${work.tokens} `), text);
+              assert.ok(text.endsWith(` in ${formatDuration(work.seconds)}`), text);
             }
+            const width = await cell
+              .locator('.bar-fill')
+              .evaluate((bar) => parseFloat((bar as HTMLElement).style.width));
+            assert.ok(Math.abs(width - (100 * (value ?? 0)) / scale[phase]) < 0.01, `${width}%`);
           }
-          const overall = overallRatio(row);
-          assert.equal(await card.locator('[data-overall]').innerText(), formatRatio(overall));
           assert.equal(
-            await card.locator('[data-overall]').getAttribute('class'),
-            overall == null ? 'neutral' : overall >= 1 ? 'ahead' : 'behind',
+            await card.locator('[data-total]').innerText(),
+            formatDuration(phaseSeconds(row.zinc)),
           );
           await card.locator('.row-evidence > summary').click();
           const zincEvidence = (label: string) =>
@@ -179,10 +223,7 @@ try {
             await card.locator('.prompt code').textContent(),
             row.prompt ?? 'Not recorded',
           );
-          assert.equal(
-            await card.locator('.mtp-badge').innerText(),
-            speculationPair(row.zinc, row.baseline).label,
-          );
+          assert.equal(await card.locator('.drafting-badge').innerText(), draftingLabel(row.zinc));
           await card.locator('.row-evidence > summary').click();
         }
         const url = new URL(page.url());
@@ -199,7 +240,7 @@ try {
   await page.waitForSelector('[data-benchmarks][data-initialized="true"]');
   assert.equal(await page.locator('[data-bench-target-panel="rdna"]').isVisible(), true);
 
-  const draftingTarget = data.targets.find(hasMtpVariants);
+  const draftingTarget = data.targets.find(hasDraftingRuns);
   assert.ok(draftingTarget, 'at least one published target has drafting measurements');
   await page.goto(`${base}/zinc/benchmarks/?workload=context-long&mtp=on#${draftingTarget.id}`);
   await page.waitForSelector('[data-benchmarks][data-initialized="true"]');
@@ -270,7 +311,7 @@ try {
       for (const target of data.targets) {
         await page.locator(`[data-bench-target-tab="${target.id}"]`).click();
         const current = page.locator(`[data-bench-target-panel="${target.id}"]`);
-        // Coding review also exercises early-stop and no-comparable-row states.
+        // Coding review also exercises a row without an average (Metal).
         await current.locator('[data-bench-scenario="context-medium"]').click();
         const overflow = await page.evaluate(
           () => document.documentElement.scrollWidth > innerWidth,

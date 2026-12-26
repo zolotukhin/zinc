@@ -37,7 +37,7 @@ body:
     id: comparison
     attributes:
       label: Compared against
-      placeholder: previous commit, main, llama.cpp baseline, older driver, older Mesa
+      placeholder: previous release or commit, main, older driver, older Mesa
     validations:
       required: true
 

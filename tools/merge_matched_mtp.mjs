@@ -5,10 +5,10 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import referencePin from '../config/benchmark-reference.json' with { type: 'json' };
-import releasePolicy from '../config/release/targets.json' with { type: 'json' };
-import { mtpModelId, mtpWorkloads } from './mtp_workloads.mjs';
+import { catalogPin, mtpModelId, workloadsFor } from './mtp_workloads.mjs';
 import {
   createStats,
+  defaultRdnaCases,
   mergeArtifacts,
   parseLlamaCppVersionOutput,
   requireObservedMtp,
@@ -25,7 +25,6 @@ const requiredHarness = [
   'tools/release_lib.py',
   'config/benchmark-reference.json',
 ];
-const modelPin = releasePolicy.models.find((model) => model.id === mtpModelId);
 const digest = (value) => /^[a-f0-9]{64}$/.test(value ?? '');
 const requireValue = (condition, message) => {
   if (!condition) throw new Error(message);
@@ -68,8 +67,20 @@ export function validateHarnessSources(report, commit) {
   }
 }
 
+// Reports from before the runner had a choice hold both engines and both modes.
+function treatmentsOf(report) {
+  const { engines = ['zinc', 'llama'], modes = ['off', 'on'] } = report.settings ?? {};
+  return { engines, modes, paired: engines.includes('llama') };
+}
+
 export function validateMatchedReport(report, { includeDrift = false } = {}) {
   requireValue(report.schema_version === 'zinc-matched-mtp-v1', 'Unknown campaign schema');
+  const { engines, modes, paired } = treatmentsOf(report);
+  requireValue(
+    ['zinc', 'zinc,llama'].includes(engines.join()) &&
+      ['off', 'on', 'off,on'].includes(modes.join()),
+    'Unknown engines or drafting modes',
+  );
   requireValue(
     report.protocol_passed === true && !report.error,
     'The complete protocol did not pass',
@@ -79,25 +90,31 @@ export function validateMatchedReport(report, { includeDrift = false } = {}) {
     'A failed output control needs explicit diagnostic inclusion',
   );
   requireValue(['vulkan', 'rocm'].includes(report.backend), 'Unknown native backend');
+  const pin = catalogPin(report.model?.id);
   requireValue(
-    report.model?.id === mtpModelId &&
-      report.model.sha256 === modelPin.sha256 &&
-      report.model.size_bytes === modelPin.size_bytes,
+    report.model.sha256 === pin.sha256 && report.model.size_bytes === pin.size_bytes,
     'Model identity differs',
   );
-  requireBenchmarkReference(
-    { commit: report.reference?.commit, sha256: report.reference?.server_sha256 },
-    referencePin.commit,
-  );
+  if (paired) {
+    requireValue(pin.id === mtpModelId && modes.length === 2, 'Unknown reference campaign');
+    requireBenchmarkReference(
+      { commit: report.reference?.commit, sha256: report.reference?.server_sha256 },
+      referencePin.commit,
+    );
+    requireValue(
+      digest(report.reference?.tokenizer_sha256) &&
+        Object.keys(report.reference.library_sha256 ?? {}).some((key) =>
+          key.startsWith('libggml'),
+        ) &&
+        Object.values(report.reference.library_sha256).every(digest),
+      'Reference libraries were not identified',
+    );
+  }
   requireValue(
-    digest(report.reference?.tokenizer_sha256) &&
-      Object.keys(report.reference.library_sha256 ?? {}).some((key) => key.startsWith('libggml')) &&
-      Object.values(report.reference.library_sha256).every(digest),
-    'Reference libraries were not identified',
-  );
-  requireValue(
-    /^[a-f0-9]{40}$/.test(report.zinc?.commit ?? '') && digest(report.zinc?.sha256),
-    'ZINC was not identified',
+    /^[a-f0-9]{40}$/.test(report.zinc?.commit ?? '') &&
+      digest(report.zinc?.sha256) &&
+      (paired || report.hardware?.gpu),
+    'ZINC and its GPU were not identified',
   );
   requireValue(
     requiredHarness.every((name) => digest(report.harness_sha256?.[name])) &&
@@ -112,45 +129,49 @@ export function validateMatchedReport(report, { includeDrift = false } = {}) {
   );
   const settings = report.settings;
   requireValue(
-    settings?.context === 4096 &&
-      settings.slots === 1 &&
-      settings.kv_cache === 'f32' &&
+    settings?.slots === 1 &&
+      Number.isSafeInteger(settings.context) &&
+      ['f32', 'f16', 'q8'].includes(settings.kv_cache) &&
       settings.temperature === 0 &&
       settings.seed === 0 &&
       settings.top_p === 1 &&
-      settings.prompt_cache === false,
+      settings.prompt_cache === false &&
+      (!paired ||
+        (settings.context === 4096 && settings.kv_cache === 'f32' && settings.drafts === 3)),
     'Campaign settings differ from the controlled protocol',
   );
   requireValue(
-    [settings.rounds, settings.runs, settings.warmup, settings.drafts].every(
-      Number.isSafeInteger,
-    ) &&
+    [settings.rounds, settings.runs, settings.warmup].every(Number.isSafeInteger) &&
       settings.rounds >= 3 &&
       settings.runs >= 3 &&
-      settings.warmup >= 1 &&
-      settings.drafts === 3,
+      settings.warmup >= 1,
     'The campaign lacks the full repeated matrix',
   );
+  const workloads = workloadsFor(pin.id);
   requireValue(
-    report.scenarios?.length === mtpWorkloads.length,
+    report.scenarios?.length === workloads.length,
     'A diagnostic subset cannot be published as a full campaign',
   );
-  for (const scenario of mtpWorkloads)
+  for (const scenario of workloads)
     requireValue(
       report.scenarios.find((row) => row.id === scenario.id)?.request_sha256 ===
         requestDigest(scenario.body),
       'A workload request differs from the canonical payload',
     );
   const expectedCount =
-    4 * mtpWorkloads.length * settings.rounds * (settings.warmup + settings.runs);
+    engines.length *
+    modes.length *
+    workloads.length *
+    settings.rounds *
+    (settings.warmup + settings.runs);
   requireValue(report.samples?.length === expectedCount, 'The sample matrix is incomplete');
   const identities = new Map();
   const observedDrift = [];
-  for (const scenario of mtpWorkloads) {
+  for (const scenario of workloads) {
     const promptCounts = [];
-    for (const engine of ['zinc', 'llama']) {
+    for (const engine of engines) {
       const hashes = {};
-      for (const mode of ['off', 'on']) {
+      for (const mode of modes) {
         const rows = report.samples.filter(
           (sample) =>
             sample.engine === engine && sample.mtp === mode && sample.scenario === scenario.id,
@@ -169,8 +190,14 @@ export function validateMatchedReport(report, { includeDrift = false } = {}) {
         }
         for (const sample of rows) {
           requireObservedMtp(sample, mode);
+          // ZINC alone may end a reply early. Two engines need equal budgets.
           requireValue(
-            sample.generatedTokens === scenario.max_tokens && sample.finish_reason === 'length',
+            sample.finish_reason === 'length'
+              ? sample.generatedTokens === scenario.max_tokens
+              : !paired &&
+                  sample.finish_reason === 'stop' &&
+                  sample.generatedTokens > 0 &&
+                  sample.generatedTokens <= scenario.max_tokens,
             'Output budgets differ',
           );
           requireValue(
@@ -204,7 +231,7 @@ export function validateMatchedReport(report, { includeDrift = false } = {}) {
         hashes[mode] = rows[0].content_sha256;
       }
       identities.set(engine + '/' + scenario.id, hashes);
-      if (hashes.off !== hashes.on)
+      if (modes.length === 2 && hashes.off !== hashes.on)
         observedDrift.push({
           engine,
           scenario: scenario.id,
@@ -233,37 +260,129 @@ export function validateMatchedReport(report, { includeDrift = false } = {}) {
   return identities;
 }
 
+/** The published target a report belongs to: --target, else the backend's R9700. */
+export function publishedTarget(data, report, id) {
+  const rocm = report.backend === 'rocm';
+  const targetId = id ?? (rocm ? 'rdna-rocm' : 'rdna');
+  const target = data.targets.find((entry) => entry.id === targetId);
+  requireValue(
+    target && targetId.endsWith('-rocm') === rocm,
+    'No published ' + report.backend + ' target ' + targetId,
+  );
+  // Another card's numbers must not land under this one's name.
+  const gpu = report.hardware?.gpu;
+  const chip = target.machine?.chip;
+  if (gpu && chip && !gpu.includes(chip)) {
+    const right = data.targets.find(
+      (entry) =>
+        entry.id.endsWith('-rocm') === rocm &&
+        entry.machine?.chip &&
+        gpu.includes(entry.machine.chip),
+    );
+    throw new Error(
+      targetId +
+        ' holds results of the ' +
+        chip +
+        '; this run used the ' +
+        gpu +
+        (right ? ' (--target ' + right.id + ')' : ''),
+    );
+  }
+  return target;
+}
+
+/** The model's own facts: its name, its file, its drafter and how it was served. */
+function modelRecord(report, original) {
+  const { model, settings, switches = {} } = report;
+  const { modes, paired } = treatmentsOf(report);
+  const names = defaultRdnaCases('').find((entry) => entry.id === model.id) ?? original;
+  requireValue(names?.label, 'No published name for ' + model.id);
+  const file = (name) =>
+    switches[name]?.sha256
+      ? { gguf_bytes: switches[name].size_bytes, gguf_sha256: switches[name].sha256 }
+      : undefined;
+  const set = Object.entries(switches).filter(([, value]) => typeof value === 'string');
+  return {
+    id: model.id,
+    label: names.label,
+    family: names.family,
+    quant: names.quant,
+    gguf_bytes: model.size_bytes,
+    gguf_sha256: model.sha256,
+    mtp_gguf: file('ZINC_MTP_SIDECAR'),
+    draft_gguf: file('ZINC_INKLING_DRAFT_MODEL') ?? file('ZINC_DFLASH'),
+    drafting: modes.includes('on') ? (report.drafting ?? 'nextn') : undefined,
+    notes: [
+      ...(set.length
+        ? ['Set for every run: ' + set.map((entry) => entry.join('=')).join(', ') + '.']
+        : []),
+      ...(settings.drafts && modes.includes('on')
+        ? ['Drafting on: up to ' + settings.drafts + ' drafts per step.']
+        : []),
+    ],
+    server_context_tokens: settings.context,
+    server_kv_cache: { zinc: settings.kv_cache, ...(paired ? { llama_cpp: 'f32' } : {}) },
+  };
+}
+
+function methodologyOf(report, original = {}) {
+  const { rounds, runs, warmup } = report.settings;
+  const shared = { ...original, runs: rounds * runs, warmup_runs: warmup };
+  if (treatmentsOf(report).paired)
+    return {
+      ...shared,
+      runner: 'Persistent server vs persistent server; no CLI fallback (matched 27B MTP refresh)',
+      zinc_backend: report.backend,
+      llama_backend: report.backend === 'rocm' ? 'ROCm (HIP)' : 'Vulkan',
+      notes: [
+        'The Qwen 3.8 27B refresh uses matched MTP on/on and off/off, F32 K/V, one slot, 4K context and nine measured requests per treatment. Other models retain their own original dates and provenance.',
+      ],
+    };
+  const { llama_backend, llama_device, ...zincOnly } = shared;
+  return {
+    ...zincOnly,
+    runner: 'Persistent ZINC server, no CLI fallback',
+    benchmark_style: 'Four workloads, one server per model and drafting mode',
+    zinc_backend: report.backend === 'rocm' ? 'HIP / ROCm' : 'Vulkan',
+    notes: [
+      `One single-slot server per model and drafting mode serves all four workloads. Each of the ${rounds} rounds starts new servers and has its own warmup.`,
+      'Temperature zero, seed zero, the listed prompt and output budgets, and prompt caching disabled.',
+      'Repeated requests gave the same text. The output check compares the texts with drafting on and off.',
+    ],
+  };
+}
+
 export function mergeMatchedReports(
   existing,
   reports,
-  { includeDrift = false, evidenceUrls = [] } = {},
+  { includeDrift = false, evidenceUrls = [], target: targetId } = {},
 ) {
   requireValue(
-    new Set(reports.map((report) => report.backend)).size === reports.length,
-    'Duplicate backend report',
+    new Set(reports.map((report) => report.backend + '/' + report.model?.id)).size ===
+      reports.length,
+    'Two reports measure the same model on the same backend',
   );
   let result = existing;
   for (const [index, report] of reports.entries()) {
     const identities = validateMatchedReport(report, { includeDrift });
-    const targetId = report.backend === 'rocm' ? 'rdna-rocm' : 'rdna';
-    const originalTarget = result.targets.find((target) => target.id === targetId);
-    const originalModel = originalTarget?.models.find((model) => model.id === mtpModelId);
-    requireValue(originalModel, 'No published target/model matches this campaign');
-    const { measurement_history: history = [], ...previousMeasurement } = originalModel;
+    const { modes, paired } = treatmentsOf(report);
+    const originalTarget = publishedTarget(result, report, targetId);
+    const originalModel = originalTarget.models.find((model) => model.id === report.model.id);
+    const { measurement_history: history = [], ...previousMeasurement } = originalModel ?? {};
     const sameCampaign =
-      originalModel.generated_at === report.completed_at &&
-      originalModel.provenance?.llama_cpp?.commit === report.reference.commit &&
-      originalModel.provenance?.zinc?.sha256 === report.zinc.sha256;
-    const measurementHistory = sameCampaign
-      ? history
-      : [
-          ...history,
-          {
-            ...previousMeasurement,
-            generated_at: previousMeasurement.generated_at ?? originalTarget.generated_at,
-            provenance: previousMeasurement.provenance ?? originalTarget.provenance,
-          },
-        ];
+      previousMeasurement.generated_at === report.completed_at &&
+      previousMeasurement.provenance?.zinc?.sha256 === report.zinc.sha256;
+    const measurementHistory =
+      !originalModel || sameCampaign
+        ? history
+        : [
+            ...history,
+            {
+              ...previousMeasurement,
+              generated_at: previousMeasurement.generated_at ?? originalTarget.generated_at,
+              provenance: previousMeasurement.provenance ?? originalTarget.provenance,
+            },
+          ];
     const provenance = {
       harness: { commit: report.harness_source_commit, path: 'tools/benchmark_matched_mtp.py' },
       zinc: {
@@ -271,14 +390,18 @@ export function mergeMatchedReports(
         version: report.zinc.commit.slice(0, 12),
         sha256: report.zinc.sha256,
       },
-      llama_cpp: {
-        commit: report.reference.commit,
-        version: parseLlamaCppVersionOutput(report.reference.version)?.version ?? null,
-        sha256: report.reference.server_sha256,
-        library_sha256: report.reference.library_sha256,
-      },
+      ...(paired
+        ? {
+            llama_cpp: {
+              commit: report.reference.commit,
+              version: parseLlamaCppVersionOutput(report.reference.version)?.version ?? null,
+              sha256: report.reference.server_sha256,
+              library_sha256: report.reference.library_sha256,
+            },
+          }
+        : {}),
     };
-    const scenarios = mtpWorkloads.map(({ body, ...scenario }) => {
+    const scenarios = workloadsFor(report.model.id).map(({ body, ...scenario }) => {
       const measurement = (mode) => {
         const stats = (engine) => {
           const samples = report.samples.filter(
@@ -289,6 +412,7 @@ export function mergeMatchedReports(
               sample.scenario === scenario.id,
           );
           const summary = createStats(engine === 'zinc' ? 'ZINC' : 'llama.cpp', samples);
+          summary.speculative_decoding.method = report.drafting ?? 'nextn';
           if (samples.some((sample) => sample.prefillTimingScope != null)) return summary;
           if (mode === 'off') summary.prefill_timing_scope = 'target-prefill';
           else if (engine === 'llama') summary.prefill_timing_scope = 'target-and-draft-prefill';
@@ -301,53 +425,54 @@ export function mergeMatchedReports(
           mode === 'on' && report.output_drift.some((entry) => entry.scenario === scenario.id);
         return {
           zinc: stats('zinc'),
-          baseline: stats('llama'),
+          ...(paired ? { baseline: stats('llama') } : {}),
           measured_at: report.completed_at,
           provenance,
           correctness_review: drift
             ? {
                 tone: 'caution',
                 label: 'MTP output differs',
-                note: 'At least one engine changed its complete greedy response between MTP modes. Raw timings are diagnostic; the exact-output control failed.',
+                note: paired
+                  ? 'At least one engine changed its complete greedy response between MTP modes. Raw timings are diagnostic; the exact-output control failed.'
+                  : 'Drafting changed the greedy output in ZINC.',
                 source_url: evidenceUrls[index],
               }
             : undefined,
           correctness_controls: {
             repeated_outputs_identical: true,
-            mtp_output_identical: !drift,
-            cross_engine_output_identical:
-              identities.get('zinc/' + scenario.id)[mode] ===
-              identities.get('llama/' + scenario.id)[mode],
+            ...(modes.length === 2 ? { mtp_output_identical: !drift } : {}),
+            ...(paired
+              ? {
+                  cross_engine_output_identical:
+                    identities.get('zinc/' + scenario.id)[mode] ===
+                    identities.get('llama/' + scenario.id)[mode],
+                }
+              : {}),
           },
         };
       };
-      return { ...scenario, ...measurement('on'), variants: { mtp_off: measurement('off') } };
+      // The page's main row has drafting on, if that was measured.
+      return modes.length === 2
+        ? { ...scenario, ...measurement('on'), variants: { mtp_off: measurement('off') } }
+        : { ...scenario, ...measurement(modes[0]) };
     });
+    const { machine, description, methodology } = originalTarget;
+    const os = report.hardware?.os;
     const incoming = {
       ...originalTarget,
       generated_at: report.completed_at,
       source: 'tools/benchmark_matched_mtp.py',
+      description: paired ? description : 'ZINC server measurements on ' + machine?.chip + '.',
+      machine: os ? { ...machine, os, machine_model: os } : machine,
       provenance,
-      methodology: {
-        ...originalTarget.methodology,
-        runner: 'Persistent server vs persistent server; no CLI fallback (matched 27B MTP refresh)',
-        zinc_backend: report.backend,
-        llama_backend: report.backend === 'rocm' ? 'ROCm (HIP)' : 'Vulkan',
-        runs: report.settings.rounds * report.settings.runs,
-        warmup_runs: report.settings.warmup,
-        notes: [
-          'The Qwen 3.8 27B refresh uses matched MTP on/on and off/off, F32 K/V, one slot, 4K context and nine measured requests per treatment. Other models retain their own original dates and provenance.',
-        ],
-      },
+      methodology: methodologyOf(report, methodology),
       models: [
         {
-          ...originalModel,
+          ...modelRecord(report, originalModel),
           measurement_history: measurementHistory,
           scenarios,
           provenance,
           generated_at: report.completed_at,
-          server_context_tokens: 4096,
-          server_kv_cache: { zinc: 'f32', llama_cpp: 'f32' },
           matched_mtp_evidence: {
             url: evidenceUrls[index],
             protocol_passed: true,
@@ -370,6 +495,7 @@ if (import.meta.main) {
     evidence: 'site/public/zinc/benchmarks',
     includeDrift: false,
     harnessCommit: null,
+    target: undefined,
   };
   for (let i = 2; i < process.argv.length; i++) {
     const flag = process.argv[i];
@@ -378,6 +504,7 @@ if (import.meta.main) {
     else if (flag === '--evidence-dir') args.evidence = process.argv[++i];
     else if (flag === '--include-diagnostics') args.includeDrift = true;
     else if (flag === '--harness-commit') args.harnessCommit = process.argv[++i];
+    else if (flag === '--target') args.target = process.argv[++i];
     else throw new Error('Unknown argument: ' + flag);
   }
   requireValue(args.reports.length > 0, 'Supply --report for each completed campaign');
@@ -388,14 +515,19 @@ if (import.meta.main) {
     validateHarnessSources(report, args.harnessCommit);
     report.harness_source_commit = args.harnessCommit;
   }
-  const names = reports.map(
-    (report) => report.completed_at.slice(0, 10) + '-matched-mtp-' + report.backend + '.json',
+  const existing = JSON.parse(await readFile(args.site, 'utf8'));
+  const names = reports.map((report) =>
+    [
+      report.completed_at.slice(0, 19).replaceAll(':', '-'),
+      publishedTarget(existing, report, args.target).id,
+      report.model.id + '.json',
+    ].join('-'),
   );
   const evidenceUrls = names.map((name) => '/zinc/benchmarks/' + name);
-  const existing = JSON.parse(await readFile(args.site, 'utf8'));
   const merged = mergeMatchedReports(existing, reports, {
     includeDrift: args.includeDrift,
     evidenceUrls,
+    target: args.target,
   });
   // Logs, argv, hosts and source paths never enter this public report schema.
   const serialized = JSON.stringify({ reports, merged });
@@ -408,8 +540,6 @@ if (import.meta.main) {
     await writeFile(path.join(args.evidence, names[index]), JSON.stringify(report, null, 2) + '\n');
   await writeFile(args.site, JSON.stringify(merged, null, 2) + '\n');
   console.log(
-    'Published ' +
-      reports.length +
-      ' matched MTP campaigns; failed output controls remain excluded.',
+    `Merged ${reports.length} report(s) into ${args.site}. A row whose text changed with drafting is flagged.`,
   );
 }

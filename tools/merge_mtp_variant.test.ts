@@ -76,7 +76,7 @@ function offFixture(overrides: Record<string, unknown> = {}) {
   };
 }
 
-test('mergeMtpVariant attaches the off-variant and compares it to the published baseline', () => {
+test('mergeMtpVariant attaches the off run alone, without the published baseline', () => {
   const site = siteFixture();
   const { merged, skipped } = mergeMtpVariant(site, offFixture(), 'rdna');
 
@@ -86,11 +86,47 @@ test('mergeMtpVariant attaches the off-variant and compares it to the published 
   const variant = site.targets[0].models[0].scenarios[0].variants.mtp_off;
   expect(variant.zinc.decode_tps.median).toBe(32.8);
   expect(variant.provenance.zinc.version).toBe('03a1d912b793');
-  // 32.8 / 31 of the same published llama.cpp baseline.
-  expect(Math.round(variant.comparison.pct_of_baseline)).toBe(106);
+  expect(variant.measured_at).toBe('2026-09-19T20:42:00.000Z');
+  // The published baseline comes from another run.
+  expect(Object.keys(variant)).not.toContain('baseline');
+  expect(Object.keys(variant)).not.toContain('comparison');
 
   // The MTP-on row itself is untouched.
-  expect(site.targets[0].models[0].scenarios[0].zinc.decode_tps.median).toBe(55);
+  const row: any = site.targets[0].models[0].scenarios[0];
+  expect(row.zinc.decode_tps.median).toBe(55);
+  expect(row.correctness_review).toBeUndefined();
+});
+
+test('mergeMtpVariant keeps a baseline from the same off run', () => {
+  const site = siteFixture();
+  const off: any = offFixture();
+  const baseline = (enabled?: boolean) => ({
+    name: 'llama.cpp',
+    decode_tps: metric(31),
+    prefill_tps: metric(184),
+    ...(enabled === undefined ? {} : { speculative_decoding: { enabled } }),
+  });
+  const variant = () => (site.targets[0].models[0].scenarios[0] as any).variants.mtp_off;
+  off.targets[0].models[0].scenarios[0].baseline = baseline(false);
+  mergeMtpVariant(site, off, 'rdna');
+  expect(Math.round(variant().comparison.pct_of_baseline)).toBe(106);
+  // An unrecorded drafting mode gives no ratio.
+  off.targets[0].models[0].scenarios[0].baseline = baseline();
+  mergeMtpVariant(site, off, 'rdna');
+  expect(variant().comparison).toBeNull();
+});
+
+test('mergeMtpVariant flags a drafting run whose greedy text differs', () => {
+  const site: any = siteFixture();
+  const row = site.targets[0].models[0].scenarios[0];
+  row.zinc.output_preview = 'The same reply.';
+  mergeMtpVariant(site, offFixture({ output_preview: 'The same reply.' }), 'rdna');
+  expect(row.correctness_review).toBeUndefined();
+  mergeMtpVariant(site, offFixture({ output_preview: 'Another reply.' }), 'rdna');
+  expect(row.correctness_review).toEqual({
+    tone: 'caution',
+    note: 'Drafting changed the greedy output in ZINC.',
+  });
 });
 
 test('mergeMtpVariant refuses an artifact that still had speculation enabled', () => {
@@ -109,11 +145,4 @@ test('mergeMtpVariant reports rows that have no published counterpart', () => {
 
 test('mergeMtpVariant rejects a target that is not published', () => {
   expect(() => mergeMtpVariant(siteFixture(), offFixture(), 'metal')).toThrow(/no target 'metal'/);
-});
-
-test('mergeMtpVariant cannot compare an unrecorded baseline mode', () => {
-  const site: any = siteFixture();
-  delete site.targets[0].models[0].scenarios[0].baseline.speculative_decoding;
-  mergeMtpVariant(site, offFixture(), 'rdna');
-  expect(site.targets[0].models[0].scenarios[0].variants.mtp_off.comparison).toBeNull();
 });

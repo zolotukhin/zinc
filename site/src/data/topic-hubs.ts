@@ -1,3 +1,6 @@
+import { formatDate, formatNumber, metric, rowsFor } from '../lib/benchmark-view';
+import benchmarkData from './zinc-performance.json';
+
 export type TopicHubLink = {
   title: string;
   href: string;
@@ -41,6 +44,22 @@ export type TopicHub = TopicHubBase & ({ guide: 'qwen38' } | {
   pitfalls: TopicHubBriefItem[];
   whatMatters: string[];
 });
+
+/** Inkling's published speed on one card, in each drafting mode that was measured. */
+function inklingSpeed(targetId: string) {
+  const target = benchmarkData.targets.find(({ id }) => id === targetId)!;
+  const names = { off: 'with drafting off', on: 'with DSpark' };
+  const runs = (['off', 'on'] as const).flatMap((mode) =>
+    rowsFor(target, 'context-long', mode)
+      .filter(({ model, zinc }) => model.id === 'inkling-2-mini-q4-0' && !zinc.unavailable_reason)
+      .map((row) => ({ ...row, name: names[mode] })),
+  );
+  const speeds = runs.map(
+    ({ zinc, name }) =>
+      `${formatNumber(metric(zinc.prefill_tps))} prefill and ${formatNumber(metric(zinc.decode_tps))} decode tok/s ${name}`,
+  );
+  return `On the ${runs[0].zinc.prompt_tokens}-token incident prompt, ZINC ROCm measured ${speeds.join(', and ')} (${formatDate(runs[0].measured_at)}).`;
+}
 
 export const topicHubs: TopicHub[] = [
   {
@@ -297,10 +316,10 @@ export const topicHubs: TopicHub[] = [
     shortTitle: 'Inkling 2 Mini',
     description: 'Run Inkling 2 Mini Q4_0 on the AMD Radeon RX 9070 XT or Radeon AI PRO R9700. Compare prefill, decode, DSpark, and measured context limits.',
     keywords: 'Inkling 2 Mini, Inkling 2 Mini AMD, Inkling 2 Mini RX 9070 XT, Inkling 2 Mini R9700, Inkling 2 Mini GGUF, Inkling 2 Mini ROCm, Inkling 2 Mini Vulkan, Inkling 2 Mini DSpark',
-    summary: 'Run Thinking Machines Lab’s Inkling 2 Mini on AMD RDNA4. See same-checkpoint prefill and decode comparisons with llama.cpp, plus context tests on the 16 GB RX 9070 XT and 32 GB Radeon AI PRO R9700.',
-    updated: '2026-11-27',
+    summary: 'Run Thinking Machines Lab’s Inkling 2 Mini on AMD RDNA4. See prefill and decode rates with DSpark drafting off and on, plus context tests on the 16 GB RX 9070 XT and 32 GB Radeon AI PRO R9700.',
+    updated: '2026-12-25',
     practicalAnswer: 'Install the ZINC 0.2.0 HIP / ROCm archive for Linux and pull the managed model inkling-2-mini-q4-0. Start with one request slot and a 4,096-token context on either card. ROCm, the AMD backend, also had the fastest measured ZINC decode.',
-    bestUse: 'Start here to choose a context budget, run the pinned GGUF, or compare ZINC and llama.cpp on the same AMD card.',
+    bestUse: 'Start here to choose a context budget, run the pinned GGUF, or decide whether DSpark drafting helps on your card.',
     status: [
       { label: 'Radeon RX 9070 XT', detail: 'The 16 GB card ran the 13.9 GiB Q4_0 checkpoint and a Q8_0 DSpark drafter at a 4,096-token context. A separate DSpark memory probe left 271 MiB free.' },
       { label: 'Radeon AI PRO R9700', detail: 'The 32 GB card recovered all three planted codes from a 62,591-token prompt in a 65,536-token window. Prefill took about 255 seconds.' },
@@ -310,13 +329,13 @@ export const topicHubs: TopicHub[] = [
       { label: 'Start with a 4K window', detail: 'Use one request slot and verify a complete response before increasing context or trying the experimental DSpark path.' },
     ],
     checklist: [
-      { label: 'Match the weights', detail: 'Use the same Q4_0 target GGUF in both engines and the same Q8_0 drafter when comparing DSpark.' },
+      { label: 'Match the weights', detail: 'Use the pinned Q4_0 target GGUF, and the same Q8_0 drafter in every DSpark run you compare.' },
       { label: 'Record draft settings', detail: 'The tuned RX 9070 XT run used five fixed drafts. The R9700 used adaptive depth up to seven.' },
     ],
     measurements: [
-      { label: 'RX 9070 XT at 4K', detail: 'On the incident-analysis prompt with DSpark, ZINC ROCm measured 743.58 prefill and 96.95 decode tok/s. llama.cpp Vulkan measured 373.47 prefill and 80.71 decode tok/s.' },
-      { label: 'R9700 at 4K', detail: 'On the same prompt with DSpark, ZINC ROCm measured 742.40 prefill and 91.35 decode tok/s. llama.cpp Vulkan measured 495.60 prefill and 62.34 decode tok/s.' },
-      { label: 'Drafting off and ROCm reference', detail: 'The benchmark article lists both cards with drafting off and on, and includes reference builds of llama.cpp v1.1.0 for ROCm and Vulkan.' },
+      { label: 'RX 9070 XT at 4K', detail: inklingSpeed('rdna-rx9070xt-rocm') },
+      { label: 'R9700 at 4K', detail: inklingSpeed('rdna-rocm') },
+      { label: 'Every workload', detail: 'The benchmark page lists both cards on four workloads with drafting off and on, with the commit, date and samples of each run.' },
     ],
     articleIdeas: [
       { label: 'Compare the cards', detail: 'Use the full benchmark table to compare the same 4,096-token setup before looking at the R9700’s separate long-context runs.' },
@@ -327,7 +346,7 @@ export const topicHubs: TopicHub[] = [
     ],
     whatMatters: [
       'Inkling stores 24 layers and runs the middle 12 three times, for 48 layer visits per generated token.',
-      'The published speed comparisons use the same GGUF, prompt and output budgets, one request slot, and medians from three runs after a warmup.',
+      'The published speeds use one pinned GGUF, fixed prompt and output budgets, one request slot, and medians from three runs after a warmup.',
     ],
     readNext: [
       {
@@ -387,7 +406,7 @@ export const topicHubs: TopicHub[] = [
       },
       {
         label: 'Link back to benchmarks',
-        detail: 'Readers landing from search need the current ZINC result, the llama.cpp baseline if available, and the exact hardware class.',
+        detail: 'Readers landing from search need the current ZINC result, its date, and the exact hardware class.',
       },
     ],
     checklist: [
@@ -491,7 +510,7 @@ export const topicHubs: TopicHub[] = [
       {
         title: 'ZINC Benchmarks',
         href: '/zinc/benchmarks/',
-        description: 'Current same-machine benchmark results for Gemma, Qwen, AMD, Metal, and baseline comparisons.',
+        description: 'Recorded ZINC results by GPU, backend, and model, with the commit and date of each run.',
       },
       {
         title: 'Running ZINC',
@@ -520,15 +539,15 @@ export const topicHubs: TopicHub[] = [
     slug: 'qwen3-8-local-inference',
     title: 'Qwen 3.8 27B local inference',
     shortTitle: 'Qwen 3.8',
-    updated: '2026-11-15',
-    description: 'Run Qwen 3.8 27B locally with ZINC: GGUF setup, AMD and Intel support, Apple Silicon preview, matched benchmarks, MTP and context memory.',
+    updated: '2026-12-25',
+    description: 'Run Qwen 3.8 27B locally with ZINC: GGUF setup, AMD and Intel support, Apple Silicon preview, measured speed, MTP and context memory.',
     keywords: 'Qwen 3.8, Qwen3.8 27B, Qwen 3.8 local inference, Qwen3.8 GGUF, Qwen 3.8 AMD, Qwen 3.8 Intel Arc, Qwen 3.8 Apple Silicon, Qwen MTP, ZINC',
     summary: 'Qwen 3.8 27B is a dense hybrid model for local chat and coding. Start with the pinned Q4_K_M download, choose a backend for your GPU, and size the context for the memory you actually have.',
     readNext: [
       {
-        title: 'Matched MTP against llama.cpp',
-        href: '/zinc/docs/matched-mtp-llama-cpp/',
-        description: 'The November 2 campaign: equal speculation settings, nine samples per cell, exact-output controls and retained failures.',
+        title: 'Qwen 3.8 MTP on ROCm',
+        href: '/zinc/docs/rocm-mtp-0-17/',
+        description: 'How the verifier batches a drafted cycle, what each change gained, and how the output was checked.',
       },
       {
         title: 'Client validation and task outcomes',
@@ -579,7 +598,7 @@ export const topicHubs: TopicHub[] = [
       },
       {
         question: 'Should I enable MTP for the first run?',
-        answer: 'Start with ZINC_MTP=0. The matched campaign found exact-output differences in one Vulkan MTP workload and every ROCm MTP-on workload. Evaluate the current implementation and your own task before treating speculative throughput as a benefit.',
+        answer: 'Start with ZINC_MTP=0. In the December 2026 runs on a Radeon AI PRO R9700, MTP raised decode speed on every workload, but it changed the exact greedy text on three of four ROCm workloads and on none of the four Vulkan workloads. Check your own task before treating speculative throughput as a benefit.',
       },
       {
         question: 'Does this setup accept images and video?',
@@ -591,11 +610,11 @@ export const topicHubs: TopicHub[] = [
     slug: 'amd-rdna4-llm-inference',
     title: 'AMD RDNA4 LLM Inference',
     shortTitle: 'AMD RDNA4',
-    description: 'A practical guide to local LLM inference on AMD RDNA4 GPUs: R9700, RX 9070 XT, HIP / ROCm, llama.cpp comparisons, prefill, decode, and ZINC.',
-    keywords: 'AMD RDNA4 LLM inference, Radeon AI PRO R9700 inference, RX 9070 XT LLM, AMD GPU local LLM, Vulkan LLM inference, ROCm HIP inference, llama.cpp RDNA4',
+    description: 'A practical guide to local LLM inference on AMD RDNA4 GPUs: R9700, RX 9070 XT, HIP / ROCm, prefill, decode, benchmark method, and ZINC.',
+    keywords: 'AMD RDNA4 LLM inference, Radeon AI PRO R9700 inference, RX 9070 XT LLM, AMD GPU local LLM, Vulkan LLM inference, ROCm HIP inference, RDNA4 LLM benchmark',
     summary: 'Use native HIP / ROCm for AMD RDNA4; Vulkan is the legacy AMD path. Stable qualification covers the R9700.',
     practicalAnswer: 'For local LLM inference on AMD RDNA4, HIP / ROCm is the ZINC path, with native AMD kernels and a qualified R9700 stack. Vulkan remains available only as the legacy AMD path. Other cards need their own runtime and model checks. Compare decode and prefill separately: decode is mostly memory and scheduling, while prefill needs batched kernels and model-aware tiling.',
-    bestUse: 'Use this page for readers choosing AMD hardware or validating whether local inference is real on RDNA4. The page should answer the hardware, driver, benchmark, and baseline questions before sending them to deep posts.',
+    bestUse: 'Use this page for readers choosing AMD hardware or validating whether local inference is real on RDNA4. The page should answer the hardware, driver, and benchmark questions before sending them to deep posts.',
     status: [
       {
         label: 'Best current answer',
@@ -603,7 +622,7 @@ export const topicHubs: TopicHub[] = [
       },
       {
         label: 'Reader problem',
-        detail: 'Readers need hardware fit, driver caveats, reproducible benchmark method, and a clear llama.cpp comparison before they trust the result.',
+        detail: 'Readers need hardware fit, driver caveats, and a reproducible benchmark method before they trust the result.',
       },
       {
         label: 'Main bottleneck',
@@ -616,8 +635,8 @@ export const topicHubs: TopicHub[] = [
         detail: 'The R9700-class 32 GB card changes which Qwen and Gemma models are realistic. RX 9070-class cards share RDNA4 behavior but fit fewer large targets.',
       },
       {
-        label: 'Benchmark against llama.cpp',
-        detail: 'Use the same machine, model file, quantization, prompt, output cap, warmup policy, and backend residency. Cross-machine screenshots are not evidence.',
+        label: 'Benchmark one change at a time',
+        detail: 'Keep the machine, model file, quantization, prompt, output cap, warmup policy, and backend residency fixed. Cross-machine screenshots are not evidence.',
       },
       {
         label: 'Tune the platform before the shader',
@@ -635,11 +654,11 @@ export const topicHubs: TopicHub[] = [
       },
       {
         label: 'Clean the node',
-        detail: 'Stop stale zinc, llama.cpp, and benchmark processes before publishing a comparison.',
+        detail: 'Stop stale inference and benchmark processes before publishing a measurement.',
       },
       {
         label: 'Lock the run shape',
-        detail: 'Use the same model file, quantization, prompt, max tokens, context, warmup, and endpoint across engines.',
+        detail: 'Use the same model file, quantization, prompt, max tokens, context, warmup, and endpoint in every run.',
       },
       {
         label: 'Separate CLI from server',
@@ -696,7 +715,7 @@ export const topicHubs: TopicHub[] = [
       'RDNA4 can run useful local LLMs through the ZINC HIP / ROCm backend; legacy Vulkan results are measured and reported separately.',
       'The R9700 is the strongest ZINC tuning target because 32 GB VRAM changes which Qwen and Gemma models fit.',
       'Prefill and decode are different workloads; a fast decode loop does not imply fast time-to-first-token.',
-      'llama.cpp is the comparison baseline, while ZINC maintains dedicated AMD kernels for its supported backends.',
+      'ZINC maintains dedicated AMD kernels for its supported backends, and every published result names its commit and ROCm version.',
     ],
     readNext: [
       {
@@ -722,7 +741,7 @@ export const topicHubs: TopicHub[] = [
       {
         title: 'How AMD Qwen decode passed llama.cpp in six weeks',
         href: '/blog/2026-05-09-how-we-made-amd-qwen-inference-faster-than-llama-cpp-in-six-weeks-on-the-radeon-ai-pro-r9700/',
-        description: 'The public comparison point against llama.cpp on the R9700.',
+        description: 'May 2026: six weeks of decode work on the R9700, change by change.',
       },
     ],
     docs: [
@@ -744,7 +763,7 @@ export const topicHubs: TopicHub[] = [
       {
         title: 'ZINC Benchmarks',
         href: '/zinc/benchmarks/',
-        description: 'Current public measurements across AMD, Metal, and baseline engines.',
+        description: 'Recorded ZINC measurements on AMD Radeon, Intel Arc, and Apple Silicon.',
       },
     ],
     related: ['qwen3-8-local-inference', 'gemma-local-inference', 'kv-cache-quantization'],
@@ -758,8 +777,8 @@ export const topicHubs: TopicHub[] = [
         answer: 'The Radeon AI PRO R9700 is the primary tuning target because it combines RDNA4 behavior with a 32 GB memory budget. RX 9070-class cards share the architecture but fit fewer large models.',
       },
       {
-        question: 'Why compare to llama.cpp?',
-        answer: 'llama.cpp is the strongest widely used local baseline with Vulkan and Metal support. ZINC compares against it on the same machine to avoid misleading cross-hardware numbers.',
+        question: 'How are the ZINC benchmarks measured?',
+        answer: 'Each published run uses one machine and one reusable server per model, with one discarded warmup and three measured requests per workload. The benchmark page lists the medians with the GPU, backend, ZINC commit, date and prompt sizes.',
       },
     ],
   },

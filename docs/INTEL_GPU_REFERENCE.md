@@ -65,12 +65,10 @@ recorded development archive. The Qwen3 0.6B starter passed API and native
 inference checks but failed its three coding tasks on both engines. Qwen 3.8's passing Intel qualification uses ordinary decode;
 Intel MTP remains experimental.
 
-Support does not establish a performance win. The latest recorded
+Published Intel rates are on the [benchmark page](/zinc/benchmarks/#intel). The
 [seven-model Intel diagnostic](INTEL_PERFORMANCE.md#recorded-diagnostic-and-next-bottlenecks)
-has ZINC behind llama.cpp on decode for every model, with mixed prefill results.
-It uses one measurement round and is not a headline campaign. Earlier benchmark
-rows below describe their own executables, settings and dates. New comparisons
-must refresh the upstream reference and pass the matched multi-round protocol.
+uses one measurement round and is not a headline campaign. Earlier benchmark
+rows below describe their own executables, settings and dates.
 
 Native Intel compute through Level Zero/SYCL is a subsequent milestone, described
 in the [Intel work plan](INTEL_PERFORMANCE.md#native-intel-compute-after-the-vulkan-milestone).

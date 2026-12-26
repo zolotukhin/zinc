@@ -1,11 +1,11 @@
 import { outputQualityStatus } from '../../../tools/benchmark_quality.mjs';
-import { prefillTimingsMatch, speculationPair } from '../../../tools/benchmark_speculation.mjs';
-export { prefillTimingsMatch, speculationPair } from '../../../tools/benchmark_speculation.mjs';
 
-// Presentation helpers. Published measurements stay immutable; each view selects
-// a complete recorded run before deriving any chart, summary, or timing.
+// Presentation helpers for ZINC's recorded runs. Published measurements stay
+// immutable; each view selects a complete recorded run before deriving any
+// chart, summary, or timing.
 export type BenchmarkRecord = Record<string, any>;
-export type MtpMode = 'off' | 'on';
+export type DraftingMode = 'off' | 'on';
+export type Phase = 'prefill_tps' | 'decode_tps';
 
 export const scenarioOrder = ['core', 'context-medium', 'context-long', 'decode-extended'];
 export const scenarioNames: Record<string, string> = {
@@ -26,8 +26,10 @@ export function formatNumber(value: number | null | undefined, digits = 1) {
     : 'Not recorded';
 }
 
-export function formatRatio(value: number | null) {
-  return value != null && Number.isFinite(value) ? `${value.toFixed(2)}×` : 'Not comparable';
+export function formatDuration(seconds: number | null | undefined) {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds)) return '—';
+  const milliseconds = Math.round(seconds * 1000);
+  return milliseconds < 1000 ? `${milliseconds} ms` : `${seconds.toFixed(2)} s`;
 }
 
 export function formatDate(iso: string | null | undefined) {
@@ -44,24 +46,38 @@ export function sourceUrl(commit: string | null | undefined, path: string) {
   return `https://github.com/zolotukhin/zinc/blob/${commit || 'main'}/${path}`;
 }
 
-export function commitUrl(project: 'zinc' | 'llama.cpp', commit: string) {
-  const repo = project === 'zinc' ? 'zolotukhin/zinc' : 'ggml-org/llama.cpp';
-  return `https://github.com/${repo}/commit/${commit}`;
+export function commitUrl(commit: string) {
+  return `https://github.com/zolotukhin/zinc/commit/${commit}`;
 }
 
 export function scenarios(model: BenchmarkRecord): BenchmarkRecord[] {
   return model.scenarios?.length ? model.scenarios : [{ ...model, id: 'core' }];
 }
 
-export function hasMtpVariants(target: BenchmarkRecord) {
+function drafts(run: BenchmarkRecord | undefined) {
+  return run?.speculative_decoding?.enabled === true;
+}
+
+/** Whether the target needs a drafting switch: any recorded run drafted. */
+export function hasDraftingRuns(target: BenchmarkRecord) {
   return target.models.some((model: BenchmarkRecord) =>
-    scenarios(model).some(
-      (scenario) =>
-        scenario.zinc?.speculative_decoding?.enabled &&
-        scenario.variants?.mtp_off?.zinc &&
-        !scenario.variants.mtp_off.zinc.unavailable_reason,
-    ),
+    scenarios(model).some((scenario) => drafts(scenario.zinc)),
   );
+}
+
+// Missing telemetry is unknown, never evidence that drafting was off.
+export function draftingLabel(run: BenchmarkRecord | undefined) {
+  if (run?.unavailable_reason === onlyDrafted) return 'Drafting off · not measured';
+  const drafting = run?.speculative_decoding;
+  if (typeof drafting?.enabled !== 'boolean') return 'Drafting not recorded';
+  if (!drafting.enabled) return 'Drafting off';
+  return `Drafting on · ${drafting.method === 'dflash' ? 'block drafter' : draftingMethod(run)}`;
+}
+
+// Short enough for a chart's bar, and for "... drafting" and "... draft acceptance".
+export function draftingMethod(run: BenchmarkRecord | undefined) {
+  const names: Record<string, string> = { dspark: 'DSpark', dflash: 'Block' };
+  return names[run?.speculative_decoding?.method] ?? 'MTP';
 }
 
 export function backendLabel(target: BenchmarkRecord) {
@@ -93,6 +109,71 @@ export function platformLabel(target: BenchmarkRecord) {
   );
 }
 
+export function protocolLabel(runner: string | null | undefined) {
+  if (/model-specific/i.test(runner ?? '')) return 'Protocol recorded per model';
+  if (/ZINC CLI/i.test(runner ?? '')) return 'ZINC command line';
+  if (/server/i.test(runner ?? '')) return 'Persistent server';
+  return 'Protocol not recorded';
+}
+
+// Some recorded protocol notes describe a second server that ran on the same
+// machine. The artifact keeps them as collected; these are the parts that
+// describe ZINC. A null entry says nothing about ZINC's run.
+const zincNotes: Record<string, string | null> = {
+  'Persistent ZINC server vs persistent llama.cpp server, no CLI fallback':
+    'Persistent ZINC server, no CLI fallback',
+  'Each engine serves all four workloads through one reusable single-slot server per model and drafting mode, with the same original GGUF and configured context.':
+    'One reusable single-slot server per model and drafting mode serves all four workloads, with the original GGUF and the configured context.',
+  'Temperature zero, seed zero, matched prompt and output budgets, and prompt caching disabled.':
+    'Temperature zero, seed zero, the listed prompt and output budgets, and prompt caching disabled.',
+  'The llama.cpp prompt slot is cleared before each measured request and warmup.': null,
+  'llama.cpp startup logs at verbosity 4 confirm that all model layers are on the GPU.': null,
+  'Both engines received the same pre-rendered Inkling final-answer prompt at thinking effort zero.':
+    'The server received a pre-rendered Inkling final-answer prompt at thinking effort zero.',
+  'Both engines received the same pre-rendered Muse Glimmer final-answer prompt at low reasoning strength.':
+    'The server received a pre-rendered Muse Glimmer final-answer prompt at low reasoning strength.',
+  "Qwen4 is measured at a 4,096-token context with F32 KV on both engines. ZINC's default serves 262,144 tokens with the Q8 cache.":
+    'Qwen4 is measured at a 4,096-token context with an F32 K/V cache.',
+  "Drafting on: both engines draft 3 tokens per step with the model's Q8_0 MTP block (llama.cpp loads it as the draft model).":
+    "Drafting on: 3 tokens are drafted per step with the model's Q8_0 MTP block.",
+  'Drafting off: both engines decode without speculation.':
+    'Drafting off: decoding runs without speculation.',
+  'Both servers used F16 K/V and ran with drafting disabled. All timed repeats were checked for consistent greedy output.':
+    'The server used an F16 K/V cache and ran with drafting disabled. All timed repeats were checked for consistent greedy output.',
+  'Both engines use F32 K/V storage. ZINC explicitly disables its Metal Q8 cache for this comparison.':
+    'The run uses an F32 K/V cache. The Metal Q8 cache is disabled.',
+  'The two larger models use 2,048-token contexts. Both engines use the original catalog weights.':
+    'The two larger models use 2,048-token contexts. All models use the original catalog weights.',
+  'The ZINC Vulkan rerun used ZINC_BATCHED_PREFILL=0, ZINC_MUSE_BATCHED=0, ZINC_PREFILL_SCRATCH_MB=96. Both engines used a 1,024-token context and the same GGUF.':
+    'This run used ZINC_BATCHED_PREFILL=0, ZINC_MUSE_BATCHED=0, ZINC_PREFILL_SCRATCH_MB=96 and a 1,024-token context.',
+  'ZINC reduced a 2,048-token request to 1,182 tokens on this Vulkan card. Both engines were rerun with a fixed 1,024-token window.':
+    'ZINC reduced a 2,048-token request to 1,182 tokens on this Vulkan card, so the run uses a fixed 1,024-token window.',
+};
+
+export function namesOtherEngine(text: string) {
+  return /llama[.-]?(?:cpp|cli|server)|\b(?:both|each) (?:engine|server)s?\b/i.test(text);
+}
+
+export function hasZincNote(text: string) {
+  return Object.hasOwn(zincNotes, text);
+}
+
+/** The part of a recorded note that describes ZINC's run, or null. */
+export function zincNote(text: string | null | undefined): string | null {
+  if (!text) return null;
+  if (hasZincNote(text)) return zincNotes[text];
+  return namesOtherEngine(text) ? null : text;
+}
+
+export function recordedNotes(notes: unknown): string[] {
+  return (Array.isArray(notes) ? notes : [])
+    .map((note) => zincNote(note))
+    .filter((note): note is string => note != null);
+}
+
+// A model can have a run with drafting on and none with it off.
+const onlyDrafted = 'Only a run with drafting on was recorded.';
+
 // ZINC's main model leads every benchmark table; the others follow by label.
 export const leadModelIds = ['qwen4-35b-a3b-q4k-m'];
 
@@ -101,58 +182,49 @@ function leadRank(id: string) {
   return index === -1 ? leadModelIds.length : index;
 }
 
-export function rowsFor(target: BenchmarkRecord, scenarioId: string, mode: MtpMode) {
+/**
+ * ZINC's recorded runs for one workload and drafting mode. Each row carries its
+ * own date and source: the run's, else its model's, else the target's.
+ */
+export function rowsFor(
+  target: BenchmarkRecord,
+  scenarioId: string,
+  mode: DraftingMode,
+): BenchmarkRecord[] {
   return target.models
     .flatMap((model: BenchmarkRecord) => {
-      const original = scenarios(model).find((scenario) => scenario.id === scenarioId);
-      if (!original) return [];
-      if (
-        mode === 'on' &&
-        !original.zinc?.speculative_decoding?.enabled &&
-        !original.baseline?.speculative_decoding?.enabled
-      )
-        return [];
-      const variant =
-        mode === 'off' && original.zinc?.speculative_decoding?.enabled
-          ? original.variants?.mtp_off
-          : null;
-      const missingOff =
-        mode === 'off' && original.zinc?.speculative_decoding?.enabled && !variant?.zinc;
-      const baseProvenance = {
-        ...target.provenance,
-        ...model.provenance,
-        harness: model.provenance ? (model.provenance.harness ?? null) : target.provenance?.harness,
-      };
-      const variantProvenance = variant?.provenance;
-      const provenance = variantProvenance
-        ? {
-            ...baseProvenance,
-            ...(variantProvenance.zinc ? variantProvenance : { zinc: variantProvenance }),
-          }
-        : baseProvenance;
-      const selected = variant
-        ? {
-            ...original,
-            ...variant,
-            baseline: variant.baseline ?? original.baseline,
-            output_quality: variant.output_quality,
-            correctness_review: variant.correctness_review,
-          }
-        : original;
+      const scenario = scenarios(model).find((entry) => entry.id === scenarioId);
+      if (!scenario) return [];
+      const drafted = drafts(scenario.zinc);
+      if (mode === 'on' && !drafted) return [];
+      const variant = mode === 'off' && drafted ? scenario.variants?.mtp_off : null;
+      const missingOff = mode === 'off' && drafted && !variant?.zinc;
+      const run = missingOff
+        ? { zinc: { unavailable_reason: onlyDrafted } }
+        : (variant ?? scenario);
+      const recorded = variant?.provenance ?? scenario.provenance;
+      const source = recorded
+        ? recorded.zinc
+          ? recorded
+          : { zinc: recorded }
+        : (model.provenance ?? target.provenance);
       return [
         {
-          ...selected,
-          ...(missingOff
-            ? {
-                zinc: { unavailable_reason: 'A run with MTP off was not recorded.' },
-                comparison: null,
-              }
-            : {}),
+          id: scenario.id,
+          prompt: scenario.prompt,
+          prompt_mode: scenario.prompt_mode,
+          max_tokens: scenario.max_tokens,
+          zinc: run.zinc,
+          output_quality: run.output_quality,
+          correctness_review: run.correctness_review,
           model,
-          provenance,
+          provenance: {
+            zinc: source?.zinc ?? target.provenance?.zinc,
+            harness: source?.harness ?? null,
+          },
           measured_at:
             variant?.measured_at ??
-            original.measured_at ??
+            scenario.measured_at ??
             model.generated_at ??
             target.generated_at,
         },
@@ -165,127 +237,97 @@ export function rowsFor(target: BenchmarkRecord, scenarioId: string, mode: MtpMo
     );
 }
 
-export function phaseSeconds(engine: BenchmarkRecord | undefined): number | null {
-  const prompt = engine?.prefill_tokens ?? engine?.prompt_tokens;
-  const generated = engine?.generated_tokens;
-  const prefill = metric(engine?.prefill_tps);
-  const decode = metric(engine?.decode_tps);
-  if (
-    !Number.isFinite(prompt) ||
-    !Number.isFinite(generated) ||
-    prompt < 0 ||
-    generated <= 0 ||
-    (prompt > 0 && (prefill == null || prefill <= 0)) ||
-    decode == null ||
-    decode <= 0
-  )
-    return null;
-  return (prompt > 0 ? prompt / prefill! : 0) + generated / decode;
+/** Tokens and seconds behind one phase rate, from the recorded medians. */
+export function phaseWork(run: BenchmarkRecord | undefined, phase: Phase) {
+  const tokens =
+    phase === 'prefill_tps' ? (run?.prefill_tokens ?? run?.prompt_tokens) : run?.generated_tokens;
+  const rate = metric(run?.[phase]);
+  if (!Number.isFinite(tokens) || tokens <= 0 || rate == null || rate <= 0) return null;
+  return { tokens: tokens as number, seconds: tokens / rate };
 }
 
-export function promptParity(row: BenchmarkRecord) {
-  const zinc = row.zinc?.prompt_tokens;
-  const llama = row.baseline?.prompt_tokens;
-  if (!Number.isFinite(zinc) || !Number.isFinite(llama)) return null;
-  // Match the harness: a one-token BOS accounting difference is allowed.
-  return Math.abs(zinc - llama) <= 1;
-}
-
-export function overallRatio(row: BenchmarkRecord): number | null {
-  const zincSeconds = phaseSeconds(row.zinc);
-  const llamaSeconds = phaseSeconds(row.baseline);
-  const generated = row.zinc?.generated_tokens;
-  if (
-    !prefillTimingsMatch(row.zinc, row.baseline) ||
-    promptParity(row) !== true ||
-    qualityStatus(row).tone === 'caution' ||
-    !Number.isFinite(generated) ||
-    generated !== row.baseline?.generated_tokens ||
-    !Number.isFinite(row.max_tokens) ||
-    generated < row.max_tokens ||
-    zincSeconds == null ||
-    llamaSeconds == null
-  )
-    return null;
-  return llamaSeconds / zincSeconds;
-}
-
-export function rateRatio(row: BenchmarkRecord, phase: 'prefill_tps' | 'decode_tps') {
-  if (qualityStatus(row).tone === 'caution' || !speculationPair(row.zinc, row.baseline).matched)
-    return null;
-  if (phase === 'prefill_tps' && !prefillTimingsMatch(row.zinc, row.baseline)) return null;
-  const zinc = metric(row.zinc?.[phase]);
-  const llama = metric(row.baseline?.[phase]);
-  return zinc != null && zinc > 0 && llama != null && llama > 0 ? zinc / llama : null;
+/** Prefill plus decode time. A fully cached prompt has no prefill work. */
+export function phaseSeconds(run: BenchmarkRecord | undefined): number | null {
+  const decode = phaseWork(run, 'decode_tps');
+  const prefill =
+    (run?.prefill_tokens ?? run?.prompt_tokens) === 0 ? 0 : phaseWork(run, 'prefill_tps')?.seconds;
+  return decode && prefill != null ? prefill + decode.seconds : null;
 }
 
 export function aggregate(rows: BenchmarkRecord[]) {
   const completed = rows.filter(
     (row) => (metric(row.zinc?.decode_tps) ?? 0) > 0 && qualityStatus(row).tone !== 'caution',
   );
-  const comparable = completed.filter((row) => overallRatio(row) != null);
-  const mean = (phase: string) => {
+  const mean = (phase: Phase) => {
     const values = completed
       .map((row) => metric(row.zinc?.[phase]))
       .filter((value): value is number => value != null);
     return values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null;
   };
-  const zincSeconds = comparable.reduce((sum, row) => sum + phaseSeconds(row.zinc)!, 0);
-  const llamaSeconds = comparable.reduce((sum, row) => sum + phaseSeconds(row.baseline)!, 0);
   return {
     prefill: mean('prefill_tps'),
     decode: mean('decode_tps'),
-    overall: zincSeconds > 0 ? llamaSeconds / zincSeconds : null,
-    comparable: comparable.length,
     completed: completed.length,
     total: rows.length,
   };
+}
+
+/** Smallest and largest recorded token count: "53–70", or "96" when equal. */
+export function tokenSpan(rows: BenchmarkRecord[], field: 'prompt_tokens' | 'generated_tokens') {
+  const counts = rows.map((row) => row.zinc?.[field]).filter((count) => Number.isFinite(count));
+  if (!counts.length) return null;
+  const smallest = Math.min(...counts);
+  const largest = Math.max(...counts);
+  return smallest === largest ? String(smallest) : `${smallest}–${largest}`;
 }
 
 export function sampleCount(summary: any): number | null {
   return Array.isArray(summary?.samples) ? summary.samples.length : null;
 }
 
+/** Slowest and fastest measured run behind a median: "136.9–137.5". */
+export function sampleRange(summary: any) {
+  return Number.isFinite(summary?.min) && Number.isFinite(summary?.max)
+    ? `${formatNumber(summary.min)}–${formatNumber(summary.max)}`
+    : 'Not recorded';
+}
+
 export function barWidth(value: number | null, maximum: number) {
   return value != null && value > 0 && maximum > 0 ? (100 * value) / maximum : 0;
 }
 
+// A review can cover either server of a recorded run. A finding flags a ZINC row
+// unless it is only about the other server's output.
+function flagsZinc(review: BenchmarkRecord | undefined) {
+  if (review?.tone !== 'caution') return false;
+  const note = review.note ?? '';
+  return !/llama\.?cpp/i.test(note) || /\b(?:ZINC|both)\b/i.test(note);
+}
+
 export function qualityStatus(row: BenchmarkRecord) {
   // A later correctness finding applies to the whole recorded model run,
-  // including every scenario and MTP variant; fluent previews cannot clear it.
-  if (row.model?.correctness_review?.tone === 'caution') return row.model.correctness_review;
-  if (row.correctness_review?.tone === 'caution') return row.correctness_review;
+  // including every scenario and drafting mode; fluent previews cannot clear it.
+  if (flagsZinc(row.model?.correctness_review)) return row.model.correctness_review;
+  if (flagsZinc(row.correctness_review)) return row.correctness_review;
   const observed = outputQualityStatus(row.zinc?.output_preview, row.zinc?.generated_tokens);
-  return row.output_quality?.tone === 'caution' ? row.output_quality : observed;
+  return flagsZinc(row.output_quality) ? row.output_quality : observed;
 }
 
 export function rowNotes(row: BenchmarkRecord): { text: string; href?: string }[] {
   const notes: { text: string; href?: string }[] = [];
-  const warning = row.zinc?.unavailable_reason ?? row.baseline?.unavailable_reason;
-  if (warning)
+  if (row.zinc?.unavailable_reason)
     notes.push({
-      text: 'A measurement is unavailable. See the published data for the recorded failure.',
-    });
-  const quality = qualityStatus(row);
-  const pairing = speculationPair(row.zinc, row.baseline);
-  if (pairing.note) notes.push({ text: pairing.note });
-  if (pairing.matched && !prefillTimingsMatch(row.zinc, row.baseline))
-    notes.push({
-      text: 'MTP prefill timers cover different or unrecorded work, including draft priming. Prefill and summed-phase ratios are excluded; compare the recorded full HTTP request latency.',
+      text:
+        row.zinc.unavailable_reason === onlyDrafted
+          ? `${onlyDrafted} Set speculative decoding to On to see it.`
+          : 'This measurement is unavailable. The details below give the recorded reason.',
     });
   // Missing telemetry must not hide a later correctness review of the same run.
+  const quality = qualityStatus(row);
   if (quality.tone === 'caution')
     notes.push({
-      text: `${quality.note} The chart retains the recorded rates. This run is excluded from speed comparisons.`,
+      text: `${quality.note} The recorded rates are shown and left out of the averages.`,
       href: quality.source_url,
-    });
-  else if (!warning && promptParity(row) === false)
-    notes.push({
-      text: 'Different prompt token counts. Per-token rates are indicative; excluded from the overall comparison.',
-    });
-  else if (!warning && prefillTimingsMatch(row.zinc, row.baseline) && overallRatio(row) == null)
-    notes.push({
-      text: 'Output budgets differ, a run stopped early, or phase telemetry is incomplete. Excluded from the overall comparison.',
     });
   return notes;
 }

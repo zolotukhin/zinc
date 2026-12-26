@@ -23,22 +23,27 @@ import {
   canonicalModelIdFromPath,
   collectRemoteZincTuningEnv,
   compareModelsByName,
+  cudaMethodology,
   detectRdnaServerStartupFailure,
   DEFAULT_LOCAL_MODEL_ROOT,
   defaultCudaCases,
   defaultIntelCases,
   defaultMetalCases,
   discoverMetalCases,
+  engineRecord,
   defaultMaxTokensForModelId,
   defaultPromptForModelId,
   defaultRdnaCases,
   defaultScenarioDefsForModel,
   guessFamily,
+  intelMethodology,
   llamaBackendLabel,
   llamaDeviceArgs,
   localZincCommand,
   mergeArtifacts,
   measuredRunRange,
+  measuresBaseline,
+  metalMethodology,
   outputQualityStatus,
   parseArgs,
   parseDotEnv,
@@ -54,6 +59,7 @@ import {
   remoteSshFailureSummary,
   RETIRED_BENCHMARK_MODEL_IDS,
   rdnaEnvValue,
+  rdnaMethodology,
   rdnaNodeEnvKey,
   rdnaTargetIdentity,
   intelZincCommand,
@@ -65,6 +71,7 @@ import {
   resolveLocalLlamaServer,
   rdnaDpmNormalizeScript,
   summarizeValues,
+  usage,
   validateZincBackend,
   verifyRemoteRocmDevice,
   zincServerTimingWaitSeconds,
@@ -254,6 +261,55 @@ test('parseArgs reads suite options', () => {
   expect(args.writeSiteData).toBe(false);
   expect(args.scenarios && [...args.scenarios]).toEqual(['core', 'decode-extended']);
   expect(args.models && [...args.models]).toEqual(['gemma4-26b-a4b-q4k-m', 'qwen35-9b-q4k-m']);
+});
+
+test('a run measures ZINC alone unless the baseline is asked for', () => {
+  expect(parseArgs([]).phase).toBe('zinc');
+  expect(measuresBaseline(parseArgs([]))).toBe(false);
+  for (const phase of ['all', 'baseline'])
+    expect(measuresBaseline(parseArgs(['--phase', phase]))).toBe(true);
+  expect(() => parseArgs(['--phase', 'llama'])).toThrow('Expected zinc, all, or baseline');
+
+  // The options a benchmark needs come first and name no second engine.
+  const [options, internal] = usage().split('Internal, not part of a published run:');
+  expect(options).not.toMatch(/llama|baseline|both .*engines/i);
+  expect(internal).toContain('Measure ZINC only (default)');
+  expect(internal).toContain('config/benchmark-reference.json');
+});
+
+test('a ZINC-only run writes nothing about a second engine', () => {
+  const rows = {
+    metal: metalMethodology,
+    rdna: (args: ReturnType<typeof parseArgs>) => rdnaMethodology(args, 'ROCm0'),
+    cuda: cudaMethodology,
+    intel: intelMethodology,
+  };
+  for (const [target, methodology] of Object.entries(rows)) {
+    const alone = methodology(parseArgs(['--target', target, '--runs', '5']));
+    expect(JSON.stringify(alone)).not.toMatch(/llama|baseline|engine/i);
+    expect(alone.runner).toContain('ZINC');
+    expect(alone.runs).toBe(5);
+    expect(alone.notes).toContain(benchmarkStatisticsNote(5, 1));
+
+    const both = methodology(parseArgs(['--target', target, '--phase', 'all']));
+    expect(both.runner).toContain('llama.cpp');
+    expect(both.llama_backend).toBeTruthy();
+    expect(both.llama_device).toBeTruthy();
+    expect(both.zinc_backend).toBe(alone.zinc_backend);
+  }
+  const zinc = { version: 'v1', commit: 'abc' };
+  expect(engineRecord(parseArgs([]), zinc, { commit: 'def' })).toEqual({ zinc });
+  expect(engineRecord(parseArgs(['--phase', 'all']), zinc, { commit: 'def' })).toEqual({
+    zinc,
+    llama_cpp: { commit: 'def' },
+  });
+  const notes = [
+    ...defaultMetalCases('/models'),
+    ...defaultRdnaCases('/models'),
+    ...defaultCudaCases('/models'),
+    ...defaultIntelCases('/models'),
+  ].flatMap((entry) => entry.notes);
+  expect(notes.join('\n')).not.toMatch(/llama\.cpp|comparison/i);
 });
 
 test('parseArgs reads Intel suite options', () => {
@@ -487,7 +543,8 @@ test('ROCm names ZINC KV storage explicitly to match the baseline', async () => 
   expect(q8.llamaKvCache).toBe('q8_0');
   expect(q8.env.ZINC_KV_CACHE).toBe('q8');
   expect(q8.env.ZINC_KV_Q8).toBe('1');
-  await expect(rocm('--rdna-llama-kv', 'f16')).rejects.toThrow('matched --rdna-llama-kv');
+  expect((await rocm('--rdna-kv', 'q8_0')).env.ZINC_KV_CACHE).toBe('q8');
+  await expect(rocm('--rdna-kv', 'f16')).rejects.toThrow('choose f32 or q8_0 with --rdna-kv');
 });
 
 test('the llama-cli fallback gets the context and KV flags of the server baseline', async () => {
@@ -745,7 +802,7 @@ test('default Intel cases use the remote managed cache layout', () => {
   expect(gemma?.model_path).toBe('/remote/cache/gemma4-26b-a4b-q4k-m/model.gguf');
   expect(gemma?.prompt_mode).toBe('chat');
   expect(gemma?.context_tokens).toBe(512);
-  expect(gemma?.notes).toEqual(['Intel Arc Vulkan comparison against llama.cpp on the same host']);
+  expect(gemma?.notes).toEqual(['Intel Arc through Vulkan']);
 });
 
 test('default CUDA cases exclude unvalidated Qwen 3.8 and retired Qwen 3.5 and 3.6 rows', () => {
@@ -1967,6 +2024,182 @@ test('mergeArtifacts can preserve missing phase data for split benchmark runs', 
   expect(model?.baseline?.decode_tps.median).toBe(100);
   expect(model?.comparison?.pct_of_baseline).toBe(120);
   expect(model?.scenarios[0]?.comparison?.pct_of_baseline).toBe(120);
+});
+
+// A published row and everything recorded with it, as an earlier paired run left it.
+const pairedRun = (median: number) => ({
+  zinc: {
+    name: 'ZINC',
+    speculative_decoding: { enabled: true, method: 'nextn' },
+    prompt_tokens: 53,
+    generated_tokens: 96,
+    decode_tps: { median, samples: [median] },
+    prefill_tps: { median: 900, samples: [900] },
+    output_preview: 'This plan explains the command shape and the warmup policy.',
+  },
+  baseline: {
+    name: 'llama.cpp',
+    speculative_decoding: { enabled: true, method: 'nextn' },
+    prompt_tokens: 53,
+    generated_tokens: 96,
+    decode_tps: { median: 50, samples: [50] },
+    prefill_tps: { median: 800, samples: [800] },
+  },
+  output_review: { on: { tone: 'caution', note: 'Drafting changed the greedy output in ZINC.' } },
+  variants: { mtp_off: { zinc: { speculative_decoding: { enabled: false } } } },
+});
+const pairedModel = (id: string) => ({
+  id,
+  label: id,
+  gguf_bytes: 10,
+  gguf_sha256: 'old-file',
+  drafting: 'nextn',
+  zinc: pairedRun(80).zinc,
+  baseline: pairedRun(80).baseline,
+  scenarios: [
+    { id: 'core', label: 'Quick Chat', max_tokens: 96, ...pairedRun(80) },
+    { id: 'context-medium', label: 'Coding Review', max_tokens: 96, ...pairedRun(70) },
+  ],
+});
+const publishedPair = () => ({
+  schema_version: 1,
+  targets: [
+    {
+      id: 'rdna-rocm',
+      label: 'AMD RDNA · ROCm',
+      generated_at: '2026-12-18T00:00:00.000Z',
+      provenance: { zinc: { commit: 'old-zinc' }, llama_cpp: { commit: 'old-llama' } },
+      methodology: { runner: 'ZINC server vs llama.cpp server on the same RDNA node' },
+      models: [pairedModel('kept'), pairedModel('rerun')],
+    },
+  ],
+});
+const zincOnlyRun = (scenarioIds: string[]) => ({
+  id: 'rdna-rocm',
+  label: 'AMD RDNA · ROCm',
+  generated_at: '2027-01-05T00:00:00.000Z',
+  provenance: { zinc: { commit: 'new-zinc' } },
+  methodology: rdnaMethodology(parseArgs(['--target', 'rdna']), 'ROCm0'),
+  models: [
+    {
+      id: 'rerun',
+      label: 'rerun',
+      baseline: null,
+      comparison: null,
+      scenarios: scenarioIds.map((id) => ({
+        id,
+        label: id,
+        max_tokens: 96,
+        zinc: { ...pairedRun(100).zinc, speculative_decoding: { enabled: false } },
+        comparison: null,
+      })),
+    },
+  ],
+});
+
+test('a full ZINC-only run leaves no baseline behind', () => {
+  const merged = mergeArtifacts(publishedPair(), [zincOnlyRun(['core', 'context-medium'])]);
+  const target = merged.targets[0];
+  expect(target.models.map((model: { id: string }) => model.id)).toEqual(['rerun']);
+  expect(target.provenance).toEqual({ zinc: { commit: 'new-zinc' } });
+  expect(JSON.stringify(target)).not.toMatch(/llama\.cpp|llama_cpp|"baseline":\{/);
+  expect(target.summary.compared_models).toBe(0);
+});
+
+test('a ZINC-only rerun of one model never sits beside its old baseline', () => {
+  const merged = mergeArtifacts(publishedPair(), [zincOnlyRun(['core', 'context-medium'])], {
+    preserveMissingPhases: true,
+  });
+  const target = merged.targets[0];
+  const [kept, rerun] = target.models;
+  expect(rerun.id).toBe('rerun');
+  expect(rerun.zinc.decode_tps.median).toBe(100);
+  expect(rerun.baseline).toBeNull();
+  expect(rerun.comparison).toBeNull();
+  expect(rerun.provenance).toEqual({ zinc: { commit: 'new-zinc' } });
+  for (const scenario of rerun.scenarios) {
+    expect(scenario.zinc.decode_tps.median).toBe(100);
+    // The old ratios, the old review and the old drafting-off run go with the old row.
+    for (const field of ['baseline', 'output_review', 'variants'])
+      expect(scenario[field]).toBeUndefined();
+    expect(scenario.comparison).toBeNull();
+  }
+  // The new file may differ from the one that was recorded under this id.
+  for (const field of ['gguf_bytes', 'gguf_sha256', 'drafting'])
+    expect(rerun[field]).toBeUndefined();
+
+  expect(kept.zinc.decode_tps.median).toBe(80);
+  expect(kept.baseline.decode_tps.median).toBe(50);
+  expect(kept.gguf_sha256).toBe('old-file');
+  expect(kept.provenance.zinc.commit).toBe('old-zinc');
+  expect(kept.generated_at).toBe('2026-12-18T00:00:00.000Z');
+});
+
+test('a ZINC-only rerun of one workload keeps the source and date of the others', () => {
+  const merged = mergeArtifacts(publishedPair(), [zincOnlyRun(['core'])], {
+    preserveMissingPhases: true,
+  });
+  const rerun = merged.targets[0].models.find((model: { id: string }) => model.id === 'rerun');
+  const [core, coding] = rerun.scenarios;
+  expect(core.zinc.decode_tps.median).toBe(100);
+  expect(core.baseline).toBeUndefined();
+  expect(core.provenance).toBeUndefined();
+  expect(rerun.provenance.zinc.commit).toBe('new-zinc');
+  expect(rerun.generated_at).toBe('2027-01-05T00:00:00.000Z');
+  // The headline row of the model is the fresh one, without a borrowed baseline.
+  expect(rerun.zinc.decode_tps.median).toBe(100);
+  expect(rerun.baseline).toBeNull();
+  expect(rerun.comparison).toBeNull();
+
+  expect(coding.zinc.decode_tps.median).toBe(70);
+  expect(coding.baseline.decode_tps.median).toBe(50);
+  expect(coding.provenance.zinc.commit).toBe('old-zinc');
+  expect(coding.measured_at).toBe('2026-12-18T00:00:00.000Z');
+});
+
+test('a baseline-only run completes ZINC rows without taking over their source or date', () => {
+  const existing = mergeArtifacts({ targets: [] }, [zincOnlyRun(['core'])]);
+  const merged = mergeArtifacts(
+    existing,
+    [
+      {
+        id: 'rdna-rocm',
+        label: 'AMD RDNA · ROCm',
+        generated_at: '2027-01-09T00:00:00.000Z',
+        provenance: { zinc: { commit: 'later-tree' }, llama_cpp: { commit: 'new-llama' } },
+        models: [
+          {
+            id: 'rerun',
+            label: 'rerun',
+            zinc: null,
+            baseline: pairedRun(1).baseline,
+            scenarios: [
+              {
+                id: 'core',
+                max_tokens: 96,
+                baseline: {
+                  ...pairedRun(1).baseline,
+                  speculative_decoding: { enabled: false },
+                },
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    { preserveMissingPhases: true },
+  );
+  const target = merged.targets[0];
+  const model = target.models[0];
+  for (const record of [target, model]) {
+    expect(record.provenance).toEqual({
+      zinc: { commit: 'new-zinc' },
+      llama_cpp: { commit: 'new-llama' },
+    });
+    expect(record.generated_at).toBe('2027-01-05T00:00:00.000Z');
+  }
+  expect(model.scenarios[0].zinc.decode_tps.median).toBe(100);
+  expect(model.scenarios[0].comparison.pct_of_baseline).toBe(200);
 });
 
 test('buildArtifact writes only the incoming targets', () => {

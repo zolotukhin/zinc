@@ -6,6 +6,7 @@ import { buildBreadcrumbList } from '../../lib/structured-data';
 import benchmarkData from '../../data/zinc-performance.json';
 import pinnedZigVersion from '../../../../.zig-version?raw';
 import { CLIENT_VALIDATION_PATH, CLIENT_VALIDATION_RELEASE, STABLE_RELEASE } from '../../lib/docs-release-status';
+import { draftingMethod, formatDate, formatNumber, metric, rowsFor, sampleCount, scenarioNames, tokenSpan } from '../../lib/benchmark-view';
 
 const siteUrl = Astro.site?.toString().replace(/\/$/, '') ?? 'https://zolotukhin.ai';
 const compilerVersion = pinnedZigVersion.trim();
@@ -28,33 +29,17 @@ const communityLinks = [
 const inklingArticle = '/blog/2026-11-26-inkling-2-mini-amd-rx-9070-xt-radeon-ai-pro-r9700-benchmarks/';
 const qwen4Setup = '/zinc/docs/running-zinc/#qwen4-35b-a3b-on-amd-rdna4';
 const breadcrumbItems = [{ name: 'Home', href: '/' }, { name: 'ZINC' }];
-const target = benchmarkData.targets.find((target: any) => target.id === 'rdna-rocm');
-const median = (metric: any) => metric?.median ?? metric?.avg ?? null;
-const rate = (value: number | null) => value == null ? '—' : value.toFixed(2);
-const examples = [
-  { id: 'qwen4-35b-a3b-q4k-m', label: 'Qwen4 35B-A3B Q4_K_M', short: 'Qwen4' },
-  { id: 'inkling-2-mini-q4-0', label: 'Inkling 2 Mini Q4_0', short: 'Inkling' },
-  { id: 'qwen38-27b-q4k-m', label: 'Qwen 3.8 27B Q4_K_M', short: 'Qwen 3.8' },
-].map(({ id, label, short }) => {
-  const model = target?.models?.find((model: any) => model.id === id);
-  const scenario = model?.scenarios?.find((scenario: any) => scenario.id === 'context-long');
-  const pair = scenario?.variants?.mtp_off ?? scenario;
-  return {
-    label, short, zinc: median(pair?.zinc?.decode_tps), baseline: median(pair?.baseline?.decode_tps),
-    measured: (model?.generated_at ?? target?.generated_at)?.slice(0, 10),
-    llama: (model?.provenance ?? target?.provenance)?.llama_cpp?.commit?.slice(0, 8),
-  };
-});
-// Rows can come from different runs; name each run's date and llama.cpp build.
-const runs = [...examples.reduce((byRun, row) => {
-  const key = `${row.measured} ${row.llama}`;
-  return byRun.set(key, [...(byRun.get(key) ?? []), row]);
-}, new Map<string, typeof examples>()).values()].sort((a, b) => a.length - b.length);
-const runNote = runs.map((rows, index) => {
-  const who = runs.length === 1 ? 'Measured' : index === runs.length - 1 ? 'other rows' : rows.map((row) => row.short).join(' and ');
-  return `${who} ${rows[0].measured} against llama.cpp ${rows[0].llama}`;
-}).join('; ');
-const qwen4 = examples[0];
+const target = benchmarkData.targets.find((target: any) => target.id === 'rdna-rocm')!;
+const workload = 'context-long';
+const measured = (mode: 'off' | 'on') => rowsFor(target, workload, mode);
+const examples = ['qwen4-35b-a3b-q4k-m', 'inkling-2-mini-q4-0', 'qwen38-27b-q4k-m', 'muse-glimmer-30b-q4k-m']
+  .flatMap((id) => measured('off').find((row) => row.model.id === id && !row.zinc.unavailable_reason) ?? []);
+const drafted = measured('on').find((row) => row.model.id === examples[0]?.model.id);
+const samples = [...new Set(examples.map((row) => sampleCount(row.zinc.decode_tps)))].join(' or ');
+// Rows can come from different runs; name each run's date and ZINC commit.
+const runs = Map.groupBy(examples, (row) => `${formatDate(row.measured_at)} at ZINC ${row.provenance.zinc.commit.slice(0, 12)}`);
+const runNote = [...runs].map(([run, rows]) =>
+  `${runs.size > 1 ? `${rows.map((row) => row.model.label).join(', ')} measured` : 'Measured'} ${run}`).join('; ');
 const platforms = [
   { name: 'AMD Radeon', backend: 'HIP / ROCm', note: 'Linux · RDNA · R9700 / gfx1201 qualified', href: '/zinc/docs/rocm/', link: 'HIP setup' },
   { name: 'Apple Silicon', backend: 'Metal · preview', note: 'macOS · M-series', href: '/zinc/docs/getting-started/#macos-apple-silicon', link: 'Mac setup' },
@@ -108,7 +93,7 @@ const description = 'Run GGUF language models with native HIP / ROCm on AMD RDNA
         </div>
       </div>
       <p class="build-note">One native binary · Zig {compilerVersion} · MIT licensed</p>
-      {qwen4.zinc != null && qwen4.baseline != null && <p class="article-note"><a href="/zinc/benchmarks/#rdna-rocm">Qwen4 35B-A3B on the R9700 · ZINC {rate(qwen4.zinc)} tok/s, llama.cpp {rate(qwen4.baseline)} →</a></p>}
+      {examples[0] && drafted && <p class="article-note"><a href="/zinc/benchmarks/#rdna-rocm">Qwen4 35B-A3B on the R9700 · {formatNumber(metric(examples[0].zinc.decode_tps))} tok/s decode, {formatNumber(metric(drafted.zinc.decode_tps))} with {draftingMethod(drafted.zinc)} drafting →</a></p>}
       <p class="article-note"><a href={inklingArticle}>Inkling 2 Mini benchmarks on RX 9070 XT and R9700 →</a></p>
     </div>
     <nav class="use-cases" aria-label="Ways to use ZINC">
@@ -235,18 +220,18 @@ node setup-pi.mjs run --project ../my-project`} />
     <div class="section-copy">
       <p class="eyebrow">Measured in the open</p>
       <h2 id="performance-heading">See how it performs.</h2>
-      <p>Compare ZINC with llama.cpp on the same GPU, GGUF file and prompts, using reusable servers and repeated runs.</p>
+      <p>Prompt and answer speed from a reusable server and repeated runs. Every published result names its machine, backend, commit, date and prompt size.</p>
       <a class="text-link" href="/zinc/benchmarks/">Explore all models and GPUs →</a>
     </div>
     <div class="results">
       <table>
-        <caption>Answer generation · tokens per second</caption>
-        <thead><tr><th scope="col">Model</th><th scope="col">ZINC</th><th scope="col">llama.cpp</th></tr></thead>
+        <caption>Tokens per second · drafting off</caption>
+        <thead><tr><th scope="col">Model</th><th scope="col">Prefill</th><th scope="col">Decode</th></tr></thead>
         <tbody>{examples.map(row => (
-          <tr><th scope="row">{row.label}</th><td><strong>{rate(row.zinc)}</strong></td><td>{rate(row.baseline)}</td></tr>
+          <tr><th scope="row">{row.model.label}</th><td>{formatNumber(metric(row.zinc.prefill_tps))}</td><td><strong>{formatNumber(metric(row.zinc.decode_tps))}</strong></td></tr>
         ))}</tbody>
       </table>
-      <p class="caption">Radeon AI PRO R9700 · HIP / ROCm · Incident Context median · {runNote}. Speculative decoding is off for both engines. <a href="/zinc/benchmarks/#rdna-rocm">Method and samples →</a></p>
+      <p class="caption">{target.machine.gpu} · {target.methodology.zinc_backend} · {scenarioNames[workload]} workload, {tokenSpan(examples, 'prompt_tokens')} prompt tokens, medians of {samples} runs · {runNote}. <a href="/zinc/benchmarks/#rdna-rocm">Method and samples →</a></p>
       <p class="engineering-note"><a href={`${inklingArticle}#november-29-rx-9070-xt-follow-up`}>Inkling 2 Mini on RX 9070 XT · DSpark and 16K context results →</a></p>
     </div>
   </section>
