@@ -339,24 +339,30 @@ whose engine it kept:
 
 | Prompt tokens | Read in | Prefill | 0.5.1 | Decode after it | 0.5.1 | Recall |
 | ------------: | ------: | ------: | ----: | --------------: | ----: | ------ |
-|         4,096 |   1.9 s |   2,177 |   847 |            85.5 |  78.0 | 3/3    |
-|        32,768 |  18.7 s |   1,756 |   564 |            74.4 |  62.8 | 3/3    |
-|       131,072 |   126 s |   1,038 |   267 |            51.2 |  35.5 | 3/3    |
-|       258,000 |   374 s |     670 |   156 |            34.7 |  22.2 | 3/3    |
+|         4,096 |   1.5 s |   2,739 |   847 |            85.3 |  78.0 | 3/3    |
+|        32,768 |  15.4 s |   2,133 |   564 |            74.2 |  62.8 | 3/3    |
+|       131,072 |   112 s |   1,172 |   267 |            51.2 |  35.5 | 3/3    |
+|       258,000 |   345 s |     727 |   156 |            34.6 |  22.2 | 3/3    |
 
 Rates are tokens per second. The longest prompt began with 7,168 tokens the
 server still had from the one before, so it read 250,539. The server held
 24.7 GiB after loading and as much after that prompt.
 
 Every global visit reads all keys before a token, so the rates fall with length.
-Builds after 0.5.1 are faster through two changes, both with the same logits to
-the last bit. Prompts come in chunks of 1,024 tokens instead of 64. And attention
-reads 128 keys from memory once for 24 queries (8 tokens and the 3 heads that
-share a K/V head), where each query used to read them for itself:
-`inkling_attention_far` and `inkling_attention_near` in
-`src/shaders/cuda/inkling.cu`, which `tools/validate_rocm_inkling_attention.c`
-compares with the earlier kernel word for word. `ZINC_INKLING_ATTN_SHARED=0`
-goes back to the earlier kernels, for comparison.
+Builds after 0.5.1 are faster through three changes, all with the same logits to
+the last bit:
+
+- Prompts come in chunks of 1,024 tokens instead of 64.
+- Attention reads 128 keys from memory once for 24 queries (8 tokens and the 3
+  heads that share a K/V head), where each query used to read them for itself:
+  `inkling_attention_far` and `inkling_attention_near` in
+  `src/shaders/cuda/inkling.cu`. `ZINC_INKLING_ATTN_SHARED=0` goes back.
+- The 4-bit matrix products, most of them the experts', fetch the inputs of 64
+  tokens once for 256 rows of weights, where every 16 rows used to fetch them:
+  `inkling_q4_0_panel`. `ZINC_INKLING_Q4_PANELS=0` goes back.
+
+`tools/validate_rocm_inkling_attention.c` and `tools/validate_rocm_inkling_q4.c`
+compare the new kernels with the earlier ones word for word.
 
 In 0.5.0 the 32 greedy tokens of a raw completion were compared with llama.cpp's
 (2ce91a907), both with F16 caches. At 32K they are identical. At 200K they part
