@@ -182,6 +182,7 @@ comptime {
     _ = @import("regression_tests.zig");
     _ = @import("gpu/attention_window.zig");
     _ = @import("gpu/upload_plan.zig");
+    _ = @import("gpu/host_memory.zig");
     _ = @import("gpu/native_memory_estimate.zig");
     _ = @import("compute/native_init_guard.zig");
     // Reached otherwise only from request handlers and the ROCm Inkling

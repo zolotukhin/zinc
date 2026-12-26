@@ -127,8 +127,10 @@ now sets such a conversation aside:
 enough for two whole contexts, 10,368 at 393,216 tokens, and never less than
 8192, but at most a quarter of what is available when the server starts; `0`
 keeps only the last conversation. The conversations used longest ago go first,
-and 4 GiB always stay free for the rest of the system. Lines that start with
-`Prompt cache:` in the server log show what was copied, and how long it took.
+and 4 GiB always stay free for the rest of the system. In a container or a
+service with a memory limit, what the limit leaves is what is available. Lines
+that start with `Prompt cache:` in the server log show what was copied, and how
+long it took.
 
 Time to the first token on an R9700 at the default 393,216-token context, with
 drafting on (2026-12-26). Every reply was the one the same conversation got on a

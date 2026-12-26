@@ -161,8 +161,8 @@ loading. An expert that is not on the card is copied over PCIe before its layer
 runs, so replies are the same wherever the experts sit.
 
 - **System memory.** The experts and vocabulary tables pin 18 GiB. ZINC uses
-  this layout when 26 GiB is available at load, and the 11.5 GB n-gram table
-  wants page cache besides. With less, whole layers of experts move to system
+  this layout when 26 GiB is available at load, within a container's memory
+  limit too, and the 11.5 GB n-gram table wants page cache besides. With less, whole layers of experts move to system
   memory instead: decode drops to about 20 tok/s, without drafting, and the
   default context to about 110,000 tokens.
 - **Context.** K/V memory is taken from the cached experts as a conversation

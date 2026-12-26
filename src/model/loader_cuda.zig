@@ -16,6 +16,7 @@
 //! @section Model Format & Loading
 const std = @import("std");
 const host_io = @import("host_io");
+const host_memory = @import("../gpu/host_memory.zig");
 const gguf = @import("gguf.zig");
 const catalog = @import("catalog.zig");
 const config_mod = @import("config.zig");
@@ -710,21 +711,7 @@ fn expertKind(name: []const u8) usize {
 /// Whether host memory can hold `bytes` for good and leave the rest of the
 /// model's file, and the system, room.
 fn hostMemoryFits(bytes: u64) bool {
-    var buf: [4096]u8 = undefined;
-    const text = std.Io.Dir.cwd().readFile(host_io.io, "/proc/meminfo", &buf) catch return false;
-    return (memAvailable(text) orelse return false) >= bytes + (8 << 30);
-}
-
-fn memAvailable(meminfo: []const u8) ?u64 {
-    const key = "MemAvailable:";
-    const at = std.mem.indexOf(u8, meminfo, key) orelse return null;
-    var words = std.mem.tokenizeAny(u8, meminfo[at + key.len ..], " \n");
-    return (std.fmt.parseInt(u64, words.next() orelse return null, 10) catch return null) * 1024;
-}
-
-test "memAvailable reads the kernel's estimate" {
-    try std.testing.expectEqual(@as(?u64, 119877692 * 1024), memAvailable("MemTotal:       131806132 kB\nMemFree:  1 kB\nMemAvailable:   119877692 kB\nBuffers: 2 kB\n"));
-    try std.testing.expectEqual(@as(?u64, null), memAvailable("MemTotal: 1 kB\n"));
+    return (host_memory.available() orelse return false) >= bytes + (8 << 30);
 }
 
 /// `cache`: allow the expert cache where experts do not all fit in VRAM.
