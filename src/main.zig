@@ -1959,6 +1959,8 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
         return err;
     };
     defer model.deinit();
+    // One prompt takes one request slot, whatever --parallel says.
+    if (config.model_id) |id| suggestBlockDrafter(id, &model, 1);
     if (config.context_length == null)
         max_ctx = fitLoadedQwen4Context(model.config, max_ctx, host_io.getenv("ZINC_KV_CACHE"), freeBesideQwen4(&model, &device), device.totalMemory());
 
@@ -2383,6 +2385,7 @@ const AcceleratorResources = struct {
             log.info("{s} serves one request slot at {d} tokens; pass --parallel 2 or more for slots of {d} tokens each, or -c to choose", .{ @tagName(model.config.architecture), plan.context, native_fallback_context })
         else if (nslots == 1 and config.max_parallel != 1)
             log.warn("{s} serving uses one request slot, ignoring --parallel {d}", .{ @tagName(model.config.architecture), config.max_parallel });
+        if (entry.managed) suggestBlockDrafter(entry.id, model, nslots);
         const engine = try allocator.create(cuda_serve_mod.ServeEngine);
         engine.* = cuda_serve_mod.ServeEngine.init(allocator, self.fwd.?, nslots, slot_ctx, eos, eot) catch |err| {
             allocator.destroy(engine);
@@ -2617,6 +2620,34 @@ fn fitDefaultContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes
     };
     if (context != ceiling) log.info("{d} context tokens per slot fit this card's {d} MiB ({d} by default); pass -c to choose", .{ context, device_bytes / (1024 * 1024), ceiling });
     return context;
+}
+
+/// The block drafter that would draft for the managed model `id` but is not
+/// installed, as when an earlier version pulled the model. Nothing where none
+/// can run: with several request slots, or with part of the model in host memory.
+fn missingBlockDrafter(id: []const u8, placement: native_memory_estimate.RocmWeightPlacement, slots: u32) ?catalog_mod.DownloadArtifact {
+    if (slots > 1 or placement.host_embeddings or placement.host_expert_start != null or placement.expert_cache_bytes > 0) return null;
+    return (catalog_mod.find(id) orelse return null).block_drafter;
+}
+
+/// Say how to get the drafter that `model` was installed without. Block
+/// drafters run on ROCm only.
+fn suggestBlockDrafter(id: []const u8, model: *const loader_cuda_mod.Model, slots: u32) void {
+    if (!gpu.is_rocm or model.drafter_path != null or host_io.getenv("ZINC_DFLASH") != null) return;
+    const file = missingBlockDrafter(id, model.placement, slots) orelse return;
+    log.info("{s} is installed without its block drafter, which speeds up replies; `zinc model pull {s}` adds it ({d} MB)", .{ id, id, file.size_bytes / 1_000_000 });
+}
+
+test "a managed model without its block drafter gets a hint where one can draft" {
+    const id = "qwen4-35b-a3b-q4k-m";
+    try std.testing.expectEqualStrings(catalog_mod.find(id).?.block_drafter.?.url, missingBlockDrafter(id, .{}, 1).?.url);
+    // The drafter needs one request slot and the whole model on the card.
+    try std.testing.expect(missingBlockDrafter(id, .{}, 2) == null);
+    try std.testing.expect(missingBlockDrafter(id, .{ .host_embeddings = true }, 1) == null);
+    try std.testing.expect(missingBlockDrafter(id, .{ .expert_cache_bytes = 1 << 30 }, 1) == null);
+    // Models without one, and files that are not in the catalog.
+    try std.testing.expect(missingBlockDrafter("qwen38-27b-q4k-m", .{}, 1) == null);
+    try std.testing.expect(missingBlockDrafter("my-model", .{}, 1) == null);
 }
 
 /// The device memory left for the state of a loaded Qwen4: its expert cache and
