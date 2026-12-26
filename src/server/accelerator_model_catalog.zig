@@ -128,7 +128,11 @@ pub const Inventory = struct {
         // Arbitrary symlink siblings remain excluded by directory iteration and
         // the no-follow regular-file check.
         const size = regularFileSize(if (is_initial or is_managed) canonical else path) catch return;
-        for (self.entries.items) |entry| if (std.mem.eql(u8, entry.path, canonical)) return;
+        for (self.entries.items) |*entry| if (std.mem.eql(u8, entry.path, canonical)) {
+            // A server can start with an installed model, as `--model-id` does.
+            entry.managed = entry.managed or is_managed;
+            return;
+        };
         const known = catalog.findForLoadedModel(null, path, "") orelse catalog.findForLoadedModel(null, canonical, "");
         var entry = Entry{};
         errdefer entry.deinit(self.allocator);
@@ -364,10 +368,15 @@ test "explicit managed startup keeps its catalog id when the cache link targets 
     defer allocator.free(blob);
     const path = try std.fs.path.join(allocator, &.{ std.fs.path.dirname(blob).?, link });
     defer allocator.free(path);
-    var inventory = try Inventory.collectPaths(allocator, path, .{ .bytes = 0 }, &.{});
-    defer inventory.deinit();
-    try std.testing.expectEqualStrings(known.id, inventory.initial_model_id);
-    try std.testing.expectEqualStrings(blob, inventory.find(known.id).?.path);
+    for ([_][]const []const u8{ &.{}, &.{path} }) |installed| {
+        var inventory = try Inventory.collectPaths(allocator, path, .{ .bytes = 0 }, installed);
+        defer inventory.deinit();
+        try std.testing.expectEqualStrings(known.id, inventory.initial_model_id);
+        const startup = inventory.find(known.id).?;
+        try std.testing.expectEqualStrings(blob, startup.path);
+        // Only an installed model gets advice about `zinc model pull`.
+        try std.testing.expectEqual(installed.len > 0, startup.managed);
+    }
 }
 
 test "draft files beside a model are not offered as models" {
