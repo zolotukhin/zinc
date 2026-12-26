@@ -137,6 +137,9 @@ const Group = struct {
         var g = Group{ .rows = 0, .first = none, .last = 0, .shift = shift };
         for (rows[0..@min(rows.len, most)]) |row| {
             if (row.slot != rows[0].slot or spanShift(kind, row.pos) != shift) break;
+            // A text has one tree in a pass, so its rows agree on where the
+            // caches end: the kernels read that from a group's first row.
+            std.debug.assert(row.tail == rows[0].tail and row.kept == rows[0].kept);
             g.first = @min(g.first, firstKey(kind, row.pos));
             g.last = @max(g.last, row.pos);
             g.rows += 1;
@@ -175,8 +178,8 @@ pub fn planSpans(kind: Kind, rows: []const Row, out: []Span) []Span {
 /// one processor, so there have to be enough of them to keep all 32 busy, and
 /// there is one for each of the two K/V heads: with few rows, one or two rows a
 /// fold, and none where a row has many keys. Longer passes read their keys
-/// once for `fold_group` rows. Such folds read them from the caches only, so
-/// they are not for `trees`.
+/// once for `fold_group` rows, but from the caches only: rows of `trees`, whose
+/// last keys are not there yet, stay at two.
 pub fn foldRows(kind: Kind, rows: []const Row, trees: bool) ?u32 {
     const n = rows.len;
     var last: u32 = 0;
@@ -314,6 +317,11 @@ test "a tree's rows know the rows below them" {
             try std.testing.expectEqual(@as(u32, 1000 % 16), row.kept);
         }
         for (rows[0..first], tokens[0..first]) |row, token| try std.testing.expectEqual(plainRow(token), row);
+        // Rows that share a group agree on where their text's caches end.
+        var spans: [max_tasks]Span = undefined;
+        for ([_]Kind{ .sliding, .global }) |kind| for (planFolds(kind, rows[0..n], 2, &spans)) |fold| {
+            for (rows[fold.row..][0..fold.rows]) |row| try std.testing.expectEqual(rows[fold.row].tail, row.tail);
+        };
         if (first > 0) try std.testing.expect(!planRows(tokens[0..first], rows[0..first]));
     }
 }
