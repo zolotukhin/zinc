@@ -480,6 +480,23 @@ int rocm_map_pages(CudaCtx* ctx, CudaBuf* buf, size_t at, size_t size, void** cp
     return 1;
 }
 
+// Make the GPU forget where unmapped pages were.
+//
+// hipMemUnmap clears their entries in the page table, but on Linux before 7.4
+// the GPU keeps the translations it has cached (amdgpu_vm_tlb_flush in the
+// amdgpu driver does nothing for page tables that the CPU writes, as it does
+// where it reaches all of the video memory). The next pages at the same
+// addresses would then be read and written in the old ones' memory. An
+// ordinary allocation takes the compute driver's own way to map memory, which
+// flushes what is due and waits for it. (Registering one page of ours again
+// and again does not: the driver sees that it is mapped already.)
+static int flush_translations(void) {
+    void* page = NULL;
+    if (!hip_ok(hipHostMalloc(&page, 4096, hipHostMallocDefault), "hipHostMalloc(flush)")) return 0;
+    hipHostFree(page);
+    return 1;
+}
+
 void rocm_unmap_pages(CudaCtx* ctx, CudaBuf* buf, size_t at) {
     if (!buf || (ctx && !hip_ok(hipSetDevice(ctx->device), "hipSetDevice"))) return;
     direct_idle();
@@ -488,14 +505,22 @@ void rocm_unmap_pages(CudaCtx* ctx, CudaBuf* buf, size_t at) {
     uint32_t kept = 0;
     for (uint32_t i = 0; i < buf->n_pages; i++) {
         const Pages part = buf->pages[i];
-        if (part.at < at) {
-            buf->pages[kept++] = part;
+        if (part.at >= at) {
+            hip_ok(hipMemUnmap((char*)buf->dptr + part.at, part.size), "hipMemUnmap");
             continue;
         }
-        hip_ok(hipMemUnmap((char*)buf->dptr + part.at, part.size), "hipMemUnmap");
-        hip_ok(hipMemRelease(part.memory), "hipMemRelease");
+        buf->pages[i] = buf->pages[kept]; // the unmapped ones gather at the end
+        buf->pages[kept++] = part;
     }
+    const uint32_t unmapped = buf->n_pages;
     buf->n_pages = kept;
+    if (kept == unmapped) return;
+    if (!flush_translations()) {
+        // The memory stays allocated: nobody else may get it now.
+        if (ctx) ctx->execution_failed = 1;
+        return;
+    }
+    for (uint32_t i = kept; i < unmapped; i++) hip_ok(hipMemRelease(buf->pages[i].memory), "hipMemRelease");
 }
 
 int cuda_copy_mmap(CudaCtx* ctx, CudaBuf* buf, const void* host_ptr, size_t size) {

@@ -243,6 +243,7 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | Qwen4 verify scan replaying a rejection, against main's rollback  | `tools/validate_rocm_ssm_replay.c`                                                    |
 | Qwen4 slot rows with the state in rings, against decode's step    | `tools/validate_rocm_ssm_slot_rows.c`                                                 |
 | ROCm launches on the shim's own queue against a CPU model         | `tools/validate_rocm_direct.c`                                                        |
+| ROCm memory mapped where other memory was, against the CPU        | `tools/validate_rocm_remap.c`                                                         |
 | Qwen4 Q8 KV kernels against their F32 twins                       | `tools/validate_rocm_q8kv_twins.c`                                                    |
 | ROCm DPP warp sums against main, kernel by kernel                 | `tools/validate_rocm_warp_dpp.c`                                                      |
 | ROCm packed matrix CPU/GPU and verifier row checks                | `tools/validate_rocm_q8_matvec.c`                                                     |
