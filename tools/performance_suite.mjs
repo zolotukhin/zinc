@@ -187,7 +187,7 @@ export function parseArgs(argv) {
     writeSiteData: true,
     runs: 3,
     warmupRuns: 1,
-    phase: 'all',
+    phase: 'zinc',
     mtp: 'off',
     mtpDrafts: 3,
     scenarios: null,
@@ -277,8 +277,8 @@ export function parseArgs(argv) {
         break;
       case '--phase': {
         const value = argv[++i] ?? '';
-        if (!['all', 'zinc', 'baseline'].includes(value)) {
-          throw new Error(`Invalid --phase '${value}'. Expected all, zinc, or baseline.`);
+        if (!['zinc', 'all', 'baseline'].includes(value)) {
+          throw new Error(`Invalid --phase '${value}'. Expected zinc, all, or baseline.`);
         }
         args.phase = value;
         break;
@@ -337,10 +337,12 @@ export function parseArgs(argv) {
         args.rdnaContext = context;
         break;
       }
+      // The K/V format of the run. The second name predates ZINC-only runs.
+      case '--rdna-kv':
       case '--rdna-llama-kv': {
         const format = argv[++i];
         if (!['f32', 'f16', 'q8_0'].includes(format))
-          throw new Error('--rdna-llama-kv must be f32, f16 or q8_0');
+          throw new Error(`${arg} must be f32, f16 or q8_0`);
         args.rdnaLlamaKv = format;
         break;
       }
@@ -453,7 +455,7 @@ export function rdnaTargetIdentity(backend) {
   return { id: 'rdna', label: 'AMD RDNA · Vulkan' };
 }
 
-function usage() {
+export function usage() {
   return `Usage: bun tools/performance_suite.mjs [options]
   --target <metal|rdna|intel|both|all>
                               Which benchmark target(s) to run; both means rdna+metal, all includes Intel
@@ -462,37 +464,28 @@ function usage() {
   --no-site-write             Do not update the site JSON artifact
   --runs <n>                  Measured runs per model (default: 3)
   --warmup <n>                Warmup runs per model (default: 1)
-  --mtp <off|on>              Explicit MTP mode for both RDNA engines (default: off); on requires RDNA.
-  --mtp-drafts <n>            Maximum draft tokens for both engines (default: 3, range: 1–16).
-  --phase <all|zinc|baseline> Measure both phases, only ZINC, or only llama.cpp (default: all)
+  --mtp <off|on>              Explicit MTP mode for RDNA runs (default: off); on requires RDNA.
+  --mtp-drafts <n>            Maximum draft tokens (default: 3, range: 1–16).
   --scenarios <ids>           Comma-separated scenario ids: core,context-medium,context-long,decode-extended
   --timeout-ms <ms>           Per-command timeout (default: 900000)
   --models <ids>              Comma-separated model ids to benchmark
   --discover-models           Benchmark every discovered local model cache entry
   --all-models                Alias for --discover-models
-  --llama-cli <path>          Optional local llama-cli path for Metal comparisons
-  --llama-server <path>       Optional local llama-server path for Metal OpenAI baselines
   --skip-local-build          Skip local ReleaseFast build before Metal benchmarks
   --metal-pull-missing        Pull missing managed Metal models into the default local cache before running
   --rdna-sync                 Rsync current repo to the RDNA node before running
   --rdna-build                Build ReleaseFast on the RDNA node before running
-  --rdna-start-llama          Start llama-server on the RDNA node before baseline runs
   --rdna-node <name>          Select node-specific env keys, e.g. rdna2 -> ZINC_RDNA2_HOST/PORT/USER
   --rdna-backend <backend>    ZINC backend to build on RDNA: rocm, vulkan (legacy), zinc_rt (default: rocm/HIP)
   --intel-sync                Rsync current repo to the Intel node before running
   --intel-build               Build ReleaseFast on the Intel node before running
-  --intel-start-llama         Stop stale llama-server processes on the Intel node before baseline runs
   --local-model-root <path>   Override local GGUF cache root
   --rdna-model-root <path>    Override remote model root
   --rdna-workdir <path>       Override remote ZINC checkout path
   --rdna-vk-device <n>        GPU index: Vulkan, or ROCr with the ROCm backend (default 0).
                               Use vulkaninfo for Vulkan, or rocminfo for ROCm.
-  --rdna-context <n>          Context per slot for both RDNA servers (default: model setting or 4096).
-  --rdna-llama-kv <format>    KV format for both engines: f32, f16 (Vulkan default), or q8_0; ROCm defaults to f32.
-  --rdna-llama-cli <path>     Override remote RDNA llama-cli baseline binary
-  --rdna-llama-server <path>  Override remote RDNA llama-server baseline binary
-  --rdna-llama-device <dev>   Override RDNA llama.cpp --device value, e.g. Vulkan1 or ROCm0.
-                              Use 'none' for builds that should not receive --device.
+  --rdna-context <n>          Context per slot for the RDNA server (default: model setting or 4096).
+  --rdna-kv <format>          K/V format: f32, f16 (Vulkan default), or q8_0; ROCm defaults to f32.
   --require-rdna-device-substring <s>
                               Refuse to run if the selected Vulkan device name does not contain <s>
                               (env: ZINC_RDNA_REQUIRE_DEVICE_SUBSTRING). E.g. 'GFX1201' for R9700.
@@ -503,6 +496,17 @@ function usage() {
                               Copy an existing remote libc.conf into the Intel checkout before building
   --local-cache-dir <path>    Override local Zig cache directory
   -h, --help                  Show this help
+
+Internal, not part of a published run:
+  --phase <zinc|all|baseline> Measure ZINC only (default). all and baseline also time a llama.cpp build,
+                              which must match the pin in config/benchmark-reference.json.
+  --llama-cli <path>, --llama-server <path>
+                              Local llama.cpp binaries for the Metal target
+  --rdna-start-llama, --intel-start-llama
+                              Stop stale llama-server processes on that node first
+  --rdna-llama-cli <path>, --rdna-llama-server <path>
+                              llama.cpp binaries on the RDNA node
+  --rdna-llama-device <dev>   llama.cpp --device value, e.g. Vulkan1 or ROCm0; 'none' passes no --device
 `;
 }
 
@@ -971,11 +975,15 @@ export function buildComparison(zincSummary, baselineSummary, options = {}) {
   };
 }
 
+// A fresh ZINC row replaces its workload as a whole. The old baseline, ratios,
+// output reviews and drafting variant were measured with another build on another
+// day and must not be published as if they belonged to it. Only a baseline-only
+// run completes an existing ZINC row.
 function mergeScenarioForPartialRun(existingScenario, incomingScenario) {
-  if (!existingScenario) return incomingScenario;
+  if (!existingScenario || incomingScenario?.zinc) return incomingScenario;
   if (!incomingScenario) return existingScenario;
 
-  const zinc = incomingScenario.zinc ?? existingScenario.zinc ?? null;
+  const zinc = existingScenario.zinc ?? null;
   const baseline = incomingScenario.baseline ?? existingScenario.baseline ?? null;
   return {
     ...existingScenario,
@@ -988,10 +996,19 @@ function mergeScenarioForPartialRun(existingScenario, incomingScenario) {
   };
 }
 
+function hasZincRow(model) {
+  return Boolean(model.zinc || model.scenarios?.some((scenario) => scenario.zinc));
+}
+
+// Facts about the file and drafter behind a measured row. A later run may have
+// loaded another file under the same model id, so they never carry over.
+const MEASURED_MODEL_FACTS = ['gguf_bytes', 'gguf_sha256', 'mtp_gguf', 'draft_gguf', 'drafting'];
+
 function mergeModelForPartialRun(existingModel, incomingModel) {
   if (!existingModel) return incomingModel;
   if (!incomingModel) return existingModel;
 
+  const fresh = hasZincRow(incomingModel);
   const scenarioIds = new Set([
     ...(existingModel.scenarios ?? []).map((scenario) => scenario.id),
     ...(incomingModel.scenarios ?? []).map((scenario) => scenario.id),
@@ -1003,21 +1020,39 @@ function mergeModelForPartialRun(existingModel, incomingModel) {
     (incomingModel.scenarios ?? []).map((scenario) => [scenario.id, scenario]),
   );
   const scenarios = [...scenarioIds]
-    .map((id) => mergeScenarioForPartialRun(existingScenarios.get(id), incomingScenarios.get(id)))
+    .map((id) => {
+      const existing = existingScenarios.get(id);
+      const incoming = incomingScenarios.get(id);
+      if (incoming) return mergeScenarioForPartialRun(existing, incoming);
+      // The model's source and date become the incoming run's. A workload
+      // outside that run keeps the ones it was measured with.
+      return {
+        ...existing,
+        provenance: existing.provenance ?? existingModel.provenance,
+        measured_at: existing.measured_at ?? existingModel.generated_at,
+      };
+    })
     .filter(Boolean);
 
-  const primary = scenarios.find((scenario) => scenario.id === 'core') ?? scenarios[0];
-  const zinc = primary?.zinc ?? incomingModel.zinc ?? existingModel.zinc ?? null;
-  const baseline = primary?.baseline ?? incomingModel.baseline ?? existingModel.baseline ?? null;
+  const primary =
+    scenarios.find((scenario) => scenario.id === 'core') ??
+    scenarios[0] ??
+    // A model recorded without workloads carries its one row itself.
+    mergeScenarioForPartialRun(existingModel, incomingModel);
+  const zinc = primary.zinc ?? null;
+  const baseline = primary.baseline ?? null;
+  const kept = Object.fromEntries(
+    Object.entries(existingModel).filter(([key]) => !fresh || !MEASURED_MODEL_FACTS.includes(key)),
+  );
 
   return {
-    ...existingModel,
+    ...kept,
     ...incomingModel,
     zinc,
     baseline,
     comparison: buildComparison(zinc, baseline, {
       expectedGeneratedTokens:
-        primary?.max_tokens ?? incomingModel.max_tokens ?? existingModel.max_tokens,
+        primary.max_tokens ?? incomingModel.max_tokens ?? existingModel.max_tokens,
     }),
     scenarios,
   };
@@ -1045,16 +1080,30 @@ function mergeTargetForPartialRun(existingTarget, incomingTarget) {
   const existingModels = new Map(
     (existingTarget.models ?? []).map((model) => [model.id, stamp(model, existingTarget, false)]),
   );
+  // A baseline-only run measured no ZINC row: ZINC's source and date stay.
+  const sourceOf = (measured, previous) =>
+    measured || !previous
+      ? incomingTarget
+      : {
+          generated_at: previous.generated_at,
+          provenance: { ...incomingTarget.provenance, zinc: previous.provenance?.zinc },
+        };
   const incomingModels = new Map(
-    (incomingTarget.models ?? []).map((model) => [model.id, stamp(model, incomingTarget, true)]),
+    (incomingTarget.models ?? []).map((model) => [
+      model.id,
+      stamp(model, sourceOf(hasZincRow(model), existingModels.get(model.id)), true),
+    ]),
   );
   const models = [...modelIds]
     .map((id) => mergeModelForPartialRun(existingModels.get(id), incomingModels.get(id)))
     .filter(Boolean);
+  const source = sourceOf((incomingTarget.models ?? []).some(hasZincRow), existingTarget);
 
   return {
     ...existingTarget,
     ...incomingTarget,
+    generated_at: source.generated_at,
+    provenance: source.provenance,
     models,
   };
 }
@@ -3023,6 +3072,23 @@ function phaseEnabled(requestedPhase, phase) {
   return requestedPhase === 'all' || requestedPhase === phase;
 }
 
+// A run without the baseline phase neither looks for a second engine nor writes
+// anything about one.
+export function measuresBaseline(args) {
+  return phaseEnabled(args.phase, 'baseline');
+}
+
+/** A { zinc, llama_cpp } record; the second key exists only when it was measured. */
+export function engineRecord(args, zinc, llamaCpp) {
+  return measuresBaseline(args) ? { zinc, llama_cpp: llamaCpp } : { zinc };
+}
+
+function targetDescription(args, text) {
+  return measuresBaseline(args)
+    ? `${text} and compared against llama.cpp on the same hardware.`
+    : `${text}.`;
+}
+
 export function buildMeasurementPhases(
   modelId,
   promptMode,
@@ -3097,7 +3163,7 @@ export function defaultRdnaCases(modelRoot) {
       prompt_mode: 'chat',
       prompt: defaultPromptForModelId('muse-glimmer-30b-q4k-m'),
       max_tokens: defaultMaxTokensForModelId('muse-glimmer-30b-q4k-m'),
-      notes: ['RDNA4 Muse Glimmer comparison against llama.cpp server'],
+      notes: ['Muse Glimmer 1.5 on one RDNA4 card'],
     },
     {
       id: 'qwen38-27b-q4k-m',
@@ -3108,7 +3174,7 @@ export function defaultRdnaCases(modelRoot) {
       prompt_mode: 'chat',
       prompt: defaultPromptForModelId('qwen38-27b-q4k-m'),
       max_tokens: defaultMaxTokensForModelId('qwen38-27b-q4k-m'),
-      notes: ['RDNA4 dense Qwen 3.8 comparison against llama.cpp server'],
+      notes: ['Dense Qwen 3.8 on one RDNA4 card'],
     },
     {
       id: 'gemma4-26b-a4b-q4k-m',
@@ -3119,7 +3185,7 @@ export function defaultRdnaCases(modelRoot) {
       prompt_mode: 'chat',
       prompt: defaultPromptForModelId('gemma4-26b-a4b-q4k-m'),
       max_tokens: defaultMaxTokensForModelId('gemma4-26b-a4b-q4k-m'),
-      notes: ['RDNA4 Gemma MoE comparison against llama.cpp server'],
+      notes: ['Gemma 4 MoE on one RDNA4 card'],
     },
     {
       id: 'gemma4-31b-q4k-m',
@@ -3130,7 +3196,7 @@ export function defaultRdnaCases(modelRoot) {
       prompt_mode: 'chat',
       prompt: defaultPromptForModelId('gemma4-31b-q4k-m'),
       max_tokens: defaultMaxTokensForModelId('gemma4-31b-q4k-m'),
-      notes: ['RDNA4 dense Gemma comparison against llama.cpp server'],
+      notes: ['Dense Gemma 4 on one RDNA4 card'],
     },
     {
       id: 'qwen4-35b-a3b-q4k-m',
@@ -3144,7 +3210,7 @@ export function defaultRdnaCases(modelRoot) {
       prompt_mode: 'chat',
       prompt: defaultPromptForModelId('qwen4-35b-a3b-q4k-m'),
       max_tokens: defaultMaxTokensForModelId('qwen4-35b-a3b-q4k-m'),
-      notes: ['RDNA4 Qwen4 MoE comparison against llama.cpp server'],
+      notes: ['Qwen4 MoE on one RDNA4 card'],
     },
   ];
 }
@@ -3156,7 +3222,7 @@ export function defaultIntelCases(modelRoot) {
       ...entry,
       model_path: modelPath(modelRoot, entry.id),
       context_tokens: defaultIntelContextTokensForModel(entry.id),
-      notes: ['Intel Arc Vulkan comparison against llama.cpp on the same host'],
+      notes: ['Intel Arc through Vulkan'],
     }));
 }
 
@@ -3292,7 +3358,7 @@ async function prepareRdna(args, creds) {
     await runShell(rdnaRemoteCommand(remote, creds), { cwd: ROOT, timeoutMs: 60 * 60 * 1000 });
   }
 
-  if (args.rdnaStartLlama) {
+  if (args.rdnaStartLlama && measuresBaseline(args)) {
     // Pre-flight cleanup: stop any pre-existing llama-server processes
     // (systemd unit + leftover dynamic-port servers from prior crashed
     // runs). The per-case launchRdnaLlamaServer handles fresh launches
@@ -3355,7 +3421,7 @@ async function prepareIntel(args, creds, remoteLibcConf) {
     await runShell(rdnaRemoteCommand(remote, creds), { cwd: ROOT, timeoutMs: 60 * 60 * 1000 });
   }
 
-  if (args.intelStartLlama) {
+  if (args.intelStartLlama && measuresBaseline(args)) {
     console.log('Stopping pre-existing llama-server processes on Intel node...');
     const remote = [
       'pkill -9 -x llama-server 2>/dev/null || true',
@@ -3412,6 +3478,133 @@ function primaryScenarioSummary(entry, scenarios) {
   };
 }
 
+const SCENARIO_NOTE =
+  'Scenarios: Quick Chat, Coding Review, Incident Context, and Long Coding Draft. The prompts are real-world chat, code-review, support-context, and coding-plan workloads instead of synthetic factual completions.';
+const BASELINE_NOTES = [
+  'Baseline path: launch llama.cpp against the same model file, preferring one reusable llama-server per model across the full scenario matrix and falling back to llama-cli when the server path is unavailable.',
+  'Execution order: the harness records the full ZINC scenario matrix before starting the llama.cpp baseline phase, so only one inference engine owns the GPU during measurement.',
+];
+
+// The parts every target shares. `baseline` holds what only a run with a second
+// engine may say; without the baseline phase none of it is written.
+function targetMethodology(args, { runner, zinc, hardware, setup, hygiene, baseline }) {
+  const withBaseline = measuresBaseline(args);
+  return {
+    runner: withBaseline ? baseline.runner : runner,
+    benchmark_style: withBaseline
+      ? 'Four-scenario matrix with same-file baselines'
+      : 'Four-scenario matrix',
+    zinc_backend: zinc.backend,
+    zinc_build: zinc.build,
+    ...(withBaseline ? { llama_backend: baseline.backend, llama_device: baseline.device } : {}),
+    notes: [
+      hardware,
+      ...setup,
+      ...(withBaseline ? [baseline.note, ...BASELINE_NOTES] : []),
+      SCENARIO_NOTE,
+      benchmarkStatisticsNote(args.runs, args.warmupRuns),
+      ...hygiene,
+    ],
+    runs: args.runs,
+    warmup_runs: args.warmupRuns,
+  };
+}
+
+export function metalMethodology(args) {
+  return targetMethodology(args, {
+    runner: 'ZINC CLI on one Apple Silicon machine',
+    zinc: { backend: 'Metal', build: './scripts/zig.sh build -Doptimize=ReleaseFast' },
+    hardware: 'Hardware: the local Apple Silicon target shown above.',
+    setup: [
+      'ZINC path: build the current workspace with ./scripts/zig.sh build -Doptimize=ReleaseFast, then measure generation through the ZINC CLI.',
+    ],
+    hygiene: [
+      'Model resolution: managed catalog models are loaded from the ZINC model cache when available; explicit GGUF paths are preserved when provided.',
+      'Run hygiene: published local runs assume no competing workload is saturating CPU, memory bandwidth, or GPU.',
+    ],
+    baseline: {
+      runner: 'ZINC CLI vs llama.cpp on the same Apple Silicon machine',
+      backend: 'Metal',
+      device: '-ngl 999',
+      note: 'Baseline backend: llama.cpp Metal (-ngl 999) on the same Apple Silicon machine — the same backend and GGUF files as ZINC.',
+    },
+  });
+}
+
+export function rdnaMethodology(args, baselineDeviceName) {
+  const llamaBackend = llamaBackendLabel(baselineDeviceName);
+  return targetMethodology(args, {
+    runner: 'ZINC server on one RDNA node',
+    zinc: {
+      backend: args.rdnaBackend === 'vulkan' ? 'Vulkan (RADV, coop_matrix)' : 'HIP / ROCm',
+      build: `./scripts/zig.sh build -Doptimize=ReleaseFast -Dbackend=${args.rdnaBackend}`,
+    },
+    hardware:
+      'Hardware: one AMD Radeon AI PRO R9700 benchmark node with 32 GB VRAM and 576 GB/s memory bandwidth.',
+    setup: [
+      `ZINC path: sync the current source tree to the RDNA node, build ReleaseFast with the selected ${args.rdnaBackend} backend, then measure generation through one reusable single-slot ZINC server per model.`,
+      `ZINC RDNA backend: ${args.rdnaBackend}.`,
+    ],
+    hygiene: [
+      "Power policy: before a server starts, the harness selects PCIe ASPM performance mode and uses the discrete AMD GPU's automatic clock governor; warmups account for clock ramping.",
+      'Run hygiene: published RDNA runs assume a clean node with no competing GPU workload.',
+    ],
+    baseline: {
+      runner: 'ZINC server vs llama.cpp server on the same RDNA node',
+      backend: llamaBackend,
+      device: `--device ${baselineDeviceName}`,
+      note: `Baseline backend: llama.cpp ${llamaBackend} (${baselineDeviceName}) on the same node and the same model file.`,
+    },
+  });
+}
+
+export function cudaMethodology(args) {
+  return targetMethodology(args, {
+    runner: 'ZINC CLI on one CUDA node',
+    zinc: {
+      backend: 'CUDA (-Dbackend=cuda, NVRTC)',
+      build: './scripts/zig.sh build -Doptimize=ReleaseFast -Dbackend=cuda',
+    },
+    hardware: 'Hardware: one NVIDIA GeForce RTX 5090 (32 GB VRAM, 1792 GB/s) benchmark node.',
+    setup: [
+      'ZINC path: sync the current source tree to the CUDA node, build with ./scripts/zig.sh build -Doptimize=ReleaseFast -Dbackend=cuda, then measure generation through the ZINC CLI. CUDA kernels are NVRTC-compiled at runtime for the visible GPU.',
+      'GPU selection: the target GPU is pinned by UUID via CUDA_VISIBLE_DEVICES, because nvidia-smi indices are unreliable on the WSL2 passthrough.',
+    ],
+    hygiene: [
+      'Run hygiene: published CUDA runs assume a clean node with no competing GPU workload.',
+    ],
+    baseline: {
+      runner: 'ZINC CLI vs llama.cpp on the same CUDA node',
+      backend: 'CUDA',
+      device: 'CUDA_VISIBLE_DEVICES (UUID-pinned)',
+      note: 'Baseline backend: llama.cpp CUDA on the same host, the same UUID-pinned GPU and the same GGUF files as ZINC.',
+    },
+  });
+}
+
+export function intelMethodology(args) {
+  return targetMethodology(args, {
+    runner: 'ZINC CLI on one Intel Arc node',
+    zinc: {
+      backend: 'Vulkan',
+      build: './scripts/zig.sh build -Doptimize=ReleaseFast -Dbackend=vulkan',
+    },
+    hardware: 'Hardware: one Intel Arc Vulkan benchmark node.',
+    setup: [
+      'ZINC path: optionally sync the current source tree to the Intel node, build with ./scripts/zig.sh build -Doptimize=ReleaseFast -Dbackend=vulkan, then measure generation through the ZINC CLI.',
+    ],
+    hygiene: [
+      'Run hygiene: published Intel runs assume a clean node with no competing GPU workload.',
+    ],
+    baseline: {
+      runner: 'ZINC CLI vs llama.cpp on the same Intel Arc node',
+      backend: 'Vulkan',
+      device: '--device Vulkan0',
+      note: 'Baseline backend: llama.cpp Vulkan (--device Vulkan0) on the same node — the same backend and GGUF files as ZINC.',
+    },
+  });
+}
+
 async function runMetalTarget(args) {
   await prepareLocalBuild(args);
   const machine = await detectMetalMachine();
@@ -3437,8 +3630,9 @@ async function runMetalTarget(args) {
     }
   }
 
-  const llamaCli = args.llamaCli || whichLocalBinary('llama-cli');
-  const resolvedLlamaServer = detectLocalLlamaServer(args);
+  const withBaseline = measuresBaseline(args);
+  const llamaCli = withBaseline ? args.llamaCli || whichLocalBinary('llama-cli') : null;
+  const resolvedLlamaServer = withBaseline ? detectLocalLlamaServer(args) : null;
   const llamaServer =
     resolvedLlamaServer && (await pathExists(resolvedLlamaServer)) ? resolvedLlamaServer : null;
   const baselineBinary = llamaServer || llamaCli;
@@ -3595,30 +3789,8 @@ async function runMetalTarget(args) {
     generated_at: new Date().toISOString(),
     source: 'tools/performance_suite.mjs',
     machine,
-    provenance: {
-      zinc: zincProvenance,
-      llama_cpp: llamaCppProvenance,
-    },
-    methodology: {
-      runner: 'ZINC CLI vs llama.cpp on the same Apple Silicon machine',
-      benchmark_style: 'Four-scenario matrix with same-file baselines',
-      zinc_backend: 'Metal',
-      zinc_build: './scripts/zig.sh build -Doptimize=ReleaseFast',
-      llama_backend: 'Metal',
-      llama_device: '-ngl 999',
-      notes: [
-        'Hardware: the local Apple Silicon target shown above. ZINC and llama.cpp run on the same machine and use the same GGUF file for each model.',
-        'ZINC path: build the current workspace with ./scripts/zig.sh build -Doptimize=ReleaseFast, then measure generation through the ZINC CLI.',
-        'Baseline backend: llama.cpp Metal (-ngl 999) on the same Apple Silicon machine — the same backend as ZINC.',
-        'Baseline path: launch llama.cpp against the same model file, preferring one reusable llama-server per model across the full scenario matrix and falling back to llama-cli when the server path is unavailable.',
-        'Scenarios: Quick Chat, Coding Review, Incident Context, and Long Coding Draft. The prompts are real-world chat, code-review, support-context, and coding-plan workloads instead of synthetic factual completions.',
-        benchmarkStatisticsNote(args.runs, args.warmupRuns),
-        'Model resolution: managed catalog models are loaded from the ZINC model cache when available; explicit GGUF paths are preserved when provided.',
-        'Run hygiene: published local runs assume no competing workload is saturating CPU, memory bandwidth, or GPU.',
-      ],
-      runs: args.runs,
-      warmup_runs: args.warmupRuns,
-    },
+    provenance: engineRecord(args, zincProvenance, llamaCppProvenance),
+    methodology: metalMethodology(args),
     summary: targetSummary(models),
     models,
   };
@@ -3690,7 +3862,7 @@ export async function buildRdnaCreds(args) {
   }
   const llamaKvCache = args.rdnaLlamaKv ?? (args.rdnaBackend === 'rocm' ? 'f32' : 'f16');
   if (args.rdnaBackend === 'rocm' && llamaKvCache === 'f16')
-    throw new Error('ROCm ZINC supports f32 or q8 KV storage; choose a matched --rdna-llama-kv');
+    throw new Error('ROCm ZINC supports f32 or q8 KV storage; choose f32 or q8_0 with --rdna-kv');
   const tuningEnv = {
     ...collectRemoteZincTuningEnv(dotEnv),
     ZINC_KV_CACHE: llamaKvCache === 'q8_0' ? 'q8' : 'f32',
@@ -3922,8 +4094,9 @@ async function runRdnaTarget(args) {
   if (args.rdnaBackend === 'rocm')
     await verifyRemoteRocmDevice(creds, args.requireRdnaDeviceSubstring);
   else await verifyRemoteVulkanDevice(creds, args.requireRdnaDeviceSubstring);
-  const rdnaLlamaCli = await detectRdnaLlamaCliPath(creds, args);
-  const rdnaLlamaServer = await detectRdnaLlamaServerPath(creds, args);
+  const withBaseline = measuresBaseline(args);
+  const rdnaLlamaCli = withBaseline ? await detectRdnaLlamaCliPath(creds, args) : null;
+  const rdnaLlamaServer = withBaseline ? await detectRdnaLlamaServerPath(creds, args) : null;
   const baselineBinary = rdnaLlamaServer || rdnaLlamaCli;
   const baselineDeviceName =
     args.rdnaLlamaDevice ??
@@ -4127,10 +4300,11 @@ async function runRdnaTarget(args) {
     models.push({
       ...summary,
       server_context_tokens: rdnaServerContext(entry),
-      server_kv_cache: {
-        zinc: creds.llamaKvCache === 'q8_0' ? 'q8' : creds.llamaKvCache,
-        llama_cpp: creds.llamaKvCache ?? 'f16',
-      },
+      server_kv_cache: engineRecord(
+        args,
+        creds.llamaKvCache === 'q8_0' ? 'q8' : creds.llamaKvCache,
+        creds.llamaKvCache ?? 'f16',
+      ),
       zinc_context_options: {
         q8_attention_blas: creds.env?.ZINC_Q8_ATTN_BLAS ?? '1',
         q8_attention_f16: creds.env?.ZINC_Q8_ATTN_F16 ?? '0',
@@ -4145,8 +4319,7 @@ async function runRdnaTarget(args) {
   return {
     id: targetIdentity.id,
     label: targetIdentity.label,
-    description:
-      'AMD RDNA benchmark node results collected over SSH and compared against llama.cpp on the same hardware.',
+    description: targetDescription(args, 'AMD RDNA benchmark node results collected over SSH'),
     generated_at: new Date().toISOString(),
     source: 'tools/performance_suite.mjs',
     machine: {
@@ -4157,32 +4330,8 @@ async function runRdnaTarget(args) {
       gpu: 'Radeon AI PRO R9700',
       os: 'Ubuntu Linux',
     },
-    provenance: {
-      zinc: zincProvenance,
-      llama_cpp: llamaCppProvenance,
-    },
-    methodology: {
-      runner: 'ZINC server vs llama.cpp server on the same RDNA node',
-      benchmark_style: 'Four-scenario matrix with same-file baselines',
-      zinc_backend: args.rdnaBackend === 'vulkan' ? 'Vulkan (RADV, coop_matrix)' : 'HIP / ROCm',
-      zinc_build: `./scripts/zig.sh build -Doptimize=ReleaseFast -Dbackend=${args.rdnaBackend}`,
-      llama_backend: llamaBackendLabel(baselineDeviceName),
-      llama_device: `--device ${baselineDeviceName}`,
-      notes: [
-        'Hardware: one AMD Radeon AI PRO R9700 benchmark node with 32 GB VRAM and 576 GB/s memory bandwidth. ZINC and llama.cpp run on the same Ubuntu host and use the same GGUF file for each model.',
-        `ZINC path: sync the current source tree to the RDNA node, build ReleaseFast with the selected ${args.rdnaBackend} backend, then measure generation through one reusable single-slot ZINC server per model.`,
-        `ZINC RDNA backend: ${args.rdnaBackend}.`,
-        `Baseline backend: llama.cpp ${llamaBackendLabel(baselineDeviceName)} (${baselineDeviceName}) on the same node and the same model file.`,
-        'Baseline path: launch llama.cpp against the same model file, preferring one reusable single-slot llama-server per model across the full scenario matrix and falling back to llama-cli when the server path is unavailable.',
-        'Scenarios: Quick Chat, Coding Review, Incident Context, and Long Coding Draft. The prompts are real-world chat, code-review, support-context, and coding-plan workloads instead of synthetic factual completions.',
-        benchmarkStatisticsNote(args.runs, args.warmupRuns),
-        'Execution order: the harness records the full ZINC scenario matrix before starting the llama.cpp baseline phase, so only one inference engine owns the GPU during measurement.',
-        "Power policy: before either engine starts, the harness selects PCIe ASPM performance mode and uses the discrete AMD GPU's automatic clock governor; warmups account for clock ramping.",
-        'Run hygiene: published RDNA runs assume a clean node with no competing ZINC, llama.cpp, or other GPU workloads.',
-      ],
-      runs: args.runs,
-      warmup_runs: args.warmupRuns,
-    },
+    provenance: engineRecord(args, zincProvenance, llamaCppProvenance),
+    methodology: rdnaMethodology(args, baselineDeviceName),
     summary: targetSummary(models),
     models,
   };
@@ -4269,7 +4418,7 @@ export function defaultCudaCases(modelRoot) {
     .filter((entry) => entry.id !== 'qwen38-27b-q4k-m' && entry.id !== 'inkling-2-mini-q4-0')
     .map((entry) => ({
       ...entry,
-      notes: ['RTX 5090 (CUDA) comparison against llama.cpp server on the same host'],
+      notes: ['One RTX 5090 through CUDA'],
     }));
 }
 
@@ -4320,7 +4469,7 @@ async function prepareCuda(args, creds) {
     await runShell(rdnaRemoteCommand(remote, creds), { cwd: ROOT, timeoutMs: 60 * 60 * 1000 });
   }
 
-  if (args.cudaStartLlama) {
+  if (args.cudaStartLlama && measuresBaseline(args)) {
     console.log('Stopping pre-existing llama-server processes on CUDA node...');
     const remote = [
       'pkill -9 -x llama-server 2>/dev/null || true',
@@ -4343,16 +4492,17 @@ async function runCudaTarget(args) {
   const creds = await buildCudaCreds(args);
   await prepareCuda(args, creds);
   await verifyCudaZincBackend(creds);
-  const cudaLlamaServer = await detectRemoteLlamaServerPath(
-    creds,
-    creds.llamaSearchRoots,
-    creds.llamaServerOverride,
-  );
-  const cudaLlamaCli = await detectRemoteLlamaCliPath(
-    creds,
-    creds.llamaSearchRoots,
-    process.env.ZINC_CUDA_LLAMA_CLI_REMOTE ?? null,
-  );
+  const withBaseline = measuresBaseline(args);
+  const cudaLlamaServer = withBaseline
+    ? await detectRemoteLlamaServerPath(creds, creds.llamaSearchRoots, creds.llamaServerOverride)
+    : null;
+  const cudaLlamaCli = withBaseline
+    ? await detectRemoteLlamaCliPath(
+        creds,
+        creds.llamaSearchRoots,
+        process.env.ZINC_CUDA_LLAMA_CLI_REMOTE ?? null,
+      )
+    : null;
   const baselineBinary = cudaLlamaServer || cudaLlamaCli;
   const zincProvenance = args.cudaSync
     ? await captureGitProvenance(ROOT)
@@ -4535,8 +4685,10 @@ async function runCudaTarget(args) {
   return {
     id: 'cuda',
     label: 'RTX 5090',
-    description:
-      'NVIDIA RTX 5090 (CUDA) benchmark node results collected over SSH and compared against llama.cpp on the same hardware.',
+    description: targetDescription(
+      args,
+      'NVIDIA RTX 5090 (CUDA) benchmark node results collected over SSH',
+    ),
     generated_at: new Date().toISOString(),
     source: 'tools/performance_suite.mjs',
     machine: {
@@ -4547,31 +4699,8 @@ async function runCudaTarget(args) {
       gpu: 'GeForce RTX 5090',
       os: 'Ubuntu (WSL2)',
     },
-    provenance: {
-      zinc: zincProvenance,
-      llama_cpp: llamaCppProvenance,
-    },
-    methodology: {
-      runner: 'ZINC CLI vs llama.cpp on the same CUDA node',
-      benchmark_style: 'Four-scenario matrix with same-file baselines',
-      zinc_backend: 'CUDA (-Dbackend=cuda, NVRTC)',
-      zinc_build: './scripts/zig.sh build -Doptimize=ReleaseFast -Dbackend=cuda',
-      llama_backend: 'CUDA',
-      llama_device: 'CUDA_VISIBLE_DEVICES (UUID-pinned)',
-      notes: [
-        'Hardware: one NVIDIA GeForce RTX 5090 (32 GB VRAM, 1792 GB/s) benchmark node. ZINC and llama.cpp run on the same host and use the same GGUF file for each model.',
-        'ZINC path: sync the current source tree to the CUDA node, build with ./scripts/zig.sh build -Doptimize=ReleaseFast -Dbackend=cuda, then measure generation through the ZINC CLI. CUDA kernels are NVRTC-compiled at runtime for the visible GPU.',
-        'GPU selection: the target GPU is pinned by UUID via CUDA_VISIBLE_DEVICES for both engines, because nvidia-smi indices are unreliable on the WSL2 passthrough.',
-        'Baseline backend: llama.cpp CUDA on the same host, the same UUID-pinned GPU as ZINC.',
-        'Baseline path: launch llama.cpp against the same model file, preferring one reusable llama-server per model across the full scenario matrix and falling back to llama-cli when the server path is unavailable.',
-        'Scenarios: Quick Chat, Coding Review, Incident Context, and Long Coding Draft. The prompts are real-world chat, code-review, support-context, and coding-plan workloads instead of synthetic factual completions.',
-        benchmarkStatisticsNote(args.runs, args.warmupRuns),
-        'Execution order: the harness records the full ZINC scenario matrix before starting the llama.cpp baseline phase, so only one inference engine owns the GPU during measurement.',
-        'Run hygiene: published CUDA runs assume a clean node with no competing ZINC, llama.cpp, or other GPU workloads.',
-      ],
-      runs: args.runs,
-      warmup_runs: args.warmupRuns,
-    },
+    provenance: engineRecord(args, zincProvenance, llamaCppProvenance),
+    methodology: cudaMethodology(args),
     summary: targetSummary(models),
     models,
   };
@@ -4587,16 +4716,13 @@ async function runIntelTarget(args) {
     selectorHelp: 'Set ZINC_INTEL_VK_DEVICE=<n> to the Intel discrete GPU index.',
   });
   await prepareIntel(args, creds, config.remoteLibcConf);
-  const intelLlamaCli = await detectRemoteLlamaCliPath(
-    creds,
-    config.llamaSearchRoots,
-    config.llamaCliOverride,
-  );
-  const intelLlamaServer = await detectRemoteLlamaServerPath(
-    creds,
-    config.llamaSearchRoots,
-    config.llamaServerOverride,
-  );
+  const withBaseline = measuresBaseline(args);
+  const intelLlamaCli = withBaseline
+    ? await detectRemoteLlamaCliPath(creds, config.llamaSearchRoots, config.llamaCliOverride)
+    : null;
+  const intelLlamaServer = withBaseline
+    ? await detectRemoteLlamaServerPath(creds, config.llamaSearchRoots, config.llamaServerOverride)
+    : null;
   const baselineBinary = intelLlamaServer || intelLlamaCli;
   const zincProvenance = args.intelSync
     ? await captureGitProvenance(ROOT)
@@ -4778,8 +4904,7 @@ async function runIntelTarget(args) {
   return {
     id: 'intel',
     label: 'Intel Arc',
-    description:
-      'Intel Arc benchmark node results collected over SSH and compared against llama.cpp on the same hardware.',
+    description: targetDescription(args, 'Intel Arc benchmark node results collected over SSH'),
     generated_at: new Date().toISOString(),
     source: 'tools/performance_suite.mjs',
     machine: {
@@ -4790,30 +4915,8 @@ async function runIntelTarget(args) {
       gpu: 'Intel(R) Graphics (BMG G31)',
       os: 'Ubuntu Linux',
     },
-    provenance: {
-      zinc: zincProvenance,
-      llama_cpp: llamaCppProvenance,
-    },
-    methodology: {
-      runner: 'ZINC CLI vs llama.cpp on the same Intel Arc node',
-      benchmark_style: 'Four-scenario matrix with same-file baselines',
-      zinc_backend: 'Vulkan',
-      zinc_build: './scripts/zig.sh build -Doptimize=ReleaseFast -Dbackend=vulkan',
-      llama_backend: 'Vulkan',
-      llama_device: '--device Vulkan0',
-      notes: [
-        'Hardware: one Intel Arc Vulkan benchmark node. ZINC and llama.cpp run on the same Ubuntu host and use the same GGUF file for each model.',
-        'ZINC path: optionally sync the current source tree to the Intel node, build with ./scripts/zig.sh build -Doptimize=ReleaseFast -Dbackend=vulkan, then measure generation through the ZINC CLI.',
-        'Baseline backend: llama.cpp Vulkan (--device Vulkan0) on the same node — the same backend as ZINC.',
-        'Baseline path: launch llama.cpp against the same model file, preferring one reusable llama-server per model across the full scenario matrix and falling back to llama-cli when the server path is unavailable or fails to start.',
-        'Scenarios: Quick Chat, Coding Review, Incident Context, and Long Coding Draft. The prompts are real-world chat, code-review, support-context, and coding-plan workloads instead of synthetic factual completions.',
-        benchmarkStatisticsNote(args.runs, args.warmupRuns),
-        'Execution order: the harness records the full ZINC scenario matrix before starting the llama.cpp baseline phase, so only one inference engine owns the GPU during measurement.',
-        'Run hygiene: published Intel runs assume a clean node with no competing ZINC, llama.cpp, or other GPU workloads.',
-      ],
-      runs: args.runs,
-      warmup_runs: args.warmupRuns,
-    },
+    provenance: engineRecord(args, zincProvenance, llamaCppProvenance),
+    methodology: intelMethodology(args),
     summary: targetSummary(models),
     models,
   };
@@ -4881,11 +4984,12 @@ function logModelSummary(targetId, modelSummary) {
     null;
   const overallPct = cmp.overall_pct_of_baseline ?? cmp.pct_of_baseline ?? null;
   const overall = overallPct == null ? '  n/a' : `${overallPct.toFixed(1)}%`;
+  const baseline = primary?.baseline
+    ? ` | llama prefill ${fmtTps(blPrefill)} / decode ${fmtTps(blDecode)} | overall ${overall}`
+    : '';
   process.stdout.write(
     `  [${targetId}] DONE ${modelSummary.id}: ` +
-      `zinc prefill ${fmtTps(zincPrefill)} / decode ${fmtTps(zincDecode)} | ` +
-      `llama prefill ${fmtTps(blPrefill)} / decode ${fmtTps(blDecode)} | ` +
-      `overall ${overall}\n`,
+      `zinc prefill ${fmtTps(zincPrefill)} / decode ${fmtTps(zincDecode)}${baseline}\n`,
   );
 }
 
@@ -4896,7 +5000,8 @@ async function main() {
     return;
   }
 
-  if (args.phase !== 'zinc') await checkBenchmarkReference();
+  // Only a run that times the second engine needs its pinned build.
+  if (measuresBaseline(args)) await checkBenchmarkReference();
   const incoming = [];
   if (args.target === 'metal' || args.target === 'both' || args.target === 'all') {
     incoming.push(await runMetalTarget(args));
@@ -4929,9 +5034,10 @@ async function main() {
     if (publicTargets.length) {
       const existing = await loadExistingArtifact(args.siteData);
       const merged = mergeArtifacts(existing, publicTargets, {
-        // Keep the rest of the target when a run requests fewer phases, models, or scenarios.
+        // Keep the rest of the target when a run requests fewer models or scenarios,
+        // or only completes existing ZINC rows.
         preserveMissingPhases:
-          args.phase !== 'all' || args.models != null || args.scenarios != null,
+          args.phase === 'baseline' || args.models != null || args.scenarios != null,
       });
       assertPublicArtifact(merged, {
         ...(await readDotEnv(path.join(ROOT, '.env'))),

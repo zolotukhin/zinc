@@ -127,7 +127,8 @@ export function initBenchmarks() {
         await navigator.clipboard.writeText(location.href);
         button.textContent = 'Link copied';
         if (status)
-          status.textContent = 'Link copied. It includes the platform, workload, and MTP setting.';
+          status.textContent =
+            'Link copied. It includes the platform, workload, and drafting setting.';
       } catch {
         if (status) status.textContent = 'Copy the URL from your address bar to share this view.';
       }

@@ -4,7 +4,7 @@ import reference from '../config/benchmark-reference.json';
 import { gemmaModelId, gemmaWorkloads, gemmaWorkloadsForModel } from './gemma_rocm_workloads.mjs';
 import { requestDigest } from './merge_matched_mtp.mjs';
 import { mergeGemmaReport, validateGemmaReport } from './merge_gemma_rocm.mjs';
-import { overallRatio, qualityStatus, rowsFor } from '../site/src/lib/benchmark-view';
+import { qualityStatus, rowsFor } from '../site/src/lib/benchmark-view';
 
 function fixture(): any {
   const model = policy.models.find((model) => model.id === gemmaModelId)!;
@@ -303,7 +303,8 @@ test('Vulkan replacements retire only their own model and hardware cautions', ()
   expect(dense.measurement_history[0].correctness_review.tone).toBe('caution');
   expect(dense.revalidation_evidence.prefill).toBe('backend-default');
   expect(
-    overallRatio(rowsFor(target, 'core', 'off').find((row: any) => row.model.id === dense.id)!),
+    dense.scenarios.find((scenario: any) => scenario.id === 'core').comparison
+      .overall_pct_of_baseline,
   ).not.toBeNull();
 });
 
@@ -478,8 +479,9 @@ test('only a fresh passing Gemma measurement clears its warning; the old record 
   for (const scenario of gemmaWorkloads) {
     const row = rowsFor(target, scenario.id, 'off')[0];
     expect(qualityStatus(row).tone).not.toBe('caution');
-    expect(overallRatio(row)).toBeGreaterThan(1);
     expect(row.zinc.decode_tps.samples).toHaveLength(9);
+    const merged = model.scenarios.find((entry: any) => entry.id === scenario.id);
+    expect(merged.comparison.overall_pct_of_baseline).toBeGreaterThan(100);
   }
   const again = mergeGemmaReport(first, report, '/evidence.json');
   expect(

@@ -44,7 +44,7 @@ Future posts should deepen proven clusters instead of broadening randomly:
    - `Gemma 4 on AMD RDNA4: Prefill, Vulkan Command Buffers, and Kernel Assumptions`
    - `Gemma 4 vs Qwen3.6 for Local Inference: MoE, SSM, SWA, and Memory Tradeoffs`
 5. **RDNA4 / Radeon inference**
-   - `AMD RDNA4 LLM Inference Guide: R9700, RX 9070 XT, Vulkan, and llama.cpp`
+   - `AMD RDNA4 LLM Inference Guide: R9700, RX 9070 XT, and ROCm`
    - `Radeon AI PRO R9700 vs RX 9070 XT for Local LLM Inference`
 6. **Quantization and precision**
    - `FP4 vs FP8 for Local LLM Inference on RDNA4`
@@ -57,27 +57,27 @@ Future posts should deepen proven clusters instead of broadening randomly:
 Blog posts now support dedicated search metadata:
 
 ```yaml
-seoTitle: "Qwen3.6 Architecture Details for Local Inference"
-seoDescription: "A concise technical guide to Qwen3.6 architecture signals, GGUF status, MoE routing, and what local inference engines need."
+seoTitle: 'Qwen3.6 Architecture Details for Local Inference'
+seoDescription: 'A concise technical guide to Qwen3.6 architecture signals, GGUF status, MoE routing, and what local inference engines need.'
 ```
 
 Use `title` for the article headline. Use `seoTitle` and `seoDescription` for Google results. High-potential pages should receive these fields first.
 
 ### Primary clusters
 
-| Cluster | Target queries | Pages |
-|---------|---------------|-------|
-| **AMD GPU inference** | "LLM inference AMD GPU", "AMD consumer GPU AI", "RDNA4 LLM", "RDNA3 inference", "RX 9070 XT LLM", "Radeon AI PRO R9700 inference" | /zinc, /blog posts |
-| **AMD backends** | "ROCm consumer GPU inference", "Vulkan or ROCm LLM inference", "llama.cpp alternative AMD", "Vulkan LLM inference" | /zinc |
-| **TurboQuant** | "TurboQuant KV cache compression", "KV cache quantization LLM", "Lloyd-Max quantization GPU", "QJL residual correction" | /zinc/docs/turboquant-spec |
-| **Gemma local inference** | "Gemma 4 local inference", "Gemma 4 AMD GPU", "Gemma 4 RDNA4", "Gemma flash attention", "Gemma MoE inference" | /blog posts, /zinc |
-| **RDNA4 tuning** | "RDNA4 tuning LLM", "RADV cooperative matrix", "AMD GPU ECC disable", "SPIR-V RADV performance" | /zinc/docs/rdna4-tuning |
-| **Local AI serving** | "local LLM server", "OpenAI compatible local inference", "self-hosted LLM API", "continuous batching consumer GPU" | /zinc, /blog posts |
-| **Zig + Vulkan** | "Zig inference engine", "Vulkan compute shaders LLM", "GLSL compute shader inference" | /zinc/docs/spec |
+| Cluster                   | Target queries                                                                                                                    | Pages                      |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | -------------------------- |
+| **AMD GPU inference**     | "LLM inference AMD GPU", "AMD consumer GPU AI", "RDNA4 LLM", "RDNA3 inference", "RX 9070 XT LLM", "Radeon AI PRO R9700 inference" | /zinc, /blog posts         |
+| **AMD backends**          | "ROCm consumer GPU inference", "Vulkan or ROCm LLM inference", "Vulkan LLM inference"                                             | /zinc                      |
+| **TurboQuant**            | "TurboQuant KV cache compression", "KV cache quantization LLM", "Lloyd-Max quantization GPU", "QJL residual correction"           | /zinc/docs/turboquant-spec |
+| **Gemma local inference** | "Gemma 4 local inference", "Gemma 4 AMD GPU", "Gemma 4 RDNA4", "Gemma flash attention", "Gemma MoE inference"                     | /blog posts, /zinc         |
+| **RDNA4 tuning**          | "RDNA4 tuning LLM", "RADV cooperative matrix", "AMD GPU ECC disable", "SPIR-V RADV performance"                                   | /zinc/docs/rdna4-tuning    |
+| **Local AI serving**      | "local LLM server", "OpenAI compatible local inference", "self-hosted LLM API", "continuous batching consumer GPU"                | /zinc, /blog posts         |
+| **Zig + Vulkan**          | "Zig inference engine", "Vulkan compute shaders LLM", "GLSL compute shader inference"                                             | /zinc/docs/spec            |
 
 ### Competitor terms (mention naturally in comparisons)
 
-- vLLM, llama.cpp, ROCm, HIP, CUDA, TensorRT-LLM, Ollama, LM Studio
+- vLLM, ROCm, HIP, CUDA, TensorRT-LLM, Ollama, LM Studio
 - NVIDIA, MI300X, H100, A100
 - GGUF, GGML, safetensors
 
@@ -109,6 +109,7 @@ Use `title` for the article headline. Use `seoTitle` and `seoDescription` for Go
 ## Structured Data Patterns
 
 ### SoftwareApplication (on /zinc)
+
 ```json
 {
   "@type": "SoftwareApplication",
@@ -122,6 +123,7 @@ Use `title` for the article headline. Use `seoTitle` and `seoDescription` for Go
 ```
 
 ### FAQPage (on pages with comparison/explanation content)
+
 ```json
 {
   "@type": "FAQPage",
@@ -139,14 +141,17 @@ Use `title` for the article headline. Use `seoTitle` and `seoDescription` for Go
 ```
 
 ### TechArticle (on /zinc/docs/* pages)
+
 Already implemented. Ensure `headline` and `description` are keyword-rich.
 
 ### BlogPosting (on /blog/* posts)
+
 Already implemented. Ensure `keywords` array covers target terms.
 
 ## Blog Post SEO Checklist
 
 For every new post:
+
 - [ ] Title includes a primary keyword
 - [ ] `seoTitle` is 45-60 characters after the brand suffix is included
 - [ ] `seoDescription` is 120-155 characters and includes 2-3 target terms

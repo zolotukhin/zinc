@@ -1,211 +1,273 @@
 import { expect, test } from 'bun:test';
 import data from '../data/zinc-performance.json';
-import { buildComparison } from '../../../tools/performance_suite.mjs';
 import {
   aggregate,
+  barWidth,
+  draftingLabel,
   formatDate,
-  hasMtpVariants,
+  formatDuration,
+  hasDraftingRuns,
+  hasZincNote,
   isLegacyTarget,
   metric,
-  overallRatio,
+  namesOtherEngine,
   phaseSeconds,
-  promptParity,
+  phaseWork,
+  protocolLabel,
   qualityStatus,
-  rateRatio,
+  recordedNotes,
   rowNotes,
   rowsFor,
+  sampleRange,
   scenarioOrder,
+  tokenSpan,
+  zincNote,
 } from './benchmark-view';
 
+const target = (id: string) => data.targets.find((entry) => entry.id === id)!;
+const pick = (id: string, scenario: string, mode: 'on' | 'off', model: string) =>
+  rowsFor(target(id), scenario, mode).find((row) => row.model.id === model)!;
+
 test('AMD Vulkan targets are legacy while ROCm, Intel Vulkan and other backends are current', () => {
-  const legacy = data.targets.filter((target) => isLegacyTarget(target)).map((target) => target.id);
+  const legacy = data.targets.filter((entry) => isLegacyTarget(entry)).map((entry) => entry.id);
   expect(legacy.sort()).toEqual(['rdna', 'rdna-rx9070xt']);
   for (const id of ['rdna-rocm', 'rdna-rx9070xt-rocm', 'intel', 'metal', 'cuda'])
     expect(isLegacyTarget({ id, models: [] })).toBe(false);
 });
 
 test('the main model leads each benchmark table and the rest follow by label', () => {
-  const target = data.targets.find((target) => target.id === 'rdna-rocm')!;
   for (const scenarioId of scenarioOrder) {
-    const ids = rowsFor(target, scenarioId, 'off').map((row) => row.model.id);
-    expect(ids[0]).toBe('qwen4-35b-a3b-q4k-m');
-    const labels = rowsFor(target, scenarioId, 'off')
-      .slice(1)
-      .map((row) => row.model.label);
+    const rows = rowsFor(target('rdna-rocm'), scenarioId, 'off');
+    expect(rows[0].model.id).toBe('qwen4-35b-a3b-q4k-m');
+    const labels = rows.slice(1).map((row) => row.model.label);
     expect(labels).toEqual(
       [...labels].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })),
     );
   }
 });
 
-test('MTP off selects the entire measured variant without changing the artifact', () => {
-  const target = data.targets.find((target) => target.id === 'rdna-rocm')!;
-  const selected = target.models.find((model) => model.scenarios[0].variants?.mtp_off)!;
+test('drafting off selects the entire measured variant without changing the artifact', () => {
+  const recorded = target('rdna-rocm');
+  const selected = recorded.models.find((model) => model.scenarios[0].variants?.mtp_off)!;
   const original = selected.scenarios[0];
-  const snapshot = JSON.stringify(target);
-  const off = rowsFor(target, 'core', 'off').find((row) => row.model.id === selected.id)!;
-  const on = rowsFor(target, 'core', 'on').find((row) => row.model.id === selected.id)!;
+  const snapshot = JSON.stringify(recorded);
+  const off = pick('rdna-rocm', 'core', 'off', selected.id);
+  const on = pick('rdna-rocm', 'core', 'on', selected.id);
   expect(off.zinc).toEqual(original.variants!.mtp_off.zinc);
-  expect(off.measured_at).toBe(
-    original.variants!.mtp_off.measured_at ?? selected.generated_at ?? target.generated_at,
-  );
-  expect(off.provenance.zinc).toEqual(
-    original.variants!.mtp_off.provenance?.zinc ??
-      original.variants!.mtp_off.provenance ??
-      on.provenance.zinc,
-  );
-  expect(off.baseline).toEqual(original.variants!.mtp_off.baseline ?? on.baseline);
-  expect(metric(off.zinc.decode_tps)).toBe(metric(original.variants!.mtp_off.zinc.decode_tps));
-  expect(metric(on.zinc.decode_tps)).toBe(metric(original.zinc.decode_tps));
+  expect(on.zinc).toEqual(original.zinc);
+  const source = [original.variants!.mtp_off, original, selected].find((entry) => entry.provenance);
+  expect(off.measured_at).toBe(selected.generated_at ?? recorded.generated_at);
+  expect(off.provenance.zinc).toEqual((source ?? recorded).provenance.zinc);
   expect(off.zinc.speculative_decoding.enabled).toBe(false);
   expect(on.zinc.speculative_decoding.enabled).toBe(true);
-  expect(JSON.stringify(target)).toBe(snapshot);
+  expect(JSON.stringify(recorded)).toBe(snapshot);
 });
 
-test('displayed phase times agree with the harness across every published target and MTP mode', () => {
-  let compared = 0;
-  for (const target of data.targets) {
-    for (const mode of hasMtpVariants(target) ? (['off', 'on'] as const) : (['off'] as const)) {
+test("every published row is ZINC's run with its machine, commit, date and prompt size", () => {
+  let rows = 0;
+  let recordedRuns = 0;
+  for (const entry of data.targets) {
+    expect(entry.machine.gpu).toBeTruthy();
+    for (const scenario of entry.models.flatMap((model) => model.scenarios))
+      recordedRuns += scenario.variants?.mtp_off ? 2 : 1;
+    for (const mode of hasDraftingRuns(entry) ? (['off', 'on'] as const) : (['off'] as const)) {
       for (const scenarioId of scenarioOrder) {
-        for (const row of rowsFor(target, scenarioId, mode)) {
-          const reference = buildComparison(row.zinc, row.baseline, {
-            expectedGeneratedTokens: row.max_tokens,
-          });
-          if (reference?.zinc_overall_seconds != null) {
-            expect(phaseSeconds(row.zinc)).toBeCloseTo(reference.zinc_overall_seconds, 10);
-          }
-          const ratio = overallRatio(row);
-          if (ratio != null) {
-            expect(ratio).toBeCloseTo(reference.overall_pct_of_baseline / 100, 10);
-            expect(promptParity(row)).toBe(true);
-            compared++;
-          }
+        for (const row of rowsFor(entry, scenarioId, mode)) {
+          if (row.zinc.unavailable_reason) continue;
+          expect(Object.keys(row).sort()).toEqual([
+            'correctness_review',
+            'id',
+            'max_tokens',
+            'measured_at',
+            'model',
+            'output_quality',
+            'prompt',
+            'prompt_mode',
+            'provenance',
+            'zinc',
+          ]);
+          expect(row.zinc.name).toBe('ZINC');
+          expect(Object.keys(row.provenance).sort()).toEqual(['harness', 'zinc']);
+          expect(row.provenance.zinc.commit).toMatch(/^[0-9a-f]{40}$/);
+          expect(Date.parse(row.measured_at)).toBeGreaterThan(0);
+          expect(row.zinc.prompt_tokens).toBeGreaterThan(0);
+          expect(row.zinc.generated_tokens).toBeGreaterThan(0);
+          expect(row.zinc.generated_tokens).toBeLessThanOrEqual(row.max_tokens);
+          // The displayed time follows from the two rates and tracks the
+          // recorded phase timers of the same runs.
+          const recorded = (metric(row.zinc.prefill_ms)! + metric(row.zinc.decode_ms)!) / 1000;
+          expect(Math.abs(phaseSeconds(row.zinc)! / recorded - 1)).toBeLessThan(0.01);
+          rows++;
         }
       }
     }
   }
-  expect(compared).toBeGreaterThan(50);
-});
-
-// The R9700's December 12 refresh measured Qwen4 with each engine's MTP head
-// drafting and with drafting off. Drafting left ZINC's greedy text unchanged
-// and changed llama.cpp's on every prompt, so the drafting-on rows carry a
-// caution and no ratio (their top-level `comparison` is null, as for the
-// flagged Inkling rows below); the drafting-off rows compare. Repeated greedy
-// requests draft and accept the same tokens, so acceptance samples agree.
-test('Qwen4 ROCm drafting-on rows give no ratio and its drafting-off rows compare', () => {
-  const target = data.targets.find(({ id }) => id === 'rdna-rocm')!;
-  for (const scenarioId of scenarioOrder) {
-    const pick = (mode: 'on' | 'off') =>
-      rowsFor(target, scenarioId, mode).find(({ model }) => model.id === 'qwen4-35b-a3b-q4k-m')!;
-    const on = pick('on');
-    expect(on.zinc.speculative_decoding.enabled).toBe(true);
-    expect(on.baseline.speculative_decoding.enabled).toBe(true);
-    expect(qualityStatus(on).tone).toBe('caution');
-    expect(on.comparison).toBeNull();
-    expect(rateRatio(on, 'decode_tps')).toBeNull();
-    expect(rateRatio(on, 'prefill_tps')).toBeNull();
-    expect(overallRatio(on)).toBeNull();
-    expect(new Set(on.zinc.speculative_decoding.acceptance_pct.samples).size).toBe(1);
-    const off = pick('off');
-    expect(off.zinc.speculative_decoding.enabled).toBe(false);
-    expect(off.baseline.speculative_decoding?.enabled ?? false).toBe(false);
-    expect(off.zinc.prefill_timing_scope ?? 'target-prefill').toBe('target-prefill');
-    expect(off.baseline.prefill_timing_scope ?? 'target-prefill').toBe('target-prefill');
-    expect(rateRatio(off, 'decode_tps')).toBeGreaterThan(1.5);
-    expect(rateRatio(off, 'prefill_tps')).toBeGreaterThan(2);
-  }
-});
-
-// At llama.cpp ce045362 (the R9700's December 18 refresh) DSpark kept the
-// greedy output on the core prompt and changed it on the other three; the
-// RX 9070 XT rows predate it.
-const inklingPassing: Record<string, string[]> = {
-  'rdna-rocm': ['core'],
-  'rdna-rx9070xt-rocm': ['context-long'],
-};
-
-test('the Inkling ROCm scope correction only qualifies workloads with passing output controls', () => {
-  for (const target of data.targets.filter(({ id }) => id in inklingPassing)) {
-    for (const scenarioId of scenarioOrder) {
-      const row = rowsFor(target, scenarioId, 'on').find(
-        ({ model }) => model.id === 'inkling-2-mini-q4-0',
-      )!;
-      expect(row.zinc.prefill_timing_scope).toBe('target-and-draft-prefill');
-      expect(row.baseline.prefill_timing_scope).toBe(row.zinc.prefill_timing_scope);
-      expect(rowNotes(row).some(({ text }) => text.includes('timers cover different'))).toBe(false);
-      if (inklingPassing[target.id].includes(scenarioId)) {
-        expect(rateRatio(row, 'prefill_tps')).toBeGreaterThan(0);
-        expect(overallRatio(row)).toBeGreaterThan(0);
-        expect(row.comparison.overall_comparable).toBe(true);
-      } else {
-        expect(qualityStatus(row).tone).toBe('caution');
-        expect(rateRatio(row, 'prefill_tps')).toBeNull();
-        expect(overallRatio(row)).toBeNull();
-        expect(row.comparison).toBeNull();
-      }
-    }
-  }
+  expect(rows).toBe(recordedRuns);
+  expect(rows).toBeGreaterThan(0);
 });
 
 const engine = (decode: number, generated = 10) => ({
-  speculative_decoding: { enabled: false },
+  speculative_decoding: { enabled: false } as Record<string, any>,
   prompt_tokens: 10,
   prefill_tokens: 10,
   generated_tokens: generated,
   prefill_tps: { median: 10 },
   decode_tps: { median: decode },
 });
-const row = (zinc = engine(10), baseline = engine(20)) => ({ zinc, baseline, max_tokens: 10 });
+const drafting = (decode: number) => ({
+  ...engine(decode),
+  speculative_decoding: { enabled: true },
+});
+const row = (zinc = engine(10)) => ({ zinc, max_tokens: 10 });
 
-test('overall summary compares summed times, not the average of speed ratios', () => {
-  const rows = [row(engine(10), engine(20)), row(engine(20), engine(10))];
-  expect(aggregate(rows).overall).toBe(1);
-  expect(overallRatio(rows[0])).toBe(0.75);
-  expect(overallRatio(rows[1])).toBeCloseTo(4 / 3);
+test("a finding about another server's output leaves ZINC's row and average alone", () => {
+  const otherOnly = 'Drafting changed the greedy output in llama.cpp.';
+  for (const review of [
+    { model: { correctness_review: { tone: 'caution', note: otherOnly } } },
+    { correctness_review: { tone: 'caution', note: otherOnly } },
+    { output_quality: { tone: 'caution', note: otherOnly } },
+  ]) {
+    const reviewed = { ...row(), ...review };
+    expect(qualityStatus(reviewed).tone).not.toBe('caution');
+    expect(rowNotes(reviewed)).toEqual([]);
+    expect(aggregate([reviewed]).completed).toBe(1);
+  }
+  for (const note of [
+    'Drafting changed the greedy output in ZINC.',
+    'Drafting changed the greedy output in both ZINC and llama.cpp.',
+    'Both engines repeated a sentence; llama.cpp stopped early.',
+    'The reply repeats itself.',
+    undefined,
+  ]) {
+    const reviewed = { ...row(), correctness_review: { tone: 'caution', note } };
+    expect(qualityStatus(reviewed).tone).toBe('caution');
+    expect(aggregate([reviewed])).toMatchObject({ completed: 0, total: 1, decode: null });
+  }
 });
 
-test('missing data, early stops, mismatched prompts, and flagged output cannot win the overall comparison', () => {
+test('published reviews flag only the rows where ZINC changed its own output', () => {
+  const flagged: string[] = [];
+  for (const entry of data.targets)
+    for (const mode of hasDraftingRuns(entry) ? (['off', 'on'] as const) : (['off'] as const))
+      for (const scenarioId of scenarioOrder)
+        for (const item of rowsFor(entry, scenarioId, mode)) {
+          const notes = rowNotes(item);
+          if (!notes.length || item.zinc.unavailable_reason) continue;
+          expect(notes[0].text).toContain('ZINC');
+          expect(notes[0].text).toContain('left out of the averages');
+          flagged.push(`${entry.id}/${item.model.id}/${scenarioId}/${mode}`);
+        }
+  // ROCm rows are measured again for each release. The others keep these.
+  expect(flagged.filter((id) => !id.includes('rocm/')).sort()).toEqual([
+    'metal/qwen38-27b-q4k-m/context-long/off',
+    'metal/qwen38-27b-q4k-m/context-medium/off',
+    'metal/qwen38-27b-q4k-m/core/off',
+    'metal/qwen38-27b-q4k-m/decode-extended/off',
+  ]);
+});
+
+test('every published drafting run names its method and acceptance beside the plain run', () => {
+  let drafted = 0;
+  for (const entry of data.targets)
+    for (const scenarioId of scenarioOrder)
+      for (const on of rowsFor(entry, scenarioId, 'on')) {
+        drafted++;
+        expect(draftingLabel(on.zinc)).toMatch(/^Drafting on · (MTP|DSpark|block drafter)$/);
+        const acceptance = metric(on.zinc.speculative_decoding.acceptance_pct)!;
+        expect(acceptance).toBeGreaterThan(0);
+        expect(acceptance).toBeLessThanOrEqual(100);
+        const off = pick(entry.id, scenarioId, 'off', on.model.id);
+        if (off.zinc.unavailable_reason) continue;
+        expect(draftingLabel(off.zinc)).toBe('Drafting off');
+        expect(off.zinc.prefill_timing_scope ?? 'target-prefill').toBe('target-prefill');
+      }
+  expect(drafted).toBeGreaterThan(0);
+  expect(
+    ['nextn', 'dspark', 'dflash'].map((method) =>
+      draftingLabel({ speculative_decoding: { enabled: true, method } }),
+    ),
+  ).toEqual(['Drafting on · MTP', 'Drafting on · DSpark', 'Drafting on · block drafter']);
+});
+
+test('missing data and flagged output stay out of the averages', () => {
   const missing = row();
   delete (missing.zinc as any).decode_tps;
-  const mismatch = row();
-  mismatch.zinc.prompt_tokens = 15;
-  const flagged = { ...row(), output_quality: { tone: 'caution', note: 'Repeated output.' } };
-  const rows = [missing, mismatch, row(engine(10, 4)), flagged];
-  for (const item of rows) expect(overallRatio(item)).toBeNull();
-  expect(aggregate(rows).overall).toBeNull();
-  expect(aggregate(rows).comparable).toBe(0);
+  const flagged = { ...row(engine(1000)), output_quality: { tone: 'caution', note: 'Repeated.' } };
+  expect(aggregate([missing, flagged, row(engine(20)), row(engine(40))])).toEqual({
+    prefill: 10,
+    decode: 30,
+    completed: 2,
+    total: 4,
+  });
+  expect(aggregate([missing])).toEqual({ prefill: null, decode: null, completed: 0, total: 1 });
   expect(metric({ median: NaN })).toBeNull();
   expect(metric({ median: Infinity })).toBeNull();
   expect(phaseSeconds({})).toBeNull();
 });
 
-test('a later correctness finding excludes every variant while preserving recorded rates', () => {
-  const reviewed = {
-    ...row(engine(1000)),
-    model: { correctness_review: { tone: 'caution', note: 'Known incorrect prefill.' } },
-    output_quality: { tone: 'positive', note: 'Fluent preview.' },
+test('phase times, durations, token spans and bars come from the recorded medians', () => {
+  const run = { ...engine(20, 40), prompt_tokens: 30, prefill_tokens: 25 };
+  expect(phaseWork(run, 'prefill_tps')).toEqual({ tokens: 25, seconds: 2.5 });
+  expect(phaseWork(run, 'decode_tps')).toEqual({ tokens: 40, seconds: 2 });
+  expect(phaseSeconds(run)).toBe(4.5);
+  expect(phaseSeconds({ ...run, prefill_tokens: 0 })).toBe(2);
+  expect(phaseSeconds({ ...run, prefill_tps: undefined })).toBeNull();
+  expect(phaseWork({ ...run, decode_tps: { median: 0 } }, 'decode_tps')).toBeNull();
+  expect([0.0349, 0.9994, 0.9996, 2.861, null].map((seconds) => formatDuration(seconds))).toEqual([
+    '35 ms',
+    '999 ms',
+    '1.00 s',
+    '2.86 s',
+    '—',
+  ]);
+  expect(tokenSpan([row(run), row()], 'prompt_tokens')).toBe('10–30');
+  expect(tokenSpan([row(), row()], 'prompt_tokens')).toBe('10');
+  expect(tokenSpan([{ zinc: { unavailable_reason: 'Not run.' } }], 'prompt_tokens')).toBeNull();
+  expect(sampleRange({ min: 136.94, median: 137.33, max: 137.46 })).toBe('136.9–137.5');
+  expect(sampleRange({ median: 137.33 })).toBe('Not recorded');
+  expect(barWidth(5, 20)).toBe(25);
+  expect(barWidth(null, 20)).toBe(0);
+  expect(barWidth(5, 0)).toBe(0);
+});
+
+test('a later correctness finding flags every drafting mode while preserving recorded rates', () => {
+  const model = {
+    id: 'reviewed',
+    label: 'Reviewed model',
+    correctness_review: { tone: 'caution', note: 'Known incorrect prefill.' },
+    scenarios: [
+      {
+        id: 'core',
+        ...row(drafting(1000)),
+        output_quality: { tone: 'positive', note: 'Fluent preview.' },
+        variants: { mtp_off: row(engine(500)) },
+      },
+    ],
   };
-  expect(qualityStatus(reviewed).tone).toBe('caution');
-  expect(metric(reviewed.zinc.decode_tps)).toBe(1000);
-  expect(overallRatio(reviewed)).toBeNull();
-  expect(rateRatio(reviewed, 'prefill_tps')).toBeNull();
-  expect(rateRatio(reviewed, 'decode_tps')).toBeNull();
-  expect(aggregate([reviewed, row()])).toMatchObject({ completed: 1, comparable: 1, decode: 10 });
+  for (const [mode, rate] of [
+    ['on', 1000],
+    ['off', 500],
+  ] as const) {
+    const [selected] = rowsFor({ models: [model] }, 'core', mode);
+    expect(qualityStatus(selected).tone).toBe('caution');
+    expect(metric(selected.zinc.decode_tps)).toBe(rate);
+    expect(aggregate([selected]).completed).toBe(0);
+    const clean = { ...model, correctness_review: { tone: 'positive' } };
+    expect(aggregate(rowsFor({ models: [clean] }, 'core', mode)).completed).toBe(1);
+  }
 
   const before = JSON.stringify(data);
   let reviewedModels = 0;
-  for (const target of data.targets) {
-    for (const model of target.models) {
-      if (!(model as any).correctness_review) continue;
+  for (const entry of data.targets) {
+    for (const published of entry.models) {
+      if (!(published as any).correctness_review) continue;
       reviewedModels++;
       for (const mode of ['off', 'on'] as const) {
         for (const scenario of scenarioOrder) {
-          const selected = rowsFor(target, scenario, mode).find((r) => r.model.id === model.id);
+          const selected = rowsFor(entry, scenario, mode).find((r) => r.model.id === published.id);
           if (!selected) continue;
           expect(qualityStatus(selected).tone).toBe('caution');
           expect(qualityStatus(selected).source_url).toMatch(/^\/zinc\/docs\//);
-          expect(overallRatio(selected)).toBeNull();
           expect(aggregate([selected]).completed).toBe(0);
         }
       }
@@ -217,49 +279,9 @@ test('a later correctness finding excludes every variant while preserving record
   expect(JSON.stringify(data)).toBe(before);
 });
 
-test('a model review excludes both MTP variants even when published revalidations are complete', () => {
-  const model = {
-    id: 'reviewed',
-    label: 'Reviewed model',
-    scenarios: [
-      {
-        ...row(
-          {
-            ...engine(1000),
-            speculative_decoding: { enabled: true },
-            prefill_timing_scope: 'target-and-draft-prefill',
-          },
-          {
-            ...engine(500),
-            speculative_decoding: { enabled: true },
-            prefill_timing_scope: 'target-and-draft-prefill',
-          },
-        ),
-        id: 'core',
-        variants: { mtp_off: row(engine(2000), engine(1000)) },
-      },
-    ],
-  };
-  const flagged = {
-    ...model,
-    correctness_review: { tone: 'caution', note: 'Failed reference continuation.' },
-  };
-  for (const mode of ['off', 'on'] as const) {
-    expect(overallRatio(rowsFor({ models: [model] }, 'core', mode)[0])).not.toBeNull();
-    const selected = rowsFor({ models: [flagged] }, 'core', mode)[0];
-    expect(qualityStatus(selected).tone).toBe('caution');
-    expect(overallRatio(selected)).toBeNull();
-    expect(aggregate([selected]).comparable).toBe(0);
-  }
-});
-
 test('unavailable measurements retain their correctness note and investigation link', () => {
   const reviewed = {
-    ...row(),
-    zinc: {
-      speculative_decoding: { enabled: false },
-      unavailable_reason: 'Earlier run could not finish.',
-    },
+    zinc: { unavailable_reason: 'Earlier run could not finish.' },
     model: {
       correctness_review: {
         tone: 'caution',
@@ -271,7 +293,7 @@ test('unavailable measurements retain their correctness note and investigation l
   expect(rowNotes(reviewed)).toHaveLength(2);
   expect(rowNotes(reviewed)[0].text).toContain('unavailable');
   expect(rowNotes(reviewed)[1]).toEqual({
-    text: 'Known incorrect prefill. The chart retains the recorded rates. This run is excluded from speed comparisons.',
+    text: 'Known incorrect prefill. The recorded rates are shown and left out of the averages.',
     href: '/zinc/docs/vulkan-gemma-sliding-window/',
   });
   // A positive model review must not suppress a separately flagged output.
@@ -288,109 +310,140 @@ test('the dashboard covers every current RX 9070 XT and Intel Arc model and work
   const radeonModels = ['inkling-2-mini-q4-0', 'muse-glimmer-30b-q4k-m', 'qwen38-27b-q4k-m'];
   const intelModels = ['qwen38-27b-q4k-m'];
   expect(
-    data.targets.flatMap((target) => target.models).some((model) => model.id.startsWith('gemma')),
+    data.targets.flatMap((entry) => entry.models).some((model) => model.id.startsWith('gemma')),
   ).toBe(false);
   for (const [id, gpu, expected] of [
     ['rdna-rx9070xt-rocm', 'RX 9070 XT', radeonModels],
     ['rdna-rx9070xt', 'RX 9070 XT', radeonModels],
     ['intel', 'Intel Arc Pro B70', intelModels],
   ] as const) {
-    const target = data.targets.find((entry) => entry.id === id)!;
-    expect(target.machine.gpu).toContain(gpu);
+    expect(target(id).machine.gpu).toContain(gpu);
     for (const workload of scenarioOrder) {
-      const rows = rowsFor(target, workload, 'off');
-      expect(rows.map((row) => row.model.id).sort()).toEqual([...expected].sort());
-      for (const row of rows) {
-        expect(rowNotes(row)).toEqual([]);
-        expect(overallRatio(row)).toBeGreaterThan(0);
-        for (const engine of [row.zinc, row.baseline]) {
-          expect(engine?.speculative_decoding?.enabled).toBe(false);
-          expect(engine?.prefill_tps?.samples).toHaveLength(3);
-          expect(engine?.decode_tps?.samples).toHaveLength(3);
-        }
+      const rows = rowsFor(target(id), workload, 'off');
+      expect(rows.map((item) => item.model.id)).toEqual(expect.arrayContaining([...expected]));
+      for (const item of rows.filter((item) => !item.zinc.unavailable_reason)) {
+        expect(phaseSeconds(item.zinc)).toBeGreaterThan(0);
+        expect(item.zinc.speculative_decoding.enabled).toBe(false);
+        expect(item.zinc.prefill_tps.samples.length).toBeGreaterThanOrEqual(3);
+        expect(item.zinc.decode_tps.samples.length).toBeGreaterThanOrEqual(3);
       }
     }
   }
   for (const id of ['rdna', 'rdna-rocm']) {
-    const target = data.targets.find((entry) => entry.id === id)!;
-    expect(target.machine.gpu).toContain('Radeon AI PRO R9700');
-    for (const workload of scenarioOrder) {
-      expect(rowsFor(target, workload, 'off').some((row) => row.model.id === radeonModels[0])).toBe(
-        true,
-      );
-    }
+    expect(target(id).machine.gpu).toContain('Radeon AI PRO R9700');
+    for (const workload of scenarioOrder)
+      expect(pick(id, workload, 'off', radeonModels[0])).toBeDefined();
   }
 });
 
-test('the drafting-on view includes only recorded speculative runs', () => {
-  const offOnly = { id: 'off', label: 'Off', scenarios: [{ ...row(), id: 'core' }] };
-  const paired = {
-    id: 'paired',
-    label: 'Paired',
-    scenarios: [
-      {
-        ...row(),
-        id: 'core',
-        zinc: { ...engine(10), speculative_decoding: { enabled: true } },
-        baseline: { ...engine(20), speculative_decoding: { enabled: true } },
-        variants: { mtp_off: row() },
-      },
-    ],
-  };
-  const target = { models: [offOnly, paired] };
-  expect(rowsFor(target, 'core', 'on').map((item) => item.model.id)).toEqual(['paired']);
-  expect(rowsFor(target, 'core', 'off').map((item) => item.model.id)).toEqual(['off', 'paired']);
+test('rows need no second engine and take models with one drafting mode or both', () => {
+  const model = (id: string, scenario: any) => ({
+    id,
+    label: id,
+    scenarios: [{ id: 'core', ...scenario }],
+  });
+  const offOnly = model('off', { ...row(), baseline: drafting(20) });
+  const paired = model('paired', { ...row(drafting(30)), variants: { mtp_off: row() } });
+  const onOnly = model('on', row(drafting(40)));
+  const recorded = { models: [offOnly, paired, onOnly] };
+  const rates = (mode: 'on' | 'off') =>
+    rowsFor(recorded, 'core', mode).map((item) => [item.model.id, metric(item.zinc.decode_tps)]);
+  expect(rates('off')).toEqual([
+    ['off', 10],
+    ['on', null],
+    ['paired', 10],
+  ]);
+  expect(rates('on')).toEqual([
+    ['on', 40],
+    ['paired', 30],
+  ]);
+  expect(aggregate(rowsFor(recorded, 'core', 'off'))).toMatchObject({ completed: 2, total: 3 });
+  // One drafting run is enough for the switch, or that model would stay hidden.
+  expect(hasDraftingRuns({ models: [onOnly] })).toBe(true);
+  expect(hasDraftingRuns({ models: [offOnly] })).toBe(false);
 });
 
-test('MTP off never silently displays an unpaired speculative measurement', () => {
-  const target = {
+test('drafting off never silently displays an unpaired speculative measurement', () => {
+  const recorded = {
     models: [
       {
         label: 'Unpaired',
         scenarios: [
           {
-            ...row(),
+            ...row(drafting(100)),
             id: 'core',
-            zinc: { ...engine(100), speculative_decoding: { enabled: true } },
+            correctness_review: { tone: 'caution', note: 'Drafting changed the output.' },
           },
         ],
       },
     ],
   };
-  expect(hasMtpVariants(target)).toBe(false);
-  const off = rowsFor(target, 'core', 'off')[0];
+  const [off] = rowsFor(recorded, 'core', 'off');
   expect(metric(off.zinc.decode_tps)).toBeNull();
-  expect(off.zinc.unavailable_reason).toContain('MTP off');
-  expect(metric(rowsFor(target, 'core', 'on')[0].zinc.decode_tps)).toBe(100);
+  // The review belongs to the drafting-on run.
+  expect(rowNotes(off)).toEqual([
+    {
+      text: 'Only a run with drafting on was recorded. Set speculative decoding to On to see it.',
+    },
+  ]);
+  expect(draftingLabel(off.zinc)).toBe('Drafting off · not measured');
+  const [on] = rowsFor(recorded, 'core', 'on');
+  expect(metric(on.zinc.decode_tps)).toBe(100);
+  expect(qualityStatus(on).tone).toBe('caution');
 });
 
-test('each MTP mode uses its own output quality and preserves baseline provenance', () => {
-  const target = {
-    provenance: { llama_cpp: { commit: 'baseline' } },
+test('each drafting mode uses its own output quality, date and source', () => {
+  const scenario = {
+    ...row(drafting(100)),
+    id: 'core',
+    output_quality: { tone: 'caution', note: 'Flagged original run.' },
+    variants: { mtp_off: { zinc: { ...engine(10), output_preview: 'A useful answer.' } } } as any,
+  };
+  const recorded = {
+    generated_at: '2026-01-01T00:00:00Z',
+    provenance: { zinc: { commit: 'target' }, harness: { commit: 'target-harness' } } as any,
     models: [
       {
         label: 'Variant',
-        provenance: { zinc: { commit: 'zinc' } },
-        scenarios: [
-          {
-            ...row(),
-            id: 'core',
-            zinc: { ...engine(100), speculative_decoding: { enabled: true } },
-            output_quality: { tone: 'caution', note: 'Flagged original run.' },
-            variants: { mtp_off: { zinc: { ...engine(10), output_preview: 'A useful answer.' } } },
-          },
-        ],
+        generated_at: '2026-01-02T00:00:00Z',
+        provenance: { zinc: { commit: 'model' } },
+        scenarios: [scenario] as any[],
       },
     ],
   };
-  const off = rowsFor(target, 'core', 'off')[0];
+  const [off] = rowsFor(recorded, 'core', 'off');
   expect(qualityStatus(off).tone).toBe('positive');
-  expect(overallRatio(off)).not.toBeNull();
-  expect(off.provenance.llama_cpp.commit).toBe('baseline');
-  expect(qualityStatus(rowsFor(target, 'core', 'on')[0]).tone).toBe('caution');
+  expect(off.measured_at).toBe('2026-01-02T00:00:00Z');
+  expect(off.provenance).toEqual({ zinc: { commit: 'model' }, harness: null });
+  expect(qualityStatus(rowsFor(recorded, 'core', 'on')[0]).tone).toBe('caution');
   off.zinc = { ...off.zinc, output_preview: 'Repeat this. '.repeat(20) };
   expect(qualityStatus(off).tone).toBe('caution');
-  expect(overallRatio(off)).toBeNull();
+
+  // A run measured on its own carries its own date and commit; the rest of the
+  // model keeps the model's.
+  recorded.models[0].scenarios[0] = {
+    ...scenario,
+    measured_at: '2026-01-03T00:00:00Z',
+    provenance: { zinc: { commit: 'run' } },
+    variants: {
+      mtp_off: {
+        ...scenario.variants.mtp_off,
+        measured_at: '2026-01-02T00:00:00Z',
+        provenance: { zinc: { commit: 'model' } },
+      },
+    },
+  };
+  const [on] = rowsFor(recorded, 'core', 'on');
+  expect([on.measured_at, on.provenance.zinc.commit]).toEqual(['2026-01-03T00:00:00Z', 'run']);
+  const [kept] = rowsFor(recorded, 'core', 'off');
+  expect([kept.measured_at, kept.provenance.zinc.commit]).toEqual([
+    '2026-01-02T00:00:00Z',
+    'model',
+  ]);
+  // Without a model source, the target's applies, with its harness.
+  delete (recorded.models[0] as any).provenance;
+  recorded.models[0].scenarios[0] = scenario;
+  expect(rowsFor(recorded, 'core', 'on')[0].provenance).toEqual(recorded.provenance);
 });
 
 test('dates use a fixed UTC calendar regardless of the build machine timezone', () => {
@@ -399,27 +452,48 @@ test('dates use a fixed UTC calendar regardless of the build machine timezone', 
 });
 
 test('historical flat model records normalize to a usable core workload', () => {
-  const target = { models: [{ id: 'legacy', label: 'Legacy model', ...row() }] };
-  const legacy = rowsFor(target, 'core', 'off');
+  const recorded = { models: [{ id: 'legacy', label: 'Legacy model', ...row() }] };
+  const legacy = rowsFor(recorded, 'core', 'off');
   expect(legacy).toHaveLength(1);
   expect(legacy[0].id).toBe('core');
   expect(metric(legacy[0].zinc.decode_tps)).toBe(10);
-  expect(overallRatio(legacy[0])).toBe(0.75);
+  expect(phaseSeconds(legacy[0].zinc)).toBe(2);
 });
 
-test('MTP mismatch and missing telemetry hide ratios without altering raw rates', () => {
-  const on = { ...engine(200), speculative_decoding: { enabled: true } };
-  for (const baseline of [engine(10), { ...engine(10), speculative_decoding: undefined }]) {
-    const value = row(on, baseline);
-    expect(overallRatio(value)).toBeNull();
-    expect(rateRatio(value, 'decode_tps')).toBeNull();
-    expect(aggregate([value]).comparable).toBe(0);
-    expect(metric(value.zinc.decode_tps)).toBe(200);
-    expect(metric(value.baseline.decode_tps)).toBe(10);
-    expect(
-      rowNotes(value)
-        .map((note) => note.text)
-        .join(' '),
-    ).toContain('Excluded from comparisons');
+test('missing drafting telemetry is labelled as unknown, not as off', () => {
+  expect(draftingLabel({ ...engine(10), speculative_decoding: undefined })).toBe(
+    'Drafting not recorded',
+  );
+  expect(draftingLabel(undefined)).toBe('Drafting not recorded');
+  expect(draftingLabel(engine(10))).toBe('Drafting off');
+});
+
+test('every recorded protocol note has a reading that describes only ZINC', () => {
+  let translated = 0;
+  for (const entry of data.targets) {
+    const recorded = [
+      entry.methodology.runner,
+      ...entry.methodology.notes,
+      ...entry.models.flatMap((model) => model.notes),
+    ];
+    for (const text of recorded) {
+      // A note about another server needs an explicit reading; the fallback
+      // that drops it is for artifacts recorded later.
+      if (namesOtherEngine(text)) {
+        expect(hasZincNote(text), text).toBe(true);
+        translated++;
+      }
+      expect(namesOtherEngine(zincNote(text) ?? '')).toBe(false);
+    }
+    expect(zincNote(entry.methodology.runner)).toBe('Persistent ZINC server, no CLI fallback');
+    expect(protocolLabel(entry.methodology.runner)).toBe('Persistent server');
+    expect(recordedNotes(entry.methodology.notes).length).toBeGreaterThanOrEqual(3);
   }
+  expect(translated).toBeGreaterThan(0);
+  expect(recordedNotes(['Both engines used one slot.', 'One warmup is discarded.', null])).toEqual([
+    'One warmup is discarded.',
+  ]);
+  expect(recordedNotes(undefined)).toEqual([]);
+  expect(protocolLabel('Median of repeated ZINC CLI runs')).toBe('ZINC command line');
+  expect(protocolLabel(undefined)).toBe('Protocol not recorded');
 });

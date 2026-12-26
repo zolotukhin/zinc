@@ -13,7 +13,19 @@ export const docHeadingAliases: HeadingAliases = {
     ],
   },
   benchmarking: {
-    'latest-llama-cpp-and-matched-mtp-pairs': ['latest-llamacpp-and-matched-mtp-pairs'],
+    'measurement-rules': ['fair-comparison-contract'],
+    'measure-rocm-rows-for-the-website': ['controlled-27b-campaign', 'rocm-server-comparison'],
+    troubleshooting: ['test-node-setup-critical-for-reproducing-the-baseline'],
+    'internal-the-pinned-reference-build': [
+      'latest-llama-cpp-and-matched-mtp-pairs',
+      'latest-llamacpp-and-matched-mtp-pairs',
+      'ad-hoc-llama-cpp-baseline-on-the-rdna4-node',
+      'measure-llama-cpp',
+    ],
+  },
+  'agent-benchmarks': {
+    'run-comparable-measurements': ['baseline-107-tok-s-2026-03-26'],
+    'troubleshooting-performance': ['test-node-setup-critical-for-reproducing-baseline'],
   },
   spec: {
     '4-4-shared-runtime-behavior': ['4-3-shared-runtime-behavior', '43-shared-runtime-behavior'],

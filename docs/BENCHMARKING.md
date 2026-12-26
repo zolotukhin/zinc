@@ -1,30 +1,40 @@
 # Benchmarking ZINC
 
-How to reproduce ZINC's published numbers, run an ad-hoc llama.cpp baseline, and use the per-kernel hot-bench. Apple Silicon notes at the bottom.
+How ZINC's published numbers are measured, how to reproduce them on your own card, and how to time single kernels with hot-bench.
 
 ## Published benchmarks (the canonical numbers)
 
-The [benchmark dashboard](https://zolotukhin.ai/zinc/benchmarks/) renders the measurements in `site/src/data/zinc-performance.json`, collected by `tools/performance_suite.mjs`. Runs pair ZINC against llama.cpp on the same hardware and model file across four workloads: quick chat (`core`), coding review (`context-medium`), incident context (`context-long`), and long coding draft (`decode-extended`). Production is published with a manual Cloudflare Pages upload after validation; a push to `main` does not deploy it.
+The [benchmark page](https://zolotukhin.ai/zinc/benchmarks/) renders the measurements in `site/src/data/zinc-performance.json`: ZINC's prefill and decode rates for each machine, backend and model across four workloads: quick chat (`core`), coding review (`context-medium`), incident context (`context-long`), and long coding draft (`decode-extended`). Every rate carries the ZINC commit and the date of its run. Production is published with a manual Cloudflare Pages upload after validation; a push to `main` does not deploy it.
 
-The dashboard shows ROCm as the AMD results for the RX 9070 XT and Radeon AI PRO
+The page shows ROCm as the AMD results for the RX 9070 XT and Radeon AI PRO
 R9700; their AMD Vulkan views are kept in a Legacy Vulkan section. The RX 9070 XT
 rows cover Inkling 2 Mini, Qwen 3.8 27B, and Muse Glimmer 30B.
 The table records the configured context and shows the failure reason when a
-model or workload cannot run. Each completed measurement
-is the median of three requests after one warmup.
+model or workload cannot run. Each rate is the median of three or more requests
+after one warmup; a row's details give the count.
 
-The December 1 RX 9070 XT Vulkan rerun completed all four Muse Glimmer
-workloads with the original Q4_K_M weights and a 1,024-token F16 K/V context
-on both engines. ZINC used serial prefill with `ZINC_BATCHED_PREFILL=0`,
-`ZINC_MUSE_BATCHED=0`, and `ZINC_PREFILL_SCRATCH_MB=96`. The RX 9070 XT ROCm
-run used a 2,048-token context for the same model.
+The R9700 ROCm rows were measured on December 18, 2026, in one session: ZINC
+`main` at `be6bea16` under ROCm 10.2.0, with prompt caching off. The host was
+quiet: sampled with GPU clocks and temperature every 2 seconds, load averaged
+1.05 on 16 threads and never passed 1.40.
 
-The refreshed Inkling rows use the same pre-rendered final-answer prompt for
-both servers. The prompt sets thinking effort to zero and ends at the start of
-the model’s text response. Muse Glimmer uses the same direct comparison with
-its low-reasoning user channel. The original Inkling chat-based runs and
-alternate-backend comparisons are available in the dated article evidence.
-[Inkling benchmark archive](https://zolotukhin.ai/blog/inkling-2-mini-amd/benchmark-results.json)
+- **Qwen4 35B-A3B** drafted 3 tokens per step with its Q8_0 MTP block. It also
+  drafts by copying earlier context when the output repeats it, as it does by
+  default. The text stayed byte-identical on all four prompts. It decoded at
+  136–137 tok/s with drafting off and at 174–226 tok/s with it on.
+- **Qwen 3.8 27B** drafting changed its greedy output on three of four prompts.
+  Those rows carry a caution and stay out of the averages.
+- **Inkling 2 Mini and Muse Glimmer** received pre-rendered raw prompts. The
+  Inkling prompt sets thinking effort to zero and ends at the start of the
+  model's text response. The Muse Glimmer prompt uses its low-reasoning user
+  channel. Earlier chat-based Inkling runs are in the
+  [Inkling benchmark archive](https://zolotukhin.ai/blog/inkling-2-mini-amd/benchmark-results.json).
+
+The December 1 RX 9070 XT Vulkan run completed all four Muse Glimmer
+workloads with the original Q4_K_M weights and a 1,024-token F16 K/V context.
+It used serial prefill with `ZINC_BATCHED_PREFILL=0`, `ZINC_MUSE_BATCHED=0`, and
+`ZINC_PREFILL_SCRATCH_MB=96`. The RX 9070 XT ROCm run used a 2,048-token context
+for the same model.
 
 The November 29 RX 9070 XT development runs cover matching reasoning effort,
 Vulkan kernel timings, exact answers, and an 8K and 16K context check.
@@ -32,38 +42,33 @@ Vulkan kernel timings, exact answers, and an 8K and 16K context check.
 
 ### Inspect a published result
 
-1. Select a platform and read **both backend labels**. ROCm is the AMD target; AMD Vulkan rows are a separate, legacy target. Open **Exact configuration & methodology** for the recorded build, llama.cpp device, linked source commits, binary checksum when available, and run policy.
-2. Select a workload. Expand a model's **Prompt, timings & source** for its user prompt, both engines' prompt/output counts, requested cap, sample counts, phase times, request latency, and model-specific source revisions. Model dates and revisions can differ within a partially refreshed target.
-3. Download the [published JSON](https://zolotukhin.ai/zinc/benchmarks.json) for individual samples, output previews, provenance, and MTP variants. The JSON is the same artifact used by the page. **Copy link to this view** preserves the backend, workload, and MTP setting.
+1. Choose a platform and read its **backend label**. ROCm is the AMD target; AMD Vulkan results are a separate, legacy target. **Exact configuration & methodology** holds the recorded backend, build, source commit, binary checksum when available, and run policy.
+2. Choose a workload and, where both were recorded, **Speculative decoding** off or on. A model's **Prompt, timings & source** holds its user prompt, prompt and output token counts, requested cap, sample count, slowest and fastest run, phase times, request latency, and source revision. Model dates and revisions can differ within a partially refreshed target.
+3. Download the [published JSON](https://zolotukhin.ai/zinc/benchmarks.json) for individual samples, output previews, provenance, and the drafting-off runs. The JSON is the same artifact used by the page. **Copy link to this view** preserves the backend, workload, and drafting setting.
 
-The overall ratio is `llama.cpp phase time / ZINC phase time`, where each engine's phase time is `prefill_tokens / prefill_tps + generated_tokens / decode_tps`. It excludes HTTP, process startup, and model loading. `1.00×` is parity; larger ratios favor ZINC. The summary divides the sum of comparable llama.cpp phase times by the sum of ZINC phase times, rather than averaging ratios. Rate summaries are means of model medians. Missing measurements are not zeroes.
+**Prefill + decode** is the time that the two median rates give for a row's prompt and output: `prefill_tokens / prefill_tps + generated_tokens / decode_tps`. It excludes HTTP, process startup, and model loading. Averages are means of model medians. Missing measurements are not zeroes.
 
-The page excludes mismatched or unrecorded MTP settings, mismatched prompt counts, unequal or incomplete output budgets, flagged previews, and incomplete phase telemetry from overall comparisons. The recorded prompt-parity check allows a one-token BOS accounting difference. A preview is a sanity check, not an evaluation of answer quality. Older Metal and Intel records used ZINC CLI runs against a baseline that preferred a persistent server; the page labels those protocols as historical diagnostics. Their request latencies must not be compared as if both engines were reusable servers.
+A row with a correctness review or a flagged output shows its recorded rates and is left out of the averages. An output preview is a sanity check, not an evaluation of answer quality.
 
 Follow the runner link at the **recorded revision** to reproduce historical flags, templates, and system messages. Current defaults may have changed. Some older artifacts lack driver versions, model checksums, or exact build metadata; the page says **Not recorded** instead of filling those gaps from today's machine. Reproducing those records exactly may require a new run with the missing metadata captured.
 
-The historical Intel baseline's recorded short commit `43c0ac9` could not be resolved in the upstream llama.cpp repository. It is preserved as text and labeled unavailable, rather than linked to a broken source page. The R9700 hardware metadata has also been corrected from 640 to **576 GB/s**, matching [AMD's datasheet](https://www.amd.com/content/dam/amd/en/documents/partner-hub/radeon-pro/radeon-ai-pro-r9700-datasheet.pdf). Recorded timings and sample values were not changed.
+The R9700 hardware metadata was corrected from 640 to **576 GB/s**, matching [AMD's datasheet](https://www.amd.com/content/dam/amd/en/documents/partner-hub/radeon-pro/radeon-ai-pro-r9700-datasheet.pdf). Recorded timings and sample values were not changed.
 
 Remote machine details are intentionally supplied by `.env` or CLI flags. Do not commit public hostnames, public IP addresses, private SSH ports, or one-off benchmark node aliases into this document or into published site data.
 
-### Fair comparison contract
+### Measurement rules
 
-Use the suite's server-vs-server path for any headline "ZINC vs baseline" claim on RDNA. That means one reusable ZINC server per model, one reusable baseline server per model, the same GGUF, the same prompt matrix, the same warmup/run count, and server-side timing for prefill/decode. Do not compare a one-shot ZINC CLI run against a warmed baseline server and call that a result; the CLI path is useful for local engine diagnostics only.
+- **One reusable server.** Headline RDNA numbers come from one ZINC server per model that stays up across all four workloads, with server-side timing for prefill and decode. A one-shot CLI run is a local diagnostic; do not put it beside a warmed server's numbers.
+- **The same inputs.** Keep the GGUF, the prompts, the context, the K/V format, the warmup and the run count the same for every run you compare, such as two commits, or drafting off and on.
+- **The same prompt.** Chat requests carry an explicit system turn and `enable_thinking: false`, so the prompt does not depend on a server default. For pre-rendered Inkling 2 Mini and Muse Glimmer runs, send the page's full recorded prompt as `prompt` to `/v1/completions`. Keep its model-native role and channel markers intact.
+- **The full prompt.** Start with `ZINC_PROMPT_CACHE=0`. Otherwise a repeated prompt can come from the cache, and the prefill rate covers only its tail.
+- **A quiet machine.** No other process on the GPU, and a host close to idle. Drivers, clocks and host load move the numbers, so measure both sides of a comparison in one session.
 
-Both engines must read the same prompt. Chat requests therefore carry an explicit system turn and `enable_thinking: false` (top level for ZINC, `chat_template_kwargs` for llama.cpp). Without them the two servers render different prompts from the same request: ZINC injects its own short system turn and closes the think block, while the GGUF Jinja that llama.cpp runs can add a long reasoning directive and open one (Qwen 3.8 read 47–66 prompt tokens in ZINC against 87 in llama.cpp). Every comparison records both prompt token counts and a `prompt_parity` flag, and the dashboard shows how many rows matched.
-
-For pre-rendered Inkling 2 Mini and Muse Glimmer runs, send the dashboard’s
-full recorded prompt as `prompt` to `/v1/completions` on each server. Keep its
-model-native role and channel markers intact. For llama.cpp in this campaign,
-we disabled the RAM prompt cache and cleared the single slot before each
-request using `POST /slots/0?action=erase` with `--slot-save-path` set to a temporary
-directory. Clearing the slot occurs outside the timed request.
-
-`prompt_parity` holds only when the two token counts differ by at most one (BOS accounting). A looser allowance once hid a Gemma 4 tokenizer bug that turned a 353-token prompt into 357.
+The RDNA requests intentionally omit the OpenAI `model` field. The model is selected by the server process at launch with `-m <gguf>`; sending `model: "q"` to ZINC can trigger managed-model routing instead of measuring the loaded GGUF.
 
 ### Check the output against llama.cpp before publishing
 
-Fast is only interesting if it is right, and ZINC agreeing with itself proves nothing: a Gemma 4 tokenizer that merged by score instead of rank, and a Vulkan gate/up kernel that skipped half of every Q4_K block, both stayed "token-identical" from run to run for months while the model read misspelled words and its hidden states drifted from the reference. Before publishing a model's numbers, or after any tokenizer or kernel change, run the parity check on the GPU machine with no server holding the GPU:
+Fast is only interesting if it is right, and ZINC agreeing with itself proves nothing: a Gemma 4 tokenizer that merged by score instead of rank, and a Vulkan gate/up kernel that skipped half of every Q4_K block, both stayed "token-identical" from run to run for months while the model read misspelled words and its hidden states drifted from the reference. This check compares text, not speed, and is separate from the timing runs below. Run it before a model's numbers are first published, and after any tokenizer or kernel change, on the GPU machine with no server holding the GPU:
 
 ```bash
 ./scripts/zig.sh build -Dbackend=vulkan -Doptimize=ReleaseFast && ./scripts/zig.sh build tokenize-tool -Dbackend=vulkan -Doptimize=ReleaseFast
@@ -72,27 +77,21 @@ tools/llama_parity.sh --zinc-dir zig-out --llama-dir <llama.cpp>/build/bin \
   --prompt-file <long prompt> <model.gguf>...
 ```
 
-Build Vulkan explicitly: the script's first-token comparison reads the `ZINC_LOG_TOPK` log, which only the Vulkan backend emits. It compares `zinc-tokenize` with `llama-tokenize --ids` over a built-in multilingual/code corpus, then lets llama-server render each chat prompt and has both engines greedily continue the identical text, comparing the first token and the continuation. Any difference exits non-zero. To localize a numeric difference, dump per-layer residuals with `ZINC_LAYER_DIAG_POS=<position>` (decode and the grouped Gemma prefill both support it) and compare them with `llama-eval-callback` rows (`l_out-N`, and stage tensors such as `attn_out-N`, `ffn_moe_out-N`).
+Build Vulkan explicitly: the script's first-token comparison reads the `ZINC_LOG_TOPK` log, which only the Vulkan backend emits. It compares `zinc-tokenize` with `llama-tokenize --ids` over a built-in multilingual/code corpus, then lets llama-server render each chat prompt and has both engines greedily continue the identical text, comparing the first token and the continuation. Any difference exits non-zero. Compare token IDs, not just counts: a loose check of the counts once hid a Gemma 4 tokenizer bug that turned a 353-token prompt into 357. To localize a numeric difference, dump per-layer residuals with `ZINC_LAYER_DIAG_POS=<position>` (decode and the grouped Gemma prefill both support it) and compare them with `llama-eval-callback` rows (`l_out-N`, and stage tensors such as `attn_out-N`, `ffn_moe_out-N`).
 
-Compare like with like: a ROCm ZINC row is measured against llama.cpp's HIP backend, a Vulkan row against llama.cpp's Vulkan backend, both from the same llama.cpp commit. Speculative decoding (NextN/MTP) is published as a separate variant; the headline bars compare both engines without it.
+### Run the suite
 
-The RDNA ZINC requests intentionally omit the OpenAI `model` field. The model is selected by the server process at launch with `-m <gguf>`; sending `model: "q"` to ZINC can trigger managed-model routing instead of measuring the loaded GGUF.
+`tools/performance_suite.mjs` measures ZINC and needs no other engine:
 
 ```bash
-# Metal target (Apple Silicon, runs locally)
-bun tools/performance_suite.mjs --target metal
-
-# AMD RDNA default: native HIP / ROCm, with a matching llama.cpp HIP build.
-bun tools/performance_suite.mjs --target rdna --phase all --mtp off \
-  --rdna-sync --rdna-build --rdna-start-llama --rdna-backend rocm \
-  --rdna-llama-device "${ZINC_RDNA_LLAMA_DEVICE:?Set the llama.cpp HIP device}" \
+# AMD RDNA default: native HIP / ROCm on the remote node from .env.
+ZINC_PROMPT_CACHE=0 bun tools/performance_suite.mjs --target rdna --mtp off \
+  --rdna-sync --rdna-build --rdna-backend rocm \
   --runs 3 --warmup 1 --no-site-write --output /tmp/zinc-rocm.json
 
-# Legacy AMD Vulkan path, remote node from .env. Select the baseline device from
-# vulkaninfo and set ZINC_RDNA_LLAMA_DEVICE to that device's llama.cpp name.
-bun tools/performance_suite.mjs --target rdna --phase all --mtp off \
-  --rdna-sync --rdna-build --rdna-start-llama --rdna-backend vulkan \
-  --rdna-llama-device "${ZINC_RDNA_LLAMA_DEVICE:?Set the llama.cpp Vulkan device}" \
+# Legacy AMD Vulkan path.
+ZINC_PROMPT_CACHE=0 bun tools/performance_suite.mjs --target rdna --mtp off \
+  --rdna-sync --rdna-build --rdna-backend vulkan \
   --runs 3 --warmup 1 --no-site-write --output /tmp/zinc-vulkan.json
 
 # Pick a specific RDNA node when .env defines ZINC_RDNA1_* and ZINC_RDNA2_*.
@@ -101,28 +100,35 @@ bun tools/performance_suite.mjs --target rdna \
   --rdna-sync --rdna-build --rdna-backend rocm
 
 # Intel Arc target (separate remote node from .env)
-bun tools/performance_suite.mjs --target intel --intel-sync --intel-build --intel-start-llama
+bun tools/performance_suite.mjs --target intel --intel-sync --intel-build
 
 # Temporary password-only Intel nodes can use a process environment secret.
 # Do not commit the value; prefer a throwaway shell export or password file.
 export ZINC_INTEL_SSH_PASSWORD='<temporary-password>'
-bun tools/performance_suite.mjs --target intel --intel-sync --intel-build --intel-start-llama
+bun tools/performance_suite.mjs --target intel --intel-sync --intel-build
+
+# Metal target. It runs on the Mac that starts it, so use a dedicated one.
+bun tools/performance_suite.mjs --target metal
 
 # Everything in one run
-bun tools/performance_suite.mjs --target all --rdna-sync --rdna-build --rdna-start-llama
+bun tools/performance_suite.mjs --target all --rdna-sync --rdna-build
 ```
 
 Defaults are 1 warmup + 3 measured runs per scenario; pass `--runs N --warmup M` to override. Pass `--no-site-write` to leave `site/src/data/zinc-performance.json` alone (the run still emits a `/tmp` artifact via `--output`). The suite stamps `provenance.zinc.version` from `git describe --dirty`; when `--rdna-sync` is used, provenance comes from the local tree that was synced, not from the remote workdir's stale `.git` metadata. Commit (or stash) before publishing — a `-dirty` tag means reviewers cannot reproduce the exact tree.
 
+Without `--no-site-write`, a run also publishes to the site data. A run of all models and workloads replaces the target. With `--models` or `--scenarios` it replaces only the workloads it measured; the others keep their own date and source. A new row replaces the old one whole, with its drafting-off run and its output reviews, because those belong to the older build. Add the drafting-off run again [as below](#drafting-off-and-on).
+
 The RDNA backend defaults to HIP / ROCm. `ZINC_RDNA_BACKEND` changes that default;
 an explicit `--rdna-backend` takes precedence. Use `--rdna-backend vulkan` for
-legacy AMD Vulkan investigations and pair it with the matching llama.cpp Vulkan backend.
+legacy AMD Vulkan investigations. `--rdna-kv` chooses the K/V format: F32 by
+default on ROCm and F16 on Vulkan. `--rdna-context` sets the context, which is
+4,096 tokens unless the model has its own setting.
 
 The run count, warmup count, timeout and RDNA device-index arguments require complete unsigned decimal safe integers. Leading zeroes are accepted. Fractions, exponents, signs, surrounding whitespace, suffixes and unsafe integers fail before a benchmark starts. Run count must be positive; the other three retain their existing zero behavior. The environment-based RDNA device selector follows the same validation.
 
-RDNA suite runs sync into `/root/zinc-bench` by default. Keep that checkout isolated from optimization loops and ad-hoc experiments; sharing `/root/zinc` can overwrite `zig-out/bin/zinc` mid-suite and invalidate later model rows. The suite verifies `zinc --version` reports the requested backend before RDNA measurements, and before every ZINC scenario, so a stale or overwritten binary fails loudly instead of publishing mixed Vulkan/ZINC_RT data.
+RDNA suite runs sync into `/root/zinc-bench` by default. Keep that checkout isolated from optimization loops and ad-hoc experiments; sharing `/root/zinc` can overwrite `zig-out/bin/zinc` mid-suite and invalidate later model rows. The suite verifies `zinc --version` reports the requested backend before RDNA measurements, and before every ZINC scenario, so a stale or overwritten binary fails loudly instead of publishing mixed backend data.
 
-`bun tools/performance_suite.mjs --help` lists every flag (target subset, model filtering, baseline binary overrides, remote workdir / libc / model-root overrides, etc.).
+`bun tools/performance_suite.mjs --help` lists every flag (target subset, model filtering, remote workdir / libc / model-root overrides, etc.).
 
 For password-auth Intel nodes, the suite reads `ZINC_INTEL_SSH_PASSWORD`, `ZINC_INTEL_SSH_PASSWORD_ENV`, or `ZINC_INTEL_SSH_PASSWORD_FILE` and drives `ssh`/`rsync` through `SSH_ASKPASS`. The generic `loops/optimize_gpu.ts` loop accepts the same variables, plus the `ZINC_GPU_*` equivalents. The generated benchmark commands reference only the env-var name or file path, not the password itself. Remove the temporary secret after the node is converted to key-based SSH.
 
@@ -133,301 +139,131 @@ To run Inkling alone, pass `--models inkling-2-mini-q4-0`. Its default context i
 4,096 tokens. Choose an explicit Gemma model ID with `--models` for a local
 diagnostic, and use `--no-site-write` to write only the diagnostic artifact.
 
-## Latest llama.cpp and matched MTP pairs
+## Drafting off and on
 
-New comparisons use the upstream revision in
-[`config/benchmark-reference.json`](https://github.com/zolotukhin/zinc/blob/main/config/benchmark-reference.json).
-Before a campaign, refresh the pin, then build both `llama-server` and
-`llama-tokenize` from that exact checkout for each native GPU backend:
+A model with a drafter is measured twice, with speculative decoding off and on.
+In the site data the row itself is the run with drafting on, and
+`variants.mtp_off` holds the run with drafting off. A model with one of the two
+shows that one. The method is MTP (NextN) for Qwen 3.8 and Qwen4, DSpark for
+Inkling 2 Mini, and a block drafter.
+
+The suite accepts `--mtp on|off` and `--mtp-drafts N` for `--target rdna`. It
+requires ZINC's acceptance counters for each request: a flag alone is
+insufficient evidence that drafting ran. Every sample in an on run must show
+drafting; an off run must not show it. `--mtp on` works for a model whose
+drafter is in its GGUF, such as Qwen 3.8, or installed beside it. Publish the on
+run, then attach the off run:
 
 ```bash
-bun tools/benchmark_reference.mjs update
-# Build the pinned checkout on the remote worker; see the commands below.
-bun tools/benchmark_reference.mjs check
+ZINC_PROMPT_CACHE=0 bun tools/performance_suite.mjs --target rdna --mtp on \
+  --models qwen38-27b-q4k-m
+ZINC_PROMPT_CACHE=0 bun tools/performance_suite.mjs --target rdna --mtp off \
+  --models qwen38-27b-q4k-m --no-site-write --output /tmp/mtp-off.json
+bun tools/merge_mtp_variant.mjs --target rdna-rocm --off /tmp/mtp-off.json
 ```
 
-The main suite checks upstream HEAD before collecting a new baseline and
-requires its executable to identify the pin and an exact SHA256. If upstream
-advances, refresh and rebuild before the next campaign. Freeze the revision
-through an active campaign. Release correctness qualification has its own
-separate pin in `config/release/targets.json`; refreshing the performance
-reference does not revise old release evidence.
+Greedy decoding should return the same text with drafting off and on. Where it
+does not, the row carries a caution. The page then leaves it out of its
+averages, and the README chart leaves out the drafting run.
 
-Current llama.cpp supports the embedded NextN block directly. MTP on means
-`--spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-p-min 0`; off means
-`--spec-type none`. A separate exported draft model is unnecessary for this
-Qwen 3.8 GGUF. See the upstream [speculative decoding guide](https://github.com/ggml-org/llama.cpp/blob/785322d17f2d51e5185cf996a1f4e46d87640841/docs/speculative.md).
+With drafting on, the prefill timer can include draft priming. The server
+reports what it covers in `timings.prefill_timing_scope`, and the page repeats it
+in the row's details.
 
-The suite accepts `--mtp on|off` and `--mtp-drafts N` for `--target rdna`.
-It configures both engines and requires request-specific drafting telemetry:
-ZINC's acceptance counters and llama.cpp's `timings.draft_n` /
-`timings.draft_n_accepted`. A flag alone is insufficient evidence that MTP ran.
-Every sample in an on run must show drafting; an off run must not show it.
+## Measure ROCm rows for the website
 
-The dashboard's off view selects **both** engines' off measurements; the on
-view selects **both** engines' on measurements. Unknown or different settings
-retain their raw speeds and dates but cannot produce a ratio. The README
-chart applies the same guard. Historical MTP-on/off comparisons are not
-relabeled as matched measurements.
+[`tools/benchmark_matched_mtp.py`](https://github.com/zolotukhin/zinc/blob/main/tools/benchmark_matched_mtp.py) measures one
+model with drafting off and on, and
+[`tools/merge_matched_mtp.mjs`](https://github.com/zolotukhin/zinc/blob/main/tools/merge_matched_mtp.mjs) publishes its
+report. Use them for the rows of a release: they load a drafter from its own
+file, send Inkling and Muse Glimmer their raw prompts, compare the text of the
+two modes, and record the checksums of everything that ran.
 
-Gemma's [Vulkan revalidation protocol](VULKAN_GEMMA_SLIDING_WINDOW.md#repeating-the-benchmark-after-a-correctness-fix)
-runs the numerical, tokenizer, complete continuation and recovery gates before
-the repeated server comparisons. Its [fresh AMD and Intel results](VULKAN_GEMMA_SLIDING_WINDOW.md#fresh-vulkan-measurements)
-record the performance baseline and correctness oracle separately. Publication
-replaces only a passing model's rows and preserves its complete old record and
-caution in measurement history.
-
-The [Intel Arc protocol](INTEL_PERFORMANCE.md) extends these correctness and
-matched-server checks to the four Intel benchmark models (two of them gate
-releases), with streaming
-first-content latency, startup, and process/GPU memory evidence. Both model
-inference engines use the Intel GPU; there is no CPU-only inference baseline.
-
-### Controlled 27B campaign
-
-[`tools/benchmark_matched_mtp.py`](https://github.com/zolotukhin/zinc/blob/main/tools/benchmark_matched_mtp.py) uses the
-canonical suite's four prompts, payloads, parsers and summary statistics. Run
-it **on the remote Linux GPU worker**. The worker must be idle; an existing
-GPU process or reservation fails without terminating anything. Use the
-scheduler's shared reservation location, not ZINC's native process-lock file.
-Each server and its children are owned and reaped inside the invocation,
-including failures and cancellation.
-
-Build the reference on that worker from the performance pin. Select one
-backend per build directory:
+Run it **on the Linux GPU machine**, from the commit that you will publish. The
+machine must be idle; an existing GPU process or reservation fails without
+terminating anything. Use the scheduler's shared reservation location, not
+ZINC's native process-lock file. Each server and its children are owned and
+reaped inside the invocation, including failures and cancellation.
 
 ```bash
-# LLAMA_SOURCE and LLAMA_BUILD are operator-supplied paths on the worker.
-# Check out the commit from config/benchmark-reference.json first.
-cmake -S "$LLAMA_SOURCE" -B "$LLAMA_BUILD" \
-  -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DGGML_NATIVE=OFF \
-  -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF
-cmake --build "$LLAMA_BUILD" -j4 --target llama-server llama-tokenize
+./scripts/zig.sh build -Dbackend=rocm -Doptimize=ReleaseFast
 
-# For ROCm use a separate build with -DGGML_HIP=ON instead of Vulkan,
-# -DAMDGPU_TARGETS=<gpu-target>, and the ROCm clang/clang++ compilers.
-```
-
-Build ZINC ReleaseFast for the same backend, then run:
-
-```bash
 python3 tools/benchmark_matched_mtp.py \
-  --backend vulkan --device "$ZINC_GPU_DEVICE" \
-  --llama-device "$LLAMA_GPU_DEVICE" \
-  --zinc "$ZINC_BINARY" --zinc-source "$ZINC_SOURCE" \
-  --llama-server "$LLAMA_BUILD/bin/llama-server" --llama-source "$LLAMA_SOURCE" \
-  --model "$MODEL_GGUF" --reservation "$GPU_RESERVATION" \
-  --rounds 3 --runs 3 --warmup 1 --drafts 3 --output "$REPORT_JSON"
+  --backend rocm --device "$ZINC_GPU_DEVICE" \
+  --zinc ./zig-out/bin/zinc --zinc-source . \
+  --model-id qwen38-27b-q4k-m --model "$MODEL_GGUF" --context 262144 \
+  --reservation "$GPU_RESERVATION" --output "$REPORT_JSON"
 ```
 
-Use `--backend rocm` with the ROCm builds and device selectors for HIP.
-Both engines use the identical pinned Qwen 3.8 27B Q4_K_M file, F32 K/V,
-4,096 context tokens, one slot, temperature zero, seed zero, full prompt
-prefill, and common output caps. F32 is explicitly selected through
-`ZINC_KV_F16=0 ZINC_KV_Q8=0` for Vulkan and `ZINC_KV_CACHE=f32` for ROCm;
-the runner requires ZINC's startup log to confirm it. The ordinary suite's
-`--rdna-llama-kv` option now sets both engines' cache storage as well.
+Give `--context` the default that ZINC takes for this model on this card, and leave
+the K/V format to ZINC, so that the rows show what an installed ZINC does. The
+[ROCm guide](ROCM.md#serving-limits) has the defaults; `zinc --check` prints
+the one for your card.
 
-Three rounds alternate treatment order. Each treatment keeps a server alive
-across all workloads, excludes one warmup per workload and measures three
-requests. That is nine measured samples per workload/engine/mode, or
-144 measured requests plus 48 warmups per backend. HTTP latency is captured
-separately from engine phase timing. All responses must reach the common
-output budget, have matching prompt counts within one BOS token, and preserve
-each engine's complete greedy output across repeats and MTP modes. This is a
-bounded correctness control, not a replacement for release qualification.
+One report covers one model, whose file must match the catalog's checksum. Name
+a drafter that has a file of its own with `--env` and its absolute path:
 
-The default runner stops on a greedy-output difference. For an investigation,
-`--record-output-drift` retains mode differences while still rejecting
-nondeterministic repeats. Such a report has `protocol_passed: true` only if the
-full timing matrix completed, and `passed: false` when any output control
-failed. Its `output_drift` entries remain failures; completing measurements
-does not clear them or establish that either wording is incorrect.
-`--engines` and `--scenarios` select diagnostic subsets, which cannot qualify
-a complete four-workload campaign.
+| Model id                 | Options to add                                                                                                                                |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `qwen38-27b-q4k-m`       | None: the MTP head is in the model file.                                                                                                      |
+| `qwen4-35b-a3b-q4k-m`    | `--env ZINC_MTP_SIDECAR=<mtp.gguf>`, and `--env ZINC_DFLASH=<dflash.gguf>` as well for the block drafter.                                     |
+| `inkling-2-mini-q4-0`    | `--env ZINC_INKLING_DRAFT_MODEL=<dspark.gguf> --env ZINC_INKLING_DSPARK_DEFAULT=1`                                                            |
+| `muse-glimmer-30b-q4k-m` | `--modes off` for the default engine, or `--env ZINC_GLIMMER_PACKED=1 --env ZINC_DFLASH=<dflash.gguf>` for the [packed one](ROCM_GLIMMER.md). |
 
-The report records model/source/binary/library/harness hashes and acceptance
-counts. Reference libraries and the ZINC binary must remain byte-identical
-through the campaign. ZINC's draft vocabulary may be restricted to 98,304
-rows; llama.cpp uses its default draft vocabulary. Both verify with the full
-target model. Report these implementation choices alongside matched mode
-and draft limits rather than treating MTP-off as the competing MTP result.
+The report lists every `--env` switch, and a file by its checksum and size. ZINC
+chooses the number of drafts itself unless `--drafts N` fixes it. Qwen4 can
+round a near-tie differently after a long prompt-lookup draft;
+`--env ZINC_MTP_LOOKUP_MAX=7` [avoids that](ROCM.md#qwen4-35b-a3b).
 
-The [November 2026 matched campaign](MATCHED_MTP_LLAMA_CPP.md) retains the
-complete Vulkan and ROCm evidence, including failed exact-output controls.
-For MTP-on phase comparisons, record whether the prefill timer includes draft
-priming. Different or unknown coverage excludes the prefill and summed-phase
-ratios; full HTTP latency includes priming for both engines.
+Every request uses one slot, temperature zero, seed zero, no prompt caching, and
+the suite's prompts and output caps. The row records the context and the K/V format
+that ZINC's startup log names; `--env ZINC_KV_CACHE=f32` asks for another one.
 
-The December 1 Inkling 2 Mini ROCm matrix includes draft priming in both
-prefill timers. ZINC records the phase after completing prompt evaluation and
-DSpark priming. llama.cpp injects draft features and initializes the drafter
-before finalizing prompt timing. ZINC's native server reports the measured
-scope in `timings.prefill_timing_scope`.
-[ZINC timing source](https://github.com/zolotukhin/zinc/blob/1b8673963937961095aee290d02a160e5049910c/src/server/cuda_serve.zig#L467-L516) ·
-[llama.cpp timing source](https://github.com/ggml-org/llama.cpp/blob/5b1ba66b59ef0e53d614ef525e6c1541855d3ca2/tools/server/server-context.cpp#L4726-L4860)
+Three rounds alternate the order of the two modes. Each mode keeps its server
+alive across all workloads, excludes one warmup per workload and measures three
+requests. That is nine measured samples per workload and mode, or 72 measured
+requests plus 24 warmups per model. HTTP latency is captured separately from the
+server's phase timing.
 
-Publish completed reports with `tools/merge_matched_mtp.mjs --report <file>`
-(repeat for both backends) and `--harness-commit <full-frozen-commit>`. The
-publisher verifies hashes against that immutable source. Failed output
-controls require explicit `--include-diagnostics` and keep their on-mode
-ratios excluded; they cannot clear valid off-mode results or historical
-model-wide cautions. This produces the site's paired engine variants and
-public raw campaign files.
+Repeats of a request must return the same text, or the run stops. It also stops
+when drafting changes the text. For an investigation, `--record-output-drift`
+keeps such a difference in the report as a failed control: `protocol_passed` is
+true if the full timing matrix completed, and `passed` is false. Completing the
+measurements does not clear it or establish that either wording is incorrect.
+`--scenarios` selects a subset for a diagnosis, which cannot be published.
 
-The legacy `merge_mtp_variant.mjs` helper accepts a freshly measured baseline
-for the off variant. Reusing an old baseline with missing or different MTP
-settings cannot create a comparison.
-
-### Inkling DSpark output check
-
-On the RX 9070 XT, llama.cpp at `5b1ba66b59ef` changed its greedy output
-with DSpark on three of four benchmark prompts. The server used ROCm 7.2.1,
-the published Q4_0 target and Q8_0 drafter, one slot, and a 4,096-token
-context. The token check sent the published raw prompts to `/completion`
-with `return_tokens: true`, temperature zero, seed zero, and a cleared slot
-before each request. Three consecutive requests at a five-token draft window
-reproduced the same divergence points. [Published prompts and model hashes](https://zolotukhin.ai/zinc/benchmarks.json)
-
-| Prompt            | First differing output token | Token ID off → on |
-| ----------------- | ---------------------------: | ----------------- |
-| Quick chat        |                           82 | 149876 → 165407   |
-| Coding review     |                          113 | 152103 → 196997   |
-| Incident context  |       All 128 tokens matched | —                 |
-| Long coding draft |                            9 | 149887 → 150665   |
-
-The two highest target scores reversed order at each first difference.
-A one-token draft window still differed on three prompts. The December 1
-rerun reproduced the same three first token differences at draft windows of
-two, three, and four, with one request per prompt at each window. Disabling
-Flash Attention on both runs also left three differences. Without DSpark,
-reducing the microbatch size from 256 to one changed the long coding draft
-by itself. The exact-output gate keeps the affected DSpark rows out of
-comparison summaries. [Related llama.cpp issue](https://github.com/ggml-org/llama.cpp/issues/25618)
-
-## Ad-hoc llama.cpp baseline on the RDNA4 node
-
-Use this when you want a one-off llama.cpp number outside the perf suite — for example, to validate a Mesa or driver change before doing a full publish run.
-
-**Model on the RDNA4 test node**: `Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf` (22.4 GiB, MoE 35B/3B active).
-
-The reference setup on the RDNA4 test node:
-
-### Test node setup (critical for reproducing the baseline)
+### Publish the reports
 
 ```bash
-# 1. Mesa must be 25.0.7 (25.2.8 causes ~14% RADV regression)
-dpkg -l mesa-vulkan-drivers  # should show 25.0.7-0ubuntu0.24.04.2
-# Pinned in /etc/apt/preferences.d/mesa-pin to prevent auto-upgrade
-
-# 2. GECC disabled (amdgpu.ras_enable=0 in /etc/default/grub)
-cat /sys/module/amdgpu/parameters/ras_enable  # should show 0
-
-# 3. RADV_PERFTEST=coop_matrix set in llama-server.service
-#    Without this, cooperative matrix is disabled → scalar fallback
-
-# 4. llama.cpp must be recorded from the benchmark binary:
-#    /root/llama.cpp/build/bin/llama-server --version
-#    The published artifact records the exact version and commit under
-#    provenance.llama_cpp. Rebuild and republish when changing it.
-
-# 5. Server flags (in /etc/systemd/system/llama-server.service):
-#    -ngl 99 --device Vulkan<N> --parallel 4 -c 32768
-#    -ctk q8_0 -ctv q8_0 -b 4096 -ub 1024 --mlock --flash-attn on
-#    Pick the discrete GPU index from `vulkaninfo --summary`; on mixed APU+dGPU
-#    nodes this may be Vulkan1 rather than Vulkan0.
+bun tools/merge_matched_mtp.mjs \
+  --report <model-a.json> --report <model-b.json> \
+  --harness-commit <full-commit-of-the-runner>
+bun tools/render_benchmark_svg.mjs --readme
 ```
 
-### Measure llama.cpp
+The merge verifies the report's checksums against the runner's files at that
+commit, so commit them before the run. It writes each model's rows to
+`site/src/data/zinc-performance.json`, copies the report to
+`site/public/zinc/benchmarks/`, and moves the replaced row to the model's
+`measurement_history`. A report with a failed output control needs
+`--include-diagnostics`; its rows carry the caution.
+
+Rows go to the R9700's ROCm target unless `--target` names another one, and a
+report from another card is refused. For the RX 9070 XT, add
+`--target rdna-rx9070xt-rocm` to both commands. The second one draws the chart
+for that card: `assets/rocm-rx9070xt-benchmark.svg` and its dark and mobile
+versions.
+
+Then update the README tables, and check the site:
 
 ```bash
-source .env
-
-# Start server (if not running)
-ssh -p $ZINC_PORT $ZINC_USER@$ZINC_HOST "systemctl start llama-server && sleep 15"
-
-# Warmup + 3 benchmark runs via OpenAI API
-ssh -p $ZINC_PORT $ZINC_USER@$ZINC_HOST '
-  curl -s http://localhost:8088/v1/chat/completions \
-    -H "Content-Type: application/json" \
-    -d "{\"model\":\"q\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1}" > /dev/null
-  for i in 1 2 3; do
-    out=$(curl -s http://localhost:8088/v1/chat/completions \
-      -H "Content-Type: application/json" \
-      -d "{\"model\":\"q\",\"messages\":[{\"role\":\"user\",\"content\":\"The capital of France is\"}],\"max_tokens\":256,\"stream\":false}" \
-    )
-    gen=$(printf "%s" "$out" | jq -r ".timings.predicted_per_second // 0")
-    prompt=$(printf "%s" "$out" | jq -r ".timings.prompt_per_second // 0")
-    printf "Run %d: gen %s tok/s | prompt %s tok/s\n" "$i" "$gen" "$prompt"
-  done
-'
-# Treat this as a one-off sanity check. The canonical values are the
-# medians in site/src/data/zinc-performance.json and on /zinc/benchmarks.
+bun test tools site
+cd site && bun run build && bun run check:benchmarks
 ```
-
-## ROCm server comparison
-
-Use the same full server-vs-server suite for ROCm claims:
-
-```bash
-ZINC_MTP=0 bun tools/performance_suite.mjs \
-  --target rdna \
-  --phase all \
-  --rdna-backend rocm \
-  --rdna-sync \
-  --rdna-build \
-  --rdna-start-llama \
-  --rdna-llama-device "${ZINC_RDNA_LLAMA_DEVICE:?Set the llama.cpp ROCm device}" \
-  --runs 3 --warmup 1 --no-site-write --output /tmp/zinc-rocm.json
-```
-
-The published ROCm target records both backend identities in its methodology.
-ZINC runs its native ROCm/HIP backend; the comparison server uses the selected
-llama.cpp device on the same Radeon GPU and the same GGUF. Published
-ROCm rows use `--rdna-llama-device ROCm0` with a llama.cpp HIP build
-(`-DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1201`) at the same commit as the Vulkan
-baseline, passed through `--rdna-llama-server`. A Vulkan device such as
-`Vulkan0` gives a cross-backend baseline, which is not the headline
-comparison. Never relabel one as the other. The benchmark artifact records the exact choice, binary checksum, and
-revision.
-
-The December 18, 2026 refresh remeasured the four active ROCm models on the
-R9700 under ROCm 10.2.0 in one session: ZINC `main` at `be6bea16` against a
-llama.cpp HIP build of the pinned `ce045362` (build 13438), with the
-December 1 protocol. It replaces the December 12 run, ZINC 0.3.0
-(`40933f72`) against `2ce91a90`. The host was quiet: sampled with GPU clocks
-and temperature every 2 seconds, load averaged 1.05 on 16 threads and never
-passed 1.40. With drafting off, the newer llama.cpp build decoded within 3%
-of the older one on every model; its Inkling DSpark decode gained 5–16%.
-
-Inkling 2 Mini and Muse Glimmer received pre-rendered raw prompts and the Qwen
-models chat requests, with prompt caching off in both engines. Models with a
-draft path ran with drafting on and off. For Qwen4, each engine's MTP head
-drafted 3 tokens per step from the model's Q8_0 MTP block, which llama.cpp
-loads as its draft model (`-md`). ZINC also drafts by copying earlier context
-when the output repeats it, as it does by default. Drafting left ZINC's Qwen4
-text byte-identical on all four prompts and changed llama.cpp's on all four,
-so those rows give no ratio. With drafting off, ZINC decoded Qwen4 at
-136–137 tok/s to llama.cpp's 69; with drafting on, at 174–226 to 115–128.
-
-Two results favor llama.cpp: Inkling 2 Mini prompt processing on the medium
-and long contexts, and its DSpark decode on all four prompts. Drafting kept
-llama.cpp's greedy Inkling output on the core prompt, which is compared
-(ZINC decodes at 0.97× llama.cpp there), and changed it on the other three,
-whose DSpark rows keep the caution from the
-[Inkling DSpark output check](#inkling-dspark-output-check) and give no ratio.
-ZINC's Qwen 3.8 drafting changed its own greedy output on three of four
-prompts, as on December 12, and those rows carry the same caution.
-Both engines' drafting-on prefill timers include draft priming.
-
-The current results and raw samples live on the
-[benchmark dashboard](https://zolotukhin.ai/zinc/benchmarks/#rdna-rocm). The
-older `llama-bench` pp/tg microbench archive has been retired so it cannot be
-mistaken for the reusable-server comparison.
 
 ## Measure ZINC (CLI diagnostics only)
 
-Use this when you need quick engine logs, token traces, or a narrow sanity check. Do not use this path for published prefill/decode comparisons against a persistent baseline server.
+Use this when you need quick engine logs, token traces, or a narrow sanity check. Do not use this path for published prefill/decode rates; those come from one reusable server.
 
 ```bash
 source .env
@@ -450,11 +286,11 @@ ssh -p $ZINC_PORT $ZINC_USER@$ZINC_HOST "cd /root/zinc && ./scripts/zig.sh build
 
 ## Measure ZINC (HTTP)
 
-Use the HTTP benchmarks for end-to-end API latency, queueing behavior, or to compare the chat endpoint against the raw completions path. For headline RDNA comparisons, prefer `tools/performance_suite.mjs`; it starts/stops both engines and extracts comparable server-side timings.
+Use the HTTP benchmarks for end-to-end API latency, queueing behavior, or to compare the chat endpoint against the raw completions path. For headline RDNA numbers, prefer `tools/performance_suite.mjs`; it starts and stops the server and records its prefill and decode timings.
 
 Caveats:
 
-1. Bench a clean node. Other `zinc`, `llama-server`, and `llama-cli` processes on the RDNA4 host contaminate latency and throughput.
+1. Bench a clean node. Any other process on the GPU contaminates latency and throughput.
 2. `POST /v1/chat/completions` is an end-user latency benchmark, not a pure decode-throughput benchmark. The chat route applies templates and stop handling, so many prompts stop after only a handful of tokens.
 3. Use `POST /v1/completions` for sustained HTTP decode throughput.
 4. ROCm batches decode across requests, except Gemma MoE, Inkling and Qwen4, which run one slot. Vulkan and Metal servers serialize generation: with `concurrency > 1`, aggregate throughput stays roughly flat while per-request latency grows because requests queue behind one active decode. Report aggregate throughput and per-request latency separately.
@@ -469,7 +305,7 @@ running between commands.
 
 ## Latest single-stream reference
 
-Current numbers for every (target, model, scenario) combination live on the dashboard: [zolotukhin.ai/zinc/benchmarks/](https://zolotukhin.ai/zinc/benchmarks/). The dashboard is regenerated by `tools/performance_suite.mjs` on every publish run and reports prefill, decode, and a combined prompt-plus-decode "overall" ratio against the same-machine llama.cpp baseline.
+Current numbers for every (target, model, scenario) combination live on the benchmark page: [zolotukhin.ai/zinc/benchmarks/](https://zolotukhin.ai/zinc/benchmarks/). It shows prefill, decode, and the combined prompt-plus-decode time of each recorded run.
 
 ## Hot-bench: per-kernel microbenchmarks
 
@@ -501,13 +337,85 @@ Available cases: `q8_router`, `q8_shared_gate_up`, `q8_shared_down`, `q8_ssm_out
 
 ## Troubleshooting
 
-If llama.cpp baseline drops below ~100 tok/s, check in order:
+If a rate drops without a code change, check in order:
 
-1. **Mesa version** — `dpkg -l mesa-vulkan-drivers` must show 25.0.7 (not 25.2.8).
-2. **GECC** — `cat /sys/module/amdgpu/parameters/ras_enable` must show 0.
-3. **coop_matrix** — server log must show `matrix cores: KHR_coopmat`.
-4. **Reboot** — Mesa/driver changes need a reboot to take full effect.
-5. **DPM stuck low** — long-running GPU processes can hold the R9700 in low-DPM. A reboot restores peak clocks. (Effort 10 baselines were corrupted by this for ~22 days.)
-6. **Dirty benchmark node** — stop stray `zinc` / `llama-*` processes before comparing runs.
+1. **Dirty benchmark node** — stop your own stray `zinc` processes before comparing runs, and check the host's load.
+2. **DPM stuck low** — long-running GPU processes can hold the R9700 in low-DPM. A reboot restores peak clocks. (Effort 10 baselines were corrupted by this for ~22 days.)
+3. **GECC** — `cat /sys/module/amdgpu/parameters/ras_enable` must show 0; set `amdgpu.ras_enable=0` in `/etc/default/grub`.
+4. **Wrong device** — device order can change across reboots, and mixed APU+dGPU nodes list two. ZINC's startup log names the GPU it runs on; `rocminfo` and `vulkaninfo --summary` list them.
+5. **Mesa version** (Vulkan) — `dpkg -l mesa-vulkan-drivers` should show 25.0.7. 25.2.8 causes a ~14% RADV regression. Pin it in `/etc/apt/preferences.d/mesa-pin` to prevent an automatic upgrade.
+6. **Reboot** — Mesa/driver changes need a reboot to take full effect.
 7. **Wrong endpoint for the question** — `/v1/chat/completions` for chat latency and queueing, `/v1/completions` for sustained HTTP decode throughput.
 8. **Early chat stops** — if chat completions are ending after a handful of tokens, change the prompt or switch to `/v1/completions`.
+
+## Internal: the pinned reference build
+
+Benchmarks do not need this section. For an investigation, three internal tools
+can also time a pinned llama.cpp build: `--phase all` or `--phase baseline` in
+the suite, `--engines zinc llama` in the ROCm runner, and the
+[Intel Arc protocol](INTEL_PERFORMANCE.md#matched-gpu-benchmarks). The page, the
+charts and the README do not show those timings.
+
+These tools accept only the revision in
+[`config/benchmark-reference.json`](https://github.com/zolotukhin/zinc/blob/main/config/benchmark-reference.json).
+Refresh the pin, then build `llama-server` and `llama-tokenize` from exactly that
+checkout on the GPU machine, for the backend that ZINC uses:
+
+```bash
+bun tools/benchmark_reference.mjs update
+
+# LLAMA_SOURCE and LLAMA_BUILD are operator-supplied paths on the worker.
+cmake -S "$LLAMA_SOURCE" -B "$LLAMA_BUILD" \
+  -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DGGML_NATIVE=OFF \
+  -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF
+cmake --build "$LLAMA_BUILD" -j4 --target llama-server llama-tokenize
+
+# For ROCm use a separate build with -DGGML_HIP=ON instead of Vulkan,
+# -DAMDGPU_TARGETS=<gpu-target>, and the ROCm clang/clang++ compilers.
+
+bun tools/benchmark_reference.mjs check
+```
+
+Freeze the revision through an active investigation. Release correctness
+qualification has its own pin in `config/release/targets.json`; refreshing this
+one does not revise old release evidence.
+
+`--phase all` measures ZINC first and the reference after it. `--phase baseline`
+times only the reference and leaves the recorded ZINC rows, with their date and
+source, as they are.
+
+## Dated records
+
+- Gemma's [Vulkan revalidation protocol](VULKAN_GEMMA_SLIDING_WINDOW.md#repeating-the-benchmark-after-a-correctness-fix)
+  runs the numerical, tokenizer, complete continuation and recovery gates before
+  the repeated server timings. Publication replaces only a passing model's rows
+  and preserves its complete old record and caution in measurement history.
+- The [Intel Arc protocol](INTEL_PERFORMANCE.md) covers the four Intel benchmark
+  models (two of them gate releases) with correctness checks, streaming
+  first-content latency, startup, and process/GPU memory evidence.
+
+### Inkling DSpark output check
+
+On the RX 9070 XT, llama.cpp at `5b1ba66b59ef` changed its greedy output
+with DSpark on three of four benchmark prompts. The server used
+the published Q4_0 target and Q8_0 drafter, one slot, and a 4,096-token
+context. The token check sent the published raw prompts to `/completion`
+with `return_tokens: true`, temperature zero, seed zero, and a cleared slot
+before each request. Three consecutive requests at a five-token draft window
+reproduced the same divergence points. [Published prompts and model hashes](https://zolotukhin.ai/zinc/benchmarks.json)
+
+| Prompt            | First differing output token | Token ID off → on |
+| ----------------- | ---------------------------: | ----------------- |
+| Quick chat        |                           82 | 149876 → 165407   |
+| Coding review     |                          113 | 152103 → 196997   |
+| Incident context  |       All 128 tokens matched | —                 |
+| Long coding draft |                            9 | 149887 → 150665   |
+
+The two highest target scores reversed order at each first difference.
+A one-token draft window still differed on three prompts. The December 1
+rerun reproduced the same three first token differences at draft windows of
+two, three, and four, with one request per prompt at each window. Disabling
+Flash Attention on both runs also left three differences. Without DSpark,
+reducing the microbatch size from 256 to one changed the long coding draft
+by itself. The affected December 1 rows carry this note in the published JSON.
+[Related llama.cpp issue](https://github.com/ggml-org/llama.cpp/issues/25618)

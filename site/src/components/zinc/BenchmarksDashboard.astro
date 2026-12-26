@@ -2,15 +2,15 @@
 import BaseLayout from '../../layouts/BaseLayout.astro';
 import Breadcrumbs from '../Breadcrumbs.astro';
 import CommitReference from './CommitReference.astro';
-import type { BenchmarkRecord } from '../../lib/benchmark-view';
+import type { BenchmarkRecord, Phase } from '../../lib/benchmark-view';
 import { buildBreadcrumbList } from '../../lib/structured-data';
 import benchmarkData from '../../data/zinc-performance.json';
 import inklingPrefill from '../../data/inkling-rx9070xt-prefill.json';
 import {
-  aggregate, backendLabel, barWidth, formatDate, formatNumber, formatRatio,
-  hasMtpVariants, isLegacyTarget, metric, overallRatio, phaseSeconds, platformLabel, promptParity,
-  qualityStatus, rateRatio, rowNotes, rowsFor, sampleCount, scenarioNames, scenarioOrder, speculationPair, prefillTimingsMatch,
-  scenarios, sourceUrl,
+  aggregate, backendLabel, barWidth, draftingLabel, draftingMethod, formatDate, formatDuration, formatNumber,
+  hasDraftingRuns, isLegacyTarget, metric, phaseSeconds, phaseWork, platformLabel, protocolLabel,
+  recordedNotes, rowNotes, rowsFor, sampleCount, sampleRange, scenarioNames, scenarioOrder, scenarios, sourceUrl,
+  tokenSpan, zincNote,
 } from '../../lib/benchmark-view';
 
 interface Props { pagePath?: string; canonicalPath?: string; }
@@ -30,16 +30,17 @@ const measurementDates = targets.flatMap((target) => [target.generated_at, ...ta
 const latestMeasurement = measurementDates[0];
 const modifiedAt = [benchmarkData.generated_at, benchmarkData.correctness_review?.reviewed_at, benchmarkData.comparison_policy_review?.inkling_rocm_prefill?.reviewed_at].filter((value) => value && Number.isFinite(Date.parse(value))).sort((a, b) => Date.parse(b) - Date.parse(a))[0];
 const modelCount = new Set(targets.flatMap((target) => target.models.map((model) => model.id))).size;
-// Ratios use a unit scale: 1.00 means parity. Keep CSS tone selection with the view.
-function ratioTone(value: number | null) {
-  return value == null ? 'neutral' : value >= 1 ? 'ahead' : 'behind';
-}
+const phases: { id: Phase; name: string; unit: string }[] = [
+  { id: 'prefill_tps', name: 'Prefill', unit: 'prompt tokens' },
+  { id: 'decode_tps', name: 'Decode', unit: 'output tokens' },
+];
 function measuredRuns(methodology: BenchmarkRecord) {
   const min = methodology.runs_min ?? methodology.runs ?? methodology.runs_max;
   const max = methodology.runs_max ?? methodology.runs ?? min;
   return min == null ? 'Not recorded' : min === max ? String(min) : `${min}–${max}`;
 }
-const keywords = 'ZINC benchmarks, llama.cpp comparison, ROCm, Vulkan, Metal, Intel Arc, local LLM, prefill throughput, decode throughput, inference latency';
+const keywords = 'ZINC benchmarks, local LLM benchmarks, Radeon AI PRO R9700, RX 9070 XT, Intel Arc, Apple Silicon, ROCm, Vulkan, Metal, prefill throughput, decode throughput, inference latency';
+const description = 'Recorded ZINC prefill and decode speed on AMD Radeon, Intel Arc and Apple Silicon, with the machine, backend, commit, date, prompt sizes, timings and downloadable data.';
 const dataUrl = '/zinc/benchmarks.json';
 const inklingPrefillUrl = '/zinc/benchmarks/inkling-rx9070xt-prefill.json';
 const inklingLongPrefill = inklingPrefill.experiments.map((experiment) => ({
@@ -66,8 +67,8 @@ const jsonLd = {
   '@context': 'https://schema.org',
   '@graph': [
     {
-      '@type': 'CollectionPage', name: 'ZINC Benchmarks vs llama.cpp', url: `${siteUrl}${canonicalPath}`,
-      keywords,
+      '@type': 'CollectionPage', name: 'ZINC Benchmarks', url: `${siteUrl}${canonicalPath}`,
+      description, keywords,
       about: {
         '@type': 'SoftwareApplication', name: 'ZINC', applicationCategory: 'DeveloperApplication',
         operatingSystem: 'Linux, macOS', codeRepository: 'https://github.com/zolotukhin/zinc',
@@ -75,7 +76,7 @@ const jsonLd = {
     },
     {
       '@type': 'Dataset', name: 'ZINC benchmark measurements',
-      description: 'Recorded same-machine ZINC and llama.cpp prefill, decode, timing, and speculative-decoding measurements.',
+      description: 'Recorded ZINC prefill, decode, timing, and speculative-decoding measurements by machine, backend, and commit.',
       dateModified: modifiedAt,
       creator: { '@type': 'Person', name: 'Stepan Zolotukhin', url: `${siteUrl}/about/` },
       license: 'https://opensource.org/licenses/MIT', isAccessibleForFree: true,
@@ -87,8 +88,8 @@ const jsonLd = {
 ---
 
 <BaseLayout
-  title="ZINC Benchmarks vs llama.cpp"
-  description="Compare ZINC and llama.cpp on the same GPU and GGUF: explicit backends, recorded commits, prompts, timings, and downloadable benchmark data."
+  title="ZINC Benchmarks"
+  description={description}
   keywords={keywords}
   canonicalUrl={`${siteUrl}${canonicalPath}`}
   jsonLd={jsonLd}
@@ -98,7 +99,7 @@ const jsonLd = {
     <header class="hero">
       <p class="eyebrow">ZINC · Performance</p>
       <h1>Benchmarks</h1>
-      <p class="intro">ZINC and llama.cpp, on the same GPU and model file. Compare prompt processing and token generation, with the backend and evidence beside every result.</p>
+      <p class="intro">Recorded ZINC speed for prompt processing and token generation. Every result names its machine, backend, commit, date and prompt size, with the evidence beside it.</p>
       <div class="hero-meta">
         <span>{targets.length} backend runs</span><span>{modelCount} models</span>
         <span>Latest measurement: <time datetime={latestMeasurement}>{formatDate(latestMeasurement)}</time></span>
@@ -114,10 +115,10 @@ const jsonLd = {
     <details class="reading-guide">
       <summary>How to read these results</summary>
       <div class="guide-grid">
-        <p><strong>Prefill</strong> is prompt processing; <strong>decode</strong> is output generation. Both use tokens per second (tok/s); higher is faster. Bar lengths share a scale within each phase and workload.</p>
-        <p><strong>1.00×</strong> is llama.cpp’s rate. A ratio above 1.00× favors ZINC; below it favors llama.cpp. The overall ratio divides llama.cpp’s combined prefill and decode time by ZINC’s, using rows with matching prompt and output budgets.</p>
-        <p>Rates are medians of the recorded runs. Summaries average model medians; the overall summary uses summed phase times. Request latency is shown separately and may include HTTP, startup, or model loading, depending on the recorded protocol.</p>
-        <p>These are historical measurements, not a live leaderboard. Platforms have different dates and protocols. Rows with a correctness review or flagged output are excluded from averages and comparisons. Early stops, missing telemetry, and different prompt counts are excluded from the overall summary. An output preview is a sanity check, not a quality evaluation.</p>
+        <p><strong>Prefill</strong> is prompt processing; <strong>decode</strong> is output generation. Both use tokens per second (tok/s); higher is faster. Bars share one scale per phase and workload, for drafting off and on alike.</p>
+        <p>Rates are medians of the recorded runs. <strong>Prefill + decode</strong> is the time those rates give for the row’s prompt and output. Request latency is listed in the row details and may include HTTP, startup, or model loading, depending on the recorded protocol.</p>
+        <p>Each platform is one dated run on one machine, at the ZINC commit it names. Dates, commits and drivers differ between platforms. Prompt token counts differ between models, because each has its own tokenizer and chat template.</p>
+        <p>Averages are means of the model medians. A row with a correctness review or flagged output shows its recorded rates and is left out of the averages. An output preview is a sanity check, not a quality evaluation.</p>
       </div>
     </details>
 
@@ -134,7 +135,6 @@ const jsonLd = {
           <div class:list={['target-tabs', { 'legacy-tabs': group.legacy }]} role="tablist"
             {...(group.legacy ? { 'aria-labelledby': 'legacy-tabs-heading' } : { 'aria-label': 'Benchmark platform and backend' })}>
             {group.list.map((target, index) => {
-              const coverage = aggregate(rowsFor(target, 'core', 'off'));
               const active = target.id === defaultTarget;
               // One tab stop per tablist: the selected tab, else the list's first.
               const stop = active || (index === 0 && !group.list.some((t) => t.id === defaultTarget));
@@ -145,7 +145,7 @@ const jsonLd = {
                 <span class="tab-identity">{platformLabel(target)} <b class={`backend-badge ${target.id}`}>{backendLabel(target)}</b>{group.legacy && <b class="backend-badge legacy-badge">Legacy</b>}</span>
                 <span class="tab-gpu">{target.machine?.gpu ?? 'GPU not recorded'}</span>
                 <span class="tab-date">{formatDate(target.generated_at)}</span>
-                <span class="tab-coverage">Quick chat: {coverage.comparable}/{coverage.total} comparable{hasMtpVariants(target) ? ' · Drafting off' : ''}</span>
+                <span class="tab-coverage">{target.models.length} model{target.models.length === 1 ? '' : 's'} · Drafting off{hasDraftingRuns(target) ? ' and on' : ''}</span>
               </button>
             );})}
           </div>
@@ -158,15 +158,16 @@ const jsonLd = {
     {targets.map((target) => {
       const methodology = target.methodology ?? {};
       const machine = target.machine ?? {};
-      const notes = Array.isArray(methodology.notes) ? methodology.notes : [];
+      const notes = recordedNotes(methodology.notes);
       const provenance = target.provenance ?? {};
       const zincSource = sourceUrl(provenance.harness?.commit ?? provenance.zinc?.commit, provenance.harness?.path ?? 'tools/performance_suite.mjs');
       const scenarioIds = scenarioOrder.filter((id) => target.models.some((model) => scenarios(model).some((scenario) => scenario.id === id)));
-      const supportsMtp = hasMtpVariants(target);
-      const modes = supportsMtp ? ['off', 'on'] as const : ['off'] as const;
+      const supportsDrafting = hasDraftingRuns(target);
+      const modes = supportsDrafting ? ['off', 'on'] as const : ['off'] as const;
+      const backend = methodology.zinc_backend?.replace(/\bROCM\b/g, 'ROCm') ?? 'Not recorded';
       const modelSpecific = /model-specific/i.test(methodology.runner ?? '');
-      const historicalCli = /ZINC CLI/i.test(methodology.runner ?? '');
-      const protocol = modelSpecific ? 'Protocols recorded per model' : historicalCli ? 'ZINC CLI vs llama.cpp (historical)' : /no CLI fallback/i.test(methodology.runner ?? '') ? 'Persistent server protocol' : /server/i.test(methodology.runner ?? '') ? 'Server protocol (CLI fallback allowed)' : 'Protocol not recorded';
+      const commandLine = /ZINC CLI/i.test(methodology.runner ?? '');
+      const promptSpan = tokenSpan(modes.flatMap((mode) => scenarioIds.flatMap((id) => rowsFor(target, id, mode))), 'prompt_tokens');
       return (
         <section id={target.id} class="target-panel" role="tabpanel" aria-labelledby={`tab-${target.id}`}
           tabindex="0" data-bench-target-panel={target.id} data-default-scenario={scenarioIds[0]}>
@@ -175,27 +176,24 @@ const jsonLd = {
               <p class="eyebrow">{platformLabel(target)}</p>
               <h2>{machine.gpu ?? 'GPU not recorded'}</h2>
               <p class="hardware">{machine.memory ?? 'Memory not recorded'} · {machine.os ?? 'OS not recorded'}</p>
-              <p class="backend-comparison"><strong>ZINC: {methodology.zinc_backend?.replace(/\bROCM\b/g, 'ROCm') ?? 'Not recorded'}</strong><span aria-hidden="true">/</span><strong>llama.cpp: {methodology.llama_backend ?? 'Not recorded'}</strong></p>
+              <p class="run-identity"><strong>{backend} backend</strong><span aria-hidden="true">/</span><span>ZINC commit <CommitReference provenance={provenance.zinc} /></span><span aria-hidden="true">/</span><span>Measured <time datetime={target.generated_at}>{formatDate(target.generated_at)}</time></span></p>
               {isLegacyTarget(target) && <p class="legacy-note">Legacy AMD path. ROCm is the AMD backend; this Vulkan run is kept for reference and is not re-measured.</p>}
-              <p class="run-meta"><time datetime={target.generated_at}>{formatDate(target.generated_at)}</time> · {protocol}{!modelSpecific && <> · {measuredRuns(methodology)} measured · {methodology.warmup_runs ?? 'Not recorded'} warmup</>}</p>
+              <p class="run-meta">{protocolLabel(methodology.runner)}{!modelSpecific && <> · {measuredRuns(methodology)} measured · {methodology.warmup_runs ?? 'Not recorded'} warmup</>}{promptSpan && <> · Prompts of {promptSpan} tokens</>}</p>
             </div>
             <button type="button" class="share-button" data-bench-share>Copy link to this view</button>
           </header>
 
-          {historicalCli && <p class="notice"><strong>Historical CLI measurements.</strong> ZINC ran through its CLI; the baseline preferred a reusable llama.cpp server, with a CLI fallback. Phase rates are useful diagnostics. Request latency and these protocols should not be treated as a fair server-to-server comparison.</p>}
+          {commandLine && <p class="notice"><strong>Command-line measurements.</strong> Each request started ZINC from the command line, so its latency includes process startup and model loading. The prefill and decode rates do not.</p>}
 
           <details class="configuration">
             <summary>Exact configuration &amp; methodology</summary>
             <div class="configuration-body">
               <dl class="config-grid">
-                <div><dt>ZINC backend</dt><dd>{methodology.zinc_backend?.replace(/\bROCM\b/g, 'ROCm') ?? 'Not recorded'}</dd></div>
-                <div><dt>llama.cpp backend</dt><dd>{methodology.llama_backend ?? 'Not recorded'}</dd></div>
-                {!modelSpecific && <div><dt>Recorded llama.cpp device</dt><dd><code>{methodology.llama_device ?? 'Not recorded'}</code></dd></div>}
-                <div><dt>Protocol</dt><dd>{methodology.runner ?? 'Not recorded'}</dd></div>
-                <div><dt>ZINC commit</dt><dd><CommitReference project="zinc" provenance={provenance.zinc} /></dd></div>
-                <div><dt>llama.cpp commit</dt><dd><CommitReference project="llama.cpp" provenance={provenance.llama_cpp} />{provenance.llama_cpp?.version && <small>Version {provenance.llama_cpp.version}</small>}</dd></div>
+                <div><dt>ZINC backend</dt><dd>{backend}</dd></div>
+                <div><dt>ZINC commit</dt><dd><CommitReference provenance={provenance.zinc} /></dd></div>
+                <div><dt>Protocol</dt><dd>{zincNote(methodology.runner) ?? protocolLabel(methodology.runner)}</dd></div>
                 <div class="full-width"><dt>Recorded ZINC build</dt><dd><code>{methodology.zinc_build ?? 'Not recorded'}</code></dd></div>
-                {provenance.llama_cpp?.sha256 && <div class="full-width"><dt>llama.cpp binary SHA-256</dt><dd><code>{provenance.llama_cpp.sha256}</code></dd></div>}
+                {provenance.zinc?.sha256 && <div class="full-width"><dt>ZINC binary SHA-256</dt><dd><code>{provenance.zinc.sha256}</code></dd></div>}
               </dl>
               <p class="config-note">These are the recorded settings. Model details below carry their own dates and commits when available. Missing metadata is labeled explicitly; older artifacts do not record every driver version, build flag, or model checksum.</p>
               <nav class="resource-links" aria-label={`${backendLabel(target)} reproducibility sources`}>
@@ -237,8 +235,8 @@ const jsonLd = {
             </nav>
           </section>}
 
-          {supportsMtp && <div class="mtp-control">
-            <div><strong>Speculative decoding</strong><p>Switch between recorded drafting modes. Each row names the method and engine settings.</p></div>
+          {supportsDrafting && <div class="mtp-control">
+            <div><strong>Speculative decoding</strong><p>Switch between the recorded drafting modes. “On” lists the models with a recorded drafting run and names the method.</p></div>
             <div class="segmented" role="group" aria-label="Speculative decoding mode">
               <button type="button" data-mtp-mode="off" aria-pressed="true">Off</button>
               <button type="button" data-mtp-mode="on" aria-pressed="false">On</button>
@@ -256,84 +254,78 @@ const jsonLd = {
             {scenarioIds.map((scenarioId) => {
               const rows = rowsFor(target, scenarioId, mode);
               const summary = aggregate(rows);
-              const phaseMax = (phase: string) => Math.max(0, ...rows.flatMap((row) => [metric(row.zinc?.[phase]) ?? 0, metric(row.baseline?.[phase]) ?? 0]));
+              // One scale for both drafting modes, so the switch shows the change.
+              const scaleRows = modes.flatMap((other) => rowsFor(target, scenarioId, other));
+              const phaseMax = (phase: Phase) => Math.max(0, ...scaleRows.map((row) => metric(row.zinc?.[phase]) ?? 0));
+              const promptTokens = tokenSpan(rows, 'prompt_tokens');
+              const outputTokens = tokenSpan(rows, 'generated_tokens');
               return (
                 <section class="scenario-panel" data-bench-scenario-panel={scenarioId} aria-label={`${scenarioNames[scenarioId]}, drafting ${mode}`}>
                   <header class="results-heading">
                     <h3>{scenarioNames[scenarioId]}</h3>
-                    <p>{supportsMtp ? `Drafting ${mode} · engine settings shown below` : 'Engine settings shown per model'} · {summary.completed}/{summary.total} included in summaries</p>
+                    <p>Drafting {mode} · {summary.completed}/{summary.total} models in the averages</p>
                   </header>
                   <div class="summary-grid" aria-label="Workload summary">
-                    <div><span>Average prefill</span><strong data-summary="prefill">{formatNumber(summary.prefill)} <small>tok/s</small></strong><p>Mean of ZINC model medians</p></div>
-                    <div><span>Average decode</span><strong data-summary="decode">{formatNumber(summary.decode)} <small>tok/s</small></strong><p>Mean of ZINC model medians</p></div>
-                    <div><span>Overall vs llama.cpp</span><strong data-summary="overall" class={ratioTone(summary.overall)}>{summary.overall == null ? '—' : formatRatio(summary.overall)}</strong><p>{summary.comparable} comparable model{summary.comparable === 1 ? '' : 's'} · prefill + decode</p></div>
+                    <div><span>Average prefill</span><strong data-summary="prefill">{summary.prefill == null ? '—' : <>{formatNumber(summary.prefill)} <small>tok/s</small></>}</strong><p>Mean of model medians</p></div>
+                    <div><span>Average decode</span><strong data-summary="decode">{summary.decode == null ? '—' : <>{formatNumber(summary.decode)} <small>tok/s</small></>}</strong><p>Mean of model medians</p></div>
+                    <div><span>Prompt → output</span><strong data-summary="tokens">{promptTokens && outputTokens ? <>{promptTokens} → {outputTokens} <small>tokens</small></> : '—'}</strong><p>Prompt size depends on the model’s tokenizer</p></div>
                   </div>
-                  <div class="chart-caption"><p>Tokens per second · higher is faster</p><p><i class="swatch zinc"></i> ZINC <i class="swatch llama"></i> llama.cpp</p></div>
+                  <div class="chart-caption"><p>Tokens per second · higher is faster</p><p>One bar scale per phase{supportsDrafting && ', drafting off and on'}</p></div>
                   <div class="model-list">
                     {rows.map((row) => {
-                      const ratio = overallRatio(row);
-                      const parity = promptParity(row);
-                      const quality = qualityStatus(row);
-                      const zincCount = sampleCount(row.zinc?.decode_tps);
-                      const llamaCount = sampleCount(row.baseline?.decode_tps);
                       const spec = row.zinc?.speculative_decoding;
-                      const llamaSpec = row.baseline?.speculative_decoding;
-                      const pairing = speculationPair(row.zinc, row.baseline);
-                      const harnessProvenance = row.provenance?.harness;
-                      const zincProvenance = row.provenance?.zinc;
-                      const llamaProvenance = row.provenance?.llama_cpp;
-                      const evidenceNotes = rowNotes(row);
+                      const acceptance = spec?.enabled ? metric(spec.acceptance_pct) : null;
+                      const harness = row.provenance.harness;
+                      const source = row.provenance.zinc;
+                      const notes = rowNotes(row);
+                      const modelNotes = recordedNotes(row.model.notes);
                       return (
                         <article class="model-card" data-bench-model={row.model.id}>
-                          <div class:list={['model-chart', { 'has-comparison-notes': evidenceNotes.length > 0 }]}>
-                            <header class="model-heading"><h4>{row.model.label}</h4><p><code>{row.model.quant}</code>{row.model.server_context_tokens && <> · {row.model.server_context_tokens.toLocaleString('en-US')}-token context</>} · {formatDate(row.measured_at)}</p><span class="mtp-badge">{pairing.label}</span></header>
-                            {evidenceNotes.length > 0 && (
-                              <div class="comparison-notes" data-comparison-notes>
-                                {evidenceNotes.map((note) => <p class="row-note">{note.text}{note.href && <> <a href={note.href}>Correctness investigation</a></>}</p>)}
+                          <div class:list={['model-chart', { 'has-notes': notes.length > 0 }]}>
+                            <header class="model-heading"><h4>{row.model.label}</h4><p><code>{row.model.quant}</code>{row.model.server_context_tokens && <> · {row.model.server_context_tokens.toLocaleString('en-US')}-token context</>} · {formatDate(row.measured_at)}{source?.commit !== provenance.zinc?.commit && <> · commit <CommitReference provenance={source} /></>}</p><span class="drafting-badge">{draftingLabel(row.zinc)}</span></header>
+                            {notes.length > 0 && (
+                              <div class="row-notes" data-row-notes>
+                                {notes.map((note) => <p class="row-note">{note.text}{note.href && <> <a href={note.href}>Correctness investigation</a></>}</p>)}
                               </div>
                             )}
-                            {(['prefill_tps', 'decode_tps'] as const).map((phase) => {
-                              const zinc = metric(row.zinc?.[phase]);
-                              const llama = metric(row.baseline?.[phase]);
-                              const phaseRatio = rateRatio(row, phase);
-                              return <div class="phase" data-phase={phase}>
-                                <div class="phase-title"><h5>{phase === 'prefill_tps' ? 'Prefill' : 'Decode'}</h5><span class:list={['rate-ratio', parity === false || quality.tone === 'caution' ? 'neutral' : ratioTone(phaseRatio)]}>{phaseRatio == null ? quality.tone === 'caution' || !pairing.matched || parity === false || phase === 'prefill_tps' && !prefillTimingsMatch(row.zinc, row.baseline) ? 'Not comparable' : 'Not recorded' : formatRatio(phaseRatio)}</span></div>
-                                {([['zinc', zinc], ['baseline', llama]] as const).map(([engine, value]) => <div class="bar-line">
-                                  <span>{engine === 'zinc' ? 'ZINC' : 'llama.cpp'}</span><div class="bar-track" aria-hidden="true"><i class:list={['bar-fill', engine === 'zinc' ? 'zinc' : 'llama']} style={`width: ${barWidth(value, phaseMax(phase))}%`}></i></div><strong data-engine={engine}>{value == null ? '—' : formatNumber(value)}</strong>
-                                </div>)}
+                            {phases.map((phase) => {
+                              const rate = metric(row.zinc?.[phase.id]);
+                              const work = phaseWork(row.zinc, phase.id);
+                              return <div class="phase" data-phase={phase.id}>
+                                <div class="phase-title"><h5>{phase.name}</h5><p><strong data-rate>{rate == null ? '—' : formatNumber(rate)}</strong> <small>tok/s</small></p></div>
+                                <div class="bar-track" aria-hidden="true"><i class="bar-fill" style={`width: ${barWidth(rate, phaseMax(phase.id))}%`}></i></div>
+                                <p class="phase-work">{work ? `${work.tokens} ${phase.unit} in ${formatDuration(work.seconds)}` : 'Timing not recorded'}</p>
                               </div>;
                             })}
-                            <div class="overall-result"><span>Overall</span><strong class={ratioTone(ratio)} data-overall>{formatRatio(ratio)}</strong></div>
+                            <div class="total-time"><span>Prefill + decode</span><strong data-total>{formatDuration(phaseSeconds(row.zinc))}</strong></div>
                           </div>
                           <details class="row-evidence">
                             <summary>Prompt, timings &amp; source</summary>
                             <div class="evidence-body">
-                              <div class="table-scroll" role="region" aria-label="Recorded engine timings" tabindex="0">
-                                <table><caption>{row.model.label} · {scenarioNames[scenarioId]} · {row.prompt_mode ?? 'Not recorded'} prompt</caption><thead><tr><th scope="col">Recorded metric</th><th scope="col">ZINC</th><th scope="col">llama.cpp</th></tr></thead><tbody>
-                                  <tr><th scope="row">Prompt tokens</th><td>{formatNumber(row.zinc?.prompt_tokens, 0)}</td><td>{formatNumber(row.baseline?.prompt_tokens, 0)}</td></tr>
-                                  <tr><th scope="row">Prefill tokens</th><td>{formatNumber(row.zinc?.prefill_tokens ?? row.zinc?.prompt_tokens, 0)}</td><td>{formatNumber(row.baseline?.prefill_tokens ?? row.baseline?.prompt_tokens, 0)}</td></tr>
-                                  <tr><th scope="row">Output tokens / requested cap</th><td>{formatNumber(row.zinc?.generated_tokens, 0)} / {row.max_tokens}</td><td>{formatNumber(row.baseline?.generated_tokens, 0)} / {row.max_tokens}</td></tr>
-                                  <tr><th scope="row">Measured runs</th><td>{zincCount ?? 'Not recorded'}</td><td>{llamaCount ?? 'Not recorded'}</td></tr>
-                                  {row.model.server_kv_cache && <tr><th scope="row">K/V cache</th><td>{row.model.server_kv_cache.zinc ?? 'Not recorded'}</td><td>{row.model.server_kv_cache.llama_cpp ?? 'Not recorded'}</td></tr>}
-                                  {(row.zinc?.offloaded_layers != null || row.baseline?.offloaded_layers != null) && <tr><th scope="row">GPU layers</th><td>{row.zinc?.offloaded_layers ?? 'Not recorded'}</td><td>{row.baseline?.offloaded_layers ?? 'Not recorded'}{row.baseline?.total_layers != null && ` / ${row.baseline.total_layers}`}</td></tr>}
-                                  <tr><th scope="row">Prefill time (ms)</th><td>{formatNumber(metric(row.zinc?.prefill_ms))}</td><td>{formatNumber(metric(row.baseline?.prefill_ms))}</td></tr>
-                                  {(row.zinc?.prefill_timing_scope || row.baseline?.prefill_timing_scope) && <tr><th scope="row">Prefill timing includes</th><td>{prefillScopeLabel(row.zinc?.prefill_timing_scope)}</td><td>{prefillScopeLabel(row.baseline?.prefill_timing_scope)}</td></tr>}
-                                  <tr><th scope="row">Decode time per token (ms)</th><td>{formatNumber(metric(row.zinc?.ms_per_token))}</td><td>{formatNumber(metric(row.baseline?.ms_per_token))}</td></tr>
-                                  <tr><th scope="row">Combined phase time (s, derived)</th><td>{formatNumber(phaseSeconds(row.zinc), 3)}</td><td>{formatNumber(phaseSeconds(row.baseline), 3)}</td></tr>
-                                  <tr><th scope="row">Request latency (ms)</th><td>{formatNumber(metric(row.zinc?.total_latency_ms), 0)}</td><td>{formatNumber(metric(row.baseline?.total_latency_ms), 0)}</td></tr>
-                                  <tr><th scope="row">Source commit</th><td><CommitReference project="zinc" provenance={zincProvenance} /></td><td><CommitReference project="llama.cpp" provenance={llamaProvenance} /></td></tr>
+                              <div class="table-scroll" role="region" aria-label="Recorded timings" tabindex="0">
+                                <table><caption>{row.model.label} · {scenarioNames[scenarioId]} · {row.prompt_mode ?? 'Not recorded'} prompt</caption><thead><tr><th scope="col">Recorded metric</th><th scope="col">ZINC</th></tr></thead><tbody>
+                                  <tr><th scope="row">Prompt tokens</th><td>{formatNumber(row.zinc?.prompt_tokens, 0)}</td></tr>
+                                  <tr><th scope="row">Prefill tokens</th><td>{formatNumber(row.zinc?.prefill_tokens ?? row.zinc?.prompt_tokens, 0)}</td></tr>
+                                  <tr><th scope="row">Output tokens / requested cap</th><td>{formatNumber(row.zinc?.generated_tokens, 0)} / {row.max_tokens}</td></tr>
+                                  <tr><th scope="row">Measured runs</th><td>{sampleCount(row.zinc?.decode_tps) ?? 'Not recorded'}</td></tr>
+                                  <tr><th scope="row">Prefill, slowest–fastest run (tok/s)</th><td>{sampleRange(row.zinc?.prefill_tps)}</td></tr>
+                                  <tr><th scope="row">Decode, slowest–fastest run (tok/s)</th><td>{sampleRange(row.zinc?.decode_tps)}</td></tr>
+                                  {row.model.server_context_tokens && <tr><th scope="row">Context (tokens)</th><td>{row.model.server_context_tokens.toLocaleString('en-US')}</td></tr>}
+                                  {row.model.server_kv_cache && <tr><th scope="row">K/V cache</th><td>{row.model.server_kv_cache.zinc ?? 'Not recorded'}</td></tr>}
+                                  {row.zinc?.offloaded_layers != null && <tr><th scope="row">GPU layers</th><td>{row.zinc.offloaded_layers}</td></tr>}
+                                  <tr><th scope="row">Prefill time (ms)</th><td>{formatNumber(metric(row.zinc?.prefill_ms))}</td></tr>
+                                  {row.zinc?.prefill_timing_scope && <tr><th scope="row">Prefill timing includes</th><td>{prefillScopeLabel(row.zinc.prefill_timing_scope)}</td></tr>}
+                                  <tr><th scope="row">Decode time per token (ms)</th><td>{formatNumber(metric(row.zinc?.ms_per_token))}</td></tr>
+                                  <tr><th scope="row">Prefill + decode time (s, derived)</th><td>{formatNumber(phaseSeconds(row.zinc), 3)}</td></tr>
+                                  <tr><th scope="row">Request latency (ms)</th><td>{formatNumber(metric(row.zinc?.total_latency_ms), 0)}</td></tr>
+                                  {acceptance != null && <tr><th scope="row">{draftingMethod(row.zinc)} draft acceptance (%)</th><td>{formatNumber(acceptance)}</td></tr>}
+                                  <tr><th scope="row">Source commit</th><td><CommitReference provenance={source} /></td></tr>
                                 </tbody></table>
                               </div>
-                              {Array.isArray(row.model.notes) && row.model.notes.length > 0 && <ul class="method-notes">{row.model.notes.map((note: string) => <li>{note}</li>)}</ul>}
-                              {row.zinc?.unavailable_reason && <p class="config-note"><strong>ZINC</strong> · {row.zinc.unavailable_reason}</p>}
-                              {row.baseline?.unavailable_reason && <p class="config-note"><strong>llama.cpp</strong> · {row.baseline.unavailable_reason}</p>}
-                              {[['ZINC', spec], ['llama.cpp', llamaSpec]].map(([engineName, stats]) => stats?.enabled && metric(stats.acceptance_pct) != null && <p class="config-note">Median {stats.method === 'dspark' ? 'DSpark' : 'MTP'} draft acceptance for {engineName} was {formatNumber(metric(stats.acceptance_pct))}%.</p>)}
-                              {spec?.enabled && row.alternate_baseline && <p class="config-note">llama.cpp {row.alternate_baseline.backend} with DSpark measured {formatNumber(metric(row.alternate_baseline.measurement.prefill_tps))} tok/s prefill and {formatNumber(metric(row.alternate_baseline.measurement.decode_tps))} tok/s decode. {row.alternate_baseline.review?.note}</p>}
+                              {modelNotes.length > 0 && <ul class="method-notes">{modelNotes.map((note) => <li>{note}</li>)}</ul>}
+                              {row.zinc?.unavailable_reason && <p class="config-note">{row.zinc.unavailable_reason}</p>}
                               <h5>Recorded user prompt</h5><pre class="prompt" tabindex="0" role="region" aria-label="Recorded user prompt"><code>{row.prompt ?? 'Not recorded'}</code></pre>
-                              <p class="config-note">{row.prompt_mode === 'raw' ? 'The servers received the recorded text as a raw completion prompt.' : 'Chat mode applies the engine’s chat template and the harness system message.'} <a href={sourceUrl(harnessProvenance?.commit ?? zincProvenance?.commit, harnessProvenance?.path ?? 'tools/performance_suite.mjs')}>{zincProvenance?.commit ? 'Read the runner at this revision' : 'Read the current runner (historical revision not recorded)'}</a> for the request and timing policy. Token counts allow a one-token BOS accounting difference.</p>
-                              {row.model.benchmark_evidence_url && <p class="config-note"><a href={row.model.benchmark_evidence_url}>Full Inkling run data</a>, with both llama.cpp backends, exact checkpoint, and binary hashes.</p>}
-                              {row.model.matched_mtp_evidence?.url && <p class="config-note"><a href={row.model.matched_mtp_evidence.url}>Download the complete matched MTP campaign</a>, including output controls and binary/library hashes.</p>}
-                              {row.model.revalidation_evidence?.url && <p class="config-note">{row.model.benchmark_protocol === 'persistent-server' && <>Persistent server vs persistent server. </>}{row.model.revalidation_evidence.prefill === 'serial' ? 'Default serial prefill.' : 'Default Vulkan prefill.'} {row.model.server_kv_cache?.zinc && <>Both engines use {row.model.server_kv_cache.zinc.toUpperCase()} K/V. </>}<a href={row.model.revalidation_evidence.url}>Reference checks and all benchmark samples</a>: {row.model.revalidation_evidence.exact_cli_tokens} exact CLI token choices and {row.model.revalidation_evidence.http_full_continuations} complete HTTP continuations, including request recovery. {row.model.revalidation_evidence.correctness_reference?.commit && <>Correctness reference: <a href={`https://github.com/ggml-org/llama.cpp/commit/${row.model.revalidation_evidence.correctness_reference.commit}`}>{row.model.revalidation_evidence.correctness_reference.commit.slice(0, 12)}</a>.</>}</p>}
+                              <p class="config-note">{row.prompt_mode === 'raw' ? 'The server received the recorded text as a raw completion prompt.' : 'Chat mode applies the model’s chat template and the harness system message.'} <a href={sourceUrl(harness?.commit ?? source?.commit, harness?.path ?? 'tools/performance_suite.mjs')}>{source?.commit ? 'Read the runner at this revision' : 'Read the current runner (historical revision not recorded)'}</a> for the request and timing policy.</p>
                               <details class="preview"><summary>Captured ZINC output preview</summary><pre tabindex="0" role="region" aria-label="Captured ZINC output preview"><code>{row.zinc?.output_preview ?? 'Not recorded'}</code></pre></details>
                             </div>
                           </details>
@@ -359,7 +351,7 @@ const jsonLd = {
 <style>
   :global(body:has([data-benchmarks])) { --color-accent: #b34700; }
   :global(main.container) { max-width: 1280px; }
-  .benchmarks { --zinc: #d05a08; --llama: #326ad1; --muted: var(--color-text-muted); font-variant-numeric: tabular-nums; }
+  .benchmarks { --zinc: #d05a08; --muted: var(--color-text-muted); font-variant-numeric: tabular-nums; }
   .benchmarks [hidden] { display: none !important; }
   .benchmarks :global(a) { text-decoration: underline; text-underline-offset: .2em; }
   .hero { padding: 1.4rem 0 1.8rem; border-bottom: 1px solid var(--color-border); }
@@ -397,8 +389,8 @@ const jsonLd = {
   .panel-header { display: flex; justify-content: space-between; align-items: start; gap: 1.2rem; }
   .panel-header h2 { margin: 0 0 .35rem; font-size: clamp(1.35rem, 3vw, 2rem); letter-spacing: -.035em; }
   .hardware, .run-meta { margin: 0; color: var(--muted); font-size: .8rem; }
-  .backend-comparison { display: flex; flex-wrap: wrap; align-items: baseline; gap: .3rem .65rem; margin: .8rem 0 .35rem; font-size: .83rem; }
-  .backend-comparison span { color: var(--muted); }
+  .run-identity { display: flex; flex-wrap: wrap; align-items: baseline; gap: .3rem .65rem; margin: .8rem 0 .35rem; font-size: .83rem; }
+  .run-identity span { color: var(--muted); }
   .share-button { flex: 0 0 auto; padding: .5rem .75rem; border: 1px solid var(--color-border); border-radius: 5px; background: var(--color-bg); font-size: .75rem; }
   .notice, .row-note { margin: 1rem 0; padding: .7rem .85rem; border-left: 3px solid var(--color-accent); background: var(--color-bg-alt); font-size: .8rem; line-height: 1.65; }
   .configuration { margin-top: 1.25rem; border-top: 1px solid var(--color-border); border-bottom: 1px solid var(--color-border); }
@@ -440,29 +432,24 @@ const jsonLd = {
   .summary-grid p { font-size: .68rem; color: var(--muted); margin: 0; }
   .chart-caption { display: flex; justify-content: space-between; gap: .5rem; flex-wrap: wrap; margin: 1.1rem 0 .2rem; }
   .chart-caption p { margin: 0; font-size: .72rem; color: var(--muted); }
-  .swatch { display: inline-block; width: .45rem; height: .45rem; border-radius: 50%; margin-left: .6rem; vertical-align: middle; }
-  .zinc { background: var(--zinc); } .llama { background: var(--llama); }
   .model-card { padding: 1.15rem 0 .5rem; border-bottom: 1px solid var(--color-border); }
-  .model-chart { display: grid; grid-template-columns: minmax(0, 1.1fr) repeat(2, minmax(0, 1.2fr)) minmax(100px, .55fr); align-items: center; gap: 1.3rem; }
-  .model-chart.has-comparison-notes { grid-template-columns: repeat(2, minmax(0, 1fr)) minmax(100px, .55fr); row-gap: .7rem; }
-  .has-comparison-notes .model-heading, .comparison-notes { grid-column: 1 / -1; }
+  .model-chart { display: grid; grid-template-columns: minmax(0, 1.1fr) repeat(2, minmax(0, 1.2fr)) minmax(100px, .5fr); align-items: center; gap: 1.6rem; }
+  .model-chart.has-notes { grid-template-columns: repeat(2, minmax(0, 1fr)) minmax(100px, .5fr); row-gap: .7rem; }
+  .has-notes .model-heading, .row-notes { grid-column: 1 / -1; }
   .model-heading h4 { margin: 0 0 .25rem; font-size: .83rem; line-height: 1.55; }
   .model-heading p { margin: 0; font-size: .66rem; color: var(--muted); }
   .model-heading code { padding: 0; background: none; font-size: .65rem; }
-  .phase-title { display: flex; justify-content: space-between; align-items: baseline; gap: .5rem; margin-bottom: .45rem; }
+  .phase-title { display: flex; justify-content: space-between; align-items: baseline; gap: .5rem; margin-bottom: .4rem; }
   .phase-title h5 { margin: 0; color: var(--muted); font-size: .7rem; font-weight: 500; }
-  .rate-ratio { font-size: .73rem; font-weight: 650; }
-  .bar-line { display: grid; grid-template-columns: 62px minmax(0, 1fr) 62px; align-items: center; gap: .45rem; margin: .35rem 0; }
-  .bar-line > span { font-size: .65rem; color: var(--muted); }
-  .bar-line > strong { font-size: .82rem; text-align: right; }
-  .bar-track { height: 5px; background: var(--color-bg-alt); border-radius: 3px; overflow: hidden; }
-  .bar-fill { display: block; height: 100%; border-radius: 3px; }
-  .overall-result { text-align: right; }
-  .overall-result span { display: block; font-size: .66rem; color: var(--muted); margin-bottom: .35rem; }
-  .overall-result strong { font-size: .9rem; }
-  .ahead { color: #1a7347; } .behind { color: #a84820; } .neutral { color: var(--muted); }
-  .overall-result .neutral { font-size: .72rem; font-weight: 400; }
-  .mtp-badge { display: inline-block; margin-top: .35rem; font-size: .62rem; color: var(--color-accent); }
+  .phase-title p { margin: 0; font-size: .92rem; line-height: 1.4; }
+  .phase-title small { font-size: .66rem; color: var(--muted); }
+  .phase-work { margin: .35rem 0 0; font-size: .66rem; line-height: 1.5; color: var(--muted); }
+  .bar-track { height: 7px; background: var(--color-bg-alt); border-radius: 4px; overflow: hidden; }
+  .bar-fill { display: block; height: 100%; border-radius: 4px; background: var(--zinc); }
+  .total-time { text-align: right; }
+  .total-time span { display: block; font-size: .66rem; color: var(--muted); margin-bottom: .35rem; }
+  .total-time strong { font-size: .92rem; }
+  .drafting-badge { display: inline-block; margin-top: .35rem; font-size: .62rem; color: var(--color-accent); }
   .row-note { margin: 0; padding: .45rem .65rem; font-size: .78rem; }
   .row-note + .row-note { margin-top: .35rem; }
   .row-evidence > summary { color: var(--muted); font-size: .7rem; padding: .45rem 0; }
@@ -480,16 +467,15 @@ const jsonLd = {
   .share-status { min-height: 1.7em; font-size: .78rem; color: var(--muted); margin-top: 1rem; }
   @media (prefers-color-scheme: dark) {
     :global(body:has([data-benchmarks])) { --color-accent: #f18a4a; }
-    .benchmarks { --zinc: #f28a42; --llama: #82aaff; --muted: #a4a4b0; }
-    .ahead { color: #7cd6a3; } .behind { color: #f3aa88; }
+    .benchmarks { --zinc: #f28a42; --muted: #a4a4b0; }
     .bar-track { background: #292930; }
   }
   @media (max-width: 1100px) {
     .target-tabs { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .model-chart { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1.2fr); gap: 1rem; }
-    .model-chart.has-comparison-notes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .overall-result { grid-column: 1 / -1; display: flex; gap: .6rem; align-items: baseline; justify-content: end; }
-    .overall-result span { margin: 0; }
+    .model-chart.has-notes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .total-time { grid-column: 1 / -1; display: flex; gap: .6rem; align-items: baseline; justify-content: end; }
+    .total-time span { margin: 0; }
   }
   @media (max-width: 760px) {
     .hero { padding-top: .7rem; } .intro { font-size: .93rem; }
@@ -499,7 +485,7 @@ const jsonLd = {
     .target-tab { padding: .75rem .65rem; }
     .tab-identity { font-size: .75rem; } .tab-gpu { font-size: .65rem; }
     .panel-header { flex-direction: column; gap: .8rem; }
-    .backend-comparison { font-size: .76rem; }
+    .run-identity { font-size: .76rem; }
     .run-meta { font-size: .72rem; }
     .guide-grid { grid-template-columns: 1fr; }
     .config-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -514,11 +500,8 @@ const jsonLd = {
     .model-chart { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: .6rem 1.2rem; }
     .model-heading { grid-column: 1 / -1; }
     .model-heading h4 { font-size: .86rem; }
-    .bar-line { grid-template-columns: 1fr 60px; gap: .25rem; }
-    .bar-line > span { grid-column: 1; } .bar-line > strong { grid-column: 2; grid-row: 1; }
-    .bar-track { grid-column: 1 / -1; grid-row: 2; margin-bottom: .35rem; }
-    .overall-result { justify-content: start; }
+    .total-time { justify-content: start; }
     .row-evidence > summary { font-size: .75rem; }
-    th, td { padding: .45rem .55rem; } table { min-width: 460px; }
+    th, td { padding: .45rem .55rem; } .prefill-study table { min-width: 460px; }
   }
 </style>

@@ -616,7 +616,7 @@ it added 0.3 to 0.9% to the 9B's prompt rate and nothing on the 27Bs.
 
 Check each report's source version before applying experimental controls to a
 stable archive. Current performance is on the [ROCm benchmark dashboard](/zinc/benchmarks/#rdna-rocm);
-[benchmarking](BENCHMARKING.md) explains the matched reusable-server method.
+[benchmarking](BENCHMARKING.md) explains how it is measured.
 
 ## Sampling
 

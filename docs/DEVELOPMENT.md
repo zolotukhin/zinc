@@ -260,17 +260,17 @@ batching should raise aggregate throughput materially without linear p95 growth.
 ```bash
 # Generate the benchmark artifact that powers /zinc/benchmarks.
 # RDNA runs over SSH; the local process only drives the remote worker.
-bun tools/performance_suite.mjs --target rdna --rdna-sync --rdna-build --rdna-start-llama --output /tmp/zinc-performance.json
+bun tools/performance_suite.mjs --target rdna --rdna-sync --rdna-build --output /tmp/zinc-performance.json
 bun tools/performance_suite.mjs --target intel --output /tmp/zinc-intel-performance.json
 ```
 
-The generated target entries include the exact ZINC git version/commit for the machine that produced each target and the llama.cpp binary version/commit used for the baseline on that target. The public performance page renders the same provenance so benchmark rows are tied to a concrete source tree and baseline build.
+Each generated target entry includes the exact ZINC version and commit on the machine that produced it. The public benchmark page shows the same provenance, so every row is tied to a concrete source tree. Add `--no-site-write` to leave the published data alone.
 
 The Metal target runs on the machine that invokes the suite. Use a dedicated
 Mac with explicit permission for that GPU run. `both` includes Metal; `all`
 also includes the Intel and CUDA targets.
 
-Use the RDNA suite's server-vs-server path for headline comparisons. One-shot CLI runs are diagnostics; do not compare them against a warmed baseline server when deciding whether a target is beaten.
+Use the RDNA suite for headline numbers: it measures one reusable server per model. One-shot CLI runs are diagnostics; do not compare them with a warmed server's rates. [Benchmarking](BENCHMARKING.md) explains the measurement rules and how to publish a run.
 
 ### Hot decode kernel microbenchmarks
 

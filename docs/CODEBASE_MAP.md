@@ -227,7 +227,9 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | Zig regression tests                                              | `src/regression_tests.zig`                                                            |
 | Integration and API tests                                         | `tests/`                                                                              |
 | Microbenchmarks                                                   | `benchmarks/`, `src/bench_hot_decode.zig`                                             |
-| Fair cross-backend suite                                          | `tools/performance_suite.mjs`                                                         |
+| Benchmark suite for every backend                                 | `tools/performance_suite.mjs`                                                         |
+| Published ROCm rows with drafting off and on                      | `tools/benchmark_matched_mtp.py`, `tools/merge_matched_mtp.mjs`                       |
+| Benchmark charts in the README                                    | `tools/render_benchmark_svg.mjs`                                                      |
 | ROCm attention CPU/GPU reference checks                           | `tools/validate_rocm_attention.c`                                                     |
 | Qwen4 B-token matvecs against main and the one-token kernels      | `tools/validate_rocm_btok_rows.c`                                                     |
 | Qwen4 8-row persistent multi4 and out projection against main     | `tools/validate_rocm_btok8_persistent.c`                                              |

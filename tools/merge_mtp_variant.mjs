@@ -1,15 +1,14 @@
 #!/usr/bin/env bun
 /**
- * Merge an MTP-off benchmark artifact into the published site data.
+ * Merge a drafting-off benchmark artifact into the published site data.
  *
- * Both engines support NextN/MTP. Use explicit --mtp off when collecting the
- * off variant. A fresh artifact's baseline takes precedence; a historical
- * baseline only produces a ratio when both MTP modes were recorded and match.
+ * The published row is the run with drafting on. Measure the other mode with an
+ * explicit --mtp off, then attach it as `variants.mtp_off`. The variant carries
+ * only what its own run measured, with that run's date and source.
  *
  *   bun tools/performance_suite.mjs --target rdna --mtp off \
- *     --models qwen38-27b-q4k-m --phase all --no-site-write \
- *     --output /tmp/mtp-off.json
- *   bun tools/merge_mtp_variant.mjs --off /tmp/mtp-off.json
+ *     --models qwen38-27b-q4k-m --no-site-write --output /tmp/mtp-off.json
+ *   bun tools/merge_mtp_variant.mjs --target rdna-rocm --off /tmp/mtp-off.json
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -19,6 +18,13 @@ import { buildComparison } from './performance_suite.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DEFAULT_SITE_DATA = path.join(ROOT, 'site/src/data/zinc-performance.json');
+
+// Greedy decoding must return the same text with drafting on and off.
+function draftingChangedText(on, off) {
+  return (
+    Boolean(on?.output_preview && off.output_preview) && on.output_preview !== off.output_preview
+  );
+}
 
 /**
  * Attach every measured MTP-off scenario in `offArtifact` to the matching site
@@ -53,19 +59,30 @@ export function mergeMtpVariant(siteData, offArtifact, targetId = 'rdna') {
           `${offModel.id}/${offScenario.id} in the MTP-off artifact still reports speculative decoding or lacks explicit MTP-off telemetry; rerun with --mtp off`,
         );
       }
-      const baseline = offScenario.baseline ?? siteScenario.baseline;
-      const comparison =
-        baseline && !baseline.unavailable_reason ? buildComparison(zinc, baseline) : null;
+      // A baseline counts only when it was measured in the same run.
+      const baseline = offScenario.baseline;
       siteScenario.variants = {
         ...(siteScenario.variants ?? {}),
         mtp_off: {
           zinc,
-          baseline,
-          comparison,
+          ...(baseline
+            ? {
+                baseline,
+                comparison: baseline.unavailable_reason ? null : buildComparison(zinc, baseline),
+              }
+            : {}),
           measured_at: offTarget.generated_at ?? null,
           provenance: offTarget.provenance ?? null,
         },
       };
+      if (
+        siteScenario.correctness_review?.tone !== 'caution' &&
+        draftingChangedText(siteScenario.zinc, zinc)
+      )
+        siteScenario.correctness_review = {
+          tone: 'caution',
+          note: 'Drafting changed the greedy output in ZINC.',
+        };
       merged.push(`${offModel.id}/${offScenario.id}`);
     }
   }

@@ -221,7 +221,7 @@ python3 tools/benchmark_intel.py \
 ```
 
 Refresh and build the performance reference before starting, following
-[the benchmark guide](BENCHMARKING.md#latest-llamacpp-and-matched-mtp-pairs).
+[the benchmark guide](BENCHMARKING.md#internal-the-pinned-reference-build).
 The harness holds the shared worker reservation, refuses existing inference
 processes, and reaps each owned server group before starting another. Keep the
 SSH invocation alive until it finishes. For long native builds, refresh
