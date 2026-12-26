@@ -53,6 +53,7 @@ const tokenizer = @import("../model/tokenizer.zig");
 const qwen4_cuda = @import("qwen4_cuda.zig");
 const host_parallel = @import("host_parallel.zig");
 const prompt_lookup = @import("prompt_lookup.zig");
+const prompt_store = @import("prompt_store.zig");
 const qwen4_draft_count = @import("qwen4_draft_count.zig");
 const qwen4_dflash = @import("qwen4_dflash.zig");
 const candidate_sampler = @import("candidate_sampler.zig");
@@ -2248,6 +2249,10 @@ const PromptCache = struct {
     force_block: bool = false,
     mtp_primed: bool = false,
 
+    fn deviceBuffers(self: *const PromptCache) [4][]const CudaBuffer {
+        return .{ self.recurrent, self.conv, (&self.ple)[0..1], (&self.q4_pending)[0..1] };
+    }
+
     fn deinit(self: *PromptCache, a: std.mem.Allocator) void {
         for (self.recurrent) |*b| buffer.freeBuffer(b);
         for (self.conv) |*b| buffer.freeBuffer(b);
@@ -2258,6 +2263,77 @@ const PromptCache = struct {
         a.free(self.conv_off);
         a.free(self.h);
         a.free(self.tokens);
+    }
+};
+
+/// Asked between the chunks of a prompt whether to stop reading it.
+pub const PrefillStop = struct {
+    context: *anyopaque,
+    stop: *const fn (*anyopaque) bool,
+};
+
+/// What `PromptCache` holds besides its tokens, in system memory.
+const PromptState = struct {
+    /// Its device buffers, one after the other (ForwardCuda.movePromptState).
+    memory: CudaBuffer,
+    conv_off: []u32,
+    h: []f32,
+    force_block: bool,
+    mtp_primed: bool,
+
+    pub fn bytes(self: *const PromptState) usize {
+        return self.memory.size;
+    }
+
+    pub fn deinit(self: *PromptState, device: PromptDevice) void {
+        buffer.freeBuffer(&self.memory);
+        device.fwd.allocator.free(self.conv_off);
+        device.fwd.allocator.free(self.h);
+    }
+
+    /// The MTP head's rows are there only when it was primed.
+    pub fn covers(self: *const PromptState, other: *const PromptState) bool {
+        return self.force_block == other.force_block and (self.mtp_primed or !other.mtp_primed);
+    }
+};
+
+/// What a prefill needs of a checkpoint, on the device or set aside.
+const PromptNeed = struct {
+    /// It primes the MTP head chunk by chunk, so the head must be primed
+    /// through the checkpoint.
+    primed: bool,
+    force_block: bool,
+
+    pub fn accepts(self: PromptNeed, checkpoint: anytype) bool {
+        return checkpoint.force_block == self.force_block and (checkpoint.mtp_primed or !self.primed);
+    }
+};
+
+/// The device cache and system memory behind `ForwardCuda.prompts`.
+const PromptDevice = struct {
+    fwd: *ForwardCuda,
+
+    pub const State = PromptState;
+    /// System memory that kernels read and write over the bus.
+    pub const Memory = CudaBuffer;
+
+    /// Null also when the host would be left short.
+    pub fn alloc(self: PromptDevice, bytes: usize) ?CudaBuffer {
+        if (comptime !is_rocm or is_level_zero) return null;
+        if (hostMemAvailable()) |available| if (bytes +| native_memory_estimate.qwen4_split_host_reserve_bytes > available) return null;
+        return buffer.createHostBuffer(self.fwd.ctx, bytes) catch null;
+    }
+
+    pub fn free(_: PromptDevice, memory: *CudaBuffer) void {
+        buffer.freeBuffer(memory);
+    }
+
+    pub fn saveRows(self: PromptDevice, to: *const CudaBuffer, first: u32, count: u32) !void {
+        try self.fwd.movePromptRows(to, first, count, true);
+    }
+
+    pub fn loadRows(self: PromptDevice, from: *const CudaBuffer, first: u32, count: u32) !void {
+        try self.fwd.movePromptRows(from, first, count, false);
     }
 };
 
@@ -2923,10 +2999,19 @@ pub const ForwardCuda = struct {
     dflash: ?qwen4_dflash.Drafter = null,
     dflash_tried: bool = false,
     last_prefill_cached: usize = 0,
+    /// Set for a served request, whose client may leave while its prompt is
+    /// read: prefillBatched then returns error.PromptStopped.
+    prefill_stop: ?PrefillStop = null,
     // Opt-in, single-slot prefix checkpoint. KV before the checkpoint remains
     // in place; recurrent/conv state and the NextN cross-input are copied out
     // before decode can advance them. Exact token equality guards every reuse.
     prompt_cache: ?PromptCache = null,
+    /// Checkpointed prompts whose cache rows other requests have taken or may
+    /// take. Only a one-slot ROCm server keeps them (ZINC_PROMPT_CACHE_MB).
+    prompts: ?prompt_store.PromptStore(PromptDevice) = null,
+    /// The current sequence writes no cache row below this one again, or no
+    /// prompt set aside needs it (claimRows).
+    own_rows: u32 = 0,
     /// Hyper-connection streams and PLE state; non-null only for Qwen4.
     q4: ?qwen4_cuda.State = null,
     /// Scratch of the FITQ routed experts; non-null when the model has them.
@@ -4257,6 +4342,7 @@ pub const ForwardCuda = struct {
         self.freeBatch();
         if (self.q8_attention) |*scratch| scratch.deinit();
         if (self.f32_attention) |*scratch| scratch.deinit();
+        self.freePrompts();
         if (self.prompt_cache) |*cache| cache.deinit(a);
         if (self.dflash) |*df| df.deinit();
         if (self.mtp) |*state| state.deinit(a);
@@ -4368,7 +4454,7 @@ pub const ForwardCuda = struct {
             if (n_slots == 1) {
                 self.n_slots = 1;
                 self.slot_ctx = slot_ctx;
-                return;
+                return self.keepPrompts();
             }
             return self.allocQ4Slots(n_slots, slot_ctx);
         }
@@ -5251,6 +5337,7 @@ pub const ForwardCuda = struct {
 
         // Nothing below fails: release the ordinary per-sequence buffers and
         // stand slot 0 in for them. The prompt cache held that state's prefix.
+        self.freePrompts();
         if (self.prompt_cache) |*cache| cache.valid = false;
         for (0..layers) |li| {
             if (self.layer_is_attn[li]) {
@@ -5557,6 +5644,7 @@ pub const ForwardCuda = struct {
         try self.checkExecution();
         // The live state is zeroed below: a replay still owed to it is moot.
         self.dropSsmRollback();
+        self.own_rows = 0;
         self.unprimeMtp();
         const d = self.d;
         // Zero the recurrent state on the stream: the next prefill or decode
@@ -5729,7 +5817,8 @@ pub const ForwardCuda = struct {
         self.directLaunches(false);
         try self.settleSsmRollback();
         self.slot_decode_q8_allowed = true;
-        errdefer if (self.promptCacheSlot().*) |*cache| {
+        var stopped = false;
+        errdefer if (!stopped) if (self.promptCacheSlot().*) |*cache| {
             cache.valid = false;
         };
         self.unprimeMtp();
@@ -5753,21 +5842,39 @@ pub const ForwardCuda = struct {
         // checkpoints by default, one checkpoint per request slot; other
         // hybrids keep the opt-in, with one slot.
         const cache_on = (self.n_slots == 1 or self.q4_slots != null) and envFlag("ZINC_PROMPT_CACHE", self.q4 != null);
+        if (cache_on) self.recallPrompt(tokens, prime_chunks);
         self.last_prefill_cached = if (cache_on) try self.restorePromptPrefix(tokens, prime_chunks) else 0;
-        // Nothing needs the rows past the prompt: after a longer conversation
+        self.own_rows = @intCast(self.last_prefill_cached);
+        // This prompt needs no rows past its own: after a longer conversation
         // the experts or the system get their memory back.
         try self.setRows(self.promptRows(tokens.len));
+        self.claimRows(@intCast(tokens.len));
         // Leave the changing assistant/template suffix outside the checkpoint.
         // Fixed chunk boundaries preserve the uncached operation order exactly.
         const checkpoint = ((tokens.len -| 64) / chunk) * chunk;
         if (self.dflash) |*df| df.startText(tokens);
+        // Prompts of one application begin alike, with its instructions and
+        // tools. Where this one parts from one set aside, the next may too.
+        const shared: usize = if (self.prompts) |*store| store.commonPrefix(tokens) / chunk * chunk else 0;
+        const share = shared > self.last_prefill_cached and shared < checkpoint;
         var next: u32 = 0;
         var start: usize = self.last_prefill_cached;
         while (start < tokens.len) {
-            const span = self.spanChunks(tokens.len - start, chunk);
+            if (start > self.last_prefill_cached) if (self.prefill_stop) |check| if (check.stop(check.context)) {
+                // What was read serves the client's next try.
+                if (cache_on and start != checkpoint) self.checkpointPrompt(tokens[0..start]) catch {};
+                log.info("Stopped reading a prompt after {d} of {d} tokens", .{ start, tokens.len });
+                stopped = true;
+                return error.PromptStopped;
+            };
+            const span = self.spanChunks((if (share and start < shared) shared else tokens.len) - start, chunk);
             if (comptime is_rocm and !is_level_zero) if (span > 1) {
                 const end = @min(tokens.len, start + span * chunk);
                 next = try self.prefillSpan(tokens, start, end - start, chunk, if (cache_on and checkpoint > start and checkpoint <= end and (checkpoint - start) % chunk == 0) checkpoint - start else 0, prime_chunks);
+                if (share and end == shared) {
+                    try self.checkpointPrompt(tokens[0..end]);
+                    try self.sharePrompt();
+                }
                 start = end;
                 continue;
             };
@@ -5778,16 +5885,218 @@ pub const ForwardCuda = struct {
                 _ = try self.mtpPrimeRange(tokens[start..end], @intCast(start));
                 self.mtp_prefill_tokens = end;
             }
-            if (cache_on and end == checkpoint) {
-                self.capturePromptPrefix(tokens[0..end]) catch |err| {
-                    if (self.promptCacheSlot().*) |*cache| cache.valid = false;
-                    try self.checkExecution();
-                    log.warn("Prompt checkpoint unavailable ({s}); continuing without reuse", .{@errorName(err)});
-                };
+            if (cache_on and (end == checkpoint or (share and end == shared))) {
+                try self.checkpointPrompt(tokens[0..end]);
+                if (end != checkpoint) try self.sharePrompt();
             }
             start = end;
         }
         return next;
+    }
+
+    /// Keep prompts that lose the cache to another request, in at most
+    /// ZINC_PROMPT_CACHE_MB of system memory. By default that is 8 GiB, or room
+    /// for two whole contexts if they take more, but no more than a quarter of
+    /// what is available. 0 keeps none.
+    fn keepPrompts(self: *ForwardCuda) !void {
+        if (comptime !is_rocm or is_level_zero) return;
+        if (self.prompts != null or !envFlag("ZINC_PROMPT_CACHE", self.q4 != null)) return;
+        const mib = 1024 * 1024;
+        const piece = try self.promptPieceBytes();
+        const contexts = 2 * piece * (std.math.divCeil(usize, self.max_ctx, prompt_store.segment_rows) catch unreachable);
+        const default = @min(@max(8192, contexts / mib), (hostMemAvailable() orelse 0) / 4 / mib);
+        const budget = @as(usize, envU32("ZINC_PROMPT_CACHE_MB", @intCast(default))) * mib;
+        if (budget == 0) return;
+        self.prompts = .{ .allocator = self.allocator, .budget = budget, .segment_bytes = piece };
+        log.info("Prompt cache: prompts that lose the KV cache to another request keep up to {d} MiB of system memory", .{budget / mib});
+    }
+
+    fn freePrompts(self: *ForwardCuda) void {
+        if (self.prompts) |*store| store.deinit(.{ .fwd = self });
+        self.prompts = null;
+    }
+
+    /// The current sequence is about to write cache rows up to `end`: none of
+    /// them may stay the only copy of a prompt set aside.
+    fn claimRows(self: *ForwardCuda, end: u32) void {
+        if (end <= self.own_rows) return;
+        const store = if (self.prompts) |*s| s else return;
+        const reach = @min(self.max_ctx, std.mem.alignForward(u32, end, prompt_store.segment_rows));
+        const before = store.copied;
+        const from = self.own_rows;
+        self.own_rows = reach;
+        var timer: ?host_io.Timer = host_io.Timer.start() catch null;
+        store.protect(.{ .fwd = self }, from, reach);
+        if (store.copied > before) log.info("Prompt cache: copied the rows of {d} tokens to system memory in {d:.1} ms; it holds {d} MiB", .{
+            store.copied - before, if (timer) |*t| @as(f64, @floatFromInt(t.read())) / std.time.ns_per_ms else 0, store.held / (1024 * 1024),
+        });
+    }
+
+    /// Memory a PromptStore piece takes (movePromptRows).
+    fn promptPieceBytes(self: *const ForwardCuda) !usize {
+        const rows = prompt_store.segment_rows;
+        var bytes: usize = 0;
+        for (self.layer_is_attn, 0..) |attn, li| if (attn) {
+            bytes += 2 * rows * try self.kv_format.rowBytes(self.d.kv_dim);
+            if (self.indexKeys(li)) |keys| bytes += rows / keys.per * keys.bytes;
+        };
+        return std.mem.alignForward(usize, bytes, buffer.map_page);
+    }
+
+    /// Layer `li`'s pooled index keys, one for every `per` positions.
+    fn indexKeys(self: *const ForwardCuda, li: usize) ?struct { buf: *const CudaBuffer, per: u32, bytes: usize } {
+        const st = if (self.q4) |*st| st else return null;
+        const qsa = if (st.qsa) |*qsa| qsa else return null;
+        if (li >= qsa.layers.len) return null;
+        const keys = if (qsa.layers[li]) |*l| &l.pooled else return null;
+        return .{ .buf = keys, .per = qsa.kpool, .bytes = @as(usize, qsa.dim) * 2 };
+    }
+
+    /// Copy `count` cache rows from row `first` on, all in one piece, between
+    /// the device and a PromptStore piece: each attention layer's K and V, and
+    /// the index keys of their blocks. By a kernel, since HIP copies no range
+    /// that several rocm_map_pages back.
+    fn movePromptRows(self: *ForwardCuda, piece: *const CudaBuffer, first: u32, count: u32, save: bool) !void {
+        const rows = prompt_store.segment_rows;
+        const row = try self.kv_format.rowBytes(self.d.kv_dim);
+        const in_piece = first % rows;
+        var cmd = try command.beginCommand(self.ctx);
+        var at: usize = 0;
+        for (self.layer_is_attn, self.kv_k, self.kv_v, 0..) |attn, *k, *v, li| {
+            if (!attn) continue;
+            for ([2]*const CudaBuffer{ k, v }) |cache| {
+                try self.movePromptBytes(&cmd, cache, first * row, piece, at + in_piece * row, count * row, save);
+                at += rows * row;
+            }
+            if (self.indexKeys(li)) |keys| {
+                // Both ends are block ends (wholeBlocks).
+                try self.movePromptBytes(&cmd, keys.buf, first / keys.per * keys.bytes, piece, at + in_piece / keys.per * keys.bytes, count / keys.per * keys.bytes, save);
+                at += rows / keys.per * keys.bytes;
+            }
+        }
+        cmd.commitAndWait();
+        self.drainPending();
+        try self.checkExecution();
+    }
+
+    /// `size` bytes from byte `from` of `device` to byte `to` of `host`, or
+    /// back without `save`.
+    fn movePromptBytes(self: *ForwardCuda, cmd: *command.CudaCommand, device: *const CudaBuffer, from: usize, host: *const CudaBuffer, to: usize, size: usize, save: bool) !void {
+        const f4 = @sizeOf(f32);
+        std.debug.assert(from % f4 == 0 and to % f4 == 0 and size % f4 == 0);
+        if (size == 0) return;
+        const n: u32 = @intCast(size / f4);
+        if (save) try self.copyRangeDispatch(cmd, device, from / f4, host, to / f4, n) else try self.copyRangeDispatch(cmd, host, to / f4, device, from / f4, n);
+    }
+
+    /// Copy a checkpoint's device buffers to or from `PromptState.memory`.
+    fn movePromptState(self: *ForwardCuda, cache: *const PromptCache, memory: *const CudaBuffer, save: bool) !void {
+        var cmd = try command.beginCommand(self.ctx);
+        var at: usize = 0;
+        for (cache.deviceBuffers()) |group| for (group) |*b| {
+            try self.movePromptBytes(&cmd, b, 0, memory, at, b.size, save);
+            at += b.size;
+        };
+        cmd.commitAndWait();
+        self.drainPending();
+        try self.checkExecution();
+    }
+
+    /// Make the longest kept beginning of `tokens` the checkpoint that
+    /// restorePromptPrefix looks at. The current prompt is set aside unless
+    /// `tokens` continue it.
+    fn recallPrompt(self: *ForwardCuda, tokens: []const u32, prime_mtp: bool) void {
+        const store = if (self.prompts) |*s| s else return;
+        const need = PromptNeed{ .primed = prime_mtp and self.dflash == null, .force_block = self.force_block_ssm };
+        const here = if (self.prompt_cache) |*c| (if (need.accepts(c)) promptPrefixReuse(c, tokens) else 0) else 0;
+        const wanted = store.find(tokens, need);
+        if (here > 0 and (wanted == null or wanted.?.tokens.len <= here)) return;
+        // Making room for the current prompt costs the oldest their place.
+        if (wanted) |prompt| store.touch(prompt);
+        self.setAsidePrompt();
+        // So may memory for the rows of the one that comes back.
+        if (store.find(tokens, need)) |prompt| if (self.paged) |*p| if (prompt.tokens.len > p.rows)
+            self.setRows(@intCast(prompt.tokens.len)) catch return;
+        const prompt = store.find(tokens, need) orelse return;
+        const n = prompt.tokens.len;
+        const saved = prompt.rows.count;
+        var timer: ?host_io.Timer = host_io.Timer.start() catch null;
+        const ok = if (self.bringBackPrompt(store, prompt)) true else |err| failed: {
+            log.warn("A prompt set aside did not come back ({s}); reading it again", .{@errorName(err)});
+            break :failed false;
+        };
+        store.release(.{ .fwd = self }, prompt, ok);
+        if (ok) log.info("Prompt cache: {d} tokens are back, {d} of them from system memory, in {d:.1} ms", .{ n, saved, if (timer) |*t| @as(f64, @floatFromInt(t.read())) / std.time.ns_per_ms else 0 });
+    }
+
+    /// Bring `prompt`'s rows back and make it the checkpoint.
+    fn bringBackPrompt(self: *ForwardCuda, store: *prompt_store.PromptStore(PromptDevice), prompt: *prompt_store.PromptStore(PromptDevice).Prompt) !void {
+        try store.bringBack(.{ .fwd = self }, prompt);
+        const cache = try self.ensurePromptCache();
+        cache.valid = false;
+        const state = &prompt.state;
+        const own = try self.allocator.dupe(u32, prompt.tokens);
+        self.allocator.free(cache.tokens);
+        cache.tokens = own;
+        try self.movePromptState(cache, &state.memory, false);
+        @memcpy(cache.conv_off, state.conv_off);
+        @memcpy(cache.h, state.h);
+        cache.force_block = state.force_block;
+        cache.mtp_primed = state.mtp_primed;
+        // The PLE hashes each token with those before it.
+        if (self.q4) |*st| if (st.ple) |*p| @memcpy(p.tokens[0..own.len], own);
+        cache.valid = true;
+    }
+
+    /// Keep the checkpointed prompt: another is about to take the cache. One
+    /// without a checkpoint, or without memory for its state, is forgotten.
+    fn setAsidePrompt(self: *ForwardCuda) void {
+        self.own_rows = 0;
+        const cache = if (self.prompt_cache) |*c| c else return;
+        const valid = cache.valid;
+        cache.valid = false;
+        const store = if (self.prompts) |*s| s else return;
+        const device = PromptDevice{ .fwd = self };
+        if (!valid or !self.wholeBlocks(cache.tokens.len)) return store.forgetCurrent(device);
+        const state = self.savePromptState(cache) catch |err| {
+            log.debug("Prompt cache: no copy of a {d}-token prompt's state ({s})", .{ cache.tokens.len, @errorName(err) });
+            return store.forgetCurrent(device);
+        };
+        const tokens = cache.tokens;
+        cache.tokens = &.{};
+        store.setAside(device, tokens, state) catch |err|
+            log.debug("Prompt cache: a prompt was not kept ({s})", .{@errorName(err)});
+    }
+
+    /// Keep the beginning just checkpointed for other prompts that start with it.
+    fn sharePrompt(self: *ForwardCuda) !void {
+        const store = if (self.prompts) |*s| s else return;
+        const cache = &self.prompt_cache.?;
+        if (!cache.valid or !self.wholeBlocks(cache.tokens.len)) return;
+        const state = self.savePromptState(cache) catch return self.checkExecution();
+        store.addShared(.{ .fwd = self }, cache.tokens, state) catch return self.checkExecution();
+        log.info("Prompt cache: kept the {d} tokens this prompt begins with, as another did", .{cache.tokens.len});
+    }
+
+    /// Whether `n` tokens end with a whole QSA block. The raw keys of a part
+    /// of one are not kept.
+    fn wholeBlocks(self: *const ForwardCuda, n: usize) bool {
+        const st = if (self.q4) |*st| st else return true;
+        return if (st.qsa) |*qsa| n % qsa.kpool == 0 else true;
+    }
+
+    fn savePromptState(self: *ForwardCuda, cache: *const PromptCache) !PromptState {
+        const a = self.allocator;
+        var bytes: usize = 0;
+        for (cache.deviceBuffers()) |group| for (group) |*b| {
+            bytes += b.size;
+        };
+        var memory = PromptDevice.alloc(.{ .fwd = self }, bytes) orelse return error.OutOfMemory;
+        errdefer buffer.freeBuffer(&memory);
+        try self.movePromptState(cache, &memory, true);
+        const conv_off = try a.dupe(u32, cache.conv_off);
+        errdefer a.free(conv_off);
+        return .{ .memory = memory, .conv_off = conv_off, .h = try a.dupe(f32, cache.h), .force_block = cache.force_block, .mtp_primed = cache.mtp_primed };
     }
 
     /// The prompt checkpoint prefill captures and restores: the one sequence's,
@@ -5891,6 +6200,15 @@ pub const ForwardCuda = struct {
         const m = if (self.mtp) |*m| m else return false;
         if (!m.primed or self.force_block_ssm or self.dflash != null) return false;
         return self.q4 == null or m.q4 != null;
+    }
+
+    /// capturePromptPrefix, going on without a checkpoint unless the device failed.
+    fn checkpointPrompt(self: *ForwardCuda, tokens: []const u32) !void {
+        self.capturePromptPrefix(tokens) catch |err| {
+            if (self.promptCacheSlot().*) |*cache| cache.valid = false;
+            try self.checkExecution();
+            log.warn("Prompt checkpoint unavailable ({s}); continuing without reuse", .{@errorName(err)});
+        };
     }
 
     fn capturePromptPrefix(self: *ForwardCuda, tokens: []const u32) !void {
@@ -9408,15 +9726,20 @@ pub const ForwardCuda = struct {
 
     /// Make sure a prompt of `tokens` tokens and the start of its reply have
     /// K/V memory. The rows past them keep theirs until prefillBatched knows
-    /// that no checkpoint needs them.
+    /// that no checkpoint needs them. This writes no row, so prompts set aside
+    /// keep all of theirs on the device: claimRows copies them once a prompt is
+    /// about to overwrite them.
     pub fn holdPrompt(self: *ForwardCuda, tokens: usize) !void {
-        try self.holdRows(self.promptRows(tokens));
+        const p = if (self.paged) |*p| p else return;
+        const end = self.promptRows(tokens);
+        if (end > p.rows) try self.setRows(end);
     }
 
-    /// Make sure positions [0, end) have K/V memory.
+    /// Make sure positions [0, end) have K/V memory for the current sequence
+    /// to write.
     fn holdRows(self: *ForwardCuda, end: u32) !void {
-        const p = if (self.paged) |*p| p else return;
-        if (end > p.rows) try self.setRows(end);
+        if (self.paged) |*p| if (end > p.rows) try self.setRows(end);
+        self.claimRows(end);
     }
 
     /// Give positions [0, end), rounded up to a step, K/V memory and no others:
@@ -9428,12 +9751,20 @@ pub const ForwardCuda = struct {
     fn setRows(self: *ForwardCuda, end: u32) !void {
         if (comptime !is_rocm or is_level_zero) return;
         const p = if (self.paged) |*p| p else return;
-        const rows = p.atLeast(end);
-        if (rows == p.rows) return;
+        var rows = p.atLeast(end);
         const had = p.rows;
+        // Prompts set aside have rows past the new end. Those in system memory
+        // may as well stay; those that keep experts off the card move there.
+        if (rows < had) if (self.prompts) |*store| {
+            if (self.expert_slots == null) rows = @max(rows, p.atLeast(store.deviceRows())) else store.protect(.{ .fwd = self }, rows, had);
+        };
+        if (rows == had) return;
         const mib = 1024 * 1024;
         const host_bytes = p.hostBytes(rows) -| p.hostBytes(had);
-        if (host_bytes > 0) if (hostMemAvailable()) |available| if (host_bytes +| native_memory_estimate.qwen4_split_host_reserve_bytes > available) {
+        if (host_bytes > 0) while (hostMemAvailable()) |available| {
+            if (host_bytes +| native_memory_estimate.qwen4_split_host_reserve_bytes <= available) break;
+            // Prompts set aside give way to the conversation that grows.
+            if (self.prompts) |*store| if (store.shrink(.{ .fwd = self })) continue;
             log.err("Qwen4: the K/V of {d} tokens needs {d} MiB more of system memory, which has {d} MiB available ({d} MiB of it stay free)", .{ rows, host_bytes / mib, available / mib, native_memory_estimate.qwen4_split_host_reserve_bytes / mib });
             return error.KvCacheDoesNotFit;
         };
@@ -10808,10 +11139,7 @@ pub const ForwardCuda = struct {
                 if (pos < cache.tokens.len) cache.valid = false;
             };
         } else if (self.prompt_cache) |*cache| {
-            for (positions) |pos| if (pos < cache.tokens.len) {
-                cache.valid = false;
-                break;
-            };
+            for (positions) |pos| if (cache.valid and pos < cache.tokens.len) self.setAsidePrompt();
         }
         if (self.q4 != null) {
             // One slot is the ordinary decode state. Several decode one row

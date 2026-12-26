@@ -95,14 +95,59 @@ At a fixed prefill-chunk boundary (every 2,048 tokens for Qwen4), ZINC saves
 the recurrent state, convolution history/offsets, and NextN boundary state;
 for Qwen4 also its PLE convolution history and MTP head residual. The
 attention KV prefix stays in place. A later request must have the exact
-same token prefix and execution mode to restore that checkpoint. Changed or
-shortened prefixes invalidate it; a failed prefill also invalidates it.
+same token prefix and execution mode to restore that checkpoint. A failed
+prefill invalidates it.
 This keeps chunk boundaries and floating-point operation order unchanged.
 
 The checkpoint consumes an additional recurrent-state allocation in VRAM.
-It is not a disk cache and does not support multiple slots. The API still
-reports the complete prompt length in usage; `/stats` and the prefill timing
-log count only tokens actually computed.
+It is not a disk cache. With `--parallel N`, each Qwen4 slot has its own. The
+API still reports the complete prompt length in usage; `/stats` and the prefill
+timing log count only tokens actually computed.
+
+### Conversations that take turns
+
+The KV cache holds one conversation. A request that does not continue it, such
+as a chat title, a subagent's task or a second chat, used to cost it its rows,
+and its next turn read the whole history again. A one-slot Qwen4 server on ROCm
+now sets such a conversation aside:
+
+- **Its rows stay in VRAM.** Only those the next request writes over are copied
+  to system memory first, 13,376 bytes a token with the Q8 cache. The
+  checkpoint's state, about 66 MB, is copied as well.
+- **Its next turn copies them back** and goes on from the checkpoint, with the
+  reply it would get had nothing come between.
+- **Prompts that begin alike share the copies.** When a prompt parts from an
+  earlier one, the server also keeps a checkpoint at the last 2,048-token
+  boundary they share. The next prompt with that beginning, such as another
+  subagent's with the same instructions, starts from there.
+- **A client that hangs up** while its prompt is read frees the server at the
+  next 2,048-token boundary. What was read is kept for its next try.
+
+`ZINC_PROMPT_CACHE_MB` sets how much system memory this may take. The default is
+enough for two whole contexts, 10,368 at 393,216 tokens, and never less than
+8192, but at most a quarter of what is available when the server starts; `0`
+keeps only the last conversation. The conversations used longest ago go first,
+and 4 GiB always stay free for the rest of the system. Lines that start with
+`Prompt cache:` in the server log show what was copied, and how long it took.
+
+Time to the first token on an R9700 at the default 393,216-token context, with
+drafting on (2026-12-26). Every reply was the one the same conversation got on a
+server that read each prompt in full:
+
+| Request                                  | What came between                      | Reading it all |    Now |
+| ---------------------------------------- | -------------------------------------- | -------------: | -----: |
+| A second turn of 94,862 tokens           | a title request of 35 tokens           |          9.5 s | 0.11 s |
+| A third turn of 95,043 tokens            | another conversation of 90,912 tokens  |          9.5 s | 0.23 s |
+| A third turn of 371,621 tokens           | another conversation of 94,678 tokens  |         39.3 s | 0.21 s |
+| A subagent's 19,840 tokens               | two that begin with the same 16,384    |          1.9 s | 0.35 s |
+| 371,256 tokens again after a client left | a title request; 198,656 had been read |         39.3 s | 19.1 s |
+
+With `-c 1048576`, two conversations of 660,367 and 371,440 tokens took turns the
+same way: their next turns started after 0.62 and 0.31 seconds, against 76.7 and
+39.7 when they are read in full. The default budget holds both on that machine,
+which has 91 GiB of memory.
+
+### Measurements of the checkpoint
 
 On the R9700, six-request sequences with reuse off and on produced identical
 greedy response hashes and token usage for both Qwen 3.5 9B and Qwen 3.8 27B

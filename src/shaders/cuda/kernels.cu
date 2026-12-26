@@ -28075,7 +28075,7 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_attn_front_kv_q8(
     "  .endr\n" \
     ".Lzqa_full\\@_%=:\n" \
     "  s_movrels_b32 s85, s56\n" \
-    "  .if %[far]\n" /* the block's device slot is the upper half of its entry's second word, 0 for none */ \
+    "  .if %[far]\n" /* the block's device slot is the upper half of its entry's second word, 0 for none: the shift sets SCC */ \
     "    s_movrels_b32 s82, s57\n" \
     "    s_lshr_b32 s82, s82, 16\n" \
     "    s_cselect_b64 s[78:79], %[fk], %[k]\n" \
