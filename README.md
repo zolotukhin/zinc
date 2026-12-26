@@ -195,8 +195,9 @@ cache in 8-bit (Q8) blocks past 131,072 tokens. The model itself allows
 Builds from `main` after 0.5.1 also take `-c 1048576`, the model's whole window.
 The cache of the first 262,144 tokens stays on the card, and longer
 conversations keep the rest in system memory, up to 9.3 GiB of it. A
-1,015,125-token prompt took 128.8 s to read, and all three codes planted in it
-were recalled
+1,015,125-token prompt took 129 s to read, and all three codes planted in it
+were recalled. Replies after prompts of 34,000 to 1,015,125 tokens ran at 211 to
+266 tok/s with MTP drafting and at 148 to 121 tok/s without
 ([details](docs/ROCM_NATIVE_CONTEXT.md#past-what-the-card-holds)).
 
 Time to read a prompt, measured on 2026-12-18 with the code 0.5.1 ships:

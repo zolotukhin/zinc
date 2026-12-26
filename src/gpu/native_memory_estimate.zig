@@ -626,9 +626,8 @@ pub fn fitQwen4Context(config: ModelConfig, ceiling: u32, kv_raw: ?[]const u8, f
 /// Most context tokens whose K/V a split Qwen4 cache keeps in device memory.
 /// More would fit a 32 GB card, but a 1,048,576-token server then has room for
 /// 2,235 MiB of the F16 copies its prompts use, and with this many for all of
-/// them. At `-c 393216` on the R9700, against the whole cache on the card, a
-/// split here read prompts of up to 233,567 tokens about 1% faster and one of
-/// 383,201 about 1% slower, and decoded 5% slower after that one.
+/// them. On the R9700 it read 863,706 tokens in 104.8 s with 393,216 on the
+/// card and in 105.4 s with this many, and shorter prompts want the copies.
 pub const qwen4_split_device_tokens: u32 = 262144;
 
 /// A split cache's device part is a multiple of this: paged_rows.step.
