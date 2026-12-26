@@ -133,7 +133,12 @@ pub const Model = struct {
         }
         try requireLevelZeroArchitecture(config);
 
+        const repacks = packsGlimmer(config);
         var placement = modelPlacement(&gf, config, file_size, rocm_budget, true);
+        // A model that leaves its token table to the host fills the card so far
+        // that hipBLAS could not load its kernels beside a scratch reserve, and
+        // Qwen 3.8 27B's longer prompts failed. No launch of these needs scratch.
+        if (is_rocm) if (placement.host_embeddings) shim.rocm_open_small(ctx, @intFromBool(!repacks)) else if (!repacks) shim.rocm_open(ctx);
         var expert_pool: ?ExpertPool = null;
         errdefer if (expert_pool) |*pool| pool.deinit();
         if (comptime is_rocm) if (placement.expert_cache_bytes > 0) {
@@ -151,7 +156,7 @@ pub const Model = struct {
         errdefer if (arena) |*allocation| cuda_buffer.freeBuffer(allocation);
         if (config.architecture == .inkling2_loop or placement.host_embeddings) {
             const resident_bytes = try residentWeightBytes(gf.tensors.items, placement, true) - placement.expert_cache_bytes;
-            if (placement.host_embeddings) {
+            if (placement.host_embeddings and !repacks) {
                 const free_bytes = shim.cuda_free_memory(ctx);
                 if (resident_bytes > free_bytes) {
                     log.err("ROCm weights need {d} MiB of VRAM, but only {d} MiB is free. Free GPU memory and retry.", .{
@@ -161,7 +166,7 @@ pub const Model = struct {
                     return error.ModelDoesNotFit;
                 }
             }
-            arena = try cuda_buffer.createBuffer(ctx, @intCast(resident_bytes));
+            if (!repacks) arena = try cuda_buffer.createBuffer(ctx, @intCast(resident_bytes));
         }
 
         // Pre-size the tensor list so its backing buffer never reallocates while
@@ -197,7 +202,7 @@ pub const Model = struct {
             const fitq_replaced = fitq_path != null and routedExpertLayer(info.name, config.n_layers) != null;
             const host_embedding = placement.inputEmbeddingOnHost(info.name) or tensorStaysOnHost(info.name) or fitq_replaced;
             const source = mmap_data.ptr + src_off;
-            const buf: cuda_buffer.CudaBuffer = if (fitq_replaced)
+            const buf: cuda_buffer.CudaBuffer = if (fitq_replaced or (repacks and info.type_ == .q4_k))
                 .{ .handle = null, .size = 0 }
             else if (host_embedding) blk: {
                 log.info("Keeping {s} in the GGUF mapping ({d} MiB)", .{ info.name, sz / (1024 * 1024) });
@@ -226,7 +231,7 @@ pub const Model = struct {
             // info.name is owned by the GGUF file (alive for the model lifetime),
             // so it is safe to use directly as the map key.
             tensor_map.putAssumeCapacity(slot.info.name, slot);
-            if (!host_embedding and !expertOnHost(info.name, placement) and !placement.tableOnHost(info.name)) {
+            if (buf.handle != null and !expertOnHost(info.name, placement) and !placement.tableOnHost(info.name)) {
                 uploaded_bytes += sz;
                 uploaded_count += 1;
             }
@@ -274,10 +279,10 @@ pub const Model = struct {
         // does not fit this model, MTP stays off.
         var sidecar_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         // ZINC_DFLASH and `dflash.gguf` do the same for a block drafter, which
-        // cannot draft while experts or the token table are in host memory:
-        // there an installed one is left alone.
+        // cannot draft while experts or the token table are in host memory,
+        // except on the packed Glimmer engine: there an installed one is left alone.
         const drafter_env: ?[]const u8 = host_io.getenv("ZINC_DFLASH") orelse
-            (if (placement.host_expert_start != null or expert_pool != null or placement.host_embeddings) @as([]const u8, "off") else null);
+            (if (placement.host_expert_start != null or expert_pool != null or (placement.host_embeddings and !repacks)) @as([]const u8, "off") else null);
         const drafts = config.architecture == .qwen4 or config.architecture == .muse_glimmer;
         if (is_rocm and drafts) if (companionPath(path, drafter_env, catalog.block_drafter_file_name, &sidecar_buf)) |drafter| {
             model.drafter_path = try allocator.dupe(u8, drafter);
@@ -385,10 +390,36 @@ pub const Model = struct {
     /// @param out Destination of `dims[0]` values.
     /// @returns `error.TensorNotMapped` when the file mapping is gone.
     pub fn dequantMappedRow(self: *const Model, t: *const LoadedTensor, row: u32, out: []f32) !void {
+        dequantRow(try self.mappedBytes(t), row, @intCast(t.info.dims[0]), t.info.type_, out);
+    }
+
+    /// Upload the matrices that `loadWithRocmBudget` has left to an engine that
+    /// repacks them (packsGlimmer), for one that does not.
+    pub fn uploadMatrices(self: *Model) !void {
+        var bytes: usize = 0;
+        for (self.tensors.items) |*t| if (self.leftOut(t)) {
+            bytes = std.mem.alignForward(usize, bytes, weight_alignment) + @as(usize, @intCast(t.info.sizeBytes()));
+        };
+        self.weight_arena = try cuda_buffer.createBuffer(self.ctx, bytes);
+        var at: usize = 0;
+        for (self.tensors.items) |*t| if (self.leftOut(t)) {
+            const data = try self.mappedBytes(t);
+            at = std.mem.alignForward(usize, at, weight_alignment);
+            t.gpu_buffer = try cuda_buffer.aliasBuffer(&self.weight_arena.?, at, data.len);
+            if (shim.cuda_copy_mmap(self.ctx, t.gpu_buffer.handle, data.ptr, data.len) == 0) return error.CudaMmapUploadFailed;
+            at += data.len;
+        };
+    }
+
+    fn leftOut(self: *const Model, t: *const LoadedTensor) bool {
+        return t.gpu_buffer.handle == null and t.info.type_ == .q4_k and !self.placement.inputEmbeddingOnHost(t.info.name);
+    }
+
+    /// A tensor's data in the GGUF mapping, or `error.TensorNotMapped`.
+    pub fn mappedBytes(self: *const Model, t: *const LoadedTensor) ![]const u8 {
         const data = self.mmap_data orelse return error.TensorNotMapped;
         const base: usize = @intCast(self.gguf_file.tensor_data_offset + t.info.offset);
-        const sz: usize = @intCast(t.info.sizeBytes());
-        dequantRow(data[base .. base + sz], row, @intCast(t.info.dims[0]), t.info.type_, out);
+        return data[base..][0..@intCast(t.info.sizeBytes())];
     }
 
     /// Some GGUF releases (ggml-org's Qwen4) ship the MTP (NextN) block as a
@@ -708,9 +739,16 @@ fn expertKind(name: []const u8) usize {
     unreachable; // routedExpertLayer matched one of them
 }
 
+/// Whether ZINC_GLIMMER_PACKED asks for the engine that repacks Muse Glimmer
+/// 1.5's matrices (forward_glimmer.zig). It takes them from the GGUF mapping,
+/// so the loader uploads none.
+pub fn packsGlimmer(config: ModelConfig) bool {
+    return is_rocm and config.architecture == .muse_glimmer and std.mem.eql(u8, host_io.getenv("ZINC_GLIMMER_PACKED") orelse "", "1");
+}
+
 /// Whether host memory can hold `bytes` for good and leave the rest of the
 /// model's file, and the system, room.
-fn hostMemoryFits(bytes: u64) bool {
+pub fn hostMemoryFits(bytes: u64) bool {
     return (host_memory.available() orelse return false) >= bytes + (8 << 30);
 }
 

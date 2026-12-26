@@ -12,6 +12,7 @@
 const std = @import("std");
 const host_io = @import("host_io");
 const loader = @import("../model/loader_cuda.zig");
+const GGMLType = @import("../model/gguf.zig").GGMLType;
 const pipeline = @import("../cuda/pipeline.zig");
 const buffer = @import("../cuda/buffer.zig");
 const command = @import("../cuda/command.zig");
@@ -21,6 +22,7 @@ const launch_chain = @import("launch_chain.zig");
 const tree = @import("draft_tree.zig");
 const LongCopies = @import("prompt_lookup.zig").LongCopies;
 const drafting = @import("glimmer_drafter.zig");
+const memory = @import("glimmer_memory.zig");
 const sampling = @import("candidate_sampler.zig");
 const HeldText = @import("held_text.zig").HeldText;
 const LogitAdjust = @import("kl_eval.zig").LogitAdjust;
@@ -39,7 +41,7 @@ const heads = 32;
 const kv_heads = 2;
 const head_dim = 128;
 const attn_width = heads * head_dim;
-const n_layers = 52;
+const n_layers = memory.n_layers;
 const max_rows = plan.max_rows;
 /// Rows of a pass whose next tokens are wanted.
 const max_heads = plan.max_tree;
@@ -51,6 +53,12 @@ pub const block_bytes = 8192;
 const partial_bytes = 8448;
 /// Tokens of a slot's context without `-c`, where the card has room for them.
 const default_context = 262144;
+/// Device memory that stays free at least, for what HIP and others take later.
+const headroom = 128 << 20;
+/// Layers whose matrices share an allocation, except for `down`, which can
+/// leave (glimmer_memory.zig). HIP gives out steps of 2 MiB: three layers fill
+/// them to 0.2 MiB, where a buffer for each matrix wastes 172 MiB in all.
+const layers_together = 3;
 pub const rope_base = 500000.0;
 /// Rows of a pass whose launches start early. With more, the launches are so
 /// long that the time between them no longer counts, and blocks that wait for
@@ -269,7 +277,8 @@ pub const ForwardGlimmer = struct {
     pipes: [@typeInfo(Kernel).@"enum".field_names.len]pipeline.CudaPipeline = @splat(.{ .handle = null, .max_threads = 0, .shared_mem = 0 }),
     launcher: Launcher = .{},
     layers: [n_layers]Layer,
-    embed: *const Buffer,
+    together: [std.math.divCeil(usize, n_layers, layers_together) catch unreachable]Buffer = @splat(none),
+    embed: Buffer = none,
     output_norm: *const Buffer,
     head: Buffer = none,
     head_panels: u32,
@@ -278,6 +287,15 @@ pub const ForwardGlimmer = struct {
     sliding: Buffer = none,
     global: Buffer = none,
     context_blocks: u32,
+    /// Where the caches and the weights do not all fit (glimmer_memory.zig):
+    /// what gives `global` its memory, how much there is of it while every
+    /// layer's `down` is on the device, and what sends those away. At least
+    /// `least_away` are (ZINC_GLIMMER_AWAY, to try it out on any card).
+    pages: ?memory.Pages = null,
+    cache_room: i64 = 0,
+    others: i64 = std.math.maxInt(i64),
+    matrices: memory.Matrices,
+    least_away: u32,
     /// Keys and values of a tree's rows, [layer][row][K/V head], and the
     /// blocks they make with what the caches hold, [row][K/V head][2].
     records: Buffer = none,
@@ -364,24 +382,18 @@ pub const ForwardGlimmer = struct {
     row: []f32 = &.{},
     listed: []sampling.Candidate = &.{},
 
-    /// Whether ZINC_GLIMMER_PACKED asks for this engine.
-    pub fn wanted() bool {
-        return std.mem.eql(u8, host_io.getenv("ZINC_GLIMMER_PACKED") orelse "", "1");
-    }
-
-    /// Take over `model`'s matrices: each is repacked and its original freed.
-    /// error.UnsupportedGlimmer means this engine cannot run the file, and
-    /// leaves `model` as it was.
+    /// Of `model`, whose matrices are still in the GGUF mapping (loader.packsGlimmer).
+    /// error.UnsupportedGlimmer means this engine cannot run the file.
     /// @param context Tokens of each slot; null takes `default_context`, or what fits.
-    pub fn init(allocator: std.mem.Allocator, model: *loader.Model, context: ?u32, slots: u32) !*ForwardGlimmer {
+    pub fn init(allocator: std.mem.Allocator, model: *const loader.Model, context: ?u32, slots: u32) !*ForwardGlimmer {
         const c = model.config;
         if (c.architecture != .muse_glimmer or c.hidden_dim != width or c.intermediate_dim != inner or c.n_layers != n_layers or
-            c.n_heads != heads or c.head_dim != head_dim or c.sliding_window_size != plan.window or model.placement.host_embeddings)
+            c.n_heads != heads or c.head_dim != head_dim or c.sliding_window_size != plan.window)
             return error.UnsupportedGlimmer;
         if ((context orelse 1) == 0 or slots == 0 or slots > plan.max_tree) return error.InvalidContext;
 
-        const embed = &(try matrix(model, "token_embd.weight", c.vocab_size, width)).gpu_buffer;
-        const output_norm = &(try tensor(model, "output_norm.weight", .f32, &.{width})).gpu_buffer;
+        const table = try matrix(model, "token_embd.weight", c.vocab_size, width);
+        const output_norm = try vector(model, "output_norm.weight", width);
 
         const self = try allocator.create(ForwardGlimmer);
         errdefer allocator.destroy(self);
@@ -401,7 +413,6 @@ pub const ForwardGlimmer = struct {
             .slots = slots,
             .eps = c.rms_norm_eps,
             .layers = undefined,
-            .embed = embed,
             .output_norm = output_norm,
             .head_panels = std.mem.alignForward(u32, std.math.divCeil(u32, c.vocab_size, panel_rows) catch unreachable, group_panels),
             .context_blocks = 0,
@@ -412,33 +423,46 @@ pub const ForwardGlimmer = struct {
             .copies = copies,
             .reuse = !std.mem.eql(u8, host_io.getenv("ZINC_PROMPT_CACHE") orelse "", "0"),
             .looks_up = !std.mem.eql(u8, host_io.getenv("ZINC_MTP_LOOKUP") orelse "", "0"),
+            .matrices = .{ .ctx = model.ctx, .home = undefined, .bytes = 0 },
+            .least_away = leastAway(),
         };
-        errdefer self.releaseBuffers();
-        for (&self.layers, 0..) |*layer, i| {
-            const l: u32 = @intCast(i);
+        for (&self.layers, &self.matrices.home, 0..) |*layer, *home, i| {
+            home.* = &layer.down;
             layer.* = .{
-                .attn_norm = &(try layerTensor(model, l, "attn_norm.weight", width)).gpu_buffer,
-                .after_attn = &(try layerTensor(model, l, "post_attention_norm.weight", width)).gpu_buffer,
-                .ffn_norm = &(try layerTensor(model, l, "ffn_norm.weight", width)).gpu_buffer,
-                .after_ffn = &(try layerTensor(model, l, "post_ffw_norm.weight", width)).gpu_buffer,
-                .q_norm = &(try layerTensor(model, l, "attn_q_norm.weight", head_dim)).gpu_buffer,
-                .k_norm = &(try layerTensor(model, l, "attn_k_norm.weight", head_dim)).gpu_buffer,
+                .attn_norm = try layerVector(model, i, "attn_norm.weight", width),
+                .after_attn = try layerVector(model, i, "post_attention_norm.weight", width),
+                .ffn_norm = try layerVector(model, i, "ffn_norm.weight", width),
+                .after_ffn = try layerVector(model, i, "post_ffw_norm.weight", width),
+                .q_norm = try layerVector(model, i, "attn_q_norm.weight", head_dim),
+                .k_norm = try layerVector(model, i, "attn_k_norm.weight", head_dim),
             };
         }
+        errdefer self.releaseBuffers();
+        // A pass reads only its tokens' rows, 3.7 KB each.
+        const small_card = model.placement.host_embeddings;
+        self.embed = try (if (small_card) buffer.uploadHostWeights(self.ctx, table.ptr, table.len) else buffer.uploadMmap(self.ctx, table.ptr, table.len));
         for (@typeInfo(Kernel).@"enum".field_names, &self.pipes) |name, *pipe|
             pipe.* = try pipeline.createModulePipeline(self.ctx, kernel_module, source, name);
         self.launcher = try Launcher.init(self.ctx);
         self.results = try buffer.createBuffer(self.ctx, @sizeOf(Results));
         self.lists = try buffer.aliasBuffer(&self.results, @offsetOf(Results, "lists"), @sizeOf(@FieldType(Results, "lists")));
-        try self.checkWeights(model);
-        try self.repackWeights(model);
+        try self.packWeights(model);
         try self.allocateState();
         try self.makeRotations(c.context_length);
-        self.loadDrafter() catch |err| log.warn("Block drafter not loaded ({s}): replies come a token at a time", .{@errorName(err)});
+        self.loadDrafter(small_card) catch |err| log.warn("Block drafter not loaded ({s}): replies come a token at a time", .{@errorName(err)});
         // The caches take what everything else has left.
         try self.fitContext(context, c.context_length);
         try self.allocateCaches();
+        try self.matrices.set(self.awayWith(0) orelse return error.ContextDoesNotFit);
         log.info("Muse Glimmer 1.5, packed 4-bit weights: {d} slot(s) of {d} tokens, {d} rows a pass", .{ slots, self.max_ctx, max_rows });
+        if (self.pages != null) {
+            const beside = memory.Pages.mostTokens(@intCast(@max(0, self.cache_room)), 1, slots * self.max_ctx);
+            if (beside > 0)
+                log.info("Up to {d} tokens of text fit beside all weights. With more in the slots, passes bring part of the weights from host memory: more of them, the more text there is", .{beside})
+            else
+                log.info("Not all weights fit this card. Passes bring the others from host memory: more of them, the more text there is", .{});
+            if (self.others > 256 << 20) log.warn("Other programs hold {d} MiB of this card. Without them, more weights would fit", .{@divTrunc(self.others, 1 << 20)});
+        }
         return self;
     }
 
@@ -454,14 +478,16 @@ pub const ForwardGlimmer = struct {
     }
 
     fn releaseBuffers(self: *ForwardGlimmer) void {
+        self.matrices.deinit();
         if (self.drafter) |*d| d.deinit();
         for (&self.layers) |*layer| for ([_]*Buffer{ &layer.front, &layer.out, &layer.gate_up, &layer.down, &layer.cache, &layer.record }) |b| buffer.freeBuffer(b);
+        for (&self.together) |*b| buffer.freeBuffer(b);
         for ([_]*Input{ &self.x, &self.x_out, &self.x_down }) |input| input.deinit();
         for (&self.logit_rows) |*b| buffer.freeBuffer(b);
         for ([_]*Buffer{
             &self.lists,    &self.head,     &self.sliding,  &self.global,   &self.records, &self.tails,   &self.hidden,          &self.delta, &self.act,
             &self.act_done, &self.queries,  &self.gates,    &self.partials, &self.best,    &self.results, &self.logits,          &self.fine,  &self.coarse,
-            &self.ids,      &self.row_plan, &self.spans[0], &self.spans[1], &self.kept,    &self.fresh,   &self.launcher.counts,
+            &self.ids,      &self.row_plan, &self.spans[0], &self.spans[1], &self.kept,    &self.fresh,   &self.launcher.counts, &self.embed,
         }) |b| buffer.freeBuffer(b);
         for (&self.pipes) |*pipe| pipeline.freePipeline(pipe);
         for (self.copies) |copy| if (copy) |bytes| buffer.freeHost(bytes);
@@ -471,24 +497,29 @@ pub const ForwardGlimmer = struct {
 
     // ---- weights ------------------------------------------------------------
 
-    fn tensor(model: *loader.Model, name: []const u8, kind: @import("../model/gguf.zig").GGMLType, dims: []const u64) !*loader.LoadedTensor {
+    fn tensor(model: *const loader.Model, name: []const u8, kind: GGMLType, dims: []const u64) !*const loader.LoadedTensor {
         const t = model.tensor_map.get(name) orelse return error.UnsupportedGlimmer;
-        if (t.info.type_ != kind or t.gpu_buffer.handle == null) return error.UnsupportedGlimmer;
+        if (t.info.type_ != kind) return error.UnsupportedGlimmer;
         for (t.info.dims, 0..) |have, i| if (have != if (i < dims.len) dims[i] else 1) return error.UnsupportedGlimmer;
         return t;
     }
 
-    fn matrix(model: *loader.Model, name: []const u8, rows: u64, columns: u64) !*loader.LoadedTensor {
-        return tensor(model, name, .q4_k, &.{ columns, rows });
+    /// A 4-bit matrix, which the loader leaves in the GGUF mapping.
+    fn matrix(model: *const loader.Model, name: []const u8, rows: u64, columns: u64) ![]const u8 {
+        return model.mappedBytes(try tensor(model, name, .q4_k, &.{ columns, rows }));
     }
 
-    fn layerName(buf: []u8, layer: u32, suffix: []const u8) []const u8 {
+    fn vector(model: *const loader.Model, name: []const u8, columns: u64) !*const Buffer {
+        return &(try tensor(model, name, .f32, &.{columns})).gpu_buffer;
+    }
+
+    fn layerName(buf: []u8, layer: usize, suffix: []const u8) []const u8 {
         return std.fmt.bufPrint(buf, "blk.{d}.{s}", .{ layer, suffix }) catch unreachable;
     }
 
-    fn layerTensor(model: *loader.Model, layer: u32, suffix: []const u8, columns: u64) !*loader.LoadedTensor {
+    fn layerVector(model: *const loader.Model, layer: usize, suffix: []const u8, columns: u64) !*const Buffer {
         var buf: [64]u8 = undefined;
-        return tensor(model, layerName(&buf, layer, suffix), .f32, &.{columns});
+        return vector(model, layerName(&buf, layer, suffix), columns);
     }
 
     const Part = struct { suffix: []const u8, rows: u32, columns: u32 };
@@ -503,65 +534,69 @@ pub const ForwardGlimmer = struct {
         .{ .suffix = "ffn_down.weight", .rows = width, .columns = inner },
     };
 
-    fn layerPart(model: *loader.Model, layer: u32, part: Part) !*loader.LoadedTensor {
-        var buf: [64]u8 = undefined;
-        return matrix(model, layerName(&buf, layer, part.suffix), part.rows, part.columns);
-    }
-
-    /// A panel has room for one scale and one offset for 256 values.
-    fn checkWeights(self: *ForwardGlimmer, model: *loader.Model) !void {
-        buffer.upload(self.ctx, &self.results, std.mem.asBytes(&@as(u32, 0)));
-        var cmd = try command.beginCommand(self.ctx);
-        for (0..n_layers) |l| for (layer_parts) |part|
-            self.check(&cmd, try layerPart(model, @intCast(l), part), part.rows, part.columns);
-        self.check(&cmd, try matrix(model, "output.weight", self.d.vocab, width), self.d.vocab, width);
-        try finishCommand(&cmd);
+    /// Repack the matrices, a layer at a time, so that the device never holds much
+    /// more than in the end.
+    fn packWeights(self: *ForwardGlimmer, model: *const loader.Model) !void {
+        const ctx = self.ctx;
+        const head = try matrix(model, "output.weight", self.d.vocab, width);
+        var data: [n_layers][layer_parts.len][]const u8 = undefined;
+        for (&data, 0..) |*of, l| for (of, layer_parts) |*bytes, part| {
+            var buf: [64]u8 = undefined;
+            bytes.* = try matrix(model, layerName(&buf, l, part.suffix), part.rows, part.columns);
+        };
+        // A panel has room for one scale and one offset for 256 values: `results` counts those with more.
+        buffer.upload(ctx, &self.results, std.mem.asBytes(&@as(u32, 0)));
+        {
+            var from = try buffer.uploadMmap(ctx, head.ptr, head.len);
+            defer buffer.freeBuffer(&from);
+            self.head = try panels(ctx, self.head_panels * panel_rows, width);
+            var cmd = try command.beginCommand(ctx);
+            self.check(&cmd, &from, self.d.vocab, width);
+            self.clear(&cmd, &self.head);
+            self.repack(&cmd, &from, &from, &self.head, self.d.vocab, width, 0, false);
+            try finishCommand(&cmd);
+        }
+        var from: [layer_parts.len]Buffer = @splat(none);
+        defer for (&from) |*b| buffer.freeBuffer(b);
+        for (&from, data[0]) |*b, bytes| b.* = try buffer.createBuffer(ctx, bytes.len);
+        for (&self.layers, &data, 0..) |*layer, *of, l| {
+            const sizes = [_]usize{ panelBytes(2 * attn_width + 2 * kv_heads * head_dim, width), panelBytes(width, attn_width), panelBytes(2 * inner, width) };
+            const each = sizes[0] + sizes[1] + sizes[2];
+            const share = &self.together[l / layers_together];
+            var at = l % layers_together * each;
+            if (at == 0) share.* = try buffer.createBuffer(ctx, @min(layers_together, n_layers - l) * each);
+            for ([_]*Buffer{ &layer.front, &layer.out, &layer.gate_up }, sizes) |b, size| {
+                b.* = try buffer.aliasBuffer(share, at, size);
+                at += size;
+            }
+            layer.down = try panels(ctx, width, inner);
+            var cmd = try command.beginCommand(ctx);
+            for (&from, of, layer_parts) |*b, bytes, part| {
+                if (shim.cuda_copy_mmap(ctx, b.handle, bytes.ptr, bytes.len) == 0) return error.CudaMmapUploadFailed;
+                self.check(&cmd, b, part.rows, part.columns);
+            }
+            var panel: u32 = 0;
+            for (from[0..4], layer_parts[0..4]) |*b, part| {
+                self.repack(&cmd, b, b, &layer.front, part.rows, width, panel, false);
+                panel += part.rows / panel_rows;
+            }
+            self.repack(&cmd, &from[4], &from[4], &layer.out, width, attn_width, 0, false);
+            self.repack(&cmd, &from[5], &from[6], &layer.gate_up, 2 * inner, width, 0, true);
+            self.repack(&cmd, &from[7], &from[7], &layer.down, width, inner, 0, false);
+            try finishCommand(&cmd);
+        }
+        self.matrices.bytes = self.layers[0].down.size;
         var bad: u32 = 0;
-        buffer.download(self.ctx, &self.results, std.mem.asBytes(&bad));
+        buffer.download(ctx, &self.results, std.mem.asBytes(&bad));
         if (bad != 0) {
             log.info("{d} superblocks have more than one scale: not a file for the packed engine", .{bad});
             return error.UnsupportedGlimmer;
         }
     }
 
-    fn check(self: *ForwardGlimmer, cmd: *command.CudaCommand, t: *const loader.LoadedTensor, rows: u32, columns: u32) void {
+    fn check(self: *ForwardGlimmer, cmd: *command.CudaCommand, b: *const Buffer, rows: u32, columns: u32) void {
         const superblocks = rows * (columns / 256);
-        self.launchAlone(cmd, .glimmer_check, .{ groupsOf(superblocks, 4096), 1, 1 }, 256, &.{ &t.gpu_buffer, &self.results }, CheckPush{ .superblocks = superblocks });
-    }
-
-    fn repackWeights(self: *ForwardGlimmer, model: *loader.Model) !void {
-        for (&self.layers, 0..) |*layer, i| {
-            const l: u32 = @intCast(i);
-            var parts: [layer_parts.len]*loader.LoadedTensor = undefined;
-            for (&parts, layer_parts) |*t, part| t.* = try layerPart(model, l, part);
-            layer.front = try panels(self.ctx, 2 * attn_width + 2 * kv_heads * head_dim, width);
-            layer.out = try panels(self.ctx, width, attn_width);
-            layer.gate_up = try panels(self.ctx, 2 * inner, width);
-            layer.down = try panels(self.ctx, width, inner);
-            var cmd = try command.beginCommand(self.ctx);
-            var at: u32 = 0;
-            for (parts[0..4], layer_parts[0..4]) |t, part| {
-                self.repack(&cmd, &t.gpu_buffer, &t.gpu_buffer, &layer.front, part.rows, width, at, false);
-                at += part.rows / panel_rows;
-            }
-            self.repack(&cmd, &parts[4].gpu_buffer, &parts[4].gpu_buffer, &layer.out, width, attn_width, 0, false);
-            self.repack(&cmd, &parts[5].gpu_buffer, &parts[6].gpu_buffer, &layer.gate_up, 2 * inner, width, 0, true);
-            self.repack(&cmd, &parts[7].gpu_buffer, &parts[7].gpu_buffer, &layer.down, width, inner, 0, false);
-            try finishCommand(&cmd);
-            for (parts) |t| drop(t);
-        }
-        const t = try matrix(model, "output.weight", self.d.vocab, width);
-        self.head = try panels(self.ctx, self.head_panels * panel_rows, width);
-        var cmd = try command.beginCommand(self.ctx);
-        self.clear(&cmd, &self.head);
-        self.repack(&cmd, &t.gpu_buffer, &t.gpu_buffer, &self.head, self.d.vocab, width, 0, false);
-        try finishCommand(&cmd);
-        drop(t);
-    }
-
-    fn drop(t: *loader.LoadedTensor) void {
-        buffer.freeBuffer(&t.gpu_buffer);
-        t.gpu_buffer = none;
+        self.launchAlone(cmd, .glimmer_check, .{ groupsOf(superblocks, 4096), 1, 1 }, 256, &.{ b, &self.results }, CheckPush{ .superblocks = superblocks });
     }
 
     fn repack(self: *ForwardGlimmer, cmd: *command.CudaCommand, a: *const Buffer, b: *const Buffer, to: *const Buffer, rows: u32, columns: u32, first_panel: u32, split: bool) void {
@@ -580,25 +615,96 @@ pub const ForwardGlimmer = struct {
     // ---- state --------------------------------------------------------------
 
     /// Take `asked` tokens a slot, or as many as fit up to `default_context`.
+    /// Where that is too much beside the weights, the global layers' caches get
+    /// their memory as the texts grow, and matrices make room for them.
     fn fitContext(self: *ForwardGlimmer, asked: ?u32, trained: u32) !void {
-        const free = shim.cuda_free_memory(self.ctx);
+        const free = self.freeMemory();
         const slot = plan.SlotMemory{ .fixed = sliding_layers * ring_bytes, .per_block = n_layers / 4 * kv_heads * block_bytes };
         const mib = 1024 * 1024;
-        if (asked) |tokens| {
-            const most = slot.mostTokens(free -| 256 * mib, self.slots, trained);
-            if (tokens > most) {
-                log.err("-c {d} does not fit: the {d} MiB beside the weights hold {d} tokens for each of {d} slot(s); pass -c {d} or less, or a smaller --parallel", .{ tokens, free / mib, most, self.slots, most });
-                return error.ContextDoesNotFit;
-            }
-            self.max_ctx = tokens;
-        } else {
-            self.max_ctx = slot.mostTokens(free -| 1024 * mib, self.slots, @min(trained, default_context));
-            if (self.max_ctx == 0) {
-                log.err("The {d} MiB beside the weights are too few for {d} slot(s); pass a smaller --parallel", .{ free / mib, self.slots });
-                return error.ContextDoesNotFit;
-            }
+        const want = asked orelse @min(trained, default_context);
+        const spare: u64 = if (asked == null) 1024 * mib else 256 * mib;
+        if (self.matrices.away == 0 and self.least_away == 0 and want <= slot.mostTokens(shim.cuda_free_memory(self.ctx) -| spare, self.slots, trained)) {
+            self.max_ctx = want;
+            self.context_blocks = plan.SlotMemory.blocksOf(want);
+            return;
         }
-        self.context_blocks = plan.SlotMemory.blocksOf(self.max_ctx);
+        self.cache_room = free - @as(i64, @intCast(self.slots * slot.fixed));
+        const leave: i64 = if (loader.hostMemoryFits(n_layers * self.matrices.bytes)) @intCast(self.matrices.mostFreed()) else 0;
+        const most = memory.Pages.mostTokens(@intCast(@max(0, self.cache_room + leave)), self.slots, trained);
+        if (most == 0) {
+            log.err("The {d} MiB beside the weights are too few for {d} slot(s); pass a smaller --parallel", .{ @divTrunc(free, mib), self.slots });
+            return error.ContextDoesNotFit;
+        }
+        if (asked) |tokens| if (tokens > most) {
+            log.err("-c {d} does not fit: this card holds {d} tokens for each of {d} slot(s); pass -c {d} or less, or a smaller --parallel", .{ tokens, most, self.slots, most });
+            return error.ContextDoesNotFit;
+        };
+        self.max_ctx = @min(want, most);
+        self.context_blocks = memory.Pages.blocksOf(self.max_ctx);
+        self.pages = .{ .ctx = self.ctx, .cache = &self.global, .slots = self.slots, .piece_bytes = @as(usize, self.context_blocks) * block_bytes };
+        // What every slot's whole context takes: no text shall fail for want of host memory once it runs.
+        const all = self.slots * self.pages.?.bytesOf(memory.Pages.stepsFor(self.max_ctx));
+        try self.matrices.copyOut(self.awayWith(all) orelse return error.ContextDoesNotFit);
+    }
+
+    /// Device memory that this engine can still take if every matrix is on it.
+    /// HIP does not count what the runtime and other programs hold (`others`),
+    /// and the driver still counts what HIP has just freed: the least they have
+    /// differed by is what others hold. A desktop gets room for a quarter more.
+    fn freeMemory(self: *ForwardGlimmer) i64 {
+        const free: i64 = @intCast(shim.cuda_free_memory(self.ctx));
+        const by_driver: i64 = @intCast(shim.cuda_total_memory(self.ctx) -| shim.rocm_memory_in_use(self.ctx));
+        self.others = @min(self.others, @max(0, free - by_driver));
+        return free - self.others - @max(headroom, @divTrunc(self.others, 4)) - @as(i64, @intCast(self.matrices.freed()));
+    }
+
+    /// ZINC_GLIMMER_AWAY: so many matrices at least are away.
+    fn leastAway() u32 {
+        const n = std.fmt.parseInt(u32, host_io.getenv("ZINC_GLIMMER_AWAY") orelse "0", 10) catch 0;
+        return if (n == 0) 0 else std.math.clamp(n, memory.places + 1, n_layers);
+    }
+
+    /// How many matrices must be away for the pages that have memory and `more`
+    /// bytes of others, or null if that is too much.
+    fn awayWith(self: *const ForwardGlimmer, more: u64) ?u32 {
+        const pages = if (self.pages) |*p| p else return self.least_away;
+        const short = @as(i64, @intCast(pages.mapped() + more)) - self.cache_room;
+        return @max(self.least_away, self.matrices.awayFor(@intCast(@max(0, short))) orelse return null);
+    }
+
+    /// Give the first `rows` positions of a slot's text memory in the global
+    /// layers' caches. If `anew`, the text is another one, and the rest of what
+    /// the last one had is free again.
+    fn makeRoom(self: *ForwardGlimmer, slot: u32, rows: u32, anew: bool) !void {
+        const pages = if (self.pages) |*p| p else return;
+        const steps = memory.Pages.stepsFor(rows);
+        const had = pages.steps[slot];
+        if (steps == had or (steps < had and !anew)) return;
+        var timer = try host_io.Timer.start();
+        defer log.debug("Slot {d}: memory for {d} tokens in {d:.1} ms, {d} of {d} matrices away", .{
+            slot, pages.steps[slot] * memory.Pages.step, @as(f64, @floatFromInt(timer.read())) / std.time.ns_per_ms, self.matrices.away, n_layers,
+        });
+        if (steps < had) {
+            pages.cut(slot, steps);
+            return self.matrices.set(self.awayWith(0) orelse self.matrices.away);
+        }
+        while (true) {
+            const away = self.awayWith(pages.bytesOf(steps) - pages.bytesOf(had)) orelse {
+                log.err("No device memory for {d} tokens in slot {d}: other programs have taken it", .{ rows, slot });
+                return error.OutOfMemory;
+            };
+            try self.matrices.set(away);
+            if (pages.grow(slot, steps)) break else |_| self.cache_room -= @intCast(4 * self.matrices.bytes);
+        }
+        // Attention multiplies masked positions by zero, so they must hold numbers.
+        var cmd = try self.beginCommand();
+        const Clear = struct { engine: *ForwardGlimmer, cmd: *command.CudaCommand };
+        try pages.eachNew(slot, had, Clear{ .engine = self, .cmd = &cmd }, struct {
+            fn clearPages(to: Clear, view: *const Buffer) void {
+                to.engine.clear(to.cmd, view);
+            }
+        }.clearPages);
+        try finishCommand(&cmd);
     }
 
     fn allocateCaches(self: *ForwardGlimmer) !void {
@@ -606,7 +712,7 @@ pub const ForwardGlimmer = struct {
         const sliding_layer: usize = @as(usize, self.slots) * ring_bytes;
         const global_layer: usize = @as(usize, self.slots) * kv_heads * self.context_blocks * block_bytes;
         self.sliding = try buffer.createBuffer(ctx, sliding_layers * sliding_layer);
-        self.global = try buffer.createBuffer(ctx, n_layers / 4 * global_layer);
+        self.global = try (if (self.pages == null) buffer.createBuffer(ctx, n_layers / 4 * global_layer) else buffer.reserveBuffer(ctx, n_layers / 4 * global_layer));
         for (&self.layers, 0..) |*layer, l| {
             layer.cache = if (kindOf(l) == .global)
                 try buffer.aliasBuffer(&self.global, l / 4 * global_layer, global_layer)
@@ -615,7 +721,8 @@ pub const ForwardGlimmer = struct {
         }
         // Attention multiplies masked positions by zero, so they must hold numbers.
         var cmd = try command.beginCommand(ctx);
-        for ([_]*const Buffer{ &self.sliding, &self.global, &self.tails, &self.records, &self.act_done }) |b| self.clear(&cmd, b);
+        for ([_]*const Buffer{ &self.sliding, &self.tails, &self.records, &self.act_done }) |b| self.clear(&cmd, b);
+        if (self.pages == null) self.clear(&cmd, &self.global);
         try finishCommand(&cmd);
     }
 
@@ -701,11 +808,13 @@ pub const ForwardGlimmer = struct {
             if (t.id >= self.d.vocab or t.pos >= self.max_ctx or t.slot >= self.slots) return error.InvalidGlimmerToken;
             ids[i] = t.id;
         }
+        for (tokens) |t| try self.makeRoom(t.slot, t.pos + 1, false);
         const trees = plan.planRows(tokens, rows[0..n]);
         // After a pass that failed, no slot's caches are known.
         errdefer {
             for (self.held) |*held| held.forget();
             self.launcher.restart(ctx);
+            self.matrices.restart();
         }
         _ = shim.rocm_direct_launches(ctx, 1);
         buffer.upload(ctx, &self.ids, std.mem.sliceAsBytes(ids[0..n]));
@@ -748,7 +857,7 @@ pub const ForwardGlimmer = struct {
         self.settle(&cmd, settling);
         self.launcher.pass(n);
         if (trees) self.tapped = tapped;
-        self.launch(&cmd, .glimmer_embed, .{ n, 1, 1 }, width / 16, &.{ self.embed, &self.ids, &self.hidden }, EmbedPush{ .eps = self.eps });
+        self.launch(&cmd, .glimmer_embed, .{ n, 1, 1 }, width / 16, &.{ &self.embed, &self.ids, &self.hidden }, EmbedPush{ .eps = self.eps });
         for (&self.layers, 0..) |*layer, l| {
             const kind = kindOf(l);
             const head_blocks: u32 = if (kind == .global) self.context_blocks else plan.ring / plan.block;
@@ -800,7 +909,7 @@ pub const ForwardGlimmer = struct {
             self.norm(&cmd, layer.after_attn, layer.ffn_norm, .{ .rows = n, .tiles = t.count });
             if (across == 1) {
                 self.launch(&cmd, wide(Kernel, "glimmer_feed", t.width), .{ feed_blocks, 1, 1 }, 256, &.{
-                    &layer.gate_up, &layer.down, &self.x.values, &self.x.scales, &self.act, &self.x_down.values, &self.x_down.scales, &self.act_done, &self.delta,
+                    &layer.gate_up, self.matrices.take(l), &self.x.values, &self.x.scales, &self.act, &self.x_down.values, &self.x_down.scales, &self.act_done, &self.delta,
                 }, self.launcher.feed(n, t.count));
                 continue;
             }
@@ -808,7 +917,7 @@ pub const ForwardGlimmer = struct {
             self.launch(&cmd, gate_up.kernel, .{ across, gate_up.blocks, 1 }, 256, &.{
                 &layer.gate_up, &self.x.values, &self.x.scales, &self.act, &self.x_down.values, &self.x_down.scales, &self.act_done,
             }, ProductPush{ .groups = width / 256, .tiles = t.count, .rows = n, .stride = inner });
-            self.product(&cmd, &layer.down, &self.x_down, inner, n, t);
+            self.product(&cmd, self.matrices.take(l), &self.x_down, inner, n, t);
         }
         if (out.len > 0) {
             const count: u32 = @intCast(out.len);
@@ -1009,6 +1118,7 @@ pub const ForwardGlimmer = struct {
         const start: @import("held_text.zig").Start = if (self.reuse) held.startOf(ids) else .{ .at = 0, .restore = false };
         if (start.restore) try self.copyRings(slot, .restore);
         held.begin(start);
+        try self.makeRoom(slot, @intCast(ids.len), true);
         self.repeats[slot] = .{};
         self.last_prefill_cached = start.at;
         if (start.at > 0) log.info("Reused {d}/{d} prompt tokens{s}", .{ start.at, ids.len, if (start.restore) " (from the copy)" else "" });
@@ -1115,12 +1225,14 @@ pub const ForwardGlimmer = struct {
         return self.drafter != null;
     }
 
-    fn loadDrafter(self: *ForwardGlimmer) !void {
+    fn loadDrafter(self: *ForwardGlimmer, tables_on_host: bool) !void {
         if (self.mtpUnavailableReason() != null) return;
         self.fresh = try buffer.createBuffer(self.ctx, max_rows * @sizeOf(plan.Kept));
         errdefer buffer.freeBuffer(&self.fresh);
+        const short = drafting.Drafter.deviceBytes(self.slots) - self.freeMemory();
+        if (short > 0) try self.matrices.set(self.matrices.awayFor(@intCast(short)) orelse return error.OutOfMemory);
         self.drafter = try drafting.Drafter.init(self.allocator, self.ctx, self.drafter_path.?, .{
-            .embed = self.embed,
+            .embed = &self.embed,
             .head = &self.head,
             .fine = &self.fine,
             .coarse = &self.coarse,
@@ -1130,6 +1242,7 @@ pub const ForwardGlimmer = struct {
             .act_done = &self.act_done,
             .partials = &self.partials,
             .launcher = &self.launcher,
+            .tables_on_host = tables_on_host,
         }, self.d.vocab, self.slots);
         @memset(self.drafting[0..self.slots], self.mtpDefaultEnabled());
         self.log_cycles = std.mem.eql(u8, host_io.getenv("ZINC_MTP_ADAPT_LOG") orelse "", "1");
@@ -1325,8 +1438,11 @@ pub const ForwardGlimmer = struct {
 
 /// Room for a matrix in the kernels' panels of 16 rows.
 pub fn panels(ctx: ?*shim.CudaCtx, rows: usize, columns: usize) !Buffer {
-    const pairs = @divExact(columns, 512);
-    return buffer.createBuffer(ctx, rows / panel_rows * pairs * (128 + 2 * 2048));
+    return buffer.createBuffer(ctx, panelBytes(rows, columns));
+}
+
+fn panelBytes(rows: usize, columns: usize) usize {
+    return rows / panel_rows * @divExact(columns, 512) * (128 + 2 * 2048);
 }
 
 /// The kernel for the gate and up products of `t`, and its blocks a tile block. Above 64 rows two panels a wave are

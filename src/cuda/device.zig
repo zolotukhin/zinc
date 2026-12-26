@@ -7,6 +7,7 @@
 const std = @import("std");
 const host_io = @import("host_io");
 const shim = @import("c.zig").shim;
+const is_rocm = std.mem.eql(u8, @import("build_options").backend, "rocm");
 
 /// Capability snapshot queried once from the active CUDA device.
 pub const CudaCapabilities = struct {
@@ -125,6 +126,12 @@ pub const CudaDevice = struct {
     /// Total device memory (VRAM capacity) in bytes.
     pub fn totalMemory(self: *const CudaDevice) u64 {
         return self.caps.total_memory;
+    }
+
+    /// Take the device memory that running any model takes, so that `freeMemory`
+    /// is what is left for one. ROCm opens its queues and hipBLAS late otherwise.
+    pub fn open(self: *const CudaDevice) void {
+        if (comptime is_rocm) shim.rocm_open(self.ctx);
     }
 
     /// Currently free device memory in bytes; 0 if the context has been destroyed.

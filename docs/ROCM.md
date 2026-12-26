@@ -164,26 +164,27 @@ runs, so replies are the same wherever the experts sit.
   in MiB. `ZINC_HOST_EXPERT_LAYERS=N` keeps the experts of the last N layers in
   system memory instead.
 
-Measured on 2026-12-24 with ROCm 10.2.0 at the default context, with drafting on
-and greedy decoding. The two longest prompts are lists with three planted codes,
-all recalled, and the others are source code and prose:
+Measured on 2026-12-26 with ROCm 10.2.0 over PCIe 4.0 x16, at the default context,
+with drafting on and greedy decoding. The two longest prompts are lists with three
+planted codes, all recalled, and the others are source code and prose:
 
 | Prompt tokens | Prefill (tok/s) | Decode (tok/s) |
 | ------------: | --------------: | -------------: |
-|            34 |             566 |            150 |
-|         2,222 |           1,950 |            133 |
-|         8,108 |           5,570 |            136 |
-|        21,316 |           5,690 |            128 |
-|        60,170 |           6,130 |            114 |
-|       384,970 |           3,660 |             47 |
+|            34 |           1,049 |            240 |
+|         2,222 |           5,376 |            224 |
+|         8,108 |           7,993 |            255 |
+|        21,316 |           7,946 |            233 |
+|        60,170 |           8,293 |            230 |
+|       384,970 |           6,734 |            132 |
 
-Decode varies by up to 10% between runs, because the number of drafts adapts to
-measured times. The first request after loading is slower, at 50 and 117 tok/s
+Decode varies by up to 20% between runs, because the number of drafts adapts to
+measured times. The first request after loading is slower, at 295 and 205 tok/s
 for the 34-token prompt, because the cache starts empty.
 
 Expert copies follow the PCIe link, so check that the slot runs at its full
-width; the card measured above ran at x4. This prints the link of the slot under
-load, and an x16 slot should not report `Width x4 (downgraded)`:
+width: at x4, a slightly older build reached 114 to 150 tok/s with these prompts and
+47 with the longest. This prints the link of the slot under load, and an x16 slot
+should not report `Width x4 (downgraded)`:
 
 ```bash
 sudo lspci -vv -s <root-port> | grep LnkSta:
@@ -194,7 +195,15 @@ sudo lspci -vv -s <root-port> | grep LnkSta:
 Both read input embeddings from the memory-mapped GGUF and keep decoder and
 output weights on the card. Bounded prefill batches keep later chunks at their
 absolute token positions. Qwen 3.8 uses ordinary decoding on this path. Its
-optional NextN draft weights remain in the file mapping.
+optional NextN draft weights remain in the file mapping. It fills the card to the
+last 50 MiB, so close other programs that use it. Builds up to 0.5.1 could fail
+there with an error 500, or read a long prompt at 60 tok/s instead of 1,000,
+because hipBLAS had no room to load its kernels.
+
+For Glimmer 1.5 there is a much faster choice in builds newer than 0.5.1:
+`ZINC_GLIMMER_PACKED=1` runs it [on an engine of its own](ROCM_GLIMMER.md#on-a-16-gb-card),
+at 160 to 210 tok/s instead of 34 and with 262,144 tokens of context. The rest of
+this section is about the default engine.
 
 In builds newer than 0.5.1, Muse Glimmer's default on this card is 114,688
 tokens. Its global layers then keep K/V in 8-bit blocks, which hold that many
@@ -218,8 +227,8 @@ An installed Glimmer 1.0 keeps loading, with a warning at start, until
 `zinc model pull muse-glimmer-30b-q4k-m` replaces it with 1.5. It is 1 GB
 larger, so on this card its default stays at 2,048 tokens.
 
-Qwen 3.5 9B does not take this path. Its 262,144-token Q8 default plans about
-12.6 GiB, which fits a 16 GB card; that is computed, not measured on one.
+Qwen 3.5 9B does not take this path. With its default of 262,144 tokens in Q8 it
+held 13.0 GiB of an RX 9070 XT at most, and wrote 76 to 88 tok/s.
 
 ## Qwen4 35B-A3B
 

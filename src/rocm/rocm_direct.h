@@ -52,6 +52,8 @@
     X(hsa_queue_add_write_index_relaxed)    \
     X(hsa_signal_create)                    \
     X(hsa_signal_destroy)                   \
+    X(hsa_amd_signal_create)                \
+    X(hsa_amd_memory_async_copy)            \
     X(hsa_signal_store_relaxed)             \
     X(hsa_signal_store_screlease)           \
     X(hsa_signal_wait_scacquire)            \
@@ -70,7 +72,14 @@ enum {
     DIRECT_ARGS_MAX = 1024,    // one launch's arguments
     DIRECT_COPY_MAX = 1 << 17, // larger copies take HIP's stream
     DIRECT_ALIGN = 256,        // an L2 line of gfx12, so no two launches share one
+    DIRECT_FILLS = 256,        // copies whose launch may still be to come
 };
+
+// One rocm_fill: a copy from host memory by the GPU's copy engine, and the
+// launch that reads it. Each signal is 1 until that is done.
+typedef struct {
+    hsa_signal_t copied, read;
+} DirectFill;
 
 struct DirectQueue {
 #define DIRECT_FIELD(name) __typeof__(&name) name;
@@ -95,6 +104,9 @@ struct DirectQueue {
     int after_copy; // the next launch waits for a copy, whatever its order
     char* landing; // pinned memory for cuda_download
     CudaPipe copy; // copy_f32, which every module has
+    DirectFill fill[DIRECT_FILLS]; // number n has the signals of n % DIRECT_FILLS
+    uint64_t fills;
+    DirectFill* reading; // what the next launch reads
 };
 
 // The context whose queue is open. One at a time: freeing memory waits for it.
@@ -156,10 +168,17 @@ static hsa_status_t direct_on_pool(hsa_amd_memory_pool_t pool, void* data) {
     return HSA_STATUS_INFO_BREAK;
 }
 
+static void direct_end_fills(CudaCtx* ctx);
+
 static void direct_free(CudaCtx* ctx) {
     DirectQueue* dq = ctx->dq;
     if (!dq) return;
+    if (dq->fills) direct_end_fills(ctx);
     if (dq->queue) dq->hsa_queue_destroy(dq->queue);
+    for (int i = 0; i < DIRECT_FILLS; ++i) {
+        if (dq->fill[i].copied.handle) dq->hsa_signal_destroy(dq->fill[i].copied);
+        if (dq->fill[i].read.handle) dq->hsa_signal_destroy(dq->fill[i].read);
+    }
     for (int i = 0; i < DIRECT_TICKETS; ++i)
         if (dq->ticket[i].handle) dq->hsa_signal_destroy(dq->ticket[i]);
     if (dq->args) dq->hsa_amd_memory_pool_free(dq->args);
@@ -397,10 +416,21 @@ static int direct_launch(CudaCtx* ctx, CudaPipe* pipe, const uint32_t grid[3], c
     packet.group_segment_size = shared_bytes ? ((pipe->group_size + 15) & ~15u) + shared_bytes : pipe->group_size;
     packet.kernel_object = pipe->object;
     packet.kernarg_address = at;
+    DirectFill* const fill = dq->reading;
+    dq->reading = NULL;
+    if (fill) {
+        // The queue goes no further until the copy is done.
+        hsa_barrier_and_packet_t wait;
+        memset(&wait, 0, sizeof wait);
+        wait.dep_signal[0] = fill->copied;
+        direct_put(ctx, &wait, direct_header(HSA_PACKET_TYPE_BARRIER_AND, 0, HSA_FENCE_SCOPE_NONE, HSA_FENCE_SCOPE_NONE));
+        packet.completion_signal = fill->read;
+    }
     const int fresh = dq->fresh, behind = ordered || fresh || dq->after_copy;
     dq->fresh = dq->after_copy = 0;
+    // The L2 may hold what a launch read there before a fill, too.
     direct_put(ctx, &packet,
-               direct_header(HSA_PACKET_TYPE_KERNEL_DISPATCH, behind, fresh ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_AGENT,
+               direct_header(HSA_PACKET_TYPE_KERNEL_DISPATCH, behind, fresh || fill ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_AGENT,
                              HSA_FENCE_SCOPE_NONE));
     dq->open = 1;
     return 1;
@@ -435,5 +465,53 @@ static int direct_download(CudaCtx* ctx, void* dst, const void* src, size_t size
         info.agentBaseAddress != info.hostBaseAddress)
         return 0;
     return direct_copy(ctx, dst, src, size);
+}
+
+// ---- Copies beside the launches ---------------------------------------------
+//
+// A matrix that has no video memory of its own is copied into a buffer ahead
+// of each launch that reads it, while the launches before that one run. Such
+// a fill begins once the launch that read the buffer last is done, and the
+// launch that reads it waits for the copy. The signals do all of that, so the
+// host can put a whole pass of launches and fills at once.
+
+// Wait until `signal` is 0.
+static int direct_signalled(CudaCtx* ctx, hsa_signal_t signal) {
+    while (ctx->dq->hsa_signal_wait_scacquire(signal, HSA_SIGNAL_CONDITION_LT, 1, 1000000000ull, HSA_WAIT_STATE_ACTIVE) >= 1)
+        if (ctx->execution_failed) return 0;
+    return 1;
+}
+
+static uint64_t direct_fill(CudaCtx* ctx, void* dst, const void* src, size_t size, uint64_t after) {
+    DirectQueue* dq = ctx->dq;
+    const uint64_t number = dq->fills + 1;
+    DirectFill* const f = &dq->fill[number % DIRECT_FILLS];
+    if (after && number - after >= DIRECT_FILLS) return 0;
+    // Only the queues wait for these signals.
+    if (!f->copied.handle && dq->hsa_amd_signal_create(0, 0, NULL, HSA_AMD_SIGNAL_AMD_GPU_ONLY, &f->copied) != HSA_STATUS_SUCCESS) return 0;
+    if (!f->read.handle && dq->hsa_amd_signal_create(0, 0, NULL, HSA_AMD_SIGNAL_AMD_GPU_ONLY, &f->read) != HSA_STATUS_SUCCESS) return 0;
+    if (!direct_signalled(ctx, f->copied) || !direct_signalled(ctx, f->read)) return 0;
+    dq->hsa_signal_store_screlease(f->copied, 1);
+    dq->hsa_signal_store_screlease(f->read, 1);
+    if (!direct_ok(dq, dq->hsa_amd_memory_async_copy(dst, dq->gpu, src, dq->cpu, size, after != 0, after ? &dq->fill[after % DIRECT_FILLS].read : NULL, f->copied),
+                   "hsa_amd_memory_async_copy")) {
+        dq->hsa_signal_store_screlease(f->copied, 0);
+        dq->hsa_signal_store_screlease(f->read, 0);
+        return 0;
+    }
+    return dq->fills = number;
+}
+
+// All launches are done, or never will be: let every fill end, those too that
+// no launch has read.
+static void direct_end_fills(CudaCtx* ctx) {
+    DirectQueue* dq = ctx->dq;
+    dq->reading = NULL;
+    for (int i = 0; i < DIRECT_FILLS; ++i)
+        if (dq->fill[i].read.handle) dq->hsa_signal_store_screlease(dq->fill[i].read, 0);
+    for (int i = 0; i < DIRECT_FILLS; ++i)
+        if (dq->fill[i].copied.handle)
+            for (int tries = 0; tries < 10; ++tries) // seconds, should the GPU be gone
+                if (dq->hsa_signal_wait_scacquire(dq->fill[i].copied, HSA_SIGNAL_CONDITION_LT, 1, 1000000000ull, HSA_WAIT_STATE_ACTIVE) < 1) break;
 }
 #endif // ZINC_ROCM_DIRECT

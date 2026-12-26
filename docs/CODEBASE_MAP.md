@@ -187,6 +187,7 @@ The Vulkan/Metal route/model-manager layer and native ROCm/CUDA transport have
 | Glimmer product loops (assembly)    | `tools/glimmer_loops.py` writes `src/shaders/cuda/glimmer_loops.cu`                                                    |
 | What a slot of Glimmer holds        | `src/compute/held_text.zig` (prefix reuse, ring copies)                                                                |
 | Early launches of a Glimmer pass    | `src/compute/launch_chain.zig`; `Launcher` in `forward_glimmer.zig`, `take_turn` and `feed_forward` in `glimmer.cu`    |
+| Glimmer weights in system memory    | `src/compute/glimmer_memory.zig`; `rocm_fill` in `src/rocm/rocm_direct.h`, `rocm_open_small` in `rocm_shim.c`          |
 | ZINC_RT inference                   | `src/compute/forward_zinc_rt.zig`, `src/zinc_rt/`                                                                      |
 
 The conceptual request path is: tokenize → load/activate model → prefill prompt →
