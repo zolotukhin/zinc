@@ -15,13 +15,17 @@ Check `zinc --version` before applying backend-specific settings.
 
 ## Runtime prerequisites
 
-The ROCm archive needs Linux x86_64 with **glibc 2.39+** and the validated
-**ROCm 10.2.0** stack: HIP, hipRTC, hipBLAS, HIP headers and rocWMMA headers.
-Ubuntu 24.04 is the reference userspace. Even the prebuilt archive compiles
-embedded kernels at runtime, so runtime libraries alone are insufficient. The
-stable 0.5.1 archive was qualified on ROCm 10.2.0. The older 0.2.0 archive was
-qualified on ROCm 7.2.4; it also loads on 10.2.0, but its release validation ran
-only on 7.2.4.
+The ROCm archive needs Linux x86_64 with **glibc 2.39+** and **ROCm 10.2.0 or
+newer**: HIP, hipRTC, hipBLAS, HIP headers and rocWMMA headers. Releases are
+qualified on ROCm 10.2.0 with Ubuntu 24.04. Even the prebuilt archive compiles
+embedded kernels at runtime, so runtime libraries alone are insufficient.
+
+On an older ROCm, builds newer than 0.5.1 stop at start-up and name the version
+they found, `zinc --check` shows it as a failure, and the installer refuses
+before it downloads anything. HIP has its own numbers: ROCm 10.2.0 contains HIP
+7.17. The stable 0.5.1 archive still starts on ROCm 7.2.x with a warning, but the
+hipBLASLt there can return wrong results while a prompt is read, so upgrade ROCm
+for it too.
 
 On Ubuntu 24.04, AMD's ROCm 10.2 apt repository provides everything ZINC needs
 in one per-GPU package. For the R9700 and RX 9070 series (`gfx1201`):
@@ -52,21 +56,6 @@ The release reference is the Radeon AI PRO R9700 (`gfx1201`) with Linux kernel
 requirement. The running `amdgpu` driver, ROCr runtime and ROCm userspace must
 support the same GPU target. This evidence does not qualify every RDNA4
 card. See the [0.5.1 release results](/zinc/validation/release-candidate-0.5.1.json).
-
-### ROCm 7.2.x
-
-hipBLASLt 1.2.2, shipped with ROCm 7.2.4, sometimes returns garbage tiles from
-the split-K GEMMs it picks for short prompts. This happens when a GEMM of
-another shape ran just before. With Qwen4 35B-A3B on the R9700, about 1 in
-5,000 shared-expert projections at 200–240 tokens was wrong, which can derail a
-response. ROCm 10.2.0's hipBLASLt does not do this, and it makes ZINC's prefill
-deterministic from run to run. If you must stay on 7.2.x, start ZINC with
-`TENSILE_AUTO_GSU_ALGO=1`. It selects a reduction without the garbage tiles at no
-measured speed cost, though run-to-run rounding still varies slightly. hipBLASLt
-reads this variable when the library loads, so set it in the launching
-environment, not after start-up. From 0.3.0, ZINC prints a warning at start-up
-on a HIP runtime older than ROCm 10.2.0's (HIP 7.17) unless this variable is
-set to `1`.
 
 ## Select a GPU
 

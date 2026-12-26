@@ -279,8 +279,8 @@ for HIP/ROCm on AMD and for Vulkan.
   their 262,144-token defaults are validated on `main`, outside the release
   rows. Details are in
   [release validation](https://github.com/zolotukhin/zinc/releases/download/v0.5.1/validation.json).
-- **What you need:** your GPU driver and runtime. HIP/ROCm also needs its
-  matching libraries and runtime-compilation headers
+- **What you need:** your GPU driver and runtime. HIP/ROCm needs
+  ROCm 10.2.0 or newer with its libraries and runtime-compilation headers
   ([HIP setup](docs/ROCM.md)). No Zig, Git or Python is needed.
 - **The installer** keeps the executable and its runtime assets together.
 - **Upgrades:** `zinc upgrade` updates in place and

@@ -53,7 +53,7 @@
       "image": "ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391",
       "minimum_os": "linux",
       "minimum_glibc": "2.39",
-      "runtime": "ROCm 10.2.0: amdhip64, hiprtc, hipblas, HIP and rocWMMA headers",
+      "runtime": "ROCm 10.2.0 or newer: amdhip64, hiprtc, hipblas, HIP and rocWMMA headers",
       "signing_required": false,
       "interfaces": {
         "cli": true,

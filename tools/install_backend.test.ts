@@ -38,6 +38,23 @@ function select(vendors: string[], targets: string[] = []) {
   }
 }
 
+// The headers that install.sh wants to see, of a ROCm with this HIP version.
+function writeToolkit(root: string, hip: string) {
+  const [major, minor] = hip.split('.');
+  const version = `#define HIP_VERSION_MAJOR ${major}\n#define HIP_VERSION_MINOR ${minor}\n`;
+  for (const [header, text] of [
+    ['hip/hip_version.h', version],
+    ['hip/hip_runtime_api.h', '// fixture\n'],
+    ['hip/hiprtc.h', '// fixture\n'],
+    ['hipblas/hipblas.h', '// fixture\n'],
+    ['rocwmma/rocwmma.hpp', '// fixture\n'],
+  ]) {
+    const path = join(root, 'include', header);
+    mkdirSync(join(path, '..'), { recursive: true });
+    writeFileSync(path, text);
+  }
+}
+
 test('Linux installer defaults to HIP on AMD-only machines, including multiple AMD devices', () => {
   for (const vendors of [['0x1002'], ['0x1002', '0x1002']]) {
     const result = select(vendors);
@@ -102,16 +119,7 @@ test('explicit backend selection and rollback bypass mixed-GPU auto-detection', 
       mkdirSync(device, { recursive: true });
       writeFileSync(join(device, 'vendor'), vendor + '\n');
     }
-    for (const header of [
-      'hip/hip_runtime_api.h',
-      'hip/hiprtc.h',
-      'hipblas/hipblas.h',
-      'rocwmma/rocwmma.hpp',
-    ]) {
-      const path = join(root, 'toolkit/include', header);
-      mkdirSync(join(path, '..'), { recursive: true });
-      writeFileSync(path, '// fixture\n');
-    }
+    writeToolkit(join(root, 'toolkit'), '7.17');
     for (const backend of ['rocm', 'vulkan', '']) {
       const rollback = backend === '';
       const result = spawnSync(
@@ -142,7 +150,7 @@ test('explicit backend selection and rollback bypass mixed-GPU auto-detection', 
   }
 });
 
-test('automatic and explicit HIP installs check headers before downloading and name the legacy Vulkan path', () => {
+test('automatic and explicit HIP installs check the headers and version of ROCm before downloading and name the legacy Vulkan path', () => {
   const root = mkdtempSync(join(tmpdir(), 'zinc-hip-prerequisites-'));
   try {
     const bin = join(root, 'bin');
@@ -177,20 +185,26 @@ test('automatic and explicit HIP installs check headers before downloading and n
       expect(missing.stderr).toContain('https://zolotukhin.ai/zinc/docs/rocm/');
       expect(missing.stderr).toContain('ZINC_BACKEND=vulkan');
     }
-    for (const header of [
-      'hip/hip_runtime_api.h',
-      'hip/hiprtc.h',
-      'hipblas/hipblas.h',
-      'rocwmma/rocwmma.hpp',
-    ]) {
-      const path = join(root, 'toolkit/include', header);
-      mkdirSync(join(path, '..'), { recursive: true });
-      writeFileSync(path, '// fixture\n');
+    writeToolkit(join(root, 'toolkit'), '7.17');
+    for (const hip of ['7.17', '7.18', '8.0', '10.2']) {
+      writeToolkit(join(root, 'toolkit'), hip);
+      const present = invoke();
+      expect(present.status).not.toBe(0);
+      expect(present.stderr).toContain('invalid release version');
+      expect(present.stderr).not.toContain('HIP/ROCm selected for AMD, but');
     }
-    const present = invoke();
-    expect(present.status).not.toBe(0);
-    expect(present.stderr).toContain('invalid release version');
-    expect(present.stderr).not.toContain('headers are missing');
+    for (const hip of ['7.2', '7.16', '6.4']) {
+      writeToolkit(join(root, 'toolkit'), hip);
+      for (const backend of ['', 'rocm']) {
+        const old = invoke(backend);
+        expect(old.status).not.toBe(0);
+        expect(old.stderr).toContain('needs ROCm 10.2.0 or newer');
+        expect(old.stderr).toContain(`${join(root, 'toolkit')} has HIP ${hip}.`);
+        expect(old.stderr).toContain('https://zolotukhin.ai/zinc/docs/rocm/');
+        expect(old.stderr).toContain('ZINC_BACKEND=vulkan');
+        expect(old.stderr).not.toContain('invalid release version');
+      }
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

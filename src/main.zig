@@ -1915,6 +1915,12 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
         return error.UnsupportedKvCacheConfiguration;
     }
 
+    if (comptime gpu.is_rocm) {
+        if (cuda_device_mod.rocmTooOld()) |hip| {
+            log.err("ZINC needs ROCm 10.2.0 or newer (HIP 7.17), and the HIP runtime here is {d}.{d}. To install it: https://zolotukhin.ai/zinc/docs/rocm/", .{ hip[0], hip[1] });
+            return error.RocmTooOld;
+        }
+    }
     var device = try cuda_device_mod.CudaDevice.initBest(allocator);
     defer device.deinit();
     var name_buf: [256]u8 = undefined;
@@ -5105,6 +5111,12 @@ fn modelInspectionFailureStatus(config: Config) diagnostic_report.Status {
 fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: std.mem.Allocator, writer: *std.Io.Writer, report: *diagnostic_report.Report) !void {
     try writer.writeAll("\n=== ZINC System Diagnostics ===\n");
     try printDiagnosticCheck(writer, report, .ok, "Backend", "{s} on {s}/{s}", .{ build_info.backend, @tagName(builtin.os.tag), @tagName(builtin.cpu.arch) });
+    if (comptime gpu.is_rocm) {
+        if (cuda_device_mod.rocmTooOld()) |hip| {
+            try printDiagnosticCheck(writer, report, .fail, "ROCm", "HIP {d}.{d}; ZINC needs ROCm 10.2.0 or newer (HIP 7.17): https://zolotukhin.ai/zinc/docs/rocm/", .{ hip[0], hip[1] });
+            return error.DiagnosticsFailed;
+        }
+    }
     var device = cuda_device_mod.CudaDevice.initBest(allocator) catch |err| {
         try printDiagnosticCheck(writer, report, .fail, "Device", "Initialization failed: {s}", .{@errorName(err)});
         return error.DiagnosticsFailed;
