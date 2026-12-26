@@ -219,6 +219,14 @@ const top_min_blocks: u32 = 8192;
 const top_rows: u32 = 2048;
 const top_pairs: u32 = 2048;
 
+/// The `pass` topRows goes by: `score_rows`, or past 524,288 tokens, the longest
+/// context a 32 GB card holds whole, the 85 of the default context. Those would
+/// score 32 tokens a pass, and the tokens that keep the per-token kernel would
+/// be others than at the default: now the same text gets the same reply.
+fn tailPass(max_blocks: u32, kpool: u32, score_rows: u32) u32 {
+    return if (max_blocks > 524288 / kpool) qsa_score_bytes / (393216 / 4 * @sizeOf(f32)) else score_rows;
+}
+
 /// How many of a chunk's `rows` tokens State.topDispatch selects for, where the
 /// score buffer holds `pass` tokens' scores: all but a last pass of under 16.
 /// Those have too few tokens for a WMMA tile and score with the per-token
@@ -241,6 +249,17 @@ test "a last score pass of under 16 tokens keeps the per-token kernel" {
     try std.testing.expectEqual(@as(u32, 85), topRows(100, 85));
     try std.testing.expectEqual(@as(u32, 0), topRows(15, 85));
     try std.testing.expectEqual(@as(u32, 0), topRows(2048, 8));
+}
+
+test "a context past the card leaves the default's tokens to the per-token kernel" {
+    try std.testing.expectEqual(@as(u32, 85), tailPass(393216 / 4, 4, 85));
+    try std.testing.expectEqual(@as(u32, 64), tailPass(524288 / 4, 4, 64));
+    try std.testing.expectEqual(@as(u32, 85), tailPass(1048576 / 4, 4, 32));
+    // After the tokens up to there, a pass of either size takes the rest whole.
+    for (1..2049) |rows| {
+        const end = topRows(@intCast(rows), 85);
+        try std.testing.expect(end == rows or rows - end < 16);
+    }
 }
 
 /// The blocks a 16-token tile lists: room for a tile whose tokens share none.
@@ -482,6 +501,9 @@ pub const Qsa = struct {
     /// for the blocks a prompt has so far (scoreRound), or topDispatch's pairs.
     scores: CudaBuffer,
     score_rows: u32,
+    /// What decides which of a chunk's last tokens keep the per-token kernel
+    /// (tailPass).
+    tail_pass: u32,
     /// topDispatch's workspace: guesses, counts, block lists and their bits
     /// (kernels.cu's ZincQsaTopWs). Not made for a context too short to use it.
     top_ws: CudaBuffer = no_buffer,
@@ -1127,6 +1149,7 @@ pub const State = struct {
             .mask = try guard.createBuffer(@as(usize, ceilDiv(max_blocks, 32)) * @sizeOf(u32)),
             .scores = try guard.createBuffer(@max(@as(usize, score_rows) * max_blocks * f4, if (is_rocm) @min(qsa_score_bytes, @as(usize, top_rows) * max_blocks * f4) else 0, if (top) @as(usize, top_rows) * top_pairs * 2 * @sizeOf(u32) else 0)),
             .score_rows = score_rows,
+            .tail_pass = tailPass(max_blocks, kpool, score_rows),
             .top_ws = if (top) try guard.createBuffer(top_words * @sizeOf(u32)) else no_buffer,
             .kv_dim = model.config.n_kv_heads * model.config.head_dim,
             .list = try guard.createBuffer(@as(usize, Qsa.list_rows) * (1 + @as(usize, n_top) * kpool + kpool - 1) * @sizeOf(u32)),
@@ -1387,7 +1410,7 @@ pub const State = struct {
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(qsa.dim)));
         var t0: u32 = if (base >= first) 0 else first - base;
         if (qsa.top_ws.handle != null and T > Qsa.list_rows and (base + t0 + 1) / qsa.kpool >= top_min_blocks and envOn("ZINC_QSA_TOP") and envOn("ZINC_QSA_SCORE_WMMA")) {
-            const end = t0 + topRows(T - t0, qsa.score_rows);
+            const end = t0 + topRows(T - t0, qsa.tail_pass);
             while (t0 < end) : (t0 += top_rows) self.topDispatch(cmd, ql, t0, @min(top_rows, end - t0), base, scale);
             t0 = end;
         }
@@ -1398,7 +1421,7 @@ pub const State = struct {
         // ZINC_QSA_SCORE_ROUNDS=0 keeps score_rows tokens a round.
         if (is_rocm and T > Qsa.list_rows and envOn("ZINC_QSA_SCORE_WMMA") and envOn("ZINC_QSA_SCORE_ROUNDS")) {
             const stride = std.mem.alignForward(u32, @max((base + T) / qsa.kpool, 1), 64);
-            const end = t0 + topRows(T - t0, qsa.score_rows);
+            const end = t0 + topRows(T - t0, qsa.tail_pass);
             const round = scoreRound(qsa.scores.size / f4, stride, end - t0);
             if (round > qsa.score_rows) {
                 while (t0 < end) : (t0 += round) {
@@ -1481,7 +1504,7 @@ pub const State = struct {
     /// the chunk of `T` tokens from position `at`, kept. The device must be idle.
     pub fn topDiag(self: *const State, allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx, L: u32, at: u32, T: u32) void {
         const qsa = &self.qsa.?;
-        const rows = topRows(T, qsa.score_rows);
+        const rows = topRows(T, qsa.tail_pass);
         if (qsa.top_ws.handle == null or at / qsa.kpool < top_min_blocks or rows == 0 or rows > top_rows or !envOn("ZINC_QSA_TOP")) return;
         const host = allocator.alloc(u32, 3 * top_rows + top_rows / 16) catch return;
         defer allocator.free(host);
