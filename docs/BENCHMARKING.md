@@ -13,17 +13,21 @@ The table records the configured context and shows the failure reason when a
 model or workload cannot run. Each rate is the median of three or more requests
 after one warmup; a row's details give the count.
 
-The R9700 ROCm rows were measured on December 18, 2026, in one session: ZINC
-`main` at `be6bea16` under ROCm 10.2.0, with prompt caching off. The host was
-quiet: sampled with GPU clocks and temperature every 2 seconds, load averaged
-1.05 on 16 threads and never passed 1.40.
+The R9700 ROCm rows were measured on December 26, 2026: ZINC `main` at
+`0dc174a1`, Inkling at `1bc3e977`, under ROCm 10.2.0, each model with its
+whole default context (393,216 tokens for Qwen4, 262,144 for the others) and with
+prompt caching off. The host was quiet: its load average before and after the runs
+was at most 1.2 on 16 threads. Each rate is the median of nine requests in three
+rounds.
 
-- **Qwen4 35B-A3B** drafted 3 tokens per step with its Q8_0 MTP block. It also
-  drafts by copying earlier context when the output repeats it, as it does by
-  default. The text stayed byte-identical on all four prompts. It decoded at
-  136–137 tok/s with drafting off and at 174–226 tok/s with it on.
-- **Qwen 3.8 27B** drafting changed its greedy output on three of four prompts.
-  Those rows carry a caution and stay out of the averages.
+- **Drafting changed no text.** With it on, every model wrote byte for byte what it
+  wrote with it off, on all four prompts.
+- **Qwen4 35B-A3B** drafted with its DFlash2 block drafter. It decoded at
+  155–156 tok/s with drafting off and at 248–319 tok/s with it on.
+- **Muse Glimmer 1.5 30B** ran on its [packed engine](ROCM_GLIMMER.md) with Meta's
+  block drafter: 45 tok/s with drafting off and 119–154 with it on.
+- **Inkling 2 Mini** drafted with DSpark: 87–90 and 91–103 tok/s.
+- **Qwen 3.8 27B** drafted with the MTP head in its model file: 32–33 and 64–77 tok/s.
 - **Inkling 2 Mini and Muse Glimmer** received pre-rendered raw prompts. The
   Inkling prompt sets thinking effort to zero and ends at the start of the
   model's text response. The Muse Glimmer prompt uses its low-reasoning user

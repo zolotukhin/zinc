@@ -20,16 +20,16 @@ Metal preview, a browser chat.
 
 **Qwen4 35B-A3B on one 32 GB Radeon AI PRO R9700 (ROCm):**
 
-- **Decodes 136–137 tok/s with drafting off** and processes the benchmark
-  prompts at 1,977–5,259 tok/s.
-- **Reaches 174–226 tok/s with MTP drafting on,** with the same greedy text
+- **Decodes 155–156 tok/s with drafting off** and processes the benchmark
+  prompts at 2,100–6,499 tok/s.
+- **Reaches 248–319 tok/s with drafting on,** with the same greedy text
   as with it off on all four benchmark prompts.
-- **Serves a 393,216-token (384K) context by default.** It reads a
-  387,090-token prompt in 68.8 seconds and recalled every code planted in it.
-  After a 334,811-token prompt it still decodes 118 tok/s, 165 with drafting.
+- **Serves a 393,216-token (384K) context by default,** and with `-c 1048576` all
+  1,048,576 tokens the model was trained for. It reads a 392,959-token prompt in
+  41 seconds and after it still decodes 139 tok/s, 255 with drafting.
 
-The first two are from the [benchmarks](#benchmarks) at a 4,096-token
-context, the last from [Long context](#long-context).
+This is `main` on its way to 0.6.0. The first two are from the
+[benchmarks](#benchmarks), the last from [Long context](#long-context).
 
 ## Quick start
 
@@ -114,70 +114,72 @@ drafting on.
     <source media="(max-width: 767px) and (prefers-color-scheme: dark)" srcset="assets/rocm-r9700-benchmark-mobile-dark.svg">
     <source media="(max-width: 767px)" srcset="assets/rocm-r9700-benchmark-mobile.svg">
     <source media="(prefers-color-scheme: dark)" srcset="assets/rocm-r9700-benchmark-dark.svg">
-    <img src="assets/rocm-r9700-benchmark.svg" alt="ZINC speed on a Radeon AI PRO R9700 with ROCm, Quick chat prompt. Qwen4 35B-A3B processes the prompt at 1977.0 tok/s and generates 137.3 tok/s, 174.0 with MTP drafting. Inkling 2 Mini, Muse Glimmer 30B and Qwen 3.8 27B follow." width="100%">
+    <img src="assets/rocm-r9700-benchmark.svg" alt="ZINC speed on a Radeon AI PRO R9700 with ROCm, Quick chat prompt. Qwen4 35B-A3B processes the prompt at 2099.8 tok/s and generates 156.3 tok/s, 248.3 with drafting. Inkling 2 Mini, Muse Glimmer 1.5 30B and Qwen 3.8 27B follow." width="100%">
   </picture>
 </a>
 
 The chart shows the Quick chat prompt. The tables below add the longer
 workloads.
 
-**How it was measured** (2026-12-18, ZINC `main` at `be6bea16`, on its way to
-0.5.1):
+**How it was measured** (2026-12-26, ZINC `main` at `0dc174a1`, Inkling at `1bc3e977`,
+on its way to 0.6.0):
 
 - One reusable server per model and drafting mode answered all four prompts.
-- The context was 4,096 tokens (2,048 for Muse Glimmer 30B), with an F32 KV
-  cache (F16 for Inkling 2 Mini).
-- Greedy decoding, one warmup, then the median of three runs.
+- Each model had its whole default context: 393,216 tokens for Qwen4 and
+  262,144 for the others.
+- Greedy decoding, one warmup, then the median of nine runs.
 
-### MTP: what it is
+### Drafting: what it is
 
-MTP (multi-token prediction) drafting uses the model's own MTP block to guess
-the next few tokens. The full model then checks the guesses in one pass, so
-one step can produce several tokens.
+A drafter guesses the next few tokens. The full model then checks the guesses
+in one pass, so one step can produce several tokens. Greedy text stays the same
+as with drafting off, apart from
+[one documented exception](docs/ROCM.md#qwen4-35b-a3b).
 
-- It is **on by default** for Qwen4; `ZINC_MTP=0` turns it off.
-- ZINC checks every draft with the full model, so greedy text stays the same
-  as with MTP off, apart from
-  [one documented exception](docs/ROCM.md#qwen4-35b-a3b).
+- **Qwen4** drafts by default. From 0.6.0, a small block drafter proposes seven
+  tokens at once. Where it cannot run, and before 0.6.0, the model's own MTP
+  block (multi-token prediction) drafts. `ZINC_MTP=0` turns drafting off.
+- **Muse Glimmer 1.5** has a block drafter for its
+  [packed engine](docs/ROCM_GLIMMER.md), also from 0.6.0.
+- **Qwen 3.8 27B** has an MTP head in its own file, and **Inkling 2 Mini** can
+  use the separate DSpark model.
 
-### Qwen4 35B-A3B, MTP off and on
+### Qwen4 35B-A3B, drafting off and on
 
-Tokens per second, at a 4,096-token context:
+Tokens per second, at the default context of 393,216 tokens:
 
-| Workload          | Prompt → reply tokens | Prefill | Decode, MTP off | Decode, MTP on |
-| ----------------- | --------------------- | ------: | --------------: | -------------: |
-| Quick chat        | 69 → 96               |   1,977 |           137.3 |      **174.0** |
-| Coding review     | 194 → 160             |   3,778 |           136.1 |      **210.6** |
-| Incident context  | 360 → 128             |   5,259 |           136.1 |      **204.8** |
-| Long coding draft | 91 → 256              |   2,409 |           135.8 |      **226.4** |
+| Workload          | Prompt → reply tokens | Prefill | Decode, drafting off | Decode, drafting on |
+| ----------------- | --------------------- | ------: | -------------------: | ------------------: |
+| Quick chat        | 69 → 96               |   2,100 |                156.3 |           **248.3** |
+| Coding review     | 194 → 160             |   4,163 |                154.7 |           **314.6** |
+| Incident context  | 360 → 128             |   6,499 |                155.0 |           **257.6** |
+| Long coding draft | 91 → 256              |   2,613 |                154.6 |           **318.8** |
 
-- **Prefill** is with MTP off. With MTP on it is about 1% lower.
-- **MTP on:** the model's Q8_0 MTP block drafts 3 tokens per step. ZINC also
-  drafts from earlier context when the output repeats it, as it does by
-  default.
-- **Effect:** decode is 1.27–1.67× as fast as with drafting off, with
-  identical text on all four prompts. ZINC accepted 43–59% of drafted tokens;
-  the Quick chat reply accepts the fewest, so it gains the least.
+- **Prefill** is with drafting off. With it on, it is 2–3% lower.
+- **Effect:** decode is 1.59–2.06× as fast as with drafting off, with identical
+  text on all four prompts. ZINC accepted 52–64% of the drafted tokens.
 
-### All measured models, MTP off and on
+### All measured models, drafting off and on
 
-Tokens per second for the Long coding draft workload (a prompt of 73 to 92
+Tokens per second for the Long coding draft workload (a prompt of 73 to 211
 tokens, then a 256-token reply):
 
-| Model               | Prefill | Decode, MTP off | Decode, MTP on |
-| ------------------- | ------: | --------------: | -------------: |
-| Qwen4 35B-A3B       |   2,409 |           135.8 |          226.4 |
-| Qwen 3.8 27B        |     783 |            32.7 |           79.6 |
-| Muse Glimmer 30B    |     843 |            33.3 |              — |
-| Inkling 2 Mini Q4_0 |     781 |            81.9 |           82.5 |
+| Model                | Prefill | Decode, drafting off | Decode, drafting on |
+| -------------------- | ------: | -------------------: | ------------------: |
+| Qwen4 35B-A3B        |   2,613 |                154.6 |               318.8 |
+| Muse Glimmer 1.5 30B |   3,354 |                 45.0 |               136.4 |
+| Inkling 2 Mini Q4_0  |   1,252 |                 88.8 |               102.8 |
+| Qwen 3.8 27B         |     788 |                 32.3 |                77.4 |
 
-- **Qwen 3.8 27B:** drafting changed the greedy text on three of the four
-  prompts, including this one. Those MTP-on rows carry a caution on the
-  dashboard.
-- **Muse Glimmer 30B** was measured with drafting off only.
-- **Inkling 2 Mini** drafts with the separate DSpark model rather than an MTP
-  block. On these short prompts DSpark does not pay off: 69–86 tok/s across
-  the four workloads, against 81–85 with drafting off.
+- Drafting changed no text: every model wrote the same reply with it on and
+  off, for all four prompts.
+- **Muse Glimmer 1.5 30B** ran on its packed engine, the default from 0.6.0.
+  Over the four workloads it decodes at 119–154 tok/s with drafting and 45
+  without.
+- **Inkling 2 Mini** gains least: 91–103 tok/s with DSpark over the four
+  workloads, 87–90 without.
+- **Qwen 3.8 27B:** 64–77 tok/s with its MTP head over the four workloads,
+  32–33 without.
 - The [benchmark dashboard](https://zolotukhin.ai/zinc/benchmarks/) has every
   GPU and workload, the slowest and fastest run behind each median, and the
   build and date of each result.
@@ -185,66 +187,61 @@ tokens, then a 256-token reply):
 ### Long context
 
 Qwen4 defaults to a 393,216-token context (262,144 before 0.5.1), with the KV
-cache in 8-bit (Q8) blocks past 131,072 tokens. The model itself allows
-1,048,576. At the default ZINC holds 28.7 GiB after loading and peaks at
-31.5 GiB on the 32 GB R9700. `-c 524288` fits there as well.
+cache in 8-bit (Q8) blocks past 131,072 tokens. ZINC then holds 28.8 GiB after
+loading and peaks at 31.5 GiB on the 32 GB R9700.
 
 Builds from `main` after 0.5.1 also take `-c 1048576`, the model's whole window.
 The cache of the first 262,144 tokens stays on the card, and longer
-conversations keep the rest in system memory, up to 9.3 GiB of it. A
-1,015,125-token prompt took 130 s to read, and all three codes planted in it
-were recalled. Replies after prompts of 34,000 to 1,015,125 tokens ran at 241 to
-268 tok/s with MTP drafting and at 148 to 121 tok/s without
+conversations keep the rest in system memory, up to 9.3 GiB of it
 ([details](docs/ROCM_NATIVE_CONTEXT.md#past-what-the-card-holds)).
 
-Time to read a prompt, measured on 2026-12-18 with the code 0.5.1 ships:
+Time to read a prompt with `-c 1048576`, and tokens per second for a greedy reply
+of 256 tokens after it (41 after the longest), measured on 2026-12-26 with `main`
+at `0dc174a1`:
 
-| Context (`-c`)        | Prompt         |   Time |     Prefill |
-| --------------------- | -------------- | -----: | ----------: |
-| 393,216 (the default) | 34,224 tokens  |  5.2 s | 6,601 tok/s |
-|                       | 142,016 tokens | 22.6 s | 6,292 tok/s |
-|                       | 387,090 tokens | 68.8 s | 5,624 tok/s |
-| 524,288               | 510,743 tokens | 99.1 s | 5,154 tok/s |
+| Prompt           |    Time |      Prefill | Decode, drafting off | Decode, drafting on |
+| ---------------- | ------: | -----------: | -------------------: | ------------------: |
+| 34,443 tokens    |   3.2 s | 10,841 tok/s |                  148 |                 224 |
+| 142,013 tokens   |  13.8 s | 10,303 tok/s |                  146 |                 255 |
+| 392,959 tokens   |  41.8 s |  9,412 tok/s |                  137 |                 253 |
+| 1,015,125 tokens | 128.4 s |  7,905 tok/s |                  122 |                 228 |
 
-- **Decode after long prompts** barely slows. Tokens per second for a 256-token
-  reply at the default context, without and with MTP drafting, against 0.5.0
-  at its own default of 262,144 tokens (measured 2026-12-24):
-
-  | After a prompt of | 0.5.1 (MTP off / on) | 0.5.0 (MTP off / on) |
-  | ----------------- | -------------------: | -------------------: |
-  | 4,283 tokens      |            131 / 186 |            124 / 175 |
-  | 26,409 tokens     |            129 / 186 |            123 / 167 |
-  | 145,378 tokens    |            122 / 187 |            116 / 166 |
-  | 228,954 tokens    |            120 / 168 |            115 / 160 |
-  | 334,811 tokens    |            118 / 165 |                    – |
-
-- **Recall:** in a 25-minute test of the default, codes were planted in 36
-  prompts of up to about 380,000 tokens, and every one was recalled.
+- **At the default context** the first three take 3.3, 14.1 and 41.4 seconds, and
+  their replies are the same, at the same speed.
+- **Against 0.5.1:** a 327,699-token prompt is read in 34.2 s instead of 58.9 s, and
+  a reply after 298,202 tokens runs at 206 tok/s instead of 162, or 141 instead of
+  118 with drafting off.
+- **Recall:** three codes planted in the 1,015,125-token prompt were all found. In
+  a 25-minute test of the default, codes were planted in 36 prompts of up to
+  about 380,000 tokens, and every one was recalled.
+- **Conversations that take turns** are kept: with a chat title in between, the
+  next turn of a 371,440-token conversation begins after 0.16 seconds. In 0.5.1
+  it takes 68.
 
 ### Several requests at once
 
-`--parallel 2` to `8` serves that many requests together. The slots share
-262,144 tokens of Q8 KV cache, so at `--parallel 8` each slot holds 32,768
-tokens. Each request gets the reply it
-would get alone: the same greedy tokens, and for a seeded sampled request the
-same draws. Measured on main `be6bea16` (2026-12-18) with 512-token replies
-after 68- to 73-token prompts. The total counts the tokens all clients received
-per second of wall time while every request was decoding:
+`--parallel 2` to `8` serves that many requests together. Each request gets the
+reply it would get alone: the same greedy tokens, and for a seeded sampled request
+the same draws. Each slot takes a conversation of up to 262,144 tokens, or up to
+1,048,576 with `-c`. The slots share GPU memory for 262,144 tokens, and what does
+not fit goes to system memory. In 0.5.1 each slot had a fixed part of the 262,144.
 
-| Requests at once | Total, greedy | Total, temperature 1 | Each request, greedy |
-| ---------------: | ------------: | -------------------: | -------------------: |
-|                8 |         466.5 |                459.1 |                 57.6 |
-|                4 |         348.8 |                342.8 |                 86.6 |
-|                2 |         226.9 |                225.0 |                113.2 |
+Measured on 2026-12-26 with `main` at `0dc174a1`: 512-token replies after 68- to
+73-token prompts. The total counts the tokens all clients received per second of
+wall time while every request was decoding:
 
-Temperature 1 uses the default top-k of 64. After 3,239- to 4,314-token
-prompts, eight requests decode 444.1 tok/s in total. One request alone on the
-default server drafts with MTP and decodes 184 tok/s greedy and 166 at
-temperature 1 (256-token replies, prompt included). Request slots do not
-draft, so one user is better served by `--parallel 1`.
-Each slot keeps its conversation's prompt, so a returning conversation
-prefills only its new turn: four 52K to 56K-token conversations took 1.4 s
-for their second turn together, against 33.9 s without
+| Requests at once | Total, greedy | Total, temperature 1 | Each request, greedy | 0.5.1, total, greedy |
+| ---------------: | ------------: | -------------------: | -------------------: | -------------------: |
+|                8 |         570.2 |                559.6 |                 70.3 |                466.7 |
+|                4 |         472.1 |                467.3 |                117.2 |                345.7 |
+|                2 |         352.1 |                339.4 |                175.6 |                226.2 |
+
+Temperature 1 uses the default top-k of 64. One request alone on the default
+server decodes 239 tok/s greedy and 213 at temperature 1 (256-token replies, prompt
+included), so one user is better served by `--parallel 1`.
+
+A long prompt pauses every 0.3 to 0.5 seconds, so that the other requests go on.
+Each slot keeps its conversation, and a returning one prefills only its new turn
 ([serving](docs/ROCM.md#qwen4-35b-a3b)).
 
 ### Reproduce or read more
