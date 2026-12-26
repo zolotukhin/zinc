@@ -193,11 +193,12 @@ it made. In order, each would begin about 2.5 µs after the last one's end. In p
 of up to 64 rows they start early instead: their blocks of threads take whatever
 room there is and wait in the kernel until a counter says that it is their turn
 (`take_turn`). Meanwhile they ask for the first 3 MB of the next weight matrix, since
-the small launches between the products leave the memory idle. A product's blocks
-also reserve shared memory that they do not use, so that every processor gets the same
-number of them. The two feed-forward products are one launch, whose 128 blocks stay
-and draw one piece of work after another. All this saves 1.5 ms a pass. The
-arithmetic is in `src/compute/launch_chain.zig`; nothing in it changes a result.
+the small launches between the products leave the memory idle. The blocks of the
+products, the norms and the attention also reserve shared memory that they do not
+use, so that they spread over all processors. The two feed-forward products are one
+launch, whose 128 blocks stay and draw one piece of work after another. All this
+saves 1.5 ms a pass. The arithmetic is in `src/compute/launch_chain.zig`; nothing in
+it changes a result.
 
 **Products** run on the 4-bit matrix instruction, which multiplies 16 rows by 16
 matrix rows, 32 values deep. The 8-bit inputs go through it as two halves of 4
@@ -211,10 +212,15 @@ change the generator, not `glimmer_loops.cu`.
 
 **Attention** splits a row's keys into spans that depend on its position only, 128
 keys each in the 39 sliding layers and up to 32 spans in the 13 global ones, and
-adds the spans' partial results in order. Passes of 96 rows and more, which are
-always prompts, fold the spans of eight rows in one launch group
-(`glimmer_attention_fold`), because the partial results of 256 rows would not fit
-the card's last-level cache.
+adds the spans' partial results in order. Most passes do both in one launch
+(`glimmer_attention_fold`): a group of eight waves takes a few rows of one text and
+one of the two key heads, walks through all their keys and keeps the sums in
+registers. In passes of up to 64 rows it takes one or two rows, which gives every
+processor a group. In longer ones, which are prompts, it takes eight, so that keys and
+values come from the caches once for all of them. A few rows far into a text do not make
+enough groups to keep every processor busy. For them one launch computes the spans side
+by side and a second one adds them up. All of these give the same bits; `foldRows` in
+`src/compute/glimmer_rows.zig` has the limits.
 
 **Trees.** The keys and values of a tree's rows stay in records of their own. The
 next pass first copies those of the accepted rows into the caches, and gives the

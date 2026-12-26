@@ -71,7 +71,9 @@ const Kernel = enum {
     glimmer_front_t2,
     glimmer_front_t4,
     glimmer_attention,
-    glimmer_attention_fold,
+    glimmer_attention_fold_r1,
+    glimmer_attention_fold_r2,
+    glimmer_attention_fold_r8,
     glimmer_finish,
     glimmer_product_t1,
     glimmer_product_t2,
@@ -97,7 +99,10 @@ const Kernel = enum {
 pub const EmbedPush = extern struct { eps: f32, raw: u32 = 0 };
 pub const NormPush = extern struct { tiles: u32, eps_after: f32, eps: f32, after: u32, first: u32, tap: u32 };
 const FrontPush = extern struct { tiles: u32, rows: u32, rope: u32, eps: f32, query_scale: f32, slot_blocks: u32, head_blocks: u32, block_mask: u32 };
-const AttentionPush = extern struct { window: u32, slot_blocks: u32, head_blocks: u32, block_mask: u32, spans: u32 };
+/// What rows see of a layer's caches, and where it is.
+const View = extern struct { window: u32, slot_blocks: u32, head_blocks: u32, block_mask: u32 };
+const AttentionPush = extern struct { view: View, spans: u32 };
+const FoldPush = extern struct { view: View, tiles: u32 };
 const FinishPush = extern struct { tiles: u32, spans: u32, kind: u32 };
 pub const ProductPush = extern struct { groups: u32, tiles: u32, rows: u32, stride: u32 };
 const FeedPush = extern struct { tiles: u32, rows: u32, early: u32, ticket: u32, ready: u32 };
@@ -181,7 +186,10 @@ pub const Launcher = struct {
         self.chain.expect(first, bytes);
     }
 
-    pub fn launch(self: *Launcher, cmd: *command.CudaCommand, pipe: *const pipeline.CudaPipeline, grid: [3]u32, threads: u32, buffers: []const *const Buffer, push: anytype) void {
+    /// Each block takes `room` bytes of shared memory or more, a product's what
+    /// launch_chain.share says: small blocks that start early would otherwise
+    /// crowd into the processors that fall idle first.
+    pub fn launch(self: *Launcher, cmd: *command.CudaCommand, pipe: *const pipeline.CudaPipeline, grid: [3]u32, threads: u32, buffers: []const *const Buffer, push: anytype, room: u32) void {
         const Push = extern struct { push: @TypeOf(push), turn: launch_chain.Turn };
         const blocks = grid[0] * grid[1] * grid[2];
         const ahead = self.matrix orelse &self.counts;
@@ -194,7 +202,7 @@ pub const Launcher = struct {
         const block = [3]u32{ threads, 1, 1 };
         if (comptime is_rocm) {
             if (self.early and !self.ordered)
-                return cmd.dispatchUnordered(pipe, grid, block, list[0 .. buffers.len + 2], &all, @sizeOf(Push), if (is_product) launch_chain.padding(blocks, @intCast(pipe.shared_mem)) else 0);
+                return cmd.dispatchUnordered(pipe, grid, block, list[0 .. buffers.len + 2], &all, @sizeOf(Push), launch_chain.padding(if (is_product) launch_chain.share(blocks) else room, pipe.shared_mem));
         }
         self.ordered = false;
         cmd.dispatch(pipe, grid, block, list[0 .. buffers.len + 2], &all, @sizeOf(Push), 0);
@@ -321,8 +329,6 @@ pub const ForwardGlimmer = struct {
     /// position it wants to know of.
     fresh: Buffer = none,
     draft_from: u32 = 0,
-    /// Passes over that many rows of prompts or more fold their attention.
-    fold_from: u32 = plan.fold_rows,
     /// Whether the drafter's taps hold the last tree's rows.
     tapped: bool = false,
     trees: [drafting.max_texts]tree.Tree = @splat(.{ .steps = .{}, .depth = 0 }),
@@ -664,7 +670,11 @@ pub const ForwardGlimmer = struct {
 
     /// The next launch of a pass.
     fn launch(self: *ForwardGlimmer, cmd: *command.CudaCommand, kernel: Kernel, grid: [3]u32, threads: u32, buffers: []const *const Buffer, push: anytype) void {
-        self.launcher.launch(cmd, &self.pipes[@backingInt(kernel)], grid, threads, buffers, push);
+        self.launcher.launch(cmd, &self.pipes[@backingInt(kernel)], grid, threads, buffers, push, switch (kernel) {
+            .glimmer_norm => 32 << 10,
+            .glimmer_attention_fold_r1, .glimmer_attention_fold_r2, .glimmer_attention_fold_r8 => 64 << 10,
+            else => 0,
+        });
     }
 
     /// A launch that is no part of the chain: it and the next one wait in the queue.
@@ -699,10 +709,11 @@ pub const ForwardGlimmer = struct {
         }
         _ = shim.rocm_direct_launches(ctx, 1);
         buffer.upload(ctx, &self.ids, std.mem.sliceAsBytes(ids[0..n]));
-        const folds = !trees and n >= self.fold_from;
+        var folds: [2]?u32 = undefined;
         var span_count: [2]u32 = undefined;
-        for ([_]plan.Kind{ .sliding, .global }, &span_count) |kind, *count| {
-            const spans = if (folds) plan.planFolds(kind, rows[0..n], self.span_plan) else plan.planSpans(kind, rows[0..n], self.span_plan);
+        for ([_]plan.Kind{ .sliding, .global }, &folds, &span_count) |kind, *fold, *count| {
+            fold.* = plan.foldRows(kind, rows[0..n], trees);
+            const spans = if (fold.*) |most| plan.planFolds(kind, rows[0..n], most, self.span_plan) else plan.planSpans(kind, rows[0..n], self.span_plan);
             count.* = @intCast(spans.len);
             buffer.upload(ctx, &self.spans[@backingInt(kind)], std.mem.sliceAsBytes(spans));
         }
@@ -759,25 +770,31 @@ pub const ForwardGlimmer = struct {
                 .block_mask = block_mask,
             });
             const spans = &self.spans[@backingInt(kind)];
-            const attend = AttentionPush{
+            const view = View{
                 .window = if (kind == .sliding) plan.window else 0,
                 .slot_blocks = kv_heads * head_blocks,
                 .head_blocks = head_blocks,
                 .block_mask = block_mask,
-                .spans = plan.max_spans,
             };
             const tasks = [3]u32{ span_count[@backingInt(kind)], kv_heads, 1 };
             self.launcher.expect(&layer.out);
-            if (folds) {
-                self.launch(&cmd, .glimmer_attention_fold, tasks, 256, &.{ &self.queries, &layer.cache, &self.row_plan, spans, &self.partials }, attend);
+            if (folds[@backingInt(kind)]) |most| {
+                const kernel: Kernel = switch (most) {
+                    1 => .glimmer_attention_fold_r1,
+                    2 => .glimmer_attention_fold_r2,
+                    else => .glimmer_attention_fold_r8,
+                };
+                self.launch(&cmd, kernel, tasks, 256, &.{
+                    &self.queries, &layer.cache, &self.tails, &self.row_plan, spans, &self.gates, &self.x_out.values, &self.x_out.scales,
+                }, FoldPush{ .view = view, .tiles = t.count });
             } else {
-                self.launch(&cmd, .glimmer_attention, tasks, 512, &.{ &self.queries, &layer.cache, &self.tails, &self.row_plan, spans, &self.partials }, attend);
+                self.launch(&cmd, .glimmer_attention, tasks, 512, &.{ &self.queries, &layer.cache, &self.tails, &self.row_plan, spans, &self.partials }, AttentionPush{ .view = view, .spans = plan.max_spans });
+                self.launch(&cmd, .glimmer_finish, .{ n, 1, 1 }, 512, &.{ &self.partials, &self.gates, &self.row_plan, &self.x_out.values, &self.x_out.scales }, FinishPush{
+                    .tiles = t.count,
+                    .spans = plan.max_spans,
+                    .kind = @backingInt(kind),
+                });
             }
-            self.launch(&cmd, .glimmer_finish, .{ n, 1, 1 }, 512, &.{ &self.partials, &self.gates, &self.row_plan, &self.x_out.values, &self.x_out.scales }, FinishPush{
-                .tiles = t.count,
-                .spans = plan.max_spans,
-                .kind = @backingInt(kind),
-            });
             self.product(&cmd, &layer.out, &self.x_out, attn_width, n, t);
             self.launcher.expect(&layer.gate_up);
             self.norm(&cmd, layer.after_attn, layer.ffn_norm, .{ .rows = n, .tiles = t.count });

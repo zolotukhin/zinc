@@ -19,16 +19,19 @@ pub const processors = 32;
 const processor_shared = 128 << 10;
 const block_shared = 64 << 10;
 
-/// Shared memory for each of a product's `blocks` to take beyond its `own`, so
-/// that every processor gets the same number of them. Blocks that start early
-/// would otherwise crowd into the processors that fall idle first.
+/// Shared memory for each of a product's `blocks` to take, so that every
+/// processor gets the same number of them. Blocks that start early would
+/// otherwise crowd into the processors that fall idle first.
 /// @returns 0 for so many blocks that they fill every processor, or so few that
 /// none needs to take two.
-pub fn padding(blocks: u32, own: u32) u32 {
-    const share = std.math.divCeil(u32, blocks, processors) catch unreachable;
-    if (share < 2 or share > 4) return 0;
-    const each = @min(processor_shared / share & ~@as(u32, 1023), block_shared);
-    return each -| std.mem.alignForward(u32, own, 16);
+pub fn share(blocks: u32) u32 {
+    const each = std.math.divCeil(u32, blocks, processors) catch unreachable;
+    return if (each < 2 or each > 4) 0 else @min(processor_shared / each & ~@as(u32, 1023), block_shared);
+}
+
+/// What a block with `own` shared memory takes beyond it to have `room`.
+pub fn padding(room: u32, own: u32) u32 {
+    return room -| std.mem.alignForward(u32, own, 16);
 }
 
 /// What a launch's blocks need to know of the chain (glimmer.cu has the same).
@@ -152,12 +155,12 @@ test "no launch asks for a page outside the matrix or for one twice" {
 
 test "padding gives every processor the same number of blocks" {
     // One block, or none, to a processor: nothing to even out.
-    try std.testing.expectEqual(@as(u32, 0), padding(32, 32 << 10));
+    try std.testing.expectEqual(@as(u32, 0), share(32));
     // Two take all of a processor's shared memory, three and four a part of it each.
-    try std.testing.expectEqual(@as(u32, 32 << 10), padding(52, 32 << 10));
-    try std.testing.expectEqual(@as(u32, (42 << 10) - (32 << 10)), padding(80, 32 << 10));
-    try std.testing.expectEqual(@as(u32, 24 << 10), padding(128, 8 << 10));
+    try std.testing.expectEqual(@as(u32, 32 << 10), padding(share(52), 32 << 10));
+    try std.testing.expectEqual(@as(u32, (42 << 10) - (32 << 10)), padding(share(80), 32 << 10));
+    try std.testing.expectEqual(@as(u32, 24 << 10), padding(share(128), 8 << 10));
     // No room beside what they use, or more than fit at once anyway.
-    try std.testing.expectEqual(@as(u32, 0), padding(128, (32 << 10) - 8));
-    try std.testing.expectEqual(@as(u32, 0), padding(312, 8 << 10));
+    try std.testing.expectEqual(@as(u32, 0), padding(share(128), (32 << 10) - 8));
+    try std.testing.expectEqual(@as(u32, 0), padding(share(312), 8 << 10));
 }

@@ -17,11 +17,8 @@ pub const block = 16;
 pub const ring = 4096;
 /// Rows that share one launch group of attention.
 pub const group = 16;
-/// Rows of a fold: a group that walks through all keys of its rows.
+/// The most rows of a fold: a group that walks through all keys of its rows.
 pub const fold_group = 8;
-/// A pass over that many rows or more, all of whose keys are in the caches,
-/// takes folds. With fewer of them, many processors would have nothing to do.
-pub const fold_rows = 96;
 /// The most spans a row has.
 pub const max_spans = 32;
 /// Keys of a sliding layer's span, as a power of two.
@@ -173,14 +170,30 @@ pub fn planSpans(kind: Kind, rows: []const Row, out: []Span) []Span {
     return out[0..n];
 }
 
-/// The same rows' keys as folds: one entry a group, for all of its spans. Every
-/// row then has one partial result, which `spans` says.
+/// How many rows a fold of one kind of layer takes at most in a pass of these,
+/// or null where spans are faster. A fold goes through all of its rows' keys on
+/// one processor, so there have to be enough of them to keep all 32 busy, and
+/// there is one for each of the two K/V heads: with few rows, one or two rows a
+/// fold, and none where a row has many keys. Longer passes read their keys
+/// once for `fold_group` rows. Such folds read them from the caches only, so
+/// they are not for `trees`.
+pub fn foldRows(kind: Kind, rows: []const Row, trees: bool) ?u32 {
+    const n = rows.len;
+    var last: u32 = 0;
+    for (rows) |row| last = @max(last, row.pos);
+    const worth = if (kind == .sliding) n >= 4 else if (n <= 12) false else if (n <= 32) last < 8192 else if (n <= 64) last < 32768 else true;
+    if (!worth) return null;
+    return if (n <= 32) 1 else if (n <= 64 or trees) 2 else fold_group;
+}
+
+/// The same rows' keys as folds: one entry a group of up to `most` rows, for all
+/// of its spans.
 /// @returns The part of `out` that was filled.
-pub fn planFolds(kind: Kind, rows: []Row, out: []Span) []Span {
+pub fn planFolds(kind: Kind, rows: []const Row, most: u32, out: []Span) []Span {
     var n: usize = 0;
     var from: u32 = 0;
     while (from < rows.len) {
-        const g = Group.of(kind, rows[from..], fold_group);
+        const g = Group.of(kind, rows[from..], most);
         out[n] = .{
             .row = from,
             .rows = g.rows,
@@ -189,7 +202,6 @@ pub fn planFolds(kind: Kind, rows: []Row, out: []Span) []Span {
             .end = g.last + 1,
             .shift = g.shift,
         };
-        for (rows[from..][0..g.rows]) |*row| row.spans[@backingInt(kind)] = 1;
         n += 1;
         from += g.rows;
     }
@@ -233,23 +245,43 @@ test "a row's spans cover its keys once, however the pass is made up" {
     }
 }
 
+test "folds are for passes that have enough of them" {
+    var rows: [max_rows]Row = undefined;
+    const Case = struct { rows: usize, last: u32, trees: bool = false, sliding: ?u32, global: ?u32 };
+    for ([_]Case{
+        .{ .rows = 1, .last = 100, .sliding = null, .global = null },
+        .{ .rows = 4, .last = 100, .sliding = 1, .global = null },
+        .{ .rows = 16, .last = 8191, .sliding = 1, .global = 1 },
+        .{ .rows = 16, .last = 8192, .trees = true, .sliding = 1, .global = null },
+        .{ .rows = 64, .last = 32767, .trees = true, .sliding = 2, .global = 2 },
+        .{ .rows = 64, .last = 32768, .sliding = 2, .global = null },
+        .{ .rows = 65, .last = 1 << 20, .sliding = 8, .global = 8 },
+        .{ .rows = max_rows, .last = 300, .sliding = 8, .global = 8 },
+        .{ .rows = max_rows, .last = 300, .trees = true, .sliding = 2, .global = 2 },
+    }) |case| {
+        for (rows[0..case.rows], 0..) |*row, i| row.* = plainRow(.{ .id = 0, .pos = case.last - @as(u32, @intCast(i)), .slot = 0 });
+        try std.testing.expectEqual(case.sliding, foldRows(.sliding, rows[0..case.rows], case.trees));
+        try std.testing.expectEqual(case.global, foldRows(.global, rows[0..case.rows], case.trees));
+    }
+}
+
 test "a row is in one fold, which has all of its keys" {
     var out: [max_rows]Span = undefined;
     var rows: [max_rows]Row = undefined;
     for ([_]u32{ 0, 100, 2040, 4090, 8190, 131000, 1048300 }) |start| {
         for (&rows, 0..) |*row, i| row.* = plainRow(.{ .id = 0, .pos = start + @as(u32, @intCast(i)), .slot = @intCast(i / 100) });
         for ([_]Kind{ .sliding, .global }) |kind| {
-            const folds = planFolds(kind, &rows, &out);
+            const most = 1 + start % fold_group;
+            const folds = planFolds(kind, &rows, most, &out);
             var next: u32 = 0;
             for (folds) |fold| {
                 try std.testing.expectEqual(next, fold.row);
-                try std.testing.expect(fold.rows > 0 and fold.rows <= fold_group);
+                try std.testing.expect(fold.rows > 0 and fold.rows <= most);
                 try std.testing.expectEqual(@as(u32, 0), fold.key % (@as(u32, 1) << @intCast(fold.shift)));
                 for (rows[fold.row..][0..fold.rows]) |row| {
                     try std.testing.expectEqual(row.slot, fold.slot);
                     try std.testing.expectEqual(@as(u32, spanShift(kind, row.pos)), fold.shift);
                     try std.testing.expect(fold.key <= firstKey(kind, row.pos) and fold.end > row.pos);
-                    try std.testing.expectEqual(@as(u32, 1), row.spans[@backingInt(kind)]);
                 }
                 next += fold.rows;
             }

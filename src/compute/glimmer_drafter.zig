@@ -376,7 +376,7 @@ pub const Drafter = struct {
 
     /// The next launch of a pass, part of the engine's chain.
     fn launch(self: *const Drafter, cmd: *command.CudaCommand, kernel: Kernel, grid: [3]u32, threads: u32, buffers: []const *const Buffer, push: anytype) void {
-        self.shared.launcher.launch(cmd, &self.pipes[@backingInt(kernel)], grid, threads, buffers, push);
+        self.shared.launcher.launch(cmd, &self.pipes[@backingInt(kernel)], grid, threads, buffers, push, 0);
     }
 
     fn launchAlone(self: *const Drafter, cmd: *command.CudaCommand, kernel: Kernel, grid: [3]u32, threads: u32, buffers: []const *const Buffer, push: anytype) void {
