@@ -109,6 +109,10 @@ void     cuda_free_buffer(CudaBuf* buf);
 // compile/link failure (compile log goes to stderr).
 CudaPipe* cuda_create_pipeline(CudaCtx* ctx, const char* cu_source, const char* fn_name,
                                const char* const* opts, uint32_t n_opts);
+// ROCm: the same for an engine whose kernels have a source file of their own.
+// The context keeps one compiled module for each number: 0 is
+// cuda_create_pipeline's, 1 glimmer.cu's.
+CudaPipe* rocm_create_pipeline(CudaCtx* ctx, uint32_t module, const char* source, const char* fn_name);
 // Load a precompiled cubin/PTX module and resolve `fn_name` (offline nvcc path).
 CudaPipe* cuda_create_pipeline_from_image(CudaCtx* ctx, const void* image, size_t image_size,
                                           const char* fn_name);

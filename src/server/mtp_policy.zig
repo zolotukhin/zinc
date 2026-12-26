@@ -67,6 +67,11 @@ pub const DecodeLimits = struct {
     pub fn outputTokens(self: DecodeLimits) u32 {
         return @min(self.max_tokens, self.max_context -| self.initial_position);
     }
+
+    /// How many drafts a cycle may take after `produced` tokens, the last one at `position`.
+    pub fn draftBudget(self: DecodeLimits, produced: u32, position: u32) u32 {
+        return draftBudgetForLimit(self.draft_limit, self.outputTokens() -| produced, position, self.max_context);
+    }
 };
 
 fn stops(token: u32, limits: DecodeLimits) bool {
@@ -104,7 +109,7 @@ pub const Progress = struct {
 pub fn decodeCycle(ctx: anytype, limits: DecodeLimits, at: *Progress, stats: *Result) !bool {
     const max_tokens = limits.outputTokens();
     if (at.produced >= max_tokens or ctx.isCancelled()) return false;
-    const budget = draftBudgetForLimit(limits.draft_limit, max_tokens - at.produced, at.position, limits.max_context);
+    const budget = limits.draftBudget(at.produced, at.position);
     if (budget == 0) return false;
     const result = try ctx.cycle(at.next, at.position, budget, limits.eos);
     stats.used = true;

@@ -18,6 +18,11 @@
 //!       Prefill, then greedy decode; prints each step's argmax and a hash of
 //!       its F32 logits, to compare two builds bit for bit at a given context.
 //!
+//!   ./scripts/zig.sh build rocm-dbg -Dbackend=rocm -- glimmer <ids|@file> <model.gguf>
+//!       The packed Glimmer engine against itself: chunks of several sizes,
+//!       texts side by side and trees of drafts must give the same bits. Then
+//!       the time of a pass by its rows.
+//!
 //!   ./scripts/zig.sh build rocm-dbg -Dbackend=rocm -- quantize-rows
 //!       Bitwise CPU packing reference across the Y-grid limit, with guards.
 //!
@@ -34,6 +39,9 @@ const buffer = @import("cuda/buffer.zig");
 const command = @import("cuda/command.zig");
 const scheduler = @import("scheduler/scheduler.zig");
 const prefill_policy = @import("compute/prefill_policy.zig");
+const glimmer_rows = @import("compute/glimmer_rows.zig");
+const is_rocm = std.mem.eql(u8, @import("build_options").backend, "rocm");
+const forward_glimmer = if (is_rocm) @import("compute/forward_glimmer.zig") else struct {};
 
 /// Drives either the qwen35/qwen36 (`ForwardCuda`) or gemma4 (`ForwardGemma`)
 /// decode engine, selected from the model architecture. Both expose the same
@@ -490,6 +498,11 @@ pub fn main(process_init: std.process.Init) !void {
         const ctx_len: u32 = if (args.next()) |c| try std.fmt.parseInt(u32, c, 10) else 0;
         const path_kind = args.next() orelse "cli";
         try contextTraceMode(allocator, ids_arg, ngen, model_path, ctx_len, std.mem.eql(u8, path_kind, "slot"));
+    } else if (std.mem.eql(u8, first, "glimmer")) {
+        const ids_arg = args.next() orelse return error.TokenIdsRequired;
+        const model_path = args.next() orelse return error.ModelPathRequired;
+        if (comptime !is_rocm) return error.RequiresRocm;
+        try glimmerMode(allocator, ids_arg, model_path);
     } else if (std.mem.eql(u8, first, "pfcheck")) {
         const ids_arg = args.next() orelse return error.TokenIdsRequired;
         const model_path = args.next() orelse DEFAULT_MODEL;
@@ -2728,6 +2741,303 @@ fn contextTraceMode(allocator: std.mem.Allocator, ids_arg: []const u8, ngen: u32
     if (score.n > 0) std.debug.print("CTXTRACE forced n={d} mean_nll={d:.4} mean_capped_nll={d:.4} top1={d}/{d}\n", .{
         score.n, score.nll / @as(f64, @floatFromInt(score.n)), score.capped / @as(f64, @floatFromInt(score.n)), score.top1, score.n,
     });
+}
+
+/// The packed Glimmer engine against itself. A row's next token and logit must
+/// have the same bits whether its text is read token by token, in chunks of
+/// any size, beside other texts or as a branch of a tree of drafts. The
+/// reference is the text read alone, 64 tokens at a time. Of a text above
+/// 20,000 tokens only the end is checked. GLIMMER_TURNS=1 only holds a
+/// conversation.
+fn glimmerMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_path: []const u8) !void {
+    const Token = glimmer_rows.Token;
+    const Next = forward_glimmer.Next;
+    const Check = struct {
+        rows: usize = 0,
+        different: usize = 0,
+
+        fn compare(self: *@This(), what: []const u8, pos: usize, want: Next, got: Next) void {
+            self.rows += 1;
+            if (want.token == got.token and @as(u32, @bitCast(want.logit)) == @as(u32, @bitCast(got.logit))) return;
+            self.different += 1;
+            if (self.different <= 24) std.debug.print("GLIMMER {s}, position {d}: token {d} logit {d}, not {d} {d}\n", .{ what, pos, got.token, got.logit, want.token, want.logit });
+        }
+
+        fn report(self: *@This(), what: []const u8) void {
+            std.debug.print("GLIMMER {s}: {d} rows, {d} different\n", .{ what, self.rows, self.different });
+        }
+    };
+    const ids = try parseIdList(allocator, ids_arg);
+    defer allocator.free(ids);
+    var dev = try device.CudaDevice.initBest(allocator);
+    defer dev.deinit();
+    var model = try loader.Model.load(allocator, dev.ctx, model_path);
+    defer model.deinit();
+    var timer = try host_io.Timer.start();
+    const long = ids.len > 20_000;
+    const turns_only = host_io.getenv("GLIMMER_TURNS") != null;
+    const fwd = try forward_glimmer.ForwardGlimmer.init(allocator, &model, @intCast(if (long) ids.len + 64 else 2 * ids.len + 64), if (long) 1 else 3);
+    defer fwd.deinit();
+    const shim = @import("cuda/c.zig").shim;
+    std.debug.print("GLIMMER engine ready in {d} ms, {d:.2} GiB free\n", .{ timer.read() / 1_000_000, @as(f64, @floatFromInt(shim.cuda_free_memory(dev.ctx))) / (1 << 30) });
+
+    const want = try allocator.alloc(Next, ids.len);
+    defer allocator.free(want);
+    var tokens: [glimmer_rows.max_rows]Token = undefined;
+    var got: [glimmer_rows.max_tree]Next = undefined;
+    const Read = struct {
+        fn chunk(engine: *forward_glimmer.ForwardGlimmer, text: []const u32, at: usize, n: usize, slot: u32, buf: []Token, out: []Next) !void {
+            for (buf[0..n], text[at..][0..n], at..) |*t, id, pos| t.* = .{ .id = id, .pos = @intCast(pos), .slot = slot };
+            try engine.step(buf[0..n], null, out);
+        }
+    };
+    const from: usize = if (long) ids.len - 1024 else 0;
+    var at: usize = 0;
+    timer = try host_io.Timer.start();
+    while (at < from) : (at += @min(256, from - at)) try Read.chunk(fwd, ids, at, @min(256, from - at), 0, &tokens, got[0..0]);
+    if (long) std.debug.print("GLIMMER {d} tokens read in {d} ms\n", .{ from, timer.read() / 1_000_000 });
+    while (at < ids.len) : (at += @min(64, ids.len - at)) {
+        const n = @min(64, ids.len - at);
+        try Read.chunk(fwd, ids, at, n, 0, &tokens, want[at..][0..n]);
+    }
+    if (host_io.getenv("GLIMMER_SHOW") != null) for (want, 0..) |w, i| std.debug.print("GLIMMER next {d} {d} {d}\n", .{ i, w.token, w.logit });
+
+    // One token at a time at the start, where the window and the ring fill up, and at the end.
+    if (!turns_only) for ([_]usize{ 0, 5, 16, 17, 48, 100, 256 }) |size| {
+        var check = Check{};
+        var name: [32]u8 = undefined;
+        const what = try std.fmt.bufPrint(&name, "chunks of {d}", .{size});
+        at = from;
+        while (at < ids.len) {
+            const single = at < from + 40 or (at >= 2030 and at < 2070) or (at >= 4080 and at < 4120) or at + 20 >= ids.len;
+            const usual: usize = if (size > 0) size else if (single) 1 else 64;
+            const n = @min(usual, ids.len - at);
+            const out = got[0..@min(n, got.len)];
+            try Read.chunk(fwd, ids, at, n, 0, &tokens, out);
+            for (out, at + n - out.len..) |next, pos| check.compare(what, pos, want[pos], next);
+            at += n;
+        }
+        check.report(what);
+    };
+
+    // Three texts side by side, each at its own position.
+    if (ids.len > 1500 and !long and !turns_only) {
+        const starts = [3]usize{ 0, 1000, 37 };
+        const share = [3]usize{ 20, 1, 11 };
+        var alone: [3][]Next = undefined;
+        for (&alone, starts, 0..) |*list, start, slot| {
+            list.* = try allocator.alloc(Next, 400);
+            at = 0;
+            while (at < 400) : (at += 50) try Read.chunk(fwd, ids[start..], at, 50, @intCast(slot), &tokens, list.*[at..][0..50]);
+        }
+        defer for (alone) |list| allocator.free(list);
+        var check = Check{};
+        var done = [3]usize{ 0, 0, 0 };
+        while (done[0] < 400) {
+            var n: usize = 0;
+            for (starts, share, &done, 0..) |start, part, *d, slot| for (0..@min(part, 400 - d.*)) |_| {
+                tokens[n] = .{ .id = ids[start + d.*], .pos = @intCast(d.*), .slot = @intCast(slot) };
+                n += 1;
+                d.* += 1;
+            };
+            try fwd.step(tokens[0..n], null, got[0..n]);
+            for (tokens[0..n], got[0..n]) |t, next| check.compare("beside other texts", t.pos, alone[t.slot][t.pos], next);
+        }
+        check.report("beside other texts");
+    }
+
+    // Trees of 24, 64 and 9 rows: the text itself is a path from the root, the
+    // other rows are wrong turns. Each row must match its path read as text.
+    if (!turns_only) {
+        var check = Check{};
+        var random = std.Random.DefaultPrng.init(1);
+        for ([_]usize{ 5, 1000, 2040, 4085 }) |place| {
+            const start = if (long) from + place / 8 else place;
+            if (start + 200 > ids.len) continue;
+            at = from;
+            while (at < start) {
+                const n = @min(256, start - at);
+                try Read.chunk(fwd, ids, at, n, 0, &tokens, got[0..0]);
+                at += n;
+            }
+            for ([_]usize{ 24, 64, 9, 16, 33 }) |rows| {
+                var parents: [64]?u32 = undefined;
+                var right: [17]u32 = undefined;
+                var depth: usize = 1;
+                right[0] = 0;
+                parents[0] = null;
+                tokens[0] = .{ .id = ids[at], .pos = @intCast(at) };
+                for (1..rows) |i| {
+                    const next_right = i % 4 == 1 and depth < 12;
+                    var parent: u32 = if (next_right) right[depth - 1] else random.random().uintLessThan(u32, @intCast(i));
+                    while (tokens[parent].pos - at >= 15) parent = parents[parent].?;
+                    parents[i] = parent;
+                    tokens[i] = .{ .id = if (next_right) ids[at + depth] else random.random().uintLessThan(u32, 100_000), .pos = tokens[parent].pos + 1 };
+                    if (next_right) {
+                        right[depth] = @intCast(i);
+                        depth += 1;
+                    }
+                }
+                const tree = tokens;
+                try fwd.step(tree[0..rows], parents[0..rows], got[0..rows]);
+                const found = got;
+                fwd.keep(&tree, right[0..depth]);
+                // The next pass takes the right rows into the cache.
+                try Read.chunk(fwd, ids, at + depth, 1, 0, &tokens, got[0..1]);
+                check.compare("after a tree", at + depth, want[at + depth], got[0]);
+                for (0..rows) |i| {
+                    var path: [17]Token = undefined;
+                    var length: usize = 0;
+                    var up: ?u32 = @intCast(i);
+                    while (up) |row| : (up = parents[row]) {
+                        path[length] = tree[row];
+                        length += 1;
+                    }
+                    std.mem.reverse(Token, path[0..length]);
+                    try fwd.step(path[0..length], null, got[0..1]);
+                    check.compare("in a tree", tree[i].pos, got[0], found[i]);
+                }
+                for (right[0..depth], at..) |row, pos| check.compare("the right path", pos, want[pos], found[row]);
+                try Read.chunk(fwd, ids, at, depth, 0, &tokens, got[0..0]);
+                at += depth;
+            }
+        }
+        check.report("trees");
+    }
+
+    // A conversation: each prompt has the one before and then other tokens than
+    // the reply had. It goes on where the last prompt ended, from the ring after a
+    // short reply and from its copy after a long one, and must end like the text
+    // read in one go. So must the drafts for it, if there is a drafter.
+    if (ids.len >= 5000 and !long) {
+        const drafts = try fwd.mtpPrepare();
+        for (1..3) |slot| _ = fwd.setSlotDrafting(@intCast(slot), drafts);
+        defer for (1..3) |slot| {
+            _ = fwd.setSlotDrafting(@intCast(slot), false);
+        };
+        var check = Check{};
+        const turns = [_][2]usize{ .{ 1500, 700 }, .{ 2500, 2600 }, .{ 3300, 1700 }, .{ 4000, 5000 }, .{ 4001, 30 }, .{ 5000, 0 } };
+        var ended: usize = 0;
+        for (turns) |turn| {
+            const end = turn[0];
+            timer = try host_io.Timer.start();
+            const seed = try fwd.prefillBatchedSlot(ids[0..end], 1);
+            const ms = @as(f64, @floatFromInt(timer.read())) / 1e6;
+            check.compare("after a reused prefix", end - 1, want[end - 1], fwd.host.next[0]);
+            if (fwd.last_prefill_cached != ended) {
+                std.debug.print("GLIMMER a prompt of {d} went on at {d}, not {d}\n", .{ end, fwd.last_prefill_cached, ended });
+                check.different += 1;
+            }
+            std.debug.print("GLIMMER prompt of {d}, {d} of them there: {d:.1} ms\n", .{ end, fwd.last_prefill_cached, ms });
+            ended = end;
+            if (drafts) {
+                fwd.reuse = false;
+                defer fwd.reuse = true;
+                _ = try fwd.prefillBatchedSlot(ids[0..end], 2);
+                var out: [2]@TypeOf(fwd.*).Cycle = undefined;
+                var texts: [2]@TypeOf(fwd.*).Text = undefined;
+                for (&texts, 1..) |*text, slot| text.* = .{ .slot = @intCast(slot), .seed = seed, .pos = @intCast(end), .budget = 15 };
+                try fwd.cycle(&texts, std.math.maxInt(u32), &out);
+                check.rows += 1;
+                if (!std.mem.eql(u8, std.mem.asBytes(&fwd.proposals[0]), std.mem.asBytes(&fwd.proposals[1]))) {
+                    std.debug.print("GLIMMER the drafts after a prompt of {d} differ from a fresh text's\n", .{end});
+                    check.different += 1;
+                }
+            }
+            // The reply: other text, in passes of 50.
+            at = 0;
+            while (at < turn[1]) : (at += 50) {
+                for (tokens[0..50], at..) |*t, i| t.* = .{ .id = ids[(i * 7) % ids.len], .pos = @intCast(end + i), .slot = 1 };
+                try fwd.step(tokens[0..50], null, got[0..1]);
+            }
+        }
+        check.report("a conversation");
+    }
+    if (turns_only) return;
+
+    // Three replies, each alone and a token a pass, then all in the same passes
+    // with drafts (ZINC_DFLASH names the drafter): the likeliest tokens, draws,
+    // and draws with a repetition penalty.
+    if (try fwd.mtpPrepare() and !long) {
+        const sampling = @import("compute/candidate_sampler.zig");
+        const settings = [_]sampling.Params{
+            .{ .temperature = 0 },
+            .{ .temperature = 0.8, .top_p = 0.95, .top_k = 40 },
+            .{ .temperature = 1, .top_k = 0, .repetition_penalty = 1.1 },
+        };
+        const Glimmer = @TypeOf(fwd.*);
+        const length = 300;
+        var prompts: [settings.len][]const u32 = undefined;
+        var alone: [settings.len][length]u32 = undefined;
+        var samplers: [settings.len]sampling.Sampler = undefined;
+        for (&prompts, &alone, settings, &samplers, 0..) |*prompt, *reply, params, *sampler, i| {
+            prompt.* = ids[i * 700 ..][0 .. 300 - i * 80];
+            sampler.* = try .init(allocator, fwd.d.vocab, params, 17 + i);
+            const slot: u32 = @intCast(i);
+            // The drafter sees the text even when nobody asks it for drafts.
+            _ = fwd.setSlotDrafting(slot, true);
+            try fwd.setSlotSampler(slot, sampler);
+            try fwd.resetSlot(slot);
+            reply[0] = try fwd.prefillBatchedSlot(prompt.*, slot);
+            for (reply[1..], reply[0 .. length - 1], prompt.len..) |*next, id, pos|
+                try fwd.decodeBatch(&.{id}, &.{@intCast(pos)}, &.{slot}, next[0..1]);
+            sampler.deinit(allocator);
+        }
+        var texts: [settings.len]Glimmer.Text = undefined;
+        for (prompts, settings, &samplers, &texts, 0..) |prompt, params, *sampler, *text, i| {
+            const slot: u32 = @intCast(i);
+            sampler.* = try .init(allocator, fwd.d.vocab, params, 17 + i);
+            _ = fwd.setSlotDrafting(slot, true);
+            try fwd.setSlotSampler(slot, sampler);
+            try fwd.resetSlot(slot);
+            text.* = .{ .slot = slot, .seed = try fwd.prefillBatchedSlot(prompt, slot), .pos = @intCast(prompt.len), .budget = 15 };
+        }
+        defer for (&samplers) |*sampler| sampler.deinit(allocator);
+        var checks: [settings.len]Check = @splat(.{});
+        var done: [settings.len]usize = @splat(1);
+        for (&checks, alone, texts) |*check, reply, text| check.compare("the first token", 0, .{ .token = reply[0], .logit = 0 }, .{ .token = text.seed, .logit = 0 });
+        var cycles: usize = 0;
+        while (std.mem.min(usize, &done) < length) : (cycles += 1) {
+            var active: [settings.len]Glimmer.Text = undefined;
+            var n_active: usize = 0;
+            for (texts, done) |text, n| if (n < length) {
+                active[n_active] = text;
+                n_active += 1;
+            };
+            var out: [settings.len]Glimmer.Cycle = undefined;
+            try fwd.cycle(active[0..n_active], std.math.maxInt(u32), out[0..n_active]);
+            for (active[0..n_active], out[0..n_active]) |text, c| {
+                const i = text.slot;
+                for ([_][]const u32{ c.drafts[0..c.n_accepted], &.{c.next_token} }) |part| for (part) |id| if (done[i] < length) {
+                    checks[i].compare("a reply with drafts", done[i], .{ .token = alone[i][done[i]], .logit = 0 }, .{ .token = id, .logit = 0 });
+                    done[i] += 1;
+                };
+                texts[i].seed = c.next_token;
+                texts[i].pos += 1 + c.n_accepted;
+            }
+        }
+        for (&checks, [_][]const u8{ "likeliest tokens with drafts", "draws with drafts", "draws with a penalty and drafts" }) |*check, what| check.report(what);
+        std.debug.print("GLIMMER 3 replies of {d} tokens in {d} cycles\n", .{ length, cycles });
+        for (0..settings.len) |i| {
+            try fwd.setSlotSampler(@intCast(i), null);
+            _ = fwd.setSlotDrafting(@intCast(i), false);
+        }
+    }
+
+    // The time of a pass.
+    for ([_]usize{ 1, 8, 16, 32, 48, 64, 128, 256 }) |rows| for ([_]bool{ false, true }) |late| {
+        const reps = 15;
+        const pos = if (late) ids.len - 300 else 300;
+        if (if (late) ids.len < 1000 else long) continue;
+        var ns: [reps]u64 = undefined;
+        for (&ns) |*t| {
+            timer = try host_io.Timer.start();
+            try Read.chunk(fwd, ids, pos, rows, 0, &tokens, got[0..@min(rows, got.len)]);
+            t.* = timer.read();
+        }
+        std.mem.sort(u64, &ns, {}, std.sort.asc(u64));
+        std.debug.print("GLIMMER {d} rows at position {d}: {d:.2} ms (least {d:.2})\n", .{ rows, pos, @as(f64, @floatFromInt(ns[reps / 2])) / 1e6, @as(f64, @floatFromInt(ns[0])) / 1e6 });
+    };
 }
 
 /// Teacher-forced scores of `contextTraceMode`.

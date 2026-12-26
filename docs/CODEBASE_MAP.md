@@ -192,6 +192,10 @@ The Vulkan/Metal route/model-manager layer and native ROCm/CUDA transport have
 | Qwen4 hyper-connections, PLE, QSA   | `src/compute/qwen4_cuda.zig` (state owned by `forward_cuda.zig`)                                                       |
 | Qwen4 layers of 2-8 rows (ROCm)     | `qwen4_rows.cu` (2-4), `qwen4_wide_rows.cu` (5-8); `rowsKernels` (`forward_cuda.zig`), `rowsMixer` (`qwen4_cuda.zig`)  |
 | Qwen4 block drafter (ROCm)          | `src/compute/qwen4_dflash.zig`, `qwen4_dflash.cu`; `q4BlockDraft` (`forward_cuda.zig`)                                 |
+| Muse Glimmer packed engine (ROCm)   | `src/compute/forward_glimmer.zig`, `glimmer_rows.zig`, `glimmer.cu`; [guide](ROCM_GLIMMER.md)                          |
+| Glimmer block drafter and trees     | `src/compute/glimmer_drafter.zig`, `src/compute/draft_tree.zig`, `glimmer_draft_*` kernels in `glimmer.cu`             |
+| Glimmer product loops (assembly)    | `tools/glimmer_loops.py` writes `src/shaders/cuda/glimmer_loops.cu`                                                    |
+| What a slot of Glimmer holds        | `src/compute/held_text.zig` (prefix reuse, ring copies)                                                                |
 | ZINC_RT inference                   | `src/compute/forward_zinc_rt.zig`, `src/zinc_rt/`                                                                      |
 
 The conceptual request path is: tokenize → load/activate model → prefill prompt →

@@ -36,6 +36,17 @@ pub fn createPipeline(ctx: ?*shim.CudaCtx, cu_source: [*:0]const u8, fn_name: [*
     };
 }
 
+/// ROCm: `createPipeline` for an engine whose kernels have a source file of
+/// their own, compiled as the context's module `module` (rocm_create_pipeline).
+pub fn createModulePipeline(ctx: ?*shim.CudaCtx, module: u32, source: [*:0]const u8, fn_name: [*:0]const u8) !CudaPipeline {
+    const handle = shim.rocm_create_pipeline(ctx, module, source, fn_name) orelse return error.CudaPipelineCreateFailed;
+    return .{
+        .handle = handle,
+        .max_threads = shim.cuda_pipeline_max_threads(handle),
+        .shared_mem = shim.cuda_pipeline_shared_mem(handle),
+    };
+}
+
 /// Load a kernel from a precompiled cubin/PTX image (offline nvcc path).
 /// @param ctx  Active CUDA context; must not be null.
 /// @param image  Pointer to the raw cubin or PTX image bytes.

@@ -37,6 +37,7 @@ const scheduler = @import("../scheduler/scheduler.zig");
 const forwardgemma = @import("../compute/forward_cuda_gemma.zig");
 const is_rocm = std.mem.eql(u8, @import("build_options").backend, "rocm");
 const Inkling = if (is_rocm) @import("../compute/forward_inkling.zig").ForwardInkling else noreturn;
+const Glimmer = if (is_rocm) @import("../compute/forward_glimmer.zig").ForwardGlimmer else noreturn;
 const forwardcuda = @import("../compute/forward_cuda.zig");
 const prefill_policy = @import("../compute/prefill_policy.zig");
 const shim = @import("../cuda/c.zig").shim;
@@ -74,12 +75,14 @@ pub const Forward = union(enum) {
     gemma: *forwardgemma.ForwardGemma,
     qwen: *forwardcuda.ForwardCuda,
     inkling: if (is_rocm) *Inkling else noreturn,
+    /// Muse Glimmer 1.5 with packed weights (ZINC_GLIMMER_PACKED).
+    glimmer: if (is_rocm) *Glimmer else noreturn,
 
     fn checkExecution(self: Forward) !void {
         const ctx = switch (self) {
             .gemma => |g| g.ctx,
             .qwen => |q| q.ctx,
-            .inkling => |model| if (comptime is_rocm) model.ctx else unreachable,
+            inline .inkling, .glimmer => |model| if (comptime is_rocm) model.ctx else unreachable,
         };
         if (shim.cuda_execution_failed(ctx) != 0) return error.GpuExecutionFailed;
     }
@@ -87,6 +90,7 @@ pub const Forward = union(enum) {
     fn computedPrefillTokens(self: Forward, total: usize) usize {
         return total -| switch (self) {
             .inkling => @as(usize, 0),
+            .glimmer => |model| if (comptime is_rocm) model.last_prefill_cached else unreachable,
             inline .gemma, .qwen => |f| f.last_prefill_cached,
         };
     }
@@ -100,14 +104,19 @@ pub const Forward = union(enum) {
                 // Inkling's forward pass already owns one fixed-size sequence.
                 if (nslots != 1 or slot_ctx != model.max_ctx) return error.InvalidParallelism;
             },
+            .glimmer => |model| {
+                if (comptime !is_rocm) unreachable;
+                // Its caches were made for these slots.
+                if (nslots != model.slots or slot_ctx != model.max_ctx) return error.InvalidParallelism;
+            },
         }
     }
     fn freeSlots(self: Forward) void {
         switch (self) {
             .gemma => |g| g.freeSlotKv(),
             .qwen => |q| q.freeSlotState(),
-            // ForwardInkling.deinit releases the single sequence's buffers.
-            .inkling => {},
+            // Their deinit releases the sequences' buffers.
+            .inkling, .glimmer => {},
         }
     }
     fn decodeBatch(self: Forward, tokens: []const u32, positions: []const u32, slots: []const u32, out: []u32) !void {
@@ -115,7 +124,7 @@ pub const Forward = union(enum) {
         switch (self) {
             .gemma => |g| try g.decodeBatch(tokens, positions, slots, out),
             .qwen => |q| try q.decodeBatch(tokens, positions, slots, out),
-            .inkling => |model| if (comptime is_rocm) try model.decodeBatch(tokens, positions, slots, out) else unreachable,
+            inline .inkling, .glimmer => |model| if (comptime is_rocm) try model.decodeBatch(tokens, positions, slots, out) else unreachable,
         }
         try self.checkExecution();
     }
@@ -123,14 +132,19 @@ pub const Forward = union(enum) {
     fn slotsMayDraft(self: Forward) bool {
         return switch (self) {
             .qwen => |q| q.q4_slots != null,
+            .glimmer => true,
             .gemma, .inkling => false,
         };
     }
-    /// What a prompt finds in a free slot. Only Qwen4's slots keep prompts;
-    /// the others are all alike, which keeps first-free admission.
+    /// What a prompt finds in a free slot. Only the slots of Qwen4 and of the
+    /// packed Glimmer engine keep prompts; the others are all alike, which
+    /// keeps first-free admission.
     fn slotFit(self: Forward, slot: u32, tokens: []const u32) slot_choice.Fit {
         return switch (self) {
-            .qwen => |q| .{ .saved = q.slotPrefixReuse(slot, tokens), .lost = q.slotPrefixLoss(slot, tokens) },
+            inline .qwen, .glimmer => |f| if (comptime @TypeOf(f) != noreturn) .{
+                .saved = f.slotPrefixReuse(slot, tokens),
+                .lost = f.slotPrefixLoss(slot, tokens),
+            } else unreachable,
             .gemma, .inkling => .{},
         };
     }
@@ -139,7 +153,7 @@ pub const Forward = union(enum) {
     fn slotPipeline(self: Forward, B: usize) ?*forwardcuda.ForwardCuda {
         return switch (self) {
             .qwen => |q| if (B >= 2 and B <= slot_pipeline.max_rows and q.slotPipelineOk(@intCast(B))) q else null,
-            .gemma, .inkling => null,
+            .gemma, .inkling, .glimmer => null,
         };
     }
     /// Clear a reused slot's accumulated state before a new request prefills into
@@ -150,7 +164,7 @@ pub const Forward = union(enum) {
         switch (self) {
             .gemma => {},
             .qwen => |q| try q.resetSlot(slot),
-            .inkling => |model| if (comptime is_rocm) try model.resetSlot(slot) else unreachable,
+            inline .inkling, .glimmer => |model| if (comptime is_rocm) try model.resetSlot(slot) else unreachable,
         }
         try self.checkExecution();
     }
@@ -161,7 +175,7 @@ pub const Forward = union(enum) {
         const tok = switch (self) {
             .gemma => |g| try g.prefillBatchedSlot(tokens, slot),
             .qwen => |q| try q.prefillBatchedSlot(tokens, slot),
-            .inkling => |model| if (comptime is_rocm) try model.prefillBatchedSlot(tokens, slot) else unreachable,
+            inline .inkling, .glimmer => |model| if (comptime is_rocm) try model.prefillBatchedSlot(tokens, slot) else unreachable,
         };
         try self.checkExecution();
         return tok;
@@ -279,7 +293,7 @@ pub const ServeEngine = struct {
         else switch (fwd) {
             .gemma => .{ .unavailable_reason = "This model architecture does not expose the supported NextN/MTP layer." },
             .qwen => |q| prepareMtp(q),
-            .inkling => |model| if (comptime is_rocm) prepareMtp(model) else unreachable,
+            inline .inkling, .glimmer => |model| if (comptime is_rocm) prepareMtp(model) else unreachable,
         };
         log.info("CUDA serve engine ready: {d} slots × {d} ctx, eos={d}, eot={?d}, mtp_supported={}, mtp_default={}", .{
             nslots, slot_ctx, eos, eot, capability.supports_mtp, capability.default_enabled,
@@ -306,6 +320,7 @@ pub const ServeEngine = struct {
     pub fn reserveRuntimeScratch(self: *ServeEngine) !void {
         switch (self.fwd) {
             .qwen => |q| try q.reserveRuntimeScratch(),
+            .glimmer => |model| if (comptime is_rocm) try model.reserveSampling() else unreachable,
             .gemma, .inkling => {},
         }
     }
@@ -319,6 +334,7 @@ pub const ServeEngine = struct {
     pub fn samplingSupported(self: *const ServeEngine) bool {
         return switch (self.fwd) {
             .qwen => |q| q.samplingSupported(),
+            .glimmer => |model| if (comptime is_rocm) model.samplingSupported() else unreachable,
             .gemma, .inkling => false,
         };
     }
@@ -534,10 +550,14 @@ pub const ServeEngine = struct {
     /// request gets its own sampler and seed, so its draws do not depend on
     /// the other requests decoding beside it.
     fn beginSampling(self: *ServeEngine, slot_id: u32, id: u64) void {
-        const q = switch (self.fwd) {
-            .qwen => |q| q,
-            .gemma, .inkling => return,
-        };
+        switch (self.fwd) {
+            .qwen => |q| self.beginSamplingWith(q, slot_id, id),
+            .glimmer => |model| if (comptime is_rocm) self.beginSamplingWith(model, slot_id, id) else unreachable,
+            .gemma, .inkling => {},
+        }
+    }
+
+    fn beginSamplingWith(self: *ServeEngine, q: anytype, slot_id: u32, id: u64) void {
         self.mutex.lock();
         const request = if (self.registry.get(id)) |chan| chan.sampling else null;
         self.mutex.unlock();
@@ -562,6 +582,10 @@ pub const ServeEngine = struct {
                 q.logSampling(sampler);
                 q.setSlotSampler(slot_id, null) catch {};
             },
+            .glimmer => |model| if (comptime is_rocm) {
+                model.logSampling(sampler);
+                model.setSlotSampler(slot_id, null) catch {};
+            } else unreachable,
             .gemma, .inkling => {},
         }
         self.samplers.end(self.allocator, slot_id);
@@ -573,6 +597,7 @@ pub const ServeEngine = struct {
         const sampler = self.samplers.get(slot_id) orelse return;
         switch (self.fwd) {
             .qwen => |q| q.setSlotSampler(slot_id, if (paused) null else sampler) catch {},
+            .glimmer => |model| if (comptime is_rocm) model.setSlotSampler(slot_id, if (paused) null else sampler) catch {} else unreachable,
             .gemma, .inkling => {},
         }
     }
@@ -584,8 +609,15 @@ pub const ServeEngine = struct {
         if (self.sched.slots.len == 1 or !self.mtp_capability.supports_mtp) return null;
         return switch (self.fwd) {
             .qwen => |q| q,
-            .gemma, .inkling => null,
+            .gemma, .inkling, .glimmer => null,
         };
+    }
+
+    /// The packed Glimmer engine. Its passes hold every running request, each
+    /// with a tree of drafts if it drafts (`decodeGlimmer`).
+    fn glimmer(self: *const ServeEngine) ?*Glimmer {
+        if (comptime !is_rocm) return null;
+        return if (self.fwd == .glimmer) self.fwd.glimmer else null;
     }
 
     /// The request in `slot_id` drafts no more (worker-only).
@@ -790,6 +822,11 @@ pub const ServeEngine = struct {
     /// Prefill `prompt` into slot `slot_id`. With several slots that draft, a
     /// request that wants MTP also primes the slot's drafting.
     fn prefillSlot(self: *ServeEngine, slot_id: u32, prompt: []const u32) !SlotPrefill {
+        if (comptime is_rocm) if (self.glimmer()) |model| {
+            const drafts = if (self.slot_mtp[slot_id]) |mtp| mtp.enabled else false;
+            _ = model.setSlotDrafting(slot_id, drafts);
+            return .{ .token = try self.fwd.prefillSlot(prompt, slot_id), .primed = drafts };
+        };
         const q = self.slotDrafting() orelse return .{ .token = try self.fwd.prefillSlot(prompt, slot_id) };
         const mtp = if (self.slot_mtp[slot_id]) |*r| r else return .{ .token = try self.fwd.prefillSlot(prompt, slot_id) };
         const previous = q.setMtpExecutionOverride(mtp.enabled);
@@ -902,6 +939,56 @@ pub const ServeEngine = struct {
         return true;
     }
 
+    /// One pass for all running requests of a Glimmer server.
+    fn decodeGlimmer(self: *ServeEngine, active: []const u32, timer_opt: *?host_io.Timer) bool {
+        if (comptime !is_rocm) return false;
+        const model = self.glimmer() orelse return false;
+        if (active.len == 0) return true;
+        const n = active.len;
+        // The oldest draft where not all can.
+        var by_age: [scheduler_max]u32 = undefined;
+        const slots = by_age[0..n];
+        @memcpy(slots, active);
+        std.mem.sort(u32, slots, self, olderRequest);
+        var texts: [scheduler_max]Glimmer.Text = undefined;
+        for (slots, texts[0..n]) |slot, *t| {
+            const req = &self.sched.slots[slot].?;
+            const output = req.generated_tokens.items;
+            const pos: u32 = @intCast(req.prompt_tokens.len + output.len - 1);
+            const wants = if (self.slot_mtp[slot]) |mtp| mtp.enabled else false;
+            const limits = self.mtpLimits(model, slot);
+            t.* = .{ .slot = slot, .seed = output[output.len - 1], .pos = pos, .budget = if (wants) limits.draftBudget(@intCast(output.len), pos) else 0 };
+        }
+        const t0 = if (timer_opt.*) |*tm| tm.read() else 0;
+        var cycles: [scheduler_max]Glimmer.Cycle = undefined;
+        model.cycle(texts[0..n], self.eos, cycles[0..n]) catch |err| {
+            log.err("decoding failed for {d} active request(s): {s}", .{ n, @errorName(err) });
+            for (slots) |slot| {
+                if (self.slot_mtp[slot]) |*mtp| if (mtp.enabled) {
+                    mtp.fallback_reason = "MTP decoding failed after generation began.";
+                };
+                self.failSlot(slot);
+            }
+            return true;
+        };
+        var live: [scheduler_max]bool = @splat(true);
+        var tokens: [scheduler_max][Glimmer.max_cycle_tokens]u32 = undefined;
+        var rows: [scheduler_max][]const u32 = undefined;
+        for (slots, cycles[0..n], tokens[0..n], rows[0..n]) |slot, c, *to, *row| {
+            @memcpy(to[0..c.n_accepted], c.drafts[0..c.n_accepted]);
+            to[c.n_accepted] = c.next_token;
+            row.* = to[0 .. c.n_accepted + 1];
+            if (c.n_drafted == 0) continue;
+            const mtp = &self.slot_mtp[slot].?;
+            mtp.used = true;
+            mtp.cycles += 1;
+            mtp.drafted += c.n_drafted;
+            mtp.accepted += c.n_accepted;
+        }
+        self.publishRows(slots, live[0..n], rows[0..n], if (timer_opt.*) |*tm| tm.read() - t0 else null);
+        return true;
+    }
+
     fn olderRequest(self: *ServeEngine, a: u32, b: u32) bool {
         return self.sched.slots[a].?.id < self.sched.slots[b].?.id;
     }
@@ -927,7 +1014,7 @@ pub const ServeEngine = struct {
         return switch (self.fwd) {
             .qwen => |q| self.runMtpWith(q, slot_id, timer_opt),
             .inkling => |model| if (comptime is_rocm) self.runMtpWith(model, slot_id, timer_opt) else unreachable,
-            .gemma => false,
+            .gemma, .glimmer => false,
         };
     }
 
@@ -1075,7 +1162,7 @@ pub const ServeEngine = struct {
                     continue;
                 }
                 self.beginSampling(slot_id, req.id);
-                if (self.slotDrafting() != null) self.slot_mtp[slot_id] = self.requestMtpResult(req.id);
+                if (self.slotDrafting() != null or fwd == .glimmer) self.slot_mtp[slot_id] = self.requestMtpResult(req.id);
                 if (self.runMtpRequest(slot_id, &timer_opt)) continue;
                 const pf_t0 = if (timer_opt) |*tm| tm.read() else 0;
                 // Clear any accumulated state from this slot's previous request
@@ -1092,9 +1179,9 @@ pub const ServeEngine = struct {
                 // A/B toggle: ZINC_BATCHED_PREFILL=0 disables (uses per-token fallback).
                 const cli_moe_short = switch (fwd) {
                     .qwen => |q| q.useCliMoeSlotPrefill(np),
-                    .gemma, .inkling => false,
+                    .gemma, .inkling, .glimmer => false,
                 };
-                const use_batched = (np >= prefill_policy.batch_threshold or cli_moe_short or fwd == .inkling) and
+                const use_batched = (np >= prefill_policy.batch_threshold or cli_moe_short or fwd == .inkling or fwd == .glimmer) and
                     (host_io.getenv("ZINC_BATCHED_PREFILL") == null or
                         !std.mem.eql(u8, host_io.getenv("ZINC_BATCHED_PREFILL").?, "0"));
                 const batched = if (use_batched)
@@ -1198,6 +1285,7 @@ pub const ServeEngine = struct {
                 dec_buf[ndec] = slot_id;
                 ndec += 1;
             }
+            if (self.decodeGlimmer(dec_buf[0..ndec], &timer_opt)) continue;
             // A request that decodes alone drafts, and so do a few together, a
             // cycle a turn.
             if (ndec == 1 and self.draftSlot(dec_buf[0], &timer_opt)) continue;

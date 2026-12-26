@@ -114,13 +114,17 @@ Inkling and Gemma 4 26B-A4B use one slot. So does Qwen4 unless `--parallel`
 asks for 2 to 8 ([serving](#qwen4-35b-a3b)), and Qwen 3.5-3.8 and Gemma 4 31B
 past 131,072 tokens, or at its default, unless it asks for more; those slots
 keep F32 K/V at the context that fits beside each other. Muse uses one at its default context;
-given `--parallel`, each slot gets 2,048 tokens unless `-c` says otherwise.
+given `--parallel`, each slot gets 2,048 tokens unless `-c` says otherwise. The
+opt-in [packed engine](ROCM_GLIMMER.md) for Muse Glimmer 1.5, in builds after
+0.5.1, has 4 slots of 262,144 tokens on a 32 GB card and decodes several times
+faster.
 Without `--parallel`, Qwen 3.5-3.8 and Gemma 4 take the most slots that fit
 where the default four would not allocate.
 
 The ROCm server provides CLI and browser chat, HTTP chat and raw completions,
 health, and installed-model switching. Qwen4 requests sample with
-`temperature`, `top_p`, `top_k` and `seed`; other models decode greedily
+`temperature`, `top_p`, `top_k` and `seed`, and so do those of Muse Glimmer's
+packed engine; other models decode greedily
 ([sampling](#sampling)). A request without
 `stream` gets one JSON response (servers up to 0.2.0 streamed); send
 `"stream": true` for SSE. The
@@ -605,7 +609,9 @@ stable archive. Current performance is on the [ROCm benchmark dashboard](/zinc/b
 Qwen4 requests with a `temperature` above 0 sample. The `repetition_penalty`
 (default 1.0) applies first, then `top_k` (default 64, at most 128), the
 temperature and `top_p`; `seed` repeats a reply. A request without a
-temperature and every other model on HIP decode greedily.
+temperature decodes greedily, and so does every other model on HIP but Muse
+Glimmer 1.5 on its [packed engine](ROCM_GLIMMER.md), which takes the same
+settings.
 `GET /v1/capabilities` reports `capabilities.sampling` for the loaded model.
 
 The LM-head pre-pass that finds the greedy token also finds the candidates.

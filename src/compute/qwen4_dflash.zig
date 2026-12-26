@@ -626,7 +626,7 @@ fn rotations(allocator: std.mem.Allocator, positions: u32) ![][2]f32 {
 }
 
 /// The bytes of a tensor that has to have this type and shape.
-fn tensorBytes(g: *const gguf.GGUFFile, mapped: []const u8, name: []const u8, kind: gguf.GGMLType, dims: []const u64) ![]const u8 {
+pub fn tensorBytes(g: *const gguf.GGUFFile, mapped: []const u8, name: []const u8, kind: gguf.GGMLType, dims: []const u64) ![]const u8 {
     for (g.tensors.items) |info| {
         if (!std.mem.eql(u8, info.name, name)) continue;
         if (info.type_ != kind or info.n_dims != dims.len or !std.mem.eql(u64, info.dims[0..dims.len], dims)) return error.InvalidDraftTensor;
