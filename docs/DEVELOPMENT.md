@@ -67,6 +67,9 @@ Vulkan otherwise. Vulkan builds compile `src/shaders/*.comp` into SPIR-V.
 
 Each executable contains one backend. ROCm/CUDA compile embedded native kernels
 at runtime; they do not use Vulkan shaders, `glslc`, or `RADV_PERFTEST`.
+With `-Dembed-kernels=true` a ROCm build compiles them for `gfx1200` and `gfx1201`
+right away and carries the result, as release archives do. That needs no GPU, and
+takes some minutes whenever a file in `src/shaders/cuda/` changed.
 Check `zinc --version` and the [API matrix](/zinc/docs/api/#backend-coverage).
 
 For experimental NVIDIA CUDA, install the toolkit providing the Driver API,

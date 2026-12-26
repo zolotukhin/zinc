@@ -115,6 +115,10 @@ CudaPipe* cuda_create_pipeline(CudaCtx* ctx, const char* cu_source, const char* 
 // The context keeps one compiled module for each number: 0 is
 // cuda_create_pipeline's, 1 glimmer.cu's.
 CudaPipe* rocm_create_pipeline(CudaCtx* ctx, uint32_t module, const char* source, const char* fn_name);
+// ROCm: hand over kernels that tools/rocm_kernels.c compiled for `arch` when ZINC was
+// built. Pipelines of the same source text load them on such a GPU instead of
+// compiling, unless ZINC_ROCM_COMPILE_KERNELS=1. `arch` and `kernels` must stay valid.
+void      rocm_offer_kernels(const char* arch, const void* kernels, size_t size);
 // Load a precompiled cubin/PTX module and resolve `fn_name` (offline nvcc path).
 CudaPipe* cuda_create_pipeline_from_image(CudaCtx* ctx, const void* image, size_t image_size,
                                           const char* fn_name);

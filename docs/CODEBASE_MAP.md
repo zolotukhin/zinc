@@ -205,6 +205,7 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | Shared ROCm/CUDA infrastructure         | `src/cuda/`                                                                          |
 | ROCm C ABI and execution errors         | `src/rocm/rocm_shim.c`, `src/rocm/rocm_lt_*.h`, `src/cuda/command.zig`               |
 | ROCm decode launches on their own queue | `src/rocm/rocm_direct.h`                                                             |
+| ROCm kernels compiled ahead of time     | `tools/rocm_kernels.c`, `src/rocm/rocm_compile.h`, `src/compute/cuda_kernels.zig`    |
 | Level Zero (Intel) C ABI and kernels    | `src/level_zero/level_zero_shim.c`, `tools/level_zero_kernels.zig`                   |
 | Qwen chunked prefill and prompt reuse   | `src/compute/forward_cuda.zig`                                                       |
 | ROCm Qwen KV storage accounting         | `src/compute/kv_storage.zig`                                                         |

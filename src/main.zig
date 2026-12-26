@@ -1933,6 +1933,7 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
             log.err("The HIP / ROCm build needs an RDNA4 GPU (gfx1200 or gfx1201), and this one is {s}. For other Radeon cards install the Vulkan archive: ZINC_BACKEND=vulkan bash install.sh", .{arch});
             return error.UnsupportedGpu;
         }
+        @import("compute/cuda_kernels.zig").offerBuiltIn();
     } else if (comptime gpu.is_level_zero) {
         log.info("ZINC Level Zero backend (bring-up) — {s} ({d} Xe cores)", .{ device.name(&name_buf), device.smCount() });
     } else {
@@ -5136,6 +5137,8 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
             return error.DiagnosticsFailed;
         }
         try printDiagnosticCheck(writer, report, .ok, "Compute target", "{s}; {d} CUs; wave{d}", .{ arch, device.smCount(), device.warpSize() });
+        const built_in = @import("compute/cuda_kernels.zig").builtInFor(arch);
+        try printDiagnosticCheck(writer, report, .ok, "GPU kernels", "{s}", .{if (built_in) "built in" else "compiled at the first start, which takes a minute or more"});
     } else if (comptime gpu.is_level_zero) {
         var arch_buf: [64]u8 = undefined;
         try printDiagnosticCheck(writer, report, .ok, "Compute target", "{s}; {d} Xe cores; sub-group {d}", .{ device.arch(&arch_buf), device.smCount(), device.warpSize() });

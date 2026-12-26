@@ -17,8 +17,9 @@
 
 #include <hip/hip_runtime_api.h>
 #include <hip/hip_ext.h>
-#include <hip/hiprtc.h>
 #include <hipblas/hipblas.h>
+
+#include "rocm_compile.h"
 
 #include <dlfcn.h>
 #include <stdint.h>
@@ -26,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <threads.h>
 
 #define MAX_DISPATCH_BUFS 32
 
@@ -42,7 +44,7 @@ struct CudaCtx {
     hipStream_t stream;
     hipblasHandle_t hipblas;
     hipDeviceProp_t props;
-    hipModule_t modules[ROCM_MODULES]; // compiled when their first pipeline is created
+    hipModule_t modules[ROCM_MODULES]; // loaded or compiled when their first pipeline is created
     atomic_int execution_failed;
     LtState* lt; // tuned hipBLASLt GEMMs (rocm_hgemm_tuned), NULL when off
     // rocm_dispatch_beside: its stream, and the events that order it with `stream`.
@@ -594,8 +596,76 @@ void cuda_free_buffer(CudaBuf* buf) {
 
 // ---- Pipeline management (hipRTC) ------------------------------------------
 
-static int compile_kernel_module(CudaCtx* ctx, hipModule_t* module, const char* source,
-                                 const char* const* extra_opts, uint32_t n_extra_opts) {
+// Kernels that were compiled when ZINC was built (rocm_offer_kernels).
+typedef struct {
+    const char* arch;
+    const char* kernels;
+    size_t size;
+} Offer;
+static Offer offers[4 * ROCM_MODULES];
+static int n_offers;
+
+void rocm_offer_kernels(const char* arch, const void* kernels, size_t size) {
+    if (size <= sizeof(uint64_t) || n_offers == (int)(sizeof offers / sizeof offers[0])) return;
+    offers[n_offers++] = (Offer){.arch = arch, .kernels = kernels, .size = size};
+}
+
+// The built-in code object for `source` on this GPU, or NULL. A copy to free: in the
+// binary it has no alignment.
+static char* offered_code(const CudaCtx* ctx, const char* source, size_t* size) {
+    const char* compile = getenv("ZINC_ROCM_COMPILE_KERNELS");
+    if (n_offers == 0 || (compile && strcmp(compile, "1") == 0)) return NULL;
+    const uint64_t hash = rocm_source_hash(source);
+    for (int i = 0; i < n_offers; i++) {
+        if (strcmp(offers[i].arch, ctx->props.gcnArchName) != 0 || memcmp(offers[i].kernels, &hash, sizeof hash) != 0) continue;
+        *size = offers[i].size - sizeof hash;
+        char* code = (char*)malloc(*size);
+        if (code) memcpy(code, offers[i].kernels + sizeof hash, *size);
+        return code;
+    }
+    return NULL;
+}
+
+// While the compiler works for longer than its cache takes to answer, say so once.
+typedef struct {
+    mtx_t lock;
+    cnd_t ended;
+    int over;
+} CompileNotice;
+
+static int compile_notice(void* arg) {
+    CompileNotice* n = arg;
+    struct timespec until;
+    timespec_get(&until, TIME_UTC);
+    until.tv_sec += 3;
+    mtx_lock(&n->lock);
+    while (!n->over && cnd_timedwait(&n->ended, &n->lock, &until) == thrd_success) {}
+    if (!n->over) fprintf(stderr, "info(rocm): Compiling the GPU kernels. This takes a minute or more, at the first start of a version only.\n");
+    mtx_unlock(&n->lock);
+    return 0;
+}
+
+static char* compile_with_notice(const char* source, const char* arch, const char* const* opts, uint32_t n_opts, size_t* size) {
+    CompileNotice notice = {.over = 0};
+    thrd_t thread;
+    mtx_init(&notice.lock, mtx_plain);
+    cnd_init(&notice.ended);
+    const int noticed = thrd_create(&thread, compile_notice, &notice) == thrd_success;
+    char* code = rocm_compile(source, arch, opts, n_opts, size, set_err);
+    if (noticed) {
+        mtx_lock(&notice.lock);
+        notice.over = 1;
+        cnd_signal(&notice.ended);
+        mtx_unlock(&notice.lock);
+        thrd_join(thread, NULL);
+    }
+    cnd_destroy(&notice.ended);
+    mtx_destroy(&notice.lock);
+    return code;
+}
+
+static int load_kernel_module(CudaCtx* ctx, hipModule_t* module, const char* source,
+                              const char* const* extra_opts, uint32_t n_extra_opts) {
     if (*module) return 1;
     if (!kernels_build_for(ctx)) {
         char what[256];
@@ -604,72 +674,17 @@ static int compile_kernel_module(CudaCtx* ctx, hipModule_t* module, const char* 
         return 0;
     }
 
-    hiprtcProgram program;
-    hiprtcResult result = hiprtcCreateProgram(&program, source, "zinc_kernels.hip", 0, NULL, NULL);
-    if (result != HIPRTC_SUCCESS) {
-        set_err("hiprtcCreateProgram", hiprtcGetErrorString(result));
-        return 0;
-    }
-
-    char arch_opt[192];
-    snprintf(arch_opt, sizeof arch_opt, "--offload-arch=%s", ctx->props.gcnArchName);
-    const char* rocm_path = getenv("ROCM_PATH");
-    if (!rocm_path || !rocm_path[0]) rocm_path = getenv("ROCM_HOME");
-    if (!rocm_path || !rocm_path[0]) rocm_path = "/opt/rocm";
-    char include_opt[1024];
-    snprintf(include_opt, sizeof include_opt, "-I%s/include", rocm_path);
-
-    const uint32_t base_count = 5;
-    const char** opts = (const char**)calloc(base_count + n_extra_opts, sizeof *opts);
-    if (!opts) {
-        hiprtcDestroyProgram(&program);
-        set_err("compile_kernel_module", "out of memory");
-        return 0;
-    }
-    opts[0] = arch_opt;
-    opts[1] = "--std=c++17";
-    opts[2] = "-DZINC_ROCM=1";
-    opts[3] = include_opt;
-    opts[4] = "-O3";
-    for (uint32_t i = 0; i < n_extra_opts; ++i) opts[base_count + i] = extra_opts[i];
-
-    result = hiprtcCompileProgram(program, (int)(base_count + n_extra_opts), opts);
-    free(opts);
-    if (result != HIPRTC_SUCCESS) {
-        size_t log_size = 0;
-        hiprtcGetProgramLogSize(program, &log_size);
-        char* log = (char*)malloc(log_size + 1);
-        if (log) {
-            hiprtcGetProgramLog(program, log);
-            log[log_size] = 0;
-            fprintf(stderr, "[rocm_shim] hipRTC log:\n%s\n", log);
-            free(log);
-        }
-        set_err("hiprtcCompileProgram", hiprtcGetErrorString(result));
-        hiprtcDestroyProgram(&program);
-        return 0;
-    }
-
     size_t code_size = 0;
-    result = hiprtcGetCodeSize(program, &code_size);
-    if (result != HIPRTC_SUCCESS || code_size == 0) {
-        set_err("hiprtcGetCodeSize", hiprtcGetErrorString(result));
-        hiprtcDestroyProgram(&program);
-        return 0;
-    }
-    char* code = (char*)malloc(code_size);
-    if (!code) {
-        hiprtcDestroyProgram(&program);
-        set_err("compile_kernel_module", "out of memory for code object");
-        return 0;
-    }
-    result = hiprtcGetCode(program, code);
-    hiprtcDestroyProgram(&program);
-    if (result != HIPRTC_SUCCESS) {
+    char* code = n_extra_opts ? NULL : offered_code(ctx, source, &code_size);
+    if (code) {
+        const hipError_t loaded = hipModuleLoadData(module, code);
         free(code);
-        set_err("hiprtcGetCode", hiprtcGetErrorString(result));
-        return 0;
+        if (loaded == hipSuccess) return 1;
+        *module = NULL;
+        fprintf(stderr, "warning(rocm): the built-in GPU kernels do not load (%s); compiling them instead\n", hipGetErrorString(loaded));
     }
+    code = compile_with_notice(source, ctx->props.gcnArchName, extra_opts, n_extra_opts, &code_size);
+    if (!code) return 0;
     const char* dump_path = getenv("ZINC_ROCM_DUMP_CODE");
     if (dump_path && dump_path[0]) {
         FILE* dump = fopen(dump_path, "wb");
@@ -686,7 +701,7 @@ static int compile_kernel_module(CudaCtx* ctx, hipModule_t* module, const char* 
 static CudaPipe* create_pipeline(CudaCtx* ctx, hipModule_t* module, const char* source, const char* fn_name,
                                  const char* const* opts, uint32_t n_opts) {
     hipSetDevice(ctx->device);
-    if (!compile_kernel_module(ctx, module, source, opts, n_opts)) return NULL;
+    if (!load_kernel_module(ctx, module, source, opts, n_opts)) return NULL;
 
     CudaPipe* pipe = (CudaPipe*)calloc(1, sizeof *pipe);
     if (!pipe) {

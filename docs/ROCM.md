@@ -17,8 +17,14 @@ Check `zinc --version` before applying backend-specific settings.
 
 The ROCm archive needs Linux x86_64 with **glibc 2.39+** and **ROCm 10.2.0 or
 newer**: HIP, hipRTC, hipBLAS, HIP headers and rocWMMA headers. Releases are
-qualified on ROCm 10.2.0 with Ubuntu 24.04. Even the prebuilt archive compiles
-embedded kernels at runtime, so runtime libraries alone are insufficient.
+qualified on ROCm 10.2.0 with Ubuntu 24.04.
+
+Archives newer than 0.5.1 carry their GPU kernels compiled for RDNA4, so the first
+start takes seconds. 0.5.1 and ordinary source builds compile them at the first
+start of a version, which takes a minute or more, and need the headers for that.
+`zinc --check` says which kind a build is. `ZINC_ROCM_COMPILE_KERNELS=1` compiles
+them on your machine all the same, for instance to try the compiler of a newer
+ROCm.
 
 On an older ROCm, builds newer than 0.5.1 stop at start-up and name the version
 they found, `zinc --check` shows it as a failure, and the installer refuses

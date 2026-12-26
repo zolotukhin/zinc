@@ -318,12 +318,35 @@ def gemma_geglu_reference(tree, reference, checkout, device, work, env):
                               (*names, "mul_mm_q4k_gate_up_geglu", "mul_mm_q4k_gate_up_geglu_full")}}
 
 
+def rocm_kernel_fingerprint(sources):
+    """What kernels compiled from this checkout start with: rocm_source_hash in src/rocm/rocm_compile.h."""
+    folder = ROOT / "src/shaders/cuda"
+    names = re.search(r"pub const " + sources + r" = [^{]*\{(.*?)\};", (folder / "sources.zig").read_text(), re.S).group(1)
+    value = 0xCBF29CE484222325
+    for byte in b"\n".join((folder / name).read_bytes() for name in re.findall(r'"([^"]+)"', names)):
+        value = (value ^ byte) * 0x100000001B3 & 0xFFFFFFFFFFFFFFFF
+    return value.to_bytes(8, "little")
+
+
+def compiled_rocm_kernels(binary, sources):
+    """The GPUs that `binary` carries this checkout's compiled kernels for, from their ELF headers."""
+    start, found = rocm_kernel_fingerprint(sources), []
+    for match in re.finditer(re.escape(start + b"\x7fELF"), binary):
+        flags = int.from_bytes(binary[match.start() + 56:match.start() + 60], "little")
+        found.append({0x48: "gfx1200", 0x4E: "gfx1201"}.get(flags & 0xFF, hex(flags)))
+    return sorted(found)
+
+
 def rocm_kernel_reference(tree, reference, checkout, device, work, env):
     """Compile the archive's embedded hipRTC source, never a rebuilt engine."""
     kernels = ROOT / "src/shaders/cuda/kernels.cu"
     validator = ROOT / "tools/validate_rocm_partial_tiles.c"
-    require(kernels.read_bytes() in (tree / "bin/zinc").read_bytes(),
-            "packaged ROCm kernel source differs from the validation checkout")
+    binary = (tree / "bin/zinc").read_bytes()
+    require(kernels.read_bytes() in binary, "packaged ROCm kernel source differs from the validation checkout")
+    # A first start loads these; without them it compiles for a minute or more.
+    for sources in ("shared", "glimmer"):
+        require(compiled_rocm_kernels(binary, sources) == ["gfx1200", "gfx1201"],
+                "the archive does not carry this source's compiled kernels for gfx1200 and gfx1201: " + sources)
     rocm = Path("/opt/rocm")
     includes = ["-I" + str(ROOT / "src/cuda"), "-I" + str(rocm / "include"), "-I" + str(checkout / "ggml/include")]
     fixture, shim = work / "partial-tiles.o", work / "partial-tiles-shim.o"
