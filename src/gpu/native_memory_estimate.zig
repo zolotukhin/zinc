@@ -1036,7 +1036,7 @@ test "a Qwen4 context past the card keeps its first 262,144 tokens' K/V there an
     var context: u32 = 135168;
     while (context <= 1048576) : (context += 4096) {
         const whole = (try splitQwen4Context(q4, context, managed)).?.host_bytes == 0;
-        try std.testing.expectEqual(whole, (try fitQwen4Context(q4, context, null, managed)).? == context);
+        try std.testing.expectEqual(whole, (try fitQwen4Context(q4, context, null, managed, 32 * gib)).? == context);
     }
     // With less of the card free, fewer tokens stay on it, in whole steps.
     const tight = (try splitQwen4Context(q4, 1048576, managed - 4 * gib)).?;
