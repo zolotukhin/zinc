@@ -15,7 +15,7 @@
 // pooled keys, the scores, the key lists with their guards, and the Q, K and V
 // projections. The positions cover contexts before the indexer selects, the
 // first token that does, passes that straddle it, a wrap of the raw keys'
-// ring, and up to 393,216 tokens. One set of keys has 700 different blocks
+// ring, and up to 1,048,576 tokens. One set of keys has 700 different blocks
 // only, so that many scores tie at the threshold.
 //
 // A long context's selection starts from guesses at multiples of the least
