@@ -9,29 +9,12 @@ const host_io = @import("host_io");
 /// Null where /proc/meminfo does not say.
 pub fn available() ?u64 {
     var text: [4096]u8 = undefined;
-    var bytes = systemAvailable(contents("/proc/meminfo", &text) orelse return null) orelse return null;
-    var group = controlGroup(contents("/proc/self/cgroup", &text) orelse return bytes) orelse return bytes;
-    while (true) : (group = std.fs.path.dirnamePosix(group) orelse return bytes) {
-        var small: [64]u8 = undefined;
-        var stat: [4096]u8 = undefined;
-        // "max" for a group without a limit.
-        const limit = number(groupFile(group, "max", &small) orelse continue) orelse continue;
-        const used = number(groupFile(group, "current", &small) orelse continue) orelse continue;
-        bytes = @min(bytes, limit -| (used -| pageCache(groupFile(group, "stat", &stat) orelse continue)));
-    }
-}
-
-/// One of a control group's memory files.
-fn groupFile(group: []const u8, name: []const u8, buffer: []u8) ?[]const u8 {
-    var path: [4096 + 64]u8 = undefined;
-    return contents(std.fmt.bufPrint(&path, "/sys/fs/cgroup{s}/memory.{s}", .{ if (group.len == 1) "" else group, name }) catch return null, buffer);
-}
-
-/// The beginning of one of the kernel's files, as much as `buffer` holds.
-fn contents(path: []const u8, buffer: []u8) ?[]const u8 {
-    const file = std.Io.Dir.openFileAbsolute(host_io.io, path, .{}) catch return null;
-    defer file.close(host_io.io);
-    return buffer[0 .. file.readPositionalAll(host_io.io, buffer, 0) catch return null];
+    const files = std.Io.Dir.cwd();
+    const bytes = systemAvailable(files.readFile(host_io.io, "/proc/meminfo", &text) catch return null) orelse return null;
+    const group = controlGroup(files.readFile(host_io.io, "/proc/self/cgroup", &text) catch return bytes) orelse return bytes;
+    const groups = std.Io.Dir.openDirAbsolute(host_io.io, "/sys/fs/cgroup", .{}) catch return bytes;
+    defer groups.close(host_io.io);
+    return leftInGroups(groups, group, bytes);
 }
 
 /// The MemAvailable line of /proc/meminfo in bytes.
@@ -54,7 +37,32 @@ fn controlGroup(text: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Bytes of a control group's memory.stat that it can drop, as MemAvailable
+/// `most`, or what the limits of the group `leaf` and of those around it leave
+/// if that is less. A container may see only its own group, at the top of
+/// `groups` and not under the name the kernel gives: the walk ends there.
+fn leftInGroups(groups: std.Io.Dir, leaf: []const u8, most: u64) u64 {
+    const none = std.math.maxInt(u64);
+    var bytes = most;
+    var group = leaf;
+    while (true) : (group = std.fs.path.dirnamePosix(group) orelse return bytes) {
+        var small: [64]u8 = undefined;
+        // "max" stands for no limit. Above `high` the kernel slows a group down
+        // instead of ending it.
+        const limit = @min(number(groupFile(groups, group, "max", &small)) orelse none, number(groupFile(groups, group, "high", &small)) orelse none);
+        if (limit == none) continue;
+        const used = number(groupFile(groups, group, "current", &small)) orelse continue;
+        var stat: [4096]u8 = undefined; // the lines of the page cache are among its first
+        bytes = @min(bytes, limit -| (used -| pageCache(groupFile(groups, group, "stat", &stat))));
+    }
+}
+
+/// One of a control group's memory files, empty if there is none.
+fn groupFile(groups: std.Io.Dir, group: []const u8, name: []const u8, buffer: []u8) []const u8 {
+    var path: [4096 + 64]u8 = undefined;
+    return groups.readFile(host_io.io, std.fmt.bufPrint(&path, ".{s}/memory.{s}", .{ group, name }) catch return "", buffer) catch "";
+}
+
+/// Bytes a control group could drop, from its memory.stat, as MemAvailable
 /// counts them.
 fn pageCache(stat: []const u8) u64 {
     var bytes: u64 = 0;
@@ -77,19 +85,37 @@ test "MemAvailable is read from /proc/meminfo" {
     try std.testing.expectEqual(@as(?u64, null), systemAvailable(""));
 }
 
-test "a control group is found, and its page cache" {
+test "a process's control group is the one of cgroup v2" {
     try std.testing.expectEqualStrings("/system.slice/zinc.service", controlGroup("0::/system.slice/zinc.service\n").?);
     try std.testing.expectEqualStrings("/", controlGroup("12:cpu:/x\n0::/\n").?);
     try std.testing.expectEqual(@as(?[]const u8, null), controlGroup("12:memory:/x\n"));
-    try std.testing.expectEqual(@as(u64, 5), pageCache("anon 9\nfile 7\ninactive_file 3\nactive_file 2\ninactive_anon 8\n"));
-    try std.testing.expectEqual(@as(?u64, 17179869184), number("17179869184\n"));
-    try std.testing.expectEqual(@as(?u64, null), number("max\n"));
 }
 
-test "what is available never exceeds the machine's MemAvailable" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-    const bytes = available() orelse return error.SkipZigTest;
-    var text: [4096]u8 = undefined;
-    // Other processes move it between the two readings.
-    try std.testing.expect(bytes <= systemAvailable(contents("/proc/meminfo", &text).?).? + (1 << 30));
+test "the group that leaves least counts, page cache aside" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(host_io.io, "outer/inner");
+    const put = struct {
+        fn put(dir: std.Io.Dir, path: []const u8, data: []const u8) !void {
+            try dir.writeFile(host_io.io, .{ .sub_path = path, .data = data });
+        }
+    }.put;
+    try put(tmp.dir, "outer/memory.max", "5000\n");
+    try put(tmp.dir, "outer/memory.high", "max\n");
+    try put(tmp.dir, "outer/memory.current", "1500\n");
+    try put(tmp.dir, "outer/memory.stat", "anon 1000\nfile 450\ninactive_anon 7\ninactive_file 300\nactive_file 100\n");
+    try put(tmp.dir, "outer/inner/memory.max", "max\n");
+    try put(tmp.dir, "outer/inner/memory.high", "max\n");
+    try std.testing.expectEqual(@as(u64, 3900), leftInGroups(tmp.dir, "/outer/inner", 10_000));
+    try std.testing.expectEqual(@as(u64, 1000), leftInGroups(tmp.dir, "/outer/inner", 1000));
+    try put(tmp.dir, "outer/inner/memory.high", "3000\n");
+    try put(tmp.dir, "outer/inner/memory.current", "200\n");
+    try std.testing.expectEqual(@as(u64, 2800), leftInGroups(tmp.dir, "/outer/inner", 10_000));
+    try put(tmp.dir, "outer/inner/memory.current", "4000\n");
+    try std.testing.expectEqual(@as(u64, 0), leftInGroups(tmp.dir, "/outer/inner", 10_000));
+    // As in a container that sees its own group only.
+    try std.testing.expectEqual(@as(u64, 10_000), leftInGroups(tmp.dir, "/host/container", 10_000));
+    try put(tmp.dir, "memory.max", "2000\n");
+    try put(tmp.dir, "memory.current", "500\n");
+    try std.testing.expectEqual(@as(u64, 1500), leftInGroups(tmp.dir, "/host/container", 10_000));
 }
