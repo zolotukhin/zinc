@@ -7,7 +7,16 @@
 
 #include "cuda_shim.h"
 
+#include <hip/hip_version.h>
+
+// ROCm 10.2.0's HIP calls itself 7.17. ZINC refuses to run on an older one by
+// the same rule (hipTooOld in cuda/device.zig).
+#if HIP_VERSION < 71700000
+#error "ZINC needs ROCm 10.2.0 or newer. Set ROCM_PATH to it, or build with -Dbackend=vulkan."
+#endif
+
 #include <hip/hip_runtime_api.h>
+#include <hip/hip_ext.h>
 #include <hip/hiprtc.h>
 #include <hipblas/hipblas.h>
 
@@ -19,20 +28,6 @@
 #include <string.h>
 
 #define MAX_DISPATCH_BUFS 32
-
-// hip/hip_ext.h declares this with a bare `extern "C"` in ROCm 7.2.1, which a
-// C compiler rejects, so the one entry point used here is declared directly.
-// ROCm 10.2's (HIP 7.17) is valid C: there the compiler compares the two.
-#if HIP_VERSION >= 71700000
-#include <hip/hip_ext.h>
-#endif
-#ifndef hipExtAnyOrderLaunch
-#define hipExtAnyOrderLaunch 0x01
-#endif
-hipError_t hipExtModuleLaunchKernel(hipFunction_t f, uint32_t global_x, uint32_t global_y, uint32_t global_z,
-                                    uint32_t local_x, uint32_t local_y, uint32_t local_z, size_t shared_bytes,
-                                    hipStream_t stream, void** params, void** extra, hipEvent_t start,
-                                    hipEvent_t stop, uint32_t flags);
 
 // The kernel sources of rocm_create_pipeline: kernels.cu with its companions, and
 // the engines that have a file of their own.
@@ -116,24 +111,9 @@ static int hip_ok(hipError_t result, const char* where) {
     return 0;
 }
 
-// ZINC's ROCm builds are qualified on ROCm 10.2.0, whose HIP runtime reports
-// 7.17. The hipBLASLt in ROCm 7.2.x (HIP 7.2) intermittently returns corrupted
-// tiles from split-K GEMMs that prompt processing uses, so an older runtime
-// gets one warning per process. TENSILE_AUTO_GSU_ALGO=1 is the documented
-// workaround; with it set, stay quiet. Warning only: ZINC never sets the
-// variable itself, because hipBLASLt reads it once when it loads.
-static void warn_unqualified_runtime(void) {
-    static atomic_int warned = 0;
-    if (atomic_exchange(&warned, 1)) return;
+uint32_t rocm_runtime_version(void) {
     int version = 0;
-    if (hipRuntimeGetVersion(&version) != hipSuccess || version >= 71700000) return;
-    const char* workaround = getenv("TENSILE_AUTO_GSU_ALGO");
-    if (workaround && strcmp(workaround, "1") == 0) return;
-    fprintf(stderr,
-            "warning: HIP runtime %d.%d is older than ROCm 10.2.0 (HIP 7.17), which ZINC is qualified on. "
-            "ROCm 7.2.x hipBLASLt can corrupt prompt processing; upgrade ROCm, or start ZINC with "
-            "TENSILE_AUTO_GSU_ALGO=1. See docs/ROCM.md.\n",
-            version / 10000000, (version / 100000) % 100);
+    return hipRuntimeGetVersion(&version) == hipSuccess ? (uint32_t)version : 0;
 }
 
 const char* cuda_last_error(void) {
@@ -214,7 +194,6 @@ CudaCtx* cuda_init(int device_index) {
     if (hipGetDeviceCount(&count) != hipSuccess || device_index < 0 || device_index >= count) {
         return NULL; // callers probe ascending ordinals; out-of-range is normal
     }
-    warn_unqualified_runtime();
     if (!hip_ok(hipSetDevice(device_index), "hipSetDevice")) return NULL;
 
     CudaCtx* ctx = (CudaCtx*)calloc(1, sizeof *ctx);
@@ -446,15 +425,10 @@ int rocm_map_pages(CudaCtx* ctx, CudaBuf* buf, size_t at, size_t size, void** cp
         buf->pages = pages;
         buf->cap_pages = cap;
     }
-    // hipMemLocationTypeHost, which ROCm 7.0's headers do not name yet.
-    const hipMemLocationType host = (hipMemLocationType)2;
-#if HIP_VERSION >= 70200000
-    _Static_assert(hipMemLocationTypeHost == 2, "hipMemLocationTypeHost has another value");
-#endif
     char* const where = (char*)buf->dptr + at;
     hipMemAllocationProp prop = {0};
     prop.type = hipMemAllocationTypePinned;
-    prop.location.type = cpu_ptr ? host : hipMemLocationTypeDevice;
+    prop.location.type = cpu_ptr ? hipMemLocationTypeHost : hipMemLocationTypeDevice;
     prop.location.id = cpu_ptr ? 0 : ctx->device;
     Pages part = {.at = at, .size = size};
     if (!hip_ok(hipMemCreate(&part.memory, size, &prop, 0), "hipMemCreate")) return 0;
@@ -466,7 +440,7 @@ int rocm_map_pages(CudaCtx* ctx, CudaBuf* buf, size_t at, size_t size, void** cp
     // The device reads both kinds of memory, and the CPU fills its own.
     for (int by_cpu = 0; by_cpu <= (cpu_ptr != NULL); by_cpu++) {
         hipMemAccessDesc access = {0};
-        access.location.type = by_cpu ? host : hipMemLocationTypeDevice;
+        access.location.type = by_cpu ? hipMemLocationTypeHost : hipMemLocationTypeDevice;
         access.location.id = by_cpu ? 0 : ctx->device;
         access.flags = hipMemAccessFlagsProtReadWrite;
         if (!hip_ok(hipMemSetAccess(where, size, &access, 1), "hipMemSetAccess")) {

@@ -38,6 +38,8 @@ typedef struct CudaGraph CudaGraph; // cached captured per-step kernel chain (CU
 // device_index selects the CUDA device (PCI-bus order is the caller's concern;
 // pass the resolved index). Returns NULL on failure.
 CudaCtx* cuda_init(int device_index);
+// ROCm only: hipRuntimeGetVersion's number, 0 if HIP does not give one.
+uint32_t rocm_runtime_version(void);
 void     cuda_destroy(CudaCtx* ctx);
 uint64_t cuda_total_memory(CudaCtx* ctx);          // total VRAM, bytes
 uint64_t cuda_free_memory(CudaCtx* ctx);           // currently free VRAM, bytes

@@ -24,13 +24,13 @@ archive's glibc floor does not establish GPU driver compatibility.
 
 Run the check for your backend, then `zinc --check`:
 
-| Backend             | Check                                | What must be present                                                                             |
-| ------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------ |
-| ROCm                | `rocminfo`                           | A supported native `gfx*` target; matching HIP/hipRTC/hipBLAS libraries and HIP/rocWMMA headers. |
-| Intel Vulkan        | `vulkaninfo --summary`               | The intended Intel Arc GPU with ANV/Mesa. Enable Resizable BAR for comparable performance.       |
-| AMD Vulkan (legacy) | `vulkaninfo --summary`               | The intended AMD GPU and Vulkan 1.3 driver; the legacy path is tested with RADV.                 |
-| Metal preview       | `system_profiler SPDisplaysDataType` | Native Apple Silicon; preview archives require macOS 15+ and the Mac's factory OS minimum.       |
-| CUDA source         | `nvidia-smi`                         | A working NVIDIA driver plus the CUDA Driver API, NVRTC, cuBLAS and runtime libraries.           |
+| Backend             | Check                                | What must be present                                                                                                       |
+| ------------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
+| ROCm                | `rocminfo`                           | ROCm 10.2.0 or newer with a supported native `gfx*` target; matching HIP/hipRTC/hipBLAS libraries and HIP/rocWMMA headers. |
+| Intel Vulkan        | `vulkaninfo --summary`               | The intended Intel Arc GPU with ANV/Mesa. Enable Resizable BAR for comparable performance.                                 |
+| AMD Vulkan (legacy) | `vulkaninfo --summary`               | The intended AMD GPU and Vulkan 1.3 driver; the legacy path is tested with RADV.                                           |
+| Metal preview       | `system_profiler SPDisplaysDataType` | Native Apple Silicon; preview archives require macOS 15+ and the Mac's factory OS minimum.                                 |
+| CUDA source         | `nvidia-smi`                         | A working NVIDIA driver plus the CUDA Driver API, NVRTC, cuBLAS and runtime libraries.                                     |
 
 ```bash
 zinc --version

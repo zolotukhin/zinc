@@ -68,11 +68,15 @@ linux_backend() {
   fi
   if [ "$amd" = 1 ]; then printf '%s\n' rocm; else printf '%s\n' vulkan; fi
 }
-check_hip_headers() {
-  local include="${ROCM_PATH:-/opt/rocm}/include" header
-  for header in hip/hip_runtime_api.h hip/hiprtc.h hipblas/hipblas.h rocwmma/rocwmma.hpp; do
+check_rocm() {
+  local rocm="${ROCM_PATH:-/opt/rocm}" include header hip
+  include="$rocm/include"
+  for header in hip/hip_version.h hip/hip_runtime_api.h hip/hiprtc.h hipblas/hipblas.h rocwmma/rocwmma.hpp; do
     [ -r "$include/$header" ] || fail "HIP/ROCm selected for AMD, but runtime-compilation headers are missing. Install the matching HIP/hipRTC/hipBLAS and rocWMMA development files: https://zolotukhin.ai/zinc/docs/rocm/ . For the legacy Vulkan path on AMD, explicitly set ZINC_BACKEND=vulkan."
   done
+  # ROCm 10.2.0's HIP calls itself 7.17. ZINC does not start on an older one.
+  hip="$(awk '$2 == "HIP_VERSION_MAJOR" {major = $3} $2 == "HIP_VERSION_MINOR" {minor = $3} END {printf "%d.%d", major, minor}' "$include/hip/hip_version.h")"
+  version_at_least "$hip" 7.17 || fail "HIP/ROCm selected for AMD, but ZINC needs ROCm 10.2.0 or newer (HIP 7.17) and $rocm has HIP $hip. Install a newer ROCm: https://zolotukhin.ai/zinc/docs/rocm/ . For the legacy Vulkan path on AMD, explicitly set ZINC_BACKEND=vulkan."
 }
 operation=install
 if [ "$#" -gt 0 ]; then
@@ -88,7 +92,7 @@ case "$os-$arch" in
     if [ -z "$backend" ] && [ "$operation" = install ]; then
       backend="$(linux_backend)" || fail "select a backend explicitly for this machine"
       if [ "$backend" = rocm ]; then
-        log "AMD detected: selecting native HIP/ROCm; checking runtime-compilation headers"
+        log "AMD detected: selecting native HIP/ROCm; checking its version and runtime-compilation headers"
       fi
     fi
     ;;
@@ -107,7 +111,7 @@ if [ "$operation" = install ]; then
     macos-aarch64-metal|linux-x86_64-vulkan|linux-x86_64-rocm) ;;
     *) fail "unsupported backend '$backend' for $platform" ;;
   esac
-  if [ "$platform-$backend" = linux-x86_64-rocm ]; then check_hip_headers; fi
+  if [ "$platform-$backend" = linux-x86_64-rocm ]; then check_rocm; fi
 fi
 target="$platform-$backend"
 install_root="${ZINC_INSTALL_DIR:-$HOME/.local/share/zinc}"

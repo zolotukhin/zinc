@@ -61,7 +61,8 @@ checked it. 0.6.0 changes no Vulkan inference code. Its model rows are those of
 0.5.1: Qwen 3.8 27B at 4,096 tokens on both profiles, plus Gemma 4 26B-A4B and
 Gemma 4 31B at 4,096 tokens on `vulkan-rdna4`. Qwen4 35B-A3B at up to 1,048,576
 tokens and Muse Glimmer 1.5 are validated on `main` and are not
-release-qualification rows.
+release-qualification rows. ROCm 10.2.0 becomes the minimum: the installer and
+the program refuse an older one, on which 0.5.1 only printed a warning.
 
 A scope without a Vulkan profile is still
 supported: the release notes then leave out the Vulkan install and Intel

@@ -4223,9 +4223,9 @@ pub const ForwardCuda = struct {
     /// lengths above are mostly multiples of 128, and what this check guards
     /// can depend on the row count: hipBLAS picks its solution by shape (other
     /// solutions below 1,024 rows per KV head), and a build of a fused kernel
-    /// can go wrong at some row counts only (a fully unrolled P.V fold under
-    /// ROCm 7.2.4's compiler, spilling, matched only at row counts that were
-    /// multiples of 16). These two add row counts that are not multiples of 16
+    /// can go wrong at some row counts only (a fully unrolled P.V fold that an
+    /// older compiler spilled matched only at row counts that were multiples
+    /// of 16). These two add row counts that are not multiples of 16
     /// at both ends of the range (4,095 * G is not one for any G below 16).
     ///
     /// The handle's workspace does not vary with free VRAM. rocm_shim.c

@@ -31,6 +31,27 @@ test "the HIP kernels build for RDNA4 only" {
     for ([_][]const u8{ "gfx1036", "gfx1100", "gfx1151", "gfx1250", "gfx942", "" }) |t| try std.testing.expect(!rocmKernelsBuildFor(t));
 }
 
+/// The major and minor version of a HIP runtime, given hipRuntimeGetVersion's
+/// number, if it is older than ROCm 10.2.0's. That one calls itself 7.17, and
+/// ZINC runs on nothing older: the hipBLASLt of ROCm 7.2 returned wrong results
+/// now and then. rocm_shim.c refuses to compile by the same rule. Without a
+/// number (0) the device's own error is the one to show.
+fn hipTooOld(version: u32) ?[2]u32 {
+    if (version == 0 or version >= 71700000) return null;
+    return .{ version / 10_000_000, version / 100_000 % 100 };
+}
+
+/// The installed HIP runtime's version if ZINC does not run on it. ROCm only.
+pub fn rocmTooOld() ?[2]u32 {
+    return hipTooOld(shim.rocm_runtime_version());
+}
+
+test "HIP runtimes before ROCm 10.2.0 are too old" {
+    try std.testing.expectEqual([2]u32{ 7, 2 }, hipTooOld(70253211).?);
+    try std.testing.expectEqual([2]u32{ 7, 16 }, hipTooOld(71699999).?);
+    for ([_]u32{ 0, 71700000, 71726434, 80000000 }) |version| try std.testing.expectEqual(null, hipTooOld(version));
+}
+
 /// Active CUDA device wrapper plus capability metadata used by the backend.
 pub const CudaDevice = struct {
     ctx: ?*shim.CudaCtx,

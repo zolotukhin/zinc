@@ -22586,11 +22586,10 @@ extern "C" __global__ void q8_attention_softmax_f16_qsa(float* scores, float* ac
 // - P goes through LDS (over Q's, dead by then) in phases of 8 key tiles in
 //   the chain's order; wave w computes dims 32w..32w+31 for the 32 rows.
 // - Unrolling stays bounded (the phase loop not at all, the key-tile loop by
-//   2): fully unrolled, ROCm 7.2.4's compiler kept 801 VGPRs live, spilled,
-//   and that build matched hipBLAS only at row counts that were multiples of
-//   16. Bounded, it matches at every row count the dispatch takes, on ROCm
-//   10.2 and 7.2.4; checkFusedAttention checks the runtime's own build, odd
-//   lengths included.
+//   2): fully unrolled, an older compiler kept 801 VGPRs live, spilled, and
+//   that build matched hipBLAS only at row counts that were multiples of 16.
+//   Bounded, it matches at every row count the dispatch takes;
+//   checkFusedAttention checks the runtime's own build, odd lengths included.
 #define ZINC_FA_QS 264u
 #define ZINC_FA_PV_TILES 8u // key tiles of P per LDS phase
 template <bool FoldPV>

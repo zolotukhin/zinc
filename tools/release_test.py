@@ -1017,6 +1017,7 @@ class ReleaseTest(unittest.TestCase):
             path = toolkit / "include" / header
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("// fixture\n")
+        (toolkit / "include/hip/hip_version.h").write_text("#define HIP_VERSION_MAJOR 7\n#define HIP_VERSION_MINOR 17\n")
         hip = self.tree("9.8.6", target_id="linux-x86_64-rocm")
         self.bundle(hip)
         first = self.install("9.8.6", ZINC_BACKEND="rocm", ROCM_PATH=str(toolkit))
