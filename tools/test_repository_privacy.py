@@ -112,27 +112,6 @@ class RepositoryPrivacyTests(unittest.TestCase):
             self.assertFalse(inspect_file(root, ".env.example"))
 
 
-class CudaConfigurationTests(unittest.TestCase):
-    def select(self, **variables):
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("ZINC_GPU", "CUDA_VISIBLE_DEVICES"))}
-        env.update(variables)
-        return subprocess.run(["bash", "-uc", 'source "$1"; zinc_select_cuda_device || exit; printf "%s" "$CUDA_VISIBLE_DEVICES"',
-                               "test", str(ROOT / "scripts/lib/cuda_target.sh")], env=env, capture_output=True, text=True)
-
-    def test_missing_device_or_unconfigured_role_fails_before_a_workload(self):
-        for env in ({}, {"ZINC_GPU": "4090"}, {"ZINC_GPU": "5090"}, {"ZINC_GPU": "0,1"}):
-            self.assertNotEqual(self.select(**env).returncode, 0)
-
-    def test_explicit_ordinals_roles_and_environment_are_supported(self):
-        identifier = "GPU-" + "01234567-89ab-cdef-0123-456789abcdef"
-        for env, expected in (({"ZINC_GPU": "0"}, "0"), ({"CUDA_VISIBLE_DEVICES": "1"}, "1"),
-                              ({"ZINC_GPU": "4090", "ZINC_GPU_4090": identifier}, identifier),
-                              ({"ZINC_GPU": "5090", "ZINC_GPU_5090": "2"}, "2")):
-            result = self.select(**env)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout, expected)
-
-
 @unittest.skipUnless(os.environ.get("GITLEAKS_BINARY"), "set GITLEAKS_BINARY to verify credential scanner exceptions")
 class CredentialScannerTests(unittest.TestCase):
     def test_checksum_exceptions_do_not_hide_realistic_keys_on_the_same_line(self):

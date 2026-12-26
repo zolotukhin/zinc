@@ -1,6 +1,6 @@
 ---
-title: "The Karpathy loop, autoresearch, and the self-improving AI loop behind ZINC"
-date: "2026-03-28"
+title: 'The Karpathy loop, autoresearch, and the self-improving AI loop behind ZINC'
+date: '2026-03-28'
 tags:
   - zinc
   - karpathy-loop
@@ -31,11 +31,11 @@ The same coding agent gave us two completely different outcomes. In one ZINC loo
 
 That is why [Karpathy's `autoresearch`](https://github.com/karpathy/autoresearch) is spreading so fast. On March 28, 2026, its GitHub page showed **59.4k stars and 8.2k forks**. The repo makes the whole idea legible: give an agent a small but real training harness, make it edit one file, evaluate on a fixed budget, keep the good mutations, and discard the bad ones. The README and [`program.md`](https://github.com/karpathy/autoresearch/blob/master/program.md) reduce "AI self-improve" from a slogan into an operating loop.
 
-We have been building a much harsher version of that idea in ZINC. Our loop lives in [`loops/optimize_zinc.ts`](https://github.com/zolotukhin/zinc/blob/main/loops/optimize_zinc.ts). It does not mutate a single Python file and read back one loss number. It edits Zig and GLSL, syncs them to a remote AMD GPU node, builds on the target machine, runs real inference, checks whether the output got more coherent or more broken, and only advances when the hardware says yes.
+We have been building a much harsher version of that idea in ZINC. Our loop lives in [`loops/optimize_zinc.ts`](https://github.com/zolotukhin/zinc/blob/2dc961261520db5767ca749fbde9d8d8fc89a9fc/loops/optimize_zinc.ts). It does not mutate a single Python file and read back one loss number. It edits Zig and GLSL, syncs them to a remote AMD GPU node, builds on the target machine, runs real inference, checks whether the output got more coherent or more broken, and only advances when the hardware says yes.
 
 That distinction matters. A self-improving AI loop is not mystical recursion. It is a controlled search process with four hard properties: a bounded mutation surface, an evaluator you trust, memory across attempts, and a cheap way to revert bad ideas. When those four properties are present, the development cycle gets much shorter without pretending the underlying engineering got easy.
 
-If you want to read the exact controller, this is the file: [`loops/optimize_zinc.ts` on GitHub](https://github.com/zolotukhin/zinc/blob/main/loops/optimize_zinc.ts).
+If you want to read the exact controller, this is the file: [`loops/optimize_zinc.ts` on GitHub](https://github.com/zolotukhin/zinc/blob/2dc961261520db5767ca749fbde9d8d8fc89a9fc/loops/optimize_zinc.ts).
 
 ## Why the bottleneck was never just the GPU
 
@@ -56,7 +56,7 @@ What the diagram leaves out is the emotional part: loops do not get bored. Human
 
 ## How the ZINC loop actually works
 
-At the center of [`optimize_zinc.ts`](https://github.com/zolotukhin/zinc/blob/main/loops/optimize_zinc.ts) is a very plain idea. Every cycle runs the same path: ship code to the RDNA4 node, build, run inference, parse the result, ask the agent for one focused change, verify again, then keep or revert.
+At the center of [`optimize_zinc.ts`](https://github.com/zolotukhin/zinc/blob/2dc961261520db5767ca749fbde9d8d8fc89a9fc/loops/optimize_zinc.ts) is a very plain idea. Every cycle runs the same path: ship code to the RDNA4 node, build, run inference, parse the result, ask the agent for one focused change, verify again, then keep or revert.
 
 In our case, that is not an abstraction. One real cycle looks roughly like this:
 
@@ -81,17 +81,19 @@ async function remoteRun(
     `timeout 60 ./zig-out/bin/zinc -m ${modelPath} --prompt "${prompt}" --debug 2>&1`;
 
   const { stdout, stderr, exitCode } = await runCommand(
-    "ssh",
+    'ssh',
     [
-      "-p", String(ZINC_PORT),
-      "-o", "StrictHostKeyChecking=no",
+      '-p',
+      String(ZINC_PORT),
+      '-o',
+      'StrictHostKeyChecking=no',
       `${ZINC_USER}@${ZINC_HOST}`,
       `flock /tmp/zinc-gpu.lock -c '${runCmd.replace(/'/g, "'\\''")}'`,
     ],
     { streamOutput: true, timeout: 180_000 },
   );
 
-  return { exitCode, output: stdout + "\n" + stderr };
+  return { exitCode, output: stdout + '\n' + stderr };
 }
 ```
 
@@ -107,16 +109,16 @@ const historyBlock =
     ? cycles
         .slice(-15)
         .map((h) => {
-          const snippet = h.outputSnippet ? ` out="${trunc(h.outputSnippet, 30)}"` : "";
-          const coherent = h.coherentText ? " ✅COHERENT" : "";
-          return `#${h.cycle}: ${h.description} → ${h.kept ? "KEPT" : "REVERTED"}${snippet}${coherent}`;
+          const snippet = h.outputSnippet ? ` out="${trunc(h.outputSnippet, 30)}"` : '';
+          const coherent = h.coherentText ? ' ✅COHERENT' : '';
+          return `#${h.cycle}: ${h.description} → ${h.kept ? 'KEPT' : 'REVERTED'}${snippet}${coherent}`;
         })
-        .join("\n")
-    : "  (none yet)";
+        .join('\n')
+    : '  (none yet)';
 
 const lastAnalysisBlock = lastCycle?.selfAnalysis
   ? `## Last Cycle's Analysis\n${lastCycle.selfAnalysis}`
-  : "";
+  : '';
 ```
 
 That is not glamorous code, but it is one of the main reasons Run 3 behaved so differently from Run 2. The controller stopped making the agent rediscover the repo from scratch every cycle.
@@ -146,14 +148,13 @@ Each cycle carries forward history: output snippets, failed approaches, whether 
 const lastCycle = cycles.length > 0 ? cycles[cycles.length - 1] : null;
 const lastAnalysisBlock = lastCycle?.selfAnalysis
   ? `## Last Cycle's Analysis (cycle #${lastCycle.cycle})\n${lastCycle.selfAnalysis}`
-  : "";
+  : '';
 
 let stall_count = 0;
 if (cycles.length >= 3) {
-  const currentSnippet =
-    lastResult.runOutput.match(/Output text:\s*(.{0,80})/)?.[1]?.trim() ?? "";
+  const currentSnippet = lastResult.runOutput.match(/Output text:\s*(.{0,80})/)?.[1]?.trim() ?? '';
   for (let i = cycles.length - 1; i >= Math.max(0, cycles.length - 10); i--) {
-    const prev = cycles[i].outputSnippet ?? "";
+    const prev = cycles[i].outputSnippet ?? '';
     if (prev === currentSnippet || !cycles[i].kept) stall_count++;
     else break;
   }
@@ -173,8 +174,8 @@ if (
   buildRun.buildExitCode === 0 &&
   buildRun.runExitCode === 0
 ) {
-  const oldOut = buildRun.runOutput.match(/Output text:\s*(.+)/)?.[1]?.trim() ?? "";
-  const newOut = verifyResult.runOutput.match(/Output text:\s*(.+)/)?.[1]?.trim() ?? "";
+  const oldOut = buildRun.runOutput.match(/Output text:\s*(.+)/)?.[1]?.trim() ?? '';
+  const newOut = verifyResult.runOutput.match(/Output text:\s*(.+)/)?.[1]?.trim() ?? '';
   if (newOut !== oldOut && newOut.length > 0) keep = true;
 }
 

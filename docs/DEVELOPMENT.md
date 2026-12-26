@@ -97,7 +97,7 @@ bun install --frozen-lockfile
 ./scripts/zig.sh build test
 
 # Just the CPU-only Bun tests
-bun test loops/ tools/ site/src/ tests/chat_ui_markdown.test.ts
+bun test tools/ site/src/ tests/chat_ui_markdown.test.ts
 
 # On a dedicated Metal worker: include hardware unit tests without model smoke tests
 ./scripts/zig.sh build test -Dgpu-tests=true

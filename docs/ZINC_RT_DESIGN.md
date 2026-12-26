@@ -90,7 +90,7 @@ The expected final state for Qwen 3.6 35B-A3B on R9700, decode steady state with
 | ZINC_RT M5 (full megakernel) — target                               |                     240 |                  **960** |           65 % |
 | Theoretical bandwidth ceiling                                       |                     365 |                     1460 |          100 % |
 
-> The 80 tok/s ZINC_RT scalar number is **not** a like-for-like comparison with Vulkan: it caps LM-head to 4096/248320 rows, clamps MoE top-k to 0 after prefill, and the per-step decode budget is bounded at 8 tokens by default (`ZINC_RT_MAX_DECODE_TOKENS` overrides). It establishes that the host-assisted path is functional and emits coherent text on Qwen 3.6 / Qwen 3 / Gemma 4 — it does not yet justify the M1 exit criterion. See §1.A and `loops/efforts/MULTI_HOUR_EFFORT_15_ZINC_RT_DIRECT_DECODE_120TPS.md`.
+> The 80 tok/s ZINC_RT scalar number is **not** a like-for-like comparison with Vulkan: it caps LM-head to 4096/248320 rows, clamps MoE top-k to 0 after prefill, and the per-step decode budget is bounded at 8 tokens by default (`ZINC_RT_MAX_DECODE_TOKENS` overrides). It establishes that the host-assisted path is functional and emits coherent text on Qwen 3.6 / Qwen 3 / Gemma 4 — it does not yet justify the M1 exit criterion. See §1.A.
 
 ZINC_RT is RDNA-first, but its IR is hardware-vendor-neutral. M7 brings up Intel Arc as a direct-submission tier. M8 brings up NVIDIA via the CUDA Driver API + CUDA Graphs. The Vulkan backend remains the supported fallback for anything ZINC_RT doesn't yet have a direct tier for, and remains a first-class CI target indefinitely.
 
@@ -114,7 +114,7 @@ This section is the ground truth of what is in tree _today_, ahead of every aspi
 
 ### 1.A.2 What is scaffolded but not on the model-value hot path
 
-- **`src/zinc_rt/ring/kfd.zig` (T1)** — full KFD UAPI: queue create/destroy, GEM, VA, doorbell alloc. Smoke-tested on R9700 RDNA4 with two tiny gfx1201 kernels (`argmax_top2_gfx1201`, `rms_norm_elem0_gfx1201`) reachable via `src/zinc_rt/ring/cs.zig`. These dispatches prove PM4 packets, SGPR user data, memory visibility, and fence ordering. They do **not** touch model weights — see `loops/efforts/MULTI_HOUR_EFFORT_15_*.md` §"GPU Opcode Verdict".
+- **`src/zinc_rt/ring/kfd.zig` (T1)** — full KFD UAPI: queue create/destroy, GEM, VA, doorbell alloc. Smoke-tested on R9700 RDNA4 with two tiny gfx1201 kernels (`argmax_top2_gfx1201`, `rms_norm_elem0_gfx1201`) reachable via `src/zinc_rt/ring/cs.zig`. These dispatches prove PM4 packets, SGPR user data, memory visibility, and fence ordering. They do **not** touch model weights.
 - **`src/zinc_rt/ring/umq.zig` (T2)** — full AMDGPU `USERQ_CREATE/FREE` and GEM/VA UAPI. The bench node (R9700, Linux 6.17) returns `compute_userq_slots_missing` at admission, so T1 KFD is the active GPU-side path until UMQ exposes compute slots. Kernel version alone is not sufficient.
 - **`src/zinc_rt/ring/{cs,packet,packet_list}.zig`** — PM4 packet builders (`NOP`, `DISPATCH_DIRECT`, `COPY_DATA`, fences). Used by the smoke probes; ready for the first real model-slice kernel.
 - **`src/zinc_rt/kmd.zig`** — AMDGPU capability queries (`queryComputeUserq`) and PM4 constants. Linux-only.
@@ -1839,7 +1839,7 @@ This is the first PR. It declares the namespace and locks the design.
 
 (This subsection is the operational corollary to §1.A and replaces "M1 — predicted 145 tok/s" as the current source of truth for the engineer continuing this work.)
 
-**Symptom.** Cycle 64 of the `loops/zinc_rt_autopilot.ts` overnight A/B reached `vulkan 115.0 tok/s / zinc_rt 80.2 tok/s` (69.7 % parity) and stopped advancing. Decode-only `perf record` shows ~78 % of cycles in `forward_zinc_rt.matvecRawDirectSerial`, i.e. CPU matvec. The two gfx1201 kernels currently reachable from `src/zinc_rt/ring/cs.zig` (`argmax_top2_gfx1201`, `rms_norm_elem0_gfx1201`) prove the PM4 → CP path is wire-correct but touch zero model weights.
+**Symptom.** Cycle 64 of the overnight A/B reached `vulkan 115.0 tok/s / zinc_rt 80.2 tok/s` (69.7 % parity) and stopped advancing. Decode-only `perf record` shows ~78 % of cycles in `forward_zinc_rt.matvecRawDirectSerial`, i.e. CPU matvec. The two gfx1201 kernels currently reachable from `src/zinc_rt/ring/cs.zig` (`argmax_top2_gfx1201`, `rms_norm_elem0_gfx1201`) prove the PM4 → CP path is wire-correct but touch zero model weights.
 
 **Why scalar tuning is exhausted.** Worker count, FastPool, LM-head row cap, Q4_0 dot unroll, MoE top-k clamp, shared-expert skip, fused worker matvec, and `-Dcpu=znver4` were each measured on R9700 and either regressed median tok/s or broke output coherence. The detailed dead-ends are in `research/ZINC_RT_M1_STALL_2026-05-15.md`. The conclusion is that closing the 2.4× gap to Vulkan requires moving a real model slice off the CPU.
 
