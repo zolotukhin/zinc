@@ -266,6 +266,9 @@ pub const Config = struct {
     system_prompt: ?[]const u8 = null,
     /// Maximum CLI decode tokens.
     max_tokens: u32 = 256,
+    /// Whether `max_tokens` came from `-n`. Without it, a chat request to the
+    /// ROCm/CUDA server that sets no limit has none (ServeReqBody.tokenLimit).
+    max_tokens_explicit: bool = false,
     /// Wrap CLI prompt in the model's chat template before tokenization.
     chat: bool = false,
     /// Keep CLI prompt as a raw completion even for chat-first templates.
@@ -655,6 +658,7 @@ pub fn parseArgs(args: []const [:0]const u8) !Config {
             i += 1;
             if (i >= args.len) return error.MissingArgValue;
             config.max_tokens = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidMaxTokens;
+            config.max_tokens_explicit = true;
         } else if (std.mem.eql(u8, arg, "--chat")) {
             config.chat = true;
         } else if (std.mem.eql(u8, arg, "--raw")) {
@@ -674,10 +678,6 @@ pub fn parseArgs(args: []const [:0]const u8) !Config {
             i += 1;
             if (i >= args.len) return error.MissingArgValue;
             config.graph_dot_path = args[i];
-        } else if (std.mem.eql(u8, arg, "--max-tokens") or std.mem.eql(u8, arg, "-n")) {
-            i += 1;
-            if (i >= args.len) return error.MissingArgValue;
-            config.max_tokens = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidMaxTokens;
         } else if (std.mem.eql(u8, arg, "--profile")) {
             config.profile = true;
         } else if (std.mem.eql(u8, arg, "--debug")) {
@@ -2617,7 +2617,8 @@ const ServeGenerateCtx = struct {
     tokenizer: *tokenizer_mod.Tokenizer,
     allocator: std.mem.Allocator,
     debug_ids: bool,
-    default_max: u32,
+    /// The operator's `-n`: the limit of requests that set none.
+    default_max: ?u32,
     slot_ctx: u32,
     /// Model path for /v1/models endpoint (borrows config.model_path, lifetime spans server).
     model_path: ?[]const u8,
@@ -3556,7 +3557,13 @@ const ServeReqBody = struct {
         };
     }
 
-    fn tokenLimit(self: ServeReqBody, is_chat: bool, default: u32) !u32 {
+    /// The most tokens the reply may have; 0 is as many as the context holds.
+    /// `default` is the operator's `-n`, for requests that set no limit. Without
+    /// it, a chat reply goes on to its own end, as with other OpenAI-compatible
+    /// servers: the loop detector ends one that only repeats itself, and a client
+    /// that hangs up ends its request. A raw completion, which may have no end,
+    /// stops after 256.
+    fn tokenLimit(self: ServeReqBody, is_chat: bool, default: ?u32) !u32 {
         // Match the shared chat parser's modern alias without changing raw
         // completion/n_predict compatibility or the server's configured default.
         if (is_chat) {
@@ -3567,7 +3574,7 @@ const ServeReqBody = struct {
                 return modern;
             }
         }
-        return self.max_tokens orelse self.n_predict orelse default;
+        return self.max_tokens orelse self.n_predict orelse default orelse if (is_chat) 0 else 256;
     }
 };
 
@@ -4419,7 +4426,7 @@ fn handleServeConn(ctx: *ServeConnCtx) void {
         .tokenizer = resource.tokenizer.?,
         .allocator = ctx.allocator,
         .debug_ids = resource.debug_ids,
-        .default_max = manager.config.max_tokens,
+        .default_max = if (manager.config.max_tokens_explicit) manager.config.max_tokens else null,
         .slot_ctx = resource.slot_ctx,
         .model_path = resource.entry.path,
         .model_error = acceleratorModelRequestError(parsed_model.value.model, resource.entry.id, resource.entry.path),
@@ -5255,6 +5262,10 @@ test "accelerator chat honors modern token budgets without changing raw completi
         try std.testing.expectEqual(case[1], try parsed.value.tokenLimit(true, 73));
         try std.testing.expectEqual(case[2], try parsed.value.tokenLimit(false, 73));
     }
+    // Without the operator's `-n`, a chat reply may fill the context.
+    try std.testing.expectEqual(@as(u32, 0), try (ServeReqBody{}).tokenLimit(true, null));
+    try std.testing.expectEqual(@as(u32, 256), try (ServeReqBody{}).tokenLimit(false, null));
+    try std.testing.expectEqual(@as(u32, 5), try (ServeReqBody{ .n_predict = 5 }).tokenLimit(true, null));
     const conflicting = ServeReqBody{ .max_tokens = 1, .max_completion_tokens = 2 };
     try std.testing.expectError(error.ConflictingTokenLimits, conflicting.tokenLimit(true, 73));
     try std.testing.expectEqual(@as(u32, 1), try conflicting.tokenLimit(false, 73));
@@ -6282,9 +6293,14 @@ test "parseArgs: profile defaults to false" {
 }
 
 test "parseArgs: max tokens flag" {
-    const args = [_][:0]const u8{ "zinc", "--prompt", "hi", "-n", "12" };
-    const config = try parseArgs(&args);
-    try std.testing.expectEqual(@as(u32, 12), config.max_tokens);
+    for ([_][:0]const u8{ "-n", "--max-tokens" }) |flag| {
+        const args = [_][:0]const u8{ "zinc", "--prompt", "hi", flag, "12" };
+        const config = try parseArgs(&args);
+        try std.testing.expectEqual(@as(u32, 12), config.max_tokens);
+        try std.testing.expect(config.max_tokens_explicit);
+    }
+    const plain = [_][:0]const u8{ "zinc", "--prompt", "hi" };
+    try std.testing.expect(!(try parseArgs(&plain)).max_tokens_explicit);
 }
 
 test "parseArgs: chat flag" {
