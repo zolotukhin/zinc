@@ -55,6 +55,9 @@ describe('OpenClaw project setup', () => {
         maxTokensField: 'max_tokens',
       },
     });
+    const reply = (context: number) =>
+      config({ context }).models.providers.zinc.models[0].maxTokens;
+    expect([16384, 65536, 1048576].map(reply)).toEqual([4096, 8192, 32768]);
     expect(value.tools.fs.workspaceOnly).toBe(true);
     expect(value.tools.toolSearch).toBe(false);
     expect(value.agents.defaults.skills).toEqual([]);

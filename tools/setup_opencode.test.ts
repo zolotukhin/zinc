@@ -6,9 +6,12 @@ import { EventEmitter } from 'node:events';
 import {
   buildConfig,
   checkServer,
+  configForOpenCode,
   CONFIG_NAME,
   CONTEXT_PLUGIN_PATH,
   contextPlugin,
+  contextPluginPaths,
+  LONG_CONTEXT,
   parseArgs,
   runOpenCode,
   runVerification,
@@ -68,6 +71,31 @@ describe('portable OpenCode setup', () => {
     );
     expect(JSON.stringify(config)).not.toContain(process.cwd());
   });
+  test('Qwen4 thinks in a long context, with its own sampling; the others stay greedy', () => {
+    const greedy = { temperature: 0, top_p: 1, enable_thinking: false };
+    const thinking = { temperature: 1, top_p: 0.95, top_k: 20, enable_thinking: true };
+    const settings = (args: string[]) => {
+      const config = buildConfig(parseArgs(args));
+      const { temperature, top_p, options } = config.agent.zinc;
+      // OpenCode 2 reads the provider's body, OpenCode 1 the agent's settings.
+      expect({ temperature, top_p, ...options }).toEqual(config.provider.zinc.options.body);
+      const model = Object.values(config.provider.zinc.models)[0] as any;
+      expect(model.reasoning ?? false).toBe(options.enable_thinking);
+      expect(model.interleaved).toEqual(
+        options.enable_thinking ? { field: 'reasoning_content' } : undefined,
+      );
+      return config.provider.zinc.options.body;
+    };
+    const qwen4 = ['--model', 'qwen4-35b-a3b-q4k-m'];
+    const long = ['--context', String(LONG_CONTEXT)];
+    expect(settings([...qwen4, ...long])).toEqual(thinking);
+    expect(settings([...qwen4, ...long, '--thinking', 'off'])).toEqual(greedy);
+    expect(settings(qwen4)).toEqual(greedy);
+    expect(settings([...qwen4, '--thinking', 'on'])).toEqual(thinking);
+    expect(settings(long)).toEqual(greedy);
+    expect(settings(['--thinking', 'on'])).toEqual(thinking);
+    expect(() => settings(['--thinking', 'high'])).toThrow('--thinking takes on or off');
+  });
   test('declares picture input only when asked to', () => {
     const pictures = (args: string[]) =>
       buildConfig(parseArgs(args)).provider.zinc.models['qwen38-27b-q4k-m'];
@@ -92,6 +120,35 @@ describe('portable OpenCode setup', () => {
     expect(promptBudget + limit.output).toBeLessThan(limit.context);
     expect(config.compaction.auto).toBe(true);
     expect(config.compaction.prune).toBe(true);
+  });
+  test('a long context gets whole files, long replies and no pruning', async () => {
+    const replies = [8192, 16384, 32768, 65536, 131072, 262144, 1048576].map(
+      (context) => buildConfig({ context }).provider.zinc.models['qwen38-27b-q4k-m'].limit.output,
+    );
+    expect(replies).toEqual([2048, 4096, 4096, 8192, 16384, 32768, 32768]);
+
+    const small = buildConfig({ context: LONG_CONTEXT - 1 });
+    const long = buildConfig({ context: LONG_CONTEXT });
+    expect([small.agent.zinc.steps, long.agent.zinc.steps]).toEqual([24, 200]);
+    expect([small.compaction.prune, long.compaction.prune]).toEqual([true, false]);
+    expect(small.agent.zinc.prompt).toContain('at most 80 lines');
+    expect(long.agent.zinc.prompt).not.toMatch(/80 lines|bounded/);
+    for (const flags of [[], ['--standalone']]) {
+      const config = configForOpenCode(long, flags);
+      expect(config).not.toHaveProperty('plugin');
+      expect(config).not.toHaveProperty('plugins');
+      expect(contextPluginPaths(config)).toEqual([]);
+      expect(contextPluginPaths(configForOpenCode(small, flags))).not.toEqual([]);
+    }
+    // Other plugins stay, and so does the hook of an earlier setup.
+    const other = { ...long, plugin: ['./mine.js'] };
+    expect(configForOpenCode(other, [])).toMatchObject({ plugin: ['./mine.js'] });
+    const earlier = { ...long, plugin: ['./.zinc/opencode-context-0123456789abcdef.js'] };
+    expect(configForOpenCode(earlier, []).plugin).toEqual([`./${CONTEXT_PLUGIN_PATH}`]);
+
+    const dir = await temp();
+    await writeConfig(dir, long);
+    expect(await readdir(dir)).toEqual([CONFIG_NAME]);
   });
   test('compaction preserves the configured reply at small and large contexts', () => {
     for (const [context, output] of [
@@ -657,6 +714,24 @@ setInterval(() => {}, 1000);
       expect(await Bun.file(path.join(dir, 'continued-after-error')).exists()).toBe(false);
     },
   );
+
+  test('an editing round of a long context has more steps', async () => {
+    const steps: number[] = [];
+    for (const context of [16384, 1048576])
+      await runVerifiedOpenCode(
+        buildConfig({ context }),
+        { project: testProject, prompt: ['Implement the feature'], verify: 'project-tests' },
+        {
+          stderr: quiet,
+          runModel: async (live: any) => {
+            steps.push(live.agent.zinc.steps);
+            return 0;
+          },
+          runCheck: async () => ({ code: 0, output: 'tests passed' }),
+        },
+      );
+    expect(steps).toEqual([8, 40]);
+  });
 
   test('feeds a failing check into the same session and accepts only a passing check', async () => {
     const config = buildConfig({ steps: 64 });

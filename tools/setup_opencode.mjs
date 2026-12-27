@@ -44,6 +44,32 @@ export function openCodeRunFlags({
 export const DEFAULT_BASE_URL = 'http://127.0.0.1:9090/v1';
 export const CONFIG_NAME = 'opencode.zinc.json';
 
+// From this context on, the preset leaves OpenCode's own limits on file reads
+// and tool output (2,000 lines, 50 KB), keeps what the agent has read, and
+// allows longer replies and more steps. Below it, a few such reads would fill
+// the context, and the hook that follows bounds them.
+export const LONG_CONTEXT = 65536;
+
+// Greedy without thinking is quick and repeats exactly, and it suits short tasks.
+// In a large project Qwen4 then ends up repeating one tool call without end. With
+// thinking and the sampling of its model card it finished the same work, so in a
+// long context Qwen4 thinks unless --thinking off says otherwise.
+const GREEDY = { temperature: 0, top_p: 1, enable_thinking: false };
+const THINKING = { temperature: 1, top_p: 0.95, top_k: 20, enable_thinking: true };
+
+function checkThinking(choice) {
+  if (![undefined, 'on', 'off'].includes(choice)) throw new Error('--thinking takes on or off');
+}
+
+function thinks(model, context, choice) {
+  checkThinking(choice);
+  return choice ? choice === 'on' : context >= LONG_CONTEXT && model.startsWith('qwen4-');
+}
+
+function modelContext(config) {
+  return Object.values(config.provider?.zinc?.models ?? {})[0]?.limit?.context ?? 0;
+}
+
 // Self-contained so the standalone helper can install this local OpenCode hook
 // without fetching a package or embedding any machine-specific configuration.
 export async function contextPlugin() {
@@ -129,6 +155,14 @@ const CONTEXT_PLUGIN_V2_HASH = createHash('sha256')
 export const CONTEXT_PLUGIN_V2_PATH = `.zinc/opencode-context-v2-${CONTEXT_PLUGIN_V2_HASH}/index.js`;
 const CONTEXT_PLUGIN_V2_ENTRY = `./${path.posix.dirname(CONTEXT_PLUGIN_V2_PATH)}`;
 
+// The hook of any version of this helper and of OpenCode.
+function isContextHook(entry) {
+  return (
+    typeof entry === 'string' &&
+    /^\.\/\.zinc\/opencode-context-(?:v2-)?[0-9a-f]{16}(?:\.js)?$/.test(entry)
+  );
+}
+
 export function configForOpenCode(config, runFlags) {
   const copy = structuredClone(config);
   const modern = runFlags.includes('--standalone');
@@ -152,42 +186,38 @@ export function configForOpenCode(config, runFlags) {
     copy.plugins[0] === CONTEXT_PLUGIN_V2_ENTRY
   )
     return copy;
-  const other = [...(copy.plugin ?? []), ...(copy.plugins ?? [])].filter(
-    (entry) =>
-      typeof entry !== 'string' ||
-      !/^\.\/\.zinc\/opencode-context-(?:v2-)?[0-9a-f]{16}(?:\.js)?$/.test(entry),
-  );
+  const entries = [...(copy.plugin ?? []), ...(copy.plugins ?? [])];
+  const other = entries.filter((entry) => !isContextHook(entry));
+  // A config for a long context has no hook, unless an earlier setup wrote it.
+  const bounded = other.length < entries.length || modelContext(copy) < LONG_CONTEXT;
   delete copy.plugin;
   delete copy.plugins;
-  if (modern)
-    copy.plugins = [
-      ...other.map((entry) =>
+  const plugins = modern
+    ? other.map((entry) =>
         Array.isArray(entry) ? { package: entry[0], options: entry[1] } : entry,
-      ),
-      CONTEXT_PLUGIN_V2_ENTRY,
-    ];
-  else
-    copy.plugin = [
-      ...other.map((entry) =>
+      )
+    : other.map((entry) =>
         entry && typeof entry === 'object' && !Array.isArray(entry) && entry.package
           ? entry.options === undefined
             ? entry.package
             : [entry.package, entry.options]
           : entry,
-      ),
-      `./${CONTEXT_PLUGIN_PATH}`,
-    ];
+      );
+  if (bounded) plugins.push(modern ? CONTEXT_PLUGIN_V2_ENTRY : `./${CONTEXT_PLUGIN_PATH}`);
+  if (plugins.length) copy[modern ? 'plugins' : 'plugin'] = plugins;
   return copy;
 }
 
 function contextPluginFiles(config) {
-  return config.plugins?.includes(CONTEXT_PLUGIN_V2_ENTRY)
-    ? {
-        [CONTEXT_PLUGIN_V2_PATH]: CONTEXT_PLUGIN_V2_SOURCE,
-        [path.posix.join(path.posix.dirname(CONTEXT_PLUGIN_V2_PATH), 'package.json')]:
-          CONTEXT_PLUGIN_V2_PACKAGE,
-      }
-    : { [CONTEXT_PLUGIN_PATH]: CONTEXT_PLUGIN_SOURCE };
+  if (config.plugins?.includes(CONTEXT_PLUGIN_V2_ENTRY))
+    return {
+      [CONTEXT_PLUGIN_V2_PATH]: CONTEXT_PLUGIN_V2_SOURCE,
+      [path.posix.join(path.posix.dirname(CONTEXT_PLUGIN_V2_PATH), 'package.json')]:
+        CONTEXT_PLUGIN_V2_PACKAGE,
+    };
+  if (config.plugin?.includes(`./${CONTEXT_PLUGIN_PATH}`))
+    return { [CONTEXT_PLUGIN_PATH]: CONTEXT_PLUGIN_SOURCE };
+  return {};
 }
 
 export function contextPluginPaths(config) {
@@ -195,6 +225,8 @@ export function contextPluginPaths(config) {
 }
 
 async function ensureContextPlugin(dir, config) {
+  const files = contextPluginFiles(config);
+  if (!Object.keys(files).length) return;
   const pluginDir = path.join(dir, '.zinc');
   await mkdir(pluginDir, { mode: 0o700 }).catch((error) => {
     if (error.code !== 'EEXIST') throw error;
@@ -202,7 +234,6 @@ async function ensureContextPlugin(dir, config) {
   const stat = await lstat(pluginDir);
   if (!stat.isDirectory() || stat.isSymbolicLink())
     throw new Error('ZINC context hook directory must be a directory, not a symlink');
-  const files = contextPluginFiles(config);
   if (files[CONTEXT_PLUGIN_V2_PATH]) {
     const nested = path.join(dir, path.posix.dirname(CONTEXT_PLUGIN_V2_PATH));
     await mkdir(nested, { mode: 0o700 }).catch((error) => {
@@ -258,7 +289,7 @@ export function parseArgs(argv = process.argv.slice(2)) {
     model: 'qwen38-27b-q4k-m',
     context: 16384,
     output: undefined,
-    steps: 24,
+    steps: undefined,
     force: false,
     dryRun: false,
     prompt: [],
@@ -302,6 +333,7 @@ export function parseArgs(argv = process.argv.slice(2)) {
       '--timeout-ms': 'timeoutMs',
       '--round-timeout-ms': 'roundTimeoutMs',
       '--session': 'session',
+      '--thinking': 'thinking',
       '--verify': 'verify',
       '--attempts': 'attempts',
     }[arg];
@@ -318,20 +350,29 @@ export function parseArgs(argv = process.argv.slice(2)) {
       ? Number(value)
       : value;
   }
+  checkThinking(opts.thinking);
   return opts;
 }
 
 export function buildConfig(opts = {}) {
-  const { model = 'qwen38-27b-q4k-m', context = 16384, steps = 24, pictures = false } = opts;
-  const output = opts.output ?? Math.min(4096, Math.floor(context / 4));
+  const { model = 'qwen38-27b-q4k-m', context = 16384, pictures = false } = opts;
+  const long = context >= LONG_CONTEXT;
+  const steps = opts.steps ?? (long ? 200 : 24);
+  // A quarter of a small context, up to 4,096, and an eighth of a long one, up
+  // to 32,768: a file as long as that can be written in one call.
+  const output =
+    opts.output ??
+    Math.max(Math.min(4096, Math.floor(context / 4)), Math.min(32768, Math.floor(context / 8)));
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_.:-]*$/.test(model))
     throw new Error('Use a model ID, not a file path or URL');
   if (!Number.isSafeInteger(context) || context < 8192)
     throw new Error('Context must be an integer of at least 8192 tokens');
   if (!Number.isSafeInteger(output) || output < 1 || output >= context / 2)
     throw new Error('Output must be positive and less than half the context');
-  if (!Number.isSafeInteger(steps) || steps < 1 || steps > 100)
-    throw new Error('Steps must be between 1 and 100');
+  if (!Number.isSafeInteger(steps) || steps < 1 || steps > 1000)
+    throw new Error('Steps must be between 1 and 1000');
+  const thinking = thinks(model, context, opts.thinking);
+  const { temperature, top_p, ...options } = thinking ? THINKING : GREEDY;
   return {
     $schema: 'https://opencode.ai/config.json',
     model: `zinc/${model}`,
@@ -342,15 +383,18 @@ export function buildConfig(opts = {}) {
     share: 'disabled',
     formatter: false,
     lsp: false,
-    plugin: [`./${CONTEXT_PLUGIN_PATH}`],
+    ...(!long && { plugin: [`./${CONTEXT_PLUGIN_PATH}`] }),
     // OpenCode 2 migrates reserved to its compaction buffer, which already
     // includes the next reply. Reserving another quarter-window made the 8K
     // Gemma preset compact after two reads, discarding the inspected source
     // before it could edit. Keep the configured reply plus a small count margin.
     // https://github.com/anomalyco/opencode/blob/v2.0.21/packages/core/src/session/compaction.ts
+    // Pruning takes old tool output out of the conversation. A small context
+    // needs that; in a long one the server would have to read everything after
+    // the gap again.
     compaction: {
       auto: true,
-      prune: true,
+      prune: !long,
       reserved: Math.min(Math.floor(context / 2), output + 256),
     },
     provider: {
@@ -362,13 +406,15 @@ export function buildConfig(opts = {}) {
           apiKey: '{env:ZINC_API_KEY}',
           // OpenCode 2 applies provider body overlays; the legacy SDK uses
           // the agent options below. Require the same coding settings in both.
-          body: { temperature: 0, top_p: 1, enable_thinking: false },
+          body: { temperature, top_p, ...options },
         },
         models: {
           [model]: {
             name: model,
             tool_call: true,
             limit: { context, output },
+            // OpenCode shows the model's thoughts and sends them back with its reply.
+            ...(thinking && { reasoning: true, interleaved: { field: 'reasoning_content' } }),
             // OpenCode sends pictures only to a model that is said to read them.
             ...(pictures && {
               attachment: true,
@@ -382,12 +428,11 @@ export function buildConfig(opts = {}) {
       zinc: {
         description: 'Local coding with ZINC',
         mode: 'primary',
-        temperature: 0,
-        top_p: 1,
-        options: { enable_thinking: false },
+        temperature,
+        top_p,
+        options,
         steps,
-        prompt:
-          'Complete the coding task using the available tools. File reads return at most 80 lines: use offset and limit to read the relevant ranges, then make a focused edit and run the requested tests before exploring further. Use compiler and test output to correct failures. Tool output is bounded: save verbose build/test logs to a temporary file and show only failure diagnostics and a short summary. Never change tests just to make them pass. Use portable paths in source, tests, and examples; do not copy this workspace path or private endpoints into them. Finish with a short report of the changes and actual test results.',
+        prompt: `Complete the coding task using the available tools. ${long ? 'The context has room for whole files: read the ones that matter in full, then make a focused edit and run the requested tests.' : 'File reads return at most 80 lines: use offset and limit to read the relevant ranges, then make a focused edit and run the requested tests before exploring further.'} Use compiler and test output to correct failures. ${long ? '' : 'Tool output is bounded: save verbose build/test logs to a temporary file and show only failure diagnostics and a short summary. '}Never change tests just to make them pass. Use portable paths in source, tests, and examples; do not copy this workspace path or private endpoints into them. Finish with a short report of the changes and actual test results.`,
         permission: { task: 'deny', question: 'deny', webfetch: 'deny', websearch: 'deny' },
       },
     },
@@ -931,7 +976,10 @@ export async function runVerifiedOpenCode(config, opts, deps = {}) {
   const now = deps.now ?? (() => performance.now());
   const deadline = now() + timeout;
   const roundConfig = structuredClone(config);
-  roundConfig.agent.zinc.steps = Math.min(roundConfig.agent.zinc.steps, 8);
+  roundConfig.agent.zinc.steps = Math.min(
+    roundConfig.agent.zinc.steps,
+    modelContext(config) >= LONG_CONTEXT ? 40 : 8,
+  );
   let session = opts.session;
   const roundInstructions =
     'The wrapper runs the full verification command outside the agent after this editing round. Make focused edits, then end the round promptly for that independent check. Do not run the full verification command yourself or paste its log into the conversation. Short targeted diagnostics are fine when needed. Report changes without claiming checks the wrapper has not run.';
@@ -1009,8 +1057,13 @@ async function main() {
   --context N|auto  Actual server context (default: 16384; minimum: 8192).
                     auto queries the running server's /v1/models once (setup only)
                     and lets OpenCode send pictures to a model that reads them
-  --output N        Output budget per turn (default: min(4096, context / 4))
-  --steps N         Maximum agent steps (default: 24)
+  --output N        Output budget per turn (default: a quarter of the context up
+                    to 4096, or an eighth up to 32768 if that is more)
+  --steps N         Maximum agent steps (default: 24; 200 from a context of
+                    65536 tokens on)
+  --thinking on|off Whether the model thinks before it acts, with sampled replies
+                    (default: on for Qwen4 from a context of 65536 tokens on,
+                    otherwise off and greedy; setup only)
   --pictures        The same without auto: the model reads pictures (setup only)
   --timeout-ms N    Task timeout (default: 900000; timeout exits 124)
   --round-timeout-ms N  Editing round timeout with --verify (default: 300000)
@@ -1021,8 +1074,9 @@ async function main() {
   --dry-run         Setup only: print the config JSON without writing anything
   --auto            Approve headless tool requests; explicit denies still apply
 
-Setup writes opencode.zinc.json and a portable local hook in .zinc/.
-The hook bounds file reads and tool output; existing configs are left alone.
+Setup writes opencode.zinc.json and, for a context under 65536 tokens, a
+portable local hook in .zinc/ that bounds file reads and tool output. Existing
+configs are left alone.
 Run/check read it. Override the endpoint with ZINC_API_BASE_URL and the key
 with ZINC_API_KEY; their values are never saved by this script.
 Install OpenCode first: bun add --global --trust @opencode/cli@2.2.6
@@ -1048,6 +1102,8 @@ Interactive: OPENCODE_CONFIG=./opencode.zinc.json opencode
     throw new Error('--dry-run is only available for setup');
   if (opts.context === 'auto' && opts.command !== 'setup')
     throw new Error('--context auto is setup-only; run setup first, then check or run');
+  if (opts.thinking && opts.command !== 'setup')
+    throw new Error('--thinking is setup-only; run setup with it, then check or run');
   if (opts.pictures && opts.command !== 'setup')
     throw new Error('--pictures is setup-only; run setup with it, then check or run');
   if (opts.command === 'run') requireTask(opts);

@@ -18,8 +18,9 @@ Use Qwen3.5 9B as a smaller starting point. Check
 
 On a 32 GB R9700 with the HIP archive, you can serve ZINC's main model
 [Qwen4 35B-A3B](ROCM.md#qwen4-35b-a3b) instead, with its 393,216-token default
-context (1,048,576 in builds after 0.6.0), and pass `--model qwen4-35b-a3b-q4k-m` to the
-setup command below.
+context (1,048,576 in builds after 0.6.0). Pass `--model qwen4-35b-a3b-q4k-m --context auto`
+to the setup command below and leave `--output` and `--steps` out: the preset then uses
+the [long context](#context-and-tools).
 
 ```bash
 zinc model pull qwen4-35b-a3b-q4k-m
@@ -55,7 +56,8 @@ OpenCode sends pictures only to a model that its configuration says
 [reads them](API.md#pictures). `--context auto` finds that out from servers built after
 0.6.0; with a numeric context or an older server, add `--pictures`.
 
-Setup writes `opencode.zinc.json` and a versioned context hook in `.zinc/`.
+Setup writes `opencode.zinc.json` and, for a context under 65,536 tokens, a
+versioned context hook in `.zinc/`.
 It preserves your existing OpenCode configuration and authentication. Use
 `--dry-run` to preview without writes; use `--force` to regenerate the dedicated
 config and hook after changing model, context or client version.
@@ -91,14 +93,31 @@ OPENCODE_CONFIG=./opencode.zinc.json opencode
 ## Context and tools
 
 The preset keeps main and small-model requests on ZINC, disables automatic
-sharing, and uses greedy generation with local file/shell tools. OpenCode 2
-Code Mode is disabled in this preset so direct tools are available. It does not
-install an LSP server or formatter.
+sharing, and uses local file/shell tools. OpenCode 2 Code Mode is disabled in this
+preset so direct tools are available. It does not install an LSP server or formatter.
+Replies are greedy and come without thinking, except for Qwen4 in a long context.
 
-The local hook caps file reads at 80 lines and shortens tool output over 6,000
-characters. Read larger files in ranges with `offset` and `limit`. Do not use
-`--pure`, which disables this hook. Large instructions and histories can still
-exceed context. Use short, testable tasks before attempting a whole repository.
+Under 65,536 tokens of context, a local hook caps file reads at 80 lines and
+shortens tool output over 6,000 characters. Read larger files in ranges with
+`offset` and `limit`. Do not use `--pure`, which disables this hook. Large
+instructions and histories can still exceed context. Use short, testable tasks
+before attempting a whole repository.
+
+From 65,536 tokens on, the preset makes use of the room. The agent reads up to
+2,000 lines or 50 KB at a time, OpenCode's own limits. What it has read stays in the
+conversation, so the server does not have to read the rest again. A reply can have
+an eighth of the context, at most 32,768 tokens, and a task 200 steps, or 40 in each
+editing round of `--verify`. `--output` and `--steps` set other limits.
+
+Qwen4 also thinks there before it acts, and samples as its model card says
+(temperature 1, top-p 0.95, top-k 20). In a large test project with five planted faults
+it read 190,000 tokens and fixed all five in 23 steps. Greedy and without thinking it
+ended up repeating one tool call. Short tasks take longer this way: nine small ones took
+88 seconds instead of 53. `setup --thinking off` goes back to greedy replies, and
+`--thinking on` lets another model think.
+
+Helpers downloaded before this change set up a long context like a short one: download
+the helper again and run setup with `--force`.
 
 Optional prompt reuse is gated by the server's advertised capability and the
 loaded model. See [API compatibility limits](API.md#status-and-compatibility-limits)

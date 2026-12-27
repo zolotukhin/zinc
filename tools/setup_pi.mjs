@@ -27,7 +27,8 @@ node setup-pi.mjs [setup|check|run] [options] [-- task]
   --pi-bin PATH        Pi executable (default pi on PATH)
   --base-url URL       Setup only, ZINC API base (default ${DEFAULT_BASE_URL})
   --api-key-env NAME   Setup only, environment variable for the endpoint key
-  --output TOKENS      Setup only, Pi's output budget (default up to 4096)
+  --output TOKENS      Setup only, Pi's output budget (default a quarter of the
+                       context up to 4096, or an eighth up to 32768 if more)
   --force              Setup only, refresh this project's ZINC provider and context
 
 Start ZINC with a loaded model. Run opens Pi. Pass a task after run -- for a one-shot turn.`;
@@ -181,7 +182,13 @@ async function writeConfig(filename, original, value) {
 
 function outputBudget(input, context) {
   const limit =
-    input === undefined ? Math.min(4096, Math.max(1, Math.floor(context / 4))) : Number(input);
+    input === undefined
+      ? Math.max(
+          Math.min(4096, Math.floor(context / 4)),
+          Math.min(32768, Math.floor(context / 8)),
+          1,
+        )
+      : Number(input);
   if (!Number.isSafeInteger(limit) || limit < 1 || limit >= context)
     throw new Error(`Use an integer --output between 1 and ${context - 1}`);
   return limit;
@@ -220,7 +227,7 @@ async function setup(profile, base, reference, output, force) {
       'This project already has a different ZINC provider. Rerun setup with --force to refresh it.',
     );
 
-  // Pi's default compaction reserve is 16K. Scope the smaller reserve to this model.
+  // Pi's default compaction reserve is 16K. This model's holds one reply.
   const compaction = settings?.value.compaction ?? {};
   const overrides = compaction.modelOverrides ?? {};
   if (!isObject(compaction) || !isObject(overrides))
@@ -228,7 +235,7 @@ async function setup(profile, base, reference, output, force) {
   const modelKey = `zinc/${model.id}`;
   const limits = {
     ...overrides[modelKey],
-    reserveTokens: Math.min(16_384, maxTokens, Math.floor(model.context / 2)),
+    reserveTokens: Math.min(maxTokens, Math.floor(model.context / 2)),
     keepRecentTokens: Math.min(20_000, Math.floor(model.context / 2)),
   };
   await mkdir(profile, { recursive: true, mode: 0o700 });
