@@ -112,7 +112,7 @@ The card cannot hold all of Qwen4. Its 10,240 routed experts sit in system memor
 - **Better choices.** An expert that many texts use now stays longer than one that a single token needed. That saves 8% of the copies with one text and up to a third with eight ([#392](https://github.com/zolotukhin/zinc/pull/392)).
 - **More room.** Conversations take the card's memory only as they grow, and what they do not use holds experts: about 6,700 instead of 6,200 ([#388](https://github.com/zolotukhin/zinc/pull/388), [#393](https://github.com/zolotukhin/zinc/pull/393)).
 - **No waiting for the others' copies.** While missing experts come over PCIe, the card already computes with those it has ([#396](https://github.com/zolotukhin/zinc/pull/396)).
-- **The DFlash2 drafter** works here too ([#386](https://github.com/zolotukhin/zinc/pull/386)). JSON went from 293 to 438 tok/s with it and code from 252 to 306.
+- **The DFlash2 drafter** works here too ([#386](https://github.com/zolotukhin/zinc/pull/386)). JSON went from 293 to 438 tok/s with it and code from 252 to 306. Together with the three changes above, JSON reaches 504 tok/s and code 350.
 
 As before, this needs 26 GiB of free system memory and a PCIe slot that runs at full width ([check yours](/zinc/docs/rocm/#qwen4-on-16-gb)).
 
