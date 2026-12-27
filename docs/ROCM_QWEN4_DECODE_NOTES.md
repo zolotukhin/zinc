@@ -696,7 +696,9 @@ work on rows, whichever slots they belong to.
 
 It needs 32 processors and every expert on the card. Smaller cards, 16 GB cards, whose
 experts take turns in a cache, passes of more than eight rows and an attention layer's
-own launches keep the kernels above (`ZINC_QWEN4_RESIDENT=0` does so everywhere).
+own launches keep the kernels above (`ZINC_QWEN4_RESIDENT=0` does so everywhere). In
+front of the expert cache these ones wait for the copies instead of starting early:
+one request on the RX 9070 XT got 267 tok/s with them and 299 without.
 
 `tools/validate_rocm_qwen4_rows.c` compares each kernel and whole layers of all
 forms: 5,544 outputs, every word the same as from the launches in order. A

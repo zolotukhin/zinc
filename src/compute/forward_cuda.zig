@@ -5394,15 +5394,20 @@ pub const ForwardCuda = struct {
 
     /// Whether every layer's projections, mixers and experts are of the types and
     /// sizes, and in the places, that the kernels of qwen4_many_rows.cu and
-    /// qwen4_resident_rows.cu have.
+    /// qwen4_resident_rows.cu have. Not with the expert cache: its plan puts the
+    /// experts of at most eight rows into the router's table (cacheExperts), and
+    /// the latter kernels, which wait for the copies there, are 10% slower.
     fn rowsEveryLayer(self: *ForwardCuda) bool {
         const d = self.d;
+        // The loader's pool, not expertsCached: the cache is made after the slots
+        // and the drafter (initExpertSlots), which ask here.
+        if (self.model.expert_pool != null) return false;
         if (!self.use_rows_kernels or !self.use_grouped_v2 or !downGroupedOn() or !self.bf16BtokOn()) return false;
         for ([_][]const u8{ "ZINC_MOE_WAVE_BATCH", "ZINC_MOE_GROUPED", "ZINC_SSM_IN_MULTI", "ZINC_SSM_IN_MULTI_BTOK" }) |name| if (!envFlag(name, true)) return false;
         if (d.conv_channels != 8192 or d.d_inner != 4096 or d.dt_rank != 32 or d.q_dim != 4096 or d.kv_dim != 512) return false;
         for (0..d.n_layers) |li| {
             const L: u32 = @intCast(li);
-            if (self.fitqLayer(L) or self.expertsCached(L) or !self.moeWaveOk(L) or !self.moeFusedRouterOk(L)) return false;
+            if (self.fitqLayer(L) or !self.moeWaveOk(L) or !self.moeFusedRouterOk(L)) return false;
             if (li >= self.router16.len or self.router16[li].size == 0) return false;
             if (self.layer(L, "ffn_gate_exps.weight").info.type_ != .q4_k) return false;
             const q8: []const []const u8 = if (self.layer_is_attn[li])
@@ -10926,6 +10931,7 @@ pub const ForwardCuda = struct {
         if (T * d.n_experts_used <= 64 and tiles == 0 and !c.in_span) {
             cmd.dispatch(&self.pipes.expert_cache_plan, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &.{ routing, &c.slot, &c.owner, &c.stamp, &c.plan, &self.moe_group_buf }, &push, @sizeOf(ExpertCachePush), 0);
         } else {
+            std.debug.assert(!grouped); // this plan leaves the router's table as it is
             cmd.dispatch(&self.pipes.expert_cache_plan_batch, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &.{ routing, tile_expert orelse routing, &c.slot, &c.owner, &c.stamp, &c.plan }, &push, @sizeOf(ExpertCachePush), 0);
         }
         if (T * d.n_experts_used <= 64 and tiles == 0 and !c.in_span) {
