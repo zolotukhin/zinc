@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { buildConfig, CONFIG_NAME, resolveAutoContext } from './setup_opencode.mjs';
+import { buildConfig, CONFIG_NAME, discoverModel } from './setup_opencode.mjs';
 
 const exec = promisify(execFile);
 const helper = fileURLToPath(new URL('./setup_opencode.mjs', import.meta.url));
@@ -107,14 +107,16 @@ test('exact model ID wins over a suffixed ID in either order', async () => {
     { id: 'target', context_length: 262144 },
   ];
   for (const data of [models, [...models].reverse()])
-    expect(await resolveAutoContext({ model: 'target' }, discovery({ data }))).toBe(262144);
+    expect((await discoverModel({ model: 'target' }, discovery({ data }))).context).toBe(262144);
 });
 
 test('a singleton alias works but a suffix cannot resolve an unmatched multi-model list', async () => {
   const model = { id: 'target.gguf', context_length: 32768 };
-  expect(await resolveAutoContext({ model: 'target' }, discovery({ data: [model] }))).toBe(32768);
+  expect((await discoverModel({ model: 'target' }, discovery({ data: [model] }))).context).toBe(
+    32768,
+  );
   await expect(
-    resolveAutoContext(
+    discoverModel(
       { model: 'target' },
       discovery({ data: [model, { id: 'other', context_length: 8192 }] }),
     ),
@@ -139,7 +141,7 @@ test('malformed discovery and duplicate model IDs fail closed', async () => {
       ],
     },
   ])
-    await expect(resolveAutoContext({ model: 'target' }, discovery(data))).rejects.toThrow(
+    await expect(discoverModel({ model: 'target' }, discovery(data))).rejects.toThrow(
       'ZINC model discovery',
     );
 });
@@ -155,12 +157,30 @@ test('discovered capacity must be a safe integer of at least 8192', async () => 
     Number.MAX_SAFE_INTEGER + 1,
   ])
     await expect(
-      resolveAutoContext({}, discovery({ data: [{ id: 'loaded', context_length }] })),
+      discoverModel({}, discovery({ data: [{ id: 'loaded', context_length }] })),
     ).rejects.toThrow('context length');
   for (const context_length of [8192, 32768, 262144, Number.MAX_SAFE_INTEGER])
     expect(
-      await resolveAutoContext({}, discovery({ data: [{ id: 'loaded', context_length }] })),
-    ).toBe(context_length);
+      await discoverModel({}, discovery({ data: [{ id: 'loaded', context_length }] })),
+    ).toEqual({ context: context_length, pictures: false });
+});
+
+test('OpenCode sends pictures to a model that is discovered to read them', async () => {
+  const setup = async (input_modalities: unknown, ...args: string[]) => {
+    const base = endpoint(() =>
+      Response.json({ data: [{ id: 'loaded', context_length: 8192, input_modalities }] }),
+    );
+    const result = await cli(['--project', await temp(), '--dry-run', ...args], {
+      ZINC_API_BASE_URL: base,
+    });
+    return JSON.parse(result.stdout);
+  };
+  const reads = buildConfig({ context: 8192, pictures: true });
+  expect(await setup(['text', 'image'], '--context', 'auto')).toEqual(reads);
+  // An older server does not say: --pictures does.
+  for (const said of [['text'], undefined, null, 'image', {}])
+    expect(await setup(said, '--context', 'auto')).toEqual(buildConfig({ context: 8192 }));
+  expect(await setup(undefined, '--context', 'auto', '--pictures')).toEqual(reads);
 });
 
 test('invalid runtime endpoints fail before the lookup', async () => {
@@ -173,7 +193,7 @@ test('invalid runtime endpoints fail before the lookup', async () => {
     'https://example.invalid/other',
   ])
     await expect(
-      resolveAutoContext(
+      discoverModel(
         {},
         {
           env: { ZINC_API_BASE_URL: base },
@@ -211,7 +231,7 @@ test('lookup failures are sanitized before files are created', async () => {
   }
   expect(await readdir(root)).toEqual([]);
   await expect(
-    resolveAutoContext(
+    discoverModel(
       {},
       {
         env: {},
@@ -259,7 +279,7 @@ test('the lookup deadline also covers a stalled response body', async () => {
   // the test fast and still proves the body read is bounded.
   const start = performance.now();
   await expect(
-    resolveAutoContext({}, { env: { ZINC_API_BASE_URL: base }, timeoutMs: 300 }),
+    discoverModel({}, { env: { ZINC_API_BASE_URL: base }, timeoutMs: 300 }),
   ).rejects.toThrow('ZINC model discovery lookup timed out');
   expect(performance.now() - start).toBeGreaterThanOrEqual(250);
   expect(performance.now() - start).toBeLessThan(5000);

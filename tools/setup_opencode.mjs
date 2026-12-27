@@ -491,13 +491,13 @@ export async function sessionRuntimeConfig(
   return live;
 }
 
-// Resolve the actual server context for `--context auto` with a single GET to
-// the runtime /v1/models endpoint. The endpoint and key come from the same
-// validated runtime configuration as check/run, and neither value is ever
-// included in an error message.
+// Find the server's context for `--context auto`, and whether its model reads
+// pictures, with a single GET to the runtime /v1/models endpoint. The endpoint
+// and key come from the same validated runtime configuration as check/run, and
+// neither value is ever included in an error message.
 export const AUTO_CONTEXT_LOOKUP_TIMEOUT_MS = 10000;
 
-export async function resolveAutoContext(
+export async function discoverModel(
   { model = 'qwen38-27b-q4k-m' } = {},
   { env = process.env, fetchImpl = fetch, timeoutMs = AUTO_CONTEXT_LOOKUP_TIMEOUT_MS } = {},
 ) {
@@ -546,7 +546,8 @@ export async function resolveAutoContext(
   const context = entry?.context_length;
   if (!Number.isSafeInteger(context) || context < 8192)
     throw new Error('ZINC model discovery returned a missing or invalid context length');
-  return context;
+  const inputs = entry.input_modalities;
+  return { context, pictures: Array.isArray(inputs) && inputs.includes('image') };
 }
 
 export async function checkServer(config, { env = process.env, fetchImpl = fetch } = {}) {
@@ -1007,9 +1008,10 @@ async function main() {
   --model ID        Loaded model ID (default: qwen38-27b-q4k-m)
   --context N|auto  Actual server context (default: 16384; minimum: 8192).
                     auto queries the running server's /v1/models once (setup only)
+                    and lets OpenCode send pictures to a model that reads them
   --output N        Output budget per turn (default: min(4096, context / 4))
   --steps N         Maximum agent steps (default: 24)
-  --pictures        The model reads pictures: let OpenCode send them (setup only)
+  --pictures        The same without auto: the model reads pictures (setup only)
   --timeout-ms N    Task timeout (default: 900000; timeout exits 124)
   --round-timeout-ms N  Editing round timeout with --verify (default: 300000)
   --session ID      Continue the session ID from a previous JSON event
@@ -1050,10 +1052,12 @@ Interactive: OPENCODE_CONFIG=./opencode.zinc.json opencode
     throw new Error('--pictures is setup-only; run setup with it, then check or run');
   if (opts.command === 'run') requireTask(opts);
   if (opts.command === 'setup') {
-    const config =
-      opts.context === 'auto'
-        ? buildConfig({ ...opts, context: await resolveAutoContext(opts) })
-        : buildConfig(opts);
+    const found = opts.context === 'auto' ? await discoverModel(opts) : {};
+    const config = buildConfig({
+      ...opts,
+      ...found,
+      pictures: opts.pictures || found.pictures,
+    });
     const portable = configForOpenCode(config, openCodeRunFlags({ allowMissing: true }));
     if (opts.dryRun) {
       console.log(JSON.stringify(portable, null, 2));
