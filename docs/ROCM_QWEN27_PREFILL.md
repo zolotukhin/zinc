@@ -9,6 +9,11 @@ The subsequent [single-slot consistency follow-up](ROCM_SINGLE_SLOT_CORRECTNESS.
 fixes the MoE HTTP mismatch and a request-reuse issue found by stronger checks.
 The original report below retains its failed MoE row and exact package identity.
 
+Builds after 0.6.0 read [prompts of less than 32 tokens](ROCM.md#prompts-of-less-than-32-tokens)
+in one batch again, whether or not MTP is prepared, with products that give the bits of
+a matvec per token. The per-token prefill below remains where a build or a model
+has no such kernels, and with `ZINC_SHORT_PROMPTS=0`.
+
 Dense hybrid Qwen CLI and debug runs on ROCm now use per-token prefill below
 32 tokens unless MTP is prepared. Longer prompts retain batched prefill. This fixes a release reference mismatch
 without changing attention or SSM kernels, disabling batching globally, or

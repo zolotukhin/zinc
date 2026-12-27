@@ -82,6 +82,11 @@ const Engine = union(enum) {
             },
         }
     }
+    fn readsShortPrompts(self: *const Engine) bool {
+        switch (self.*) {
+            inline else => |*e| return if (comptime @hasDecl(@TypeOf(e.*), "readsShortPrompts")) e.readsShortPrompts() else false,
+        }
+    }
     fn readLogits(self: *Engine, out: []f32) void {
         switch (self.*) {
             inline else => |*e| e.readLogits(out),
@@ -676,6 +681,7 @@ fn genMode(allocator: std.mem.Allocator, ids_arg: []const u8, ngen: u32, model_p
         .rocm = std.mem.eql(u8, @import("build_options").backend, "rocm"),
         .hybrid_dense = model.config.architecture == .qwen35 and model.config.n_experts == 0,
         .enabled = batchedPrefillDefaultOn(),
+        .short_prompts = fwd.readsShortPrompts(),
     });
     var pos: u32 = 0;
     var tok: u32 = 0;

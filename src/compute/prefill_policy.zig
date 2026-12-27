@@ -12,17 +12,27 @@ pub const Options = struct {
     hybrid_dense: bool,
     mtp_prepared: bool = false,
     enabled: bool = true,
+    /// The engine reads 2 to 31 tokens in one batch without a matvec for each
+    /// (ForwardCuda.readsShortPrompts).
+    short_prompts: bool = false,
 };
 
 pub fn useBatched(tokens: usize, options: Options) bool {
     if (!options.enabled or tokens < 2) return false;
-    // Dense Qwen projections below 32 tokens already use per-token matvecs.
-    // Batching only the attention/SSM arithmetic can still change greedy output:
-    // Qwen 3.6 27B's 19-token release prompt diverged at generated token 16.
-    // Use serial prefill at these lengths, like the HTTP scheduler's threshold.
-    // MTP needs batched hidden rows for priming; keep that path and MoE's routed
-    // prefill unchanged. Long prompts must stay batched to meet the 4K timeout.
-    return !options.rocm or !options.hybrid_dense or options.mtp_prepared or tokens >= batch_threshold;
+    // Without the kernels for short prompts, a dense Qwen projection below 32
+    // tokens takes a matvec per token. Batching the rest then saves nothing and
+    // rounds differently: Qwen 3.6 27B's 19-token release prompt diverged at
+    // generated token 16. So those prompts stay serial. MTP needs batched
+    // hidden rows for priming; keep that path and MoE's routed prefill
+    // unchanged. Long prompts must stay batched to meet the 4K timeout.
+    return !options.rocm or !options.hybrid_dense or options.mtp_prepared or options.short_prompts or tokens >= batch_threshold;
+}
+
+/// How the short-prompt kernels take `T` tokens: `whole` of them 16 at a time,
+/// the last 16 possibly not full, and a rest of up to 8 by itself.
+pub fn shortLaunches(T: u32) struct { whole: u32, rest: u32 } {
+    const rest = T % 16;
+    return if (rest > 0 and rest <= 8) .{ .whole = T - rest, .rest = rest } else .{ .whole = T, .rest = 0 };
 }
 
 /// A launch of the ROCm int8 WMMA GEMMs over a prefill's token rows: `tiles`
@@ -109,6 +119,27 @@ test "short dense ROCm release prompts retain serial arithmetic" {
     for ([_]usize{ 32, 33, 4032, 4096 }) |tokens| {
         try std.testing.expect(useBatched(tokens, options));
     }
+}
+
+test "the kernels for short prompts batch dense prompts from two tokens on" {
+    var options: Options = .{ .rocm = true, .hybrid_dense = true, .short_prompts = true };
+    for ([_]usize{ 2, 18, 19, 22, 31, 32, 4032 }) |tokens| try std.testing.expect(useBatched(tokens, options));
+    for ([_]usize{ 0, 1 }) |tokens| try std.testing.expect(!useBatched(tokens, options));
+    options.enabled = false;
+    try std.testing.expect(!useBatched(19, options));
+}
+
+test "the launches for a short prompt cover every token once" {
+    for (1..32) |tokens| {
+        const T: u32 = @intCast(tokens);
+        const plan = shortLaunches(T);
+        try std.testing.expectEqual(T, plan.whole + plan.rest);
+        try std.testing.expect(plan.rest <= 8 and (plan.rest == 0 or plan.whole % 16 == 0));
+    }
+    try std.testing.expectEqual(@as(u32, 0), shortLaunches(8).whole);
+    try std.testing.expectEqual(@as(u32, 9), shortLaunches(9).whole);
+    try std.testing.expectEqual(@as(u32, 16), shortLaunches(24).whole);
+    try std.testing.expectEqual(@as(u32, 25), shortLaunches(25).whole);
 }
 
 test "MTP retains batched hidden rows and explicit opt-out wins" {
