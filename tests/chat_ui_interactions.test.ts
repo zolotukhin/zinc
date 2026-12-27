@@ -907,7 +907,7 @@ test('pictures go with every request of their chat, to models that read them, an
     const files = [
       new File(['x'], 'one', { type: 'image/png' }),
       new File(['x'], 'notes', { type: 'text/plain' }),
-      new File(['x'], 'two', { type: 'image/jpeg' }),
+      new File(['x'], 'two', { type: 'image/webp' }),
     ];
     const picture = (url: string) => ({ type: 'image_url', image_url: { url } });
     api.setModels([{ id: 'model', active: true }]);
@@ -931,7 +931,7 @@ test('pictures go with every request of their chat, to models that read them, an
         role: 'user',
         content: [
           picture('data:image/png;base64,one'),
-          picture('data:image/jpeg;base64,two'),
+          picture('data:image/webp;base64,two'),
           { type: 'text', text: 'What are these?' },
         ],
       },

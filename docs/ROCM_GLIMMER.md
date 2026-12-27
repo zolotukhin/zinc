@@ -101,8 +101,8 @@ tokens, three planted codes were all recalled.
 
 ## Pictures
 
-In builds after 0.6.0, a request can hold pictures: PNG or JPEG files as `data:` URLs
-in a message ([API](API.md#pictures)), or added in the
+In builds after 0.6.0, a request can hold pictures: PNG, JPEG, WebP or GIF files as
+`data:` URLs in a message ([API](API.md#pictures)), or added in the
 [browser chat](RUNNING_ZINC.md#browser-chat).
 
 ```bash

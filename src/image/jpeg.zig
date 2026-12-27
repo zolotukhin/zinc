@@ -390,7 +390,7 @@ const Decoder = struct {
 
         const colours = self.colourModel();
         const orientation = self.orientation orelse 1;
-        const target: Placement = .init(orientation, width, height);
+        const target: picture.Placement = .init(orientation, width, height);
         for (0..height) |y| {
             var rows: [4][]const u8 = @splat(&.{});
             for (rows[0..self.count], self.components[0..self.count], 0..) |*row, *component, i| {
@@ -842,59 +842,9 @@ fn fromInk(ink: [3]u8, light: u32) [3]u8 {
     return out;
 }
 
-/// Where the pixels of a photo go so that it stands upright. All steps count
-/// pixels in the finished picture, which is as wide as the stored one is high
-/// for the orientations from 5 on.
-const Placement = struct {
-    origin: isize,
-    along_row: isize,
-    along_column: isize,
-
-    fn init(orientation: u8, stored_width: usize, stored_height: usize) Placement {
-        const w: isize = @intCast(stored_width);
-        const h: isize = @intCast(stored_height);
-        return switch (orientation) {
-            2 => .{ .origin = w - 1, .along_row = -1, .along_column = w },
-            3 => .{ .origin = w * h - 1, .along_row = -1, .along_column = -w },
-            4 => .{ .origin = w * (h - 1), .along_row = 1, .along_column = -w },
-            5 => .{ .origin = 0, .along_row = h, .along_column = 1 },
-            6 => .{ .origin = h - 1, .along_row = h, .along_column = -1 },
-            7 => .{ .origin = w * h - 1, .along_row = -h, .along_column = -1 },
-            8 => .{ .origin = h * (w - 1), .along_row = -h, .along_column = 1 },
-            else => .{ .origin = 0, .along_row = 1, .along_column = w },
-        };
-    }
-
-    fn put(self: Placement, rgb: []u8, pixels: []const u8, y: usize) void {
-        var at = self.origin + self.along_column * @as(isize, @intCast(y));
-        for (0..pixels.len / 3) |x| {
-            rgb[@as(usize, @intCast(at)) * 3 ..][0..3].* = pixels[x * 3 ..][0..3].*;
-            at += self.along_row;
-        }
-    }
-};
-
-/// The orientation tag (1 to 8) of an EXIF segment. Null if it has none, is
-/// another kind of segment or is damaged: the picture is fine without it.
+/// The orientation in an EXIF segment. There are others with the same marker.
 fn exifOrientation(data: []const u8) ?u8 {
-    const tiff = std.mem.cutPrefix(u8, data, "Exif\x00\x00") orelse return null;
-    if (tiff.len < 8) return null;
-    const endian: std.builtin.Endian = if (std.mem.startsWith(u8, tiff, "II*\x00")) .little else if (std.mem.startsWith(u8, tiff, "MM\x00*")) .big else return null;
-    const directory = std.mem.readInt(u32, tiff[4..8], endian);
-    if (directory > tiff.len - 2) return null;
-    const count = std.mem.readInt(u16, tiff[directory..][0..2], endian);
-    var entries = std.mem.window(u8, tiff[directory + 2 ..], 12, 12);
-    for (0..count) |_| {
-        const entry = entries.next() orelse return null;
-        if (entry.len < 12) return null;
-        const tag = std.mem.readInt(u16, entry[0..2], endian);
-        const kind = std.mem.readInt(u16, entry[2..4], endian);
-        const values = std.mem.readInt(u32, entry[4..8], endian);
-        if (tag != 0x0112 or kind != 3 or values != 1) continue;
-        const orientation = std.mem.readInt(u16, entry[8..10], endian);
-        return if (orientation >= 1 and orientation <= 8) @intCast(orientation) else null;
-    }
-    return null;
+    return picture.exifOrientation(std.mem.cutPrefix(u8, data, "Exif\x00\x00") orelse return null);
 }
 
 const testing = std.testing;

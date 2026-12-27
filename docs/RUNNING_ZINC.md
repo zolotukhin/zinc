@@ -25,7 +25,7 @@ With a model that [reads pictures](API.md#pictures), in builds after 0.6.0 Qwen4
 35B-A3B and Muse Glimmer 1.5 on ROCm, the composer has a button to add some. You can
 also paste them or drop them on the page. The page keeps a chat's pictures in the browser and
 deletes them with **Clear chat**. Formats that the server does not read, such as
-WebP, are converted first.
+AVIF, are converted first.
 
 ### HIP browser chat
 
