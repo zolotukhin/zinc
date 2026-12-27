@@ -102,19 +102,29 @@ pub const Forward = union(enum) {
         };
     }
 
-    /// Have memory for the K/V of the prompt `tokens` and the start of its
-    /// reply. Only Qwen4's cache takes it as conversations grow
-    /// (ForwardCuda.holdPrompt).
+    /// Have memory for the K/V of the prompt `tokens`. Only Qwen4's cache, with
+    /// the start of the reply (ForwardCuda.holdPrompt), and Glimmer's take it as
+    /// conversations grow.
     fn holdPrompt(self: Forward, slot: u32, tokens: []const u32) !void {
         switch (self) {
-            .gemma, .inkling, .glimmer => {},
+            .gemma, .inkling => {},
+            .glimmer => |g| if (comptime is_rocm) try g.holdSlot(slot, @intCast(tokens.len)) else unreachable,
             .qwen => |q| try q.holdPrompt(slot, tokens),
         }
     }
 
+    /// Whether `slot` can have a text of `rows` tokens while the replies in the
+    /// slots `beside` go on. Qwen4's conversations can use system memory instead.
+    fn fits(self: Forward, slot: u32, rows: usize, pictures: bool, beside: []const u32) bool {
+        return switch (self) {
+            .gemma, .inkling, .qwen => true,
+            .glimmer => |g| if (comptime is_rocm) g.fits(slot, @intCast(rows), pictures, beside) else unreachable,
+        };
+    }
+
     /// Have memory for the first `end` positions of `slot`, which decodes, or
     /// say whether it is there. Between passes: Qwen4's slots may share theirs,
-    /// and then another's rows move.
+    /// and then another's rows move. Glimmer's have theirs from `makeWay`.
     fn holdSlot(self: Forward, slot: u32, end: u32) !void {
         switch (self) {
             .gemma, .inkling, .glimmer => {},
@@ -145,18 +155,18 @@ pub const Forward = union(enum) {
         }
     }
 
-    /// A request takes `slot`, or ended there: only a conversation that waits
-    /// for its next turn gives up memory for others.
+    /// A request takes `slot`, or ended there: a conversation that waits for its
+    /// next turn gives up memory for others.
     fn enterSlot(self: Forward, slot: u32) void {
         switch (self) {
-            .gemma, .inkling, .glimmer => {},
-            .qwen => |q| q.enterSlot(slot),
+            .gemma, .inkling => {},
+            inline .qwen, .glimmer => |f| if (comptime @TypeOf(f) != noreturn) f.enterSlot(slot) else unreachable,
         }
     }
     fn leaveSlot(self: Forward, slot: u32) void {
         switch (self) {
-            .gemma, .inkling, .glimmer => {},
-            .qwen => |q| q.leaveSlot(slot),
+            .gemma, .inkling => {},
+            inline .qwen, .glimmer => |f| if (comptime @TypeOf(f) != noreturn) f.leaveSlot(slot) else unreachable,
         }
     }
 
@@ -832,6 +842,10 @@ pub const ServeEngine = struct {
         self.mutex.lock();
         if (self.registry.get(self.sched.slots[slot_id].?.id)) |chan| chan.out_of_memory = switch (err) {
             error.KvCacheDoesNotFit => "The system has too little free memory for a conversation this long",
+            error.OutOfMemory => if (self.fwd != .glimmer) null else if (chan.pictures.len > 0)
+                "The card has too little free memory for this conversation and its pictures"
+            else
+                "The card has too little free memory for a conversation this long",
             error.CudaBufferAllocFailed => if (chan.pictures.len > 0) "The card has too little free memory for a picture this large" else null,
             else => null,
         };
@@ -1348,15 +1362,36 @@ pub const ServeEngine = struct {
     /// The slot whose prompt to read next, if one waits (prompt_turns.zig).
     fn nextPrompt(self: *ServeEngine, timer_opt: *?host_io.Timer) ?u32 {
         var waiting: [scheduler_max]prompt_turns.Waiting = undefined;
+        var by_age: [scheduler_max]u32 = undefined;
+        const active = self.sched.activeDecoding();
+        @memcpy(by_age[0..active.len], active);
+        const running = by_age[0..active.len];
+        std.mem.sort(u32, running, self, olderRequest);
         const slots = self.sched.pendingPrefill();
         for (slots, waiting[0..slots.len]) |slot, *w| w.* = .{
             .slot = slot,
             .since = self.prompts[slot].since,
             .tokens = self.prompts[slot].tokens,
-            .left = self.sched.slots[slot].?.prompt_tokens.len -| self.prompts[slot].read,
+            .left = self.sched.slots[slot].?.text().len -| self.prompts[slot].read,
+            .room = self.roomFor(slot, running),
         };
         const now = if (timer_opt.*) |*tm| tm.read() else 0;
         return if (self.turns.first(waiting[0..slots.len], now)) |w| w.slot else null;
+    }
+
+    /// Whether the prompt in `slot` has memory beside the replies in `running`,
+    /// the oldest first.
+    fn roomFor(self: *ServeEngine, slot: u32, running: []const u32) prompt_turns.Room {
+        const req = &self.sched.slots[slot].?;
+        // No less than `makeWay` asks for right after, or the reply would be put off again at once.
+        const rows = req.text().len + @min(req.params.max_tokens -| req.generated_tokens.items.len, room_to_grow) + rows_ahead;
+        const pictures = self.requestPictures(req.id).len > 0;
+        if (running.len == 0 or self.fwd.fits(slot, rows, pictures, running)) return .now;
+        // A cancelled one only leaves.
+        if (self.requestCancelled(req.id)) return .now;
+        var older: usize = 0;
+        while (older < running.len and self.olderRequest(running[older], slot)) older += 1;
+        return if (self.fwd.fits(slot, rows, pictures, running[0..older])) .soon else .later;
     }
 
     /// Read the prompt in `slot_id` (batched, or token by token), publish the
@@ -1366,7 +1401,8 @@ pub const ServeEngine = struct {
     fn readPrompt(self: *ServeEngine, slot_id: u32, timer_opt: *?host_io.Timer, since: u64, replies: bool) void {
         const fwd = self.fwd;
         const req = &self.sched.slots[slot_id].?;
-        const np = req.prompt_tokens.len;
+        const prompt = req.text();
+        const np = prompt.len;
         if (self.requestCancelled(req.id)) {
             self.finishSlot(slot_id);
             return;
@@ -1390,7 +1426,7 @@ pub const ServeEngine = struct {
         defer fwd.closePictures(slot_id);
         // Before any of the prompt runs: without this memory no
         // fallback below could finish it either.
-        fwd.holdPrompt(slot_id, req.prompt_tokens) catch |err| {
+        fwd.holdPrompt(slot_id, prompt) catch |err| {
             log.err("request {d} refused, {d} prompt tokens: {s}", .{ req.id, np, @errorName(err) });
             self.failSlotWith(slot_id, err);
             return;
@@ -1421,7 +1457,7 @@ pub const ServeEngine = struct {
                 (host_io.getenv("ZINC_BATCHED_PREFILL") == null or
                     !std.mem.eql(u8, host_io.getenv("ZINC_BATCHED_PREFILL").?, "0"));
         const batched = if (use_batched)
-            (self.prefillSlot(slot_id, req.prompt_tokens) catch |err| blk: {
+            (self.prefillSlot(slot_id, prompt) catch |err| blk: {
                 if (err == error.PromptStopped) {
                     self.finishSlot(slot_id);
                     return;
@@ -1458,7 +1494,8 @@ pub const ServeEngine = struct {
         };
         if (batched) |first| {
             self.countPrefill(req.id, fwd.computedPrefillTokens(np), pf_t0, timer_opt, first.primed);
-            if (resumed) log.info("request {d}: {d} prompt tokens read, with {d} pauses for other requests", .{ req.id, np, progress.pauses });
+            if (req.so_far.len > 0) log.info("request {d} goes on, {d} tokens into its reply", .{ req.id, req.generated_tokens.items.len }) else if (resumed)
+                log.info("request {d}: {d} prompt tokens read, with {d} pauses for other requests", .{ req.id, np, progress.pauses });
             req.appendToken(first.token) catch {
                 self.failSlot(slot_id);
                 return;
@@ -1485,7 +1522,7 @@ pub const ServeEngine = struct {
                     break;
                 }
                 if (k + 1 == np and np > 1) self.pausePromptSampling(slot_id, false);
-                var tk = [_]u32{req.prompt_tokens[k]};
+                var tk = [_]u32{prompt[k]};
                 var ps = [_]u32{pos};
                 var sl = [_]u32{slot_id};
                 var ot = [_]u32{0};
@@ -1507,6 +1544,44 @@ pub const ServeEngine = struct {
                 if (self.requestShouldStop(req)) self.finishSlot(slot_id);
             }
         }
+    }
+
+    /// Where Glimmer's slots share their memory, every reply needs some for the
+    /// next pass: the oldest have it first, and the youngest go on later if
+    /// there is not enough.
+    fn makeWay(self: *ServeEngine, timer_opt: *?host_io.Timer) void {
+        if (comptime !is_rocm) return;
+        const model = self.glimmer() orelse return;
+        var by_age: [scheduler_max]u32 = undefined;
+        const active = self.sched.activeDecoding();
+        @memcpy(by_age[0..active.len], active);
+        var slots = by_age[0..active.len];
+        std.mem.sort(u32, slots, self, olderRequest);
+        var i: usize = 0;
+        while (i < slots.len) {
+            const req = &self.sched.slots[slots[i]].?;
+            if (model.holdSlot(slots[i], @intCast(req.prompt_tokens.len + req.generated_tokens.items.len + rows_ahead))) {
+                i += 1;
+            } else |err| {
+                const last = slots[slots.len - 1];
+                slots = slots[0 .. slots.len - 1];
+                if (slots.len > 0) self.putOff(last, timer_opt) else {
+                    log.err("request {d} ended after {d} tokens of context: {s}", .{ req.id, req.prompt_tokens.len + req.generated_tokens.items.len, @errorName(err) });
+                    self.failSlotWith(last, err);
+                }
+            }
+        }
+    }
+
+    /// The reply in `slot_id` goes on later: all of its text is then read like a
+    /// prompt that paused, most of it from where the engine keeps it.
+    fn putOff(self: *ServeEngine, slot_id: u32, timer_opt: *?host_io.Timer) void {
+        const req = &self.sched.slots[slot_id].?;
+        req.putOff() catch |err| return self.failSlotWith(slot_id, err);
+        self.glimmer().?.putOff(slot_id);
+        const len = req.text().len;
+        self.prompts[slot_id] = .{ .since = if (timer_opt.*) |*tm| tm.read() else 0, .tokens = len, .read = len - 1, .pauses = 1 };
+        log.info("request {d} goes on later, {d} tokens into its reply: others need the memory", .{ req.id, req.generated_tokens.items.len });
     }
 
     /// `tokens` prompt tokens of request `id` ran since `since`.
@@ -1556,6 +1631,7 @@ pub const ServeEngine = struct {
 
             // DECODE one batched step over the whole running batch (mixed
             // positions/slots) — the amortization win: weights read once for all B.
+            self.makeWay(&timer_opt);
             const dec = self.sched.activeDecoding();
             @memcpy(dec_buf[0..dec.len], dec);
             var ndec: usize = 0;
@@ -1630,6 +1706,10 @@ pub const ServeEngine = struct {
 /// Positions past its next token that a request has memory for when it goes
 /// into a pass: more than any drafting cycle writes.
 const rows_ahead: u32 = 256;
+
+/// Tokens that a reply may add before the ones that run must make room again,
+/// for a prompt to be read beside them.
+const room_to_grow: u32 = 8192;
 
 /// Upper bound on concurrent slots the worker's stack buffers can hold. The
 /// scheduler enforces the real limit (`max_parallel`); this just sizes the

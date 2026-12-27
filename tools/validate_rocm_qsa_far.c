@@ -161,8 +161,8 @@ static void make_cache(unsigned tokens, unsigned device_tokens) {
         size_t from = steps[i - 1];
         if (i == 4) {
             from = steps[2];
-            rocm_unmap_pages(ctx, ks, from);
-            rocm_unmap_pages(ctx, vs, from);
+            rocm_unmap_pages(ctx, ks, from, SIZE_MAX);
+            rocm_unmap_pages(ctx, vs, from, SIZE_MAX);
             get(ks, 0, back, from);
             if (memcmp(back, kh, from)) fail("split buffer: what an unmap must leave");
         }

@@ -211,11 +211,6 @@ pub const Drafter = struct {
     pub const weight_bytes = 1_640_000_000;
     pub const table_columns = 2 * rank * 2;
 
-    /// About what loading one takes of the device's memory for `slots` texts, without its tables.
-    pub fn deviceBytes(slots: u32) i64 {
-        return weight_bytes + @as(i64, slots) * ring_layers * ring_bytes;
-    }
-
     /// Whether the GGUF is the drafter that the kernels are written for.
     fn check(g: *const gguf.GGUFFile) !void {
         const numbers = .{
@@ -364,7 +359,6 @@ pub const Drafter = struct {
         self.text_in = try Input.init(ctx, n_layers * width, plan.max_rows);
         self.text = try buffer.createBuffer(ctx, tap_bytes);
         self.text_x = try Input.init(ctx, width, plan.max_rows);
-        self.cache = try .init(ctx, @as(usize, n_layers) * self.slots * kv_heads * (ring / plan.block), false);
         self.ids = try buffer.createBuffer(ctx, rows * 4);
         self.places = try buffer.createBuffer(ctx, rows * @sizeOf(plan.Kept));
         self.h = try buffer.createBuffer(ctx, rows * width * f4);
@@ -378,8 +372,13 @@ pub const Drafter = struct {
         self.selected = try buffer.createBuffer(ctx, rows * rank * f4);
         self.proposals = try buffer.createBuffer(ctx, max_texts * @sizeOf(tree.Proposal));
         std.debug.assert(self.shared.partials.size >= max_texts * heads * parts * partial_bytes);
+    }
+
+    /// The slots' rings, [layer][slot][K/V head][block].
+    pub fn createRings(self: *Drafter, reserved: engine.Cache.Reserved) !void {
+        self.cache = try .init(self.ctx, @as(usize, ring_layers) * self.slots * ring_blocks, reserved);
         // Attention multiplies the positions it hides by zero, so their scales must be numbers.
-        var cmd = try command.beginCommand(ctx);
+        var cmd = try command.beginCommand(self.ctx);
         for ([_]*const Buffer{ &self.cache.scales, &self.own }) |b|
             self.launchAlone(&cmd, .glimmer_clear, .{ @intCast(std.math.divCeil(usize, b.size, 65536) catch unreachable), 1, 1 }, 256, &.{b}, @as(u64, b.size));
         try engine.finishCommand(&cmd);
@@ -502,8 +501,8 @@ pub const Drafter = struct {
         return divCeil(self.vocab, head_block);
     }
 
-    /// Bytes of a slot's rings in one layer. `cache` has them by layer, slot and head.
-    pub const ring_bytes = ring_heads * (ring / plan.block) * (engine.block_bytes + engine.scale_bytes);
+    /// Blocks of a slot's rings in one layer.
+    pub const ring_blocks = ring_heads * (ring / plan.block);
     pub const ring_layers = n_layers;
     pub const ring_heads = kv_heads;
 

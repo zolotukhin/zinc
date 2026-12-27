@@ -2360,10 +2360,8 @@ const AcceleratorResources = struct {
         };
         var plan = plan: {
             // Muse Glimmer's packed engine fits its context to what its weights
-            // leave, whose slots --parallel or its default counts: one on a 16 GB
-            // card, where others would leave less of the weights on the card.
-            const slots = cudaServeSlotCount(config.max_parallel, model.placement.host_embeddings and !config.max_parallel_explicit);
-            if (try packedGlimmer(allocator, model, config.context_length, slots)) |fwd| if (comptime gpu.is_rocm) {
+            // leave, which its slots share if they need more.
+            if (try packedGlimmer(allocator, model, config.context_length, cudaServeSlotCount(config.max_parallel, false))) |fwd| if (comptime gpu.is_rocm) {
                 self.fwd = .{ .glimmer = fwd };
                 break :plan ServePlan{ .slots = fwd.slots, .context = fwd.max_ctx };
             };
@@ -5490,11 +5488,11 @@ fn checkPackedGlimmer(config: Config, path: []const u8, inspection: loader_cuda_
     const Engine = forward_glimmer_mod.ForwardGlimmer;
     const cfg = inspection.config;
     const small_card = inspection.placement.host_embeddings;
-    const slots = if (config.prompt != null) 1 else cudaServeSlotCount(config.max_parallel, small_card and !config.max_parallel_explicit);
+    const slots = cudaServeSlotCount(config.max_parallel, config.prompt != null);
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const drafts = loader_cuda_mod.drafterPath(path, cfg, inspection.placement, false, &buf) != null;
     const plan = Engine.planned(cfg.vocab_size, cfg.context_length, config.context_length, slots, free, small_card, drafts, loader_cuda_mod.hostMemoryFits(Engine.most_away_bytes)) orelse {
-        try printDiagnosticCheck(writer, report, .fail, "Memory estimate", "{d} slot(s) of this context do not fit the card; pass a smaller -c or --parallel", .{slots});
+        try printDiagnosticCheck(writer, report, .fail, "Memory estimate", "A text of this context does not fit the card; pass a smaller -c", .{});
         return endCheck(writer, report);
     };
     try reportMemoryEstimate(.{

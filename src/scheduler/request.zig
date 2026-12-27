@@ -10,6 +10,7 @@ const log = std.log.scoped(.request);
 /// Request processing state machine.
 /// Valid transitions: pending → prefilling → decoding → completed,
 /// with cancelled reachable from any active state and failed reachable from prefilling or decoding.
+/// A reply that is put off goes from decoding back to prefilling.
 pub const RequestState = enum {
     /// Queued, waiting for a prefill slot.
     pending,
@@ -51,6 +52,8 @@ pub const Request = struct {
     prompt_tokens: []const u32,
     /// Generated token IDs.
     generated_tokens: std.ArrayList(u32),
+    /// Once the reply has been put off, the prompt and what there was of it.
+    so_far: []const u32 = &.{},
     /// Generation parameters.
     params: GenerationParams,
     // KV cache slot assignment (set by scheduler)
@@ -92,11 +95,26 @@ pub const Request = struct {
         const valid = switch (self.state) {
             .pending => new_state == .prefilling or new_state == .cancelled,
             .prefilling => new_state == .decoding or new_state == .failed or new_state == .cancelled,
-            .decoding => new_state == .completed or new_state == .failed or new_state == .cancelled,
+            .decoding => new_state == .completed or new_state == .failed or new_state == .cancelled or new_state == .prefilling,
             .completed, .cancelled, .failed => false,
         };
         if (!valid) return error.InvalidTransition;
         self.state = new_state;
+    }
+
+    /// What there is to read before the next token: the prompt, or with a
+    /// reply that was put off all of that too.
+    pub fn text(self: *const Request) []const u32 {
+        return if (self.so_far.len > 0) self.so_far else self.prompt_tokens;
+    }
+
+    /// The reply goes on later, once `text` has been read.
+    pub fn putOff(self: *Request) !void {
+        const all = try std.mem.concat(self.allocator, u32, &.{ self.prompt_tokens, self.generated_tokens.items });
+        errdefer self.allocator.free(all);
+        try self.transition(.prefilling);
+        self.allocator.free(self.so_far);
+        self.so_far = all;
     }
 
     /// Append a generated token and record the first-token timestamp if unset.
@@ -122,12 +140,28 @@ pub const Request = struct {
         return false;
     }
 
-    /// Release the generated token buffer owned by this request.
+    /// Release the token buffers owned by this request.
     /// @param self Request to tear down.
     pub fn deinit(self: *Request) void {
         self.generated_tokens.deinit(self.allocator);
+        self.allocator.free(self.so_far);
     }
 };
+
+test "a reply that is put off goes on from all of its text" {
+    var req = Request.init(std.testing.allocator, 1, &.{ 7, 8, 9 }, .{ .max_tokens = 5 });
+    defer req.deinit();
+    try req.transition(.prefilling);
+    try std.testing.expectEqualSlices(u32, &.{ 7, 8, 9 }, req.text());
+    for ([_][]const u32{ &.{ 7, 8, 9, 20, 21 }, &.{ 7, 8, 9, 20, 21, 22 } }, [_][]const u32{ &.{ 20, 21 }, &.{22} }) |all, new| {
+        for (new) |token| try req.appendToken(token);
+        try req.transition(.decoding);
+        try req.putOff();
+        try std.testing.expectEqual(RequestState.prefilling, req.state);
+        try std.testing.expectEqualSlices(u32, all, req.text());
+        try std.testing.expectEqual(@as(usize, 3), req.prompt_tokens.len);
+    }
+}
 
 test "Request state transitions" {
     const allocator = std.testing.allocator;
@@ -235,12 +269,12 @@ test "Request transition: from prefilling, decoding/failed/cancelled are valid" 
     try expectInvalidTransition(.prefilling, .prefilling);
 }
 
-test "Request transition: from decoding, completed/failed/cancelled are valid" {
+test "Request transition: from decoding, completed/failed/cancelled and back to prefilling are valid" {
     try expectValidTransition(.decoding, .completed);
     try expectValidTransition(.decoding, .failed);
     try expectValidTransition(.decoding, .cancelled);
     try expectInvalidTransition(.decoding, .pending);
-    try expectInvalidTransition(.decoding, .prefilling);
+    try expectValidTransition(.decoding, .prefilling);
     try expectInvalidTransition(.decoding, .decoding);
 }
 

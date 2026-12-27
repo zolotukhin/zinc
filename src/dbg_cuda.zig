@@ -49,6 +49,7 @@ const buffer = @import("cuda/buffer.zig");
 const command = @import("cuda/command.zig");
 const scheduler = @import("scheduler/scheduler.zig");
 const prefill_policy = @import("compute/prefill_policy.zig");
+const glimmer_memory = @import("compute/glimmer_memory.zig");
 const glimmer_rows = @import("compute/glimmer_rows.zig");
 const is_rocm = std.mem.eql(u8, @import("build_options").backend, "rocm");
 const forward_glimmer = if (is_rocm) @import("compute/forward_glimmer.zig") else struct {};
@@ -3067,8 +3068,16 @@ fn glimmerMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_path: []
     // More texts than slots, whose turns come after others' in any slot, and
     // find their beginning set aside. Each must end like the text read alone,
     // and draft like it, unless it went back by more than the drafter has seen.
+    // Some make way for others in the middle of a reply and go on later. With
+    // ZINC_GLIMMER_TEXT_MB=800 only two slots have memory at a time.
     if (ids.len >= 5000 and !long) {
         fwd.keepPrompts();
+        const room = fwd.cache_room;
+        defer fwd.cache_room = room;
+        if (fwd.pages != null and fwd.leave == 0) {
+            fwd.cache_room = @divTrunc(fwd.cache_room * 2, 3);
+            try fwd.holdSlot(0, glimmer_memory.Pages.step + 1);
+        }
         const drafts = try fwd.mtpPrepare();
         for (0..3) |slot| _ = fwd.setSlotDrafting(@intCast(slot), drafts);
         defer for (0..3) |slot| {
@@ -3103,6 +3112,20 @@ fn glimmerMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_path: []
             check.compare("a turn after others", end - 1, alone[k][end - 1], fwd.host.next[0]);
             there += fwd.last_prefill_cached;
             all += end;
+            const said = 1 + r.uintLessThan(usize, 200);
+            if (turn % 4 == 1 and end + said < length) {
+                try Read.chunk(fwd, texts[k], end, said, slot, &tokens, got[0..0]);
+                fwd.putOff(slot);
+                for (1..1 + r.uintLessThan(u32, 3)) |i| {
+                    const other = (slot + @as(u32, @intCast(i))) % 3;
+                    _ = try fwd.prefillBatchedSlot(texts[(k + i) % texts.len][0..1500], other);
+                    check.compare("a text that another made way for", 1499, alone[(k + i) % texts.len][1499], fwd.host.next[0]);
+                }
+                for (0..3) |i| fwd.leaveSlot(@intCast(i));
+                _ = try fwd.prefillBatchedSlot(texts[k][0 .. end + said + 1], slot);
+                check.compare("a reply that went on later", end + said, alone[k][end + said], fwd.host.next[0]);
+                if (fwd.last_prefill_cached < end + said - 32) std.debug.print("GLIMMER a reply that went on later ran {d} of {d} tokens again\n", .{ end + said - fwd.last_prefill_cached, end + said });
+            }
             if (drafts and turn % 4 == 0) {
                 fwd.texts.reuse = false;
                 defer fwd.texts.reuse = true;
@@ -3128,6 +3151,7 @@ fn glimmerMode(allocator: std.mem.Allocator, ids_arg: []const u8, model_path: []
                 try fwd.step(tokens[0..50], got[0..1]);
             }
             asked[k] = end;
+            for (0..3) |i| fwd.leaveSlot(@intCast(i));
         }
         check.report("texts that take turns");
         const store = &fwd.texts.store.?;

@@ -463,10 +463,12 @@ pub const Encoder = struct {
         }
     };
 
-    /// Device memory that a picture of so many patches takes while it runs.
+    /// Device memory that a picture of so many patches takes while it runs, and
+    /// the most that one takes.
     pub fn deviceBytes(l: *const Layout) usize {
         return Work.bytesFor(l);
     }
+    pub const most_device_bytes = 512 << 20;
 
     /// Encode a picture.
     /// @param pixels Red, green and blue of each pixel, line by line. The sides are whole tokens.
@@ -684,6 +686,7 @@ test "each patch has a row, windows are apart, and tokens find their patches" {
             };
         }
         for (l.whole) |span| try std.testing.expectEqual(tiles, span.blocks);
+        try std.testing.expect(Encoder.deviceBytes(&l) <= Encoder.most_device_bytes);
         try std.testing.expectEqual(l.whole.len, groupsOf(tiles, 16));
     }
     try std.testing.expectError(error.InvalidPictureSize, Layout.init(gpa, 3, 4));

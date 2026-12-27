@@ -968,7 +968,7 @@ zinc [options]
   -p, --port <port>        Server port (default: 8080; `zinc chat` defaults to 9090)
   -d, --device <id>        Vulkan/Metal index; ROCm/CUDA use native visibility environment variables
   -c, --context <size>     Vulkan/Metal: auto; ROCm/CUDA: 2048 tokens per slot (managed Qwen4 1048576, Muse Glimmer 1.5 524288, Qwen 3.5-3.8, Inkling and Gemma 4 262144; the Gemma 4 31B takes 253952 with Q8 K/V on a 32 GB card)
-  --parallel <n>           Requests in flight / native request slots (default: 4; Gemma MoE and Inkling use 1; Qwen 3.5-3.8 and Gemma 4 31B use 1 past 131072 tokens unless given more; Qwen4 uses 1 unless given 2 to 8, with the Q8 cache; Muse Glimmer 1.5 uses 4, or 1 on a 16 GB card)
+  --parallel <n>           Requests in flight / native request slots (default: 4; Gemma MoE and Inkling use 1; Qwen 3.5-3.8 and Gemma 4 31B use 1 past 131072 tokens unless given more; Qwen4 uses 1 unless given 2 to 8, with the Q8 cache; Muse Glimmer 1.5 uses 4, which share the memory of a 16 GB card)
   --kv-quant <bits>        Reserved compatibility option; no runtime effect
   --prompt <text>          Single prompt mode (CLI only; does not start the server)
   -n, --max-tokens <n>     CLI generation token cap (default: 256); ROCm/CUDA server: the limit of requests that set none (default: 256; a chat reply goes to its own end)

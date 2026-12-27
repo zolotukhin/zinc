@@ -180,15 +180,15 @@ A turn reads again what follows the last boundary: up to 4,096 tokens for Qwen
 3.8, and for Inkling its last reply and the end of the prompt before it. With its
 drafter on, Inkling accepted as many drafts as after a full read.
 
-Muse Glimmer 1.5 with its drafter on an RX 9070 XT, whose 16 GB hold one slot with
-262,144 tokens, on the same day and with the replies of a full read as well:
+Muse Glimmer 1.5 with its drafter on an RX 9070 XT, whose four slots share the memory
+of 16 GB, on 2026-12-27 and with the replies of a full read as well:
 
 | Request                  | What came between                      | Reading it all |    Now |
 | ------------------------ | -------------------------------------- | -------------: | -----: |
-| A turn of 33,868 tokens  | another conversation of 58,260 tokens  |          9.7 s | 0.09 s |
-| A turn of 58,260 tokens  | another conversation of 33,848 tokens  |         18.3 s | 0.12 s |
-| A turn of 83,095 tokens  | another conversation of 214,757 tokens |         27.6 s | 0.21 s |
-| A turn of 214,757 tokens | another conversation of 83,075 tokens  |         96.8 s | 0.35 s |
+| A turn of 28,948 tokens  | another conversation of 57,815 tokens  |          8.2 s | 0.06 s |
+| A turn of 57,815 tokens  | another conversation of 28,928 tokens  |         17.8 s | 0.07 s |
+| A turn of 83,095 tokens  | another conversation of 214,757 tokens |         27.7 s | 0.13 s |
+| A turn of 214,757 tokens | another conversation of 83,075 tokens  |         93.7 s | 0.20 s |
 
 Its turns go on from any token, so only what is new in them is read.
 

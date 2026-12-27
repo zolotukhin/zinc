@@ -136,6 +136,24 @@ pub fn unmapRange(ctx: ?*shim.CudaCtx, buf: *const CudaBuffer, at: usize, end: u
     shim.rocm_unmap_pages(ctx, buf.handle, at, end);
 }
 
+/// Ranges to unmap together, up to `most`.
+pub fn Unmapping(comptime most: usize) type {
+    return struct {
+        ranges: [most]shim.RocmRange = undefined,
+        n: u32 = 0,
+
+        pub fn add(self: *@This(), buf: *const CudaBuffer, at: usize, end: usize) void {
+            if (at >= end) return;
+            self.ranges[self.n] = .{ .buf = buf.handle, .at = at, .end = end };
+            self.n += 1;
+        }
+
+        pub fn run(self: *const @This(), ctx: ?*shim.CudaCtx) void {
+            shim.rocm_unmap_ranges(ctx, &self.ranges, self.n);
+        }
+    };
+}
+
 /// Create a lightweight view into an existing buffer's device allocation.
 /// @param base   Parent buffer whose device memory is aliased.
 /// @param offset Byte offset from the start of `base`'s device allocation.

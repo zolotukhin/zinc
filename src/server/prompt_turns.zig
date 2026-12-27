@@ -11,7 +11,8 @@
 //! Of several prompts, the one with the least left to read goes first: a short
 //! question does not wait for a long document. The document is not put off for
 //! good either: it goes before the others once it has taken twice the time that
-//! it takes alone. Only the worker thread touches this.
+//! it takes alone. Where replies hold the memory that a prompt needs, others go
+//! before it, but not for good (`Room`). Only the worker thread touches this.
 
 const std = @import("std");
 
@@ -62,12 +63,12 @@ pub const Turns = struct {
 
     /// The prompt to read next at `now`.
     pub fn first(self: *const Turns, waiting: []const Waiting, now: u64) ?Waiting {
-        if (waiting.len == 0) return null;
-        var best = waiting[0];
-        for (waiting[1..]) |w| if (self.before(w, best, now)) {
-            best = w;
-        };
-        return best;
+        var best: ?Waiting = null;
+        for (waiting) |w| {
+            if (w.room == .later or (w.room == .soon and self.due(w) > now)) continue;
+            if (best == null or self.before(w, best.?, now)) best = w;
+        }
+        return if (best) |w| (if (w.room == .now) w else null) else null;
     }
 
     fn before(self: *const Turns, a: Waiting, b: Waiting, now: u64) bool {
@@ -90,6 +91,17 @@ pub const Waiting = struct {
     tokens: usize,
     /// How many are left.
     left: usize,
+    room: Room = .now,
+};
+
+/// Whether there is memory for a prompt beside the replies that run.
+pub const Room = enum {
+    now,
+    /// Not yet, but beside those that began before it there is: once it is late,
+    /// no other begins, so it comes next.
+    soon,
+    /// Not before one of those has ended.
+    later,
 };
 
 const ms = std.time.ns_per_ms;
@@ -146,6 +158,15 @@ test "a short prompt overtakes a long one, which is not put off for good" {
     try std.testing.expectEqual(@as(u32, 3), t.first(&.{ late, document }, 60_100 * ms).?.slot);
     t.learn(1024, 300 * ms);
     try std.testing.expectEqual(@as(u32, 2), t.first(&.{ late, document }, 60_100 * ms).?.slot);
+    // Without memory for it the others go first. Once it is late nobody does, unless older replies have the memory.
+    const next: Waiting = .{ .slot = 4, .since = 200_000 * ms, .tokens = 200, .left = 200 };
+    for ([_]Room{ .now, .soon, .later }, [_]?u32{ 3, null, 4 }) |room, goes| {
+        document.room = room;
+        try std.testing.expectEqual(@as(u32, 2), t.first(&.{ late, document }, 60_100 * ms).?.slot);
+        try std.testing.expectEqual(goes, if (t.first(&.{ next, document }, 200_000 * ms)) |w| w.slot else null);
+        try std.testing.expectEqual(room == .now, t.first(&.{document}, 200_000 * ms) != null);
+    }
+    document.room = .now;
     // Of two long ones, the one that is nearly done goes on.
     document.left = 20_000;
     const other: Waiting = .{ .slot = 5, .since = 60_000 * ms, .tokens = 100_000, .left = 100_000 };

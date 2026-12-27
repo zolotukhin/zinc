@@ -67,10 +67,14 @@ int main(int argc, char **argv) {
         for (unsigned i = 0; i < WORDS; i++) here += got[i] != word(round, i);
         wrong += here;
         bad += here != 0;
-        // Every other time only the second part leaves, then the rest.
+        // All of it leaves, or the second part and then the rest, or both parts together.
         const double t = now();
-        if (round % 2) rocm_unmap_pages(ctx, in, first);
-        rocm_unmap_pages(ctx, in, 0);
+        const RocmRange both[2] = {{in, first, SIZE}, {in, 0, first}};
+        if (round % 3 == 2) rocm_unmap_ranges(ctx, both, 2);
+        else {
+            if (round % 3 == 1) rocm_unmap_pages(ctx, in, first, SIZE);
+            rocm_unmap_pages(ctx, in, 0, SIZE);
+        }
         unmapping += now() - t;
     }
     cuda_free_buffer(in);

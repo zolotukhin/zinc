@@ -173,15 +173,16 @@ pub fn PromptStore(comptime Device: type) type {
         /// device cache when this returns. The caller installs its state, then
         /// calls `release`, also when this fails.
         pub fn bringBack(self: *Self, device: Device, prompt: *Prompt) !void {
+            try self.bringFirst(device, prompt, @intCast(prompt.tokens.len));
+        }
+
+        /// The same for its first `n` rows alone. The caller cuts the current
+        /// sequence there (`cutCurrent`).
+        pub fn bringFirst(self: *Self, device: Device, prompt: *Prompt, n: u32) !void {
             self.hold(prompt);
             const cache = cacheOf(device);
-            // Into another cache, the rows still in its own go by system memory.
-            if (caches > 1) if (prompt.cache != cache) {
-                var home = device;
-                home.slot = prompt.cache;
-                if (!self.save(home, prompt, @intCast(prompt.tokens.len))) return error.OutOfMemory;
-            };
-            const reach = prompt.rows.count;
+            try self.leaveHome(device, prompt, n);
+            const reach = @min(prompt.rows.count, n);
             self.protect(device, 0, reach);
             var first: u32 = 0;
             while (first < reach) : (first += segment_rows)
@@ -194,6 +195,15 @@ pub fn PromptStore(comptime Device: type) type {
                 current.* = prompt.rows;
                 prompt.rows = .{};
             }
+        }
+
+        /// Into another cache, those of its first `n` rows that are still in its
+        /// own go by system memory.
+        pub fn leaveHome(self: *Self, device: Device, prompt: *Prompt, n: u32) !void {
+            if (caches == 1 or prompt.cache == cacheOf(device)) return;
+            var home = device;
+            home.slot = prompt.cache;
+            if (!self.save(home, prompt, n)) return error.OutOfMemory;
         }
 
         /// Done with a prompt `bringBack` returned: a shared beginning goes
