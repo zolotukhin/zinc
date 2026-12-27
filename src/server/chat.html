@@ -521,6 +521,23 @@
         max-width: calc(100% - 40px);
         color: #d8dbd4;
       }
+      .pictures {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      .pictures img {
+        max-width: 100%;
+        max-height: 220px;
+        border-radius: 10px;
+      }
+      .pictures img:not(:only-child) {
+        max-width: calc(50% - 4px);
+        max-height: 140px;
+      }
+      .pictures + div {
+        margin-top: 8px;
+      }
       .stream-markdown {
         overflow-wrap: anywhere;
       }
@@ -990,6 +1007,59 @@
       #ia textarea::placeholder {
         color: #8c9584;
       }
+      .attached {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        padding: 14px 16px 0;
+      }
+      .attached[hidden],
+      .attach[hidden] {
+        display: none;
+      }
+      .attached span {
+        position: relative;
+      }
+      .attached img {
+        display: block;
+        width: 64px;
+        height: 64px;
+        object-fit: cover;
+        border: 1px solid #3b4038;
+        border-radius: 10px;
+      }
+      .attached button {
+        position: absolute;
+        top: -7px;
+        right: -7px;
+        width: 22px;
+        height: 22px;
+        display: grid;
+        place-items: center;
+        border: 1px solid #535a4d;
+        border-radius: 50%;
+        background: #30362a;
+        color: var(--text);
+        font-size: 13px;
+        line-height: 1;
+      }
+      .attach {
+        width: 30px;
+        height: 30px;
+        display: grid;
+        place-items: center;
+        border: 0;
+        border-radius: 8px;
+        background: transparent;
+        color: #c6cebe;
+      }
+      .attach:hover {
+        background: #30362a;
+      }
+      .attach svg {
+        width: 17px;
+        height: 17px;
+      }
       .composer-tools {
         display: flex;
         justify-content: space-between;
@@ -1248,6 +1318,10 @@
         .thinking-toggle {
           min-height: 44px;
         }
+        .attach {
+          width: 44px;
+          height: 44px;
+        }
         .btn-clear {
           min-height: 40px;
         }
@@ -1376,6 +1450,7 @@
     </main>
     <footer id="ia">
       <div class="composer">
+        <div id="attached" class="attached" hidden></div>
         <label class="sr-only" for="i">Message ZINC</label>
         <textarea
           id="i"
@@ -1386,7 +1461,31 @@
         ></textarea>
         <div class="composer-tools">
           <div class="composer-options">
-            <label id="tw" class="thinking-toggle" title="Enable model reasoning when supported"
+            <button
+              id="attach"
+              class="attach"
+              type="button"
+              title="Add pictures. You can also paste them or drop them here."
+              aria-label="Add pictures"
+              hidden
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <rect x="3" y="4" width="18" height="16" rx="3" />
+                <circle cx="8.5" cy="9.5" r="1.6" />
+                <path d="m4 17 5-4.5 3.5 3 3.5-4 4.5 5" />
+              </svg></button
+            ><input id="picture-files" type="file" accept="image/*" multiple hidden /><label
+              id="tw"
+              class="thinking-toggle"
+              title="Enable model reasoning when supported"
               ><input id="th" type="checkbox" /><span id="tl">Thinking</span></label
             ><label
               id="mtp-control"
@@ -1491,6 +1590,10 @@
             modelCapabilities.supports_model_management = switching;
           else if (typeof management === 'boolean')
             modelCapabilities.supports_model_management = management;
+        }
+        if (typeof info?.capabilities === 'object') {
+          modelCapabilities.image_input = info.capabilities?.image_input === true;
+          document.getElementById('attach').hidden = !modelCapabilities.image_input;
         }
       }
       function modelCanLoad(model) {
@@ -1844,6 +1947,7 @@
         if (!msg || typeof msg !== 'object') return null;
         if (msg.role !== 'user' && msg.role !== 'assistant') return null;
         const content = typeof msg.content === 'string' ? msg.content : '';
+        const pictures = msg.role === 'user' && Array.isArray(msg.pictures) ? msg.pictures : [];
         const raw = typeof msg.raw === 'string' ? msg.raw : '';
         const transport = typeof msg.transport === 'string' ? msg.transport : '';
         const partial = msg.partial === true;
@@ -1852,8 +1956,9 @@
           msg.notice_kind === 'error' ? 'error' : msg.notice_kind === 'warn' ? 'warn' : '';
         const noticeTitle = typeof msg.notice_title === 'string' ? msg.notice_title : '';
         const noticeMessage = typeof msg.notice_message === 'string' ? msg.notice_message : '';
-        if (!content && !raw) return null;
+        if (!content && !raw && !pictures.length) return null;
         let cleaned = { role: msg.role, content, transport };
+        if (pictures.length) cleaned.pictures = pictures.map(String);
         if (raw) cleaned.raw = raw;
         if (partial) cleaned.partial = true;
         if (incomplete) cleaned.incomplete = true;
@@ -1951,6 +2056,161 @@
         );
       }
 
+      // A message names its pictures by ID. Their data is in IndexedDB: the
+      // storage of the messages is too small for it.
+      const pictureData = new Map();
+      let attachedPictures = [],
+        pictureStore = null;
+
+      function openPictureStore() {
+        pictureStore ??= new Promise((resolve) => {
+          try {
+            const request = indexedDB.open('zinc.chat.pictures', 1);
+            request.onupgradeneeded = () => request.result.createObjectStore('pictures');
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => resolve(null);
+          } catch (e) {
+            resolve(null);
+          }
+        });
+        return pictureStore;
+      }
+      // What `use` asks of the store, or undefined where the browser has none.
+      async function askPictureStore(mode, use) {
+        const store = await openPictureStore();
+        return new Promise((resolve) => {
+          try {
+            const request = use(store.transaction('pictures', mode).objectStore('pictures'));
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => resolve();
+          } catch (e) {
+            resolve();
+          }
+        });
+      }
+      function newPictureId() {
+        return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
+      }
+      function keepPicture(id, url) {
+        pictureData.set(id, url);
+        askPictureStore('readwrite', (store) => store.put(url, id));
+      }
+      function forgetPictures() {
+        pictureData.clear();
+        askPictureStore('readwrite', (store) => store.clear());
+      }
+      function missingPictures() {
+        return H.flatMap((m) => m.pictures || []).filter((id) => !pictureData.has(id));
+      }
+      // After a reload: fetch the pictures of the restored messages and show them.
+      async function loadPictures() {
+        for (const id of missingPictures()) {
+          const url = await askPictureStore('readonly', (store) => store.get(id));
+          if (typeof url !== 'string') continue;
+          pictureData.set(id, url);
+          for (const image of document.querySelectorAll('.pictures img'))
+            if (image.dataset.picture === id) image.src = url;
+        }
+      }
+      function pictureRow(ids) {
+        const row = document.createElement('div');
+        row.className = 'pictures';
+        ids.forEach((id, i) => {
+          const image = document.createElement('img');
+          image.dataset.picture = id;
+          image.alt = 'Picture ' + (i + 1);
+          if (pictureData.has(id)) image.src = pictureData.get(id);
+          row.appendChild(image);
+        });
+        return row;
+      }
+      function userContent(message) {
+        if (!message.pictures?.length) return message.content;
+        const parts = message.pictures.map((id) =>
+          modelCapabilities.image_input && pictureData.has(id)
+            ? { type: 'image_url', image_url: { url: pictureData.get(id) } }
+            : { type: 'text', text: '[A picture that you cannot see]\n' },
+        );
+        if (message.content) parts.push({ type: 'text', text: message.content });
+        return parts;
+      }
+
+      function readFileUrl(file) {
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = () => reject(reader.error);
+          reader.readAsDataURL(file);
+        });
+      }
+      // PNG and JPEG files go to the server as they are. It reads no others, so
+      // those are drawn as a JPEG, and so are files that are needlessly large.
+      async function pictureUrl(file) {
+        const image = new Image();
+        const source = URL.createObjectURL(file);
+        try {
+          image.src = source;
+          await image.decode();
+          const pixels = image.naturalWidth * image.naturalHeight;
+          if (/^image\/(png|jpeg)$/.test(file.type) && file.size <= 4 << 20 && pixels <= 16e6)
+            return await readFileUrl(file);
+          // The model reads 4,096 squares of 28 pixels at most.
+          const scale = Math.min(1, Math.sqrt((4096 * 28 * 28) / pixels));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+          canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+          const paint = canvas.getContext('2d');
+          paint.fillStyle = '#fff';
+          paint.fillRect(0, 0, canvas.width, canvas.height);
+          paint.imageSmoothingQuality = 'high';
+          paint.drawImage(image, 0, 0, canvas.width, canvas.height);
+          return canvas.toDataURL('image/jpeg', 0.95);
+        } finally {
+          URL.revokeObjectURL(source);
+        }
+      }
+      async function addPictures(files) {
+        const pictures = Array.from(files || []).filter((f) => f.type.startsWith('image/'));
+        if (!pictures.length) return;
+        if (!modelCapabilities.image_input) {
+          SS.textContent = 'this model does not read pictures';
+          return;
+        }
+        for (const file of pictures) {
+          try {
+            attachedPictures.push({ id: newPictureId(), url: await pictureUrl(file) });
+          } catch (e) {
+            SS.textContent = 'this browser cannot open ' + (file.name || 'the picture');
+          }
+        }
+        showAttached();
+      }
+      function showAttached() {
+        const row = document.getElementById('attached');
+        row.innerHTML = '';
+        row.hidden = !attachedPictures.length;
+        attachedPictures.forEach((picture, i) => {
+          const frame = document.createElement('span');
+          const image = document.createElement('img');
+          image.src = picture.url;
+          image.alt = 'Picture ' + (i + 1);
+          const remove = document.createElement('button');
+          remove.type = 'button';
+          remove.title = 'Remove picture ' + (i + 1);
+          remove.ariaLabel = remove.title;
+          remove.textContent = '×';
+          remove.addEventListener('click', () => {
+            attachedPictures = attachedPictures.filter((p) => p !== picture);
+            showAttached();
+            I.focus();
+          });
+          frame.appendChild(image);
+          frame.appendChild(remove);
+          row.appendChild(frame);
+        });
+        updateComposerState();
+      }
+
       function showEmptyState() {
         updateEmptyState();
       }
@@ -2038,6 +2298,7 @@
         const mtpStatus = document.getElementById('mtp-last-status');
         if (mtpStatus) mtpStatus.textContent = '';
         chatSessionId = newChatSessionId();
+        forgetPictures();
         saveChatState();
         showEmptyState();
         if (note) addMsg('assistant', note);
@@ -2046,7 +2307,7 @@
       function requestMessagesFromHistory(supportsThinking) {
         return H.filter((m) => !(m.role === 'assistant' && (m.partial || m.incomplete))).map(
           (m) => {
-            if (m.role !== 'assistant') return { role: m.role, content: m.content };
+            if (m.role !== 'assistant') return { role: m.role, content: userContent(m) };
             let answer = typeof m.content === 'string' ? m.content : '';
             let raw = typeof m.raw === 'string' ? m.raw : '';
             let transport = historyTransportContent(
@@ -2533,7 +2794,7 @@
           return;
         }
         for (let message of H) {
-          if (message.role === 'user') addMsg('user', message.content || '');
+          if (message.role === 'user') addMsg('user', message.content || '', message.pictures);
           else renderStoredAssistant(message);
         }
         highlightAll();
@@ -2546,6 +2807,7 @@
         contextUsage = state.contextUsage ?? null;
         chatSessionId = state.sessionId || newChatSessionId();
         renderConversation();
+        loadPictures();
         I.value = state.input;
         I.style.height = 'auto';
         I.style.height = Math.max(42, Math.min(I.scrollHeight || 42, 140)) + 'px';
@@ -2998,7 +3260,8 @@
       function updateComposerState() {
         updateContextUsage();
         const needsModel = modelsReady && !activeModel();
-        B.disabled = !isGenerating && (!I.value.trim() || modelActionPending || needsModel);
+        const empty = !I.value.trim() && !attachedPictures.length;
+        B.disabled = !isGenerating && (empty || modelActionPending || needsModel);
         const status = document.getElementById('composer-status');
         if (status)
           status.textContent = isGenerating ? 'Generating a response. Press Escape to stop.' : '';
@@ -3872,7 +4135,7 @@
         };
       }
 
-      function addMsg(role, text) {
+      function addMsg(role, text, pictures) {
         let w = document.getElementById('w');
         if (w) w.remove();
         let d = document.createElement('div');
@@ -3883,7 +4146,12 @@
             : '<div class="av" role="img" aria-label="ZINC"></div>';
         d.innerHTML = avatar + '<div class="bbl"></div>';
         let bbl = d.querySelector('.bbl');
-        if (role === 'user') {
+        if (role === 'user' && pictures?.length) {
+          const words = document.createElement('div');
+          words.textContent = text || '';
+          bbl.appendChild(pictureRow(pictures));
+          if (text) bbl.appendChild(words);
+        } else if (role === 'user') {
           bbl.textContent = text || '';
         } else {
           bbl.innerHTML = text ? md(text) : '';
@@ -3923,12 +4191,19 @@
         }
         if (modelActionPending || (modelsReady && !activeModel())) return;
         let t = I.value.trim();
-        if (!t) return;
+        if (!t && !attachedPictures.length) return;
         I.value = '';
         I.style.height = 'auto';
         userScrolledUp = false;
-        addMsg('user', t);
-        H.push({ role: 'user', content: t });
+        const message = { role: 'user', content: t };
+        if (attachedPictures.length) {
+          for (const { id, url } of attachedPictures) keepPicture(id, url);
+          message.pictures = attachedPictures.map((p) => p.id);
+          attachedPictures = [];
+          showAttached();
+        }
+        addMsg('user', t, message.pictures);
+        H.push(message);
         saveChatState();
         let bbl = addMsg('assistant', '');
         bbl.classList.add('streaming');
@@ -3989,6 +4264,7 @@
           supportsThinkingForHistory = !!currentModel?.supports_thinking_toggle;
           let maxTokens = chatMaxTokens(enableThinking);
           thinking = enableThinking;
+          if (missingPictures().length) await loadPictures();
           requestMessages = requestMessagesFromHistory(supportsThinkingForHistory);
           // A large GPU prefill can take several minutes before the first byte.
           // Stop remains available throughout; streaming gets a shorter idle limit.
@@ -4570,6 +4846,30 @@
         updateComposerState();
         scheduleChatStateSave();
       });
+      I.addEventListener('paste', (e) => {
+        // Office programs add a picture of the text that they copy.
+        if (!e.clipboardData?.files?.length || e.clipboardData.types.includes('text/plain')) return;
+        e.preventDefault();
+        addPictures(e.clipboardData.files);
+      });
+      const pictureFiles = document.getElementById('picture-files');
+      document.getElementById('attach').addEventListener('click', () => pictureFiles.click());
+      pictureFiles.addEventListener('change', async () => {
+        await addPictures(pictureFiles.files);
+        pictureFiles.value = '';
+        I.focus();
+      });
+      if (typeof window !== 'undefined') {
+        // Without this the browser leaves the chat to open a dropped file.
+        window.addEventListener('dragover', (e) => {
+          if (e.dataTransfer?.types.includes('Files')) e.preventDefault();
+        });
+        window.addEventListener('drop', (e) => {
+          if (!e.dataTransfer?.files.length) return;
+          e.preventDefault();
+          addPictures(e.dataTransfer.files);
+        });
+      }
       init();
       setGenerating(false);
       I.focus();

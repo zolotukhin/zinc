@@ -71,14 +71,14 @@ curl --fail http://localhost:9090/v1/capabilities
 
 All four backends return the same schema:
 
-| Field            | Meaning                                                                                                                                                                                                           |
-| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `schema_version` | `1`; clients must tolerate additive fields.                                                                                                                                                                       |
-| `build`          | `version`, `commit`, `target`, `optimize`, and compiled `backend`.                                                                                                                                                |
-| `backend`        | `vulkan`, `metal`, `rocm`, or `cuda`.                                                                                                                                                                             |
-| `active_model`   | Loaded ID matching `/v1/models`, or null when idle. HIP 0.1.2 uses catalog IDs for known models. Older native builds use GGUF basenames.                                                                          |
-| `context_length` | Live capacity per request/slot, or null when idle.                                                                                                                                                                |
-| `capabilities`   | Boolean `chat_completions`, `text_completions`, `chat_streaming`, `text_streaming`, `model_management`, `model_switching`, `browser_ui`, `sampling`, and `chat_session_reuse`; `tool_calls` is `model_dependent`. |
+| Field            | Meaning                                                                                                                                                                                                                          |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schema_version` | `1`; clients must tolerate additive fields.                                                                                                                                                                                      |
+| `build`          | `version`, `commit`, `target`, `optimize`, and compiled `backend`.                                                                                                                                                               |
+| `backend`        | `vulkan`, `metal`, `rocm`, or `cuda`.                                                                                                                                                                                            |
+| `active_model`   | Loaded ID matching `/v1/models`, or null when idle. HIP 0.1.2 uses catalog IDs for known models. Older native builds use GGUF basenames.                                                                                         |
+| `context_length` | Live capacity per request/slot, or null when idle.                                                                                                                                                                               |
+| `capabilities`   | Boolean `chat_completions`, `text_completions`, `chat_streaming`, `text_streaming`, `model_management`, `model_switching`, `browser_ui`, `sampling`, `image_input`, and `chat_session_reuse`; `tool_calls` is `model_dependent`. |
 
 Healthy `/health` responses include these fields and preserve their existing
 backend-specific fields. Vulkan/Metal's legacy `model` remains a display name;
@@ -97,8 +97,10 @@ as unknown. See [Run models and connect apps](RUNNING_ZINC.md) for the complete 
 - Vulkan/Metal serialize generation behind one engine lock. `--parallel` bounds
   requests in flight; it does not multiply decode throughput. ROCm/CUDA use their
   batched worker; model and memory constraints still apply.
-- `/v1/embeddings`, `/v1/audio/*`, image input, fine-tuning and the OpenAI batch
+- `/v1/embeddings`, `/v1/audio/*`, fine-tuning and the OpenAI batch
   API are not implemented. Batched GPU decode is separate from the batch API.
+- Only Muse Glimmer 1.5 on ROCm reads [pictures](#pictures), in builds after
+  0.6.0. Every other model answers a request that has some with a 400.
 - On Vulkan/Metal the raw `/v1/completions` route ignores sampling controls;
   use chat there. On HIP, Qwen4 samples on both routes; other ROCm/CUDA models
   are greedy on both.
@@ -192,7 +194,7 @@ Generate a chat completion from a message list.
 | ----------------------- | ---------------- | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `model`                 | string           | current model | Activates an installed model if different, when the server advertises model switching.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `session_id`            | string           | empty         | Optional prompt-reuse key only when `/health` advertises `capabilities.chat_session_reuse`; other backends ignore it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `messages`              | array            | required      | OpenAI-style messages. `content` may be a string, `null`, or an array of text content blocks. Non-text blocks are ignored.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `messages`              | array            | required      | OpenAI-style messages. `content` may be a string, `null`, or an array of text and [picture](#pictures) blocks. Other blocks are ignored.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `max_completion_tokens` | integer or null  | 256           | Maximum generated tokens before context-budget clamping. Supported by modern OpenAI-compatible clients, including OpenCode 2.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `max_tokens`            | integer or null  | 256           | Legacy alias of `max_completion_tokens`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `temperature`           | float            | 0.0           | Sampling temperature. `0` uses greedy decoding. Values are clamped to `0..2`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -233,6 +235,44 @@ assistant. Answer directly. Do not show analysis.`, ahead of the first
 message. ROCm and CUDA add it only to tool requests. Gemma, Inkling and, on
 ROCm and CUDA, Muse Glimmer skip it, since their templates write their own.
 Send any system message, even a short one, to replace it.
+
+### Pictures
+
+In builds after 0.6.0, Muse Glimmer 1.5 on ROCm reads pictures
+([setup, sizes and speed](ROCM_GLIMMER.md#pictures)). A picture is a block in a
+message's `content`, in the place where the model shall see it:
+
+```json
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        { "type": "text", "text": "What does this invoice add up to?" },
+        { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw0KGgo..." } }
+      ]
+    }
+  ]
+}
+```
+
+- **Where it is.** In the request itself, as base64 in a `data:` URL. The server
+  fetches nothing from the web and opens no files, so another URL gets a 400.
+- **Files.** PNG and JPEG, of up to 64 million pixels and 30,000 along a side. A
+  request can have 64 MiB. Another format, a damaged file and pictures that
+  do not fit the context get a 400 that says which picture it was.
+- **Tokens.** The model reads a token for every 28 by 28 pixels, 4,096 for a picture
+  at the most, and a larger one is made smaller. `"detail": "low"` beside the `url`
+  limits it to 256. They count as prompt tokens in `usage` and take their place in
+  the context.
+- **Turns.** Send earlier pictures again with the conversation, like its text. What
+  the slot still holds is not read again.
+- Blocks of the types `input_image` and `image` work too, and `image_url` may be the
+  URL itself.
+
+`capabilities.image_input` in `/health` and `/v1/capabilities` says whether the
+loaded model reads pictures. A model that does not answers with a 400 instead of
+leaving them out.
 
 ### Tool Calling
 

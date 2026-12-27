@@ -96,7 +96,7 @@ pub const Inventory = struct {
         defer dir.close(host_io.io);
         var iterator = dir.iterate();
         while (try iterator.next(host_io.io)) |item| {
-            if (item.kind != .file or !isGguf(item.name) or isDraftBlock(item.name)) continue;
+            if (item.kind != .file or !isGguf(item.name) or isCompanion(item.name)) continue;
             const path = try std.fs.path.join(allocator, &.{ parent, item.name });
             defer allocator.free(path);
             try self.addFile(path, budget, false, false);
@@ -195,13 +195,14 @@ fn isGguf(name: []const u8) bool {
     return name.len > 5 and std.ascii.eqlIgnoreCase(name[name.len - 5 ..], ".gguf");
 }
 
-/// MTP draft blocks and block drafters sit beside their model (a managed
-/// `mtp.gguf` or `dflash.gguf`, upstream's `mtp-<model>.gguf`, `dflash-<model>.gguf`
-/// or `dflash2-<model>.gguf`) and cannot be loaded on their own.
-fn isDraftBlock(name: []const u8) bool {
-    for ([_][]const u8{ catalog.mtp_sidecar_file_name, catalog.block_drafter_file_name }) |installed|
+/// MTP draft blocks, block drafters and picture encoders sit beside their model
+/// (a managed `mtp.gguf`, `dflash.gguf` or `vision.gguf`, upstream's
+/// `mtp-<model>.gguf`, `dflash-<model>.gguf`, `dflash2-<model>.gguf` or
+/// `mmproj-<model>.gguf`) and cannot be loaded on their own.
+fn isCompanion(name: []const u8) bool {
+    for (catalog.companion_file_names) |installed|
         if (std.mem.eql(u8, name, installed)) return true;
-    for ([_][]const u8{ "mtp-", "dflash-", "dflash2-" }) |prefix|
+    for ([_][]const u8{ "mtp-", "dflash-", "dflash2-", "mmproj-" }) |prefix|
         if (std.ascii.startsWithIgnoreCase(name, prefix)) return true;
     return false;
 }
@@ -379,18 +380,18 @@ test "explicit managed startup keeps its catalog id when the cache link targets 
     }
 }
 
-test "draft files beside a model are not offered as models" {
+test "companion files beside a model are not offered as models" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][]const u8{ "model.gguf", "mtp.gguf", "mtp-Qwen4-35B-A3B-Q8_0.gguf", "dflash.gguf", "dflash2-Qwen4-35B-A3B-Q8_0.gguf", "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "other.gguf" }) |name|
+    for ([_][]const u8{ "model.gguf", "mtp.gguf", "mtp-Qwen4-35B-A3B-Q8_0.gguf", "dflash.gguf", "dflash2-Qwen4-35B-A3B-Q8_0.gguf", "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "vision.gguf", "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf", "other.gguf" }) |name|
         try tmp.dir.writeFile(host_io.io, .{ .sub_path = name, .data = "fixture" });
     const path = try tmp.dir.realPathFileAlloc(host_io.io, "model.gguf", allocator);
     defer allocator.free(path);
     var inventory = try Inventory.collect(allocator, path, .{ .bytes = 0 }, false);
     defer inventory.deinit();
     try std.testing.expectEqual(@as(usize, 2), inventory.entries.items.len);
-    for (inventory.entries.items) |entry| try std.testing.expect(!isDraftBlock(std.fs.path.basename(entry.path)));
+    for (inventory.entries.items) |entry| try std.testing.expect(!isCompanion(std.fs.path.basename(entry.path)));
 }
 
 test "a native switch to Qwen4 uses its own 1M default context" {

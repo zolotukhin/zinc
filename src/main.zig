@@ -71,6 +71,7 @@ const model_replacement = @import("server/model_replacement.zig");
 const http_mod = @import("server/http.zig");
 const model_manager_mod = @import("server/model_manager_runtime.zig");
 const routes_mod = @import("server/routes.zig");
+const request_pictures = @import("server/request_pictures.zig");
 const tool_format_mod = @import("server/tool_format.zig");
 const model_discovery_mod = @import("server/model_discovery.zig");
 const mtp_policy_mod = @import("server/mtp_policy.zig");
@@ -158,6 +159,7 @@ comptime {
         _ = @import("compute/forward_cuda.zig");
         _ = @import("compute/forward_cuda_gemma.zig");
         if (gpu.is_rocm) _ = @import("compute/glimmer_memory.zig");
+        if (gpu.is_rocm) _ = @import("compute/glimmer_vision.zig");
         _ = @import("model/catalog.zig");
         _ = @import("model/managed.zig");
     }
@@ -177,6 +179,11 @@ comptime {
     _ = @import("compute/kl_eval.zig");
     _ = @import("compute/teacher_force.zig");
     _ = @import("server/loop_detect.zig");
+    _ = @import("image/picture.zig");
+    _ = @import("image/png.zig");
+    _ = @import("image/jpeg.zig");
+    _ = @import("image/resize.zig");
+    _ = request_pictures;
     _ = @import("compute/host_parallel.zig");
     _ = @import("build_info.zig");
     _ = upgrade_mod;
@@ -213,10 +220,6 @@ comptime {
     _ = @import("server/slot_choice.zig");
     _ = @import("server/slot_pipeline.zig");
     _ = @import("server/slot_samplers.zig");
-    _ = @import("image/picture.zig");
-    _ = @import("image/png.zig");
-    _ = @import("image/jpeg.zig");
-    _ = @import("image/resize.zig");
     if (builtin.is_test) {
         _ = @import("server/mtp_policy_test.zig");
         _ = accelerator_catalog;
@@ -1974,7 +1977,7 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
     };
     defer model.deinit();
     // One prompt takes one request slot, whatever --parallel says.
-    if (config.model_id) |id| suggestBlockDrafter(id, &model, 1);
+    if (config.model_id) |id| suggestCompanions(id, &model, 1);
     if (config.context_length == null) {
         max_ctx = fitLoadedQwen4Context(model.config, max_ctx, host_io.getenv("ZINC_KV_CACHE"), freeBesideQwen4(&model, &device), device.totalMemory(), host_memory.available());
         const layout = if (model.config.architecture == .inkling2_loop) try inkling_model.Layout.read(&model.gguf_file) else null;
@@ -2411,7 +2414,7 @@ const AcceleratorResources = struct {
             log.info("{s} serves one request slot at {d} tokens; pass --parallel 2 or more for slots of {d} tokens each, or -c to choose", .{ @tagName(model.config.architecture), plan.context, native_fallback_context })
         else if (nslots == 1 and config.max_parallel != 1)
             log.warn("{s} serving uses one request slot, ignoring --parallel {d}", .{ @tagName(model.config.architecture), config.max_parallel });
-        if (entry.managed) suggestBlockDrafter(entry.id, model, nslots);
+        if (entry.managed) suggestCompanions(entry.id, model, nslots);
         const engine = try allocator.create(cuda_serve_mod.ServeEngine);
         engine.* = cuda_serve_mod.ServeEngine.init(allocator, self.fwd.?, nslots, slot_ctx, eos, eot) catch |err| {
             allocator.destroy(engine);
@@ -2670,14 +2673,18 @@ fn missingBlockDrafter(id: []const u8, cfg: @import("model/config.zig").ModelCon
     return (catalog_mod.find(id) orelse return null).block_drafter;
 }
 
-/// Say how to get the drafter that `model` was installed without. Block
-/// drafters run on ROCm only.
-fn suggestBlockDrafter(id: []const u8, model: *const loader_cuda_mod.Model, slots: u32) void {
-    if (!gpu.is_rocm or model.drafter_path != null or host_io.getenv("ZINC_DFLASH") != null) return;
-    const file = missingBlockDrafter(id, model.config, model.placement, slots) orelse return;
+/// Say how to get the block drafter and the picture encoder that `model` was
+/// installed without. Both run on ROCm only.
+fn suggestCompanions(id: []const u8, model: *const loader_cuda_mod.Model, slots: u32) void {
+    if (!gpu.is_rocm) return;
+    const drafter = if (model.drafter_path != null or host_io.getenv("ZINC_DFLASH") != null) null else missingBlockDrafter(id, model.config, model.placement, slots);
+    const entry = catalog_mod.find(id) orelse return;
+    const encoder = if (model.vision_path != null or host_io.getenv("ZINC_VISION_FILE") != null or !loader_cuda_mod.packsGlimmer(model.config)) null else entry.vision;
+    if (drafter == null and encoder == null) return;
     // A pull would replace an earlier file rather than add to it, as warnIfOutdated says.
     if (managed_mod.isOutdated(id, model.allocator)) return;
-    log.info("{s} is installed without its block drafter, which speeds up replies; `zinc model pull {s}` adds it ({d} MB)", .{ id, id, file.size_bytes / 1_000_000 });
+    if (drafter) |file| log.info("{s} is installed without its block drafter, which speeds up replies; `zinc model pull {s}` adds it ({d} MB)", .{ id, id, file.size_bytes / 1_000_000 });
+    if (encoder) |file| log.info("{s} is installed without its picture encoder, so it reads text only; `zinc model pull {s}` adds it ({d} MB)", .{ id, id, file.size_bytes / 1_000_000 });
 }
 
 test "a managed model without its block drafter gets a hint where one can draft" {
@@ -3546,12 +3553,16 @@ fn serveMtpRequestError(enabled: ?bool, capability: anytype) ?[]const u8 {
     return null;
 }
 
+/// What the loaded model does with a request: honor temperature, top_p, top_k
+/// and seed, and read pictures.
+const ModelDoes = struct { sampling: bool = false, pictures: bool = false };
+
 /// Managed native serving opts into lifecycle capabilities explicitly. This
 /// preserves readonly discovery for binaries that use the generic native helper.
-/// `sampling`: the loaded model honors temperature, top_p, top_k and seed.
-fn acceleratorInfo(model_id: ?[]const u8, context_length: u32, sampling: bool) !capabilities_mod.Info {
+fn acceleratorInfo(model_id: ?[]const u8, context_length: u32, does: ModelDoes) !capabilities_mod.Info {
     var value = try capabilities_mod.nativeInfo(capabilities_mod.currentBackend(), model_id, context_length);
-    value.capabilities.sampling = sampling;
+    value.capabilities.sampling = does.sampling;
+    value.capabilities.image_input = does.pictures;
     value.capabilities.model_management = true;
     value.capabilities.model_switching = true;
     value.capabilities.model_unload = true;
@@ -3635,8 +3646,8 @@ const ServeHealthLoad = struct {
     uptime_seconds: u64 = 0,
 };
 
-fn buildCudaServeHealthJson(allocator: std.mem.Allocator, model_path: ?[]const u8, context_length: u32, capability: anytype, sampling: bool, load: ServeHealthLoad) ![]u8 {
-    const value = try acceleratorInfo(model_path, context_length, sampling);
+fn buildCudaServeHealthJson(allocator: std.mem.Allocator, model_path: ?[]const u8, context_length: u32, capability: anytype, does: ModelDoes, load: ServeHealthLoad) ![]u8 {
+    const value = try acceleratorInfo(model_path, context_length, does);
     return std.json.Stringify.valueAlloc(allocator, .{
         .status = "ok",
         .active_requests = load.active_requests,
@@ -3916,7 +3927,7 @@ test "MTP serving health and model discovery report the same runtime capability"
         .{ .supports_mtp = true, .default_enabled = false, .unavailable_reason = "" },
         .{ .supports_mtp = false, .default_enabled = false, .unavailable_reason = "MTP requires one request slot" },
     }) |capability| {
-        const health = try buildCudaServeHealthJson(allocator, "/fixtures/Qwen3.8-27B-Q4_K_M.gguf", 8192, capability, false, .{ .active_requests = 1, .queued_requests = 2, .uptime_seconds = 3 });
+        const health = try buildCudaServeHealthJson(allocator, "/fixtures/Qwen3.8-27B-Q4_K_M.gguf", 8192, capability, .{ .pictures = true }, .{ .active_requests = 1, .queued_requests = 2, .uptime_seconds = 3 });
         defer allocator.free(health);
         const models = try buildCudaServeModelsJson(allocator, "/fixtures/Qwen3.8-27B-Q4_K_M.gguf", 8192, true, capability);
         defer allocator.free(models);
@@ -3944,6 +3955,7 @@ test "MTP serving health and model discovery report the same runtime capability"
             try std.testing.expectEqual(@as(i64, field[1]), parsed_health.value.object.get(field[0]).?.integer);
         }
         try std.testing.expect(parsed_health.value.object.get("build") != null);
+        try std.testing.expect(parsed_health.value.object.get("capabilities").?.object.get("image_input").?.bool);
         try std.testing.expect(parsed_health.value.object.get("capabilities").?.object.get("browser_ui").?.bool == capabilities_mod.info(capabilities_mod.currentBackend(), null, null, false).capabilities.browser_ui);
         try std.testing.expect(std.mem.indexOf(u8, health, "/fixtures/") == null);
         try std.testing.expect(std.mem.indexOf(u8, models, "/fixtures/") == null);
@@ -3979,7 +3991,7 @@ test "accelerator model discovery preserves reload candidates after unload and r
             try std.testing.expect(model.get("path") == null);
         }
     }
-    const idle = try buildCudaServeHealthJson(allocator, null, 0, TestServeMtpCapability{ .supports_mtp = false, .default_enabled = false, .unavailable_reason = "No model is loaded." }, false, .{});
+    const idle = try buildCudaServeHealthJson(allocator, null, 0, TestServeMtpCapability{ .supports_mtp = false, .default_enabled = false, .unavailable_reason = "No model is loaded." }, .{}, .{});
     defer allocator.free(idle);
     var parsed_idle = try std.json.parseFromSlice(std.json.Value, allocator, idle, .{});
     defer parsed_idle.deinit();
@@ -4289,7 +4301,10 @@ fn handleServeConn(ctx: *ServeConnCtx) void {
     const active_id = if (current) |resource| resource.entry.id else null;
     const active_context = if (current) |resource| resource.slot_ctx else 0;
     const capability = manager.capability();
-    const sampling = if (current) |resource| resource.engine.?.samplingSupported() else false;
+    const does: ModelDoes = if (current) |resource| .{
+        .sampling = resource.engine.?.samplingSupported(),
+        .pictures = resource.engine.?.picturesUnavailableReason() == null,
+    } else .{};
     if (req.method == .GET and std.mem.eql(u8, req.path, "/health")) {
         if (current) |resource| {
             if (resource.engine.?.executionFailed()) {
@@ -4298,7 +4313,7 @@ fn handleServeConn(ctx: *ServeConnCtx) void {
             }
         }
         const counts: cuda_serve_mod.ServeEngine.RequestCounts = if (current) |resource| resource.engine.?.requestCounts() else .{ .active = 0, .queued = 0 };
-        const body = buildCudaServeHealthJson(ctx.allocator, active_id, active_context, capability, sampling, .{
+        const body = buildCudaServeHealthJson(ctx.allocator, active_id, active_context, capability, does, .{
             .active_requests = counts.active,
             .queued_requests = counts.queued,
             .uptime_seconds = @intCast(@max(host_io.timestamp() - manager.started_at, 0)),
@@ -4311,7 +4326,7 @@ fn handleServeConn(ctx: *ServeConnCtx) void {
         return;
     }
     if (req.method == .GET and std.mem.eql(u8, req.path, "/v1/capabilities")) {
-        const info = acceleratorInfo(active_id, active_context, sampling) catch return;
+        const info = acceleratorInfo(active_id, active_context, does) catch return;
         const body = std.json.Stringify.valueAlloc(ctx.allocator, info, .{}) catch return;
         defer ctx.allocator.free(body);
         conn.sendJson(200, body) catch {};
@@ -4470,6 +4485,33 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
         return;
     }
 
+    // Until the request is over: the engine reads them with the prompt.
+    var pictures: []request_pictures.Picture = &.{};
+    defer request_pictures.free(allocator, pictures);
+    if (chat_request) |chat| if (chat.pictures.len > 0) {
+        const reader = request_pictures.Reader.of(ctx.tokenizer) orelse {
+            try conn.sendError(400, "invalid_request_error", request_pictures.unsupported);
+            return;
+        };
+        if (ctx.engine.picturesUnavailableReason()) |reason| {
+            try conn.sendError(400, "invalid_request_error", reason);
+            return;
+        }
+        var problem: request_pictures.Problem = .{};
+        pictures = request_pictures.read(allocator, reader, chat.pictures, ctx.slot_ctx -| @as(u32, @intCast(prompt_tokens.len)), &problem) catch |err| {
+            if (err != error.BadPicture) return err;
+            try conn.sendError(400, "invalid_request_error", problem.message());
+            return;
+        };
+        const whole = request_pictures.place(allocator, prompt_tokens, request_pictures.Ids.of(ctx.tokenizer, reader).?, pictures) catch |err| {
+            if (err != error.PictureMarks) return err;
+            try conn.sendError(400, "invalid_request_error", request_pictures.unplaced(reader, &problem));
+            return;
+        };
+        allocator.free(prompt_tokens);
+        prompt_tokens = whole;
+    };
+
     const template_kind = ctx.tokenizer.detectTemplateKind();
     // Models that write every message of a reply to a channel: reasoning, text
     // and calls are read from there.
@@ -4517,7 +4559,7 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
     // ── Submit + stream ──────────────────────────────────────────────────────
     var chan = cuda_serve_mod.ReqChannel{};
     const sampling = parsed.value.sampling(@truncate(@as(u128, @bitCast(host_io.nanoTimestamp()))));
-    const id = ctx.engine.submitWithOptions(prompt_tokens, max_tokens, &chan, .{ .enable_mtp = enable_mtp, .sampling = sampling }) catch |err| {
+    const id = ctx.engine.submitWithOptions(prompt_tokens, max_tokens, &chan, .{ .enable_mtp = enable_mtp, .sampling = sampling, .pictures = pictures }) catch |err| {
         if (err == error.MtpUnavailable) {
             try conn.sendError(400, "invalid_request_error", ctx.engine.mtpCapability().unavailable_reason);
             return;

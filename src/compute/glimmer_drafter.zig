@@ -452,7 +452,7 @@ pub const Drafter = struct {
         const chain = s.launcher;
         const layer_bytes = self.front.size / n_layers;
         chain.pass(rows);
-        self.launch(cmd, .glimmer_embed, .{ rows, 1, 1 }, width / 16, &.{ s.embed, &self.ids, &self.h }, engine.EmbedPush{ .eps = self.eps, .raw = 1 });
+        self.launch(cmd, .glimmer_embed, .{ rows, 1, 1 }, width / 16, &.{ s.embed, &self.ids, s.embed, &self.h }, engine.EmbedPush{ .eps = self.eps, .raw = 1 });
         var base: ?*const Buffer = null;
         for (&self.layers, 0..) |*l, i| {
             const layer: u32 = @intCast(i);

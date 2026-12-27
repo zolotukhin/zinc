@@ -19,6 +19,7 @@ const session_reuse_policy = @import("session_reuse_policy.zig");
 const raw_completion_stream = @import("raw_completion_stream.zig");
 const loop_detect = @import("loop_detect.zig");
 const host_memory = @import("host_memory.zig");
+const request_pictures = @import("request_pictures.zig");
 
 const log = std.log.scoped(.routes);
 const inference_timing_log = std.log.scoped(.forward);
@@ -1244,19 +1245,44 @@ fn completionVisibleTokens(tokenizer: *const tokenizer_mod.Tokenizer, tokens: []
 }
 
 /// One block inside an OpenAI-style content array, e.g. `{type: "text", text: "..."}`.
-/// Unknown block types (image_url, tool_use, etc.) are accepted but ignored downstream.
+/// Unknown block types (tool_use, file, etc.) are accepted but ignored downstream.
 const ContentBlock = struct {
     type: []const u8 = "",
     text: []const u8 = "",
+    image_url: PictureUrl = .{},
+    detail: ?[]const u8 = null,
+
+    fn isAny(self: ContentBlock, types: []const []const u8) bool {
+        for (types) |name| if (std.mem.eql(u8, self.type, name)) return true;
+        return false;
+    }
+
+    fn picture(self: ContentBlock) request_pictures.Part {
+        return .{ .url = self.image_url.url, .low = std.mem.eql(u8, self.image_url.detail orelse self.detail orelse "", "low") };
+    }
+};
+
+/// A picture block's `image_url`: an object, or the URL itself as in an `input_image` block.
+const PictureUrl = struct {
+    url: []const u8 = "",
+    detail: ?[]const u8 = null,
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !PictureUrl {
+        if (try source.peekNextTokenType() == .string) return .{ .url = try std.json.innerParse([]const u8, allocator, source, options) };
+        const fields = try std.json.innerParse(struct { url: []const u8 = "", detail: ?[]const u8 = null }, allocator, source, options);
+        return .{ .url = fields.url, .detail = fields.detail };
+    }
 };
 
 /// Message content. OpenAI-compatible clients send three shapes:
 ///   1. plain string             — `"hello"`
 ///   2. content-block array      — `[{"type":"text","text":"hello"}]`
 ///   3. null (assistant tool call) — `null`
-/// We flatten all three to a single string. Non-text blocks are skipped silently.
+/// We flatten all three to a single string, with `request_pictures.mark` where a
+/// picture stands. Other blocks are skipped silently.
 const Content = struct {
     text: []const u8 = "",
+    pictures: []const request_pictures.Part = &.{},
 
     pub fn jsonParse(
         allocator: std.mem.Allocator,
@@ -1276,19 +1302,28 @@ const Content = struct {
                 _ = try source.next();
                 var pieces: std.ArrayList([]const u8) = .empty;
                 defer pieces.deinit(allocator);
+                var pictures: std.ArrayList(request_pictures.Part) = .empty;
                 while (true) {
                     if ((try source.peekNextTokenType()) == .array_end) {
                         _ = try source.next();
                         break;
                     }
                     const block = try std.json.innerParse(ContentBlock, allocator, source, options);
-                    if (std.mem.eql(u8, block.type, "text") and block.text.len > 0) {
+                    if (block.isAny(&.{ "text", "input_text", "output_text" }) and block.text.len > 0) {
                         try pieces.append(allocator, block.text);
+                    } else if (block.isAny(&.{ "image_url", "input_image", "image" })) {
+                        try pieces.append(allocator, request_pictures.mark);
+                        try pictures.append(allocator, block.picture());
                     }
                 }
-                if (pieces.items.len == 0) return .{ .text = "" };
-                if (pieces.items.len == 1) return .{ .text = pieces.items[0] };
-                return .{ .text = try std.mem.concat(allocator, u8, pieces.items) };
+                return .{
+                    .text = switch (pieces.items.len) {
+                        0 => "",
+                        1 => pieces.items[0],
+                        else => try std.mem.concat(allocator, u8, pieces.items),
+                    },
+                    .pictures = pictures.items,
+                };
             },
             else => return error.UnexpectedToken,
         }
@@ -1525,6 +1560,8 @@ pub const ParsedChatRequest = struct {
     parsed: std.json.Parsed(ChatRequestBody),
     roles: []const []const u8,
     contents: []const []const u8,
+    /// The pictures of all turns, one for each `request_pictures.mark` in `contents`.
+    pictures: []const request_pictures.Part = &.{},
     /// Each turn's reasoning from its message fields (`historyReasoningField`),
     /// parallel to `roles` and `contents`, "" for none. Templates that render
     /// history reasoning read it in `prepareChatForTokenizer` (Qwen4); a
@@ -1647,6 +1684,11 @@ pub fn allocChatPrompt(
             }
             return err;
         };
+
+        if (std.mem.indexOf(u8, prompt, request_pictures.mark) != null) {
+            defer allocator.free(prompt_buf);
+            return request_pictures.withTokens(allocator, tokenizer, prompt);
+        }
 
         // Return an allocation of the advertised length, so callers can free
         // it with a sized allocator. Returning a subslice corrupts Debug heaps.
@@ -2061,10 +2103,12 @@ pub fn parseChatRequest(allocator: std.mem.Allocator, body: []const u8) !ParsedC
     const replayed = try json_arena_allocator.alloc([]const u8, messages.len + 1);
     @memset(replayed, "");
 
+    var pictures: std.ArrayList(request_pictures.Part) = .empty;
     var count: usize = 0;
     var has_guiding_message = false;
     for (messages) |message| {
         if (!isTurn(message)) continue;
+        try pictures.appendSlice(json_arena_allocator, message.content.pictures);
         if (std.mem.eql(u8, message.role, "system") or std.mem.eql(u8, message.role, "developer")) {
             has_guiding_message = true;
         }
@@ -2134,6 +2178,7 @@ pub fn parseChatRequest(allocator: std.mem.Allocator, body: []const u8) !ParsedC
         .parsed = parsed,
         .roles = roles[0..count],
         .contents = contents[0..count],
+        .pictures = pictures.items,
         .reasonings = reasonings[0..count],
         .replayed_contents = replayed[0..count],
         .session_id = parsed.value.session_id,
@@ -3744,6 +3789,11 @@ fn handleChatCompletions(
 
     if (firstUnsupportedChatParam(parsed.parsed.value)) |msg| {
         try conn.sendError(400, "invalid_request_error", msg);
+        return;
+    }
+    // An answer without them would look as if the model had seen them.
+    if (parsed.pictures.len > 0) {
+        try conn.sendError(400, "invalid_request_error", request_pictures.unsupported);
         return;
     }
 
@@ -7197,15 +7247,35 @@ test "parseChatRequest concatenates multiple text blocks in order" {
     try std.testing.expectEqualStrings("first second", parsed.contents[1]);
 }
 
-test "parseChatRequest skips non-text blocks without failing" {
-    // image_url and unknown block types should be silently dropped, not error.
+test "parseChatRequest skips unknown content blocks without failing" {
     const body =
-        \\{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"http://x"}},{"type":"text","text":"caption"}]}]}
+        \\{"messages":[{"role":"user","content":[{"type":"file","file":{"file_id":"x"}},{"type":"text","text":"caption"}]}]}
     ;
     var parsed = try parseChatRequest(std.testing.allocator, body);
     defer parsed.deinit();
 
     try std.testing.expectEqualStrings("caption", parsed.contents[1]);
+    try std.testing.expectEqual(0, parsed.pictures.len);
+}
+
+test "parseChatRequest marks the places of pictures and keeps them in order" {
+    const body =
+        \\{"messages":[{"role":"user","content":[{"type":"text","text":"a "},{"type":"image_url","image_url":{"url":"data:1","detail":"low"}},{"type":"text","text":" b"}]},
+        \\{"role":"assistant","content":"c"},{"role":"","content":[{"type":"image_url","image_url":{"url":"data:no turn"}}]},
+        \\{"role":"user","content":[{"type":"input_image","image_url":"data:2","detail":"high"},{"type":"image_url","image_url":{"url":"data:3","detail":null}},{"type":"input_text","text":"d"}]}]}
+    ;
+    var parsed = try parseChatRequest(std.testing.allocator, body);
+    defer parsed.deinit();
+
+    try std.testing.expectEqualStrings("a \xff b", parsed.contents[1]);
+    try std.testing.expectEqualStrings("\xff\xffd", parsed.contents[3]);
+    try std.testing.expectEqual(3, parsed.pictures.len);
+    for (parsed.pictures, [_][]const u8{ "data:1", "data:2", "data:3" }, [_]bool{ true, false, false }) |picture, url, low| {
+        try std.testing.expectEqualStrings(url, picture.url);
+        try std.testing.expectEqual(low, picture.low);
+    }
+    // No client can write a mark itself.
+    try std.testing.expectError(error.SyntaxError, parseChatRequest(std.testing.allocator, "{\"messages\":[{\"role\":\"user\",\"content\":\"\xff\"}]}"));
 }
 
 test "parseChatRequest accepts null content (assistant tool-call message)" {

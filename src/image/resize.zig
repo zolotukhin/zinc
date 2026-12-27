@@ -2,12 +2,14 @@
 //! @section API Server
 //!
 //! `gridSize` chooses the size: whole patches in both directions, close to the
-//! picture's shape and within the token budget. `lanczos` then resamples the
+//! picture's shape and within the token budget. `resample` then makes the
 //! pixels. Both give exactly the results of the Python code the models were
 //! trained with (Transformers for the size, Pillow for the pixels), so a
 //! picture looks to the model here as it did in training.
 const std = @import("std");
 const Picture = @import("picture.zig").Picture;
+
+pub const Size = struct { width: u32, height: u32 };
 
 /// The size at which a picture is shown to a model that cuts it into square
 /// patches of one token each.
@@ -21,7 +23,7 @@ const Picture = @import("picture.zig").Picture;
 /// @returns A size in pixels, at least one patch in each direction.
 /// @note A picture that is less than a patch wide or high can get more patches
 /// than `max_tokens` if its long side alone has more. The reference does so.
-pub fn gridSize(width: u32, height: u32, patch: u32, max_tokens: u32) struct { width: u32, height: u32 } {
+pub fn gridSize(width: u32, height: u32, patch: u32, max_tokens: u32) Size {
     const side: f64 = @floatFromInt(@max(patch, 1));
     const most: f64 = @floatFromInt(max_tokens);
     const w: f64 = @floatFromInt(width);
@@ -58,27 +60,54 @@ pub const ResizeError = error{
     OutOfMemory,
 };
 
-/// Resample a picture with a Lanczos filter, exactly as Pillow does.
+/// How much a sample counts, by its distance from the wanted one.
+pub const Filter = enum {
+    /// Lanczos with three lobes.
+    lanczos,
+    bicubic,
+
+    /// Beyond this it is 0.
+    fn reach(self: Filter) f64 {
+        return switch (self) {
+            .lanczos => 3,
+            .bicubic => 2,
+        };
+    }
+
+    fn at(self: Filter, x: f64) f64 {
+        switch (self) {
+            .lanczos => return if (x < -3 or x >= 3) 0 else sinc(x) * sinc(x / 3),
+            .bicubic => {
+                const a = -0.5;
+                const d = @abs(x);
+                if (d < 1) return ((a + 2.0) * d - (a + 3.0)) * d * d + 1;
+                return if (d < 2) (((d - 5) * d + 8) * d - 4) * a else 0;
+            },
+        }
+    }
+};
+
+/// Resample a picture, exactly as Pillow does.
 /// @param gpa Allocator for the result and for the memory used meanwhile.
 /// @param src The picture; it stays as it is.
 /// @param width Pixels per row of the result, at least 1.
 /// @param height Rows of the result, at least 1.
 /// @returns A new picture the caller owns, also if the size does not change.
-pub fn lanczos(gpa: std.mem.Allocator, src: Picture, width: u32, height: u32) ResizeError!Picture {
+pub fn resample(gpa: std.mem.Allocator, src: Picture, width: u32, height: u32, filter: Filter) ResizeError!Picture {
     if (width == 0 or height == 0 or src.width == 0 or src.height == 0) return error.InvalidPictureSize;
     const len = std.math.mul(usize, @as(usize, src.width) * src.height, 3) catch return error.InvalidPictureSize;
     if (src.rgb.len != len) return error.InvalidPictureSize;
 
     if (width == src.width and height == src.height) return .{ .width = width, .height = height, .rgb = try gpa.dupe(u8, src.rgb) };
-    if (width == src.width) return resizeColumns(gpa, src, height);
-    if (height == src.height) return resizeRows(gpa, src, width);
+    if (width == src.width) return resizeColumns(gpa, src, height, filter);
+    if (height == src.height) return resizeRows(gpa, src, width, filter);
     // Both steps round to 8 bits, so their order decides about the last bit.
     // Pillow starts with the rows, except where a picture over 100 times as
     // high as wide gets lower.
     const narrow = src.height > @as(u64, src.width) * 100 and height < src.height;
-    var between = try if (narrow) resizeColumns(gpa, src, height) else resizeRows(gpa, src, width);
+    var between = try if (narrow) resizeColumns(gpa, src, height, filter) else resizeRows(gpa, src, width, filter);
     defer between.deinit(gpa);
-    return if (narrow) resizeRows(gpa, between, width) else resizeColumns(gpa, between, height);
+    return if (narrow) resizeRows(gpa, between, width, filter) else resizeColumns(gpa, between, height, filter);
 }
 
 /// Bits behind the point in the weights: what 32 bits have left beside the 8
@@ -95,12 +124,12 @@ const Weights = struct {
 
     const Span = struct { first: u32, count: u32 };
 
-    fn init(gpa: std.mem.Allocator, in_len: u32, out_len: u32) error{OutOfMemory}!Weights {
+    fn init(gpa: std.mem.Allocator, in_len: u32, out_len: u32, filter: Filter) error{OutOfMemory}!Weights {
         // To make a picture smaller, the filter grows until it covers all
-        // input samples; to enlarge it, it reaches over three on each side.
+        // input samples; to enlarge it, it reaches over two or three on each side.
         const scale = @as(f64, @floatFromInt(in_len)) / @as(f64, @floatFromInt(out_len));
         const spread = @max(scale, 1);
-        const reach = 3 * spread;
+        const reach = filter.reach() * spread;
         const taps = std.math.lossyCast(usize, @ceil(reach)) * 2 + 1;
 
         const spans = try gpa.alloc(Span, out_len);
@@ -116,7 +145,7 @@ const Weights = struct {
             span.* = .{ .first = first, .count = @intCast(@min(end -| first, taps)) };
             var sum: f64 = 0;
             for (exact[0..span.count], first..) |*weight, position| {
-                weight.* = filter((@as(f64, @floatFromInt(position)) - centre + 0.5) * (1 / spread));
+                weight.* = filter.at((@as(f64, @floatFromInt(position)) - centre + 0.5) * (1 / spread));
                 sum += weight.*;
             }
             for (values[i * taps ..][0..span.count], exact[0..span.count]) |*value, weight| {
@@ -138,12 +167,6 @@ const Weights = struct {
     }
 };
 
-/// The Lanczos filter with three lobes.
-fn filter(x: f64) f64 {
-    if (x < -3 or x >= 3) return 0;
-    return sinc(x) * sinc(x / 3);
-}
-
 fn sinc(x: f64) f64 {
     if (x == 0) return 1;
     const angle = x * std.math.pi;
@@ -155,8 +178,8 @@ fn toSample(sum: i32) u8 {
     return @intCast(@min(@max(sum >> weight_bits, 0), 255));
 }
 
-fn resizeRows(gpa: std.mem.Allocator, src: Picture, width: u32) error{OutOfMemory}!Picture {
-    const weights: Weights = try .init(gpa, src.width, width);
+fn resizeRows(gpa: std.mem.Allocator, src: Picture, width: u32, filter: Filter) error{OutOfMemory}!Picture {
+    const weights: Weights = try .init(gpa, src.width, width, filter);
     defer weights.deinit(gpa);
     // Four bytes per pixel, so that one load gets all colours of a pixel.
     const padded = try gpa.alloc([4]u8, src.width);
@@ -181,8 +204,8 @@ fn resizeRows(gpa: std.mem.Allocator, src: Picture, width: u32) error{OutOfMemor
     return .{ .width = width, .height = src.height, .rgb = rgb };
 }
 
-fn resizeColumns(gpa: std.mem.Allocator, src: Picture, height: u32) error{OutOfMemory}!Picture {
-    const weights: Weights = try .init(gpa, src.height, height);
+fn resizeColumns(gpa: std.mem.Allocator, src: Picture, height: u32, filter: Filter) error{OutOfMemory}!Picture {
+    const weights: Weights = try .init(gpa, src.height, height, filter);
     defer weights.deinit(gpa);
     const wide = @as(usize, src.width) * 3;
     const sums = try gpa.alloc(i32, wide);
@@ -246,8 +269,8 @@ test "gridSize equals the reference implementation" {
     };
 }
 
-test "lanczos equals Pillow" {
-    for ([_]struct { from: [2]u32, to: [2]u32, crc: u32 }{
+test "resample equals Pillow" {
+    for ([_]struct { from: [2]u32, to: [2]u32, crc: u32, filter: Filter = .lanczos }{
         .{ .from = .{ 37, 23 }, .to = .{ 11, 9 }, .crc = 0xa51f8df3 },
         .{ .from = .{ 37, 23 }, .to = .{ 80, 60 }, .crc = 0xc5776305 },
         .{ .from = .{ 37, 23 }, .to = .{ 37, 10 }, .crc = 0xa359e48b },
@@ -258,11 +281,19 @@ test "lanczos equals Pillow" {
         // Over 100 times as high as wide: only here the columns come first.
         .{ .from = .{ 3, 400 }, .to = .{ 5, 7 }, .crc = 0xd2f5b41d },
         .{ .from = .{ 3, 400 }, .to = .{ 5, 900 }, .crc = 0x248518c8 },
+        .{ .from = .{ 37, 23 }, .to = .{ 11, 9 }, .crc = 0x357673c6, .filter = .bicubic },
+        .{ .from = .{ 37, 23 }, .to = .{ 80, 60 }, .crc = 0x599e38a6, .filter = .bicubic },
+        .{ .from = .{ 37, 23 }, .to = .{ 37, 10 }, .crc = 0xc9872ab3, .filter = .bicubic },
+        .{ .from = .{ 37, 23 }, .to = .{ 10, 23 }, .crc = 0x401e0dfc, .filter = .bicubic },
+        .{ .from = .{ 37, 23 }, .to = .{ 1, 1 }, .crc = 0xe54d3674, .filter = .bicubic },
+        .{ .from = .{ 1, 1 }, .to = .{ 32, 32 }, .crc = 0x3cd02e1e, .filter = .bicubic },
+        .{ .from = .{ 3, 400 }, .to = .{ 5, 7 }, .crc = 0x778708f9, .filter = .bicubic },
+        .{ .from = .{ 3, 400 }, .to = .{ 5, 900 }, .crc = 0x64789bf0, .filter = .bicubic },
     }) |case| {
         errdefer std.debug.print("{any} to {any}\n", .{ case.from, case.to });
         var src = try testPicture(case.from[0], case.from[1]);
         defer src.deinit(testing.allocator);
-        var got = try lanczos(testing.allocator, src, case.to[0], case.to[1]);
+        var got = try resample(testing.allocator, src, case.to[0], case.to[1], case.filter);
         defer got.deinit(testing.allocator);
         try testing.expectEqual(case.to, [2]u32{ got.width, got.height });
         try testing.expectEqual(case.crc, std.hash.Crc32.hash(got.rgb));
@@ -272,12 +303,12 @@ test "lanczos equals Pillow" {
 test "sizes that make no sense are refused" {
     var src = try testPicture(4, 3);
     defer src.deinit(testing.allocator);
-    try testing.expectError(error.InvalidPictureSize, lanczos(testing.allocator, src, 0, 3));
-    try testing.expectError(error.InvalidPictureSize, lanczos(testing.allocator, src, 4, 0));
+    try testing.expectError(error.InvalidPictureSize, resample(testing.allocator, src, 0, 3, .lanczos));
+    try testing.expectError(error.InvalidPictureSize, resample(testing.allocator, src, 4, 0, .lanczos));
     const most = std.math.maxInt(u32);
     for ([_][2]u32{ .{ 0, 0 }, .{ 0, 3 }, .{ 4, 4 }, .{ 4, 2 }, .{ most, most } }) |size| {
         const lying: Picture = .{ .width = size[0], .height = size[1], .rgb = src.rgb };
-        try testing.expectError(error.InvalidPictureSize, lanczos(testing.allocator, lying, 2, 2));
+        try testing.expectError(error.InvalidPictureSize, resample(testing.allocator, lying, 2, 2, .bicubic));
     }
 }
 
@@ -286,7 +317,7 @@ test "running out of memory" {
     defer src.deinit(testing.allocator);
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(gpa: std.mem.Allocator, picture: Picture) !void {
-            var got = try lanczos(gpa, picture, 5, 4);
+            var got = try resample(gpa, picture, 5, 4, .lanczos);
             got.deinit(gpa);
         }
     }.run, .{src});

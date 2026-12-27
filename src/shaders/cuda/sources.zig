@@ -11,3 +11,6 @@ pub const shared = [_][]const u8{
 
 /// The packed Muse Glimmer engine, a module of its own.
 pub const glimmer = [_][]const u8{ "glimmer_loops.cu", "glimmer.cu" };
+
+/// Its picture encoder, one more module.
+pub const vision = [_][]const u8{"glimmer_vision.cu"};

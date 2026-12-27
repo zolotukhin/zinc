@@ -33,7 +33,7 @@
 
 // The kernel sources of rocm_create_pipeline: kernels.cu with its companions, and
 // the engines that have a file of their own.
-#define ROCM_MODULES 2
+#define ROCM_MODULES 3
 
 typedef struct LtState LtState;
 static void lt_free(CudaCtx* ctx);

@@ -562,11 +562,11 @@ pub fn removeInstalledModel(model_id: []const u8, allocator: std.mem.Allocator) 
     return result;
 }
 
-/// Delete the draft files installed beside a model.
+/// Delete the companion files installed beside a model.
 /// @returns Whether there was one.
 fn removeCompanions(model_dir: []const u8, allocator: std.mem.Allocator) !bool {
     var any = false;
-    for ([_][]const u8{ catalog.mtp_sidecar_file_name, catalog.block_drafter_file_name }) |name| {
+    for (catalog.companion_file_names) |name| {
         const path = try std.fs.path.join(allocator, &.{ model_dir, name });
         defer allocator.free(path);
         if (try deleteFileIfExistsAbsolute(path)) any = true;
@@ -605,7 +605,7 @@ pub fn pullModelWithObserver(
     const manifest_path = try std.fs.path.join(allocator, &.{ models_dir, "manifest.json" });
     defer allocator.free(manifest_path);
 
-    if (entry.split_parts.len > 0 or entry.mtp_sidecar != null or entry.block_drafter != null)
+    if (entry.split_parts.len > 0 or entry.hasCompanions())
         return pullCompositeModel(entry, allocator, writer, observer, paths.cache_root, models_dir, final_path, manifest_path);
 
     if (isInstalled(entry.id, allocator)) {
@@ -1084,8 +1084,8 @@ fn preflightComposite(client: *std.http.Client, entry: catalog.CatalogEntry, com
     }
 }
 
-/// Pull an entry published as split parts and/or with draft files. Every file
-/// is pinned; the draft files are fetched first so an installed `model.gguf`
+/// Pull an entry published as split parts and/or with companion files. Every file
+/// is pinned; the companions are fetched first so an installed `model.gguf`
 /// always has its companions. A model installed before its entry had one gets
 /// only what is missing.
 fn pullCompositeModel(

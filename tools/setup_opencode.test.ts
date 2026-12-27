@@ -68,6 +68,16 @@ describe('portable OpenCode setup', () => {
     );
     expect(JSON.stringify(config)).not.toContain(process.cwd());
   });
+  test('declares picture input only when asked to', () => {
+    const pictures = (args: string[]) =>
+      buildConfig(parseArgs(args)).provider.zinc.models['qwen38-27b-q4k-m'];
+    expect(pictures([])).not.toHaveProperty('modalities');
+    expect(pictures(['--pictures'])).toMatchObject({
+      attachment: true,
+      modalities: { input: ['text', 'image'], output: ['text'] },
+    });
+  });
+
   test('8K coding keeps inspected files available before reserving the next reply', () => {
     const config = buildConfig({ context: 8192, output: 2048 });
     const limit = config.provider.zinc.models['qwen38-27b-q4k-m'].limit;

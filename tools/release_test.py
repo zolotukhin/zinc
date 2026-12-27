@@ -603,14 +603,15 @@ class ReleaseTest(unittest.TestCase):
         def compiled(sources, *machines):
             return b"".join(release_gpu.rocm_kernel_fingerprint(sources) + b"\x7fELF" + bytes(44) + bytes([machine, 0, 0, 0])
                             for machine in machines)
-        for carried in (b"", compiled("shared", 0x4E) + compiled("glimmer", 0x48, 0x4E), compiled("shared", 0x48, 0x4E),
-                        compiled("shared", 0x48, 0x4E) + compiled("glimmer", 0x48, 0x48)):
+        both = compiled("shared", 0x48, 0x4E) + compiled("glimmer", 0x48, 0x4E)
+        for carried in (b"", compiled("shared", 0x4E) + compiled("glimmer", 0x48, 0x4E), compiled("shared", 0x48, 0x4E), both,
+                        both + compiled("vision", 0x48, 0x48)):
             binary.write_bytes(source + carried)
             with patch.object(release_gpu, "output") as compile_tool, self.assertRaisesRegex(ValueError, "does not carry this source's compiled kernels"):
                 release_gpu.rocm_kernel_reference(self.root, self.root, self.root, 3, self.root, {})
             compile_tool.assert_not_called()
         # The fingerprint alone, as in the code that compares it, does not count.
-        binary.write_bytes(source + compiled("shared", 0x48, 0x4E) + compiled("glimmer", 0x48, 0x4E) + release_gpu.rocm_kernel_fingerprint("shared"))
+        binary.write_bytes(source + both + compiled("vision", 0x48, 0x4E) + release_gpu.rocm_kernel_fingerprint("shared"))
         marker = "PASS 305 ROCm partial-tile/native-reference/route/quantizer/guard cases"
         for status, text in ((1, marker), (0, "PASS 304 ROCm partial-tile/native-reference/route/quantizer/guard cases"), (0, marker)):
             reaped = []

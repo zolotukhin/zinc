@@ -44,6 +44,7 @@ describe('OpenClaw project setup', () => {
     expect(value.models.providers.zinc.apiKey).toBe('${TEST_ZINC_KEY}');
     expect(value.models.providers.zinc.api).toBe('openai-completions');
     expect(value.models.providers.zinc.models[0]).toMatchObject({
+      input: ['text'],
       contextWindow: 8192,
       maxTokens: 2048,
       reasoning: false,
@@ -101,7 +102,17 @@ describe('OpenClaw project setup', () => {
         { apiKeyEnv: 'TEST_ZINC_KEY', context: 8192 },
         discovery([{ id: 'loaded.gguf', context_length: 16384 }]),
       ),
-    ).toMatchObject({ model: 'loaded.gguf', context: 8192 });
+    ).toMatchObject({ model: 'loaded.gguf', context: 8192, pictures: false });
+  });
+  test('offers picture input when the loaded model reads pictures', async () => {
+    const found = await discoverServer(
+      { apiKeyEnv: 'TEST_ZINC_KEY' },
+      discovery([{ id: 'loaded', context_length: 16384 }], {
+        status: 'ok',
+        capabilities: { image_input: true },
+      }),
+    );
+    expect(buildConfig(found).models.providers.zinc.models[0].input).toEqual(['text', 'image']);
   });
   test('refuses inactive, ambiguous, duplicate, unhealthy and oversized discovery', async () => {
     const opts = { apiKeyEnv: 'TEST_ZINC_KEY' };
