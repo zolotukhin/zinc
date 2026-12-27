@@ -26,6 +26,11 @@ pub const rope_base = 1e7;
 /// A token's row in one of the two tables that say which token follows which.
 pub const row_bytes = rank / 32 * 34;
 
+/// The file and vocabulary that `fits` said yes to last. One start of a model
+/// asks three times, and the header holds a whole vocabulary: reading it takes
+/// over 20 ms.
+var known: struct { mutex: host_io.Mutex = .{}, key: ?u64 = null } = .{};
+
 /// Whether the file at `path` holds a drafter for a model `embd` wide with
 /// `vocab` tokens. A look at its header, which loads nothing.
 pub fn fits(allocator: std.mem.Allocator, path: []const u8, embd: u32, vocab: u32) bool {
@@ -33,7 +38,22 @@ pub fn fits(allocator: std.mem.Allocator, path: []const u8, embd: u32, vocab: u3
     const file = std.Io.Dir.cwd().openFile(host_io.io, path, .{}) catch return false;
     defer file.close(host_io.io);
     const stat = file.stat(host_io.io) catch return false;
-    const mapped = std.posix.mmap(null, stat.size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0) catch return false;
+    var hash = std.hash.Wyhash.init(vocab);
+    hash.update(path);
+    hash.update(std.mem.asBytes(&stat.inode));
+    hash.update(std.mem.asBytes(&stat.size));
+    hash.update(std.mem.asBytes(&stat.mtime.nanoseconds));
+    const key = hash.final();
+    known.mutex.lock();
+    defer known.mutex.unlock();
+    if (known.key == key) return true;
+    if (!headerFits(allocator, file, stat.size, vocab)) return false;
+    known.key = key;
+    return true;
+}
+
+fn headerFits(allocator: std.mem.Allocator, file: std.Io.File, size: u64, vocab: u32) bool {
+    const mapped = std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0) catch return false;
     defer std.posix.munmap(mapped);
     var g = gguf.parse(mapped, allocator) catch return false;
     defer g.deinit();
@@ -155,6 +175,13 @@ test "a drafter's file fits the model that it was made for" {
     }) |case| {
         const path = try std.fs.path.join(allocator, &.{ dir, case.name });
         defer allocator.free(path);
-        try std.testing.expectEqual(case.fits, fits(allocator, path, case.embd, case.vocab));
+        // The second answer is the remembered one.
+        for (0..2) |_| try std.testing.expectEqual(case.fits, fits(allocator, path, case.embd, case.vocab));
     }
+    // Another file under the same name is looked at again.
+    const path = try std.fs.path.join(allocator, &.{ dir, "whole.gguf" });
+    defer allocator.free(path);
+    try std.testing.expect(fits(allocator, path, width, 40));
+    try tmp.dir.writeFile(host_io.io, .{ .sub_path = "whole.gguf", .data = bytes[0 .. bytes.len - 1] });
+    try std.testing.expect(!fits(allocator, path, width, 40));
 }
