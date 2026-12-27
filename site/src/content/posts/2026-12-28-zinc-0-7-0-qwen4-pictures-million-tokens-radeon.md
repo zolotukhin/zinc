@@ -161,7 +161,7 @@ Medians of nine requests with ROCm 10.2.0 and ZINC [TODO(release): commit]. Ever
 
 ## When a reply can differ
 
-Qwen4 wrote the same text as 0.6.0 in every request of the comparisons above, greedy and sampled. Where it copies a long passage, a near-tie between two words can still fall the other way, because 0.7.0 checks such copies with the kernels that also write the reply ([#386](https://github.com/zolotukhin/zinc/pull/386)). [TODO(release): Inkling's texts against 0.6.0] The other two can differ:
+Qwen4 wrote the same text as 0.6.0 in every request of the comparisons above, greedy and sampled. Where it copies a long passage, a near-tie between two words can still fall the other way, because 0.7.0 checks such copies with the kernels that also write the reply ([#386](https://github.com/zolotukhin/zinc/pull/386)). Inkling 2 Mini gave the same replies in our six tests, too. The other two models can differ:
 
 - **Muse Glimmer 1.5** rounds keys, values and queries to 8 bits, so a reply can take another word where two are nearly as likely. We compared both versions with Meta's full-precision model over nine texts and 9,207 positions, three times each. The mean divergence was 0.0336 with 8 bits and 0.0338 with 16, which is no measurable difference.
 - **Qwen 3.5, 3.6 and 3.8** can word a reply differently after a prompt of fewer than 32 tokens when drafting is off or the server has several slots. With one slot and drafting on, as by default, nothing changes.
