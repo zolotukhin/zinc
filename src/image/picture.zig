@@ -130,6 +130,80 @@ fn isSvg(bytes: []const u8) bool {
     return std.mem.find(u8, text[0..@min(text.len, 4096)], "<svg") != null;
 }
 
+/// Show a colour that is not opaque on a white page.
+/// @param colour Red, green and blue, not yet multiplied by `alpha`.
+/// @param alpha From 0 (only the page is seen) to 255.
+/// @returns The colour that is seen.
+pub fn overWhite(colour: [3]u8, alpha: u32) [3]u8 {
+    var out: [3]u8 = undefined;
+    // At most 255 * 255 + 127, so the quotient fits a byte.
+    for (&out, colour) |*o, c| o.* = @truncate((c * alpha + 255 * (255 - alpha) + 127) / 255);
+    return out;
+}
+
+/// Where the pixels of a photo go so that it stands upright. All steps count
+/// pixels in the finished picture, which is as wide as the stored one is high
+/// for the orientations from 5 on.
+pub const Placement = struct {
+    origin: isize,
+    along_row: isize,
+    along_column: isize,
+
+    /// @param orientation The EXIF orientation, 1 to 8.
+    /// @param stored_width Pixels per row in the file.
+    /// @param stored_height Rows in the file.
+    pub fn init(orientation: u8, stored_width: usize, stored_height: usize) Placement {
+        const w: isize = @intCast(stored_width);
+        const h: isize = @intCast(stored_height);
+        return switch (orientation) {
+            2 => .{ .origin = w - 1, .along_row = -1, .along_column = w },
+            3 => .{ .origin = w * h - 1, .along_row = -1, .along_column = -w },
+            4 => .{ .origin = w * (h - 1), .along_row = 1, .along_column = -w },
+            5 => .{ .origin = 0, .along_row = h, .along_column = 1 },
+            6 => .{ .origin = h - 1, .along_row = h, .along_column = -1 },
+            7 => .{ .origin = w * h - 1, .along_row = -h, .along_column = -1 },
+            8 => .{ .origin = h * (w - 1), .along_row = -h, .along_column = 1 },
+            else => .{ .origin = 0, .along_row = 1, .along_column = w },
+        };
+    }
+
+    /// Put a row of the file where it belongs.
+    /// @param rgb The finished picture.
+    /// @param pixels The row.
+    /// @param y Its number in the file.
+    pub fn put(self: Placement, rgb: []u8, pixels: []const u8, y: usize) void {
+        var at = self.origin + self.along_column * @as(isize, @intCast(y));
+        for (0..pixels.len / 3) |x| {
+            rgb[@as(usize, @intCast(at)) * 3 ..][0..3].* = pixels[x * 3 ..][0..3].*;
+            at += self.along_row;
+        }
+    }
+};
+
+/// Find the orientation in EXIF data.
+/// @param tiff The data, without a name before them. They look like a TIFF file.
+/// @returns The tag (1 to 8). Null if there is none or if the data are
+/// damaged: the picture is fine without it.
+pub fn exifOrientation(tiff: []const u8) ?u8 {
+    if (tiff.len < 8) return null;
+    const endian: std.builtin.Endian = if (std.mem.startsWith(u8, tiff, "II*\x00")) .little else if (std.mem.startsWith(u8, tiff, "MM\x00*")) .big else return null;
+    const directory = std.mem.readInt(u32, tiff[4..8], endian);
+    if (directory > tiff.len - 2) return null;
+    const count = std.mem.readInt(u16, tiff[directory..][0..2], endian);
+    var entries = std.mem.window(u8, tiff[directory + 2 ..], 12, 12);
+    for (0..count) |_| {
+        const entry = entries.next() orelse return null;
+        if (entry.len < 12) return null;
+        const tag = std.mem.readInt(u16, entry[0..2], endian);
+        const kind = std.mem.readInt(u16, entry[2..4], endian);
+        const values = std.mem.readInt(u32, entry[4..8], endian);
+        if (tag != 0x0112 or kind != 3 or values != 1) continue;
+        const orientation = std.mem.readInt(u16, entry[8..10], endian);
+        return if (orientation >= 1 and orientation <= 8) @intCast(orientation) else null;
+    }
+    return null;
+}
+
 test {
     _ = jpeg;
     _ = png;

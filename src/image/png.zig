@@ -12,6 +12,7 @@ const flate = std.compress.flate;
 const picture = @import("picture.zig");
 const Picture = picture.Picture;
 const DecodeError = picture.DecodeError;
+const overWhite = picture.overWhite;
 
 /// The eight bytes every PNG file starts with.
 pub const signature = "\x89PNG\r\n\x1a\n";
@@ -241,13 +242,6 @@ const Colours = struct {
 };
 
 const white: [3]u8 = @splat(255);
-
-fn overWhite(colour: [3]u8, alpha: u32) [3]u8 {
-    var out: [3]u8 = undefined;
-    // At most 255 * 255 + 127, so the quotient fits a byte.
-    for (&out, colour) |*o, c| o.* = @truncate((c * alpha + 255 * (255 - alpha) + 127) / 255);
-    return out;
-}
 
 /// Decompress, unfilter and convert all rows into `rgb`.
 fn decodeRows(gpa: std.mem.Allocator, header: Header, colours: *const Colours, compressed: []const u8, rgb: []u8) DecodeError!void {
