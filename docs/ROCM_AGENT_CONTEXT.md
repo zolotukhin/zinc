@@ -95,16 +95,18 @@ for Qwen's 27B models on 16 GB, which leave little room for a checkpoint. In
 full.
 
 At a fixed prefill-chunk boundary, ZINC saves what the model keeps besides its
-rows in the KV cache, which stay in place:
+rows in the KV cache, which stay in place. Glimmer's packed engine can go on from
+any token, since its results do not depend on how a prompt is cut:
 
 | Model        | Boundary, tokens | What is saved                                                                       | Where                     |
 | ------------ | ---------------: | ----------------------------------------------------------------------------------- | ------------------------- |
 | Qwen 3.5-3.8 |            4,096 | recurrent state, convolution history and offsets, NextN boundary state              | VRAM, 157 MB for the 27B  |
 | Qwen4        |            2,048 | the same, its PLE convolution history and its MTP head's residual                   | VRAM, 66 MB a slot        |
 | Inkling      |            1,024 | convolution histories, the sliding windows' rows, and its drafter's if it read them | system memory, 182-190 MB |
+| Glimmer      |              any | the sliding layers' rows at the end of the prompt, and its drafter's                | system memory, 142-248 MB |
 
 A later request must have the exact same token prefix and execution mode to
-restore that checkpoint. A failed prefill invalidates it. This keeps chunk
+restore such a checkpoint. A failed prefill invalidates it. This keeps chunk
 boundaries and floating-point operation order unchanged, so a reply is the one a
 full read gives.
 
@@ -116,14 +118,16 @@ usage; `/stats` and the prefill timing log count only tokens actually computed.
 The KV cache of a one-slot server holds one conversation. A request that does
 not continue it, such as a chat title, a subagent's task or a second chat, used
 to cost it its rows, and its next turn read the whole history again. A Qwen or
-Inkling server on ROCm now sets such a conversation aside:
+Inkling server on ROCm now sets such a conversation aside, and so does Glimmer's
+packed engine, with one slot or several:
 
 - **Its rows stay in VRAM.** Only those the next request writes over are copied
   to system memory first: 13,376 bytes a token for Qwen4 with the Q8 cache,
-  39,168 for Qwen 3.8 27B with it, and 32,768 for Inkling, 36,864 with its
-  drafter. The checkpoint's state goes there as well.
+  39,168 for Qwen 3.8 27B with it, 32,768 for Inkling, 36,864 with its
+  drafter, and 13,312 for Glimmer. The checkpoint's state goes there as well.
 - **Its next turn copies them back** and goes on from the checkpoint, with the
-  reply it would get had nothing come between.
+  reply it would get had nothing come between. A conversation of Glimmer's can
+  come back into any slot.
 - **Prompts that begin alike share the copies.** When a prompt parts from an
   earlier one, the server also keeps a checkpoint at the last chunk boundary
   they share. The next prompt with that beginning, such as another
@@ -134,7 +138,7 @@ Inkling server on ROCm now sets such a conversation aside:
 `ZINC_PROMPT_CACHE_MB` sets how much system memory this may take. The default is
 enough for two whole contexts, for Qwen4 27,648 at 1,048,576 tokens and 10,368 at
 393,216, and never less than 8192, but at most a quarter of what is available
-when the server starts; `0` keeps only the last conversation. The conversations
+when the server starts; `0` keeps only the last conversation of each slot. The conversations
 used longest ago go first, and 4 GiB always stay free for the rest of the system.
 In a container or a service with a memory limit, what the limit leaves is what is
 available. Lines that start with `Prompt cache:` in the server log show what was
@@ -172,6 +176,18 @@ Qwen 3.8 27B with its NextN block and Inkling 2 Mini, each at its default of
 A turn reads again what follows the last boundary: up to 4,096 tokens for Qwen
 3.8, and for Inkling its last reply and the end of the prompt before it. With its
 drafter on, Inkling accepted as many drafts as after a full read.
+
+Muse Glimmer 1.5 with its drafter on an RX 9070 XT, whose 16 GB hold one slot with
+262,144 tokens, on the same day and with the replies of a full read as well:
+
+| Request                  | What came between                      | Reading it all |    Now |
+| ------------------------ | -------------------------------------- | -------------: | -----: |
+| A turn of 33,868 tokens  | another conversation of 58,260 tokens  |          9.7 s | 0.09 s |
+| A turn of 58,260 tokens  | another conversation of 33,848 tokens  |         18.3 s | 0.12 s |
+| A turn of 83,095 tokens  | another conversation of 214,757 tokens |         27.6 s | 0.21 s |
+| A turn of 214,757 tokens | another conversation of 83,075 tokens  |         96.8 s | 0.35 s |
+
+Its turns go on from any token, so only what is new in them is read.
 
 ### Measurements of the checkpoint
 

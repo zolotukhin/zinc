@@ -8,10 +8,10 @@
 //! prompt goes on from the checkpoint it left. Chunks stay the same, so its
 //! reply does too.
 //!
-//! Of several prompts, the one goes first that would have been read first if
-//! each had the device to itself: a short question does not wait for a long
-//! document, and the document is not put off for good by short questions.
-//! Only the worker thread touches this.
+//! Of several prompts, the one with the least left to read goes first: a short
+//! question does not wait for a long document. The document is not put off for
+//! good either: it goes before the others once it has taken twice the time that
+//! it takes alone. Only the worker thread touches this.
 
 const std = @import("std");
 
@@ -24,6 +24,9 @@ pub const Turns = struct {
     read: u64 = 0,
     /// When a prompt was last read.
     read_at: u64 = 0,
+    /// The time that a token of a prompt took the last time: until then, about
+    /// that of Qwen4 on an R9700.
+    token_ns: u64 = 100 * std.time.ns_per_us,
 
     /// Two chunks of Qwen4 on an R9700 take a little longer, and one does past
     /// some 500,000 tokens. The replies get a third of it, so a prompt read
@@ -51,32 +54,43 @@ pub const Turns = struct {
         self.read += now -| since;
         self.read_at = now;
     }
+
+    /// Reading `tokens` of a prompt took `ns`. A few of them say little about the speed.
+    pub fn learn(self: *Turns, tokens: usize, ns: u64) void {
+        if (tokens >= 1000) self.token_ns = ns / tokens;
+    }
+
+    /// The prompt to read next at `now`.
+    pub fn first(self: *const Turns, waiting: []const Waiting, now: u64) ?Waiting {
+        if (waiting.len == 0) return null;
+        var best = waiting[0];
+        for (waiting[1..]) |w| if (self.before(w, best, now)) {
+            best = w;
+        };
+        return best;
+    }
+
+    fn before(self: *const Turns, a: Waiting, b: Waiting, now: u64) bool {
+        const late = [2]bool{ self.due(a) <= now, self.due(b) <= now };
+        if (late[0] != late[1]) return late[0];
+        return if (late[0]) self.due(a) < self.due(b) else a.left < b.left;
+    }
+
+    /// When a prompt has taken twice the time that it takes alone.
+    fn due(self: *const Turns, w: Waiting) u64 {
+        return w.since + 2 * self.token_ns * w.tokens;
+    }
 };
 
 /// A prompt that waits to be read.
 pub const Waiting = struct {
     slot: u32,
-    /// When its request got the slot.
+    /// When its request got the slot, and the tokens there were to read then.
     since: u64,
-    /// Tokens still to read.
     tokens: usize,
-
-    /// When it would be read if the device read nothing else, at about the
-    /// 10,000 tokens a second of Qwen4 on an R9700.
-    fn due(self: Waiting) u64 {
-        return self.since + @as(u64, self.tokens) * (100 * std.time.ns_per_us);
-    }
+    /// How many are left.
+    left: usize,
 };
-
-/// The prompt to read next.
-pub fn first(waiting: []const Waiting) ?Waiting {
-    if (waiting.len == 0) return null;
-    var best = waiting[0];
-    for (waiting[1..]) |w| if (w.due() < best.due()) {
-        best = w;
-    };
-    return best;
-}
 
 const ms = std.time.ns_per_ms;
 
@@ -111,16 +125,29 @@ test "prompts are read to their end without turns" {
 }
 
 test "a short prompt overtakes a long one, which is not put off for good" {
-    const document: Waiting = .{ .slot = 3, .since = 0, .tokens = 300_000 };
-    try std.testing.expectEqual(@as(?Waiting, null), first(&.{}));
-    try std.testing.expectEqual(@as(u32, 3), first(&.{document}).?.slot);
-    // Five seconds later a question comes, then others.
-    const question: Waiting = .{ .slot = 1, .since = 5000 * ms, .tokens = 200 };
-    try std.testing.expectEqual(@as(u32, 1), first(&.{ document, question }).?.slot);
-    // Questions that come 30 seconds after the document wait for it.
-    const late: Waiting = .{ .slot = 2, .since = 30_000 * ms, .tokens = 200 };
-    try std.testing.expectEqual(@as(u32, 3), first(&.{ late, document }).?.slot);
-    // Of two alike, the one that was begun goes on.
-    const begun: Waiting = .{ .slot = 5, .since = 100 * ms, .tokens = 280_000 };
-    try std.testing.expectEqual(@as(u32, 5), first(&.{ document, begun }).?.slot);
+    var t = Turns{};
+    // It takes 30 seconds alone.
+    var document: Waiting = .{ .slot = 3, .since = 0, .tokens = 300_000, .left = 300_000 };
+    try std.testing.expectEqual(@as(?Waiting, null), t.first(&.{}, 0));
+    try std.testing.expectEqual(@as(u32, 3), t.first(&.{document}, 0).?.slot);
+    // Whenever a question comes meanwhile, it goes first, also if it had to wait.
+    for ([_]u64{ 5, 25, 55 }) |s| {
+        document.left = 300_000 - s * 5000;
+        const question: Waiting = .{ .slot = 1, .since = s * 1000 * ms, .tokens = 200, .left = 200 };
+        try std.testing.expectEqual(@as(u32, 1), t.first(&.{ document, question }, s * 1000 * ms).?.slot);
+        try std.testing.expectEqual(@as(u32, 1), t.first(&.{ question, document }, (s + 4) * 1000 * ms).?.slot);
+    }
+    // A minute after the document came, the next one waits for the rest of it.
+    const late: Waiting = .{ .slot = 2, .since = 60_100 * ms, .tokens = 200, .left = 200 };
+    try std.testing.expectEqual(@as(u32, 3), t.first(&.{ late, document }, 60_100 * ms).?.slot);
+    try std.testing.expectEqual(@as(u32, 3), t.first(&.{ late, document }, 61_000 * ms).?.slot);
+    // On a slower device it is not late yet. A short prompt says nothing about that.
+    t.learn(20, 90 * ms);
+    try std.testing.expectEqual(@as(u32, 3), t.first(&.{ late, document }, 60_100 * ms).?.slot);
+    t.learn(1024, 300 * ms);
+    try std.testing.expectEqual(@as(u32, 2), t.first(&.{ late, document }, 60_100 * ms).?.slot);
+    // Of two long ones, the one that is nearly done goes on.
+    document.left = 20_000;
+    const other: Waiting = .{ .slot = 5, .since = 60_000 * ms, .tokens = 100_000, .left = 100_000 };
+    try std.testing.expectEqual(@as(u32, 3), t.first(&.{ other, document }, 60_100 * ms).?.slot);
 }

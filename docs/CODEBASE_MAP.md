@@ -193,7 +193,7 @@ The Vulkan/Metal route/model-manager layer and native ROCm/CUDA transport have
 | Muse Glimmer packed engine (ROCm)   | `src/compute/forward_glimmer.zig`, `glimmer_rows.zig`, `glimmer.cu`; [guide](ROCM_GLIMMER.md)                          |
 | Glimmer block drafter and trees     | `src/compute/glimmer_drafter.zig`, `src/compute/draft_tree.zig`, `glimmer_draft_*` kernels in `glimmer.cu`             |
 | Glimmer product loops (assembly)    | `tools/glimmer_loops.py` writes `src/shaders/cuda/glimmer_loops.cu`                                                    |
-| What a slot of Glimmer holds        | `src/compute/held_text.zig` (prefix reuse, ring copies)                                                                |
+| What a slot of Glimmer holds        | `src/compute/held_text.zig` (prefix reuse), `src/compute/glimmer_texts.zig` (texts that take turns, ring copies)       |
 | Early launches of a Glimmer pass    | `src/compute/launch_chain.zig`; `Launcher` in `forward_glimmer.zig`, `take_turn` and `feed_forward` in `glimmer.cu`    |
 | Glimmer weights in system memory    | `src/compute/glimmer_memory.zig`; `rocm_fill` in `src/rocm/rocm_direct.h`, `rocm_open_small` in `rocm_shim.c`          |
 | Glimmer's picture encoder (ROCm)    | `src/compute/glimmer_vision.zig`, `src/shaders/cuda/glimmer_vision.cu`                                                 |

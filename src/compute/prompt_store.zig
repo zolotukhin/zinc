@@ -1,14 +1,17 @@
-//! Prompts a one-slot server keeps when another request takes its cache.
+//! Prompts a server keeps when another request takes their cache.
 //! @section Inference Runtime
 //! A hybrid model resumes a prompt from a checkpoint: the cache rows of the
 //! tokens before it, which stay where they are, and a copy of the recurrent
-//! state at that point. The cache holds one sequence, so any request that does
+//! state at that point. A cache holds one sequence, so any request that does
 //! not continue the last prompt, a chat title or a subagent's first turn, used
 //! to cost that prompt its rows, and its next turn read everything again.
 //!
 //! The store sets such a prompt aside. Its rows stay in the device cache until
 //! the current sequence is about to write over them, and only those are copied
 //! to system memory (`protect`). Bringing it back copies them the other way.
+//!
+//! Several request slots, each with a cache of its own, share one store: a
+//! prompt set aside in one comes back into any.
 const std = @import("std");
 
 /// Cache rows per piece of system memory.
@@ -41,9 +44,12 @@ test "prompts set aside get room for two contexts, but a quarter of the memory a
 /// - `saveRows(Device, *const Memory, first, count) !void`: copy rows [first,
 ///   first + count) of the device cache, all of one piece, to their place in it.
 /// - `loadRows(Device, *const Memory, first, count) !void`: the reverse.
+/// - `caches`, if there is more than one: how many. Its field `slot: u32` then
+///   says which one a device means, and with it a call of the store.
 pub fn PromptStore(comptime Device: type) type {
     return struct {
         const Self = @This();
+        const caches = if (@hasDecl(Device, "caches")) Device.caches else 1;
 
         /// A piece of system memory. Prompts that begin alike share it.
         const Segment = struct { memory: Device.Memory, refs: u32 };
@@ -57,9 +63,10 @@ pub fn PromptStore(comptime Device: type) type {
         pub const Prompt = struct {
             tokens: []const u32,
             state: Device.State,
-            /// Copies of its first rows. The device cache holds the others:
-            /// nothing has written rows [rows.count, tokens.len) since.
+            /// Copies of its first rows. The device cache `cache` holds the
+            /// others: nothing has written rows [rows.count, tokens.len) since.
             rows: Rows = .{},
+            cache: u32 = 0,
             /// A beginning that several prompts had in common: it stays when
             /// one of them is resumed from it.
             shared: bool,
@@ -73,9 +80,10 @@ pub fn PromptStore(comptime Device: type) type {
         segment_bytes: usize,
         held: usize = 0,
         prompts: std.ArrayList(*Prompt) = .empty,
-        /// Copies of the current sequence's first rows, from an earlier time
-        /// it was set aside. They stay true, since a sequence only appends.
-        current: Rows = .{},
+        /// Copies of the first rows of each cache's current sequence, from an
+        /// earlier time it was set aside. They stay true while the sequence
+        /// only appends (else `cutCurrent`).
+        current: [caches]Rows = @splat(.{}),
         /// Rows copied to system memory so far.
         copied: u64 = 0,
         clock: u64 = 0,
@@ -83,7 +91,11 @@ pub fn PromptStore(comptime Device: type) type {
         pub fn deinit(self: *Self, device: Device) void {
             while (self.prompts.items.len > 0) self.drop(device, self.prompts.items[0]);
             self.prompts.deinit(self.allocator);
-            self.freeRows(device, &self.current);
+            for (&self.current) |*rows| self.freeRows(device, rows);
+        }
+
+        fn cacheOf(device: Device) u32 {
+            return if (caches > 1) device.slot else 0;
         }
 
         /// The longest prompt that leads `tokens`, leaves at least one of them
@@ -108,17 +120,28 @@ pub fn PromptStore(comptime Device: type) type {
 
         /// The current sequence ends without a checkpoint worth keeping.
         pub fn forgetCurrent(self: *Self, device: Device) void {
-            self.freeRows(device, &self.current);
+            self.freeRows(device, &self.current[cacheOf(device)]);
+        }
+
+        /// The current sequence goes on after its first `n` tokens with others
+        /// than before. Of its copies the whole pieces up to there stay.
+        pub fn cutCurrent(self: *Self, device: Device, n: u32) void {
+            const rows = &self.current[cacheOf(device)];
+            const keep = @min(n, rows.count) / segment_rows;
+            for (rows.segments.items[keep..]) |segment| self.unref(device, segment);
+            rows.segments.shrinkRetainingCapacity(keep);
+            rows.count = keep * segment_rows;
         }
 
         /// Set the current sequence aside: `tokens`, whose rows the device
         /// cache holds, and the state after them. Takes both, also on failure.
         pub fn setAside(self: *Self, device: Device, tokens: []const u32, state: Device.State) !void {
-            var rows = self.current;
-            self.current = .{};
+            const cache = cacheOf(device);
+            var rows = self.current[cache];
+            self.current[cache] = .{};
             if (rows.count > tokens.len) self.freeRows(device, &rows);
             errdefer self.freeRows(device, &rows);
-            try self.insert(device, .{ .tokens = tokens, .state = state, .rows = rows, .shared = false, .used = 0 });
+            try self.insert(device, .{ .tokens = tokens, .state = state, .rows = rows, .cache = cache, .shared = false, .used = 0 });
         }
 
         /// Keep the first `tokens` of the current sequence, a beginning other
@@ -126,7 +149,8 @@ pub fn PromptStore(comptime Device: type) type {
         /// failure, and copies `tokens`.
         pub fn addShared(self: *Self, device: Device, tokens: []const u32, state: Device.State) !void {
             var kept = state;
-            var rows = self.wholeSegments(&self.current, @intCast(tokens.len)) catch |err| {
+            const cache = cacheOf(device);
+            var rows = self.wholeSegments(&self.current[cache], @intCast(tokens.len)) catch |err| {
                 kept.deinit(device);
                 return err;
             };
@@ -135,24 +159,39 @@ pub fn PromptStore(comptime Device: type) type {
                 kept.deinit(device);
                 return err;
             };
-            try self.insert(device, .{ .tokens = own, .state = kept, .rows = rows, .shared = true, .used = 0 });
+            try self.insert(device, .{ .tokens = own, .state = kept, .rows = rows, .cache = cache, .shared = true, .used = 0 });
+        }
+
+        /// Nothing that needs memory can cost `prompt` its place from now on. Its
+        /// rows in the device cache are the caller's to keep. `bringBack` or only
+        /// `release` come next.
+        pub fn hold(self: *Self, prompt: *Prompt) void {
+            if (std.mem.findScalar(*Prompt, self.prompts.items, prompt)) |i| _ = self.prompts.orderedRemove(i);
         }
 
         /// Make `prompt` the current sequence again: its rows are back in the
         /// device cache when this returns. The caller installs its state, then
         /// calls `release`, also when this fails.
         pub fn bringBack(self: *Self, device: Device, prompt: *Prompt) !void {
-            self.remove(prompt);
+            self.hold(prompt);
+            const cache = cacheOf(device);
+            // Into another cache, the rows still in its own go by system memory.
+            if (caches > 1) if (prompt.cache != cache) {
+                var home = device;
+                home.slot = prompt.cache;
+                if (!self.save(home, prompt, @intCast(prompt.tokens.len))) return error.OutOfMemory;
+            };
             const reach = prompt.rows.count;
             self.protect(device, 0, reach);
             var first: u32 = 0;
             while (first < reach) : (first += segment_rows)
                 try device.loadRows(&prompt.rows.segments.items[first / segment_rows].memory, first, @min(segment_rows, reach - first));
-            std.debug.assert(self.current.count == 0);
+            const current = &self.current[cache];
+            std.debug.assert(current.count == 0);
             if (prompt.shared) {
-                self.current = try self.wholeSegments(&prompt.rows, reach);
+                current.* = try self.wholeSegments(&prompt.rows, reach);
             } else {
-                self.current = prompt.rows;
+                current.* = prompt.rows;
                 prompt.rows = .{};
             }
         }
@@ -176,7 +215,7 @@ pub fn PromptStore(comptime Device: type) type {
             next: while (true) {
                 for (self.prompts.items) |p| {
                     const need: u32 = @min(reach, @as(u32, @intCast(p.tokens.len)));
-                    if (p.tokens.len <= from or p.rows.count >= need) continue;
+                    if (p.cache != cacheOf(device) or p.tokens.len <= from or p.rows.count >= need) continue;
                     if (!self.save(device, p, need)) self.drop(device, p);
                     // Saving may have dropped others: look again.
                     continue :next;
@@ -187,15 +226,22 @@ pub fn PromptStore(comptime Device: type) type {
 
         /// Every row that is the only copy of a prompt's lies below this one.
         pub fn deviceRows(self: *const Self) u32 {
+            var most: u32 = 0;
+            for (0..caches) |cache| most = @max(most, self.deviceRowsOf(@intCast(cache)));
+            return most;
+        }
+
+        /// The same for the rows of one cache.
+        pub fn deviceRowsOf(self: *const Self, cache: u32) u32 {
             var most: usize = 0;
-            for (self.prompts.items) |p| if (p.rows.count < p.tokens.len) {
+            for (self.prompts.items) |p| if (p.cache == cache and p.rows.count < p.tokens.len) {
                 most = @max(most, p.tokens.len);
             };
             return @intCast(most);
         }
 
-        /// Give some system memory back: the current sequence's copies, else
-        /// the prompt used longest ago. False when the store holds nothing.
+        /// Give some system memory back: a current sequence's copies, else the
+        /// prompt used longest ago. False when the store holds nothing.
         pub fn shrink(self: *Self, device: Device) bool {
             return self.freeSome(device, null);
         }
@@ -264,7 +310,7 @@ pub fn PromptStore(comptime Device: type) type {
         }
 
         /// Free memory until `bytes` more fit the budget: first the current
-        /// sequence's copies, which only save time later, then whole prompts,
+        /// sequences' copies, which only save time later, then whole prompts,
         /// least recently used first, but not `keep`.
         fn makeRoom(self: *Self, device: Device, bytes: usize, keep: ?*Prompt) bool {
             while (self.held + bytes > self.budget) if (!self.freeSome(device, keep)) return false;
@@ -272,10 +318,10 @@ pub fn PromptStore(comptime Device: type) type {
         }
 
         fn freeSome(self: *Self, device: Device, keep: ?*Prompt) bool {
-            if (self.current.segments.items.len > 0) {
-                self.freeRows(device, &self.current);
+            for (&self.current) |*rows| if (rows.segments.items.len > 0) {
+                self.freeRows(device, rows);
                 return true;
-            }
+            };
             var oldest: ?*Prompt = null;
             for (self.prompts.items) |p| {
                 if (p != keep and (oldest == null or p.used < oldest.?.used)) oldest = p;
@@ -328,13 +374,8 @@ pub fn PromptStore(comptime Device: type) type {
             prompt.used = self.clock;
         }
 
-        fn remove(self: *Self, prompt: *Prompt) void {
-            const i = std.mem.findScalar(*Prompt, self.prompts.items, prompt).?;
-            _ = self.prompts.orderedRemove(i);
-        }
-
         fn drop(self: *Self, device: Device, prompt: *Prompt) void {
-            self.remove(prompt);
+            self.hold(prompt);
             self.destroy(device, prompt);
         }
 

@@ -55,9 +55,20 @@ Eight slots take memory as their texts grow. Together they hold more tokens than
 beside the weights, about 145,000 each, so past that, part of the weights moves to
 system memory, as [on a 16 GB card](#on-a-16-gb-card).
 
-A conversation's next prompt goes on from where the last one ended in its slot,
-also after the reply has left the model's sliding window behind: the window at
-the end of a prompt is kept in host memory (248 MB a slot, taken at first use).
+A conversation's next prompt goes on from where the last one ended in its slot. A
+conversation that loses its slot to another request, such as a chat title, a
+subagent's task or a second chat, is set aside in system memory, and its next turn
+brings it back into any slot instead of reading it again: 13.3 KB for each token, and
+142 to 248 MB for the sliding windows at its end.
+[Conversations that take turns](ROCM_AGENT_CONTEXT.md#conversations-that-take-turns)
+has the times and how much memory this may take. What is set aside has those windows
+only at the end of the last prompt. After a reply of more than about 1,800 tokens, the
+next turn therefore reads that reply again, but nothing before it. A conversation that
+still has its slot does not.
+
+With several slots, a long prompt does not hold up the others: it is read for 0.3
+seconds at a time and makes way for their replies and for shorter prompts, as
+[Qwen4's](ROCM.md#qwen4-35b-a3b) is.
 
 ## On a 16 GB card
 
@@ -250,6 +261,8 @@ its position.
 | `ZINC_MTP=0`            | No drafts                                                                        |
 | `ZINC_MTP_LOOKUP=0`     | No copies of earlier text as drafts                                              |
 | `ZINC_PROMPT_CACHE=0`   | Read every prompt in full                                                        |
+| `ZINC_PROMPT_CACHE_MB`  | System memory for conversations that have lost their slot; `0` keeps none        |
+| `ZINC_PROMPT_TURN_MS`   | How long a prompt is read before replies get a turn (300); 0 reads it to its end |
 | `ZINC_GLIMMER_AWAY=N`   | Fetch at least N matrices over PCIe, to try it out on any card                   |
 | `ZINC_MTP_ADAPT_LOG=1`  | Print each cycle's requests, drafts, accepted drafts and times                   |
 
@@ -261,8 +274,6 @@ sample with `temperature`, `top_p`, `top_k`, `repetition_penalty` and `seed`, li
 
 - Measured on the R9700 and the RX 9070 XT. The kernels use RDNA4's matrix
   instructions.
-- A long prompt is read in one go. Requests that are decoding wait for it, about
-  7 seconds for 24,000 tokens.
 - A source build compiles the engine's kernels at its first start, 3 seconds more.
 
 ## How it works
@@ -320,6 +331,15 @@ a row sees, so a text can go back a little without a copy.
 `src/compute/held_text.zig` tracks what a slot's caches hold and from where a new
 prompt can go on, `src/server/slot_choice.zig` which slot it goes to.
 
+**Texts that take turns.** `src/compute/glimmer_texts.zig` keeps the texts that lost
+their slot. The part of the rings that a next turn needs goes to system memory at once.
+The rows of the global layers stay where they are until something is about to write over
+them, and only then are they copied, 4,096 at a time (`src/compute/prompt_store.zig`).
+Nothing about a row depends on its slot or on how its prompt was cut into passes, so
+what comes back has the bits it left with, and a prompt can stop and go on at any
+token. Where a prompt parts from another text after 1,024 tokens or more, the
+beginning that both have is kept for the next one that has it too.
+
 **Weights in system memory.** Where the caches do not fit beside the weights, the
 global layers' caches are only addresses at first, and get memory in steps of 4,096
 tokens as a text grows (`Pages` in `src/compute/glimmer_memory.zig`). When none is
@@ -346,8 +366,8 @@ with the same bytes as Pillow gives.
 ### Check a change
 
 `rocm-dbg` compares the engine with itself: prompts in chunks of 1 to 256 tokens,
-beside other texts, trees, a conversation that goes back and forth, and replies
-with drafts and copies, sampled and greedy. It needs a file of at least 5,000 token ids
+beside other texts, trees, a conversation that goes back and forth, texts that take
+turns in too few slots, and replies with drafts and copies, sampled and greedy. It needs a file of at least 5,000 token ids
 separated by commas, and every line must end in `0 different`, with `ZINC_GLIMMER_AWAY=20`
 as well:
 

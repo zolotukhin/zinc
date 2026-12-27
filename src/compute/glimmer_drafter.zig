@@ -502,12 +502,10 @@ pub const Drafter = struct {
         return divCeil(self.vocab, head_block);
     }
 
-    /// Bytes of a slot's rings in one layer, and the layers' rings of `slot` in `cache`.
-    pub const ring_bytes = kv_heads * (ring / plan.block) * engine.block_bytes;
+    /// Bytes of a slot's rings in one layer. `cache` has them by layer, slot and head.
+    pub const ring_bytes = ring_heads * (ring / plan.block) * engine.block_bytes;
     pub const ring_layers = n_layers;
-    pub fn ringOf(self: *const Drafter, layer: usize, slot: u32) !Buffer {
-        return buffer.aliasBuffer(&self.cache, (layer * self.slots + slot) * ring_bytes, ring_bytes);
-    }
+    pub const ring_heads = kv_heads;
 
     /// The last draft's proposals, one for each of its texts.
     pub fn read(self: *const Drafter, out: []tree.Proposal) void {

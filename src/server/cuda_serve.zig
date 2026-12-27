@@ -165,8 +165,8 @@ pub const Forward = union(enum) {
     /// its end, as the other models always do.
     fn watchPrompt(self: Forward, watch: ?*PromptWatch) void {
         switch (self) {
-            .gemma, .glimmer => {},
-            inline .qwen, .inkling => |f| if (comptime @TypeOf(f) != noreturn) {
+            .gemma => {},
+            inline .qwen, .inkling, .glimmer => |f| if (comptime @TypeOf(f) != noreturn) {
                 f.prefill_check = if (watch) |w| .{ .context = w, .ask = PromptWatch.ask, .paused_at = w.paused_at } else null;
             },
         }
@@ -175,16 +175,17 @@ pub const Forward = union(enum) {
     /// How many tokens of its prompt the request had read when it paused.
     fn promptPausedAt(self: Forward) usize {
         return switch (self) {
-            .gemma, .inkling, .glimmer => unreachable,
-            .qwen => |q| q.prefill_paused_at,
+            .gemma, .inkling => unreachable,
+            inline .qwen, .glimmer => |f| if (comptime @TypeOf(f) != noreturn) f.prefill_paused_at else unreachable,
         };
     }
 
     /// Whether a prompt can pause between two chunks for other requests: it
-    /// goes on from a checkpoint, which Qwen4's request slots keep.
+    /// goes on from what its slot keeps of it, as Qwen4's and Glimmer's do.
     fn promptsPause(self: Forward) bool {
         return switch (self) {
-            .gemma, .inkling, .glimmer => false,
+            .gemma, .inkling => false,
+            .glimmer => |g| if (comptime is_rocm) g.slots > 1 and g.texts.reuse else unreachable,
             .qwen => |q| q.q4_slots != null and q.n_slots > 1 and (host_io.getenv("ZINC_PROMPT_CACHE") == null or !std.mem.eql(u8, host_io.getenv("ZINC_PROMPT_CACHE").?, "0")),
         };
     }
@@ -313,8 +314,9 @@ pub const ReqChannel = struct {
 
 /// How far the prompt in a slot has been read.
 const PromptProgress = struct {
-    /// When its request got the slot.
+    /// When its request got the slot, and the tokens there were to read then.
     since: u64 = 0,
+    tokens: usize = 0,
     /// Tokens that need not run again.
     read: usize = 0,
     /// How often it paused, and where the last time.
@@ -430,8 +432,11 @@ pub const ServeEngine = struct {
             .qwen => |q| prepareMtp(q),
             inline .inkling, .glimmer => |model| if (comptime is_rocm) prepareMtp(model) else unreachable,
         };
-        // Once its drafter is there, whose caches count too.
-        if (comptime is_rocm) if (fwd == .inkling) fwd.inkling.keepPrompts();
+        // Once their drafters are there, whose caches count too.
+        if (comptime is_rocm) switch (fwd) {
+            inline .inkling, .glimmer => |model| model.keepPrompts(),
+            .gemma, .qwen => {},
+        };
         log.info("CUDA serve engine ready: {d} slots × {d} ctx, eos={d}, eot={?d}, mtp_supported={}, mtp_default={}", .{
             nslots, slot_ctx, eos, eot, capability.supports_mtp, capability.default_enabled,
         });
@@ -1325,10 +1330,11 @@ pub const ServeEngine = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         while (self.sched.admitNextRanked(SlotRanker{ .fwd = self.fwd, .choice = &self.choice }) catch null) |slot| {
-            const fit = self.fwd.slotFit(slot, self.sched.slots[slot].?.prompt_tokens);
+            const prompt = self.sched.slots[slot].?.prompt_tokens;
+            const fit = self.fwd.slotFit(slot, prompt);
             self.choice.take(slot, fit);
             self.fwd.enterSlot(slot);
-            self.prompts[slot] = .{ .since = if (timer_opt.*) |*tm| tm.read() else 0, .read = fit.saved };
+            self.prompts[slot] = .{ .since = if (timer_opt.*) |*tm| tm.read() else 0, .tokens = prompt.len -| fit.saved, .read = fit.saved };
         }
     }
 
@@ -1340,15 +1346,17 @@ pub const ServeEngine = struct {
     }
 
     /// The slot whose prompt to read next, if one waits (prompt_turns.zig).
-    fn nextPrompt(self: *ServeEngine) ?u32 {
+    fn nextPrompt(self: *ServeEngine, timer_opt: *?host_io.Timer) ?u32 {
         var waiting: [scheduler_max]prompt_turns.Waiting = undefined;
         const slots = self.sched.pendingPrefill();
         for (slots, waiting[0..slots.len]) |slot, *w| w.* = .{
             .slot = slot,
             .since = self.prompts[slot].since,
-            .tokens = self.sched.slots[slot].?.prompt_tokens.len -| self.prompts[slot].read,
+            .tokens = self.prompts[slot].tokens,
+            .left = self.sched.slots[slot].?.prompt_tokens.len -| self.prompts[slot].read,
         };
-        return if (prompt_turns.first(waiting[0..slots.len])) |w| w.slot else null;
+        const now = if (timer_opt.*) |*tm| tm.read() else 0;
+        return if (self.turns.first(waiting[0..slots.len], now)) |w| w.slot else null;
     }
 
     /// Read the prompt in `slot_id` (batched, or token by token), publish the
@@ -1508,6 +1516,7 @@ pub const ServeEngine = struct {
         _ = self.prefill_wall_ns.fetchAdd(elapsed, .monotonic);
         _ = self.prefill_tokens.fetchAdd(tokens, .monotonic);
         self.recordPrefillTiming(id, tokens, elapsed, primed);
+        self.turns.learn(tokens, elapsed);
     }
 
     fn workerLoop(self: *ServeEngine) void {
@@ -1536,7 +1545,7 @@ pub const ServeEngine = struct {
             // PREFILL: read the prompts that wait, the most urgent first, until
             // the replies are due their turn. A request that comes meanwhile
             // may be more urgent than the one that was being read.
-            while (self.nextPrompt()) |slot_id| {
+            while (self.nextPrompt(&timer_opt)) |slot_id| {
                 const replies = self.sched.activeDecoding().len != 0;
                 const since = if (timer_opt) |*tm| tm.read() else 0;
                 if (replies and !self.turns.mayRead(since)) break;
