@@ -144,7 +144,7 @@ Glimmer now keeps attention's keys and values in 8 bits instead of 16 ([#384](ht
 - **Agents use the long context** ([#398](https://github.com/zolotukhin/zinc/pull/398)). The setup helper for OpenCode no longer cuts what an agent reads when the context is 65,536 tokens or longer. In a test project with five planted bugs, Qwen4 read 190,000 tokens and fixed all five in 145 seconds. With the old settings it had fixed one when its 24 steps were used up.
 - **Clients see what was reused.** `usage` says how many tokens of the prompt were still in the cache: `cached_tokens` in `prompt_tokens_details`, OpenAI's field for it ([#375](https://github.com/zolotukhin/zinc/pull/375)).
 - **A crash on the GPU no longer looks like a slow reply.** After a memory fault, requests fail at once and `/health` answers 503. Before, they hung ([#395](https://github.com/zolotukhin/zinc/pull/395)).
-- **The native Intel backend builds from source again** and decodes faster on an Arc Pro B70 ([#383](https://github.com/zolotukhin/zinc/pull/383)). The release's archives still use Vulkan on Intel.
+- **The native Intel backend builds from source again** ([#383](https://github.com/zolotukhin/zinc/pull/383)). On an Arc Pro B70 it decodes 10 to 20% faster than the Vulkan build with four Qwen models. With three of them it reads prompts at less than half of Vulkan's speed, so the release's archives still use Vulkan on Intel.
 
 ## All four models on both cards
 
