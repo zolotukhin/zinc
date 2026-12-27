@@ -7,8 +7,9 @@ How ZINC's published numbers are measured, how to reproduce them on your own car
 The [benchmark page](https://zolotukhin.ai/zinc/benchmarks/) renders the measurements in `site/src/data/zinc-performance.json`: ZINC's prefill and decode rates for each machine, backend and model across four workloads: quick chat (`core`), coding review (`context-medium`), incident context (`context-long`), and long coding draft (`decode-extended`). Every rate carries the ZINC commit and the date of its run. Production is published with a manual Cloudflare Pages upload after validation; a push to `main` does not deploy it.
 
 The page shows ROCm as the AMD results for the RX 9070 XT and Radeon AI PRO
-R9700; their AMD Vulkan views are kept in a Legacy Vulkan section. The RX 9070 XT
-rows cover Inkling 2 Mini, Qwen 3.8 27B, and Muse Glimmer 30B.
+R9700; their AMD Vulkan views are kept in a Legacy Vulkan section. On ROCm both
+cards have rows for Qwen4 35B-A3B, Muse Glimmer 1.5 30B, Inkling 2 Mini and
+Qwen 3.8 27B.
 The table records the configured context and shows the failure reason when a
 model or workload cannot run. Each rate is the median of three or more requests
 after one warmup; a row's details give the count.
@@ -34,11 +35,25 @@ rounds.
   channel. Earlier chat-based Inkling runs are in the
   [Inkling benchmark archive](https://zolotukhin.ai/blog/inkling-2-mini-amd/benchmark-results.json).
 
+The RX 9070 XT ROCm rows were measured on December 27, 2026, with ZINC `main` at
+`356caa03`, Qwen4 at `cdac0404`, under ROCm 10.2.0 and Linux 7.3, over PCIe 4.0 x16.
+The protocol was the same, and the load average of the 32-thread host was at most
+1.5.
+
+- **Contexts:** 1,048,576 tokens for Qwen4, 262,144 for Muse Glimmer, 24,576 for
+  Inkling and 11,264 for Qwen 3.8.
+- **Qwen4 35B-A3B** kept its routed experts in system memory and those used last on
+  the card, and drafted with its block drafter: 135–144 tok/s with drafting off and
+  229–276 with it on.
+- **Muse Glimmer 1.5 30B** ran on its packed engine: 45 and 120–156 tok/s.
+- **Inkling 2 Mini** (84–86 tok/s) and **Qwen 3.8 27B** (32) nearly fill the card
+  and were measured without a drafter.
+- **Drafting changed no text** of Qwen4 or Muse Glimmer on the four prompts.
+
 The December 1 RX 9070 XT Vulkan run completed all four Muse Glimmer
 workloads with the original Q4_K_M weights and a 1,024-token F16 K/V context.
 It used serial prefill with `ZINC_BATCHED_PREFILL=0`, `ZINC_MUSE_BATCHED=0`, and
-`ZINC_PREFILL_SCRATCH_MB=96`. The RX 9070 XT ROCm run used a 2,048-token context
-for the same model.
+`ZINC_PREFILL_SCRATCH_MB=96`.
 
 The November 29 RX 9070 XT development runs cover matching reasoning effort,
 Vulkan kernel timings, exact answers, and an 8K and 16K context check.

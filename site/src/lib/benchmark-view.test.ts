@@ -317,7 +317,7 @@ test('the dashboard covers every current RX 9070 XT and Intel Arc model and work
     data.targets.flatMap((entry) => entry.models).some((model) => model.id.startsWith('gemma')),
   ).toBe(false);
   for (const [id, gpu, expected] of [
-    ['rdna-rx9070xt-rocm', 'RX 9070 XT', radeonModels],
+    ['rdna-rx9070xt-rocm', 'RX 9070 XT', [...radeonModels, 'qwen4-35b-a3b-q4k-m']],
     ['rdna-rx9070xt', 'RX 9070 XT', radeonModels],
     ['intel', 'Intel Arc Pro B70', intelModels],
   ] as const) {

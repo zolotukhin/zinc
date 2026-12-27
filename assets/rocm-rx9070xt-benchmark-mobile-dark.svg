@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="420" height="1228" viewBox="0 0 420 1228" role="img" aria-labelledby="title desc">
+<title id="title">ZINC speed · AMD Radeon RX 9070 XT · HIP / ROCm</title>
+<desc id="desc">Quick-chat medians in tokens per second; higher is faster. Each phase uses one absolute scale across all models and both drafting modes. Qwen4 35B-A3B MoE: drafting off 1721.0 prompt processing, 144.2 token generation; Block drafting 1712.0 prompt processing, 238.1 token generation. ZINC cdac0404fad3 · Dec 27, 2026. Inkling 2 Mini: drafting off 1046.7 prompt processing, 83.8 token generation; Only measured with drafting off. ZINC 356caa032a32 · Dec 27, 2026. Muse Glimmer 1.5 30B: drafting off 3716.2 prompt processing, 45.3 token generation; Block drafting 3745.1 prompt processing, 120.2 token generation. ZINC 356caa032a32 · Dec 27, 2026. Qwen 3.8 27B Dense: drafting off 693.1 prompt processing, 31.8 token generation; Only measured with drafting off. ZINC 356caa032a32 · Dec 27, 2026.</desc>
+<rect x="0.5" y="0.5" width="419" height="1227" rx="16" fill="#0d1117" stroke="#30363d"/>
+<g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" fill="#f0f6fc" style="font-variant-numeric:tabular-nums">
+<text x="24" y="35" font-size="11" fill="#ffa657" font-weight="700" letter-spacing="1.6">ZINC  /  BENCHMARKS</text>
+<text x="24" y="73" font-size="30" fill="#f0f6fc" font-weight="700" letter-spacing="-0.8">Tokens per second</text>
+<text x="24" y="101" font-size="16" fill="#9da7b3" >AMD Radeon RX 9070 XT</text>
+<text x="24" y="126" font-size="13" fill="#9da7b3" >HIP / ROCm · Quick chat, 53–189 prompt tokens</text>
+<text x="24" y="151" font-size="13" fill="#9da7b3" >Medians · higher is faster</text>
+<rect x="24" y="171" width="11" height="11" rx="3" fill="#ffa657"/>
+<text x="42" y="181" font-size="13" fill="#9da7b3" >Drafting off</text>
+<rect x="146" y="171" width="11" height="11" rx="3" fill="#c4651a"/>
+<text x="164" y="181" font-size="13" fill="#9da7b3" >Drafting on: Block</text>
+<path d="M24 204H396" stroke="#30363d"/>
+<rect x="12" y="205" width="396" height="228" rx="8" fill="#151b23"/>
+<text x="24" y="234" font-size="19" fill="#f0f6fc" font-weight="600">Qwen4 35B-A3B MoE</text>
+<text x="24" y="257" font-size="12.5" fill="#9da7b3" >Q4_K_M · 69 → 96 tokens · [1]</text>
+<text x="24" y="288" font-size="14" fill="#f0f6fc" font-weight="600">Prompt processing</text>
+<text x="24" y="314" font-size="12" fill="#9da7b3" font-weight="600">Off</text>
+<rect x="82" y="304" width="250" height="10" rx="3" fill="#252e3b"/>
+<rect x="82" y="304" width="114.88" height="10" rx="3" fill="#ffa657"/>
+<text x="396" y="315" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">1721.0</text>
+<text x="24" y="339" font-size="12" fill="#9da7b3" font-weight="600">Block</text>
+<rect x="82" y="329" width="250" height="10" rx="3" fill="#252e3b"/>
+<rect x="82" y="329" width="114.28" height="10" rx="3" fill="#c4651a"/>
+<text x="396" y="340" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">1712.0</text>
+<text x="24" y="366" font-size="14" fill="#f0f6fc" font-weight="600">Token generation</text>
+<text x="24" y="392" font-size="12" fill="#9da7b3" font-weight="600">Off</text>
+<rect x="82" y="382" width="250" height="10" rx="3" fill="#252e3b"/>
+<rect x="82" y="382" width="151.45" height="10" rx="3" fill="#ffa657"/>
+<text x="396" y="393" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">144.2</text>
+<text x="24" y="417" font-size="12" fill="#9da7b3" font-weight="600">Block</text>
+<rect x="82" y="407" width="250" height="10" rx="3" fill="#252e3b"/>
+<rect x="82" y="407" width="250" height="10" rx="3" fill="#c4651a"/>
+<text x="396" y="418" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">238.1</text>
+<text x="24" y="464" font-size="19" fill="#f0f6fc" font-weight="600">Inkling 2 Mini</text>
+<text x="24" y="487" font-size="12.5" fill="#9da7b3" >Q4_0 · 53 → 96 tokens · [2]</text>
+<text x="24" y="507" font-size="12.5" fill="#9da7b3" >Only measured with drafting off</text>
+<text x="24" y="538" font-size="14" fill="#f0f6fc" font-weight="600">Prompt processing</text>
+<text x="24" y="564" font-size="12" fill="#9da7b3" font-weight="600">Off</text>
+<rect x="82" y="554" width="250" height="10" rx="3" fill="#252e3b"/>
+<rect x="82" y="554" width="69.87" height="10" rx="3" fill="#ffa657"/>
+<text x="396" y="565" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">1046.7</text>
+<text x="24" y="591" font-size="14" fill="#f0f6fc" font-weight="600">Token generation</text>
+<text x="24" y="617" font-size="12" fill="#9da7b3" font-weight="600">Off</text>
+<rect x="82" y="607" width="250" height="10" rx="3" fill="#252e3b"/>
+<rect x="82" y="607" width="88.02" height="10" rx="3" fill="#ffa657"/>
+<text x="396" y="618" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">83.8</text>
+<rect x="12" y="635" width="396" height="228" rx="8" fill="#151b23"/>
+<text x="24" y="664" font-size="19" fill="#f0f6fc" font-weight="600">Muse Glimmer 1.5 30B</text>
+<text x="24" y="687" font-size="12.5" fill="#9da7b3" >Q4_K · 189 → 96 tokens · [2]</text>
+<text x="24" y="718" font-size="14" fill="#f0f6fc" font-weight="600">Prompt processing</text>
+<text x="24" y="744" font-size="12" fill="#9da7b3" font-weight="600">Off</text>
+<rect x="82" y="734" width="250" height="10" rx="3" fill="#252e3b"/>
+<rect x="82" y="734" width="248.07" height="10" rx="3" fill="#ffa657"/>
+<text x="396" y="745" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">3716.2</text>
+<text x="24" y="769" font-size="12" fill="#9da7b3" font-weight="600">Block</text>
+<rect x="82" y="759" width="250" height="10" rx="3" fill="#252e3b"/>
+<rect x="82" y="759" width="250" height="10" rx="3" fill="#c4651a"/>
+<text x="396" y="770" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">3745.1</text>
+<text x="24" y="796" font-size="14" fill="#f0f6fc" font-weight="600">Token generation</text>
+<text x="24" y="822" font-size="12" fill="#9da7b3" font-weight="600">Off</text>
+<rect x="82" y="812" width="250" height="10" rx="3" fill="#252e3b"/>
+<rect x="82" y="812" width="47.55" height="10" rx="3" fill="#ffa657"/>
+<text x="396" y="823" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">45.3</text>
+<text x="24" y="847" font-size="12" fill="#9da7b3" font-weight="600">Block</text>
+<rect x="82" y="837" width="250" height="10" rx="3" fill="#252e3b"/>
+<rect x="82" y="837" width="126.26" height="10" rx="3" fill="#c4651a"/>
+<text x="396" y="848" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">120.2</text>
+<text x="24" y="894" font-size="19" fill="#f0f6fc" font-weight="600">Qwen 3.8 27B Dense</text>
+<text x="24" y="917" font-size="12.5" fill="#9da7b3" >Q4_K_M · 58 → 96 tokens · [2]</text>
+<text x="24" y="937" font-size="12.5" fill="#9da7b3" >Only measured with drafting off</text>
+<text x="24" y="968" font-size="14" fill="#f0f6fc" font-weight="600">Prompt processing</text>
+<text x="24" y="994" font-size="12" fill="#9da7b3" font-weight="600">Off</text>
+<rect x="82" y="984" width="250" height="10" rx="3" fill="#252e3b"/>
+<rect x="82" y="984" width="46.26" height="10" rx="3" fill="#ffa657"/>
+<text x="396" y="995" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">693.1</text>
+<text x="24" y="1021" font-size="14" fill="#f0f6fc" font-weight="600">Token generation</text>
+<text x="24" y="1047" font-size="12" fill="#9da7b3" font-weight="600">Off</text>
+<rect x="82" y="1037" width="250" height="10" rx="3" fill="#252e3b"/>
+<rect x="82" y="1037" width="33.38" height="10" rx="3" fill="#ffa657"/>
+<text x="396" y="1048" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">31.8</text>
+<path d="M24 1064H396" stroke="#30363d"/>
+<text x="24" y="1094" font-size="12" fill="#f0f6fc" font-weight="600">Medians of 9 requests after warmup</text>
+<text x="24" y="1116" font-size="12" fill="#9da7b3" >Mixed measurement dates and builds:</text>
+<text x="24" y="1136" font-size="12" fill="#9da7b3" font-family="ui-monospace, SFMono-Regular, Consolas, monospace">[1] ZINC cdac0404fad3 · Dec 27, 2026</text>
+<text x="24" y="1156" font-size="12" fill="#9da7b3" font-family="ui-monospace, SFMono-Regular, Consolas, monospace">[2] ZINC 356caa032a32 · Dec 27, 2026</text>
+<text x="24" y="1188" font-size="13" fill="#f0f6fc" font-weight="600">All workloads, settings &amp; raw samples →</text>
+<text x="24" y="1210" font-size="13" fill="#ffa657" >zolotukhin.ai/zinc/benchmarks</text>
+</g></svg>

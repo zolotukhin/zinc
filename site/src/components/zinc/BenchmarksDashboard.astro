@@ -215,34 +215,6 @@ const jsonLd = {
             </div>
           </details>
 
-          {target.id === 'rdna-rx9070xt-rocm' && <section class="prefill-study" aria-labelledby="inkling-prefill-heading">
-            <h3 id="inkling-prefill-heading">Inkling 2 Mini ROCm follow-up</h3>
-            <p class="config-note"><time datetime={inklingPrefill.measured_on}>{formatDate(inklingPrefill.measured_on)}</time> · ZINC ROCm {inklingPrefill.rocm} on the RX 9070 XT</p>
-            <p>On a {convolutionOn.prompt_tokens.toLocaleString('en-US')}-token prompt, the parallel convolution reached <strong>{formatNumber(convolutionOff.prefill_tps[1], 2)} tok/s</strong> with DSpark off and <strong>{formatNumber(convolutionOn.prefill_tps[1], 2)} tok/s</strong> with DSpark on at a prefill batch of 128. We observed identical greedy responses in all {inklingPrefill.validation.convolution_response_pairs_identical} paired requests for the convolution change.</p>
-            {controllerOff && controllerOn && <p>With the default 64-token batch on the same prompt, batching the loop controller launches raised decode from {formatNumber(controllerOff.decode_tps[0], 2)} to <strong>{formatNumber(controllerOff.decode_tps[1], 2)} tok/s</strong> with DSpark off and from {formatNumber(controllerOn.decode_tps[0], 2)} to <strong>{formatNumber(controllerOn.decode_tps[1], 2)} tok/s</strong> with it on.</p>}
-            <details>
-              <summary>Prefill and decode before and after each change</summary>
-              <div class="table-scroll" role="region" aria-label="Inkling ROCm follow-up timings" tabindex="0">
-                <table>
-                  <caption>{convolutionOn.prompt_tokens.toLocaleString('en-US')} input tokens, {inklingPrefill.protocol.output_tokens} output tokens. Median of three requests after one warmup. Set <code>ZINC_INKLING_PREFILL_BATCH=128</code> to test the larger batch.</caption>
-                  <thead><tr><th scope="col">ZINC change</th><th scope="col">DSpark</th><th scope="col">Prefill (tok/s)</th><th scope="col">Decode (tok/s)</th></tr></thead>
-                  <tbody>
-                    {inklingLongPrefill.map(({ change, dspark, prefill_batch, workload }) => <tr>
-                      <th scope="row">{change}{prefill_batch[0] === prefill_batch[1] && ` · batch ${prefill_batch[0]}`}</th>
-                      <td>{dspark ? 'On' : 'Off'}</td>
-                      <td>{workload.prefill_tps.map((value) => formatNumber(value, 2)).join(' → ')}</td>
-                      <td>{workload.decode_tps.map((value) => formatNumber(value, 2)).join(' → ')}</td>
-                    </tr>)}
-                  </tbody>
-                </table>
-              </div>
-            </details>
-            <nav class="resource-links" aria-label="Inkling ROCm follow-up">
-              <a href={inklingPrefillUrl}>All four prompts, build IDs and GGUF hashes</a>
-              <a href="/blog/2026-11-26-inkling-2-mini-amd-rx-9070-xt-radeon-ai-pro-r9700-benchmarks/#november-29-rx-9070-xt-follow-up">Earlier Inkling benchmarks</a>
-            </nav>
-          </section>}
-
           <div class="workload-picker">
             <div class="section-heading"><span class="step">02</span><h3>Choose a workload</h3></div>
             <div class="scenario-tabs" role="group" aria-label={`${platformLabel(target)} ${backendLabel(target)} workloads`}>
@@ -357,6 +329,34 @@ const jsonLd = {
               </section>
             );
           })}
+
+          {target.id === 'rdna-rx9070xt-rocm' && <section class="prefill-study" aria-labelledby="inkling-prefill-heading">
+            <h3 id="inkling-prefill-heading">Inkling 2 Mini ROCm follow-up</h3>
+            <p class="config-note"><time datetime={inklingPrefill.measured_on}>{formatDate(inklingPrefill.measured_on)}</time> · ZINC ROCm {inklingPrefill.rocm} on the RX 9070 XT, an earlier build than the results above</p>
+            <p>On a {convolutionOn.prompt_tokens.toLocaleString('en-US')}-token prompt, the parallel convolution reached <strong>{formatNumber(convolutionOff.prefill_tps[1], 2)} tok/s</strong> with DSpark off and <strong>{formatNumber(convolutionOn.prefill_tps[1], 2)} tok/s</strong> with DSpark on at a prefill batch of 128. We observed identical greedy responses in all {inklingPrefill.validation.convolution_response_pairs_identical} paired requests for the convolution change.</p>
+            {controllerOff && controllerOn && <p>With the default 64-token batch on the same prompt, batching the loop controller launches raised decode from {formatNumber(controllerOff.decode_tps[0], 2)} to <strong>{formatNumber(controllerOff.decode_tps[1], 2)} tok/s</strong> with DSpark off and from {formatNumber(controllerOn.decode_tps[0], 2)} to <strong>{formatNumber(controllerOn.decode_tps[1], 2)} tok/s</strong> with it on.</p>}
+            <details>
+              <summary>Prefill and decode before and after each change</summary>
+              <div class="table-scroll" role="region" aria-label="Inkling ROCm follow-up timings" tabindex="0">
+                <table>
+                  <caption>{convolutionOn.prompt_tokens.toLocaleString('en-US')} input tokens, {inklingPrefill.protocol.output_tokens} output tokens. Median of three requests after one warmup. Set <code>ZINC_INKLING_PREFILL_BATCH=128</code> to test the larger batch.</caption>
+                  <thead><tr><th scope="col">ZINC change</th><th scope="col">DSpark</th><th scope="col">Prefill (tok/s)</th><th scope="col">Decode (tok/s)</th></tr></thead>
+                  <tbody>
+                    {inklingLongPrefill.map(({ change, dspark, prefill_batch, workload }) => <tr>
+                      <th scope="row">{change}{prefill_batch[0] === prefill_batch[1] && ` · batch ${prefill_batch[0]}`}</th>
+                      <td>{dspark ? 'On' : 'Off'}</td>
+                      <td>{workload.prefill_tps.map((value) => formatNumber(value, 2)).join(' → ')}</td>
+                      <td>{workload.decode_tps.map((value) => formatNumber(value, 2)).join(' → ')}</td>
+                    </tr>)}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+            <nav class="resource-links" aria-label="Inkling ROCm follow-up">
+              <a href={inklingPrefillUrl}>All four prompts, build IDs and GGUF hashes</a>
+              <a href="/blog/2026-11-26-inkling-2-mini-amd-rx-9070-xt-radeon-ai-pro-r9700-benchmarks/#november-29-rx-9070-xt-follow-up">Earlier Inkling benchmarks</a>
+            </nav>
+          </section>}
         </section>
       );
     })}
@@ -414,7 +414,7 @@ const jsonLd = {
   .share-button { flex: 0 0 auto; padding: .5rem .75rem; border: 1px solid var(--color-border); border-radius: 5px; background: var(--color-bg); font-size: .75rem; }
   .notice, .row-note { margin: 1rem 0; padding: .7rem .85rem; border-left: 3px solid var(--color-accent); background: var(--color-bg-alt); font-size: .8rem; line-height: 1.65; }
   .configuration { margin-top: 1.25rem; border-top: 1px solid var(--color-border); border-bottom: 1px solid var(--color-border); }
-  .prefill-study { margin: 1.4rem 0; padding-bottom: 1.1rem; border-bottom: 1px solid var(--color-border); }
+  .prefill-study { margin: 2rem 0 1.4rem; padding-top: 1.1rem; border-top: 1px solid var(--color-border); }
   .prefill-study h3 { margin: 0 0 .2rem; font-size: 1rem; }
   .prefill-study p { margin: .45rem 0; font-size: .83rem; }
   .prefill-study .config-note, .prefill-study summary { font-size: .76rem; }

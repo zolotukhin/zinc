@@ -29,7 +29,8 @@ Metal preview, a browser chat.
   41 seconds and after it still decodes 139 tok/s, 255 with drafting.
 
 The first two are from the [benchmarks](#benchmarks), the last from
-[Long context](#long-context).
+[Long context](#long-context). On a 16 GB Radeon RX 9070 XT the same model decodes
+[229–276 tok/s with drafting](#on-a-16-gb-card-the-radeon-rx-9070-xt).
 
 ## Quick start
 
@@ -104,9 +105,9 @@ zinc --model-id inkling-2-mini-q4-0 --context 4096 \
 
 ### Latest results
 
-All results here are from one **Radeon AI PRO R9700 with ROCm**. Each model
-has a bar with drafting off and, where such a run was recorded, one with
-drafting on.
+These results are from one **Radeon AI PRO R9700 with ROCm**; those of the 16 GB
+RX 9070 XT [follow below](#on-a-16-gb-card-the-radeon-rx-9070-xt). Each model has a
+bar with drafting off and, where such a run was recorded, one with drafting on.
 
 <a href="https://zolotukhin.ai/zinc/benchmarks/#rdna-rocm">
   <picture>
@@ -182,6 +183,40 @@ tokens, then a 256-token reply):
 - The [benchmark dashboard](https://zolotukhin.ai/zinc/benchmarks/) has every
   GPU and workload, the slowest and fastest run behind each median, and the
   build and date of each result.
+
+### On a 16 GB card: the Radeon RX 9070 XT
+
+The same four prompts, measured the same way on 2026-12-27 with ZINC `main` at
+`356caa03`, Qwen4 at `cdac0404`, each model at the context in the table below:
+
+<a href="https://zolotukhin.ai/zinc/benchmarks/#rdna-rx9070xt-rocm">
+  <picture>
+    <source media="(max-width: 767px) and (prefers-color-scheme: dark)" srcset="assets/rocm-rx9070xt-benchmark-mobile-dark.svg">
+    <source media="(max-width: 767px)" srcset="assets/rocm-rx9070xt-benchmark-mobile.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/rocm-rx9070xt-benchmark-dark.svg">
+    <img src="assets/rocm-rx9070xt-benchmark.svg" alt="ZINC speed on a Radeon RX 9070 XT with ROCm, Quick chat prompt. Qwen4 35B-A3B processes the prompt at 1721.0 tok/s and generates 144.2 tok/s, 238.1 with drafting. Inkling 2 Mini, Muse Glimmer 1.5 30B and Qwen 3.8 27B follow." width="100%">
+  </picture>
+</a>
+
+Tokens per second for the Long coding draft workload:
+
+| Model                |   Context | Prefill | Decode, drafting off | Decode, drafting on |
+| -------------------- | --------: | ------: | -------------------: | ------------------: |
+| Qwen4 35B-A3B        | 1,048,576 |   1,431 |                137.3 |               276.2 |
+| Muse Glimmer 1.5 30B |   262,144 |   3,213 |                 45.0 |               138.2 |
+| Inkling 2 Mini Q4_0  |    24,576 |   1,249 |                 85.2 |                   – |
+| Qwen 3.8 27B         |    11,264 |     872 |                 31.5 |                   – |
+
+- **Qwen4 35B-A3B** is twice as large as the card. It keeps the experts used last
+  there and the rest in [system memory](docs/ROCM.md#qwen4-on-16-gb). Over the four
+  workloads it decodes at 229–276 tok/s with its block drafter and 135–144 without
+  drafts. Its whole context and the block drafter on this card came after 0.6.0,
+  which gives it 393,216 tokens and drafts with the MTP block.
+- **Muse Glimmer 1.5 30B** is as fast as on the R9700: 120–156 tok/s with
+  drafting and 45 without.
+- **Inkling 2 Mini and Qwen 3.8 27B** nearly fill the card, so they run without a
+  drafter.
+- Drafting changed no text here either.
 
 ### Long context
 
