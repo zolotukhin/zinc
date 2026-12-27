@@ -10,7 +10,7 @@ export function initBenchmarks() {
     .filter((list) => list.length);
   const panels = Array.from(root.querySelectorAll<HTMLElement>('[data-bench-target-panel]'));
   const status = root.querySelector<HTMLElement>('[data-share-status]');
-  let state = { target: tabs[0]?.dataset.benchTargetTab ?? '', workload: 'core', mtp: 'off' };
+  let state = { target: tabs[0]?.dataset.benchTargetTab ?? '', workload: 'core' };
 
   function render() {
     for (const list of tabLists) {
@@ -28,14 +28,8 @@ export function initBenchmarks() {
           String(button.dataset.benchScenario === state.workload),
         );
       }
-      for (const button of panel.querySelectorAll<HTMLButtonElement>('[data-mtp-mode]')) {
-        button.setAttribute('aria-pressed', String(button.dataset.mtpMode === state.mtp));
-      }
-      for (const mode of panel.querySelectorAll<HTMLElement>('[data-bench-mode-panel]')) {
-        mode.hidden = mode.dataset.benchModePanel !== state.mtp;
-        for (const scenario of mode.querySelectorAll<HTMLElement>('[data-bench-scenario-panel]')) {
-          scenario.hidden = scenario.dataset.benchScenarioPanel !== state.workload;
-        }
+      for (const scenario of panel.querySelectorAll<HTMLElement>('[data-bench-scenario-panel]')) {
+        scenario.hidden = scenario.dataset.benchScenarioPanel !== state.workload;
       }
     }
   }
@@ -51,7 +45,6 @@ export function initBenchmarks() {
       )
     )
       state.workload = panel.dataset.defaultScenario ?? 'core';
-    if (state.mtp !== 'on' || !panel.querySelector('[data-mtp-mode="on"]')) state.mtp = 'off';
   }
 
   function updateUrl(push = false) {
@@ -59,8 +52,8 @@ export function initBenchmarks() {
     url.hash = state.target;
     if (state.workload === 'core') url.searchParams.delete('workload');
     else url.searchParams.set('workload', state.workload);
-    if (state.mtp === 'off') url.searchParams.delete('mtp');
-    else url.searchParams.set('mtp', 'on');
+    // Links from when drafting had a switch; the page shows both runs now.
+    url.searchParams.delete('mtp');
     if (url.href !== location.href) history[push ? 'pushState' : 'replaceState'](null, '', url);
   }
 
@@ -69,7 +62,6 @@ export function initBenchmarks() {
     state = {
       target: url.hash.slice(1) || tabs[0]?.dataset.benchTargetTab || '',
       workload: url.searchParams.get('workload') ?? 'core',
-      mtp: url.searchParams.get('mtp') === 'on' ? 'on' : 'off',
     };
     normalize();
     render();
@@ -117,18 +109,13 @@ export function initBenchmarks() {
     for (const button of panel.querySelectorAll<HTMLButtonElement>('[data-bench-scenario]')) {
       button.addEventListener('click', () => select({ workload: button.dataset.benchScenario! }));
     }
-    for (const button of panel.querySelectorAll<HTMLButtonElement>('[data-mtp-mode]')) {
-      button.addEventListener('click', () => select({ mtp: button.dataset.mtpMode! }));
-    }
     panel.querySelector('[data-bench-share]')?.addEventListener('click', async (event) => {
       updateUrl();
       const button = event.currentTarget as HTMLButtonElement;
       try {
         await navigator.clipboard.writeText(location.href);
         button.textContent = 'Link copied';
-        if (status)
-          status.textContent =
-            'Link copied. It includes the platform, workload, and drafting setting.';
+        if (status) status.textContent = 'Link copied. It includes the platform and the workload.';
       } catch {
         if (status) status.textContent = 'Copy the URL from your address bar to share this view.';
       }

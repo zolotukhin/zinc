@@ -2,15 +2,15 @@
 import BaseLayout from '../../layouts/BaseLayout.astro';
 import Breadcrumbs from '../Breadcrumbs.astro';
 import CommitReference from './CommitReference.astro';
-import type { BenchmarkRecord, Phase } from '../../lib/benchmark-view';
+import type { BenchmarkRecord, DraftingPair, Phase } from '../../lib/benchmark-view';
 import { buildBreadcrumbList } from '../../lib/structured-data';
 import benchmarkData from '../../data/zinc-performance.json';
 import inklingPrefill from '../../data/inkling-rx9070xt-prefill.json';
 import {
-  aggregate, backendLabel, barWidth, draftingLabel, draftingMethod, formatDate, formatDuration, formatNumber,
-  hasDraftingRuns, isLegacyTarget, metric, phaseSeconds, phaseWork, platformLabel, protocolLabel,
-  recordedNotes, rowNotes, rowsFor, sampleCount, sampleRange, scenarioNames, scenarioOrder, scenarios, sourceUrl,
-  tokenSpan, zincNote,
+  backendLabel, barWidth, draftingMethod, formatDate, formatDuration, formatNumber, hasDraftingRuns,
+  isLegacyTarget, metric, pairAverages, pairNotes, pairsFor, phaseSeconds, phaseWork, platformLabel, protocolLabel,
+  recordedNotes, sampleCount, sampleRange, scenarioNames, scenarioOrder, scenarios, sourceUrl, speedup, tokenSpan,
+  zincNote,
 } from '../../lib/benchmark-view';
 
 interface Props { pagePath?: string; canonicalPath?: string; }
@@ -30,6 +30,14 @@ const measurementDates = targets.flatMap((target) => [target.generated_at, ...ta
 const latestMeasurement = measurementDates[0];
 const modifiedAt = [benchmarkData.generated_at, benchmarkData.correctness_review?.reviewed_at, benchmarkData.comparison_policy_review?.inkling_rocm_prefill?.reviewed_at].filter((value) => value && Number.isFinite(Date.parse(value))).sort((a, b) => Date.parse(b) - Date.parse(a))[0];
 const modelCount = new Set(targets.flatMap((target) => target.models.map((model) => model.id))).size;
+// The method in a card's badge, which names what the "On" bars were measured with.
+function draftedBy(pair: DraftingPair) {
+  const drafted = pair.runs.find((run) => run.mode === 'on')?.row.zinc;
+  if (!drafted) return 'Measured with drafting off';
+  const method = drafted.speculative_decoding.method === 'dflash' ? 'block drafter' : draftingMethod(drafted);
+  return `Drafts: ${method}`;
+}
+const factor = (value: number | null) => (value == null ? null : `${value.toFixed(2)}×`);
 const phases: { id: Phase; name: string; unit: string }[] = [
   { id: 'prefill_tps', name: 'Prefill', unit: 'prompt tokens' },
   { id: 'decode_tps', name: 'Decode', unit: 'output tokens' },
@@ -116,6 +124,7 @@ const jsonLd = {
       <summary>How to read these results</summary>
       <div class="guide-grid">
         <p><strong>Prefill</strong> is prompt processing; <strong>decode</strong> is output generation. Both use tokens per second (tok/s); higher is faster. Bars share one scale per phase and workload, for drafting off and on alike.</p>
+        <p><strong>Drafting</strong>, or speculative decoding, proposes the next tokens with a small extra model, and the main model checks several of them at once. A card shows the same requests with it off and on. It names the method: MTP, DSpark or a block drafter.</p>
         <p>Rates are medians of the recorded runs. <strong>Prefill + decode</strong> is the time those rates give for the row’s prompt and output. Request latency is listed in the row details and may include HTTP, startup, or model loading, depending on the recorded protocol.</p>
         <p>Each platform is one dated run on one machine, at the ZINC commit it names. Dates, commits and drivers differ between platforms. Prompt token counts differ between models, because each has its own tokenizer and chat template.</p>
         <p>Averages are means of the model medians. A row with a correctness review or flagged output shows its recorded rates and is left out of the averages. An output preview is a sanity check, not a quality evaluation.</p>
@@ -163,11 +172,10 @@ const jsonLd = {
       const zincSource = sourceUrl(provenance.harness?.commit ?? provenance.zinc?.commit, provenance.harness?.path ?? 'tools/performance_suite.mjs');
       const scenarioIds = scenarioOrder.filter((id) => target.models.some((model) => scenarios(model).some((scenario) => scenario.id === id)));
       const supportsDrafting = hasDraftingRuns(target);
-      const modes = supportsDrafting ? ['off', 'on'] as const : ['off'] as const;
       const backend = methodology.zinc_backend?.replace(/\bROCM\b/g, 'ROCm') ?? 'Not recorded';
       const modelSpecific = /model-specific/i.test(methodology.runner ?? '');
       const commandLine = /ZINC CLI/i.test(methodology.runner ?? '');
-      const promptSpan = tokenSpan(modes.flatMap((mode) => scenarioIds.flatMap((id) => rowsFor(target, id, mode))), 'prompt_tokens');
+      const promptSpan = tokenSpan(scenarioIds.flatMap((id) => pairsFor(target, id)).flatMap((pair) => pair.runs.map((run) => run.row)), 'prompt_tokens');
       return (
         <section id={target.id} class="target-panel" role="tabpanel" aria-labelledby={`tab-${target.id}`}
           tabindex="0" data-bench-target-panel={target.id} data-default-scenario={scenarioIds[0]}>
@@ -235,14 +243,6 @@ const jsonLd = {
             </nav>
           </section>}
 
-          {supportsDrafting && <div class="mtp-control">
-            <div><strong>Speculative decoding</strong><p>Switch between the recorded drafting modes. “On” lists the models with a recorded drafting run and names the method.</p></div>
-            <div class="segmented" role="group" aria-label="Speculative decoding mode">
-              <button type="button" data-mtp-mode="off" aria-pressed="true">Off</button>
-              <button type="button" data-mtp-mode="on" aria-pressed="false">On</button>
-            </div>
-          </div>}
-
           <div class="workload-picker">
             <div class="section-heading"><span class="step">02</span><h3>Choose a workload</h3></div>
             <div class="scenario-tabs" role="group" aria-label={`${platformLabel(target)} ${backendLabel(target)} workloads`}>
@@ -250,93 +250,113 @@ const jsonLd = {
             </div>
           </div>
 
-          {modes.map((mode) => <div class="mode-panel" data-bench-mode-panel={mode}>
-            {scenarioIds.map((scenarioId) => {
-              const rows = rowsFor(target, scenarioId, mode);
-              const summary = aggregate(rows);
-              // One scale for both drafting modes, so the switch shows the change.
-              const scaleRows = modes.flatMap((other) => rowsFor(target, scenarioId, other));
-              const phaseMax = (phase: Phase) => Math.max(0, ...scaleRows.map((row) => metric(row.zinc?.[phase]) ?? 0));
-              const promptTokens = tokenSpan(rows, 'prompt_tokens');
-              const outputTokens = tokenSpan(rows, 'generated_tokens');
-              return (
-                <section class="scenario-panel" data-bench-scenario-panel={scenarioId} aria-label={`${scenarioNames[scenarioId]}, drafting ${mode}`}>
-                  <header class="results-heading">
-                    <h3>{scenarioNames[scenarioId]}</h3>
-                    <p>Drafting {mode} · {summary.completed}/{summary.total} models in the averages</p>
-                  </header>
-                  <div class="summary-grid" aria-label="Workload summary">
-                    <div><span>Average prefill</span><strong data-summary="prefill">{summary.prefill == null ? '—' : <>{formatNumber(summary.prefill)} <small>tok/s</small></>}</strong><p>Mean of model medians</p></div>
-                    <div><span>Average decode</span><strong data-summary="decode">{summary.decode == null ? '—' : <>{formatNumber(summary.decode)} <small>tok/s</small></>}</strong><p>Mean of model medians</p></div>
-                    <div><span>Prompt → output</span><strong data-summary="tokens">{promptTokens && outputTokens ? <>{promptTokens} → {outputTokens} <small>tokens</small></> : '—'}</strong><p>Prompt size depends on the model’s tokenizer</p></div>
-                  </div>
-                  <div class="chart-caption"><p>Tokens per second · higher is faster</p><p>One bar scale per phase{supportsDrafting && ', drafting off and on'}</p></div>
-                  <div class="model-list">
-                    {rows.map((row) => {
-                      const spec = row.zinc?.speculative_decoding;
-                      const acceptance = spec?.enabled ? metric(spec.acceptance_pct) : null;
-                      const harness = row.provenance.harness;
-                      const source = row.provenance.zinc;
-                      const notes = rowNotes(row);
-                      const modelNotes = recordedNotes(row.model.notes);
-                      return (
-                        <article class="model-card" data-bench-model={row.model.id}>
-                          <div class:list={['model-chart', { 'has-notes': notes.length > 0 }]}>
-                            <header class="model-heading"><h4>{row.model.label}</h4><p><code>{row.model.quant}</code>{row.model.server_context_tokens && <> · {row.model.server_context_tokens.toLocaleString('en-US')}-token context</>} · {formatDate(row.measured_at)}{source?.commit !== provenance.zinc?.commit && <> · commit <CommitReference provenance={source} /></>}</p><span class="drafting-badge">{draftingLabel(row.zinc)}</span></header>
-                            {notes.length > 0 && (
-                              <div class="row-notes" data-row-notes>
-                                {notes.map((note) => <p class="row-note">{note.text}{note.href && <> <a href={note.href}>Correctness investigation</a></>}</p>)}
-                              </div>
-                            )}
-                            {phases.map((phase) => {
-                              const rate = metric(row.zinc?.[phase.id]);
-                              const work = phaseWork(row.zinc, phase.id);
-                              return <div class="phase" data-phase={phase.id}>
-                                <div class="phase-title"><h5>{phase.name}</h5><p><strong data-rate>{rate == null ? '—' : formatNumber(rate)}</strong> <small>tok/s</small></p></div>
-                                <div class="bar-track" aria-hidden="true"><i class="bar-fill" style={`width: ${barWidth(rate, phaseMax(phase.id))}%`}></i></div>
-                                <p class="phase-work">{work ? `${work.tokens} ${phase.unit} in ${formatDuration(work.seconds)}` : 'Timing not recorded'}</p>
-                              </div>;
-                            })}
-                            <div class="total-time"><span>Prefill + decode</span><strong data-total>{formatDuration(phaseSeconds(row.zinc))}</strong></div>
-                          </div>
-                          <details class="row-evidence">
-                            <summary>Prompt, timings &amp; source</summary>
-                            <div class="evidence-body">
-                              <div class="table-scroll" role="region" aria-label="Recorded timings" tabindex="0">
-                                <table><caption>{row.model.label} · {scenarioNames[scenarioId]} · {row.prompt_mode ?? 'Not recorded'} prompt</caption><thead><tr><th scope="col">Recorded metric</th><th scope="col">ZINC</th></tr></thead><tbody>
-                                  <tr><th scope="row">Prompt tokens</th><td>{formatNumber(row.zinc?.prompt_tokens, 0)}</td></tr>
-                                  <tr><th scope="row">Prefill tokens</th><td>{formatNumber(row.zinc?.prefill_tokens ?? row.zinc?.prompt_tokens, 0)}</td></tr>
-                                  <tr><th scope="row">Output tokens / requested cap</th><td>{formatNumber(row.zinc?.generated_tokens, 0)} / {row.max_tokens}</td></tr>
-                                  <tr><th scope="row">Measured runs</th><td>{sampleCount(row.zinc?.decode_tps) ?? 'Not recorded'}</td></tr>
-                                  <tr><th scope="row">Prefill, slowest–fastest run (tok/s)</th><td>{sampleRange(row.zinc?.prefill_tps)}</td></tr>
-                                  <tr><th scope="row">Decode, slowest–fastest run (tok/s)</th><td>{sampleRange(row.zinc?.decode_tps)}</td></tr>
-                                  {row.model.server_context_tokens && <tr><th scope="row">Context (tokens)</th><td>{row.model.server_context_tokens.toLocaleString('en-US')}</td></tr>}
-                                  {row.model.server_kv_cache && <tr><th scope="row">K/V cache</th><td>{row.model.server_kv_cache.zinc ?? 'Not recorded'}</td></tr>}
-                                  {row.zinc?.offloaded_layers != null && <tr><th scope="row">GPU layers</th><td>{row.zinc.offloaded_layers}</td></tr>}
-                                  <tr><th scope="row">Prefill time (ms)</th><td>{formatNumber(metric(row.zinc?.prefill_ms))}</td></tr>
-                                  {row.zinc?.prefill_timing_scope && <tr><th scope="row">Prefill timing includes</th><td>{prefillScopeLabel(row.zinc.prefill_timing_scope)}</td></tr>}
-                                  <tr><th scope="row">Decode time per token (ms)</th><td>{formatNumber(metric(row.zinc?.ms_per_token))}</td></tr>
-                                  <tr><th scope="row">Prefill + decode time (s, derived)</th><td>{formatNumber(phaseSeconds(row.zinc), 3)}</td></tr>
-                                  <tr><th scope="row">Request latency (ms)</th><td>{formatNumber(metric(row.zinc?.total_latency_ms), 0)}</td></tr>
-                                  {acceptance != null && <tr><th scope="row">{draftingMethod(row.zinc)} draft acceptance (%)</th><td>{formatNumber(acceptance)}</td></tr>}
-                                  <tr><th scope="row">Source commit</th><td><CommitReference provenance={source} /></td></tr>
-                                </tbody></table>
-                              </div>
-                              {modelNotes.length > 0 && <ul class="method-notes">{modelNotes.map((note) => <li>{note}</li>)}</ul>}
-                              {row.zinc?.unavailable_reason && <p class="config-note">{row.zinc.unavailable_reason}</p>}
-                              <h5>Recorded user prompt</h5><pre class="prompt" tabindex="0" role="region" aria-label="Recorded user prompt"><code>{row.prompt ?? 'Not recorded'}</code></pre>
-                              <p class="config-note">{row.prompt_mode === 'raw' ? 'The server received the recorded text as a raw completion prompt.' : 'Chat mode applies the model’s chat template and the harness system message.'} <a href={sourceUrl(harness?.commit ?? source?.commit, harness?.path ?? 'tools/performance_suite.mjs')}>{source?.commit ? 'Read the runner at this revision' : 'Read the current runner (historical revision not recorded)'}</a> for the request and timing policy.</p>
-                              <details class="preview"><summary>Captured ZINC output preview</summary><pre tabindex="0" role="region" aria-label="Captured ZINC output preview"><code>{row.zinc?.output_preview ?? 'Not recorded'}</code></pre></details>
+          {scenarioIds.map((scenarioId) => {
+            const pairs = pairsFor(target, scenarioId);
+            const runs = pairs.flatMap((pair) => pair.runs);
+            const summary = pairAverages(pairs);
+            const phaseMax = (phase: Phase) => Math.max(0, ...runs.map(({ row }) => metric(row.zinc?.[phase]) ?? 0));
+            const promptTokens = tokenSpan(runs.map((run) => run.row), 'prompt_tokens');
+            const outputTokens = tokenSpan(runs.map((run) => run.row), 'generated_tokens');
+            const compared = pairs.some((pair) => pair.runs.length > 1);
+            return (
+              <section class="scenario-panel" data-bench-scenario-panel={scenarioId} aria-label={scenarioNames[scenarioId]}>
+                <header class="results-heading">
+                  <h3>{scenarioNames[scenarioId]}{compared && ', drafting off and on'}</h3>
+                  <p>Averages over {summary.models} of {summary.total} models, {summary.both ? 'each measured off and on' : 'drafting off'}</p>
+                </header>
+                <div class="summary-grid" aria-label="Workload summary">
+                  {(['prefill', 'decode'] as const).map((phase) => (
+                    <div data-summary={phase}>
+                      <span>Average {phase}</span>
+                      <strong>
+                        {summary.off[phase] == null ? '—' : <span data-average="off">{formatNumber(summary.off[phase])}</span>}
+                        {summary.both && <><span class="arrow" aria-hidden="true"> → </span><span class="sr-only"> tokens per second with drafting off, </span><span class="on" data-average="on">{formatNumber(summary.on[phase])}</span></>}
+                        {summary.off[phase] != null && <small> tok/s{summary.both && <span class="sr-only"> with it on</span>}</small>}
+                      </strong>
+                      <p>{summary.both ? 'Mean of model medians, drafting off → on' : 'Mean of model medians'}</p>
+                    </div>
+                  ))}
+                  <div data-summary="tokens"><span>Prompt → output</span><strong>{promptTokens && outputTokens ? <>{promptTokens} → {outputTokens} <small>tokens</small></> : '—'}</strong><p>Prompt size depends on the model’s tokenizer</p></div>
+                </div>
+                <div class="chart-caption">
+                  <p>Tokens per second · higher is faster · one bar scale per phase</p>
+                  {compared && <ul class="legend" aria-label="Bar colors"><li><i class="off" aria-hidden="true"></i>Drafting off</li><li><i class="on" aria-hidden="true"></i>Drafting on</li></ul>}
+                </div>
+                <div class="model-list">
+                  {pairs.map((pair) => {
+                    const { model } = pair;
+                    const first = pair.runs[0].row;
+                    const source = first.provenance.zinc;
+                    const harness = first.provenance.harness;
+                    const both = pair.runs.length > 1;
+                    const notes = pairNotes(pair);
+                    const modelNotes = recordedNotes(model.notes);
+                    const modeName = { off: 'Off', on: 'On' };
+                    const any = (read: (run: BenchmarkRecord) => unknown) => pair.runs.some(({ row }) => read(row.zinc) != null);
+                    const cells = (read: (row: BenchmarkRecord) => unknown) => pair.runs.map(({ mode, row }) => <td data-run={mode}>{read(row)}</td>);
+                    return (
+                      <article class="model-card" data-bench-model={model.id}>
+                        <div class:list={['model-chart', { 'has-notes': notes.length > 0 }]}>
+                          <header class="model-heading"><h4>{model.label}</h4><p><code>{model.quant}</code>{model.server_context_tokens && <> · {model.server_context_tokens.toLocaleString('en-US')}-token context</>} · {formatDate(first.measured_at)}{source?.commit !== provenance.zinc?.commit && <> · commit <CommitReference provenance={source} /></>}</p><span class="drafting-badge">{draftedBy(pair)}</span></header>
+                          {notes.length > 0 && (
+                            <div class="row-notes" data-row-notes>
+                              {notes.map((note) => <p class="row-note">{note.text}{note.href && <> <a href={note.href}>Correctness investigation</a></>}</p>)}
                             </div>
-                          </details>
-                        </article>
-                      );
-                    })}
-                  </div>
-                </section>
-              );
-            })}
-          </div>)}
+                          )}
+                          {phases.map((phase) => (
+                            <div class="phase" data-phase={phase.id}>
+                              <div class="phase-title"><h5>{phase.name}</h5>{phase.id === 'decode_tps' && speedup(pair, phase.id) != null && <p><strong data-speedup>{factor(speedup(pair, phase.id))}</strong> <small>with drafting</small></p>}</div>
+                              {pair.runs.map(({ mode, row }) => {
+                                const rate = metric(row.zinc?.[phase.id]);
+                                const work = phaseWork(row.zinc, phase.id);
+                                return <div class="run" data-run={mode}>
+                                  <span class="run-name"><span class="sr-only">Drafting </span>{modeName[mode]}</span>
+                                  <div class="bar-track" aria-hidden="true"><i class:list={['bar-fill', mode]} style={`width: ${barWidth(rate, phaseMax(phase.id))}%`}></i></div>
+                                  <p class="run-rate"><strong data-rate>{rate == null ? '—' : formatNumber(rate)}</strong> <small>tok/s</small></p>
+                                  <p class="phase-work">{work ? `${work.tokens} ${phase.unit} in ${formatDuration(work.seconds)}` : 'Timing not recorded'}</p>
+                                </div>;
+                              })}
+                            </div>
+                          ))}
+                          <div class="total-time"><h5>Prefill + decode</h5>{pair.runs.map(({ mode, row }) => <p data-run={mode}>{both && <span>{modeName[mode]}</span>}<strong data-total>{formatDuration(phaseSeconds(row.zinc))}</strong></p>)}</div>
+                        </div>
+                        <details class="row-evidence">
+                          <summary>Prompt, timings &amp; source</summary>
+                          <div class="evidence-body">
+                            <div class="table-scroll" role="region" aria-label="Recorded timings" tabindex="0">
+                              <table><caption>{model.label} · {scenarioNames[scenarioId]} · {first.prompt_mode ?? 'Not recorded'} prompt</caption><thead><tr><th scope="col">Recorded metric</th>{pair.runs.map(({ mode }) => <th scope="col">Drafting {mode}</th>)}</tr></thead><tbody>
+                                <tr><th scope="row">Prompt tokens</th>{cells((row) => formatNumber(row.zinc?.prompt_tokens, 0))}</tr>
+                                <tr><th scope="row">Prefill tokens</th>{cells((row) => formatNumber(row.zinc?.prefill_tokens ?? row.zinc?.prompt_tokens, 0))}</tr>
+                                <tr><th scope="row">Output tokens / requested cap</th>{cells((row) => `${formatNumber(row.zinc?.generated_tokens, 0)} / ${row.max_tokens}`)}</tr>
+                                <tr><th scope="row">Measured runs</th>{cells((row) => sampleCount(row.zinc?.decode_tps) ?? 'Not recorded')}</tr>
+                                <tr><th scope="row">Prefill, slowest–fastest run (tok/s)</th>{cells((row) => sampleRange(row.zinc?.prefill_tps))}</tr>
+                                <tr><th scope="row">Decode, slowest–fastest run (tok/s)</th>{cells((row) => sampleRange(row.zinc?.decode_tps))}</tr>
+                                {model.server_context_tokens && <tr><th scope="row">Context (tokens)</th>{cells(() => model.server_context_tokens.toLocaleString('en-US'))}</tr>}
+                                {model.server_kv_cache && <tr><th scope="row">K/V cache</th>{cells(() => model.server_kv_cache.zinc ?? 'Not recorded')}</tr>}
+                                {any((zinc) => zinc?.offloaded_layers) && <tr><th scope="row">GPU layers</th>{cells((row) => row.zinc?.offloaded_layers ?? 'Not recorded')}</tr>}
+                                <tr><th scope="row">Prefill time (ms)</th>{cells((row) => formatNumber(metric(row.zinc?.prefill_ms)))}</tr>
+                                {any((zinc) => zinc?.prefill_timing_scope) && <tr><th scope="row">Prefill timing includes</th>{cells((row) => prefillScopeLabel(row.zinc?.prefill_timing_scope))}</tr>}
+                                <tr><th scope="row">Decode time per token (ms)</th>{cells((row) => formatNumber(metric(row.zinc?.ms_per_token)))}</tr>
+                                <tr><th scope="row">Prefill + decode time (s, derived)</th>{cells((row) => formatNumber(phaseSeconds(row.zinc), 3))}</tr>
+                                <tr><th scope="row">Request latency (ms)</th>{cells((row) => formatNumber(metric(row.zinc?.total_latency_ms), 0))}</tr>
+                                {any((zinc) => (zinc?.speculative_decoding?.enabled ? metric(zinc.speculative_decoding.acceptance_pct) : null)) && <tr><th scope="row">Draft acceptance (%)</th>{cells((row) => (row.zinc?.speculative_decoding?.enabled ? formatNumber(metric(row.zinc.speculative_decoding.acceptance_pct)) : '—'))}</tr>}
+                                <tr><th scope="row">Source commit</th>{cells((row) => <CommitReference provenance={row.provenance.zinc} />)}</tr>
+                              </tbody></table>
+                            </div>
+                            {modelNotes.length > 0 && <ul class="method-notes">{modelNotes.map((note) => <li>{note}</li>)}</ul>}
+                            {pair.runs.map(({ row }) => row.zinc?.unavailable_reason && <p class="config-note">{row.zinc.unavailable_reason}</p>)}
+                            <h5>Recorded user prompt</h5><pre class="prompt" tabindex="0" role="region" aria-label="Recorded user prompt"><code>{first.prompt ?? 'Not recorded'}</code></pre>
+                            <p class="config-note">{first.prompt_mode === 'raw' ? 'The server received the recorded text as a raw completion prompt.' : 'Chat mode applies the model’s chat template and the harness system message.'} <a href={sourceUrl(harness?.commit ?? source?.commit, harness?.path ?? 'tools/performance_suite.mjs')}>{source?.commit ? 'Read the runner at this revision' : 'Read the current runner (historical revision not recorded)'}</a> for the request and timing policy.</p>
+                            {pair.runs.map(({ mode, row }) => <details class="preview"><summary>Captured ZINC output preview, drafting {mode}</summary><pre tabindex="0" role="region" aria-label={`Captured ZINC output preview, drafting ${mode}`}><code>{row.zinc?.output_preview ?? 'Not recorded'}</code></pre></details>)}
+                          </div>
+                        </details>
+                      </article>
+                    );
+                  })}
+                </div>
+              </section>
+            );
+          })}
         </section>
       );
     })}
@@ -351,7 +371,7 @@ const jsonLd = {
 <style>
   :global(body:has([data-benchmarks])) { --color-accent: #b34700; }
   :global(main.container) { max-width: 1280px; }
-  .benchmarks { --zinc: #d05a08; --muted: var(--color-text-muted); font-variant-numeric: tabular-nums; }
+  .benchmarks { --zinc: #d05a08; --plain: #7a7a86; --muted: var(--color-text-muted); font-variant-numeric: tabular-nums; }
   .benchmarks [hidden] { display: none !important; }
   .benchmarks :global(a) { text-decoration: underline; text-underline-offset: .2em; }
   .hero { padding: 1.4rem 0 1.8rem; border-bottom: 1px solid var(--color-border); }
@@ -411,44 +431,51 @@ const jsonLd = {
   .config-note { margin: .8rem 0 0; max-width: 1000px; }
   .method-notes { padding-left: 1.2rem; margin: 1rem 0 0; }
   .method-notes li + li { margin-top: .35rem; }
-  .mtp-control { display: flex; align-items: center; gap: 1.5rem; padding: .9rem 1rem; margin-top: 1.2rem; border: 1px solid var(--color-border); border-radius: 7px; background: var(--color-bg-alt); }
-  .mtp-control strong { font-size: .83rem; }
-  .mtp-control p { margin: .2rem 0 0; font-size: .76rem; line-height: 1.65; color: var(--muted); }
-  .segmented { display: flex; flex: 0 0 auto; padding: .2rem; border: 1px solid var(--color-border); border-radius: 6px; background: var(--color-bg); }
-  .segmented button, .scenario-tabs button { padding: .5rem .85rem; font-size: .8rem; border: 1px solid transparent; border-radius: 4px; background: transparent; }
-  .segmented button[aria-pressed='true'], .scenario-tabs button[aria-pressed='true'] { color: var(--color-accent); background: color-mix(in srgb, var(--color-accent) 7%, var(--color-bg)); border-color: var(--color-accent); }
+  .scenario-tabs button { padding: .5rem .85rem; font-size: .8rem; border: 1px solid transparent; border-radius: 4px; }
+  .scenario-tabs button[aria-pressed='true'] { color: var(--color-accent); background: color-mix(in srgb, var(--color-accent) 7%, var(--color-bg)); border-color: var(--color-accent); }
   .workload-picker { margin-top: 1.8rem; }
   .scenario-tabs { display: flex; flex-wrap: wrap; gap: .35rem; }
-  .scenario-tabs button { background: var(--color-bg-alt); }
+  .scenario-tabs button:not([aria-pressed='true']) { background: var(--color-bg-alt); }
   .results-heading { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem 1rem; flex-wrap: wrap; margin: 1.8rem 0 .85rem; }
   .results-heading h3 { margin: 0; font-size: 1.05rem; }
   .results-heading p { margin: 0; color: var(--muted); font-size: .74rem; }
   .summary-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border-block: 1px solid var(--color-border); padding: .9rem 0; }
   .summary-grid > div { padding: .2rem 1.2rem; border-left: 1px solid var(--color-border); }
   .summary-grid > div:first-child { padding-left: 0; border: 0; }
-  .summary-grid span { color: var(--muted); font-size: .72rem; }
+  .summary-grid > div > span { color: var(--muted); font-size: .72rem; }
+  .summary-grid .arrow { color: var(--muted); font-weight: 400; }
   .summary-grid strong { overflow-wrap: anywhere; display: block; margin: .2rem 0; font-size: 1.4rem; line-height: 1.35; }
   .summary-grid strong small { font-weight: 400; font-size: .7rem; color: var(--muted); }
   .summary-grid p { font-size: .68rem; color: var(--muted); margin: 0; }
   .chart-caption { display: flex; justify-content: space-between; gap: .5rem; flex-wrap: wrap; margin: 1.1rem 0 .2rem; }
-  .chart-caption p { margin: 0; font-size: .72rem; color: var(--muted); }
+  .chart-caption p, .legend { margin: 0; font-size: .72rem; color: var(--muted); }
+  .legend { display: flex; gap: 1rem; padding: 0; list-style: none; }
+  .legend i { display: inline-block; width: .8rem; height: 7px; margin-right: .4rem; border-radius: 4px; }
   .model-card { padding: 1.15rem 0 .5rem; border-bottom: 1px solid var(--color-border); }
-  .model-chart { display: grid; grid-template-columns: minmax(0, 1.1fr) repeat(2, minmax(0, 1.2fr)) minmax(100px, .5fr); align-items: center; gap: 1.6rem; }
+  .model-chart { display: grid; grid-template-columns: minmax(0, 1.1fr) repeat(2, minmax(0, 1.2fr)) minmax(100px, .5fr); align-items: start; gap: 1.6rem; }
   .model-chart.has-notes { grid-template-columns: repeat(2, minmax(0, 1fr)) minmax(100px, .5fr); row-gap: .7rem; }
   .has-notes .model-heading, .row-notes { grid-column: 1 / -1; }
   .model-heading h4 { margin: 0 0 .25rem; font-size: .83rem; line-height: 1.55; }
   .model-heading p { margin: 0; font-size: .66rem; color: var(--muted); }
   .model-heading code { padding: 0; background: none; font-size: .65rem; }
-  .phase-title { display: flex; justify-content: space-between; align-items: baseline; gap: .5rem; margin-bottom: .4rem; }
-  .phase-title h5 { margin: 0; color: var(--muted); font-size: .7rem; font-weight: 500; }
+  .phase-title { display: flex; justify-content: space-between; align-items: center; gap: .5rem; height: 1.4rem; margin-bottom: .3rem; }
+  .phase-title h5, .total-time h5 { margin: 0; color: var(--muted); font-size: .7rem; font-weight: 500; }
   .phase-title p { margin: 0; font-size: .92rem; line-height: 1.4; }
-  .phase-title small { font-size: .66rem; color: var(--muted); }
-  .phase-work { margin: .35rem 0 0; font-size: .66rem; line-height: 1.5; color: var(--muted); }
+  .phase small { font-size: .66rem; color: var(--muted); }
+  .run { display: grid; grid-template-columns: 1.7rem minmax(0, 1fr) 6.3rem; align-items: center; column-gap: .5rem; }
+  .run + .run { margin-top: .5rem; }
+  .run-name { font-size: .7rem; color: var(--muted); }
+  .run-rate { margin: 0; text-align: right; font-size: .85rem; line-height: 1.4; }
+  .phase-work { grid-column: 2 / -1; margin: 0; font-size: .66rem; line-height: 1.5; color: var(--muted); }
   .bar-track { height: 7px; background: var(--color-bg-alt); border-radius: 4px; overflow: hidden; }
-  .bar-fill { display: block; height: 100%; border-radius: 4px; background: var(--zinc); }
+  .bar-fill { display: block; height: 100%; border-radius: 4px; }
+  .bar-fill.on, .legend .on { background: var(--zinc); }
+  .bar-fill.off, .legend .off { background: var(--plain); }
   .total-time { text-align: right; }
-  .total-time span { display: block; font-size: .66rem; color: var(--muted); margin-bottom: .35rem; }
-  .total-time strong { font-size: .92rem; }
+  .total-time h5 { height: 1.4rem; margin-bottom: .3rem; line-height: 1.4rem; }
+  .total-time p { margin: 0; font-size: .85rem; line-height: 1.4; }
+  .total-time p + p { margin-top: calc(.5rem + .66rem * 1.5); }
+  .total-time span { margin-right: .5rem; font-size: .7rem; color: var(--muted); }
   .drafting-badge { display: inline-block; margin-top: .35rem; font-size: .62rem; color: var(--color-accent); }
   .row-note { margin: 0; padding: .45rem .65rem; font-size: .78rem; }
   .row-note + .row-note { margin-top: .35rem; }
@@ -467,15 +494,16 @@ const jsonLd = {
   .share-status { min-height: 1.7em; font-size: .78rem; color: var(--muted); margin-top: 1rem; }
   @media (prefers-color-scheme: dark) {
     :global(body:has([data-benchmarks])) { --color-accent: #f18a4a; }
-    .benchmarks { --zinc: #f28a42; --muted: #a4a4b0; }
+    .benchmarks { --zinc: #f28a42; --plain: #8a8a96; --muted: #a4a4b0; }
     .bar-track { background: #292930; }
   }
   @media (max-width: 1100px) {
     .target-tabs { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .model-chart { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1.2fr); gap: 1rem; }
     .model-chart.has-notes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .total-time { grid-column: 1 / -1; display: flex; gap: .6rem; align-items: baseline; justify-content: end; }
-    .total-time span { margin: 0; }
+    .total-time { grid-column: 1 / -1; display: flex; gap: .3rem 1rem; align-items: baseline; justify-content: end; }
+    .total-time h5 { height: auto; margin: 0; }
+    .total-time p + p { margin: 0; }
   }
   @media (max-width: 760px) {
     .hero { padding-top: .7rem; } .intro { font-size: .93rem; }
@@ -489,15 +517,14 @@ const jsonLd = {
     .run-meta { font-size: .72rem; }
     .guide-grid { grid-template-columns: 1fr; }
     .config-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .mtp-control { align-items: start; flex-direction: column; gap: .7rem; }
     .scenario-tabs { display: grid; grid-template-columns: 1fr 1fr; }
     .scenario-tabs button { text-align: left; padding: .65rem; font-size: .75rem; }
     .results-heading p { font-size: .68rem; }
     .summary-grid > div { padding: .1rem .7rem; }
-    .summary-grid span { font-size: .65rem; } .summary-grid strong { font-size: 1.1rem; }
+    .summary-grid > div > span { font-size: .65rem; } .summary-grid strong { font-size: 1.1rem; }
     .summary-grid p { font-size: .61rem; line-height: 1.6; }
     .summary-grid strong small { display: block; }
-    .model-chart { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: .6rem 1.2rem; }
+    .model-chart, .model-chart.has-notes { grid-template-columns: minmax(0, 1fr); gap: .8rem; }
     .model-heading { grid-column: 1 / -1; }
     .model-heading h4 { font-size: .86rem; }
     .total-time { justify-content: start; }
