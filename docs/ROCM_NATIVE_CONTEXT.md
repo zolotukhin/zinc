@@ -508,6 +508,10 @@ Q8 bytes  = tokens × 11 layers × 2 × (2 × 256 / 32) × 36
 |           393,216 | 16.5 GiB | 4.64 GiB |
 |           524,288 |   22 GiB | 6.19 GiB |
 
+In builds after 0.6.0 the MTP block is not loaded where the block drafter drafts,
+which is the default. That leaves the 10 layers, and each figure above is 9%
+smaller.
+
 The managed id starts at the model's whole 1,048,576 tokens in builds after 0.6.0
 (393,216 in 0.5.1 and 0.6.0), of which the card holds the cache of the first 262,144.
 [Contexts past 262,144 tokens](#contexts-past-262144-tokens) has the
@@ -706,9 +710,9 @@ card, a 1,048,576-token server had space for 2,235 MiB of them, with 262,144 for
 all, and read an 863,706-token prompt as fast (104.8 and 105.4 s).
 
 - Each K and V buffer is one address range, with card memory behind its first
-  part. System memory goes behind the rest 16,384 tokens (198 MiB) at a time
+  part. System memory goes behind the rest 16,384 tokens (180 MiB) at a time
   when a conversation gets that long, and back to the system when a shorter one
-  follows. The whole window takes 9.3 GiB.
+  follows. The whole window takes 8.4 GiB.
 - The default is lowered to what the system memory available holds with 5 GiB to
   spare, or to 393,216 tokens on the card where that is more. An explicit `-c` is
   taken as given: loading fails with an explanation when the system part would leave
@@ -743,7 +747,8 @@ greedy reply of 128 tokens, the last one of 41:
 |     1,015,125 |      129.8 s |  7,819 tok/s |      265 tok/s |       121 tok/s |
 
 Both servers recalled all three codes planted in the longest prompt. With MTP the
-server held 27.8 GiB after loading and peaked at 31.4 GiB. At `-c 393216`, whose
+server held 27.8 GiB after loading and peaked at 31.4 GiB, the MTP block included;
+without it, as in builds after 0.6.0, the figures are 26.7 and 30.3 GiB. At `-c 393216`, whose
 cache is all on the card (28.6 and 31.5 GiB), the first four prompts read at
 10,387, 9,887, 9,722 and 9,339 tok/s and decoded at 261, 266, 245 and 252 tok/s:
 the longer window costs shorter prompts nothing to speak of, and a reply behind
@@ -754,7 +759,7 @@ the longer window costs shorter prompts nothing to speak of, and a reply behind
 With `--parallel 2` to `8` each slot used to get a fixed part of 262,144 tokens,
 32,768 of them with eight slots, however long or short the conversations were. Now
 each slot has addresses for a whole context, 262,144 tokens unless `-c` says
-otherwise, and gets memory for it in steps of 16,384 tokens (286 MiB) as its
+otherwise, and gets memory for it in steps of 16,384 tokens (260 MiB) as its
 conversation grows. All slots together have GPU memory for 262,144 tokens, as
 before. When a conversation needs a step and none is free, in this order:
 

@@ -606,6 +606,9 @@ file had made these cycles 0.7% slower.
 
 ## Two to six requests draft in one pass (built)
 
+This is how the MTP block drafts for several slots. Since then the [block
+drafter](#block-drafts-for-several-requests) does it where it is loaded.
+
 A pass of several slots used to hold one token a request. More rows cost
 little: a pass of two takes 7.4 ms and one of four 8.8, since both read the same
 weights except for the experts. So with two to four requests, `slotDraftCycle`
@@ -725,8 +728,9 @@ is the one without drafts:
 
 Eight essays of 600 tokens go from 236 to 231 tok/s, replies at temperature 0.7
 from 234 to 230 and at temperature 1 from 230 to 223: where one or two proposals
-hold, the MTP block's cheaper cycle wins. While the block drafter is loaded the MTP
-block's scratch is not allocated and prompts are not primed for it.
+hold, the MTP block's cheaper cycle wins. Where the block drafter drafts, the MTP
+block stays in its file: its weights and the K/V of its attention layer take 1.2 GiB
+of the card and, at 1,048,576 tokens, 0.8 GiB of system memory.
 
 Where the activations are taken matters. The drafter expects what a layer's mixer
 makes of the four residual streams, as SGLang gives it. With the streams' mean from
@@ -737,6 +741,57 @@ A variant of the drafter fine-tuned on long contexts
 ([incoai](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2)) has the same shapes
 and works too. It was about 1% slower at 30,000 and at 200,000 tokens of context,
 4% slower on the math problem and within 2% on the other short prompts.
+
+### Block drafts for several requests
+
+The slots share the drafter. Each has its own rings of keys and values (21 MB), and
+one group of launches proposes for all requests of a pass. Those launches take eight
+rows, the last token of a text and seven masks, two texts of four rows or four of two:
+
+| Requests | Proposals for each | Draft, ms |
+| -------- | ------------------ | --------- |
+| 1        | 7                  | 0.73      |
+| 2        | 7                  | 1.00      |
+| 3        | 3                  | 0.98      |
+| 4 or 5   | 3                  | 1.00      |
+| 6        | 1                  | 0.73      |
+
+A draft holds four texts of four or two rows at most, so five and six requests take
+turns. Seven proposals for each of four requests would take 1.6 ms for rows that
+rarely fit into the pass: with them, four requests decoded a mix of tasks at 443
+tok/s instead of 460.
+
+A pass still has eight rows at most, one of them for each request's last token. The
+proposals of all requests compete for the rest: the one most likely to be right,
+given all before it, is taken first, until one more row would cost more time than
+the tokens it is expected to bring (`PassCount.choose` in `qwen4_draft_count.zig`,
+which learns the times of drafts and passes as they run). A request whose reply
+copies its prompt verifies the copy instead and needs no proposals.
+
+Cycles on the R9700, eight greedy or sampled 400-token replies on an 8-slot server,
+the draft included:
+
+| Requests | Tokens, MTP block | Cycle, ms | Tokens, block drafts | Cycle, ms |
+| -------- | ----------------- | --------- | -------------------- | --------- |
+| 2        | 3.30              | 9.45      | 3.75                 | 11.04     |
+| 3        | 4.87              | 12.05     | 5.30                 | 12.82     |
+| 4        | 6.55              | 13.73     | 6.66                 | 13.89     |
+| 5        | 6.89              | 13.90     | 7.22                 | 14.37     |
+| 6        | 7.33              | 13.96     | 7.56                 | 14.23     |
+
+A mix of coding, math, writing and chat tasks at temperature 0.7, 15,275 tokens at
+each level, tokens per second for all requests together:
+
+| Requests at once | MTP block | Block drafts | Change |
+| ---------------- | --------- | ------------ | ------ |
+| 1                | 279.7     | 305.6        | +9%    |
+| 2                | 347.3     | 390.1        | +12%   |
+| 4                | 450.7     | 460.0        | +2%    |
+| 8                | 486.6     | 484.8        | 0%     |
+
+All replies were the same, here and in the runs above, with one to eight requests.
+With four and more requests the pass is full either way, and only more than eight
+rows would bring more.
 
 ## Other resident shapes (not built)
 

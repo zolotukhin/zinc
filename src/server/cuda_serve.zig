@@ -463,7 +463,7 @@ pub const ServeEngine = struct {
             log.warn("Draft setup failed ({s}); ordinary decode remains available", .{@errorName(err)});
             return .{ .unavailable_reason = "Draft preparation failed; ordinary decoding remains available." };
         };
-        if (!prepared) return .{ .unavailable_reason = "Draft preparation did not produce a usable context." };
+        if (!prepared) return .{ .unavailable_reason = model.mtpUnavailableReason() orelse "Draft preparation did not produce a usable context." };
         return .{ .supports_mtp = true, .default_enabled = default_enabled, .unavailable_reason = "" };
     }
 
@@ -1081,8 +1081,8 @@ pub const ServeEngine = struct {
     }
 
     /// One cycle for the requests in `active`, all that decode: a token for
-    /// each, and a second one for each whose draft proves right. The worker
-    /// looks for new requests between cycles.
+    /// each, and more for each whose drafts prove right. The worker looks for
+    /// new requests between cycles.
     /// @returns False when none of them can draft: they take ordinary passes.
     fn draftSlots(self: *ServeEngine, active: []const u32, timer_opt: *?host_io.Timer) bool {
         const Qwen4 = forwardcuda.ForwardCuda;
@@ -1101,13 +1101,15 @@ pub const ServeEngine = struct {
             const req = &self.sched.slots[slot].?;
             const output = req.generated_tokens.items;
             const wants = if (self.slot_mtp[slot]) |mtp| mtp.enabled else false;
-            // A draft is of use when the reply has room for two more tokens.
-            r.* = .{ .slot = slot, .prompt_len = @intCast(req.prompt_tokens.len), .output = output, .draft = wants and output.len + 2 <= self.mtpLimits(q, slot).outputTokens() };
+            // Beside the next token, a draft is of use for every further one
+            // that the reply has room for.
+            const room = self.mtpLimits(q, slot).outputTokens() -| output.len -| 1;
+            r.* = .{ .slot = slot, .prompt_len = @intCast(req.prompt_tokens.len), .output = output, .drafts = if (wants) @intCast(room) else 0 };
         }
         if (!q.slotDraftOk(requests[0..n])) return false;
         const t0 = if (timer_opt.*) |*tm| tm.read() else 0;
         var decoded: [Qwen4.slot_draft_requests]Qwen4.SlotDraftTokens = undefined;
-        q.slotDraftCycle(requests[0..n], decoded[0..n]) catch |err| {
+        q.slotDraftCycle(requests[0..n], self.eos, decoded[0..n]) catch |err| {
             log.err("MTP decoding failed for {d} active request(s): {s}", .{ n, @errorName(err) });
             for (slots) |slot| {
                 if (self.slot_mtp[slot]) |*mtp| if (mtp.enabled) {
@@ -1121,11 +1123,11 @@ pub const ServeEngine = struct {
         var rows: [Qwen4.slot_draft_requests][]const u32 = undefined;
         for (slots, decoded[0..n], rows[0..n]) |slot, *d, *row| {
             row.* = d.tokens[0..d.n];
-            if (!d.drafted) continue;
+            if (d.drafted == 0) continue;
             const mtp = &self.slot_mtp[slot].?;
             mtp.used = true;
             mtp.cycles += 1;
-            mtp.drafted += 1;
+            mtp.drafted += d.drafted;
             mtp.accepted += d.n - 1;
         }
         self.publishRows(slots, live[0..n], rows[0..n], if (timer_opt.*) |*tm| tm.read() - t0 else null);

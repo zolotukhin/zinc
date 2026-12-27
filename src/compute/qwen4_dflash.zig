@@ -8,6 +8,10 @@
 //! A last step on the host picks each token by how well it follows the one
 //! before (two tables of a row per token) and says how sure it is.
 //!
+//! Every request slot has a text of its own, with its keys and values, and a
+//! draft takes several texts in the same launches. No position sees those after
+//! it, so a draft for many texts can stop after three proposals each, or one.
+//!
 //! The target checks every proposal (ForwardCuda.q4MtpVerify), so a drafter
 //! changes how fast the tokens come, not which. Its matrices therefore run as
 //! a 4-bit copy of the file's 8-bit ones, made on the GPU as it loads.
@@ -15,6 +19,7 @@
 const std = @import("std");
 const host_io = @import("host_io");
 const gguf = @import("../model/gguf.zig");
+const drafter_file = @import("../model/qwen4_drafter_file.zig");
 const buffer = @import("../cuda/buffer.zig");
 const command = @import("../cuda/command.zig");
 const pipeline = @import("../cuda/pipeline.zig");
@@ -24,25 +29,25 @@ const Buffer = buffer.CudaBuffer;
 const none = Buffer{ .handle = null, .size = 0 };
 const f4 = @sizeOf(f32);
 
-const n_layers = 5;
-const width = 2048;
-const d_ff = 6144;
-const d_head = 128;
-const d_kv = 2 * d_head;
+const n_layers = drafter_file.n_layers;
+const width = drafter_file.width;
+const d_ff = drafter_file.d_ff;
+const d_head = drafter_file.d_head;
+const d_kv = drafter_file.d_kv;
 const d_dyn = 512;
-const rank = 256;
-const block_rows = 8;
+const rank = drafter_file.rank;
+const row_bytes = drafter_file.row_bytes;
+const block_rows = drafter_file.block_rows;
+pub const tensorBytes = drafter_file.tensorBytes;
 /// Tokens a draft proposes at most.
 pub const max_drafts = block_rows - 1;
 /// Candidates for each token, best first, from the target's head.
-const candidates = 16;
+const candidates = drafter_file.candidates;
 /// 2,048 columns of a row in 4 bits (qwen4_dflash.cu).
 const record_bytes = 1152;
-/// The recurrent layers of the target whose inputs the drafter reads.
-const tap_layers = [n_layers]u32{ 20, 24, 28, 32, 36 };
-/// The token that stands for one to propose.
-const mask_token = 248077;
-const rope_base = 1e7;
+const tap_layers = drafter_file.tap_layers;
+const mask_token = drafter_file.mask_token;
+const rope_base = drafter_file.rope_base;
 /// Positions before its own that a draft attends to at most.
 const window = 2032;
 /// Positions whose keys and values are kept.
@@ -58,6 +63,11 @@ pub const draft_vocab = 98_304;
 const prompt_rows = 2048;
 /// A position whose token the drafter was not told: no vocabulary has it.
 const no_token = std.math.maxInt(u32);
+/// Texts of a draft at most, one of each request slot (qwen4_dflash.cu).
+pub const max_texts = 8;
+const no_slot = std.math.maxInt(u32);
+/// Rows that a launch of dflash_context takes from anywhere.
+const context_rows = 32;
 
 const Kernel = enum {
     dflash_quantize,
@@ -74,10 +84,12 @@ const Kernel = enum {
 const kernel_names = @typeInfo(Kernel).@"enum".field_names;
 
 // These must byte-match qwen4_dflash.cu.
-const ProjectPush = extern struct { rows: u32 };
-const AttentionPush = extern struct { position: u32, start: u32, capacity: u32 = ring };
+const TextPush = extern struct { length: u32 };
+const ProjectPush = extern struct { rows: u32, skip: u32 = 0, length: u32 };
+const Place = extern struct { position: u32 = 0, start: u32 = 0, slot: u32 = 0 };
+const AttentionPush = extern struct { capacity: u32 = ring, length: u32, text: [max_texts]Place = @splat(.{}) };
 const MixPush = extern struct { tokens: u32, first: u32, parts: u32, stride: u32 };
-const ContextPush = extern struct { tokens: u32, position: u32, capacity: u32 = ring };
+const ContextPush = extern struct { tokens: u32, run: u32 = 0, capacity: u32 = ring, row: [context_rows]Row = @splat(.{}) };
 const TopPush = extern struct { n: u32, rows: u32 };
 
 const Layer = struct {
@@ -122,9 +134,48 @@ const Work = struct {
 
 /// A candidate row of the head and its logit.
 const Candidate = extern struct { id: u32, logit: f32 };
-const Result = extern struct {
-    hidden: [block_rows][rank]f32,
-    top: [max_drafts][candidates]Candidate,
+/// What a draft sends back for each text of eight rows: first all texts' Hidden, then their Top.
+const Hidden = [block_rows][rank]f32;
+const Top = [max_drafts][candidates]Candidate;
+const result_bytes = @sizeOf(Hidden) + @sizeOf(Top);
+
+/// A token of a request slot's text.
+pub const Row = extern struct { slot: u32 = no_slot, position: u32 = 0 };
+
+/// How a draft lies in the launches' rows. Each text has one for the token that
+/// it starts from and one for each to propose after that; sets of eight rows,
+/// of one text or several, run together (qwen4_dflash.cu).
+const Shape = struct {
+    texts: u32 = 0,
+    /// Rows of a text: 8, 4 or 2.
+    length: u32 = block_rows,
+
+    fn sets(self: Shape) u32 {
+        return divCeil(self.texts * self.length, block_rows);
+    }
+
+    fn proposals(self: Shape) u32 {
+        return self.texts * (self.length - 1);
+    }
+};
+
+/// Where a draft starts: the last token of a slot's text.
+pub const Seed = struct { slot: u32, position: u32, token: u32 };
+
+/// What the drafter has of a request slot's text.
+const Text = struct {
+    /// The token at each position that it was shown or told of.
+    tokens: []u32 = &.{},
+    /// Positions [first, next) have keys and values. The activations of the
+    /// `waiting` ones after them are in `taps`.
+    first: u32 = 0,
+    next: u32 = 0,
+    waiting: u32 = 0,
+
+    /// The position after the last whose activations are here.
+    fn end(self: *const Text) u32 {
+        return self.next + self.waiting;
+    }
 };
 
 /// The target's side of a draft: its token table and its head.
@@ -151,41 +202,43 @@ pub const Drafter = struct {
     context_k_norm: Buffer = none,
     selector: Buffer = none,
     out_norm: Buffer = none,
-    /// Views into buffers of `work` that several launches share.
+    /// Views into buffers of `work` that several launches share. The head's
+    /// input is `rows`: those of a text's proposals after the text's before.
     after: Buffer = none,
     rows: Buffer = none,
-    hidden: Buffer = none,
-    top: Buffer = none,
+    /// Where dflash_top writes with a draft of one set, two, and so on.
+    top: [max_texts]Buffer = @splat(none),
     keys: Buffer = none,
     values: Buffer = none,
     turns: Buffer = none,
     /// [n_layers][tap_rows][width]: activations of the target.
     taps: Buffer = none,
-    /// The rows of `taps` that the verify in flight writes, if one does.
+    /// Whose activations the first `tapped` rows of `taps` are, and those of
+    /// the `opened` ones after them, which the pass in flight writes.
+    tap_of: [tap_rows]Row = @splat(.{}),
+    tapped: u32 = 0,
+    opened: u32 = 0,
     open: [n_layers]Buffer = @splat(none),
-    is_open: bool = false,
     /// [prompt_rows][width]: activations of the five layers in one.
     mixed: Buffer = none,
-    /// While a prompt's chunk runs: its first token that a draft can see, and
-    /// how many from there on.
-    chunk: ?struct { from: u32, n: u32 } = null,
+    /// While a prompt's chunk runs: its slot, its first token that a draft can
+    /// see and how many from there on.
+    chunk: ?struct { slot: u32, from: u32, n: u32 } = null,
     work: Work = .{},
-    host: []Result = &.{},
+    /// The last draft, and its results.
+    shape: Shape = .{},
+    host: []f32 = &.{},
     /// The tokens a draft starts from: the last one, then masks.
     host_ids: []u32 = &.{},
     /// Which token follows which: a row a token of `rank` 8-bit values in blocks.
     predecessor: []u8 = &.{},
     successor: []u8 = &.{},
-    /// The token at each position that the drafter was shown or told of.
-    text: []u32 = &.{},
-    /// Positions [first, next) have keys and values. Of those after them,
-    /// `prepared` ones are in `mixed`, then `waiting` ones in `taps`.
-    first: u32 = 0,
-    next: u32 = 0,
-    prepared: u32 = 0,
-    waiting: u32 = 0,
+    /// One of each request slot.
+    texts: []Text = &.{},
 
-    pub fn init(allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx, path: []const u8, vocab: u32, max_ctx: u32) !Drafter {
+    /// The drafter in the file at `path`, for `slots` texts of up to `max_ctx` tokens.
+    pub fn init(allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx, path: []const u8, vocab: u32, max_ctx: u32, slots: u32) !Drafter {
+        if (slots == 0 or slots > max_texts) return error.TooManyDraftTexts;
         const file = try std.Io.Dir.cwd().openFile(host_io.io, path, .{});
         defer file.close(host_io.io);
         const stat = try file.stat(host_io.io);
@@ -193,7 +246,7 @@ pub const Drafter = struct {
         defer std.posix.munmap(mapped);
         var g = try gguf.parse(mapped, allocator);
         defer g.deinit();
-        try check(&g);
+        try drafter_file.check(&g);
 
         var self: Drafter = .{ .allocator = allocator, .ctx = ctx, .vocab = vocab };
         errdefer self.deinit();
@@ -202,14 +255,18 @@ pub const Drafter = struct {
         try self.loadWeights(&g, mapped);
         self.predecessor = try allocator.dupe(u8, try tensorBytes(&g, mapped, "selector_predecessor.weight", .q8_0, &.{ rank, vocab }));
         self.successor = try allocator.dupe(u8, try tensorBytes(&g, mapped, "selector_successor.weight", .q8_0, &.{ rank, vocab }));
-        self.text = try allocator.alloc(u32, @as(usize, max_ctx) + tap_rows);
-        @memset(self.text, no_token);
+        self.texts = try allocator.alloc(Text, slots);
+        @memset(self.texts, .{});
+        for (self.texts) |*t| {
+            t.tokens = try allocator.alloc(u32, @as(usize, max_ctx) + tap_rows);
+            @memset(t.tokens, no_token);
+        }
         try self.createBuffers(max_ctx);
         return self;
     }
 
     pub fn deinit(self: *Drafter) void {
-        self.close();
+        self.dropTaps();
         for (&self.layers) |*l| {
             for (&l.attn_conv) |*b| buffer.freeBuffer(b);
             for (&l.ffn_conv) |*b| buffer.freeBuffer(b);
@@ -220,6 +277,7 @@ pub const Drafter = struct {
             if (@FieldType(Drafter, field) == Buffer and !std.mem.eql(u8, field, "records") and !std.mem.eql(u8, field, "vectors"))
                 buffer.freeBuffer(&@field(self, field));
         inline for (@typeInfo(Work).@"struct".field_names) |field| buffer.freeBuffer(&@field(self.work, field));
+        for (&self.top) |*b| buffer.freeBuffer(b);
         buffer.freeBuffer(&self.records);
         buffer.freeBuffer(&self.vectors);
         for (&self.pipes) |*p| pipeline.freePipeline(p);
@@ -227,37 +285,17 @@ pub const Drafter = struct {
         if (self.host_ids.len != 0) buffer.freeHost(self.host_ids);
         self.allocator.free(self.predecessor);
         self.allocator.free(self.successor);
-        self.allocator.free(self.text);
+        for (self.texts) |*t| self.allocator.free(t.tokens);
+        self.allocator.free(self.texts);
         self.* = undefined;
     }
 
-    /// Device memory it holds (native_memory_estimate.qwen4_drafter_bytes).
+    /// Device memory it holds (native_memory_estimate.qwen4DrafterBytes).
     pub fn deviceBytes(self: *const Drafter) usize {
         var total: usize = 0;
         for ([_]*const Buffer{ &self.records, &self.vectors, &self.keys, &self.values, &self.taps, &self.mixed, &self.turns }) |b| total += b.size;
         inline for (@typeInfo(Work).@"struct".field_names) |field| total += @field(self.work, field).size;
         return total;
-    }
-
-    /// Whether the GGUF is the drafter that the kernels are written for.
-    fn check(g: *const gguf.GGUFFile) !void {
-        const numbers = .{
-            .{ "dflash.block_count", n_layers },                .{ "dflash.block_size", block_rows },
-            .{ "dflash.embedding_length", width },              .{ "dflash.feed_forward_length", d_ff },
-            .{ "dflash.attention.head_count", width / d_head }, .{ "dflash.attention.head_count_kv", d_kv / d_head },
-            .{ "dflash.attention.key_length", d_head },         .{ "dflash.attention.value_length", d_head },
-            .{ "dflash.rope.dimension_count", d_head },         .{ "dflash.conv_kernel_size", 2 },
-            .{ "dflash.conv_group_size", 16 },                  .{ "dflash.selector_rank", rank },
-            .{ "dflash.selector_top_k", candidates },           .{ "dflash.attention.sliding_window", 2048 },
-            .{ "tokenizer.ggml.mask_token_id", mask_token },
-        };
-        if (!std.mem.eql(u8, g.getString("general.architecture") orelse "", "dflash")) return error.UnsupportedDrafter;
-        inline for (numbers) |n| if ((g.getU32(n[0]) orelse 0) != n[1]) return error.UnsupportedDrafter;
-        if ((g.getF32("dflash.rope.freq_base") orelse 0) != rope_base or (g.getF32("dflash.logit_scale") orelse 0) != 1 or
-            !(g.getBool("dflash.attention.causal") orelse false)) return error.UnsupportedDrafter;
-        const layers = g.metadata.get("dflash.target_layers") orelse return error.UnsupportedDrafter;
-        if (layers != .array or layers.array.len != n_layers) return error.UnsupportedDrafter;
-        for (layers.array, tap_layers) |entry, id| if (entry.asU32() != id) return error.UnsupportedDrafter;
     }
 
     /// Copy the vectors, and the matrices in 4 bits.
@@ -339,12 +377,14 @@ pub const Drafter = struct {
 
     fn createBuffers(self: *Drafter, max_ctx: u32) !void {
         const ctx = self.ctx;
+        const texts = self.texts.len;
+        // A layer's launches find a slot's part n_layers rings further on for each slot before it.
         const ring_bytes = ring * d_kv * @sizeOf(f16);
-        self.keys = try buffer.createBuffer(ctx, n_layers * ring_bytes);
-        self.values = try buffer.createBuffer(ctx, n_layers * ring_bytes);
+        self.keys = try buffer.createBuffer(ctx, texts * n_layers * ring_bytes);
+        self.values = try buffer.createBuffer(ctx, texts * n_layers * ring_bytes);
         for (&self.layers, 0..) |*l, i| {
-            l.keys = try buffer.aliasBuffer(&self.keys, i * ring_bytes, ring_bytes);
-            l.values = try buffer.aliasBuffer(&self.values, i * ring_bytes, ring_bytes);
+            l.keys = try buffer.aliasBuffer(&self.keys, i * ring_bytes, self.keys.size - i * ring_bytes);
+            l.values = try buffer.aliasBuffer(&self.values, i * ring_bytes, self.values.size - i * ring_bytes);
         }
         self.taps = try buffer.createBuffer(ctx, n_layers * tap_rows * width * f4);
         self.mixed = try buffer.createBuffer(ctx, prompt_rows * width * f4);
@@ -363,17 +403,15 @@ pub const Drafter = struct {
             .act_bias = d_ff / 32 * row,
             .best = bestOf(self.vocab) * row,
             .best_row = bestOf(self.vocab) * row,
-            .result = @sizeOf(Result),
+            .result = result_bytes,
         };
         inline for (@typeInfo(Work).@"struct".field_names) |field|
-            @field(self.work, field) = try buffer.createBuffer(ctx, @field(sizes, field));
+            @field(self.work, field) = try buffer.createBuffer(ctx, texts * @field(sizes, field));
         self.after = try buffer.aliasBuffer(&self.work.dyn, d_dyn / 2 * f4, self.work.dyn.size - d_dyn / 2 * f4);
-        self.rows = try buffer.aliasBuffer(&self.work.x, width * f4, max_drafts * width * f4);
-        self.hidden = try buffer.aliasBuffer(&self.work.result, @offsetOf(Result, "hidden"), @sizeOf(@FieldType(Result, "hidden")));
-        self.top = try buffer.aliasBuffer(&self.work.result, @offsetOf(Result, "top"), @sizeOf(@FieldType(Result, "top")));
-        self.host = try buffer.allocHost(Result, 1);
-        self.host_ids = try buffer.allocHost(u32, block_rows);
-        @memset(self.host_ids, mask_token);
+        self.rows = try buffer.aliasBuffer(&self.work.x, 0, texts * max_drafts * width * f4);
+        for (self.top[0..texts], 1..) |*top, n| top.* = try buffer.aliasBuffer(&self.work.result, n * @sizeOf(Hidden), n * @sizeOf(Top));
+        self.host = try buffer.allocHost(f32, texts * result_bytes / f4);
+        self.host_ids = try buffer.allocHost(u32, texts * block_rows);
 
         // A position that no query sees still takes part, times 0: no NaN there.
         const zeros = try self.allocator.alloc(u8, self.keys.size);
@@ -391,176 +429,271 @@ pub const Drafter = struct {
         return &self.pipes[@backingInt(kernel)];
     }
 
-    fn launch(self: *const Drafter, cmd: *command.CudaCommand, kernel: Kernel, grid: [2]u32, args: []const *const Buffer, push: anytype) void {
+    fn launch(self: *const Drafter, cmd: *command.CudaCommand, kernel: Kernel, grid: [3]u32, args: []const *const Buffer, push: anytype) void {
         const block: u32 = switch (kernel) {
             .dflash_attention => 512,
             .dflash_top => 1024,
             else => 256,
         };
         const p = push;
-        cmd.dispatch(self.pipe(kernel), .{ grid[0], grid[1], 1 }, .{ block, 1, 1 }, args, if (@sizeOf(@TypeOf(p)) == 0) null else &p, @sizeOf(@TypeOf(p)), 0);
+        cmd.dispatch(self.pipe(kernel), grid, .{ block, 1, 1 }, args, if (@sizeOf(@TypeOf(p)) == 0) null else &p, @sizeOf(@TypeOf(p)), 0);
     }
 
     // ---- The target's activations -----------------------------------------
 
-    /// A prompt of `tokens` starts, or its end: what the drafter has of the
-    /// text before holds as far as the prompt repeats it.
-    pub fn startText(self: *Drafter, tokens: []const u32) void {
-        const n = @min(tokens.len, self.text.len);
-        const same = std.mem.indexOfDiff(u32, self.text[0..n], tokens[0..n]) orelse n;
-        self.rewind(@min(self.end(), @as(u32, @intCast(same))));
-        @memcpy(self.text[same..n], tokens[same..n]);
+    /// A prompt of `tokens` starts in `slot`, or its end: what the drafter has
+    /// of the text before holds as far as the prompt repeats it.
+    pub fn startText(self: *Drafter, slot: u32, tokens: []const u32) void {
+        const t = &self.texts[slot];
+        const n = @min(tokens.len, t.tokens.len);
+        const same = std.mem.indexOfDiff(u32, t.tokens[0..n], tokens[0..n]) orelse n;
+        self.rewind(slot, @min(t.end(), @as(u32, @intCast(same))));
+        @memcpy(t.tokens[same..n], tokens[same..n]);
     }
 
-    /// The position after the last whose activations the drafter has.
-    fn end(self: *const Drafter) u32 {
-        return self.next + self.prepared + self.waiting;
-    }
-
-    /// The target runs `n` tokens at `pos` after what `cmd` holds: where the
-    /// drafter's layers of it leave their input (tap), behind those that wait.
-    /// What the drafter had from `pos` on no longer holds; after a gap it
-    /// starts over.
-    pub fn openTaps(self: *Drafter, cmd: *command.CudaCommand, pos: u32, n: u32) !void {
-        self.close();
+    /// The target runs these tokens after what `cmd` holds: where the drafter's
+    /// layers of it leave their input (tap), a row a token. A slot's tokens are
+    /// neighbours at consecutive positions; what the drafter had of its text
+    /// from the first on no longer holds, and after a gap that text starts over.
+    pub fn openTaps(self: *Drafter, cmd: *command.CudaCommand, rows: []const Row) !void {
+        self.dropTaps();
         self.chunk = null;
-        if (n > tap_rows) return error.DraftTapsTooLong;
-        if (pos > self.end()) @memset(self.text[self.end()..pos], no_token);
-        self.rewind(pos);
-        if (self.waiting + n > tap_rows) self.absorb(cmd);
+        if (rows.len > tap_rows) return error.DraftTapsTooLong;
+        for (rows, 0..) |row, i| {
+            if (i > 0 and rows[i - 1].slot == row.slot) {
+                std.debug.assert(rows[i - 1].position + 1 == row.position);
+                continue;
+            }
+            const t = &self.texts[row.slot];
+            if (row.position > t.end()) @memset(t.tokens[t.end()..row.position], no_token);
+            self.rewind(row.slot, row.position);
+        }
+        if (self.tapped + rows.len > tap_rows) try self.absorb(cmd);
         for (&self.open, 0..) |*view, i|
-            view.* = try buffer.aliasBuffer(&self.taps, (i * tap_rows + self.waiting) * width * f4, @as(usize, n) * width * f4);
-        self.is_open = true;
+            view.* = try buffer.aliasBuffer(&self.taps, (i * tap_rows + self.tapped) * width * f4, rows.len * width * f4);
+        @memcpy(self.tap_of[self.tapped..][0..rows.len], rows);
+        self.opened = @intCast(rows.len);
     }
 
     /// Where the target's layer `layer` writes its input, or null.
     pub fn tap(self: *const Drafter, layer: u32) ?*const Buffer {
-        if (!self.is_open) return null;
+        if (self.opened == 0) return null;
         const i = std.mem.indexOfScalar(u32, &tap_layers, layer) orelse return null;
         return &self.open[i];
     }
 
-    /// Of the tokens openTaps was for, the first ones stay: `tokens`.
-    pub fn keepTaps(self: *Drafter, tokens: []const u32) void {
-        if (!self.is_open) return;
-        self.close();
-        self.addText(tokens);
+    /// Of the tokens of `slot` that openTaps was for, the first ones stay: `tokens`.
+    pub fn keepTaps(self: *Drafter, slot: u32, tokens: []const u32) void {
+        const t = &self.texts[slot];
+        @memcpy(t.tokens[t.end()..][0..tokens.len], tokens);
+        t.waiting += @intCast(tokens.len);
     }
 
-    /// `tokens` come next, and `taps` holds the activations of theirs.
-    fn addText(self: *Drafter, tokens: []const u32) void {
-        @memcpy(self.text[self.end()..][0..tokens.len], tokens);
-        self.waiting += @intCast(tokens.len);
+    /// Every slot's tokens that stay are known, and the launches that write
+    /// their activations recorded. The rest is forgotten.
+    pub fn closeTaps(self: *Drafter) void {
+        self.settleTaps();
+        self.dropTaps();
     }
 
-    fn close(self: *Drafter) void {
+    fn settleTaps(self: *Drafter) void {
+        for (self.tap_of[self.tapped..][0..self.opened]) |*row| if (row.position >= self.texts[row.slot].end()) {
+            row.slot = no_slot;
+        };
+        self.tapped += self.opened;
+        self.opened = 0;
+        while (self.tapped > 0 and self.tap_of[self.tapped - 1].slot == no_slot) self.tapped -= 1;
+    }
+
+    /// Forget the pass that openTaps was for.
+    pub fn dropTaps(self: *Drafter) void {
         for (&self.open) |*view| buffer.freeBuffer(view);
-        self.is_open = false;
+        self.opened = 0;
     }
 
     /// The target runs the `n` tokens at `pos` of a prompt of `total` tokens
-    /// from here on, and shows its layers' input to promptTap.
-    pub fn openPrompt(self: *Drafter, pos: u32, n: u32, total: u32) void {
-        self.close();
-        self.rewind(pos);
+    /// from here on in `slot`, and shows its layers' input to promptTap.
+    pub fn openPrompt(self: *Drafter, slot: u32, pos: u32, n: u32, total: u32) void {
+        self.dropTaps();
+        self.rewind(slot, pos);
         self.chunk = null;
         const from = @max(pos, total -| prompt_rows);
         if (from >= pos + n) return;
-        self.rewind(from);
-        self.chunk = .{ .from = from - pos, .n = pos + n - from };
+        self.rewind(slot, from);
+        self.chunk = .{ .slot = slot, .from = from - pos, .n = pos + n - from };
     }
 
     /// The target's layer `layer` has its input for the prompt's chunk in `x`.
     pub fn promptTap(self: *Drafter, cmd: *command.CudaCommand, layer: u32, x: *const Buffer) !void {
         const c = self.chunk orelse return;
         const i = std.mem.indexOfScalar(u32, &tap_layers, layer) orelse return;
-        // `mixed` takes the rows of one prompt, and no verify's.
-        if (i == 0 and (self.waiting > 0 or self.prepared + c.n > prompt_rows)) self.absorb(cmd);
+        // Both use `mixed`, and the text's rows before the prompt come first.
+        if (i == 0) try self.absorb(cmd);
         const bytes = @as(usize, c.n) * width * f4;
         var from = try buffer.aliasBuffer(x, @as(usize, c.from) * width * f4, bytes);
         defer buffer.freeBuffer(&from);
-        var to = try buffer.aliasBuffer(&self.mixed, @as(usize, self.prepared) * width * f4, bytes);
-        defer buffer.freeBuffer(&to);
-        self.launch(cmd, .dflash_mix, .{ width / 32, divCeil(c.n, 8) }, &.{ &from, &self.tap_mix, &to }, MixPush{ .tokens = c.n, .first = @intCast(i), .parts = 1, .stride = 0 });
+        self.launch(cmd, .dflash_mix, .{ width / 32, divCeil(c.n, 8), 1 }, &.{ &from, &self.tap_mix, &self.mixed }, MixPush{ .tokens = c.n, .first = @intCast(i), .parts = 1, .stride = 0 });
         if (i + 1 < n_layers) return;
-        self.prepared += c.n;
+        const t = &self.texts[c.slot];
+        var push = ContextPush{ .tokens = c.n, .run = 1 };
+        push.row[0] = .{ .slot = c.slot, .position = t.next };
+        self.addContext(cmd, &self.mixed, push);
+        t.next += c.n;
+        t.first = @max(t.first, t.next -| ring);
         self.chunk = null;
     }
 
-    /// Forget every position from `pos` on, and all of them if some before
-    /// it are missing.
-    pub fn rewind(self: *Drafter, pos: u32) void {
-        const prepared_end = self.next + self.prepared;
-        if (pos < self.first or pos > prepared_end + self.waiting) {
-            self.first = pos;
-            self.next = pos;
-            self.prepared = 0;
-            self.waiting = 0;
-            return;
+    /// Forget every position of a slot's text from `pos` on, and all of them if
+    /// some before it are missing.
+    pub fn rewind(self: *Drafter, slot: u32, pos: u32) void {
+        const t = &self.texts[slot];
+        const missing = pos < t.first or pos > t.end();
+        for (self.tap_of[0..self.tapped]) |*row| if (row.slot == slot and (missing or row.position >= pos)) {
+            row.slot = no_slot;
+        };
+        while (self.tapped > 0 and self.tap_of[self.tapped - 1].slot == no_slot) self.tapped -= 1;
+        if (missing) {
+            t.first = pos;
+            t.next = pos;
         }
-        self.waiting = pos -| prepared_end;
-        self.prepared = @min(self.prepared, pos -| self.next);
-        self.next = @min(self.next, pos);
+        t.waiting = pos -| t.next;
+        t.next = @min(t.next, pos);
     }
 
     /// Make keys and values of the activations that wait.
-    fn absorb(self: *Drafter, cmd: *command.CudaCommand) void {
-        self.addContext(cmd, self.prepared);
-        self.prepared = 0;
-        if (self.waiting == 0) return;
-        self.launch(cmd, .dflash_mix, .{ width / 32, divCeil(self.waiting, 8) }, &.{ &self.taps, &self.tap_mix, &self.mixed }, MixPush{ .tokens = self.waiting, .first = 0, .parts = n_layers, .stride = tap_rows * width });
-        self.addContext(cmd, self.waiting);
-        self.waiting = 0;
+    fn absorb(self: *Drafter, cmd: *command.CudaCommand) !void {
+        if (self.tapped == 0) return;
+        const rows = self.tap_of[0..self.tapped];
+        self.launch(cmd, .dflash_mix, .{ width / 32, divCeil(self.tapped, 8), 1 }, &.{ &self.taps, &self.tap_mix, &self.mixed }, MixPush{ .tokens = self.tapped, .first = 0, .parts = n_layers, .stride = tap_rows * width });
+        const run = for (rows[1..], 1..) |row, i| {
+            if (row.slot != rows[0].slot or row.position != rows[0].position + i) break false;
+        } else true;
+        if (run) {
+            var push = ContextPush{ .tokens = self.tapped, .run = 1 };
+            push.row[0] = rows[0];
+            self.addContext(cmd, &self.mixed, push);
+        } else {
+            var at: u32 = 0;
+            while (at < self.tapped) : (at += context_rows) {
+                const n = @min(self.tapped - at, context_rows);
+                var push = ContextPush{ .tokens = n };
+                @memcpy(push.row[0..n], rows[at..][0..n]);
+                var from = try buffer.aliasBuffer(&self.mixed, @as(usize, at) * width * f4, @as(usize, n) * width * f4);
+                defer buffer.freeBuffer(&from);
+                self.addContext(cmd, &from, push);
+            }
+        }
+        for (self.texts) |*t| {
+            t.next += t.waiting;
+            t.waiting = 0;
+            t.first = @max(t.first, t.next -| ring);
+        }
+        self.tapped = 0;
     }
 
-    fn addContext(self: *Drafter, cmd: *command.CudaCommand, n: u32) void {
-        if (n == 0) return;
-        self.launch(cmd, .dflash_context, .{ n_layers * 4, divCeil(n, 8) }, &.{ &self.mixed, &self.context_norm, &self.context, &self.context_k_norm, &self.turns, &self.keys, &self.values }, ContextPush{ .tokens = n, .position = self.next });
-        self.next += n;
-        self.first = @max(self.first, self.next -| ring);
+    fn addContext(self: *Drafter, cmd: *command.CudaCommand, x: *const Buffer, push: ContextPush) void {
+        self.launch(cmd, .dflash_context, .{ n_layers * 4, divCeil(push.tokens, 8), 1 }, &.{ x, &self.context_norm, &self.context, &self.context_k_norm, &self.turns, &self.keys, &self.values }, push);
     }
 
     // ---- A draft --------------------------------------------------------------
 
-    /// Record the launches that propose the tokens after `seed`, the token at
-    /// `pos`, up to the head: its input is `rows` then, a row a proposal.
-    pub fn record(self: *Drafter, cmd: *command.CudaCommand, target: Target, seed: u32, pos: u32) void {
-        self.rewind(pos);
-        self.absorb(cmd);
+    /// Record the launches that propose the `length` - 1 tokens after each of
+    /// `seeds`, up to the head: its input is `rows` then, a row a proposal,
+    /// text by text. `length` is 8, 4 or 2.
+    pub fn record(self: *Drafter, cmd: *command.CudaCommand, target: Target, seeds: []const Seed, length: u32) !void {
+        self.shape = .{ .texts = @intCast(seeds.len), .length = length };
+        const n = self.shape.sets();
+        for (seeds) |s| self.rewind(s.slot, s.position);
+        try self.absorb(cmd);
         const w = &self.work;
         // Every draft is waited for, so the copy of the last one is done.
-        self.host_ids[0] = seed;
-        buffer.uploadAsync(self.ctx, &w.ids, std.mem.sliceAsBytes(self.host_ids));
+        const ids = self.host_ids[0 .. n * block_rows];
+        @memset(ids, mask_token);
+        for (seeds, 0..) |s, i| ids[i * length] = s.token;
+        buffer.uploadAsync(self.ctx, &w.ids, std.mem.sliceAsBytes(ids));
         const embed = [2]u32{ width, target.vocab };
-        cmd.dispatch(target.embed_pipe, .{ width / 256, block_rows, 1 }, .{ 256, 1, 1 }, &.{ target.embed, &w.ids, &w.h }, &embed, @sizeOf(@TypeOf(embed)), 0);
-        const start = @max(self.first, std.mem.alignForward(u32, pos -| window, 16));
+        cmd.dispatch(target.embed_pipe, .{ width / 256, n * block_rows, 1 }, .{ 256, 1, 1 }, &.{ target.embed, &w.ids, &w.h }, &embed, @sizeOf(@TypeOf(embed)), 0);
+        // A text that only fills the last set up sees nothing but itself.
+        var places = AttentionPush{ .length = length };
+        for (seeds, places.text[0..seeds.len]) |s, *place|
+            place.* = .{ .position = s.position, .start = @max(self.texts[s.slot].first, std.mem.alignForward(u32, s.position -| window, 16)), .slot = s.slot };
+        const text = TextPush{ .length = length };
         for (&self.layers) |*l| {
-            self.launch(cmd, .dflash_project, .{ d_dyn / 16, 1 }, &.{ &w.h, &l.attn_norm, &l.attn_dyn, &w.x, &w.dyn }, ProjectPush{ .rows = d_dyn });
-            self.launch(cmd, .dflash_qkv, .{ (width + 2 * d_kv) / 32, 1 }, &.{ &w.x, &l.attn_conv[0], &w.dyn, &l.q, &l.k, &l.v, &w.q, &w.k, &w.v }, .{});
-            self.launch(cmd, .dflash_attention, .{ 2, block_rows / 2 }, &.{ &w.q, &w.k, &w.v, &l.q_norm, &l.k_norm, &self.turns, &l.keys, &l.values, &w.attended }, AttentionPush{ .position = pos, .start = start });
-            self.launch(cmd, .dflash_out, .{ width / 32, 1 }, &.{ &w.attended, &l.out, &l.attn_conv[1], &self.after, &w.h }, .{});
-            self.launch(cmd, .dflash_project, .{ d_dyn / 16, 1 }, &.{ &w.h, &l.ffn_norm, &l.ffn_dyn, &w.x, &w.dyn }, ProjectPush{ .rows = d_dyn });
-            self.launch(cmd, .dflash_gate_up, .{ d_ff / 64, 1 }, &.{ &w.x, &l.ffn_conv[0], &w.dyn, &l.gate, &l.up, &w.act, &w.act_scale, &w.act_bias }, .{});
-            self.launch(cmd, .dflash_down, .{ width / 32, 1 }, &.{ &w.act, &w.act_scale, &w.act_bias, &l.down, &l.ffn_conv[1], &self.after, &w.h }, .{});
+            self.launch(cmd, .dflash_project, .{ n, d_dyn / 16, 1 }, &.{ &w.h, &l.attn_norm, &l.attn_dyn, &w.x, &w.dyn }, ProjectPush{ .rows = d_dyn, .length = length });
+            self.launch(cmd, .dflash_qkv, .{ n, (width + 2 * d_kv) / 32, 1 }, &.{ &w.x, &l.attn_conv[0], &w.dyn, &l.q, &l.k, &l.v, &w.q, &w.k, &w.v }, text);
+            self.launch(cmd, .dflash_attention, .{ 2, length / 2, n * block_rows / length }, &.{ &w.q, &w.k, &w.v, &l.q_norm, &l.k_norm, &self.turns, &l.keys, &l.values, &w.attended }, places);
+            self.launch(cmd, .dflash_out, .{ n, width / 32, 1 }, &.{ &w.attended, &l.out, &l.attn_conv[1], &self.after, &w.h }, text);
+            self.launch(cmd, .dflash_project, .{ n, d_dyn / 16, 1 }, &.{ &w.h, &l.ffn_norm, &l.ffn_dyn, &w.x, &w.dyn }, ProjectPush{ .rows = d_dyn, .length = length });
+            self.launch(cmd, .dflash_gate_up, .{ n, d_ff / 64, 1 }, &.{ &w.x, &l.ffn_conv[0], &w.dyn, &l.gate, &l.up, &w.act, &w.act_scale, &w.act_bias }, text);
+            self.launch(cmd, .dflash_down, .{ n, width / 32, 1 }, &.{ &w.act, &w.act_scale, &w.act_bias, &l.down, &l.ffn_conv[1], &self.after, &w.h }, text);
         }
-        self.launch(cmd, .dflash_project, .{ rank / 16, 1 }, &.{ &w.h, &self.out_norm, &self.selector, &w.x, &self.hidden }, ProjectPush{ .rows = rank });
+        self.launch(cmd, .dflash_project, .{ n, rank / 16, 1 }, &.{ &w.h, &self.out_norm, &self.selector, &self.rows, &w.result }, ProjectPush{ .rows = rank, .skip = 1, .length = length });
     }
 
-    /// Behind the head's scores of the first `vocab_rows` tokens, whose best
-    /// four of every 256 are in work.best and best_row: send the candidates
-    /// to the host. They are there once the command is waited for.
+    /// Behind the head's scores of the first `vocab_rows` tokens for the draft's
+    /// rows, whose best four of every 256 are in work.best and best_row: send the
+    /// candidates to the host. They are there once the command is waited for.
     pub fn finish(self: *Drafter, cmd: *command.CudaCommand, target: Target, vocab_rows: u32) void {
         const w = &self.work;
-        self.launch(cmd, .dflash_top, .{ max_drafts, 1 }, &.{ &w.best, &w.best_row, target.head, &self.rows, &self.top }, TopPush{ .n = bestOf(vocab_rows), .rows = vocab_rows });
-        buffer.downloadAsync(self.ctx, &w.result, std.mem.sliceAsBytes(self.host));
+        const n_sets = self.shape.sets();
+        const n = self.shape.proposals();
+        self.launch(cmd, .dflash_top, .{ n, 1, 1 }, &.{ &w.best, &w.best_row, target.head, &self.rows, &self.top[n_sets - 1] }, TopPush{ .n = bestOf(vocab_rows), .rows = vocab_rows });
+        const bytes = std.mem.sliceAsBytes(self.host);
+        buffer.downloadAsync(self.ctx, &w.result, bytes[0 .. n_sets * @sizeOf(Hidden) + n * @sizeOf([candidates]Candidate)]);
     }
 
-    /// Pick the proposals after `seed` from the candidates, and how likely
-    /// each is if those before it are right.
-    pub fn pick(self: *const Drafter, seed: u32, tokens: *[max_drafts]u32, chance: *[max_drafts]f32) void {
-        const r = &self.host[0];
+    /// Rows that the head scores for the draft.
+    pub fn proposals(self: *const Drafter) u32 {
+        return self.shape.proposals();
+    }
+
+    /// Sets of eight rows that the draft had: they are what it costs.
+    pub fn sets(self: *const Drafter) u32 {
+        return self.shape.sets();
+    }
+
+    /// The buffers of some of the rows that the head scores.
+    pub const HeadPart = struct {
+        rows: Buffer,
+        best: Buffer,
+        best_row: Buffer,
+
+        pub fn deinit(self: *HeadPart) void {
+            inline for (.{ &self.rows, &self.best, &self.best_row }) |b| buffer.freeBuffer(b);
+        }
+    };
+
+    /// Rows [first, first + n). `vocab_rows`: the first tokens of the vocabulary
+    /// that the head scores.
+    pub fn headPart(self: *const Drafter, first: usize, n: usize, vocab_rows: u32) !HeadPart {
+        const row = width * f4;
+        const best = @as(usize, bestOf(vocab_rows)) * f4;
+        var part: HeadPart = .{ .rows = try buffer.aliasBuffer(&self.rows, first * row, n * row), .best = none, .best_row = none };
+        errdefer part.deinit();
+        part.best = try buffer.aliasBuffer(&self.work.best, first * best, n * best);
+        part.best_row = try buffer.aliasBuffer(&self.work.best_row, first * best, n * best);
+        return part;
+    }
+
+    /// The text of `slot` up to `token` at `pos`, which no pass has decoded yet.
+    /// A position whose token the drafter does not know has no word there.
+    pub fn textTo(self: *Drafter, slot: u32, pos: u32, token: u32) []const u32 {
+        const t = &self.texts[slot];
+        if (pos > t.end()) @memset(t.tokens[t.end()..pos], no_token);
+        t.tokens[pos] = token;
+        return t.tokens[0 .. pos + 1];
+    }
+
+    /// Pick the proposals after `seed`, the draft's text `i`, from their
+    /// candidates, and how likely each is if those before it are right.
+    /// @returns How many there are.
+    pub fn pick(self: *const Drafter, i: usize, seed: u32, tokens: *[max_drafts]u32, chance: *[max_drafts]f32) u32 {
+        const all: []const u8 = std.mem.sliceAsBytes(self.host);
+        const n = self.shape.length - 1;
+        const seen: [*]const [rank]f32 = @ptrCast(@alignCast(all[i * (n + 1) * @sizeOf([rank]f32) ..].ptr));
+        const best_of: [*]const [candidates]Candidate = @ptrCast(@alignCast(all[self.shape.sets() * @sizeOf(Hidden) + i * n * @sizeOf([candidates]Candidate) ..].ptr));
         var before = seed;
-        for (tokens, chance, r.hidden[1..], &r.top) |*token, *p, *hidden, *top| {
+        for (tokens[0..n], chance[0..n], seen[1 .. n + 1], best_of[0..n]) |*token, *p, *hidden, *top| {
             var scores: [candidates]f32 = undefined;
             const wanted = weighted(self.predecessor, before, hidden);
             for (&scores, top) |*s, c| s.* = if (c.id < self.vocab) c.logit + follow(self.successor, c.id, &wanted) else -std.math.inf(f32);
@@ -571,6 +704,7 @@ pub const Drafter = struct {
             p.* = 1 / total;
             before = token.*;
         }
+        return n;
     }
 };
 
@@ -580,7 +714,6 @@ fn bestOf(rows: u32) u32 {
 }
 
 const Lanes = @Vector(32, f32);
-const row_bytes = rank / 32 * 34;
 
 /// 32 values of a table's row, and what each is worth.
 fn values32(table: []const u8, token: u32, block: usize) struct { Lanes, f32 } {
@@ -625,66 +758,94 @@ fn rotations(allocator: std.mem.Allocator, positions: u32) ![][2]f32 {
     return out;
 }
 
-/// The bytes of a tensor that has to have this type and shape.
-pub fn tensorBytes(g: *const gguf.GGUFFile, mapped: []const u8, name: []const u8, kind: gguf.GGMLType, dims: []const u64) ![]const u8 {
-    for (g.tensors.items) |info| {
-        if (!std.mem.eql(u8, info.name, name)) continue;
-        if (info.type_ != kind or info.n_dims != dims.len or !std.mem.eql(u64, info.dims[0..dims.len], dims)) return error.InvalidDraftTensor;
-        const from: usize = @intCast(g.tensor_data_offset + info.offset);
-        const size: usize = @intCast(info.sizeBytes());
-        if (from > mapped.len or size > mapped.len - from) return error.InvalidDraftTensor;
-        return mapped[from..][0..size];
-    }
-    return error.MissingDraftTensor;
-}
-
 fn divCeil(n: u32, d: u32) u32 {
     return (n + d - 1) / d;
 }
 
+fn testDrafter(texts: []Text) Drafter {
+    return .{ .allocator = std.testing.allocator, .ctx = null, .vocab = 1, .texts = texts };
+}
+
+/// A pass's tokens as openTaps, keepTaps and closeTaps note them: `kept` of
+/// `rows` tokens from the end of each slot's text on.
+fn testPass(d: *Drafter, slots: []const u32, rows: u32, kept: []const []const u32) void {
+    for (slots) |slot| for (0..rows) |i| {
+        d.tap_of[d.tapped + d.opened] = .{ .slot = slot, .position = d.texts[slot].end() + @as(u32, @intCast(i)) };
+        d.opened += 1;
+    };
+    for (slots, kept) |slot, tokens| d.keepTaps(slot, tokens);
+    d.settleTaps();
+}
+
 test "positions the drafter knows follow the target's" {
-    // Keys and values of 100 to 149, 20 rows of a prompt behind them, then 10 of verifies.
-    const start: Drafter = .{ .allocator = std.testing.allocator, .ctx = null, .vocab = 1, .first = 100, .next = 150, .prepared = 20, .waiting = 10 };
-    for ([_][5]u32{
-        // position, then first, next, prepared, waiting
-        .{ 180, 100, 150, 20, 10 }, // the next verify
-        .{ 173, 100, 150, 20, 3 },
-        .{ 170, 100, 150, 20, 0 },
-        .{ 151, 100, 150, 1, 0 },
-        .{ 150, 100, 150, 0, 0 },
-        .{ 120, 100, 120, 0, 0 }, // a prompt that repeats the text up to there
-        .{ 100, 100, 100, 0, 0 },
-        .{ 181, 181, 181, 0, 0 }, // a gap
-        .{ 99, 99, 99, 0, 0 }, // another text
+    for ([_][4]u32{
+        // position, then first, next, waiting
+        .{ 160, 100, 150, 10 }, // the next verify
+        .{ 153, 100, 150, 3 },
+        .{ 150, 100, 150, 0 },
+        .{ 120, 100, 120, 0 }, // a prompt that repeats the text up to there
+        .{ 100, 100, 100, 0 },
+        .{ 161, 161, 161, 0 }, // a gap
+        .{ 99, 99, 99, 0 }, // another text
     }) |case| {
-        var d = start;
-        d.rewind(case[0]);
-        try std.testing.expectEqual(case[1..].*, [4]u32{ d.first, d.next, d.prepared, d.waiting });
+        // Keys and values of 100 to 149, and 10 rows of verifies behind them,
+        // next to another slot's.
+        var texts = [_]Text{ .{ .first = 100, .next = 150, .waiting = 10 }, .{ .next = 7, .waiting = 1 } };
+        var d = testDrafter(&texts);
+        for (0..10) |i| d.tap_of[i] = .{ .slot = 0, .position = @intCast(150 + i) };
+        d.tap_of[10] = .{ .slot = 1, .position = 7 };
+        d.tapped = 11;
+        d.rewind(0, case[0]);
+        const t = texts[0];
+        try std.testing.expectEqual(case[1..].*, [3]u32{ t.first, t.next, t.waiting });
+        try std.testing.expectEqual(@as(u32, 11), d.tapped);
+        for (d.tap_of[0..10], 0..) |row, i| try std.testing.expectEqual(if (i < t.waiting) @as(u32, 0) else no_slot, row.slot);
+        // The other slot starts over: nothing waits behind the first one's rows.
+        d.rewind(1, 0);
+        try std.testing.expectEqual(t.waiting, d.tapped);
     }
+}
+
+test "a pass leaves the rows of the tokens that stay" {
+    var tokens: [3][16]u32 = @splat(@splat(no_token));
+    var texts: [3]Text = undefined;
+    for (&texts, &tokens) |*t, *of| t.* = .{ .tokens = of };
+    var d = testDrafter(&texts);
+    testPass(&d, &.{ 2, 0 }, 3, &.{ &.{ 21, 22, 23 }, &.{5} });
+    // Slot 0's last two rows are free again, and slot 2's wrong ones are nobody's.
+    try std.testing.expectEqual(@as(u32, 4), d.tapped);
+    testPass(&d, &.{ 2, 0 }, 2, &.{ &.{24}, &.{ 6, 7 } });
+    try std.testing.expectEqual(@as(u32, 8), d.tapped);
+    const expected = [_]Row{
+        .{ .slot = 2, .position = 0 }, .{ .slot = 2, .position = 1 },       .{ .slot = 2, .position = 2 }, .{ .slot = 0, .position = 0 },
+        .{ .slot = 2, .position = 3 }, .{ .slot = no_slot, .position = 4 }, .{ .slot = 0, .position = 1 }, .{ .slot = 0, .position = 2 },
+    };
+    try std.testing.expectEqualSlices(Row, &expected, d.tap_of[0..8]);
+    try std.testing.expectEqual(.{ 3, 0, 4 }, .{ texts[0].end(), texts[1].end(), texts[2].end() });
+    try std.testing.expectEqualSlices(u32, &.{ 21, 22, 23, 24 }, tokens[2][0..4]);
 }
 
 test "a prompt keeps what the drafter has of the text it repeats" {
     var text: [40]u32 = @splat(no_token);
     // A prompt of 10 tokens and a reply of 6, the last of which no verify ran.
     const said = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
-    var d: Drafter = .{ .allocator = std.testing.allocator, .ctx = null, .vocab = 1, .text = &text };
-    d.startText(said[0..10]);
-    d.prepared = 10;
-    d.addText(said[10..15]);
-    try std.testing.expectEqual(@as(u32, 15), d.end());
+    var texts = [_]Text{.{ .tokens = &text }};
+    var d = testDrafter(&texts);
+    const t = &texts[0];
+    d.startText(0, said[0..10]);
+    t.next = 10;
+    testPass(&d, &.{0}, 5, &.{said[10..15]});
+    try std.testing.expectEqual(@as(u32, 15), t.end());
     // The next turn repeats it all; another branches off at the reply's third token.
-    const start = d;
-    d.startText(&(said ++ [_]u32{ 20, 21, 22 }));
-    try std.testing.expectEqual(.{ 10, 5 }, .{ d.prepared, d.waiting });
-    try std.testing.expectEqual(@as(u32, 22), text[18]);
-    d = start;
-    d.startText(&(said[0..12].* ++ [_]u32{ 30, 31 }));
-    try std.testing.expectEqual(.{ 10, 2, 30 }, .{ d.prepared, d.waiting, text[12] });
-    // Its first ten tokens again: the rest is forgotten.
-    d.startText(said[0..10]);
-    try std.testing.expectEqual(@as(u32, 10), d.end());
-    d.startText(&.{ 9, 9 });
-    try std.testing.expectEqual(.{ 0, 0, 0 }, .{ d.first, d.end(), d.waiting });
+    d.startText(0, &(said ++ [_]u32{ 20, 21, 22 }));
+    try std.testing.expectEqual(.{ 10, 5, 22 }, .{ t.next, t.waiting, text[18] });
+    d.startText(0, &(said[0..12].* ++ [_]u32{ 30, 31 }));
+    try std.testing.expectEqual(.{ 10, 2, 30 }, .{ t.next, t.waiting, text[12] });
+    // Its first nine tokens again: the rest is forgotten.
+    d.startText(0, said[0..9]);
+    try std.testing.expectEqual(.{ 9, 0 }, .{ t.next, d.tapped });
+    d.startText(0, &.{ 9, 9 });
+    try std.testing.expectEqual(.{ 0, 0 }, .{ t.first, t.end() });
 }
 
 test "a rotation comes from two table entries" {
@@ -713,17 +874,29 @@ test "a proposal is the candidate that follows best" {
     defer std.testing.allocator.free(successor);
     // After token 3, token 7 gains 5: 3's row asks for column 7.
     for (table[3 * row_bytes ..][0 .. rank / 32 * 34], 0..) |*v, i| v.* = if (i == 2 + 7) 64 else if (i % 34 < 2) v.* else 0;
-    var results = [1]Result{undefined};
-    for (&results[0].hidden) |*h| h.* = @splat(5);
-    for (&results[0].top, 0..) |*top, e| for (top, 0..) |*c, i| {
+    // The second of two texts' results.
+    var results: extern struct { hidden: [2]Hidden, top: [2]Top } = undefined;
+    for (&results.hidden[1]) |*h| h.* = @splat(5);
+    for (&results.top[1], 0..) |*top, e| for (top, 0..) |*c, i| {
         c.* = .{ .id = @intCast((e * 11 + i) % vocab), .logit = @as(f32, @floatFromInt(candidates - i)) / 8 };
     };
-    var d: Drafter = .{ .allocator = std.testing.allocator, .ctx = null, .vocab = vocab, .predecessor = table, .successor = successor, .host = &results };
+    var d: Drafter = .{ .allocator = std.testing.allocator, .ctx = null, .vocab = vocab, .predecessor = table, .successor = successor, .shape = .{ .texts = 2 }, .host = @ptrCast(std.mem.asBytes(&results)) };
     var tokens: [max_drafts]u32 = undefined;
     var chance: [max_drafts]f32 = undefined;
-    d.pick(3, &tokens, &chance);
+    try std.testing.expectEqual(max_drafts, d.pick(1, 3, &tokens, &chance));
     try std.testing.expectEqual(@as(u32, 7), tokens[0]); // 9/8 + 5 against 16/8
     try std.testing.expectEqual(@as(u32, 11), tokens[1]); // 7's row asks for column 7, no candidate's: the best logit
     try std.testing.expect(chance[0] > 0.8 and chance[0] < 0.95);
     try std.testing.expect(chance[1] < chance[0]);
+    // The same as the third of three texts with four rows each, which lie in two sets.
+    var short: extern struct { hidden: [2]Hidden, top: [9][candidates]Candidate } = undefined;
+    for (short.hidden[1][0..4]) |*h| h.* = @splat(5);
+    @memcpy(short.top[6..], results.top[1][0..3]);
+    d.shape = .{ .texts = 3, .length = 4 };
+    d.host = @ptrCast(std.mem.asBytes(&short));
+    var fewer: [max_drafts]u32 = undefined;
+    var sure: [max_drafts]f32 = undefined;
+    try std.testing.expectEqual(@as(u32, 3), d.pick(2, 3, &fewer, &sure));
+    try std.testing.expectEqualSlices(u32, tokens[0..3], fewer[0..3]);
+    try std.testing.expectEqualSlices(f32, chance[0..3], sure[0..3]);
 }

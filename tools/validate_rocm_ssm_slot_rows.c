@@ -32,7 +32,7 @@ typedef struct {
     unsigned dt_rank, d_inner, d_state, n_group;
     unsigned ssm_a_is_f16, dt_bias_is_f16, gn_flags, n_tok;
 } FusedPush;
-enum { D = 128, ROWS = 8, SLOTS = 5, REPLAY_MAX = 7, GUARD = 1024, REF = 0, CUR = 1 };
+enum { D = 128, ROWS = 8, SLOTS = 5, REPLAY_MAX = 8, GUARD = 1024, REF = 0, CUR = 1 };
 typedef struct {
     FusedPush base;
     unsigned state_stride, conv_rows, vec_rows, target;
@@ -337,7 +337,7 @@ int main(int argc, char **argv) {
     go_home = cuda_create_pipeline(ctx[CUR], src[CUR], "ssm_slot_rows_home", NULL, 0);
     if (!step || !rows_step || !go_home) fail("compile ssm_decode_fused, ssm_decode_slot_rows or ssm_slot_rows_home");
     // Ring sizes: conv rows (three taps and the most rows of a slot), vector rows.
-    static const unsigned rings[][2] = {{5, 8}, {4, 8}, {10, 16}};
+    static const unsigned rings[][2] = {{5, 8}, {4, 8}, {11, 16}};
     for (int kf = 0; kf < 2; kf++)
         for (int ab = 0; ab < 2; ab++)
             for (unsigned gn = 4; gn < 8; gn++)

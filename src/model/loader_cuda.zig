@@ -26,6 +26,7 @@ const shim = @import("../cuda/c.zig").shim;
 const cuda_buffer = @import("../cuda/buffer.zig");
 const inkling = @import("inkling.zig");
 const qwen4 = @import("qwen4.zig");
+const qwen4_drafter_file = @import("qwen4_drafter_file.zig");
 const fitq_experts = @import("fitq_experts.zig");
 const q4k_quantize = @import("q4k_quantize.zig");
 const host_parallel = @import("../compute/host_parallel.zig");
@@ -79,6 +80,8 @@ pub const Model = struct {
     expert_pool: ?ExpertPool = null,
     /// Qwen4's block drafter: the GGUF that ForwardCuda loads it from.
     drafter_path: ?[]const u8 = null,
+    /// It drafts in place of a NextN block, which therefore was not loaded.
+    drafts_blocks: bool = false,
     /// The picture encoder's file that goes with the model, if one is installed.
     vision_path: ?[]const u8 = null,
 
@@ -150,9 +153,15 @@ pub const Model = struct {
                 break :blk null;
             };
         };
+        // ZINC_DFLASH names a block drafter's GGUF; a managed model's
+        // `dflash.gguf` beside its `model.gguf` loads without it.
+        var drafter_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const drafter = drafterPath(path, config, placement, expert_pool != null, &drafter_buf);
+        const drafts_blocks = if (drafter) |file_path| draftsBlocks(allocator, file_path, config, &gf) else false;
+        if (drafts_blocks and config.n_nextn_layers == 1) placement.omitted_nextn_layer = config.n_layers;
         if (placement.omitted_nextn_layer != null) {
             config.n_nextn_layers = 0;
-            log.info("Keeping the optional NextN block in the GGUF mapping for ordinary decode", .{});
+            log.info("Keeping the optional NextN block in the GGUF mapping{s}", .{if (drafts_blocks) ": the block drafter drafts" else " for ordinary decode"});
         }
         var arena: ?cuda_buffer.CudaBuffer = null;
         errdefer if (arena) |*allocation| cuda_buffer.freeBuffer(allocation);
@@ -275,17 +284,20 @@ pub const Model = struct {
             .fitq = fitq,
             .expert_pool = expert_pool,
         };
+        if (drafter) |file_path| model.drafter_path = try allocator.dupe(u8, file_path);
+        model.drafts_blocks = drafts_blocks;
+        var companion_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        if (visionPath(path, config, &companion_buf)) |encoder| model.vision_path = try allocator.dupe(u8, encoder);
         // ZINC_MTP_SIDECAR names a NextN GGUF to attach (see attachNextnSidecar);
         // a managed model's `mtp.gguf` beside its `model.gguf` attaches without
         // it, and ZINC_MTP_SIDECAR=off skips both. Without a sidecar, or when it
         // does not fit this model, MTP stays off.
-        // ZINC_DFLASH and `dflash.gguf` do the same for a block drafter.
-        var sidecar_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        if (drafterPath(path, config, placement, expert_pool != null, &sidecar_buf)) |drafter| model.drafter_path = try allocator.dupe(u8, drafter);
-        if (visionPath(path, config, &sidecar_buf)) |encoder| model.vision_path = try allocator.dupe(u8, encoder);
-        if (sidecarPath(path, placement, expert_pool != null, &sidecar_buf)) |side| model.attachNextnSidecar(side) catch |err| {
-            log.warn("Not attaching the NextN block from {s}: {s}", .{ side, @errorName(err) });
-        };
+        if (sidecarPath(path, placement, expert_pool != null, &companion_buf)) |side| {
+            if (drafts_blocks)
+                log.info("Leaving the NextN block in {s}: the block drafter drafts", .{side})
+            else
+                model.attachNextnSidecar(side) catch |err| log.warn("Not attaching the NextN block from {s}: {s}", .{ side, @errorName(err) });
+        }
         return model;
     }
 
@@ -591,6 +603,8 @@ pub const ModelInspection = struct {
     config: ModelConfig,
     weights_bytes: u64,
     placement: RocmWeightPlacement,
+    /// A block drafter drafts, so that no NextN block loads (Model.drafts_blocks).
+    drafts_blocks: bool = false,
     /// Inkling 2 Mini's layout, which sizes its context (inkling.Layout.contextBytes).
     inkling: ?inkling.Layout = null,
 };
@@ -655,7 +669,7 @@ pub fn inspectCompanions(path: []const u8, inspection: ModelInspection, allocato
     const pooled = inspection.placement.expert_cache_bytes > 0;
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var found: Companions = .{ .drafter = drafterPath(path, inspection.config, inspection.placement, pooled, &buf) != null };
-    if (inspection.config.n_nextn_layers != 0) return found;
+    if (inspection.config.n_nextn_layers != 0 or inspection.drafts_blocks) return found;
     const side = sidecarPath(path, inspection.placement, pooled, &buf) orelse return found;
     var file = NextnFile.open(allocator, side, inspection.config) catch return found;
     defer file.deinit();
@@ -915,11 +929,15 @@ pub fn inspectModel(path: []const u8, allocator: std.mem.Allocator, rocm_budget:
 
     var config = try inspectParsedConfig(&gf, false);
     try requireLevelZeroArchitecture(config);
-    const placement = modelPlacement(&gf, config, stat.size, rocm_budget, true);
+    var placement = modelPlacement(&gf, config, stat.size, rocm_budget, true);
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const drafts_blocks = if (drafterPath(path, config, placement, placement.expert_cache_bytes > 0, &buf)) |drafter| draftsBlocks(allocator, drafter, config, &gf) else false;
+    if (drafts_blocks and config.n_nextn_layers == 1) placement.omitted_nextn_layer = config.n_layers;
     if (placement.omitted_nextn_layer != null) config.n_nextn_layers = 0;
     return .{
         .config = config,
         .placement = placement,
+        .drafts_blocks = drafts_blocks,
         .weights_bytes = try residentWeightBytes(gf.tensors.items, placement, config.architecture == .inkling2_loop or placement.host_embeddings),
         .inkling = if (config.architecture == .inkling2_loop) try inkling.Layout.read(&gf) else null,
     };
@@ -1282,6 +1300,18 @@ pub fn drafterPath(path: []const u8, config: ModelConfig, placement: RocmWeightP
     return companionPath(path, configured, catalog.block_drafter_file_name, buf);
 }
 
+/// Whether the block drafter at `path` drafts in place of a NextN block for
+/// the model in `file`: it reads that model's 8-bit token table and the 2-bit
+/// copy of its 8-bit head (ForwardCuda.loadBlockDrafter).
+fn draftsBlocks(allocator: std.mem.Allocator, path: []const u8, config: ModelConfig, file: *const gguf.GGUFFile) bool {
+    if (config.architecture != .qwen4) return false;
+    for ([_][]const u8{ "token_embd.weight", "output.weight" }) |name|
+        if ((file.findTensor(name) orelse return false).type_ != .q8_0) return false;
+    for ([_][]const u8{ "ZINC_LM_Q4", "ZINC_LM_Q2", "ZINC_EMBED_GPU_ROWS" }) |name|
+        if (saysOff(host_io.getenv(name) orelse "")) return false;
+    return qwen4_drafter_file.fits(allocator, path, config.hidden_dim, config.vocab_size);
+}
+
 /// The file whose NextN block attaches to the model at `path`, if any. An
 /// installed one does not when whole layers of experts had to leave the
 /// device: it would push out more of them.
@@ -1317,6 +1347,34 @@ fn companionPath(model_path: []const u8, configured: ?[]const u8, installed: []c
     const candidate = std.fmt.bufPrint(buf, "{s}" ++ std.fs.path.sep_str ++ "{s}", .{ dir, installed }) catch return null;
     std.Io.Dir.cwd().access(host_io.io, candidate, .{}) catch return null;
     return candidate;
+}
+
+test "a block drafter drafts alone for a Qwen4 with an 8-bit token table and head" {
+    const allocator = std.testing.allocator;
+    var config = std.mem.zeroes(ModelConfig);
+    config.architecture = .qwen4;
+    config.hidden_dim = 2048;
+    config.vocab_size = 40;
+    var tensors = [_]gguf.TensorInfo{
+        .{ .name = "token_embd.weight", .n_dims = 2, .dims = .{ 2048, 40, 1, 1 }, .type_ = .q8_0, .offset = 0 },
+        .{ .name = "output.weight", .n_dims = 2, .dims = .{ 2048, 40, 1, 1 }, .type_ = .q8_0, .offset = 0 },
+    };
+    const model: gguf.GGUFFile = .{ .version = .v3, .tensor_count = 2, .metadata = .empty, .tensors = .fromOwnedSlice(&tensors), .tensor_data_offset = 0, .allocator = allocator };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bytes = try qwen4_drafter_file.testFile(allocator, 40);
+    defer allocator.free(bytes);
+    try tmp.dir.writeFile(host_io.io, .{ .sub_path = "dflash.gguf", .data = bytes });
+    const path = try tmp.dir.realPathFileAlloc(host_io.io, "dflash.gguf", allocator);
+    defer allocator.free(path);
+    try std.testing.expect(draftsBlocks(allocator, path, config, &model));
+    try std.testing.expect(!draftsBlocks(allocator, "/no/such/file", config, &model));
+    // A fine-tuned file's table in 5 bits, which the drafter cannot read.
+    tensors[0].type_ = .q5_k;
+    try std.testing.expect(!draftsBlocks(allocator, path, config, &model));
+    tensors[0].type_ = .q8_0;
+    config.architecture = .muse_glimmer;
+    try std.testing.expect(!draftsBlocks(allocator, path, config, &model));
 }
 
 test "managed models take an installed companion file unless the operator overrides it" {
@@ -1402,6 +1460,10 @@ test "inspectCompanions counts the NextN block and block drafter installed besid
     try tmp.dir.writeFile(host_io.io, .{ .sub_path = catalog.mtp_sidecar_file_name, .data = file.written() });
     try tmp.dir.writeFile(host_io.io, .{ .sub_path = catalog.block_drafter_file_name, .data = "d" });
     try std.testing.expectEqual(Companions{ .nextn_bytes = 96, .drafter = is_rocm }, inspectCompanions(path, model, allocator));
+    // The block stays out where the drafter drafts in its place.
+    model.drafts_blocks = true;
+    try std.testing.expectEqual(Companions{ .drafter = is_rocm }, inspectCompanions(path, model, allocator));
+    model.drafts_blocks = false;
     // The expert cache holds the block's experts, and no drafter runs beside it.
     model.placement.expert_cache_bytes = 1;
     try std.testing.expectEqual(Companions{ .nextn_bytes = 64 }, inspectCompanions(path, model, allocator));

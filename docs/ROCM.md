@@ -272,24 +272,25 @@ also installs the Q8_0 MTP draft block as `mtp.gguf` beside the model, since 0.6
 the block drafter (below) as `dflash.gguf`, and in builds after 0.6.0 the encoder
 for [pictures](#pictures) as `vision.gguf`. The download is 36.2 GB in all.
 
-- **Memory.** About 21 GB of weights go to the card, plus 2 GB for the MTP
-  block. The 11.5 GB per-layer n-gram table stays in the file mapping and is
-  read from host memory. Leave that much RAM for the page cache.
+- **Memory.** About 21 GB of weights go to the card, plus 0.2 GB for the block
+  drafter. In builds after 0.6.0 the MTP block stays in its file where that one
+  drafts, which leaves 1.2 GiB more of the card free. The 11.5 GB per-layer
+  n-gram table stays in the file mapping and is read from host memory. Leave
+  that much RAM for the page cache.
 - **Context.** The managed id defaults to the model's whole window, 1,048,576
   tokens, in builds after 0.6.0 (393,216 in 0.6.0). Past 131,072 tokens the KV
   cache is Q8 (below). The cache of the first 262,144 tokens is on the card. A
   longer conversation keeps the rest in pinned system memory, which it takes as
-  it grows, 9.3 GiB for the whole window, and gives back when a shorter one
+  it grows, 8.4 GiB for the whole window, and gives back when a shorter one
   follows
   ([Past what the card holds](ROCM_NATIVE_CONTEXT.md#past-what-the-card-holds)).
-  On the R9700, 27.8 GiB is held after loading, run-time scratch included, and
-  the F16 weight cache for prompt processing takes what is left, up to a
-  31.4 GiB peak. A 392,959-token prompt prefills in 42.4 s, one of 1,015,125
+  On the R9700, 26.7 GiB is held after loading, run-time scratch included, and
+  the F16 weight cache for prompt processing brings that to 30.3 GiB. A 392,959-token prompt prefills in 42.4 s, one of 1,015,125
   tokens in 129.8 s, and codes planted at 10%, 50% and 90% of the longer one were
   all recalled. A prompt that does not fit the window is refused with HTTP 400.
 - **Less system memory.** The default takes only as much context as leaves 5 GiB
-  of the available system memory free, so a host with less than 14.3 GiB available
-  starts with a shorter one, and the log names the size. Below about 7 GiB it is
+  of the available system memory free, so a host with less than 13.4 GiB available
+  starts with a shorter one, and the log names the size. Below about 6.5 GiB it is
   393,216 tokens, all on the card. When a conversation grows past 262,144 tokens
   and less than 4 GiB would stay free, the request gets HTTP 503.
 - **Another window.** `-c 393216` keeps the whole cache on the card: a reply behind
@@ -334,8 +335,9 @@ for [pictures](#pictures) as `vision.gguf`. The download is 36.2 GB in all.
   `tools/rocm_lt_gemm_survey.cpp` and `tools/rocm_lt_gemm_table.py` measure a
   table for them and `tools/check_rocm_lt_abi.cpp` compiles against that
   version's `hipblaslt.h`.
-- **MTP.** Speculative decoding with the model's own MTP block is on by
-  default and keeps its speedup at long context. A greedy reply matches one
+- **MTP.** Speculative decoding is on by default and keeps its speedup at long
+  context. The block drafter (below) proposes the tokens, or the model's own MTP
+  block where that one is missing or cannot run. A greedy reply matches one
   decoded without drafting, except after a prompt-lookup draft of more than
   7 tokens, whose verify runs the prompt-processing kernels and can round a
   near-tie differently; `ZINC_MTP_LOOKUP_MAX=7` keeps every verify on
@@ -358,8 +360,9 @@ for [pictures](#pictures) as `vision.gguf`. The download is 36.2 GB in all.
   `ZINC_MTP_DRAFTS=N` fixes it. From 0.5.1, `ZINC_MTP_ADAPT_LOG=1` prints each
   cycle's count, acceptance and time, and the estimates, to stderr.
 - **Block drafter.** Since 0.6.0, `zinc model pull` also installs a
-  DFlash2 drafter, five small layers that propose seven tokens in one pass. With
-  one request slot (or on the command line) it drafts in place of the MTP block.
+  DFlash2 drafter, five small layers that propose seven tokens in one pass. It
+  drafts in place of the MTP block with one request slot (or on the command
+  line), and in builds after 0.6.0 with several slots too.
   For a model that is already installed, pull it again: only the drafter, 431 MB,
   is downloaded. `ZINC_DFLASH=off` goes back to the MTP block, and for a GGUF
   loaded by path `ZINC_DFLASH` names the drafter's file. It is
@@ -372,9 +375,9 @@ for [pictures](#pictures) as `vision.gguf`. The download is 36.2 GB in all.
   The target checks every proposal, so replies stay the same. On the R9700, code
   decodes at 416 tok/s instead of 334, a math solution at 461 instead of 326 and
   an explanation at 332 instead of 305; stories stay at 209, and long essays and
-  sampled replies are 2-3% slower. It holds 193 MiB of VRAM. The MTP block still
-  has to be there, and it drafts wherever the block drafter cannot: with several
-  slots, for a GGUF whose token table or head is not Q8_0, and on 16 GB cards.
+  sampled replies are 2-3% slower. It holds 193 MiB of VRAM, and 21 MiB more for
+  each further slot. The MTP block drafts where the block drafter cannot: for a
+  GGUF whose token table or head is not Q8_0, and on 16 GB cards.
   How it works is in the
   [decode notes](ROCM_QWEN4_DECODE_NOTES.md#the-block-drafter).
 - **Serving.** Qwen4 serves one request at a time unless `--parallel N`
@@ -390,17 +393,17 @@ for [pictures](#pictures) as `vision.gguf`. The download is 36.2 GB in all.
   context and cache format, bit for bit. A request that asks for a
   temperature samples with its own sampler and seed (see Sampling), so a
   seeded reply does not depend on which requests share its passes. Since
-  0.6.0 the slots also draft, while one to six requests decode. One drafts as it would on a one-slot server. Two to four
-  decode in one pass that holds each one's last token and a draft of the next.
-  A pass has at most eight rows, so of five requests the three oldest draft
-  and of six the two oldest; until those are done, the others get a token every
-  14 ms instead of 11 to 12. Seven or eight share passes without drafts.
-  On the R9700, a request alone on a 4-slot server decodes at 232 tok/s
-  greedy (400-token replies) instead of about 154, two together at 345
-  in all instead of 270, three at 400 instead of 364, four at 470 instead
-  of 417, five at 488 instead of 441 and six at 522 instead of 494. Every reply is the
-  same with and without drafts, whichever requests come and go. The draft
-  head reads each prompt too, which adds 1 to 2% to its time.
+  0.6.0 the slots also draft, while one to six requests decode. In builds after
+  0.6.0 the block drafter proposes for all of them at once: seven tokens for each
+  of two requests, three for each of three to five and one for each of six. Up to
+  eight rows then go through the model in one pass, each request's last token and
+  the proposals most likely to be right. Seven or eight requests share passes
+  without drafts. On the R9700 a mix of coding, math, writing and chat tasks at
+  temperature 0.7 decodes at 306 tok/s for one request on an 8-slot server, 390
+  for two and 460 for four, instead of 0.6.0's 280, 347 and 451, and at 485 for
+  eight (487). Every reply is the same with and without drafts, whichever requests
+  come and go. The [decode
+  notes](ROCM_QWEN4_DECODE_NOTES.md#block-drafts-for-several-requests) have more.
   `ZINC_SLOT_MTP_REQUESTS=N` drafts only while at most N requests decode, and
   `ZINC_SLOT_MTP=0` turns drafting off. A shared pass writes what its tokens
   change in each slot's recurrent state, 25 KB a layer, and stores the whole
@@ -427,15 +430,14 @@ for [pictures](#pictures) as `vision.gguf`. The download is 36.2 GB in all.
   prompt's own came after 24.2 s instead of 19.3.
   `ZINC_PROMPT_TURN_MS` sets the time to read (300), of which the replies get a
   third; 0 reads every prompt to its end first, as 0.5.1 does.
-  On the R9700 with the drafting sidecar attached, as a managed install has
-  it, 2, 4 and 8 slots hold 27.4, 28.0 and 28.7 GiB once loaded, all the
-  memory they share included. Prompts then fill the F16 weight cache, up to
+  On the R9700, 2, 4 and 8 slots hold 26.4, 27.1 and 27.7 GiB once loaded, the
+  drafter and all the memory they share included. Prompts then fill the F16 weight cache, up to
   31.6 GiB of 31.9 at most. On 2026-12-26, eight 512-token replies after 57- to
   61-token prompts decode at 573 tok/s in total, counting the tokens all
   clients receive per second while every request decodes (0.5.1: 467), four
   at 472 (346) and two at 352 (226). Each request is slower than one alone, at
-  70 tok/s with eight, and a one-slot server also has the block drafter, so one
-  user is better served by one slot.
+  70 tok/s with eight, and a one-slot server has the longer default context, so
+  one user is better served by one slot.
   `ZINC_QWEN4_SLOTS=serial` decodes the slots one after another, the
   reference `tools/validate_rocm_qwen4_slots.mjs` checks the pass against.
   Past 2,051 tokens the attention layers switch to QSA sparse attention,

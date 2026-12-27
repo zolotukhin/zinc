@@ -5,6 +5,9 @@
 // pass over eight positions: that token and seven masks. They also attend to up to
 // 2,032 positions before it, whose keys and values come from the target's activations
 // there: the inputs of five of its recurrent layers (dflash_mix, dflash_context).
+// The launches of a draft take sets of eight rows, one after another in every buffer: a
+// set has one text, or the first four rows of two, or the first two of four. No row sees
+// those after it, so that a draft can stop before the eighth.
 //
 // The target checks every proposal, so nothing here has to repeat another kernel's
 // words. The weights are a 4-bit copy of the file's 8-bit ones (dflash_quantize) and
@@ -104,7 +107,8 @@ __device__ __forceinline__ void normalize(Columns& v, float (&parts)[kTokens][8]
 }
 // Mix each token with the one before it. Every 16 columns have two weights of their
 // own a token (`dyn`) on top of the layer's (`base`).
-__device__ __forceinline__ void convolve(Columns& v, const float* base, const float* dyn) {
+// A text's first token has none.
+__device__ __forceinline__ void convolve(Columns& v, const float* base, const float* dyn, unsigned length) {
 #pragma unroll
     for (unsigned k = 0; k < 8u; ++k) {
         const unsigned c = 256u * k + threadIdx.x;
@@ -114,7 +118,7 @@ __device__ __forceinline__ void convolve(Columns& v, const float* base, const fl
         for (unsigned t = 0; t < kTokens; ++t) {
             const float x = v[t][k];
             v[t][k] = fmaf(b0 + dyn[t * kDyn + (c >> 4)], x, (b1 + dyn[t * kDyn + 128u + (c >> 4)]) * before);
-            before = x;
+            before = ((t + 1u) & (length - 1u)) != 0u ? x : 0.0f;
         }
     }
 }
@@ -220,24 +224,29 @@ template<int C> __device__ __forceinline__ void clear(float (&v)[C]) {
     for (int i = 0; i < C; ++i) v[i] = 0.0f;
 }
 
+// Tokens of each text: 8, 4 or 2.
+struct TextPush { unsigned length; };
+
 // x = `norm` times h over its root mean square, and y = w x for `rows` rows of 2,048
-// columns. grid = rows / 16, eight blocks or more.
-struct ProjectPush { unsigned rows; };
+// columns. With `skip` = 1 x is without each text's first token.
+// grid = {sets, rows / 16: 8 or more}.
+struct ProjectPush { unsigned rows, skip, length; };
 extern "C" __global__ __launch_bounds__(256) void dflash_project(const float* h, const float* norm, const unsigned char* w, float* x, float* y, ProjectPush pc) {
     __shared__ Input in;
     __shared__ float parts[kTokens][8];
-    const unsigned me = threadIdx.x, lane = me & 31u, row = blockIdx.x * 16u + (me >> 5) * 2u;
+    const unsigned me = threadIdx.x, lane = me & 31u, set = blockIdx.x, row = blockIdx.y * 16u + (me >> 5) * 2u;
     Rows<2> a;
     a.load(0, w + (size_t)row * kRecord);
     a.load(1, w + (size_t)(row + 1u) * kRecord);
     Columns v;
-    load_columns(v, h, kTokens - 1u);
+    load_columns(v, h + (size_t)set * (kTokens * kWidth), kTokens - 1u);
     normalize(v, parts, norm);
+    const unsigned to = set * kTokens + blockIdx.y, before = pc.skip * ((to >> __builtin_ctz(pc.length)) + 1u);
 #pragma unroll
     for (unsigned t = 0; t < kTokens; ++t)
-        if (blockIdx.x == t)
+        if (blockIdx.y == t && (t & (pc.length - 1u)) >= pc.skip)
 #pragma unroll
-            for (unsigned k = 0; k < 8u; ++k) x[t * kWidth + 256u * k + me] = v[t][k];
+            for (unsigned k = 0; k < 8u; ++k) x[(size_t)(to - before) * kWidth + 256u * k + me] = v[t][k];
     store_input(in, v);
     float sums[2 * kTokens];
     clear(sums);
@@ -245,14 +254,15 @@ extern "C" __global__ __launch_bounds__(256) void dflash_project(const float* h,
     zinc_warp_sums<2 * kTokens>(sums, lane);
     if ((lane & zinc_warp_sums_copies<2 * kTokens>()) != 0u) return;
     const unsigned i = zinc_warp_sums_base<2 * kTokens>(lane);
-    y[(i & 7u) * pc.rows + row + (i >> 3)] = sums[0];
+    y[(set * kTokens + (i & 7u)) * pc.rows + row + (i >> 3)] = sums[0];
 }
 
-// The convolved x times Q's 2,048 rows (grid blocks 0 .. 63), K's and V's 256 (64 .. 79).
+// The convolved x times Q's 2,048 rows (blocks 0 .. 63), K's and V's 256 (64 .. 79).
+// grid = {sets, 80}.
 extern "C" __global__ __launch_bounds__(256) void dflash_qkv(const float* x, const float* base, const float* dyn, const unsigned char* wq, const unsigned char* wk,
-                                                             const unsigned char* wv, float* q, float* k, float* v) {
+                                                             const unsigned char* wv, float* q, float* k, float* v, TextPush pc) {
     __shared__ Input in;
-    const unsigned lane = threadIdx.x & 31u, b = blockIdx.x, rows = b < 64u ? 2048u : 256u;
+    const unsigned lane = threadIdx.x & 31u, set = blockIdx.x, b = blockIdx.y, rows = b < 64u ? 2048u : 256u;
     const unsigned row = (b < 64u ? b : b & 7u) * 32u + (threadIdx.x >> 5) * 4u;
     const unsigned char* w = b < 64u ? wq : b < 72u ? wk : wv;
     float* y = b < 64u ? q : b < 72u ? k : v;
@@ -260,33 +270,34 @@ extern "C" __global__ __launch_bounds__(256) void dflash_qkv(const float* x, con
 #pragma unroll
     for (int r = 0; r < 4; ++r) a.load(r, w + (size_t)(row + (unsigned)r) * kRecord);
     Columns c;
-    load_columns(c, x, kTokens - 1u);
-    convolve(c, base, dyn);
+    load_columns(c, x + (size_t)set * (kTokens * kWidth), kTokens - 1u);
+    convolve(c, base, dyn + set * (kTokens * kDyn), pc.length);
     store_input(in, c);
     float sums[4 * kTokens];
     clear(sums);
     a.add(in, sums);
     zinc_warp_sums<4 * kTokens>(sums, lane);
     const unsigned i = zinc_warp_sums_base<4 * kTokens>(lane);
-    y[(i & 7u) * rows + row + (i >> 3)] = sums[0];
+    y[(set * kTokens + (i & 7u)) * rows + row + (i >> 3)] = sums[0];
 }
 
 // h += the convolved products of 32 rows, of which `out` has [row][token].
-__device__ __forceinline__ void add_residual(const float (&out)[32][kTokens], float* h, const float* base, const float* dyn, unsigned row0) {
+__device__ __forceinline__ void add_residual(const float (&out)[32][kTokens], float* h, const float* base, const float* dyn, unsigned row0, unsigned set, unsigned length) {
     const unsigned r = threadIdx.x >> 3, t = threadIdx.x & 7u, row = row0 + r;
-    const float before = t != 0u ? out[r][t - 1u] : 0.0f;
-    h[t * kWidth + row] += fmaf(base[row] + dyn[t * kDyn + (row >> 4)], out[r][t], (base[kWidth + row] + dyn[t * kDyn + 128u + (row >> 4)]) * before);
+    const float before = (t & (length - 1u)) != 0u ? out[r][t - 1u] : 0.0f;
+    dyn += set * (kTokens * kDyn);
+    h[(set * kTokens + t) * kWidth + row] += fmaf(base[row] + dyn[t * kDyn + (row >> 4)], out[r][t], (base[kWidth + row] + dyn[t * kDyn + 128u + (row >> 4)]) * before);
 }
-// The attention's output projection. grid = 64.
-extern "C" __global__ __launch_bounds__(256) void dflash_out(const float* a, const unsigned char* w, const float* base, const float* dyn, float* h) {
+// The attention's output projection. grid = {sets, 64}.
+extern "C" __global__ __launch_bounds__(256) void dflash_out(const float* a, const unsigned char* w, const float* base, const float* dyn, float* h, TextPush pc) {
     __shared__ Input in;
     __shared__ float out[32][kTokens];
-    const unsigned lane = threadIdx.x & 31u, wid = threadIdx.x >> 5, row = blockIdx.x * 32u;
+    const unsigned lane = threadIdx.x & 31u, wid = threadIdx.x >> 5, set = blockIdx.x, row = blockIdx.y * 32u;
     Rows<4> m;
 #pragma unroll
     for (int r = 0; r < 4; ++r) m.load(r, w + (size_t)(row + wid * 4u + (unsigned)r) * kRecord);
     Columns v;
-    load_columns(v, a, kTokens - 1u);
+    load_columns(v, a + (size_t)set * (kTokens * kWidth), kTokens - 1u);
     store_input(in, v);
     float sums[4 * kTokens];
     clear(sums);
@@ -295,17 +306,17 @@ extern "C" __global__ __launch_bounds__(256) void dflash_out(const float* a, con
     const unsigned i = zinc_warp_sums_base<4 * kTokens>(lane);
     out[wid * 4u + (i >> 3)][i & 7u] = sums[0];
     shared_barrier();
-    add_residual(out, h, base, dyn, row);
+    add_residual(out, h, base, dyn, row, set, pc.length);
 }
 
 // silu(gate x) * (up x) of the convolved x, as int8 with a scale and a bias for each 32
-// of the 6,144 values. grid = 96, 64 rows of both a block: six waves a SIMD hold all of
-// them at once.
+// of the 6,144 values. grid = {sets, 96}, 64 rows of both a block: six waves a SIMD hold
+// all of one set's at once.
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) void dflash_gate_up(const float* x, const float* base, const float* dyn, const unsigned char* wg, const unsigned char* wu,
-                                                                 signed char* q, float* scale, int* bias) {
+                                                                 signed char* q, float* scale, int* bias, TextPush pc) {
     __shared__ Input in;
     __shared__ float act[kTokens][64];
-    const unsigned lane = threadIdx.x & 31u, wid = threadIdx.x >> 5, row0 = blockIdx.x * 64u;
+    const unsigned lane = threadIdx.x & 31u, wid = threadIdx.x >> 5, set = blockIdx.x, row0 = blockIdx.y * 64u;
     Rows<4> m[4]; // gate's two rows, then up's
     const auto fetch = [&](unsigned p) {
 #pragma unroll
@@ -315,8 +326,8 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
     fetch(1u);
     {
         Columns c;
-        load_columns(c, x, kTokens - 1u);
-        convolve(c, base, dyn);
+        load_columns(c, x + (size_t)set * (kTokens * kWidth), kTokens - 1u);
+        convolve(c, base, dyn + set * (kTokens * kDyn), pc.length);
         store_input(in, c);
     }
 #pragma unroll
@@ -343,7 +354,7 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
         int sum = code;
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) sum += zinc_shfl_xor(sum, o);
-        const unsigned group = wid * (kFf / 32u) + blockIdx.x * 2u + f;
+        const unsigned group = (set * kTokens + wid) * (kFf / 32u) + blockIdx.y * 2u + f;
         q[group * 32u + lane] = (signed char)code;
         if (lane == 0u) {
             scale[group] = step;
@@ -352,12 +363,12 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
     }
 }
 
-// The feed-forward's down projection. grid = 64.
+// The feed-forward's down projection. grid = {sets, 64}.
 extern "C" __global__ __launch_bounds__(256) void dflash_down(const signed char* q, const float* scale, const int* bias, const unsigned char* w, const float* base,
-                                                              const float* dyn, float* h) {
+                                                              const float* dyn, float* h, TextPush pc) {
     __shared__ Input in[3];
     __shared__ float out[32][kTokens];
-    const unsigned lane = threadIdx.x & 31u, wid = threadIdx.x >> 5, row = blockIdx.x * 32u;
+    const unsigned lane = threadIdx.x & 31u, wid = threadIdx.x >> 5, set = blockIdx.x, row = blockIdx.y * 32u;
     Rows<4> m[3];
 #pragma unroll
     for (unsigned p = 0; p < 3u; ++p)
@@ -367,7 +378,7 @@ extern "C" __global__ __launch_bounds__(256) void dflash_down(const signed char*
 #pragma unroll
     for (unsigned n = 0; n < 12u; ++n) {
         const unsigned i = lane + 32u * n, group = i >> 1, j = (i & 1u) * 4u;
-        const uint4 a = ((const uint4*)(q + wid * kFf))[i];
+        const uint4 a = ((const uint4*)(q + (set * kTokens + wid) * kFf))[i];
         Input& part = in[n >> 2];
         part.q[wid][j][group & 63u] = a.x;
         part.q[wid][j + 1u][group & 63u] = a.y;
@@ -377,8 +388,8 @@ extern "C" __global__ __launch_bounds__(256) void dflash_down(const signed char*
 #pragma unroll
     for (unsigned n = 0; n < 6u; ++n) {
         const unsigned group = lane + 32u * n;
-        in[n >> 1].scale[wid][group & 63u] = scale[wid * (kFf / 32u) + group];
-        in[n >> 1].bias[wid][group & 63u] = bias[wid * (kFf / 32u) + group];
+        in[n >> 1].scale[wid][group & 63u] = scale[(set * kTokens + wid) * (kFf / 32u) + group];
+        in[n >> 1].bias[wid][group & 63u] = bias[(set * kTokens + wid) * (kFf / 32u) + group];
     }
     shared_barrier();
     float sums[4 * kTokens];
@@ -389,7 +400,7 @@ extern "C" __global__ __launch_bounds__(256) void dflash_down(const signed char*
     const unsigned i = zinc_warp_sums_base<4 * kTokens>(lane);
     out[wid * 4u + (i >> 3)][i & 7u] = sums[0];
     shared_barrier();
-    add_residual(out, h, base, dyn, row);
+    add_residual(out, h, base, dyn, row, set, pc.length);
 }
 
 // ---- Attention ----------------------------------------------------------------------
@@ -422,17 +433,31 @@ __device__ __forceinline__ void finish_vector(float (&v)[8][8], const float* nor
 __device__ __forceinline__ Half8 halves(const float (&v)[8]) {
     return Half8{(_Float16)v[0], (_Float16)v[1], (_Float16)v[2], (_Float16)v[3], (_Float16)v[4], (_Float16)v[5], (_Float16)v[6], (_Float16)v[7]};
 }
-// The cache: `capacity` positions a layer, the keys as [position][2 heads][128], the
-// values as [16 positions][2 heads][128][position of the 16].
+// The cache: `capacity` positions a layer and slot, the keys as [position][2 heads][128],
+// the values as [16 positions][2 heads][128][position of the 16]. A slot's five layers lie
+// together.
 //
-// grid = {2 key heads, 4 pairs of tokens}, block = 512. A block has 16 queries: two
+// grid = {2 key heads, pairs of tokens, texts}, block = 512. A block has 16 queries: two
 // tokens times the eight heads that share a key head. Its waves split the keys: first
-// the block's own eight, of which a token sees those up to itself, then the cache's
+// the text's `length` own, of which a token sees those up to itself, then the cache's
 // from `start` to `position`, 16 at a time.
-struct AttentionPush { unsigned position, start, capacity; };
+enum { kLayers = 5, kTexts = 8 };
+struct Place { unsigned position, start, slot; };
+struct AttentionPush { unsigned capacity, length; Place text[kTexts]; };
 extern "C" __global__ __launch_bounds__(512) void dflash_attention(const float* q, const float* k, const float* v, const float* q_norm, const float* k_norm, const float2* turns,
-                                                                   const _Float16* keys, const _Float16* values, float* out, AttentionPush pc) {
+                                                                   const _Float16* keys, const _Float16* values, float* out, AttentionPush push) {
     enum { kWaves = 16, kMine = 8 };
+    const struct { unsigned position, start, capacity, length; } pc = {push.text[blockIdx.z].position, push.text[blockIdx.z].start, push.capacity, push.length};
+    {
+        const size_t cache = (size_t)push.text[blockIdx.z].slot * kLayers * pc.capacity * (2u * kHead);
+        keys += cache;
+        values += cache;
+        const unsigned row = blockIdx.z * pc.length;
+        q += (size_t)row * kWidth;
+        out += (size_t)row * kWidth;
+        k += row * (2u * kHead);
+        v += row * (2u * kHead);
+    }
     __shared__ float peaks[kWaves][16], totals[kWaves][16], swap[kWaves][16][32];
     const unsigned lane = threadIdx.x & 31u, wid = threadIdx.x >> 5, n = lane & 15u, half = (lane >> 4) * 8u, g = blockIdx.x;
     const unsigned token = blockIdx.y * 2u + (n >> 3), head = g * 8u + (n & 7u);
@@ -463,7 +488,7 @@ extern "C" __global__ __launch_bounds__(512) void dflash_attention(const float* 
 #pragma unroll
             for (unsigned j = 0; j < 8u; ++j)
 #pragma unroll
-                for (unsigned i = 0; i < 8u; ++i) a[j][i] = n < kTokens ? k[(n & 7u) * 256u + g * kHead + 16u * j + half + i] : 0.0f;
+                for (unsigned i = 0; i < 8u; ++i) a[j][i] = n < pc.length ? k[(n & 7u) * 256u + g * kHead + 16u * j + half + i] : 0.0f;
             finish_vector(a, k_norm, turns, pc.position + (n & 7u));
 #pragma unroll
             for (unsigned j = 0; j < 8u; ++j) c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(halves(a[j]), query[j], c);
@@ -511,7 +536,7 @@ extern "C" __global__ __launch_bounds__(512) void dflash_attention(const float* 
             for (unsigned j = 0; j < 8u; ++j) {
                 float c[8];
 #pragma unroll
-                for (unsigned i = 0; i < 8u; ++i) c[i] = half == 0u ? v[i * 256u + g * kHead + 16u * j + n] : 0.0f;
+                for (unsigned i = 0; i < 8u; ++i) c[i] = half == 0u && i < pc.length ? v[i * 256u + g * kHead + 16u * j + n] : 0.0f;
                 b[j] = halves(c);
             }
         } else {
@@ -592,10 +617,12 @@ extern "C" __global__ __launch_bounds__(256) void dflash_mix(const float* x, con
     *to = pc.first == 0u ? sums[0] : *to + sums[0];
 }
 
-// The keys and values of all five layers for tokens at `position` and on, from what
-// dflash_mix left of their taps. `w` has the K and V rows of a layer after another.
+// The keys and values of all five layers for `tokens` tokens, from what dflash_mix left of
+// their taps: token t is row[t]'s, or with `run` the t-th of a text from row[0]'s position
+// on. A token of no slot is left out. `w` has the K and V rows of a layer after another.
 // grid = {20: layer, head, K or V, tokens / 8}.
-struct ContextPush { unsigned tokens, position, capacity; };
+enum { kContextRows = 32, kNoSlot = 0xffffffffu };
+struct ContextPush { unsigned tokens, run, capacity; struct { unsigned slot, position; } row[kContextRows]; };
 extern "C" __global__ __launch_bounds__(256) void dflash_context(const float* x, const float* norm, const unsigned char* w, const float* k_norm, const float2* turns,
                                                                  _Float16* keys, _Float16* values, ContextPush pc) {
     __shared__ Input in;
@@ -628,9 +655,11 @@ extern "C" __global__ __launch_bounds__(256) void dflash_context(const float* x,
         out[32u * p + 4u * wid + (i >> 3)][i & 7u] = sums[0];
     }
     shared_barrier();
-    if (wid > last) return; // wave t finishes token t
-    const unsigned position = pc.position + t0 + wid, at = position % pc.capacity;
-    const size_t ring = (size_t)layer * pc.capacity * (2u * kHead);
+    // Wave t finishes token t.
+    const unsigned entry = pc.run != 0u ? 0u : __builtin_amdgcn_readfirstlane((int)min(t0 + wid, (unsigned)kContextRows - 1u)), slot = pc.row[entry].slot;
+    if (wid > last || slot == kNoSlot) return;
+    const unsigned position = pc.row[entry].position + (pc.run != 0u ? t0 + wid : 0u), at = position % pc.capacity;
+    const size_t ring = (size_t)(slot * kLayers + layer) * pc.capacity * (2u * kHead);
     float a[4];
 #pragma unroll
     for (unsigned k = 0; k < 4u; ++k) a[k] = out[lane + 32u * k][wid];
