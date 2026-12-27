@@ -2143,8 +2143,8 @@
           reader.readAsDataURL(file);
         });
       }
-      // PNG and JPEG files go to the server as they are. It reads no others, so
-      // those are drawn as a JPEG, and so are files that are needlessly large.
+      // Files in the formats that the server reads go there as they are. Others
+      // are drawn as a JPEG, and so are files that are needlessly large.
       async function pictureUrl(file) {
         const image = new Image();
         const source = URL.createObjectURL(file);
@@ -2152,7 +2152,11 @@
           image.src = source;
           await image.decode();
           const pixels = image.naturalWidth * image.naturalHeight;
-          if (/^image\/(png|jpeg)$/.test(file.type) && file.size <= 4 << 20 && pixels <= 16e6)
+          if (
+            /^image\/(png|jpeg|webp|gif)$/.test(file.type) &&
+            file.size <= 4 << 20 &&
+            pixels <= 16e6
+          )
             return await readFileUrl(file);
           // The model reads 4,096 squares of 28 pixels at most.
           const scale = Math.min(1, Math.sqrt((4096 * 28 * 28) / pixels));

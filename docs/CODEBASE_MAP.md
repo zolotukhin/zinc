@@ -53,7 +53,7 @@ src/
 │   ├── memory_usage.zig         # Device memory figures reported by the native server
 │   └── session_reuse_policy.zig # Automatic chat session reuse policy
 ├── image/
-│   ├── picture.zig              # Tells PNG from JPEG and holds the decoded pixels
+│   ├── picture.zig              # Tells the formats apart and holds the decoded pixels
 │   ├── png.zig                  # PNG decoder
 │   ├── jpeg.zig                 # JPEG decoder, baseline and progressive
 │   ├── webp.zig                 # WebP decoder, lossy and lossless

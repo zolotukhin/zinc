@@ -1,19 +1,22 @@
-//! Turn the PNG or JPEG bytes of a chat request into RGB pixels.
+//! Turn the PNG, JPEG, WebP or GIF bytes of a chat request into RGB pixels.
 //! @section API Server
 //!
 //! `decode` recognises a picture by its first bytes, never by a file name or a
 //! declared type. What comes back is always tightly packed 8-bit RGB: grey and
 //! palette pictures are expanded, transparent pixels are blended over white,
-//! and a photo that carries an EXIF orientation is turned upright.
+//! and a photo that carries an EXIF orientation is turned upright. Of an
+//! animation, the first frame counts.
 //! `resize.zig` then brings it to the size the vision model wants.
 //!
 //! The bytes come from the network and a ReleaseFast build checks nothing by
 //! itself. So the decoders check every length, index and size where they read
 //! it, and report a file that lies about itself as `error.CorruptPicture`.
 const std = @import("std");
+const gif = @import("gif.zig");
 const jpeg = @import("jpeg.zig");
 const png = @import("png.zig");
 const resize = @import("resize.zig");
+const webp = @import("webp.zig");
 
 /// A decoded picture that owns its pixels.
 pub const Picture = struct {
@@ -53,7 +56,7 @@ pub const Limits = struct {
 /// Why a picture could not be decoded. Each has a message of its own for the
 /// person who sent it, so the names do not collide with the server's errors.
 pub const DecodeError = error{
-    /// Neither a PNG nor a JPEG. `formatName` may tell what it is.
+    /// None of the four. `formatName` may tell what it is.
     UnsupportedPictureFormat,
     /// Wider, higher or with more pixels than the limits allow.
     PictureTooLarge,
@@ -65,7 +68,7 @@ pub const DecodeError = error{
     OutOfMemory,
 };
 
-/// Decode a PNG or JPEG file into RGB.
+/// Decode a PNG, JPEG, WebP or GIF file into RGB.
 /// @param gpa Allocator for the pixels and for the memory used meanwhile.
 /// @param bytes The whole file.
 /// @param limits The largest size to accept.
@@ -73,11 +76,13 @@ pub const DecodeError = error{
 pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) DecodeError!Picture {
     if (std.mem.startsWith(u8, bytes, png.signature)) return png.decode(gpa, bytes, limits);
     if (std.mem.startsWith(u8, bytes, jpeg.signature)) return jpeg.decode(gpa, bytes, limits);
+    if (gif.isGif(bytes)) return gif.decode(gpa, bytes, limits);
+    if (webp.isWebp(bytes)) return webp.decode(gpa, bytes, limits);
     return error.UnsupportedPictureFormat;
 }
 
 /// Name the format of a file by its first bytes, so that a message can say
-/// what was sent instead of a PNG or JPEG.
+/// what was sent instead of one that can be read.
 /// @param bytes The file, or at least its first few hundred bytes.
 /// @returns A short name for people, or null for anything unknown.
 pub fn formatName(bytes: []const u8) ?[]const u8 {
@@ -85,8 +90,6 @@ pub fn formatName(bytes: []const u8) ?[]const u8 {
     for ([_]Magic{
         .{ png.signature, "PNG" },
         .{ jpeg.signature, "JPEG" },
-        .{ "GIF87a", "GIF" },
-        .{ "GIF89a", "GIF" },
         .{ "BM", "BMP" },
         .{ "II*\x00", "TIFF" },
         .{ "MM\x00*", "TIFF" },
@@ -96,10 +99,9 @@ pub fn formatName(bytes: []const u8) ?[]const u8 {
     }) |magic| {
         if (std.mem.startsWith(u8, bytes, magic[0])) return magic[1];
     }
-    if (bytes.len >= 12) {
-        if (std.mem.eql(u8, bytes[0..4], "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) return "WebP";
-        if (std.mem.eql(u8, bytes[4..8], "ftyp")) return mediaBrand(bytes);
-    }
+    if (gif.isGif(bytes)) return "GIF";
+    if (webp.isWebp(bytes)) return "WebP";
+    if (bytes.len >= 12 and std.mem.eql(u8, bytes[4..8], "ftyp")) return mediaBrand(bytes);
     if (isSvg(bytes)) return "SVG";
     return null;
 }
@@ -205,15 +207,22 @@ pub fn exifOrientation(tiff: []const u8) ?u8 {
 }
 
 test {
+    _ = gif;
     _ = jpeg;
     _ = png;
     _ = resize;
+    _ = webp;
 }
 
 const testing = std.testing;
 
 test "the first bytes decide about the decoder" {
-    for ([_][]const u8{ @embedFile("testdata/filters.png"), @embedFile("testdata/2x2.jpg") }) |file| {
+    for ([_][]const u8{
+        @embedFile("testdata/filters.png"),
+        @embedFile("testdata/2x2.jpg"),
+        @embedFile("testdata/palette_8bit.webp"),
+        @embedFile("testdata/interlaced.gif"),
+    }) |file| {
         var got = try decode(testing.allocator, file, .{});
         defer got.deinit(testing.allocator);
         try testing.expectEqual([2]u32{ 23, 22 }, [2]u32{ got.width, got.height });
@@ -222,7 +231,7 @@ test "the first bytes decide about the decoder" {
         // Enough to know the format, but there is no picture.
         try testing.expectError(error.CorruptPicture, decode(testing.failing_allocator, file[0..12], .{}));
     }
-    for ([_][]const u8{ "", "\x89PN", "\xff\xd8", "GIF89a", "<svg/>", "hello" }) |file| {
+    for ([_][]const u8{ "", "\x89PN", "\xff\xd8", "GIF88a", "RIFF\x04\x00\x00\x00WAVE", "<svg/>", "hello" }) |file| {
         try testing.expectError(error.UnsupportedPictureFormat, decode(testing.failing_allocator, file, .{}));
     }
 }

@@ -212,7 +212,7 @@ fn decode(gpa: std.mem.Allocator, reader: *const Reader, part: Part, number: usi
     defer gpa.free(file);
     var whole = decoder.decode(gpa, file, .{}) catch |err| return switch (err) {
         error.OutOfMemory => |e| e,
-        error.UnsupportedPictureFormat => problem.say("Picture {d} is {s}; PNG and JPEG files can be read.", .{ number, decoder.formatName(file) orelse "of an unknown format" }),
+        error.UnsupportedPictureFormat => problem.say("Picture {d} is {s}; PNG, JPEG, WebP and GIF files can be read.", .{ number, decoder.formatName(file) orelse "of an unknown format" }),
         error.PictureTooLarge => problem.say("Picture {d} is too large; the most are 64 million pixels, and 30,000 along a side.", .{number}),
         error.CorruptPicture => problem.say("Picture {d} is damaged or incomplete.", .{number}),
         error.UnsupportedPictureVariant => problem.say("Picture {d} is of a rare kind of {s} that cannot be read.", .{ number, decoder.formatName(file) orelse "file" }),
@@ -238,7 +238,7 @@ fn decode(gpa: std.mem.Allocator, reader: *const Reader, part: Part, number: usi
 fn fileOf(gpa: std.mem.Allocator, url: []const u8, number: usize, problem: *Problem) ![]u8 {
     const scheme = "data:";
     if (url.len < scheme.len or !std.ascii.eqlIgnoreCase(url[0..scheme.len], scheme))
-        return problem.say("Picture {d} has to be in the request itself, as a data:image/png;base64 or data:image/jpeg;base64 URL.", .{number});
+        return problem.say("Picture {d} has to be in the request itself: a PNG, JPEG, WebP or GIF file as base64 in a data: URL.", .{number});
     const comma = std.mem.findScalar(u8, url, ',') orelse url.len;
     if (!std.ascii.endsWithIgnoreCase(url[0..comma], ";base64")) return problem.say("Picture {d} has to be base64 in its data: URL.", .{number});
     // Encoders differ in the padding at the end, and some break the lines.
@@ -341,8 +341,10 @@ test "known pictures leave all together when there are too many" {
     try testing.expectEqual(1, list.map.count());
 }
 
-/// A grey PNG, 2 pixels wide and 1 high.
+/// Two grey pixels side by side.
 const small_png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAAAAADRSSBWAAAAC0lEQVR42mPQOAEAARsA8TGtiOcAAAAASUVORK5CYII=";
+const small_webp = "UklGRiIAAABXRUJQVlA4TBYAAAAvAQAAAA9wFNCjgB4FdP4DDxWI6H8A";
+const small_gif = "R0lGODlhAgABAIAAACgoKMjIyCwAAAAAAgABAAACAkQKADs=";
 
 test "a data URL becomes pixels, and anything else says what is wrong" {
     var problem: Problem = .{};
@@ -370,14 +372,16 @@ test "a data URL becomes pixels, and anything else says what is wrong" {
     }
     const reader = &readers[0];
     {
-        // Two new files, and room for the pixels of one.
-        const list = try readKeeping(testing.allocator, reader, &.{ .{ .url = "data:;base64," ++ small_png }, .{ .url = "data:;base64, " ++ small_png } }, 200, 28 * 28 * 3, &problem);
+        // Three new files of the same pixels, and room for those of one.
+        const list = try readKeeping(testing.allocator, reader, &.{ .{ .url = "data:;base64," ++ small_png }, .{ .url = "data:;base64," ++ small_webp }, .{ .url = "data:;base64, " ++ small_gif } }, 200, 28 * 28 * 3, &problem);
         defer free(testing.allocator, list);
         try testing.expectEqual(null, list[0].source);
-        const pixels = try list[1].open(testing.allocator);
-        defer list[1].close(testing.allocator, pixels);
-        try testing.expectEqual(0, list[1].pixels.len);
-        try testing.expectEqualSlices(u8, list[0].pixels, pixels);
+        for (list[1..]) |*p| {
+            const pixels = try p.open(testing.allocator);
+            defer p.close(testing.allocator, pixels);
+            try testing.expectEqual(0, p.pixels.len);
+            try testing.expectEqualSlices(u8, list[0].pixels, pixels);
+        }
     }
     for ([_]struct { []const u8, []const u8 }{
         .{ "https://example.com/a.png", "in the request itself" },
@@ -385,7 +389,11 @@ test "a data URL becomes pixels, and anything else says what is wrong" {
         .{ "data:image/png," ++ small_png, "has to be base64" },
         .{ "data:image/png;base64", "no valid base64" },
         .{ "data:image/png;base64,####", "no valid base64" },
-        .{ "data:image/png;base64,R0lGODlhAQABAAAAACw=", "is GIF; PNG and JPEG" },
+        .{ "data:image/bmp;base64,Qk0=", "is BMP; PNG, JPEG, WebP and GIF files can be read." },
+        .{ "data:image/tiff;base64,SUkqAA==", "is TIFF; PNG" },
+        .{ "data:image/svg+xml;base64,PHN2Zy8+", "is SVG; PNG" },
+        .{ "data:image/heic;base64,AAAAGGZ0eXBoZWlj", "is HEIC; PNG" },
+        .{ "data:image/avif;base64,AAAAGGZ0eXBhdmlm", "is AVIF; PNG" },
         .{ "data:image/png;base64,AAAA", "of an unknown format" },
         .{ "data:image/png;base64," ++ small_png[0..60], "damaged" },
     }) |bad| {
