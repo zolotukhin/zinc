@@ -78,11 +78,18 @@ test('row hashes parse from server logs and compare as multisets', () => {
   );
   expect(() => compareHashes('batched', solo, batched)).not.toThrow();
   const changed = parseHashes(
-    [line(40, 2, 2, 9, a, a), line(10, 1, 2, 7, a, a), line(11, 1, 1, 8, b, a)].join('\n'),
+    [line(40, 2, 2, 9, a, a), line(10, 1, 2, 7, b, b), line(11, 1, 1, 8, b, a)].join('\n'),
   );
   expect(() => compareHashes('batched', solo, changed)).toThrow(
     '1 of 3 solo row hashes missing, 1 unexpected',
   );
+  // Scores count too, but not those of a pass of more than eight rows.
+  const scored = (rows: number) =>
+    parseHashes(
+      [line(40, 2, 2, 9, a, a), line(10, 1, rows, 7, a, a), line(11, 1, 1, 8, b, a)].join('\n'),
+    );
+  expect(() => compareHashes('batched', solo, scored(8))).toThrow('1 rows have other scores');
+  expect(() => compareHashes('batched', solo, scored(9))).not.toThrow();
   expect(() => compareHashes('batched', solo, batched.slice(1))).toThrow('missing');
   expect(() => compareHashes('batched', [], batched)).toThrow('no row hashes');
   // A drafting run also logs the rows of rejected drafts, but misses none.

@@ -48,9 +48,9 @@ zinc chat --model-id qwen4-35b-a3b-q4k-m --parallel 1
 
 The managed id defaults to a 1,048,576-token context (393,216 up to 0.6.0) and one request slot, and
 drafts with the block drafter that the pull installs beside it. Greedy output is
-the same with and without drafting. With `--parallel 2` to `8` it drafts while up
-to six requests decode. For an API-only server, use `zinc serve` with the same
-arguments. Memory, context and MTP controls are in the
+the same with and without drafting. With `--parallel 2` to `8` it drafts for all
+requests that decode (up to 0.6.0 for at most six). For an API-only server, use
+`zinc serve` with the same arguments. Memory, context and MTP controls are in the
 [HIP guide](ROCM.md#qwen4-35b-a3b).
 
 ## Inkling 2 Mini on AMD RDNA4

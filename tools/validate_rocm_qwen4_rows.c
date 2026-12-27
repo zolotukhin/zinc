@@ -5,9 +5,10 @@
 //   -lamdhip64 -lhiprtc -lhipblas -lm -o /tmp/validate-rocm-qwen4-rows
 // ROCR_VISIBLE_DEVICES=<device> /tmp/validate-rocm-qwen4-rows [reps]
 //
-// qwen4_rows.cu's kernels for 2, 3 and 4 rows and qwen4_wide_rows.cu's for 5 to 8
-// against the launches whose words they write, at Qwen4 35B-A3B's shapes on random
-// weights and inputs:
+// qwen4_rows.cu's kernels for 2, 3 and 4 rows, qwen4_wide_rows.cu's for 5 to 8, and
+// where the card has 32 processors qwen4_resident_rows.cu's for 2 to 8, against the
+// launches whose words they write, at Qwen4 35B-A3B's shapes on random weights and
+// inputs:
 //   mixer   qwen4_hc_combine_norm, dmmv_q8_0_btok<B>_tr or dmmv_bf16_btok<B>_tr,
 //           qwen4_hc_up_mix_tok<B>_tr
 //   in      dmmv_multi4_btok<B>_tr, for a recurrent block's four matrices and an
@@ -16,6 +17,8 @@
 //   router  moe_router_topk_bf16, the expert table too
 //   down    dmmv_q4k_experts_down_grouped_v2, also with the places of the expert
 //           cache, past 255, in the table
+//   step    ssm_decode_fused_pp_replay, and
+//   gate/up dmmv_q4k_experts_gu_grouped_v2: resident kernels only
 // First each kernel alone, launched in order. Then whole recurrent layers as a
 // verify runs them, each launch early beside the one that it waits for
 // (hipExtAnyOrderLaunch), with rejected drafts for the recurrent step to replay,
@@ -23,7 +26,7 @@
 // may give up, and the counts must be the host's. The mixers for 5 rows and more
 // run both with roles by the processor that a block lands on, for which the card
 // needs 32 of them, and with roles in the order in which blocks start. Last, what a
-// layer takes in both forms. The kernels come from the engine's own module
+// layer takes in each form. The kernels come from the engine's own module
 // (cuda_kernels.zig).
 #include "cuda_shim.h"
 #include <math.h>
@@ -41,6 +44,7 @@ typedef struct { HcPush c; DmmvPush d; UpMixPush u; unsigned p_blocks, ticket_ba
 typedef struct { unsigned n_experts, K, k, group_t; } RouterPush;
 typedef struct { RouterPush r; unsigned target; } RouterWaitPush;
 typedef struct { unsigned M, K, slice_a, slice_b, n_used, sh_rows, T; } ExpertsPush;
+typedef struct { ExpertsPush p; unsigned first, second, flags; } ResidentExpertsPush; // the counts at which their two inputs are there
 typedef struct { unsigned K, rows[4], types[4]; } MultiPush;
 typedef struct { MultiPush p; unsigned target, flags; } MultiChainPush;
 typedef struct {
@@ -52,6 +56,7 @@ typedef struct {
 enum { NE = 2048, HC = 4, HN = HC * NE, RANK = 256, STRIDE = RANK + HC, CC = 8192, DI = 4096, DTR = 32, NG = 16, DS = 128 };
 enum { E = 256, NU = 8, EF = 512, SLICE_GU = EF * (NE / 256) * 144, SLICE_DOWN = NE * (EF / 256) * 144 };
 enum { STATE = 2 * NG * DS * DS, CONV = 3 * CC, VEC = 3 * NG * DS + 2 * NG, HIST = 7, LAYERS = 6, BMAX = 8, WIDE = 5, CHAIN = 576, SIGNAL = 2 };
+enum { PLAIN, ROWS, RESIDENT, FORMS, BLOCKS = 32, LAST = 1 }; // a launch's forms; the blocks of a resident one, and its flag when none follows
 
 static CudaCtx *ctx;
 static unsigned roomy; // whether the card has a processor for each of a wide mixer's 32 down blocks
@@ -69,7 +74,7 @@ static void *host(size_t bytes) {
 }
 // The engine's module: kernels.cu and the files that only ROCm has.
 static char *module(void) {
-    static const char *const names[] = {"kernels", "inkling", "inkling_dspark", "qwen4_rows", "qwen4_wide_rows", "qwen4_dflash"};
+    static const char *const names[] = {"kernels", "inkling", "inkling_dspark", "qwen4_rows", "qwen4_wide_rows", "qwen4_many_rows", "qwen4_resident_rows", "qwen4_dflash"};
     char *all = NULL;
     size_t n = 0;
     for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
@@ -198,27 +203,39 @@ typedef struct {
 } Layer;
 static Layer layer[LAYERS];
 static CudaBuf *conv_kernel, *dt_bias, *ssm_a, *gn_norm, *sh_gi;
-static CudaBuf *res, *hid, *lo, *xn, *rinv, *mixed, *qkv, *zz, *alpha, *beta, *gn, *logits, *routing, *counter, *group, *act, *gate_scalar, *chain;
-static unsigned total, streams, tickets[2], injects; // the counts so far, those once the last mixer's streams were written, the tickets drawn, and the wide mixers launched
+static CudaBuf *res, *hid, *lo, *xn, *rinv, *mixed, *qkv, *zz, *alpha, *beta, *gn, *logits, *routing, *counter, *group, *act, *gate_scalar, *chain, *parts;
+// The counts so far, those once the last mixer's streams, expert table and activations were written, the tickets drawn, and the mixers that count their inject rows apart
+static unsigned total, streams, table_there, act_there, tickets[2], injects;
 static unsigned spread; // whether the wide mixers' blocks take their roles by processor
 
 typedef struct { CudaPipe *norm, *down[2], *up, *in, *step, *out, *router, *gu, *exps; } Plain;
 typedef struct { CudaPipe *mixer[2], *in, *step, *out, *router, *gu, *exps; } Rows;
 static Plain plain[BMAX + 1];
-static Rows rows[BMAX + 1];
+static Rows rows[BMAX + 1], resident[BMAX + 1];
 
 static void launch(CudaCmd *c, CudaPipe *p, unsigned gx, unsigned gy, unsigned block, CudaBuf **b, unsigned n, const void *push, size_t size, int early) {
     const uint32_t grid[3] = {gx, gy, 1}, bl[3] = {block, 1, 1};
     if (early) rocm_dispatch_unordered(c, p, grid, bl, b, n, push, size, 0);
     else cuda_dispatch(c, p, grid, bl, b, n, push, size, 0);
 }
+static void stay(CudaCmd *c, CudaPipe *p, unsigned threads, CudaBuf **b, unsigned n, const void *push, size_t size, int early, unsigned counts) { // a resident launch
+    launch(c, p, BLOCKS, 1, threads, b, n, push, size, early);
+    total += counts;
+}
 // A mixer whose down projection has `m` rows: a layer's token mixer (ffn 0) or FFN
 // mixer (1) with the inject rows, or the head mixer without them.
-static void mixer(CudaCmd *c, unsigned B, int fast, const Layer *l, int ffn, unsigned m, int early) {
+static void mixer(CudaCmd *c, unsigned B, int form, const Layer *l, int ffn, unsigned m, int early) {
     const HcPush hp = {NE, HC, RANK, STRIDE, 1e-6f, 0};
     const DmmvPush dp = {m, HN, 0, 0, 0, 0};
     const UpMixPush up = {NE, HC, RANK, m, (unsigned)ffn};
-    if (fast && B >= WIDE) {
+    if (form == RESIDENT) {
+        const MixerPush p = {hp, dp, up, BLOCKS, injects++, total + BLOCKS, total + BLOCKS + BLOCKS / 8, B << 8 | (m == RANK ? LAST : 0), total, early ? streams : total};
+        CudaBuf *a[] = {res, hid, lo, l->mix_norm, xn, l->mix_down[ffn], l->mix_up[ffn], mixed, hid, chain, parts};
+        stay(c, resident[B].mixer[ffn], 512, a, 11, &p, sizeof p, early, BLOCKS + BLOCKS / 8 + BLOCKS);
+        streams = total;
+        return;
+    }
+    if (form == ROWS && B >= WIDE) {
         const MixerPush p = {hp, dp, up, 32, injects++, total + 32, total + 64, (ffn ? 1u : 3u) | B << 8 | spread << 16, total, early ? streams : total};
         CudaBuf *a[] = {res, hid, lo, l->mix_norm, xn, l->mix_down[ffn], l->mix_up[ffn], mixed, hid, chain};
         launch(c, rows[B].mixer[ffn], 96, 1, 256, a, 10, &p, sizeof p, early);
@@ -226,7 +243,7 @@ static void mixer(CudaCmd *c, unsigned B, int fast, const Layer *l, int ffn, uns
         streams = total;
         return;
     }
-    if (fast) {
+    if (form == ROWS) {
         const unsigned blocks = 4 * B + 32 + 64;
         const MixerPush p = {hp, dp, up, 32, tickets[!ffn], total + 4 * B, total + 4 * B + 32, ffn ? 1 : 3, total, early ? streams : total};
         CudaBuf *a[] = {res, hid, lo, l->mix_norm, xn, l->mix_down[ffn], l->mix_up[ffn], mixed, hid, chain};
@@ -243,10 +260,13 @@ static void mixer(CudaCmd *c, unsigned B, int fast, const Layer *l, int ffn, uns
     launch(c, plain[B].up, NE / 8, 1, 256, u, 5, &up, sizeof up, 0);
 }
 // A recurrent block's input projections, or an attention block's.
-static void inputs(CudaCmd *c, unsigned B, int fast, const Layer *l, int attention, int early) {
+static void inputs(CudaCmd *c, unsigned B, int form, const Layer *l, int attention, int early) {
     const MultiPush recurrent = {NE, {CC, DI, DTR, DTR}, {0, 0, 1, 1}}, three = {NE, {CC, 512, 512, 0}, {0, 0, 0, 0}}, mp = attention ? three : recurrent;
     CudaBuf *a[] = {l->qkv, l->z, attention ? l->qkv : l->alpha, l->beta, mixed, qkv, zz, alpha, beta, chain};
-    if (fast) {
+    if (form == RESIDENT) {
+        const MultiChainPush p = {mp, total, B << 8};
+        stay(c, resident[B].in, 512, a, 10, &p, sizeof p, early, BLOCKS);
+    } else if (form == ROWS) {
         const MultiChainPush p = {mp, total, SIGNAL | B << 8};
         const unsigned blocks = (mp.rows[0] + mp.rows[1]) / 32 + (attention ? mp.rows[2] / 32 : (mp.rows[2] + mp.rows[3]) / 16);
         launch(c, rows[B].in, blocks, 1, 256, a, 10, &p, sizeof p, early);
@@ -254,45 +274,55 @@ static void inputs(CudaCmd *c, unsigned B, int fast, const Layer *l, int attenti
     } else launch(c, plain[B].in, (mp.rows[0] + mp.rows[1] + mp.rows[2] + mp.rows[3]) / 4, 1, 64, a, 9, &mp, sizeof mp, 0);
 }
 // The recurrent step, which first replays `replay` tokens of the last one.
-static void step(CudaCmd *c, unsigned B, int fast, Layer *l, unsigned offset, unsigned replay, int early) {
+static void step(CudaCmd *c, unsigned B, int form, Layer *l, unsigned offset, unsigned replay, int early) {
     const StepPush p = {CC, 4, 0, offset, DTR, DI, DS, NG, 0, 0, 6, B, replay, total};
     if (replay) l->live = !l->live;
     CudaBuf *a[21] = {qkv, conv_kernel, l->conv, dt_bias, alpha, beta, ssm_a, l->state[l->live], zz, gn_norm, gn, l->state[!l->live], l->vec};
     for (int i = 0; i < HIST; i++) a[13 + i] = l->hist[i];
     a[20] = chain;
-    launch(c, fast ? rows[B].step : plain[B].step, NG, 1, 512, a, fast ? 21 : 20, &p, fast ? sizeof p : sizeof p - 4, early);
-    if (fast) total += NG;
+    if (form == RESIDENT) stay(c, resident[B].step, 256, a, 21, &p, sizeof p, early, BLOCKS);
+    else launch(c, form == ROWS ? rows[B].step : plain[B].step, NG, 1, 512, a, form == ROWS ? 21 : 20, &p, form == ROWS ? sizeof p : sizeof p - 4, early);
+    if (form == ROWS) total += NG;
     l->live = !l->live;
 }
-static void output(CudaCmd *c, unsigned B, int fast, const Layer *l, int early) {
+static void output(CudaCmd *c, unsigned B, int form, const Layer *l, int early) {
     const DmmvChainPush p = {{NE, DI, 0, 0, 0, 0}, total, B << 8};
     const unsigned blocks = NE / (B >= WIDE ? 16 : 32);
     CudaBuf *a[] = {l->out, gn, hid, chain};
-    if (fast) launch(c, rows[B].out, blocks, 1, 256, a, 4, &p, sizeof p, early), total += blocks;
+    if (form == RESIDENT) stay(c, resident[B].out, 512, a, 4, &p, sizeof p, early, BLOCKS);
+    else if (form == ROWS) launch(c, rows[B].out, blocks, 1, 256, a, 4, &p, sizeof p, early), total += blocks;
     else launch(c, plain[B].out, NE / 4, 1, 64, a, 3, &p.p, sizeof p.p, 0);
 }
-static void router(CudaCmd *c, unsigned B, int fast, const Layer *l, int early) {
+static void router(CudaCmd *c, unsigned B, int form, const Layer *l, int early) {
     const RouterWaitPush p = {{E, NE, NU, B}, total};
     CudaBuf *a[] = {l->router, mixed, logits, routing, counter, group, chain};
-    if (fast) launch(c, rows[B].router, E / 16, 1, 256, a, 7, &p, sizeof p, early);
+    if (form == RESIDENT) stay(c, resident[B].router, 256, a, 7, &p, sizeof p, early, 1), table_there = total;
+    else if (form == ROWS) launch(c, rows[B].router, E / 16, 1, 256, a, 7, &p, sizeof p, early);
     else launch(c, plain[B].router, E / 4, B, 128, a, 6, &p.r, sizeof p.r, 0);
 }
-static void gate_up(CudaCmd *c, unsigned B, const Layer *l) {
+static void gate_up(CudaCmd *c, unsigned B, int form, const Layer *l, int early) {
     const ExpertsPush p = {EF, NE, SLICE_GU, SLICE_GU, NU, EF, B};
-    CudaBuf *a[] = {l->gate, l->up, mixed, act, group, l->sh_gate, l->sh_up, sh_gi, gate_scalar};
-    launch(c, plain[B].gu, EF / 8 + 1 + B * NU * EF / 8, 1, 256, a, 9, &p, sizeof p, 0);
+    CudaBuf *a[] = {l->gate, l->up, mixed, act, group, l->sh_gate, l->sh_up, sh_gi, gate_scalar, chain};
+    if (form == RESIDENT) {
+        const ResidentExpertsPush r = {p, early ? table_there - 1 : total, early ? table_there : total, 0};
+        stay(c, resident[B].gu, 512, a, 10, &r, sizeof r, early, BLOCKS);
+        act_there = total;
+    } else launch(c, plain[B].gu, EF / 8 + 1 + B * NU * EF / 8, 1, 256, a, 9, &p, sizeof p, 0);
 }
-static void down(CudaCmd *c, unsigned B, int fast, const Layer *l) {
+static void down(CudaCmd *c, unsigned B, int form, const Layer *l, int early) {
     const ExpertsPush p = {NE, EF, SLICE_DOWN, 0, NU, 1, B};
     CudaBuf *a[] = {l->down, act, hid, routing, l->sh_down, gate_scalar, group, chain};
-    if (fast) launch(c, rows[B].exps, NE / 16, 1, 256, a, 8, &p, sizeof p, 0), total += NE / 16;
+    if (form == RESIDENT) {
+        const ResidentExpertsPush r = {p, early ? table_there : total, early ? act_there : total, 0};
+        stay(c, resident[B].exps, 512, a, 8, &r, sizeof r, early, BLOCKS);
+    } else if (form == ROWS) launch(c, rows[B].exps, NE / 16, 1, 256, a, 8, &p, sizeof p, 0), total += NE / 16;
     else launch(c, plain[B].exps, NE / 8, 1, 256, a, 7, &p, sizeof p, 0);
 }
 
 // ---- The checks -------------------------------------------------------------------------
-static float *h_res, *h_hid, *h_lo, *h_mixed, *h_gn, *h_act, *h_state, *h_conv;
+static float *h_res, *h_hid, *h_lo, *h_mixed, *h_gn, *h_act, *h_state, *h_conv, *h_in;
 static void draw(void) {
-    free(h_res); free(h_hid); free(h_lo); free(h_mixed); free(h_gn); free(h_act); free(h_state); free(h_conv);
+    free(h_res); free(h_hid); free(h_lo); free(h_mixed); free(h_gn); free(h_act); free(h_state); free(h_conv); free(h_in);
     h_res = alike(HN, 1e-3f);
     h_hid = alike(NE, 1e-3f);
     h_lo = floats(BMAX * STRIDE, 2e-3f);
@@ -301,6 +331,7 @@ static void draw(void) {
     h_act = floats((size_t)BMAX * (NU + 1) * EF, 1e-3f);
     h_state = floats(STATE, 1e-5f);
     h_conv = floats(CONV, 1e-3f);
+    h_in = floats((size_t)BMAX * CC, 1e-2f);
 }
 static void reset(void) {
     put(res, h_res, (size_t)BMAX * HN * 4);
@@ -323,13 +354,13 @@ static void reset(void) {
     static const uint32_t zero[CHAIN];
     put(chain, zero, sizeof zero);
     put(counter, zero, 32);
-    total = streams = tickets[0] = tickets[1] = injects = 0;
+    total = streams = table_there = act_there = tickets[0] = tickets[1] = injects = 0;
 }
 static void finish(CudaCmd *c) {
     if (!rocm_commit_and_wait_checked(c)) fail("launch");
 }
-// Compare `got` with `ref` and free both; the chain must hold the host's counts.
-static void report(const char *what, Words *ref, Words *got) {
+// Compare `got` with `ref` and free it; the chain must hold the host's counts.
+static void report(const char *what, const Words *ref, Words *got) {
     uint32_t words[64];
     cuda_download(ctx, chain, words, sizeof words);
     const int gave_up = words[2] != 0 || words[3] != 0;
@@ -345,11 +376,14 @@ static void report(const char *what, Words *ref, Words *got) {
         if (not_finite) printf("%s: %s, %zu reference values are not finite\n", what, ref->name[k], not_finite);
         bad |= differ != 0 || not_finite != 0;
         checks++;
-        free(ref->w[k]);
         free(got->w[k]);
     }
     fails += bad;
 }
+static void let_go(Words *o) {
+    for (unsigned k = 0; k < o->k; k++) free(o->w[k]);
+}
+static const char *const form_name[FORMS] = {"in order", "rows kernels", "resident kernels"};
 static void take_group(Words *o) {
     uint32_t n;
     cuda_download(ctx, group, &n, 4);
@@ -362,87 +396,119 @@ static void take_group(Words *o) {
     o->name[o->k++] = "expert table";
 }
 
-static void alone(unsigned B, unsigned rep) {
-    const Layer *l = &layer[rep % LAYERS];
-    char what[96];
-    draw();
-    for (int kind = 0; kind < 9; kind++) {
-        static const char *const names[] = {"token mixer", "FFN mixer", "head mixer", "recurrent inputs", "attention inputs", "output projection", "router", "expert down", "expert down, cached places"};
-        Words o[2] = {{.k = 0}, {.k = 0}};
-        for (int fast = 0; fast < 2; fast++) {
-            Words *w = &o[fast];
-            reset();
-            spread = roomy && rep % 2 == 0;
-            CudaCmd *c = cuda_begin_command(ctx);
-            if (kind < 3) mixer(c, B, fast, l, kind == 1, kind == 2 ? RANK : STRIDE, 0);
-            if (kind == 3 || kind == 4) inputs(c, B, fast, l, kind == 4, 0);
-            if (kind == 5) output(c, B, fast, l, 0);
-            if (kind == 6) router(c, B, fast, l, 0);
-            if (kind >= 7) { // both on the plain router's table and gate/up's activations
-                router(c, B, 0, l, 0);
-                gate_up(c, B, l);
-                if (kind == 8 && fast) {
-                    finish(c);
-                    uint32_t t[4 + 4 * BMAX * NU];
-                    cuda_download(ctx, group, t, sizeof t);
-                    for (unsigned u = 0; u < t[0] && u < BMAX * NU; u++) t[4 + 4 * u] += E;
-                    put(group, t, sizeof t);
-                    c = cuda_begin_command(ctx);
-                }
-                down(c, B, fast, l);
-            }
+enum { TOKEN_MIXER, FFN_MIXER, HEAD_MIXER, IN, IN_ATTENTION, OUT, ROUTER, DOWN, DOWN_CACHED, STEP, STEP_REPLAY, GATE_UP, KINDS };
+static const char *const kind_name[KINDS] = {"token mixer", "FFN mixer", "head mixer", "recurrent inputs", "attention inputs", "output projection", "router",
+                                             "expert down", "expert down, cached places", "recurrent step", "recurrent step with a replay", "gate and up"};
+static Words one(unsigned B, unsigned rep, int kind, int form) {
+    Layer *l = &layer[rep % LAYERS];
+    Words o = {.k = 0}, *w = &o;
+    reset();
+    spread = roomy && rep % 2 == 0;
+    CudaCmd *c = cuda_begin_command(ctx);
+    if (kind <= HEAD_MIXER) {
+        mixer(c, B, form, l, kind == FFN_MIXER, kind == HEAD_MIXER ? RANK : STRIDE, 0);
+        finish(c);
+        take(w, res, (size_t)B * HN, "streams");
+        take(w, xn, (size_t)B * HN, "norm");
+        take(w, lo, (size_t)B * (kind == HEAD_MIXER ? RANK : STRIDE), "low rank");
+        take(w, mixed, (size_t)B * NE, "mixed");
+        take(w, hid, (size_t)B * NE, "accumulator");
+    } else if (kind == IN || kind == IN_ATTENTION) {
+        inputs(c, B, form, l, kind == IN_ATTENTION, 0);
+        finish(c);
+        take(w, qkv, (size_t)B * CC, "first");
+        take(w, zz, (size_t)B * (kind == IN ? DI : 512), "second");
+        take(w, alpha, (size_t)B * (kind == IN ? DTR : 512), "third");
+        if (kind == IN) take(w, beta, (size_t)B * DTR, "fourth");
+    } else if (kind == OUT) {
+        output(c, B, form, l, 0);
+        finish(c);
+        take(w, hid, (size_t)B * NE, "output");
+    } else if (kind == ROUTER) {
+        router(c, B, form, l, 0);
+        finish(c);
+        take(w, logits, (size_t)B * E, "logits");
+        take(w, routing, (size_t)B * 2 * NU, "routing");
+        take_group(w);
+    } else if (kind == STEP || kind == STEP_REPLAY) { // two verifies, both with the same inputs
+        put(qkv, h_in, (size_t)BMAX * CC * 4);
+        put(zz, h_in + CC, (size_t)BMAX * DI * 4);
+        put(alpha, h_in + 2 * CC, (size_t)BMAX * DTR * 4);
+        put(beta, h_in + 3 * CC, (size_t)BMAX * DTR * 4);
+        step(c, B, form, l, rep % 3, 0, 0);
+        step(c, B, form, l, (rep + 1) % 3, kind == STEP ? 0 : 1 + rep % (B - 1), 0);
+        finish(c);
+        take(w, gn, (size_t)B * DI, "step output");
+        take(w, l->state[0], STATE, "state 0");
+        take(w, l->state[1], STATE, "state 1");
+        take(w, l->conv, CONV, "convolution");
+        take(w, l->vec, (size_t)(B - 1) * VEC, "update vectors");
+        for (unsigned h = 0; h + 1 < B; h++) take(w, l->hist[h], CONV, "ring history");
+    } else { // on the plain router's table, and gate/up's activations
+        router(c, B, PLAIN, l, 0);
+        gate_up(c, B, kind == GATE_UP ? form : PLAIN, l, 0);
+        if (kind == GATE_UP) {
             finish(c);
-            if (kind < 3) {
-                take(w, res, (size_t)B * HN, "streams");
-                take(w, xn, (size_t)B * HN, "norm");
-                take(w, lo, (size_t)B * (kind == 2 ? RANK : STRIDE), "low rank");
-                take(w, mixed, (size_t)B * NE, "mixed");
-                take(w, hid, (size_t)B * NE, "accumulator");
-            }
-            if (kind == 3 || kind == 4) {
-                take(w, qkv, (size_t)B * CC, "first");
-                take(w, zz, (size_t)B * (kind == 3 ? DI : 512), "second");
-                take(w, alpha, (size_t)B * (kind == 3 ? DTR : 512), "third");
-                if (kind == 3) take(w, beta, (size_t)B * DTR, "fourth");
-            }
-            if (kind == 5 || kind >= 7) take(w, hid, (size_t)B * NE, "output");
-            if (kind == 6) {
-                take(w, logits, (size_t)B * E, "logits");
-                take(w, routing, (size_t)B * 2 * NU, "routing");
-                take_group(w);
-            }
+            take(w, act, (size_t)B * (NU + 1) * EF, "activations");
+            take(w, gate_scalar, B, "gate scalars");
+            return o;
         }
-        snprintf(what, sizeof what, "%u rows, %s, rep %u", B, names[kind], rep);
-        report(what, &o[0], &o[1]);
+        if (kind == DOWN_CACHED && form != PLAIN) {
+            finish(c);
+            uint32_t t[4 + 4 * BMAX * NU];
+            cuda_download(ctx, group, t, sizeof t);
+            for (unsigned u = 0; u < t[0] && u < BMAX * NU; u++) t[4 + 4 * u] += E;
+            put(group, t, sizeof t);
+            c = cuda_begin_command(ctx);
+        }
+        down(c, B, form, l, 0);
+        finish(c);
+        take(w, hid, (size_t)B * NE, "output");
+    }
+    return o;
+}
+static void alone(unsigned B, unsigned rep) {
+    char what[128];
+    draw();
+    for (int kind = 0; kind < KINDS; kind++) {
+        Words ref = one(B, rep, kind, PLAIN);
+        for (int form = ROWS; form < FORMS; form++) {
+            if (form == ROWS ? kind >= STEP : !roomy || kind == IN_ATTENTION) continue;
+            Words got = one(B, rep, kind, form);
+            snprintf(what, sizeof what, "%u rows, %s, %s, rep %u", B, form_name[form], kind_name[kind], rep);
+            report(what, &ref, &got);
+        }
+        let_go(&ref);
     }
 }
 // `cycles` verifies of LAYERS recurrent layers, then the head mixer.
-static void layers(CudaCmd *c, unsigned B, int fast, unsigned cycles, int replay) {
+static void layers(CudaCmd *c, unsigned B, int form, unsigned cycles, int replay) {
+    const int early = form != PLAIN;
     for (unsigned k = 0; k < cycles; k++)
         for (unsigned i = 0; i < LAYERS; i++) {
             Layer *l = &layer[i];
-            mixer(c, B, fast, l, 0, STRIDE, fast && (k | i) != 0);
-            inputs(c, B, fast, l, 0, fast);
-            step(c, B, fast, l, k % 3, replay && k ? 1 + i % (B - 1) : 0, fast);
-            output(c, B, fast, l, fast);
-            mixer(c, B, fast, l, 1, STRIDE, fast);
-            router(c, B, fast, l, fast);
-            gate_up(c, B, l);
-            down(c, B, fast, l);
+            mixer(c, B, form, l, 0, STRIDE, early && (k | i) != 0);
+            inputs(c, B, form, l, 0, early);
+            step(c, B, form, l, k % 3, replay && k ? 1 + i % (B - 1) : 0, early);
+            output(c, B, form, l, early);
+            mixer(c, B, form, l, 1, STRIDE, early);
+            router(c, B, form, l, early);
+            gate_up(c, B, form, l, form == RESIDENT);
+            down(c, B, form, l, form == RESIDENT);
         }
-    mixer(c, B, fast, &layer[0], 0, RANK, fast);
+    mixer(c, B, form, &layer[0], 0, RANK, early);
 }
 static void whole(unsigned B, unsigned rep) {
     const unsigned cycles = 1 + rep % 4;
-    char what[96];
-    Words o[2] = {{.k = 0}, {.k = 0}};
+    char what[128];
+    Words o[FORMS] = {{.k = 0}, {.k = 0}, {.k = 0}};
     draw();
     spread = roomy && rep / 2 % 2 == 0;
-    for (int fast = 0; fast < 2; fast++) {
-        Words *w = &o[fast];
+    for (int form = 0; form < (roomy ? FORMS : RESIDENT); form++) {
+        Words *w = &o[form];
         reset();
         CudaCmd *c = cuda_begin_command(ctx);
-        layers(c, B, fast, cycles, rep & 1);
+        layers(c, B, form, cycles, rep & 1);
         finish(c);
         const Layer *l = &layer[LAYERS - 1];
         take(w, mixed, (size_t)B * NE, "mixed");
@@ -457,9 +523,10 @@ static void whole(unsigned B, unsigned rep) {
         for (int s = 0; s < 2; s++) take(w, l->state[s], STATE, s ? "state 1" : "state 0");
         take(w, layer[0].state[0], STATE, "first layer's state");
         take(w, l->conv, CONV, "convolution");
+        snprintf(what, sizeof what, "%u rows, %s, %u verifies of %u layers%s", B, form_name[form], cycles, LAYERS, rep & 1 ? ", with replays" : "");
+        if (form != PLAIN) report(what, &o[PLAIN], w);
     }
-    snprintf(what, sizeof what, "%u rows, %u verifies of %u layers%s", B, cycles, LAYERS, rep & 1 ? ", with replays" : "");
-    report(what, &o[0], &o[1]);
+    let_go(&o[PLAIN]);
 }
 
 static double now_us(void) {
@@ -474,23 +541,27 @@ static int by_value(const void *a, const void *b) {
 // Medians over runs that take turns, after a warm-up.
 static void timings(unsigned B) {
     enum { RUNS = 15, CYCLES = 4 };
-    double t[2][RUNS];
+    const int forms = roomy ? FORMS : RESIDENT;
+    double t[FORMS][RUNS];
     draw();
     spread = roomy;
     for (int r = -8; r < RUNS; r++)
-        for (int fast = 0; fast < 2; fast++) {
+        for (int form = 0; form < forms; form++) {
             reset();
             CudaCmd *c = cuda_begin_command(ctx);
             const double t0 = now_us();
-            layers(c, B, fast, CYCLES, 0);
+            layers(c, B, form, CYCLES, 0);
             finish(c);
-            if (r >= 0) t[fast][r] = (now_us() - t0) / (CYCLES * LAYERS);
+            if (r >= 0) t[form][r] = (now_us() - t0) / (CYCLES * LAYERS);
         }
-    for (int fast = 0; fast < 2; fast++) qsort(t[fast], RUNS, sizeof(double), by_value);
     uint32_t distinct;
     cuda_download(ctx, group, &distinct, 4);
-    printf("%u rows (%u experts in the last layer): the launches in order %.1f us a layer, the rows kernels %.1f (%.1f-%.1f)\n", B, distinct,
-           t[0][RUNS / 2], t[1][RUNS / 2], t[1][0], t[1][RUNS - 1]);
+    printf("%u rows (%u experts in the last layer), us a layer:", B, distinct);
+    for (int form = 0; form < forms; form++) {
+        qsort(t[form], RUNS, sizeof(double), by_value);
+        printf("%s %s %.1f (%.1f-%.1f)", form ? "," : "", form_name[form], t[form][RUNS / 2], t[form][0], t[form][RUNS - 1]);
+    }
+    printf("\n");
 }
 
 // Kernel `fmt` for B rows; qwen4_wide_rows.cu's are named after the most rows that they take.
@@ -516,6 +587,11 @@ int main(int argc, char **argv) {
         rows[B] = (Rows){.mixer = {pipe_("qwen4_rows%u_mixer_q8", R), pipe_("qwen4_rows%u_mixer_bf16", R)}, .in = pipe_("qwen4_rows%u_in", R),
                          .step = pipe_("ssm_decode_fused_pp_wait", R), .out = pipe_("qwen4_rows%u_out", R), .router = pipe_("qwen4_rows%u_router", R),
                          .exps = pipe_("qwen4_rows%u_down", R)};
+        const unsigned S = B < WIDE ? 4 : BMAX;
+        if (roomy)
+            resident[B] = (Rows){.mixer = {pipe_("qwen4_resident%u_mixer_q8", S), pipe_("qwen4_resident%u_mixer_bf16", S)}, .in = pipe_("qwen4_resident%u_in", S),
+                                 .step = pipe_("qwen4_resident%u_step", S), .out = pipe_("qwen4_resident%u_out", S), .router = pipe_("qwen4_resident%u_router", S),
+                                 .gu = pipe_("qwen4_resident%u_gate_up", S), .exps = pipe_("qwen4_resident%u_down", S)};
     }
     rocm_direct_launches(ctx, 1); // as the engine launches a verify
 
@@ -558,6 +634,8 @@ int main(int argc, char **argv) {
     qkv = buffer((size_t)BMAX * CC * 4); zz = buffer((size_t)BMAX * DI * 4); alpha = buffer((size_t)BMAX * 512 * 4); beta = buffer((size_t)BMAX * DTR * 4);
     gn = buffer((size_t)BMAX * DI * 4); logits = buffer((size_t)BMAX * E * 4); routing = buffer((size_t)BMAX * 2 * NU * 4); counter = buffer(32);
     group = buffer((4 + 4 * 64) * 4); act = buffer((size_t)BMAX * (NU + 1) * EF * 4); gate_scalar = buffer(32); chain = buffer(CHAIN * 4);
+    parts = buffer((576 + 8 * BMAX * 256) * 4);
+    fill(parts, 0, 576 * 4); // the counts, which no launch sets back
 
     for (unsigned B = 2; B <= BMAX; B++) {
         for (unsigned r = 0; r < reps; r++) alone(B, r);

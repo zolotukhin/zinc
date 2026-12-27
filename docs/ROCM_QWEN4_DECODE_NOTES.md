@@ -604,6 +604,165 @@ for their code early too, which takes 1.0% off such a cycle. The gain also cover
 loss: where the linker places a kernel moves its time by up to 2%, and the new
 file had made these cycles 0.7% slower.
 
+## Nine to sixteen rows in a pass (built)
+
+Eight requests with a draft each are sixteen rows. As two launches of eight for each
+step they read the trunk's weights twice. `src/shaders/cuda/qwen4_many_rows.cu` has
+the launches for nine to sixteen rows at once, one kernel a role:
+
+- **Input projections:** sixteen rows of input do not fit a block's shared memory. Two
+  blocks share a set of rows, each with half of the columns, and the later one adds up.
+- **Mixers:** 32 blocks norm two streams each and then have the down projection's rows
+  for a part of the columns, 32 others mix.
+- **Experts:** the router's table lists each expert's rows apart from the experts, since
+  up to sixteen rows can use one. An expert's weights are read once for all of them.
+- **The vocabulary:** one scan of the head's 2-bit copy scores up to 32 rows with RDNA4's
+  int8 matrix instruction (`lmq2_pass1_t16`, `_t32`). Sixteen rows take 432 us instead
+  of 599, and 24 rows of drafts 161 instead of 217. It bounds the scores a little
+  differently than the narrow scans, so other candidates may go on to the exact
+  scores. Those decide, and the token is the same.
+- **Reading ahead:** the output projection asks for the FFN mixer's weights with
+  `s_prefetch_data` while it computes: 2 to 3% a layer (`ZINC_READ_AHEAD=0` leaves it
+  out). A launch of its own that read ahead for the others gained nothing.
+
+A recurrent layer on the R9700, 36 to 44 experts used, against two launches a step:
+
+| Rows | Two launches | One    | Change |
+| ---- | ------------ | ------ | ------ |
+| 9    | 494 us       | 358 us | -28%   |
+| 10   | 522 us       | 365 us | -30%   |
+| 12   | 568 us       | 386 us | -32%   |
+| 14   | 647 us       | 416 us | -36%   |
+| 16   | 775 us       | 435 us | -44%   |
+
+`tools/validate_rocm_qwen4_many_rows.c` compares each kernel and whole layers: 2,624
+outputs, every word the same. Files whose experts are not Q4_K, and 16 GB cards that
+keep a part of the experts in system memory, stay at eight rows a pass.
+`ZINC_SLOT_PASS_ROWS=8` does so everywhere.
+
+## Layers as blocks that stay in place (built)
+
+The kernels for up to eight rows still leave the memory idle for a third of a
+layer: 278 us at eight rows for weights that need 187. Most of it goes at the
+hand-overs. A launch of 64 to 400 blocks comes in piece by piece, each block
+reads its weights only when it has a place, and the last ones find their places
+late.
+
+`src/shaders/cuda/qwen4_resident_rows.cu` has the whole layer as launches of one
+kind, for two to eight rows, a request's verify or a pass over request slots.
+**Every launch has 32 blocks, one for each processor (WGP), and starts one launch
+early.** Its blocks read all or the first of their weights into registers while the
+launch before computes, wait for its count, compute, and end. A processor holds two
+blocks, so the places that a launch frees are the ones that the launch after next
+takes.
+
+| Launch            | Threads a block | A block's share                                                                               |
+| ----------------- | --------------- | --------------------------------------------------------------------------------------------- |
+| Mixers            | 512             | One stream's norm, 64 low-rank rows of an eighth of the columns, 64 outputs, inject rows last |
+| Input projections | 512             | 256 Q, K and V rows and 128 gate rows, 64 at a time; an alpha and a beta row                  |
+| Recurrent step    | 256             | One head: its 128 x 128 state stays in registers                                              |
+| The same, slots   | 512             | Two heads of one slot, whose states are in registers when the inputs come                     |
+| Output projection | 512             | 64 rows                                                                                       |
+| Router            | 256             | 8 experts' rows; the last block writes the expert table                                       |
+| Gate and up       | 512             | 16 rows of either matrix, the shared expert's first                                           |
+| Expert down       | 512             | 64 rows, the shared expert's first                                                            |
+
+Four things had to be right before such a chain gained anything:
+
+- **No processor may get two blocks of one launch.** Then another gets none, and the
+  blocks of every later launch double up in the same way, up to the end of the
+  command: 40 to 60 us a layer. So each block reserves 48 to 64 KB of shared
+  memory, of which a processor has 128, and a block that is done stays until the
+  next launch's 32 have all come (`arrive`, `leave`). The first launch of a chain
+  has to start in order, on an empty card.
+- **The code has to be there when the wait ends.** The instruction cache holds
+  32 KB for both blocks of a processor, and a kernel here has 7 to 24 KB. The block that
+  arrives pushes out what the other still has to run, and that then comes back
+  line by line. Asking for it before the wait is not enough. A block now asks
+  again when 24 of the 32 blocks before it are done (`go`): 10 to 15 us a layer.
+  At three rows that alone turned a loss of 15 us into a gain.
+- **The waiting block must not get in the way.** The two blocks of a processor
+  share its path to memory, which returns loads in order. A waiting block
+  therefore has one group of loads a wave on the way, not three as before.
+- **Products in pairs.** An RDNA4 instruction can hold two multiply-adds if their
+  factors come from different register banks. The second token's values are
+  stored as y, x, w, z, so that the products of two tokens pair without moves.
+
+A pass over slots differs only in its recurrent step (`qwen4_resident_slot_step`), since
+each slot has a state of its own. Two slots make a launch of 32 blocks, so of an odd
+number the last block pair stands for nobody. A block loads its two heads' states and
+replays what the slot's last passes left open before the inputs come. The other steps
+work on rows, whichever slots they belong to.
+
+It needs 32 processors and every expert on the card. Smaller cards, 16 GB cards, whose
+experts take turns in a cache, passes of more than eight rows and an attention layer's
+own launches keep the kernels above (`ZINC_QWEN4_RESIDENT=0` does so everywhere).
+
+`tools/validate_rocm_qwen4_rows.c` compares each kernel and whole layers of all
+forms: 5,544 outputs, every word the same as from the launches in order. A
+recurrent layer there, on the R9700:
+
+| Rows | Experts used | In order | Kernels above | Resident | Change |
+| ---- | ------------ | -------- | ------------- | -------- | ------ |
+| 2    | 11           | 201 us   | 158 us        | 156 us   | -2%    |
+| 3    | 18           | 231 us   | 176 us        | 172 us   | -2%    |
+| 4    | 23           | 250 us   | 199 us        | 187 us   | -6%    |
+| 5    | 28           | 277 us   | 237 us        | 209 us   | -12%   |
+| 6    | 26           | 296 us   | 250 us        | 216 us   | -14%   |
+| 7    | 27           | 335 us   | 268 us        | 229 us   | -15%   |
+| 8    | 29           | 409 us   | 276 us        | 230 us   | -17%   |
+
+One greedy request on the R9700 with the block drafter, 400 tokens at a fixed
+number of drafts, every reply the same:
+
+| Drafts           | Cycle, kernels above | Cycle, resident | Tokens per second     |
+| ---------------- | -------------------- | --------------- | --------------------- |
+| 1                | 7.84 ms              | 7.44 ms         | 195.0 -> 205.2, +5.2% |
+| 2                | 8.18 ms              | 7.96 ms         | 219.7 -> 224.1, +2.0% |
+| 3                | 9.00 ms              | 8.40 ms         | 209.8 -> 225.0, +7.2% |
+| 4                | 10.72 ms             | 9.56 ms         | 180.0 -> 201.6, +12%  |
+| 5                | 11.46 ms             | 10.01 ms        | 171.2 -> 195.7, +14%  |
+| 6                | 12.17 ms             | 10.48 ms        | 163.0 -> 189.0, +16%  |
+| 7                | 12.81 ms             | 10.92 ms        | 155.0 -> 181.6, +17%  |
+| Chosen per cycle | 8.47 ms (mean)       | 8.21 ms (mean)  | 223.8 -> 233.5, +4.4% |
+
+Where drafts are often right the controller takes more of them, and the gain is
+larger. Greedy replies to other prompts, tokens per second, again word for word
+the same:
+
+| Prompt                       | Kernels above | Resident | Change |
+| ---------------------------- | ------------- | -------- | ------ |
+| Write a class                | 409           | 454      | +11%   |
+| A calculation, step by step  | 456           | 520      | +14%   |
+| Explain a subject            | 385           | 418      | +9%    |
+| A story                      | 219           | 228      | +4%    |
+| Edit a file, two examples    | 576 and 504   | 660, 571 | +14%   |
+| Explain 4,000 tokens of code | 275           | 293      | +7%    |
+| Explain 30,000 tokens        | 318           | 344      | +8%    |
+
+Several requests on a server with eight slots, 400 tokens each, greedy and at
+temperature 0.7, tokens per second in total. One binary, with and without these
+kernels, every reply the same:
+
+| Requests | Greedy         | Change | Temperature 0.7 | Change |
+| -------- | -------------- | ------ | --------------- | ------ |
+| 1        | 219.3 -> 234.5 | +7%    | 233.2 -> 240.6  | +3%    |
+| 2        | 358.8 -> 384.7 | +7%    | 352.5 -> 386.5  | +10%   |
+| 3        | 407.7 -> 436.8 | +7%    | 409.4 -> 450.1  | +10%   |
+| 4        | 477.2 -> 524.8 | +10%   | 482.6 -> 527.2  | +9%    |
+| 5        | 524.8 -> 559.6 | +7%    | 523.3 -> 556.2  | +6%    |
+| 6        | 546.5 -> 570.6 | +4%    | 545.8 -> 569.1  | +4%    |
+| 8        | 616.2 -> 624.1 | +1%    | 609.3 -> 616.0  | +1%    |
+
+A pass of eight rows takes 1.1 to 1.7 ms less. Eight requests mostly have sixteen.
+
+Tried and left out, because the chain got no faster: expert down blocks
+that also ask for the experts further on (4, 8 or 12 of them), input projections
+that ask one or two pieces ahead, blocks that hold back their loads until the
+launch before is nearly done, wave priorities that let the older block go first,
+and four designs of the expert down projection that were faster on their own. The
+36 us that remain above the memory's own time are spread over all the hand-overs.
+
 ## Two to six requests draft in one pass (built)
 
 This is how the MTP block drafts for several slots. Since then the [block
@@ -756,20 +915,21 @@ rows, the last token of a text and seven masks, two texts of four rows or four o
 | 4 or 5   | 3                  | 1.00      |
 | 6        | 1                  | 0.73      |
 
-A draft holds four texts of four or two rows at most, so five and six requests take
-turns. Seven proposals for each of four requests would take 1.6 ms for rows that
-rarely fit into the pass: with them, four requests decoded a mix of tasks at 443
-tok/s instead of 460.
+These are the drafts for a pass of eight rows. With [sixteen](#nine-to-sixteen-rows-in-a-pass-built)
+each of up to three requests gets seven proposals and each of four to eight three, in
+0.8 ms for one request, 1.2 for three and 1.8 for eight. The shapes come from a
+simulation over 15,898 recorded drafts of 44 texts with the times of the passes: seven
+proposals for each of four requests would cost 4 to 5%.
 
-A pass still has eight rows at most, one of them for each request's last token. The
-proposals of all requests compete for the rest: the one most likely to be right,
-given all before it, is taken first, until one more row would cost more time than
-the tokens it is expected to bring (`PassCount.choose` in `qwen4_draft_count.zig`,
-which learns the times of drafts and passes as they run). A request whose reply
-copies its prompt verifies the copy instead and needs no proposals.
+A pass has one row for each request's last token. The proposals of all requests
+compete for the rest: the one most likely to be right, given all before it, is taken
+first, until one more row would cost more time than the tokens it is expected to
+bring (`PassCount.choose` in `qwen4_draft_count.zig`, which learns the times of
+drafts and passes as they run). A request whose reply copies its prompt verifies the
+copy instead and needs no proposals.
 
-Cycles on the R9700, eight greedy or sampled 400-token replies on an 8-slot server,
-the draft included:
+Cycles of at most eight rows on the R9700, before the kernels that stay in place, eight
+greedy or sampled 400-token replies on an 8-slot server, the draft included:
 
 | Requests | Tokens, MTP block | Cycle, ms | Tokens, block drafts | Cycle, ms |
 | -------- | ----------------- | --------- | -------------------- | --------- |
@@ -782,19 +942,19 @@ the draft included:
 A mix of coding, math, writing and chat tasks at temperature 0.7, 15,275 tokens at
 each level, tokens per second for all requests together:
 
-| Requests at once | MTP block | Block drafts | Change |
-| ---------------- | --------- | ------------ | ------ |
-| 1                | 279.7     | 305.6        | +9%    |
-| 2                | 347.3     | 390.1        | +12%   |
-| 4                | 450.7     | 460.0        | +2%    |
-| 8                | 486.6     | 484.8        | 0%     |
+| Requests at once | MTP block | Block drafts | With 16 rows and blocks that stay |
+| ---------------- | --------- | ------------ | --------------------------------- |
+| 1                | 279.7     | 305.6        | 332.4                             |
+| 2                | 347.3     | 390.1        | 437.9                             |
+| 4                | 450.7     | 460.0        | 509.5                             |
+| 8                | 486.6     | 484.8        | 570.1                             |
 
 All replies were the same, here and in the runs above, with one to eight requests.
-With four and more requests the pass is full either way, and only more than eight
-rows would bring more.
 
 ## Other resident shapes (not built)
 
+These are from before the [blocks that stay in
+place](#layers-as-blocks-that-stay-in-place-built), one a processor.
 Resident B-row forms (2-4 rows, the verify's) were exact but slower. In a
 decode trace the 4-row BF16 launch took 46.3 µs against about 24 µs for the
 plain one, and the server lost 1.1% with adaptive MTP and 3.9% at three

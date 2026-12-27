@@ -10,7 +10,9 @@
 //   batched  --parallel N, the default, all N at once
 // Every server logs a hash of each decoded row's head input and of its scores
 // from the head's compressed copy (ZINC_LOGITS_HASH). The serial and batched
-// hash multisets must equal solo's, and every reply must equal solo's. Slot
+// hash multisets must equal solo's, and every reply must equal solo's. Only the
+// scores of a pass of more than eight rows may differ: another kernel makes them,
+// and they only choose which rows of the head get exact logits. Slot
 // servers run without other settings, so the serving policy alone must pick the
 // context, the Q8 cache and no prompt cache; --kv-cache f32 checks the F32
 // slots ZINC_KV_CACHE=f32 asks for instead.
@@ -156,8 +158,11 @@ export function parseHashes(text) {
   return rows;
 }
 
+/** The most rows of a pass whose scores are the same words as those of a row alone. */
+const sameScoresRows = 8;
+
 /** A row's identity without the slot and pass it ran in. */
-const rowKey = (r) => `${r.pos} ${r.token} ${r.x} ${r.scores}`;
+const rowKey = (r) => `${r.pos} ${r.token} ${r.x}`;
 
 function multiset(rows) {
   const counts = new Map();
@@ -181,6 +186,13 @@ export function compareHashes(name, reference, rows, rejected = false) {
     throw new Error(
       `${name}: ${missing} of ${reference.length} solo row hashes missing, ${extra} unexpected`,
     );
+  const scores = new Set(reference.map((r) => `${rowKey(r)} ${r.scores}`));
+  const others = rows.filter(
+    (r) =>
+      r.rows <= sameScoresRows && want.has(rowKey(r)) && !scores.has(`${rowKey(r)} ${r.scores}`),
+  );
+  if (others.length)
+    throw new Error(`${name}: ${others.length} rows have other scores than solo's`);
 }
 
 /**

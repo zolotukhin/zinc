@@ -411,16 +411,16 @@ for [pictures](#pictures) as `vision.gguf`. The download is 36.2 GB in all.
   temperature samples with its own sampler and seed (see Sampling), so a
   seeded reply does not depend on which requests share its passes. Since
   0.6.0 the slots also draft, while one to six requests decode. In builds after
-  0.6.0 the block drafter proposes for all of them at once: seven tokens for each
-  of two requests, three for each of three to five and one for each of six. Up to
-  eight rows then go through the model in one pass, each request's last token and
-  the proposals most likely to be right. Seven or eight requests share passes
-  without drafts. On the R9700 a mix of coding, math, writing and chat tasks at
-  temperature 0.7 decodes at 306 tok/s for one request on an 8-slot server, 390
-  for two and 460 for four, instead of 0.6.0's 280, 347 and 451, and at 485 for
-  eight (487). Every reply is the same with and without drafts, whichever requests
-  come and go. The [decode
+  0.6.0 the block drafter proposes for all of them at once, however many decode:
+  seven tokens for each of up to three requests and three for each of four to
+  eight. Up to sixteen rows then go through the model in one pass, each request's
+  last token and the proposals most likely to be right. On the R9700 a mix of
+  coding, math, writing and chat tasks at temperature 0.7 decodes at 332 tok/s for
+  one request on an 8-slot server, 438 for two, 510 for four and 570 for eight,
+  instead of 0.6.0's 280, 347, 451 and 487. Every reply is the same with and
+  without drafts, whichever requests come and go. The [decode
   notes](ROCM_QWEN4_DECODE_NOTES.md#block-drafts-for-several-requests) have more.
+  `ZINC_SLOT_PASS_ROWS=8` keeps passes at eight rows, as they are on 16 GB cards.
   `ZINC_SLOT_MTP_REQUESTS=N` drafts only while at most N requests decode, and
   `ZINC_SLOT_MTP=0` turns drafting off. A shared pass writes what its tokens
   change in each slot's recurrent state, 25 KB a layer, and stores the whole

@@ -5,8 +5,9 @@
 
 /// All engines but the packed Muse Glimmer one. CUDA takes the first file only.
 pub const shared = [_][]const u8{
-    "kernels.cu",    "inkling.cu",         "inkling_dspark.cu",
-    "qwen4_rows.cu", "qwen4_wide_rows.cu", "qwen4_dflash.cu",
+    "kernels.cu",             "inkling.cu",         "inkling_dspark.cu",
+    "qwen4_rows.cu",          "qwen4_wide_rows.cu", "qwen4_many_rows.cu",
+    "qwen4_resident_rows.cu", "qwen4_dflash.cu",
 };
 
 /// The packed Muse Glimmer engine, a module of its own.

@@ -166,6 +166,9 @@ const FitqDownPush = extern struct { N: u32, K: u32, n_used: u32, sh_K: u32, t0:
 const FitqSumPush = extern struct { N: u32, n_used: u32, b: u32, has_sh: u32, t0: u32 };
 const FitqGroupPush = extern struct { N: u32, K: u32, n_used: u32, per_route: u32, down: u32 };
 const ExpertsGroupPush = extern struct { M: u32, K: u32, slice_a: u32, slice_b: u32, n_used: u32, sh_rows: u32, T: u32 };
+/// Byte-matches `GateUpPush` and `DownPush` in qwen4_resident_rows.cu: the counts
+/// at which their two inputs are there.
+const ExpertsResidentPush = extern struct { p: ExpertsGroupPush, first: u32, second: u32, flags: u32 };
 /// Byte-matches `RouterTopkPush` in kernels.cu.
 const RouterTopkPush = extern struct { n_experts: u32, K: u32, k: u32, group_t: u32 = 0 };
 /// Byte-matches `Bf16ExactPush` in kernels.cu.
@@ -196,6 +199,14 @@ const rows_router_blocks: u32 = 16;
 const rows_out_rows: u32 = 32;
 const rows_wide_out_rows: u32 = 16;
 const rows_down_rows: u32 = 16;
+/// A block's threads in those kernels, and of qwen4_many_rows.cu's gate/up and
+/// router (which takes rows_router_blocks for each eight rows of the pass).
+const rows_threads: u32 = 256;
+/// qwen4_many_rows.cu's output projection: 64 rows a block of 1,024 threads. Of its
+/// 32 blocks, and of the input projections' 64, 32 count themselves done.
+const many_out_rows: u32 = 64;
+const many_out_threads: u32 = 1024;
+const many_counts: u32 = 32;
 /// chain_buf's words. Behind the counters, words 64 on are where
 /// qwen4_wide_rows.cu's mixers note which processors a launch has reached: 256
 /// for the token mixers and 256 for the others.
@@ -219,6 +230,9 @@ fn rowsInputBlocks(mp: DmmvMultiPush) ?u32 {
 /// 35B-A3B, server path) the early launch gained 0.3-0.8% at 2..7 rows and
 /// lost 1.4% at 8.
 const slot_early_hc_max_rows: u32 = 7;
+/// Byte-matches `OutAheadPush` in qwen4_many_rows.cu: how many pages of 4 KB of two
+/// matrices the launch asks for, of the first and of both.
+const OutAheadPush = extern struct { p: DmmvChainPush, pages_a: u32, pages: u32 };
 /// Byte-matches `RouterTopkWaitPush` in kernels.cu.
 const RouterTopkWaitPush = extern struct { r: RouterTopkPush, target: u32 };
 /// Where a launch whose blocks count themselves done was recorded, and what
@@ -259,7 +273,7 @@ comptime {
     // A verify's QSA rows read the key lists qsaDispatch writes for them.
     std.debug.assert(verify_attn_max_rows <= qwen4_cuda.Qsa.list_rows);
     // The slot rows keep their slots and row indices in u32 masks.
-    std.debug.assert(kv_storage.qwen4_max_slots <= 32 and verify_attn_max_rows <= 32);
+    std.debug.assert(kv_storage.qwen4_max_slots <= 32 and qwen4_cuda.slot_rows_max <= 32);
 }
 // Split decode attention's sizes and a verify's row plan live in
 // launch_sizes.zig, where the host tests cover them.
@@ -542,10 +556,13 @@ const LmQ4 = struct {
     }
 };
 const lmq4_max_t: u32 = 8;
+/// Those that a launch of the 2-bit copy's first pass can take (lmq2_pass1_t32).
+const lmq2_max_t: u32 = 32;
 /// Byte-match LmQ2Push in kernels.cu; `rows` is the copy's, `V` or more.
 const LmQ2Push = extern struct { V: u32, T: u32, flags: u32, target: u32 = 0, rows: u32 };
 const lmq2_keep: u32 = 1; // ZINC_LMQ2_KEEP: pass 1 stores the scores beside their bounds
 const lmq2_chain: u32 = 2; // ZINC_LMQ2_CHAIN: the launch counts itself done, or starts early and waits
+const lmq2_scores: u32 = 4; // ZINC_LMQ2_SCORES: pass 1 leaves the scores alone
 /// The most blocks of a pass 2 launch: about as many as the card runs at once.
 const lmq2_pass2_max_blocks: u32 = 256;
 
@@ -555,11 +572,12 @@ const lmq2_pass2_max_blocks: u32 = 256;
 const LmQ2 = struct {
     codes: CudaBuffer, // [ceil(vocab / 32)] groups of 32 rows: scales, norms and 2-bit codes
     fine: CudaBuffer, // two more bits a weight, for the rows the first two leave in reach
-    input: CudaBuffer, // [lmq4_max_t] the rows of x in 8 bits, with their block sums
-    est: CudaBuffer, // [lmq4_max_t][vocab] f32 scores without their bound, for sampling
-    thr: CudaBuffer, // [lmq4_max_t][4] f32: threshold logit
-    keys: CudaBuffer, // [lmq4_max_t] u64
+    input: CudaBuffer, // [most] the rows of x in 8 bits, with their block sums
+    est: CudaBuffer, // [most][vocab] f32 scores without their bound, for sampling
+    thr: CudaBuffer, // [most][4] f32: threshold logit
+    keys: CudaBuffer, // [most] u64
     done: CudaBuffer, // two u32: blocks of pass 1 and of pass 2 that are done
+    most: u32 = lmq4_max_t, // the rows of x a launch can take
 
     // Sizes in kernels.cu: ZINC_LMQ2_GROUP words a group, a row's second
     // layer (32 blocks of a uint4 and a byte), and LmQ2Input.
@@ -570,6 +588,22 @@ const LmQ2 = struct {
 
     fn deinit(self: *LmQ2) void {
         inline for (.{ &self.codes, &self.fine, &self.input, &self.est, &self.thr, &self.keys, &self.done }) |b| buffer.freeBuffer(b);
+    }
+
+    /// Room for lmq2_max_t rows of x: a wide pass's, and those of the drafts for one.
+    fn widen(self: *LmQ2, ctx: ?*shim.CudaCtx, vocab: u32) !void {
+        const zeros: [lmq2_max_t]u64 = @splat(0);
+        const sizes = [4]usize{ input_bytes, @as(usize, vocab) * @sizeOf(f32), 4 * @sizeOf(f32), @sizeOf(u64) };
+        var bufs: [sizes.len]CudaBuffer = undefined;
+        var n: usize = 0;
+        errdefer for (bufs[0..n]) |*b| buffer.freeBuffer(b);
+        while (n < sizes.len) : (n += 1) bufs[n] = try buffer.createBuffer(ctx, sizes[n] * lmq2_max_t);
+        buffer.upload(ctx, &bufs[3], std.mem.sliceAsBytes(&zeros));
+        inline for (.{ &self.input, &self.est, &self.thr, &self.keys }, bufs) |old, new| {
+            buffer.freeBuffer(old);
+            old.* = new;
+        }
+        self.most = lmq2_max_t;
     }
 };
 /// Rows lmq4_sample_top keeps per 256-row group (ZINC_LMQ4_TOP_J in kernels.cu).
@@ -617,6 +651,30 @@ const LmQ4Sample = struct {
         buffer.freeHost(self.host_cand);
         if (self.host_full.len != 0) buffer.freeHost(self.host_full);
         allocator.free(self.full);
+    }
+
+    /// What some of the sample rows leave for the host.
+    const Rows = struct {
+        tau: CudaBuffer = .{ .handle = null, .size = 0 },
+        count: CudaBuffer = .{ .handle = null, .size = 0 },
+        listed: CudaBuffer = .{ .handle = null, .size = 0 },
+        cand: CudaBuffer = .{ .handle = null, .size = 0 },
+
+        fn deinit(self: *Rows) void {
+            inline for (.{ &self.tau, &self.count, &self.listed, &self.cand }) |b| buffer.freeBuffer(b);
+        }
+    };
+
+    /// Views of sample rows `base` .. `base + T`; free them once the launches are recorded.
+    fn rows(self: *const LmQ4Sample, base: u32, T: u32) !Rows {
+        const row_bytes = @as(usize, lmq4_sample_cap) * @sizeOf(candidate_sampler.Candidate);
+        var to: Rows = .{};
+        errdefer to.deinit();
+        to.tau = try buffer.aliasBuffer(&self.tau, @as(usize, base) * @sizeOf(f32), @as(usize, T) * @sizeOf(f32));
+        to.count = try buffer.aliasBuffer(&self.count, @as(usize, base) * @sizeOf(u32), @as(usize, T) * @sizeOf(u32));
+        to.listed = try buffer.aliasBuffer(&self.listed, @as(usize, base) * @sizeOf(u32), @as(usize, T) * @sizeOf(u32));
+        to.cand = try buffer.aliasBuffer(&self.cand, @as(usize, base) * row_bytes, @as(usize, T) * row_bytes);
+        return to;
     }
 };
 const EmbedPush = extern struct { K: u32, vocab: u32 };
@@ -955,7 +1013,7 @@ const Pipelines = struct {
     // The 2-bit copy's; ROCm only.
     lmq2_quantize: CudaPipeline, // one-time 2-bit copy of a Q8_0 LM head
     lmq2_input: CudaPipeline, // the head's inputs in 8 bits
-    lmq2_pass1: [5]CudaPipeline, // 2-bit scores and their bounds for 1, 2, 3, 4, <=8 rows
+    lmq2_pass1: [7]CudaPipeline, // 2-bit scores and their bounds for 1, 2, 3, 4, <=8, <=16, <=32 rows
     lmq2_pass2: CudaPipeline, // exact rescoring of the candidates, and the argmax
     lmq2_cand: [3]CudaPipeline, // sampling: exact logits of the rows that can matter for 1, <=4, <=8 rows
     embed_q4k: CudaPipeline, // GPU-side Q4_K embedding-row dequant (Effort 25 c5)
@@ -1407,9 +1465,12 @@ fn fitqUnsupported(L: u32, name: []const u8) error{UnsupportedModel} {
     log.err("FITQ experts need the GGUF's Q8_0 shared expert and F32 router (at most 256 experts, 32 used); layer {d} {s} does not fit", .{ L, name });
     return error.UnsupportedModel;
 }
-/// Words of the expert table moe_router_topk writes for a grouped verify:
-/// a 4-word header, then 4 words per distinct expert (at most 8 per token).
-const moe_group_words: u32 = 4 + 4 * moe_verify_max_t * 8;
+/// Words of the expert table a router writes for a few rows: a 4-word header, then
+/// 4 words per distinct expert (at most 8 per token). qwen4_many_rows.cu's router
+/// has a longer one.
+const moe_group_words: u32 = @max(4 + 4 * moe_verify_max_t * 8, qwen4_cuda.many_table_words);
+/// Most rows that run through the kernels which group a pass's rows by expert.
+const moe_rows_max: u32 = @max(moe_verify_max_t, q4_pass_rows_max);
 /// Verifies of at least this many rows run gate/up grouped by expert: one
 /// dequantization per expert row for every token routed to it (R9700, T=5:
 /// 90.6 -> 73.6 us a layer; at T=2 it only pays for the router's table).
@@ -1846,6 +1907,8 @@ pub const MtpPerf = struct {
 
 /// Most request slots Qwen4 serves at once.
 const q4_max_slots: u32 = kv_storage.qwen4_max_slots;
+/// Most rows of a pass of theirs: a slot has several where some are drafts.
+const q4_pass_rows_max: u32 = qwen4_cuda.pass_rows_max;
 
 /// Qwen4's per-sequence state for more than one request slot. Each backing
 /// buffer holds one region per slot, and `useQ4Slot` points the ordinary
@@ -1897,10 +1960,12 @@ const Q4Slots = struct {
     /// Whether rows of different slots decode in one pass (`q4DecodeRows`)
     /// rather than one after another, with that pass's head scores and tokens.
     batched: bool = false,
+    /// Most rows of such a pass (slotPassRows).
+    pass_rows: u32 = qwen4_cuda.rows_max,
     logits: CudaBuffer = .{ .handle = null, .size = 0 },
     argmax: CudaBuffer = .{ .handle = null, .size = 0 },
     /// The rows' split-attention partials (`q4RowsAttention`): decode's
-    /// attn_split layout for each of q4_max_slots rows. Empty without split
+    /// attn_split layout for each of pass_rows rows. Empty without split
     /// attention.
     attn_rows: CudaBuffer = .{ .handle = null, .size = 0 },
     /// Whether a request that decodes alone may draft (`slotMtpResume`): the
@@ -2338,8 +2403,8 @@ pub const SlotPassTokens = union(enum) {
 /// closes (q4PassClose).
 const Q4OpenPass = struct {
     B: u32,
-    rows: [q4_max_slots]Q4Row = undefined,
-    views: [q4_max_slots]Q4RowViews = @splat(.{}),
+    rows: [q4_pass_rows_max]Q4Row = undefined,
+    views: [q4_pass_rows_max]Q4RowViews = @splat(.{}),
     /// The first layer that reads the tokens on the host (PLE's), or
     /// n_layers.
     resume_layer: u32,
@@ -2365,10 +2430,10 @@ const Q4PassInFlight = struct {
     done: ?command.CudaCommand,
     B: u32,
     half: u1,
-    slots: [q4_max_slots]u32 = undefined,
+    slots: [q4_pass_rows_max]u32 = undefined,
     /// Its input tokens.
-    tokens: [q4_max_slots]u32 = undefined,
-    sampled: [q4_max_slots]bool = @splat(false),
+    tokens: [q4_pass_rows_max]u32 = undefined,
+    sampled: [q4_pass_rows_max]bool = @splat(false),
 
     fn anySampled(self: *const Q4PassInFlight) bool {
         return std.mem.indexOfScalar(bool, self.sampled[0..self.B], true) != null;
@@ -2888,7 +2953,17 @@ pub const ForwardCuda = struct {
     router_logits_buf: CudaBuffer, // [n_experts] f32 router logits
     router_out_buf: CudaBuffer, // [2*n_experts_used] u32: ids then weight-bits
     gate_scalar_buf: CudaBuffer, // [1] f32 shared-expert sigmoid gate logit
-    router_done_buf: CudaBuffer, // [moe_verify_max_t] u32 block counters of moe_router_topk, one per token; 0 between launches
+    router_done_buf: CudaBuffer, // [moe_rows_max] u32 block counters of moe_router_topk, one per token; 0 between launches
+    /// Where qwen4_many_rows.cu's blocks keep parts of their sums. Empty while no
+    /// slot pass may have that many rows.
+    many_parts: CudaBuffer = .{ .handle = null, .size = 0 },
+    /// Where qwen4_resident_rows.cu's mixers keep parts of their sums. Empty while
+    /// nothing runs on those kernels.
+    resident_parts: CudaBuffer = .{ .handle = null, .size = 0 },
+    /// Whether one request's verifies do, and passes over request slots
+    /// (residentRowsInit).
+    resident_verifies: bool = false,
+    resident_slots: bool = false,
     /// moe_router_topk's expert table for dmmv_q4k_experts_gu_grouped
     /// (moe_group_words u32); its word 1 is a counter, 0 between launches.
     moe_group_buf: CudaBuffer,
@@ -2898,7 +2973,8 @@ pub const ForwardCuda = struct {
     /// recorded), [2] is set if a wait gave up, [32] counts tickets
     /// (chain_tickets). [1] and [3] are the same for chainInject, and [8], [9]
     /// and the words from 64 on give qwen4_wide_rows.cu's mixer blocks their
-    /// roles.
+    /// roles. [4] counts qwen4_resident_rows.cu's blocks as they start, and
+    /// [16] to [31] are its recurrent step's.
     chain_buf: CudaBuffer,
     /// Per layer (MTP layers included), the BF16 copy of an F32 router whose
     /// values are all BF16 values, read by moe_router_topk_bf16 (the same
@@ -2970,10 +3046,10 @@ pub const ForwardCuda = struct {
     /// count themselves done (moe_router_topk_bf16_wait).
     /// ZINC_SLOT_EARLY_ROUTER=0 keeps it ordered. ROCm only. Read once at init.
     use_slot_early_router: bool = false,
-    /// The layers of a pass of 2 to 8 rows (a short verify, or that many
-    /// request slots) run on qwen4_rows.cu's and qwen4_wide_rows.cu's kernels:
-    /// each reads its weights while the launch that it waits for still
-    /// computes. The same words. ZINC_QWEN4_ROWS=0 keeps the plain kernels. ROCm
+    /// The layers of a pass of 2 to 16 rows (a short verify, or a pass over
+    /// request slots) run on qwen4_rows.cu's, qwen4_wide_rows.cu's and
+    /// qwen4_many_rows.cu's kernels, or on qwen4_resident_rows.cu's: each reads
+    /// its weights while the launch that it waits for still computes. The same words. ZINC_QWEN4_ROWS=0 keeps the plain kernels. ROCm
     /// only, Qwen4 35B-A3B's sizes only. Read once at init.
     use_rows_kernels: bool = false,
     /// qwen4_wide_rows.cu's mixer blocks take their roles by the processor that
@@ -3026,6 +3102,10 @@ pub const ForwardCuda = struct {
     chain_tickets_early: u32 = 0,
     /// The mixers of five rows or more launched so far (mod 2^32; chainInject).
     chain_injects: u32 = 0,
+    /// Qwen4's out projection of more than eight rows asks for the weights of the
+    /// layer's FFN mixer, which its launch then finds in the last-level cache; no
+    /// result depends on it. ZINC_READ_AHEAD=0 leaves it out. Read once at init.
+    use_read_ahead: bool = false,
     /// Set by a token mixer's down/up launch whose up mix blocks count
     /// themselves done (use_early_in_proj): the command and its dispatch
     /// count right after it. The layer's input projections launch early
@@ -3299,7 +3379,7 @@ pub const ForwardCuda = struct {
     /// A Qwen4 slot pass recorded to its end, whose tokens are being copied
     /// to q4_tok_host (slotPassFinish waits for them).
     q4_inflight: ?Q4PassInFlight = null,
-    /// Pinned landing for slot passes' tokens: two halves of q4_max_slots,
+    /// Pinned landing for slot passes' tokens: two halves of q4_pass_rows_max,
     /// so a pass's copy never lands where the previous pass's still waits.
     q4_tok_host: []u32 = &.{},
     q4_tok_half: u1 = 0,
@@ -3684,7 +3764,7 @@ pub const ForwardCuda = struct {
             pipes.f32_blas_qk_softmax_pv = try init_guard.createPipeline(src.ptr, "f32_attention_qk_softmax_pv_f16");
             pipes.lmq2_quantize = try init_guard.createPipeline(src.ptr, "lmq2_quantize");
             pipes.lmq2_input = try init_guard.createPipeline(src.ptr, "lmq2_input");
-            inline for (.{ "lmq2_pass1_t1", "lmq2_pass1_t2", "lmq2_pass1_t3", "lmq2_pass1_t4", "lmq2_pass1_t8" }, 0..) |name, i| pipes.lmq2_pass1[i] = try init_guard.createPipeline(src.ptr, name);
+            inline for (.{ "lmq2_pass1_t1", "lmq2_pass1_t2", "lmq2_pass1_t3", "lmq2_pass1_t4", "lmq2_pass1_t8", "lmq2_pass1_t16", "lmq2_pass1_t32" }, 0..) |name, i| pipes.lmq2_pass1[i] = try init_guard.createPipeline(src.ptr, name);
             pipes.lmq2_pass2 = try init_guard.createPipeline(src.ptr, "lmq2_pass2");
             inline for (.{ "lmq2_cand_t1", "lmq2_cand_t4", "lmq2_cand_t8" }, 0..) |name, i| pipes.lmq2_cand[i] = try init_guard.createPipeline(src.ptr, name);
         } else {
@@ -3824,11 +3904,11 @@ pub const ForwardCuda = struct {
             .tok_in_buf = try init_guard.createBuffer(@sizeOf(u32)),
             .router_logits_buf = try init_guard.createBuffer(router_logits_elems * f4),
             .router_out_buf = try init_guard.createBuffer(router_out_elems * @sizeOf(u32)),
-            .gate_scalar_buf = try init_guard.createBuffer(moe_verify_max_t * f4),
-            .router_done_buf = try init_guard.createBuffer(moe_verify_max_t * @sizeOf(u32)),
+            .gate_scalar_buf = try init_guard.createBuffer(moe_rows_max * f4),
+            .router_done_buf = try init_guard.createBuffer(moe_rows_max * @sizeOf(u32)),
             .moe_group_buf = try init_guard.createBuffer(moe_group_words * @sizeOf(u32)),
             .chain_buf = try init_guard.createBuffer(chain_words * @sizeOf(u32)),
-            .moe_verify_act = try init_guard.createBuffer(if (d.n_experts > 0) moe_verify_max_t * moe_act * f4 else f4),
+            .moe_verify_act = try init_guard.createBuffer(if (d.n_experts > 0) moe_rows_max * moe_act * f4 else f4),
             .host_embed = try buffer.allocHost(f32, d.n_embd),
             .host_tok = try buffer.allocHost(u32, 1),
             .host_tok_in = try buffer.allocHost(u32, 1),
@@ -3980,6 +4060,7 @@ pub const ForwardCuda = struct {
         self.use_hc_norm_down_up = self.use_hc_down_up and envFlag("ZINC_HC_NORM_DOWN_UP", true) and host_io.getenv("ZINC_Q4_DIAG_POS") == null;
         self.use_hc_norm_down_up_tok = is_rocm and !is_level_zero and envFlag("ZINC_HC_NORM_DOWN_UP_TOK", true) and host_io.getenv("ZINC_Q4_DIAG_POS") == null;
         self.use_early_ssm_out = is_rocm and !is_level_zero and envFlag("ZINC_EARLY_SSM_OUT", true);
+        self.use_read_ahead = is_rocm and !is_level_zero and envFlag("ZINC_READ_AHEAD", true);
         self.use_slot_ssm_nt = is_rocm and !is_level_zero and self.use_ssm_nt and envFlag("ZINC_SLOT_SSM_NT", true);
         self.use_slot_early_ssm_out = self.use_slot_ssm_nt and envFlag("ZINC_SLOT_EARLY_SSM_OUT", true);
         self.use_slot_early_ssm = self.use_slot_ssm_nt and envFlag("ZINC_SLOT_EARLY_SSM", true);
@@ -4083,7 +4164,7 @@ pub const ForwardCuda = struct {
         }
 
         // The router's block counters start at 0; each launch leaves them there.
-        const zero_counters: [moe_verify_max_t]u32 = @splat(0);
+        const zero_counters: [moe_rows_max]u32 = @splat(0);
         buffer.upload(ctx, &self.router_done_buf, std.mem.asBytes(&zero_counters));
         const zero_group: [moe_group_words]u32 = @splat(0);
         buffer.upload(ctx, &self.moe_group_buf, std.mem.asBytes(&zero_group));
@@ -4593,7 +4674,7 @@ pub const ForwardCuda = struct {
         buffer.freeBuffer(&self.attn_split);
         buffer.freeBuffer(&self.attn_split_rows);
         for (&self.batch_graph) |*bg| if (bg.*) |g| shim.cuda_graph_free(g);
-        inline for (.{ &self.hidden, &self.norm_buf, &self.qfull_buf, &self.q_buf, &self.k_buf, &self.v_buf, &self.gate_buf, &self.attn_out_buf, &self.ffn_norm_buf, &self.up_buf, &self.swiglu_buf, &self.router_buf, &self.down_buf, &self.logits_buf, &self.argmax_buf, &self.argmax_partial_buf, &self.tok_in_buf, &self.router_logits_buf, &self.router_out_buf, &self.gate_scalar_buf, &self.router_done_buf, &self.moe_group_buf, &self.chain_buf, &self.moe_verify_act, &self.inv_freq, &self.sinks }) |b| {
+        inline for (.{ &self.hidden, &self.norm_buf, &self.qfull_buf, &self.q_buf, &self.k_buf, &self.v_buf, &self.gate_buf, &self.attn_out_buf, &self.ffn_norm_buf, &self.up_buf, &self.swiglu_buf, &self.router_buf, &self.down_buf, &self.logits_buf, &self.argmax_buf, &self.argmax_partial_buf, &self.tok_in_buf, &self.router_logits_buf, &self.router_out_buf, &self.gate_scalar_buf, &self.router_done_buf, &self.moe_group_buf, &self.chain_buf, &self.many_parts, &self.resident_parts, &self.moe_verify_act, &self.inv_freq, &self.sinks }) |b| {
             buffer.freeBuffer(b);
         }
         for (self.router16) |*b| buffer.freeBuffer(b);
@@ -4879,13 +4960,14 @@ pub const ForwardCuda = struct {
         return self.q4PassFinish(out);
     }
 
-    /// Most requests in a pass that holds drafts too. A pass has at most eight
-    /// rows, the most that rowsKernels' kernels take: with a draft each, four
-    /// requests fill it, and of five or six the first ones draft in the rows
+    /// Most requests in a pass that holds drafts too: all of them, where it may
+    /// have sixteen rows (slotPassRows). ZINC_SLOT_MTP_REQUESTS=N lowers it; 1
+    /// leaves drafting to a request that decodes alone.
+    pub const slot_draft_requests = q4_max_slots;
+    /// The same for passes of at most eight rows. With a draft each, four
+    /// requests fill one, and of five or six the first ones draft in the rows
     /// that are left. One draft beside seven requests would not pay for itself.
-    /// ZINC_SLOT_MTP_REQUESTS=N lowers it; 1 leaves drafting to a request that
-    /// decodes alone.
-    pub const slot_draft_requests = 6;
+    const slot_draft_requests_narrow = 6;
     /// Most drafts of the MTP head in such a pass, one for each request.
     const slot_drafts = qwen4_cuda.rows_max / 2;
 
@@ -4915,7 +4997,9 @@ pub const ForwardCuda = struct {
     /// Whether slotDraftCycle can draft for one of `requests`, or more.
     pub fn slotDraftOk(self: *ForwardCuda, requests: []const SlotDraftRequest) bool {
         const s = self.q4_slots orelse return false;
-        if (requests.len < 2 or requests.len > @min(slot_draft_requests, envU32("ZINC_SLOT_MTP_REQUESTS", slot_draft_requests))) return false;
+        // The MTP head's passes have at most eight rows.
+        const most: u32 = if (self.dflash != null and s.pass_rows > qwen4_cuda.rows_max) slot_draft_requests else slot_draft_requests_narrow;
+        if (requests.len < 2 or requests.len > @min(most, envU32("ZINC_SLOT_MTP_REQUESTS", most))) return false;
         if (s.rings == null or s.drafts == null or self.mtp == null or self.embedRowsGather() == null) return false;
         for (requests) |*r| if (self.slotDrafts(r) > 0) return true;
         return false;
@@ -4999,7 +5083,8 @@ pub const ForwardCuda = struct {
         // The requests that want the drafter's proposals.
         var asks: [slot_draft_requests]usize = undefined;
         var n_asks: u32 = 0;
-        var free = qwen4_cuda.rows_max - @as(u32, @intCast(n));
+        const most_rows = self.slotPassRows();
+        var free = most_rows - @as(u32, @intCast(n));
         for (requests, 0..) |*r, i| {
             limits[i] = self.slotDrafts(r);
             if (limits[i] == 0) continue;
@@ -5047,10 +5132,10 @@ pub const ForwardCuda = struct {
         var chances: [slot_draft_requests][]const f32 = undefined;
         for (chances[0..n], proposed[0..n]) |*c, *p| c.* = p.chance[0..p.n];
         var counts: [slot_draft_requests]u32 = undefined;
-        q.pass.choose(chances[0..n], qwen4_cuda.rows_max, sets, counts[0..n]);
+        q.pass.choose(chances[0..n], most_rows, sets, counts[0..n]);
         const fixed = envU32("ZINC_MTP_DRAFTS", 0);
         if (fixed > 0) {
-            var room = qwen4_cuda.rows_max - @as(u32, @intCast(n));
+            var room = most_rows - @as(u32, @intCast(n));
             for (counts[0..n], proposed[0..n]) |*count, p| {
                 count.* = @min(fixed, p.n, room);
                 room -= count.*;
@@ -5074,9 +5159,9 @@ pub const ForwardCuda = struct {
     /// The rows of a pass with drafts: for each request its last token, then
     /// its drafts.
     const SlotDraftPass = struct {
-        tokens: [q4_max_slots]u32 = undefined,
-        positions: [q4_max_slots]u32 = undefined,
-        slots: [q4_max_slots]u32 = undefined,
+        tokens: [q4_pass_rows_max]u32 = undefined,
+        positions: [q4_pass_rows_max]u32 = undefined,
+        slots: [q4_pass_rows_max]u32 = undefined,
         B: u32 = 0,
         /// Each request's first row.
         first: [slot_draft_requests]u32 = undefined,
@@ -5105,7 +5190,7 @@ pub const ForwardCuda = struct {
     fn runSlotDraftPass(self: *ForwardCuda, pass: *const SlotDraftPass, requests: []const SlotDraftRequest, out: []SlotDraftTokens) !void {
         const B = pass.B;
         const tokens = pass.tokens[0..B];
-        var next: [q4_max_slots]u32 = undefined;
+        var next: [q4_pass_rows_max]u32 = undefined;
         try self.q4PassBegin(.{ .host = tokens }, pass.positions[0..B], pass.slots[0..B]);
         try self.q4PassContinue(tokens);
         try self.q4PassFinish(next[0..B]);
@@ -5125,7 +5210,7 @@ pub const ForwardCuda = struct {
     /// takes all of them in one pass (q4SlotDraftPass), with the drafts that
     /// the last cycle accepted, which it has not seen yet. Waits for the
     /// drafts.
-    fn q4SlotDraftTokens(self: *ForwardCuda, requests: []const SlotDraftRequest, out: []const SlotDraftTokens, first: []const u32, tokens: *[q4_max_slots]u32) !void {
+    fn q4SlotDraftTokens(self: *ForwardCuda, requests: []const SlotDraftRequest, out: []const SlotDraftTokens, first: []const u32, tokens: *[q4_pass_rows_max]u32) !void {
         const L = self.d.n_layers;
         const m = &self.mtp.?;
         const dr = &self.q4_slots.?.drafts.?;
@@ -5291,7 +5376,48 @@ pub const ForwardCuda = struct {
         self.drainPending();
     }
 
-    /// Decode one token for each of 2 to 8 Qwen4 slots in one pass. The
+    /// Most rows of a pass over Qwen4's slots.
+    pub fn slotPassRows(self: *const ForwardCuda) u32 {
+        return if (self.q4_slots) |s| s.pass_rows else qwen4_cuda.rows_max;
+    }
+
+    /// Whether such a pass can have more than eight rows: qwen4_many_rows.cu has
+    /// kernels for this file's projections, mixers and experts, and what each row
+    /// does on its own slot runs in launches for all of them.
+    /// ZINC_SLOT_PASS_ROWS=8 keeps passes at eight rows.
+    fn manyRowsOk(self: *ForwardCuda, rings: bool) bool {
+        if (comptime !is_rocm or is_level_zero) return false;
+        if (envU32("ZINC_SLOT_PASS_ROWS", q4_pass_rows_max) < q4_pass_rows_max or !rings) return false;
+        if (!self.use_ssm_rows or !self.use_qkv_rows or !self.use_qsa_rows or !self.use_dense_rows or !self.use_qkv_multi or !self.use_slot_hc_fuse) return false;
+        return self.rowsEveryLayer();
+    }
+
+    /// Whether every layer's projections, mixers and experts are of the types and
+    /// sizes, and in the places, that the kernels of qwen4_many_rows.cu and
+    /// qwen4_resident_rows.cu have.
+    fn rowsEveryLayer(self: *ForwardCuda) bool {
+        const d = self.d;
+        if (!self.use_rows_kernels or !self.use_grouped_v2 or !downGroupedOn() or !self.bf16BtokOn()) return false;
+        for ([_][]const u8{ "ZINC_MOE_WAVE_BATCH", "ZINC_MOE_GROUPED", "ZINC_SSM_IN_MULTI", "ZINC_SSM_IN_MULTI_BTOK" }) |name| if (!envFlag(name, true)) return false;
+        if (d.conv_channels != 8192 or d.d_inner != 4096 or d.dt_rank != 32 or d.q_dim != 4096 or d.kv_dim != 512) return false;
+        for (0..d.n_layers) |li| {
+            const L: u32 = @intCast(li);
+            if (self.fitqLayer(L) or self.expertsCached(L) or !self.moeWaveOk(L) or !self.moeFusedRouterOk(L)) return false;
+            if (li >= self.router16.len or self.router16[li].size == 0) return false;
+            if (self.layer(L, "ffn_gate_exps.weight").info.type_ != .q4_k) return false;
+            const q8: []const []const u8 = if (self.layer_is_attn[li])
+                &.{ "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight" }
+            else
+                &.{ "attn_qkv.weight", "attn_gate.weight", "ssm_out.weight" };
+            for (q8) |name| if (self.layer(L, name).info.type_ != .q8_0) return false;
+            if (self.layer_is_attn[li]) continue;
+            for ([_][]const u8{ "ssm_alpha.weight", "ssm_beta.weight" }) |name| if (self.layer(L, name).info.type_ != .bf16) return false;
+        }
+        return self.q4.?.takesManyRows(self);
+    }
+
+    /// Decode one token for each of 2 to 8 Qwen4 slots in one pass, or several
+    /// for some of them (slotDraftCycle), of at most slotPassRows rows. The
     /// weight work (every projection, the hyper-connection mixes, MoE and the
     /// LM head) runs once over all rows with the kernels MTP's verify uses.
     /// Each row's per-sequence work runs on its own slot at its own position
@@ -5324,7 +5450,7 @@ pub const ForwardCuda = struct {
         const d = self.d;
         const ctx = self.ctx;
         const B: u32 = @intCast(positions.len);
-        std.debug.assert(B >= 2 and B <= q4_max_slots and !self.capturing and slots.len == B);
+        std.debug.assert(B >= 2 and B <= self.slotPassRows() and !self.capturing and slots.len == B);
         if (self.q4_open != null) return error.SlotPassOpen;
         const s = self.q4_slots.?;
         for (positions, slots) |pos, slot| {
@@ -5447,7 +5573,7 @@ pub const ForwardCuda = struct {
         const sc = &st.batch.?;
         if (self.dflash) |*df| {
             // The block drafter learns every slot's tokens from its passes.
-            var tapped: [q4_max_slots]qwen4_dflash.Row = undefined;
+            var tapped: [q4_pass_rows_max]qwen4_dflash.Row = undefined;
             for (tapped[0..B], open.rows[0..B]) |*to, row| to.* = .{ .slot = row.slot, .position = row.pos };
             var taps = try command.beginCommand(ctx);
             try df.openTaps(&taps, tapped[0..B]);
@@ -5461,10 +5587,9 @@ pub const ForwardCuda = struct {
             df.closeTaps();
         };
         // Each row samples with its own slot's sampler, or takes the argmax.
-        var samplers: [q4_max_slots]?*candidate_sampler.Sampler = @splat(null);
+        var samplers: [q4_pass_rows_max]?*candidate_sampler.Sampler = @splat(null);
         var any_sampled = false;
         if (self.n_slots > 1 and self.use_slot_sampling and self.lmq4_sample != null) {
-            std.debug.assert(B <= lmq4_max_t);
             for (samplers[0..B], open.rows[0..B]) |*sampler, row| {
                 const smp = self.slot_samplers[row.slot] orelse continue;
                 if (!smp.samples()) continue;
@@ -5474,14 +5599,25 @@ pub const ForwardCuda = struct {
         }
         var cmd = try command.beginCommand(ctx);
         st.mixDispatch(self, &cmd, sc, B, 0, .head, &b.norm, &b.hidden);
-        self.headArgmaxDispatch(&cmd, &b.norm, &s.logits, B, d.vocab, any_sampled, &s.argmax);
-        self.keepSlotRows(&cmd, sc, tokens);
-        if (any_sampled) self.headSampleRowsDispatch(&cmd, &b.norm, &s.logits, samplers[0..B]);
+        const part = if (B <= self.headRowsMax()) B else ceilDiv(B, 2);
+        var first: u32 = 0;
+        while (first < B) : (first += part) {
+            const n = @min(part, B - first);
+            var x = try buffer.aliasBuffer(&b.norm, @as(usize, first) * d.n_embd * @sizeOf(f32), @as(usize, n) * d.n_embd * @sizeOf(f32));
+            defer buffer.freeBuffer(&x);
+            var scores = try buffer.aliasBuffer(&s.logits, @as(usize, first) * d.vocab * @sizeOf(f32), @as(usize, n) * d.vocab * @sizeOf(f32));
+            defer buffer.freeBuffer(&scores);
+            var best = try buffer.aliasBuffer(&s.argmax, @as(usize, first) * @sizeOf(u32), @as(usize, n) * @sizeOf(u32));
+            defer buffer.freeBuffer(&best);
+            self.headArgmaxDispatch(&cmd, &x, &scores, n, d.vocab, any_sampled, &best);
+            if (first == 0) self.keepSlotRows(&cmd, sc, tokens);
+            if (any_sampled) try self.headSampleRowsDispatch(&cmd, &x, &scores, samplers[0 .. first + n], first);
+        }
         self.submit(cmd);
-        if (self.q4_tok_host.len == 0) self.q4_tok_host = try buffer.allocHost(u32, 2 * q4_max_slots);
+        if (self.q4_tok_host.len == 0) self.q4_tok_host = try buffer.allocHost(u32, 2 * q4_pass_rows_max);
         const half = self.q4_tok_half;
         self.q4_tok_half +%= 1;
-        buffer.downloadAsync(ctx, &s.argmax, std.mem.sliceAsBytes(self.q4_tok_host[@as(usize, half) * q4_max_slots ..][0..B]));
+        buffer.downloadAsync(ctx, &s.argmax, std.mem.sliceAsBytes(self.q4_tok_host[@as(usize, half) * q4_pass_rows_max ..][0..B]));
         if (any_sampled) self.queueSampleReadback(B);
         var inflight: Q4PassInFlight = .{ .done = null, .B = B, .half = half };
         for (inflight.slots[0..B], open.rows[0..B]) |*slot, row| slot.* = row.slot;
@@ -5523,7 +5659,7 @@ pub const ForwardCuda = struct {
         if (f.done) |*done| done.wait();
         // A pass begun since then still records into the pending list.
         if (self.q4_open == null) self.drainPending();
-        @memcpy(out, self.q4_tok_host[@as(usize, f.half) * q4_max_slots ..][0..f.B]);
+        @memcpy(out, self.q4_tok_host[@as(usize, f.half) * q4_pass_rows_max ..][0..f.B]);
         try self.checkExecution();
         if (!f.anySampled()) return;
         // Draw each sampled row's token, in row order. No pass began since
@@ -5708,10 +5844,6 @@ pub const ForwardCuda = struct {
         if (qwen4SlotsBatched(host_io.getenv("ZINC_QWEN4_SLOTS"))) {
             if (self.q4RowsSupported()) {
                 s.batched = true;
-                s.logits = try buffer.createBuffer(ctx, @as(usize, q4_max_slots) * d.vocab * f4);
-                s.argmax = try buffer.createBuffer(ctx, @as(usize, q4_max_slots) * @sizeOf(u32));
-                // attn_split is sized once, at init.
-                if (self.attn_split.size != 0) s.attn_rows = try buffer.createBuffer(ctx, @as(usize, q4_max_slots) * self.attn_split.size);
                 // ZINC_SLOT_MTP=0: no drafting with several slots. A backlog's
                 // tokens are embedded from the device (drainSlotBacklog).
                 s.can_draft = !is_level_zero and self.q4MtpUnavailableReason() == null and self.embedRowsGather() != null and envFlag("ZINC_SLOT_MTP", true);
@@ -5723,6 +5855,18 @@ pub const ForwardCuda = struct {
                         break :none null;
                     };
                 }
+                if (s.can_draft and self.manyRowsOk(s.rings != null)) {
+                    // The counts at its start begin at 0.
+                    if (self.many_parts.size == 0) self.many_parts = try buffer.createBuffer(ctx, qwen4_cuda.many_parts_bytes);
+                    try zeroBuffer(a, ctx, &self.many_parts, 64);
+                    s.pass_rows = q4_pass_rows_max;
+                    if (self.lmq2) |*lq| lq.widen(ctx, d.vocab) catch |err|
+                        log.warn("Qwen4: no memory for the head's scores of a wide pass ({s}); it takes {d} rows at a time", .{ @errorName(err), lmq4_max_t });
+                }
+                s.logits = try buffer.createBuffer(ctx, @as(usize, s.pass_rows) * d.vocab * f4);
+                s.argmax = try buffer.createBuffer(ctx, @as(usize, s.pass_rows) * @sizeOf(u32));
+                // attn_split is sized once, at init.
+                if (self.attn_split.size != 0) s.attn_rows = try buffer.createBuffer(ctx, @as(usize, s.pass_rows) * self.attn_split.size);
             } else log.warn("Qwen4: this model or backend has no batched slot decode; slots decode one after another", .{});
         }
         if (q4.ple) |*p| {
@@ -5760,6 +5904,7 @@ pub const ForwardCuda = struct {
         self.installQ4Slot(0);
         self.n_slots = n;
         self.slot_ctx = slot_ctx;
+        self.residentRowsInit();
         log.info("Qwen4: {d} request slots of {d} tokens, {s} KV cache, decoded {s}", .{ n, slot_ctx, @tagName(self.kv_format), if (s.batched) "together" else "one after another" });
         if (s.pool) |*pool| log.info("Qwen4: the slots share {d} MiB of device memory for {d} tokens; longer conversations take system memory as they grow", .{ pool.budget / (1024 * 1024), slotDeviceTokens() });
     }
@@ -7621,6 +7766,7 @@ pub const ForwardCuda = struct {
             .pair_h = pair_h,
             .q4 = q4,
         };
+        self.residentRowsInit();
         return &self.mtp.?;
     }
 
@@ -8956,11 +9102,11 @@ pub const ForwardCuda = struct {
         var cmd = try command.beginCommand(self.ctx);
         try df.record(&cmd, target, seeds, length);
         var first: u32 = 0;
-        while (first < df.proposals()) : (first += lmq4_max_t) {
-            const n = @min(df.proposals() - first, lmq4_max_t);
+        while (first < df.proposals()) : (first += self.headRowsMax()) {
+            const n = @min(df.proposals() - first, self.headRowsMax());
             var part = try df.headPart(first, n, rows);
             defer part.deinit();
-            self.lmQ2Dispatch(&cmd, &part.rows, &self.mtp.?.verify_logits, n, rows, true, null);
+            self.lmQ2Dispatch(&cmd, &part.rows, null, n, rows, true, null);
             const sp = LmQ4SamplePush{ .V = rows, .K = d.n_embd, .T = n, .k = 0, .cap = 0, .margin = 0, .anchor = 0 };
             cmd.dispatch(&self.pipes.lmq4_sample_top, .{ ceilDiv(rows, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &self.lmq2.?.est, &part.best, &part.best_row }, &sp, @sizeOf(LmQ4SamplePush), 0);
         }
@@ -9282,7 +9428,7 @@ pub const ForwardCuda = struct {
         // A catch-up of one token, after a rejected first draft, takes
         // decode's launch: its separate launches are hipBLAS's, on weights
         // converted for each call, and sum in another order.
-        const qkv_multi = self.q4 != null and self.use_qkv_multi and self.use_spec_btok and (T >= 2 or kv_only) and T <= 8 and
+        const qkv_multi = self.q4 != null and self.use_qkv_multi and self.use_spec_btok and (T >= 2 or kv_only) and (T <= 8 or self.rowsKernels(T)) and
             !norm_q8_ready and (kv_only or wq.info.type_ == .q8_0) and wk.info.type_ == .q8_0 and wv.info.type_ == .q8_0 and
             d.n_embd % 32 == 0 and (2 * d.q_dim) % 4 == 0 and d.kv_dim % 4 == 0;
         // Slot rows have a position each (q4RowsFrontend).
@@ -9335,7 +9481,7 @@ pub const ForwardCuda = struct {
                 }
                 v.swapDecodeScratch(self);
             }
-            self.attentionLayerBatchedOut(&cmd, wo, T, b, gate != null);
+            self.attentionLayerBatchedOut(&cmd, L, wo, T, b, gate != null);
             return;
         }
         // The indexer's K and Q projections read the attention's input, so
@@ -9473,7 +9619,7 @@ pub const ForwardCuda = struct {
             cmd.dispatch(&self.pipes.attention_causal_batched, .{ d.n_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &self.kv_k[L], &self.kv_v[L], &self.sinks, &b.attn_out }, &attn, @sizeOf(AttnBatchPush), (base_position + T) * 4);
         }
         self.act16_ready = attn_fused;
-        self.attentionLayerBatchedOut(&cmd, wo, T, b, gated);
+        self.attentionLayerBatchedOut(&cmd, L, wo, T, b, gated);
         if (qsa and host_io.getenv("ZINC_QSA_DIAG") != null) self.qsaDiag(L, T, base_position);
     }
 
@@ -9491,7 +9637,7 @@ pub const ForwardCuda = struct {
     /// projection into the residual stream and the block output for `T`
     /// rows, then submit. With act16_ready the projection reads the gated
     /// output from act_f16 instead of attn_out.
-    fn attentionLayerBatchedOut(self: *ForwardCuda, cmd: *command.CudaCommand, wo: *const LoadedTensor, T: u32, b: *BatchScratch, gated: bool) void {
+    fn attentionLayerBatchedOut(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, wo: *const LoadedTensor, T: u32, b: *BatchScratch, gated: bool) void {
         const d = self.d;
         // Sigmoid attention gate, element-wise over all [T, q_dim].
         if (!gated) {
@@ -9499,13 +9645,14 @@ pub const ForwardCuda = struct {
             cmd.dispatch(&self.pipes.sigmoid_mul, .{ ceilDiv(T * d.q_dim, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &b.attn_out, &b.attn_gate, &b.attn_out }, &sm, @sizeOf(SigmoidMulPush), 0);
         }
         // O projection, folded into the residual stream.
-        self.mixerOutPrefill(cmd, wo, &b.attn_out, b, d.q_dim, T);
+        self.mixerOutPrefill(cmd, L, wo, &b.attn_out, b, d.q_dim, T);
         self.act16_ready = false;
         self.blockOutputPrefill(cmd, T, b);
         self.submit(cmd.*);
     }
 
-    /// Up to four same-input matvecs over T (2..8) verify rows in one launch
+    /// Up to four same-input matvecs over the T rows of a verify (2..8) or a slot
+    /// pass (2..16, over eight only rowsKernels' kernel) in one launch
     /// (dmmv_multi4_btok<T>, or dmmv_multi4_btok8_x4 at 8 rows over
     /// activations in LDS): each row's arithmetic and reduction are
     /// dmmv_multi4's, so every (row, token) value is decode's, bit for bit.
@@ -9516,15 +9663,28 @@ pub const ForwardCuda = struct {
     /// themselves done (chain_live; it writes `x`): dmmv_multi4_btok<T>_tr_wait,
     /// or dmmv_multi4_btok8_x4_wait at 8 rows over LDS.
     fn multi4BtokDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, w: [4]*const CudaBuffer, x: *const CudaBuffer, y: [4]*const CudaBuffer, mp: DmmvMultiPush, T: u32) void {
-        std.debug.assert(T >= 2 and T <= 8);
         if (self.rowsKernels(T)) if (rowsInputBlocks(mp)) |blocks| {
             const at = self.rowsTarget(x);
             const signal = self.slot_in_signal;
+            if (signal and self.residentRows(T)) {
+                const pp = DmmvMultiPPush{ .p = mp, .target = at.target, .flags = T << 8 };
+                self.residentDispatch(cmd, &self.q4.?.pipes.resident_in, T, qwen4_cuda.resident_threads, &.{ w[0], w[1], w[2], w[3], x, y[0], y[1], y[2], y[3], &self.chain_buf }, &pp, @sizeOf(DmmvMultiPPush), at.early, y[0]);
+                return;
+            }
             const pp = DmmvMultiPPush{ .p = mp, .target = at.target, .flags = T << 8 | if (signal) chain_signal else 0 };
-            self.rowsDispatch(cmd, qwen4_cuda.rowsPipe(&self.q4.?.pipes.rows_in, T), blocks, &.{ w[0], w[1], w[2], w[3], x, y[0], y[1], y[2], y[3], &self.chain_buf }, &pp, @sizeOf(DmmvMultiPPush), at.early);
+            const pipe = qwen4_cuda.rowsPipe(&self.q4.?.pipes.rows_in, T);
+            const bufs = [_]*const CudaBuffer{ w[0], w[1], w[2], w[3], x, y[0], y[1], y[2], y[3], &self.chain_buf, &self.many_parts };
+            if (T >= qwen4_cuda.rows_many_min) {
+                self.rowsDispatch(cmd, pipe, .{ qwen4_cuda.many_blocks, qwen4_cuda.many_threads }, &bufs, &pp, @sizeOf(DmmvMultiPPush), at.early);
+                // It counts itself done whether or not a launch waits for that.
+                self.chainLiveSet(cmd, many_counts, y[0]);
+                return;
+            }
+            self.rowsDispatch(cmd, pipe, .{ blocks, rows_threads }, bufs[0 .. bufs.len - 1], &pp, @sizeOf(DmmvMultiPPush), at.early);
             if (signal) self.chainLiveSet(cmd, blocks, y[0]);
             return;
         };
+        std.debug.assert(T >= 2 and T <= 8);
         const blocks4 = (mp.rows[0] + mp.rows[1] + mp.rows[2] + mp.rows[3]) / 4;
         const lds = T == 8 and self.use_btok_lds;
         // dmmv_multi4_btok8_p stages all of x (64 KB) and takes four rows a
@@ -9660,7 +9820,7 @@ pub const ForwardCuda = struct {
             wqkv.info.type_ == .q4_k and wz.info.type_ == .q4_k;
         // A Qwen4 verify batch runs qkv, z, alpha and beta in one launch, as
         // decode does (dmmv_multi4), reading each weight row once for its tokens.
-        const multi_in_spec = self.q4 != null and self.use_spec_btok and T >= 2 and T <= 8 and !wqkv_uses_q8 and
+        const multi_in_spec = self.q4 != null and self.use_spec_btok and T >= 2 and (T <= 8 or self.rowsKernels(T)) and !wqkv_uses_q8 and
             wqkv.info.type_ == .q8_0 and wz.info.type_ == .q8_0 and walpha.info.type_ == .bf16 and wbeta.info.type_ == .bf16 and
             d.n_embd % 32 == 0 and d.conv_channels % 4 == 0 and d.d_inner % 4 == 0 and d.dt_rank % 4 == 0 and
             envFlag("ZINC_SSM_IN_MULTI", true) and envFlag("ZINC_SSM_IN_MULTI_BTOK", true);
@@ -9708,7 +9868,7 @@ pub const ForwardCuda = struct {
                 self.ssmDecodeFusedDispatch(&cmd, L, &v.qkv, &v.alpha, &v.beta, &v.z, &v.ssm_gn);
                 self.conv_off[L] = (self.conv_off[L] + 1) % (d.d_conv - 1);
             };
-            self.mixerOutPrefill(&cmd, wout, &b.ssm_gn, b, d.d_inner, T);
+            self.mixerOutPrefill(&cmd, L, wout, &b.ssm_gn, b, d.d_inner, T);
             self.blockOutputPrefill(&cmd, T, b);
             self.submit(cmd);
             return;
@@ -9794,8 +9954,12 @@ pub const ForwardCuda = struct {
                     const bufs = [_]*const CudaBuffer{ &b.qkv, &wconv.gpu_buffer, &self.ssm_conv_state[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, before, &b.z, &wnorm.gpu_buffer, &b.ssm_gn, after, &m.pp_vec[L] } ++
                         specHistoryRows(&m.conv_rows, L) ++ [_]*const CudaBuffer{&self.chain_buf};
                     const wp = SsmPpWaitPush{ .base = fp, .n_replay = if (replay) m.pp_pending else 0, .target = target };
-                    if (comptime is_rocm and !is_level_zero) cmd.dispatchUnordered(&self.pipes.ssm_decode_fused_pp_wait, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &bufs, &wp, @sizeOf(SsmPpWaitPush), 0);
-                    self.chainLiveSet(&cmd, d.n_group, &b.ssm_gn);
+                    if (self.residentRows(T)) {
+                        self.residentDispatch(&cmd, &self.q4.?.pipes.resident_step, T, rows_threads, &bufs, &wp, @sizeOf(SsmPpWaitPush), true, &b.ssm_gn);
+                    } else {
+                        if (comptime is_rocm and !is_level_zero) cmd.dispatchUnordered(&self.pipes.ssm_decode_fused_pp_wait, .{ d.n_group, 1, 1 }, .{ 512, 1, 1 }, &bufs, &wp, @sizeOf(SsmPpWaitPush), 0);
+                        self.chainLiveSet(&cmd, d.n_group, &b.ssm_gn);
+                    }
                     if (replay) m.pp_pending_layer[L] = false else std.mem.swap(CudaBuffer, &m.pp_prev[L], &self.ssm_state[L]);
                 } else if (m.pp_pending > 0 and m.pp_pending_layer[L]) {
                     // The last verify's rejection is still to replay: the
@@ -10001,7 +10165,7 @@ pub const ForwardCuda = struct {
             }
         }
         self.act16_ready = gn16;
-        self.mixerOutPrefill(&cmd, wout, &b.ssm_gn, b, d.d_inner, T);
+        self.mixerOutPrefill(&cmd, L, wout, &b.ssm_gn, b, d.d_inner, T);
         self.act16_ready = false;
         self.blockOutputPrefill(&cmd, T, b);
 
@@ -10342,10 +10506,51 @@ pub const ForwardCuda = struct {
     }
 
     /// Whether a pass of `T` rows, a short verify's or request slots', runs its
-    /// layers on qwen4_rows.cu's or qwen4_wide_rows.cu's kernels
-    /// (use_rows_kernels).
+    /// layers on the kernels of qwen4_rows.cu, qwen4_wide_rows.cu and
+    /// qwen4_many_rows.cu (use_rows_kernels).
     pub fn rowsKernels(self: *const ForwardCuda, T: u32) bool {
-        return self.use_rows_kernels and !self.capturing and T >= qwen4_cuda.rows_min and T <= qwen4_cuda.rows_max and (self.q4_rows.len == T or self.verify_early_hc);
+        if (!self.use_rows_kernels or self.capturing or T < qwen4_cuda.rows_min) return false;
+        return if (self.q4_rows.len == T) T <= self.slotPassRows() else self.verify_early_hc and T <= qwen4_cuda.rows_max;
+    }
+
+    /// Whether a verify of `T` rows, or a pass of `T` rows over request slots, runs
+    /// its layers on qwen4_resident_rows.cu's kernels (residentRowsInit): every
+    /// launch has one block a processor, which reads its weights while the launch
+    /// before it works. All but an attention layer's own launches, from its
+    /// projections to its attention.
+    pub fn residentRows(self: *const ForwardCuda, T: u32) bool {
+        if (T > qwen4_cuda.rows_max or !self.rowsKernels(T)) return false;
+        return if (self.q4_rows.len == 0) self.resident_verifies else self.resident_slots;
+    }
+
+    /// Decide what runs on those kernels, once MTP's state or the request slots are
+    /// there, and make the buffer of their mixers. Nothing on a card whose blocks
+    /// could meet on a processor (rows_spread).
+    /// ZINC_QWEN4_RESIDENT=0 keeps the kernels of qwen4_rows.cu and qwen4_wide_rows.cu.
+    fn residentRowsInit(self: *ForwardCuda) void {
+        if (comptime !is_rocm or is_level_zero) return;
+        if (self.q4 == null or !self.rows_spread or !envFlag("ZINC_QWEN4_RESIDENT", true) or !self.rowsEveryLayer()) return;
+        // Every launch of a recurrent layer must follow the one before it.
+        const verifies = self.use_verify_early_hc and self.use_verify_early_ssm and self.use_ssm_prefetch and (if (self.mtp) |*m| m.pp_prev.len > 0 else false);
+        const slots = self.use_ssm_rows and self.use_slot_early_ssm and (if (self.q4_slots) |s| s.batched and s.rings != null else false);
+        if (!verifies and !slots) return;
+        if (self.resident_parts.size == 0) {
+            var parts = buffer.createBuffer(self.ctx, qwen4_cuda.resident_parts_bytes) catch |err| {
+                log.warn("Qwen4: no memory for the resident kernels' sums ({s}); short passes keep the others", .{@errorName(err)});
+                return;
+            };
+            zeroBuffer(self.allocator, self.ctx, &parts, 64) catch return buffer.freeBuffer(&parts); // its counts
+            self.resident_parts = parts;
+        }
+        self.resident_verifies = verifies;
+        self.resident_slots = slots;
+    }
+
+    /// Launch residentRows' kernel of `pipes` for `T` rows, whose blocks count
+    /// themselves done once they have written `out`.
+    fn residentDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, pipes: anytype, T: u32, threads: u32, bufs: []const *const CudaBuffer, push: *const anyopaque, push_size: usize, early: bool, out: *const CudaBuffer) void {
+        self.rowsDispatch(cmd, qwen4_cuda.residentPipe(pipes, T), .{ qwen4_cuda.resident_blocks, threads }, bufs, push, push_size, early);
+        self.chainLiveSet(cmd, qwen4_cuda.resident_blocks, out);
     }
 
     /// When one of rowsKernels' kernels that reads `x` may start: `early`, beside
@@ -10356,13 +10561,13 @@ pub const ForwardCuda = struct {
         return .{ .target = self.chain_total, .early = false };
     }
 
-    /// Launch `blocks` blocks of one of rowsKernels' kernels.
-    pub fn rowsDispatch(_: *const ForwardCuda, cmd: *command.CudaCommand, pipe: *const CudaPipeline, blocks: u32, bufs: []const *const CudaBuffer, push: *const anyopaque, push_size: usize, early: bool) void {
+    /// Launch one of rowsKernels' kernels; `size` is its blocks and the threads of each.
+    pub fn rowsDispatch(_: *const ForwardCuda, cmd: *command.CudaCommand, pipe: *const CudaPipeline, size: [2]u32, bufs: []const *const CudaBuffer, push: *const anyopaque, push_size: usize, early: bool) void {
         if (comptime !is_rocm or is_level_zero) return;
         if (early)
-            cmd.dispatchUnordered(pipe, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, bufs, push, push_size, 0)
+            cmd.dispatchUnordered(pipe, .{ size[0], 1, 1 }, .{ size[1], 1, 1 }, bufs, push, push_size, 0)
         else
-            cmd.dispatch(pipe, .{ blocks, 1, 1 }, .{ 256, 1, 1 }, bufs, push, push_size, 0);
+            cmd.dispatch(pipe, .{ size[0], 1, 1 }, .{ size[1], 1, 1 }, bufs, push, push_size, 0);
     }
 
     /// A slot pass of `T` rows (q4DecodeRows) whose mixer launches go early
@@ -10750,7 +10955,7 @@ pub const ForwardCuda = struct {
 
     /// moe_router_topk over `T` tokens of `x` for layer L's router, reading
     /// its BF16 copy when router16 holds one (the same logits and top-k), with
-    /// a kernel of qwen4_rows.cu or qwen4_wide_rows.cu for a few rows (rowsKernels).
+    /// a kernel of rowsKernels' for a few rows.
     fn routerTopkDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, logits: *const CudaBuffer, out: *const CudaBuffer, T: u32, rp: *const RouterTopkPush) void {
         const d = self.d;
         const bf16 = L < self.router16.len and self.router16[L].size != 0;
@@ -10760,7 +10965,13 @@ pub const ForwardCuda = struct {
             const at = self.rowsTarget(x);
             var wp = RouterTopkWaitPush{ .r = rp.*, .target = at.target };
             wp.r.group_t = T;
-            self.rowsDispatch(cmd, qwen4_cuda.rowsPipe(&self.q4.?.pipes.rows_router, T), rows_router_blocks, &.{ w, x, logits, out, &self.router_done_buf, &self.moe_group_buf, &self.chain_buf }, &wp, @sizeOf(RouterTopkWaitPush), at.early);
+            const bufs = [_]*const CudaBuffer{ w, x, logits, out, &self.router_done_buf, &self.moe_group_buf, &self.chain_buf };
+            if (self.residentRows(T)) {
+                self.rowsDispatch(cmd, qwen4_cuda.residentPipe(&self.q4.?.pipes.resident_router, T), .{ qwen4_cuda.resident_blocks, rows_threads }, &bufs, &wp, @sizeOf(RouterTopkWaitPush), at.early);
+                self.chainLiveSet(cmd, 1, &self.moe_group_buf); // only the block that writes the table counts
+                return;
+            }
+            self.rowsDispatch(cmd, qwen4_cuda.rowsPipe(&self.q4.?.pipes.rows_router, T), .{ rows_router_blocks * ceilDiv(T, 8), rows_threads }, &bufs, &wp, @sizeOf(RouterTopkWaitPush), at.early);
             return;
         }
         const pipe = if (bf16) &self.pipes.moe_router_topk_bf16 else &self.pipes.moe_router_topk;
@@ -10913,11 +11124,11 @@ pub const ForwardCuda = struct {
             self.moeSharedPrefill(cmd, L, T, b, false);
             return;
         }
-        // A few tokens (a speculative verify) run decode's router and wave
-        // kernels with a token grid dimension: three launches, and each token's
-        // result is bit-identical to a decode step's. ZINC_MOE_WAVE_BATCH=0
-        // keeps the per-token matvecs below.
-        if (T <= moe_verify_max_t and self.moeWaveOk(L) and self.moeFusedRouterOk(L) and envFlag("ZINC_MOE_WAVE_BATCH", true)) {
+        // A few tokens (a speculative verify, or a slot pass) run decode's router
+        // and wave kernels with a token grid dimension: three launches, and each
+        // token's result is bit-identical to a decode step's.
+        // ZINC_MOE_WAVE_BATCH=0 keeps the per-token matvecs below.
+        if ((T <= moe_verify_max_t or self.rowsKernels(T)) and self.moeWaveOk(L) and self.moeFusedRouterOk(L) and envFlag("ZINC_MOE_WAVE_BATCH", true)) {
             self.zeroHiddenIfUnset(&cmd, T, b);
             // From moe_grouped_min_t rows, gate/up run grouped by expert,
             // reading an expert table the router writes. ZINC_MOE_GROUPED=0
@@ -10944,20 +11155,44 @@ pub const ForwardCuda = struct {
             const sh_gate = &self.layer(L, "ffn_gate_shexp.weight").gpu_buffer;
             const sh_up = &self.layer(L, "ffn_up_shexp.weight").gpu_buffer;
             const sh_gi = &self.layer(L, "ffn_gate_inp_shexp.weight").gpu_buffer;
+            const sh_down = &self.layer(L, "ffn_down_shexp.weight").gpu_buffer;
+            if (self.residentRows(T)) {
+                // Both launch beside the router. Its count is the one after the mixer's.
+                const at = self.rowsTarget(&self.moe_group_buf);
+                const gp = ExpertsResidentPush{
+                    .p = .{ .M = ef, .K = d.n_embd, .slice_a = gate_slice, .slice_b = up_slice, .n_used = n_used, .sh_rows = sf, .T = T },
+                    .first = at.target -% 1,
+                    .second = at.target,
+                    .flags = 0,
+                };
+                const pipes = &self.q4.?.pipes;
+                self.residentDispatch(&cmd, &pipes.resident_gate_up, T, qwen4_cuda.resident_threads, &.{ by_expert[0], by_expert[1], &b.ffn_norm, &self.moe_verify_act, &self.moe_group_buf, sh_gate, sh_up, sh_gi, &self.gate_scalar_buf, &self.chain_buf }, &gp, @sizeOf(ExpertsResidentPush), at.early, &self.moe_verify_act);
+                const act = self.rowsTarget(&self.moe_verify_act);
+                const dp = ExpertsResidentPush{
+                    .p = .{ .M = d.n_embd, .K = ef, .slice_a = down_slice, .slice_b = 0, .n_used = n_used, .sh_rows = 1, .T = T },
+                    .first = at.target,
+                    .second = act.target,
+                    .flags = if (self.q4.?.mixesAfterFfn(self.q4.?.batch.?.layer_major, L)) 0 else qwen4_cuda.resident_last,
+                };
+                self.residentDispatch(&cmd, &pipes.resident_down, T, qwen4_cuda.resident_threads, &.{ by_expert[2], &self.moe_verify_act, &b.hidden, &b.router_table_e, sh_down, &self.gate_scalar_buf, &self.moe_group_buf, &self.chain_buf }, &dp, @sizeOf(ExpertsResidentPush), act.early, &b.hidden);
+                self.blockOutputPrefill(&cmd, T, b);
+                self.submit(cmd);
+                return;
+            }
             if (grouped) {
                 const gq = ExpertsGroupPush{ .M = ef, .K = d.n_embd, .slice_a = gate_slice, .slice_b = up_slice, .n_used = n_used, .sh_rows = sf, .T = T };
-                const gu_pipe = if (grouped_v2) &self.pipes.dmmv_q4k_experts_gu_grouped_v2 else &self.pipes.dmmv_q4k_experts_gu_grouped;
-                self.gateUpDispatch(&cmd, gu_pipe, .{ sf / 8 + 1 + ceilDiv(T * n_used * ef, 8), 1, 1 }, &.{ by_expert[0], by_expert[1], &b.ffn_norm, &self.moe_verify_act, &self.moe_group_buf, sh_gate, sh_up, sh_gi, &self.gate_scalar_buf }, &gq, @sizeOf(ExpertsGroupPush));
+                const many = T >= qwen4_cuda.rows_many_min;
+                const gu_pipe = if (many) &self.q4.?.pipes.many_gate_up else if (grouped_v2) &self.pipes.dmmv_q4k_experts_gu_grouped_v2 else &self.pipes.dmmv_q4k_experts_gu_grouped;
+                self.gateUpDispatch(&cmd, gu_pipe, .{ (sf / 8 + 1) * ceilDiv(T, 8) + ceilDiv(T * n_used * ef, 8), 1, 1 }, &.{ by_expert[0], by_expert[1], &b.ffn_norm, &self.moe_verify_act, &self.moe_group_buf, sh_gate, sh_up, sh_gi, &self.gate_scalar_buf }, &gq, @sizeOf(ExpertsGroupPush));
             } else {
                 const gp = ExpertsWavePush{ .M = ef, .K = d.n_embd, .slice_a = gate_slice, .slice_b = up_slice, .n_used = n_used, .sh_rows = sf };
                 self.gateUpDispatch(&cmd, wp.gu, .{ ceilDiv(n_used * ef + sf + 1, 8), T, 1 }, &.{ &wge.gpu_buffer, &wue.gpu_buffer, &b.ffn_norm, &self.moe_verify_act, &b.router_table_e, sh_gate, sh_up, sh_gi, &self.gate_scalar_buf }, &gp, @sizeOf(ExpertsWavePush));
             }
-            const sh_down = &self.layer(L, "ffn_down_shexp.weight").gpu_buffer;
             if (rows_down) {
                 const dg = ExpertsGroupPush{ .M = d.n_embd, .K = ef, .slice_a = down_slice, .slice_b = 0, .n_used = n_used, .sh_rows = 1, .T = T };
-                const blocks = d.n_embd / rows_down_rows;
-                self.rowsDispatch(&cmd, qwen4_cuda.rowsPipe(&self.q4.?.pipes.rows_down, T), blocks, &.{ by_expert[2], &self.moe_verify_act, &b.hidden, &b.router_table_e, sh_down, &self.gate_scalar_buf, &self.moe_group_buf, &self.chain_buf }, &dg, @sizeOf(ExpertsGroupPush), false);
-                self.chainLiveSet(&cmd, blocks, &b.hidden);
+                const size: [2]u32 = if (T >= qwen4_cuda.rows_many_min) .{ qwen4_cuda.many_blocks, qwen4_cuda.many_threads } else .{ d.n_embd / rows_down_rows, rows_threads };
+                self.rowsDispatch(&cmd, qwen4_cuda.rowsPipe(&self.q4.?.pipes.rows_down, T), size, &.{ by_expert[2], &self.moe_verify_act, &b.hidden, &b.router_table_e, sh_down, &self.gate_scalar_buf, &self.moe_group_buf, &self.chain_buf }, &dg, @sizeOf(ExpertsGroupPush), false);
+                self.chainLiveSet(&cmd, size[0], &b.hidden);
             } else if (grouped and wde.info.type_ == .q4_k and ef == 512 and downGroupedOn()) {
                 // With the router's expert table, down runs grouped by expert
                 // too (the same bits; ZINC_MOE_DOWN_GROUPED=0 keeps the kernel below).
@@ -11384,10 +11619,10 @@ pub const ForwardCuda = struct {
     /// cleared it, or left it to this overwrite: accSkippable), so the
     /// projection writes it directly instead of through `b.o` and an add
     /// (ZINC_QWEN4_OUT_DIRECT=0 keeps the add).
-    fn mixerOutPrefill(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, x: *const CudaBuffer, b: *BatchScratch, K: u32, T: u32) void {
+    fn mixerOutPrefill(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, w: *const LoadedTensor, x: *const CudaBuffer, b: *BatchScratch, K: u32, T: u32) void {
         const M = self.d.n_embd;
         if (self.q4 != null and envFlag("ZINC_QWEN4_OUT_DIRECT", true)) {
-            if (!self.slotChainProj(cmd, w, x, &b.hidden, M, K, T)) self.gemmDispatchPrefill(cmd, w, x, &b.hidden, M, K, T);
+            if (!self.slotChainProj(cmd, L, w, x, &b.hidden, M, K, T)) self.gemmDispatchPrefill(cmd, w, x, &b.hidden, M, K, T);
             self.hidden_unzeroed = false; // overwritten
             return;
         }
@@ -11423,14 +11658,31 @@ pub const ForwardCuda = struct {
     /// does, so y holds the same words. False, recording nothing, when
     /// neither applies or another kernel takes the projection. A few rows, a
     /// verify's too, take rowsKernels' kernel.
-    fn slotChainProj(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, x: *const CudaBuffer, y: *const CudaBuffer, M: u32, K: u32, T: u32) bool {
+    fn slotChainProj(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, w: *const LoadedTensor, x: *const CudaBuffer, y: *const CudaBuffer, M: u32, K: u32, T: u32) bool {
         if (comptime !is_rocm or is_level_zero) return false;
         if (self.rowsKernels(T) and w.info.type_ == .q8_0 and K == 4096 and M % rows_out_rows == 0) {
             const at = self.rowsTarget(x);
-            const blocks = M / if (T >= qwen4_cuda.rows_wide_min) rows_wide_out_rows else rows_out_rows;
+            if (self.residentRows(T)) {
+                const push = DmmvChainPush{ .p = .{ .M = M, .K = K, .acc_mode = self.spec_acc_mode }, .target = at.target, .flags = T << 8 };
+                self.residentDispatch(cmd, &self.q4.?.pipes.resident_out, T, qwen4_cuda.resident_threads, &.{ &w.gpu_buffer, x, y, &self.chain_buf }, &push, @sizeOf(DmmvChainPush), at.early, y);
+                return true;
+            }
+            const size: [2]u32 = if (T >= qwen4_cuda.rows_many_min)
+                .{ M / many_out_rows, many_out_threads }
+            else
+                .{ M / if (T >= qwen4_cuda.rows_wide_min) rows_wide_out_rows else rows_out_rows, rows_threads };
             const push = DmmvChainPush{ .p = .{ .M = M, .K = K, .acc_mode = self.spec_acc_mode }, .target = at.target, .flags = T << 8 };
-            self.rowsDispatch(cmd, qwen4_cuda.rowsPipe(&self.q4.?.pipes.rows_out, T), blocks, &.{ &w.gpu_buffer, x, y, &self.chain_buf }, &push, @sizeOf(DmmvChainPush), at.early);
-            self.chainLiveSet(cmd, blocks, y);
+            const pipe = qwen4_cuda.rowsPipe(&self.q4.?.pipes.rows_out, T);
+            if (T >= qwen4_cuda.rows_many_min) {
+                const next = self.q4.?.mixerTensors(L, .ffn);
+                var with = OutAheadPush{ .p = push, .pages_a = 0, .pages = 0 };
+                if (self.use_read_ahead) {
+                    with.pages_a = @intCast(next.down.gpu_buffer.size / 4096);
+                    with.pages = with.pages_a + @as(u32, @intCast(next.up.gpu_buffer.size / 4096));
+                }
+                self.rowsDispatch(cmd, pipe, size, &.{ &w.gpu_buffer, x, y, &self.chain_buf, &next.down.gpu_buffer, &next.up.gpu_buffer }, &with, @sizeOf(OutAheadPush), at.early);
+            } else self.rowsDispatch(cmd, pipe, size, &.{ &w.gpu_buffer, x, y, &self.chain_buf }, &push, @sizeOf(DmmvChainPush), at.early);
+            self.chainLiveSet(cmd, size[0], y);
             return true;
         }
         const k = self.slotChainProjKernel(w, M, T) orelse return false;
@@ -11567,6 +11819,56 @@ pub const ForwardCuda = struct {
         _ = self.gemmDispatchPrefillTo(cmd, w, x, y, M, K, T, reuse_q8, null, reuse_q8 and self.prefill_wmma_overlap);
     }
 
+    /// A Q8_0 projection of 9 to 27 rows as launches of two to eight each, side
+    /// by side: the kernels that share a row's loads over a block take eight
+    /// at most, and the others are several times slower. Bit-identical. False,
+    /// with nothing launched, where the host lacks memory for the views.
+    fn q8RowsInParts(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, x: *const CudaBuffer, y: *const CudaBuffer, M: u32, K: u32, T: u32) bool {
+        const parts = ceilDiv(T, 8);
+        var views: [4][2]CudaBuffer = undefined;
+        var made: usize = 0;
+        defer for (views[0..made]) |*v| for (v) |*b| buffer.freeBuffer(b);
+        while (made < parts) : (made += 1) {
+            const first, const n = partOf(T, parts, @intCast(made));
+            var in = buffer.aliasBuffer(x, @as(usize, first) * K * 4, @as(usize, n) * K * 4) catch return false;
+            const out = buffer.aliasBuffer(y, @as(usize, first) * M * 4, @as(usize, n) * M * 4) catch {
+                buffer.freeBuffer(&in);
+                return false;
+            };
+            views[made] = .{ in, out };
+        }
+        for (views[0..made], 0..) |*v, i| self.q8RowsDispatch(cmd, w, &v[0], &v[1], M, K, partOf(T, parts, @intCast(i))[1], i > 0);
+        return true;
+    }
+
+    /// First row and row count of part `i` when `T` rows go in `parts` parts of
+    /// nearly the same size.
+    fn partOf(T: u32, parts: u32, i: u32) struct { u32, u32 } {
+        const first = T * i / parts;
+        return .{ first, T * (i + 1) / parts - first };
+    }
+
+    /// A Q8_0 projection of 2048 or more rows for two to eight tokens: several of
+    /// its rows a block share each activation load, bit-identical to
+    /// dmmv_q8_0_btok. `beside`: it need not wait for the launch before it.
+    fn q8RowsDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, x: *const CudaBuffer, y: *const CudaBuffer, M: u32, K: u32, T: u32, beside: bool) void {
+        const push = DmmvPush{ .M = M, .K = K, .acc_mode = self.spec_acc_mode };
+        var pipe = &self.pipes.dmmv_q8_0_btok_r4[T - 2];
+        var grid = ceilDiv(M, 4);
+        var block: u32 = 64;
+        if (T == 8 and self.use_btok8_ph and K == 4096 and M % 2 == 0) {
+            pipe, grid, block = .{ &self.pipes.dmmv_q8_0_btok8_ph, self.btok8_ph_grid, btok8_ph_block };
+        } else if (T == 8 and self.use_btok_lds) {
+            pipe, grid, block = .{ &self.pipes.dmmv_q8_0_btok8_r4x4, ceilDiv(M, 16), 256 };
+        } else if (T < 8 and self.use_btok_ph_rows and K == 4096 and M % 2 == 0) {
+            if (btokRowsIndex(&btok_ph_row_counts, T)) |i| pipe, grid, block = .{ &self.pipes.dmmv_q8_0_btok_ph[i], self.btok_rows_grid, btok8_ph_block };
+        }
+        const bufs = [_]*const CudaBuffer{ &w.gpu_buffer, x, y };
+        if (is_rocm and beside) {
+            cmd.dispatchUnordered(pipe, .{ grid, 1, 1 }, .{ block, 1, 1 }, &bufs, &push, @sizeOf(DmmvPush), 0);
+        } else cmd.dispatch(pipe, .{ grid, 1, 1 }, .{ block, 1, 1 }, &bufs, &push, @sizeOf(DmmvPush), 0);
+    }
+
     /// gemmDispatchPrefillImpl, which can also add the projection into a
     /// residual. When the ROCm int8 WMMA GEMMs or the short-prompt kernels
     /// take it and `acc_into` is set, they add their tiles into `acc_into`
@@ -11663,6 +11965,7 @@ pub const ForwardCuda = struct {
         // serving btok kernels here: each weight row is decoded once and dotted
         // against every token, which is the key amortization behind verification.
         if (self.use_spec_btok and T >= 2 and T <= 27 and idx < 4) {
+            if (idx == 3 and T > 8 and M >= 2048 and envFlag("ZINC_Q8_BTOK_ROWS", true) and self.q8RowsInParts(cmd, w, x, y, M, K, T)) return false;
             const pipe: *CudaPipeline = switch (idx) {
                 0 => &self.pipes.dmmv_q4k_btok[T - 2],
                 1 => &self.pipes.dmmv_q5k_btok[T - 2],
@@ -11671,22 +11974,9 @@ pub const ForwardCuda = struct {
                 else => unreachable,
             };
             const push = DmmvPush{ .M = M, .K = K, .acc_mode = self.spec_acc_mode };
-            // Four rows per block share each activation load once the grid
-            // stays wide (bit-identical; ZINC_Q8_BTOK_ROWS=0 keeps one row).
+            // ZINC_Q8_BTOK_ROWS=0 keeps one weight row a block.
             if (idx == 3 and T <= 8 and M >= 2048 and envFlag("ZINC_Q8_BTOK_ROWS", true)) {
-                if (T == 8 and self.use_btok8_ph and K == 4096 and M % 2 == 0) {
-                    cmd.dispatch(&self.pipes.dmmv_q8_0_btok8_ph, .{ self.btok8_ph_grid, 1, 1 }, .{ btok8_ph_block, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(DmmvPush), 0);
-                    return false;
-                }
-                if (T == 8 and self.use_btok_lds) {
-                    cmd.dispatch(&self.pipes.dmmv_q8_0_btok8_r4x4, .{ ceilDiv(M, 16), 1, 1 }, .{ 256, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(DmmvPush), 0);
-                    return false;
-                }
-                if (T < 8 and self.use_btok_ph_rows and K == 4096 and M % 2 == 0) if (btokRowsIndex(&btok_ph_row_counts, T)) |i| {
-                    cmd.dispatch(&self.pipes.dmmv_q8_0_btok_ph[i], .{ self.btok_rows_grid, 1, 1 }, .{ btok8_ph_block, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(DmmvPush), 0);
-                    return false;
-                };
-                cmd.dispatch(&self.pipes.dmmv_q8_0_btok_r4[T - 2], .{ ceilDiv(M, 4), 1, 1 }, .{ 64, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(DmmvPush), 0);
+                self.q8RowsDispatch(cmd, w, x, y, M, K, T, false);
                 return false;
             }
             cmd.dispatch(pipe, .{ M, 1, 1 }, .{ dmmv_fast_block, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(DmmvPush), 0);
@@ -13541,7 +13831,7 @@ pub const ForwardCuda = struct {
         const qsa = if (st.qsa) |*q| q else return 0;
         const rows = self.q4_rows;
         const B: u32 = @intCast(rows.len);
-        if (!self.use_qsa_rows or self.capturing or s.attn_rows.size == 0 or B > verify_attn_max_rows or !st.qsaRowsFit(B)) return 0;
+        if (!self.use_qsa_rows or self.capturing or s.attn_rows.size == 0 or B > s.pass_rows or !st.qsaRowsFit(B)) return 0;
         var t: qwen4_cuda.SlotRows = .{};
         var seen: u32 = 0;
         for (rows, 0..) |row, r| {
@@ -13604,7 +13894,7 @@ pub const ForwardCuda = struct {
         const st = &self.q4.?;
         const rows = self.q4_rows;
         const B: u32 = @intCast(rows.len);
-        if (!self.use_dense_rows or self.capturing or s.attn_rows.size == 0 or self.attn_split.size == 0 or B > verify_attn_max_rows) return 0;
+        if (!self.use_dense_rows or self.capturing or s.attn_rows.size == 0 or self.attn_split.size == 0 or B > s.pass_rows) return 0;
         const indexed = st.qsaIndexes(L);
         if (indexed and !st.qsaRowsFit(B)) return 0;
         var all: qwen4_cuda.SlotRows = .{};
@@ -13946,11 +14236,12 @@ pub const ForwardCuda = struct {
         const d = self.d;
         const s = self.q4_slots.?;
         const rows = self.q4_rows;
-        if (rows.len > ssm_rows_max or !self.use_ssm_rows) return false;
+        if (!self.use_ssm_rows) return false;
         if (comptime is_rocm and !is_level_zero) if (s.rings) |*rings| {
             self.ssmRingRowsDispatch(cmd, L, b, s, rings);
             return true;
         };
+        if (rows.len > ssm_rows_max) return false;
         var seen: u32 = 0;
         for (rows) |row| {
             const bit = @as(u32, 1) << @intCast(row.slot);
@@ -14016,7 +14307,8 @@ pub const ForwardCuda = struct {
     }
 
     /// ssmRowsDispatch with the slots' state in rings by position
-    /// (ssm_decode_slot_rows): one entry a slot, with all its rows of the pass.
+    /// (ssm_decode_slot_rows, or qwen4_resident_slot_step beside the other kernels
+    /// of residentRows): one entry a slot, with all its rows of the pass.
     /// Early beside the input projections when they count their blocks done;
     /// it counts its own for the out projection.
     fn ssmRingRowsDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, b: *BatchScratch, s: *const Q4Slots, rings: *Q4SlotRings) void {
@@ -14064,10 +14356,14 @@ pub const ForwardCuda = struct {
         push.target = live orelse self.chain_total;
         const bufs = [_]*const CudaBuffer{ &b.qkv, &wconv.gpu_buffer, &s.ssm_conv[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &s.ssm_state[L], &b.z, &wnorm.gpu_buffer, &b.ssm_gn, &rings.conv[L], &rings.vec[L], &self.chain_buf };
         if (comptime !is_rocm or is_level_zero) return;
+        const resident = self.residentRows(@intCast(rows.len));
+        const pipe = if (resident) &self.q4.?.pipes.resident_slot_step else &self.pipes.ssm_decode_slot_rows;
+        // Two entries take a block of every processor. One without tokens evens them out.
+        const entries = if (resident) n + n % 2 else n;
         if (live != null)
-            cmd.dispatchUnordered(&self.pipes.ssm_decode_slot_rows, .{ d.n_group, n, 1 }, .{ 512, 1, 1 }, &bufs, &push, @sizeOf(SsmSlotRowsPush), 0)
+            cmd.dispatchUnordered(pipe, .{ d.n_group, entries, 1 }, .{ 512, 1, 1 }, &bufs, &push, @sizeOf(SsmSlotRowsPush), 0)
         else
-            cmd.dispatch(&self.pipes.ssm_decode_slot_rows, .{ d.n_group, n, 1 }, .{ 512, 1, 1 }, &bufs, &push, @sizeOf(SsmSlotRowsPush), 0);
+            cmd.dispatch(pipe, .{ d.n_group, entries, 1 }, .{ 512, 1, 1 }, &bufs, &push, @sizeOf(SsmSlotRowsPush), 0);
         self.chainLiveSet(cmd, d.n_group * n, &b.ssm_gn);
     }
 
@@ -15244,9 +15540,14 @@ pub const ForwardCuda = struct {
         // A speculative verify reads each weight once for its few tokens, with
         // decode's arithmetic: dmmv_bf16's 256 threads, or dmmv_multi4's 64
         // for the SSM alpha/beta rows (bf16_btok_threads).
-        if (self.use_spec_btok and T >= 2 and T <= 8 and self.bf16BtokOn()) {
-            const push = DmmvPush{ .M = M, .K = K, .acc_mode = self.spec_acc_mode };
-            cmd.dispatch(&self.pipes.dmmv_bf16_btok[T - 2], .{ M, 1, 1 }, .{ self.bf16_btok_threads, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(DmmvPush), 0);
+        if (self.use_spec_btok and T >= 2 and (T <= 8 or self.rowsKernels(T)) and self.bf16BtokOn()) {
+            // More rows than it has kernels for go in two launches.
+            const part = if (T <= 8) T else ceilDiv(T, 2);
+            var first: u32 = 0;
+            while (first < T) : (first += part) {
+                const push = DmmvPush{ .M = M, .K = K, .x_offset = first * K * @sizeOf(f32), .y_offset = first * M * @sizeOf(f32), .acc_mode = self.spec_acc_mode };
+                cmd.dispatch(&self.pipes.dmmv_bf16_btok[@min(part, T - first) - 2], .{ M, 1, 1 }, .{ self.bf16_btok_threads, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(DmmvPush), 0);
+            }
             return;
         }
         // hipBLAS picks tiny-tile SGEMMs for these narrow shapes; the F16 copy
@@ -15524,14 +15825,21 @@ pub const ForwardCuda = struct {
         cmd.dispatch(pipe, .{ ceilDiv(rows, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &lq.nib, &lq.sc, x, &head.gpu_buffer, scores, &lq.keys, &lq.done, &lq.thr }, &push, @sizeOf(LmQ4Push), 0);
     }
 
-    /// The 2-bit copy's launches. `bounds` receives each row's upper bound;
-    /// `keep` leaves the scores alone in `est`; `out`, when given, the argmax.
-    /// Each pass starts while the launch before it still runs and waits for it
-    /// on the card (zinc_chain_wait).
-    fn lmQ2Dispatch(self: *ForwardCuda, cmd: *command.CudaCommand, x: *const CudaBuffer, bounds: *const CudaBuffer, T: u32, rows: u32, keep: bool, out: ?*const CudaBuffer) void {
+    /// The rows of x that headArgmaxDispatch can take.
+    fn headRowsMax(self: *const ForwardCuda) u32 {
+        return if (self.lmq2) |*lq| lq.most else lmq4_max_t;
+    }
+
+    /// The 2-bit copy's launches. `bounds` receives each row's upper bound, and
+    /// without it pass 1 leaves nothing but the scores; `keep` leaves the scores
+    /// alone in `est`; `out`, when given, receives the argmax. Each pass starts
+    /// while the launch before it still runs and waits for it on the card
+    /// (zinc_chain_wait).
+    fn lmQ2Dispatch(self: *ForwardCuda, cmd: *command.CudaCommand, x: *const CudaBuffer, bounds: ?*const CudaBuffer, T: u32, rows: u32, keep: bool, out: ?*const CudaBuffer) void {
         if (comptime !is_rocm or is_level_zero) unreachable; // initHeadCopy
-        std.debug.assert(T >= 1 and T <= lmq4_max_t);
         const lq = &self.lmq2.?;
+        std.debug.assert(T >= 1 and T <= lq.most and (bounds != null or (keep and out == null)));
+        const upper = bounds orelse &lq.est;
         const head = self.model.get("output.weight").?;
         const early = !self.capturing;
         const launch = if (early) &command.CudaCommand.dispatchUnordered else &command.CudaCommand.dispatch;
@@ -15539,18 +15847,19 @@ pub const ForwardCuda = struct {
         var push = LmQ2Push{
             .V = rows,
             .T = T,
-            .flags = @as(u32, if (keep) lmq2_keep else 0) | @as(u32, if (early) lmq2_chain else 0),
+            .flags = @as(u32, if (keep) lmq2_keep else 0) | @as(u32, if (early) lmq2_chain else 0) | @as(u32, if (bounds == null) lmq2_scores else 0),
             .rows = (self.d.vocab + 31) / 32 * 32,
         };
         cmd.dispatch(&self.pipes.lmq2_input, .{ T, 1, 1 }, block, &.{ x, &lq.input, &self.chain_buf }, &push, @sizeOf(LmQ2Push), 0);
         if (early) push.target = self.chainTarget(T);
-        const pass1 = &self.pipes.lmq2_pass1[if (T <= 4) T - 1 else 4];
-        launch(cmd, pass1, .{ ceilDiv(rows, 256), 1, 1 }, block, &.{ &lq.codes, &lq.input, x, &head.gpu_buffer, bounds, &lq.est, &lq.keys, &lq.done, &lq.thr, &self.chain_buf }, &push, @sizeOf(LmQ2Push), 0);
+        const pass1 = &self.pipes.lmq2_pass1[if (T <= 4) T - 1 else if (T <= 8) 4 else if (T <= 16) 5 else 6];
+        const pass1_rows: u32 = if (T <= 8) 256 else 512;
+        launch(cmd, pass1, .{ ceilDiv(rows, pass1_rows), 1, 1 }, .{ pass1_rows, 1, 1 }, &.{ &lq.codes, &lq.input, x, &head.gpu_buffer, upper, &lq.est, &lq.keys, &lq.done, &lq.thr, &self.chain_buf }, &push, @sizeOf(LmQ2Push), 0);
         // Counted whether or not pass 2 waits for it.
         if (early) push.target = self.chainTarget(1);
         const argmax = out orelse return;
         const blocks = @min(ceilDiv(T * ceilDiv(rows, 32), 64), lmq2_pass2_max_blocks);
-        launch(cmd, &self.pipes.lmq2_pass2, .{ blocks, 1, 1 }, block, &.{ &lq.codes, &lq.fine, &lq.input, bounds, &lq.thr, &head.gpu_buffer, x, &lq.keys, &lq.done, argmax, &self.chain_buf }, &push, @sizeOf(LmQ2Push), 0);
+        launch(cmd, &self.pipes.lmq2_pass2, .{ blocks, 1, 1 }, block, &.{ &lq.codes, &lq.fine, &lq.input, upper, &lq.thr, &head.gpu_buffer, x, &lq.keys, &lq.done, argmax, &self.chain_buf }, &push, @sizeOf(LmQ2Push), 0);
     }
 
     /// Whether `setSampler` and `setSlotSampler` take effect: Qwen4 through
@@ -15671,15 +15980,8 @@ pub const ForwardCuda = struct {
         const ls = &self.lmq4_sample.?;
         const head = self.model.get("output.weight").?;
         const V = self.d.vocab;
-        var tau = try buffer.aliasBuffer(&ls.tau, @as(usize, base) * @sizeOf(f32), @as(usize, T) * @sizeOf(f32));
-        defer buffer.freeBuffer(&tau);
-        var count = try buffer.aliasBuffer(&ls.count, @as(usize, base) * @sizeOf(u32), @as(usize, T) * @sizeOf(u32));
-        defer buffer.freeBuffer(&count);
-        var listed = try buffer.aliasBuffer(&ls.listed, @as(usize, base) * @sizeOf(u32), @as(usize, T) * @sizeOf(u32));
-        defer buffer.freeBuffer(&listed);
-        const row_bytes = @as(usize, lmq4_sample_cap) * @sizeOf(candidate_sampler.Candidate);
-        var cand = try buffer.aliasBuffer(&ls.cand, @as(usize, base) * row_bytes, @as(usize, T) * row_bytes);
-        defer buffer.freeBuffer(&cand);
+        var to = try ls.rows(base, T);
+        defer to.deinit();
 
         if (scores.handle == self.logits_buf.handle) self.logits_stale = true;
         if (self.lmq2 != null) self.lmQ2Dispatch(cmd, x, scores, T, V, true, null) else self.lmQ4Pass1Dispatch(cmd, x, scores, T, V);
@@ -15694,89 +15996,125 @@ pub const ForwardCuda = struct {
             .margin = s.logitMargin(),
             .anchor = ranks.anchor,
         };
-        const top = self.sampleTopDispatch(cmd, scores, &sp);
+        var of = try self.headRows(x, scores, 0, T);
+        defer of.deinit();
+        const top = self.sampleTopDispatch(cmd, &of, &sp);
         const tau_pipe = if (top) &self.pipes.lmq4_sample_tau_top else &self.pipes.lmq4_sample_tau;
-        cmd.dispatch(tau_pipe, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.gmax, &ls.garg, self.headThreshold(), &head.gpu_buffer, x, &tau, &count, &listed }, &sp, @sizeOf(LmQ4SamplePush), 0);
-        self.sampleCandDispatch(cmd, x, scores, &tau, &count, &sp, false);
+        cmd.dispatch(tau_pipe, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.gmax, &ls.garg, &of.thr, &head.gpu_buffer, x, &to.tau, &to.count, &to.listed }, &sp, @sizeOf(LmQ4SamplePush), 0);
+        self.sampleCandDispatch(cmd, &of, &to.tau, &to.count, &sp, false);
         if (self.use_sample_select_tau) {
-            cmd.dispatch(&self.pipes.lmq4_sample_select_tau, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.all, &count, &tau, &cand, &listed }, &sp, @sizeOf(LmQ4SamplePush), 0);
+            cmd.dispatch(&self.pipes.lmq4_sample_select_tau, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.all, &to.count, &to.tau, &to.cand, &to.listed }, &sp, @sizeOf(LmQ4SamplePush), 0);
         } else {
-            cmd.dispatch(&self.pipes.lmq4_sample_select, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.all, &count, &cand, &listed }, &sp, @sizeOf(LmQ4SamplePush), 0);
+            cmd.dispatch(&self.pipes.lmq4_sample_select, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.all, &to.count, &to.cand, &to.listed }, &sp, @sizeOf(LmQ4SamplePush), 0);
         }
     }
 
-    /// Pass 1's threshold logits, first of each token's four words.
-    fn headThreshold(self: *const ForwardCuda) *const CudaBuffer {
-        return if (self.lmq2) |*lq| &lq.thr else &self.lmq4.?.thr;
+    /// Some of the rows of x that the head's pass 1 took, and what it left for
+    /// them. `scores`: headArgmaxDispatch's; `est`: the scores without their
+    /// bound; `thr`: the threshold logit, first of a row's four words.
+    const HeadRows = struct {
+        x: CudaBuffer = none,
+        scores: CudaBuffer = none,
+        input: CudaBuffer = none,
+        est: CudaBuffer = none,
+        thr: CudaBuffer = none,
+
+        const none: CudaBuffer = .{ .handle = null, .size = 0 };
+
+        fn deinit(self: *HeadRows) void {
+            inline for (.{ &self.x, &self.scores, &self.input, &self.est, &self.thr }) |b| buffer.freeBuffer(b);
+        }
+    };
+
+    /// Views of rows `first` .. `first + T`; free them once the launches are recorded.
+    fn headRows(self: *const ForwardCuda, x: *const CudaBuffer, scores: *const CudaBuffer, first: usize, T: usize) !HeadRows {
+        const f4 = @sizeOf(f32);
+        const all = [_]struct { ?*const CudaBuffer, usize }{
+            .{ x, self.d.n_embd * f4 },
+            .{ scores, @as(usize, self.d.vocab) * f4 },
+            .{ if (self.lmq2) |*lq| &lq.input else null, LmQ2.input_bytes },
+            .{ if (self.lmq2) |*lq| &lq.est else null, @as(usize, self.d.vocab) * f4 },
+            .{ if (self.lmq2) |*lq| &lq.thr else &self.lmq4.?.thr, 4 * f4 },
+        };
+        var of: HeadRows = .{};
+        errdefer of.deinit();
+        inline for (.{ &of.x, &of.scores, &of.input, &of.est, &of.thr }, all) |view, from| {
+            if (from[0]) |b| view.* = try buffer.aliasBuffer(b, first * from[1], T * from[1]);
+        }
+        return of;
     }
 
     /// Each 256-row group's best rows into `gmax` and `garg`, for the
     /// threshold. True when they are the best by score (lmq4_sample_top),
     /// false when by lower bound (use_sample_tau_top).
-    fn sampleTopDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, scores: *const CudaBuffer, sp: *const LmQ4SamplePush) bool {
+    fn sampleTopDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, of: *const HeadRows, sp: *const LmQ4SamplePush) bool {
         const ls = &self.lmq4_sample.?;
         const grid = [3]u32{ ceilDiv(sp.V, 256), 1, 1 };
         if (self.lmq2 == null and !self.use_sample_tau_top) {
-            const lq = &self.lmq4.?;
-            cmd.dispatch(&self.pipes.lmq4_sample_bound, grid, .{ 256, 1, 1 }, &.{ scores, &lq.rowce, &lq.thr, &ls.gmax, &ls.garg }, sp, @sizeOf(LmQ4SamplePush), 0);
+            cmd.dispatch(&self.pipes.lmq4_sample_bound, grid, .{ 256, 1, 1 }, &.{ &of.scores, &self.lmq4.?.rowce, &of.thr, &ls.gmax, &ls.garg }, sp, @sizeOf(LmQ4SamplePush), 0);
             return false;
         }
-        const est = if (self.lmq2) |*lq| &lq.est else scores;
+        const est = if (self.lmq2 != null) &of.est else &of.scores;
         cmd.dispatch(&self.pipes.lmq4_sample_top, grid, .{ 256, 1, 1 }, &.{ est, &ls.gmax, &ls.garg }, sp, @sizeOf(LmQ4SamplePush), 0);
         return true;
     }
 
     /// The exact logits of the rows that can reach `tau`, into `all`.
     /// `shared`: a row several tokens list is read once.
-    fn sampleCandDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, x: *const CudaBuffer, scores: *const CudaBuffer, tau: *const CudaBuffer, count: *const CudaBuffer, sp: *const LmQ4SamplePush, shared: bool) void {
+    fn sampleCandDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, of: *const HeadRows, tau: *const CudaBuffer, count: *const CudaBuffer, sp: *const LmQ4SamplePush, shared: bool) void {
         const ls = &self.lmq4_sample.?;
         const head = self.model.get("output.weight").?;
         const grid = [3]u32{ ceilDiv(sp.V, 256), 1, 1 };
         if (self.lmq2) |*lq| {
             const push = LmQ2Push{ .V = sp.V, .T = sp.T, .flags = 0, .rows = (sp.V + 31) / 32 * 32 };
             const pipe = &self.pipes.lmq2_cand[if (sp.T == 1) 0 else if (sp.T <= 4) 1 else 2];
-            cmd.dispatch(pipe, grid, .{ 256, 1, 1 }, &.{ &lq.codes, &lq.fine, &lq.input, scores, &lq.est, tau, &head.gpu_buffer, x, &ls.all, count }, &push, @sizeOf(LmQ2Push), 0);
+            cmd.dispatch(pipe, grid, .{ 256, 1, 1 }, &.{ &lq.codes, &lq.fine, &of.input, &of.scores, &of.est, tau, &head.gpu_buffer, &of.x, &ls.all, count }, &push, @sizeOf(LmQ2Push), 0);
             return;
         }
-        const lq = &self.lmq4.?;
         const pipe = if (shared) &self.pipes.lmq4_sample_cand_rows else &self.pipes.lmq4_sample_cand;
-        cmd.dispatch(pipe, grid, .{ 256, 1, 1 }, &.{ scores, &lq.rowce, &lq.thr, tau, &head.gpu_buffer, x, &ls.all, count }, sp, @sizeOf(LmQ4SamplePush), 0);
+        cmd.dispatch(pipe, grid, .{ 256, 1, 1 }, &.{ &of.scores, &self.lmq4.?.rowce, &of.thr, tau, &head.gpu_buffer, &of.x, &ls.all, count }, sp, @sizeOf(LmQ4SamplePush), 0);
     }
 
-    /// A slot pass's candidate lists, into sample rows 0 .. T: row r's for
-    /// `samplers[r]`, with the ranks and margin that sampler's request takes
-    /// decoding alone (headSampleDispatch at T = 1), so the list does not
-    /// depend on the other rows; a null row decodes greedily and lists
-    /// nothing. headArgmaxDispatch with `sampled` over the same `T` rows of
-    /// `x` into `scores` must be recorded just before: these launches read
-    /// its pass 1 scores and thresholds.
-    fn headSampleRowsDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, x: *const CudaBuffer, scores: *const CudaBuffer, samplers: []const ?*candidate_sampler.Sampler) void {
-        const T: u32 = @intCast(samplers.len);
-        std.debug.assert(T >= 1 and T <= lmq4_max_t);
+    /// A slot pass's candidate lists for its rows from `base` on, into the same
+    /// sample rows: row r's for `samplers[r]`, with the ranks and margin that
+    /// sampler's request takes decoding alone (headSampleDispatch at T = 1), so
+    /// the list does not depend on the other rows; a null row decodes greedily
+    /// and lists nothing. `x` and `scores` hold the rows from `base` on, and
+    /// headArgmaxDispatch with `sampled` over the same rows must be recorded just
+    /// before: these launches read its pass 1 scores and thresholds.
+    fn headSampleRowsDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, x: *const CudaBuffer, scores: *const CudaBuffer, samplers: []const ?*candidate_sampler.Sampler, base: u32) !void {
         const ls = &self.lmq4_sample.?;
         const head = self.model.get("output.weight").?;
         const V = self.d.vocab;
-        var rp = LmQ4SampleRowsPush{ .V = V, .K = self.d.n_embd, .T = T, .cap = lmq4_sample_cap };
-        for (samplers, 0..) |sampler, r| if (sampler) |s| {
-            // The slot's rows before this one are drawn first.
-            var ahead: u32 = 0;
-            for (samplers[0..r]) |other| ahead += @intFromBool(other == s);
-            const ranks = s.listRanksAfter(ahead);
-            // A rank of 0 would read as a greedy row; listRanks never gives one.
-            rp.k[r] = @max(ranks.k, 1);
-            rp.anchor[r] = ranks.anchor;
-            rp.margin[r] = s.logitMargin();
-        };
-        // The kernels before and after tau read no row's settings: only T and V.
-        const sp = LmQ4SamplePush{ .V = V, .K = self.d.n_embd, .T = T, .k = 0, .cap = lmq4_sample_cap, .margin = 0, .anchor = 0 };
-        const top = self.sampleTopDispatch(cmd, scores, &sp);
-        const tau_pipe = if (top) &self.pipes.lmq4_sample_tau_top_rows else &self.pipes.lmq4_sample_tau_rows;
-        cmd.dispatch(tau_pipe, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.gmax, &ls.garg, self.headThreshold(), &head.gpu_buffer, x, &ls.tau, &ls.count, &ls.listed }, &rp, @sizeOf(LmQ4SampleRowsPush), 0);
-        self.sampleCandDispatch(cmd, x, scores, &ls.tau, &ls.count, &sp, self.use_slot_sample_shared);
-        if (self.use_sample_select_tau) {
-            cmd.dispatch(&self.pipes.lmq4_sample_select_tau_rows, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.all, &ls.count, &ls.tau, &ls.cand, &ls.listed }, &rp, @sizeOf(LmQ4SampleRowsPush), 0);
-        } else {
-            cmd.dispatch(&self.pipes.lmq4_sample_select_rows, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.all, &ls.count, &ls.cand, &ls.listed }, &rp, @sizeOf(LmQ4SampleRowsPush), 0);
+        var first = base;
+        while (first < samplers.len) : (first += lmq4_max_t) {
+            const T = @min(@as(u32, @intCast(samplers.len)) - first, lmq4_max_t);
+            var of = try self.headRows(x, scores, first - base, T);
+            defer of.deinit();
+            var to = try ls.rows(first, T);
+            defer to.deinit();
+            var rp = LmQ4SampleRowsPush{ .V = V, .K = self.d.n_embd, .T = T, .cap = lmq4_sample_cap };
+            for (samplers[first..][0..T], 0..) |sampler, r| if (sampler) |s| {
+                // The slot's rows before this one are drawn first.
+                var ahead: u32 = 0;
+                for (samplers[0 .. first + r]) |other| ahead += @intFromBool(other == s);
+                const ranks = s.listRanksAfter(ahead);
+                // A rank of 0 would read as a greedy row; listRanks never gives one.
+                rp.k[r] = @max(ranks.k, 1);
+                rp.anchor[r] = ranks.anchor;
+                rp.margin[r] = s.logitMargin();
+            };
+            // The kernels before and after tau read no row's settings: only T and V.
+            const sp = LmQ4SamplePush{ .V = V, .K = self.d.n_embd, .T = T, .k = 0, .cap = lmq4_sample_cap, .margin = 0, .anchor = 0 };
+            const top = self.sampleTopDispatch(cmd, &of, &sp);
+            const tau_pipe = if (top) &self.pipes.lmq4_sample_tau_top_rows else &self.pipes.lmq4_sample_tau_rows;
+            cmd.dispatch(tau_pipe, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.gmax, &ls.garg, &of.thr, &head.gpu_buffer, &of.x, &to.tau, &to.count, &to.listed }, &rp, @sizeOf(LmQ4SampleRowsPush), 0);
+            self.sampleCandDispatch(cmd, &of, &to.tau, &to.count, &sp, self.use_slot_sample_shared);
+            if (self.use_sample_select_tau) {
+                cmd.dispatch(&self.pipes.lmq4_sample_select_tau_rows, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.all, &to.count, &to.tau, &to.cand, &to.listed }, &rp, @sizeOf(LmQ4SampleRowsPush), 0);
+            } else {
+                cmd.dispatch(&self.pipes.lmq4_sample_select_rows, .{ T, 1, 1 }, .{ 1024, 1, 1 }, &.{ &ls.all, &to.count, &to.cand, &to.listed }, &rp, @sizeOf(LmQ4SampleRowsPush), 0);
+            }
         }
     }
 
