@@ -636,9 +636,10 @@ A recurrent layer on the R9700, 36 to 44 experts used, against two launches a st
 | 16   | 775 us       | 435 us | -44%   |
 
 `tools/validate_rocm_qwen4_many_rows.c` compares each kernel and whole layers: 2,624
-outputs, every word the same. Files whose experts are not Q4_K, and 16 GB cards that
-keep a part of the experts in system memory, stay at eight rows a pass.
-`ZINC_SLOT_PASS_ROWS=8` does so everywhere.
+outputs, every word the same. Files whose experts are not Q4_K stay at eight rows a
+pass, and `ZINC_SLOT_PASS_ROWS=8` does so everywhere. On a 16 GB card that keeps a part
+of the experts in system memory, the plan of their copies (`expert_cache_plan`) then
+takes 128 routes, and puts the places it finds into this router's table too.
 
 ## Layers as blocks that stay in place (built)
 
@@ -764,6 +765,45 @@ that ask one or two pieces ahead, blocks that hold back their loads until the
 launch before is nearly done, wave priorities that let the older block go first,
 and four designs of the expert down projection that were faster on their own. The
 36 us that remain above the memory's own time are spread over all the hand-overs.
+
+## Which experts stay on a 16 GB card (built)
+
+A card that keeps a part of the experts in system memory copies each one it lacks over
+the bus before the layer runs, 63 us over PCIe 4.0 x16. With eight requests at once that
+was most of the time: 28 ms in a pass of sixteen rows on the RX 9070 XT.
+
+The card used to keep the experts used last. But some experts serve many tokens and
+texts, and others a single token. So every expert now has a worth, which is a token
+number too, and the one worth the least leaves. A first use makes it worth that token.
+Each further one moves it up to 160 tokens further, less the longer ago the others were
+(`expert_worth`). An expert keeps its worth while it is off the card.
+
+Copies a token in a replay of 55,906 recorded tokens, eight kinds of texts, with room
+for 6,200 of the 10,240 experts:
+
+| Texts at once | Used last | By worth | If the future were known |
+| ------------- | --------- | -------- | ------------------------ |
+| 1             | 6.2       | 5.7      | 2.1                      |
+| 2             | 8.5       | 6.4      | 2.6                      |
+| 4             | 10.3      | 7.1      | 3.1                      |
+| 8             | 12.1      | 8.1      | 3.7                      |
+
+An exact decayed count with a half-life of 160 tokens gives the same numbers, and sums
+of several half-lives save another 3 to 6%. A prompt's chunk still replaces the experts
+of the layer before it first: letting it choose among all layers copied 20% more.
+
+48 replies at temperature 0.7 on the RX 9070 XT, tokens per second in total, every word
+the same:
+
+| Requests at once | Eight rows a pass | Sixteen | And by worth |
+| ---------------- | ----------------- | ------- | ------------ |
+| 1                | 298.5             | the same | SINGLE        |
+| 2                | 297.9             | 301.4   | 306.0        |
+| 4                | 292.0             | 298.0   | 315.6        |
+| 8                | 237.3             | 242.5   | 277.4        |
+
+`tools/validate_rocm_expert_cache.c` compares every table with a plain model on the CPU
+after each of 1,200 random passes, and the copies byte by byte.
 
 ## Two to six requests draft in one pass (built)
 
