@@ -42,6 +42,65 @@ struct Ahead {
 //   kPairs + k     the list, by expert: id | pair << 16, a pair being 8 token + slot
 enum { kExperts = 256, kUsed = 8, kPairs = 4 + 4 * kExperts };
 
+// Every token's experts from its logits, and the table: by one block of 256 threads, with
+// room for kExperts words in shared memory for each of the first three arrays, and 8 sums.
+__device__ __forceinline__ void pick(const float* logits, unsigned* out, unsigned* group, unsigned rows, unsigned* ids, unsigned* count, unsigned* start, unsigned* sums) {
+    const unsigned me = threadIdx.x, lane = me & 31u, wid = me >> 5;
+    // Eight tokens at a time, a wave each.
+#pragma nounroll
+    for (unsigned t = wid; t < rows; t += 8u) {
+        const float* lg = logits + t * kExperts;
+        unsigned* o = out + t * 2u * kUsed;
+        unsigned long long s[8];
+#pragma unroll
+        for (unsigned j = 0; j < 8u; ++j) { const unsigned e = lane + 32u * j; s[j] = zinc_topk_key(lg[e], e); }
+        zinc_top8_sort(s);
+        unsigned long long mine = s[0];
+#pragma unroll
+        for (unsigned j = 1; j < 8u; ++j)
+            if (lane == j) mine = s[j];
+        const float picked = lane < kUsed ? zinc_topk_key_value(mine) : __int_as_float(0xff800000);
+        if (lane < kUsed) { o[lane] = ~(unsigned)mine; ids[t * kUsed + lane] = ~(unsigned)mine; }
+        // zinc_softmax_topk_wave's softmax
+        const float maxl = zinc_shfl_uniform(picked, 0u);
+        float wt = lane < kUsed ? expf(picked - maxl) : 0.0f;
+        float wsum = wt;
+#pragma unroll
+        for (int b = 16; b > 0; b >>= 1) wsum += zinc_shfl_xor(wsum, b);
+        const float inv = (wsum > 0.0f) ? 1.0f / wsum : 0.0f;
+        if (lane < kUsed) o[kUsed + lane] = __float_as_uint(wt * inv);
+    }
+    count[me] = 0u;
+    shared_barrier();
+    // Thread p has pair p: it counts itself with its expert and so gets its place among
+    // that expert's pairs. Then thread e has expert e: the pairs before its own, and the
+    // experts before it that have any, are sums over the threads before it.
+    const bool have = me < rows * kUsed;
+    const unsigned id = have ? ids[me] : 0u, at = have ? atomicAdd(&count[id], 1u) : 0u;
+    shared_barrier();
+    const unsigned n = count[me], own = n | (n != 0u ? 1u << 16 : 0u);
+    unsigned upto = own;
+#pragma unroll
+    for (unsigned o = 1u; o < 32u; o <<= 1) {
+        const unsigned less = __shfl_up(upto, o);
+        if (lane >= o) upto += less;
+    }
+    if (lane == 31u) sums[wid] = upto;
+    shared_barrier();
+    unsigned all = 0u, before = upto - own;
+#pragma unroll
+    for (unsigned v = 0; v < 8u; ++v) {
+        const unsigned s = sums[v];
+        all += s;
+        if (v < wid) before += s;
+    }
+    start[me] = before & 0xffffu;
+    if (n != 0u) *(uint4*)(group + 4u + 4u * (before >> 16)) = make_uint4(me, n, before & 0xffffu, 0u);
+    shared_barrier();
+    if (have) group[kPairs + start[id] + at] = id | me << 16;
+    if (me == 0u) group[0] = all >> 16;
+}
+
 // The words of moe_router_topk_bf16 for `rows` tokens, and the table. R experts a wave,
 // a block for eight tokens. The last block of all to finish picks every token's experts.
 // grid = 256 / (8 R) * ceil(rows / 8), block = 256.
@@ -101,59 +160,7 @@ __device__ __forceinline__ void router(const unsigned short* w, const float* x, 
     __syncthreads();
     if (last == 0u) return;
     if (me == 0u) *counter = 0u;
-    // Eight tokens at a time, a wave each.
-#pragma nounroll
-    for (unsigned t = wid; t < rows; t += 8u) {
-        const float* lg = logits + t * kExperts;
-        unsigned* o = out + t * 2u * kUsed;
-        unsigned long long s[8];
-#pragma unroll
-        for (unsigned j = 0; j < 8u; ++j) { const unsigned e = lane + 32u * j; s[j] = zinc_topk_key(lg[e], e); }
-        zinc_top8_sort(s);
-        unsigned long long mine = s[0];
-#pragma unroll
-        for (unsigned j = 1; j < 8u; ++j)
-            if (lane == j) mine = s[j];
-        const float picked = lane < kUsed ? zinc_topk_key_value(mine) : __int_as_float(0xff800000);
-        if (lane < kUsed) { o[lane] = ~(unsigned)mine; ids[t * kUsed + lane] = ~(unsigned)mine; }
-        // zinc_softmax_topk_wave's softmax
-        const float maxl = zinc_shfl_uniform(picked, 0u);
-        float wt = lane < kUsed ? expf(picked - maxl) : 0.0f;
-        float wsum = wt;
-#pragma unroll
-        for (int b = 16; b > 0; b >>= 1) wsum += zinc_shfl_xor(wsum, b);
-        const float inv = (wsum > 0.0f) ? 1.0f / wsum : 0.0f;
-        if (lane < kUsed) o[kUsed + lane] = __float_as_uint(wt * inv);
-    }
-    count[me] = 0u;
-    shared_barrier();
-    // Thread p has pair p: it counts itself with its expert and so gets its place among
-    // that expert's pairs. Then thread e has expert e: the pairs before its own, and the
-    // experts before it that have any, are sums over the threads before it.
-    const bool have = me < rows * kUsed;
-    const unsigned id = have ? ids[me] : 0u, at = have ? atomicAdd(&count[id], 1u) : 0u;
-    shared_barrier();
-    const unsigned n = count[me], own = n | (n != 0u ? 1u << 16 : 0u);
-    unsigned upto = own;
-#pragma unroll
-    for (unsigned o = 1u; o < 32u; o <<= 1) {
-        const unsigned less = __shfl_up(upto, o);
-        if (lane >= o) upto += less;
-    }
-    if (lane == 31u) sums[wid] = upto;
-    shared_barrier();
-    unsigned all = 0u, before = upto - own;
-#pragma unroll
-    for (unsigned v = 0; v < 8u; ++v) {
-        const unsigned s = sums[v];
-        all += s;
-        if (v < wid) before += s;
-    }
-    start[me] = before & 0xffffu;
-    if (n != 0u) *(uint4*)(group + 4u + 4u * (before >> 16)) = make_uint4(me, n, before & 0xffffu, 0u);
-    shared_barrier();
-    if (have) group[kPairs + start[id] + at] = id | me << 16;
-    if (me == 0u) group[0] = all >> 16;
+    pick(logits, out, group, rows, ids, count, start, sums);
 }
 
 // ---- The experts' gate and up projections ----------------------------------------------

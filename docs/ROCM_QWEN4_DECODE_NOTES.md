@@ -668,6 +668,7 @@ takes.
 | Gate and up       | 512             | 16 rows of either matrix, the shared expert's first                                           |
 | Expert down       | 512             | 64 rows, the shared expert's first                                                            |
 
+That is for up to eight rows; [nine to sixteen](#nine-to-sixteen-rows-that-stay-in-place) are below.
 Four things had to be right before such a chain gained anything:
 
 - **No processor may get two blocks of one launch.** Then another gets none, and the
@@ -696,8 +697,8 @@ replays what the slot's last passes left open before the inputs come. The other 
 work on rows, whichever slots they belong to.
 
 It needs 32 processors and every expert on the card. Smaller cards, 16 GB cards, whose
-experts take turns in a cache, passes of more than eight rows and an attention layer's
-own launches keep the kernels above (`ZINC_QWEN4_RESIDENT=0` does so everywhere). In
+experts take turns in a cache, and an attention layer's own launches keep the kernels
+above (`ZINC_QWEN4_RESIDENT=0` does so everywhere, and 8 for more than eight rows). In
 front of the expert cache these ones wait for the copies instead of starting early:
 one request on the RX 9070 XT got 267 tok/s with them and 299 without.
 
@@ -758,6 +759,54 @@ kernels, every reply the same:
 | 8        | 616.2 -> 624.1 | +1%    | 609.3 -> 616.0  | +1%    |
 
 A pass of eight rows takes 1.1 to 1.7 ms less. Eight requests mostly have sixteen.
+
+### Nine to sixteen rows that stay in place
+
+Sixteen rows need more than wider blocks. Reading takes less time than computing in
+some of the steps, and a block that holds twice as much no longer fits beside another:
+
+- **Input projections:** a block reads and converts each weight once, for all sixteen
+  tokens. It has their values for one half of the columns in shared memory, then for
+  the other. Its products are written out as instructions, because their speed depends
+  on the registers. Two multiply-adds that the card runs as one take 1.1 clocks if the
+  values they read lie in different register banks, and 2.5 to 7.5 if not. So a pair
+  is two rows of weights and one token, and the next pair the same weights and another
+  token. A processor's shared memory gives 128 bytes a clock to all its waves together,
+  and only for values that lie side by side.
+- **Recurrent step, slots:** four heads a block, 256 KB of state in registers. The
+  launch is through in one round instead of two. That needs four requests: with three,
+  a quarter of the processors has nothing to do, and a layer takes 17 us longer.
+- **Experts:** the gate and up launch has 88 blocks and more, so it still starts in
+  order, and the router ends the chain. The down launch behind it has 64 blocks, two for
+  each processor, that take half of its shared memory each. With less than that they
+  left holes too small for the next launch, which then came in late: 80 us a layer.
+- **Output projection, mixers, router:** as for eight rows, each block for all tokens.
+
+A recurrent layer on the R9700, eight requests, 36 to 44 experts used:
+
+| Rows | One launch a step | Resident | Change |
+| ---- | ----------------- | -------- | ------ |
+| 9    | 353 us            | 330 us   | -7%    |
+| 10   | 364 us            | 341 us   | -6%    |
+| 12   | 393 us            | 370 us   | -6%    |
+| 14   | 419 us            | 397 us   | -5%    |
+| 16   | 443 us            | 418 us   | -6%    |
+
+`tools/validate_rocm_qwen4_many_rows.c` has 1,968 outputs of these and of the kernels
+above, every word the same. The server with eight slots, 400 tokens for each request,
+tokens per second in total. One binary, with these kernels for up to eight rows and for
+all, every reply the same:
+
+| Requests | Greedy         | Change | Temperature 0.7 | Change |
+| -------- | -------------- | ------ | --------------- | ------ |
+| 2        | 383.7 -> 387.9 | +1%    | 377.4 -> 382.4  | +1%    |
+| 4        | 525.4 -> 525.9 | 0%     | 536.9 -> 540.7  | +1%    |
+| 5        | 556.1 -> 554.5 | 0%     | 550.2 -> 559.3  | +2%    |
+| 6        | 567.8 -> 570.5 | 0%     | 572.9 -> 577.4  | +1%    |
+| 7        | 585.2 -> 599.0 | +2%    | 584.2 -> 601.2  | +3%    |
+| 8        | 613.9 -> 637.2 | +4%    | 602.4 -> 629.4  | +4%    |
+
+Up to six requests mostly have passes of eight rows.
 
 Tried and left out, because the chain got no faster: expert down blocks
 that also ask for the experts further on (4, 8 or 12 of them), input projections
@@ -1022,12 +1071,12 @@ greedy or sampled 400-token replies on an 8-slot server, the draft included:
 A mix of coding, math, writing and chat tasks at temperature 0.7, 15,275 tokens at
 each level, tokens per second for all requests together:
 
-| Requests at once | MTP block | Block drafts | With 16 rows and blocks that stay |
-| ---------------- | --------- | ------------ | --------------------------------- |
-| 1                | 279.7     | 305.6        | 332.4                             |
-| 2                | 347.3     | 390.1        | 437.9                             |
-| 4                | 450.7     | 460.0        | 509.5                             |
-| 8                | 486.6     | 484.8        | 570.1                             |
+| Requests at once | MTP block | Block drafts | 16 rows, and up to 8 that stay | All that stay |
+| ---------------- | --------- | ------------ | ------------------------------ | ------------- |
+| 1                | 279.7     | 305.6        | 332.4                          | 332.8         |
+| 2                | 347.3     | 390.1        | 437.9                          | 439.8         |
+| 4                | 450.7     | 460.0        | 509.5                          | 521.3         |
+| 8                | 486.6     | 484.8        | 570.1                          | 588.3         |
 
 All replies were the same, here and in the runs above, with one to eight requests.
 

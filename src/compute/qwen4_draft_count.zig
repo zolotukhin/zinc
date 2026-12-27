@@ -162,7 +162,7 @@ pub const PassCount = struct {
     /// each; seeded from R9700 timings.
     pass_ms: [max_requests][max_rows]f32 = seeds: {
         var ms: [max_requests][max_rows]f32 = undefined;
-        for (&ms, 0..) |*of, others| for (of, [max_rows]f32{ 6.3, 7.1, 7.5, 8.3, 10.0, 10.6, 11.2, 11.8, 14.0, 14.6, 15.2, 15.8, 16.4, 17.0, 17.6, 18.2 }) |*m, one| {
+        for (&ms, 0..) |*of, others| for (of, [max_rows]f32{ 6.3, 6.9, 7.4, 8.0, 9.0, 9.6, 10.1, 10.6, 13.9, 14.5, 15.1, 15.8, 16.4, 17.0, 17.6, 18.2 }) |*m, one| {
             m.* = one + 0.35 * @as(f32, @floatFromInt(others));
         };
         break :seeds ms;

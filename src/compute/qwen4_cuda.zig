@@ -87,16 +87,22 @@ pub const many_parts_bytes: usize = (64 + 512 + 64 * 512 * 13) * @sizeOf(f32);
 /// threads (the router and the recurrent step have 256).
 pub const resident_blocks: u32 = 32;
 pub const resident_threads: u32 = 512;
+/// Threads of a block of its input projections for a pass of `T` rows.
+pub fn residentInThreads(T: u32) u32 {
+    return if (T > rows_max) 384 else resident_threads;
+}
 /// In their push: the next launch is none of these, so no block waits for its blocks.
 pub const resident_last: u32 = 1;
-/// The counts and partial sums of its mixers, in bytes (kMixParts there).
-pub const resident_parts_bytes: usize = (576 + 8 * rows_max * 256) * @sizeOf(f32);
-/// A kernel for up to four rows, and one for up to eight.
-const resident_kernels = [_]u32{ 4, rows_max };
+/// The counts and partial sums of its mixers, in bytes (kInjectParts there, and
+/// 32 inject rows and 1,024 sums for each token).
+pub const resident_parts_bytes: usize = (64 + pass_rows_max * (64 + 8 * 256)) * @sizeOf(f32);
+/// A kernel for up to four rows, one for up to eight and one for more. The recurrent
+/// step of one text and the experts' gate/up have none for more.
+const resident_kernels = [_]u32{ 4, rows_max, pass_rows_max };
 const ResidentPipes = [resident_kernels.len]CudaPipeline;
 /// The kernel of `pipes` for a pass of `T` rows.
 pub fn residentPipe(pipes: *const ResidentPipes, T: u32) *const CudaPipeline {
-    return &pipes[@intFromBool(T > resident_kernels[0])];
+    return &pipes[if (T > rows_max) 2 else @intFromBool(T > resident_kernels[0])];
 }
 /// A combine that combineDispatch left for the next mixer's launch
 /// (qwen4_hc_norm_down_up_*): the block output, the combine's push (the
@@ -402,7 +408,9 @@ const Pipes = struct {
     resident_mixer_bf16: ResidentPipes,
     resident_in: ResidentPipes,
     resident_step: ResidentPipes,
-    resident_slot_step: CudaPipeline,
+    /// The recurrent step over request slots, with two heads a block and with four
+    /// (ForwardCuda.ssmRingRowsDispatch).
+    resident_slot_step: [2]CudaPipeline,
     resident_out: ResidentPipes,
     resident_router: ResidentPipes,
     resident_gate_up: ResidentPipes,
@@ -808,10 +816,10 @@ fn rowsPipes(guard: anytype, src: [*:0]const u8, comptime role: []const u8) !Row
     return pipes;
 }
 
-/// The kernels `role` of qwen4_resident_rows.cu, likewise.
-fn residentPipes(guard: anytype, src: [*:0]const u8, comptime role: []const u8) !ResidentPipes {
+/// The kernels `role` of qwen4_resident_rows.cu for up to `most` rows, likewise.
+fn residentPipes(guard: anytype, src: [*:0]const u8, comptime role: []const u8, comptime most: u32) !ResidentPipes {
     var pipes: ResidentPipes = @splat(.{ .handle = null, .max_threads = 0, .shared_mem = 0 });
-    if (comptime is_rocm) inline for (&pipes, resident_kernels) |*p, rows| {
+    if (comptime is_rocm) inline for (&pipes, resident_kernels) |*p, rows| if (rows <= most) {
         p.* = try guard.createPipeline(src, std.fmt.comptimePrint("qwen4_resident{d}_{s}", .{ rows, role }));
     };
     return pipes;
@@ -970,15 +978,15 @@ pub const State = struct {
             .rows_router = try rowsPipes(guard, src, "router"),
             .rows_down = try rowsPipes(guard, src, "down"),
             .many_gate_up = try rocmPipe(guard, src, "qwen4_rows16_gate_up"),
-            .resident_mixer_q8 = try residentPipes(guard, src, "mixer_q8"),
-            .resident_mixer_bf16 = try residentPipes(guard, src, "mixer_bf16"),
-            .resident_in = try residentPipes(guard, src, "in"),
-            .resident_step = try residentPipes(guard, src, "step"),
-            .resident_slot_step = try rocmPipe(guard, src, "qwen4_resident_slot_step"),
-            .resident_out = try residentPipes(guard, src, "out"),
-            .resident_router = try residentPipes(guard, src, "router"),
-            .resident_gate_up = try residentPipes(guard, src, "gate_up"),
-            .resident_down = try residentPipes(guard, src, "down"),
+            .resident_mixer_q8 = try residentPipes(guard, src, "mixer_q8", pass_rows_max),
+            .resident_mixer_bf16 = try residentPipes(guard, src, "mixer_bf16", pass_rows_max),
+            .resident_in = try residentPipes(guard, src, "in", pass_rows_max),
+            .resident_step = try residentPipes(guard, src, "step", rows_max),
+            .resident_slot_step = .{ try rocmPipe(guard, src, "qwen4_resident_slot_step"), try rocmPipe(guard, src, "qwen4_resident_slot_step4") },
+            .resident_out = try residentPipes(guard, src, "out", pass_rows_max),
+            .resident_router = try residentPipes(guard, src, "router", pass_rows_max),
+            .resident_gate_up = try residentPipes(guard, src, "gate_up", rows_max),
+            .resident_down = try residentPipes(guard, src, "down", pass_rows_max),
             .hc_combine_norm = try guard.createPipeline(src, "qwen4_hc_combine_norm"),
             .qsa_store = try guard.createPipeline(src, "qwen4_qsa_store_keys"),
             .qsa_pool = try guard.createPipeline(src, "qwen4_qsa_pool"),

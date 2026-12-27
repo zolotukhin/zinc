@@ -6,8 +6,9 @@
 //   -lamdhip64 -lhiprtc -lhipblas -lm -o /tmp/validate-rocm-ssm-slot-rows
 // ROCR_VISIBLE_DEVICES=<device> /tmp/validate-rocm-ssm-slot-rows /tmp/zinc-ssm-reference.cu
 //
-// The recurrent step of Qwen4's slot passes, ssm_decode_slot_rows and
-// qwen4_resident_slot_step, which keep each slot's state in rings by position,
+// The recurrent step of Qwen4's slot passes, ssm_decode_slot_rows,
+// qwen4_resident_slot_step and qwen4_resident_slot_step4, which keep each slot's
+// state in rings by position,
 // against the reference's ssm_decode_fused, one launch a token on an ordinary
 // state and conv ring.
 // Each case runs a chain of passes over random slots with one or several rows
@@ -17,7 +18,7 @@
 // are what the reference gives from the state before them. Now and then a
 // slot goes back to its ordinary state (ssm_slot_rows_home), which must match
 // the reference's word for word, and enters the rings again from there. The
-// cases cover both kernels, Qwen4's shape and a small one, F32 and F16 conv kernels, A and
+// cases cover all three kernels, Qwen4's shape and a small one, F32 and F16 conv kernels, A and
 // dt bias, every gated-norm flag, several ring sizes and stores of the
 // replayed state at random passes. Regions behind each buffer must stay as
 // they were, and every block must count itself done once.
@@ -79,8 +80,12 @@ static uint16_t half(unsigned sign, int lo, int hi) {
 }
 
 static CudaCtx *ctx[2];
-static CudaPipe *step, *rows_steps[2], *go_home;
-static const char *const kernels[2] = {"ssm_decode_slot_rows", "qwen4_resident_slot_step"};
+enum { KERNELS = 3 };
+static CudaPipe *step, *rows_steps[KERNELS], *go_home;
+// Of each: how many groups a block has, and what the number of a launch's entries is a multiple of.
+static const struct { const char *name; unsigned groups, entries; } kernels[KERNELS] = {
+    {"ssm_decode_slot_rows", 1, 1}, {"qwen4_resident_slot_step", 1, 2}, {"qwen4_resident_slot_step4", 2, 4},
+};
 static unsigned g_cases, g_passes, g_rows, g_rejected, g_homes, g_stores;
 
 static CudaBuf *buffer(CudaCtx *c, const void *data, size_t bytes) {
@@ -117,8 +122,7 @@ static void guard_ok(CudaCtx *c, CudaBuf *b, size_t words, const float *guard, c
 // The reference's state of one slot, on the host between passes.
 typedef struct { float *state, *conv; unsigned offset; } Ref;
 
-// resident: qwen4_resident_slot_step, whose launches have an even number of entries.
-static void check(int resident, unsigned n_group, int kernel_f16, int ab_f16, unsigned gn, unsigned conv_rows, unsigned vec_rows, unsigned passes) {
+static void check(int which, unsigned n_group, int kernel_f16, int ab_f16, unsigned gn, unsigned conv_rows, unsigned vec_rows, unsigned passes) {
     const unsigned dt_rank = 2 * n_group, d_inner = dt_rank * D, C = d_inner + 2 * n_group * D;
     const size_t state_len = (size_t)dt_rank * D * D, conv_len = (size_t)3 * C, vec_len = 3 * n_group * D + 2 * n_group;
     const size_t nk = (size_t)C * 4, kernel_bytes = nk * (kernel_f16 ? 2 : 4), ab_bytes = (size_t)dt_rank * (ab_f16 ? 2 : 4);
@@ -234,13 +238,14 @@ static void check(int resident, unsigned n_group, int kernel_f16, int ab_f16, un
         cuda_upload(ctx[CUR], beta[CUR], hb, (size_t)B * dt_rank * 4);
         cuda_upload(ctx[CUR], z[CUR], hz, (size_t)B * d_inner * 4);
         {
-            const uint32_t grid[3] = {n_group, resident ? (n + 1) / 2 * 2 : n, 1}, blk[3] = {512, 1, 1};
+            const unsigned blocks = n_group / kernels[which].groups, some = kernels[which].entries;
+            const uint32_t grid[3] = {blocks, (n + some - 1) / some * some, 1}, blk[3] = {512, 1, 1};
             CudaBuf *args[] = {qkv[CUR], w[CUR][0], region[1], w[CUR][1], alpha[CUR], beta[CUR], w[CUR][2], region[0], z[CUR], w[CUR][3], out[CUR], region[2], region[3], chain};
             CudaCmd *cmd = cuda_begin_command(ctx[CUR]);
-            cuda_dispatch(cmd, rows_steps[resident], grid, blk, args, 14, &push, sizeof push, 0);
+            cuda_dispatch(cmd, rows_steps[which], grid, blk, args, 14, &push, sizeof push, 0);
             cuda_commit_and_wait(cmd);
-            total += n_group * n;
-            if (*cuda_last_error()) fail(kernels[resident]);
+            total += blocks * n;
+            if (*cuda_last_error()) fail(kernels[which].name);
         }
         cuda_download(ctx[CUR], out[CUR], got, (size_t)B * d_inner * 4);
         // The reference, a token a launch. It keeps the state after the
@@ -356,18 +361,19 @@ int main(int argc, char **argv) {
         if (!ctx[s]) fail("GPU init");
     }
     step = cuda_create_pipeline(ctx[REF], src[REF], "ssm_decode_fused", NULL, 0);
-    for (int k = 0; k < 2; k++) rows_steps[k] = cuda_create_pipeline(ctx[CUR], src[CUR], kernels[k], NULL, 0);
+    for (int k = 0; k < KERNELS; k++)
+        if (!(rows_steps[k] = cuda_create_pipeline(ctx[CUR], src[CUR], kernels[k].name, NULL, 0))) fail(kernels[k].name);
     go_home = cuda_create_pipeline(ctx[CUR], src[CUR], "ssm_slot_rows_home", NULL, 0);
-    if (!step || !rows_steps[0] || !rows_steps[1] || !go_home) fail("compile ssm_decode_fused, a step of the slots or ssm_slot_rows_home");
+    if (!step || !go_home) fail("compile ssm_decode_fused or ssm_slot_rows_home");
     // Ring sizes: conv rows (three taps and the most rows of a slot), vector rows.
     static const unsigned rings[][2] = {{5, 8}, {4, 8}, {11, 16}};
-    for (int res = 0; res < 2; res++)
+    for (int which = 0; which < KERNELS; which++)
         for (int kf = 0; kf < 2; kf++)
             for (int ab = 0; ab < 2; ab++)
                 for (unsigned gn = 4; gn < 8; gn++)
                     for (unsigned r = 0; r < 3; r++) {
-                        check(res, 2, kf, ab, gn, rings[r][0], rings[r][1], 24);
-                        if (gn == 6 || (kf && ab)) check(res, 16, kf, ab, gn, rings[r][0], rings[r][1], 12);
+                        check(which, 2, kf, ab, gn, rings[r][0], rings[r][1], 24);
+                        if (gn == 6 || (kf && ab)) check(which, 16, kf, ab, gn, rings[r][0], rings[r][1], 12);
                     }
     printf("PASS: %u cases, %u passes, %u rows (%u rejected), %u states stored, %u taken home; every output and state matches the reference word for word\n",
            g_cases, g_passes, g_rows, g_rejected, g_stores, g_homes);
