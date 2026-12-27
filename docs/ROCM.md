@@ -492,11 +492,11 @@ words behind the picture:
 
 | Picture               | Tokens | Encoder | First word after |
 | --------------------- | -----: | ------: | ---------------: |
-| 512 x 512             |    256 |   19 ms |            75 ms |
-| 900 x 640             |    560 |   32 ms |           110 ms |
-| 1920 x 1080           |  2,040 |  183 ms |           460 ms |
-| 4032 x 3024, a photo  |  4,015 |  534 ms |            1.0 s |
-| 3840 x 2160, `"high"` |  8,160 |   1.8 s |            2.9 s |
+| 512 x 512             |    256 |   18 ms |            75 ms |
+| 900 x 640             |    560 |   31 ms |           110 ms |
+| 1920 x 1080           |  2,040 |  147 ms |           380 ms |
+| 4032 x 3024, a photo  |  4,015 |  443 ms |           0.94 s |
+| 3840 x 2160, `"high"` |  8,160 |   1.5 s |            2.3 s |
 
 The first picture after a start takes 0.25 s more, for the encoder's weights.
 

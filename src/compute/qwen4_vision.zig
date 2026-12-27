@@ -40,20 +40,21 @@ const table_side = 48;
 const patch_values = patch * patch * 3;
 /// Rows of a head's queries, keys or values: its channels and eight empty ones.
 const head_rows = 80;
+/// The empty one that takes the largest score off the others (qwen4_vision.cu).
+const top_channel = 76;
 /// The feed-forward products' inner rows, with sixteen empty ones.
 const inner_rows = 4320;
 
-/// Rows of a tile, and of a product's launch groups.
+/// Rows of a tile, and of the input that a product's launch group takes.
 const tile = 16;
 const block = 256;
-/// Waves of a product's launch groups, each with a tile of the matrix.
-const waves = 16;
 /// Of one head's queries, keys or values.
 const tile_bytes = tile * head_rows * 2;
-/// Tiles that attention loads at a time, also where fewer are left.
-const stride = 8;
-/// Rows that go through attention and the feed-forward products together.
+/// Rows that go through attention and the feed-forward products together, in a
+/// picture of more than `whole` rows: it takes less memory, and launches of
+/// less than a millisecond.
 const chunk = 4096;
+const whole = 10240;
 
 const kernel_module = 3;
 
@@ -67,6 +68,16 @@ const Kernel = enum {
     qwen_vision_rows,
     qwen_vision_curve,
     qwen_vision_curve_erf,
+
+    /// Tiles of the matrix that a product's launch group takes, or of the queries, and its waves (qwen4_vision.cu).
+    fn shape(self: Kernel) struct { tiles: u32, waves: u32 } {
+        return switch (self) {
+            .qwen_vision_heads => .{ .tiles = 30, .waves = 24 },
+            .qwen_vision_attention => .{ .tiles = 32, .waves = 16 },
+            .qwen_vision_curve => .{ .tiles = 27, .waves = 24 },
+            else => .{ .tiles = 18, .waves = 24 },
+        };
+    }
 };
 
 // ---- the weights, as they lie in host memory and on the device --------------
@@ -193,7 +204,7 @@ const Plan = struct {
     all: u32,
     /// The tokens in whole launch groups.
     tokens: u32,
-    /// Rows that go through attention and the feed-forward products together.
+    /// The most rows that go through attention and the feed-forward products together.
     some: u32,
 
     const Field = enum { places, turns, hidden, x, shared };
@@ -202,19 +213,27 @@ const Plan = struct {
     fn init(columns: u32, rows: u32) !Plan {
         if (rows == 0 or columns == 0 or @as(u64, rows) * columns > max_tokens) return error.InvalidPictureSize;
         const all = std.mem.alignForward(u32, rows * columns * 4, block);
+        const rest = all % chunk;
         return .{
             .rows = rows * 2,
             .columns = columns * 2,
             .used = rows * columns * 4,
             .all = all,
             .tokens = std.mem.alignForward(u32, rows * columns, block),
-            .some = @min(chunk, all),
+            // A small rest goes along with the rows before it.
+            .some = if (all <= whole) all else if (rest <= chunk / 2) chunk + rest else chunk,
         };
+    }
+
+    /// Rows from `row` on that go together.
+    fn together(p: *const Plan, row: u32) u32 {
+        const left = p.all - row;
+        return if (left <= p.some) left else chunk;
     }
 
     /// Of the keys, or of the values.
     fn keyBytes(p: *const Plan) usize {
-        return (@as(usize, p.all / tile) * heads + stride) * tile_bytes;
+        return @as(usize, p.all / tile) * heads * tile_bytes;
     }
 
     fn pixelBytes(p: *const Plan) usize {
@@ -254,9 +273,9 @@ const Plan = struct {
     }
 
     /// Each row's patch, x + y * 65536: token by token, and in a token upper
-    /// left, upper right, lower left, lower right.
+    /// left, upper right, lower left, lower right. Empty rows have the last one's.
     fn placesInto(p: *const Plan, to: []u32) void {
-        @memset(to, 0);
+        @memset(to[p.used..], p.columns - 1 | (p.rows - 1) << 16);
         for (to[0..p.used], 0..) |*at, i| {
             const row: u32 = @intCast(i);
             const across = p.columns / 2;
@@ -270,7 +289,7 @@ const Plan = struct {
 const Turn = [head_rows / 4][2]f32;
 
 fn turnOf(by: usize) Turn {
-    var turn: Turn = @splat(.{ 0, 0 });
+    var turn: Turn = @splat(.{ 1, 0 });
     for (turn[0 .. channels / 4], 0..) |*pair, i| {
         const angle = @as(f64, @floatFromInt(by)) * std.math.pow(f64, 10000, -@as(f64, @floatFromInt(2 * i)) / (channels / 2));
         pair.* = .{ @floatCast(@cos(angle)), @floatCast(@sin(angle)) };
@@ -283,7 +302,7 @@ fn groupsOf(n: u32, size: u32) u32 {
 }
 
 const StartPush = extern struct { used: u32, rows: u32, columns: u32 };
-const NormPush = extern struct { first: u32, merge: u32 = 1 };
+const NormPush = extern struct { first: u32, merge: u32 = 1, used: u32 };
 const ProductPush = extern struct { columns: u32, tiles: u32, next: u32 = 0, first: u32 = 0, scale: f32 = 1 };
 const HeadsPush = extern struct { used: u32, tiles: u32, some: u32, first: u32, matrix: u32, matrix_tiles: u32 };
 const AttentionPush = extern struct { used: u32, tiles: u32, some: u32, first: u32, head: u32 };
@@ -412,21 +431,19 @@ pub const Encoder = struct {
         _ = shim.rocm_direct_launches(ctx, 1);
         var pass = Pass{ .of = self, .p = p, .w = &w, .end = if (layers == n_layers) n_pieces else 1 + layers, .cmd = try command.beginCommand(ctx) };
         defer pass.deinit();
-        for (0..@min(2, pass.end)) |i| pass.copy(i, 0);
-
-        const whole = p.pixelBytes();
-        const pixels_there = try pass.part(&w.shared, 0, whole);
+        const pixels_there = try pass.part(&w.shared, 0, p.pixelBytes());
         const input = try pass.part(&w.shared, p.inputAt(), @as(usize, p.all) * patch_values * 2);
         buffer.upload(ctx, pixels_there, pixels);
         buffer.upload(ctx, &w.places, std.mem.sliceAsBytes(places));
         buffer.upload(ctx, &w.turns, std.mem.sliceAsBytes(turns));
+        for (0..@min(2, pass.end)) |i| pass.copy(i, 0); // after the pixels, which would wait for them
 
         const start = StartPush{ .used = p.used, .rows = p.rows, .columns = p.columns };
         pass.launch(.qwen_vision_patches, .{ p.all, 1, 1 }, patch_values / 8, &.{ pixels_there, &w.places, input }, start);
         const first = pass.begin();
-        pass.launch(.qwen_vision_rows, .{ p.all / block, groupsOf(width / tile, waves), 1 }, waves * 32, &.{
+        pass.product(.qwen_vision_rows, p.all / block, &.{
             try pass.field(first, First, "patches"), input, try pass.field(first, First, "bias"), &w.hidden,
-        }, ProductPush{ .columns = patch_values, .tiles = width / tile, .next = width, .scale = 2.0 / 255.0 });
+        }, .{ .columns = patch_values, .tiles = width / tile, .next = width, .scale = 2.0 / 255.0 });
         pass.last();
         pass.launch(.qwen_vision_start, .{ p.all, 1, 1 }, width / 8, &.{ &w.hidden, &w.places, try pass.field(first, First, "table") }, start);
         pass.done();
@@ -461,6 +478,12 @@ pub const Encoder = struct {
 
         fn launch(self: *Pass, kernel: Kernel, grid: [3]u32, threads: u32, buffers: []const *const Buffer, push: anytype) void {
             self.cmd.dispatch(&self.of.pipes[@backingInt(kernel)], grid, .{ threads, 1, 1 }, buffers, &push, @sizeOf(@TypeOf(push)), 0);
+        }
+
+        /// A product with `rows` launch groups of the input's rows.
+        fn product(self: *Pass, kernel: Kernel, rows: u32, buffers: []const *const Buffer, push: ProductPush) void {
+            const shape = kernel.shape();
+            self.launch(kernel, .{ rows, groupsOf(push.tiles, shape.tiles), 1 }, shape.waves * 32, buffers, push);
         }
 
         fn part(self: *Pass, b: *const Buffer, at: usize, size: usize) !*const Buffer {
@@ -523,48 +546,36 @@ pub const Encoder = struct {
             const at_once = p.some == p.all;
             const query_tiles = heads * head_rows / tile;
             var row: u32 = 0;
-            while (row < p.all) : (row += p.some) {
+            while (row < p.all) : (row += p.together(row)) {
                 self.normalize(norm[0], row);
                 self.turned(all, row, if (at_once) 0 else query_tiles, 3 * query_tiles);
             }
             row = 0;
-            while (row < p.all) : (row += p.some) {
+            while (row < p.all) : (row += p.together(row)) {
                 if (!at_once) {
                     self.normalize(norm[0], row);
                     self.turned(all, row, 0, query_tiles);
                 }
                 self.attend(all, row);
-                self.launch(.qwen_vision_add, .{ self.groups(row), groupsOf(width / tile, waves), 1 }, waves * 32, &.{ out[0], &w.x, out[1], &w.hidden }, ProductPush{
-                    .columns = width,
-                    .tiles = width / tile,
-                    .first = row,
-                });
+                self.product(.qwen_vision_add, self.groups(row), &.{ out[0], &w.x, out[1], &w.hidden }, .{ .columns = width, .tiles = width / tile, .first = row });
             }
             row = 0;
-            while (row < p.all) : (row += p.some) {
+            while (row < p.all) : (row += p.together(row)) {
                 self.normalize(norm[1], row);
-                self.launch(.qwen_vision_curve, .{ self.groups(row), groupsOf(inner_rows / tile, waves), 1 }, waves * 32, &.{ up[0], &w.x, up[1], act }, ProductPush{
-                    .columns = width,
-                    .tiles = inner_rows / tile,
-                    .next = inner_rows,
-                });
-                if (row + p.some >= p.all) self.last();
-                self.launch(.qwen_vision_add, .{ self.groups(row), groupsOf(width / tile, waves), 1 }, waves * 32, &.{ down[0], act, down[1], &w.hidden }, ProductPush{
-                    .columns = inner_rows,
-                    .tiles = width / tile,
-                    .first = row,
-                });
+                self.product(.qwen_vision_curve, self.groups(row), &.{ up[0], &w.x, up[1], act }, .{ .columns = width, .tiles = inner_rows / tile, .next = inner_rows });
+                if (row + p.together(row) == p.all) self.last();
+                self.product(.qwen_vision_add, self.groups(row), &.{ down[0], act, down[1], &w.hidden }, .{ .columns = inner_rows, .tiles = width / tile, .first = row });
             }
             self.done();
         }
 
         /// Launch groups for the rows from `row` on that go together.
         fn groups(self: *const Pass, row: u32) u32 {
-            return @min(self.p.some, self.p.all - row) / block;
+            return self.p.together(row) / block;
         }
 
         fn normalize(self: *Pass, norm: *const Buffer, row: u32) void {
-            self.launch(.qwen_vision_norm, .{ self.groups(row) * block, 1, 1 }, 160, &.{ &self.w.hidden, norm, &self.w.x }, NormPush{ .first = row });
+            self.launch(.qwen_vision_norm, .{ self.groups(row) * block, 1, 1 }, 160, &.{ &self.w.hidden, norm, &self.w.x }, NormPush{ .first = row, .used = self.p.used });
         }
 
         const Heads = struct { matrix: *const Buffer, bias: *const Buffer, queries: *const Buffer, keys: *const Buffer, values: *const Buffer };
@@ -572,7 +583,8 @@ pub const Encoder = struct {
         /// Tiles `from` to `end` of the matrix of queries, keys and values, for the rows from `row` on.
         fn turned(self: *Pass, h: Heads, row: u32, from: u32, end: u32) void {
             const p = self.p;
-            self.launch(.qwen_vision_heads, .{ self.groups(row), groupsOf(end - from, waves), 1 }, waves * 32, &.{
+            const shape = Kernel.qwen_vision_heads.shape();
+            self.launch(.qwen_vision_heads, .{ self.groups(row), groupsOf(end - from, shape.tiles), 1 }, shape.waves * 32, &.{
                 h.matrix, &self.w.x, h.bias, &self.w.places, &self.w.turns, h.queries, h.keys, h.values,
             }, HeadsPush{ .used = p.used, .tiles = p.all / tile, .some = p.some / tile, .first = row, .matrix = from, .matrix_tiles = end });
         }
@@ -580,17 +592,18 @@ pub const Encoder = struct {
         /// The rows from `row` on, by launches of less than about a millisecond, which run side by side.
         fn attend(self: *Pass, h: Heads, row: u32) void {
             const p = self.p;
-            const together = @max(1, heads / groupsOf(p.all / tile, 512));
+            const shape = Kernel.qwen_vision_attention.shape();
+            const together: u32 = @intCast(std.math.clamp(heads * chunk * chunk / (@as(u64, p.together(row)) * p.all), 1, heads));
             var head: u32 = 0;
             while (head < heads) : (head += together) {
                 const push = AttentionPush{ .used = p.used, .tiles = p.all / tile, .some = p.some / tile, .first = row, .head = head };
-                const grid = [3]u32{ self.groups(row), @min(together, heads - head), 1 };
+                const grid = [3]u32{ groupsOf(self.groups(row) * (block / tile), shape.tiles), @min(together, heads - head), 1 };
                 const buffers = [_]*const Buffer{ h.queries, h.keys, h.values, &self.w.x };
                 const pipe = &self.of.pipes[@backingInt(Kernel.qwen_vision_attention)];
                 if (head == 0)
-                    self.cmd.dispatch(pipe, grid, .{ 512, 1, 1 }, &buffers, &push, @sizeOf(AttentionPush), 0)
+                    self.cmd.dispatch(pipe, grid, .{ shape.waves * 32, 1, 1 }, &buffers, &push, @sizeOf(AttentionPush), 0)
                 else
-                    self.cmd.dispatchUnordered(pipe, grid, .{ 512, 1, 1 }, &buffers, &push, @sizeOf(AttentionPush), 0);
+                    self.cmd.dispatchUnordered(pipe, grid, .{ shape.waves * 32, 1, 1 }, &buffers, &push, @sizeOf(AttentionPush), 0);
             }
         }
 
@@ -603,18 +616,23 @@ pub const Encoder = struct {
             const tokens = p.tokens / block;
             for (0..2) |i| {
                 const piece = self.begin();
-                if (i == 0) self.launch(.qwen_vision_norm, .{ p.all, 1, 1 }, 160, &.{ &w.hidden, try self.field(piece, Half, "norm"), x }, NormPush{ .first = 0, .merge = 4 });
+                if (i == 0) self.launch(.qwen_vision_norm, .{ p.all, 1, 1 }, 160, &.{ &w.hidden, try self.field(piece, Half, "norm"), x }, NormPush{ .first = 0, .merge = 4, .used = p.used });
                 self.last();
-                self.launch(.qwen_vision_curve_erf, .{ tokens, groupsOf(mid / 2 / tile, waves), 1 }, waves * 32, &.{
-                    try self.field(piece, Half, "matrix"), x, try self.field(piece, Half, "bias"), act,
-                }, ProductPush{ .columns = mid, .tiles = mid / 2 / tile, .next = mid, .first = @intCast(i * mid / 2) });
+                self.product(.qwen_vision_curve_erf, tokens, &.{ try self.field(piece, Half, "matrix"), x, try self.field(piece, Half, "bias"), act }, .{
+                    .columns = mid,
+                    .tiles = mid / 2 / tile,
+                    .next = mid,
+                    .first = @intCast(i * mid / 2),
+                });
                 self.done();
             }
             const piece = self.begin();
             self.last();
-            self.launch(.qwen_vision_rows, .{ tokens, groupsOf(out_width / tile, waves), 1 }, waves * 32, &.{
-                try self.field(piece, Last, "matrix"), act, try self.field(piece, Last, "bias"), &w.hidden,
-            }, ProductPush{ .columns = mid, .tiles = out_width / tile, .next = out_width });
+            self.product(.qwen_vision_rows, tokens, &.{ try self.field(piece, Last, "matrix"), act, try self.field(piece, Last, "bias"), &w.hidden }, .{
+                .columns = mid,
+                .tiles = out_width / tile,
+                .next = out_width,
+            });
             self.done();
         }
     };
@@ -733,6 +751,12 @@ const Load = struct {
         const from = &self.from.layers[l];
         from.attn_qkv.weight.into(&to.heads, 3 * heads * head_rows, width, 0, true);
         for (&to.heads_bias, 0..) |*b, row| b.* = if (headRow(row)) |r| from.attn_qkv.bias[r] else 0;
+        for (0..heads) |head| {
+            // Attention sums up its weights in an empty channel of the values, and takes
+            // the largest score off the others by one of the keys: both are 1.
+            to.heads_bias[(2 * heads + head) * head_rows + channels] = 1;
+            to.heads_bias[(heads + head) * head_rows + top_channel] = 1;
+        }
         from.attn_out.weight.into(&to.out, width, width, 0, false);
         @memcpy(&to.out_bias, from.attn_out.bias);
         from.ffn_up.weight.into(&to.up, inner_rows, width, 0, false);
@@ -785,6 +809,11 @@ test "a head's channels that turn together are neighbours, and none is missing" 
         }
     }
     for (seen) |n| try std.testing.expectEqual(1, n);
+    // Two of the empty ones are 1 for attention.
+    for (0..heads) |head| {
+        try std.testing.expectEqual(null, headRow((heads + head) * head_rows + top_channel));
+        try std.testing.expectEqual(null, headRow((2 * heads + head) * head_rows + channels));
+    }
 }
 
 test "matrices get into the kernels' order from each of the file's types" {
@@ -817,7 +846,7 @@ test "matrices get into the kernels' order from each of the file's types" {
 
 test "patches lie token by token" {
     const gpa = std.testing.allocator;
-    for ([_][2]u32{ .{ 1, 1 }, .{ 2, 1 }, .{ 14, 8 }, .{ 3, 200 }, .{ 128, 128 }, .{ 1, max_tokens } }) |size| {
+    for ([_][2]u32{ .{ 1, 1 }, .{ 2, 1 }, .{ 14, 8 }, .{ 3, 200 }, .{ 53, 49 }, .{ 64, 41 }, .{ 128, 128 }, .{ 1, max_tokens } }) |size| {
         const p = try Plan.init(size[0], size[1]);
         try std.testing.expect(p.all % block == 0 and p.all >= p.used and p.all - p.used < block);
         const places = try gpa.alloc(u32, p.all);
@@ -829,6 +858,12 @@ test "patches lie token by token" {
             try std.testing.expect(x < p.columns and y < p.rows);
             try std.testing.expectEqual(row, (y / 2 * size[0] + x / 2) * 4 + y % 2 * 2 + x % 2);
         }
+        for (places[p.used..]) |at| try std.testing.expectEqual(places[p.used - 1], at);
+        // Every row goes through the layers' launches once, in whole launch groups.
+        var row: u32 = 0;
+        while (row < p.all) : (row += p.together(row))
+            try std.testing.expect(p.together(row) % block == 0 and p.together(row) > 0 and p.together(row) <= p.some and row + p.together(row) <= p.all);
+        try std.testing.expectEqual(p.all, row);
     }
     for ([_][2]u32{ .{ 0, 1 }, .{ 1, 0 }, .{ 129, 128 }, .{ 65536, 65536 } }) |size|
         try std.testing.expectError(error.InvalidPictureSize, Plan.init(size[0], size[1]));
@@ -856,5 +891,6 @@ test "angles of rows and columns" {
     const turn = turnOf(5);
     try std.testing.expectApproxEqAbs(@cos(5.0), turn[0][0], 1e-7);
     try std.testing.expectApproxEqAbs(@sin(5.0 / @sqrt(10000.0)), turn[9][1], 1e-7);
-    try std.testing.expectEqual([2]f32{ 0, 0 }, turn[18]);
+    // The empty pairs do not turn: one of the keys' is 1 in every row.
+    try std.testing.expectEqual([2]f32{ 1, 0 }, turn[18]);
 }
