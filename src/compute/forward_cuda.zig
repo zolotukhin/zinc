@@ -9505,11 +9505,9 @@ pub const ForwardCuda = struct {
         const rope: qwen4_cuda.Rope = if (self.q4_rows.len == 0) try self.ropeOver(base_position, T) else .{ .inv_freq = &self.inv_freq, .dim = d.rope_dim };
         // Qwen4 QSA: index these tokens' keys and select blocks for the
         // tokens past the indexer budget. A short verify's indexer launches
-        // beside the projections, ahead of them. It writes key lists and no
-        // mask, so only where the rows read those, or attend to nothing: the
-        // tokens that q4MtpReplay runs again read the mask.
-        const early_index = qkv_multi and self.q4_rows.len == 0 and (kv_only or (self.verifyRowsAttend(T) and self.attn_split.size != 0));
-        const indexed: ?bool = if (early_index) self.q4.?.qsaDispatchEarly(self, &cmd, L, &b.norm, T, base_position, rope, kv_only) else null;
+        // beside the projections, ahead of them.
+        const early = qkv_multi and self.q4_rows.len == 0 and launch_sizes.indexesEarly(kv_only, self.verifyRowsAttend(T), self.attn_split.size != 0);
+        const indexed: ?bool = if (early) self.q4.?.qsaDispatchEarly(self, &cmd, L, &b.norm, T, base_position, rope, kv_only) else null;
         if (qkv_multi) {
             const mp = DmmvMultiPush{ .K = d.n_embd, .rows = if (kv_only) .{ 0, d.kv_dim, d.kv_dim, 0 } else .{ 2 * d.q_dim, d.kv_dim, d.kv_dim, 0 }, .types = .{ 0, 0, 0, 0 } };
             const w = [4]*const CudaBuffer{ &wq.gpu_buffer, &wk.gpu_buffer, &wv.gpu_buffer, &wv.gpu_buffer };
