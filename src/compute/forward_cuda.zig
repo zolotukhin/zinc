@@ -7891,7 +7891,8 @@ pub const ForwardCuda = struct {
             return;
         }
         const tokens = if (self.q4_slots) |s| s.ctx else self.max_ctx;
-        self.dflash = qwen4_dflash.Drafter.init(self.allocator, self.ctx, path, self.d.vocab, tokens, self.n_slots) catch |err| {
+        // A one-shot run has no request slots, and drafts for its one text.
+        self.dflash = qwen4_dflash.Drafter.init(self.allocator, self.ctx, path, self.d.vocab, tokens, @max(self.n_slots, 1)) catch |err| {
             log.warn("Block drafter not loaded: {s}", .{@errorName(err)});
             return;
         };
@@ -9506,7 +9507,8 @@ pub const ForwardCuda = struct {
         // Qwen4 QSA: index these tokens' keys and select blocks for the
         // tokens past the indexer budget. A short verify's indexer launches
         // beside the projections, ahead of them.
-        const indexed: ?bool = if (qkv_multi and self.q4_rows.len == 0) self.q4.?.qsaDispatchEarly(self, &cmd, L, &b.norm, T, base_position, rope, kv_only) else null;
+        const early = qkv_multi and self.q4_rows.len == 0 and launch_sizes.indexesEarly(kv_only, self.verifyRowsAttend(T), self.attn_split.size != 0);
+        const indexed: ?bool = if (early) self.q4.?.qsaDispatchEarly(self, &cmd, L, &b.norm, T, base_position, rope, kv_only) else null;
         if (qkv_multi) {
             const mp = DmmvMultiPush{ .K = d.n_embd, .rows = if (kv_only) .{ 0, d.kv_dim, d.kv_dim, 0 } else .{ 2 * d.q_dim, d.kv_dim, d.kv_dim, 0 }, .types = .{ 0, 0, 0, 0 } };
             const w = [4]*const CudaBuffer{ &wq.gpu_buffer, &wk.gpu_buffer, &wv.gpu_buffer, &wv.gpu_buffer };
@@ -15850,8 +15852,7 @@ pub const ForwardCuda = struct {
     /// true, the caller's sigmoid_mul is done.
     fn verifyRowsAttention(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, T: u32, b: *BatchScratch, base: u32, qsa: bool, gate: ?*const CudaBuffer) !bool {
         const d = self.d;
-        if (!is_rocm or (self.q4 == null and !self.long_q8 and self.attn_split.size == 0) or !self.capture_spec_state or T > verify_attn_max_rows) return false;
-        if (self.capturing or !envFlag("ZINC_VERIFY_ROW_ATTN", true)) return false;
+        if (!self.verifyRowsAttend(T) or (self.q4 == null and !self.long_q8 and self.attn_split.size == 0)) return false;
         // Until a row has the keys that decode splits, a hybrid's F32 cache keeps
         // the batched kernels: naive_attention adds in another order, which
         // changes words of short replies without being needed for speed.
@@ -15906,6 +15907,12 @@ pub const ForwardCuda = struct {
             self.verifyCombineRows(cmd, b, &sp, T - dense, gate);
         };
         return true;
+    }
+
+    /// Whether the `T` rows of a batch can take verifyRowsAttention: a short
+    /// verify's, not a prompt chunk's or q4MtpReplay's.
+    fn verifyRowsAttend(self: *const ForwardCuda, T: u32) bool {
+        return is_rocm and self.capture_spec_state and T <= verify_attn_max_rows and !self.capturing and envFlag("ZINC_VERIFY_ROW_ATTN", true);
     }
 
     /// verifyRowsAttention's naive rows 0 .. `rows`, gated with `gate`.

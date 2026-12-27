@@ -89,6 +89,23 @@ pub fn verifyRowPlan(base: u32, T: u32, sparse: ?VerifySparse) ?VerifyRowPlan {
     return .{ .naive = naive, .dense = dense, .stride = stride };
 }
 
+/// Whether Qwen4's indexer may launch early for the rows of a batch
+/// (State.qsaDispatchEarly). It writes the rows' key lists and no mask, so the
+/// attention after it must read the lists: decode's split attention on a short
+/// verify's rows (`rows_attend`) does. The tokens that run again after a wrong
+/// long draft (q4MtpReplay) take the batched attention, which reads the mask.
+/// A pass that only stores keys (`kv_only`) reads neither.
+pub fn indexesEarly(kv_only: bool, rows_attend: bool, split: bool) bool {
+    return kv_only or (rows_attend and split);
+}
+
+test "the early indexer serves only rows that read key lists" {
+    try std.testing.expect(indexesEarly(false, true, true)); // a short verify
+    try std.testing.expect(!indexesEarly(false, false, true)); // tokens that run again
+    try std.testing.expect(!indexesEarly(false, true, false)); // ZINC_ATTN_SPLIT=0
+    try std.testing.expect(indexesEarly(true, false, true)); // the MTP block's catch-up
+}
+
 test "split decode attention splits as decode does" {
     try std.testing.expectEqual(@as(u32, 1), attnSplits(1));
     try std.testing.expectEqual(@as(u32, 16), attnSplits(256));
