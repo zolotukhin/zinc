@@ -183,6 +183,7 @@ comptime {
     _ = @import("image/picture.zig");
     _ = @import("image/png.zig");
     _ = @import("image/jpeg.zig");
+    _ = @import("image/webp.zig");
     _ = @import("image/resize.zig");
     _ = request_pictures;
     _ = @import("compute/host_parallel.zig");
