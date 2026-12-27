@@ -6,14 +6,14 @@ published release qualification from broader source support.
 
 ## Supported platforms
 
-| Platform and GPU                      | Backend                                   | Evidence and limits                                                                                                                           |
-| ------------------------------------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| Linux x86_64, AMD Radeon AI PRO R9700 | **HIP / ROCm**; Vulkan is the legacy path | The stable 0.7.0 HIP and Vulkan archives have qualified model/context rows on the R9700.                                                      |
-| Linux x86_64, Intel Arc Pro B70 / Xe2 | Vulkan                                    | 0.4.0 is the latest Vulkan archive qualified on the Arc Pro B70; no Intel hardware checked 0.7.0. Other Arc cards need fit and driver checks. |
-| Other AMD RDNA4 (RX 9000 series)      | HIP / ROCm; Vulkan is the legacy path     | Outside the stable launch matrix. Check the runtime target and model fit on the actual card.                                                  |
-| AMD RDNA3 and older, Strix Halo       | Vulkan, the legacy path                   | Outside the stable launch matrix. The HIP kernels need RDNA4, so `zinc --check` fails with the ROCm archive.                                  |
-| Apple Silicon M1–M5                   | Metal                                     | Source backend and unsigned preview.                                                                                                          |
-| NVIDIA RTX 4090/5090, Linux or WSL2   | CUDA                                      | Experimental source backend; outside stable qualification.                                                                                    |
+| Platform and GPU                      | Backend                                   | Evidence and limits                                                                                                                                                                                                       |
+| ------------------------------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Linux x86_64, AMD Radeon AI PRO R9700 | **HIP / ROCm**; Vulkan is the legacy path | The stable 0.7.0 HIP and Vulkan archives have qualified model/context rows on the R9700.                                                                                                                                  |
+| Linux x86_64, Intel Arc Pro B70 / Xe2 | Vulkan                                    | 0.4.0 is the latest Vulkan archive qualified on the Arc Pro B70; no Intel hardware checked 0.7.0. Qwen 3.6 and 3.8 27B need `ZINC_BATCHED_PREFILL=0` in every version so far. Other Arc cards need fit and driver checks. |
+| Other AMD RDNA4 (RX 9000 series)      | HIP / ROCm; Vulkan is the legacy path     | Outside the stable launch matrix. Check the runtime target and model fit on the actual card.                                                                                                                              |
+| AMD RDNA3 and older, Strix Halo       | Vulkan, the legacy path                   | Outside the stable launch matrix. The HIP kernels need RDNA4, so `zinc --check` fails with the ROCm archive.                                                                                                              |
+| Apple Silicon M1–M5                   | Metal                                     | Source backend and unsigned preview.                                                                                                                                                                                      |
+| NVIDIA RTX 4090/5090, Linux or WSL2   | CUDA                                      | Experimental source backend; outside stable qualification.                                                                                                                                                                |
 
 The [release requirements](GETTING_STARTED.md#choose-your-backend) specify OS/ABI
 floors. The [published validation](/zinc/validation/release-candidate-0.7.0.json)
