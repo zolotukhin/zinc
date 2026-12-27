@@ -29,6 +29,9 @@ the next pull, and until then the log says so. For a model given with `-m`, name
 drafter's file with `ZINC_DFLASH=/path/to/file.gguf`. Without a drafter the engine still
 runs, a token at a time, at 45 tok/s.
 
+Builds after 0.6.0 also install Meta's picture encoder (1.7 GB) as `vision.gguf`, for
+[pictures](#pictures). `ZINC_VISION_FILE` names its file for a model given with `-m`.
+
 The log then says `Block drafter loaded: trees of up to 63 drafts a cycle` and
 `Muse Glimmer 1.5, packed 4-bit weights: 4 slot(s) of 262144 tokens, 256 rows a
 pass`.
@@ -95,6 +98,40 @@ tokens, three planted codes were all recalled.
   tokens; three short requests get 360 tok/s together.
 
 `-c` takes up to 339,968 tokens for one slot.
+
+## Pictures
+
+In builds after 0.6.0, a request can hold pictures: PNG or JPEG files as `data:` URLs
+in a message ([API](API.md#pictures)), or added in the
+[browser chat](RUNNING_ZINC.md#browser-chat).
+
+```bash
+echo '{"messages": [{"role": "user", "content": [
+  {"type": "text", "text": "What does this invoice add up to?"},
+  {"type": "image_url", "image_url": {"url": "data:image/png;base64,'$(base64 -w0 invoice.png)'"}}
+]}]}' | curl http://localhost:9090/v1/chat/completions -H 'Content-Type: application/json' -d @-
+```
+
+A picture becomes one token for every 28 by 28 pixels, and at most 4,096 of them. A
+larger one is first made smaller, to about 1,792 by 1,792 pixels. The time until the
+model goes on reading, on an R9700:
+
+| Picture       | Tokens | Encoder |
+| ------------- | -----: | ------: |
+| 112 x 112     |     16 |   35 ms |
+| 448 x 280     |    160 |   46 ms |
+| 1,008 x 560   |    720 |  137 ms |
+| 1,792 x 1,792 |  4,096 |  813 ms |
+
+- **Memory.** The encoder's weights stay in system memory, and the card fetches them for
+  each picture. Only while it reads one does it need room, up to 508 MiB; where there is
+  none, matrices of the model make some, as they do
+  [for a long text](#on-a-16-gb-card).
+- **Reuse.** A picture is part of the text that a slot holds, so the next turn of a
+  conversation does not read it again. The last 256 MiB of encoded pictures also stay in
+  system memory, about 10,000 tokens' worth, for other slots.
+- **Drafts** work as in any other text.
+- **Not read:** videos, and pictures by a web address.
 
 ## Speed
 
@@ -203,15 +240,16 @@ its position.
 
 ## Settings
 
-| Variable                | Effect                                                                   |
-| ----------------------- | ------------------------------------------------------------------------ |
-| `ZINC_GLIMMER_PACKED=0` | Use the ordinary engine for Muse Glimmer 1.5                             |
-| `ZINC_DFLASH=FILE`      | The drafter's GGUF; `off` for none, also when `dflash.gguf` is installed |
-| `ZINC_MTP=0`            | No drafts                                                                |
-| `ZINC_MTP_LOOKUP=0`     | No copies of earlier text as drafts                                      |
-| `ZINC_PROMPT_CACHE=0`   | Read every prompt in full                                                |
-| `ZINC_GLIMMER_AWAY=N`   | Fetch at least N matrices over PCIe, to try it out on any card           |
-| `ZINC_MTP_ADAPT_LOG=1`  | Print each cycle's requests, drafts, accepted drafts and times           |
+| Variable                | Effect                                                                           |
+| ----------------------- | -------------------------------------------------------------------------------- |
+| `ZINC_GLIMMER_PACKED=0` | Use the ordinary engine for Muse Glimmer 1.5                                     |
+| `ZINC_DFLASH=FILE`      | The drafter's GGUF; `off` for none, also when `dflash.gguf` is installed         |
+| `ZINC_VISION_FILE=FILE` | The picture encoder's GGUF; `off` for none, also when `vision.gguf` is installed |
+| `ZINC_MTP=0`            | No drafts                                                                        |
+| `ZINC_MTP_LOOKUP=0`     | No copies of earlier text as drafts                                              |
+| `ZINC_PROMPT_CACHE=0`   | Read every prompt in full                                                        |
+| `ZINC_GLIMMER_AWAY=N`   | Fetch at least N matrices over PCIe, to try it out on any card                   |
+| `ZINC_MTP_ADAPT_LOG=1`  | Print each cycle's requests, drafts, accepted drafts and times                   |
 
 A request can turn drafts off for itself with `enable_mtp: false`. Requests
 sample with `temperature`, `top_p`, `top_k`, `repetition_penalty` and `seed`, like
@@ -293,6 +331,15 @@ long text, a short one gets its weights back in 50 ms.
 The runtime's own use of the card counts, too: ZINC opens its queues while the rest
 of the card is taken, which keeps the runtime from setting 140 MiB aside for scratch
 memory that no kernel of this engine uses, and leaves hipBLAS closed (95 MiB).
+
+**Pictures.** `src/compute/glimmer_vision.zig` runs the encoder with the kernels of
+`src/shaders/cuda/glimmer_vision.cu`: 50 layers over patches of 14 by 14 pixels, which
+look at windows of 32 by 32 patches in three layers of four and at the whole picture in
+the fourth. Four patches then become one row of the text model. In a prompt every
+token of a picture has an ID of its own, above the vocabulary, made from the picture's
+content, so what a slot holds of it is found again like any other text
+(`src/compute/prompt_pictures.zig`). `src/image/` decodes the files and resizes them,
+with the same bytes as Pillow gives.
 
 ### Check a change
 

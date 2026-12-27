@@ -21,6 +21,12 @@ Stop this server before starting another ZINC command on the same GPU or port.
 Since 0.2.0, the composer shows the active context limit and,
 after a completed reply, the server-reported tokens used and percentage.
 
+With a model that [reads pictures](API.md#pictures), which is Muse Glimmer 1.5 on
+ROCm in builds after 0.6.0, the composer has a button to add some. You can also paste
+them or drop them on the page. The page keeps a chat's pictures in the browser and
+deletes them with **Clear chat**. Formats that the server does not read, such as
+WebP, are converted first.
+
 ### HIP browser chat
 
 HIP supports switching among installed models and unloading or reloading them.

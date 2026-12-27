@@ -130,7 +130,7 @@ async function discover(base, reference) {
     (model.context_length !== undefined && model.context_length !== context)
   )
     throw new Error('ZINC health and model discovery must agree on the live per-slot context');
-  return { id: model.id, context };
+  return { id: model.id, context, pictures: health.capabilities?.image_input === true };
 }
 
 function profileFor(project) {
@@ -199,7 +199,7 @@ async function setup(profile, base, reference, output, force) {
       {
         id: model.id,
         name: model.id,
-        input: ['text'],
+        input: model.pictures ? ['text', 'image'] : ['text'],
         contextWindow: model.context,
         maxTokens,
         reasoning: false,

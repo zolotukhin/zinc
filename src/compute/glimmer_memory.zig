@@ -101,7 +101,8 @@ pub const Matrices = struct {
         return shim.rocm_fill(self.ctx, self.place[p].handle, self.copies[self.run[which]].?.ptr, self.bytes, after);
     }
 
-    fn stop(self: *Matrices) void {
+    /// Before copies of others (rocm_fill). `restart` goes on.
+    pub fn stop(self: *Matrices) void {
         shim.rocm_end_fills(self.ctx);
         self.fill = @splat(0);
     }

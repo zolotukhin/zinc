@@ -111,7 +111,8 @@ asks for 2 to 8 ([serving](#qwen4-35b-a3b)), and Qwen 3.5-3.8 and Gemma 4 31B
 past 131,072 tokens, or at its default, unless it asks for more; those slots
 keep F32 K/V at the context that fits beside each other. Since 0.6.0,
 Muse Glimmer 1.5 has [an engine of its own](ROCM_GLIMMER.md) with four slots of
-262,144 tokens on a 32 GB card and one on a 16 GB card. On the ordinary engine,
+262,144 tokens on a 32 GB card and one on a 16 GB card, and in builds after 0.6.0
+it [reads pictures](ROCM_GLIMMER.md#pictures) there. On the ordinary engine,
 which `ZINC_GLIMMER_PACKED=0` selects, it has one slot; given `--parallel`, each gets 2,048 tokens
 unless `-c` says otherwise.
 Without `--parallel`, Qwen 3.5-3.8 take as many of the default four slots as the
@@ -569,7 +570,8 @@ zinc chat --model-id inkling-2-mini-q4-0 -c 4096 --parallel 1
 
 This interface supports installed-model switching and unload/reload when the
 server advertises them. Install weights with the model CLI first. Thinking and
-MTP controls follow the active model's capabilities, and so does sampling.
+MTP controls follow the active model's capabilities, and so do sampling and the
+button that adds pictures.
 Use `--no-browser` over SSH and forward the server port to your computer.
 The [release record](/zinc/validation/release-candidate-0.6.0.json) includes the R9700 browser and API checks.
 

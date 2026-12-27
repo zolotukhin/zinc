@@ -23,6 +23,10 @@
 //!       texts side by side and trees of drafts must give the same bits. Then
 //!       the time of a pass by its rows.
 //!
+//!   ./scripts/zig.sh build rocm-dbg -Dbackend=rocm -- picture <vision.gguf> <pixels> <width> <height> <out> [layers] [times]
+//!       Encode a picture, given as red, green and blue bytes, and write its
+//!       tokens' rows as F32, or the patches' rows after so many layers.
+//!
 //!   ./scripts/zig.sh build rocm-dbg -Dbackend=rocm -- quantize-rows
 //!       Bitwise CPU packing reference across the Y-grid limit, with guards.
 //!
@@ -43,6 +47,7 @@ const prefill_policy = @import("compute/prefill_policy.zig");
 const glimmer_rows = @import("compute/glimmer_rows.zig");
 const is_rocm = std.mem.eql(u8, @import("build_options").backend, "rocm");
 const forward_glimmer = if (is_rocm) @import("compute/forward_glimmer.zig") else struct {};
+const vision = if (is_rocm) @import("compute/glimmer_vision.zig") else struct {};
 
 /// Drives either the qwen35/qwen36 (`ForwardCuda`) or gemma4 (`ForwardGemma`)
 /// decode engine, selected from the model architecture. Both expose the same
@@ -509,6 +514,16 @@ pub fn main(process_init: std.process.Init) !void {
         const model_path = args.next() orelse return error.ModelPathRequired;
         if (comptime !is_rocm) return error.RequiresRocm;
         try glimmerMode(allocator, ids_arg, model_path);
+    } else if (std.mem.eql(u8, first, "picture")) {
+        const path = args.next() orelse return error.ModelPathRequired;
+        const pixels = args.next() orelse return error.PictureRequired;
+        const width = try std.fmt.parseInt(u32, args.next() orelse return error.PictureRequired, 10);
+        const height = try std.fmt.parseInt(u32, args.next() orelse return error.PictureRequired, 10);
+        const out = args.next() orelse return error.OutputRequired;
+        const layers = if (args.next()) |n| try std.fmt.parseInt(u32, n, 10) else 50;
+        const times = if (args.next()) |n| try std.fmt.parseInt(u32, n, 10) else 1;
+        if (comptime !is_rocm) return error.RequiresRocm;
+        try pictureMode(allocator, path, pixels, width, height, out, layers, times);
     } else if (std.mem.eql(u8, first, "pfcheck")) {
         const ids_arg = args.next() orelse return error.TokenIdsRequired;
         const model_path = args.next() orelse DEFAULT_MODEL;
@@ -543,6 +558,37 @@ pub fn main(process_init: std.process.Init) !void {
         const model_path = args.next() orelse DEFAULT_MODEL;
         try dumpMode(allocator, token, model_path);
     }
+}
+
+/// A picture through Glimmer's encoder, to compare with the reference's numbers.
+fn pictureMode(allocator: std.mem.Allocator, path: []const u8, pixels_path: []const u8, width: u32, height: u32, out_path: []const u8, layers: u32, times: u32) !void {
+    const pixels = try std.Io.Dir.cwd().readFileAlloc(host_io.io, pixels_path, allocator, .limited(1 << 28));
+    defer allocator.free(pixels);
+    var dev = try device.CudaDevice.initBest(allocator);
+    defer dev.deinit();
+    var timer = try host_io.Timer.start();
+    var encoder = try vision.Encoder.init(allocator, dev.ctx, path);
+    defer encoder.deinit();
+    std.debug.print("PICTURE weights in {d:.0} ms\n", .{@as(f64, @floatFromInt(timer.lap())) / std.time.ns_per_ms});
+    var layout = try vision.Layout.init(allocator, height / vision.patch, width / vision.patch);
+    defer layout.deinit(allocator);
+    const whole = layers == 50;
+    const out = try allocator.alloc(f32, if (whole) layout.four.len * vision.out_width else layout.places.len * 1536);
+    defer allocator.free(out);
+    for (0..times) |_| {
+        _ = timer.lap();
+        if (whole) try encoder.encode(&layout, pixels, out) else try encoder.encodeLayers(&layout, pixels, layers, out);
+        std.debug.print("PICTURE {d} tokens, {d} rows, {d:.0} MiB: {d:.1} ms\n", .{
+            layout.four.len,
+            layout.places.len,
+            @as(f64, @floatFromInt(vision.Encoder.deviceBytes(&layout))) / (1 << 20),
+            @as(f64, @floatFromInt(timer.lap())) / std.time.ns_per_ms,
+        });
+    }
+    try std.Io.Dir.cwd().writeFile(host_io.io, .{ .sub_path = out_path, .data = std.mem.sliceAsBytes(out) });
+    const names = try std.fmt.allocPrint(allocator, "{s}.places", .{out_path});
+    defer allocator.free(names);
+    try std.Io.Dir.cwd().writeFile(host_io.io, .{ .sub_path = names, .data = std.mem.sliceAsBytes(layout.places) });
 }
 
 /// Bit-exact CPU oracle for the ROCm MMQ packer, including the Y-grid

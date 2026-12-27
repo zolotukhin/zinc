@@ -40,6 +40,7 @@ src/
 │   └── managed.zig              # Managed model download, install, activation
 ├── server/
 │   ├── routes.zig               # OpenAI-compatible API, streaming, stop detection
+│   ├── request_pictures.zig     # Pictures of a chat request, from data URLs to prompt tokens
 │   ├── loop_detect.zig          # Detects a generation loop that chat requests end on
 │   ├── tool_format.zig          # Tool definitions and calls in the chat formats that support them
 │   ├── channel_tools.zig        # Replies and tool calls of Muse Glimmer 1.5 and Inkling 2
@@ -193,6 +194,8 @@ The Vulkan/Metal route/model-manager layer and native ROCm/CUDA transport have
 | What a slot of Glimmer holds        | `src/compute/held_text.zig` (prefix reuse, ring copies)                                                                |
 | Early launches of a Glimmer pass    | `src/compute/launch_chain.zig`; `Launcher` in `forward_glimmer.zig`, `take_turn` and `feed_forward` in `glimmer.cu`    |
 | Glimmer weights in system memory    | `src/compute/glimmer_memory.zig`; `rocm_fill` in `src/rocm/rocm_direct.h`, `rocm_open_small` in `rocm_shim.c`          |
+| Glimmer's picture encoder (ROCm)    | `src/compute/glimmer_vision.zig`, `src/shaders/cuda/glimmer_vision.cu`                                                 |
+| Pictures in requests and prompts    | `src/server/request_pictures.zig` (one entry a model), `src/compute/prompt_pictures.zig`, `src/image/`                 |
 | ZINC_RT inference                   | `src/compute/forward_zinc_rt.zig`, `src/zinc_rt/`                                                                      |
 
 The conceptual request path is: tokenize → load/activate model → prefill prompt →

@@ -16,6 +16,9 @@ pub const source = joined(files.shared[0..if (is_rocm) files.shared.len else 1])
 /// The packed Muse Glimmer engine's, a module of its own.
 pub const glimmer = joined(&files.glimmer);
 
+/// Its picture encoder's.
+pub const vision = joined(&files.vision);
+
 fn joined(comptime names: []const []const u8) [:0]const u8 {
     comptime {
         var text: [:0]const u8 = "";
@@ -24,10 +27,10 @@ fn joined(comptime names: []const []const u8) [:0]const u8 {
     }
 }
 
-/// The GPU architectures whose kernels this build carries, `source` and
-/// `glimmer` for each, as tools/rocm_kernels.c compiled them.
+/// The GPU architectures whose kernels this build carries, every module's for
+/// each, as tools/rocm_kernels.c compiled them.
 const built_in = if (@hasDecl(options, "rocm_kernels")) options.rocm_kernels else [0][]const u8{};
-const modules = .{ .{ "rocm-kernels-", source }, .{ "rocm-kernels-glimmer-", glimmer } };
+const modules = .{ .{ "rocm-kernels-", source }, .{ "rocm-kernels-glimmer-", glimmer }, .{ "rocm-kernels-vision-", vision } };
 
 /// Let pipelines load the kernels this build carries instead of compiling them
 /// at the first start. Call it once, before the first pipeline.

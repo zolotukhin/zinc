@@ -111,6 +111,7 @@ export function buildConfig({
   output,
   timeout = 600,
   apiKeyEnv,
+  pictures = false,
 } = {}) {
   const base = normalizeBaseUrl(baseUrl);
   if (
@@ -155,7 +156,7 @@ export function buildConfig({
               id: model,
               name: model,
               reasoning: false,
-              input: ['text'],
+              input: pictures ? ['text', 'image'] : ['text'],
               contextWindow: capacity,
               maxTokens: cap,
               cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -271,7 +272,12 @@ export async function discoverServer(
   if (healthCapacity !== undefined && healthCapacity !== available)
     throw new Error('ZINC health and model discovery disagree about context capacity');
   const requested = context === 'auto' ? available : integer(context, 'Context', 4000, available);
-  return { baseUrl: base, model: row.id, context: requested };
+  return {
+    baseUrl: base,
+    model: row.id,
+    context: requested,
+    pictures: health.capabilities?.image_input === true,
+  };
 }
 
 async function regularFile(filename) {

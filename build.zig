@@ -182,6 +182,7 @@ fn addRocmKernels(b: *std.Build, modules: []const *std.Build.Module) void {
     const sets = [_]struct { []const u8, []const []const u8 }{
         .{ "rocm-kernels-", &sources.shared },
         .{ "rocm-kernels-glimmer-", &sources.glimmer },
+        .{ "rocm-kernels-vision-", &sources.vision },
     };
     for (rocm_kernel_archs) |arch| for (sets) |set| {
         const name = b.fmt("{s}{s}", .{ set[0], arch });

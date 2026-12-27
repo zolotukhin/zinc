@@ -639,24 +639,26 @@ __device__ __forceinline__ void norm(float* hidden, const float* delta, const fl
 __device__ __forceinline__ float zero_point(uint4 top) { return __fmul_rn(half_to_float(top.x >> 16), (float)(top.z & 63u)) / half_to_float(top.x); }
 
 // A row's token out of the embedding table (4-bit superblocks as they are in the file), over its root mean square unless
-// pc.raw is set.
+// pc.raw is set. With the top bit set, the token is a row of `pictures` instead.
 // grid = rows, 416 threads.
 struct EmbedPush { float eps; unsigned raw; };
-__device__ __forceinline__ void embed(const u8* table, const unsigned* tokens, float* hidden, EmbedPush pc) {
+__device__ __forceinline__ void embed(const u8* table, const unsigned* tokens, const float* pictures, float* hidden, EmbedPush pc) {
     __shared__ float sums[kWidth / 512u];
-    const unsigned tid = threadIdx.x, row = blockIdx.x, g = tid >> 4, j = tid & 15u;
-    const u8* sb = table + (size_t)tokens[row] * (kWidth / 256u * 144u) + g * 144u;
-    const uint4 top = *(const uint4*)sb;
-    // 64 values to 32 bytes: 0..31 in the low nibbles, 32..63 in the high ones.
-    const u8* codes = sb + 16u + (j >> 2) * 32u + (j & 1u) * 8u;
-    const uint2 c0 = *(const uint2*)codes, c1 = *(const uint2*)(codes + 16);
-    const unsigned word[4] = {c0.x, c0.y, c1.x, c1.y}, nibble = (j >> 1 & 1u) * 4u;
-    const float d = half_to_float(top.x), z = half_to_float(float_to_half(zero_point(top)));
+    const unsigned tid = threadIdx.x, row = blockIdx.x, g = tid >> 4, j = tid & 15u, token = uniform(tokens[row]);
     float v[16], ss = 0.0f;
-    for (unsigned i = 0; i < 16; ++i) {
-        v[i] = __fmul_rn(d, (float)(word[i >> 2] >> ((i & 3u) * 8u + nibble) & 15u) - z);
-        ss = __fmaf_rn(v[i], v[i], ss);
+    if (token >> 31) {
+        load_group(pictures + (size_t)(token & 0x7fffffffu) * kWidth + g * 256u + group_column(j), v);
+    } else {
+        const u8* sb = table + (size_t)token * (kWidth / 256u * 144u) + g * 144u;
+        const uint4 top = *(const uint4*)sb;
+        // 64 values to 32 bytes: 0..31 in the low nibbles, 32..63 in the high ones.
+        const u8* codes = sb + 16u + (j >> 2) * 32u + (j & 1u) * 8u;
+        const uint2 c0 = *(const uint2*)codes, c1 = *(const uint2*)(codes + 16);
+        const unsigned word[4] = {c0.x, c0.y, c1.x, c1.y}, nibble = (j >> 1 & 1u) * 4u;
+        const float d = half_to_float(top.x), z = half_to_float(float_to_half(zero_point(top)));
+        for (unsigned i = 0; i < 16; ++i) v[i] = __fmul_rn(d, (float)(word[i >> 2] >> ((i & 3u) * 8u + nibble) & 15u) - z);
     }
+    for (unsigned i = 0; i < 16; ++i) ss = __fmaf_rn(v[i], v[i], ss);
     if (!pc.raw) {
         const float inverse = inverse_rms(ss, sums, pc.eps);
         for (unsigned i = 0; i < 16; ++i) v[i] = __fmul_rn(v[i], inverse);
@@ -2129,8 +2131,8 @@ GLIMMER_GATE_UP(glimmer_gate_up_wide, 4, 2, 6)
 #undef GLIMMER_GATE_UP
 GLIMMER_KERNEL(glimmer_norm, 416, 10)(float* hidden, const float* delta, const float* after, const float* before, unsigned char* x, unsigned char* xs, float* tap,
     GLIMMER_CHAIN(glimmer::NormPush)) GLIMMER_IN_TURN(glimmer::norm(glimmer::fresh(hidden), glimmer::fresh(delta), after, before, x, xs, tap, pc.push))
-GLIMMER_KERNEL(glimmer_embed, 416, 10)(const unsigned char* table, const unsigned* tokens, float* hidden, GLIMMER_CHAIN(glimmer::EmbedPush))
-    GLIMMER_IN_TURN(glimmer::embed(table, tokens, hidden, pc.push))
+GLIMMER_KERNEL(glimmer_embed, 416, 10)(const unsigned char* table, const unsigned* tokens, const float* pictures, float* hidden, GLIMMER_CHAIN(glimmer::EmbedPush))
+    GLIMMER_IN_TURN(glimmer::embed(table, tokens, pictures, hidden, pc.push))
 GLIMMER_KERNEL(glimmer_attention, 512, 8)(const unsigned char* queries, const unsigned char* cache, const unsigned char* tails, const glimmer::Row* rows, const glimmer::Span* spans,
     unsigned char* partials, GLIMMER_CHAIN(glimmer::AttentionPush))
     GLIMMER_IN_TURN(glimmer::attention(glimmer::fresh(queries), glimmer::fresh(cache), glimmer::fresh(tails), rows, spans, partials, pc.push))

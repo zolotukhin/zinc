@@ -23,6 +23,8 @@ const tree = @import("draft_tree.zig");
 const LongCopies = @import("prompt_lookup.zig").LongCopies;
 const drafting = @import("glimmer_drafter.zig");
 const memory = @import("glimmer_memory.zig");
+const vision = @import("glimmer_vision.zig");
+const pictures = @import("prompt_pictures.zig");
 const sampling = @import("candidate_sampler.zig");
 const HeldText = @import("held_text.zig").HeldText;
 const LogitAdjust = @import("kl_eval.zig").LogitAdjust;
@@ -344,6 +346,17 @@ pub const ForwardGlimmer = struct {
     /// Tokens the last prompt found in its slot.
     last_prefill_cached: usize = 0,
 
+    /// The picture encoder's file, the encoder once a picture has come, and what
+    /// it made of the last ones.
+    vision_path: ?[]const u8,
+    encoder: ?vision.Encoder = null,
+    seen: pictures.Seen = .{ .width = width },
+    /// The pictures of the prompt that each slot reads.
+    pictures: [plan.max_tree][]const pictures.Picture = @splat(&.{}),
+    /// The pictures' rows in a pass, and their copy in pinned host memory.
+    pictured: Buffer = none,
+    staged: []f32 = &.{},
+
     /// The companion file, and what proposes drafts once it is loaded.
     drafter_path: ?[]const u8,
     drafter: ?drafting.Drafter = null,
@@ -422,6 +435,7 @@ pub const ForwardGlimmer = struct {
             .context_blocks = 0,
             .span_plan = span_plan,
             .drafter_path = model.drafter_path,
+            .vision_path = model.vision_path,
             .adjust = .of(c),
             .held = held,
             .copies = copies,
@@ -484,6 +498,9 @@ pub const ForwardGlimmer = struct {
     fn releaseBuffers(self: *ForwardGlimmer) void {
         self.matrices.deinit();
         if (self.drafter) |*d| d.deinit();
+        if (self.encoder) |*e| e.deinit();
+        self.seen.deinit(self.allocator);
+        if (self.staged.len > 0) buffer.freeHost(self.staged);
         for (&self.layers) |*layer| for ([_]*Buffer{ &layer.front, &layer.out, &layer.gate_up, &layer.down, &layer.cache, &layer.record }) |b| buffer.freeBuffer(b);
         for (&self.together) |*b| buffer.freeBuffer(b);
         for ([_]*Input{ &self.x, &self.x_out, &self.x_down }) |input| input.deinit();
@@ -491,7 +508,7 @@ pub const ForwardGlimmer = struct {
         for ([_]*Buffer{
             &self.lists,    &self.head,     &self.sliding,  &self.global,   &self.records, &self.tails,   &self.hidden,          &self.delta, &self.act,
             &self.act_done, &self.queries,  &self.gates,    &self.partials, &self.best,    &self.results, &self.logits,          &self.fine,  &self.coarse,
-            &self.ids,      &self.row_plan, &self.spans[0], &self.spans[1], &self.kept,    &self.fresh,   &self.launcher.counts, &self.embed,
+            &self.ids,      &self.row_plan, &self.spans[0], &self.spans[1], &self.kept,    &self.fresh,   &self.launcher.counts, &self.embed, &self.pictured,
         }) |b| buffer.freeBuffer(b);
         for (&self.pipes) |*pipe| pipeline.freePipeline(pipe);
         for (self.copies) |copy| if (copy) |bytes| buffer.freeHost(bytes);
@@ -858,9 +875,16 @@ pub const ForwardGlimmer = struct {
         if (n == 0 or n > max_rows or out.len > @min(n, max_heads)) return error.InvalidGlimmerPass;
         var ids: [max_rows]u32 = undefined;
         var rows: [max_rows]plan.Row = undefined;
-        for (tokens, 0..) |t, i| {
-            if (t.id >= self.d.vocab or t.pos >= self.max_ctx or t.slot >= self.slots) return error.InvalidGlimmerToken;
-            ids[i] = t.id;
+        var n_pictured: u32 = 0;
+        for (tokens, ids[0..n]) |t, *id| {
+            if (t.pos >= self.max_ctx or t.slot >= self.slots) return error.InvalidGlimmerToken;
+            id.* = t.id;
+            if (t.id < self.d.vocab) continue;
+            const row = self.pictureRow(t) orelse return error.InvalidGlimmerToken;
+            // What encoded the picture made room for a whole pass here.
+            @memcpy(self.staged[n_pictured * width ..][0..width], row);
+            id.* = pictures.first_id | n_pictured;
+            n_pictured += 1;
         }
         for (tokens) |t| try self.makeRoom(t.slot, t.pos + 1, false);
         const trees = plan.planRows(tokens, rows[0..n]);
@@ -870,6 +894,7 @@ pub const ForwardGlimmer = struct {
             self.launcher.restart(ctx);
             self.matrices.restart();
         }
+        if (n_pictured > 0) buffer.upload(ctx, &self.pictured, std.mem.sliceAsBytes(self.staged[0 .. n_pictured * width]));
         _ = shim.rocm_direct_launches(ctx, 1);
         buffer.upload(ctx, &self.ids, std.mem.sliceAsBytes(ids[0..n]));
         var folds: [2]?u32 = undefined;
@@ -911,7 +936,7 @@ pub const ForwardGlimmer = struct {
         self.settle(&cmd, settling);
         self.launcher.pass(n);
         if (trees) self.tapped = tapped;
-        self.launch(&cmd, .glimmer_embed, .{ n, 1, 1 }, width / 16, &.{ &self.embed, &self.ids, &self.hidden }, EmbedPush{ .eps = self.eps });
+        self.launch(&cmd, .glimmer_embed, .{ n, 1, 1 }, width / 16, &.{ &self.embed, &self.ids, if (n_pictured > 0) &self.pictured else &self.embed, &self.hidden }, EmbedPush{ .eps = self.eps });
         for (&self.layers, 0..) |*layer, l| {
             const kind = kindOf(l);
             const head_blocks: u32 = if (kind == .global) self.context_blocks else plan.ring / plan.block;
@@ -1185,6 +1210,7 @@ pub const ForwardGlimmer = struct {
         while (at < ids.len) {
             const count = @min(ids.len - at, max_rows);
             for (tokens[0..count], ids[at..][0..count], at..) |*t, id, pos| t.* = .{ .id = id, .pos = @intCast(pos), .slot = slot };
+            try self.encodePictures(slot, @intCast(at), @intCast(at + count));
             at += count;
             try self.step(tokens[0..count], if (at == ids.len) &out else out[0..0]);
         }
@@ -1234,6 +1260,58 @@ pub const ForwardGlimmer = struct {
         _ = self;
         const t = sampler.stats;
         if (t.rows > 0) log.debug("Sampled {d} tokens from {d:.1} logits each, {d} from a whole row", .{ t.rows, @as(f64, @floatFromInt(t.total_listed)) / @as(f64, @floatFromInt(t.rows)), t.overflows });
+    }
+
+    // ---- pictures -----------------------------------------------------------
+
+    /// Why this engine reads no pictures, or null if it does.
+    pub fn picturesUnavailableReason(self: *const ForwardGlimmer) ?[]const u8 {
+        if (self.vision_path != null) return null;
+        return "Muse Glimmer's picture encoder is not installed. `zinc model pull muse-glimmer-30b-q4k-m` adds it to the managed model; for other files, ZINC_VISION_FILE names it.";
+    }
+
+    /// The pictures of the prompt that `slot` reads next, or none again after it.
+    pub fn setSlotPictures(self: *ForwardGlimmer, slot: u32, of_prompt: []const pictures.Picture) void {
+        self.pictures[slot] = of_prompt;
+    }
+
+    /// The row that the encoder made for a picture's token.
+    fn pictureRow(self: *ForwardGlimmer, t: Token) ?[]const f32 {
+        const p = pictures.find(self.pictures[t.slot], t.id, t.pos) orelse return null;
+        return (self.seen.get(p.key) orelse return null)[(t.pos - p.first) * width ..][0..width];
+    }
+
+    /// Have the rows of all pictures with tokens at `from` up to `end`.
+    fn encodePictures(self: *ForwardGlimmer, slot: u32, from: u32, end: u32) !void {
+        const since = self.seen.clock;
+        for (self.pictures[slot]) |*p| {
+            if (p.end() <= from or p.first >= end or self.seen.get(p.key) != null) continue;
+            try self.encodePicture(p, since);
+        }
+    }
+
+    fn encodePicture(self: *ForwardGlimmer, p: *const pictures.Picture, since: u64) !void {
+        var timer = try host_io.Timer.start();
+        if (self.encoder == null) {
+            self.encoder = try vision.Encoder.init(self.allocator, self.ctx, self.vision_path orelse return error.PicturesUnavailable);
+            log.info("Picture encoder ready in {d:.0} ms; its weights stay in host memory", .{@as(f64, @floatFromInt(timer.lap())) / std.time.ns_per_ms});
+        }
+        if (self.staged.len == 0) self.staged = try buffer.allocHost(f32, max_rows * width);
+        if (self.pictured.handle == null) self.pictured = try buffer.createBuffer(self.ctx, max_rows * width * @sizeOf(f32));
+        var layout = try vision.Layout.init(self.allocator, 2 * p.rows, 2 * p.columns);
+        defer layout.deinit(self.allocator);
+        const rows = try self.seen.add(self.allocator, p.key, p.tokens(), since);
+        errdefer self.seen.drop();
+        // Matrices make room for the encoder where there is none.
+        const bytes = vision.Encoder.deviceBytes(&layout);
+        const usual = self.matrices.away;
+        const away = if (self.pages != null) self.awayWith(bytes) else self.matrices.awayFor(@intCast(@max(0, @as(i64, @intCast(bytes)) - self.freeMemory())));
+        try self.matrices.set(@max(usual, away orelse return error.OutOfMemory));
+        defer self.matrices.set(usual) catch |err| log.err("Matrices stay away after a picture: {s}", .{@errorName(err)});
+        self.matrices.stop();
+        defer self.matrices.restart();
+        try self.encoder.?.encode(&layout, p.pixels, rows);
+        log.info("Picture of {d} x {d} tokens read in {d:.0} ms", .{ p.columns, p.rows, @as(f64, @floatFromInt(timer.lap())) / std.time.ns_per_ms });
     }
 
     // ---- drafts -------------------------------------------------------------
@@ -1418,7 +1496,12 @@ pub const ForwardGlimmer = struct {
             if (text.items.len != t.pos + 1) continue;
             const copied = self.repeated[n][0..most];
             const chances = self.repeats[t.slot].find(text.items, copied) orelse continue;
-            self.trees[n].startCopy(.{ .tokens = copied, .chance = chances.first, .next = chances.next });
+            // The model writes no pictures.
+            const words = for (copied, 0..) |id, i| {
+                if (id >= self.d.vocab) break copied[0..i];
+            } else copied;
+            if (words.len == 0) continue;
+            self.trees[n].startCopy(.{ .tokens = words, .chance = chances.first, .next = chances.next });
             which.* = n;
             n += 1;
         }

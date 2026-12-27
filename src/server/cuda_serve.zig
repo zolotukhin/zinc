@@ -43,13 +43,20 @@ const prefill_policy = @import("../compute/prefill_policy.zig");
 const shim = @import("../cuda/c.zig").shim;
 const mtp_policy = @import("mtp_policy.zig");
 const candidate_sampler = @import("../compute/candidate_sampler.zig");
+const request_pictures = @import("request_pictures.zig");
 const prompt_turns = @import("prompt_turns.zig");
 const slot_choice = @import("slot_choice.zig");
 const slot_pipeline = @import("slot_pipeline.zig");
 const slot_samplers = @import("slot_samplers.zig");
 
 pub const MtpCapability = mtp_policy.Capability;
-pub const SubmitOptions = mtp_policy.SubmitOptions;
+pub const SubmitOptions = struct {
+    enable_mtp: ?bool = null,
+    /// Sampling settings; null, or a model that cannot sample, decodes greedily.
+    sampling: ?mtp_policy.Sampling = null,
+    /// The pictures in the prompt, which live until the request has finished.
+    pictures: []const request_pictures.Picture = &.{},
+};
 pub const MtpResult = mtp_policy.Result;
 
 const log = std.log.scoped(.cuda_serve);
@@ -275,8 +282,9 @@ pub const ReqChannel = struct {
     cancelled: bool = false,
     /// Written before done/failed is published; read after the channel drains.
     mtp: MtpResult = .{},
-    /// The request's sampling settings, set at submit.
+    /// The request's sampling settings and its prompt's pictures, set at submit.
     sampling: ?mtp_policy.Sampling = null,
+    pictures: []const request_pictures.Picture = &.{},
     /// Per-request device timings. The worker records these before publishing
     /// completion; the HTTP handler reads them after `finished` is observed.
     prefill_tokens: u64 = 0,
@@ -511,6 +519,7 @@ pub const ServeEngine = struct {
         const id = try self.sched.enqueue(prompt_tokens, .{ .max_tokens = token_budget });
         chan.mtp = .{ .requested = options.enable_mtp, .enabled = enabled };
         chan.sampling = options.sampling;
+        chan.pictures = options.pictures;
         self.registry.putAssumeCapacity(id, chan);
         self.cond.broadcast();
         return id;
@@ -657,6 +666,18 @@ pub const ServeEngine = struct {
         self.mutex.lock();
         if (self.registry.get(id)) |chan| chan.mtp = result;
         self.mutex.unlock();
+    }
+
+    /// Why the model reads no pictures, or null if it does.
+    pub fn picturesUnavailableReason(self: *const ServeEngine) ?[]const u8 {
+        if (comptime is_rocm) if (self.glimmer()) |g| return g.picturesUnavailableReason();
+        return request_pictures.unsupported;
+    }
+
+    fn requestPictures(self: *ServeEngine, id: u64) []const request_pictures.Picture {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return if (self.registry.get(id)) |chan| chan.pictures else &.{};
     }
 
     fn requestCancelled(self: *ServeEngine, id: u64) bool {
@@ -1327,6 +1348,9 @@ pub const ServeEngine = struct {
         };
         fwd.watchPrompt(&watch);
         defer fwd.watchPrompt(null);
+        // They belong to the request, which may be over when this returns.
+        if (comptime is_rocm) if (self.glimmer()) |g| g.setSlotPictures(slot_id, self.requestPictures(req.id));
+        defer if (comptime is_rocm) if (self.glimmer()) |g| g.setSlotPictures(slot_id, &.{});
         // Before any of the prompt runs: without this memory no
         // fallback below could finish it either.
         fwd.holdPrompt(slot_id, req.prompt_tokens) catch |err| {

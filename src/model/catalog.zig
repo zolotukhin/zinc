@@ -76,13 +76,22 @@ pub const CatalogEntry = struct {
     /// A block drafter published as its own GGUF, installed beside the model as
     /// `dflash.gguf`. It drafts in place of the MTP block where it can.
     block_drafter: ?DownloadArtifact = null,
+    /// The model's picture encoder, published as its own GGUF and installed
+    /// beside it as `vision.gguf`. With it, requests can hold pictures.
+    vision: ?DownloadArtifact = null,
 
-    /// The files installed beside `model.gguf`.
-    pub fn companions(self: *const CatalogEntry) [2]?Companion {
+    /// The files installed beside `model.gguf`, in the order of `companion_file_names`.
+    pub fn companions(self: *const CatalogEntry) [companion_file_names.len]?Companion {
         return .{
             if (self.mtp_sidecar) |file| .{ .what = "MTP draft block", .file_name = mtp_sidecar_file_name, .artifact = file } else null,
             if (self.block_drafter) |file| .{ .what = "Block drafter", .file_name = block_drafter_file_name, .artifact = file } else null,
+            if (self.vision) |file| .{ .what = "Picture encoder", .file_name = vision_file_name, .artifact = file } else null,
         };
+    }
+
+    pub fn hasCompanions(self: *const CatalogEntry) bool {
+        for (self.companions()) |companion| if (companion != null) return true;
+        return false;
     }
 };
 
@@ -98,6 +107,10 @@ const inkling_rocm_context: u32 = 262144;
 pub const mtp_sidecar_file_name = "mtp.gguf";
 /// File name of a block drafter for the model beside it (qwen4_dflash.zig).
 pub const block_drafter_file_name = "dflash.gguf";
+/// File name of the picture encoder for the model beside it (glimmer_vision.zig).
+pub const vision_file_name = "vision.gguf";
+/// None of them can be loaded as a model.
+pub const companion_file_names = [_][]const u8{ mtp_sidecar_file_name, block_drafter_file_name, vision_file_name };
 
 /// VRAM-fit assessment for a catalog entry against a specific GPU budget.
 pub const FitState = enum {
@@ -210,6 +223,12 @@ pub const entries = [_]CatalogEntry{
             .url = "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf?download=true",
             .sha256 = "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
             .size_bytes = 1_883_980_192,
+        },
+        // The picture encoder that goes with this file's weights.
+        .vision = .{
+            .url = "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf?download=true",
+            .sha256 = "7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827",
+            .size_bytes = 1_664_293_760,
         },
     },
     .{
@@ -1013,7 +1032,8 @@ test "Qwen4 35B-A3B is a ROCm-qualified split download with an MTP sidecar and a
     const companions = entry.companions();
     try std.testing.expectEqualStrings(mtp_sidecar_file_name, companions[0].?.file_name);
     try std.testing.expectEqualStrings(block_drafter_file_name, companions[1].?.file_name);
-    for (companions) |companion| try std.testing.expectEqual(@as(usize, 64), companion.?.artifact.sha256.len);
+    try std.testing.expect(companions[2] == null);
+    for (companions[0..2]) |companion| try std.testing.expectEqual(@as(usize, 64), companion.?.artifact.sha256.len);
     // Installed as <id>/model.gguf; a by-path file with the upstream merged name also matches.
     try std.testing.expectEqualStrings(entry.id, findForLoadedModel(null, "/cache/models/qwen4-35b-a3b-q4k-m/model.gguf", "").?.id);
     try std.testing.expectEqualStrings(entry.id, findForLoadedModel(null, "/models/Qwen4-35B-A3B-Q4_K_M.gguf", "").?.id);

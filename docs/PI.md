@@ -47,7 +47,8 @@ discovered context. Interactive sessions use that profile. A one-shot task
 uses a temporary session.
 
 `check` compares the model ID and context against the live server and checks
-that Pi registers the model. If you change the server's model or context, run
+that Pi registers the model. Where the model [reads pictures](API.md#pictures), the
+profile lets Pi send them. If you change the server's model or context, run
 `setup --force` for the project and check it again. Use `--output` during
 setup to override Pi's default budget of up to 4,096 tokens per reply.
 

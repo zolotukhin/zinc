@@ -12,12 +12,6 @@ pub const Capability = struct {
     unavailable_reason: []const u8 = "MTP is unavailable in this runtime.",
 };
 
-pub const SubmitOptions = struct {
-    enable_mtp: ?bool = null,
-    /// Sampling settings; null, or a model that cannot sample, decodes greedily.
-    sampling: ?Sampling = null,
-};
-
 /// A request's sampling settings (see compute/candidate_sampler.zig).
 pub const Sampling = struct {
     temperature: f32,

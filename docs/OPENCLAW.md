@@ -46,7 +46,8 @@ node setup-openclaw.mjs setup --project ../my-project
 node setup-openclaw.mjs check --project ../my-project
 ```
 
-Setup discovers the loaded model ID and live context. It writes only the
+Setup discovers the loaded model ID, its live context and whether it
+[reads pictures](API.md#pictures). It writes only the
 project's `openclaw.zinc.json`, leaving global OpenClaw settings alone. Review
 that file. If it already differs, rerun setup with `--force` to replace it.
 Use `--model <exact-discovery-id>` if discovery has more than one candidate.

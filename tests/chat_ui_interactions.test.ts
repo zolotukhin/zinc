@@ -16,6 +16,7 @@ class Element {
   scrollHeight = 100;
   clientHeight = 100;
   style: Record<string, string> = {};
+  dataset: Record<string, string> = {};
   parentNode: Element | null = null;
   children: Element[] = [];
   listeners = new Map<string, Array<(event: any) => void>>();
@@ -141,7 +142,7 @@ function harness(
     'cancelAnimationFrame',
     'fetch',
     `${source}
-    return {md, send, clearConversation, stopGeneration, setGenerating, updateComposerState, updateMtpUi, mtpEnabledForRequest, updateLiveAssistant, completeAssistantHtml, assistantHtmlFromRaw, restoreChatState, updateStreamMarkdown, markdownCommitBoundary, scheduleRender, flushPendingRender, scheduleChatStateSave, saveChatState, autoScroll,
+    return {md, send, clearConversation, stopGeneration, setGenerating, updateComposerState, updateMtpUi, mtpEnabledForRequest, updateLiveAssistant, completeAssistantHtml, assistantHtmlFromRaw, restoreChatState, updateStreamMarkdown, markdownCommitBoundary, scheduleRender, flushPendingRender, scheduleChatStateSave, saveChatState, autoScroll, setModelCapabilities, addPictures,
       setResetSupport(value){supportsChatSessionReset=value}, replaceSend(fn){send=fn}, replaceStop(fn){stopGeneration=fn}, setHistory(value){H=value}, setModels(value){models=value}, generating(){return isGenerating}, history(){return H}};`,
   );
   const api = factory(
@@ -858,4 +859,76 @@ test('restoring chat history without a usage report shows the context limit', ()
   expect(getElement('context-usage').textContent).toBe(
     'Context limit ' + (4096).toLocaleString() + ' tokens',
   );
+});
+
+test('pictures go with every request of their chat, to models that read them, and stay out of localStorage', async () => {
+  const scope = globalThis as any;
+  const before = { Image: scope.Image, FileReader: scope.FileReader };
+  scope.Image = class {
+    naturalWidth = 64;
+    naturalHeight = 48;
+    async decode() {}
+  };
+  scope.FileReader = class {
+    result = '';
+    onload = () => {};
+    readAsDataURL(file: File) {
+      this.result = `data:${file.type};base64,${file.name}`;
+      queueMicrotask(() => this.onload());
+    }
+  };
+  try {
+    const sent: any[] = [];
+    const { api, getElement, storage } = harness(async (_url, options) => {
+      sent.push(JSON.parse(options.body).messages);
+      throw new Error('offline');
+    });
+    const files = [
+      new File(['x'], 'one', { type: 'image/png' }),
+      new File(['x'], 'notes', { type: 'text/plain' }),
+      new File(['x'], 'two', { type: 'image/jpeg' }),
+    ];
+    const picture = (url: string) => ({ type: 'image_url', image_url: { url } });
+    api.setModels([{ id: 'model', active: true }]);
+
+    api.setModelCapabilities({ capabilities: {} });
+    await api.addPictures(files);
+    expect(getElement('attach').hidden).toBe(true);
+    expect(getElement('attached').children).toHaveLength(0);
+
+    api.setModelCapabilities({ capabilities: { image_input: true } });
+    await api.addPictures(files);
+    expect(getElement('attach').hidden).toBe(false);
+    expect(getElement('attached').children).toHaveLength(2);
+    expect(getElement('b').disabled).toBe(false);
+
+    getElement('i').value = 'What are these?';
+    await api.send();
+    expect(getElement('attached').hidden).toBe(true);
+    expect(sent[0]).toEqual([
+      {
+        role: 'user',
+        content: [
+          picture('data:image/png;base64,one'),
+          picture('data:image/jpeg;base64,two'),
+          { type: 'text', text: 'What are these?' },
+        ],
+      },
+    ]);
+    expect(JSON.stringify([...storage.values()])).not.toContain('base64');
+    expect(JSON.parse(storage.get('zinc.chat.state.v3')!).messages[0].pictures).toHaveLength(2);
+
+    getElement('i').value = 'And now?';
+    await api.send();
+    expect(sent[1][0]).toEqual(sent[0][0]);
+    expect(sent[1].at(-1)).toEqual({ role: 'user', content: 'And now?' });
+
+    // Another model would refuse the request because of them.
+    api.setModelCapabilities({ capabilities: { image_input: false } });
+    getElement('i').value = 'Still there?';
+    await api.send();
+    expect(sent[2][0].content.map((part: any) => part.type)).toEqual(['text', 'text', 'text']);
+  } finally {
+    Object.assign(scope, before);
+  }
 });

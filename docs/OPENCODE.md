@@ -51,6 +51,9 @@ discovery ID. Missing or ambiguous metadata and context below 8,192 tokens fail
 setup. Numeric `--context <tokens>` allows offline setup when you already know
 the server's capacity.
 
+For a model that [reads pictures](API.md#pictures), add `--pictures`. OpenCode sends
+none otherwise.
+
 Setup writes `opencode.zinc.json` and a versioned context hook in `.zinc/`.
 It preserves your existing OpenCode configuration and authentication. Use
 `--dry-run` to preview without writes; use `--force` to regenerate the dedicated

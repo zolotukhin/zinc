@@ -43,7 +43,13 @@ async function withEndpoint(
   check: (fixture: {
     project: string;
     base: string;
-    api: { model: string | null; context: number; listedContext: number; streaming: boolean };
+    api: {
+      model: string | null;
+      context: number;
+      listedContext: number;
+      streaming: boolean;
+      pictures?: boolean;
+    };
     cli: (...args: string[]) => Promise<{ exit: number; stdout: string; stderr: string }>;
     profile: () => Promise<string>;
     rounds: () => number;
@@ -53,7 +59,13 @@ async function withEndpoint(
   const root = await mkdtemp(path.join(tmpdir(), 'zinc-pi-test-'));
   const project = path.join(root, 'test project ✓');
   const state = path.join(root, 'state');
-  const api = { model: id as string | null, context: 16384, listedContext: 16384, streaming: true };
+  const api = {
+    model: id as string | null,
+    context: 16384,
+    listedContext: 16384,
+    streaming: true,
+    pictures: undefined as boolean | undefined,
+  };
   const receipt = randomUUID();
   const errors: string[] = [];
   let rounds = 0;
@@ -69,7 +81,11 @@ async function withEndpoint(
             status: 'ok',
             active_model: api.model,
             context_length: api.context,
-            capabilities: { chat_completions: true, chat_streaming: api.streaming },
+            capabilities: {
+              chat_completions: true,
+              chat_streaming: api.streaming,
+              image_input: api.pictures,
+            },
           });
         }
         if (pathname === '/gateway/v1/models') {
@@ -191,6 +207,7 @@ test('Pi setup uses the live context and preserves other settings when refreshed
     expect(source).not.toContain(token);
     expect(models.providers.zinc.models[0]).toMatchObject({
       id,
+      input: ['text'],
       contextWindow: 16384,
       maxTokens: 4096,
     });
@@ -205,6 +222,7 @@ test('Pi setup uses the live context and preserves other settings when refreshed
     await writeFile(modelPath, JSON.stringify(models));
     await writeFile(settingsPath, JSON.stringify({ ...settings, quietStartup: true }));
     api.context = api.listedContext = 8192;
+    api.pictures = true;
     const stale = await cli('check', '--pi-bin', 'unused');
     expect(stale.exit).toBe(1);
     expect(stale.stderr).toContain('model or context changed');
@@ -213,6 +231,7 @@ test('Pi setup uses the live context and preserves other settings when refreshed
     const refreshed = JSON.parse(await readFile(modelPath, 'utf8'));
     expect(refreshed.providers.other).toEqual(models.providers.other);
     expect(refreshed.providers.zinc.models[0]).toMatchObject({
+      input: ['text', 'image'],
       contextWindow: 8192,
       maxTokens: 1024,
     });

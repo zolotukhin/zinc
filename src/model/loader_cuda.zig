@@ -79,6 +79,8 @@ pub const Model = struct {
     expert_pool: ?ExpertPool = null,
     /// Qwen4's block drafter: the GGUF that ForwardCuda loads it from.
     drafter_path: ?[]const u8 = null,
+    /// The picture encoder's file that goes with the model, if one is installed.
+    vision_path: ?[]const u8 = null,
 
     const Sidecar = struct {
         /// Owns the names of `tensors`, which are keys of `tensor_map`.
@@ -279,8 +281,8 @@ pub const Model = struct {
         // does not fit this model, MTP stays off.
         // ZINC_DFLASH and `dflash.gguf` do the same for a block drafter.
         var sidecar_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        // ZINC_DFLASH and `dflash.gguf` do the same for a block drafter.
         if (drafterPath(path, config, placement, expert_pool != null, &sidecar_buf)) |drafter| model.drafter_path = try allocator.dupe(u8, drafter);
+        if (visionPath(path, config, &sidecar_buf)) |encoder| model.vision_path = try allocator.dupe(u8, encoder);
         if (sidecarPath(path, placement, expert_pool != null, &sidecar_buf)) |side| model.attachNextnSidecar(side) catch |err| {
             log.warn("Not attaching the NextN block from {s}: {s}", .{ side, @errorName(err) });
         };
@@ -480,6 +482,8 @@ pub const Model = struct {
     pub fn deinit(self: *Model) void {
         if (self.drafter_path) |p| self.allocator.free(p);
         self.drafter_path = null;
+        if (self.vision_path) |p| self.allocator.free(p);
+        self.vision_path = null;
         if (self.fitq) |*f| {
             f.deinit();
             self.fitq = null;
@@ -1287,8 +1291,16 @@ fn sidecarPath(path: []const u8, placement: RocmWeightPlacement, pooled: bool, b
     return companionPath(path, configured, catalog.mtp_sidecar_file_name, buf);
 }
 
+/// The picture encoder for the model at `path`, or null for none. Only the
+/// packed Glimmer engine reads pictures.
+pub fn visionPath(path: []const u8, config: ModelConfig, buf: []u8) ?[]const u8 {
+    if (!is_rocm or !packsGlimmer(config)) return null;
+    return companionPath(path, host_io.getenv("ZINC_VISION_FILE"), catalog.vision_file_name, buf);
+}
+
 /// A file that goes with the model at `model_path`: the operator's choice (the
-/// NextN block's `ZINC_MTP_SIDECAR`, the block drafter's `ZINC_DFLASH`), else
+/// NextN block's `ZINC_MTP_SIDECAR`, the block drafter's `ZINC_DFLASH`, the
+/// picture encoder's `ZINC_VISION_FILE`), else
 /// `installed` beside a managed `model.gguf`, if it is there. `off`, `0` or an
 /// empty value means none.
 fn companionPath(model_path: []const u8, configured: ?[]const u8, installed: []const u8, buf: []u8) ?[]const u8 {

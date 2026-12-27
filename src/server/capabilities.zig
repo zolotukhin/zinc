@@ -18,6 +18,8 @@ pub const Capabilities = struct {
     sampling: bool,
     tool_calls: enum { model_dependent } = .model_dependent,
     chat_session_reuse: bool,
+    /// Whether messages may hold pictures.
+    image_input: bool = false,
 };
 
 pub const Info = struct {

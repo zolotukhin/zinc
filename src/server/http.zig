@@ -8,10 +8,10 @@ const host_io = @import("host_io");
 const log = std.log.scoped(.http);
 
 /// Hard ceiling on a request body once it no longer fits the inline header
-/// buffer. Generous for large multi-turn chat histories and long prompts on
-/// the biggest supported context lengths, while still bounding worst-case
-/// per-connection memory against a hostile Content-Length.
-const max_overflow_body_bytes = 16 * 1024 * 1024;
+/// buffer. Generous for large multi-turn chat histories, long prompts on
+/// the biggest supported context lengths and a few photos, while still bounding
+/// worst-case per-connection memory against a hostile Content-Length.
+const max_overflow_body_bytes = 64 * 1024 * 1024;
 
 /// Active client connection with request/response capabilities.
 /// Wraps a TCP stream and provides helpers for reading HTTP requests

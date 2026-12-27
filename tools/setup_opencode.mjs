@@ -289,6 +289,10 @@ export function parseArgs(argv = process.argv.slice(2)) {
       opts.auto = true;
       continue;
     }
+    if (arg === '--pictures') {
+      opts.pictures = true;
+      continue;
+    }
     const key = {
       '--project': 'project',
       '--model': 'model',
@@ -318,7 +322,7 @@ export function parseArgs(argv = process.argv.slice(2)) {
 }
 
 export function buildConfig(opts = {}) {
-  const { model = 'qwen38-27b-q4k-m', context = 16384, steps = 24 } = opts;
+  const { model = 'qwen38-27b-q4k-m', context = 16384, steps = 24, pictures = false } = opts;
   const output = opts.output ?? Math.min(4096, Math.floor(context / 4));
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_.:-]*$/.test(model))
     throw new Error('Use a model ID, not a file path or URL');
@@ -360,7 +364,18 @@ export function buildConfig(opts = {}) {
           // the agent options below. Require the same coding settings in both.
           body: { temperature: 0, top_p: 1, enable_thinking: false },
         },
-        models: { [model]: { name: model, tool_call: true, limit: { context, output } } },
+        models: {
+          [model]: {
+            name: model,
+            tool_call: true,
+            limit: { context, output },
+            // OpenCode sends pictures only to a model that is said to read them.
+            ...(pictures && {
+              attachment: true,
+              modalities: { input: ['text', 'image'], output: ['text'] },
+            }),
+          },
+        },
       },
     },
     agent: {
@@ -994,6 +1009,7 @@ async function main() {
                     auto queries the running server's /v1/models once (setup only)
   --output N        Output budget per turn (default: min(4096, context / 4))
   --steps N         Maximum agent steps (default: 24)
+  --pictures        The model reads pictures: let OpenCode send them (setup only)
   --timeout-ms N    Task timeout (default: 900000; timeout exits 124)
   --round-timeout-ms N  Editing round timeout with --verify (default: 300000)
   --session ID      Continue the session ID from a previous JSON event
@@ -1030,6 +1046,8 @@ Interactive: OPENCODE_CONFIG=./opencode.zinc.json opencode
     throw new Error('--dry-run is only available for setup');
   if (opts.context === 'auto' && opts.command !== 'setup')
     throw new Error('--context auto is setup-only; run setup first, then check or run');
+  if (opts.pictures && opts.command !== 'setup')
+    throw new Error('--pictures is setup-only; run setup with it, then check or run');
   if (opts.command === 'run') requireTask(opts);
   if (opts.command === 'setup') {
     const config =
@@ -1063,7 +1081,7 @@ if (import.meta.main)
   main().catch((error) => {
     // Do not print fetch/child errors that could include a private URL or token.
     const known =
-      /^(Bun 1\.4\.4|Unknown option:|Missing value for|Use a model ID|Context must|Output must|Steps must|Timeout must|Round timeout |Verification |Attempts |ZINC_API_BASE_URL|ZINC .*check|ZINC returned|ZINC context hook|ZINC model discovery|Pass a task|--dry-run is only available for setup|--context auto is setup-only)/.test(
+      /^(Bun 1\.4\.4|Unknown option:|Missing value for|Use a model ID|Context must|Output must|Steps must|Timeout must|Round timeout |Verification |Attempts |ZINC_API_BASE_URL|ZINC .*check|ZINC returned|ZINC context hook|ZINC model discovery|Pass a task|--dry-run is only available for setup|--context auto is setup-only|--pictures is setup-only)/.test(
         error.message,
       );
     console.error(
