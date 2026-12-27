@@ -19,6 +19,9 @@ pub const glimmer = joined(&files.glimmer);
 /// Its picture encoder's.
 pub const vision = joined(&files.vision);
 
+/// Qwen4's picture encoder's.
+pub const qwen4_vision = joined(&files.qwen4_vision);
+
 fn joined(comptime names: []const []const u8) [:0]const u8 {
     comptime {
         var text: [:0]const u8 = "";
@@ -30,7 +33,12 @@ fn joined(comptime names: []const []const u8) [:0]const u8 {
 /// The GPU architectures whose kernels this build carries, every module's for
 /// each, as tools/rocm_kernels.c compiled them.
 const built_in = if (@hasDecl(options, "rocm_kernels")) options.rocm_kernels else [0][]const u8{};
-const modules = .{ .{ "rocm-kernels-", source }, .{ "rocm-kernels-glimmer-", glimmer }, .{ "rocm-kernels-vision-", vision } };
+const modules = .{
+    .{ "rocm-kernels-", source },
+    .{ "rocm-kernels-glimmer-", glimmer },
+    .{ "rocm-kernels-vision-", vision },
+    .{ "rocm-kernels-qwen4-vision-", qwen4_vision },
+};
 
 /// Let pipelines load the kernels this build carries instead of compiling them
 /// at the first start. Call it once, before the first pipeline.

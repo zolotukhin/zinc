@@ -344,7 +344,7 @@ def rocm_kernel_reference(tree, reference, checkout, device, work, env):
     binary = (tree / "bin/zinc").read_bytes()
     require(kernels.read_bytes() in binary, "packaged ROCm kernel source differs from the validation checkout")
     # A first start loads these; without them it compiles for a minute or more.
-    for sources in ("shared", "glimmer", "vision"):
+    for sources in ("shared", "glimmer", "vision", "qwen4_vision"):
         require(compiled_rocm_kernels(binary, sources) == ["gfx1200", "gfx1201"],
                 "the archive does not carry this source's compiled kernels for gfx1200 and gfx1201: " + sources)
     rocm = Path("/opt/rocm")

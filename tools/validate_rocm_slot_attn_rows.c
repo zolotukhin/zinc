@@ -57,7 +57,7 @@
 #include <string.h>
 #include <time.h>
 
-typedef struct { unsigned dim, base, T, g0, kpool, rope_half; float eps; unsigned ring; } KeyPush;
+typedef struct { unsigned dim, base, T, g0, kpool, rope_half; float eps; unsigned ring, shift; } KeyPush;
 typedef struct { unsigned dim, base, rope_half; float eps; } QPush;
 typedef struct { unsigned t0, base, heads, stride, kpool, n_top; float scale; } ScorePush;
 typedef struct { unsigned t0, base, kpool, n_top, stride, words, with_list, list_stride; } SelectPush;
@@ -66,7 +66,7 @@ typedef struct {
     unsigned row_block_keys, row_max_splits, row0, list_stride;
 } SplitPush;
 enum { ROWS_MAX = 8 };
-typedef struct { unsigned n, row[ROWS_MAX], slot[ROWS_MAX], pos[ROWS_MAX]; } Rows;
+typedef struct { unsigned n, row[ROWS_MAX], slot[ROWS_MAX], pos[ROWS_MAX], shift[ROWS_MAX]; } Rows;
 typedef struct { KeyPush key; QPush q; ScorePush score; SelectPush sel; unsigned raw_stride, pooled_stride; Rows t; } QsaRowsPush;
 typedef struct { SplitPush a; unsigned kv_stride; Rows t; } SplitRowsPush;
 typedef struct { unsigned head_dim, n_heads, n_kv_heads, seq_len, attn_scale_bits, sink_offset; } AttnPush;
@@ -258,7 +258,7 @@ static CudaBuf *view(CudaBuf *base, size_t off, size_t bytes) {
 static void free_views(void) { while (g_nviews) cuda_free_buffer(g_views[--g_nviews]); }
 
 // ring: raw key rows (Qsa.ring); these contexts keep every position's row.
-static KeyPush key_push(unsigned pos) { KeyPush p = {DIM, pos, 1, pos / KPOOL, KPOOL, ROPE_HALF, EPS, 0xFFFFFFFFu}; return p; }
+static KeyPush key_push(unsigned pos) { KeyPush p = {DIM, pos, 1, pos / KPOOL, KPOOL, ROPE_HALF, EPS, 0xFFFFFFFFu, 0}; return p; }
 static QPush q_push(unsigned pos) { QPush p = {DIM, pos, ROPE_HALF, EPS}; return p; }
 static ScorePush score_push(const Cfg *c, unsigned pos) {
     ScorePush p = {0, pos, c->heads, max_blocks(c), KPOOL, c->n_top, 1.0f / sqrtf((float)DIM)};
@@ -292,7 +292,8 @@ static void record_one(CudaCmd *cmd, Side *sd, Dev *d, const Cfg *c, const Rows 
         CudaBuf *qa = view(d->b[B_QA], (size_t)r * NH * HD * 4, (size_t)NH * HD * 4);
         CudaBuf *out = view(d->b[B_OUT], (size_t)r * NH * HD * 4, (size_t)NH * HD * 4);
         CudaBuf *k = view(d->b[B_K], sl * kv, kv), *v = view(d->b[B_V], sl * kv, kv);
-        const KeyPush kp = key_push(pos);
+        KeyPush kp = key_push(pos);
+        kp.shift = t->shift[i];
         const uint32_t b_dim[3] = {DIM, 1, 1}, b256[3] = {256, 1, 1}, one[3] = {1, 1, 1};
         CudaBuf *a0[] = {kidx, raw};
         cuda_dispatch(cmd, sd->store, one, b_dim, a0, 2, &kp, sizeof kp, 0);
@@ -300,7 +301,7 @@ static void record_one(CudaCmd *cmd, Side *sd, Dev *d, const Cfg *c, const Rows 
             CudaBuf *a1[] = {raw, pooled, d->b[B_KW], d->b[B_FREQ]};
             cuda_dispatch(cmd, sd->pool, one, b_dim, a1, 4, &kp, sizeof kp, 0);
         }
-        const QPush qp = q_push(pos);
+        const QPush qp = q_push(pos + t->shift[i]);
         const uint32_t gq[3] = {c->heads, 1, 1};
         CudaBuf *a2[] = {qidx, d->b[B_QW], d->b[B_FREQ]};
         cuda_dispatch(cmd, sd->q, gq, b_dim, a2, 3, &qp, sizeof qp, 0);
@@ -420,6 +421,28 @@ static void check(Side *ref, Side *cur, const Cfg *c, const Rows *t, const char 
     }
     free(list); free(out);
     release(&d0); release(&d1); release(&d2);
+    // Behind pictures, a row turns by another position than its place.
+    Rows s = *t;
+    for (unsigned i = 0; i < s.n; i++) s.shift[i] = 0u - rnd() % (s.pos[i] + 1);
+    d1 = upload(cur, &h);
+    d2 = upload(cur, &h);
+    cmd = cuda_begin_command(cur->ctx);
+    record_one(cmd, cur, &d1, c, &s);
+    record_rows(cmd, cur, &d2, c, &s);
+    cuda_commit_and_wait(cmd);
+    free_views();
+    if (*cuda_last_error()) fail("shifted launch");
+    for (unsigned w = 0; w < sizeof g_written / sizeof g_written[0]; w++) {
+        const int i = g_written[w];
+        void *a = host(h.bytes[i]), *b = host(h.bytes[i]);
+        cuda_download(cur->ctx, d1.b[i], a, h.bytes[i]);
+        cuda_download(cur->ctx, d2.b[i], b, h.bytes[i]);
+        char what[96];
+        snprintf(what, sizeof what, "%s (rows kernels with shifts)", g_names[i]);
+        compare(what, a, b, h.bytes[i], label);
+        free(a); free(b);
+    }
+    release(&d1); release(&d2);
     free_host(&h);
     g_cases++;
 }

@@ -23,6 +23,8 @@ const qwen4 = @import("../model/qwen4.zig");
 const host_parallel = @import("host_parallel.zig");
 const kv_storage = @import("kv_storage.zig");
 const paged_rows = @import("paged_rows.zig");
+const pictures = @import("prompt_pictures.zig");
+const Turn = @import("qwen4_pictures.zig").Turn;
 const host_io = @import("host_io");
 const build_options = @import("build_options");
 const is_rocm = std.mem.eql(u8, build_options.backend, "rocm");
@@ -94,7 +96,7 @@ const mixer_parts: u32 = 4;
 /// Words of qwen4_hc_mixer's sync buffer: a ticket counter, a give-up flag and,
 /// from word 32, a counter for each group of a chunk.
 const mixer_sync_words: u32 = 32 + mixer_launch_max / mixer_group;
-const QsaKeyPush = extern struct { dim: u32, base: u32, T: u32, g0: u32, kpool: u32, rope_half: u32, eps: f32, ring: u32 };
+const QsaKeyPush = extern struct { dim: u32, base: u32, T: u32, g0: u32, kpool: u32, rope_half: u32, eps: f32, ring: u32, shift: u32 = 0 };
 const QsaQPush = extern struct { dim: u32, base: u32, rope_half: u32, eps: f32 };
 /// Byte-match kernels.cu's QsaQStorePush, DmmvPush and DmmvBf16PairPush.
 const QsaQStorePush = extern struct { q: QsaQPush, key: QsaKeyPush, heads: u32 };
@@ -108,7 +110,7 @@ const QsaTopPush = extern struct { t0: u32, rows: u32, base: u32, heads: u32, kp
 const QsaTileListPush = extern struct { T: u32, base: u32, kpool: u32, n_top: u32, words: u32, stride: u32, use_mask: u32 };
 const QsaAttnPush = extern struct { T: u32, base: u32, heads: u32, kv_heads: u32, stride: u32, scale: u32, sink: u32 };
 const QsaAttnFusedPush = extern struct { a: QsaAttnPush, eps: f32 };
-const AttnFrontKvPush = extern struct { eps: f32, position: u32 };
+const AttnFrontKvPush = extern struct { eps: f32, position: u32, shift: u32 = 0 };
 const QsaStagePush = extern struct { blocks: u32, kv_heads: u32 };
 const QsaFarPush = extern struct { stride: u32, first: u32, words: u32, cap: u32 };
 const QsaSelectPush = extern struct { t0: u32, base: u32, kpool: u32, n_top: u32, stride: u32, words: u32, with_list: u32, list_stride: u32 };
@@ -136,18 +138,21 @@ const qsa_cand_word_bits: u32 = 4;
 const qsa_cand_layers: u32 = 64;
 
 /// The rows of a Qwen4 multi-slot decode pass that one launch takes (kernels.cu's
-/// ZincSlotRows): entry i is pass row `row[i]`, of slot `slot[i]`, at `pos[i]`.
+/// ZincSlotRows): entry i is pass row `row[i]`, of slot `slot[i]`, at `pos[i]`,
+/// whose rotary position is `shift[i]` ahead (Turn.shift).
 pub const SlotRows = extern struct {
     n: u32 = 0,
     row: [slot_rows_max]u32 = @splat(0),
     slot: [slot_rows_max]u32 = @splat(0),
     pos: [slot_rows_max]u32 = @splat(0),
+    shift: [slot_rows_max]u32 = @splat(0),
 
-    pub fn add(self: *SlotRows, row: u32, slot: u32, pos: u32) void {
+    pub fn add(self: *SlotRows, row: u32, slot: u32, pos: u32, shift: u32) void {
         std.debug.assert(self.n < slot_rows_max);
         self.row[self.n] = row;
         self.slot[self.n] = slot;
         self.pos[self.n] = pos;
+        self.shift[self.n] = shift;
         self.n += 1;
     }
 };
@@ -405,6 +410,12 @@ const Pipes = struct {
     /// (sparseAttentionFused).
     qsa_attention_fused: CudaPipeline,
     attn_front_kv_q8: CudaPipeline,
+    /// rope_batched, qsa_q, qsa_pool and attn_front_kv_q8 for prompt chunks with
+    /// pictures (Rope.table).
+    rope_pictures: CudaPipeline,
+    qsa_q_pictures: CudaPipeline,
+    qsa_pool_pictures: CudaPipeline,
+    attn_front_kv_q8_pictures: CudaPipeline,
     /// Staging of the blocks in system memory, and qsa_attention_fused reading
     /// them from there (stageBlocks).
     qsa_far_mark: CudaPipeline,
@@ -602,10 +613,17 @@ const Ple = struct {
     conv_w: *const LoadedTensor,
     /// Token of each position seen so far; the hash reads the predecessors.
     tokens: []u32,
+    /// The model's own token for a picture, which each of its tokens is here.
+    picture: u32 = 0,
     conv_state: CudaBuffer,
     conv_state_len: u32,
     /// Background thread mapping the table's pages; null when not running.
     prefault: ?*Prefault = null,
+
+    /// Take `ids` as the tokens of the positions from `pos` on.
+    pub fn record(self: *const Ple, ids: []const u32, pos: usize) void {
+        for (self.tokens[pos..][0..ids.len], ids) |*to, id| to.* = if (pictures.isPicture(id)) self.picture else id;
+    }
 };
 
 /// Maps every page of the PLE table into the process in a background thread
@@ -728,6 +746,11 @@ pub const Scratch = struct {
         self.ple_host = &.{};
     }
 };
+
+/// A kernel that only the ROCm module has, for a path that only it takes.
+fn rocmPipe(guard: anytype, src: [*:0]const u8, name: [*:0]const u8) !CudaPipeline {
+    return if (comptime is_rocm) guard.createPipeline(src, name) else .{ .handle = null, .max_threads = 0, .shared_mem = 0 };
+}
 
 /// The kernels `role` of qwen4_rows.cu and qwen4_wide_rows.cu; only the ROCm
 /// module has those files.
@@ -928,6 +951,10 @@ pub const State = struct {
             .qsa_attention_skip = try guard.createPipeline(src, if (!qsa_direct) "qwen4_qsa_attention_skip" else if (kv_q8) "qwen4_qsa_attention_q8kv_skip" else "qwen4_qsa_attention_f32kv_skip"),
             .qsa_attention_fused = try guard.createPipeline(src, "qwen4_qsa_attention_fused_q8kv"),
             .attn_front_kv_q8 = try guard.createPipeline(src, "qwen4_attn_front_kv_q8"),
+            .rope_pictures = try rocmPipe(guard, src, "rope_batched_pictures"),
+            .qsa_q_pictures = try rocmPipe(guard, src, "qwen4_qsa_q_pictures"),
+            .qsa_pool_pictures = try rocmPipe(guard, src, "qwen4_qsa_pool_pictures"),
+            .attn_front_kv_q8_pictures = try rocmPipe(guard, src, "qwen4_attn_front_kv_q8_pictures"),
             .qsa_far_mark = try guard.createPipeline(src, "qwen4_qsa_far_mark"),
             .qsa_far_slots = try guard.createPipeline(src, "qwen4_qsa_far_slots"),
             .qsa_far_copy = try guard.createPipeline(src, "qwen4_qsa_far_copy"),
@@ -1281,8 +1308,8 @@ pub const State = struct {
             ql.k_proj.info.type_ == .bf16 and ql.q_proj.info.type_ == .bf16;
     }
 
-    pub fn qsaDispatch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, T: u32, base: u32, inv_freq: *const CudaBuffer, rope_dim: u32, keys_only: bool) bool {
-        return self.qsaRecord(fwd, cmd, L, x, T, base, inv_freq, rope_dim, keys_only, null);
+    pub fn qsaDispatch(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, T: u32, base: u32, rope: Rope, keys_only: bool) bool {
+        return self.qsaRecord(fwd, cmd, L, x, T, base, rope, keys_only, null);
     }
 
     /// qsaDispatch for a decode token or a short verify, recorded before the
@@ -1296,9 +1323,11 @@ pub const State = struct {
     /// launches, but for `qsa.mask`, which these do not write: at so few rows
     /// attention reads the key lists only.
     /// @returns What qsaDispatch would, or null, recording nothing, for a
-    /// token count, position or shapes these kernels do not take.
-    pub fn qsaDispatchEarly(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, T: u32, base: u32, inv_freq: *const CudaBuffer, rope_dim: u32, keys_only: bool) ?bool {
+    /// token count, position or shapes these kernels do not take, and for
+    /// pictures.
+    pub fn qsaDispatchEarly(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, T: u32, base: u32, rope: Rope, keys_only: bool) ?bool {
         if (comptime !is_rocm) return null;
+        if (rope.turn.table != null) return null;
         const qsa = if (self.qsa) |*q| q else return null;
         const ql = if (qsa.layers[L]) |*l| l else return null;
         if (!fwd.earlyIndexer(T) or T > qsa_early_rows or T > qsa.cap or T > qsa.score_rows or qsa.cand.handle == null or L >= qsa_cand_layers) return null;
@@ -1322,12 +1351,12 @@ pub const State = struct {
 
         const g0 = base / qsa.kpool;
         const np = QsaEarlyNormPush{
-            .key = .{ .dim = qsa.dim, .base = base, .T = T, .g0 = g0, .kpool = qsa.kpool, .rope_half = @min(rope_dim, qsa.dim) / 2, .eps = self.eps, .ring = qsa.ring },
+            .key = .{ .dim = qsa.dim, .base = base, .T = T, .g0 = g0, .kpool = qsa.kpool, .rope_half = @min(rope.dim, qsa.dim) / 2, .eps = self.eps, .ring = qsa.ring, .shift = rope.turn.shift },
             .heads = heads,
             .target = fwd.chainTarget(proj_blocks),
         };
         const norm_blocks = (heads + 1) * T + (base + T) / qsa.kpool - g0;
-        cmd.dispatchUnordered(&self.pipes.qsa_early_norm, .{ norm_blocks, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ &qsa.q, &ql.q_norm.gpu_buffer, inv_freq, &qsa.k, &ql.raw, &ql.pooled, &ql.k_norm.gpu_buffer, chain }, &np, @sizeOf(QsaEarlyNormPush), 0);
+        cmd.dispatchUnordered(&self.pipes.qsa_early_norm, .{ norm_blocks, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ &qsa.q, &ql.q_norm.gpu_buffer, rope.inv_freq, &qsa.k, &ql.raw, &ql.pooled, &ql.k_norm.gpu_buffer, chain }, &np, @sizeOf(QsaEarlyNormPush), 0);
         const done = fwd.chainTarget(norm_blocks);
 
         if (selects) {
@@ -1361,9 +1390,9 @@ pub const State = struct {
     /// result; `deferred` says whether the selection was left (then the token's
     /// scores are written and qkvSelectDispatch must follow). A token that
     /// selects nothing, or splits its selection, gets everything here.
-    pub fn qsaDispatchScores(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, pos: u32, inv_freq: *const CudaBuffer, rope_dim: u32) struct { qsa: bool, deferred: bool } {
+    pub fn qsaDispatchScores(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, pos: u32, rope: Rope) struct { qsa: bool, deferred: bool } {
         var deferred = false;
-        const qsa = self.qsaRecord(fwd, cmd, L, x, 1, pos, inv_freq, rope_dim, false, &deferred);
+        const qsa = self.qsaRecord(fwd, cmd, L, x, 1, pos, rope, false, &deferred);
         return .{ .qsa = qsa, .deferred = deferred };
     }
 
@@ -1382,18 +1411,26 @@ pub const State = struct {
         return .{ .t0 = t0, .base = base, .kpool = qsa.kpool, .n_top = qsa.n_top, .stride = qsa.max_blocks, .words = qsa.words, .with_list = @intFromBool(T <= Qsa.list_rows), .list_stride = qsa.listStride() };
     }
 
+    /// Pool the `n` blocks that `kp`'s tokens complete.
+    fn poolDispatch(self: *const State, cmd: *command.CudaCommand, ql: *const QsaLayer, n: u32, rope: Rope, kp: *const QsaKeyPush) void {
+        const block = [3]u32{ kp.dim, 1, 1 };
+        if (rope.turn.table) |at| {
+            cmd.dispatch(&self.pipes.qsa_pool_pictures, .{ n, 1, 1 }, block, &.{ &ql.raw, &ql.pooled, &ql.k_norm.gpu_buffer, rope.inv_freq, at }, kp, @sizeOf(QsaKeyPush), 0);
+        } else cmd.dispatch(&self.pipes.qsa_pool, .{ n, 1, 1 }, block, &.{ &ql.raw, &ql.pooled, &ql.k_norm.gpu_buffer, rope.inv_freq }, kp, @sizeOf(QsaKeyPush), 0);
+    }
+
     /// qsaDispatch; with `deferred`, a single token whose selection takes one
     /// workgroup gets none (qkvSelectDispatch runs it), and `deferred` is set.
-    fn qsaRecord(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, T: u32, base: u32, inv_freq: *const CudaBuffer, rope_dim: u32, keys_only: bool, deferred: ?*bool) bool {
+    fn qsaRecord(self: *const State, fwd: anytype, cmd: *command.CudaCommand, L: u32, x: *const CudaBuffer, T: u32, base: u32, rope: Rope, keys_only: bool, deferred: ?*bool) bool {
         const qsa = if (self.qsa) |*q| q else return false;
         const ql = if (qsa.layers[L]) |*l| l else return false;
         std.debug.assert(T <= qsa.cap);
-        const rope_half = @min(rope_dim, qsa.dim) / 2;
-        const kp = QsaKeyPush{ .dim = qsa.dim, .base = base, .T = T, .g0 = base / qsa.kpool, .kpool = qsa.kpool, .rope_half = rope_half, .eps = self.eps, .ring = qsa.ring };
-        const qp = QsaQPush{ .dim = qsa.dim, .base = base, .rope_half = rope_half, .eps = self.eps };
+        const rope_half = @min(rope.dim, qsa.dim) / 2;
+        const kp = QsaKeyPush{ .dim = qsa.dim, .base = base, .T = T, .g0 = base / qsa.kpool, .kpool = qsa.kpool, .rope_half = rope_half, .eps = self.eps, .ring = qsa.ring, .shift = rope.turn.shift };
+        const qp = QsaQPush{ .dim = qsa.dim, .base = base +% rope.turn.shift, .rope_half = rope_half, .eps = self.eps };
         const completed = (base + T) / qsa.kpool - kp.g0;
         const first = qsa.firstSparse();
-        if (!keys_only and self.fusedPrologue(ql, T, base)) {
+        if (!keys_only and rope.turn.table == null and self.fusedPrologue(ql, T, base)) {
             // Decode past the budget: the K and Q projections in one launch
             // (each matrix's dmmv_bf16 rows, as projDispatch launches them
             // for one token), then the key's store beside the query heads'
@@ -1401,17 +1438,18 @@ pub const State = struct {
             const mp = Bf16PairPush{ .a = .{ .M = qsa.dim, .K = self.n }, .b = .{ .M = qsa.heads * qsa.dim, .K = self.n } };
             cmd.dispatch(&self.pipes.bf16_pair, .{ mp.a.M + mp.b.M, 1, 1 }, .{ 256, 1, 1 }, &.{ &ql.k_proj.gpu_buffer, &ql.q_proj.gpu_buffer, x, &qsa.k, &qsa.q }, &mp, @sizeOf(Bf16PairPush), 0);
             const qs = QsaQStorePush{ .q = qp, .key = kp, .heads = qsa.heads };
-            cmd.dispatch(&self.pipes.qsa_q_store, .{ qsa.heads + 1, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ &qsa.q, &ql.q_norm.gpu_buffer, inv_freq, &qsa.k, &ql.raw }, &qs, @sizeOf(QsaQStorePush), 0);
-            if (completed > 0)
-                cmd.dispatch(&self.pipes.qsa_pool, .{ completed, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ &ql.raw, &ql.pooled, &ql.k_norm.gpu_buffer, inv_freq }, &kp, @sizeOf(QsaKeyPush), 0);
+            cmd.dispatch(&self.pipes.qsa_q_store, .{ qsa.heads + 1, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ &qsa.q, &ql.q_norm.gpu_buffer, rope.inv_freq, &qsa.k, &ql.raw }, &qs, @sizeOf(QsaQStorePush), 0);
+            if (completed > 0) self.poolDispatch(cmd, ql, completed, rope, &kp);
         } else {
             fwd.projDispatch(cmd, ql.k_proj, x, &qsa.k, qsa.dim, self.n, T);
             cmd.dispatch(&self.pipes.qsa_store, .{ T, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ &qsa.k, &ql.raw }, &kp, @sizeOf(QsaKeyPush), 0);
-            if (completed > 0)
-                cmd.dispatch(&self.pipes.qsa_pool, .{ completed, 1, 1 }, .{ qsa.dim, 1, 1 }, &.{ &ql.raw, &ql.pooled, &ql.k_norm.gpu_buffer, inv_freq }, &kp, @sizeOf(QsaKeyPush), 0);
+            if (completed > 0) self.poolDispatch(cmd, ql, completed, rope, &kp);
             if (keys_only or base + T <= first) return false;
             fwd.projDispatch(cmd, ql.q_proj, x, &qsa.q, qsa.heads * qsa.dim, self.n, T);
-            cmd.dispatch(&self.pipes.qsa_q, .{ qsa.heads, T, 1 }, .{ qsa.dim, 1, 1 }, &.{ &qsa.q, &ql.q_norm.gpu_buffer, inv_freq }, &qp, @sizeOf(QsaQPush), 0);
+            const grid = [3]u32{ qsa.heads, T, 1 };
+            if (rope.turn.table) |at| {
+                cmd.dispatch(&self.pipes.qsa_q_pictures, grid, .{ qsa.dim, 1, 1 }, &.{ &qsa.q, &ql.q_norm.gpu_buffer, rope.inv_freq, at }, &qp, @sizeOf(QsaQPush), 0);
+            } else cmd.dispatch(&self.pipes.qsa_q, grid, .{ qsa.dim, 1, 1 }, &.{ &qsa.q, &ql.q_norm.gpu_buffer, rope.inv_freq }, &qp, @sizeOf(QsaQPush), 0);
         }
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(qsa.dim)));
         var t0: u32 = if (base >= first) 0 else first - base;
@@ -1723,8 +1761,11 @@ pub const State = struct {
     /// reads. Only where fusedAttentionTakes.
     pub fn sparseAttentionFused(self: *const State, cmd: *command.CudaCommand, bufs: FusedAttnBufs, eps: f32, shape: AttnShape, T: u32, base: u32, masked: bool) void {
         const qsa = &self.qsa.?;
-        const fp = AttnFrontKvPush{ .eps = eps, .position = base };
-        cmd.dispatch(&self.pipes.attn_front_kv_q8, .{ 2 * shape.n_kv_head, T, 1 }, .{ 256, 1, 1 }, &.{ bufs.k, bufs.v, bufs.k_norm, bufs.inv_freq, bufs.turn, bufs.cache_k, bufs.cache_v }, &fp, @sizeOf(AttnFrontKvPush), 0);
+        const fp = AttnFrontKvPush{ .eps = eps, .position = base, .shift = bufs.rope.turn.shift };
+        const front = [3]u32{ 2 * shape.n_kv_head, T, 1 };
+        if (bufs.rope.turn.table) |at| {
+            cmd.dispatch(&self.pipes.attn_front_kv_q8_pictures, front, .{ 256, 1, 1 }, &.{ bufs.k, bufs.v, bufs.k_norm, bufs.rope.inv_freq, bufs.turn, bufs.cache_k, bufs.cache_v, at }, &fp, @sizeOf(AttnFrontKvPush), 0);
+        } else cmd.dispatch(&self.pipes.attn_front_kv_q8, front, .{ 256, 1, 1 }, &.{ bufs.k, bufs.v, bufs.k_norm, bufs.rope.inv_freq, bufs.turn, bufs.cache_k, bufs.cache_v }, &fp, @sizeOf(AttnFrontKvPush), 0);
         self.tileLists(cmd, T, base, masked, true);
         const ap = QsaAttnFusedPush{ .a = attnPush(qsa, shape, T, base), .eps = eps };
         const grid = [3]u32{ shape.n_kv_head, ceilDiv(T, 16), 1 };
@@ -1778,11 +1819,16 @@ pub const State = struct {
     pub fn batchScratch(self: *State, ctx: ?*shim.CudaCtx, T: u32) !*Scratch {
         if (self.batch) |*sc| {
             if (sc.cap >= T) return sc;
-            sc.destroy();
-            self.batch = null;
+            self.freeBatchScratch();
         }
         self.batch = try Scratch.create(DeviceMaker{ .ctx = ctx }, true, self.layout, self.n, T, self.ple != null);
         return &self.batch.?;
+    }
+
+    /// Until the next batchScratch.
+    pub fn freeBatchScratch(self: *State) void {
+        if (self.batch) |*sc| sc.destroy();
+        self.batch = null;
     }
 
     /// Hash each token with its predecessors and gather its PLE rows into
@@ -1802,7 +1848,7 @@ pub const State = struct {
         const base: usize = @intCast(model.gguf_file.tensor_data_offset + p.table.info.offset);
         const table = data[base..][0..@intCast(p.table.info.sizeBytes())];
         // Record the chunk's tokens first: each row hash reads its predecessors.
-        @memcpy(p.tokens[pos..][0..tokens.len], tokens);
+        p.record(tokens, pos);
         const Gather = struct {
             layout: *const qwen4.Layout,
             table: []const u8,
@@ -2807,6 +2853,10 @@ fn mixerLag(T: u32) u32 {
 /// 1024 shortens the decode passes, where only hc blocks run.
 const hc_norm_threads: u32 = 1024;
 
+/// The rotation of a launch's queries and keys: `dim` values of each head turn
+/// by the frequencies `inv_freq`, at the positions that `turn` says.
+pub const Rope = struct { inv_freq: *const CudaBuffer, dim: u32, turn: Turn = .{} };
+
 /// Head layout of a sparseAttention call.
 pub const AttnShape = struct { head_dim: u32, n_head: u32, n_kv_head: u32, scale_bits: u32, sink_offset: u32 };
 
@@ -2819,7 +2869,7 @@ pub const FusedAttnBufs = struct {
     v: *const CudaBuffer,
     q_norm: *const CudaBuffer,
     k_norm: *const CudaBuffer,
-    inv_freq: *const CudaBuffer,
+    rope: Rope,
     /// Scratch for the rotation's cosines and sines: 64 floats a token.
     turn: *const CudaBuffer,
     cache_k: *const CudaBuffer,

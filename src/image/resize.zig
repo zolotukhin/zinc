@@ -1,11 +1,12 @@
 //! Bring a picture to the size a vision model wants.
 //! @section API Server
 //!
-//! `gridSize` chooses the size: whole patches in both directions, close to the
-//! picture's shape and within the token budget. `resample` then makes the
-//! pixels. Both give exactly the results of the Python code the models were
-//! trained with (Transformers for the size, Pillow for the pixels), so a
-//! picture looks to the model here as it did in training.
+//! `gridSize` and `smartSize` choose the size, each for its models: whole
+//! patches in both directions, close to the picture's shape and within the
+//! token budget. `resample` then makes the pixels. All give exactly the results
+//! of the Python code the models were trained with (Transformers for the size,
+//! Pillow for the pixels), so a picture looks to the model here as it did in
+//! training.
 const std = @import("std");
 const Picture = @import("picture.zig").Picture;
 
@@ -51,6 +52,44 @@ pub fn gridSize(width: u32, height: u32, patch: u32, max_tokens: u32) Size {
         .width = std.math.lossyCast(u32, chosen.columns * side),
         .height = std.math.lossyCast(u32, chosen.rows * side),
     };
+}
+
+/// The size at which a picture is shown to Qwen's vision models: both sides are
+/// whole tokens, the shape changes as little as that allows, and small pictures
+/// are enlarged to `low` tokens, large ones reduced to `most`.
+/// @param width Pixels per row of the picture.
+/// @param height Rows of the picture.
+/// @param side Side of a token in pixels.
+/// @param low The fewest tokens wanted.
+/// @param most The most tokens wanted.
+/// @returns A size in pixels, or error.PictureTooNarrow if one side is over 200 times the other.
+/// @note Only with `most` below 200 can the longest shapes get more tokens than that. The reference does so too.
+pub fn smartSize(width: u32, height: u32, side: u32, low: u32, most: u32) error{ InvalidPictureSize, PictureTooNarrow }!Size {
+    if (width == 0 or height == 0 or side == 0) return error.InvalidPictureSize;
+    if (@max(width, height) > @as(u64, @min(width, height)) * 200) return error.PictureTooNarrow;
+    const s: f64 = @floatFromInt(side);
+    const w: f64 = @floatFromInt(width);
+    const h: f64 = @floatFromInt(height);
+    // In tokens. Python rounds halves to the even number.
+    var columns: f64 = @floatFromInt(roundedParts(width, side));
+    var rows: f64 = @floatFromInt(roundedParts(height, side));
+    if (columns * rows > @as(f64, @floatFromInt(most))) {
+        const by = @sqrt(h * w / (@as(f64, @floatFromInt(most)) * s * s));
+        rows = @max(1, @floor(h / by / s));
+        columns = @max(1, @floor(w / by / s));
+    } else if (columns * rows < @as(f64, @floatFromInt(low))) {
+        const by = @sqrt(@as(f64, @floatFromInt(low)) * s * s / (h * w));
+        rows = @ceil(h * by / s);
+        columns = @ceil(w * by / s);
+    }
+    return .{ .width = std.math.lossyCast(u32, @max(1, columns) * s), .height = std.math.lossyCast(u32, @max(1, rows) * s) };
+}
+
+/// `n / side`, rounded to the nearest whole number, halves to the even one.
+fn roundedParts(n: u32, side: u32) u32 {
+    const down = n / side;
+    const twice = @as(u64, n % side) * 2;
+    return if (twice > side or (twice == side and down % 2 == 1)) down + 1 else down;
 }
 
 /// Why a picture could not be resized.
@@ -265,6 +304,53 @@ test "gridSize equals the reference implementation" {
     const most = std.math.maxInt(u32);
     for ([_]u32{ 0, 1, most }) |width| for ([_]u32{ 0, 1, most }) |height| for ([_]u32{ 0, 1, 28, most }) |patch| for ([_]u32{ 0, 1, most }) |tokens| {
         const got = gridSize(width, height, patch, tokens);
+        try testing.expect(got.width > 0 and got.height > 0);
+    };
+}
+
+test "smartSize equals the reference implementation" {
+    // Width, height, fewest and most tokens of 32 x 32; width and height wanted.
+    for ([_][6]u32{
+        .{ 640, 480, 64, 16384, 640, 480 },
+        .{ 1920, 1080, 64, 16384, 1920, 1088 },
+        .{ 3840, 2160, 64, 16384, 3840, 2176 },
+        .{ 3840, 2160, 64, 4096, 2720, 1536 },
+        .{ 1179, 2556, 64, 4096, 1184, 2560 },
+        .{ 1170, 2532, 256, 1024, 672, 1504 },
+        .{ 8000, 6000, 64, 16384, 4704, 3520 },
+        .{ 30000, 30000, 64, 16384, 4096, 4096 },
+        // On the borders, and a little beyond them.
+        .{ 256, 256, 64, 16384, 256, 256 },
+        .{ 255, 257, 64, 16384, 256, 256 },
+        .{ 240, 240, 64, 16384, 256, 256 },
+        .{ 1040, 1008, 64, 1024, 1024, 1024 },
+        .{ 1041, 1041, 64, 1024, 1024, 1024 },
+        .{ 4112, 4112, 64, 16384, 4096, 4096 },
+        // Half tokens go to the even number: 1.5 and 2.5, 3.5 and 4.5, 5.5 and 6.5.
+        .{ 48, 80, 1, 16384, 64, 64 },
+        .{ 112, 144, 1, 4096, 128, 128 },
+        .{ 176, 208, 1, 4096, 192, 192 },
+        .{ 47, 81, 1, 16384, 32, 96 },
+        .{ 49, 79, 1, 16384, 64, 64 },
+        .{ 16, 16, 1, 16384, 32, 32 },
+        // Tiny and long ones. The second to last takes 114 tokens instead of 100.
+        .{ 1, 1, 64, 16384, 256, 256 },
+        .{ 1, 200, 64, 16384, 32, 3648 },
+        .{ 200, 1, 256, 4096, 7264, 64 },
+        .{ 16, 2000, 1, 16384, 32, 384 },
+        .{ 2000, 10, 64, 100, 3648, 32 },
+        .{ 29999, 150, 64, 4096, 28960, 128 },
+    }) |case| {
+        errdefer std.debug.print("{any}\n", .{case});
+        const got = try smartSize(case[0], case[1], 32, case[2], case[3]);
+        try testing.expectEqual(case[4..6].*, [2]u32{ got.width, got.height });
+    }
+    try testing.expectError(error.PictureTooNarrow, smartSize(1, 201, 32, 64, 4096));
+    try testing.expectError(error.PictureTooNarrow, smartSize(20001, 100, 32, 64, 4096));
+    try testing.expectError(error.InvalidPictureSize, smartSize(0, 3, 32, 64, 4096));
+    const most = std.math.maxInt(u32);
+    for ([_]u32{ 1, 3, most }) |width| for ([_]u32{ 1, 5, most }) |height| for ([_]u32{ 1, 32, most }) |side| for ([_][2]u32{ .{ 0, 0 }, .{ 0, 1 }, .{ 1, most }, .{ most, most } }) |tokens| {
+        const got = smartSize(width, height, side, tokens[0], tokens[1]) catch continue;
         try testing.expect(got.width > 0 and got.height > 0);
     };
 }

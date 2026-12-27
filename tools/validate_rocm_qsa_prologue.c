@@ -35,7 +35,7 @@ typedef struct { unsigned M, K, a_offset, x_offset, y_offset, acc_mode; } DmmvPu
 typedef struct { DmmvPush a, b; } PairPush;
 // ring: raw key rows (Qsa.ring). Except in check_wrap, every position keeps
 // its own row.
-typedef struct { unsigned dim, base, T, g0, kpool, rope_half; float eps; unsigned ring; } KeyPush;
+typedef struct { unsigned dim, base, T, g0, kpool, rope_half; float eps; unsigned ring, shift; } KeyPush;
 typedef struct { unsigned dim, base, rope_half; float eps; } QPush;
 typedef struct { QPush q; KeyPush key; unsigned heads; } QStorePush;
 enum { DIM = 128, KPOOL = 4, ROPE_HALF = 32, N = 2048, CTX = 4096 };
@@ -153,7 +153,7 @@ static Dev upload(Side *sd, const Host *h) {
     return d;
 }
 static void release(Dev *d) { for (int i = 0; i < NBUF; i++) cuda_free_buffer(d->b[i]); }
-static KeyPush key_push(unsigned pos) { KeyPush p = {DIM, pos, 1, pos / KPOOL, KPOOL, ROPE_HALF, EPS, 0xFFFFFFFFu}; return p; }
+static KeyPush key_push(unsigned pos) { KeyPush p = {DIM, pos, 1, pos / KPOOL, KPOOL, ROPE_HALF, EPS, 0xFFFFFFFFu, 0}; return p; }
 
 static void record_five(CudaCmd *cmd, Side *sd, Dev *d, unsigned heads, unsigned pos) {
     const uint32_t b256[3] = {256, 1, 1}, bdim[3] = {DIM, 1, 1}, one[3] = {1, 1, 1};
@@ -266,7 +266,7 @@ static void check_store(Side *ref, Side *cur, unsigned T, unsigned base) {
     uint16_t *raw = host(rb);
     fill_f32(k, kb / 4, 1.0f);
     fill_f16(raw, rb / 2);
-    const KeyPush p = {DIM, base, T, base / KPOOL, KPOOL, ROPE_HALF, EPS, 0xFFFFFFFFu};
+    const KeyPush p = {DIM, base, T, base / KPOOL, KPOOL, ROPE_HALF, EPS, 0xFFFFFFFFu, 0};
     const uint32_t g[3] = {T, 1, 1}, bdim[3] = {DIM, 1, 1};
     void *out[2];
     Side *sides[2] = {ref, cur};
@@ -315,7 +315,7 @@ static void check_wrap(Side *cur, unsigned T, unsigned base, unsigned ring, int 
         if (!dk || !dr) fail("device allocation");
         cuda_upload(cur->ctx, dk, k, kb);
         cuda_upload(cur->ctx, dr, s ? wrapped : flat, (size_t)rows * row);
-        const KeyPush kp = {DIM, base, T, base / KPOOL, KPOOL, ROPE_HALF, EPS, rows};
+        const KeyPush kp = {DIM, base, T, base / KPOOL, KPOOL, ROPE_HALF, EPS, rows, 0};
         const uint32_t bdim[3] = {DIM, 1, 1}, gt[3] = {T, 1, 1}, gb[3] = {blocks, 1, 1}, gs[3] = {HEADS + 1, 1, 1};
         CudaCmd *cmd = cuda_begin_command(cur->ctx);
         if (fused) {

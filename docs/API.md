@@ -99,8 +99,8 @@ as unknown. See [Run models and connect apps](RUNNING_ZINC.md) for the complete 
   batched worker; model and memory constraints still apply.
 - `/v1/embeddings`, `/v1/audio/*`, fine-tuning and the OpenAI batch
   API are not implemented. Batched GPU decode is separate from the batch API.
-- Only Muse Glimmer 1.5 on ROCm reads [pictures](#pictures), in builds after
-  0.6.0. Every other model answers a request that has some with a 400.
+- Qwen4 35B-A3B and Muse Glimmer 1.5 on ROCm read [pictures](#pictures), in builds
+  after 0.6.0. Every other model answers a request that has some with a 400.
 - On Vulkan/Metal the raw `/v1/completions` route ignores sampling controls;
   use chat there. On HIP, Qwen4 samples on both routes; other ROCm/CUDA models
   are greedy on both.
@@ -238,9 +238,10 @@ Send any system message, even a short one, to replace it.
 
 ### Pictures
 
-In builds after 0.6.0, Muse Glimmer 1.5 on ROCm reads pictures
-([setup, sizes and speed](ROCM_GLIMMER.md#pictures)). A picture is a block in a
-message's `content`, in the place where the model shall see it:
+In builds after 0.6.0, two models read pictures on ROCm: Qwen4 35B-A3B
+([setup, sizes and speed](ROCM.md#pictures)) and Muse Glimmer 1.5
+([the same for it](ROCM_GLIMMER.md#pictures)). A picture is a block in a message's
+`content`, in the place where the model shall see it, also in a tool's result:
 
 ```json
 {
@@ -261,10 +262,11 @@ message's `content`, in the place where the model shall see it:
 - **Files.** PNG and JPEG, of up to 64 million pixels and 30,000 along a side. A
   request can have 64 MiB. Another format, a damaged file and pictures that
   do not fit the context get a 400 that says which picture it was.
-- **Tokens.** The model reads a token for every 28 by 28 pixels, 4,096 for a picture
-  at the most, and a larger one is made smaller. `"detail": "low"` beside the `url`
-  limits it to 256. They count as prompt tokens in `usage` and take their place in
-  the context.
+- **Tokens.** Qwen4 reads a token for every 32 by 32 pixels, Glimmer for every 28 by
+  28, 4,096 for a picture at the most, and a larger one is made smaller. `"detail"`
+  beside the `url` changes that: `"low"` limits it to 256, and `"high"` lets Qwen4 read
+  up to 16,384. They count as prompt tokens in `usage` and take their place in the
+  context.
 - **Turns.** Send earlier pictures again with the conversation, like its text. What
   the slot still holds is not read again.
 - Blocks of the types `input_image` and `image` work too, and `image_url` may be the

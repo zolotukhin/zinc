@@ -7,7 +7,9 @@ fault. ZINC is fed llama.cpp's own reply, token by token, and scores it.
 1. `reference` asks a running llama-server for a greedy reply and its
    log-probabilities. It writes `tf.bin` (the prompt's and the reply's token
    ids, as ZINC_TF_SCORE reads them) and `reference.jsonl`. The prompt is
-   tokenized once, by the server, and both engines use those ids.
+   tokenized once, by the server, and both engines use those ids. `--picture`
+   puts a picture in front of the text; ZINC needs the same files, in the same
+   order, in ZINC_TF_PICTURES.
 2. Score the reply with ZINC on the same GGUF. This runs on a native build
    (ROCm or CUDA):
 
@@ -28,8 +30,10 @@ yourself, one at a time, on the GPU node.
 """
 
 import argparse
+import base64
 import json
 import math
+import re
 import struct
 import sys
 import urllib.request
@@ -72,25 +76,45 @@ def read_tf_file(path):
     return list(ids[:n_prompt]), list(ids[n_prompt:])
 
 
+def tokenize(args, text, first=True):
+    # The ids /completion would build from this text (with BOS where the model
+    # adds one).
+    return post(args.server, "/tokenize", {"content": text, "add_special": first, "parse_special": True}, args.timeout)["tokens"]
+
+
 def reference(args):
     text = Path(args.prompt_file).read_text()
+    pictures = [base64.b64encode(Path(name).read_bytes()).decode() for name in args.picture]
+    if pictures and not args.chat:
+        raise ToolError("--picture needs --chat")
     if args.chat:
-        body = {"messages": [{"role": "user", "content": text}]}
+        content = [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + p}} for p in pictures]
+        body = {"messages": [{"role": "user", "content": content + [{"type": "text", "text": text}] if pictures else text}]}
         if args.system is not None:
             body["messages"].insert(0, {"role": "system", "content": args.system})
         if args.template_kwargs:
             body["chat_template_kwargs"] = json.loads(args.template_kwargs)
         text = post(args.server, "/apply-template", body, args.timeout)["prompt"]
-    # The ids /completion would build from this text (with BOS where the model
-    # adds one), sent back as ids so neither engine tokenizes on its own.
-    prompt = post(args.server, "/tokenize", {"content": text, "add_special": True, "parse_special": True}, args.timeout)[
-        "tokens"
-    ]
+    if pictures:
+        # A chat has marks of its own for its pictures. /completion wants the server's,
+        # and ZINC's file the model's token.
+        with urllib.request.urlopen(args.server.rstrip("/") + "/props", timeout=args.timeout) as response:
+            mark = json.load(response)["media_marker"]
+        parts = re.split(re.escape(mark) + "|<__media_[^<>]*__>", text)
+        text = mark.join(parts)
+        if len(parts) != len(pictures) + 1:
+            raise ToolError(f"the chat prompt has {len(parts) - 1} places for {len(pictures)} pictures")
+        prompt = tokenize(args, parts[0])
+        for part in parts[1:]:
+            prompt += tokenize(args, args.picture_token, False) + (tokenize(args, part, False) if part else [])
+    else:
+        prompt = tokenize(args, text)
     result = post(
         args.server,
         "/completion",
         {
-            "prompt": prompt,
+            # Ids, so that neither engine tokenizes on its own.
+            "prompt": {"prompt_string": text, "multimodal_data": pictures} if pictures else prompt,
             "n_predict": args.max_tokens,
             "temperature": 0,
             "top_k": 1,
@@ -116,7 +140,8 @@ def reference(args):
         "prompt_tokens": len(prompt),
         "reply_tokens": len(reply),
         "stop_type": result.get("stop_type"),
-        "context_needed": len(prompt) + len(reply) - 1,
+        # A picture has one token in the file, and many in both engines.
+        "context_needed": max(len(prompt), result.get("tokens_evaluated") or 0) + len(reply) - 1,
     }
     (out / "reference.json").write_text(json.dumps(meta, indent=2) + "\n")
     print(
@@ -300,6 +325,8 @@ def main(argv=None):
     ref.add_argument("--chat", action="store_true", help="wrap the text as one user message in the server's chat template")
     ref.add_argument("--system", help="a system message, with --chat")
     ref.add_argument("--template-kwargs", help='chat template arguments as JSON, such as \'{"enable_thinking": false}\'')
+    ref.add_argument("--picture", action="append", default=[], help="a picture's file, in front of the text, with --chat")
+    ref.add_argument("--picture-token", default="<|image_pad|>", help="the model's own token for a picture (Qwen's by default)")
     ref.add_argument("--max-tokens", type=int, default=512)
     ref.add_argument("--timeout", type=float, default=7200)
     ref.add_argument("--out", required=True, help="the directory for tf.bin and reference.jsonl")

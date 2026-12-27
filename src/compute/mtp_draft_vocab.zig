@@ -59,7 +59,7 @@ pub const DraftVocab = struct {
     }
 
     fn count(self: *const DraftVocab, id: u32, counted: *u32, outside: *u32) void {
-        if (id < self.special.len and self.special[id]) return;
+        if (id >= self.vocab or id < self.special.len and self.special[id]) return; // no word, but a picture's token
         counted.* += 1;
         if (id >= self.rows) outside.* += 1;
     }

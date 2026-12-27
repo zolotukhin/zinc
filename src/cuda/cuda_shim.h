@@ -179,13 +179,18 @@ void rocm_join_beside(CudaCmd* cmd);
 int rocm_direct_launches(CudaCtx* ctx, int on);
 // ROCm: copy `size` bytes of pinned host memory (cuda_alloc_host) into `buf` by
 // the GPU's copy engine, beside the launches, once the launch that reads fill
-// `after` is done (0: at once). Returns the fill's number, or 0 where launches
-// do not take the direct queue: cuda_upload_async then copies in their order.
-// Up to 255 fills may be ahead of their launches.
+// `after` last is done (0: at once). Returns the fill's number, or 0 where
+// launches do not take the direct queue: cuda_upload_async then copies in their
+// order. Up to 255 fills may be ahead of their launches.
 uint64_t rocm_fill(CudaCtx* ctx, CudaBuf* buf, const void* src, size_t size, uint64_t after);
 // The next launch reads what fill `number` brings, and waits for it. Each fill
 // has one such launch.
 void rocm_read_fill(CudaCtx* ctx, uint64_t number);
+// The same for a fill that several launches read, in order: the next one is the
+// first and waits for the copy; the next one is the last, and a fill `after`
+// this one waits for it.
+void rocm_first_read(CudaCtx* ctx, uint64_t number);
+void rocm_last_read(CudaCtx* ctx, uint64_t number);
 // After the last launch: wait for the copies, and forget the fills that no
 // launch has read.
 void rocm_end_fills(CudaCtx* ctx);

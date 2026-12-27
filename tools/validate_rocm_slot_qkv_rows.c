@@ -36,9 +36,9 @@
 #include <time.h>
 
 enum { ROWS_MAX = 8, Q8_BLOCK = 36 };
-typedef struct { unsigned n, row[ROWS_MAX], slot[ROWS_MAX], pos[ROWS_MAX]; } Rows;
+typedef struct { unsigned n, row[ROWS_MAX], slot[ROWS_MAX], pos[ROWS_MAX], shift[ROWS_MAX]; } Rows;
 typedef struct { unsigned head_dim; float eps; unsigned rope_dim, n_head, n_kv_head, position, kv_offset; } QkvPush;
-typedef struct { unsigned head_dim; float eps; unsigned rope_dim, n_head, n_kv_head, position; } QkvQ8Push;
+typedef struct { unsigned head_dim; float eps; unsigned rope_dim, n_head, n_kv_head, position, shift; } QkvQ8Push;
 typedef struct { QkvPush pc; unsigned kv_stride; Rows t; } QkvRowsPush;
 typedef struct { QkvQ8Push pc; unsigned kv_stride; Rows t; } QkvQ8RowsPush;
 static const float EPS = 1e-6f;
@@ -146,12 +146,13 @@ static CudaBuf *view(CudaBuf *base, size_t off, size_t bytes) {
 }
 static void free_views(void) { while (g_nviews) cuda_free_buffer(g_views[--g_nviews]); }
 
-static QkvPush f32_push(const Cfg *c, unsigned pos) {
-    QkvPush p = {c->hd, EPS, c->rope, c->nh, c->nkv, pos, pos * kv_dim(c)};
+// shift: what the rotary position is ahead of the place in the cache.
+static QkvPush f32_push(const Cfg *c, unsigned pos, unsigned shift) {
+    QkvPush p = {c->hd, EPS, c->rope, c->nh, c->nkv, pos + shift, pos * kv_dim(c)};
     return p;
 }
-static QkvQ8Push q8_push(const Cfg *c, unsigned pos) {
-    QkvQ8Push p = {c->hd, EPS, c->rope, c->nh, c->nkv, pos};
+static QkvQ8Push q8_push(const Cfg *c, unsigned pos, unsigned shift) {
+    QkvQ8Push p = {c->hd, EPS, c->rope, c->nh, c->nkv, pos, shift};
     return p;
 }
 
@@ -165,10 +166,10 @@ static void record_one(CudaCmd *cmd, Side *sd, Dev *d, const Cfg *c, const Rows 
                         d->b[B_WQ], d->b[B_WK], d->b[B_FREQ], view(d->b[B_Q], r * qd, qd), view(d->b[B_GATE], r * qd, qd),
                         view(d->b[B_KC], sl * sb, sb), view(d->b[B_VC], sl * sb, sb)};
         if (c->q8) {
-            const QkvQ8Push p = q8_push(c, t->pos[i]);
+            const QkvQ8Push p = q8_push(c, t->pos[i], t->shift[i]);
             cuda_dispatch(cmd, sd->q8, grid, blk, a, NBUF, &p, sizeof p, c->hd * 4);
         } else {
-            const QkvPush p = f32_push(c, t->pos[i]);
+            const QkvPush p = f32_push(c, t->pos[i], t->shift[i]);
             cuda_dispatch(cmd, sd->f32, grid, blk, a, NBUF, &p, sizeof p, c->hd * 4);
         }
     }
@@ -178,14 +179,14 @@ static void record_rows(CudaCmd *cmd, Side *sd, Dev *d, const Cfg *c, const Rows
     if (c->q8) {
         QkvQ8RowsPush p;
         memset(&p, 0, sizeof p);
-        p.pc = q8_push(c, 0);
+        p.pc = q8_push(c, 0, 0);
         p.kv_stride = (unsigned)slot_bytes(c);
         p.t = *t;
         cuda_dispatch(cmd, sd->r_q8, grid, blk, d->b, NBUF, &p, sizeof p, c->hd * 4);
     } else {
         QkvRowsPush p;
         memset(&p, 0, sizeof p);
-        p.pc = f32_push(c, 0);
+        p.pc = f32_push(c, 0, 0);
         p.kv_stride = (unsigned)slot_bytes(c);
         p.t = *t;
         cuda_dispatch(cmd, sd->r_f32, grid, blk, d->b, NBUF, &p, sizeof p, c->hd * 4);
@@ -197,10 +198,10 @@ static void record_verify(CudaCmd *cmd, Side *sd, Dev *d, const Cfg *c, unsigned
     CudaBuf *kc = view(d->b[B_KC], 0, slot_bytes(c)), *vc = view(d->b[B_VC], 0, slot_bytes(c));
     CudaBuf *a[] = {d->b[B_QFULL], d->b[B_K], d->b[B_V], d->b[B_WQ], d->b[B_WK], d->b[B_FREQ], d->b[B_Q], d->b[B_GATE], kc, vc};
     if (c->q8) {
-        const QkvQ8Push p = q8_push(c, base);
+        const QkvQ8Push p = q8_push(c, base, 0);
         cuda_dispatch(cmd, sd->q8, grid, blk, a, NBUF, &p, sizeof p, c->hd * 4);
     } else {
-        const QkvPush p = f32_push(c, base);
+        const QkvPush p = f32_push(c, base, 0);
         cuda_dispatch(cmd, sd->f32, grid, blk, a, NBUF, &p, sizeof p, c->hd * 4);
     }
 }
@@ -254,6 +255,19 @@ static void check(Side *ref, Side *cur, const Cfg *c, const Rows *t, const char 
     }
     free(kc);
     release(&d0); release(&d1); release(&d2);
+    // Behind pictures, a row turns by another position than its place.
+    Rows s = *t;
+    for (unsigned i = 0; i < s.n; i++) s.shift[i] = 0u - rnd() % (s.pos[i] + 1);
+    d1 = upload(cur, &h);
+    d2 = upload(cur, &h);
+    cmd = cuda_begin_command(cur->ctx);
+    record_one(cmd, cur, &d1, c, &s);
+    record_rows(cmd, cur, &d2, c, &s);
+    cuda_commit_and_wait(cmd);
+    free_views();
+    if (*cuda_last_error()) fail("shifted launch");
+    compare_all(cur, &d1, cur, &d2, &h, "rows kernel with shifts", label);
+    release(&d1); release(&d2);
     free_host(&h);
     g_cases++;
 }

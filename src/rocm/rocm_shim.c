@@ -33,7 +33,7 @@
 
 // The kernel sources of rocm_create_pipeline: kernels.cu with its companions, and
 // the engines that have a file of their own.
-#define ROCM_MODULES 3
+#define ROCM_MODULES 4
 
 typedef struct LtState LtState;
 static void lt_free(CudaCtx* ctx);
@@ -209,10 +209,21 @@ uint64_t rocm_fill(CudaCtx* ctx, CudaBuf* buf, const void* src, size_t size, uin
     return 0;
 }
 
-void rocm_read_fill(CudaCtx* ctx, uint64_t number) {
+void rocm_first_read(CudaCtx* ctx, uint64_t number) {
+#ifdef ZINC_ROCM_DIRECT
+    if (ctx && ctx->dq && number) ctx->dq->arriving = &ctx->dq->fill[number % DIRECT_FILLS];
+#endif
+}
+
+void rocm_last_read(CudaCtx* ctx, uint64_t number) {
 #ifdef ZINC_ROCM_DIRECT
     if (ctx && ctx->dq && number) ctx->dq->reading = &ctx->dq->fill[number % DIRECT_FILLS];
 #endif
+}
+
+void rocm_read_fill(CudaCtx* ctx, uint64_t number) {
+    rocm_first_read(ctx, number);
+    rocm_last_read(ctx, number);
 }
 
 void rocm_end_fills(CudaCtx* ctx) {

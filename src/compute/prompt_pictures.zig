@@ -21,6 +21,9 @@ pub fn isPicture(id: u32) bool {
 pub const Picture = struct {
     /// Tells it from others: a hash of its file and of the size it is read at.
     key: u128,
+    /// The model's own token for a picture. Where a model looks at the words
+    /// before a token, each of the picture's tokens counts as this one.
+    token: u32 = 0,
     /// Which token of the prompt is its first one.
     first: u32,
     /// Tokens along its sides.

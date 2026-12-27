@@ -1291,10 +1291,15 @@ fn sidecarPath(path: []const u8, placement: RocmWeightPlacement, pooled: bool, b
     return companionPath(path, configured, catalog.mtp_sidecar_file_name, buf);
 }
 
-/// The picture encoder for the model at `path`, or null for none. Only the
-/// packed Glimmer engine reads pictures.
+/// Whether models of this `config` read pictures here: Qwen4 and, with its
+/// packed engine, Muse Glimmer.
+pub fn readsPictures(config: ModelConfig) bool {
+    return is_rocm and (config.architecture == .qwen4 or packsGlimmer(config));
+}
+
+/// The picture encoder for the model at `path`, or null for none.
 pub fn visionPath(path: []const u8, config: ModelConfig, buf: []u8) ?[]const u8 {
-    if (!is_rocm or !packsGlimmer(config)) return null;
+    if (!readsPictures(config)) return null;
     return companionPath(path, host_io.getenv("ZINC_VISION_FILE"), catalog.vision_file_name, buf);
 }
 
