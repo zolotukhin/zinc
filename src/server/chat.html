@@ -2369,8 +2369,9 @@
         return '<think>\n\n</think>\n\n' + compact;
       }
 
-      function chatMaxTokens(enableThinking) {
-        return enableThinking ? 16384 : 2048;
+      // A long context has room for long replies: an eighth of it.
+      function chatMaxTokens(enableThinking, contextTokens = 0) {
+        return Math.max(enableThinking ? 16384 : 2048, Math.floor(contextTokens / 8));
       }
 
       function assistantHtmlFromRaw(raw, isThinking) {
@@ -4278,7 +4279,7 @@
           selectedModelId = currentModel?.id || MN.textContent || 'zinc';
           enableThinking = activeModelSupportsThinking() && TH.checked;
           supportsThinkingForHistory = !!currentModel?.supports_thinking_toggle;
-          let maxTokens = chatMaxTokens(enableThinking);
+          let maxTokens = chatMaxTokens(enableThinking, currentModel?.context_length);
           thinking = enableThinking;
           if (missingPictures().length) await loadPictures();
           requestMessages = requestMessagesFromHistory(supportsThinkingForHistory);

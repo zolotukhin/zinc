@@ -103,6 +103,8 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
         \\  --system-prompt <text>   Add an explicit system turn (requires --chat)
         \\  --raw                    Do not auto-apply chat templates to --prompt
         \\  -n, --max-tokens <n>     Max generated tokens in CLI mode (default: 256)
+        \\                           ROCm/CUDA server: the limit of requests that set none
+        \\                           (default: 256; a chat reply goes to its own end)
         \\
         ++ device_options ++ context_option ++
         \\

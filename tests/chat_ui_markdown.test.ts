@@ -15,7 +15,7 @@ type ChatUiApi = {
     enableThinking: boolean,
     supportsThinking: boolean,
   ) => string;
-  chatMaxTokens: (enableThinking: boolean) => number;
+  chatMaxTokens: (enableThinking: boolean, contextTokens?: number) => number;
   assistantHtmlFromRaw: (
     raw: string,
     isThinking: boolean,
@@ -521,6 +521,10 @@ test('chatMaxTokens gives thinking enough room to finish', () => {
 
   expect(chatMaxTokens(false)).toBe(2048);
   expect(chatMaxTokens(true)).toBe(16384);
+  // A long context leaves room for long replies.
+  expect(chatMaxTokens(false, 4096)).toBe(2048);
+  expect(chatMaxTokens(false, 1048576)).toBe(131072);
+  expect(chatMaxTokens(true, 1048576)).toBe(131072);
 });
 
 test('reasoningIsLowSignal flags trivial meta reasoning', () => {
