@@ -96,6 +96,16 @@ pub const resident_last: u32 = 1;
 /// The counts and partial sums of its mixers, in bytes (kInjectParts there, and
 /// 32 inject rows and 1,024 sums for each token).
 pub const resident_parts_bytes: usize = (64 + pass_rows_max * (64 + 8 * 256)) * @sizeOf(f32);
+/// qwen4_attention_rows.cu's launch: a row's blocks and their threads, the most keys that a
+/// row may read, and the bytes in which the two blocks of a row's K/V head meet (kSplits and
+/// kScratch there).
+pub const attention_blocks: u32 = 4;
+pub const attention_threads: u32 = 512;
+pub const attention_keys_max: u32 = 132 * 16;
+pub const attention_parts_bytes: usize = 96 << 10;
+/// Byte-matches its Push. `launch` is no other launch's number and not 0, and `t.shift[i]` is
+/// 1 for a row that reads the keys in its list.
+pub const AttentionRowsPush = extern struct { sink_offset: u32, list_stride: u32, kv_stride: u32, launch: u32, attn_scale_bits: u32 = 0, t: SlotRows };
 /// A kernel for up to four rows, one for up to eight and one for more. The recurrent
 /// step of one text and the experts' gate/up have none for more.
 const resident_kernels = [_]u32{ 4, rows_max, pass_rows_max };
@@ -417,6 +427,7 @@ const Pipes = struct {
     resident_router: ResidentPipes,
     resident_gate_up: ResidentPipes,
     resident_down: ResidentPipes,
+    attention_rows: CudaPipeline,
     hc_combine_norm: CudaPipeline,
     qsa_store: CudaPipeline,
     qsa_pool: CudaPipeline,
@@ -991,6 +1002,7 @@ pub const State = struct {
             .resident_router = try residentPipes(guard, src, "router", pass_rows_max),
             .resident_gate_up = try residentPipes(guard, src, "gate_up", rows_max),
             .resident_down = try residentPipes(guard, src, "down", pass_rows_max),
+            .attention_rows = try rocmPipe(guard, src, "qwen4_attention_rows_q8"),
             .hc_combine_norm = try guard.createPipeline(src, "qwen4_hc_combine_norm"),
             .qsa_store = try guard.createPipeline(src, "qwen4_qsa_store_keys"),
             .qsa_pool = try guard.createPipeline(src, "qwen4_qsa_pool"),

@@ -189,7 +189,8 @@ The Vulkan/Metal route/model-manager layer and native ROCm/CUDA transport have
 | Qwen4 (`qwen4exp`) metadata and PLE | `src/model/qwen4.zig`; the block drafter's file: `src/model/qwen4_drafter_file.zig`                                    |
 | Qwen4 hyper-connections, PLE, QSA   | `src/compute/qwen4_cuda.zig` (state owned by `forward_cuda.zig`)                                                       |
 | Qwen4 layers of 2-16 rows (ROCm)    | `qwen4_rows.cu` (2-4), `qwen4_wide_rows.cu` (5-8), `qwen4_many_rows.cu` (9-16); `rowsKernels` (`forward_cuda.zig`)     |
-| The same, 32 processors or more     | `qwen4_resident_rows.cu` (2-8 rows, one block a processor); `residentRows` (`forward_cuda.zig`)                        |
+| The same, 32 processors or more     | `qwen4_resident_rows.cu` (2-16 rows, one block a processor); `residentRows` (`forward_cuda.zig`)                       |
+| Attention of a Qwen4 pass (ROCm)    | `qwen4_attention_rows.cu` (1-16 rows in one launch, 8-bit cache); `attentionRowsDispatch` (`forward_cuda.zig`)         |
 | Qwen4 block drafter (ROCm)          | `src/compute/qwen4_dflash.zig`, `qwen4_draft_count.zig`, `qwen4_dflash.cu`; `slotBlockCycle` (`forward_cuda.zig`)      |
 | Muse Glimmer packed engine (ROCm)   | `src/compute/forward_glimmer.zig`, `glimmer_rows.zig`, `glimmer.cu`; [guide](ROCM_GLIMMER.md)                          |
 | Glimmer block drafter and trees     | `src/compute/glimmer_drafter.zig`, `src/compute/draft_tree.zig`, `glimmer_draft_*` kernels in `glimmer.cu`             |
