@@ -795,12 +795,17 @@ of the layer before it first: letting it choose among all layers copied 20% more
 48 replies at temperature 0.7 on the RX 9070 XT, tokens per second in total, every word
 the same:
 
-| Requests at once | Eight rows a pass | Sixteen | And by worth |
-| ---------------- | ----------------- | ------- | ------------ |
-| 1                | 298.5             | the same | SINGLE        |
-| 2                | 297.9             | 301.4   | 306.0        |
-| 4                | 292.0             | 298.0   | 315.6        |
-| 8                | 237.3             | 242.5   | 277.4        |
+| Requests at once | Eight rows a pass | Sixteen  | And by worth | And the faster plan |
+| ---------------- | ----------------- | -------- | ------------ | ------------------- |
+| 1                | 298.5             | the same | 302.1        | 304.3               |
+| 2                | 297.9             | 301.4    | 306.0        | 311.0               |
+| 4                | 292.0             | 298.0    | 315.6        | 322.5               |
+| 8                | 237.3             | 242.5    | 277.4        | 282.9               |
+
+The plan of what to copy runs alone before each layer's experts. It used to search all
+of the card's places once for every missing expert, 39 us for sixteen rows. Now each of
+its 256 threads finds the least valuable of its 40 places, the missing experts take the
+lowest of those, and the same tables are ready in 6 us.
 
 `tools/validate_rocm_expert_cache.c` compares every table with a plain model on the CPU
 after each of 1,200 random passes, and the copies byte by byte.
