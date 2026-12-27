@@ -3777,6 +3777,21 @@ const ServeUsage = struct {
     prompt_tokens: usize,
     completion_tokens: usize,
     total_tokens: usize,
+    prompt_tokens_details: struct {
+        /// Those of the prompt that an earlier request had read already.
+        cached_tokens: usize,
+    },
+
+    /// `read`: the prompt tokens that ran for this request, at least its last
+    /// one; 0 where nobody counted.
+    fn init(prompt: usize, read: u64, completion: usize) ServeUsage {
+        return .{
+            .prompt_tokens = prompt,
+            .completion_tokens = completion,
+            .total_tokens = prompt + completion,
+            .prompt_tokens_details = .{ .cached_tokens = if (read == 0) 0 else prompt -| @as(usize, @intCast(read)) },
+        };
+    }
 };
 
 const ServeTimings = struct {
@@ -4045,7 +4060,7 @@ test "MTP terminal stream metadata preserves effective mode and actual fallback"
     const allocator = std.testing.allocator;
     const result = .{ .requested = @as(?bool, null), .enabled = true, .used = false, .drafted = @as(u64, 0), .accepted = @as(u64, 0), .cycles = @as(u64, 0), .fallback_reason = @as(?[]const u8, "NextN priming failed") };
     for ([_]bool{ true, false }) |is_chat| {
-        const usage = ServeUsage{ .prompt_tokens = 3, .completion_tokens = 2, .total_tokens = 5 };
+        const usage = ServeUsage.init(3, 1, 2);
         const json = try buildCudaServeFinishJson(allocator, is_chat, "stop", null, result, usage, cudaServeTimings(3, 2, 30_000_000, 20_000_000, false));
         defer allocator.free(json);
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
@@ -4060,7 +4075,11 @@ test "MTP terminal stream metadata preserves effective mode and actual fallback"
         try std.testing.expectEqualStrings("NextN priming failed", mtp.get("fallback_reason").?.string);
         const choice = parsed.value.object.get("choices").?.array.items[0];
         try std.testing.expectEqualStrings("stop", choice.object.get("finish_reason").?.string);
-        try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("usage").?.object.get("completion_tokens").?.integer);
+        const counts = parsed.value.object.get("usage").?.object;
+        try std.testing.expectEqual(@as(i64, 2), counts.get("completion_tokens").?.integer);
+        try std.testing.expectEqual(@as(i64, 5), counts.get("total_tokens").?.integer);
+        // Two of the prompt's three tokens came from an earlier request.
+        try std.testing.expectEqual(@as(i64, 2), counts.get("prompt_tokens_details").?.object.get("cached_tokens").?.integer);
         const timings = parsed.value.object.get("timings").?.object;
         try std.testing.expectEqualStrings("target-prefill", timings.get("prefill_timing_scope").?.string);
         const rate = timings.get("predicted_per_second").?;
@@ -4075,7 +4094,7 @@ test "MTP terminal stream metadata preserves effective mode and actual fallback"
 test "a ROCm chat reports a loop cut as zinc_finish_detail, and nothing otherwise" {
     const allocator = std.testing.allocator;
     const result = .{ .requested = @as(?bool, null), .enabled = false, .used = false, .drafted = @as(u64, 0), .accepted = @as(u64, 0), .cycles = @as(u64, 0), .fallback_reason = @as(?[]const u8, null) };
-    const usage = ServeUsage{ .prompt_tokens = 3, .completion_tokens = 2, .total_tokens = 5 };
+    const usage = ServeUsage.init(3, 3, 2);
     const timings = cudaServeTimings(3, 2, 30_000_000, 20_000_000, false);
     for ([_]?routes_mod.FinishDetail{ null, .reasoning_loop, .answer_loop }) |detail| {
         const finish = try buildCudaServeFinishJson(allocator, true, "stop", detail, result, usage, timings);
@@ -4099,7 +4118,7 @@ test "a ROCm chat reports a loop cut as zinc_finish_detail, and nothing otherwis
 test "a ROCm chat reply carries reasoning_content only when it has reasoning" {
     const allocator = std.testing.allocator;
     const result = .{ .requested = @as(?bool, null), .enabled = false, .used = false, .drafted = @as(u64, 0), .accepted = @as(u64, 0), .cycles = @as(u64, 0), .fallback_reason = @as(?[]const u8, null) };
-    const usage = ServeUsage{ .prompt_tokens = 3, .completion_tokens = 2, .total_tokens = 5 };
+    const usage = ServeUsage.init(3, 3, 2);
     const timings = cudaServeTimings(3, 2, 30_000_000, 20_000_000, false);
     for ([_]?[]const u8{ null, "Plan \"it\".\nThen answer." }) |reasoning| {
         const json = try buildCudaServeResponseJson(allocator, true, "Paris", reasoning, "stop", null, result, usage, timings);
@@ -4129,7 +4148,8 @@ test "MTP serving response metadata describes emitted tokens and exact content" 
     const content = "Zig \"code\"\nline\t<&>";
     // A request can prime the drafter and finish without entering verification.
     const result = .{ .requested = @as(?bool, true), .enabled = true, .used = false, .drafted = @as(u64, 0), .accepted = @as(u64, 0), .cycles = @as(u64, 0), .fallback_reason = @as(?[]const u8, null) };
-    const usage = ServeUsage{ .prompt_tokens = 3, .completion_tokens = 1, .total_tokens = 4 };
+    const usage = ServeUsage.init(3, 0, 1);
+    try std.testing.expectEqual(@as(usize, 0), usage.prompt_tokens_details.cached_tokens);
     for ([_]bool{ true, false }) |is_chat| {
         const json = try buildCudaServeResponseJson(allocator, is_chat, content, null, "length", null, result, usage, cudaServeTimings(3, 1, 30_000_000, 0, true));
         defer allocator.free(json);
@@ -4840,9 +4860,9 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
     const finish_detail: ?routes_mod.FinishDetail = if (loop_stop) |found| found.detail else null;
     const generated_tokens = chan.consumed;
     const finish_reason = if (ended_on_eog or loop_stop != null) "stop" else cudaServeFinishReason(generated_tokens, max_tokens, last_generated_token, ctx.engine.eos, ctx.engine.eot);
-    const usage = ServeUsage{ .prompt_tokens = prompt_tokens.len, .completion_tokens = generated_tokens, .total_tokens = prompt_tokens.len + generated_tokens };
     // Usage counts the canonical prompt; timing counts only rows actually
     // computed, preserving prompt-cache benchmark semantics.
+    const usage = ServeUsage.init(prompt_tokens.len, chan.prefill_tokens, generated_tokens);
     const timings = cudaServeTimings(@intCast(chan.prefill_tokens), generated_tokens, chan.prefill_wall_ns, chan.decode_wall_ns, chan.prefill_includes_draft_priming);
     logServeTimings(@intCast(chan.prefill_tokens), generated_tokens, chan.prefill_wall_ns, chan.decode_wall_ns);
     if (generation_failed) {

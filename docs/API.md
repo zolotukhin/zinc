@@ -397,6 +397,10 @@ Non-streaming responses use the OpenAI chat-completion shape:
 }
 ```
 
+The ROCm and CUDA servers add `prompt_tokens_details.cached_tokens` to `usage`, the
+prompt tokens that an earlier request had read already, as in the next turn of a
+conversation. `prompt_tokens` counts them too.
+
 When `stream: true`, the server responds with `Content-Type:
 text/event-stream`. The first chunk includes the assistant role, content chunks
 follow, and the final chunk carries `finish_reason`.
