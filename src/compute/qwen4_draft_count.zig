@@ -384,7 +384,8 @@ test "requests share a draft's rows where the pass has few to spare" {
         const b = PassCount.block(@intCast(n), @intCast(16 - n));
         try std.testing.expectEqual(wanted, [2]u32{ b.requests, b.rows });
     }
-    // Two of four that run.
+    // Two of three that run, and of four.
+    try std.testing.expectEqual(PassCount.Block{ .requests = 2, .rows = 8 }, PassCount.block(2, 5));
     try std.testing.expectEqual(PassCount.Block{ .requests = 2, .rows = 4 }, PassCount.block(2, 4));
 }
 

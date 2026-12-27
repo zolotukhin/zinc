@@ -5399,8 +5399,9 @@ pub const ForwardCuda = struct {
     /// the latter kernels, which wait for the copies there, are 10% slower.
     fn rowsEveryLayer(self: *ForwardCuda) bool {
         const d = self.d;
-        // The loader's pool, not expertsCached: the cache is made after the slots
-        // and the drafter (initExpertSlots), which ask here.
+        // The loader makes this pool for the expert cache alone. expertsCached cannot
+        // tell yet: the cache is made after the slots and the drafter, which ask here
+        // (initExpertSlots).
         if (self.model.expert_pool != null) return false;
         if (!self.use_rows_kernels or !self.use_grouped_v2 or !downGroupedOn() or !self.bf16BtokOn()) return false;
         for ([_][]const u8{ "ZINC_MOE_WAVE_BATCH", "ZINC_MOE_GROUPED", "ZINC_SSM_IN_MULTI", "ZINC_SSM_IN_MULTI_BTOK" }) |name| if (!envFlag(name, true)) return false;
@@ -10901,12 +10902,17 @@ pub const ForwardCuda = struct {
         return self.expert_slots != null and L < self.model.expert_pool.?.experts / self.d.n_experts;
     }
 
-    /// Whether the kernels that group a verify's rows by expert can address
+    /// The most routes of expert_cache_plan, the plan that also puts VRAM slots
+    /// into the router's expert table.
+    const few_routes = 64;
+
+    /// Whether the kernels that group a pass's `T` rows by expert can address
     /// layer L's experts: their byte offsets have 32 bits, too few for the
     /// expert cache's whole pool, but enough for the VRAM slots, where
     /// expert_cache_plan puts all of them.
-    fn groupedExpertsOk(self: *const ForwardCuda, L: u32) bool {
+    fn groupedExpertsOk(self: *const ForwardCuda, L: u32, T: u32) bool {
         if (!self.expertsCached(L)) return true;
+        if (T * self.d.n_experts_used > few_routes) return false;
         const pool = &self.model.expert_pool.?;
         return !self.expert_slots.?.in_span and @as(u64, pool.slots) * @max(pool.slices[0], pool.slices[1], pool.slices[2]) <= 1 << 32;
     }
@@ -10928,13 +10934,13 @@ pub const ForwardCuda = struct {
         const pool = &self.model.expert_pool.?;
         const push = ExpertCachePush{ .first = L * d.n_experts, .prev = (if (L == 0) d.n_layers - 1 else L - 1) * d.n_experts, .n_experts = d.n_experts, .n_used = d.n_experts_used, .T = T, .tick = c.tick, .base = pool.base, .vram = pool.slots, .tiles = tiles, .grouped = @intFromBool(grouped) };
         // The plan of a few routes takes any slot, also the ones a span lent.
-        if (T * d.n_experts_used <= 64 and tiles == 0 and !c.in_span) {
+        const few = T * d.n_experts_used <= few_routes and tiles == 0 and !c.in_span;
+        if (few) {
             cmd.dispatch(&self.pipes.expert_cache_plan, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &.{ routing, &c.slot, &c.owner, &c.stamp, &c.plan, &self.moe_group_buf }, &push, @sizeOf(ExpertCachePush), 0);
         } else {
-            std.debug.assert(!grouped); // this plan leaves the router's table as it is
             cmd.dispatch(&self.pipes.expert_cache_plan_batch, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &.{ routing, tile_expert orelse routing, &c.slot, &c.owner, &c.stamp, &c.plan }, &push, @sizeOf(ExpertCachePush), 0);
         }
-        if (T * d.n_experts_used <= 64 and tiles == 0 and !c.in_span) {
+        if (few) {
             // The down projections run after gate/up: their weights may come
             // while it does (gateUpDispatch).
             var f = self.expertFetchPush();
@@ -11139,7 +11145,7 @@ pub const ForwardCuda = struct {
             // From moe_grouped_min_t rows, gate/up run grouped by expert,
             // reading an expert table the router writes. ZINC_MOE_GROUPED=0
             // keeps the per-token kernel (the same bits, slower).
-            const grouped = T >= moe_grouped_min_t and wge.info.type_ == .q4_k and self.groupedExpertsOk(L) and envFlag("ZINC_MOE_GROUPED", true);
+            const grouped = T >= moe_grouped_min_t and wge.info.type_ == .q4_k and self.groupedExpertsOk(L, T) and envFlag("ZINC_MOE_GROUPED", true);
             // What they read: with the expert cache, its VRAM slots.
             const by_expert: [3]*const CudaBuffer = if (self.expertsCached(L)) blk: {
                 const c = &self.expert_slots.?;
@@ -11152,7 +11158,7 @@ pub const ForwardCuda = struct {
             // decides at load.
             const grouped_v2 = self.use_grouped_v2;
             // A few rows' down projection reads the expert table at two rows too.
-            const rows_down = self.rowsKernels(T) and grouped_v2 and wde.info.type_ == .q4_k and self.groupedExpertsOk(L) and downGroupedOn();
+            const rows_down = self.rowsKernels(T) and grouped_v2 and wde.info.type_ == .q4_k and self.groupedExpertsOk(L, T) and downGroupedOn();
             const table = grouped or rows_down;
             const rp = RouterTopkPush{ .n_experts = d.n_experts, .K = d.n_embd, .k = n_used, .group_t = if (table) T else 0 };
             self.routerTopkDispatch(&cmd, L, &b.ffn_norm, &b.router_logits_e, &b.router_table_e, T, &rp);
