@@ -84,120 +84,130 @@ pub const Problem = struct {
 };
 
 pub fn free(gpa: std.mem.Allocator, pictures: []const Picture) void {
-    for (pictures) |p| gpa.free(p.pixels);
+    for (pictures) |*p| release(gpa, p);
     gpa.free(pictures);
 }
 
-/// Decode a request's pictures, or find them among the last ones, and bring them
-/// to the size at which `reader` sees them.
+fn release(gpa: std.mem.Allocator, picture: *const Picture) void {
+    if (picture.source) |source| gpa.destroy(Again.of(source)) else gpa.free(picture.pixels);
+}
+
+/// The most bytes of pixels that a request has at once. Where it brings more new
+/// pictures, the others are decoded again when the encoder gets to them.
+const most_pixels: usize = 1 << 30;
+
+/// Bring a request's pictures to the size at which `reader` sees them. Those that
+/// are known from a request before, and more than `most_pixels`, come without pixels.
+/// @param parts Live as long as the pictures.
 /// @param room The most tokens they may have together.
 /// @param problem Says what is wrong after `error.BadPicture`.
 /// @returns Pictures without a place in the prompt yet, for `free`.
 pub fn read(gpa: std.mem.Allocator, reader: *const Reader, parts: []const Part, room: u32, problem: *Problem) ![]Picture {
+    return readKeeping(gpa, reader, parts, room, most_pixels, problem);
+}
+
+fn readKeeping(gpa: std.mem.Allocator, reader: *const Reader, parts: []const Part, room: u32, keep: usize, problem: *Problem) ![]Picture {
     var list: std.ArrayList(Picture) = .empty;
     errdefer {
-        for (list.items) |p| gpa.free(p.pixels);
+        for (list.items) |*p| release(gpa, p);
         list.deinit(gpa);
     }
     try list.ensureTotalCapacityPrecise(gpa, parts.len);
     var tokens: u32 = 0;
-    const since = recent.clock.load(.monotonic);
+    var pixels: usize = 0;
     for (parts, 1..) |part, number| {
-        const picture = try readOne(gpa, reader, part, number, since, problem);
+        const picture = try readOne(gpa, reader, part, number, keep -| pixels, problem);
         list.appendAssumeCapacity(picture);
         tokens += picture.tokens();
+        pixels += picture.pixels.len;
         // Before the next one is decoded: a small file can be a large picture.
         if (tokens > room) return problem.say("The first {d} pictures alone are longer than the context.", .{number});
     }
     return list.toOwnedSlice(gpa);
 }
 
-/// One picture is decoded at a time: a large one needs hundreds of megabytes.
-var decoding: host_io.Mutex = .{};
+fn readOne(gpa: std.mem.Allocator, reader: *const Reader, part: Part, number: usize, room: usize, problem: *Problem) !Picture {
+    const name = Known.nameOf(reader, part);
+    const what = known.get(name) orelse what: {
+        const picture = try decode(gpa, reader, part, number, problem);
+        const what = Known.What{ .key = picture.key, .columns = picture.columns, .rows = picture.rows };
+        known.put(name, what);
+        if (picture.pixels.len <= room) return picture;
+        gpa.free(picture.pixels);
+        break :what what;
+    };
+    const again = try gpa.create(Again);
+    again.* = .{ .reader = reader, .part = part };
+    return .{ .key = what.key, .first = 0, .columns = what.columns, .rows = what.rows, .pixels = "", .source = &again.source };
+}
 
-/// The pictures that were read last, behind `decoding`. A client sends those of
-/// the whole conversation again with every turn, and to decode a screenshot
-/// takes tens of milliseconds.
-var recent: Recent = .{};
+/// The pictures that were decoded since the server started. A client sends those
+/// of the whole conversation again with every turn, to decode a screenshot takes
+/// tens of milliseconds, and an engine that goes on with the conversation needs
+/// no more of them than their places in the prompt.
+var known: Known = .{};
 
-const Recent = struct {
-    /// Counts the uses. A request reads it without `decoding`.
-    clock: std.atomic.Value(u64) = .init(0),
-    list: std.ArrayList(Entry) = .empty,
-    most_bytes: usize = 256 << 20,
+const Known = struct {
+    mutex: host_io.Mutex = .{},
+    map: std.AutoHashMapUnmanaged(Name, What) = .empty,
 
-    const Entry = struct { source: Source, picture: Picture, used: u64 };
+    /// When it is full, all leave: it is a megabyte, and what is in use comes
+    /// back with the next turn.
+    const most = 8192;
 
     /// Tells a request's text for a picture, and how it is read, from others.
-    const Source = [32]u8;
+    const Name = [32]u8;
+    const What = struct { key: u128, columns: u32, rows: u32 };
 
-    fn sourceOf(reader: *const Reader, part: Part) Source {
+    fn nameOf(reader: *const Reader, part: Part) Name {
         var hash = std.crypto.hash.Blake3.init(.{});
         // No two of `readers` have the same token for a picture.
         hash.update(reader.token);
         hash.update(&.{@backingInt(part.detail)});
         hash.update(part.url);
-        var source: Source = undefined;
-        hash.final(&source);
-        return source;
+        var name: Name = undefined;
+        hash.final(&name);
+        return name;
     }
 
-    fn get(self: *Recent, source: Source) ?Picture {
-        for (self.list.items) |*entry| if (std.mem.eql(u8, &entry.source, &source)) {
-            entry.used = self.tick();
-            return entry.picture;
-        };
-        return null;
+    fn get(self: *Known, name: Name) ?What {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.map.get(name);
     }
 
-    /// Keep a copy of `picture`. Those used longest ago make room, but none since
-    /// `since`: of a conversation that is too large, a part stays from turn to
-    /// turn instead of each picture pushing out the one that comes next.
-    fn keep(self: *Recent, gpa: std.mem.Allocator, source: Source, picture: Picture, since: u64) !void {
-        while (self.bytes() + picture.pixels.len > self.most_bytes) {
-            gpa.free(self.list.swapRemove(self.oldest(since) orelse return).picture.pixels);
-        }
-        try self.list.ensureUnusedCapacity(gpa, 1);
-        var copy = picture;
-        copy.pixels = try gpa.dupe(u8, picture.pixels);
-        self.list.appendAssumeCapacity(.{ .source = source, .picture = copy, .used = self.tick() });
-    }
-
-    fn oldest(self: *const Recent, since: u64) ?usize {
-        var found: ?usize = null;
-        for (self.list.items, 0..) |entry, i| {
-            if (entry.used <= since and (found == null or entry.used < self.list.items[found.?].used)) found = i;
-        }
-        return found;
-    }
-
-    fn bytes(self: *const Recent) usize {
-        var sum: usize = 0;
-        for (self.list.items) |entry| sum += entry.picture.pixels.len;
-        return sum;
-    }
-
-    fn tick(self: *Recent) u64 {
-        return self.clock.fetchAdd(1, .monotonic) + 1;
+    /// Without the memory for it, the next turn decodes it again.
+    fn put(self: *Known, name: Name, what: What) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.map.count() >= most) self.map.clearRetainingCapacity();
+        self.map.put(std.heap.smp_allocator, name, what) catch {};
     }
 };
 
-fn readOne(gpa: std.mem.Allocator, reader: *const Reader, part: Part, number: usize, since: u64, problem: *Problem) !Picture {
-    const source = Recent.sourceOf(reader, part);
-    decoding.lock();
-    defer decoding.unlock();
-    if (recent.get(source)) |known| {
-        var picture = known;
-        picture.pixels = try gpa.dupe(u8, known.pixels);
-        return picture;
+/// The file of a picture that comes without its pixels, for an encoder that has no
+/// rows of it.
+const Again = struct {
+    source: Picture.Source = .{ .decode = pixelsOf },
+    reader: *const Reader,
+    part: Part,
+
+    fn of(source: *const Picture.Source) *const Again {
+        return @alignCast(@fieldParentPtr("source", source));
     }
-    const picture = try decode(gpa, reader, part, number, problem);
-    // Without the memory for it, the next turn decodes it again.
-    recent.keep(std.heap.smp_allocator, source, picture, since) catch {};
-    return picture;
-}
+
+    fn pixelsOf(source: *const Picture.Source, gpa: std.mem.Allocator) anyerror![]const u8 {
+        var problem: Problem = .{};
+        return (try decode(gpa, of(source).reader, of(source).part, 0, &problem)).pixels;
+    }
+};
+
+/// One picture is decoded at a time: a large one needs hundreds of megabytes.
+var decoding: host_io.Mutex = .{};
 
 fn decode(gpa: std.mem.Allocator, reader: *const Reader, part: Part, number: usize, problem: *Problem) !Picture {
+    decoding.lock();
+    defer decoding.unlock();
     const file = try fileOf(gpa, part.url, number, problem);
     defer gpa.free(file);
     var whole = decoder.decode(gpa, file, .{}) catch |err| return switch (err) {
@@ -318,30 +328,17 @@ test "pictures take their marks' places in the prompt" {
     try testing.expectError(error.PictureMarks, place(testing.allocator, &.{ 92, 92, 92 }, ids, &list));
 }
 
-test "of a conversation with too many pictures, a part stays from turn to turn" {
-    const gpa = testing.allocator;
-    var list = Recent{ .most_bytes = 10 };
-    defer {
-        for (list.list.items) |entry| gpa.free(entry.picture.pixels);
-        list.list.deinit(gpa);
+test "known pictures leave all together when there are too many" {
+    var list: Known = .{};
+    defer list.map.deinit(std.heap.smp_allocator);
+    var name: Known.Name = @splat(0);
+    for (0..Known.most + 1) |i| {
+        std.mem.writeInt(u32, name[0..4], @intCast(i), .little);
+        try testing.expectEqual(null, list.get(name));
+        list.put(name, .{ .key = i, .columns = 1, .rows = 2 });
+        try testing.expectEqual(i, list.get(name).?.key);
     }
-    const Turn = struct {
-        fn found(kept: *Recent, sources: []const u8) !usize {
-            const since = kept.clock.load(.monotonic);
-            var n: usize = 0;
-            for (sources) |i| {
-                if (kept.get(@splat(i)) != null) n += 1 else try kept.keep(testing.allocator, @splat(i), .{ .key = i, .first = 0, .columns = 1, .rows = 1, .pixels = "rgb!" }, since);
-            }
-            return n;
-        }
-    };
-    try testing.expectEqual(0, try Turn.found(&list, &.{ 1, 2, 3, 4 }));
-    try testing.expectEqual(2, try Turn.found(&list, &.{ 1, 2, 3, 4 }));
-    try testing.expectEqual(2, try Turn.found(&list, &.{ 1, 2, 3, 4, 5 }));
-    // Another conversation takes the place of the one before.
-    try testing.expectEqual(0, try Turn.found(&list, &.{ 6, 7 }));
-    try testing.expectEqual(2, try Turn.found(&list, &.{ 6, 7 }));
-    try testing.expectEqual(7, list.get(@splat(7)).?.key);
+    try testing.expectEqual(1, list.map.count());
 }
 
 /// A grey PNG, 2 pixels wide and 1 high.
@@ -356,18 +353,32 @@ test "a data URL becomes pixels, and anything else says what is wrong" {
         try testing.expectEqual(list[0].columns * list[0].rows * r.side * r.side * 3, list[0].pixels.len);
         // The same file at the same size is the same picture.
         try testing.expectEqual(list[0].key, list[1].key);
-        // Sent again, they are not decoded again.
-        const known = recent.list.items.len;
+        // Sent again, they are decoded only for an encoder that asks.
         const again = try read(testing.allocator, r, &good, 200, &problem);
         defer free(testing.allocator, again);
-        try testing.expectEqual(known, recent.list.items.len);
-        for (list, again) |a, b| {
+        for (list, again) |*a, *b| {
+            try testing.expectEqual(null, a.source);
             try testing.expectEqual(a.key, b.key);
-            try testing.expectEqualSlices(u8, a.pixels, b.pixels);
-            try testing.expect(a.pixels.ptr != b.pixels.ptr);
+            try testing.expectEqual([2]u32{ a.columns, a.rows }, [2]u32{ b.columns, b.rows });
+            try testing.expectEqual(0, b.pixels.len);
+            for ([_]*const Picture{ a, b }) |p| {
+                const pixels = try p.open(testing.allocator);
+                defer p.close(testing.allocator, pixels);
+                try testing.expectEqualSlices(u8, a.pixels, pixels);
+            }
         }
     }
     const reader = &readers[0];
+    {
+        // Two new files, and room for the pixels of one.
+        const list = try readKeeping(testing.allocator, reader, &.{ .{ .url = "data:;base64," ++ small_png }, .{ .url = "data:;base64, " ++ small_png } }, 200, 28 * 28 * 3, &problem);
+        defer free(testing.allocator, list);
+        try testing.expectEqual(null, list[0].source);
+        const pixels = try list[1].open(testing.allocator);
+        defer list[1].close(testing.allocator, pixels);
+        try testing.expectEqual(0, list[1].pixels.len);
+        try testing.expectEqualSlices(u8, list[0].pixels, pixels);
+    }
     for ([_]struct { []const u8, []const u8 }{
         .{ "https://example.com/a.png", "in the request itself" },
         .{ "", "in the request itself" },

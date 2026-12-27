@@ -150,7 +150,8 @@ pub fn writeLine(out: *std.ArrayList(u8), allocator: std.mem.Allocator, index: u
 pub const header_line = "# index token nll rank top top_logprob engine_top engine_gap\n";
 
 /// Run the scoring on `fwd` (needs resetState, prefillBatched, decodeStep,
-/// readLogits and d.vocab, and openPictures for pictures) and write the result.
+/// readLogits and d.vocab; for pictures openPictures and closePictures) and write
+/// the result.
 /// @param fwd A native forward pass.
 /// @param path The scoring file.
 /// @param out_path Where the per-token lines go.
@@ -192,10 +193,9 @@ pub fn run(fwd: anytype, path: []const u8, out_path: []const u8, max_ctx: u32, a
         log.err("{s} needs {d} positions; pass -c {d} or more", .{ path, needed, needed });
         return error.ContextTooSmall;
     }
-    if (pictures) |p| {
-        if (comptime !@hasDecl(std.meta.Child(@TypeOf(fwd)), "openPictures")) return error.PicturesUnavailable;
-        try fwd.openPictures(0, p.list);
-    }
+    const reads_pictures = comptime @hasDecl(std.meta.Child(@TypeOf(fwd)), "openPictures");
+    if (pictures) |p| if (reads_pictures) try fwd.openPictures(0, p.list) else return error.PicturesUnavailable;
+    defer if (reads_pictures and pictures != null) fwd.closePictures(0);
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     var timer = try host_io.Timer.start();

@@ -170,9 +170,11 @@ pub const Pictures = struct {
                 self.encoder = try vision.Encoder.init(self.allocator, self.ctx, self.path orelse return error.PicturesUnavailable);
                 log.info("Picture encoder ready in {d:.0} ms; its weights stay in host memory", .{@as(f64, @floatFromInt(timer.lap())) / std.time.ns_per_ms});
             }
+            const pixels = try p.open(self.allocator);
+            defer p.close(self.allocator, pixels);
             const rows = try self.seen.add(self.allocator, p.key, p.tokens(), since);
             errdefer self.seen.drop();
-            try self.encoder.?.encode(p.columns, p.rows, p.pixels, rows);
+            try self.encoder.?.encode(p.columns, p.rows, pixels, rows);
             log.info("Picture of {d} x {d} tokens read in {d:.0} ms", .{ p.columns, p.rows, @as(f64, @floatFromInt(timer.lap())) / std.time.ns_per_ms });
         }
     }

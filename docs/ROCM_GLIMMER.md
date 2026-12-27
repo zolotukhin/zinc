@@ -129,8 +129,9 @@ model goes on reading, on an R9700:
   [for a long text](#on-a-16-gb-card).
 - **Reuse.** A picture is part of the text that a slot holds, so the next turn of a
   conversation does not read it again. The last 256 MiB of encoded pictures also stay in
-  system memory, about 10,000 tokens' worth, for other slots. So do 256 MiB of decoded
-  ones: a client sends all pictures of a conversation again with every turn.
+  system memory, about 10,000 tokens' worth, for other slots. A client sends all
+  pictures of a conversation again with every turn; the server knows those files and
+  does not decode them again.
 - **Drafts** work as in any other text.
 - **Not read:** videos, and pictures by a web address.
 

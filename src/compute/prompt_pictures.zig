@@ -29,8 +29,26 @@ pub const Picture = struct {
     /// Tokens along its sides.
     columns: u32,
     rows: u32,
-    /// Its red, green and blue bytes at that size, line by line.
+    /// Its red, green and blue bytes at that size, line by line. A picture that
+    /// the server has decoded before comes without them: `open` for the encoder.
     pixels: []const u8,
+    /// Set for a picture that comes without its pixels. This, and the file it
+    /// decodes, which is in the request's own text, live until the request has
+    /// finished.
+    source: ?*const Source = null,
+
+    pub const Source = struct {
+        decode: *const fn (self: *const Source, gpa: std.mem.Allocator) anyerror![]const u8,
+    };
+
+    /// Its pixels, until `close`.
+    pub fn open(self: *const Picture, gpa: std.mem.Allocator) ![]const u8 {
+        return if (self.source) |source| source.decode(source, gpa) else self.pixels;
+    }
+
+    pub fn close(self: *const Picture, gpa: std.mem.Allocator, pixels: []const u8) void {
+        if (self.source != null) gpa.free(pixels);
+    }
 
     pub fn tokens(self: *const Picture) u32 {
         return self.columns * self.rows;
