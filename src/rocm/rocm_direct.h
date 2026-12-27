@@ -63,6 +63,7 @@
     X(hsa_amd_memory_pool_allocate)         \
     X(hsa_amd_memory_pool_free)             \
     X(hsa_amd_agents_allow_access)          \
+    X(hsa_amd_register_system_event_handler) \
     X(hsa_amd_pointer_info)
 
 enum {
@@ -111,7 +112,8 @@ struct DirectQueue {
 };
 
 // The context whose queue is open. One at a time: freeing memory waits for it.
-static CudaCtx* direct_ctx;
+// Atomic, because direct_event reads it on a thread of the runtime.
+static _Atomic(CudaCtx*) direct_ctx;
 
 // hidden_* kernel arguments of code object version 5 (LLVM's AMDGPUUsage,
 // "Code Object V5 Metadata"), after the explicit ones at a multiple of 8.
@@ -142,6 +144,19 @@ static void direct_queue_error(hsa_status_t status, hsa_queue_t* queue, void* da
     CudaCtx* ctx = (CudaCtx*)data;
     direct_ok(ctx->dq, status, "direct queue");
     ctx->execution_failed = 1;
+}
+
+// ROCm 10.2 calls no queue's error callback for a memory fault, which stops all queues of
+// the process. It tells those who asked for system events, and HIP then ends the waits on
+// its own streams only. Without this one, the waits for the queue here would never end.
+static hsa_status_t direct_event(const hsa_amd_event_t* event, void* data) {
+    (void)data;
+    CudaCtx* ctx = direct_ctx;
+    if (ctx && event->event_type != HSA_AMD_SYSTEM_SHUTDOWN_EVENT) {
+        set_err("direct queue", event->event_type == HSA_AMD_GPU_MEMORY_FAULT_EVENT ? "a kernel used memory that is not mapped" : "the GPU failed");
+        ctx->execution_failed = 1;
+    }
+    return HSA_STATUS_ERROR; // not handled: whether the process ends is up to HIP's handler
 }
 
 static hsa_status_t direct_on_agent(hsa_agent_t agent, void* data) {
@@ -244,6 +259,9 @@ static int direct_open(CudaCtx* ctx) {
     dq->copy.name = (char*)"copy_f32";
     ctx->dq_refused = 0;
     direct_ctx = ctx;
+    // Once for the process: the runtime cannot take a handler back.
+    static int watching;
+    if (!watching) watching = dq->hsa_amd_register_system_event_handler(direct_event, NULL) == HSA_STATUS_SUCCESS;
     return 1;
 refused:
     direct_free(ctx);
