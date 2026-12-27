@@ -12,6 +12,12 @@
 //
 // Build and run on the ROCm node (docs/ROCM_NATIVE_CONTEXT.md has the line):
 //   validate_rocm_direct [launches [seed]]
+//
+// Or only this, with a word instead of the numbers:
+//   validate_rocm_direct fault
+// A launch writes far outside its buffer. The wait for it must end within seconds, with
+// the context marked as failed, so that a server says so instead of hanging. The kernel
+// logs a page fault of this process.
 #include "cuda_shim.h"
 
 #include <stdint.h>
@@ -19,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 enum { HALF = 1 << 16, WORDS = 2 * HALF, WINDOW = 4096 };
 typedef struct { uint32_t n, src_offset, dst_offset; } CopyPush;
@@ -69,8 +76,33 @@ static int same(uint32_t at, uint32_t n, const char* what, uint32_t step) {
     return 1;
 }
 
+// A launch that writes 8 GiB past the buffer.
+static int fault(void) {
+    alarm(60);
+    CudaCmd* cmd = cuda_begin_command(ctx);
+    launch(cmd, 0, HALF, 256, 1);
+    cuda_commit_and_wait(cmd);
+    if (cuda_execution_failed(ctx)) return 1;
+    cmd = cuda_begin_command(ctx);
+    launch(cmd, 0, 1u << 31, 256, 1);
+    launch(cmd, 0, HALF, 256, 1);
+    const double t0 = seconds();
+    cuda_commit_and_wait(cmd);
+    const double t1 = seconds();
+    const int noticed = cuda_execution_failed(ctx);
+    printf("a launch outside its buffer: %s after %.2f s\n", noticed ? "noticed" : "not noticed", t1 - t0);
+    fflush(stdout);
+    // Nothing on the way out may wait for the queue either.
+    cuda_free_buffer(buf);
+    cuda_free_pipeline(copy);
+    cuda_destroy(ctx);
+    printf("closed after another %.2f s\n%s\n", seconds() - t1, noticed ? "PASS" : "FAIL");
+    return !noticed;
+}
+
 int main(int argc, char** argv) {
-    const uint32_t launches = argc > 1 ? (uint32_t)atoi(argv[1]) : 100000;
+    const int only_fault = argc > 1 && !strcmp(argv[1], "fault");
+    const uint32_t launches = argc > 1 && !only_fault ? (uint32_t)atoi(argv[1]) : 100000;
     rng = argc > 2 ? strtoull(argv[2], NULL, 0) : 0x9e3779b97f4a7c15ull;
     if (!rng) rng = 1;
     ctx = cuda_init(0);
@@ -82,6 +114,7 @@ int main(int argc, char** argv) {
     if (!copy || !buf || !host) { fprintf(stderr, "setup: %s\n", cuda_last_error()); return 2; }
     const int direct = rocm_direct_launches(ctx, 1);
     printf("direct queue: %s\n", direct ? "open" : "not available, HIP's stream only");
+    if (only_fault) return fault();
 
     for (uint32_t i = 0; i < WORDS; ++i) model[i] = (uint32_t)i * 2654435761u;
     cuda_upload(ctx, buf, model, sizeof model);
