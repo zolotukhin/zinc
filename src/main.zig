@@ -3693,7 +3693,7 @@ fn buildCudaServeHealthJson(allocator: std.mem.Allocator, model_path: ?[]const u
     }, .{});
 }
 
-fn buildCudaServeModelsJson(allocator: std.mem.Allocator, model_path: ?[]const u8, context_length: u32, supports_thinking: bool, capability: anytype) ![]u8 {
+fn buildCudaServeModelsJson(allocator: std.mem.Allocator, model_path: ?[]const u8, context_length: u32, supports_thinking: bool, capability: anytype, does: ModelDoes) ![]u8 {
     const path = model_path orelse "zinc";
     const name = std.fs.path.basename(path);
     const catalog_entry = catalog_mod.findForLoadedModel(null, path, "");
@@ -3702,12 +3702,12 @@ fn buildCudaServeModelsJson(allocator: std.mem.Allocator, model_path: ?[]const u
         .display_name = if (catalog_entry) |item| item.display_name else name,
         .homepage_url = if (catalog_entry) |item| item.homepage_url else "",
     };
-    return buildAcceleratorModelsJson(allocator, &.{entry}, entry.id, context_length, supports_thinking, capability);
+    return buildAcceleratorModelsJson(allocator, &.{entry}, entry.id, context_length, supports_thinking, capability, does);
 }
 
 /// Build discovery from the installed inventory, including unloaded candidates.
 /// Paths remain internal; only an advertised opaque or catalog ID can activate.
-fn buildAcceleratorModelsJson(allocator: std.mem.Allocator, entries: []const accelerator_catalog.Entry, active_id: ?[]const u8, context_length: u32, supports_thinking: bool, capability: anytype) ![]u8 {
+fn buildAcceleratorModelsJson(allocator: std.mem.Allocator, entries: []const accelerator_catalog.Entry, active_id: ?[]const u8, context_length: u32, supports_thinking: bool, capability: anytype, does: ModelDoes) ![]u8 {
     const Info = struct {
         id: []const u8,
         object: []const u8 = "model",
@@ -3732,6 +3732,9 @@ fn buildAcceleratorModelsJson(allocator: std.mem.Allocator, entries: []const acc
         mtp_default_enabled: bool,
         mtp_request_control: bool = true,
         mtp_unavailable_reason: []const u8,
+        /// Agents send pictures only to a model that lists them here.
+        input_modalities: ?[]const []const u8,
+        output_modalities: ?[]const []const u8,
     };
     const data = try allocator.alloc(Info, entries.len);
     defer allocator.free(data);
@@ -3757,6 +3760,8 @@ fn buildAcceleratorModelsJson(allocator: std.mem.Allocator, entries: []const acc
             .supports_mtp = active and capability.supports_mtp,
             .mtp_default_enabled = active and capability.default_enabled,
             .mtp_unavailable_reason = if (active) capability.unavailable_reason else "Load this model to check MTP support.",
+            .input_modalities = if (!active) null else if (does.pictures) &.{ "text", "image" } else &.{"text"},
+            .output_modalities = if (active) &.{"text"} else null,
         };
     }
     return std.json.Stringify.valueAlloc(allocator, .{
@@ -3765,7 +3770,7 @@ fn buildAcceleratorModelsJson(allocator: std.mem.Allocator, entries: []const acc
         .supports_model_unload = true,
         .supports_model_pull = false,
         .data = data,
-    }, .{});
+    }, .{ .emit_null_optional_fields = false });
 }
 
 const ServeUsage = struct {
@@ -3952,7 +3957,7 @@ test "MTP serving health and model discovery report the same runtime capability"
     }) |capability| {
         const health = try buildCudaServeHealthJson(allocator, "/fixtures/Qwen3.8-27B-Q4_K_M.gguf", 8192, capability, .{ .pictures = true }, .{ .active_requests = 1, .queued_requests = 2, .uptime_seconds = 3 });
         defer allocator.free(health);
-        const models = try buildCudaServeModelsJson(allocator, "/fixtures/Qwen3.8-27B-Q4_K_M.gguf", 8192, true, capability);
+        const models = try buildCudaServeModelsJson(allocator, "/fixtures/Qwen3.8-27B-Q4_K_M.gguf", 8192, true, capability, .{ .pictures = true });
         defer allocator.free(models);
         var parsed_health = try std.json.parseFromSlice(std.json.Value, allocator, health, .{});
         defer parsed_health.deinit();
@@ -3967,6 +3972,7 @@ test "MTP serving health and model discovery report the same runtime capability"
         try std.testing.expectEqualStrings(capability.unavailable_reason, model.object.get("mtp_unavailable_reason").?.string);
         try std.testing.expect(model.object.get("active").?.bool);
         try std.testing.expect(model.object.get("supports_thinking_toggle").?.bool);
+        try std.testing.expectEqualStrings("image", model.object.get("input_modalities").?.array.items[1].string);
         // Keep the common discovery contract while adding MTP: the basename ID
         // is also health's active_model and never reveals a parent directory.
         try std.testing.expectEqualStrings("Qwen3.8-27B-Q4_K_M.gguf", model.object.get("id").?.string);
@@ -3993,7 +3999,7 @@ test "accelerator model discovery preserves reload candidates after unload and r
     };
     const capability = TestServeMtpCapability{ .supports_mtp = true, .default_enabled = true, .unavailable_reason = "" };
     for ([_]?[]const u8{ "first", null, "second" }) |active_id| {
-        const json = try buildAcceleratorModelsJson(allocator, &entries, active_id, 4096, true, capability);
+        const json = try buildAcceleratorModelsJson(allocator, &entries, active_id, 4096, true, capability, .{});
         defer allocator.free(json);
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
         defer parsed.deinit();
@@ -4012,6 +4018,8 @@ test "accelerator model discovery preserves reload candidates after unload and r
             try std.testing.expect(model.get("installed").?.bool);
             try std.testing.expect(model.get("can_activate").?.bool);
             try std.testing.expect(model.get("path") == null);
+            // Only the loaded model's are known: here text alone.
+            if (active) try std.testing.expectEqual(@as(usize, 1), model.get("input_modalities").?.array.items.len) else try std.testing.expect(model.get("input_modalities") == null);
         }
     }
     const idle = try buildCudaServeHealthJson(allocator, null, 0, TestServeMtpCapability{ .supports_mtp = false, .default_enabled = false, .unavailable_reason = "No model is loaded." }, .{}, .{});
@@ -4356,7 +4364,7 @@ fn handleServeConn(ctx: *ServeConnCtx) void {
         return;
     }
     if (req.method == .GET and std.mem.eql(u8, req.path, "/v1/models")) {
-        const body = buildAcceleratorModelsJson(ctx.allocator, manager.inventory.entries.items, active_id, active_context, if (current) |r| r.tokenizer.?.supportsThinkingToggle() else false, capability) catch {
+        const body = buildAcceleratorModelsJson(ctx.allocator, manager.inventory.entries.items, active_id, active_context, if (current) |r| r.tokenizer.?.supportsThinkingToggle() else false, capability, does) catch {
             conn.sendError(500, "server_error", "Failed to describe installed models") catch {};
             return;
         };

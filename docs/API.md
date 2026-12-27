@@ -273,7 +273,8 @@ In builds after 0.6.0, two models read pictures on ROCm: Qwen4 35B-A3B
   URL itself.
 
 `capabilities.image_input` in `/health` and `/v1/capabilities` says whether the
-loaded model reads pictures. A model that does not answers with a 400 instead of
+loaded model reads pictures, and in builds after 0.6.0 its `input_modalities` in
+`/v1/models` lists `image`. A model that does not answers with a 400 instead of
 leaving them out.
 
 ### Tool Calling
