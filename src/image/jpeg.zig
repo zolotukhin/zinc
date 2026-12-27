@@ -564,6 +564,8 @@ const ScanReader = struct {
             },
             .first_dc => {
                 dc.* +%= self.signed(try self.symbol(part.dc));
+                // A damaged file can make the sum too large for this. `<<` drops
+                // the bits that leave the word, in checked builds as well.
                 component.coefficients[index][0] = @truncate(dc.* << @intCast(scan.low));
             },
             .next_dc => component.coefficients[index][0] |= @as(i16, @intCast(self.take(1))) << @intCast(scan.low),
