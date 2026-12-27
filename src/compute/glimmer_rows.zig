@@ -336,13 +336,13 @@ test "tiles" {
 
 test "slots share what the card has left" {
     const gib = 1 << 30;
-    const slot = SlotMemory{ .fixed = 39 * 2 * 256 * 8192, .per_block = 13 * 2 * 8192 };
+    const slot = SlotMemory{ .fixed = 39 * 2 * 256 * 4160, .per_block = 13 * 2 * 4160 };
     // An R9700 beside the weights: 16.1 GiB.
-    try std.testing.expectEqual(@as(u32, 262144), slot.mostTokens(15 * gib, 4, 262144));
-    try std.testing.expectEqual(@as(u32, 1048576), slot.mostTokens(15 * gib, 1, 1048576));
-    try std.testing.expectEqual(@as(u32, 135168), slot.mostTokens(15 * gib, 8, 262144));
+    try std.testing.expectEqual(@as(u32, 524288), slot.mostTokens(15 * gib, 4, 524288));
+    try std.testing.expectEqual(@as(u32, 1048576), slot.mostTokens(15 * gib, 2, 1048576));
+    try std.testing.expectEqual(@as(u32, 282624), slot.mostTokens(15 * gib, 8, 524288));
     // A card with little left, and one with too little.
-    try std.testing.expectEqual(@as(u32, 0), slot.mostTokens(gib, 8, 262144));
+    try std.testing.expectEqual(@as(u32, 0), slot.mostTokens(gib / 2, 8, 262144));
     try std.testing.expectEqual(@as(u32, 5000), slot.mostTokens(gib, 1, 5000));
     for ([_]u64{ gib / 2, gib, 3 * gib, 7 * gib + 12345, 15 * gib }) |bytes| for (1..9) |n| {
         const slots: u32 = @intCast(n);

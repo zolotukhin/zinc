@@ -83,8 +83,8 @@ context and `--parallel 1` initially. Most ROCm models default to **2,048 tokens
 per slot**, even with `-c 0`. Managed Qwen4 35B-A3B defaults to 1,048,576 tokens
 (393,216 up to 0.6.0), Qwen 3.5, 3.6 and 3.8 and Inkling to 262,144, managed
 Gemma 4 26B-A4B to 262,144 with F32 K/V, 31B to 262,144 with Q8 past 131,072
-tokens where F32 cannot fit, and Muse Glimmer 1.5 30B to 262,144 in each of four
-slots, or in one on a 16 GB card.
+tokens where F32 cannot fit, and Muse Glimmer 1.5 30B to 524,288 in each of four
+slots, or in one on a 16 GB card (262,144 in 0.6.0).
 Qwen 3.5-3.8, Inkling and Gemma 4 lower theirs to what fits the card
 ([Qwen](ROCM_NATIVE_CONTEXT.md#qwen-35-36-and-38-the-262144-token-default),
 [Inkling](ROCM_NATIVE_CONTEXT.md#inkling-2-mini-the-262144-token-default));
@@ -111,7 +111,7 @@ asks for 2 to 8 ([serving](#qwen4-35b-a3b)), and Qwen 3.5-3.8 and Gemma 4 31B
 past 131,072 tokens, or at its default, unless it asks for more; those slots
 keep F32 K/V at the context that fits beside each other. Since 0.6.0,
 Muse Glimmer 1.5 has [an engine of its own](ROCM_GLIMMER.md) with four slots of
-262,144 tokens on a 32 GB card and one on a 16 GB card, and in builds after 0.6.0
+524,288 tokens on a 32 GB card and one on a 16 GB card, and in builds after 0.6.0
 it [reads pictures](ROCM_GLIMMER.md#pictures) there, as [Qwen4 does](#pictures). On the ordinary engine,
 which `ZINC_GLIMMER_PACKED=0` selects, it has one slot; given `--parallel`, each gets 2,048 tokens
 unless `-c` says otherwise.
@@ -137,7 +137,7 @@ a size tested on that card.
 | Model                    | Default context | What leaves the card                                            |
 | ------------------------ | --------------: | --------------------------------------------------------------- |
 | `qwen4-35b-a3b-q4k-m`    |       1,048,576 | Routed experts, except those in use, and both vocabulary tables |
-| `muse-glimmer-30b-q4k-m` |         262,144 | Its input embeddings, and some weights while the text is long   |
+| `muse-glimmer-30b-q4k-m` |         524,288 | Its input embeddings, and some weights while the text is long   |
 | `qwen38-27b-q4k-m`       |          11,264 | Input embeddings and the draft block                            |
 
 ```bash
@@ -238,8 +238,8 @@ then finds the card full, the driver moves the model out for a moment, and a
 reply stalls for about three seconds.
 
 Since 0.6.0, Glimmer 1.5 runs [on an engine of its
-own](ROCM_GLIMMER.md#on-a-16-gb-card), at 160 to 210 tok/s and with 262,144 tokens
-of context. The rest of this section is about the ordinary engine, which writes 34
+own](ROCM_GLIMMER.md#on-a-16-gb-card), at 160 to 210 tok/s and with 524,288 tokens
+of context (262,144 in 0.6.0). The rest of this section is about the ordinary engine, which writes 34
 tok/s and which `ZINC_GLIMMER_PACKED=0` selects.
 
 With that setting, Glimmer's default on this card is 114,688 tokens. Its global

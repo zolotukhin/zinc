@@ -53,11 +53,13 @@ const max_heads = plan.max_tree;
 /// Matrix rows of a panel, and panels of a launch group.
 pub const panel_rows = 16;
 pub const group_panels = 8;
-/// Bytes of a cache block: keys and values of 16 positions of a K/V head.
-pub const block_bytes = 8192;
+/// Bytes of a cache block, the keys and values of 16 positions of a K/V head,
+/// and of their scales.
+pub const block_bytes = memory.block_bytes;
+pub const scale_bytes = memory.scale_bytes;
 const partial_bytes = 8448;
 /// Tokens of a slot's context without `-c`, where the card has room for them.
-const default_context = 262144;
+const default_context = 524288;
 /// Device memory that stays free at least, for what HIP and others take later.
 const headroom = 128 << 20;
 /// Layers whose matrices share an allocation, except for `down`, which can
@@ -248,16 +250,44 @@ const Layer = struct {
     gate_up: Buffer = none,
     down: Buffer = none,
     /// Views of this layer's part of the caches and of the last pass's records.
-    cache: Buffer = none,
+    cache: Cache = .{},
     record: Buffer = none,
 };
 
 const none = Buffer{ .handle = null, .size = 0 };
 
+/// Blocks of texts and their scales, both [layer][slot][K/V head][block].
+pub const Cache = struct {
+    blocks: Buffer = none,
+    scales: Buffer = none,
+
+    /// `reserved`: the blocks get addresses only (memory.Pages).
+    pub fn init(ctx: ?*shim.CudaCtx, count: usize, reserved: bool) !Cache {
+        var self = Cache{ .blocks = try (if (reserved) buffer.reserveBuffer(ctx, count * block_bytes) else buffer.createBuffer(ctx, count * block_bytes)) };
+        errdefer self.deinit();
+        self.scales = try buffer.createBuffer(ctx, count * scale_bytes);
+        return self;
+    }
+
+    /// A view of `count` blocks.
+    fn part(self: *const Cache, first: usize, count: usize) !Cache {
+        return .{
+            .blocks = try buffer.aliasBuffer(&self.blocks, first * block_bytes, count * block_bytes),
+            .scales = try buffer.aliasBuffer(&self.scales, first * scale_bytes, count * scale_bytes),
+        };
+    }
+
+    pub fn deinit(self: *Cache) void {
+        buffer.freeBuffer(&self.blocks);
+        buffer.freeBuffer(&self.scales);
+    }
+};
+
 /// Bytes of a slot's ring in one sliding layer, and how many layers slide.
-const ring_bytes = kv_heads * (plan.ring / plan.block) * block_bytes;
+const ring_bytes = kv_heads * (plan.ring / plan.block) * (block_bytes + scale_bytes);
 const sliding_layers = n_layers - n_layers / 4;
-const slot_memory = plan.SlotMemory{ .fixed = sliding_layers * ring_bytes, .per_block = n_layers / 4 * kv_heads * block_bytes };
+const global_layers = n_layers / 4;
+const slot_memory = plan.SlotMemory{ .fixed = sliding_layers * ring_bytes, .per_block = global_layers * kv_heads * (block_bytes + scale_bytes) };
 
 /// Bytes of a layer's packed matrices: front, out, gate_up and down.
 const layer_sizes = [_]usize{ panelBytes(2 * attn_width + 2 * kv_heads * head_dim, width), panelBytes(width, attn_width), panelBytes(2 * inner, width), panelBytes(width, inner) };
@@ -302,7 +332,7 @@ const SlotCaches = struct {
         const e = self.engine;
         const piece = prompt_store.segment_rows / plan.block;
         var cmd = try e.beginCommand();
-        e.move(&cmd, &e.global, far, n_layers / 4, count, .{ .heads = kv_heads, .slots = e.slots, .slot = slot, .length = e.context_blocks, .first = first, .stride = piece, .at = first % piece, .save = @intFromBool(direction == .save) });
+        e.move(&cmd, &e.global, far, global_layers, count, .{ .heads = kv_heads, .slots = e.slots, .slot = slot, .length = e.context_blocks, .first = first, .stride = piece, .at = first % piece, .save = @intFromBool(direction == .save) });
         try finishCommand(&cmd);
     }
 
@@ -311,13 +341,13 @@ const SlotCaches = struct {
 
     pub fn ringBlockBytes(self: SlotCaches) usize {
         const heads_of_all: usize = if (self.engine.drafter != null) sliding_heads + draft_heads else sliding_heads;
-        return heads_of_all * block_bytes;
+        return heads_of_all * (block_bytes + scale_bytes);
     }
 
     /// The sliding layers' rings, then the drafter's.
     pub fn moveRings(self: SlotCaches, slot: u32, far: *const Buffer, first: u32, count: u32, direction: slot_texts.Direction) !void {
         const e = self.engine;
-        const own = @as(usize, sliding_heads) * count * block_bytes;
+        const own = @as(usize, sliding_heads) * count * (block_bytes + scale_bytes);
         var rest = none;
         defer buffer.freeBuffer(&rest);
         if (e.drafter != null) rest = try buffer.aliasBuffer(far, own, far.size - own);
@@ -348,9 +378,8 @@ pub const ForwardGlimmer = struct {
     head: Buffer = none,
     head_panels: u32,
 
-    /// K/V blocks, [layer of its kind][slot][K/V head][block].
-    sliding: Buffer = none,
-    global: Buffer = none,
+    sliding: Cache = .{},
+    global: Cache = .{},
     context_blocks: u32,
     /// Where the caches and the weights do not all fit (glimmer_memory.zig):
     /// what gives `global` its memory, how much there is of it while every
@@ -527,6 +556,8 @@ pub const ForwardGlimmer = struct {
         try self.allocateCaches();
         try self.matrices.set(self.awayWith(0) orelse return error.ContextDoesNotFit);
         log.info("Muse Glimmer 1.5, packed 4-bit weights: {d} slot(s) of {d} tokens, {d} rows a pass", .{ slots, self.max_ctx, max_rows });
+        // tools/benchmark_matched_mtp.py takes the format from here.
+        log.info("KV cache: q8, {d} bytes a token", .{slot_memory.per_block / plan.block});
         if (self.pages != null) {
             const beside = memory.Pages.mostTokens(@intCast(@max(0, self.cache_room)), 1, slots * self.max_ctx);
             if (beside > 0)
@@ -553,14 +584,19 @@ pub const ForwardGlimmer = struct {
         if (self.encoder) |*e| e.deinit();
         self.seen.deinit(self.allocator);
         if (self.staged.len > 0) buffer.freeHost(self.staged);
-        for (&self.layers) |*layer| for ([_]*Buffer{ &layer.front, &layer.out, &layer.gate_up, &layer.down, &layer.cache, &layer.record }) |b| buffer.freeBuffer(b);
+        for (&self.layers) |*layer| {
+            for ([_]*Buffer{ &layer.front, &layer.out, &layer.gate_up, &layer.down, &layer.record }) |b| buffer.freeBuffer(b);
+            layer.cache.deinit();
+        }
+        for ([_]*Cache{ &self.sliding, &self.global }) |cache| cache.deinit();
         for (&self.together) |*b| buffer.freeBuffer(b);
         for ([_]*Input{ &self.x, &self.x_out, &self.x_down }) |input| input.deinit();
         for (&self.logit_rows) |*b| buffer.freeBuffer(b);
         for ([_]*Buffer{
-            &self.lists,    &self.head,     &self.sliding,  &self.global,   &self.records, &self.tails,   &self.hidden,          &self.delta, &self.act,
-            &self.act_done, &self.queries,  &self.gates,    &self.partials, &self.best,    &self.results, &self.logits,          &self.fine,  &self.coarse,
-            &self.ids,      &self.row_plan, &self.spans[0], &self.spans[1], &self.kept,    &self.fresh,   &self.launcher.counts, &self.embed, &self.pictured,
+            &self.lists,    &self.head,            &self.records, &self.tails,    &self.hidden,   &self.delta,    &self.act,
+            &self.act_done, &self.queries,         &self.gates,   &self.partials, &self.best,     &self.results,  &self.logits,
+            &self.fine,     &self.coarse,          &self.ids,     &self.row_plan, &self.spans[0], &self.spans[1], &self.kept,
+            &self.fresh,    &self.launcher.counts, &self.embed,   &self.pictured,
         }) |b| buffer.freeBuffer(b);
         for (&self.pipes) |*pipe| pipeline.freePipeline(pipe);
         self.allocator.free(self.row);
@@ -710,7 +746,8 @@ pub const ForwardGlimmer = struct {
         };
         self.max_ctx = @min(want, most);
         self.context_blocks = memory.Pages.blocksOf(self.max_ctx);
-        self.pages = .{ .ctx = self.ctx, .cache = &self.global, .slots = self.slots, .piece_bytes = @as(usize, self.context_blocks) * block_bytes };
+        self.cache_room -= @as(i64, self.slots) * global_layers * kv_heads * self.context_blocks * scale_bytes;
+        self.pages = .{ .ctx = self.ctx, .cache = &self.global.blocks, .slots = self.slots, .piece_bytes = @as(usize, self.context_blocks) * block_bytes };
         // What every slot's whole context takes: no text shall fail for want of host memory once it runs.
         const all = self.slots * self.pages.?.bytesOf(memory.Pages.stepsFor(self.max_ctx));
         try self.matrices.copyOut(self.awayWith(@intCast(all)) orelse return error.ContextDoesNotFit);
@@ -825,15 +862,6 @@ pub const ForwardGlimmer = struct {
             try self.matrices.set(away);
             if (pages.grow(slot, steps)) break else |_| self.cache_room -= @intCast(4 * self.matrices.bytes);
         }
-        // Attention multiplies masked positions by zero, so they must hold numbers.
-        var cmd = try self.beginCommand();
-        const Clear = struct { engine: *ForwardGlimmer, cmd: *command.CudaCommand };
-        try pages.eachNew(slot, had, Clear{ .engine = self, .cmd = &cmd }, struct {
-            fn clearPages(to: Clear, view: *const Buffer) void {
-                to.engine.clear(to.cmd, view);
-            }
-        }.clearPages);
-        try finishCommand(&cmd);
     }
 
     /// How much memory a slot keeps when its next text needs `steps` steps: also
@@ -851,20 +879,19 @@ pub const ForwardGlimmer = struct {
 
     fn allocateCaches(self: *ForwardGlimmer) !void {
         const ctx = self.ctx;
-        const sliding_layer: usize = @as(usize, self.slots) * ring_bytes;
-        const global_layer: usize = @as(usize, self.slots) * kv_heads * self.context_blocks * block_bytes;
-        self.sliding = try buffer.createBuffer(ctx, sliding_layers * sliding_layer);
-        self.global = try (if (self.pages == null) buffer.createBuffer(ctx, n_layers / 4 * global_layer) else buffer.reserveBuffer(ctx, n_layers / 4 * global_layer));
+        const sliding_layer = @as(usize, self.slots) * kv_heads * (plan.ring / plan.block);
+        const global_layer = @as(usize, self.slots) * kv_heads * self.context_blocks;
+        self.sliding = try .init(ctx, sliding_layers * sliding_layer, false);
+        self.global = try .init(ctx, global_layers * global_layer, self.pages != null);
         for (&self.layers, 0..) |*layer, l| {
             layer.cache = if (kindOf(l) == .global)
-                try buffer.aliasBuffer(&self.global, l / 4 * global_layer, global_layer)
+                try self.global.part(l / 4 * global_layer, global_layer)
             else
-                try buffer.aliasBuffer(&self.sliding, (l - l / 4) * sliding_layer, sliding_layer);
+                try self.sliding.part((l - l / 4) * sliding_layer, sliding_layer);
         }
-        // Attention multiplies masked positions by zero, so they must hold numbers.
+        // Attention multiplies masked positions by zero, so their scales must be numbers. Any byte is one.
         var cmd = try command.beginCommand(ctx);
-        for ([_]*const Buffer{ &self.sliding, &self.tails, &self.records, &self.act_done }) |b| self.clear(&cmd, b);
-        if (self.pages == null) self.clear(&cmd, &self.global);
+        for ([_]*const Buffer{ &self.sliding.scales, &self.global.scales, &self.tails, &self.act_done }) |b| self.clear(&cmd, b);
         try finishCommand(&cmd);
     }
 
@@ -873,7 +900,7 @@ pub const ForwardGlimmer = struct {
         const f = @sizeOf(f32);
         const record: usize = plan.max_tree * kv_heads * 512;
         self.records = try buffer.createBuffer(ctx, n_layers * record);
-        self.tails = try buffer.createBuffer(ctx, plan.max_tree * kv_heads * 2 * block_bytes);
+        self.tails = try buffer.createBuffer(ctx, plan.max_tree * kv_heads * 2 * (block_bytes + scale_bytes));
         for (&self.layers, 0..) |*layer, l| layer.record = try buffer.aliasBuffer(&self.records, l * record, record);
         self.hidden = try buffer.createBuffer(ctx, max_rows * width * f);
         self.delta = try buffer.createBuffer(ctx, max_rows * width * f);
@@ -1017,14 +1044,15 @@ pub const ForwardGlimmer = struct {
             self.launcher.expect(&layer.front);
             self.norm(&cmd, if (l > 0) self.layers[l - 1].after_ffn else null, layer.attn_norm, .{ .rows = n, .tiles = t.count, .tap = tap });
             self.launch(&cmd, wide(Kernel, "glimmer_front", t.width), .{ across, 2 * heads + 2 * kv_heads, 1 }, 256, &.{
-                &layer.front, &self.x.values, &self.x.scales, &self.row_plan, layer.q_norm,  layer.k_norm, &self.fine,
-                &self.coarse, &self.queries,  &self.gates,    &layer.cache,   &layer.record, &self.tails,
+                &layer.front, &self.x.values, &self.x.scales, &self.row_plan,      layer.q_norm,        layer.k_norm,  &self.fine,
+                &self.coarse, &self.queries,  &self.gates,    &layer.cache.blocks, &layer.cache.scales, &layer.record, &self.tails,
             }, FrontPush{
                 .tiles = t.count,
                 .rows = n,
                 .rope = @intFromBool(kind == .sliding),
                 .eps = self.eps,
-                .query_scale = query_scale,
+                // The products of queries and keys are 128 times as large (spread in glimmer.cu).
+                .query_scale = query_scale / head_dim,
                 .slot_blocks = kv_heads * head_blocks,
                 .head_blocks = head_blocks,
                 .block_mask = block_mask,
@@ -1045,10 +1073,10 @@ pub const ForwardGlimmer = struct {
                     else => .glimmer_attention_fold_r8,
                 };
                 self.launch(&cmd, kernel, tasks, 256, &.{
-                    &self.queries, &layer.cache, &self.tails, &self.row_plan, spans, &self.gates, &self.x_out.values, &self.x_out.scales,
+                    &self.queries, &layer.cache.blocks, &layer.cache.scales, &self.tails, &self.row_plan, spans, &self.gates, &self.x_out.values, &self.x_out.scales,
                 }, FoldPush{ .view = view, .tiles = t.count });
             } else {
-                self.launch(&cmd, .glimmer_attention, tasks, 512, &.{ &self.queries, &layer.cache, &self.tails, &self.row_plan, spans, &self.partials }, AttentionPush{ .view = view, .spans = plan.max_spans });
+                self.launch(&cmd, .glimmer_attention, tasks, 512, &.{ &self.queries, &layer.cache.blocks, &layer.cache.scales, &self.tails, &self.row_plan, spans, &self.partials }, AttentionPush{ .view = view, .spans = plan.max_spans });
                 self.launch(&cmd, .glimmer_finish, .{ n, 1, 1 }, 512, &.{ &self.partials, &self.gates, &self.row_plan, &self.x_out.values, &self.x_out.scales }, FinishPush{
                     .tiles = t.count,
                     .spans = plan.max_spans,
@@ -1163,14 +1191,14 @@ pub const ForwardGlimmer = struct {
 
     /// Copy `count` blocks of a slot's K/V heads in `layers` layers of a cache to
     /// system memory, or back.
-    fn move(self: *ForwardGlimmer, cmd: *command.CudaCommand, cache: *const Buffer, far: *const Buffer, layers: u32, count: u32, push: MovePush) void {
-        self.launchAlone(cmd, .glimmer_move, .{ layers * push.heads, count, 1 }, 256, &.{ cache, far }, push);
+    fn move(self: *ForwardGlimmer, cmd: *command.CudaCommand, cache: *const Cache, far: *const Buffer, layers: u32, count: u32, push: MovePush) void {
+        self.launchAlone(cmd, .glimmer_move, .{ layers * push.heads, count, 1 }, 256, &.{ &cache.blocks, &cache.scales, far }, push);
     }
 
     /// Give the caches, and the drafter, the `n` rows that `keep` chose from the last pass.
     fn settle(self: *ForwardGlimmer, cmd: *command.CudaCommand, n: u32) void {
         if (n == 0) return;
-        self.launchAlone(cmd, .glimmer_commit, .{ n, n_layers, 1 }, 256, &.{ &self.records, &self.sliding, &self.global, &self.kept }, CommitPush{
+        self.launchAlone(cmd, .glimmer_commit, .{ n, n_layers, 1 }, 256, &.{ &self.records, &self.sliding.blocks, &self.sliding.scales, &self.global.blocks, &self.global.scales, &self.kept }, CommitPush{
             .record_rows = plan.max_tree,
             .slots = self.slots,
             .window_blocks = plan.ring / plan.block,
@@ -1284,7 +1312,7 @@ pub const ForwardGlimmer = struct {
     /// system memory, from where their next turn goes on.
     pub fn keepPrompts(self: *ForwardGlimmer) void {
         if (!self.texts.reuse) return;
-        const piece = n_layers / 4 * kv_heads * (prompt_store.segment_rows / plan.block) * block_bytes;
+        const piece = prompt_store.segment_rows / plan.block * slot_memory.per_block;
         const budget = prompt_memory.budget(piece, self.max_ctx);
         if (budget == 0) return;
         self.texts.keepTexts(budget, piece);
@@ -1691,17 +1719,17 @@ fn groupsOf(n: u32, size: u32) u32 {
 
 test "the plan of `zinc --check` is what the engine takes" {
     const Case = struct { asked: ?u32 = null, slots: u32, free: f64, small: bool = false, context: u32, held: f64, host: f64 = 0 };
-    // GiB that servers held on 2026-12-26, on an R9700 and an RX 9070 XT, less
+    // GiB that servers held on 2026-12-27, on an R9700 and an RX 9070 XT, less
     // the 0.25 that were taken when `zinc --check` had started. The last three
     // fill the card.
     for ([_]Case{
-        .{ .slots = 4, .free = 31.6, .context = 262144, .held = 29.23 },
-        .{ .slots = 1, .free = 31.6, .context = 262144, .held = 18.78 },
-        .{ .asked = 1048576, .slots = 1, .free = 31.6, .context = 1048576, .held = 28.53 },
-        .{ .asked = 16384, .slots = 8, .free = 31.6, .context = 16384, .held = 18.78 },
-        .{ .slots = 8, .free = 31.6, .context = 176128, .held = 31.45, .host = 3.26 },
-        .{ .slots = 1, .free = 15.62, .small = true, .context = 262144, .held = 15.45, .host = 3.3 },
-        .{ .slots = 3, .free = 15.62, .small = true, .context = 98304, .held = 15.45, .host = 4.2 },
+        .{ .slots = 4, .free = 31.6, .context = 524288, .held = 29.00 },
+        .{ .slots = 1, .free = 31.6, .context = 524288, .held = 18.75 },
+        .{ .asked = 1048576, .slots = 1, .free = 31.6, .context = 1048576, .held = 22.05 },
+        .{ .asked = 16384, .slots = 8, .free = 31.6, .context = 16384, .held = 17.09 },
+        .{ .slots = 8, .free = 31.6, .context = 360448, .held = 31.45, .host = 3.26 },
+        .{ .slots = 1, .free = 15.62, .small = true, .context = 524288, .held = 15.45, .host = 3.3 },
+        .{ .slots = 3, .free = 15.62, .small = true, .context = 212992, .held = 15.45, .host = 4.2 },
     }) |case| {
         const gib = 1 << 30;
         const p = ForwardGlimmer.planned(202048, 1048576, case.asked, case.slots, @trunc(case.free * gib), case.small, true, true).?;
@@ -1712,7 +1740,7 @@ test "the plan of `zinc --check` is what the engine takes" {
         try std.testing.expectApproxEqAbs(case.held, held, 0.05);
         try std.testing.expectApproxEqAbs(case.host, host, 0.3);
     }
-    try std.testing.expect(ForwardGlimmer.planned(202048, 1048576, 400000, 1, 15 << 30, true, true, true) == null);
+    try std.testing.expect(ForwardGlimmer.planned(202048, 1048576, 700000, 1, 15 << 30, true, true, true) == null);
     // Without memory in the host, only what fits beside all weights.
-    try std.testing.expectEqual(77824, ForwardGlimmer.planned(202048, 1048576, null, 1, 15995 << 20, true, true, false).?.context);
+    try std.testing.expectEqual(172032, ForwardGlimmer.planned(202048, 1048576, null, 1, 15995 << 20, true, true, false).?.context);
 }

@@ -103,7 +103,7 @@ any token, since its results do not depend on how a prompt is cut:
 | Qwen 3.5-3.8 |            4,096 | recurrent state, convolution history and offsets, NextN boundary state              | VRAM, 157 MB for the 27B  |
 | Qwen4        |            2,048 | the same, its PLE convolution history and its MTP head's residual                   | VRAM, 66 MB a slot        |
 | Inkling      |            1,024 | convolution histories, the sliding windows' rows, and its drafter's if it read them | system memory, 182-190 MB |
-| Glimmer      |              any | the sliding layers' rows at the end of the prompt, and its drafter's                | system memory, 142-248 MB |
+| Glimmer      |              any | the sliding layers' rows at the end of the prompt, and its drafter's                | system memory, 72-126 MB  |
 
 A later request must have the exact same token prefix and execution mode to
 restore such a checkpoint. A failed prefill invalidates it. This keeps chunk
@@ -124,7 +124,7 @@ packed engine, with one slot or several:
 - **Its rows stay in VRAM.** Only those the next request writes over are copied
   to system memory first: 13,376 bytes a token for Qwen4 with the Q8 cache,
   39,168 for Qwen 3.8 27B with it, 32,768 for Inkling, 36,864 with its
-  drafter, and 13,312 for Glimmer. The checkpoint's state goes there as well.
+  drafter, and 6,760 for Glimmer. The checkpoint's state goes there as well.
   On a 16 GB card Qwen4's experts take that VRAM back, so there all of its rows on
   the card are copied, 2.8 GiB at most. Those past 262,144 tokens are in system
   memory already and stay where they are.

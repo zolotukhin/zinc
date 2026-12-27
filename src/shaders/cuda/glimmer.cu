@@ -13,9 +13,11 @@
 //   inputs       [group][tile] 4,096 bytes: int8 values 16 a + b as a plane of all a (signed) and one of all b, 2,048 bytes
 //                each, with a row's nibbles where the weights have a matrix row's.
 //   input scales [group][tile] 256 bytes: row j, 16 bytes: scale x the group's sum, the same again, scale x 2^-46, again.
-//   queries      [row][K/V head] 4,096 bytes: 16 dimensions s, lane l, 16 bytes: query j, dimensions 16 s + 8 h + 0..7, F16.
-//   keys/values  [K/V head][16 positions] 8,192 bytes: keys as the queries, j a position; then values: 16 dimensions s,
-//                lane l, 16 bytes: dimension 16 s + j of positions 8 h + 0..7, F16.
+//   queries      [row][K/V head] 4,096 bytes: 32 dimensions p, lane l, 16 int8: query j, dimensions 32 p + 8 h + 0..7, then
+//                32 p + 16 + 8 h + 0..7. From 2,048 on: the queries' scales, F32.
+//   keys/values  [K/V head][16 positions] 4,096 bytes: keys as the queries, j a position; then values: 32 dimensions p, lane l,
+//                16 bytes: dimension 32 p + j of positions 8 h + 0..7, then dimension 32 p + 16 + j, each int8 + 128.
+//   row scales   [K/V head][16 positions] 64 bytes: the scale of each position's key, then of its value, F16.
 #if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
 #include <hip/hip_runtime.h>
 #pragma clang fp contract(off)
@@ -29,6 +31,8 @@ typedef _Float16 F16x8 __attribute__((ext_vector_type(8)));
 typedef float F32x8 __attribute__((ext_vector_type(8)));
 
 constexpr unsigned kWidth = 6656, kInner = 19968, kHeads = 32, kHead = 128, kAttn = kHeads * kHead;
+constexpr unsigned kBlock = 4096u, kValues = 2048u; // bytes of 16 positions of a K/V head, and where the values begin
+constexpr unsigned kScales = 64u, kOwn = kBlock + kScales; // of their scales; of a block that has its scales behind it
 constexpr float kLog2E = 1.4426950408889634f;
 
 __device__ __forceinline__ float half_to_float(unsigned v) { return (float)__builtin_bit_cast(_Float16, (unsigned short)v); }
@@ -394,22 +398,90 @@ __device__ __forceinline__ void norm_and_turn(float (&F)[TILES][8], float (*sums
         }
     }
 }
-__device__ __forceinline__ uint4 eight_halves(const float (&v)[8], float by) {
-    return make_uint4(halves(v[0] * by, v[1] * by), halves(v[2] * by, v[3] * by), halves(v[4] * by, v[5] * by), halves(v[6] * by, v[7] * by));
+__device__ __forceinline__ void eight_sums(float (&v)[8]) {
+    #pragma unroll
+    for (unsigned d = 1; d < 8; d *= 2)
+        #pragma unroll
+        for (unsigned i = 0; i < 8; ++i) if ((i & d) == 0u) {
+            const float a = v[i], b = v[i + d];
+            v[i] = __fadd_rn(a, b);
+            v[i + d] = __fsub_rn(a, b);
+        }
 }
-// Where in a block of keys and values this thread's eight dimensions go for position `at` of its 16, and how.
-__device__ __forceinline__ unsigned block_place(bool value, unsigned at) {
-    const unsigned lane = threadIdx.x & 31u, wave = threadIdx.x >> 5, half = lane >> 4;
-    return value ? 4096u + wave * 512u + ((at >> 3) * 16u + half * 8u) * 16u + (at & 7u) * 2u : wave * 512u + (half * 16u + at) * 16u;
+// Turn the 128 values of each query or key by a Hadamard matrix, so that every new one is a sum of all, with signs. The
+// product of a query and a key is then just 128 times what it was. The largest value of a row decides the scale of all 128
+// int8 values, and among sums it stands out less: 2.8 instead of 3.4 times the root mean square of a key.
+template <unsigned TILES>
+__device__ __forceinline__ void spread(float (&F)[TILES][8], float* stage) {
+    const unsigned lane = threadIdx.x & 31u, wave = threadIdx.x >> 5;
+    __syncthreads();
+    #pragma unroll
+    for (unsigned t = 0; t < TILES; ++t) {
+        eight_sums(F[t]);
+        #pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+            const float other = across(F[t][i]);
+            stage[t * 2048u + i * 256u + wave * 32u + lane] = lane < 16u ? __fadd_rn(F[t][i], other) : __fsub_rn(other, F[t][i]);
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned t = 0; t < TILES; ++t) {
+        #pragma unroll
+        for (unsigned k = 0; k < 8; ++k) F[t][k] = stage[t * 2048u + wave * 256u + k * 32u + lane];
+        eight_sums(F[t]);
+    }
 }
-__device__ __forceinline__ void put_eight(u8* to, bool value, uint4 packed) {
+// The scale of each row's 128 values as int8. It is rounded up to 7 significant bits: so no value passes 127, and 1,152 times
+// the scale is an F16 number too (eight_values).
+template <unsigned TILES>
+__device__ __forceinline__ void row_scales(const float (&F)[TILES][8], float (*tops)[TILES][16], float (&scale)[TILES]) {
+    const unsigned lane = threadIdx.x & 31u, wave = threadIdx.x >> 5, j = lane & 15u;
+    __syncthreads();
+    #pragma unroll
+    for (unsigned t = 0; t < TILES; ++t) {
+        float top = 0.0f;
+        for (unsigned i = 0; i < 8; ++i) top = fmaxf(top, fabsf(F[t][i]));
+        top = fmaxf(top, across(top));
+        if (lane < 16u) tops[wave][t][j] = top;
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned t = 0; t < TILES; ++t) {
+        float top = 0.0f;
+        for (unsigned k = 0; k < 8; ++k) top = fmaxf(top, tops[k][t][j]);
+        scale[t] = __uint_as_float(__float_as_uint(fmaxf(top * (1.0f / 127.0f), 0x1p-14f)) + 0x1ffffu & ~0x1ffffu);
+    }
+}
+__device__ __forceinline__ uint2 eight_bytes(const float (&v)[8], float scale) {
+    const float inverse = __builtin_amdgcn_rcpf(scale);
+    unsigned b[8];
+    // Adding 1.5 x 2^23 rounds to a whole number and leaves it in the low byte.
+    for (unsigned i = 0; i < 8; ++i) b[i] = __float_as_uint(__fmaf_rn(v[i], inverse, 12582912.0f)) & 255u;
+    return make_uint2(b[0] | b[1] << 8 | b[2] << 16 | b[3] << 24, b[4] | b[5] << 8 | b[6] << 16 | b[7] << 24);
+}
+// Where among a head's 16 queries, or keys, this thread's eight dimensions of number `at` go.
+__device__ __forceinline__ unsigned byte_place(unsigned at) {
+    const unsigned lane = threadIdx.x & 31u, wave = threadIdx.x >> 5;
+    return (wave >> 1) * 512u + ((lane & 16u) + at) * 16u + (wave & 1u) * 8u;
+}
+__device__ __forceinline__ void put_query(u8* queries, unsigned at, uint2 bytes, float scale) {
+    *(uint2*)(queries + byte_place(at)) = bytes;
+    if (threadIdx.x < 16u) *(float*)(queries + 2048u + at * 4u) = scale;
+}
+// The same of a key or value to position `at` of a block, and its scale.
+__device__ __forceinline__ void put_row(u8* block, u8* scales, bool value, unsigned at, uint2 bytes, float scale) {
+    const unsigned lane = threadIdx.x & 31u, wave = threadIdx.x >> 5;
+    if (wave == 0u && lane < 16u) *(unsigned short*)(scales + (value ? 32u : 0u) + at * 2u) = float_to_half(scale);
     if (!value) {
-        *(uint4*)to = packed;
+        *(uint2*)(block + byte_place(at)) = bytes;
         return;
     }
-    unsigned short* v = (unsigned short*)to;
-    v[0] = packed.x; v[8] = packed.x >> 16; v[16] = packed.y; v[24] = packed.y >> 16;
-    v[32] = packed.z; v[40] = packed.z >> 16; v[48] = packed.w; v[56] = packed.w >> 16;
+    u8* to = block + kValues + (wave >> 1) * 512u + (wave & 1u) * 8u + ((at >> 3) * 16u + (lane >> 4) * 8u) * 16u + (at & 7u);
+    for (unsigned i = 0; i < 4; ++i) {
+        to[i * 16u] = bytes.x >> i * 8u;
+        to[i * 16u + 64u] = bytes.y >> i * 8u;
+    }
 }
 
 struct FrontPush {
@@ -424,7 +496,7 @@ struct FrontPush {
 // grid = {tiles / TILES, 68}, 256 threads.
 template <unsigned TILES>
 __device__ __forceinline__ void front(const u8* w, const u8* x, const u8* xs, const Row* rows, const float* q_norm, const float* k_norm, const float2* fine,
-                                      const float2* coarse, u8* queries, float* gates, u8* cache, u8* record, u8* tails, FrontPush pc) {
+                                      const float2* coarse, u8* queries, float* gates, u8* cache, u8* scales, u8* record, u8* tails, FrontPush pc) {
     __shared__ unsigned stage[2][TILES][1024];
     const unsigned lane = threadIdx.x & 31u, wave = threadIdx.x >> 5, half = lane >> 4, j = lane & 15u;
     const unsigned first = blockIdx.x * TILES, head = blockIdx.y;
@@ -450,25 +522,34 @@ __device__ __forceinline__ void front(const u8* w, const u8* x, const u8* xs, co
             pos[t] = row < pc.rows ? rows[row].pos : 0u;
         }
         norm_and_turn<TILES>(F, (float (*)[TILES][16])stage, query ? q_norm : k_norm, pos, pc.rope != 0u, fine, coarse, pc.eps);
+        spread<TILES>(F, (float*)stage);
     }
+    float scale[TILES];
+    row_scales<TILES>(F, (float (*)[TILES][16])stage, scale);
     #pragma unroll
     for (unsigned t = 0; t < TILES; ++t) {
         const unsigned row = (first + t) * 16u + j;
         if (row >= pc.rows) continue;
-        const uint4 packed = eight_halves(F[t], query ? pc.query_scale : 1.0f);
+        uint2 bytes = eight_bytes(F[t], scale[t]);
         if (query) {
-            *(uint4*)(queries + ((size_t)row * 2u + head / 16u) * 4096u + wave * 512u + (half * 16u + head % 16u) * 16u) = packed;
+            put_query(queries + ((size_t)row * 2u + head / 16u) * 4096u, head % 16u, bytes, scale[t] * pc.query_scale);
             continue;
         }
+        if (value) bytes = make_uint2(bytes.x ^ 0x80808080u, bytes.y ^ 0x80808080u);
         const Row r = rows[row];
-        const unsigned kv_head = head & 1u, block = r.pos >> 4, place = block_place(value, r.pos & 15u);
+        const unsigned kv_head = head & 1u, block = r.pos >> 4, at = r.pos & 15u;
         if (r.tail == ~0u) {
-            put_eight(cache + ((size_t)r.slot * pc.slot_blocks + kv_head * pc.head_blocks + (block & pc.block_mask)) * 8192u + place, value, packed);
+            const size_t own = (size_t)r.slot * pc.slot_blocks + kv_head * pc.head_blocks + (block & pc.block_mask);
+            put_row(cache + own * kBlock, scales + own * kScales, value, at, bytes, scale[t]);
             continue;
         }
-        *(uint4*)(record + ((size_t)row * 2u + kv_head) * 512u + (value ? 256u : 0u) + wave * 32u + half * 16u) = packed;
-        for (unsigned k = 0; k < 2; ++k) for (unsigned bits = r.below[k]; bits != 0u; bits &= bits - 1u)
-            put_eight(tails + ((size_t)(k * 32u + __ffs((int)bits) - 1) * 4u + kv_head * 2u + (block - r.tail)) * 8192u + place, value, packed);
+        u8* kept = record + ((size_t)row * 2u + kv_head) * 512u;
+        *(uint2*)(kept + (value ? 128u : 0u) + wave * 16u + half * 8u) = bytes;
+        if (wave == 0u && half == 0u) *(unsigned short*)(kept + 256u + (value ? 2u : 0u)) = float_to_half(scale[t]);
+        for (unsigned k = 0; k < 2; ++k) for (unsigned bits = r.below[k]; bits != 0u; bits &= bits - 1u) {
+            u8* own = tails + ((size_t)(k * 32u + __ffs((int)bits) - 1) * 4u + kv_head * 2u + (block - r.tail)) * kOwn;
+            put_row(own, own + kBlock, value, at, bytes, scale[t]);
+        }
     }
 }
 
@@ -677,22 +758,72 @@ struct AttentionPush { unsigned window, slot_blocks, head_blocks, block_mask, sp
 constexpr unsigned kPartial = 8448u; // bytes: 8 x 16 dimensions of 16 queries, then (largest score, sum) of each query
 __device__ __forceinline__ F16x8 as_halves(uint4 v) { return __builtin_bit_cast(F16x8, v); }
 
-// This thread's 32 of the 16 KB of keys (or values, at 4,096) of the four blocks of 16 positions from `block` on.
-__device__ __forceinline__ void load_stride(uint4 (&out)[2], const u8* cache, unsigned block, unsigned mask, unsigned at) {
-    const unsigned tid = threadIdx.x, offset = at + (tid & 255u) * 16u;
-    out[0] = load4(cache + (size_t)(block + (tid >> 8) & mask) * 8192u + offset);
-    out[1] = load4(cache + (size_t)(block + 2u + (tid >> 8) & mask) * 8192u + offset);
+// dot += 32 dimensions of keys 8 h + i times those of query j.
+__device__ __forceinline__ void add_dots(I32x8& dot, uint4 keys, uint4 query) {
+    dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, I8x8{(int)keys.x, (int)keys.y}, true, I8x8{(int)query.x, (int)query.y}, dot, false);
+    dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, I8x8{(int)keys.z, (int)keys.w}, true, I8x8{(int)query.z, (int)query.w}, dot, false);
 }
-__device__ __forceinline__ void stage_stride(unsigned (&stage)[4096], const uint4 (&in)[2]) {
-    const unsigned tid = threadIdx.x;
-    *(uint4*)&stage[tid * 4u] = in[0];
-    *(uint4*)&stage[2048u + tid * 4u] = in[1];
+// The scores of eight keys from these products and the scales.
+__device__ __forceinline__ F32x8 scores(const I32x8& dot, float query_scale, uint4 key_scales) {
+    const F16x8 scale = as_halves(key_scales);
+    F32x8 v;
+    #pragma unroll
+    for (unsigned i = 0; i < 8; ++i) v[i] = __fmul_rn(__fmul_rn((float)dot[i], query_scale), (float)scale[i]);
+    return v;
+}
+// Two dimensions of eight values as F16 numbers. Below the byte 0x64, a value's byte makes the number 1,024 + byte.
+// 1,152 scales are finite up to a scale of 56, which is a value of 7,100. The weights allow no text a value above 97, and above
+// 422 in the drafter.
+__device__ __forceinline__ void eight_values(F16x8 (&v)[2], uint4 bytes, uint4 scales) {
+    const F16x8 scale = as_halves(scales), zero = scale * (_Float16)-1152.0f;
+    const unsigned word[4] = {bytes.x, bytes.y, bytes.z, bytes.w};
+    #pragma unroll
+    for (unsigned t = 0; t < 2; ++t) {
+        unsigned n[4];
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) n[i] = __builtin_amdgcn_perm(0x64646464u, word[t * 2u + (i >> 1)], (i & 1u) ? 0x04030402u : 0x04010400u);
+        v[t] = __builtin_elementwise_fma(as_halves(make_uint4(n[0], n[1], n[2], n[3])), scale, zero);
+    }
+}
+// Of the halves for positions 8 h + 0..7 of a block those before `kept` from `old`, the others from `own`.
+__device__ __forceinline__ uint4 first_of(uint4 old, uint4 own, unsigned kept) {
+    const unsigned at = threadIdx.x >> 1 & 8u, was[4] = {old.x, old.y, old.z, old.w}, is[4] = {own.x, own.y, own.z, own.w};
+    unsigned both[4];
+    #pragma unroll
+    for (unsigned w = 0; w < 4; ++w) {
+        const unsigned mask = (at + w * 2u < kept ? 0xffffu : 0u) | (at + w * 2u + 1u < kept ? 0xffff0000u : 0u);
+        both[w] = (was[w] & mask) | (is[w] & ~mask);
+    }
+    return make_uint4(both[0], both[1], both[2], both[3]);
+}
+
+// A block in shared memory.
+struct Staged {
+    uint4 keys[4][32], scales[2]; // [32 dimensions][lane]; the keys', [half]
+    uint4 values[8][32];          // [16 dimensions][lane], F16
+};
+// What one of 128 threads brings there: 16 bytes of its keys or values, and the scales of eight positions.
+struct Part { uint4 bytes, scales; };
+__device__ __forceinline__ Part part_of(const u8* block, const u8* scales, bool value) {
+    const unsigned tid = threadIdx.x & 127u;
+    return {load4(block + (value ? kValues : 0u) + tid * 16u), load4(scales + (value ? 32u : 0u) + (tid & 16u))};
+}
+__device__ __forceinline__ void stage_keys(Staged& to, const Part& part) {
+    const unsigned tid = threadIdx.x & 127u;
+    to.keys[tid >> 5][tid & 31u] = part.bytes;
+    if ((tid & 111u) == 0u) to.scales[tid >> 4] = part.scales;
+}
+__device__ __forceinline__ void stage_values(Staged& to, const Part& part) {
+    const unsigned tid = threadIdx.x & 127u;
+    F16x8 v[2];
+    eight_values(v, part.bytes, part.scales);
+    for (unsigned t = 0; t < 2; ++t) to.values[(tid >> 5) * 2u + t][tid & 31u] = __builtin_bit_cast(uint4, v[t]);
 }
 
 // grid = {spans, 2 K/V heads}, 512 threads: a wave is a row's 16 queries.
-__device__ __forceinline__ void attention(const u8* __restrict__ queries, const u8* __restrict__ cache, const u8* __restrict__ tails, const Row* rows,
-                                          const Span* spans, u8* __restrict__ partials, AttentionPush pc) {
-    __shared__ unsigned stage[2][4096];
+__device__ __forceinline__ void attention(const u8* __restrict__ queries, const u8* __restrict__ cache, const u8* __restrict__ scales, const u8* __restrict__ tails,
+                                          const Row* rows, const Span* spans, u8* __restrict__ partials, AttentionPush pc) {
+    __shared__ Staged stage[4]; // a stride of 64 positions
     const unsigned tid = threadIdx.x, lane = tid & 31u, half = lane >> 4, j = lane & 15u, wave = tid >> 5, kv_head = blockIdx.y;
     const Span span = spans[blockIdx.x];
     const unsigned key = uniform(span.key), shift = uniform(span.shift), row = uniform(span.row + (wave < span.rows ? wave : 0u));
@@ -700,41 +831,54 @@ __device__ __forceinline__ void attention(const u8* __restrict__ queries, const 
     const unsigned from = pc.window != 0u && pos + 1u > pc.window ? pos + 1u - pc.window : 0u;
     const bool used = wave < uniform(span.rows) && key <= pos && (key >> shift) >= (from >> shift);
     const unsigned strides = uniform(span.end) - key + 63u >> 6;
-    const u8* own = cache + ((size_t)uniform(span.slot) * pc.slot_blocks + kv_head * pc.head_blocks) * 8192u;
-    F16x8 q[8];
-    if (used) for (unsigned s = 0; s < 8; ++s) q[s] = as_halves(load4(queries + ((size_t)row * 2u + kv_head) * 4096u + s * 512u + lane * 16u));
+    const size_t place = (size_t)uniform(span.slot) * pc.slot_blocks + kv_head * pc.head_blocks;
+    const u8 *own = cache + place * kBlock, *own_scales = scales + place * kScales, *asked = queries + ((size_t)row * 2u + kv_head) * 4096u;
+    const auto cached = [&](unsigned block) { return own + (size_t)(block & pc.block_mask) * kBlock; };
+    const auto cached_scales = [&](unsigned block) { return own_scales + (size_t)(block & pc.block_mask) * kScales; };
+    // The row's own block: positions of a tree, and before `kept` those of the cache.
+    const auto tailed = [&](unsigned block) { return tails + ((size_t)row * 4u + kv_head * 2u + (block - tail)) * kOwn; };
+    const auto part = [&](unsigned first, bool value) { return part_of(cached(first + (tid >> 7)), cached_scales(first + (tid >> 7)), value); };
+    uint4 q[4];
+    float query_scale = 0.0f;
+    if (used) {
+        for (unsigned p = 0; p < 4; ++p) q[p] = load4(asked + p * 512u + lane * 16u);
+        query_scale = *(const float*)(asked + 2048u + j * 4u);
+    }
     F32x8 sum[8];
     for (unsigned s = 0; s < 8; ++s) sum[s] = F32x8{};
     float top = -3.4e38f, total = 0.0f;
-    uint4 ahead[2];
-    load_stride(ahead, own, key >> 4, pc.block_mask, 0u);
-    stage_stride(stage[0], ahead);
-    load_stride(ahead, own, key >> 4, pc.block_mask, 4096u);
+    Part ahead = part(key >> 4, false);
+    stage_keys(stage[tid >> 7], ahead);
+    ahead = part(key >> 4, true);
     #pragma nounroll
     for (unsigned n = 0; n < strides; ++n) {
         const unsigned block = (key >> 4) + n * 4u;
         float score[4][8];
         F16x8 weight[4];
         __syncthreads();
-        stage_stride(stage[1], ahead);
-        if (n + 1u < strides) load_stride(ahead, own, block + 4u, pc.block_mask, 0u);
+        stage_values(stage[tid >> 7], ahead);
+        if (n + 1u < strides) ahead = part(block + 4u, false);
         if (used) {
             #pragma unroll
             for (unsigned b = 0; b < 4; ++b) {
                 const unsigned first = (block + b) * 16u;
                 for (unsigned i = 0; i < 8; ++i) score[b][i] = -__builtin_inff();
                 if (first > pos || first + 15u < from) continue;
-                uint4 k[8];
+                I32x8 dot = {};
+                uint4 key_scales;
                 if (block + b < tail) {
-                    for (unsigned s = 0; s < 8; ++s) k[s] = *(const uint4*)&stage[0][b * 1024u + s * 128u + lane * 4u];
-                } else { // the row's own block; its first `kept` positions are the cache's
-                    const u8* from_tail = tails + ((size_t)row * 4u + kv_head * 2u + (block + b - tail)) * 8192u;
-                    const u8* p = block + b == tail && j < kept ? own + (size_t)(tail & pc.block_mask) * 8192u : from_tail;
-                    for (unsigned s = 0; s < 8; ++s) k[s] = load4(p + s * 512u + lane * 16u);
+                    #pragma unroll
+                    for (unsigned p = 0; p < 4; ++p) add_dots(dot, stage[b].keys[p][lane], q[p]);
+                    key_scales = stage[b].scales[half];
+                } else {
+                    const unsigned old = block + b == tail ? kept : 0u;
+                    const u8* from_tail = tailed(block + b);
+                    const u8* p = j < old ? cached(tail) : from_tail;
+                    #pragma unroll
+                    for (unsigned d = 0; d < 4; ++d) add_dots(dot, load4(p + d * 512u + lane * 16u), q[d]);
+                    key_scales = first_of(load4(cached_scales(tail) + half * 16u), load4(from_tail + kBlock + half * 16u), old);
                 }
-                F32x8 v = F32x8{};
-                #pragma unroll
-                for (unsigned s = 0; s < 8; ++s) v = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(as_halves(k[s]), q[s], v);
+                const F32x8 v = scores(dot, query_scale, key_scales);
                 for (unsigned i = 0; i < 8; ++i) score[b][i] = v[i];
                 if (first + 15u > pos || first < from) for (unsigned i = 0; i < 8; ++i) {
                     const unsigned at = first + half * 8u + i;
@@ -762,8 +906,8 @@ __device__ __forceinline__ void attention(const u8* __restrict__ queries, const 
         }
         __syncthreads();
         if (n + 1u < strides) {
-            stage_stride(stage[0], ahead);
-            load_stride(ahead, own, block + 4u, pc.block_mask, 4096u);
+            stage_keys(stage[tid >> 7], ahead);
+            ahead = part(block + 4u, true);
         }
         if (used) {
             #pragma unroll
@@ -772,21 +916,16 @@ __device__ __forceinline__ void attention(const u8* __restrict__ queries, const 
                 if (first > pos || first + 15u < from) continue;
                 uint4 v[8];
                 if (block + b < tail) {
-                    for (unsigned s = 0; s < 8; ++s) v[s] = *(const uint4*)&stage[1][b * 1024u + s * 128u + lane * 4u];
+                    for (unsigned s = 0; s < 8; ++s) v[s] = stage[b].values[s][lane];
                 } else {
-                    const u8* p = tails + ((size_t)row * 4u + kv_head * 2u + (block + b - tail)) * 8192u + 4096u;
-                    for (unsigned s = 0; s < 8; ++s) v[s] = load4(p + s * 512u + lane * 16u);
-                    if (block + b == tail && kept != 0u) {
-                        const u8* old = own + (size_t)(tail & pc.block_mask) * 8192u + 4096u;
-                        unsigned mask[4];
-                        for (unsigned w = 0; w < 4; ++w) {
-                            const unsigned at = half * 8u + w * 2u;
-                            mask[w] = (at < kept ? 0xffffu : 0u) | (at + 1u < kept ? 0xffff0000u : 0u);
-                        }
-                        uint4 c[8];
-                        for (unsigned s = 0; s < 8; ++s) c[s] = load4(old + s * 512u + lane * 16u);
-                        for (unsigned s = 0; s < 8; ++s) v[s] = make_uint4((c[s].x & mask[0]) | (v[s].x & ~mask[0]), (c[s].y & mask[1]) | (v[s].y & ~mask[1]),
-                                                                           (c[s].z & mask[2]) | (v[s].z & ~mask[2]), (c[s].w & mask[3]) | (v[s].w & ~mask[3]));
+                    const u8 *mine = tailed(block + b), *old = cached(tail);
+                    #pragma unroll
+                    for (unsigned p = 0; p < 4; ++p) {
+                        const unsigned at = kValues + p * 512u + lane * 16u;
+                        F16x8 is[2], was[2];
+                        eight_values(is, load4(mine + at), load4(mine + kBlock + 32u + half * 16u));
+                        eight_values(was, load4(old + at), load4(cached_scales(tail) + 32u + half * 16u));
+                        for (unsigned t = 0; t < 2; ++t) v[p * 2u + t] = first_of(__builtin_bit_cast(uint4, was[t]), __builtin_bit_cast(uint4, is[t]), block + b == tail ? kept : 0u);
                     }
                 }
                 #pragma unroll
@@ -890,13 +1029,15 @@ __device__ __forceinline__ void arrive() { asm volatile("s_wait_dscnt 0x0\n\ts_b
 __device__ __forceinline__ void await() { asm volatile("s_barrier_wait -1" : : : "memory"); }
 
 template <unsigned R> struct FoldPlan {
-    const u8 *own, *tails;
+    const u8 *own, *own_scales, *tails;
     unsigned row, pos[R], from[R], from_most, pos_least; // the rows' keys: from..pos
     unsigned tail, kept;                                 // as in Row, the same for all
     unsigned base, strides, plain, ring, kv_head, mask;  // the first `plain` strides are in the cache; mask: keys of a span - 1
-    __device__ __forceinline__ FoldPlan(const u8* cache, const u8* own_blocks, const Row* rows, const Span& span, unsigned head, FoldPush pc) {
+    __device__ __forceinline__ FoldPlan(const u8* cache, const u8* scales, const u8* own_blocks, const Row* rows, const Span& span, unsigned head, FoldPush pc) {
         kv_head = head;
-        own = cache + ((size_t)uniform(span.slot) * pc.slot_blocks + kv_head * pc.head_blocks) * 8192u;
+        const size_t place = (size_t)uniform(span.slot) * pc.slot_blocks + kv_head * pc.head_blocks;
+        own = cache + place * kBlock;
+        own_scales = scales + place * kScales;
         tails = own_blocks;
         ring = pc.block_mask;
         row = uniform(span.row);
@@ -918,8 +1059,9 @@ template <unsigned R> struct FoldPlan {
         mask = (1u << uniform(span.shift)) - 1u;
     }
     __device__ __forceinline__ unsigned block(unsigned n) const { return (base + n) * 4u; }
-    __device__ __forceinline__ const u8* cached(unsigned block) const { return own + (block & ring) * 8192ull; }
-    __device__ __forceinline__ const u8* tailed(unsigned r, unsigned block) const { return tails + ((size_t)(row + r) * 4u + kv_head * 2u + (block - tail)) * 8192u; }
+    __device__ __forceinline__ const u8* cached(unsigned block) const { return own + (size_t)(block & ring) * kBlock; }
+    __device__ __forceinline__ const u8* cached_scales(unsigned block) const { return own_scales + (size_t)(block & ring) * kScales; }
+    __device__ __forceinline__ const u8* tailed(unsigned r, unsigned block) const { return tails + ((size_t)(row + r) * 4u + kv_head * 2u + (block - tail)) * kOwn; }
     // The first block of the stride after n; the last one's again after that.
     __device__ __forceinline__ unsigned next(unsigned n) const { return block(n + 1u < strides ? n + 1u : n); }
     // Whether a span begins or ends with stride n.
@@ -928,33 +1070,29 @@ template <unsigned R> struct FoldPlan {
 };
 
 template <unsigned R> struct FoldKeys {
-    F16x8 q[R][8];
-    uint4 key[8]; // block k of the next stride
-    float top[R], all; // the largest score of the span so far, and of the spans before it, of row k
+    uint4 q[R][4];
+    float query_scale[R];
+    uint4 key[4], scales; // block k of the next stride
+    float top[R], all;    // the largest score of the span so far, and of the spans before it, of row k
 };
 template <unsigned R, bool TAIL, unsigned ROWS>
 __device__ __forceinline__ void fold_keys(FoldKeys<R>& z, const FoldPlan<R>& a, unsigned k, unsigned n, unsigned slot, FoldSpace<ROWS>& space) {
-    const unsigned lane = threadIdx.x & 31u, half = lane >> 4, block = a.block(n) + k, at = block * 16u;
-    const u8* ahead = a.cached(a.next(n) + k) + lane * 16u;
+    const unsigned lane = threadIdx.x & 31u, half = lane >> 4, j = lane & 15u, block = a.block(n) + k, at = block * 16u;
+    const u8 *ahead = a.cached(a.next(n) + k) + lane * 16u, *ahead_scales = a.cached_scales(a.next(n) + k) + half * 16u;
+    const bool tree = TAIL && block - a.tail < 2u; // a block of the row's own; the first `kept` positions of the first are the cache's
+    const unsigned kept = tree && block == a.tail ? a.kept : 0u;
+    I32x8 dot[R] = {};
     F32x8 score[R];
     #pragma unroll
-    for (unsigned s = 0; s < 8; ++s) {
+    for (unsigned p = 0; p < 4; ++p) {
+        const uint4 key = z.key[p];
+        z.key[p] = load4(ahead + p * 512u);
         #pragma unroll
-        for (unsigned r = 0; r < R; ++r) score[r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(as_halves(z.key[s]), z.q[r][s], s ? score[r] : F32x8{});
-        z.key[s] = load4(ahead + s * 512u);
+        for (unsigned r = 0; r < R; ++r) add_dots(dot[r], tree && j >= kept ? load4(a.tailed(r, block) + p * 512u + lane * 16u) : key, z.q[r][p]);
     }
-    if (TAIL && block - a.tail < 2u) { // a block of the row's own; the first `kept` positions of the first are the cache's
-        const unsigned kept = block == a.tail ? a.kept : 0u;
-        #pragma unroll
-        for (unsigned r = 0; r < R; ++r) {
-            const u8* p = a.tailed(r, block) + lane * 16u;
-            F32x8 mine = F32x8{};
-            #pragma unroll
-            for (unsigned s = 0; s < 8; ++s) mine = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(as_halves(load4(p + s * 512u)), z.q[r][s], mine);
-            #pragma unroll
-            for (unsigned i = 0; i < 8; ++i) if (half * 8u + i >= kept) score[r][i] = mine[i];
-        }
-    }
+    #pragma unroll
+    for (unsigned r = 0; r < R; ++r) score[r] = scores(dot[r], z.query_scale[r], tree ? first_of(z.scales, load4(a.tailed(r, block) + kBlock + half * 16u), kept) : z.scales);
+    z.scales = load4(ahead_scales);
     if (at < a.from_most || at + 15u > a.pos_least) {
         #pragma unroll
         for (unsigned r = 0; r < R; ++r)
@@ -999,7 +1137,7 @@ __device__ __forceinline__ void fold_keys(FoldKeys<R>& z, const FoldPlan<R>& a, 
 
 template <unsigned R> struct FoldValues {
     F32x8 sum[R][2], whole[R][2]; // of the span, and of all spans before it
-    uint4 value[4][2];            // the next stride's
+    uint4 value[4], scales[4];    // the next stride's
     float total, whole_total;     // the sums of row v's weights, a half wave's in the span
 };
 // Eight queries' values times a factor each, plus eight others if there are any.
@@ -1018,8 +1156,8 @@ __device__ __forceinline__ void in_order() { asm volatile("" : : : "memory"); }
 
 template <unsigned R, bool TAIL, unsigned ROWS>
 __device__ __forceinline__ void fold_values(FoldValues<R>& z, const FoldPlan<R>& a, unsigned v, unsigned n, unsigned slot, const FoldSpace<ROWS>& space) {
-    const unsigned lane = threadIdx.x & 31u, half = lane >> 4, j = lane & 15u, block = a.block(n), offset = 4096u + v * 1024u + lane * 16u;
-    const u8* ahead = a.cached(a.next(n)) + offset;
+    const unsigned lane = threadIdx.x & 31u, half = lane >> 4, j = lane & 15u, block = a.block(n), offset = kValues + v * 512u + lane * 16u, scales_at = 32u + half * 16u;
+    const u8 *ahead = a.cached(a.next(n)) + offset, *ahead_scales = a.cached_scales(a.next(n)) + scales_at;
     await(); // stride n's weights are there
     if (n + 1u < a.strides) arrive();
     if (!a.fresh(n)) {
@@ -1035,33 +1173,29 @@ __device__ __forceinline__ void fold_values(FoldValues<R>& z, const FoldPlan<R>&
         #pragma unroll
         for (unsigned r = 0; r < R; ++r) weight[r] = as_halves(space.weights[slot][b][r][lane]);
         const F16x8 mine = as_halves(space.weights[slot][b][v < R ? v : 0u][lane]);
+        F16x8 value[2];
+        eight_values(value, z.value[b], z.scales[b]);
         if (TAIL && block + b - a.tail < 2u) {
             const unsigned kept = block + b == a.tail ? a.kept : 0u;
             #pragma unroll
             for (unsigned r = 0; r < R; ++r) {
-                const u8* p = a.tailed(r, block + b) + offset;
+                const u8* p = a.tailed(r, block + b);
+                F16x8 own[2];
+                eight_values(own, load4(p + offset), load4(p + kBlock + scales_at));
+                // One product for a block that is partly the cache's, or its sums would round differently.
                 #pragma unroll
-                for (unsigned t = 0; t < 2; ++t) {
-                    // One product for a block that is partly the cache's, or its sums would round differently.
-                    const uint4 old = z.value[b][t], own = load4(p + t * 512u);
-                    const unsigned was[4] = {old.x, old.y, old.z, old.w}, is[4] = {own.x, own.y, own.z, own.w};
-                    unsigned both[4];
-                    #pragma unroll
-                    for (unsigned w = 0; w < 4; ++w) {
-                        const unsigned at = half * 8u + w * 2u, mask = (at < kept ? 0xffffu : 0u) | (at + 1u < kept ? 0xffff0000u : 0u);
-                        both[w] = (was[w] & mask) | (is[w] & ~mask);
-                    }
-                    z.sum[r][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(weight[r], as_halves(make_uint4(both[0], both[1], both[2], both[3])), z.sum[r][t]);
-                }
+                for (unsigned t = 0; t < 2; ++t)
+                    z.sum[r][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(weight[r], as_halves(first_of(__builtin_bit_cast(uint4, value[t]), __builtin_bit_cast(uint4, own[t]), kept)), z.sum[r][t]);
                 in_order();
             }
         } else {
             #pragma unroll
             for (unsigned t = 0; t < 2; ++t)
                 #pragma unroll
-                for (unsigned r = 0; r < R; ++r) z.sum[r][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(weight[r], as_halves(z.value[b][t]), z.sum[r][t]);
+                for (unsigned r = 0; r < R; ++r) z.sum[r][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(weight[r], value[t], z.sum[r][t]);
         }
-        for (unsigned t = 0; t < 2; ++t) z.value[b][t] = load4(ahead + b * 8192u + t * 512u);
+        z.value[b] = load4(ahead + b * kBlock);
+        z.scales[b] = load4(ahead_scales + b * kScales);
         #pragma unroll
         for (unsigned i = 0; i < 8; ++i) z.total = __fadd_rn(z.total, (float)mine[i]);
     }
@@ -1104,12 +1238,16 @@ __device__ __forceinline__ void fold_rows(const u8* queries, const FoldPlan<R>& 
         asm volatile("s_setprio 3"); // the waves of values have more to spare
         FoldKeys<R> z;
         #pragma unroll
-        for (unsigned r = 0; r < R; ++r)
+        for (unsigned r = 0; r < R; ++r) {
+            const u8* asked = queries + ((size_t)(a.row + r) * 2u + a.kv_head) * 4096u;
             #pragma unroll
-            for (unsigned s = 0; s < 8; ++s) z.q[r][s] = as_halves(load4(queries + ((size_t)(a.row + r) * 2u + a.kv_head) * 4096u + s * 512u + lane * 16u));
-        const u8* p = a.cached(a.block(0u) + wave) + lane * 16u;
+            for (unsigned p = 0; p < 4; ++p) z.q[r][p] = load4(asked + p * 512u + lane * 16u);
+            z.query_scale[r] = *(const float*)(asked + 2048u + j * 4u);
+        }
+        const u8* first = a.cached(a.block(0u) + wave) + lane * 16u;
         #pragma unroll
-        for (unsigned s = 0; s < 8; ++s) z.key[s] = load4(p + s * 512u);
+        for (unsigned p = 0; p < 4; ++p) z.key[p] = load4(first + p * 512u);
+        z.scales = load4(a.cached_scales(a.block(0u) + wave) + half * 16u);
         #pragma unroll
         for (unsigned r = 0; r < R; ++r) z.top[r] = -3.4e38f;
         z.all = -3.4e38f;
@@ -1127,9 +1265,11 @@ __device__ __forceinline__ void fold_rows(const u8* queries, const FoldPlan<R>& 
         #pragma unroll
         for (unsigned r = 0; r < R; ++r) for (unsigned t = 0; t < 2; ++t) z.sum[r][t] = z.whole[r][t] = F32x8{};
         z.total = z.whole_total = 0.0f;
-        const u8* p = a.cached(a.block(0u)) + 4096u + v * 1024u + lane * 16u;
         #pragma unroll
-        for (unsigned b = 0; b < 4; ++b) for (unsigned t = 0; t < 2; ++t) z.value[b][t] = load4(p + b * 8192u + t * 512u);
+        for (unsigned b = 0; b < 4; ++b) {
+            z.value[b] = load4(a.cached(a.block(0u) + b) + kValues + v * 512u + lane * 16u);
+            z.scales[b] = load4(a.cached_scales(a.block(0u) + b) + 32u + half * 16u);
+        }
         arrive();
         await();
         arrive();
@@ -1154,57 +1294,98 @@ __device__ __forceinline__ void fold_rows(const u8* queries, const FoldPlan<R>& 
 }
 // grid = {folds, 2 K/V heads}, 256 threads. A fold has ROWS rows, or one: ROWS is 1 or 2.
 template <unsigned ROWS>
-__device__ __forceinline__ void attention_fold(const u8* __restrict__ queries, const u8* __restrict__ cache, const u8* __restrict__ tails, const Row* rows, const Span* spans,
-                                               const float* __restrict__ gates, u8* __restrict__ x, u8* __restrict__ xs, FoldPush pc) {
+__device__ __forceinline__ void attention_fold(const u8* __restrict__ queries, const u8* __restrict__ cache, const u8* __restrict__ scales, const u8* __restrict__ tails,
+                                               const Row* rows, const Span* spans, const float* __restrict__ gates, u8* __restrict__ x, u8* __restrict__ xs, FoldPush pc) {
     constexpr unsigned kWalk = sizeof(FoldSpace<ROWS>), kSums = ROWS * 8192u;
     __shared__ __align__(16) char room[kWalk > kSums ? kWalk : kSums];
     FoldSpace<ROWS>& space = *(FoldSpace<ROWS>*)room;
     const Span& span = spans[blockIdx.x];
     const unsigned n = uniform(span.rows), head = blockIdx.y;
-    if (ROWS > 1u && n == ROWS) fold_rows(queries, FoldPlan<ROWS>(cache, tails, rows, span, head, pc), gates, x, xs, pc.tiles, space);
-    else fold_rows(queries, FoldPlan<1>(cache, tails, rows, span, head, pc), gates, x, xs, pc.tiles, space);
+    if (ROWS > 1u && n == ROWS) fold_rows(queries, FoldPlan<ROWS>(cache, scales, tails, rows, span, head, pc), gates, x, xs, pc.tiles, space);
+    else fold_rows(queries, FoldPlan<1>(cache, scales, tails, rows, span, head, pc), gates, x, xs, pc.tiles, space);
 }
 
 #define GLIMMER_V10(a) "v" #a "0", "v" #a "1", "v" #a "2", "v" #a "3", "v" #a "4", "v" #a "5", "v" #a "6", "v" #a "7", "v" #a "8", "v" #a "9"
 // The loop of `fold_eight`, by hand: a compiler that has all but ten registers in use copies them back and forth.
-// v0-63 the rows' results so far, v66-129 the span's sums, both [8 x 16 dimensions][8 queries]; v130-161 the queries;
-// v164-195 a stride's 32 scores, then their weights in the first 16; v196-227 two half blocks of keys or values;
-// v228-243 what this thread stages next; v64 and v65 the largest score and the sum of the weights since the span's
-// start, v249 and v250 of all before it. s44: nothing is in the sums yet. Dual instructions, and those with three
-// operands, read faster from registers whose numbers differ modulo 4.
+// v0-63 the rows' results so far, v66-129 the span's sums, both [8 x 16 dimensions][8 queries]; v130-145 the queries, v147
+// and v149 their scales; v150-157 two blocks' key scales; v164-195 a stride's 32 scores, then their weights in the first 16;
+// v196-227 two blocks of keys or two half blocks of values; v228-243 what this thread stages next; v64 and v65 the largest
+// score and the sum of the weights since the span's start, v249 and v250 of all before it. s44: nothing is in the sums yet.
+// Dual instructions, and those with three operands, read faster from registers whose numbers differ modulo 4.
+// Shared memory holds two strides, 32 KB apart: keys [block][32 dimensions][lane], at 8,192 the blocks' scales, and at
+// 16,384 values [block][16 dimensions][lane] as F16 numbers.
 #define GLIMMER_FOLD_LOOP \
     ".set gfW, 0\n" \
     ".set gfS, 66\n" \
     ".set gfQ, 130\n" \
+    ".set gfT, 150\n" \
     ".set gfC, 164\n" \
     ".set gfK, 196\n" \
     ".set gfA, 228\n" \
-    /* This thread's 64 bytes of the stride d further on, if there is one: of its keys (kv 0) or values (4,096). */ \
-    ".macro GLF_FETCH d, kv\n" \
+    /* s[40:41]: the blocks of the stride d further on, or of this one if that is the last; s[50:51]: their scales. */ \
+    ".macro GLF_PLACE d\n" \
     "  s_cmp_gt_u32 %[left], \\d\n" \
     "  s_cselect_b32 s42, 64*\\d, 0\n" \
     "  s_add_co_i32 s42, s42, %[key]\n" \
-    "  s_lshl_b32 s42, s42, 9\n" \
+    "  s_lshl_b32 s42, s42, 8\n" \
     "  s_and_b32 s42, s42, %[ring]\n" \
     "  s_add_nc_u64 s[40:41], %[own], s[42:43]\n" \
+    "  s_lshr_b32 s42, s42, 6\n" \
+    "  s_add_nc_u64 s[50:51], %[scales], s[42:43]\n" \
     "  s_wait_alu depctr_sa_sdst(0)\n" \
-    "  v_and_b32_e32 v[gfA], 0xfff, %[ls]\n" \
-    "  global_load_b128 v[gfA+4:gfA+7], v[gfA], s[40:41] offset:8192+\\kv\n" \
-    "  global_load_b128 v[gfA+8:gfA+11], v[gfA], s[40:41] offset:16384+\\kv\n" \
-    "  global_load_b128 v[gfA+12:gfA+15], v[gfA], s[40:41] offset:24576+\\kv\n" \
-    "  global_load_b128 v[gfA:gfA+3], v[gfA], s[40:41] offset:\\kv\n" \
     ".endm\n" \
-    ".macro GLF_STORE at\n" \
+    /* This thread's 32 bytes of a stride's keys, and one of its scales; or of its values, and their scales. */ \
+    ".macro GLF_FETCH_KEYS d\n" \
+    "  GLF_PLACE \\d\n" \
+    "  global_load_b128 v[gfA:gfA+3], %[at], s[40:41]\n" \
+    "  global_load_b128 v[gfA+4:gfA+7], %[at], s[40:41] offset:8192\n" \
+    "  global_load_u8 v[gfA+8], %[id], s[50:51]\n" \
+    ".endm\n" \
+    ".macro GLF_STORE_KEYS\n" \
+    "  v_and_or_b32 v246, %[ls], 0x8000, %[id]\n" \
     "  s_wait_loadcnt 0x0\n" \
-    "  ds_store_b128 %[ls], v[gfA:gfA+3] offset:\\at\n" \
-    "  ds_store_b128 %[ls], v[gfA+4:gfA+7] offset:4096+\\at\n" \
-    "  ds_store_b128 %[ls], v[gfA+8:gfA+11] offset:8192+\\at\n" \
-    "  ds_store_b128 %[ls], v[gfA+12:gfA+15] offset:12288+\\at\n" \
+    "  ds_store_b128 %[ls], v[gfA:gfA+3]\n" \
+    "  ds_store_b128 %[ls], v[gfA+4:gfA+7] offset:4096\n" \
+    "  ds_store_b8 v246, v[gfA+8] offset:8192\n" \
     ".endm\n" \
-    /* Four of the eight 512-byte slices of 16 positions, half block h of eight. */ \
-    ".macro GLF_SLICES h, at\n" \
+    ".macro GLF_FETCH_VALUES d\n" \
+    "  GLF_PLACE \\d\n" \
+    "  global_load_b128 v[gfA:gfA+3], %[at], s[40:41] offset:2048\n" \
+    "  global_load_b128 v[gfA+4:gfA+7], %[at], s[40:41] offset:8192+2048\n" \
+    "  global_load_b128 v[gfA+8:gfA+11], %[of], s[50:51] offset:32\n" \
+    "  global_load_b128 v[gfA+12:gfA+15], %[of], s[50:51] offset:128+32\n" \
+    ".endm\n" \
+    /* The same as `eight_values`. */ \
+    ".macro GLF_STORE_VALUES\n" \
+    "  v_and_or_b32 v246, %[ls], 0x8000, %[to]\n" \
+    "  s_wait_loadcnt 0x0\n" \
+    "  .irp k, 0, 1\n" \
+    "    .irp i, 0, 1, 2, 3\n" \
+    "      v_pk_mul_f16 v[gfK+16+\\i], v[gfA+8+4*\\k+\\i], 0xe480 op_sel_hi:[1,0]\n" \
+    "    .endr\n" \
+    "    .irp i, 0, 1, 2, 3\n" \
+    "      v_perm_b32 v[gfK+8*\\k+2*\\i], %[over], v[gfA+4*\\k+\\i], %[low]\n" \
+    "      v_perm_b32 v[gfK+8*\\k+2*\\i+1], %[over], v[gfA+4*\\k+\\i], %[high]\n" \
+    "    .endr\n" \
+    "    .irp i, 0, 1, 2, 3, 4, 5, 6, 7\n" \
+    "      v_pk_fma_f16 v[gfK+8*\\k+\\i], v[gfK+8*\\k+\\i], v[gfA+8+4*\\k+(\\i&3)], v[gfK+16+(\\i&3)]\n" \
+    "    .endr\n" \
+    "    ds_store_b128 v246, v[gfK+8*\\k:gfK+8*\\k+3] offset:16384+8192*\\k\n" \
+    "    ds_store_b128 v246, v[gfK+8*\\k+4:gfK+8*\\k+7] offset:16384+8192*\\k+512\n" \
+    "  .endr\n" \
+    ".endm\n" \
+    /* A block of keys; the scales of one (v248: where this half wave's begin); half a block of values, half h of eight. */ \
+    ".macro GLF_KEYS b\n" \
     "  .irp i, 0, 1, 2, 3\n" \
-    "    ds_load_b128 v[gfK+16*((\\h)&1)+4*\\i:gfK+16*((\\h)&1)+4*\\i+3], %[lr] offset:\\at+2048*(\\h)+512*\\i\n" \
+    "    ds_load_b128 v[gfK+16*((\\b)&1)+4*\\i:gfK+16*((\\b)&1)+4*\\i+3], %[lr] offset:2048*(\\b)+512*\\i\n" \
+    "  .endr\n" \
+    ".endm\n" \
+    ".macro GLF_KEY_SCALES b\n" \
+    "  ds_load_b128 v[gfT+4*((\\b)&1):gfT+4*((\\b)&1)+3], v248 offset:8192+64*(\\b)\n" \
+    ".endm\n" \
+    ".macro GLF_VALUES h\n" \
+    "  .irp i, 0, 1, 2, 3\n" \
+    "    ds_load_b128 v[gfK+16*((\\h)&1)+4*\\i:gfK+16*((\\h)&1)+4*\\i+3], %[lr] offset:16384+2048*(\\h)+512*\\i\n" \
     "  .endr\n" \
     ".endm\n" \
     /* v (one value a query) to eight registers from `to` on: those of the queries this half wave has sums of. */ \
@@ -1223,29 +1404,59 @@ __device__ __forceinline__ void attention_fold(const u8* __restrict__ queries, c
     "    .set gfi, gfi+2\n" \
     "  .endr\n" \
     ".endm\n" \
-    ".macro GLF_SCORE h\n" \
-    "  .if (\\h) < 7\n" \
-    "    s_wait_dscnt 0x4\n" \
+    /* Keys 2 i and 2 i + 1 of block b from whole products to scores, in four steps: a number, x the query's scale, x the key's, the largest so far. */ \
+    ".macro GLF_REFINE b, i, step\n" \
+    "  .set gfc, gfC+8*(\\b)+2*(\\i)\n" \
+    "  .if \\step == 0\n" \
+    "    v_cvt_f32_i32_e32 v[gfc], v[gfc]\n" \
+    "    v_cvt_f32_i32_e32 v[gfc+1], v[gfc+1]\n" \
+    "  .elseif \\step == 1\n" \
+    "    v_dual_mul_f32 v[gfc], v[gfc], v[147+2*((\\i)&1)] :: v_dual_mul_f32 v[gfc+1], v[147+2*((\\i)&1)], v[gfc+1]\n" \
+    "  .elseif \\step == 2\n" \
+    "    v_fma_mix_f32 v[gfc], v[gfc], v[gfT+4*((\\b)&1)+(\\i)], 0 op_sel_hi:[0,1,0]\n" \
+    "    v_fma_mix_f32 v[gfc+1], v[gfc+1], v[gfT+4*((\\b)&1)+(\\i)], 0 op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
+    "  .elseif (\\b)+(\\i) == 0\n" \
+    "    v_max3_num_f32 v244, v64, v[gfc], v[gfc+1]\n" \
     "  .else\n" \
-    "    s_wait_dscnt 0x0\n" \
+    "    v_max3_num_f32 v244, v244, v[gfc], v[gfc+1]\n" \
+    "  .endif\n" \
+    ".endm\n" \
+    /* The products of block b; between them block b - 1's become scores. */ \
+    ".macro GLF_SCORE b\n" \
+    "  .if (\\b) < 3\n" \
+    "    s_wait_dscnt 0x5\n" \
+    "  .else\n" \
+    "    s_wait_dscnt 0x1\n" \
     "  .endif\n" \
     "  .irp i, 0, 1, 2, 3\n" \
-    "    .if ((\\h)&1)+\\i == 0\n" \
-    "      v_wmma_f32_16x16x16_f16 v[gfC+4*(\\h):gfC+4*(\\h)+7], v[gfK:gfK+3], v[gfQ:gfQ+3], 0\n" \
+    "    .if \\i == 0\n" \
+    "      v_wmma_i32_16x16x16_iu8 v[gfC+8*(\\b):gfC+8*(\\b)+7], v[gfK+16*((\\b)&1):gfK+16*((\\b)&1)+1], v[gfQ:gfQ+1], 0 neg_lo:[1,1,0]\n" \
     "    .else\n" \
-    "      v_wmma_f32_16x16x16_f16 v[gfC+8*((\\h)/2):gfC+8*((\\h)/2)+7], v[gfK+16*((\\h)&1)+4*\\i:gfK+16*((\\h)&1)+4*\\i+3], v[gfQ+16*((\\h)&1)+4*\\i:gfQ+16*((\\h)&1)+4*\\i+3], v[gfC+8*((\\h)/2):gfC+8*((\\h)/2)+7]\n" \
+    "      v_wmma_i32_16x16x16_iu8 v[gfC+8*(\\b):gfC+8*(\\b)+7], v[gfK+16*((\\b)&1)+4*\\i:gfK+16*((\\b)&1)+4*\\i+1], v[gfQ+4*\\i:gfQ+4*\\i+1], v[gfC+8*(\\b):gfC+8*(\\b)+7] neg_lo:[1,1,0]\n" \
     "    .endif\n" \
-    "    .if (\\h) > 1 && (\\i&1)\n" \
-    "      .set gfi, gfC+8*((\\h)/2-1)+4*((\\h)&1)+(\\i&2)\n" \
-    "      .if (\\h) == 2 && \\i == 1\n" \
-    "        v_max3_num_f32 v244, v64, v[gfi], v[gfi+1]\n" \
-    "      .else\n" \
-    "        v_max3_num_f32 v244, v244, v[gfi], v[gfi+1]\n" \
+    "    .if (\\b) > 0\n" \
+    "      GLF_REFINE (\\b)-1, \\i, 0\n" \
+    "      .if \\i > 0\n" \
+    "        GLF_REFINE (\\b)-1, \\i-1, 2\n" \
+    "      .endif\n" \
+    "    .endif\n" \
+    "    v_wmma_i32_16x16x16_iu8 v[gfC+8*(\\b):gfC+8*(\\b)+7], v[gfK+16*((\\b)&1)+4*\\i+2:gfK+16*((\\b)&1)+4*\\i+3], v[gfQ+4*\\i+2:gfQ+4*\\i+3], v[gfC+8*(\\b):gfC+8*(\\b)+7] neg_lo:[1,1,0]\n" \
+    "    .if (\\b) > 0\n" \
+    "      GLF_REFINE (\\b)-1, \\i, 1\n" \
+    "      .if \\i > 0\n" \
+    "        GLF_REFINE (\\b)-1, \\i-1, 3\n" \
     "      .endif\n" \
     "    .endif\n" \
     "  .endr\n" \
-    "  .if (\\h) < 6\n" \
-    "    GLF_SLICES (\\h)+2, 0\n" \
+    "  .if (\\b) > 0\n" \
+    "    GLF_REFINE (\\b)-1, 3, 2\n" \
+    "    GLF_REFINE (\\b)-1, 3, 3\n" \
+    "  .endif\n" \
+    "  .if (\\b) < 2\n" \
+    "    GLF_KEYS (\\b)+2\n" \
+    "  .endif\n" \
+    "  .if (\\b) < 3\n" \
+    "    GLF_KEY_SCALES (\\b)+1\n" \
     "  .endif\n" \
     ".endm\n" \
     /* fresh 1: the sums start here. */ \
@@ -1269,14 +1480,17 @@ __device__ __forceinline__ void attention_fold(const u8* __restrict__ queries, c
     "    .endif\n" \
     "  .endr\n" \
     "  .if (\\h) < 6\n" \
-    "    GLF_SLICES (\\h)+2, 16384\n" \
+    "    GLF_VALUES (\\h)+2\n" \
     "  .endif\n" \
     ".endm\n" \
     "  s_mov_b32 s43, 0\n" \
     "  s_mov_b32 s44, 1\n" \
-    "  .irp i, 0, 1, 2, 3, 4, 5, 6, 7\n" \
+    "  .irp i, 0, 1, 2, 3\n" \
     "    global_load_b128 v[gfQ+4*\\i:gfQ+4*\\i+3], %[lr], %[queries] offset:512*\\i\n" \
     "  .endr\n" \
+    "  v_and_b32_e32 v246, 0xf0, %[lr]\n" \
+    "  v_lshrrev_b32_e32 v246, 2, v246\n" \
+    "  global_load_b32 v147, v246, %[queries] offset:2048\n" \
     "  .set gfi, 0\n" \
     "  .rept 32\n" \
     "    v_dual_mov_b32 v[gfW+gfi], 0 :: v_dual_mov_b32 v[gfW+gfi+1], 0\n" \
@@ -1286,11 +1500,12 @@ __device__ __forceinline__ void attention_fold(const u8* __restrict__ queries, c
     "  v_mov_b32_e32 v65, 0\n" \
     "  v_mov_b32_e32 v249, %[least]\n" \
     "  v_mov_b32_e32 v250, 0\n" \
-    "  GLF_FETCH 0, 0\n" \
-    "  GLF_STORE 0\n" \
-    "  GLF_FETCH 0, 4096\n" \
-    "  GLF_STORE 16384\n" \
-    "  GLF_FETCH 1, 0\n" \
+    "  GLF_FETCH_KEYS 0\n" \
+    "  GLF_STORE_KEYS\n" \
+    "  v_mov_b32_e32 v149, v147\n" \
+    "  GLF_FETCH_VALUES 0\n" \
+    "  GLF_STORE_VALUES\n" \
+    "  GLF_FETCH_KEYS 1\n" \
     "  v_xor_b32_e32 %[ls], 0x8000, %[ls]\n" \
     "  s_wait_dscnt 0x0\n" \
     "  s_barrier_signal -1\n" \
@@ -1300,8 +1515,8 @@ __device__ __forceinline__ void attention_fold(const u8* __restrict__ queries, c
     "  s_barrier_wait -1\n" \
     "  s_wait_dscnt 0x0\n" \
     "  s_barrier_signal -1\n" \
-    "  GLF_STORE 0\n" \
-    "  GLF_FETCH 1, 4096\n" \
+    "  GLF_STORE_KEYS\n" \
+    "  GLF_FETCH_VALUES 1\n" \
     "  s_add_co_i32 s46, %[key], 63\n" \
     "  s_cmp_ge_u32 s46, %[from]\n" \
     "  s_cselect_b32 s47, 1, 0\n" \
@@ -1309,10 +1524,20 @@ __device__ __forceinline__ void attention_fold(const u8* __restrict__ queries, c
     "  s_cselect_b32 s47, s47, 0\n" \
     "  s_cmp_eq_u32 s47, 0\n" \
     "  s_cbranch_scc1 .Lglf_scored_%=\n" \
-    "  GLF_SLICES 0, 0\n" \
-    "  GLF_SLICES 1, 0\n" \
-    "  .irp h, 0, 1, 2, 3, 4, 5, 6, 7\n" \
-    "    GLF_SCORE \\h\n" \
+    "  v_lshrrev_b32_e32 v248, 4, %[lr]\n" \
+    "  v_and_b32_e32 v248, 16, v248\n" \
+    "  v_and_or_b32 v248, %[lr], 0x8000, v248\n" \
+    "  GLF_KEYS 0\n" \
+    "  GLF_KEYS 1\n" \
+    "  GLF_KEY_SCALES 0\n" \
+    "  .irp b, 0, 1, 2, 3\n" \
+    "    GLF_SCORE \\b\n" \
+    "  .endr\n" \
+    "  s_wait_dscnt 0x0\n" \
+    "  .irp step, 0, 1, 2\n" \
+    "    .irp i, 0, 1, 2, 3\n" \
+    "      GLF_REFINE 3, \\i, \\step\n" \
+    "    .endr\n" \
     "  .endr\n" \
     "  s_cmp_lt_u32 %[key], %[from]\n" \
     "  s_cbranch_scc1 .Lglf_edge_%=\n" \
@@ -1389,12 +1614,12 @@ __device__ __forceinline__ void attention_fold(const u8* __restrict__ queries, c
     "  s_cbranch_scc1 .Lglf_last_%=\n" \
     "  s_barrier_signal -1\n" \
     ".Lglf_last_%=:\n" \
-    "  GLF_STORE 16384\n" \
-    "  GLF_FETCH 2, 0\n" \
+    "  GLF_STORE_VALUES\n" \
+    "  GLF_FETCH_KEYS 2\n" \
     "  s_cmp_eq_u32 s47, 0\n" \
     "  s_cbranch_scc1 .Lglf_done_%=\n" \
-    "  GLF_SLICES 0, 16384\n" \
-    "  GLF_SLICES 1, 16384\n" \
+    "  GLF_VALUES 0\n" \
+    "  GLF_VALUES 1\n" \
     "  s_cmp_eq_u32 s44, 0\n" \
     "  s_cbranch_scc1 .Lglf_going_%=\n" \
     "  GLF_VALUE 0, 1\n" \
@@ -1443,7 +1668,7 @@ __device__ __forceinline__ void attention_fold(const u8* __restrict__ queries, c
     "  s_wait_alu depctr_sa_sdst(0)\n" \
     "  s_cmp_lg_u32 %[left], 0\n" \
     "  s_cbranch_scc1 .Lglf_next_%=\n" \
-    ".irp m, FETCH, STORE, SLICES, SPREAD, SCALE, SCORE, VALUE\n" \
+    ".irp m, PLACE, FETCH_KEYS, STORE_KEYS, FETCH_VALUES, STORE_VALUES, KEYS, KEY_SCALES, VALUES, SPREAD, SCALE, REFINE, SCORE, VALUE\n" \
     "  .purgem GLF_\\m\n" \
     ".endr\n"
 
@@ -1452,8 +1677,8 @@ __device__ __forceinline__ void attention_fold(const u8* __restrict__ queries, c
 // rows, not for four, which counts once a row has many keys. A thread stores its part of the half stride after the next one
 // before it computes, so a group's waves may be half a stride apart.
 // Two groups fit a WGP, and each then has one of the two halves of its shared memory to itself.
-__device__ __forceinline__ void fold_eight(const u8* __restrict__ queries, const u8* __restrict__ cache, const Row* rows, const Span* spans, const float* __restrict__ gates,
-                                           u8* __restrict__ x, u8* __restrict__ xs, FoldPush pc) {
+__device__ __forceinline__ void fold_eight(const u8* __restrict__ queries, const u8* __restrict__ cache, const u8* __restrict__ scales, const Row* rows, const Span* spans,
+                                           const float* __restrict__ gates, u8* __restrict__ x, u8* __restrict__ xs, FoldPush pc) {
     __shared__ __align__(16) char stage[4 * 16384];
     unsigned tid = threadIdx.x;
     const unsigned kv_head = blockIdx.y;
@@ -1464,6 +1689,7 @@ __device__ __forceinline__ void fold_eight(const u8* __restrict__ queries, const
     // A wave without a row takes part in no stride: none has keys from ~0 to 0.
     const unsigned pos = present ? at : 0u, from = !present ? ~0u : pc.window != 0u && at + 1u > pc.window ? at + 1u - pc.window : 0u;
     unsigned key = uniform(span.key), left = uniform(span.end) - key + 63u >> 6;
+    const size_t place = (size_t)uniform(span.slot) * pc.slot_blocks + kv_head * pc.head_blocks;
     const unsigned shared = (unsigned)(size_t)(__attribute__((address_space(3))) char*)stage;
     unsigned read = shared + (tid & 31u) * 16u, write = shared + tid * 16u;
     F32x8 whole[8];
@@ -1472,12 +1698,13 @@ __device__ __forceinline__ void fold_eight(const u8* __restrict__ queries, const
         : "=&{v[0:7]}"(whole[0]), "=&{v[8:15]}"(whole[1]), "=&{v[16:23]}"(whole[2]), "=&{v[24:31]}"(whole[3]), "=&{v[32:39]}"(whole[4]), "=&{v[40:47]}"(whole[5]),
           "=&{v[48:55]}"(whole[6]), "=&{v[56:63]}"(whole[7]), "=&{v249}"(top), "=&{v250}"(total),
           [key] "+&s"(key), [left] "+&s"(left), [lr] "+&v"(read), [ls] "+&v"(write)
-        : [own] "s"((unsigned long long)cache + ((unsigned long long)uniform(span.slot) * pc.slot_blocks + kv_head * pc.head_blocks) * 8192u),
-          [queries] "s"((unsigned long long)queries + ((unsigned long long)row * 2u + kv_head) * 4096u), [from] "s"(from), [pos] "s"(pos),
-          [ring] "s"(pc.block_mask * 8192u), [span] "s"((1u << uniform(span.shift)) - 1u), [sel] "s"(0x76543210u), [upper] "s"(0xffff0000u), [least] "s"(-3.4e38f),
-          "v"(read)
+        : [own] "s"(cache + place * kBlock), [scales] "s"(scales + place * kScales), [queries] "s"(queries + ((size_t)row * 2u + kv_head) * 4096u),
+          [from] "s"(from), [pos] "s"(pos), [ring] "s"(pc.block_mask * kBlock), [span] "s"((1u << uniform(span.shift)) - 1u),
+          [sel] "s"(0x76543210u), [upper] "s"(0xffff0000u), [least] "s"(-3.4e38f), [over] "s"(0x64646464u), [low] "s"(0x04010400u), [high] "s"(0x04030402u),
+          // This thread's place in a stride's keys and in the scales, its number, and where its values go.
+          [at] "v"((tid >> 7) * kBlock + (tid & 127u) * 16u), [of] "v"((tid >> 7) * kScales + (tid & 16u)), [id] "v"(tid), [to] "v"((tid >> 5) * 1024u + (tid & 31u) * 16u)
         : "memory", "scc", "vcc", "s40", "s41", "s42", "s43", "s44", "s46", "s47", "s48", "s49", "s50", "s51", "s52", "s53", "s54", "s55", "s56", "s57", "v64", "v65", GLIMMER_V10(7), GLIMMER_V10(8), GLIMMER_V10(9), GLIMMER_V10(10),
-          GLIMMER_V10(11), GLIMMER_V10(12), GLIMMER_V10(13), GLIMMER_V10(14), GLIMMER_V10(15), GLIMMER_V10(16), GLIMMER_V10(17), GLIMMER_V10(18), GLIMMER_V10(19), GLIMMER_V10(20),
+          GLIMMER_V10(11), GLIMMER_V10(12), GLIMMER_V10(13), GLIMMER_V10(14), "v150", "v151", "v152", "v153", "v154", "v155", "v156", "v157", "v163", "v164", "v165", "v166", "v167", "v168", "v169", GLIMMER_V10(17), GLIMMER_V10(18), GLIMMER_V10(19), GLIMMER_V10(20),
           GLIMMER_V10(21), GLIMMER_V10(22), "v66", "v67", "v68", "v69", GLIMMER_V10(23), "v240", "v241", "v242", "v243", "v244", "v245", "v246", "v247", "v248");
     float (*y)[2048] = (float (*)[2048])stage;
     // The slowest wave has read the last stride.
@@ -1502,21 +1729,17 @@ __device__ __forceinline__ void fold_eight(const u8* __restrict__ queries, const
 // Accepted rows' keys and values from the records of the last pass to the caches. grid = {accepted, layers}, 256 threads.
 struct Kept { unsigned row, pos, slot, first; };
 struct CommitPush { unsigned record_rows, slots, window_blocks, context_blocks; }; // blocks of a K/V head in a sliding and a global layer
-__device__ __forceinline__ void commit(const u8* records, u8* sliding, u8* global, const Kept* kept, CommitPush pc) {
-    const unsigned tid = threadIdx.x, item = tid & 63u, kv_head = tid >> 6 & 1u, layer = blockIdx.y; // the last 128 threads do the values
+__device__ __forceinline__ void commit(const u8* records, u8* sliding, u8* sliding_scales, u8* global, u8* global_scales, const Kept* kept, CommitPush pc) {
+    const unsigned kv_head = threadIdx.x >> 7, d = threadIdx.x & 127u, layer = blockIdx.y;
     const Kept k = kept[blockIdx.x];
-    const bool all = (layer & 3u) == 3u, value = tid >= 128u;
+    const bool all = (layer & 3u) == 3u;
     const unsigned blocks = all ? pc.context_blocks : pc.window_blocks, index = all ? layer >> 2 : layer - (layer >> 2), at = k.pos & 15u;
+    const size_t own = (((size_t)index * pc.slots + k.slot) * 2u + kv_head) * blocks + (all ? k.pos >> 4 : (k.pos >> 4) & (blocks - 1u));
     const u8* from = records + (((size_t)layer * pc.record_rows + k.row) * 2u + kv_head) * 512u;
-    u8* to = (all ? global : sliding) + ((((size_t)index * pc.slots + k.slot) * 2u + kv_head) * blocks + (all ? k.pos >> 4 : (k.pos >> 4) & (blocks - 1u))) * 8192u;
-    if (!value) { // 16 bytes to a thread: 8 dimensions of the key
-        if (item < 16u) *(uint4*)(to + (item >> 1) * 512u + ((item & 1u) * 16u + at) * 16u) = load4(from + item * 16u);
-        return;
-    }
-    const unsigned pair = *(const unsigned*)(from + 256u + item * 4u); // dimensions 2 item and 2 item + 1 of the value
-    unsigned short* v = (unsigned short*)(to + 4096u + (item >> 3) * 512u + ((at >> 3) * 16u + (item & 7u) * 2u) * 16u + (at & 7u) * 2u);
-    v[0] = pair;
-    v[8] = pair >> 16;
+    u8 *to = (all ? global : sliding) + own * kBlock, *scales = (all ? global_scales : sliding_scales) + own * kScales;
+    to[kValues + (d >> 5) * 512u + ((at >> 3) * 16u + (d & 15u)) * 16u + (d >> 4 & 1u) * 8u + (at & 7u)] = from[128u + d];
+    if (d < 16u) *(uint2*)(to + (d >> 2) * 512u + ((d & 1u) * 16u + at) * 16u + (d >> 1 & 1u) * 8u) = *(const uint2*)(from + d * 8u);
+    if (d < 2u) *(unsigned short*)(scales + d * 32u + at * 2u) = *(const unsigned short*)(from + 256u + d * 2u);
 }
 
 // ---- the head --------------------------------------------------------------------------------------------------------------
@@ -1749,11 +1972,11 @@ __device__ __forceinline__ void draft_mix(const float* x, const float* dyn, cons
 // A layer's q (32 heads), k and v (8 heads each) rows for blocks of drafts; or, with pc.layer ~0, all layers' k and v rows
 // for tokens of the text, which go to the drafter's caches. `places` has each row's position and slot.
 // queries: [text][head] 4,096 bytes as in the model's layers, j a row of the block; own: [text][K/V head] a block of 16 keys
-// and values. grid = {tiles / TILES, 48} or {tiles / TILES, 80}, 256 threads.
+// and values with its scales behind it. grid = {tiles / TILES, 48} or {tiles / TILES, 80}, 256 threads.
 struct DraftFrontPush { unsigned tiles, rows; float eps, query_scale; unsigned layer, slots, head_blocks; };
 template <unsigned TILES>
 __device__ __forceinline__ void draft_front(const u8* w, const u8* x, const u8* xs, const Kept* places, const float* q_norm, const float* k_norm, const float2* fine,
-                                            const float2* coarse, u8* queries, u8* own, u8* cache, DraftFrontPush pc) {
+                                            const float2* coarse, u8* queries, u8* own, u8* cache, u8* scales, DraftFrontPush pc) {
     __shared__ unsigned stage[2][TILES][1024];
     const unsigned lane = threadIdx.x & 31u, wave = threadIdx.x >> 5, half = lane >> 4, j = lane & 15u, first = blockIdx.x * TILES;
     const bool text = pc.layer == ~0u;
@@ -1769,59 +1992,75 @@ __device__ __forceinline__ void draft_front(const u8* w, const u8* x, const u8* 
         }
         norm_and_turn<TILES>(F, (float (*)[TILES][16])stage, (query ? q_norm : k_norm) + layer * kHead, pos, true, fine, coarse, pc.eps);
     }
+    float scale[TILES];
+    row_scales<TILES>(F, (float (*)[TILES][16])stage, scale);
     #pragma unroll
     for (unsigned t = 0; t < TILES; ++t) {
         const unsigned row = (first + t) * 16u + j;
         if (row >= pc.rows) continue;
-        const uint4 packed = eight_halves(F[t], query ? pc.query_scale : 1.0f);
+        uint2 bytes = eight_bytes(F[t], scale[t]);
         if (query) {
-            *(uint4*)(queries + ((size_t)(first + t) * kDraftHeads + head) * 4096u + wave * 512u + lane * 16u) = packed;
+            put_query(queries + ((size_t)(first + t) * kDraftHeads + head) * 4096u, j, bytes, scale[t] * pc.query_scale);
+            continue;
+        }
+        if (value) bytes = make_uint2(bytes.x ^ 0x80808080u, bytes.y ^ 0x80808080u);
+        if (!text) {
+            u8* to = own + ((size_t)(first + t) * kDraftKv + kv_head) * kOwn;
+            put_row(to, to + kBlock, value, j, bytes, scale[t]);
             continue;
         }
         const Kept r = places[row];
-        const size_t block = text ? (((size_t)layer * pc.slots + r.slot) * kDraftKv + kv_head) * pc.head_blocks + (r.pos >> 4 & (pc.head_blocks - 1u)) : (size_t)(first + t) * kDraftKv + kv_head;
-        put_eight((text ? cache : own) + block * 8192u + block_place(value, text ? r.pos & 15u : j), value, packed);
+        const size_t block = (((size_t)layer * pc.slots + r.slot) * kDraftKv + kv_head) * pc.head_blocks + (r.pos >> 4 & (pc.head_blocks - 1u));
+        put_row(cache + block * kBlock, scales + block * kScales, value, r.pos & 15u, bytes, scale[t]);
     }
 }
 
 // Four heads' 16 rows of a block against one K/V head's keys, every 16th block of 16 of them. grid = {texts, 8 K/V heads x 16
 // parts}, 128 threads: a wave is a head. Partial results as in `attention`, [text][head][part], with rows for queries.
 struct DraftAttentionPush { unsigned window, layer, slots, head_blocks; };
-__device__ __forceinline__ void draft_attention(const u8* __restrict__ queries, const u8* __restrict__ own, const u8* __restrict__ cache, const Kept* places, u8* __restrict__ partials,
-                                                DraftAttentionPush pc) {
-    __shared__ unsigned stage[2][2048];
+__device__ __forceinline__ void draft_attention(const u8* __restrict__ queries, const u8* __restrict__ own, const u8* __restrict__ cache, const u8* __restrict__ scales,
+                                                const Kept* places, u8* __restrict__ partials, DraftAttentionPush pc) {
+    __shared__ Staged stage[2];
     const unsigned tid = threadIdx.x, lane = tid & 31u, half = lane >> 4, j = lane & 15u, wave = tid >> 5, text = blockIdx.x, kv_head = blockIdx.y / kDraftParts, part = blockIdx.y % kDraftParts;
     const unsigned pos = uniform(places[text * 16u].pos), slot = uniform(places[text * 16u].slot);
     const unsigned seen = uniform(places[text * 16u].first), near_enough = pos > pc.window ? pos - pc.window : 0u, from = seen > near_enough ? seen : near_enough;
     const unsigned old = pos == 0u ? 0u : ((pos - 1u) >> 4) - (from >> 4) + 1u, count = old + 1u;
-    const u8* kept = cache + (((size_t)pc.layer * pc.slots + slot) * kDraftKv + kv_head) * pc.head_blocks * 8192u;
-    const u8* mine = own + ((size_t)text * kDraftKv + kv_head) * 8192u;
-    const u8* q_at = queries + ((size_t)text * kDraftHeads + kv_head * 4u + wave) * 4096u + lane * 16u;
-    F16x8 q[8];
-    for (unsigned s = 0; s < 8; ++s) q[s] = as_halves(load4(q_at + s * 512u));
+    const size_t place = (((size_t)pc.layer * pc.slots + slot) * kDraftKv + kv_head) * pc.head_blocks;
+    const u8* mine = own + ((size_t)text * kDraftKv + kv_head) * kOwn;
+    const u8* asked = queries + ((size_t)text * kDraftHeads + kv_head * 4u + wave) * 4096u;
+    const float query_scale = *(const float*)(asked + 2048u + j * 4u);
+    uint4 q[4];
+    for (unsigned p = 0; p < 4; ++p) q[p] = load4(asked + p * 512u + lane * 16u);
+    // Block n of those the rows see: the text's, then the draft's own.
+    const auto part_at = [&](unsigned n, bool value) {
+        const size_t at = place + ((from >> 4) + n & (pc.head_blocks - 1u));
+        return n < old ? part_of(cache + at * kBlock, scales + at * kScales, value) : part_of(mine, mine + kBlock, value);
+    };
     F32x8 sum[8];
     for (unsigned s = 0; s < 8; ++s) sum[s] = F32x8{};
     float top = -3.4e38f, total = 0.0f;
-    uint4 ahead[4];
+    Part keys, values;
     #pragma nounroll
     for (unsigned n = part, turn = 0u; n < count; n += kDraftParts, turn ^= 1u) {
         const unsigned base = (from >> 4) + n;
         if (n == part) { // the first block; later ones are on their way
-            const u8* p = n < old ? kept + (size_t)(base & (pc.head_blocks - 1u)) * 8192u : mine;
-            for (unsigned k = 0; k < 4; ++k) ahead[k] = load4(p + k * 2048u + tid * 16u);
-            for (unsigned k = 0; k < 4; ++k) *(uint4*)&stage[0][k * 512u + tid * 4u] = ahead[k];
+            keys = part_at(n, false);
+            values = part_at(n, true);
+            stage_keys(stage[0], keys);
+            stage_values(stage[0], values);
         }
         const unsigned next = n + kDraftParts;
         if (next < count) {
-            const u8* p = next < old ? kept + (size_t)(base + kDraftParts & (pc.head_blocks - 1u)) * 8192u : mine;
-            for (unsigned k = 0; k < 4; ++k) ahead[k] = load4(p + k * 2048u + tid * 16u);
+            keys = part_at(next, false);
+            values = part_at(next, true);
         }
         __syncthreads();
         float score[8];
         F16x8 weight;
-        F32x8 v = F32x8{};
+        I32x8 dot = {};
         #pragma unroll
-        for (unsigned s = 0; s < 8; ++s) v = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(as_halves(*(const uint4*)&stage[turn][s * 128u + lane * 4u]), q[s], v);
+        for (unsigned p = 0; p < 4; ++p) add_dots(dot, stage[turn].keys[p][lane], q[p]);
+        const F32x8 v = scores(dot, query_scale, stage[turn].scales[half]);
         for (unsigned i = 0; i < 8; ++i) {
             const unsigned at = base * 16u + half * 8u + i;
             score[i] = n < old && (at < from || at >= pos) ? -__builtin_inff() : v[i];
@@ -1842,9 +2081,12 @@ __device__ __forceinline__ void draft_attention(const u8* __restrict__ queries, 
             total += (float)weight[i];
         }
         #pragma unroll
-        for (unsigned s = 0; s < 8; ++s) sum[s] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(weight, as_halves(*(const uint4*)&stage[turn][1024u + s * 128u + lane * 4u]), sum[s]);
+        for (unsigned s = 0; s < 8; ++s) sum[s] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(weight, as_halves(stage[turn].values[s][lane]), sum[s]);
         __syncthreads();
-        if (next < count) for (unsigned k = 0; k < 4; ++k) *(uint4*)&stage[turn ^ 1u][k * 512u + tid * 4u] = ahead[k];
+        if (next < count) {
+            stage_keys(stage[turn ^ 1u], keys);
+            stage_values(stage[turn ^ 1u], values);
+        }
     }
     total += across(total);
     u8* out = partials + (((size_t)text * kDraftHeads + kv_head * 4u + wave) * kDraftParts + part) * kPartial;
@@ -2092,17 +2334,19 @@ __device__ __forceinline__ void clear(u8* out, unsigned long long bytes) {
 
 struct MovePush { unsigned heads, slots, slot, length, first, stride, at, save; };
 
-// Blocks `first` on of each K/V head of a slot's caches, [layer][slot][head][`length` blocks], to blocks `at` on of
-// `far`, [layer][head][`stride` blocks], or back. A ring goes on at its start. grid = {layers x heads, blocks}, 256 threads.
-__device__ __forceinline__ void move(u8* cache, u8* far, MovePush pc) {
-    const unsigned head = blockIdx.x, block = blockIdx.y;
-    const size_t own = (size_t)(head / pc.heads * pc.slots + pc.slot) * pc.heads + head % pc.heads;
-    uint4* a = (uint4*)(cache + (own * pc.length + (pc.first + block) % pc.length) * 8192u) + threadIdx.x * 2u;
-    uint4* b = (uint4*)(far + ((size_t)head * pc.stride + pc.at + block) * 8192u) + threadIdx.x * 2u;
-    for (unsigned i = 0; i < 2u; ++i) {
-        if (pc.save) b[i] = a[i];
-        else a[i] = b[i];
-    }
+// Blocks `first` on of each K/V head of a slot's caches, [layer][slot][head][`length` blocks], to blocks `at` on of `far`,
+// [layer][head][`stride` blocks], or back, and their scales, which `far` has behind all blocks. A ring goes on at its start.
+// grid = {layers x heads, blocks}, 256 threads.
+__device__ __forceinline__ void move(u8* cache, u8* scales, u8* far, MovePush pc) {
+    const unsigned head = blockIdx.x, block = blockIdx.y, at = threadIdx.x * 16u;
+    const size_t own = ((size_t)(head / pc.heads * pc.slots + pc.slot) * pc.heads + head % pc.heads) * pc.length + (pc.first + block) % pc.length;
+    const size_t place = (size_t)head * pc.stride + pc.at + block;
+    const auto copy = [&](u8* here, u8* there) {
+        if (pc.save) *(uint4*)(there + at) = load4(here + at);
+        else *(uint4*)(here + at) = load4(there + at);
+    };
+    copy(cache + own * kBlock, far + place * kBlock);
+    if (at < kScales) copy(scales + own * kScales, far + (size_t)gridDim.x * pc.stride * kBlock + place * kScales);
 }
 
 } // namespace glimmer
@@ -2112,17 +2356,17 @@ __device__ __forceinline__ void move(u8* cache, u8* far, MovePush pc) {
 #define GLIMMER_IN_TURN(...) { glimmer::take_turn(chain, ahead, pc.turn); __VA_ARGS__; glimmer::count_done(chain); }
 #define GLIMMER_TILES(T, FRONT_WAVES, WAVES)                                                                                                       \
     GLIMMER_KERNEL(glimmer_front_t##T, 256, FRONT_WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, const glimmer::Row* rows, const float* q_norm, \
-        const float* k_norm, const float2* fine, const float2* coarse, unsigned char* queries, float* gates, unsigned char* cache, unsigned char* record, \
-        unsigned char* tails, GLIMMER_CHAIN(glimmer::FrontPush))                                                                                   \
-        GLIMMER_IN_TURN(glimmer::front<T>(w, glimmer::fresh(x), glimmer::fresh(xs), rows, q_norm, k_norm, fine, coarse, queries, gates, cache, record, tails, pc.push)) \
+        const float* k_norm, const float2* fine, const float2* coarse, unsigned char* queries, float* gates, unsigned char* cache, unsigned char* scales, \
+        unsigned char* record, unsigned char* tails, GLIMMER_CHAIN(glimmer::FrontPush))                                                            \
+        GLIMMER_IN_TURN(glimmer::front<T>(w, glimmer::fresh(x), glimmer::fresh(xs), rows, q_norm, k_norm, fine, coarse, queries, gates, cache, scales, record, tails, pc.push)) \
     GLIMMER_KERNEL(glimmer_product_t##T, 256, WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, float* y, GLIMMER_CHAIN(glimmer::ProductPush)) \
         GLIMMER_IN_TURN(glimmer::plain<T>(w, glimmer::fresh(x), glimmer::fresh(xs), y, pc.push))                                                    \
     GLIMMER_KERNEL(glimmer_head_t##T, 256, WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, float2* best, float* logits, \
         GLIMMER_CHAIN(glimmer::HeadPush)) GLIMMER_IN_TURN(glimmer::head<T>(w, glimmer::fresh(x), glimmer::fresh(xs), best, logits, pc.push))        \
     GLIMMER_KERNEL(glimmer_draft_front_t##T, 256, FRONT_WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, const glimmer::Kept* places, \
         const float* q_norm, const float* k_norm, const float2* fine, const float2* coarse, unsigned char* queries, unsigned char* own, unsigned char* cache, \
-        GLIMMER_CHAIN(glimmer::DraftFrontPush))                                                                                                    \
-        GLIMMER_IN_TURN(glimmer::draft_front<T>(w, glimmer::fresh(x), glimmer::fresh(xs), places, q_norm, k_norm, fine, coarse, queries, own, cache, pc.push)) \
+        unsigned char* scales, GLIMMER_CHAIN(glimmer::DraftFrontPush))                                                                              \
+        GLIMMER_IN_TURN(glimmer::draft_front<T>(w, glimmer::fresh(x), glimmer::fresh(xs), places, q_norm, k_norm, fine, coarse, queries, own, cache, scales, pc.push)) \
     GLIMMER_KERNEL(glimmer_draft_head_t##T, 256, WAVES)(const unsigned char* w, const unsigned char* x, const unsigned char* xs, float2* best, \
         GLIMMER_CHAIN(glimmer::HeadPush)) GLIMMER_IN_TURN(glimmer::draft_head<T>(w, glimmer::fresh(x), glimmer::fresh(xs), best, pc.push))
 #define GLIMMER_FEED(T, WAVES)                                                                                                                      \
@@ -2150,20 +2394,20 @@ GLIMMER_KERNEL(glimmer_norm, 416, 10)(float* hidden, const float* delta, const f
     GLIMMER_CHAIN(glimmer::NormPush)) GLIMMER_IN_TURN(glimmer::norm(glimmer::fresh(hidden), glimmer::fresh(delta), after, before, x, xs, tap, pc.push))
 GLIMMER_KERNEL(glimmer_embed, 416, 10)(const unsigned char* table, const unsigned* tokens, const float* pictures, float* hidden, GLIMMER_CHAIN(glimmer::EmbedPush))
     GLIMMER_IN_TURN(glimmer::embed(table, tokens, pictures, hidden, pc.push))
-GLIMMER_KERNEL(glimmer_attention, 512, 8)(const unsigned char* queries, const unsigned char* cache, const unsigned char* tails, const glimmer::Row* rows, const glimmer::Span* spans,
-    unsigned char* partials, GLIMMER_CHAIN(glimmer::AttentionPush))
-    GLIMMER_IN_TURN(glimmer::attention(glimmer::fresh(queries), glimmer::fresh(cache), glimmer::fresh(tails), rows, spans, partials, pc.push))
+GLIMMER_KERNEL(glimmer_attention, 512, 8)(const unsigned char* queries, const unsigned char* cache, const unsigned char* scales, const unsigned char* tails, const glimmer::Row* rows,
+    const glimmer::Span* spans, unsigned char* partials, GLIMMER_CHAIN(glimmer::AttentionPush))
+    GLIMMER_IN_TURN(glimmer::attention(glimmer::fresh(queries), glimmer::fresh(cache), glimmer::fresh(scales), glimmer::fresh(tails), rows, spans, partials, pc.push))
 GLIMMER_KERNEL(glimmer_finish, 512, 8)(const unsigned char* partials, const float* gates, const glimmer::Row* rows, unsigned char* x, unsigned char* xs,
     GLIMMER_CHAIN(glimmer::FinishPush)) GLIMMER_IN_TURN(glimmer::finish(glimmer::fresh(partials), glimmer::fresh(gates), rows, x, xs, pc.push))
 #define GLIMMER_FOLD(ROWS, WAVES)                                                                                                                    \
-    GLIMMER_KERNEL(glimmer_attention_fold_r##ROWS, 256, WAVES)(const unsigned char* queries, const unsigned char* cache, const unsigned char* tails, \
+    GLIMMER_KERNEL(glimmer_attention_fold_r##ROWS, 256, WAVES)(const unsigned char* queries, const unsigned char* cache, const unsigned char* scales, const unsigned char* tails, \
         const glimmer::Row* rows, const glimmer::Span* spans, const float* gates, unsigned char* x, unsigned char* xs, GLIMMER_CHAIN(glimmer::FoldPush)) \
-        GLIMMER_IN_TURN(glimmer::attention_fold<ROWS>(glimmer::fresh(queries), glimmer::fresh(cache), glimmer::fresh(tails), rows, spans, glimmer::fresh(gates), x, xs, pc.push))
+        GLIMMER_IN_TURN(glimmer::attention_fold<ROWS>(glimmer::fresh(queries), glimmer::fresh(cache), glimmer::fresh(scales), glimmer::fresh(tails), rows, spans, glimmer::fresh(gates), x, xs, pc.push))
 GLIMMER_FOLD(1, 10)
 GLIMMER_FOLD(2, 8)
-GLIMMER_KERNEL(glimmer_attention_fold_r8, 256, 5)(const unsigned char* queries, const unsigned char* cache, const unsigned char* tails, const glimmer::Row* rows,
+GLIMMER_KERNEL(glimmer_attention_fold_r8, 256, 5)(const unsigned char* queries, const unsigned char* cache, const unsigned char* scales, const unsigned char* tails, const glimmer::Row* rows,
     const glimmer::Span* spans, const float* gates, unsigned char* x, unsigned char* xs, GLIMMER_CHAIN(glimmer::FoldPush))
-    GLIMMER_IN_TURN(glimmer::fold_eight(glimmer::fresh(queries), glimmer::fresh(cache), rows, spans, glimmer::fresh(gates), x, xs, pc.push))
+    GLIMMER_IN_TURN(glimmer::fold_eight(glimmer::fresh(queries), glimmer::fresh(cache), glimmer::fresh(scales), rows, spans, glimmer::fresh(gates), x, xs, pc.push))
 GLIMMER_KERNEL(glimmer_best_token, 256, 10)(const float2* best, unsigned* out, GLIMMER_CHAIN(unsigned)) GLIMMER_IN_TURN(glimmer::best_token(glimmer::fresh(best), out, chain, pc.push))
 GLIMMER_KERNEL(glimmer_top_list, 256, 10)(const float2* best, const float* logits, float2* list, GLIMMER_CHAIN(glimmer::TopPush))
     GLIMMER_IN_TURN(glimmer::top_list(glimmer::fresh(best), glimmer::fresh(logits), list, pc.push))
@@ -2174,9 +2418,9 @@ GLIMMER_KERNEL(glimmer_draft_norm, 416, 10)(float* h, const float* y, const floa
     GLIMMER_IN_TURN(glimmer::draft_norm(glimmer::fresh(h), glimmer::fresh(y), glimmer::fresh(dyn), base, weight, x, xq, xs, pc.push))
 GLIMMER_KERNEL(glimmer_draft_mix, 416, 10)(const float* x, const float* dyn, const float* base, unsigned char* xq, unsigned char* xs, GLIMMER_CHAIN(unsigned))
     GLIMMER_IN_TURN(glimmer::draft_mix(glimmer::fresh(x), glimmer::fresh(dyn), base, xq, xs, pc.push))
-GLIMMER_KERNEL(glimmer_draft_attention, 128, 8)(const unsigned char* queries, const unsigned char* own, const unsigned char* cache, const glimmer::Kept* places, unsigned char* partials,
-    GLIMMER_CHAIN(glimmer::DraftAttentionPush))
-    GLIMMER_IN_TURN(glimmer::draft_attention(glimmer::fresh(queries), glimmer::fresh(own), glimmer::fresh(cache), places, partials, pc.push))
+GLIMMER_KERNEL(glimmer_draft_attention, 128, 8)(const unsigned char* queries, const unsigned char* own, const unsigned char* cache, const unsigned char* scales, const glimmer::Kept* places,
+    unsigned char* partials, GLIMMER_CHAIN(glimmer::DraftAttentionPush))
+    GLIMMER_IN_TURN(glimmer::draft_attention(glimmer::fresh(queries), glimmer::fresh(own), glimmer::fresh(cache), glimmer::fresh(scales), places, partials, pc.push))
 GLIMMER_KERNEL(glimmer_draft_finish, 512, 8)(const unsigned char* partials, unsigned char* x, unsigned char* xs, GLIMMER_CHAIN(unsigned))
     GLIMMER_IN_TURN(glimmer::draft_finish(glimmer::fresh(partials), x, xs, pc.push))
 GLIMMER_KERNEL(glimmer_draft_top, 512, 10)(const float2* best, float2* top, GLIMMER_CHAIN(unsigned)) GLIMMER_IN_TURN(glimmer::draft_top(glimmer::fresh(best), top, pc.push))
@@ -2184,14 +2428,13 @@ GLIMMER_KERNEL(glimmer_draft_pairs, 256, 10)(const float2* top, const unsigned* 
     glimmer::Proposal* out, GLIMMER_CHAIN(unsigned)) GLIMMER_IN_TURN(glimmer::draft_pairs(glimmer::fresh(top), tokens, glimmer::fresh(hidden), before, after, out, pc.push))
 #undef GLIMMER_CHAIN
 #undef GLIMMER_IN_TURN
-GLIMMER_KERNEL(glimmer_commit, 256, 10)(const unsigned char* records, unsigned char* sliding, unsigned char* global, const glimmer::Kept* kept, glimmer::CommitPush pc) {
-    glimmer::commit(records, sliding, global, kept, pc);
-}
+GLIMMER_KERNEL(glimmer_commit, 256, 10)(const unsigned char* records, unsigned char* sliding, unsigned char* sliding_scales, unsigned char* global, unsigned char* global_scales,
+    const glimmer::Kept* kept, glimmer::CommitPush pc) { glimmer::commit(records, sliding, sliding_scales, global, global_scales, kept, pc); }
 GLIMMER_KERNEL(glimmer_check, 256, 10)(const unsigned char* a, unsigned* bad, glimmer::CheckPush pc) { glimmer::check(a, bad, pc); }
 GLIMMER_KERNEL(glimmer_repack, 128, 10)(const unsigned char* a, const unsigned char* b, unsigned char* out, glimmer::RepackPush pc) { glimmer::repack(a, b, out, pc); }
 GLIMMER_KERNEL(glimmer_quantize, 256, 10)(const unsigned short* a, unsigned char* out, unsigned groups) { glimmer::quantize(a, out, groups); }
 GLIMMER_KERNEL(glimmer_clear, 256, 10)(unsigned char* out, unsigned long long bytes) { glimmer::clear(out, bytes); }
-GLIMMER_KERNEL(glimmer_move, 256, 10)(unsigned char* cache, unsigned char* far, glimmer::MovePush pc) { glimmer::move(cache, far, pc); }
+GLIMMER_KERNEL(glimmer_move, 256, 10)(unsigned char* cache, unsigned char* scales, unsigned char* far, glimmer::MovePush pc) { glimmer::move(cache, scales, far, pc); }
 #undef GLIMMER_KERNEL
 // The shim's own queue copies with it (rocm_direct.h); kernels.cu has the same.
 struct CopyPush { unsigned N, src_offset, dst_offset; };
