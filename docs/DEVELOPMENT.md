@@ -13,7 +13,7 @@ requirements for the published Linux binary.
 | Tool                | Version            | What it does                                                                  |
 | ------------------- | ------------------ | ----------------------------------------------------------------------------- |
 | **Zig**             | 0.17.1             | Host compiler for all Zig source                                              |
-| **Bun**             | 1.4.4 minimum      | TypeScript tests, package management, site scripts, and `bun fmt`             |
+| **Bun**             | 1.5.0 minimum      | TypeScript tests, package management, site scripts, `bun fmt`, `bun compile`  |
 | **glslc**           | Current LunarG SDK | Shader compiler with `GL_EXT_integer_dot_product` support (Linux Vulkan only) |
 | **ROCm**            | 10.2.0 or newer    | HIP/hipRTC/hipBLAS development files and rocWMMA headers (Linux ROCm only)    |
 | **Vulkan SDK**      | 1.3+               | Runtime for Intel Arc and legacy AMD GPU dispatch (Linux only)                |
@@ -88,7 +88,7 @@ export PATH="$PWD/zig-out/bin:$PATH"
 
 ## Test
 
-Use Bun 1.4.4 or newer. `.bun-version` pins the version used by CI. Install
+Use Bun 1.5.0 or newer. `.bun-version` pins the version used by CI. Install
 the client tooling with the committed text lockfile:
 
 ```bash
@@ -156,6 +156,17 @@ For live model acceptance on a dedicated GPU worker, use
 Retain exact client/server identity and failed outcomes as in the
 [AMD OpenClaw](OPENCLAW_AMD_VALIDATION.md) and [Intel OpenCode](INTEL_OPENCODE_VALIDATION.md)
 reports. Do not run those model evaluations on the development workstation.
+
+## Compile the setup helpers
+
+```bash
+bun run compile:setup
+```
+
+This compiles the helpers for OpenCode, OpenClaw, Hermes Agent and Pi with `bun compile`
+to native programs, for the platform you run it on, in `zig-out/setup/` or the folder that
+`ZINC_SETUP_DIR` names. They need neither Bun nor Node, only the client itself.
+`tools/compiled_setup.test.ts` checks that they write the same files as the scripts.
 
 ## Format
 

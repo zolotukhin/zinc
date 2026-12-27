@@ -2,9 +2,9 @@
   "name": "zinc",
   "version": "0.1.1",
   "private": true,
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.5.0",
   "engines": {
-    "bun": ">=1.4.4"
+    "bun": ">=1.5.0"
   },
   "author": "Stepan Zolotukhin",
   "scripts": {
@@ -12,6 +12,7 @@
     "format:check": "bun fmt --check --changed=origin/main",
     "graph:render": "bun tools/render_graph_report.ts",
     "bench:api": "bun tools/benchmark_api.mjs",
+    "compile:setup": "for client in opencode openclaw hermes pi; do bun compile --trim tools/setup_$client.mjs --outfile \"${ZINC_SETUP_DIR:-zig-out/setup}/setup-$client\" || exit 1; done",
     "eval:opencode": "bun tools/opencode_eval.mjs",
     "setup:opencode": "bun tools/setup_opencode.mjs",
     "setup:openclaw": "node tools/setup_openclaw.mjs",

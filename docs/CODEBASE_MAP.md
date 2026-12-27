@@ -284,6 +284,7 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | OpenCode preview CLI regressions                                  | `tools/setup_opencode_preview.test.ts`                                                |
 | Hermes Agent project setup and tool protocol                      | `tools/setup_hermes.mjs`, `tools/setup_hermes.test.ts`                                |
 | Pi project profile and tool protocol                              | `tools/setup_pi.mjs`, `tools/setup_pi.test.ts`                                        |
+| Setup helpers compiled to native programs                         | `bun run compile:setup`, `tools/compiled_setup.test.ts`                               |
 | Binary release policy, packaging, GPU certification and promotion | `config/release/targets.json`, `tools/release*.py`, `docs/RELEASING.md`               |
 | Verified installation and rollback                                | `scripts/install.sh`, `tools/release_test.py`                                         |
 | Restricted Intel SSH qualification transport                      | `tools/release_ssh.py`, `docs/RELEASE_SSH_WORKER.md`                                  |

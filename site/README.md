@@ -6,7 +6,7 @@ pushing to `main` runs CI without publishing the site.
 
 ## Develop
 
-Use **Bun 1.4.4 or newer**, pinned by the repository’s `.bun-version`, and
+Use **Bun 1.5.0 or newer**, pinned by the repository’s `.bun-version`, and
 Node **24.20.0**, pinned in `.node-version`. The supported minimum for the
 current Astro release is Node 22.23.4. Run these commands from `site/`:
 

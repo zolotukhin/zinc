@@ -69,7 +69,7 @@ Agent policy:
 ## Tech Stack
 
 - **Zig 0.17.1** — host code, build system
-- **Bun 1.4.4 minimum** — JavaScript tooling; `.bun-version` pins CI. Use `bun fmt` for supported files, with configuration in `bunfig.toml`. Do not add Prettier.
+- **Bun 1.5.0 minimum** — JavaScript tooling; `.bun-version` pins CI. Use `bun fmt` for supported files, with configuration in `bunfig.toml`. Do not add Prettier. `bun run compile:setup` compiles the coding agents' setup helpers to native programs.
 - **GLSL 460** — compute shaders compiled to SPIR-V via `glslc` (Vulkan backend)
 - **MSL** — Metal Shading Language compute shaders (Apple Silicon backend)
 - **HIP / ROCm 10.2 or newer** — GPU API for AMD RDNA4 (default AMD backend)
