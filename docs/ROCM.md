@@ -136,7 +136,7 @@ a size tested on that card.
 
 | Model                    | Default context | What leaves the card                                               |
 | ------------------------ | --------------: | ------------------------------------------------------------------ |
-| `qwen4-35b-a3b-q4k-m`    |         393,216 | Routed experts, except those used last, and both vocabulary tables |
+| `qwen4-35b-a3b-q4k-m`    |       1,048,576 | Routed experts, except those used last, and both vocabulary tables |
 | `muse-glimmer-30b-q4k-m` |         262,144 | Its input embeddings, and some weights while the text is long      |
 | `qwen38-27b-q4k-m`       |          11,264 | Input embeddings and the draft block                               |
 
@@ -163,9 +163,13 @@ runs, so replies are the same wherever the experts sit.
   limit too, and the 11.5 GB n-gram table wants page cache besides. With less, whole layers of experts move to system
   memory instead: decode drops to about 20 tok/s, without drafting, and the
   default context to about 110,000 tokens.
-- **Context.** K/V memory is taken from the cached experts as a conversation
-  grows, so the long default costs a short chat nothing. With all 393,216
-  tokens in use, about 3,700 experts stay on the card.
+- **Context.** The default is the model's whole window, 1,048,576 tokens, in
+  builds after 0.6.0 (393,216 in 0.6.0). K/V memory is taken from the cached
+  experts as a conversation grows, so the long default costs a short chat
+  nothing. Past 262,144 tokens a conversation takes system memory instead, up to
+  8.4 GiB for the whole window, and about 4,200 experts stay on the card. With
+  less system memory available the server starts with a shorter context and logs
+  it.
 - **Drafting.** The block drafter drafts here too, where 0.6.0 used the MTP
   block. In a mix of eight kinds of tasks at temperature 0.7, JSON decodes at 438
   instead of 293 tok/s, code at 306 instead of 252, math at 353 instead of 289 and
@@ -178,22 +182,25 @@ runs, so replies are the same wherever the experts sit.
   in MiB. `ZINC_HOST_EXPERT_LAYERS=N` keeps the experts of the last N layers in
   system memory instead.
 
-Measured on 2026-12-26 with ROCm 10.2.0 over PCIe 4.0 x16, at the default context,
-with drafting on and greedy decoding. The two longest prompts are lists with three
-planted codes, all recalled, and the others are source code and prose:
+Measured on 2026-12-27 with ROCm 10.2.0 over PCIe 4.0 x16, at the default context,
+with the block drafter and greedy decoding. The prompts of 60,170 and 1,044,958
+tokens are lists with three planted codes, all recalled, and the others are source
+code and prose:
 
 | Prompt tokens | Prefill (tok/s) | Decode (tok/s) |
 | ------------: | --------------: | -------------: |
-|            34 |           1,049 |            240 |
-|         2,222 |           5,376 |            224 |
-|         8,108 |           7,993 |            255 |
-|        21,316 |           7,946 |            233 |
-|        60,170 |           8,293 |            230 |
-|       384,970 |           6,734 |            132 |
+|            34 |           1,007 |            217 |
+|         2,222 |           5,514 |            228 |
+|         8,108 |           8,556 |            227 |
+|        20,431 |           9,262 |            217 |
+|        60,170 |           9,024 |            262 |
+|       289,776 |           6,399 |            189 |
+|     1,044,958 |           4,934 |            126 |
 
-The MTP block drafted here, and decode varied by up to 20% between runs. The first
-request after loading is slower, at 295 and 205 tok/s for the 34-token prompt,
-because the cache starts empty.
+The longest took 212 seconds to read. The first request after loading is slower, at
+280 and 195 tok/s for the 34-token prompt, because the cache starts empty. How fast a
+long conversation goes on after other requests is in
+[Conversations that take turns](ROCM_AGENT_CONTEXT.md#conversations-that-take-turns).
 
 Expert copies follow the PCIe link, so check that the slot runs at its full
 width: at x4, a slightly older build reached 114 to 150 tok/s with these prompts and

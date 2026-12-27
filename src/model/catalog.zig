@@ -401,11 +401,11 @@ pub const entries = [_]CatalogEntry{
         .rocm_context_length = 1048576,
         // A 16 GB card keeps every routed expert in pinned host memory and the
         // ones used last in VRAM (loader_cuda.ExpertPool). K/V memory is taken
-        // from those as a conversation grows, so the whole default costs a
-        // short one nothing. Measured 2026-12-24 on an RX 9070 XT, drafting
-        // on: three codes recalled from a 384,970-token prompt. More would
-        // take system memory from the experts.
-        .rocm_16gb_context_length = 393216,
+        // from those as a conversation grows, and past 262,144 tokens from the
+        // system, so the whole window costs a short one nothing. Measured
+        // 2026-12-27 on an RX 9070 XT, drafting on: three codes recalled from a
+        // 1,044,958-token prompt.
+        .rocm_16gb_context_length = 1048576,
         .recommended_for_chat = true,
         .thinking_stable = true,
         .status = .supported,
@@ -1000,7 +1000,7 @@ test "16 GB qualification is scoped to ROCm and the tested checkpoints" {
     const muse = find("muse-glimmer-30b-q4k-m").?.*;
     const small = find("qwen35-9b-q4k-m").?.*;
     const qwen4 = find("qwen4-35b-a3b-q4k-m").?.*;
-    for ([_]CatalogEntry{ qwen, muse, qwen4 }, [_]u32{ 12288, 262144, 393216 }) |entry, context| {
+    for ([_]CatalogEntry{ qwen, muse, qwen4 }, [_]u32{ 12288, 262144, 1048576 }) |entry, context| {
         try std.testing.expect(supportsProfileForBackend(entry, "amd-rdna4-16gb", .rocm));
         try std.testing.expect(!supportsProfileForBackend(entry, "amd-rdna4-16gb", .vulkan));
         try std.testing.expectEqual(@as(?u32, context), rocm16GbContext(entry, "amd-rdna4-16gb", .rocm));
@@ -1011,7 +1011,7 @@ test "16 GB qualification is scoped to ROCm and the tested checkpoints" {
     try std.testing.expectEqual(@as(?u32, 262144), rocm16GbFileContext(muse, muse.size_bytes));
     try std.testing.expectEqual(@as(?u32, 2048), rocm16GbFileContext(muse, 16_756_683_904));
     // Qwen4's experts and K/V rows share what is left of the card.
-    try std.testing.expectEqual(@as(?u32, 393216), rocm16GbFileContext(qwen4, qwen4.size_bytes + 1));
+    try std.testing.expectEqual(@as(?u32, 1048576), rocm16GbFileContext(qwen4, qwen4.size_bytes + 1));
     try std.testing.expect(rocm16GbFileContext(small, small.size_bytes) == null);
 }
 
@@ -1022,7 +1022,7 @@ test "Qwen4 35B-A3B is a ROCm-qualified split download with an MTP sidecar and a
     try std.testing.expect(supportsProfileForBackend(entry.*, "amd-rdna4-32gb", .rocm));
     for ([_]CatalogBackend{ .vulkan, .metal, .cuda }) |backend|
         try std.testing.expect(!supportsBackend(entry.*, backend));
-    try std.testing.expectEqual(@as(?u32, 393216), rocm16GbContext(entry.*, "amd-rdna4-16gb", .rocm));
+    try std.testing.expectEqual(@as(?u32, 1048576), rocm16GbContext(entry.*, "amd-rdna4-16gb", .rocm));
     try std.testing.expectEqual(@as(?u32, 1048576), nativeDefaultContext(entry.*, .rocm));
     try std.testing.expectEqual(@as(usize, 3), entry.split_parts.len);
     try std.testing.expectEqualStrings(entry.split_parts[0].url, entry.download_url);
