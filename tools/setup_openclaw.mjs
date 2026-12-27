@@ -125,7 +125,8 @@ export function buildConfig({
   // Match the OpenCode helper: a whole-file rewrite needs more than 1,024
   // tokens, and a tool call cut off by the budget never executes.
   const cap = integer(
-    output ?? Math.min(4096, Math.floor(capacity / 4)),
+    output ??
+      Math.max(Math.min(4096, Math.floor(capacity / 4)), Math.min(32768, Math.floor(capacity / 8))),
     'Output',
     32,
     capacity - 1024,
@@ -963,7 +964,7 @@ export async function main(argv = process.argv.slice(2)) {
   const opts = parseArgs([...argv]);
   if (opts.help) {
     console.log(
-      `ZINC → OpenClaw setup (OpenClaw 2026.11.1 tested)\n\nnode setup-openclaw.mjs [setup|check|run] [options] [-- task]\n  --base-url URL      ZINC API base (default http://127.0.0.1:9090/v1)\n  --project DIR       Project containing ${CONFIG_NAME}\n  --model ID          Exact loaded discovery ID (default auto)\n  --context N|auto    Actual server capacity (default auto; minimum 4000)\n  --output N          Output budget (default min(4096, context / 4))\n  --timeout SECONDS   One-shot deadline (default 600)\n  --api-key-env NAME  Keep a protected endpoint's key in the environment\n  --openclaw-bin PATH OpenClaw executable\n  --dry-run           Print config; requires explicit model and context\n  --force             Replace only the dedicated project config\n\nStart ZINC before setup. Run invokes the real one-shot client; verify its file changes and project tests independently.`,
+      `ZINC → OpenClaw setup (OpenClaw 2026.11.1 tested)\n\nnode setup-openclaw.mjs [setup|check|run] [options] [-- task]\n  --base-url URL      ZINC API base (default http://127.0.0.1:9090/v1)\n  --project DIR       Project containing ${CONFIG_NAME}\n  --model ID          Exact loaded discovery ID (default auto)\n  --context N|auto    Actual server capacity (default auto; minimum 4000)\n  --output N          Output budget (default a quarter of the context up to 4096,\n                      or an eighth up to 32768 if that is more)\n  --timeout SECONDS   One-shot deadline (default 600)\n  --api-key-env NAME  Keep a protected endpoint's key in the environment\n  --openclaw-bin PATH OpenClaw executable\n  --dry-run           Print config; requires explicit model and context\n  --force             Replace only the dedicated project config\n\nStart ZINC before setup. Run invokes the real one-shot client; verify its file changes and project tests independently.`,
     );
     return;
   }

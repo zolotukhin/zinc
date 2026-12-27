@@ -236,6 +236,15 @@ test('Pi setup uses the live context and preserves other settings when refreshed
       maxTokens: 1024,
     });
     expect(JSON.parse(await readFile(settingsPath, 'utf8')).quietStartup).toBe(true);
+
+    // A long context has room for long replies, which the reserve then holds.
+    api.context = api.listedContext = 1048576;
+    expect((await cli(...setup, '--force')).exit).toBe(0);
+    const long = JSON.parse(await readFile(modelPath, 'utf8')).providers.zinc.models[0];
+    expect(long).toMatchObject({ contextWindow: 1048576, maxTokens: 32768 });
+    expect(
+      JSON.parse(await readFile(settingsPath, 'utf8')).compaction.modelOverrides[`zinc/${id}`],
+    ).toEqual({ reserveTokens: 32768, keepRecentTokens: 20000 });
   });
 });
 

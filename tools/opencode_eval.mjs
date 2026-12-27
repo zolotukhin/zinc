@@ -696,6 +696,9 @@ export async function runFixture(provider, fixture, opts, providerDir) {
       context: opts.context,
       output: opts.maxTokensCap,
       steps: opts.steps,
+      // An option of buildConfig, which setup's --thinking sets too: the project's
+      // config asks for greedy replies, whatever the context.
+      thinking: 'off',
     }),
     opts.openCodeRunFlags ?? [],
   );

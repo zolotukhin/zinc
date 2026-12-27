@@ -85,7 +85,8 @@ test('auto context uses one authenticated GET and keeps configuration portable',
   );
   expect(text).not.toContain(base);
   expect(text).not.toContain('fixture-key-do-not-save');
-  expect((await readdir(path.join(project, '.zinc'))).length).toBe(1);
+  // A context this long needs no hook in .zinc/.
+  expect(await readdir(project)).toEqual(['opencode.zinc.json']);
 });
 
 test('auto preview makes no writes and matches the synchronous numeric builder', async () => {

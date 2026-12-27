@@ -151,7 +151,7 @@ test('invalid preview budgets fail without creating configuration or hook files'
     ['--model', '../bad'],
     ['--context', '4096'],
     ['--output', '0'],
-    ['--steps', '101'],
+    ['--steps', '1001'],
   ]) {
     const result = await cli(['--project', path.join(root, 'missing'), '--dry-run', ...args]);
     expect(result.code).toBe(1);

@@ -88,13 +88,13 @@ and an environment reference for the key, not the key value. Keep private endpoi
 configuration out of version control. For remote GPUs, an
 [SSH tunnel](OPENCODE.md#use-your-own-endpoint) lets the default loopback URL work.
 
-| Option                                      | Purpose                                                               |
-| ------------------------------------------- | --------------------------------------------------------------------- |
-| `--output <tokens>`                         | Bound output per turn; default a quarter of the context, up to 4,096. |
-| `--timeout <seconds>`                       | Bound the task; default 600.                                          |
-| `--openclaw-bin <path>`                     | Select an existing client executable.                                 |
-| `--dry-run --model <id> --context <tokens>` | Preview setup without writing files; explicit model/context required. |
-| `--force`                                   | Replace this helper's dedicated config after a model/context change.  |
+| Option                                      | Purpose                                                                                                            |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `--output <tokens>`                         | Bound output per turn; default a quarter of the context, up to 4,096, or an eighth, up to 32,768, if that is more. |
+| `--timeout <seconds>`                       | Bound the task; default 600.                                                                                       |
+| `--openclaw-bin <path>`                     | Select an existing client executable.                                                                              |
+| `--dry-run --model <id> --context <tokens>` | Preview setup without writing files; explicit model/context required.                                              |
+| `--force`                                   | Replace this helper's dedicated config after a model/context change.                                               |
 
 ## Troubleshooting
 

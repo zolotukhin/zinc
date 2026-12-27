@@ -50,7 +50,9 @@ uses a temporary session.
 that Pi registers the model. Where the model [reads pictures](API.md#pictures), the
 profile lets Pi send them. If you change the server's model or context, run
 `setup --force` for the project and check it again. Use `--output` during
-setup to override Pi's default budget of up to 4,096 tokens per reply.
+setup to override the default budget per reply: a quarter of the context up to
+4,096 tokens or, if that is more, an eighth up to 32,768. Pi compacts a conversation
+once less than one such reply fits behind it.
 
 ## Run a first task
 
