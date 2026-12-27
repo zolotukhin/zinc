@@ -388,6 +388,19 @@ __device__ __forceinline__ void zinc_chain_wait(unsigned* chain, unsigned target
     }
     __syncthreads();
 }
+// A wave's own wait for `count`, with no barrier: what it reads next is what the blocks
+// that counted wrote.
+__device__ __forceinline__ void zinc_wave_wait(const unsigned* count, unsigned target, unsigned* chain) {
+    unsigned spins = 0u;
+    while ((int)((unsigned)__builtin_amdgcn_readfirstlane(zinc_chain_load(count)) - target) < 0) {
+        __builtin_amdgcn_s_sleep(4);
+        if (++spins == (1u << 21)) {
+            atomicOr(chain + 2, 1u);
+            break;
+        }
+    }
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+}
 // A pointer to read through only after zinc_chain_wait. The compiler may take
 // memory behind a const kernel argument, or in the constant address space, as
 // the same for the whole launch, and so read it before the wait.
@@ -11509,30 +11522,46 @@ __device__ __forceinline__ unsigned expert_worth(unsigned worth, unsigned t) {
 // word where the list of routes in qwen4_many_rows.cu's begins. A layer waits for
 // this block, so all that it can read is asked for before the first wait. At most
 // 16,384 slots. block = 256.
-extern "C" __global__ __launch_bounds__(256) void expert_cache_plan(unsigned* routing, unsigned* slot, unsigned* owner, unsigned* stamp,
-                                                                    unsigned* plan, unsigned* group, ExpertCachePush pc) {
+//
+// EARLY: launched beside the router, for whose table it waits (`target`), and counts
+// itself done. The launches behind it are on the card by then: the table has the experts
+// that are in VRAM first, group[2] of them, and then those on their way, in the plan's
+// order, and so has the list, with 1 + an expert's place in the plan << 24. The words
+// from plan_arrived on count the blocks of expert_cache_fetch_early that have copied an
+// expert's gate and up slices, those from plan_arrived_down on its down slice. `before`
+// is the count with the last plan's.
+constexpr unsigned plan_arrived = 1u + 2u * 256u, plan_arrived_down = plan_arrived + 256u;
+template<bool EARLY>
+__device__ __forceinline__ void expert_plan(unsigned* routing, unsigned* slot, unsigned* owner, unsigned* stamp, unsigned* plan, unsigned* group,
+                                            const ExpertCachePush& pc, unsigned* chain, unsigned before, unsigned target) {
     constexpr unsigned none = 0xFFFFFFFFu, ahead = 40u; // 40 x 256 slots: Qwen4's experts
-    __shared__ unsigned at[128], first_of[256], busy[2][256], victim[128], victim_worth[128], firsts[4], some[8];
+    __shared__ unsigned at[128], first_of[256], busy[2][256], victim[128], victim_worth[128], firsts[4], some[8], late_pairs[4];
     __shared__ unsigned long long least[256];
     const unsigned tid = threadIdx.x, lane = tid & 31u, wid = tid >> 5, P = pc.T * pc.n_used;
     const bool routed = tid < P, listed = pc.grouped > 1u && routed;
     unsigned* const route = routing + (tid / pc.n_used) * 2u * pc.n_used + tid % pc.n_used;
     unsigned* const away = slot + pc.base;
-    unsigned id = 0u, in_table = 0u, in_list = 0u, experts = 0u, worth[ahead];
-    if (routed) id = *route;
+    unsigned to = 0u, in_list = 0u, experts = 0u, worth[ahead];
+    uint4 entry = make_uint4(0u, 0u, 0u, 0u);
+    if (EARLY) zinc_chain_wait(chain, before);
 #pragma unroll
     for (unsigned k = 0; k < ahead; ++k) worth[k] = tid + 256u * k < pc.vram ? stamp[tid + 256u * k] : none;
+    if (EARLY) zinc_chain_wait(chain, target);
+    if (routed) to = *route;
     if (pc.grouped != 0u && routed) {
         experts = group[0];
-        in_table = group[4u + 4u * tid];
+        entry = *(const uint4*)(group + 4u + 4u * tid);
     }
     if (listed) in_list = group[pc.grouped + tid];
     first_of[tid] = none;
     busy[0][tid] = busy[1][tid] = 0u;
     __syncthreads();
-    // Its first route brings a missing expert, and says what a present one is worth.
+    // A thread a route, or EARLY an expert of the table. The first one to name a missing
+    // expert brings it, and that of a present one says what it is worth.
+    const bool names = EARLY ? tid < experts : routed;
+    const unsigned id = EARLY ? entry.x & 255u : to;
     unsigned place = 0u, was = 0u;
-    if (routed) {
+    if (names) {
         atomicMin(&first_of[id], tid);
         place = slot[pc.first + id];
         was = away[pc.first + id];
@@ -11543,7 +11572,7 @@ extern "C" __global__ __launch_bounds__(256) void expert_cache_plan(unsigned* ro
         }
     }
     __syncthreads();
-    const bool first = routed && first_of[id] == tid, missing = first && place < pc.base;
+    const bool first = names && first_of[id] == tid, missing = first && place < pc.base;
     if (first && !missing) stamp[place - pc.base] = expert_worth(stamp[place - pc.base], pc.tick);
     // The slot worth the least of each thread's share, but none of this layer's in use.
     unsigned long long mine = ~0ull;
@@ -11596,6 +11625,10 @@ extern "C" __global__ __launch_bounds__(256) void expert_cache_plan(unsigned* ro
                 plan[1u + 2u * r] = v;
                 plan[2u + 2u * r] = e;
                 at[tid] = pc.base + v;
+                if (EARLY) {
+                    at[tid] |= (r + 1u) << 16;
+                    plan[plan_arrived + r] = plan[plan_arrived_down + r] = 0u;
+                }
             }
         }
         if (tid == 0u) plan[0] = n;
@@ -11603,10 +11636,52 @@ extern "C" __global__ __launch_bounds__(256) void expert_cache_plan(unsigned* ro
     } else if (tid == 0u) {
         plan[0] = 0u;
     }
-    // Every other route to an expert follows its first one.
-    if (routed) *route = at[first_of[id]];
-    if (pc.grouped != 0u && tid < experts) group[4u + 4u * tid] = at[first_of[in_table & 255u]] - pc.base;
-    if (listed) group[pc.grouped + tid] = (in_list & 0xffff0000u) | (at[first_of[in_list & 255u]] - pc.base);
+    if (!EARLY) {
+        // Every other route to an expert follows its first one.
+        if (routed) *route = at[first_of[to]];
+        if (pc.grouped != 0u && tid < experts) group[4u + 4u * tid] = at[first_of[entry.x & 255u]] - pc.base;
+        if (listed) group[pc.grouped + tid] = (in_list & 0xffff0000u) | (at[first_of[in_list & 255u]] - pc.base);
+        return;
+    }
+    const unsigned here = names ? at[tid] : 0u, pair = listed ? at[first_of[in_list & 255u]] : 0u;
+    const unsigned stays = zinc_ballot32(names && here >> 16 == 0u), late = zinc_ballot32(pair >> 16 != 0u);
+    if (routed) *route = at[first_of[to]] & 0xffffu;
+    if (lane == 0u) {
+        some[wid] = stays;
+        if (wid < 4u) late_pairs[wid] = late;
+    }
+    __syncthreads();
+    // Those that stay keep their order, and so do the late ones behind them.
+    const auto count = [&](const unsigned* bits, unsigned end) __attribute__((always_inline)) { // of the bits before `end`
+        unsigned n = 0u;
+#pragma unroll
+        for (unsigned w = 0; w < 4u; ++w) n += __popc(bits[w] & (end >= 32u * w + 32u ? ~0u : end <= 32u * w ? 0u : (1u << (end - 32u * w)) - 1u));
+        return n;
+    };
+    const unsigned present = count(some, 128u), on_time = P - count(late_pairs, 128u);
+    if (names) {
+        const unsigned r = here >> 16; // 1 + its place in the plan
+        if (pc.grouped > 1u) {
+            const unsigned l = count(late_pairs, entry.z);
+            entry.z = r != 0u ? on_time + l : entry.z - l;
+        }
+        *(uint4*)(group + 4u + 4u * (r != 0u ? present + r - 1u : count(some, tid))) = make_uint4((here & 0xffffu) - pc.base, entry.y, entry.z, entry.w);
+    }
+    if (listed) {
+        const unsigned l = count(late_pairs, tid), r = pair >> 16;
+        group[pc.grouped + (r != 0u ? on_time + l : tid - l)] = (in_list & 0xff0000u) | ((pair & 0xffffu) - pc.base) | r << 24;
+    }
+    if (tid == 0u) group[2] = present; // group[1] must stay 0: moe_router_topk counts in it
+    zinc_chain_signal(chain);
+}
+extern "C" __global__ __launch_bounds__(256) void expert_cache_plan(unsigned* routing, unsigned* slot, unsigned* owner, unsigned* stamp,
+                                                                    unsigned* plan, unsigned* group, ExpertCachePush pc) {
+    expert_plan<false>(routing, slot, owner, stamp, plan, group, pc, nullptr, 0u, 0u);
+}
+struct ExpertCacheWaitPush { ExpertCachePush c; unsigned before, target; };
+extern "C" __global__ __launch_bounds__(256) void expert_cache_plan_early(unsigned* routing, unsigned* slot, unsigned* owner, unsigned* stamp,
+                                                                          unsigned* plan, unsigned* group, unsigned* chain, ExpertCacheWaitPush pc) {
+    expert_plan<true>(routing, slot, owner, stamp, plan, group, pc.c, chain, pc.before, pc.target);
 }
 
 // How many of 256 keys come before key[e], the lower index first among equals.
@@ -11696,9 +11771,9 @@ extern "C" __global__ __launch_bounds__(256) void expert_cache_lend(unsigned* sl
 }
 
 // Copies the plan's experts into their VRAM slots: gate, up and down slices of
-// the given bytes (multiples of 16). Any grid; block = 256.
+// the given bytes (multiples of 16). Any grid; block = 512 (ExpertSlots.beside_groups).
 struct ExpertFetchPush { unsigned gate, up, down, base; };
-extern "C" __global__ __launch_bounds__(256) void expert_cache_fetch(uint4* gate, uint4* up, uint4* down, const unsigned* plan, ExpertFetchPush pc) {
+extern "C" __global__ __launch_bounds__(512) void expert_cache_fetch(uint4* gate, uint4* up, uint4* down, const unsigned* plan, ExpertFetchPush pc) {
     const unsigned n = plan[0], step = gridDim.x * blockDim.x;
     uint4* const pool[3] = {gate, up, down};
     const unsigned len[3] = {pc.gate >> 4, pc.up >> 4, pc.down >> 4};
@@ -11709,8 +11784,39 @@ extern "C" __global__ __launch_bounds__(256) void expert_cache_fetch(uint4* gate
             for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < len[k]; i += step) pool[k][to * len[k] + i] = pool[k][from * len[k] + i];
     }
 }
+
+// expert_cache_fetch launched early behind expert_cache_plan_early, for which it
+// waits: every expert's gate and up slices, then their down slices. The launches that
+// read them run beside it and wait for the counts of an expert's. Every block counts
+// itself once it has read how many there are: the next plan waits for that, and what
+// it writes over is read only for experts that somebody waits for.
+struct ExpertFetchWaitPush { ExpertFetchPush f; unsigned target; };
+extern "C" __global__ __launch_bounds__(512) void expert_cache_fetch_early(uint4* gate, uint4* up, uint4* down, unsigned* plan, unsigned* chain,
+                                                                           ExpertFetchWaitPush px) {
+    const ExpertFetchPush pc = px.f;
+    const unsigned step = gridDim.x * blockDim.x, me = blockIdx.x * blockDim.x + threadIdx.x;
+    const auto copy = [&](uint4* pool, unsigned bytes, unsigned r) __attribute__((always_inline)) {
+        const unsigned len = bytes >> 4;
+        const size_t to = pc.base + plan[1u + 2u * r], from = plan[2u + 2u * r];
+        for (unsigned i = me; i < len; i += step) pool[to * len + i] = pool[from * len + i];
+    };
+    zinc_chain_wait(chain, px.target);
+    const unsigned n = plan[0];
+    zinc_chain_signal(chain);
+    for (unsigned r = 0; r < n; ++r) {
+        copy(gate, pc.gate, r);
+        copy(up, pc.up, r);
+        zinc_chain_signal(plan + plan_arrived + r);
+    }
+    for (unsigned r = 0; r < n; ++r) {
+        copy(down, pc.down, r);
+        zinc_chain_signal(plan + plan_arrived_down + r);
+    }
+}
 #elif !defined(ZINC_INTEL) // NVRTC builds no-argument stubs
 extern "C" __global__ void expert_cache_plan() {}
+extern "C" __global__ void expert_cache_plan_early() {}
+extern "C" __global__ void expert_cache_fetch_early() {}
 extern "C" __global__ void expert_cache_plan_batch() {}
 extern "C" __global__ void expert_cache_lend() {}
 extern "C" __global__ void expert_cache_fetch() {}
@@ -12170,13 +12276,23 @@ __device__ __forceinline__ void zinc_q4k_gu_grouped_pass(const unsigned* a_gate,
 // the same weights), each pass specialized to its token count, and DPP
 // sums, so the same act and gate scalars bit for bit. The same push,
 // buffers, grid and limits.
-extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_gu_grouped_v2(
+struct ExpertsGroupWaitPush { ExpertsGroupPush p; unsigned x_target, table_target, copiers; };
+template<bool EARLY>
+__device__ __forceinline__ void zinc_q4k_gu_grouped_v2(
     const unsigned* a_gate, const unsigned* a_up, const float* x, float* act, const unsigned* group,
-    const unsigned char* sh_gate, const unsigned char* sh_up, const float* sh_gi, float* gate_scalar, ExpertsGroupPush pc) {
+    const unsigned char* sh_gate, const unsigned char* sh_up, const float* sh_gi, float* gate_scalar, const ExpertsGroupPush& pc,
+    const unsigned* arrived, unsigned* chain, unsigned x_target, unsigned table_target, unsigned copiers) {
     const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
     const unsigned NU = pc.n_used, T = pc.T;
     const unsigned stride = (NU + 1u) * pc.M;
     const unsigned sh_blocks = pc.sh_rows >> 3;
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
+    if (EARLY) {
+        zinc_chain_wait(chain, blockIdx.x <= sh_blocks ? x_target : table_target);
+        x = zinc_after_wait(x);
+        group = zinc_after_wait(group);
+    }
+#endif
     if (blockIdx.x < sh_blocks) {
         // dmmv_q4k_experts_gu_grouped's shared rows, unchanged but the sums.
         const unsigned row = blockIdx.x * 8u + warp;
@@ -12236,6 +12352,13 @@ extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_gu_grouped_v2
     const unsigned w = (blockIdx.x - sh_blocks - 1u) * 8u + warp;
     const unsigned u = w / pc.M, row = w - u * pc.M;
     if (u >= group[0]) return;
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
+    if (EARLY && u >= group[2]) { // on its way; M % 8 == 0, so all of a block's rows are one expert's
+        zinc_wave_wait(arrived + (u - group[2]), copiers, chain);
+        a_gate = zinc_after_wait(a_gate);
+        a_up = zinc_after_wait(a_up);
+    }
+#endif
     const uint4 te = *(const uint4*)(group + 4u + 4u * u);
     const unsigned E = te.x, n = te.y;
     const unsigned bpr = pc.K >> 8;
@@ -12273,6 +12396,28 @@ extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_gu_grouped_v2
         }
     }
 }
+extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_gu_grouped_v2(
+    const unsigned* a_gate, const unsigned* a_up, const float* x, float* act, const unsigned* group,
+    const unsigned char* sh_gate, const unsigned char* sh_up, const float* sh_gi, float* gate_scalar, ExpertsGroupPush pc) {
+    zinc_q4k_gu_grouped_v2<false>(a_gate, a_up, x, act, group, sh_gate, sh_up, sh_gi, gate_scalar, pc, nullptr, nullptr, 0u, 0u, 0u);
+}
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
+// Launched early behind expert_cache_plan_early and expert_cache_fetch_early: the
+// shared expert waits for its input alone, a routed one for the plan, and one that the
+// card did not have for its copies too. Those come last in the table. Every block counts
+// itself done.
+extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_gu_grouped_v2_wait(
+    const unsigned* a_gate, const unsigned* a_up, const float* x, float* act, const unsigned* group,
+    const unsigned char* sh_gate, const unsigned char* sh_up, const float* sh_gi, float* gate_scalar, const unsigned* plan, unsigned* chain,
+    ExpertsGroupWaitPush pc) {
+    zinc_q4k_gu_grouped_v2<true>(a_gate, a_up, x, act, group, sh_gate, sh_up, sh_gi, gate_scalar, pc.p, plan + plan_arrived, chain,
+                                 pc.x_target, pc.table_target, pc.copiers);
+    if (blockIdx.x <= pc.p.sh_rows >> 3) zinc_chain_wait(chain, pc.table_target); // the router and the plan count first
+    zinc_chain_signal(chain);
+}
+#elif !defined(ZINC_INTEL)
+extern "C" __global__ void dmmv_q4k_experts_gu_grouped_v2_wait() {}
+#endif
 
 // dmmv_q4k_experts_down_grouped with the shared scales and DPP sums: the
 // same y, bit for bit. The same push, buffers, grid and limits.

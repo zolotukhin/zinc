@@ -892,6 +892,60 @@ What is left besides the experts: 740 MiB of scratch for prompt chunks of 2,048 
 the output head's copy (270 MiB), the drafter (144 MiB and 20 a slot), and 88 MiB for
 each conversation, because every layer's K/V cache starts with 2 MiB.
 
+## Copies beside the experts that are there (built)
+
+Beside the expert cache, a layer's experts used to be a row of launches: the router, the
+plan of the copies, the copies of gate and up, those of down beside gate/up, and down.
+Each step waited for all of the one before it. So an expert that lay on the card waited
+for the copies of the others, and every hand-over left the card empty for 4 us.
+
+For two to sixteen rows, the plan, the copies, gate/up and down now start beside the
+router and wait on the card for what they read, as the mixers do:
+
+- **The plan** waits for the router's table and sorts it: first the experts that are on
+  the card, then those on their way, in the order of their copies.
+- **The copies** are one launch, all gate and up slices first. It counts for each expert
+  when these two are there, and when its down slice is.
+- **Gate/up** takes the experts in that order. A block whose expert is on its way waits
+  for that expert's count only.
+- **Down** adds up in the order of the slots, so it can compute in any other. It takes
+  the experts in the order of the table too, and a wave that comes to one on its way
+  waits for its count.
+
+The copies have fewer threads than before, 8 blocks of 512 instead of 32 of 256. A
+processor returns the loads of all that runs there in order, so a load from system memory
+holds up those behind it. A few blocks fill the bus as well as many do (28.7 GB/s from 4
+blocks of 1,024 threads as from 64 of 256), but they slow only the processors they are on:
+a launch that reads video memory took 1.1 times as long beside the first and 2.3 times
+beside the second. One block alone is too few once other launches share its processor.
+
+The next plan writes over the list of copies. It therefore waits until every block of the
+copies has read how long the list is, and the entries themselves are read only for experts
+that somebody still waits for.
+
+The number of experts in VRAM is in the table's third word. The second one belongs to
+`moe_router_topk`, which counts finished tokens in it and needs a 0 to start from. That
+router runs for the last few tokens of a prompt, right after passes of the kind above.
+
+Replies at temperature 0.7 on the RX 9070 XT, tokens per second in total, every word the
+same as before. One request is the mix of 184 replies, the others are 48 replies:
+
+| Requests at once | One launch after the other | Early | And copies in 8 blocks |
+| ---------------- | -------------------------- | ----- | ---------------------- |
+| 1                | 309.6                      | 324.8 | 330.7                  |
+| 2                | 323.1                      | 335.4 | 342.3                  |
+| 4                | 348.4                      | 360.1 | 370.2                  |
+| 8                | 325.6                      |       | 342.3                  |
+
+Prompts of several chunks copy beside their computing as well, and the smaller copy
+launch helps there too: 3,632 tokens take 410 ms, where 3,726 took 486.
+
+`tools/validate_rocm_expert_cache.c` runs half of its decode steps this way, and
+`validate_rocm_qwen4_rows.c` and `validate_rocm_qwen4_many_rows.c` compare gate/up and
+down beside copies with the launches in order. `ZINC_EXPERTS_EARLY=0` goes back to those.
+A link below 2 GB/s does so too: a wait on the card ends after half a second, whatever it
+waits for, and a pass may lack 128 experts.
+
 ## Two to six requests draft in one pass (built)
 
 This is how the MTP block drafts for several slots. Since then the [block

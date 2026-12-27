@@ -574,7 +574,7 @@ __device__ __forceinline__ void router(const unsigned short* w, const float* x, 
         if (lane < NU) o[NU + lane] = __float_as_uint(wt * inv);
     } else if (lane < NU) ids[wid * NU + lane] = 0xffffffffu; // no expert
     if (me == 0u) *counter = 0u;
-    shared_barrier();
+    __syncthreads(); // behind the stores to `out` too: the other waves end here
     if (me >= NP) return;
     // Thread p has pair p, slot p % 8 of token p / 8: the pairs with its expert in
     // order, whether it is their first, and how many experts have a smaller id.
@@ -601,6 +601,7 @@ __device__ __forceinline__ void router(const unsigned short* w, const float* x, 
     for (unsigned p = 0; p < NP; ++p) rank += ((h[p >> 5] >> (p & 31u)) & 1u) & (at(p) < id ? 1u : 0u);
     if (head) *(uint4*)(group + 4u + 4u * rank) = make_uint4(id, n, (unsigned)list, (unsigned)(list >> 32));
     if (me == 0u) group[0] = __popc(h[0]) + __popc(h[1]);
+    zinc_chain_signal(chain); // no other block counts
 }
 
 // ---- The experts' down projection ---------------------------------------------------
@@ -622,9 +623,10 @@ struct Pairs { // four pairs: the weights of R rows, and two of the activations 
     unsigned q0[4][R], q1[4][R];
     float a[4], b[4];
 };
-template<int R>
+template<int R, bool EARLY = false>
 __device__ __forceinline__ void experts_down(const unsigned* a_down, const float* act, float* y, const unsigned* routing, const unsigned char* sh_down,
-                                             const float* gate_scalar, const unsigned* group, unsigned* chain, const ExpertsGroupPush& pc) {
+                                             const float* gate_scalar, const unsigned* group, unsigned* chain, const ExpertsGroupPush& pc,
+                                             const unsigned* plan = nullptr, unsigned target = 0u, unsigned copiers = 0u) {
     constexpr unsigned NU = 8u, NP = kTokens * NU, K = 512u;
     constexpr int C = 4 * R;
     __shared__ __align__(16) float2 xs[kTokens][K / 2u];
@@ -633,9 +635,19 @@ __device__ __forceinline__ void experts_down(const unsigned* a_down, const float
     __shared__ unsigned plist[NP];
     const unsigned me = threadIdx.x, lane = me & 31u, wid = me >> 5, row0 = (blockIdx.x * 8u + wid) * (unsigned)R;
     const unsigned rows = pc.T, pairs = rows * NU, stride = (NU + 1u) * K, sub = (lane & 3u) * 8u;
+    if (EARLY) {
+        prefetch_code<8>();
+        zinc_chain_wait(chain, target);
+        a_down = zinc_after_wait(a_down); act = zinc_after_wait(act); routing = zinc_after_wait(routing);
+        gate_scalar = zinc_after_wait(gate_scalar); group = zinc_after_wait(group);
+    }
     // The pairs in the order of their experts: expert (or its slot in the expert
-    // cache) | pair << 16.
-    if (me < NP) *(uint4*)ents[me] = me < group[0] ? ((const uint4*)(group + 4))[me] : make_uint4(0u, 0u, 0u, 0u);
+    // cache) | pair << 16. EARLY: and 1 + its place in the plan << 24 for one on its way.
+    if (me < NP) {
+        uint4 e = me < group[0] ? ((const uint4*)(group + 4))[me] : make_uint4(0u, 0u, 0u, 0u);
+        if (EARLY && me < group[0] && me >= group[2]) e.x |= (me - group[2] + 1u) << 24;
+        *(uint4*)ents[me] = e;
+    }
     shared_barrier();
     if (me < NP) {
         unsigned start = 0u;
@@ -657,7 +669,8 @@ __device__ __forceinline__ void experts_down(const unsigned* a_down, const float
         unsigned from[4];
 #pragma unroll
         for (unsigned i = 0; i < 4u; ++i) {
-            const unsigned info = __builtin_amdgcn_readfirstlane(plist[k + i < pairs ? k + i : pairs - 1u]), pair = info >> 16;
+            const unsigned info = __builtin_amdgcn_readfirstlane(plist[k + i < pairs ? k + i : pairs - 1u]), pair = EARLY ? info >> 16 & 255u : info >> 16;
+            if (EARLY && info >> 24 != 0u) zinc_wave_wait(plan + plan_arrived_down + (info >> 24) - 1u, copiers, chain);
             from[i] = (pair / NU) * stride + (pair % NU) * K;
             const char* p = wbase + (size_t)(info & 0xffffu) * pc.slice_a;
 #pragma unroll
@@ -699,7 +712,7 @@ __device__ __forceinline__ void experts_down(const unsigned* a_down, const float
 #pragma unroll
         for (int q = 0; q < zinc_warp_sums_left<C>(); ++q) {
             const unsigned c = zinc_warp_sums_base<C>(lane) + (unsigned)q, i = c / (unsigned)R;
-            if (k + i < pairs) dots[wid * R + c % (unsigned)R][plist[k + i] >> 16] = v[q];
+            if (k + i < pairs) dots[wid * R + c % (unsigned)R][EARLY ? plist[k + i] >> 16 & 255u : plist[k + i] >> 16] = v[q];
         }
     };
     fetch(next[0], 0u);
@@ -789,6 +802,9 @@ ZINC_QWEN4_ROWS(qwen4_rows8_router, 8)(const unsigned short* w, const float* x, 
 ZINC_QWEN4_ROWS(qwen4_rows8_down, 8)(const unsigned* a_down, const float* act, float* y, const unsigned* routing,
     const unsigned char* sh_down, const float* gate_scalar, const unsigned* group, unsigned* chain, ExpertsGroupPush pc) {
     experts_down<2>(a_down, act, y, routing, sh_down, gate_scalar, group, chain, pc); }
+ZINC_QWEN4_ROWS(qwen4_rows8_down_wait, 8)(const unsigned* a_down, const float* act, float* y, const unsigned* routing,
+    const unsigned char* sh_down, const float* gate_scalar, const unsigned* group, unsigned* chain, const unsigned* plan, DownWaitPush pc) {
+    experts_down<2, true>(a_down, act, y, routing, sh_down, gate_scalar, group, chain, pc.p, plan, pc.target, pc.copiers); }
 
 } // namespace wide
 } // namespace qwen4_rows

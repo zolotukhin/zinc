@@ -11,7 +11,9 @@
 // model below, every translated route and tile must name the place of its
 // expert, and that place must hold the expert's own bytes. A decode step of up to
 // sixteen rows also translates an expert table into VRAM slots: as moe_router_topk
-// writes it, or, for more than eight rows, as qwen4_many_rows.cu's router does.
+// writes it, or, for more than eight rows, as qwen4_many_rows.cu's router does. Half of
+// these steps launch the plan and the copies early (expert_cache_plan_early): the table
+// then has the experts that were in VRAM first, and the counts say what arrived.
 #include "cuda_shim.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -20,9 +22,11 @@
 
 enum { LAYERS = 10, PER_LAYER = 200, EXPERTS = LAYERS * PER_LAYER, USED = 8, SLOTS = 1024, MAX_T = 700, NONE = -1 };
 // The VRAM slots start on a page: from place BASE on.
-enum { SLICE = 4096, WORDS = SLICE / 4, PAGE = 2 << 20, BASE = (EXPERTS * SLICE + PAGE - 1) / PAGE * PAGE / SLICE, HALF = SLOTS / 2, PLAN = 1 + 2 * 256, LIST = 4 + 4 * 256, GROUP = LIST + 256 };
+enum { SLICE = 4096, WORDS = SLICE / 4, PAGE = 2 << 20, BASE = (EXPERTS * SLICE + PAGE - 1) / PAGE * PAGE / SLICE, HALF = SLOTS / 2, PLAN = 1 + 4 * 256, LIST = 4 + 4 * 256, GROUP = LIST + 256 };
 typedef struct { unsigned first, prev, n_experts, n_used, T, tick, base, vram, tiles, grouped; } CachePush;
 typedef struct { unsigned gate, up, down, base; } FetchPush;
+typedef struct { CachePush c; unsigned before, target; } CacheWaitPush;
+typedef struct { FetchPush f; unsigned target; } FetchWaitPush;
 
 static CudaCtx *ctx;
 static uint32_t rng = 0x65787074;
@@ -122,8 +126,9 @@ int main(int argc, char **argv) {
     if (!src || fread(src, 1, (size_t)size, f) != (size_t)size) fail("kernels.cu", 0);
     fclose(f);
     CudaPipe *few = cuda_create_pipeline(ctx, src, "expert_cache_plan", NULL, 0), *chunk = cuda_create_pipeline(ctx, src, "expert_cache_plan_batch", NULL, 0),
-             *lend = cuda_create_pipeline(ctx, src, "expert_cache_lend", NULL, 0), *fetch = cuda_create_pipeline(ctx, src, "expert_cache_fetch", NULL, 0);
-    if (!few || !chunk || !lend || !fetch) fail("kernels", 0);
+             *lend = cuda_create_pipeline(ctx, src, "expert_cache_lend", NULL, 0), *fetch = cuda_create_pipeline(ctx, src, "expert_cache_fetch", NULL, 0),
+             *few_early = cuda_create_pipeline(ctx, src, "expert_cache_plan_early", NULL, 0), *fetch_early = cuda_create_pipeline(ctx, src, "expert_cache_fetch_early", NULL, 0);
+    if (!few || !chunk || !lend || !fetch || !few_early || !fetch_early) fail("kernels", 0);
 
     CudaBuf *pool[3], *vram[3];
     for (unsigned k = 0; k < 3; ++k) {
@@ -138,20 +143,23 @@ int main(int argc, char **argv) {
     }
     CudaBuf *d_slot = cuda_create_buffer(ctx, sizeof slot), *d_owner = cuda_create_buffer(ctx, sizeof owner), *d_stamp = cuda_create_buffer(ctx, sizeof stamp),
             *plan = cuda_create_buffer(ctx, PLAN * 4), *ahead = cuda_create_buffer(ctx, PLAN * 4), *routing = cuda_create_buffer(ctx, MAX_T * 2 * USED * 4),
-            *tile = cuda_create_buffer(ctx, 1024 * 4), *group = cuda_create_buffer(ctx, GROUP * 4);
-    if (!d_slot || !d_owner || !d_stamp || !plan || !ahead || !routing || !tile || !group) fail("buffers", 0);
+            *tile = cuda_create_buffer(ctx, 1024 * 4), *group = cuda_create_buffer(ctx, GROUP * 4), *chain = cuda_create_buffer(ctx, 64 * 4);
+    if (!d_slot || !d_owner || !d_stamp || !plan || !ahead || !routing || !tile || !group || !chain) fail("buffers", 0);
     for (unsigned e = 0; e < EXPERTS; ++e) slot[e] = e;
     memset(owner, 0xff, sizeof owner);
     cuda_upload(ctx, d_slot, slot, sizeof slot);
     cuda_upload(ctx, d_owner, owner, sizeof owner);
     cuda_upload(ctx, d_stamp, stamp, sizeof stamp);
+    // The counts, of which chained[0] is the plans', and the last plan's. It wraps on the way.
+    uint32_t chained[64] = {0u - 400u}, planned = chained[0];
+    cuda_upload(ctx, chain, chained, sizeof chained);
 
     static uint32_t table[MAX_T * 2 * USED], got[MAX_T * 2 * USED], ids[MAX_T * USED], tiles[1024], got_tiles[1024], t_slot[BASE + EXPERTS], t_owner[SLOTS], t_stamp[SLOTS];
     uint32_t *bytes = malloc(SLOTS * SLICE);
-    const uint32_t one[3] = {1, 1, 1}, many[3] = {5, 1, 1}, block[3] = {256, 1, 1};
+    const uint32_t one[3] = {1, 1, 1}, many[3] = {5, 1, 1}, block[3] = {256, 1, 1}, copiers[3] = {512, 1, 1};
     const FetchPush fp = {SLICE, SLICE, SLICE, BASE};
     uint32_t tick = 1;
-    unsigned counts[5] = {0}, L = 0;
+    unsigned counts[6] = {0}, L = 0;
     for (int pass = 0; pass < passes; ++pass) {
         // 0 a decode step, 1 a chunk, 2 a fetch ahead, 3 a lend, 4 memory for half of the slots.
         const unsigned kind = pass < 16 ? 1 : next() % 8 == 0 ? 3 + next() % 2 : next() % 3;
@@ -197,6 +205,9 @@ int main(int argc, char **argv) {
             }
             cuda_upload(ctx, group, groups, sizeof groups);
         }
+        const int early = pc.grouped != 0 && next() % 2 == 0;
+        counts[5] += early;
+        uint32_t by_id[128], late = 0; // the table's experts, and how many of them come
         CudaCmd *cmd = cuda_begin_command(ctx);
         if (back) {
         } else if (kind >= 3) {
@@ -207,17 +218,44 @@ int main(int argc, char **argv) {
                 owner[s] = (uint32_t)NONE;
                 stamp[s] = 0;
             }
+        } else if (early) {
+            // Entry by entry and pair by pair: those in VRAM, then the others.
+            static uint32_t moved[GROUP];
+            memcpy(moved, groups, sizeof moved);
+            uint32_t place[PER_LAYER] = {0}, stay = 0, at = 0, pairs = 0;
+            for (unsigned i = 0; i < groups[0]; ++i) by_id[i] = L * PER_LAYER + groups[4 + 4 * i], stay += slot[by_id[i]] >= BASE;
+            for (unsigned later = 0; later < 2; ++later)
+                for (unsigned i = 0; i < groups[0]; ++i) {
+                    if ((slot[by_id[i]] < BASE) != (int)later) continue;
+                    uint32_t *g = moved + 4 + 4 * at++;
+                    memcpy(g, groups + 4 + 4 * i, 16);
+                    if (later) place[g[0]] = ++late;
+                    if (T <= 8) continue;
+                    memcpy(moved + LIST + pairs, groups + LIST + g[2], g[1] * 4);
+                    for (unsigned k = 0; k < g[1]; ++k) moved[LIST + pairs + k] |= place[g[0]] << 24;
+                    g[2] = pairs;
+                    pairs += g[1];
+                }
+            memcpy(groups, moved, sizeof moved);
+            groups[2] = stay; // and groups[1] stays 0, where a router counts
+            const CacheWaitPush wp = {pc, planned, chained[0]};
+            rocm_dispatch_unordered(cmd, few_early, one, block, (CudaBuf *[]){routing, d_slot, d_owner, d_stamp, plan, group, chain}, 7, &wp, sizeof wp, 0);
+            planned = ++chained[0];
+            const FetchWaitPush fw = {fp, planned};
+            rocm_dispatch_unordered(cmd, fetch_early, many, copiers, (CudaBuf *[]){pool[0], pool[1], pool[2], plan, chain}, 5, &fw, sizeof fw, 0);
+            chained[0] += many[0];
+            model_few(by_id, groups[0], tick);
         } else if (kind == 0) {
             cuda_dispatch(cmd, few, one, block, (CudaBuf *[]){routing, d_slot, d_owner, d_stamp, plan, group}, 6, &pc, sizeof pc, 0);
-            cuda_dispatch(cmd, fetch, many, block, (CudaBuf *[]){pool[0], pool[1], pool[2], plan}, 4, &fp, sizeof fp, 0);
+            cuda_dispatch(cmd, fetch, many, copiers, (CudaBuf *[]){pool[0], pool[1], pool[2], plan}, 4, &fp, sizeof fp, 0);
             model_few(ids, T * USED, tick);
         } else {
             CudaBuf *to = kind == 1 ? plan : ahead;
             cuda_dispatch(cmd, chunk, one, block, (CudaBuf *[]){routing, tile, d_slot, d_owner, d_stamp, to}, 6, &pc, sizeof pc, 0);
             CudaBuf *args[] = {pool[0], pool[1], pool[2], to};
-            if (kind == 1) cuda_dispatch(cmd, fetch, many, block, args, 4, &fp, sizeof fp, 0);
+            if (kind == 1) cuda_dispatch(cmd, fetch, many, copiers, args, 4, &fp, sizeof fp, 0);
             else {
-                rocm_dispatch_beside(cmd, fetch, many, block, args, 4, &fp, sizeof fp, 0);
+                rocm_dispatch_beside(cmd, fetch, many, copiers, args, 4, &fp, sizeof fp, 0);
                 rocm_join_beside(cmd);
             }
             model_chunk(ids, T, L, done, tick);
@@ -249,6 +287,16 @@ int main(int argc, char **argv) {
                 uint32_t *g = groups + LIST + i;
                 *g = (*g & 0xffff0000u) | (slot[L * PER_LAYER + (*g & 0xffffu)] - BASE);
             }
+            if (early) {
+                uint32_t listed[PLAN];
+                cuda_download(ctx, plan, listed, sizeof listed);
+                if (listed[0] != late) fail("copies planned", pass);
+                for (unsigned r = 0; r < late; ++r)
+                    if (listed[1 + 2 * 256 + r] != many[0] || listed[1 + 3 * 256 + r] != many[0]) fail("arrivals", pass);
+                uint32_t now[64];
+                cuda_download(ctx, chain, now, sizeof now);
+                if (memcmp(now, chained, sizeof now)) fail("counts", pass);
+            }
             cuda_download(ctx, group, got_groups, sizeof groups);
             if (memcmp(groups, got_groups, sizeof groups)) fail("expert table", pass);
         }
@@ -263,7 +311,7 @@ int main(int argc, char **argv) {
             for (unsigned i = 0; owner[s] != (uint32_t)NONE && i < WORDS; ++i)
                 if (bytes[(size_t)s * WORDS + i] != word(k, owner[s], i)) fail("a slot does not hold its expert", pass);
     }
-    printf("PASS: %d passes (%u decode, %u chunk, %u ahead, %u lend, %u memory)\n", passes, counts[0], counts[1], counts[2], counts[3], counts[4]);
+    printf("PASS: %d passes (%u decode, %u of them early, %u chunk, %u ahead, %u lend, %u memory)\n", passes, counts[0], counts[5], counts[1], counts[2], counts[3], counts[4]);
     for (unsigned k = 0; k < 3; ++k) {
         cuda_free_buffer(vram[k]);
         cuda_free_buffer(pool[k]);

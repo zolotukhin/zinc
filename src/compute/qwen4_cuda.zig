@@ -401,8 +401,10 @@ const Pipes = struct {
     rows_out: RowsPipes,
     rows_router: RowsPipes,
     rows_down: RowsPipes,
+    rows_down_wait: RowsPipes, // beside the expert cache's copies
     /// Gate/up of more than eight rows, from the expert table of their router.
     many_gate_up: CudaPipeline,
+    many_gate_up_wait: CudaPipeline, // beside the expert cache's copies
     /// qwen4_resident_rows.cu's kernels (ForwardCuda.residentRows).
     resident_mixer_q8: ResidentPipes,
     resident_mixer_bf16: ResidentPipes,
@@ -977,7 +979,9 @@ pub const State = struct {
             .rows_out = try rowsPipes(guard, src, "out"),
             .rows_router = try rowsPipes(guard, src, "router"),
             .rows_down = try rowsPipes(guard, src, "down"),
+            .rows_down_wait = try rowsPipes(guard, src, "down_wait"),
             .many_gate_up = try rocmPipe(guard, src, "qwen4_rows16_gate_up"),
+            .many_gate_up_wait = try rocmPipe(guard, src, "qwen4_rows16_gate_up_wait"),
             .resident_mixer_q8 = try residentPipes(guard, src, "mixer_q8", pass_rows_max),
             .resident_mixer_bf16 = try residentPipes(guard, src, "mixer_bf16", pass_rows_max),
             .resident_in = try residentPipes(guard, src, "in", pass_rows_max),
@@ -2321,6 +2325,9 @@ pub const State = struct {
         const grid = if (many) many_blocks else (if (wide) 0 else norm_blocks) + rows_down_blocks + rows_up_blocks;
         // A layer's FFN mixer starts beside its token mixer, whose blocks may
         // not all have drawn their tickets yet: the two count in different words.
+        // Two mixers that count in the same one cannot meet: between them are the
+        // experts' gate/up, 512 blocks a row and more, all of which wait for the
+        // router behind the first of the two, and no card has room for as many.
         const own_tickets = mixer == .attn;
         const wide_flags = p.T << 8 | @as(u32, @intFromBool(fwd.rows_spread)) << 16;
         const push = RowsMixerPush{

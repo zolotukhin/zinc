@@ -101,6 +101,13 @@ const ExpertsWaveWarmPush = extern struct { p: ExpertsWavePush, slice_down: u32 
 /// Byte-match `ExpertCachePush` and `ExpertFetchPush` in kernels.cu.
 const ExpertCachePush = extern struct { first: u32, prev: u32, n_experts: u32, n_used: u32, T: u32, tick: u32, base: u32, vram: u32, tiles: u32, grouped: u32 = 0 };
 const ExpertFetchPush = extern struct { gate: u32, up: u32, down: u32, base: u32 };
+/// Byte-match the pushes of expert_cache_plan_early, expert_cache_fetch_early and
+/// dmmv_q4k_experts_gu_grouped_v2_wait.
+const ExpertCacheWaitPush = extern struct { c: ExpertCachePush, before: u32, target: u32 };
+const ExpertFetchWaitPush = extern struct { f: ExpertFetchPush, target: u32 };
+const ExpertsGroupWaitPush = extern struct { p: ExpertsGroupPush, x_target: u32, table_target: u32, copiers: u32 };
+/// Byte-matches `DownWaitPush` in qwen4_rows.cu.
+const ExpertsDownWaitPush = extern struct { p: ExpertsGroupPush, target: u32, copiers: u32 };
 
 const no_buffer = CudaBuffer{ .handle = null, .size = 0 };
 
@@ -111,7 +118,7 @@ const ExpertSlots = struct {
     slot: CudaBuffer = no_buffer, // [base + experts] u32: the pool's place to read each at; from `base` on, what each was worth when it left VRAM
     owner: CudaBuffer = no_buffer, // [slots] u32: the expert in each VRAM slot
     stamp: CudaBuffer = no_buffer, // [slots] u32: what that expert is worth, by when and how often it was used (expert_worth in kernels.cu)
-    plan: CudaBuffer = no_buffer, // [1 + 2 * plan_max] u32: what to copy
+    plan: CudaBuffer = no_buffer, // [1 + 4 * plan_max] u32: what to copy, and how far expert_cache_fetch_early is
     ahead: CudaBuffer = no_buffer, // the same for the next layer of a span (fetchLayerAhead)
     vram: [3]CudaBuffer = @splat(no_buffer), // the pool's tensors from the first VRAM slot on
     /// The first token of the pass being recorded, and of the next one.
@@ -129,12 +136,20 @@ const ExpertSlots = struct {
     /// The last launch copies the down weights that the launch after the next
     /// one reads.
     down_beside: bool = false,
+    /// The last launches plan and copy beside the router (expert_cache_plan_early):
+    /// the counts at which gate/up, the next one, has its input and its table.
+    early: ?struct { x: u32, table: u32 } = null,
+    /// The count at which the last plan is through, early or in order.
+    planned: u32 = 0,
+    /// How long a copy of an expert takes, as measured while the cache fills.
+    copy_ns: u64 = 0,
     /// A span is running: it sets `tick`, and has lent some slots out.
     in_span: bool = false,
     /// Workgroups of a fetch beside other launches: just enough outstanding
-    /// reads to fill the bus. More hold up the memory reads of what runs
-    /// beside it: on a 7 GB/s link, 8 copied as fast as 64 and cost a VRAM copy
-    /// 7% of its time instead of 100%.
+    /// reads to fill the bus. A processor returns the reads of all that runs
+    /// there in order, so each one with a workgroup of the fetch holds up what
+    /// it computes: at 28.5 GB/s, 64 of 256 threads doubled the time of other
+    /// launches, and 8 of copy_threads cost them 15% and copied as fast.
     beside_groups: u32 = 8,
 
     /// The most chunks of a span. A layer's fetch takes about as long as five
@@ -148,6 +163,9 @@ const ExpertSlots = struct {
 
     /// The most experts one plan lists: a layer's.
     const plan_max = 256;
+
+    /// Threads of a workgroup that copies experts.
+    const copy_threads = 512;
 
     /// Device memory the slots leave: what loads with the first prompt, such
     /// as hipBLASLt's kernels (0.24 GiB on an RX 9070 XT), and room for other
@@ -1032,6 +1050,8 @@ const Pipelines = struct {
     moe_router_topk_bf16_wait: CudaPipeline, // the same launched early beside a slot pass's FFN mixer (ROCm)
     expert_cache_plan: CudaPipeline, // Qwen4's expert cache: up to 128 routes' experts to VRAM slots (ROCm)
     expert_cache_plan_batch: CudaPipeline, // the same for a longer prompt chunk
+    expert_cache_plan_early: CudaPipeline, // up to 64 routes', launched beside the router
+    expert_cache_fetch_early: CudaPipeline, // its copies, launched beside it
     expert_cache_fetch: CudaPipeline, // copies the experts either one lists into VRAM
     expert_cache_lend: CudaPipeline, // empties the VRAM slots a long prompt borrows
     moe_router_gu_wave: CudaPipeline, // Qwen4 decode: router, top-k and the experts' gate/up in one launch (ROCm)
@@ -1062,6 +1082,7 @@ const Pipelines = struct {
     dmmv_q4k_experts_down_wave_t: CudaPipeline, // Qwen4 verify: down_wave with pointer-offset loads
     dmmv_q4k_experts_down_grouped: CudaPipeline, // ... one dequantization per expert row for all tokens
     dmmv_q4k_experts_gu_grouped_v2: CudaPipeline, // the grouped pair, scales decoded once per half-wave (RDNA)
+    dmmv_q4k_experts_gu_grouped_v2_wait: CudaPipeline, // launched beside expert_cache_plan_early
     dmmv_q4k_experts_down_grouped_v2: CudaPipeline,
     dmmv_q4k_experts_down_grouped_v2_sig: CudaPipeline, // the same counting its blocks done (ROCm)
     dmmv_q4k_shared_scales_probe: CudaPipeline, // the _v2 pair's weights against the original's, once at load
@@ -3653,7 +3674,7 @@ pub const ForwardCuda = struct {
         pipes.dmmv_q8_0_btok8_r4x4_chain = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_btok8_r4x4_chain");
         inline for (.{ "2", "3", "4", "5", "6", "7" }, 0..) |suf, i| pipes.dmmv_q8_0_btok_r4_chain[i] = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_btok" ++ suf ++ "_r4_tr_chain");
         pipes.moe_router_topk_bf16_wait = try init_guard.createPipeline(src.ptr, "moe_router_topk_bf16_wait");
-        inline for (.{ "expert_cache_plan", "expert_cache_plan_batch", "expert_cache_fetch", "expert_cache_lend" }) |name| @field(pipes, name) = try init_guard.createPipeline(src.ptr, name);
+        inline for (.{ "expert_cache_plan", "expert_cache_plan_batch", "expert_cache_plan_early", "expert_cache_fetch", "expert_cache_fetch_early", "expert_cache_lend" }) |name| @field(pipes, name) = try init_guard.createPipeline(src.ptr, name);
         pipes.dmmv_q4k_experts_down_grouped_v2_sig = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_grouped_v2_sig");
         pipes.dmmv_q8_0_dw_wait = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_dw_wait");
         pipes.dmmv_q8_0_dw_wait_sig = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_dw_wait_sig");
@@ -3679,6 +3700,7 @@ pub const ForwardCuda = struct {
         pipes.dmmv_q4k_experts_down_wave_t = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_wave_t");
         pipes.dmmv_q4k_experts_down_grouped = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_grouped");
         pipes.dmmv_q4k_experts_gu_grouped_v2 = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_gu_grouped_v2");
+        pipes.dmmv_q4k_experts_gu_grouped_v2_wait = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_gu_grouped_v2_wait");
         pipes.dmmv_q4k_experts_down_grouped_v2 = try init_guard.createPipeline(src.ptr, "dmmv_q4k_experts_down_grouped_v2");
         pipes.dmmv_q4k_shared_scales_probe = try init_guard.createPipeline(src.ptr, "dmmv_q4k_shared_scales_probe");
         pipes.dmmv_q8_0_experts_gu_wave = try init_guard.createPipeline(src.ptr, "dmmv_q8_0_experts_gu_wave");
@@ -7503,7 +7525,7 @@ pub const ForwardCuda = struct {
         const push = ExpertCachePush{ .first = L * self.d.n_experts, .prev = done * self.d.n_experts, .n_experts = self.d.n_experts, .n_used = 1, .T = 0, .tick = 0, .base = pool.base, .vram = pool.slots, .tiles = 0 };
         cmd.dispatch(&self.pipes.expert_cache_plan_batch, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &.{ &c.ahead, &c.ahead, &c.slot, &c.owner, &c.stamp, &c.ahead }, &push, @sizeOf(ExpertCachePush), 0);
         const fetch = self.expertFetchPush();
-        cmd.dispatchBeside(&self.pipes.expert_cache_fetch, .{ c.beside_groups, 1, 1 }, .{ 256, 1, 1 }, &.{ &pool.tensors[0], &pool.tensors[1], &pool.tensors[2], &c.ahead }, &fetch, @sizeOf(ExpertFetchPush));
+        cmd.dispatchBeside(&self.pipes.expert_cache_fetch, .{ c.beside_groups, 1, 1 }, .{ ExpertSlots.copy_threads, 1, 1 }, &.{ &pool.tensors[0], &pool.tensors[1], &pool.tensors[2], &c.ahead }, &fetch, @sizeOf(ExpertFetchPush));
     }
 
     /// Run every decoder layer over `tokens` at `base_position` and leave
@@ -10501,9 +10523,8 @@ pub const ForwardCuda = struct {
 
     /// The mixers of five rows or more launched before this one. Each counts the
     /// inject values that it writes last in chain_buf[1], and the next one waits
-    /// for them there. Only a layer's FFN mixer can start while its token mixer
-    /// still writes them, and both have as many rows: any other two mixers have
-    /// a launch in stream order between them, the experts' gate/up.
+    /// for them there. All of a pass have as many rows, and two passes have a
+    /// launch in stream order between them.
     pub fn chainInject(self: *ForwardCuda) u32 {
         const before = self.chain_injects;
         self.chain_injects +%= 1;
@@ -10738,7 +10759,7 @@ pub const ForwardCuda = struct {
         }
         const slots = self.slotsBeside(&c, rows.now);
         errdefer c.deinit();
-        const plan_len = 1 + 2 * ExpertSlots.plan_max;
+        const plan_len = 1 + 4 * ExpertSlots.plan_max;
         inline for (.{ &c.slot, &c.owner, &c.stamp, &c.plan, &c.ahead }, .{ pool.base + pool.experts, slots, slots, plan_len, plan_len }) |b, n|
             b.* = try buffer.createBuffer(ctx, @as(usize, n) * @sizeOf(u32));
         for (&c.vram, &pool.tensors, pool.slices) |*v, *t, slice| v.* = try buffer.aliasBuffer(t, @as(usize, pool.base) * slice, t.size - @as(usize, pool.base) * slice);
@@ -10778,7 +10799,8 @@ pub const ForwardCuda = struct {
         }
         try self.checkExecution();
         const mb_per_s = slots * pool.expertBytes() * 1000 / @max(1, fill.read());
-        self.expert_slots.?.beside_groups = @intCast(std.math.clamp(mb_per_s * 8 / 7000, 4, 64));
+        self.expert_slots.?.beside_groups = @intCast(std.math.clamp(mb_per_s / 3500, 4, 32));
+        self.expert_slots.?.copy_ns = pool.expertBytes() * 1000 / @max(1, mb_per_s);
         log.info("Expert cache: {d} of {d} experts in VRAM, {d} beside conversations of {d} tokens; host memory reads at {d}.{d} GB/s", .{ slots, pool.experts, least, beside, mb_per_s / 1000, mb_per_s % 1000 / 100 });
     }
 
@@ -10935,7 +10957,7 @@ pub const ForwardCuda = struct {
     fn fetchExperts(self: *ForwardCuda, cmd: *command.CudaCommand, plan: *const CudaBuffer) void {
         const pool = &self.model.expert_pool.?;
         const push = self.expertFetchPush();
-        cmd.dispatch(&self.pipes.expert_cache_fetch, .{ 64, 1, 1 }, .{ 256, 1, 1 }, &.{ &pool.tensors[0], &pool.tensors[1], &pool.tensors[2], plan }, &push, @sizeOf(ExpertFetchPush), 0);
+        cmd.dispatch(&self.pipes.expert_cache_fetch, .{ 32, 1, 1 }, .{ ExpertSlots.copy_threads, 1, 1 }, &.{ &pool.tensors[0], &pool.tensors[1], &pool.tensors[2], plan }, &push, @sizeOf(ExpertFetchPush), 0);
     }
 
     fn expertFetchPush(self: *const ForwardCuda) ExpertFetchPush {
@@ -10984,6 +11006,22 @@ pub const ForwardCuda = struct {
         const push = ExpertCachePush{ .first = L * d.n_experts, .prev = (if (L == 0) d.n_layers - 1 else L - 1) * d.n_experts, .n_experts = d.n_experts, .n_used = d.n_experts_used, .T = T, .tick = c.tick, .base = pool.base, .vram = pool.slots, .tiles = tiles, .grouped = table };
         // The plan of a few routes takes any slot, also the ones a span lent.
         const few = T * d.n_experts_used <= @as(u32, if (grouped) few_routes else 64) and tiles == 0 and !c.in_span;
+        c.early = null;
+        if (comptime is_rocm and !is_level_zero) if (few and grouped and self.expertsEarly(T)) {
+            const at = self.rowsTarget(&self.moe_group_buf);
+            if (at.early) {
+                const wp = ExpertCacheWaitPush{ .c = push, .before = c.planned, .target = at.target };
+                cmd.dispatchUnordered(&self.pipes.expert_cache_plan_early, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &.{ routing, &c.slot, &c.owner, &c.stamp, &c.plan, &self.moe_group_buf, &self.chain_buf }, &wp, @sizeOf(ExpertCacheWaitPush), 0);
+                const fp = ExpertFetchWaitPush{ .f = self.expertFetchPush(), .target = self.chainTarget(1) };
+                cmd.dispatchUnordered(&self.pipes.expert_cache_fetch_early, .{ c.beside_groups, 1, 1 }, .{ ExpertSlots.copy_threads, 1, 1 }, &.{ &pool.tensors[0], &pool.tensors[1], &pool.tensors[2], &c.plan, &self.chain_buf }, &fp, @sizeOf(ExpertFetchWaitPush), 0);
+                // The router's own count is the one before the plan waits for it.
+                c.early = .{ .x = at.target -% 1, .table = fp.target };
+                c.planned = fp.target;
+                _ = self.chainTarget(c.beside_groups);
+                return;
+            }
+        };
+        c.planned = self.chain_total; // in order: every launch so far has counted
         if (few) {
             cmd.dispatch(&self.pipes.expert_cache_plan, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &.{ routing, &c.slot, &c.owner, &c.stamp, &c.plan, &self.moe_group_buf }, &push, @sizeOf(ExpertCachePush), 0);
         } else {
@@ -10995,13 +11033,22 @@ pub const ForwardCuda = struct {
             var f = self.expertFetchPush();
             f.down = 0;
             const bufs = [_]*const CudaBuffer{ &pool.tensors[0], &pool.tensors[1], &pool.tensors[2], &c.plan };
-            cmd.dispatch(&self.pipes.expert_cache_fetch, .{ 64, 1, 1 }, .{ 256, 1, 1 }, &bufs, &f, @sizeOf(ExpertFetchPush), 0);
+            cmd.dispatch(&self.pipes.expert_cache_fetch, .{ 32, 1, 1 }, .{ ExpertSlots.copy_threads, 1, 1 }, &bufs, &f, @sizeOf(ExpertFetchPush), 0);
             f = .{ .gate = 0, .up = 0, .down = pool.slices[2], .base = pool.base };
-            cmd.dispatch(&self.pipes.expert_cache_fetch, .{ c.beside_groups, 1, 1 }, .{ 256, 1, 1 }, &bufs, &f, @sizeOf(ExpertFetchPush), 0);
+            cmd.dispatch(&self.pipes.expert_cache_fetch, .{ c.beside_groups, 1, 1 }, .{ ExpertSlots.copy_threads, 1, 1 }, &bufs, &f, @sizeOf(ExpertFetchPush), 0);
             c.down_beside = true;
             return;
         }
         self.fetchExperts(cmd, &c.plan);
+    }
+
+    /// Whether a pass of `T` rows plans and copies beside the router, with the experts'
+    /// launches beside both (expert_cache_plan_early). ZINC_EXPERTS_EARLY=0: one after
+    /// the other. So over a link below 2 GB/s: a launch gives up a wait of half a second
+    /// (zinc_wave_wait), and a plan may list 128 experts.
+    fn expertsEarly(self: *const ForwardCuda, T: u32) bool {
+        const c = if (self.expert_slots) |*c| c else return false;
+        return c.copy_ns < std.time.ns_per_ms and self.use_grouped_v2 and self.rowsKernels(T) and envFlag("ZINC_EXPERTS_EARLY", true);
     }
 
     /// A few rows' gate/up launch, beside the copy of their down weights when
@@ -11035,6 +11082,7 @@ pub const ForwardCuda = struct {
                 return;
             }
             self.rowsDispatch(cmd, qwen4_cuda.rowsPipe(&self.q4.?.pipes.rows_router, T), .{ rows_router_blocks * ceilDiv(T, 8), rows_threads }, &bufs, &wp, @sizeOf(RouterTopkWaitPush), at.early);
+            self.chainLiveSet(cmd, 1, &self.moe_group_buf); // only the block that writes the table counts
             return;
         }
         const pipe = if (bf16) &self.pipes.moe_router_topk_bf16 else &self.pipes.moe_router_topk;
@@ -11196,7 +11244,8 @@ pub const ForwardCuda = struct {
             // From moe_grouped_min_t rows, gate/up run grouped by expert,
             // reading an expert table the router writes. ZINC_MOE_GROUPED=0
             // keeps the per-token kernel (the same bits, slower).
-            const grouped = T >= moe_grouped_min_t and wge.info.type_ == .q4_k and self.groupedExpertsOk(L, T) and envFlag("ZINC_MOE_GROUPED", true);
+            const cached = self.expertsCached(L) and self.expertsEarly(T);
+            const grouped = (T >= moe_grouped_min_t or cached) and wge.info.type_ == .q4_k and self.groupedExpertsOk(L, T) and envFlag("ZINC_MOE_GROUPED", true);
             // What they read: with the expert cache, its VRAM slots.
             const by_expert: [3]*const CudaBuffer = if (self.expertsCached(L)) blk: {
                 const c = &self.expert_slots.?;
@@ -11243,11 +11292,22 @@ pub const ForwardCuda = struct {
                 self.submit(cmd);
                 return;
             }
+            const early = if (self.expertsCached(L)) self.expert_slots.?.early else null;
             if (grouped) {
                 const gq = ExpertsGroupPush{ .M = ef, .K = d.n_embd, .slice_a = gate_slice, .slice_b = up_slice, .n_used = n_used, .sh_rows = sf, .T = T };
                 const many = T >= qwen4_cuda.rows_many_min;
+                const gu_grid = [3]u32{ (sf / 8 + 1) * ceilDiv(T, 8) + ceilDiv(T * n_used * ef, 8), 1, 1 };
                 const gu_pipe = if (many) &self.q4.?.pipes.many_gate_up else if (grouped_v2) &self.pipes.dmmv_q4k_experts_gu_grouped_v2 else &self.pipes.dmmv_q4k_experts_gu_grouped;
-                self.gateUpDispatch(&cmd, gu_pipe, .{ (sf / 8 + 1) * ceilDiv(T, 8) + ceilDiv(T * n_used * ef, 8), 1, 1 }, &.{ by_expert[0], by_expert[1], &b.ffn_norm, &self.moe_verify_act, &self.moe_group_buf, sh_gate, sh_up, sh_gi, &self.gate_scalar_buf }, &gq, @sizeOf(ExpertsGroupPush));
+                if (comptime is_rocm and !is_level_zero) {
+                    if (early) |e| {
+                        const c = &self.expert_slots.?;
+                        const gw = ExpertsGroupWaitPush{ .p = gq, .x_target = e.x, .table_target = e.table, .copiers = c.beside_groups };
+                        const gw_pipe = if (many) &self.q4.?.pipes.many_gate_up_wait else &self.pipes.dmmv_q4k_experts_gu_grouped_v2_wait;
+                        cmd.dispatchUnordered(gw_pipe, gu_grid, .{ 256, 1, 1 }, &.{ by_expert[0], by_expert[1], &b.ffn_norm, &self.moe_verify_act, &self.moe_group_buf, sh_gate, sh_up, sh_gi, &self.gate_scalar_buf, &c.plan, &self.chain_buf }, &gw, @sizeOf(ExpertsGroupWaitPush), 0);
+                        _ = self.chainTarget(gu_grid[0]);
+                    }
+                }
+                if (early == null) self.gateUpDispatch(&cmd, gu_pipe, gu_grid, &.{ by_expert[0], by_expert[1], &b.ffn_norm, &self.moe_verify_act, &self.moe_group_buf, sh_gate, sh_up, sh_gi, &self.gate_scalar_buf }, &gq, @sizeOf(ExpertsGroupPush));
             } else {
                 const gp = ExpertsWavePush{ .M = ef, .K = d.n_embd, .slice_a = gate_slice, .slice_b = up_slice, .n_used = n_used, .sh_rows = sf };
                 self.gateUpDispatch(&cmd, wp.gu, .{ ceilDiv(n_used * ef + sf + 1, 8), T, 1 }, &.{ &wge.gpu_buffer, &wue.gpu_buffer, &b.ffn_norm, &self.moe_verify_act, &b.router_table_e, sh_gate, sh_up, sh_gi, &self.gate_scalar_buf }, &gp, @sizeOf(ExpertsWavePush));
@@ -11255,14 +11315,20 @@ pub const ForwardCuda = struct {
             if (rows_down) {
                 var dg = ExpertsGroupPush{ .M = d.n_embd, .K = ef, .slice_a = down_slice, .slice_b = 0, .n_used = n_used, .sh_rows = 1, .T = T };
                 const size: [2]u32 = if (T >= qwen4_cuda.rows_many_min) .{ qwen4_cuda.many_blocks, qwen4_cuda.many_threads } else .{ d.n_embd / rows_down_rows, rows_threads };
-                const q4 = &self.q4.?;
-                if (resident and q4.mixesAfterFfn(q4.batch.?.layer_major, L)) {
-                    // Its blocks make room for that mixer's in turn, by this number of the launch.
-                    self.resident_downs = @max(self.resident_downs +% 1, 1);
-                    dg.slice_b = self.resident_downs;
+                if (early != null) {
+                    const c = &self.expert_slots.?;
+                    const dw = ExpertsDownWaitPush{ .p = dg, .target = self.chain_total, .copiers = c.beside_groups };
+                    self.rowsDispatch(&cmd, qwen4_cuda.rowsPipe(&self.q4.?.pipes.rows_down_wait, T), size, &.{ by_expert[2], &self.moe_verify_act, &b.hidden, &b.router_table_e, sh_down, &self.gate_scalar_buf, &self.moe_group_buf, &self.chain_buf, &c.plan }, &dw, @sizeOf(ExpertsDownWaitPush), true);
+                } else {
+                    const q4 = &self.q4.?;
+                    if (resident and q4.mixesAfterFfn(q4.batch.?.layer_major, L)) {
+                        // Its blocks make room for that mixer's in turn, by this number of the launch.
+                        self.resident_downs = @max(self.resident_downs +% 1, 1);
+                        dg.slice_b = self.resident_downs;
+                    }
+                    const down = if (resident) qwen4_cuda.residentPipe(&q4.pipes.resident_down, T) else qwen4_cuda.rowsPipe(&q4.pipes.rows_down, T);
+                    self.rowsDispatch(&cmd, down, size, &.{ by_expert[2], &self.moe_verify_act, &b.hidden, &b.router_table_e, sh_down, &self.gate_scalar_buf, &self.moe_group_buf, &self.chain_buf }, &dg, @sizeOf(ExpertsGroupPush), false);
                 }
-                const down = if (resident) qwen4_cuda.residentPipe(&q4.pipes.resident_down, T) else qwen4_cuda.rowsPipe(&q4.pipes.rows_down, T);
-                self.rowsDispatch(&cmd, down, size, &.{ by_expert[2], &self.moe_verify_act, &b.hidden, &b.router_table_e, sh_down, &self.gate_scalar_buf, &self.moe_group_buf, &self.chain_buf }, &dg, @sizeOf(ExpertsGroupPush), false);
                 self.chainLiveSet(&cmd, size[0], &b.hidden);
             } else if (grouped and wde.info.type_ == .q4_k and ef == 512 and downGroupedOn()) {
                 // With the router's expert table, down runs grouped by expert

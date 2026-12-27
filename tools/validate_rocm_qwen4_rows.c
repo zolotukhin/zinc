@@ -16,7 +16,8 @@
 //   out     dmmv_q8_0_btok<B>_r4_tr
 //   router  moe_router_topk_bf16, the expert table too
 //   down    dmmv_q4k_experts_down_grouped_v2, also with the places of the expert
-//           cache, past 255, in the table
+//           cache, past 255, in the table, and in the form that runs beside its copies,
+//           as gate/up has one too (dmmv_q4k_experts_gu_grouped_v2_wait)
 //   step    ssm_decode_fused_pp_replay, and
 //   gate/up dmmv_q4k_experts_gu_grouped_v2: resident kernels only
 // First each kernel alone, launched in order. Then whole recurrent layers as a
@@ -45,6 +46,8 @@ typedef struct { unsigned n_experts, K, k, group_t; } RouterPush;
 typedef struct { RouterPush r; unsigned target; } RouterWaitPush;
 typedef struct { unsigned M, K, slice_a, slice_b, n_used, sh_rows, T; } ExpertsPush;
 typedef struct { ExpertsPush p; unsigned first, second, flags; } ResidentExpertsPush; // the counts at which their two inputs are there
+typedef struct { ExpertsPush p; unsigned x_target, table_target, copiers; } GateUpWaitPush;
+typedef struct { ExpertsPush p; unsigned target, copiers; } DownWaitPush;
 typedef struct { unsigned K, rows[4], types[4]; } MultiPush;
 typedef struct { MultiPush p; unsigned target, flags; } MultiChainPush;
 typedef struct {
@@ -202,7 +205,8 @@ typedef struct {
     int live; // which state buffer the next step starts from
 } Layer;
 static Layer layer[LAYERS];
-static CudaBuf *conv_kernel, *dt_bias, *ssm_a, *gn_norm, *sh_gi;
+static CudaBuf *conv_kernel, *dt_bias, *ssm_a, *gn_norm, *sh_gi, *plan;
+static CudaPipe *gate_up_wait, *down_wait[BMAX + 1];
 static CudaBuf *res, *hid, *lo, *xn, *rinv, *mixed, *qkv, *zz, *alpha, *beta, *gn, *logits, *routing, *counter, *group, *act, *gate_scalar, *chain, *parts;
 // The counts so far, those once the last mixer's streams, expert table and activations were written, the tickets drawn, and the mixers that count their inject rows apart
 static unsigned total, streams, table_there, act_there, tickets[2], injects;
@@ -297,7 +301,7 @@ static void router(CudaCmd *c, unsigned B, int form, const Layer *l, int early) 
     const RouterWaitPush p = {{E, NE, NU, B}, total};
     CudaBuf *a[] = {l->router, mixed, logits, routing, counter, group, chain};
     if (form == RESIDENT) stay(c, resident[B].router, 256, a, 7, &p, sizeof p, early, 1), table_there = total;
-    else if (form == ROWS) launch(c, rows[B].router, E / 16, 1, 256, a, 7, &p, sizeof p, early);
+    else if (form == ROWS) launch(c, rows[B].router, E / 16, 1, 256, a, 7, &p, sizeof p, early), total++;
     else launch(c, plain[B].router, E / 4, B, 128, a, 6, &p.r, sizeof p.r, 0);
 }
 static void gate_up(CudaCmd *c, unsigned B, int form, const Layer *l, int early) {
@@ -390,15 +394,16 @@ static void take_group(Words *o) {
     if (n > BMAX * NU) n = BMAX * NU;
     uint32_t *all = host((4 + 4 * (size_t)n) * 4);
     cuda_download(ctx, group, all, (4 + 4 * (size_t)n) * 4);
-    all[1] = all[2] = all[3] = 0; // unused
+    all[2] = all[3] = 0; // no router's
     o->w[o->k] = all;
     o->n[o->k] = 4 + 4 * (size_t)n;
     o->name[o->k++] = "expert table";
 }
 
-enum { TOKEN_MIXER, FFN_MIXER, HEAD_MIXER, IN, IN_ATTENTION, OUT, ROUTER, DOWN, DOWN_CACHED, STEP, STEP_REPLAY, GATE_UP, KINDS };
+enum { TOKEN_MIXER, FFN_MIXER, HEAD_MIXER, IN, IN_ATTENTION, OUT, ROUTER, DOWN, DOWN_CACHED, BESIDE_COPIES, STEP, STEP_REPLAY, GATE_UP, KINDS };
+enum { COPIERS = 5, ARRIVED = 1 + 2 * 256 }; // of the plan of the expert cache
 static const char *const kind_name[KINDS] = {"token mixer", "FFN mixer", "head mixer", "recurrent inputs", "attention inputs", "output projection", "router",
-                                             "expert down", "expert down, cached places", "recurrent step", "recurrent step with a replay", "gate and up"};
+                                             "expert down", "expert down, cached places", "gate/up and down beside copies", "recurrent step", "recurrent step with a replay", "gate and up"};
 static Words one(unsigned B, unsigned rep, int kind, int form) {
     Layer *l = &layer[rep % LAYERS];
     Words o = {.k = 0}, *w = &o;
@@ -446,7 +451,35 @@ static Words one(unsigned B, unsigned rep, int kind, int form) {
         for (unsigned h = 0; h + 1 < B; h++) take(w, l->hist[h], CONV, "ring history");
     } else { // on the plain router's table, and gate/up's activations
         router(c, B, PLAIN, l, 0);
-        gate_up(c, B, kind == GATE_UP ? form : PLAIN, l, 0);
+        if (kind == BESIDE_COPIES && form == ROWS) {
+            // The table's last experts are on their way: the counts say that they arrived,
+            // and any other count is one that nobody may wait for.
+            finish(c);
+            uint32_t head[3], at[ARRIVED + 512] = {0};
+            cuda_download(ctx, group, head, sizeof head);
+            head[2] = rnd() % (head[0] + 1);
+            for (unsigned u = head[2]; u < head[0]; u++) at[ARRIVED + u - head[2]] = at[ARRIVED + 256 + u - head[2]] = COPIERS;
+            put(group, head, sizeof head);
+            put(plan, at, sizeof at);
+            c = cuda_begin_command(ctx);
+            const unsigned blocks = EF / 8 + 1 + B * NU * EF / 8;
+            const GateUpWaitPush g = {{EF, NE, SLICE_GU, SLICE_GU, NU, EF, B}, total, total, COPIERS};
+            CudaBuf *a[] = {l->gate, l->up, mixed, act, group, l->sh_gate, l->sh_up, sh_gi, gate_scalar, plan, chain};
+            launch(c, gate_up_wait, blocks, 1, 256, a, 11, &g, sizeof g, 0); // in order behind the uploads
+            total += blocks;
+            const DownWaitPush d = {{NE, EF, SLICE_DOWN, 0, NU, 1, B}, total, COPIERS};
+            CudaBuf *b[] = {l->down, act, hid, routing, l->sh_down, gate_scalar, group, chain, plan};
+            launch(c, down_wait[B], NE / 16, 1, 256, b, 9, &d, sizeof d, 1);
+            total += NE / 16;
+        } else gate_up(c, B, kind == GATE_UP ? form : PLAIN, l, 0);
+        if (kind == BESIDE_COPIES) {
+            if (form == PLAIN) down(c, B, form, l, 0);
+            finish(c);
+            take(w, act, (size_t)B * (NU + 1) * EF, "activations");
+            take(w, gate_scalar, B, "gate scalars");
+            take(w, hid, (size_t)B * NE, "output");
+            return o;
+        }
         if (kind == GATE_UP) {
             finish(c);
             take(w, act, (size_t)B * (NU + 1) * EF, "activations");
@@ -473,7 +506,7 @@ static void alone(unsigned B, unsigned rep) {
     for (int kind = 0; kind < KINDS; kind++) {
         Words ref = one(B, rep, kind, PLAIN);
         for (int form = ROWS; form < FORMS; form++) {
-            if (form == ROWS ? kind >= STEP : !roomy || kind == IN_ATTENTION) continue;
+            if (form == ROWS ? kind >= STEP : !roomy || kind == IN_ATTENTION || kind == BESIDE_COPIES) continue;
             Words got = one(B, rep, kind, form);
             snprintf(what, sizeof what, "%u rows, %s, %s, rep %u", B, form_name[form], kind_name[kind], rep);
             report(what, &ref, &got);
@@ -587,12 +620,15 @@ int main(int argc, char **argv) {
         rows[B] = (Rows){.mixer = {pipe_("qwen4_rows%u_mixer_q8", R), pipe_("qwen4_rows%u_mixer_bf16", R)}, .in = pipe_("qwen4_rows%u_in", R),
                          .step = pipe_("ssm_decode_fused_pp_wait", R), .out = pipe_("qwen4_rows%u_out", R), .router = pipe_("qwen4_rows%u_router", R),
                          .exps = pipe_("qwen4_rows%u_down", R)};
+        down_wait[B] = pipe_("qwen4_rows%u_down_wait", R);
         const unsigned S = B < WIDE ? 4 : BMAX;
         if (roomy)
             resident[B] = (Rows){.mixer = {pipe_("qwen4_resident%u_mixer_q8", S), pipe_("qwen4_resident%u_mixer_bf16", S)}, .in = pipe_("qwen4_resident%u_in", S),
                                  .step = pipe_("qwen4_resident%u_step", S), .out = pipe_("qwen4_resident%u_out", S), .router = pipe_("qwen4_resident%u_router", S),
                                  .gu = pipe_("qwen4_resident%u_gate_up", S), .exps = pipe_("qwen4_resident%u_down", S)};
     }
+    gate_up_wait = pipe_("dmmv_q4k_experts_gu_grouped_v2_wait", 0);
+    plan = buffer((ARRIVED + 512) * 4);
     rocm_direct_launches(ctx, 1); // as the engine launches a verify
 
     CudaBuf *gate = q4k_weights((size_t)E * EF * (NE / 256), 1), *up = q4k_weights((size_t)E * EF * (NE / 256), 1);
