@@ -1338,13 +1338,15 @@ test "a GGUF without the sliding-window keys loads as before, with an empty layo
     }
 }
 
-/// The block drafter that loads with the model at `path`, if any. It cannot
-/// draft while experts or the token table are in host memory, except on the
-/// packed Glimmer engine: there an installed one is left alone.
+/// The block drafter that loads with the model at `path`, if any. An installed
+/// one is left alone where it would not pay or cannot draft: for a Qwen4 that
+/// reads whole layers of experts from host memory (`pooled`: with the expert
+/// cache they come to the card), and for a Glimmer outside its packed engine
+/// with the token table in host memory.
 pub fn drafterPath(path: []const u8, config: ModelConfig, placement: RocmWeightPlacement, pooled: bool, buf: []u8) ?[]const u8 {
     if (!is_rocm or (config.architecture != .qwen4 and config.architecture != .muse_glimmer)) return null;
     const configured: ?[]const u8 = host_io.getenv("ZINC_DFLASH") orelse
-        (if (placement.host_expert_start != null or pooled or (placement.host_embeddings and !packsGlimmer(config))) @as([]const u8, "off") else null);
+        (if ((placement.host_expert_start != null and !pooled) or (placement.host_embeddings and !packsGlimmer(config))) @as([]const u8, "off") else null);
     return companionPath(path, configured, catalog.block_drafter_file_name, buf);
 }
 
@@ -1512,9 +1514,12 @@ test "inspectCompanions counts the NextN block and block drafter installed besid
     model.drafts_blocks = true;
     try std.testing.expectEqual(Companions{ .drafter = is_rocm }, inspectCompanions(path, model, allocator));
     model.drafts_blocks = false;
-    // The expert cache holds the block's experts, and no drafter runs beside it.
-    model.placement.expert_cache_bytes = 1;
-    try std.testing.expectEqual(Companions{ .nextn_bytes = 64 }, inspectCompanions(path, model, allocator));
+    // The expert cache holds the block's experts, and the drafter runs beside it.
+    model.placement = .{ .host_expert_start = 0, .trunk_layers = 2, .expert_cache_bytes = 1 };
+    try std.testing.expectEqual(Companions{ .nextn_bytes = 64, .drafter = is_rocm }, inspectCompanions(path, model, allocator));
+    // Neither drafts where whole layers of experts are read from host memory.
+    model.placement.expert_cache_bytes = 0;
+    try std.testing.expectEqual(Companions{}, inspectCompanions(path, model, allocator));
     // A block made for a model of other layers does not attach.
     model.placement = .{};
     model.config.n_layers = 3;

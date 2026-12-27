@@ -178,6 +178,34 @@ const Text = struct {
     }
 };
 
+/// The tokens of a prompt that the target runs now.
+const Prompt = struct {
+    slot: u32,
+    /// The positions [from, end) of those that a draft can see: a row of
+    /// `mixed` for each.
+    from: u32,
+    end: u32,
+    /// The next position that each layer of tap_layers comes to.
+    at: [n_layers]u32,
+
+    /// The `n` tokens at `pos` of a prompt of `total`, if a draft can see any.
+    fn of(slot: u32, pos: u32, n: u32, total: u32) ?Prompt {
+        const from = @max(pos, total -| prompt_rows);
+        return if (from < pos + n) .{ .slot = slot, .from = from, .end = pos + n, .at = @splat(pos) } else null;
+    }
+
+    /// Tap `i` has its input for the next `n` tokens.
+    /// @returns Which of them a draft can see: the first one's place among the
+    /// `n` and in `mixed`, and how many; null if none.
+    fn take(self: *Prompt, i: usize, n: u32) ?struct { skip: u32, row: u32, n: u32 } {
+        const pos = self.at[i];
+        self.at[i] += n;
+        const first = @max(self.from, pos);
+        const stop = @min(self.end, pos + n);
+        return if (first < stop) .{ .skip = first - pos, .row = first - self.from, .n = stop - first } else null;
+    }
+};
+
 /// The target's side of a draft: its token table and its head.
 pub const Target = struct {
     /// Gathers rows of the token table by the ids in a buffer.
@@ -221,9 +249,7 @@ pub const Drafter = struct {
     open: [n_layers]Buffer = @splat(none),
     /// [prompt_rows][width]: activations of the five layers in one.
     mixed: Buffer = none,
-    /// While a prompt's chunk runs: its slot, its first token that a draft can
-    /// see and how many from there on.
-    chunk: ?struct { slot: u32, from: u32, n: u32 } = null,
+    prompt: ?Prompt = null,
     work: Work = .{},
     /// The last draft, and its results.
     shape: Shape = .{},
@@ -457,7 +483,7 @@ pub const Drafter = struct {
     /// from the first on no longer holds, and after a gap that text starts over.
     pub fn openTaps(self: *Drafter, cmd: *command.CudaCommand, rows: []const Row) !void {
         self.dropTaps();
-        self.chunk = null;
+        self.prompt = null;
         if (rows.len > tap_rows) return error.DraftTapsTooLong;
         for (rows, 0..) |row, i| {
             if (i > 0 and rows[i - 1].slot == row.slot) {
@@ -512,35 +538,38 @@ pub const Drafter = struct {
     }
 
     /// The target runs the `n` tokens at `pos` of a prompt of `total` tokens
-    /// from here on in `slot`, and shows its layers' input to promptTap.
+    /// from here on in `slot`, and shows its layers' input to promptTap: in one
+    /// pass, or layer by layer in several chunks (prefillSpan).
     pub fn openPrompt(self: *Drafter, slot: u32, pos: u32, n: u32, total: u32) void {
         self.dropTaps();
         self.rewind(slot, pos);
-        self.chunk = null;
-        const from = @max(pos, total -| prompt_rows);
-        if (from >= pos + n) return;
-        self.rewind(slot, from);
-        self.chunk = .{ .slot = slot, .from = from - pos, .n = pos + n - from };
+        self.prompt = .of(slot, pos, n, total);
+        if (self.prompt) |p| self.rewind(slot, p.from);
     }
 
-    /// The target's layer `layer` has its input for the prompt's chunk in `x`.
-    pub fn promptTap(self: *Drafter, cmd: *command.CudaCommand, layer: u32, x: *const Buffer) !void {
-        const c = self.chunk orelse return;
+    /// The target's layer `layer` has its input for the prompt's next `n`
+    /// tokens in `x`.
+    pub fn promptTap(self: *Drafter, cmd: *command.CudaCommand, layer: u32, x: *const Buffer, n: u32) !void {
+        const p = if (self.prompt) |*p| p else return;
         const i = std.mem.indexOfScalar(u32, &tap_layers, layer) orelse return;
         // Both use `mixed`, and the text's rows before the prompt come first.
         if (i == 0) try self.absorb(cmd);
-        const bytes = @as(usize, c.n) * width * f4;
-        var from = try buffer.aliasBuffer(x, @as(usize, c.from) * width * f4, bytes);
+        const seen = p.take(i, n) orelse return;
+        const row = width * f4;
+        var from = try buffer.aliasBuffer(x, @as(usize, seen.skip) * row, @as(usize, seen.n) * row);
         defer buffer.freeBuffer(&from);
-        self.launch(cmd, .dflash_mix, .{ width / 32, divCeil(c.n, 8), 1 }, &.{ &from, &self.tap_mix, &self.mixed }, MixPush{ .tokens = c.n, .first = @intCast(i), .parts = 1, .stride = 0 });
+        var mixed = try buffer.aliasBuffer(&self.mixed, @as(usize, seen.row) * row, @as(usize, seen.n) * row);
+        defer buffer.freeBuffer(&mixed);
+        self.launch(cmd, .dflash_mix, .{ width / 32, divCeil(seen.n, 8), 1 }, &.{ &from, &self.tap_mix, &mixed }, MixPush{ .tokens = seen.n, .first = @intCast(i), .parts = 1, .stride = 0 });
         if (i + 1 < n_layers) return;
-        const t = &self.texts[c.slot];
-        var push = ContextPush{ .tokens = c.n, .run = 1 };
-        push.row[0] = .{ .slot = c.slot, .position = t.next };
-        self.addContext(cmd, &self.mixed, push);
-        t.next += c.n;
+        const t = &self.texts[p.slot];
+        std.debug.assert(t.next == p.from + seen.row and t.waiting == 0);
+        var push = ContextPush{ .tokens = seen.n, .run = 1 };
+        push.row[0] = .{ .slot = p.slot, .position = t.next };
+        self.addContext(cmd, &mixed, push);
+        t.next += seen.n;
         t.first = @max(t.first, t.next -| ring);
-        self.chunk = null;
+        if (t.next == p.end) self.prompt = null;
     }
 
     /// Forget every position of a slot's text from `pos` on, and all of them if
@@ -846,6 +875,29 @@ test "a prompt keeps what the drafter has of the text it repeats" {
     try std.testing.expectEqual(.{ 9, 0 }, .{ t.next, d.tapped });
     d.startText(0, &.{ 9, 9 });
     try std.testing.expectEqual(.{ 0, 0 }, .{ t.first, t.end() });
+}
+
+test "a draft sees the last tokens of a prompt, however it is read" {
+    // The last 5,000 of 6,000 tokens: in one pass, and in chunks of 2,048 that
+    // each layer takes one after another.
+    for ([_][]const u32{ &.{5000}, &.{ 2048, 2048, 904 } }) |chunks| {
+        var p = Prompt.of(0, 1000, 5000, 6000).?;
+        for (0..n_layers) |i| {
+            var pos: u32 = 1000;
+            var row: u32 = 0;
+            for (chunks) |n| {
+                if (p.take(i, n)) |seen| {
+                    try std.testing.expectEqual(.{ row, 3952 + row }, .{ seen.row, pos + seen.skip });
+                    row += seen.n;
+                }
+                pos += n;
+            }
+            try std.testing.expectEqual(prompt_rows, row);
+        }
+    }
+    // Nothing of a pass that ends before them.
+    try std.testing.expectEqual(null, Prompt.of(0, 0, 3952, 6000));
+    try std.testing.expectEqual(3952, Prompt.of(0, 0, 3953, 6000).?.from);
 }
 
 test "a rotation comes from two table entries" {

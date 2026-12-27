@@ -2689,13 +2689,13 @@ fn fitDefaultContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes
 
 /// The block drafter that would draft for the managed model `id` but is not
 /// installed, as when an earlier version pulled the model. Nothing where none
-/// can run: Qwen4's needs one request slot and the whole model on the card,
-/// Muse Glimmer's only the packed engine.
+/// can run: Qwen4's needs its experts on the card or the expert cache, Muse
+/// Glimmer's the packed engine.
 fn missingBlockDrafter(id: []const u8, cfg: @import("model/config.zig").ModelConfig, placement: native_memory_estimate.RocmWeightPlacement) ?catalog_mod.DownloadArtifact {
     const drafts = if (cfg.architecture == .muse_glimmer)
         gpu.is_rocm and loader_cuda_mod.packsGlimmer(cfg)
     else
-        !placement.host_embeddings and placement.host_expert_start == null and placement.expert_cache_bytes == 0;
+        !placement.host_embeddings and (placement.host_expert_start == null or placement.expert_cache_bytes > 0);
     if (!drafts) return null;
     return (catalog_mod.find(id) orelse return null).block_drafter;
 }
@@ -2719,9 +2719,11 @@ test "a managed model without its block drafter gets a hint where one can draft"
     var cfg = std.mem.zeroes(@import("model/config.zig").ModelConfig);
     cfg.architecture = .qwen4;
     try std.testing.expectEqualStrings(catalog_mod.find(id).?.block_drafter.?.url, missingBlockDrafter(id, cfg, .{}).?.url);
-    // The drafter needs the whole model on the card.
+    // On a 16 GB card it drafts beside the expert cache, but not where whole
+    // layers of experts are read from host memory.
+    try std.testing.expect(missingBlockDrafter(id, cfg, .{ .host_expert_start = 0, .expert_cache_bytes = 1 << 30 }) != null);
+    try std.testing.expect(missingBlockDrafter(id, cfg, .{ .host_expert_start = 20 }) == null);
     try std.testing.expect(missingBlockDrafter(id, cfg, .{ .host_embeddings = true }) == null);
-    try std.testing.expect(missingBlockDrafter(id, cfg, .{ .expert_cache_bytes = 1 << 30 }) == null);
     // Models without one, and files that are not in the catalog.
     try std.testing.expect(missingBlockDrafter("qwen38-27b-q4k-m", cfg, .{}) == null);
     try std.testing.expect(missingBlockDrafter("my-model", cfg, .{}) == null);

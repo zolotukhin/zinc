@@ -154,7 +154,7 @@ after a switch. Check it before configuring a client.
 ### Qwen4 on 16 GB
 
 This needs 0.6.0 or newer. All 10,240 routed experts sit in pinned
-system memory, and the card keeps the ones used last, about 6,200 of them after
+system memory, and the card keeps the ones used last, about 6,400 of them after
 loading. An expert that is not on the card is copied over PCIe before its layer
 runs, so replies are the same wherever the experts sit.
 
@@ -165,7 +165,12 @@ runs, so replies are the same wherever the experts sit.
   default context to about 110,000 tokens.
 - **Context.** K/V memory is taken from the cached experts as a conversation
   grows, so the long default costs a short chat nothing. With all 393,216
-  tokens in use, about 3,400 experts stay on the card.
+  tokens in use, about 3,700 experts stay on the card.
+- **Drafting.** The block drafter drafts here too, where 0.6.0 used the MTP
+  block. In a mix of eight kinds of tasks at temperature 0.7, JSON decodes at 438
+  instead of 293 tok/s, code at 306 instead of 252, math at 353 instead of 289 and
+  prose at 188 instead of 193. All 22,150 tokens together take 7% less time, and
+  every reply is the same. `ZINC_DFLASH=off` goes back to the MTP block.
 - **Requests.** Leave `--parallel` at 1. Several slots evict each other's
   experts: two requests took 5.0 s together on two slots and 3.6 s one after
   the other, and four took 10.7 s against 5.7 s.
@@ -186,9 +191,9 @@ planted codes, all recalled, and the others are source code and prose:
 |        60,170 |           8,293 |            230 |
 |       384,970 |           6,734 |            132 |
 
-Decode varies by up to 20% between runs, because the number of drafts adapts to
-measured times. The first request after loading is slower, at 295 and 205 tok/s
-for the 34-token prompt, because the cache starts empty.
+The MTP block drafted here, and decode varied by up to 20% between runs. The first
+request after loading is slower, at 295 and 205 tok/s for the 34-token prompt,
+because the cache starts empty.
 
 Expert copies follow the PCIe link, so check that the slot runs at its full
 width: at x4, a slightly older build reached 114 to 150 tok/s with these prompts and
@@ -377,7 +382,7 @@ for [pictures](#pictures) as `vision.gguf`. The download is 36.2 GB in all.
   an explanation at 332 instead of 305; stories stay at 209, and long essays and
   sampled replies are 2-3% slower. It holds 193 MiB of VRAM, and 21 MiB more for
   each further slot. The MTP block drafts where the block drafter cannot: for a
-  GGUF whose token table or head is not Q8_0, and on 16 GB cards.
+  GGUF whose token table or head is not Q8_0, and in 0.6.0 on 16 GB cards.
   How it works is in the
   [decode notes](ROCM_QWEN4_DECODE_NOTES.md#the-block-drafter).
 - **Serving.** Qwen4 serves one request at a time unless `--parallel N`
