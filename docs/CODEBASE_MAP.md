@@ -57,6 +57,7 @@ src/
 │   ├── png.zig                  # PNG decoder
 │   ├── jpeg.zig                 # JPEG decoder, baseline and progressive
 │   ├── webp.zig                 # WebP decoder, lossy and lossless
+│   ├── gif.zig                  # GIF decoder
 │   └── resize.zig               # Lanczos resize to what the model reads
 ├── vulkan/
 │   ├── instance.zig             # Vulkan instance and device init
