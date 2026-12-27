@@ -179,9 +179,11 @@ pub const PassCount = struct {
 
     /// The draft for a pass with room for `free` proposals, of which `requests`
     /// requests want some. Eight rows cost 0.3 ms, so where few of them get into
-    /// the pass, several requests share them, and not all have their turn.
+    /// the pass, several requests share them, and not all have their turn. Two in
+    /// a pass of eight rows gain from seven proposals each: the six that fit are
+    /// then the likeliest of both.
     pub fn block(requests: u32, free: u32) Block {
-        if (free >= 4 * requests) return .{ .requests = requests, .rows = 8 };
+        if (free >= 4 * requests or (requests == 2 and free >= 5)) return .{ .requests = requests, .rows = 8 };
         if (2 * free >= requests) return .{ .requests = @min(requests, free + 1), .rows = 4 };
         return .{ .requests = @min(requests, 4), .rows = 2 };
     }
@@ -374,7 +376,7 @@ test "passes of up to sixteen rows have drafts for eight requests" {
 
 test "requests share a draft's rows where the pass has few to spare" {
     // With passes of eight rows, by the number of requests, and of 16.
-    for ([_][2]u32{ .{ 1, 8 }, .{ 2, 4 }, .{ 3, 4 }, .{ 4, 4 }, .{ 4, 4 }, .{ 4, 2 }, .{ 4, 2 } }, 1..) |wanted, n| {
+    for ([_][2]u32{ .{ 1, 8 }, .{ 2, 8 }, .{ 3, 4 }, .{ 4, 4 }, .{ 4, 4 }, .{ 4, 2 }, .{ 4, 2 } }, 1..) |wanted, n| {
         const b = PassCount.block(@intCast(n), @intCast(8 - n));
         try std.testing.expectEqual(wanted, [2]u32{ b.requests, b.rows });
     }
@@ -382,6 +384,9 @@ test "requests share a draft's rows where the pass has few to spare" {
         const b = PassCount.block(@intCast(n), @intCast(16 - n));
         try std.testing.expectEqual(wanted, [2]u32{ b.requests, b.rows });
     }
+    // Two of three that run, and of four.
+    try std.testing.expectEqual(PassCount.Block{ .requests = 2, .rows = 8 }, PassCount.block(2, 5));
+    try std.testing.expectEqual(PassCount.Block{ .requests = 2, .rows = 4 }, PassCount.block(2, 4));
 }
 
 test "a pass's times move with what it took, and stay apart by its requests" {

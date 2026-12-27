@@ -48,7 +48,10 @@
 // --context gives each slot that many tokens instead of the default. The Q8
 // slots share GPU memory for 262,144 positions: past it their K/V moves to
 // system memory and back as requests come and go, which must not change a bit.
-// On a card that the experts do not fit, they take turns in that memory too.
+// On a card that the experts do not fit, they take turns in that memory too: a
+// change of the passes needs this check there as well, or with
+// ZINC_EXPERT_CACHE=6500 on a larger card, and with --sidecar, as only drafts fill
+// passes of more than eight rows.
 // --device-tokens lowers that number for the slot servers, so that short
 // prompts are enough to make rows move.
 //
