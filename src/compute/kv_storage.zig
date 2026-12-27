@@ -94,8 +94,9 @@ test "a hybrid's Q8 cache takes the long-context kernels at any length on ROCm" 
 /// them (compute/slot_pool.zig). On other backends, and beside the expert
 /// cache of a 16 GB card, each gets this over N, rounded down to 4,096:
 /// 131,072 tokens for 2, 65,536 for 4, 32,768 for 8. The default single slot
-/// holds more (393,216): its raw indexer keys take one 65,536-row ring
-/// (qwen4_cuda raw_ring_max), the slots' one each.
+/// holds more (1,048,576, the K/V past 262,144 in system memory): its raw
+/// indexer keys take one 65,536-row ring (qwen4_cuda raw_ring_max), the
+/// slots' one each.
 pub const qwen4_q8_slot_budget: u32 = 262144;
 
 /// The context of each request slot where they share that memory. `-c` takes

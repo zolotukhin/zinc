@@ -132,17 +132,17 @@ Inkling server on ROCm now sets such a conversation aside:
   next chunk boundary. What was read is kept for its next try.
 
 `ZINC_PROMPT_CACHE_MB` sets how much system memory this may take. The default is
-enough for two whole contexts, 10,368 for Qwen4 at 393,216 tokens, and never less
-than 8192, but at most a quarter of what is available when the server starts; `0`
-keeps only the last conversation. The conversations used longest ago go first,
-and 4 GiB always stay free for the rest of the system. In a container or a
-service with a memory limit, what the limit leaves is what is available. Lines
-that start with `Prompt cache:` in the server log show what was copied, and how
-long it took.
+enough for two whole contexts, for Qwen4 27,648 at 1,048,576 tokens and 10,368 at
+393,216, and never less than 8192, but at most a quarter of what is available
+when the server starts; `0` keeps only the last conversation. The conversations
+used longest ago go first, and 4 GiB always stay free for the rest of the system.
+In a container or a service with a memory limit, what the limit leaves is what is
+available. Lines that start with `Prompt cache:` in the server log show what was
+copied, and how long it took.
 
-Time to Qwen4's first token on an R9700 at the default 393,216-token context,
-with drafting on (2026-12-26). Every reply was the one the same conversation got
-on a server that read each prompt in full:
+Time to Qwen4's first token on an R9700 at `-c 393216`, with drafting on
+(2026-12-26). Every reply was the one the same conversation got on a server that
+read each prompt in full:
 
 | Request                                  | What came between                      | Reading it all |    Now |
 | ---------------------------------------- | -------------------------------------- | -------------: | -----: |

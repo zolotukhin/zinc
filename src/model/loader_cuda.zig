@@ -82,10 +82,8 @@ pub const Model = struct {
 
     const Sidecar = struct {
         /// Owns the names of `tensors`, which are keys of `tensor_map`.
-        gguf_file: gguf.GGUFFile,
+        file: NextnFile,
         tensors: std.ArrayList(LoadedTensor),
-        mmap_data: []align(std.heap.page_size_min) const u8,
-        mmap_file: std.Io.File,
     };
 
     /// Map the GGUF and upload its weights for the standard native load path.
@@ -279,14 +277,11 @@ pub const Model = struct {
         // a managed model's `mtp.gguf` beside its `model.gguf` attaches without
         // it, and ZINC_MTP_SIDECAR=off skips both. Without a sidecar, or when it
         // does not fit this model, MTP stays off.
+        // ZINC_DFLASH and `dflash.gguf` do the same for a block drafter.
         var sidecar_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         // ZINC_DFLASH and `dflash.gguf` do the same for a block drafter.
         if (drafterPath(path, config, placement, expert_pool != null, &sidecar_buf)) |drafter| model.drafter_path = try allocator.dupe(u8, drafter);
-        // Nor does an installed one attach by itself when whole layers of experts
-        // had to leave the device: it would push out more of them.
-        const side_env: ?[]const u8 = host_io.getenv("ZINC_MTP_SIDECAR") orelse
-            (if (placement.host_expert_start != null and expert_pool == null) @as([]const u8, "off") else null);
-        if (companionPath(path, side_env, catalog.mtp_sidecar_file_name, &sidecar_buf)) |side| model.attachNextnSidecar(side) catch |err| {
+        if (sidecarPath(path, placement, expert_pool != null, &sidecar_buf)) |side| model.attachNextnSidecar(side) catch |err| {
             log.warn("Not attaching the NextN block from {s}: {s}", .{ side, @errorName(err) });
         };
         return model;
@@ -335,7 +330,7 @@ pub const Model = struct {
     /// The GGUF whose per-layer metadata arrays cover layer `L`: an attached
     /// NextN sidecar for its block, else the main file.
     pub fn layerMetadata(self: *const Model, L: u32) *const gguf.GGUFFile {
-        if (self.sidecar) |*sc| if (L >= self.config.n_layers) return &sc.gguf_file;
+        if (self.sidecar) |*sc| if (L >= self.config.n_layers) return &sc.file.gguf_file;
         return &self.gguf_file;
     }
 
@@ -426,26 +421,14 @@ pub const Model = struct {
     /// `config.n_nextn_layers`.
     pub fn attachNextnSidecar(self: *Model, path: []const u8) !void {
         if (self.sidecar != null or self.config.n_nextn_layers != 0) return error.NextnAlreadyPresent;
-        const file = try std.Io.Dir.cwd().openFile(host_io.io, path, .{});
-        errdefer file.close(host_io.io);
-        const stat = try file.stat(host_io.io);
-        const data = try std.posix.mmap(null, stat.size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
-        errdefer std.posix.munmap(data);
-        var gf = try gguf.parse(data, self.allocator);
-        errdefer gf.deinit();
-
-        const arch = gf.getString("general.architecture") orelse return error.IncompatibleSidecar;
-        var key_buf: [128]u8 = undefined;
-        const blocks = gf.getU32(try std.fmt.bufPrint(&key_buf, "{s}.block_count", .{arch})) orelse 0;
-        const nextn = gf.getU32(try std.fmt.bufPrint(&key_buf, "{s}.nextn_predict_layers", .{arch})) orelse 0;
-        if (config_mod.parseArchitecture(arch) != self.config.architecture or nextn != 1 or blocks != self.config.n_layers + 1)
-            return error.IncompatibleSidecar;
-
-        var prefix_buf: [32]u8 = undefined;
-        const prefix = try std.fmt.bufPrint(&prefix_buf, "blk.{d}.", .{self.config.n_layers});
+        var file = try NextnFile.open(self.allocator, path, self.config);
+        errdefer file.deinit();
+        const gf = &file.gguf_file;
+        const data = file.mmap_data;
+        const blocks = self.config.n_layers + 1;
         var count: usize = 0;
         for (gf.tensors.items) |info| {
-            if (std.mem.startsWith(u8, info.name, prefix)) count += 1;
+            if (file.holds(info)) count += 1;
         }
         if (count == 0) return error.IncompatibleSidecar;
 
@@ -460,7 +443,7 @@ pub const Model = struct {
         // With the expert cache, the block's experts join the trunk's in it.
         var pooled: [3]?gguf.TensorInfo = @splat(null);
         for (gf.tensors.items) |info| {
-            if (!std.mem.startsWith(u8, info.name, prefix)) continue;
+            if (!file.holds(info)) continue;
             if (self.tensor_map.contains(info.name)) return error.IncompatibleSidecar;
             const off: usize = @intCast(try std.math.add(u64, gf.tensor_data_offset, info.offset));
             const sz: usize = @intCast(info.sizeBytes());
@@ -488,7 +471,7 @@ pub const Model = struct {
             }
         }
         for (tensors.items) |*t| self.tensor_map.putAssumeCapacity(t.info.name, t);
-        self.sidecar = .{ .gguf_file = gf, .tensors = tensors, .mmap_data = data, .mmap_file = file };
+        self.sidecar = .{ .file = file, .tensors = tensors };
         self.config.n_nextn_layers = 1;
         log.info("Attached the NextN block from {s}: {d} tensors ({d} MB)", .{ path, count, bytes / (1024 * 1024) });
     }
@@ -504,9 +487,7 @@ pub const Model = struct {
         if (self.sidecar) |*sc| {
             for (sc.tensors.items) |*t| cuda_buffer.freeBuffer(&t.gpu_buffer);
             sc.tensors.deinit(self.allocator);
-            sc.gguf_file.deinit();
-            std.posix.munmap(sc.mmap_data);
-            sc.mmap_file.close(host_io.io);
+            sc.file.deinit();
             self.sidecar = null;
         }
         for (self.tensors.items) |*t| {
@@ -609,6 +590,78 @@ pub const ModelInspection = struct {
     /// Inkling 2 Mini's layout, which sizes its context (inkling.Layout.contextBytes).
     inkling: ?inkling.Layout = null,
 };
+
+/// A GGUF with the NextN block of another model, mapped read-only. The block's
+/// index is that model's layer count.
+const NextnFile = struct {
+    gguf_file: gguf.GGUFFile,
+    mmap_data: []align(std.heap.page_size_min) const u8,
+    mmap_file: std.Io.File,
+    trunk_layers: u32,
+
+    /// `error.IncompatibleSidecar` unless the file at `path` was made for a
+    /// model of this `config`.
+    fn open(allocator: std.mem.Allocator, path: []const u8, config: ModelConfig) !NextnFile {
+        const file = try std.Io.Dir.cwd().openFile(host_io.io, path, .{});
+        errdefer file.close(host_io.io);
+        const stat = try file.stat(host_io.io);
+        const data = try std.posix.mmap(null, stat.size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
+        errdefer std.posix.munmap(data);
+        var gf = try gguf.parse(data, allocator);
+        errdefer gf.deinit();
+        const arch = gf.getString("general.architecture") orelse return error.IncompatibleSidecar;
+        var key_buf: [128]u8 = undefined;
+        const blocks = gf.getU32(try std.fmt.bufPrint(&key_buf, "{s}.block_count", .{arch})) orelse 0;
+        const nextn = gf.getU32(try std.fmt.bufPrint(&key_buf, "{s}.nextn_predict_layers", .{arch})) orelse 0;
+        if (config_mod.parseArchitecture(arch) != config.architecture or nextn != 1 or blocks != config.n_layers + 1)
+            return error.IncompatibleSidecar;
+        return .{ .gguf_file = gf, .mmap_data = data, .mmap_file = file, .trunk_layers = config.n_layers };
+    }
+
+    /// Whether `info` is a tensor of the block. The file's own token table and
+    /// LM head are not: the model has them.
+    fn holds(self: *const NextnFile, info: gguf.TensorInfo) bool {
+        var buf: [32]u8 = undefined;
+        const prefix = std.fmt.bufPrint(&buf, "blk.{d}.", .{self.trunk_layers}) catch unreachable;
+        return std.mem.startsWith(u8, info.name, prefix);
+    }
+
+    fn deinit(self: *NextnFile) void {
+        self.gguf_file.deinit();
+        std.posix.munmap(self.mmap_data);
+        self.mmap_file.close(host_io.io);
+        self.* = undefined;
+    }
+};
+
+/// What loads with a model from other files (inspectCompanions).
+pub const Companions = struct {
+    /// Resident weights of the NextN block that attaches to the model; 0 if
+    /// none does.
+    nextn_bytes: u64 = 0,
+    /// Whether a block drafter loads with it.
+    drafter: bool = false,
+};
+
+/// The files that load with the model at `path`, by the rules of
+/// Model.loadWithRocmBudget. One that does not fit the model counts as none,
+/// as loading goes on without it. `inspection` is the model's own
+/// (inspectModel).
+pub fn inspectCompanions(path: []const u8, inspection: ModelInspection, allocator: std.mem.Allocator) Companions {
+    const pooled = inspection.placement.expert_cache_bytes > 0;
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var found: Companions = .{ .drafter = drafterPath(path, inspection.config, inspection.placement, pooled, &buf) != null };
+    if (inspection.config.n_nextn_layers != 0) return found;
+    const side = sidecarPath(path, inspection.placement, pooled, &buf) orelse return found;
+    var file = NextnFile.open(allocator, side, inspection.config) catch return found;
+    defer file.deinit();
+    for (file.gguf_file.tensors.items) |info| {
+        // The expert cache holds the block's experts too.
+        if (!file.holds(info) or (pooled and routedExpertLayer(info.name, inspection.config.n_layers + 1) != null)) continue;
+        found.nextn_bytes += info.sizeBytes();
+    }
+    return found;
+}
 
 /// The kinds of routed-expert tensor, in ExpertPool's order.
 const expert_tensors = [3][]const u8{ "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight" };
@@ -1225,6 +1278,15 @@ pub fn drafterPath(path: []const u8, config: ModelConfig, placement: RocmWeightP
     return companionPath(path, configured, catalog.block_drafter_file_name, buf);
 }
 
+/// The file whose NextN block attaches to the model at `path`, if any. An
+/// installed one does not when whole layers of experts had to leave the
+/// device: it would push out more of them.
+fn sidecarPath(path: []const u8, placement: RocmWeightPlacement, pooled: bool, buf: []u8) ?[]const u8 {
+    const configured: ?[]const u8 = host_io.getenv("ZINC_MTP_SIDECAR") orelse
+        (if (placement.host_expert_start != null and !pooled) @as([]const u8, "off") else null);
+    return companionPath(path, configured, catalog.mtp_sidecar_file_name, buf);
+}
+
 /// A file that goes with the model at `model_path`: the operator's choice (the
 /// NextN block's `ZINC_MTP_SIDECAR`, the block drafter's `ZINC_DFLASH`), else
 /// `installed` beside a managed `model.gguf`, if it is there. `off`, `0` or an
@@ -1263,6 +1325,73 @@ test "managed models take an installed companion file unless the operator overri
     const other = try std.fs.path.join(allocator, &.{ dir, "Qwen4.gguf" });
     defer allocator.free(other);
     try std.testing.expect(companionPath(other, null, mtp, &buf) == null);
+}
+
+test "inspectCompanions counts the NextN block and block drafter installed beside a Qwen4" {
+    const allocator = std.testing.allocator;
+    // A GGUF with the block of a two-layer model, one of its routed-expert
+    // tensors, and the token table such a file repeats.
+    var file: std.Io.Writer.Allocating = .init(allocator);
+    defer file.deinit();
+    const w = &file.writer;
+    const put = struct {
+        fn string(out: *std.Io.Writer, text: []const u8) !void {
+            try out.writeInt(u64, text.len, .little);
+            try out.writeAll(text);
+        }
+        fn count(out: *std.Io.Writer, key: []const u8, value: u32) !void {
+            try string(out, key);
+            try out.writeInt(u32, 4, .little); // u32
+            try out.writeInt(u32, value, .little);
+        }
+    };
+    const tensors = [_]struct { name: []const u8, floats: u64 }{
+        .{ .name = "token_embd.weight", .floats = 64 },
+        .{ .name = "blk.2.nextn.eh_proj.weight", .floats = 16 },
+        .{ .name = "blk.2.ffn_up_exps.weight", .floats = 8 },
+    };
+    try w.writeAll("GGUF");
+    try w.writeInt(u32, 3, .little);
+    try w.writeInt(u64, tensors.len, .little);
+    try w.writeInt(u64, 3, .little);
+    try put.string(w, "general.architecture");
+    try w.writeInt(u32, 8, .little); // string
+    try put.string(w, "qwen4exp");
+    try put.count(w, "qwen4exp.block_count", 3);
+    try put.count(w, "qwen4exp.nextn_predict_layers", 1);
+    var offset: u64 = 0;
+    for (tensors) |t| {
+        try put.string(w, t.name);
+        try w.writeInt(u32, 1, .little);
+        try w.writeInt(u64, t.floats, .little);
+        try w.writeInt(u32, 0, .little); // F32
+        try w.writeInt(u64, offset, .little);
+        offset += std.mem.alignForward(u64, t.floats * 4, 32);
+    }
+    try w.splatByteAll(0, @intCast(std.mem.alignForward(u64, file.written().len, 32) - file.written().len + offset));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(host_io.io, .{ .sub_path = "model.gguf", .data = "m" });
+    const dir = try tmp.dir.realPathFileAlloc(host_io.io, ".", allocator);
+    defer allocator.free(dir);
+    const path = try std.fs.path.join(allocator, &.{ dir, "model.gguf" });
+    defer allocator.free(path);
+    var model: ModelInspection = .{ .config = std.mem.zeroes(ModelConfig), .weights_bytes = 0, .placement = .{} };
+    model.config.architecture = .qwen4;
+    model.config.n_layers = 2;
+    try std.testing.expectEqual(Companions{}, inspectCompanions(path, model, allocator));
+
+    try tmp.dir.writeFile(host_io.io, .{ .sub_path = catalog.mtp_sidecar_file_name, .data = file.written() });
+    try tmp.dir.writeFile(host_io.io, .{ .sub_path = catalog.block_drafter_file_name, .data = "d" });
+    try std.testing.expectEqual(Companions{ .nextn_bytes = 96, .drafter = is_rocm }, inspectCompanions(path, model, allocator));
+    // The expert cache holds the block's experts, and no drafter runs beside it.
+    model.placement.expert_cache_bytes = 1;
+    try std.testing.expectEqual(Companions{ .nextn_bytes = 64 }, inspectCompanions(path, model, allocator));
+    // A block made for a model of other layers does not attach.
+    model.placement = .{};
+    model.config.n_layers = 3;
+    try std.testing.expectEqual(Companions{ .drafter = is_rocm }, inspectCompanions(path, model, allocator));
 }
 
 /// Return the layer of a routed-expert tensor below `n_layers`

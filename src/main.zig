@@ -1976,7 +1976,7 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
     // One prompt takes one request slot, whatever --parallel says.
     if (config.model_id) |id| suggestBlockDrafter(id, &model, 1);
     if (config.context_length == null) {
-        max_ctx = fitLoadedQwen4Context(model.config, max_ctx, host_io.getenv("ZINC_KV_CACHE"), freeBesideQwen4(&model, &device), device.totalMemory());
+        max_ctx = fitLoadedQwen4Context(model.config, max_ctx, host_io.getenv("ZINC_KV_CACHE"), freeBesideQwen4(&model, &device), device.totalMemory(), host_memory.available());
         const layout = if (model.config.architecture == .inkling2_loop) try inkling_model.Layout.read(&model.gguf_file) else null;
         max_ctx = fitLoadedContext(model.config, layout, model.placement.host_embeddings, 1, max_ctx, default_ctx, host_io.getenv("ZINC_KV_CACHE"), device.loadedCard());
     }
@@ -2349,7 +2349,7 @@ const AcceleratorResources = struct {
         // Qwen4's default is fitted here, its weights being resident; `-c`
         // and request slots, which share a fixed budget, are taken as asked.
         if (config.context_length == null and plan.kv == null) {
-            plan.context = fitLoadedQwen4Context(model.config, plan.context, kv_cache, freeBesideQwen4(model, device), device.totalMemory());
+            plan.context = fitLoadedQwen4Context(model.config, plan.context, kv_cache, freeBesideQwen4(model, device), device.totalMemory(), host_memory.available());
             plan.context = fitLoadedContext(model.config, inspection.inkling, model.placement.host_embeddings, plan.slots, plan.context, max_ctx, kv_cache, device.loadedCard());
         }
         const slot_ctx = plan.context;
@@ -2705,20 +2705,21 @@ fn freeBesideQwen4(model: *const loader_cuda_mod.Model, device: *const cuda_devi
 }
 
 /// Qwen4's default context once its weights are resident: `ceiling`, lowered
-/// in 4,096-token steps until its state fits `free_bytes`, the device memory
-/// left (native_memory_estimate.fitQwen4Context), else
+/// until its state fits `free_bytes`, the device memory left, and
+/// `host_available`, the system's
+/// (native_memory_estimate.fitDefaultQwen4Context), else
 /// `native_fallback_context`. fitDefaultContext does not size Qwen4. Its
-/// default fits an idle 32 GB card, so this lowers it only where another
-/// process holds part of the card. Other models keep `ceiling`.
-fn fitLoadedQwen4Context(cfg: @import("model/config.zig").ModelConfig, ceiling: u32, kv_cache: ?[]const u8, free_bytes: u64, device_bytes: u64) u32 {
+/// default fits an idle 32 GB card in a host with 14 GiB available, so this
+/// lowers it only where there is less. Other models keep `ceiling`.
+fn fitLoadedQwen4Context(cfg: @import("model/config.zig").ModelConfig, ceiling: u32, kv_cache: ?[]const u8, free_bytes: u64, device_bytes: u64, host_available: ?u64) u32 {
     if (!gpu.is_rocm or cfg.architecture != .qwen4 or ceiling <= native_memory_estimate.fit_granule) return ceiling;
     const free_mib = free_bytes / (1024 * 1024);
-    const fit = native_memory_estimate.fitQwen4Context(cfg, ceiling, kv_cache, free_bytes, device_bytes) catch return ceiling;
+    const fit = native_memory_estimate.fitDefaultQwen4Context(cfg, ceiling, kv_cache, free_bytes, device_bytes, host_available) catch return ceiling;
     const context = fit orelse {
         log.warn("The {d} MiB free beside the weights plan less than {d} context tokens; trying {d}, pass -c to choose", .{ free_mib, native_memory_estimate.fit_granule, native_fallback_context });
         return native_fallback_context;
     };
-    if (context != ceiling) log.info("{d} context tokens fit the {d} MiB free beside the weights ({d} by default); pass -c to choose", .{ context, free_mib, ceiling });
+    if (context != ceiling) log.info("{d} context tokens fit the {d} MiB free beside the weights and the {d} MiB of system memory available ({d} by default); pass -c to choose", .{ context, free_mib, (host_available orelse 0) / (1024 * 1024), ceiling });
     return context;
 }
 
@@ -2865,7 +2866,7 @@ const ServePlanError = error{ TooManyQwen4Slots, Qwen4SlotContextTooLarge, Inval
 /// `context` is what one slot gets: `-c`, else the model's default.
 /// `kv_cache` is ZINC_KV_CACHE.
 ///
-/// Qwen4 serves one slot (its 393,216-token default, the Q8 cache past
+/// Qwen4 serves one slot (its 1,048,576-token default, the Q8 cache past
 /// 131,072 tokens, drafting and the prompt cache) unless `--parallel N` asks
 /// for 2 to 8. Its N slots then take the Q8 cache and share
 /// `qwen4_q8_slot_budget` positions, or with ZINC_KV_CACHE=f32 the F32 cache
@@ -3103,8 +3104,8 @@ test "Qwen4 serves one slot unless --parallel asks for 2 to 8, which split the Q
     var cfg = std.mem.zeroes(@import("model/config.zig").ModelConfig);
     cfg.architecture = .qwen4;
     const default_ctx = catalog_mod.nativeDefaultContext(catalog_mod.find("qwen4-35b-a3b-q4k-m").?.*, .rocm).?;
-    try std.testing.expectEqual(@as(u32, 393216), default_ctx);
-    // The default --parallel 4 is not a request for slots: one 384K slot,
+    try std.testing.expectEqual(@as(u32, 1048576), default_ctx);
+    // The default --parallel 4 is not a request for slots: one 1M slot,
     // whose format resolves from its context as before.
     try std.testing.expectEqual(ServePlan{ .slots = 1, .context = default_ctx }, try nativeServePlan(.{}, cfg, false, default_ctx, null));
     try std.testing.expectEqual(ServePlan{ .slots = 1, .context = default_ctx }, try nativeServePlan(.{ .max_parallel = 1, .max_parallel_explicit = true }, cfg, false, default_ctx, null));
@@ -5234,7 +5235,11 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
             if (status == .fail) return error.DiagnosticsFailed;
             return;
         };
-        const cfg = inspection.config;
+        var cfg = inspection.config;
+        // An installed NextN block becomes part of the model: its weights stay
+        // on the card, and it has K/V of its own.
+        const companions = loader_cuda_mod.inspectCompanions(path, inspection, allocator);
+        if (companions.nextn_bytes > 0) cfg.n_nextn_layers = 1;
         if (cfg.architecture == .unknown) {
             const status = modelInspectionFailureStatus(config);
             try printDiagnosticCheck(writer, report, status, "Model", "Unsupported architecture", .{});
@@ -5268,6 +5273,11 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
         // And the slots a server would.
         if (!config.max_parallel_explicit and plan.kv == null)
             plan.slots = fitSlotCount(cfg, inspection.weights_bytes, inspection.placement.host_embeddings, plan.context, plan.slots, kv_cache, device.totalMemory());
+        const drafter_bytes: u64 = if (companions.drafter and cfg.architecture == .qwen4 and plan.slots == 1) native_memory_estimate.qwen4_drafter_bytes else 0;
+        const weights_bytes = inspection.weights_bytes + companions.nextn_bytes + drafter_bytes;
+        const beside_weights = free -| weights_bytes;
+        if (config.context_length == null and plan.slots == 1)
+            plan.context = fitLoadedQwen4Context(cfg, plan.context, kv_cache, beside_weights, device.totalMemory(), host_memory.available());
         const context = plan.context;
         const format = planKvFormat(plan, cfg, inspection.weights_bytes, inspection.placement.host_embeddings, kv_cache, device.totalMemory()) catch |err| {
             try printDiagnosticCheck(writer, report, .fail, "KV format", "{s}", .{@errorName(err)});
@@ -5281,11 +5291,11 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
         const shared_tokens = kv_storage_mod.qwen4_q8_slot_budget;
         const shares = cfg.architecture == .qwen4 and qwen4SlotsShare(inspection.placement, format) and slots > 1 and @as(u64, slots) * context > shared_tokens;
         const planned = if (inspection.inkling) |layout|
-            native_memory_estimate.inklingEstimate(layout, inspection.weights_bytes, context)
+            native_memory_estimate.inklingEstimate(layout, weights_bytes, context)
         else if (shares)
-            native_memory_estimate.estimateSharedSlots(cfg, inspection.weights_bytes, context, slots, shared_tokens)
+            native_memory_estimate.estimateSharedSlots(cfg, weights_bytes, context, slots, shared_tokens)
         else
-            native_memory_estimate.estimate(cfg, inspection.weights_bytes, context, slots, format, inspection.placement.host_embeddings);
+            native_memory_estimate.estimate(cfg, weights_bytes, context, slots, format, inspection.placement.host_embeddings);
         var estimate = planned catch |err| {
             try printDiagnosticCheck(writer, report, .fail, "Memory estimate", "{s}", .{@errorName(err)});
             return error.DiagnosticsFailed;
@@ -5297,8 +5307,23 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
             estimate.estimated_total_bytes -= estimate.runtime_reserve_bytes - native_memory_estimate.loaded_runtime_bytes;
             estimate.runtime_reserve_bytes = native_memory_estimate.loaded_runtime_bytes;
         }
+        // A long Qwen4 context keeps part of its K/V in system memory.
+        var host_kv_bytes: u64 = 0;
+        if (gpu.is_rocm and cfg.architecture == .qwen4 and format == .q8 and slots == 1)
+            if (native_memory_estimate.splitQwen4Context(cfg, context, beside_weights) catch null) |split| {
+                host_kv_bytes = split.host_bytes;
+                estimate.kv_bytes -= host_kv_bytes;
+                estimate.estimated_total_bytes -= host_kv_bytes;
+            };
         try reportMemoryEstimate(estimate, if (fills_card) card_before.unused else free, writer, report);
         if (shares) try printDiagnosticCheck(writer, report, .ok, "Request slots", "{d} of {d} tokens each share GPU memory for {d}; longer conversations take system memory", .{ slots, context, shared_tokens });
+        if (host_kv_bytes > 0) {
+            const available = host_memory.available() orelse 0;
+            const fits = host_kv_bytes +| native_memory_estimate.qwen4_split_host_reserve_bytes <= available;
+            try printDiagnosticCheck(writer, report, if (fits) .ok else .fail, "System memory", "{d:.2} GiB of K/V once a conversation is {d} tokens long, taken as it grows; {d:.2} GiB available, of which {d:.0} GiB stay free", .{
+                bytesToGiBf(host_kv_bytes), context, bytesToGiBf(available), bytesToGiBf(native_memory_estimate.qwen4_split_host_reserve_bytes),
+            });
+        }
     } else if (check_target.managed_model) |managed| {
         try printDiagnosticCheck(writer, report, .warn, "Model fit (catalog)", "{s}: {d:.2} GiB catalog requirement vs {d:.2} GiB free; pull the model for a context/slot estimate", .{ managed.id, bytesToGiBf(managed.required_vram_bytes), bytesToGiBf(free) });
     } else {
