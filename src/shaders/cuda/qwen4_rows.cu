@@ -650,7 +650,7 @@ __device__ __forceinline__ void router(const unsigned short* w, const float* x, 
         if (lane < NU) o[NU + lane] = __float_as_uint(wt * inv);
     }
     if (threadIdx.x == 0u) *counter = 0u;
-    shared_barrier();
+    __syncthreads(); // behind the stores to `out` too: the other waves end here
     if (wid != 0u) return;
     // Lane p has pair p, slot p % 8 of token p / 8: the pairs with its expert in
     // order, whether it is their first, and how many experts have a smaller id.
@@ -673,6 +673,7 @@ __device__ __forceinline__ void router(const unsigned short* w, const float* x, 
     for (unsigned p = 0; p < NP; ++p) rank += ((firsts >> p) & 1u) & (at(p) < id ? 1u : 0u);
     if (lane < NP && before == 0u) *(uint4*)(group + 4u + 4u * rank) = make_uint4(id, n, (unsigned)list, (unsigned)(list >> 32));
     if (lane == 0u) group[0] = __popc(firsts);
+    zinc_chain_signal(chain); // no other block counts
 }
 
 // ---- The experts' down projection ---------------------------------------------------
@@ -681,9 +682,15 @@ __device__ __forceinline__ void router(const unsigned short* w, const float* x, 
 // it). Here it has R rows, and always the next two pairs on their way. The list of
 // pairs is laid out in shared memory first, while the shared expert runs, which
 // every layer needs. K = 512, 8 experts used, T = B. grid = M / (8 R), block = 256.
-template<int B, int R>
+//
+// EARLY: beside the expert cache, launched while gate/up runs (dmmv_q4k_experts_gu_grouped_v2_wait),
+// whose blocks it waits for, and perhaps the copies too. The table has the experts that
+// were on the card first, and the wave that gets to another one waits for its slice.
+struct DownWaitPush { ExpertsGroupPush p; unsigned target, copiers; };
+template<int B, int R, bool EARLY = false>
 __device__ __forceinline__ void experts_down(const unsigned* a_down, const float* act, float* y, const unsigned* routing, const unsigned char* sh_down,
-                                             const float* gate_scalar, const unsigned* group, unsigned* chain, const ExpertsGroupPush& pc) {
+                                             const float* gate_scalar, const unsigned* group, unsigned* chain, const ExpertsGroupPush& pc,
+                                             const unsigned* plan = nullptr, unsigned target = 0u, unsigned copiers = 0u) {
     constexpr unsigned NU = 8u, NP = (unsigned)B * NU, K = 512u;
     constexpr int P = zinc_btok_pad<B>();
     __shared__ float dots[8 * R][NP + B];
@@ -702,6 +709,12 @@ __device__ __forceinline__ void experts_down(const unsigned* a_down, const float
             sd[r][b] = *(const unsigned short*)blk;
             __builtin_memcpy(&sq[r][b], blk + 2u + sub, 8);
         }
+    if (EARLY) {
+        prefetch_code<8>();
+        zinc_chain_wait(chain, target);
+        a_down = zinc_after_wait(a_down); act = zinc_after_wait(act); routing = zinc_after_wait(routing);
+        gate_scalar = zinc_after_wait(gate_scalar); group = zinc_after_wait(group);
+    }
 #pragma unroll
     for (int t = 0; t < B; ++t) {
         const float* xs = act + (unsigned)t * stride + NU * K + (lane >> 2) * 32u + sub;
@@ -709,10 +722,11 @@ __device__ __forceinline__ void experts_down(const unsigned* a_down, const float
         sx[t][2] = *(const float4*)(xs + 256); sx[t][3] = *(const float4*)(xs + 260);
     }
     // The pairs in the order of their experts: expert (or its slot in the expert
-    // cache) | pair << 16.
+    // cache) | pair << 16. EARLY: and 1 + its place in the plan << 24 for one on its way.
     if (me < NP) {
         uint4 e = make_uint4(0u, 0u, 0u, 0u);
         if (me < group[0]) e = ((const uint4*)(group + 4))[me];
+        if (EARLY && me < group[0] && me >= group[2]) e.x |= (me - group[2] + 1u) << 24;
         ents[me][0] = e.x; ents[me][1] = e.y; ents[me][2] = e.z; ents[me][3] = e.w;
     }
     shared_barrier();
@@ -736,7 +750,8 @@ __device__ __forceinline__ void experts_down(const unsigned* a_down, const float
     struct Slot { uint4 h[R]; unsigned q0[R], q1[R]; float4 x[4]; unsigned pair; } sl[3];
     const auto fetch = [&](Slot& s, unsigned k) {
         const unsigned info = __builtin_amdgcn_readfirstlane(plist[k < NP ? k : NP - 1u]);
-        s.pair = info >> 16;
+        s.pair = EARLY ? info >> 16 & 255u : info >> 16;
+        if (EARLY && info >> 24 != 0u) zinc_wave_wait(plan + plan_arrived_down + (info >> 24) - 1u, copiers, chain);
         const char* p = wbase + (size_t)(info & 0xffffu) * pc.slice_a;
 #pragma unroll
         for (int r = 0; r < R; ++r) {
@@ -838,7 +853,10 @@ __device__ __forceinline__ void experts_down(const unsigned* a_down, const float
         unsigned* group, unsigned* chain, RouterTopkWaitPush pc) { router<B, RT>(w, x, logits, out, counter, group, chain, pc.target); } \
     ZINC_QWEN4_ROWS(qwen4_rows##B##_down, WD)(const unsigned* a_down, const float* act, float* y, const unsigned* routing, \
         const unsigned char* sh_down, const float* gate_scalar, const unsigned* group, unsigned* chain, ExpertsGroupPush pc) { \
-        experts_down<B, DN>(a_down, act, y, routing, sh_down, gate_scalar, group, chain, pc); }
+        experts_down<B, DN>(a_down, act, y, routing, sh_down, gate_scalar, group, chain, pc); } \
+    ZINC_QWEN4_ROWS(qwen4_rows##B##_down_wait, WD)(const unsigned* a_down, const float* act, float* y, const unsigned* routing, \
+        const unsigned char* sh_down, const float* gate_scalar, const unsigned* group, unsigned* chain, const unsigned* plan, DownWaitPush pc) { \
+        experts_down<B, DN, true>(a_down, act, y, routing, sh_down, gate_scalar, group, chain, pc.p, plan, pc.target, pc.copiers); }
 // Rows a wave (a lane group for the output projection): qwen4_cuda.zig, rows_*.
 ZINC_QWEN4_ROWS_SET(2, 8, 8, 4, 11, 8, 8, 2, 9, 2, 12)
 ZINC_QWEN4_ROWS_SET(3, 8, 8, 4, 10, 8, 6, 2, 9, 2, 12)

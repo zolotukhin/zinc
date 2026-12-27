@@ -179,8 +179,8 @@ runs, so replies are the same wherever the experts sit.
   262,144 tokens, or what `-c` says, [as on a larger card](#qwen4-35b-a3b). The
   conversations share GPU memory for 262,144 tokens and take it from the cached
   experts as they grow. Requests also evict each other's experts, so more of them
-  gain less than on a larger card: the mix above decodes at 257 tok/s one request at
-  a time, 323 two at a time, 348 with four and 326 with eight. In 0.6.0 the slots
+  gain less than on a larger card: the mix above decodes at 273 tok/s one request at
+  a time, 342 two at a time, 370 with four and 342 with eight. In 0.6.0 the slots
   took all of that memory at the start, and requests finished sooner one after
   another.
 - **Settings.** `ZINC_EXPERT_CACHE=0` turns the cache off, and a number caps it

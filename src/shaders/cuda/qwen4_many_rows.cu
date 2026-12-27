@@ -161,6 +161,7 @@ __device__ __forceinline__ void router(const unsigned short* w, const float* x, 
     if (last == 0u) return;
     if (me == 0u) *counter = 0u;
     pick(logits, out, group, rows, ids, count, start, sums);
+    zinc_chain_signal(chain); // no other block counts
 }
 
 // ---- The experts' gate and up projections ----------------------------------------------
@@ -168,11 +169,19 @@ __device__ __forceinline__ void router(const unsigned short* w, const float* x, 
 // table above and up to kRows tokens. grid = (sh_rows / 8 + 1) * ceil(T / 8) blocks for
 // the shared expert and the gate scalars, then a block for eight rows of an expert; blocks
 // past the last expert exit. block = 256.
+//
+// EARLY: as dmmv_q4k_experts_gu_grouped_v2_wait. The kernel counts its blocks.
+template<bool EARLY = false>
 __device__ __forceinline__ void gate_up(const unsigned* a_gate, const unsigned* a_up, const float* x, float* act, const unsigned* group,
-                                        const unsigned char* sh_gate, const unsigned char* sh_up, const float* sh_gi, float* gate_scalar, const ExpertsGroupPush& pc) {
+                                        const unsigned char* sh_gate, const unsigned char* sh_up, const float* sh_gi, float* gate_scalar, const ExpertsGroupPush& pc,
+                                        const unsigned* arrived = nullptr, unsigned* chain = nullptr, unsigned x_target = 0u, unsigned table_target = 0u, unsigned copiers = 0u) {
     const unsigned lane = threadIdx.x & 31u, wid = threadIdx.x >> 5, T = pc.T, K = pc.K, M = pc.M;
     const unsigned stride = (kUsed + 1u) * M, groups = (T + 7u) >> 3, shared = (pc.sh_rows >> 3) * groups;
     unsigned b = blockIdx.x;
+    if (EARLY) {
+        zinc_chain_wait(chain, b < shared + groups ? x_target : table_target);
+        x = zinc_after_wait(x); group = zinc_after_wait(group);
+    }
     if (b < shared) { // a row of the shared expert for eight tokens
         const unsigned row = (b / groups) * 8u + wid, first = (b % groups) * 8u, here = T - first < 8u ? T - first : 8u;
         const unsigned nblk = K >> 5, sub = (lane & 3u) * 8u;
@@ -219,6 +228,10 @@ __device__ __forceinline__ void gate_up(const unsigned* a_gate, const unsigned* 
     }
     const unsigned w = (b - groups) * 8u + wid, u = w / M, row = w - u * M;
     if (u >= group[0]) return;
+    if (EARLY && u >= group[2]) { // on its way
+        zinc_wave_wait(arrived + (u - group[2]), copiers, chain);
+        a_gate = zinc_after_wait(a_gate); a_up = zinc_after_wait(a_up);
+    }
     const uint4 entry = *(const uint4*)(group + 4u + 4u * u);
     const unsigned expert = entry.x, n = entry.y, bpr = K >> 8;
     const unsigned itid = lane & 15u, half = lane >> 4, il = itid >> 2, ir = itid & 3u, v_im = il >> 1, v_in = il & 1u;
@@ -231,7 +244,8 @@ __device__ __forceinline__ void gate_up(const unsigned* a_gate, const unsigned* 
         const unsigned np = n - k < 4u ? n - k : 4u;
         uint4 info; // four pairs of a list, which starts at any word; past its last pair they are not used
         __builtin_memcpy(&info, group + kPairs + entry.z + k, sizeof info);
-        const unsigned pair[4] = {info.x >> 16, info.y >> 16, info.z >> 16, info.w >> 16};
+        constexpr unsigned most = EARLY ? 255u : 0xffffu; // EARLY: above it, that of an expert on its way
+        const unsigned pair[4] = {info.x >> 16 & most, info.y >> 16 & most, info.z >> 16 & most, info.w >> 16 & most};
         unsigned ox[4];
 #pragma unroll
         for (unsigned j = 0; j < 4u; ++j) ox[j] = ox0 + (pair[j] / kUsed) * K * 4u;
@@ -265,9 +279,10 @@ struct Pairs { // four pairs: the weights of R rows, and one of the activations 
     unsigned q0[4][R], q1[4][R], expert[4];
     float a[4];
 };
-template<int R>
+template<int R, bool EARLY = false>
 __device__ __forceinline__ void experts_down(const unsigned* a_down, const float* act, float* y, const unsigned* routing, const unsigned char* sh_down,
-                                             const float* gate_scalar, const unsigned* group, unsigned* chain, const ExpertsGroupPush& pc) {
+                                             const float* gate_scalar, const unsigned* group, unsigned* chain, const ExpertsGroupPush& pc,
+                                             const unsigned* plan = nullptr, unsigned target = 0u, unsigned copiers = 0u) {
     constexpr unsigned NU = kUsed, NP = kRows * NU, K = 512u, W = 16u;
     constexpr int C = 4 * R;
     __shared__ __align__(16) float xs[4][K];
@@ -275,6 +290,13 @@ __device__ __forceinline__ void experts_down(const unsigned* a_down, const float
     __shared__ unsigned list[NP];
     const unsigned me = threadIdx.x, lane = me & 31u, wid = me >> 5, row0 = (blockIdx.x * W + wid) * (unsigned)R;
     const unsigned rows = pc.T, pairs = rows * NU, stride = (NU + 1u) * K, sub = (lane & 3u) * 8u;
+    if (EARLY) {
+        prefetch_code<8>();
+        zinc_chain_wait(chain, target);
+        a_down = zinc_after_wait(a_down); act = zinc_after_wait(act); routing = zinc_after_wait(routing);
+        gate_scalar = zinc_after_wait(gate_scalar); group = zinc_after_wait(group);
+    }
+    // EARLY: 1 + an expert's place in the plan << 24 for one on its way, which come last.
     if (me < NP) list[me] = group[kPairs + (me < pairs ? me : pairs - 1u)];
     shared_barrier();
     const unsigned itid = lane & 15u, half = lane >> 4;
@@ -287,7 +309,8 @@ __device__ __forceinline__ void experts_down(const unsigned* a_down, const float
         unsigned from[4];
 #pragma unroll
         for (unsigned i = 0; i < 4u; ++i) {
-            const unsigned info = __builtin_amdgcn_readfirstlane(list[k + i < pairs ? k + i : pairs - 1u]), pair = info >> 16;
+            const unsigned info = __builtin_amdgcn_readfirstlane(list[k + i < pairs ? k + i : pairs - 1u]), pair = EARLY ? info >> 16 & 255u : info >> 16;
+            if (EARLY && info >> 24 != 0u) zinc_wave_wait(plan + plan_arrived_down + (info >> 24) - 1u, copiers, chain);
             f.expert[i] = info & 0xffffu;
             from[i] = (pair / NU) * stride + (pair % NU) * K;
             const char* p = wbase + (size_t)f.expert[i] * pc.slice_a;
@@ -345,7 +368,7 @@ __device__ __forceinline__ void experts_down(const unsigned* a_down, const float
 #pragma unroll
         for (int q = 0; q < zinc_warp_sums_left<C>(); ++q) {
             const unsigned c = zinc_warp_sums_base<C>(lane) + (unsigned)q, i = c / (unsigned)R;
-            if (k + i < pairs) dots[wid * R + c % (unsigned)R][list[k + i] >> 16] = v[q];
+            if (k + i < pairs) dots[wid * R + c % (unsigned)R][EARLY ? list[k + i] >> 16 & 255u : list[k + i] >> 16] = v[q];
         }
     };
     fetch(next[0], 0u);
@@ -1069,9 +1092,17 @@ ZINC_QWEN4_MANY(qwen4_rows16_router, 256, 8)(const unsigned short* w, const floa
 ZINC_QWEN4_MANY(qwen4_rows16_gate_up, 256, 9)(const unsigned* a_gate, const unsigned* a_up, const float* x, float* act, const unsigned* group,
     const unsigned char* sh_gate, const unsigned char* sh_up, const float* sh_gi, float* gate_scalar, ExpertsGroupPush pc) {
     gate_up(a_gate, a_up, x, act, group, sh_gate, sh_up, sh_gi, gate_scalar, pc); }
+ZINC_QWEN4_MANY(qwen4_rows16_gate_up_wait, 256, 9)(const unsigned* a_gate, const unsigned* a_up, const float* x, float* act, const unsigned* group,
+    const unsigned char* sh_gate, const unsigned char* sh_up, const float* sh_gi, float* gate_scalar, const unsigned* plan, unsigned* chain, ExpertsGroupWaitPush pc) {
+    gate_up<true>(a_gate, a_up, x, act, group, sh_gate, sh_up, sh_gi, gate_scalar, pc.p, plan + plan_arrived, chain, pc.x_target, pc.table_target, pc.copiers);
+    if (blockIdx.x < ((pc.p.sh_rows >> 3) + 1u) * ((pc.p.T + 7u) >> 3)) zinc_chain_wait(chain, pc.table_target); // the router and the plan count first
+    zinc_chain_signal(chain); }
 ZINC_QWEN4_MANY(qwen4_rows16_down, 512, 8)(const unsigned* a_down, const float* act, float* y, const unsigned* routing,
     const unsigned char* sh_down, const float* gate_scalar, const unsigned* group, unsigned* chain, ExpertsGroupPush pc) {
     experts_down<2>(a_down, act, y, routing, sh_down, gate_scalar, group, chain, pc); }
+ZINC_QWEN4_MANY(qwen4_rows16_down_wait, 512, 8)(const unsigned* a_down, const float* act, float* y, const unsigned* routing,
+    const unsigned char* sh_down, const float* gate_scalar, const unsigned* group, unsigned* chain, const unsigned* plan, DownWaitPush pc) {
+    experts_down<2, true>(a_down, act, y, routing, sh_down, gate_scalar, group, chain, pc.p, plan, pc.target, pc.copiers); }
 ZINC_QWEN4_MANY(qwen4_rows16_in, 512, 8)(const unsigned char* w0, const unsigned char* w1, const unsigned char* w2, const unsigned char* w3,
     const float* x, float* y0, float* y1, float* y2, float* y3, unsigned* chain, float* parts, DmmvMultiPPush pc) {
     projections(w0, w1, w2, w3, x, y0, y1, y2, y3, chain, parts, pc); }

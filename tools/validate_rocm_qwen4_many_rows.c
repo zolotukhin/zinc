@@ -229,6 +229,11 @@ static CudaBuf *part(CudaBuf *b, unsigned first, unsigned n, unsigned width) {
 #define HALVES(B) for (unsigned at = 0, n = ((B) + 1) / 2; at < (B); at += n, n = (B) - at)
 
 typedef struct { DmmvChainPush p; unsigned pages_a, pages; } OutAheadPush;
+typedef struct { ExpertsPush p; unsigned x_target, table_target, copiers; } GateUpWaitPush;
+typedef struct { ExpertsPush p; unsigned target, copiers; } DownWaitPush;
+enum { COPIERS = 5, ARRIVED = 1 + 2 * 256 }; // of the plan of the expert cache
+static CudaPipe *gate_up_wait, *down_wait;
+static CudaBuf *arrivals;
 // A mixer whose down projection has `m` rows: a layer's token mixer (ffn 0) or FFN
 // mixer (1) with the inject rows, or the head mixer without them.
 static void mixer(CudaCmd *c, unsigned B, int form, const Layer *l, int ffn, unsigned m, int early, int last) {
@@ -332,6 +337,7 @@ static void experts(CudaCmd *c, unsigned B, int form, const Layer *l, int early,
         CudaBuf *a[] = {l->gate, l->up, mixed, act, group, l->sh_gate, l->sh_up, sh_gi, gate_scalar};
         CudaBuf *b[] = {l->down, act, hid, routing, l->sh_down, gate_scalar, group, chain};
         launch(c, k->router, 16 * ((B + 7) / 8), 1, 256, ra, 7, &r, sizeof r, early);
+        total += form == MANY; // the resident router counts nothing
         launch(c, k->gu, (EF / 8 + 1) * ((B + 7) / 8) + B * NU * EF / 8, 1, 256, a, 9, &g, sizeof g, 0);
         launch(c, k->exps, 64, 1, 512, b, 8, &d, sizeof d, 0);
         total += 64;
@@ -347,6 +353,31 @@ static void experts(CudaCmd *c, unsigned B, int form, const Layer *l, int early,
         launch(c, plain[n].gu, EF / 8 + 1 + n * NU * EF / 8, 1, 256, a, 9, &g, sizeof g, 0);
         launch(c, plain[n].exps, NE / 8, 1, 256, b, 7, &d, sizeof d, 0);
     }
+}
+
+// Gate/up and down as they run beside the copies of the expert cache, on the router's
+// table. Its last experts are on their way: the counts say that they arrived, and any
+// other count is one that nobody may wait for.
+static void beside_copies(CudaCmd *c, unsigned B, const Layer *l) {
+    static uint32_t t[TABLE];
+    uint32_t at[ARRIVED + 512] = {0};
+    cuda_download(ctx, group, t, sizeof t);
+    t[2] = rnd() % (t[0] + 1);
+    for (unsigned u = t[2]; u < t[0]; u++) {
+        const uint32_t *e = t + 4 + 4 * u;
+        for (unsigned k = 0; k < e[1]; k++) t[PAIRS + e[2] + k] |= (u - t[2] + 1) << 24;
+        at[ARRIVED + u - t[2]] = at[ARRIVED + 256 + u - t[2]] = COPIERS;
+    }
+    put(group, t, sizeof t);
+    put(arrivals, at, sizeof at);
+    const unsigned blocks = (EF / 8 + 1) * ((B + 7) / 8) + B * NU * EF / 8;
+    const GateUpWaitPush g = {{EF, NE, SLICE_GU, SLICE_GU, NU, EF, B}, total, total, COPIERS};
+    const DownWaitPush d = {{NE, EF, SLICE_DOWN, 0, NU, 1, B}, total + blocks, COPIERS};
+    CudaBuf *a[] = {l->gate, l->up, mixed, act, group, l->sh_gate, l->sh_up, sh_gi, gate_scalar, arrivals, chain};
+    CudaBuf *b[] = {l->down, act, hid, routing, l->sh_down, gate_scalar, group, chain, arrivals};
+    launch(c, gate_up_wait, blocks, 1, 256, a, 11, &g, sizeof g, 0); // in order behind the uploads
+    launch(c, down_wait, 64, 1, 512, b, 9, &d, sizeof d, 1);
+    total += blocks + 64;
 }
 
 // ---- The checks -------------------------------------------------------------------------
@@ -450,21 +481,28 @@ static void alone(unsigned B, unsigned rep) {
     const Layer *l = &layer[rep % LAYERS];
     char what[128];
     draw();
-    for (int kind = 0; kind < 7; kind++) {
-        static const char *const names[] = {"token mixer", "FFN mixer", "head mixer", "recurrent inputs", "attention inputs", "output projection", "router and experts"};
+    for (int kind = 0; kind < 8; kind++) {
+        static const char *const names[] = {"token mixer", "FFN mixer", "head mixer", "recurrent inputs", "attention inputs", "output projection", "router and experts", "experts beside copies"};
         Words o[FORMS] = {{.k = 0}, {.k = 0}, {.k = 0}};
-        for (int form = 0; form < FORMS; form++) {
+        for (int form = 0; form < (kind == 7 ? RESIDENT : FORMS); form++) {
             Words *w = &o[form];
             snprintf(what, sizeof what, "%u rows, %s, rep %u, %s", B, names[kind], rep, form_name[form]);
             reset();
-            if (kind == 6) fill(hid, 0, (size_t)BMAX * NE * 4);
+            if (kind >= 6) fill(hid, 0, (size_t)BMAX * NE * 4);
             spread = rep % 2 == 0;
             CudaCmd *c = cuda_begin_command(ctx);
             if (kind < 3) mixer(c, B, form, l, kind == 1, kind == 2 ? RANK : STRIDE, 0, 1);
             if (kind == 3 || kind == 4) inputs(c, B, form, l, kind == 4, 0);
             if (kind == 5) output(c, B, form, l, 0);
-            if (kind == 6) experts(c, B, form, l, 0, 1);
+            if (kind >= 6) experts(c, B, form, l, 0, 1);
             finish(c);
+            if (kind == 7 && form == MANY) { // once more, with the router's table
+                fill(hid, 0, (size_t)BMAX * NE * 4);
+                fill(act, 0xff, (size_t)BMAX * (NU + 1) * EF * 4);
+                c = cuda_begin_command(ctx);
+                beside_copies(c, B, l);
+                finish(c);
+            }
             if (kind < 3) {
                 take(w, res, (size_t)B * HN, "streams");
                 take(w, xn, (size_t)B * HN, "norm");
@@ -477,12 +515,12 @@ static void alone(unsigned B, unsigned rep) {
                 take(w, alpha, (size_t)B * (kind == 3 ? DTR : 512), "third");
                 if (kind == 3) take(w, beta, (size_t)B * DTR, "fourth");
             }
-            if (kind == 6) {
+            if (kind >= 6) {
                 take(w, logits, (size_t)B * E, "logits");
                 take(w, routing, (size_t)B * 2 * NU, "routing");
                 take(w, gate_scalar, B, "shared expert's gate");
                 take(w, act, (size_t)B * (NU + 1) * EF, "activations");
-                if (form != PLAIN) check_table(what, B);
+                if (form != PLAIN && kind == 6) check_table(what, B);
             }
             if (kind != 3 && kind != 4) take(w, hid, (size_t)B * NE, "output");
             if (form != PLAIN) report(what, &o[PLAIN], w);
@@ -612,6 +650,8 @@ int main(int argc, char **argv) {
     resident = (Many){.mixer = {pipe_("qwen4_resident16_mixer_q8", 0), pipe_("qwen4_resident16_mixer_bf16", 0)}, .in = pipe_("qwen4_resident16_in", 0),
                       .step = pipe_("qwen4_resident_slot_step", 0), .step4 = pipe_("qwen4_resident_slot_step4", 0), .out = pipe_("qwen4_resident16_out", 0), .router = pipe_("qwen4_resident16_router", 0), .gu = many.gu,
                       .exps = pipe_("qwen4_resident16_down", 0)};
+    gate_up_wait = pipe_("qwen4_rows16_gate_up_wait", 0); down_wait = pipe_("qwen4_rows16_down_wait", 0);
+    arrivals = buffer((ARRIVED + 512) * 4);
     rocm_direct_launches(ctx, 1); // as the engine launches a pass
 
     CudaBuf *gate = q4k_weights((size_t)E * EF * (NE / 256)), *up = q4k_weights((size_t)E * EF * (NE / 256)), *exps = q4k_weights((size_t)E * NE * (EF / 256));
