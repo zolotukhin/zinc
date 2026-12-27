@@ -10490,25 +10490,16 @@ pub const ForwardCuda = struct {
         return native_memory_estimate.RocmWeightPlacement.expertSlots(.{ pool.slices[0], pool.slices[1], pool.slices[2] }, c.most, c.room -| taken, buffer.map_page);
     }
 
-    /// Give the expert cache the slots that the K/V rows in use leave. More are
-    /// made in the pieces that later rows take back one by one.
+    /// Give the expert cache the slots that the K/V rows in use leave.
     fn fitSlots(self: *ForwardCuda) !void {
-        const c = &self.expert_slots.?;
-        const pool = &self.model.expert_pool.?;
-        const p = if (self.paged) |*p| p else return self.model.setExpertSlots(self.slotsBeside(c, self.max_ctx));
-        const slots = self.slotsBeside(c, p.rows);
-        if (slots < pool.slots) {
+        const slots = self.slotsBeside(&self.expert_slots.?, if (self.paged) |*p| p.rows else self.max_ctx);
+        if (slots < self.model.expert_pool.?.slots) {
             var cmd = try command.beginCommand(self.ctx);
             self.lendSlots(&cmd, slots);
             cmd.commitAndWait();
             try self.checkExecution();
-            return self.model.setExpertSlots(slots);
         }
-        var rows = p.max;
-        while (true) : (rows = p.before(rows)) {
-            try self.model.setExpertSlots(@max(pool.slots, self.slotsBeside(c, rows)));
-            if (rows <= p.rows) return;
-        }
+        try self.model.setExpertSlots(slots);
     }
 
     /// Empty the expert slots from `first` on: their experts are read from host
@@ -10569,24 +10560,22 @@ pub const ForwardCuda = struct {
         // Prompts set aside have rows past the new end. Those in system memory
         // may as well stay; those that keep experts off the card move there.
         if (rows < had) if (self.prompts) |*store| {
-            if (self.expert_slots == null) rows = @max(rows, p.atLeast(store.deviceRows())) else store.protect(.{ .fwd = self }, rows, had);
+            if (self.expert_slots == null) rows = @max(rows, p.atLeast(store.deviceRows())) else store.protect(.{ .fwd = self }, rows, if (p.splits()) @min(had, p.device) else had);
         };
-        if (rows == had) return;
+        if (rows < had or self.farRows(p) < p.kept) try self.freeRows(p, rows);
+        if (rows <= had) return;
         const mib = 1024 * 1024;
-        const host_bytes = p.hostBytes(rows) -| p.hostBytes(had);
-        if (host_bytes > 0) while (host_memory.available()) |available| {
-            if (host_bytes +| native_memory_estimate.qwen4_split_host_reserve_bytes <= available) break;
+        while (p.hostBytes(rows) > p.hostBytes(had)) {
+            const more = p.hostBytes(rows) - p.hostBytes(had);
+            const available = host_memory.available() orelse break;
+            if (more +| native_memory_estimate.qwen4_split_host_reserve_bytes <= available) break;
             // Prompts set aside give way to the conversation that grows.
-            if (self.prompts) |*store| if (store.shrink(.{ .fwd = self })) continue;
-            log.err("Qwen4: the K/V of {d} tokens needs {d} MiB more of system memory, which has {d} MiB available ({d} MiB of it stay free)", .{ rows, host_bytes / mib, available / mib, native_memory_estimate.qwen4_split_host_reserve_bytes / mib });
+            if (self.prompts) |*store| if (store.shrink(.{ .fwd = self })) {
+                try self.freeRows(p, had);
+                continue;
+            };
+            log.err("Qwen4: the K/V of {d} tokens needs {d} MiB more of system memory, which has {d} MiB available ({d} MiB of it stay free)", .{ rows, more / mib, available / mib, native_memory_estimate.qwen4_split_host_reserve_bytes / mib });
             return error.KvCacheDoesNotFit;
-        };
-        if (rows < had) {
-            var cmd = try command.beginCommand(self.ctx);
-            cmd.commitAndWait();
-            p.shrink(self.ctx, rows);
-            if (self.expert_slots != null) try self.fitSlots();
-            return;
         }
         if (self.expert_slots != null) {
             p.rows = rows; // what fitSlots leaves room for
@@ -10597,6 +10586,26 @@ pub const ForwardCuda = struct {
             log.err("Qwen4: no memory for the K/V rows of {d} tokens ({d} MiB of GPU memory free); free some and retry", .{ rows, shim.cuda_free_memory(self.ctx) / mib });
             return error.KvCacheDoesNotFit;
         };
+    }
+
+    /// Free the K/V memory of the positions from `rows` on that no prompt set
+    /// aside needs.
+    fn freeRows(self: *ForwardCuda, p: *paged_rows.PagedRows, rows: u32) !void {
+        const kept = self.farRows(p);
+        if (rows >= p.rows and kept >= p.kept) return;
+        var cmd = try command.beginCommand(self.ctx);
+        cmd.commitAndWait();
+        p.shrinkBut(self.ctx, rows, kept);
+        if (self.expert_slots != null) try self.fitSlots();
+    }
+
+    /// Where the rows end that a prompt set aside beside the expert cache has
+    /// only in the cache's system memory. They stay there: copying a million
+    /// tokens' takes seconds, and the experts gain nothing.
+    fn farRows(self: *const ForwardCuda, p: *const paged_rows.PagedRows) u32 {
+        if (self.expert_slots == null or !p.splits()) return 0;
+        const rows = if (self.prompts) |*store| store.deviceRows() else 0;
+        return if (rows > p.device) p.atLeast(rows) else 0;
     }
 
     /// Copy the experts `plan` lists into their VRAM slots.

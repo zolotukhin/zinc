@@ -307,8 +307,7 @@ pub const Model = struct {
     }
 
     /// Change how many places in VRAM the expert pool has, a multiple of
-    /// expertStep; the ones both counts have keep their experts. Fewer frees
-    /// whole earlier additions, so it must be a count the pool had before, or 0.
+    /// expertStep; the ones both counts have keep their experts.
     /// With any, every layer's expert tensors view the whole pool, and the
     /// caller turns expert ids into places in it (ForwardCuda.cacheExperts).
     /// With none each views its own layer's experts, in host memory.
@@ -318,10 +317,14 @@ pub const Model = struct {
         const had = pool.slots;
         if (slots == had) return;
         errdefer for (&pool.tensors, pool.slices) |*t, slice| cuda_buffer.unmapPages(self.ctx, t, @as(usize, pool.base + had) * slice);
+        const step = RocmWeightPlacement.expertStep(.{ pool.slices[0], pool.slices[1], pool.slices[2] }, cuda_buffer.map_page);
+        std.debug.assert(slots % step == 0);
         for (&pool.tensors, pool.slices) |*t, slice| {
-            if (slots > had) {
-                try cuda_buffer.mapPages(self.ctx, t, @as(usize, pool.base + had) * slice, @as(usize, slots - had) * slice);
-            } else cuda_buffer.unmapPages(self.ctx, t, @as(usize, pool.base + slots) * slice);
+            if (slots < had) cuda_buffer.unmapPages(self.ctx, t, @as(usize, pool.base + slots) * slice);
+            // Memory goes back in the pieces it came in: any later count of
+            // slots ends between two of these.
+            var at = had;
+            while (at < slots) : (at += step) try cuda_buffer.mapPages(self.ctx, t, @as(usize, pool.base + at) * slice, @as(usize, step) * slice);
         }
         pool.slots = slots;
         if ((had == 0) == (slots == 0)) return;

@@ -125,6 +125,9 @@ packed engine, with one slot or several:
   to system memory first: 13,376 bytes a token for Qwen4 with the Q8 cache,
   39,168 for Qwen 3.8 27B with it, 32,768 for Inkling, 36,864 with its
   drafter, and 13,312 for Glimmer. The checkpoint's state goes there as well.
+  On a 16 GB card Qwen4's experts take that VRAM back, so there all of its rows on
+  the card are copied, 2.8 GiB at most. Those past 262,144 tokens are in system
+  memory already and stay where they are.
 - **Its next turn copies them back** and goes on from the checkpoint, with the
   reply it would get had nothing come between. A conversation of Glimmer's can
   come back into any slot.
@@ -188,6 +191,15 @@ Muse Glimmer 1.5 with its drafter on an RX 9070 XT, whose 16 GB hold one slot wi
 | A turn of 214,757 tokens | another conversation of 83,075 tokens  |         96.8 s | 0.35 s |
 
 Its turns go on from any token, so only what is new in them is read.
+
+Qwen4 on the same card with its whole window, in builds after 0.6.0 (2026-12-27):
+
+| Request                    | What came between                     | Reading it all |    Now |
+| -------------------------- | ------------------------------------- | -------------: | -----: |
+| A turn of 1,021,026 tokens | a question of 29 tokens               |          204 s | 0.70 s |
+| A turn of 1,021,058 tokens | another conversation of 66,927 tokens |          204 s | 0.77 s |
+
+The question of 29 tokens had its first word after 0.32 seconds.
 
 ### Measurements of the checkpoint
 

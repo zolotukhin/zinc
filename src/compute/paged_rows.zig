@@ -48,6 +48,9 @@ pub const PagedRows = struct {
     /// Positions that keep their memory whatever is in use.
     least: u32 = step,
     rows: u32 = 0,
+    /// Positions from `device` up to here have memory too, whatever `rows` is:
+    /// rows in system memory of a longer sequence that is set aside. 0: none.
+    kept: u32 = 0,
 
     /// The positions to have memory for so that the first `end` do.
     pub fn atLeast(self: *const PagedRows, end: u32) u32 {
@@ -59,29 +62,45 @@ pub const PagedRows = struct {
         return @min(self.max, @max(self.least, std.mem.alignBackward(u32, rows -| 1, step)));
     }
 
-    /// Device memory of the first `rows` positions.
+    /// Device memory of the first `rows` positions, and of those that are kept.
     pub fn bytes(self: *const PagedRows, rows: u32) u64 {
         var sum: u64 = 0;
-        for (self.bufs) |b| sum += b.bytes(if (b.spills) @min(rows, self.device) else rows);
+        const from = @max(rows, self.device);
+        for (self.bufs) |b| sum += if (b.spills) b.bytes(@min(rows, self.device)) else b.bytes(rows) + b.bytes(@max(from, self.kept)) - b.bytes(from);
         return sum;
     }
 
-    /// System memory of the first `rows` positions.
+    /// System memory of the first `rows` positions, and of those that are kept.
     pub fn hostBytes(self: *const PagedRows, rows: u32) u64 {
-        if (rows <= self.device) return 0;
+        const end = @max(rows, self.kept);
+        if (end <= self.device) return 0;
         var sum: u64 = 0;
         for (self.bufs) |b| if (b.spills) {
-            sum += b.bytes(rows) - b.bytes(self.device);
+            sum += b.bytes(end) - b.bytes(self.device);
         };
         return sum;
+    }
+
+    /// Whether positions from `device` on can keep their memory while the ones
+    /// before them have none: they share no page.
+    pub fn splits(self: *const PagedRows) bool {
+        for (self.bufs) |b| if (self.device < b.most and self.device / b.per * b.row % buffer.map_page != 0) return false;
+        return true;
     }
 
     /// Give positions memory until the first `rows` have it, or as many steps
     /// as there is memory for.
     pub fn grow(self: *PagedRows, ctx: anytype, rows: u32) !void {
+        defer if (self.kept <= self.rows) {
+            self.kept = 0;
+        };
         while (self.rows < rows) {
             const next = self.atLeast(self.rows + 1);
-            errdefer self.unmap(ctx, self.rows);
+            if (self.rows >= self.device and next <= self.kept) {
+                self.rows = next;
+                continue;
+            }
+            errdefer self.unmap(ctx, .{ self.rows, next });
             for (self.bufs) |b| {
                 const at = b.bytes(self.rows);
                 const more = b.bytes(next) - at;
@@ -96,13 +115,28 @@ pub const PagedRows = struct {
 
     /// Free the memory of all positions from `rows` on, a result of `atLeast`.
     pub fn shrink(self: *PagedRows, ctx: anytype, rows: u32) void {
-        if (rows >= self.rows) return;
-        self.rows = rows;
-        self.unmap(ctx, rows);
+        self.shrinkBut(ctx, rows, 0);
     }
 
-    fn unmap(self: *const PagedRows, ctx: anytype, rows: u32) void {
-        for (self.bufs) |b| buffer.unmapRange(ctx, b.buf, b.base + b.bytes(rows), b.base + b.bytes(self.max));
+    /// shrink, but those from `device` to `kept`, another result of `atLeast`,
+    /// keep theirs (`splits`).
+    pub fn shrinkBut(self: *PagedRows, ctx: anytype, rows: u32, kept: u32) void {
+        const had = [2]u32{ self.rows, self.kept };
+        self.rows = @min(rows, self.rows);
+        self.kept = if (kept > @max(self.rows, self.device)) kept else 0;
+        std.debug.assert(self.kept <= @max(had[0], had[1]));
+        if (self.rows == had[0] and self.kept == had[1]) return;
+        for (self.unused()) |range| self.unmap(ctx, range);
+    }
+
+    /// The positions without memory: from the first of each range to its end.
+    fn unused(self: *const PagedRows) [2][2]u32 {
+        if (self.kept == 0) return .{ .{ self.rows, self.max }, .{ self.max, self.max } };
+        return .{ .{ @min(self.rows, self.device), self.device }, .{ self.kept, self.max } };
+    }
+
+    fn unmap(self: *const PagedRows, ctx: anytype, range: [2]u32) void {
+        if (range[0] < range[1]) for (self.bufs) |b| buffer.unmapRange(ctx, b.buf, b.base + b.bytes(range[0]), b.base + b.bytes(range[1]));
     }
 };
 
@@ -167,4 +201,30 @@ test "K/V past the card's share is counted as system memory, and index keys neve
     // 432 MiB of the buffer's 576 lie in system memory.
     try std.testing.expectEqual(@as(u64, 432 << 20), p.hostBytes(1048576));
     try std.testing.expectEqual(@as(u64, (144 + 64) << 20), p.bytes(1048576));
+}
+
+test "a long sequence set aside keeps its system memory beside a short one" {
+    var bufs = [_]Buf{
+        .{ .buf = undefined, .row = 576, .most = 1048576, .spills = true },
+        .{ .buf = undefined, .row = 256, .per = 4, .most = 1048576 },
+    };
+    var p = PagedRows{ .bufs = &bufs, .max = 1048576, .device = 262144, .rows = step, .kept = 40 * step };
+    try std.testing.expect(p.splits());
+    // The card holds the short one's rows, and the index keys of both.
+    const keys = @as(u64, 24 * step / 4 * 256);
+    try std.testing.expectEqual(@as(u64, bufs[0].bytes(step) + bufs[1].bytes(step) + keys), p.bytes(step));
+    try std.testing.expectEqual(p.bytes(40 * step), p.bytes(262144));
+    try std.testing.expectEqual(@as(u64, 24 * step * 576), p.hostBytes(step));
+    try std.testing.expectEqual(p.hostBytes(step), p.hostBytes(40 * step));
+    try std.testing.expectEqual(@as(u64, 26 * step * 576), p.hostBytes(42 * step));
+    try std.testing.expectEqual([2][2]u32{ .{ step, 262144 }, .{ 40 * step, 1048576 } }, p.unused());
+    // Once the short one has grown past the card's share nothing lies between.
+    p.rows = 20 * step;
+    try std.testing.expectEqual([2][2]u32{ .{ 262144, 262144 }, .{ 40 * step, 1048576 } }, p.unused());
+    // Neither does without a longer one.
+    p.kept = 0;
+    try std.testing.expectEqual([2][2]u32{ .{ 20 * step, 1048576 }, .{ 1048576, 1048576 } }, p.unused());
+    // 17 steps of K/V end in the middle of a page.
+    p.device = 17 * step;
+    try std.testing.expect(!p.splits());
 }
