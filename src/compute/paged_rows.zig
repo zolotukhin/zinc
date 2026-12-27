@@ -47,6 +47,9 @@ pub const PagedRows = struct {
     device: u32,
     /// Positions that keep their memory whatever is in use.
     least: u32 = step,
+    /// Short sequences get memory in smaller pieces, of this many positions
+    /// (pieceOf), up to the first whole step. 0: only whole steps.
+    piece: u32 = 0,
     rows: u32 = 0,
     /// Positions from `device` up to here have memory too, whatever `rows` is:
     /// rows in system memory of a longer sequence that is set aside. 0: none.
@@ -54,12 +57,14 @@ pub const PagedRows = struct {
 
     /// The positions to have memory for so that the first `end` do.
     pub fn atLeast(self: *const PagedRows, end: u32) u32 {
-        return @min(self.max, @max(self.least, std.mem.alignForward(u32, end, step)));
+        const unit = if (self.piece > 0 and end <= step / self.piece * self.piece) self.piece else step;
+        return @min(self.max, @max(self.least, std.mem.alignForwardAnyAlign(u32, end, unit)));
     }
 
     /// The step before `rows` of them.
     pub fn before(self: *const PagedRows, rows: u32) u32 {
-        return @min(self.max, @max(self.least, std.mem.alignBackward(u32, rows -| 1, step)));
+        const unit = if (self.piece > 0 and rows <= step) self.piece else step;
+        return @min(self.max, @max(self.least, std.mem.alignBackwardAnyAlign(u32, rows -| 1, unit)));
     }
 
     /// Device memory of the first `rows` positions, and of those that are kept.
@@ -140,12 +145,24 @@ pub const PagedRows = struct {
     }
 };
 
+/// The positions, whole groups of 512, whose rows of `row` bytes one page
+/// holds: a PagedRows.piece.
+pub fn pieceOf(row: usize) u32 {
+    const rows = buffer.map_page / row / 512 * 512;
+    return if (rows < step) @intCast(rows) else 0;
+}
+
+/// Addresses for `size` bytes through `guard`, without memory.
+pub fn reserve(guard: anytype, size: usize) !buffer.CudaBuffer {
+    return guard.own(try buffer.reserveBuffer(guard.ctx, std.mem.alignForward(usize, size, buffer.map_page)));
+}
+
 /// A context-sized buffer of `size` bytes through `guard`, the first `device`
 /// of them for positions device memory can hold: with an expert pool only its
 /// addresses, else with the memory of those.
 pub fn createBuffer(guard: anytype, model: anytype, size: usize, device: usize) !buffer.CudaBuffer {
     if (comptime is_rocm) if (model.expert_pool != null or device < size) {
-        const buf = try guard.own(try buffer.reserveBuffer(guard.ctx, std.mem.alignForward(usize, size, buffer.map_page)));
+        const buf = try reserve(guard, size);
         if (model.expert_pool == null and device > 0) try buffer.mapPages(guard.ctx, &buf, 0, std.mem.alignForward(usize, device, buffer.map_page));
         return buf;
     };
@@ -227,4 +244,22 @@ test "a long sequence set aside keeps its system memory beside a short one" {
     // 17 steps of K/V end in the middle of a page.
     p.device = 17 * step;
     try std.testing.expect(!p.splits());
+}
+
+test "a short sequence takes one page of each buffer at a time" {
+    var bufs = [_]Buf{
+        .{ .buf = undefined, .row = 576, .most = 1048576, .spills = true },
+        .{ .buf = undefined, .row = 256, .per = 4, .most = 1048576 },
+    };
+    const piece = pieceOf(576);
+    try std.testing.expectEqual(@as(u32, 3584), piece);
+    const p = PagedRows{ .bufs = &bufs, .max = 1048576, .device = 262144, .least = piece, .piece = piece };
+    for ([_]u32{ 0, 1, 3584, 3585, 7169, 14336, 14337, step + 1 }, [_]u32{ 3584, 3584, 3584, 7168, 10752, 14336, step, 2 * step }) |end, rows|
+        try std.testing.expectEqual(rows, p.atLeast(end));
+    for ([_]u32{ 2 * step, step, 14336, 7168, 3584 }, [_]u32{ step, 14336, 10752, 3584, 3584 }) |rows, fewer|
+        try std.testing.expectEqual(fewer, p.before(rows));
+    for (1..5) |n| try std.testing.expectEqual(n * buffer.map_page, bufs[0].bytes(@intCast(n * piece)));
+    try std.testing.expectEqual(5 * buffer.map_page, bufs[0].bytes(step));
+    // Rows of a page or more have no smaller piece than a step.
+    try std.testing.expectEqual(@as(u32, 0), pieceOf(128));
 }

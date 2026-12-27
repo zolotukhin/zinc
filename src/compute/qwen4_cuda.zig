@@ -507,6 +507,8 @@ pub const Qsa = struct {
     /// marks, numbers and block list that fill them. 0 reads every such block
     /// over the bus, as often as the chunk's tiles list it.
     far_slots: u32 = 0,
+    /// How many of them there are while they have memory (openFar).
+    far_most: u32 = 0,
     far_k: CudaBuffer = no_buffer,
     far_v: CudaBuffer = no_buffer,
     far_ws: CudaBuffer = no_buffer,
@@ -1191,8 +1193,9 @@ pub const State = struct {
     /// Keep device slots for the K/V blocks from cache position `device_tokens`
     /// on, which system memory holds (paged_rows.PagedRows): `most` of them, or
     /// ZINC_QSA_FAR_SLOTS. 0 reads the blocks over the bus. Call once, while
-    /// the owner initializes.
-    pub fn stageFar(self: *State, guard: anytype, allocator: std.mem.Allocator, device_tokens: u32, most: u32) !void {
+    /// the owner initializes. With `later` they only have their addresses until
+    /// openFar.
+    pub fn stageFar(self: *State, guard: anytype, allocator: std.mem.Allocator, device_tokens: u32, most: u32, later: bool) !void {
         const qsa = if (self.qsa) |*q| q else return;
         self.farFrom(device_tokens);
         // qwen4_qsa_far_copy moves blocks of four keys of two 256-wide heads.
@@ -1203,16 +1206,43 @@ pub const State = struct {
         qsa.far_words = ceilDiv(qsa.max_blocks - qsa.far_first, 32);
         const block_bytes = try kv_storage.Format.q8.bytes(qsa.kpool, qsa.kv_dim);
         // Slot 0 stays empty: an entry holds its slot plus one.
-        qsa.far_k = try guard.createBuffer((@as(usize, slots) + 1) * block_bytes);
-        qsa.far_v = try guard.createBuffer((@as(usize, slots) + 1) * block_bytes);
+        const size = (@as(usize, slots) + 1) * block_bytes;
+        inline for (.{ &qsa.far_k, &qsa.far_v }) |b| b.* = if (later) try paged_rows.reserve(guard, size) else try guard.createBuffer(size);
         // The marks start, and each use leaves them, clear.
         const zeros = try allocator.alloc(u32, 3 * @as(usize, qsa.far_words) + 2 + slots);
         defer allocator.free(zeros);
         @memset(zeros, 0);
         qsa.far_ws = try guard.createBuffer(zeros.len * @sizeOf(u32));
         buffer.upload(guard.ctx, &qsa.far_ws, std.mem.sliceAsBytes(zeros));
-        qsa.far_slots = slots;
+        qsa.far_most = slots;
+        if (!later) qsa.far_slots = slots;
         log.info("QSA: prompt chunks stage up to {d} key blocks past {d} tokens in device memory", .{ slots, device_tokens });
+    }
+
+    /// Device memory that stageFar's slots take once they have some.
+    pub fn farBytes(self: *const State) u64 {
+        const qsa = if (self.qsa) |*q| q else return 0;
+        return if (qsa.far_most > 0) qsa.far_k.size + qsa.far_v.size else 0;
+    }
+
+    pub fn farOpen(self: *const State) bool {
+        return if (self.qsa) |*qsa| qsa.far_slots > 0 else false;
+    }
+
+    /// Give stageFar's slots, made with `later`, their memory.
+    pub fn openFar(self: *State, ctx: ?*shim.CudaCtx) !void {
+        const qsa = if (self.qsa) |*q| q else return;
+        if (qsa.far_most == 0 or qsa.far_slots > 0) return;
+        errdefer self.closeFar(ctx);
+        for ([_]*const CudaBuffer{ &qsa.far_k, &qsa.far_v }) |b| try buffer.mapPages(ctx, b, 0, b.size);
+        qsa.far_slots = qsa.far_most;
+    }
+
+    /// Take it back, once every launch is done.
+    pub fn closeFar(self: *State, ctx: ?*shim.CudaCtx) void {
+        const qsa = if (self.qsa) |*q| q else return;
+        qsa.far_slots = 0;
+        for ([_]*const CudaBuffer{ &qsa.far_k, &qsa.far_v }) |b| buffer.unmapPages(ctx, b, 0);
     }
 
     /// System memory holds the K/V of the current sequence from position

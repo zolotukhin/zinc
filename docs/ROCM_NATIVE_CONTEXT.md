@@ -792,6 +792,13 @@ R9700, on 2026-12-26, whose conversations held 1,217,000 tokens in the end, with
 Every reply was the one a server with one slot gives. The server held 28.1 GiB
 after loading and peaked at 31.6 GiB.
 
+On a 16 GB card the cached experts hold the shared memory until a conversation
+needs it. A conversation then starts with 3,584 tokens (80 MiB) and grows by as many
+until it has a whole step, so that short ones cost few experts. The 144 MiB for the
+blocks that prompts copy are taken only while some rows are in system memory. With one
+slot, rows come in the same pieces, and those 288 MiB only for a conversation past
+262,144 tokens.
+
 None of this changes a reply. `tools/validate_rocm_qwen4_slots.mjs` compares every
 row the slots decode with the same request alone, bit for bit; `--device-tokens`
 makes the shared part small, so that rows move all the time.
