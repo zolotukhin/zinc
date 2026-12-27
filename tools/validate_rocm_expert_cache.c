@@ -9,8 +9,9 @@
 // beside other launches), lends of slots, and half of the slots' memory going
 // and coming back. After each, the device's tables must be those of the CPU
 // model below, every translated route and tile must name the place of its
-// expert, and that place must hold the expert's own bytes. A decode step also
-// translates an expert table as moe_router_topk writes it, into VRAM slots.
+// expert, and that place must hold the expert's own bytes. A decode step of up to
+// sixteen rows also translates an expert table into VRAM slots: as moe_router_topk
+// writes it, or, for more than eight rows, as qwen4_many_rows.cu's router does.
 #include "cuda_shim.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -19,7 +20,7 @@
 
 enum { LAYERS = 10, PER_LAYER = 200, EXPERTS = LAYERS * PER_LAYER, USED = 8, SLOTS = 1024, MAX_T = 700, NONE = -1 };
 // The VRAM slots start on a page: from place BASE on.
-enum { SLICE = 4096, WORDS = SLICE / 4, PAGE = 2 << 20, BASE = (EXPERTS * SLICE + PAGE - 1) / PAGE * PAGE / SLICE, HALF = SLOTS / 2, PLAN = 1 + 2 * 256, GROUP = 4 + 4 * 64 };
+enum { SLICE = 4096, WORDS = SLICE / 4, PAGE = 2 << 20, BASE = (EXPERTS * SLICE + PAGE - 1) / PAGE * PAGE / SLICE, HALF = SLOTS / 2, PLAN = 1 + 2 * 256, LIST = 4 + 4 * 256, GROUP = LIST + 256 };
 typedef struct { unsigned first, prev, n_experts, n_used, T, tick, base, vram, tiles, grouped; } CachePush;
 typedef struct { unsigned gate, up, down, base; } FetchPush;
 
@@ -38,13 +39,23 @@ static void fail(const char *what, int pass) {
 static uint32_t word(unsigned k, unsigned e, unsigned i) { return (e * 2654435761u) ^ (i * 40503u) ^ (k << 30); }
 
 // The CPU model.
-static uint32_t slot[EXPERTS], owner[SLOTS], stamp[SLOTS];
+static uint32_t slot[BASE + EXPERTS], owner[SLOTS], stamp[SLOTS];
+static uint32_t *const away = slot + BASE; // what an expert was worth when it left its slot
 static unsigned have = SLOTS; // slots with memory: all, or the first half
-static void move(uint32_t v, uint32_t e, uint32_t at) {
-    if (owner[v] != (uint32_t)NONE) slot[owner[v]] = owner[v];
+static uint32_t worth(uint32_t w, uint32_t t) { // expert_worth: another use at token t
+    const uint32_t later = w > t ? w : t, apart = w > t ? w - t : t - w;
+    return later + (apart < 640 ? (640 - apart) / 4 : 0);
+}
+static void leave(uint32_t v) {
+    if (owner[v] == (uint32_t)NONE) return;
+    slot[owner[v]] = owner[v];
+    away[owner[v]] = stamp[v];
+}
+static void move(uint32_t v, uint32_t e, uint32_t at, int used) {
+    leave(v);
     slot[e] = BASE + v;
     owner[v] = e;
-    stamp[v] = at;
+    stamp[v] = used ? worth(away[e], at) : away[e];
 }
 typedef struct { uint64_t key; uint32_t e; } Pick;
 static int by_key(const void *a, const void *b) {
@@ -52,14 +63,15 @@ static int by_key(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 
-// A few routes: the oldest slot of each thread's share, then the oldest of those.
+// A few routes: the slot worth the least of each thread's share, then the least of those.
 static void model_few(const uint32_t *ids, unsigned P, uint32_t tick) {
-    uint32_t miss[64], hit[SLOTS] = {0};
+    uint32_t miss[128], hit[SLOTS] = {0};
     unsigned m = 0, n = 0;
     for (unsigned i = 0; i < P; ++i) {
         if (slot[ids[i]] >= BASE) {
-            stamp[slot[ids[i]] - BASE] = tick;
-            hit[slot[ids[i]] - BASE] = 1;
+            const uint32_t v = slot[ids[i]] - BASE;
+            if (!hit[v]) stamp[v] = worth(stamp[v], tick);
+            hit[v] = 1;
             continue;
         }
         unsigned j = 0;
@@ -74,7 +86,7 @@ static void model_few(const uint32_t *ids, unsigned P, uint32_t tick) {
         if (best.key != UINT64_MAX) old[n++] = best;
     }
     qsort(old, n, sizeof *old, by_key);
-    for (unsigned r = 0; r < m && r < n; ++r) move(old[r].e, miss[r], tick);
+    for (unsigned r = 0; r < m && r < n; ++r) move(old[r].e, miss[r], tick, 1);
 }
 
 // A chunk's routes, or with T = 0 a whole layer ahead of them.
@@ -86,7 +98,7 @@ static void model_chunk(const uint32_t *ids, unsigned T, unsigned L, unsigned do
     unsigned m = 0, n = 0;
     for (unsigned e = 0; e < PER_LAYER; ++e) {
         const uint32_t x = L * PER_LAYER + e, s = slot[x];
-        if (s >= BASE && last[e]) stamp[s - BASE] = tick + last[e] - 1;
+        if (s >= BASE && last[e]) stamp[s - BASE] = worth(stamp[s - BASE], tick + last[e] - 1);
         if (s < BASE && (T == 0 || last[e])) in[m++] = (Pick){((uint64_t)(T ? ~last[e] : e) << 32) | e, x};
         if (s >= BASE && T && !last[e]) out[n++] = (Pick){(1ull << 63) | ((uint64_t)stamp[s - BASE] << 16) | e, x};
         const uint32_t p = slot[done * PER_LAYER + e];
@@ -94,7 +106,7 @@ static void model_chunk(const uint32_t *ids, unsigned T, unsigned L, unsigned do
     }
     qsort(in, m, sizeof *in, by_key);
     qsort(out, n, sizeof *out, by_key);
-    for (unsigned r = 0; r < m && r < n; ++r) move(slot[out[r].e] - BASE, in[r].e, T ? tick + last[in[r].e - L * PER_LAYER] - 1 : 0);
+    for (unsigned r = 0; r < m && r < n; ++r) move(slot[out[r].e] - BASE, in[r].e, tick + last[in[r].e - L * PER_LAYER] - 1, T > 0);
 }
 
 int main(int argc, char **argv) {
@@ -134,7 +146,7 @@ int main(int argc, char **argv) {
     cuda_upload(ctx, d_owner, owner, sizeof owner);
     cuda_upload(ctx, d_stamp, stamp, sizeof stamp);
 
-    static uint32_t table[MAX_T * 2 * USED], got[MAX_T * 2 * USED], ids[MAX_T * USED], tiles[1024], got_tiles[1024], t_slot[EXPERTS], t_owner[SLOTS], t_stamp[SLOTS];
+    static uint32_t table[MAX_T * 2 * USED], got[MAX_T * 2 * USED], ids[MAX_T * USED], tiles[1024], got_tiles[1024], t_slot[BASE + EXPERTS], t_owner[SLOTS], t_stamp[SLOTS];
     uint32_t *bytes = malloc(SLOTS * SLICE);
     const uint32_t one[3] = {1, 1, 1}, many[3] = {5, 1, 1}, block[3] = {256, 1, 1};
     const FetchPush fp = {SLICE, SLICE, SLICE, BASE};
@@ -146,7 +158,7 @@ int main(int argc, char **argv) {
         ++counts[kind];
         const unsigned done = L;
         L = (L + 1) % LAYERS;
-        const unsigned T = kind == 0 ? 1 + next() % 8 : kind == 1 ? 9 + next() % (MAX_T - 8) : 0;
+        const unsigned T = kind == 0 ? 1 + next() % 16 : kind == 1 ? 9 + next() % (MAX_T - 8) : 0;
         // Few distinct experts in some passes, most of the layer in others.
         const unsigned spread = 1 + next() % PER_LAYER, n_tiles = kind == 1 ? next() % 1024 : 0;
         for (unsigned t = 0; t < T; ++t)
@@ -165,15 +177,22 @@ int main(int argc, char **argv) {
                 if (!rocm_map_pages(ctx, pool[k], (BASE + HALF) * SLICE, HALF * SLICE, NULL)) fail("device pages", pass);
             have = SLOTS;
         }
-        CachePush pc = {L * PER_LAYER, done * PER_LAYER, PER_LAYER, USED, T, tick, BASE, have, n_tiles, kind == 0 && next() % 4 != 0};
+        CachePush pc = {L * PER_LAYER, done * PER_LAYER, PER_LAYER, USED, T, tick, BASE, have, n_tiles, kind != 0 || next() % 4 == 0 ? 0 : T <= 8 ? 1 : LIST};
         // group[0] distinct experts, then for each, by id: it, its count of routes, and those as bytes.
+        // Or, past eight rows, the place of its first route in a list of id | route << 16; an
+        // expert's routes come in any order there, here from the last to the first.
         static uint32_t groups[GROUP], got_groups[GROUP];
         if (kind == 0) {
             memset(groups, 0, sizeof groups);
+            unsigned listed = 0;
             for (unsigned e = 0; e < PER_LAYER; ++e) {
                 uint32_t *g = groups + 4 + 4 * groups[0];
-                for (unsigned i = 0; i < T * USED; ++i)
+                if (T > 8) g[2] = listed;
+                for (unsigned i = 0; T <= 8 && i < T * USED; ++i)
                     if (ids[i] == L * PER_LAYER + e && g[1] < 8) g[2 + g[1] / 4] |= i << 8 * (g[1] % 4), g[0] = e, ++g[1];
+                for (unsigned i = T * USED; T > 8 && i-- > 0;)
+                    if (ids[i] == L * PER_LAYER + e) groups[LIST + listed++] = e | i << 16, g[0] = e, ++g[1];
+                if (g[1] == 0) g[2] = 0;
                 groups[0] += g[1] != 0;
             }
             cuda_upload(ctx, group, groups, sizeof groups);
@@ -184,7 +203,7 @@ int main(int argc, char **argv) {
             pc.first = kind == 4 ? HALF : have - next() % 200;
             cuda_dispatch(cmd, lend, one, block, (CudaBuf *[]){d_slot, d_owner, d_stamp}, 3, &pc, sizeof pc, 0);
             for (unsigned s = pc.first; s < have; ++s) {
-                if (owner[s] != (uint32_t)NONE) slot[owner[s]] = owner[s];
+                leave(s);
                 owner[s] = (uint32_t)NONE;
                 stamp[s] = 0;
             }
@@ -206,7 +225,7 @@ int main(int argc, char **argv) {
         tick += T;
         if (!rocm_commit_and_wait_checked(cmd)) fail("launch", pass);
         if (kind == 4 && !back) {
-            for (unsigned k = 0; k < 3; ++k) rocm_unmap_pages(ctx, pool[k], (BASE + HALF) * SLICE);
+            for (unsigned k = 0; k < 3; ++k) rocm_unmap_pages(ctx, pool[k], (BASE + HALF) * SLICE, SIZE_MAX);
             have = HALF;
         }
 
@@ -226,6 +245,10 @@ int main(int argc, char **argv) {
         }
         if (kind == 0) {
             for (unsigned i = 0; pc.grouped && i < groups[0]; ++i) groups[4 + 4 * i] = slot[L * PER_LAYER + groups[4 + 4 * i]] - BASE;
+            for (unsigned i = 0; pc.grouped == LIST && i < T * USED; ++i) {
+                uint32_t *g = groups + LIST + i;
+                *g = (*g & 0xffff0000u) | (slot[L * PER_LAYER + (*g & 0xffffu)] - BASE);
+            }
             cuda_download(ctx, group, got_groups, sizeof groups);
             if (memcmp(groups, got_groups, sizeof groups)) fail("expert table", pass);
         }

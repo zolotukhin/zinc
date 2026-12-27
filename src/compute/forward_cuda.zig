@@ -108,9 +108,9 @@ const no_buffer = CudaBuffer{ .handle = null, .size = 0 };
 /// expert_cache_* kernels read and move them within the stream, and the host
 /// never waits for them.
 const ExpertSlots = struct {
-    slot: CudaBuffer = no_buffer, // [experts] u32: the pool's place to read each at
+    slot: CudaBuffer = no_buffer, // [base + experts] u32: the pool's place to read each at; from `base` on, what each was worth when it left VRAM
     owner: CudaBuffer = no_buffer, // [slots] u32: the expert in each VRAM slot
-    stamp: CudaBuffer = no_buffer, // [slots] u32: the last token that used it
+    stamp: CudaBuffer = no_buffer, // [slots] u32: what that expert is worth, by when and how often it was used (expert_worth in kernels.cu)
     plan: CudaBuffer = no_buffer, // [1 + 2 * plan_max] u32: what to copy
     ahead: CudaBuffer = no_buffer, // the same for the next layer of a span (fetchLayerAhead)
     vram: [3]CudaBuffer = @splat(no_buffer), // the pool's tensors from the first VRAM slot on
@@ -1029,7 +1029,7 @@ const Pipelines = struct {
     moe_router_topk: CudaPipeline, // Qwen4 decode: router logits + top-k in one launch
     moe_router_topk_bf16: CudaPipeline, // moe_router_topk on a router's exact BF16 copy
     moe_router_topk_bf16_wait: CudaPipeline, // the same launched early beside a slot pass's FFN mixer (ROCm)
-    expert_cache_plan: CudaPipeline, // Qwen4's expert cache: up to 64 routes' experts to VRAM slots (ROCm)
+    expert_cache_plan: CudaPipeline, // Qwen4's expert cache: up to 128 routes' experts to VRAM slots (ROCm)
     expert_cache_plan_batch: CudaPipeline, // the same for a longer prompt chunk
     expert_cache_fetch: CudaPipeline, // copies the experts either one lists into VRAM
     expert_cache_lend: CudaPipeline, // empties the VRAM slots a long prompt borrows
@@ -5394,15 +5394,9 @@ pub const ForwardCuda = struct {
 
     /// Whether every layer's projections, mixers and experts are of the types and
     /// sizes, and in the places, that the kernels of qwen4_many_rows.cu and
-    /// qwen4_resident_rows.cu have. Not with the expert cache: its plan puts the
-    /// experts of at most eight rows into the router's table (cacheExperts), and
-    /// the latter kernels, which wait for the copies there, are 10% slower.
+    /// qwen4_resident_rows.cu have.
     fn rowsEveryLayer(self: *ForwardCuda) bool {
         const d = self.d;
-        // The loader makes this pool for the expert cache alone. expertsCached cannot
-        // tell yet: the cache is made after the slots and the drafter, which ask here
-        // (initExpertSlots).
-        if (self.model.expert_pool != null) return false;
         if (!self.use_rows_kernels or !self.use_grouped_v2 or !downGroupedOn() or !self.bf16BtokOn()) return false;
         for ([_][]const u8{ "ZINC_MOE_WAVE_BATCH", "ZINC_MOE_GROUPED", "ZINC_SSM_IN_MULTI", "ZINC_SSM_IN_MULTI_BTOK" }) |name| if (!envFlag(name, true)) return false;
         if (d.conv_channels != 8192 or d.d_inner != 4096 or d.dt_rank != 32 or d.q_dim != 4096 or d.kv_dim != 512) return false;
@@ -10532,10 +10526,16 @@ pub const ForwardCuda = struct {
     /// Decide what runs on those kernels, once MTP's state or the request slots are
     /// there, and make the buffer of their mixers. Nothing on a card whose blocks
     /// could meet on a processor (rows_spread).
+    /// Nor with the expert cache: there they wait for the copies instead of starting
+    /// early, and one request is 10% slower.
     /// ZINC_QWEN4_RESIDENT=0 keeps the kernels of qwen4_rows.cu and qwen4_wide_rows.cu.
     fn residentRowsInit(self: *ForwardCuda) void {
         if (comptime !is_rocm or is_level_zero) return;
-        if (self.q4 == null or !self.rows_spread or !envFlag("ZINC_QWEN4_RESIDENT", true) or !self.rowsEveryLayer()) return;
+        // The loader makes this pool for the expert cache alone. expertsCached cannot
+        // tell yet: the cache is made after the slots and the drafter (initExpertSlots),
+        // which ask here.
+        if (self.q4 == null or self.model.expert_pool != null) return;
+        if (!self.rows_spread or !envFlag("ZINC_QWEN4_RESIDENT", true) or !self.rowsEveryLayer()) return;
         // Every launch of a recurrent layer must follow the one before it.
         const verifies = self.use_verify_early_hc and self.use_verify_early_ssm and self.use_ssm_prefetch and (if (self.mtp) |*m| m.pp_prev.len > 0 else false);
         const slots = self.use_ssm_rows and self.use_slot_early_ssm and (if (self.q4_slots) |s| s.batched and s.rings != null else false);
@@ -10694,7 +10694,7 @@ pub const ForwardCuda = struct {
         const slots = self.slotsBeside(&c, rows.now);
         errdefer c.deinit();
         const plan_len = 1 + 2 * ExpertSlots.plan_max;
-        inline for (.{ &c.slot, &c.owner, &c.stamp, &c.plan, &c.ahead }, .{ pool.experts, slots, slots, plan_len, plan_len }) |b, n|
+        inline for (.{ &c.slot, &c.owner, &c.stamp, &c.plan, &c.ahead }, .{ pool.base + pool.experts, slots, slots, plan_len, plan_len }) |b, n|
             b.* = try buffer.createBuffer(ctx, @as(usize, n) * @sizeOf(u32));
         for (&c.vram, &pool.tensors, pool.slices) |*v, *t, slice| v.* = try buffer.aliasBuffer(t, @as(usize, pool.base) * slice, t.size - @as(usize, pool.base) * slice);
         self.expert_slots = c;
@@ -10705,11 +10705,12 @@ pub const ForwardCuda = struct {
         try self.fitSlots(0);
 
         const n_layers = pool.experts / self.d.n_experts;
-        const slot = try a.alloc(u32, pool.experts);
+        const slot = try a.alloc(u32, pool.base + pool.experts);
         defer a.free(slot);
         const owner = try a.alloc(u32, slots);
         defer a.free(owner);
-        for (slot, 0..) |*s, i| s.* = @intCast(i);
+        @memset(slot, 0);
+        for (slot[0..pool.experts], 0..) |*s, i| s.* = @intCast(i);
         for (owner, 0..) |*o, i| {
             const s: u32 = @intCast(i);
             o.* = s % n_layers * self.d.n_experts + s / n_layers;
@@ -10903,8 +10904,9 @@ pub const ForwardCuda = struct {
     }
 
     /// The most routes of expert_cache_plan, the plan that also puts VRAM slots
-    /// into the router's expert table.
-    const few_routes = 64;
+    /// into the router's expert table: 16 rows. A prompt's chunk, which has no such
+    /// table, leaves it for expert_cache_plan_batch past 64 routes.
+    const few_routes = 128;
 
     /// Whether the kernels that group a pass's `T` rows by expert can address
     /// layer L's experts: their byte offsets have 32 bits, too few for the
@@ -10932,9 +10934,11 @@ pub const ForwardCuda = struct {
             c.next_tick +%= T;
         }
         const pool = &self.model.expert_pool.?;
-        const push = ExpertCachePush{ .first = L * d.n_experts, .prev = (if (L == 0) d.n_layers - 1 else L - 1) * d.n_experts, .n_experts = d.n_experts, .n_used = d.n_experts_used, .T = T, .tick = c.tick, .base = pool.base, .vram = pool.slots, .tiles = tiles, .grouped = @intFromBool(grouped) };
+        // Past eight rows it is qwen4_many_rows.cu's table.
+        const table: u32 = if (!grouped) 0 else if (T <= qwen4_cuda.rows_max) 1 else qwen4_cuda.many_table_list;
+        const push = ExpertCachePush{ .first = L * d.n_experts, .prev = (if (L == 0) d.n_layers - 1 else L - 1) * d.n_experts, .n_experts = d.n_experts, .n_used = d.n_experts_used, .T = T, .tick = c.tick, .base = pool.base, .vram = pool.slots, .tiles = tiles, .grouped = table };
         // The plan of a few routes takes any slot, also the ones a span lent.
-        const few = T * d.n_experts_used <= few_routes and tiles == 0 and !c.in_span;
+        const few = T * d.n_experts_used <= @as(u32, if (grouped) few_routes else 64) and tiles == 0 and !c.in_span;
         if (few) {
             cmd.dispatch(&self.pipes.expert_cache_plan, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &.{ routing, &c.slot, &c.owner, &c.stamp, &c.plan, &self.moe_group_buf }, &push, @sizeOf(ExpertCachePush), 0);
         } else {
