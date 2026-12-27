@@ -415,8 +415,8 @@ for [pictures](#pictures) as `vision.gguf`. The download is 36.2 GB in all.
   seven tokens for each of up to three requests and three for each of four to
   eight. Up to sixteen rows then go through the model in one pass, each request's
   last token and the proposals most likely to be right. On the R9700 a mix of
-  coding, math, writing and chat tasks at temperature 0.7 decodes at 332 tok/s for
-  one request on an 8-slot server, 438 for two, 510 for four and 570 for eight,
+  coding, math, writing and chat tasks at temperature 0.7 decodes at 333 tok/s for
+  one request on an 8-slot server, 440 for two, 521 for four and 588 for eight,
   instead of 0.6.0's 280, 347, 451 and 487. Every reply is the same with and
   without drafts, whichever requests come and go. The [decode
   notes](ROCM_QWEN4_DECODE_NOTES.md#block-drafts-for-several-requests) have more.

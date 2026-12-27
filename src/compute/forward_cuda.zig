@@ -209,8 +209,9 @@ const many_out_threads: u32 = 1024;
 const many_counts: u32 = 32;
 /// chain_buf's words. Behind the counters, words 64 on are where
 /// qwen4_wide_rows.cu's mixers note which processors a launch has reached: 256
-/// for the token mixers and 256 for the others.
-const chain_words = 64 + 2 * 256;
+/// for the token mixers and 256 for the others. In the last 256 the blocks of
+/// qwen4_resident16_down note there which of a processor's was done first.
+const chain_words = 64 + 3 * 256;
 
 /// The blocks of qwen4_rows.cu's and qwen4_wide_rows.cu's input projections, 32
 /// rows of a Q8_0 matrix or 16 of a BF16 one each; null where the matrices do
@@ -2961,9 +2962,12 @@ pub const ForwardCuda = struct {
     /// nothing runs on those kernels.
     resident_parts: CudaBuffer = .{ .handle = null, .size = 0 },
     /// Whether one request's verifies do, and passes over request slots
-    /// (residentRowsInit).
+    /// (residentRowsInit), and of how many rows at most.
     resident_verifies: bool = false,
     resident_slots: bool = false,
+    resident_most: u32 = 0,
+    /// The launches of qwen4_resident16_down that a mixer followed (mod 2^32).
+    resident_downs: u32 = 0,
     /// moe_router_topk's expert table for dmmv_q4k_experts_gu_grouped
     /// (moe_group_words u32); its word 1 is a counter, 0 between launches.
     moe_group_buf: CudaBuffer,
@@ -9668,7 +9672,7 @@ pub const ForwardCuda = struct {
             const signal = self.slot_in_signal;
             if (signal and self.residentRows(T)) {
                 const pp = DmmvMultiPPush{ .p = mp, .target = at.target, .flags = T << 8 };
-                self.residentDispatch(cmd, &self.q4.?.pipes.resident_in, T, qwen4_cuda.resident_threads, &.{ w[0], w[1], w[2], w[3], x, y[0], y[1], y[2], y[3], &self.chain_buf }, &pp, @sizeOf(DmmvMultiPPush), at.early, y[0]);
+                self.residentDispatch(cmd, &self.q4.?.pipes.resident_in, T, qwen4_cuda.residentInThreads(T), &.{ w[0], w[1], w[2], w[3], x, y[0], y[1], y[2], y[3], &self.chain_buf }, &pp, @sizeOf(DmmvMultiPPush), at.early, y[0]);
                 return;
             }
             const pp = DmmvMultiPPush{ .p = mp, .target = at.target, .flags = T << 8 | if (signal) chain_signal else 0 };
@@ -10517,9 +10521,9 @@ pub const ForwardCuda = struct {
     /// its layers on qwen4_resident_rows.cu's kernels (residentRowsInit): every
     /// launch has one block a processor, which reads its weights while the launch
     /// before it works. All but an attention layer's own launches, from its
-    /// projections to its attention.
+    /// projections to its attention, and over eight rows the routed experts'.
     pub fn residentRows(self: *const ForwardCuda, T: u32) bool {
-        if (T > qwen4_cuda.rows_max or !self.rowsKernels(T)) return false;
+        if (T > self.resident_most or !self.rowsKernels(T)) return false;
         return if (self.q4_rows.len == 0) self.resident_verifies else self.resident_slots;
     }
 
@@ -10528,14 +10532,16 @@ pub const ForwardCuda = struct {
     /// could meet on a processor (rows_spread).
     /// Nor with the expert cache: there they wait for the copies instead of starting
     /// early, and one request is 10% slower.
-    /// ZINC_QWEN4_RESIDENT=0 keeps the kernels of qwen4_rows.cu and qwen4_wide_rows.cu.
+    /// ZINC_QWEN4_RESIDENT=N keeps passes of more rows on the kernels of qwen4_rows.cu,
+    /// qwen4_wide_rows.cu and qwen4_many_rows.cu, and 0 keeps all of them there.
     fn residentRowsInit(self: *ForwardCuda) void {
         if (comptime !is_rocm or is_level_zero) return;
         // The loader makes this pool for the expert cache alone. expertsCached cannot
         // tell yet: the cache is made after the slots and the drafter (initExpertSlots),
         // which ask here.
         if (self.q4 == null or self.model.expert_pool != null) return;
-        if (!self.rows_spread or !envFlag("ZINC_QWEN4_RESIDENT", true) or !self.rowsEveryLayer()) return;
+        self.resident_most = envU32("ZINC_QWEN4_RESIDENT", q4_pass_rows_max);
+        if (!self.rows_spread or self.resident_most == 0 or !self.rowsEveryLayer()) return;
         // Every launch of a recurrent layer must follow the one before it.
         const verifies = self.use_verify_early_hc and self.use_verify_early_ssm and self.use_ssm_prefetch and (if (self.mtp) |*m| m.pp_prev.len > 0 else false);
         const slots = self.use_ssm_rows and self.use_slot_early_ssm and (if (self.q4_slots) |s| s.batched and s.rings != null else false);
@@ -10984,7 +10990,9 @@ pub const ForwardCuda = struct {
             const bufs = [_]*const CudaBuffer{ w, x, logits, out, &self.router_done_buf, &self.moe_group_buf, &self.chain_buf };
             if (self.residentRows(T)) {
                 self.rowsDispatch(cmd, qwen4_cuda.residentPipe(&self.q4.?.pipes.resident_router, T), .{ qwen4_cuda.resident_blocks, rows_threads }, &bufs, &wp, @sizeOf(RouterTopkWaitPush), at.early);
-                self.chainLiveSet(cmd, 1, &self.moe_group_buf); // only the block that writes the table counts
+                // Only the block that writes the table counts. Over eight rows none
+                // does: gate/up follows in order.
+                if (T <= qwen4_cuda.rows_max) self.chainLiveSet(cmd, 1, &self.moe_group_buf);
                 return;
             }
             self.rowsDispatch(cmd, qwen4_cuda.rowsPipe(&self.q4.?.pipes.rows_router, T), .{ rows_router_blocks * ceilDiv(T, 8), rows_threads }, &bufs, &wp, @sizeOf(RouterTopkWaitPush), at.early);
@@ -11172,7 +11180,8 @@ pub const ForwardCuda = struct {
             const sh_up = &self.layer(L, "ffn_up_shexp.weight").gpu_buffer;
             const sh_gi = &self.layer(L, "ffn_gate_inp_shexp.weight").gpu_buffer;
             const sh_down = &self.layer(L, "ffn_down_shexp.weight").gpu_buffer;
-            if (self.residentRows(T)) {
+            const resident = self.residentRows(T);
+            if (resident and T <= qwen4_cuda.rows_max) {
                 // Both launch beside the router. Its count is the one after the mixer's.
                 const at = self.rowsTarget(&self.moe_group_buf);
                 const gp = ExpertsResidentPush{
@@ -11205,9 +11214,16 @@ pub const ForwardCuda = struct {
                 self.gateUpDispatch(&cmd, wp.gu, .{ ceilDiv(n_used * ef + sf + 1, 8), T, 1 }, &.{ &wge.gpu_buffer, &wue.gpu_buffer, &b.ffn_norm, &self.moe_verify_act, &b.router_table_e, sh_gate, sh_up, sh_gi, &self.gate_scalar_buf }, &gp, @sizeOf(ExpertsWavePush));
             }
             if (rows_down) {
-                const dg = ExpertsGroupPush{ .M = d.n_embd, .K = ef, .slice_a = down_slice, .slice_b = 0, .n_used = n_used, .sh_rows = 1, .T = T };
+                var dg = ExpertsGroupPush{ .M = d.n_embd, .K = ef, .slice_a = down_slice, .slice_b = 0, .n_used = n_used, .sh_rows = 1, .T = T };
                 const size: [2]u32 = if (T >= qwen4_cuda.rows_many_min) .{ qwen4_cuda.many_blocks, qwen4_cuda.many_threads } else .{ d.n_embd / rows_down_rows, rows_threads };
-                self.rowsDispatch(&cmd, qwen4_cuda.rowsPipe(&self.q4.?.pipes.rows_down, T), size, &.{ by_expert[2], &self.moe_verify_act, &b.hidden, &b.router_table_e, sh_down, &self.gate_scalar_buf, &self.moe_group_buf, &self.chain_buf }, &dg, @sizeOf(ExpertsGroupPush), false);
+                const q4 = &self.q4.?;
+                if (resident and q4.mixesAfterFfn(q4.batch.?.layer_major, L)) {
+                    // Its blocks make room for that mixer's in turn, by this number of the launch.
+                    self.resident_downs = @max(self.resident_downs +% 1, 1);
+                    dg.slice_b = self.resident_downs;
+                }
+                const down = if (resident) qwen4_cuda.residentPipe(&q4.pipes.resident_down, T) else qwen4_cuda.rowsPipe(&q4.pipes.rows_down, T);
+                self.rowsDispatch(&cmd, down, size, &.{ by_expert[2], &self.moe_verify_act, &b.hidden, &b.router_table_e, sh_down, &self.gate_scalar_buf, &self.moe_group_buf, &self.chain_buf }, &dg, @sizeOf(ExpertsGroupPush), false);
                 self.chainLiveSet(&cmd, size[0], &b.hidden);
             } else if (grouped and wde.info.type_ == .q4_k and ef == 512 and downGroupedOn()) {
                 // With the router's expert table, down runs grouped by expert
@@ -14324,7 +14340,8 @@ pub const ForwardCuda = struct {
 
     /// ssmRowsDispatch with the slots' state in rings by position
     /// (ssm_decode_slot_rows, or qwen4_resident_slot_step beside the other kernels
-    /// of residentRows): one entry a slot, with all its rows of the pass.
+    /// of residentRows, and qwen4_resident_slot_step4 from four slots on): one
+    /// entry a slot, with all its rows of the pass.
     /// Early beside the input projections when they count their blocks done;
     /// it counts its own for the out projection.
     fn ssmRingRowsDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, b: *BatchScratch, s: *const Q4Slots, rings: *Q4SlotRings) void {
@@ -14373,14 +14390,19 @@ pub const ForwardCuda = struct {
         const bufs = [_]*const CudaBuffer{ &b.qkv, &wconv.gpu_buffer, &s.ssm_conv[L], &wdt.gpu_buffer, &b.alpha, &b.beta, &wa.gpu_buffer, &s.ssm_state[L], &b.z, &wnorm.gpu_buffer, &b.ssm_gn, &rings.conv[L], &rings.vec[L], &self.chain_buf };
         if (comptime !is_rocm or is_level_zero) return;
         const resident = self.residentRows(@intCast(rows.len));
-        const pipe = if (resident) &self.q4.?.pipes.resident_slot_step else &self.pipes.ssm_decode_slot_rows;
-        // Two entries take a block of every processor. One without tokens evens them out.
-        const entries = if (resident) n + n % 2 else n;
+        // Two entries take a block of every processor, or four entries in blocks
+        // with twice as many heads. Some without tokens, which count nothing, make
+        // up for those that are missing. Three entries are 17 us a layer slower in
+        // the larger blocks, which leave a quarter of the processors idle.
+        const four = resident and n > 3;
+        const pipe = if (resident) &self.q4.?.pipes.resident_slot_step[@intFromBool(four)] else &self.pipes.ssm_decode_slot_rows;
+        const blocks = if (four) d.n_group / 2 else d.n_group; // of an entry
+        const entries = if (!resident) n else std.mem.alignForward(u32, n, if (four) 4 else 2);
         if (live != null)
-            cmd.dispatchUnordered(pipe, .{ d.n_group, entries, 1 }, .{ 512, 1, 1 }, &bufs, &push, @sizeOf(SsmSlotRowsPush), 0)
+            cmd.dispatchUnordered(pipe, .{ blocks, entries, 1 }, .{ 512, 1, 1 }, &bufs, &push, @sizeOf(SsmSlotRowsPush), 0)
         else
-            cmd.dispatch(pipe, .{ d.n_group, entries, 1 }, .{ 512, 1, 1 }, &bufs, &push, @sizeOf(SsmSlotRowsPush), 0);
-        self.chainLiveSet(cmd, d.n_group * n, &b.ssm_gn);
+            cmd.dispatch(pipe, .{ blocks, entries, 1 }, .{ 512, 1, 1 }, &bufs, &push, @sizeOf(SsmSlotRowsPush), 0);
+        self.chainLiveSet(cmd, blocks * n, &b.ssm_gn);
     }
 
     fn ssmLayer(self: *ForwardCuda, L: u32) !void {
