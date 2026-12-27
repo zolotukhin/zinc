@@ -122,7 +122,7 @@ Inkling server on ROCm now sets such a conversation aside, and so does Glimmer's
 packed engine, with one slot or several:
 
 - **Its rows stay in VRAM.** Only those the next request writes over are copied
-  to system memory first: 13,376 bytes a token for Qwen4 with the Q8 cache,
+  to system memory first: 12,224 bytes a token for Qwen4 with the Q8 cache (13,376 in 0.6.0),
   39,168 for Qwen 3.8 27B with it, 32,768 for Inkling, 36,864 with its
   drafter, and 6,760 for Glimmer. The checkpoint's state goes there as well.
   On a 16 GB card Qwen4's experts take that VRAM back, so there all of its rows on
